@@ -8,9 +8,9 @@ use super::lpc;
 use super::tables::*;
 use super::MAX_LPC_ORDER;
 
-const QUANT_MAX_AMPLITUDE: i32 = 4;
+pub(super) const QUANT_MAX_AMPLITUDE: i32 = 4;
 /// `SILK_FIX_CONST(0.1, 10)`.
-const QUANT_LEVEL_ADJUST_Q10: i32 = 102;
+pub(super) const QUANT_LEVEL_ADJUST_Q10: i32 = 102;
 const MAX_STABILIZE_LOOPS: usize = 20;
 const MAX_LPC_STABILIZE_ITERATIONS: u32 = 16;
 
@@ -18,16 +18,19 @@ const MAX_LPC_STABILIZE_ITERATIONS: u32 = 16;
 pub(super) struct Codebook {
 	pub vectors: usize,
 	pub order: usize,
-	quant_step_q16: i32,
-	cb1_q8: &'static [u8],
-	cb1_weights_q9: &'static [i16],
+	pub quant_step_q16: i32,
+	pub inv_quant_step_q6: i32,
+	pub cb1_q8: &'static [u8],
+	pub cb1_weights_q9: &'static [i16],
 	/// The first stage's inverse CDFs, unvoiced then voiced.
 	pub cb1_icdf: &'static [u8],
 	pred_q8: &'static [u8],
 	ec_sel: &'static [u8],
 	/// The second stage's inverse CDFs, each `2 * QUANT_MAX_AMPLITUDE + 1` long.
 	pub ec_icdf: &'static [u8],
-	delta_min_q15: &'static [i16],
+	/// The second stage's rates in Q5, laid out as [`Self::ec_icdf`].
+	pub ec_rates_q5: &'static [u8],
+	pub delta_min_q15: &'static [i16],
 }
 
 /// The 10th-order codebook for narrowband and mediumband.
@@ -36,12 +39,15 @@ pub(super) static NB_MB: Codebook = Codebook {
 	order: 10,
 	// SILK_FIX_CONST(0.18, 16).
 	quant_step_q16: 11796,
+	// SILK_FIX_CONST(1.0 / 0.18, 6).
+	inv_quant_step_q6: 356,
 	cb1_q8: &NLSF_CB1_NB_MB_Q8,
 	cb1_weights_q9: &NLSF_CB1_WGHT_NB_MB_Q9,
 	cb1_icdf: &NLSF_CB1_ICDF_NB_MB,
 	pred_q8: &NLSF_PRED_NB_MB_Q8,
 	ec_sel: &NLSF_CB2_SELECT_NB_MB,
 	ec_icdf: &NLSF_CB2_ICDF_NB_MB,
+	ec_rates_q5: &NLSF_CB2_BITS_NB_MB_Q5,
 	delta_min_q15: &NLSF_DELTA_MIN_NB_MB_Q15,
 };
 
@@ -51,12 +57,15 @@ pub(super) static WB: Codebook = Codebook {
 	order: 16,
 	// SILK_FIX_CONST(0.15, 16).
 	quant_step_q16: 9830,
+	// SILK_FIX_CONST(1.0 / 0.15, 6).
+	inv_quant_step_q6: 427,
 	cb1_q8: &NLSF_CB1_WB_Q8,
 	cb1_weights_q9: &NLSF_CB1_WGHT_WB_Q9,
 	cb1_icdf: &NLSF_CB1_ICDF_WB,
 	pred_q8: &NLSF_PRED_WB_Q8,
 	ec_sel: &NLSF_CB2_SELECT_WB,
 	ec_icdf: &NLSF_CB2_ICDF_WB,
+	ec_rates_q5: &NLSF_CB2_BITS_WB_Q5,
 	delta_min_q15: &NLSF_DELTA_MIN_WB_Q15,
 };
 
@@ -113,7 +122,7 @@ impl Codebook {
 }
 
 /// Push NLSFs at least `delta_min` apart and away from 0 and 1, sorting them.
-fn stabilize(nlsf: &mut [i16], delta_min: &[i16]) {
+pub(super) fn stabilize(nlsf: &mut [i16], delta_min: &[i16]) {
 	let len = nlsf.len();
 	let min = |i: usize| i32::from(delta_min[i]);
 	for _ in 0..MAX_STABILIZE_LOOPS {
