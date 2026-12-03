@@ -19,6 +19,10 @@ pub const SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE: u32 = 1;
 pub const SPA_AUDIO_MAX_CHANNELS: u32 = 64;
 pub const SPA_TYPE_INTERFACE_System: &[u8; 29] = b"Spa:Pointer:Interface:System\0";
 pub const SPA_TYPE_INTERFACE_DataSystem: &[u8; 33] = b"Spa:Pointer:Interface:DataSystem\0";
+pub const SPA_IO_IN: u32 = 1;
+pub const SPA_IO_OUT: u32 = 4;
+pub const SPA_IO_ERR: u32 = 8;
+pub const SPA_IO_HUP: u32 = 16;
 pub const SPA_TYPE_INTERFACE_Loop: &[u8; 27] = b"Spa:Pointer:Interface:Loop\0";
 pub const SPA_TYPE_INTERFACE_DataLoop: &[u8; 31] = b"Spa:Pointer:Interface:DataLoop\0";
 pub const SPA_TYPE_INTERFACE_LoopControl: &[u8; 34] = b"Spa:Pointer:Interface:LoopControl\0";
@@ -461,6 +465,15 @@ pub const SPA_PARAM_PeerEnumFormat: spa_param_type = 18;
 pub const SPA_PARAM_Capability: spa_param_type = 19;
 pub const SPA_PARAM_PeerCapability: spa_param_type = 20;
 pub type spa_param_type = ::std::os::raw::c_uint;
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct spa_param_info {
+	pub id: u32,
+	pub flags: u32,
+	pub user: u32,
+	pub seq: i32,
+	pub padding: [u32; 4usize],
+}
 pub const SPA_PARAM_BUFFERS_START: spa_param_buffers = 0;
 pub const SPA_PARAM_BUFFERS_buffers: spa_param_buffers = 1;
 pub const SPA_PARAM_BUFFERS_blocks: spa_param_buffers = 2;
@@ -894,7 +907,22 @@ pub struct spa_pod_parser {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct spa_system {
+	pub iface: spa_interface,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct spa_loop {
+	pub iface: spa_interface,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct spa_loop_control {
+	pub iface: spa_interface,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct spa_loop_utils {
 	pub iface: spa_interface,
 }
 pub type spa_source_func_t = ::std::option::Option<unsafe extern "C" fn(source: *mut spa_source)>;
@@ -908,6 +936,56 @@ pub struct spa_source {
 	pub mask: u32,
 	pub rmask: u32,
 	pub priv_: *mut ::std::os::raw::c_void,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct spa_loop_control_hooks {
+	pub version: u32,
+	pub before: ::std::option::Option<unsafe extern "C" fn(data: *mut ::std::os::raw::c_void)>,
+	pub after: ::std::option::Option<unsafe extern "C" fn(data: *mut ::std::os::raw::c_void)>,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct spa_loop_control_methods {
+	pub version: u32,
+	pub get_fd:
+		::std::option::Option<unsafe extern "C" fn(object: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int>,
+	pub add_hook: ::std::option::Option<
+		unsafe extern "C" fn(
+			object: *mut ::std::os::raw::c_void,
+			hook: *mut spa_hook,
+			hooks: *const spa_loop_control_hooks,
+			data: *mut ::std::os::raw::c_void,
+		),
+	>,
+	pub enter: ::std::option::Option<unsafe extern "C" fn(object: *mut ::std::os::raw::c_void)>,
+	pub leave: ::std::option::Option<unsafe extern "C" fn(object: *mut ::std::os::raw::c_void)>,
+	pub iterate: ::std::option::Option<
+		unsafe extern "C" fn(
+			object: *mut ::std::os::raw::c_void,
+			timeout: ::std::os::raw::c_int,
+		) -> ::std::os::raw::c_int,
+	>,
+	pub check:
+		::std::option::Option<unsafe extern "C" fn(object: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int>,
+	pub lock: ::std::option::Option<unsafe extern "C" fn(object: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int>,
+	pub unlock:
+		::std::option::Option<unsafe extern "C" fn(object: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int>,
+	pub get_time: ::std::option::Option<
+		unsafe extern "C" fn(
+			object: *mut ::std::os::raw::c_void,
+			abstime: *mut timespec,
+			timeout: i64,
+		) -> ::std::os::raw::c_int,
+	>,
+	pub wait: ::std::option::Option<
+		unsafe extern "C" fn(object: *mut ::std::os::raw::c_void, abstime: *const timespec) -> ::std::os::raw::c_int,
+	>,
+	pub signal: ::std::option::Option<
+		unsafe extern "C" fn(object: *mut ::std::os::raw::c_void, wait_for_accept: bool) -> ::std::os::raw::c_int,
+	>,
+	pub accept:
+		::std::option::Option<unsafe extern "C" fn(object: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int>,
 }
 pub type spa_source_io_func_t = ::std::option::Option<
 	unsafe extern "C" fn(data: *mut ::std::os::raw::c_void, fd: ::std::os::raw::c_int, mask: u32),
@@ -1036,4 +1114,15 @@ pub struct spa_io_clock {
 	pub target_seq: u32,
 	pub cycle: u32,
 	pub xrun: u64,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct spa_command_body {
+	pub body: spa_pod_object_body,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct spa_command {
+	pub pod: spa_pod,
+	pub body: spa_command_body,
 }

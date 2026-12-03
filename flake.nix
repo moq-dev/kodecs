@@ -67,10 +67,16 @@
               pkgs.cargo-semver-checks
               pkgs.curl
               pkgs.release-plz
-            ] ++ extraPackages;
+            ]
+            # kodecs-pipewire's tests start a private `pipewire` daemon.
+            ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.pipewire
+            ++ extraPackages;
 
+            # Tests load these absolute paths: the shell sets no LD_LIBRARY_PATH and
+            # NixOS runners have no /usr/lib for a soname lookup.
             env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
               KODECS_LIBASOUND = "${pkgs.lib.getLib pkgs.alsa-lib}/lib/libasound.so.2";
+              KODECS_LIBPIPEWIRE = "${pkgs.lib.getLib pkgs.pipewire}/lib/libpipewire-0.3.so.0";
             };
 
             # The pinned toolchain goes on PATH ahead of the Cargo shim `mbx setup`

@@ -22,5 +22,4 @@ The crate lands with a `[[package]]` entry for `kodecs-pipewire` setting
 
 ## Required
 
-- [Runtime-loaded PipeWire crate (kodecs-pipewire)](/quest/m1/kodecs-pipewire/README.md) - complete crate must land first
 - [Fix kodecs-pipewire's inherited soundness holes](/quest/m1/kodecs-pipewire-soundness.md) - no unsound version is published

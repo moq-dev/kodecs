@@ -9,5 +9,6 @@
 #include <spa/support/loop.h>
 #include <spa/utils/dict.h>
 #include <spa/node/io.h>
+#include <spa/pod/command.h>
 #include <spa/utils/type.h>
 #include <spa/utils/result.h>

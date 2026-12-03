@@ -59,7 +59,3 @@ head 522f996 (Codex 1-7, Claude 9):
 ## Hosts
 
 - linux - the crate is empty elsewhere, and the tests need a PipeWire daemon
-
-## Required
-
-- [Runtime-loaded PipeWire crate (kodecs-pipewire)](/quest/m1/kodecs-pipewire/README.md) - the ported client, its last child, must land first

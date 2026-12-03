@@ -3,6 +3,7 @@ pub mod buffer;
 pub use buffer::meta;
 pub mod param;
 pub mod pod;
+pub mod support;
 pub mod utils;
 
 /// C ABI declarations generated from the PipeWire SPA headers.
@@ -31,7 +32,7 @@ macro_rules! spa_interface_call_method {
         let cb = (*iface).cb;
         let table = cb.funcs.cast::<$methods>();
         // A previous interface version can have a shorter method table.
-        if table.is_null() || (*table).version < $version {
+        if table.is_null() || (*table).version.checked_sub($version).is_none() {
             None
         } else {
             (*table).$method.map(|call| call(cb.data $(,$arg)*))
