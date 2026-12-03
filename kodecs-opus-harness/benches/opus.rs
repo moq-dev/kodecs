@@ -63,7 +63,7 @@ fn cases(streams: &[&str], encode: bool) -> Vec<Case> {
 	for spec in SPECS.iter().filter(|spec| streams.contains(&spec.name)) {
 		for implementation in Implementation::ALL {
 			// Only C libopus encodes surround.
-			if encode && spec.encoder.channels > 2 && !matches!(implementation, Implementation::Libopus(_)) {
+			if encode && spec.encoder.channels > 2 && matches!(implementation, Implementation::KodecsOpus) {
 				continue;
 			}
 			cases.push(Case {

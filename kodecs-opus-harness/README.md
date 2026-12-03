@@ -3,7 +3,8 @@
 Checks Opus implementations against C libopus, bit for bit. This harness is unpublished.
 
 Every implementation sits behind one `Decode` and `Encode` trait pair: kodecs-opus, C libopus
-1.3.1 and C libopus 1.6.1. [CANDIDATES.md](CANDIDATES.md) records the comparison that led to
+1.3.1 and C libopus 1.6.1, and for the benchmarks, C libopus 1.5.2 and 1.6.1 with SIMD.
+[CANDIDATES.md](CANDIDATES.md) records the comparison that led to
 the safe Rust port.
 
 ## What it checks
@@ -24,6 +25,8 @@ the safe Rust port.
 - `tests/silk.rs`: the staged safe SILK decoder decodes SILK-only streams, RFC 8251's SILK
   vectors, and random SILK packets, clean and lost, exactly as C libopus 1.6.1 does.
 - `fuzz::tests`: the committed fuzz regressions and seeds decode alike in both.
+- `tests/shipped.rs`: the SIMD builds decode every stream within rounding of scalar 1.6.1, so
+  the benchmarks never time a miscompiled library.
 
 The streams are generated speech and music (`src/stream.rs`), encoded by C libopus 1.3.1, so
 the tests need no recorded audio.
@@ -39,14 +42,17 @@ just fuzz opus_decode                                        # kodecs-opus's dec
 The benchmarks are swole `#[bench]` targets, one case per implementation and stream, each a
 whole stream per call; `swole sim` counts their instructions. `kodecs-opus-safe` cases time the
 staged safe decoder, a port of 1.6.1, on the CELT-only and SILK-only streams it decodes, against
-`libopus-1.6.1` on the same streams.
+`libopus-1.6.1` on the same streams. `libopus-<version>-simd` cases time libopus as it ships, the
+bar for being faster than libopus in practice, and 1.5.2 beside 1.6.1 shows what 1.6 changed.
 
 ## C libopus
 
 `build.rs` builds C libopus 1.3.1 and 1.6.1, and 1.3.1's `opus_compare`, from the official
 tarballs with the `cc` crate, the same way on every OS: without SIMD or runtime CPU detection,
 as kodecs-opus's c2rust input was, and without floating-point contraction, which Rust never
-does. The harness loads each shared library at runtime, so both releases share one process.
+does. It builds 1.5.2 and 1.6.1 a second time as `./configure` does by default, with SIMD
+intrinsics (x86-64's SSE4.1 and AVX2 chosen at runtime, AArch64's NEON) and the compiler's own
+contraction. The harness loads each shared library at runtime, so every build shares one process.
 
 The tarballs and RFC 8251's vectors are pinned by SHA-256 in [`/inputs.txt`](../inputs.txt).
 `just fetch`, which `just check`, `just test`, and `just fuzz` run first, unpacks them into

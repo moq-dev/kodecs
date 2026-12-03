@@ -1,13 +1,14 @@
 //! C libopus, loaded at runtime.
 //!
-//! The build script compiles each release into a shared library without SIMD or runtime CPU
-//! detection, as kodecs-opus's c2rust input was. Loading at runtime, each into its own
-//! namespace, lets both releases run beside each other in one process.
+//! The build script compiles each reference release into a shared library without SIMD or
+//! runtime CPU detection, as kodecs-opus's c2rust input was, and each [`Shipped`] release with
+//! them, for benchmarks. Loading at runtime, each into its own namespace, lets every build run
+//! beside the others in one process.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
-use crate::{Application, Decode, DecoderConfig, Encode, EncoderConfig, Error, Mapping, Signal, Version};
+use crate::{Application, Decode, DecoderConfig, Encode, EncoderConfig, Error, Mapping, Shipped, Signal, Version};
 
 const OPUS_APPLICATION_VOIP: c_int = 2048;
 const OPUS_APPLICATION_AUDIO: c_int = 2049;
@@ -44,18 +45,31 @@ pub struct Library {
 	surround_destroy: Destroy,
 }
 
+/// A shared library the build script made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Build {
+	/// Without SIMD, for bit-exact comparison.
+	Reference(Version),
+	/// With SIMD and runtime CPU detection, for benchmarks.
+	Shipped(Shipped),
+}
+
 impl Library {
-	/// The `version` release, loaded on first use.
+	/// `build`, loaded on first use.
 	///
 	/// # Panics
 	///
 	/// When the library the build script made is gone, or reports another release.
-	pub fn load(version: Version) -> &'static Self {
+	pub fn load(build: Build) -> &'static Self {
 		static V1_3_1: OnceLock<Library> = OnceLock::new();
 		static V1_6_1: OnceLock<Library> = OnceLock::new();
-		let (cell, path) = match version {
-			Version::V1_3_1 => (&V1_3_1, env!("LIBOPUS_1_3_1")),
-			Version::V1_6_1 => (&V1_6_1, env!("LIBOPUS_1_6_1")),
+		static SHIPPED_1_5_2: OnceLock<Library> = OnceLock::new();
+		static SHIPPED_1_6_1: OnceLock<Library> = OnceLock::new();
+		let (cell, path, version) = match build {
+			Build::Reference(Version::V1_3_1) => (&V1_3_1, env!("LIBOPUS_1_3_1"), "1.3.1"),
+			Build::Reference(Version::V1_6_1) => (&V1_6_1, env!("LIBOPUS_1_6_1"), "1.6.1"),
+			Build::Shipped(Shipped::V1_5_2) => (&SHIPPED_1_5_2, env!("LIBOPUS_1_5_2_SIMD"), "1.5.2"),
+			Build::Shipped(Shipped::V1_6_1) => (&SHIPPED_1_6_1, env!("LIBOPUS_1_6_1_SIMD"), "1.6.1"),
 		};
 		cell.get_or_init(|| {
 			// SAFETY: libopus's initializers only set up its own static tables.
@@ -325,7 +339,7 @@ struct PacketApi {
 #[cfg(test)]
 impl PacketApi {
 	fn load() -> Self {
-		let library = &Library::load(Version::V1_6_1)._library;
+		let library = &Library::load(Build::Reference(Version::V1_6_1))._library;
 		// SAFETY: The signatures match opus.h and Library holds the code in a static.
 		unsafe {
 			Self {
