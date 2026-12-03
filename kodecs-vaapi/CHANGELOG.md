@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Parses and writes H.264 with kodecs-h264 0.2, which is MIT OR Apache-2.0. The encoder's headers are unchanged byte for byte, except that a frame too wide or tall for a level's side limit (A.3.1) now picks a higher level, such as 5 instead of 4 for 4352x240. H.264 `Encoder::new` now fails on a frame larger than level 6.2 allows. The H.264 decoder drops its interlaced (field) reference handling: interlaced streams were already refused, and now fail at their SPS, as do streams outside progressive 8-bit 4:2:0 up to High profile and streams beyond their level's limits. A malformed NAL unit fails the access unit instead of silently ending it.
+
 ## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.1.0...kodecs-vaapi-v0.2.0) - 2026-12-03
 
 ### Added

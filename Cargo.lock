@@ -447,15 +447,6 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "658de8b7351a18a6de989e6b2090bb77a6142ed837793e7695d34d0dc9399cee"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
-name = "kodecs-h264"
 version = "0.2.2"
 dependencies = [
  "thiserror",
@@ -472,7 +463,7 @@ dependencies = [
 name = "kodecs-h265"
 version = "0.2.0"
 dependencies = [
- "kodecs-h264 0.2.2",
+ "kodecs-h264",
  "thiserror",
 ]
 
@@ -566,7 +557,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "bitflags",
- "kodecs-h264 0.1.0",
+ "kodecs-h264",
  "kodecs-h265",
  "libloading",
  "thiserror",

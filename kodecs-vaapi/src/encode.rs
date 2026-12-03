@@ -56,7 +56,8 @@ use crate::{
 	VA_RC_CBR, VA_RC_VBR, VA_RT_FORMAT_YUV420,
 };
 use kodecs_h264::{
-	Level, NaluHeader, NaluType, Pps, PpsBuilder, Profile, SliceHeader, SliceHeaderBuilder, SliceType, Sps, SpsBuilder,
+	AspectRatio, Colour, Level, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Profile, Restriction, SliceHeader,
+	SliceHeaderBuilder, SliceType, Sps, SpsBuilder, Timing, VideoSignal, Vui,
 };
 
 mod h265;
@@ -203,8 +204,8 @@ struct PictureInfo<'a> {
 /// The bitstream syntax of the stream being encoded.
 enum Syntax {
 	H264 {
-		sps: Arc<Sps>,
-		pps: Arc<Pps>,
+		sps: Sps,
+		pps: Pps,
 		/// The packed header kinds the driver takes from us; it writes the rest.
 		packed: u32,
 	},
@@ -258,7 +259,8 @@ impl Encoder {
 	/// or does not encode the codec (a named node is never swapped for
 	/// another), when no node encodes it, and when the driver refuses the
 	/// session or, for H.265, requires a coding tool this encoder does not write
-	/// or takes no packed sequence header.
+	/// or takes no packed sequence header. H.264 also fails on a frame larger than
+	/// the highest level (6.2) allows.
 	pub fn new(mut config: Config) -> anyhow::Result<Self> {
 		let (width, height) = (config.width, config.height);
 		if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
@@ -327,7 +329,7 @@ impl Encoder {
 
 		let syntax = match codec {
 			Codec::H264 => {
-				let (sps, pps) = build_sps_pps(&config);
+				let (sps, pps) = build_sps_pps(&config)?;
 				Syntax::H264 { sps, pps, packed }
 			}
 			Codec::H265 => Syntax::H265 {
@@ -693,9 +695,10 @@ fn config_attribute(
 	attrs[0].value
 }
 
-/// Returns the lowest H.264 level, from 4 up, whose frame size and macroblock rate cover the stream.
+/// Returns the lowest H.264 level, from 4 up, whose frame size, frame shape, and macroblock rate
+/// cover the stream.
 ///
-/// Only those two limits: the level's maximum bitrate is not checked.
+/// Only those limits: the level's maximum bitrate is not checked.
 ///
 /// Level 4 is the floor because it was the fixed level before, and decoders
 /// take the DPB size from `max_dec_frame_buffering` rather than from the level,
@@ -713,11 +716,14 @@ fn level(width: u32, height: u32, framerate: u32) -> Level {
 		(Level::L6_1, 8_355_840, 139_264),
 		(Level::L6_2, 16_711_680, 139_264),
 	];
-	let frame = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+	let (width_mbs, height_mbs) = (u64::from(width.div_ceil(16)), u64::from(height.div_ceil(16)));
+	let frame = width_mbs * height_mbs;
 	let rate = frame * u64::from(framerate.max(1));
+	// A.3.1 also bounds each side: PicWidthInMbs² and FrameHeightInMbs² <= 8 * MaxFS.
+	let side = width_mbs.max(height_mbs);
 	LEVELS
 		.into_iter()
-		.find(|&(_, max_rate, max_frame)| frame <= max_frame && rate <= max_rate)
+		.find(|&(_, max_rate, max_frame)| frame <= max_frame && side * side <= 8 * max_frame && rate <= max_rate)
 		.map(|(level, _, _)| level)
 		.unwrap_or(Level::L6_2)
 }
@@ -814,56 +820,98 @@ fn fill_plane(
 
 /// Build the SPS/PPS for a low-latency IPPP stream. Ported from
 /// discord/cros-codecs `LowDelayH264Delegate::new_sequence` (BSD-3-Clause).
-fn build_sps_pps(config: &Config) -> (Arc<Sps>, Arc<Pps>) {
-	let level = level(config.width, config.height, config.framerate);
+///
+/// Fails when the frame is larger than the highest level allows.
+fn build_sps_pps(config: &Config) -> anyhow::Result<(Sps, Pps)> {
 	let (primaries, transfer, matrix) = config.color.vui();
-	let sps = SpsBuilder::new()
-		.seq_parameter_set_id(0)
-		.profile_idc(Profile::Main)
-		.chroma_format_idc(1)
-		.level_idc(level)
-		.max_frame_num(LIMIT)
-		.pic_order_cnt_type(0)
-		.max_pic_order_cnt_lsb(LIMIT * 2)
+	let vui = Vui {
+		aspect_ratio: Some(AspectRatio {
+			idc: 1, // 1:1, square samples (Table E-1)
+			sar_width: 0,
+			sar_height: 0,
+		}),
+		overscan_appropriate: None,
+		video_signal: Some(VideoSignal {
+			video_format: 5, // unspecified, what a decoder infers when it is absent
+			full_range: config.color.full_range,
+			colour: Some(Colour {
+				primaries,
+				transfer,
+				matrix,
+			}),
+		}),
+		chroma_loc: None,
+		timing: Some(Timing {
+			num_units_in_tick: 1,
+			// A frame rate of 0 (unknown) writes 1, as the H.265 VUI does, since a zero time_scale is invalid.
+			time_scale: config.framerate.max(1) * 2,
+			fixed_frame_rate: false,
+		}),
+		nal_hrd: None,
+		vcl_hrd: None,
+		low_delay_hrd: false,
+		pic_struct_present: false,
+		// E.2.1's inferred values, but for the reordering and buffering an IPPP
+		// stream needs.
+		restriction: Some(Restriction {
+			motion_vectors_over_pic_boundaries: true,
+			max_bytes_per_pic_denom: 2,
+			max_bits_per_mb_denom: 1,
+			log2_max_mv_length_horizontal: 16,
+			log2_max_mv_length_vertical: 16,
+			max_num_reorder_frames: 0,
+			max_dec_frame_buffering: 1,
+		}),
+	};
+	let sps = SpsBuilder::new(Profile::Main, level(config.width, config.height, config.framerate))
+		.log2_max_frame_num(LIMIT.ilog2() as u8)
+		.pic_order_cnt(PicOrderCnt::Lsb {
+			log2_max_lsb: (LIMIT * 2).ilog2() as u8,
+		})
 		.max_num_ref_frames(1)
-		.frame_mbs_only_flag(true)
-		.direct_8x8_inference_flag(level >= Level::L3)
 		.resolution(config.width, config.height)
-		.bit_depth_luma(8)
-		.bit_depth_chroma(8)
-		.aspect_ratio(1, 1)
-		.timing_info(1, config.framerate * 2, false)
-		.video_signal_type(config.color.full_range, primaries, transfer, matrix)
-		.max_num_reorder_frames(0)
-		.max_dec_frame_buffering(1)
-		.build();
+		.vui(vui)
+		.build()
+		.context("build the SPS")?;
 
-	let pps = PpsBuilder::new(Arc::clone(&sps))
-		.pic_parameter_set_id(0)
-		.pic_init_qp(26)
-		.entropy_coding_mode_flag(true)
-		.transform_8x8_mode_flag(false)
-		.deblocking_filter_control_present_flag(true)
-		.num_ref_idx_l0_default_active(1)
-		.num_ref_idx_l1_default_active_minus1(0)
-		.build();
+	let pps = PpsBuilder::new(&sps)
+		.entropy_coding_mode(true)
+		.deblocking_filter_control_present(true)
+		.build()
+		.context("build the PPS")?;
 
-	(sps, pps)
+	Ok((sps, pps))
 }
 
 /// Returns the parameter buffers of one H.264 picture, then the packed headers the driver takes: the SPS and PPS on an IDR, and the slice header.
-fn h264_buffers(sps: &Sps, pps: &Arc<Pps>, picture: &PictureInfo<'_>, packed: u32) -> anyhow::Result<Vec<BufferType>> {
+fn h264_buffers(sps: &Sps, pps: &Pps, picture: &PictureInfo<'_>, packed: u32) -> anyhow::Result<Vec<BufferType>> {
 	let meta = FrameMeta::new(picture.count);
-	let slice_type = if picture.idr { SliceType::I } else { SliceType::P };
-	let header = SliceHeaderBuilder::new(pps)
-		.slice_type(slice_type)
-		.first_mb_in_slice(0)
-		.frame_num(meta.frame_num as u16)
-		.pic_order_cnt_lsb((meta.poc % (LIMIT * 2)) as u16)
+	// Every picture is a short-term reference, an IDR the strongest.
+	let (slice_type, nal) = match picture.idr {
+		true => (
+			SliceType::I,
+			NaluHeader {
+				ref_idc: 3,
+				type_: NaluType::SliceIdr,
+			},
+		),
+		false => (
+			SliceType::P,
+			NaluHeader {
+				ref_idc: 1,
+				type_: NaluType::Slice,
+			},
+		),
+	};
+	let mut builder = SliceHeaderBuilder::new(sps, pps, slice_type)
+		.frame_num(meta.frame_num)
+		.pic_order_cnt_lsb(meta.poc % (LIMIT * 2));
+	if picture.idr {
 		// Only consecutive IDRs must differ.
-		.idr_pic_id((picture.idr_id % 2) as u16)
-		.build();
-	let macroblocks = (sps.pic_width_in_mbs_minus1 as u32 + 1) * (sps.pic_height_in_map_units_minus1 as u32 + 1);
+		builder = builder.idr_pic_id(picture.idr_id % 2);
+	}
+	let header = builder.build(nal).context("build the slice header")?;
+	let macroblocks = sps.width_mbs * sps.height_mbs;
 	let reference = picture
 		.reference
 		.map(|reference| (reference.surface, FrameMeta::new(reference.count)));
@@ -877,24 +925,13 @@ fn h264_buffers(sps: &Sps, pps: &Arc<Pps>, picture: &PictureInfo<'_>, packed: u3
 		buffers.extend(packed_parameter_sets(sps, pps)?);
 	}
 	if packed & VA_ENC_PACKED_HEADER_SLICE != 0 {
-		let mut nal = Vec::new();
-		// Every picture is a short-term reference, an IDR the strongest.
-		let nal_header = match picture.idr {
-			true => NaluHeader {
-				ref_idc: 3,
-				type_: NaluType::SliceIdr,
-			},
-			false => NaluHeader {
-				ref_idc: 1,
-				type_: NaluType::Slice,
-			},
-		};
+		let mut out = Vec::new();
 		let trailing = header
-			.write(nal_header, pps, &mut nal)
+			.write(nal, sps, pps, &mut out)
 			.context("write the slice header")?;
 		// The slice data follows the header's last bit, not its padded last byte.
-		let bits = nal.len() * 8 - usize::from(trailing);
-		buffers.extend(packed_header(EncPackedHeaderType::Slice, &nal, bits));
+		let bits = out.len() * 8 - usize::from(trailing);
+		buffers.extend(packed_header(EncPackedHeaderType::Slice, &out, bits));
 	}
 	Ok(buffers)
 }
@@ -927,72 +964,95 @@ fn build_h264_pic(surface_id: u32, meta: FrameMeta) -> PictureH264 {
 
 /// Ported from cros-codecs `build_enc_seq_param` (BSD-3-Clause).
 fn build_enc_seq_param(sps: &Sps, bits_per_second: u32, intra_period: u32, ip_period: u32) -> BufferType {
+	let (log2_max_lsb, delta_always_zero, offset_for_non_ref_pic, offset_for_top_to_bottom_field, cycle) =
+		match &sps.pic_order_cnt {
+			PicOrderCnt::Lsb { log2_max_lsb } => (*log2_max_lsb, false, 0, 0, &[][..]),
+			PicOrderCnt::Cycle {
+				delta_always_zero,
+				offset_for_non_ref_pic,
+				offset_for_top_to_bottom_field,
+				offset_for_ref_frame,
+			} => (
+				4,
+				*delta_always_zero,
+				*offset_for_non_ref_pic,
+				*offset_for_top_to_bottom_field,
+				&offset_for_ref_frame[..],
+			),
+			PicOrderCnt::Decode => (4, false, 0, 0, &[][..]),
+		};
 	let seq_fields = H264EncSeqFields::new(
-		sps.chroma_format_idc as u32,
-		sps.frame_mbs_only_flag as u32,
-		sps.mb_adaptive_frame_field_flag as u32,
-		sps.seq_scaling_matrix_present_flag as u32,
-		sps.direct_8x8_inference_flag as u32,
-		sps.log2_max_frame_num_minus4 as u32,
-		sps.pic_order_cnt_type as u32,
-		sps.log2_max_pic_order_cnt_lsb_minus4 as u32,
-		sps.delta_pic_order_always_zero_flag as u32,
+		1, // chroma_format_idc: 4:2:0
+		1, // frame_mbs_only_flag
+		0, // mb_adaptive_frame_field_flag
+		sps.scaling.is_some() as u32,
+		sps.direct_8x8_inference as u32,
+		u32::from(sps.log2_max_frame_num - 4),
+		poc_type(&sps.pic_order_cnt),
+		u32::from(log2_max_lsb - 4),
+		delta_always_zero as u32,
 	);
 
-	let frame_crop = if sps.frame_cropping_flag {
-		Some(H264EncFrameCropOffsets::new(
-			sps.frame_crop_left_offset,
-			sps.frame_crop_right_offset,
-			sps.frame_crop_top_offset,
-			sps.frame_crop_bottom_offset,
-		))
-	} else {
-		None
-	};
+	// VA takes the offsets in 4:2:0 crop units, two luma samples each.
+	let frame_crop = sps
+		.crop
+		.map(|crop| H264EncFrameCropOffsets::new(crop.left / 2, crop.right / 2, crop.top / 2, crop.bottom / 2));
 
-	let vui_fields = if sps.vui_parameters_present_flag {
-		Some(H264VuiFields::new(
-			sps.vui_parameters.aspect_ratio_idc as u32,
-			sps.vui_parameters.timing_info_present_flag as u32,
-			sps.vui_parameters.bitstream_restriction_flag as u32,
-			sps.vui_parameters.log2_max_mv_length_horizontal,
-			sps.vui_parameters.log2_max_mv_length_vertical,
-			sps.vui_parameters.fixed_frame_rate_flag as u32,
-			sps.vui_parameters.low_delay_hrd_flag as u32,
-			sps.vui_parameters.motion_vectors_over_pic_boundaries_flag as u32,
-		))
-	} else {
-		None
-	};
+	let vui = sps.vui.as_ref();
+	let aspect_ratio = vui.and_then(|vui| vui.aspect_ratio);
+	let timing = vui.and_then(|vui| vui.timing);
+	let restriction = vui.and_then(|vui| vui.restriction);
+	let vui_fields = vui.map(|vui| {
+		H264VuiFields::new(
+			aspect_ratio.is_some() as u32,
+			timing.is_some() as u32,
+			restriction.is_some() as u32,
+			restriction.map_or(0, |r| u32::from(r.log2_max_mv_length_horizontal)),
+			restriction.map_or(0, |r| u32::from(r.log2_max_mv_length_vertical)),
+			timing.is_some_and(|t| t.fixed_frame_rate) as u32,
+			vui.low_delay_hrd as u32,
+			restriction.is_some_and(|r| r.motion_vectors_over_pic_boundaries) as u32,
+		)
+	});
 
 	let mut offset_for_ref_frame = [0i32; 256];
-	offset_for_ref_frame[..255].copy_from_slice(&sps.offset_for_ref_frame[..]);
+	offset_for_ref_frame[..cycle.len()].copy_from_slice(cycle);
 
+	// The parser bounds the frame to 1055 macroblocks a side.
 	BufferType::EncSequenceParameter(EncSequenceParameter::H264(EncSequenceParameterBufferH264::new(
-		sps.seq_parameter_set_id,
-		sps.level_idc as u8,
+		sps.id,
+		sps.level.value(),
 		intra_period,
 		intra_period,
 		ip_period,
 		bits_per_second,
-		sps.max_num_ref_frames as u32,
-		sps.pic_width_in_mbs_minus1 + 1,
-		sps.pic_height_in_map_units_minus1 + 1,
+		u32::from(sps.max_num_ref_frames),
+		sps.width_mbs as u16,
+		sps.height_mbs as u16,
 		&seq_fields,
-		sps.bit_depth_luma_minus8,
-		sps.bit_depth_chroma_minus8,
-		sps.num_ref_frames_in_pic_order_cnt_cycle,
-		sps.offset_for_non_ref_pic,
-		sps.offset_for_top_to_bottom_field,
+		0, // bit_depth_luma_minus8
+		0, // bit_depth_chroma_minus8
+		cycle.len() as u8,
+		offset_for_non_ref_pic,
+		offset_for_top_to_bottom_field,
 		offset_for_ref_frame,
 		frame_crop,
 		vui_fields,
-		sps.vui_parameters.aspect_ratio_idc,
-		sps.vui_parameters.sar_width as u32,
-		sps.vui_parameters.sar_height as u32,
-		sps.vui_parameters.num_units_in_tick,
-		sps.vui_parameters.time_scale,
+		aspect_ratio.map_or(0, |a| a.idc),
+		aspect_ratio.map_or(0, |a| u32::from(a.sar_width)),
+		aspect_ratio.map_or(0, |a| u32::from(a.sar_height)),
+		timing.map_or(0, |t| t.num_units_in_tick),
+		timing.map_or(0, |t| t.time_scale),
 	)))
+}
+
+/// Returns `pic_order_cnt_type`.
+fn poc_type(poc: &PicOrderCnt) -> u32 {
+	match poc {
+		PicOrderCnt::Lsb { .. } => 0,
+		PicOrderCnt::Cycle { .. } => 1,
+		PicOrderCnt::Decode => 2,
+	}
 }
 
 /// Ported from cros-codecs `build_enc_pic_param` (BSD-3-Clause).
@@ -1007,15 +1067,15 @@ fn build_enc_pic_param(
 	let pic_fields = H264EncPicFields::new(
 		is_idr as u32,
 		1, // reference_pic_flag: this frame is a short-term reference
-		pps.entropy_coding_mode_flag as u32,
-		pps.weighted_pred_flag as u32,
-		pps.weighted_bipred_idc as u32,
-		pps.constrained_intra_pred_flag as u32,
-		pps.transform_8x8_mode_flag as u32,
-		pps.deblocking_filter_control_present_flag as u32,
-		pps.redundant_pic_cnt_present_flag as u32,
+		pps.entropy_coding_mode as u32,
+		pps.weighted_pred as u32,
+		u32::from(pps.weighted_bipred_idc),
+		pps.constrained_intra_pred as u32,
+		pps.transform_8x8_mode as u32,
+		pps.deblocking_filter_control_present as u32,
+		pps.redundant_pic_cnt_present as u32,
 		0,
-		pps.pic_scaling_matrix_present_flag as u32,
+		pps.scaling.is_some() as u32,
 	);
 
 	let curr_pic = build_h264_pic(recon_id, meta);
@@ -1024,19 +1084,20 @@ fn build_enc_pic_param(
 		reference_frames[0] = build_h264_pic(id, m);
 	}
 
+	// The parser bounds each value to the VA field's range.
 	BufferType::EncPictureParameter(EncPictureParameter::H264(EncPictureParameterBufferH264::new(
 		curr_pic,
 		reference_frames,
 		coded.id(),
-		pps.pic_parameter_set_id,
-		pps.sps.seq_parameter_set_id,
+		pps.id,
+		pps.sps_id,
 		0,
 		meta.frame_num as u16,
-		(pps.pic_init_qp_minus26 + 26) as u8,
-		pps.num_ref_idx_l0_default_active_minus1,
-		pps.num_ref_idx_l1_default_active_minus1,
-		pps.chroma_qp_index_offset,
-		pps.second_chroma_qp_index_offset,
+		pps.pic_init_qp as u8,
+		pps.num_ref_idx_l0_default_active - 1,
+		pps.num_ref_idx_l1_default_active - 1,
+		pps.chroma_qp_index_offset as i8,
+		pps.second_chroma_qp_index_offset as i8,
 		&pic_fields,
 	)))
 }
@@ -1055,50 +1116,57 @@ fn build_enc_slice_param(
 	}
 	let ref_pic_list_1: [PictureH264; 32] = std::array::from_fn(|_| build_invalid_pic());
 
-	let (num_ref_idx_l0_active_minus1, num_ref_idx_l1_active_minus1) = if header.num_ref_idx_active_override_flag {
-		(header.num_ref_idx_l0_active_minus1, header.num_ref_idx_l1_active_minus1)
-	} else {
-		(
-			pps.num_ref_idx_l0_default_active_minus1,
-			pps.num_ref_idx_l1_default_active_minus1,
-		)
+	// The header holds the counts in effect, the PPS's defaults unless it
+	// overrides them; an I slice uses neither.
+	let override_counts = match header.slice_type {
+		SliceType::I => false,
+		SliceType::P => header.num_ref_idx_l0_active != pps.num_ref_idx_l0_default_active,
+		SliceType::B => {
+			header.num_ref_idx_l0_active != pps.num_ref_idx_l0_default_active
+				|| header.num_ref_idx_l1_active != pps.num_ref_idx_l1_default_active
+		}
+	};
+	let (l0, l1) = match override_counts {
+		true => (header.num_ref_idx_l0_active, header.num_ref_idx_l1_active),
+		false => (pps.num_ref_idx_l0_default_active, pps.num_ref_idx_l1_default_active),
 	};
 
+	// The parser bounds each value to the VA field's range.
 	BufferType::EncSliceParameter(EncSliceParameter::H264(EncSliceParameterBufferH264::new(
 		header.first_mb_in_slice,
 		num_macroblocks,
 		VA_INVALID_ID,
-		header.slice_type as u8,
-		pps.pic_parameter_set_id,
-		header.idr_pic_id,
-		header.pic_order_cnt_lsb,
+		header.slice_type_raw % 5,
+		pps.id,
+		header.idr_pic_id.unwrap_or(0) as u16,
+		header.pic_order_cnt_lsb as u16,
 		header.delta_pic_order_cnt_bottom,
 		header.delta_pic_order_cnt,
-		header.direct_spatial_mv_pred_flag as u8,
-		header.num_ref_idx_active_override_flag as u8,
-		num_ref_idx_l0_active_minus1,
-		num_ref_idx_l1_active_minus1,
+		header.direct_spatial_mv_pred as u8,
+		override_counts as u8,
+		l0.saturating_sub(1),
+		l1.saturating_sub(1),
 		ref_pic_list_0,
 		ref_pic_list_1,
-		header.pred_weight_table.luma_log2_weight_denom,
-		header.pred_weight_table.chroma_log2_weight_denom,
 		0,
-		header.pred_weight_table.luma_weight_l0,
+		0,
+		0,
+		[0i16; 32],
 		[0i16; 32],
 		0,
-		header.pred_weight_table.chroma_weight_l0,
+		[[0i16; 2]; 32],
 		[[0i16; 2]; 32],
 		0,
-		header.pred_weight_table.luma_weight_l1,
+		[0i16; 32],
 		[0i16; 32],
 		0,
-		header.pred_weight_table.chroma_weight_l1,
+		[[0i16; 2]; 32],
 		[[0i16; 2]; 32],
 		header.cabac_init_idc,
-		header.slice_qp_delta,
+		(header.slice_qp - pps.pic_init_qp) as i8,
 		header.disable_deblocking_filter_idc,
-		header.slice_alpha_c0_offset_div2,
-		header.slice_beta_offset_div2,
+		header.slice_alpha_c0_offset_div2 as i8,
+		header.slice_beta_offset_div2 as i8,
 	)))
 }
 
@@ -1766,6 +1834,17 @@ mod tests {
 		assert_eq!(level(2560, 1440, 30), Level::L5);
 		assert_eq!(level(3840, 2160, 30), Level::L5_1);
 		assert_eq!(level(3840, 2160, 60), Level::L5_2);
+		// 4080 macroblocks fit level 4's MaxFS, but 272 macroblocks across do not.
+		assert_eq!(level(4352, 240, 30), Level::L5);
+	}
+
+	#[test]
+	fn an_unknown_framerate_still_builds_the_parameter_sets() {
+		build_sps_pps(&Config {
+			framerate: 0,
+			..config(Codec::H264)
+		})
+		.expect("build the SPS and PPS for framerate 0");
 	}
 
 	/// Returns the limited-range Y'CbCr of an RGB color, per BT.601 or BT.709.

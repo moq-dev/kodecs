@@ -65,7 +65,7 @@ beat retrofitting proofs onto 3k lines of builder-style code, and it keeps the
 2026-11-28 clean-room and license decisions.
 The [clean parsers](/kodecs-h264/src/syntax) and their writer are kodecs-h264's API,
 MIT OR Apache-2.0, with the derived code deleted.
-[Relicense](/quest/m1/kodecs-h264/relicense.md) moves kodecs-vaapi and moq-dev/moq onto them.
+[Relicense](/quest/m1/kodecs-h264/relicense.md) moves moq-dev/moq onto them.
 
 Rules for the crate's new code, carried from #2's agent instructions:
 
