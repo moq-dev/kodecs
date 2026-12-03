@@ -18,13 +18,15 @@ head 522f996 (Codex 1-7, Claude 9):
   [`ProxyListener`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781237978),
   [`registry::Listener`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781237997),
   [`StreamListener`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238069),
-  and the node and metadata listeners (Codex 1, Claude 9).
+  and the core, node, and metadata listeners (Codex 1, Claude 9).
 - Property borrows outlive native updates:
   [`Context::update_properties`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781237959),
   [`Stream::properties`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238020),
   and the [`PropertiesBox` header swap through `DerefMut`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781237972) (Codex 6).
 - [Mapped buffer planes](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781237934)
-  stay borrowable across renegotiation and teardown (Codex 4).
+  can be unmapped by renegotiation or teardown while Rust still borrows them,
+  because `Buffer<'s>` lets the caller drive the loop (Codex 4). A plane must
+  stay mapped for the whole Rust borrow.
 - Local (`!Send`) callbacks run off their owning thread: process callbacks under
   [`RT_PROCESS`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238013),
   and every local callback once `ThreadLoop::start` runs the loop (Codex 2).
@@ -36,14 +38,16 @@ head 522f996 (Codex 1-7, Claude 9):
   [`trigger_process`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238042)
   dereference a null node before `connect` (Codex 7).
 - Proxies from `Registry::bind` and `Core::create_object_cstr` outlive their core (Codex 5).
-- [`ThreadLoop::wait` and `timed_wait`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4785675059)
-  run without proof the caller holds the loop lock.
+- [`ThreadLoop::wait`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4785675059),
+  `timed_wait`, `timed_wait_full`, `signal`, and `accept` run without proof the
+  caller holds that loop's lock, which PipeWire's wait protocol requires.
 
 ## Plan
 
-- Each fix gets a test that would fail without it: a `compile_fail` doctest for
-  a lifetime or `Send` bound, or a private-daemon test in `src/tests.rs` for
-  runtime behavior.
+- Each fix gets a test that would fail without it: a `compile_fail` doctest
+  naming its expected error code (such as E0597 or E0277) beside a matching
+  example that compiles, for a lifetime or `Send` bound, or a private-daemon
+  test in `src/tests.rs` for runtime behavior.
 - Prefer types that make misuse unrepresentable (listeners borrowing or owning
   their object, owned property snapshots, buffers scoped to a borrow of the
   stream, a lock-guard argument for waits, a separate thread-safe callback API)
@@ -57,4 +61,4 @@ head 522f996 (Codex 1-7, Claude 9):
 
 ## Required
 
-- [Runtime-loaded PipeWire crate (kodecs-pipewire)](/quest/m1/kodecs-pipewire/README.md) - the ported client must land first
+- [Runtime-loaded PipeWire crate (kodecs-pipewire)](/quest/m1/kodecs-pipewire/README.md) - the ported client, its last child, must land first
