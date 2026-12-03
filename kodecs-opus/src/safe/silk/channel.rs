@@ -55,17 +55,17 @@ pub(super) enum Coding {
 /// A frame's quantization indices.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Indices {
-	gains: [i8; MAX_NB_SUBFR],
-	ltp: [i8; MAX_NB_SUBFR],
-	nlsf: [i8; MAX_LPC_ORDER + 1],
-	lag: i16,
-	contour: i8,
+	pub gains: [i8; MAX_NB_SUBFR],
+	pub ltp: [i8; MAX_NB_SUBFR],
+	pub nlsf: [i8; MAX_LPC_ORDER + 1],
+	pub lag: i16,
+	pub contour: i8,
 	pub signal_type: SignalType,
-	quant_offset_type: usize,
-	nlsf_interp_q2: i8,
-	per_index: usize,
-	ltp_scale: usize,
-	seed: i8,
+	pub quant_offset_type: usize,
+	pub nlsf_interp_q2: i8,
+	pub per_index: usize,
+	pub ltp_scale: usize,
+	pub seed: i8,
 }
 
 /// The parameters a frame decodes to.
@@ -566,7 +566,7 @@ impl Channel {
 }
 
 /// Dequantize gain indices, uniform on a log scale, tracking the previous index.
-fn gains_dequant(gains_q16: &mut [i32], indices: &[i8], prev: &mut i8, conditional: bool) {
+pub(super) fn gains_dequant(gains_q16: &mut [i32], indices: &[i8], prev: &mut i8, conditional: bool) {
 	for (k, (gain, &index)) in gains_q16.iter_mut().zip(indices).enumerate() {
 		let mut level = i32::from(*prev);
 		if k == 0 && !conditional {

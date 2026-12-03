@@ -4,6 +4,8 @@
 
 mod channel;
 mod cng;
+#[allow(dead_code, reason = "the Opus encoder will drive the SILK encoder")]
+mod encoder;
 mod fixed;
 mod lpc;
 mod nlsf;
