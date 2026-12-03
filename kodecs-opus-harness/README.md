@@ -37,7 +37,9 @@ just fuzz opus_decode                                        # kodecs-opus's dec
 ```
 
 The benchmarks are swole `#[bench]` targets, one case per implementation and stream, each a
-whole stream per call; `swole sim` counts their instructions.
+whole stream per call; `swole sim` counts their instructions. `kodecs-opus-safe` cases time the
+staged safe decoder, a port of 1.6.1, on the CELT-only and SILK-only streams it decodes, against
+`libopus-1.6.1` on the same streams.
 
 ## C libopus
 

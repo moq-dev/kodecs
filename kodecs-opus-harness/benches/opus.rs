@@ -2,31 +2,58 @@
 //!
 //! Each case is `<implementation>/<stream>`, and one call codes the whole stream, so each item
 //! is a millisecond of audio. `swole sim` counts instructions, which compare across
-//! implementations on one host; C libopus here has no SIMD, like kodecs-opus.
+//! implementations on one host; C libopus here has no SIMD, like kodecs-opus. `kodecs-opus-safe`
+//! is the staged safe port of libopus 1.6.1, so compare it with `libopus-1.6.1`; it decodes only
+//! the CELT-only and SILK-only streams until its full decoder lands.
 //!
 //! Run with `cargo bench -p kodecs-opus-harness --bench opus` after `just fetch`.
 
 use std::fmt;
 
-use kodecs_opus_harness::stream::{SPECS, Spec};
+use kodecs_opus::Error;
+use kodecs_opus::unstable::{SilkOnlyDecoder, celt};
+use kodecs_opus_harness::stream::{Mode, SPECS, Spec};
 use kodecs_opus_harness::{Decode, Encode, Implementation, MAX_FRAME};
 use swole::bench;
 
+/// A coder under benchmark: a harness implementation, or the staged safe decoder.
+#[derive(Clone, Copy)]
+enum Coder {
+	Implementation(Implementation),
+	Safe,
+}
+
+impl fmt::Display for Coder {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		match self {
+			Self::Implementation(implementation) => implementation.fmt(f),
+			Self::Safe => f.write_str("kodecs-opus-safe"),
+		}
+	}
+}
+
 #[derive(Clone, Copy)]
 struct Case {
-	implementation: Implementation,
+	coder: Coder,
 	spec: &'static Spec,
 }
 
 impl fmt::Display for Case {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		write!(f, "{}/{}", self.implementation, self.spec)
+		write!(f, "{}/{}", self.coder, self.spec)
 	}
 }
 
 impl Case {
 	fn millis(self) -> usize {
 		self.spec.seconds * 1000
+	}
+
+	fn implementation(self) -> Implementation {
+		match self.coder {
+			Coder::Implementation(implementation) => implementation,
+			Coder::Safe => unreachable!("the safe port only decodes"),
+		}
 	}
 }
 
@@ -39,18 +66,68 @@ fn cases(streams: &[&str], encode: bool) -> Vec<Case> {
 			if encode && spec.encoder.channels > 2 && !matches!(implementation, Implementation::Libopus(_)) {
 				continue;
 			}
-			cases.push(Case { implementation, spec });
+			cases.push(Case {
+				coder: Coder::Implementation(implementation),
+				spec,
+			});
+		}
+		if !encode && spec.encoder.channels <= 2 && matches!(spec.mode, Mode::Celt | Mode::Silk) {
+			cases.push(Case {
+				coder: Coder::Safe,
+				spec,
+			});
 		}
 	}
 	cases
 }
 
 fn decode_cases() -> Vec<Case> {
-	cases(&["silk-wb", "hybrid-fb", "celt-fb-stereo", "surround-5.1"], false)
+	cases(
+		&[
+			"silk-wb",
+			"silk-wb-stereo",
+			"hybrid-fb",
+			"celt-fb",
+			"celt-fb-stereo",
+			"surround-5.1",
+		],
+		false,
+	)
 }
 
 fn encode_cases() -> Vec<Case> {
 	cases(&["silk-wb", "hybrid-fb", "celt-fb-stereo"], true)
+}
+
+/// The safe CELT-only decoder.
+struct SafeCelt(celt::Decoder);
+
+impl Decode for SafeCelt {
+	fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.0.decode_float(packet, pcm)
+	}
+
+	fn reset(&mut self) -> Result<(), Error> {
+		self.0.reset();
+		Ok(())
+	}
+}
+
+/// The safe SILK-only decoder, which resets by returning to a fresh copy.
+struct SafeSilk {
+	decoder: SilkOnlyDecoder,
+	fresh: SilkOnlyDecoder,
+}
+
+impl Decode for SafeSilk {
+	fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.decoder.decode_float(packet, pcm)
+	}
+
+	fn reset(&mut self) -> Result<(), Error> {
+		self.decoder.clone_from(&self.fresh);
+		Ok(())
+	}
 }
 
 struct Decoding {
@@ -61,10 +138,23 @@ struct Decoding {
 
 fn decoding(case: Case) -> Decoding {
 	let stream = case.spec.reference();
-	let decoder = case.implementation.decoder(&stream.decoder(0)).unwrap();
+	let config = stream.decoder(0);
+	let channels = config.mapping.table.len();
+	let decoder: Box<dyn Decode> = match (case.coder, case.spec.mode) {
+		(Coder::Implementation(implementation), _) => implementation.decoder(&config).unwrap(),
+		(Coder::Safe, Mode::Celt) => Box::new(SafeCelt(celt::Decoder::new(config.sample_rate, channels).unwrap())),
+		(Coder::Safe, Mode::Silk) => {
+			let fresh = SilkOnlyDecoder::new(config.sample_rate, channels.try_into().unwrap()).unwrap();
+			Box::new(SafeSilk {
+				decoder: fresh.clone(),
+				fresh,
+			})
+		}
+		(Coder::Safe, Mode::Hybrid) => unreachable!("the safe port decodes no hybrid stream yet"),
+	};
 	Decoding {
 		decoder,
-		pcm: vec![0.0; MAX_FRAME * stream.mapping.table.len()],
+		pcm: vec![0.0; MAX_FRAME * channels],
 		packets: stream.packets.clone(),
 	}
 }
@@ -91,7 +181,7 @@ struct Encoding {
 
 fn encoding(case: Case) -> Encoding {
 	Encoding {
-		encoder: case.implementation.encoder(&case.spec.encoder).unwrap(),
+		encoder: case.implementation().encoder(&case.spec.encoder).unwrap(),
 		pcm: case.spec.pcm(),
 		frame: case.spec.frame * usize::from(case.spec.encoder.channels),
 		packet: vec![0; 1275 * 6],
