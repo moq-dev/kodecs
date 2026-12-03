@@ -30,6 +30,57 @@ sed -e "s/@VA_API_MAJOR_VERSION@/$major/" -e "s/@VA_API_MINOR_VERSION@/$minor/" 
     "$libva/va/va_version.h.in" >"$work/va/va_version.h"
 cp "$libva/va/drm/va_drm.h" "$work/va/va_drm.h"
 
+# Only what the crate names is generated, plus the types those pull in.
+# Regenerating after a new libva call or constant means adding it here; the
+# build fails until then.
+functions=(
+    vaBeginPicture vaCreateBuffer vaCreateConfig vaCreateContext vaCreateImage vaCreateSurfaces
+    vaDeriveImage vaDestroyBuffer vaDestroyConfig vaDestroyContext vaDestroyImage vaDestroySurfaces
+    vaEndPicture vaErrorStr vaExportSurfaceHandle vaGetConfigAttributes vaGetDisplayDRM vaGetImage
+    vaInitialize vaMapBuffer vaMaxNumEntrypoints vaMaxNumImageFormats vaMaxNumProfiles vaPutImage
+    vaQueryConfigEntrypoints vaQueryConfigProfiles vaQueryImageFormats vaQuerySurfaceAttributes
+    vaQuerySurfaceError vaQuerySurfaceStatus vaQueryVendorString vaRenderPicture vaSyncSurface
+    vaTerminate vaUnmapBuffer
+)
+types=(
+    VABlendState VABufferID VABufferType VACodedBufferSegment VAConfigAttrib VAConfigAttribType
+    VAConfigAttribValEncHEVCBlockSizes VAConfigAttribValEncHEVCFeatures VAConfigID VAContextID
+    VADRMPRIMESurfaceDescriptor VADecodeErrorType VADisplay VAEncMacroblockParameterBufferH264
+    VAEncMiscParameterBuffer VAEncMiscParameterBufferMaxFrameSize VAEncMiscParameterBufferQualityLevel
+    VAEncMiscParameterFrameRate VAEncMiscParameterHRD VAEncMiscParameterMaxSliceSize
+    VAEncMiscParameterQuantization VAEncMiscParameterRateControl VAEncMiscParameterSkipFrame
+    VAEncMiscParameterType VAEncPackedHeaderParameterBuffer VAEncPackedHeaderType
+    VAEncPictureParameterBufferH264 VAEncPictureParameterBufferHEVC VAEncSequenceParameterBufferH264
+    VAEncSequenceParameterBufferHEVC VAEncSliceParameterBufferH264 VAEncSliceParameterBufferHEVC
+    VAEntrypoint VAGenericFunc VAGenericValue VAGenericValueType VAHdrMetaData VAIQMatrixBufferH264
+    VAIQMatrixBufferHEVC VAImage VAImageFormat VAPictureH264 VAPictureHEVC
+    VAPictureParameterBufferH264 VAPictureParameterBufferHEVC VAPictureParameterBufferHEVCRext
+    VAPictureParameterBufferHEVCScc VAProcColorProperties VAProcColorStandardType
+    VAProcPipelineParameterBuffer VAProfile VARectangle VASliceParameterBufferH264
+    VASliceParameterBufferHEVC VASliceParameterBufferHEVCRext VAStatus VASurfaceAttrib
+    VASurfaceAttribExternalBuffers VASurfaceAttribType VASurfaceDecodeMBErrors VASurfaceID
+    VASurfaceStatus
+)
+vars=(
+    VA_ATTRIB_NOT_SUPPORTED VA_ENC_PACKED_HEADER_PICTURE VA_ENC_PACKED_HEADER_SEQUENCE
+    VA_ENC_PACKED_HEADER_SLICE VA_EXPORT_SURFACE_COMPOSED_LAYERS VA_EXPORT_SURFACE_READ_ONLY
+    VA_FOURCC_ARGB VA_FOURCC_BGRA VA_FOURCC_BGRX VA_FOURCC_I420 VA_FOURCC_NV12 VA_FOURCC_P010
+    VA_FOURCC_RGBA VA_FOURCC_RGBX VA_FOURCC_XRGB VA_FOURCC_YUY2 VA_FOURCC_YV12 VA_INVALID_ID
+    VA_PICTURE_H264_INVALID VA_PICTURE_H264_LONG_TERM_REFERENCE VA_PICTURE_H264_SHORT_TERM_REFERENCE
+    VA_PICTURE_HEVC_INVALID VA_PICTURE_HEVC_LONG_TERM_REFERENCE VA_PICTURE_HEVC_RPS_LT_CURR
+    VA_PICTURE_HEVC_RPS_ST_CURR_AFTER VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE
+    VA_PREDICTION_DIRECTION_BI_NOT_EMPTY VA_PROGRESSIVE VA_RC_CBR VA_RC_QVBR VA_RC_VBR
+    VA_RT_FORMAT_RGB32 VA_RT_FORMAT_YUV420 VA_RT_FORMAT_YUV420_10 VA_RT_FORMAT_YUV422
+    VA_SLICE_DATA_FLAG_ALL VA_SOURCE_RANGE_FULL VA_SOURCE_RANGE_REDUCED VA_STATUS_ERROR_DECODING_ERROR
+    VA_STATUS_ERROR_INVALID_BUFFER VA_STATUS_ERROR_INVALID_IMAGE VA_STATUS_ERROR_OPERATION_FAILED
+    VA_STATUS_SUCCESS VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 VA_SURFACE_ATTRIB_MEM_TYPE_USER_PTR
+    VA_SURFACE_ATTRIB_MEM_TYPE_V4L2 VA_SURFACE_ATTRIB_MEM_TYPE_VA VA_SURFACE_ATTRIB_SETTABLE
+    VA_SURFACE_ATTRIB_USAGE_HINT_DECODER VA_SURFACE_ATTRIB_USAGE_HINT_DISPLAY
+    VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER VA_SURFACE_ATTRIB_USAGE_HINT_EXPORT
+    VA_SURFACE_ATTRIB_USAGE_HINT_VPP_READ VA_SURFACE_ATTRIB_USAGE_HINT_VPP_WRITE
+)
+join() { local IFS='|'; echo "$*"; }
+
 # `--dynamic-loading` emits a `Va` struct of function pointers that libloading
 # resolves at runtime, rather than link-time externs, so libva is dlopen'd. A
 # symbol a system libva older than these headers lacks errors only when called,
@@ -43,9 +94,9 @@ generate() {
         --with-derive-default \
         --with-derive-eq \
         --constified-enum-module 'VA.*' \
-        --allowlist-var 'VA.*' \
-        --allowlist-function 'va.*' \
-        --allowlist-type '.*ExternalBuffers.*|.*PRIME.*|.*H264.*|.*HEVC.*|VACodedBufferSegment|VAEncMisc.*|VASurfaceDecodeMBErrors|VADecodeErrorType|.*VAProc.*|VAEncPacked.*' \
+        --allowlist-function "$(join "${functions[@]}")" \
+        --allowlist-type "$(join "${types[@]}")" \
+        --allowlist-var "$(join "${vars[@]}")" \
         --dynamic-loading Va \
         --output "$2" \
         -- -I"$libva" -I"$work" -ffreestanding --target="$1"
