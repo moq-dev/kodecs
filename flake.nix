@@ -138,7 +138,12 @@
                 # kodecs-vaapi dlopens libva by soname, as it does on a user's machine.
                 LD_LIBRARY_PATH = "${pkgs.lib.getLib pkgs.libva}/lib";
                 LIBVA_DRIVERS_PATH = pkgs.lib.concatMapStringsSep ":" (driver: "${driver}/lib/dri") (
-                  [ pkgs.mesa ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isx86_64 pkgs.intel-media-driver
+                  # iHD for Broadwell and later, i965 for older Intel.
+                  [ pkgs.mesa ]
+                  ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isx86_64 [
+                    pkgs.intel-media-driver
+                    pkgs.intel-vaapi-driver
+                  ]
                 );
               };
             })

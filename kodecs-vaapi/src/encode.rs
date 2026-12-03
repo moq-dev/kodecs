@@ -1338,10 +1338,10 @@ mod tests {
 		}
 	}
 
-	/// Opens an encoder for `config` on the node under test.
+	/// Opens an encoder for `config`, on the node under test unless it names one.
 	fn encoder(config: Config) -> Encoder {
 		Encoder::new(Config {
-			device: Some(crate::testing::device()),
+			device: config.device.clone().or_else(|| Some(crate::testing::device())),
 			..config
 		})
 		.expect("open the VA-API encoder")

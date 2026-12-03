@@ -103,11 +103,15 @@ vaapi:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	[[ "$(uname -s)" == Linux ]] || { echo "just vaapi needs Linux" >&2; exit 1; }
+	# libva picks each node's driver itself; an inherited override would force one on every node.
+	unset LIBVA_DRIVER_NAME
 	nodes=()
 	for node in /dev/dri/renderD*; do
-		[[ -e $node ]] || continue
+		vendor=/sys/class/drm/${node##*/}/device/vendor
+		# A node with no PCI parent, such as vgem or an SoC GPU, has no vendor file.
+		[[ -r $vendor ]] || continue
 		# Intel's and AMD's PCI vendor IDs: kodecs-vaapi has no driver for another GPU.
-		case $(< "/sys/class/drm/${node##*/}/device/vendor") in
+		case $(< "$vendor") in
 			0x8086 | 0x1002) nodes+=("$node") ;;
 		esac
 	done
