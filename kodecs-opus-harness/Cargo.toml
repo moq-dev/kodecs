@@ -21,7 +21,7 @@ libloading = "0.9.1"
 cc = "1.12.0"
 
 [dev-dependencies]
-kodecs-opus = { path = "../kodecs-opus", features = ["unstable"] }
+kodecs-opus = { path = "../kodecs-opus" }
 swole = "0.1.0"
 
 [[example]]

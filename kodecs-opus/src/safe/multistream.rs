@@ -1,10 +1,10 @@
-use crate::src::opus_defines::{OPUS_RESET_STATE, OPUS_SET_GAIN_REQUEST};
-use crate::src::opus_multistream_decoder::{
-	opus_multistream_decode_float, opus_multistream_decoder_create, opus_multistream_decoder_ctl_impl,
-	opus_multistream_decoder_destroy, OpusMSDecoder,
-};
-use crate::varargs::varargs;
-use crate::Error;
+//! Opus stream framing and channel layout, from libopus 1.6.1's multistream decoder.
+//! Copyright (c) 2011 Xiph.Org Foundation and Gregory Maxwell.
+
+use super::celt;
+use super::decoder::Stream;
+use super::packet::{Packet, SampleRate};
+use super::Error;
 
 /// How a multistream packet's Opus streams map to output channels (RFC 7845 §5.1.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,49 +39,54 @@ impl Mapping {
 
 /// An Opus decoder for any channel mapping, mono and stereo included.
 pub struct Decoder {
-	inner: *mut OpusMSDecoder,
-	channels: usize,
+	rate: SampleRate,
+	streams: Vec<Stream>,
+	table: Vec<u8>,
+	scratch: Vec<f32>,
 }
-
-// SAFETY: the decoder state is heap-allocated and owned by this handle alone,
-// and libopus keeps no thread-local state, so it may move across threads.
-unsafe impl Send for Decoder {}
 
 impl Decoder {
 	/// Decode `mapping` to its channels at `sample_rate`, which is 8, 12, 16, 24, or 48 kHz.
 	pub fn new(sample_rate: u32, mapping: &Mapping) -> Result<Self, Error> {
-		let sample_rate = i32::try_from(sample_rate).map_err(|_| Error::BadArg)?;
-		let channels = i32::try_from(mapping.table.len()).map_err(|_| Error::BadArg)?;
-		let mut err = 0;
-		// SAFETY: libopus reads `channels` entries of the table, all of it, and
-		// `err` is a valid out-pointer.
-		let inner = unsafe {
-			opus_multistream_decoder_create(
-				sample_rate,
-				channels,
-				mapping.streams.into(),
-				mapping.coupled.into(),
-				mapping.table.as_ptr(),
-				&mut err,
-			)
-		};
-		Error::check(err)?;
-		if inner.is_null() {
-			return Err(Error::AllocFail);
+		let rate = SampleRate::try_from(sample_rate)?;
+		let streams = usize::from(mapping.streams);
+		let coupled = usize::from(mapping.coupled);
+		let decoded_channels = streams + coupled;
+		if !(1..=255).contains(&mapping.table.len())
+			|| streams == 0
+			|| coupled > streams
+			|| decoded_channels > 255
+			|| mapping
+				.table
+				.iter()
+				.any(|&channel| channel != 255 && usize::from(channel) >= decoded_channels)
+		{
+			return Err(Error::BadArg);
+		}
+		let mut decoders = Vec::new();
+		decoders.try_reserve_exact(streams).map_err(|_| Error::AllocFail)?;
+		for index in 0..streams {
+			decoders.push(Stream::new(rate, if index < coupled { 2 } else { 1 })?);
 		}
 		Ok(Self {
-			inner,
-			channels: mapping.table.len(),
+			rate,
+			streams: decoders,
+			table: mapping.table.clone(),
+			scratch: Vec::new(),
 		})
 	}
 
 	/// Scale the output by `gain` in Q7.8 dB (1/256 dB), as an OpusHead's output gain is.
 	/// Resets keep it.
 	pub fn set_gain(&mut self, gain: i16) -> Result<(), Error> {
-		// SAFETY: `inner` is live and OPUS_SET_GAIN takes one i32.
-		Error::check(unsafe {
-			opus_multistream_decoder_ctl_impl(self.inner, OPUS_SET_GAIN_REQUEST, varargs![i32::from(gain)])
-		})?;
+		let scale = if gain == 0 {
+			1.0
+		} else {
+			celt::exp2(6.488_141e-4 * f32::from(gain))
+		};
+		for stream in &mut self.streams {
+			stream.gain = scale;
+		}
 		Ok(())
 	}
 
@@ -92,28 +97,105 @@ impl Decoder {
 	/// gap takes several calls, each advancing by the count returned. Otherwise
 	/// `pcm` must hold the whole packet, up to 120 ms.
 	pub fn decode_float(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
-		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
-		let frame_size = i32::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
-		// SAFETY: `inner` is live, libopus reads at most `len` bytes of `packet`
-		// (none when it is empty) and writes at most `frame_size * channels`
-		// samples, within `pcm`.
-		let samples =
-			unsafe { opus_multistream_decode_float(self.inner, packet.as_ptr(), len, pcm.as_mut_ptr(), frame_size, 0) };
-		Ok(Error::check(samples)? as usize)
+		let channels = self.table.len();
+		let capacity = pcm.len() / channels;
+		i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
+		i32::try_from(capacity).map_err(|_| Error::BadArg)?;
+		let rate = self.rate as usize;
+		let capacity = capacity.min(rate * 3 / 25);
+		if capacity == 0 {
+			return Err(Error::BadArg);
+		}
+
+		if packet.is_empty() {
+			if !capacity.is_multiple_of(rate / 400) {
+				return Err(Error::BadArg);
+			}
+			return self.decode_streams(std::iter::repeat_n(None, self.streams.len()), capacity, pcm);
+		}
+		if self.streams.len() == 1 {
+			let parsed = Packet::parse(packet)?;
+			let samples = parsed.samples(self.rate);
+			if samples > capacity {
+				return Err(Error::BufferTooSmall);
+			}
+			return self.decode_streams(std::iter::once(Some(&parsed)), samples, pcm);
+		}
+
+		// Validate every elementary packet and their common duration before decoding any.
+		let mut rest = packet;
+		let mut packets: Vec<Packet<'_>> = Vec::with_capacity(self.streams.len());
+		let mut samples = 0;
+		for index in 0..self.streams.len() {
+			let parsed = if index + 1 == self.streams.len() {
+				Packet::parse(rest)?
+			} else {
+				Packet::parse_self_delimited(rest)?
+			};
+			let duration = parsed.samples(self.rate);
+			if index != 0 && duration != samples {
+				return Err(Error::InvalidPacket);
+			}
+			samples = duration;
+			rest = &rest[parsed.packet_bytes()..];
+			packets.push(parsed);
+		}
+		if samples > capacity {
+			return Err(Error::BufferTooSmall);
+		}
+		self.decode_streams(packets.iter().map(Some), samples, pcm)
+	}
+
+	fn decode_streams<'a>(
+		&mut self,
+		packets: impl Iterator<Item = Option<&'a Packet<'a>>>,
+		samples: usize,
+		pcm: &mut [f32],
+	) -> Result<usize, Error> {
+		let channels = self.table.len();
+		let pcm = &mut pcm[..samples * channels];
+		let mut first = 0;
+		for (stream, packet) in self.streams.iter_mut().zip(packets) {
+			let end = first + stream.channels;
+			let needed = samples * stream.channels;
+			if self.scratch.len() < needed {
+				self.scratch
+					.try_reserve_exact(needed - self.scratch.len())
+					.map_err(|_| Error::AllocFail)?;
+				self.scratch.resize(needed, 0.0);
+			}
+			let scratch = &mut self.scratch[..needed];
+			stream.decode(packet, scratch, false)?;
+			for (channel, &source) in self.table.iter().enumerate() {
+				let source = usize::from(source);
+				if (first..end).contains(&source) {
+					let source = source - first;
+					for (out, input) in pcm
+						.chunks_exact_mut(channels)
+						.zip(scratch.chunks_exact(stream.channels))
+					{
+						out[channel] = input[source];
+					}
+				}
+			}
+			first = end;
+		}
+		for (channel, &source) in self.table.iter().enumerate() {
+			if source == 255 {
+				for out in pcm.chunks_exact_mut(channels) {
+					out[channel] = 0.0;
+				}
+			}
+		}
+		Ok(samples)
 	}
 
 	/// Forget all history, as if newly created, keeping the gain.
 	pub fn reset(&mut self) -> Result<(), Error> {
-		// SAFETY: `inner` is live and OPUS_RESET_STATE takes no arguments.
-		Error::check(unsafe { opus_multistream_decoder_ctl_impl(self.inner, OPUS_RESET_STATE, varargs![]) })?;
+		for stream in &mut self.streams {
+			stream.reset();
+		}
 		Ok(())
-	}
-}
-
-impl Drop for Decoder {
-	fn drop(&mut self) {
-		// SAFETY: `inner` is live and nothing else aliases it.
-		unsafe { opus_multistream_decoder_destroy(self.inner) };
 	}
 }
 

@@ -44,7 +44,3 @@ bandwidth/bitrate selection) is verified in
     [encoder](/quest/m1/opus-safe/encoder.md).
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Switch kodecs-opus decoding to the safe libopus 1.6.1 port](/quest/m1/opus-safe/decoder.md) - establishes the safe 1.6.1 decoder (bit-exact oracle for round-trip checks) and shared SILK primitives

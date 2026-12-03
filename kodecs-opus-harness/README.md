@@ -11,18 +11,15 @@ the safe Rust port.
 `just test` runs:
 
 - `tests/decode.rs`: kodecs-opus decodes the streams moq-audio's encoder produces (SILK,
-  hybrid, CELT; mono, stereo, 5.1; DTX; 10, 20, 40, and 60 ms) exactly as C libopus 1.3.1 does,
+  hybrid, CELT; mono, stereo, 5.1; DTX; 10, 20, 40, and 60 ms) exactly as C libopus 1.6.1 does,
   clean, through isolated, burst, and long losses, across a reset, and with an output gain.
 - `tests/encode.rs`: kodecs-opus encodes moq-audio's settings into the same packets as C
   libopus 1.3.1.
 - `tests/vectors.rs`: kodecs-opus passes RFC 8251's test vectors under `opus_compare`, mono and
-  stereo, and decodes them exactly as C libopus 1.3.1 does.
-- `libopus::packet_tests`: the staged safe parser matches libopus 1.6.1 on packet framing
-  and TOC metadata.
-- `tests/celt.rs`: the staged safe CELT decoder decodes the CELT-only streams, vectors, and
-  random CELT packets exactly as C libopus 1.6.1 does, at every output rate and channel count.
-- `tests/silk.rs`: the staged safe SILK decoder decodes SILK-only streams, RFC 8251's SILK
-  vectors, and random SILK packets, clean and lost, exactly as C libopus 1.6.1 does.
+  stereo, and decodes them exactly as C libopus 1.6.1 does.
+- `libopus::packet_tests`: public packet helpers match libopus 1.6.1 on frame sizes and duration.
+- `tests/random.rs`: random packets and losses decode alike in both, at every output rate and
+  with mono or stereo output.
 - `fuzz::tests`: the committed fuzz regressions and seeds decode alike in both.
 
 The streams are generated speech and music (`src/stream.rs`), encoded by C libopus 1.3.1, so
@@ -33,7 +30,7 @@ the tests need no recorded audio.
 ```bash
 cargo run --release -p kodecs-opus-harness --example report  # every implementation against its C release
 cargo bench -p kodecs-opus-harness --bench opus              # swole benchmarks, decode and encode
-just fuzz opus_decode                                        # kodecs-opus's decoder against C 1.3.1
+just fuzz opus_decode                                        # kodecs-opus's decoder against C 1.6.1
 ```
 
 The benchmarks are swole `#[bench]` targets, one case per implementation and stream, each a

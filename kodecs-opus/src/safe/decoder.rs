@@ -1,0 +1,321 @@
+//! The scalar float Opus stream decoder, from libopus 1.6.1's src/opus_decoder.c.
+//! Copyright (c) 2010-2011 Xiph.Org Foundation and Skype Limited.
+
+use super::celt::{self, Frame, WINDOW};
+use super::packet::{Bandwidth, Mode, Packet, SampleRate, Toc};
+use super::{range, silk, soft_clip, Error};
+
+const MAX_5_MS_STEREO: usize = 2 * 48_000 / 200;
+const MAX_10_MS_STEREO: usize = 2 * 48_000 / 100;
+const SILK_BANDS: usize = 17;
+
+/// A single mono or coupled stream inside a multistream decoder.
+pub(super) struct Stream {
+	pub(super) channels: usize,
+	pub(super) gain: f32,
+	rate: usize,
+	celt: celt::Decoder,
+	silk: silk::Decoder,
+	silk_control: silk::Control,
+	frame_size: usize,
+	stream_channels: usize,
+	previous_mode: Option<Mode>,
+	/// The previous frame ended with SILK-to-CELT redundancy. CELT now owns the overlap.
+	previous_redundancy: bool,
+	clip_memory: [f32; 2],
+}
+
+impl Stream {
+	pub(super) fn new(rate: SampleRate, channels: usize) -> Result<Self, Error> {
+		let celt = celt::Decoder::new(rate, channels)?;
+		let rate = rate as usize;
+		Ok(Self {
+			channels,
+			gain: 1.0,
+			rate,
+			celt,
+			silk: silk::Decoder::new(),
+			silk_control: silk::Control {
+				api_channels: channels,
+				api_rate: rate as i32,
+				internal_channels: 0,
+				internal_rate: 0,
+				payload_ms: 0,
+			},
+			frame_size: rate / 400,
+			stream_channels: channels,
+			previous_mode: None,
+			previous_redundancy: false,
+			clip_memory: [0.0; 2],
+		})
+	}
+
+	pub(super) fn reset(&mut self) {
+		self.celt.reset();
+		self.silk.reset();
+		self.frame_size = self.rate / 400;
+		self.stream_channels = self.channels;
+		self.previous_mode = None;
+		self.previous_redundancy = false;
+		self.clip_memory = [0.0; 2];
+	}
+
+	/// Decode a validated packet, or fill `pcm` with concealment when the packet was lost.
+	pub(super) fn decode(&mut self, packet: Option<&Packet<'_>>, pcm: &mut [f32], clip: bool) -> Result<(), Error> {
+		let Some(packet) = packet else {
+			return self.conceal(pcm);
+		};
+		let toc = packet.toc();
+		self.frame_size = pcm.len() / self.channels / packet.frames().len();
+		self.stream_channels = toc.channels();
+		for (frame, out) in packet
+			.frames()
+			.zip(pcm.chunks_exact_mut(self.frame_size * self.channels))
+		{
+			if frame.len() <= 1 {
+				// A zero- or one-byte payload triggers DTX using the previous mode. Still use
+				// the new TOC's frame size and channel count, as for any received packet.
+				self.conceal(out)?;
+			} else {
+				self.decode_frame(Some((toc, frame)), out)?;
+			}
+		}
+		if clip {
+			soft_clip::apply(pcm, &mut self.clip_memory[..self.channels]);
+		} else {
+			self.clip_memory.fill(0.0);
+		}
+		Ok(())
+	}
+
+	fn conceal(&mut self, pcm: &mut [f32]) -> Result<(), Error> {
+		let mut written = 0;
+		while written < pcm.len() {
+			written += self.decode_frame(None, &mut pcm[written..])? * self.channels;
+		}
+		Ok(())
+	}
+
+	/// Decode one Opus frame, or conceal part of a loss. The caller fills any remaining gap.
+	fn decode_frame(&mut self, coded: Option<(Toc, &[u8])>, pcm: &mut [f32]) -> Result<usize, Error> {
+		let f20 = self.rate / 50;
+		let (f10, f5, f2_5) = (f20 / 2, f20 / 4, f20 / 8);
+		let mut samples = (pcm.len() / self.channels).min(self.frame_size);
+		let mode = if let Some((toc, _)) = coded {
+			toc.mode()
+		} else {
+			let Some(previous) = self.previous_mode else {
+				pcm[..samples * self.channels].fill(0.0);
+				return Ok(samples);
+			};
+			let mode = if self.previous_redundancy { Mode::Celt } else { previous };
+			// Both codecs conceal at most 20 ms at once. CELT also rounds 7.5 ms down to
+			// 5 ms, whereas SILK can generate 10 ms and copy only the requested prefix.
+			samples = match samples {
+				n if n >= f20 => f20,
+				n if n > f10 => f10,
+				n if n < f10 && n > f5 && mode != Mode::Silk => f5,
+				n => n,
+			};
+			mode
+		};
+		let pcm = &mut pcm[..samples * self.channels];
+
+		let mut transition = coded.is_some()
+			&& self.previous_mode.is_some_and(|previous| {
+				if mode == Mode::Celt {
+					previous != Mode::Celt && !self.previous_redundancy
+				} else {
+					previous == Mode::Celt
+				}
+			});
+		let mut transition_pcm = [0.0; MAX_5_MS_STEREO];
+		let transition_pcm = &mut transition_pcm[..f5.min(samples) * self.channels];
+		if transition && mode == Mode::Celt {
+			self.decode_frame(None, transition_pcm)?;
+		}
+
+		let mut range = coded.map(|(_, data)| range::Decoder::new(data));
+		if mode != Mode::Celt {
+			if self.previous_mode == Some(Mode::Celt) {
+				self.silk.reset();
+			}
+			if let Some((toc, _)) = coded {
+				self.silk_control.internal_channels = self.stream_channels;
+				self.silk_control.internal_rate = match toc.bandwidth() {
+					Bandwidth::Narrow => 8000,
+					Bandwidth::Medium => 12000,
+					_ => 16000,
+				};
+			}
+			self.decode_silk(range.as_mut(), pcm, samples)?;
+		}
+
+		let mut celt_frame = Frame::Lost;
+		let mut redundancy = None;
+		if let (Some((_, data)), Some(range)) = (coded, &mut range) {
+			if let Some((celt_to_silk, bytes)) = redundancy_header(mode, range, data.len()) {
+				if let Some(len) = data
+					.len()
+					.checked_sub(bytes)
+					.filter(|&len| len * 8 >= range.tell() as usize)
+				{
+					range.truncate(len);
+					redundancy = Some((celt_to_silk, &data[len..]));
+					transition = false;
+				} else {
+					// A malformed size is handled like an empty CELT layer in libopus.
+					range.truncate(0);
+				}
+			}
+			celt_frame = Frame::Coded(range);
+		}
+		if transition && mode != Mode::Celt {
+			self.decode_frame(None, transition_pcm)?;
+		}
+
+		if let Some((toc, _)) = coded {
+			self.celt.set_end_band(match toc.bandwidth() {
+				Bandwidth::Narrow => 13,
+				Bandwidth::Medium | Bandwidth::Wide => 17,
+				Bandwidth::SuperWide => 19,
+				Bandwidth::Full => 21,
+			});
+		}
+		self.celt.set_stream_channels(self.stream_channels);
+
+		let mut redundant_pcm = [0.0; MAX_5_MS_STEREO];
+		let split = f2_5 * self.channels;
+		let redundant_pcm = &mut redundant_pcm[..2 * split];
+		if let Some((true, data)) = redundancy {
+			self.celt.set_start_band(0);
+			// Only the primary layer's error is reported by libopus. CELT still writes the
+			// redundancy audio when its bit budget is exhausted.
+			let _ = self
+				.celt
+				.decode(Frame::Coded(&mut range::Decoder::new(data)), redundant_pcm, f5, false);
+		}
+
+		self.celt
+			.set_start_band(if mode == Mode::Celt { 0 } else { SILK_BANDS });
+		let celt_result = if mode != Mode::Silk {
+			if self.previous_mode.is_some_and(|previous| previous != mode) && !self.previous_redundancy {
+				self.celt.reset();
+			}
+			self.celt.decode(celt_frame, pcm, samples.min(f20), mode != Mode::Celt)
+		} else {
+			// Let the CELT MDCT fade out the last hybrid frame's overlap.
+			if self.previous_mode == Some(Mode::Hybrid)
+				&& !(self.previous_redundancy && matches!(redundancy, Some((true, _))))
+			{
+				self.celt.set_start_band(0);
+				let _ = self
+					.celt
+					.decode(Frame::Coded(&mut range::Decoder::new(&[0xff; 2])), pcm, f2_5, true);
+			}
+			Ok(samples)
+		};
+
+		if let Some((celt_to_silk, data)) = redundancy {
+			if !celt_to_silk {
+				self.celt.reset();
+				self.celt.set_start_band(0);
+				let _ = self
+					.celt
+					.decode(Frame::Coded(&mut range::Decoder::new(data)), redundant_pcm, f5, false);
+				let tail = pcm.len() - split;
+				self.fade(&mut pcm[tail..], &redundant_pcm[split..], true);
+			} else if self.previous_mode != Some(Mode::Silk) || self.previous_redundancy {
+				pcm[..split].copy_from_slice(&redundant_pcm[..split]);
+				self.fade(&mut pcm[split..2 * split], &redundant_pcm[split..], false);
+			}
+		}
+		if transition {
+			if samples >= f5 {
+				pcm[..split].copy_from_slice(&transition_pcm[..split]);
+				self.fade(&mut pcm[split..2 * split], &transition_pcm[split..], false);
+			} else {
+				self.fade(&mut pcm[..split], transition_pcm, false);
+			}
+		}
+
+		if self.gain != 1.0 {
+			for sample in pcm {
+				*sample *= self.gain;
+			}
+		}
+		self.previous_mode = Some(mode);
+		self.previous_redundancy = matches!(redundancy, Some((false, _)));
+		celt_result.map(|_| samples)
+	}
+
+	fn decode_silk(
+		&mut self,
+		mut range: Option<&mut range::Decoder<'_>>,
+		pcm: &mut [f32],
+		samples: usize,
+	) -> Result<(), Error> {
+		let f10 = self.rate / 100;
+		self.silk_control.payload_ms = (1000 * samples / self.rate).max(10) as u32;
+		let mut scratch = [0.0; MAX_10_MS_STEREO];
+		let out: &mut [f32] = if samples < f10 { &mut scratch } else { pcm };
+		let mut done = 0;
+		while done < samples {
+			let offset = done * self.channels;
+			match self
+				.silk
+				.decode(&self.silk_control, done == 0, range.as_deref_mut(), &mut out[offset..])
+			{
+				Ok(n) => done += n,
+				Err(_) if range.is_none() => {
+					// A concealment failure is silent, and never fatal.
+					out[offset..samples * self.channels].fill(0.0);
+					break;
+				}
+				Err(_) => return Err(Error::Internal),
+			}
+		}
+		if samples < f10 {
+			pcm.copy_from_slice(&scratch[..pcm.len()]);
+		}
+		Ok(())
+	}
+
+	fn fade(&self, pcm: &mut [f32], other: &[f32], toward_other: bool) {
+		let step = 48_000 / self.rate;
+		for (index, (pcm, other)) in pcm
+			.chunks_exact_mut(self.channels)
+			.zip(other.chunks_exact(self.channels))
+			.enumerate()
+		{
+			let window = WINDOW[index * step];
+			let weight = window * window;
+			for (sample, &other) in pcm.iter_mut().zip(other) {
+				let (from, to) = if toward_other {
+					(*sample, other)
+				} else {
+					(other, *sample)
+				};
+				*sample = weight * to + (1.0 - weight) * from;
+			}
+		}
+	}
+}
+
+/// The direction and length of an optional redundant CELT frame at the end of the payload.
+fn redundancy_header(mode: Mode, range: &mut range::Decoder<'_>, len: usize) -> Option<(bool, usize)> {
+	let hybrid = mode == Mode::Hybrid;
+	if mode == Mode::Celt || range.tell() as usize + 17 + 20 * usize::from(hybrid) > len * 8 {
+		return None;
+	}
+	if hybrid && !range.bit_logp(12) {
+		return None;
+	}
+	let celt_to_silk = range.bit_logp(1);
+	let bytes = if hybrid {
+		range.uint(256) as usize + 2
+	} else {
+		len - (range.tell() as usize).div_ceil(8)
+	};
+	Some((celt_to_silk, bytes))
+}

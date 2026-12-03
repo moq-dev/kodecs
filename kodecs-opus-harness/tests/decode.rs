@@ -1,5 +1,5 @@
 //! kodecs-opus decodes moq-audio's streams, clean, lost, and reset, bit for bit as C libopus
-//! 1.3.1 does.
+//! 1.6.1 does.
 
 use kodecs_opus_harness::stream::{Mode, SPECS, Stream};
 use kodecs_opus_harness::{Diff, Implementation, Pattern, Version, decode};
@@ -43,7 +43,7 @@ fn streams_match_libopus() {
 			.chain([(Pattern::Clean, -300)]);
 		for (pattern, gain) in runs {
 			let config = stream.decoder(gain);
-			let mut reference = Implementation::Libopus(Version::V1_3_1).decoder(&config).unwrap();
+			let mut reference = Implementation::Libopus(Version::V1_6_1).decoder(&config).unwrap();
 			let mut ours = Implementation::KodecsOpus.decoder(&config).unwrap();
 			let expected = decode(reference.as_mut(), channels, &stream.packets, pattern).unwrap();
 			let actual = decode(ours.as_mut(), channels, &stream.packets, pattern).unwrap();

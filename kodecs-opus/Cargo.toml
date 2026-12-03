@@ -6,7 +6,7 @@ edition = "2021"
 license = "BSD-3-Clause"
 rust-version.workspace = true
 
-description = "Opus encoding and decoding through libopus 1.3.1 transpiled to Rust, forked from unsafe-libopus 0.2.0 with SILK concealment and DTX fixed"
+description = "Opus decoding in safe Rust from libopus 1.6.1, with a c2rust libopus 1.3.1 encoder"
 repository.workspace = true
 readme = "README.md"
 
@@ -17,8 +17,6 @@ categories = ["multimedia::audio", "multimedia::encoding"]
 # Prints the encoder's range coder calls, tonality analysis, and prefilter state, for finding
 # where an encode diverges from C libopus.
 ent-dump = ["dep:hex"]
-# Temporary access for the 1.6.1 reference harness.
-unstable = []
 
 [dependencies]
 hex = { version = "0.4.3", optional = true }
