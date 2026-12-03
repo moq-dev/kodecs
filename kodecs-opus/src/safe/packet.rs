@@ -1,5 +1,6 @@
-//! Opus packet framing, including the self-delimited form used by multistream.
-//! Copyright (c) 2011 Xiph.Org Foundation and Skype Limited, 2024 Arm Limited.
+//! Reading Opus packets (RFC 6716 §3) without decoding them.
+
+// Copyright (c) 2011 Xiph.Org Foundation and Skype Limited, 2024 Arm Limited.
 
 pub(super) use super::config::{Bandwidth, Mode, SampleRate};
 use super::Error;

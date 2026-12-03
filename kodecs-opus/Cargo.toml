@@ -17,6 +17,8 @@ categories = ["multimedia::audio", "multimedia::encoding"]
 # Prints the encoder's range coder calls, tonality analysis, and prefilter state, for finding
 # where an encode diverges from C libopus.
 ent-dump = ["dep:hex"]
+# Reserved for manifests that still enable the previous decoder staging feature.
+unstable = []
 
 [dependencies]
 hex = { version = "0.4.3", optional = true }

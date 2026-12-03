@@ -2,7 +2,7 @@
 //! 1.6.1 does.
 
 use kodecs_opus_harness::stream::{Mode, SPECS, Stream};
-use kodecs_opus_harness::{Diff, Implementation, Pattern, Version, decode};
+use kodecs_opus_harness::{DecoderConfig, Diff, Implementation, Mapping, Pattern, Version, decode};
 
 /// Each stream codes in the mode it is named for, its DTX packets are present, and frames
 /// longer than one Opus frame holds pack several to a packet.
@@ -30,28 +30,54 @@ fn check_stream(stream: &Stream) {
 	}
 }
 
+fn output_configs(stream: &Stream) -> Vec<DecoderConfig> {
+	let native = stream.decoder(0);
+	let mut configs = Vec::new();
+	if stream.mapping.streams == 1 {
+		for sample_rate in [8_000, 12_000, 16_000, 24_000, 48_000] {
+			for channels in [1, 2] {
+				let config = DecoderConfig {
+					sample_rate,
+					mapping: Mapping::family0(channels).unwrap(),
+					gain: 0,
+				};
+				if config != native {
+					configs.push(config);
+				}
+			}
+		}
+	}
+	configs.push(native);
+	configs
+}
+
 #[test]
 fn streams_match_libopus() {
 	let mut failures = Vec::new();
 	for spec in SPECS {
 		let stream = spec.reference();
 		check_stream(stream);
-		let channels = stream.mapping.table.len();
-		let runs = Pattern::ALL
-			.map(|pattern| (pattern, 0))
-			.into_iter()
-			.chain([(Pattern::Clean, -300)]);
-		for (pattern, gain) in runs {
-			let config = stream.decoder(gain);
-			let mut reference = Implementation::Libopus(Version::V1_6_1).decoder(&config).unwrap();
-			let mut ours = Implementation::KodecsOpus.decoder(&config).unwrap();
-			let expected = decode(reference.as_mut(), channels, &stream.packets, pattern).unwrap();
-			let actual = decode(ours.as_mut(), channels, &stream.packets, pattern).unwrap();
-			let diff = Diff::new(&expected, &actual);
-			if !diff.exact() {
-				failures.push(format!("{spec} {pattern} gain {gain}: {diff}"));
+		for config in output_configs(stream) {
+			for pattern in Pattern::ALL {
+				compare(stream, &config, pattern, &mut failures);
 			}
 		}
+		compare(stream, &stream.decoder(-300), Pattern::Clean, &mut failures);
 	}
 	assert!(failures.is_empty(), "decodes differ:\n{}", failures.join("\n"));
+}
+
+fn compare(stream: &Stream, config: &DecoderConfig, pattern: Pattern, failures: &mut Vec<String>) {
+	let channels = config.mapping.table.len();
+	let mut reference = Implementation::Libopus(Version::V1_6_1).decoder(config).unwrap();
+	let mut ours = Implementation::KodecsOpus.decoder(config).unwrap();
+	let expected = decode(reference.as_mut(), channels, &stream.packets, pattern).unwrap();
+	let actual = decode(ours.as_mut(), channels, &stream.packets, pattern).unwrap();
+	let diff = Diff::new(&expected, &actual);
+	if !diff.exact() {
+		failures.push(format!(
+			"{} {channels}ch at {} Hz {pattern} gain {}: {diff}",
+			stream.spec, config.sample_rate, config.gain
+		));
+	}
 }

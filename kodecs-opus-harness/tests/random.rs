@@ -44,7 +44,7 @@ fn random_packets_match_libopus() {
 					std::iter::once(toc).chain((0..len).map(|_| next() as u8)).collect()
 				};
 				let room = if packet.is_empty() {
-					if last > 0 && roll & 1 != 0 {
+					if last > 0 && roll & 2 != 0 {
 						// A loss can span a different duration than the previous packet.
 						(1 + (roll >> 32) as usize % 48) * sample_rate as usize / 400
 					} else {
