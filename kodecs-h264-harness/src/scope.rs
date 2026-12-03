@@ -59,7 +59,10 @@ mod tests {
 		let (_, sps) = nal_units(&stream)
 			.find(|(_, nal)| NaluType::new(nal[0] & 0x1f) == NaluType::Sps)
 			.unwrap();
-		assert!(matches!(sps[1], 66 | 77), "the fixture's SPS has no High-profile syntax");
+		assert!(
+			matches!(sps[1], 66 | 77),
+			"the fixture's SPS has no High-profile syntax"
+		);
 		let profile_idc = sps.as_ptr() as usize - stream.as_ptr() as usize + 1;
 
 		// The same SPS as Extended profile, whose syntax Baseline and Main share.

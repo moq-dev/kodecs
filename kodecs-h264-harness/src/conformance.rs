@@ -76,7 +76,10 @@ impl Archive {
 	pub fn open(stream: Stream) -> Result<Self> {
 		let path = input(&format!("h264-{}", stream.name))?.join("archive.zip");
 		if !path.is_file() {
-			return Err(Error::Missing(format!("{} is missing: run `just fetch`", path.display())));
+			return Err(Error::Missing(format!(
+				"{} is missing: run `just fetch`",
+				path.display()
+			)));
 		}
 		Ok(Self { stream, path })
 	}
