@@ -34,7 +34,7 @@ It lived in [moq-dev/vaapi](https://github.com/moq-dev/vaapi) through 0.2.1.
   Checked on Intel Meteor Lake (iHD 26.1.5) by decoding with ffmpeg: luma
   above 35 dB PSNR against the source, and RGB converted to BT.601 and BT.709
   to within a few code values. Run these tests for both codecs with
-  `cargo test -p kodecs-vaapi --lib -- --ignored` on a VA-API host with FFmpeg. Both codecs pass them on Intel
+  `just vaapi`, which runs them on each Intel and AMD render node in turn. Both codecs pass them on Intel
   Arrow Lake (iHD 26.3.5) and AMD Radeon RX 9070 (radeonsi, Mesa 26.2.5),
   where the stream also holds within a quarter of its bitrate from 2 Mbps down
   to 250 kbps.

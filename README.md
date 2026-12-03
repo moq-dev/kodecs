@@ -26,9 +26,12 @@ nix develop --command just verify # Verus proofs, Linux only
 nix develop --command just ci     # all of the above: what the merge queue runs
 nix develop --command just fix    # fix what the checks can
 nix develop --command just v4l2   # kodecs-v4l's tests against the vivid virtual camera
+nix develop --command just vaapi  # kodecs-vaapi's tests on each Intel and AMD GPU
 ```
 
 `just v4l2` needs Linux with the `vivid` module loaded (`sudo modprobe vivid`) and read-write access to its `/dev/video*` nodes; without them the tests fail.
+
+`just vaapi` needs Linux with an Intel or AMD render node under `/dev/dri`, and brings its own libva, drivers, and FFmpeg from nixpkgs; without a node the tests fail.
 
 On Windows, which has no Nix, run the same `just` recipes from Git Bash with the MSVC Rust toolchain plus `quest`, `just`, `cargo-shear`, and `cargo-sort` on PATH, at the versions the Nightly workflow's `windows` job pins. For `just fuzz`, also run `rustup toolchain install nightly` and `cargo install --locked cargo-fuzz`, and install Visual Studio's C++ AddressSanitizer component.
 

@@ -128,8 +128,24 @@
               '';
             };
 
-        devShells.default = dev-shell [ ];
-        devShells.bench = dev-shell [ swole.packages.${system}.default ];
+        devShells = {
+          default = dev-shell [ ];
+          bench = dev-shell [ swole.packages.${system}.default ];
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # `just vaapi`'s libva, VA-API drivers, and FFmpeg, from nixpkgs because a
+          # distro's may leave H.264 and H.265 out (Fedora's Mesa and FFmpeg do), and
+          # the shell's loader cannot dlopen a non-NixOS host's libva anyway.
+          vaapi = (dev-shell [ pkgs.ffmpeg-full ]).overrideAttrs (old: {
+            env = old.env // {
+              # kodecs-vaapi dlopens libva by soname, as it does on a user's machine.
+              LD_LIBRARY_PATH = "${pkgs.lib.getLib pkgs.libva}/lib";
+              LIBVA_DRIVERS_PATH = pkgs.lib.concatMapStringsSep ":" (driver: "${driver}/lib/dri") (
+                [ pkgs.mesa ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isx86_64 pkgs.intel-media-driver
+              );
+            };
+          });
+        };
       }
     );
 }
