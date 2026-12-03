@@ -5,7 +5,7 @@
 # ./bindgen.sh`). Bump the tag to move the bindings to a newer libva.
 #
 # The C types the bindings use are fixed-width or symbolic (`c_char`), so one
-# file serves every target. The exception is libva's own: two VPP structs pad to
+# file serves every target. The exception is libva's own: its VPP structs pad to
 # a constant size with a reserved array whose length depends on the pointer
 # width, so both layouts are generated and the lines that differ go under a cfg.
 set -euo pipefail

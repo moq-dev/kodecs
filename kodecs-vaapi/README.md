@@ -65,7 +65,7 @@ It lived in [moq-dev/vaapi](https://github.com/moq-dev/vaapi) through 0.2.1.
   checked in, so building the crate needs **no libclang, no libva-dev, and no
   build script**, and the pinned version means a system libva bump can't drift
   the bindings. The file is portable: fixed-width C types, no layout tests, and
-  the two VPP structs whose padding libva sizes by pointer width carry both
+  any VPP struct whose padding libva sizes by pointer width carries both
   layouts under a `cfg`.
 - **Loads system libva at runtime on Linux.** The generated `Va` function table
   loads `libva` / `libva-drm` with `libloading`. Building needs no system libva,
