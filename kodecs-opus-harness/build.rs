@@ -160,6 +160,11 @@ impl Target {
 			build.flag("/fp:precise");
 		} else {
 			build.flag("-ffp-contract=off").flag("-fvisibility=hidden");
+			if std::env::var("CARGO_CFG_SANITIZE").is_ok_and(|flags| flags.split(',').any(|flag| flag == "address")) {
+				// cc adds AddressSanitizer to C builds by default when Rust enables it.
+				// A shared library linked by GCC would load a second ASan runtime.
+				build.flag("-fno-sanitize=address");
+			}
 		}
 		build
 	}
