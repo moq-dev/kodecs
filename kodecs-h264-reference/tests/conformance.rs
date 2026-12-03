@@ -62,7 +62,7 @@ fn archives() -> &'static [Archive] {
 	ARCHIVES.get_or_init(|| {
 		conformance::streams()
 			.into_iter()
-			.map(|stream| Archive::open(stream).unwrap_or_else(|err| panic!("{}: {err}", stream.name())))
+			.map(|stream| Archive::open(stream).unwrap_or_else(|err| panic!("{}: {err}", stream.name)))
 			.collect()
 	})
 }
@@ -72,7 +72,7 @@ fn archives() -> &'static [Archive] {
 fn check<D: Decoder>(new: impl Fn() -> Result<D>, fails: &[&str]) {
 	let mut unexpected = Vec::new();
 	for archive in archives() {
-		let name = archive.stream.name();
+		let name = archive.stream.name;
 		let result = new().and_then(|mut decoder| archive.check(&mut decoder));
 		match (result, fails.contains(&name)) {
 			(Ok(_), false) | (Err(_), true) => {}

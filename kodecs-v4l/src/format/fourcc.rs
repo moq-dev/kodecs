@@ -22,19 +22,6 @@ impl FourCC {
 	pub fn new(repr: &[u8; 4]) -> FourCC {
 		FourCC { repr: *repr }
 	}
-
-	/// Returns the string representation of a four character code
-	///
-	/// # Example
-	///
-	/// ```
-	/// use kodecs_v4l::format::FourCC;
-	/// let fourcc = FourCC::new(b"YUYV");
-	/// let str = fourcc.str().unwrap();
-	/// ```
-	pub fn str(&self) -> Result<&str, str::Utf8Error> {
-		str::from_utf8(&self.repr)
-	}
 }
 
 impl fmt::Display for FourCC {

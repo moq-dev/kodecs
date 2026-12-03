@@ -1,47 +1,36 @@
 #![warn(missing_docs)]
 
-//! H.264 bitstream syntax: NAL units, sequence parameter sets with their VUI and HRD,
-//! picture parameter sets, and slice headers, read and written.
+//! H.264 bitstream syntax for progressive 8-bit 4:2:0 streams: NAL units, sequence parameter
+//! sets with their VUI and HRD, picture parameter sets, and slice headers, read and written.
 //!
-//! Section numbers refer to ITU-T H.264 (08/2024). The parsing and writing started as
-//! [discord/cros-codecs](https://github.com/discord/cros-codecs) (BSD-3-Clause), a fork of
-//! ChromiumOS's cros-codecs, and was made to refuse malformed input with an [`Error`] instead
-//! of panicking, since a bitstream is untrusted.
+//! Section numbers refer to ITU-T H.264 (08/2024). Parsing refuses malformed input, and input
+//! beyond its level's limits or the supported scope, with an [`Error`] instead of panicking,
+//! since a bitstream is untrusted. [`SpsMetadata`] reads catalog fields from any SPS,
+//! interlaced and high bit depth included.
 //!
 //! ```
 //! // libx264's Constrained Baseline SPS for 64x64 pictures at 30 fps.
-//! let sps = kodecs_h264::Sps::parse(&[
-//!     0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
-//!     0xf0, 0x3c, 0x48, 0x99, 0x20,
-//! ])?;
-//! assert_eq!((sps.width(), sps.height()), (64, 64));
-//! assert!(sps.frame_mbs_only_flag);
-//! assert_eq!(sps.vui_parameters.time_scale, 60);
+//! let sps = kodecs_h264::Sps::parse(
+//!     &[
+//!         0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x26, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03,
+//!         0x00, 0xf0, 0x3c, 0x48, 0x99, 0x20,
+//!     ],
+//!     1 << 20,
+//! )?;
+//! assert_eq!((sps.width_mbs, sps.height_mbs), (4, 4));
+//! assert_eq!(sps.vui.and_then(|vui| vui.timing).map(|t| t.time_scale), Some(60));
 //! # Ok::<(), kodecs_h264::Error>(())
 //! ```
 
-mod bits;
-mod error;
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub mod fuzz;
-mod nal;
-mod parser;
-mod write;
+mod syntax;
 
-pub use bits::{BitReader, escape, unescape};
-pub use error::{Error, Result};
-pub use nal::{Nalu, NaluHeader, NaluType};
-pub use parser::{
-	Field, Hrd, Level, MaxLongTermFrameIdx, Parser, Point, Pps, PpsBuilder, PredWeightTable, Profile, Rect,
-	RefPicListModification, RefPicMarking, RefPicMarkingInner, Slice, SliceHeader, SliceHeaderBuilder, SliceType, Sps,
-	SpsBuilder, Vui,
-};
+pub use syntax::*;
 
 #[cfg(test)]
 mod tests {
-	use std::io::Cursor;
-
 	use super::*;
 
 	/// The streams under `tests/data`, from libx264 and openh264.
@@ -54,24 +43,16 @@ mod tests {
 		"seq_64x64_pattern_5f.h264",
 	];
 
-	/// Every slice of every fixture parses, against the parameter sets before it.
+	/// Every NAL unit of every fixture parses, slices against the parameter sets before them.
 	#[test]
 	fn fixtures_parse() {
 		for name in FIXTURES {
 			let data = std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-			let mut parser = Parser::default();
-			let mut cursor = Cursor::new(&data[..]);
+			let mut parser = Parser::new(1 << 20);
+			let mut stream = &data[..];
 			let mut slices = 0;
-			while let Ok(nalu) = Nalu::next(&mut cursor) {
-				match nalu.header.type_ {
-					NaluType::Sps => drop(parser.parse_sps(&nalu).unwrap()),
-					NaluType::Pps => drop(parser.parse_pps(&nalu).unwrap()),
-					kind if kind.is_slice() => {
-						parser.parse_slice_header(nalu).unwrap();
-						slices += 1;
-					}
-					_ => {}
-				}
+			while let Some(unit) = parser.next(&mut stream).unwrap() {
+				slices += usize::from(matches!(unit, Unit::Slice(_)));
 			}
 			assert!(slices > 0, "{name} holds slices");
 		}

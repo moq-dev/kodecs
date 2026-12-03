@@ -4,13 +4,14 @@
 //! encoder API. This module also defines builders for some of the parameter
 //! structs used by the interface.
 
+use crate::LoadError;
 use std::{ffi::c_void, ptr, sync::Arc};
 
 use cudarc::driver::CudaContext;
 
 use super::{
-	api::{self, EncodeAPI, LoadError},
-	result::{EncodeError, ErrorKind},
+	api::{self, EncodeAPI},
+	result::{EncodeError, ErrorKind, StatusExt},
 	session::Session,
 };
 use crate::sys::nvEncodeAPI::{
@@ -29,9 +30,6 @@ use crate::sys::nvEncodeAPI::{
 /// 5. Close the encoding session and clean up.
 ///
 /// With this wrapper cleanup is performed automatically.
-/// To do the other steps this struct provides associated functions
-/// such as [`Encoder::get_encode_guids`] or
-/// [`Encoder::get_supported_input_formats`].
 ///
 /// Once the configuration is completed, a session should be initialized with
 /// [`Encoder::start_session`] to get a [`Session`].
@@ -43,9 +41,8 @@ use crate::sys::nvEncodeAPI::{
 pub struct Encoder {
 	pub(crate) ptr: *mut c_void,
 	pub(crate) api: &'static EncodeAPI,
-	// Keeps the CUDA context the session was opened on alive for the encoder's lifetime,
-	// and gives `Session::register_cuda_resource` the context's default stream.
-	pub(crate) ctx: Arc<CudaContext>,
+	// Keeps the CUDA context alive until the encoder is destroyed.
+	_ctx: Arc<CudaContext>,
 }
 
 /// The client must flush the encoder before freeing any resources.
@@ -111,206 +108,8 @@ impl Encoder {
 		Ok(Self {
 			ptr: encoder,
 			api,
-			ctx: cuda_ctx,
+			_ctx: cuda_ctx,
 		})
-	}
-
-	/// Get the encode GUIDs which the encoder supports.
-	///
-	/// You should use this function to check whether your
-	/// machine supports the video compression standard
-	/// that you with to use.
-	///
-	/// See [NVIDIA docs](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#selecting-encoder-codec-guid).
-	///
-	/// # Errors
-	///
-	/// Could error if we run out of memory.
-	///
-	/// # Examples
-	///
-	/// ```no_run
-	/// # use cudarc::driver::CudaContext;
-	/// # use kodecs_nvenc::{sys::nvEncodeAPI::NV_ENC_CODEC_H264_GUID, Encoder};
-	/// # let cuda_ctx = CudaContext::new(0).unwrap();
-	/// let encoder = Encoder::initialize_with_cuda(cuda_ctx).unwrap();
-	/// let encode_guids = encoder.get_encode_guids().unwrap();
-	/// // Confirm that this machine support encoding to H.264.
-	/// assert!(encode_guids.contains(&NV_ENC_CODEC_H264_GUID));
-	/// ```
-	pub fn get_encode_guids(&self) -> Result<Vec<GUID>, EncodeError> {
-		// Query number of supported encoder codec GUIDs.
-		let mut supported_count = 0;
-		unsafe { (self.api.get_encode_guid_count)(self.ptr, &mut supported_count) }.result(self)?;
-		// Get the supported GUIDs.
-		let mut encode_guids = vec![GUID::default(); supported_count as usize];
-		let mut actual_count = 0;
-		unsafe { (self.api.get_encode_guids)(self.ptr, encode_guids.as_mut_ptr(), supported_count, &mut actual_count) }
-			.result(self)?;
-		encode_guids.truncate(actual_count as usize);
-		Ok(encode_guids)
-	}
-
-	/// Get the encode preset GUIDs which the encoder supports
-	/// for the given codec GUID.
-	///
-	/// You should use this function to check whether your
-	/// machine supports the encode preset that you wish to use.
-	///
-	/// See [NVIDIA docs](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#selecting-encoder-preset-configuration).
-	///
-	/// # Errors
-	///
-	/// Could error if the encode GUID is invalid
-	/// or we run out of memory.
-	///
-	/// # Examples
-	///
-	/// ```no_run
-	/// # use cudarc::driver::CudaContext;
-	/// # use kodecs_nvenc::{
-	/// #     sys::nvEncodeAPI::{NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID},
-	/// #     Encoder,
-	/// # };
-	/// # let cuda_ctx = CudaContext::new(0).unwrap();
-	/// let encoder = Encoder::initialize_with_cuda(cuda_ctx).unwrap();
-	///
-	/// //* Check if H.264 encoding is supported. *//
-	/// # let encode_guids = encoder.get_encode_guids().unwrap();
-	/// # assert!(encode_guids.contains(&NV_ENC_CODEC_H264_GUID));
-	///
-	/// let preset_guids = encoder.get_preset_guids(NV_ENC_CODEC_H264_GUID).unwrap();
-	/// // Confirm that H.264 supports the P1 preset (high performance, low quality) on this machine.
-	/// assert!(preset_guids.contains(&NV_ENC_PRESET_P1_GUID));
-	/// ```
-	pub fn get_preset_guids(&self, encode_guid: GUID) -> Result<Vec<GUID>, EncodeError> {
-		// Query the number of preset GUIDS.
-		let mut preset_count = 0;
-		unsafe { (self.api.get_encode_preset_count)(self.ptr, encode_guid, &mut preset_count) }.result(self)?;
-		// Get the preset GUIDs.
-		let mut actual_count = 0;
-		let mut preset_guids = vec![GUID::default(); preset_count as usize];
-		unsafe {
-			(self.api.get_encode_preset_guids)(
-				self.ptr,
-				encode_guid,
-				preset_guids.as_mut_ptr(),
-				preset_count,
-				&mut actual_count,
-			)
-		}
-		.result(self)?;
-		preset_guids.truncate(actual_count as usize);
-		Ok(preset_guids)
-	}
-
-	/// Get the encode profile GUIDs which the encoder supports
-	/// for the given codec GUID.
-	///
-	/// You should use this function to check whether your
-	/// machine supports the encode profile that you wish to use.
-	///
-	/// See [NVIDIA docs](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#selecting-an-encoder-profile).
-	///
-	/// # Errors
-	///
-	/// Could error if the encode GUID is invalid
-	/// or we run out of memory.
-	///
-	/// # Examples
-	///
-	/// ```no_run
-	/// # use cudarc::driver::CudaContext;
-	/// # use kodecs_nvenc::{
-	/// #     sys::nvEncodeAPI::{NV_ENC_CODEC_H264_GUID, NV_ENC_H264_PROFILE_HIGH_GUID},
-	/// #     Encoder,
-	/// # };
-	/// # let cuda_ctx = CudaContext::new(0).unwrap();
-	/// let encoder = Encoder::initialize_with_cuda(cuda_ctx).unwrap();
-	///
-	/// //* Check if H.264 encoding is supported. *//
-	/// # let encode_guids = encoder.get_encode_guids().unwrap();
-	/// # assert!(encode_guids.contains(&NV_ENC_CODEC_H264_GUID));
-	///
-	/// let profile_guids = encoder.get_profile_guids(NV_ENC_CODEC_H264_GUID).unwrap();
-	/// // Confirm that H.264 supports the HIGH profile on this machine.
-	/// assert!(profile_guids.contains(&NV_ENC_H264_PROFILE_HIGH_GUID));
-	/// ```
-	pub fn get_profile_guids(&self, encode_guid: GUID) -> Result<Vec<GUID>, EncodeError> {
-		// Query the number of profile GUIDs.
-		let mut profile_count = 0;
-		unsafe { (self.api.get_encode_profile_guid_count)(self.ptr, encode_guid, &mut profile_count) }.result(self)?;
-		// Get the profile GUIDs.
-		let mut profile_guids = vec![GUID::default(); profile_count as usize];
-		let mut actual_count = 0;
-		unsafe {
-			(self.api.get_encode_profile_guids)(
-				self.ptr,
-				encode_guid,
-				profile_guids.as_mut_ptr(),
-				profile_count,
-				&mut actual_count,
-			)
-		}
-		.result(self)?;
-		profile_guids.truncate(actual_count as usize);
-		Ok(profile_guids)
-	}
-
-	/// Get the buffer formats which the encoder supports
-	/// for the given codec GUID.
-	///
-	/// You should use this function to check whether your
-	/// machine supports the buffer format that you wish to use.
-	///
-	/// See [NVIDIA docs](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#getting-supported-list-of-input-formats).
-	///
-	/// # Errors
-	///
-	/// Could error if the encode GUID is invalid
-	/// or we run out of memory.
-	///
-	/// # Examples
-	///
-	/// ```no_run
-	/// # use cudarc::driver::CudaContext;
-	/// # use kodecs_nvenc::{
-	/// #     sys::nvEncodeAPI::{NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID},
-	/// #     Encoder,
-	/// # };
-	/// # let cuda_ctx = CudaContext::new(0).unwrap();
-	/// let encoder = Encoder::initialize_with_cuda(cuda_ctx).unwrap();
-	///
-	/// //* Check if H.264 encoding is supported. *//
-	/// # let encode_guids = encoder.get_encode_guids().unwrap();
-	/// # assert!(encode_guids.contains(&NV_ENC_CODEC_H264_GUID));
-	///
-	/// let input_guids = encoder
-	///     .get_supported_input_formats(NV_ENC_CODEC_H264_GUID)
-	///     .unwrap();
-	/// // Confirm that H.264 supports the `ARGB10` format on this machine.
-	/// assert!(input_guids.contains(&NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB10));
-	/// ```
-	pub fn get_supported_input_formats(&self, encode_guid: GUID) -> Result<Vec<NV_ENC_BUFFER_FORMAT>, EncodeError> {
-		// Query the number of supported input formats.
-		let mut format_count = 0;
-		unsafe { (self.api.get_input_format_count)(self.ptr, encode_guid, &mut format_count) }.result(self)?;
-		// Get the supported input formats.
-		let mut supported_input_formats =
-			vec![NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_UNDEFINED; format_count as usize];
-		let mut actual_count = 0;
-		unsafe {
-			(self.api.get_input_formats)(
-				self.ptr,
-				encode_guid,
-				supported_input_formats.as_mut_ptr(),
-				format_count,
-				&mut actual_count,
-			)
-		}
-		.result(self)?;
-		supported_input_formats.truncate(actual_count as usize);
-		Ok(supported_input_formats)
 	}
 
 	/// Get the preset config struct from the given codec GUID, preset GUID,
@@ -343,12 +142,6 @@ impl Encoder {
 	/// # };
 	/// # let cuda_ctx = CudaContext::new(0).unwrap();
 	/// let encoder = Encoder::initialize_with_cuda(cuda_ctx).unwrap();
-	///
-	/// //* Check if H.264 encoding and the P1 preset (highest performance) are supported. *//
-	/// # let encode_guids = encoder.get_encode_guids().unwrap();
-	/// # assert!(encode_guids.contains(&NV_ENC_CODEC_H264_GUID));
-	/// # let preset_guids = encoder.get_preset_guids(NV_ENC_CODEC_H264_GUID).unwrap();
-	/// # assert!(preset_guids.contains(&NV_ENC_PRESET_P1_GUID));
 	///
 	/// // Create the preset config.
 	/// let _preset_config = encoder
@@ -436,13 +229,8 @@ impl Encoder {
 			None => std::ptr::null_mut(),
 		};
 
-		#[expect(
-			clippy::arc_with_non_send_sync,
-			reason = "the encoder is not `Send`, so `Rc` would do, but `EncoderInput::encoder` returns `&Arc<Encoder>` in the published API"
-		)]
-		let encoder = Arc::new(self);
 		Ok(Session {
-			encoder,
+			encoder: std::rc::Rc::new(self),
 			width,
 			height,
 			buffer_format,
@@ -548,18 +336,6 @@ impl EncoderInitParams {
 	/// [`Encoder::get_preset_config`], whose reserved pointers are null.
 	pub unsafe fn encode_config(&mut self, encode_config: NV_ENC_CONFIG) -> &mut Self {
 		self.config = Some(Box::new(encode_config));
-		self.param.encodeConfig = self
-			.config
-			.as_deref_mut()
-			.map_or(std::ptr::null_mut(), std::ptr::from_mut);
-		self
-	}
-
-	/// Specifies the display aspect ratio (H264/HEVC) or the render
-	/// width/height (AV1).
-	pub fn display_aspect_ratio(&mut self, width: u32, height: u32) -> &mut Self {
-		self.param.darWidth = width;
-		self.param.darHeight = height;
 		self
 	}
 

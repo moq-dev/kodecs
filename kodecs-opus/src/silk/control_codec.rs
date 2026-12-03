@@ -54,13 +54,6 @@ use crate::silk::float::structs_FLP::{silk_encoder_state_FLP, silk_shape_state_F
 use crate::silk::pitch_est_tables::{SILK_PE_MAX_COMPLEX, SILK_PE_MID_COMPLEX, SILK_PE_MIN_COMPLEX};
 use crate::silk::resampler::{silk_resampler, silk_resampler_init};
 use crate::silk::structs::{silk_encoder_state, silk_nsq_state};
-use crate::silk::tables_NLSF_CB_NB_MB::silk_NLSF_CB_NB_MB;
-use crate::silk::tables_NLSF_CB_WB::silk_NLSF_CB_WB;
-use crate::silk::tables_other::{silk_uniform4_iCDF, silk_uniform6_iCDF, silk_uniform8_iCDF};
-use crate::silk::tables_pitch_lag::{
-	silk_pitch_contour_10_ms_NB_iCDF, silk_pitch_contour_10_ms_iCDF, silk_pitch_contour_NB_iCDF,
-	silk_pitch_contour_iCDF,
-};
 use crate::silk::SigProc_FIX::{silk_max_int, silk_min_int};
 
 pub unsafe fn silk_control_encoder(
@@ -161,21 +154,11 @@ unsafe fn silk_setup_fs(psEnc: *mut silk_encoder_state_FLP, fs_kHz: i32, PacketS
 			(*psEnc).sCmn.nb_subfr = if PacketSize_ms == 10 { 2 } else { 1 };
 			(*psEnc).sCmn.frame_length = PacketSize_ms as i16 as i32 * fs_kHz as i16 as i32;
 			(*psEnc).sCmn.pitch_LPC_win_length = (10 + ((2) << 1)) as i16 as i32 * fs_kHz as i16 as i32;
-			if (*psEnc).sCmn.fs_kHz == 8 {
-				(*psEnc).sCmn.pitch_contour_iCDF = &silk_pitch_contour_10_ms_NB_iCDF;
-			} else {
-				(*psEnc).sCmn.pitch_contour_iCDF = &silk_pitch_contour_10_ms_iCDF;
-			}
 		} else {
 			(*psEnc).sCmn.nFramesPerPacket = PacketSize_ms / (5 * 4);
 			(*psEnc).sCmn.nb_subfr = MAX_NB_SUBFR;
 			(*psEnc).sCmn.frame_length = 20 * fs_kHz as i16 as i32;
 			(*psEnc).sCmn.pitch_LPC_win_length = (20 + ((2) << 1)) as i16 as i32 * fs_kHz as i16 as i32;
-			if (*psEnc).sCmn.fs_kHz == 8 {
-				(*psEnc).sCmn.pitch_contour_iCDF = &silk_pitch_contour_NB_iCDF;
-			} else {
-				(*psEnc).sCmn.pitch_contour_iCDF = &silk_pitch_contour_iCDF;
-			}
 		}
 		(*psEnc).sCmn.PacketSize_ms = PacketSize_ms;
 		(*psEnc).sCmn.TargetRate_bps = 0;
@@ -213,23 +196,10 @@ unsafe fn silk_setup_fs(psEnc: *mut silk_encoder_state_FLP, fs_kHz: i32, PacketS
 		(*psEnc).sCmn.sNSQ.prev_gain_Q16 = 65536;
 		(*psEnc).sCmn.prevSignalType = TYPE_NO_VOICE_ACTIVITY as i8;
 		(*psEnc).sCmn.fs_kHz = fs_kHz;
-		if (*psEnc).sCmn.fs_kHz == 8 {
-			if (*psEnc).sCmn.nb_subfr == MAX_NB_SUBFR {
-				(*psEnc).sCmn.pitch_contour_iCDF = &silk_pitch_contour_NB_iCDF;
-			} else {
-				(*psEnc).sCmn.pitch_contour_iCDF = &silk_pitch_contour_10_ms_NB_iCDF;
-			}
-		} else if (*psEnc).sCmn.nb_subfr == MAX_NB_SUBFR {
-			(*psEnc).sCmn.pitch_contour_iCDF = &silk_pitch_contour_iCDF;
-		} else {
-			(*psEnc).sCmn.pitch_contour_iCDF = &silk_pitch_contour_10_ms_iCDF;
-		}
 		if (*psEnc).sCmn.fs_kHz == 8 || (*psEnc).sCmn.fs_kHz == 12 {
 			(*psEnc).sCmn.predictLPCOrder = MIN_LPC_ORDER;
-			(*psEnc).sCmn.psNLSF_CB = &silk_NLSF_CB_NB_MB;
 		} else {
 			(*psEnc).sCmn.predictLPCOrder = MAX_LPC_ORDER;
-			(*psEnc).sCmn.psNLSF_CB = &silk_NLSF_CB_WB;
 		}
 		(*psEnc).sCmn.subfr_length = SUB_FRAME_LENGTH_MS * fs_kHz;
 		(*psEnc).sCmn.frame_length = (*psEnc).sCmn.subfr_length as i16 as i32 * (*psEnc).sCmn.nb_subfr as i16 as i32;
@@ -240,13 +210,6 @@ unsafe fn silk_setup_fs(psEnc: *mut silk_encoder_state_FLP, fs_kHz: i32, PacketS
 			(*psEnc).sCmn.pitch_LPC_win_length = (20 + ((2) << 1)) as i16 as i32 * fs_kHz as i16 as i32;
 		} else {
 			(*psEnc).sCmn.pitch_LPC_win_length = (10 + ((2) << 1)) as i16 as i32 * fs_kHz as i16 as i32;
-		}
-		if (*psEnc).sCmn.fs_kHz == 16 {
-			(*psEnc).sCmn.pitch_lag_low_bits_iCDF = &silk_uniform8_iCDF;
-		} else if (*psEnc).sCmn.fs_kHz == 12 {
-			(*psEnc).sCmn.pitch_lag_low_bits_iCDF = &silk_uniform6_iCDF;
-		} else {
-			(*psEnc).sCmn.pitch_lag_low_bits_iCDF = &silk_uniform4_iCDF;
 		}
 	}
 	assert!((*psEnc).sCmn.subfr_length * (*psEnc).sCmn.nb_subfr == (*psEnc).sCmn.frame_length);

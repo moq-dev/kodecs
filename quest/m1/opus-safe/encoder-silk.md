@@ -27,8 +27,7 @@ bandwidth/bitrate selection) is verified in
   `silk/encode_indices.c`, `silk/encode_pulses.c`, `silk/stereo_encode_pred.c`,
   `silk/stereo_find_predictor.c`, `silk/stereo_quant_pred.c`,
   `silk/stereo_LR_to_MS.c`, and `silk/float/*`), reusing the range encoder,
-  resampler, and shared SILK primitives from
-  [decoder-silk](/quest/m1/opus-safe/decoder-silk.md). Skip ML/DNN paths (no
+  resampler, and shared SILK primitives in `kodecs-opus/src/safe/silk/`. Skip ML/DNN paths (no
   DRED or neural features).
 - Use owned structs and stack scratch buffers, preserving scalar C 1.6.1
   arithmetic and rounding so [encoder](/quest/m1/opus-safe/encoder.md) can

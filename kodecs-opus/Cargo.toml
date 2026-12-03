@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-opus"
-version = "0.1.0"
+version = "0.1.2"
 # Upstream's edition: the transpiled code relies on 2021 rules for its extern blocks and static muts.
 edition = "2021"
 license = "BSD-3-Clause"
@@ -17,6 +17,8 @@ categories = ["multimedia::audio", "multimedia::encoding"]
 # Prints the encoder's range coder calls, tonality analysis, and prefilter state, for finding
 # where an encode diverges from C libopus.
 ent-dump = ["dep:hex"]
+# Temporary access for the 1.6.1 reference harness.
+unstable = []
 
 [dependencies]
 hex = { version = "0.4.3", optional = true }

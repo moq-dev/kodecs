@@ -1,4 +1,3 @@
-use std::io;
 use thiserror::Error;
 
 /// Data for when an error occurs while attempting to deserialize a RTMP chunk
@@ -35,8 +34,4 @@ pub enum ChunkDeserializationError {
 	/// An extended timestamp delta was smaller than its 24-bit marker.
 	#[error("RTMP extended timestamp {timestamp} is below 16777215")]
 	InvalidExtendedTimestamp { timestamp: u32 },
-
-	/// An I/O error occurred while reading the input buffer
-	#[error("{0}")]
-	Io(#[from] io::Error),
 }

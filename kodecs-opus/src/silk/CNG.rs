@@ -58,7 +58,7 @@ pub unsafe fn silk_CNG(
 	let mut gain_Q16: i32 = 0;
 	let mut gain_Q10: i32 = 0;
 	let mut A_Q12: [i16; 16] = [0; 16];
-	let psCNG: *mut silk_CNG_struct = &mut (*psDec).sCNG;
+	let psCNG = &raw mut (*psDec).sCNG;
 	if (*psDec).fs_kHz != (*psCNG).fs_kHz {
 		silk_CNG_Reset(psDec);
 		(*psCNG).fs_kHz = (*psDec).fs_kHz;
@@ -81,19 +81,19 @@ pub unsafe fn silk_CNG(
 			}
 			i += 1;
 		}
+		let exc_buf = (&raw mut (*psCNG).CNG_exc_buf_Q14).cast::<i32>();
 		memmove(
-			&mut *((*psCNG).CNG_exc_buf_Q14)
-				.as_mut_ptr()
-				.offset((*psDec).subfr_length as isize) as *mut i32 as *mut core::ffi::c_void,
-			((*psCNG).CNG_exc_buf_Q14).as_mut_ptr() as *const core::ffi::c_void,
+			exc_buf.offset((*psDec).subfr_length as isize).cast(),
+			exc_buf.cast(),
 			((((*psDec).nb_subfr - 1) * (*psDec).subfr_length) as u64)
 				.wrapping_mul(::core::mem::size_of::<i32>() as u64),
 		);
 		memcpy(
-			((*psCNG).CNG_exc_buf_Q14).as_mut_ptr() as *mut core::ffi::c_void,
-			&mut *((*psDec).exc_Q14)
-				.as_mut_ptr()
-				.offset((subfr * (*psDec).subfr_length) as isize) as *mut i32 as *const core::ffi::c_void,
+			exc_buf.cast(),
+			((*psDec).exc_Q14)
+				.as_ptr()
+				.offset((subfr * (*psDec).subfr_length) as isize)
+				.cast(),
 			((*psDec).subfr_length as u64).wrapping_mul(::core::mem::size_of::<i32>() as u64),
 		);
 		i = 0;
@@ -429,7 +429,7 @@ pub unsafe fn silk_CNG(
 		}
 		memcpy(
 			((*psCNG).CNG_synth_state).as_mut_ptr() as *mut core::ffi::c_void,
-			&mut *CNG_sig_Q14.as_mut_ptr().offset(length as isize) as *mut i32 as *const core::ffi::c_void,
+			CNG_sig_Q14.as_ptr().offset(length as isize).cast(),
 			16_u64.wrapping_mul(::core::mem::size_of::<i32>() as u64),
 		);
 	} else {

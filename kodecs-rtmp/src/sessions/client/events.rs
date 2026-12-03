@@ -1,4 +1,4 @@
-use crate::sessions::StreamMetadata;
+use crate::sessions::{FourCcSupport, StreamMetadata};
 use crate::time::RtmpTimestamp;
 use bytes::Bytes;
 
@@ -6,8 +6,17 @@ use bytes::Bytes;
 /// to react to it
 #[derive(PartialEq, Debug)]
 pub enum ClientSessionEvent {
-	/// Raised when a connection request has been accepted by the server
-	ConnectionRequestAccepted,
+	/// The server accepted the connection and may have advertised Enhanced RTMP capabilities.
+	ConnectionRequestAccepted {
+		/// The server's `capsEx` bitmask, or 0 when absent or non-numeric.
+		caps_ex: u32,
+		/// Video codecs the server can decode or forward. `None` means unadvertised.
+		///
+		/// The legacy `fourCcList` supplies video support when the video info map is absent.
+		video_fourccs: Option<FourCcSupport>,
+		/// Audio codecs the server can decode or forward. `None` means unadvertised.
+		audio_fourccs: Option<FourCcSupport>,
+	},
 
 	/// The server has rejected the connection request
 	ConnectionRequestRejected { code: String, description: String },
@@ -43,8 +52,9 @@ pub enum ClientSessionEvent {
 	UnknownTransactionResultReceived { transaction_id: f64 },
 
 	/// The server sent an `onStatus` message with a `code` property that we don't know
-	/// how to handle.
-	UnhandleableOnStatusCode { code: String },
+	/// how to handle, or any `onStatus` whose `level` was `error`, a start code included.
+	/// `error` is whether its `level` was `error`.
+	UnhandleableOnStatusCode { code: String, error: bool },
 
 	/// The server has sent an acknowledgement that they have received the specified number of bytes
 	AcknowledgementReceived { bytes_received: u32 },

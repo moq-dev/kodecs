@@ -100,6 +100,8 @@ pub struct OpusCustomEncoder {
 	pub intensity: i32,
 	pub energy_mask: *mut opus_val16,
 	pub spec_avg: opus_val16,
+	// The encoder allocation extends this array. Project it with a raw pointer
+	// so a borrow of this one element does not limit access to the trailing memory.
 	pub in_mem: [celt_sig; 1],
 }
 pub unsafe fn celt_encoder_get_size(channels: i32) -> i32 {
@@ -1509,7 +1511,9 @@ unsafe fn run_prefilter(
 		};
 		memcpy(
 			in_0.offset((c * (N + overlap)) as isize) as *mut core::ffi::c_void,
-			((*st).in_mem).as_mut_ptr().offset((c * overlap) as isize) as *const core::ffi::c_void,
+			(&raw mut (*st).in_mem)
+				.cast::<celt_sig>()
+				.offset((c * overlap) as isize) as *const core::ffi::c_void,
 			(overlap as u64).wrapping_mul(::core::mem::size_of::<celt_sig>() as u64),
 		);
 		if offset != 0 {
@@ -1547,7 +1551,9 @@ unsafe fn run_prefilter(
 			(*st).arch,
 		);
 		memcpy(
-			((*st).in_mem).as_mut_ptr().offset((c * overlap) as isize) as *mut core::ffi::c_void,
+			(&raw mut (*st).in_mem)
+				.cast::<celt_sig>()
+				.offset((c * overlap) as isize) as *mut core::ffi::c_void,
 			in_0.offset((c * (N + overlap)) as isize).offset(N as isize) as *const core::ffi::c_void,
 			(overlap as u64).wrapping_mul(::core::mem::size_of::<celt_sig>() as u64),
 		);
@@ -1814,9 +1820,11 @@ pub unsafe fn celt_encode_with_ec(
 	}
 	M = (1) << LM;
 	N = M * (*mode).shortMdctSize;
-	prefilter_mem = ((*st).in_mem).as_mut_ptr().offset((CC * overlap) as isize);
-	oldBandE = ((*st).in_mem)
-		.as_mut_ptr()
+	prefilter_mem = (&raw mut (*st).in_mem)
+		.cast::<celt_sig>()
+		.offset((CC * overlap) as isize);
+	oldBandE = (&raw mut (*st).in_mem)
+		.cast::<celt_sig>()
 		.offset((CC * (overlap + COMBFILTER_MAXPERIOD)) as isize) as *mut opus_val16;
 	oldLogE = oldBandE.offset((CC * nbEBands) as isize);
 	oldLogE2 = oldLogE.offset((CC * nbEBands) as isize);
@@ -2782,7 +2790,6 @@ pub unsafe fn celt_encode_with_ec(
 		C,
 		LM,
 		enc,
-		1,
 		(*st).lastCodedBands,
 		signalBandwidth,
 	);
@@ -2815,7 +2822,6 @@ pub unsafe fn celt_encode_with_ec(
 	let vla_15 = (C * nbEBands) as usize;
 	let mut collapse_masks: Vec<u8> = ::std::vec::from_elem(0, vla_15);
 	quant_all_bands(
-		1,
 		mode,
 		start,
 		end,
@@ -3078,17 +3084,17 @@ pub unsafe fn opus_custom_encoder_ctl_impl(st: *mut OpusCustomEncoder, request: 
 			let mut oldBandE: *mut opus_val16 = 0 as *mut opus_val16;
 			let mut oldLogE: *mut opus_val16 = 0 as *mut opus_val16;
 			let mut oldLogE2: *mut opus_val16 = 0 as *mut opus_val16;
-			oldBandE = ((*st).in_mem)
-				.as_mut_ptr()
+			oldBandE = (&raw mut (*st).in_mem)
+				.cast::<celt_sig>()
 				.offset(((*st).channels * ((*(*st).mode).overlap + COMBFILTER_MAXPERIOD)) as isize)
 				as *mut opus_val16;
 			oldLogE = oldBandE.offset(((*st).channels * (*(*st).mode).nbEBands) as isize);
 			oldLogE2 = oldLogE.offset(((*st).channels * (*(*st).mode).nbEBands) as isize);
 			memset(
-				&mut (*st).rng as *mut u32 as *mut i8 as *mut core::ffi::c_void,
+				(&raw mut (*st).rng).cast::<i8>() as *mut core::ffi::c_void,
 				0,
 				((opus_custom_encoder_get_size((*st).mode, (*st).channels) as i64
-					- (&mut (*st).rng as *mut u32 as *mut i8).offset_from(st as *mut i8) as i64) as u64)
+					- ((&raw mut (*st).rng).cast::<i8>()).offset_from(st as *mut i8) as i64) as u64)
 					.wrapping_mul(::core::mem::size_of::<i8>() as u64),
 			);
 			i = 0;

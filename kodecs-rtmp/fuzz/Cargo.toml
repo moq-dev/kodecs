@@ -1,5 +1,5 @@
-# The libFuzzer harness for kodecs-rtmp's AMF0 receive views. `just fuzz amf0` drives it,
-# and fuzz.yml runs it nightly for five minutes.
+# The libFuzzer harnesses for kodecs-rtmp's AMF0 receive views and its sessions. `just fuzz
+# amf0` and `just fuzz session` drive them, and fuzz.yml runs each nightly for five minutes.
 #
 # The target body lives in kodecs-rtmp's `fuzz` module, not here: sharing the body is what
 # lets the crate's own tests replay the corpus on stable.
@@ -17,6 +17,13 @@ cargo-fuzz = true
 [[bin]]
 name = "amf0"
 path = "fuzz_targets/amf0.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
 test = false
 doc = false
 bench = false

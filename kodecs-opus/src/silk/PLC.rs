@@ -76,10 +76,10 @@ unsafe fn silk_PLC_update(psDec: *mut silk_decoder_state, psDecCtrl: *mut silk_d
 				LTP_Gain_Q14 = temp_LTP_Gain_Q14;
 				memcpy(
 					((*psPLC).LTPCoef_Q14).as_mut_ptr() as *mut core::ffi::c_void,
-					&mut *((*psDecCtrl).LTPCoef_Q14)
-						.as_mut_ptr()
-						.offset((((*psDec).nb_subfr - 1 - j) as i16 as i32 * 5) as isize) as *mut i16
-						as *const core::ffi::c_void,
+					((*psDecCtrl).LTPCoef_Q14)
+						.as_ptr()
+						.offset((((*psDec).nb_subfr - 1 - j) as i16 as i32 * 5) as isize)
+						.cast(),
 					5_u64.wrapping_mul(::core::mem::size_of::<i16>() as u64),
 				);
 				(*psPLC).pitchL_Q8 = (((*psDecCtrl).pitchL[((*psDec).nb_subfr - 1 - j) as usize] as u32) << 8) as i32;
@@ -131,9 +131,10 @@ unsafe fn silk_PLC_update(psDec: *mut silk_decoder_state, psDecCtrl: *mut silk_d
 	(*psPLC).prevLTP_scale_Q14 = (*psDecCtrl).LTP_scale_Q14 as i16;
 	memcpy(
 		((*psPLC).prevGain_Q16).as_mut_ptr() as *mut core::ffi::c_void,
-		&mut *((*psDecCtrl).Gains_Q16)
-			.as_mut_ptr()
-			.offset(((*psDec).nb_subfr - 2) as isize) as *mut i32 as *const core::ffi::c_void,
+		((*psDecCtrl).Gains_Q16)
+			.as_ptr()
+			.offset(((*psDec).nb_subfr - 2) as isize)
+			.cast(),
 		2_u64.wrapping_mul(::core::mem::size_of::<i32>() as u64),
 	);
 	(*psPLC).subfr_length = (*psDec).subfr_length;
@@ -186,7 +187,7 @@ unsafe fn silk_PLC_energy(
 	silk_sum_sqr_shift(
 		energy2,
 		shift2,
-		&mut *exc_buf.as_mut_ptr().offset(subfr_length as isize),
+		exc_buf.as_mut_ptr().offset(subfr_length as isize),
 		subfr_length,
 	);
 }
@@ -245,14 +246,14 @@ unsafe fn silk_PLC_conceal(
 		(*psDec).nb_subfr,
 	);
 	if energy1 >> shift2 < energy2 >> shift1 {
-		rand_ptr = &mut *((*psDec).exc_Q14)
+		rand_ptr = ((*psDec).exc_Q14)
 			.as_mut_ptr()
 			.offset((silk_max_int as unsafe fn(i32, i32) -> i32)(
 				0,
 				((*psPLC).nb_subfr - 1) * (*psPLC).subfr_length - RAND_BUF_SIZE,
 			) as isize) as *mut i32;
 	} else {
-		rand_ptr = &mut *((*psDec).exc_Q14)
+		rand_ptr = ((*psDec).exc_Q14)
 			.as_mut_ptr()
 			.offset((silk_max_int as unsafe fn(i32, i32) -> i32)(
 				0,
@@ -307,8 +308,8 @@ unsafe fn silk_PLC_conceal(
 	idx = (*psDec).ltp_mem_length - lag - (*psDec).LPC_order - LTP_ORDER / 2;
 	assert!(idx > 0);
 	silk_LPC_analysis_filter(
-		&mut *sLTP.as_mut_ptr().offset(idx as isize),
-		&mut *((*psDec).outBuf).as_mut_ptr().offset(idx as isize),
+		sLTP.as_mut_ptr().offset(idx as isize),
+		((*psDec).outBuf).as_ptr().offset(idx as isize),
 		A_Q12.as_mut_ptr(),
 		(*psDec).ltp_mem_length - idx,
 		(*psDec).LPC_order,
@@ -328,7 +329,7 @@ unsafe fn silk_PLC_conceal(
 	}
 	k = 0;
 	while k < (*psDec).nb_subfr {
-		pred_lag_ptr = &mut *sLTP_Q14
+		pred_lag_ptr = sLTP_Q14
 			.as_mut_ptr()
 			.offset((sLTP_buf_idx - lag + LTP_ORDER / 2) as isize) as *mut i32;
 		i = 0;
@@ -378,7 +379,7 @@ unsafe fn silk_PLC_conceal(
 		};
 		k += 1;
 	}
-	sLPC_Q14_ptr = &mut *sLTP_Q14
+	sLPC_Q14_ptr = sLTP_Q14
 		.as_mut_ptr()
 		.offset(((*psDec).ltp_mem_length - MAX_LPC_ORDER) as isize) as *mut i32;
 	memcpy(
@@ -648,7 +649,7 @@ unsafe fn silk_PLC_conceal(
 	}
 	memcpy(
 		((*psDec).sLPC_Q14_buf).as_mut_ptr() as *mut core::ffi::c_void,
-		&mut *sLPC_Q14_ptr.offset((*psDec).frame_length as isize) as *mut i32 as *const core::ffi::c_void,
+		sLPC_Q14_ptr.offset((*psDec).frame_length as isize).cast(),
 		16_u64.wrapping_mul(::core::mem::size_of::<i32>() as u64),
 	);
 	(*psPLC).rand_seed = rand_seed;

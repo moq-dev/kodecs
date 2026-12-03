@@ -1,8 +1,8 @@
 name: Nightly
 
-# Tests too intrusive or costly to build for the merge queue's shared runners,
-# and the Windows build, which no merge queue runner covers. Nothing waits on
-# this run, so it uses GitHub's hosted runners (kodecs is public).
+# Tests and benchmarks that need a runner to themselves, plus the Windows
+# build the merge queue does not cover. Nothing waits on this workflow, so it
+# uses GitHub's hosted runners (kodecs is public).
 on:
   schedule:
     - cron: "0 7 * * *"
@@ -53,26 +53,124 @@ jobs:
     name: Reference decoders
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
-    # The conformance archives come from the ITU on a hosted runner, about 12 minutes.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # Nix ignores the flake's nixConfig, which names the nix.moq.dev cache,
-      # unless told to accept it. The flake is this checkout, which this job
-      # already runs as code.
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = auto
 
+      # The conformance archives come from the ITU at under 1 MB/s a connection; restore
+      # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kodecs
+          key: inputs-${{ runner.os }}-${{ hashFiles('inputs.txt') }}
+          restore-keys: inputs-${{ runner.os }}-
+
       # kodecs-h264-reference binds OpenH264 and libavcodec, which the merge queue
       # leaves out; this is where a harness change that breaks it shows up.
       - name: Test
         run: exec nix develop --command just reference
+
+  bench:
+    name: Rust benchmarks
+    runs-on: ubuntu-latest
+    if: github.repository == 'moq-dev/kodecs'
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Find previous scheduled Nightly
+        id: baseline
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Use creation time so a rerun keeps its original comparison.
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          base=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs" \
+            -f branch=main -f event=schedule -f created="<$started" -F per_page=1 \
+            --jq '.workflow_runs[0].head_sha // ""')
+          if [[ -z $base ]]; then
+            echo "No preceding scheduled Nightly. This run measures the current tree."
+          elif ! git cat-file -e "$base^{commit}"; then
+            git fetch --no-tags --depth=1 origin "$base"
+          fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+
+      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+        with:
+          version: 1.31.0
+          backend: local
+
+      # The conformance archives come from the ITU at under 1 MB/s a connection; restore
+      # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kodecs
+          key: inputs-${{ runner.os }}-${{ hashFiles('inputs.txt') }}
+          restore-keys: inputs-${{ runner.os }}-
+
+      # Both checkouts use the same mbx objects; the scheduled run restores them
+      # on the next hosted runner.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name == 'schedule'
+        with:
+          path: ~/.cache/mbx/actions
+          key: bench-mbx-1.31.0-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: bench-mbx-1.31.0-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Benchmark both trees on this runner
+        shell: bash
+        env:
+          BENCH_BASE: ${{ steps.baseline.outputs.sha }}
+        run: |
+          mbx setup --yes
+          base=()
+          if [[ -n $BENCH_BASE ]]; then
+            base+=("$BENCH_BASE")
+          fi
+          # Default features keep Opus entropy tracing out of the timed encodes.
+          exec nix develop --command just bench "${base[@]}" --report "$RUNNER_TEMP/bench.json" \
+            -- --workspace --benches --locked
+
+      - name: Report benchmark changes
+        shell: bash
+        run: |
+          # Added and removed benchmarks have only one side and no interval.
+          changes=$(jq -r '
+            if .schema_version != 1 or .mode != "bench" or (.benchmarks | length) == 0 then
+              error("expected a nonempty swole bench report (schema 1)")
+            else .benchmarks | to_entries[] end
+            | select(.value.base and .value.head)
+            | .value.change as $change
+            | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number")) then
+                error("invalid change interval for \(.key)")
+              else . end
+            | select($change.lower > 1 or $change.upper < 1)
+            | "- `\(.key)` · \($change.value)× [\($change.lower), \($change.upper)]"
+          ' "$RUNNER_TEMP/bench.json")
+          if [[ -n $changes ]]; then
+            printf 'Estimated benchmark changes (head/base, 95%% interval)\n\n%s\n' "$changes" |
+              tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Native Windows (MSVC, no Nix) as a breakage signal; the merge queue gates
   # on Linux only. Tool versions match the flake's.
@@ -93,15 +191,34 @@ jobs:
         with:
           tool: just@1.59.0,cargo-shear@1.14.1,cargo-sort@2.1.4
 
-      # The flake's quest rev, released as v0.32.1.
+      # Windows has no Nix, so the release binary stands in for the flake's quest.
+      # The flake tracks quest's default branch, so flake.lock can sit on an
+      # untagged commit with no Windows asset; the step warns when the pinned
+      # release is not the locked rev instead of failing. The checksum is the
+      # release asset's SHA256SUMS entry.
       - name: Install quest
+        env:
+          QUEST_TAG: v0.34.1
+          QUEST_SHA256: 91c042649887ae94d13667e45e89f50b6f8bc3f379185dbfc2b8da1bb2e89a7a
         run: |
-          curl -fsSLo quest.zip https://github.com/kixel-ai/quest/releases/download/v0.32.1/quest-x86_64-pc-windows-msvc.zip
-          echo "46b59767420cfbf2a5d175080f5c68ca693b5dc068c2239a6d8e12ba6f40aa1c  quest.zip" | sha256sum -c
+          tag_rev=$(git ls-remote https://github.com/kixel-ai/quest "refs/tags/$QUEST_TAG" "refs/tags/$QUEST_TAG^{}" | tail -1 | cut -f1)
+          lock_rev=$(jq -r '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
+          [[ -n "$tag_rev" && "$tag_rev" == "$lock_rev" ]] \
+            || echo "::warning::Windows tests quest $QUEST_TAG ($tag_rev), but flake.lock locks $lock_rev; pin the release for it in this step"
+          curl -fsSLo quest.zip "https://github.com/kixel-ai/quest/releases/download/$QUEST_TAG/quest-x86_64-pc-windows-msvc.zip"
+          echo "$QUEST_SHA256  quest.zip" | sha256sum -c
           mkdir -p "$RUNNER_TEMP/quest"
           unzip -q quest.zip -d "$RUNNER_TEMP/quest"
           rm quest.zip
           echo "$RUNNER_TEMP/quest" >> "$GITHUB_PATH"
+
+      # The conformance archives come from the ITU at under 1 MB/s a connection; restore
+      # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kodecs
+          key: inputs-${{ runner.os }}-${{ hashFiles('inputs.txt') }}
+          restore-keys: inputs-${{ runner.os }}-
 
       # Installs rust-toolchain.toml's toolchain.
       - run: rustup toolchain install

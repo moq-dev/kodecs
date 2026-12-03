@@ -50,7 +50,7 @@ pub unsafe fn silk_decode_pulses(
 		if sum_pulses[i as usize] > 0 {
 			silk_shell_decoder(
 				std::slice::from_raw_parts_mut(
-					&mut *pulses.offset((i as i16 as i32 * 16) as isize),
+					pulses.offset((i as i16 as i32 * 16) as isize),
 					SHELL_CODEC_FRAME_LENGTH as usize,
 				),
 				psRangeDec,
@@ -58,7 +58,7 @@ pub unsafe fn silk_decode_pulses(
 			);
 		} else {
 			memset(
-				&mut *pulses.offset((i as i16 as i32 * 16) as isize) as *mut i16 as *mut core::ffi::c_void,
+				pulses.offset((i as i16 as i32 * 16) as isize).cast(),
 				0,
 				16_u64.wrapping_mul(::core::mem::size_of::<i16>() as u64),
 			);
@@ -69,7 +69,7 @@ pub unsafe fn silk_decode_pulses(
 	while i < iter {
 		if nLshifts[i as usize] > 0 {
 			nLS = nLshifts[i as usize];
-			pulses_ptr = &mut *pulses.offset((i as i16 as i32 * 16) as isize) as *mut i16;
+			pulses_ptr = pulses.offset((i as i16 as i32 * 16) as isize);
 			k = 0;
 			while k < SHELL_CODEC_FRAME_LENGTH {
 				abs_q = *pulses_ptr.offset(k as isize) as i32;

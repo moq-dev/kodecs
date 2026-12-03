@@ -1,15 +1,14 @@
 [package]
 name = "kodecs-h264"
-version = "0.1.0"
+version = "0.2.2"
 description = "H.264 bitstream parsing and writing: NAL units, SPS with VUI and HRD, PPS, and slice headers"
-authors = ["The ChromiumOS Authors", "Discord", "Luke Curley <kixelated@gmail.com>"]
-# Derived from discord/cros-codecs, whose license this keeps.
-license = "BSD-3-Clause"
+authors = ["Luke Curley <kixelated@gmail.com>"]
 readme = "README.md"
-exclude = ["fuzz"]
+exclude = ["fuzz", "verify"]
 keywords = ["h264", "avc", "bitstream", "parser", "sps"]
 categories = ["multimedia::video", "parser-implementations", "encoding"]
 edition.workspace = true
+license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 

@@ -43,6 +43,9 @@ assert_eq!(output, input);
 ```
 */
 
+/// The largest chunk size in RTMP's 31-bit Set Chunk Size field.
+pub(crate) const MAX_CHUNK_SIZE: u32 = 0x7fff_ffff;
+
 mod chunk_header;
 mod deserialization_errors;
 mod deserializer;

@@ -12,27 +12,19 @@ pub unsafe fn silk_decode_pitch(lagIndex: i16, contourIndex: i8, pitch_lags: *mu
 	let mut Lag_CB_ptr: *const i8 = 0 as *const i8;
 	if Fs_kHz == 8 {
 		if nb_subfr == PE_MAX_NB_SUBFR {
-			Lag_CB_ptr = &*(*silk_CB_lags_stage2.as_ptr().offset(0 as isize))
-				.as_ptr()
-				.offset(0 as isize) as *const i8;
+			Lag_CB_ptr = silk_CB_lags_stage2.as_flattened().as_ptr();
 			cbk_size = PE_NB_CBKS_STAGE2_EXT;
 		} else {
 			assert!(nb_subfr == 4 >> 1);
-			Lag_CB_ptr = &*(*silk_CB_lags_stage2_10_ms.as_ptr().offset(0 as isize))
-				.as_ptr()
-				.offset(0 as isize) as *const i8;
+			Lag_CB_ptr = silk_CB_lags_stage2_10_ms.as_flattened().as_ptr();
 			cbk_size = PE_NB_CBKS_STAGE2_10MS;
 		}
 	} else if nb_subfr == PE_MAX_NB_SUBFR {
-		Lag_CB_ptr = &*(*silk_CB_lags_stage3.as_ptr().offset(0 as isize))
-			.as_ptr()
-			.offset(0 as isize) as *const i8;
+		Lag_CB_ptr = silk_CB_lags_stage3.as_flattened().as_ptr();
 		cbk_size = PE_NB_CBKS_STAGE3_MAX;
 	} else {
 		assert!(nb_subfr == 4 >> 1);
-		Lag_CB_ptr = &*(*silk_CB_lags_stage3_10_ms.as_ptr().offset(0 as isize))
-			.as_ptr()
-			.offset(0 as isize) as *const i8;
+		Lag_CB_ptr = silk_CB_lags_stage3_10_ms.as_flattened().as_ptr();
 		cbk_size = PE_NB_CBKS_STAGE3_10MS;
 	}
 	min_lag = 2 * Fs_kHz as i16 as i32;

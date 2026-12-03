@@ -233,7 +233,7 @@ unsafe fn opus_decode_frame(
 	let mut silk_ret: i32 = 0;
 	let mut celt_ret: i32 = 0;
 	let mut dec: ec_dec = ec_dec {
-		buf: &mut [],
+		buf: &[],
 		storage: 0,
 		end_offs: 0,
 		end_window: 0,
@@ -294,7 +294,7 @@ unsafe fn opus_decode_frame(
 		audiosize = (*st).frame_size;
 		mode = (*st).mode;
 		bandwidth = (*st).bandwidth;
-		dec = ec_dec_init(std::slice::from_raw_parts_mut(data as *mut u8, len as usize));
+		dec = ec_dec_init(std::slice::from_raw_parts(data, len as usize));
 	} else {
 		audiosize = frame_size;
 		mode = (*st).prev_mode;
@@ -906,13 +906,9 @@ pub unsafe fn opus_decoder_ctl_impl(st: *mut OpusDecoder, request: i32, args: Va
 		}
 		OPUS_RESET_STATE => {
 			memset(
-				&mut (*st).stream_channels as *mut i32 as *mut i8 as *mut core::ffi::c_void,
+				(&raw mut (*st).stream_channels).cast(),
 				0,
-				(::core::mem::size_of::<OpusDecoder>() as u64)
-					.wrapping_sub(
-						(&mut (*st).stream_channels as *mut i32 as *mut i8).offset_from(st as *mut i8) as i64 as u64,
-					)
-					.wrapping_mul(::core::mem::size_of::<i8>() as u64),
+				(::core::mem::size_of::<OpusDecoder>() - ::core::mem::offset_of!(OpusDecoder, stream_channels)) as u64,
 			);
 			opus_custom_decoder_ctl!(celt_dec, OPUS_RESET_STATE);
 			silk_InitDecoder(silk_dec);

@@ -1,62 +1,27 @@
 //! RTMP timestamps are 32-bit unsigned integers representing the number of milliseconds from
 //! an unknown epoch.
 //!
-//! Since it's meant to support streams that can go on forever, timestamps have to work with
-//! time values that overflow and underflow a 32 bit integer but still be able to do comparisons.
-//! To support this the `RtmpTimestamp` struct was created to abstract away the calculations
-//! and make it easy to work with RTMP timestamps.
-//!
-//! According to the RTMP spec, times are adjacent if they are within 2<sup>31</sup> - 1 milliseconds
-//! of each other.
+//! Arithmetic wraps modulo 2<sup>32</sup>. Use [`RtmpTimestamp::cmp_adjacent`] to compare
+//! timestamps known to be within 2<sup>31</sup> - 1 milliseconds of each other.
 //!
 //! # Examples
 //!
-//! Basic arithmetic and comparison support:
-//!
 //! ```
+//! use std::cmp::Ordering;
 //! use kodecs_rtmp::time::RtmpTimestamp;
 //!
-//! let time1 = RtmpTimestamp::new(10);
-//! let time2 = RtmpTimestamp::new(20);
-//! let time3 = RtmpTimestamp::new(30);
-//! let mut time4 = RtmpTimestamp::new(10);
+//! let before = RtmpTimestamp::new(u32::MAX);
+//! let after = before + 1;
 //!
-//! assert!(time1 < time2);
-//! assert_eq!(time3, time1 + time2);
-//! assert_eq!(time2, time1 + 10);
-//!
-//! time4.set(30);
-//! assert_eq!(RtmpTimestamp::new(30), time4);
-//! ```
-//!
-//! Value Wrapping support:
-//!
-//! ```
-//! use kodecs_rtmp::time::RtmpTimestamp;
-//!
-//! let time1 = RtmpTimestamp::new(10000);
-//! let time2 = RtmpTimestamp::new(4000000000);
-//! let time3 = RtmpTimestamp::new(3000000000);
-//!
-//! assert!(time1 > time2);
-//! assert!(time3 < time2);
-//! ```
-//!
-//! For ease of use, a `RtmpTimestamp` can be directly compared to u32s:
-//!
-//! ```
-//! use kodecs_rtmp::time::RtmpTimestamp;
-//!
-//! let time = RtmpTimestamp::new(50);
-//!
-//! assert!(time < 60);
-//! assert!(time > 20);
-//! assert!(time == 50);
+//! assert_eq!(after, 0);
+//! assert_eq!(before.cmp_adjacent(after), Some(Ordering::Less));
+//! assert_eq!(after.cmp_adjacent(RtmpTimestamp::new(0x8000_0000)), None);
 //! ```
 
-use std::cmp::{Ordering, max, min};
+use std::cmp::Ordering;
 use std::num::Wrapping;
 use std::ops::{Add, Sub};
+use std::time::Duration;
 
 /// The representation of a RTMP timestamp
 #[derive(Eq, PartialEq, Debug, Copy, Clone)]
@@ -69,6 +34,24 @@ impl RtmpTimestamp {
 	/// Creates a new timestamp with the specified time value
 	pub fn new(initial_value: u32) -> Self {
 		RtmpTimestamp { value: initial_value }
+	}
+
+	/// Compares adjacent RTMP timestamps across wraparound.
+	///
+	/// Returns `None` when the values are exactly half a cycle (2<sup>31</sup> milliseconds)
+	/// apart. The comparison assumes a separation of at most 2<sup>31</sup> - 1 milliseconds.
+	/// It can be cyclic across a wider span, so unwrap timestamps before sorting such a span.
+	pub fn cmp_adjacent(&self, other: Self) -> Option<Ordering> {
+		let delta = self.value.wrapping_sub(other.value) as i32;
+		match delta {
+			i32::MIN => None,
+			_ => Some(delta.cmp(&0)),
+		}
+	}
+
+	/// Converts elapsed time to whole milliseconds modulo 2^32.
+	pub(crate) fn from_elapsed(elapsed: Duration) -> Self {
+		Self::new(elapsed.as_millis() as u32)
 	}
 
 	/// Sets the timestamp to a new time value
@@ -117,18 +100,6 @@ impl Sub<u32> for RtmpTimestamp {
 	}
 }
 
-impl Ord for RtmpTimestamp {
-	fn cmp(&self, other: &Self) -> Ordering {
-		compare(&self.value, &other.value)
-	}
-}
-
-impl PartialOrd for RtmpTimestamp {
-	fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-		Some(self.cmp(other))
-	}
-}
-
 impl PartialEq<u32> for RtmpTimestamp {
 	fn eq(&self, other: &u32) -> bool {
 		self.value == *other
@@ -141,18 +112,6 @@ impl PartialEq<RtmpTimestamp> for u32 {
 	}
 }
 
-impl PartialOrd<u32> for RtmpTimestamp {
-	fn partial_cmp(&self, other: &u32) -> Option<Ordering> {
-		Some(compare(&self.value, other))
-	}
-}
-
-impl PartialOrd<RtmpTimestamp> for u32 {
-	fn partial_cmp(&self, other: &RtmpTimestamp) -> Option<Ordering> {
-		Some(compare(self, &other.value))
-	}
-}
-
 fn add_values(value1: u32, value2: u32) -> u32 {
 	(Wrapping(value1) + Wrapping(value2)).0
 }
@@ -161,20 +120,10 @@ fn sub_values(value1: u32, value2: u32) -> u32 {
 	(Wrapping(value1) - Wrapping(value2)).0
 }
 
-fn compare(value1: &u32, value2: &u32) -> Ordering {
-	const MAX_ADJACENT_VALUE: u32 = 2147483647; //2u32.pow(31) - 1
-
-	let max_val = max(value1, value2);
-	let min_val = min(value1, value2);
-	let difference = max_val - min_val;
-	match difference <= MAX_ADJACENT_VALUE {
-		true => value1.cmp(value2),
-		false => value2.cmp(value1),
-	}
-}
-
 #[cfg(test)]
 mod tests {
+	use std::cmp::Ordering;
+
 	use super::RtmpTimestamp;
 
 	#[test]
@@ -246,35 +195,22 @@ mod tests {
 	}
 
 	#[test]
-	fn can_do_basic_comparisons_of_timestamps() {
-		let time1 = RtmpTimestamp::new(50);
-		let time2 = RtmpTimestamp::new(60);
-
-		assert!(time1 < time2, "time1 was not less than time2");
-		assert!(time2 > time1, "time2 was not greater than time2");
-		assert_eq!(
-			time1,
-			RtmpTimestamp::new(50),
-			"Two timestamps with the same time were not equal"
-		);
-	}
-
-	#[test]
-	fn can_do_comparisons_with_timestamps_that_wrap_around() {
-		let time1 = RtmpTimestamp::new(10000);
-		let time2 = RtmpTimestamp::new(4000000000);
-		let time3 = RtmpTimestamp::new(3000000000);
-
-		assert!(time1 > time2, "10000 was not marked as greater than 4000000000");
-		assert!(time3 < time2, "4000000000 was not marked greater than 3000000000");
-	}
-
-	#[test]
-	fn can_compare_timestamps_with_u32() {
-		let time1 = RtmpTimestamp::new(50);
-
-		assert!(time1 < 60, "time1 was not less than 60");
-		assert!(time1 > 20, "time1 was not greater than 20");
-		assert_eq!(time1, 50, "time1 was not equal to 50");
+	fn compares_adjacent_timestamps_in_both_directions() {
+		for (left, right, expected) in [
+			(50, 50, Some(Ordering::Equal)),
+			(u32::MAX, 0, Some(Ordering::Less)),
+			(0, 0x7fff_ffff, Some(Ordering::Less)),
+			(0, 0x8000_0000, None),
+			(0, 0x8000_0001, Some(Ordering::Greater)),
+		] {
+			let left = RtmpTimestamp::new(left);
+			let right = RtmpTimestamp::new(right);
+			assert_eq!(left.cmp_adjacent(right), expected, "{left:?} vs {right:?}");
+			assert_eq!(
+				right.cmp_adjacent(left),
+				expected.map(Ordering::reverse),
+				"{right:?} vs {left:?}"
+			);
+		}
 	}
 }

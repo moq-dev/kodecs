@@ -1,9 +1,14 @@
 //! Networking-agnostic RTMP: the handshake, the chunk/message codec, AMF0, and the
 //! high-level [`sessions::ServerSession`]/[`sessions::ClientSession`] state machines.
 //! Feed them the bytes read from a socket and write back the bytes they return. The
-//! sessions hand back audio and video payloads unparsed, apply `onMetaData` as
-//! [`sessions::StreamMetadata`], and report other AMF0 script data without its bytes;
-//! read those with [`chunk_io::ChunkDeserializer`] and [`messages::MessagePayload::amf0`].
+//! server session hands back audio, video, and AMF0 script data payloads on the
+//! publishing stream unparsed; read script data with [`amf0::Values::decode`]. The
+//! client session hands back played audio and video unparsed, applies `onMetaData` as
+//! [`sessions::StreamMetadata`], and reports other script data without its bytes.
+//! Pass each session the monotonic time elapsed since its creation. It uses
+//! this duration to timestamp control messages, commands, and metadata in
+//! milliseconds modulo 2^32. The server setup packets and the client's Set
+//! Chunk Size message on connection acceptance use timestamp zero.
 //!
 //! Forked from the unmaintained `rml_rtmp` 0.8.0
 //! (github.com/KallDrexx/rust-media-libs, MIT, Copyright (c) Matthew Shapiro;
@@ -14,10 +19,6 @@
 //! - independent per-CSID message assembly with bounded connection state.
 //! - `sessions::ServerSession::set_connect_response_properties`, so a server
 //!   can advertise enhanced-RTMP capabilities in the connect `_result`.
-//! - a guard against a reachable panic on an empty `onMetaData` array in
-//!   `sessions::server`.
-//! - sessions stamp the messages they originate from [`kio`]'s ambient clock rather
-//!   than the host clock, so a simulated clock drives them in tests.
 //!
 //! # Upstream
 //!
@@ -29,8 +30,8 @@
 //! - [`ec5935a9`](https://github.com/KallDrexx/rust-media-libs/commit/ec5935a97005c7f8a4e75590b95445758a57cccd)
 //!   changes connection IDs only in an example we do not vendor.
 //! - [`4508e466`](https://github.com/KallDrexx/rust-media-libs/commit/4508e4663798a470fcb9f087983c72199c8ca475)
-//!   fixes short reads/writes. `chunk_io::serializer::add_message_payload`
-//!   already uses `write_all`; AMF0's borrowed decoder requires the entire
+//!   fixes short reads/writes. The chunk serializer appends whole slices.
+//!   AMF0's borrowed decoder requires the entire
 //!   string/property name via checked slice splitting, with truncation tests.
 //!   Its remaining changes are reference cleanup or unvendored examples/tools.
 //! - [`bac6a385`](https://github.com/KallDrexx/rust-media-libs/commit/bac6a3857f056671113169bcb4db0aeff4177951)
@@ -43,19 +44,12 @@
 //! published advisories for rml_rtmp or rml_amf0 on that date. Upstream has had
 //! no commits since the checked head.
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
-#![expect(
-	clippy::new_without_default,
-	clippy::len_without_is_empty,
-	reason = "adding `Default` or `is_empty` grows the published API; quest/m1/kodecs-rtmp-trim.md decides it"
-)]
 
 pub mod amf0;
 
 #[cfg(test)]
 #[macro_use]
 mod test_utils {
-	#[macro_use]
-	pub mod assert_vec_match_macro;
 	#[macro_use]
 	pub mod assert_vec_contains_macro;
 }

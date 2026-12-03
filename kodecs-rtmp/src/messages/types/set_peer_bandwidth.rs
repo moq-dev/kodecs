@@ -1,23 +1,20 @@
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{BigEndian, ReadBytesExt};
 use bytes::Bytes;
 use std::io::Cursor;
 
-use crate::messages::{MessageDeserializationError, MessageSerializationError};
+use crate::messages::MessageDeserializationError;
 use crate::messages::{PeerBandwidthLimitType, RtmpMessage};
 
-pub fn serialize(limit_type: PeerBandwidthLimitType, size: u32) -> Result<Bytes, MessageSerializationError> {
+pub fn serialize(limit_type: PeerBandwidthLimitType, size: u32) -> Bytes {
 	let type_id = match limit_type {
 		PeerBandwidthLimitType::Hard => 0,
 		PeerBandwidthLimitType::Soft => 1,
 		PeerBandwidthLimitType::Dynamic => 2,
 	};
 
-	let mut cursor = Cursor::new(Vec::new());
-	cursor.write_u32::<BigEndian>(size)?;
-	cursor.write_u8(type_id)?;
-
-	let bytes = Bytes::from(cursor.into_inner());
-	Ok(bytes)
+	let mut bytes = size.to_be_bytes().to_vec();
+	bytes.push(type_id);
+	bytes.into()
 }
 
 pub fn deserialize(data: Bytes) -> Result<RtmpMessage, MessageDeserializationError> {
@@ -53,7 +50,7 @@ mod tests {
 		cursor.write_u8(1).unwrap();
 		let expected = cursor.into_inner();
 
-		let raw_message = serialize(PeerBandwidthLimitType::Soft, size).unwrap();
+		let raw_message = serialize(PeerBandwidthLimitType::Soft, size);
 		assert_eq!(&raw_message[..], &expected[..]);
 	}
 
@@ -66,7 +63,7 @@ mod tests {
 		cursor.write_u8(0).unwrap();
 		let expected = cursor.into_inner();
 
-		let raw_message = serialize(PeerBandwidthLimitType::Hard, size).unwrap();
+		let raw_message = serialize(PeerBandwidthLimitType::Hard, size);
 		assert_eq!(&raw_message[..], &expected[..]);
 	}
 
@@ -79,7 +76,7 @@ mod tests {
 		cursor.write_u8(2).unwrap();
 		let expected = cursor.into_inner();
 
-		let raw_message = serialize(PeerBandwidthLimitType::Dynamic, size).unwrap();
+		let raw_message = serialize(PeerBandwidthLimitType::Dynamic, size);
 		assert_eq!(&raw_message[..], &expected[..]);
 	}
 

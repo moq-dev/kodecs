@@ -1,471 +1,132 @@
-use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use bytes::Bytes;
-use std::io::{Cursor, Write};
+use byteorder::{BigEndian, ReadBytesExt};
+use bytes::{BufMut, Bytes, BytesMut};
+use std::io::Cursor;
 
-use crate::messages::{MessageDeserializationError, MessageSerializationError};
-use crate::messages::{RtmpMessage, UserControlEventType};
+use crate::messages::{MessageDeserializationError, RtmpMessage, UserControlEvent};
 use crate::time::RtmpTimestamp;
 
-pub fn serialize(
-	event_type: UserControlEventType,
-	stream_id: Option<u32>,
-	buffer_length: Option<u32>,
-	timestamp: Option<RtmpTimestamp>,
-) -> Result<Bytes, MessageSerializationError> {
-	let mut cursor = Cursor::new(Vec::new());
-	match event_type {
-		UserControlEventType::StreamBegin => write_stream_event(&mut cursor, 0, stream_id)?,
-		UserControlEventType::StreamEof => write_stream_event(&mut cursor, 1, stream_id)?,
-		UserControlEventType::StreamDry => write_stream_event(&mut cursor, 2, stream_id)?,
-		UserControlEventType::SetBufferLength => write_length_event(&mut cursor, 3, stream_id, buffer_length)?,
-		UserControlEventType::StreamIsRecorded => write_stream_event(&mut cursor, 4, stream_id)?,
-		UserControlEventType::PingRequest => write_timestamp_event(&mut cursor, 6, timestamp)?,
-		UserControlEventType::PingResponse => write_timestamp_event(&mut cursor, 7, timestamp)?,
-		UserControlEventType::BufferEmpty => write_stream_event(&mut cursor, 31, stream_id)?,
-		UserControlEventType::BufferReady => write_stream_event(&mut cursor, 32, stream_id)?,
-	};
+pub fn serialize(event: UserControlEvent) -> Bytes {
+	let mut data = BytesMut::with_capacity(10);
+	match event {
+		UserControlEvent::StreamBegin(stream_id) => write_event(&mut data, 0, stream_id),
+		UserControlEvent::StreamEof(stream_id) => write_event(&mut data, 1, stream_id),
+		UserControlEvent::StreamDry(stream_id) => write_event(&mut data, 2, stream_id),
+		UserControlEvent::SetBufferLength {
+			stream_id,
+			buffer_length,
+		} => {
+			write_event(&mut data, 3, stream_id);
+			data.put_u32(buffer_length);
+		}
+		UserControlEvent::StreamIsRecorded(stream_id) => write_event(&mut data, 4, stream_id),
+		UserControlEvent::PingRequest(timestamp) => write_event(&mut data, 6, timestamp.value),
+		UserControlEvent::PingResponse(timestamp) => write_event(&mut data, 7, timestamp.value),
+		UserControlEvent::BufferEmpty(stream_id) => write_event(&mut data, 31, stream_id),
+		UserControlEvent::BufferReady(stream_id) => write_event(&mut data, 32, stream_id),
+	}
+	data.freeze()
+}
 
-	let bytes = Bytes::from(cursor.into_inner());
-	Ok(bytes)
+fn write_event(data: &mut BytesMut, event_id: u16, value: u32) {
+	data.put_u16(event_id);
+	data.put_u32(value);
 }
 
 pub fn deserialize(data: Bytes) -> Result<RtmpMessage, MessageDeserializationError> {
 	let mut cursor = Cursor::new(data);
-	let event_type = match cursor.read_u16::<BigEndian>()? {
-		0 => UserControlEventType::StreamBegin,
-		1 => UserControlEventType::StreamEof,
-		2 => UserControlEventType::StreamDry,
-		3 => UserControlEventType::SetBufferLength,
-		4 => UserControlEventType::StreamIsRecorded,
-		6 => UserControlEventType::PingRequest,
-		7 => UserControlEventType::PingResponse,
-		31 => UserControlEventType::BufferEmpty,
-		32 => UserControlEventType::BufferReady,
-		_ => {
-			return Err(MessageDeserializationError::InvalidMessageFormat);
-		}
+	let event = match cursor.read_u16::<BigEndian>()? {
+		0 => UserControlEvent::StreamBegin(cursor.read_u32::<BigEndian>()?),
+		1 => UserControlEvent::StreamEof(cursor.read_u32::<BigEndian>()?),
+		2 => UserControlEvent::StreamDry(cursor.read_u32::<BigEndian>()?),
+		3 => UserControlEvent::SetBufferLength {
+			stream_id: cursor.read_u32::<BigEndian>()?,
+			buffer_length: cursor.read_u32::<BigEndian>()?,
+		},
+		4 => UserControlEvent::StreamIsRecorded(cursor.read_u32::<BigEndian>()?),
+		6 => UserControlEvent::PingRequest(RtmpTimestamp::new(cursor.read_u32::<BigEndian>()?)),
+		7 => UserControlEvent::PingResponse(RtmpTimestamp::new(cursor.read_u32::<BigEndian>()?)),
+		31 => UserControlEvent::BufferEmpty(cursor.read_u32::<BigEndian>()?),
+		32 => UserControlEvent::BufferReady(cursor.read_u32::<BigEndian>()?),
+		_ => return Err(MessageDeserializationError::InvalidMessageFormat),
 	};
-
-	let mut stream_id = None;
-	let mut buffer_length = None;
-	let mut timestamp = None;
-
-	match event_type {
-		UserControlEventType::StreamBegin => stream_id = Some(cursor.read_u32::<BigEndian>()?),
-		UserControlEventType::StreamEof => stream_id = Some(cursor.read_u32::<BigEndian>()?),
-		UserControlEventType::StreamDry => stream_id = Some(cursor.read_u32::<BigEndian>()?),
-		UserControlEventType::StreamIsRecorded => stream_id = Some(cursor.read_u32::<BigEndian>()?),
-		UserControlEventType::PingRequest => timestamp = Some(RtmpTimestamp::new(cursor.read_u32::<BigEndian>()?)),
-		UserControlEventType::PingResponse => timestamp = Some(RtmpTimestamp::new(cursor.read_u32::<BigEndian>()?)),
-		UserControlEventType::SetBufferLength => {
-			stream_id = Some(cursor.read_u32::<BigEndian>()?);
-			buffer_length = Some(cursor.read_u32::<BigEndian>()?);
-		}
-		UserControlEventType::BufferEmpty => stream_id = Some(cursor.read_u32::<BigEndian>()?),
-		UserControlEventType::BufferReady => stream_id = Some(cursor.read_u32::<BigEndian>()?),
-	}
-
-	Ok(RtmpMessage::UserControl {
-		event_type,
-		stream_id,
-		buffer_length,
-		timestamp,
-	})
-}
-
-fn write_stream_event<W: Write>(
-	bytes: &mut W,
-	event_id: u16,
-	stream_id: Option<u32>,
-) -> Result<(), MessageSerializationError> {
-	debug_assert!(
-		stream_id.is_some(),
-		"Stream event attempted to be serialized with a None stream id!"
-	);
-
-	bytes.write_u16::<BigEndian>(event_id)?;
-	match stream_id {
-		Some(x) => bytes.write_u32::<BigEndian>(x)?,
-		None => bytes.write_u32::<BigEndian>(0)?,
-	};
-
-	Ok(())
-}
-
-fn write_length_event<W: Write>(
-	bytes: &mut W,
-	event_id: u16,
-	stream_id: Option<u32>,
-	length: Option<u32>,
-) -> Result<(), MessageSerializationError> {
-	debug_assert!(
-		stream_id.is_some(),
-		"Buffer length event attempted to be serialized with a None stream id!"
-	);
-	debug_assert!(
-		length.is_some(),
-		"Buffer length event attempted to be serialized with a None length value!"
-	);
-
-	bytes.write_u16::<BigEndian>(event_id)?;
-	match stream_id {
-		Some(x) => bytes.write_u32::<BigEndian>(x)?,
-		None => bytes.write_u32::<BigEndian>(0)?,
-	};
-
-	match length {
-		Some(x) => bytes.write_u32::<BigEndian>(x)?,
-		None => bytes.write_u32::<BigEndian>(0)?,
-	};
-
-	Ok(())
-}
-
-fn write_timestamp_event<W: Write>(
-	bytes: &mut W,
-	event_id: u16,
-	timestamp: Option<RtmpTimestamp>,
-) -> Result<(), MessageSerializationError> {
-	debug_assert!(
-		timestamp.is_some(),
-		"Timestamp event attempted to be serialized with a None timestamp"
-	);
-
-	bytes.write_u16::<BigEndian>(event_id)?;
-	match timestamp {
-		Some(x) => bytes.write_u32::<BigEndian>(x.value)?,
-		None => bytes.write_u32::<BigEndian>(0)?,
-	};
-
-	Ok(())
+	Ok(RtmpMessage::UserControl(event))
 }
 
 #[cfg(test)]
 mod tests {
-	use super::{deserialize, serialize};
-	use byteorder::{BigEndian, WriteBytesExt};
 	use bytes::Bytes;
-	use std::io::Cursor;
+	use std::io::ErrorKind;
 
-	use crate::messages::{RtmpMessage, UserControlEventType};
+	use crate::messages::{MessageDeserializationError, MessagePayload, RtmpMessage, UserControlEvent};
 	use crate::time::RtmpTimestamp;
 
 	#[test]
-	fn can_serialize_stream_begin_message() {
-		let stream_id = 555;
+	fn user_control_events_round_trip_with_known_wire_bytes() {
+		let header_timestamp = RtmpTimestamp::new(55);
+		let message_stream_id = 52;
+		for (value, buffer_length) in [(0_u32, 0_u32), (0x8123_4567, 0xfedc_ba98)] {
+			let value_bytes = value.to_be_bytes();
+			let buffer_bytes = [value_bytes, buffer_length.to_be_bytes()].concat();
+			let timestamp = RtmpTimestamp::new(value);
+			let cases: [(u16, UserControlEvent, &[u8]); 9] = [
+				(0, UserControlEvent::StreamBegin(value), &value_bytes),
+				(1, UserControlEvent::StreamEof(value), &value_bytes),
+				(2, UserControlEvent::StreamDry(value), &value_bytes),
+				(
+					3,
+					UserControlEvent::SetBufferLength {
+						stream_id: value,
+						buffer_length,
+					},
+					&buffer_bytes,
+				),
+				(4, UserControlEvent::StreamIsRecorded(value), &value_bytes),
+				(6, UserControlEvent::PingRequest(timestamp), &value_bytes),
+				(7, UserControlEvent::PingResponse(timestamp), &value_bytes),
+				(31, UserControlEvent::BufferEmpty(value), &value_bytes),
+				(32, UserControlEvent::BufferReady(value), &value_bytes),
+			];
 
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(0).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-		let expected = cursor.into_inner();
+			for (event_id, event, fields) in cases {
+				let message = RtmpMessage::UserControl(event);
+				let expected = Bytes::from([event_id.to_be_bytes().as_slice(), fields].concat());
+				let payload = message
+					.clone()
+					.into_message_payload(header_timestamp, message_stream_id)
+					.unwrap();
+				assert_eq!(payload.type_id, 4);
+				assert_eq!(payload.timestamp, header_timestamp);
+				assert_eq!(payload.message_stream_id, message_stream_id);
+				assert_eq!(payload.data, expected, "{message:?}");
+				assert_eq!(payload.to_rtmp_message().unwrap(), message);
 
-		let raw_message = serialize(UserControlEventType::StreamBegin, Some(stream_id), None, None).unwrap();
-
-		assert_eq!(&raw_message[..], &expected[..]);
+				for len in 0..expected.len() {
+					let truncated = MessagePayload {
+						data: expected.slice(..len),
+						..payload
+					};
+					assert!(
+						matches!(
+							truncated.to_rtmp_message(),
+							Err(MessageDeserializationError::Io(error)) if error.kind() == ErrorKind::UnexpectedEof
+						),
+						"accepted truncated {message:?} with {len} bytes"
+					);
+				}
+			}
+		}
 	}
 
 	#[test]
-	fn can_serialize_stream_eof_message() {
-		let stream_id = 555;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(1).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(UserControlEventType::StreamEof, Some(stream_id), None, None).unwrap();
-
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_serialize_stream_dry_message() {
-		let stream_id = 555;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(2).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(UserControlEventType::StreamDry, Some(stream_id), None, None).unwrap();
-
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_serialize_set_buffer_length_message() {
-		let stream_id = 555;
-		let buffer_length = 666;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(3).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-		cursor.write_u32::<BigEndian>(buffer_length).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(
-			UserControlEventType::SetBufferLength,
-			Some(stream_id),
-			Some(buffer_length),
-			None,
-		)
-		.unwrap();
-
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_serialize_stream_is_recorded_message() {
-		let stream_id = 555;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(4).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(UserControlEventType::StreamIsRecorded, Some(stream_id), None, None).unwrap();
-
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_serialize_ping_request_message() {
-		let time = 555;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(6).unwrap();
-		cursor.write_u32::<BigEndian>(time).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(
-			UserControlEventType::PingRequest,
-			None,
-			None,
-			Some(RtmpTimestamp::new(time)),
-		)
-		.unwrap();
-
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_serialize_ping_response_message() {
-		let time = 555;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(7).unwrap();
-		cursor.write_u32::<BigEndian>(time).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(
-			UserControlEventType::PingResponse,
-			None,
-			None,
-			Some(RtmpTimestamp::new(time)),
-		)
-		.unwrap();
-
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_serialize_buffer_emtpy_message() {
-		let stream_id = 555;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(31).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(UserControlEventType::BufferEmpty, Some(stream_id), None, None).unwrap();
-
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_serialize_buffer_ready_message() {
-		let stream_id = 555;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(32).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(UserControlEventType::BufferReady, Some(stream_id), None, None).unwrap();
-
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_deserialize_buffer_empty_message() {
-		let stream_id = 555;
-		let expected = RtmpMessage::UserControl {
-			event_type: UserControlEventType::BufferEmpty,
-			stream_id: Some(stream_id),
-			buffer_length: None,
-			timestamp: None,
+	fn rejects_unknown_event_id() {
+		let payload = MessagePayload {
+			type_id: 4,
+			data: Bytes::from_static(&[0, 5, 0, 0, 0, 0]),
+			..MessagePayload::new()
 		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(31).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_buffer_ready_message() {
-		let stream_id = 555;
-		let expected = RtmpMessage::UserControl {
-			event_type: UserControlEventType::BufferReady,
-			stream_id: Some(stream_id),
-			buffer_length: None,
-			timestamp: None,
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(32).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_stream_begin_message() {
-		let stream_id = 555;
-		let expected = RtmpMessage::UserControl {
-			event_type: UserControlEventType::StreamBegin,
-			stream_id: Some(stream_id),
-			buffer_length: None,
-			timestamp: None,
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(0).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_stream_eof_message() {
-		let stream_id = 555;
-		let expected = RtmpMessage::UserControl {
-			event_type: UserControlEventType::StreamEof,
-			stream_id: Some(stream_id),
-			buffer_length: None,
-			timestamp: None,
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(1).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_stream_dry_message() {
-		let stream_id = 555;
-		let expected = RtmpMessage::UserControl {
-			event_type: UserControlEventType::StreamDry,
-			stream_id: Some(stream_id),
-			buffer_length: None,
-			timestamp: None,
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(2).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_set_buffer_length_message() {
-		let stream_id = 555;
-		let buffer_length = 666;
-		let expected = RtmpMessage::UserControl {
-			event_type: UserControlEventType::SetBufferLength,
-			stream_id: Some(stream_id),
-			buffer_length: Some(buffer_length),
-			timestamp: None,
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(3).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-		cursor.write_u32::<BigEndian>(buffer_length).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_stream_is_recorded_message() {
-		let stream_id = 555;
-		let expected = RtmpMessage::UserControl {
-			event_type: UserControlEventType::StreamIsRecorded,
-			stream_id: Some(stream_id),
-			buffer_length: None,
-			timestamp: None,
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(4).unwrap();
-		cursor.write_u32::<BigEndian>(stream_id).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_ping_request_message() {
-		let time = 555;
-		let expected = RtmpMessage::UserControl {
-			event_type: UserControlEventType::PingRequest,
-			stream_id: None,
-			buffer_length: None,
-			timestamp: Some(RtmpTimestamp::new(time)),
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(6).unwrap();
-		cursor.write_u32::<BigEndian>(time).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_ping_response_message() {
-		let time = 555;
-		let expected = RtmpMessage::UserControl {
-			event_type: UserControlEventType::PingResponse,
-			stream_id: None,
-			buffer_length: None,
-			timestamp: Some(RtmpTimestamp::new(time)),
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u16::<BigEndian>(7).unwrap();
-		cursor.write_u32::<BigEndian>(time).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
+		assert!(matches!(
+			payload.to_rtmp_message(),
+			Err(MessageDeserializationError::InvalidMessageFormat)
+		));
 	}
 }

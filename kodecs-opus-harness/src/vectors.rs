@@ -1,10 +1,10 @@
 //! RFC 8251's decoder test vectors, checked with `opus_compare` as libopus's
 //! `tests/run_vectors.sh` does.
 //!
-//! The dev shell exports the vectors' directory in `KODECS_OPUS_TESTVECTORS` and C libopus
-//! 1.3.1's `opus_compare` in `KODECS_OPUS_COMPARE`.
+//! `just fetch` unpacks the vectors, and the build script builds C libopus 1.3.1's
+//! `opus_compare`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use crate::{Decode, DecoderConfig, Error, Implementation, MAX_FRAME, Mapping};
@@ -12,19 +12,17 @@ use crate::{Decode, DecoderConfig, Error, Implementation, MAX_FRAME, Mapping};
 /// The vectors, `testvector01` through `testvector12`.
 pub const COUNT: usize = 12;
 
-fn env(var: &str) -> PathBuf {
-	std::env::var_os(var)
-		.unwrap_or_else(|| panic!("{var} is unset: run inside `nix develop`, which provides it"))
-		.into()
-}
+/// Where `just fetch` unpacks the vectors.
+const VECTORS: &str = env!("OPUS_TESTVECTORS");
 
 /// The packets of vector `number` (1 to 12), an empty one for each loss.
 ///
 /// The `.bit` format is `opus_demo`'s: each packet is a big-endian length and the encoder's
 /// final range, then the packet itself.
 pub fn packets(number: usize) -> Vec<Vec<u8>> {
-	let path = env("KODECS_OPUS_TESTVECTORS").join(format!("testvector{number:02}.bit"));
-	let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
+	let path = Path::new(VECTORS).join(format!("testvector{number:02}.bit"));
+	let bytes =
+		std::fs::read(&path).unwrap_or_else(|err| panic!("reading {}: {err}; run `just fetch`", path.display()));
 	let mut rest = bytes.as_slice();
 	let mut packets = Vec::new();
 	while !rest.is_empty() {
@@ -103,15 +101,14 @@ pub fn compare(number: usize, channels: u8, pcm: &[i16], scratch: &Path, best: b
 	let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
 	std::fs::write(&decoded, bytes).unwrap_or_else(|err| panic!("writing {}: {err}", decoded.display()));
 
-	let vectors = env("KODECS_OPUS_TESTVECTORS");
 	let mut verdict = Verdict {
 		pass: false,
 		quality: None,
 	};
 	let suffixes = if channels == 1 { ["m", ""] } else { ["", "m"] };
 	for suffix in suffixes {
-		let reference = vectors.join(format!("testvector{number:02}{suffix}.dec"));
-		let mut command = Command::new(env("KODECS_OPUS_COMPARE"));
+		let reference = Path::new(VECTORS).join(format!("testvector{number:02}{suffix}.dec"));
+		let mut command = Command::new(env!("OPUS_COMPARE"));
 		if channels == 2 {
 			command.arg("-s");
 		}

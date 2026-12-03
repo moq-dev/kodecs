@@ -3,6 +3,10 @@
 //! The bindings were generated from the vendored headers with
 //! [bindgen](https://github.com/rust-lang/rust-bindgen); see the upstream
 //! `nvidia-video-codec-sdk` repo for the generation scripts.
+//!
+//! On the next regeneration, configure bindgen to emit constants or integer
+//! newtypes for driver status codes (`NVENCSTATUS` and `CUresult`), so new
+//! driver codes remain valid at the FFI boundary.
 
 mod guid;
 mod version;

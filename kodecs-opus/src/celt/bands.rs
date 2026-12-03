@@ -17,7 +17,7 @@ pub mod stddef_h {
 pub use self::arch_h::{celt_ener, celt_norm, celt_sig, opus_val16, opus_val32, EPSILON, NORM_SCALING, Q15ONE};
 pub use self::stack_alloc_h::ALLOC_NONE;
 pub use self::stddef_h::NULL;
-use crate::celt::entcode::{celt_sudiv, celt_udiv, ec_ctx, ec_ctx_saved, ec_tell_frac, BITRES};
+use crate::celt::entcode::{celt_sudiv, celt_udiv, ec_buffer, ec_ctx, ec_tell_frac, BITRES};
 use crate::celt::entdec::{ec_dec_bit_logp, ec_dec_bits, ec_dec_uint, ec_dec_update, ec_decode};
 use crate::celt::entenc::{ec_enc_bit_logp, ec_enc_bits, ec_enc_uint, ec_encode};
 use crate::celt::mathops::{celt_exp2, celt_rsqrt, celt_rsqrt_norm, celt_sqrt, isqrt32};
@@ -36,15 +36,13 @@ pub const SPREAD_AGGRESSIVE: i32 = 3;
 
 #[derive(Copy, Clone)]
 #[repr(C)]
-pub struct band_ctx<'a> {
-	pub encode: i32,
+pub struct band_ctx {
 	pub resynth: i32,
 	pub m: *const OpusCustomMode,
 	pub i: i32,
 	pub intensity: i32,
 	pub spread: i32,
 	pub tf_change: i32,
-	pub ec: *mut ec_ctx<'a>,
 	pub remaining_bits: i32,
 	pub bandE: *const celt_ener,
 	pub seed: u32,
@@ -245,7 +243,7 @@ pub unsafe fn denormalise_bands(
 	}
 	assert!(start <= end);
 	memset(
-		&mut *freq.offset(bound as isize) as *mut celt_sig as *mut core::ffi::c_void,
+		freq.offset(bound as isize) as *mut core::ffi::c_void,
 		0,
 		((N - bound) as u64).wrapping_mul(::core::mem::size_of::<celt_sig>() as u64),
 	);
@@ -657,8 +655,9 @@ unsafe fn compute_qn(N: i32, b: i32, offset: i32, pulse_cap: i32, stereo: i32) -
 	assert!(qn <= 256);
 	return qn;
 }
-unsafe fn compute_theta(
+unsafe fn compute_theta<'a, Buf: ec_buffer<'a>>(
 	ctx: *mut band_ctx,
+	ec: &mut ec_ctx<Buf>,
 	sctx: *mut split_ctx,
 	X: *mut celt_norm,
 	Y: *mut celt_norm,
@@ -680,16 +679,13 @@ unsafe fn compute_theta(
 	let mut offset: i32 = 0;
 	let mut tell: i32 = 0;
 	let mut inv: i32 = 0;
-	let mut encode: i32 = 0;
 	let mut m: *const OpusCustomMode = 0 as *const OpusCustomMode;
 	let mut i: i32 = 0;
 	let mut intensity: i32 = 0;
 	let mut bandE: *const celt_ener = 0 as *const celt_ener;
-	encode = (*ctx).encode;
 	m = (*ctx).m;
 	i = (*ctx).i;
 	intensity = (*ctx).intensity;
-	let ec = &mut *(*ctx).ec;
 	bandE = (*ctx).bandE;
 	pulse_cap = *((*m).logN).offset(i as isize) as i32 + LM * ((1) << BITRES);
 	offset = (pulse_cap >> 1)
@@ -702,12 +698,12 @@ unsafe fn compute_theta(
 	if stereo != 0 && i >= intensity {
 		qn = 1;
 	}
-	if encode != 0 {
+	if Buf::ENCODE {
 		itheta = stereo_itheta(X, Y, stereo, N, (*ctx).arch);
 	}
 	tell = ec_tell_frac(ec) as i32;
 	if qn != 1 {
-		if encode != 0 {
+		if Buf::ENCODE {
 			if stereo == 0 || (*ctx).theta_round == 0 {
 				itheta = itheta * qn + 8192 >> 14;
 				if stereo == 0 && (*ctx).avoid_split_noise != 0 && itheta > 0 && itheta < qn {
@@ -748,23 +744,23 @@ unsafe fn compute_theta(
 			let mut x: i32 = itheta;
 			let x0: i32 = qn / 2;
 			let ft: i32 = p0 * (x0 + 1) + x0;
-			if encode != 0 {
+			if Buf::ENCODE {
 				ec_encode(
-					ec,
+					Buf::encoder(ec),
 					(if x <= x0 { p0 * x } else { x - 1 - x0 + (x0 + 1) * p0 }) as u32,
 					(if x <= x0 { p0 * (x + 1) } else { x - x0 + (x0 + 1) * p0 }) as u32,
 					ft as u32,
 				);
 			} else {
 				let mut fs: i32 = 0;
-				fs = ec_decode(ec, ft as u32) as i32;
+				fs = ec_decode(Buf::decoder(ec), ft as u32) as i32;
 				if fs < (x0 + 1) * p0 {
 					x = fs / p0;
 				} else {
 					x = x0 + 1 + (fs - (x0 + 1) * p0);
 				}
 				ec_dec_update(
-					ec,
+					Buf::decoder(ec),
 					(if x <= x0 { p0 * x } else { x - 1 - x0 + (x0 + 1) * p0 }) as u32,
 					(if x <= x0 { p0 * (x + 1) } else { x - x0 + (x0 + 1) * p0 }) as u32,
 					ft as u32,
@@ -772,16 +768,16 @@ unsafe fn compute_theta(
 				itheta = x;
 			}
 		} else if B0 > 1 || stereo != 0 {
-			if encode != 0 {
-				ec_enc_uint(ec, itheta as u32, (qn + 1) as u32);
+			if Buf::ENCODE {
+				ec_enc_uint(Buf::encoder(ec), itheta as u32, (qn + 1) as u32);
 			} else {
-				itheta = ec_dec_uint(ec, (qn + 1) as u32) as i32;
+				itheta = ec_dec_uint(Buf::decoder(ec), (qn + 1) as u32) as i32;
 			}
 		} else {
 			let mut fs_0: i32 = 1;
 			let mut ft_0: i32 = 0;
 			ft_0 = ((qn >> 1) + 1) * ((qn >> 1) + 1);
-			if encode != 0 {
+			if Buf::ENCODE {
 				let mut fl: i32 = 0;
 				fs_0 = if itheta <= qn >> 1 { itheta + 1 } else { qn + 1 - itheta };
 				fl = if itheta <= qn >> 1 {
@@ -789,11 +785,11 @@ unsafe fn compute_theta(
 				} else {
 					ft_0 - ((qn + 1 - itheta) * (qn + 2 - itheta) >> 1)
 				};
-				ec_encode(ec, fl as u32, (fl + fs_0) as u32, ft_0 as u32);
+				ec_encode(Buf::encoder(ec), fl as u32, (fl + fs_0) as u32, ft_0 as u32);
 			} else {
 				let mut fl_0: i32 = 0;
 				let mut fm: i32 = 0;
-				fm = ec_decode(ec, ft_0 as u32) as i32;
+				fm = ec_decode(Buf::decoder(ec), ft_0 as u32) as i32;
 				if fm < (qn >> 1) * ((qn >> 1) + 1) >> 1 {
 					itheta = ((isqrt32((8_u32).wrapping_mul(fm as u32).wrapping_add(1))).wrapping_sub(1) >> 1) as i32;
 					fs_0 = itheta + 1;
@@ -805,12 +801,12 @@ unsafe fn compute_theta(
 					fs_0 = qn + 1 - itheta;
 					fl_0 = ft_0 - ((qn + 1 - itheta) * (qn + 2 - itheta) >> 1);
 				}
-				ec_dec_update(ec, fl_0 as u32, (fl_0 + fs_0) as u32, ft_0 as u32);
+				ec_dec_update(Buf::decoder(ec), fl_0 as u32, (fl_0 + fs_0) as u32, ft_0 as u32);
 			}
 		}
 		assert!(itheta >= 0);
 		itheta = celt_udiv((itheta * 16384) as u32, qn as u32) as i32;
-		if encode != 0 && stereo != 0 {
+		if Buf::ENCODE && stereo != 0 {
 			if itheta == 0 {
 				intensity_stereo(m, X, Y, bandE, i, N);
 			} else {
@@ -818,7 +814,7 @@ unsafe fn compute_theta(
 			}
 		}
 	} else if stereo != 0 {
-		if encode != 0 {
+		if Buf::ENCODE {
 			inv = (itheta > 8192 && (*ctx).disable_inv == 0) as i32;
 			if inv != 0 {
 				let mut j: i32 = 0;
@@ -831,10 +827,10 @@ unsafe fn compute_theta(
 			intensity_stereo(m, X, Y, bandE, i, N);
 		}
 		if *b > (2) << BITRES && (*ctx).remaining_bits > (2) << BITRES {
-			if encode != 0 {
-				ec_enc_bit_logp(ec, inv, 2);
+			if Buf::ENCODE {
+				ec_enc_bit_logp(Buf::encoder(ec), inv, 2);
 			} else {
-				inv = ec_dec_bit_logp(ec, 2);
+				inv = ec_dec_bit_logp(Buf::decoder(ec), 2);
 			}
 		} else {
 			inv = 0;
@@ -868,8 +864,9 @@ unsafe fn compute_theta(
 	(*sctx).itheta = itheta;
 	(*sctx).qalloc = qalloc;
 }
-unsafe fn quant_band_n1(
+unsafe fn quant_band_n1<'a, Buf: ec_buffer<'a>>(
 	ctx: *mut band_ctx,
+	ec: &mut ec_ctx<Buf>,
 	X: *mut celt_norm,
 	Y: *mut celt_norm,
 	mut _b: i32,
@@ -878,19 +875,16 @@ unsafe fn quant_band_n1(
 	let mut c: i32 = 0;
 	let mut stereo: i32 = 0;
 	let mut x: *mut celt_norm = X;
-	let mut encode: i32 = 0;
-	encode = (*ctx).encode;
-	let ec = &mut *(*ctx).ec;
 	stereo = (Y != NULL as *mut celt_norm) as i32;
 	c = 0;
 	loop {
 		let mut sign: i32 = 0;
 		if (*ctx).remaining_bits >= (1) << BITRES {
-			if encode != 0 {
+			if Buf::ENCODE {
 				sign = (*x.offset(0 as isize) < 0 as f32) as i32;
-				ec_enc_bits(ec, sign as u32, 1);
+				ec_enc_bits(Buf::encoder(ec), sign as u32, 1);
 			} else {
-				sign = ec_dec_bits(ec, 1) as i32;
+				sign = ec_dec_bits(Buf::decoder(ec), 1) as i32;
 			}
 			(*ctx).remaining_bits -= (1) << BITRES;
 			_b -= (1) << BITRES;
@@ -909,8 +903,9 @@ unsafe fn quant_band_n1(
 	}
 	return 1;
 }
-unsafe fn quant_partition(
+unsafe fn quant_partition<'a, Buf: ec_buffer<'a>>(
 	ctx: *mut band_ctx,
+	ec: &mut ec_ctx<Buf>,
 	X: *mut celt_norm,
 	mut N: i32,
 	mut b: i32,
@@ -930,15 +925,12 @@ unsafe fn quant_partition(
 	let mut side: opus_val16 = 0 as opus_val16;
 	let mut cm: u32 = 0;
 	let mut Y: *mut celt_norm = NULL as *mut celt_norm;
-	let mut encode: i32 = 0;
 	let mut m: *const OpusCustomMode = 0 as *const OpusCustomMode;
 	let mut i: i32 = 0;
 	let mut spread: i32 = 0;
-	encode = (*ctx).encode;
 	m = (*ctx).m;
 	i = (*ctx).i;
 	spread = (*ctx).spread;
-	let ec = &mut *(*ctx).ec;
 	cache =
 		((*m).cache.bits).offset(*((*m).cache.index).offset(((LM + 1) * (*m).nbEBands + i) as isize) as i32 as isize);
 	if LM != -1 && b > *cache.offset(*cache.offset(0 as isize) as isize) as i32 + 12 && N > 2 {
@@ -964,7 +956,7 @@ unsafe fn quant_partition(
 			fill = fill & 1 | fill << 1;
 		}
 		B = B + 1 >> 1;
-		compute_theta(ctx, &mut sctx, X, Y, N, &mut b, B, B0, LM, 0, &mut fill);
+		compute_theta(ctx, ec, &mut sctx, X, Y, N, &mut b, B, B0, LM, 0, &mut fill);
 		imid = sctx.imid;
 		iside = sctx.iside;
 		delta = sctx.delta;
@@ -997,19 +989,19 @@ unsafe fn quant_partition(
 		}
 		rebalance = (*ctx).remaining_bits;
 		if mbits >= sbits {
-			cm = quant_partition(ctx, X, N, mbits, B, lowband, LM, gain * mid, fill);
+			cm = quant_partition(ctx, ec, X, N, mbits, B, lowband, LM, gain * mid, fill);
 			rebalance = mbits - (rebalance - (*ctx).remaining_bits);
 			if rebalance > (3) << BITRES && itheta != 0 {
 				sbits += rebalance - ((3) << BITRES);
 			}
-			cm |= quant_partition(ctx, Y, N, sbits, B, next_lowband2, LM, gain * side, fill >> B) << (B0 >> 1);
+			cm |= quant_partition(ctx, ec, Y, N, sbits, B, next_lowband2, LM, gain * side, fill >> B) << (B0 >> 1);
 		} else {
-			cm = quant_partition(ctx, Y, N, sbits, B, next_lowband2, LM, gain * side, fill >> B) << (B0 >> 1);
+			cm = quant_partition(ctx, ec, Y, N, sbits, B, next_lowband2, LM, gain * side, fill >> B) << (B0 >> 1);
 			rebalance = sbits - (rebalance - (*ctx).remaining_bits);
 			if rebalance > (3) << BITRES && itheta != 16384 {
 				mbits += rebalance - ((3) << BITRES);
 			}
-			cm |= quant_partition(ctx, X, N, mbits, B, lowband, LM, gain * mid, fill);
+			cm |= quant_partition(ctx, ec, X, N, mbits, B, lowband, LM, gain * mid, fill);
 		}
 	} else {
 		q = bits2pulses(m, i, LM, b);
@@ -1023,10 +1015,10 @@ unsafe fn quant_partition(
 		}
 		if q != 0 {
 			let K: i32 = get_pulses(q);
-			if encode != 0 {
-				cm = alg_quant(X, N, K, spread, B, &mut *ec, gain, (*ctx).resynth, (*ctx).arch);
+			if Buf::ENCODE {
+				cm = alg_quant(X, N, K, spread, B, Buf::encoder(ec), gain, (*ctx).resynth, (*ctx).arch);
 			} else {
-				cm = alg_unquant(X, N, K, spread, B, ec, gain);
+				cm = alg_unquant(X, N, K, spread, B, Buf::decoder(ec), gain);
 			}
 		} else {
 			let mut j: i32 = 0;
@@ -1068,8 +1060,9 @@ unsafe fn quant_partition(
 	}
 	return cm;
 }
-unsafe fn quant_band(
+unsafe fn quant_band<'a, Buf: ec_buffer<'a>>(
 	ctx: *mut band_ctx,
+	ec: &mut ec_ctx<Buf>,
 	X: *mut celt_norm,
 	N: i32,
 	b: i32,
@@ -1090,14 +1083,12 @@ unsafe fn quant_band(
 	let mut longBlocks: i32 = 0;
 	let mut cm: u32 = 0;
 	let mut k: i32 = 0;
-	let mut encode: i32 = 0;
 	let mut tf_change: i32 = 0;
-	encode = (*ctx).encode;
 	tf_change = (*ctx).tf_change;
 	longBlocks = (B0 == 1) as i32;
 	N_B = celt_udiv(N_B as u32, B as u32) as i32;
 	if N == 1 {
-		return quant_band_n1(ctx, X, NULL as *mut celt_norm, b, lowband_out);
+		return quant_band_n1(ctx, ec, X, NULL as *mut celt_norm, b, lowband_out);
 	}
 	if tf_change > 0 {
 		recombine = tf_change;
@@ -1113,7 +1104,7 @@ unsafe fn quant_band(
 	k = 0;
 	while k < recombine {
 		static mut bit_interleave_table: [u8; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3];
-		if encode != 0 {
+		if Buf::ENCODE {
 			haar1(X, N >> k, (1) << k);
 		}
 		if !lowband.is_null() {
@@ -1126,7 +1117,7 @@ unsafe fn quant_band(
 	B >>= recombine;
 	N_B <<= recombine;
 	while N_B & 1 == 0 && tf_change < 0 {
-		if encode != 0 {
+		if Buf::ENCODE {
 			haar1(X, N_B, B);
 		}
 		if !lowband.is_null() {
@@ -1141,14 +1132,14 @@ unsafe fn quant_band(
 	B0 = B;
 	N_B0 = N_B;
 	if B0 > 1 {
-		if encode != 0 {
+		if Buf::ENCODE {
 			deinterleave_hadamard(X, N_B >> recombine, B0 << recombine, longBlocks);
 		}
 		if !lowband.is_null() {
 			deinterleave_hadamard(lowband, N_B >> recombine, B0 << recombine, longBlocks);
 		}
 	}
-	cm = quant_partition(ctx, X, N, b, B, lowband, LM, gain, fill);
+	cm = quant_partition(ctx, ec, X, N, b, B, lowband, LM, gain, fill);
 	if (*ctx).resynth != 0 {
 		if B0 > 1 {
 			interleave_hadamard(X, N_B >> recombine, B0 << recombine, longBlocks);
@@ -1187,8 +1178,9 @@ unsafe fn quant_band(
 	}
 	return cm;
 }
-unsafe fn quant_band_stereo(
+unsafe fn quant_band_stereo<'a, Buf: ec_buffer<'a>>(
 	ctx: *mut band_ctx,
+	ec: &mut ec_ctx<Buf>,
 	X: *mut celt_norm,
 	Y: *mut celt_norm,
 	N: i32,
@@ -1220,14 +1212,11 @@ unsafe fn quant_band_stereo(
 		qalloc: 0,
 	};
 	let mut orig_fill: i32 = 0;
-	let mut encode: i32 = 0;
-	encode = (*ctx).encode;
-	let ec = &mut *(*ctx).ec;
 	if N == 1 {
-		return quant_band_n1(ctx, X, Y, b, lowband_out);
+		return quant_band_n1(ctx, ec, X, Y, b, lowband_out);
 	}
 	orig_fill = fill;
-	compute_theta(ctx, &mut sctx, X, Y, N, &mut b, B, B, LM, 1, &mut fill);
+	compute_theta(ctx, ec, &mut sctx, X, Y, N, &mut b, B, B, LM, 1, &mut fill);
 	inv = sctx.inv;
 	imid = sctx.imid;
 	iside = sctx.iside;
@@ -1252,18 +1241,19 @@ unsafe fn quant_band_stereo(
 		x2 = if c != 0 { Y } else { X };
 		y2 = if c != 0 { X } else { Y };
 		if sbits != 0 {
-			if encode != 0 {
+			if Buf::ENCODE {
 				sign = (*x2.offset(0 as isize) * *y2.offset(1 as isize)
 					- *x2.offset(1 as isize) * *y2.offset(0 as isize)
 					< 0 as f32) as i32;
-				ec_enc_bits(ec, sign as u32, 1);
+				ec_enc_bits(Buf::encoder(ec), sign as u32, 1);
 			} else {
-				sign = ec_dec_bits(ec, 1) as i32;
+				sign = ec_dec_bits(Buf::decoder(ec), 1) as i32;
 			}
 		}
 		sign = 1 - 2 * sign;
 		cm = quant_band(
 			ctx,
+			ec,
 			x2,
 			N,
 			mbits,
@@ -1305,6 +1295,7 @@ unsafe fn quant_band_stereo(
 		if mbits >= sbits {
 			cm = quant_band(
 				ctx,
+				ec,
 				X,
 				N,
 				mbits,
@@ -1322,6 +1313,7 @@ unsafe fn quant_band_stereo(
 			}
 			cm |= quant_band(
 				ctx,
+				ec,
 				Y,
 				N,
 				sbits,
@@ -1336,6 +1328,7 @@ unsafe fn quant_band_stereo(
 		} else {
 			cm = quant_band(
 				ctx,
+				ec,
 				Y,
 				N,
 				sbits,
@@ -1353,6 +1346,7 @@ unsafe fn quant_band_stereo(
 			}
 			cm |= quant_band(
 				ctx,
+				ec,
 				X,
 				N,
 				mbits,
@@ -1395,20 +1389,19 @@ unsafe fn special_hybrid_folding(
 	n1 = M * (*eBands.offset((start + 1) as isize) as i32 - *eBands.offset(start as isize) as i32);
 	n2 = M * (*eBands.offset((start + 2) as isize) as i32 - *eBands.offset((start + 1) as isize) as i32);
 	memcpy(
-		&mut *norm.offset(n1 as isize) as *mut celt_norm as *mut core::ffi::c_void,
-		&mut *norm.offset((2 * n1 - n2) as isize) as *mut celt_norm as *const core::ffi::c_void,
+		norm.offset(n1 as isize) as *mut core::ffi::c_void,
+		norm.offset((2 * n1 - n2) as isize) as *const core::ffi::c_void,
 		((n2 - n1) as u64).wrapping_mul(::core::mem::size_of::<celt_norm>() as u64),
 	);
 	if dual_stereo != 0 {
 		memcpy(
-			&mut *norm2.offset(n1 as isize) as *mut celt_norm as *mut core::ffi::c_void,
-			&mut *norm2.offset((2 * n1 - n2) as isize) as *mut celt_norm as *const core::ffi::c_void,
+			norm2.offset(n1 as isize) as *mut core::ffi::c_void,
+			norm2.offset((2 * n1 - n2) as isize) as *const core::ffi::c_void,
 			((n2 - n1) as u64).wrapping_mul(::core::mem::size_of::<celt_norm>() as u64),
 		);
 	}
 }
-pub unsafe fn quant_all_bands(
-	encode: i32,
+pub unsafe fn quant_all_bands<'a, Buf: ec_buffer<'a>>(
 	m: *const OpusCustomMode,
 	start: i32,
 	end: i32,
@@ -1424,7 +1417,7 @@ pub unsafe fn quant_all_bands(
 	tf_res: *mut i32,
 	total_bits: i32,
 	mut balance: i32,
-	ec: &mut ec_ctx,
+	ec: &mut ec_ctx<Buf>,
 	LM: i32,
 	codedBands: i32,
 	seed: *mut u32,
@@ -1445,17 +1438,15 @@ pub unsafe fn quant_all_bands(
 	let mut update_lowband: i32 = 1;
 	let C: i32 = if !Y_.is_null() { 2 } else { 1 };
 	let mut norm_offset: i32 = 0;
-	let theta_rdo: i32 = (encode != 0 && !Y_.is_null() && dual_stereo == 0 && complexity >= 8) as i32;
-	let resynth: i32 = (encode == 0 || theta_rdo != 0) as i32;
+	let theta_rdo: i32 = (Buf::ENCODE && !Y_.is_null() && dual_stereo == 0 && complexity >= 8) as i32;
+	let resynth: i32 = (!Buf::ENCODE || theta_rdo != 0) as i32;
 	let mut ctx: band_ctx = band_ctx {
-		encode: 0,
 		resynth: 0,
 		m: 0 as *const OpusCustomMode,
 		i: 0,
 		intensity: 0,
 		spread: 0,
 		tf_change: 0,
-		ec: 0 as *mut ec_ctx,
 		remaining_bits: 0,
 		bandE: 0 as *const celt_ener,
 		seed: 0,
@@ -1470,10 +1461,8 @@ pub unsafe fn quant_all_bands(
 	let vla = (C * (M * *eBands.offset(((*m).nbEBands - 1) as isize) as i32 - norm_offset)) as usize;
 	let mut _norm: Vec<celt_norm> = ::std::vec::from_elem(0., vla);
 	norm = _norm.as_mut_ptr();
-	norm2 = norm
-		.offset((M * *eBands.offset(((*m).nbEBands - 1) as isize) as i32) as isize)
-		.offset(-(norm_offset as isize));
-	if encode != 0 && resynth != 0 {
+	norm2 = norm.offset((M * *eBands.offset(((*m).nbEBands - 1) as isize) as i32 - norm_offset) as isize);
+	if Buf::ENCODE && resynth != 0 {
 		resynth_alloc =
 			M * (*eBands.offset((*m).nbEBands as isize) as i32 - *eBands.offset(((*m).nbEBands - 1) as isize) as i32);
 	} else {
@@ -1481,7 +1470,7 @@ pub unsafe fn quant_all_bands(
 	}
 	let vla_0 = resynth_alloc as usize;
 	let mut _lowband_scratch: Vec<celt_norm> = ::std::vec::from_elem(0., vla_0);
-	if encode != 0 && resynth != 0 {
+	if Buf::ENCODE && resynth != 0 {
 		lowband_scratch = _lowband_scratch.as_mut_ptr();
 	} else {
 		lowband_scratch = X_.offset((M * *eBands.offset(((*m).nbEBands - 1) as isize) as i32) as isize);
@@ -1498,8 +1487,6 @@ pub unsafe fn quant_all_bands(
 	let mut norm_save2: Vec<celt_norm> = ::std::vec::from_elem(0., vla_5);
 	lowband_offset = 0;
 	ctx.bandE = bandE;
-	ctx.ec = ec;
-	ctx.encode = encode;
 	ctx.intensity = intensity;
 	ctx.m = m;
 	ctx.seed = *seed;
@@ -1532,7 +1519,7 @@ pub unsafe fn quant_all_bands(
 		}
 		N = M * *eBands.offset((i + 1) as isize) as i32 - M * *eBands.offset(i as isize) as i32;
 		assert!(N > 0);
-		tell = ec_tell_frac(&mut *ec) as i32;
+		tell = ec_tell_frac(ec) as i32;
 		if i != start {
 			balance -= tell;
 		}
@@ -1647,6 +1634,7 @@ pub unsafe fn quant_all_bands(
 		if dual_stereo != 0 {
 			x_cm = quant_band(
 				&mut ctx,
+				ec,
 				X,
 				N,
 				b / 2,
@@ -1660,8 +1648,7 @@ pub unsafe fn quant_all_bands(
 				if last != 0 {
 					NULL as *mut celt_norm
 				} else {
-					norm.offset((M * *eBands.offset(i as isize) as i32) as isize)
-						.offset(-(norm_offset as isize))
+					norm.offset((M * *eBands.offset(i as isize) as i32 - norm_offset) as isize)
 				},
 				Q15ONE,
 				lowband_scratch,
@@ -1669,6 +1656,7 @@ pub unsafe fn quant_all_bands(
 			);
 			y_cm = quant_band(
 				&mut ctx,
+				ec,
 				Y,
 				N,
 				b / 2,
@@ -1682,9 +1670,7 @@ pub unsafe fn quant_all_bands(
 				if last != 0 {
 					NULL as *mut celt_norm
 				} else {
-					norm2
-						.offset((M * *eBands.offset(i as isize) as i32) as isize)
-						.offset(-(norm_offset as isize))
+					norm2.offset((M * *eBands.offset(i as isize) as i32 - norm_offset) as isize)
 				},
 				Q15ONE,
 				lowband_scratch,
@@ -1693,50 +1679,10 @@ pub unsafe fn quant_all_bands(
 		} else {
 			if !Y.is_null() {
 				if theta_rdo != 0 && i < intensity {
-					let mut ec_save = ec_ctx_saved::default();
-					let mut ec_save2 = ec_ctx_saved::default();
-					let mut ctx_save: band_ctx = band_ctx {
-						encode: 0,
-						resynth: 0,
-						m: 0 as *const OpusCustomMode,
-						i: 0,
-						intensity: 0,
-						spread: 0,
-						tf_change: 0,
-						ec: 0 as *mut ec_ctx,
-						remaining_bits: 0,
-						bandE: 0 as *const celt_ener,
-						seed: 0,
-						arch: 0,
-						theta_round: 0,
-						disable_inv: 0,
-						avoid_split_noise: 0,
-					};
-					let mut ctx_save2: band_ctx = band_ctx {
-						encode: 0,
-						resynth: 0,
-						m: 0 as *const OpusCustomMode,
-						i: 0,
-						intensity: 0,
-						spread: 0,
-						tf_change: 0,
-						ec: 0 as *mut ec_ctx,
-						remaining_bits: 0,
-						bandE: 0 as *const celt_ener,
-						seed: 0,
-						arch: 0,
-						theta_round: 0,
-						disable_inv: 0,
-						avoid_split_noise: 0,
-					};
 					let mut dist0: opus_val32 = 0.;
 					let mut dist1: opus_val32 = 0.;
 					let mut cm: u32 = 0;
 					let mut cm2: u32 = 0;
-					let mut nstart_bytes: i32 = 0;
-					let mut nend_bytes: i32 = 0;
-					let mut save_bytes: i32 = 0;
-					let mut bytes_buf: *const u8 = 0 as *const u8;
 					let mut bytes_save: [u8; 1275] = [0; 1275];
 					let mut w: [opus_val16; 2] = [0.; 2];
 					compute_channel_weights(
@@ -1745,8 +1691,8 @@ pub unsafe fn quant_all_bands(
 						w.as_mut_ptr(),
 					);
 					cm = x_cm | y_cm;
-					ec_save = (*ec).save();
-					ctx_save = ctx;
+					let ec_save = ec.save();
+					let ctx_save = ctx;
 					memcpy(
 						X_save.as_mut_ptr() as *mut core::ffi::c_void,
 						X as *const core::ffi::c_void,
@@ -1760,6 +1706,7 @@ pub unsafe fn quant_all_bands(
 					ctx.theta_round = -1;
 					x_cm = quant_band_stereo(
 						&mut ctx,
+						ec,
 						X,
 						Y,
 						N,
@@ -1774,8 +1721,7 @@ pub unsafe fn quant_all_bands(
 						if last != 0 {
 							NULL as *mut celt_norm
 						} else {
-							norm.offset((M * *eBands.offset(i as isize) as i32) as isize)
-								.offset(-(norm_offset as isize))
+							norm.offset((M * *eBands.offset(i as isize) as i32 - norm_offset) as isize)
 						},
 						lowband_scratch,
 						cm as i32,
@@ -1783,8 +1729,8 @@ pub unsafe fn quant_all_bands(
 					dist0 = w[0 as usize] * celt_inner_prod_c(X_save.as_mut_ptr(), X, N)
 						+ w[1 as usize] * celt_inner_prod_c(Y_save.as_mut_ptr(), Y, N);
 					cm2 = x_cm;
-					ec_save2 = (*ec).save();
-					ctx_save2 = ctx;
+					let ec_save2 = ec.save();
+					let ctx_save2 = ctx;
 					memcpy(
 						X_save2.as_mut_ptr() as *mut core::ffi::c_void,
 						X as *const core::ffi::c_void,
@@ -1798,21 +1744,14 @@ pub unsafe fn quant_all_bands(
 					if last == 0 {
 						memcpy(
 							norm_save2.as_mut_ptr() as *mut core::ffi::c_void,
-							norm.offset((M * *eBands.offset(i as isize) as i32) as isize)
-								.offset(-(norm_offset as isize)) as *const core::ffi::c_void,
+							norm.offset((M * *eBands.offset(i as isize) as i32 - norm_offset) as isize)
+								as *const core::ffi::c_void,
 							(N as u64).wrapping_mul(::core::mem::size_of::<celt_norm>() as u64),
 						);
 					}
-					nstart_bytes = ec_save.offs as i32;
-					nend_bytes = (*ec).storage as i32;
-					bytes_buf = ec.buf.as_ptr().offset(nstart_bytes as isize);
-					save_bytes = nend_bytes - nstart_bytes;
-					memcpy(
-						bytes_save.as_mut_ptr() as *mut core::ffi::c_void,
-						bytes_buf as *const core::ffi::c_void,
-						(save_bytes as u64).wrapping_mul(::core::mem::size_of::<u8>() as u64),
-					);
-					(*ec).restore(ec_save);
+					let bytes = ec_save.offs as usize..ec.storage as usize;
+					bytes_save[..bytes.len()].copy_from_slice(&Buf::encoder(ec).buf[bytes.clone()]);
+					ec.restore(ec_save);
 					ctx = ctx_save;
 					memcpy(
 						X as *mut core::ffi::c_void,
@@ -1830,6 +1769,7 @@ pub unsafe fn quant_all_bands(
 					ctx.theta_round = 1;
 					x_cm = quant_band_stereo(
 						&mut ctx,
+						ec,
 						X,
 						Y,
 						N,
@@ -1844,8 +1784,7 @@ pub unsafe fn quant_all_bands(
 						if last != 0 {
 							NULL as *mut celt_norm
 						} else {
-							norm.offset((M * *eBands.offset(i as isize) as i32) as isize)
-								.offset(-(norm_offset as isize))
+							norm.offset((M * *eBands.offset(i as isize) as i32 - norm_offset) as isize)
 						},
 						lowband_scratch,
 						cm as i32,
@@ -1854,7 +1793,7 @@ pub unsafe fn quant_all_bands(
 						+ w[1 as usize] * celt_inner_prod_c(Y_save.as_mut_ptr(), Y, N);
 					if dist0 >= dist1 {
 						x_cm = cm2;
-						(*ec).restore(ec_save2);
+						ec.restore(ec_save2);
 						ctx = ctx_save2;
 						memcpy(
 							X as *mut core::ffi::c_void,
@@ -1868,22 +1807,19 @@ pub unsafe fn quant_all_bands(
 						);
 						if last == 0 {
 							memcpy(
-								norm.offset((M * *eBands.offset(i as isize) as i32) as isize)
-									.offset(-(norm_offset as isize)) as *mut core::ffi::c_void,
+								norm.offset((M * *eBands.offset(i as isize) as i32 - norm_offset) as isize)
+									as *mut core::ffi::c_void,
 								norm_save2.as_mut_ptr() as *const core::ffi::c_void,
 								(N as u64).wrapping_mul(::core::mem::size_of::<celt_norm>() as u64),
 							);
 						}
-						memcpy(
-							bytes_buf as *mut core::ffi::c_void,
-							bytes_save.as_mut_ptr() as *const core::ffi::c_void,
-							(save_bytes as u64).wrapping_mul(::core::mem::size_of::<u8>() as u64),
-						);
+						Buf::encoder(ec).buf[bytes.clone()].copy_from_slice(&bytes_save[..bytes.len()]);
 					}
 				} else {
 					ctx.theta_round = 0;
 					x_cm = quant_band_stereo(
 						&mut ctx,
+						ec,
 						X,
 						Y,
 						N,
@@ -1898,8 +1834,7 @@ pub unsafe fn quant_all_bands(
 						if last != 0 {
 							NULL as *mut celt_norm
 						} else {
-							norm.offset((M * *eBands.offset(i as isize) as i32) as isize)
-								.offset(-(norm_offset as isize))
+							norm.offset((M * *eBands.offset(i as isize) as i32 - norm_offset) as isize)
 						},
 						lowband_scratch,
 						(x_cm | y_cm) as i32,
@@ -1908,6 +1843,7 @@ pub unsafe fn quant_all_bands(
 			} else {
 				x_cm = quant_band(
 					&mut ctx,
+					ec,
 					X,
 					N,
 					b,
@@ -1921,8 +1857,7 @@ pub unsafe fn quant_all_bands(
 					if last != 0 {
 						NULL as *mut celt_norm
 					} else {
-						norm.offset((M * *eBands.offset(i as isize) as i32) as isize)
-							.offset(-(norm_offset as isize))
+						norm.offset((M * *eBands.offset(i as isize) as i32 - norm_offset) as isize)
 					},
 					Q15ONE,
 					lowband_scratch,

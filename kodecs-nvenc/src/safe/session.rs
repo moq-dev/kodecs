@@ -5,16 +5,16 @@
 //! frames. The [`Session`] also stores some information such as the encode
 //! width and height so that you do not have to keep repeating it each time.
 
-use std::{error::Error, fmt, fmt::Debug, sync::Arc};
+use std::{error::Error, fmt, fmt::Debug, rc::Rc};
 
 use super::{
 	encoder::Encoder,
-	result::{EncodeError, ErrorKind},
+	result::{EncodeError, ErrorKind, StatusExt},
 };
 use crate::{
 	sys::nvEncodeAPI::{
 		NV_ENC_BUFFER_FORMAT, NV_ENC_CONFIG, NV_ENC_INITIALIZE_PARAMS, NV_ENC_PARAMS_RC_MODE, NV_ENC_PIC_FLAGS,
-		NV_ENC_PIC_PARAMS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT, NV_ENC_RECONFIGURE_PARAMS,
+		NV_ENC_PIC_PARAMS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT, NV_ENC_PIC_TYPE, NV_ENC_RECONFIGURE_PARAMS,
 		NV_ENC_RECONFIGURE_PARAMS_VER,
 	},
 	Bitstream, EncoderInput,
@@ -34,7 +34,7 @@ use crate::{
 /// is_send::<kodecs_nvenc::Session>();
 /// ```
 pub struct Session {
-	pub(crate) encoder: Arc<Encoder>,
+	pub(crate) encoder: Rc<Encoder>,
 	pub(crate) width: u32,
 	pub(crate) height: u32,
 	pub(crate) buffer_format: NV_ENC_BUFFER_FORMAT,
@@ -70,12 +70,6 @@ impl Debug for Session {
 }
 
 impl Session {
-	/// Borrow the encoder to query device capabilities during the session.
-	#[must_use]
-	pub fn get_encoder(&self) -> &Encoder {
-		&self.encoder
-	}
-
 	/// Change the bitrate (bits per second) the running session is held to, taking
 	/// effect from roughly the next frame: the peak of a VBR config that set one,
 	/// else the average (CBR ignores the peak). The other rates and the VBV the
@@ -202,7 +196,7 @@ impl Session {
 	///     }
 	/// }
 	/// let submission = session.encode_picture(input, output, EncodePictureParams::default())?;
-	/// let (data, _input, _output) = submission.finish()?;
+	/// let (data, _picture_type, _input, _output) = submission.finish()?;
 	/// assert!(!data.is_empty());
 	/// # Ok::<(), Box<dyn std::error::Error>>(())
 	/// ```
@@ -278,7 +272,11 @@ impl Session {
 				Some("the stream already ended".into()),
 			));
 		}
-		let mut encode_pic_params = NV_ENC_PIC_PARAMS::end_of_stream();
+		let mut encode_pic_params = NV_ENC_PIC_PARAMS {
+			version: NV_ENC_PIC_PARAMS_VER,
+			encodePicFlags: NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_EOS as u32,
+			..Default::default()
+		};
 		unsafe { (self.encoder.api.encode_picture)(self.encoder.ptr, &mut encode_pic_params) }.result(&self.encoder)?;
 		// Only after the driver accepts it: a busy or failed EOS may be retried.
 		self.ended = true;
@@ -350,19 +348,19 @@ impl<I> Submission<I> {
 		}
 	}
 
-	/// Wait for completion, copy the encoded bytes, and return reusable buffers.
+	/// Return the encoded bytes, picture type, input buffer, and output bitstream after completion.
 	///
 	/// # Errors
 	///
 	/// Returns the driver's error when the output cannot be locked. Both
 	/// buffers are then abandoned, since the driver may still be using them.
-	pub fn finish(mut self) -> Result<(Vec<u8>, I, Bitstream), EncodeError> {
+	pub fn finish(mut self) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE, I, Bitstream), EncodeError> {
 		self.pending.finish()
 	}
 }
 
-fn same_session<T>(input: &Arc<T>, output: &Arc<T>, session: &Arc<T>) -> bool {
-	Arc::ptr_eq(input, session) && Arc::ptr_eq(output, session)
+fn same_session<T>(input: &Rc<T>, output: &Rc<T>, session: &Rc<T>) -> bool {
+	Rc::ptr_eq(input, session) && Rc::ptr_eq(output, session)
 }
 
 /// Submit `config` retuned to `bitrate` and commit it only once `submit`
@@ -436,7 +434,7 @@ trait CompletionDriver {
 	type Input;
 	type Output;
 
-	fn wait(&self, output: &mut Self::Output) -> Result<Vec<u8>, EncodeError>;
+	fn wait(&self, output: &mut Self::Output) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE), EncodeError>;
 
 	/// Give up both buffers after a failed wait.
 	fn abandon(&self, input: Self::Input, output: Self::Output);
@@ -453,8 +451,9 @@ impl<I> CompletionDriver for SdkDriver<I> {
 	type Input = I;
 	type Output = Bitstream;
 
-	fn wait(&self, output: &mut Self::Output) -> Result<Vec<u8>, EncodeError> {
-		Ok(output.lock()?.data().to_vec())
+	fn wait(&self, output: &mut Self::Output) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE), EncodeError> {
+		let lock = output.lock()?;
+		Ok((lock.data().to_vec(), lock.picture_type))
 	}
 
 	fn abandon(&self, input: I, output: Bitstream) {
@@ -464,7 +463,12 @@ impl<I> CompletionDriver for SdkDriver<I> {
 }
 
 /// A finished submission's bitstream bytes, with its buffers handed back.
-type Finished<D> = (Vec<u8>, <D as CompletionDriver>::Input, <D as CompletionDriver>::Output);
+type Finished<D> = (
+	Vec<u8>,
+	NV_ENC_PIC_TYPE,
+	<D as CompletionDriver>::Input,
+	<D as CompletionDriver>::Output,
+);
 
 #[derive(Debug)]
 struct Pending<D: CompletionDriver> {
@@ -486,7 +490,7 @@ impl<D: CompletionDriver> Pending<D> {
 		// Wait without sending end-of-stream: flushing here would end the
 		// session, while the caller may still submit further frames.
 		match self.driver.wait(&mut output) {
-			Ok(data) => Ok((data, input, output)),
+			Ok((data, picture_type)) => Ok((data, picture_type, input, output)),
 			Err(error) => {
 				// A failed wait cannot prove the driver released either buffer, so
 				// leak them rather than permit a use-after-free. Their encoder
@@ -544,12 +548,12 @@ mod tests {
 		type Input = Resource;
 		type Output = Resource;
 
-		fn wait(&self, _: &mut Self::Output) -> Result<Vec<u8>, EncodeError> {
+		fn wait(&self, _: &mut Self::Output) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE), EncodeError> {
 			self.events.lock().unwrap().push("wait");
 			if self.fail {
 				return Err(EncodeError::new(ErrorKind::InvalidParam, None));
 			}
-			Ok(vec![1, 2, 3])
+			Ok((vec![1, 2, 3], NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P))
 		}
 
 		fn abandon(&self, input: Resource, output: Resource) {
@@ -573,7 +577,8 @@ mod tests {
 	#[test]
 	fn delayed_completion_retains_resources_until_wait() {
 		let events = Events::default();
-		let (data, input, output) = pending(&events, false).finish().unwrap();
+		let (data, picture_type, input, output) = pending(&events, false).finish().unwrap();
+		assert_eq!(picture_type, NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P);
 		assert_eq!(data, [1, 2, 3]);
 		assert_eq!(*events.lock().unwrap(), ["wait"]);
 		drop((input, output));
@@ -756,11 +761,13 @@ mod tests {
 		let mut session = low_latency_session();
 		let input = session.create_input_buffer().unwrap();
 		let output = session.create_output_bitstream().unwrap();
-		session
+		let (data, picture_type, _, _) = session
 			.encode_picture(input, output, EncodePictureParams::default())
 			.unwrap()
 			.finish()
 			.expect("an allowed session did not encode");
+		assert!(!data.is_empty());
+		assert_eq!(picture_type, NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR);
 	}
 
 	fn refuse_explicit(set: fn(&mut NV_ENC_CONFIG)) {
@@ -788,7 +795,7 @@ mod tests {
 	#[ignore = "requires an NVIDIA GPU with NVENC and its driver"]
 	fn failed_submission_releases_the_session() {
 		let session = low_latency_session();
-		let encoder = Arc::downgrade(&session.encoder);
+		let encoder = Rc::downgrade(&session.encoder);
 
 		let reject = || {
 			let input = session.create_input_buffer().unwrap();

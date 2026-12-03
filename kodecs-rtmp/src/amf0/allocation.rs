@@ -55,6 +55,7 @@ fn sessions_discard_dense_script_data_without_materializing_values() {
 	use crate::chunk_io::ChunkSerializer;
 	use crate::messages::MessagePayload;
 	use crate::sessions::{ClientSession, ClientSessionConfig, ServerSession, ServerSessionConfig};
+	use std::time::Duration;
 	for length in [65536, 1048576] {
 		for type_id in [15, 18] {
 			let payload = MessagePayload {
@@ -64,13 +65,13 @@ fn sessions_discard_dense_script_data_without_materializing_values() {
 			};
 			let packet = ChunkSerializer::new().serialize(&payload, false, false).unwrap();
 			let (mut server, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
-			let (_, peak) = measure(|| server.handle_input(&packet.bytes).unwrap());
+			let (_, peak) = measure(|| server.handle_input(&packet.bytes, Duration::ZERO).unwrap());
 			assert!(
 				peak <= 4 * length,
 				"listener allocated {peak} bytes for {length} input bytes"
 			);
-			let (mut client, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
-			let (_, peak) = measure(|| client.handle_input(&packet.bytes).unwrap());
+			let mut client = ClientSession::new(ClientSessionConfig::new());
+			let (_, peak) = measure(|| client.handle_input(&packet.bytes, Duration::ZERO).unwrap());
 			assert!(
 				peak <= 4 * length,
 				"dialer allocated {peak} bytes for {length} input bytes"

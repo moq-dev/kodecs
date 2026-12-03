@@ -31,4 +31,4 @@ Deleting an API with no consumer beats porting a fix to it.
 
 ## Waiting
 
-- moq-dev/moq: the 0.22.0 release cut ships, starting the next release cycle; check that `release`'s `Cargo.toml` names version 0.22.0 (`gh api repos/moq-dev/moq/contents/Cargo.toml?ref=release`)
+- moq-dev/moq: the 0.22.0 release cut ships, starting the next release cycle; check that `hang`, which carries moq's shared minor, is 0.22.x on `release` (`gh api 'repos/moq-dev/moq/contents/rs/hang/Cargo.toml?ref=release' --jq .content | base64 -d | grep -m1 '^version'`; 0.21.25 on 2026-11-30)

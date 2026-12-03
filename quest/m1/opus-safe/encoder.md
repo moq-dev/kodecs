@@ -33,15 +33,15 @@ transpiled `celt/`, `silk/`, `src/`) is deleted, `kodecs-opus` uses workspace
   if no longer needed), `kodecs-opus/src/lib.rs`, `kodecs-opus/README.md`, and
   the root `README.md` crate table entry for `kodecs-opus` to describe the
   clean safe Rust port of libopus 1.6.1.
-- Update `kodecs-opus-harness` and `flake.nix` to move completely to C libopus
+- Update `kodecs-opus-harness` and `/inputs.txt` to move completely to C libopus
   1.6.1:
-  - Point `KODECS_OPUS_COMPARE` in `flake.nix` at `libopus-1_6_1`'s
-    `opus_compare`.
+  - Build `opus_compare` in `kodecs-opus-harness/build.rs` from 1.6.1's
+    sources.
   - Re-encode `kodecs-opus-harness/src/stream.rs`'s reference streams with C
     libopus 1.6.1.
   - Remove `Version::V1_3_1` from `kodecs-opus-harness/src/lib.rs`,
-    `libopus.rs`, `examples/report.rs`, and the `libopus-1_3_1` build /
-    `KODECS_LIBOPUS_1_3_1` export from `flake.nix`.
+    `libopus.rs`, `examples/report.rs`, and the `libopus-1.3.1` build from
+    `build.rs` and its tarball from `/inputs.txt`.
   - Verify every decode, encode, and RFC 8251 vector test against C 1.6.1, and
     record swole encode and decode benchmarks against C 1.6.1 in the PR body.
 

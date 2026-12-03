@@ -2,17 +2,49 @@
 
 export RUST_BACKTRACE := "1"
 
-# The conformance archives (flake.nix's h264-conformance) for the recipes whose tests and
-# benches read them, built or substituted on first use; set it to use another copy. Assigned
-# before the export, so a failed fetch stops the recipe under `set -e`.
-conformance := 'KODECS_H264_CONFORMANCE="${KODECS_H264_CONFORMANCE:-$(nix build --no-link --print-out-paths .#h264-conformance)}"; export KODECS_H264_CONFORMANCE'
-
 # List the available recipes.
 default:
 	just --list
 
+# Download and unpack the hash-pinned inputs inputs.txt lists into the shared cache, eight at
+# a time, skipping any already there. Builds and tests read them offline, and fail without them.
+[positional-arguments]
+fetch manifest="inputs.txt":
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# build.rs's cache_dir() computes the same path; on Windows it reads USERPROFILE.
+	home=$HOME
+	if command -v cygpath > /dev/null; then
+		home=$(cygpath -u "$USERPROFILE")
+	fi
+	export cache=${XDG_CACHE_HOME:-$home/.cache}/kodecs
+	mkdir -p "$cache"
+	fetch() {
+		set -euo pipefail
+		local name=$1 sha256=$2 url=$3
+		echo "fetching $name from $url" >&2
+		# Global, so the trap still sees it as each `bash -c` exits.
+		tmp=$(mktemp -d "$cache/.$sha256.XXXXXX")
+		trap 'rm -rf "$tmp"' EXIT
+		curl -fsSL -o "$tmp/archive" "$url"
+		echo "$sha256  $tmp/archive" | sha256sum -c --quiet
+		mkdir "$tmp/tree"
+		case $url in
+			# Kept packed: the H.264 conformance zips hold gigabytes of encoder traces no test reads.
+			*.zip) mv "$tmp/archive" "$tmp/tree/archive.zip" ;;
+			*) tar -xzf "$tmp/archive" -C "$tmp/tree" --strip-components=1 ;;
+		esac
+		# A concurrent fetch may win the rename; its tree is the same.
+		mv -T "$tmp/tree" "$cache/$sha256" 2> /dev/null || [[ -d $cache/$sha256 ]]
+	}
+	export -f fetch
+	# The ITU serves each connection under 1 MB/s, so its archives download in parallel.
+	while read -r name sha256 url; do
+		[[ -z $name || $name == \#* || -d $cache/$sha256 ]] || echo "$name $sha256 $url"
+	done < "$1" | xargs -r -n 3 -P 8 bash -c 'fetch "$@"' fetch
+
 # Lint, format-check, and compile every crate but kodecs-h264-reference (`just reference`).
-check:
+check: fetch
 	#!/usr/bin/env bash
 	set -euo pipefail
 	quest check
@@ -32,25 +64,23 @@ check:
 	cargo sort --workspace --check
 
 # Run every crate's tests, doctests included, but kodecs-h264-reference's (`just reference`).
-test:
+test: fetch
 	#!/usr/bin/env bash
 	set -euo pipefail
-	{{conformance}}
 	cargo test --all-targets --all-features --locked
 	cargo test --doc --all-features --locked
 
 # Lint and test kodecs-h264-reference, which loads OpenH264 and binds libavcodec, so the merge
 # queue leaves it to this recipe and the nightly: it checks both against the conformance
 # streams and replays the differential fuzz target's corpus.
-reference:
+reference: fetch
 	#!/usr/bin/env bash
 	set -euo pipefail
-	{{conformance}}
 	cargo clippy -p kodecs-h264-reference --all-targets --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --locked
 	cargo test -p kodecs-h264-reference --all-targets --locked
 
-# Stream kodecs-v4l's V4L2 capture and output through the kernel's vivid
+# Stream kodecs-v4l's V4L2 capture through the kernel's vivid
 # virtual camera (`sudo modprobe vivid` first); without one the tests fail.
 # One thread: the tests share a vivid node, and a second stream
 # configuring its queue gets EBUSY.
@@ -61,29 +91,53 @@ v4l2:
 	[ "$(uname -s)" = Linux ] || { echo "just v4l2 needs Linux" >&2; exit 1; }
 	cargo test -p kodecs-v4l --lib --locked -- --ignored --test-threads=1 tests::vivid::
 
-# Time the default members' bench targets with swole, on one core: `just bench` alone,
-# `just bench <commit>` beside that commit's, printing each change. Pass swole's options after
-# the commit, and Cargo's after `--`. OpenH264's and FFmpeg's are `just bench-reference`'s.
-[positional-arguments]
-bench *args:
-	swole bench "$@"
-
-# Time kodecs-h264-reference's OpenH264 and FFmpeg decoders like `just bench`, which leaves them
-# out because they read the conformance archives: `just bench-reference [commit] [swole options]`.
-[positional-arguments]
-bench-reference *args:
+# Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux.
+nvidia:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	for arg in "$@"; do
-		if [[ $arg == -- ]]; then
-			echo 'just bench-reference selects its own Cargo packages; it takes no `--`' >&2
+	[[ "$(uname -s)" == Linux ]] || { echo "just nvidia needs Linux" >&2; exit 1; }
+	if [[ -e /etc/NIXOS ]]; then
+		host_driver_dir=/run/opengl-driver/lib
+	else
+		host_driver_dir=/usr/lib/x86_64-linux-gnu
+	fi
+
+	# Adding the whole host directory can shadow the dev shell's libc.
+	driver_dir=$(mktemp -d)
+	trap 'rm -rf -- "$driver_dir"' EXIT
+	# CUDA loads the PTX JIT compiler at runtime.
+	for library in libcuda.so.1 libnvidia-encode.so.1 libnvcuvid.so.1 libnvidia-ptxjitcompiler.so.1; do
+		if [[ ! -f "$host_driver_dir/$library" ]]; then
+			echo "just nvidia: missing NVIDIA driver library $host_driver_dir/$library" >&2
 			exit 1
 		fi
+		ln -s "$host_driver_dir/$library" "$driver_dir/$library"
 	done
-	{{conformance}}
-	swole bench "$@" -- -p kodecs-h264-reference
+	LD_LIBRARY_PATH="$driver_dir" cargo test -p kodecs-nvenc --locked -- --ignored
 
-# Prove kodecs-h264-spike's parsers and kernel contracts with Verus, in the flake's .#verus
+# Time the default members' bench targets with swole: `just bench` alone, `just bench <commit>`
+# beside that commit's, printing each change. Pass swole's options after the commit, and
+# Cargo's after `--`, such as `just bench main -- -p kodecs-rtmp`, or `-- -p kodecs-h264-reference`
+# for OpenH264 and FFmpeg.
+[positional-arguments]
+bench *args: fetch
+	#!/usr/bin/env bash
+	set -euo pipefail
+	if [[ -n ${1:-} && $1 != -* ]]; then
+		base=$(git rev-parse --verify --end-of-options "$1^{commit}")
+		if git cat-file -e "$base:inputs.txt" 2>/dev/null; then
+			git show "$base:inputs.txt" | just fetch /dev/stdin
+		elif git cat-file -e "$base:kodecs-opus-harness" 2>/dev/null; then
+			# Before inputs.txt the baseline loaded libopus from its Nix shell.
+			libraries=$(nix develop "git+file:.?rev=$base&shallow=1" --command \
+				printenv KODECS_LIBOPUS_1_3_1 KODECS_LIBOPUS_1_6_1)
+			mapfile -t paths <<< "$libraries"
+			export KODECS_LIBOPUS_1_3_1="${paths[0]}" KODECS_LIBOPUS_1_6_1="${paths[1]}"
+		fi
+	fi
+	exec nix develop .#bench --command swole bench "$@"
+
+# Prove kodecs-h264's parsers and the spike's kernel contracts with Verus, in the flake's .#verus
 # shell, whose pinned toolchain the default shell leaves out. Verus releases only for Linux,
 # so elsewhere this skips, saying so, and the merge queue proves it.
 verify:
@@ -93,6 +147,8 @@ verify:
 		echo "just verify: skipped, as Verus runs only on Linux; the merge queue runs it" >&2
 		exit 0
 	fi
+	nix develop .#verus --command cargo verus verify --locked --manifest-path kodecs-h264/verify/Cargo.toml \
+		--target-dir "${CARGO_TARGET_DIR:-target}/verus"
 	nix develop .#verus --command cargo verus verify --locked -p kodecs-h264-spike \
 		--target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
@@ -100,7 +156,7 @@ verify:
 ci: check test verify
 
 # Fix what the checks can fix themselves.
-fix:
+fix: fetch
 	cargo clippy --fix --allow-staged --allow-dirty --workspace --all-targets --all-features
 	cargo shear --fix
 	cargo sort --workspace
@@ -112,10 +168,10 @@ release:
 	release-plz release-pr --git-token "$GITHUB_TOKEN"
 
 # Fuzz a target of any <crate>/fuzz/ by name: `just fuzz amf0 -- -max_total_time=300`.
-# `just fuzz --minimize amf0` shrinks its corpus instead. Needs cargo-fuzz and a nightly
-# toolchain; `just test` replays each crate's committed regressions on stable instead.
+# `just fuzz --minimize amf0` shrinks its corpus. The .#fuzz shell supplies nightly Rust
+# and cargo-fuzz (install both on Windows). `just test` replays regressions on stable.
 [positional-arguments]
-fuzz *args:
+fuzz *args: fetch
 	#!/usr/bin/env bash
 	set -euo pipefail
 	action=run
@@ -142,13 +198,12 @@ fuzz *args:
 	fi
 	mkdir -p "$dir"/corpus/"$target"
 
-	# Nightly by PATH rather than `cargo +nightly`: the dev shell's cargo comes before the
-	# rustup shim, and cargo-fuzz shells out to a bare `cargo` and `rustc`, which both must
-	# be nightly for the sanitizer flags.
-	sysroot=$(rustup run nightly rustc --print sysroot)
+	# Cargo can find an installed subcommand in CARGO_HOME/bin before searching PATH.
+	fuzz_command=(nix develop .#fuzz --command cargo-fuzz)
 	if command -v cygpath > /dev/null; then
 		# Windows: PATH needs the POSIX form, and MSVC links libFuzzer only against Visual
 		# Studio's AddressSanitizer runtime, even with `-s none`.
+		sysroot=$(rustup run nightly rustc --print sysroot)
 		sysroot=$(cygpath -u "$sysroot")
 		# vswhere's documented fixed location; folder 42 is Program Files (x86), even under WOW64.
 		vswhere="$(cygpath -F 42)/Microsoft Visual Studio/Installer/vswhere.exe"
@@ -161,9 +216,11 @@ fuzz *args:
 		# The fuzzer loads the ASan runtime DLL, which only a Developer prompt puts on PATH.
 		vs=$(cygpath -u "$vs")
 		msvc=$(tr -d '[:space:]' < "$vs/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt")
-		export PATH="$vs/VC/Tools/MSVC/$msvc/bin/Hostx64/x64:$PATH"
+		export PATH="$sysroot/bin:$vs/VC/Tools/MSVC/$msvc/bin/Hostx64/x64:$PATH"
+		# A child finds the rustup proxy beside cargo-fuzz before searching PATH.
+		export RUSTUP_TOOLCHAIN=nightly
+		fuzz_command=(cargo fuzz)
 	fi
-	export PATH="$sysroot/bin:$PATH"
 	# Fat LTO drops sanitizer-coverage globals ASan references; keep symbols for reports.
 	export CARGO_PROFILE_RELEASE_LTO=false
 	export CARGO_PROFILE_RELEASE_STRIP=none
@@ -178,4 +235,4 @@ fuzz *args:
 	if [[ "$action" == run && -d $crate/tests/data ]]; then
 		corpora+=("$crate"/tests/data)
 	fi
-	cargo fuzz "$action" --fuzz-dir "$dir" "$target" "${corpora[@]}" "$@"
+	exec "${fuzz_command[@]}" "$action" --fuzz-dir "$dir" "$target" "${corpora[@]}" "$@"

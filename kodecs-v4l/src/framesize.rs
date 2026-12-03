@@ -1,46 +1,11 @@
 use std::fmt;
 
-use crate::format::FourCC;
 use crate::sys::*;
-
-#[derive(Debug)]
-/// Frame size as returned by [`crate::v4l2::vidioc::VIDIOC_ENUM_FRAMESIZES`]
-pub struct FrameSize {
-	pub index: u32,
-	pub fourcc: FourCC,
-	pub typ: u32,
-	pub size: FrameSizeEnum,
-}
-
-impl fmt::Display for FrameSize {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		self.size.fmt(f)
-	}
-}
 
 #[derive(Debug)]
 pub enum FrameSizeEnum {
 	Discrete(Discrete),
 	Stepwise(Stepwise),
-}
-
-impl FrameSizeEnum {
-	pub fn to_discrete(self) -> impl IntoIterator<Item = Discrete> {
-		match self {
-			Self::Discrete(discrete) => vec![discrete],
-			Self::Stepwise(stepwise) => {
-				let mut discrete = Vec::new();
-
-				for width in (stepwise.min_width..=stepwise.max_width).step_by(stepwise.step_width as usize) {
-					for height in (stepwise.min_height..=stepwise.max_height).step_by(stepwise.step_height as usize) {
-						discrete.push(Discrete { width, height });
-					}
-				}
-
-				discrete
-			}
-		}
-	}
 }
 
 impl fmt::Display for FrameSizeEnum {
@@ -123,18 +88,5 @@ impl fmt::Display for Stepwise {
 			self.min_width, self.min_height, self.max_width, self.max_height, self.step_width, self.step_height,
 		)?;
 		Ok(())
-	}
-}
-
-impl TryFrom<v4l2_frmsizeenum> for FrameSize {
-	type Error = String;
-
-	fn try_from(desc: v4l2_frmsizeenum) -> Result<Self, Self::Error> {
-		Ok(FrameSize {
-			index: desc.index,
-			typ: desc.type_,
-			fourcc: FourCC::from(desc.pixel_format),
-			size: FrameSizeEnum::try_from(desc)?,
-		})
 	}
 }

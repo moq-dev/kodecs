@@ -89,7 +89,7 @@ pub unsafe fn silk_decode_core(
 			A_Q12 as *const core::ffi::c_void,
 			((*psDec).LPC_order as u64).wrapping_mul(::core::mem::size_of::<i16>() as u64),
 		);
-		B_Q14 = &mut *((*psDecCtrl).LTPCoef_Q14).as_mut_ptr().offset((k * LTP_ORDER) as isize) as *mut i16;
+		B_Q14 = ((*psDecCtrl).LTPCoef_Q14).as_mut_ptr().offset((k * LTP_ORDER) as isize);
 		signalType = (*psDec).indices.signalType as i32;
 		Gain_Q10 = (*psDecCtrl).Gains_Q16[k as usize] >> 6;
 		inv_gain_Q31 = silk_INVERSE32_varQ((*psDecCtrl).Gains_Q16[k as usize], 47);
@@ -126,16 +126,18 @@ pub unsafe fn silk_decode_core(
 				assert!(start_idx > 0);
 				if k == 2 {
 					memcpy(
-						&mut *((*psDec).outBuf).as_mut_ptr().offset((*psDec).ltp_mem_length as isize) as *mut i16
-							as *mut core::ffi::c_void,
+						((*psDec).outBuf)
+							.as_mut_ptr()
+							.offset((*psDec).ltp_mem_length as isize)
+							.cast(),
 						xq as *const core::ffi::c_void,
 						((2 * (*psDec).subfr_length) as u64).wrapping_mul(::core::mem::size_of::<i16>() as u64),
 					);
 				}
 				silk_LPC_analysis_filter(
-					&mut *sLTP.as_mut_ptr().offset(start_idx as isize),
-					&mut *((*psDec).outBuf)
-						.as_mut_ptr()
+					sLTP.as_mut_ptr().offset(start_idx as isize),
+					((*psDec).outBuf)
+						.as_ptr()
 						.offset((start_idx + k * (*psDec).subfr_length) as isize),
 					A_Q12,
 					(*psDec).ltp_mem_length - start_idx,
@@ -164,9 +166,9 @@ pub unsafe fn silk_decode_core(
 			}
 		}
 		if signalType == TYPE_VOICED {
-			pred_lag_ptr = &mut *sLTP_Q15
+			pred_lag_ptr = sLTP_Q15
 				.as_mut_ptr()
-				.offset((sLTP_buf_idx - lag + LTP_ORDER / 2) as isize) as *mut i32;
+				.offset((sLTP_buf_idx - lag + LTP_ORDER / 2) as isize);
 			i = 0;
 			while i < (*psDec).subfr_length {
 				LTP_pred_Q13 = 2;
@@ -404,7 +406,7 @@ pub unsafe fn silk_decode_core(
 		}
 		memcpy(
 			sLPC_Q14.as_mut_ptr() as *mut core::ffi::c_void,
-			&mut *sLPC_Q14.as_mut_ptr().offset((*psDec).subfr_length as isize) as *mut i32 as *const core::ffi::c_void,
+			sLPC_Q14.as_ptr().offset((*psDec).subfr_length as isize).cast(),
 			16_u64.wrapping_mul(::core::mem::size_of::<i32>() as u64),
 		);
 		pexc_Q14 = pexc_Q14.offset((*psDec).subfr_length as isize);

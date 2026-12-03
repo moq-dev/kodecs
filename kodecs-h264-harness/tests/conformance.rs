@@ -113,7 +113,7 @@ fn streams() {
 							archive.check(&mut Replay::new(&archive)?)
 						});
 						if let Err(err) = result {
-							failed.push(format!("{}: {err}", stream.name()));
+							failed.push(format!("{}: {err}", stream.name));
 						}
 					}
 					failed

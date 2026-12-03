@@ -1,9 +1,9 @@
-# Verus, which `just verify` runs over kodecs-h264-spike's parser and kernel-contract proofs.
+# Verus, which `just verify` runs over the parser and kernel-contract proofs.
 #
 # Verus is a rustc driver linked against one exact toolchain's librustc_driver, so this
 # wraps its release build with that toolchain instead of the rustup install its launcher
 # expects. Bump `version` and `toolchain` together: the release's rust-toolchain.toml
-# names the toolchain, and kodecs-h264-spike's vstd pin must match the release's date.
+# names the toolchain, and each proof manifest's vstd pin must match the release's date.
 {
   pkgs,
   rust-bin,

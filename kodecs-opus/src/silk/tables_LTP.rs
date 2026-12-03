@@ -81,11 +81,12 @@ static silk_LTP_gain_vq_2: [[i8; 5]; 32] = [
 	[81, 5, 11, 3, 7],
 	[2, 0, 9, 10, 88],
 ];
-pub static mut silk_LTP_vq_ptrs_Q7: [*const i8; 3] = unsafe {
+// Each pointer spans its whole codebook, since decoding indexes rows past the first.
+pub static mut silk_LTP_vq_ptrs_Q7: [*const i8; 3] = {
 	[
-		&*(*silk_LTP_gain_vq_0.as_ptr().offset(0)).as_ptr().offset(0) as *const i8 as *mut i8 as *const i8,
-		&*(*silk_LTP_gain_vq_1.as_ptr().offset(0)).as_ptr().offset(0) as *const i8 as *mut i8 as *const i8,
-		&*(*silk_LTP_gain_vq_2.as_ptr().offset(0)).as_ptr().offset(0) as *const i8 as *mut i8 as *const i8,
+		silk_LTP_gain_vq_0.as_flattened().as_ptr(),
+		silk_LTP_gain_vq_1.as_flattened().as_ptr(),
+		silk_LTP_gain_vq_2.as_flattened().as_ptr(),
 	]
 };
 static silk_LTP_gain_vq_0_gain: [u8; 8] = [46, 2, 90, 87, 93, 91, 82, 98];

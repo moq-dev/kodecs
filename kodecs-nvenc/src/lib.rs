@@ -19,7 +19,7 @@
 //!    [`Encoder::start_session`] to begin a [`Session`].
 //! 3. Allocate input [`Buffer`]s or map [`RegisteredResource`]s, and allocate output [`Bitstream`]s.
 //! 4. Submit frames with [`Session::encode_picture`] and use [`Submission::finish`] to get the
-//!    encoded bytes and recover the buffers.
+//!    encoded bytes and picture type and recover the buffers.
 //!
 //! # Decoding
 //!
@@ -29,6 +29,7 @@
 #![warn(missing_docs)]
 
 pub mod cuvid;
+mod loader;
 pub mod safe;
 pub mod sys;
 

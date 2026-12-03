@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [amf0, opus_decode, stream]
+        target: [amf0, h265, opus_decode, session, srt_connection, srt_listener, srt_packet, stream]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,15 +34,6 @@ jobs:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = auto
-
-      # `just fuzz` finds nightly through rustup, outside the dev shell's pinned toolchain.
-      - name: Install nightly Rust
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: nightly
-
-      - name: Install cargo-fuzz
-        run: cargo install --locked cargo-fuzz
 
       - name: Restore corpus
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

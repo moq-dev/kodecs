@@ -6,3 +6,13 @@ dependencies_update = true
 git_release_enable = false
 # Tags name the crate, so they stay distinct however many crates the workspace has.
 git_tag_name = "{{ package }}-v{{ version }}"
+
+# Trusted Publishing can't create a crate, so each new crate lands here with a
+# `[[package]]` entry setting `release = false` (not Cargo.toml's `publish = false`,
+# which also blocks the manual publish). The maintainer publishes its first version
+# by hand from the landed tree with a short-lived token, adds its crates.io trusted
+# publisher (repository moq-dev/kodecs, workflow release.yml, environment publish),
+# then deletes its entry.
+[[package]]
+name = "kodecs-pipewire"
+release = false

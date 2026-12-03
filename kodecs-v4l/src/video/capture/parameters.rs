@@ -46,14 +46,6 @@ impl Parameters {
 			interval: frac,
 		}
 	}
-
-	pub fn with_fps(fps: u32) -> Self {
-		Parameters {
-			capabilities: Capabilities::from(0),
-			modes: Modes::from(0),
-			interval: Fraction::new(1, fps),
-		}
-	}
 }
 
 impl fmt::Display for Parameters {

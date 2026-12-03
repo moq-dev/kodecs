@@ -1,6 +1,6 @@
 use crate::externs::memcpy;
 use crate::silk::interpolate::silk_interpolate;
-use crate::silk::structs::silk_encoder_state;
+use crate::silk::structs::{silk_NLSF_CB_struct, silk_encoder_state};
 use crate::silk::NLSF_VQ_weights_laroia::silk_NLSF_VQ_weights_laroia;
 use crate::silk::NLSF_encode::silk_NLSF_encode;
 use crate::silk::NLSF2A::silk_NLSF2A;
@@ -55,7 +55,7 @@ pub unsafe fn silk_process_NLSFs(
 	silk_NLSF_encode(
 		((*psEncC).indices.NLSFIndices).as_mut_ptr(),
 		pNLSF_Q15,
-		(*psEncC).psNLSF_CB,
+		silk_NLSF_CB_struct::for_rate((*psEncC).fs_kHz),
 		pNLSFW_QW.as_mut_ptr(),
 		NLSF_mu_Q20,
 		(*psEncC).NLSF_MSVQ_Survivors,

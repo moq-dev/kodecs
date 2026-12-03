@@ -52,21 +52,7 @@ pub struct Node {
 }
 
 impl Node {
-	/// Returns a device node observer by path
-	///
-	/// The device is opened in read only mode.
-	///
-	/// # Arguments
-	///
-	/// * `path` - Node path (usually a character device or sysfs entry)
-	///
-	/// # Example
-	///
-	/// ```
-	/// use kodecs_v4l::context::Node;
-	/// let node = Node::new("/dev/video0");
-	/// ```
-	pub fn new<P: AsRef<Path>>(path: P) -> Self {
+	pub(crate) fn new<P: AsRef<Path>>(path: P) -> Self {
 		Node {
 			path: PathBuf::from(path.as_ref()),
 		}

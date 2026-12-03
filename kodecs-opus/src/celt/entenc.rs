@@ -2,7 +2,7 @@
 
 use crate::celt::entcode::{celt_udiv, ec_ctx, ec_window, EC_UINT_BITS, EC_WINDOW_SIZE};
 
-pub type ec_enc<'a> = ec_ctx<'a>;
+pub type ec_enc<'a> = ec_ctx<&'a mut [u8]>;
 
 use crate::celt::entcode::{EC_CODE_BITS, EC_CODE_BOT, EC_CODE_SHIFT, EC_CODE_TOP, EC_SYM_BITS, EC_SYM_MAX};
 

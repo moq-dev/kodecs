@@ -12,18 +12,20 @@ being managed (in any direction) each connection should have its own, distinct, 
 It is also expected that a session has been created *after* handshaking has been completed.
 */
 
+mod capabilities;
 mod client;
+mod connection;
 mod server;
 
+pub use self::capabilities::FourCcSupport;
 pub use self::client::ClientSession;
 pub use self::client::ClientSessionConfig;
 pub use self::client::ClientSessionError;
 pub use self::client::ClientSessionEvent;
 pub use self::client::ClientSessionResult;
 pub use self::client::ClientState;
-pub use self::client::PublishRequestType;
 
-pub use self::server::FourCcSupport;
+pub use self::connection::CodecError;
 pub use self::server::PlayStartValue;
 pub use self::server::PublishMode;
 pub use self::server::ServerSession;
@@ -32,10 +34,11 @@ pub use self::server::ServerSessionError;
 pub use self::server::ServerSessionEvent;
 pub use self::server::ServerSessionResult;
 
-use crate::amf0::Properties;
+use crate::amf0::{Amf0Value, Properties};
+use std::collections::HashMap;
 
 /// Contains the metadata information a stream may advertise on publishing
-#[derive(PartialEq, Debug, Clone)]
+#[derive(Default, PartialEq, Debug, Clone)]
 pub struct StreamMetadata {
 	pub video_width: Option<u32>,
 	pub video_height: Option<u32>,
@@ -53,19 +56,56 @@ pub struct StreamMetadata {
 impl StreamMetadata {
 	/// Creates a new (and empty) metadata instance
 	pub fn new() -> StreamMetadata {
-		StreamMetadata {
-			video_width: None,
-			video_height: None,
-			video_codec_id: None,
-			video_frame_rate: None,
-			video_bitrate_kbps: None,
-			audio_codec_id: None,
-			audio_bitrate_kbps: None,
-			audio_sample_rate: None,
-			audio_channels: None,
-			audio_is_stereo: None,
-			encoder: None,
+		Self::default()
+	}
+
+	fn to_properties(&self) -> HashMap<String, Amf0Value> {
+		let mut properties = HashMap::with_capacity(11);
+		if let Some(x) = self.video_width {
+			properties.insert("width".to_string(), Amf0Value::Number(x as f64));
 		}
+
+		if let Some(x) = self.video_height {
+			properties.insert("height".to_string(), Amf0Value::Number(x as f64));
+		}
+
+		if let Some(x) = self.video_codec_id {
+			properties.insert("videocodecid".to_string(), Amf0Value::Number(x as f64));
+		}
+
+		if let Some(x) = self.video_frame_rate {
+			properties.insert("framerate".to_string(), Amf0Value::Number(x as f64));
+		}
+
+		if let Some(x) = self.video_bitrate_kbps {
+			properties.insert("videodatarate".to_string(), Amf0Value::Number(x as f64));
+		}
+
+		if let Some(x) = self.audio_codec_id {
+			properties.insert("audiocodecid".to_string(), Amf0Value::Number(x as f64));
+		}
+
+		if let Some(x) = self.audio_bitrate_kbps {
+			properties.insert("audiodatarate".to_string(), Amf0Value::Number(x as f64));
+		}
+
+		if let Some(x) = self.audio_sample_rate {
+			properties.insert("audiosamplerate".to_string(), Amf0Value::Number(x as f64));
+		}
+
+		if let Some(x) = self.audio_channels {
+			properties.insert("audiochannels".to_string(), Amf0Value::Number(x as f64));
+		}
+
+		if let Some(x) = self.audio_is_stereo {
+			properties.insert("stereo".to_string(), Amf0Value::Boolean(x));
+		}
+
+		if let Some(ref x) = self.encoder {
+			properties.insert("encoder".to_string(), Amf0Value::Utf8String(x.clone()));
+		}
+
+		properties
 	}
 
 	/// Reads the borrowed properties and uses their values to set the metadata

@@ -1,7 +1,8 @@
 name: Queue build
 
 # The merge queue's build of a group, on moq-dev's self-hosted `public`
-# runners. Only queue.yml calls it, at main: the `public` runner group admits
+# runners. queue.yml calls main for builds, and maintainers can dispatch a
+# canary on main to verify a runner's host. The `public` runner group admits
 # only this workflow and moq-dev/moq's at refs/heads/main (dotfiles'
 # nixos/modules/ci-runner-list.nix), so no other workflow can reach the
 # runners, an approved fork run's included, and a PR's edit to this file runs
@@ -9,11 +10,35 @@ name: Queue build
 # no local action: a PR that moved or deleted one could not land.
 on:
   workflow_call:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: Runner host to verify
+        type: choice
+        required: true
+        options:
+          - fedora
+          - desktop
 
 permissions:
   contents: read
 
 jobs:
+  canary:
+    name: Public runner canary
+    if: >-
+      github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && (inputs.host == 'fedora' || inputs.host == 'desktop')
+    runs-on: [self-hosted, public, "${{ inputs.host }}"]
+    timeout-minutes: 5
+    steps:
+      - name: Verify runner registration
+        env:
+          EXPECTED: ${{ inputs.host }}-moq-dev-public-1
+        run: |
+          printf 'Runner %s, expected %s\n' "$RUNNER_NAME" "$EXPECTED"
+          test "$RUNNER_NAME" = "$EXPECTED"
+
   build:
     name: CI
     # GitHub's workflow restriction matches this called workflow, not its

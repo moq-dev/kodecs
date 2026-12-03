@@ -110,7 +110,7 @@ enum Stage {
 /// let mut client = Handshake::new(PeerType::Client);
 /// let mut server = Handshake::new(PeerType::Server);
 ///
-/// let c0_and_c1 = client.generate_outbound_p0_and_p1().unwrap();
+/// let c0_and_c1 = client.generate_outbound_p0_and_p1();
 /// let s0_s1_and_s2 = match server.process_bytes(&c0_and_c1[..]) {
 ///     Ok(HandshakeProcessResult::InProgress {response_bytes: bytes}) => bytes,
 ///     x => panic!("Unexpected process_bytes response: {:?}", x),
@@ -161,7 +161,7 @@ impl Handshake {
 	/// packets #0 and #1 will be included as the handshake's response.
 	///
 	/// For now this only sends a command byte of 3 (no encryption).
-	pub fn generate_outbound_p0_and_p1(&mut self) -> Result<Vec<u8>, HandshakeError> {
+	pub fn generate_outbound_p0_and_p1(&mut self) -> Vec<u8> {
 		const ADOBE_VERSION: [u8; 4] = [128_u8, 0_u8, 7_u8, 2_u8]; // Copied from jw player handshake
 
 		// Leave time field as zero, version field as ADOBE_VERSION, and the rest of the packet
@@ -191,7 +191,7 @@ impl Handshake {
 
 		self.current_stage = Stage::WaitingForPacket0;
 
-		Ok(output)
+		output
 	}
 
 	/// Processes the passed in bytes as part of the handshake process.  If not enough bytes
@@ -216,10 +216,9 @@ impl Handshake {
 		loop {
 			let starting_stage = self.current_stage.clone();
 			let result = match self.current_stage {
-				Stage::NeedToSendP0AndP1 => match self.generate_outbound_p0_and_p1() {
-					Err(x) => Err(x),
-					Ok(bytes) => Ok(HandshakeProcessResult::InProgress { response_bytes: bytes }),
-				},
+				Stage::NeedToSendP0AndP1 => Ok(HandshakeProcessResult::InProgress {
+					response_bytes: self.generate_outbound_p0_and_p1(),
+				}),
 				Stage::WaitingForPacket0 => self.parse_p0(),
 				Stage::WaitingForPacket1 => self.parse_p1(),
 				Stage::WaitingForPacket2 => self.parse_p2(),
@@ -251,6 +250,20 @@ impl Handshake {
 				response_bytes: bytes_for_response,
 			})
 		}
+	}
+
+	/// Panics if the handshake holds a whole packet it should have consumed, or input once complete.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		let limit = match self.current_stage {
+			Stage::NeedToSendP0AndP1 | Stage::WaitingForPacket0 | Stage::Complete => 0,
+			Stage::WaitingForPacket1 | Stage::WaitingForPacket2 => RTMP_PACKET_SIZE - 1,
+		};
+		assert!(
+			self.input_buffer.len() <= limit,
+			"{} handshake bytes buffered",
+			self.input_buffer.len()
+		);
 	}
 
 	fn parse_p0(&mut self) -> Result<HandshakeProcessResult, HandshakeError> {
@@ -599,10 +612,7 @@ mod tests {
 	#[test]
 	fn can_accept_jw_player_example_p0_and_p1() {
 		let mut handshake = Handshake::new(PeerType::Server);
-		let s0_and_s1 = match handshake.generate_outbound_p0_and_p1() {
-			Err(x) => panic!("Unexpected error: {:?}", x),
-			Ok(x) => x,
-		};
+		let s0_and_s1 = handshake.generate_outbound_p0_and_p1();
 
 		assert_eq!(s0_and_s1.len(), 1537, "Expected s0_and_s1 to be 1537 in length");
 		assert_eq!(&s0_and_s1[0..1], [3_u8], "Expected s0 to be a 3");
@@ -647,10 +657,7 @@ mod tests {
 		fill_with_random_data(&mut c0_and_c1[9..RTMP_PACKET_SIZE + 1]);
 
 		let mut handshake = Handshake::new(PeerType::Server);
-		let s0_and_s1 = match handshake.generate_outbound_p0_and_p1() {
-			Err(x) => panic!("Unexpected error: {:?}", x),
-			Ok(x) => x,
-		};
+		let s0_and_s1 = handshake.generate_outbound_p0_and_p1();
 
 		let s2 = match handshake.process_bytes(&c0_and_c1) {
 			Ok(HandshakeProcessResult::InProgress { response_bytes: data }) => data,
@@ -682,10 +689,7 @@ mod tests {
 		let mut client = Handshake::new(PeerType::Client);
 		let mut server = Handshake::new(PeerType::Server);
 
-		let c0_and_c1 = match client.generate_outbound_p0_and_p1() {
-			Ok(bytes) => bytes,
-			x => panic!("Unexpected process_bytes response: {:?}", x),
-		};
+		let c0_and_c1 = client.generate_outbound_p0_and_p1();
 
 		assert_eq!(client.current_stage, Stage::WaitingForPacket0);
 

@@ -1,11 +1,12 @@
 use crate::time::RtmpTimestamp;
 
-#[derive(PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u8)]
 pub enum ChunkHeaderFormat {
-	Full,                            // Format 0
-	TimeDeltaWithoutMessageStreamId, // Format 1
-	TimeDeltaOnly,                   // Format 2
-	Empty,                           // Format 3
+	Full = 0,
+	TimeDeltaWithoutMessageStreamId = 1,
+	TimeDeltaOnly = 2,
+	Empty = 3,
 }
 
 #[derive(Debug)]

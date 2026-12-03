@@ -8,6 +8,12 @@ pub struct ServerSessionConfig {
 	pub send_on_bw_done_message_on_start: bool,
 }
 
+impl Default for ServerSessionConfig {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
 impl ServerSessionConfig {
 	/// Creates a new server session config with overridable defaults
 	pub fn new() -> ServerSessionConfig {

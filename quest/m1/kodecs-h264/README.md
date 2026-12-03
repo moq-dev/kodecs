@@ -2,8 +2,7 @@
 
 ## Goal
 
-`kodecs-h264` (planned path `kodecs-h264/`; `k264/` until
-https://github.com/moq-dev/kodecs/pull/15 lands), today H.264 bitstream parsing and writing,
+`kodecs-h264`, today H.264 bitstream parsing and writing,
 grows into an H.264 decoder and real-time encoder in Rust and assembly. What sets
 it apart is latency, encoding above all: the time from a captured frame to its
 last encoded byte, and from a frame's last received byte to the decoded picture,
@@ -50,14 +49,15 @@ they would add map-unit machinery to the parsers and decoder.
 What changed since #2 planned a standalone repository:
 
 - The crate already exists: `kodecs-h264` 0.1.0 (renamed from `k264`, and
-  its directory from `k264/`, by https://github.com/moq-dev/kodecs/pull/15;
-  until that lands, the crate is `k264/`) parses and writes NAL units,
+  its directory from `k264/`, by https://github.com/moq-dev/kodecs/pull/15,
+  and published on crates.io) parses and writes NAL units,
   SPS (with VUI and HRD), PPS, and slice headers, starting from the
   cros-codecs parser moq-dev/moq's `moq-vaapi` carried, and is fuzzed for
   panics and round trips. It is BSD-3-Clause, the license cros-codecs
   requires. Per the decision below, the decoder builds on new parsers, and
-  the derived ones stay in normal builds, and serve as the differential
-  oracle, until relicense switches the public API and deletes them.
+  the derived ones served as the differential oracle until
+  https://github.com/moq-dev/kodecs/pull/90 deleted them and made the clean
+  parsers the crate's API.
 - The repository is public moq-dev/kodecs, so the Name and Home decisions
   below are settled history.
 
@@ -71,9 +71,9 @@ own BSD crate). The derived code is only the header layer; the decoder's
 macroblock layer is new either way, parsers shaped for Verus from the start
 beat retrofitting proofs onto 3k lines of builder-style code, and it keeps the
 2026-11-28 clean-room and license decisions.
-[Parsers](/quest/m1/kodecs-h264/parsers.md) replaces the parsers and
-[relicense](/quest/m1/kodecs-h264/relicense.md) the writer, then deletes the
-derived code.
+The [clean parsers](/kodecs-h264/src/syntax) and their writer are kodecs-h264's API,
+MIT OR Apache-2.0, with the derived code deleted.
+[Relicense](/quest/m1/kodecs-h264/relicense.md) moves moq-dev/moq onto them.
 
 Rules for the crate's new code, carried from #2's agent instructions:
 
@@ -148,11 +148,11 @@ Decided 2026-11-28 (maintainer, the second `/quest-plan`), replacing the rest of
 - Milestones: ✅ unparked; the harness and spike start now (rejected: parked
   until picked up, as #1 had them).
 
-Order: the spike proved the approach and the harness (`kodecs-h264-harness`,
-with OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, with
-[clips](/quest/m1/kodecs-h264/clips.md) adding real-world benchmark streams, then
-[parsers](/quest/m1/kodecs-h264/parsers.md) and
-[relicense](/quest/m1/kodecs-h264/relicense.md) replace the derived code,
+The spike proved the approach. The harness (`kodecs-h264-harness`, with
+OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, with
+[clips](/quest/m1/kodecs-h264/clips.md) adding real-world benchmark streams, and
+the clean parsers and writer are kodecs-h264's API.
+[Relicense](/quest/m1/kodecs-h264/relicense.md) moves their remaining users onto them,
 alongside [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1),
 [the real-time encoder](/quest/m2/kodecs-h264/README.md) (m2), and
 [offline compression](/quest/m3/kodecs-h264/README.md) (m3). Each

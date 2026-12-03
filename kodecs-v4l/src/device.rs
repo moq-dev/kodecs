@@ -80,41 +80,6 @@ impl Device {
 	}
 }
 
-impl io::Read for Device {
-	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-		unsafe {
-			let ret = libc::read(
-				self.handle.fd(),
-				buf.as_mut_ptr() as *mut std::os::raw::c_void,
-				buf.len(),
-			);
-			match ret {
-				-1 => Err(io::Error::last_os_error()),
-				ret => Ok(ret as usize),
-			}
-		}
-	}
-}
-
-impl io::Write for Device {
-	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-		unsafe {
-			let ret = libc::write(self.handle.fd(), buf.as_ptr() as *const std::os::raw::c_void, buf.len());
-
-			match ret {
-				-1 => Err(io::Error::last_os_error()),
-				ret => Ok(ret as usize),
-			}
-		}
-	}
-
-	fn flush(&mut self) -> io::Result<()> {
-		// write doesn't use a buffer, so it effectively flushes with each call
-		// therefore, we don't have anything to flush later
-		Ok(())
-	}
-}
-
 /// Device handle for low-level access.
 ///
 /// Acquiring a handle facilitates (possibly mutating) interactions with the device.

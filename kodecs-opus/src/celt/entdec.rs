@@ -3,7 +3,7 @@
 use crate::celt::entcode::{celt_udiv, ec_ctx, ec_window, EC_UINT_BITS, EC_WINDOW_SIZE};
 use crate::silk::macros::EC_CLZ0;
 
-pub type ec_dec<'a> = ec_ctx<'a>;
+pub type ec_dec<'a> = ec_ctx<&'a [u8]>;
 
 use crate::celt::entcode::{EC_CODE_BITS, EC_CODE_BOT, EC_CODE_EXTRA, EC_CODE_TOP, EC_SYM_BITS, EC_SYM_MAX};
 
@@ -41,7 +41,7 @@ fn ec_dec_normalize(this: &mut ec_dec) {
 	}
 }
 
-pub fn ec_dec_init(buf: &mut [u8]) -> ec_dec {
+pub fn ec_dec_init(buf: &[u8]) -> ec_dec {
 	let mut this = ec_dec {
 		storage: buf.len() as u32,
 		buf,

@@ -2,12 +2,12 @@
 
 mod api;
 mod buffer;
-mod builders;
+
 mod encoder;
 mod result;
 mod session;
 
-pub use api::LoadError;
+pub use crate::loader::LoadError;
 pub use buffer::{Bitstream, BitstreamLock, Buffer, BufferLock, EncoderInput, MappedResource, RegisteredResource};
 pub use encoder::{Encoder, EncoderInitParams};
 pub use result::{EncodeError, ErrorKind};

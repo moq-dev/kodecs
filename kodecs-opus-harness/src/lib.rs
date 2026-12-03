@@ -1,16 +1,15 @@
 //! Checks Opus implementations against C libopus, bit for bit.
 //!
 //! Every implementation sits behind the same [`Decode`] and [`Encode`] traits, built from an
-//! [`Implementation`]: kodecs-opus, C libopus itself, or a candidate to replace kodecs-opus's
-//! transpiled internals. [`stream`] encodes the streams moq-audio produces, [`Pattern`] loses
+//! [`Implementation`]: kodecs-opus or C libopus itself. [`stream`] encodes the streams
+//! moq-audio produces, [`Pattern`] loses
 //! and resets them as a network does, and [`decode`] plays one through a decoder the way
 //! moq-audio does, so two implementations' output compares sample for sample.
 //!
-//! C libopus loads at runtime from the paths the Nix dev shell exports (see [`libopus`]), so
-//! two versions can share one process. Everything here fails loudly without them.
+//! C libopus loads at runtime from the shared libraries the build script compiles (see
+//! [`libopus`]), so two versions can share one process.
 
 pub mod libopus;
-mod pure;
 pub mod stream;
 pub mod vectors;
 
@@ -71,7 +70,7 @@ pub struct EncoderConfig {
 pub enum Version {
 	/// The release kodecs-opus transpiles.
 	V1_3_1,
-	/// The release opus-pure ports.
+	/// The release the safe Rust core ports.
 	V1_6_1,
 }
 
@@ -91,27 +90,15 @@ pub enum Implementation {
 	KodecsOpus,
 	/// C libopus itself.
 	Libopus(Version),
-	/// The pure-Rust [opus-pure](https://crates.io/crates/opus-pure), a port of libopus 1.6.1.
-	OpusPure,
 }
 
 impl Implementation {
 	/// Every implementation, references included.
-	pub const ALL: [Self; 4] = [
+	pub const ALL: [Self; 3] = [
 		Self::KodecsOpus,
 		Self::Libopus(Version::V1_3_1),
 		Self::Libopus(Version::V1_6_1),
-		Self::OpusPure,
 	];
-
-	/// The C release this implementation ports, which it must match bit for bit.
-	pub const fn reference(self) -> Version {
-		match self {
-			Self::KodecsOpus => Version::V1_3_1,
-			Self::Libopus(version) => version,
-			Self::OpusPure => Version::V1_6_1,
-		}
-	}
 
 	/// A decoder for `config`.
 	pub fn decoder(self, config: &DecoderConfig) -> Result<Box<dyn Decode>, Error> {
@@ -122,7 +109,6 @@ impl Implementation {
 				Box::new(KodecsDecoder { inner: decoder })
 			}
 			Self::Libopus(version) => Box::new(libopus::Library::load(version).decoder(config)?),
-			Self::OpusPure => Box::new(pure::Decoder::new(config)?),
 		})
 	}
 
@@ -137,7 +123,6 @@ impl Implementation {
 				Box::new(KodecsEncoder { inner: encoder })
 			}
 			Self::Libopus(version) => Box::new(libopus::Library::load(version).encoder(config)?),
-			Self::OpusPure => Box::new(pure::Encoder::new(config)?),
 		})
 	}
 }
@@ -147,7 +132,6 @@ impl fmt::Display for Implementation {
 		match self {
 			Self::KodecsOpus => f.write_str("kodecs-opus"),
 			Self::Libopus(version) => write!(f, "libopus-{version}"),
-			Self::OpusPure => f.write_str("opus-pure"),
 		}
 	}
 }

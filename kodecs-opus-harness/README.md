@@ -1,15 +1,14 @@
 # kodecs-opus-harness
 
-Checks Opus implementations against C libopus, bit for bit. Unpublished: it loads C libopus
-and depends on candidate crates, which no user of `kodecs-opus` should build.
+Checks Opus implementations against C libopus, bit for bit. This harness is unpublished.
 
 Every implementation sits behind one `Decode` and `Encode` trait pair: kodecs-opus, C libopus
-1.3.1 and 1.6.1, and [opus-pure](https://crates.io/crates/opus-pure). Each is held to the C
-release it ports. [CANDIDATES.md](CANDIDATES.md) compares them for the opus-safe epic.
+1.3.1 and C libopus 1.6.1. [CANDIDATES.md](CANDIDATES.md) records the comparison that led to
+the safe Rust port.
 
 ## What it checks
 
-`just test` runs, inside the dev shell:
+`just test` runs:
 
 - `tests/decode.rs`: kodecs-opus decodes the streams moq-audio's encoder produces (SILK,
   hybrid, CELT; mono, stereo, 5.1; DTX; 10, 20, 40, and 60 ms) exactly as C libopus 1.3.1 does,
@@ -18,6 +17,12 @@ release it ports. [CANDIDATES.md](CANDIDATES.md) compares them for the opus-safe
   libopus 1.3.1.
 - `tests/vectors.rs`: kodecs-opus passes RFC 8251's test vectors under `opus_compare`, mono and
   stereo, and decodes them exactly as C libopus 1.3.1 does.
+- `libopus::packet_tests`: the staged safe parser matches libopus 1.6.1 on packet framing
+  and TOC metadata.
+- `tests/celt.rs`: the staged safe CELT decoder decodes the CELT-only streams, vectors, and
+  random CELT packets exactly as C libopus 1.6.1 does, at every output rate and channel count.
+- `tests/silk.rs`: the staged safe SILK decoder decodes SILK-only streams, RFC 8251's SILK
+  vectors, and random SILK packets, clean and lost, exactly as C libopus 1.6.1 does.
 - `fuzz::tests`: the committed fuzz regressions and seeds decode alike in both.
 
 The streams are generated speech and music (`src/stream.rs`), encoded by C libopus 1.3.1, so
@@ -36,9 +41,12 @@ whole stream per call; `swole sim` counts their instructions.
 
 ## C libopus
 
-The Nix dev shell builds C libopus 1.3.1 and 1.6.1 from the official tarballs without SIMD or
-runtime CPU detection, as kodecs-opus's c2rust input was, and without floating-point
-contraction, which Rust never does. It exports each shared library's path
-(`KODECS_LIBOPUS_1_3_1`, `KODECS_LIBOPUS_1_6_1`), 1.3.1's `opus_compare`
-(`KODECS_OPUS_COMPARE`), and RFC 8251's vectors (`KODECS_OPUS_TESTVECTORS`). The harness loads
-each library at runtime, so both releases share one process, and panics without them.
+`build.rs` builds C libopus 1.3.1 and 1.6.1, and 1.3.1's `opus_compare`, from the official
+tarballs with the `cc` crate, the same way on every OS: without SIMD or runtime CPU detection,
+as kodecs-opus's c2rust input was, and without floating-point contraction, which Rust never
+does. The harness loads each shared library at runtime, so both releases share one process.
+
+The tarballs and RFC 8251's vectors are pinned by SHA-256 in [`/inputs.txt`](../inputs.txt).
+`just fetch`, which `just check`, `just test`, and `just fuzz` run first, unpacks them into
+`${XDG_CACHE_HOME:-~/.cache}/kodecs`; run it before a bare `cargo` command. Without them the
+build or the tests fail.

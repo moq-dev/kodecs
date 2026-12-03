@@ -33,7 +33,7 @@ unsafe fn exp_rotation1(X: *mut celt_norm, len: i32, stride: i32, c: opus_val16,
 		*fresh0 = c * x1 + ms * x2;
 		i += 1;
 	}
-	Xptr = &mut *X.offset((len - 2 * stride - 1) as isize) as *mut celt_norm;
+	Xptr = X.offset((len - 2 * stride - 1) as isize);
 	i = len - 2 * stride - 1;
 	while i >= 0 {
 		let mut x1_0: celt_norm = 0.;

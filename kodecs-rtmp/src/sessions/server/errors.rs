@@ -1,36 +1,16 @@
-use crate::chunk_io::{ChunkDeserializationError, ChunkSerializationError};
-
-use crate::messages::{MessageDeserializationError, MessageSerializationError};
+use crate::sessions::CodecError;
 use thiserror::Error;
 
-/// Error state when a server session encounters an error
-/// Represents the type of error that occurred
+/// An error processing an RTMP server session.
 #[derive(Debug, Error)]
 pub enum ServerSessionError {
 	/// A connection may request one app for its entire lifetime.
 	#[error("connect was already requested")]
 	RepeatedConnect,
 
-	/// Encountered when an error occurs while deserializing the incoming byte data
-	#[error("An error occurred deserializing incoming data: {0}")]
-	ChunkDeserializationError(#[from] ChunkDeserializationError),
-
-	/// Encountered when an error occurs while serializing outbound messages
-	#[error("An error occurred serializing outbound messages: {0}")]
-	ChunkSerializationError(#[from] ChunkSerializationError),
-
-	/// Encountered when an error occurs while turning an RTMP message into an message payload
-	#[error("An error occurred while attempting to turn an RTMP message into a message payload: {0}")]
-	MessageSerializationError(#[from] MessageSerializationError),
-
-	/// Encountered when an error occurs while turning a message payload into an RTMP message
-	#[error("An error occurred while attempting to turn a message payload into an RTMP message: {0}")]
-	MessageDeserializationError(#[from] MessageDeserializationError),
-
-	/// A request id that was attempting to be accepted or rejected was not a known
-	/// outstanding request.
-	#[error("Attempted to accept or reject request id {0} but no outstanding requests have that id")]
-	InvalidOutstandingRequest(u32),
+	/// A chunk or message could not be decoded or encoded.
+	#[error(transparent)]
+	Codec(#[from] CodecError),
 
 	/// A connection request was made without a valid RTMP app name
 	#[error("The connection request did not have a non-empty RTMP app name")]

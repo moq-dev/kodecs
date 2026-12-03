@@ -1,9 +1,8 @@
 //! The ITU-T H.264.1 conformance streams in kodecs-h264's scope, and checking a decoder's output
 //! against their reference output bit for bit.
 //!
-//! The archives are listed by URL and sha256 in `conformance.txt` rather than committed.
-//! `flake.nix` fetches each one into the Nix store, which checks its sha256, and `just test`
-//! points `$KODECS_H264_CONFORMANCE` at them.
+//! The archives are listed by URL and sha256 in `/inputs.txt` rather than committed, and
+//! `just fetch` downloads them into the shared input cache.
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -14,20 +13,12 @@ use crate::{AccessUnits, Decoder, Error, Result, access_units};
 /// One conformance stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stream {
-	/// The archive's path on the ITU's conformance site, such as `AVCv1/BA1_Sony_D.zip`.
-	pub path: &'static str,
+	/// The stream's name, its archive's on the ITU's conformance site, such as `BA1_Sony_D`.
+	pub name: &'static str,
 	/// The bitstream's name in the archive.
 	pub bitstream: &'static str,
 	/// The reference output's name in the archive: every picture, in output order, as I420.
 	pub reference: &'static str,
-}
-
-impl Stream {
-	/// The stream's name, its archive's without the extension, such as `BA1_Sony_D`.
-	pub fn name(&self) -> &'static str {
-		let file = self.path.rsplit('/').next().unwrap_or(self.path);
-		file.strip_suffix(".zip").unwrap_or(file)
-	}
 }
 
 /// Every conformance stream in scope: progressive, 8-bit, 4:2:0, up to High profile, with one
@@ -38,12 +29,9 @@ pub fn streams() -> Vec<Stream> {
 		.filter(|line| !line.is_empty() && !line.starts_with('#'))
 		.map(|line| {
 			let mut fields = line.split_whitespace();
-			let mut next = || fields.next().expect("conformance.txt lines have four fields");
-			let path = next();
-			// The sha256 is flake.nix's, which pins the fetch to it.
-			let _sha256 = next();
+			let mut next = || fields.next().expect("conformance.txt lines have three fields");
 			Stream {
-				path,
+				name: next(),
 				bitstream: next(),
 				reference: next(),
 			}
@@ -53,14 +41,25 @@ pub fn streams() -> Vec<Stream> {
 
 /// The stream named `name`.
 pub fn stream(name: &str) -> Option<Stream> {
-	streams().into_iter().find(|stream| stream.name() == name)
+	streams().into_iter().find(|stream| stream.name == name)
 }
 
-/// The directory the archives are kept in: `$KODECS_H264_CONFORMANCE`.
-pub fn dir() -> Result<PathBuf> {
-	std::env::var_os("KODECS_H264_CONFORMANCE")
-		.map(PathBuf::from)
-		.ok_or(Error::Unconfigured)
+/// Where `just fetch` keeps input `name` of `/inputs.txt`: `<cache>/<sha256>`, under
+/// `${XDG_CACHE_HOME:-~/.cache}/kodecs`, as the justfile computes it.
+fn input(name: &str) -> Result<PathBuf> {
+	let sha256 = include_str!("../../inputs.txt")
+		.lines()
+		.filter(|line| !line.starts_with('#'))
+		.map(|line| line.split_whitespace())
+		.find_map(|mut fields| (fields.next() == Some(name)).then(|| fields.next()).flatten())
+		.ok_or_else(|| Error::Missing(format!("inputs.txt lists no {name}")))?;
+	let cache = match std::env::var_os("XDG_CACHE_HOME") {
+		Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+		_ => std::env::home_dir()
+			.ok_or_else(|| Error::Missing("no home directory for the input cache".into()))?
+			.join(".cache"),
+	};
+	Ok(cache.join("kodecs").join(sha256))
 }
 
 /// A conformance archive.
@@ -73,10 +72,12 @@ pub struct Archive {
 }
 
 impl Archive {
-	/// Opens `stream`'s archive in [`dir`].
+	/// Opens `stream`'s archive, input `h264-<name>`, where `just fetch` downloaded it.
 	pub fn open(stream: Stream) -> Result<Self> {
-		let path = dir()?.join(stream.path.rsplit('/').next().unwrap_or(stream.path));
-		File::open(&path).map_err(|source| io(&path, source))?;
+		let path = input(&format!("h264-{}", stream.name))?.join("archive.zip");
+		if !path.is_file() {
+			return Err(Error::Missing(format!("{} is missing: run `just fetch`", path.display())));
+		}
 		Ok(Self { stream, path })
 	}
 

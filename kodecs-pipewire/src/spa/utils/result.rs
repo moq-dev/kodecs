@@ -1,0 +1,144 @@
+// Copyright The pipewire-rs Contributors.
+// SPDX-License-Identifier: MIT
+
+//! SPA results and errors.
+
+use std::{convert::TryInto, fmt};
+
+/// A result returned by a SPA method, usually to be converted to
+/// a Rust result using [`SpaResult::into_result`] or [`SpaResult::into_async_result`].
+#[derive(Debug, Eq, PartialEq)]
+pub struct SpaResult(i32);
+
+/// An asynchronous sequence number returned by a SPA component.
+///
+/// Use [`AsyncSeq::seq`] to retrieve the actual sequence number.
+#[derive(PartialEq, Eq, Copy, Clone)]
+pub struct AsyncSeq(i32);
+
+/// A successful result from a SPA method.
+#[derive(Debug, Eq, PartialEq)]
+pub enum SpaSuccess {
+	/// Synchronous success
+	Sync(i32),
+	/// Asynchronous success
+	Async(AsyncSeq),
+}
+
+fn async_seq(res: i32) -> i32 {
+	let mask: i32 = crate::spa::sys::SPA_ASYNC_SEQ_MASK.try_into().unwrap();
+	res & mask
+}
+
+fn is_async(val: i32) -> bool {
+	let bit: i32 = crate::spa::sys::SPA_ASYNC_BIT.try_into().unwrap();
+	(val & crate::spa::sys::SPA_ASYNC_MASK) == bit
+}
+
+impl AsyncSeq {
+	/// The sequence number
+	pub fn seq(&self) -> i32 {
+		async_seq(self.0)
+	}
+
+	/// The raw value, this is the sequence number with the `SPA_ASYNC_BIT` bit set
+	pub fn raw(&self) -> i32 {
+		self.0
+	}
+
+	/// Create a new [`AsyncSeq`] from a sequence number
+	pub fn from_seq(seq: i32) -> Self {
+		let bit: i32 = crate::spa::sys::SPA_ASYNC_BIT.try_into().unwrap();
+		let res = bit | async_seq(seq);
+
+		Self(res)
+	}
+
+	/// Create a new [`AsyncSeq`] from a raw value having the `SPA_ASYNC_BIT` bit set
+	pub fn from_raw(val: i32) -> Self {
+		debug_assert!(is_async(val));
+		Self(val)
+	}
+}
+
+impl fmt::Debug for AsyncSeq {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "AsyncSeq seq: {} raw: {}", self.seq(), self.raw())
+	}
+}
+
+impl SpaResult {
+	/// Create a new [`SpaResult`] from an `i32` returned by C SPA method.
+	pub fn from_c(res: i32) -> Self {
+		Self(res)
+	}
+
+	/// Pending return for async operation identified with sequence number `seq`.
+	pub fn new_return_async(seq: i32) -> Self {
+		let seq = AsyncSeq::from_seq(seq);
+		Self::from_c(seq.raw())
+	}
+
+	fn is_async(&self) -> bool {
+		is_async(self.0)
+	}
+
+	/// Convert a [`SpaResult`] into a [`Result`]
+	pub fn into_result(self) -> Result<SpaSuccess, Error> {
+		if self.0 < 0 {
+			Err(Error::new(self.0.saturating_neg()))
+		} else if self.is_async() {
+			Ok(SpaSuccess::Async(AsyncSeq::from_raw(self.0)))
+		} else {
+			Ok(SpaSuccess::Sync(self.0))
+		}
+	}
+
+	/// Convert a [`SpaResult`] into either an [`AsyncSeq`] or an [`Error`].
+	///
+	/// # Panics
+	///
+	/// This method will panic if the result is a synchronous success.
+	pub fn into_async_result(self) -> Result<AsyncSeq, Error> {
+		let res = self.into_result()?;
+
+		match res {
+			SpaSuccess::Async(res) => Ok(res),
+			SpaSuccess::Sync(_) => panic!("result is synchronous success"),
+		}
+	}
+
+	/// Convert a [`SpaResult`] into either a synchronous success or an [`Error`].
+	///
+	/// # Panics
+	///
+	/// This method will panic if the result is an asynchronous success.
+	pub fn into_sync_result(self) -> Result<i32, Error> {
+		let res = self.into_result()?;
+
+		match res {
+			SpaSuccess::Sync(res) => Ok(res),
+			SpaSuccess::Async(_) => panic!("result is an asynchronous success"),
+		}
+	}
+}
+
+/// Error returned from a SPA method.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Error(i32);
+
+impl Error {
+	pub(crate) fn new(e: i32) -> Self {
+		assert!(e > 0);
+
+		Self(e)
+	}
+}
+
+impl std::error::Error for Error {}
+
+impl fmt::Display for Error {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		std::io::Error::from_raw_os_error(self.0).fmt(f)
+	}
+}

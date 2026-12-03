@@ -36,8 +36,4 @@ pub enum Amf0SerializationError {
 	/// An AMF0 string or object property name is longer than 65,535 bytes.
 	#[error("String length greater than 65,535")]
 	NormalStringTooLong,
-
-	/// An I/O error occurred while writing to the output buffer.
-	#[error("Failed to write to byte buffer")]
-	BufferWriteError(#[from] io::Error),
 }

@@ -24,3 +24,7 @@ the crate. Each run:
   section.
 
 The README's `Upstream` section records the last check.
+
+## Scheduled
+
+- 2027-01-15 - with the kodecs-rtmp upstream check; upstream has been dormant since the last check

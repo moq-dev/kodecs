@@ -2657,7 +2657,7 @@ pub unsafe fn opus_encoder_ctl_impl(st: *mut OpusEncoder, request: i32, args: Va
 			let mut start: *mut i8 = 0 as *mut i8;
 			silk_enc = (st as *mut i8).offset((*st).silk_enc_offset as isize) as *mut core::ffi::c_void;
 			tonality_analysis_reset(&mut (*st).analysis);
-			start = &mut (*st).stream_channels as *mut i32 as *mut i8;
+			start = (&raw mut (*st).stream_channels).cast();
 			memset(
 				start as *mut core::ffi::c_void,
 				0,

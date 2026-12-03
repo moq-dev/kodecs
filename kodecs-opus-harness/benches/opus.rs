@@ -2,9 +2,9 @@
 //!
 //! Each case is `<implementation>/<stream>`, and one call codes the whole stream, so each item
 //! is a millisecond of audio. `swole sim` counts instructions, which compare across
-//! implementations on one host; C libopus here has no SIMD, like the Rust candidates.
+//! implementations on one host; C libopus here has no SIMD, like kodecs-opus.
 //!
-//! Run with `cargo bench -p kodecs-opus-harness --bench opus` inside the dev shell.
+//! Run with `cargo bench -p kodecs-opus-harness --bench opus` after `just fetch`.
 
 use std::fmt;
 

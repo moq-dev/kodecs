@@ -17,7 +17,7 @@ pub unsafe fn silk_LPC_analysis_filter(out: *mut i16, in_0: *const i16, B: *cons
 	assert!(d <= len);
 	ix = d;
 	while ix < len {
-		in_ptr = &*in_0.offset((ix - 1) as isize) as *const i16;
+		in_ptr = in_0.offset((ix - 1) as isize);
 		out32_Q12 = *in_ptr.offset(0 as isize) as i32 * *B.offset(0 as isize) as i32;
 		out32_Q12 = (out32_Q12 as u32)
 			.wrapping_add((*in_ptr.offset(-1 as isize) as i32 * *B.offset(1 as isize) as i32) as u32) as i32;

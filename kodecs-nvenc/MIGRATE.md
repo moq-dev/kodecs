@@ -2,6 +2,39 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-nvenc 0.1 -> 0.2
+
+The function pointers in `cuvid::Api` return `cuvid::Status`. Convert each
+return value with `CUresult::try_from(status)?` before using cudarc's `.result()`
+or matching on CUDA status variants. Handle `cuvid::UnknownStatus` as an error.
+Its `0` field holds the driver code.
+
+```rust
+let status = unsafe { (api.parse_video_data)(parser, &mut packet) };
+let result = cudarc::driver::sys::CUresult::try_from(status)?;
+result.result()?;
+```
+
+- Destructure `submission.finish()?` as `(bytes, picture_type, input, output)`.
+  Use `NV_ENC_PIC_TYPE_IDR` to identify an IDR frame. The bitstream lock no
+  longer exposes the picture type, frame index, timestamp, or duration.
+- Use blocking `lock()` on input and output buffers. Write input planes with
+  `BufferLock::write_rows` using the stride from `pitch()`.
+- Register CUDA device pointers with `Session::register_generic_resource`,
+  passing the allocation owner, `NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR`,
+  the device address, and the row stride in bytes. Keep CUDA writes synchronized
+  with mapping and encoding.
+- Query preset configuration before calling `start_session`. The safe wrapper
+  no longer exposes `Session::get_encoder`, codec/preset/profile GUID and
+  input-format enumeration, or the display aspect ratio setter.
+- `EncoderInput::encoder` now borrows an `Rc<Encoder>`. Create and use the
+  session on one thread.
+- Handle `LoadError` from `cuvid::Api::get`. Raw NVENC callers should match
+  `NVENCSTATUS` themselves. Its result helpers and conversion to `ErrorKind`
+  have been removed from the public API.
+- For raw resource registration or EOS pictures, initialize the SDK struct
+  fields directly, including the struct version and the EOS flag where applicable.
+
 ## moq-nvenc 0.1 -> kodecs-nvenc 0.1
 
 `moq-nvenc` 0.1.2 is now `kodecs-nvenc` 0.1.0. Replace the dependency

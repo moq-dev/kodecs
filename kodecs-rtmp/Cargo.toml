@@ -7,7 +7,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 license = "MIT"
 repository.workspace = true
 
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -15,21 +15,18 @@ keywords = ["rtmp", "amf0", "flv", "streaming", "live"]
 categories = ["multimedia", "network-programming", "parser-implementations"]
 
 [features]
-# Exposes the AMF0 fuzz target body and seeds to the `fuzz/` harness through the `fuzz`
+# Exposes the fuzz target bodies and seeds to the `fuzz/` harness through the `fuzz`
 # module. Off by default.
 fuzz = []
 
 [dependencies]
 byteorder = "1"
-bytes = "1"
-# Sessions stamp the messages they originate from kio's ambient clock, so a simulated clock drives them.
-kio = "0.7.0"
+bytes = "1.10"
 rand = "0.10.1"
 rind = { version = "0.4.0", default-features = false }
 thiserror = "2"
 
 [dev-dependencies]
-kio = { version = "0.7.0", features = ["sim"] }
 swole = "0.1.0"
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default

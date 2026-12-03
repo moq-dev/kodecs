@@ -170,8 +170,9 @@ pub unsafe fn clt_mdct_backward_c(
 		yi = *xp1 * t[i as usize] - *xp2 * t[(N4 + i) as usize];
 		*yp.offset((2 * rev + 1) as isize) = yr;
 		*yp.offset((2 * rev) as isize) = yi;
-		xp1 = xp1.offset((2 * stride) as isize);
-		xp2 = xp2.offset(-((2 * stride) as isize));
+		// The cursors step one stride past the input after the last pair, so they must not use `offset`.
+		xp1 = xp1.wrapping_offset((2 * stride) as isize);
+		xp2 = xp2.wrapping_offset(-((2 * stride) as isize));
 		i += 1;
 	}
 	opus_fft_impl(

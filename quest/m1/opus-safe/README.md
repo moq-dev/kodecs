@@ -43,15 +43,13 @@ updating the 2026-11-24 safety bar:
   crate-wide forever; `unsafe` inline inside hot codec loops). The port lands
   pure safe scalar Rust first; benchmark-gated SIMD/Verus kernels follow in
   [opus-speed](/quest/m2/opus-speed.md).
-- ✅ Keep [ub-fixes](/quest/m1/opus-safe/ub-fixes.md)
-  ([moq-dev/kodecs#20](https://github.com/moq-dev/kodecs/pull/20)) in `m1` as
-  a short-term bridge so the c2rust 1.3.1 decoder stays Miri-clean while the
+- ✅ Keep the [1.3.1 UB fixes](https://github.com/moq-dev/kodecs/pull/20) in
+  `m1` as a short-term bridge so the c2rust 1.3.1 decoder stays Miri-clean while the
   1.6.1 decoder is built (rejected: dropping it and leaving active UB behind
   the published safe API).
 - ✅ Landed [kodecs-opus-harness](/kodecs-opus-harness/README.md) as-is
   ([moq-dev/kodecs#19](https://github.com/moq-dev/kodecs/pull/19)), and drop
-  its losing spikes and `opus-pure` dependency in
-  [decoder-core](/quest/m1/opus-safe/decoder-core.md), marking
+  its losing spikes and `opus-pure` dependency when porting the shared core, marking
   [CANDIDATES.md](/kodecs-opus-harness/CANDIDATES.md) as historical with the
   chosen path (c) rollout (rejected: reworking PR #19 to trim them before
   merging).

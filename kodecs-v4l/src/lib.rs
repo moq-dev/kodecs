@@ -13,11 +13,6 @@ directly.
 Open a device with [`Device::with_path`] or use [`Device::new`] with the index in
 its path, such as `0` for `/dev/video0`.
 
-The streaming API supports [memory mapping](https://docs.kernel.org/userspace-api/media/v4l/mmap.html)
-with [`io::mmap::Stream`] and [user pointers](https://docs.kernel.org/userspace-api/media/v4l/userp.html)
-with [`io::userptr::Stream`]. MMAP maps driver-allocated buffers into the process.
-USERPTR queues buffers allocated by the stream in userspace.
-
 Capture a frame from `/dev/video0` using memory-mapped buffers.
 
 ```no_run
@@ -60,8 +55,6 @@ pub use {
 	device::Device,
 	format::{Format, FourCC},
 	fraction::Fraction,
-	frameinterval::FrameInterval,
-	framesize::FrameSize,
 	memory::Memory,
 	timestamp::Timestamp,
 };
@@ -71,11 +64,6 @@ pub use {
 fn c_string(bytes: &[u8]) -> String {
 	let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
 	String::from_utf8_lossy(&bytes[..len]).into_owned()
-}
-
-pub mod prelude {
-	pub use crate::device::Device;
-	pub use crate::io::{mmap::Stream as MmapStream, userptr::Stream as UserptrStream};
 }
 
 #[cfg(test)]
@@ -96,7 +84,6 @@ mod tests {
 		for raw in (0..32).flat_map(|bit| [1u32 << bit, !(1u32 << bit)]) {
 			assert_eq!(u32::from(buffer::Flags::from(raw)), raw);
 			assert_eq!(u32::from(capability::Flags::from(raw)), raw);
-			assert_eq!(u32::from(format::Flags::from(raw)), raw);
 			assert_eq!(u32::from(format::description::Flags::from(raw)), raw);
 			assert_eq!(u32::from(parameters::Capabilities::from(raw)), raw);
 			assert_eq!(u32::from(video::capture::parameters::Modes::from(raw)), raw);

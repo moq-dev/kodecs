@@ -1,0 +1,31 @@
+[package]
+name = "kodecs-vaapi"
+version = "0.2.1"
+edition = "2021"
+license = "BSD-3-Clause"
+rust-version.workspace = true
+
+description = "VA-API H.264 and H.265 hardware encode and decode, forked from discord/cros-libva and discord/cros-codecs, with libva loaded at runtime"
+authors = ["The ChromiumOS Authors", "Discord", "Luke Curley <kixelated@gmail.com>"]
+repository.workspace = true
+readme = "README.md"
+
+keywords = ["vaapi", "h264", "encoder", "decoder", "hardware"]
+categories = ["multimedia::encoding", "hardware-support", "external-ffi-bindings"]
+
+# Only bindgen.sh reads the wrapper header; the bindings it generates are checked in.
+exclude = ["bindgen.sh", "libva-wrapper.h"]
+
+[dependencies]
+anyhow = "1"
+bitflags = "2"
+# 0.2.1 evicts a parameter set whose replacement fails to parse, and 0.2.2 adds `split_annex_b`, which the decoder relies on.
+kodecs-h264 = { path = "../kodecs-h264", version = "0.2.2" }
+kodecs-h265 = { path = "../kodecs-h265", version = "0.2" }
+# dlopen libva at runtime: the bindings' `Va` struct is built on libloading.
+libloading = "0.9"
+thiserror = "2"
+tracing = "0.1"
+
+[lints]
+workspace = true

@@ -576,7 +576,7 @@ pub unsafe fn tonality_analysis_init(tonal: *mut TonalityAnalysisState, Fs: i32)
 	tonality_analysis_reset(tonal);
 }
 pub unsafe fn tonality_analysis_reset(tonal: *mut TonalityAnalysisState) {
-	let start: *mut i8 = &mut (*tonal).angle as *mut [f32; 240] as *mut i8;
+	let start: *mut i8 = (&raw mut (*tonal).angle).cast();
 	memset(
 		start as *mut core::ffi::c_void,
 		0,

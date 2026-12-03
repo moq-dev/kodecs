@@ -37,6 +37,11 @@ impl<'a> Values<'a> {
 		Ok(Self { bytes: input, count })
 	}
 
+	/// Whether all top-level values have been read.
+	pub fn is_empty(&self) -> bool {
+		self.count == 0
+	}
+
 	/// How many top-level values remain unread.
 	pub fn len(&self) -> usize {
 		self.count
@@ -176,7 +181,7 @@ pub fn deserialize<R: std::io::Read>(bytes: &mut R) -> Result<Vec<super::Amf0Val
 
 #[cfg(test)]
 impl Value<'_> {
-	fn into_owned(self) -> super::Amf0Value {
+	pub(crate) fn into_owned(self) -> super::Amf0Value {
 		use super::Amf0Value;
 		match self {
 			Self::Number(value) => Amf0Value::Number(value),

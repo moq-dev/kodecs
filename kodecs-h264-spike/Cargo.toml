@@ -1,7 +1,7 @@
 [package]
 name = "kodecs-h264-spike"
 version = "0.0.0"
-description = "A throwaway spike: Verus-proven H.264 header parsers and an AVX2 motion compensation kernel"
+description = "A motion compensation kernel with Verus-proven memory contracts"
 publish = false
 edition.workspace = true
 license.workspace = true
@@ -12,8 +12,6 @@ rust-version.workspace = true
 verify = true
 
 [dependencies]
-# The cros-codecs-derived parsers, which the differential fuzz target checks these against.
-kodecs-h264 = { path = "../kodecs-h264" }
 # Verus's specs and ghost types, erased outside Verus. Pinned to the release in nix/verus.nix.
 vstd = "=0.0.0-2026-11-22-0344"
 

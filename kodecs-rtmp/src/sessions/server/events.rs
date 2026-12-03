@@ -1,16 +1,7 @@
 use super::PublishMode;
-use crate::sessions::StreamMetadata;
+use crate::sessions::FourCcSupport;
 use crate::time::RtmpTimestamp;
 use bytes::Bytes;
-
-/// The enhanced-RTMP FourCCs a peer advertised for one media kind.
-#[derive(Debug, PartialEq, Clone, Default)]
-pub struct FourCcSupport {
-	/// Whether the peer advertised the `*` wildcard.
-	pub any: bool,
-	/// The explicit FourCC allow-list.
-	pub fourccs: Vec<[u8; 4]>,
-}
 
 /// Represents where RTMP playback should start from
 #[derive(PartialEq, Debug, Clone)]
@@ -29,10 +20,9 @@ pub enum PlayStartValue {
 /// An event that a server session can raise
 #[derive(Debug, PartialEq, Clone)]
 pub enum ServerSessionEvent {
-	/// The client is changing the maximum size of the RTMP chunks they will be sending
-	ClientChunkSizeChanged { new_chunk_size: u32 },
-
-	/// The client is requesting a connection on the specified RTMP application name.
+	/// The client is requesting a connection on the specified RTMP application name,
+	/// exactly as the `connect` command sent it. A trailing `/` is kept, so
+	/// `rtmp://host/demo//cam` (app `demo/`) differs from `rtmp://host/demo/cam` (app `demo`).
 	/// `tc_url` is the URL the client dialed as it reported it in `tcUrl`, when it
 	/// sent one. `caps_ex` is the enhanced-RTMP `capsEx` capability bitmask the
 	/// client advertised in its `connect` command object (0 if absent). The FourCC
@@ -47,13 +37,6 @@ pub enum ServerSessionEvent {
 		audio_fourccs: FourCcSupport,
 	},
 
-	/// The client is requesting a stream key be released for use.
-	ReleaseStreamRequested {
-		request_id: u32,
-		app_name: String,
-		stream_key: String,
-	},
-
 	/// The client is requesting the ability to publish on the specified stream key,
 	PublishStreamRequested {
 		request_id: u32,
@@ -65,11 +48,15 @@ pub enum ServerSessionEvent {
 	/// The client is finished publishing on the specified stream key
 	PublishStreamFinished { app_name: String, stream_key: String },
 
-	/// The client is changing metadata properties of the stream being published
-	StreamMetadataChanged {
+	/// The client sent a data message on the stream it publishes, such as
+	/// `@setDataFrame("onMetaData", ...)`, `onCuePoint`, or `onCaptionInfo`. `data` is
+	/// the message payload as received, already validated as AMF0, from a type-18 message
+	/// or a type-15 one carrying AMF0.
+	DataReceived {
 		app_name: String,
 		stream_key: String,
-		metadata: StreamMetadata,
+		data: Bytes,
+		timestamp: RtmpTimestamp,
 	},
 
 	/// Audio data was received from the client
@@ -91,7 +78,7 @@ pub enum ServerSessionEvent {
 	/// The client sent an Amf0 command that was not able to be handled
 	UnhandleableAmf0Command { command_name: String, transaction_id: f64 },
 
-	/// The client sent an Amf0 data message that isn't stream metadata, such as `onCuePoint`
+	/// The client sent an Amf0 data message outside a stream it publishes
 	UnhandleableAmf0Data {},
 
 	/// The client is requesting playback of the specified stream

@@ -47,7 +47,7 @@ pub unsafe fn pulses2bits(m: *const OpusCustomMode, band: i32, mut LM: i32, puls
 pub const QTHETA_OFFSET_TWOPHASE: i32 = 16;
 pub const QTHETA_OFFSET: i32 = 4;
 
-use crate::celt::entcode::{celt_udiv, ec_ctx, BITRES};
+use crate::celt::entcode::{celt_udiv, ec_buffer, ec_ctx, BITRES};
 use crate::celt::entdec::{ec_dec_bit_logp, ec_dec_uint};
 use crate::celt::entenc::{ec_enc_bit_logp, ec_enc_uint};
 use crate::celt::modes::OpusCustomMode;
@@ -57,7 +57,7 @@ static mut LOG2_FRAC_TABLE: [u8; 24] = [
 ];
 pub const ALLOC_STEPS: i32 = 6;
 #[inline]
-unsafe fn interp_bits2pulses(
+unsafe fn interp_bits2pulses<'a, Buf: ec_buffer<'a>>(
 	m: *const OpusCustomMode,
 	start: i32,
 	end: i32,
@@ -78,8 +78,7 @@ unsafe fn interp_bits2pulses(
 	fine_priority: *mut i32,
 	C: i32,
 	LM: i32,
-	ec: &mut ec_ctx,
-	encode: i32,
+	ec: &mut ec_ctx<Buf>,
 	prev: i32,
 	signalBandwidth: i32,
 ) -> i32 {
@@ -192,7 +191,7 @@ unsafe fn interp_bits2pulses(
 				} else {
 					alloc_floor + ((1) << 3)
 				}) {
-				if encode != 0 {
+				if Buf::ENCODE {
 					let mut depth_threshold: i32 = 0;
 					if codedBands > 17 {
 						depth_threshold = if j < prev { 7 } else { 9 };
@@ -202,12 +201,12 @@ unsafe fn interp_bits2pulses(
 					if codedBands <= start + 2
 						|| band_bits > depth_threshold * band_width << LM << BITRES >> 4 && j <= signalBandwidth
 					{
-						ec_enc_bit_logp(ec, 1, 1);
+						ec_enc_bit_logp(Buf::encoder(ec), 1, 1);
 						break;
 					} else {
-						ec_enc_bit_logp(ec, 0, 1);
+						ec_enc_bit_logp(Buf::encoder(ec), 0, 1);
 					}
-				} else if ec_dec_bit_logp(ec, 1) != 0 {
+				} else if ec_dec_bit_logp(Buf::decoder(ec), 1) != 0 {
 					break;
 				}
 				psum += (1) << BITRES;
@@ -229,15 +228,20 @@ unsafe fn interp_bits2pulses(
 	}
 	assert!(codedBands > start);
 	if intensity_rsv > 0 {
-		if encode != 0 {
+		if Buf::ENCODE {
 			*intensity = if *intensity < codedBands {
 				*intensity
 			} else {
 				codedBands
 			};
-			ec_enc_uint(ec, (*intensity - start) as u32, (codedBands + 1 - start) as u32);
+			ec_enc_uint(
+				Buf::encoder(ec),
+				(*intensity - start) as u32,
+				(codedBands + 1 - start) as u32,
+			);
 		} else {
-			*intensity = (start as u32).wrapping_add(ec_dec_uint(ec, (codedBands + 1 - start) as u32)) as i32;
+			*intensity =
+				(start as u32).wrapping_add(ec_dec_uint(Buf::decoder(ec), (codedBands + 1 - start) as u32)) as i32;
 		}
 	} else {
 		*intensity = 0;
@@ -247,10 +251,10 @@ unsafe fn interp_bits2pulses(
 		dual_stereo_rsv = 0;
 	}
 	if dual_stereo_rsv > 0 {
-		if encode != 0 {
-			ec_enc_bit_logp(ec, *dual_stereo, 1);
+		if Buf::ENCODE {
+			ec_enc_bit_logp(Buf::encoder(ec), *dual_stereo, 1);
 		} else {
-			*dual_stereo = ec_dec_bit_logp(ec, 1);
+			*dual_stereo = ec_dec_bit_logp(Buf::decoder(ec), 1);
 		}
 	} else {
 		*dual_stereo = 0;
@@ -368,7 +372,7 @@ unsafe fn interp_bits2pulses(
 	}
 	return codedBands;
 }
-pub unsafe fn clt_compute_allocation(
+pub unsafe fn clt_compute_allocation<'a, Buf: ec_buffer<'a>>(
 	m: *const OpusCustomMode,
 	start: i32,
 	end: i32,
@@ -384,8 +388,7 @@ pub unsafe fn clt_compute_allocation(
 	fine_priority: *mut i32,
 	C: i32,
 	LM: i32,
-	ec: &mut ec_ctx,
-	encode: i32,
+	ec: &mut ec_ctx<Buf>,
 	prev: i32,
 	signalBandwidth: i32,
 ) -> i32 {
@@ -551,7 +554,6 @@ pub unsafe fn clt_compute_allocation(
 		C,
 		LM,
 		ec,
-		encode,
 		prev,
 		signalBandwidth,
 	);

@@ -26,6 +26,11 @@ jobs:
     # Write credentials live in the `publish` Environment, which only main can
     # deploy to.
     environment: publish
+    # release-plz trades the job's OIDC token for a short-lived crates.io token
+    # (Trusted Publishing), so no long-lived registry credential exists.
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       # The moq-bot token, unlike GITHUB_TOKEN, opens a release PR that the
@@ -60,4 +65,3 @@ jobs:
         run: nix develop --command just release
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

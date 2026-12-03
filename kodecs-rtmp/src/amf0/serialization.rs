@@ -4,8 +4,6 @@
 use super::Amf0Value;
 use super::errors::Amf0SerializationError;
 use super::markers;
-use byteorder::{BigEndian, WriteBytesExt};
-use std::collections::HashMap;
 
 /// Serializes values into an amf0 encoded vector of bytes
 pub fn serialize(values: &Vec<Amf0Value>) -> Result<Vec<u8>, Amf0SerializationError> {
@@ -18,83 +16,42 @@ pub fn serialize(values: &Vec<Amf0Value>) -> Result<Vec<u8>, Amf0SerializationEr
 }
 
 fn serialize_value(value: &Amf0Value, bytes: &mut Vec<u8>) -> Result<(), Amf0SerializationError> {
-	match *value {
-		Amf0Value::Boolean(ref val) => {
-			serialize_bool(val, bytes);
-			Ok(())
+	match value {
+		Amf0Value::Boolean(value) => bytes.extend([markers::BOOLEAN_MARKER, u8::from(*value)]),
+		Amf0Value::Null => bytes.push(markers::NULL_MARKER),
+		Amf0Value::Undefined => bytes.push(markers::UNDEFINED_MARKER),
+		Amf0Value::Number(value) => {
+			bytes.push(markers::NUMBER_MARKER);
+			bytes.extend_from_slice(&value.to_be_bytes());
 		}
-		Amf0Value::Null => {
-			serialize_null(bytes);
-			Ok(())
+		Amf0Value::Utf8String(value) => {
+			bytes.push(markers::STRING_MARKER);
+			write_string(bytes, value)?;
 		}
-		Amf0Value::Undefined => {
-			serialize_undefined(bytes);
-			Ok(())
+		Amf0Value::Object(properties) => {
+			bytes.push(markers::OBJECT_MARKER);
+			for (name, value) in properties {
+				write_string(bytes, name)?;
+				serialize_value(value, bytes)?;
+			}
+			bytes.extend_from_slice(&markers::UTF_8_EMPTY_MARKER.to_be_bytes());
+			bytes.push(markers::OBJECT_END_MARKER);
 		}
-		Amf0Value::Number(ref val) => serialize_number(val, bytes),
-		Amf0Value::Utf8String(ref val) => serialize_string(val, bytes),
-		Amf0Value::Object(ref val) => serialize_object(val, bytes),
-		Amf0Value::StrictArray(ref val) => serialize_strict_array(val, bytes),
+		Amf0Value::StrictArray(values) => {
+			bytes.push(markers::STRICT_ARRAY_MARKER);
+			bytes.extend_from_slice(&(values.len() as u32).to_be_bytes());
+			for value in values {
+				serialize_value(value, bytes)?;
+			}
+		}
 	}
-}
-
-fn serialize_number(value: &f64, bytes: &mut Vec<u8>) -> Result<(), Amf0SerializationError> {
-	bytes.push(markers::NUMBER_MARKER);
-	bytes.write_f64::<BigEndian>(*value)?;
 	Ok(())
 }
 
-fn serialize_bool(value: &bool, bytes: &mut Vec<u8>) {
-	bytes.push(markers::BOOLEAN_MARKER);
-	bytes.push(*value as u8);
-}
-
-fn serialize_string(value: &String, bytes: &mut Vec<u8>) -> Result<(), Amf0SerializationError> {
-	if value.len() > (u16::MAX as usize) {
-		return Err(Amf0SerializationError::NormalStringTooLong);
-	}
-
-	bytes.push(markers::STRING_MARKER);
-	bytes.write_u16::<BigEndian>(value.len() as u16)?;
-	bytes.extend(value.as_bytes());
-	Ok(())
-}
-
-fn serialize_null(bytes: &mut Vec<u8>) {
-	bytes.push(markers::NULL_MARKER);
-}
-
-fn serialize_undefined(bytes: &mut Vec<u8>) {
-	bytes.push(markers::UNDEFINED_MARKER);
-}
-
-fn serialize_object(
-	properties: &HashMap<String, Amf0Value>,
-	bytes: &mut Vec<u8>,
-) -> Result<(), Amf0SerializationError> {
-	bytes.push(markers::OBJECT_MARKER);
-
-	for (name, value) in properties {
-		let len = u16::try_from(name.len()).map_err(|_| Amf0SerializationError::NormalStringTooLong)?;
-		bytes.write_u16::<BigEndian>(len)?;
-		bytes.extend(name.as_bytes());
-		serialize_value(value, bytes)?;
-	}
-
-	bytes.write_u16::<BigEndian>(markers::UTF_8_EMPTY_MARKER)?;
-	bytes.push(markers::OBJECT_END_MARKER);
-	Ok(())
-}
-
-fn serialize_strict_array(array: &Vec<Amf0Value>, bytes: &mut Vec<u8>) -> Result<(), Amf0SerializationError> {
-	bytes.push(markers::STRICT_ARRAY_MARKER);
-
-	bytes.write_u32::<BigEndian>(array.len() as u32)?;
-
-	for value in array {
-		serialize_value(value, bytes)?;
-	}
-
+fn write_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), Amf0SerializationError> {
+	let len = u16::try_from(value.len()).map_err(|_| Amf0SerializationError::NormalStringTooLong)?;
+	bytes.extend_from_slice(&len.to_be_bytes());
+	bytes.extend_from_slice(value.as_bytes());
 	Ok(())
 }
 

@@ -2,6 +2,7 @@ use super::types;
 use crate::messages::RtmpMessage;
 use crate::messages::{MessageDeserializationError, MessageSerializationError};
 use crate::time::RtmpTimestamp;
+use byteorder::{BigEndian, ReadBytesExt};
 use bytes::Bytes;
 use std::fmt;
 
@@ -33,6 +34,12 @@ pub enum Amf0Message<'a> {
 		arguments: crate::amf0::Values<'a>,
 	},
 	Data(crate::amf0::Values<'a>),
+}
+
+impl Default for MessagePayload {
+	fn default() -> Self {
+		Self::new()
+	}
 }
 
 impl MessagePayload {
@@ -84,35 +91,23 @@ impl MessagePayload {
 	pub fn to_rtmp_message(&self) -> Result<RtmpMessage, MessageDeserializationError> {
 		match self.type_id {
 			1 => types::set_chunk_size::deserialize(self.data.clone()),
-			2 => types::abort::deserialize(self.data.clone()),
-			3 => types::acknowledgement::deserialize(self.data.clone()),
+			2 => Ok(RtmpMessage::Abort {
+				stream_id: self.data.as_ref().read_u32::<BigEndian>()?,
+			}),
+			3 => Ok(RtmpMessage::Acknowledgement {
+				sequence_number: self.data.as_ref().read_u32::<BigEndian>()?,
+			}),
 			4 => types::user_control::deserialize(self.data.clone()),
-			5 => types::window_acknowledgement_size::deserialize(self.data.clone()),
+			5 => Ok(RtmpMessage::WindowAcknowledgement {
+				size: self.data.as_ref().read_u32::<BigEndian>()?,
+			}),
 			6 => types::set_peer_bandwidth::deserialize(self.data.clone()),
-			8 => types::audio_data::deserialize(self.data.clone()),
-			9 => types::video_data::deserialize(self.data.clone()),
-			#[cfg(test)]
-			18 => types::amf0_data::deserialize(self.data.clone()),
-			#[cfg(test)]
-			20 => types::amf0_command::deserialize(self.data.clone()),
-
-			// For some reason Flash players (like wowza's test player) send messages
-			// that are flagged as amf3 encoded, but in reality they are amf0 encoded
-			#[cfg(test)]
-			15 => types::amf0_data::deserialize(self.data.clone()),
-
-			#[cfg(test)]
-			17 => {
-				// Fake amf3 commands usually seem to have a 0 in front of the amf0 data.
-				if !self.data.is_empty() && self.data[0] == 0x00 {
-					let slice = self.data.slice(1..);
-					types::amf0_command::deserialize(slice)
-				} else {
-					types::amf0_command::deserialize(self.data.clone())
-				}
-			}
-
-			#[cfg(not(test))]
+			8 => Ok(RtmpMessage::AudioData {
+				data: self.data.clone(),
+			}),
+			9 => Ok(RtmpMessage::VideoData {
+				data: self.data.clone(),
+			}),
 			15 | 17 | 18 | 20 => Err(MessageDeserializationError::InvalidMessageFormat),
 
 			_ => Ok(RtmpMessage::Unknown {
@@ -134,11 +129,13 @@ impl MessagePayload {
 		let type_id = message.get_message_type_id();
 
 		let bytes = match message {
-			RtmpMessage::Unknown { type_id: _, data } => data,
+			RtmpMessage::Unknown { data, .. } | RtmpMessage::AudioData { data } | RtmpMessage::VideoData { data } => {
+				data
+			}
 
-			RtmpMessage::Abort { stream_id } => types::abort::serialize(stream_id)?,
-
-			RtmpMessage::Acknowledgement { sequence_number } => types::acknowledgement::serialize(sequence_number)?,
+			RtmpMessage::Abort { stream_id: value }
+			| RtmpMessage::Acknowledgement { sequence_number: value }
+			| RtmpMessage::WindowAcknowledgement { size: value } => Bytes::copy_from_slice(&value.to_be_bytes()),
 
 			RtmpMessage::Amf0Command {
 				command_name,
@@ -147,26 +144,15 @@ impl MessagePayload {
 				additional_arguments,
 			} => types::amf0_command::serialize(command_name, transaction_id, command_object, additional_arguments)?,
 
-			RtmpMessage::Amf0Data { values } => types::amf0_data::serialize(values)?,
-
-			RtmpMessage::AudioData { data } => types::audio_data::serialize(data)?,
+			RtmpMessage::Amf0Data { values } => crate::amf0::serialize(&values)?.into(),
 
 			RtmpMessage::SetChunkSize { size } => types::set_chunk_size::serialize(size)?,
 
 			RtmpMessage::SetPeerBandwidth { size, limit_type } => {
-				types::set_peer_bandwidth::serialize(limit_type, size)?
+				types::set_peer_bandwidth::serialize(limit_type, size)
 			}
 
-			RtmpMessage::UserControl {
-				event_type,
-				stream_id,
-				buffer_length,
-				timestamp,
-			} => types::user_control::serialize(event_type, stream_id, buffer_length, timestamp)?,
-
-			RtmpMessage::VideoData { data } => types::video_data::serialize(data)?,
-
-			RtmpMessage::WindowAcknowledgement { size } => types::window_acknowledgement_size::serialize(size)?,
+			RtmpMessage::UserControl(event) => types::user_control::serialize(event),
 		};
 
 		Ok(MessagePayload {
@@ -179,10 +165,34 @@ impl MessagePayload {
 }
 
 #[cfg(test)]
+impl MessagePayload {
+	/// Decode through the session's borrowed view, then own the fields for assertions.
+	pub(crate) fn decode_for_test(&self) -> Result<RtmpMessage, MessageDeserializationError> {
+		use crate::amf0::Value;
+		match self.amf0()? {
+			Some(Amf0Message::Command {
+				name,
+				transaction_id,
+				object,
+				arguments,
+			}) => Ok(RtmpMessage::Amf0Command {
+				command_name: name.to_owned(),
+				transaction_id,
+				command_object: object.into_owned(),
+				additional_arguments: arguments.map(Value::into_owned).collect(),
+			}),
+			Some(Amf0Message::Data(values)) => Ok(RtmpMessage::Amf0Data {
+				values: values.map(Value::into_owned).collect(),
+			}),
+			None => self.to_rtmp_message(),
+		}
+	}
+}
+#[cfg(test)]
 mod tests {
 	use super::{MessagePayload, RtmpMessage};
 	use crate::amf0::Amf0Value;
-	use crate::messages::{PeerBandwidthLimitType, UserControlEventType};
+	use crate::messages::PeerBandwidthLimitType;
 	use crate::time::RtmpTimestamp;
 	use bytes::{BufMut, Bytes, BytesMut};
 
@@ -212,7 +222,46 @@ mod tests {
 			};
 			let (decoded, peak) = measure(|| payload.amf0().unwrap());
 			assert!(decoded.is_some());
+			assert!(matches!(
+				payload.to_rtmp_message(),
+				Err(super::MessageDeserializationError::InvalidMessageFormat)
+			));
 			assert_eq!(peak, 0, "type {type_id} allocated a value tree");
+		}
+	}
+
+	#[test]
+	fn incomplete_command_prefixes_are_rejected() {
+		let fields = [Amf0Value::Utf8String("connect".into()), Amf0Value::Number(5.0)];
+		for count in 0..=fields.len() {
+			let payload = MessagePayload {
+				type_id: 20,
+				data: crate::amf0::serialize(&fields[..count].to_vec()).unwrap().into(),
+				..MessagePayload::new()
+			};
+			assert!(matches!(
+				payload.amf0(),
+				Err(super::MessageDeserializationError::InvalidMessageFormat)
+			));
+		}
+	}
+
+	#[test]
+	fn control_words_are_big_endian_and_require_four_bytes() {
+		let value = 0x12345678;
+		for message in [
+			RtmpMessage::Abort { stream_id: value },
+			RtmpMessage::Acknowledgement { sequence_number: value },
+			RtmpMessage::WindowAcknowledgement { size: value },
+		] {
+			let mut payload = message.clone().into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
+			assert_eq!(&payload.data[..], &[0x12, 0x34, 0x56, 0x78]);
+			assert_eq!(payload.to_rtmp_message().unwrap(), message);
+			payload.data.truncate(3);
+			assert!(matches!(
+				payload.to_rtmp_message(),
+				Err(super::MessageDeserializationError::Io(_))
+			));
 		}
 	}
 
@@ -321,25 +370,6 @@ mod tests {
 	}
 
 	#[test]
-	fn can_get_payload_from_user_control_message() {
-		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
-		let message = RtmpMessage::UserControl {
-			event_type: UserControlEventType::StreamBegin,
-			stream_id: Some(33),
-			timestamp: None,
-			buffer_length: None,
-		};
-
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
-
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 4, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
 	fn can_get_payload_from_video_data_message() {
 		let timestamp = RtmpTimestamp::new(55);
 		let stream_id = 52;
@@ -387,7 +417,7 @@ mod tests {
 	fn can_get_rtmp_message_for_abort_payload() {
 		let message = RtmpMessage::Abort { stream_id: 15 };
 		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -396,7 +426,7 @@ mod tests {
 	fn can_get_rtmp_message_for_acknowledgement_payload() {
 		let message = RtmpMessage::Acknowledgement { sequence_number: 15 };
 		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -411,7 +441,7 @@ mod tests {
 		};
 
 		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -422,7 +452,7 @@ mod tests {
 			values: vec![Amf0Value::Number(23.3)],
 		};
 		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -433,7 +463,7 @@ mod tests {
 			data: Bytes::from(vec![3_u8]),
 		};
 		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -442,7 +472,7 @@ mod tests {
 	fn can_get_rtmp_message_for_set_chunk_size_payload() {
 		let message = RtmpMessage::SetChunkSize { size: 15 };
 		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -454,22 +484,7 @@ mod tests {
 			limit_type: PeerBandwidthLimitType::Hard,
 		};
 		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.to_rtmp_message().unwrap();
-
-		assert_eq!(result, message);
-	}
-
-	#[test]
-	fn can_get_rtmp_message_for_user_control_payload() {
-		let message = RtmpMessage::UserControl {
-			stream_id: Some(15),
-			buffer_length: None,
-			timestamp: None,
-			event_type: UserControlEventType::StreamBegin,
-		};
-
-		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -480,7 +495,7 @@ mod tests {
 			data: Bytes::from(vec![3_u8]),
 		};
 		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -489,7 +504,7 @@ mod tests {
 	fn can_get_rtmp_message_for_window_acknowledgement_payload() {
 		let message = RtmpMessage::WindowAcknowledgement { size: 25 };
 		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -511,7 +526,7 @@ mod tests {
 		new_data.extend_from_slice(&payload.data);
 		payload.data = new_data.freeze();
 
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -524,7 +539,7 @@ mod tests {
 		let mut payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
 		payload.type_id = 15;
 
-		let result = payload.to_rtmp_message().unwrap();
+		let result = payload.decode_for_test().unwrap();
 
 		assert_eq!(result, message);
 	}

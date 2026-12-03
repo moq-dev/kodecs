@@ -4,9 +4,9 @@ pub enum PublishMode {
 	/// Live data is being published without recording it in a file
 	Live,
 
-	/// The stream is intended to be published to a file
+	/// Record the stream in a new file, overwriting any existing recording.
 	Record,
 
-	/// The stream is published and the data is intended to a file
+	/// Append to the existing recording, or create a recording if none exists.
 	Append,
 }

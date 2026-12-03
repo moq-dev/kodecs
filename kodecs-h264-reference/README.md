@@ -15,4 +15,4 @@ Unpublished, and outside the workspace's default members, so `just ci` never run
   replays its checked-in corpus.
 - `benches/decode.rs` times each decoder over the same streams with
   [swole](https://github.com/kixel-ai/swole), recording each picture's latency from its last
-  input byte: `just bench-reference`.
+  input byte: `just bench -- -p kodecs-h264-reference`.

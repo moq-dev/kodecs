@@ -1,28 +1,12 @@
-use crate::chunk_io::{ChunkDeserializationError, ChunkSerializationError};
-
-use crate::messages::{MessageDeserializationError, MessageSerializationError};
-use crate::sessions::ClientState;
+use crate::sessions::{ClientState, CodecError};
 use thiserror::Error;
 
-/// Error state when a client session encounters an error
-/// Represents the type of error that occurred
+/// An error processing an RTMP client session.
 #[derive(Debug, Error)]
 pub enum ClientSessionError {
-	/// Encountered when an error occurs while deserializing the incoming byte data
-	#[error("An error occurred deserializing incoming data: {0}")]
-	ChunkDeserializationError(#[from] ChunkDeserializationError),
-
-	/// Encountered when an error occurs while serializing outbound messages
-	#[error("An error occurred serializing outbound messages: {0}")]
-	ChunkSerializationError(#[from] ChunkSerializationError),
-
-	/// Encountered when an error occurs while turning an RTMP message into an message payload
-	#[error("An error occurred while attempting to turn an RTMP message into a message payload: {0}")]
-	MessageSerializationError(#[from] MessageSerializationError),
-
-	/// Encountered when an error occurs while turning a message payload into an RTMP message
-	#[error("An error occurred while attempting to turn a message payload into an RTMP message: {0}")]
-	MessageDeserializationError(#[from] MessageDeserializationError),
+	/// A chunk or message could not be decoded or encoded.
+	#[error(transparent)]
+	Codec(#[from] CodecError),
 
 	/// Encountered if a connection request is made while we are already connected
 	#[error("A connection request was attempted while this session is already in a connected state")]

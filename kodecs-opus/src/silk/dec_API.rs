@@ -333,7 +333,7 @@ pub unsafe fn silk_Decode(
 			ret += silk_decode_frame(
 				&mut *channel_state.offset(n as isize),
 				psRangeDec,
-				&mut *(*samplesOut1_tmp.as_mut_ptr().offset(n as isize)).offset(2 as isize),
+				samplesOut1_tmp[n as usize].add(2),
 				&mut nSamplesOutDec,
 				lostFlag,
 				condCoding_0,
@@ -341,8 +341,7 @@ pub unsafe fn silk_Decode(
 			);
 		} else {
 			memset(
-				&mut *(*samplesOut1_tmp.as_mut_ptr().offset(n as isize)).offset(2 as isize) as *mut i16
-					as *mut core::ffi::c_void,
+				samplesOut1_tmp[n as usize].add(2).cast(),
 				0,
 				(nSamplesOutDec as u64).wrapping_mul(::core::mem::size_of::<i16>() as u64),
 			);
@@ -368,8 +367,7 @@ pub unsafe fn silk_Decode(
 		);
 		memcpy(
 			((*psDec).sStereo.sMid).as_mut_ptr() as *mut core::ffi::c_void,
-			&mut *(*samplesOut1_tmp.as_mut_ptr().offset(0 as isize)).offset(nSamplesOutDec as isize) as *mut i16
-				as *const core::ffi::c_void,
+			samplesOut1_tmp[0].add(nSamplesOutDec as usize).cast(),
 			2_u64.wrapping_mul(::core::mem::size_of::<i16>() as u64),
 		);
 	}
@@ -382,12 +380,6 @@ pub unsafe fn silk_Decode(
 		1
 	}) as usize;
 	let mut samplesOut2_tmp: Vec<i16> = ::std::vec::from_elem(0, vla_0);
-
-	let resample_out_ptr = if (*decControl).nChannelsAPI == 2 {
-		samplesOut2_tmp.as_mut_slice()
-	} else {
-		std::slice::from_raw_parts_mut(samplesOut, *nSamplesOut as usize)
-	};
 
 	let vla_1 = (if delay_stack_alloc != 0 {
 		(*decControl).nChannelsInternal * ((*channel_state.offset(0 as isize)).frame_length + 2)
@@ -408,6 +400,12 @@ pub unsafe fn silk_Decode(
 			.offset((*channel_state.offset(0 as isize)).frame_length as isize)
 			.offset(2 as isize);
 	}
+	// The temporary input can use samplesOut until the copy above is complete.
+	let resample_out_ptr = if (*decControl).nChannelsAPI == 2 {
+		samplesOut2_tmp.as_mut_slice()
+	} else {
+		std::slice::from_raw_parts_mut(samplesOut, *nSamplesOut as usize)
+	};
 	n = 0;
 	while n
 		< (if (*decControl).nChannelsAPI < (*decControl).nChannelsInternal {
@@ -419,10 +417,7 @@ pub unsafe fn silk_Decode(
 		ret += silk_resampler(
 			&mut (*channel_state.offset(n as isize)).resampler_state,
 			resample_out_ptr,
-			std::slice::from_raw_parts(
-				&mut *samplesOut1_tmp[n as usize].offset(1 as isize) as *mut i16 as *const i16,
-				nSamplesOutDec as usize,
-			),
+			std::slice::from_raw_parts(samplesOut1_tmp[n as usize].add(1), nSamplesOutDec as usize),
 		);
 		if (*decControl).nChannelsAPI == 2 {
 			i = 0;
@@ -442,10 +437,7 @@ pub unsafe fn silk_Decode(
 			ret += silk_resampler(
 				&mut (*channel_state.offset(1 as isize)).resampler_state,
 				resample_out_ptr,
-				std::slice::from_raw_parts(
-					&mut *samplesOut1_tmp[0].offset(1 as isize) as *mut i16 as *const i16,
-					nSamplesOutDec as usize,
-				),
+				std::slice::from_raw_parts(samplesOut1_tmp[0].add(1), nSamplesOutDec as usize),
 			);
 			i = 0;
 			while i < *nSamplesOut {

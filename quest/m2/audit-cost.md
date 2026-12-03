@@ -33,7 +33,7 @@ Rejected:
 - A slimmer release shell without the C toolchain: rustc links through `cc`.
 - Excluding kodecs-nvenc's vendored headers from its package: they hold the package's only copy of NVIDIA's license notice, which covers the bindings generated from them.
 
-No `Required` on m1: m1 also holds kodecs-h264's decoder, which would hold this audit for months (as `quest/m2/audit-invariants.md` notes).
+No `Required` on m1: m1 also holds kodecs-h264's decoder, which would hold this audit for months.
 
 ## Audit
 

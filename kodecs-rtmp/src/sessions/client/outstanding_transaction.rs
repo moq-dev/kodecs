@@ -1,4 +1,4 @@
-use super::PublishRequestType;
+use super::PublishMode;
 
 pub enum TransactionPurpose {
 	PlayRequest {
@@ -7,7 +7,7 @@ pub enum TransactionPurpose {
 
 	PublishRequest {
 		stream_key: String,
-		request_type: PublishRequestType,
+		request_type: PublishMode,
 	},
 }
 

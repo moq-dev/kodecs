@@ -36,12 +36,12 @@ pub unsafe fn silk_stereo_MS_to_LR(
 	);
 	memcpy(
 		((*state).sMid).as_mut_ptr() as *mut core::ffi::c_void,
-		&mut *x1.offset(frame_length as isize) as *mut i16 as *const core::ffi::c_void,
+		x1.offset(frame_length as isize) as *const core::ffi::c_void,
 		2_u64.wrapping_mul(::core::mem::size_of::<i16>() as u64),
 	);
 	memcpy(
 		((*state).sSide).as_mut_ptr() as *mut core::ffi::c_void,
-		&mut *x2.offset(frame_length as isize) as *mut i16 as *const core::ffi::c_void,
+		x2.offset(frame_length as isize) as *const core::ffi::c_void,
 		2_u64.wrapping_mul(::core::mem::size_of::<i16>() as u64),
 	);
 	pred0_Q13 = (*state).pred_prev_Q13[0 as usize] as i32;

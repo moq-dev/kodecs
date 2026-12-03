@@ -1,95 +1,48 @@
 //! Fallible loading for the private NVENC function table.
 
 use core::ffi::c_void;
-use std::sync::OnceLock;
+use std::{mem::transmute, sync::OnceLock};
 
-use super::result::EncodeError;
+use super::result::StatusExt;
 use crate::sys::nvEncodeAPI::{
 	GUID, NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, NVENCSTATUS, NV_ENCODE_API_FUNCTION_LIST,
-	NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_BUFFER_FORMAT, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_INPUT_BUFFER,
+	NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_INPUT_BUFFER,
 	NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_PTR, NV_ENC_LOCK_BITSTREAM, NV_ENC_LOCK_INPUT_BUFFER,
 	NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OUTPUT_PTR, NV_ENC_PIC_PARAMS,
 	NV_ENC_PRESET_CONFIG, NV_ENC_RECONFIGURE_PARAMS, NV_ENC_REGISTERED_PTR, NV_ENC_REGISTER_RESOURCE,
 	NV_ENC_TUNING_INFO,
 };
+use crate::{loader, LoadError};
 
 #[cfg(target_os = "linux")]
 const CANDIDATES: &[&str] = &["libnvidia-encode.so.1", "libnvidia-encode.so"];
 #[cfg(not(target_os = "linux"))]
 const CANDIDATES: &[&str] = &[];
 
-/// An error while loading the NVENC driver API.
-#[derive(Debug, Clone, thiserror::Error)]
-#[non_exhaustive]
-pub enum LoadError {
-	/// None of the platform's NVIDIA encode libraries could be loaded.
-	#[error("NVIDIA encode library unavailable ({reason})")]
-	Library {
-		/// The attempted libraries and loader failure.
-		reason: String,
-	},
-
-	/// A required entry point was absent.
-	#[error("NVENC entry point {name} unavailable ({reason})")]
-	Symbol {
-		/// The required entry point.
-		name: &'static str,
-		/// The loader or driver-table failure.
-		reason: String,
-	},
-
-	/// The installed driver implements an older NVENC API.
-	#[error(
-		"NVIDIA driver supports NVENC {supported_major}.{supported_minor}, but {required_major}.{required_minor} is required"
-	)]
-	UnsupportedVersion {
-		/// Required major version.
-		required_major: u32,
-		/// Required minor version.
-		required_minor: u32,
-		/// Driver-supported major version.
-		supported_major: u32,
-		/// Driver-supported minor version.
-		supported_minor: u32,
-	},
-
-	/// The NVIDIA loader rejected an initialization call.
-	#[error("NVENC loader call failed: {0}")]
-	Api(#[from] EncodeError),
-}
-
-// Function type aliases to shorten later definitions.
-type GetEncodeGUIDCount = unsafe extern "C" fn(*mut c_void, *mut u32) -> NVENCSTATUS;
-type GetEncodeGUIDs = unsafe extern "C" fn(*mut c_void, *mut GUID, u32, *mut u32) -> NVENCSTATUS;
-type GetInputFormatCount = unsafe extern "C" fn(*mut c_void, GUID, *mut u32) -> NVENCSTATUS;
-type GetInputFormats = unsafe extern "C" fn(*mut c_void, GUID, *mut NV_ENC_BUFFER_FORMAT, u32, *mut u32) -> NVENCSTATUS;
-type GetEncodePresetCount = unsafe extern "C" fn(*mut c_void, GUID, *mut u32) -> NVENCSTATUS;
-type GetEncodePresetGUIDs = unsafe extern "C" fn(*mut c_void, GUID, *mut GUID, u32, *mut u32) -> NVENCSTATUS;
-type GetEncodeProfileGUIDCount = GetEncodePresetCount;
-type GetEncodeProfileGUIDs = GetEncodePresetGUIDs;
-type GetEncodePresetConfigEx =
-	unsafe extern "C" fn(*mut c_void, GUID, GUID, NV_ENC_TUNING_INFO, *mut NV_ENC_PRESET_CONFIG) -> NVENCSTATUS;
-type InitializeEncoder = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_INITIALIZE_PARAMS) -> NVENCSTATUS;
-type CreateInputBuffer = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_CREATE_INPUT_BUFFER) -> NVENCSTATUS;
-type DestroyInputBuffer = unsafe extern "C" fn(*mut c_void, NV_ENC_INPUT_PTR) -> NVENCSTATUS;
-type CreateBitstreamBuffer = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_CREATE_BITSTREAM_BUFFER) -> NVENCSTATUS;
-type DestroyBitstreamBuffer = unsafe extern "C" fn(*mut c_void, NV_ENC_OUTPUT_PTR) -> NVENCSTATUS;
-type EncodePicture = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_PIC_PARAMS) -> NVENCSTATUS;
-type LockBitstream = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_LOCK_BITSTREAM) -> NVENCSTATUS;
-type UnlockBitstream = unsafe extern "C" fn(*mut c_void, NV_ENC_OUTPUT_PTR) -> NVENCSTATUS;
-type LockInputBuffer = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_LOCK_INPUT_BUFFER) -> NVENCSTATUS;
-type UnlockInputBuffer = unsafe extern "C" fn(*mut c_void, NV_ENC_INPUT_PTR) -> NVENCSTATUS;
-type MapInputResource = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_MAP_INPUT_RESOURCE) -> NVENCSTATUS;
-type UnmapInputResource = unsafe extern "C" fn(*mut c_void, NV_ENC_INPUT_PTR) -> NVENCSTATUS;
-type DestroyEncoder = unsafe extern "C" fn(encoder: *mut c_void) -> NVENCSTATUS;
-type OpenEncodeSessionEx =
-	unsafe extern "C" fn(*mut NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, *mut *mut c_void) -> NVENCSTATUS;
-type RegisterResource = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_REGISTER_RESOURCE) -> NVENCSTATUS;
-type UnregisterResource = unsafe extern "C" fn(*mut c_void, NV_ENC_REGISTERED_PTR) -> NVENCSTATUS;
-type ReconfigureEncoder = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_RECONFIGURE_PARAMS) -> NVENCSTATUS;
+// Runtime entry points return integers so every status bit pattern is valid.
+type GetEncodePresetConfigEx<R = u32> =
+	unsafe extern "C" fn(*mut c_void, GUID, GUID, NV_ENC_TUNING_INFO, *mut NV_ENC_PRESET_CONFIG) -> R;
+type InitializeEncoder<R = u32> = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_INITIALIZE_PARAMS) -> R;
+type CreateInputBuffer<R = u32> = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_CREATE_INPUT_BUFFER) -> R;
+type DestroyInputBuffer<R = u32> = unsafe extern "C" fn(*mut c_void, NV_ENC_INPUT_PTR) -> R;
+type CreateBitstreamBuffer<R = u32> = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_CREATE_BITSTREAM_BUFFER) -> R;
+type DestroyBitstreamBuffer<R = u32> = unsafe extern "C" fn(*mut c_void, NV_ENC_OUTPUT_PTR) -> R;
+type EncodePicture<R = u32> = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_PIC_PARAMS) -> R;
+type LockBitstream<R = u32> = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_LOCK_BITSTREAM) -> R;
+type UnlockBitstream<R = u32> = unsafe extern "C" fn(*mut c_void, NV_ENC_OUTPUT_PTR) -> R;
+type LockInputBuffer<R = u32> = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_LOCK_INPUT_BUFFER) -> R;
+type UnlockInputBuffer<R = u32> = unsafe extern "C" fn(*mut c_void, NV_ENC_INPUT_PTR) -> R;
+type MapInputResource<R = u32> = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_MAP_INPUT_RESOURCE) -> R;
+type UnmapInputResource<R = u32> = unsafe extern "C" fn(*mut c_void, NV_ENC_INPUT_PTR) -> R;
+type DestroyEncoder<R = u32> = unsafe extern "C" fn(encoder: *mut c_void) -> R;
+type OpenEncodeSessionEx<R = u32> =
+	unsafe extern "C" fn(*mut NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, *mut *mut c_void) -> R;
+type RegisterResource<R = u32> = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_REGISTER_RESOURCE) -> R;
+type UnregisterResource<R = u32> = unsafe extern "C" fn(*mut c_void, NV_ENC_REGISTERED_PTR) -> R;
+type ReconfigureEncoder<R = u32> = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_RECONFIGURE_PARAMS) -> R;
 type GetLastErrorString = unsafe extern "C" fn(encoder: *mut c_void) -> *const ::core::ffi::c_char;
-type GetMaxVersion = unsafe extern "C" fn(*mut u32) -> NVENCSTATUS;
-type CreateInstance = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
+type GetMaxVersion = unsafe extern "C" fn(*mut u32) -> u32;
+type CreateInstance = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> u32;
 
 #[derive(Clone, Copy)]
 struct EntryPoints {
@@ -97,59 +50,14 @@ struct EntryPoints {
 	create_instance: CreateInstance,
 }
 
-trait Loader {
-	fn entry_points(&self) -> Result<EntryPoints, LoadError>;
-}
-
-struct DynamicLoader;
-
-impl Loader for DynamicLoader {
-	fn entry_points(&self) -> Result<EntryPoints, LoadError> {
-		// SAFETY: loading the NVIDIA driver library runs its initializers, which
-		// is sound for driver libraries. The handle is intentionally leaked so
-		// every resolved function pointer remains valid for the process lifetime.
-		unsafe {
-			let mut failures = Vec::new();
-			let library = CANDIDATES
-				.iter()
-				.find_map(|name| match libloading::Library::new(*name) {
-					Ok(library) => Some(library),
-					Err(error) => {
-						failures.push(format!("{name}: {error}"));
-						None
-					}
-				});
-			let library = library.ok_or_else(|| LoadError::Library {
-				reason: if failures.is_empty() {
-					"no library exists for this platform".to_owned()
-				} else {
-					failures.join(", ")
-				},
-			})?;
-			let library: &'static libloading::Library = Box::leak(Box::new(library));
-
-			unsafe fn symbol<T: Copy>(
-				library: &'static libloading::Library,
-				name: &'static str,
-				bytes: &'static [u8],
-			) -> Result<T, LoadError> {
-				let symbol: libloading::Symbol<T> =
-					unsafe { library.get(bytes) }.map_err(|error| LoadError::Symbol {
-						name,
-						reason: error.to_string(),
-					})?;
-				Ok(*symbol)
-			}
-
-			Ok(EntryPoints {
-				get_max_version: symbol(
-					library,
-					"NvEncodeAPIGetMaxSupportedVersion",
-					b"NvEncodeAPIGetMaxSupportedVersion\0",
-				)?,
-				create_instance: symbol(library, "NvEncodeAPICreateInstance", b"NvEncodeAPICreateInstance\0")?,
-			})
-		}
+fn entry_points() -> Result<EntryPoints, LoadError> {
+	// SAFETY: these NVIDIA driver symbols match the SDK bootstrap signatures.
+	unsafe {
+		let library = loader::open(CANDIDATES)?;
+		Ok(EntryPoints {
+			get_max_version: loader::symbol(library, "NvEncodeAPIGetMaxSupportedVersion")?,
+			create_instance: loader::symbol(library, "NvEncodeAPICreateInstance")?,
+		})
 	}
 }
 
@@ -164,22 +72,6 @@ pub(crate) struct EncodeAPI {
 	pub reconfigure_encoder: ReconfigureEncoder,
 	#[doc(alias = "NvEncDestroyEncoder")]
 	pub destroy_encoder: DestroyEncoder,
-	#[doc(alias = "NvEncGetEncodeGuidCount")]
-	pub get_encode_guid_count: GetEncodeGUIDCount,
-	#[doc(alias = "NvEncGetEncodeGUIDs")]
-	pub get_encode_guids: GetEncodeGUIDs,
-	#[doc(alias = "NvEncGetEncodeProfileGuidCount")]
-	pub get_encode_profile_guid_count: GetEncodeProfileGUIDCount,
-	#[doc(alias = "NvEncGetEncodeProfileGUIDs")]
-	pub get_encode_profile_guids: GetEncodeProfileGUIDs,
-	#[doc(alias = "NvEncGetInputFormatCount")]
-	pub get_input_format_count: GetInputFormatCount,
-	#[doc(alias = "NvEncGetInputFormats")]
-	pub get_input_formats: GetInputFormats,
-	#[doc(alias = "NvEncGetEncodePresetCount")]
-	pub get_encode_preset_count: GetEncodePresetCount,
-	#[doc(alias = "NvEncGetEncodePresetGUIDs")]
-	pub get_encode_preset_guids: GetEncodePresetGUIDs,
 	#[doc(alias = "NvEncGetEncodePresetConfigEx")]
 	pub get_encode_preset_config_ex: GetEncodePresetConfigEx,
 	#[doc(alias = "NvEncCreateInputBuffer")]
@@ -214,14 +106,14 @@ pub(crate) struct EncodeAPI {
 
 pub(crate) fn get() -> Result<&'static EncodeAPI, LoadError> {
 	static API: OnceLock<Result<EncodeAPI, LoadError>> = OnceLock::new();
-	API.get_or_init(|| EncodeAPI::load_with(&DynamicLoader))
+	API.get_or_init(|| EncodeAPI::load_with(entry_points()))
 		.as_ref()
 		.map_err(Clone::clone)
 }
 
 impl EncodeAPI {
-	fn load_with(loader: &dyn Loader) -> Result<Self, LoadError> {
-		let entry_points = loader.entry_points()?;
+	fn load_with(entry_points: Result<EntryPoints, LoadError>) -> Result<Self, LoadError> {
+		let entry_points = entry_points?;
 		let mut version = 0;
 		unsafe { (entry_points.get_max_version)(&mut version) }.result_without_string()?;
 		let supported = (version >> 4, version & 0b1111);
@@ -254,33 +146,34 @@ impl EncodeAPI {
 			};
 		}
 
+		macro_rules! required_status {
+			($field:ident, $ty:ident) => {{
+				// SAFETY: the signatures differ only in their return type.
+				// The C status enum uses the same ABI as u32.
+				unsafe { transmute::<$ty<NVENCSTATUS>, $ty>(required!($field)) }
+			}};
+		}
+
 		Ok(Self {
-			open_encode_session_ex: required!(nvEncOpenEncodeSessionEx),
-			initialize_encoder: required!(nvEncInitializeEncoder),
-			reconfigure_encoder: required!(nvEncReconfigureEncoder),
-			destroy_encoder: required!(nvEncDestroyEncoder),
-			get_encode_guid_count: required!(nvEncGetEncodeGUIDCount),
-			get_encode_guids: required!(nvEncGetEncodeGUIDs),
-			get_encode_profile_guid_count: required!(nvEncGetEncodeProfileGUIDCount),
-			get_encode_profile_guids: required!(nvEncGetEncodeProfileGUIDs),
-			get_input_format_count: required!(nvEncGetInputFormatCount),
-			get_input_formats: required!(nvEncGetInputFormats),
-			get_encode_preset_count: required!(nvEncGetEncodePresetCount),
-			get_encode_preset_guids: required!(nvEncGetEncodePresetGUIDs),
-			get_encode_preset_config_ex: required!(nvEncGetEncodePresetConfigEx),
-			create_input_buffer: required!(nvEncCreateInputBuffer),
-			destroy_input_buffer: required!(nvEncDestroyInputBuffer),
-			lock_input_buffer: required!(nvEncLockInputBuffer),
-			unlock_input_buffer: required!(nvEncUnlockInputBuffer),
-			create_bitstream_buffer: required!(nvEncCreateBitstreamBuffer),
-			destroy_bitstream_buffer: required!(nvEncDestroyBitstreamBuffer),
-			lock_bitstream: required!(nvEncLockBitstream),
-			unlock_bitstream: required!(nvEncUnlockBitstream),
-			map_input_resource: required!(nvEncMapInputResource),
-			unmap_input_resource: required!(nvEncUnmapInputResource),
-			register_resource: required!(nvEncRegisterResource),
-			unregister_resource: required!(nvEncUnregisterResource),
-			encode_picture: required!(nvEncEncodePicture),
+			open_encode_session_ex: required_status!(nvEncOpenEncodeSessionEx, OpenEncodeSessionEx),
+			initialize_encoder: required_status!(nvEncInitializeEncoder, InitializeEncoder),
+			reconfigure_encoder: required_status!(nvEncReconfigureEncoder, ReconfigureEncoder),
+			destroy_encoder: required_status!(nvEncDestroyEncoder, DestroyEncoder),
+
+			get_encode_preset_config_ex: required_status!(nvEncGetEncodePresetConfigEx, GetEncodePresetConfigEx),
+			create_input_buffer: required_status!(nvEncCreateInputBuffer, CreateInputBuffer),
+			destroy_input_buffer: required_status!(nvEncDestroyInputBuffer, DestroyInputBuffer),
+			lock_input_buffer: required_status!(nvEncLockInputBuffer, LockInputBuffer),
+			unlock_input_buffer: required_status!(nvEncUnlockInputBuffer, UnlockInputBuffer),
+			create_bitstream_buffer: required_status!(nvEncCreateBitstreamBuffer, CreateBitstreamBuffer),
+			destroy_bitstream_buffer: required_status!(nvEncDestroyBitstreamBuffer, DestroyBitstreamBuffer),
+			lock_bitstream: required_status!(nvEncLockBitstream, LockBitstream),
+			unlock_bitstream: required_status!(nvEncUnlockBitstream, UnlockBitstream),
+			map_input_resource: required_status!(nvEncMapInputResource, MapInputResource),
+			unmap_input_resource: required_status!(nvEncUnmapInputResource, UnmapInputResource),
+			register_resource: required_status!(nvEncRegisterResource, RegisterResource),
+			unregister_resource: required_status!(nvEncUnregisterResource, UnregisterResource),
+			encode_picture: required_status!(nvEncEncodePicture, EncodePicture),
 			get_last_error_string: required!(nvEncGetLastErrorString),
 		})
 	}
@@ -292,23 +185,14 @@ mod tests {
 
 	use super::*;
 
-	#[derive(Clone)]
-	struct TestLoader(Result<EntryPoints, LoadError>);
-
-	impl Loader for TestLoader {
-		fn entry_points(&self) -> Result<EntryPoints, LoadError> {
-			self.0.clone()
-		}
-	}
-
 	unsafe extern "C" fn unused_function() {}
 
-	unsafe extern "C" fn create_complete(functions: *mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS {
+	unsafe extern "C" fn create_complete(functions: *mut NV_ENCODE_API_FUNCTION_LIST) -> u32 {
 		unsafe { *functions = complete_function_list() };
-		NVENCSTATUS::NV_ENC_SUCCESS
+		NVENCSTATUS::NV_ENC_SUCCESS as u32
 	}
 
-	unsafe extern "C" fn create_unexpected(_functions: *mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS {
+	unsafe extern "C" fn create_unexpected(_functions: *mut NV_ENCODE_API_FUNCTION_LIST) -> u32 {
 		panic!("create_instance must not be called after an unsupported version");
 	}
 
@@ -335,14 +219,6 @@ mod tests {
 			nvEncInitializeEncoder,
 			nvEncReconfigureEncoder,
 			nvEncDestroyEncoder,
-			nvEncGetEncodeGUIDCount,
-			nvEncGetEncodeGUIDs,
-			nvEncGetEncodeProfileGUIDCount,
-			nvEncGetEncodeProfileGUIDs,
-			nvEncGetInputFormatCount,
-			nvEncGetInputFormats,
-			nvEncGetEncodePresetCount,
-			nvEncGetEncodePresetGUIDs,
 			nvEncGetEncodePresetConfigEx,
 			nvEncCreateInputBuffer,
 			nvEncDestroyInputBuffer,
@@ -362,35 +238,35 @@ mod tests {
 		functions
 	}
 
-	unsafe extern "C" fn current_version(version: *mut u32) -> NVENCSTATUS {
+	unsafe extern "C" fn current_version(version: *mut u32) -> u32 {
 		unsafe { *version = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION };
-		NVENCSTATUS::NV_ENC_SUCCESS
+		NVENCSTATUS::NV_ENC_SUCCESS as u32
 	}
 
-	unsafe extern "C" fn old_version(version: *mut u32) -> NVENCSTATUS {
+	unsafe extern "C" fn old_version(version: *mut u32) -> u32 {
 		unsafe { *version = (NVENCAPI_MAJOR_VERSION - 1) << 4 };
-		NVENCSTATUS::NV_ENC_SUCCESS
+		NVENCSTATUS::NV_ENC_SUCCESS as u32
 	}
 
-	unsafe extern "C" fn create_incomplete(_functions: *mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS {
-		NVENCSTATUS::NV_ENC_SUCCESS
+	unsafe extern "C" fn create_incomplete(_functions: *mut NV_ENCODE_API_FUNCTION_LIST) -> u32 {
+		NVENCSTATUS::NV_ENC_SUCCESS as u32
 	}
 
 	#[test]
 	fn missing_library_is_an_error() {
-		let error = EncodeAPI::load_with(&TestLoader(Err(LoadError::Library {
+		let error = EncodeAPI::load_with(Err(LoadError::Library {
 			reason: "not installed".to_owned(),
-		})))
+		}))
 		.unwrap_err();
 		assert!(matches!(error, LoadError::Library { reason } if reason == "not installed"));
 	}
 
 	#[test]
 	fn missing_bootstrap_symbol_is_an_error() {
-		let error = EncodeAPI::load_with(&TestLoader(Err(LoadError::Symbol {
+		let error = EncodeAPI::load_with(Err(LoadError::Symbol {
 			name: "NvEncodeAPICreateInstance",
 			reason: "not exported".to_owned(),
-		})))
+		}))
 		.unwrap_err();
 		assert!(matches!(
 			error,
@@ -400,20 +276,20 @@ mod tests {
 
 	#[test]
 	fn old_driver_is_rejected_before_table_creation() {
-		let error = EncodeAPI::load_with(&TestLoader(Ok(EntryPoints {
+		let error = EncodeAPI::load_with(Ok(EntryPoints {
 			get_max_version: old_version,
 			create_instance: create_unexpected,
-		})))
+		}))
 		.unwrap_err();
 		assert!(matches!(error, LoadError::UnsupportedVersion { .. }));
 	}
 
 	#[test]
 	fn incomplete_driver_table_is_an_error() {
-		let error = EncodeAPI::load_with(&TestLoader(Ok(EntryPoints {
+		let error = EncodeAPI::load_with(Ok(EntryPoints {
 			get_max_version: current_version,
 			create_instance: create_incomplete,
-		})))
+		}))
 		.unwrap_err();
 		assert!(matches!(
 			error,
@@ -426,10 +302,29 @@ mod tests {
 
 	#[test]
 	fn complete_driver_table_loads() {
-		EncodeAPI::load_with(&TestLoader(Ok(EntryPoints {
+		EncodeAPI::load_with(Ok(EntryPoints {
 			get_max_version: current_version,
 			create_instance: create_complete,
-		})))
+		}))
 		.unwrap();
+	}
+
+	#[test]
+	fn unknown_driver_status_is_an_error() {
+		const UNKNOWN: u32 = 27;
+		unsafe extern "C" fn destroy(_: *mut c_void) -> u32 {
+			UNKNOWN
+		}
+
+		let mut functions = complete_function_list();
+		// SAFETY: the generated field stores the pointer but only the loader's
+		// integer-returning signature is used to call it.
+		functions.nvEncDestroyEncoder =
+			Some(unsafe { transmute::<DestroyEncoder, DestroyEncoder<NVENCSTATUS>>(destroy) });
+		let api = EncodeAPI::from_function_list(functions).unwrap();
+		// SAFETY: this table entry is the stub above, which ignores its argument.
+		let status: u32 = unsafe { (api.destroy_encoder)(std::ptr::null_mut()) };
+		let error = status.result_without_string().unwrap_err();
+		assert_eq!(error.string(), Some("unknown NVENC status 27"));
 	}
 }

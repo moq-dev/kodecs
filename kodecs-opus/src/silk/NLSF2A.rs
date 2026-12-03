@@ -78,8 +78,8 @@ pub unsafe fn silk_NLSF2A(a_Q12: *mut i16, NLSF: *const i16, d: i32, _arch: i32)
 		k += 1;
 	}
 	dd = d >> 1;
-	silk_NLSF2A_find_poly(P.as_mut_ptr(), &mut *cos_LSF_QA.as_mut_ptr().offset(0 as isize), dd);
-	silk_NLSF2A_find_poly(Q.as_mut_ptr(), &mut *cos_LSF_QA.as_mut_ptr().offset(1 as isize), dd);
+	silk_NLSF2A_find_poly(P.as_mut_ptr(), cos_LSF_QA.as_ptr(), dd);
+	silk_NLSF2A_find_poly(Q.as_mut_ptr(), cos_LSF_QA.as_ptr().add(1), dd);
 	k = 0;
 	while k < dd {
 		Ptmp = P[(k + 1) as usize] + P[k as usize];

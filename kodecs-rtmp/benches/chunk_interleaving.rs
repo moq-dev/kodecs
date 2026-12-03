@@ -119,6 +119,8 @@ mod rtmp_amf0 {
 }
 
 mod rtmp_connect_fourccs {
+	use std::time::Duration;
+
 	use swole::bench;
 
 	use kodecs_rtmp::amf0::Amf0Value;
@@ -176,7 +178,7 @@ mod rtmp_connect_fourccs {
 	/// Handles the command in a fresh session, which drops inside the measurement; the packet
 	/// is returned so its free does not count.
 	fn handle((mut session, packet): (ServerSession, Vec<u8>)) -> (Vec<ServerSessionResult>, Vec<u8>) {
-		(session.handle_input(&packet).unwrap(), packet)
+		(session.handle_input(&packet, Duration::ZERO).unwrap(), packet)
 	}
 
 	#[bench(args = COUNTS, setup = array_input, items = |count| count)]

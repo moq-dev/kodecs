@@ -2,15 +2,14 @@
 //! decodes of moq-audio's streams under each loss pattern, RFC 8251's vectors under
 //! `opus_compare`, and encodes of the same input.
 //!
-//! Run with `cargo run --release -p kodecs-opus-harness --example report` inside the dev shell.
+//! Run with `cargo run --release -p kodecs-opus-harness --example report` after `just fetch`.
 
 use kodecs_opus_harness::stream::SPECS;
 use kodecs_opus_harness::{Diff, Implementation, Pattern, Version, decode, vectors};
 
-/// Each candidate against the release it ports, plus libopus 1.6.1 against 1.3.1 for scale.
-const PAIRS: [(Implementation, Version); 3] = [
-	(Implementation::KodecsOpus, Implementation::KodecsOpus.reference()),
-	(Implementation::OpusPure, Implementation::OpusPure.reference()),
+/// Kodecs Opus against its reference, and a comparison of the two C releases.
+const PAIRS: [(Implementation, Version); 2] = [
+	(Implementation::KodecsOpus, Version::V1_3_1),
 	(Implementation::Libopus(Version::V1_6_1), Version::V1_3_1),
 ];
 
@@ -51,6 +50,7 @@ fn main() {
 	// Created here and private, so it fails rather than write through anything already at the
 	// path, and no other user reads or swaps the decodes in it.
 	let scratch = std::env::temp_dir().join(format!("kodecs-opus-report-{}", std::process::id()));
+	#[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets the directory's mode"))]
 	let mut builder = std::fs::DirBuilder::new();
 	#[cfg(unix)]
 	std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

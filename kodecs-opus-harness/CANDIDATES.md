@@ -1,5 +1,10 @@
 # Safe Opus candidates
 
+**Historical report.** On 2026-12-01 the maintainer chose path (c), a safe Rust port of
+libopus 1.6.1 staged in `kodecs-opus`. The [Opus safety epic](../quest/m1/opus-safe/README.md)
+records the decision and rollout. The results and commands below describe the
+[original comparison](https://github.com/moq-dev/kodecs/pull/19).
+
 [The opus-safe epic](../quest/m1/opus-safe/README.md) makes `kodecs-opus` safe by one of four
 paths. This compares them on what the maintainer picks from: correctness, CPU, binary size, and
 the work to finish and maintain each. Measured 2026-12-01 on x86-64 Linux with this crate's
@@ -136,7 +141,8 @@ slices extrapolate to a few hours of conversion for the whole decoder, but they 
 rest: the decoder state is one allocation with SILK and CELT states at byte offsets and CELT's
 buffers trailing its struct; concealment, comfort noise, the resampler, and stereo and mode
 transitions run only on paths the loss patterns reach; and the transpiled code aliases
-pointers across modules (`ub-fixes.md` lists three). By path:
+pointers across modules ([moq-dev/kodecs#20](https://github.com/moq-dev/kodecs/pull/20) fixes
+the decoder's). By path:
 
 - **(a)** splits into 3 or 4 L quests that each land with the harness green: CELT's DSP leaves,
   the CELT decoder and its concealment, the SILK decoder with concealment and comfort noise, and
@@ -169,6 +175,7 @@ pointers across modules (`ub-fixes.md` lists three). By path:
 
 ## Reproducing
 
+Use the [original candidate checkout](https://github.com/moq-dev/kodecs/commit/d08c238243ce34ef931011f5c5f64b2d555bc913).
 Inside `nix develop`, which builds C libopus 1.3.1 and 1.6.1 without SIMD and fetches RFC
 8251's vectors:
 

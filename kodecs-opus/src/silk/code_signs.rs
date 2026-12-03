@@ -50,7 +50,7 @@ pub unsafe fn silk_decode_signs(
 	icdf[1 as usize] = 0;
 	q_ptr = pulses;
 	i = 7 * (quantOffsetType + ((signalType as u32) << 1) as i32) as i16 as i32;
-	icdf_ptr = &*silk_sign_iCDF.as_ptr().offset(i as isize) as *const u8;
+	icdf_ptr = silk_sign_iCDF.as_ptr().offset(i as isize);
 	length = length + 16 / 2 >> 4;
 	i = 0;
 	while i < length {

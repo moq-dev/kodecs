@@ -1,27 +1,37 @@
 [workspace]
 # Each crate lives in a directory of its own name.
 members = [
+    "kodecs-alsa",
     "kodecs-h264",
     "kodecs-h264-harness",
     "kodecs-h264-reference",
     "kodecs-h264-spike",
+    "kodecs-h265",
     "kodecs-nvenc",
     "kodecs-opus",
     "kodecs-opus-harness",
+    "kodecs-pipewire",
     "kodecs-rtmp",
+    "kodecs-srt",
     "kodecs-v4l",
+    "kodecs-vaapi",
 ]
 # What `just ci` builds: every member but kodecs-h264-reference, which loads OpenH264 and binds
 # libavcodec, so the merge queue never does; `just reference` covers it.
 default-members = [
+    "kodecs-alsa",
     "kodecs-h264",
     "kodecs-h264-harness",
     "kodecs-h264-spike",
+    "kodecs-h265",
     "kodecs-nvenc",
     "kodecs-opus",
     "kodecs-opus-harness",
+    "kodecs-pipewire",
     "kodecs-rtmp",
+    "kodecs-srt",
     "kodecs-v4l",
+    "kodecs-vaapi",
 ]
 resolver = "3"
 
@@ -38,7 +48,7 @@ allow_attributes_without_reason = "warn"
 
 [workspace.lints.rust]
 # cargo-fuzz builds with `--cfg fuzzing`.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(verus_keep_ghost)"] }
 
 # kodecs-h264-harness inflates over a gigabyte of conformance streams in every `just test`, and
 # kodecs-h264-reference checks every picture OpenH264 and FFmpeg decode from them.

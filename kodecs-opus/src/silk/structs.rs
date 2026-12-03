@@ -16,6 +16,16 @@ pub struct silk_NLSF_CB_struct {
 	pub ec_Rates_Q5: &'static [u8],
 	pub deltaMin_Q15: &'static [i16],
 }
+impl silk_NLSF_CB_struct {
+	/// Select the NLSF codebook for a configured SILK rate.
+	pub fn for_rate(fs_kHz: i32) -> &'static Self {
+		match fs_kHz {
+			8 | 12 => &crate::silk::tables_NLSF_CB_NB_MB::silk_NLSF_CB_NB_MB,
+			16 => &crate::silk::tables_NLSF_CB_WB::silk_NLSF_CB_WB,
+			_ => unreachable!("unsupported SILK rate {fs_kHz} kHz"),
+		}
+	}
+}
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct SideInfoIndices {
@@ -76,8 +86,6 @@ pub struct silk_decoder_state {
 	pub LPC_order: i32,
 	pub prevNLSF_Q15: [i16; 16],
 	pub first_frame_after_reset: i32,
-	pub pitch_lag_low_bits_iCDF: &'static [u8],
-	pub pitch_contour_iCDF: &'static [u8],
 	pub nFramesDecoded: i32,
 	pub nFramesPerPacket: i32,
 	pub ec_prevSignalType: i32,
@@ -86,7 +94,6 @@ pub struct silk_decoder_state {
 	pub LBRR_flag: i32,
 	pub LBRR_flags: [i32; 3],
 	pub resampler_state: ResamplerState,
-	pub psNLSF_CB: &'static silk_NLSF_CB_struct,
 	pub indices: SideInfoIndices,
 	pub sCNG: silk_CNG_struct,
 	pub lossCnt: i32,
@@ -191,9 +198,6 @@ pub struct silk_encoder_state {
 	pub warping_Q16: i32,
 	pub useCBR: i32,
 	pub prefillFlag: i32,
-	pub pitch_lag_low_bits_iCDF: &'static [u8],
-	pub pitch_contour_iCDF: &'static [u8],
-	pub psNLSF_CB: &'static silk_NLSF_CB_struct,
 	pub input_quality_bands_Q15: [i32; 4],
 	pub input_tilt_Q15: i32,
 	pub SNR_dB_Q7: i32,

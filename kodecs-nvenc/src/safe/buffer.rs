@@ -1,19 +1,17 @@
 //! Defines traits and types for dealing with input and output buffers.
 
-use std::{ffi::c_void, mem::ManuallyDrop, ptr, sync::Arc};
-
-use cudarc::driver::{DevicePtr, MappedBuffer};
+use std::{ffi::c_void, mem::ManuallyDrop, ptr, rc::Rc};
 
 use super::{
 	encoder::Encoder,
-	result::{EncodeError, ErrorKind},
+	result::{EncodeError, ErrorKind, StatusExt},
 	session::Session,
 };
 use crate::sys::nvEncodeAPI::{
 	NV_ENC_BUFFER_FORMAT, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
 	NV_ENC_CREATE_INPUT_BUFFER, NV_ENC_CREATE_INPUT_BUFFER_VER, NV_ENC_INPUT_RESOURCE_TYPE, NV_ENC_LOCK_BITSTREAM,
 	NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_LOCK_INPUT_BUFFER, NV_ENC_LOCK_INPUT_BUFFER_VER, NV_ENC_MAP_INPUT_RESOURCE,
-	NV_ENC_MAP_INPUT_RESOURCE_VER, NV_ENC_PIC_TYPE, NV_ENC_REGISTER_RESOURCE,
+	NV_ENC_MAP_INPUT_RESOURCE_VER, NV_ENC_PIC_TYPE, NV_ENC_REGISTER_RESOURCE, NV_ENC_REGISTER_RESOURCE_VER,
 };
 
 pub(crate) mod sealed {
@@ -29,13 +27,13 @@ pub(crate) mod sealed {
 /// This trait is sealed so safe callers cannot forge driver handles.
 ///
 /// ```compile_fail
-/// use std::sync::Arc;
+/// use std::rc::Rc;
 /// use kodecs_nvenc::{Encoder, EncoderInput};
 /// struct Forged;
 /// impl EncoderInput for Forged {
 ///     fn pitch(&self) -> u32 { 0 }
 ///     fn handle(&mut self) -> *mut std::ffi::c_void { std::ptr::null_mut() }
-///     fn encoder(&self) -> &Arc<Encoder> { unimplemented!() }
+///     fn encoder(&self) -> &Rc<Encoder> { unimplemented!() }
 /// }
 /// ```
 pub trait EncoderInput: sealed::Input {
@@ -46,7 +44,7 @@ pub trait EncoderInput: sealed::Input {
 	fn handle(&mut self) -> *mut c_void;
 
 	/// Get the encoder that owns this input.
-	fn encoder(&self) -> &Arc<Encoder>;
+	fn encoder(&self) -> &Rc<Encoder>;
 }
 
 /// The driver calls behind an external resource, injectable so rollback can be
@@ -58,7 +56,7 @@ trait ResourceApi {
 	fn unregister_resource(&self, registered: *mut c_void) -> Result<(), EncodeError>;
 }
 
-impl ResourceApi for Arc<Encoder> {
+impl ResourceApi for Rc<Encoder> {
 	fn register_resource(&self, params: &mut NV_ENC_REGISTER_RESOURCE) -> Result<*mut c_void, EncodeError> {
 		unsafe { (self.api.register_resource)(self.ptr, params) }.result(self)?;
 		Ok(params.registeredResource)
@@ -138,55 +136,11 @@ impl Session {
 		})
 	}
 
-	/// Create a [`RegisteredResource`] from a [`MappedBuffer`].
-	///
-	/// See [`Session::register_generic_resource`].
-	///
-	/// `pitch` should be set to the value obtained from `cuMemAllocPitch()`,
-	/// or to the width in **bytes** (if this resource was created by using
-	/// `cuMemAlloc()`). This value must be a multiple of 4.
-	///
-	/// # Errors
-	///
-	/// Could error if registration fails, if the resource is invalid, or if
-	/// we run out of memory.
-	///
-	/// # Safety
-	///
-	/// NVENC reads `pitch` bytes per row for the session's height (times the
-	/// format's plane factor) from the buffer, and the buffer's length is not
-	/// checked against that: it must be at least that large, and `pitch` must
-	/// describe its rows. The buffer must also not be shared with CUDA work that
-	/// writes it while a [`MappedResource`] of it is alive.
-	pub unsafe fn register_cuda_resource(
-		&self,
-		pitch: u32,
-		mapped_buffer: MappedBuffer,
-	) -> Result<RegisteredResource<MappedBuffer>, EncodeError> {
-		let stream = self.encoder.ctx.default_stream();
-		// The read-recording guard drops here, before NVENC reads: a `MappedBuffer`
-		// is never written, and its owner is released only after the unregister.
-		let (device_ptr, _) = mapped_buffer.device_ptr(&stream);
-		// SAFETY: `mapped_buffer` owns the allocation addressed by `device_ptr`
-		// and is retained by the returned registration; the caller vouches for
-		// `pitch` against its size.
-		unsafe {
-			self.register_generic_resource(
-				mapped_buffer,
-				NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
-				device_ptr as *mut c_void,
-				pitch,
-			)
-		}
-	}
-
 	/// Create a [`RegisteredResource`].
 	///
 	/// This function is generic in the marker. This is so that you can
 	/// optionally put a value on the [`RegisteredResource`] to make sure that
-	/// value does not get dropped while the resource is registered. You should
-	/// prefer using specific functions for the resource you are registering,
-	/// such as [`Session::register_cuda_resource`], when they are available.
+	/// value does not get dropped while the resource is registered.
 	///
 	/// See [NVIDIA docs](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#input-buffers-allocated-externally).
 	///
@@ -199,7 +153,10 @@ impl Session {
 	///
 	/// `resource_to_register` must identify a live allocation of the requested
 	/// type and dimensions. `marker` must own everything needed to keep that
-	/// allocation valid until the returned resource is dropped.
+	/// allocation valid until the returned resource is dropped. For a CUDA device
+	/// pointer, supply the stride in bytes (a multiple of four), with storage
+	/// for every plane. Synchronize writes before mapping and do not write
+	/// to the allocation until it is unmapped.
 	pub unsafe fn register_generic_resource<T>(
 		&self,
 		marker: T,
@@ -207,14 +164,16 @@ impl Session {
 		resource_to_register: *mut c_void,
 		pitch: u32,
 	) -> Result<RegisteredResource<T>, EncodeError> {
-		let mut params = NV_ENC_REGISTER_RESOURCE::new(
-			resource_type,
-			self.width,
-			self.height,
-			resource_to_register,
-			self.buffer_format,
-		)
-		.pitch(pitch);
+		let mut params = NV_ENC_REGISTER_RESOURCE {
+			version: NV_ENC_REGISTER_RESOURCE_VER,
+			resourceType: resource_type,
+			width: self.width,
+			height: self.height,
+			pitch,
+			resourceToRegister: resource_to_register,
+			bufferFormat: self.buffer_format,
+			..Default::default()
+		};
 		let registration = Registration::new(self.encoder.clone(), marker, &mut params)?;
 		Ok(RegisteredResource { registration, pitch })
 	}
@@ -234,7 +193,7 @@ impl Session {
 pub struct Buffer {
 	pub(crate) ptr: *mut c_void,
 	pitch: u32,
-	encoder: Arc<Encoder>,
+	encoder: Rc<Encoder>,
 }
 
 impl Buffer {
@@ -244,8 +203,7 @@ impl Buffer {
 	/// data to the input buffer. On drop, [`BufferLock`] will unlock the
 	/// buffer. Use [`BufferLock::pitch`] when copying rows into it.
 	///
-	/// This function will block until a lock is acquired. For the non-blocking
-	/// version see [`Buffer::try_lock`].
+	/// This function will block until a lock is acquired.
 	///
 	/// See [NVIDIA docs](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#input-buffers-allocated-through-nvidia-video-encoder-interface).
 	///
@@ -255,40 +213,11 @@ impl Buffer {
 	///
 	/// See [`Session::encode_picture`] for a complete encoding example.
 	pub fn lock(&mut self) -> Result<BufferLock<'_>, EncodeError> {
-		self.lock_inner(true)
-	}
-
-	/// Non-blocking version of [`Buffer::lock`]. See it for more info.
-	///
-	/// This function will return an error with
-	/// [`ErrorKind::EncoderBusy`](super::ErrorKind::EncoderBusy) or
-	/// [`ErrorKind::LockBusy`](super::ErrorKind::LockBusy) if the lock is being
-	/// used. The NVIDIA documentation from the header file is unclear about
-	/// this.
-	///
-	/// # Errors
-	///
-	/// Could error if we run out of memory.
-	///
-	/// If this returns an error with
-	/// [`ErrorKind::EncoderBusy`](super::ErrorKind::EncoderBusy) or
-	/// [`ErrorKind::LockBusy`](super::ErrorKind::LockBusy) then that means the
-	/// lock is still busy and the client should retry in a few
-	/// milliseconds.
-	pub fn try_lock(&mut self) -> Result<BufferLock<'_>, EncodeError> {
-		self.lock_inner(false)
-	}
-
-	#[inline]
-	fn lock_inner(&mut self, wait: bool) -> Result<BufferLock<'_>, EncodeError> {
 		let mut lock_input_buffer_params = NV_ENC_LOCK_INPUT_BUFFER {
 			version: NV_ENC_LOCK_INPUT_BUFFER_VER,
 			inputBuffer: self.ptr,
 			..Default::default()
 		};
-		if !wait {
-			lock_input_buffer_params.set_doNotWait(1);
-		}
 		unsafe { (self.encoder.api.lock_input_buffer)(self.encoder.ptr, &mut lock_input_buffer_params) }
 			.result(&self.encoder)?;
 
@@ -328,14 +257,14 @@ impl EncoderInput for Buffer {
 		self.ptr
 	}
 
-	fn encoder(&self) -> &Arc<Encoder> {
+	fn encoder(&self) -> &Rc<Encoder> {
 		&self.encoder
 	}
 }
 
 /// An RAII lock on the input buffer.
 ///
-/// This type is created via [`Buffer::lock`] or [`Buffer::try_lock`].
+/// This type is created via [`Buffer::lock`].
 /// The purpose of this type is similar to [`std::sync::MutexGuard`] -
 /// it automatically unlocks the buffer when the lock goes out of scope.
 #[derive(Debug)]
@@ -346,26 +275,9 @@ pub struct BufferLock<'a> {
 }
 
 impl BufferLock<'_> {
-	/// Write data to the buffer.
-	///
-	/// # Safety
-	///
-	/// The size of the data should be less or equal to the size of the buffer.
-	/// The size of the buffer depends on the width, height, and buffer format.
-	///
-	/// The user should also account for pitch, the data is written
-	/// contiguously.
-	pub unsafe fn write(&mut self, data: &[u8]) {
-		// TODO: Make this safe by doing checks.
-		// - Check that length of data fits (depends on format).
-		// - Write pitched?
-		data.as_ptr().copy_to(self.data_ptr.cast::<u8>(), data.len());
-	}
-
 	/// The row stride (pitch), in bytes, NVENC chose for this input buffer. It
 	/// may exceed the visible width, so a tightly-packed frame must be written
-	/// row by row at this stride (a flat [`write`](Self::write) corrupts the
-	/// image whenever pitch != width). See [`write_rows`](Self::write_rows).
+	/// row by row at this stride. See [`write_rows`](Self::write_rows).
 	#[must_use]
 	pub fn pitch(&self) -> u32 {
 		self.pitch
@@ -421,18 +333,15 @@ impl Drop for BufferLock<'_> {
 #[derive(Debug)]
 pub struct Bitstream {
 	pub(crate) ptr: *mut c_void,
-	pub(crate) encoder: Arc<Encoder>,
+	pub(crate) encoder: Rc<Encoder>,
 }
 
 impl Bitstream {
 	/// Lock the output bitstream.
 	///
-	/// On a successful lock you get a [`BitstreamLock`] which can be used to
-	/// access the bitstream data as well as any other information the
-	/// encoder provides when locking a bitstream.
+	/// Read the encoded bytes through [`BitstreamLock::data`].
 	///
-	/// This function will block until a lock is acquired. For the non-blocking
-	/// version see [`Bitstream::try_lock`].
+	/// This function will block until a lock is acquired.
 	///
 	/// See [NVIDIA docs](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#retrieving-encoded-output).
 	///
@@ -440,36 +349,12 @@ impl Bitstream {
 	///
 	/// Could error if we run out of memory.
 	pub fn lock(&mut self) -> Result<BitstreamLock<'_>, EncodeError> {
-		self.lock_inner(true)
-	}
-
-	/// Non-blocking version of [`Bitstream::lock`]. See it for more info.
-	///
-	/// This function will return an error with
-	/// [`ErrorKind::LockBusy`](super::ErrorKind::LockBusy) if the
-	/// lock is currently busy.
-	///
-	/// # Errors
-	///
-	/// Could error if we run out of memory.
-	///
-	/// An error with [`ErrorKind::LockBusy`](super::ErrorKind::LockBusy) could
-	/// be returned if the lock is currently busy. This is a recoverable
-	/// error and the client should retry in a few milliseconds.
-	pub fn try_lock(&mut self) -> Result<BitstreamLock<'_>, EncodeError> {
-		self.lock_inner(false)
-	}
-
-	fn lock_inner(&mut self, wait: bool) -> Result<BitstreamLock<'_>, EncodeError> {
 		// Lock bitstream.
 		let mut lock_bitstream_buffer_params = NV_ENC_LOCK_BITSTREAM {
 			version: NV_ENC_LOCK_BITSTREAM_VER,
 			outputBitstream: self.ptr,
 			..Default::default()
 		};
-		if !wait {
-			lock_bitstream_buffer_params.set_doNotWait(1);
-		}
 		unsafe { (self.encoder.api.lock_bitstream)(self.encoder.ptr, &mut lock_bitstream_buffer_params) }
 			.result(&self.encoder)?;
 
@@ -488,9 +373,6 @@ impl Bitstream {
 		Ok(BitstreamLock {
 			bitstream: self,
 			data,
-			frame_index: lock_bitstream_buffer_params.frameIdx,
-			timestamp: lock_bitstream_buffer_params.outputTimeStamp,
-			duration: lock_bitstream_buffer_params.outputDuration,
 			picture_type: lock_bitstream_buffer_params.pictureType,
 		})
 	}
@@ -530,18 +412,14 @@ unsafe fn locked_data<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
 
 /// An RAII lock on the output bitstream buffer.
 ///
-/// This type is created via [`Bitstream::lock`] or [`Bitstream::try_lock`].
+/// This type is created via [`Bitstream::lock`].
 /// The purpose of this type is similar to [`std::sync::MutexGuard`] -
 /// it automatically unlocks the buffer when the lock goes out of scope.
 #[derive(Debug)]
 pub struct BitstreamLock<'a> {
 	bitstream: &'a Bitstream,
 	data: &'a [u8],
-	// statistics and other info
-	frame_index: u32,
-	timestamp: u64,
-	duration: u64,
-	picture_type: NV_ENC_PIC_TYPE,
+	pub(super) picture_type: NV_ENC_PIC_TYPE,
 }
 
 impl BitstreamLock<'_> {
@@ -549,30 +427,6 @@ impl BitstreamLock<'_> {
 	#[must_use]
 	pub fn data(&self) -> &[u8] {
 		self.data
-	}
-
-	/// Getter for the frame index.
-	#[must_use]
-	pub fn frame_index(&self) -> u32 {
-		self.frame_index
-	}
-
-	/// Getter for the timestamp.
-	#[must_use]
-	pub fn timestamp(&self) -> u64 {
-		self.timestamp
-	}
-
-	/// Getter for the duration.
-	#[must_use]
-	pub fn duration(&self) -> u64 {
-		self.duration
-	}
-
-	/// Getter for the picture type.
-	#[must_use]
-	pub fn picture_type(&self) -> NV_ENC_PIC_TYPE {
-		self.picture_type
 	}
 }
 
@@ -603,7 +457,7 @@ impl Drop for BitstreamLock<'_> {
 /// ```
 #[derive(Debug)]
 pub struct RegisteredResource<T> {
-	registration: Registration<Arc<Encoder>, T>,
+	registration: Registration<Rc<Encoder>, T>,
 	pitch: u32,
 }
 
@@ -635,7 +489,7 @@ impl<T> RegisteredResource<T> {
 /// A [`RegisteredResource`] mapped for one encode, unmapped on drop.
 #[derive(Debug)]
 pub struct MappedResource<'a, T> {
-	mapped: Mapped<'a, Arc<Encoder>, T>,
+	mapped: Mapped<'a, Rc<Encoder>, T>,
 	pitch: u32,
 }
 
@@ -759,7 +613,7 @@ impl<T> EncoderInput for MappedResource<'_, T> {
 		self.mapped.map_ptr
 	}
 
-	fn encoder(&self) -> &Arc<Encoder> {
+	fn encoder(&self) -> &Rc<Encoder> {
 		&self.mapped.registration.api
 	}
 }
@@ -872,14 +726,7 @@ mod tests {
 	}
 
 	fn register(api: &TestApi, owner: Owner) -> Result<Registration<&TestApi, Owner>, EncodeError> {
-		let mut params = NV_ENC_REGISTER_RESOURCE::new(
-			NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
-			1920,
-			1080,
-			TestApi::handle(),
-			NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
-		)
-		.pitch(1920);
+		let mut params = NV_ENC_REGISTER_RESOURCE::default();
 		Registration::new(api, owner, &mut params)
 	}
 

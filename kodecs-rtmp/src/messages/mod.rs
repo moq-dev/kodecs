@@ -32,44 +32,40 @@ pub enum PeerBandwidthLimitType {
 	Dynamic,
 }
 
-/// Events and notifications that are raised with the peer
+/// An RTMP user-control event and its required payload.
 #[derive(Eq, PartialEq, Debug, Clone)]
-pub enum UserControlEventType {
-	/// Notifies the client that a stream has become functional
-	StreamBegin,
+pub enum UserControlEvent {
+	/// The identified stream has become functional.
+	StreamBegin(u32),
 
-	/// Notifies the client that the playback of data on the stream is over
-	StreamEof,
+	/// Playback of the identified stream has ended.
+	StreamEof(u32),
 
-	/// Notifies the client that there is no more data on the stream.
-	StreamDry,
+	/// The identified stream has no more data.
+	StreamDry(u32),
 
-	/// Notifies the server of the buffer size (in milliseconds) that the client is using
-	SetBufferLength,
+	/// The client reports its buffer length for a stream.
+	SetBufferLength {
+		/// The stream ID.
+		stream_id: u32,
+		/// The buffer length in milliseconds.
+		buffer_length: u32,
+	},
 
-	/// Notifies the client that the stream is a recorded stream.
-	StreamIsRecorded,
+	/// The identified stream is recorded.
+	StreamIsRecorded(u32),
 
-	/// Server sends this to test whether the client is reachable.
-	PingRequest,
+	/// Probes whether the peer is reachable and carries the sender's timestamp.
+	PingRequest(RtmpTimestamp),
 
-	/// Client sends this in response to a ping request
-	PingResponse,
+	/// Responds to a ping request by echoing its timestamp.
+	PingResponse(RtmpTimestamp),
 
-	/// Buffer Empty (unofficial name): After the server has sent a complete buffer, and
-	/// sends this Buffer Empty message, it will wait until the play
-	/// duration of that buffer has passed before sending a new buffer.
-	/// The Buffer Ready message will be sent when the new buffer starts.
-	BufferEmpty,
+	/// The server has sent a complete buffer for the identified stream and is waiting for its playback.
+	BufferEmpty(u32),
 
-	/// Buffer Ready (unofficial name): After the server has sent a complete buffer, and
-	/// sends a Buffer Empty message, it will wait until the play
-	/// duration of that buffer has passed before sending a new buffer.
-	/// The Buffer Ready message will be sent when the new buffer starts.
-	/// (There is no BufferReady message for the very first buffer;
-	/// presumably the Stream Begin message is sufficient for that
-	/// purpose.)
-	BufferReady,
+	/// The server is starting a new buffer for the identified stream after a buffer-empty event.
+	BufferReady(u32),
 }
 
 /// An enumeration of all types of RTMP messages that are supported
@@ -112,12 +108,7 @@ pub enum RtmpMessage {
 
 	/// Notifies the peer of an event, such as a stream being
 	/// created or telling the peer how much of a buffer it should have.
-	UserControl {
-		event_type: UserControlEventType,
-		stream_id: Option<u32>,
-		buffer_length: Option<u32>,
-		timestamp: Option<RtmpTimestamp>,
-	},
+	UserControl(UserControlEvent),
 
 	/// A message containing video data
 	VideoData { data: Bytes },
@@ -151,12 +142,7 @@ impl RtmpMessage {
 			RtmpMessage::AudioData { data: _ } => 8_u8,
 			RtmpMessage::SetChunkSize { size: _ } => 1_u8,
 			RtmpMessage::SetPeerBandwidth { size: _, limit_type: _ } => 6_u8,
-			RtmpMessage::UserControl {
-				event_type: _,
-				stream_id: _,
-				buffer_length: _,
-				timestamp: _,
-			} => 4_u8,
+			RtmpMessage::UserControl(_) => 4_u8,
 			RtmpMessage::VideoData { data: _ } => 9_u8,
 			RtmpMessage::WindowAcknowledgement { size: _ } => 5_u8,
 		}

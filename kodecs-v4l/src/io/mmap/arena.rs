@@ -32,11 +32,6 @@ impl Mapping {
 		// SAFETY: `new`'s contract, and `&self` excludes a live `&mut`.
 		unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
 	}
-
-	pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-		// SAFETY: `new`'s contract, and `&mut self` makes the borrow unique.
-		unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-	}
 }
 
 impl Drop for Mapping {
@@ -76,11 +71,6 @@ impl Arena {
 	/// The buffer at `index`.
 	pub(crate) fn get(&self, index: usize) -> &[u8] {
 		self.bufs[index].as_slice()
-	}
-
-	/// The buffer at `index`, writable.
-	pub(crate) fn get_mut(&mut self, index: usize) -> &mut [u8] {
-		self.bufs[index].as_mut_slice()
 	}
 
 	fn buffer_desc(&self) -> v4l2_buffer {
@@ -217,9 +207,8 @@ mod tests {
 
 	#[test]
 	fn mapping_unmaps_once_on_drop() {
-		let (mut mapping, name) = memfd(8192);
-		mapping.as_mut_slice().fill(7);
-		assert!(mapping.as_slice().iter().all(|&b| b == 7));
+		let (mapping, name) = memfd(8192);
+		assert_eq!(mapping.as_slice().len(), 8192);
 
 		assert!(mapped(&name));
 		drop(mapping);

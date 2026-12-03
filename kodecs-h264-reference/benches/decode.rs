@@ -1,4 +1,4 @@
-//! Each decoder over the same streams, on one thread, through `just bench-reference`.
+//! Each decoder over the same streams, on one thread, through `just bench -- -p kodecs-h264-reference`.
 //!
 //! A call decodes a whole stream, access unit by access unit, timing speed as swole times any
 //! benchmark. It also records each picture's latency, from the call that fed its access unit's

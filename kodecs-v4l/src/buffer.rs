@@ -25,8 +25,6 @@ pub enum Type {
     MetaCapture         = 13,
     MetaOutput          = 14,
 
-    /// Deprecated, do not use
-    Private             = 0x80,
 }
 
 bitflags! {

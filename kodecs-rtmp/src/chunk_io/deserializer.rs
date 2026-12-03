@@ -1,11 +1,9 @@
 use super::chunk_header::{ChunkHeader, ChunkHeaderFormat};
 use crate::chunk_io::ChunkDeserializationError;
 use crate::messages::MessagePayload;
-use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use std::cmp::min;
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::mem;
 
 const INITIAL_MAX_CHUNK_SIZE: usize = 128;
@@ -59,6 +57,12 @@ enum ParseStage {
 enum ParseStageResult {
 	Success,
 	NotEnoughBytes,
+}
+
+impl Default for ChunkDeserializer {
+	fn default() -> Self {
+		Self::new()
+	}
 }
 
 impl ChunkDeserializer {
@@ -158,7 +162,7 @@ impl ChunkDeserializer {
 		if result.is_err() {
 			// Errors terminate the connection. Release every other CSID's retained
 			// state as well as this chunk, before returning through the session.
-			*self = Self::new();
+			*self = Self::default();
 		}
 		result
 	}
@@ -173,10 +177,10 @@ impl ChunkDeserializer {
 			let mut complete_message = None;
 			let result = match self.current_stage {
 				ParseStage::Csid => self.form_header()?,
-				ParseStage::InitialTimestamp => self.get_initial_timestamp()?,
-				ParseStage::MessageLength => self.get_message_length()?,
-				ParseStage::MessageTypeId => self.get_message_type_id()?,
-				ParseStage::MessageStreamId => self.get_message_stream_id()?,
+				ParseStage::InitialTimestamp => self.get_initial_timestamp(),
+				ParseStage::MessageLength => self.get_message_length(),
+				ParseStage::MessageTypeId => self.get_message_type_id(),
+				ParseStage::MessageStreamId => self.get_message_stream_id(),
 				ParseStage::ExtendedTimestamp => self.get_extended_timestamp()?,
 				ParseStage::MessagePayload => self.get_message_data(&mut complete_message)?,
 			};
@@ -200,7 +204,7 @@ impl ChunkDeserializer {
 	/// This method should almost always be called only in reaction to receiving a `SetChunkSize`
 	/// message from the other end.
 	pub fn set_max_chunk_size(&mut self, new_size: usize) -> Result<(), ChunkDeserializationError> {
-		if new_size == 0 || new_size > 2147483647 {
+		if !(1..=super::MAX_CHUNK_SIZE as usize).contains(&new_size) {
 			return Err(ChunkDeserializationError::InvalidMaxChunkSize { chunk_size: new_size });
 		}
 
@@ -211,6 +215,39 @@ impl ChunkDeserializer {
 	/// Returns the maximum size of any RTMP chunks that should be received
 	pub fn get_max_chunk_size(&self) -> usize {
 		self.max_chunk_size
+	}
+
+	/// Panics if retained state escapes the limits that bound what a peer can make it hold.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		assert!(
+			self.buffer.len() <= MAX_INPUT_BYTES,
+			"{} undecoded bytes",
+			self.buffer.len()
+		);
+		assert!(
+			self.previous_headers.len() <= MAX_CHUNK_STREAMS,
+			"{} chunk streams",
+			self.previous_headers.len()
+		);
+		let mut charged = 0;
+		for assembly in self.assemblies.values() {
+			assert!(
+				assembly.data.len() < assembly.length,
+				"a complete message stayed buffered"
+			);
+			assert!(
+				assembly.data.capacity() <= assembly.length,
+				"an assembly outgrew its charge"
+			);
+			charged += assembly.length;
+		}
+		assert_eq!(charged, self.assembly_bytes, "assemblies disagree with their charge");
+		assert!(
+			self.assembly_bytes <= MAX_ASSEMBLY_BYTES,
+			"{} assembly bytes",
+			self.assembly_bytes
+		);
 	}
 
 	/// Discard an aborted CSID's incomplete payload while retaining its header history.
@@ -256,7 +293,7 @@ impl ChunkDeserializer {
 		Ok(ParseStageResult::Success)
 	}
 
-	fn get_initial_timestamp(&mut self) -> Result<ParseStageResult, ChunkDeserializationError> {
+	fn get_initial_timestamp(&mut self) -> ParseStageResult {
 		if self.current_header_format == ChunkHeaderFormat::Empty {
 			// Some encoders send an empty header after a type 1 header due to a message split
 			// across multiple chunks.  We need to be careful *NOT* to apply the delta to each
@@ -268,19 +305,13 @@ impl ChunkDeserializer {
 			}
 
 			self.current_stage = ParseStage::MessageLength;
-			return Ok(ParseStageResult::Success);
+			return ParseStageResult::Success;
 		}
 
-		if self.buffer.len() < 3 {
-			return Ok(ParseStageResult::NotEnoughBytes);
-		}
-
-		let timestamp;
-		{
-			let bytes = self.buffer.split_to(3);
-			let mut cursor = Cursor::new(bytes);
-			timestamp = cursor.read_u24::<BigEndian>()?;
-		}
+		let Ok(timestamp) = self.buffer.try_get_uint(3) else {
+			return ParseStageResult::NotEnoughBytes;
+		};
+		let timestamp = timestamp as u32;
 
 		if self.current_header_format == ChunkHeaderFormat::Full {
 			self.current_header.timestamp.set(timestamp);
@@ -293,71 +324,56 @@ impl ChunkDeserializer {
 		self.current_header.timestamp_field = timestamp;
 
 		self.current_stage = ParseStage::MessageLength;
-		Ok(ParseStageResult::Success)
+		ParseStageResult::Success
 	}
 
-	fn get_message_length(&mut self) -> Result<ParseStageResult, ChunkDeserializationError> {
+	fn get_message_length(&mut self) -> ParseStageResult {
 		if self.current_header_format == ChunkHeaderFormat::TimeDeltaOnly
 			|| self.current_header_format == ChunkHeaderFormat::Empty
 		{
 			self.current_stage = ParseStage::MessageTypeId;
-			return Ok(ParseStageResult::Success);
+			return ParseStageResult::Success;
 		}
 
-		if self.buffer.len() < 3 {
-			return Ok(ParseStageResult::NotEnoughBytes);
-		}
-
-		let length;
-		{
-			let bytes = self.buffer.split_to(3);
-			let mut cursor = Cursor::new(bytes);
-			length = cursor.read_u24::<BigEndian>()?;
-		}
+		let Ok(length) = self.buffer.try_get_uint(3) else {
+			return ParseStageResult::NotEnoughBytes;
+		};
+		let length = length as u32;
 
 		self.current_header.message_length = length;
 		self.current_stage = ParseStage::MessageTypeId;
-		Ok(ParseStageResult::Success)
+		ParseStageResult::Success
 	}
 
-	fn get_message_type_id(&mut self) -> Result<ParseStageResult, ChunkDeserializationError> {
+	fn get_message_type_id(&mut self) -> ParseStageResult {
 		if self.current_header_format == ChunkHeaderFormat::TimeDeltaOnly
 			|| self.current_header_format == ChunkHeaderFormat::Empty
 		{
 			self.current_stage = ParseStage::MessageStreamId;
-			return Ok(ParseStageResult::Success);
+			return ParseStageResult::Success;
 		}
 
-		if self.buffer.is_empty() {
-			return Ok(ParseStageResult::NotEnoughBytes);
-		}
-
-		self.current_header.message_type_id = self.buffer[0];
-		let _ = self.buffer.split_to(1);
+		let Ok(type_id) = self.buffer.try_get_u8() else {
+			return ParseStageResult::NotEnoughBytes;
+		};
+		self.current_header.message_type_id = type_id;
 		self.current_stage = ParseStage::MessageStreamId;
-		Ok(ParseStageResult::Success)
+		ParseStageResult::Success
 	}
 
-	fn get_message_stream_id(&mut self) -> Result<ParseStageResult, ChunkDeserializationError> {
+	fn get_message_stream_id(&mut self) -> ParseStageResult {
 		if self.current_header_format != ChunkHeaderFormat::Full {
 			self.current_stage = ParseStage::ExtendedTimestamp;
-			return Ok(ParseStageResult::Success);
+			return ParseStageResult::Success;
 		}
 
-		if self.buffer.len() < 4 {
-			return Ok(ParseStageResult::NotEnoughBytes);
-		}
-
-		let stream_id;
-		{
-			let bytes = self.buffer.split_to(4);
-			let mut cursor = Cursor::new(bytes);
-			stream_id = cursor.read_u32::<LittleEndian>()?;
-		}
+		let Ok(stream_id) = self.buffer.try_get_u32_le() else {
+			return ParseStageResult::NotEnoughBytes;
+		};
 
 		self.current_header.message_stream_id = stream_id;
 		self.current_stage = ParseStage::ExtendedTimestamp;
-		Ok(ParseStageResult::Success)
+		ParseStageResult::Success
 	}
 
 	fn get_extended_timestamp(&mut self) -> Result<ParseStageResult, ChunkDeserializationError> {
@@ -366,16 +382,9 @@ impl ChunkDeserializer {
 			return Ok(ParseStageResult::Success);
 		}
 
-		if self.buffer.len() < 4 {
+		let Ok(timestamp) = self.buffer.try_get_u32() else {
 			return Ok(ParseStageResult::NotEnoughBytes);
-		}
-
-		let timestamp;
-		{
-			let bytes = self.buffer.split_to(4);
-			let mut cursor = Cursor::new(bytes);
-			timestamp = cursor.read_u32::<BigEndian>()?;
-		}
+		};
 
 		// A continuation's type 3 timestamp does not advance the message timestamp.
 		if self.current_header_format == ChunkHeaderFormat::Full {
@@ -512,6 +521,7 @@ mod tests {
 	use crate::time::RtmpTimestamp;
 	use byteorder::{BigEndian, LittleEndian, WriteBytesExt};
 	use std::io::{Cursor, Write};
+	use std::time::Duration;
 
 	fn interleaved_messages(b_len: usize, chunk_size: usize) {
 		let a = form_type_0_chunk(6, 100, 11, 9, &[0xa1; 300], chunk_size);
@@ -811,7 +821,7 @@ mod tests {
 			ServerSessionResult,
 		};
 		let (mut server, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
-		let (mut client, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+		let mut client = ClientSession::new(ClientSessionConfig::new());
 		let a = form_type_0_chunk(6, 100, 11, 99, &[0xa1; 200], 128);
 		let b = form_type_0_chunk(4, 200, 22, 99, &[0xb2; 200], 128);
 		let abort = form_type_0_chunk(2, 0, 0, 2, &6u32.to_be_bytes(), 128);
@@ -832,8 +842,8 @@ mod tests {
 				data: bytes::Bytes::from(vec![0xb2; 200]),
 			},
 		];
-		let server_results = server.handle_input(&bytes).unwrap();
-		let client_results = client.handle_input(&bytes).unwrap();
+		let server_results = server.handle_input(&bytes, Duration::ZERO).unwrap();
+		let client_results = client.handle_input(&bytes, Duration::ZERO).unwrap();
 		let server_payloads: Vec<_> = server_results
 			.into_iter()
 			.map(|result| match result {
@@ -850,8 +860,8 @@ mod tests {
 			.collect();
 		assert_eq!(server_payloads, expected);
 		assert_eq!(client_payloads, expected);
-		assert!(server.handle_input(&[]).unwrap().is_empty());
-		assert!(client.handle_input(&[]).unwrap().is_empty());
+		assert!(server.handle_input(&[], Duration::ZERO).unwrap().is_empty());
+		assert!(client.handle_input(&[], Duration::ZERO).unwrap().is_empty());
 	}
 
 	#[test]

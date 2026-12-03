@@ -1,24 +1,7 @@
 use std::fmt;
 
+use crate::fraction::Fraction;
 use crate::sys::*;
-use crate::{format::FourCC, fraction::Fraction};
-
-#[derive(Debug)]
-/// Frame interval as returned by [`crate::v4l2::vidioc::VIDIOC_ENUM_FRAMEINTERVALS`]
-pub struct FrameInterval {
-	pub index: u32,
-	pub fourcc: FourCC,
-	pub width: u32,
-	pub height: u32,
-	pub typ: u32,
-	pub interval: FrameIntervalEnum,
-}
-
-impl fmt::Display for FrameInterval {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		self.interval.fmt(f)
-	}
-}
 
 #[derive(Debug)]
 pub enum FrameIntervalEnum {
@@ -75,20 +58,5 @@ impl fmt::Display for Stepwise {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(f, "{} - {} with step {}", self.min, self.max, self.step)?;
 		Ok(())
-	}
-}
-
-impl TryFrom<v4l2_frmivalenum> for FrameInterval {
-	type Error = String;
-
-	fn try_from(desc: v4l2_frmivalenum) -> Result<Self, Self::Error> {
-		Ok(FrameInterval {
-			index: desc.index,
-			fourcc: FourCC::from(desc.pixel_format),
-			width: desc.width,
-			height: desc.height,
-			typ: desc.type_,
-			interval: FrameIntervalEnum::try_from(desc)?,
-		})
 	}
 }

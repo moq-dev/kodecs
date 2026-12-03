@@ -93,8 +93,10 @@ struct ResamplerParams {
 
 /// Includes the resampler mode, as well as the necessary params and state
 #[derive(Copy, Clone)]
+#[repr(u8)]
 enum ResamplerMode {
-	Copy,
+	// SILK initializes the surrounding state with zero bytes.
+	Copy = 0,
 	Up2Hq(ResamplerUp2HqState),
 	IirFir(ResamplerIirFirState),
 	DownFir(ResamplerDownFirParams, ResamplerDownFirState),

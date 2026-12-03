@@ -38,10 +38,6 @@ fuzz runs clean.
   emulation, and the scalar, intrinsics, and `global_asm!` kernels with the
   tests comparing them. Move it and its proofs in, converting the proofs from
   `verus! {}` blocks to the erased proof attributes
-  [parsers](/quest/m1/kodecs-h264/parsers.md) records, so kodecs-h264 gains no
+  the [syntax module](/kodecs-h264/src/syntax) uses, so kodecs-h264 gains no
   `vstd` dependency. Then delete the spike crate and drop it from
   `just verify`, which keeps verifying kodecs-h264.
-
-## Required
-
-- [Parsers](/quest/m1/kodecs-h264/parsers.md) - the proven parameter-set and slice-header parsers this decodes with

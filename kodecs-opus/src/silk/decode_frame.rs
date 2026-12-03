@@ -63,14 +63,14 @@ pub unsafe fn silk_decode_frame(
 	}
 	assert!((*psDec).ltp_mem_length >= (*psDec).frame_length);
 	mv_len = (*psDec).ltp_mem_length - (*psDec).frame_length;
+	let out_buf = (&raw mut (*psDec).outBuf).cast::<i16>();
 	memmove(
-		((*psDec).outBuf).as_mut_ptr() as *mut core::ffi::c_void,
-		&mut *((*psDec).outBuf).as_mut_ptr().offset((*psDec).frame_length as isize) as *mut i16
-			as *const core::ffi::c_void,
+		out_buf.cast(),
+		out_buf.add((*psDec).frame_length as usize).cast(),
 		(mv_len as u64).wrapping_mul(::core::mem::size_of::<i16>() as u64),
 	);
 	memcpy(
-		&mut *((*psDec).outBuf).as_mut_ptr().offset(mv_len as isize) as *mut i16 as *mut core::ffi::c_void,
+		out_buf.add(mv_len as usize).cast(),
 		pOut as *const core::ffi::c_void,
 		((*psDec).frame_length as u64).wrapping_mul(::core::mem::size_of::<i16>() as u64),
 	);
