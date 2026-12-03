@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Regenerates src/bindings/libva.rs from the headers of the libva release below,
-# and LICENSE.libva from its license. Needs git and bindgen-cli on the PATH
-# (`nix shell nixpkgs#rust-bindgen --command ./bindgen.sh`). Bump the tag to
-# move the bindings to a newer libva.
+# and LICENSE.libva from its license. Needs git, bindgen-cli, and rustfmt on the
+# PATH (`nix develop --command nix shell nixpkgs#rust-bindgen --command
+# ./bindgen.sh`). Bump the tag to move the bindings to a newer libva.
 #
 # The C types the bindings use are fixed-width or symbolic (`c_char`), so one
 # file serves every target. The exception is libva's own: two VPP structs pad to
@@ -69,7 +69,7 @@ vars=(
     VA_PICTURE_H264_INVALID VA_PICTURE_H264_LONG_TERM_REFERENCE VA_PICTURE_H264_SHORT_TERM_REFERENCE
     VA_PICTURE_HEVC_INVALID VA_PICTURE_HEVC_LONG_TERM_REFERENCE VA_PICTURE_HEVC_RPS_LT_CURR
     VA_PICTURE_HEVC_RPS_ST_CURR_AFTER VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE
-    VA_PREDICTION_DIRECTION_BI_NOT_EMPTY VA_PROGRESSIVE VA_RC_CBR VA_RC_QVBR VA_RC_VBR
+    VA_PREDICTION_DIRECTION_BI_NOT_EMPTY VA_PROGRESSIVE VA_RC_CBR VA_RC_VBR
     VA_RT_FORMAT_RGB32 VA_RT_FORMAT_YUV420 VA_RT_FORMAT_YUV420_10 VA_RT_FORMAT_YUV422
     VA_SLICE_DATA_FLAG_ALL VA_SOURCE_RANGE_FULL VA_SOURCE_RANGE_REDUCED VA_STATUS_ERROR_DECODING_ERROR
     VA_STATUS_ERROR_INVALID_BUFFER VA_STATUS_ERROR_INVALID_IMAGE VA_STATUS_ERROR_OPERATION_FAILED
