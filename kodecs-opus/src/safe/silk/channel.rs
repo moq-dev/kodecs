@@ -177,7 +177,7 @@ impl Channel {
 	/// Switch to the internal `rate` and output `api_hz`, after [`Self::nb_subfr`] is set.
 	pub fn set_rate(&mut self, rate: Rate, api_hz: i32) {
 		if self.rate != Some(rate) || self.fs_api_hz != api_hz {
-			self.resampler = Some(Resampler::new(rate, api_hz));
+			self.resampler = Some(Resampler::new(rate.hz(), api_hz, false));
 			self.fs_api_hz = api_hz;
 		}
 		if self.rate != Some(rate) {
