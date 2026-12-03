@@ -65,7 +65,7 @@ beat retrofitting proofs onto 3k lines of builder-style code, and it keeps the
 2026-11-28 clean-room and license decisions.
 The [clean parsers](/kodecs-h264/src/syntax) and their writer are kodecs-h264's API,
 MIT OR Apache-2.0, with the derived code deleted.
-[Relicense](/quest/m1/kodecs-h264/relicense.md) moves moq-dev/moq onto them.
+moq-dev/moq moves onto them in https://github.com/moq-dev/moq/pull/10499.
 
 Rules for the crate's new code, carried from #2's agent instructions:
 
@@ -142,8 +142,7 @@ Decided 2026-11-28 (maintainer, the second `/quest-plan`), replacing the rest of
 
 The spike proved the approach. The [harness](/quest/m1/kodecs-h264/harness.md)
 builds the tests, and the clean parsers and writer are kodecs-h264's API.
-[Relicense](/quest/m1/kodecs-h264/relicense.md) moves their remaining users onto them,
-alongside [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1),
+What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1),
 [the real-time encoder](/quest/m2/kodecs-h264/README.md) (m2), and
 [offline compression](/quest/m3/kodecs-h264/README.md) (m3). Each
 child's `## Required` holds it until what it builds on lands.

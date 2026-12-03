@@ -13,8 +13,8 @@ with a scratch `CARGO_TARGET_DIR`; commit no tooling.
 Baseline (2026-11-30, without a GPU or vivid), lines covered:
 
 - kodecs-rtmp 93.4% (5,521 lines)
-- kodecs-h264 70.2% (2,553), mostly the cros-codecs-derived parser and writer the
-  [relicense](/quest/m1/kodecs-h264/relicense.md) quest retires
+- kodecs-h264 70.2% (2,553), mostly the cros-codecs-derived parser and writer
+  https://github.com/moq-dev/kodecs/pull/90 since deleted
 - kodecs-nvenc 44.2% (7,915): the driver calls need an NVIDIA GPU, so their tests are ignored
 - kodecs-opus 28.1% (27,883): transpiled libopus; the
   [`kodecs-opus-harness`](/kodecs-opus-harness) diffs it against C libopus
