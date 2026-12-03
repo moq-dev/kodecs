@@ -44,7 +44,9 @@ without a start code is `Ok(None)`. The `Result` alias is gone.
   `parser.next(&mut remaining)` takes an Annex B stream. Both count transport
   padding. After an SPS arrives, framing uses the largest NAL CPB size of the
   stored SPSs, capped by `max_bytes`, and each PPS and slice also pays its
-  full transport length against the SPS it references.
+  full transport length against the SPS it references. A parameter set that
+  fails to parse drops the stored one of its id; with no SPS stored, framing
+  uses `max_bytes`.
 - Match `Unit::Sps(id)`, `Unit::Pps(id)`, `Unit::Slice(header)`, or
   `Unit::Other(type)`. Look up stored parameter sets with `sps(id)` and
   `pps(id)`. An updated SPS reparses the PPSs that refer to it.

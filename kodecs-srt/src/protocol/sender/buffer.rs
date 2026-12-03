@@ -427,6 +427,38 @@ impl SendBuffer {
 	fn front_packet(&self) -> Option<SeqNumber> {
 		self.buffer.front().map(|p| p.packet.seq_number)
 	}
+
+	/// Panics if the buffer outgrows its capacity, or its loss list or retransmission timers
+	/// name a packet it no longer holds.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(super) fn assert_bounded(&self) {
+		assert!(
+			self.buffer.len() <= self.max_buffer_size,
+			"{} packets buffered",
+			self.buffer.len()
+		);
+		let mut bytes = 0;
+		for (index, entry) in self.buffer.iter().enumerate() {
+			let expected = self.buffer[0].packet.seq_number + index as u32;
+			assert_eq!(
+				entry.packet.seq_number, expected,
+				"the send buffer skips a sequence number"
+			);
+			bytes += entry.packet.wire_size();
+		}
+		assert_eq!(bytes, self.buffer_len_bytes, "the send buffer miscounts its bytes");
+		for seq in self
+			.lost_list
+			.iter()
+			.copied()
+			.chain(self.rto_queue.iter().map(|(seq, _)| *seq))
+		{
+			assert!(
+				self.get(seq).is_some(),
+				"{seq:?} is lost or awaiting retransmission but not buffered"
+			);
+		}
+	}
 }
 
 #[derive(Debug, Eq, PartialEq)]

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.1.0...kodecs-srt-v0.2.0) - 2026-12-03
+
+### Added
+
+- *(srt)* fuzz the parser, connection, and listener
+- *(kodecs-srt)* [**breaking**] trim the public API to what a driver uses, with libsrt's sender buffer
+
+### Other
+
+- *(srt)* check the listener forgets expired callers, and note what may not replay
+- *(kodecs-srt)* finish the fork notes and migration guide, tidy review notes
+- *(kodecs-srt)* [**breaking**] log through tracing with structured fields
+- *(kodecs-srt)* format
+- *(kodecs-srt)* [**breaking**] make protocol internals private
+
 ### Changed
 
 - The public API is what a driver names: the listener, caller, and connection state
@@ -21,6 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted in `SocketStatistics::rx_parse_errors` and `rx_unsolicited`.
 - Logs go through `tracing` instead of `log`. Connection and listener packet events
   carry the socket id or local address, the peer address, and the reason as fields.
+
+### Fixed
+
+- A connection that hit its close timeout no longer takes a late copy of a packet it
+  already acknowledged as new and delivers it again.
+- A full ACK no longer claims a byte receive rate the wire drops, which it carries only
+  after a link capacity.
+- A rejection no longer echoes the unsupported feature it refuses, which it never sent.
 
 ### Removed
 

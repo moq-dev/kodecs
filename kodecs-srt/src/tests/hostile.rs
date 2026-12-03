@@ -5,19 +5,17 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use crate::Instant;
 use bytes::Bytes;
 use proptest::prelude::*;
 
 use crate::{
-	connection::{Connection, ConnectionSettings, DuplexConnection},
+	connection::DuplexConnection,
+	fuzz::{key_settings, open_connection, start},
 	listener::{AccessControlResponse, Action, Input, MultiplexListener},
-	options::{PacketCount, PacketSize},
 	packet::{
 		ControlPacket, ControlTypes, KeyingMaterialMessage, Packet, SeqNumber, SocketId, SrtControlPacket, TimeStamp,
 	},
-	protocol::handshake::Handshake,
-	settings::{CipherSettings, ConnInitSettings, KeySettings, KeySize, Passphrase},
+	settings::{CipherSettings, ConnInitSettings},
 };
 
 /// A datagram: arbitrary bytes, or a control header of a chosen type before arbitrary bytes.
@@ -91,46 +89,9 @@ fn peer() -> SocketAddr {
 	([127, 0, 0, 1], 9000).into()
 }
 
-fn start() -> Instant {
-	Instant::from_elapsed(Duration::from_secs(60))
-}
-
-fn key_settings() -> KeySettings {
-	KeySettings {
-		direction: crate::settings::MediaDirection::Send,
-		key_size: KeySize::AES128,
-		passphrase: Passphrase::try_from("a passphrase".to_string()).unwrap(),
-	}
-}
-
 /// A connection that sent data, encrypted or not.
 fn connection(encrypted: bool) -> DuplexConnection {
-	DuplexConnection::new(Connection {
-		settings: ConnectionSettings {
-			remote: peer(),
-			remote_sockid: SocketId(1),
-			local_sockid: SocketId(2),
-			peer_last_seen: start(),
-			peer_too_late_packet_drop: true,
-			socket_start_time: start(),
-			rtt: Duration::from_millis(100),
-			init_seq_num: SeqNumber::new_truncate(1000),
-			cipher: encrypted.then(|| CipherSettings::new_random(&key_settings(), &Default::default())),
-			max_payload_size: PacketSize(1316),
-			max_recv_payload_size: PacketSize(1456),
-			max_flow_size: PacketCount(8192),
-			send_tsbpd_latency: Duration::from_millis(120),
-			recv_tsbpd_latency: Duration::from_millis(120),
-			stream_id: None,
-			bandwidth: Default::default(),
-			recv_buffer_size: PacketCount(8192),
-			send_buffer_size: PacketCount(8192),
-			statistics_interval: Duration::from_secs(1),
-			peer_idle_timeout: Duration::from_secs(5),
-			too_late_packet_drop: true,
-		},
-		handshake: Handshake::Connector,
-	})
+	DuplexConnection::new(open_connection(encrypted, SeqNumber::new_truncate(1000)))
 }
 
 proptest! {

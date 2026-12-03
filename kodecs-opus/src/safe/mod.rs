@@ -5,6 +5,7 @@
 	reason = "the staged core gains codec callers as the CELT and SILK ports land"
 )]
 
+pub(crate) mod celt;
 mod config;
 mod error;
 pub(crate) mod math;

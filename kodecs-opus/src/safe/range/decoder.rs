@@ -172,6 +172,11 @@ impl<'a> Decoder<'a> {
 	pub(crate) fn has_error(&self) -> bool {
 		self.corrupt
 	}
+
+	/// Count the whole frame as read, as a silent CELT frame does without reading it.
+	pub(crate) fn skip_to_end(&mut self) {
+		self.state.whole_bits = ilog(self.state.width) + 8 * self.buf.len() as u32;
+	}
 }
 
 /// A located symbol, borrowing the decoder until its coding bounds are applied.

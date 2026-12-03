@@ -3,7 +3,7 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use super::bits::{Error, unescape};
+use super::bits::{BitReader, Error, unescape, unescape_prefix};
 use super::nal::{Nalu, NaluType, split_annex_b};
 use super::pps::Pps;
 use super::slice::SliceHeader;
@@ -121,35 +121,41 @@ impl Parser {
 
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), nal.payload.len() < old(self).max_bytes, ensures final(self).wf(),))]
 	fn parse_unit(&mut self, nal: Nalu, raw_bytes: usize) -> Result<Unit, Error> {
-		let header = nal.header;
-		let rbsp = unescape(nal.payload, self.max_bytes)?;
-		match header.type_ {
-			NaluType::Sps => {
-				let sps = Sps::from_rbsp(rbsp.as_slice())?;
-				let id = sps.id;
-				self.reparse_pps(&sps);
-				self.sps[id as usize] = Some(sps);
-				self.max_bytes = self.framing_budget();
-				Ok(Unit::Sps(id))
-			}
-			NaluType::Pps => {
-				let (id, sps_id) = Pps::ids(rbsp.as_slice())?;
-				let pps = match &self.sps[sps_id as usize] {
-					Some(sps) if raw_bytes > sps.limits.max_nal_bytes => return Err(Error::Budget),
-					Some(sps) => Pps::parse(rbsp.as_slice(), sps)?,
-					None => return Err(Error::Missing),
-				};
-				self.pps[id as usize] = Some((rbsp, pps));
-				Ok(Unit::Pps(id))
-			}
+		match nal.header.type_ {
+			// A parameter set that fails to parse takes out the one of its id, so the units
+			// naming it fail instead of using what the stream replaced.
+			NaluType::Sps => match self.parse_sps(nal.payload) {
+				Ok(id) => Ok(Unit::Sps(id)),
+				Err(err) => {
+					// seq_parameter_set_id follows profile_idc, the constraint flags, and level_idc.
+					if let Ok(id) = peek_id(nal.payload, 24, 31) {
+						self.sps[id as usize] = None;
+						self.max_bytes = self.framing_budget();
+					}
+					Err(err)
+				}
+			},
+			NaluType::Pps => match self.parse_pps(nal.payload, raw_bytes) {
+				Ok(id) => Ok(Unit::Pps(id)),
+				Err(err) => {
+					if let Ok(id) = peek_id(nal.payload, 0, 255) {
+						self.pps[id as usize] = None;
+					}
+					Err(err)
+				}
+			},
 			// Data partitioning (Extended profile) and the MVC and SVC extensions, whose
 			// headers start differently: refused before reading a PPS id they don't hold there.
 			NaluType::SliceDpa
 			| NaluType::SliceDpb
 			| NaluType::SliceDpc
 			| NaluType::SliceExt
-			| NaluType::SliceDepth => Err(Error::Unsupported),
+			| NaluType::SliceDepth => {
+				unescape(nal.payload, self.max_bytes)?;
+				Err(Error::Unsupported)
+			}
 			NaluType::Slice | NaluType::SliceIdr => {
+				let rbsp = unescape(nal.payload, self.max_bytes)?;
 				let pps_id = SliceHeader::pps_id(rbsp.as_slice())?;
 				let pps = match &self.pps[pps_id as usize] {
 					Some((_, pps)) => pps,
@@ -157,13 +163,60 @@ impl Parser {
 				};
 				match &self.sps[pps.sps_id as usize] {
 					Some(sps) if raw_bytes > sps.limits.max_nal_bytes => Err(Error::Budget),
-					Some(sps) => Ok(Unit::Slice(SliceHeader::parse(rbsp.as_slice(), header, sps, pps)?)),
+					Some(sps) => Ok(Unit::Slice(SliceHeader::parse(rbsp.as_slice(), nal.header, sps, pps)?)),
 					None => Err(Error::Missing),
 				}
 			}
-			other => Ok(Unit::Other(other)),
+			other => {
+				unescape(nal.payload, self.max_bytes)?;
+				Ok(Unit::Other(other))
+			}
 		}
 	}
+
+	/// Parses and stores an SPS, parsing each PPS that names it again.
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), ensures final(self).wf(),))]
+	fn parse_sps(&mut self, payload: &[u8]) -> Result<u8, Error> {
+		let rbsp = unescape(payload, self.max_bytes)?;
+		let sps = Sps::from_rbsp(rbsp.as_slice())?;
+		let id = sps.id;
+		self.reparse_pps(&sps);
+		self.sps[id as usize] = Some(sps);
+		self.max_bytes = self.framing_budget();
+		Ok(id)
+	}
+
+	/// Parses and stores a PPS against the SPS it names, which must be stored already.
+	///
+	/// `BitReader::rbsp` refuses an RBSP ending in a zero byte and `Pps::parse` refuses syntax
+	/// after its last element, so the RBSP kept holds only its syntax and stop bit.
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), ensures final(self).wf(),))]
+	fn parse_pps(&mut self, payload: &[u8], raw_bytes: usize) -> Result<u8, Error> {
+		let rbsp = unescape(payload, self.max_bytes)?;
+		let (id, sps_id) = Pps::ids(rbsp.as_slice())?;
+		let pps = match &self.sps[sps_id as usize] {
+			Some(sps) if raw_bytes > sps.limits.max_nal_bytes => return Err(Error::Budget),
+			Some(sps) => Pps::parse(rbsp.as_slice(), sps)?,
+			None => return Err(Error::Missing),
+		};
+		self.pps[id as usize] = Some((rbsp, pps));
+		Ok(id)
+	}
+}
+
+/// Reads the `ue(v)` id after `skip` bits of a parameter set's payload, as far as its damage
+/// allows, to evict the set of that id when the rest fails to parse.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r matches Ok(id) ==> id <= max,))]
+fn peek_id(payload: &[u8], skip: usize, max: u32) -> Result<u8, Error> {
+	let (rbsp, _) = unescape_prefix(payload);
+	let mut reader = BitReader::new(rbsp.as_slice())?;
+	reader.skip_bits(skip)?;
+	let id = reader.read_ue_max(max)?;
+	if id > 255 {
+		return Err(Error::Range);
+	}
+	Ok(id as u8)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -180,7 +233,12 @@ impl Parser {
 			}
 			i += 1;
 		}
-		self.initial_max_bytes.min(largest)
+		// With no SPS left, no level bounds the stream yet.
+		if largest == 0 {
+			self.initial_max_bytes
+		} else {
+			self.initial_max_bytes.min(largest)
+		}
 	}
 
 	/// Parses each PPS naming `sps` again against it, dropping those that no longer parse.
@@ -226,5 +284,133 @@ impl Parser {
 	/// The PPS stored under `id`.
 	pub fn pps(&self, id: u8) -> Option<&Pps> {
 		Some(&self.pps.get(usize::from(id))?.as_ref()?.1)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::syntax::{Level, NaluHeader, PpsBuilder, Profile, SliceHeaderBuilder, SliceType, SpsBuilder};
+
+	const IDR: NaluHeader = NaluHeader {
+		ref_idc: 3,
+		type_: NaluType::SliceIdr,
+	};
+
+	fn sps() -> Sps {
+		SpsBuilder::new(Profile::High, Level::L3)
+			.resolution(64, 64)
+			.build()
+			.unwrap()
+	}
+
+	/// A PPS with the `more_rbsp_data()` tail, which a parser that lost its stop bit would skip.
+	fn pps(sps: &Sps) -> Pps {
+		PpsBuilder::new(sps).transform_8x8_mode(true).build().unwrap()
+	}
+
+	/// The NAL unit `write` appends, without its start code.
+	fn nal(write: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+		let mut out = Vec::new();
+		write(&mut out);
+		out.split_off(4)
+	}
+
+	fn slice(sps: &Sps, pps: &Pps) -> Vec<u8> {
+		let header = SliceHeaderBuilder::new(sps, pps, SliceType::I)
+			.idr_pic_id(0)
+			.build(IDR)
+			.unwrap();
+		nal(|out| {
+			header.write(IDR, sps, pps, out).unwrap();
+			// Slice data, which the parser requires after the header.
+			out.push(0x80);
+		})
+	}
+
+	fn active() -> (Parser, Sps, Pps) {
+		let (sps, mut parser) = (sps(), Parser::new(1 << 20));
+		let pps = pps(&sps);
+		assert_eq!(parser.parse(&nal(|out| sps.write(3, out).unwrap())), Ok(Unit::Sps(0)));
+		assert_eq!(parser.parse(&nal(|out| pps.write(3, out).unwrap())), Ok(Unit::Pps(0)));
+		(parser, sps, pps)
+	}
+
+	/// A PPS keeps only its syntax and stop bit, whatever follows them, and still reads its
+	/// optional tail again against a changed SPS.
+	#[test]
+	fn a_pps_keeps_only_its_syntax() {
+		let (mut parser, sps, pps) = active();
+		let written = nal(|out| pps.write(3, out).unwrap());
+		assert_eq!(parser.pps[0].as_ref().unwrap().0, &written[1..]);
+
+		// Escaped zero bytes after the stop bit, or a later stop bit, are refused rather than kept.
+		for padding in [&[0, 0, 3][..], &[0, 0, 3, 0, 0, 3], &[0, 0, 3, 1]] {
+			let mut padded = written.clone();
+			padded.extend_from_slice(padding);
+			assert!(parser.parse(&padded).is_err());
+			assert!(parser.pps(0).is_none());
+			assert_eq!(parser.parse(&written), Ok(Unit::Pps(0)));
+		}
+
+		let replaced = SpsBuilder::new(Profile::High, Level::L3_1)
+			.resolution(64, 64)
+			.build()
+			.unwrap();
+		assert_eq!(
+			parser.parse(&nal(|out| replaced.write(3, out).unwrap())),
+			Ok(Unit::Sps(0))
+		);
+		assert_eq!(parser.pps(0), Some(&pps));
+		assert!(matches!(parser.parse(&slice(&sps, &pps)), Ok(Unit::Slice(_))));
+	}
+
+	/// A parameter set that fails to parse takes the one of its id out, so the sets and slices
+	/// that name it fail too instead of parsing against what the stream replaced.
+	#[test]
+	fn a_failed_parameter_set_replaces_its_id() {
+		let (mut parser, sps, pps) = active();
+		let budget = parser.max_nal_bytes();
+		let written = nal(|out| sps.write(3, out).unwrap());
+		assert!(parser.parse(&written[..6]).is_err());
+		assert!(parser.sps(0).is_none());
+		// With no SPS left, no level bounds the stream.
+		assert_eq!(parser.max_nal_bytes(), 1 << 20);
+		assert_eq!(parser.parse(&slice(&sps, &pps)), Err(Error::Missing));
+		// The PPS waits for its SPS, and reads again once it returns.
+		assert_eq!(parser.pps(0), Some(&pps));
+		assert_eq!(parser.parse(&written), Ok(Unit::Sps(0)));
+		assert_eq!(parser.max_nal_bytes(), budget);
+		assert!(matches!(parser.parse(&slice(&sps, &pps)), Ok(Unit::Slice(_))));
+
+		// A PPS that fails, whether damaged, escaped wrongly, or naming a missing SPS.
+		let other = SpsBuilder::new(Profile::High, Level::L3)
+			.id(5)
+			.resolution(64, 64)
+			.build()
+			.unwrap();
+		let orphan = nal(|out| super::tests::pps(&other).write(3, out).unwrap());
+		let mut damaged = nal(|out| pps.write(3, out).unwrap());
+		damaged.truncate(3);
+		for bad in [damaged.clone(), [&damaged[..], &[0, 0, 2, 0x80]].concat(), orphan] {
+			assert_eq!(parser.parse(&nal(|out| pps.write(3, out).unwrap())), Ok(Unit::Pps(0)));
+			assert!(parser.parse(&bad).is_err());
+			assert!(parser.pps(0).is_none());
+			assert_eq!(parser.parse(&slice(&sps, &pps)), Err(Error::Missing));
+		}
+	}
+
+	/// A unit of another type is refused before it can replace a parameter set of its id.
+	#[test]
+	fn a_unit_of_another_type_replaces_nothing() {
+		let (mut parser, sps, pps) = active();
+		let mut written = nal(|out| sps.write(3, out).unwrap());
+		written.truncate(6);
+		for type_ in [NaluType::SliceDpa, NaluType::SliceExt, NaluType::Sei] {
+			written[0] = 0x60 | type_.value();
+			let _ = parser.parse(&written);
+			assert_eq!(parser.sps(0), Some(&sps));
+			assert_eq!(parser.pps(0), Some(&pps));
+		}
 	}
 }

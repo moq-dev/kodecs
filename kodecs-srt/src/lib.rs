@@ -48,6 +48,8 @@ pub mod access;
 pub mod caller;
 /// An open connection's state machine.
 pub mod connection;
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz;
 /// The listener, which multiplexes handshakes and connections on one socket.
 pub mod listener;
 /// Socket options, as libsrt names them.

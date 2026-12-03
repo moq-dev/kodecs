@@ -208,6 +208,13 @@ impl DuplexConnection {
 		&self.settings
 	}
 
+	/// Panics if the send or receive buffer escapes its own capacity or ordering.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		self.sender.assert_bounded();
+		self.receiver.arq.assert_bounded();
+	}
+
 	pub fn update_statistics(&mut self, now: Instant) {
 		self.stats.elapsed_time = now - self.settings.socket_start_time;
 		self.stats.tx_buffered_time = self.sender.tx_buffered_time();

@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.1.0...kodecs-nvenc-v0.2.0) - 2026-12-03
+
+### Fixed
+
+- *(kodecs-nvenc)* [**breaking**] read NVIDIA driver status codes as integers
+- *(kodecs-h264)* convert frame_crop at build, in the crop unit the bitstream signals
+
+### Other
+
+- *(kodecs-nvenc)* [**breaking**] trim the wrapper and return encoded picture types
+- Merge remote-tracking branch 'origin/main' into quest/m1/audit-code
+- clarify slice padding, CUDA storage, and prerequisites
+- audit the published crate documentation
+- *(kodecs-nvenc)* lint the hand-written wrapper, and drop the unused driver entries
+
 ## [0.1.0]
 
 First release as `kodecs-nvenc`, continuing `moq-nvenc` 0.1.2 from moq-dev/moq; the

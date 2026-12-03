@@ -158,7 +158,36 @@ impl ReceiveBuffer {
 		self.lrsn
 	}
 
+	/// Panics if the buffer outgrows its capacity, holds packets out of order, or acknowledges
+	/// past what it holds.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(super) fn assert_bounded(&self) {
+		assert!(
+			self.buffer.len() <= usize::from(self.max_buffer_size),
+			"{} packets buffered",
+			self.buffer.len()
+		);
+		for (index, packet) in self.buffer.iter().enumerate() {
+			let expected = self.seqno0 + index as u32;
+			assert_eq!(
+				packet.data_sequence_number(),
+				expected,
+				"the receive buffer skips a sequence number"
+			);
+		}
+		assert!(
+			(self.lrsn - self.seqno0) as usize <= self.buffer.len(),
+			"lrsn {:?} is outside the buffer at {:?} holding {}",
+			self.lrsn,
+			self.seqno0,
+			self.buffer.len()
+		);
+	}
+
+	/// Discard everything buffered, moving past it so a late copy is not taken as new.
 	pub(super) fn clear(&mut self) {
+		self.seqno0 = self.next_packet_dsn();
+		self.lrsn = self.seqno0;
 		self.buffer.clear();
 	}
 
@@ -514,6 +543,20 @@ mod receive_buffer {
 			dest_sockid: SocketId(4),
 			payload: b"basic payload"[..].into(),
 		}
+	}
+
+	/// Clearing on close moves past what it held, so a late copy of a packet it already
+	/// acknowledged is refused rather than delivered again.
+	#[test]
+	fn clear_refuses_what_it_held() {
+		let start = Instant::ZERO;
+		let mut buf = ReceiveBuffer::new(start, Duration::from_secs(2), true, SeqNumber(1), PacketCount(8192));
+		let packet = basic_pack();
+		assert!(buf.push_packet(start, packet.clone()).is_ok());
+		buf.clear();
+		assert_eq!(buf.next_ack_dsn(), SeqNumber(2));
+		assert!(matches!(buf.push_packet(start, packet), Err(PacketTooLate { .. })));
+		buf.assert_bounded();
 	}
 
 	#[test]

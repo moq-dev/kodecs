@@ -191,6 +191,11 @@ impl AutomaticRepeatRequestAlgorithm {
 		self.receive_buffer.permanent_drops()
 	}
 
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		self.receive_buffer.assert_bounded();
+	}
+
 	pub(crate) fn is_flushed(&self) -> bool {
 		self.receive_buffer.is_empty() && self.ack_history_window.is_finished(self.receive_buffer.next_ack_dsn())
 	}
@@ -224,13 +229,16 @@ impl AutomaticRepeatRequestAlgorithm {
 				.next_full_ack(now, self.rtt.mean(), self.receive_buffer.next_ack_dsn())?;
 
 		let arrival_speed = self.arrival_speed.calculate();
+		let estimated_link_capacity = arrival_speed.and(self.link_capacity_estimate.calculate());
 
+		// The wire carries each rate only after the ones before it, so the byte rate goes only
+		// with a link capacity, and that only with a packet rate.
 		let statistics = AckStatistics {
 			rtt: self.rtt,
 			buffer_available: self.receive_buffer.buffer_available() as u32,
 			packet_receive_rate: arrival_speed.map(|(packets, _)| packets),
-			estimated_link_capacity: self.link_capacity_estimate.calculate(),
-			data_receive_rate: arrival_speed.map(|(_, bytes)| bytes),
+			estimated_link_capacity,
+			data_receive_rate: estimated_link_capacity.and(arrival_speed.map(|(_, bytes)| bytes)),
 		};
 
 		Some(Acknowledgement::Full(dsn, statistics, fasn))

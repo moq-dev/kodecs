@@ -17,7 +17,9 @@ still needs until [encoder](/quest/m1/opus-safe/encoder.md) finishes.
   (`src/opus_decoder.c`, `src/opus_multistream_decoder.c`,
   `src/opus_multistream.c`, `src/opus.c` soft-clipping, DTX 1-byte packet
   handling, and redundancy/hybrid switching) using owned `SilkDecoder` and
-  `CeltDecoder` fields instead of byte-offset allocations.
+  `CeltDecoder` fields instead of byte-offset allocations. Hybrid redundancy
+  shrinks the CELT layer's length, so give the safe CELT decoder a range decoder
+  over `len - redundancy_bytes`, as libopus shrinks `dec.storage`.
 - Wire `kodecs_opus::Decoder`, `kodecs_opus::Mapping`, and
   `kodecs_opus::packet` to the safe 1.6.1 implementation without changing the
   public API.
@@ -32,8 +34,7 @@ still needs until [encoder](/quest/m1/opus-safe/encoder.md) finishes.
   and swole benchmark comparison against C 1.6.1 in the PR body.
 - Delete c2rust decoder-only files no longer referenced by the c2rust 1.3.1
   encoder, and delete the entire temporary `#[doc(hidden)]` staging module
-  introduced with the shared core and extended by
-  [decoder-celt](/quest/m1/opus-safe/decoder-celt.md) and
+  introduced with the shared core and extended by the CELT port and
   [decoder-silk](/quest/m1/opus-safe/decoder-silk.md).
 - Update user-facing docs (`kodecs-opus/src/lib.rs`, `kodecs-opus/README.md`,
   and `kodecs-opus/Cargo.toml`'s description) to accurately state that
@@ -47,5 +48,4 @@ and decode output advances from libopus 1.3.1 to wire-compatible libopus
 
 ## Required
 
-- [Port the libopus 1.6.1 CELT decoder to safe Rust](/quest/m1/opus-safe/decoder-celt.md) - safe CELT 1.6.1 decode and PLC
 - [Port the libopus 1.6.1 SILK decoder to safe Rust](/quest/m1/opus-safe/decoder-silk.md) - safe SILK 1.6.1 decode, resampler, PLC, and CNG

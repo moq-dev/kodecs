@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.1.0...kodecs-rtmp-v0.2.0) - 2026-12-03
+
+### Added
+
+- *(kodecs-rtmp)* fuzz the handshake and sessions with a peer's bytes
+- *(kodecs-rtmp)* [**breaking**] type user-control event payloads
+- *(kodecs-rtmp)* [**breaking**] take elapsed time from callers
+- *(kodecs-rtmp)* [**breaking**] raise every publishing-stream data message with its bytes
+
+### Fixed
+
+- *(rtmp)* serialize playback startup packets in send order
+- *(kodecs-rtmp)* ship the session fuzz captures in the published crate
+- *(kodecs-rtmp)* [**breaking**] compare timestamps with cmp_adjacent
+- *(fuzz)* run cargo-fuzz from a pinned Nix shell
+- *(kodecs-h264)* convert frame_crop at build, in the crop unit the bitstream signals
+
+### Other
+
+- Say every event carries the verbatim app in MIGRATE
+- Expose the RTMP connect app exactly as the client sent it
+- Merge main and keep the playback startup send order
+- Validate the RTMP stream name before checking stream state
+- Require bytes 1.10 for fallible chunk reads and close the completed quest
+- Share RTMP session codec errors and report rejected playback as failed
+- *(rtmp)* run session capture replays through the shared decoder
+- Merge remote-tracking branch 'origin/main' into quest/m1/kodecs-rtmp-trim
+- *(rtmp)* decode the optional bandwidth command during server setup
+- Merge pull request #82 from moq-dev/quest/m1/kodecs-rtmp-session-fuzz
+- *(rtmp)* [**breaking**] share connection plumbing and trim unused API
+- Merge remote-tracking branch 'origin/main' into quest/m1/kodecs-rtmp-session-fuzz
+- Merge main and retain both RTMP migration notes
+- Merge pull request #57 from moq-dev/quest/m1/fuzz-dev-shell
+- Merge main and preserve elapsed time for RTMP capabilities
+- Merge main into the fuzz dev shell branch
+- Merge pull request #61 from moq-dev/quest/m2/audit-invariants
+- Audit media invariants and preserve empty RTMP messages
+- *(rtmp)* clarify session timestamps and release prerequisites
+- Expose server capabilities on RTMP connection acceptance
+- hold kodecs-pipewire unpublished until its client lands, keep Metadata, and document error-level onStatus
+- *(kodecs-rtmp)* scope the unparsed-script-data claim to the server session
+- Merge remote-tracking branch 'origin/main' into quest/m1/audit-code
+- Merge pull request #24 from moq-dev/quest/m1/audit-tests
+- clarify slice padding, CUDA storage, and prerequisites
+- audit the published crate documentation
+- *(kodecs-rtmp)* keep the public API unchanged; expect the lints that would grow it
+- address review notes on the doc-example gate, play rejection, and fuzz seeds
+- cover rejection, in-read chunk sizes, level limits, and doc examples
+- *(kodecs-rtmp)* lint the fork like the rest of the workspace
+
 ### Added
 
 - The chunk codecs, session configs, `StreamMetadata`, and `MessagePayload` implement

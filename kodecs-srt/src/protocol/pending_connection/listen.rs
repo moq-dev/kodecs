@@ -264,16 +264,21 @@ impl Listen {
 		timestamp: TimeStamp,
 		r: ConnectionReject,
 	) -> ConnectionResult {
+		let mut shake = HandshakeControlInfo {
+			shake_type: ShakeType::Rejection(r.reason()),
+			socket_id: self.init_settings.local_sockid,
+			..response_to.clone()
+		};
+		// What was refused is only ever parsed, never sent.
+		if let HandshakeVsInfo::V5(info) = &mut shake.info {
+			info.unsupported = None;
+		}
 		Reject(
 			Some((
 				ControlPacket {
 					timestamp,
 					dest_sockid: response_to.socket_id,
-					control_type: ControlTypes::Handshake(HandshakeControlInfo {
-						shake_type: ShakeType::Rejection(r.reason()),
-						socket_id: self.init_settings.local_sockid,
-						..response_to.clone()
-					}),
+					control_type: ControlTypes::Handshake(shake),
 				}
 				.into(),
 				from,

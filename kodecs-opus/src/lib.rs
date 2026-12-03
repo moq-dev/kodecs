@@ -17,10 +17,11 @@ mod safe;
 pub use encoder::{Application, Encoder, Signal};
 pub use safe::Error;
 
-/// Temporary access to the staged packet parser for the C reference harness.
+/// Temporary access to the staged packet parser and CELT decoder for the C reference harness.
 #[cfg(feature = "unstable")]
 #[doc(hidden)]
 pub mod unstable {
+	pub use crate::safe::celt::shim as celt;
 	pub use crate::safe::packet;
 }
 pub use multistream::{Decoder, Mapping};

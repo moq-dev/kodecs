@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.1.0...kodecs-h265-v0.2.0) - 2026-12-03
+
+### Added
+
+- *(kodecs-h264)* [**breaking**] write the clean syntax, delete the cros-codecs code, relicense
+
+### Fixed
+
+- address review of the kodecs-h264 relicense
+
+### Other
+
+- Merge main into h265 peek_id, reading ids through rbsp_prefix
+- Describe every failure of the h265 peek_id readers
+- Make kodecs-h265 parameter set peek_id public for callers
+
 ### Added
 
 - `Sps::peek_id` is public and `Pps::peek_id` is new: the parameter set id that `Parser::parse_sps` and

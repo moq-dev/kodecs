@@ -62,6 +62,11 @@ impl Sender {
 	pub(crate) fn tx_buffered_bytes(&self) -> u64 {
 		u64::try_from(self.send_buffer.len_bytes()).unwrap()
 	}
+
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		self.send_buffer.assert_bounded();
+	}
 }
 
 pub(crate) struct SenderContext<'a> {
