@@ -1338,8 +1338,13 @@ mod tests {
 		}
 	}
 
+	/// Opens an encoder for `config`, on the node under test unless it names one.
 	fn encoder(config: Config) -> Encoder {
-		Encoder::new(config).expect("open the VA-API encoder")
+		Encoder::new(Config {
+			device: config.device.clone().or_else(|| Some(crate::testing::device())),
+			..config
+		})
+		.expect("open the VA-API encoder")
 	}
 
 	/// The NAL unit types that open an IDR access unit: the IDR slice, then the parameter sets it carries.
@@ -1536,7 +1541,7 @@ mod tests {
 	#[ignore = "requires a VA-API render node"]
 	fn the_render_node_is_found_or_named() {
 		for codec in CODECS {
-			let encoder = encoder(config(codec));
+			let encoder = Encoder::new(config(codec)).expect("open the VA-API encoder");
 			let device = encoder.config().device.clone().expect("the picked node is recorded");
 			let display = Display::open_drm_display(&device).expect("reopen the picked node");
 			probe(&display, codec).expect("the picked node encodes the codec");
@@ -1662,47 +1667,40 @@ mod tests {
 		unknown.check(u32::MAX, u32::MAX).expect("no bound to break");
 	}
 
-	/// On every node that encodes, a frame whose coded width falls under the
-	/// driver's minimum is refused naming it, and the narrowest frame coded at
-	/// the minimum encodes, so the driver bounds the coded size rather than the
-	/// frame's own.
+	/// A frame whose coded width falls under the driver's minimum is refused
+	/// naming it, and the narrowest frame coded at the minimum encodes, so the
+	/// driver bounds the coded size rather than the frame's own.
 	#[test]
 	#[ignore = "requires a VA-API render node"]
 	fn a_frame_under_the_minimum_width_is_refused_naming_it() {
-		let mut probed = 0;
-		for device in crate::DrmDeviceIterator::default() {
-			let display = Display::open_drm_display(&device).expect("open a render node");
-			let vendor = display.query_vendor_string().unwrap_or_default();
-			for codec in CODECS {
-				let Ok(limits) = probe(&display, codec) else { continue };
-				eprintln!("{device:?} ({vendor}) {codec:?}: {limits:?}");
-				probed += 1;
-				let min = limits.min_width.expect("the driver names a minimum width");
-				// The widest frame coded under the minimum, and the narrowest coded at or above it.
-				let step = limits.round.0.max(2);
-				let (under, over) = ((min - 1) / step * step, min.next_multiple_of(step) - step + 2);
-				let named = |width| Config {
-					width,
-					device: Some(device.clone()),
-					..config(codec)
-				};
-				if under > 0 {
-					let err = Encoder::new(named(under))
-						.err()
-						.expect("a frame under the minimum is refused");
-					let wanted = format!("minimum encode width of {min}");
-					assert!(err.to_string().contains(&wanted), "{codec:?} {under} wide: {err:#}");
-				}
-				let mut encoder =
-					Encoder::new(named(over)).unwrap_or_else(|e| panic!("{device:?} {codec:?} {over} wide: {e:#}"));
-				let frame = encoder.encode_nv12(&nv12_frame(over, HEIGHT, 0), true);
-				assert!(
-					!frame.expect("encode").is_empty(),
-					"{device:?} {codec:?} {over} wide coded nothing"
-				);
+		let display = crate::testing::display();
+		let vendor = display.query_vendor_string().unwrap_or_default();
+		for codec in CODECS {
+			let limits = probe(&display, codec).unwrap_or_else(|e| panic!("{vendor}: no {codec:?} encoder: {e:#}"));
+			eprintln!("{vendor} {codec:?}: {limits:?}");
+			let min = limits.min_width.expect("the driver names a minimum width");
+			// The widest frame coded under the minimum, and the narrowest coded at or above it.
+			let step = limits.round.0.max(2);
+			let (under, over) = ((min - 1) / step * step, min.next_multiple_of(step) - step + 2);
+			let named = |width| Config {
+				width,
+				device: Some(crate::testing::device()),
+				..config(codec)
+			};
+			if under > 0 {
+				let err = Encoder::new(named(under))
+					.err()
+					.expect("a frame under the minimum is refused");
+				let wanted = format!("minimum encode width of {min}");
+				assert!(err.to_string().contains(&wanted), "{codec:?} {under} wide: {err:#}");
 			}
+			let mut encoder = Encoder::new(named(over)).unwrap_or_else(|e| panic!("{codec:?} {over} wide: {e:#}"));
+			let frame = encoder.encode_nv12(&nv12_frame(over, HEIGHT, 0), true);
+			assert!(
+				!frame.expect("encode").is_empty(),
+				"{codec:?} {over} wide coded nothing"
+			);
 		}
-		assert!(probed > 0, "no render node encodes");
 	}
 
 	/// A size 4:2:0 chroma cannot halve is refused before any device opens.
@@ -1824,7 +1822,7 @@ mod tests {
 	#[test]
 	#[ignore = "requires a VA-API render node"]
 	fn an_upload_reads_back_as_the_same_pixels() {
-		let display = Display::open().expect("no VA-API display");
+		let display = crate::testing::display();
 		for (width, height) in [(WIDTH, HEIGHT), (852, 478)] {
 			let frame = nv12_frame(width, height, 3);
 			let mut surface = blank_surface(&display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (width, height));
@@ -1899,7 +1897,7 @@ mod tests {
 	#[ignore = "requires a VA-API render node and FFmpeg"]
 	fn a_refused_import_leaves_the_encoder_usable() {
 		let mut encoder = encoder(config(Codec::H264));
-		let display = Display::open().expect("no VA-API display");
+		let display = crate::testing::display();
 		// A format with no mapping, and a real buffer under a modifier no driver has.
 		let unmapped = DmaBuf {
 			drm_format: u32::from_le_bytes(*b"ZZZZ"),
@@ -1935,7 +1933,7 @@ mod tests {
 				color: Color::infer(height),
 				..config(codec)
 			});
-			let display = Display::open().expect("no VA-API display");
+			let display = crate::testing::display();
 			let unit = encoder
 				.encode_dmabuf(nv12_dmabuf(&display, (width, height), 0), true)
 				.expect("encode the DMA-BUF");
@@ -1962,7 +1960,7 @@ mod tests {
 			color: Color::BT601,
 			..config(codec)
 		});
-		let display = Display::open().expect("no VA-API display");
+		let display = crate::testing::display();
 		// Flat red, written in BT.709.
 		let [y, u, v] = limited([255, 0, 0], Color::BT709).map(|value| value.round() as u8);
 		let surface = surface_with(
@@ -2012,7 +2010,7 @@ mod tests {
 	fn an_nv12_dmabuf_encodes_in_place() {
 		for codec in CODECS {
 			let mut encoder = encoder(config(codec));
-			let display = Display::open().expect("no VA-API display");
+			let display = crate::testing::display();
 			let mut stream = Vec::new();
 			for step in 0..5 {
 				let buffer = nv12_dmabuf(&display, (WIDTH, HEIGHT), step);
@@ -2044,7 +2042,7 @@ mod tests {
 
 	fn dmabuf_at_another_size_is_scaled(codec: Codec) {
 		let mut encoder = encoder(config(codec));
-		let display = Display::open().expect("no VA-API display");
+		let display = crate::testing::display();
 		let mut stream = Vec::new();
 		for step in 0..3 {
 			let buffer = nv12_dmabuf(&display, (WIDTH * 2, HEIGHT * 2), step);
@@ -2080,7 +2078,7 @@ mod tests {
 			.flat_map(|codec| [(codec, Color::BT601), (codec, Color::BT709)])
 		{
 			let mut encoder = encoder(Config { color, ..config(codec) });
-			let display = Display::open().expect("no VA-API display");
+			let display = crate::testing::display();
 			let surface = surface_with(
 				&display,
 				VA_FOURCC_BGRX,
