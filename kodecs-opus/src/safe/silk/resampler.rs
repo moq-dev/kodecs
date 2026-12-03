@@ -1,20 +1,23 @@
-//! The decoder's resampler from SILK's internal rate to the output rate, from
+//! The resamplers between SILK's internal rate and the API rate, in either direction, from
 //! silk/resampler.c, resampler_private_up2_HQ.c, resampler_private_IIR_FIR.c,
 //! resampler_private_down_FIR.c, resampler_private_AR2.c, and resampler_rom.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
 use super::fixed::{rshift_round, sat16, smlabb, smlawb, smulbb, smulwb, smulww};
-use super::Rate;
 
 /// Input samples per batch: 10 ms.
 const BATCH_MS: usize = 10;
-/// The largest batch, 10 ms at 16 kHz.
-const MAX_BATCH: usize = BATCH_MS * 16;
+/// The highest input rate, 48 kHz.
+const MAX_IN_KHZ: usize = 48;
+/// The largest batch that upsamples, 10 ms at 16 kHz.
+const MAX_UP_BATCH: usize = BATCH_MS * 16;
+/// The largest batch that downsamples, 10 ms at 48 kHz.
+const MAX_DOWN_BATCH: usize = BATCH_MS * MAX_IN_KHZ;
 const ORDER_FIR_12: usize = 8;
 const DOWN_ORDER_FIR0: usize = 18;
 const DOWN_ORDER_FIR1: usize = 24;
-/// The largest downsampling FIR order the decoder uses.
-const MAX_DOWN_ORDER: usize = DOWN_ORDER_FIR1;
+const DOWN_ORDER_FIR2: usize = 36;
+const MAX_DOWN_ORDER: usize = DOWN_ORDER_FIR2;
 
 const UP2_HQ_0: [i32; 3] = [1746, 14986, 39083 - 65536];
 const UP2_HQ_1: [i32; 3] = [6854, 25769, 55542 - 65536];
@@ -31,6 +34,19 @@ const COEFS_2_3: [i16; 2 + 2 * DOWN_ORDER_FIR0 / 2] = [
 /// 1:2 downsampling: two AR2 coefficients, then half of a symmetric FIR.
 const COEFS_1_2: [i16; 2 + DOWN_ORDER_FIR1 / 2] = [
 	616, -14323, -10, 39, 58, -46, -84, 120, 184, -315, -541, 1284, 5380, 9024,
+];
+
+/// 1:3 downsampling: two AR2 coefficients, then half of a symmetric FIR.
+const COEFS_1_3: [i16; 2 + DOWN_ORDER_FIR2 / 2] = [
+	16102, -15162, -13, 0, 20, 26, 5, -31, -43, -4, 65, 90, 7, -157, -248, -44, 593, 1583, 2612, 3271,
+];
+/// 1:4 downsampling: two AR2 coefficients, then half of a symmetric FIR.
+const COEFS_1_4: [i16; 2 + DOWN_ORDER_FIR2 / 2] = [
+	22500, -15099, 3, -14, -20, -15, 2, 25, 37, 25, -16, -71, -107, -79, 50, 292, 623, 982, 1288, 1464,
+];
+/// 1:6 downsampling: two AR2 coefficients, then half of a symmetric FIR.
+const COEFS_1_6: [i16; 2 + DOWN_ORDER_FIR2 / 2] = [
+	27540, -15257, 17, 12, 8, 1, -10, -22, -30, -32, -22, 3, 44, 100, 168, 243, 317, 381, 429, 455,
 ];
 
 /// Interpolation fractions of 1/24, 3/24, ..., 23/24.
@@ -68,11 +84,11 @@ enum Method {
 	},
 }
 
-/// Resampling state between one internal rate and one output rate.
+/// Resampling state between one rate and another: `silk_resampler_state_struct`.
 #[derive(Clone, Debug)]
 pub(super) struct Resampler {
 	iir: [i32; 6],
-	delay: [i16; 16],
+	delay: [i16; MAX_IN_KHZ],
 	method: Method,
 	batch: usize,
 	inv_ratio_q16: i32,
@@ -82,24 +98,31 @@ pub(super) struct Resampler {
 }
 
 impl Resampler {
-	/// A resampler from `rate` to `out_hz`, one of 8, 12, 16, 24, or 48 kHz.
-	pub fn new(rate: Rate, out_hz: i32) -> Self {
-		// Delay compensation equalizing the total delay across rate pairs.
-		const DELAY: [[u8; 5]; 3] = [[4, 0, 2, 0, 0], [0, 9, 4, 7, 4], [0, 3, 12, 7, 7]];
-		let in_hz = rate.hz();
-		let out_index = match out_hz {
+	/// `silk_resampler_init`: a resampler from `in_hz` to `out_hz`. The encoder's goes from 8, 12,
+	/// 16, 24, or 48 kHz to 8, 12, or 16 kHz, the decoder's the other way.
+	pub fn new(in_hz: i32, out_hz: i32, for_encoder: bool) -> Self {
+		// Delay compensation equalizing the total delay across rate pairs, by input then output.
+		const DELAY_ENC: [[u8; 3]; 5] = [[6, 0, 3], [0, 7, 3], [0, 1, 10], [0, 2, 6], [18, 10, 12]];
+		const DELAY_DEC: [[u8; 5]; 3] = [[4, 0, 2, 0, 0], [0, 9, 4, 7, 4], [0, 3, 12, 7, 7]];
+		let rate_id = |hz: i32| match hz {
 			8000 => 0,
 			12000 => 1,
 			16000 => 2,
 			24000 => 3,
 			48000 => 4,
-			_ => unreachable!("the output rate is one Opus decodes to"),
+			_ => panic!("{hz} Hz is not a rate SILK resamples"),
 		};
-		let in_index = match rate {
-			Rate::Khz8 => 0,
-			Rate::Khz12 => 1,
-			Rate::Khz16 => 2,
+		let (internal_hz, api_hz) = if for_encoder { (out_hz, in_hz) } else { (in_hz, out_hz) };
+		assert!(
+			matches!(internal_hz, 8000 | 12000 | 16000),
+			"{internal_hz} Hz is not an internal SILK rate"
+		);
+		let input_delay = if for_encoder {
+			DELAY_ENC[rate_id(api_hz)][rate_id(internal_hz)]
+		} else {
+			DELAY_DEC[rate_id(internal_hz)][rate_id(api_hz)]
 		};
+
 		let mut up2x = 0;
 		let method = if out_hz > in_hz {
 			if out_hz == in_hz * 2 {
@@ -115,8 +138,14 @@ impl Resampler {
 				(DOWN_ORDER_FIR0, 2, &COEFS_2_3)
 			} else if out_hz * 2 == in_hz {
 				(DOWN_ORDER_FIR1, 1, &COEFS_1_2)
+			} else if out_hz * 3 == in_hz {
+				(DOWN_ORDER_FIR2, 1, &COEFS_1_3)
+			} else if out_hz * 4 == in_hz {
+				(DOWN_ORDER_FIR2, 1, &COEFS_1_4)
+			} else if out_hz * 6 == in_hz {
+				(DOWN_ORDER_FIR2, 1, &COEFS_1_6)
 			} else {
-				unreachable!("SILK decodes no lower than half its internal rate")
+				unreachable!("every downsampling ratio between valid rates has a filter")
 			};
 			Method::DownFir {
 				fir: [0; MAX_DOWN_ORDER],
@@ -133,16 +162,16 @@ impl Resampler {
 		while smulww(inv_ratio_q16, out_hz) < in_hz << up2x {
 			inv_ratio_q16 += 1;
 		}
-		let in_khz = rate.khz();
+		let in_khz = in_hz as usize / 1000;
 		Self {
 			iir: [0; 6],
-			delay: [0; 16],
+			delay: [0; MAX_IN_KHZ],
 			method,
 			batch: in_khz * BATCH_MS,
 			inv_ratio_q16,
 			in_khz,
 			out_khz: out_hz as usize / 1000,
-			input_delay: DELAY[in_index][out_index].into(),
+			input_delay: input_delay.into(),
 		}
 	}
 
@@ -235,7 +264,7 @@ fn iir_fir(
 	out: &mut [i16],
 	mut input: &[i16],
 ) -> usize {
-	let mut buf = [0i16; 2 * MAX_BATCH + ORDER_FIR_12];
+	let mut buf = [0i16; 2 * MAX_UP_BATCH + ORDER_FIR_12];
 	buf[..ORDER_FIR_12].copy_from_slice(fir);
 	let mut written = 0;
 	let mut count;
@@ -283,7 +312,7 @@ struct DownFir<'c> {
 impl DownFir<'_> {
 	fn run(&self, iir: &mut [i32; 6], fir: &mut [i32; MAX_DOWN_ORDER], out: &mut [i16], mut input: &[i16]) {
 		let order = self.order;
-		let mut buf = [0i32; MAX_BATCH + MAX_DOWN_ORDER];
+		let mut buf = [0i32; MAX_DOWN_BATCH + MAX_DOWN_ORDER];
 		buf[..order].copy_from_slice(&fir[..order]);
 		let fir_coefs = &self.coefs[2..];
 		let mut written = 0;
@@ -314,6 +343,7 @@ impl DownFir<'_> {
 						}
 						res
 					}
+					// The 1:2, 1:3, 1:4, and 1:6 filters are symmetric.
 					_ => {
 						let mut res = smulwb(x[0] + x[order - 1], fir_coefs[0].into());
 						for j in 1..order / 2 {
@@ -345,5 +375,141 @@ fn ar2(s: &mut [i32; 2], out_q8: &mut [i32], input: &[i16], a_q14: [i16; 2]) {
 		let out32 = out32 << 2;
 		s[0] = smlawb(s[1], out32, a_q14[0].into());
 		s[1] = smulwb(out32, a_q14[1].into());
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::silk::resampler as reference;
+	use std::f64::consts::TAU;
+
+	const API_HZ: [i32; 5] = [8000, 12000, 16000, 24000, 48000];
+	const INTERNAL_HZ: [i32; 3] = [8000, 12000, 16000];
+
+	/// Every rate pair, as input rate, output rate, and whether the encoder uses it.
+	fn pairs() -> impl Iterator<Item = (i32, i32, bool)> {
+		API_HZ.into_iter().flat_map(|api| {
+			INTERNAL_HZ
+				.into_iter()
+				.flat_map(move |internal| [(api, internal, true), (internal, api, false)])
+		})
+	}
+
+	/// Resample `input` in calls of `ms` milliseconds, cycling.
+	fn resample(resampler: &mut Resampler, input: &[i16], in_hz: i32, out_hz: i32, ms: &[usize]) -> Vec<i16> {
+		let (in_khz, out_khz) = (in_hz as usize / 1000, out_hz as usize / 1000);
+		let mut out = vec![0; input.len() / in_khz * out_khz];
+		let (mut read, mut written) = (0, 0);
+		for &ms in ms.iter().cycle() {
+			if read + ms * in_khz > input.len() {
+				break;
+			}
+			resampler.process(
+				&mut out[written..written + ms * out_khz],
+				&input[read..read + ms * in_khz],
+			);
+			read += ms * in_khz;
+			written += ms * out_khz;
+		}
+		out.truncate(written);
+		out
+	}
+
+	/// A sine of `freq` Hz at `fs`, 100 ms long.
+	fn sine(fs: i32, freq: f64, amp: f64) -> Vec<i16> {
+		(0..fs as usize / 10)
+			.map(|t| (amp * (TAU * freq * t as f64 / f64::from(fs)).sin()) as i16)
+			.collect()
+	}
+
+	/// The amplitude, delay in seconds modulo a period, and relative residual energy of the
+	/// `freq` Hz sine that best fits `y` at `fs`, over a whole number of periods.
+	fn fit(y: &[i16], fs: f64, freq: f64) -> (f64, f64, f64) {
+		let w = TAU * freq / fs;
+		let (cos, sin) = y.iter().enumerate().fold((0.0, 0.0), |(c, s), (n, &y)| {
+			(
+				c + f64::from(y) * (w * n as f64).cos(),
+				s + f64::from(y) * (w * n as f64).sin(),
+			)
+		});
+		let half = y.len() as f64 / 2.0;
+		let residual = y
+			.iter()
+			.enumerate()
+			.map(|(n, &y)| (f64::from(y) - (sin * (w * n as f64).sin() + cos * (w * n as f64).cos()) / half).powi(2))
+			.sum::<f64>();
+		let energy = y.iter().map(|&y| f64::from(y).powi(2)).sum::<f64>();
+		let delay = (-cos).atan2(sin).rem_euclid(TAU) / (TAU * freq);
+		((cos * cos + sin * sin).sqrt() / half, delay, residual / energy)
+	}
+
+	#[test]
+	fn matches_the_reference_bit_exactly() {
+		let mut seed = 1;
+		for (in_hz, out_hz, for_encoder) in pairs() {
+			let input: Vec<i16> = sine(in_hz, 440.0, 12000.0)
+				.into_iter()
+				.chain(sine(in_hz, 3100.0, 30000.0))
+				.map(|x| {
+					seed = super::super::fixed::rand(seed);
+					x.saturating_add((seed >> 20) as i16)
+				})
+				.collect();
+			let mut resampler = Resampler::new(in_hz, out_hz, for_encoder);
+			let mut expected_state = reference::silk_resampler_init(in_hz, out_hz, for_encoder.into());
+			let ms = [10, 1, 3, 20, 7];
+			let out = resample(&mut resampler, &input, in_hz, out_hz, &ms);
+			let mut expected = Vec::new();
+			let mut read = 0;
+			for &ms in ms.iter().cycle() {
+				let len = ms * in_hz as usize / 1000;
+				if read + len > input.len() {
+					break;
+				}
+				let mut chunk = vec![0; ms * out_hz as usize / 1000];
+				reference::silk_resampler(&mut expected_state, &mut chunk, &input[read..read + len]);
+				expected.extend(chunk);
+				read += len;
+			}
+			assert_eq!(out, expected, "{in_hz} Hz to {out_hz} Hz");
+		}
+	}
+
+	#[test]
+	fn encoder_keeps_a_sine_and_its_delay() {
+		const FREQ: f64 = 250.0;
+		for internal_hz in INTERNAL_HZ {
+			// Copying delays by whole samples; every other ratio matches it to within a sample.
+			let copy_delay = {
+				let delay = Resampler::new(internal_hz, internal_hz, true).input_delay;
+				let input = sine(internal_hz, FREQ, 8000.0);
+				let out = resample(
+					&mut Resampler::new(internal_hz, internal_hz, true),
+					&input,
+					internal_hz,
+					internal_hz,
+					&[10],
+				);
+				assert_eq!(out[delay..], input[..input.len() - delay]);
+				delay as f64 / f64::from(internal_hz)
+			};
+			for api_hz in API_HZ {
+				let input = sine(api_hz, FREQ, 8000.0);
+				let mut resampler = Resampler::new(api_hz, internal_hz, true);
+				let out = resample(&mut resampler, &input, api_hz, internal_hz, &[10]);
+				// Skip the first 20 ms while the filters settle, then fit 80 ms, 20 periods.
+				let skip = internal_hz as usize / 50;
+				let (amp, delay, residual) = fit(&out[skip..], f64::from(internal_hz), FREQ);
+				let delay = (delay - skip as f64 / f64::from(internal_hz)).rem_euclid(1.0 / FREQ);
+				let pair = format!("{api_hz} Hz to {internal_hz} Hz");
+				assert!((amp / 8000.0 - 1.0).abs() < 0.01, "{pair}: amplitude {amp}");
+				assert!(residual < 1e-6, "{pair}: residual {residual}");
+				assert!(
+					(delay - copy_delay).abs() < 1.0 / 16000.0,
+					"{pair}: delay {delay} s, not {copy_delay} s"
+				);
+			}
+		}
 	}
 }
