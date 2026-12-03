@@ -1,7 +1,7 @@
 //! The decoder fuzz target body, enabled by the `fuzz` feature, and its seeds.
 //!
-//! The target decodes a sequence of hostile packets through kodecs-opus and C libopus 1.3.1,
-//! the release it transpiles, and asserts the two agree on every result and every output
+//! The target decodes a sequence of hostile packets through kodecs-opus and C libopus 1.6.1,
+//! the release it ports, and asserts the two agree on every result and every output
 //! sample's bits. It lives here rather than in `fuzz/fuzz_targets/` so `just test` replays the
 //! committed regressions on stable. See `fuzz/README.md` for the workflow.
 
@@ -40,7 +40,7 @@ fn mapping(selector: u8) -> Mapping {
 	}
 }
 
-/// Decode the packets `data` holds through kodecs-opus and C libopus 1.3.1, and panic if
+/// Decode the packets `data` holds through kodecs-opus and C libopus 1.6.1, and panic if
 /// they disagree.
 ///
 /// The first byte picks the layout, output rate, and gain; then each packet is a
@@ -57,7 +57,7 @@ pub fn decode(data: &[u8]) {
 	};
 	let channels = config.mapping.table.len();
 	let mut ours = Implementation::KodecsOpus.decoder(&config).unwrap();
-	let mut theirs = Implementation::Libopus(Version::V1_3_1).decoder(&config).unwrap();
+	let mut theirs = Implementation::Libopus(Version::V1_6_1).decoder(&config).unwrap();
 	let mut ours_pcm = vec![0.0; MAX_FRAME * channels];
 	let mut theirs_pcm = vec![0.0; MAX_FRAME * channels];
 	let mut last = None;

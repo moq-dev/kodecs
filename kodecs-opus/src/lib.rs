@@ -1,31 +1,14 @@
-//! Opus encoding and decoding, through libopus 1.3.1 transpiled to Rust by c2rust.
+//! Opus decoding in safe Rust, ported from scalar libopus 1.6.1.
 //!
-//! The public API is safe and covers what `moq-audio` needs: a mono or stereo
-//! [`Encoder`], a [`Decoder`] for any channel [`Mapping`] (mono and stereo
-//! included), and the [`packet`] helpers. The transpiled C stays private, vendored
-//! from `unsafe-libopus` 0.2.0 and kept as transpiled, unlinted, so it diffs
-//! against upstream with `git diff -w` (beyond formatting, only the fixes the
-//! README lists differ), and so a safe implementation can replace it without
-//! changing this API.
+//! [`Decoder`] supports mono, stereo, and multistream [`Mapping`]s. The [`packet`] module reads
+//! packet framing. The mono and stereo [`Encoder`] uses libopus 1.3.1 transpiled by c2rust.
 
 mod encoder;
 mod error;
-mod multistream;
-pub mod packet;
 mod safe;
 
 pub use encoder::{Application, Encoder, Signal};
-pub use safe::Error;
-
-/// Temporary access to the staged safe decoder parts for the C reference harness.
-#[cfg(feature = "unstable")]
-#[doc(hidden)]
-pub mod unstable {
-	pub use crate::safe::celt::shim as celt;
-	pub use crate::safe::packet;
-	pub use crate::safe::silk_only::SilkOnlyDecoder;
-}
-pub use multistream::{Decoder, Mapping};
+pub use safe::{packet, Decoder, Error, Mapping};
 
 // The transpiled C below is unlinted, so it stays as upstream wrote it.
 #[allow(warnings, clippy::all, reason = "transpiled C, kept as upstream wrote it")]
@@ -37,7 +20,6 @@ mod varargs;
 mod celt {
 	pub mod bands;
 	pub mod celt;
-	pub mod celt_decoder;
 	pub mod celt_encoder;
 	pub mod celt_lpc;
 	pub mod cwrs;
@@ -64,7 +46,6 @@ mod celt {
 )]
 mod silk {
 	pub mod A2NLSF;
-	pub mod CNG;
 	pub mod HP_variable_cutoff;
 	pub mod LPC_analysis_filter;
 	pub mod LPC_fit;
@@ -80,7 +61,6 @@ mod silk {
 	pub mod NLSF_unpack;
 	pub mod NSQ;
 	pub mod NSQ_del_dec;
-	pub mod PLC;
 	pub mod VAD;
 	pub mod VQ_WMat_EC;
 	pub mod ana_filt_bank_1;
@@ -92,14 +72,6 @@ mod silk {
 	pub mod control_SNR;
 	pub mod control_audio_bandwidth;
 	pub mod control_codec;
-	pub mod dec_API;
-	pub mod decode_core;
-	pub mod decode_frame;
-	pub mod decode_indices;
-	pub mod decode_parameters;
-	pub mod decode_pitch;
-	pub mod decode_pulses;
-	pub mod decoder_set_fs;
 	pub mod enc_API;
 	pub mod encode_indices;
 	pub mod encode_pulses;
@@ -133,7 +105,6 @@ mod silk {
 		pub mod wrappers_FLP;
 	} // mod float
 	pub mod gain_quant;
-	pub mod init_decoder;
 	pub mod init_encoder;
 	pub mod inner_prod_aligned;
 	pub mod interpolate;
@@ -148,7 +119,6 @@ mod silk {
 	pub mod sort;
 	pub mod stereo_LR_to_MS;
 	pub mod stereo_MS_to_LR;
-	pub mod stereo_decode_pred;
 	pub mod stereo_encode_pred;
 	pub mod stereo_find_predictor;
 	pub mod stereo_quant_pred;
@@ -178,12 +148,9 @@ mod src {
 	pub mod mlp;
 	pub mod mlp_data;
 	pub mod opus;
-	pub mod opus_decoder;
 	pub mod opus_encoder;
 	pub mod opus_multistream;
-	pub mod opus_multistream_decoder;
 	pub mod opus_multistream_encoder;
-	pub mod opus_projection_decoder;
 	pub mod opus_projection_encoder;
 	pub mod repacketizer;
 	// stuff for structs that do not have a clear home, named after the header files
@@ -193,19 +160,11 @@ mod src {
 
 // The transpiled C reaches its own API through the crate root, where upstream
 // exported it; kept there, but private.
-pub(crate) use crate::celt::celt_decoder::{opus_custom_decoder_ctl, opus_custom_decoder_ctl_impl};
 pub(crate) use crate::celt::celt_encoder::{opus_custom_encoder_ctl, opus_custom_encoder_ctl_impl};
 pub(crate) use crate::celt::modes::OpusCustomMode;
-pub(crate) use crate::src::opus::{opus_packet_get_samples_per_frame, opus_pcm_soft_clip};
-pub(crate) use crate::src::opus_decoder::{
-	opus_decoder_ctl, opus_decoder_ctl_impl, opus_decoder_get_size, opus_decoder_init, opus_packet_get_nb_frames,
-	opus_packet_get_nb_samples, OpusDecoder,
-};
+pub(crate) use crate::src::opus::{opus_packet_get_nb_frames, opus_packet_get_samples_per_frame};
 pub(crate) use crate::src::opus_encoder::{
 	opus_encoder_ctl, opus_encoder_ctl_impl, opus_encoder_get_size, opus_encoder_init, OpusEncoder,
-};
-pub(crate) use crate::src::opus_multistream_decoder::{
-	opus_multistream_decoder_ctl_impl, opus_multistream_decoder_get_size, opus_multistream_decoder_init, OpusMSDecoder,
 };
 pub(crate) use crate::src::opus_multistream_encoder::{
 	opus_multistream_encoder_get_size, opus_multistream_encoder_init, OpusMSEncoder,

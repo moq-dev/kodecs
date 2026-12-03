@@ -15,9 +15,12 @@ mod math;
 mod mdct;
 mod pitch;
 mod rate;
-pub mod shim;
 mod tables;
 mod vq;
+
+pub(super) use decoder::{Decoder, Frame};
+pub(super) use math::exp2;
+pub(super) use tables::WINDOW;
 
 /// Bands in the standard mode.
 const BANDS: usize = 21;
@@ -40,6 +43,5 @@ const COMBFILTER_MINPERIOD: usize = 15;
 
 /// Spreading strength for the folded and quantized spectrum.
 const SPREAD_NONE: usize = 0;
-const SPREAD_LIGHT: usize = 1;
 const SPREAD_NORMAL: usize = 2;
 const SPREAD_AGGRESSIVE: usize = 3;

@@ -1,4 +1,4 @@
-# The libFuzzer harness that diffs kodecs-opus's decoder against C libopus 1.3.1.
+# The libFuzzer harness that diffs kodecs-opus's decoder against C libopus 1.6.1.
 # `just fuzz opus_decode` drives it, after fetching the C library's sources, and fuzz.yml
 # runs it nightly for five minutes.
 #

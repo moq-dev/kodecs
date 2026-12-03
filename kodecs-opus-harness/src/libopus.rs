@@ -309,32 +309,3 @@ impl Drop for Encoder {
 
 #[cfg(test)]
 mod packet_tests;
-
-#[cfg(test)]
-type PacketParse = unsafe extern "C" fn(*const u8, i32, *mut u8, *mut *const u8, *mut i16, *mut c_int) -> c_int;
-
-#[cfg(test)]
-struct PacketApi {
-	parse: PacketParse,
-	samples_per_frame: unsafe extern "C" fn(*const u8, i32) -> c_int,
-	bandwidth: unsafe extern "C" fn(*const u8) -> c_int,
-	channels: unsafe extern "C" fn(*const u8) -> c_int,
-	frame_count: unsafe extern "C" fn(*const u8, i32) -> c_int,
-}
-
-#[cfg(test)]
-impl PacketApi {
-	fn load() -> Self {
-		let library = &Library::load(Version::V1_6_1)._library;
-		// SAFETY: The signatures match opus.h and Library holds the code in a static.
-		unsafe {
-			Self {
-				parse: symbol(library, "opus_packet_parse"),
-				samples_per_frame: symbol(library, "opus_packet_get_samples_per_frame"),
-				bandwidth: symbol(library, "opus_packet_get_bandwidth"),
-				channels: symbol(library, "opus_packet_get_nb_channels"),
-				frame_count: symbol(library, "opus_packet_get_nb_frames"),
-			}
-		}
-	}
-}
