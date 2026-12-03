@@ -1,10 +1,9 @@
 //! Splitting an Annex B stream into access units (7.4.1.2.3 and 7.4.1.2.4), so every decoder
 //! is fed, and timed on, the same units.
 
-use std::io::Cursor;
 use std::ops::Range;
 
-use kodecs_h264::{Nalu, NaluType, Parser, SliceHeader};
+use kodecs_h264::{NaluType, Parser, PicOrderCnt, SliceHeader, Unit, split_annex_b};
 
 use crate::Result;
 
@@ -29,14 +28,32 @@ impl AccessUnits {
 	}
 }
 
+/// Each nonempty NAL unit of `stream`, after the offset of its start code (with the zero byte of
+/// the four-byte form).
+pub(crate) fn nal_units(stream: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+	let mut rest = stream;
+	std::iter::from_fn(move || {
+		loop {
+			// No unit outgrows the stream, so this budget refuses none.
+			let nal = split_annex_b(&mut rest, stream.len()).ok()??;
+			if nal.is_empty() {
+				continue;
+			}
+			let offset = nal.as_ptr() as usize - stream.as_ptr() as usize;
+			let begin = offset - 3 - usize::from(offset >= 4 && stream[offset - 4] == 0);
+			return Some((begin, nal));
+		}
+	})
+}
+
 /// Splits `stream` into access units.
 ///
-/// A slice header that fails to parse is an error when `strict`; otherwise the slice joins the
-/// access unit before it, as a decoder fed a corrupt stream would see it, and a stream in which
-/// none parses is one access unit, so a decoder is still fed every byte.
+/// A NAL unit that fails to parse is an error when `strict`; otherwise it joins the access unit
+/// before it, as a decoder fed a corrupt stream would see it, and a stream in which no slice
+/// parses is one access unit, so a decoder is still fed every byte.
 pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
-	let mut parser = Parser::default();
-	let mut cursor = Cursor::new(stream);
+	// Each SPS's level then bounds the units after it.
+	let mut parser = Parser::new(stream.len());
 	let mut units = Vec::new();
 	let mut start = 0;
 	// The first slice of the current access unit's primary picture, once it has one.
@@ -44,19 +61,8 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 	// The output size of that picture.
 	let mut size = None;
 
-	loop {
-		let nalu = match Nalu::next(&mut cursor) {
-			Ok(nalu) => nalu,
-			Err(kodecs_h264::Error::NoStartCode) => break,
-			Err(err) if strict => return Err(err.into()),
-			// A start code with too few bytes after it: the stream is over.
-			Err(_) => break,
-		};
-		// The start code before the header, with the zero byte of its four-byte form.
-		let header = cursor.position() as usize;
-		let begin = header - 3 - usize::from(header >= 4 && stream[header - 4] == 0);
-
-		let kind = nalu.header.type_;
+	for (begin, nal) in nal_units(stream) {
+		let kind = NaluType::new(nal[0] & 0x1f);
 		// Parameter sets, delimiters, SEI, and types 14..=18 come before a picture's slices, so
 		// after one they open the next access unit (7.4.1.2.3).
 		let opens = matches!(
@@ -71,39 +77,40 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 			start = begin;
 		}
 
-		let parsed = match kind {
-			NaluType::Sps => parser.parse_sps(&nalu).map(drop),
-			NaluType::Pps => parser.parse_pps(&nalu).map(drop),
-			kind if kind.is_slice() => parser.parse_slice_header(nalu).map(|slice| {
-				// A redundant picture's slices belong to the primary one's access unit.
-				if slice.header.redundant_pic_cnt != 0 {
-					return;
-				}
-				let this = First::new(&slice.header, slice.nalu.header.ref_idc, kind == NaluType::SliceIdr);
-				match &picture {
-					Some(first) if first.differs(&this, &parser) => {
-						units.push(AccessUnit {
-							range: start..begin,
-							size: size.take(),
-						});
-						start = begin;
-					}
-					Some(_) => return,
-					None => {}
-				}
-				picture = Some(this);
-				size = parser.get_pps(slice.header.pic_parameter_set_id).map(|pps| {
-					let rect = pps.sps.visible_rectangle();
-					((rect.max.x - rect.min.x) as usize, (rect.max.y - rect.min.y) as usize)
-				});
-			}),
-			_ => Ok(()),
+		let header = match parser.parse(nal) {
+			Ok(Unit::Slice(header)) => header,
+			Ok(_) => continue,
+			Err(err) if strict => return Err(err.into()),
+			Err(_) => continue,
 		};
-		if let Err(err) = parsed
-			&& strict
-		{
-			return Err(err.into());
+		// A redundant picture's slices belong to the primary one's access unit.
+		if header.redundant_pic_cnt != 0 {
+			continue;
 		}
+		let this = First::new(&header, nal[0] & 0x60 != 0, kind == NaluType::SliceIdr);
+		match &picture {
+			Some(first) if first.differs(&this, &parser) => {
+				units.push(AccessUnit {
+					range: start..begin,
+					size: size.take(),
+				});
+				start = begin;
+			}
+			Some(_) => continue,
+			None => {}
+		}
+		picture = Some(this);
+		size = parser
+			.pps(header.pps_id)
+			.and_then(|pps| parser.sps(pps.sps_id))
+			.map(|sps| {
+				let (mut width, mut height) = (16 * sps.width_mbs, 16 * sps.height_mbs);
+				if let Some(crop) = sps.crop {
+					width -= crop.left + crop.right;
+					height -= crop.top + crop.bottom;
+				}
+				(width as usize, height as usize)
+			});
 	}
 
 	if picture.is_some() {
@@ -123,28 +130,25 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 	Ok(AccessUnits(units))
 }
 
-/// What 7.4.1.2.4 compares between the first slice of a primary picture and a later one.
+/// What 7.4.1.2.4 compares between the first slice of a primary picture and a later one. The
+/// parser refuses field pictures, so the field flags never differ.
 struct First {
-	frame_num: u16,
-	pic_parameter_set_id: u8,
-	field_pic_flag: bool,
-	bottom_field_flag: bool,
+	frame_num: u32,
+	pps_id: u8,
 	reference: bool,
-	pic_order_cnt_lsb: u16,
+	pic_order_cnt_lsb: u32,
 	delta_pic_order_cnt_bottom: i32,
 	delta_pic_order_cnt: [i32; 2],
 	idr: bool,
-	idr_pic_id: u16,
+	idr_pic_id: Option<u32>,
 }
 
 impl First {
-	fn new(header: &SliceHeader, ref_idc: u8, idr: bool) -> Self {
+	fn new(header: &SliceHeader, reference: bool, idr: bool) -> Self {
 		Self {
 			frame_num: header.frame_num,
-			pic_parameter_set_id: header.pic_parameter_set_id,
-			field_pic_flag: header.field_pic_flag,
-			bottom_field_flag: header.bottom_field_flag,
-			reference: ref_idc != 0,
+			pps_id: header.pps_id,
+			reference,
 			pic_order_cnt_lsb: header.pic_order_cnt_lsb,
 			delta_pic_order_cnt_bottom: header.delta_pic_order_cnt_bottom,
 			delta_pic_order_cnt: header.delta_pic_order_cnt,
@@ -155,18 +159,17 @@ impl First {
 
 	/// Whether `next` starts a new primary picture.
 	fn differs(&self, next: &Self, parser: &Parser) -> bool {
-		let poc_type = parser
-			.get_pps(next.pic_parameter_set_id)
-			.map(|pps| pps.sps.pic_order_cnt_type);
+		let poc = parser
+			.pps(next.pps_id)
+			.and_then(|pps| parser.sps(pps.sps_id))
+			.map(|sps| &sps.pic_order_cnt);
 		self.frame_num != next.frame_num
-			|| self.pic_parameter_set_id != next.pic_parameter_set_id
-			|| self.field_pic_flag != next.field_pic_flag
-			|| self.bottom_field_flag != next.bottom_field_flag
+			|| self.pps_id != next.pps_id
 			|| self.reference != next.reference
-			|| (poc_type == Some(0)
+			|| (matches!(poc, Some(PicOrderCnt::Lsb { .. }))
 				&& (self.pic_order_cnt_lsb != next.pic_order_cnt_lsb
 					|| self.delta_pic_order_cnt_bottom != next.delta_pic_order_cnt_bottom))
-			|| (poc_type == Some(1) && self.delta_pic_order_cnt != next.delta_pic_order_cnt)
+			|| (matches!(poc, Some(PicOrderCnt::Cycle { .. })) && self.delta_pic_order_cnt != next.delta_pic_order_cnt)
 			|| self.idr != next.idr
 			|| (self.idr && next.idr && self.idr_pic_id != next.idr_pic_id)
 	}
@@ -213,13 +216,9 @@ mod tests {
 	fn unparsed() {
 		// The fixture without its parameter sets, so no slice header can parse.
 		let fixture = fixture("idr_64x64_blue_2f.h264");
-		let mut cursor = Cursor::new(&fixture[..]);
-		let mut starts = Vec::new();
-		while let Ok(nalu) = Nalu::next(&mut cursor) {
-			let header = cursor.position() as usize;
-			let begin = header - 3 - usize::from(header >= 4 && fixture[header - 4] == 0);
-			starts.push((begin, nalu.header.type_));
-		}
+		let starts: Vec<_> = nal_units(&fixture)
+			.map(|(begin, nal)| (begin, NaluType::new(nal[0] & 0x1f)))
+			.collect();
 		let mut stream = Vec::new();
 		for (index, &(begin, kind)) in starts.iter().enumerate() {
 			let end = starts.get(index + 1).map_or(fixture.len(), |next| next.0);

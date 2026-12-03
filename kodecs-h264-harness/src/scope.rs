@@ -1,39 +1,27 @@
 //! Which streams kodecs-h264 decodes, as `conformance.txt` chose its streams.
 
-use std::io::Cursor;
+use kodecs_h264::{NaluType, Parser, Profile, Unit};
 
-use kodecs_h264::{Nalu, NaluType, Parser, Sps};
+use crate::split::nal_units;
 
 /// Whether `stream` is in kodecs-h264's scope: every SPS Baseline, Main, or High profile, 4:2:0,
 /// 8-bit, and frames only; every PPS one slice group; and no slice data partitions.
 ///
-/// A parameter set that fails to parse leaves the stream out, since its scope is unknown.
+/// kodecs-h264's parser refuses the other chroma formats and bit depths, field coding, and slice
+/// groups. A parameter set that fails to parse leaves the stream out, since its scope is unknown.
 pub fn in_scope(stream: &[u8]) -> bool {
-	let mut parser = Parser::default();
-	let mut cursor = Cursor::new(stream);
-	// A missing start code, or one with too few bytes after it, ends the stream.
-	while let Ok(nalu) = Nalu::next(&mut cursor) {
-		let in_scope = match nalu.header.type_ {
-			NaluType::Sps => parser.parse_sps(&nalu).is_ok_and(|sps| sps_in_scope(sps)),
-			NaluType::Pps => parser
-				.parse_pps(&nalu)
-				.is_ok_and(|pps| pps.num_slice_groups_minus1 == 0),
-			NaluType::SliceDpa | NaluType::SliceDpb | NaluType::SliceDpc => false,
-			_ => true,
-		};
-		if !in_scope {
-			return false;
-		}
-	}
-	true
-}
-
-fn sps_in_scope(sps: &Sps) -> bool {
-	matches!(sps.profile_idc, 66 | 77 | 100)
-		&& sps.chroma_format_idc == 1
-		&& sps.bit_depth_luma_minus8 == 0
-		&& sps.bit_depth_chroma_minus8 == 0
-		&& sps.frame_mbs_only_flag
+	let mut parser = Parser::new(stream.len());
+	nal_units(stream).all(|(_, nal)| match NaluType::new(nal[0] & 0x1f) {
+		NaluType::Sps => match parser.parse(nal) {
+			Ok(Unit::Sps(id)) => parser
+				.sps(id)
+				.is_some_and(|sps| matches!(sps.profile, Profile::Baseline | Profile::Main | Profile::High)),
+			_ => false,
+		},
+		NaluType::Pps => parser.parse(nal).is_ok(),
+		NaluType::SliceDpa | NaluType::SliceDpb | NaluType::SliceDpc => false,
+		_ => true,
+	})
 }
 
 #[cfg(test)]
@@ -57,18 +45,6 @@ mod tests {
 		.unwrap()
 	}
 
-	/// The fixture's first SPS.
-	fn sps(stream: &[u8]) -> Sps {
-		let mut parser = Parser::default();
-		let mut cursor = Cursor::new(stream);
-		loop {
-			let nalu = Nalu::next(&mut cursor).unwrap();
-			if nalu.header.type_ == NaluType::Sps {
-				return (**parser.parse_sps(&nalu).unwrap()).clone();
-			}
-		}
-	}
-
 	#[test]
 	fn fixtures() {
 		for name in FIXTURES {
@@ -80,36 +56,28 @@ mod tests {
 	#[test]
 	fn out_of_scope() {
 		let stream = fixture("idr_64x64_blue_2f.h264");
-		let base = sps(&stream);
-		type Mutation = (&'static str, fn(&mut Sps));
-		let mutations: [Mutation; 5] = [
-			("interlaced", |sps| sps.frame_mbs_only_flag = false),
-			("Extended profile", |sps| sps.profile_idc = 88),
-			("4:2:2", |sps| {
-				sps.profile_idc = 122;
-				sps.chroma_format_idc = 2;
-			}),
-			("10-bit luma", |sps| {
-				sps.profile_idc = 110;
-				sps.bit_depth_luma_minus8 = 2;
-			}),
-			("10-bit chroma", |sps| {
-				sps.profile_idc = 110;
-				sps.bit_depth_chroma_minus8 = 2;
-			}),
+		let (_, sps) = nal_units(&stream)
+			.find(|(_, nal)| NaluType::new(nal[0] & 0x1f) == NaluType::Sps)
+			.unwrap();
+		assert!(matches!(sps[1], 66 | 77), "the fixture's SPS has no High-profile syntax");
+		let profile_idc = sps.as_ptr() as usize - stream.as_ptr() as usize + 1;
+
+		// The same SPS as Extended profile, whose syntax Baseline and Main share.
+		let mut extended = stream.clone();
+		extended[profile_idc] = 88;
+		assert!(!in_scope(&extended), "Extended profile");
+
+		// A field-coded High 4:4:4 SPS (moq-mux's 320x240 one) before the stream.
+		let mut field = vec![
+			0, 0, 0, 1, 0x67, 0xf4, 0x00, 0x15, 0x91, 0x9d, 0x02, 0x82, 0x1f, 0x89, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00,
+			0x04, 0x00, 0x00, 0x03, 0x00, 0xca, 0x7c, 0x50, 0xaa, 0x80,
 		];
-		for (what, mutate) in mutations {
-			let mut sps = base.clone();
-			mutate(&mut sps);
-			let mut out = Vec::new();
-			sps.write(3, &mut out).unwrap();
-			out.extend_from_slice(&stream);
-			assert!(!in_scope(&out), "{what}");
-		}
+		field.extend_from_slice(&stream);
+		assert!(!in_scope(&field), "interlaced 4:4:4");
 
 		// A data partition A NAL unit's header, with a byte of payload.
-		let mut out = stream.clone();
-		out.extend_from_slice(&[0, 0, 1, 0x62, 0x80]);
-		assert!(!in_scope(&out), "data partitioning");
+		let mut partitioned = stream.clone();
+		partitioned.extend_from_slice(&[0, 0, 1, 0x62, 0x80]);
+		assert!(!in_scope(&partitioned), "data partitioning");
 	}
 }
