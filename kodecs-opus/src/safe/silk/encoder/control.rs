@@ -6,12 +6,11 @@ use super::super::channel::SignalType;
 use super::super::fixed::{lin2log, smlawb, smulbb, smulwb};
 use super::super::resampler::Resampler;
 use super::super::{Error, MAX_LPC_ORDER, MAX_NB_SUBFR};
+use super::filters::TRANSITION_FRAMES;
 use super::{dsp, nsq, Channel, Config, Control, ShapeState, LA_SHAPE_MS, MAX_DEL_DEC_STATES, X_BUF_LENGTH};
 
 /// `MIN_LPC_ORDER`: the prediction order below 16 kHz.
 const MIN_LPC_ORDER: usize = 10;
-/// `TRANSITION_FRAMES`: 5120 ms of 20 ms frames.
-const TRANSITION_FRAMES: i32 = 256;
 /// `SILK_FIX_CONST( VARIABLE_HP_MIN_CUTOFF_HZ, 16 )`.
 pub(super) const VARIABLE_HP_MIN_CUTOFF_Q16: i32 = 60 << 16;
 const VARIABLE_HP_MIN_CUTOFF_HZ: i32 = 60;

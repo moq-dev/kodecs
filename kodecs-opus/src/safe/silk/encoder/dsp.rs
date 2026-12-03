@@ -14,7 +14,7 @@ const MAX_ORDER_LPC: usize = 24;
 /// `FIND_LPC_COND_FAC`: white noise added to Burg's correlations, relative to the energy.
 const FIND_LPC_COND_FAC: f32 = 1e-5;
 /// `MAX_PREDICTION_POWER_GAIN`.
-const MAX_PREDICTION_POWER_GAIN: f32 = 1e4;
+pub(super) const MAX_PREDICTION_POWER_GAIN: f32 = 1e4;
 /// `LTP_CORR_INV_MAX`.
 const LTP_CORR_INV_MAX: f32 = 0.03;
 /// `PI` in SigProc_FLP.h, whose `3.1415926536f` rounds to this same float.
@@ -114,6 +114,24 @@ pub(super) fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f
 
 /// `silk_max_float` on doubles, as C's conditional (not `f64::max`, which differs on NaN).
 fn max_f64(a: f64, b: f64) -> f64 {
+	if a > b {
+		a
+	} else {
+		b
+	}
+}
+
+/// `silk_min_float`.
+pub(super) fn min_float(a: f32, b: f32) -> f32 {
+	if a < b {
+		a
+	} else {
+		b
+	}
+}
+
+/// `silk_max_float`.
+pub(super) fn max_float(a: f32, b: f32) -> f32 {
 	if a > b {
 		a
 	} else {

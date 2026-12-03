@@ -5,6 +5,7 @@ use super::super::channel::{gains_dequant, Coding, SignalType};
 use super::super::fixed::{lshift_sat32, smulwb};
 use super::super::tables::QUANTIZATION_OFFSETS_Q10;
 use super::super::MAX_NB_SUBFR;
+use super::dsp::{max_float, min_float};
 use super::{analysis, dsp, gain, indices, nsq, pulses, range};
 use super::{
 	Channel, FrameControl, LA_PITCH_MAX, LA_SHAPE_MS, MAX_FRAME_LENGTH, NB_SPEECH_FRAMES_BEFORE_DTX, N_LEVELS_QGAIN,
@@ -436,22 +437,4 @@ pub(super) fn process_gains(ch: &mut Channel, ctrl: &mut FrameControl, coding: C
 		+ LAMBDA_CODING_QUALITY * ctrl.coding_quality
 		+ LAMBDA_QUANT_OFFSET * quant_offset;
 	debug_assert!(ctrl.lambda > 0.0 && ctrl.lambda < 2.0);
-}
-
-/// `silk_min_float`.
-pub(super) fn min_float(a: f32, b: f32) -> f32 {
-	if a < b {
-		a
-	} else {
-		b
-	}
-}
-
-/// `silk_max_float`.
-pub(super) fn max_float(a: f32, b: f32) -> f32 {
-	if a > b {
-		a
-	} else {
-		b
-	}
 }

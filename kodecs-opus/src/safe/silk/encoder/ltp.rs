@@ -2,7 +2,7 @@
 //! silk/float/wrappers_FLP.c's `silk_quant_LTP_gains_FLP`.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::fixed::{lin2log, log2lin, smlawb, smulbb};
+use super::super::fixed::{add_pos_sat32, lin2log, log2lin, smlawb, smulbb};
 use super::super::tables::{LTP_GAIN_VQ_0, LTP_GAIN_VQ_1, LTP_GAIN_VQ_2};
 use super::super::{LTP_ORDER, MAX_NB_SUBFR};
 use crate::safe::math::float2int;
@@ -230,17 +230,6 @@ fn vq_wmat_ec(
 		}
 	}
 	(ind, res_nrg_q15, rate_dist_q8)
-}
-
-/// `silk_ADD_POS_SAT32`: `a + b`, saturating when the sum's sign bit is set, as it is for any
-/// negative sum.
-fn add_pos_sat32(a: i32, b: i32) -> i32 {
-	let sum = (a as u32).wrapping_add(b as u32);
-	if sum & 0x8000_0000 != 0 {
-		i32::MAX
-	} else {
-		sum as i32
-	}
 }
 
 #[cfg(test)]

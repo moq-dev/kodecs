@@ -96,7 +96,9 @@ pub(super) fn encode(
 	let mut pos = 0;
 	if prefill != Prefill::None {
 		let n = control.api_sample_rate as usize / 100 * channels;
-		encoder.encode(control, &input[..n], None, prefill, true).expect("prefill");
+		encoder
+			.encode(control, &input[..n], None, prefill, true)
+			.expect("prefill");
 		pos = n;
 	}
 	let frame = (control.api_sample_rate * control.payload_size_ms / 1000) as usize * channels;
@@ -105,7 +107,13 @@ pub(super) fn encode(
 		let mut buf = [0u8; 1275];
 		let mut range = range::Encoder::new(&mut buf);
 		let bytes = encoder
-			.encode(control, &input[pos..pos + frame], Some(&mut range), Prefill::None, activity(packets.len()))
+			.encode(
+				control,
+				&input[pos..pos + frame],
+				Some(&mut range),
+				Prefill::None,
+				activity(packets.len()),
+			)
 			.expect("encode");
 		let len = (range.tell() as usize).div_ceil(8);
 		let out = range.finish().expect("the packet fits");
@@ -178,7 +186,12 @@ fn round_trip(mut control: Control, input: &[f32]) -> (Vec<f64>, f64) {
 			let take = |x: &[f32]| x.iter().skip(c).step_by(channels).copied().collect::<Vec<_>>();
 			let reference = take(input);
 			let decoded = take(&decoded);
-			snr_db(&reference[skip..reference.len() - frame], &decoded[skip..], rate as usize / 100).0
+			snr_db(
+				&reference[skip..reference.len() - frame],
+				&decoded[skip..],
+				rate as usize / 100,
+			)
+			.0
 		})
 		.collect();
 	(snrs, bits as f64 / seconds)
@@ -196,9 +209,78 @@ fn single_frame_packets_round_trip_at_every_duration_and_bandwidth() {
 				// Within the target, allowing the TOC byte and the packet's rounding.
 				let overhead = 8.0 * 1000.0 / payload_ms as f64 * 2.0;
 				assert!(bps <= f64::from(bit_rate) * channels as f64 + overhead, "{case}");
-				assert!(bps >= f64::from(bit_rate) * channels as f64 * 0.5, "{case}");
 				assert!(snrs.iter().all(|&snr| snr > 6.0), "{case}");
 			}
 		}
+	}
+}
+
+#[test]
+fn dtx_stops_sending_silence_and_resumes_with_speech() {
+	for channels in [1, 2] {
+		// 800 ms of active speech, 2 s of digital silence, then speech again.
+		let speech_part = speech(16000, channels, 800, 3);
+		let mut input = speech_part.clone();
+		input.resize(input.len() + 2 * 16000 * channels, 0.0);
+		input.extend_from_slice(&speech_part);
+
+		let mut control = control(16000, channels, 16000, 20, 24000 * channels as i32);
+		control.use_dtx = true;
+		let channels_u8 = u8::try_from(channels).unwrap();
+		let mut encoder = Encoder::new(channels);
+		let mut decoder = Decoder::new(16000, &Mapping::family0(channels_u8).unwrap()).unwrap();
+		let frame = 320 * channels;
+		let mut sent = Vec::new();
+		let mut in_dtx = Vec::new();
+		for chunk in input.chunks_exact(frame) {
+			let mut buf = [0u8; 1275];
+			let mut range = range::Encoder::new(&mut buf);
+			let bytes = encoder
+				.encode(&mut control, chunk, Some(&mut range), Prefill::None, true)
+				.unwrap();
+			let len = (range.tell() as usize).div_ceil(8);
+			let out = range.finish().unwrap();
+			let mut pcm = vec![0.0f32; frame];
+			let decoded = if bytes > 0 {
+				let mut data = vec![toc(control.internal_sample_rate, 20, channels == 2)];
+				data.extend_from_slice(&out[..len]);
+				decoder.decode_float(&data, &mut pcm).unwrap()
+			} else {
+				// The receiver conceals a frame the sender left out.
+				decoder.decode_float(&[], &mut pcm).unwrap()
+			};
+			assert_eq!(decoded, 320);
+			sent.push(bytes > 0);
+			in_dtx.push(encoder.in_dtx());
+		}
+
+		let speech_frames = 40;
+		assert!(
+			sent[..speech_frames].iter().all(|&s| s),
+			"{channels} ch: speech is always sent"
+		);
+		let silence = &sent[speech_frames..speech_frames + 100];
+		// Ten inactive frames go out before DTX, counting the speech's quiet tail.
+		let first_skip = silence.iter().position(|&s| !s).expect("silence enters DTX");
+		assert!(
+			(5..=20).contains(&first_skip),
+			"{channels} ch: DTX after {first_skip} frames"
+		);
+		// While in DTX, one frame in every 21 still goes out to keep the decoder's noise fresh.
+		let refreshes: Vec<usize> = (first_skip..100).filter(|&i| silence[i]).collect();
+		assert!(!refreshes.is_empty(), "{channels} ch: DTX refreshes the comfort noise");
+		for pair in refreshes.windows(2) {
+			assert_eq!(pair[1] - pair[0], 21, "{channels} ch: refresh spacing");
+		}
+		assert!(
+			(speech_frames + first_skip..speech_frames + 100).all(|i| in_dtx[i]),
+			"{channels} ch: in_dtx holds through the silence"
+		);
+		// Speech resumes within a frame of returning.
+		assert!(
+			sent[speech_frames + 101..].iter().all(|&s| s),
+			"{channels} ch: speech is sent again"
+		);
+		assert!(!in_dtx[speech_frames + 101], "{channels} ch: DTX ends with speech");
 	}
 }

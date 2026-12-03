@@ -7,8 +7,7 @@ use super::super::channel::{Coding, SignalType};
 use super::super::fixed::{log2lin, smulbb};
 use super::super::tables::LTP_SCALES_Q14;
 use super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR};
-use super::dsp::{self, Window};
-use super::frame::max_float;
+use super::dsp::{self, max_float, Window, MAX_PREDICTION_POWER_GAIN};
 use super::{ltp, nlsf, pitch, Channel, FrameControl};
 use super::{FIND_PITCH_LPC_WIN_MAX, MAX_FIND_PITCH_LPC_ORDER, MAX_SHAPE_LPC_ORDER, SHAPE_LPC_WIN_MAX};
 
@@ -18,7 +17,6 @@ const FIND_PITCH_WHITE_NOISE_FRACTION: f32 = 1e-3;
 const FIND_PITCH_BANDWIDTH_EXPANSION: f32 = 0.99;
 /// `PE_LTP_MEM_LENGTH_MS`: the history the pitch estimator analyzes before the frame.
 const PE_LTP_MEM_LENGTH_MS: usize = 20;
-const MAX_PREDICTION_POWER_GAIN: f32 = 1e4;
 const MAX_PREDICTION_POWER_GAIN_AFTER_RESET: f32 = 1e2;
 const BG_SNR_DECR_DB: f32 = 2.0;
 const HARM_SNR_INCR_DB: f32 = 2.0;

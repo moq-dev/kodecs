@@ -1,17 +1,14 @@
 //! Gain quantization, from silk/gain_quant.c's encoder half.
 //! Copyright (c) 2006-2011 Skype Limited.
 
+use super::super::channel::{
+	GAIN_INV_SCALE_Q16 as INV_SCALE_Q16, GAIN_OFFSET as OFFSET, MAX_DELTA_GAIN_QUANT, MIN_DELTA_GAIN_QUANT,
+	N_LEVELS_QGAIN,
+};
 use super::super::fixed::{limit, lin2log, log2lin, smulwb};
-use super::N_LEVELS_QGAIN;
 
-const MIN_DELTA_GAIN_QUANT: i32 = -4;
-const MAX_DELTA_GAIN_QUANT: i32 = 36;
-/// `OFFSET`: `(MIN_QGAIN_DB * 128) / 6 + 16 * 128`, for a minimum of 2 dB.
-const OFFSET: i32 = 2090;
 /// `SCALE_Q16`, for 64 levels from 2 to 88 dB.
 const SCALE_Q16: i32 = 2251;
-/// `INV_SCALE_Q16`.
-const INV_SCALE_Q16: i32 = 1_907_825;
 
 /// `silk_gains_quant`: quantize each subframe's gain in `gain_q16` (in place, to the
 /// dequantized gain) into `ind`, tracking the previous index `prev_ind`.

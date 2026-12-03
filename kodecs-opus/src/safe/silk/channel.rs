@@ -18,15 +18,15 @@ use super::{
 /// `BWE_AFTER_LOSS_Q16`: the bandwidth expansion after a loss.
 const BWE_AFTER_LOSS_Q16: i32 = 63570;
 /// `QUANT_LEVEL_ADJUST_Q10`.
-const QUANT_LEVEL_ADJUST_Q10: i32 = 80;
+pub(super) const QUANT_LEVEL_ADJUST_Q10: i32 = 80;
 const NLSF_QUANT_MAX_AMPLITUDE: usize = 4;
-const N_LEVELS_QGAIN: i32 = 64;
-const MIN_DELTA_GAIN_QUANT: i32 = -4;
-const MAX_DELTA_GAIN_QUANT: i32 = 36;
+pub(super) const N_LEVELS_QGAIN: i32 = 64;
+pub(super) const MIN_DELTA_GAIN_QUANT: i32 = -4;
+pub(super) const MAX_DELTA_GAIN_QUANT: i32 = 36;
 /// `((MIN_QGAIN_DB * 128) / 6 + 16 * 128)`, for a minimum of 2 dB.
-const GAIN_OFFSET: i32 = 2090;
+pub(super) const GAIN_OFFSET: i32 = 2090;
 /// `INV_SCALE_Q16`, for 64 levels from 2 to 88 dB.
-const GAIN_INV_SCALE_Q16: i32 = 1_907_825;
+pub(super) const GAIN_INV_SCALE_Q16: i32 = 1_907_825;
 
 /// What a frame codes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -1,7 +1,7 @@
 //! Voice activity detection, from silk/VAD.c, ana_filt_bank_1.c, and sigm_Q15.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::fixed::{lin2log, rshift_round, sat16, smlabb, smlawb, smulwb, smulww, sqrt_approx};
+use super::super::fixed::{add_pos_sat32, lin2log, rshift_round, sat16, smlabb, smlawb, smulwb, smulww, sqrt_approx};
 use super::super::MAX_FRAME_LENGTH;
 use super::VAD_N_BANDS;
 
@@ -250,15 +250,6 @@ impl State {
 			self.inv_nl[k] = smlawb(self.inv_nl[k], inv_nrg - self.inv_nl[k], coef);
 			self.nl[k] = (i32::MAX / self.inv_nl[k]).min(0x00ff_ffff);
 		}
-	}
-}
-
-/// `silk_ADD_POS_SAT32`: add two non-negative values, saturating.
-fn add_pos_sat32(a: i32, b: i32) -> i32 {
-	if (a as u32).wrapping_add(b as u32) & 0x8000_0000 != 0 {
-		i32::MAX
-	} else {
-		a + b
 	}
 }
 

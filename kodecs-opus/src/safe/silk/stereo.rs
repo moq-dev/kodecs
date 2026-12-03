@@ -9,7 +9,7 @@ use super::tables::{
 use super::{Rate, Stereo, MAX_FRAME_LENGTH};
 
 /// `SILK_FIX_CONST(0.5 / STEREO_QUANT_SUB_STEPS, 16)`.
-const HALF_SUB_STEP_Q16: i32 = 6554;
+pub(super) const HALF_SUB_STEP_Q16: i32 = 6554;
 /// How long the predictors interpolate from the previous frame's.
 const INTERP_LEN_MS: usize = 8;
 

@@ -2,9 +2,10 @@
 //! silk/float/wrappers_FLP.c's `silk_NSQ_wrapper_FLP`.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::channel::{Indices, SignalType};
+use super::super::channel::{Indices, SignalType, QUANT_LEVEL_ADJUST_Q10};
 use super::super::fixed::{
-	add_sat32, div32_varq, inverse32_varq, limit, rand, rshift_round, sat16, smlabb, smlawb, smulbb, smulwb, smulww,
+	add_sat32, div32_varq, inverse32_varq, limit, rand, rshift_round, sat16, smlabb, smlawb, smlawt, smulbb, smulwb,
+	smulww,
 };
 use super::super::lpc;
 use super::super::tables::{LTP_SCALES_Q14, QUANTIZATION_OFFSETS_Q10};
@@ -18,8 +19,6 @@ const LPC_BUF_LENGTH: usize = MAX_LPC_ORDER;
 const DECISION_DELAY: usize = 40;
 /// `HARM_SHAPE_FIR_TAPS`.
 const HARM_SHAPE_FIR_TAPS: usize = 3;
-/// `QUANT_LEVEL_ADJUST_Q10`.
-const QUANT_LEVEL_ADJUST_Q10: i32 = 80;
 
 /// `silk_nsq_state`.
 #[derive(Clone, Debug)]
@@ -927,11 +926,6 @@ fn feedback_loop(diff_q14: i32, data1: &mut [i32], coef: &[i16]) -> i32 {
 	out = smlawb(out, tmp1, coef[order - 1].into());
 	// Q11 to Q12.
 	out << 1
-}
-
-/// `silk_SMLAWT`: `a` plus `b` times the high 16 bits of `c`, shifted right by 16.
-fn smlawt(a: i32, b: i32, c: i32) -> i32 {
-	(i64::from(a) + ((i64::from(b) * i64::from(c >> 16)) >> 16)) as i32
 }
 
 #[cfg(test)]

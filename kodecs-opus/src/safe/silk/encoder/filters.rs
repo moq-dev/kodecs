@@ -11,7 +11,7 @@ const TRANSITION_NA: usize = 2;
 /// `TRANSITION_INT_NUM`: the filters to interpolate between.
 const TRANSITION_INT_NUM: usize = 5;
 /// `TRANSITION_FRAMES`: 5120 ms of 20 ms frames.
-const TRANSITION_FRAMES: i32 = 256;
+pub(super) const TRANSITION_FRAMES: i32 = 256;
 
 /// `silk_Transition_LP_B_Q28`: the elliptic filters' MA coefficients, from high to low cutoff.
 const TRANSITION_LP_B_Q28: [[i32; TRANSITION_NB]; TRANSITION_INT_NUM] = [

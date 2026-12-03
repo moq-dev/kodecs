@@ -2,17 +2,13 @@
 //! Copyright (c) 2006-2011 Skype Limited.
 
 use super::super::channel::SignalType;
+use super::super::pulses::{MAX_NB_SHELL_BLOCKS, N_RATE_LEVELS, SHELL_CODEC_FRAME_LENGTH, SILK_MAX_PULSES};
 use super::super::tables::{
 	LSB_ICDF, PULSES_PER_BLOCK_ICDF, RATE_LEVELS_ICDF, SHELL_CODE_TABLE0, SHELL_CODE_TABLE1, SHELL_CODE_TABLE2,
 	SHELL_CODE_TABLE3, SHELL_CODE_TABLE_OFFSETS, SIGN_ICDF,
 };
 use super::super::MAX_FRAME_LENGTH;
 use super::range;
-
-const SHELL_CODEC_FRAME_LENGTH: usize = 16;
-const MAX_NB_SHELL_BLOCKS: usize = MAX_FRAME_LENGTH / SHELL_CODEC_FRAME_LENGTH;
-const N_RATE_LEVELS: usize = 10;
-const SILK_MAX_PULSES: usize = 16;
 
 /// `silk_max_pulses_table`: the most pulses each level of the shell tree codes.
 const MAX_PULSES_TABLE: [i32; 4] = [8, 10, 12, 16];

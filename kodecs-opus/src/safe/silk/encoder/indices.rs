@@ -10,7 +10,7 @@ use super::super::tables::{
 use super::super::MAX_NB_SUBFR;
 use super::{range, Coding, Config, EcPrev};
 
-const NLSF_QUANT_MAX_AMPLITUDE: i32 = 4;
+use super::super::nlsf::QUANT_MAX_AMPLITUDE as NLSF_QUANT_MAX_AMPLITUDE;
 
 /// An index C keeps signed but codes as a symbol.
 fn symbol(index: impl Into<i32>) -> usize {

@@ -5,6 +5,7 @@
 use super::super::fixed::{
 	div32_varq, limit, rshift_round, sat16, smlabb, smlawb, smulbb, smulwb, sqrt_approx, sum_sqr_shift,
 };
+use super::super::stereo::HALF_SUB_STEP_Q16;
 use super::super::tables::{
 	STEREO_ONLY_CODE_MID_ICDF, STEREO_PRED_JOINT_ICDF, STEREO_PRED_QUANT_Q13, UNIFORM3_ICDF, UNIFORM5_ICDF,
 };
@@ -13,8 +14,6 @@ use super::{range, LA_SHAPE_MS};
 
 /// `STEREO_QUANT_SUB_STEPS`: levels between two table entries.
 const QUANT_SUB_STEPS: usize = 5;
-/// `SILK_FIX_CONST(0.5 / STEREO_QUANT_SUB_STEPS, 16)`.
-const HALF_SUB_STEP_Q16: i32 = 6554;
 /// `STEREO_INTERP_LEN_MS`: how long the predictors and width interpolate from the previous frame's.
 const INTERP_LEN_MS: usize = 8;
 /// `SILK_FIX_CONST(STEREO_RATIO_SMOOTH_COEF, 16)`, for 20 ms frames.
