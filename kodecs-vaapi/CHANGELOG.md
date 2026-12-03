@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.2.0...kodecs-vaapi-v0.2.1) - 2026-12-03
+
+### Added
+
+- *(kodecs-vaapi)* move onto kodecs-h264 0.2, dropping interlaced decode
+
+### Fixed
+
+- *(kodecs-vaapi)* keep H.264 framerate 0 encoding, and require kodecs-h264 0.2.1
+- *(kodecs-vaapi)* drop the cached H.264 parameter sets when one is refused, and charge a unit's whole Annex B length
+- *(kodecs-vaapi)* charge each H.264 unit's padding to its SPS budget, and pick a level that admits the frame's shape
+
+### Other
+
+- Share one Annex B splitter between kodecs-h264 and kodecs-h265 ([#104](https://github.com/moq-dev/kodecs/pull/104))
+- Merge remote-tracking branch 'origin/main' into HEAD
+- say the encoder's device auto-pick checks the frame size
+- move the size limits changelog entries under Unreleased
+- Merge remote-tracking branch 'origin/main' into HEAD
+- Merge main: rely on kodecs-h264's per-id parameter set eviction
+- check the size limits on every encoding render node
+- report and enforce the encoder's surface size limits
+
 ### Changed
 
 - **Breaking:** `encode::probe` takes an `&Arc<Display>` and returns the driver's encode size `Limits` (minimum and maximum width and height, each `None` where the driver names none) instead of `()`. `Limits::check` compares a frame size against them at the size the frame is coded at.

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.2.0...kodecs-h265-v0.2.1) - 2026-12-03
+
+### Other
+
+- Share one Annex B splitter between kodecs-h264 and kodecs-h265 ([#104](https://github.com/moq-dev/kodecs/pull/104))
+
 ### Changed
 
 - `Nalu::next` frames with kodecs-h264's `split_annex_b` and leaves the cursor after the unit

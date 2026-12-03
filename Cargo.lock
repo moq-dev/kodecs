@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h265"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "kodecs-h264",
  "thiserror",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hex",
  "num-complex",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "bitflags",
