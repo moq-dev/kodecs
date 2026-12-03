@@ -1,16 +1,18 @@
 # Migrating kodecs-h264
 
-## Unreleased
+## kodecs-h264 0.2.1 -> 0.2.2
 
 `Nalu::next` and `Parser::next` skip an empty Annex B unit (such as one between
-`00 00 01` and a following `00 00 00 01`) and a unit whose header `Nalu::new` refuses
-(a set `forbidden_zero_bit`, a parameter set with `nal_ref_idc` 0, or an end of sequence
-or stream with bytes after its header). They used to return `Err(Error::Range)` for it.
-An error from `Nalu::next` now means the stream holds no more, so a loop over it can stop
-on `Err`. `Parser::next` still returns per-unit parse errors, such as `Missing` for a
-slice before its PPS, after moving past the unit: keep calling it until `Ok(None)` or
-the stream is empty. To see every unit, malformed ones included, split the stream with
-`split_annex_b` and pass each unit to `Nalu::new`.
+`00 00 01` and a following `00 00 00 01`); they used to return `Err(Error::Range)` for it.
+`Nalu::next` also skips a unit whose header `Nalu::new` refuses (a set
+`forbidden_zero_bit`, a parameter set with `nal_ref_idc` 0, or an end of sequence or
+stream with bytes after its header), so an error from it now means the stream holds no
+more, and a loop over it can stop on `Err`. `Parser::next` still returns
+`Err(Error::Range)` for such a unit, since it may have been a replacement parameter set
+that later slices would otherwise parse against the old one, and per-unit parse errors
+such as `Missing` for a slice before its PPS, each after moving past the unit: keep
+calling it until `Ok(None)` or the stream is empty. To see every unit, malformed ones
+included, split the stream with `split_annex_b` and pass each unit to `Nalu::new`.
 
 ## kodecs-h264 0.1 -> 0.2
 

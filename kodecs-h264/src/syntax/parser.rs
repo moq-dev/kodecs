@@ -91,8 +91,9 @@ impl Parser {
 	}
 
 	/// Frames and parses the next Annex B unit using the current stream budget, skipping empty
-	/// units and ones whose header is malformed as [`Nalu::next`] does. Other errors are the
-	/// unit's own, with the stream already past it; a unit over the framing budget empties it.
+	/// units. A malformed header, which may have been a replacement parameter set, is an error
+	/// like the unit's other errors, with the stream already past it; a unit over the framing
+	/// budget empties it.
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), ensures final(self).wf(),))]
 	pub fn next(&mut self, stream: &mut &[u8]) -> Result<Option<Unit>, Error> {
 		#[cfg_attr(verus_keep_ghost, verus_spec(invariant self.wf(), decreases stream.len(),))]
@@ -101,10 +102,13 @@ impl Parser {
 			let Some(raw) = split_annex_b(stream, self.max_bytes)? else {
 				return Ok(None);
 			};
-			// The raw size counts leading zeros and trailing padding, not just the trimmed unit.
-			if let Ok(nal) = Nalu::new(raw, self.max_bytes) {
-				return Ok(Some(self.parse_unit(nal, before - stream.len() - 3)?));
+			if raw.is_empty() {
+				continue;
 			}
+			// The header's type bits are untrusted once it breaks the spec, so this evicts nothing.
+			let nal = Nalu::new(raw, self.max_bytes)?;
+			// The raw size counts leading zeros and trailing padding, not just the trimmed unit.
+			return Ok(Some(self.parse_unit(nal, before - stream.len() - 3)?));
 		}
 	}
 

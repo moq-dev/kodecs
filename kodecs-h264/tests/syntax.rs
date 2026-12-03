@@ -244,11 +244,11 @@ fn vui_motion_vector_bounds() {
 	assert_eq!(Sps::parse(&nal, nal.len()), Err(Error::Range));
 }
 
-/// Empty units, malformed headers, trailing start codes, and trailing zeros are skipped, so
-/// `Ok(None)` comes only at the end of the stream.
+/// `Nalu::next` skips empty units and malformed headers, and `Parser::next` skips empty units,
+/// so `Ok(None)` comes only at the end of the stream.
 #[test]
 fn annex_b_skips_units_without_a_header() {
-	use kodecs_h264::{Nalu, NaluType, Parser, Unit, split_annex_b};
+	use kodecs_h264::{Error, Nalu, NaluType, Parser, Unit, split_annex_b};
 	let stream = [
 		0, 0, 1, 0, 0, 0, 1, 0x09, 0x10, // An empty unit, then an access unit delimiter.
 		0, 0, 1, 0x89, 0x10, 0, 0, // A set forbidden_zero_bit, and trailing zeros.
@@ -272,14 +272,55 @@ fn annex_b_skips_units_without_a_header() {
 	assert_eq!(Nalu::next(&mut remaining, stream.len()), Ok(None));
 	assert!(remaining.is_empty());
 
+	// Parser::next skips only the empty units; a refused header is an error, past the unit.
 	let mut remaining = &stream[..];
 	let mut parser = Parser::new(stream.len());
 	assert_eq!(
 		parser.next(&mut remaining),
 		Ok(Some(Unit::Other(NaluType::AuDelimiter)))
 	);
+	assert_eq!(parser.next(&mut remaining), Err(Error::Range));
+	assert_eq!(parser.next(&mut remaining), Err(Error::Range));
 	assert_eq!(parser.next(&mut remaining), Ok(Some(Unit::Other(NaluType::SeqEnd))));
 	assert_eq!(parser.next(&mut remaining), Ok(None));
+}
+
+/// A replacement SPS with a corrupt header between good units is reported by `Parser::next`,
+/// so a caller learns its slices may use a stale SPS, while `Nalu::next` passes over it.
+#[test]
+fn annex_b_reports_a_corrupt_replacement_sps() {
+	use kodecs_h264::{Error, Nalu, NaluType, Parser, Unit};
+	let sps = [0x67, 66, 0, 40, 0xda, 0x79];
+	let pps = [0x68, 0xce, 0x38, 0x80];
+	let slice = [0x65, 0xb8, 0x4e, 0x80];
+	// The same SPS at level 1, sent with nal_ref_idc 0, then with forbidden_zero_bit set.
+	let corrupt = [[0x07, 66, 0, 10, 0x56, 0x9e, 0x40], [0xe7, 66, 0, 10, 0x56, 0x9e, 0x40]];
+	let mut stream = Vec::new();
+	for unit in [&sps[..], &pps, &slice, &corrupt[0], &slice, &corrupt[1], &slice] {
+		stream.extend_from_slice(&[0, 0, 0, 1]);
+		stream.extend_from_slice(unit);
+	}
+
+	let mut remaining = stream.as_slice();
+	let mut parser = Parser::new(200_000);
+	assert_eq!(parser.next(&mut remaining), Ok(Some(Unit::Sps(0))));
+	assert_eq!(parser.next(&mut remaining), Ok(Some(Unit::Pps(0))));
+	for _ in 0..2 {
+		assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Slice(s))) if s.pps_id == 0));
+		assert_eq!(parser.next(&mut remaining), Err(Error::Range));
+		// The damaged header names no trustworthy set, so the cached SPS stays.
+		assert!(parser.sps(0).is_some());
+	}
+	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Slice(_)))));
+	assert_eq!(parser.next(&mut remaining), Ok(None));
+
+	let mut remaining = stream.as_slice();
+	let mut types = Vec::new();
+	while let Some(nal) = Nalu::next(&mut remaining, stream.len()).unwrap() {
+		types.push(nal.header.type_);
+	}
+	let slice = NaluType::SliceIdr;
+	assert_eq!(types, [NaluType::Sps, NaluType::Pps, slice, slice, slice]);
 }
 
 /// The splitter agrees with a naive search for start codes on every fixture.

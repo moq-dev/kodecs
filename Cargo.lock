@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "thiserror",
 ]
@@ -472,7 +472,7 @@ dependencies = [
 name = "kodecs-h265"
 version = "0.2.0"
 dependencies = [
- "kodecs-h264 0.2.1",
+ "kodecs-h264 0.2.2",
  "thiserror",
 ]
 
