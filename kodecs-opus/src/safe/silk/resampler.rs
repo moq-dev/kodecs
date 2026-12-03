@@ -338,7 +338,7 @@ impl DownFir<'_> {
 }
 
 /// A second-order AR filter, writing Q8.
-fn ar2(s: &mut [i32; 2], out_q8: &mut [i32], input: &[i16], a_q14: [i16; 2]) {
+pub(super) fn ar2(s: &mut [i32; 2], out_q8: &mut [i32], input: &[i16], a_q14: [i16; 2]) {
 	for (out, &x) in out_q8.iter_mut().zip(input) {
 		let out32 = s[0] + (i32::from(x) << 8);
 		*out = out32;

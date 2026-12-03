@@ -5,7 +5,20 @@
 //! energy_FLP.c, inner_product_FLP.c, and apply_sine_window_FLP.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::{LTP_ORDER, MAX_LPC_ORDER, MAX_NB_SUBFR};
+use super::super::fixed::sat16;
+use super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR};
+use super::MAX_SHAPE_LPC_ORDER;
+
+/// `SILK_MAX_ORDER_LPC`: the highest order Schur, Burg, and the inverse prediction gain take.
+const MAX_ORDER_LPC: usize = 24;
+/// `FIND_LPC_COND_FAC`: white noise added to Burg's correlations, relative to the energy.
+const FIND_LPC_COND_FAC: f32 = 1e-5;
+/// `MAX_PREDICTION_POWER_GAIN`.
+const MAX_PREDICTION_POWER_GAIN: f32 = 1e4;
+/// `LTP_CORR_INV_MAX`.
+const LTP_CORR_INV_MAX: f32 = 0.03;
+/// `PI` in SigProc_FLP.h, whose `3.1415926536f` rounds to this same float.
+const PI: f32 = core::f32::consts::PI;
 
 /// `silk_float2int`: round to nearest, ties to even, as `lrintf`.
 pub(super) fn float2int(x: f32) -> i32 {
@@ -13,70 +26,146 @@ pub(super) fn float2int(x: f32) -> i32 {
 }
 
 /// `silk_log2`: `3.32192809488736 * log10(x)`, in double precision, as a float.
+#[allow(
+	clippy::approx_constant,
+	reason = "C's literal, which is not the closest double to log2(10)"
+)]
 pub(super) fn log2(x: f64) -> f32 {
-	let _ = x;
-	todo!("silk_log2")
+	(3.32192809488736 * x.log10()) as f32
 }
 
 /// `silk_sigmoid`.
 pub(super) fn sigmoid(x: f32) -> f32 {
-	let _ = x;
-	todo!("silk_sigmoid")
+	(1.0 / (1.0 + f64::from(-x).exp())) as f32
 }
 
 /// `silk_short2float_array`.
 pub(super) fn short2float(out: &mut [f32], input: &[i16]) {
-	let _ = (out, input);
-	todo!("silk_short2float_array")
+	for (out, &x) in out.iter_mut().zip(input) {
+		*out = f32::from(x);
+	}
 }
 
 /// `silk_float2short_array`: round and saturate.
 pub(super) fn float2short(out: &mut [i16], input: &[f32]) {
-	let _ = (out, input);
-	todo!("silk_float2short_array")
+	for (out, &x) in out.iter_mut().zip(input) {
+		*out = sat16(float2int(x));
+	}
 }
 
 /// `silk_inner_product_FLP` over `a.len()` samples, accumulated in double precision.
 pub(super) fn inner_product(a: &[f32], b: &[f32]) -> f64 {
-	let _ = (a, b);
-	todo!("silk_inner_product_FLP")
+	let (a4, a_tail) = a.as_chunks::<4>();
+	let (b4, b_tail) = b[..a.len()].as_chunks::<4>();
+	let mut result = 0.0f64;
+	for (a, b) in a4.iter().zip(b4) {
+		result += f64::from(a[0]) * f64::from(b[0])
+			+ f64::from(a[1]) * f64::from(b[1])
+			+ f64::from(a[2]) * f64::from(b[2])
+			+ f64::from(a[3]) * f64::from(b[3]);
+	}
+	for (&a, &b) in a_tail.iter().zip(b_tail) {
+		result += f64::from(a) * f64::from(b);
+	}
+	result
 }
 
 /// `silk_energy_FLP`, accumulated in double precision.
 pub(super) fn energy(x: &[f32]) -> f64 {
-	let _ = x;
-	todo!("silk_energy_FLP")
+	inner_product(x, x)
 }
 
 /// `silk_autocorrelation_FLP`: `results.len()` correlation taps of `input`.
 pub(super) fn autocorrelation(results: &mut [f32], input: &[f32]) {
-	let _ = (results, input);
-	todo!("silk_autocorrelation_FLP")
+	let len = input.len();
+	for (i, result) in results.iter_mut().take(len).enumerate() {
+		*result = inner_product(&input[..len - i], &input[i..]) as f32;
+	}
 }
 
 /// `silk_warped_autocorrelation_FLP`: `corr.len()` taps (an even order, plus one).
 pub(super) fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f32) {
-	let _ = (corr, input, warping);
-	todo!("silk_warped_autocorrelation_FLP")
+	let order = corr.len() - 1;
+	assert!(
+		order & 1 == 0 && order <= MAX_SHAPE_LPC_ORDER,
+		"warped autocorrelation order {order}"
+	);
+	let warping = f64::from(warping);
+	let mut state = [0.0f64; MAX_SHAPE_LPC_ORDER + 1];
+	let mut c = [0.0f64; MAX_SHAPE_LPC_ORDER + 1];
+	for &x in input {
+		let mut tmp1 = f64::from(x);
+		for i in (0..order).step_by(2) {
+			// Two multiplies rather than one, as C writes it to shorten the dependency chain.
+			let tmp2 = state[i] + warping * state[i + 1] - warping * tmp1;
+			state[i] = tmp1;
+			c[i] += state[0] * tmp1;
+			tmp1 = state[i + 1] + warping * state[i + 2] - warping * tmp2;
+			state[i + 1] = tmp2;
+			c[i + 1] += state[0] * tmp2;
+		}
+		state[order] = tmp1;
+		c[order] += state[0] * tmp1;
+	}
+	for (corr, &c) in corr.iter_mut().zip(&c) {
+		*corr = c as f32;
+	}
+}
+
+/// `silk_max_float` on doubles, as C's conditional (not `f64::max`, which differs on NaN).
+fn max_f64(a: f64, b: f64) -> f64 {
+	if a > b {
+		a
+	} else {
+		b
+	}
 }
 
 /// `silk_schur_FLP`: reflection coefficients of order `refl.len()` from `auto_corr` (one
 /// longer), returning the residual energy.
 pub(super) fn schur(refl: &mut [f32], auto_corr: &[f32]) -> f32 {
-	let _ = (refl, auto_corr);
-	todo!("silk_schur_FLP")
+	let order = refl.len();
+	assert!(order <= MAX_ORDER_LPC, "Schur order {order}");
+	let mut c = [[0.0f64; 2]; MAX_ORDER_LPC + 1];
+	for (c, &a) in c.iter_mut().zip(&auto_corr[..=order]) {
+		*c = [f64::from(a); 2];
+	}
+	for k in 0..order {
+		let rc_tmp = -c[k + 1][0] / max_f64(c[0][1], f64::from(1e-9f32));
+		refl[k] = rc_tmp as f32;
+		for n in 0..order - k {
+			let ctmp1 = c[n + k + 1][0];
+			let ctmp2 = c[n][1];
+			c[n + k + 1][0] = ctmp1 + ctmp2 * rc_tmp;
+			c[n][1] = ctmp2 + ctmp1 * rc_tmp;
+		}
+	}
+	c[0][1] as f32
 }
 
 /// `silk_k2a_FLP`: prediction coefficients from reflection coefficients of the same order.
 pub(super) fn k2a(a: &mut [f32], rc: &[f32]) {
-	let _ = (a, rc);
-	todo!("silk_k2a_FLP")
+	let a = &mut a[..rc.len()];
+	for (k, &rck) in rc.iter().enumerate() {
+		for n in 0..(k + 1) >> 1 {
+			let tmp1 = a[n];
+			let tmp2 = a[k - n - 1];
+			a[n] = tmp1 + tmp2 * rck;
+			a[k - n - 1] = tmp2 + tmp1 * rck;
+		}
+		a[k] = -rck;
+	}
 }
 
 /// `silk_bwexpander_FLP`: chirp `ar` by `chirp`.
 pub(super) fn bwexpander(ar: &mut [f32], chirp: f32) {
-	let _ = (ar, chirp);
-	todo!("silk_bwexpander_FLP")
+	let mut cfac = chirp;
+	let (last, rest) = ar.split_last_mut().expect("an empty filter");
+	for a in rest {
+		*a *= cfac;
+		cfac *= chirp;
+	}
+	*last *= cfac;
 }
 
 /// Which half of a sine window [`apply_sine_window`] uses.
@@ -90,29 +179,202 @@ pub(super) enum Window {
 
 /// `silk_apply_sine_window_FLP` over `out.len()` samples, a multiple of 4.
 pub(super) fn apply_sine_window(out: &mut [f32], input: &[f32], window: Window) {
-	let _ = (out, input, window);
-	todo!("silk_apply_sine_window_FLP")
+	let length = out.len();
+	assert!(length & 3 == 0, "sine window length {length}");
+	let freq = PI / (length + 1) as f32;
+	// Approximates 2 * cos(f).
+	let c = 2.0f32 - freq * freq;
+	let (mut s0, mut s1) = match window {
+		// sin(0) and an approximation of sin(f).
+		Window::Rising => (0.0f32, freq),
+		// cos(0) and an approximation of cos(f).
+		Window::Falling => (1.0f32, 0.5f32 * c),
+	};
+	// sin(n*f) = 2 * cos(f) * sin((n-1)*f) - sin((n-2)*f), four samples at a time.
+	for (out, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(input.as_chunks::<4>().0) {
+		out[0] = x[0] * 0.5 * (s0 + s1);
+		out[1] = x[1] * s1;
+		s0 = c * s1 - s0;
+		out[2] = x[2] * 0.5 * (s1 + s0);
+		out[3] = x[3] * s0;
+		s1 = c * s0 - s1;
+	}
 }
 
 /// `silk_LPC_analysis_filter_FLP`: the residual of `s` under `pred_coef` (order 6, 8, 10,
 /// 12, or 16) into `r` (`r.len()` samples), zeroing the first `pred_coef.len()`.
 pub(super) fn lpc_analysis_filter(r: &mut [f32], pred_coef: &[f32], s: &[f32]) {
-	let _ = (r, pred_coef, s);
-	todo!("silk_LPC_analysis_filter_FLP")
+	let order = pred_coef.len();
+	assert!(matches!(order, 6 | 8 | 10 | 12 | 16), "LPC order {order}");
+	assert!(order <= r.len(), "LPC order {order} exceeds length {}", r.len());
+	// C unrolls each order into one expression; summing left to right in a loop is the same.
+	for ix in order..r.len() {
+		let mut pred = s[ix - 1] * pred_coef[0];
+		for (j, &coef) in pred_coef.iter().enumerate().skip(1) {
+			pred += s[ix - 1 - j] * coef;
+		}
+		r[ix] = s[ix] - pred;
+	}
+	r[..order].fill(0.0);
 }
 
 /// `silk_LPC_inverse_pred_gain_FLP`: the inverse prediction gain of `a`, or 0 if unstable.
 pub(super) fn lpc_inverse_pred_gain(a: &[f32]) -> f32 {
-	let _ = a;
-	todo!("silk_LPC_inverse_pred_gain_FLP")
+	let order = a.len();
+	assert!((1..=MAX_ORDER_LPC).contains(&order), "LPC order {order}");
+	let mut atmp = [0.0f32; MAX_ORDER_LPC];
+	atmp[..order].copy_from_slice(a);
+	let max_gain = f64::from(MAX_PREDICTION_POWER_GAIN);
+	let mut inv_gain = 1.0f64;
+	for k in (1..order).rev() {
+		let rc = f64::from(-atmp[k]);
+		let rc_mult1 = 1.0 - rc * rc;
+		inv_gain *= rc_mult1;
+		if inv_gain * max_gain < 1.0 {
+			return 0.0;
+		}
+		let rc_mult2 = 1.0 / rc_mult1;
+		for n in 0..(k + 1) >> 1 {
+			let tmp1 = f64::from(atmp[n]);
+			let tmp2 = f64::from(atmp[k - n - 1]);
+			atmp[n] = ((tmp1 - tmp2 * rc) * rc_mult2) as f32;
+			atmp[k - n - 1] = ((tmp2 - tmp1 * rc) * rc_mult2) as f32;
+		}
+	}
+	let rc = f64::from(-atmp[0]);
+	let rc_mult1 = 1.0 - rc * rc;
+	inv_gain *= rc_mult1;
+	if inv_gain * max_gain < 1.0 {
+		return 0.0;
+	}
+	inv_gain as f32
 }
 
 /// `silk_burg_modified_FLP`: prediction coefficients of order `a.len()` from `nb_subfr`
 /// stacked subframes of `subfr_length` samples (each including `a.len()` preceding samples),
 /// returning the residual energy.
 pub(super) fn burg_modified(a: &mut [f32], x: &[f32], min_inv_gain: f32, subfr_length: usize, nb_subfr: usize) -> f32 {
-	let _ = (a, x, min_inv_gain, subfr_length, nb_subfr);
-	todo!("silk_burg_modified_FLP")
+	/// `MAX_FRAME_SIZE`: 4 subframes of 5 ms at 16 kHz, each with 16 preceding samples.
+	const MAX_FRAME_SIZE: usize = 384;
+	let d = a.len();
+	assert!(d <= MAX_ORDER_LPC && subfr_length * nb_subfr <= MAX_FRAME_SIZE);
+	let x = &x[..nb_subfr * subfr_length];
+	let cond_fac = f64::from(FIND_LPC_COND_FAC);
+	let min_inv_gain = f64::from(min_inv_gain);
+
+	// Autocorrelations, summed over subframes.
+	let mut c0 = energy(x);
+	let mut c_first_row = [0.0f64; MAX_ORDER_LPC];
+	for x in x.chunks_exact(subfr_length) {
+		for n in 1..=d {
+			c_first_row[n - 1] += inner_product(&x[..subfr_length - n], &x[n..]);
+		}
+	}
+	let mut c_last_row = c_first_row;
+
+	let mut caf = [0.0f64; MAX_ORDER_LPC + 1];
+	let mut cab = [0.0f64; MAX_ORDER_LPC + 1];
+	let mut af = [0.0f64; MAX_ORDER_LPC];
+	caf[0] = c0 + cond_fac * c0 + f64::from(1e-9f32);
+	cab[0] = caf[0];
+	let mut inv_gain = 1.0f64;
+	let mut reached_max_gain = false;
+	for n in 0..d {
+		// Update the first row of the correlation matrix (without its first element), the
+		// last row (without its last element, reversed), C * Af, and C * flipud(Af) (reversed).
+		for x in x.chunks_exact(subfr_length) {
+			let mut tmp1 = f64::from(x[n]);
+			let mut tmp2 = f64::from(x[subfr_length - n - 1]);
+			for k in 0..n {
+				// Single-precision products, as C multiplies two floats.
+				c_first_row[k] -= f64::from(x[n] * x[n - k - 1]);
+				c_last_row[k] -= f64::from(x[subfr_length - n - 1] * x[subfr_length - n + k]);
+				let atmp = af[k];
+				tmp1 += f64::from(x[n - k - 1]) * atmp;
+				tmp2 += f64::from(x[subfr_length - n + k]) * atmp;
+			}
+			for k in 0..=n {
+				caf[k] -= tmp1 * f64::from(x[n - k]);
+				cab[k] -= tmp2 * f64::from(x[subfr_length - n + k - 1]);
+			}
+		}
+		let mut tmp1 = c_first_row[n];
+		let mut tmp2 = c_last_row[n];
+		for k in 0..n {
+			let atmp = af[k];
+			tmp1 += c_last_row[n - k - 1] * atmp;
+			tmp2 += c_first_row[n - k - 1] * atmp;
+		}
+		caf[n + 1] = tmp1;
+		cab[n + 1] = tmp2;
+
+		// The numerator and denominator of the next reflection coefficient.
+		let mut num = cab[n + 1];
+		let mut nrg_b = cab[0];
+		let mut nrg_f = caf[0];
+		for k in 0..n {
+			let atmp = af[k];
+			num += cab[n - k] * atmp;
+			nrg_b += cab[k + 1] * atmp;
+			nrg_f += caf[k + 1] * atmp;
+		}
+
+		let mut rc = -2.0 * num / (nrg_f + nrg_b);
+
+		let tmp1 = inv_gain * (1.0 - rc * rc);
+		if tmp1 <= min_inv_gain {
+			// Hit the maximum prediction gain exactly, keeping the coefficient's sign.
+			rc = (1.0 - min_inv_gain / inv_gain).sqrt();
+			if num > 0.0 {
+				rc = -rc;
+			}
+			inv_gain = min_inv_gain;
+			reached_max_gain = true;
+		} else {
+			inv_gain = tmp1;
+		}
+
+		for k in 0..(n + 1) >> 1 {
+			let tmp1 = af[k];
+			let tmp2 = af[n - k - 1];
+			af[k] = tmp1 + rc * tmp2;
+			af[n - k - 1] = tmp2 + rc * tmp1;
+		}
+		af[n] = rc;
+
+		if reached_max_gain {
+			af[n + 1..d].fill(0.0);
+			break;
+		}
+
+		for k in 0..=n + 1 {
+			let tmp1 = caf[k];
+			caf[k] += rc * cab[n + 1 - k];
+			cab[n + 1 - k] += rc * tmp1;
+		}
+	}
+
+	let nrg_f = if reached_max_gain {
+		for (a, &af) in a.iter_mut().zip(&af) {
+			*a = (-af) as f32;
+		}
+		// Subtract the energy of each subframe's preceding samples.
+		for x in x.chunks_exact(subfr_length) {
+			c0 -= energy(&x[..d]);
+		}
+		c0 * inv_gain
+	} else {
+		let mut nrg_f = caf[0];
+		let mut tmp1 = 1.0f64;
+		for k in 0..d {
+			let atmp = af[k];
+			nrg_f += caf[k + 1] * atmp;
+			tmp1 += atmp * atmp;
+			a[k] = (-atmp) as f32;
+		}
+		nrg_f - cond_fac * c0 * tmp1
+	};
+	nrg_f as f32
 }
 
 /// `silk_LTP_analysis_filter_FLP`, with C's input pointer at `x[start]`: the long-term
@@ -130,8 +392,59 @@ pub(super) fn ltp_analysis_filter(
 	nb_subfr: usize,
 	pre_length: usize,
 ) {
-	let _ = (ltp_res, x, start, b, pitch_l, inv_gains, subfr_length, nb_subfr, pre_length);
-	todo!("silk_LTP_analysis_filter_FLP")
+	let len = subfr_length + pre_length;
+	for (k, res) in ltp_res.chunks_exact_mut(len).take(nb_subfr).enumerate() {
+		let pos = start + k * subfr_length;
+		let lag = usize::try_from(pitch_l[k]).expect("a negative pitch lag");
+		// C's `x_lag_ptr[LTP_ORDER / 2 - j]`, which starts at `x_ptr - lag`.
+		let lagged = pos - lag - LTP_ORDER / 2;
+		let btmp = &b[k * LTP_ORDER..(k + 1) * LTP_ORDER];
+		let inv_gain = inv_gains[k];
+		for (i, res) in res.iter_mut().enumerate() {
+			let mut r = x[pos + i];
+			for (j, &bj) in btmp.iter().enumerate() {
+				r -= bj * x[lagged + i + LTP_ORDER - 1 - j];
+			}
+			*res = r * inv_gain;
+		}
+	}
+}
+
+/// `silk_corrVector_FLP`: `X' * t`, where column `lag` of X is `x` delayed by `lag` from
+/// `x[xt.len() - 1]`, over `t.len()` samples.
+fn corr_vector(x: &[f32], t: &[f32], xt: &mut [f32]) {
+	let order = xt.len();
+	for (lag, xt) in xt.iter_mut().enumerate() {
+		let first = order - 1 - lag;
+		*xt = inner_product(&x[first..first + t.len()], t) as f32;
+	}
+}
+
+/// `silk_corrMatrix_FLP`: the `order` by `order` matrix `X' * X`, columns as in
+/// [`corr_vector`], over `l` samples.
+fn corr_matrix(x: &[f32], l: usize, order: usize, xx: &mut [f32]) {
+	let at = |row: usize, col: usize| row * order + col;
+	// C's ptr1 is x[order - 1], the first sample of column 0.
+	let p1 = order - 1;
+	let mut energy = energy(&x[p1..p1 + l]);
+	xx[at(0, 0)] = energy as f32;
+	for j in 1..order {
+		// Single-precision arithmetic, as C computes on floats before widening.
+		energy += f64::from(x[p1 - j] * x[p1 - j] - x[p1 + l - j] * x[p1 + l - j]);
+		xx[at(j, j)] = energy as f32;
+	}
+	for lag in 1..order {
+		// C's ptr2 is x[order - 1 - lag], the first sample of column `lag`.
+		let p2 = p1 - lag;
+		let mut energy = inner_product(&x[p1..p1 + l], &x[p2..]);
+		xx[at(lag, 0)] = energy as f32;
+		xx[at(0, lag)] = energy as f32;
+		for j in 1..order - lag {
+			energy += f64::from(x[p1 - j] * x[p2 - j] - x[p1 + l - j] * x[p2 + l - j]);
+			xx[at(lag + j, j)] = energy as f32;
+			xx[at(j, lag + j)] = energy as f32;
+		}
+	}
 }
 
 /// `silk_find_LTP_FLP`, with C's residual pointer at `r[start]`: the correlation matrices and
@@ -145,8 +458,25 @@ pub(super) fn find_ltp(
 	subfr_length: usize,
 	nb_subfr: usize,
 ) {
-	let _ = (xx, x_x, r, start, lag, subfr_length, nb_subfr);
-	todo!("silk_find_LTP_FLP")
+	let blocks = xx
+		.as_chunks_mut::<{ LTP_ORDER * LTP_ORDER }>()
+		.0
+		.iter_mut()
+		.zip(x_x.as_chunks_mut::<LTP_ORDER>().0);
+	for (k, (xx, x_x)) in blocks.take(nb_subfr).enumerate() {
+		let pos = start + k * subfr_length;
+		let lag = usize::try_from(lag[k]).expect("a negative pitch lag");
+		let lagged = &r[pos - (lag + LTP_ORDER / 2)..];
+		corr_matrix(lagged, subfr_length, LTP_ORDER, xx);
+		corr_vector(lagged, &r[pos..pos + subfr_length], x_x);
+		let xx_energy = energy(&r[pos..pos + subfr_length + LTP_ORDER]) as f32;
+		let floor = LTP_CORR_INV_MAX * 0.5 * (xx[0] + xx[LTP_ORDER * LTP_ORDER - 1]) + 1.0;
+		let temp = 1.0f32 / if xx_energy > floor { xx_energy } else { floor };
+		// silk_scale_vector_FLP.
+		for v in xx.iter_mut().chain(x_x.iter_mut()) {
+			*v *= temp;
+		}
+	}
 }
 
 /// `silk_residual_energy_FLP`: the residual energy of each subframe of `x` (each preceded by
@@ -160,6 +490,338 @@ pub(super) fn residual_energy(
 	nb_subfr: usize,
 	lpc_order: usize,
 ) {
-	let _ = (nrgs, x, a, gains, subfr_length, nb_subfr, lpc_order);
-	todo!("silk_residual_energy_FLP")
+	let mut lpc_res = [0.0f32; (MAX_FRAME_LENGTH + MAX_NB_SUBFR * MAX_LPC_ORDER) / 2];
+	let shift = lpc_order + subfr_length;
+	let lpc_res = &mut lpc_res[..2 * shift];
+	// Filter each half to its residual, then measure each subframe's energy.
+	for half in 0..nb_subfr / 2 {
+		lpc_analysis_filter(lpc_res, &a[half][..lpc_order], &x[half * 2 * shift..]);
+		for i in 0..2 {
+			let k = half * 2 + i;
+			let res = &lpc_res[lpc_order + i * shift..][..subfr_length];
+			nrgs[k] = (f64::from(gains[k] * gains[k]) * energy(res)) as f32;
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A deterministic pseudo-random sequence in [-1, 1).
+	fn noise(len: usize, seed: u32) -> Vec<f32> {
+		let mut state = seed;
+		(0..len)
+			.map(|_| {
+				state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+				(state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+			})
+			.collect()
+	}
+
+	/// `x[n] = e[n] + sum(a[k] * x[n - k - 1])`, run long enough to settle.
+	fn ar_process(a: &[f32], len: usize, seed: u32) -> Vec<f32> {
+		let warmup = 1000;
+		let e = noise(len + warmup, seed);
+		let mut x = vec![0.0f32; len + warmup];
+		for n in 0..x.len() {
+			let mut v = e[n] * 1000.0;
+			for (k, &ak) in a.iter().enumerate() {
+				if n > k {
+					v += ak * x[n - k - 1];
+				}
+			}
+			x[n] = v;
+		}
+		x.split_off(warmup)
+	}
+
+	/// A resonant AR(2) process: poles at radius 0.95.
+	const AR2: [f32; 2] = [1.5, -0.9025];
+	const AR4: [f32; 4] = [1.2, -0.8, 0.3, -0.1];
+
+	/// Textbook Burg over stacked segments, in double precision: predictor coefficients.
+	fn reference_burg(x: &[f32], order: usize, subfr_length: usize) -> Vec<f64> {
+		let mut f: Vec<Vec<f64>> = x
+			.chunks(subfr_length)
+			.map(|s| s.iter().map(|&v| f64::from(v)).collect())
+			.collect();
+		let mut b = f.clone();
+		let mut a = vec![0.0f64; order];
+		for m in 0..order {
+			let (mut num, mut den) = (0.0, 0.0);
+			for (f, b) in f.iter().zip(&b) {
+				for n in m + 1..subfr_length {
+					num += f[n] * b[n - 1];
+					den += f[n] * f[n] + b[n - 1] * b[n - 1];
+				}
+			}
+			let k = -2.0 * num / den;
+			for (f, b) in f.iter_mut().zip(&mut b) {
+				for n in (m + 1..subfr_length).rev() {
+					let (fv, bv) = (f[n], b[n - 1]);
+					f[n] = fv + k * bv;
+					b[n] = bv + k * fv;
+				}
+			}
+			let prev = a.clone();
+			for i in 0..m {
+				a[i] = prev[i] + k * prev[m - 1 - i];
+			}
+			a[m] = k;
+		}
+		a.iter().map(|v| -v).collect()
+	}
+
+	/// Levinson-Durbin in double precision: predictor coefficients and the residual energy.
+	fn reference_levinson(r: &[f32]) -> (Vec<f64>, f64) {
+		let order = r.len() - 1;
+		let mut a = vec![0.0f64; order];
+		let mut err = f64::from(r[0]);
+		for m in 0..order {
+			let mut acc = f64::from(r[m + 1]);
+			for i in 0..m {
+				acc -= a[i] * f64::from(r[m - i]);
+			}
+			let k = acc / err;
+			let prev = a.clone();
+			for i in 0..m {
+				a[i] = prev[i] - k * prev[m - 1 - i];
+			}
+			a[m] = k;
+			err *= 1.0 - k * k;
+		}
+		(a, err)
+	}
+
+	#[test]
+	fn burg_recovers_ar_coefficients() {
+		let x = ar_process(&AR2, 4 * 96, 7);
+		let mut a = [0.0f32; 2];
+		let nrg = burg_modified(&mut a, &x, 1e-4, 96, 4);
+		for (got, want) in a.iter().zip(AR2) {
+			assert!((got - want).abs() < 0.05, "{a:?}");
+		}
+		// The residual energy is close to the excitation's.
+		let excitation = 1000.0f32 * 1000.0 / 3.0 * (4 * (96 - 2)) as f32;
+		assert!((nrg / excitation - 1.0).abs() < 0.15, "{nrg} vs {excitation}");
+	}
+
+	#[test]
+	fn burg_matches_textbook_burg() {
+		for (subfr_length, nb_subfr, order) in [(96, 4, 16), (80, 4, 10), (64, 2, 12), (384, 1, 6)] {
+			let x = ar_process(&AR4, subfr_length * nb_subfr, order as u32);
+			let mut a = vec![0.0f32; order];
+			burg_modified(&mut a, &x, 1e-6, subfr_length, nb_subfr);
+			let want = reference_burg(&x, order, subfr_length);
+			for (got, want) in a.iter().zip(&want) {
+				assert!(
+					(f64::from(*got) - want).abs() < 1e-3,
+					"order {order}: {a:?} vs {want:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn burg_caps_the_prediction_gain() {
+		// A pure tone wants an unbounded prediction gain.
+		let x: Vec<f32> = (0..2 * 96).map(|n| (n as f32 * 0.3).sin() * 1000.0).collect();
+		let mut a = [0.0f32; 16];
+		let min_inv_gain = 1e-2;
+		let nrg = burg_modified(&mut a, &x, min_inv_gain, 96, 2);
+		let inv_gain = lpc_inverse_pred_gain(&a);
+		assert!((inv_gain / min_inv_gain - 1.0).abs() < 1e-3, "{inv_gain}");
+		// The residual is the energy past each subframe's preceding samples, times the gain.
+		let c0: f64 = x.chunks(96).map(|s| energy(&s[16..])).sum();
+		assert!((f64::from(nrg) / (c0 * 1e-2) - 1.0).abs() < 1e-4, "{nrg}");
+	}
+
+	#[test]
+	fn schur_and_k2a_agree_with_levinson() {
+		let x = ar_process(&AR4, 384, 3);
+		let mut auto_corr = [0.0f32; 11];
+		autocorrelation(&mut auto_corr, &x);
+		let mut refl = [0.0f32; 10];
+		let res = schur(&mut refl, &auto_corr);
+		let mut a = [0.0f32; 10];
+		k2a(&mut a, &refl);
+		let (want, err) = reference_levinson(&auto_corr);
+		for (got, want) in a.iter().zip(&want) {
+			assert!((f64::from(*got) - want).abs() < 1e-4, "{a:?} vs {want:?}");
+		}
+		assert!((f64::from(res) / err - 1.0).abs() < 1e-4, "{res} vs {err}");
+		// The residual over the zero-lag energy is the inverse prediction gain.
+		let gain = lpc_inverse_pred_gain(&a);
+		assert!(
+			(res / auto_corr[0] / gain - 1.0).abs() < 1e-3,
+			"{} vs {gain}",
+			res / auto_corr[0]
+		);
+	}
+
+	#[test]
+	fn inner_product_matches_naive_sum_for_every_tail() {
+		let a = noise(23, 1);
+		let b = noise(23, 2);
+		for len in 0..a.len() {
+			let naive: f64 = a[..len]
+				.iter()
+				.zip(&b)
+				.map(|(&a, &b)| f64::from(a) * f64::from(b))
+				.sum();
+			let got = inner_product(&a[..len], &b);
+			assert!((got - naive).abs() <= 1e-12, "{len}: {got} vs {naive}");
+		}
+		assert_eq!(energy(&[3.0, 4.0, 0.0, 0.0, 12.0]), 169.0);
+	}
+
+	#[test]
+	fn inverse_pred_gain_rejects_unstable_filters() {
+		// One reflection coefficient of 0.5 leaves 1 - 0.25 of the energy.
+		assert_eq!(lpc_inverse_pred_gain(&[0.5]), 0.75);
+		// A pole on the unit circle.
+		assert_eq!(lpc_inverse_pred_gain(&[1.0]), 0.0);
+		assert_eq!(lpc_inverse_pred_gain(&[1.9, -0.95, 0.2, 0.3, 0.1, 0.0]), 0.0);
+	}
+
+	#[test]
+	fn analysis_filter_inverts_synthesis() {
+		for order in [6, 8, 10, 12, 16] {
+			let mut a = [0.0f32; 16];
+			a[..4].copy_from_slice(&AR4);
+			let a = &mut a[..order];
+			bwexpander(a, 0.9);
+			let e = noise(200, order as u32);
+			let mut s = vec![0.0f32; 200];
+			for n in 0..s.len() {
+				s[n] = e[n] + (0..order.min(n)).map(|k| a[k] * s[n - k - 1]).sum::<f32>();
+			}
+			let mut r = vec![1.0f32; 200];
+			lpc_analysis_filter(&mut r, a, &s);
+			assert!(r[..order].iter().all(|&v| v == 0.0));
+			for n in order..s.len() {
+				assert!(
+					(r[n] - e[n]).abs() < 1e-5,
+					"order {order} sample {n}: {} vs {}",
+					r[n],
+					e[n]
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn bwexpander_scales_by_powers() {
+		let mut ar = [1.0f32; 4];
+		bwexpander(&mut ar, 0.5);
+		assert_eq!(ar, [0.5, 0.25, 0.125, 0.0625]);
+	}
+
+	#[test]
+	fn sine_window_halves_meet() {
+		let ones = [1.0f32; 16];
+		let mut rising = [0.0f32; 16];
+		let mut falling = [0.0f32; 16];
+		apply_sine_window(&mut rising, &ones, Window::Rising);
+		apply_sine_window(&mut falling, &ones, Window::Falling);
+		let f = std::f32::consts::PI / 17.0;
+		for (n, (&r, &fl)) in rising.iter().zip(&falling).enumerate() {
+			let want = ((n + 1) as f32 * f / 2.0).sin();
+			assert!((r - want).abs() < 0.02, "{n}: {r} vs {want}");
+			let want = ((n + 1) as f32 * f / 2.0).cos();
+			assert!((fl - want).abs() < 0.02, "{n}: {fl} vs {want}");
+		}
+	}
+
+	#[test]
+	fn warped_autocorrelation_without_warping_is_plain() {
+		let x = noise(120, 5);
+		let mut warped = [0.0f32; 9];
+		let mut plain = [0.0f32; 9];
+		warped_autocorrelation(&mut warped, &x, 0.0);
+		autocorrelation(&mut plain, &x);
+		for (w, p) in warped.iter().zip(plain) {
+			assert!((w - p).abs() <= 1e-4 * plain[0], "{warped:?} vs {plain:?}");
+		}
+	}
+
+	#[test]
+	fn find_ltp_correlations_match_direct_sums() {
+		let r = noise(400, 9);
+		let lags = [100, 101, 99, 120];
+		let (start, subfr) = (200, 40);
+		let mut xx = [0.0f32; MAX_NB_SUBFR * LTP_ORDER * LTP_ORDER];
+		let mut x_x = [0.0f32; MAX_NB_SUBFR * LTP_ORDER];
+		find_ltp(&mut xx, &mut x_x, &r, start, &lags, subfr, 4);
+		for k in 0..4 {
+			let pos = start + k * subfr;
+			let col = |c: usize, n: usize| f64::from(r[pos + n - lags[k] as usize + LTP_ORDER / 2 - c]);
+			let dot = |f: &dyn Fn(usize) -> f64| (0..subfr).map(f).sum::<f64>();
+			let xx_energy = dot(&|n| f64::from(r[pos + n]).powi(2))
+				+ (subfr..subfr + LTP_ORDER)
+					.map(|n| f64::from(r[pos + n]).powi(2))
+					.sum::<f64>();
+			let m = |i: usize, j: usize| dot(&|n| col(i, n) * col(j, n));
+			let floor = f64::from(LTP_CORR_INV_MAX) * 0.5 * (m(0, 0) + m(4, 4)) + 1.0;
+			let scale = 1.0 / xx_energy.max(floor);
+			for i in 0..LTP_ORDER {
+				for j in 0..LTP_ORDER {
+					let got = f64::from(xx[k * 25 + i * LTP_ORDER + j]);
+					assert!((got - m(i, j) * scale).abs() < 1e-4, "{k} {i} {j}");
+				}
+				let want = dot(&|n| col(i, n) * f64::from(r[pos + n])) * scale;
+				assert!((f64::from(x_x[k * LTP_ORDER + i]) - want).abs() < 1e-4, "{k} {i}");
+			}
+		}
+	}
+
+	#[test]
+	fn ltp_analysis_filter_removes_a_periodic_signal() {
+		// A signal periodic in 50 samples is predicted exactly by a single centre tap.
+		let x: Vec<f32> = noise(50, 4).iter().cycle().take(400).copied().collect();
+		let mut b = [0.0f32; LTP_ORDER * MAX_NB_SUBFR];
+		for k in 0..MAX_NB_SUBFR {
+			b[k * LTP_ORDER + LTP_ORDER / 2] = 1.0;
+		}
+		let mut res = [1.0f32; MAX_NB_SUBFR * (40 + 16)];
+		ltp_analysis_filter(&mut res, &x, 200, &b, &[50; 4], &[2.0; 4], 40, 4, 16);
+		assert!(res.iter().all(|&v| v == 0.0));
+		// With no prediction the residual is the scaled input, preceding samples first.
+		b.fill(0.0);
+		ltp_analysis_filter(&mut res, &x, 200, &b, &[50; 4], &[2.0; 4], 40, 4, 16);
+		assert_eq!(res[0], x[200] * 2.0);
+		assert_eq!(res[56], x[240] * 2.0);
+	}
+
+	#[test]
+	fn residual_energy_scales_by_squared_gains() {
+		let (subfr, order) = (40, 10);
+		let x = noise(4 * (subfr + order), 11);
+		let mut a = [[0.0f32; MAX_LPC_ORDER]; 2];
+		a[1][0] = 0.5;
+		let gains = [1.0, 2.0, 0.5, 3.0];
+		let mut nrgs = [0.0f32; MAX_NB_SUBFR];
+		residual_energy(&mut nrgs, &x, &a, &gains, subfr, 4, order);
+		let shift = subfr + order;
+		for k in 0..4 {
+			let s = &x[k * shift + order..(k + 1) * shift];
+			let want: f32 = if k < 2 {
+				s.iter().map(|v| v * v).sum()
+			} else {
+				(0..subfr)
+					.map(|n| (s[n] - 0.5 * x[k * shift + order + n - 1]).powi(2))
+					.sum()
+			};
+			let want = want * gains[k] * gains[k];
+			assert!((nrgs[k] - want).abs() < 1e-4 * want, "{k}: {} vs {want}", nrgs[k]);
+		}
+	}
+
+	#[test]
+	fn float2short_rounds_to_even_and_saturates() {
+		let mut out = [0i16; 5];
+		float2short(&mut out, &[0.5, 1.5, -2.5, 40000.0, -40000.0]);
+		assert_eq!(out, [0, 2, -2, 32767, -32768]);
+	}
 }

@@ -20,6 +20,7 @@ mod vq;
 
 pub(super) use decoder::{Decoder, Frame};
 pub(super) use math::exp2;
+pub(super) use pitch::pitch_xcorr;
 pub(super) use tables::WINDOW;
 
 /// Bands in the standard mode.
