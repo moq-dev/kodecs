@@ -28,18 +28,24 @@ are in [#115](https://github.com/moq-dev/kodecs/issues/115).
   and the [`PropertiesBox` header swap through `DerefMut`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781237972) (Codex 6).
 - [Mapped buffer planes](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781237934)
   can be unmapped by renegotiation or teardown while Rust still borrows them,
-  because `Buffer<'s>` lets the caller drive the loop (Codex 4). A plane must
-  stay mapped for the whole Rust borrow.
+  because `Buffer<'s>` lets the caller drive the loop (Codex 4). The dequeued
+  buffer, its metadata (such as `Chunk`), and its payload must all stay valid
+  for the whole Rust borrow, including across disconnect and renegotiation.
 - Local (`!Send`) callbacks run off their owning thread: process callbacks under
   [`RT_PROCESS`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238013),
   and every local callback once `ThreadLoop::start` runs the loop (Codex 2).
 - Stream callbacks [reenter](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238051)
   their own `FnMut` and data (Codex 3), or
   [drop their own listener](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238065)
-  mid-dispatch.
+  mid-dispatch. Every listener (registry, core, proxy, node, metadata, and
+  stream) must keep its callback storage alive until dispatch returns, even
+  when the callback removes its own listener.
 - [`is_driving`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238033) and
   [`trigger_process`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238042)
   dereference a null node before `connect` (Codex 7).
+- A listener can be leaked with `mem::forget`, skipping `Drop`, while it holds
+  borrowed user data, so PipeWire later dispatches with stale data. Any
+  registration that can outlive its handle must require `'static` user data.
 - Proxies from `Registry::bind` and `Core::create_object_cstr` outlive their core (Codex 5).
 - [`ThreadLoop::wait`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4785675059),
   `timed_wait`, `timed_wait_full`, `signal`, and `accept` run without proof the
