@@ -165,6 +165,7 @@ pub(super) fn log2lin(x: i32) -> i32 {
 }
 
 /// Approximately `128 * log2(x)`.
+#[allow(dead_code, reason = "the SILK encoder converts energy to log units")]
 pub(super) fn lin2log(x: i32) -> i32 {
 	let (zeros, frac) = clz_frac(x);
 	smlawb(frac, frac * (128 - frac), 179) + ((31 - zeros) << 7)

@@ -8,7 +8,7 @@ Media crates for Rust that are useful without [MoQ](https://github.com/moq-dev/m
 | [`kodecs-h264`](kodecs-h264) | H.264 bitstream parsing and writing | [crates.io](https://crates.io/crates/kodecs-h264) |
 | [`kodecs-h265`](kodecs-h265) | H.265 bitstream parsing | [crates.io](https://crates.io/crates/kodecs-h265) |
 | [`kodecs-nvenc`](kodecs-nvenc) | NVENC and NVDEC, loaded from the NVIDIA driver at runtime on Linux | [crates.io](https://crates.io/crates/kodecs-nvenc) |
-| [`kodecs-opus`](kodecs-opus) | Opus encoding and decoding through libopus transpiled to Rust, checked against C libopus by the unpublished [`kodecs-opus-harness`](kodecs-opus-harness) | [crates.io](https://crates.io/crates/kodecs-opus) |
+| [`kodecs-opus`](kodecs-opus) | Safe Rust Opus decoding and c2rust Opus encoding, checked against C libopus by the unpublished [`kodecs-opus-harness`](kodecs-opus-harness) | [crates.io](https://crates.io/crates/kodecs-opus) |
 | [`kodecs-pipewire`](kodecs-pipewire) | PipeWire streaming, registry, and SPA types, loaded at runtime on Linux | Pending first release |
 | [`kodecs-rtmp`](kodecs-rtmp) | RTMP handshake, chunk codec, AMF0, and session state machines | [crates.io](https://crates.io/crates/kodecs-rtmp) |
 | [`kodecs-srt`](kodecs-srt) | Sans-io SRT in live mode: handshakes, retransmission, TSBPD, and statistics | [crates.io](https://crates.io/crates/kodecs-srt) |

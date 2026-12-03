@@ -8,9 +8,14 @@ use kodecs_opus_harness::stream::SPECS;
 use kodecs_opus_harness::{Diff, Implementation, Pattern, Version, decode, vectors};
 
 /// Kodecs Opus against its reference, and a comparison of the two C releases.
-const PAIRS: [(Implementation, Version); 2] = [
+const ENCODE_PAIRS: [(Implementation, Version); 2] = [
 	(Implementation::KodecsOpus, Version::V1_3_1),
 	(Implementation::Libopus(Version::V1_6_1), Version::V1_3_1),
+];
+
+const DECODE_PAIRS: [(Implementation, Version); 2] = [
+	(Implementation::KodecsOpus, Version::V1_6_1),
+	(Implementation::Libopus(Version::V1_3_1), Version::V1_6_1),
 ];
 
 fn main() {
@@ -18,7 +23,7 @@ fn main() {
 
 	println!("## Decoding moq-audio's streams\n");
 	println!("Each cell is bit-exact, or how many samples differ and the SNR against the reference.\n");
-	for (implementation, version) in PAIRS {
+	for (implementation, version) in DECODE_PAIRS {
 		println!("### {implementation} against libopus {version}\n");
 		println!(
 			"| stream | {} |",
@@ -55,7 +60,7 @@ fn main() {
 	#[cfg(unix)]
 	std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
 	builder.create(&scratch).unwrap();
-	for (implementation, version) in PAIRS {
+	for (implementation, version) in DECODE_PAIRS {
 		println!("### {implementation} against libopus {version}\n");
 		println!(
 			"| vector | mono opus_compare | mono against {version} | stereo opus_compare | stereo against {version} |"
@@ -81,13 +86,13 @@ fn main() {
 	println!("Packets identical to the reference's, of all the stream's packets.\n");
 	println!(
 		"| stream | {} |",
-		PAIRS
+		ENCODE_PAIRS
 			.map(|(implementation, version)| format!("{implementation} vs {version}"))
 			.join(" | ")
 	);
-	println!("|---|{}", "---|".repeat(PAIRS.len()));
+	println!("|---|{}", "---|".repeat(ENCODE_PAIRS.len()));
 	for spec in SPECS.iter().filter(|spec| spec.encoder.channels <= 2) {
-		let cells = PAIRS.map(|(implementation, version)| {
+		let cells = ENCODE_PAIRS.map(|(implementation, version)| {
 			let reference = spec.encode(Implementation::Libopus(version)).unwrap();
 			match spec.encode(implementation) {
 				Ok(actual) => {

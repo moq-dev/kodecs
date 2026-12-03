@@ -16,6 +16,7 @@ use super::{
 	SHORT_MDCT_SIZE, SPREAD_NORMAL,
 };
 use crate::safe::config::SampleRate;
+use crate::safe::math::CELT_SIG_SCALE;
 use crate::safe::range::{self, BIT_RESOLUTION};
 use crate::safe::Error;
 
@@ -70,7 +71,6 @@ pub(crate) struct Decoder {
 
 	// Everything below is cleared by a reset.
 	rng: u32,
-	error: bool,
 	last_pitch_index: usize,
 	loss_duration: i32,
 	plc_duration: i32,
@@ -118,7 +118,6 @@ impl Decoder {
 			end: BANDS,
 			disable_inv: channels == 1,
 			rng: 0,
-			error: false,
 			last_pitch_index: 0,
 			loss_duration: 0,
 			plc_duration: 0,
@@ -142,7 +141,6 @@ impl Decoder {
 	/// Forget all history.
 	pub(crate) fn reset(&mut self) {
 		self.rng = 0;
-		self.error = false;
 		self.last_pitch_index = 0;
 		self.loss_duration = 0;
 		self.plc_duration = 0;
@@ -176,16 +174,6 @@ impl Decoder {
 	pub(crate) fn set_stream_channels(&mut self, channels: usize) {
 		assert!((1..=2).contains(&channels), "{channels} stream channels");
 		self.stream_channels = channels;
-	}
-
-	/// The range coder's final state after the last frame, for checking against an encoder.
-	pub(crate) fn final_range(&self) -> u32 {
-		self.rng
-	}
-
-	/// Whether a frame decoded an invalid codeword since the last call, clearing the flag.
-	pub(crate) fn take_error(&mut self) -> bool {
-		std::mem::take(&mut self.error)
 	}
 
 	/// Decode or conceal `frame_size` samples per channel at the output rate into
@@ -222,9 +210,6 @@ impl Decoder {
 		self.prefilter_and_fold = false;
 		if dec.tell() > 8 * dec.len() as u32 {
 			return Err(Error::Internal);
-		}
-		if dec.has_error() {
-			self.error = true;
 		}
 		Ok(frame_size / self.downsample)
 	}
@@ -795,9 +780,9 @@ impl Decoder {
 					if j % downsample == 0 {
 						let y = out.next().expect("pcm holds the frame");
 						*y = if accum {
-							*y + (1.0 / 32768.0) * tmp
+							*y + (1.0 / CELT_SIG_SCALE) * tmp
 						} else {
-							(1.0 / 32768.0) * tmp
+							(1.0 / CELT_SIG_SCALE) * tmp
 						};
 					}
 				}
@@ -805,13 +790,13 @@ impl Decoder {
 				for (&x, y) in x.iter().zip(out) {
 					let tmp = x + m + 1e-30;
 					m = coef0 * tmp;
-					*y += (1.0 / 32768.0) * tmp;
+					*y += (1.0 / CELT_SIG_SCALE) * tmp;
 				}
 			} else {
 				for (&x, y) in x.iter().zip(out) {
 					let tmp = x + 1e-30 + m;
 					m = coef0 * tmp;
-					*y = (1.0 / 32768.0) * tmp;
+					*y = (1.0 / CELT_SIG_SCALE) * tmp;
 				}
 			}
 			self.preemph_mem[ch] = m;

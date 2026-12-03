@@ -1,7 +1,7 @@
 # Fuzzing kodecs-opus against C libopus
 
 Coverage-guided differential fuzzing of the Opus decoder: every input decodes through
-kodecs-opus and C libopus 1.3.1, the release it transpiles, and any difference in a result or
+kodecs-opus and C libopus 1.6.1, the release it ports, and any difference in a result or
 in a sample's bits is a finding. Packets come from the network, so the decoder is the side
 that faces hostile input.
 
