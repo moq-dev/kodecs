@@ -34,8 +34,8 @@ still needs until [encoder](/quest/m1/opus-safe/encoder.md) finishes.
   and swole benchmark comparison against C 1.6.1 in the PR body.
 - Delete c2rust decoder-only files no longer referenced by the c2rust 1.3.1
   encoder, and delete the entire temporary `#[doc(hidden)]` staging module
-  introduced with the shared core and extended by the CELT port and
-  [decoder-silk](/quest/m1/opus-safe/decoder-silk.md).
+  introduced with the shared core and extended by the CELT port and the SILK
+  port (`SilkOnlyDecoder`).
 - Update user-facing docs (`kodecs-opus/src/lib.rs`, `kodecs-opus/README.md`,
   and `kodecs-opus/Cargo.toml`'s description) to accurately state that
   decoding uses the safe Rust libopus 1.6.1 port while encoding still uses
@@ -45,7 +45,3 @@ Public API: removes the temporary `#[doc(hidden)]` decoder staging hooks (no
 stable API change; `Decoder`, `Mapping`, `Error`, and `packet` are unchanged,
 and decode output advances from libopus 1.3.1 to wire-compatible libopus
 1.6.1). Wire: none.
-
-## Required
-
-- [Port the libopus 1.6.1 SILK decoder to safe Rust](/quest/m1/opus-safe/decoder-silk.md) - safe SILK 1.6.1 decode, resampler, PLC, and CNG

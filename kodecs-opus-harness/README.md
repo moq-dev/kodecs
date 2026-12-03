@@ -21,6 +21,8 @@ the safe Rust port.
   and TOC metadata.
 - `tests/celt.rs`: the staged safe CELT decoder decodes the CELT-only streams, vectors, and
   random CELT packets exactly as C libopus 1.6.1 does, at every output rate and channel count.
+- `tests/silk.rs`: the staged safe SILK decoder decodes SILK-only streams, RFC 8251's SILK
+  vectors, and random SILK packets, clean and lost, exactly as C libopus 1.6.1 does.
 - `fuzz::tests`: the committed fuzz regressions and seeds decode alike in both.
 
 The streams are generated speech and music (`src/stream.rs`), encoded by C libopus 1.3.1, so
