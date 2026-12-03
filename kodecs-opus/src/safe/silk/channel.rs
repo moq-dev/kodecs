@@ -256,7 +256,13 @@ impl Channel {
 	}
 
 	/// Decode the side information.
-	fn decode_indices(&mut self, range: &mut range::Decoder<'_>, frame: usize, redundant: bool, coding: Coding) {
+	pub(super) fn decode_indices(
+		&mut self,
+		range: &mut range::Decoder<'_>,
+		frame: usize,
+		redundant: bool,
+		coding: Coding,
+	) {
 		let codebook = self.codebook();
 		let indices = &mut self.indices;
 		let ix = if redundant || self.vad_flags[frame] {
