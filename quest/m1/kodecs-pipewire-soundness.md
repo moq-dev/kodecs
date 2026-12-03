@@ -12,7 +12,10 @@ Public API changes that soundness needs are in scope, and the crate stays
 unpublished until this lands.
 
 Findings, each a CodeRabbit thread on #97 or a `quest review` finding on its
-head 522f996 (Codex 1-7, Claude 9):
+head 522f996 (Codex 1-7, Claude 9). The other findings from that review are out of
+scope: Codex 8 (`timed_wait` reporting success on timeout) was fixed in #97, and
+Claude 1-8 are non-soundness notes filed as
+[#115](https://github.com/moq-dev/kodecs/issues/115).
 
 - Listeners outlive their owner and unlink through freed hook lists:
   [`ProxyListener`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781237978),
@@ -46,7 +49,9 @@ head 522f996 (Codex 1-7, Claude 9):
 
 - Each fix gets a test that would fail without it: a `compile_fail` doctest
   naming its expected error code (such as E0597 or E0277) beside a matching
-  example that compiles, for a lifetime or `Send` bound, or a private-daemon
+  example that compiles and differs only in the bound under test (stable
+  rustdoc doesn't check `compile_fail` error codes, so the compiling twin is
+  what proves the cause), for a lifetime or `Send` bound, or a private-daemon
   test in `src/tests.rs` for runtime behavior.
 - Prefer types that make misuse unrepresentable (listeners borrowing or owning
   their object, owned property snapshots, plane slices scoped to a mapping
