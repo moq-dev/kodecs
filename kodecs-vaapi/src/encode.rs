@@ -1290,13 +1290,18 @@ mod tests {
 			framerate: 30,
 			bitrate: 2_000_000,
 			gop: NonZeroU32::new(30).unwrap(),
-			device: Some(crate::testing::device()),
+			device: None,
 			color: Color::infer(HEIGHT),
 		}
 	}
 
+	/// Opens an encoder for `config` on the node under test.
 	fn encoder(config: Config) -> Encoder {
-		Encoder::new(config).expect("open the VA-API encoder")
+		Encoder::new(Config {
+			device: Some(crate::testing::device()),
+			..config
+		})
+		.expect("open the VA-API encoder")
 	}
 
 	/// The NAL unit types that open an IDR access unit: the IDR slice, then the parameter sets it carries.
@@ -1493,10 +1498,7 @@ mod tests {
 	#[ignore = "requires a VA-API render node"]
 	fn the_render_node_is_found_or_named() {
 		for codec in CODECS {
-			let encoder = encoder(Config {
-				device: None,
-				..config(codec)
-			});
+			let encoder = Encoder::new(config(codec)).expect("open the VA-API encoder");
 			let device = encoder.config().device.clone().expect("the picked node is recorded");
 			let display = Display::open_drm_display(&device).expect("reopen the picked node");
 			probe(&display, codec).expect("the picked node encodes the codec");
@@ -1637,7 +1639,11 @@ mod tests {
 			// The widest frame coded under the minimum, and the narrowest coded at or above it.
 			let step = limits.round.0.max(2);
 			let (under, over) = ((min - 1) / step * step, min.next_multiple_of(step) - step + 2);
-			let named = |width| Config { width, ..config(codec) };
+			let named = |width| Config {
+				width,
+				device: Some(crate::testing::device()),
+				..config(codec)
+			};
 			if under > 0 {
 				let err = Encoder::new(named(under))
 					.err()
