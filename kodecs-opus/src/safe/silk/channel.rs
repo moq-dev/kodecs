@@ -439,7 +439,7 @@ impl Channel {
 	}
 
 	/// Inverse noise shaping quantization: long- and short-term prediction from the pulses.
-	fn decode_core(&mut self, control: &mut FrameControl, xq: &mut [i16], pulses: &[i16; MAX_FRAME_LENGTH]) {
+	pub(super) fn decode_core(&mut self, control: &mut FrameControl, xq: &mut [i16], pulses: &[i16; MAX_FRAME_LENGTH]) {
 		let ltp_mem = self.ltp_mem_length();
 		let subfr = self.subfr_length();
 		let order = self.lpc_order();
