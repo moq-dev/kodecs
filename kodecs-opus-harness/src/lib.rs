@@ -7,7 +7,7 @@
 //! moq-audio does, so two implementations' output compares sample for sample.
 //!
 //! C libopus loads at runtime from the shared libraries the build script compiles (see
-//! [`libopus`]), so two versions can share one process.
+//! [`libopus`]), so several builds can share one process.
 
 pub mod libopus;
 pub mod stream;
@@ -83,47 +83,75 @@ impl fmt::Display for Version {
 	}
 }
 
+/// A C libopus release built as `./configure` does by default, with SIMD and runtime CPU
+/// detection, as distributions ship it. Only benchmarks use these: SIMD changes the output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shipped {
+	/// The last release before 1.6, the baseline for 1.6's speed.
+	V1_5_2,
+	V1_6_1,
+}
+
+impl fmt::Display for Shipped {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.write_str(match self {
+			Self::V1_5_2 => "1.5.2",
+			Self::V1_6_1 => "1.6.1",
+		})
+	}
+}
+
 /// An Opus implementation under test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Implementation {
 	/// This repository's crate: libopus 1.3.1 transpiled by c2rust.
 	KodecsOpus,
-	/// C libopus itself.
+	/// C libopus itself, without SIMD, which kodecs-opus matches bit for bit.
 	Libopus(Version),
+	/// C libopus with SIMD, as it ships.
+	Shipped(Shipped),
 }
 
 impl Implementation {
 	/// Every implementation, references included.
-	pub const ALL: [Self; 3] = [
+	pub const ALL: [Self; 5] = [
 		Self::KodecsOpus,
 		Self::Libopus(Version::V1_3_1),
 		Self::Libopus(Version::V1_6_1),
+		Self::Shipped(Shipped::V1_5_2),
+		Self::Shipped(Shipped::V1_6_1),
 	];
+
+	/// The C library this implementation is, if it is one.
+	pub fn libopus(self) -> Option<&'static libopus::Library> {
+		let build = match self {
+			Self::KodecsOpus => return None,
+			Self::Libopus(version) => libopus::Build::Reference(version),
+			Self::Shipped(release) => libopus::Build::Shipped(release),
+		};
+		Some(libopus::Library::load(build))
+	}
 
 	/// A decoder for `config`.
 	pub fn decoder(self, config: &DecoderConfig) -> Result<Box<dyn Decode>, Error> {
-		Ok(match self {
-			Self::KodecsOpus => {
-				let mut decoder = kodecs_opus::Decoder::new(config.sample_rate, &config.mapping)?;
-				decoder.set_gain(config.gain)?;
-				Box::new(KodecsDecoder { inner: decoder })
-			}
-			Self::Libopus(version) => Box::new(libopus::Library::load(version).decoder(config)?),
-		})
+		if let Some(library) = self.libopus() {
+			return Ok(Box::new(library.decoder(config)?));
+		}
+		let mut decoder = kodecs_opus::Decoder::new(config.sample_rate, &config.mapping)?;
+		decoder.set_gain(config.gain)?;
+		Ok(Box::new(KodecsDecoder { inner: decoder }))
 	}
 
 	/// An encoder for `config`.
 	pub fn encoder(self, config: &EncoderConfig) -> Result<Box<dyn Encode>, Error> {
-		Ok(match self {
-			Self::KodecsOpus => {
-				let mut encoder = kodecs_opus::Encoder::new(config.sample_rate, config.channels, config.application)?;
-				encoder.set_bitrate(config.bitrate)?;
-				encoder.set_signal(config.signal)?;
-				encoder.set_dtx(config.dtx)?;
-				Box::new(KodecsEncoder { inner: encoder })
-			}
-			Self::Libopus(version) => Box::new(libopus::Library::load(version).encoder(config)?),
-		})
+		if let Some(library) = self.libopus() {
+			return Ok(Box::new(library.encoder(config)?));
+		}
+		let mut encoder = kodecs_opus::Encoder::new(config.sample_rate, config.channels, config.application)?;
+		encoder.set_bitrate(config.bitrate)?;
+		encoder.set_signal(config.signal)?;
+		encoder.set_dtx(config.dtx)?;
+		Ok(Box::new(KodecsEncoder { inner: encoder }))
 	}
 }
 
@@ -132,6 +160,7 @@ impl fmt::Display for Implementation {
 		match self {
 			Self::KodecsOpus => f.write_str("kodecs-opus"),
 			Self::Libopus(version) => write!(f, "libopus-{version}"),
+			Self::Shipped(release) => write!(f, "libopus-{release}-simd"),
 		}
 	}
 }
