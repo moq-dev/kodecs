@@ -17,6 +17,9 @@ mod pulses;
 mod stereo;
 mod vad;
 
+#[cfg(test)]
+mod round_trip;
+
 use super::channel::{Coding, Indices, SignalType};
 use super::fixed::{limit, lin2log, rshift_round, smlawb, smulbb};
 use super::resampler::Resampler;

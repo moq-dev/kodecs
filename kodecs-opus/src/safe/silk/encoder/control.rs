@@ -127,9 +127,7 @@ fn new_resampler(in_hz: i32, out_hz: i32, for_encoder: bool) -> Result<Resampler
 	if ![8000, 12000, 16000, 24000, 48000].contains(&api_hz) || ![8000, 12000, 16000].contains(&internal_hz) {
 		return Err(Error::BadArg);
 	}
-	// INTEGRATION: this becomes `Ok(Resampler::new(in_hz, out_hz, for_encoder))` once the
-	// resampler port lands; the decoder's `Resampler::new(rate, out_hz)` resamples one way only.
-	todo!("Resampler::new({in_hz}, {out_hz}, {for_encoder})")
+	Ok(Resampler::new(in_hz, out_hz, for_encoder))
 }
 
 /// `silk_setup_resamplers`: prepare the input resampler for the internal rate `fs_khz`,
