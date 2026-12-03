@@ -124,7 +124,10 @@ impl Decoder {
 
 		// Validate every elementary packet and their common duration before decoding any.
 		let mut rest = packet;
-		let mut packets: Vec<Packet<'_>> = Vec::with_capacity(self.streams.len());
+		let mut packets = Vec::new();
+		packets
+			.try_reserve_exact(self.streams.len())
+			.map_err(|_| Error::AllocFail)?;
 		let mut samples = 0;
 		for index in 0..self.streams.len() {
 			let parsed = if index + 1 == self.streams.len() {
