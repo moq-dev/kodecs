@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.1.0...kodecs-srt-v0.2.0) - 2026-12-03
+
+### Added
+
+- *(srt)* fuzz the parser, connection, and listener
+- *(kodecs-srt)* [**breaking**] trim the public API to what a driver uses, with libsrt's sender buffer
+
+### Other
+
+- *(srt)* check the listener forgets expired callers, and note what may not replay
+- *(kodecs-srt)* finish the fork notes and migration guide, tidy review notes
+- *(kodecs-srt)* [**breaking**] log through tracing with structured fields
+- *(kodecs-srt)* format
+- *(kodecs-srt)* [**breaking**] make protocol internals private
+
 ### Changed
 
 - The public API is what a driver names: the listener, caller, and connection state

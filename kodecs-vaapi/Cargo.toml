@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-vaapi"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "BSD-3-Clause"
 rust-version.workspace = true
@@ -22,7 +22,7 @@ bitflags = "2"
 # The H.264 syntax the decoder parses and the encoder writes, from the published 0.1 until the
 # decoder moves to 0.2's progressive-only API.
 kodecs-h264 = "0.1"
-kodecs-h265 = { path = "../kodecs-h265", version = "0.1" }
+kodecs-h265 = { path = "../kodecs-h265", version = "0.2" }
 # dlopen libva at runtime: the bindings' `Va` struct is built on libloading.
 libloading = "0.9"
 thiserror = "2"

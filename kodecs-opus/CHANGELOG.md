@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.0...kodecs-opus-v0.1.1) - 2026-12-03
+
+### Added
+
+- *(opus)* stage the safe libopus 1.6.1 core
+- *(kodecs-opus-harness)* compare the safe Opus candidates, with a decoder fuzz target, benches, and spikes
+- *(kodecs-opus-harness)* check Opus implementations against C libopus, and round float2int as libopus does
+
+### Fixed
+
+- *(opus)* preserve libopus ICDF remainder allocation
+- *(kodecs-opus)* derive SILK LTP codebook pointers from the whole table
+- *(kodecs-opus)* keep buffer provenance on CELT, hybrid, and stereo SILK decode
+- *(kodecs-opus)* preserve decoder buffer provenance and valid SILK state
+- *(kodecs-opus-harness)* score both vector references, own scratch dirs, and cover multi-frame packets
+
+### Other
+
+- *(opus)* carry libopus 1.6.1's copyright holders and drop opus-pure mention
+- *(opus)* document staging lint allowances
+- *(opus)* cover deterministic range-coded bits
+- Use shared packet bytes in Opus differential tests
+- Merge main and update the Opus bridge quest link
+- Merge pull request #23 from moq-dev/quest/m1/audit-code
+- Merge pull request #19 from moq-dev/quest/m1/opus-safe/harness
+- Merge pull request #26 from moq-dev/quest/m1/audit-deps
+- Merge remote-tracking branch 'origin/main' into quest/m1/audit-code
+- Merge origin/main into quest/m1/opus-safe/harness
+- clarify slice padding, CUDA storage, and prerequisites
+- audit the published crate documentation
+- audit dependencies and refresh workflow pins
+- *(kodecs-opus)* drop lint suppressions the transpiled modules no longer need
+
 ## [0.1.0]
 
 ### Added

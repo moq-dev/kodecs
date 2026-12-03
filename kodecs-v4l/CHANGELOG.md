@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-v4l-v0.1.0...kodecs-v4l-v0.2.0) - 2026-12-03
+
+### Added
+
+- *(v4l)* [**breaking**] trim streaming to mmap capture
+
+### Fixed
+
+- *(kodecs-v4l)* Node::name returns None for a node it can't number
+- *(kodecs-v4l)* [**breaking**] never panic on driver input, and keep a start failure's cause
+
+### Other
+
+- Merge pull request #33 from moq-dev/quest/m1/windows
+- plan native Windows support
+- Merge remote-tracking branch 'origin/main' into quest/m1/audit-code
+- Merge pull request #21 from moq-dev/quest/m1/v4l-hardening
+- Merge pull request #27 from moq-dev/quest/m1/audit-docs
+- *(kodecs-v4l)* name every break since moq-v4l 0.1.0 ([#29](https://github.com/moq-dev/kodecs/pull/29))
+- audit the published crate documentation
+- *(kodecs-v4l)* inline the syscall wrappers, derive FourCC equality, and fix stale docs
+
 ## [0.1.0]
 
 First release as `kodecs-v4l`, continuing `moq-v4l` 0.1.0 from moq-dev/moq; the

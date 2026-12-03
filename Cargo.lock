@@ -112,9 +112,9 @@ dependencies = [
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "thiserror",
 ]
@@ -470,15 +470,15 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h265"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "kodecs-h264 0.2.0",
+ "kodecs-h264 0.2.1",
  "thiserror",
 ]
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cudarc",
  "libloading",
@@ -487,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "num-complex",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "bytes",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-kw",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-v4l"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bitflags",
  "libc",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -1074,9 +1074,9 @@ checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicode-ident"
-version = "1.0.26"
+version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unicode-segmentation"

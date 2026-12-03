@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.1.0...kodecs-vaapi-v0.2.0) - 2026-12-03
+
+### Added
+
+- *(kodecs-h264)* [**breaking**] write the clean syntax, delete the cros-codecs code, relicense
+
 ### Fixed
 
 - `Image` no longer hands out `&mut [u8]` from a shared `Surface` borrow, which let safe code alias one derived surface's pixels mutably. Writing goes through the new `ImageMut`, which borrows the surface mutably, unmaps its buffer before `vaPutImage`, and reports a failed `put` instead of dropping it.
