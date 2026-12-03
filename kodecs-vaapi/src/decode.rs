@@ -1975,16 +1975,7 @@ mod tests {
 	/// Encoder settings shared by the tests that need a stream rather than a
 	/// particular picture.
 	fn encoder_config(width: u32, height: u32) -> crate::encode::Config {
-		crate::encode::Config {
-			codec: crate::Codec::H264,
-			width,
-			height,
-			framerate: 30,
-			bitrate: 2_000_000,
-			gop: std::num::NonZeroU32::new(30).unwrap(),
-			color: crate::Color::infer(height),
-			device: None,
-		}
+		crate::encode::Config::new(width, height, 30, 2_000_000, std::num::NonZeroU32::new(30).unwrap())
 	}
 
 	/// A gray field with a moving block, so a picture that decoded into the
