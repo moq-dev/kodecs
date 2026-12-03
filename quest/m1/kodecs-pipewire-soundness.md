@@ -49,8 +49,9 @@ head 522f996 (Codex 1-7, Claude 9):
   example that compiles, for a lifetime or `Send` bound, or a private-daemon
   test in `src/tests.rs` for runtime behavior.
 - Prefer types that make misuse unrepresentable (listeners borrowing or owning
-  their object, owned property snapshots, buffers scoped to a borrow of the
-  stream, a lock-guard argument for waits, a separate thread-safe callback API)
+  their object, owned property snapshots, plane slices scoped to a mapping
+  that stays valid for the whole borrow, a lock-guard argument for waits, a
+  separate thread-safe callback API)
   over `unsafe` methods; use `unsafe` only where no safe shape fits.
 - moq-video's switch to `kodecs-pipewire` then needs source changes. The PR
   lists them for moq-dev/moq's `video-pipewire-kodecs` quest.
