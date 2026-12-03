@@ -91,7 +91,8 @@ impl Parser {
 	}
 
 	/// Frames and parses the next Annex B unit using the current stream budget, skipping empty
-	/// units and ones whose header is malformed as [`Nalu::next`] does.
+	/// units and ones whose header is malformed as [`Nalu::next`] does. Other errors are the
+	/// unit's own, with the stream already past it; a unit over the framing budget empties it.
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), ensures final(self).wf(),))]
 	pub fn next(&mut self, stream: &mut &[u8]) -> Result<Option<Unit>, Error> {
 		#[cfg_attr(verus_keep_ghost, verus_spec(invariant self.wf(), decreases stream.len(),))]

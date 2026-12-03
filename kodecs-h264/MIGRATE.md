@@ -6,8 +6,10 @@
 `00 00 01` and a following `00 00 00 01`) and a unit whose header `Nalu::new` refuses
 (a set `forbidden_zero_bit`, a parameter set with `nal_ref_idc` 0, or an end of sequence
 or stream with bytes after its header). They used to return `Err(Error::Range)` for it.
-An error now means the stream holds no more: a loop that continued past `Err` can stop
-on it instead. To see every unit, malformed ones included, split the stream with
+An error from `Nalu::next` now means the stream holds no more, so a loop over it can stop
+on `Err`. `Parser::next` still returns per-unit parse errors, such as `Missing` for a
+slice before its PPS, after moving past the unit: keep calling it until `Ok(None)` or
+the stream is empty. To see every unit, malformed ones included, split the stream with
 `split_annex_b` and pass each unit to `Nalu::new`.
 
 ## kodecs-h264 0.1 -> 0.2

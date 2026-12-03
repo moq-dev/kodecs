@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `Nalu::next` frames with kodecs-h264's `split_annex_b` and leaves the cursor after the unit
+  it returns rather than at its header, and at the end of the stream after `NoStartCode`.
+  `Nalu::new` drops anything after the header of an end of sequence or bitstream, as
+  `Nalu::next` already did.
+
 ## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.1.0...kodecs-h265-v0.2.0) - 2026-12-03
 
 ### Added
@@ -29,10 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Parser::parse_pps` drop when they refuse a base-layer unit, for a caller that caches parsed sets itself.
 
 ### Changed
-
-- `Nalu::next` frames with kodecs-h264's `split_annex_b` and leaves the cursor after the unit
-  it returns rather than at its header. `Nalu::new` drops anything after the header of an
-  end of sequence or bitstream, as `Nalu::next` already did.
 
 - Reads through kodecs-h264 0.2, which refuses a parameter set holding a byte sequence
   7.4.1 forbids (`0x000000` to `0x000002`, or `0x000003` followed by a byte over 3) as

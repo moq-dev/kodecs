@@ -15,8 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `Nalu::next` and `Parser::next` skip empty units and units whose header `Nalu::new` refuses,
-  instead of returning `Err(Range)` for them, so an error means the stream holds no more.
-  See [MIGRATE.md](MIGRATE.md).
+  instead of returning `Err(Range)` for them, so an error from `Nalu::next` means the stream
+  holds no more. `Parser::next` still returns per-unit parse errors. See [MIGRATE.md](MIGRATE.md).
 
 ## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.2.0...kodecs-h264-v0.2.1) - 2026-12-03
 

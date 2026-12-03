@@ -13,8 +13,7 @@ pub fn stream(data: &[u8]) {
 	while !stream.is_empty() {
 		let nal = match Nalu::next(&mut stream, parser.max_nal_bytes()) {
 			Ok(Some(nal)) => nal,
-			Ok(None) => break,
-			Err(_) => continue,
+			Ok(None) | Err(_) => break,
 		};
 		let mut raw = vec![nal.header.ref_idc << 5 | nal.header.type_.value()];
 		raw.extend_from_slice(nal.payload);

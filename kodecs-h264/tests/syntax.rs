@@ -252,7 +252,7 @@ fn annex_b_skips_units_without_a_header() {
 	let stream = [
 		0, 0, 1, 0, 0, 0, 1, 0x09, 0x10, // An empty unit, then an access unit delimiter.
 		0, 0, 1, 0x89, 0x10, 0, 0, // A set forbidden_zero_bit, and trailing zeros.
-		0, 0, 1, 0x07, // An SPS that is never referenced.
+		0, 0, 1, 0x07, // An SPS with nal_ref_idc 0, which Nalu::new refuses.
 		0, 0, 1, 0x0a, 0x00, 0, 0, 0, // An end of sequence with trailing zeros.
 		0, 0, 1, // A trailing start code.
 	];
