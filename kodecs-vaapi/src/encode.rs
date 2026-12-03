@@ -1647,7 +1647,10 @@ mod tests {
 			}
 			let mut encoder = Encoder::new(named(over)).unwrap_or_else(|e| panic!("{codec:?} {over} wide: {e:#}"));
 			let frame = encoder.encode_nv12(&nv12_frame(over, HEIGHT, 0), true);
-			assert!(!frame.expect("encode").is_empty(), "{codec:?} {over} wide coded nothing");
+			assert!(
+				!frame.expect("encode").is_empty(),
+				"{codec:?} {over} wide coded nothing"
+			);
 		}
 	}
 
