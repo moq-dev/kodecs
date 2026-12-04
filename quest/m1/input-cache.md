@@ -73,15 +73,26 @@ Implementation:
   looks: `actions/cache` stores a path outside the workspace relative to it,
   so a Linux-saved `~/.cache/kodecs` unpacks on Windows to
   `D:\.cache\kodecs`, not `%USERPROFILE%\.cache\kodecs`.
-- Split restore and save, as `fuzz.yml` does, but key the save
-  `inputs-<os>-<hashFiles(inputs.txt)>` (not fuzz.yml's per-run key; `bench`
-  appends its baseline manifest's hash, so a dropped input leaves once the
-  baseline drops it too) and save only when the restore missed that exact
-  key, so each manifest change writes one entry per OS.
+- Split restore and save, as `fuzz.yml` does, but key the save on the input
+  set, not the run: `inputs-v2-<os>-<hash>`, where `<hash>` hashes the
+  sorted, deduplicated sha256 column of `inputs.txt` (on Linux, of
+  `inputs.txt` and the bench baseline's manifest together). Keying on the
+  set rather than the manifest files means a baseline catching up to an
+  addition-only change keeps the key and uploads nothing, and a dropped input
+  leaves once the baseline drops it too. Save only when the restore missed
+  that exact key, so each change to the input set writes one entry per OS.
+- The `v2` marks the new layout so no run gets an exact hit on an entry the
+  current jobs saved, which would skip the first prune and save. Restore
+  from the `inputs-v2-<os>-` prefix, then from the legacy `inputs-<os>-`
+  prefix as a fallback.
 - On Linux only `bench` saves, since only it knows the baseline manifest;
   `reference` only restores. `windows` saves the Windows entry. Before
-  saving, delete each cache entry whose sha256 is in neither `inputs.txt` nor
-  (for `bench`) the baseline's manifest.
+  saving, delete each cache entry whose sha256 is not in the set the key
+  hashes.
+- After a save succeeds, the saving job deletes that OS's other `inputs-`
+  entries on its ref (`gh cache delete`, which needs `actions: write` on that
+  job alone), so a superseded entry leaves at once instead of after GitHub's
+  7-day idle eviction.
 - Validation: dispatch Nightly twice on the branch; the second run's jobs
   log no `fetching` line, and `gh cache list --ref refs/heads/<branch>`
   shows one `inputs-` entry per OS. After landing, check the same on the
