@@ -1,0 +1,19 @@
+[package]
+name = "kodecs-h264-harness"
+description = "Checks H.264 decoders against the ITU-T H.264.1 conformance streams"
+authors = ["Luke Curley <kixelated@gmail.com>"]
+version = "0.0.0"
+# Dev tooling for kodecs-h264.
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kodecs-h264 = { path = "../kodecs-h264" }
+thiserror = "2"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

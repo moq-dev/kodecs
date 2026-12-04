@@ -49,6 +49,35 @@ jobs:
       - name: Test
         run: exec nix develop --command just v4l2
 
+  reference:
+    name: Reference decoders
+    runs-on: ubuntu-latest
+    if: github.repository == 'moq-dev/kodecs'
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+
+      # The conformance archives come from the ITU at under 1 MB/s a connection; restore
+      # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kodecs
+          key: inputs-${{ runner.os }}-${{ hashFiles('inputs.txt') }}
+          restore-keys: inputs-${{ runner.os }}-
+
+      # kodecs-h264-reference binds OpenH264 and libavcodec, which the merge queue
+      # leaves out; this is where a harness change that breaks it shows up.
+      - name: Test
+        run: exec nix develop --command just reference
+
   bench:
     name: Rust benchmarks
     runs-on: ubuntu-latest
@@ -90,6 +119,14 @@ jobs:
         with:
           version: 1.31.0
           backend: local
+
+      # The conformance archives come from the ITU at under 1 MB/s a connection; restore
+      # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kodecs
+          key: inputs-${{ runner.os }}-${{ hashFiles('inputs.txt') }}
+          restore-keys: inputs-${{ runner.os }}-
 
       # Both checkouts use the same mbx objects; the scheduled run restores them
       # on the next hosted runner.
@@ -174,6 +211,14 @@ jobs:
           unzip -q quest.zip -d "$RUNNER_TEMP/quest"
           rm quest.zip
           echo "$RUNNER_TEMP/quest" >> "$GITHUB_PATH"
+
+      # The conformance archives come from the ITU at under 1 MB/s a connection; restore
+      # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kodecs
+          key: inputs-${{ runner.os }}-${{ hashFiles('inputs.txt') }}
+          restore-keys: inputs-${{ runner.os }}-
 
       # Installs rust-toolchain.toml's toolchain.
       - run: rustup toolchain install

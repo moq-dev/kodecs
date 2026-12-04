@@ -55,6 +55,31 @@
         rust-toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         quest-cli = quest.packages.${system}.default;
 
+        # OpenH264, which kodecs-h264-reference loads as a reference decoder, built so the bench
+        # holds kodecs-h264 to its SIMD kernels (NASM and AVX2 on x86, NEON on aarch64), at the
+        # release openh264-sys2 0.9.10 vendors and binds. nixpkgs-unstable has 2.6.0, which
+        # fails four more conformance streams (2.7.0 is in NixOS/nixpkgs#589315, in staging).
+        openh264 = pkgs.openh264.overrideAttrs {
+          version = "2.7.0";
+          src = pkgs.fetchFromGitHub {
+            owner = "cisco";
+            repo = "openh264";
+            tag = "v2.7.0";
+            hash = "sha256-Elcd//UfC928mFXBwYN3L/+XegZ5aXoa/he/2Qw7YaQ=";
+          };
+          # 2.7.0 includes the one patch nixpkgs carries for 2.6.0.
+          patches = [ ];
+          # Upstream's meson build defines X86_ASM for C alone, so its C++, the whole decoder,
+          # links the x86 kernels but never calls them (its Makefile defines it for both).
+          postPatch = ''
+            substituteInPlace meson.build \
+              --replace-fail "'-DX86_ASM', language: 'c')" "'-DX86_ASM', language: ['c', 'cpp'])" \
+              --replace-fail "'-DX86_32_ASM', language: 'c')" "'-DX86_32_ASM', language: ['c', 'cpp'])"
+          '';
+          # nixpkgs builds meson projects as `plain`, without upstream's optimization flags.
+          mesonBuildType = "release";
+        };
+
         dev-shell =
           extraPackages:
           pkgs.mkShell {
@@ -93,6 +118,27 @@
               export PATH="${quest-cli}/bin:$PATH"
             '';
           };
+
+        # kodecs-h264-reference's OpenH264 and FFmpeg, kept out of the default shell so only the
+        # jobs that decode with them build OpenH264, which no binary cache holds.
+        reference-shell =
+          extraPackages:
+          (dev-shell (
+            [
+              # libavcodec, bound with bindgen, which needs libclang.
+              pkgs.ffmpeg-headless
+              pkgs.pkg-config
+              pkgs.rustPlatform.bindgenHook
+            ]
+            ++ extraPackages
+          )).overrideAttrs
+            (old: {
+              env = old.env // {
+                # kodecs-h264-reference's tests, fuzz target, and benches load OpenH264 from here,
+                # and fail without it.
+                KODECS_OPENH264 = "${openh264}/lib/libopenh264${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+              };
+            });
       in
       {
         # The quest CLI alone, to validate the tree without the full shell.
@@ -156,7 +202,9 @@
             };
 
         devShells.default = dev-shell [ ];
-        devShells.bench = dev-shell [ swole.packages.${system}.default ];
+        devShells.reference = reference-shell [ ];
+        # The nightly benches every member, kodecs-h264-reference's OpenH264 and FFmpeg included.
+        devShells.bench = reference-shell [ swole.packages.${system}.default ];
       }
     );
 }

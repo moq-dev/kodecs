@@ -25,10 +25,10 @@ encodes anything, it proves itself by running x264 and OpenH264 through it.
   bitrate ladder. Report x264's sliced-threads mode separately, since it trades
   compression for latency.
 - VMAF through libvmaf (BSD-2-Clause-Patent) in process, like the decoders.
-- Use executed-instruction counts as the regression signal for speed, as the
-  decoder harness does; BD-rate is deterministic per build.
+- Use executed-instruction counts (swole's Valgrind counts) as the regression
+  signal for speed, and fail on regressions as the
+  [nightly benches](/quest/m1/bench-nightly.md) will; BD-rate is deterministic per build.
 
 ## Required
 
-- [Harness](/quest/m1/kodecs-h264/harness.md) - the benchmark plumbing this extends
 - [Clips](/quest/m1/kodecs-h264/clips.md) - the raw camera and screen captures this encodes

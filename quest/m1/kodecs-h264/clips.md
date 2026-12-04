@@ -35,7 +35,3 @@ Decided 2026-12-01 (maintainer, /quest-run): ✅ Backblaze B2 (rejected: GitHub 
   a second fetch path. Ship each in a format `just fetch` unpacks, or teach it bare files.
 - Keep the clips out of what `just ci` fetches, as the fuzz targets skip the conformance
   archives, so only the recipes that read them (`just bench`) download them.
-
-## Required
-
-- [Harness](/quest/m1/kodecs-h264/harness.md) - the decode bench, conformance archives, and fetching this extends
