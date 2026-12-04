@@ -616,7 +616,8 @@ impl Vui {
 			let max_bits_per_mb_denom = r.read_ue_max(16)? as u8;
 			let log2_max_mv_length_horizontal = r.read_ue_max(16)? as u8;
 			let log2_max_mv_length_vertical = r.read_ue_max(16)? as u8;
-			// Checked against the DPB size by the caller, which knows it.
+			// The caller checks it against max_num_ref_frames, and check_decoder_scope against
+			// the DPB.
 			let max_num_reorder_frames = r.read_ue_max(16)? as u8;
 			let max_dec_frame_buffering = r.read_ue_max(16)? as u8;
 			Some(Restriction {
@@ -752,7 +753,7 @@ pub struct Sps {
 	pub constraint_flags: u8,
 	/// `level_idc`.
 	pub level: Level,
-	/// The level's limits, or level 6.2's when Table A-1 has no such level.
+	/// The level's limits, or level 6.2's when Table A-1 has no such level for the profile.
 	pub limits: Limits,
 	/// `seq_parameter_set_id`, up to 31.
 	pub id: u8,
@@ -857,7 +858,7 @@ impl Sps {
 	}
 
 	/// Parses an SPS RBSP, refusing a frame larger than its level allows, or than level 6.2 allows
-	/// when Table A-1 has no such level.
+	/// when Table A-1 has no such level for the profile.
 	#[cfg_attr(verus_keep_ghost, verus_spec(res =>
 		ensures
 			res matches Ok(sps) ==> sps.wf(),
@@ -953,7 +954,8 @@ impl Sps {
 	/// Checks that kodecs-h264's decoder scope covers this sequence: progressive 8-bit 4:2:0
 	/// without transform bypass, within the limits of a level Table A-1 has. The parser takes
 	/// more, so a decoder calls this before decoding a sequence. Returns `Unsupported` outside
-	/// that scope, `Range` for a level Table A-1 lacks, and `Level` over the level's limits.
+	/// that scope, `Range` for a level Table A-1 lacks for the profile, such as `level_idc` 9
+	/// outside the High profiles, and `Level` over the level's limits.
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires self.wf(),))]
 	pub fn check_decoder_scope(&self) -> Result<(), Error> {
 		if !self.frame_mbs_only

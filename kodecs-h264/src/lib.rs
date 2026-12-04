@@ -5,8 +5,9 @@
 //!
 //! Section numbers refer to ITU-T H.264 (08/2024). The parsers take frames and fields (PAFF and
 //! MBAFF), 4:0:0 to 4:4:4, and bit depths up to 14, as timestamp derivation and remuxing need.
-//! They refuse malformed input, frames larger than their level allows, slice groups, and the SVC
-//! and MVC extensions with an [`Error`] instead of panicking, since a bitstream is untrusted.
+//! They refuse malformed input, frames larger than their level allows, slice groups, data
+//! partitions B and C, and the SVC and MVC extensions with an [`Error`] instead of panicking,
+//! since a bitstream is untrusted.
 //! [`Sps::check_decoder_scope`] tells a decoder whether a sequence is progressive 8-bit 4:2:0
 //! within its level. [`SpsMetadata`] reads catalog fields from any SPS, keeping them when its
 //! VUI is damaged.

@@ -19,8 +19,8 @@ is progressive 8-bit 4:2:0 within its level.
   and `unescape` add and remove emulation prevention.
 
 The parsers refuse malformed input, frames larger than their level allows, slice
-groups, and the SVC and MVC extensions with an `Error`. Verus proves they stay
-within the bounds the largest level sets. The
+groups, data partitions B and C, and the SVC and MVC extensions with an `Error`.
+Verus proves they stay within the bounds the largest level sets. The
 [fuzz target](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
 checks that every SPS, PPS, and slice header that parses writes back to the same
 values. [Migration notes](MIGRATE.md) cover each breaking release.

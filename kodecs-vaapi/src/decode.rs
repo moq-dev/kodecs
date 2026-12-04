@@ -263,6 +263,11 @@ enum Inner {
 /// The H.264 decoder.
 struct H264 {
 	parser: Parser,
+	/// The SPS ids whose last SPS fell outside the decoder's scope, one bit each. It never reaches
+	/// the parser, which would parse each PPS naming its id again and drop those that need the
+	/// previous sequence's syntax, leaving the stream nothing to resume on when it sends that
+	/// sequence again.
+	refused: u32,
 	dpb: Dpb<Handle>,
 	/// Cached variables from the previous reference picture.
 	prev_ref_pic_info: PrevReferencePicInfo,
@@ -433,6 +438,7 @@ impl H264 {
 			// bound what a level allows, which the parser caps it to once an SPS
 			// arrives.
 			parser: Parser::new(usize::MAX),
+			refused: 0,
 			dpb: Dpb::default(),
 			prev_ref_pic_info: PrevReferencePicInfo::default(),
 			prev_pic_info: PrevPicInfo::default(),
@@ -467,6 +473,21 @@ impl H264 {
 				}
 			}
 
+			// The NAL unit from its header byte, before the padding.
+			let start = nalu.payload.as_ptr() as usize - before.as_ptr() as usize - 1;
+			let bytes = &before[start..start + 1 + nalu.payload.len()];
+
+			// An SPS the parser can't read fails in the parser below, which evicts its id.
+			let parsed = (nal.type_ == NaluType::Sps).then(|| Sps::parse(bytes, self.parser.max_nal_bytes()));
+			if let Some(Ok(sps)) = parsed {
+				let bit = 1u32 << sps.id;
+				if let Err(err) = check_scope(&sps) {
+					self.refused |= bit;
+					return Err(err);
+				}
+				self.refused &= !bit;
+			}
+
 			// The parser frames the unit as sent again, charging its whole Annex B length,
 			// padding and leading zeros included, against the SPS it refers to. A refused SPS or
 			// PPS evicts the stored set of its id, so the slices meant for its replacement fail.
@@ -480,28 +501,26 @@ impl H264 {
 				})?
 				.expect("the unit framed above");
 			let header = match unit {
-				// The parser takes sequences the decoder doesn't, so the SPS fails here.
-				Unit::Sps(id) => {
-					check_scope(self.parser.sps(id).expect("the SPS just stored"))?;
-					continue;
-				}
 				Unit::Slice(header) => header,
 				_ => continue,
 			};
-			// A refused SPS stays stored under its id, so its slices fail here too.
-			let sps = self
+			// The parser still holds the sequence before a refused SPS, which isn't this slice's.
+			let sps_id = self
 				.parser
 				.pps(header.pps_id)
-				.and_then(|pps| self.parser.sps(pps.sps_id))
-				.expect("the parameter sets the slice parsed against");
-			check_scope(sps).with_context(|| format!("decode a {:?} NAL unit", nal.type_))?;
+				.expect("the PPS the slice parsed against")
+				.sps_id;
+			if self.refused & (1 << sps_id) != 0 {
+				bail!("H.264 {:?} NAL unit names refused SPS {sps_id}: {SCOPE}", nal.type_);
+			}
 			if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
 				bail!("H.264 {:?} slice: {SCOPE}", header.slice_type);
 			}
-			// The slice data handed to the driver starts at the NAL header and ends before the padding.
-			let start = nalu.payload.as_ptr() as usize - before.as_ptr() as usize - 1;
-			let data = before[start..start + 1 + nalu.payload.len()].to_vec();
-			let slice = Slice { header, nal, data };
+			let slice = Slice {
+				header,
+				nal,
+				data: bytes.to_vec(),
+			};
 
 			let mut picture = match current.take() {
 				// An access unit normally holds one picture, but nothing
@@ -2711,6 +2730,75 @@ mod tests {
 			let refused = decoder.decode(&stream, 0).expect_err("decoded out of scope");
 			assert!(format!("{refused:#}").contains("SPS 0: unsupported"), "{refused:#}");
 		}
+	}
+
+	/// A 4:4:4 SPS reads a PPS's scaling lists differently, so storing it would drop the PPS of
+	/// the sequence the stream comes back to without sending that PPS again.
+	#[test]
+	#[ignore = "requires a VA-API H.264 decoder, and ffmpeg with libx264"]
+	fn a_refused_sps_keeps_the_pps_naming_its_id() {
+		let annex_b = |nals: &[&[u8]]| {
+			nals.iter()
+				.flat_map(|nal| [&[0, 0, 0, 1][..], nal].concat())
+				.collect::<Vec<u8>>()
+		};
+		let nals = |stream: &[u8]| {
+			let mut rest = stream;
+			let mut nals = Vec::new();
+			while let Some(nal) = kodecs_h264::split_annex_b(&mut rest, usize::MAX).unwrap() {
+				nals.push((Nalu::new(nal, usize::MAX).unwrap().header.type_, nal.to_vec()));
+			}
+			nals
+		};
+		let of = |nals: &[(NaluType, Vec<u8>)], type_| -> Vec<Vec<u8>> {
+			nals.iter()
+				.filter(|(t, _)| *t == type_)
+				.map(|(_, nal)| nal.clone())
+				.collect()
+		};
+
+		// x264 codes 4:2:0 in High profile, with the 8x8 transform, and 4:4:4 in High 4:4:4.
+		let encode = |pix_fmt| {
+			let source = "testsrc2=size=320x240:rate=30";
+			#[rustfmt::skip]
+			let args = ["-f", "lavfi", "-i", source, "-frames:v", "1", "-c:v", "libx264", "-pix_fmt", pix_fmt, "-f", "h264", "-"];
+			nals(&ffmpeg(&args).expect("no ffmpeg that encodes H.264"))
+		};
+		let first = encode("yuv420p");
+		let (sps, pps, idr) = (
+			&of(&first, NaluType::Sps)[0],
+			&of(&first, NaluType::Pps)[0],
+			of(&first, NaluType::SliceIdr),
+		);
+		let idr: Vec<&[u8]> = idr.iter().map(Vec::as_slice).collect();
+
+		// The same PPS, carrying flat scaling lists, 8x8 ones included.
+		let mut parser = Parser::new(usize::MAX);
+		parser.parse(sps).unwrap();
+		parser.parse(pps).unwrap();
+		let mut scaled = parser.pps(0).unwrap().clone();
+		assert!(scaled.transform_8x8_mode);
+		scaled.scaling = Some(Matrix {
+			lists_4x4: vec![16; 96],
+			lists_8x8: vec![16; 128],
+		});
+		let mut scaled_pps = Vec::new();
+		scaled.write(3, &mut scaled_pps).unwrap();
+
+		let sps_444 = &of(&encode("yuv444p"), NaluType::Sps)[0];
+
+		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
+		let unit = [annex_b(&[sps]), scaled_pps, annex_b(&idr)].concat();
+		decoder.decode(&unit, 0).expect("decode the IDR");
+		let refused = decoder.decode(&annex_b(&[sps_444]), 1).expect_err("decoded 4:4:4");
+		assert!(format!("{refused:#}").contains("SPS 0: unsupported"), "{refused:#}");
+		let refused = decoder
+			.decode(&annex_b(&idr), 2)
+			.expect_err("decoded against the refused SPS");
+		assert!(format!("{refused:#}").contains("refused SPS 0"), "{refused:#}");
+		decoder
+			.decode(&[annex_b(&[sps]), annex_b(&idr)].concat(), 3)
+			.expect("decode the IDR once its sequence is back");
 	}
 
 	#[test]

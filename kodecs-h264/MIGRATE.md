@@ -6,8 +6,9 @@ The parsers take everything 0.1's parser did, so MPEG-TS import and other remuxe
 field-coded, high bit depth, 4:2:2, and 4:4:4 streams again. A decoder that took 0.2's
 refusals as its scope check now calls `Sps::check_decoder_scope()` on each sequence it
 decodes: it returns `Unsupported` unless the sequence is progressive 8-bit 4:2:0 without
-transform bypass, `Range` for a level Table A-1 lacks, and `Level` when the frame's sides,
-`max_num_ref_frames`, or the VUI's `max_dec_frame_buffering` exceed the level's limits. A
+transform bypass, `Range` for a level Table A-1 lacks for the profile, and `Level` when the
+frame's sides, `max_num_ref_frames`, or the VUI's `max_dec_frame_buffering` exceed the
+level's limits. A
 refused SPS is still stored, so check the SPS of each slice too, and refuse `SliceType::Sp`,
 `SliceType::Si`, and data partition A (`NaluType::SliceDpa`) slices if the decoder lacks
 them.
@@ -18,8 +19,8 @@ them.
   `chroma_format_idc` 0 to 3 with separate colour planes, bit depths 8 to 14, and
   `qpprime_y_zero_transform_bypass_flag`. They still refuse a frame larger than the level's
   `MaxFS`, and a slice over its level's NAL size.
-- A `level_idc` Table A-1 lacks is no longer `Range`: `Sps::limits` holds level 6.2's limits
-  for it.
+- A `level_idc` Table A-1 lacks for the profile is no longer `Range`: `Sps::limits` holds
+  level 6.2's limits for it.
 - `max_num_ref_frames` above `MaxDpbFrames`, sides past `Sqrt(8 * MaxFS)`, and a VUI
   `max_dec_frame_buffering` above `MaxDpbFrames` parse; `max_num_ref_frames` above 16 is still
   `Level`.

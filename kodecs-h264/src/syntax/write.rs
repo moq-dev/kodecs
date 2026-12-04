@@ -567,6 +567,7 @@ impl SliceHeader {
 	/// and returns the number of padding bits. Slice data starts at the first of those bits, or
 	/// at the next byte when there are none. A header ending in zero bytes gets no trailing
 	/// emulation prevention byte, since the slice data after it decides whether one is needed.
+	/// In data partition A, `slice_id` comes first, at that same point.
 	pub fn write(&self, nal: NaluHeader, sps: &Sps, pps: &Pps, out: &mut Vec<u8>) -> Result<u8, Error> {
 		let w = slice_bits(self, nal, sps, pps)?;
 		let padding = (8 - w.used) % 8;
@@ -745,7 +746,7 @@ impl<'a> PpsBuilder<'a> {
 		self
 	}
 
-	/// `pic_init_qp_minus26 + 26`, in 0..=51.
+	/// `pic_init_qp_minus26 + 26`, in `-QpBdOffsetY..=51`.
 	pub fn pic_init_qp(mut self, qp: i32) -> Self {
 		self.pps.pic_init_qp = qp;
 		self

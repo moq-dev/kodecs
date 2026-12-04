@@ -73,7 +73,8 @@ pub enum Marking {
 	Idr(bool, bool),
 	/// The sliding window.
 	Sliding,
-	/// Explicit operations, at most `2 * max_num_ref_frames + 3` of them.
+	/// Explicit operations, at most `2 * max_num_ref_frames + 3` of them in a frame and
+	/// `4 * max_num_ref_frames + 3` in a field.
 	Adaptive(Vec<Mmco>),
 }
 
