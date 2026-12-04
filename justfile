@@ -244,7 +244,9 @@ kani:
 	fi
 	# cargo-kani, not `cargo kani`: the .#kani shell has no Cargo of its own for a shim to find.
 	cd kodecs-h264
-	nix develop ..#kani --command cargo-kani --target-dir "${CARGO_TARGET_DIR:-../target}/kani"
+	# Over an hour of CPU in all, so the harnesses run in parallel, eight at once: each takes
+	# up to 1.5 GB, and more at once can exhaust a shared host's memory.
+	nix develop ..#kani --command cargo-kani --jobs 8 --output-format terse --target-dir "${CARGO_TARGET_DIR:-../target}/kani"
 
 # The gate the merge queue runs (queue-build.yml); run it before pushing.
 ci: check test verify kani
