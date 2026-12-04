@@ -658,7 +658,7 @@ fn add(plane: &mut Plane, x: usize, y: usize, d: &[i32; 16]) {
 
 /// 4:2:0 chroma sample interpolation (8.4.2.2.2): the `w` by `h` block at (`x`, `y`) of `dst`
 /// from `src`, displaced by the luma vector `mv`, in eighth chroma samples.
-fn chroma(dst: &mut Plane, src: &Plane, x: usize, y: usize, w: usize, h: usize, mv: [i32; 2]) {
+pub(super) fn chroma(dst: &mut Plane, src: &Plane, x: usize, y: usize, w: usize, h: usize, mv: [i32; 2]) {
 	let (fx, fy) = (mv[0] & 7, mv[1] & 7);
 	let (ix, iy) = (x as i32 + (mv[0] >> 3), y as i32 + (mv[1] >> 3));
 	let (maxx, maxy) = (src.width as i32 - 1, src.height as i32 - 1);

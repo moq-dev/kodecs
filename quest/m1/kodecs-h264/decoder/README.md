@@ -24,9 +24,10 @@ motion compensation call site with Verus:
   nonlinear arithmetic, which needs explicit hints, tuples in derived `Clone`,
   and one large function that hit its resource limit until split. Prove each
   call site in small functions from the start.
-- Kani wasn't needed: Verus proved the Exp-Golomb reader without trouble. Its
-  remaining use is [kernels](/quest/m1/kodecs-h264/decoder/kernels.md)'
-  bounded equivalence proofs.
+- Kani wasn't needed for the parsers: Verus proved the Exp-Golomb reader
+  without trouble. Kani proves the scalar kernels equal the spec's equations
+  (`decode/proofs.rs`), and the `kernels` fuzz target checks each SIMD and
+  assembly kernel against its scalar twin under AddressSanitizer.
 - `global_asm!` beat AVX2 intrinsics by 6 to 16% per kernel over two
   measurements (14 to 16% on the two-pass HV filter, where LLVM added
   redundant clamps and constant reloads) and 7 to 8% across a whole
