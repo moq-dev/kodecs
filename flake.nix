@@ -119,14 +119,16 @@
             '';
           };
 
-        # kodecs-h264-reference's OpenH264 and FFmpeg, kept out of the default shell so only the
-        # jobs that decode with them build OpenH264, which no binary cache holds.
+        # kodecs-h264-reference's OpenH264, FFmpeg, x264, and libvmaf, kept out of the default shell
+        # so only the jobs that run them build OpenH264, which no binary cache holds.
         reference-shell =
           extraPackages:
           (dev-shell (
             [
-              # libavcodec, bound with bindgen, which needs libclang.
+              # libavcodec, x264, and libvmaf, bound with bindgen, which needs libclang.
               pkgs.ffmpeg-headless
+              pkgs.x264
+              pkgs.libvmaf
               pkgs.pkg-config
               pkgs.rustPlatform.bindgenHook
             ]
@@ -202,7 +204,7 @@
             };
 
         # kodecs-h264-harness/clips/'s x264, FFmpeg with every hardware encoder its platform has,
-        # and on Linux the virtual display the screen capture is recorded on. Pinned, so the x264
+        # and on Linux the virtual display the screen captures are recorded on. Pinned, so the x264
         # clips re-encode byte for byte.
         devShells.clips = pkgs.mkShell {
           packages = [
@@ -213,6 +215,7 @@
             pkgs.xorg-server
             pkgs.xterm
             pkgs.xdotool
+            pkgs.feh
             pkgs.vim
           ];
           env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

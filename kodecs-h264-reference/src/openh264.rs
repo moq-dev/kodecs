@@ -1,4 +1,5 @@
-//! OpenH264's decoder, loaded at runtime from the library the `.#reference` Nix shell builds.
+//! OpenH264's decoder, and its [`Encoder`], loaded at runtime from the library the `.#reference`
+//! Nix shell builds.
 //!
 //! The `.#reference` shell exports the path of upstream's own OpenH264 build in
 //! `KODECS_OPENH264`, with its SIMD kernels assembled. `openh264-sys2`'s source build only manages that when NASM happens to
@@ -19,6 +20,10 @@ use openh264_sys2::{
 
 use kodecs_h264::{NaluType, Sps, split_annex_b};
 use kodecs_h264_harness::{Decoder, Error, Picture, Plane, Result};
+
+mod encoder;
+
+pub use encoder::{Encoder, MAX_THREADS};
 
 /// An OpenH264 decoder on one thread, with error concealment off.
 pub struct OpenH264 {

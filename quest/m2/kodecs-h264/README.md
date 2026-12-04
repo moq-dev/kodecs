@@ -10,7 +10,7 @@ every child lands: settle the public API, an `Encoder` that takes NV12 or I420
 frames and hands out encoded bytes as they become final, with bitrate and
 keyframe requests applied at the next frame. Then present the maintainer with
 whether moq-video should replace OpenH264's encoder with it, with the
-[harness's](/quest/m2/kodecs-h264/harness.md) numbers.
+[harness's](/kodecs-h264-reference/README.md) numbers.
 
 ## Plan
 

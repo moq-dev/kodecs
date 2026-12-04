@@ -191,7 +191,8 @@ jobs:
           if [[ -n $BENCH_BASE ]]; then
             base+=("$BENCH_BASE")
           fi
-          # Default features keep Opus entropy tracing out of the timed encodes.
+          # Default features keep Opus entropy tracing out of the timed encodes, and
+          # kodecs-h264-reference's encode bench, behind encode-bench, out of the run.
           exec nix develop --command just bench "${base[@]}" --report "$RUNNER_TEMP/bench.json" \
             -- --workspace --benches --locked
 
