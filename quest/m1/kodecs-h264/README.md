@@ -84,6 +84,17 @@ without a PES PTS; keeping a slice-header parser in moq-mux). This supersedes
 the scope line of the 2026-12-01 rewrite, which held the parser to the
 decoder's scope.
 
+Decided 2026-12-04 (maintainer, /quest-run,
+https://github.com/moq-dev/kodecs/pull/118#issuecomment-7397743919): ✅ one
+full-syntax `Parser` with no scope mode, which stores every parameter set it
+parses so its NAL budget follows the stream; `Unit::Slice` carries the
+`Arc<Sps>` and `Arc<Pps>` it parsed against, and `Unit::Sps`/`Unit::Pps`
+their `Arc`s, with read-only `sps(id)`/`pps(id)` for inspection; a decoder
+checks `Sps::check_decoder_scope` on each slice's SPS, cached by `Arc` pointer
+(rejected: `Parser::forget_sps(id)`; a `Scope` enum or check function in
+`Parser::new`; two parser types; a decoder keeping refused SPSs out of the
+parser, which left a stale budget).
+
 Rules for the crate's new code, carried from #2's agent instructions:
 
 - Clean room: work from the ITU-T H.264 spec, papers, and permissively

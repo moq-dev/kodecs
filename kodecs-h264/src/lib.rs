@@ -65,7 +65,7 @@ mod tests {
 			let mut stream = &data[..];
 			let mut slices = 0;
 			while let Some(unit) = parser.next(&mut stream).unwrap() {
-				slices += usize::from(matches!(unit, Unit::Slice(_)));
+				slices += usize::from(matches!(unit, Unit::Slice { .. }));
 			}
 			assert!(slices > 0, "{name} holds slices");
 		}

@@ -8,7 +8,7 @@ is progressive 8-bit 4:2:0 within its level.
 
 - `Parser::new(max_bytes)` frames an Annex B stream (`next`) or takes one NAL
   unit (`parse`), keeps the stream's parameter sets, and parses slice headers
-  against them. `Sps::parse` takes one SPS NAL unit, and `SpsMetadata::parse`
+  against them, handing each slice the `Arc<Sps>` and `Arc<Pps>` it used. `Sps::parse` takes one SPS NAL unit, and `SpsMetadata::parse`
   reads the catalog fields of any SPS, keeping them when its VUI is damaged.
 - `SpsBuilder`, `PpsBuilder`, and `SliceHeaderBuilder` build what the parser
   reads back. `Sps::write` and `Pps::write` append Annex B NAL units.

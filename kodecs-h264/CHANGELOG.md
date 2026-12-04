@@ -13,11 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 14, transform bypass, SP and SI slices, data partition A, levels Table A-1 lacks, and
   streams over their level's DPB and side limits. `Sps` and `SliceHeader` carry the new fields,
   and `SliceType` adds `Sp` and `Si`. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** `Unit::Sps` and `Unit::Pps` carry the stored `Arc<Sps>` and `Arc<Pps>`, and
+  `Unit::Slice { header, sps, pps }` the ones its header parsed against. `Parser::sps` and
+  `Parser::pps` return `&Arc`s.
+- An SPS that can't read a stored PPS naming its id keeps the PPS for the next SPS that can,
+  rather than dropping it.
 
 ### Added
 
 - `Sps::check_decoder_scope` refuses what a progressive 8-bit 4:2:0 decoder can't decode, which
-  the parsers no longer refuse for it.
+  the parsers no longer refuse for it. A decoder checks it on each slice's `Arc<Sps>`.
 
 ## [0.2.2]
 

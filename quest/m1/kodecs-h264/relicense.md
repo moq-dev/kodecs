@@ -20,7 +20,11 @@ for field-coded and MBAFF streams, as it did on 0.1.
   that release: restore the field branches from `SliceHeader::field_pic` and
   `bottom_field`, make its interlaced test expect a derived timestamp, drop the
   `doc/bin/ts.md` and changelog lines that say interlaced needs a PES PTS, and
-  bump kodecs-vaapi to the release built on it. Delete this quest once it merges.
+  bump kodecs-vaapi to the release built on it. moq-mux's MPEG-TS clock takes
+  the SPS from `Unit::Slice { header, sps, .. }` rather than looking it up by
+  id, and moq-video's VA-API encoder builds `encode::Config` with
+  `Config::new`, now that it is `#[non_exhaustive]`. Delete this quest once it
+  merges.
 - Decided (maintainer, https://github.com/moq-dev/kodecs/pull/118#issuecomment-7395906375):
   kodecs-h264's parser regains 0.1's scope rather than moq-mux narrowing MPEG-TS
   import or keeping its own slice-header parser. kodecs-vaapi's H.264 decode

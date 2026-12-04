@@ -14,11 +14,8 @@ fn slices(name: &str) -> Vec<(SliceHeader, Sps, i32)> {
 	let mut stream = &data[..];
 	let mut out = Vec::new();
 	while let Some(unit) = parser.next(&mut stream).unwrap_or_else(|err| panic!("{name}: {err}")) {
-		if let Unit::Slice(header) = unit {
-			let pps = parser.pps(header.pps_id).unwrap();
-			let sps = parser.sps(pps.sps_id).unwrap().clone();
-			let qp = pps.pic_init_qp;
-			out.push((header, sps, qp));
+		if let Unit::Slice { header, sps, pps } = unit {
+			out.push((header, Sps::clone(&sps), pps.pic_init_qp));
 		}
 	}
 	out
@@ -211,8 +208,8 @@ fn chroma_444_scaling_lists() {
 	let mut parser = Parser::new(1 << 20);
 	let mut stream = &data[..];
 	while let Some(unit) = parser.next(&mut stream).unwrap() {
-		if let Unit::Pps(id) = unit {
-			let scaling = parser.pps(id).unwrap().scaling.as_ref().unwrap();
+		if let Unit::Pps(pps) = unit {
+			let scaling = pps.scaling.as_ref().unwrap();
 			let lists: Vec<&[u8]> = scaling.lists_8x8.chunks(64).collect();
 			assert_eq!(lists.len(), 6);
 			// x264 was given intra lists of 6 to 69 and inter lists of 70 down to 7, in raster order.

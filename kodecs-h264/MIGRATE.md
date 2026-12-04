@@ -4,16 +4,31 @@
 
 The parsers take everything 0.1's parser did, so MPEG-TS import and other remuxers can read
 field-coded, high bit depth, 4:2:2, and 4:4:4 streams again. A decoder that took 0.2's
-refusals as its scope check now calls `Sps::check_decoder_scope()` on each sequence it
-decodes: it returns `Unsupported` unless the sequence is progressive 8-bit 4:2:0 without
+refusals as its scope check now calls `Sps::check_decoder_scope()` on the SPS of each slice
+it decodes: it returns `Unsupported` unless the sequence is progressive 8-bit 4:2:0 without
 transform bypass, `Range` for a level Table A-1 lacks for the profile, and `Level` when the
 frame's sides, `max_num_ref_frames`, or the VUI's `max_dec_frame_buffering` exceed the
-level's limits. The `Parser` stores any SPS it reads, and parses each PPS naming its id
-again against it, dropping those the new sequence can't read. So check an SPS with
-`Sps::parse` before handing it to the `Parser`, keep a refused one out, and refuse the
-slices whose PPS names its id until an SPS of that id passes. A stream returning to its
-earlier sequence then needn't resend the PPS. Also refuse `SliceType::Sp`, `SliceType::Si`,
-and data partition A (`NaluType::SliceDpa`) slices if the decoder lacks them.
+level's limits. Hand the `Parser` every unit, refused sequences included, so its NAL budget
+follows the sequence the stream sent. Cache the result by the slice's `Arc<Sps>` pointer
+(`Arc::ptr_eq`), since the parser hands out a new `Arc` only when an SPS arrives, and refuse
+the slice when it fails; decoding resumes once the stream sends an SPS inside the scope.
+Also refuse `SliceType::Sp`, `SliceType::Si`, and data partition A (`NaluType::SliceDpa`)
+slices if the decoder lacks them.
+
+### Units carry their parameter sets
+
+- `Unit::Sps` and `Unit::Pps` carry the `Arc<Sps>` and `Arc<Pps>` the parser stored, not
+  their ids. Read the id from the set (`sps.id`, `pps.id`).
+- `Unit::Slice` is a struct variant, `Unit::Slice { header, sps, pps }`, carrying the
+  `Arc<Sps>` and `Arc<Pps>` its header parsed against. Use those instead of looking the sets
+  up with `Parser::pps(header.pps_id)` and `Parser::sps(pps.sps_id)`, which a later unit may
+  have replaced; holding the `Arc`s also saves deep clones of the sets.
+- `Parser::sps(id)` and `Parser::pps(id)` return `Option<&Arc<Sps>>` and
+  `Option<&Arc<Pps>>`, for inspection.
+- An SPS that can't read a stored PPS naming its id, such as a 4:4:4 SPS and a PPS with
+  4:2:0 scaling lists, no longer drops it: `Parser::pps(id)` returns `None` and its slices
+  fail with `Missing` until an SPS that reads it arrives, so a stream returning to its
+  earlier sequence needn't resend the PPS.
 
 ### What the parsers take
 
