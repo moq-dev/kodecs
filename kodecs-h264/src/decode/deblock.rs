@@ -137,8 +137,8 @@ fn filter_edge(
 	let (across, along) = if horizontal { (stride, 1) } else { (1, stride) };
 	let origin = (y + PAD) * stride + x + PAD;
 	let per = len / 4;
-	// p3 to q3 for luma, and p1 to q1 for chroma, whose filter reads and writes no others.
-	let reach = if chroma { 2 } else { 4 };
+	// Luma reads p3 to q3 and writes p2 to q2; chroma reads p1 to q1 and writes p0 and q0.
+	let (reads, writes) = if chroma { (2..6, 3..5) } else { (0..8, 1..7) };
 	let data = &mut plane.data;
 	for k in 0..len {
 		let strength = bs[k / per];
@@ -148,26 +148,27 @@ fn filter_edge(
 		let q0i = origin + k * along;
 		let at = |i: usize| q0i + i * across - 4 * across;
 		let mut line = [0u8; 8];
-		for i in 4 - reach..4 + reach {
+		for i in reads.clone() {
 			line[i] = data[at(i)];
 		}
-		let out = filter_line(line, strength, index_a, index_b, chroma);
-		for i in 4 - reach..4 + reach {
-			data[at(i)] = out[i];
+		if let Some(out) = filter_line(line, strength, index_a, index_b, chroma) {
+			for i in writes.clone() {
+				data[at(i)] = out[i];
+			}
 		}
 	}
 }
 
 /// Filters one line of samples across an edge, p3 to p0 then q0 to q3 (8.7.2), with
-/// `index_a` and `index_b` already clipped to 0..=51. A chroma line reads and writes only p1
-/// to q1.
-pub fn filter_line(line: [u8; 8], bs: u8, index_a: usize, index_b: usize, chroma: bool) -> [u8; 8] {
+/// `index_a` and `index_b` already clipped to 0..=51, or `None` when filterSamplesFlag leaves
+/// it as it is. A chroma line reads only p1 to q1.
+pub fn filter_line(line: [u8; 8], bs: u8, index_a: usize, index_b: usize, chroma: bool) -> Option<[u8; 8]> {
 	let s = line.map(i32::from);
 	let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
 	let alpha = i32::from(ALPHA[index_a]);
 	let beta = i32::from(BETA[index_b]);
 	if bs == 0 || (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
-		return line;
+		return None;
 	}
 	let ap = (p2 - p0).abs();
 	let aq = (q2 - q0).abs();
@@ -205,5 +206,5 @@ pub fn filter_line(line: [u8; 8], bs: u8, index_a: usize, index_b: usize, chroma
 			out[4] = (2 * q1 + q0 + p1 + 2) >> 2;
 		}
 	}
-	out.map(|v| v as u8)
+	Some(out.map(|v| v as u8))
 }

@@ -27,7 +27,8 @@ motion compensation call site with Verus:
 - Kani wasn't needed for the parsers: Verus proved the Exp-Golomb reader
   without trouble. Kani proves the scalar kernels equal the spec's equations
   (`decode/proofs.rs`), and the `kernels` fuzz target checks each SIMD and
-  assembly kernel against its scalar twin under AddressSanitizer.
+  assembly kernel against its scalar twin on buffers between guard pages,
+  which catch the assembly's stray accesses where AddressSanitizer cannot.
 - `global_asm!` beat AVX2 intrinsics by 6 to 16% per kernel over two
   measurements (14 to 16% on the two-pass HV filter, where LLVM added
   redundant clamps and constant reloads) and 7 to 8% across a whole

@@ -315,7 +315,7 @@ fn deblock_line() {
 	let index_a: usize = kani::any_where(|i| *i <= 51);
 	let index_b: usize = kani::any_where(|i| *i <= 51);
 	let chroma: bool = kani::any();
-	let got = deblock::filter_line(line, bs, index_a, index_b, chroma);
+	let got = deblock::filter_line(line, bs, index_a, index_b, chroma).unwrap_or(line);
 
 	let [p3, p2, p1, p0, q0, q1, q2, q3] = line.map(i32::from);
 	let (alpha, beta) = (ALPHA[index_a], BETA[index_b]);

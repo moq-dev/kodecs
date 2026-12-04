@@ -23,6 +23,7 @@ Run inside the Nix dev shell so local tooling matches the merge queue:
 nix develop --command just check  # lint, format, and compile checks
 nix develop --command just test   # tests
 nix develop --command just verify # Verus proofs, Linux only
+nix develop --command just kani   # Kani proofs of kodecs-h264's scalar kernels, x86_64 Linux only
 nix develop --command just ci     # all of the above: what the merge queue runs
 nix develop --command just fix    # fix what the checks can
 nix develop --command just reference  # OpenH264 and FFmpeg (kodecs-h264-reference), which just ci leaves out

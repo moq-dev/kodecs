@@ -37,11 +37,11 @@ fn sets() -> Vec<Kernels> {
 	sets
 }
 
-/// Runs one 16-wide kernel, or the average, on fuzzed samples, geometry, and strides, and
+/// Runs one 16-wide filter, or the average, on fuzzed samples, geometry, and strides, and
 /// checks that each SIMD set writes exactly what the scalar twin does, leaving the bytes between
 /// rows alone, with every buffer flush against faulting memory at its start and then its end.
 ///
-/// The first byte picks the kernel, the second the height, the next two pad each stride past
+/// The first byte picks the filter or the average, the second the height, the next two pad each stride past
 /// its minimum, the fifth fills `dst` beforehand, and the rest are the samples, repeated.
 pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 3]) {
 	let sets = sets();
@@ -50,18 +50,19 @@ pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 3]) {
 	};
 	let h = usize::from(h % 16) + 1;
 	let dst_stride = 16 + usize::from(dst_pad % 32);
-	let mut samples = samples.iter().copied().chain(core::iter::repeat(0)).cycle();
+	// Zeros only when there are no samples to repeat.
+	let mut samples = samples.iter().copied().cycle().chain(core::iter::repeat(0));
 	let mut take = |len: usize| -> Vec<u8> { samples.by_ref().take(len).collect() };
 	// The last row needs only its 16 bytes.
 	let blank = vec![*fill; (h - 1) * dst_stride + 16];
 	let scalar = Kernels::new(Set::Scalar).expect("the scalar kernels run everywhere");
 	let [dst_memory, a_memory, b_memory] = memory;
 
-	let kind = match op % 5 {
-		0 => Filter::Copy,
-		1 => Filter::H,
-		2 => Filter::V,
-		3 => Filter::Hv,
+	// Copying has no SIMD kernel. The assembly set's average is the intrinsic one.
+	let kind = match op % 4 {
+		0 => Filter::H,
+		1 => Filter::V,
+		2 => Filter::Hv,
 		_ => {
 			// `h` rows of 16, packed: the average's whole contract.
 			let (a, b) = (take(16 * h), take(16 * h));
@@ -97,6 +98,7 @@ pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 3]) {
 // The SIMD kernels are x86_64's alone; elsewhere the target has nothing to compare.
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
+	use super::super::{Kernels, Set};
 	use super::Exact;
 
 	fn run(data: &[u8]) {
@@ -107,7 +109,14 @@ mod tests {
 	/// height with the tightest strides.
 	#[test]
 	fn regressions() {
-		for op in 0..5 {
+		// Like `mc::tests`, skip a CPU without AVX2; the fuzz target fails on one instead.
+		if [Set::Intrinsics, Set::Asm]
+			.into_iter()
+			.all(|set| Kernels::new(set).is_none())
+		{
+			return;
+		}
+		for op in 0..4 {
 			for h in 0..16 {
 				run(&[op, h, 0, 0, 0x5a, 1, 200, 3, 255, 0, 77, 128]);
 			}
