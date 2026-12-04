@@ -443,9 +443,10 @@ impl Encoder {
 	///
 	/// Fails when `nv12` is shorter than a frame at the encoder's size, when the
 	/// driver has no NV12 image format, and when the upload or the encode fails.
-	/// A picture that overflows the coded buffer fails too, rather than return
-	/// a truncated one; the frame is dropped and the next call predicts from
-	/// the picture before it.
+	/// A picture the driver reports overflowing the coded buffer fails too,
+	/// rather than return a truncated one. The frame is dropped: after a
+	/// dropped P picture the next call predicts from the picture before it, and
+	/// after a dropped IDR the next call is an IDR.
 	pub fn encode_nv12(&mut self, nv12: &[u8], keyframe: bool) -> anyhow::Result<Vec<u8>> {
 		let format = self
 			.nv12
