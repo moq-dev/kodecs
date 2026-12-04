@@ -21,9 +21,10 @@ is progressive 8-bit 4:2:0 within its level.
 - `Decoder` decodes progressive 8-bit 4:2:0 Constrained Baseline: CAVLC, I and P
   slices, and slices in order. Feed it NAL units with `decode` and take each
   `Picture` ready for output with `next_picture`; `flush` releases the rest. It
-  matches every Constrained Baseline conformance stream bit for bit, and returns
-  `Error::Unsupported` for anything else, such as CABAC or B slices. A damaged
-  stream fails with another `Error`, never concealed.
+  matches every Constrained Baseline conformance stream bit for bit, decodes the
+  base layer of an SVC or MVC stream by skipping the extensions' NAL units, and
+  returns `Error::Unsupported` for anything else, such as CABAC or B slices. A
+  damaged stream fails with another `Error`, never concealed.
 
 The parsers refuse malformed input, frames larger than their level allows, slice
 groups, data partitions B and C, and the SVC and MVC extensions with an `Error`.

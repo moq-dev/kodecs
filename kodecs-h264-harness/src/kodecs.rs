@@ -62,3 +62,111 @@ impl Decoder for Kodecs {
 		}))
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use kodecs_h264::NaluType;
+
+	use super::*;
+	use crate::access_units;
+	use crate::split::nal_units;
+
+	fn fixture(name: &str) -> Vec<u8> {
+		std::fs::read(format!(
+			"{}/../kodecs-h264/tests/data/{name}",
+			env!("CARGO_MANIFEST_DIR")
+		))
+		.unwrap()
+	}
+
+	/// Every picture's I420 samples, in output order.
+	fn decode(stream: &[u8]) -> Result<Vec<Vec<u8>>> {
+		let mut decoder = Kodecs::new();
+		let mut pictures = Vec::new();
+		let mut drain = |decoder: &mut Kodecs| -> Result<()> {
+			while let Some(picture) = decoder.receive()? {
+				let mut i420 = Vec::new();
+				picture.write_i420(&mut i420);
+				pictures.push(i420);
+			}
+			Ok(())
+		};
+		// Not strict: the parser refuses the extension slices the decoder skips.
+		let units = access_units(stream, false)?;
+		for (id, au) in units.iter(stream).enumerate() {
+			decoder.send(au, id as u64)?;
+			drain(&mut decoder)?;
+		}
+		decoder.flush()?;
+		drain(&mut decoder)?;
+		Ok(pictures)
+	}
+
+	/// The stream's NAL units, each passed to `edit` with its type, rejoined with start codes.
+	fn rewrite(stream: &[u8], mut edit: impl FnMut(NaluType, &[u8], &mut Vec<u8>)) -> Vec<u8> {
+		let mut out = Vec::new();
+		for (_, nal) in nal_units(stream) {
+			edit(NaluType::new(nal[0] & 0x1f), nal, &mut out);
+		}
+		out
+	}
+
+	/// The base layer of an SVC or MVC stream decodes as the AVC stream alone: the decoder skips
+	/// prefix units, subset SPSes, and extension slices (7.4.1.2.2).
+	#[test]
+	fn skips_extension_units() {
+		let stream = fixture("seq_64x64_pattern_5f.h264");
+		let want = decode(&stream).unwrap();
+		assert!(!want.is_empty());
+		let layered = rewrite(&stream, |kind, nal, out| {
+			let slice = matches!(kind, NaluType::Slice | NaluType::SliceIdr);
+			if slice {
+				// A prefix unit: its header, the SVC extension, and a stop bit.
+				out.extend_from_slice(&[0, 0, 0, 1, 0x6e, 0xc0, 0x80, 0x07, 0x80]);
+			}
+			out.extend_from_slice(&[0, 0, 0, 1]);
+			out.extend_from_slice(nal);
+			match kind {
+				// A subset SPS's header and a byte.
+				NaluType::Sps => out.extend_from_slice(&[0, 0, 0, 1, 0x6f, 0x80]),
+				// An MVC extension slice's header, its extension, and a byte.
+				_ if slice => out.extend_from_slice(&[0, 0, 0, 1, 0x74, 0xc0, 0x80, 0x07, 0x80]),
+				_ => {}
+			}
+		});
+		assert_eq!(decode(&layered).unwrap(), want);
+	}
+
+	/// An Extended profile SPS whose constraint flags keep it to Constrained Baseline decodes,
+	/// and one without them is refused.
+	#[test]
+	fn extended_profile() {
+		let stream = fixture("seq_64x64_pattern_5f.h264");
+		let want = decode(&stream).unwrap();
+		let extended = |flags: u8| {
+			rewrite(&stream, |kind, nal, out| {
+				out.extend_from_slice(&[0, 0, 0, 1]);
+				out.extend_from_slice(nal);
+				if kind == NaluType::Sps {
+					let at = out.len() - nal.len();
+					assert_eq!(out[at + 2] & 0xc0, 0xc0, "the fixture is Constrained Baseline");
+					out[at + 1] = 88;
+					out[at + 2] = out[at + 2] & !0xc0 | flags;
+				}
+			})
+		};
+		assert_eq!(decode(&extended(0xc0)).unwrap(), want);
+		for flags in [0x00, 0x80, 0x40] {
+			match decode(&extended(flags)) {
+				Err(Error::Decoder(err)) => {
+					assert_eq!(
+						err.downcast_ref::<kodecs_h264::Error>(),
+						Some(&kodecs_h264::Error::Unsupported),
+						"{flags:#x}"
+					);
+				}
+				other => panic!("{flags:#x}: {other:?}"),
+			}
+		}
+	}
+}

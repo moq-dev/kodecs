@@ -570,9 +570,9 @@ impl Dpb {
 			)?;
 			num = if num + 1 == max { 0 } else { num + 1 };
 			k += 1;
-			// Once every short-term reference is inferred and nothing waits for output, each step
-			// only swaps the oldest inferred frame for a new one, so only the last `max_refs`
-			// steps leave a trace.
+			// Once every short-term reference is inferred, each step only swaps the oldest
+			// inferred frame for a new one, freeing the slot the new one takes, so pictures
+			// waiting for output stay put and only the last `max_refs` steps leave a trace.
 			let left = steps - k;
 			if left as usize > cur.max_refs && self.settled(cur) {
 				let skip = left - cur.max_refs as u32;
@@ -583,8 +583,7 @@ impl Dpb {
 		Ok(())
 	}
 
-	/// Whether the references fill the window, every short-term one inferred, with nothing
-	/// waiting for output.
+	/// Whether the references fill the window, every short-term one inferred.
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires self.wf(), cur.wf(),))]
 	fn settled(&self, cur: &Current) -> bool {
 		if self.references() < cur.max_refs {
@@ -598,7 +597,7 @@ impl Dpb {
 		))]
 		while i < self.frames.len() {
 			let f = &self.frames[i];
-			if f.output || (short(f) && f.pic.is_some()) {
+			if short(f) && f.pic.is_some() {
 				return false;
 			}
 			i += 1;
@@ -1122,6 +1121,27 @@ mod tests {
 		assert_eq!(refs, [59997, 59998, 59999]);
 		// Three steps displace the real reference, then the last three refill the window.
 		assert_eq!(id, 6);
+	}
+
+	/// A picture waiting for output doesn't stop a long gap from skipping, and stays waiting
+	/// when the buffer has room beside the window.
+	#[test]
+	fn long_gap_skips_past_waiting_picture() {
+		let mut held = dpb(&[0]);
+		held.frames[0].output = true;
+		let mut id = 0;
+		let mut out = Vec::new();
+		held.fill_gap(0, &current(60000, 65536, 1), 2, &mut id, &mut out)
+			.unwrap();
+		assert!(out.is_empty());
+		let frames: Vec<(u32, bool, bool)> = held
+			.frames
+			.iter()
+			.map(|f| (f.frame_num, f.reference, f.output))
+			.collect();
+		assert_eq!(frames, [(0, false, true), (59999, true, false)]);
+		// The first step displaces the real reference, then only the last refills the window.
+		assert_eq!(id, 2);
 	}
 
 	/// In a one-frame buffer, a non-reference picture after a waiting reference goes out

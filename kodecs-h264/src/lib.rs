@@ -14,7 +14,9 @@
 //! VUI is damaged.
 //!
 //! The [`Decoder`] takes progressive 8-bit 4:2:0 CAVLC streams with I and P slices, returning
-//! [`Picture`]s in output order, and refuses others with [`Error::Unsupported`].
+//! [`Picture`]s in output order, and refuses others with [`Error::Unsupported`]. It decodes the
+//! base layer of an SVC or MVC stream, skipping the extensions' NAL units as the spec has a
+//! decoder without them do.
 //!
 //! ```
 //! // libx264's Constrained Baseline SPS for 64x64 pictures at 30 fps.

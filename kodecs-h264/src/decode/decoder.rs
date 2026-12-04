@@ -107,9 +107,8 @@ impl Decoder {
 	/// Decodes one NAL unit, without its start code. The picture its slices belong to carries
 	/// the `tag` of its first slice out through [`Picture::tag`].
 	pub fn decode(&mut self, nal: &[u8], tag: u64) -> Result<(), Error> {
-		let unit = self.parser.parse(nal)?;
-		// The SVC and MVC extensions, which the crate refuses rather than decode their base
-		// layer alone.
+		// The SVC, MVC, and 3D-AVC extensions' units, which an Annex A decoder ignores to decode
+		// the base layer (7.4.1.2.2).
 		if let Some(&first) = nal.first()
 			&& matches!(
 				NaluType::new(first & 0x1f),
@@ -119,8 +118,9 @@ impl Decoder {
 					| NaluType::SliceExt
 					| NaluType::SliceDepth
 			) {
-			return Err(Error::Unsupported);
+			return Ok(());
 		}
+		let unit = self.parser.parse(nal)?;
 		let Unit::Slice {
 			nal: header_nal,
 			header,
@@ -519,10 +519,19 @@ fn same_picture(b: &Building, nal: NaluHeader, header: &SliceHeader, sps: &Arc<S
 }
 
 /// Fails a slice outside the decoder's scope: anything but progressive 8-bit 4:2:0 CAVLC with
-/// I and P slices, flat scaling, and no weighted prediction.
+/// I and P slices, flat scaling, and no weighted prediction, in a Baseline, Main, or High
+/// profile sequence or an Extended one that keeps to Constrained Baseline.
 fn check_scope(sps: &Sps, pps: &Pps, header: &SliceHeader) -> Result<(), Error> {
 	sps.check_decoder_scope()?;
-	if !matches!(sps.profile, Profile::Baseline | Profile::Main | Profile::High)
+	// constraint_set0_flag and constraint_set1_flag: the stream obeys both Baseline and Main
+	// (7.4.2.1.1), which is Constrained Baseline (RFC 6184, Table 5).
+	let constrained_baseline = sps.constraint_flags & 0xc0 == 0xc0;
+	let profile = match sps.profile {
+		Profile::Baseline | Profile::Main | Profile::High => true,
+		Profile::Extended => constrained_baseline,
+		_ => false,
+	};
+	if !profile
 		|| pps.entropy_coding_mode
 		|| pps.transform_8x8_mode
 		|| pps.scaling.is_some()
