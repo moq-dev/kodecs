@@ -12,8 +12,8 @@ checks against scalar C libopus 1.6.1 stay green on every CPU.
 
 ## Plan
 
-- Per the 2026-12-01 [opus-safe decision](/quest/m1/opus-safe/README.md),
-  measure first before adding any `unsafe` code: compare the finished safe
+- Per the 2026-12-01 opus-safe decision (maintainer, /quest-plan; the
+  finished `quest/m1/opus-safe/README.md` in git history), measure first before adding any `unsafe` code: compare the finished safe
   scalar 1.6.1 port against a SIMD-enabled C libopus 1.6.1 build on decode
   (SILK, hybrid, CELT, 5.1 surround) and encode (SILK, hybrid, CELT).
 - If scalar safe Rust is already fast enough (or auto-vectorizes cleanly with
@@ -41,7 +41,3 @@ checks against scalar C libopus 1.6.1 stay green on every CPU.
   every stream in the PR body.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Opus without unsafe code](/quest/m1/opus-safe/README.md) - completes the safe scalar libopus 1.6.1 decoder and encoder that this profiles
