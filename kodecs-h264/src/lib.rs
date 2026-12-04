@@ -13,8 +13,9 @@
 //! within its level. [`SpsMetadata`] reads catalog fields from any SPS, keeping them when its
 //! VUI is damaged.
 //!
-//! The [`Decoder`] takes progressive 8-bit 4:2:0 CAVLC streams with I and P slices, returning
-//! [`Picture`]s in output order, and refuses others with [`Error::Unsupported`]. It decodes the
+//! The [`Decoder`] takes progressive 8-bit 4:2:0 Main profile streams (CAVLC and CABAC; I, P,
+//! and B slices; weighted prediction), returning [`Picture`]s in output order, and refuses
+//! others, such as High profile's 8x8 transform, with [`Error::Unsupported`]. It decodes the
 //! base layer of an SVC or MVC stream, skipping the extensions' NAL units as the spec has a
 //! decoder without them do.
 //!

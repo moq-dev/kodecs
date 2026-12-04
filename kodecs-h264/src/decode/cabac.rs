@@ -216,15 +216,17 @@ impl<'a> Engine<'a> {
 		self.start(start + 384)
 	}
 
-	/// Checks that `end_of_slice_flag`'s terminating bin read no further than the RBSP's stop
-	/// bit, so the slice data isn't cut short.
+	/// Checks that `end_of_slice_flag`'s terminating bin read the RBSP's stop bit, or no more
+	/// than 7 bits short of it, so the slice data is neither cut short nor followed by more.
 	///
-	/// 9.3.3.2.4 makes the last bit the engine reads the stop bit, but x264 flushes up to 7
-	/// more bits before it, which FFmpeg and other decoders read past.
+	/// 9.3.3.2.4 makes the last bit the engine reads the stop bit, but x264 flushes its
+	/// arithmetic coder to a byte boundary, ending on the stop bit up to 7 bits later, which
+	/// FFmpeg and other decoders read past.
 	pub fn finish(&self) -> Result<(), Error> {
 		let last = self.data.iter().rposition(|&b| b != 0).ok_or(Error::NoStopBit)?;
 		let stop = last * 8 + 7 - self.data[last].trailing_zeros() as usize;
-		if self.consumed() > stop + 1 {
+		let consumed = self.consumed();
+		if consumed > stop + 1 || stop + 1 - consumed > 7 {
 			return Err(Error::Range);
 		}
 		Ok(())
@@ -397,7 +399,8 @@ impl<'a> Engine<'a> {
 	/// within -26..=25 (7.4.5).
 	pub fn qp_delta(&mut self, inc: usize) -> Result<i32, Error> {
 		let mapped = self.unary(60 + inc, |n| if n == 1 { 62 } else { 63 }, 53);
-		if mapped > 52 {
+		// 51 maps to +26 and 52 to -26.
+		if mapped > 52 || mapped == 51 {
 			return Err(Error::Range);
 		}
 		let k = mapped as i32;

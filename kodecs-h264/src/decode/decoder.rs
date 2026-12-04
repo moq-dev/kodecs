@@ -65,6 +65,60 @@ struct Order {
 	prev_ref_frame_num: u32,
 }
 
+/// `TopFieldOrderCnt` and `BottomFieldOrderCnt` of a frame under picture order count type 1
+/// (8.2.1.2) or 2 (8.2.1.3), given its `FrameNumOffset`, whether it is a reference, whether it is
+/// IDR, and its `delta_pic_order_cnt`; `None` under type 0.
+fn frame_order(
+	sps: &Sps,
+	offset: i64,
+	frame_num: u32,
+	reference: bool,
+	idr: bool,
+	delta: [i32; 2],
+) -> Option<(i64, i64)> {
+	let frame_num = i64::from(frame_num);
+	match &sps.pic_order_cnt {
+		PicOrderCnt::Lsb { .. } => None,
+		PicOrderCnt::Cycle {
+			offset_for_non_ref_pic,
+			offset_for_top_to_bottom_field,
+			offset_for_ref_frame,
+			..
+		} => {
+			let cycle = offset_for_ref_frame.len() as i64;
+			let mut abs = if cycle != 0 { offset + frame_num } else { 0 };
+			if !reference && abs > 0 {
+				abs -= 1;
+			}
+			let mut expected = 0i64;
+			if abs > 0 {
+				let delta: i64 = offset_for_ref_frame.iter().map(|&o| i64::from(o)).sum();
+				let (count, in_cycle) = ((abs - 1) / cycle, (abs - 1) % cycle);
+				expected = count * delta;
+				for &o in &offset_for_ref_frame[..=in_cycle as usize] {
+					expected += i64::from(o);
+				}
+			}
+			if !reference {
+				expected += i64::from(*offset_for_non_ref_pic);
+			}
+			let top = expected + i64::from(delta[0]);
+			let bottom = top + i64::from(*offset_for_top_to_bottom_field) + i64::from(delta[1]);
+			Some((top, bottom))
+		}
+		PicOrderCnt::Decode => {
+			let temp = if idr {
+				0
+			} else if !reference {
+				2 * (offset + frame_num) - 1
+			} else {
+				2 * (offset + frame_num)
+			};
+			Some((temp, temp))
+		}
+	}
+}
+
 /// The picture being decoded.
 struct Building {
 	pic: Picture,
@@ -364,12 +418,29 @@ impl Decoder {
 			if !sps.gaps_in_frame_num_allowed {
 				return Err(Error::Reference);
 			}
+			let since = self.id;
 			let filled = self
 				.dpb
 				.fill_gap(self.order.prev_ref_frame_num, &cur, size, &mut self.id, &mut out);
 			// Pictures the gap bumped out are output even when a later step fails.
 			self.out.extend(out.drain(..));
 			filled?;
+			// Under types 1 and 2 the inferred frames take picture order counts, which order them
+			// in B slices' lists (8.2.5.2); type 0 leaves them none.
+			let order = self.order;
+			self.dpb.order_inferred(since, |frame_num| {
+				// FrameNumOffset, past a wrap in the gap (8-6, 8-11).
+				let offset = order.prev_offset
+					+ if frame_num < order.prev_frame_num {
+						i64::from(max_frame_num)
+					} else {
+						0
+					};
+				match frame_order(sps, offset, frame_num, true, false, [0, 0]) {
+					Some((top, bottom)) => i32::try_from(top.min(bottom)).map_err(|_| Error::Range),
+					None => Ok(0),
+				}
+			})?;
 			// The inferred frames are references, the last numbered just below this one (7.4.3).
 			self.order.prev_ref_frame_num = (header.frame_num + max_frame_num - 1) % max_frame_num;
 		}
@@ -406,7 +477,6 @@ impl Decoder {
 	fn poc(&self, nal: NaluHeader, header: &SliceHeader, sps: &Sps) -> Result<(i64, i64), Error> {
 		let idr = header.idr_pic_id.is_some();
 		let max_frame_num = 1i64 << sps.log2_max_frame_num;
-		let frame_num = i64::from(header.frame_num);
 		// FrameNumOffset, for types 1 and 2 (8-6, 8-11).
 		let offset = if idr {
 			0
@@ -430,43 +500,17 @@ impl Decoder {
 				let top = msb + lsb;
 				(top, top + i64::from(header.delta_pic_order_cnt_bottom), msb)
 			}
-			PicOrderCnt::Cycle {
-				offset_for_non_ref_pic,
-				offset_for_top_to_bottom_field,
-				offset_for_ref_frame,
-				..
-			} => {
-				let cycle = offset_for_ref_frame.len() as i64;
-				let mut abs = if cycle != 0 { offset + frame_num } else { 0 };
-				if nal.ref_idc == 0 && abs > 0 {
-					abs -= 1;
-				}
-				let mut expected = 0i64;
-				if abs > 0 {
-					let delta: i64 = offset_for_ref_frame.iter().map(|&o| i64::from(o)).sum();
-					let (count, in_cycle) = ((abs - 1) / cycle, (abs - 1) % cycle);
-					expected = count * delta;
-					for &o in &offset_for_ref_frame[..=in_cycle as usize] {
-						expected += i64::from(o);
-					}
-				}
-				if nal.ref_idc == 0 {
-					expected += i64::from(*offset_for_non_ref_pic);
-				}
-				let top = expected + i64::from(header.delta_pic_order_cnt[0]);
-				let bottom =
-					top + i64::from(*offset_for_top_to_bottom_field) + i64::from(header.delta_pic_order_cnt[1]);
+			_ => {
+				let (top, bottom) = frame_order(
+					sps,
+					offset,
+					header.frame_num,
+					nal.ref_idc != 0,
+					idr,
+					header.delta_pic_order_cnt,
+				)
+				.ok_or(Error::Range)?;
 				(top, bottom, offset)
-			}
-			PicOrderCnt::Decode => {
-				let temp = if idr {
-					0
-				} else if nal.ref_idc == 0 {
-					2 * (offset + frame_num) - 1
-				} else {
-					2 * (offset + frame_num)
-				};
-				(temp, temp, offset)
 			}
 		};
 		let poc = top.min(bottom);

@@ -30,9 +30,9 @@ is progressive 8-bit 4:2:0 within its level.
 The parsers refuse malformed input, frames larger than their level allows, slice
 groups, data partitions B and C, and the SVC and MVC extensions with an `Error`.
 Verus proves they stay within the bounds the largest level sets, and that the
-decoder's macroblock parsers, reference picture management, and picture sizing
-do too, and that every motion compensation kernel call meets its memory
-contract. The
+decoder's CAVLC macroblock parsers, reference picture management, and picture
+sizing do too, and that every motion compensation kernel call meets its memory
+contract; conformance streams and fuzzing check CABAC. The
 [fuzz target](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
 checks that every SPS, PPS, and slice header that parses writes back to the same
 values. [Migration notes](MIGRATE.md) cover each breaking release.

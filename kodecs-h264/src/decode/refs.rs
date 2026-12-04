@@ -389,8 +389,8 @@ impl Dpb {
 	/// `RefPicList0` and `RefPicList1` of a B slice of the current picture, whose
 	/// `PicOrderCnt` is `poc` (8.2.4.2.3, 8.2.4.3): `active[X]` entries each, `None` past the
 	/// frames the buffer holds. Frames a `frame_num` gap implies stay out under picture order
-	/// count type 0, as `lsb` says it is; under the others they would need picture order counts
-	/// the decoder doesn't derive, so a list that would hold one is unsupported.
+	/// count type 0, as `lsb` says it is, which leaves them none; under the others they take
+	/// their places (8.2.5.2), though no slice may predict from them.
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
 		requires
 			self.wf(),
@@ -436,10 +436,7 @@ impl Dpb {
 		while i < n {
 			let f = &self.frames[i];
 			if short(f) {
-				if f.pic.is_none() && !lsb {
-					return Err(Error::Unsupported);
-				}
-				if f.pic.is_some() {
+				if f.pic.is_some() || !lsb {
 					let p = f.poc;
 					if p < poc {
 						let mut at = 0;
@@ -1201,6 +1198,22 @@ impl Dpb {
 	}
 }
 
+// Picture order counts take no part in what Verus proves of the buffer, and only the unproven
+// decoder sets them.
+#[cfg(not(verus_keep_ghost))]
+impl Dpb {
+	/// Gives each frame a `frame_num` gap implied after id `since` the picture order count `poc`
+	/// derives from its `FrameNum` (8.2.5.2).
+	pub fn order_inferred(&mut self, since: u64, poc: impl Fn(u32) -> Result<i32, Error>) -> Result<(), Error> {
+		for f in &mut self.frames {
+			if f.pic.is_none() && f.id > since {
+				f.poc = poc(f.frame_num)?;
+			}
+		}
+		Ok(())
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1267,6 +1280,31 @@ mod tests {
 		// PicNum 1 - 3 = -2, FrameNum 14, to the front.
 		let mods = [Modification { idc: 0, value: 2 }];
 		assert_eq!(held.list0(&cur, 3, Some(&mods)), Ok(vec![Some(0), Some(1), Some(2)]));
+	}
+
+	/// B slices' lists order frames by picture order count around the current picture's, and
+	/// list 1 swaps its first two entries when it matches list 0. A frame a gap implied takes
+	/// its place only once it has a picture order count, under types 1 and 2.
+	#[test]
+	fn lists_b_order() {
+		let mut held = dpb(&[0, 1, 2]);
+		held.frames[0].poc = 0;
+		held.frames[1].pic = None;
+		held.frames[2].poc = 4;
+		held.order_inferred(0, |frame_num| Ok(8 * frame_num as i32)).unwrap();
+		assert_eq!(held.frames[1].poc, 8);
+		assert_eq!(held.frames[0].poc, 0, "frames from before the gap keep theirs");
+		let cur = current(3, 16, 4);
+		assert_eq!(
+			held.lists_b(&cur, 6, false, 3, 3, None, None),
+			Ok((vec![Some(2), Some(0), Some(1)], vec![Some(1), Some(2), Some(0)]))
+		);
+		// Under type 0 the inferred frame stays out, every frame precedes the current
+		// picture, and list 1 swaps.
+		assert_eq!(
+			held.lists_b(&cur, 6, true, 2, 2, None, None),
+			Ok((vec![Some(2), Some(0)], vec![Some(0), Some(2)]))
+		);
 	}
 
 	/// A modification past the list's end, or naming a missing picture, is an error.

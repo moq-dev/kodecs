@@ -414,7 +414,18 @@ impl<'a> Slice<'a> {
 						e1.map_or(0, |e| e.chroma_offset[c]),
 					],
 				};
-				Ok(Some([luma, chroma(0), chroma(1)]))
+				let weights = [luma, chroma(0), chroma(1)];
+				// Bi-predictive weights sum within -128..=128, or 127 at the finest denominator
+				// (8-298).
+				if e0.is_some() && e1.is_some() {
+					for w in &weights {
+						let sum = w.w[0] + w.w[1];
+						if sum < -128 || sum > if w.log_wd == 7 { 127 } else { 128 } {
+							return Err(Error::Range);
+						}
+					}
+				}
+				Ok(Some(weights))
 			}
 		}
 	}
