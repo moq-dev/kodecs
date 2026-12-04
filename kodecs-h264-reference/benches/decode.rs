@@ -1,6 +1,7 @@
 //! Each decoder over the same streams, on one thread, through `just bench -- -p kodecs-h264-reference`:
 //! a few conformance streams, and every real camera and screen capture `kodecs_h264_harness::clip`
-//! lists, 60 frames of 720p or 1080p live stream each.
+//! lists, 60 frames of 720p or 1080p live stream each. OpenH264 decodes a few samples of most
+//! High captures wrong, as `tests/clips.rs` lists.
 //!
 //! A call decodes a whole stream, access unit by access unit, timing speed as swole times any
 //! benchmark. It also records each picture's latency, from the call that fed its access unit's

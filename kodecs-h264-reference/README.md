@@ -14,7 +14,8 @@ Unpublished, and outside the workspace's default members, so `just ci` never run
   fails on a candidate panic. Its body is `fuzz::differential`; `tests/differential.rs`
   replays its checked-in corpus.
 - `tests/clips.rs` checks that every real-world capture the benches decode is in kodecs-h264's
-  scope and that FFmpeg and OpenH264 decode the same pictures from it.
+  scope and decodes in FFmpeg, and checks OpenH264 against FFmpeg on each, with the exact list
+  of captures OpenH264 decodes wrong.
 - `benches/decode.rs` times each decoder over the same streams, a few conformance streams and
   every capture, with
   [swole](https://github.com/kixel-ai/swole), recording each picture's latency from its last
