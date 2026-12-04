@@ -4,4 +4,14 @@ Linux PipeWire streaming, registry, and SPA types. Call `load()` to probe for `l
 
 The client is a trimmed fork of pipewire-rs 0.10 and libspa 0.10 under MIT. The crate includes the upstream license notice. [Upstream repository](https://gitlab.freedesktop.org/pipewire/pipewire-rs)
 
+## Upstream
+
+Forked from pipewire-rs 0.10.1
+([`70b20f09`](https://gitlab.freedesktop.org/pipewire/pipewire-rs/-/commit/70b20f096b)).
+Last checked on 2026-12-04 through `main` at
+[`8f8e2212`](https://gitlab.freedesktop.org/pipewire/pipewire-rs/-/commit/8f8e22120d),
+with no published advisories for `pipewire` or `libspa`. The three later commits
+wrap `pw_stream_get_nsec`, add video color enums, and fix a build-time
+`type-info.c` check. None is a fix to the forked code.
+
 Only regenerating the checked-in FFI definitions requires PipeWire development headers and bindgen. Run `bindgen.sh` with the include directory holding `spa-0.2` and `pipewire-0.3`.

@@ -27,11 +27,12 @@ installed by running [`src/sys/bindgen.sh`](src/sys/bindgen.sh).
 
 Vendored from tag `v4l-0.14.0`
 ([`867d9b12`](https://github.com/raymanfx/libv4l-rs/commit/867d9b122fde603ff7f1bfcdf19de48845c9e1f7)).
-Last checked on 2026-10-31 through upstream `master` at
+Last checked on 2026-12-04 through upstream `master` at
 [`30f6dbae`](https://github.com/raymanfx/libv4l-rs/commit/30f6dbaeed5cdb1b33760fc5b35c1b545cfe0e46)
 (2024-10-05), including all 19 commits after the tag. Upstream has no
 [published security advisories](https://github.com/raymanfx/libv4l-rs/security/advisories)
-as of that check.
+as of that check. Upstream had no commits after `30f6dbae` between the
+2026-10-31 run, which dispositioned the commits below, and this check.
 
 | Upstream change | Disposition |
 | --- | --- |

@@ -23,3 +23,13 @@ fuzzing.
 
 The `ent-dump` feature prints the encoder's range coder calls, tonality analysis, and CELT
 prefilter state to stderr, for finding where an encode diverges from C libopus.
+
+## Upstream
+
+The port moves only with a libopus release, since the harness checks it against one. On
+2026-12-04, 1.6.1 was still the latest release, with about 120 commits on `main` after
+[`v1.6.1`](https://github.com/xiph/opus/releases/tag/v1.6.1) and no published advisories
+in xiph/opus. Most of those commits are to DRED, OSCE, QEXT, or platform kernels, which
+this port leaves out. About fifteen touch the float core it ports (`celt_sin`, SILK PLC
+and stereo, PLC decay, frame size checks, DTX mode switching), and are ported with the
+next release.
