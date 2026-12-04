@@ -85,38 +85,50 @@ impl fmt::Display for Version {
 pub enum Implementation {
 	/// Safe Rust libopus 1.6.1.
 	KodecsOpus,
-	/// C libopus itself.
+	/// C libopus itself, without SIMD, which kodecs-opus matches bit for bit.
 	Libopus(Version),
+	/// C libopus with SIMD and runtime CPU detection, as it ships. Only benchmarks time it: its
+	/// float kernels round differently.
+	LibopusSimd(Version),
 }
 
 impl Implementation {
 	/// Every implementation, references included.
-	pub const ALL: [Self; 2] = [Self::KodecsOpus, Self::Libopus(Version::V1_6_1)];
+	pub const ALL: [Self; 3] = [
+		Self::KodecsOpus,
+		Self::Libopus(Version::V1_6_1),
+		Self::LibopusSimd(Version::V1_6_1),
+	];
+
+	/// The C library this implementation is, if it is one.
+	pub fn libopus(self) -> Option<&'static libopus::Library> {
+		match self {
+			Self::KodecsOpus => None,
+			Self::Libopus(version) => Some(libopus::Library::load(version, libopus::Build::Scalar)),
+			Self::LibopusSimd(version) => Some(libopus::Library::load(version, libopus::Build::Simd)),
+		}
+	}
 
 	/// A decoder for `config`.
 	pub fn decoder(self, config: &DecoderConfig) -> Result<Box<dyn Decode>, Error> {
-		Ok(match self {
-			Self::KodecsOpus => {
-				let mut decoder = kodecs_opus::Decoder::new(config.sample_rate, &config.mapping)?;
-				decoder.set_gain(config.gain)?;
-				Box::new(KodecsDecoder { inner: decoder })
-			}
-			Self::Libopus(version) => Box::new(libopus::Library::load(version).decoder(config)?),
-		})
+		if let Some(library) = self.libopus() {
+			return Ok(Box::new(library.decoder(config)?));
+		}
+		let mut decoder = kodecs_opus::Decoder::new(config.sample_rate, &config.mapping)?;
+		decoder.set_gain(config.gain)?;
+		Ok(Box::new(KodecsDecoder { inner: decoder }))
 	}
 
 	/// An encoder for `config`.
 	pub fn encoder(self, config: &EncoderConfig) -> Result<Box<dyn Encode>, Error> {
-		Ok(match self {
-			Self::KodecsOpus => {
-				let mut encoder = kodecs_opus::Encoder::new(config.sample_rate, config.channels, config.application)?;
-				encoder.set_bitrate(config.bitrate)?;
-				encoder.set_signal(config.signal)?;
-				encoder.set_dtx(config.dtx)?;
-				Box::new(KodecsEncoder { inner: encoder })
-			}
-			Self::Libopus(version) => Box::new(libopus::Library::load(version).encoder(config)?),
-		})
+		if let Some(library) = self.libopus() {
+			return Ok(Box::new(library.encoder(config)?));
+		}
+		let mut encoder = kodecs_opus::Encoder::new(config.sample_rate, config.channels, config.application)?;
+		encoder.set_bitrate(config.bitrate)?;
+		encoder.set_signal(config.signal)?;
+		encoder.set_dtx(config.dtx)?;
+		Ok(Box::new(KodecsEncoder { inner: encoder }))
 	}
 }
 
@@ -125,6 +137,7 @@ impl fmt::Display for Implementation {
 		match self {
 			Self::KodecsOpus => f.write_str("kodecs-opus"),
 			Self::Libopus(version) => write!(f, "libopus-{version}"),
+			Self::LibopusSimd(version) => write!(f, "libopus-{version}-simd"),
 		}
 	}
 }
