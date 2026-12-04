@@ -5,6 +5,7 @@ use super::cwrs;
 use super::math;
 use super::pitch::inner_prod;
 use super::{MAX_LM, SPREAD_NONE};
+use crate::kernels::Isa;
 use crate::safe::range;
 
 /// The widest band a codebook codes, band 20 at 20 ms.
@@ -193,37 +194,80 @@ fn pvq_search(x: &mut [f32], iy: &mut [i32], k: usize) -> f32 {
 		pulses_left = 0;
 	}
 
-	for _ in 0..pulses_left {
-		// The squared magnitude term gets added anyway, so add it outside the loop.
-		yy += 1.0;
-		// Maximize Rxy/sqrt(Ryy), comparing without division; y holds twice each pulse.
-		let score = |j: usize| {
-			let rxy = xy + x[j];
-			(rxy * rxy, yy + y[j])
-		};
-		let (mut best_num, mut best_den) = score(0);
-		let mut best_id = 0;
-		for j in 1..n {
-			let (num, den) = score(j);
-			if best_den * num > den * best_num {
-				best_den = den;
-				best_num = num;
-				best_id = j;
-			}
-		}
-		xy += x[best_id];
-		yy += y[best_id];
-		y[best_id] += 2.0;
-		iy[best_id] += 1;
-	}
+	let yy = Isa::detect().run(place_pulses(&x[..n], &mut y[..n], iy, xy, yy, pulses_left));
 
-	// Put the original sign back.
+	// Put the original sign back, without a branch on each sign.
 	for (iy, &negative) in iy.iter_mut().zip(&signx) {
-		if negative {
-			*iy = -*iy;
-		}
+		let flip = -i32::from(negative);
+		*iy = (*iy ^ flip) - flip;
 	}
 	yy
+}
+
+/// Add `pulses` pulses to the codeword `iy`, one at a time where each most improves its
+/// correlation `xy` with `x` against its energy `yy`, returning the final energy. `y` holds twice
+/// each pulse.
+///
+/// A kernel: each pulse's search tests blocks of positions at once against the best so far, and
+/// scans a block in order only when one beats it, so it picks what the scan in order does.
+fn place_pulses<'a>(
+	x: &'a [f32],
+	y: &'a mut [f32],
+	iy: &'a mut [i32],
+	mut xy: f32,
+	mut yy: f32,
+	pulses: i32,
+) -> impl FnOnce() -> f32 + 'a {
+	#[inline(always)]
+	move || {
+		/// Positions tested at once.
+		const LANES: usize = 8;
+		for _ in 0..pulses {
+			// The squared magnitude term gets added anyway, so add it outside the loop.
+			yy += 1.0;
+			// Maximize Rxy/sqrt(Ryy), comparing without division.
+			let score = |x: f32, y: f32| {
+				let rxy = xy + x;
+				(rxy * rxy, yy + y)
+			};
+			let (mut best_num, mut best_den) = score(x[0], y[0]);
+			let mut best_id = 0;
+			let mut start = 1;
+			while start < x.len() {
+				let end = (start + LANES).min(x.len());
+				// A block where no position beats the best so far leaves it as the scan in order
+				// does.
+				if let (Ok(xs), Ok(ys)) = (
+					<&[f32; LANES]>::try_from(&x[start..end]),
+					<&[f32; LANES]>::try_from(&y[start..end]),
+				) {
+					let mut beats = false;
+					for (&x, &y) in xs.iter().zip(ys) {
+						let (num, den) = score(x, y);
+						beats |= best_den * num > den * best_num;
+					}
+					if !beats {
+						start = end;
+						continue;
+					}
+				}
+				for j in start..end {
+					let (num, den) = score(x[j], y[j]);
+					if best_den * num > den * best_num {
+						best_den = den;
+						best_num = num;
+						best_id = j;
+					}
+				}
+				start = end;
+			}
+			xy += x[best_id];
+			yy += y[best_id];
+			y[best_id] += 2.0;
+			iy[best_id] += 1;
+		}
+		yy
+	}
 }
 
 /// The angle between the mid and side of `x` and `y` (or between `x` and `y` themselves when
