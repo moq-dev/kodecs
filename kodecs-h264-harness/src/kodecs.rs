@@ -137,16 +137,23 @@ mod tests {
 	}
 
 	/// The extension units the decoder skips still pass the checks every unit does: a set
-	/// `forbidden_zero_bit` is a range error, and a unit over the SPS level's framing budget a
-	/// budget error.
+	/// `forbidden_zero_bit` is a range error, and a unit over the decoder's own bound a budget
+	/// error. The base layer's level doesn't bound them, as an enhancement layer may have a higher
+	/// one.
 	#[test]
 	fn checks_extension_units() {
 		let stream = fixture("seq_64x64_pattern_5f.h264");
 		let mut decoder = kodecs_h264::Decoder::new();
+		let mut parser = kodecs_h264::Parser::new(stream.len());
 		for (_, nal) in nal_units(&stream).take(2) {
-			assert!(matches!(NaluType::new(nal[0] & 0x1f), NaluType::Sps | NaluType::Pps));
+			if let kodecs_h264::Unit::Sps(sps) = parser.parse(nal).unwrap() {
+				assert!(sps.limits.max_nal_bytes < 1 << 20, "{:?}", sps.level);
+			}
 			decoder.decode(nal, 0).unwrap();
 		}
+		// Above the base layer's level, and above MAX_NAL_BYTES.
+		let mut large = vec![0x55; 1 << 20];
+		let mut oversized = vec![0x55; 800_000 * 1200 / 8 + 1];
 		// Types 14, 15, 16, 20, and 21.
 		for header in [0x6e, 0x6f, 0x70, 0x74, 0x75] {
 			assert_eq!(
@@ -159,7 +166,8 @@ mod tests {
 				Err(kodecs_h264::Error::Range),
 				"{header:#x}"
 			);
-			let mut oversized = vec![0x55; 1 << 20];
+			large[0] = header;
+			assert_eq!(decoder.decode(&large, 0), Ok(()), "{header:#x}");
 			oversized[0] = header;
 			assert_eq!(
 				decoder.decode(&oversized, 0),
@@ -167,6 +175,12 @@ mod tests {
 				"{header:#x}"
 			);
 		}
+		// The base layer still decodes after them.
+		for (_, nal) in nal_units(&stream).skip(2) {
+			decoder.decode(nal, 0).unwrap();
+		}
+		decoder.flush().unwrap();
+		assert!(decoder.next_picture().is_some());
 	}
 
 	/// An Extended profile SPS whose constraint flags keep it to Constrained Baseline decodes,

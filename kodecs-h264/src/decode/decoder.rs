@@ -9,13 +9,14 @@ use super::refs::{self, Current, Dpb, Frame, Ref};
 use super::state::{Mbs, SliceParams};
 use super::{deblock, slice};
 use crate::syntax::{
-	BitReader, Error, Marking, Mmco, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader, SliceType,
-	Sps, Unit, unescape,
+	BitReader, Error, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader,
+	SliceType, Sps, Unit, unescape,
 };
 
 /// The largest NAL unit the decoder's parser takes, in bytes, before each SPS's level bounds
-/// the units after it: the most a Constrained Baseline stream can carry, level 6.2's MaxCPB of
-/// 800,000 kbit at cpbBrNalFactor 1200 (Table A-1, A.3.1).
+/// the units after it, and the largest extension unit it skips: the most a Constrained Baseline
+/// stream can carry, level 6.2's MaxCPB of 800,000 kbit at cpbBrNalFactor 1200 (Table A-1,
+/// A.3.1).
 const MAX_NAL_BYTES: usize = 800_000 * 1200 / 8;
 
 /// An H.264 decoder for progressive 8-bit 4:2:0 Constrained Baseline streams: CAVLC, I and P
@@ -107,23 +108,29 @@ impl Decoder {
 	/// Decodes one NAL unit, without its start code. The picture its slices belong to carries
 	/// the `tag` of its first slice out through [`Picture::tag`].
 	pub fn decode(&mut self, nal: &[u8], tag: u64) -> Result<(), Error> {
-		let unit = match self.parser.parse(nal) {
-			// The SVC, MVC, and 3D-AVC extension slices, which an Annex A decoder ignores to decode
-			// the base layer (7.4.1.2.2), as the parser already passes over the extensions' other
-			// units. It refuses them only once their header and size check out.
-			Err(Error::Unsupported)
-				if matches!(NaluType::new(nal[0] & 0x1f), NaluType::SliceExt | NaluType::SliceDepth) =>
-			{
-				return Ok(());
-			}
-			unit => unit?,
-		};
+		// The SVC, MVC, and 3D-AVC units an Annex A decoder ignores to decode the base layer
+		// (7.4.1.2.2). Their layers' levels live in subset SPSes the parser doesn't read, so the
+		// decoder's own bound checks them instead of the base layer's level.
+		let extension = nal.first().is_some_and(|&first| {
+			matches!(
+				NaluType::new(first & 0x1f),
+				NaluType::PrefixUnit
+					| NaluType::SubsetSps
+					| NaluType::DepthSps
+					| NaluType::SliceExt
+					| NaluType::SliceDepth
+			)
+		});
+		if extension {
+			unescape(Nalu::new(nal, MAX_NAL_BYTES)?.payload, MAX_NAL_BYTES)?;
+			return Ok(());
+		}
 		let Unit::Slice {
 			nal: header_nal,
 			header,
 			sps,
 			pps,
-		} = unit
+		} = self.parser.parse(nal)?
 		else {
 			return Ok(());
 		};

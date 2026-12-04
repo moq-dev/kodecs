@@ -3,7 +3,9 @@
 
 use std::ops::Range;
 
-use kodecs_h264::{NaluHeader, NaluType, Parser, PicOrderCnt, SliceHeader, Sps, Unit, split_annex_b};
+use kodecs_h264::{
+	Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Profile, SliceHeader, Sps, Unit, split_annex_b, unescape,
+};
 
 use crate::Result;
 
@@ -46,12 +48,17 @@ pub(crate) fn nal_units(stream: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
 	})
 }
 
+/// The largest SVC, MVC, or 3D-AVC unit kodecs-h264's decoder skips: its private
+/// `MAX_NAL_BYTES`, level 6.2's MaxCPB at cpbBrNalFactor 1200 (Table A-1, A.3.1).
+const MAX_EXTENSION_BYTES: usize = 800_000 * 1200 / 8;
+
 /// Splits `stream` into access units.
 ///
-/// A NAL unit that fails to parse, but for the SVC, MVC, and 3D-AVC extension slices kodecs-h264's
-/// decoder skips, is an error when `strict`; otherwise it joins the access unit
+/// A NAL unit that fails to parse is an error when `strict`; otherwise it joins the access unit
 /// before it, as a decoder fed a corrupt stream would see it, and a stream in which no slice
-/// parses is one access unit, so a decoder is still fed every byte.
+/// parses is one access unit, so a decoder is still fed every byte. The SVC, MVC, and 3D-AVC
+/// units kodecs-h264's decoder skips are checked as it checks them, and stay in their access
+/// unit.
 pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 	// Each SPS's level then bounds the units after it.
 	let mut parser = Parser::new(stream.len());
@@ -64,6 +71,8 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 	// The first unit since that picture's last slice that opens the next access unit if the next
 	// primary slice starts another picture (7.4.1.2.3).
 	let mut next = None;
+	// Whether the last unit ended a sequence or the stream, after which an access unit starts.
+	let mut ended = false;
 	let close = |units: &mut Vec<AccessUnit>, start: &mut usize, at: usize, size: Option<_>| {
 		units.push(AccessUnit {
 			range: *start..at,
@@ -74,8 +83,15 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 
 	for (begin, nal) in nal_units(stream) {
 		let kind = NaluType::new(nal[0] & 0x1f);
+		if std::mem::take(&mut ended) {
+			picture = None;
+			next = None;
+			close(&mut units, &mut start, begin, size.take());
+		}
 		if picture.is_some() {
 			match kind {
+				// The last units of an access unit (7.4.1.2.3).
+				NaluType::SeqEnd | NaluType::StreamEnd => ended = true,
 				// Only the first units of an access unit, so after a picture's slices they open
 				// the next.
 				NaluType::AuDelimiter | NaluType::Sei => {
@@ -92,14 +108,21 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 			}
 		}
 
-		let (nal, header, sps) = match parser.parse(nal) {
+		// The SVC, MVC, and 3D-AVC units kodecs-h264's decoder skips to decode the base layer,
+		// bounded as it bounds them rather than by the base layer's level.
+		let parsed = if matches!(
+			kind,
+			NaluType::PrefixUnit | NaluType::SubsetSps | NaluType::DepthSps | NaluType::SliceExt | NaluType::SliceDepth
+		) {
+			Nalu::new(nal, MAX_EXTENSION_BYTES)
+				.and_then(|unit| unescape(unit.payload, MAX_EXTENSION_BYTES))
+				.map(|_| Unit::Other(kind))
+		} else {
+			parser.parse(nal)
+		};
+		let (nal, header, sps) = match parsed {
 			Ok(Unit::Slice { nal, header, sps, .. }) => (nal, header, sps),
 			Ok(_) => continue,
-			// The SVC, MVC, and 3D-AVC extension slices, which kodecs-h264's decoder skips to
-			// decode the base layer.
-			Err(kodecs_h264::Error::Unsupported) if matches!(kind, NaluType::SliceExt | NaluType::SliceDepth) => {
-				continue;
-			}
 			Err(err) if strict => return Err(err.into()),
 			Err(_) => continue,
 		};
@@ -109,8 +132,15 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 			continue;
 		}
 		let this = First::new(nal, &header, &sps);
+		// Where slices come in macroblock order, a picture has one slice starting at macroblock 0,
+		// so another starts the next picture, as when an IDR repeats the last one's identity
+		// after a splice or loss (7.4.1.2.4 detects only a change). Arbitrary slice order, which
+		// Baseline and Extended allow without constraint_set1_flag, may send that slice after the
+		// others, so it doesn't split there; Constrained Baseline has no arbitrary slice order.
+		let restarts = header.first_mb_in_slice == 0
+			&& !(matches!(sps.profile, Profile::Baseline | Profile::Extended) && sps.constraint_flags & 0x40 == 0);
 		match &picture {
-			Some(first) if first.differs(&this) => {
+			Some(first) if restarts || first.differs(&this) => {
 				let at = next.take().unwrap_or(begin);
 				close(&mut units, &mut start, at, size.take());
 			}
@@ -248,9 +278,10 @@ mod tests {
 		assert!(units.0.iter().all(|unit| unit.size == Some((1920, 1080))));
 	}
 
-	/// The base layer of an SVC stream splits as the AVC stream alone, in strict mode too: a
-	/// prefix unit before each of a picture's slices keeps the picture whole, and its extension
-	/// slices stay in its access unit.
+	/// The base layer of an SVC stream splits as the AVC stream alone, in strict mode too: its
+	/// prefix units, subset SPSes, and extension slices stay in their access units, and an
+	/// extension slice above the base layer's level is bounded by the decoder's limit instead.
+	/// `conformance::layered` checks a prefix unit between one picture's slices.
 	#[test]
 	fn layered() {
 		let stream = fixture("seq_64x64_pattern_5f.h264");
@@ -259,33 +290,42 @@ mod tests {
 		let mut moved = std::collections::HashMap::new();
 		let mut layered = Vec::new();
 		for (begin, nal) in nal_units(&stream) {
-			moved.insert(begin, layered.len());
 			let kind = NaluType::new(nal[0] & 0x1f);
-			// A slice twice, the copy standing in for a second slice of its picture.
-			let copies = if matches!(kind, NaluType::Slice | NaluType::SliceIdr) {
-				2
-			} else {
-				1
-			};
-			for _ in 0..copies {
-				if copies == 2 {
-					// A prefix unit: its header, the SVC extension, and a stop bit.
-					layered.extend_from_slice(&[0, 0, 0, 1, 0x6e, 0xc0, 0x80, 0x07, 0x80]);
-				}
-				layered.extend_from_slice(&[0, 0, 0, 1]);
-				layered.extend_from_slice(nal);
+			let slice = matches!(kind, NaluType::Slice | NaluType::SliceIdr);
+			if slice {
+				// A prefix unit: its header, the SVC extension, and a stop bit.
+				layered.extend_from_slice(&[0, 0, 0, 1, 0x6e, 0xc0, 0x80, 0x07, 0x80]);
 			}
+			moved.insert(begin, layered.len());
+			layered.extend_from_slice(&[0, 0, 0, 1]);
+			layered.extend_from_slice(nal);
 			match kind {
 				// A subset SPS's header and a byte.
 				NaluType::Sps => layered.extend_from_slice(&[0, 0, 0, 1, 0x6f, 0x80]),
-				// An SVC extension slice's header, its extension, and a byte.
-				_ if copies == 2 => layered.extend_from_slice(&[0, 0, 0, 1, 0x74, 0xc0, 0x80, 0x07, 0x80]),
+				// An SVC extension slice's header, its extension, and a megabyte, over level 1's
+				// 26,250 bytes.
+				_ if slice => {
+					layered.extend_from_slice(&[0, 0, 0, 1, 0x74, 0xc0, 0x80, 0x07]);
+					layered.resize(layered.len() + (1 << 20), 0x55);
+				}
 				_ => {}
 			}
 		}
 		let units = access_units(&layered, true).unwrap();
 		let starts: Vec<_> = units.0.iter().map(|unit| unit.range.start).collect();
-		let want: Vec<_> = plain.0.iter().map(|unit| moved[&unit.range.start]).collect();
+		// An access unit opening with a slice opens with its prefix unit.
+		let want: Vec<_> = plain
+			.0
+			.iter()
+			.map(|unit| {
+				let at = moved[&unit.range.start];
+				if matches!(layered[at + 4] & 0x1f, 1 | 5) {
+					at - 9
+				} else {
+					at
+				}
+			})
+			.collect();
 		assert_eq!(starts, want);
 		assert_eq!(units.0.last().unwrap().range.end, layered.len());
 		assert!(
@@ -295,6 +335,55 @@ mod tests {
 				.zip(&plain.0)
 				.all(|(unit, plain)| unit.size == plain.size)
 		);
+	}
+
+	/// An IDR repeating the last one's identity, as after a splice or a recovery from loss,
+	/// starts a new access unit, as does any unit after an end of sequence, but only the latter
+	/// where arbitrary slice order may put a picture's slice at macroblock 0 after its others.
+	#[test]
+	fn restarts() {
+		// The fixture's SPS, PPS, and first IDR, which is Constrained Baseline.
+		let fixture = fixture("idr_64x64_blue_2f.h264");
+		let units: Vec<_> = nal_units(&fixture)
+			.map(|(_, nal)| nal)
+			.filter(|nal| matches!(nal[0] & 0x1f, 5 | 7 | 8))
+			.take(3)
+			.collect();
+		assert_eq!(units[0][2] & 0xc0, 0xc0);
+		// The units twice, with the SPS's constraint flags, and an end of sequence between.
+		let stream = |flags: u8, end: bool| {
+			let mut stream = Vec::new();
+			let mut starts = Vec::new();
+			for copy in 0..2 {
+				if copy == 1 && end {
+					stream.extend_from_slice(&[0, 0, 0, 1, 0x0a]);
+				}
+				starts.push(stream.len());
+				for nal in &units {
+					stream.extend_from_slice(&[0, 0, 0, 1]);
+					let at = stream.len();
+					stream.extend_from_slice(nal);
+					if nal[0] & 0x1f == 7 {
+						stream[at + 2] = stream[at + 2] & !0xc0 | flags;
+					}
+				}
+			}
+			(stream, starts)
+		};
+		let split = |(stream, _): &(Vec<u8>, Vec<usize>)| -> Vec<usize> {
+			let units = access_units(stream, true).unwrap();
+			assert_eq!(units.0.last().unwrap().range.end, stream.len());
+			units.0.iter().map(|unit| unit.range.start).collect()
+		};
+		for end in [false, true] {
+			let constrained = stream(0xc0, end);
+			assert_eq!(split(&constrained), constrained.1, "end {end}");
+		}
+		// Baseline without constraint_set1_flag allows arbitrary slice order.
+		let aso = stream(0x80, false);
+		assert_eq!(split(&aso), [0]);
+		let aso = stream(0x80, true);
+		assert_eq!(split(&aso), aso.1);
 	}
 
 	/// A stream whose slices never parse is still one access unit when lenient, so a decoder fed
