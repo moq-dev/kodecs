@@ -11,12 +11,12 @@ pub(super) fn smulwb(a: i32, b: i32) -> i32 {
 }
 
 /// `a + ((b * (c as i16)) >> 16)`.
-pub(super) fn smlawb(a: i32, b: i32, c: i32) -> i32 {
+pub(in crate::safe) fn smlawb(a: i32, b: i32, c: i32) -> i32 {
 	(i64::from(a) + ((i64::from(b) * i64::from(c as i16)) >> 16)) as i32
 }
 
 /// `(a * b) >> 16`.
-pub(super) fn smulww(a: i32, b: i32) -> i32 {
+pub(in crate::safe) fn smulww(a: i32, b: i32) -> i32 {
 	((i64::from(a) * i64::from(b)) >> 16) as i32
 }
 
@@ -26,7 +26,7 @@ pub(super) fn smlaww(a: i32, b: i32, c: i32) -> i32 {
 }
 
 /// The product of the low 16 bits of each.
-pub(super) fn smulbb(a: i32, b: i32) -> i32 {
+pub(in crate::safe) fn smulbb(a: i32, b: i32) -> i32 {
 	i32::from(a as i16) * i32::from(b as i16)
 }
 
@@ -147,7 +147,7 @@ pub(super) fn inverse32_varq(b: i32, q: i32) -> i32 {
 }
 
 /// Approximately `2^(x / 128)`.
-pub(super) fn log2lin(x: i32) -> i32 {
+pub(in crate::safe) fn log2lin(x: i32) -> i32 {
 	if x < 0 {
 		return 0;
 	}
@@ -165,8 +165,7 @@ pub(super) fn log2lin(x: i32) -> i32 {
 }
 
 /// Approximately `128 * log2(x)`.
-#[allow(dead_code, reason = "the SILK encoder converts energy to log units")]
-pub(super) fn lin2log(x: i32) -> i32 {
+pub(in crate::safe) fn lin2log(x: i32) -> i32 {
 	let (zeros, frac) = clz_frac(x);
 	smlawb(frac, frac * (128 - frac), 179) + ((31 - zeros) << 7)
 }
@@ -211,11 +210,7 @@ pub(super) fn add_sat32(a: i32, b: i32) -> i32 {
 /// negative sum.
 pub(super) fn add_pos_sat32(a: i32, b: i32) -> i32 {
 	let sum = (a as u32).wrapping_add(b as u32);
-	if sum & 0x8000_0000 != 0 {
-		i32::MAX
-	} else {
-		sum as i32
-	}
+	if sum & 0x8000_0000 != 0 { i32::MAX } else { sum as i32 }
 }
 
 /// `a + ((b * (c >> 16)) >> 16)`.

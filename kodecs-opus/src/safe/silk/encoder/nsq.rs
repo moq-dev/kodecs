@@ -2,7 +2,7 @@
 //! silk/float/wrappers_FLP.c's `silk_NSQ_wrapper_FLP`.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::channel::{Indices, SignalType, QUANT_LEVEL_ADJUST_Q10};
+use super::super::channel::{Indices, QUANT_LEVEL_ADJUST_Q10, SignalType};
 use super::super::fixed::{
 	add_sat32, div32_varq, inverse32_varq, limit, rand, rshift_round, sat16, smlabb, smlawb, smlawt, smulbb, smulwb,
 	smulww,
@@ -932,9 +932,9 @@ fn feedback_loop(diff_q14: i32, data1: &mut [i32], coef: &[i16]) -> i32 {
 mod tests {
 	use super::super::super::channel::{self, Indices, SignalType};
 	use super::super::super::tables::LTP_SCALES_Q14;
-	use super::super::super::{Rate, LTP_ORDER, MAX_FRAME_LENGTH, MAX_NB_SUBFR};
+	use super::super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_NB_SUBFR, Rate};
 	use super::super::{Config, FrameControl, MAX_SHAPE_LPC_ORDER};
-	use super::{quantize, State};
+	use super::{State, quantize};
 
 	/// A xorshift generator, so the parameters are reproducible.
 	struct Rng(u32);

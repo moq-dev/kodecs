@@ -3,7 +3,7 @@
 
 use super::celt::{self, Frame, WINDOW};
 use super::packet::{Bandwidth, Mode, Packet, SampleRate, Toc};
-use super::{range, silk, soft_clip, Error};
+use super::{Error, range, silk, soft_clip};
 
 const MAX_5_MS_STEREO: usize = 2 * 48_000 / 200;
 const MAX_10_MS_STEREO: usize = 2 * 48_000 / 100;

@@ -23,7 +23,7 @@ every change.
 The parser's scope is what the 0.1 (cros-codecs-derived) parser took: frames
 and fields (PAFF and MBAFF), 4:0:0 to 4:4:4, bit depths up to 14, SP and SI
 slices, and streams over their level's DPB and side limits, so remuxers such as
-moq-mux derive timestamps for them. Slice groups, data partitions B and C, SVC,
+moq-mux derive timestamps for them. Slice groups (FMO), data partitions B and C, SVC,
 and MVC fail with an error. The decoder's scope is progressive 8-bit 4:2:0 up
 to High profile within its level; it fails every other stream with an error,
 never a guess. Out of scope:
@@ -43,6 +43,13 @@ closing #2 without keeping the plans; leaving it a draft).
 Decided 2026-12-01 (maintainer, /quest-run,
 https://github.com/moq-dev/moq/pull/10054#issuecomment-7297615254): ✅ every
 kodecs crate is named `kodecs-<codec>`, so `k264` is `kodecs-h264`.
+
+Decided 2026-12-01 (maintainer, /quest-run,
+https://github.com/moq-dev/kodecs/pull/18#issuecomment-7318376735): ✅ FMO (slice
+groups) is out of scope, so the conformance set drops FM1_BT_B, FM1_FT_E, and
+FM2_SVA_C (rejected: keep it in scope). No live encoder emits slice groups
+(Constrained Baseline forbids them), FFmpeg and OpenH264 decode none of them, and
+they would add map-unit machinery to the parsers and decoder.
 
 What changed since #2 planned a standalone repository:
 
@@ -168,8 +175,8 @@ Decided 2026-11-28 (maintainer, the second `/quest-plan`), replacing the rest of
 - Milestones: ✅ unparked; the harness and spike start now (rejected: parked
   until picked up, as #1 had them).
 
-The spike proved the approach. The [harness](/quest/m1/kodecs-h264/harness.md)
-builds the tests, and the clean parsers and writer are kodecs-h264's API.
+The spike proved the approach. The harness (`kodecs-h264-harness`, with
+OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.
 [Relicense](/quest/m1/kodecs-h264/relicense.md) moves their remaining users onto them,
 alongside [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1),
 [the real-time encoder](/quest/m2/kodecs-h264/README.md) (m2), and

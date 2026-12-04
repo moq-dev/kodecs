@@ -1,10 +1,10 @@
 //! Opus stream framing and channel layout, from libopus 1.6.1's multistream decoder.
 //! Copyright (c) 2011 Xiph.Org Foundation and Gregory Maxwell.
 
+use super::Error;
 use super::celt;
 use super::decoder::Stream;
 use super::packet::{Packet, SampleRate};
-use super::Error;
 
 /// How a multistream packet's Opus streams map to output channels (RFC 7845 §5.1.1).
 #[derive(Clone, Debug, PartialEq, Eq)]

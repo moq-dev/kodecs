@@ -7,8 +7,8 @@ use super::super::channel::{Coding, SignalType};
 use super::super::fixed::{log2lin, smulbb};
 use super::super::tables::LTP_SCALES_Q14;
 use super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR};
-use super::dsp::{self, max_float, Window, MAX_PREDICTION_POWER_GAIN};
-use super::{ltp, nlsf, pitch, Channel, FrameControl};
+use super::dsp::{self, MAX_PREDICTION_POWER_GAIN, Window, max_float};
+use super::{Channel, FrameControl, ltp, nlsf, pitch};
 use super::{FIND_PITCH_LPC_WIN_MAX, MAX_FIND_PITCH_LPC_ORDER, MAX_SHAPE_LPC_ORDER, SHAPE_LPC_WIN_MAX};
 
 /// `FIND_PITCH_WHITE_NOISE_FRACTION`.

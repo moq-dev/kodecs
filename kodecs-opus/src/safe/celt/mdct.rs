@@ -2,9 +2,9 @@
 //! celt/mdct.c.
 //! Copyright (c) 2007-2008 CSIRO, 2007-2008 Xiph.Org Foundation.
 
-use super::fft::{fft_impl, Cpx};
-use super::tables::{FFT_STATES, MDCT_TWIDDLES, WINDOW};
 use super::OVERLAP;
+use super::fft::{Cpx, fft_impl};
+use super::tables::{FFT_STATES, MDCT_TWIDDLES, WINDOW};
 
 /// The longest MDCT, whose halvings the shorter block sizes are.
 const MAX_N: usize = 1920;

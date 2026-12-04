@@ -3,10 +3,10 @@
 //! tables of silk/pitch_est_tables.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
+use super::super::MAX_NB_SUBFR;
 use super::super::fixed::{rshift_round, sat16, smlawb, smulbb, smulwb};
 use super::super::resampler::ar2;
 use super::super::tables::{CB_LAGS_STAGE2, CB_LAGS_STAGE2_10_MS, CB_LAGS_STAGE3, CB_LAGS_STAGE3_10_MS};
-use super::super::MAX_NB_SUBFR;
 use super::dsp::{energy, float2short, inner_product, log2, short2float};
 use crate::safe::celt::pitch_xcorr;
 

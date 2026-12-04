@@ -7,16 +7,10 @@
 use kodecs_opus_harness::stream::SPECS;
 use kodecs_opus_harness::{Diff, Implementation, Pattern, Version, decode, vectors};
 
-/// Kodecs Opus against its reference, and a comparison of the two C releases.
-const ENCODE_PAIRS: [(Implementation, Version); 2] = [
-	(Implementation::KodecsOpus, Version::V1_3_1),
-	(Implementation::Libopus(Version::V1_6_1), Version::V1_3_1),
-];
+/// Kodecs Opus against the release it ports.
+const ENCODE_PAIRS: [(Implementation, Version); 1] = [(Implementation::KodecsOpus, Version::V1_6_1)];
 
-const DECODE_PAIRS: [(Implementation, Version); 2] = [
-	(Implementation::KodecsOpus, Version::V1_6_1),
-	(Implementation::Libopus(Version::V1_3_1), Version::V1_6_1),
-];
+const DECODE_PAIRS: [(Implementation, Version); 1] = [(Implementation::KodecsOpus, Version::V1_6_1)];
 
 fn main() {
 	let streams: Vec<_> = SPECS.iter().map(|spec| spec.reference()).collect();

@@ -8,7 +8,7 @@ Media crates for Rust that are useful without [MoQ](https://github.com/moq-dev/m
 | [`kodecs-h264`](kodecs-h264) | H.264 bitstream parsing and writing | [crates.io](https://crates.io/crates/kodecs-h264) |
 | [`kodecs-h265`](kodecs-h265) | H.265 bitstream parsing | [crates.io](https://crates.io/crates/kodecs-h265) |
 | [`kodecs-nvenc`](kodecs-nvenc) | NVENC and NVDEC, loaded from the NVIDIA driver at runtime on Linux | [crates.io](https://crates.io/crates/kodecs-nvenc) |
-| [`kodecs-opus`](kodecs-opus) | Safe Rust Opus decoding and c2rust Opus encoding, checked against C libopus by the unpublished [`kodecs-opus-harness`](kodecs-opus-harness) | [crates.io](https://crates.io/crates/kodecs-opus) |
+| [`kodecs-opus`](kodecs-opus) | Opus decoding and encoding in safe Rust from libopus 1.6.1, checked against C libopus by the unpublished [`kodecs-opus-harness`](kodecs-opus-harness) | [crates.io](https://crates.io/crates/kodecs-opus) |
 | [`kodecs-pipewire`](kodecs-pipewire) | PipeWire streaming, registry, and SPA types, loaded at runtime on Linux | Pending first release |
 | [`kodecs-rtmp`](kodecs-rtmp) | RTMP handshake, chunk codec, AMF0, and session state machines | [crates.io](https://crates.io/crates/kodecs-rtmp) |
 | [`kodecs-srt`](kodecs-srt) | Sans-io SRT in live mode: handshakes, retransmission, TSBPD, and statistics | [crates.io](https://crates.io/crates/kodecs-srt) |
@@ -25,6 +25,7 @@ nix develop --command just test   # tests
 nix develop --command just verify # Verus proofs, Linux only
 nix develop --command just ci     # all of the above: what the merge queue runs
 nix develop --command just fix    # fix what the checks can
+nix develop --command just reference  # OpenH264 and FFmpeg (kodecs-h264-reference), which just ci leaves out
 nix develop --command just v4l2   # kodecs-v4l's tests against the vivid virtual camera
 nix develop --command just vaapi  # kodecs-vaapi's tests on each Intel and AMD GPU
 ```

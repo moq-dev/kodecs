@@ -6,8 +6,8 @@ export RUST_BACKTRACE := "1"
 default:
 	just --list
 
-# Download and unpack the hash-pinned inputs inputs.txt lists into the shared cache, skipping
-# any already there. Builds and tests read them offline, and fail without them.
+# Download and unpack the hash-pinned inputs inputs.txt (or the manifest given, `-` for stdin)
+# lists into the shared cache, eight at a time, skipping any already there. Builds and tests read them offline, and fail without them.
 [positional-arguments]
 fetch manifest="inputs.txt":
 	#!/usr/bin/env bash
@@ -17,26 +17,49 @@ fetch manifest="inputs.txt":
 	if command -v cygpath > /dev/null; then
 		home=$(cygpath -u "$USERPROFILE")
 	fi
-	cache=${XDG_CACHE_HOME:-$home/.cache}/kodecs
+	export cache=${XDG_CACHE_HOME:-$home/.cache}/kodecs
 	mkdir -p "$cache"
-	tmp=
-	trap '[[ -z $tmp ]] || rm -rf "$tmp"' EXIT
-	while read -r name sha256 url; do
-		[[ -z $name || $name == \#* || -d $cache/$sha256 ]] && continue
+	fetch() {
+		set -euo pipefail
+		local name=$1 sha256=$2 url=$3
 		echo "fetching $name from $url" >&2
+		# Global, so the trap still sees it as each `bash -c` exits.
 		tmp=$(mktemp -d "$cache/.$sha256.XXXXXX")
+		trap 'rm -rf "$tmp"' EXIT
 		curl -fsSL -o "$tmp/archive" "$url"
 		echo "$sha256  $tmp/archive" | sha256sum -c --quiet
 		mkdir "$tmp/tree"
-		tar -xzf "$tmp/archive" -C "$tmp/tree" --strip-components=1
+		case $url in
+			# Kept packed: the H.264 conformance zips hold gigabytes of encoder traces no test reads.
+			*.zip) mv "$tmp/archive" "$tmp/tree/archive.zip" ;;
+			*) tar -xzf "$tmp/archive" -C "$tmp/tree" --strip-components=1 ;;
+		esac
 		# A concurrent fetch may win the rename; its tree is the same.
 		mv -T "$tmp/tree" "$cache/$sha256" 2> /dev/null || [[ -d $cache/$sha256 ]]
-		rm -rf "$tmp"
-		tmp=
-	done < "$1"
+	}
+	export -f fetch
+	# `-` reads stdin: Git Bash rewrites a /dev/stdin argument before just.exe sees it, and its
+	# /dev/stdin cannot open the pipe just.exe passes on.
+	if [[ $1 == - ]]; then
+		manifest=$(cat)
+	else
+		manifest=$(< "$1")
+	fi
+	# The ITU serves each connection under 1 MB/s, so its archives download in parallel.
+	while read -r name sha256 url; do
+		[[ -z $name || $name == \#* || -d $cache/$sha256 ]] || echo "$name $sha256 $url"
+	done <<< "$manifest" | xargs -r -n 3 -P 8 bash -c 'fetch "$@"' fetch
 
-# Lint, format-check, and compile every crate.
-check: fetch
+# Fetch every input but the H.264 conformance archives (1.6 GB from a slow server), which only
+# kodecs-h264-harness's tests and kodecs-h264-reference read, not builds or fuzz targets.
+[private]
+fetch-builds:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	grep -v '^h264-' inputs.txt | just fetch -
+
+# Lint, format-check, and compile every crate but kodecs-h264-reference (`just reference`).
+check: fetch-builds
 	#!/usr/bin/env bash
 	set -euo pipefail
 	quest check
@@ -48,18 +71,28 @@ check: fetch
 		echo 'use no_run, not ignore, for a doc example that cannot run here' >&2
 		exit 1
 	fi
-	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
+	# No --workspace: the default members leave out kodecs-h264-reference.
+	cargo clippy --all-targets --all-features --locked -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
 	cargo fmt --all --check
 	cargo shear
 	cargo sort --workspace --check
 
-# Run every crate's tests, doctests included.
+# Run every crate's tests, doctests included, but kodecs-h264-reference's (`just reference`).
 test: fetch
 	#!/usr/bin/env bash
 	set -euo pipefail
-	cargo test --workspace --all-targets --all-features --locked
-	cargo test --workspace --doc --all-features --locked
+	cargo test --all-targets --all-features --locked
+	cargo test --doc --all-features --locked
+
+# Lint and test kodecs-h264-reference, which loads OpenH264 and binds libavcodec, so the merge
+# queue leaves it to this recipe and the nightly: it checks both against the conformance
+# streams and replays the differential fuzz target's corpus, in the flake's .#reference shell,
+# which alone builds OpenH264.
+reference: fetch
+	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --locked -- -D warnings
+	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --locked
+	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --locked
 
 # Stream kodecs-v4l's V4L2 capture through the kernel's vivid
 # virtual camera (`sudo modprobe vivid` first); without one the tests fail.
@@ -131,9 +164,10 @@ vaapi:
 		exit 1
 	fi
 
-# Time every bench target with swole: `just bench` alone, `just bench <commit>`
+# Time the default members' bench targets with swole: `just bench` alone, `just bench <commit>`
 # beside that commit's, printing each change. Pass swole's options after the commit, and
-# Cargo's after `--`, such as `just bench main -- -p kodecs-rtmp`.
+# Cargo's after `--`, such as `just bench main -- -p kodecs-rtmp`, or `-- -p kodecs-h264-reference`
+# for OpenH264 and FFmpeg.
 [positional-arguments]
 bench *args: fetch
 	#!/usr/bin/env bash
@@ -141,7 +175,7 @@ bench *args: fetch
 	if [[ -n ${1:-} && $1 != -* ]]; then
 		base=$(git rev-parse --verify --end-of-options "$1^{commit}")
 		if git cat-file -e "$base:inputs.txt" 2>/dev/null; then
-			git show "$base:inputs.txt" | just fetch /dev/stdin
+			git show "$base:inputs.txt" | just fetch -
 		elif git cat-file -e "$base:kodecs-opus-harness" 2>/dev/null; then
 			# Before inputs.txt the baseline loaded libopus from its Nix shell.
 			libraries=$(nix develop "git+file:.?rev=$base&shallow=1" --command \
@@ -171,8 +205,9 @@ verify:
 ci: check test verify
 
 # Fix what the checks can fix themselves.
-fix: fetch
-	cargo clippy --fix --allow-staged --allow-dirty --workspace --all-targets --all-features
+fix: fetch-builds
+	# No --workspace, as in `just check`: kodecs-h264-reference needs the .#reference shell.
+	cargo clippy --fix --allow-staged --allow-dirty --all-targets --all-features
 	cargo shear --fix
 	cargo sort --workspace
 	cargo fmt --all
@@ -186,7 +221,7 @@ release:
 # `just fuzz --minimize amf0` shrinks its corpus. The .#fuzz shell supplies nightly Rust
 # and cargo-fuzz (install both on Windows). `just test` replays regressions on stable.
 [positional-arguments]
-fuzz *args: fetch
+fuzz *args: fetch-builds
 	#!/usr/bin/env bash
 	set -euo pipefail
 	action=run
@@ -235,6 +270,9 @@ fuzz *args: fetch
 		# A child finds the rustup proxy beside cargo-fuzz before searching PATH.
 		export RUSTUP_TOOLCHAIN=nightly
 		fuzz_command=(cargo fuzz)
+	elif [[ $crate == kodecs-h264-reference ]]; then
+		# Its differential target loads OpenH264 and binds libavcodec, from the .#reference shell.
+		fuzz_command=(nix develop .#reference --command "${fuzz_command[@]}")
 	fi
 	# Fat LTO drops sanitizer-coverage globals ASan references; keep symbols for reports.
 	export CARGO_PROFILE_RELEASE_LTO=false

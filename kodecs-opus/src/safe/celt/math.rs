@@ -6,25 +6,17 @@
 //! treat NaN differently.
 
 /// C's `MAX32` in a float build: the first argument when it compares greater.
-pub(super) fn max(a: f32, b: f32) -> f32 {
-	if a > b {
-		a
-	} else {
-		b
-	}
+pub(in crate::safe) fn max(a: f32, b: f32) -> f32 {
+	if a > b { a } else { b }
 }
 
 /// C's `MIN32` in a float build: the first argument when it compares less.
-pub(super) fn min(a: f32, b: f32) -> f32 {
-	if a < b {
-		a
-	} else {
-		b
-	}
+pub(in crate::safe) fn min(a: f32, b: f32) -> f32 {
+	if a < b { a } else { b }
 }
 
 /// `(float)sqrt(x)`, through double as C computes it.
-pub(super) fn sqrt(x: f32) -> f32 {
+pub(in crate::safe) fn sqrt(x: f32) -> f32 {
 	f64::from(x).sqrt() as f32
 }
 

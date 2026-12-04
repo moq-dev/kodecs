@@ -2,8 +2,8 @@
 //! LPC_fit.c, bwexpander.c, and bwexpander_32.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::fixed::{clz32, inverse32_varq, rshift_round, rshift_round64, sat16, smlabb_ovflw, smmul, smulbb, smulww};
 use super::MAX_LPC_ORDER;
+use super::fixed::{clz32, inverse32_varq, rshift_round, rshift_round64, sat16, smlabb_ovflw, smmul, smulbb, smulww};
 
 /// `SILK_FIX_CONST(0.99975, 24)`.
 const A_LIMIT: i32 = 16_773_022;

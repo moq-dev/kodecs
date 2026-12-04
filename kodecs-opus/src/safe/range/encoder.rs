@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::{ilog, low_mask, State, CODE_BOTTOM, CODE_SHIFT, CODE_TOP, MAX_RAW_BITS, SYMBOL_BITS, UINT_BITS};
+use super::{CODE_BOTTOM, CODE_SHIFT, CODE_TOP, MAX_RAW_BITS, SYMBOL_BITS, State, UINT_BITS, ilog, low_mask};
 use crate::Error;
 
 /// An [`Encoder`]'s state, without its buffer.

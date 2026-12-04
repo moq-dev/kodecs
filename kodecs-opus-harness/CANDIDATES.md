@@ -1,11 +1,11 @@
 # Safe Opus candidates
 
 **Historical report.** On 2026-12-01 the maintainer chose path (c), a safe Rust port of
-libopus 1.6.1 staged in `kodecs-opus`. The [Opus safety epic](../quest/m1/opus-safe/README.md)
+libopus 1.6.1 staged in `kodecs-opus`. The [Opus safety epic](https://github.com/moq-dev/kodecs/blob/e81e5906ba5d2a2ea95a9c4dacc0e5def5679a8f/quest/m1/opus-safe/README.md)
 records the decision and rollout. The results and commands below describe the
 [original comparison](https://github.com/moq-dev/kodecs/pull/19).
 
-[The opus-safe epic](../quest/m1/opus-safe/README.md) makes `kodecs-opus` safe by one of four
+[The opus-safe epic](https://github.com/moq-dev/kodecs/blob/e81e5906ba5d2a2ea95a9c4dacc0e5def5679a8f/quest/m1/opus-safe/README.md) makes `kodecs-opus` safe by one of four
 paths. This compares them on what the maintainer picks from: correctness, CPU, binary size, and
 the work to finish and maintain each. Measured 2026-12-01 on x86-64 Linux with this crate's
 harness; [Reproducing](#reproducing) has the commands.
