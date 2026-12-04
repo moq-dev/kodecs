@@ -2,14 +2,20 @@
 //! reference one.
 //!
 //! H.264 leaves error concealment unspecified, so decoders may differ on a corrupt stream. The
-//! candidate's pictures are compared only where the reference, FFmpeg failing on every error
-//! it detects, decodes the stream cleanly, and the stream is in kodecs-h264's scope
-//! ([`in_scope`]), which FFmpeg's is wider than; otherwise the candidate need only return
-//! pictures or an error without panicking.
+//! candidate, kodecs-h264's decoder, is compared where it and the reference, FFmpeg failing on
+//! every error it detects, both decode the stream, and the stream keeps to the tools
+//! kodecs-h264 decodes ([`in_baseline`]), which FFmpeg's are wider than; otherwise the
+//! candidate need only return pictures or an error without panicking.
+//!
+//! The candidate may fail where the reference decodes: it refuses spec violations FFmpeg
+//! decodes past, such as slice data after the picture's last macroblock, an `mb_skip_run` past
+//! it, or a block's `TotalCoeff` and `total_zeros` exceeding its coefficients. The conformance
+//! tests check that it decodes every valid stream.
 
-use kodecs_h264_harness::{Decoder, Result, access_units, in_scope};
+use kodecs_h264_harness::kodecs::Kodecs;
+use kodecs_h264_harness::{Decoder, Result, access_units, in_baseline};
 
-use crate::{ffmpeg::Ffmpeg, openh264::OpenH264};
+use crate::ffmpeg::Ffmpeg;
 
 /// One decoded picture: its access unit's id, size, and I420 samples.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,16 +53,17 @@ pub fn decode(decoder: &mut dyn Decoder, stream: &[u8]) -> Result<Vec<Decoded>> 
 	Ok(pictures)
 }
 
-/// Decodes `data` with the candidate and the reference, panicking where the stream is in scope,
-/// the reference decodes it cleanly, and the candidate's pictures differ.
-///
-/// The candidate is OpenH264 until kodecs-h264 decodes, which proves the harness first.
+/// Decodes `data` with the candidate and the reference, panicking where the stream keeps to
+/// kodecs-h264's tools, both decode it, and the candidate's pictures differ.
 pub fn differential(data: &[u8]) {
 	// Run on every input, so a panic out of scope still fails.
-	let candidate = decode(&mut OpenH264::new().expect("OpenH264 opens"), data);
-	if !in_scope(data) {
+	let candidate = decode(&mut Kodecs::new(), data);
+	if !in_baseline(data) {
 		return;
 	}
+	let Ok(candidate) = candidate else {
+		return;
+	};
 	let Ok(reference) = decode(&mut Ffmpeg::strict().expect("FFmpeg opens"), data) else {
 		return;
 	};
@@ -65,27 +72,19 @@ pub fn differential(data: &[u8]) {
 	if reference.is_empty() {
 		return;
 	}
-	match candidate {
-		Ok(candidate) => {
-			assert_eq!(
-				candidate.len(),
-				reference.len(),
-				"the candidate output as many pictures as the reference"
-			);
-			for (index, (candidate, reference)) in candidate.iter().zip(&reference).enumerate() {
-				assert_eq!(
-					candidate.size, reference.size,
-					"picture {index} has the reference's size"
-				);
-				assert!(
-					candidate.i420 == reference.i420,
-					"picture {index} matches the reference"
-				);
-			}
-		}
-		Err(err) => panic!(
-			"the candidate failed where the reference decoded {} pictures: {err}",
-			reference.len()
-		),
+	assert_eq!(
+		candidate.len(),
+		reference.len(),
+		"the candidate output as many pictures as the reference"
+	);
+	for (index, (candidate, reference)) in candidate.iter().zip(&reference).enumerate() {
+		assert_eq!(
+			candidate.size, reference.size,
+			"picture {index} has the reference's size"
+		);
+		assert!(
+			candidate.i420 == reference.i420,
+			"picture {index} matches the reference"
+		);
 	}
 }

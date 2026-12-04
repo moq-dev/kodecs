@@ -12,6 +12,7 @@
 use std::time::Instant;
 
 use kodecs_h264_harness::conformance::{self, Archive};
+use kodecs_h264_harness::kodecs::Kodecs;
 use kodecs_h264_harness::{AccessUnits, Decoder, access_units};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, openh264::OpenH264};
 use swole::{Counter, bench};
@@ -26,6 +27,9 @@ const CLIPS: [&str; 6] = [
 	"HCAFR4_HHI_A",
 	"MV1_BRCM_D",
 ];
+
+/// The clips above that kodecs-h264 decodes: Constrained Baseline.
+const BASELINE: [&str; 2] = ["BA1_FT_C", "CI1_FT_B"];
 
 static LATENCY: Counter = Counter::new("latency_ns");
 static LATENCY_MAX: Counter = Counter::new("latency_max_ns");
@@ -82,6 +86,11 @@ fn decode(mut decoder: impl Decoder, clip: &Clip) -> usize {
 	LATENCY_MAX.add(worst);
 	DELAY_MAX.add(delay as u64);
 	pictures
+}
+
+#[bench(args = BASELINE, setup = clip, items = units)]
+fn kodecs(clip: &Clip) -> usize {
+	decode(Kodecs::new(), clip)
 }
 
 #[bench(args = CLIPS, setup = clip, items = units)]
