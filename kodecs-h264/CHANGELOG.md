@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.2.2...kodecs-h264-v0.3.0) - 2026-12-04
+
+### Added
+
+- *(kodecs-h264)* [**breaking**] parse 0.1's scope again and check decoder scope apart ([#118](https://github.com/moq-dev/kodecs/pull/118))
+
 ### Changed
 
 - **Breaking:** the parsers take what 0.1's did again: field pictures and MBAFF, 4:0:0 to 4:4:4, bit depths up
