@@ -38,7 +38,24 @@ videotoolbox)
 	# 1080p Baseline stream codes one slice.
 	variants=("${variants[@]/baseline-1080p-slices/baseline-1080p}")
 	;;
-x264 | nvenc) ;;
+nvenc)
+	# Nix's FFmpeg finds the NVIDIA driver itself only on NixOS; elsewhere it gets the host's
+	# driver libraries alone, as `just nvidia` does, since the whole host directory can shadow the
+	# shell's libc.
+	if [[ ! -e /etc/NIXOS ]]; then
+		driver_dir=$(mktemp -d)
+		trap 'rm -rf -- "$driver_dir"' EXIT
+		for library in libcuda.so.1 libnvidia-encode.so.1; do
+			if [[ ! -f /usr/lib/x86_64-linux-gnu/$library ]]; then
+				echo "missing NVIDIA driver library /usr/lib/x86_64-linux-gnu/$library" >&2
+				exit 1
+			fi
+			ln -s "/usr/lib/x86_64-linux-gnu/$library" "$driver_dir/$library"
+		done
+		export LD_LIBRARY_PATH=$driver_dir
+	fi
+	;;
+x264) ;;
 *)
 	echo "$usage" >&2
 	exit 1
@@ -62,8 +79,9 @@ for source in camera screen; do
 		rc=(-b:v "${kbps}k" -maxrate "${kbps}k" -bufsize "${kbps}k" -g "$keyint" -bf "$bframes")
 		case $encoder in
 		x264)
-			# One thread, so the stream does not depend on the host's core count.
-			args=(--quiet --no-progress --threads 1 --preset veryfast --profile "$profile"
+			# One thread and CPU-independent algorithms, so the stream depends on neither the host's
+			# core count nor its instruction set.
+			args=(--quiet --no-progress --threads 1 --cpu-independent --preset veryfast --profile "$profile"
 				--bitrate "$kbps" --vbv-maxrate "$kbps" --vbv-bufsize "$kbps" --keyint "$keyint" --bframes "$bframes")
 			[[ $profile == high ]] || args+=(--tune zerolatency)
 			[[ -z $slices ]] || args+=(--slice-max-size 1200)
