@@ -195,3 +195,17 @@ fn sixteen_bit_icdf_accepts_frequencies_above_a_byte() {
 		assert_eq!(decoder.icdf(&TABLE, 10), index);
 	}
 }
+
+#[test]
+fn icdf_assigns_division_remainder_to_the_first_symbol() {
+	const TABLE: [u8; 3] = [128, 100, 0];
+	let mut buf = [0; 4];
+	let mut encoder = Encoder::new(&mut buf);
+	// A ternary symbol leaves a range that is not divisible by the table's total. The remainder,
+	// 42, goes to the first symbol as libopus gives it, so symbol 1 keeps exactly (128 - 100) *
+	// (range >> 7). The bytes are C libopus 1.6.1's.
+	Operation::Interval { symbol: 1, total: 3 }.encode(&mut encoder);
+	encoder.icdf(1, &TABLE, 7);
+	assert_eq!(encoder.range(), 28 * (715_827_882 >> 7));
+	assert_eq!(encoder.finish().unwrap(), [88, 0, 0, 0]);
+}

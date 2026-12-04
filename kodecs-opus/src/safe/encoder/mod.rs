@@ -231,9 +231,10 @@ impl Encoder {
 	}
 
 	/// Target `bitrate` bits per second, clamped to what the configuration can code,
-	/// 500 to 750,000 per channel.
+	/// 500 to 750,000 per channel. Zero and values past `i32::MAX`, which libopus cannot take,
+	/// are errors.
 	pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
-		if bitrate == 0 {
+		if bitrate == 0 || i32::try_from(bitrate).is_err() {
 			return Err(Error::BadArg);
 		}
 		let max = 750_000 * self.channels as u32;
@@ -271,6 +272,9 @@ impl Encoder {
 	}
 
 	/// Forget all history, as if newly created, keeping every setting.
+	///
+	/// Like libopus 1.6.1, a stereo encoder that once switched to mono within a 40 ms or longer
+	/// packet stays mono, even across a reset; create a new encoder to code stereo again.
 	pub fn reset(&mut self) -> Result<(), Error> {
 		self.analysis.reset();
 		self.celt.reset();
@@ -288,9 +292,11 @@ impl Encoder {
 			return Err(Error::BadArg);
 		}
 		let frame_size = pcm.len() / self.channels;
+		// Every rate divides by 400, so these are exact, and nothing multiplies the caller's length.
 		let fs = self.fs as usize;
-		let valid = [400, 200, 100, 50, 25].iter().any(|&rate| rate * frame_size == fs)
-			|| (3..=6).any(|frames| 50 * frame_size == frames * fs);
+		let valid = [1, 2, 4, 8, 16, 24, 32, 40, 48]
+			.iter()
+			.any(|&n| n * fs / 400 == frame_size);
 		if !valid {
 			return Err(Error::BadArg);
 		}
@@ -1571,5 +1577,10 @@ mod tests {
 		// 120 ms is the longest frame Opus codes.
 		assert!(encoder.encode_float(&[0.0; 5760 * 2], &mut packet).is_ok());
 		assert_eq!(encoder.encode_float(&[0.0; 960 * 2], &mut []), Err(Error::BadArg));
+
+		// A rejected bitrate keeps the last one.
+		encoder.set_bitrate(64_000).unwrap();
+		assert_eq!(encoder.set_bitrate(i32::MAX as u32 + 1), Err(Error::BadArg));
+		assert_eq!(encoder.bitrate(), Ok(64_000));
 	}
 }

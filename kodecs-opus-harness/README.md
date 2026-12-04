@@ -15,6 +15,8 @@ the safe Rust port.
   clean, through isolated, burst, and long losses, across a reset, and with an output gain.
 - `tests/encode.rs`: kodecs-opus encodes moq-audio's settings into the same packets as C
   libopus 1.6.1.
+- `tests/encode_random.rs`: random rates, channels, frame durations, bitrates, tunings, packet
+  buffers, gains, and resets encode into the same packets as C libopus 1.6.1, or fail alike.
 - `tests/vectors.rs`: kodecs-opus passes RFC 8251's test vectors under `opus_compare`, mono and
   stereo, and decodes them exactly as C libopus 1.6.1 does.
 - `libopus::packet_tests`: public packet helpers match libopus 1.6.1 on frame sizes and duration.
