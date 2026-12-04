@@ -14,7 +14,3 @@ safety proofs still hold.
   with range and offset kept in registers, and coefficient significance maps
   decoded in batches. Measure against ffmpeg's `h264` on the CABAC-heavy clips
   before moving on.
-
-## Required
-
-- [Baseline](/quest/m1/kodecs-h264/decoder/baseline.md) - the decoding core this extends
