@@ -16,6 +16,7 @@ compression is reported against x264 and OpenH264 on intra-only settings.
   mirrors the reader the same way, so each syntax element exists once.
 - Put kodecs-h264 behind kodecs-h264-harness's `Encoder` trait and into
   `kodecs_h264_reference::lineup` and `tests/encode.rs`, so `just reference` checks its
-  streams and `just compression` and the encode bench report it.
+  streams and `just compression` and the encode bench report it. Gating it on its own last run,
+  and returning the encode bench to Nightly, is https://github.com/moq-dev/kodecs/issues/150.
 - Scalar kernels first, through the same dispatch table and scalar-twin tests
   as the decoder; [encoder speed](/quest/m2/kodecs-h264/speed.md) adds SIMD.

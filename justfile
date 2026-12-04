@@ -215,6 +215,11 @@ bench *args:
 		base=$(git rev-parse --verify --end-of-options "$1^{commit}")
 	fi
 	just fetch-bench "$base"
+	# kodecs-h264-reference's encode bench reads the raw sources, which fetch-bench leaves out
+	# of Nightly's inputs cache.
+	if [[ " $* " == *encode-bench* || " $* " == *" --all-features "* ]]; then
+		just fetch
+	fi
 	if [[ -n $base ]] && ! git cat-file -e "$base:inputs.txt" 2>/dev/null; then
 		if git cat-file -e "$base:kodecs-opus-harness" 2>/dev/null; then
 			# Before inputs.txt the baseline loaded libopus from its Nix shell.

@@ -2,7 +2,8 @@
 //! `just bench -- -p kodecs-h264-reference --features encode-bench --bench encode`: x264 and
 //! OpenH264 on one thread, and on every core the host has, x264 with sliced threads
 //! (`zerolatency`'s default, rows of their own since they trade compression for latency), with
-//! threads by frame at `veryfast`, and OpenH264 with a slice a thread. Compression, which is deterministic per build, is `just compression`'s.
+//! threads by frame at `veryfast`, and OpenH264 with a slice a thread, on up to the four threads
+//! it supports. Compression, which is deterministic per build, is `just compression`'s.
 //!
 //! A call encodes a source whole at its ladder's third bitrate, timing frames per second as
 //! swole times any benchmark. It also records each frame's latency from the call that fed it:
@@ -20,6 +21,7 @@ use kodecs_h264_harness::Encoder;
 use kodecs_h264_harness::encode::Settings;
 use kodecs_h264_harness::source::{self, Source};
 use kodecs_h264_reference::lineup::{self, Codec, PRESETS, Threads};
+use kodecs_h264_reference::openh264;
 use kodecs_h264_reference::x264::Preset;
 use swole::{Counter, bench};
 
@@ -60,7 +62,7 @@ fn cases() -> Vec<Case> {
 			Threads::All,
 		);
 		add(Codec::OpenH264, Threads::One);
-		add(Codec::OpenH264, Threads::All);
+		add(Codec::OpenH264, Threads::AtMost(openh264::MAX_THREADS));
 	}
 	cases
 }

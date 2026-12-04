@@ -70,6 +70,8 @@ pub enum Threads {
 	One,
 	/// A thread per core.
 	All,
+	/// A thread per core, up to this many.
+	AtMost(usize),
 }
 
 impl Threads {
@@ -78,23 +80,25 @@ impl Threads {
 		match self {
 			Self::One => 1,
 			Self::All => available_parallelism().map_or(1, |n| n.get()),
+			Self::AtMost(most) => Self::All.count().min(most),
 		}
 	}
 }
 
 impl fmt::Display for Threads {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.write_str(match self {
-			Self::One => "1",
-			Self::All => "all",
-		})
+		match self {
+			Self::One => f.write_str("1"),
+			Self::All => f.write_str("all"),
+			Self::AtMost(_) => write!(f, "{}", self.count()),
+		}
 	}
 }
 
 /// The bitrates a source's curve takes, in bits per second per pixel of a frame: the camera's
 /// from 1 to 5 Mbit/s at 720p; the screen's, whose mostly still text the encoders code in far
 /// fewer bits, from 0.14 to 0.8, below where they stop spending what they are given; and the
-/// slides', from 0.3 to 4.8, since a one-frame rate buffer starves x264's picture at each slide
+/// slides', from 0.28 to 4.4, since a one-frame rate buffer starves x264's picture at each slide
 /// change while OpenH264, which has none, overshoots, and lower rungs leave their curves no
 /// quality in common.
 ///

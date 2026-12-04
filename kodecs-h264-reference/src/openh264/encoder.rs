@@ -14,8 +14,11 @@ use kodecs_h264_harness::{Error, Picture, Result};
 
 use super::library;
 
+/// The most threads OpenH264's encoder codes on, its `MAX_THREADS_NUM`.
+pub const MAX_THREADS: usize = 4;
+
 /// An OpenH264 encoder in its real-time camera mode, Constrained Baseline. With more than one
-/// thread, it codes a slice per thread, as it can only thread slices.
+/// thread, up to [`MAX_THREADS`], it codes a slice per thread, as it can only thread slices.
 pub struct Encoder {
 	encoder: *mut ISVCEncoder,
 	/// Whether `InitializeExt` succeeded, so `Drop` must `Uninitialize`.
@@ -69,6 +72,13 @@ impl Encoder {
 		let (num, den) = settings.fps;
 		let fps = num as f32 / den as f32;
 		let bitrate = int(settings.bitrate as usize)?;
+		// OpenH264 clamps its threads to MAX_THREADS_NUM, so more would code that many slices on four.
+		if settings.threads > MAX_THREADS {
+			return Err(Error::Unsupported(format!(
+				"{} threads: OpenH264 codes on at most {MAX_THREADS}",
+				settings.threads
+			)));
+		}
 		let threads = u16::try_from(settings.threads).map_err(|_| Error::Unsupported("over 65535 threads".into()))?;
 		params.iUsageType = CAMERA_VIDEO_REAL_TIME;
 		params.iPicWidth = int(settings.width)?;
@@ -79,8 +89,10 @@ impl Encoder {
 		params.fMaxFrameRate = fps;
 		params.iTemporalLayerNum = 1;
 		params.iSpatialLayerNum = 1;
-		// No IDR after the first, and every frame coded: a skipped frame would leave its picture out.
+		// No IDR after the first, at a period or a scene cut, and every frame coded: a skipped frame
+		// would leave its picture out.
 		params.uiIntraPeriod = 0;
+		params.bEnableSceneChangeDetect = false;
 		params.bEnableFrameSkip = false;
 		params.eSpsPpsIdStrategy = CONSTANT_ID;
 		// H.264's whole QP range, as x264 has by default: given none, OpenH264 caps QP at 42, so

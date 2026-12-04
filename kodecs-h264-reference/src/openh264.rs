@@ -23,7 +23,7 @@ use kodecs_h264_harness::{Decoder, Error, Picture, Plane, Result};
 
 mod encoder;
 
-pub use encoder::Encoder;
+pub use encoder::{Encoder, MAX_THREADS};
 
 /// An OpenH264 decoder on one thread, with error concealment off.
 pub struct OpenH264 {

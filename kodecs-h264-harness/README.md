@@ -25,7 +25,8 @@ without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.tx
 - The raw sources, `source-camera`, `source-screen`, and `source-slides`, are 60 frames each at
   1080p and 720p as y4m: frames 6500 to 6559 of "Tears of Steel", (CC) Blender Foundation |
   mango.blender.org, under CC BY 3.0, and screen captures of an editor and of slide changes
-  recorded for them, under CC0 1.0.
+  recorded for them, under CC0 1.0. The encoders read all three; the decoder clips below come
+  from the camera and screen sources.
   [`clips/sources.sh`](clips/sources.sh) made them, and only an explicit `just fetch` downloads
   them.
 - [`clips/encode.sh`](clips/encode.sh) encodes each as live streams at Baseline 720p, Baseline

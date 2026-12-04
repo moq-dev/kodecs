@@ -31,8 +31,8 @@ stays within the frame budget without a long quality dip.
   bits on edges rather than flat regions.
 - The harness's raw sources cover scrolling text and an editor (`source-screen`) and slide
   changes (`source-slides`). Add a game capture the same way, with
-  `kodecs-h264-harness/clips/sources.sh` and `upload.sh`, from a game whose art licence allows
-  redistribution.
+  `kodecs-h264-harness/clips/sources.sh` and `upload.sh` and a bitrate ladder in
+  `kodecs_h264_reference::lineup::ladder`, from a game whose art licence allows redistribution.
 - Detect a scene cut (a slide change) from the damage area or a cheap
   difference, and let [rate control](/quest/m2/kodecs-h264/rate.md) spread the
   cost across the next frames instead of one oversized frame.

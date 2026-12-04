@@ -230,8 +230,10 @@ impl kodecs_h264_harness::Encoder for Encoder {
 	}
 
 	fn receive(&mut self) -> Result<Option<Chunk<'_>>> {
+		// x264 can return nothing while it rotates past idle frame threads, so keep draining while
+		// it still holds frames.
 		// SAFETY: the encoder is open.
-		if self.ready.is_none() && self.flushing && unsafe { sys::x264_encoder_delayed_frames(self.encoder) } > 0 {
+		while self.ready.is_none() && self.flushing && unsafe { sys::x264_encoder_delayed_frames(self.encoder) } > 0 {
 			self.encode(null_mut())?;
 		}
 		let Some(id) = self.ready.take() else {
