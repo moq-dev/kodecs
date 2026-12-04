@@ -215,6 +215,38 @@ fn lower_input_rates_upsample() {
 	assert_eq!(encoder.encode(&pcm[..100], 100, enc), Err(Error::BadArg));
 }
 
+/// Narrow band ranges encode, even above the tonality analysis's leak bands, and reversed
+/// ranges or impossible frame sizes are rejected.
+#[test]
+fn band_ranges_and_bad_arguments() {
+	let pcm = signal(Kind::Noise, 1);
+	let pcm = &pcm[..960];
+	let mut buf = [0u8; 1275];
+	for (start, end) in [(0, 3), (20, 21)] {
+		let mut encoder = Encoder::new(SampleRate::Hz48000, 1).expect("valid encoder");
+		encoder.set_start_band(start);
+		encoder.set_end_band(end);
+		encoder.set_analysis(Some(Analysis {
+			tonality: 0.5,
+			tonality_slope: 0.0,
+			activity: 1.0,
+			bandwidth: 20,
+			max_pitch_ratio: 1.0,
+			leak_boost: [64; LEAK_BANDS],
+		}));
+		let enc = range::Encoder::new(&mut buf);
+		encoder.encode(pcm, 960, enc).expect("encodes");
+	}
+
+	let mut encoder = Encoder::new(SampleRate::Hz24000, 1).expect("valid encoder");
+	let enc = range::Encoder::new(&mut buf);
+	assert_eq!(encoder.encode(pcm, usize::MAX / 2 + 241, enc), Err(Error::BadArg));
+	encoder.set_start_band(17);
+	encoder.set_end_band(17);
+	let enc = range::Encoder::new(&mut buf);
+	assert_eq!(encoder.encode(pcm, 480, enc), Err(Error::BadArg));
+}
+
 /// At the same rate, quality stays within 3 dB of the c2rust libopus 1.3.1 encoder's CELT
 /// mode, which adds its own tonality analysis.
 #[test]

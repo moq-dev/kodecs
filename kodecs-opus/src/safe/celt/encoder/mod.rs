@@ -214,7 +214,8 @@ impl Encoder {
 
 	/// Code bands below `end`, limiting the bandwidth.
 	pub(crate) fn set_end_band(&mut self, end: usize) {
-		assert!((1..=BANDS).contains(&end), "end band {end} out of range");
+		// libopus also takes 1 and 2, then reads before its band energies in dynamic allocation.
+		assert!((3..=BANDS).contains(&end), "end band {end} out of range");
 		self.end = end;
 	}
 
@@ -286,7 +287,8 @@ impl Encoder {
 
 	/// Encode `frame_size` samples per channel of interleaved `pcm` at the input rate into
 	/// `enc`, after anything already coded there, filling at most its buffer and 1275
-	/// bytes. Returns the finished frame.
+	/// bytes. Returns the finished frame. Panics, where libopus asserts, if what `enc`
+	/// already holds overflows the frame's size cap; Opus only puts SILK's hybrid bytes there.
 	pub(crate) fn encode<'a>(
 		&mut self,
 		pcm: &[f32],
@@ -298,10 +300,13 @@ impl Encoder {
 		let ci = c as i32;
 		let start = self.start;
 		let end = self.end;
+		if start >= end {
+			return Err(Error::BadArg);
+		}
 		let hybrid = start != 0;
 		let upsample = self.upsample;
 
-		let frame_size = frame_size * upsample;
+		let frame_size = frame_size.checked_mul(upsample).ok_or(Error::BadArg)?;
 		let lm = (0..=MAX_LM)
 			.find(|&lm| SHORT_MDCT_SIZE << lm == frame_size)
 			.ok_or(Error::BadArg)?;

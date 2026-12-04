@@ -698,7 +698,7 @@ pub(super) fn dynalloc_analysis(d: &Dynalloc) -> Boosts {
 		}
 	}
 	if let Some(analysis) = analysis {
-		let leak = start..LEAK_BANDS.min(end);
+		let leak = start.min(LEAK_BANDS)..end.min(LEAK_BANDS);
 		for (f, &boost) in follower[leak.clone()].iter_mut().zip(&analysis.leak_boost[leak]) {
 			*f += (1.0 / 64.0) * f32::from(boost);
 		}
