@@ -342,6 +342,7 @@ impl Decoder {
 			poc: building.poc as i32,
 			direct_spatial: header.direct_spatial_mv_pred,
 			direct_8x8: building.sps.direct_8x8_inference,
+			mv_range: slice::mv_range(building.sps.level),
 			weighting,
 			last_qp_delta: 0,
 			mvd_ctx: [[[0; 2]; 16]; 2],
@@ -437,7 +438,11 @@ impl Decoder {
 						0
 					};
 				match frame_order(sps, offset, frame_num, true, false, [0, 0]) {
-					Some((top, bottom)) => i32::try_from(top.min(bottom)).map_err(|_| Error::Range),
+					// Both fields' counts are 32-bit (8.2.1), as for a coded frame.
+					Some((top, bottom)) => match (i32::try_from(top), i32::try_from(bottom)) {
+						(Ok(top), Ok(bottom)) => Ok(top.min(bottom)),
+						_ => Err(Error::Range),
+					},
 					None => Ok(0),
 				}
 			})?;

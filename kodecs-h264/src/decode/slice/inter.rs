@@ -1,7 +1,7 @@
 //! Inter prediction: motion vectors from their predictors and differences (8.4.1), direct
 //! prediction (8.4.1.2), and the weighted samples of one or two references (8.4.2).
 
-use super::{Around, Motion, Shape, Slice, Weighting, blk_index, check_mv, part8};
+use super::{Around, Motion, Shape, Slice, Weighting, blk_index, part8};
 use crate::decode::macroblock::{Kind, Mb, sub_partitions};
 use crate::decode::mc::{self, PAD, Plane};
 use crate::decode::refs::Ref;
@@ -125,7 +125,7 @@ impl<'a> Slice<'a> {
 			let r = refs[l] as i8;
 			let mvp = self.mvp(around, motion, l, x, y, w, r.into(), shape);
 			let v = [mvp[0] + mvd[l][0], mvp[1] + mvd[l][1]];
-			check_mv(v)?;
+			self.check_mv(v)?;
 			ref_idx[l] = r;
 			mv[l] = v;
 			for by in y..y + h {
@@ -328,8 +328,8 @@ impl<'a> Slice<'a> {
 						let mv0 = mv_col.map(|v| (scale * v + 128) >> 8);
 						[mv0, [mv0[0] - mv_col[0], mv0[1] - mv_col[1]]]
 					};
-					check_mv(mv[0])?;
-					check_mv(mv[1])?;
+					self.check_mv(mv[0])?;
+					self.check_mv(mv[1])?;
 					([r0 as i8, 0], mv)
 				}
 			};

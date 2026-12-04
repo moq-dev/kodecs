@@ -12,7 +12,7 @@ use super::refs::Ref;
 use super::state::Mbs;
 use super::tables::chroma_qp;
 use super::transform;
-use crate::syntax::{BitReader, Error, SliceType, WeightTable};
+use crate::syntax::{BitReader, Error, Level, SliceType, WeightTable};
 
 /// How inter predictions are weighted (8.4.2.3).
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +55,8 @@ pub struct Slice<'a> {
 	pub direct_spatial: bool,
 	/// `direct_8x8_inference_flag`.
 	pub direct_8x8: bool,
+	/// The level's motion vector range, from [`mv_range`].
+	pub mv_range: [(i32, i32); 2],
 	/// How predictions are weighted.
 	pub weighting: Weighting<'a>,
 	/// `mb_qp_delta` of the previous macroblock in the slice, 0 where it had none.
@@ -103,6 +105,16 @@ fn part8(x: usize, y: usize) -> usize {
 }
 
 impl Slice<'_> {
+	/// Fails a motion vector outside the level's range.
+	fn check_mv(&self, mv: [i32; 2]) -> Result<(), Error> {
+		for (v, (min, max)) in mv.into_iter().zip(self.mv_range) {
+			if v < min || v > max {
+				return Err(Error::Range);
+			}
+		}
+		Ok(())
+	}
+
 	/// Decodes CAVLC slice data after the header in `r`, from macroblock `first`, returning the
 	/// address after its last macroblock.
 	pub fn decode_cavlc(&mut self, r: &mut BitReader) -> Result<usize, Error> {
@@ -311,7 +323,7 @@ impl Slice<'_> {
 			} else {
 				self.mvp(&around, &motion, 0, 0, 0, 4, 0, Shape::Other)
 			};
-			check_mv(mv)?;
+			self.check_mv(mv)?;
 			motion.mv[0] = [mv; 16];
 			motion.ref_idx[0] = [0; 4];
 			self.predict(addr, 0, 0, 4, 4, [0, -1], [mv, [0, 0]])?;
@@ -533,16 +545,14 @@ enum Shape {
 
 /// Each motion vector component's range in quarter samples: horizontal [-2048, 2047.75] and
 /// vertical [-512, 511.75] luma samples, the widest of any level (Table A-1).
-const MV_RANGE: [(i32, i32); 2] = [(-8192, 8191), (-2048, 2047)];
-
-/// Fails a motion vector outside every level's range.
-fn check_mv(mv: [i32; 2]) -> Result<(), Error> {
-	for (v, (min, max)) in mv.into_iter().zip(MV_RANGE) {
-		if v < min || v > max {
-			return Err(Error::Range);
-		}
+/// The motion vector range of a level, horizontal then vertical, in quarter samples (Table A-1,
+/// A.3.1): levels 6 and up widen both axes to [-8192, 8191.75] samples. Below, levels 3.1 and up
+/// set the vertical range, which lower levels narrow but the decoder doesn't hold them to.
+pub fn mv_range(level: Level) -> [(i32, i32); 2] {
+	match level {
+		Level::L6 | Level::L6_1 | Level::L6_2 => [(-32768, 32767); 2],
+		_ => [(-8192, 8191), (-2048, 2047)],
 	}
-	Ok(())
 }
 
 /// Adds a scaled 4x4 block's inverse transform to the prediction at (`x`, `y`) of `plane`.

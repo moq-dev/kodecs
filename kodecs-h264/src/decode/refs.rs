@@ -632,7 +632,12 @@ impl Dpb {
 				} else {
 					no_wrap
 				};
-				(self.short_by_pic_num(cur, pic_num)?, pic_num, false)
+				let frame = self.short_by_pic_num(cur, pic_num)?;
+				// No command may name a frame a gap implied (8.2.5.2).
+				if self.frames[frame].pic.is_none() {
+					return Err(Error::Reference);
+				}
+				(frame, pic_num, false)
 			} else {
 				(self.long_by_index(m.value)?, m.value as i64, true)
 			};
@@ -1298,6 +1303,12 @@ mod tests {
 		assert_eq!(
 			held.lists_b(&cur, 6, false, 3, 3, None, None),
 			Ok((vec![Some(2), Some(0), Some(1)], vec![Some(1), Some(2), Some(0)]))
+		);
+		// No modification may name the inferred frame, PicNum 1.
+		let inferred = [Modification { idc: 0, value: 1 }];
+		assert_eq!(
+			held.lists_b(&cur, 6, false, 3, 3, Some(&inferred), None),
+			Err(Error::Reference)
 		);
 		// Under type 0 the inferred frame stays out, every frame precedes the current
 		// picture, and list 1 swaps.

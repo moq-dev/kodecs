@@ -371,8 +371,9 @@ impl<'a> Engine<'a> {
 		if prefix == 9 {
 			abs += self.exp_golomb(3)?;
 		}
-		// Each component of a vector lies within [-8192, 8191], so a difference within twice that.
-		if abs > 16384 {
+		// Each component of a vector lies within [-32768, 32767] at any level, so a difference
+		// within twice that.
+		if abs > 65535 {
 			return Err(Error::Range);
 		}
 		Ok(if self.bypass() { -(abs as i32) } else { abs as i32 })

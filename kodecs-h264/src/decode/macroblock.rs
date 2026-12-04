@@ -274,8 +274,10 @@ fn ref_idx(r: &mut BitReader, refs: u8) -> Result<u8, Error> {
 		final(r).wf(),
 ))]
 fn mvd(r: &mut BitReader) -> Result<[i32; 2], Error> {
-	let x = r.read_se_bounded(-16384, 16383)?;
-	let y = r.read_se_bounded(-16384, 16383)?;
+	// Each component of a vector lies within [-32768, 32767] at any level, so a difference
+	// within twice that.
+	let x = r.read_se_bounded(-65535, 65535)?;
+	let y = r.read_se_bounded(-65535, 65535)?;
 	Ok([x, y])
 }
 
