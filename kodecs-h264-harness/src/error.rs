@@ -16,7 +16,7 @@ pub enum Error {
 	#[error("unsupported picture: {0}")]
 	Unsupported(String),
 
-	/// A conformance archive is not where `just fetch` puts it.
+	/// An input is not where `just fetch` puts it, or `/inputs.txt` lists no such input.
 	#[error("{0}")]
 	Missing(String),
 

@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use crate::{AccessUnits, Decoder, Error, Result, access_units};
+use crate::{AccessUnits, Decoder, Error, Result, access_units, inputs};
 
 /// One conformance stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,24 +44,6 @@ pub fn stream(name: &str) -> Option<Stream> {
 	streams().into_iter().find(|stream| stream.name == name)
 }
 
-/// Where `just fetch` keeps input `name` of `/inputs.txt`: `<cache>/<sha256>`, under
-/// `${XDG_CACHE_HOME:-~/.cache}/kodecs`, as the justfile computes it.
-fn input(name: &str) -> Result<PathBuf> {
-	let sha256 = include_str!("../../inputs.txt")
-		.lines()
-		.filter(|line| !line.starts_with('#'))
-		.map(|line| line.split_whitespace())
-		.find_map(|mut fields| (fields.next() == Some(name)).then(|| fields.next()).flatten())
-		.ok_or_else(|| Error::Missing(format!("inputs.txt lists no {name}")))?;
-	let cache = match std::env::var_os("XDG_CACHE_HOME") {
-		Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-		_ => std::env::home_dir()
-			.ok_or_else(|| Error::Missing("no home directory for the input cache".into()))?
-			.join(".cache"),
-	};
-	Ok(cache.join("kodecs").join(sha256))
-}
-
 /// A conformance archive.
 #[derive(Debug, Clone)]
 pub struct Archive {
@@ -74,13 +56,7 @@ pub struct Archive {
 impl Archive {
 	/// Opens `stream`'s archive, input `h264-<name>`, where `just fetch` downloaded it.
 	pub fn open(stream: Stream) -> Result<Self> {
-		let path = input(&format!("h264-{}", stream.name))?.join("archive.zip");
-		if !path.is_file() {
-			return Err(Error::Missing(format!(
-				"{} is missing: run `just fetch`",
-				path.display()
-			)));
-		}
+		let path = inputs::find(&format!("h264-{}", stream.name))?.file("archive.zip")?;
 		Ok(Self { stream, path })
 	}
 

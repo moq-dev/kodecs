@@ -32,6 +32,8 @@ fetch manifest="inputs.txt":
 		case $url in
 			# Kept packed: the H.264 conformance zips hold gigabytes of encoder traces no test reads.
 			*.zip) mv "$tmp/archive" "$tmp/tree/archive.zip" ;;
+			# A bare stream, such as a benchmark clip, kept under its own name.
+			*.264) mv "$tmp/archive" "$tmp/tree/${url##*/}" ;;
 			*) tar -xzf "$tmp/archive" -C "$tmp/tree" --strip-components=1 ;;
 		esac
 		# A concurrent fetch may win the rename; its tree is the same.
@@ -51,12 +53,20 @@ fetch manifest="inputs.txt":
 	done <<< "$manifest" | xargs -r -n 3 -P 8 bash -c 'fetch "$@"' fetch
 
 # Fetch every input but the H.264 conformance archives (1.6 GB from a slow server), which only
-# kodecs-h264-harness's tests and kodecs-h264-reference read, not builds or fuzz targets.
+# kodecs-h264-harness's tests and kodecs-h264-reference read, and the benchmark clips, which only
+# its benches and tests read; not builds or fuzz targets.
 [private]
 fetch-builds:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	grep -v '^h264-' inputs.txt | just fetch -
+	grep -v -e '^h264-' -e '^clip-' inputs.txt | just fetch -
+
+# Fetch every input but the benchmark clips, which only kodecs-h264-reference reads.
+[private]
+fetch-tests:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	grep -v '^clip-' inputs.txt | just fetch -
 
 # Lint, format-check, and compile every crate but kodecs-h264-reference (`just reference`).
 check: fetch-builds
@@ -79,7 +89,7 @@ check: fetch-builds
 	cargo sort --workspace --check
 
 # Run every crate's tests, doctests included, but kodecs-h264-reference's (`just reference`).
-test: fetch
+test: fetch-tests
 	#!/usr/bin/env bash
 	set -euo pipefail
 	cargo test --all-targets --all-features --locked
@@ -87,7 +97,8 @@ test: fetch
 
 # Lint and test kodecs-h264-reference, which loads OpenH264 and binds libavcodec, so the merge
 # queue leaves it to this recipe and the nightly: it checks both against the conformance
-# streams and replays the differential fuzz target's corpus, in the flake's .#reference shell,
+# streams, cross-checks them on the benchmark clips, and replays the differential fuzz target's
+# corpus, in the flake's .#reference shell,
 # which alone builds OpenH264.
 reference: fetch
 	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --locked -- -D warnings
