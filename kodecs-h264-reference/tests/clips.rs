@@ -45,7 +45,14 @@ struct Capture {
 
 /// `stream`'s pictures through `decoder`, by access unit.
 fn pictures<D: Decoder>(decoder: Result<D>, stream: &[u8]) -> Result<Vec<Picture>> {
-	let mut pictures: Vec<_> = decode(&mut decoder?, stream)?
+	let mut pictures = output(decoder, stream)?;
+	pictures.sort_by_key(|picture| picture.id);
+	Ok(pictures)
+}
+
+/// `stream`'s pictures through `decoder`, in output order.
+fn output<D: Decoder>(decoder: Result<D>, stream: &[u8]) -> Result<Vec<Picture>> {
+	Ok(decode(&mut decoder?, stream)?
 		.into_iter()
 		.map(|picture| {
 			let mut digest = DefaultHasher::new();
@@ -56,9 +63,7 @@ fn pictures<D: Decoder>(decoder: Result<D>, stream: &[u8]) -> Result<Vec<Picture
 				digest: digest.finish(),
 			}
 		})
-		.collect();
-	pictures.sort_by_key(|picture| picture.id);
-	Ok(pictures)
+		.collect())
 }
 
 /// Every capture, decoded by FFmpeg once for all the tests in this binary.
@@ -165,7 +170,9 @@ fn kodecs() {
 		if baseline != capture.name.contains("-baseline-") {
 			return Err(format!("in_baseline is {baseline}, against the name"));
 		}
-		match (baseline, pictures(Ok(Kodecs::new()), &capture.stream)) {
+		// The Baseline captures, without B pictures, output in decode order, so kodecs-h264's output
+		// order is checked too.
+		match (baseline, output(Ok(Kodecs::new()), &capture.stream)) {
 			(true, Ok(pictures)) if pictures == capture.pictures => Ok(()),
 			(true, Ok(pictures)) => {
 				let differs = pictures
