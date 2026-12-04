@@ -260,3 +260,21 @@ impl std::error::Error for State {}
 fn fail(state: i32) -> Error {
 	Error::Decoder(Box::new(State(state)))
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// An SPS kodecs-h264's parser refuses, whose crop OpenH264 might misread, and a subset SPS,
+	/// whose crop kodecs-h264 doesn't read, never reach OpenH264.
+	#[test]
+	fn unchecked_sps_is_refused() {
+		let mut decoder = OpenH264::new().unwrap();
+		// A Baseline SPS cut off after its level.
+		let truncated = [0, 0, 0, 1, 0x67, 0x42, 0x00, 0x0a];
+		assert!(matches!(decoder.send(&truncated, 0), Err(Error::Bitstream(_))));
+		let subset = [0, 0, 0, 1, 0x6f, 0x80];
+		assert!(matches!(decoder.send(&subset, 1), Err(Error::Unsupported(_))));
+		assert_eq!(decoder.coded, (0, 0));
+	}
+}
