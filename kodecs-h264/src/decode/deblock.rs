@@ -1,19 +1,20 @@
 //! The deblocking filter (8.7) for progressive 4:2:0 frames.
 
 use super::mc::{PAD, Plane};
+use super::picture::Motion;
 use super::state::{Mbs, SliceParams};
 use super::tables::{ALPHA, BETA, TC0, chroma_qp};
 
 /// Filters macroblock row `row` of the picture, once every macroblock it and the row below it
 /// predict from is reconstructed.
-pub fn row(planes: &mut [Plane; 3], mbs: &Mbs, slices: &[SliceParams], row: usize) {
+pub fn row(planes: &mut [Plane; 3], motion: &Motion, mbs: &Mbs, slices: &[SliceParams], row: usize) {
 	for col in 0..mbs.width {
-		macroblock(planes, mbs, slices, row * mbs.width + col);
+		macroblock(planes, motion, mbs, slices, row * mbs.width + col);
 	}
 }
 
 /// Filters one macroblock's left and top edges and its inner edges (8.7.1), luma first.
-fn macroblock(planes: &mut [Plane; 3], mbs: &Mbs, slices: &[SliceParams], addr: usize) {
+fn macroblock(planes: &mut [Plane; 3], motion: &Motion, mbs: &Mbs, slices: &[SliceParams], addr: usize) {
 	let params = &slices[mbs.slice[addr] as usize];
 	if params.disable == 1 {
 		return;
@@ -40,7 +41,7 @@ fn macroblock(planes: &mut [Plane; 3], mbs: &Mbs, slices: &[SliceParams], addr: 
 					(0, _) => (addr, q - 1),
 					_ => (addr, q - 4),
 				};
-				*strength_k = strength(mbs, paddr, p, addr, q, edge == 0);
+				*strength_k = strength(motion, mbs, paddr, p, addr, q, edge == 0);
 			}
 		}
 	}
@@ -96,17 +97,53 @@ fn macroblock(planes: &mut [Plane; 3], mbs: &Mbs, slices: &[SliceParams], addr: 
 
 /// The boundary strength between 4x4 block `p` of macroblock `paddr` and block `q` of `qaddr`,
 /// both raster indices (8.7.2.1), on a macroblock edge when `mb_edge`.
-fn strength(mbs: &Mbs, paddr: usize, p: usize, qaddr: usize, q: usize, mb_edge: bool) -> u8 {
-	if mbs.intra[paddr] || mbs.intra[qaddr] {
+fn strength(motion: &Motion, mbs: &Mbs, paddr: usize, p: usize, qaddr: usize, q: usize, mb_edge: bool) -> u8 {
+	if motion.intra[paddr] || motion.intra[qaddr] {
 		return if mb_edge { 4 } else { 3 };
 	}
 	if mbs.coded[paddr] & (1 << p) != 0 || mbs.coded[qaddr] & (1 << q) != 0 {
 		return 2;
 	}
-	let (pref, qref) = (mbs.refs[paddr][part8(p)], mbs.refs[qaddr][part8(q)]);
-	let (pmv, qmv) = (mbs.mv[paddr][p], mbs.mv[qaddr][q]);
-	let far = (i32::from(pmv[0]) - i32::from(qmv[0])).abs() >= 4 || (i32::from(pmv[1]) - i32::from(qmv[1])).abs() >= 4;
-	u8::from(pref != qref || far)
+	let block = |addr: usize, blk: usize| {
+		let b8 = part8(blk);
+		let refs = [motion.refs[addr][0][b8], motion.refs[addr][1][b8]];
+		(refs, motion.mv[addr][0][blk], motion.mv[addr][1][blk])
+	};
+	u8::from(differs(block(paddr, p), block(qaddr, q)))
+}
+
+/// Whether two blocks' motion, each the pictures it predicts from by list (0 for none) and
+/// its list 0 and list 1 vectors, differs enough for a boundary strength of 1: other pictures,
+/// another count of vectors, or vectors for the same picture 4 quarter samples apart (8.7.2.1).
+/// The pictures are compared whatever list or index names them.
+fn differs((pr, p0, p1): ([u64; 2], [i16; 2], [i16; 2]), (qr, q0, q1): ([u64; 2], [i16; 2], [i16; 2])) -> bool {
+	let far = |a: [i16; 2], b: [i16; 2]| {
+		(i32::from(a[0]) - i32::from(b[0])).abs() >= 4 || (i32::from(a[1]) - i32::from(b[1])).abs() >= 4
+	};
+	let count = |r: [u64; 2]| usize::from(r[0] != 0) + usize::from(r[1] != 0);
+	if count(pr) != count(qr) {
+		return true;
+	}
+	if count(pr) == 1 {
+		let (pref, pmv) = if pr[0] != 0 { (pr[0], p0) } else { (pr[1], p1) };
+		let (qref, qmv) = if qr[0] != 0 { (qr[0], q0) } else { (qr[1], q1) };
+		return pref != qref || far(pmv, qmv);
+	}
+	let straight = pr == qr;
+	let crossed = pr[0] == qr[1] && pr[1] == qr[0];
+	if !straight && !crossed {
+		return true;
+	}
+	if pr[0] != pr[1] {
+		// Two pictures: compare the vectors for each.
+		return if straight {
+			far(p0, q0) || far(p1, q1)
+		} else {
+			far(p0, q1) || far(p1, q0)
+		};
+	}
+	// Both vectors of each block for one picture: either pairing may match.
+	(far(p0, q0) || far(p1, q1)) && (far(p0, q1) || far(p1, q0))
 }
 
 /// The 8x8 block holding raster 4x4 block `blk`.

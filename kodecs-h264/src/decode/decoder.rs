@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::mc::Kernels;
 use super::picture::{Format, Picture};
 use super::refs::{self, Current, Dpb, Frame, Ref};
+use super::slice::Weighting;
 use super::state::{Mbs, SliceParams};
 use super::{deblock, slice};
 use crate::syntax::{
@@ -14,18 +15,19 @@ use crate::syntax::{
 };
 
 /// The largest NAL unit the decoder's parser takes, in bytes, before each SPS's level bounds
-/// the units after it, and the largest extension unit it skips: the most a Constrained Baseline
-/// stream can carry, level 6.2's MaxCPB of 800,000 kbit at cpbBrNalFactor 1200 (Table A-1,
+/// the units after it, and the largest extension unit it skips: the most a Main profile stream
+/// can carry, level 6.2's MaxCPB of 800,000 kbit at cpbBrNalFactor 1200 (Table A-1,
 /// A.3.1).
 const MAX_NAL_BYTES: usize = 800_000 * 1200 / 8;
 
-/// An H.264 decoder for progressive 8-bit 4:2:0 Constrained Baseline streams: CAVLC, I and P
-/// slices, and slices in order.
+/// An H.264 decoder for progressive 8-bit 4:2:0 Main profile streams: CAVLC and CABAC, I, P,
+/// and B slices, weighted prediction, and slices in order.
 ///
 /// Feed it NAL units in decoding order with [`decode`](Self::decode), and after each take the
 /// pictures ready for output with [`next_picture`](Self::next_picture) until it returns `None`;
 /// [`flush`](Self::flush) releases the rest at the end of the stream. A stream outside that
-/// scope, such as CABAC, B slices, or interlacing, fails with [`Error::Unsupported`], and a
+/// scope, such as interlacing or High profile's 8x8 transform, fails with
+/// [`Error::Unsupported`], and a
 /// damaged one with another [`Error`]: nothing is concealed. After an error, decoding resumes
 /// at the next picture that needs nothing the error lost.
 pub struct Decoder {
@@ -61,6 +63,111 @@ struct Order {
 	prev_frame_num: u32,
 	/// `PrevRefFrameNum`.
 	prev_ref_frame_num: u32,
+}
+
+/// `TopFieldOrderCnt` and `BottomFieldOrderCnt` of a frame under picture order count type 1
+/// (8.2.1.2) or 2 (8.2.1.3), given its `FrameNumOffset`, whether it is a reference, whether it is
+/// IDR, and its `delta_pic_order_cnt`; `None` under type 0.
+fn frame_order(
+	order: &PicOrderCnt,
+	offset: i64,
+	frame_num: u32,
+	reference: bool,
+	idr: bool,
+	delta: [i32; 2],
+) -> Option<(i64, i64)> {
+	let frame_num = i64::from(frame_num);
+	match order {
+		PicOrderCnt::Lsb { .. } => None,
+		PicOrderCnt::Cycle {
+			offset_for_non_ref_pic,
+			offset_for_top_to_bottom_field,
+			offset_for_ref_frame,
+			..
+		} => {
+			let cycle = offset_for_ref_frame.len() as i64;
+			let mut abs = if cycle != 0 { offset + frame_num } else { 0 };
+			if !reference && abs > 0 {
+				abs -= 1;
+			}
+			let mut expected = 0i64;
+			if abs > 0 {
+				let delta: i64 = offset_for_ref_frame.iter().map(|&o| i64::from(o)).sum();
+				let (count, in_cycle) = ((abs - 1) / cycle, (abs - 1) % cycle);
+				expected = count * delta;
+				for &o in &offset_for_ref_frame[..=in_cycle as usize] {
+					expected += i64::from(o);
+				}
+			}
+			if !reference {
+				expected += i64::from(*offset_for_non_ref_pic);
+			}
+			let top = expected + i64::from(delta[0]);
+			let bottom = top + i64::from(*offset_for_top_to_bottom_field) + i64::from(delta[1]);
+			Some((top, bottom))
+		}
+		PicOrderCnt::Decode => {
+			let temp = if idr {
+				0
+			} else if !reference {
+				2 * (offset + frame_num) - 1
+			} else {
+				2 * (offset + frame_num)
+			};
+			Some((temp, temp))
+		}
+	}
+}
+
+/// `PicOrderCnt` of the frame numbered `frame_num` that a `frame_num` gap implies (8.2.5.2),
+/// after the picture `order` describes: 0 under type 0, which gives it none.
+fn inferred_order(
+	pic_order_cnt: &PicOrderCnt,
+	order: &Order,
+	max_frame_num: u32,
+	frame_num: u32,
+) -> Result<i32, Error> {
+	// FrameNumOffset, past a wrap in the gap (8-6, 8-11).
+	let offset = order.prev_offset
+		+ if frame_num < order.prev_frame_num {
+			i64::from(max_frame_num)
+		} else {
+			0
+		};
+	match frame_order(pic_order_cnt, offset, frame_num, true, false, [0, 0]) {
+		// Both fields' counts are 32-bit (8.2.1), as for a coded frame.
+		Some((top, bottom)) => match (i32::try_from(top), i32::try_from(bottom)) {
+			(Ok(top), Ok(bottom)) => Ok(top.min(bottom)),
+			_ => Err(Error::Range),
+		},
+		None => Ok(0),
+	}
+}
+
+/// Checks the field order counts of every frame the gap before `frame_num` implies, including
+/// those the sliding window evicts or [`Dpb::fill_gap`] skips, without visiting each of up to
+/// `MaxFrameNum` frames.
+///
+/// The gap's `absFrameNum`s are consecutive. Under type 2 a count grows with it; under type 1,
+/// at each place in the cycle a count is linear in the cycle number. Either way the counts'
+/// extremes lie among the gap's first and last cycle length of frames, so only those are checked.
+fn check_gap(pic_order_cnt: &PicOrderCnt, order: &Order, max_frame_num: u32, frame_num: u32) -> Result<(), Error> {
+	let period = match pic_order_cnt {
+		PicOrderCnt::Lsb { .. } => return Ok(()),
+		// One more for an absFrameNum of 0, which falls outside the cycle.
+		PicOrderCnt::Cycle {
+			offset_for_ref_frame, ..
+		} => offset_for_ref_frame.len() as u32 + 1,
+		PicOrderCnt::Decode => 1,
+	};
+	let first = (order.prev_ref_frame_num + 1) % max_frame_num;
+	let steps = (frame_num + max_frame_num - first) % max_frame_num;
+	let head = period.min(steps);
+	let tail = steps.saturating_sub(period).max(head);
+	for k in (0..head).chain(tail..steps) {
+		inferred_order(pic_order_cnt, order, max_frame_num, (first + k) % max_frame_num)?;
+	}
+	Ok(())
 }
 
 /// The picture being decoded.
@@ -225,17 +332,33 @@ impl Decoder {
 		};
 		let width = building.sps.width_mbs as usize;
 		let height = building.sps.height_mbs as usize;
-		let p = header.slice_type == SliceType::P;
-		let refs = if p {
-			let cur = Current::new(&building.sps, header.frame_num)?;
-			let active = header.num_ref_idx_l0_active as usize;
-			let list = self.dpb.list0(&cur, active, header.modification_l0.as_deref())?;
+		let cur = Current::new(&building.sps, header.frame_num)?;
+		let active = [
+			usize::from(header.num_ref_idx_l0_active),
+			usize::from(header.num_ref_idx_l1_active),
+		];
+		let (list0, list1) = match header.slice_type {
+			SliceType::P => (
+				self.dpb.list0(&cur, active[0], header.modification_l0.as_deref())?,
+				Vec::new(),
+			),
+			SliceType::B => self.dpb.lists_b(
+				&cur,
+				building.poc as i32,
+				matches!(building.sps.pic_order_cnt, PicOrderCnt::Lsb { .. }),
+				active[0],
+				active[1],
+				header.modification_l0.as_deref(),
+				header.modification_l1.as_deref(),
+			)?,
+			_ => (Vec::new(), Vec::new()),
+		};
+		let resolve = |list: Vec<Option<usize>>| {
 			list.into_iter()
 				.map(|i| i.and_then(|i| self.dpb.get(i)))
 				.collect::<Vec<Option<Ref>>>()
-		} else {
-			Vec::new()
 		};
+		let refs = [resolve(list0), resolve(list1)];
 
 		let index = building.slices.len() as u32;
 		building.slices.push(SliceParams {
@@ -250,20 +373,43 @@ impl Decoder {
 		let rbsp = unescape(&nal[1..end.max(1)], nal.len())?;
 		let mut r = BitReader::rbsp(&rbsp, true)?;
 		r.skip_bits(header.header_bit_size - 8)?;
+		let weighting = match (header.slice_type, &header.weights) {
+			(_, Some(table)) => Weighting::Explicit(table),
+			(SliceType::B, None) if pps.weighted_bipred_idc == 2 => Weighting::Implicit,
+			_ => Weighting::Default,
+		};
 		let mut decoder = slice::Slice {
 			kernels: &self.kernels,
 			pic: &mut building.pic,
 			mbs: &mut self.mbs,
-			refs: &refs,
-			p,
+			refs: [&refs[0], &refs[1]],
+			kind: header.slice_type,
 			index,
 			first: header.first_mb_in_slice as usize,
 			height,
 			qp: header.slice_qp,
 			constrained: pps.constrained_intra_pred,
 			chroma_qp_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
+			poc: building.poc as i32,
+			direct_spatial: header.direct_spatial_mv_pred,
+			direct_8x8: building.sps.direct_8x8_inference,
+			mv_range: slice::mv_range(building.sps.level),
+			weighting,
+			last_qp_delta: 0,
+			mvd_ctx: [[[0; 2]; 16]; 2],
+			ref_ctx: [0; 2],
 		};
-		let next = decoder.decode(&mut r)?;
+		let next = if pps.entropy_coding_mode {
+			// cabac_alignment_one_bit (7.3.4).
+			while !r.byte_aligned() {
+				if !r.read_bit()? {
+					return Err(Error::Range);
+				}
+			}
+			decoder.decode_cabac(&rbsp, r.position() / 8, header.cabac_init_idc)?
+		} else {
+			decoder.decode_cavlc(&mut r)?
+		};
 		building.next_mb = next;
 
 		// Each row is deblocked once the row below it, which predicts from its unfiltered
@@ -272,6 +418,7 @@ impl Decoder {
 		while building.deblocked + 1 < complete {
 			deblock::row(
 				&mut building.pic.planes,
+				&building.pic.motion,
 				&self.mbs,
 				&building.slices,
 				building.deblocked,
@@ -323,12 +470,21 @@ impl Decoder {
 			if !sps.gaps_in_frame_num_allowed {
 				return Err(Error::Reference);
 			}
+			// Under types 1 and 2 the inferred frames take picture order counts, which order them
+			// in B slices' lists (8.2.5.2); type 0 leaves them none. Every one must be in range,
+			// checked before the buffer changes.
+			let order = self.order;
+			check_gap(&sps.pic_order_cnt, &order, max_frame_num, header.frame_num)?;
+			let since = self.id;
 			let filled = self
 				.dpb
 				.fill_gap(self.order.prev_ref_frame_num, &cur, size, &mut self.id, &mut out);
 			// Pictures the gap bumped out are output even when a later step fails.
 			self.out.extend(out.drain(..));
 			filled?;
+			self.dpb.order_inferred(since, |frame_num| {
+				inferred_order(&sps.pic_order_cnt, &order, max_frame_num, frame_num)
+			})?;
 			// The inferred frames are references, the last numbered just below this one (7.4.3).
 			self.order.prev_ref_frame_num = (header.frame_num + max_frame_num - 1) % max_frame_num;
 		}
@@ -338,10 +494,11 @@ impl Decoder {
 		if resized {
 			self.free.clear();
 		}
-		let pic = match self.free.pop().and_then(|pic| pic.reuse(&format, tag)) {
+		let mut pic = match self.free.pop().and_then(|pic| pic.reuse(&format, tag)) {
 			Some(pic) => pic,
 			None => Picture::new(&format, tag),
 		};
+		pic.motion.reset(format.width_mbs() * format.height_mbs());
 		self.mbs.reset(format.width_mbs(), format.height_mbs());
 		self.id += 1;
 		self.building = Some(Building {
@@ -364,7 +521,6 @@ impl Decoder {
 	fn poc(&self, nal: NaluHeader, header: &SliceHeader, sps: &Sps) -> Result<(i64, i64), Error> {
 		let idr = header.idr_pic_id.is_some();
 		let max_frame_num = 1i64 << sps.log2_max_frame_num;
-		let frame_num = i64::from(header.frame_num);
 		// FrameNumOffset, for types 1 and 2 (8-6, 8-11).
 		let offset = if idr {
 			0
@@ -388,43 +544,17 @@ impl Decoder {
 				let top = msb + lsb;
 				(top, top + i64::from(header.delta_pic_order_cnt_bottom), msb)
 			}
-			PicOrderCnt::Cycle {
-				offset_for_non_ref_pic,
-				offset_for_top_to_bottom_field,
-				offset_for_ref_frame,
-				..
-			} => {
-				let cycle = offset_for_ref_frame.len() as i64;
-				let mut abs = if cycle != 0 { offset + frame_num } else { 0 };
-				if nal.ref_idc == 0 && abs > 0 {
-					abs -= 1;
-				}
-				let mut expected = 0i64;
-				if abs > 0 {
-					let delta: i64 = offset_for_ref_frame.iter().map(|&o| i64::from(o)).sum();
-					let (count, in_cycle) = ((abs - 1) / cycle, (abs - 1) % cycle);
-					expected = count * delta;
-					for &o in &offset_for_ref_frame[..=in_cycle as usize] {
-						expected += i64::from(o);
-					}
-				}
-				if nal.ref_idc == 0 {
-					expected += i64::from(*offset_for_non_ref_pic);
-				}
-				let top = expected + i64::from(header.delta_pic_order_cnt[0]);
-				let bottom =
-					top + i64::from(*offset_for_top_to_bottom_field) + i64::from(header.delta_pic_order_cnt[1]);
+			_ => {
+				let (top, bottom) = frame_order(
+					&sps.pic_order_cnt,
+					offset,
+					header.frame_num,
+					nal.ref_idc != 0,
+					idr,
+					header.delta_pic_order_cnt,
+				)
+				.ok_or(Error::Range)?;
 				(top, bottom, offset)
-			}
-			PicOrderCnt::Decode => {
-				let temp = if idr {
-					0
-				} else if nal.ref_idc == 0 {
-					2 * (offset + frame_num) - 1
-				} else {
-					2 * (offset + frame_num)
-				};
-				(temp, temp, offset)
 			}
 		};
 		let poc = top.min(bottom);
@@ -443,7 +573,7 @@ impl Decoder {
 		};
 		let height = b.sps.height_mbs as usize;
 		while b.deblocked < height {
-			deblock::row(&mut b.pic.planes, &self.mbs, &b.slices, b.deblocked);
+			deblock::row(&mut b.pic.planes, &b.pic.motion, &self.mbs, &b.slices, b.deblocked);
 			b.deblocked += 1;
 		}
 		b.pic.extend();
@@ -522,9 +652,9 @@ fn same_picture(b: &Building, nal: NaluHeader, header: &SliceHeader, sps: &Arc<S
 		&& (b.nal.ref_idc == 0) == (nal.ref_idc == 0)
 }
 
-/// Fails a slice outside the decoder's scope: anything but progressive 8-bit 4:2:0 CAVLC with
-/// I and P slices, flat scaling, and no weighted prediction, in a Baseline, Main, or High
-/// profile sequence or an Extended one that keeps to Constrained Baseline.
+/// Fails a slice outside the decoder's scope: anything but progressive 8-bit 4:2:0 with I, P,
+/// and B slices, flat scaling, and the 4x4 transform, in a Baseline, Main, or High profile
+/// sequence or an Extended one that keeps to Constrained Baseline.
 fn check_scope(sps: &Sps, pps: &Pps, header: &SliceHeader) -> Result<(), Error> {
 	sps.check_decoder_scope()?;
 	// constraint_set0_flag and constraint_set1_flag: the stream obeys both Baseline and Main
@@ -536,14 +666,113 @@ fn check_scope(sps: &Sps, pps: &Pps, header: &SliceHeader) -> Result<(), Error> 
 		_ => false,
 	};
 	if !profile
-		|| pps.entropy_coding_mode
 		|| pps.transform_8x8_mode
 		|| pps.scaling.is_some()
 		|| sps.scaling.is_some()
-		|| !matches!(header.slice_type, SliceType::I | SliceType::P)
-		|| (pps.weighted_pred && header.slice_type == SliceType::P)
+		|| !matches!(header.slice_type, SliceType::I | SliceType::P | SliceType::B)
 	{
 		return Err(Error::Unsupported);
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn cycle(offsets: &[i32], top_to_bottom: i32) -> PicOrderCnt {
+		PicOrderCnt::Cycle {
+			delta_always_zero: true,
+			offset_for_non_ref_pic: 0,
+			offset_for_top_to_bottom_field: top_to_bottom,
+			offset_for_ref_frame: offsets.to_vec(),
+		}
+	}
+
+	/// The picture before a gap, a reference numbered `frame_num` with `FrameNumOffset` `offset`.
+	fn after(frame_num: u32, offset: i64) -> Order {
+		Order {
+			prev_offset: offset,
+			prev_frame_num: frame_num,
+			prev_ref_frame_num: frame_num,
+			..Order::default()
+		}
+	}
+
+	/// A frame the gap implies may take any 32-bit field order count and no more, even one the
+	/// sliding window evicts before the coded picture after the gap.
+	#[test]
+	fn gap_order_edges() {
+		// From frame 0 to 3: implied frame 1 takes the cycle's first offset as its top count, and
+		// frame 2 a small one.
+		let check = |offsets: &[i32], bottom| check_gap(&cycle(offsets, bottom), &after(0, 0), 16, 3);
+		assert_eq!(check(&[i32::MAX, -2147483645, 2], 0), Ok(()));
+		assert_eq!(check(&[i32::MAX, -2147483645, 2], 1), Err(Error::Range));
+		assert_eq!(check(&[i32::MIN, 2147483645, 2], 0), Ok(()));
+		assert_eq!(check(&[i32::MIN, 2147483645, 2], -1), Err(Error::Range));
+
+		// Type 2 counts 2 * absFrameNum; the last of 59,999 implied frames sits at the edge.
+		let edge = (1i64 << 30) - 60_000;
+		assert_eq!(check_gap(&PicOrderCnt::Decode, &after(0, edge), 65536, 60_000), Ok(()));
+		assert_eq!(
+			check_gap(&PicOrderCnt::Decode, &after(0, edge + 1), 65536, 60_000),
+			Err(Error::Range)
+		);
+		// Type 0 gives implied frames no count.
+		assert_eq!(
+			check_gap(&PicOrderCnt::Lsb { log2_max_lsb: 4 }, &after(0, i64::MAX / 2), 16, 3),
+			Ok(())
+		);
+	}
+
+	/// Checking only a gap's first and last cycle of frames agrees with checking every frame.
+	#[test]
+	fn gap_order_matches_every_frame() {
+		let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+		let mut next = |n: u64| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed % n
+		};
+		let (mut ok, mut err) = (0, 0);
+		for _ in 0..20_000 {
+			let max = 1u32 << (4 + next(5));
+			let len = next(5) as usize;
+			let offsets: Vec<i32> = (0..len)
+				.map(|_| (next(1 << 30) as i64 - (1 << 29)) as i32 * 2)
+				.collect();
+			let pic_order_cnt = if next(4) == 0 {
+				PicOrderCnt::Decode
+			} else {
+				cycle(&offsets, (next(1 << 30) as i64 - (1 << 29)) as i32)
+			};
+			let prev = next(u64::from(max)) as u32;
+			let mut frame_num = next(u64::from(max)) as u32;
+			if frame_num == prev || frame_num == (prev + 1) % max {
+				frame_num = (prev + 2) % max;
+			}
+			let offset = if matches!(pic_order_cnt, PicOrderCnt::Decode) {
+				next(1 << 30) as i64
+			} else {
+				i64::from(max) * next(3) as i64
+			};
+			let order = after(prev, offset);
+			let first = (prev + 1) % max;
+			let steps = (frame_num + max - first) % max;
+			let every =
+				(0..steps).try_for_each(|k| inferred_order(&pic_order_cnt, &order, max, (first + k) % max).map(drop));
+			let windowed = check_gap(&pic_order_cnt, &order, max, frame_num);
+			assert_eq!(
+				windowed, every,
+				"{pic_order_cnt:?} after {prev} up to {frame_num} of {max}, offset {offset}"
+			);
+			if every.is_ok() {
+				ok += 1;
+			} else {
+				err += 1;
+			}
+		}
+		assert!(ok > 1000 && err > 1000, "{ok} in range, {err} out");
+	}
 }

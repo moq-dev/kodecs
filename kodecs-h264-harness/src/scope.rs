@@ -39,24 +39,15 @@ pub fn in_scope(stream: &[u8]) -> bool {
 }
 
 /// Whether `stream` is in [`in_scope`] and uses only the tools kodecs-h264's decoder has so
-/// far, Constrained Baseline's: CAVLC, I and P slices, flat scaling, no weighted prediction,
-/// and no 8x8 transform, each judged by the parameter sets its slices use. The decoder refuses
-/// the rest of [`in_scope`] with `Unsupported`.
-pub fn in_baseline(stream: &[u8]) -> bool {
+/// far, Main profile's: flat scaling and the 4x4 transform, each judged by the parameter sets
+/// its slices use. The decoder refuses the rest of [`in_scope`] with `Unsupported`.
+pub fn in_main(stream: &[u8]) -> bool {
 	if !in_scope(stream) {
 		return false;
 	}
 	let mut parser = Parser::new(stream.len());
 	nal_units(stream).all(|(_, nal)| match parser.parse(nal) {
-		Ok(Unit::Slice { header, sps, pps, .. }) => {
-			let p = header.slice_type == SliceType::P;
-			sps.scaling.is_none()
-				&& !pps.entropy_coding_mode
-				&& !pps.transform_8x8_mode
-				&& pps.scaling.is_none()
-				&& (header.slice_type == SliceType::I || p)
-				&& !(p && pps.weighted_pred)
-		}
+		Ok(Unit::Slice { sps, pps, .. }) => sps.scaling.is_none() && !pps.transform_8x8_mode && pps.scaling.is_none(),
 		_ => true,
 	})
 }
