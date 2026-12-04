@@ -31,3 +31,4 @@ encodes anything, it proves itself by running x264 and OpenH264 through it.
 ## Required
 
 - [Harness](/quest/m1/kodecs-h264/harness.md) - the clip set and benchmark plumbing this extends
+- [Clips](/quest/m1/kodecs-h264/clips.md) - the raw camera and screen captures this encodes

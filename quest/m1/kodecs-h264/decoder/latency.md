@@ -31,3 +31,4 @@ OpenH264 and ffmpeg, on single-slice and many-slice live streams.
 ## Required
 
 - [Main](/quest/m1/kodecs-h264/decoder/main.md) - CABAC, which a resumable decode loop must handle as well as CAVLC
+- [Clips](/quest/m1/kodecs-h264/clips.md) - the single-slice and many-slice live streams it measures on
