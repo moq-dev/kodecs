@@ -68,9 +68,10 @@ If the maintainer picks "Tighten what exists":
   relative to it, so a Linux-saved `~/.cache/kodecs` unpacks on Windows to
   `D:\.cache\kodecs`, not `%USERPROFILE%\.cache\kodecs`.
 - Agent: split restore and save, as `fuzz.yml` does, but key the save
-  `inputs-<os>-<hashFiles(inputs.txt)>` (not fuzz.yml's per-run key) and
-  save only when the restore missed that exact key, so each manifest change
-  writes one entry per OS.
+  `inputs-<os>-<hashFiles(inputs.txt)>` (not fuzz.yml's per-run key;
+  `bench` appends its baseline manifest's hash, so a dropped input leaves
+  once the baseline drops it too) and save only when the restore missed that
+  exact key, so each manifest change writes one entry per OS.
 - Agent: on Linux only `bench` saves, since only it knows the baseline
   manifest; `reference` only restores. `windows` saves the Windows entry.
   Before saving, delete each cache entry whose sha256 is in neither
