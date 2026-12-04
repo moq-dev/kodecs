@@ -57,6 +57,77 @@ pub(in crate::safe) fn exp2(x: f32) -> f32 {
 	f32::from_bits(bits)
 }
 
+/// libopus's `FLOAT_APPROX` base-2 logarithm: the exponent plus a degree-4 polynomial on the
+/// mantissa, normalized into one of eight subranges.
+#[allow(clippy::excessive_precision, reason = "libopus's coefficients, verbatim")]
+pub(super) fn log2(x: f32) -> f32 {
+	const X_NORM: [f32; 8] = [
+		1.000000000000000000000000000,
+		8.88888895511627197265625e-01,
+		8.00000000000000000000000e-01,
+		7.27272748947143554687500e-01,
+		6.66666686534881591796875e-01,
+		6.15384638309478759765625e-01,
+		5.71428596973419189453125e-01,
+		5.33333361148834228515625e-01,
+	];
+	const Y_NORM: [f32; 8] = [
+		0.0000000000000000000000000000,
+		1.699250042438507080078125e-01,
+		3.219280838966369628906250e-01,
+		4.594316184520721435546875e-01,
+		5.849624872207641601562500e-01,
+		7.004396915435791015625000e-01,
+		8.073549270629882812500000e-01,
+		9.068905711174011230468750e-01,
+	];
+	const A0: f32 = 8.74628424644470214843750000e-02;
+	const A1: f32 = 1.357829570770263671875000000000;
+	const A2: f32 = -6.3897705078125000000000000e-01;
+	const A3: f32 = 4.01971250772476196289062500e-01;
+	const A4: f32 = -2.8415444493293762207031250e-01;
+	let bits = x.to_bits();
+	let integer = (bits >> 23) as i32 - 127;
+	let bits = (bits as i32).wrapping_sub(((integer as u32) << 23) as i32) as u32;
+	let range = ((bits >> 20) & 0x7) as usize;
+	let m = f32::from_bits(bits) * X_NORM[range] - 1.0625;
+	let poly = A0 + m * (A1 + m * (A2 + m * (A3 + m * A4)));
+	integer as f32 + poly + Y_NORM[range]
+}
+
+/// `atan(x) * 2/pi` for `x` in [0, 1], a degree-15 odd polynomial.
+#[allow(clippy::excessive_precision, reason = "libopus's coefficients, verbatim")]
+fn atan_norm(x: f32) -> f32 {
+	const TWO_OVER_PI: f32 = std::f32::consts::FRAC_2_PI;
+	const A03: f32 = -3.3331659436225891113281250000e-01;
+	const A05: f32 = 1.99627041816711425781250000000e-01;
+	const A07: f32 = -1.3976582884788513183593750000e-01;
+	const A09: f32 = 9.79423448443412780761718750000e-02;
+	const A11: f32 = -5.7773590087890625000000000000e-02;
+	const A13: f32 = 2.30401363223791122436523437500e-02;
+	const A15: f32 = -4.3554059229791164398193359375e-03;
+	let x_sq = x * x;
+	TWO_OVER_PI
+		* (x + x * x_sq * (A03 + x_sq * (A05 + x_sq * (A07 + x_sq * (A09 + x_sq * (A11 + x_sq * (A13 + x_sq * A15)))))))
+}
+
+/// `atan2(y, x) * 2/pi` for nonnegative `y` and `x`, zero when both are tiny.
+pub(super) fn atan2p_norm(y: f32, x: f32) -> f32 {
+	if x * x + y * y < 1e-18 {
+		return 0.0;
+	}
+	if y < x {
+		atan_norm(y / x)
+	} else {
+		1.0 - atan_norm(x / y)
+	}
+}
+
+/// `floor(x)` as C evaluates it on a float: in double precision, then truncated to an int.
+pub(super) fn floor_int(x: f32) -> i32 {
+	f64::from(x).floor() as i32
+}
+
 /// Multiply two Q15 values with rounding, as the bit-exact `FRAC_MUL16`.
 fn frac_mul16(a: i32, b: i32) -> i32 {
 	(16384 + i32::from(a as i16) * i32::from(b as i16)) >> 15

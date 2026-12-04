@@ -1,4 +1,4 @@
-//! Decoding PVQ codewords by their combinatorial index, from libopus's celt/cwrs.c.
+//! Coding PVQ codewords by their combinatorial index, from libopus's celt/cwrs.c.
 //! Copyright (c) 2007-2008 CSIRO, 2007-2009 Xiph.Org Foundation, and 2007-2009 Timothy B.
 //! Terriberry.
 
@@ -45,6 +45,31 @@ fn u(n: usize, k: usize) -> u32 {
 /// V(n, k), the number of PVQ codewords of `n` dimensions and `k` pulses.
 fn v(n: usize, k: usize) -> u32 {
 	u(n, k).wrapping_add(u(n, k + 1))
+}
+
+/// Encode the codeword `y`, which holds `k` pulses.
+pub(super) fn encode_pulses(y: &[i32], k: usize, enc: &mut range::Encoder) {
+	enc.uint(icwrs(y), v(y.len(), k));
+}
+
+/// The index of codeword `y` among those of its dimensions and pulses.
+fn icwrs(y: &[i32]) -> u32 {
+	let n = y.len();
+	assert!(n >= 2, "a codeword has at least two dimensions");
+	let mut j = n - 1;
+	let mut index = u32::from(y[j] < 0);
+	let mut k = y[j].unsigned_abs() as usize;
+	loop {
+		j -= 1;
+		index += u(n - j, k);
+		k += y[j].unsigned_abs() as usize;
+		if y[j] < 0 {
+			index += u(n - j, k + 1);
+		}
+		if j == 0 {
+			return index;
+		}
+	}
 }
 
 /// Decode `y.len()` coordinates holding `k` pulses, returning their squared norm.
@@ -152,7 +177,7 @@ mod tests {
 	}
 
 	#[test]
-	fn every_index_decodes_to_a_distinct_codeword_with_k_pulses() {
+	fn every_index_round_trips_through_a_distinct_codeword_with_k_pulses() {
 		for (n, k) in [(2, 3), (3, 2), (4, 4), (5, 7), (8, 2), (6, 6)] {
 			let mut seen = std::collections::HashSet::new();
 			for index in 0..v(n, k) {
@@ -160,6 +185,7 @@ mod tests {
 				let yy = cwrsi(&mut y, k, index);
 				assert_eq!(y.iter().map(|c| c.unsigned_abs() as usize).sum::<usize>(), k);
 				assert_eq!(yy, y.iter().map(|&c| (c * c) as f32).sum::<f32>());
+				assert_eq!(icwrs(&y), index, "N={n} K={k} encodes back");
 				assert!(seen.insert(y), "N={n} K={k} index {index} repeats");
 			}
 		}

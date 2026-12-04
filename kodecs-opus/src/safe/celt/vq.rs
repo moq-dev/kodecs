@@ -1,11 +1,14 @@
-//! Pyramid vector dequantization and spreading, from libopus's celt/vq.c.
+//! Pyramid vector quantization and spreading, from libopus's celt/vq.c.
 //! Copyright (c) 2007-2008 CSIRO and 2007-2009 Xiph.Org Foundation.
 
 use super::cwrs;
 use super::math;
 use super::pitch::inner_prod;
-use super::{MAX_FRAME, SPREAD_NONE};
+use super::{MAX_LM, SPREAD_NONE};
 use crate::safe::range;
+
+/// The widest band a codebook codes, band 20 at 20 ms.
+const MAX_N: usize = 22 << MAX_LM;
 
 /// Rotate pairs `stride` apart by the angle whose cosine and sine are `c` and `s`, forward
 /// then back, as one spreading pass.
@@ -92,17 +95,156 @@ pub(super) fn alg_unquant(
 	dec: &mut range::Decoder,
 	gain: f32,
 ) -> u32 {
-	let n = x.len();
-	let mut iy = [0i32; MAX_FRAME];
-	let iy = &mut iy[..n];
+	let mut iy = [0i32; MAX_N];
+	let iy = &mut iy[..x.len()];
 	let ryy = cwrs::decode_pulses(iy, k, dec);
-	// Normalize the integer codeword.
-	let g = math::rsqrt(ryy) * gain;
-	for (x, &y) in x.iter_mut().zip(iy.iter()) {
-		*x = y as f32 * g;
-	}
+	normalise_residual(iy, x, ryy, gain);
 	exp_rotation(x, -1, b, k, spread);
 	extract_collapse_mask(iy, b)
+}
+
+/// Encode `x` as its nearest codeword of `k` pulses, returning the collapse mask of its `b`
+/// blocks. With `resynth`, `x` becomes the decoded codeword scaled to `gain`, as the decoder
+/// sees it.
+#[allow(
+	clippy::too_many_arguments,
+	reason = "mirrors libopus's alg_quant, which quant_partition calls once"
+)]
+pub(super) fn alg_quant(
+	x: &mut [f32],
+	k: usize,
+	spread: usize,
+	b: usize,
+	enc: &mut range::Encoder,
+	gain: f32,
+	resynth: bool,
+) -> u32 {
+	assert!(k > 0 && x.len() > 1, "a codeword needs a pulse and two dimensions");
+	let mut iy = [0i32; MAX_N];
+	let iy = &mut iy[..x.len()];
+	exp_rotation(x, 1, b, k, spread);
+	let yy = pvq_search(x, iy, k);
+	let collapse_mask = extract_collapse_mask(iy, b);
+	cwrs::encode_pulses(iy, k, enc);
+	if resynth {
+		normalise_residual(iy, x, yy, gain);
+		exp_rotation(x, -1, b, k, spread);
+	}
+	collapse_mask
+}
+
+/// Scale the integer codeword `iy`, of squared norm `ryy`, into `x` with norm `gain`.
+fn normalise_residual(iy: &[i32], x: &mut [f32], ryy: f32, gain: f32) {
+	let g = math::rsqrt(ryy) * gain;
+	for (x, &y) in x.iter_mut().zip(iy) {
+		*x = y as f32 * g;
+	}
+}
+
+/// Find the codeword of `k` pulses in `iy` nearest `x` in angle, returning its squared norm.
+/// `x` is left holding its absolute values.
+fn pvq_search(x: &mut [f32], iy: &mut [i32], k: usize) -> f32 {
+	const EPSILON: f32 = 1e-15;
+	let n = x.len();
+	let mut y = [0.0f32; MAX_N];
+	let mut signx = [false; MAX_N];
+	// Get rid of the sign.
+	for j in 0..n {
+		signx[j] = x[j] < 0.0;
+		x[j] = x[j].abs();
+		iy[j] = 0;
+	}
+	let mut xy = 0.0f32;
+	let mut yy = 0.0f32;
+	let mut pulses_left = k as i32;
+
+	// Pre-search by projecting onto the pyramid.
+	if k > n >> 1 {
+		let mut sum = 0.0f32;
+		for &x in &x[..n] {
+			sum += x;
+		}
+		// Written as libopus does so infinities and NaNs (64 approximating infinity) also
+		// fall back to a single pulse at 0 rather than allocating too many.
+		if !(sum > EPSILON && sum < 64.0) {
+			x[0] = 1.0;
+			x[1..].fill(0.0);
+			sum = 1.0;
+		}
+		// K plus less than one can never yield more than K pulses.
+		let rcp = (k as f32 + 0.8) * (1.0 / sum);
+		for j in 0..n {
+			iy[j] = math::floor_int(rcp * x[j]);
+			y[j] = iy[j] as f32;
+			yy += y[j] * y[j];
+			xy += x[j] * y[j];
+			y[j] *= 2.0;
+			pulses_left -= iy[j];
+		}
+	}
+	debug_assert!(pulses_left >= 0);
+
+	// This should never happen, but just in case (as on silence) fill the first bin.
+	if pulses_left > n as i32 + 3 {
+		let tmp = pulses_left as f32;
+		yy += tmp * tmp;
+		yy += tmp * y[0];
+		iy[0] += pulses_left;
+		pulses_left = 0;
+	}
+
+	for _ in 0..pulses_left {
+		// The squared magnitude term gets added anyway, so add it outside the loop.
+		yy += 1.0;
+		// Maximize Rxy/sqrt(Ryy), comparing without division; y holds twice each pulse.
+		let score = |j: usize| {
+			let rxy = xy + x[j];
+			(rxy * rxy, yy + y[j])
+		};
+		let (mut best_num, mut best_den) = score(0);
+		let mut best_id = 0;
+		for j in 1..n {
+			let (num, den) = score(j);
+			if best_den * num > den * best_num {
+				best_den = den;
+				best_num = num;
+				best_id = j;
+			}
+		}
+		xy += x[best_id];
+		yy += y[best_id];
+		y[best_id] += 2.0;
+		iy[best_id] += 1;
+	}
+
+	// Put the original sign back.
+	for (iy, &negative) in iy.iter_mut().zip(&signx) {
+		if negative {
+			*iy = -*iy;
+		}
+	}
+	yy
+}
+
+/// The angle between the mid and side of `x` and `y` (or between `x` and `y` themselves when
+/// not `stereo`), with a quarter turn at 2^30.
+pub(super) fn stereo_itheta(x: &[f32], y: &[f32], stereo: bool) -> i32 {
+	let (emid, eside) = if stereo {
+		let mut emid = 0.0f32;
+		let mut eside = 0.0f32;
+		for (&x, &y) in x.iter().zip(y) {
+			let m = x + y;
+			let s = x - y;
+			emid += m * m;
+			eside += s * s;
+		}
+		(emid, eside)
+	} else {
+		(inner_prod(x, x), inner_prod(y, y))
+	};
+	let mid = math::sqrt(emid);
+	let side = math::sqrt(eside);
+	math::floor_int(0.5 + 65536.0 * 16384.0 * math::atan2p_norm(side, mid))
 }
 
 /// Scale `x` to norm `gain`.
@@ -111,5 +253,79 @@ pub(super) fn renormalise(x: &mut [f32], gain: f32) {
 	let g = math::rsqrt(e) * gain;
 	for x in x {
 		*x *= g;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::super::{SPREAD_AGGRESSIVE, SPREAD_LIGHT, SPREAD_NORMAL};
+	use super::*;
+
+	/// Encoding finds a codeword of exactly `k` pulses, and decoding it reproduces the
+	/// encoder's resynthesis and collapse mask bit for bit, across spreads and block counts.
+	#[test]
+	fn quantized_vectors_decode_to_the_encoders_resynthesis() {
+		let mut seed = 1u32;
+		for &(n, k, blocks) in &[
+			(2, 1, 1),
+			(4, 3, 2),
+			(8, 5, 1),
+			(16, 6, 4),
+			(32, 4, 8),
+			(96, 2, 2),
+			(176, 1, 8),
+		] {
+			for spread in [SPREAD_NONE, SPREAD_LIGHT, SPREAD_NORMAL, SPREAD_AGGRESSIVE] {
+				let mut x = [0.0f32; MAX_N];
+				let x = &mut x[..n];
+				for x in x.iter_mut() {
+					seed = math::lcg_rand(seed);
+					*x = math::lcg_sample(seed);
+				}
+				renormalise(x, 1.0);
+				let original = x.to_vec();
+
+				let mut iy = [0i32; MAX_N];
+				let mut abs = original.clone();
+				pvq_search(&mut abs, &mut iy[..n], k);
+				assert_eq!(iy[..n].iter().map(|y| y.unsigned_abs() as usize).sum::<usize>(), k);
+
+				let mut buf = [0u8; 64];
+				let mut enc = range::Encoder::new(&mut buf);
+				let encoded_mask = alg_quant(x, k, spread, blocks, &mut enc, 1.0, true);
+				let packet = enc.finish().expect("fits").to_vec();
+				// The resynthesis points the original's way.
+				let dot: f32 = x.iter().zip(&original).map(|(a, b)| a * b).sum();
+				assert!(dot > 0.0, "n {n} k {k}: correlation {dot}");
+
+				let mut decoded = [0.0f32; MAX_N];
+				let mut dec = range::Decoder::new(&packet);
+				let decoded_mask = alg_unquant(&mut decoded[..n], k, spread, blocks, &mut dec, 1.0);
+				assert_eq!(&decoded[..n], &x[..], "n {n} k {k} spread {spread}");
+				assert_eq!(decoded_mask, encoded_mask);
+			}
+		}
+	}
+
+	/// A vector that is a codeword of `k` pulses, scaled, searches back to that codeword.
+	#[test]
+	fn search_recovers_an_exact_codeword() {
+		let mut seed = 9u32;
+		for &(n, k) in &[(2, 1), (5, 4), (8, 8), (16, 3), (64, 5)] {
+			let mut codeword = [0i32; MAX_N];
+			for _ in 0..k {
+				seed = math::lcg_rand(seed);
+				let at = (seed >> 16) as usize % n;
+				codeword[at] += if seed & 1 != 0 { 1 } else { -1 };
+			}
+			let pulses: usize = codeword[..n].iter().map(|y| y.unsigned_abs() as usize).sum();
+			let mut x = [0.0f32; MAX_N];
+			for (x, &y) in x.iter_mut().zip(&codeword[..n]) {
+				*x = 0.37 * y as f32;
+			}
+			let mut iy = [0i32; MAX_N];
+			pvq_search(&mut x[..n], &mut iy[..n], pulses);
+			assert_eq!(&iy[..n], &codeword[..n], "n {n} k {pulses}");
+		}
 	}
 }

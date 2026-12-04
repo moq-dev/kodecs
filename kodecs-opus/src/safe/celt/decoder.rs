@@ -3,17 +3,18 @@
 //! Copyright (c) 2007-2008 CSIRO, 2007-2010 Xiph.Org Foundation, and 2008 Gregory Maxwell.
 
 use super::bands::{self, Channels, Coding};
+use super::comb::{self, comb_filter};
 use super::energy;
 use super::lpc;
 use super::math;
 use super::mdct;
 use super::pitch;
 use super::rate;
-use super::tables::{EBANDS, PREEMPH, WINDOW};
+use super::tables::{EBANDS, PREEMPH, SPREAD_ICDF, TAPSET_ICDF, TF_SELECT_TABLE, TRIM_ICDF, WINDOW};
 use super::vq;
 use super::{
-	BANDS, COMBFILTER_MINPERIOD, DECODE_BUFFER_SIZE, LPC_ORDER, MAX_FRAME, MAX_LM, MAX_PERIOD, OVERLAP,
-	SHORT_MDCT_SIZE, SPREAD_NORMAL,
+	BANDS, COMBFILTER_MINPERIOD, DECODE_BUFFER_SIZE, LPC_ORDER, MAX_FRAME, MAX_FRAME_BYTES, MAX_LM, MAX_PERIOD,
+	OVERLAP, SHORT_MDCT_SIZE, SPREAD_NORMAL,
 };
 use crate::safe::config::SampleRate;
 use crate::safe::math::CELT_SIG_SCALE;
@@ -25,23 +26,8 @@ const BITRES: i32 = BIT_RESOLUTION as i32;
 const PLC_PITCH_LAG_MAX: usize = 720;
 /// The shortest pitch lag concealment searches, a 480 Hz pitch.
 const PLC_PITCH_LAG_MIN: usize = 100;
-/// The largest frame a packet carries.
-const MAX_FRAME_BYTES: usize = 1275;
 /// The samples each channel's history holds.
 const BUFFER: usize = DECODE_BUFFER_SIZE + OVERLAP;
-
-const TRIM_ICDF: [u8; 11] = [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0];
-const SPREAD_ICDF: [u8; 4] = [25, 23, 2, 0];
-const TAPSET_ICDF: [u8; 3] = [2, 1, 0];
-
-/// Time-frequency resolution changes, indexed by LM and then by
-/// `4 * transient + 2 * tf_select + per_band_flag`.
-const TF_SELECT_TABLE: [[i8; 8]; 4] = [
-	[0, -1, 0, -1, 0, -1, 0, -1],
-	[0, -1, 0, -2, 1, 0, 1, -1],
-	[0, -2, 0, -3, 2, 0, 1, -1],
-	[0, -2, 0, -3, 3, 0, 1, -1],
-];
 
 /// How the last frame was produced, which decides how the next loss conceals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,14 +36,6 @@ enum FrameType {
 	Normal,
 	PlcNoise,
 	PlcPeriodic,
-}
-
-/// The pitch postfilter's parameters for one frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Postfilter {
-	period: usize,
-	gain: f32,
-	tapset: usize,
 }
 
 /// A CELT decoder for one or two channels in the standard 48 kHz mode.
@@ -76,8 +54,8 @@ pub(crate) struct Decoder {
 	plc_duration: i32,
 	last_frame_type: FrameType,
 	skip_plc: bool,
-	postfilter: Postfilter,
-	postfilter_old: Postfilter,
+	postfilter: comb::Filter,
+	postfilter_old: comb::Filter,
 	prefilter_and_fold: bool,
 	preemph_mem: [f32; 2],
 	/// Each channel's output history, then the MDCT overlap.
@@ -123,8 +101,8 @@ impl Decoder {
 			plc_duration: 0,
 			last_frame_type: FrameType::None,
 			skip_plc: true,
-			postfilter: Postfilter::default(),
-			postfilter_old: Postfilter::default(),
+			postfilter: comb::Filter::default(),
+			postfilter_old: comb::Filter::default(),
 			prefilter_and_fold: false,
 			preemph_mem: [0.0; 2],
 			decode_mem: [[0.0; BUFFER]; 2],
@@ -146,8 +124,8 @@ impl Decoder {
 		self.plc_duration = 0;
 		self.last_frame_type = FrameType::None;
 		self.skip_plc = true;
-		self.postfilter = Postfilter::default();
-		self.postfilter_old = Postfilter::default();
+		self.postfilter = comb::Filter::default();
+		self.postfilter_old = comb::Filter::default();
 		self.prefilter_and_fold = false;
 		self.preemph_mem = [0.0; 2];
 		self.decode_mem = [[0.0; BUFFER]; 2];
@@ -250,7 +228,7 @@ impl Decoder {
 			dec.skip_to_end();
 		}
 
-		let mut postfilter = Postfilter::default();
+		let mut postfilter = comb::Filter::default();
 		if start == 0 && tell + 16 <= total_bits {
 			if dec.bit_logp(1) {
 				let octave = dec.uint(6);
@@ -330,7 +308,17 @@ impl Decoder {
 		};
 		bits -= anti_collapse_rsv;
 
-		let alloc = rate::compute_allocation(start, end, &offsets, &cap, alloc_trim, bits, c, lm, dec);
+		let alloc = rate::compute_allocation(
+			start,
+			end,
+			&offsets,
+			&cap,
+			alloc_trim,
+			bits,
+			c,
+			lm,
+			rate::Signal::Decode(dec),
+		);
 		energy::unquant_fine(start, end, &mut self.old_band_e, &alloc.fine_quant, dec, c);
 
 		for mem in &mut self.decode_mem[..cc] {
@@ -354,7 +342,8 @@ impl Decoder {
 			x,
 			y: (c == 2).then_some(y),
 		};
-		let collapse_masks = bands::quant_all_bands(&coding, &alloc, channels, dec, &mut self.rng);
+		let collapse_masks =
+			bands::quant_all_bands(&coding, &alloc, channels, bands::Direction::Decode(dec), &mut self.rng);
 
 		let anti_collapse_on = anti_collapse_rsv > 0 && dec.bits(1) != 0;
 		let bits_left = len * 8 - dec.tell() as i32;
@@ -515,7 +504,7 @@ impl Decoder {
 
 	/// Run the pitch postfilter over the frame's `n` new samples, cross-fading from the old
 	/// parameters to the current ones in the first block and to `next` in the rest.
-	fn postfilter_frame(&mut self, n: usize, lm: usize, next: Postfilter) {
+	fn postfilter_frame(&mut self, n: usize, lm: usize, next: comb::Filter) {
 		let out_start = DECODE_BUFFER_SIZE - n;
 		self.postfilter.period = self.postfilter.period.max(COMBFILTER_MINPERIOD);
 		self.postfilter_old.period = self.postfilter_old.period.max(COMBFILTER_MINPERIOD);
@@ -552,11 +541,11 @@ impl Decoder {
 	/// re-applies it after the MDCT overlap, and simulate TDAC on the concealed audio so it
 	/// blends with the next frame's MDCT.
 	fn prefilter_and_fold(&mut self, n: usize) {
-		let old = Postfilter {
+		let old = comb::Filter {
 			gain: -self.postfilter_old.gain,
 			..self.postfilter_old
 		};
-		let new = Postfilter {
+		let new = comb::Filter {
 			gain: -self.postfilter.gain,
 			..self.postfilter
 		};
@@ -835,106 +824,4 @@ fn tf_decode(start: usize, end: usize, transient: bool, lm: usize, dec: &mut ran
 		*tf = i32::from(row[t + 2 * tf_select + *tf as usize]);
 	}
 	tf_res
-}
-
-/// The comb filter's taps for each tapset.
-const COMB_GAINS: [[f32; 3]; 3] = [
-	[0.306_640_63, 0.217_041_02, 0.129_638_67],
-	[0.463_867_2, 0.268_066_4, 0.0],
-	[0.799_804_7, 0.100_097_656, 0.0],
-];
-
-/// Filter `n` samples of `buf` from `at` with a three-tap comb at the pitch period,
-/// cross-fading from `old` to `new` over the window's overlap (none without a window).
-///
-/// Without `out` it filters in place, so later taps read already filtered samples, as
-/// libopus's in-place call does; with it, the result goes there and `buf` is unchanged.
-fn comb_filter(
-	buf: &mut [f32],
-	at: usize,
-	mut out: Option<&mut [f32]>,
-	n: usize,
-	old: Postfilter,
-	new: Postfilter,
-	window: Option<&[f32; OVERLAP]>,
-) {
-	let in_place = out.is_none();
-	let mut write = |buf: &mut [f32], i: usize, value: f32| match out.as_deref_mut() {
-		Some(out) => out[i] = value,
-		None => buf[at + i] = value,
-	};
-	if old.gain == 0.0 && new.gain == 0.0 {
-		if !in_place {
-			for i in 0..n {
-				let value = buf[at + i];
-				write(buf, i, value);
-			}
-		}
-		return;
-	}
-	// A zero gain comes with a zero period, which needs to be at least 2 to read real data.
-	let t0 = old.period.max(COMBFILTER_MINPERIOD);
-	let t1 = new.period.max(COMBFILTER_MINPERIOD);
-	let g00 = old.gain * COMB_GAINS[old.tapset][0];
-	let g01 = old.gain * COMB_GAINS[old.tapset][1];
-	let g02 = old.gain * COMB_GAINS[old.tapset][2];
-	let g10 = new.gain * COMB_GAINS[new.tapset][0];
-	let g11 = new.gain * COMB_GAINS[new.tapset][1];
-	let g12 = new.gain * COMB_GAINS[new.tapset][2];
-	let x = |buf: &[f32], i: usize, back: usize| buf[at + i - back];
-	let mut x1 = buf[at + 1 - t1];
-	let mut x2 = buf[at - t1];
-	let mut x3 = buf[at - t1 - 1];
-	let mut x4 = buf[at - t1 - 2];
-	// An unchanged filter needs no cross-fade.
-	let overlap = match window {
-		Some(_) if old.gain == new.gain && t0 == t1 && old.tapset == new.tapset => 0,
-		Some(_) => OVERLAP,
-		None => 0,
-	};
-	let mut i = 0;
-	if let Some(window) = window {
-		while i < overlap {
-			let x0 = buf[at + i + 2 - t1];
-			let f = window[i] * window[i];
-			let value = buf[at + i]
-				+ (1.0 - f) * g00 * x(buf, i, t0)
-				+ (1.0 - f) * g01 * (buf[at + i + 1 - t0] + x(buf, i, t0 + 1))
-				+ (1.0 - f) * g02 * (buf[at + i + 2 - t0] + x(buf, i, t0 + 2))
-				+ f * g10 * x2
-				+ f * g11 * (x1 + x3)
-				+ f * g12 * (x0 + x4);
-			write(buf, i, value);
-			x4 = x3;
-			x3 = x2;
-			x2 = x1;
-			x1 = x0;
-			i += 1;
-		}
-	}
-	if new.gain == 0.0 {
-		if !in_place {
-			for i in overlap..n {
-				let value = buf[at + i];
-				write(buf, i, value);
-			}
-		}
-		return;
-	}
-
-	// The constant filter, which rereads its history from the current position.
-	let mut x4 = buf[at + i - t1 - 2];
-	let mut x3 = buf[at + i - t1 - 1];
-	let mut x2 = buf[at + i - t1];
-	let mut x1 = buf[at + i + 1 - t1];
-	while i < n {
-		let x0 = buf[at + i + 2 - t1];
-		let value = buf[at + i] + g10 * x2 + g11 * (x1 + x3) + g12 * (x0 + x4);
-		write(buf, i, value);
-		x4 = x3;
-		x3 = x2;
-		x2 = x1;
-		x1 = x0;
-		i += 1;
-	}
 }
