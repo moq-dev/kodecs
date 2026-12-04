@@ -126,12 +126,13 @@ jobs:
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
+      # The key covers what `just fetch-bench` fetches: all but the source- inputs.
       - name: Key the inputs cache
         id: inputs
         shell: bash
         env:
           BENCH_BASE: ${{ steps.baseline.outputs.sha }}
-        run: echo "key=$(bash .github/inputs-cache.sh key "$BENCH_BASE")" >> "$GITHUB_OUTPUT"
+        run: echo "key=$(bash .github/inputs-cache.sh key '^source-' "$BENCH_BASE")" >> "$GITHUB_OUTPUT"
 
       - name: Restore inputs
         id: restore
@@ -261,9 +262,10 @@ jobs:
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
+      # The key covers what `just fetch-tests` fetches: all but the clip- and source- inputs.
       - name: Key the inputs cache
         id: inputs
-        run: echo "key=$(bash .github/inputs-cache.sh key)" >> "$GITHUB_OUTPUT"
+        run: echo "key=$(bash .github/inputs-cache.sh key '^(clip|source)-')" >> "$GITHUB_OUTPUT"
 
       - name: Restore inputs
         id: restore

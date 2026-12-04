@@ -2,23 +2,37 @@
 # Nightly's cache of `just fetch` inputs: one entry per OS, keyed on the set of input sha256s
 # it holds, so it changes only when that set does.
 #
-#   inputs-cache.sh key [base]  print the key for inputs.txt plus base's, if base has one,
-#                               and write the set to $RUNNER_TEMP/inputs.sha256
-#   inputs-cache.sh prune       delete cached entries outside that set
-#   inputs-cache.sh cleanup KEY delete this OS's older inputs- entries on this ref, once KEY's exists
+#   inputs-cache.sh key SKIP [base]  print the key for the inputs in inputs.txt, plus base's if
+#                                    base has one, whose names do not match the regex SKIP (the
+#                                    job's fetch recipe's filter), and write the set to
+#                                    $RUNNER_TEMP/inputs.sha256
+#   inputs-cache.sh prune            delete cached entries outside that set
+#   inputs-cache.sh cleanup KEY      delete this OS's older inputs- entries on this ref, once
+#                                    KEY's exists
 set -euo pipefail
 export LC_ALL=C
 
+usage() {
+	echo "usage: $0 key SKIP [base] | prune | cleanup KEY" >&2
+	exit 1
+}
+
 set_file=$RUNNER_TEMP/inputs.sha256
 
-case $1 in
+# Windows' native jq ends lines with CRLF.
+jq() {
+	command jq "$@" | tr -d '\r'
+}
+
+case ${1:-} in
 key)
+	[[ $# -ge 2 ]] || usage
 	{
 		cat inputs.txt
-		if [[ -n ${2:-} ]] && git cat-file -e "$2:inputs.txt" 2> /dev/null; then
-			git show "$2:inputs.txt"
+		if [[ -n ${3:-} ]] && git cat-file -e "$3:inputs.txt" 2> /dev/null; then
+			git show "$3:inputs.txt"
 		fi
-	} | awk '$1 != "" && $1 !~ /^#/ { print $2 }' | sort -u > "$set_file"
+	} | awk -v skip="$2" '$1 != "" && $1 !~ /^#/ && $1 !~ skip { print $2 }' | sort -u > "$set_file"
 	echo "inputs-v2-$RUNNER_OS-$(sha256sum < "$set_file" | cut -c1-64)"
 	;;
 prune)
@@ -35,6 +49,7 @@ prune)
 	done
 	;;
 cleanup)
+	[[ $# -eq 2 ]] || usage
 	key=$2
 	entries=$(gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --key inputs- \
 		--limit 100 --json id,key,createdAt)
@@ -53,11 +68,17 @@ cleanup)
 		| "\(.id) \(.key)"
 	' <<< "$entries" | while read -r id name; do
 		echo "deleting $name"
-		gh cache delete --repo "$GITHUB_REPOSITORY" "$id"
+		# An overlapping run may have deleted it first.
+		if ! out=$(gh cache delete --repo "$GITHUB_REPOSITORY" "$id" 2>&1); then
+			if [[ $out != *"Could not find a cache matching"* ]]; then
+				echo "$out" >&2
+				exit 1
+			fi
+			echo "already deleted"
+		fi
 	done
 	;;
 *)
-	echo "usage: $0 key [base] | prune | cleanup KEY" >&2
-	exit 1
+	usage
 	;;
 esac
