@@ -39,6 +39,14 @@ unused for 30 days in `just fetch`). Inputs change rarely, and pruning to the
 current manifest would delete entries other branches and bench baselines
 still use.
 
+Decided 2026-12-04 (maintainer, /quest-run): ✅ no `concurrency` group on
+Nightly (rejected: a per-ref queue or lock that keeps pending runs, keeping
+the per-ref group). The first-attempt gate below already stops older reruns
+from publishing, and Actions' `concurrency` keeps one pending run, so a group
+would let a dispatch or rerun cancel a pending scheduled Nightly and lose its
+report. The remaining race, a manual dispatch overlapping the 07:00 scheduled
+run, costs at most one extra cache upload that the next run deletes.
+
 What already caches, measured 2026-12-04:
 
 - **Dev hosts**: `just fetch` unpacks each input into
@@ -95,9 +103,8 @@ Implementation:
   superseded entry leaves at once instead of after GitHub's 7-day idle
   eviction, and a cleanup a canceled run missed happens on the next run.
 - Only a run's first attempt (`github.run_attempt == 1`) saves or cleans up,
-  and Nightly gets a per-ref `concurrency` group, so a rerun of an older
-  Nightly, which keeps its original baseline, cannot republish an older
-  snapshot and delete the newer one, and two runs never publish at once.
+  so a rerun of an older Nightly, which keeps its original baseline, cannot
+  republish an older snapshot and delete the newer one.
 - Validation: dispatch Nightly twice on the branch; the second run's jobs
   log no `fetching` line, and `gh cache list --ref refs/heads/<branch>`
   shows one `inputs-` entry per OS. After landing, check the same on the
