@@ -288,7 +288,8 @@ impl Encoder {
 	/// Encode `frame_size` samples per channel of interleaved `pcm` at the input rate into
 	/// `enc`, after anything already coded there, filling at most its buffer and 1275
 	/// bytes. Returns the finished frame. Panics, where libopus asserts, if what `enc`
-	/// already holds overflows the frame's size cap; Opus only puts SILK's hybrid bytes there.
+	/// already holds overflows the frame's size cap; Opus only puts a hybrid frame's SILK layer and
+	/// redundancy signalling there.
 	pub(crate) fn encode<'a>(
 		&mut self,
 		pcm: &[f32],
