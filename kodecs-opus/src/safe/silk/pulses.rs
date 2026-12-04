@@ -1,10 +1,10 @@
 //! Excitation pulse decoding, from silk/decode_pulses.c, shell_coder.c, and code_signs.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
+use super::MAX_FRAME_LENGTH;
 use super::channel::SignalType;
 use super::range;
 use super::tables::*;
-use super::MAX_FRAME_LENGTH;
 
 pub(super) const SHELL_CODEC_FRAME_LENGTH: usize = 16;
 pub(super) const MAX_NB_SHELL_BLOCKS: usize = MAX_FRAME_LENGTH / SHELL_CODEC_FRAME_LENGTH;

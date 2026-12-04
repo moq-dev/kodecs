@@ -1,7 +1,7 @@
 //! RFC 8251's decoder test vectors, checked with `opus_compare` as libopus's
 //! `tests/run_vectors.sh` does.
 //!
-//! `just fetch` unpacks the vectors, and the build script builds C libopus 1.3.1's
+//! `just fetch` unpacks the vectors, and the build script builds C libopus 1.6.1's
 //! `opus_compare`.
 
 use std::path::Path;

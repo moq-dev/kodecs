@@ -4,9 +4,8 @@
 
 mod channel;
 mod cng;
-#[allow(dead_code, reason = "the Opus encoder will drive the SILK encoder")]
-mod encoder;
-mod fixed;
+pub(super) mod encoder;
+pub(super) mod fixed;
 mod lpc;
 mod nlsf;
 mod plc;
@@ -15,8 +14,8 @@ mod resampler;
 mod stereo;
 mod tables;
 
-use super::range;
 use super::Error;
+use super::range;
 use channel::{Channel, Coding, SignalType};
 use tables::{LBRR_FLAGS_2_ICDF, LBRR_FLAGS_3_ICDF};
 
@@ -171,10 +170,10 @@ impl Decoder {
 
 		let mut ms_pred_q13 = [0i32; 2];
 		let mut decode_only_middle = false;
-		if let Some(range) = range.as_deref_mut() {
-			if self.channels[0].frames_decoded == 0 {
-				self.decode_flags(range, internal);
-			}
+		if let Some(range) = range.as_deref_mut()
+			&& self.channels[0].frames_decoded == 0
+		{
+			self.decode_flags(range, internal);
 		}
 
 		if internal == 2 {

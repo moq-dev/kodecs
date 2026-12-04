@@ -15,10 +15,10 @@ use super::{
 	BANDS, MAX_FRAME, MAX_FRAME_BYTES, MAX_LM, MAX_PERIOD, OVERLAP, SHORT_MDCT_SIZE, SPREAD_AGGRESSIVE, SPREAD_NONE,
 	SPREAD_NORMAL,
 };
+use crate::safe::Error;
 use crate::safe::config::SampleRate;
 use crate::safe::math::CELT_SIG_SCALE;
 use crate::safe::range::{self, BIT_RESOLUTION};
-use crate::safe::Error;
 
 const BITRES: i32 = BIT_RESOLUTION as i32;
 /// The bands the tonality analysis reports leakage for.
@@ -253,21 +253,10 @@ impl Encoder {
 		self.force_intra = prediction == 0;
 	}
 
-	/// The expected packet loss, in percent.
-	pub(crate) fn set_packet_loss(&mut self, percent: i32) {
-		assert!((0..=100).contains(&percent), "packet loss {percent}% out of range");
-		self.loss_rate = percent;
-	}
-
 	/// The input's resolution in bits, below which it counts as silence.
 	pub(crate) fn set_lsb_depth(&mut self, depth: u32) {
 		assert!((8..=24).contains(&depth), "LSB depth {depth} out of range");
 		self.lsb_depth = depth;
-	}
-
-	/// Never invert a stereo band's phase, keeping downmixes safe.
-	pub(crate) fn set_phase_inversion_disabled(&mut self, disabled: bool) {
-		self.disable_inv = disabled;
 	}
 
 	/// The tonality analysis of the next frame, if any.
@@ -278,11 +267,6 @@ impl Encoder {
 	/// What SILK coded below the next hybrid frame.
 	pub(crate) fn set_silk_info(&mut self, info: SilkInfo) {
 		self.silk_info = info;
-	}
-
-	/// The range coder's final state after the last frame, which the decoder reproduces.
-	pub(crate) fn final_range(&self) -> u32 {
-		self.rng
 	}
 
 	/// Encode `frame_size` samples per channel of interleaved `pcm` at the input rate into

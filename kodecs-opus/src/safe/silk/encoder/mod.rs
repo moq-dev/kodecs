@@ -20,13 +20,14 @@ mod vad;
 #[cfg(test)]
 mod round_trip;
 
-use super::channel::{Coding, Indices, SignalType};
+pub(in crate::safe) use super::channel::SignalType;
+use super::channel::{Coding, Indices};
 use super::fixed::{limit, lin2log, rshift_round, smlawb, smulbb};
 use super::resampler::Resampler;
 use super::tables::{LBRR_FLAGS_2_ICDF, LBRR_FLAGS_3_ICDF, QUANTIZATION_OFFSETS_Q10};
-use super::{range, Error};
-use super::{LTP_ORDER, MAX_API_FRAME_LENGTH, MAX_FRAMES_PER_PACKET, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR};
-use crate::safe::math::{float2int, CELT_SIG_SCALE};
+use super::{Error, range};
+use super::{LTP_ORDER, MAX_API_FRAME_LENGTH, MAX_FRAME_LENGTH, MAX_FRAMES_PER_PACKET, MAX_LPC_ORDER, MAX_NB_SUBFR};
+use crate::safe::math::{CELT_SIG_SCALE, float2int};
 
 /// The highest noise shaping filter order.
 const MAX_SHAPE_LPC_ORDER: usize = 24;
@@ -333,7 +334,6 @@ pub(crate) struct Control {
 	pub packet_loss_percentage: i32,
 	/// 0 to 10.
 	pub complexity: i32,
-	pub use_in_band_fec: bool,
 	/// Whether this packet codes in-band FEC.
 	pub lbrr_coded: bool,
 	pub use_dtx: bool,
@@ -670,12 +670,12 @@ impl Encoder {
 			let mut target_rate_bps = smulbb(n_bits, if control.payload_size_ms == 10 { 100 } else { 50 });
 			// Pay back some of the bits earlier frames and packets overspent.
 			target_rate_bps -= self.n_bits_exceeded * 1000 / BITRESERVOIR_DECAY_TIME_MS;
-			if let Some(range) = range.as_deref() {
-				if channels[0].n_frames_encoded > 0 {
-					let bits_balance =
-						range.tell() as i32 - self.n_bits_used_lbrr - n_bits * channels[0].n_frames_encoded as i32;
-					target_rate_bps -= bits_balance * 1000 / BITRESERVOIR_DECAY_TIME_MS;
-				}
+			if let Some(range) = range.as_deref()
+				&& channels[0].n_frames_encoded > 0
+			{
+				let bits_balance =
+					range.tell() as i32 - self.n_bits_used_lbrr - n_bits * channels[0].n_frames_encoded as i32;
+				target_rate_bps -= bits_balance * 1000 / BITRESERVOIR_DECAY_TIME_MS;
 			}
 			// Never above the input rate.
 			target_rate_bps = limit(target_rate_bps, control.bit_rate, 5000);

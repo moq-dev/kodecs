@@ -2,8 +2,8 @@
 
 // Copyright (c) 2011 Xiph.Org Foundation and Skype Limited, 2024 Arm Limited.
 
-pub(super) use super::config::{Bandwidth, Mode, SampleRate};
 use super::Error;
+pub(super) use super::config::{Bandwidth, Mode, SampleRate};
 
 /// Samples per channel in each of `packet`'s frames at `sample_rate`, read from its
 /// TOC byte, or `None` for an empty packet or a rate Opus does not code (8, 12, 16,

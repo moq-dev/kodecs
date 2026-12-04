@@ -287,8 +287,8 @@ impl Spec {
 		})
 	}
 
-	/// The stream C libopus 1.3.1 encodes, which every decoder is checked on: it is the
-	/// release moq-audio's encoder transpiles, so these are the packets moq-audio sends.
+	/// The stream C libopus 1.6.1 encodes, which every decoder is checked on: it is the
+	/// release kodecs-opus ports, so these are the packets moq-audio sends.
 	///
 	/// Every spec's is encoded once a process, on first use.
 	pub fn reference(&self) -> &'static Stream {
@@ -297,8 +297,8 @@ impl Spec {
 			SPECS
 				.iter()
 				.map(|spec| {
-					spec.encode(Implementation::Libopus(Version::V1_3_1))
-						.unwrap_or_else(|err| panic!("C libopus 1.3.1 failed to encode {spec}: {err}"))
+					spec.encode(Implementation::Libopus(Version::V1_6_1))
+						.unwrap_or_else(|err| panic!("C libopus 1.6.1 failed to encode {spec}: {err}"))
 				})
 				.collect()
 		});

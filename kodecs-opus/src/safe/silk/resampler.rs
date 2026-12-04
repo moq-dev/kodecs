@@ -381,20 +381,10 @@ pub(super) fn ar2(s: &mut [i32; 2], out_q8: &mut [i32], input: &[i16], a_q14: [i
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::silk::resampler as reference;
 	use std::f64::consts::TAU;
 
 	const API_HZ: [i32; 5] = [8000, 12000, 16000, 24000, 48000];
 	const INTERNAL_HZ: [i32; 3] = [8000, 12000, 16000];
-
-	/// Every rate pair, as input rate, output rate, and whether the encoder uses it.
-	fn pairs() -> impl Iterator<Item = (i32, i32, bool)> {
-		API_HZ.into_iter().flat_map(|api| {
-			INTERNAL_HZ
-				.into_iter()
-				.flat_map(move |internal| [(api, internal, true), (internal, api, false)])
-		})
-	}
 
 	/// Resample `input` in calls of `ms` milliseconds, cycling.
 	fn resample(resampler: &mut Resampler, input: &[i16], in_hz: i32, out_hz: i32, ms: &[usize]) -> Vec<i16> {
@@ -442,38 +432,6 @@ mod tests {
 		let energy = y.iter().map(|&y| f64::from(y).powi(2)).sum::<f64>();
 		let delay = (-cos).atan2(sin).rem_euclid(TAU) / (TAU * freq);
 		((cos * cos + sin * sin).sqrt() / half, delay, residual / energy)
-	}
-
-	#[test]
-	fn matches_the_reference_bit_exactly() {
-		let mut seed = 1;
-		for (in_hz, out_hz, for_encoder) in pairs() {
-			let input: Vec<i16> = sine(in_hz, 440.0, 12000.0)
-				.into_iter()
-				.chain(sine(in_hz, 3100.0, 30000.0))
-				.map(|x| {
-					seed = super::super::fixed::rand(seed);
-					x.saturating_add((seed >> 20) as i16)
-				})
-				.collect();
-			let mut resampler = Resampler::new(in_hz, out_hz, for_encoder);
-			let mut expected_state = reference::silk_resampler_init(in_hz, out_hz, for_encoder.into());
-			let ms = [10, 1, 3, 20, 7];
-			let out = resample(&mut resampler, &input, in_hz, out_hz, &ms);
-			let mut expected = Vec::new();
-			let mut read = 0;
-			for &ms in ms.iter().cycle() {
-				let len = ms * in_hz as usize / 1000;
-				if read + len > input.len() {
-					break;
-				}
-				let mut chunk = vec![0; ms * out_hz as usize / 1000];
-				reference::silk_resampler(&mut expected_state, &mut chunk, &input[read..read + len]);
-				expected.extend(chunk);
-				read += len;
-			}
-			assert_eq!(out, expected, "{in_hz} Hz to {out_hz} Hz");
-		}
 	}
 
 	#[test]

@@ -2,9 +2,9 @@
 //! celt/rate.h.
 //! Copyright (c) 2007-2009 Xiph.Org Foundation.
 
+use super::BANDS;
 use super::energy::MAX_FINE_BITS;
 use super::tables::{ALLOC_VECTORS, CACHE_BITS, CACHE_CAPS, CACHE_INDEX, EBANDS, LOG_N};
-use super::BANDS;
 use crate::safe::range::{self, BIT_RESOLUTION};
 
 const BITRES: i32 = BIT_RESOLUTION as i32;
@@ -32,11 +32,7 @@ pub(super) fn pulse_cache(band: usize, lm: i32) -> &'static [u8] {
 
 /// The pulse count a pseudo-pulse index codes.
 pub(super) fn get_pulses(i: i32) -> i32 {
-	if i < 8 {
-		i
-	} else {
-		(8 + (i & 7)) << ((i >> 3) - 1)
-	}
+	if i < 8 { i } else { (8 + (i & 7)) << ((i >> 3) - 1) }
 }
 
 /// The pseudo-pulse count whose cost is nearest `bits` eighth bits.

@@ -1,8 +1,8 @@
 //! Voice activity detection, from silk/VAD.c, ana_filt_bank_1.c, and sigm_Q15.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::fixed::{add_pos_sat32, lin2log, rshift_round, sat16, smlabb, smlawb, smulwb, smulww, sqrt_approx};
 use super::super::MAX_FRAME_LENGTH;
+use super::super::fixed::{add_pos_sat32, lin2log, rshift_round, sat16, smlabb, smlawb, smulwb, smulww, sqrt_approx};
 use super::VAD_N_BANDS;
 
 /// `VAD_INTERNAL_SUBFRAMES_LOG2`.

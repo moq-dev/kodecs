@@ -1,7 +1,7 @@
 //! End-to-end checks: SILK packets the encoder writes decode cleanly through
 //! [`crate::Decoder`].
 
-use super::{range, Control, Encoder, Prefill};
+use super::{Control, Encoder, Prefill, range};
 use crate::{Decoder, Mapping};
 
 /// A deterministic speech-like test signal at `rate`: voiced stretches (a gliding pulse train

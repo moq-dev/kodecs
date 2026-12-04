@@ -9,11 +9,11 @@ use super::fixed::{
 };
 use super::resampler::Resampler;
 use super::tables::*;
-use super::{cng, lpc, nlsf, plc, pulses, range};
 use super::{
-	Rate, LTP_ORDER, MAX_FRAMES_PER_PACKET, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_LTP_MEM_LENGTH, MAX_NB_SUBFR,
-	MAX_SUB_FRAME_LENGTH,
+	LTP_ORDER, MAX_FRAME_LENGTH, MAX_FRAMES_PER_PACKET, MAX_LPC_ORDER, MAX_LTP_MEM_LENGTH, MAX_NB_SUBFR,
+	MAX_SUB_FRAME_LENGTH, Rate,
 };
+use super::{cng, lpc, nlsf, plc, pulses, range};
 
 /// `BWE_AFTER_LOSS_Q16`: the bandwidth expansion after a loss.
 const BWE_AFTER_LOSS_Q16: i32 = 63570;
@@ -30,7 +30,7 @@ pub(super) const GAIN_INV_SCALE_Q16: i32 = 1_907_825;
 
 /// What a frame codes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum SignalType {
+pub(in crate::safe) enum SignalType {
 	#[default]
 	Inactive,
 	Unvoiced,

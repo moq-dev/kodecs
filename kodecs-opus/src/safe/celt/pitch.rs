@@ -296,11 +296,7 @@ pub(super) fn remove_doubling(
 		}
 		// Look for another strong correlation at t1b.
 		let t1b = if k == 2 {
-			if t1 + t0 > max_period {
-				t0
-			} else {
-				t0 + t1
-			}
+			if t1 + t0 > max_period { t0 } else { t0 + t1 }
 		} else {
 			(2 * second_check * t0 + k) / (2 * k)
 		};

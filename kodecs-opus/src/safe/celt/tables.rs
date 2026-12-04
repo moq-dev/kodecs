@@ -752,7 +752,7 @@ pub(super) const BITREV60: [i16; 60] = [
 ];
 
 /// The FFT of each MDCT size, by shift from the 1920-sample MDCT.
-pub(super) const FFT_STATES: [FftState; 4] = [
+pub(in crate::safe) const FFT_STATES: [FftState; 4] = [
 	FftState {
 		nfft: 480,
 		scale: 0.0020833334,
