@@ -99,9 +99,13 @@ Implementation:
   hashes.
 - Once the current key's entry exists on its ref (just saved, or an exact
   hit), the saving job deletes that OS's other `inputs-` entries on that ref
-  (`gh cache delete`, which needs `actions: write` on that job alone), so a
+  created before it (`gh cache list` reports each entry's creation time;
+  `gh cache delete` needs `actions: write` on that job alone), so a
   superseded entry leaves at once instead of after GitHub's 7-day idle
   eviction, and a cleanup a canceled run missed happens on the next run.
+  Deleting only older entries means two overlapping runs with different
+  keys cannot delete each other's entry: the newer one survives, and the
+  next run removes it if it is stale.
 - Only a run's first attempt (`github.run_attempt == 1`) saves or cleans up,
   so a rerun of an older Nightly, which keeps its original baseline, cannot
   republish an older snapshot and delete the newer one.
