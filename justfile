@@ -216,8 +216,23 @@ bench *args:
 	fi
 	just fetch-bench "$base"
 	# kodecs-h264-reference's encode bench reads the raw sources, which fetch-bench leaves out
-	# of Nightly's inputs cache.
-	if [[ " $* " == *encode-bench* || " $* " == *" --all-features "* ]]; then
+	# of Nightly's inputs cache: fetch them when the arguments enable it and name no other bench.
+	enabled= named= encode= previous=
+	for arg in "$@"; do
+		case $arg in
+			*encode-bench* | --all-features) enabled=1 ;;
+			--bench=encode) named=1 encode=1 ;;
+			--bench=*) named=1 ;;
+		esac
+		if [[ $previous == --bench ]]; then
+			named=1
+			if [[ $arg == encode ]]; then
+				encode=1
+			fi
+		fi
+		previous=$arg
+	done
+	if [[ -n $enabled && ( -z $named || -n $encode ) ]]; then
 		just fetch
 	fi
 	if [[ -n $base ]] && ! git cat-file -e "$base:inputs.txt" 2>/dev/null; then

@@ -62,7 +62,10 @@ fn cases() -> Vec<Case> {
 			Threads::All,
 		);
 		add(Codec::OpenH264, Threads::One);
-		add(Codec::OpenH264, Threads::AtMost(openh264::MAX_THREADS));
+		// On one core this row would repeat the one-thread row, under the same name.
+		if Threads::AtMost(openh264::MAX_THREADS).count() > 1 {
+			add(Codec::OpenH264, Threads::AtMost(openh264::MAX_THREADS));
+		}
 	}
 	cases
 }
