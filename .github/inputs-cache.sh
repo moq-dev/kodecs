@@ -29,7 +29,8 @@ prune)
 	fi
 	cache=${XDG_CACHE_HOME:-$home/.cache}/kodecs
 	# Also drops partial downloads (.<sha256>.XXXXXX) an interrupted fetch left.
-	comm -23 <(ls -A "$cache" | sort) "$set_file" | while read -r name; do
+	comm -23 <(find "$cache" -mindepth 1 -maxdepth 1 -printf '%f
+' | sort) "$set_file" | while read -r name; do
 		echo "pruning $name"
 		rm -rf "${cache:?}/$name"
 	done
