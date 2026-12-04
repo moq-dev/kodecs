@@ -32,8 +32,8 @@ fetch manifest="inputs.txt":
 		case $url in
 			# Kept packed: the H.264 conformance zips hold gigabytes of encoder traces no test reads.
 			*.zip) mv "$tmp/archive" "$tmp/tree/archive.zip" ;;
-			# A bare stream, such as a benchmark clip, kept under its own name.
-			*.264) mv "$tmp/archive" "$tmp/tree/${url##*/}" ;;
+			# A bare stream, such as a benchmark clip, kept under one name whatever its URL's.
+			*.264) mv "$tmp/archive" "$tmp/tree/stream.264" ;;
 			*) tar -xzf "$tmp/archive" -C "$tmp/tree" --strip-components=1 ;;
 		esac
 		# A concurrent fetch may win the rename; its tree is the same.
@@ -53,20 +53,29 @@ fetch manifest="inputs.txt":
 	done <<< "$manifest" | xargs -r -n 3 -P 8 bash -c 'fetch "$@"' fetch
 
 # Fetch every input but the H.264 conformance archives (1.6 GB from a slow server), which only
-# kodecs-h264-harness's tests and kodecs-h264-reference read, and the benchmark clips, which only
-# its benches and tests read; not builds or fuzz targets.
+# kodecs-h264-harness's tests and kodecs-h264-reference read, the benchmark clips, which only
+# its benches and tests read, and the clips' raw sources; not builds or fuzz targets.
 [private]
 fetch-builds:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	grep -v -e '^h264-' -e '^clip-' inputs.txt | just fetch -
+	grep -v -e '^h264-' -e '^clip-' -e '^source-' inputs.txt | just fetch -
 
-# Fetch every input but the benchmark clips, which only kodecs-h264-reference reads.
+# Fetch every input but the benchmark clips, which only kodecs-h264-reference reads, and their
+# raw sources.
 [private]
 fetch-tests:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	grep -v '^clip-' inputs.txt | just fetch -
+	grep -v -e '^clip-' -e '^source-' inputs.txt | just fetch -
+
+# Fetch every input but the clips' raw sources (500 MB of y4m), which only
+# kodecs-h264-harness/clips/encode.sh reads; `just fetch` gets them too.
+[private]
+fetch-decoders:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	grep -v '^source-' inputs.txt | just fetch -
 
 # Lint, format-check, and compile every crate but kodecs-h264-reference (`just reference`).
 check: fetch-builds
@@ -100,7 +109,7 @@ test: fetch-tests
 # streams, cross-checks them on the benchmark clips, and replays the differential fuzz target's
 # corpus, in the flake's .#reference shell,
 # which alone builds OpenH264.
-reference: fetch
+reference: fetch-decoders
 	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --locked -- -D warnings
 	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --locked
 	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --locked
@@ -180,13 +189,13 @@ vaapi:
 # Cargo's after `--`, such as `just bench main -- -p kodecs-rtmp`, or `-- -p kodecs-h264-reference`
 # for OpenH264 and FFmpeg.
 [positional-arguments]
-bench *args: fetch
+bench *args: fetch-decoders
 	#!/usr/bin/env bash
 	set -euo pipefail
 	if [[ -n ${1:-} && $1 != -* ]]; then
 		base=$(git rev-parse --verify --end-of-options "$1^{commit}")
 		if git cat-file -e "$base:inputs.txt" 2>/dev/null; then
-			git show "$base:inputs.txt" | just fetch -
+			git show "$base:inputs.txt" | grep -v '^source-' | just fetch -
 		elif git cat-file -e "$base:kodecs-opus-harness" 2>/dev/null; then
 			# Before inputs.txt the baseline loaded libopus from its Nix shell.
 			libraries=$(nix develop "git+file:.?rev=$base&shallow=1" --command \

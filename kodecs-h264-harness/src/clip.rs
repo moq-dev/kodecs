@@ -27,14 +27,11 @@ pub fn bitstream(name: &str) -> Result<Vec<u8>> {
 	std::fs::read(&path).map_err(|source| Error::Io { path, source })
 }
 
-/// Where `just fetch` keeps capture `name`: under its URL's file name.
+/// Where `just fetch` keeps capture `name`.
 fn capture(name: &str) -> Result<PathBuf> {
 	let input = inputs::find(&format!("clip-{name}"))?;
-	let file = input
-		.url
-		.rsplit('/')
-		.next()
-		.filter(|file| file.ends_with(".264"))
-		.ok_or_else(|| Error::Missing(format!("{name} is no conformance stream or capture")))?;
-	input.file(file)
+	if !input.url.ends_with(".264") {
+		return Err(Error::Missing(format!("{name} is no conformance stream or capture")));
+	}
+	input.file("stream.264")
 }

@@ -18,7 +18,7 @@ encodes anything, it proves itself by running x264 and OpenH264 through it.
 ## Plan
 
 - Clips: the raw camera and screen captures `just bench`'s decoder clips were encoded
-  from (inputs `clip-camera` and `clip-screen` in `/inputs.txt`, 60 frames each at 1080p
+  from (inputs `source-camera` and `source-screen` in `/inputs.txt`, 60 frames each at 1080p
   and 720p as y4m, made by `kodecs-h264-harness/clips/`) as raw input, plus screen content that stresses the
   [screen child](/quest/m2/kodecs-h264/screen.md): scrolling text, slide changes,
   an IDE, a game. Free to redistribute, fetched by URL and sha256.

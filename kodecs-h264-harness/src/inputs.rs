@@ -16,7 +16,7 @@ pub(crate) struct Input {
 pub(crate) fn all() -> impl Iterator<Item = Input> {
 	include_str!("../../inputs.txt")
 		.lines()
-		.filter(|line| !line.is_empty() && !line.starts_with('#'))
+		.filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
 		.map(|line| {
 			let mut fields = line.split_whitespace();
 			let mut next = || fields.next().expect("inputs.txt lines have three fields");

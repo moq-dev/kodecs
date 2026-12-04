@@ -4,11 +4,12 @@
 //! matched by access unit. AMD's VA-API decoder agreed with FFmpeg bit for bit on the captures
 //! OpenH264 differs on.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 use kodecs_h264_harness::{Decoder, Result, access_units, clip, in_scope};
 use kodecs_h264_reference::ffmpeg::Ffmpeg;
-use kodecs_h264_reference::fuzz::{Decoded, decode};
+use kodecs_h264_reference::fuzz::decode;
 use kodecs_h264_reference::openh264::OpenH264;
 
 /// The captures OpenH264 decodes a few samples of some B pictures wrong in: every High stream,
@@ -25,16 +26,36 @@ const OPENH264_FAILS: &[&str] = &[
 	"x264-camera-high-1080p",
 ];
 
+/// A decoded picture, its samples reduced to a digest, so the captures' 5 GB of pictures need
+/// not stay in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Picture {
+	id: u64,
+	size: (usize, usize),
+	digest: u64,
+}
+
 /// A capture and FFmpeg's pictures of it, by access unit.
 struct Capture {
 	name: &'static str,
 	stream: Vec<u8>,
-	pictures: Vec<Decoded>,
+	pictures: Vec<Picture>,
 }
 
 /// `stream`'s pictures through `decoder`, by access unit.
-fn pictures<D: Decoder>(decoder: Result<D>, stream: &[u8]) -> Result<Vec<Decoded>> {
-	let mut pictures = decode(&mut decoder?, stream)?;
+fn pictures<D: Decoder>(decoder: Result<D>, stream: &[u8]) -> Result<Vec<Picture>> {
+	let mut pictures: Vec<_> = decode(&mut decoder?, stream)?
+		.into_iter()
+		.map(|picture| {
+			let mut digest = DefaultHasher::new();
+			picture.i420.hash(&mut digest);
+			Picture {
+				id: picture.id,
+				size: picture.size,
+				digest: digest.finish(),
+			}
+		})
+		.collect();
 	pictures.sort_by_key(|picture| picture.id);
 	Ok(pictures)
 }
@@ -65,9 +86,11 @@ fn check_all(check: impl Fn(&Capture) -> std::result::Result<(), String>) {
 		.collect();
 	assert!(
 		failures.is_empty(),
-		"{} captures:\n{}",
+		"{} captures:
+{}",
 		failures.len(),
-		failures.join("\n")
+		failures.join("
+")
 	);
 }
 
@@ -98,34 +121,33 @@ fn ffmpeg() {
 	});
 }
 
-/// OpenH264 decodes FFmpeg's pictures from every capture outside `OPENH264_FAILS`, and not from
-/// any inside it, so the list stays exact.
+/// OpenH264 decodes FFmpeg's pictures from every capture outside `OPENH264_FAILS`, and from each
+/// inside it the same pictures with some samples differing, so the list stays exact. Any other
+/// failure, such as an error the benches would panic on, fails every capture.
 #[test]
 fn openh264() {
 	check_all(|capture| {
-		let matches = pictures(OpenH264::new(), &capture.stream)
-			.map_err(|err| err.to_string())
-			.and_then(|pictures| {
-				if pictures.len() != capture.pictures.len() {
-					return Err(format!(
-						"decoded {} pictures, FFmpeg {}",
-						pictures.len(),
-						capture.pictures.len()
-					));
-				}
-				match pictures
-					.iter()
-					.zip(&capture.pictures)
-					.find(|(ours, theirs)| ours != theirs)
-				{
-					Some((picture, _)) => Err(format!("differs from FFmpeg on access unit {}", picture.id)),
-					None => Ok(()),
-				}
-			});
-		match (matches, OPENH264_FAILS.contains(&capture.name)) {
-			(Ok(()), false) | (Err(_), true) => Ok(()),
-			(Ok(()), true) => Err("matched FFmpeg, but is listed as failing".into()),
-			(Err(err), false) => Err(format!("OpenH264 {err}")),
+		let pictures = pictures(OpenH264::new(), &capture.stream).map_err(|err| format!("OpenH264: {err}"))?;
+		let same_pictures = pictures.len() == capture.pictures.len()
+			&& pictures
+				.iter()
+				.zip(&capture.pictures)
+				.all(|(ours, theirs)| (ours.id, ours.size) == (theirs.id, theirs.size));
+		if !same_pictures {
+			return Err(format!(
+				"OpenH264 output {} pictures that are not FFmpeg's {}",
+				pictures.len(),
+				capture.pictures.len()
+			));
+		}
+		let differs = pictures
+			.iter()
+			.zip(&capture.pictures)
+			.find(|(ours, theirs)| ours.digest != theirs.digest);
+		match (differs, OPENH264_FAILS.contains(&capture.name)) {
+			(None, false) | (Some(_), true) => Ok(()),
+			(None, true) => Err("OpenH264 matched FFmpeg, but is listed as failing".into()),
+			(Some((picture, _)), false) => Err(format!("OpenH264 differs from FFmpeg on access unit {}", picture.id)),
 		}
 	});
 }

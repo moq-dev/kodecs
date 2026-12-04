@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Uploads clips (encode.sh's .264 files, and each sources.sh directory packed as
-# <source>.tar.gz) to the public B2 bucket kodecs-moq-dev, each under <sha256>/<file name> so an
-# upload never changes what an older inputs.txt pins, and prints the inputs.txt line of each.
+# Uploads clips to the public B2 bucket kodecs-moq-dev, each under <sha256>/<file name> so an
+# upload never changes what an older inputs.txt pins, and prints the inputs.txt line of each:
+# clip-<name> for encode.sh's <name>.264 files, and source-<name> for a sources.sh directory
+# packed whole with `tar -czf <name>.tar.gz <name>`, keeping the top directory `just fetch` strips.
 #
 #   upload.sh FILE...
 #
@@ -70,5 +71,6 @@ for file in "$@"; do
 		echo "uploading $file: B2 answered $status after $attempt attempts" >&2
 		exit 1
 	fi
-	printf '%s\t%s\t%s\n' "clip-${name%%.*}" "$sha256" "$download/file/$bucket/$path"
+	kind=$([[ $name == *.tar.gz ]] && echo source || echo clip)
+	printf '%s\t%s\t%s\n' "$kind-${name%%.*}" "$sha256" "$download/file/$bucket/$path"
 done
