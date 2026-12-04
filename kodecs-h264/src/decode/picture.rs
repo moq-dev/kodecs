@@ -138,6 +138,17 @@ impl Picture {
 		}
 	}
 
+	/// A one-macroblock picture tagged `tag`, for tests.
+	#[cfg(test)]
+	pub(super) fn tiny(tag: u64) -> Self {
+		let format = Format {
+			width_mbs: 1,
+			height_mbs: 1,
+			crop: [0; 4],
+		};
+		Self::new(&format, tag)
+	}
+
 	/// Reuses the buffer for a picture of `format` tagged `tag`, if it is that size.
 	#[cfg_attr(verus_keep_ghost, verus_verify)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires format.wf(),))]

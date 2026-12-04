@@ -936,13 +936,6 @@ impl Dpb {
 			return Err(Error::Level);
 		}
 		self.prune();
-		// A non-reference picture ahead of everything waiting goes straight out (C.4.5.2).
-		if !frame.reference && self.frames.len() >= size && self.ahead(frame.poc) {
-			if let Some(pic) = frame.pic {
-				out.push(pic);
-			}
-			return Ok(());
-		}
 		// Each bump takes a frame off the wait, so the frames bound the bumps.
 		let mut budget = self.frames.len();
 		#[cfg_attr(verus_keep_ghost, verus_spec(
@@ -952,6 +945,14 @@ impl Dpb {
 			decreases budget,
 		))]
 		while self.frames.len() >= size {
+			// A non-reference picture ahead of everything waiting goes straight out (C.4.5.2),
+			// as it can once bumping leaves only references behind.
+			if !frame.reference && self.ahead(frame.poc) {
+				if let Some(pic) = frame.pic {
+					out.push(pic);
+				}
+				return Ok(());
+			}
 			// With nothing left to output, every frame is a reference: the stream holds more
 			// references than its buffer.
 			if budget == 0 {
@@ -1069,5 +1070,30 @@ mod tests {
 		assert_eq!(refs, [0, 1]);
 		assert_eq!(id, 14);
 		assert!(out.is_empty());
+	}
+
+	/// In a one-frame buffer, a non-reference picture after a waiting reference goes out
+	/// straight after it, though the reference keeps the frame.
+	#[test]
+	fn full_buffer_outputs_non_reference() {
+		let mut held = Dpb::new();
+		let frame = |tag, reference, poc| Frame {
+			pic: Some(Arc::new(Picture::tiny(tag))),
+			id: tag,
+			frame_num: 0,
+			long_term: None,
+			reference,
+			output: true,
+			poc,
+		};
+		let mut out = Vec::new();
+		held.store(frame(0, true, 0), 1, &mut out).unwrap();
+		assert!(out.is_empty());
+		held.store(frame(1, false, 2), 1, &mut out).unwrap();
+		let tags: Vec<u64> = out.iter().map(|pic| pic.tag()).collect();
+		assert_eq!(tags, [0, 1]);
+		assert_eq!(held.frames.len(), 1);
+		// A second reference has nowhere to go.
+		assert_eq!(held.store(frame(2, true, 4), 1, &mut out), Err(Error::Reference));
 	}
 }

@@ -14,8 +14,9 @@ use crate::syntax::{
 };
 
 /// The largest NAL unit the decoder's parser takes, in bytes, before each SPS's level bounds
-/// the units after it.
-const MAX_NAL_BYTES: usize = 1 << 24;
+/// the units after it: the most a Constrained Baseline stream can carry, level 6.2's MaxCPB of
+/// 800,000 kbit at cpbBrNalFactor 1200 (Table A-1, A.3.1).
+const MAX_NAL_BYTES: usize = 800_000 * 1200 / 8;
 
 /// An H.264 decoder for progressive 8-bit 4:2:0 Constrained Baseline streams: CAVLC, I and P
 /// slices, and slices in order.
@@ -123,22 +124,36 @@ impl Decoder {
 		if header.redundant_pic_cnt > 0 {
 			return Ok(());
 		}
+		// A slice of another picture while one still misses macroblocks loses that one, but
+		// starts its own, so a lost slice costs no more than its picture.
+		let lost = self
+			.building
+			.as_ref()
+			.is_some_and(|b| !same_picture(b, header_nal, &header, &sps));
+		if lost {
+			self.building = None;
+		}
 		let result = self.slice(nal, header_nal, header, &sps, &pps, tag);
 		if result.is_err() {
 			self.building = None;
 		}
-		result
+		result?;
+		if lost {
+			return Err(Error::Incomplete);
+		}
+		Ok(())
 	}
 
 	/// Ends the stream, releasing every picture held for output. A picture missing macroblocks
-	/// is an error.
+	/// is dropped, and an error once the rest are released.
 	pub fn flush(&mut self) -> Result<(), Error> {
-		if self.building.take().is_some() {
-			return Err(Error::Incomplete);
-		}
+		let incomplete = self.building.take().is_some();
 		let mut out = Vec::new();
 		self.dpb.flush(&mut out);
 		self.out.extend(out);
+		if incomplete {
+			return Err(Error::Incomplete);
+		}
 		Ok(())
 	}
 
@@ -180,15 +195,8 @@ impl Decoder {
 				self.start(header_nal, &header, sps, tag)?;
 			}
 			Some(b) => {
-				let same = Arc::ptr_eq(&b.sps, sps)
-					&& b.header.frame_num == header.frame_num
-					&& b.header.idr_pic_id == header.idr_pic_id
-					&& b.header.pic_order_cnt_lsb == header.pic_order_cnt_lsb
-					&& b.header.delta_pic_order_cnt == header.delta_pic_order_cnt
-					&& b.header.delta_pic_order_cnt_bottom == header.delta_pic_order_cnt_bottom
-					&& b.header.marking == header.marking
-					&& (b.nal.ref_idc == 0) == (header_nal.ref_idc == 0);
-				if !same || header.first_mb_in_slice as usize != b.next_mb {
+				// Slices arrive in order, with none missing.
+				if !same_picture(b, header_nal, &header, sps) || header.first_mb_in_slice as usize != b.next_mb {
 					return Err(Error::Incomplete);
 				}
 			}
@@ -219,7 +227,9 @@ impl Decoder {
 			chroma_qp_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
 		});
 
-		let rbsp = unescape(&nal[1..], nal.len())?;
+		// The parser read the header past any trailing_zero_8bits, which unescaping would refuse.
+		let end = nal.iter().rposition(|&byte| byte != 0).map_or(1, |last| last + 1);
+		let rbsp = unescape(&nal[1..end.max(1)], nal.len())?;
 		let mut r = BitReader::rbsp(&rbsp, true)?;
 		r.skip_bits(header.header_bit_size - 8)?;
 		let mut decoder = slice::Slice {
@@ -275,25 +285,35 @@ impl Decoder {
 		}
 		let mut out = Vec::new();
 		if idr {
-			// Prior pictures go out, then nothing stays for reference (C.4.4).
-			self.dpb.flush(&mut out);
+			// Prior pictures go out, unless no_output_of_prior_pics_flag discards them, then
+			// nothing stays for reference (C.4.4).
+			if !matches!(header.marking, Some(Marking::Idr(true, _))) {
+				self.dpb.flush(&mut out);
+				self.out.extend(out.drain(..));
+			}
 			self.dpb.clear();
 			self.order = Order::default();
 			self.active = Some(Arc::clone(sps));
 		}
 		let cur = Current::new(sps, header.frame_num)?;
 		let size = refs::size(sps)?;
+		let max_frame_num = cur.max_frame_num();
 		if !idr
 			&& header.frame_num != self.order.prev_ref_frame_num
-			&& header.frame_num != (self.order.prev_ref_frame_num + 1) % cur.max_frame_num()
+			&& header.frame_num != (self.order.prev_ref_frame_num + 1) % max_frame_num
 		{
 			if !sps.gaps_in_frame_num_allowed {
 				return Err(Error::Reference);
 			}
-			self.dpb
-				.fill_gap(self.order.prev_ref_frame_num, &cur, size, &mut self.id, &mut out)?;
+			let filled = self
+				.dpb
+				.fill_gap(self.order.prev_ref_frame_num, &cur, size, &mut self.id, &mut out);
+			// Pictures the gap bumped out are output even when a later step fails.
+			self.out.extend(out.drain(..));
+			filled?;
+			// The inferred frames are references, the last numbered just below this one (7.4.3).
+			self.order.prev_ref_frame_num = (header.frame_num + max_frame_num - 1) % max_frame_num;
 		}
-		self.out.extend(out);
 
 		let (poc, msb_or_offset) = self.poc(nal, header, sps)?;
 		let format = Format::new(sps)?;
@@ -468,6 +488,20 @@ impl Decoder {
 		}
 		Ok(())
 	}
+}
+
+/// Whether a slice belongs to the picture being built: every field 7.4.1.2.4 says starts a new
+/// primary picture when it differs matches.
+fn same_picture(b: &Building, nal: NaluHeader, header: &SliceHeader, sps: &Arc<Sps>) -> bool {
+	Arc::ptr_eq(&b.sps, sps)
+		&& b.header.pps_id == header.pps_id
+		&& b.header.frame_num == header.frame_num
+		&& b.header.idr_pic_id == header.idr_pic_id
+		&& b.header.pic_order_cnt_lsb == header.pic_order_cnt_lsb
+		&& b.header.delta_pic_order_cnt == header.delta_pic_order_cnt
+		&& b.header.delta_pic_order_cnt_bottom == header.delta_pic_order_cnt_bottom
+		&& b.header.marking == header.marking
+		&& (b.nal.ref_idc == 0) == (nal.ref_idc == 0)
 }
 
 /// Fails a slice outside the decoder's scope: anything but progressive 8-bit 4:2:0 CAVLC with
