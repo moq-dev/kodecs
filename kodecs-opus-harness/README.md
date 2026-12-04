@@ -49,8 +49,9 @@ for kodecs-opus's speed.
 scalar port runs, and without floating-point contraction, which Rust never does. It builds
 1.6.1 a second time as plain `./configure` does, with SIMD intrinsics (x86-64's SSE4.1 and
 AVX2 chosen at runtime, AArch64's NEON) and the compiler's own contraction, on x86-64 and on
-AArch64 Linux, macOS, and Windows; other targets build and check only the scalar library. The harness loads
-each shared library at runtime, so every build shares one process.
+AArch64 Linux, Apple platforms, and Windows with MSVC; other targets build and check only the
+scalar library. The harness loads each shared library at runtime, so every build shares one
+process.
 
 The tarballs and RFC 8251's vectors are pinned by SHA-256 in [`/inputs.txt`](../inputs.txt).
 `just fetch`, which `just check`, `just test`, and `just fuzz` run first, unpacks them into
