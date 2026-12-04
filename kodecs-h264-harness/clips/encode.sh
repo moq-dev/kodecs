@@ -33,7 +33,12 @@ vaapi-intel | vaapi-amd)
 		exit 1
 	fi
 	;;
-x264 | nvenc | videotoolbox) ;;
+videotoolbox)
+	# Apple's hardware encoder ignores the slice size limit, and has no slice count, so its
+	# 1080p Baseline stream codes one slice.
+	variants=("${variants[@]/baseline-1080p-slices/baseline-1080p}")
+	;;
+x264 | nvenc) ;;
 *)
 	echo "$usage" >&2
 	exit 1
@@ -78,7 +83,6 @@ for source in camera screen; do
 		videotoolbox)
 			args=(-c:v h264_videotoolbox -allow_sw 0 -realtime 1 -profile:v "$profile" "${rc[@]}")
 			[[ $profile == baseline ]] || args+=(-coder cabac)
-			[[ -z $slices ]] || args+=(-max_slice_bytes 1200)
 			"${ffmpeg[@]}" -i "$input" "${args[@]}" "$file"
 			;;
 		esac
