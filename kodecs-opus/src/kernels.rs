@@ -22,7 +22,10 @@ enum Kind {
 
 impl Isa {
 	/// The target's baseline, which every CPU it runs on has.
-	#[cfg_attr(not(test), expect(dead_code, reason = "tests pin kernels to their scalar twins with it"))]
+	#[cfg_attr(
+		not(test),
+		expect(dead_code, reason = "tests pin kernels to their scalar twins with it")
+	)]
 	pub const BASELINE: Self = Self(Kind::Baseline);
 
 	/// The widest instruction set this CPU has that kernels use.

@@ -4,6 +4,7 @@
 
 use super::lpc;
 use super::math;
+use crate::kernels::Isa;
 
 /// Accumulate four correlations of `x[..len]` against `y` at lags 0 to 3, in libopus's
 /// unrolled order.
@@ -83,19 +84,36 @@ pub(super) fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
 }
 
 /// Correlate `x` against `y` at lags `0..xcorr.len()`.
+///
+/// Each lag sums its products in order from the first, as libopus's kernel does, so computing
+/// eight lags at once, as the wider build vectorizes, changes no result.
 pub(in crate::safe) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32]) {
-	let len = x.len();
-	let max_pitch = xcorr.len();
-	let mut i = 0;
-	while i + 3 < max_pitch {
-		let mut sum = [0.0; 4];
-		xcorr_kernel(x, &y[i..], &mut sum, len);
-		xcorr[i..i + 4].copy_from_slice(&sum);
-		i += 4;
-	}
-	while i < max_pitch {
-		xcorr[i] = inner_prod(x, &y[i..i + len]);
-		i += 1;
+	Isa::detect().run(pitch_xcorr_lags(x, y, xcorr));
+}
+
+/// [`pitch_xcorr`]'s kernel.
+fn pitch_xcorr_lags<'a>(x: &'a [f32], y: &'a [f32], xcorr: &'a mut [f32]) -> impl FnOnce() + 'a {
+	#[inline(always)]
+	move || {
+		/// Lags at once.
+		const LAGS: usize = 8;
+		let len = x.len();
+		let (blocks, rest) = xcorr.as_chunks_mut::<LAGS>();
+		for (block, out) in blocks.iter_mut().enumerate() {
+			let y = &y[block * LAGS..block * LAGS + len + LAGS - 1];
+			let mut sum = [0.0f32; LAGS];
+			for (j, &x) in x.iter().enumerate() {
+				let y: &[f32; LAGS] = y[j..j + LAGS].try_into().expect("LAGS samples");
+				for (sum, &y) in sum.iter_mut().zip(y) {
+					*sum += x * y;
+				}
+			}
+			*out = sum;
+		}
+		let first = blocks.len() * LAGS;
+		for (i, out) in rest.iter_mut().enumerate() {
+			*out = inner_prod(x, &y[first + i..first + i + len]);
+		}
 	}
 }
 

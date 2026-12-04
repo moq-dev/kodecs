@@ -11,8 +11,8 @@ use super::super::lpc;
 use super::super::tables::{LTP_SCALES_Q14, QUANTIZATION_OFFSETS_Q10};
 use super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH};
 use super::dsp::float2int;
-use crate::kernels::Isa;
 use super::{Config, FrameControl, MAX_DEL_DEC_STATES, MAX_SHAPE_LPC_ORDER};
+use crate::kernels::Isa;
 
 /// `NSQ_LPC_BUF_LENGTH`.
 const LPC_BUF_LENGTH: usize = MAX_LPC_ORDER;
@@ -318,8 +318,7 @@ pub(super) fn quantize(
 	}
 
 	if config.n_states_delayed_decision > 1 || config.warping_q16 > 0 {
-		nsq.isa
-			.run(|| quantize_del_dec(config, nsq, indices, &x16, pulses, &params));
+		nsq.isa.run(del_dec_kernel(config, nsq, indices, &x16, pulses, &params));
 	} else {
 		quantize_plain(config, nsq, indices, &x16, pulses, &params);
 	}
@@ -473,6 +472,19 @@ fn noise_shape_quantizer(
 	}
 
 	nsq.s_lpc_q14.copy_within(length..length + LPC_BUF_LENGTH, 0);
+}
+
+/// [`quantize_del_dec`] as a kernel for [`Isa::run`].
+fn del_dec_kernel<'a>(
+	config: &'a Config,
+	nsq: &'a mut State,
+	indices: &'a mut Indices,
+	x16: &'a [i16; MAX_FRAME_LENGTH],
+	pulses: &'a mut [i8; MAX_FRAME_LENGTH],
+	params: &'a Params,
+) -> impl FnOnce() + 'a {
+	#[inline(always)]
+	move || quantize_del_dec(config, nsq, indices, x16, pulses, params)
 }
 
 /// `silk_NSQ_del_dec_c`: quantize the frame `x16`, keeping `config.n_states_delayed_decision`
@@ -1256,13 +1268,34 @@ mod tests {
 					let (mut scalar_indices, mut kernel_indices) = (indices, indices);
 					let mut scalar_pulses = [0i8; MAX_FRAME_LENGTH];
 					let mut kernel_pulses = [0i8; MAX_FRAME_LENGTH];
-					quantize(&config, &control, &mut scalar_indices, &mut scalar, &mut scalar_pulses, x);
-					quantize(&config, &control, &mut kernel_indices, &mut kernel, &mut kernel_pulses, x);
+					quantize(
+						&config,
+						&control,
+						&mut scalar_indices,
+						&mut scalar,
+						&mut scalar_pulses,
+						x,
+					);
+					quantize(
+						&config,
+						&control,
+						&mut kernel_indices,
+						&mut kernel,
+						&mut kernel_pulses,
+						x,
+					);
 
 					let context = format!("{rate:?}, {nb_subfr} subframes, {n_states} states, frame {frame_ix}");
 					assert_eq!(scalar_pulses, kernel_pulses, "{context}");
 					assert_eq!(scalar_indices.seed, kernel_indices.seed, "{context}");
-					assert_eq!(scalar, State { isa: scalar.isa, ..kernel.clone() }, "{context}");
+					assert_eq!(
+						scalar,
+						State {
+							isa: scalar.isa,
+							..kernel.clone()
+						},
+						"{context}"
+					);
 				}
 			}
 		}

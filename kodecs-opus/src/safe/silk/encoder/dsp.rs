@@ -8,6 +8,7 @@
 use super::super::fixed::sat16;
 use super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR};
 use super::MAX_SHAPE_LPC_ORDER;
+use crate::kernels::Isa;
 
 /// `SILK_MAX_ORDER_LPC`: the highest order Schur, Burg, and the inverse prediction gain take.
 const MAX_ORDER_LPC: usize = 24;
@@ -210,18 +211,36 @@ pub(super) fn apply_sine_window(out: &mut [f32], input: &[f32], window: Window) 
 /// `silk_LPC_analysis_filter_FLP`: the residual of `s` under `pred_coef` (order 6, 8, 10,
 /// 12, or 16) into `r` (`r.len()` samples), zeroing the first `pred_coef.len()`.
 pub(super) fn lpc_analysis_filter(r: &mut [f32], pred_coef: &[f32], s: &[f32]) {
-	let order = pred_coef.len();
-	assert!(matches!(order, 6 | 8 | 10 | 12 | 16), "LPC order {order}");
-	assert!(order <= r.len(), "LPC order {order} exceeds length {}", r.len());
-	// C unrolls each order into one expression; summing left to right in a loop is the same.
-	for ix in order..r.len() {
-		let mut pred = s[ix - 1] * pred_coef[0];
-		for (j, &coef) in pred_coef.iter().enumerate().skip(1) {
-			pred += s[ix - 1 - j] * coef;
-		}
-		r[ix] = s[ix] - pred;
+	let isa = Isa::detect();
+	match pred_coef.len() {
+		6 => isa.run(lpc_analysis_filter_order::<6>(r, pred_coef, s)),
+		8 => isa.run(lpc_analysis_filter_order::<8>(r, pred_coef, s)),
+		10 => isa.run(lpc_analysis_filter_order::<10>(r, pred_coef, s)),
+		12 => isa.run(lpc_analysis_filter_order::<12>(r, pred_coef, s)),
+		16 => isa.run(lpc_analysis_filter_order::<16>(r, pred_coef, s)),
+		order => panic!("LPC order {order}"),
 	}
-	r[..order].fill(0.0);
+}
+
+/// [`lpc_analysis_filter`] at order `ORDER`, a kernel: unrolled, each output is independent of
+/// the others, so the wider build computes several at once.
+fn lpc_analysis_filter_order<const ORDER: usize>(r: &mut [f32], pred_coef: &[f32], s: &[f32]) -> impl FnOnce() {
+	#[inline(always)]
+	move || {
+		let coef: &[f32; ORDER] = pred_coef.try_into().expect("ORDER coefficients");
+		assert!(ORDER <= r.len(), "LPC order {ORDER} exceeds length {}", r.len());
+		let s = &s[..r.len()];
+		// C unrolls each order into one expression; summing left to right is the same.
+		for (ix, r) in r.iter_mut().enumerate().skip(ORDER) {
+			let history: &[f32; ORDER] = s[ix - ORDER..ix].try_into().expect("ORDER samples");
+			let mut pred = history[ORDER - 1] * coef[0];
+			for j in 1..ORDER {
+				pred += history[ORDER - 1 - j] * coef[j];
+			}
+			*r = s[ix] - pred;
+		}
+		r[..ORDER].fill(0.0);
+	}
 }
 
 /// `silk_LPC_inverse_pred_gain_FLP`: the inverse prediction gain of `a`, or 0 if unstable.
