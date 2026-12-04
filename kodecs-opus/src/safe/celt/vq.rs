@@ -378,7 +378,15 @@ mod tests {
 	/// scalar twin does, ties included. On a CPU without SIMD that kernels use, both run the twin.
 	#[test]
 	fn pulse_kernel_matches_scalar() {
-		for (n, k, seed) in [(2, 1, 1), (5, 4, 2), (8, 8, 3), (9, 20, 4), (16, 3, 5), (64, 5, 6), (176, 40, 7)] {
+		for (n, k, seed) in [
+			(2, 1, 1),
+			(5, 4, 2),
+			(8, 8, 3),
+			(9, 20, 4),
+			(16, 3, 5),
+			(64, 5, 6),
+			(176, 40, 7),
+		] {
 			let noisy: Vec<f32> = noise(n, seed).iter().map(|x| x.abs()).collect();
 			for x in [noisy, vec![0.25; n]] {
 				let run = |isa: Isa| {
