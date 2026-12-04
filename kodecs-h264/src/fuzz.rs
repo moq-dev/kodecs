@@ -1,7 +1,7 @@
 //! The fuzz targets' bodies: `stream`, which the tests also run over the fixtures, and
 //! `kernels`.
 
-pub use crate::decode::kernels;
+pub use crate::decode::{Memory, kernels};
 use crate::{Nalu, NaluHeader, NaluType, Parser, Pps, SliceHeader, Sps, SpsMetadata, Unit, escape, unescape};
 
 /// The raw NAL budget: larger than any level's, so the levels bound what parses.

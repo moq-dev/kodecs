@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 kodecs-h264 = { path = ".." }
+libc = "0.2"
 libfuzzer-sys = "0.4"
 
 [[bin]]
