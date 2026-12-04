@@ -263,6 +263,9 @@ enum Inner {
 /// The H.264 decoder.
 struct H264 {
 	parser: Parser,
+	/// The last SPS a slice named that passed [`check_scope`], so the check runs once per
+	/// sequence rather than per slice.
+	in_scope: Option<Arc<Sps>>,
 	dpb: Dpb<Handle>,
 	/// Cached variables from the previous reference picture.
 	prev_ref_pic_info: PrevReferencePicInfo,
@@ -433,6 +436,7 @@ impl H264 {
 			// bound what a level allows, which the parser caps it to once an SPS
 			// arrives.
 			parser: Parser::new(usize::MAX),
+			in_scope: None,
 			dpb: Dpb::default(),
 			prev_ref_pic_info: PrevReferencePicInfo::default(),
 			prev_pic_info: PrevPicInfo::default(),
@@ -457,8 +461,8 @@ impl H264 {
 			nalus += 1;
 			let nal = nalu.header;
 			match nal.type_ {
-				// Data partition A fails to parse, since VA-API has no way to decode it.
-				NaluType::Sps | NaluType::Pps | NaluType::Slice | NaluType::SliceIdr | NaluType::SliceDpa => {}
+				NaluType::Sps | NaluType::Pps | NaluType::Slice | NaluType::SliceIdr => {}
+				NaluType::SliceDpa => bail!("H.264 data partitioning is outside what VA-API decodes"),
 				// Data partitions B and C, and the SVC and MVC extensions, carry nothing the base
 				// layer decodes.
 				other => {
@@ -468,27 +472,36 @@ impl H264 {
 			}
 
 			// The parser frames the unit as sent again, charging its whole Annex B length,
-			// padding and leading zeros included, against the SPS it refers to. A refused SPS or
+			// padding and leading zeros included, against the SPS it refers to. It stores every
+			// SPS it reads, in scope or not, so its budget follows the stream; a malformed SPS or
 			// PPS evicts the stored set of its id, so the slices meant for its replacement fail.
 			let mut sent = &before[..before.len() - stream.len()];
 			let unit = self
 				.parser
 				.next(&mut sent)
-				.map_err(|e| match e {
-					kodecs_h264::Error::Unsupported => anyhow!(
-						"{:?} NAL unit: {e}: only progressive 8-bit 4:2:0 up to High profile decodes",
-						nal.type_
-					),
-					e => anyhow!(e).context(format!("parse a {:?} NAL unit", nal.type_)),
-				})?
+				.map_err(|e| anyhow!(e).context(format!("parse a {:?} NAL unit", nal.type_)))?
 				.expect("the unit framed above");
-			let Unit::Slice(header) = unit else {
+			let Unit::Slice { header, sps, pps, .. } = unit else {
 				continue;
 			};
-			// The slice data handed to the driver starts at the NAL header and ends before the padding.
+			// Slices of a sequence outside the scope are refused until the stream sends one
+			// inside it again.
+			if !self.in_scope.as_ref().is_some_and(|checked| Arc::ptr_eq(checked, &sps)) {
+				check_scope(&sps)?;
+				self.in_scope = Some(Arc::clone(&sps));
+			}
+			if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
+				bail!("H.264 {:?} slice: {SCOPE}", header.slice_type);
+			}
+			// The NAL unit from its header byte, before the padding.
 			let start = nalu.payload.as_ptr() as usize - before.as_ptr() as usize - 1;
-			let data = before[start..start + 1 + nalu.payload.len()].to_vec();
-			let slice = Slice { header, nal, data };
+			let slice = Slice {
+				header,
+				sps,
+				pps,
+				nal,
+				data: before[start..start + 1 + nalu.payload.len()].to_vec(),
+			};
 
 			let mut picture = match current.take() {
 				// An access unit normally holds one picture, but nothing
@@ -561,7 +574,7 @@ impl H264 {
 	/// Starts a picture: computes its order count, updates the DPB's picture
 	/// numbers, and hands the driver the picture parameters.
 	fn begin_picture(&mut self, slice: &Slice, timestamp: u64) -> anyhow::Result<CurrentPicture> {
-		let (sps, pps) = self.parameter_sets(&slice.header)?;
+		let (sps, pps) = (Arc::clone(&slice.sps), Arc::clone(&slice.pps));
 		self.apply_sps(&sps)?;
 
 		if slice.nal.type_ == NaluType::SliceIdr {
@@ -599,16 +612,6 @@ impl H264 {
 		})
 	}
 
-	/// Returns the SPS and PPS the slice with `header` parsed against.
-	fn parameter_sets(&self, header: &SliceHeader) -> anyhow::Result<(Sps, Pps)> {
-		let pps = self
-			.parser
-			.pps(header.pps_id)
-			.context("slice refers to an unknown PPS")?;
-		let sps = self.parser.sps(pps.sps_id).context("PPS refers to an unknown SPS")?;
-		Ok((sps.clone(), pps.clone()))
-	}
-
 	/// Hands the driver one slice: its parameters, its reference lists, and the
 	/// slice NAL itself.
 	fn decode_slice(&mut self, current: &mut CurrentPicture, slice: Slice) -> anyhow::Result<()> {
@@ -630,12 +633,12 @@ impl H264 {
 
 		// A slice may refer to a different PPS than the one that started the
 		// picture, as long as it names the same sequence.
-		let (sps, pps) = self.parameter_sets(&slice.header)?;
-		if SequenceInfo::new(&sps)? != SequenceInfo::new(&current.sps)? {
+		if !Arc::ptr_eq(&slice.sps, &current.sps) && SequenceInfo::new(&slice.sps)? != SequenceInfo::new(&current.sps)?
+		{
 			bail!("invalid stream: the sequence changed between slices of one picture");
 		}
-		current.sps = sps;
-		current.pps = pps;
+		current.sps = slice.sps;
+		current.pps = slice.pps;
 
 		let (list0, list1) =
 			self.create_ref_pic_lists(&current.pic, &slice.header, &current.sps, &current.ref_pic_lists)?;
@@ -792,15 +795,16 @@ impl H264 {
 	) -> anyhow::Result<(DpbPicRefList<'a, Handle>, DpbPicRefList<'a, Handle>)> {
 		// MaxPicNum, which for a frame is MaxFrameNum.
 		let max_pic_num = max_frame_num(sps) as i32;
+		// `submit` refused SP and SI slices.
 		let list0 = match hdr.slice_type {
 			SliceType::P => self.modify_ref_pic_list(pic, hdr, false, &lists.ref_pic_list_p0, max_pic_num)?,
 			SliceType::B => self.modify_ref_pic_list(pic, hdr, false, &lists.ref_pic_list_b0, max_pic_num)?,
-			SliceType::I => Vec::new(),
+			SliceType::I | SliceType::Sp | SliceType::Si => Vec::new(),
 		};
 
 		let list1 = match hdr.slice_type {
 			SliceType::B => self.modify_ref_pic_list(pic, hdr, true, &lists.ref_pic_list_b1, max_pic_num)?,
-			SliceType::P | SliceType::I => Vec::new(),
+			SliceType::P | SliceType::I | SliceType::Sp | SliceType::Si => Vec::new(),
 		};
 
 		Ok((list0, list1))
@@ -953,9 +957,12 @@ impl H264 {
 	}
 }
 
-/// A slice the parser read, with the NAL unit that holds it.
+/// A slice the parser read, with the parameter sets it parsed against and the NAL unit that
+/// holds it.
 struct Slice {
 	header: SliceHeader,
+	sps: Arc<Sps>,
+	pps: Arc<Pps>,
 	nal: NaluHeader,
 	/// The NAL unit from its header on, emulation prevention included.
 	data: Vec<u8>,
@@ -965,8 +972,8 @@ struct Slice {
 struct CurrentPicture {
 	pic: PictureData,
 	/// SPS and PPS active for the last slice seen.
-	sps: Sps,
-	pps: Pps,
+	sps: Arc<Sps>,
+	pps: Arc<Pps>,
 	/// Handle to the surface the driver renders into.
 	handle: Handle,
 	picture: Picture<crate::PictureNew, Handle>,
@@ -1001,8 +1008,17 @@ struct SequenceInfo {
 	max_dpb_frames: usize,
 }
 
+/// What [`check_scope`] admits.
+const SCOPE: &str = "only progressive 8-bit 4:2:0 up to High profile, within its level, decodes";
+
+/// Refuses a sequence outside the decoder's scope, which the parser takes for other uses.
+fn check_scope(sps: &Sps) -> anyhow::Result<()> {
+	sps.check_decoder_scope()
+		.map_err(|e| anyhow!("H.264 SPS {}: {e}: {SCOPE}", sps.id))
+}
+
 impl SequenceInfo {
-	/// The parser already refused what is not progressive 8-bit 4:2:0, and a
+	/// `submit` refused the slices of a sequence outside the decoder's scope, and the parser a
 	/// crop that leaves nothing visible.
 	fn new(sps: &Sps) -> anyhow::Result<Self> {
 		let (right, bottom) = match sps.crop {
@@ -1302,7 +1318,7 @@ fn va_profile(profile: Profile) -> anyhow::Result<VAProfile::Type> {
 		// rather than not at all, which no encoder in this decade emits.
 		Profile::Baseline => VAProfile::VAProfileH264ConstrainedBaseline,
 		Profile::Main | Profile::Extended => VAProfile::VAProfileH264Main,
-		// The parser refuses other bit depths and chroma formats, so a High10 or
+		// `check_scope` refuses other bit depths and chroma formats, so a High10 or
 		// High422 SPS only reaches here when its samples are 8-bit 4:2:0.
 		Profile::High | Profile::High10 | Profile::High422P => VAProfile::VAProfileH264High,
 		other => bail!("unsupported H.264 profile {other:?}"),
@@ -2641,7 +2657,7 @@ mod tests {
 
 	#[test]
 	#[ignore = "requires a VA-API H.264 decoder, and ffmpeg with libx264"]
-	fn a_refused_sps_leaves_no_stale_set_behind() {
+	fn a_refused_sequence_resumes_once_sent_again() {
 		let (width, height) = (320u32, 240u32);
 		let stream = software_encode(Codec::H264, (width, height), 4, false).expect("no ffmpeg that encodes H.264");
 		let units = split_access_units(Codec::H264, &stream);
@@ -2655,17 +2671,109 @@ mod tests {
 
 		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 		decoder.decode(&units[0], 0).expect("decode the IDR");
-		let refused = decoder.decode(&high422, 1).expect_err("a 4:2:2 SPS decodes");
-		assert!(format!("{refused:#}").contains("unsupported"), "{refused:#}");
+		let refused = decoder.decode(&high422, 1).expect_err("a 4:2:2 slice decodes");
+		assert!(format!("{refused:#}").contains("SPS 0: unsupported"), "{refused:#}");
 
-		// The 4:2:0 SPS that shared the refused one's id is gone with it, so its slices fail.
+		// The 4:2:2 SPS and PPS replaced the 4:2:0 ones of their ids, so the next 4:2:0 slice
+		// fails to parse against them rather than decoding against the wrong sequence.
 		let stale = decoder
 			.decode(&units[1], 2)
 			.expect_err("a slice decoded against a replaced SPS");
 		assert!(format!("{stale:#}").contains("Slice"), "{stale:#}");
 
-		// Sending them again recovers.
+		// Sending the 4:2:0 sequence again resumes decoding.
 		decoder.decode(&units[0], 3).expect("decode the resent IDR");
+	}
+
+	/// kodecs-h264 parses interlaced and high bit depth sequences, whose slices the decoder
+	/// still refuses.
+	#[test]
+	#[ignore = "requires a VA-API H.264 decoder, and ffmpeg with libx264"]
+	fn sequences_outside_the_scope_are_refused() {
+		let source = "testsrc2=size=320x240:rate=30";
+		#[rustfmt::skip]
+		let streams = [
+			&["-flags", "+ildct+ilme", "-x264-params", "interlaced=1", "-pix_fmt", "yuv420p"][..],
+			&["-pix_fmt", "yuv420p10le", "-profile:v", "high10"][..],
+		];
+		for args in streams {
+			let mut command = vec!["-f", "lavfi", "-i", source, "-frames:v", "2", "-c:v", "libx264"];
+			command.extend_from_slice(args);
+			command.extend_from_slice(&["-f", "h264", "-"]);
+			let stream = ffmpeg(&command).expect("no ffmpeg that encodes H.264");
+			let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
+			let refused = decoder.decode(&stream, 0).expect_err("decoded out of scope");
+			assert!(format!("{refused:#}").contains("SPS 0: unsupported"), "{refused:#}");
+		}
+	}
+
+	/// A 4:4:4 SPS reads a PPS's scaling lists differently, so the parser keeps the PPS for the
+	/// sequence the stream comes back to without sending that PPS again.
+	#[test]
+	#[ignore = "requires a VA-API H.264 decoder, and ffmpeg with libx264"]
+	fn a_pps_outlasts_a_sequence_that_cant_read_it() {
+		let annex_b = |nals: &[&[u8]]| {
+			nals.iter()
+				.flat_map(|nal| [&[0, 0, 0, 1][..], nal].concat())
+				.collect::<Vec<u8>>()
+		};
+		let nals = |stream: &[u8]| {
+			let mut rest = stream;
+			let mut nals = Vec::new();
+			while let Some(nal) = kodecs_h264::split_annex_b(&mut rest, usize::MAX).unwrap() {
+				nals.push((Nalu::new(nal, usize::MAX).unwrap().header.type_, nal.to_vec()));
+			}
+			nals
+		};
+		let of = |nals: &[(NaluType, Vec<u8>)], type_| -> Vec<Vec<u8>> {
+			nals.iter()
+				.filter(|(t, _)| *t == type_)
+				.map(|(_, nal)| nal.clone())
+				.collect()
+		};
+
+		// x264 codes 4:2:0 in High profile, with the 8x8 transform, and 4:4:4 in High 4:4:4.
+		let encode = |pix_fmt| {
+			let source = "testsrc2=size=320x240:rate=30";
+			#[rustfmt::skip]
+			let args = ["-f", "lavfi", "-i", source, "-frames:v", "1", "-c:v", "libx264", "-pix_fmt", pix_fmt, "-f", "h264", "-"];
+			nals(&ffmpeg(&args).expect("no ffmpeg that encodes H.264"))
+		};
+		let first = encode("yuv420p");
+		let (sps, pps, idr) = (
+			&of(&first, NaluType::Sps)[0],
+			&of(&first, NaluType::Pps)[0],
+			of(&first, NaluType::SliceIdr),
+		);
+		let idr: Vec<&[u8]> = idr.iter().map(Vec::as_slice).collect();
+
+		// The same PPS, carrying flat scaling lists, 8x8 ones included.
+		let mut parser = Parser::new(usize::MAX);
+		parser.parse(sps).unwrap();
+		parser.parse(pps).unwrap();
+		let mut scaled = Pps::clone(parser.pps(0).unwrap());
+		assert!(scaled.transform_8x8_mode);
+		scaled.scaling = Some(Matrix {
+			lists_4x4: vec![16; 96],
+			lists_8x8: vec![16; 128],
+		});
+		let mut scaled_pps = Vec::new();
+		scaled.write(3, &mut scaled_pps).unwrap();
+
+		let sps_444 = &of(&encode("yuv444p"), NaluType::Sps)[0];
+
+		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
+		let unit = [annex_b(&[sps]), scaled_pps, annex_b(&idr)].concat();
+		decoder.decode(&unit, 0).expect("decode the IDR");
+		// A lone SPS holds no picture to refuse.
+		decoder.decode(&annex_b(&[sps_444]), 1).expect("take the 4:4:4 SPS");
+		let refused = decoder
+			.decode(&annex_b(&idr), 2)
+			.expect_err("decoded against the 4:4:4 SPS");
+		assert!(format!("{refused:#}").contains("missing parameter set"), "{refused:#}");
+		decoder
+			.decode(&[annex_b(&[sps]), annex_b(&idr)].concat(), 3)
+			.expect("decode the IDR once its sequence is back");
 	}
 
 	#[test]

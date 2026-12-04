@@ -478,7 +478,8 @@ pub struct Restriction {
 	pub log2_max_mv_length_vertical: u8,
 	/// `max_num_reorder_frames`, up to `max_dec_frame_buffering`.
 	pub max_num_reorder_frames: u8,
-	/// `max_dec_frame_buffering`, from `max_num_ref_frames` to `MaxDpbFrames`.
+	/// `max_dec_frame_buffering`, from `max_num_ref_frames` to 16, and to `MaxDpbFrames` within
+	/// the level.
 	pub max_dec_frame_buffering: u8,
 }
 
@@ -511,10 +512,11 @@ pub struct Vui {
 #[cfg(verus_keep_ghost)]
 verus! {
 impl Vui {
-	/// Each HRD is well formed.
+	/// Each HRD is well formed, and the buffering fits the largest DPB.
 	pub open spec fn wf(&self) -> bool {
 		&&& self.nal_hrd matches Some(h) ==> h.wf()
 		&&& self.vcl_hrd matches Some(h) ==> h.wf()
+		&&& self.restriction matches Some(b) ==> b.max_dec_frame_buffering <= 16
 	}
 
 }
@@ -614,7 +616,8 @@ impl Vui {
 			let max_bits_per_mb_denom = r.read_ue_max(16)? as u8;
 			let log2_max_mv_length_horizontal = r.read_ue_max(16)? as u8;
 			let log2_max_mv_length_vertical = r.read_ue_max(16)? as u8;
-			// Checked against the DPB size by the caller, which knows it.
+			// The caller checks it against max_num_ref_frames, and check_decoder_scope against
+			// the DPB.
 			let max_num_reorder_frames = r.read_ue_max(16)? as u8;
 			let max_dec_frame_buffering = r.read_ue_max(16)? as u8;
 			Some(Restriction {
@@ -714,7 +717,7 @@ impl SpsMetadata {
 			Err(err) => (BitReader::new(&rbsp)?, Err(err)),
 		};
 		let (profile, constraint_flags, level) = profile_level(&mut r)?;
-		let sps = Prefix::parse(&mut r, profile, false)?;
+		let sps = Prefix::parse(&mut r, profile)?;
 		let vui = match (r.flag(), tail) {
 			(Ok(present), Ok(())) => Vui::optional(&mut r, present),
 			(Err(err), _) | (_, Err(err)) => Err(err),
@@ -740,7 +743,7 @@ impl SpsMetadata {
 	}
 }
 
-/// A sequence parameter set, restricted to progressive 8-bit 4:2:0 (7.3.2.1.1).
+/// A sequence parameter set (7.3.2.1.1).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sps {
@@ -750,24 +753,38 @@ pub struct Sps {
 	pub constraint_flags: u8,
 	/// `level_idc`.
 	pub level: Level,
-	/// The level's limits.
+	/// The level's limits, or level 6.2's when Table A-1 has no such level for the profile.
 	pub limits: Limits,
 	/// `seq_parameter_set_id`, up to 31.
 	pub id: u8,
+	/// `chroma_format_idc`: 0 monochrome, 1 4:2:0, 2 4:2:2, or 3 4:4:4.
+	pub chroma_format_idc: u8,
+	/// `separate_colour_plane_flag`: 4:4:4 coded as three monochrome planes.
+	pub separate_colour_plane: bool,
+	/// `bit_depth_luma_minus8 + 8`, in 8..=14.
+	pub bit_depth_luma: u8,
+	/// `bit_depth_chroma_minus8 + 8`, in 8..=14.
+	pub bit_depth_chroma: u8,
+	/// `qpprime_y_zero_transform_bypass_flag`: lossless macroblocks at QP'Y 0.
+	pub transform_bypass: bool,
 	/// The scaling lists, after fall-back rule A (Table 7-2); flat when absent.
 	pub scaling: Option<Matrix>,
 	/// `log2_max_frame_num_minus4 + 4`, in 4..=16.
 	pub log2_max_frame_num: u8,
 	/// `pic_order_cnt_type` and what it brings.
 	pub pic_order_cnt: PicOrderCnt,
-	/// `max_num_ref_frames`, up to `MaxDpbFrames`.
+	/// `max_num_ref_frames`, up to 16, the most any level's DPB holds.
 	pub max_num_ref_frames: u8,
 	/// `gaps_in_frame_num_value_allowed_flag`.
 	pub gaps_in_frame_num_allowed: bool,
 	/// `PicWidthInMbs`.
 	pub width_mbs: u32,
-	/// `FrameHeightInMbs`.
+	/// `FrameHeightInMbs`: a frame's height, both fields when interlaced.
 	pub height_mbs: u32,
+	/// `frame_mbs_only_flag`: false when pictures may be fields or MBAFF frames.
+	pub frame_mbs_only: bool,
+	/// `mb_adaptive_frame_field_flag`: frames may mix frame and field macroblock pairs.
+	pub mb_adaptive_frame_field: bool,
 	/// `direct_8x8_inference_flag`.
 	pub direct_8x8_inference: bool,
 	/// `frame_cropping`, when present.
@@ -781,28 +798,29 @@ pub struct Sps {
 #[cfg(verus_keep_ghost)]
 verus! {
 impl Sps {
-	/// What the parser guarantees: every size the SPS implies is within its level.
+	/// What the parser guarantees: every size the SPS implies is within the largest level's.
 	pub open spec fn wf(&self) -> bool {
 		let fs = self.width_mbs * self.height_mbs;
 		&&& self.limits.wf()
 		&&& self.width_mbs <= 1055 && self.height_mbs <= 1055
 		&&& self.crop matches Some(c) ==> c.left + c.right < 16 * self.width_mbs && c.top + c.bottom < 16 * self.height_mbs
 		&&& self.id <= 31
+		&&& self.chroma_format_idc <= 3
+		&&& 8 <= self.bit_depth_luma <= 14 && 8 <= self.bit_depth_chroma <= 14
 		&&& 4 <= self.log2_max_frame_num <= 16
 		&&& self.pic_order_cnt matches PicOrderCnt::Lsb { log2_max_lsb } ==> 4 <= log2_max_lsb <= 16
 		&&& self.pic_order_cnt matches PicOrderCnt::Cycle { offset_for_ref_frame, .. }
 			==> offset_for_ref_frame.len() <= 255
 		&&& 1 <= self.width_mbs && 1 <= self.height_mbs
+		&&& !self.frame_mbs_only ==> self.height_mbs % 2 == 0
 		&&& fs <= self.limits.max_fs
-		&&& self.width_mbs * self.width_mbs <= 8 * self.limits.max_fs
-		&&& self.height_mbs * self.height_mbs <= 8 * self.limits.max_fs
 		&&& 1 <= self.max_dpb_frames <= 16
 		&&& self.max_dpb_frames * fs <= self.limits.max_dpb_mbs
-		&&& self.max_num_ref_frames <= self.max_dpb_frames
-		&&& self.scaling matches Some(m) ==> m.wf()
+		&&& self.max_num_ref_frames <= 16
+		&&& self.scaling matches Some(m) ==> m.fits(self.chroma_format_idc == 3)
 		&&& self.vui matches Some(v) ==> v.wf()
 		&&& self.vui matches Some(v) ==> (v.restriction matches Some(b) ==> {
-			&&& self.max_num_ref_frames <= b.max_dec_frame_buffering <= self.max_dpb_frames
+			&&& self.max_num_ref_frames <= b.max_dec_frame_buffering <= 16
 			&&& b.max_num_reorder_frames <= b.max_dec_frame_buffering
 		})
 	}
@@ -822,14 +840,6 @@ impl Sps {
 			self.width_mbs <= 1055,
 			self.height_mbs <= 1055,
 	{
-		assert(self.width_mbs <= 1055) by (nonlinear_arith)
-			requires
-				self.width_mbs * self.width_mbs <= 8 * MAX_FS,
-		;
-		assert(self.height_mbs <= 1055) by (nonlinear_arith)
-			requires
-				self.height_mbs * self.height_mbs <= 8 * MAX_FS,
-		;
 	}
 }
 }
@@ -847,7 +857,8 @@ impl Sps {
 		Self::from_rbsp(&rbsp)
 	}
 
-	/// Parses an SPS RBSP, refusing one outside the decoder's scope or over its level's limits.
+	/// Parses an SPS RBSP, refusing a frame larger than its level allows, or than level 6.2 allows
+	/// when Table A-1 has no such level for the profile.
 	#[cfg_attr(verus_keep_ghost, verus_spec(res =>
 		ensures
 			res matches Ok(sps) ==> sps.wf(),
@@ -855,13 +866,15 @@ impl Sps {
 	pub(super) fn from_rbsp(rbsp: &[u8]) -> Result<Sps, Error> {
 		let mut reader = BitReader::rbsp(rbsp, false)?;
 		let (profile, constraint_flags, level) = profile_level(&mut reader)?;
-		let limits = Limits::new(profile, constraint_flags & 0x10 != 0, level)?;
-		let p = Prefix::parse(&mut reader, profile, true)?;
+		let limits = match Limits::new(profile, constraint_flags & 0x10 != 0, level) {
+			Ok(limits) => limits,
+			Err(_) => Limits::new(profile, false, Level::L6_2)?,
+		};
+		let p = Prefix::parse(&mut reader, profile)?;
 		let width_mbs = p.width_mbs;
 		let height_mbs = p.height_mbs;
 		proof! {
-			assert(width_mbs * height_mbs <= 1055 * 1055 && width_mbs * width_mbs <= 1055 * 1055
-				&& height_mbs * height_mbs <= 1055 * 1055 && width_mbs * height_mbs >= 1)
+			assert(width_mbs * height_mbs <= 1055 * 1055 && width_mbs * height_mbs >= 1)
 				by (nonlinear_arith)
 				requires
 					1 <= width_mbs <= 1055,
@@ -869,10 +882,8 @@ impl Sps {
 			;
 		}
 		let fs = width_mbs * height_mbs;
-		if fs > limits.max_fs
-			|| width_mbs * width_mbs > 8 * limits.max_fs
-			|| height_mbs * height_mbs > 8 * limits.max_fs
-		{
+		// The frame fits its level, and the references fit any level's DPB, 16 frames at most (A.3.1).
+		if fs > limits.max_fs || p.max_num_ref_frames > 16 {
 			return Err(Error::Level);
 		}
 		// MaxDpbFrames = Min(MaxDpbMbs / (PicWidthInMbs * FrameHeightInMbs), 16) (A.3.1).
@@ -893,18 +904,12 @@ impl Sps {
 					by_level == limits.max_dpb_mbs / fs,
 			;
 		}
-		if p.max_num_ref_frames > max_dpb_frames {
-			return Err(Error::Level);
-		}
-
 		let present = reader.flag()?;
 		let vui = Vui::optional(&mut reader, present)?;
 		if let Some(v) = &vui {
 			match v.restriction {
-				Some(b)
-					if (b.max_dec_frame_buffering as u32) < p.max_num_ref_frames
-						|| b.max_dec_frame_buffering as u32 > max_dpb_frames =>
-				{
+				// The buffer holds the references (E.2.1); the decoder checks it against the level.
+				Some(b) if (b.max_dec_frame_buffering as u32) < p.max_num_ref_frames => {
 					return Err(Error::Level);
 				}
 				_ => {}
@@ -916,6 +921,11 @@ impl Sps {
 			level,
 			limits,
 			id: p.id,
+			chroma_format_idc: p.chroma_format_idc,
+			separate_colour_plane: p.separate_colour_plane,
+			bit_depth_luma: p.bit_depth_luma,
+			bit_depth_chroma: p.bit_depth_chroma,
+			transform_bypass: p.transform_bypass,
 			scaling: p.scaling,
 			log2_max_frame_num: p.log2_max_frame_num,
 			pic_order_cnt: p.pic_order_cnt,
@@ -923,11 +933,64 @@ impl Sps {
 			gaps_in_frame_num_allowed: p.gaps_in_frame_num_allowed,
 			width_mbs,
 			height_mbs,
+			frame_mbs_only: p.frame_mbs_only,
+			mb_adaptive_frame_field: p.mb_adaptive_frame_field,
 			direct_8x8_inference: p.direct_8x8_inference,
 			crop: p.crop,
 			vui,
 			max_dpb_frames: max_dpb_frames as u8,
 		})
+	}
+
+	/// `ChromaArrayType`: `chroma_format_idc`, or 0 for separate colour planes (7.4.2.1.1).
+	pub fn chroma_array_type(&self) -> u8 {
+		if self.separate_colour_plane {
+			0
+		} else {
+			self.chroma_format_idc
+		}
+	}
+
+	/// Checks that kodecs-h264's decoder scope covers this sequence: progressive 8-bit 4:2:0
+	/// without transform bypass, within the limits of a level Table A-1 has. The parser takes
+	/// more, so a decoder calls this before decoding a sequence. Returns `Unsupported` outside
+	/// that scope, `Range` for a level Table A-1 lacks for the profile, such as `level_idc` 9
+	/// outside the High profiles, and `Level` over the level's limits.
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires self.wf(),))]
+	pub fn check_decoder_scope(&self) -> Result<(), Error> {
+		if !self.frame_mbs_only
+			|| self.chroma_format_idc != 1
+			|| self.bit_depth_luma != 8
+			|| self.bit_depth_chroma != 8
+			|| self.transform_bypass
+		{
+			return Err(Error::Unsupported);
+		}
+		let limits = Limits::new(self.profile, self.constraint_flags & 0x10 != 0, self.level)?;
+		// PicWidthInMbs and FrameHeightInMbs are each at most Sqrt(MaxFS * 8) (A.3.1), and the
+		// references and the declared buffering fit the level's DPB (E.2.1).
+		let buffering = match &self.vui {
+			Some(Vui {
+				restriction: Some(b), ..
+			}) => b.max_dec_frame_buffering,
+			_ => 0,
+		};
+		let (width, height) = (self.width_mbs, self.height_mbs);
+		proof! {
+			assert(width * width <= 1055 * 1055 && height * height <= 1055 * 1055) by (nonlinear_arith)
+				requires
+					width <= 1055,
+					height <= 1055,
+			;
+		}
+		if width * width > 8 * limits.max_fs
+			|| height * height > 8 * limits.max_fs
+			|| self.max_num_ref_frames > self.max_dpb_frames
+			|| buffering > self.max_dpb_frames
+		{
+			return Err(Error::Level);
+		}
+		Ok(())
 	}
 }
 
@@ -967,6 +1030,11 @@ pub(super) fn chroma_format_present(profile: Profile) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 struct Prefix {
 	id: u8,
+	chroma_format_idc: u8,
+	separate_colour_plane: bool,
+	bit_depth_luma: u8,
+	bit_depth_chroma: u8,
+	transform_bypass: bool,
 	scaling: Option<Matrix>,
 	log2_max_frame_num: u8,
 	pic_order_cnt: PicOrderCnt,
@@ -975,6 +1043,7 @@ struct Prefix {
 	width_mbs: u32,
 	height_mbs: u32,
 	frame_mbs_only: bool,
+	mb_adaptive_frame_field: bool,
 	direct_8x8_inference: bool,
 	crop: Option<Crop>,
 }
@@ -984,11 +1053,14 @@ verus! {
 impl Prefix {
 	spec fn wf(&self) -> bool {
 		&&& 1 <= self.width_mbs <= 1055 && 1 <= self.height_mbs <= 1055
+		&&& !self.frame_mbs_only ==> self.height_mbs % 2 == 0
 		&&& self.crop matches Some(c) ==> c.left + c.right < 16 * self.width_mbs && c.top + c.bottom < 16 * self.height_mbs
 		&&& self.id <= 31 && 4 <= self.log2_max_frame_num <= 16
+		&&& self.chroma_format_idc <= 3
+		&&& 8 <= self.bit_depth_luma <= 14 && 8 <= self.bit_depth_chroma <= 14
 		&&& self.pic_order_cnt matches PicOrderCnt::Lsb { log2_max_lsb } ==> 4 <= log2_max_lsb <= 16
 		&&& self.pic_order_cnt matches PicOrderCnt::Cycle { offset_for_ref_frame, .. } ==> offset_for_ref_frame.len() <= 255
-		&&& self.scaling matches Some(m) ==> m.wf()
+		&&& self.scaling matches Some(m) ==> m.fits(self.chroma_format_idc == 3)
 	}
 }
 }
@@ -998,45 +1070,29 @@ impl Prefix {
 	#[cfg_attr(verus_keep_ghost, verus_spec(res => requires old(r).wf(), ensures
 		final(r).wf(), res matches Ok(s) ==> s.wf(),
 	))]
-	fn parse(r: &mut BitReader, profile: Profile, decoder: bool) -> Result<Self, Error> {
+	fn parse(r: &mut BitReader, profile: Profile) -> Result<Self, Error> {
 		let id = r.read_ue_max(31)? as u8;
 
+		// Profiles without this syntax are 8-bit 4:2:0 with flat scaling (7.4.2.1.1).
+		let mut chroma_format_idc: u32 = 1;
+		let mut separate_colour_plane = false;
+		let mut bit_depth_luma: u32 = 8;
+		let mut bit_depth_chroma: u32 = 8;
+		let mut transform_bypass = false;
 		let mut scaling = None;
-		let mut chroma_array_type = 1;
 		if chroma_format_present(profile) {
-			let chroma_format_idc = r.read_ue_max(3)?;
-			if decoder && chroma_format_idc != 1 {
-				return Err(Error::Unsupported);
-			}
-			chroma_array_type = if chroma_format_idc == 3 && r.flag()? {
-				0
-			} else {
-				chroma_format_idc
-			};
-			let bit_depth_luma_minus8 = r.read_ue_max(6)?;
-			let bit_depth_chroma_minus8 = r.read_ue_max(6)?;
-			if decoder && (bit_depth_luma_minus8 != 0 || bit_depth_chroma_minus8 != 0) {
-				return Err(Error::Unsupported);
-			}
-			// qpprime_y_zero_transform_bypass_flag: only High 4:4:4 Predictive may set it.
-			if r.flag()? && decoder {
-				return Err(Error::Unsupported);
-			}
+			chroma_format_idc = r.read_ue_max(3)?;
+			separate_colour_plane = chroma_format_idc == 3 && r.flag()?;
+			bit_depth_luma = r.read_ue_max(6)? + 8;
+			bit_depth_chroma = r.read_ue_max(6)? + 8;
+			transform_bypass = r.flag()?;
 			if r.flag()? {
-				scaling = Some(scaling::parse(r, 8, None)?);
-				if chroma_format_idc == 3 {
-					// 4:4:4 signals four additional 8x8 lists in the SPS (7.3.2.1.1).
-					let mut i = 0;
-					#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), 0 <= i <= 4, decreases 4 - i,))]
-					while i < 4 {
-						if r.flag()? {
-							scaling::list(r, 64, &mut Vec::new())?;
-						}
-						i += 1;
-					}
-				}
+				// 4:4:4 adds four 8x8 chroma lists (7.3.2.1.1).
+				let count = if chroma_format_idc == 3 { 12 } else { 8 };
+				scaling = Some(scaling::parse(r, count, chroma_format_idc == 3, None)?);
 			}
 		}
+		let chroma_array_type = if separate_colour_plane { 0 } else { chroma_format_idc };
 
 		let log2_max_frame_num = (r.read_ue_max(12)? + 4) as u8;
 		let pic_order_cnt = match r.read_ue_max(2)? {
@@ -1082,15 +1138,9 @@ impl Prefix {
 		}
 		let width_mbs = width_minus1 + 1;
 		let frame_mbs_only = r.flag()?;
-		let map_unit_height = if frame_mbs_only {
-			1
-		} else {
-			if decoder {
-				return Err(Error::Unsupported);
-			}
-			r.flag()?; // mb_adaptive_frame_field_flag
-			2
-		};
+		let mb_adaptive_frame_field = !frame_mbs_only && r.flag()?;
+		// A map unit is a macroblock, or a pair of them when pictures may be fields (7.4.2.1.1).
+		let map_unit_height: u32 = if frame_mbs_only { 1 } else { 2 };
 		let height_mbs = (height_minus1 + 1) * map_unit_height;
 		if height_mbs > 1055 {
 			return Err(Error::Level);
@@ -1127,6 +1177,11 @@ impl Prefix {
 
 		Ok(Self {
 			id,
+			chroma_format_idc: chroma_format_idc as u8,
+			separate_colour_plane,
+			bit_depth_luma: bit_depth_luma as u8,
+			bit_depth_chroma: bit_depth_chroma as u8,
+			transform_bypass,
 			scaling,
 			log2_max_frame_num,
 			pic_order_cnt,
@@ -1135,6 +1190,7 @@ impl Prefix {
 			width_mbs,
 			height_mbs,
 			frame_mbs_only,
+			mb_adaptive_frame_field,
 			direct_8x8_inference,
 			crop,
 		})

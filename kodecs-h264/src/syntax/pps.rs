@@ -27,7 +27,7 @@ pub struct Pps {
 	pub weighted_pred: bool,
 	/// `weighted_bipred_idc`, up to 2.
 	pub weighted_bipred_idc: u8,
-	/// `pic_init_qp_minus26 + 26`, in 0..=51.
+	/// `pic_init_qp_minus26 + 26`, in `-QpBdOffsetY..=51`: -36 to 51 at 14 bits.
 	pub pic_init_qp: i32,
 	/// `pic_init_qs_minus26 + 26`, in 0..=51.
 	pub pic_init_qs: i32,
@@ -56,7 +56,7 @@ impl Pps {
 		&&& 1 <= self.num_ref_idx_l0_default_active <= 32
 		&&& 1 <= self.num_ref_idx_l1_default_active <= 32
 		&&& self.weighted_bipred_idc <= 2
-		&&& 0 <= self.pic_init_qp <= 51
+		&&& -36 <= self.pic_init_qp <= 51
 		&&& 0 <= self.pic_init_qs <= 51
 		&&& -12 <= self.chroma_qp_index_offset <= 12
 		&&& -12 <= self.second_chroma_qp_index_offset <= 12
@@ -107,8 +107,9 @@ impl Pps {
 		if weighted_bipred_idc > 2 {
 			return Err(Error::Range);
 		}
-		// QpBdOffsetY is 0 at 8 bits, so both are in -26..=25.
-		let pic_init_qp = r.read_se_bounded(-26, 25)? + 26;
+		// pic_init_qp_minus26 is in -(26 + QpBdOffsetY)..=25 and pic_init_qs_minus26 in -26..=25.
+		let qp_bd_offset = 6 * (sps.bit_depth_luma as i32 - 8);
+		let pic_init_qp = r.read_se_bounded(-26 - qp_bd_offset, 25)? + 26;
 		let pic_init_qs = r.read_se_bounded(-26, 25)? + 26;
 		let chroma_qp_index_offset = r.read_se_bounded(-12, 12)?;
 		let deblocking_filter_control_present = r.flag()?;
@@ -121,10 +122,16 @@ impl Pps {
 		if r.more_data() {
 			transform_8x8_mode = r.flag()?;
 			if r.flag()? {
-				let count = if transform_8x8_mode { 8 } else { 6 };
+				// 4:4:4 brings four 8x8 chroma lists.
+				let chroma_444 = sps.chroma_format_idc == 3;
+				let count = match (transform_8x8_mode, chroma_444) {
+					(false, _) => 6,
+					(true, false) => 8,
+					(true, true) => 12,
+				};
 				// Fall-back rule B, onto the SPS's lists, only when the SPS has them; rule A
 				// otherwise (7.4.2.2).
-				scaling = Some(scaling::parse(r, count, sps.scaling.as_ref())?);
+				scaling = Some(scaling::parse(r, count, chroma_444, sps.scaling.as_ref())?);
 			}
 			second_chroma_qp_index_offset = r.read_se_bounded(-12, 12)?;
 		}

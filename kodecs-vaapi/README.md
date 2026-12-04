@@ -60,11 +60,12 @@ It lived in [moq-dev/vaapi](https://github.com/moq-dev/vaapi) through 0.2.1.
   Arrow Lake (iHD 26.1.2) and AMD Radeon RX 9070 (radeonsi, Mesa 26.0.8).
 - **Checked-in bindings from pinned headers.** [`bindgen.sh`](./bindgen.sh)
   fetches the headers of the libva release it pins and generates
-  [`src/bindings/libva.rs`](./src/bindings/libva.rs) from them. The output is
+  [`src/bindings/libva.rs`](./src/bindings/libva.rs) from them, limited to the
+  functions, types, and constants the crate names. The output is
   checked in, so building the crate needs **no libclang, no libva-dev, and no
   build script**, and the pinned version means a system libva bump can't drift
   the bindings. The file is portable: fixed-width C types, no layout tests, and
-  the two VPP structs whose padding libva sizes by pointer width carry both
+  any VPP struct whose padding libva sizes by pointer width carries both
   layouts under a `cfg`.
 - **Loads system libva at runtime on Linux.** The generated `Va` function table
   loads `libva` / `libva-drm` with `libloading`. Building needs no system libva,
@@ -114,11 +115,12 @@ advisories checked, not a guarantee that no undisclosed vulnerabilities exist.
 - `libva-wrapper.h` and [`bindgen.sh`](./bindgen.sh): what generates
   `src/bindings/libva.rs`.
 
-Regenerate the bindings with bindgen-cli on the PATH, after bumping the script's
-`tag` to move to a newer libva:
+Regenerate the bindings with bindgen-cli and rustfmt on the PATH, after bumping
+the script's `tag` to move to a newer libva or adding a newly used libva symbol to
+its allowlists:
 
 ```sh
-nix shell nixpkgs#rust-bindgen --command ./bindgen.sh
+nix develop --command nix shell nixpkgs#rust-bindgen --command ./bindgen.sh
 ```
 
 ## Licensing
