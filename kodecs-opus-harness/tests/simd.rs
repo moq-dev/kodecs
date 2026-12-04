@@ -1,5 +1,6 @@
 //! The SIMD libopus build the benchmarks time decodes every stream as the scalar reference does,
 //! within SIMD's rounding, so a miscompiled build fails here rather than timing garbage.
+#![cfg(libopus_simd)]
 
 use kodecs_opus_harness::stream::SPECS;
 use kodecs_opus_harness::{Diff, Implementation, Pattern, Version, decode};

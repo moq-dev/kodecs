@@ -33,10 +33,13 @@ fn main() {
 		("DISABLE_DEBUG_FLOAT", "1"),
 	];
 	let src = inputs.unpacked("libopus-1.6.1");
-	for (name, var, simd) in [
-		("opus-1.6.1", "LIBOPUS_1_6_1", false),
-		("opus-1.6.1-simd", "LIBOPUS_1_6_1_SIMD", true),
-	] {
+	let mut builds = vec![("opus-1.6.1", "LIBOPUS_1_6_1", false)];
+	println!("cargo::rustc-check-cfg=cfg(libopus_simd)");
+	if target.has_simd() {
+		builds.push(("opus-1.6.1-simd", "LIBOPUS_1_6_1_SIMD", true));
+		println!("cargo::rustc-cfg=libopus_simd");
+	}
+	for (name, var, simd) in builds {
 		let library = target.libopus(&src, &out.join(name), name, "1.6.1", &extra, simd);
 		println!("cargo:rustc-env={var}={}", library.display());
 	}
@@ -140,6 +143,7 @@ struct Target {
 	msvc: bool,
 	windows: bool,
 	apple: bool,
+	linux: bool,
 }
 
 impl Target {
@@ -149,6 +153,7 @@ impl Target {
 			msvc: env("CARGO_CFG_TARGET_ENV") == "msvc",
 			windows: env("CARGO_CFG_TARGET_OS") == "windows",
 			apple: env("CARGO_CFG_TARGET_VENDOR") == "apple",
+			linux: env("CARGO_CFG_TARGET_OS") == "linux",
 			arch: env("CARGO_CFG_TARGET_ARCH"),
 			triple,
 		}
@@ -282,6 +287,17 @@ impl Target {
 		library
 	}
 
+	/// Whether [`Self::simd`] knows configure's SIMD defaults for this target: x86-64 detects its
+	/// CPU with `cpuid` on any OS, and AArch64 where libopus's `armcpu.c` asks the OS without a
+	/// configure probe. Elsewhere only the scalar build is made, and nothing benchmarks SIMD.
+	fn has_simd(&self) -> bool {
+		match self.arch.as_str() {
+			"x86_64" => true,
+			"aarch64" => self.linux || self.apple || self.msvc,
+			_ => false,
+		}
+	}
+
 	/// Defines what `./configure` enables by default for the target's SIMD, returning the
 	/// sources it adds. x86-64 always has SSE2 and detects SSE4.1 and AVX2 at runtime; AArch64
 	/// always has NEON, and detects DOTPROD, which only the deep-learning code uses. Detection
@@ -358,12 +374,7 @@ impl Target {
 					&[],
 				)]
 			}
-			// The scalar build, which every check uses, still builds; benchmarks of this one
-			// time plain C.
-			arch => {
-				println!("cargo:warning=no SIMD for {arch} in libopus-1.6.1-simd: it builds as plain C");
-				&[]
-			}
+			arch => unreachable!("has_simd excludes {arch}"),
 		}
 	}
 

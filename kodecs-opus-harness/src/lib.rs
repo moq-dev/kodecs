@@ -88,15 +88,18 @@ pub enum Implementation {
 	/// C libopus itself, without SIMD, which kodecs-opus matches bit for bit.
 	Libopus(Version),
 	/// C libopus with SIMD and runtime CPU detection, as it ships. Only benchmarks time it: its
-	/// float kernels round differently.
+	/// float kernels round differently. Built only on targets whose SIMD defaults the build
+	/// script knows.
+	#[cfg(libopus_simd)]
 	LibopusSimd(Version),
 }
 
 impl Implementation {
 	/// Every implementation, references included.
-	pub const ALL: [Self; 3] = [
+	pub const ALL: &[Self] = &[
 		Self::KodecsOpus,
 		Self::Libopus(Version::V1_6_1),
+		#[cfg(libopus_simd)]
 		Self::LibopusSimd(Version::V1_6_1),
 	];
 
@@ -105,6 +108,7 @@ impl Implementation {
 		match self {
 			Self::KodecsOpus => None,
 			Self::Libopus(version) => Some(libopus::Library::load(version, libopus::Build::Scalar)),
+			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => Some(libopus::Library::load(version, libopus::Build::Simd)),
 		}
 	}
@@ -137,6 +141,7 @@ impl fmt::Display for Implementation {
 		match self {
 			Self::KodecsOpus => f.write_str("kodecs-opus"),
 			Self::Libopus(version) => write!(f, "libopus-{version}"),
+			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => write!(f, "libopus-{version}-simd"),
 		}
 	}

@@ -32,6 +32,7 @@ pub enum Build {
 	/// Without SIMD or floating-point contraction, for bit-exact comparison.
 	Scalar,
 	/// As `./configure` builds it by default, with SIMD and runtime CPU detection.
+	#[cfg(libopus_simd)]
 	Simd,
 }
 
@@ -62,9 +63,11 @@ impl Library {
 	/// When the library the build script made is gone, or reports another release.
 	pub fn load(version: Version, build: Build) -> &'static Self {
 		static V1_6_1: OnceLock<Library> = OnceLock::new();
+		#[cfg(libopus_simd)]
 		static V1_6_1_SIMD: OnceLock<Library> = OnceLock::new();
 		let (cell, path) = match (version, build) {
 			(Version::V1_6_1, Build::Scalar) => (&V1_6_1, env!("LIBOPUS_1_6_1")),
+			#[cfg(libopus_simd)]
 			(Version::V1_6_1, Build::Simd) => (&V1_6_1_SIMD, env!("LIBOPUS_1_6_1_SIMD")),
 		};
 		cell.get_or_init(|| {
