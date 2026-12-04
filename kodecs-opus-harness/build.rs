@@ -197,9 +197,10 @@ impl Target {
 	) -> PathBuf {
 		let obj = out.join("obj");
 		let mut build = self.build(&obj, !simd);
-		// The SIMD sources include headers by paths relative to the top directory.
+		// The SIMD sources include headers by paths relative to the top directory, and the
+		// AArch64 ones `silk/fixed`'s, as the Makefile's include path allows.
 		build.include(src);
-		for dir in ["include", "celt", "silk", "silk/float"] {
+		for dir in ["include", "celt", "silk", "silk/float", "silk/fixed"] {
 			build.include(src.join(dir));
 		}
 		build
