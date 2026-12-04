@@ -118,7 +118,10 @@ mod tests {
 		}
 		for op in 0..4 {
 			for h in 0..16 {
-				run(&[op, h, 0, 0, 0x5a, 1, 200, 3, 255, 0, 77, 128]);
+				// 17 samples, prime to the 21-byte stride, so rows and the two operands differ.
+				run(&[
+					op, h, 0, 0, 0x5a, 1, 200, 3, 255, 0, 77, 128, 9, 250, 31, 64, 17, 222, 5, 140, 99, 0,
+				]);
 			}
 		}
 		let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions/kernels");

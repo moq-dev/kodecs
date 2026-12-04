@@ -242,7 +242,7 @@ kani:
 		echo "just kani: skipped, as nix/kani.nix packages Kani for x86_64 Linux only; the merge queue runs it" >&2
 		exit 0
 	fi
-	target=$(realpath -m "${CARGO_TARGET_DIR:-target}")
+	target=$(realpath -m -- "${CARGO_TARGET_DIR:-target}")
 	# cargo-kani, not `cargo kani`: the .#kani shell has no Cargo of its own for a shim to find.
 	cd kodecs-h264
 	# Over an hour of CPU in all, so the harnesses run in parallel, eight at once: each takes
