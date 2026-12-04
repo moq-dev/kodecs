@@ -9,8 +9,8 @@ use super::refs::{self, Current, Dpb, Frame, Ref};
 use super::state::{Mbs, SliceParams};
 use super::{deblock, slice};
 use crate::syntax::{
-	BitReader, Error, Marking, Mmco, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, SliceHeader, SliceType, Sps, Unit,
-	unescape,
+	BitReader, Error, Marking, Mmco, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader, SliceType,
+	Sps, Unit, unescape,
 };
 
 /// The largest NAL unit the decoder's parser takes, in bytes, before each SPS's level bounds
@@ -108,6 +108,19 @@ impl Decoder {
 	/// the `tag` of its first slice out through [`Picture::tag`].
 	pub fn decode(&mut self, nal: &[u8], tag: u64) -> Result<(), Error> {
 		let unit = self.parser.parse(nal)?;
+		// The SVC and MVC extensions, which the crate refuses rather than decode their base
+		// layer alone.
+		if let Some(&first) = nal.first()
+			&& matches!(
+				NaluType::new(first & 0x1f),
+				NaluType::PrefixUnit
+					| NaluType::SubsetSps
+					| NaluType::DepthSps
+					| NaluType::SliceExt
+					| NaluType::SliceDepth
+			) {
+			return Err(Error::Unsupported);
+		}
 		let Unit::Slice {
 			nal: header_nal,
 			header,
@@ -126,10 +139,11 @@ impl Decoder {
 		}
 		// A slice of another picture while one still misses macroblocks loses that one, but
 		// starts its own, so a lost slice costs no more than its picture.
-		let lost = self
-			.building
-			.as_ref()
-			.is_some_and(|b| !same_picture(b, header_nal, &header, &sps));
+		// A first slice starts a picture even when it repeats the lost one's identity, as an IDR
+		// after a burst of loss can.
+		let lost = self.building.as_ref().is_some_and(|b| {
+			!same_picture(b, header_nal, &header, &sps) || (header.first_mb_in_slice == 0 && b.next_mb != 0)
+		});
 		if lost {
 			self.building = None;
 		}
@@ -508,7 +522,8 @@ fn same_picture(b: &Building, nal: NaluHeader, header: &SliceHeader, sps: &Arc<S
 /// I and P slices, flat scaling, and no weighted prediction.
 fn check_scope(sps: &Sps, pps: &Pps, header: &SliceHeader) -> Result<(), Error> {
 	sps.check_decoder_scope()?;
-	if pps.entropy_coding_mode
+	if !matches!(sps.profile, Profile::Baseline | Profile::Main | Profile::High)
+		|| pps.entropy_coding_mode
 		|| pps.transform_8x8_mode
 		|| pps.scaling.is_some()
 		|| sps.scaling.is_some()

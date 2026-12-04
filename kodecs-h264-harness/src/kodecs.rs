@@ -24,13 +24,19 @@ fn fail(err: kodecs_h264::Error) -> Error {
 impl Decoder for Kodecs {
 	fn send(&mut self, au: &[u8], id: u64) -> Result<()> {
 		let mut rest = au;
+		// The first error, after the rest of the access unit decodes: a slice that reports the
+		// picture before it lost still starts its own.
+		let mut first = Ok(());
 		// No unit outgrows its access unit, so this budget refuses none.
 		while let Some(nal) = split_annex_b(&mut rest, au.len()).map_err(fail)? {
 			if !nal.is_empty() {
-				self.decoder.decode(nal, id).map_err(fail)?;
+				let result = self.decoder.decode(nal, id).map_err(fail);
+				if first.is_ok() {
+					first = result;
+				}
 			}
 		}
-		Ok(())
+		first
 	}
 
 	fn flush(&mut self) -> Result<()> {

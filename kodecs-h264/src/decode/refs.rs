@@ -570,8 +570,40 @@ impl Dpb {
 			)?;
 			num = if num + 1 == max { 0 } else { num + 1 };
 			k += 1;
+			// Once every short-term reference is inferred and nothing waits for output, each step
+			// only swaps the oldest inferred frame for a new one, so only the last `max_refs`
+			// steps leave a trace.
+			let left = steps - k;
+			if left as usize > cur.max_refs && self.settled(cur) {
+				let skip = left - cur.max_refs as u32;
+				num = ((num as u64 + skip as u64) % max as u64) as u32;
+				k += skip;
+			}
 		}
 		Ok(())
+	}
+
+	/// Whether the references fill the window, every short-term one inferred, with nothing
+	/// waiting for output.
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires self.wf(), cur.wf(),))]
+	fn settled(&self, cur: &Current) -> bool {
+		if self.references() < cur.max_refs {
+			return false;
+		}
+		let mut i = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(
+			invariant
+				i <= self.frames.len(),
+			decreases self.frames.len() - i,
+		))]
+		while i < self.frames.len() {
+			let f = &self.frames[i];
+			if f.output || (short(f) && f.pic.is_some()) {
+				return false;
+			}
+			i += 1;
+		}
+		true
 	}
 
 	/// The sliding window (8.2.5.3): with the buffer's references full, the short-term frame with
@@ -981,12 +1013,12 @@ mod tests {
 		}
 	}
 
-	/// A buffer of short-term references numbered `nums`, none waiting for output.
+	/// A buffer of decoded short-term references numbered `nums`, none waiting for output.
 	fn dpb(nums: &[u32]) -> Dpb {
 		let mut dpb = Dpb::new();
 		for (id, &frame_num) in nums.iter().enumerate() {
 			dpb.frames.push(Frame {
-				pic: None,
+				pic: Some(Arc::new(Picture::tiny(id as u64))),
 				id: id as u64,
 				frame_num,
 				long_term: None,
@@ -1070,6 +1102,26 @@ mod tests {
 		assert_eq!(refs, [0, 1]);
 		assert_eq!(id, 14);
 		assert!(out.is_empty());
+	}
+
+	/// A long gap leaves the same frames as stepping through it would: the last `max_refs`
+	/// inferred numbers, the real reference long gone.
+	#[test]
+	fn long_gap_skips() {
+		let mut held = dpb(&[0]);
+		let mut id = 0;
+		let mut out = Vec::new();
+		held.fill_gap(0, &current(60000, 65536, 3), 4, &mut id, &mut out)
+			.unwrap();
+		let refs: Vec<u32> = held
+			.frames
+			.iter()
+			.filter(|f| f.reference)
+			.map(|f| f.frame_num)
+			.collect();
+		assert_eq!(refs, [59997, 59998, 59999]);
+		// Three steps displace the real reference, then the last three refill the window.
+		assert_eq!(id, 6);
 	}
 
 	/// In a one-frame buffer, a non-reference picture after a waiting reference goes out
