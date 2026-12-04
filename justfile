@@ -70,7 +70,8 @@ fetch-tests:
 	grep -v -e '^clip-' -e '^source-' inputs.txt | just fetch -
 
 # Fetch every input but the clips' raw sources (500 MB of y4m), which only
-# kodecs-h264-harness/clips/encode.sh reads; `just fetch` gets them too.
+# kodecs-h264-harness/clips/encode.sh and kodecs-h264-reference's encoders read; `just fetch` gets
+# them too.
 [private]
 fetch-decoders:
 	#!/usr/bin/env bash
@@ -115,15 +116,21 @@ test: fetch-tests
 	cargo test --all-targets --all-features --locked
 	cargo test --doc --all-features --locked
 
-# Lint and test kodecs-h264-reference, which loads OpenH264 and binds libavcodec, so the merge
-# queue leaves it to this recipe and the nightly: it checks both against the conformance
-# streams, cross-checks them on the benchmark clips, and replays the differential fuzz target's
-# corpus, in the flake's .#reference shell,
-# which alone builds OpenH264.
-reference: fetch-decoders
+# Lint and test kodecs-h264-reference, which loads OpenH264 and links libavcodec, x264, and
+# libvmaf, so the merge queue leaves it to this recipe and the nightly: it checks both decoders
+# against the conformance streams, cross-checks them on the benchmark clips, replays the
+# differential fuzz target's corpus, and checks every reference encoder's streams on the raw
+# sources against its reconstruction, in the flake's .#reference shell, which alone builds
+# OpenH264.
+reference: fetch
 	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --locked -- -D warnings
 	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --locked
 	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --locked
+
+# Print each reference encoder's BD-rate against x264 `medium`, by PSNR, SSIM, and VMAF, on every
+# raw source, which swole would recompute in each of its passes as `just bench` setup.
+compression: fetch
+	nix develop .#reference --command cargo run --release --locked -p kodecs-h264-reference --example compression
 
 # Stream kodecs-v4l's V4L2 capture through the kernel's vivid
 # virtual camera (`sudo modprobe vivid` first); without one the tests fail.

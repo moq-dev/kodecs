@@ -70,6 +70,8 @@ dependencies = [
  "bitflags",
  "cexpr",
  "clang-sys",
+ "log",
+ "prettyplease",
  "proc-macro2",
  "quote",
  "regex",
@@ -635,10 +637,12 @@ dependencies = [
 name = "kodecs-h264-reference"
 version = "0.0.0"
 dependencies = [
+ "bindgen",
  "ffmpeg-next",
  "kodecs-h264",
  "kodecs-h264-harness",
  "openh264-sys2",
+ "pkg-config",
  "swole",
 ]
 
@@ -919,6 +923,16 @@ checksum = "3ae130e2f271fbc2ac3a40fb1d07180839cdbbe443c7a27e1e3c13c5cac0116d"
 dependencies = [
  "diff",
  "yansi",
+]
+
+[[package]]
+name = "prettyplease"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.10",
 ]
 
 [[package]]

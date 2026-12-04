@@ -1,7 +1,7 @@
 # kodecs-h264-harness
 
-Checks H.264 decoders bit for bit against the ITU-T H.264.1 conformance streams, for
-kodecs-h264. Unpublished.
+Checks H.264 decoders bit for bit against the ITU-T H.264.1 conformance streams, and H.264
+encoders against their own reconstruction, for kodecs-h264. Unpublished.
 
 - [`conformance.txt`](conformance.txt) lists every conformance stream in kodecs-h264's scope
   (Baseline, Main, and High; progressive, 8-bit, 4:2:0, one slice group). Each one's archive
@@ -42,3 +42,21 @@ keeps to its tools (`in_baseline`) and refuses every other with `Unsupported`.
 
 OpenH264 and FFmpeg, the reference decoders, live in
 [`kodecs-h264-reference`](../kodecs-h264-reference), outside the merge queue's build.
+
+## Encoders
+
+Every encoder sits behind the `Encoder` trait, fed one frame at a time and handing out each access
+unit's bytes in chunks as they become final, the last with the picture a decoder must output for
+it when the encoder exposes its reconstruction.
+
+- `source::Source` reads the raw sources above, each at 1080p and 720p, as I420 frames.
+- `encode::encode` collects a stream, `encode::decode` decodes it through any `Decoder`, and
+  `encode::compare` fails on the first picture that differs, bit for bit.
+- `encode::Settings` is the live stream every encoder is held to: one IDR picture, then P pictures
+  only, no B-frames or lookahead, and a rate buffer one frame long where the encoder has one.
+- `metrics::quality` measures PSNR (Y, Cb, Cr weighted 6:1:1) and luma SSIM against the source,
+  and `metrics::bd_rate` the Bjøntegaard delta rate between two curves, interpolating each with a
+  monotone piecewise cubic over its efficient points.
+
+The reference encoders, x264 and OpenH264, and VMAF live in
+[`kodecs-h264-reference`](../kodecs-h264-reference).

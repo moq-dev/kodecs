@@ -119,14 +119,16 @@
             '';
           };
 
-        # kodecs-h264-reference's OpenH264 and FFmpeg, kept out of the default shell so only the
-        # jobs that decode with them build OpenH264, which no binary cache holds.
+        # kodecs-h264-reference's OpenH264, FFmpeg, x264, and libvmaf, kept out of the default shell
+        # so only the jobs that run them build OpenH264, which no binary cache holds.
         reference-shell =
           extraPackages:
           (dev-shell (
             [
-              # libavcodec, bound with bindgen, which needs libclang.
+              # libavcodec, x264, and libvmaf, bound with bindgen, which needs libclang.
               pkgs.ffmpeg-headless
+              pkgs.x264
+              pkgs.libvmaf
               pkgs.pkg-config
               pkgs.rustPlatform.bindgenHook
             ]

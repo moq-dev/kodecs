@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-h264-harness"
-description = "Checks H.264 decoders against the ITU-T H.264.1 conformance streams"
+description = "Checks H.264 decoders against the ITU-T H.264.1 conformance streams, and encoders against their reconstruction"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 version = "0.0.0"
 # Dev tooling for kodecs-h264.
