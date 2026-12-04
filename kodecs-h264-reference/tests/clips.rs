@@ -1,13 +1,14 @@
 //! Every capture the benchmarks decode is a valid stream in kodecs-h264's scope, which FFmpeg,
 //! failing on every error it detects, decodes one picture per access unit at its SPS's size. The
-//! captures hold no reference output, so OpenH264 is checked against FFmpeg, picture by picture
-//! matched by access unit. AMD's VA-API decoder agreed with FFmpeg bit for bit on the captures
-//! OpenH264 differs on.
+//! captures hold no reference output, so OpenH264, and kodecs-h264 on the Baseline ones, are
+//! checked against FFmpeg, picture by picture matched by access unit. AMD's VA-API decoder agreed
+//! with FFmpeg bit for bit on the captures OpenH264 differs on.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
-use kodecs_h264_harness::{Decoder, Result, access_units, clip, in_scope};
+use kodecs_h264_harness::kodecs::Kodecs;
+use kodecs_h264_harness::{Decoder, Error, Result, access_units, clip, in_baseline, in_scope};
 use kodecs_h264_reference::ffmpeg::Ffmpeg;
 use kodecs_h264_reference::fuzz::decode;
 use kodecs_h264_reference::openh264::OpenH264;
@@ -150,6 +151,41 @@ fn openh264() {
 			(None, false) | (Some(_), true) => Ok(()),
 			(None, true) => Err("OpenH264 matched FFmpeg, but is listed as failing".into()),
 			(Some((picture, _)), false) => Err(format!("OpenH264 differs from FFmpeg on access unit {}", picture.id)),
+		}
+	});
+}
+
+/// kodecs-h264 decodes FFmpeg's pictures from every capture that keeps to its tools
+/// ([`in_baseline`]), the ones the benches name Baseline, and refuses every other with
+/// `Unsupported`.
+#[test]
+fn kodecs() {
+	check_all(|capture| {
+		let baseline = in_baseline(&capture.stream);
+		if baseline != capture.name.contains("-baseline-") {
+			return Err(format!("in_baseline is {baseline}, against the name"));
+		}
+		match (baseline, pictures(Ok(Kodecs::new()), &capture.stream)) {
+			(true, Ok(pictures)) if pictures == capture.pictures => Ok(()),
+			(true, Ok(pictures)) => {
+				let differs = pictures
+					.iter()
+					.zip(&capture.pictures)
+					.find(|(ours, theirs)| ours != theirs);
+				Err(format!(
+					"kodecs-h264 output {} pictures against FFmpeg's {}, first differing at {:?}",
+					pictures.len(),
+					capture.pictures.len(),
+					differs.map(|(ours, _)| ours.id)
+				))
+			}
+			(false, Err(Error::Decoder(err)))
+				if err.downcast_ref::<kodecs_h264::Error>() == Some(&kodecs_h264::Error::Unsupported) =>
+			{
+				Ok(())
+			}
+			(false, Ok(_)) => Err("kodecs-h264 decoded it, though outside `in_baseline`".into()),
+			(_, Err(err)) => Err(format!("kodecs-h264: {err}")),
 		}
 	});
 }
