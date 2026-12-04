@@ -6,8 +6,8 @@ export RUST_BACKTRACE := "1"
 default:
 	just --list
 
-# Download and unpack the hash-pinned inputs inputs.txt lists into the shared cache, eight at
-# a time, skipping any already there. Builds and tests read them offline, and fail without them.
+# Download and unpack the hash-pinned inputs inputs.txt (or the manifest given, `-` for stdin)
+# lists into the shared cache, eight at a time, skipping any already there. Builds and tests read them offline, and fail without them.
 [positional-arguments]
 fetch manifest="inputs.txt":
 	#!/usr/bin/env bash
@@ -38,10 +38,17 @@ fetch manifest="inputs.txt":
 		mv -T "$tmp/tree" "$cache/$sha256" 2> /dev/null || [[ -d $cache/$sha256 ]]
 	}
 	export -f fetch
+	# `-` reads stdin: Git Bash rewrites a /dev/stdin argument before just.exe sees it, and its
+	# /dev/stdin cannot open the pipe just.exe passes on.
+	if [[ $1 == - ]]; then
+		manifest=$(cat)
+	else
+		manifest=$(< "$1")
+	fi
 	# The ITU serves each connection under 1 MB/s, so its archives download in parallel.
 	while read -r name sha256 url; do
 		[[ -z $name || $name == \#* || -d $cache/$sha256 ]] || echo "$name $sha256 $url"
-	done < "$1" | xargs -r -n 3 -P 8 bash -c 'fetch "$@"' fetch
+	done <<< "$manifest" | xargs -r -n 3 -P 8 bash -c 'fetch "$@"' fetch
 
 # Lint, format-check, and compile every crate but kodecs-h264-reference (`just reference`).
 check: fetch
@@ -160,7 +167,7 @@ bench *args: fetch
 	if [[ -n ${1:-} && $1 != -* ]]; then
 		base=$(git rev-parse --verify --end-of-options "$1^{commit}")
 		if git cat-file -e "$base:inputs.txt" 2>/dev/null; then
-			git show "$base:inputs.txt" | just fetch /dev/stdin
+			git show "$base:inputs.txt" | just fetch -
 		elif git cat-file -e "$base:kodecs-opus-harness" 2>/dev/null; then
 			# Before inputs.txt the baseline loaded libopus from its Nix shell.
 			libraries=$(nix develop "git+file:.?rev=$base&shallow=1" --command \
@@ -210,7 +217,7 @@ fuzz *args:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	# No fuzz target reads the H.264 conformance archives, 1.6 GB from a slow server.
-	grep -v '^h264-' inputs.txt | just fetch /dev/stdin
+	grep -v '^h264-' inputs.txt | just fetch -
 	action=run
 	if [[ ${1:-} == --minimize ]]; then
 		action=cmin
