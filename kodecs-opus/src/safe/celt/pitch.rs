@@ -86,35 +86,43 @@ pub(super) fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
 /// Correlate `x` against `y` at lags `0..xcorr.len()`.
 ///
 /// Each lag sums its products in order from the first, as libopus's kernel does, so computing
-/// eight lags at once, as the wider build vectorizes, changes no result.
+/// several lags at once, as the wider build vectorizes, changes no result.
 pub(in crate::safe) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32]) {
 	Isa::detect().run(pitch_xcorr_lags(x, y, xcorr));
 }
 
-/// [`pitch_xcorr`]'s kernel.
+/// [`pitch_xcorr`]'s kernel: eight lags at a time, then four, then one.
 fn pitch_xcorr_lags<'a>(x: &'a [f32], y: &'a [f32], xcorr: &'a mut [f32]) -> impl FnOnce() + 'a {
 	#[inline(always)]
 	move || {
-		/// Lags at once.
-		const LAGS: usize = 8;
-		let len = x.len();
-		let (blocks, rest) = xcorr.as_chunks_mut::<LAGS>();
-		for (block, out) in blocks.iter_mut().enumerate() {
-			let y = &y[block * LAGS..block * LAGS + len + LAGS - 1];
-			let mut sum = [0.0f32; LAGS];
-			for (j, &x) in x.iter().enumerate() {
-				let y: &[f32; LAGS] = y[j..j + LAGS].try_into().expect("LAGS samples");
-				for (sum, &y) in sum.iter_mut().zip(y) {
-					*sum += x * y;
-				}
-			}
-			*out = sum;
+		let (eights, rest) = xcorr.as_chunks_mut::<8>();
+		for (block, out) in eights.iter_mut().enumerate() {
+			*out = lags(x, &y[block * 8..]);
 		}
-		let first = blocks.len() * LAGS;
+		let first = eights.len() * 8;
+		let (fours, rest) = rest.as_chunks_mut::<4>();
+		for (block, out) in fours.iter_mut().enumerate() {
+			*out = lags(x, &y[first + block * 4..]);
+		}
+		let first = first + fours.len() * 4;
 		for (i, out) in rest.iter_mut().enumerate() {
-			*out = inner_prod(x, &y[first + i..first + i + len]);
+			*out = inner_prod(x, &y[first + i..first + i + x.len()]);
 		}
 	}
+}
+
+/// The correlations of `x` with `y` at lags `0..LAGS`, each summed in order from the first.
+#[inline(always)]
+fn lags<const LAGS: usize>(x: &[f32], y: &[f32]) -> [f32; LAGS] {
+	let y = &y[..x.len() + LAGS - 1];
+	let mut sum = [0.0f32; LAGS];
+	for (j, &x) in x.iter().enumerate() {
+		let y: &[f32; LAGS] = y[j..j + LAGS].try_into().expect("LAGS samples");
+		for (sum, &y) in sum.iter_mut().zip(y) {
+			*sum += x * y;
+		}
+	}
+	sum
 }
 
 /// The two lags with the best normalized correlation, best first.
