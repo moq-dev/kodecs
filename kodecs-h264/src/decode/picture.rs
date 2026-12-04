@@ -1,11 +1,99 @@
 //! Decoded pictures: padded planes the decoder reconstructs into and predicts from.
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use super::mc::MAX_DIM;
 use super::mc::{PAD, Plane};
+use crate::syntax::{Error, MAX_FS, Sps};
+
+/// The most macroblocks across or down a frame any level allows: `Sqrt(MaxFS * 8)` (A.3.1).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_MBS: usize = 1055;
+
+/// A picture's coded size in macroblocks and its cropping in luma samples, within every
+/// level's limits, which every allocation the decoder sizes by a picture goes through.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Format {
+	width_mbs: usize,
+	height_mbs: usize,
+	/// Luma samples cropped from the left, right, top, and bottom.
+	crop: [usize; 4],
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+impl Format {
+	/// What [`Format::new`] checks.
+	pub closed spec fn wf(&self) -> bool {
+		&&& 1 <= self.width_mbs <= MAX_MBS
+		&&& 1 <= self.height_mbs <= MAX_MBS
+		&&& self.width_mbs * self.height_mbs <= MAX_FS
+		&&& self.crop[0] + self.crop[1] < 16 * self.width_mbs
+		&&& self.crop[2] + self.crop[3] < 16 * self.height_mbs
+	}
+}
+
+} // verus!
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Format {
+	/// The format of `sps`'s pictures. The parser's proofs show every SPS it returns passes
+	/// these checks, which keep the bounds from resting on the unverified caller.
+	#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r matches Ok(f) ==> f.wf(),))]
+	pub fn new(sps: &Sps) -> Result<Self, Error> {
+		let (width_mbs, height_mbs) = (sps.width_mbs as usize, sps.height_mbs as usize);
+		if width_mbs == 0 || width_mbs > MAX_MBS || height_mbs == 0 || height_mbs > MAX_MBS {
+			return Err(Error::Level);
+		}
+		proof! {
+			assert(width_mbs * height_mbs <= MAX_MBS * MAX_MBS) by (nonlinear_arith)
+				requires
+					width_mbs <= MAX_MBS,
+					height_mbs <= MAX_MBS,
+			;
+		}
+		if width_mbs * height_mbs > MAX_FS as usize {
+			return Err(Error::Level);
+		}
+		let crop = match &sps.crop {
+			Some(c) => {
+				let (width, height) = (16 * width_mbs as u64, 16 * height_mbs as u64);
+				if c.left as u64 + c.right as u64 >= width || c.top as u64 + c.bottom as u64 >= height {
+					return Err(Error::Level);
+				}
+				[c.left as usize, c.right as usize, c.top as usize, c.bottom as usize]
+			}
+			None => [0; 4],
+		};
+		Ok(Format {
+			width_mbs,
+			height_mbs,
+			crop,
+		})
+	}
+
+	/// `PicWidthInMbs`.
+	#[cfg_attr(verus_keep_ghost, verus_spec(n => requires self.wf(), ensures 1 <= n <= MAX_MBS,))]
+	pub fn width_mbs(&self) -> usize {
+		self.width_mbs
+	}
+
+	/// `FrameHeightInMbs`.
+	#[cfg_attr(verus_keep_ghost, verus_spec(n => requires self.wf(), ensures 1 <= n <= MAX_MBS,))]
+	pub fn height_mbs(&self) -> usize {
+		self.height_mbs
+	}
+}
 
 /// A decoded 8-bit 4:2:0 frame.
 ///
 /// Its planes keep the coded size and the padding motion compensation reads; the accessors
 /// apply the SPS's cropping.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone)]
 pub struct Picture {
 	/// Y, Cb, and Cr, padded.
@@ -31,23 +119,35 @@ pub struct PlaneRef<'a> {
 }
 
 impl Picture {
-	/// A picture of `width_mbs` by `height_mbs` macroblocks.
-	pub(super) fn new(width_mbs: usize, height_mbs: usize, crop: [usize; 4]) -> Self {
-		let (width, height) = (16 * width_mbs, 16 * height_mbs);
+	/// A picture of `format`, tagged `tag`.
+	#[cfg_attr(verus_keep_ghost, verus_verify)]
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires format.wf(),))]
+	pub(super) fn new(format: &Format, tag: u64) -> Self {
+		proof! {
+			assert(16 * MAX_MBS == MAX_DIM);
+		}
+		let (width, height) = (16 * format.width_mbs, 16 * format.height_mbs);
 		Self {
 			planes: [
 				Plane::new(width, height),
 				Plane::new(width / 2, height / 2),
 				Plane::new(width / 2, height / 2),
 			],
-			crop,
-			tag: 0,
+			crop: format.crop,
+			tag,
 		}
 	}
 
-	/// Whether the picture holds `width_mbs` by `height_mbs` macroblocks.
-	pub(super) fn fits(&self, width_mbs: usize, height_mbs: usize) -> bool {
-		self.planes[0].width == 16 * width_mbs && self.planes[0].height == 16 * height_mbs
+	/// Reuses the buffer for a picture of `format` tagged `tag`, if it is that size.
+	#[cfg_attr(verus_keep_ghost, verus_verify)]
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires format.wf(),))]
+	pub(super) fn reuse(mut self, format: &Format, tag: u64) -> Option<Self> {
+		if self.planes[0].width != 16 * format.width_mbs || self.planes[0].height != 16 * format.height_mbs {
+			return None;
+		}
+		self.crop = format.crop;
+		self.tag = tag;
+		Some(self)
 	}
 
 	/// The width after cropping, in luma samples.

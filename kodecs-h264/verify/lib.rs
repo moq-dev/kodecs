@@ -2,3 +2,6 @@
 
 #[path = "../src/syntax/mod.rs"]
 pub mod syntax;
+
+#[path = "../src/decode/mod.rs"]
+pub mod decode;

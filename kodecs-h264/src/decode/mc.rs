@@ -38,8 +38,11 @@ pub type Average16 = unsafe fn(*mut u8, usize, *const u8, *const u8, usize);
 
 /// The kernels this CPU runs, chosen once: a table of function pointers, each with a scalar
 /// twin the safe wrappers run where the entry is empty or the block is narrower than 16.
+// Opaque to Verus, which has no function pointer types: the proofs reach the kernels only
+// through `filter` and `blend`, whose contracts they state.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[derive(Debug, Clone, Copy)]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[derive(Debug)]
 pub struct Kernels {
 	#[cfg_attr(not(test), allow(dead_code, reason = "the tests name the set that failed"))]
 	set: Set,

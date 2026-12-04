@@ -228,17 +228,19 @@ impl<'a> BitReader<'a> {
 			n <= 32,
 	))]
 	pub(crate) fn peek_bits(&self, n: u32) -> u32 {
+		let left = self.end - self.pos;
 		let mut v: u32 = 0;
 		let mut i: u32 = 0;
 		#[cfg_attr(verus_keep_ghost, verus_spec(
 			invariant
 				self.wf(),
+				left == self.end - self.pos,
 				i <= n <= 32,
 			decreases n - i,
 		))]
 		while i < n {
-			let at = self.pos + i as usize;
-			let bit = if at < self.end {
+			let bit = if (i as usize) < left {
+				let at = self.pos + i as usize;
 				(self.data[at / 8] >> (7 - at % 8) as u8) & 1
 			} else {
 				0

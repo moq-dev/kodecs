@@ -1,11 +1,15 @@
 //! The CAVLC macroblock layer (7.3.5): `mb_type`, its prediction syntax, and its residual,
 //! parsed into a [`Mb`] for reconstruction.
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 use super::cavlc::{Block, residual_block};
 use super::tables::{CBP_INTER, CBP_INTRA};
 use crate::syntax::{BitReader, Error};
 
 /// How a macroblock is predicted (Tables 7-11, 7-13, and 7-14).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
 	/// `I_NxN`: sixteen 4x4 blocks, each with its own mode.
@@ -29,6 +33,7 @@ pub enum Kind {
 	PSkip,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Kind {
 	/// Whether the macroblock is intra predicted.
 	pub fn intra(self) -> bool {
@@ -37,6 +42,7 @@ impl Kind {
 }
 
 /// A parsed macroblock.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone)]
 pub struct Mb {
 	/// `mb_type`.
@@ -72,6 +78,7 @@ pub struct Mb {
 	pub pcm: [u8; 384],
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Mb {
 	/// An empty `P_Skip` macroblock.
 	pub fn new() -> Self {
@@ -95,6 +102,7 @@ impl Mb {
 }
 
 /// What parsing a macroblock needs from its slice and neighbours.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy)]
 pub struct Context {
 	/// A P slice, rather than an I slice.
@@ -109,6 +117,8 @@ pub struct Context {
 }
 
 /// The raster index (`x + 4 * y` in 4x4 blocks) of `luma4x4BlkIdx` (6.4.3).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(at => requires blk < 16, ensures at < 16,))]
 pub fn raster(blk: usize) -> usize {
 	let (q, s) = (blk / 4, blk % 4);
 	let x = 2 * (q % 2) + s % 2;
@@ -117,16 +127,22 @@ pub fn raster(blk: usize) -> usize {
 }
 
 /// `nC` from the two neighbours' counts, -1 where unavailable (9.2.1).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 fn predict(a: i8, b: i8) -> i32 {
-	match (a >= 0, b >= 0) {
-		(true, true) => (i32::from(a) + i32::from(b) + 1) >> 1,
-		(true, false) => a.into(),
-		(false, true) => b.into(),
-		(false, false) => 0,
+	if a >= 0 && b >= 0 {
+		(a as i32 + b as i32 + 1) / 2
+	} else if a >= 0 {
+		a as i32
+	} else if b >= 0 {
+		b as i32
+	} else {
+		0
 	}
 }
 
 /// `nC` of the luma block at raster index `at`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(requires at < 16,))]
 fn luma_nc(ctx: &Context, total: &[u8; 24], at: usize) -> i32 {
 	let (x, y) = (at % 4, at / 4);
 	let a = if x > 0 { total[at - 1] as i8 } else { ctx.left[y] };
@@ -135,6 +151,8 @@ fn luma_nc(ctx: &Context, total: &[u8; 24], at: usize) -> i32 {
 }
 
 /// `nC` of chroma block `blk` (raster in its 2x2) of component `c` (0 for Cb).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(requires c < 2, blk < 4,))]
 fn chroma_nc(ctx: &Context, total: &[u8; 24], c: usize, blk: usize) -> i32 {
 	let (x, y) = (blk % 2, blk / 2);
 	let base = 16 + 4 * c;
@@ -151,22 +169,52 @@ fn chroma_nc(ctx: &Context, total: &[u8; 24], c: usize, blk: usize) -> i32 {
 	predict(a, b)
 }
 
+/// `coded_block_pattern` of `me(v)` code `code` (Table 9-4), a table opaque to the proofs.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(requires code < 48,))]
+fn cbp(intra: bool, code: u32) -> u8 {
+	if intra {
+		CBP_INTRA[code as usize]
+	} else {
+		CBP_INTER[code as usize]
+	}
+}
+
 /// `ref_idx_l0`, `te(v)` with range `refs - 1` (9.1.2), absent with one reference.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+	requires
+		old(r).wf(),
+	ensures
+		final(r).wf(),
+))]
 fn ref_idx(r: &mut BitReader, refs: u8) -> Result<u8, Error> {
 	match refs {
 		0 | 1 => Ok(0),
-		2 => Ok(u8::from(!r.flag()?)),
-		_ => Ok(r.read_ue_max(u32::from(refs) - 1)? as u8),
+		2 => Ok(if r.flag()? { 0 } else { 1 }),
+		_ => Ok(r.read_ue_max(refs as u32 - 1)? as u8),
 	}
 }
 
 /// One `mvd_l0` pair. Each component of a motion vector lies within [-8192, 8191] quarter
 /// samples (Table A-1), so a difference of two lies within twice that.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+	requires
+		old(r).wf(),
+	ensures
+		final(r).wf(),
+))]
 fn mvd(r: &mut BitReader) -> Result<[i32; 2], Error> {
-	Ok([r.read_se_bounded(-16384, 16383)?, r.read_se_bounded(-16384, 16383)?])
+	let x = r.read_se_bounded(-16384, 16383)?;
+	let y = r.read_se_bounded(-16384, 16383)?;
+	Ok([x, y])
 }
 
-/// The partitions of an inter `mb_type`, and the sub-partitions of a `sub_mb_type`.
+/// The partitions of an inter `mb_type`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(n => ensures 1 <= n <= 4,))]
 pub fn partitions(kind: Kind) -> usize {
 	match kind {
 		Kind::P16x16 => 1,
@@ -176,6 +224,8 @@ pub fn partitions(kind: Kind) -> usize {
 }
 
 /// The sub-partitions of a `sub_mb_type`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(n => ensures 1 <= n <= 4,))]
 pub fn sub_partitions(sub: u8) -> usize {
 	match sub {
 		0 => 1,
@@ -185,6 +235,13 @@ pub fn sub_partitions(sub: u8) -> usize {
 }
 
 /// Parses `macroblock_layer()` into `mb`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+	requires
+		old(r).wf(),
+	ensures
+		final(r).wf(),
+))]
 pub fn parse(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> {
 	*mb = Mb::new();
 	let mut mb_type = r.read_ue_max(if ctx.p { 30 } else { 25 })?;
@@ -201,71 +258,113 @@ pub fn parse(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error>
 		}
 		mb_type -= 5;
 	}
-	match mb_type {
-		0 => {
-			mb.kind = Kind::I4x4;
-			for blk in 0..16 {
-				mb.rem_modes[blk] = if r.flag()? { -1 } else { r.read_bits(3)? as i8 };
-			}
-			mb.chroma_mode = r.read_ue_max(3)? as u8;
-			let code = r.read_ue_max(47)?;
-			mb.cbp = CBP_INTRA[code as usize];
+	if mb_type == 0 {
+		mb.kind = Kind::I4x4;
+		let mut blk = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), blk <= 16, decreases 16 - blk,))]
+		while blk < 16 {
+			mb.rem_modes[blk] = if r.flag()? { -1 } else { r.read_bits(3)? as i8 };
+			blk += 1;
 		}
-		25 => {
-			mb.kind = Kind::Pcm;
-			while !r.byte_aligned() {
-				// pcm_alignment_zero_bit
-				if r.flag()? {
-					return Err(Error::Range);
-				}
+		mb.chroma_mode = r.read_ue_max(3)? as u8;
+		let code = r.read_ue_max(47)?;
+		mb.cbp = cbp(true, code);
+	} else if mb_type == 25 {
+		mb.kind = Kind::Pcm;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), decreases r.remaining(),))]
+		while !r.byte_aligned() {
+			// pcm_alignment_zero_bit
+			if r.read_bit()? {
+				return Err(Error::Range);
 			}
-			for sample in mb.pcm.iter_mut() {
-				*sample = r.read_bits(8)? as u8;
-			}
-			mb.total = [16; 24];
-			return Ok(());
 		}
-		_ => {
-			let t = (mb_type - 1) as u8;
-			mb.kind = Kind::I16x16(t % 4);
-			mb.cbp = ((t / 4) % 3) << 4 | if t >= 12 { 15 } else { 0 };
-			mb.chroma_mode = r.read_ue_max(3)? as u8;
+		let mut i = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= 384, decreases 384 - i,))]
+		while i < 384 {
+			mb.pcm[i] = r.read_bits(8)? as u8;
+			i += 1;
 		}
+		mb.total = [16; 24];
+		return Ok(());
+	} else {
+		let t = (mb_type - 1) as u8;
+		mb.kind = Kind::I16x16(t % 4);
+		mb.cbp = ((t / 4) % 3) * 16 + if t >= 12 { 15 } else { 0 };
+		mb.chroma_mode = r.read_ue_max(3)? as u8;
 	}
 	residual(r, ctx, mb)
 }
 
 /// The prediction syntax of an inter macroblock (7.3.5.1 and 7.3.5.2), then its residual.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+	requires
+		old(r).wf(),
+	ensures
+		final(r).wf(),
+))]
 fn inter(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> {
 	if let Kind::P8x8 { ref0 } = mb.kind {
-		for sub in mb.sub.iter_mut() {
-			*sub = r.read_ue_max(3)? as u8;
+		let mut i = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= 4, decreases 4 - i,))]
+		while i < 4 {
+			mb.sub[i] = r.read_ue_max(3)? as u8;
+			i += 1;
 		}
 		if !ref0 {
-			for i in 0..4 {
+			let mut i = 0;
+			#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= 4, decreases 4 - i,))]
+			while i < 4 {
 				mb.ref_idx[i] = ref_idx(r, ctx.refs)?;
+				i += 1;
 			}
 		}
-		for i in 0..4 {
-			for s in 0..sub_partitions(mb.sub[i]) {
+		let mut i = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= 4, decreases 4 - i,))]
+		while i < 4 {
+			let parts = sub_partitions(mb.sub[i]);
+			let mut s = 0;
+			#[cfg_attr(verus_keep_ghost, verus_spec(
+				invariant
+					r.wf(),
+					i < 4,
+					s <= parts <= 4,
+				decreases parts - s,
+			))]
+			while s < parts {
 				mb.mvd[i][s] = mvd(r)?;
+				s += 1;
 			}
+			i += 1;
 		}
 	} else {
 		let parts = partitions(mb.kind);
-		for i in 0..parts {
+		let mut i = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= parts <= 4, decreases parts - i,))]
+		while i < parts {
 			mb.ref_idx[i] = ref_idx(r, ctx.refs)?;
+			i += 1;
 		}
-		for i in 0..parts {
+		let mut i = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= parts <= 4, decreases parts - i,))]
+		while i < parts {
 			mb.mvd[i][0] = mvd(r)?;
+			i += 1;
 		}
 	}
 	let code = r.read_ue_max(47)?;
-	mb.cbp = CBP_INTER[code as usize];
+	mb.cbp = cbp(false, code);
 	residual(r, ctx, mb)
 }
 
 /// `mb_qp_delta` and `residual()` (7.3.5 and 7.3.5.3) with CAVLC and 4:2:0 chroma.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+	requires
+		old(r).wf(),
+	ensures
+		final(r).wf(),
+))]
 fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> {
 	let i16x16 = matches!(mb.kind, Kind::I16x16(_));
 	if mb.cbp == 0 && !i16x16 {
@@ -274,37 +373,55 @@ fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> 
 	// In -(26 + QpBdOffsetY / 2)..=(25 + QpBdOffsetY / 2) (7.4.5).
 	mb.qp_delta = r.read_se_bounded(-26, 25)?;
 
+	// Each block parses into `block`, as Verus takes no reference into an array.
+	let mut block = [0i32; 16];
 	if i16x16 {
 		let nc = luma_nc(ctx, &mb.total, 0);
-		residual_block(r, nc, Block::Full, &mut mb.dc)?;
+		residual_block(r, nc, Block::Full, &mut block)?;
+		mb.dc = block;
 	}
-	for blk in 0..16 {
-		if mb.cbp & (1 << (blk / 4)) == 0 {
-			continue;
+	let kind = if i16x16 { Block::Ac } else { Block::Full };
+	let mut blk = 0;
+	#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), blk <= 16, decreases 16 - blk,))]
+	while blk < 16 {
+		if mb.cbp & (1u8 << (blk / 4) as u8) != 0 {
+			let at = raster(blk);
+			let nc = luma_nc(ctx, &mb.total, at);
+			block = [0; 16];
+			mb.total[at] = residual_block(r, nc, kind, &mut block)?;
+			mb.luma[blk] = block;
 		}
-		let at = raster(blk);
-		let nc = luma_nc(ctx, &mb.total, at);
-		let kind = if i16x16 { Block::Ac } else { Block::Full };
-		mb.total[at] = residual_block(r, nc, kind, &mut mb.luma[blk])?;
+		blk += 1;
 	}
 
 	let chroma = mb.cbp >> 4;
 	if chroma == 0 {
 		return Ok(());
 	}
-	for c in 0..2 {
-		let mut dc = [0; 16];
-		residual_block(r, -1, Block::ChromaDc, &mut dc)?;
-		mb.chroma_dc[c].copy_from_slice(&dc[..4]);
+	let mut c = 0;
+	#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), c <= 2, decreases 2 - c,))]
+	while c < 2 {
+		block = [0; 16];
+		residual_block(r, -1, Block::ChromaDc, &mut block)?;
+		mb.chroma_dc[c] = [block[0], block[1], block[2], block[3]];
+		c += 1;
 	}
 	if chroma & 2 == 0 {
 		return Ok(());
 	}
-	for c in 0..2 {
-		for blk in 0..4 {
+	let mut c = 0;
+	#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), c <= 2, decreases 2 - c,))]
+	while c < 2 {
+		let mut blk = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), c < 2, blk <= 4, decreases 4 - blk,))]
+		while blk < 4 {
 			let nc = chroma_nc(ctx, &mb.total, c, blk);
-			mb.total[16 + 4 * c + blk] = residual_block(r, nc, Block::Ac, &mut mb.chroma_ac[c][blk])?;
+			block = [0; 16];
+			mb.total[16 + 4 * c + blk] = residual_block(r, nc, Block::Ac, &mut block)?;
+			mb.chroma_ac[c][blk] = block;
+			blk += 1;
 		}
+		c += 1;
 	}
 	Ok(())
 }
