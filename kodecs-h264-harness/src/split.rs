@@ -48,7 +48,8 @@ pub(crate) fn nal_units(stream: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
 
 /// Splits `stream` into access units.
 ///
-/// A NAL unit that fails to parse is an error when `strict`; otherwise it joins the access unit
+/// A NAL unit that fails to parse, but for the SVC, MVC, and 3D-AVC extension slices kodecs-h264's
+/// decoder skips, is an error when `strict`; otherwise it joins the access unit
 /// before it, as a decoder fed a corrupt stream would see it, and a stream in which no slice
 /// parses is one access unit, so a decoder is still fed every byte.
 pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
@@ -60,43 +61,63 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 	let mut picture: Option<First> = None;
 	// The output size of that picture.
 	let mut size = None;
+	// The first unit since that picture's last slice that opens the next access unit if the next
+	// primary slice starts another picture (7.4.1.2.3).
+	let mut next = None;
+	let close = |units: &mut Vec<AccessUnit>, start: &mut usize, at: usize, size: Option<_>| {
+		units.push(AccessUnit {
+			range: *start..at,
+			size,
+		});
+		*start = at;
+	};
 
 	for (begin, nal) in nal_units(stream) {
 		let kind = NaluType::new(nal[0] & 0x1f);
-		// Parameter sets, delimiters, SEI, and types 14..=18 come before a picture's slices, so
-		// after one they open the next access unit (7.4.1.2.3).
-		let opens = matches!(
-			kind,
-			NaluType::Sps | NaluType::Pps | NaluType::AuDelimiter | NaluType::Sei
-		) || (14..=18).contains(&kind.value());
-		if opens && picture.take().is_some() {
-			units.push(AccessUnit {
-				range: start..begin,
-				size: size.take(),
-			});
-			start = begin;
+		if picture.is_some() {
+			match kind {
+				// Only the first units of an access unit, so after a picture's slices they open
+				// the next.
+				NaluType::AuDelimiter | NaluType::Sei => {
+					picture = None;
+					let at = next.take().unwrap_or(begin);
+					close(&mut units, &mut start, at, size.take());
+				}
+				// Parameter sets and types 14..=18 may also come between one picture's slices,
+				// as an SVC prefix unit comes before each.
+				_ if matches!(kind, NaluType::Sps | NaluType::Pps) || (14..=18).contains(&kind.value()) => {
+					next.get_or_insert(begin);
+				}
+				_ => {}
+			}
 		}
 
 		let (nal, header, sps) = match parser.parse(nal) {
 			Ok(Unit::Slice { nal, header, sps, .. }) => (nal, header, sps),
 			Ok(_) => continue,
+			// The SVC, MVC, and 3D-AVC extension slices, which kodecs-h264's decoder skips to
+			// decode the base layer.
+			Err(kodecs_h264::Error::Unsupported) if matches!(kind, NaluType::SliceExt | NaluType::SliceDepth) => {
+				continue;
+			}
 			Err(err) if strict => return Err(err.into()),
 			Err(_) => continue,
 		};
 		// A redundant picture's slices belong to the primary one's access unit.
 		if header.redundant_pic_cnt != 0 {
+			next = None;
 			continue;
 		}
 		let this = First::new(nal, &header, &sps);
 		match &picture {
 			Some(first) if first.differs(&this) => {
-				units.push(AccessUnit {
-					range: start..begin,
-					size: size.take(),
-				});
-				start = begin;
+				let at = next.take().unwrap_or(begin);
+				close(&mut units, &mut start, at, size.take());
 			}
-			Some(_) => continue,
+			Some(_) => {
+				next = None;
+				continue;
+			}
 			None => {}
 		}
 		picture = Some(this);
@@ -225,6 +246,55 @@ mod tests {
 		// kodecs-h264's own tests count 174 slices: 96 fields and 78 frames.
 		assert_eq!(units.0.len(), 174);
 		assert!(units.0.iter().all(|unit| unit.size == Some((1920, 1080))));
+	}
+
+	/// The base layer of an SVC stream splits as the AVC stream alone, in strict mode too: a
+	/// prefix unit before each of a picture's slices keeps the picture whole, and its extension
+	/// slices stay in its access unit.
+	#[test]
+	fn layered() {
+		let stream = fixture("seq_64x64_pattern_5f.h264");
+		let plain = access_units(&stream, true).unwrap();
+		// Each unit's offset in the layered stream, by its offset in this one.
+		let mut moved = std::collections::HashMap::new();
+		let mut layered = Vec::new();
+		for (begin, nal) in nal_units(&stream) {
+			moved.insert(begin, layered.len());
+			let kind = NaluType::new(nal[0] & 0x1f);
+			// A slice twice, the copy standing in for a second slice of its picture.
+			let copies = if matches!(kind, NaluType::Slice | NaluType::SliceIdr) {
+				2
+			} else {
+				1
+			};
+			for _ in 0..copies {
+				if copies == 2 {
+					// A prefix unit: its header, the SVC extension, and a stop bit.
+					layered.extend_from_slice(&[0, 0, 0, 1, 0x6e, 0xc0, 0x80, 0x07, 0x80]);
+				}
+				layered.extend_from_slice(&[0, 0, 0, 1]);
+				layered.extend_from_slice(nal);
+			}
+			match kind {
+				// A subset SPS's header and a byte.
+				NaluType::Sps => layered.extend_from_slice(&[0, 0, 0, 1, 0x6f, 0x80]),
+				// An SVC extension slice's header, its extension, and a byte.
+				_ if copies == 2 => layered.extend_from_slice(&[0, 0, 0, 1, 0x74, 0xc0, 0x80, 0x07, 0x80]),
+				_ => {}
+			}
+		}
+		let units = access_units(&layered, true).unwrap();
+		let starts: Vec<_> = units.0.iter().map(|unit| unit.range.start).collect();
+		let want: Vec<_> = plain.0.iter().map(|unit| moved[&unit.range.start]).collect();
+		assert_eq!(starts, want);
+		assert_eq!(units.0.last().unwrap().range.end, layered.len());
+		assert!(
+			units
+				.0
+				.iter()
+				.zip(&plain.0)
+				.all(|(unit, plain)| unit.size == plain.size)
+		);
 	}
 
 	/// A stream whose slices never parse is still one access unit when lenient, so a decoder fed

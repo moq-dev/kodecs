@@ -127,6 +127,57 @@ fn kodecs() {
 	});
 }
 
+/// BA1_FT_C, whose pictures hold several slices each, decodes the same as the base layer of an
+/// SVC stream: with a prefix unit before each slice and an extension slice after it, it splits
+/// strictly into as many access units, and kodecs-h264 outputs the same pictures.
+#[test]
+fn layered() {
+	let stream = archive("BA1_FT_C").bitstream().unwrap();
+	let (mut layered, mut slices) = (Vec::new(), 0);
+	let mut rest = stream.as_slice();
+	while let Some(nal) = kodecs_h264::split_annex_b(&mut rest, stream.len()).unwrap() {
+		let slice = matches!(nal.first().map(|first| first & 0x1f), Some(1 | 5));
+		if slice {
+			slices += 1;
+			// A prefix unit: its header, the SVC extension, and a stop bit.
+			layered.extend_from_slice(&[0, 0, 0, 1, 0x6e, 0xc0, 0x80, 0x07, 0x80]);
+		}
+		layered.extend_from_slice(&[0, 0, 0, 1]);
+		layered.extend_from_slice(nal);
+		if slice {
+			// An SVC extension slice's header, its extension, and a byte.
+			layered.extend_from_slice(&[0, 0, 0, 1, 0x74, 0xc0, 0x80, 0x07, 0x80]);
+		}
+	}
+	// Access units, and each picture's id and samples.
+	let decode = |stream: &[u8]| {
+		let units = access_units(stream, true).unwrap();
+		let mut decoder = Kodecs::new();
+		let mut pictures = Vec::new();
+		let mut drain = |decoder: &mut Kodecs| {
+			while let Some(picture) = decoder.receive().unwrap() {
+				let mut i420 = Vec::new();
+				picture.write_i420(&mut i420);
+				pictures.push((picture.id, i420));
+			}
+		};
+		for (id, au) in units.iter(stream).enumerate() {
+			decoder.send(au, id as u64).unwrap();
+			drain(&mut decoder);
+		}
+		decoder.flush().unwrap();
+		drain(&mut decoder);
+		(units.0.len(), pictures)
+	};
+	let want = decode(&stream);
+	assert!(
+		want.0 < slices,
+		"BA1_FT_C has {slices} slices in {} access units",
+		want.0
+	);
+	assert_eq!(decode(&layered), want);
+}
+
 /// Runs `check` on every stream, spread over the cores, and fails listing each it fails.
 fn each(check: impl Fn(&Archive) -> Result<()> + Sync) {
 	let streams = conformance::streams();

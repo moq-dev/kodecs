@@ -91,8 +91,7 @@ mod tests {
 			}
 			Ok(())
 		};
-		// Not strict: the parser refuses the extension slices the decoder skips.
-		let units = access_units(stream, false)?;
+		let units = access_units(stream, true)?;
 		for (id, au) in units.iter(stream).enumerate() {
 			decoder.send(au, id as u64)?;
 			drain(&mut decoder)?;
@@ -135,6 +134,39 @@ mod tests {
 			}
 		});
 		assert_eq!(decode(&layered).unwrap(), want);
+	}
+
+	/// The extension units the decoder skips still pass the checks every unit does: a set
+	/// `forbidden_zero_bit` is a range error, and a unit over the SPS level's framing budget a
+	/// budget error.
+	#[test]
+	fn checks_extension_units() {
+		let stream = fixture("seq_64x64_pattern_5f.h264");
+		let mut decoder = kodecs_h264::Decoder::new();
+		for (_, nal) in nal_units(&stream).take(2) {
+			assert!(matches!(NaluType::new(nal[0] & 0x1f), NaluType::Sps | NaluType::Pps));
+			decoder.decode(nal, 0).unwrap();
+		}
+		// Types 14, 15, 16, 20, and 21.
+		for header in [0x6e, 0x6f, 0x70, 0x74, 0x75] {
+			assert_eq!(
+				decoder.decode(&[header, 0xc0, 0x80, 0x07, 0x80], 0),
+				Ok(()),
+				"{header:#x}"
+			);
+			assert_eq!(
+				decoder.decode(&[header | 0x80, 0xc0, 0x80, 0x07, 0x80], 0),
+				Err(kodecs_h264::Error::Range),
+				"{header:#x}"
+			);
+			let mut oversized = vec![0x55; 1 << 20];
+			oversized[0] = header;
+			assert_eq!(
+				decoder.decode(&oversized, 0),
+				Err(kodecs_h264::Error::Budget),
+				"{header:#x}"
+			);
+		}
 	}
 
 	/// An Extended profile SPS whose constraint flags keep it to Constrained Baseline decodes,

@@ -107,20 +107,17 @@ impl Decoder {
 	/// Decodes one NAL unit, without its start code. The picture its slices belong to carries
 	/// the `tag` of its first slice out through [`Picture::tag`].
 	pub fn decode(&mut self, nal: &[u8], tag: u64) -> Result<(), Error> {
-		// The SVC, MVC, and 3D-AVC extensions' units, which an Annex A decoder ignores to decode
-		// the base layer (7.4.1.2.2).
-		if let Some(&first) = nal.first()
-			&& matches!(
-				NaluType::new(first & 0x1f),
-				NaluType::PrefixUnit
-					| NaluType::SubsetSps
-					| NaluType::DepthSps
-					| NaluType::SliceExt
-					| NaluType::SliceDepth
-			) {
-			return Ok(());
-		}
-		let unit = self.parser.parse(nal)?;
+		let unit = match self.parser.parse(nal) {
+			// The SVC, MVC, and 3D-AVC extension slices, which an Annex A decoder ignores to decode
+			// the base layer (7.4.1.2.2), as the parser already passes over the extensions' other
+			// units. It refuses them only once their header and size check out.
+			Err(Error::Unsupported)
+				if matches!(NaluType::new(nal[0] & 0x1f), NaluType::SliceExt | NaluType::SliceDepth) =>
+			{
+				return Ok(());
+			}
+			unit => unit?,
+		};
 		let Unit::Slice {
 			nal: header_nal,
 			header,
