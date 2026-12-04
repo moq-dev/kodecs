@@ -1,25 +1,32 @@
 //! Which streams kodecs-h264 decodes, as `conformance.txt` chose its streams.
 
-use kodecs_h264::{NaluType, Parser, Profile, Unit};
+use kodecs_h264::{NaluType, Parser, Profile, SliceType, Unit};
 
 use crate::split::nal_units;
 
-/// Whether `stream` is in kodecs-h264's scope: every SPS Baseline, Main, or High profile, 4:2:0,
-/// 8-bit, and frames only; every PPS one slice group; and no slice data partitions or SVC and
-/// MVC units, which FFmpeg skips to decode the base layer but kodecs-h264 refuses.
+/// Whether `stream` is in kodecs-h264's scope: every SPS Baseline, Main, or High profile and
+/// within `Sps::check_decoder_scope` (progressive 8-bit 4:2:0 without transform bypass, within
+/// its level); every PPS one slice group; and no slice data partitions, SP or SI slices, or SVC
+/// and MVC units, which FFmpeg skips to decode the base layer but kodecs-h264 refuses.
 ///
-/// kodecs-h264's parser refuses the other chroma formats and bit depths, field coding, and slice
-/// groups. A parameter set that fails to parse leaves the stream out, since its scope is unknown.
+/// kodecs-h264's parser refuses slice groups. A parameter set that fails to parse leaves the
+/// stream out, since its scope is unknown; a slice that fails to parse is the decoder's error to
+/// report, not a question of scope.
 pub fn in_scope(stream: &[u8]) -> bool {
 	let mut parser = Parser::new(stream.len());
 	nal_units(stream).all(|(_, nal)| match NaluType::new(nal[0] & 0x1f) {
 		NaluType::Sps => match parser.parse(nal) {
-			Ok(Unit::Sps(id)) => parser
-				.sps(id)
-				.is_some_and(|sps| matches!(sps.profile, Profile::Baseline | Profile::Main | Profile::High)),
+			Ok(Unit::Sps(sps)) => {
+				matches!(sps.profile, Profile::Baseline | Profile::Main | Profile::High)
+					&& sps.check_decoder_scope().is_ok()
+			}
 			_ => false,
 		},
 		NaluType::Pps => parser.parse(nal).is_ok(),
+		NaluType::Slice | NaluType::SliceIdr => !matches!(
+			parser.parse(nal),
+			Ok(Unit::Slice { header, .. }) if matches!(header.slice_type, SliceType::Sp | SliceType::Si)
+		),
 		NaluType::SliceDpa
 		| NaluType::SliceDpb
 		| NaluType::SliceDpc
@@ -96,6 +103,41 @@ mod tests {
 			let mut extended = stream.clone();
 			extended.extend_from_slice(&[0, 0, 1, header, 0x80]);
 			assert!(!in_scope(&extended), "{what}");
+		}
+
+		// The parser takes these, but the decoder refuses them: MBAFF, High 10, and a frame over
+		// its level's side limit.
+		for name in [
+			"mbaff_64x64_8f.h264",
+			"high10_64x64_6f.h264",
+			"overlevel_512x16_4f.h264",
+		] {
+			assert!(!in_scope(&fixture(name)), "{name}");
+		}
+	}
+
+	/// An SP or SI slice takes the stream out, though the parser takes its header.
+	#[test]
+	fn switching_slices() {
+		let stream = fixture("seq_64x64_pattern_5f.h264");
+		let mut parser = Parser::new(stream.len());
+		let (nal, mut header, sps, pps) = nal_units(&stream)
+			.find_map(|(_, nal)| match parser.parse(nal).unwrap() {
+				Unit::Slice { nal, header, sps, pps } if header.slice_type == SliceType::P => {
+					Some((nal, header, sps, pps))
+				}
+				_ => None,
+			})
+			.unwrap();
+
+		for (slice_type, raw) in [(SliceType::Sp, 3), (SliceType::Si, 4)] {
+			header.slice_type = slice_type;
+			header.slice_type_raw = raw;
+			let mut switching = stream.clone();
+			switching.extend_from_slice(&[0, 0, 1]);
+			header.write(nal, &sps, &pps, &mut switching).unwrap();
+			switching.push(0x80);
+			assert!(!in_scope(&switching), "{slice_type:?}");
 		}
 	}
 }

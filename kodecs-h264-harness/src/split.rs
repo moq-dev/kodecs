@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use kodecs_h264::{NaluType, Parser, PicOrderCnt, SliceHeader, Unit, split_annex_b};
+use kodecs_h264::{NaluHeader, NaluType, Parser, PicOrderCnt, SliceHeader, Sps, Unit, split_annex_b};
 
 use crate::Result;
 
@@ -77,8 +77,8 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 			start = begin;
 		}
 
-		let header = match parser.parse(nal) {
-			Ok(Unit::Slice(header)) => header,
+		let (nal, header, sps) = match parser.parse(nal) {
+			Ok(Unit::Slice { nal, header, sps, .. }) => (nal, header, sps),
 			Ok(_) => continue,
 			Err(err) if strict => return Err(err.into()),
 			Err(_) => continue,
@@ -87,9 +87,9 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 		if header.redundant_pic_cnt != 0 {
 			continue;
 		}
-		let this = First::new(&header, nal[0] & 0x60 != 0, kind == NaluType::SliceIdr);
+		let this = First::new(nal, &header, &sps);
 		match &picture {
-			Some(first) if first.differs(&this, &parser) => {
+			Some(first) if first.differs(&this) => {
 				units.push(AccessUnit {
 					range: start..begin,
 					size: size.take(),
@@ -100,17 +100,12 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 			None => {}
 		}
 		picture = Some(this);
-		size = parser
-			.pps(header.pps_id)
-			.and_then(|pps| parser.sps(pps.sps_id))
-			.map(|sps| {
-				let (mut width, mut height) = (16 * sps.width_mbs, 16 * sps.height_mbs);
-				if let Some(crop) = sps.crop {
-					width -= crop.left + crop.right;
-					height -= crop.top + crop.bottom;
-				}
-				(width as usize, height as usize)
-			});
+		let (mut width, mut height) = (16 * sps.width_mbs, 16 * sps.height_mbs);
+		if let Some(crop) = sps.crop {
+			width -= crop.left + crop.right;
+			height -= crop.top + crop.bottom;
+		}
+		size = Some((width as usize, height as usize));
 	}
 
 	if picture.is_some() {
@@ -130,12 +125,15 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 	Ok(AccessUnits(units))
 }
 
-/// What 7.4.1.2.4 compares between the first slice of a primary picture and a later one. The
-/// parser refuses field pictures, so the field flags never differ.
+/// What 7.4.1.2.4 compares between the first slice of a primary picture and a later one.
 struct First {
 	frame_num: u32,
 	pps_id: u8,
+	field_pic: bool,
+	bottom_field: bool,
 	reference: bool,
+	/// `pic_order_cnt_type` of the slice's SPS, which picks the POC fields compared.
+	pic_order_cnt_type: u8,
 	pic_order_cnt_lsb: u32,
 	delta_pic_order_cnt_bottom: i32,
 	delta_pic_order_cnt: [i32; 2],
@@ -144,32 +142,40 @@ struct First {
 }
 
 impl First {
-	fn new(header: &SliceHeader, reference: bool, idr: bool) -> Self {
+	fn new(nal: NaluHeader, header: &SliceHeader, sps: &Sps) -> Self {
 		Self {
 			frame_num: header.frame_num,
 			pps_id: header.pps_id,
-			reference,
+			field_pic: header.field_pic,
+			bottom_field: header.bottom_field,
+			reference: nal.ref_idc != 0,
+			pic_order_cnt_type: match sps.pic_order_cnt {
+				PicOrderCnt::Lsb { .. } => 0,
+				PicOrderCnt::Cycle { .. } => 1,
+				PicOrderCnt::Decode => 2,
+			},
 			pic_order_cnt_lsb: header.pic_order_cnt_lsb,
 			delta_pic_order_cnt_bottom: header.delta_pic_order_cnt_bottom,
 			delta_pic_order_cnt: header.delta_pic_order_cnt,
-			idr,
+			idr: nal.type_ == NaluType::SliceIdr,
 			idr_pic_id: header.idr_pic_id,
 		}
 	}
 
 	/// Whether `next` starts a new primary picture.
-	fn differs(&self, next: &Self, parser: &Parser) -> bool {
-		let poc = parser
-			.pps(next.pps_id)
-			.and_then(|pps| parser.sps(pps.sps_id))
-			.map(|sps| &sps.pic_order_cnt);
+	fn differs(&self, next: &Self) -> bool {
 		self.frame_num != next.frame_num
 			|| self.pps_id != next.pps_id
+			|| self.field_pic != next.field_pic
+			|| (self.field_pic && next.field_pic && self.bottom_field != next.bottom_field)
 			|| self.reference != next.reference
-			|| (matches!(poc, Some(PicOrderCnt::Lsb { .. }))
+			|| (self.pic_order_cnt_type == 0
+				&& next.pic_order_cnt_type == 0
 				&& (self.pic_order_cnt_lsb != next.pic_order_cnt_lsb
 					|| self.delta_pic_order_cnt_bottom != next.delta_pic_order_cnt_bottom))
-			|| (matches!(poc, Some(PicOrderCnt::Cycle { .. })) && self.delta_pic_order_cnt != next.delta_pic_order_cnt)
+			|| (self.pic_order_cnt_type == 1
+				&& next.pic_order_cnt_type == 1
+				&& self.delta_pic_order_cnt != next.delta_pic_order_cnt)
 			|| self.idr != next.idr
 			|| (self.idr && next.idr && self.idr_pic_id != next.idr_pic_id)
 	}
@@ -208,6 +214,17 @@ mod tests {
 			}
 			assert!(units.0.iter().all(|unit| unit.size.is_some()), "{name}");
 		}
+	}
+
+	/// A broadcast capture's field pairs and MBAFF frames (slice headers only, one slice a
+	/// picture) split into one access unit a field or frame, each output at 1920x1080.
+	#[test]
+	fn fields() {
+		let stream = fixture("kyrion_1080i_headers.h264");
+		let units = access_units(&stream, true).unwrap();
+		// kodecs-h264's own tests count 174 slices: 96 fields and 78 frames.
+		assert_eq!(units.0.len(), 174);
+		assert!(units.0.iter().all(|unit| unit.size == Some((1920, 1080))));
 	}
 
 	/// A stream whose slices never parse is still one access unit when lenient, so a decoder fed
