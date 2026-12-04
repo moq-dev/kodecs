@@ -52,6 +52,9 @@ mod color;
 pub mod dmabuf;
 pub mod vpp;
 
+#[cfg(test)]
+mod testing;
+
 // The vendored modules name each other's items through these crate-root globs,
 // as upstream does. Only the items below are public.
 use bindings::*;

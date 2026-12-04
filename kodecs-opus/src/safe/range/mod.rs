@@ -12,7 +12,7 @@ mod encoder;
 mod tests;
 
 pub(crate) use decoder::Decoder;
-pub(crate) use encoder::Encoder;
+pub(crate) use encoder::{Checkpoint, Encoder};
 
 const SYMBOL_BITS: u32 = u8::BITS;
 const CODE_TOP: u32 = 1 << (u32::BITS - 1);

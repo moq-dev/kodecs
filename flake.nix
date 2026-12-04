@@ -128,6 +128,33 @@
               '';
             };
 
+        # `just vaapi`'s libva, VA-API drivers, and FFmpeg, from nixpkgs because a
+        # distro's may leave H.264 and H.265 out (Fedora's Mesa and FFmpeg do), and
+        # the shell's loader cannot dlopen a non-NixOS host's libva anyway.
+        devShells.vaapi =
+          if pkgs.stdenv.hostPlatform.isLinux then
+            (dev-shell [ pkgs.ffmpeg-full ]).overrideAttrs (old: {
+              env = old.env // {
+                # kodecs-vaapi dlopens libva by soname, as it does on a user's machine.
+                LD_LIBRARY_PATH = "${pkgs.lib.getLib pkgs.libva}/lib";
+                LIBVA_DRIVERS_PATH = pkgs.lib.concatMapStringsSep ":" (driver: "${driver}/lib/dri") (
+                  # iHD for Broadwell and later, i965 for older Intel.
+                  [ pkgs.mesa ]
+                  ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isx86_64 [
+                    pkgs.intel-media-driver
+                    pkgs.intel-vaapi-driver
+                  ]
+                );
+              };
+            })
+          else
+            pkgs.mkShell {
+              shellHook = ''
+                echo "the .#vaapi shell needs Linux: VA-API is Linux-only" >&2
+                exit 1
+              '';
+            };
+
         devShells.default = dev-shell [ ];
         devShells.bench = dev-shell [ swole.packages.${system}.default ];
       }

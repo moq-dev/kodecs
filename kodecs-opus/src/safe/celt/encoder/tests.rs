@@ -87,7 +87,7 @@ fn round_trip(kind: Kind, channels: usize, frame: usize, bitrate: i32, vbr: bool
 		.chunks_exact(frame * channels)
 		.zip(decoded.chunks_exact_mut(frame * channels))
 	{
-		let mut packet = [0u8; 1 + MAX_FRAME_BYTES as usize];
+		let mut packet = [0u8; 1 + MAX_FRAME_BYTES];
 		packet[0] = toc;
 		let len = {
 			let enc = range::Encoder::new(&mut packet[1..]);

@@ -417,15 +417,13 @@ mod tests {
 	/// A driver-allocated NV12 surface survives a round trip through the
 	/// post-processor, and the modifier the driver picked is printed.
 	///
-	/// Skips without a VA-API device, so it is a no-op on a builder and real
-	/// coverage on a machine with a GPU. What it asserts is that the whole
-	/// sequence runs (import an exported DMA-BUF, blit, export the result); the
-	/// modifier the driver picks is hardware policy, so it is printed rather
-	/// than asserted.
+	/// What it asserts is that the whole sequence runs (import an exported
+	/// DMA-BUF, blit, export the result); the modifier the driver picks is
+	/// hardware policy, so it is printed rather than asserted.
 	#[test]
 	#[ignore = "requires a VA-API render node"]
 	fn retile_round_trip() {
-		let display = Display::open().expect("no VA-API display");
+		let display = crate::testing::display();
 		let processor = Processor::with_display(display).expect("device has no video post-processing entrypoint");
 
 		// A decode-hinted surface, which is the allocation whose tiling is the
@@ -536,7 +534,7 @@ mod tests {
 	#[test]
 	#[ignore = "requires a VA-API render node"]
 	fn a_scaled_surface_reads_back_at_its_new_size() {
-		let display = Display::open().expect("no VA-API display");
+		let display = crate::testing::display();
 		let processor = Processor::with_display(display).expect("device has no video post-processing entrypoint");
 
 		let source = split_surface(&processor, (640, 480), [40, 200]);
@@ -554,7 +552,7 @@ mod tests {
 	#[test]
 	#[ignore = "requires a VA-API render node"]
 	fn a_released_output_is_written_into_again() {
-		let display = Display::open().expect("no VA-API display");
+		let display = crate::testing::display();
 		let processor = Processor::with_display(display).expect("device has no video post-processing entrypoint");
 		let dark_left = split_surface(&processor, (640, 480), [40, 200]);
 		let dark_right = split_surface(&processor, (640, 480), [200, 40]);

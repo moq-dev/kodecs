@@ -5,7 +5,7 @@
 
 use std::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
 
-use super::coder::Coder;
+use super::coder::{Coder, Snapshot};
 use super::energy::E_MEANS;
 use super::math;
 use super::pitch::inner_prod;
@@ -1199,12 +1199,13 @@ pub(super) fn quant_all_bands(
 						let distortion =
 							|x: &[f32], y: &[f32]| w[0] * inner_prod(x_save, x) + w[1] * inner_prod(y_save, y);
 						let enc_save = ctx.coder.encoder().checkpoint();
+						let save_bytes = ctx.coder.encoder().range_bytes();
 						let ctx_save = (ctx.remaining_bits, ctx.seed);
 
 						ctx.theta_round = -1;
 						let cm_down = stereo(&mut ctx, &mut norm, x, y);
 						let dist_down = distortion(x, y);
-						let enc_down = ctx.coder.encoder().checkpoint();
+						let enc_down = Snapshot::take(ctx.coder.encoder(), save_bytes);
 						let ctx_down = (ctx.remaining_bits, ctx.seed);
 						let mut x_down = [0.0f32; MAX_BAND];
 						let mut y_down = [0.0f32; MAX_BAND];
@@ -1228,7 +1229,7 @@ pub(super) fn quant_all_bands(
 						let dist_up = distortion(x, y);
 
 						if dist_down >= dist_up {
-							ctx.coder.encoder().restore(&enc_down);
+							enc_down.restore(ctx.coder.encoder());
 							(ctx.remaining_bits, ctx.seed) = ctx_down;
 							x.copy_from_slice(&x_down[..n]);
 							y.copy_from_slice(&y_down[..n]);

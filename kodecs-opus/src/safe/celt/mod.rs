@@ -28,6 +28,7 @@ mod vq;
 
 pub(super) use decoder::{Decoder, Frame};
 pub(super) use math::exp2;
+pub(super) use pitch::pitch_xcorr;
 pub(super) use tables::WINDOW;
 
 /// Bands in the standard mode.
@@ -48,6 +49,8 @@ const DECODE_BUFFER_SIZE: usize = 2048;
 const LPC_ORDER: usize = 24;
 /// The shortest comb filter period.
 const COMBFILTER_MINPERIOD: usize = 15;
+/// The most bytes an Opus frame codes.
+const MAX_FRAME_BYTES: usize = 1275;
 
 /// Spreading strength for the folded and quantized spectrum.
 const SPREAD_NONE: usize = 0;

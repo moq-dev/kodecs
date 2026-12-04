@@ -51,7 +51,3 @@ transpiled `celt/`, `silk/`, `src/`) is deleted, `kodecs-opus` uses workspace
 Public API: none (`Encoder`, `Application`, `Signal`, `Error`, and the
 `ent-dump` feature are preserved; encoded packets advance from libopus 1.3.1
 to wire-compatible libopus 1.6.1). Wire: none.
-
-## Required
-
-- [Port the libopus 1.6.1 SILK encoder to safe Rust](/quest/m1/opus-safe/encoder-silk.md) - safe SILK 1.6.1 encode path

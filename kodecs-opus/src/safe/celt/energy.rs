@@ -2,6 +2,7 @@
 //! Copyright (c) 2007-2008 CSIRO, 2007-2009 Xiph.Org Foundation, and 2007-2009 Jean-Marc
 //! Valin.
 
+use super::coder::Snapshot;
 use super::math;
 use super::BANDS;
 use crate::safe::range;
@@ -331,6 +332,7 @@ pub(super) fn quant_coarse(
 		max_decay = math::min(max_decay, 0.125 * available_bytes as f32);
 	}
 	let start_state = enc.checkpoint();
+	let start_bytes = enc.range_bytes();
 	let mut old_intra = *old;
 	let mut error_intra = *error;
 	let mut badness1 = 0;
@@ -340,13 +342,13 @@ pub(super) fn quant_coarse(
 
 	if !intra {
 		let tell_intra = enc.tell_frac() as i32;
-		let intra_state = enc.checkpoint();
+		let intra_state = Snapshot::take(enc, start_bytes);
 		enc.restore(&start_state);
 		let badness2 = quant_coarse_pass(coarse, old, error, false, max_decay, enc);
 		if two_pass
 			&& (badness1 < badness2 || (badness1 == badness2 && enc.tell_frac() as i32 + intra_bias > tell_intra))
 		{
-			enc.restore(&intra_state);
+			intra_state.restore(enc);
 			*old = old_intra;
 			*error = error_intra;
 			intra = true;

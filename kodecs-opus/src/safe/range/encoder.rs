@@ -3,8 +3,19 @@ use std::ops::Range;
 use super::{ilog, low_mask, State, CODE_BOTTOM, CODE_SHIFT, CODE_TOP, MAX_RAW_BITS, SYMBOL_BITS, UINT_BITS};
 use crate::Error;
 
-/// The largest frame a checkpoint saves, the most an Opus frame codes.
-const MAX_CHECKPOINT_BYTES: usize = 1275;
+/// An [`Encoder`]'s state, without its buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct Checkpoint {
+	front: usize,
+	back: usize,
+	raw: u32,
+	raw_bits: u32,
+	state: State,
+	value: u32,
+	pending_byte: Option<u8>,
+	pending_ffs: usize,
+	error: Option<Error>,
+}
 
 /// Writes range-coded symbols from the front and raw bits from the back of a frame.
 pub(crate) struct Encoder<'a> {
@@ -19,21 +30,6 @@ pub(crate) struct Encoder<'a> {
 	pending_byte: Option<u8>,
 	pending_ffs: usize,
 	error: Option<Error>,
-}
-
-/// An encoder's position and the bytes it had written, to rewind to after a trial encode.
-pub(crate) struct Checkpoint {
-	front: usize,
-	back: usize,
-	raw: u32,
-	raw_bits: u32,
-	state: State,
-	value: u32,
-	pending_byte: Option<u8>,
-	pending_ffs: usize,
-	error: Option<Error>,
-	/// The frame's written bytes, at their own offsets.
-	bytes: [u8; MAX_CHECKPOINT_BYTES],
 }
 
 impl<'a> Encoder<'a> {
@@ -239,13 +235,19 @@ impl<'a> Encoder<'a> {
 		self.state.whole_bits += 8 * self.buf.len() as u32 - self.tell();
 	}
 
-	/// Save the position and written bytes, for frames up to 1275 bytes.
+	/// The frame size in bytes.
+	pub(crate) fn len(&self) -> usize {
+		self.buf.len()
+	}
+
+	/// The number of range bytes already written at the front.
+	pub(crate) fn range_bytes(&self) -> usize {
+		self.front
+	}
+
+	/// The coder's state, to [`Self::restore`] later as C copies its `ec_enc`, leaving the
+	/// bytes already written alone.
 	pub(crate) fn checkpoint(&self) -> Checkpoint {
-		let len = self.buf.len();
-		assert!(len <= MAX_CHECKPOINT_BYTES, "a {len} byte frame exceeds a checkpoint");
-		let mut bytes = [0; MAX_CHECKPOINT_BYTES];
-		bytes[..self.front].copy_from_slice(&self.buf[..self.front]);
-		bytes[self.back..len].copy_from_slice(&self.buf[self.back..]);
 		Checkpoint {
 			front: self.front,
 			back: self.back,
@@ -256,19 +258,14 @@ impl<'a> Encoder<'a> {
 			pending_byte: self.pending_byte,
 			pending_ffs: self.pending_ffs,
 			error: self.error,
-			bytes,
 		}
 	}
 
-	/// Rewind to `checkpoint`, taken from this encoder at its current length.
+	/// Rewind to a [`Self::checkpoint`] of this coder.
 	pub(crate) fn restore(&mut self, checkpoint: &Checkpoint) {
-		let len = self.buf.len();
-		let Checkpoint { front, back, .. } = *checkpoint;
-		assert!(front <= back && back <= len, "checkpoint from another frame");
-		self.buf[..front].copy_from_slice(&checkpoint.bytes[..front]);
-		self.buf[back..].copy_from_slice(&checkpoint.bytes[back..len]);
-		self.front = front;
-		self.back = back;
+		assert!(checkpoint.front <= checkpoint.back && checkpoint.back <= self.buf.len());
+		self.front = checkpoint.front;
+		self.back = checkpoint.back;
 		self.raw = checkpoint.raw;
 		self.raw_bits = checkpoint.raw_bits;
 		self.state = checkpoint.state;
@@ -278,14 +275,24 @@ impl<'a> Encoder<'a> {
 		self.error = checkpoint.error;
 	}
 
-	/// The frame size in bytes.
-	pub(crate) fn len(&self) -> usize {
-		self.buf.len()
+	/// The range bytes written at the front so far.
+	pub(crate) fn range_written(&self) -> &[u8] {
+		&self.buf[..self.front]
 	}
 
-	/// The number of range bytes already written at the front.
-	pub(crate) fn range_bytes(&self) -> usize {
-		self.front
+	/// The range bytes written at the front so far, to restore after a [`Self::restore`].
+	pub(crate) fn range_written_mut(&mut self) -> &mut [u8] {
+		&mut self.buf[..self.front]
+	}
+
+	/// The raw bytes flushed at the back so far.
+	pub(crate) fn raw_written(&self) -> &[u8] {
+		&self.buf[self.back..]
+	}
+
+	/// The raw bytes flushed at the back so far, to restore after a [`Self::restore`].
+	pub(crate) fn raw_written_mut(&mut self) -> &mut [u8] {
+		&mut self.buf[self.back..]
 	}
 
 	/// The current range width, reported as the final range after encoding.

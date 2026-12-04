@@ -13,8 +13,8 @@ use super::rate;
 use super::tables::{EBANDS, PREEMPH, SPREAD_ICDF, TAPSET_ICDF, TF_SELECT_TABLE, TRIM_ICDF, WINDOW};
 use super::vq;
 use super::{
-	BANDS, COMBFILTER_MINPERIOD, DECODE_BUFFER_SIZE, LPC_ORDER, MAX_FRAME, MAX_LM, MAX_PERIOD, OVERLAP,
-	SHORT_MDCT_SIZE, SPREAD_NORMAL,
+	BANDS, COMBFILTER_MINPERIOD, DECODE_BUFFER_SIZE, LPC_ORDER, MAX_FRAME, MAX_FRAME_BYTES, MAX_LM, MAX_PERIOD,
+	OVERLAP, SHORT_MDCT_SIZE, SPREAD_NORMAL,
 };
 use crate::safe::config::SampleRate;
 use crate::safe::math::CELT_SIG_SCALE;
@@ -26,8 +26,6 @@ const BITRES: i32 = BIT_RESOLUTION as i32;
 const PLC_PITCH_LAG_MAX: usize = 720;
 /// The shortest pitch lag concealment searches, a 480 Hz pitch.
 const PLC_PITCH_LAG_MIN: usize = 100;
-/// The largest frame a packet carries.
-const MAX_FRAME_BYTES: usize = 1275;
 /// The samples each channel's history holds.
 const BUFFER: usize = DECODE_BUFFER_SIZE + OVERLAP;
 

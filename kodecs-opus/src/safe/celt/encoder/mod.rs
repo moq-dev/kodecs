@@ -12,7 +12,8 @@ use super::mdct;
 use super::rate;
 use super::tables::{PREEMPH, SPREAD_ICDF, TAPSET_ICDF, TF_SELECT_TABLE, TRIM_ICDF};
 use super::{
-	BANDS, MAX_FRAME, MAX_LM, MAX_PERIOD, OVERLAP, SHORT_MDCT_SIZE, SPREAD_AGGRESSIVE, SPREAD_NONE, SPREAD_NORMAL,
+	BANDS, MAX_FRAME, MAX_FRAME_BYTES, MAX_LM, MAX_PERIOD, OVERLAP, SHORT_MDCT_SIZE, SPREAD_AGGRESSIVE, SPREAD_NONE,
+	SPREAD_NORMAL,
 };
 use crate::safe::config::SampleRate;
 use crate::safe::math::CELT_SIG_SCALE;
@@ -20,8 +21,6 @@ use crate::safe::range::{self, BIT_RESOLUTION};
 use crate::safe::Error;
 
 const BITRES: i32 = BIT_RESOLUTION as i32;
-/// The largest frame a packet carries.
-const MAX_FRAME_BYTES: i32 = 1275;
 /// The bands the tonality analysis reports leakage for.
 const LEAK_BANDS: usize = 19;
 
@@ -304,8 +303,8 @@ impl Encoder {
 		}
 		let m = 1 << lm;
 		let n = m * SHORT_MDCT_SIZE;
-		if enc.len() > MAX_FRAME_BYTES as usize {
-			enc.shrink(MAX_FRAME_BYTES as usize);
+		if enc.len() > MAX_FRAME_BYTES {
+			enc.shrink(MAX_FRAME_BYTES);
 		}
 
 		let tell0_frac = enc.tell_frac() as i32;
@@ -742,7 +741,7 @@ impl Encoder {
 		if vbr_rate > 0 {
 			let lm_diff = (MAX_LM - lm) as i32;
 			// Never more than 510 kb/s, even for short frames, as the allocator can't use it.
-			nb_compressed_bytes = nb_compressed_bytes.min(MAX_FRAME_BYTES >> (3 - lm));
+			nb_compressed_bytes = nb_compressed_bytes.min(MAX_FRAME_BYTES as i32 >> (3 - lm));
 			let mut base_target = if hybrid {
 				0.max(vbr_rate - ((9 * ci + 4) << BITRES))
 			} else {

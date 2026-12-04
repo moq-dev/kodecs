@@ -83,7 +83,7 @@ pub(super) fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
 }
 
 /// Correlate `x` against `y` at lags `0..xcorr.len()`.
-pub(super) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32]) {
+pub(in crate::safe) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32]) {
 	let len = x.len();
 	let max_pitch = xcorr.len();
 	let mut i = 0;
