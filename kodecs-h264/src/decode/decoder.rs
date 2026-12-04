@@ -69,7 +69,7 @@ struct Order {
 /// (8.2.1.2) or 2 (8.2.1.3), given its `FrameNumOffset`, whether it is a reference, whether it is
 /// IDR, and its `delta_pic_order_cnt`; `None` under type 0.
 fn frame_order(
-	sps: &Sps,
+	order: &PicOrderCnt,
 	offset: i64,
 	frame_num: u32,
 	reference: bool,
@@ -77,7 +77,7 @@ fn frame_order(
 	delta: [i32; 2],
 ) -> Option<(i64, i64)> {
 	let frame_num = i64::from(frame_num);
-	match &sps.pic_order_cnt {
+	match order {
 		PicOrderCnt::Lsb { .. } => None,
 		PicOrderCnt::Cycle {
 			offset_for_non_ref_pic,
@@ -117,6 +117,57 @@ fn frame_order(
 			Some((temp, temp))
 		}
 	}
+}
+
+/// `PicOrderCnt` of the frame numbered `frame_num` that a `frame_num` gap implies (8.2.5.2),
+/// after the picture `order` describes: 0 under type 0, which gives it none.
+fn inferred_order(
+	pic_order_cnt: &PicOrderCnt,
+	order: &Order,
+	max_frame_num: u32,
+	frame_num: u32,
+) -> Result<i32, Error> {
+	// FrameNumOffset, past a wrap in the gap (8-6, 8-11).
+	let offset = order.prev_offset
+		+ if frame_num < order.prev_frame_num {
+			i64::from(max_frame_num)
+		} else {
+			0
+		};
+	match frame_order(pic_order_cnt, offset, frame_num, true, false, [0, 0]) {
+		// Both fields' counts are 32-bit (8.2.1), as for a coded frame.
+		Some((top, bottom)) => match (i32::try_from(top), i32::try_from(bottom)) {
+			(Ok(top), Ok(bottom)) => Ok(top.min(bottom)),
+			_ => Err(Error::Range),
+		},
+		None => Ok(0),
+	}
+}
+
+/// Checks the field order counts of every frame the gap before `frame_num` implies, including
+/// those the sliding window evicts or [`Dpb::fill_gap`] skips, without visiting each of up to
+/// `MaxFrameNum` frames.
+///
+/// The gap's `absFrameNum`s are consecutive. Under type 2 a count grows with it; under type 1,
+/// at each place in the cycle a count is linear in the cycle number. Either way the counts'
+/// extremes lie among the gap's first and last cycle length of frames, so only those are checked.
+fn check_gap(pic_order_cnt: &PicOrderCnt, order: &Order, max_frame_num: u32, frame_num: u32) -> Result<(), Error> {
+	let period = match pic_order_cnt {
+		PicOrderCnt::Lsb { .. } => return Ok(()),
+		// One more for an absFrameNum of 0, which falls outside the cycle.
+		PicOrderCnt::Cycle {
+			offset_for_ref_frame, ..
+		} => offset_for_ref_frame.len() as u32 + 1,
+		PicOrderCnt::Decode => 1,
+	};
+	let first = (order.prev_ref_frame_num + 1) % max_frame_num;
+	let steps = (frame_num + max_frame_num - first) % max_frame_num;
+	let head = period.min(steps);
+	let tail = steps.saturating_sub(period).max(head);
+	for k in (0..head).chain(tail..steps) {
+		inferred_order(pic_order_cnt, order, max_frame_num, (first + k) % max_frame_num)?;
+	}
+	Ok(())
 }
 
 /// The picture being decoded.
@@ -419,6 +470,11 @@ impl Decoder {
 			if !sps.gaps_in_frame_num_allowed {
 				return Err(Error::Reference);
 			}
+			// Under types 1 and 2 the inferred frames take picture order counts, which order them
+			// in B slices' lists (8.2.5.2); type 0 leaves them none. Every one must be in range,
+			// checked before the buffer changes.
+			let order = self.order;
+			check_gap(&sps.pic_order_cnt, &order, max_frame_num, header.frame_num)?;
 			let since = self.id;
 			let filled = self
 				.dpb
@@ -426,25 +482,8 @@ impl Decoder {
 			// Pictures the gap bumped out are output even when a later step fails.
 			self.out.extend(out.drain(..));
 			filled?;
-			// Under types 1 and 2 the inferred frames take picture order counts, which order them
-			// in B slices' lists (8.2.5.2); type 0 leaves them none.
-			let order = self.order;
 			self.dpb.order_inferred(since, |frame_num| {
-				// FrameNumOffset, past a wrap in the gap (8-6, 8-11).
-				let offset = order.prev_offset
-					+ if frame_num < order.prev_frame_num {
-						i64::from(max_frame_num)
-					} else {
-						0
-					};
-				match frame_order(sps, offset, frame_num, true, false, [0, 0]) {
-					// Both fields' counts are 32-bit (8.2.1), as for a coded frame.
-					Some((top, bottom)) => match (i32::try_from(top), i32::try_from(bottom)) {
-						(Ok(top), Ok(bottom)) => Ok(top.min(bottom)),
-						_ => Err(Error::Range),
-					},
-					None => Ok(0),
-				}
+				inferred_order(&sps.pic_order_cnt, &order, max_frame_num, frame_num)
 			})?;
 			// The inferred frames are references, the last numbered just below this one (7.4.3).
 			self.order.prev_ref_frame_num = (header.frame_num + max_frame_num - 1) % max_frame_num;
@@ -507,7 +546,7 @@ impl Decoder {
 			}
 			_ => {
 				let (top, bottom) = frame_order(
-					sps,
+					&sps.pic_order_cnt,
 					offset,
 					header.frame_num,
 					nal.ref_idc != 0,
@@ -635,4 +674,105 @@ fn check_scope(sps: &Sps, pps: &Pps, header: &SliceHeader) -> Result<(), Error> 
 		return Err(Error::Unsupported);
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn cycle(offsets: &[i32], top_to_bottom: i32) -> PicOrderCnt {
+		PicOrderCnt::Cycle {
+			delta_always_zero: true,
+			offset_for_non_ref_pic: 0,
+			offset_for_top_to_bottom_field: top_to_bottom,
+			offset_for_ref_frame: offsets.to_vec(),
+		}
+	}
+
+	/// The picture before a gap, a reference numbered `frame_num` with `FrameNumOffset` `offset`.
+	fn after(frame_num: u32, offset: i64) -> Order {
+		Order {
+			prev_offset: offset,
+			prev_frame_num: frame_num,
+			prev_ref_frame_num: frame_num,
+			..Order::default()
+		}
+	}
+
+	/// A frame the gap implies may take any 32-bit field order count and no more, even one the
+	/// sliding window evicts before the coded picture after the gap.
+	#[test]
+	fn gap_order_edges() {
+		// From frame 0 to 3: implied frame 1 takes the cycle's first offset as its top count, and
+		// frame 2 a small one.
+		let check = |offsets: &[i32], bottom| check_gap(&cycle(offsets, bottom), &after(0, 0), 16, 3);
+		assert_eq!(check(&[i32::MAX, -2147483645, 2], 0), Ok(()));
+		assert_eq!(check(&[i32::MAX, -2147483645, 2], 1), Err(Error::Range));
+		assert_eq!(check(&[i32::MIN, 2147483645, 2], 0), Ok(()));
+		assert_eq!(check(&[i32::MIN, 2147483645, 2], -1), Err(Error::Range));
+
+		// Type 2 counts 2 * absFrameNum; the last of 59,999 implied frames sits at the edge.
+		let edge = (1i64 << 30) - 60_000;
+		assert_eq!(check_gap(&PicOrderCnt::Decode, &after(0, edge), 65536, 60_000), Ok(()));
+		assert_eq!(
+			check_gap(&PicOrderCnt::Decode, &after(0, edge + 1), 65536, 60_000),
+			Err(Error::Range)
+		);
+		// Type 0 gives implied frames no count.
+		assert_eq!(
+			check_gap(&PicOrderCnt::Lsb { log2_max_lsb: 4 }, &after(0, i64::MAX / 2), 16, 3),
+			Ok(())
+		);
+	}
+
+	/// Checking only a gap's first and last cycle of frames agrees with checking every frame.
+	#[test]
+	fn gap_order_matches_every_frame() {
+		let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+		let mut next = |n: u64| {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			seed % n
+		};
+		let (mut ok, mut err) = (0, 0);
+		for _ in 0..20_000 {
+			let max = 1u32 << (4 + next(5));
+			let len = next(5) as usize;
+			let offsets: Vec<i32> = (0..len)
+				.map(|_| (next(1 << 30) as i64 - (1 << 29)) as i32 * 2)
+				.collect();
+			let pic_order_cnt = if next(4) == 0 {
+				PicOrderCnt::Decode
+			} else {
+				cycle(&offsets, (next(1 << 30) as i64 - (1 << 29)) as i32)
+			};
+			let prev = next(u64::from(max)) as u32;
+			let mut frame_num = next(u64::from(max)) as u32;
+			if frame_num == prev || frame_num == (prev + 1) % max {
+				frame_num = (prev + 2) % max;
+			}
+			let offset = if matches!(pic_order_cnt, PicOrderCnt::Decode) {
+				next(1 << 30) as i64
+			} else {
+				i64::from(max) * next(3) as i64
+			};
+			let order = after(prev, offset);
+			let first = (prev + 1) % max;
+			let steps = (frame_num + max - first) % max;
+			let every =
+				(0..steps).try_for_each(|k| inferred_order(&pic_order_cnt, &order, max, (first + k) % max).map(drop));
+			let windowed = check_gap(&pic_order_cnt, &order, max, frame_num);
+			assert_eq!(
+				windowed, every,
+				"{pic_order_cnt:?} after {prev} up to {frame_num} of {max}, offset {offset}"
+			);
+			if every.is_ok() {
+				ok += 1;
+			} else {
+				err += 1;
+			}
+		}
+		assert!(ok > 1000 && err > 1000, "{ok} in range, {err} out");
+	}
 }

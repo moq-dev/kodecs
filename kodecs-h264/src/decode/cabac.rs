@@ -3,6 +3,7 @@
 
 use std::hint::select_unpredictable;
 
+use super::macroblock::{MVD_MAX, MVD_MIN};
 use super::tables::{CABAC_INIT, RANGE_LPS, TRANS_LPS, TRANS_MPS};
 use crate::syntax::Error;
 
@@ -371,12 +372,11 @@ impl<'a> Engine<'a> {
 		if prefix == 9 {
 			abs += self.exp_golomb(3)?;
 		}
-		// Each component of a vector lies within [-32768, 32767] at any level, so a difference
-		// within twice that.
-		if abs > 65535 {
+		let v = if self.bypass() { -(abs as i32) } else { abs as i32 };
+		if !(MVD_MIN..=MVD_MAX).contains(&v) {
 			return Err(Error::Range);
 		}
-		Ok(if self.bypass() { -(abs as i32) } else { abs as i32 })
+		Ok(v)
 	}
 
 	/// The k-th order Exp-Golomb suffix of a UEGk code, in bypass bins, refusing one past 2^16.
@@ -541,5 +541,167 @@ mod tests {
 	fn start_refuses_full_offset() {
 		assert!(Engine::new(&[0xff; 4], 0, 0, 26).is_err());
 		assert!(Engine::new(&[0x00; 4], 0, 0, 26).is_ok());
+	}
+
+	/// The arithmetic encoder of 9.3.4.2, starting from the contexts the decoder initialises.
+	struct Encoder {
+		ctx: [u8; CONTEXTS],
+		low: u32,
+		range: u32,
+		outstanding: u32,
+		first: bool,
+		bits: Vec<bool>,
+	}
+
+	impl Encoder {
+		fn new(column: usize, qp: i32) -> Self {
+			Self {
+				ctx: Engine::new(&[0; 9], 0, column, qp).unwrap().ctx,
+				low: 0,
+				range: 510,
+				outstanding: 0,
+				first: true,
+				bits: Vec::new(),
+			}
+		}
+
+		/// `PutBit`.
+		fn put(&mut self, bit: bool) {
+			if !self.first {
+				self.bits.push(bit);
+			}
+			self.first = false;
+			for _ in 0..self.outstanding {
+				self.bits.push(!bit);
+			}
+			self.outstanding = 0;
+		}
+
+		/// `RenormE`.
+		fn renorm(&mut self) {
+			while self.range < 256 {
+				if self.low < 256 {
+					self.put(false);
+				} else if self.low >= 512 {
+					self.low -= 512;
+					self.put(true);
+				} else {
+					self.low -= 256;
+					self.outstanding += 1;
+				}
+				self.range <<= 1;
+				self.low <<= 1;
+			}
+		}
+
+		/// `EncodeDecision`.
+		fn decision(&mut self, i: usize, bin: bool) {
+			let s = self.ctx[i] as usize;
+			let lps = u32::from(RANGE_LPS[s >> 1][((self.range >> 6) & 3) as usize]);
+			self.range -= lps;
+			let is_lps = bin != (s & 1 != 0);
+			if is_lps {
+				self.low += self.range;
+				self.range = lps;
+			}
+			self.ctx[i] = TRANSITIONS[s][usize::from(is_lps)];
+			self.renorm();
+		}
+
+		/// `EncodeBypass`.
+		fn bypass(&mut self, bin: bool) {
+			self.low <<= 1;
+			if bin {
+				self.low += self.range;
+			}
+			if self.low >= 1024 {
+				self.put(true);
+				self.low -= 1024;
+			} else if self.low < 512 {
+				self.put(false);
+			} else {
+				self.low -= 512;
+				self.outstanding += 1;
+			}
+		}
+
+		/// A terminating 1 and `EncodeFlush`, then the bytes, zero-padded.
+		fn finish(mut self) -> Vec<u8> {
+			self.range -= 2;
+			self.low += self.range;
+			self.range = 2;
+			self.renorm();
+			self.put((self.low >> 9) & 1 == 1);
+			self.bits.push((self.low >> 8) & 1 == 1);
+			self.bits.push(true);
+			let mut bytes = vec![0u8; self.bits.len().div_ceil(8) + 8];
+			for (n, &bit) in self.bits.iter().enumerate() {
+				bytes[n / 8] |= u8::from(bit) << (7 - n % 8);
+			}
+			bytes
+		}
+
+		/// One `mvd_lX` component as UEG3 with uCoff 9 (9.3.2.3), contexts as [`Engine::mvd`].
+		fn mvd(&mut self, offset: usize, inc: usize, v: i32) {
+			let abs = v.unsigned_abs();
+			let ctx = |n: u32| {
+				offset
+					+ if n == 0 {
+						inc
+					} else {
+						[3, 3, 4, 5, 6, 6, 6, 6, 6][n as usize]
+					}
+			};
+			let prefix = abs.min(9);
+			for n in 0..prefix {
+				self.decision(ctx(n), true);
+			}
+			if prefix < 9 {
+				self.decision(ctx(prefix), false);
+			} else {
+				let (mut suffix, mut k) = (abs - 9, 3);
+				while suffix >= 1 << k {
+					self.bypass(true);
+					suffix -= 1 << k;
+					k += 1;
+				}
+				self.bypass(false);
+				while k > 0 {
+					k -= 1;
+					self.bypass((suffix >> k) & 1 == 1);
+				}
+			}
+			if abs != 0 {
+				self.bypass(v < 0);
+			}
+		}
+	}
+
+	/// An `mvd_lX` component reads within [-8192, 8191.75] luma samples and fails just past it
+	/// (7.4.5.1), for both components and either sign.
+	#[test]
+	fn mvd_range() {
+		let cases = [
+			(MVD_MIN, true),
+			(MVD_MAX, true),
+			(MVD_MIN - 1, false),
+			(MVD_MAX + 1, false),
+			(0, true),
+			(9, true),
+			(-8, true),
+		];
+		for offset in [40, 47] {
+			for (v, ok) in cases {
+				let mut enc = Encoder::new(1, 26);
+				// A small value first, so the engine reads the edge from adapted contexts.
+				enc.mvd(offset, 1, -3);
+				enc.mvd(offset, 2, v);
+				let data = enc.finish();
+				let mut engine = Engine::new(&data, 0, 1, 26).unwrap();
+				assert_eq!(engine.mvd(offset, 1), Ok(-3));
+				let expected = if ok { Ok(v) } else { Err(Error::Range) };
+				assert_eq!(engine.mvd(offset, 2), expected, "mvd {v} at offset {offset}");
+			}
+		}
 	}
 }
