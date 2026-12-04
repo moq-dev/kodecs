@@ -555,19 +555,39 @@ impl Channel {
 				exc
 			};
 
-			// Short-term prediction.
-			for (i, (&res, out)) in res.iter().zip(&mut xq[k * subfr..(k + 1) * subfr]).enumerate() {
-				let mut pred_q10 = (order >> 1) as i32;
-				for (j, &a) in a_q12[..order].iter().enumerate() {
-					pred_q10 = smlawb(pred_q10, s_lpc_q14[MAX_LPC_ORDER + i - 1 - j], a.into());
-				}
-				let s = add_sat32(res, lshift_sat32(pred_q10, 4));
-				s_lpc_q14[MAX_LPC_ORDER + i] = s;
-				*out = sat16(rshift_round(smulww(s, gain_q10), 8));
+			let out = &mut xq[k * subfr..(k + 1) * subfr];
+			match order {
+				10 => short_term_prediction::<10>(res, &a_q12, &mut s_lpc_q14, out, gain_q10),
+				MAX_LPC_ORDER => short_term_prediction::<MAX_LPC_ORDER>(res, &a_q12, &mut s_lpc_q14, out, gain_q10),
+				order => unreachable!("LPC order {order}"),
 			}
 			s_lpc_q14.copy_within(subfr..subfr + MAX_LPC_ORDER, 0);
 		}
 		self.slpc_q14_buf.copy_from_slice(&s_lpc_q14[..MAX_LPC_ORDER]);
+	}
+}
+
+/// Short-term prediction: synthesize `out` from the residual `res` through the order `ORDER`
+/// filter `a_q12`, from the history at the end of `s_lpc_q14[..MAX_LPC_ORDER]` on.
+fn short_term_prediction<const ORDER: usize>(
+	res: &[i32],
+	a_q12: &[i16; MAX_LPC_ORDER],
+	s_lpc_q14: &mut [i32; MAX_SUB_FRAME_LENGTH + MAX_LPC_ORDER],
+	out: &mut [i16],
+	gain_q10: i32,
+) {
+	let a_q12: &[i16; ORDER] = a_q12[..ORDER].try_into().expect("ORDER coefficients");
+	for (i, (&res, out)) in res.iter().zip(out).enumerate() {
+		let history: &[i32; ORDER] = s_lpc_q14[MAX_LPC_ORDER + i - ORDER..MAX_LPC_ORDER + i]
+			.try_into()
+			.expect("ORDER samples");
+		let mut pred_q10 = (ORDER >> 1) as i32;
+		for (&s, &a) in history.iter().rev().zip(a_q12) {
+			pred_q10 = smlawb(pred_q10, s, a.into());
+		}
+		let s = add_sat32(res, lshift_sat32(pred_q10, 4));
+		s_lpc_q14[MAX_LPC_ORDER + i] = s;
+		*out = sat16(rshift_round(smulww(s, gain_q10), 8));
 	}
 }
 
