@@ -201,6 +201,25 @@
               '';
             };
 
+        # kodecs-h264-harness/clips/'s x264, FFmpeg with every hardware encoder its platform has,
+        # and on Linux the virtual display the screen capture is recorded on. Pinned, so the x264
+        # clips re-encode byte for byte.
+        devShells.clips = pkgs.mkShell {
+          packages = [
+            pkgs.ffmpeg-full
+            pkgs.x264
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.xorg-server
+            pkgs.xterm
+            pkgs.xdotool
+            pkgs.vim
+          ];
+          env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+          };
+        };
+
         devShells.default = dev-shell [ ];
         devShells.reference = reference-shell [ ];
         # The nightly benches every member, kodecs-h264-reference's OpenH264 and FFmpeg included.

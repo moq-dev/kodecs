@@ -13,6 +13,10 @@ Unpublished, and outside the workspace's default members, so `just ci` never run
   kodecs-h264 decodes, both decode it, and kodecs-h264's pictures differ; on any stream it
   still fails on a kodecs-h264 panic. Its body is `fuzz::differential`; `tests/differential.rs`
   replays its checked-in corpus.
-- `benches/decode.rs` times each decoder over the same streams with
+- `tests/clips.rs` checks that every real-world capture the benches decode is in kodecs-h264's
+  scope and decodes in FFmpeg, and checks OpenH264 against FFmpeg on each, with the exact list
+  of captures OpenH264 decodes wrong.
+- `benches/decode.rs` times each decoder over the same streams, a few conformance streams and
+  every capture, with
   [swole](https://github.com/kixel-ai/swole), recording each picture's latency from its last
   input byte: `just bench -- -p kodecs-h264-reference`.

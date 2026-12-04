@@ -17,8 +17,9 @@ encodes anything, it proves itself by running x264 and OpenH264 through it.
 
 ## Plan
 
-- Clips: the decoder [clips'](/quest/m1/kodecs-h264/clips.md) camera and screen
-  captures as raw input, plus screen content that stresses the
+- Clips: the raw camera and screen captures `just bench`'s decoder clips were encoded
+  from (inputs `source-camera` and `source-screen` in `/inputs.txt`, 60 frames each at 1080p
+  and 720p as y4m, made by `kodecs-h264-harness/clips/`) as raw input, plus screen content that stresses the
   [screen child](/quest/m2/kodecs-h264/screen.md): scrolling text, slide changes,
   an IDE, a game. Free to redistribute, fetched by URL and sha256.
 - Compare at matched settings: no B-frames, no lookahead, one-frame VBV, same
@@ -28,7 +29,3 @@ encodes anything, it proves itself by running x264 and OpenH264 through it.
 - Use executed-instruction counts (swole's Valgrind counts) as the regression
   signal for speed, and fail on regressions as the
   [nightly benches](/quest/m1/bench-nightly.md) will; BD-rate is deterministic per build.
-
-## Required
-
-- [Clips](/quest/m1/kodecs-h264/clips.md) - the raw camera and screen captures this encodes

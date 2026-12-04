@@ -4,12 +4,15 @@
 //!
 //! Every decoder sits behind [`Decoder`], kodecs-h264's own as [`kodecs::Kodecs`].
 //! [`conformance`] decodes each conformance stream and fails on the first picture that differs
-//! from the stream's reference output. The reference
+//! from the stream's reference output. [`clip`] reads the streams the benchmarks decode, real
+//! camera and screen captures among them. The reference
 //! decoders (OpenH264 and FFmpeg), the differential fuzz body, and the benchmarks live in
 //! `kodecs-h264-reference`, outside the merge queue's build.
 
+pub mod clip;
 pub mod conformance;
 mod error;
+mod inputs;
 pub mod kodecs;
 mod scope;
 mod split;
