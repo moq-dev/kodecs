@@ -77,6 +77,17 @@ fetch-decoders:
 	set -euo pipefail
 	grep -v '^source-' inputs.txt | just fetch -
 
+# Fetch what `just bench [base]` reads: the decoders' inputs, plus the baseline commit's when
+# it has an inputs.txt. Nightly runs it before benchmarking to save the inputs cache.
+[private]
+[positional-arguments]
+fetch-bench base="": fetch-decoders
+	#!/usr/bin/env bash
+	set -euo pipefail
+	if [[ -n $1 ]] && git cat-file -e "$1:inputs.txt" 2>/dev/null; then
+		git show "$1:inputs.txt" | grep -v '^source-' | just fetch -
+	fi
+
 # Lint, format-check, and compile every crate but kodecs-h264-reference (`just reference`).
 check: fetch-builds
 	#!/usr/bin/env bash
@@ -189,14 +200,16 @@ vaapi:
 # Cargo's after `--`, such as `just bench main -- -p kodecs-rtmp`, or `-- -p kodecs-h264-reference`
 # for OpenH264 and FFmpeg.
 [positional-arguments]
-bench *args: fetch-decoders
+bench *args:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	base=
 	if [[ -n ${1:-} && $1 != -* ]]; then
 		base=$(git rev-parse --verify --end-of-options "$1^{commit}")
-		if git cat-file -e "$base:inputs.txt" 2>/dev/null; then
-			git show "$base:inputs.txt" | grep -v '^source-' | just fetch -
-		elif git cat-file -e "$base:kodecs-opus-harness" 2>/dev/null; then
+	fi
+	just fetch-bench "$base"
+	if [[ -n $base ]] && ! git cat-file -e "$base:inputs.txt" 2>/dev/null; then
+		if git cat-file -e "$base:kodecs-opus-harness" 2>/dev/null; then
 			# Before inputs.txt the baseline loaded libopus from its Nix shell.
 			libraries=$(nix develop "git+file:.?rev=$base&shallow=1" --command \
 				printenv KODECS_LIBOPUS_1_3_1 KODECS_LIBOPUS_1_6_1)
