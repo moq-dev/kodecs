@@ -75,7 +75,7 @@ It lived in [moq-dev/vaapi](https://github.com/moq-dev/vaapi) through 0.2.1.
 
 ## Upstream
 
-Last checked **2026-10-31**, starting from the Discord vendor baselines:
+Last checked **2026-12-04**, starting from the Discord vendor baselines:
 
 | Source | Vendored baseline | ChromeOS default branch checked |
 | --- | --- | --- |
@@ -84,7 +84,9 @@ Last checked **2026-10-31**, starting from the Discord vendor baselines:
 
 The forks diverge, so compare commits reachable from the checked head but not
 the baseline, rather than replacing Discord's additions with the upstream tree.
-This run checked all five cros-libva commits and the one cros-codecs commit:
+The 2026-10-31 run checked all five cros-libva commits and the one cros-codecs
+commit below. On 2026-12-04 neither ChromeOS head had moved, and Discord's
+`discord-*` branches had nothing past the baselines.
 
 | Commit | Disposition |
 | --- | --- |
@@ -100,7 +102,7 @@ GitHub's published security-advisory endpoints for
 [chromeos/cros-codecs](https://github.com/chromeos/cros-codecs/security/advisories),
 [discord/cros-libva](https://github.com/discord/cros-libva/security/advisories), and
 [discord/cros-codecs](https://github.com/discord/cros-codecs/security/advisories)
-all returned empty lists on this date. GitHub's global Rust advisory queries for
+all returned empty lists on 2026-12-04. GitHub's global Rust advisory queries for
 `cros-libva` and `cros-codecs` also returned none. This records the published
 advisories checked, not a guarantee that no undisclosed vulnerabilities exist.
 

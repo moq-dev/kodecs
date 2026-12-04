@@ -14,8 +14,9 @@
 //! Modified from [`srt-protocol`](https://crates.io/crates/srt-protocol) 0.4.4
 //! ([srt-rs](https://github.com/russelltg/srt-rs) at
 //! [`d4c08ac4`](https://github.com/russelltg/srt-rs/commit/d4c08ac471), still its latest
-//! commit on 2026-12-01), Apache-2.0, by Russell Greene and the srt-rs contributors; see
-//! LICENSE. It was forked for moq-dev/moq's `moq-srt` and changed as follows:
+//! commit on 2026-12-04, with no published advisories), Apache-2.0, by Russell Greene
+//! and the srt-rs contributors; see LICENSE. It was forked for moq-dev/moq's `moq-srt`
+//! and changed as follows:
 //! - deleted rendezvous, file-mode congestion, and the URI and socket options that only
 //!   those used. A peer asking for one is refused with libsrt's reject reason before access
 //!   control.

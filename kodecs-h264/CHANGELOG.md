@@ -9,9 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `Decoder` decodes progressive 8-bit 4:2:0 Main profile streams (CAVLC and CABAC, I, P,
-  and B slices with spatial and temporal direct prediction, implicit and explicit weighted
-  prediction, deblocking, and reference picture management with the sliding window and memory
+- `Decoder` decodes progressive 8-bit 4:2:0 Main profile streams: CABAC, B slices with spatial
+  and temporal direct prediction, and implicit and explicit weighted prediction.
+
+### Changed
+
+- `Decoder` fails with `Error::Range` on a few malformed streams it used to decode: scaled
+  coefficients beyond 16 bits, explicit weight sums out of range, and `mb_qp_delta` beyond 25.
+
+## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.3.0...kodecs-h264-v0.3.1) - 2026-12-04
+
+### Other
+
+- Decode Constrained Baseline ([#130](https://github.com/moq-dev/kodecs/pull/130))
+
+### Added
+
+- `Decoder` decodes progressive 8-bit 4:2:0 Constrained Baseline streams (CAVLC, I and P
+  slices, deblocking, and reference picture management with the sliding window and memory
   management commands) into `Picture`s, whose `plane` returns each cropped `PlaneRef`. It
   decodes the base layer of SVC and MVC streams.
 - `Error::Reference` for a missing or excess reference picture, and `Error::Incomplete` for a
