@@ -8,10 +8,10 @@ Unpublished, and outside the workspace's default members, so `just ci` never run
 
 - `tests/conformance.rs` checks both against every conformance stream, each with the exact
   list of streams it fails, so one that starts passing fails the test too.
-- `fuzz/`'s `differential` target feeds the same bytes to a candidate decoder and to
-  FFmpeg failing on every error it detects, and fails where the stream is in kodecs-h264's scope,
-  FFmpeg decodes it cleanly, and the candidate's pictures differ; out of scope it still
-  fails on a candidate panic. Its body is `fuzz::differential`; `tests/differential.rs`
+- `fuzz/`'s `differential` target feeds the same bytes to kodecs-h264's decoder and to
+  FFmpeg failing on every error it detects, and fails where the stream keeps to the tools
+  kodecs-h264 decodes, both decode it, and kodecs-h264's pictures differ; on any stream it
+  still fails on a kodecs-h264 panic. Its body is `fuzz::differential`; `tests/differential.rs`
   replays its checked-in corpus.
 - `tests/clips.rs` checks that every real-world capture the benches decode is in kodecs-h264's
   scope and decodes in FFmpeg, and checks OpenH264 against FFmpeg on each, with the exact list

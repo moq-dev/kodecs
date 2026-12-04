@@ -16,7 +16,3 @@ memory contract.
 - The encoder reuses these kernels and adds forward transforms and
   quantization; [encoder speed](/quest/m2/kodecs-h264/speed.md) extends the proofs
   to them.
-
-## Required
-
-- [Baseline](/quest/m1/kodecs-h264/decoder/baseline.md) - the scalar kernels and kernel calls this proves

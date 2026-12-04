@@ -20,4 +20,3 @@ compression is reported against x264 and OpenH264 on intra-only settings.
 ## Required
 
 - [Encoder harness](/quest/m2/kodecs-h264/harness.md) - the decode check and benchmarks this must pass
-- [Baseline decoder](/quest/m1/kodecs-h264/decoder/baseline.md) - the intra prediction, transforms, and decoder the encoder's output is checked against

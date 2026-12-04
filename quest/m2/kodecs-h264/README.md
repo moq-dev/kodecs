@@ -46,7 +46,3 @@ Rejected for now: long-term references with loss feedback (OpenH264 has
 them, x264 doesn't). moq's relays fan one stream out to many subscribers, so
 there is no single receiver to take feedback from; revisit with a one-to-one
 consumer such as remote control.
-
-## Required
-
-- [Baseline decoder](/quest/m1/kodecs-h264/decoder/baseline.md) - the oracle every encoded stream is checked against, and the kernels the encoder shares

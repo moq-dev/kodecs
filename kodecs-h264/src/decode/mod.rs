@@ -1,0 +1,34 @@
+//! The decoder: Constrained Baseline (CAVLC, I and P slices) for progressive 8-bit 4:2:0.
+//!
+//! Verus proves the modules outside `verus_keep_ghost`'s gate: the residual and macroblock
+//! parsers, reference picture management, picture sizing, and motion compensation's kernel
+//! calls. The rest is safe Rust, its panic-freedom on hostile input tested by fuzzing.
+
+#[cfg(not(verus_keep_ghost))]
+macro_rules! proof {
+	($($proof:tt)*) => {};
+}
+
+mod cavlc;
+mod macroblock;
+mod mc;
+mod picture;
+mod refs;
+mod tables;
+
+#[cfg(not(verus_keep_ghost))]
+mod deblock;
+#[cfg(not(verus_keep_ghost))]
+mod decoder;
+#[cfg(not(verus_keep_ghost))]
+mod intra;
+#[cfg(not(verus_keep_ghost))]
+mod slice;
+#[cfg(not(verus_keep_ghost))]
+mod state;
+#[cfg(not(verus_keep_ghost))]
+mod transform;
+
+#[cfg(not(verus_keep_ghost))]
+pub use decoder::Decoder;
+pub use picture::{Picture, PlaneRef};

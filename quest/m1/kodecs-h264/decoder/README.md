@@ -11,9 +11,11 @@ should replace OpenH264's decoder with it, with benchmark numbers.
 
 ## Plan
 
-Spike verdict (2026-12-01): continue. The spike (`kodecs-h264-spike/`, its
-README holding the numbers) proved new SPS, PPS, and slice-header parsers and
-one motion compensation call site with Verus:
+Spike verdict (2026-12-01): continue. The spike
+([moq-dev/kodecs#17](https://github.com/moq-dev/kodecs/pull/17), whose
+`kodecs-h264-spike/README.md` holds the numbers; the decoder took its `mc`
+module and deleted it) proved new SPS, PPS, and slice-header parsers and one
+motion compensation call site with Verus:
 
 - Verification takes about 3 seconds, so `just verify` runs in `just ci` and
   the merge queue's gate.

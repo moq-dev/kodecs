@@ -31,12 +31,21 @@ pub enum Error {
 	#[cfg_attr(not(verus_keep_ghost), error("the stream exceeds its level's limits"))]
 	Level,
 	/// The stream uses a feature the parser leaves out (slice groups, data partitions B and C, or
-	/// the SVC and MVC extensions), or that `Sps::check_decoder_scope` finds outside the decoder's.
+	/// the SVC and MVC extensions), that `Sps::check_decoder_scope` finds outside the decoder's,
+	/// or that `Decoder` doesn't decode yet: CABAC, B, SP, and SI slices, data partition A,
+	/// weighted prediction, scaling matrices, and the 8x8 transform.
 	#[cfg_attr(not(verus_keep_ghost), error("unsupported H.264 feature"))]
 	Unsupported,
 	/// A parameter set refers to one the parser has not seen.
 	#[cfg_attr(not(verus_keep_ghost), error("missing parameter set"))]
 	Missing,
+	/// A slice or reference marking command names a reference picture the decoder doesn't hold,
+	/// or the stream holds more reference pictures than it declares.
+	#[cfg_attr(not(verus_keep_ghost), error("missing or excess reference picture"))]
+	Reference,
+	/// A picture's slices don't cover it in order: some are missing, or arrive out of order.
+	#[cfg_attr(not(verus_keep_ghost), error("a picture's slices are missing or out of order"))]
+	Incomplete,
 }
 
 /// Reads bits from a payload after emulation prevention has been removed.
@@ -96,7 +105,7 @@ impl<'a> BitReader<'a> {
 		ensures
 			r matches Ok(reader) ==> reader.wf(),
 	))]
-	pub(super) fn rbsp(rbsp: &'a [u8], slice: bool) -> Result<Self, Error> {
+	pub(crate) fn rbsp(rbsp: &'a [u8], slice: bool) -> Result<Self, Error> {
 		if rbsp.len() > usize::MAX / 8 {
 			return Err(Error::Range);
 		}
@@ -211,6 +220,37 @@ impl<'a> BitReader<'a> {
 			i += 1;
 		}
 		Ok(v as u32)
+	}
+
+	/// The next `n` bits, up to 32, as [`read_bits`](Self::read_bits) would return them, without
+	/// consuming them; bits past the stop bit read as zeros, so no code matches them.
+	#[cfg_attr(verus_keep_ghost, verus_spec(
+		requires
+			self.wf(),
+			n <= 32,
+	))]
+	pub(crate) fn peek_bits(&self, n: u32) -> u32 {
+		let left = self.end - self.pos;
+		let mut v: u32 = 0;
+		let mut i: u32 = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(
+			invariant
+				self.wf(),
+				left == self.end - self.pos,
+				i <= n <= 32,
+			decreases n - i,
+		))]
+		while i < n {
+			let bit = if (i as usize) < left {
+				let at = self.pos + i as usize;
+				(self.data[at / 8] >> (7 - at % 8) as u8) & 1
+			} else {
+				0
+			};
+			v = (v << 1) | bit as u32;
+			i += 1;
+		}
+		v
 	}
 
 	/// Reads a flag, `u(1)`.

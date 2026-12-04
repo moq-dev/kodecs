@@ -4,10 +4,11 @@ use kodecs_h264::{NaluType, Parser, Profile, SliceType, Unit};
 
 use crate::split::nal_units;
 
-/// Whether `stream` is in kodecs-h264's scope: every SPS Baseline, Main, or High profile and
-/// within `Sps::check_decoder_scope` (progressive 8-bit 4:2:0 without transform bypass, within
-/// its level); every PPS one slice group; and no slice data partitions, SP or SI slices, or SVC
-/// and MVC units, which FFmpeg skips to decode the base layer but kodecs-h264 refuses.
+/// Whether `stream` is in kodecs-h264's scope: every SPS Baseline, Main, or High profile, or
+/// Extended keeping to Constrained Baseline, and within `Sps::check_decoder_scope` (progressive
+/// 8-bit 4:2:0 without transform bypass, within its level); every PPS one slice group; and no
+/// slice data partitions or SP or SI slices. SVC and MVC units are in scope, since kodecs-h264
+/// and FFmpeg skip them to decode the base layer.
 ///
 /// kodecs-h264's parser refuses slice groups. A parameter set that fails to parse leaves the
 /// stream out, since its scope is unknown; a slice that fails to parse is the decoder's error to
@@ -17,8 +18,13 @@ pub fn in_scope(stream: &[u8]) -> bool {
 	nal_units(stream).all(|(_, nal)| match NaluType::new(nal[0] & 0x1f) {
 		NaluType::Sps => match parser.parse(nal) {
 			Ok(Unit::Sps(sps)) => {
-				matches!(sps.profile, Profile::Baseline | Profile::Main | Profile::High)
-					&& sps.check_decoder_scope().is_ok()
+				let profile = match sps.profile {
+					Profile::Baseline | Profile::Main | Profile::High => true,
+					// constraint_set0_flag and constraint_set1_flag: Constrained Baseline.
+					Profile::Extended => sps.constraint_flags & 0xc0 == 0xc0,
+					_ => false,
+				};
+				profile && sps.check_decoder_scope().is_ok()
 			}
 			_ => false,
 		},
@@ -27,14 +33,30 @@ pub fn in_scope(stream: &[u8]) -> bool {
 			parser.parse(nal),
 			Ok(Unit::Slice { header, .. }) if matches!(header.slice_type, SliceType::Sp | SliceType::Si)
 		),
-		NaluType::SliceDpa
-		| NaluType::SliceDpb
-		| NaluType::SliceDpc
-		| NaluType::PrefixUnit
-		| NaluType::SubsetSps
-		| NaluType::DepthSps
-		| NaluType::SliceExt
-		| NaluType::SliceDepth => false,
+		NaluType::SliceDpa | NaluType::SliceDpb | NaluType::SliceDpc => false,
+		_ => true,
+	})
+}
+
+/// Whether `stream` is in [`in_scope`] and uses only the tools kodecs-h264's decoder has so
+/// far, Constrained Baseline's: CAVLC, I and P slices, flat scaling, no weighted prediction,
+/// and no 8x8 transform, each judged by the parameter sets its slices use. The decoder refuses
+/// the rest of [`in_scope`] with `Unsupported`.
+pub fn in_baseline(stream: &[u8]) -> bool {
+	if !in_scope(stream) {
+		return false;
+	}
+	let mut parser = Parser::new(stream.len());
+	nal_units(stream).all(|(_, nal)| match parser.parse(nal) {
+		Ok(Unit::Slice { header, sps, pps, .. }) => {
+			let p = header.slice_type == SliceType::P;
+			sps.scaling.is_none()
+				&& !pps.entropy_coding_mode
+				&& !pps.transform_8x8_mode
+				&& pps.scaling.is_none()
+				&& (header.slice_type == SliceType::I || p)
+				&& !(p && pps.weighted_pred)
+		}
 		_ => true,
 	})
 }
@@ -67,7 +89,7 @@ mod tests {
 		}
 	}
 
-	/// One out-of-scope SPS, data partition, or SVC or MVC unit takes the whole stream out.
+	/// Which SPSes and units take the whole stream out.
 	#[test]
 	fn out_of_scope() {
 		let stream = fixture("idr_64x64_blue_2f.h264");
@@ -80,9 +102,17 @@ mod tests {
 		);
 		let profile_idc = sps.as_ptr() as usize - stream.as_ptr() as usize + 1;
 
-		// The same SPS as Extended profile, whose syntax Baseline and Main share.
+		// The same SPS as Extended profile, whose syntax Baseline and Main share, in scope only
+		// while constraint_set0_flag and constraint_set1_flag keep it to Constrained Baseline.
+		assert_eq!(
+			stream[profile_idc + 1] & 0xc0,
+			0xc0,
+			"the fixture is Constrained Baseline"
+		);
 		let mut extended = stream.clone();
 		extended[profile_idc] = 88;
+		assert!(in_scope(&extended), "Constrained Baseline as Extended");
+		extended[profile_idc + 1] &= !0x40;
 		assert!(!in_scope(&extended), "Extended profile");
 
 		// A field-coded High 4:4:4 SPS (moq-mux's 320x240 one) before the stream.
@@ -98,11 +128,11 @@ mod tests {
 		partitioned.extend_from_slice(&[0, 0, 1, 0x62, 0x80]);
 		assert!(!in_scope(&partitioned), "data partitioning");
 
-		// An MVC extension slice (type 20) and a subset SPS (type 15), each a header and a byte.
-		for (header, what) in [(0x74, "extension slice"), (0x6f, "subset SPS")] {
+		// SVC and MVC units, each a header and a byte, leave the base layer in scope.
+		for (header, what) in [(0x6e, "prefix"), (0x74, "extension slice"), (0x6f, "subset SPS")] {
 			let mut extended = stream.clone();
 			extended.extend_from_slice(&[0, 0, 1, header, 0x80]);
-			assert!(!in_scope(&extended), "{what}");
+			assert!(in_scope(&extended), "{what}");
 		}
 
 		// The parser takes these, but the decoder refuses them: MBAFF, High 10, and a frame over

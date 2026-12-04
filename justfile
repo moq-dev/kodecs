@@ -219,7 +219,7 @@ bench *args:
 	fi
 	exec nix develop .#bench --command swole bench "$@"
 
-# Prove kodecs-h264's parsers and the spike's kernel contracts with Verus, in the flake's .#verus
+# Prove kodecs-h264's parsers, reference picture management, and kernel calls with Verus, in the flake's .#verus
 # shell, whose pinned toolchain the default shell leaves out. Verus releases only for Linux,
 # so elsewhere this skips, saying so, and the merge queue proves it.
 verify:
@@ -230,8 +230,6 @@ verify:
 		exit 0
 	fi
 	nix develop .#verus --command cargo verus verify --locked --manifest-path kodecs-h264/verify/Cargo.toml \
-		--target-dir "${CARGO_TARGET_DIR:-target}/verus"
-	nix develop .#verus --command cargo verus verify --locked -p kodecs-h264-spike \
 		--target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
 # The gate the merge queue runs (queue-build.yml); run it before pushing.
