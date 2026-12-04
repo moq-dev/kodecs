@@ -28,7 +28,8 @@ case $encoder in
 vaapi-intel | vaapi-amd)
 	device=${KODECS_VAAPI_DEVICE:-/dev/dri/renderD128}
 	want=$([[ $encoder == vaapi-intel ]] && echo 0x8086 || echo 0x1002)
-	vendor=$(< "/sys/class/drm/${device##*/}/device/vendor")
+	node=$(readlink -f "$device")
+	vendor=$(< "/sys/class/drm/${node##*/}/device/vendor")
 	if [[ $vendor != "$want" ]]; then
 		echo "$device is vendor $vendor, not $encoder's $want: set KODECS_VAAPI_DEVICE" >&2
 		exit 1
@@ -54,7 +55,8 @@ nvenc)
 		host_dir=$(cd -- "$host_dir" && pwd)
 		driver_dir=$(mktemp -d)
 		trap 'rm -rf -- "$driver_dir"' EXIT
-		for library in libcuda.so.1 libnvidia-encode.so.1; do
+		# CUDA loads the PTX JIT at runtime, as `just nvidia` notes.
+		for library in libcuda.so.1 libnvidia-encode.so.1 libnvidia-ptxjitcompiler.so.1; do
 			if [[ ! -f $host_dir/$library ]]; then
 				echo "missing NVIDIA driver library $host_dir/$library: set KODECS_NVIDIA_DRIVER_DIR" >&2
 				exit 1

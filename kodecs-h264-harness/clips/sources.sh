@@ -51,12 +51,20 @@ screen)
 	# The editor shows this file, which the repository licenses as MIT OR Apache-2.0.
 	file=$(cd "$(dirname "$0")/.." && pwd)/src/conformance.rs
 	tmp=$(mktemp -d)
-	display=:$((RANDOM % 1000 + 100))
-	Xvfb "$display" -screen 0 1920x1080x24 -nolisten tcp &
+	# Xvfb picks a free display and writes its number once it serves it, so nothing here can reach
+	# another X session.
+	Xvfb -displayfd 3 -screen 0 1920x1080x24 -nolisten tcp 3> "$tmp/display" &
 	xvfb=$!
 	trap 'kill "$xvfb" 2> /dev/null; rm -rf "$tmp"' EXIT
+	until [[ -s $tmp/display ]]; do
+		if ! kill -0 "$xvfb" 2> /dev/null; then
+			echo "Xvfb exited before serving a display" >&2
+			exit 1
+		fi
+		sleep 0.1
+	done
+	display=:$(< "$tmp/display")
 	export DISPLAY=$display
-	until xdotool getdisplaygeometry > /dev/null 2>&1; do sleep 0.1; done
 	TERM=xterm-256color xterm -geometry 240x70+0+0 -fa 'DejaVu Sans Mono' -fs 13 -bg '#1c1c1c' -fg '#d0d0d0' \
 		-e vim -u NONE -N -c 'syntax on' -c 'colorscheme habamax' -c 'set number autoindent tabstop=4' -c 'normal! 100Gzt' "$file" &
 	# Without a window manager, keyboard focus follows the pointer.
