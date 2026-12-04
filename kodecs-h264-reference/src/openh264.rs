@@ -17,6 +17,7 @@ use openh264_sys2::{
 	SDecodingParam, VIDEO_BITSTREAM_DEFAULT, WELS_LOG_QUIET, libloading::APILoader,
 };
 
+use kodecs_h264::{NaluType, Sps, split_annex_b};
 use kodecs_h264_harness::{Decoder, Error, Picture, Plane, Result};
 
 /// An OpenH264 decoder on one thread, with error concealment off.
@@ -27,6 +28,8 @@ pub struct OpenH264 {
 	flushing: bool,
 	/// Whether `Initialize` succeeded, so `Drop` must `Uninitialize`.
 	initialized: bool,
+	/// The widest and tallest coded picture of any SPS sent, which bounds every output picture.
+	coded: (usize, usize),
 }
 
 impl OpenH264 {
@@ -43,6 +46,7 @@ impl OpenH264 {
 			ready: None,
 			flushing: false,
 			initialized: false,
+			coded: (0, 0),
 		};
 
 		let mut params = SDecodingParam::default();
@@ -100,6 +104,21 @@ impl Decoder for OpenH264 {
 			..Default::default()
 		};
 		self.ready = None;
+		// OpenH264 2.7.0's crop check is signed, so a crop past the picture can make it report more
+		// rows than it allocated (au_parser.cpp). kodecs-h264's parser bounds crops (7.4.2.1.1), so
+		// every SPS goes through it first, and a subset SPS, whose crop it doesn't read, is refused.
+		let mut rest = au;
+		while let Some(nal) = split_annex_b(&mut rest, au.len())? {
+			match nal.first().map(|header| NaluType::new(header & 0x1f)) {
+				Some(NaluType::Sps) => {
+					let sps = Sps::parse(nal, au.len())?;
+					self.coded.0 = self.coded.0.max(16 * sps.width_mbs as usize);
+					self.coded.1 = self.coded.1.max(16 * sps.height_mbs as usize);
+				}
+				Some(NaluType::SubsetSps) => return Err(Error::Unsupported("a subset SPS".into())),
+				_ => {}
+			}
+		}
 		// SAFETY: `au` is `len` bytes, and `dst` and `info` outlive the call.
 		let state = unsafe {
 			(self.vtable().DecodeFrameNoDelay.unwrap())(self.decoder, au.as_ptr(), len, dst.as_mut_ptr(), &mut info)
@@ -146,10 +165,17 @@ impl Decoder for OpenH264 {
 		) else {
 			return Err(Error::Unsupported("OpenH264 output an empty picture".into()));
 		};
-		// A row wider than its stride would read past the plane, whatever input caused it.
-		if dst.iter().any(|plane| plane.is_null()) || width > luma || width.div_ceil(2) > chroma {
+		// A row wider than its stride, or a picture larger than any SPS codes, would read past the
+		// planes, whatever input caused it.
+		let (coded_width, coded_height) = self.coded;
+		if dst.iter().any(|plane| plane.is_null())
+			|| width > luma
+			|| width.div_ceil(2) > chroma
+			|| width > coded_width
+			|| height > coded_height
+		{
 			return Err(Error::Unsupported(format!(
-				"OpenH264 output a {width}x{height} picture that doesn't fit its strides ({luma}, {chroma})"
+				"OpenH264 output a {width}x{height} picture that doesn't fit its strides ({luma}, {chroma}) 				 or its coded size ({coded_width}x{coded_height})"
 			)));
 		}
 		let strides = [luma, chroma, chroma];

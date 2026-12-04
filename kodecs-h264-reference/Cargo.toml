@@ -13,6 +13,7 @@ rust-version.workspace = true
 
 [dependencies]
 ffmpeg-next = { version = "9.1.0", default-features = false, features = ["format"] }
+kodecs-h264 = { path = "../kodecs-h264" }
 kodecs-h264-harness = { path = "../kodecs-h264-harness" }
 openh264-sys2 = { version = "0.9.10", default-features = false, features = ["libloading"] }
 
