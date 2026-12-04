@@ -1,6 +1,6 @@
 use kodecs_opus::packet;
 
-use super::{Library, check, symbol};
+use super::{Build, Library, check, symbol};
 use crate::Version;
 
 type PacketParse = unsafe extern "C" fn(*const u8, i32, *mut u8, *mut *const u8, *mut i16, *mut i32) -> i32;
@@ -12,7 +12,7 @@ struct PacketApi {
 
 impl PacketApi {
 	fn load() -> Self {
-		let library = &Library::load(Version::V1_6_1)._library;
+		let library = &Library::load(Version::V1_6_1, Build::Scalar)._library;
 		// SAFETY: The signatures match opus.h and Library holds the code in a static.
 		unsafe {
 			Self {

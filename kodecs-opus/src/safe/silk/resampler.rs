@@ -275,7 +275,8 @@ fn iir_fir(
 		let mut index_q16 = 0;
 		while index_q16 < max_index_q16 {
 			let phase = smulwb(index_q16 & 0xffff, 12) as usize;
-			let x = &buf[(index_q16 >> 16) as usize..];
+			let start = (index_q16 >> 16) as usize;
+			let x: &[i16; 8] = buf[start..start + 8].try_into().expect("8 samples");
 			let near = &FRAC_FIR_12[phase];
 			let far = &FRAC_FIR_12[11 - phase];
 			let mut res_q15 = smulbb(x[0].into(), near[0].into());

@@ -1,8 +1,9 @@
 //! C libopus, loaded at runtime.
 //!
 //! The build script compiles each release into a shared library without SIMD or runtime CPU
-//! detection, matching kodecs-opus's scalar port. Loading at runtime, each into its own
-//! namespace, lets releases run beside each other in one process.
+//! detection, matching kodecs-opus's scalar port, and again with them, as it ships, for the
+//! benchmarks. Loading at runtime, each into its own namespace, lets every build run beside the
+//! others in one process.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
@@ -25,7 +26,17 @@ type Ctl = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 type EncodeFloat = unsafe extern "C" fn(*mut c_void, *const f32, c_int, *mut u8, i32) -> i32;
 
-/// One C libopus release's entry points.
+/// How the build script compiled a release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Build {
+	/// Without SIMD or floating-point contraction, for bit-exact comparison.
+	Scalar,
+	/// As `./configure` builds it by default, with SIMD and runtime CPU detection.
+	#[cfg(libopus_simd)]
+	Simd,
+}
+
+/// One C libopus build's entry points.
 pub struct Library {
 	/// Kept loaded, in a static, for as long as the functions below are called.
 	_library: libloading::Library,
@@ -45,15 +56,19 @@ pub struct Library {
 }
 
 impl Library {
-	/// The `version` release, loaded on first use.
+	/// Release `version` as `build`, loaded on first use.
 	///
 	/// # Panics
 	///
 	/// When the library the build script made is gone, or reports another release.
-	pub fn load(version: Version) -> &'static Self {
+	pub fn load(version: Version, build: Build) -> &'static Self {
 		static V1_6_1: OnceLock<Library> = OnceLock::new();
-		let (cell, path) = match version {
-			Version::V1_6_1 => (&V1_6_1, env!("LIBOPUS_1_6_1")),
+		#[cfg(libopus_simd)]
+		static V1_6_1_SIMD: OnceLock<Library> = OnceLock::new();
+		let (cell, path) = match (version, build) {
+			(Version::V1_6_1, Build::Scalar) => (&V1_6_1, env!("LIBOPUS_1_6_1")),
+			#[cfg(libopus_simd)]
+			(Version::V1_6_1, Build::Simd) => (&V1_6_1_SIMD, env!("LIBOPUS_1_6_1_SIMD")),
 		};
 		cell.get_or_init(|| {
 			// SAFETY: libopus's initializers only set up its own static tables.

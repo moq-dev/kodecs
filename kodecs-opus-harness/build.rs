@@ -6,8 +6,12 @@
 //! detection, and without floating-point contraction, which Rust never does, so scalar float
 //! code in Rust can match it bit for bit. The defines are what `./configure --disable-asm
 //! --disable-rtcd --disable-intrinsics` writes to `config.h` on Linux, so every OS builds the
-//! same code. Shared libraries, loaded at runtime, let releases' identical symbols share
-//! one process.
+//! same code.
+//!
+//! 1.6.1 is also built as plain `./configure` builds it, with SIMD intrinsics, runtime CPU
+//! detection, and the compiler's own contraction, so the benchmarks time libopus as it ships.
+//!
+//! Shared libraries, loaded at runtime, let every build's identical symbols share one process.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,8 +33,16 @@ fn main() {
 		("DISABLE_DEBUG_FLOAT", "1"),
 	];
 	let src = inputs.unpacked("libopus-1.6.1");
-	let library = target.libopus(&src, &out.join("libopus-1.6.1"), "1.6.1", &extra);
-	println!("cargo:rustc-env=LIBOPUS_1_6_1={}", library.display());
+	let mut builds = vec![("opus-1.6.1", "LIBOPUS_1_6_1", false)];
+	println!("cargo::rustc-check-cfg=cfg(libopus_simd)");
+	if target.has_simd() {
+		builds.push(("opus-1.6.1-simd", "LIBOPUS_1_6_1_SIMD", true));
+		println!("cargo::rustc-cfg=libopus_simd");
+	}
+	for (name, var, simd) in builds {
+		let library = target.libopus(&src, &out.join(name), name, "1.6.1", &extra, simd);
+		println!("cargo:rustc-env={var}={}", library.display());
+	}
 
 	// opus_compare is a program of its own; configure builds it with the library's flags.
 	let manifest = manifest_dir.join("opus_compare.manifest");
@@ -116,12 +128,22 @@ fn cache_dir() -> PathBuf {
 	base.join("kodecs")
 }
 
+/// Sources compiled with flags of their own: make variables, then the flags for GCC and Clang,
+/// then those for MSVC.
+type Group = (
+	&'static [(&'static str, &'static str)],
+	&'static [&'static str],
+	&'static [&'static str],
+);
+
 /// The C toolchain for the crate's target.
 struct Target {
 	triple: String,
+	arch: String,
 	msvc: bool,
 	windows: bool,
 	apple: bool,
+	linux: bool,
 }
 
 impl Target {
@@ -131,12 +153,15 @@ impl Target {
 			msvc: env("CARGO_CFG_TARGET_ENV") == "msvc",
 			windows: env("CARGO_CFG_TARGET_OS") == "windows",
 			apple: env("CARGO_CFG_TARGET_VENDOR") == "apple",
+			linux: env("CARGO_CFG_TARGET_OS") == "linux",
+			arch: env("CARGO_CFG_TARGET_ARCH"),
 			triple,
 		}
 	}
 
-	/// A compiler with the flags every libopus object, `opus_compare`'s included, takes.
-	fn build(&self, out: &Path) -> cc::Build {
+	/// A compiler with the flags every libopus object, `opus_compare`'s included, takes, which
+	/// contracts no floating-point expression when `exact`.
+	fn build(&self, out: &Path, exact: bool) -> cc::Build {
 		let mut build = cc::Build::new();
 		build
 			.out_dir(out)
@@ -150,7 +175,10 @@ impl Target {
 			// default cannot slip in.
 			build.flag("/fp:precise");
 		} else {
-			build.flag("-ffp-contract=off").flag("-fvisibility=hidden");
+			build.flag("-fvisibility=hidden");
+			if exact {
+				build.flag("-ffp-contract=off");
+			}
 			if std::env::var("CARGO_CFG_SANITIZE").is_ok_and(|flags| flags.split(',').any(|flag| flag == "address")) {
 				// cc adds AddressSanitizer to C builds by default when Rust enables it.
 				// A shared library linked by GCC would load a second ASan runtime.
@@ -160,12 +188,24 @@ impl Target {
 		build
 	}
 
-	/// Build release `version`'s tarball, unpacked at `src`, into a shared library under `out`,
-	/// with `extra` defines on top of those every release takes.
-	fn libopus(&self, src: &Path, out: &Path, version: &str, extra: &[(&str, &str)]) -> PathBuf {
+	/// Build release `version`'s tarball, unpacked at `src`, into shared library `name` under
+	/// `out`, with `extra` defines on top of those every release takes, and with SIMD as
+	/// configure enables it by default when `simd`.
+	fn libopus(
+		&self,
+		src: &Path,
+		out: &Path,
+		name: &str,
+		version: &str,
+		extra: &[(&str, &str)],
+		simd: bool,
+	) -> PathBuf {
 		let obj = out.join("obj");
-		let mut build = self.build(&obj);
-		for dir in ["include", "celt", "silk", "silk/float"] {
+		let mut build = self.build(&obj, !simd);
+		// The SIMD sources include headers by paths relative to the top directory, and the
+		// AArch64 ones `silk/fixed`'s, as the Makefile's include path allows.
+		build.include(src);
+		for dir in ["include", "celt", "silk", "silk/float", "silk/fixed"] {
 			build.include(src.join(dir));
 		}
 		build
@@ -189,6 +229,8 @@ impl Target {
 		for (name, value) in extra {
 			build.define(name, *value);
 		}
+		let groups = if simd { self.simd(&mut build) } else { &[] };
+		let base = build.clone();
 		// The float build's sources, as the release's Makefile.am lists them without SIMD.
 		for (file, var) in [
 			("celt_sources.mk", "CELT_SOURCES"),
@@ -201,9 +243,20 @@ impl Target {
 				build.file(src.join(source));
 			}
 		}
-		let objects = build.compile_intermediates();
+		let mut objects = build.compile_intermediates();
+		for (vars, gnu, msvc) in groups {
+			let mut group = base.clone();
+			for flag in if self.msvc { *msvc } else { *gnu } {
+				group.flag(*flag);
+			}
+			for (file, var) in *vars {
+				for source in make_var(&src.join(file), var) {
+					group.file(src.join(source));
+				}
+			}
+			objects.extend(group.compile_intermediates());
+		}
 
-		let name = format!("opus-{version}");
 		let library = if self.windows {
 			out.join(format!("{name}.dll"))
 		} else if self.apple {
@@ -234,9 +287,100 @@ impl Target {
 		library
 	}
 
+	/// Whether [`Self::simd`] knows configure's SIMD defaults for this target: x86-64 detects its
+	/// CPU with `cpuid` on any OS, and AArch64 where libopus's `armcpu.c` asks the OS without a
+	/// configure probe. Elsewhere only the scalar build is made, and nothing benchmarks SIMD.
+	fn has_simd(&self) -> bool {
+		match self.arch.as_str() {
+			"x86_64" => true,
+			"aarch64" => self.linux || self.apple || self.msvc,
+			_ => false,
+		}
+	}
+
+	/// Defines what `./configure` enables by default for the target's SIMD, returning the
+	/// sources it adds. x86-64 always has SSE2 and detects SSE4.1 and AVX2 at runtime; AArch64
+	/// always has NEON, and detects DOTPROD, which only the deep-learning code uses. Detection
+	/// matters on AArch64 even so: without `OPUS_HAVE_RTCD`, SILK's headers pick NEON kernels
+	/// only for 32-bit ARM's inline assembly and call the C quantizer.
+	fn simd(&self, build: &mut cc::Build) -> &'static [Group] {
+		match self.arch.as_str() {
+			"x86_64" => {
+				for name in [
+					"OPUS_HAVE_RTCD",
+					"OPUS_X86_MAY_HAVE_SSE",
+					"OPUS_X86_PRESUME_SSE",
+					"OPUS_X86_MAY_HAVE_SSE2",
+					"OPUS_X86_PRESUME_SSE2",
+					"OPUS_X86_MAY_HAVE_SSE4_1",
+					"OPUS_X86_MAY_HAVE_AVX2",
+				] {
+					build.define(name, "1");
+				}
+				if !self.msvc {
+					// MSVC's `__cpuid` needs no method.
+					build.define("CPU_INFO_BY_ASM", "1");
+				}
+				&[
+					(
+						&[
+							("celt_sources.mk", "CELT_SOURCES_X86_RTCD"),
+							("silk_sources.mk", "SILK_SOURCES_X86_RTCD"),
+							("celt_sources.mk", "CELT_SOURCES_SSE"),
+							("celt_sources.mk", "CELT_SOURCES_SSE2"),
+						],
+						&[],
+						&[],
+					),
+					(
+						&[
+							("celt_sources.mk", "CELT_SOURCES_SSE4_1"),
+							("silk_sources.mk", "SILK_SOURCES_SSE4_1"),
+						],
+						&["-msse4.1"],
+						// MSVC compiles any intrinsic on x86-64 without a flag.
+						&[],
+					),
+					(
+						&[
+							("celt_sources.mk", "CELT_SOURCES_AVX2"),
+							("silk_sources.mk", "SILK_SOURCES_AVX2"),
+							("silk_sources.mk", "SILK_SOURCES_FLOAT_AVX2"),
+						],
+						&["-mavx", "-mfma", "-mavx2"],
+						&["/arch:AVX2"],
+					),
+				]
+			}
+			"aarch64" => {
+				for name in [
+					"OPUS_HAVE_RTCD",
+					"OPUS_ARM_MAY_HAVE_NEON_INTR",
+					"OPUS_ARM_PRESUME_NEON_INTR",
+					"OPUS_ARM_MAY_HAVE_AARCH64_NEON_INTR",
+					"OPUS_ARM_PRESUME_AARCH64_NEON_INTR",
+					"OPUS_ARM_MAY_HAVE_DOTPROD",
+				] {
+					build.define(name, "1");
+				}
+				&[(
+					&[
+						("celt_sources.mk", "CELT_SOURCES_ARM_RTCD"),
+						("silk_sources.mk", "SILK_SOURCES_ARM_RTCD"),
+						("celt_sources.mk", "CELT_SOURCES_ARM_NEON_INTR"),
+						("silk_sources.mk", "SILK_SOURCES_ARM_NEON_INTR"),
+					],
+					&[],
+					&[],
+				)]
+			}
+			arch => unreachable!("has_simd excludes {arch}"),
+		}
+	}
+
 	/// Build the single C file `source` into a program of the same name under `out`.
 	fn program(&self, source: &Path, out: &Path, manifest: &Path) -> PathBuf {
-		let mut build = self.build(&out.join("obj"));
+		let mut build = self.build(&out.join("obj"), true);
 		let objects = build.file(source).compile_intermediates();
 		let program = out
 			.join(source.file_stem().unwrap())

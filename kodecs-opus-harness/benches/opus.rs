@@ -2,7 +2,9 @@
 //!
 //! Each case is `<implementation>/<stream>`, and one call codes the whole stream, so each item
 //! is a millisecond of audio. `swole sim` counts instructions, which compare across
-//! implementations on one host; C libopus here has no SIMD, like kodecs-opus.
+//! implementations on one host. `libopus-1.6.1` is the scalar reference kodecs-opus matches bit
+//! for bit; `libopus-1.6.1-simd` is the same release with SIMD and runtime CPU detection, as it
+//! ships, the bar for kodecs-opus's speed.
 //!
 //! Run with `cargo bench -p kodecs-opus-harness --bench opus` after `just fetch`.
 
@@ -34,9 +36,9 @@ impl Case {
 fn cases(streams: &[&str], encode: bool) -> Vec<Case> {
 	let mut cases = Vec::new();
 	for spec in SPECS.iter().filter(|spec| streams.contains(&spec.name)) {
-		for implementation in Implementation::ALL {
+		for &implementation in Implementation::ALL {
 			// Only C libopus encodes surround.
-			if encode && spec.encoder.channels > 2 && !matches!(implementation, Implementation::Libopus(_)) {
+			if encode && spec.encoder.channels > 2 && implementation == Implementation::KodecsOpus {
 				continue;
 			}
 			cases.push(Case { implementation, spec });

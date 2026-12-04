@@ -11,7 +11,6 @@ use std::f32::consts::TAU;
 use std::fmt;
 use std::sync::OnceLock;
 
-use crate::libopus::Library;
 use crate::{Application, DecoderConfig, EncoderConfig, Error, Implementation, Mapping, Signal, Version};
 
 /// Which Opus mode a packet codes in, by its TOC byte (RFC 6716 §3.1).
@@ -259,14 +258,14 @@ impl Spec {
 	/// any other implementation returns [`Error::Unimplemented`] for it.
 	pub fn encode(&self, implementation: Implementation) -> Result<Stream, Error> {
 		let channels = usize::from(self.encoder.channels);
-		let (mut encoder, mapping): (Box<dyn crate::Encode>, _) = match (implementation, channels) {
-			(Implementation::Libopus(version), 3..) => {
-				let encoder = Library::load(version).encoder(&self.encoder)?;
+		let (mut encoder, mapping): (Box<dyn crate::Encode>, _) = match (implementation.libopus(), channels) {
+			(Some(library), 3..) => {
+				let encoder = library.encoder(&self.encoder)?;
 				let mapping = encoder.surround().cloned().ok_or(Error::Internal)?;
 				(Box::new(encoder), mapping)
 			}
 			(_, 3..) => return Err(Error::Unimplemented),
-			(implementation, _) => (
+			(_, _) => (
 				implementation.encoder(&self.encoder)?,
 				Mapping::family0(self.encoder.channels)?,
 			),

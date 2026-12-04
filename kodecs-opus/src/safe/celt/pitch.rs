@@ -4,6 +4,7 @@
 
 use super::lpc;
 use super::math;
+use crate::kernels::Isa;
 
 /// Accumulate four correlations of `x[..len]` against `y` at lags 0 to 3, in libopus's
 /// unrolled order.
@@ -83,20 +84,45 @@ pub(super) fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
 }
 
 /// Correlate `x` against `y` at lags `0..xcorr.len()`.
+///
+/// Each lag sums its products in order from the first, as libopus's kernel does, so computing
+/// several lags at once, as the wider build vectorizes, changes no result.
 pub(in crate::safe) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32]) {
-	let len = x.len();
-	let max_pitch = xcorr.len();
-	let mut i = 0;
-	while i + 3 < max_pitch {
-		let mut sum = [0.0; 4];
-		xcorr_kernel(x, &y[i..], &mut sum, len);
-		xcorr[i..i + 4].copy_from_slice(&sum);
-		i += 4;
+	Isa::detect().run(pitch_xcorr_lags(x, y, xcorr));
+}
+
+/// [`pitch_xcorr`]'s kernel: eight lags at a time, then four, then one.
+fn pitch_xcorr_lags<'a>(x: &'a [f32], y: &'a [f32], xcorr: &'a mut [f32]) -> impl FnOnce() + 'a {
+	#[inline(always)]
+	move || {
+		let (eights, rest) = xcorr.as_chunks_mut::<8>();
+		for (block, out) in eights.iter_mut().enumerate() {
+			*out = lags(x, &y[block * 8..]);
+		}
+		let first = eights.len() * 8;
+		let (fours, rest) = rest.as_chunks_mut::<4>();
+		for (block, out) in fours.iter_mut().enumerate() {
+			*out = lags(x, &y[first + block * 4..]);
+		}
+		let first = first + fours.len() * 4;
+		for (i, out) in rest.iter_mut().enumerate() {
+			*out = inner_prod(x, &y[first + i..first + i + x.len()]);
+		}
 	}
-	while i < max_pitch {
-		xcorr[i] = inner_prod(x, &y[i..i + len]);
-		i += 1;
+}
+
+/// The correlations of `x` with `y` at lags `0..LAGS`, each summed in order from the first.
+#[inline(always)]
+fn lags<const LAGS: usize>(x: &[f32], y: &[f32]) -> [f32; LAGS] {
+	let y = &y[..x.len() + LAGS - 1];
+	let mut sum = [0.0f32; LAGS];
+	for (j, &x) in x.iter().enumerate() {
+		let y: &[f32; LAGS] = y[j..j + LAGS].try_into().expect("LAGS samples");
+		for (sum, &y) in sum.iter_mut().zip(y) {
+			*sum += x * y;
+		}
 	}
+	sum
 }
 
 /// The two lags with the best normalized correlation, best first.
@@ -345,4 +371,27 @@ pub(super) fn remove_doubling(
 	}
 	let period = (2 * t).saturating_add_signed(offset).max(min_period0);
 	(period, pg)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::kernels::noise;
+
+	/// The pitch correlation's kernel, run with the CPU's SIMD, correlates bit for bit as its
+	/// scalar twin does, at lag counts that leave each block size a remainder. On a CPU without
+	/// SIMD that kernels use, both run the twin.
+	#[test]
+	fn xcorr_kernel_matches_scalar() {
+		for (len, lags) in [(1, 1), (7, 3), (24, 13), (240, 97), (480, 256)] {
+			let x = noise(len, len as u32);
+			let y = noise(len + lags, lags as u32);
+			let run = |isa: Isa| {
+				let mut xcorr = vec![0.0f32; lags];
+				isa.run(pitch_xcorr_lags(&x, &y, &mut xcorr));
+				xcorr.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+			};
+			assert_eq!(run(Isa::BASELINE), run(Isa::detect()), "len {len} lags {lags}");
+		}
+	}
 }
