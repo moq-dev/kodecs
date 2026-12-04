@@ -304,6 +304,7 @@ pub(super) fn renormalise(x: &mut [f32], gain: f32) {
 mod tests {
 	use super::super::{SPREAD_AGGRESSIVE, SPREAD_LIGHT, SPREAD_NORMAL};
 	use super::*;
+	use crate::kernels::noise;
 
 	/// Encoding finds a codeword of exactly `k` pulses, and decoding it reproduces the
 	/// encoder's resynthesis and collapse mask bit for bit, across spreads and block counts.
@@ -370,6 +371,24 @@ mod tests {
 			let mut iy = [0i32; MAX_N];
 			pvq_search(&mut x[..n], &mut iy[..n], pulses);
 			assert_eq!(&iy[..n], &codeword[..n], "n {n} k {pulses}");
+		}
+	}
+
+	/// The pulse search's kernel, run with the CPU's SIMD, places pulses bit for bit as its
+	/// scalar twin does, ties included. On a CPU without SIMD that kernels use, both run the twin.
+	#[test]
+	fn pulse_kernel_matches_scalar() {
+		for (n, k, seed) in [(2, 1, 1), (5, 4, 2), (8, 8, 3), (9, 20, 4), (16, 3, 5), (64, 5, 6), (176, 40, 7)] {
+			let noisy: Vec<f32> = noise(n, seed).iter().map(|x| x.abs()).collect();
+			for x in [noisy, vec![0.25; n]] {
+				let run = |isa: Isa| {
+					let mut y = vec![0.0f32; n];
+					let mut iy = vec![0i32; n];
+					let yy = isa.run(place_pulses(&x, &mut y, &mut iy, 0.0, 0.0, k));
+					(yy.to_bits(), y.iter().map(|y| y.to_bits()).collect::<Vec<_>>(), iy)
+				};
+				assert_eq!(run(Isa::BASELINE), run(Isa::detect()), "n {n} k {k}");
+			}
 		}
 	}
 }

@@ -283,7 +283,9 @@ impl Target {
 
 	/// Defines what `./configure` enables by default for the target's SIMD, returning the
 	/// sources it adds. x86-64 always has SSE2 and detects SSE4.1 and AVX2 at runtime; AArch64
-	/// always has NEON, and detects only DOTPROD, which only the deep-learning code uses.
+	/// always has NEON, and detects DOTPROD, which only the deep-learning code uses. Detection
+	/// matters on AArch64 even so: without `OPUS_HAVE_RTCD`, SILK's headers pick NEON kernels
+	/// only for 32-bit ARM's inline assembly and call the C quantizer.
 	fn simd(&self, build: &mut cc::Build) -> &'static [Group] {
 		match self.arch.as_str() {
 			"x86_64" => {
@@ -335,15 +337,19 @@ impl Target {
 			}
 			"aarch64" => {
 				for name in [
+					"OPUS_HAVE_RTCD",
 					"OPUS_ARM_MAY_HAVE_NEON_INTR",
 					"OPUS_ARM_PRESUME_NEON_INTR",
 					"OPUS_ARM_MAY_HAVE_AARCH64_NEON_INTR",
 					"OPUS_ARM_PRESUME_AARCH64_NEON_INTR",
+					"OPUS_ARM_MAY_HAVE_DOTPROD",
 				] {
 					build.define(name, "1");
 				}
 				&[(
 					&[
+						("celt_sources.mk", "CELT_SOURCES_ARM_RTCD"),
+						("silk_sources.mk", "SILK_SOURCES_ARM_RTCD"),
 						("celt_sources.mk", "CELT_SOURCES_ARM_NEON_INTR"),
 						("silk_sources.mk", "SILK_SOURCES_ARM_NEON_INTR"),
 					],
@@ -351,7 +357,12 @@ impl Target {
 					&[],
 				)]
 			}
-			arch => panic!("no SIMD libopus build for {arch}: add configure's defaults for it"),
+			// The scalar build, which every check uses, still builds; benchmarks of this one
+			// time plain C.
+			arch => {
+				println!("cargo:warning=no SIMD for {arch} in libopus-1.6.1-simd: it builds as plain C");
+				&[]
+			}
 		}
 	}
 

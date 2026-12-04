@@ -58,3 +58,15 @@ impl Isa {
 fn avx2<R>(f: impl FnOnce() -> R) -> R {
 	f()
 }
+
+/// A deterministic pseudo-random sequence in [-1, 1), for kernels' tests.
+#[cfg(test)]
+pub(crate) fn noise(len: usize, seed: u32) -> Vec<f32> {
+	let mut state = seed;
+	(0..len)
+		.map(|_| {
+			state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			(state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+		})
+		.collect()
+}

@@ -534,17 +534,7 @@ pub(super) fn residual_energy(
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	/// A deterministic pseudo-random sequence in [-1, 1).
-	fn noise(len: usize, seed: u32) -> Vec<f32> {
-		let mut state = seed;
-		(0..len)
-			.map(|_| {
-				state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-				(state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
-			})
-			.collect()
-	}
+	use crate::kernels::noise;
 
 	/// `x[n] = e[n] + sum(a[k] * x[n - k - 1])`, run long enough to settle.
 	fn ar_process(a: &[f32], len: usize, seed: u32) -> Vec<f32> {
@@ -850,5 +840,26 @@ mod tests {
 		let mut out = [0i16; 5];
 		float2short(&mut out, &[0.5, 1.5, -2.5, 40000.0, -40000.0]);
 		assert_eq!(out, [0, 2, -2, 32767, -32768]);
+	}
+
+	/// The LPC analysis filter's kernel, run with the CPU's SIMD, filters bit for bit as its
+	/// scalar twin does at every order. On a CPU without SIMD that kernels use, both run the twin.
+	#[test]
+	fn lpc_analysis_kernel_matches_scalar() {
+		fn check<const ORDER: usize>(s: &[f32], coef: &[f32]) {
+			let run = |isa: Isa| {
+				let mut r = vec![0.0f32; s.len()];
+				isa.run(lpc_analysis_filter_order::<ORDER>(&mut r, &coef[..ORDER], s));
+				r.iter().map(|r| r.to_bits()).collect::<Vec<_>>()
+			};
+			assert_eq!(run(Isa::BASELINE), run(Isa::detect()), "order {ORDER}");
+		}
+		let s: Vec<f32> = noise(333, 3).iter().map(|x| x * 30000.0).collect();
+		let coef = noise(16, 4);
+		check::<6>(&s, &coef);
+		check::<8>(&s, &coef);
+		check::<10>(&s, &coef);
+		check::<12>(&s, &coef);
+		check::<16>(&s, &coef);
 	}
 }

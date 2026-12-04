@@ -372,3 +372,26 @@ pub(super) fn remove_doubling(
 	let period = (2 * t).saturating_add_signed(offset).max(min_period0);
 	(period, pg)
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::kernels::noise;
+
+	/// The pitch correlation's kernel, run with the CPU's SIMD, correlates bit for bit as its
+	/// scalar twin does, at lag counts that leave each block size a remainder. On a CPU without
+	/// SIMD that kernels use, both run the twin.
+	#[test]
+	fn xcorr_kernel_matches_scalar() {
+		for (len, lags) in [(1, 1), (7, 3), (24, 13), (240, 97), (480, 256)] {
+			let x = noise(len, len as u32);
+			let y = noise(len + lags, lags as u32);
+			let run = |isa: Isa| {
+				let mut xcorr = vec![0.0f32; lags];
+				isa.run(pitch_xcorr_lags(&x, &y, &mut xcorr));
+				xcorr.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+			};
+			assert_eq!(run(Isa::BASELINE), run(Isa::detect()), "len {len} lags {lags}");
+		}
+	}
+}

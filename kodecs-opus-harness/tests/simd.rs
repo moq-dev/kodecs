@@ -16,7 +16,7 @@ fn decodes_match_reference() {
 		let expected = decode(reference.as_mut(), channels, &stream.packets, Pattern::Clean).unwrap();
 		let actual = decode(simd.as_mut(), channels, &stream.packets, Pattern::Clean).unwrap();
 		let diff = Diff::new(&expected, &actual);
-		if diff.snr < 60.0 {
+		if diff.snr.is_nan() || diff.snr < 60.0 {
 			failures.push(format!("{spec}: {diff}"));
 		}
 	}
