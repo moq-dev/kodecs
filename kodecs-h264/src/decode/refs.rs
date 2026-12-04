@@ -896,6 +896,10 @@ impl Dpb {
 				}
 				Mmco::ShortToLong(diff, idx) => {
 					let i = self.short_by_pic_num(cur, curr_pic_num - diff as i64 - 1)?;
+					// A frame a gap implies never becomes long-term (8.2.5.2 d).
+					if self.frames[i].pic.is_none() {
+						return Err(Error::Reference);
+					}
 					self.check_long_index(idx)?;
 					self.forget_long_index(idx);
 					self.set(i, true, Some(idx));
@@ -1331,6 +1335,23 @@ mod tests {
 		assert_eq!(held.list0(&cur, 2, Some(&long)), Err(Error::Reference));
 		let too_far = [Modification { idc: 0, value: 16 }];
 		assert_eq!(held.list0(&cur, 2, Some(&too_far)), Err(Error::Range));
+	}
+
+	/// A frame a gap implied may not become long-term (8.2.5.2 d), but a decoded one may.
+	#[test]
+	fn long_term_refuses_inferred() {
+		let cur = current(3, 16, 4);
+		// PicNum 1 is inferred, PicNum 2 decoded.
+		let held = || {
+			let mut held = dpb(&[1, 2]);
+			held.frames[0].pic = None;
+			held
+		};
+		let promote = |diff| [Mmco::MaxLong(1), Mmco::ShortToLong(diff, 0)];
+		assert_eq!(held().mark(&cur, None, Some(&promote(1))), Err(Error::Reference));
+		let mut held = held();
+		assert_eq!(held.mark(&cur, None, Some(&promote(0))), Ok(None));
+		assert_eq!(held.frames[1].long_term, Some(0));
 	}
 
 	/// A gap in `frame_num` fills with sample-less references through the sliding window,

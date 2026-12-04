@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `Decoder` fails with `Error::Range` on a few malformed streams it used to decode: scaled
-  coefficients beyond 16 bits, explicit weight sums out of range, and `mb_qp_delta` beyond 25.
+- `Decoder` fails with `Error::Range` on scaled coefficients beyond 16 bits (8.5.12.1), which
+  it used to decode.
 
 ## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.3.0...kodecs-h264-v0.3.1) - 2026-12-04
 

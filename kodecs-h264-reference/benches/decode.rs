@@ -15,7 +15,7 @@
 use std::time::Instant;
 
 use kodecs_h264_harness::kodecs::Kodecs;
-use kodecs_h264_harness::{AccessUnits, Decoder, access_units, clip};
+use kodecs_h264_harness::{AccessUnits, Decoder, access_units, clip, in_main};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, openh264::OpenH264};
 use swole::{Counter, bench};
 
@@ -35,13 +35,9 @@ fn clips() -> Vec<&'static str> {
 	CONFORMANCE.into_iter().chain(clip::captures()).collect()
 }
 
-/// The streams above that kodecs-h264 decodes: all but High profile's.
+/// The streams above that kodecs-h264 decodes.
 fn main_profile() -> Vec<&'static str> {
-	let conformance = ["BA1_FT_C", "CI1_FT_B", "CABA2_Sony_E", "CAWP1_TOSHIBA_E"];
-	clips()
-		.into_iter()
-		.filter(|name| conformance.contains(name) || name.contains("-baseline-") || name.contains("-main-"))
-		.collect()
+	clips().into_iter().filter(|name| in_main(&load(name).stream)).collect()
 }
 
 static LATENCY: Counter = Counter::new("latency_ns");

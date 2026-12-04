@@ -183,9 +183,11 @@ impl Slice<'_> {
 				}
 			};
 			if skipped {
+				e.check_eof()?;
 				self.skip(addr)?;
 			} else {
 				self.parse_cabac(&mut e, &around, &mut mb)?;
+				e.check_eof()?;
 				self.reconstruct(&around, &mb)?;
 			}
 			addr += 1;

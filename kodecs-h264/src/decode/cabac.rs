@@ -147,6 +147,15 @@ impl<'a> Engine<'a> {
 		self.pos * 8 - self.bits as usize
 	}
 
+	/// Fails once the engine has read past the slice's data, which it fills with zeros, so a
+	/// truncated slice stops at the macroblock that ran out instead of at its end.
+	pub fn check_eof(&self) -> Result<(), Error> {
+		if self.consumed() > self.data.len() * 8 {
+			return Err(Error::Eof);
+		}
+		Ok(())
+	}
+
 	/// `DecodeDecision` (9.3.3.2.1) with context `i`.
 	#[inline]
 	pub fn decision(&mut self, i: usize) -> bool {
@@ -217,8 +226,8 @@ impl<'a> Engine<'a> {
 		self.start(start + 384)
 	}
 
-	/// Checks that `end_of_slice_flag`'s terminating bin read the RBSP's stop bit, or no more
-	/// than 7 bits short of it, so the slice data is neither cut short nor followed by more.
+	/// Checks that `end_of_slice_flag`'s terminating bin read the RBSP's stop bit, or a bit
+	/// before it in the same byte, so the slice data is neither cut short nor followed by more.
 	///
 	/// 9.3.3.2.4 makes the last bit the engine reads the stop bit, but x264 flushes its
 	/// arithmetic coder to a byte boundary, ending on the stop bit up to 7 bits later, which
@@ -226,8 +235,9 @@ impl<'a> Engine<'a> {
 	pub fn finish(&self) -> Result<(), Error> {
 		let last = self.data.iter().rposition(|&b| b != 0).ok_or(Error::NoStopBit)?;
 		let stop = last * 8 + 7 - self.data[last].trailing_zeros() as usize;
+		// codIOffset alone takes 9 bits.
 		let consumed = self.consumed();
-		if consumed > stop + 1 || stop + 1 - consumed > 7 {
+		if consumed > stop + 1 || stop / 8 != (consumed - 1) / 8 {
 			return Err(Error::Range);
 		}
 		Ok(())
@@ -625,8 +635,8 @@ mod tests {
 			}
 		}
 
-		/// A terminating 1 and `EncodeFlush`, then the bytes, zero-padded.
-		fn finish(mut self) -> Vec<u8> {
+		/// A terminating 1 and `EncodeFlush`, whose last bit is the stop bit.
+		fn flush(mut self) -> Vec<bool> {
 			self.range -= 2;
 			self.low += self.range;
 			self.range = 2;
@@ -634,11 +644,12 @@ mod tests {
 			self.put((self.low >> 9) & 1 == 1);
 			self.bits.push((self.low >> 8) & 1 == 1);
 			self.bits.push(true);
-			let mut bytes = vec![0u8; self.bits.len().div_ceil(8) + 8];
-			for (n, &bit) in self.bits.iter().enumerate() {
-				bytes[n / 8] |= u8::from(bit) << (7 - n % 8);
-			}
-			bytes
+			self.bits
+		}
+
+		/// [`Self::flush`]'s bits as bytes, zero-padded.
+		fn finish(self) -> Vec<u8> {
+			pack(&self.flush())
 		}
 
 		/// One `mvd_lX` component as UEG3 with uCoff 9 (9.3.2.3), contexts as [`Engine::mvd`].
@@ -675,6 +686,62 @@ mod tests {
 				self.bypass(v < 0);
 			}
 		}
+	}
+
+	fn pack(bits: &[bool]) -> Vec<u8> {
+		let mut bytes = vec![0u8; bits.len().div_ceil(8) + 8];
+		for (n, &bit) in bits.iter().enumerate() {
+			bytes[n / 8] |= u8::from(bit) << (7 - n % 8);
+		}
+		bytes
+	}
+
+	/// The stop bit may follow the last bit the engine reads within that bit's byte, as x264's
+	/// byte-aligned flush puts it, but not in a later byte.
+	#[test]
+	fn finish_stop_bit() {
+		// Lengths across byte alignments.
+		for len in 0..12 {
+			let mut enc = Encoder::new(1, 26);
+			for n in 0..len {
+				enc.mvd(40, 0, n * 5 - 7);
+			}
+			let bits = enc.flush();
+			for pad in 0..=9 {
+				let mut padded = bits.clone();
+				if pad > 0 {
+					padded.extend((1..pad).map(|_| false));
+					padded.push(true);
+				}
+				let data = pack(&padded);
+				let mut engine = Engine::new(&data, 0, 1, 26).unwrap();
+				for n in 0..len {
+					assert_eq!(engine.mvd(40, 0), Ok(n * 5 - 7));
+				}
+				assert!(engine.terminate());
+				let last = bits.len() - 1;
+				let expected = if (last + pad) / 8 == last / 8 {
+					Ok(())
+				} else {
+					Err(Error::Range)
+				};
+				assert_eq!(engine.finish(), expected, "{len} values, stop bit {pad} late");
+			}
+		}
+	}
+
+	/// The engine fails once it has read a bit past the data, though it reads on in zeros.
+	#[test]
+	fn check_eof() {
+		// codIOffset takes 9 of the 16 bits.
+		let mut engine = Engine::new(&[0; 2], 0, 0, 26).unwrap();
+		for _ in 0..7 {
+			assert_eq!(engine.check_eof(), Ok(()));
+			engine.bypass();
+		}
+		assert_eq!(engine.check_eof(), Ok(()));
+		engine.bypass();
+		assert_eq!(engine.check_eof(), Err(Error::Eof));
 	}
 
 	/// An `mvd_lX` component reads within [-8192, 8191.75] luma samples and fails just past it
