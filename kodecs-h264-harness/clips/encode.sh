@@ -46,6 +46,12 @@ nvenc)
 	# /usr/lib64.
 	if [[ ! -e /etc/NIXOS ]]; then
 		host_dir=${KODECS_NVIDIA_DRIVER_DIR:-/usr/lib/x86_64-linux-gnu}
+		# The links live in a temporary directory, so a relative path would resolve against it.
+		if [[ ! -d $host_dir ]]; then
+			echo "missing NVIDIA driver directory $host_dir: set KODECS_NVIDIA_DRIVER_DIR" >&2
+			exit 1
+		fi
+		host_dir=$(cd -- "$host_dir" && pwd)
 		driver_dir=$(mktemp -d)
 		trap 'rm -rf -- "$driver_dir"' EXIT
 		for library in libcuda.so.1 libnvidia-encode.so.1; do
