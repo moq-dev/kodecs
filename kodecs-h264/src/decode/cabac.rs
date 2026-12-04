@@ -1,6 +1,8 @@
 //! The CABAC arithmetic decoding engine (9.3.1.2, 9.3.3.2), its context variables (9.3.1.1),
 //! and the binarizations that need no neighbouring macroblocks (9.3.2).
 
+use std::hint::select_unpredictable;
+
 use super::tables::{CABAC_INIT, RANGE_LPS, TRANS_LPS, TRANS_MPS};
 use crate::syntax::Error;
 
@@ -155,13 +157,10 @@ impl<'a> Engine<'a> {
 		let lps = u32::from(RANGE_LPS[s >> 1][((self.range >> 6) & 3) as usize]);
 		let mps = self.range - lps;
 		let scaled = u64::from(mps) << self.bits;
+		// Whether a bin is the LPS is the data itself, which a branch predictor can't learn.
 		let is_lps = self.value >= scaled;
-		let range = if is_lps {
-			self.value -= scaled;
-			lps
-		} else {
-			mps
-		};
+		self.value = select_unpredictable(is_lps, self.value.wrapping_sub(scaled), self.value);
+		let range = select_unpredictable(is_lps, lps, mps);
 		self.ctx[i] = TRANSITIONS[s][usize::from(is_lps)];
 		let shift = range.leading_zeros() - 23;
 		self.range = range << shift;
@@ -178,9 +177,7 @@ impl<'a> Engine<'a> {
 		self.bits -= 1;
 		let scaled = u64::from(self.range) << self.bits;
 		let one = self.value >= scaled;
-		if one {
-			self.value -= scaled;
-		}
+		self.value = select_unpredictable(one, self.value.wrapping_sub(scaled), self.value);
 		one
 	}
 

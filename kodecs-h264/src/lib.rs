@@ -1,8 +1,8 @@
 #![warn(missing_docs)]
 
 //! H.264 bitstream syntax: NAL units, sequence parameter sets with their VUI and HRD, picture
-//! parameter sets, and slice headers, read and written, and a [`Decoder`] for Constrained
-//! Baseline streams.
+//! parameter sets, and slice headers, read and written, and a [`Decoder`] for Main profile
+//! streams.
 //!
 //! Section numbers refer to ITU-T H.264 (08/2024). The parsers take frames and fields (PAFF and
 //! MBAFF), 4:0:0 to 4:4:4, and bit depths up to 14, as timestamp derivation and remuxing need.

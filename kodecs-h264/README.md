@@ -2,7 +2,7 @@
 
 H.264 bitstream syntax for Rust: NAL units, sequence parameter sets with their
 VUI and HRD, picture parameter sets, and slice headers, both parsed and written,
-and a decoder for Constrained Baseline streams.
+and a decoder for Main profile streams.
 The parsers take frames and fields (PAFF and MBAFF), 4:0:0 to 4:4:4, and bit
 depths up to 14. `Sps::check_decoder_scope` tells a decoder whether a sequence
 is progressive 8-bit 4:2:0 within its level.
@@ -18,13 +18,14 @@ is progressive 8-bit 4:2:0 within its level.
   next byte when the count is zero.
 - `BitReader` reads the Exp-Golomb syntax H.264 and H.265 share, and `escape`
   and `unescape` add and remove emulation prevention.
-- `Decoder` decodes progressive 8-bit 4:2:0 Constrained Baseline: CAVLC, I and P
-  slices, and slices in order. Feed it NAL units with `decode` and take each
-  `Picture` ready for output with `next_picture`; `flush` releases the rest. It
-  matches every Constrained Baseline conformance stream bit for bit, decodes the
-  base layer of an SVC or MVC stream by skipping the extensions' NAL units, and
-  returns `Error::Unsupported` for anything else, such as CABAC or B slices. A
-  damaged stream fails with another `Error`, never concealed.
+- `Decoder` decodes progressive 8-bit 4:2:0 Main profile: CAVLC and CABAC, I, P,
+  and B slices, weighted prediction, and slices in order. Feed it NAL units with
+  `decode` and take each `Picture` ready for output with `next_picture`; `flush`
+  releases the rest. It matches every progressive Main conformance stream bit for
+  bit, decodes the base layer of an SVC or MVC stream by skipping the extensions'
+  NAL units, and returns `Error::Unsupported` for anything else, such as High
+  profile's 8x8 transform. A damaged stream fails with another `Error`, never
+  concealed.
 
 The parsers refuse malformed input, frames larger than their level allows, slice
 groups, data partitions B and C, and the SVC and MVC extensions with an `Error`.

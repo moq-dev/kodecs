@@ -15,8 +15,8 @@ use crate::syntax::{
 };
 
 /// The largest NAL unit the decoder's parser takes, in bytes, before each SPS's level bounds
-/// the units after it, and the largest extension unit it skips: the most a Constrained Baseline
-/// stream can carry, level 6.2's MaxCPB of 800,000 kbit at cpbBrNalFactor 1200 (Table A-1,
+/// the units after it, and the largest extension unit it skips: the most a Main profile stream
+/// can carry, level 6.2's MaxCPB of 800,000 kbit at cpbBrNalFactor 1200 (Table A-1,
 /// A.3.1).
 const MAX_NAL_BYTES: usize = 800_000 * 1200 / 8;
 

@@ -27,7 +27,3 @@ OpenH264 and ffmpeg, on single-slice and many-slice live streams.
   this lets a frame's first rows be decoded before its last rows are
   encoded; the pipeline quest measures that end-to-end number, since it lands
   after this one.
-
-## Required
-
-- [Main](/quest/m1/kodecs-h264/decoder/main.md) - CABAC, which a resumable decode loop must handle as well as CAVLC
