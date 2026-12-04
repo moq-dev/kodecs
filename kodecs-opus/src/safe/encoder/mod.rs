@@ -65,6 +65,8 @@ const VERY_SMALL: f32 = 1e-30;
 const EPSILON: f32 = 1e-15;
 /// The CELT window's overlap at 48 kHz.
 const OVERLAP: usize = 120;
+/// The most interleaved samples of one coded frame, 60 ms at 48 kHz, after 4 ms of delay.
+const MAX_FRAME_BUF: usize = 2 * (2880 + 192);
 
 /// Bitrate thresholds between bandwidths from medium band up, each with its hysteresis.
 type BandwidthThresholds = [i32; 8];
@@ -657,7 +659,8 @@ impl Encoder {
 			let max_header_bytes = if nb_frames == 2 { 3 } else { 2 + (nb_frames - 1) * 2 };
 			let repacketize_len = out_data_bytes;
 			let max_len_sum = (nb_frames + repacketize_len).saturating_sub(max_header_bytes);
-			let mut tmp_data = vec![0u8; max_len_sum];
+			// One frame at a time: the repacketizer copies each out.
+			let mut tmp_data = [0u8; MAX_PACKET];
 			let mut rp = Repacketizer::new();
 
 			let bak_to_mono = self.silk_mode.to_mono;
@@ -684,7 +687,10 @@ impl Encoder {
 				let frame_pcm = &pcm[i * channels * enc_frame_size..(i + 1) * channels * enc_frame_size];
 				is_silence = is_digital_silence(frame_pcm, LSB_DEPTH);
 
-				let curr_data = &mut tmp_data[..curr_max];
+				// libopus offers a frame more room than its 1276 bytes when the packet has it,
+				// which only lets a frame that busts its budget write further before it is
+				// dropped.
+				let curr_data = &mut tmp_data[..curr_max.min(MAX_PACKET)];
 				let tmp_len = self
 					.encode_frame(
 						frame_pcm,
@@ -800,7 +806,8 @@ impl Encoder {
 		}
 		let mut enc = range::Encoder::new(&mut data[1..]);
 
-		let mut pcm_buf = vec![0.0f32; (total_buffer + frame_size) * channels];
+		let mut pcm_buf = [0.0f32; MAX_FRAME_BUF];
+		let pcm_buf = &mut pcm_buf[..(total_buffer + frame_size) * channels];
 		let start = (encoder_buffer - total_buffer) * channels;
 		pcm_buf[..total_buffer * channels]
 			.copy_from_slice(&self.state.delay_buffer[start..start + total_buffer * channels]);
@@ -904,8 +911,7 @@ impl Encoder {
 				let prefill_offset = channels * (encoder_buffer - total_buffer - fs as usize / 400);
 				let quarter = fs as usize / 400;
 				let faded = &mut self.state.delay_buffer[prefill_offset..prefill_offset + quarter * channels];
-				let source = faded.to_vec();
-				gain_fade(&source, faded, 0.0, 1.0, quarter, channels, fs);
+				gain_fade(faded, 0.0, 1.0, quarter, channels, fs);
 				self.state.delay_buffer[..prefill_offset].fill(0.0);
 				self.silk
 					.encode(
@@ -974,7 +980,8 @@ impl Encoder {
 		}
 
 		let quarter = fs as usize / 400;
-		let mut tmp_prefill = vec![0.0f32; channels * quarter];
+		let mut tmp_prefill = [0.0f32; 2 * OVERLAP];
+		let tmp_prefill = &mut tmp_prefill[..channels * quarter];
 		if self.state.mode != Mode::Silk && self.state.prev_mode.is_some_and(|prev| prev != self.state.mode) {
 			let start = (encoder_buffer - total_buffer - quarter) * channels;
 			tmp_prefill.copy_from_slice(&self.state.delay_buffer[start..start + channels * quarter]);
@@ -984,7 +991,7 @@ impl Encoder {
 		if encoder_buffer > frame_size + total_buffer {
 			let keep = channels * (encoder_buffer - frame_size - total_buffer);
 			delay.copy_within(channels * frame_size..channels * frame_size + keep, 0);
-			delay[keep..].copy_from_slice(&pcm_buf);
+			delay[keep..].copy_from_slice(pcm_buf);
 		} else {
 			let skip = (frame_size + total_buffer - encoder_buffer) * channels;
 			delay.copy_from_slice(&pcm_buf[skip..skip + encoder_buffer * channels]);
@@ -992,16 +999,7 @@ impl Encoder {
 
 		// After the buffer copy, so the fades do not reach SILK.
 		if self.state.prev_hb_gain < 1.0 || hb_gain < 1.0 {
-			let source = pcm_buf.clone();
-			gain_fade(
-				&source,
-				&mut pcm_buf,
-				self.state.prev_hb_gain,
-				hb_gain,
-				frame_size,
-				channels,
-				fs,
-			);
+			gain_fade(pcm_buf, self.state.prev_hb_gain, hb_gain, frame_size, channels, fs);
 		}
 		self.state.prev_hb_gain = hb_gain;
 		if self.state.mode != Mode::Hybrid || stream_channels == 1 {
@@ -1018,8 +1016,7 @@ impl Encoder {
 			if self.state.hybrid_stereo_width_q14 < 1 << 14 || self.silk_mode.stereo_width_q14 < 1 << 14 {
 				let g1 = self.state.hybrid_stereo_width_q14 as f32 * (1.0 / 16384.0);
 				let g2 = self.silk_mode.stereo_width_q14 as f32 * (1.0 / 16384.0);
-				let source = pcm_buf.clone();
-				stereo_fade(&source, &mut pcm_buf, g1, g2, frame_size, channels, fs);
+				stereo_fade(pcm_buf, g1, g2, frame_size, channels, fs);
 				self.state.hybrid_stereo_width_q14 = self.silk_mode.stereo_width_q14;
 			}
 		}
@@ -1071,9 +1068,12 @@ impl Encoder {
 			nb_compr_bytes = ret;
 		} else {
 			nb_compr_bytes = (max_data_bytes - 1) - redundancy_bytes;
-			enc.as_mut()
-				.expect("the range coder is still open")
-				.shrink(nb_compr_bytes);
+			let open = enc.as_mut().expect("the range coder is still open");
+			// When SILK overran the space, libopus's shrink moves no bytes, since SILK writes
+			// no raw bits, and the overrun skips CELT below.
+			if open.range_bytes() + open.raw_written().len() <= nb_compr_bytes {
+				open.shrink(nb_compr_bytes);
+			}
 		}
 
 		if redundancy || self.state.mode != Mode::Silk {
@@ -1096,7 +1096,7 @@ impl Encoder {
 			self.celt.set_bitrate(Bitrate::Max);
 			self.celt
 				.encode(
-					&pcm_buf,
+					pcm_buf,
 					fs as usize / 200,
 					range::Encoder::new(&mut redundant[..redundancy_bytes]),
 				)
@@ -1123,7 +1123,7 @@ impl Encoder {
 				self.celt.reset();
 				// Prefill, discarding the output, failure included.
 				let mut dummy = [0u8; 2];
-				let _ = self.celt.encode(&tmp_prefill, quarter, range::Encoder::new(&mut dummy));
+				let _ = self.celt.encode(tmp_prefill, quarter, range::Encoder::new(&mut dummy));
 				self.celt.set_prediction(0);
 			}
 			let main = enc.take().expect("the range coder is still open");
@@ -1132,7 +1132,7 @@ impl Encoder {
 			if tell <= 8 * nb_compr_bytes {
 				ret = self
 					.celt
-					.encode(&pcm_buf, frame_size, main)
+					.encode(pcm_buf, frame_size, main)
 					.map_err(|_| Error::Internal)?
 					.len();
 				if redundancy && celt_to_silk && self.state.mode == Mode::Hybrid {
@@ -1489,8 +1489,8 @@ fn fade_weight(i: usize, inc: usize) -> f32 {
 	w * w
 }
 
-/// Narrow stereo from width `g1` to `g2` over the overlap, then hold `g2`.
-fn stereo_fade(input: &[f32], out: &mut [f32], g1: f32, g2: f32, frame_size: usize, channels: usize, fs: i32) {
+/// Narrow stereo from width `g1` to `g2` over the overlap, then hold `g2`, in place.
+fn stereo_fade(buf: &mut [f32], g1: f32, g2: f32, frame_size: usize, channels: usize, fs: i32) {
 	let inc = 1.max(48000 / fs as usize);
 	let overlap = OVERLAP / inc;
 	let g1 = 1.0 - g1;
@@ -1502,27 +1502,27 @@ fn stereo_fade(input: &[f32], out: &mut [f32], g1: f32, g2: f32, frame_size: usi
 		} else {
 			g2
 		};
-		let diff = 0.5 * (input[i * channels] - input[i * channels + 1]);
+		let diff = 0.5 * (buf[i * channels] - buf[i * channels + 1]);
 		let diff = g * diff;
-		out[i * channels] -= diff;
-		out[i * channels + 1] += diff;
+		buf[i * channels] -= diff;
+		buf[i * channels + 1] += diff;
 	}
 }
 
-/// Fade the gain from `g1` to `g2` over the overlap, then hold `g2`.
-fn gain_fade(input: &[f32], out: &mut [f32], g1: f32, g2: f32, frame_size: usize, channels: usize, fs: i32) {
+/// Fade the gain from `g1` to `g2` over the overlap, then hold `g2`, in place.
+fn gain_fade(buf: &mut [f32], g1: f32, g2: f32, frame_size: usize, channels: usize, fs: i32) {
 	let inc = 1.max(48000 / fs as usize);
 	let overlap = OVERLAP / inc;
 	for i in 0..overlap.min(frame_size) {
 		let w = fade_weight(i, inc);
 		let g = w * g2 + (1.0 - w) * g1;
 		for c in 0..channels {
-			out[i * channels + c] = g * input[i * channels + c];
+			buf[i * channels + c] *= g;
 		}
 	}
 	for c in 0..channels {
 		for i in overlap..frame_size {
-			out[i * channels + c] = g2 * input[i * channels + c];
+			buf[i * channels + c] *= g2;
 		}
 	}
 }

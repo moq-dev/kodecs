@@ -2,19 +2,27 @@
 //! src/repacketizer.c.
 //! Copyright (c) 2011 Xiph.Org Foundation.
 //!
-//! Only what the encoder uses: no padding, self-delimiting, or extensions.
+//! Only what the encoder uses: up to six frames, as 120 ms codes in 20 ms frames, without
+//! padding, self-delimiting, or extensions.
 
 use crate::safe::Error;
 use crate::safe::config::SampleRate;
 use crate::safe::packet::{Packet, Toc};
+
+/// The most frames the encoder joins.
+const MAX_FRAMES: usize = 6;
+/// The most bytes a frame codes.
+const MAX_FRAME_BYTES: usize = 1275;
 
 /// Frames collected from packets of one configuration: `OpusRepacketizer`.
 pub(super) struct Repacketizer {
 	toc: u8,
 	/// Samples per frame at 8 kHz.
 	frame_samples: usize,
-	data: Vec<u8>,
-	lens: Vec<usize>,
+	/// The frames, back to back.
+	data: [u8; MAX_FRAMES * MAX_FRAME_BYTES],
+	len: [usize; MAX_FRAMES],
+	count: usize,
 }
 
 impl Repacketizer {
@@ -22,16 +30,17 @@ impl Repacketizer {
 		Self {
 			toc: 0,
 			frame_samples: 0,
-			data: Vec::new(),
-			lens: Vec::new(),
+			data: [0; MAX_FRAMES * MAX_FRAME_BYTES],
+			len: [0; MAX_FRAMES],
+			count: 0,
 		}
 	}
 
 	/// `opus_repacketizer_cat`: add `packet`'s frames, which must share the earlier packets'
-	/// mode, bandwidth, and frame size, up to 120 ms in all.
+	/// mode, bandwidth, and frame size, up to 120 ms and six frames in all.
 	pub(super) fn cat(&mut self, packet: &[u8]) -> Result<(), Error> {
 		let &first = packet.first().ok_or(Error::InvalidPacket)?;
-		if self.lens.is_empty() {
+		if self.count == 0 {
 			self.toc = first;
 			self.frame_samples = Toc::new(first).samples_per_frame(SampleRate::Hz8000);
 		} else if self.toc & 0xfc != first & 0xfc {
@@ -39,19 +48,26 @@ impl Repacketizer {
 		}
 		let parsed = Packet::parse(packet)?;
 		let frames = parsed.frames();
-		if frames.len() == 0 || (frames.len() + self.lens.len()) * self.frame_samples > 960 {
+		let count = self.count + frames.len();
+		if frames.len() == 0 || count * self.frame_samples > 960 {
 			return Err(Error::InvalidPacket);
 		}
+		if count > MAX_FRAMES {
+			return Err(Error::Unimplemented);
+		}
+		let mut end = self.len[..self.count].iter().sum::<usize>();
 		for frame in frames {
-			self.data.extend_from_slice(frame);
-			self.lens.push(frame.len());
+			self.data[end..end + frame.len()].copy_from_slice(frame);
+			end += frame.len();
+			self.len[self.count] = frame.len();
+			self.count += 1;
 		}
 		Ok(())
 	}
 
 	/// `opus_repacketizer_out`: write every frame as one packet into `out`, returning its length.
 	pub(super) fn out(&self, out: &mut [u8]) -> Result<usize, Error> {
-		let len = &self.lens[..];
+		let len = &self.len[..self.count];
 		let count = len.len();
 		let toc = self.toc & 0xfc;
 		let ptr;
@@ -101,7 +117,8 @@ impl Repacketizer {
 				}
 			}
 		}
-		out[ptr..ptr + self.data.len()].copy_from_slice(&self.data);
+		let data = &self.data[..len.iter().sum::<usize>()];
+		out[ptr..ptr + data.len()].copy_from_slice(data);
 		Ok(tot_size)
 	}
 }
@@ -166,12 +183,17 @@ mod tests {
 		let mut rp = Repacketizer::new();
 		rp.cat(&[0x80, 1]).unwrap();
 		assert_eq!(rp.cat(&[0x88, 1]), Err(Error::InvalidPacket));
-		// 2.5 ms frames: 48 make 120 ms.
-		for _ in 1..48 {
+		for _ in 1..MAX_FRAMES {
 			rp.cat(&[0x80, 1]).unwrap();
 		}
-		assert_eq!(rp.cat(&[0x80, 1]), Err(Error::InvalidPacket));
-		let mut small = [0; 10];
+		assert_eq!(rp.cat(&[0x80, 1]), Err(Error::Unimplemented));
+		let mut small = [0; 4];
 		assert_eq!(rp.out(&mut small), Err(Error::BufferTooSmall));
+
+		// 60 ms frames: three make more than 120 ms.
+		let mut rp = Repacketizer::new();
+		rp.cat(&[0x18, 1]).unwrap();
+		rp.cat(&[0x18, 1]).unwrap();
+		assert_eq!(rp.cat(&[0x18, 1]), Err(Error::InvalidPacket));
 	}
 }
