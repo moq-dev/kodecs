@@ -3,9 +3,7 @@
 
 use std::ops::Range;
 
-use kodecs_h264::{
-	Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Profile, SliceHeader, Sps, Unit, split_annex_b, unescape,
-};
+use kodecs_h264::{Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, SliceHeader, Sps, Unit, split_annex_b, unescape};
 
 use crate::Result;
 
@@ -66,13 +64,15 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 	let mut start = 0;
 	// The first slice of the current access unit's primary picture, once it has one.
 	let mut picture: Option<First> = None;
+	// Whether that picture has had its slice at macroblock 0.
+	let mut started = false;
 	// The output size of that picture.
 	let mut size = None;
 	// The first unit since that picture's last slice that opens the next access unit if the next
 	// primary slice starts another picture (7.4.1.2.3).
 	let mut next = None;
-	// Whether the last unit ended a sequence or the stream, after which an access unit starts.
-	let mut ended = false;
+	// The end of sequence or stream unit just seen, after which an access unit starts.
+	let mut ended = None;
 	let close = |units: &mut Vec<AccessUnit>, start: &mut usize, at: usize, size: Option<_>| {
 		units.push(AccessUnit {
 			range: *start..at,
@@ -83,15 +83,20 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 
 	for (begin, nal) in nal_units(stream) {
 		let kind = NaluType::new(nal[0] & 0x1f);
-		if std::mem::take(&mut ended) {
-			picture = None;
-			next = None;
-			close(&mut units, &mut start, begin, size.take());
+		match ended.take() {
+			// An end of stream may follow an end of sequence in its access unit (7.4.1.2.3).
+			Some(NaluType::SeqEnd) if kind == NaluType::StreamEnd => {}
+			Some(_) => {
+				picture = None;
+				next = None;
+				close(&mut units, &mut start, begin, size.take());
+			}
+			None => {}
 		}
 		if picture.is_some() {
 			match kind {
 				// The last units of an access unit (7.4.1.2.3).
-				NaluType::SeqEnd | NaluType::StreamEnd => ended = true,
+				NaluType::SeqEnd | NaluType::StreamEnd => ended = Some(kind),
 				// Only the first units of an access unit, so after a picture's slices they open
 				// the next.
 				NaluType::AuDelimiter | NaluType::Sei => {
@@ -132,25 +137,25 @@ pub fn access_units(stream: &[u8], strict: bool) -> Result<AccessUnits> {
 			continue;
 		}
 		let this = First::new(nal, &header, &sps);
-		// Where slices come in macroblock order, a picture has one slice starting at macroblock 0,
-		// so another starts the next picture, as when an IDR repeats the last one's identity
-		// after a splice or loss (7.4.1.2.4 detects only a change). Arbitrary slice order, which
-		// Baseline and Extended allow without constraint_set1_flag, may send that slice after the
-		// others, so it doesn't split there; Constrained Baseline has no arbitrary slice order.
-		let restarts = header.first_mb_in_slice == 0
-			&& !(matches!(sps.profile, Profile::Baseline | Profile::Extended) && sps.constraint_flags & 0x40 == 0);
+		// A primary picture has one slice starting at macroblock 0, even where arbitrary slice
+		// order sends it after the others, so a second one starts the next picture, as when an
+		// IDR repeats the last one's identity after a splice or loss (7.4.1.2.4 detects only a
+		// change).
+		let zero = header.first_mb_in_slice == 0;
 		match &picture {
-			Some(first) if restarts || first.differs(&this) => {
+			Some(first) if (zero && started) || first.differs(&this) => {
 				let at = next.take().unwrap_or(begin);
 				close(&mut units, &mut start, at, size.take());
 			}
 			Some(_) => {
+				started |= zero;
 				next = None;
 				continue;
 			}
 			None => {}
 		}
 		picture = Some(this);
+		started = zero;
 		let (mut width, mut height) = (16 * sps.width_mbs, 16 * sps.height_mbs);
 		if let Some(crop) = sps.crop {
 			width -= crop.left + crop.right;
@@ -337,53 +342,65 @@ mod tests {
 		);
 	}
 
-	/// An IDR repeating the last one's identity, as after a splice or a recovery from loss,
-	/// starts a new access unit, as does any unit after an end of sequence, but only the latter
-	/// where arbitrary slice order may put a picture's slice at macroblock 0 after its others.
+	/// A picture has one primary slice at macroblock 0, even where arbitrary slice order sends
+	/// it after the others, so an IDR repeating the last one's identity, as after a splice or a
+	/// recovery from loss, starts a new access unit in every profile. So does the unit after an
+	/// end of sequence, or after the end of stream that may follow one in its access unit.
 	#[test]
 	fn restarts() {
-		// The fixture's SPS, PPS, and first IDR, which is Constrained Baseline.
+		// The fixture's SPS, PPS, and first IDR slice, which are Constrained Baseline.
 		let fixture = fixture("idr_64x64_blue_2f.h264");
-		let units: Vec<_> = nal_units(&fixture)
-			.map(|(_, nal)| nal)
-			.filter(|nal| matches!(nal[0] & 0x1f, 5 | 7 | 8))
-			.take(3)
-			.collect();
-		assert_eq!(units[0][2] & 0xc0, 0xc0);
-		// The units twice, with the SPS's constraint flags, and an end of sequence between.
-		let stream = |flags: u8, end: bool| {
-			let mut stream = Vec::new();
-			let mut starts = Vec::new();
-			for copy in 0..2 {
-				if copy == 1 && end {
-					stream.extend_from_slice(&[0, 0, 0, 1, 0x0a]);
-				}
-				starts.push(stream.len());
-				for nal in &units {
-					stream.extend_from_slice(&[0, 0, 0, 1]);
-					let at = stream.len();
-					stream.extend_from_slice(nal);
-					if nal[0] & 0x1f == 7 {
-						stream[at + 2] = stream[at + 2] & !0xc0 | flags;
-					}
-				}
+		let mut parser = Parser::new(fixture.len());
+		let (nal, header, sps, pps) = nal_units(&fixture)
+			.find_map(|(_, nal)| match parser.parse(nal).unwrap() {
+				Unit::Slice { nal, header, sps, pps } => Some((nal, header, sps, pps)),
+				_ => None,
+			})
+			.unwrap();
+		assert_eq!(sps.constraint_flags & 0xc0, 0xc0);
+		// The SPS with constraint_set0_flag and constraint_set1_flag as in `flags`.
+		let baseline = |flags: u8| {
+			let mut sps = (*sps).clone();
+			sps.constraint_flags = sps.constraint_flags & !0xc0 | flags;
+			sps
+		};
+		// Appends the SPS, the PPS, and the IDR slice at each first macroblock, and returns
+		// where they start.
+		let picture = |stream: &mut Vec<u8>, sps: &Sps, mbs: &[u32]| {
+			let at = stream.len();
+			sps.write(3, stream).unwrap();
+			pps.write(3, stream).unwrap();
+			for &mb in mbs {
+				let mut header = header.clone();
+				header.first_mb_in_slice = mb;
+				header.write(nal, sps, &pps, stream).unwrap();
+				// Slice data, which the parser requires after the header.
+				stream.push(0x80);
 			}
-			(stream, starts)
+			at
 		};
-		let split = |(stream, _): &(Vec<u8>, Vec<usize>)| -> Vec<usize> {
+		let ranges = |stream: &[u8]| -> Vec<Range<usize>> {
 			let units = access_units(stream, true).unwrap();
-			assert_eq!(units.0.last().unwrap().range.end, stream.len());
-			units.0.iter().map(|unit| unit.range.start).collect()
+			units.0.into_iter().map(|unit| unit.range).collect()
 		};
-		for end in [false, true] {
-			let constrained = stream(0xc0, end);
-			assert_eq!(split(&constrained), constrained.1, "end {end}");
+
+		// Constrained Baseline, and Baseline without constraint_set1_flag, which allows
+		// arbitrary slice order.
+		for flags in [0xc0, 0x80] {
+			let sps = baseline(flags);
+			for end in [&[][..], &[0, 0, 0, 1, 0x0a], &[0, 0, 0, 1, 0x0a, 0, 0, 0, 1, 0x0b]] {
+				let mut stream = Vec::new();
+				picture(&mut stream, &sps, &[0]);
+				stream.extend_from_slice(end);
+				let next = picture(&mut stream, &sps, &[0]);
+				assert_eq!(ranges(&stream), [0..next, next..stream.len()], "{flags:#x} {end:?}");
+			}
 		}
-		// Baseline without constraint_set1_flag allows arbitrary slice order.
-		let aso = stream(0x80, false);
-		assert_eq!(split(&aso), [0]);
-		let aso = stream(0x80, true);
-		assert_eq!(split(&aso), aso.1);
+		// A picture whose slice at macroblock 0 comes second stays whole.
+		let mut stream = Vec::new();
+		picture(&mut stream, &baseline(0x80), &[4, 0, 8]);
+		let next = picture(&mut stream, &baseline(0x80), &[0, 4]);
+		assert_eq!(ranges(&stream), [0..next, next..stream.len()]);
 	}
 
 	/// A stream whose slices never parse is still one access unit when lenient, so a decoder fed
