@@ -149,9 +149,7 @@ Decided 2026-11-28 (maintainer, the second `/quest-plan`), replacing the rest of
   until picked up, as #1 had them).
 
 The spike proved the approach. The harness (`kodecs-h264-harness`, with
-OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, with
-[clips](/quest/m1/kodecs-h264/clips.md) adding real-world benchmark streams, and
-the clean parsers and writer are kodecs-h264's API.
+OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.
 [Relicense](/quest/m1/kodecs-h264/relicense.md) moves their remaining users onto them,
 alongside [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1),
 [the real-time encoder](/quest/m2/kodecs-h264/README.md) (m2), and

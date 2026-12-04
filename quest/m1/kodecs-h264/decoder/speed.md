@@ -35,4 +35,3 @@ keeps output bit-exact and every proof passing, and reports its effect.
 
 - [High](/quest/m1/kodecs-h264/decoder/high.md) - the full decoder this measures
 - [Kernels](/quest/m1/kodecs-h264/decoder/kernels.md) - the scalar twins new kernels are checked against
-- [Clips](/quest/m1/kodecs-h264/clips.md) - the real-world clips it profiles on
