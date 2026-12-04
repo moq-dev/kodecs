@@ -7,7 +7,7 @@
 //! moq-audio does, so two implementations' output compares sample for sample.
 //!
 //! C libopus loads at runtime from the shared libraries the build script compiles (see
-//! [`libopus`]), so two versions can share one process.
+//! [`libopus`]), so several releases can share one process.
 
 pub mod libopus;
 pub mod stream;
@@ -68,16 +68,13 @@ pub struct EncoderConfig {
 /// A C libopus release this harness loads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Version {
-	/// The release kodecs-opus transpiles.
-	V1_3_1,
-	/// The release the safe Rust core ports.
+	/// The release kodecs-opus ports.
 	V1_6_1,
 }
 
 impl fmt::Display for Version {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		f.write_str(match self {
-			Self::V1_3_1 => "1.3.1",
 			Self::V1_6_1 => "1.6.1",
 		})
 	}
@@ -86,7 +83,7 @@ impl fmt::Display for Version {
 /// An Opus implementation under test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Implementation {
-	/// Safe libopus 1.6.1 decoding and c2rust libopus 1.3.1 encoding.
+	/// Safe Rust libopus 1.6.1.
 	KodecsOpus,
 	/// C libopus itself.
 	Libopus(Version),
@@ -94,11 +91,7 @@ pub enum Implementation {
 
 impl Implementation {
 	/// Every implementation, references included.
-	pub const ALL: [Self; 3] = [
-		Self::KodecsOpus,
-		Self::Libopus(Version::V1_3_1),
-		Self::Libopus(Version::V1_6_1),
-	];
+	pub const ALL: [Self; 2] = [Self::KodecsOpus, Self::Libopus(Version::V1_6_1)];
 
 	/// A decoder for `config`.
 	pub fn decoder(self, config: &DecoderConfig) -> Result<Box<dyn Decode>, Error> {

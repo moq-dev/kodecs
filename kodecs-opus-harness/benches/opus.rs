@@ -9,7 +9,7 @@
 use std::fmt;
 
 use kodecs_opus_harness::stream::{SPECS, Spec};
-use kodecs_opus_harness::{Decode, Encode, Implementation, MAX_FRAME, Version};
+use kodecs_opus_harness::{Decode, Encode, Implementation, MAX_FRAME};
 use swole::bench;
 
 #[derive(Clone, Copy)]
@@ -35,9 +35,6 @@ fn cases(streams: &[&str], encode: bool) -> Vec<Case> {
 	let mut cases = Vec::new();
 	for spec in SPECS.iter().filter(|spec| streams.contains(&spec.name)) {
 		for implementation in Implementation::ALL {
-			if !encode && implementation == Implementation::Libopus(Version::V1_3_1) {
-				continue;
-			}
 			// Only C libopus encodes surround.
 			if encode && spec.encoder.channels > 2 && !matches!(implementation, Implementation::Libopus(_)) {
 				continue;

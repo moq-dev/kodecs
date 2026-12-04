@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::{ilog, low_mask, State, CODE_BOTTOM, CODE_EXTRA, CODE_TOP, MAX_RAW_BITS, SYMBOL_BITS, UINT_BITS};
+use super::{CODE_BOTTOM, CODE_EXTRA, CODE_TOP, MAX_RAW_BITS, SYMBOL_BITS, State, UINT_BITS, ilog, low_mask};
 
 /// Reads range-coded symbols from the front and raw bits from the back of a frame.
 pub(crate) struct Decoder<'a> {

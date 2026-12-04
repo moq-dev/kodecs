@@ -3,10 +3,10 @@
 //! NLSF2A.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
+use super::MAX_LPC_ORDER;
 use super::fixed::{limit, rshift_round, rshift_round64, smlawb, smulbb};
 use super::lpc;
 use super::tables::*;
-use super::MAX_LPC_ORDER;
 
 pub(super) const QUANT_MAX_AMPLITUDE: i32 = 4;
 /// `SILK_FIX_CONST(0.1, 10)`.

@@ -6,7 +6,7 @@ use super::range;
 use super::tables::{
 	STEREO_ONLY_CODE_MID_ICDF, STEREO_PRED_JOINT_ICDF, STEREO_PRED_QUANT_Q13, UNIFORM3_ICDF, UNIFORM5_ICDF,
 };
-use super::{Rate, Stereo, MAX_FRAME_LENGTH};
+use super::{MAX_FRAME_LENGTH, Rate, Stereo};
 
 /// `SILK_FIX_CONST(0.5 / STEREO_QUANT_SUB_STEPS, 16)`.
 pub(super) const HALF_SUB_STEP_Q16: i32 = 6554;

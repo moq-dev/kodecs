@@ -11,15 +11,11 @@ mod coder;
 mod comb;
 mod cwrs;
 mod decoder;
-#[allow(
-	dead_code,
-	reason = "the safe Opus encoder (quest/m1/opus-safe/encoder.md) will drive it"
-)]
 mod encoder;
 mod energy;
 mod fft;
 mod lpc;
-mod math;
+pub(super) mod math;
 mod mdct;
 mod pitch;
 mod rate;
@@ -27,8 +23,11 @@ mod tables;
 mod vq;
 
 pub(super) use decoder::{Decoder, Frame};
+pub(super) use encoder::{Analysis, Bitrate, Encoder, SilkInfo};
+pub(super) use fft::{Cpx, fft};
 pub(super) use math::exp2;
 pub(super) use pitch::pitch_xcorr;
+pub(super) use tables::FFT_STATES;
 pub(super) use tables::WINDOW;
 
 /// Bands in the standard mode.

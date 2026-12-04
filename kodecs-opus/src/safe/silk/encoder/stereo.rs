@@ -9,8 +9,8 @@ use super::super::stereo::HALF_SUB_STEP_Q16;
 use super::super::tables::{
 	STEREO_ONLY_CODE_MID_ICDF, STEREO_PRED_JOINT_ICDF, STEREO_PRED_QUANT_Q13, UNIFORM3_ICDF, UNIFORM5_ICDF,
 };
-use super::super::{MAX_FRAMES_PER_PACKET, MAX_FRAME_LENGTH};
-use super::{range, LA_SHAPE_MS};
+use super::super::{MAX_FRAME_LENGTH, MAX_FRAMES_PER_PACKET};
+use super::{LA_SHAPE_MS, range};
 
 /// `STEREO_QUANT_SUB_STEPS`: levels between two table entries.
 const QUANT_SUB_STEPS: usize = 5;

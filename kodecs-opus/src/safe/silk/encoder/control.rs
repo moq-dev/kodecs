@@ -7,7 +7,7 @@ use super::super::fixed::{lin2log, smlawb, smulbb, smulwb};
 use super::super::resampler::Resampler;
 use super::super::{Error, MAX_LPC_ORDER, MAX_NB_SUBFR};
 use super::filters::TRANSITION_FRAMES;
-use super::{dsp, nsq, Channel, Config, Control, ShapeState, LA_SHAPE_MS, MAX_DEL_DEC_STATES, X_BUF_LENGTH};
+use super::{Channel, Config, Control, LA_SHAPE_MS, MAX_DEL_DEC_STATES, ShapeState, X_BUF_LENGTH, dsp, nsq};
 
 /// `MIN_LPC_ORDER`: the prediction order below 16 kHz.
 const MIN_LPC_ORDER: usize = 10;

@@ -1295,8 +1295,8 @@ fn special_hybrid_folding(norm: &mut [f32], norm2_offset: usize, start: usize, m
 
 #[cfg(test)]
 mod tests {
-	use super::super::rate::{Choices, Signal};
 	use super::super::SPREAD_NORMAL;
+	use super::super::rate::{Choices, Signal};
 	use super::*;
 
 	struct Coded {

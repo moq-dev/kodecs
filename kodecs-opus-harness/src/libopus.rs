@@ -1,8 +1,8 @@
 //! C libopus, loaded at runtime.
 //!
 //! The build script compiles each release into a shared library without SIMD or runtime CPU
-//! detection, as kodecs-opus's c2rust input was. Loading at runtime, each into its own
-//! namespace, lets both releases run beside each other in one process.
+//! detection, matching kodecs-opus's scalar port. Loading at runtime, each into its own
+//! namespace, lets releases run beside each other in one process.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
@@ -51,10 +51,8 @@ impl Library {
 	///
 	/// When the library the build script made is gone, or reports another release.
 	pub fn load(version: Version) -> &'static Self {
-		static V1_3_1: OnceLock<Library> = OnceLock::new();
 		static V1_6_1: OnceLock<Library> = OnceLock::new();
 		let (cell, path) = match version {
-			Version::V1_3_1 => (&V1_3_1, env!("LIBOPUS_1_3_1")),
 			Version::V1_6_1 => (&V1_6_1, env!("LIBOPUS_1_6_1")),
 		};
 		cell.get_or_init(|| {
@@ -73,9 +71,8 @@ impl Library {
 
 	/// The entry points of `library`, which the result keeps loaded.
 	fn bind(library: libloading::Library) -> Self {
-		// SAFETY: each type matches the prototype in libopus's public headers, which have
-		// not changed between 1.3.1 and 1.6.1, and the library moves into the result, which
-		// lives in a static and is never dropped.
+		// SAFETY: each type matches the prototype in libopus's public headers, and the library
+		// moves into the result, which lives in a static and is never dropped.
 		unsafe {
 			Self {
 				decoder_create: symbol(&library, "opus_multistream_decoder_create"),

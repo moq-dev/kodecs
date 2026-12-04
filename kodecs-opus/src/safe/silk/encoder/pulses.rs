@@ -1,13 +1,13 @@
 //! Excitation pulse encoding, from silk/encode_pulses.c, shell_coder.c, and code_signs.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
+use super::super::MAX_FRAME_LENGTH;
 use super::super::channel::SignalType;
 use super::super::pulses::{MAX_NB_SHELL_BLOCKS, N_RATE_LEVELS, SHELL_CODEC_FRAME_LENGTH, SILK_MAX_PULSES};
 use super::super::tables::{
-	LSB_ICDF, PULSES_PER_BLOCK_ICDF, RATE_LEVELS_ICDF, SHELL_CODE_TABLE0, SHELL_CODE_TABLE1, SHELL_CODE_TABLE2,
-	SHELL_CODE_TABLE3, SHELL_CODE_TABLE_OFFSETS, SIGN_ICDF,
+	LSB_ICDF, PULSES_PER_BLOCK_ICDF, RATE_LEVELS_ICDF, SHELL_CODE_TABLE_OFFSETS, SHELL_CODE_TABLE0, SHELL_CODE_TABLE1,
+	SHELL_CODE_TABLE2, SHELL_CODE_TABLE3, SIGN_ICDF,
 };
-use super::super::MAX_FRAME_LENGTH;
 use super::range;
 
 /// `silk_max_pulses_table`: the most pulses each level of the shell tree codes.

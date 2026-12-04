@@ -7,7 +7,7 @@ use super::fixed::{
 	sqrt_approx, sum_sqr_shift,
 };
 use super::lpc;
-use super::{Rate, LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_LTP_MEM_LENGTH, MAX_NB_SUBFR};
+use super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_LTP_MEM_LENGTH, MAX_NB_SUBFR, Rate};
 
 /// `SILK_FIX_CONST(0.99, 16)`: the bandwidth expansion of concealed LPC.
 const BWE_COEF_Q16: i32 = 64881;

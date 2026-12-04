@@ -1,16 +1,16 @@
 //! Frame encoding, from silk/float/encode_frame_FLP.c and process_gains_FLP.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
-use super::super::channel::{gains_dequant, Coding, SignalType};
+use super::super::MAX_NB_SUBFR;
+use super::super::channel::{Coding, SignalType, gains_dequant};
 use super::super::fixed::{lshift_sat32, smulwb};
 use super::super::tables::QUANTIZATION_OFFSETS_Q10;
-use super::super::MAX_NB_SUBFR;
 use super::dsp::{max_float, min_float};
-use super::{analysis, dsp, gain, indices, nsq, pulses, range};
 use super::{
-	Channel, FrameControl, LA_PITCH_MAX, LA_SHAPE_MS, MAX_FRAME_LENGTH, NB_SPEECH_FRAMES_BEFORE_DTX, N_LEVELS_QGAIN,
+	Channel, FrameControl, LA_PITCH_MAX, LA_SHAPE_MS, MAX_FRAME_LENGTH, N_LEVELS_QGAIN, NB_SPEECH_FRAMES_BEFORE_DTX,
 	SPEECH_ACTIVITY_DTX_THRES_Q8,
 };
+use super::{analysis, dsp, gain, indices, nsq, pulses, range};
 
 /// `MAX_CONSECUTIVE_DTX`: 400 ms.
 const MAX_CONSECUTIVE_DTX: i32 = 20;

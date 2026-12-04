@@ -4,6 +4,7 @@
 mod celt;
 mod config;
 mod decoder;
+mod encoder;
 mod error;
 pub(crate) mod math;
 mod multistream;
@@ -12,5 +13,6 @@ pub(crate) mod range;
 mod silk;
 mod soft_clip;
 
+pub use encoder::{Application, Encoder, Signal};
 pub use error::Error;
 pub use multistream::{Decoder, Mapping};
