@@ -273,8 +273,10 @@ impl Encoder {
 
 	/// Forget all history, as if newly created, keeping every setting.
 	///
-	/// Like libopus 1.6.1, a stereo encoder that once switched to mono within a 40 ms or longer
-	/// packet stays mono, even across a reset; create a new encoder to code stereo again.
+	/// Like libopus 1.6.1, once a stereo encoder coding several frames per packet (40 ms or longer
+	/// in SILK or hybrid) starts a delayed switch to mono, it codes mono from then on, even across
+	/// a reset and though that packet itself may still be stereo; create a new encoder to code
+	/// stereo again.
 	pub fn reset(&mut self) -> Result<(), Error> {
 		self.analysis.reset();
 		self.celt.reset();
