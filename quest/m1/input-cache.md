@@ -89,10 +89,15 @@ Implementation:
   `reference` only restores. `windows` saves the Windows entry. Before
   saving, delete each cache entry whose sha256 is not in the set the key
   hashes.
-- After a save succeeds, the saving job deletes that OS's other `inputs-`
-  entries on its ref (`gh cache delete`, which needs `actions: write` on that
-  job alone), so a superseded entry leaves at once instead of after GitHub's
-  7-day idle eviction.
+- Once the current key's entry exists on its ref (just saved, or an exact
+  hit), the saving job deletes that OS's other `inputs-` entries on that ref
+  (`gh cache delete`, which needs `actions: write` on that job alone), so a
+  superseded entry leaves at once instead of after GitHub's 7-day idle
+  eviction, and a cleanup a canceled run missed happens on the next run.
+- Only a run's first attempt (`github.run_attempt == 1`) saves or cleans up,
+  and Nightly gets a per-ref `concurrency` group, so a rerun of an older
+  Nightly, which keeps its original baseline, cannot republish an older
+  snapshot and delete the newer one, and two runs never publish at once.
 - Validation: dispatch Nightly twice on the branch; the second run's jobs
   log no `fetching` line, and `gh cache list --ref refs/heads/<branch>`
   shows one `inputs-` entry per OS. After landing, check the same on the
