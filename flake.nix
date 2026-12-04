@@ -92,11 +92,6 @@
               pkgs.cargo-semver-checks
               pkgs.curl
               pkgs.release-plz
-              # kodecs-h264-reference decodes through libavcodec, binding it with bindgen,
-              # which needs libclang.
-              pkgs.ffmpeg-headless
-              pkgs.pkg-config
-              pkgs.rustPlatform.bindgenHook
             ]
             # kodecs-pipewire's tests start a private `pipewire` daemon.
             ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.pipewire
@@ -104,12 +99,7 @@
 
             # Tests load these absolute paths: the shell sets no LD_LIBRARY_PATH and
             # NixOS runners have no /usr/lib for a soname lookup.
-            env = {
-              # kodecs-h264-reference's tests, fuzz target, and benches load OpenH264 from here, and
-              # fail without it. Nix tracks its build, so no cache serves one without the assembly.
-              KODECS_OPENH264 = "${openh264}/lib/libopenh264${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
-            }
-            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
               KODECS_LIBASOUND = "${pkgs.lib.getLib pkgs.alsa-lib}/lib/libasound.so.2";
               KODECS_LIBPIPEWIRE = "${pkgs.lib.getLib pkgs.pipewire}/lib/libpipewire-0.3.so.0";
             };
@@ -128,6 +118,27 @@
               export PATH="${quest-cli}/bin:$PATH"
             '';
           };
+
+        # kodecs-h264-reference's OpenH264 and FFmpeg, kept out of the default shell so only the
+        # jobs that decode with them build OpenH264, which no binary cache holds.
+        reference-shell =
+          extraPackages:
+          (dev-shell (
+            [
+              # libavcodec, bound with bindgen, which needs libclang.
+              pkgs.ffmpeg-headless
+              pkgs.pkg-config
+              pkgs.rustPlatform.bindgenHook
+            ]
+            ++ extraPackages
+          )).overrideAttrs
+            (old: {
+              env = old.env // {
+                # kodecs-h264-reference's tests, fuzz target, and benches load OpenH264 from here,
+                # and fail without it.
+                KODECS_OPENH264 = "${openh264}/lib/libopenh264${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+              };
+            });
       in
       {
         # The quest CLI alone, to validate the tree without the full shell.
@@ -191,7 +202,9 @@
             };
 
         devShells.default = dev-shell [ ];
-        devShells.bench = dev-shell [ swole.packages.${system}.default ];
+        devShells.reference = reference-shell [ ];
+        # The nightly benches every member, kodecs-h264-reference's OpenH264 and FFmpeg included.
+        devShells.bench = reference-shell [ swole.packages.${system}.default ];
       }
     );
 }

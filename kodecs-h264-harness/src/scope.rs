@@ -5,7 +5,8 @@ use kodecs_h264::{NaluType, Parser, Profile, Unit};
 use crate::split::nal_units;
 
 /// Whether `stream` is in kodecs-h264's scope: every SPS Baseline, Main, or High profile, 4:2:0,
-/// 8-bit, and frames only; every PPS one slice group; and no slice data partitions.
+/// 8-bit, and frames only; every PPS one slice group; and no slice data partitions or SVC and
+/// MVC units, which FFmpeg skips to decode the base layer but kodecs-h264 refuses.
 ///
 /// kodecs-h264's parser refuses the other chroma formats and bit depths, field coding, and slice
 /// groups. A parameter set that fails to parse leaves the stream out, since its scope is unknown.
@@ -19,7 +20,14 @@ pub fn in_scope(stream: &[u8]) -> bool {
 			_ => false,
 		},
 		NaluType::Pps => parser.parse(nal).is_ok(),
-		NaluType::SliceDpa | NaluType::SliceDpb | NaluType::SliceDpc => false,
+		NaluType::SliceDpa
+		| NaluType::SliceDpb
+		| NaluType::SliceDpc
+		| NaluType::PrefixUnit
+		| NaluType::SubsetSps
+		| NaluType::DepthSps
+		| NaluType::SliceExt
+		| NaluType::SliceDepth => false,
 		_ => true,
 	})
 }
@@ -52,7 +60,7 @@ mod tests {
 		}
 	}
 
-	/// One out-of-scope SPS, or one data partition, takes the whole stream out.
+	/// One out-of-scope SPS, data partition, or SVC or MVC unit takes the whole stream out.
 	#[test]
 	fn out_of_scope() {
 		let stream = fixture("idr_64x64_blue_2f.h264");
@@ -82,5 +90,12 @@ mod tests {
 		let mut partitioned = stream.clone();
 		partitioned.extend_from_slice(&[0, 0, 1, 0x62, 0x80]);
 		assert!(!in_scope(&partitioned), "data partitioning");
+
+		// An MVC extension slice (type 20) and a subset SPS (type 15), each a header and a byte.
+		for (header, what) in [(0x74, "extension slice"), (0x6f, "subset SPS")] {
+			let mut extended = stream.clone();
+			extended.extend_from_slice(&[0, 0, 1, header, 0x80]);
+			assert!(!in_scope(&extended), "{what}");
+		}
 	}
 }

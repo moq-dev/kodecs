@@ -1,6 +1,6 @@
 # kodecs-h264-reference
 
-OpenH264 (upstream's build from Nix, loaded from the dev shell's `KODECS_OPENH264`) and FFmpeg's
+OpenH264 (upstream's build from Nix, loaded from the `.#reference` shell's `KODECS_OPENH264`) and FFmpeg's
 libavcodec as reference H.264 decoders for kodecs-h264, behind
 [`kodecs-h264-harness`](../kodecs-h264-harness)'s `Decoder` trait.
 Unpublished, and outside the workspace's default members, so `just ci` never runs them;

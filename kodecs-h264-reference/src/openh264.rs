@@ -1,7 +1,7 @@
-//! OpenH264's decoder, loaded at runtime from the library the Nix dev shell builds.
+//! OpenH264's decoder, loaded at runtime from the library the `.#reference` Nix shell builds.
 //!
-//! The dev shell exports the path of upstream's own OpenH264 build in `KODECS_OPENH264`, with its
-//! SIMD kernels assembled. `openh264-sys2`'s source build only manages that when NASM happens to
+//! The `.#reference` shell exports the path of upstream's own OpenH264 build in
+//! `KODECS_OPENH264`, with its SIMD kernels assembled. `openh264-sys2`'s source build only manages that when NASM happens to
 //! be on PATH the first time its build script runs, and never builds the AVX2 or ARM kernels.
 //!
 //! This calls OpenH264's C API directly rather than through the `openh264` crate, whose wrapper
@@ -183,7 +183,7 @@ impl Drop for OpenH264 {
 /// The release `openh264-sys2`'s bindings describe.
 const VERSION: (u32, u32, u32) = (2, 7, 0);
 
-/// The dev shell's OpenH264, loaded on first use.
+/// The `.#reference` shell's OpenH264, loaded on first use.
 ///
 /// # Panics
 ///
@@ -192,7 +192,7 @@ fn library() -> &'static APILoader {
 	static LIBRARY: OnceLock<APILoader> = OnceLock::new();
 	LIBRARY.get_or_init(|| {
 		let path = std::env::var_os("KODECS_OPENH264")
-			.unwrap_or_else(|| panic!("KODECS_OPENH264 is unset: run inside `nix develop`, which builds OpenH264"));
+			.unwrap_or_else(|| panic!("KODECS_OPENH264 is unset: run inside `nix develop .#reference`, which builds OpenH264"));
 		// SAFETY: OpenH264's initializers only set up its own static tables.
 		let library =
 			unsafe { APILoader::new(&path) }.unwrap_or_else(|err| panic!("loading {}: {err}", path.display()));

@@ -72,13 +72,12 @@ test: fetch
 
 # Lint and test kodecs-h264-reference, which loads OpenH264 and binds libavcodec, so the merge
 # queue leaves it to this recipe and the nightly: it checks both against the conformance
-# streams and replays the differential fuzz target's corpus.
+# streams and replays the differential fuzz target's corpus, in the flake's .#reference shell,
+# which alone builds OpenH264.
 reference: fetch
-	#!/usr/bin/env bash
-	set -euo pipefail
-	cargo clippy -p kodecs-h264-reference --all-targets --locked -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --locked
-	cargo test -p kodecs-h264-reference --all-targets --locked
+	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --locked -- -D warnings
+	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --locked
+	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --locked
 
 # Stream kodecs-v4l's V4L2 capture through the kernel's vivid
 # virtual camera (`sudo modprobe vivid` first); without one the tests fail.
@@ -192,7 +191,8 @@ ci: check test verify
 
 # Fix what the checks can fix themselves.
 fix: fetch
-	cargo clippy --fix --allow-staged --allow-dirty --workspace --all-targets --all-features
+	# No --workspace, as in `just check`: kodecs-h264-reference needs the .#reference shell.
+	cargo clippy --fix --allow-staged --allow-dirty --all-targets --all-features
 	cargo shear --fix
 	cargo sort --workspace
 	cargo fmt --all
@@ -206,9 +206,11 @@ release:
 # `just fuzz --minimize amf0` shrinks its corpus. The .#fuzz shell supplies nightly Rust
 # and cargo-fuzz (install both on Windows). `just test` replays regressions on stable.
 [positional-arguments]
-fuzz *args: fetch
+fuzz *args:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	# No fuzz target reads the H.264 conformance archives, 1.6 GB from a slow server.
+	grep -v '^h264-' inputs.txt | just fetch /dev/stdin
 	action=run
 	if [[ ${1:-} == --minimize ]]; then
 		action=cmin
@@ -255,6 +257,9 @@ fuzz *args: fetch
 		# A child finds the rustup proxy beside cargo-fuzz before searching PATH.
 		export RUSTUP_TOOLCHAIN=nightly
 		fuzz_command=(cargo fuzz)
+	elif [[ $crate == kodecs-h264-reference ]]; then
+		# Its differential target loads OpenH264 and binds libavcodec, from the .#reference shell.
+		fuzz_command=(nix develop .#reference --command "${fuzz_command[@]}")
 	fi
 	# Fat LTO drops sanitizer-coverage globals ASan references; keep symbols for reports.
 	export CARGO_PROFILE_RELEASE_LTO=false

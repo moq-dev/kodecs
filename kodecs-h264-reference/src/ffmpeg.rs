@@ -8,6 +8,7 @@ use kodecs_h264_harness::{Decoder, Error, Picture, Plane, Result};
 pub struct Ffmpeg {
 	decoder: decoder::Video,
 	frame: frame::Video,
+	strict: bool,
 }
 
 impl Ffmpeg {
@@ -52,6 +53,7 @@ impl Ffmpeg {
 		Ok(Self {
 			decoder: context.decoder().video().map_err(fail)?,
 			frame: frame::Video::empty(),
+			strict,
 		})
 	}
 }
@@ -77,6 +79,12 @@ impl Decoder for Ffmpeg {
 			Err(err) => return Err(fail(err)),
 		}
 		let frame = &self.frame;
+		// Even with every error recognized, FFmpeg outputs a picture it concealed, such as one
+		// predicted from a missing reference, only marking it.
+		// SAFETY: `frame` holds the AVFrame `receive_frame` just filled.
+		if self.strict && (frame.is_corrupt() || unsafe { (*frame.as_ptr()).decode_error_flags } != 0) {
+			return Err(Error::Decoder("FFmpeg output a damaged picture".into()));
+		}
 		if !matches!(frame.format(), Pixel::YUV420P | Pixel::YUVJ420P) {
 			return Err(Error::Unsupported(format!("FFmpeg output {:?}", frame.format())));
 		}
