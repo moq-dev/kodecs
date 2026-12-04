@@ -35,6 +35,8 @@ pub(crate) struct Encoder<'a> {
 impl<'a> Encoder<'a> {
 	/// Start encoding into the given frame buffer.
 	pub(crate) fn new(buf: &'a mut [u8]) -> Self {
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_enc_init()");
 		Self {
 			back: buf.len(),
 			buf,
@@ -53,6 +55,8 @@ impl<'a> Encoder<'a> {
 	}
 
 	fn write_front(&mut self, byte: u8) {
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_write_byte(0x{byte:x} @ 0x{:x})", self.front);
 		if self.front == self.back {
 			self.error.get_or_insert(Error::BufferTooSmall);
 			return;
@@ -62,6 +66,8 @@ impl<'a> Encoder<'a> {
 	}
 
 	fn write_back(&mut self, byte: u8) {
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_write_byte_at_end(0x{byte:x} @ 0x{:x})", self.buf.len() - self.back);
 		if self.front == self.back {
 			self.error.get_or_insert(Error::BufferTooSmall);
 			return;
@@ -96,6 +102,8 @@ impl<'a> Encoder<'a> {
 
 	/// Encode a symbol with the given cumulative frequency bounds and total.
 	pub(crate) fn encode(&mut self, bounds: Range<u32>, total: u32) {
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_encode({}, {}, {total})", bounds.start, bounds.end);
 		assert!(bounds.start < bounds.end && bounds.end <= total);
 		let unit = self.state.width / total;
 		assert_ne!(unit, 0, "frequency total exceeds the coding interval");
@@ -110,12 +118,25 @@ impl<'a> Encoder<'a> {
 
 	/// Encode a symbol in a distribution with a power-of-two total frequency.
 	pub(crate) fn encode_bin(&mut self, bounds: Range<u32>, bits: u32) {
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_encode_bin({}, {}, {bits})", bounds.start, bounds.end);
 		assert!(bits < u32::BITS);
-		self.encode(bounds, 1 << bits);
+		let total = 1 << bits;
+		assert!(bounds.start < bounds.end && bounds.end <= total);
+		let unit = self.state.width >> bits;
+		if bounds.start > 0 {
+			self.value += self.state.width - unit * (total - bounds.start);
+			self.state.width = unit * (bounds.end - bounds.start);
+		} else {
+			self.state.width -= unit * (total - bounds.end);
+		}
+		self.normalize();
 	}
 
 	/// Encode a bit whose probability of being set is 2 to the power of `-logp`.
 	pub(crate) fn bit_logp(&mut self, bit: bool, logp: u32) {
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_enc_bit_logp({}, {logp})", u8::from(bit));
 		assert!(logp < u32::BITS);
 		let split = self.state.width >> logp;
 		self.state.width -= split;
@@ -127,7 +148,12 @@ impl<'a> Encoder<'a> {
 	}
 
 	/// Encode from a descending inverse CDF ending in zero, in units of 2 to the power of `-bits`.
-	pub(crate) fn icdf(&mut self, index: usize, table: &[impl Copy + Into<u32>], bits: u32) {
+	pub(crate) fn icdf<T: Copy + Into<u32>>(&mut self, index: usize, table: &[T], bits: u32) {
+		#[cfg(feature = "ent-dump")]
+		eprintln!(
+			"ec_enc_icdf({index}, {:?}, {bits})",
+			table[..=index].iter().map(|&v| v.into()).collect::<Vec<u32>>()
+		);
 		assert!(bits < u32::BITS);
 		let unit = self.state.width >> bits;
 		assert_ne!(unit, 0, "table precision exceeds the coding interval");
@@ -145,6 +171,8 @@ impl<'a> Encoder<'a> {
 
 	/// Encode a uniform integer below `total`.
 	pub(crate) fn uint(&mut self, value: u32, total: u32) {
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_enc_uint({value}, {total})");
 		assert!(total > 1 && value < total);
 		let raw_bits = ilog(total - 1).saturating_sub(UINT_BITS);
 		let high = value >> raw_bits;
@@ -156,6 +184,8 @@ impl<'a> Encoder<'a> {
 
 	/// Encode between 1 and 25 raw bits at the back of the frame, low bit first.
 	pub(crate) fn bits(&mut self, value: u32, count: u32) {
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_enc_bits({value}, {count})");
 		assert!((1..=MAX_RAW_BITS).contains(&count) && value <= low_mask(count));
 		if self.raw_bits + count > u32::BITS {
 			while self.raw_bits >= SYMBOL_BITS {
@@ -171,6 +201,8 @@ impl<'a> Encoder<'a> {
 
 	/// Overwrite leading bits reserved with a uniform distribution.
 	pub(crate) fn patch_initial_bits(&mut self, value: u8, bits: u32) {
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_enc_patch_initial_bits({value}, {bits})");
 		let value = u32::from(value);
 		assert!(bits <= SYMBOL_BITS && value <= low_mask(bits));
 		let shift = SYMBOL_BITS - bits;
@@ -189,11 +221,23 @@ impl<'a> Encoder<'a> {
 
 	/// Shorten the frame buffer, moving any flushed raw bytes to the new end.
 	pub(crate) fn shrink(&mut self, len: usize) {
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_enc_shrink({len})");
 		let raw_bytes = self.buf.len() - self.back;
 		assert!(len >= self.front + raw_bytes && len <= self.buf.len());
 		self.buf.copy_within(self.back.., len - raw_bytes);
 		self.buf = &mut std::mem::take(&mut self.buf)[..len];
 		self.back = len - raw_bytes;
+	}
+
+	/// Count every bit of the frame as used, as when it codes silence.
+	pub(crate) fn skip_to_end(&mut self) {
+		self.state.whole_bits += 8 * self.buf.len() as u32 - self.tell();
+	}
+
+	/// The frame size in bytes.
+	pub(crate) fn len(&self) -> usize {
+		self.buf.len()
 	}
 
 	/// The number of range bytes already written at the front.
@@ -239,6 +283,16 @@ impl<'a> Encoder<'a> {
 	/// The range bytes written at the front so far, to restore after a [`Self::restore`].
 	pub(crate) fn range_written_mut(&mut self) -> &mut [u8] {
 		&mut self.buf[..self.front]
+	}
+
+	/// The raw bytes flushed at the back so far.
+	pub(crate) fn raw_written(&self) -> &[u8] {
+		&self.buf[self.back..]
+	}
+
+	/// The raw bytes flushed at the back so far, to restore after a [`Self::restore`].
+	pub(crate) fn raw_written_mut(&mut self) -> &mut [u8] {
+		&mut self.buf[self.back..]
 	}
 
 	/// The current range width, reported as the final range after encoding.
@@ -294,6 +348,8 @@ impl<'a> Encoder<'a> {
 			}
 			self.buf[last] |= self.raw as u8;
 		}
+		#[cfg(feature = "ent-dump")]
+		eprintln!("ec_enc_done(): {}", hex::encode(&*self.buf));
 		Ok(self.buf)
 	}
 }

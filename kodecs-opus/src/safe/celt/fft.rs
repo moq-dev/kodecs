@@ -38,7 +38,6 @@ impl Cpx {
 pub(super) struct FftState {
 	pub nfft: usize,
 	/// The forward transform's normalization, which only the encoder's MDCT applies.
-	#[allow(dead_code, reason = "the forward FFT uses this scale")]
 	pub scale: f32,
 	/// How many times this size halves the largest, whose twiddles every size shares; -1 for
 	/// the largest itself.

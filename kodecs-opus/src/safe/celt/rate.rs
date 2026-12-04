@@ -79,7 +79,24 @@ pub(super) fn init_caps(lm: usize, channels: usize) -> [i32; BANDS] {
 	})
 }
 
-/// How a frame's bits divide between bands, as decoded.
+/// The encoder's choices for the allocation's side information.
+pub(super) struct Choices {
+	/// The previous frame's coded bands, from which skipping takes hysteresis.
+	pub prev_coded_bands: usize,
+	/// The last band with signal worth coding.
+	pub signal_bandwidth: usize,
+	/// The first band to code with intensity stereo.
+	pub intensity: usize,
+	pub dual_stereo: bool,
+}
+
+/// Which way the allocation's skip, intensity, and dual stereo decisions go.
+pub(super) enum Signal<'c, 'a> {
+	Decode(&'c mut range::Decoder<'a>),
+	Encode(&'c mut range::Encoder<'a>, Choices),
+}
+
+/// How a frame's bits divide between bands, as coded.
 pub(super) struct Allocation {
 	/// One past the last band coded with PVQ.
 	pub coded_bands: usize,
@@ -96,11 +113,11 @@ pub(super) struct Allocation {
 	pub fine_priority: [i32; BANDS],
 }
 
-/// Interpolate the allocation tables to `total` eighth bits, decoding the skip, intensity,
-/// and dual stereo parameters.
+/// Interpolate the allocation tables to `total` eighth bits, coding the skip, intensity, and
+/// dual stereo parameters.
 #[allow(
 	clippy::too_many_arguments,
-	reason = "mirrors libopus's clt_compute_allocation, which the decoder calls once"
+	reason = "mirrors libopus's clt_compute_allocation, which encoder and decoder call once"
 )]
 pub(super) fn compute_allocation(
 	start: usize,
@@ -111,7 +128,7 @@ pub(super) fn compute_allocation(
 	total: i32,
 	channels: usize,
 	lm: usize,
-	dec: &mut range::Decoder,
+	signal: Signal,
 ) -> Allocation {
 	let c = channels as i32;
 	let lm_i = lm as i32;
@@ -220,7 +237,7 @@ pub(super) fn compute_allocation(
 		channels,
 		lm,
 	}
-	.run(dec)
+	.run(signal)
 }
 
 /// The inputs of libopus's `interp_bits2pulses`.
@@ -241,7 +258,7 @@ struct Interp<'a> {
 }
 
 impl Interp<'_> {
-	fn run(self, dec: &mut range::Decoder) -> Allocation {
+	fn run(self, mut signal: Signal) -> Allocation {
 		let Self {
 			start,
 			end,
@@ -322,7 +339,24 @@ impl Interp<'_> {
 			// Only a band above its threshold codes a skip decision; others are force-skipped,
 			// which guarantees bits for the flag.
 			if band_bits >= thresh[j].max(alloc_floor + (1 << BITRES)) {
-				if dec.bit_logp(1) {
+				let keep = match &mut signal {
+					Signal::Decode(dec) => dec.bit_logp(1),
+					Signal::Encode(enc, choices) => {
+						// The only choice here the bitstream doesn't dictate: hysteresis keeps
+						// bands from flickering in and out, short of folding too deep.
+						let depth_threshold = match coded_bands {
+							18.. if j < choices.prev_coded_bands => 7,
+							18.. => 9,
+							_ => 0,
+						};
+						let keep = coded_bands <= start + 2
+							|| (band_bits > (depth_threshold * band_width) << lm << BITRES >> 4
+								&& j <= choices.signal_bandwidth);
+						enc.bit_logp(keep, 1);
+						keep
+					}
+				};
+				if keep {
 					break;
 				}
 				// A bit was spent to skip this band.
@@ -345,16 +379,28 @@ impl Interp<'_> {
 			coded_bands -= 1;
 		}
 
-		let intensity = if intensity_rsv > 0 {
-			start + dec.uint((coded_bands + 1 - start) as u32) as usize
-		} else {
-			0
+		let intensity_total = (coded_bands + 1 - start) as u32;
+		let intensity = match &mut signal {
+			_ if intensity_rsv <= 0 => 0,
+			Signal::Decode(dec) => start + dec.uint(intensity_total) as usize,
+			Signal::Encode(enc, choices) => {
+				let intensity = choices.intensity.min(coded_bands);
+				enc.uint((intensity - start) as u32, intensity_total);
+				intensity
+			}
 		};
 		if intensity <= start {
 			total += dual_stereo_rsv;
 			dual_stereo_rsv = 0;
 		}
-		let dual_stereo = dual_stereo_rsv > 0 && dec.bit_logp(1);
+		let dual_stereo = dual_stereo_rsv > 0
+			&& match &mut signal {
+				Signal::Decode(dec) => dec.bit_logp(1),
+				Signal::Encode(enc, choices) => {
+					enc.bit_logp(choices.dual_stereo, 1);
+					choices.dual_stereo
+				}
+			};
 
 		// Allocate the remaining bits.
 		let mut left = total - psum;

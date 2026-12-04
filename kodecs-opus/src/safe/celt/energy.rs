@@ -1,7 +1,8 @@
-//! Decoding band energies, from libopus's celt/quant_bands.c and celt/laplace.c.
+//! Coding band energies, from libopus's celt/quant_bands.c and celt/laplace.c.
 //! Copyright (c) 2007-2008 CSIRO, 2007-2009 Xiph.Org Foundation, and 2007-2009 Jean-Marc
 //! Valin.
 
+use super::coder::Snapshot;
 use super::math;
 use super::BANDS;
 use crate::safe::range;
@@ -81,6 +82,47 @@ const SMALL_ENERGY_ICDF: [u8; 3] = [2, 1, 0];
 const LAPLACE_MINP: u32 = 1;
 const LAPLACE_NMIN: u32 = 16;
 
+/// The probability of +1 (and of -1) beyond the minimum, given the probability `fs0` of zero.
+fn laplace_freq1(fs0: u32, decay: u32) -> u32 {
+	let ft = 32768 - LAPLACE_MINP * (2 * LAPLACE_NMIN) - fs0;
+	(ft * (16384 - decay)) >> 15
+}
+
+/// Encode `value` with the Laplace-like distribution `laplace_decode` reads, clamping it to
+/// the largest magnitude the distribution codes.
+fn laplace_encode(enc: &mut range::Encoder, value: &mut i32, mut fs: u32, decay: u32) {
+	let mut fl = 0;
+	let mut val = *value;
+	if val != 0 {
+		let s = -i32::from(val < 0);
+		val = (val + s) ^ s;
+		fl = fs;
+		fs = laplace_freq1(fs, decay);
+		// Search the decaying part of the distribution.
+		let mut i = 1;
+		while fs > 0 && i < val {
+			fs *= 2;
+			fl += fs + 2 * LAPLACE_MINP;
+			fs = (fs * decay) >> 15;
+			i += 1;
+		}
+		if fs == 0 {
+			// Everything beyond has probability LAPLACE_MINP.
+			let ndi_max = (32768 - fl + LAPLACE_MINP - 1) as i32;
+			let ndi_max = (ndi_max - s) >> 1;
+			let di = (val - i).min(ndi_max - 1);
+			fl += ((2 * di + 1 + s) as u32) * LAPLACE_MINP;
+			fs = LAPLACE_MINP.min(32768 - fl);
+			*value = (i + di + s) ^ s;
+		} else {
+			fs += LAPLACE_MINP;
+			fl += fs & !(s as u32);
+		}
+		debug_assert!(fl + fs <= 32768 && fs > 0);
+	}
+	enc.encode_bin(fl..fl + fs, 15);
+}
+
 /// Decode a value with a Laplace-like distribution: `fs` is the probability of zero and
 /// `decay` the geometric decay, both in Q15.
 fn laplace_decode(dec: &mut range::Decoder, mut fs: u32, decay: u32) -> i32 {
@@ -91,8 +133,7 @@ fn laplace_decode(dec: &mut range::Decoder, mut fs: u32, decay: u32) -> i32 {
 	if fm >= fs {
 		val += 1;
 		fl = fs;
-		let ft = 32768 - LAPLACE_MINP * (2 * LAPLACE_NMIN) - fs;
-		fs = ((ft * (16384 - decay)) >> 15) + LAPLACE_MINP;
+		fs = laplace_freq1(fs, decay) + LAPLACE_MINP;
 		// Search the decaying part of the distribution.
 		while fs > LAPLACE_MINP && fm >= fl + 2 * fs {
 			fs *= 2;
@@ -214,6 +255,372 @@ pub(super) fn unquant_finalise(
 				bits_left -= 1;
 			}
 			i += 1;
+		}
+	}
+}
+
+/// How the coarse energy of a frame is coded.
+pub(super) struct Coarse<'a> {
+	pub start: usize,
+	pub end: usize,
+	/// One past the last band with real energy.
+	pub eff_end: usize,
+	/// Each band's log2 amplitude, relative to its mean.
+	pub band_log_e: &'a [f32; 2 * BANDS],
+	/// The frame's size in bits.
+	pub budget: i32,
+	pub channels: usize,
+	pub lm: usize,
+	pub available_bytes: i32,
+	pub force_intra: bool,
+	/// Try intra coding too and keep whichever codes better.
+	pub two_pass: bool,
+	/// Expected packet loss, in percent.
+	pub loss_rate: i32,
+}
+
+/// The squared change in each band's log2 energy since the last frame, capped at 200.
+fn loss_distortion(e: &[f32; 2 * BANDS], old: &[f32; 2 * BANDS], start: usize, end: usize, channels: usize) -> f32 {
+	let mut dist = 0.0f32;
+	for c in 0..channels {
+		for i in start..end {
+			let d = e[i + c * BANDS] - old[i + c * BANDS];
+			dist += d * d;
+		}
+	}
+	math::min(200.0, dist)
+}
+
+/// Encode the coarse energy of bands `start..end`, updating `old` to the quantized energy and
+/// `error` to what is left for fine quantization. `delayed_intra` tracks how much a lost
+/// frame would hurt, which decides when intra coding pays off.
+pub(super) fn quant_coarse(
+	coarse: &Coarse,
+	old: &mut [f32; 2 * BANDS],
+	error: &mut [f32; 2 * BANDS],
+	delayed_intra: &mut f32,
+	enc: &mut range::Encoder,
+) {
+	let &Coarse {
+		start,
+		end,
+		eff_end,
+		band_log_e,
+		budget,
+		channels,
+		lm,
+		available_bytes,
+		force_intra,
+		loss_rate,
+		..
+	} = coarse;
+	let c = channels as i32;
+	let bands = (end - start) as i32;
+	let mut two_pass = coarse.two_pass;
+	let mut intra =
+		force_intra || (!two_pass && *delayed_intra > (2 * c * bands) as f32 && available_bytes > bands * c);
+	let intra_bias = (budget as f32 * *delayed_intra * loss_rate as f32 / (c * 512) as f32) as i32;
+	let new_distortion = loss_distortion(band_log_e, old, start, eff_end, channels);
+
+	if enc.tell() as i32 + 3 > budget {
+		two_pass = false;
+		intra = false;
+	}
+
+	let mut max_decay = 16.0f32;
+	if end - start > 10 {
+		max_decay = math::min(max_decay, 0.125 * available_bytes as f32);
+	}
+	let start_state = enc.checkpoint();
+	let start_bytes = enc.range_bytes();
+	let mut old_intra = *old;
+	let mut error_intra = *error;
+	let mut badness1 = 0;
+	if two_pass || intra {
+		badness1 = quant_coarse_pass(coarse, &mut old_intra, &mut error_intra, true, max_decay, enc);
+	}
+
+	if !intra {
+		let tell_intra = enc.tell_frac() as i32;
+		let intra_state = Snapshot::take(enc, start_bytes);
+		enc.restore(&start_state);
+		let badness2 = quant_coarse_pass(coarse, old, error, false, max_decay, enc);
+		if two_pass
+			&& (badness1 < badness2 || (badness1 == badness2 && enc.tell_frac() as i32 + intra_bias > tell_intra))
+		{
+			intra_state.restore(enc);
+			*old = old_intra;
+			*error = error_intra;
+			intra = true;
+		}
+	} else {
+		*old = old_intra;
+		*error = error_intra;
+	}
+
+	*delayed_intra = if intra {
+		new_distortion
+	} else {
+		PRED_COEF[lm] * PRED_COEF[lm] * *delayed_intra + new_distortion
+	};
+}
+
+/// One coarse energy encode, intra or predicted from `old`, returning how far the coded
+/// values strayed from the wanted ones for lack of bits.
+fn quant_coarse_pass(
+	coarse: &Coarse,
+	old: &mut [f32; 2 * BANDS],
+	error: &mut [f32; 2 * BANDS],
+	intra: bool,
+	max_decay: f32,
+	enc: &mut range::Encoder,
+) -> i32 {
+	let &Coarse {
+		start,
+		end,
+		band_log_e,
+		budget,
+		channels,
+		lm,
+		..
+	} = coarse;
+	if enc.tell() as i32 + 3 <= budget {
+		enc.bit_logp(intra, 3);
+	}
+	let prob_model = &E_PROB_MODEL[lm][usize::from(intra)];
+	let (coef, beta) = if intra {
+		(0.0, BETA_INTRA)
+	} else {
+		(PRED_COEF[lm], BETA_COEF[lm])
+	};
+	let mut badness = 0;
+	let mut prev = [0.0f32; 2];
+	for i in start..end {
+		for (c, prev) in prev.iter_mut().enumerate().take(channels) {
+			let band = i + c * BANDS;
+			let x = band_log_e[band];
+			let old_e = math::max(-9.0, old[band]);
+			let f = x - coef * old_e - *prev;
+			// Rounding to nearest is really important here.
+			let mut qi = math::floor_int(0.5 + f);
+			let decay_bound = math::max(-28.0, old[band]) - max_decay;
+			// Keep the energy from falling too fast, as for single-bin bands.
+			if qi < 0 && x < decay_bound {
+				qi += (decay_bound - x) as i32;
+				qi = qi.min(0);
+			}
+			let qi0 = qi;
+			// Short of bits for every band's energy, assume something safe.
+			let tell = enc.tell() as i32;
+			let bits_left = budget - tell - 3 * channels as i32 * (end - i) as i32;
+			if i != start && bits_left < 30 {
+				if bits_left < 24 {
+					qi = qi.min(1);
+				}
+				if bits_left < 16 {
+					qi = qi.max(-1);
+				}
+			}
+			if budget - tell >= 15 {
+				let pi = 2 * i.min(20);
+				laplace_encode(
+					enc,
+					&mut qi,
+					u32::from(prob_model[pi]) << 7,
+					u32::from(prob_model[pi + 1]) << 6,
+				);
+			} else if budget - tell >= 2 {
+				qi = qi.clamp(-1, 1);
+				enc.icdf(((2 * qi) ^ -i32::from(qi < 0)) as usize, &SMALL_ENERGY_ICDF, 2);
+			} else if budget - tell >= 1 {
+				qi = qi.min(0);
+				enc.bit_logp(qi != 0, 1);
+			} else {
+				qi = -1;
+			}
+			error[band] = f - qi as f32;
+			badness += (qi0 - qi).abs();
+			let q = qi as f32;
+			old[band] = coef * old_e + *prev + q;
+			*prev = *prev + q - beta * q;
+		}
+	}
+	badness
+}
+
+/// Encode the fine energy bits `fine_quant` allocates to each band.
+pub(super) fn quant_fine(
+	start: usize,
+	end: usize,
+	old: &mut [f32; 2 * BANDS],
+	error: &mut [f32; 2 * BANDS],
+	fine_quant: &[i32; BANDS],
+	enc: &mut range::Encoder,
+	channels: usize,
+) {
+	for (i, &bits) in fine_quant.iter().enumerate().take(end).skip(start) {
+		if bits <= 0 {
+			continue;
+		}
+		if enc.tell() as i32 + channels as i32 * bits > enc.len() as i32 * 8 {
+			continue;
+		}
+		let levels = 1 << bits;
+		for c in 0..channels {
+			let band = i + c * BANDS;
+			let q2 = math::floor_int((error[band] + 0.5) * levels as f32).clamp(0, levels - 1);
+			enc.bits(q2 as u32, bits as u32);
+			// libopus then scales by a previous quantizer step only its extended precision
+			// layer has; here it is one.
+			let offset = (q2 as f32 + 0.5) * (1 << (14 - bits)) as f32 * (1.0 / 16384.0) - 0.5;
+			old[band] += offset;
+			error[band] -= offset;
+		}
+	}
+}
+
+/// Spend the bits left after the spectrum on one more fine energy bit per band, by priority.
+#[allow(
+	clippy::too_many_arguments,
+	reason = "mirrors libopus's quant_energy_finalise, which the encoder calls once"
+)]
+pub(super) fn quant_finalise(
+	start: usize,
+	end: usize,
+	old: &mut [f32; 2 * BANDS],
+	error: &mut [f32; 2 * BANDS],
+	fine_quant: &[i32; BANDS],
+	fine_priority: &[i32; BANDS],
+	mut bits_left: i32,
+	enc: &mut range::Encoder,
+	channels: usize,
+) {
+	for prio in 0..2 {
+		let mut i = start;
+		while i < end && bits_left >= channels as i32 {
+			if fine_quant[i] >= MAX_FINE_BITS || fine_priority[i] != prio {
+				i += 1;
+				continue;
+			}
+			for c in 0..channels {
+				let band = i + c * BANDS;
+				let q2 = u32::from(error[band] >= 0.0);
+				enc.bits(q2, 1);
+				let offset = (q2 as f32 - 0.5) * (1 << (14 - fine_quant[i] - 1)) as f32 * (1.0 / 16384.0);
+				old[band] += offset;
+				error[band] -= offset;
+				bits_left -= 1;
+			}
+			i += 1;
+		}
+	}
+}
+
+/// Convert band amplitudes to log2, relative to each band's mean, with bands from `eff_end`
+/// to `end` silent.
+pub(super) fn amp2log2(
+	eff_end: usize,
+	end: usize,
+	band_e: &[f32; 2 * BANDS],
+	band_log_e: &mut [f32; 2 * BANDS],
+	channels: usize,
+) {
+	for c in 0..channels {
+		for i in 0..eff_end {
+			band_log_e[i + c * BANDS] = math::log2(band_e[i + c * BANDS]) - E_MEANS[i];
+		}
+		band_log_e[c * BANDS + eff_end..c * BANDS + end].fill(-14.0);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::safe::range;
+
+	/// The decoder reproduces the encoder's quantized energies exactly through coarse, fine,
+	/// and final quantization, intra or predicted, and they land near the targets.
+	#[test]
+	fn quantized_energies_decode_to_the_encoders() {
+		let mut seed = 3u32;
+		let mut random = move || {
+			seed = math::lcg_rand(seed);
+			(seed >> 8) as f32 / (1 << 23) as f32 - 1.0
+		};
+		for (channels, lm, force_intra, bytes) in [
+			(1, 3, true, 100),
+			(2, 3, false, 160),
+			(1, 0, false, 40),
+			(2, 2, false, 12),
+		] {
+			let mut enc_old = [0.0f32; 2 * BANDS];
+			let mut dec_old = [0.0f32; 2 * BANDS];
+			let mut delayed_intra = 1.0;
+			for frame in 0..4 {
+				let mut target = [0.0f32; 2 * BANDS];
+				for t in target.iter_mut() {
+					*t = 4.0 * random() + frame as f32;
+				}
+				let mut buf = vec![0u8; bytes];
+				let mut enc = range::Encoder::new(&mut buf);
+				let mut error = [0.0f32; 2 * BANDS];
+				let coarse = Coarse {
+					start: 0,
+					end: BANDS,
+					eff_end: BANDS,
+					band_log_e: &target,
+					budget: bytes as i32 * 8,
+					channels,
+					lm,
+					available_bytes: bytes as i32,
+					force_intra,
+					two_pass: true,
+					loss_rate: 0,
+				};
+				quant_coarse(&coarse, &mut enc_old, &mut error, &mut delayed_intra, &mut enc);
+				let fine_quant: [i32; BANDS] = std::array::from_fn(|i| (i % 3) as i32);
+				let fine_priority: [i32; BANDS] = std::array::from_fn(|i| (i % 2) as i32);
+				quant_fine(0, BANDS, &mut enc_old, &mut error, &fine_quant, &mut enc, channels);
+				let bits_left = bytes as i32 * 8 - enc.tell() as i32;
+				quant_finalise(
+					0,
+					BANDS,
+					&mut enc_old,
+					&mut error,
+					&fine_quant,
+					&fine_priority,
+					bits_left,
+					&mut enc,
+					channels,
+				);
+				let packet = enc.finish().expect("fits").to_vec();
+
+				let mut dec = range::Decoder::new(&packet);
+				let intra = dec.bit_logp(3);
+				unquant_coarse(0, BANDS, &mut dec_old, intra, &mut dec, channels, lm);
+				unquant_fine(0, BANDS, &mut dec_old, &fine_quant, &mut dec, channels);
+				let bits_left = bytes as i32 * 8 - dec.tell() as i32;
+				unquant_finalise(
+					0,
+					BANDS,
+					&mut dec_old,
+					&fine_quant,
+					&fine_priority,
+					bits_left,
+					&mut dec,
+					channels,
+				);
+				assert_eq!(
+					&dec_old[..channels * BANDS],
+					&enc_old[..channels * BANDS],
+					"frame {frame}"
+				);
+				if bytes >= 100 {
+					for (i, (&q, &t)) in enc_old.iter().zip(&target).take(channels * BANDS).enumerate() {
+						assert!((q - t).abs() <= 0.5 + 1e-4, "band {i}: {q} for {t}");
+					}
+				}
+			}
 		}
 	}
 }
