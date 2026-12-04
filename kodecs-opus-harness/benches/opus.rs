@@ -9,7 +9,7 @@
 use std::fmt;
 
 use kodecs_opus_harness::stream::{SPECS, Spec};
-use kodecs_opus_harness::{Decode, Encode, Implementation, MAX_FRAME, Version};
+use kodecs_opus_harness::{Decode, Encode, Implementation, MAX_FRAME};
 use swole::bench;
 
 #[derive(Clone, Copy)]

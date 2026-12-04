@@ -22,23 +22,15 @@ fn main() {
 	let out = PathBuf::from(env("OUT_DIR"));
 	let target = Target::new();
 
-	for (version, var, extra) in [
-		// Configure's defaults from 1.5 on.
-		(
-			"1.6.1",
-			"LIBOPUS_1_6_1",
-			&[
-				("FLOAT_APPROX", "1"),
-				("ENABLE_RES24", "1"),
-				("DISABLE_DEBUG_FLOAT", "1"),
-			][..],
-		),
-	] {
-		let name = format!("libopus-{version}");
-		let src = inputs.unpacked(&name);
-		let library = target.libopus(&src, &out.join(&name), version, extra);
-		println!("cargo:rustc-env={var}={}", library.display());
-	}
+	// Configure's defaults from 1.5 on.
+	let extra = [
+		("FLOAT_APPROX", "1"),
+		("ENABLE_RES24", "1"),
+		("DISABLE_DEBUG_FLOAT", "1"),
+	];
+	let src = inputs.unpacked("libopus-1.6.1");
+	let library = target.libopus(&src, &out.join("libopus-1.6.1"), "1.6.1", &extra);
+	println!("cargo:rustc-env=LIBOPUS_1_6_1={}", library.display());
 
 	// opus_compare is a program of its own; configure builds it with the library's flags.
 	let manifest = manifest_dir.join("opus_compare.manifest");
