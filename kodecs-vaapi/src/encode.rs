@@ -280,7 +280,6 @@ pub struct Encoder {
 
 	// Drop order: encode resources before the display they belong to.
 	coded: EncCodedBuffer,
-	coded_size: usize,
 	context: Rc<Context>,
 	_va_config: VaConfig,
 	display: Arc<Display>,
@@ -395,9 +394,8 @@ impl Encoder {
 			.create_context::<()>(&va_config, size.0, size.1, None, true)
 			.map_err(|e| anyhow::anyhow!("create VA context: {e:?}"))?;
 
-		let coded_size = coded_size(config.bitrate);
 		let coded = context
-			.create_enc_coded(coded_size)
+			.create_enc_coded(coded_size(size))
 			.map_err(|e| anyhow::anyhow!("create coded buffer: {e:?}"))?;
 
 		let input = make_surface(&display, (config.width, config.height))?;
@@ -432,7 +430,6 @@ impl Encoder {
 			reset_rate_control: false,
 			rate_control,
 			coded,
-			coded_size,
 			context,
 			_va_config: va_config,
 			display,
@@ -446,6 +443,9 @@ impl Encoder {
 	///
 	/// Fails when `nv12` is shorter than a frame at the encoder's size, when the
 	/// driver has no NV12 image format, and when the upload or the encode fails.
+	/// A picture that overflows the coded buffer fails too, rather than return
+	/// a truncated one; the frame is dropped and the next call predicts from
+	/// the picture before it.
 	pub fn encode_nv12(&mut self, nv12: &[u8], keyframe: bool) -> anyhow::Result<Vec<u8>> {
 		let format = self
 			.nv12
@@ -481,7 +481,8 @@ impl Encoder {
 	///
 	/// Fails when the driver refuses to import the buffer (an unsupported
 	/// modifier or layout), when the device has no video processor and the
-	/// buffer needs one, and when the encode itself fails. The encoder stays
+	/// buffer needs one, and when the encode itself fails, as
+	/// [`encode_nv12`](Self::encode_nv12) does on an overflow. The encoder stays
 	/// usable after a refused import, so a caller can fall back to
 	/// [`encode_nv12`](Self::encode_nv12) for the same frame.
 	pub fn encode_dmabuf(&mut self, buffer: DmaBuf, keyframe: bool) -> anyhow::Result<Vec<u8>> {
@@ -529,21 +530,10 @@ impl Encoder {
 	///
 	/// # Errors
 	///
-	/// Fails for a bitrate of zero, and when a larger coded buffer for the new
-	/// rate cannot be allocated, in which case the old rate stays.
+	/// Fails for a bitrate of zero, in which case the old rate stays.
 	pub fn set_bitrate(&mut self, bitrate: u32) -> anyhow::Result<()> {
 		if bitrate == 0 {
 			anyhow::bail!("a bitrate of zero");
-		}
-		let size = coded_size(bitrate);
-		if size > self.coded_size {
-			// A higher rate can produce a picture larger than the buffer sized for
-			// the old one, and a truncated picture is corrupt rather than short.
-			self.coded = self
-				.context
-				.create_enc_coded(size)
-				.map_err(|e| anyhow::anyhow!("create coded buffer: {e:?}"))?;
-			self.coded_size = size;
 		}
 		if bitrate != self.config.bitrate {
 			self.reset_rate_control = true;
@@ -672,12 +662,22 @@ impl Encoder {
 
 	fn read_coded(&self) -> anyhow::Result<Vec<u8>> {
 		let mapped = MappedCodedBuffer::new(&self.coded).map_err(|e| anyhow::anyhow!("map coded buffer: {e:?}"))?;
-		let mut out = Vec::new();
-		for segment in mapped.iter() {
-			out.extend_from_slice(segment.buf);
-		}
-		Ok(out)
+		concat_coded(mapped.iter().map(|segment| (segment.status, segment.buf)))
 	}
+}
+
+/// Joins the coded segments, refusing a picture a driver reports it cut off at
+/// the end of the coded buffer: a decoder would show garbage and predict from
+/// it. radeonsi reports no such cut, which [`coded_size`] leaves no room for.
+fn concat_coded<'a>(segments: impl IntoIterator<Item = (u32, &'a [u8])>) -> anyhow::Result<Vec<u8>> {
+	let mut out = Vec::new();
+	for (status, buf) in segments {
+		if status & crate::bindings::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK != 0 {
+			anyhow::bail!("the coded picture overflowed its buffer");
+		}
+		out.extend_from_slice(buf);
+	}
+	Ok(out)
 }
 
 /// The frame sizes a driver encodes a codec at, as [`probe`] reports them.
@@ -872,9 +872,19 @@ fn hrd_size(bitrate: u32, framerate: u32) -> u32 {
 	(u64::from(bitrate) * u64::from(HRD_FRAMES) / u64::from(framerate.max(1))).min(u64::from(u32::MAX)) as u32
 }
 
-/// Returns the coded buffer size in bytes for `bitrate`: two seconds of it, and at least 1.5 MB.
-fn coded_size(bitrate: u32) -> usize {
-	(bitrate as usize / 4).max(1_500_000)
+/// Returns the coded buffer size in bytes for a `size` picture: twice its raw
+/// NV12 macroblocks plus 64 KiB of headers, as FFmpeg sizes it.
+///
+/// No bitrate bounds a picture: rate control lets one run over, and a driver
+/// that runs out of buffer can return the truncated picture as if whole, as
+/// radeonsi does. A 4K noise keyframe at QP 8 codes to about 15 MB, inside
+/// this 25 MB.
+fn coded_size(size: (u32, u32)) -> usize {
+	let (width, height) = (
+		size.0.next_multiple_of(16) as usize,
+		size.1.next_multiple_of(16) as usize,
+	);
+	3 * width * height + (1 << 16)
 }
 
 /// Returns whether the VA fourcc `fourcc` is packed RGB, which has no YUV matrix of its own.
@@ -1591,6 +1601,51 @@ mod tests {
 					);
 				}
 			}
+		}
+	}
+
+	/// A picture the driver cut off at the end of the coded buffer is refused,
+	/// whichever segment says so, and segments are joined in order otherwise.
+	#[test]
+	fn a_truncated_picture_is_refused() {
+		let joined = concat_coded([(0, &[1, 2][..]), (0, &[3][..])]).expect("no overflow");
+		assert_eq!(joined, [1, 2, 3]);
+
+		let overflow = crate::bindings::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK;
+		for statuses in [[overflow, 0], [0, overflow | 1]] {
+			let segments = statuses.into_iter().zip([&[1u8][..], &[2u8][..]]);
+			concat_coded(segments).expect_err("an overflow is refused");
+		}
+	}
+
+	/// The worst picture there is, noise as a keyframe at a low QP, fits the
+	/// coded buffer whole: radeonsi would return a cut-off one as if complete.
+	#[test]
+	#[ignore = "requires a VA-API render node and FFmpeg"]
+	fn a_noise_keyframe_at_a_low_qp_decodes_whole() {
+		let (width, height) = (1920, 1080);
+		let mut seed = 0x2545_f491_u32;
+		let noise: Vec<u8> = (0..width * height * 3 / 2)
+			.map(|_| {
+				seed ^= seed << 13;
+				seed ^= seed >> 17;
+				seed ^= seed << 5;
+				seed as u8
+			})
+			.collect();
+		for codec in CODECS {
+			let mut encoder = encoder(Config {
+				codec,
+				qp: 1..=8,
+				..Config::new(width, height, 30, 2_000_000, NonZeroU32::new(30).unwrap())
+			});
+			let unit = encoder.encode_nv12(&noise, true).expect("encode");
+			// Past the 1.5 MB the buffer used to be, so this checks the sizing.
+			assert!(unit.len() > 2_000_000, "{codec:?}: only {} bytes", unit.len());
+			let decoded = ffmpeg_decode(codec, &unit, "noise");
+			assert_eq!(decoded.len(), noise.len(), "{codec:?}: ffmpeg decoded a different size");
+			let psnr = luma_psnr(&noise, &decoded, width, height);
+			assert!(psnr > 40.0, "{codec:?}: decoded at {psnr:.1} dB");
 		}
 	}
 

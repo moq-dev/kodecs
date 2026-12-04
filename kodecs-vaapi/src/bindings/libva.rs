@@ -221,6 +221,7 @@ pub const VA_SLICE_DATA_FLAG_ALL: u32 = 0;
 pub const VA_PICTURE_H264_INVALID: u32 = 1;
 pub const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 8;
 pub const VA_PICTURE_H264_LONG_TERM_REFERENCE: u32 = 16;
+pub const VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK: u32 = 512;
 #[doc = " @name vaExportSurfaceHandle() flags\n\n @{\n/\n/** Export surface to be read by external API."]
 pub const VA_EXPORT_SURFACE_READ_ONLY: u32 = 1;
 #[doc = " Export surface with composed layers.\n\n For example, NV12 surfaces should be exported as a single NV12\n composed object."]
