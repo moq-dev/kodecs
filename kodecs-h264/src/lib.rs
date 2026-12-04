@@ -1,12 +1,15 @@
 #![warn(missing_docs)]
 
-//! H.264 bitstream syntax for progressive 8-bit 4:2:0 streams: NAL units, sequence parameter
-//! sets with their VUI and HRD, picture parameter sets, and slice headers, read and written.
+//! H.264 bitstream syntax: NAL units, sequence parameter sets with their VUI and HRD, picture
+//! parameter sets, and slice headers, read and written.
 //!
-//! Section numbers refer to ITU-T H.264 (08/2024). Parsing refuses malformed input, and input
-//! beyond its level's limits or the supported scope, with an [`Error`] instead of panicking,
-//! since a bitstream is untrusted. [`SpsMetadata`] reads catalog fields from any SPS,
-//! interlaced and high bit depth included.
+//! Section numbers refer to ITU-T H.264 (08/2024). The parsers take frames and fields (PAFF and
+//! MBAFF), 4:0:0 to 4:4:4, and bit depths up to 14, as timestamp derivation and remuxing need.
+//! They refuse malformed input, frames larger than their level allows, slice groups, and the SVC
+//! and MVC extensions with an [`Error`] instead of panicking, since a bitstream is untrusted.
+//! [`Sps::check_decoder_scope`] tells a decoder whether a sequence is progressive 8-bit 4:2:0
+//! within its level. [`SpsMetadata`] reads catalog fields from any SPS, keeping them when its
+//! VUI is damaged.
 //!
 //! ```
 //! // libx264's Constrained Baseline SPS for 64x64 pictures at 30 fps.
@@ -33,12 +36,21 @@ pub use syntax::*;
 mod tests {
 	use super::*;
 
-	/// The streams under `tests/data`, from libx264 and openh264.
-	pub(crate) const FIXTURES: [&str; 6] = [
+	/// The streams under `tests/data`: from libx264 and openh264, and the headers of a 1080i
+	/// broadcast capture, `kyrion_1080i_headers.h264`, whose slices keep 40 bytes each.
+	pub(crate) const FIXTURES: [&str; 14] = [
 		"bframes_64x64_pattern_30f.h264",
+		"gray_64x64_4f.h264",
+		"high10_64x64_6f.h264",
+		"high422_interlaced_64x64_6f.h264",
+		"high444_cqm_64x64_6f.h264",
+		"high444_lossless_64x64_2f.h264",
 		"idr_64x64_blue_2f.h264",
+		"kyrion_1080i_headers.h264",
 		"main_64x64_yellow_5f.h264",
 		"main_poc0_64x64_pattern_5f.h264",
+		"mbaff_64x64_8f.h264",
+		"overlevel_512x16_4f.h264",
 		"seq_100x66_pattern_5f.h264",
 		"seq_64x64_pattern_5f.h264",
 	];

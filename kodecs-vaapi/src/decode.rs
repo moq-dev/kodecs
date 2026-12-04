@@ -457,8 +457,8 @@ impl H264 {
 			nalus += 1;
 			let nal = nalu.header;
 			match nal.type_ {
-				// Data partition A fails to parse, since VA-API has no way to decode it.
-				NaluType::Sps | NaluType::Pps | NaluType::Slice | NaluType::SliceIdr | NaluType::SliceDpa => {}
+				NaluType::Sps | NaluType::Pps | NaluType::Slice | NaluType::SliceIdr => {}
+				NaluType::SliceDpa => bail!("H.264 data partitioning is outside what VA-API decodes"),
 				// Data partitions B and C, and the SVC and MVC extensions, carry nothing the base
 				// layer decodes.
 				other => {
@@ -475,16 +475,29 @@ impl H264 {
 				.parser
 				.next(&mut sent)
 				.map_err(|e| match e {
-					kodecs_h264::Error::Unsupported => anyhow!(
-						"{:?} NAL unit: {e}: only progressive 8-bit 4:2:0 up to High profile decodes",
-						nal.type_
-					),
+					kodecs_h264::Error::Unsupported => anyhow!("{:?} NAL unit: {e}: {SCOPE}", nal.type_),
 					e => anyhow!(e).context(format!("parse a {:?} NAL unit", nal.type_)),
 				})?
 				.expect("the unit framed above");
-			let Unit::Slice(header) = unit else {
-				continue;
+			let header = match unit {
+				// The parser takes sequences the decoder doesn't, so the SPS fails here.
+				Unit::Sps(id) => {
+					check_scope(self.parser.sps(id).expect("the SPS just stored"))?;
+					continue;
+				}
+				Unit::Slice(header) => header,
+				_ => continue,
 			};
+			// A refused SPS stays stored under its id, so its slices fail here too.
+			let sps = self
+				.parser
+				.pps(header.pps_id)
+				.and_then(|pps| self.parser.sps(pps.sps_id))
+				.expect("the parameter sets the slice parsed against");
+			check_scope(sps).with_context(|| format!("decode a {:?} NAL unit", nal.type_))?;
+			if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
+				bail!("H.264 {:?} slice: {SCOPE}", header.slice_type);
+			}
 			// The slice data handed to the driver starts at the NAL header and ends before the padding.
 			let start = nalu.payload.as_ptr() as usize - before.as_ptr() as usize - 1;
 			let data = before[start..start + 1 + nalu.payload.len()].to_vec();
@@ -792,15 +805,16 @@ impl H264 {
 	) -> anyhow::Result<(DpbPicRefList<'a, Handle>, DpbPicRefList<'a, Handle>)> {
 		// MaxPicNum, which for a frame is MaxFrameNum.
 		let max_pic_num = max_frame_num(sps) as i32;
+		// `submit` refused SP and SI slices.
 		let list0 = match hdr.slice_type {
 			SliceType::P => self.modify_ref_pic_list(pic, hdr, false, &lists.ref_pic_list_p0, max_pic_num)?,
 			SliceType::B => self.modify_ref_pic_list(pic, hdr, false, &lists.ref_pic_list_b0, max_pic_num)?,
-			SliceType::I => Vec::new(),
+			SliceType::I | SliceType::Sp | SliceType::Si => Vec::new(),
 		};
 
 		let list1 = match hdr.slice_type {
 			SliceType::B => self.modify_ref_pic_list(pic, hdr, true, &lists.ref_pic_list_b1, max_pic_num)?,
-			SliceType::P | SliceType::I => Vec::new(),
+			SliceType::P | SliceType::I | SliceType::Sp | SliceType::Si => Vec::new(),
 		};
 
 		Ok((list0, list1))
@@ -1001,9 +1015,18 @@ struct SequenceInfo {
 	max_dpb_frames: usize,
 }
 
+/// What [`check_scope`] admits.
+const SCOPE: &str = "only progressive 8-bit 4:2:0 up to High profile, within its level, decodes";
+
+/// Refuses a sequence outside the decoder's scope, which the parser takes for other uses.
+fn check_scope(sps: &Sps) -> anyhow::Result<()> {
+	sps.check_decoder_scope()
+		.map_err(|e| anyhow!("H.264 SPS {}: {e}: {SCOPE}", sps.id))
+}
+
 impl SequenceInfo {
-	/// The parser already refused what is not progressive 8-bit 4:2:0, and a
-	/// crop that leaves nothing visible.
+	/// `submit` refused a sequence outside the decoder's scope, and the parser a crop that
+	/// leaves nothing visible.
 	fn new(sps: &Sps) -> anyhow::Result<Self> {
 		let (right, bottom) = match sps.crop {
 			Some(crop) if crop.left != 0 || crop.top != 0 => bail!("left and top H.264 cropping is not supported"),
@@ -1302,7 +1325,7 @@ fn va_profile(profile: Profile) -> anyhow::Result<VAProfile::Type> {
 		// rather than not at all, which no encoder in this decade emits.
 		Profile::Baseline => VAProfile::VAProfileH264ConstrainedBaseline,
 		Profile::Main | Profile::Extended => VAProfile::VAProfileH264Main,
-		// The parser refuses other bit depths and chroma formats, so a High10 or
+		// `check_scope` refuses other bit depths and chroma formats, so a High10 or
 		// High422 SPS only reaches here when its samples are 8-bit 4:2:0.
 		Profile::High | Profile::High10 | Profile::High422P => VAProfile::VAProfileH264High,
 		other => bail!("unsupported H.264 profile {other:?}"),
@@ -2664,6 +2687,28 @@ mod tests {
 
 		// Sending them again recovers.
 		decoder.decode(&units[0], 3).expect("decode the resent IDR");
+	}
+
+	/// kodecs-h264 parses interlaced and high bit depth sequences, which the decoder still
+	/// refuses at their SPS.
+	#[test]
+	#[ignore = "requires a VA-API H.264 decoder, and ffmpeg with libx264"]
+	fn sequences_outside_the_scope_are_refused() {
+		let source = "testsrc2=size=320x240:rate=30";
+		#[rustfmt::skip]
+		let streams = [
+			&["-flags", "+ildct+ilme", "-x264-params", "interlaced=1", "-pix_fmt", "yuv420p"][..],
+			&["-pix_fmt", "yuv420p10le", "-profile:v", "high10"][..],
+		];
+		for args in streams {
+			let mut command = vec!["-f", "lavfi", "-i", source, "-frames:v", "2", "-c:v", "libx264"];
+			command.extend_from_slice(args);
+			command.extend_from_slice(&["-f", "h264", "-"]);
+			let stream = ffmpeg(&command).expect("no ffmpeg that encodes H.264");
+			let mut decoder = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
+			let refused = decoder.decode(&stream, 0).expect_err("decoded out of scope");
+			assert!(format!("{refused:#}").contains("SPS 0: unsupported"), "{refused:#}");
+		}
 	}
 
 	#[test]

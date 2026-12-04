@@ -15,12 +15,18 @@ Decoder output matches the reference decoder bit for bit, and every stream the
 encoder writes decodes identically in kodecs-h264, ffmpeg, and OpenH264. Code is safe
 Rust except the wrappers around SIMD and assembly kernels, whose memory
 contracts are proven met at every call site. The parsers of untrusted bytes are
-proven to bound work and allocation by the stream's level limits. Speed,
+proven to bound work and allocation by the level limits: the stream's own for
+frame and NAL unit size, and the largest level's for the rest. Speed,
 compression, and latency are benchmarked against OpenH264, x264, and ffmpeg on
 every change.
 
-Scope is progressive 8-bit 4:2:0 up to High profile. Interlaced, 4:2:2, 4:4:4,
-10-bit, SVC, and MVC streams fail with an error, never a guess. Out of scope:
+The parser's scope is what the 0.1 (cros-codecs-derived) parser took: frames
+and fields (PAFF and MBAFF), 4:0:0 to 4:4:4, bit depths up to 14, SP and SI
+slices, and streams over their level's DPB and side limits, so remuxers such as
+moq-mux derive timestamps for them. Slice groups, data partitions B and C, SVC,
+and MVC fail with an error. The decoder's scope is progressive 8-bit 4:2:0 up
+to High profile within its level; it fails every other stream with an error,
+never a guess. Out of scope:
 hardware encoders and decoders, and a proof that the output matches the H.264
 spec (no formal model of the spec exists, and the conformance streams test it far
 more cheaply).
@@ -66,6 +72,17 @@ beat retrofitting proofs onto 3k lines of builder-style code, and it keeps the
 The [clean parsers](/kodecs-h264/src/syntax) and their writer are kodecs-h264's API,
 MIT OR Apache-2.0, with the derived code deleted.
 [Relicense](/quest/m1/kodecs-h264/relicense.md) moves moq-dev/moq onto them.
+
+Decided 2026-12-03 (maintainer, /quest-run,
+https://github.com/moq-dev/kodecs/pull/118#issuecomment-7395906375): ✅ extend
+kodecs-h264's parser to everything the 0.1 parser parsed, interlaced slice
+headers and their picture order count syntax included, so moq-mux keeps deriving
+H.264 timestamps for those streams; the decoder's scope stays progressive 8-bit
+4:2:0, and VA-API H.264 decode still refuses interlaced (rejected: accepting
+the narrower scope, which drops MPEG-TS timestamps for interlaced streams
+without a PES PTS; keeping a slice-header parser in moq-mux). This supersedes
+the scope line of the 2026-12-01 rewrite, which held the parser to the
+decoder's scope.
 
 Rules for the crate's new code, carried from #2's agent instructions:
 

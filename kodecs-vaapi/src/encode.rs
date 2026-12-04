@@ -1209,8 +1209,8 @@ fn build_enc_slice_param(
 	// The header holds the counts in effect, the PPS's defaults unless it
 	// overrides them; an I slice uses neither.
 	let override_counts = match header.slice_type {
-		SliceType::I => false,
-		SliceType::P => header.num_ref_idx_l0_active != pps.num_ref_idx_l0_default_active,
+		SliceType::I | SliceType::Si => false,
+		SliceType::P | SliceType::Sp => header.num_ref_idx_l0_active != pps.num_ref_idx_l0_default_active,
 		SliceType::B => {
 			header.num_ref_idx_l0_active != pps.num_ref_idx_l0_default_active
 				|| header.num_ref_idx_l1_active != pps.num_ref_idx_l1_default_active

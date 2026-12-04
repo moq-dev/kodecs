@@ -27,13 +27,14 @@ pub const DEFAULT_8X8_INTER: [u8; 64] = [
 	32, 32, 32, 33, 33, 35,
 ];
 
-/// The scaling lists of 4:2:0: six 4x4 and two 8x8, each in scan order.
+/// The scaling lists: six 4x4, and two 8x8 or, in 4:4:4, six, each in scan order.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Matrix {
 	/// Lists 0 to 5, 16 entries each, concatenated.
 	pub lists_4x4: Vec<u8>,
-	/// Lists 6 and 7, 64 entries each, concatenated.
+	/// Lists 6 and 7, or 6 to 11 in 4:4:4 (`chroma_format_idc` 3), 64 entries each,
+	/// concatenated.
 	pub lists_8x8: Vec<u8>,
 }
 
@@ -42,7 +43,12 @@ verus! {
 impl Matrix {
 	/// Each list is whole.
 	pub open spec fn wf(&self) -> bool {
-		self.lists_4x4.len() == 96 && self.lists_8x8.len() == 128
+		self.lists_4x4.len() == 96 && (self.lists_8x8.len() == 128 || self.lists_8x8.len() == 384)
+	}
+
+	/// The matrix of a sequence that is 4:4:4 exactly when `chroma_444`.
+	pub open spec fn fits(&self, chroma_444: bool) -> bool {
+		self.wf() && self.lists_8x8.len() == if chroma_444 { 384usize } else { 128usize }
 	}
 }
 }
@@ -108,34 +114,41 @@ pub(super) fn list(r: &mut BitReader, size: usize, dst: &mut Vec<u8>) -> Result<
 	Ok(use_default)
 }
 
-/// Reads `count` (8 for an SPS, 6 or 8 for a PPS) present-flagged scaling lists, resolving
-/// absent and default ones by fall-back rule A without `fallback` (an SPS's) or rule B with it
-/// (a PPS's, falling back to its SPS's lists).
+/// Reads `count` present-flagged scaling lists (8 or 12 for an SPS; 6, 8, or 12 for a PPS),
+/// resolving absent and default ones by fall-back rule A without `fallback` (an SPS's) or rule B
+/// with it (a PPS's, falling back to its SPS's lists). The matrix holds six 8x8 lists when
+/// `chroma_444`, else two.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
 	requires
 		old(r).wf(),
-		count == 6 || count == 8,
-		fallback matches Some(m) ==> m.wf(),
+		count == 6 || count == 8 || count == 12,
+		fallback matches Some(m) ==> m.fits(chroma_444),
 	ensures
 		final(r).wf(),
-		res matches Ok(m) ==> m.wf(),
+		res matches Ok(m) ==> m.fits(chroma_444),
 ))]
-pub(super) fn parse(r: &mut BitReader, count: usize, fallback: Option<&Matrix>) -> Result<Matrix, Error> {
+pub(super) fn parse(
+	r: &mut BitReader,
+	count: usize,
+	chroma_444: bool,
+	fallback: Option<&Matrix>,
+) -> Result<Matrix, Error> {
+	let total: usize = if chroma_444 { 12 } else { 8 };
 	let mut lists_4x4: Vec<u8> = Vec::new();
 	let mut lists_8x8: Vec<u8> = Vec::new();
 	let mut i: usize = 0;
 	#[cfg_attr(verus_keep_ghost, verus_spec(
 		invariant
 			r.wf(),
-			count == 6 || count == 8,
-			fallback matches Some(m) ==> m.wf(),
-			i <= 8,
+			total == if chroma_444 { 12usize } else { 8usize },
+			fallback matches Some(m) ==> m.fits(chroma_444),
+			i <= total,
 			lists_4x4.len() == 16 * (if i < 6 { i } else { 6 }),
 			lists_8x8.len() == 64 * (if i < 6 { 0 } else { i - 6 }),
-		decreases 8 - i,
+		decreases total - i,
 	))]
-	while i < 8 {
+	while i < total {
 		let present = if i < count { r.flag()? } else { false };
 		if i < 6 {
 			let start = lists_4x4.len();
@@ -156,17 +169,26 @@ pub(super) fn parse(r: &mut BitReader, count: usize, fallback: Option<&Matrix>) 
 			}
 		} else {
 			let start = lists_8x8.len();
-			let default: &[u8] = if i == 6 { &DEFAULT_8X8_INTRA } else { &DEFAULT_8X8_INTER };
+			// Lists 6, 8, and 10 are intra, and 7, 9, and 11 inter (Table 7-2).
+			let default: &[u8] = if i == 6 || i == 8 || i == 10 {
+				&DEFAULT_8X8_INTRA
+			} else {
+				&DEFAULT_8X8_INTER
+			};
 			if present {
 				if list(r, 64, &mut lists_8x8)? {
 					lists_8x8.truncate(start);
 					copy(&mut lists_8x8, default, 0, 64);
 				}
-			} else {
+			} else if i < 8 {
 				match fallback {
 					Some(m) => copy(&mut lists_8x8, m.lists_8x8.as_slice(), 64 * (i - 6), 64),
 					None => copy(&mut lists_8x8, default, 0, 64),
 				}
+			} else {
+				// A chroma 8x8 list falls back to the list of its kind before it, under either rule.
+				let previous = lists_8x8.clone();
+				copy(&mut lists_8x8, previous.as_slice(), start - 128, 64);
 			}
 		}
 		i += 1;

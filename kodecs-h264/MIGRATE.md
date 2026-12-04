@@ -1,5 +1,53 @@
 # Migrating kodecs-h264
 
+## kodecs-h264 0.2 -> 0.3
+
+The parsers take everything 0.1's parser did, so MPEG-TS import and other remuxers can read
+field-coded, high bit depth, 4:2:2, and 4:4:4 streams again. A decoder that took 0.2's
+refusals as its scope check now calls `Sps::check_decoder_scope()` on each sequence it
+decodes: it returns `Unsupported` unless the sequence is progressive 8-bit 4:2:0 without
+transform bypass, `Range` for a level Table A-1 lacks, and `Level` when the frame's sides,
+`max_num_ref_frames`, or the VUI's `max_dec_frame_buffering` exceed the level's limits. A
+refused SPS is still stored, so check the SPS of each slice too, and refuse `SliceType::Sp`,
+`SliceType::Si`, and data partition A (`NaluType::SliceDpa`) slices if the decoder lacks
+them.
+
+### What the parsers take
+
+- `Sps::parse` and `Parser` take `frame_mbs_only_flag` 0 (field pictures and MBAFF),
+  `chroma_format_idc` 0 to 3 with separate colour planes, bit depths 8 to 14, and
+  `qpprime_y_zero_transform_bypass_flag`. They still refuse a frame larger than the level's
+  `MaxFS`, and a slice over its level's NAL size.
+- A `level_idc` Table A-1 lacks is no longer `Range`: `Sps::limits` holds level 6.2's limits
+  for it.
+- `max_num_ref_frames` above `MaxDpbFrames`, sides past `Sqrt(8 * MaxFS)`, and a VUI
+  `max_dec_frame_buffering` above `MaxDpbFrames` parse; `max_num_ref_frames` above 16 is still
+  `Level`.
+- Slice headers of SP and SI slices, and of data partition A, parse. Partitions B and C, slice
+  groups, and the SVC and MVC extensions are still `Unsupported`.
+
+### Fields
+
+- `Sps` adds `chroma_format_idc`, `separate_colour_plane`, `bit_depth_luma`,
+  `bit_depth_chroma`, `transform_bypass`, `frame_mbs_only`, and `mb_adaptive_frame_field`, and
+  `chroma_array_type()`. `height_mbs` stays the frame's height, both fields included.
+- `SliceHeader` adds `colour_plane_id`, `field_pic`, `bottom_field`, `sp_for_switch`, and
+  `slice_qs`. In a field, `delta_pic_order_cnt_bottom` and `delta_pic_order_cnt[1]` are 0, as
+  the syntax omits them; `num_ref_idx_l0_active` and `num_ref_idx_l1_active` go up to 32, and
+  `Marking::Adaptive` holds up to `4 * max_num_ref_frames + 3` operations.
+- `SliceType` adds `Sp` and `Si`, and `SliceType::inter()` says whether a slice uses list 0.
+- `slice_qp` and `Pps::pic_init_qp` go down to `-QpBdOffsetY`, -36 at 14 bits.
+- `Matrix::lists_8x8` holds six lists, 384 entries, in a 4:4:4 sequence; the chroma ones fall
+  back to the list of their kind before them.
+- `WeightTable::chroma_log2_denom` is 0, and each `Weight` carries the default chroma weights,
+  when `chroma_array_type()` is 0.
+
+### Writing
+
+`Sps::write` and `SliceHeader::write` write the new fields. A field-capable SPS needs an even
+`height_mbs`, and crop offsets must be whole crop units of its chroma format and frame or field
+coding. Builders still build progressive 8-bit 4:2:0.
+
 ## kodecs-h264 0.2.1 -> 0.2.2
 
 `Nalu::next` and `Parser::next` skip an empty Annex B unit (such as one between

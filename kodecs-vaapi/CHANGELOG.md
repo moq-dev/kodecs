@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The H.264 decoder checks each sequence and slice with kodecs-h264's `Sps::check_decoder_scope`,
+  since the parser now takes interlaced, high bit depth, 4:2:2, and 4:4:4 streams. It still
+  refuses them at their SPS, and refuses SP, SI, and data partition A slices.
+
 ## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.2.0...kodecs-vaapi-v0.2.1) - 2026-12-03
 
 ### Added

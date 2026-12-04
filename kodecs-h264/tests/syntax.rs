@@ -60,7 +60,12 @@ fn catalog_and_decoder_admission() {
 			fixed_frame_rate: true
 		})
 	);
-	assert_eq!(parser.parse(&field), Err(Error::Unsupported));
+	// The parser takes the field-coded SPS, which the decoder's scope leaves out.
+	assert_eq!(parser.parse(&field), Ok(kodecs_h264::Unit::Sps(meta.id)));
+	assert_eq!(
+		parser.sps(meta.id).unwrap().check_decoder_scope(),
+		Err(Error::Unsupported)
+	);
 	let meta = SpsMetadata::parse(&short, short.len()).unwrap();
 	assert_eq!(
 		(meta.profile, meta.constraint_flags, meta.level),

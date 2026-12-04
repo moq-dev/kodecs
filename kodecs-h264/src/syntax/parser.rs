@@ -149,17 +149,14 @@ impl Parser {
 					Err(err)
 				}
 			},
-			// Data partitioning (Extended profile) and the MVC and SVC extensions, whose
+			// Data partitions B and C (Extended profile) and the MVC and SVC extensions, whose
 			// headers start differently: refused before reading a PPS id they don't hold there.
-			NaluType::SliceDpa
-			| NaluType::SliceDpb
-			| NaluType::SliceDpc
-			| NaluType::SliceExt
-			| NaluType::SliceDepth => {
+			NaluType::SliceDpb | NaluType::SliceDpc | NaluType::SliceExt | NaluType::SliceDepth => {
 				unescape(nal.payload, self.max_bytes)?;
 				Err(Error::Unsupported)
 			}
-			NaluType::Slice | NaluType::SliceIdr => {
+			// Partition A starts with the slice header.
+			NaluType::Slice | NaluType::SliceIdr | NaluType::SliceDpa => {
 				let rbsp = unescape(nal.payload, self.max_bytes)?;
 				let pps_id = SliceHeader::pps_id(rbsp.as_slice())?;
 				let pps = match &self.pps[pps_id as usize] {
