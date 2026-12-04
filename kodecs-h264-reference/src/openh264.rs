@@ -191,8 +191,9 @@ const VERSION: (u32, u32, u32) = (2, 7, 0);
 fn library() -> &'static APILoader {
 	static LIBRARY: OnceLock<APILoader> = OnceLock::new();
 	LIBRARY.get_or_init(|| {
-		let path = std::env::var_os("KODECS_OPENH264")
-			.unwrap_or_else(|| panic!("KODECS_OPENH264 is unset: run inside `nix develop .#reference`, which builds OpenH264"));
+		let path = std::env::var_os("KODECS_OPENH264").unwrap_or_else(|| {
+			panic!("KODECS_OPENH264 is unset: run inside `nix develop .#reference`, which builds OpenH264")
+		});
 		// SAFETY: OpenH264's initializers only set up its own static tables.
 		let library =
 			unsafe { APILoader::new(&path) }.unwrap_or_else(|err| panic!("loading {}: {err}", path.display()));
