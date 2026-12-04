@@ -169,19 +169,13 @@ vaapi:
 # Cargo's after `--`, such as `just bench main -- -p kodecs-rtmp`, or `-- -p kodecs-h264-reference`
 # for OpenH264 and FFmpeg.
 [positional-arguments]
-bench *args:
+bench *args: fetch
 	#!/usr/bin/env bash
 	set -euo pipefail
-	# Only kodecs-h264-reference's benches read the H.264 conformance archives (1.6 GB).
-	inputs=(grep -v '^h264-')
-	if [[ " $* " == *" --workspace "* || " $* " == *" --all "* || " $* " == *kodecs-h264-reference* ]]; then
-		inputs=(cat)
-	fi
-	"${inputs[@]}" < inputs.txt | just fetch -
 	if [[ -n ${1:-} && $1 != -* ]]; then
 		base=$(git rev-parse --verify --end-of-options "$1^{commit}")
 		if git cat-file -e "$base:inputs.txt" 2>/dev/null; then
-			git show "$base:inputs.txt" | "${inputs[@]}" | just fetch -
+			git show "$base:inputs.txt" | just fetch -
 		elif git cat-file -e "$base:kodecs-opus-harness" 2>/dev/null; then
 			# Before inputs.txt the baseline loaded libopus from its Nix shell.
 			libraries=$(nix develop "git+file:.?rev=$base&shallow=1" --command \

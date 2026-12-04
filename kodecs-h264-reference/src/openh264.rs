@@ -175,7 +175,7 @@ impl Decoder for OpenH264 {
 			|| height > coded_height
 		{
 			return Err(Error::Unsupported(format!(
-				"OpenH264 output a {width}x{height} picture that doesn't fit its strides ({luma}, {chroma}) 				 or its coded size ({coded_width}x{coded_height})"
+				"OpenH264 output a {width}x{height} picture that doesn't fit its strides ({luma}, {chroma}) or its coded size ({coded_width}x{coded_height})"
 			)));
 		}
 		let strides = [luma, chroma, chroma];
