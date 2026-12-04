@@ -2,13 +2,12 @@
 
 ## Goal
 
-`just bench -- -p kodecs-h264-reference` decodes, beside the conformance streams it already does, real camera
-and screen captures encoded by x264 and by hardware encoders (NVENC,
-VideoToolbox, VA-API) at Baseline, Main, and High, 720p and 1080p, including
-single-slice and many-slice live streams, through every decoder in
-`kodecs-h264-reference/benches/decode.rs`. Every clip, raw and encoded, is free to
-redistribute and fetched by URL and sha256 through `inputs.txt`, as the
-conformance streams are; the
+`just bench` decodes, beside the conformance streams the decoder harness
+benchmarks, real camera and screen captures encoded by x264 and by hardware encoders (NVENC, VideoToolbox, VA-API)
+at Baseline, Main, and High, 720p and 1080p, including single-slice and
+many-slice live streams, through every decoder the harness benchmarks. Every
+clip, raw and encoded, is free to redistribute and fetched by URL and sha256
+through `inputs.txt`, as the conformance streams are; the
 [encoder harness](/quest/m2/kodecs-h264/harness.md) reuses the raw captures as input.
 
 ## Plan
@@ -31,10 +30,12 @@ Decided 2026-12-01 (maintainer, /quest-run): ✅ Backblaze B2 (rejected: GitHub 
   hardware encoders' output depends on the GPU and driver, so encode those once
   on hosts that have them (`every-host --list`) and host the result.
 - List the clips in `inputs.txt` beside the conformance archives (each pinned by sha256,
-  downloaded by `just fetch`), and generalize `conformance::Archive` into a clip
-  that is a bitstream alone, without a reference output, rather than adding a second
-  fetch path.
+  downloaded by `just fetch`), and generalize the harness's conformance archive reader
+  into a clip that is a bitstream alone, without a reference output, rather than adding
+  a second fetch path. Ship each in a format `just fetch` unpacks, or teach it bare files.
+- Keep the clips out of what `just ci` fetches, as the fuzz targets skip the conformance
+  archives, so only the recipes that read them (`just bench`) download them.
 
 ## Required
 
-- [Harness](/quest/m1/kodecs-h264/harness.md) - the bench, `inputs.txt` fetching, and `conformance::Archive` this extends
+- [Harness](/quest/m1/kodecs-h264/harness.md) - the decode bench, conformance archives, and fetching this extends
