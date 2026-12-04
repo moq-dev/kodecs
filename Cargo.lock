@@ -642,6 +642,7 @@ name = "kodecs-h264-reference"
 version = "0.0.0"
 dependencies = [
  "ffmpeg-next",
+ "kodecs-h264",
  "kodecs-h264-harness",
  "openh264-sys2",
  "swole",
