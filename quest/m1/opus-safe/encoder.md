@@ -27,7 +27,10 @@ transpiled `celt/`, `silk/`, `src/`) is deleted, `kodecs-opus` uses workspace
   `hex` dependency) across all three documented traces (range coder, tonality
   analysis, and CELT prefilter state) so `--features ent-dump` keeps working
   without a breaking change, and delete all remaining c2rust files and
-  `allow(warnings)` suppressions.
+  `allow(warnings)` suppressions, including the `dead_code` allowances on the
+  safe CELT and range encoders and `safe::celt::encoder`'s
+  `quality_matches_the_reference_encoder` test, which compares against the
+  c2rust encoder.
 - Update `kodecs-opus/Cargo.toml` (description, `edition.workspace = true`,
   drop unused c2rust-only dependencies such as `num-complex` and `num-traits`
   if no longer needed), `kodecs-opus/src/lib.rs`, `kodecs-opus/README.md`, and
@@ -51,5 +54,4 @@ to wire-compatible libopus 1.6.1). Wire: none.
 
 ## Required
 
-- [Port the libopus 1.6.1 CELT encoder to safe Rust](/quest/m1/opus-safe/encoder-celt.md) - safe CELT 1.6.1 encode path
 - [Port the libopus 1.6.1 SILK encoder to safe Rust](/quest/m1/opus-safe/encoder-silk.md) - safe SILK 1.6.1 encode path

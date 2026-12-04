@@ -1,4 +1,5 @@
-//! The inverse MDCT with windowed overlap-add, ported from libopus 1.6.1's celt/mdct.c.
+//! The forward MDCT and the inverse with windowed overlap-add, ported from libopus 1.6.1's
+//! celt/mdct.c.
 //! Copyright (c) 2007-2008 CSIRO, 2007-2008 Xiph.Org Foundation.
 
 use super::fft::{fft_impl, Cpx};
@@ -67,6 +68,73 @@ pub(super) fn backward(input: &[f32], stride: usize, out: &mut [f32], shift: usi
 		let x2 = out[front];
 		out[front] = x2 * w2 - x1 * w1;
 		out[back] = x2 * w1 + x1 * w2;
+	}
+}
+
+/// Window and transform the `(1920 >> shift) / 2 + OVERLAP` samples of `input` into
+/// `(1920 >> shift) / 2` coefficients at `out[0], out[stride], ...`, scaled by `4 / N`, as
+/// libopus's `clt_mdct_forward` does.
+pub(super) fn forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize) {
+	let mut n = MAX_N;
+	let mut trig = &MDCT_TWIDDLES[..];
+	for _ in 0..shift {
+		n >>= 1;
+		trig = &trig[n..];
+	}
+	let n2 = n >> 1;
+	let n4 = n >> 2;
+	let state = &FFT_STATES[shift];
+
+	// Consider the input as four blocks [a, b, c, d]: window, shuffle, and fold them.
+	let mut folded = [0.0f32; MAX_N / 2];
+	let edge = OVERLAP.div_ceil(4);
+	for i in 0..n4 {
+		let x1 = OVERLAP / 2 + 2 * i;
+		let x2 = n2 - 1 + OVERLAP / 2 - 2 * i;
+		let (re, im) = if i < edge {
+			// The real part is -d-cR, the imaginary -b+aR.
+			let w1 = WINDOW[OVERLAP / 2 + 2 * i];
+			let w2 = WINDOW[OVERLAP / 2 - 1 - 2 * i];
+			(
+				input[x1 + n2] * w2 + input[x2] * w1,
+				input[x1] * w1 - input[x2 - n2] * w2,
+			)
+		} else if i < n4 - edge {
+			// The real part is a-bR, the imaginary -c-dR, unwindowed.
+			(input[x2], input[x1])
+		} else {
+			let k = i - (n4 - edge);
+			let w1 = WINDOW[2 * k];
+			let w2 = WINDOW[OVERLAP - 1 - 2 * k];
+			(
+				-(input[x1 - n2] * w1) + input[x2] * w2,
+				input[x1] * w2 + input[x2 + n2] * w1,
+			)
+		};
+		folded[2 * i] = re;
+		folded[2 * i + 1] = im;
+	}
+
+	// Pre-rotate and scale, in bit-reversed order for the FFT.
+	let mut scratch = [Cpx::default(); MAX_N / 4];
+	for i in 0..n4 {
+		let (t0, t1) = (trig[i], trig[n4 + i]);
+		let (re, im) = (folded[2 * i], folded[2 * i + 1]);
+		let yr = re * t0 - im * t1;
+		let yi = im * t0 + re * t1;
+		scratch[state.bitrev[i] as usize] = Cpx {
+			r: yr * state.scale,
+			i: yi * state.scale,
+		};
+	}
+	let scratch = &mut scratch[..n4];
+	fft_impl(state, scratch);
+
+	// Post-rotate, writing from both ends.
+	for (i, value) in scratch.iter().enumerate() {
+		let (t0, t1) = (trig[i], trig[n4 + i]);
+		out[2 * stride * i] = value.i * t1 - value.r * t0;
+		out[stride * (n2 - 1) - 2 * stride * i] = value.r * t1 + value.i * t0;
 	}
 }
 

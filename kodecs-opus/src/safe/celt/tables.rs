@@ -195,6 +195,22 @@ pub(super) const CACHE_CAPS: [u8; 168] = [
 	198, 187, 187, 175, 140, 66, 40,
 ];
 
+/// The inverse CDF of the allocation trim.
+pub(super) const TRIM_ICDF: [u8; 11] = [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0];
+/// The inverse CDF of the spreading decision.
+pub(super) const SPREAD_ICDF: [u8; 4] = [25, 23, 2, 0];
+/// The inverse CDF of the comb filter's tapset.
+pub(super) const TAPSET_ICDF: [u8; 3] = [2, 1, 0];
+
+/// Time-frequency resolution changes, indexed by LM and then by
+/// `4 * transient + 2 * tf_select + per_band_flag`.
+pub(super) const TF_SELECT_TABLE: [[i8; 8]; 4] = [
+	[0, -1, 0, -1, 0, -1, 0, -1],
+	[0, -1, 0, -2, 1, 0, 1, -1],
+	[0, -2, 0, -3, 2, 0, 1, -1],
+	[0, -2, 0, -3, 3, 0, 1, -1],
+];
+
 /// The de-emphasis filter coefficient.
 pub(super) const PREEMPH: f32 = 0.85000610;
 

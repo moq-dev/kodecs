@@ -1,4 +1,5 @@
-//! The CELT decoder and its packet loss concealment, ported from libopus 1.6.1's float build.
+//! The CELT encoder, and the decoder with its packet loss concealment, ported from libopus
+//! 1.6.1's float build.
 //! Copyright (c) 2007-2008 CSIRO, 2007-2010 Xiph.Org Foundation, and 2008 Gregory Maxwell.
 //!
 //! Only the standard 48 kHz mode with 2.5 ms short blocks exists here, as in libopus without
@@ -6,8 +7,15 @@
 //! scalar C build without floating-point contraction bit for bit.
 
 mod bands;
+mod coder;
+mod comb;
 mod cwrs;
 mod decoder;
+#[allow(
+	dead_code,
+	reason = "the safe Opus encoder (quest/m1/opus-safe/encoder.md) will drive it"
+)]
+mod encoder;
 mod energy;
 mod fft;
 mod lpc;
@@ -43,5 +51,6 @@ const COMBFILTER_MINPERIOD: usize = 15;
 
 /// Spreading strength for the folded and quantized spectrum.
 const SPREAD_NONE: usize = 0;
+const SPREAD_LIGHT: usize = 1;
 const SPREAD_NORMAL: usize = 2;
 const SPREAD_AGGRESSIVE: usize = 3;

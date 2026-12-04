@@ -1,16 +1,18 @@
-//! Decoding the normalized spectrum band by band, and restoring its energy, from libopus's
-//! celt/bands.c.
+//! Coding the normalized spectrum band by band, and measuring and restoring its energy, from
+//! libopus's celt/bands.c.
 //! Copyright (c) 2007-2008 CSIRO, 2007-2009 Xiph.Org Foundation, and 2008-2009 Gregory
 //! Maxwell.
 
 use std::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
 
+use super::coder::Coder;
 use super::energy::E_MEANS;
 use super::math;
+use super::pitch::inner_prod;
 use super::rate::{self, Allocation};
 use super::tables::{EBANDS, LOG_N};
 use super::vq;
-use super::{BANDS, SHORT_MDCT_SIZE, SPREAD_AGGRESSIVE};
+use super::{BANDS, SHORT_MDCT_SIZE, SPREAD_AGGRESSIVE, SPREAD_LIGHT, SPREAD_NONE, SPREAD_NORMAL};
 use crate::safe::range::{self, BIT_RESOLUTION};
 
 const BITRES: i32 = BIT_RESOLUTION as i32;
@@ -20,10 +22,52 @@ const QTHETA_OFFSET_TWOPHASE: i32 = 16;
 const MAX_BAND: usize = 22 << super::MAX_LM;
 /// Folding memory per channel: every band but the last, at 20 ms.
 const MAX_NORM: usize = (EBANDS[BANDS - 1] as usize) << super::MAX_LM;
+/// Below this band energy, a stereo band codes as the louder channel alone.
+const MIN_STEREO_ENERGY: f32 = 1e-10;
 
 /// The bin where band `band` starts, at `m` blocks per frame.
 fn band_start(band: usize, m: usize) -> usize {
 	m * EBANDS[band] as usize
+}
+
+/// Each band's amplitude (the square root of its energy) in the `channels` spectra of `freq`,
+/// for bands below `end`.
+pub(super) fn compute_band_energies(
+	freq: &[f32],
+	band_e: &mut [f32; 2 * BANDS],
+	end: usize,
+	channels: usize,
+	lm: usize,
+) {
+	let n = SHORT_MDCT_SIZE << lm;
+	for c in 0..channels {
+		for i in 0..end {
+			let bins = &freq[c * n + band_start(i, 1 << lm)..c * n + band_start(i + 1, 1 << lm)];
+			let sum = 1e-27 + inner_prod(bins, bins);
+			band_e[i + c * BANDS] = math::sqrt(sum);
+		}
+	}
+}
+
+/// Scale each band of `freq` below `end` to unit energy, into `x`.
+pub(super) fn normalise_bands(
+	freq: &[f32],
+	x: &mut [f32],
+	band_e: &[f32; 2 * BANDS],
+	end: usize,
+	channels: usize,
+	m: usize,
+) {
+	let n = m * SHORT_MDCT_SIZE;
+	for c in 0..channels {
+		for i in 0..end {
+			let g = 1.0 / (1e-27 + band_e[i + c * BANDS]);
+			let bins = c * n + band_start(i, m)..c * n + band_start(i + 1, m);
+			for (x, &f) in x[bins.clone()].iter_mut().zip(&freq[bins]) {
+				*x = f * g;
+			}
+		}
+	}
 }
 
 /// Restore each band of the normalized spectrum `x` to the energy `log_e` codes, into
@@ -63,6 +107,105 @@ pub(super) fn denormalise(
 		}
 	}
 	freq[bound..n].fill(0.0);
+}
+
+/// The encoder's spreading decision state, carried between frames.
+pub(super) struct Spreading {
+	/// A recursive average of how peaky the bands are, in Q8.
+	pub average: i32,
+	/// A recursive average of the high bands' peakiness, steering the tapset.
+	pub hf_average: i32,
+	/// The comb filter tapset chosen from `hf_average`.
+	pub tapset: usize,
+}
+
+/// Choose how much to spread the pulses of the normalized spectrum `x`, from how peaky its
+/// bands are, weighted by `spread_weight`. With `update_hf`, also update the tapset.
+#[allow(
+	clippy::too_many_arguments,
+	reason = "mirrors libopus's spreading_decision, which the encoder calls once"
+)]
+pub(super) fn spreading_decision(
+	x: &[f32],
+	state: &mut Spreading,
+	last_decision: usize,
+	update_hf: bool,
+	end: usize,
+	channels: usize,
+	m: usize,
+	spread_weight: &[i32; BANDS],
+) -> usize {
+	let n0 = m * SHORT_MDCT_SIZE;
+	if m * rate::band_width(end - 1) as usize <= 8 {
+		return SPREAD_NONE;
+	}
+	let mut sum = 0;
+	let mut nb_bands = 0;
+	let mut hf_sum = 0;
+	for c in 0..channels {
+		for i in 0..end {
+			let n = m * rate::band_width(i) as usize;
+			if n <= 8 {
+				continue;
+			}
+			let x = &x[c * n0 + band_start(i, m)..][..n];
+			// A rough CDF of |x[j]|.
+			let mut tcount = [0; 3];
+			for &v in x {
+				let x2n = v * v * n as f32;
+				tcount[0] += i32::from(x2n < 0.25);
+				tcount[1] += i32::from(x2n < 0.0625);
+				tcount[2] += i32::from(x2n < 0.015625);
+			}
+			// Only the last four bands, 8 kHz and up, steer the tapset.
+			if i > BANDS - 4 {
+				hf_sum += udiv(32 * (tcount[1] + tcount[0]), n as i32);
+			}
+			let n = n as i32;
+			let tmp = i32::from(2 * tcount[2] >= n) + i32::from(2 * tcount[1] >= n) + i32::from(2 * tcount[0] >= n);
+			sum += tmp * spread_weight[i];
+			nb_bands += spread_weight[i];
+		}
+	}
+
+	if update_hf {
+		if hf_sum != 0 {
+			hf_sum = udiv(hf_sum, channels as i32 * (4 - BANDS as i32 + end as i32));
+		}
+		state.hf_average = (state.hf_average + hf_sum) >> 1;
+		hf_sum = state.hf_average;
+		match state.tapset {
+			2 => hf_sum += 4,
+			0 => hf_sum -= 4,
+			_ => {}
+		}
+		state.tapset = match hf_sum {
+			23.. => 2,
+			19.. => 1,
+			_ => 0,
+		};
+	}
+	assert!(nb_bands > 0, "every coded band has a spreading weight");
+	let sum = udiv(sum << 8, nb_bands);
+	// Recursive averaging.
+	let sum = (sum + state.average) >> 1;
+	state.average = sum;
+	// Hysteresis.
+	let sum = (3 * sum + (((3 - last_decision as i32) << 7) + 64) + 2) >> 2;
+	if sum < 80 {
+		SPREAD_AGGRESSIVE
+	} else if sum < 256 {
+		SPREAD_NORMAL
+	} else if sum < 384 {
+		SPREAD_LIGHT
+	} else {
+		SPREAD_NONE
+	}
+}
+
+/// libopus's `celt_udiv`: unsigned division of values it treats as unsigned.
+fn udiv(n: i32, d: i32) -> i32 {
+	(n as u32 / d as u32) as i32
 }
 
 /// The stereo spectrum's two channels.
@@ -130,9 +273,14 @@ pub(super) fn anti_collapse(
 	}
 }
 
-/// The per-frame state shared by every band's decode.
+/// The per-frame state shared by every band's coding.
 struct Ctx<'d, 'a> {
-	dec: &'d mut range::Decoder<'a>,
+	coder: Coder<'d, 'a>,
+	/// The encoder's band amplitudes; none when decoding.
+	band_e: Option<&'d [f32; 2 * BANDS]>,
+	/// Whether to reconstruct the decoded spectrum, as the decoder and the encoder's theta
+	/// search need.
+	resynth: bool,
 	band: usize,
 	intensity: usize,
 	spread: usize,
@@ -140,9 +288,13 @@ struct Ctx<'d, 'a> {
 	remaining_bits: i32,
 	seed: u32,
 	disable_inv: bool,
+	/// Which way the encoder rounds a stereo angle: down (-1), up (1), or to nearest (0).
+	theta_round: i32,
+	/// Keep a mono split from coding noise into a silent half, for transients' first band.
+	avoid_split_noise: bool,
 }
 
-/// The decoded split of a band into two halves.
+/// The coded split of a band into two halves.
 struct Split {
 	inv: bool,
 	imid: i32,
@@ -172,16 +324,48 @@ fn compute_qn(n: i32, b: i32, offset: i32, pulse_cap: i32, stereo: bool) -> i32 
 	}
 }
 
+/// The weights balancing two channels' normalized distortion: their amplitudes, made a bit
+/// more conservative.
+fn channel_weights(ex: f32, ey: f32) -> [f32; 2] {
+	let min_e = math::min(ex, ey);
+	[ex + min_e / 3.0, ey + min_e / 3.0]
+}
+
+/// Mix `y` into `x` as one channel at the two channels' relative amplitudes.
+fn intensity_stereo(x: &mut [f32], y: &[f32], band_e: &[f32; 2 * BANDS], band: usize) {
+	const EPSILON: f32 = 1e-15;
+	let left = band_e[band];
+	let right = band_e[band + BANDS];
+	let norm = EPSILON + math::sqrt(EPSILON + left * left + right * right);
+	let a1 = left / norm;
+	let a2 = right / norm;
+	for (x, &y) in x.iter_mut().zip(y) {
+		*x = a1 * *x + a2 * y;
+	}
+}
+
+/// Rotate left and right into mid and side.
+fn stereo_split(x: &mut [f32], y: &mut [f32]) {
+	for (x, y) in x.iter_mut().zip(y.iter_mut()) {
+		let l = FRAC_1_SQRT_2 * *x;
+		let r = FRAC_1_SQRT_2 * *y;
+		*x = l + r;
+		*y = r - l;
+	}
+}
+
 impl Ctx<'_, '_> {
-	/// Decode the angle splitting `n` bins between mid and side (or two halves), spending
-	/// from `b`.
+	/// Code the angle splitting `n` bins between `x` and `y` (mid and side, or two halves),
+	/// spending from `b`. Encoding measures it from `x` and `y`, and for stereo leaves them as
+	/// mid and side.
 	#[allow(
 		clippy::too_many_arguments,
 		reason = "mirrors libopus's compute_theta, shared by mono splits and stereo"
 	)]
 	fn compute_theta(
 		&mut self,
-		n: usize,
+		x: &mut [f32],
+		y: &mut [f32],
 		b: &mut i32,
 		blocks: usize,
 		b0: usize,
@@ -189,6 +373,7 @@ impl Ctx<'_, '_> {
 		stereo: bool,
 		fill: &mut u32,
 	) -> Split {
+		let n = x.len();
 		let n_i = n as i32;
 		let pulse_cap = i32::from(LOG_N[self.band]) + lm * (1 << BITRES);
 		let offset = (pulse_cap >> 1)
@@ -201,60 +386,113 @@ impl Ctx<'_, '_> {
 		if stereo && self.band >= self.intensity {
 			qn = 1;
 		}
-		let tell = self.dec.tell_frac() as i32;
-		let mut itheta = 0;
+		let encoding = self.coder.encoding();
+		// The arctangent of the side over the mid, which with both normalized and orthogonal
+		// is all it takes to rescale them.
+		let mut itheta = if encoding {
+			vq::stereo_itheta(x, y, stereo) >> 16
+		} else {
+			0
+		};
+		let tell = self.coder.tell_frac() as i32;
 		let mut inv = false;
 		if qn != 1 {
+			if encoding {
+				itheta = self.quantize_theta(itheta, qn, n_i, *b, stereo);
+			}
+			// A uniform distribution for the time split, a step for stereo, and a triangle
+			// for the rest.
 			if stereo && n > 2 {
-				// A step distribution: probability 3 up to itheta 8192, 1 after.
+				// Probability 3 up to itheta 8192, 1 after.
 				let p0 = 3;
 				let x0 = qn / 2;
 				let ft = p0 * (x0 + 1) + x0;
-				let symbol = self.dec.decode(ft as u32);
-				let fs = symbol.index() as i32;
-				let x = if fs < (x0 + 1) * p0 {
-					fs / p0
-				} else {
-					x0 + 1 + (fs - (x0 + 1) * p0)
+				let bounds = |x: i32| {
+					if x <= x0 {
+						(p0 * x)..(p0 * (x + 1))
+					} else {
+						((x - 1 - x0) + (x0 + 1) * p0)..((x - x0) + (x0 + 1) * p0)
+					}
 				};
-				let (fl, fh) = if x <= x0 {
-					(p0 * x, p0 * (x + 1))
-				} else {
-					((x - 1 - x0) + (x0 + 1) * p0, (x - x0) + (x0 + 1) * p0)
-				};
-				symbol.update(fl as u32..fh as u32);
-				itheta = x;
-			} else if b0 > 1 || stereo {
-				itheta = self.dec.uint((qn + 1) as u32) as i32;
-			} else {
-				// A triangular distribution.
-				let ft = ((qn >> 1) + 1) * ((qn >> 1) + 1);
-				let symbol = self.dec.decode(ft as u32);
-				let fm = symbol.index() as i32;
-				let (fl, fs);
-				if fm < (((qn >> 1) * ((qn >> 1) + 1)) >> 1) {
-					itheta = (math::isqrt32(8 * fm as u32 + 1) as i32 - 1) >> 1;
-					fs = itheta + 1;
-					fl = (itheta * (itheta + 1)) >> 1;
-				} else {
-					itheta = (2 * (qn + 1) - math::isqrt32(8 * (ft - fm - 1) as u32 + 1) as i32) >> 1;
-					fs = qn + 1 - itheta;
-					fl = ft - (((qn + 1 - itheta) * (qn + 2 - itheta)) >> 1);
+				match &mut self.coder {
+					Coder::Encode(enc) => {
+						let bounds = bounds(itheta);
+						enc.encode(bounds.start as u32..bounds.end as u32, ft as u32);
+					}
+					Coder::Decode(dec) => {
+						let symbol = dec.decode(ft as u32);
+						let fs = symbol.index() as i32;
+						itheta = if fs < (x0 + 1) * p0 {
+							fs / p0
+						} else {
+							x0 + 1 + (fs - (x0 + 1) * p0)
+						};
+						let bounds = bounds(itheta);
+						symbol.update(bounds.start as u32..bounds.end as u32);
+					}
 				}
-				symbol.update(fl as u32..(fl + fs) as u32);
+			} else if b0 > 1 || stereo {
+				itheta = self.coder.uint(itheta as u32, (qn + 1) as u32) as i32;
+			} else {
+				let ft = ((qn >> 1) + 1) * ((qn >> 1) + 1);
+				match &mut self.coder {
+					Coder::Encode(enc) => {
+						let (fl, fs) = if itheta <= qn >> 1 {
+							((itheta * (itheta + 1)) >> 1, itheta + 1)
+						} else {
+							(ft - (((qn + 1 - itheta) * (qn + 2 - itheta)) >> 1), qn + 1 - itheta)
+						};
+						enc.encode(fl as u32..(fl + fs) as u32, ft as u32);
+					}
+					Coder::Decode(dec) => {
+						let symbol = dec.decode(ft as u32);
+						let fm = symbol.index() as i32;
+						let (fl, fs);
+						if fm < (((qn >> 1) * ((qn >> 1) + 1)) >> 1) {
+							itheta = (math::isqrt32(8 * fm as u32 + 1) as i32 - 1) >> 1;
+							fs = itheta + 1;
+							fl = (itheta * (itheta + 1)) >> 1;
+						} else {
+							itheta = (2 * (qn + 1) - math::isqrt32(8 * (ft - fm - 1) as u32 + 1) as i32) >> 1;
+							fs = qn + 1 - itheta;
+							fl = ft - (((qn + 1 - itheta) * (qn + 2 - itheta)) >> 1);
+						}
+						symbol.update(fl as u32..(fl + fs) as u32);
+					}
+				}
 			}
 			itheta = (itheta as u32 * 16384 / qn as u32) as i32;
-		} else if stereo {
-			if *b > 2 << BITRES && self.remaining_bits > 2 << BITRES {
-				inv = self.dec.bit_logp(2);
+			if encoding && stereo {
+				let band_e = self.band_e.expect("encoding has band energies");
+				if itheta == 0 {
+					intensity_stereo(x, y, band_e, self.band);
+				} else {
+					stereo_split(x, y);
+				}
 			}
+		} else if stereo {
+			if encoding {
+				inv = itheta > 8192 && !self.disable_inv;
+				if inv {
+					for y in y.iter_mut() {
+						*y = -*y;
+					}
+				}
+				let band_e = self.band_e.expect("encoding has band energies");
+				intensity_stereo(x, y, band_e, self.band);
+			}
+			inv = if *b > 2 << BITRES && self.remaining_bits > 2 << BITRES {
+				self.coder.bit_logp(inv, 2)
+			} else {
+				false
+			};
 			// Phase inversion is overridden to keep downmixing safe.
 			if self.disable_inv {
 				inv = false;
 			}
 			itheta = 0;
 		}
-		let qalloc = self.dec.tell_frac() as i32 - tell;
+		let qalloc = self.coder.tell_frac() as i32 - tell;
 		*b -= qalloc;
 
 		let (imid, iside, delta);
@@ -284,19 +522,46 @@ impl Ctx<'_, '_> {
 		}
 	}
 
-	/// Decode one-bin bands, which code only a sign per channel.
+	/// Quantize the encoder's angle `itheta` (a quarter turn at 16384) to one of `qn + 1`
+	/// steps, rounding as `theta_round` asks.
+	fn quantize_theta(&self, itheta: i32, qn: i32, n: i32, b: i32, stereo: bool) -> i32 {
+		if stereo && self.theta_round != 0 {
+			// Bias towards itheta 0 and 16384.
+			let bias = if itheta > 8192 { 32767 / qn } else { -32767 / qn };
+			let down = (qn - 1).min(0.max((itheta * qn + bias) >> 14));
+			return if self.theta_round < 0 { down } else { down + 1 };
+		}
+		let mut itheta = (itheta * qn + 8192) >> 14;
+		if !stereo && self.avoid_split_noise && itheta > 0 && itheta < qn {
+			// If the allocation would inject noise into one half, give that half no energy.
+			let unquantized = (itheta as u32 * 16384 / qn as u32) as i32;
+			let imid = i32::from(math::bitexact_cos(unquantized as i16));
+			let iside = i32::from(math::bitexact_cos((16384 - unquantized) as i16));
+			let delta = frac_mul16((n - 1) << 7, math::bitexact_log2tan(iside, imid));
+			if delta > b {
+				itheta = qn;
+			} else if delta < -b {
+				itheta = 0;
+			}
+		}
+		itheta
+	}
+
+	/// Code one-bin bands, which code only a sign per channel.
 	fn quant_band_n1(&mut self, x: &mut [f32], y: Option<&mut [f32]>, lowband_out: Option<&mut [f32]>) -> u32 {
-		let mut decode_sign = |sample: &mut f32| {
+		let mut code_sign = |sample: &mut f32| {
 			let mut sign = 0;
 			if self.remaining_bits >= 1 << BITRES {
-				sign = self.dec.bits(1);
+				sign = self.coder.bits(u32::from(*sample < 0.0), 1);
 				self.remaining_bits -= 1 << BITRES;
 			}
-			*sample = if sign != 0 { -1.0 } else { 1.0 };
+			if self.resynth {
+				*sample = if sign != 0 { -1.0 } else { 1.0 };
+			}
 		};
-		decode_sign(&mut x[0]);
+		code_sign(&mut x[0]);
 		if let Some(y) = y {
-			decode_sign(&mut y[0]);
+			code_sign(&mut y[0]);
 		}
 		if let Some(out) = lowband_out {
 			out[0] = x[0];
@@ -304,7 +569,7 @@ impl Ctx<'_, '_> {
 		1
 	}
 
-	/// Decode a mono partition, splitting it in two and recursing while its bits exceed what
+	/// Code a mono partition, splitting it in two and recursing while its bits exceed what
 	/// one codebook codes.
 	#[allow(
 		clippy::too_many_arguments,
@@ -336,7 +601,7 @@ impl Ctx<'_, '_> {
 				fill = (fill & 1) | (fill << 1);
 			}
 			blocks = (blocks + 1) >> 1;
-			let split = self.compute_theta(n, &mut b, blocks, b0, lm, false, &mut fill);
+			let split = self.compute_theta(x, y, &mut b, blocks, b0, lm, false, &mut fill);
 			let mid = (1.0 / 32768.0) * split.imid as f32;
 			let side = (1.0 / 32768.0) * split.iside as f32;
 			let itheta = split.itheta;
@@ -401,10 +666,16 @@ impl Ctx<'_, '_> {
 		}
 		if q != 0 {
 			let k = rate::get_pulses(q) as usize;
-			return vq::alg_unquant(x, k, self.spread, blocks, self.dec, gain);
+			return match &mut self.coder {
+				Coder::Encode(enc) => vq::alg_quant(x, k, self.spread, blocks, enc, gain, self.resynth),
+				Coder::Decode(dec) => vq::alg_unquant(x, k, self.spread, blocks, dec, gain),
+			};
 		}
 
-		// No pulses: fill the band anyway.
+		// No pulses: fill the band anyway, which only reconstruction needs.
+		if !self.resynth {
+			return 0;
+		}
 		let cm_mask = ((1u64 << blocks) - 1) as u32;
 		fill &= cm_mask;
 		if fill == 0 {
@@ -438,7 +709,7 @@ impl Ctx<'_, '_> {
 		cm
 	}
 
-	/// Decode a mono band, changing its time-frequency resolution around the partition.
+	/// Code a mono band, changing its time-frequency resolution around the partition.
 	#[allow(
 		clippy::too_many_arguments,
 		reason = "mirrors libopus's quant_band, shared by mono, mid, and side"
@@ -462,6 +733,7 @@ impl Ctx<'_, '_> {
 		let n0 = n;
 		let b0 = blocks;
 		let long_blocks = b0 == 1;
+		let encoding = self.coder.encoding();
 		let mut tf_change = self.tf_change;
 		let mut n_b = n / blocks;
 
@@ -472,6 +744,9 @@ impl Ctx<'_, '_> {
 		let recombine = tf_change.max(0) as usize;
 		// Band recombining to increase frequency resolution.
 		for k in 0..recombine {
+			if encoding {
+				haar1(x, n >> k, 1 << k);
+			}
 			if let Some(lowband) = lowband.as_deref_mut() {
 				haar1(lowband, n >> k, 1 << k);
 			}
@@ -484,6 +759,9 @@ impl Ctx<'_, '_> {
 		// Increasing the time resolution.
 		let mut time_divide = 0;
 		while n_b & 1 == 0 && tf_change < 0 {
+			if encoding {
+				haar1(x, n_b, blocks);
+			}
 			if let Some(lowband) = lowband.as_deref_mut() {
 				haar1(lowband, n_b, blocks);
 			}
@@ -498,12 +776,18 @@ impl Ctx<'_, '_> {
 
 		// Reorganize the samples in time order instead of frequency order.
 		if b0 > 1 {
+			if encoding {
+				deinterleave_hadamard(x, n_b >> recombine, b0 << recombine, long_blocks);
+			}
 			if let Some(lowband) = lowband.as_deref_mut() {
 				deinterleave_hadamard(lowband, n_b >> recombine, b0 << recombine, long_blocks);
 			}
 		}
 
 		let mut cm = self.quant_partition(x, b, blocks, lowband, lm, gain, fill);
+		if !self.resynth {
+			return cm;
+		}
 
 		// Undo the reorganization, back to frequency order.
 		if b0 > 1 {
@@ -534,7 +818,7 @@ impl Ctx<'_, '_> {
 		cm & ((1 << blocks) - 1)
 	}
 
-	/// Decode a stereo band as mid and side.
+	/// Code a stereo band as mid and side.
 	#[allow(clippy::too_many_arguments, reason = "mirrors libopus's quant_band_stereo")]
 	fn quant_band_stereo(
 		&mut self,
@@ -552,7 +836,17 @@ impl Ctx<'_, '_> {
 			return self.quant_band_n1(x, Some(y), lowband_out);
 		}
 		let orig_fill = fill;
-		let split = self.compute_theta(n, &mut b, blocks, blocks, lm, true, &mut fill);
+		if let Some(band_e) = self.band_e {
+			let (left, right) = (band_e[self.band], band_e[BANDS + self.band]);
+			if left < MIN_STEREO_ENERGY || right < MIN_STEREO_ENERGY {
+				if left > right {
+					y.copy_from_slice(x);
+				} else {
+					x.copy_from_slice(y);
+				}
+			}
+		}
+		let split = self.compute_theta(x, y, &mut b, blocks, blocks, lm, true, &mut fill);
 		let mid = (1.0 / 32768.0) * split.imid as f32;
 		let side = (1.0 / 32768.0) * split.iside as f32;
 		let itheta = split.itheta;
@@ -568,27 +862,29 @@ impl Ctx<'_, '_> {
 			mbits -= sbits;
 			let swap = itheta > 8192;
 			self.remaining_bits -= split.qalloc + sbits;
+			let (x2, y2) = if swap { (&mut *y, &mut *x) } else { (&mut *x, &mut *y) };
 			let mut sign = 0;
 			if sbits != 0 {
-				sign = self.dec.bits(1) as i32;
+				sign = self.coder.bits(u32::from(x2[0] * y2[1] - x2[1] * y2[0] < 0.0), 1) as i32;
 			}
 			let sign = 1 - 2 * sign;
-			let (x2, y2) = if swap { (&mut *y, &mut *x) } else { (&mut *x, &mut *y) };
 			// orig_fill folds the side even when itheta 16384 cleared fill's low bits.
 			cm = self.quant_band(x2, mbits, blocks, lowband, lm, lowband_out, 1.0, orig_fill);
 			// N = 2 never splits, so cm is 1 or 0 (a collapsed fold) and needs no mixing.
 			y2[0] = (-sign) as f32 * x2[1];
 			y2[1] = sign as f32 * x2[0];
-			x[0] *= mid;
-			x[1] *= mid;
-			y[0] *= side;
-			y[1] *= side;
-			let tmp = x[0];
-			x[0] = tmp - y[0];
-			y[0] += tmp;
-			let tmp = x[1];
-			x[1] = tmp - y[1];
-			y[1] += tmp;
+			if self.resynth {
+				x[0] *= mid;
+				x[1] *= mid;
+				y[0] *= side;
+				y[1] *= side;
+				let tmp = x[0];
+				x[0] = tmp - y[0];
+				y[0] += tmp;
+				let tmp = x[1];
+				x[1] = tmp - y[1];
+				y[1] += tmp;
+			}
 		} else {
 			let mut mbits = 0.max(b.min((b - split.delta) / 2));
 			let mut sbits = b - mbits;
@@ -613,9 +909,11 @@ impl Ctx<'_, '_> {
 				c |= self.quant_band(x, mbits, blocks, lowband, lm, lowband_out, 1.0, fill);
 				cm = c;
 			}
-			stereo_merge(x, y, mid);
+			if self.resynth {
+				stereo_merge(x, y, mid);
+			}
 		}
-		if split.inv {
+		if self.resynth && split.inv {
 			for y in y.iter_mut() {
 				*y = -*y;
 			}
@@ -626,7 +924,6 @@ impl Ctx<'_, '_> {
 
 /// Rotate mid and side back to left and right, renormalizing both.
 fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
-	use super::pitch::inner_prod;
 	// The norms of X+Y and X-Y, as |X|^2 + |Y|^2 +/- 2 sum(xy).
 	let xp = inner_prod(y, x);
 	let side = inner_prod(y, y);
@@ -650,7 +947,7 @@ fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
 }
 
 /// One level of the Haar transform over `n0` bins interleaved by `stride`.
-fn haar1(x: &mut [f32], n0: usize, stride: usize) {
+pub(super) fn haar1(x: &mut [f32], n0: usize, stride: usize) {
 	for i in 0..stride {
 		for j in 0..n0 >> 1 {
 			let a = stride * 2 * j + i;
@@ -712,13 +1009,25 @@ pub(super) struct Coding<'a> {
 	pub disable_inv: bool,
 }
 
-/// Decode every band's normalized spectrum into `spectrum`, returning each band and
-/// channel's collapse mask.
+/// Which way the spectrum is coded.
+pub(super) enum Direction<'c, 'a> {
+	Decode(&'c mut range::Decoder<'a>),
+	/// Encode the spectrum of bands with amplitudes `band_e`; from complexity 8, stereo
+	/// bands try rounding their angle both ways and keep the less distorted.
+	Encode {
+		enc: &'c mut range::Encoder<'a>,
+		band_e: &'c [f32; 2 * BANDS],
+		complexity: usize,
+	},
+}
+
+/// Code every band's normalized spectrum, decoding into `spectrum` or encoding from it,
+/// returning each band and channel's collapse mask.
 pub(super) fn quant_all_bands(
 	coding: &Coding,
 	alloc: &Allocation,
 	spectrum: Channels,
-	dec: &mut range::Decoder,
+	direction: Direction,
 	seed: &mut u32,
 ) -> [u8; 2 * BANDS] {
 	let Coding {
@@ -735,6 +1044,20 @@ pub(super) fn quant_all_bands(
 	let channels = if y_all.is_some() { 2 } else { 1 };
 	let m = 1 << lm;
 	let blocks = if short_blocks { m } else { 1 };
+	let mut dual_stereo = alloc.dual_stereo;
+	let (coder, band_e, theta_rdo) = match direction {
+		Direction::Decode(dec) => (Coder::Decode(dec), None, false),
+		Direction::Encode {
+			enc,
+			band_e,
+			complexity,
+		} => (
+			Coder::Encode(enc),
+			Some(band_e),
+			channels == 2 && !dual_stereo && complexity >= 8,
+		),
+	};
+	let resynth = band_e.is_none() || theta_rdo;
 	let norm_offset = band_start(start, m);
 	// Folding memory for each channel; the last band needs none.
 	let norm2_offset = band_start(BANDS - 1, m) - norm_offset;
@@ -742,11 +1065,12 @@ pub(super) fn quant_all_bands(
 	let mut collapse_masks = [0u8; 2 * BANDS];
 	let mut lowband_offset = 0;
 	let mut update_lowband = true;
-	let mut dual_stereo = alloc.dual_stereo;
 	let mut balance = alloc.balance;
 	let coded_bands = alloc.coded_bands;
 	let mut ctx = Ctx {
-		dec,
+		coder,
+		band_e,
+		resynth,
 		band: start,
 		intensity: alloc.intensity,
 		spread,
@@ -754,6 +1078,9 @@ pub(super) fn quant_all_bands(
 		remaining_bits: 0,
 		seed: *seed,
 		disable_inv,
+		theta_round: 0,
+		// Avoid injecting noise in the first band of transients.
+		avoid_split_noise: blocks > 1,
 	};
 
 	for i in start..end {
@@ -761,7 +1088,7 @@ pub(super) fn quant_all_bands(
 		let last = i == end - 1;
 		let bins = band_start(i, m)..band_start(i + 1, m);
 		let n = bins.len();
-		let tell = ctx.dec.tell_frac() as i32;
+		let tell = ctx.coder.tell_frac() as i32;
 
 		// How many bits to give this band.
 		if i != start {
@@ -776,7 +1103,10 @@ pub(super) fn quant_all_bands(
 			0
 		};
 
-		if (band_start(i, m) >= n + band_start(start, m) || i == start + 1) && (update_lowband || lowband_offset == 0) {
+		if resynth
+			&& (band_start(i, m) >= n + band_start(start, m) || i == start + 1)
+			&& (update_lowband || lowband_offset == 0)
+		{
 			lowband_offset = i;
 		}
 		if i == start + 1 {
@@ -826,9 +1156,11 @@ pub(super) fn quant_all_bands(
 		if dual_stereo && i == alloc.intensity {
 			// Switch off dual stereo to do intensity.
 			dual_stereo = false;
-			let len = band_start(i, m) - norm_offset;
-			for j in 0..len {
-				norm[j] = 0.5 * (norm[j] + norm[norm2_offset + j]);
+			if resynth {
+				let len = band_start(i, m) - norm_offset;
+				for j in 0..len {
+					norm[j] = 0.5 * (norm[j] + norm[norm2_offset + j]);
+				}
 			}
 		}
 
@@ -844,21 +1176,80 @@ pub(super) fn quant_all_bands(
 			let lowband_out = (!last).then(|| &mut norm[norm2_offset + out..norm2_offset + out + n]);
 			y_cm = ctx.quant_band(y, b / 2, blocks, low, lm as i32, lowband_out, 1.0, y_cm);
 		} else {
-			let low = fold_source(&mut lowband_buf, &norm, effective_lowband, n);
-			let lowband_out = (!last).then(|| &mut norm[out..out + n]);
-			x_cm = match y_all.as_deref_mut() {
-				Some(y_all) => ctx.quant_band_stereo(
-					x,
-					&mut y_all[bins.clone()],
-					b,
-					blocks,
-					low,
-					lm as i32,
-					lowband_out,
-					x_cm | y_cm,
-				),
-				None => ctx.quant_band(x, b, blocks, low, lm as i32, lowband_out, 1.0, x_cm | y_cm),
-			};
+			match y_all.as_deref_mut() {
+				Some(y_all) => {
+					let y = &mut y_all[bins.clone()];
+					let fill = x_cm | y_cm;
+					let stereo = move |ctx: &mut Ctx, norm: &mut [f32; 2 * MAX_NORM], x: &mut [f32], y: &mut [f32]| {
+						let mut lowband_buf = [0.0f32; MAX_BAND];
+						let low = fold_source(&mut lowband_buf, &norm[..], effective_lowband, n);
+						let lowband_out = (!last).then(|| &mut norm[out..out + n]);
+						ctx.quant_band_stereo(x, y, b, blocks, low, lm as i32, lowband_out, fill)
+					};
+					x_cm = if theta_rdo && i < alloc.intensity {
+						// Code the band with its angle rounded down, then up, keeping the
+						// less distorted.
+						let band_e = band_e.expect("encoding has band energies");
+						let w = channel_weights(band_e[i], band_e[i + BANDS]);
+						let mut x_save = [0.0f32; MAX_BAND];
+						let mut y_save = [0.0f32; MAX_BAND];
+						x_save[..n].copy_from_slice(x);
+						y_save[..n].copy_from_slice(y);
+						let (x_save, y_save) = (&x_save[..n], &y_save[..n]);
+						let distortion =
+							|x: &[f32], y: &[f32]| w[0] * inner_prod(x_save, x) + w[1] * inner_prod(y_save, y);
+						let enc_save = ctx.coder.encoder().checkpoint();
+						let ctx_save = (ctx.remaining_bits, ctx.seed);
+
+						ctx.theta_round = -1;
+						let cm_down = stereo(&mut ctx, &mut norm, x, y);
+						let dist_down = distortion(x, y);
+						let enc_down = ctx.coder.encoder().checkpoint();
+						let ctx_down = (ctx.remaining_bits, ctx.seed);
+						let mut x_down = [0.0f32; MAX_BAND];
+						let mut y_down = [0.0f32; MAX_BAND];
+						let mut norm_down = [0.0f32; MAX_BAND];
+						x_down[..n].copy_from_slice(x);
+						y_down[..n].copy_from_slice(y);
+						if !last {
+							norm_down[..n].copy_from_slice(&norm[out..out + n]);
+						}
+
+						ctx.coder.encoder().restore(&enc_save);
+						(ctx.remaining_bits, ctx.seed) = ctx_save;
+						x.copy_from_slice(x_save);
+						y.copy_from_slice(y_save);
+						// The first pass overwrote the folding data the second band reads.
+						if i == start + 1 {
+							special_hybrid_folding(&mut norm, norm2_offset, start, m, dual_stereo);
+						}
+						ctx.theta_round = 1;
+						let cm_up = stereo(&mut ctx, &mut norm, x, y);
+						let dist_up = distortion(x, y);
+
+						if dist_down >= dist_up {
+							ctx.coder.encoder().restore(&enc_down);
+							(ctx.remaining_bits, ctx.seed) = ctx_down;
+							x.copy_from_slice(&x_down[..n]);
+							y.copy_from_slice(&y_down[..n]);
+							if !last {
+								norm[out..out + n].copy_from_slice(&norm_down[..n]);
+							}
+							cm_down
+						} else {
+							cm_up
+						}
+					} else {
+						ctx.theta_round = 0;
+						stereo(&mut ctx, &mut norm, x, y)
+					};
+				}
+				None => {
+					let low = fold_source(&mut lowband_buf, &norm, effective_lowband, n);
+					let lowband_out = (!last).then(|| &mut norm[out..out + n]);
+					x_cm = ctx.quant_band(x, b, blocks, low, lm as i32, lowband_out, 1.0, x_cm | y_cm);
+				}
+			}
 			y_cm = x_cm;
 		}
 		collapse_masks[i * channels] = x_cm as u8;
@@ -867,6 +1258,8 @@ pub(super) fn quant_all_bands(
 
 		// Update the folding position only while there is 1 bit per sample of depth.
 		update_lowband = b > (n as i32) << BITRES;
+		// Only the first band needs to avoid noise on a split; after it, there is folding.
+		ctx.avoid_split_noise = false;
 	}
 	*seed = ctx.seed;
 	collapse_masks
@@ -896,5 +1289,204 @@ fn special_hybrid_folding(norm: &mut [f32], norm2_offset: usize, start: usize, m
 	norm.copy_within(2 * n1 - n2..n1, n1);
 	if dual_stereo {
 		norm.copy_within(norm2_offset + 2 * n1 - n2..norm2_offset + n1, norm2_offset + n1);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::super::rate::{Choices, Signal};
+	use super::super::SPREAD_NORMAL;
+	use super::*;
+
+	struct Coded {
+		masks: [u8; 2 * BANDS],
+		seed: u32,
+		range: u32,
+		spectrum: Vec<f32>,
+	}
+
+	/// Encode a random spectrum's bands, then decode them, returning both sides.
+	fn code_bands(
+		channels: usize,
+		lm: usize,
+		short_blocks: bool,
+		bytes: usize,
+		intensity: usize,
+		dual_stereo: bool,
+	) -> (Coded, Coded) {
+		let n = SHORT_MDCT_SIZE << lm;
+		let m = 1 << lm;
+		let mut seed = (lm * 7 + bytes) as u32;
+		let mut freq = vec![0.0f32; 2 * n];
+		for (i, f) in freq.iter_mut().enumerate() {
+			seed = math::lcg_rand(seed);
+			// Correlated channels with a falling spectrum.
+			*f = math::lcg_sample(seed) * 1000.0 / (1.0 + (i % n) as f32 * 0.05);
+		}
+		for i in 0..n {
+			freq[n + i] = 0.6 * freq[i] + 0.4 * freq[n + i];
+		}
+		let mut band_e = [0.0f32; 2 * BANDS];
+		compute_band_energies(&freq, &mut band_e, BANDS, channels, lm);
+		let mut x = vec![0.0f32; 2 * n];
+		normalise_bands(&freq, &mut x, &band_e, BANDS, channels, m);
+		let tf_res: [i32; BANDS] = std::array::from_fn(|i| {
+			if short_blocks {
+				(i % 2) as i32
+			} else {
+				-((i % 2) as i32)
+			}
+		});
+		let offsets = [0; BANDS];
+		let cap = rate::init_caps(lm, channels);
+
+		let mut buf = vec![0u8; bytes];
+		let mut enc = range::Encoder::new(&mut buf);
+		let total = ((bytes as i32 * 8) << BITRES) - enc.tell_frac() as i32 - 1;
+		let choices = Choices {
+			prev_coded_bands: 0,
+			signal_bandwidth: BANDS - 1,
+			intensity,
+			dual_stereo,
+		};
+		let alloc = rate::compute_allocation(
+			0,
+			BANDS,
+			&offsets,
+			&cap,
+			5,
+			total,
+			channels,
+			lm,
+			Signal::Encode(&mut enc, choices),
+		);
+		let coding = Coding {
+			start: 0,
+			end: BANDS,
+			short_blocks,
+			spread: SPREAD_NORMAL,
+			tf_res: &tf_res,
+			total_bits: (bytes as i32 * 8) << BITRES,
+			lm,
+			disable_inv: false,
+		};
+		let mut enc_seed = 1;
+		let (ex, ey) = x.split_at_mut(n);
+		let direction = Direction::Encode {
+			enc: &mut enc,
+			band_e: &band_e,
+			complexity: 10,
+		};
+		let spectrum = Channels {
+			x: ex,
+			y: (channels == 2).then_some(ey),
+		};
+		let enc_masks = quant_all_bands(&coding, &alloc, spectrum, direction, &mut enc_seed);
+		let enc_range = enc.range();
+		let packet = enc.finish().expect("fits").to_vec();
+
+		let mut dec = range::Decoder::new(&packet);
+		let alloc = rate::compute_allocation(
+			0,
+			BANDS,
+			&offsets,
+			&cap,
+			5,
+			total,
+			channels,
+			lm,
+			Signal::Decode(&mut dec),
+		);
+		let mut decoded = vec![0.0f32; 2 * n];
+		let (dx, dy) = decoded.split_at_mut(n);
+		let spectrum = Channels {
+			x: dx,
+			y: (channels == 2).then_some(dy),
+		};
+		let mut dec_seed = 1;
+		let dec_masks = quant_all_bands(&coding, &alloc, spectrum, Direction::Decode(&mut dec), &mut dec_seed);
+		(
+			Coded {
+				masks: enc_masks,
+				seed: enc_seed,
+				range: enc_range,
+				spectrum: x,
+			},
+			Coded {
+				masks: dec_masks,
+				seed: dec_seed,
+				range: dec.range(),
+				spectrum: decoded,
+			},
+		)
+	}
+
+	/// Stereo bands coded with the angle search reconstruct in the encoder exactly as the
+	/// decoder decodes them, through mid-side, intensity, folding, and time-frequency changes.
+	#[test]
+	fn stereo_bands_decode_to_the_encoders_resynthesis() {
+		for (lm, short_blocks, bytes, intensity) in [
+			(3, false, 160, 14),
+			(3, true, 200, 10),
+			(2, true, 60, 21),
+			(1, false, 30, 6),
+			(0, false, 40, 12),
+		] {
+			let (enc, dec) = code_bands(2, lm, short_blocks, bytes, intensity, false);
+			assert_eq!(enc.range, dec.range, "lm {lm}");
+			assert_eq!(enc.seed, dec.seed, "lm {lm}");
+			assert_eq!(enc.masks, dec.masks, "lm {lm}");
+			assert_eq!(enc.spectrum, dec.spectrum, "lm {lm}");
+		}
+	}
+
+	/// Mono and dual stereo bands, which the encoder doesn't reconstruct, stay in sync.
+	#[test]
+	fn mono_and_dual_stereo_bands_stay_in_sync() {
+		for (channels, lm, short_blocks, bytes) in [
+			(1, 3, false, 100),
+			(1, 2, true, 50),
+			(2, 3, false, 160),
+			(2, 1, true, 80),
+		] {
+			let (enc, dec) = code_bands(channels, lm, short_blocks, bytes, BANDS, true);
+			assert_eq!(enc.range, dec.range, "{channels} channels, lm {lm}");
+		}
+	}
+
+	/// Peaky spectra, whose bins are mostly near zero, spread less than noise.
+	#[test]
+	fn spreading_follows_peakiness() {
+		let lm = 3;
+		let m = 1 << lm;
+		let n = SHORT_MDCT_SIZE << lm;
+		let weights = [32; BANDS];
+		let mut noise = vec![0.0f32; n];
+		let mut seed = 5u32;
+		for x in noise.iter_mut() {
+			seed = math::lcg_rand(seed);
+			*x = math::lcg_sample(seed);
+		}
+		for i in 0..BANDS {
+			vq::renormalise(&mut noise[band_start(i, m)..band_start(i + 1, m)], 1.0);
+		}
+		let mut peaks = vec![0.0f32; n];
+		for i in 0..BANDS {
+			peaks[band_start(i, m)] = 1.0;
+		}
+		let decide = |x: &[f32]| {
+			let mut state = Spreading {
+				average: 256,
+				hf_average: 0,
+				tapset: 0,
+			};
+			let mut decision = SPREAD_NORMAL;
+			for _ in 0..8 {
+				decision = spreading_decision(x, &mut state, decision, true, BANDS, 1, m, &weights);
+			}
+			decision
+		};
+		assert_eq!(decide(&noise), SPREAD_AGGRESSIVE);
+		assert_eq!(decide(&peaks), SPREAD_NONE);
 	}
 }

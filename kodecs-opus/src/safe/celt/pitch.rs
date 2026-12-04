@@ -1,5 +1,5 @@
-//! Pitch search for packet loss concealment, and the correlation kernels it shares with
-//! linear prediction, from libopus's celt/pitch.c and celt/pitch.h.
+//! Pitch search for the prefilter and packet loss concealment, and the correlation kernels it
+//! shares with linear prediction, from libopus's celt/pitch.c and celt/pitch.h.
 //! Copyright (c) 2007-2008 CSIRO and 2007-2009 Xiph.Org Foundation.
 
 use super::lpc;
@@ -241,4 +241,112 @@ pub(super) fn pitch_search(x_lp: &[f32], y: &[f32], len: usize, max_pitch: usize
 		0
 	};
 	(2 * best_pitch[0] as isize - offset) as usize
+}
+
+/// The normalized correlation of a lag with energy `yy` against a signal with energy `xx`.
+fn compute_pitch_gain(xy: f32, xx: f32, yy: f32) -> f32 {
+	xy / math::sqrt(1.0 + xx * yy)
+}
+
+/// Refine the pitch period `t0` that `pitch_search` found, checking whether a submultiple
+/// of it correlates almost as well, as when the search locked onto a multiple of the true
+/// period. `x` holds `max_period` samples of history and then `n` of the frame, all at half
+/// rate; periods are at full rate. Returns the period and its gain.
+pub(super) fn remove_doubling(
+	x: &[f32],
+	max_period: usize,
+	min_period: usize,
+	n: usize,
+	t0: usize,
+	prev_period: usize,
+	prev_gain: f32,
+) -> (usize, f32) {
+	const SECOND_CHECK: [usize; 16] = [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2];
+	let min_period0 = min_period;
+	let max_period = max_period / 2;
+	let min_period = min_period / 2;
+	let prev_period = prev_period / 2;
+	let n = n / 2;
+	let t0 = (t0 / 2).min(max_period - 1);
+	// The frame starts at `base`; `lag(t)` is it delayed by `t`.
+	let base = max_period;
+	let frame = &x[base..base + n];
+	let lag = |t: usize| &x[base - t..];
+
+	let xx = inner_prod(frame, frame);
+	let xy = inner_prod(frame, lag(t0));
+	let mut yy_lookup = [0.0f32; super::MAX_PERIOD / 2 + 1];
+	yy_lookup[0] = xx;
+	let mut yy = xx;
+	for i in 1..=max_period {
+		yy = yy + x[base - i] * x[base - i] - x[base + n - i] * x[base + n - i];
+		yy_lookup[i] = math::max(0.0, yy);
+	}
+	let yy = yy_lookup[t0];
+	let mut best_xy = xy;
+	let mut best_yy = yy;
+	let g0 = compute_pitch_gain(xy, xx, yy);
+	let mut g = g0;
+	let mut t = t0;
+	// Look for any pitch at t0/k.
+	for (k, &second_check) in SECOND_CHECK.iter().enumerate().skip(2) {
+		let t1 = (2 * t0 + k) / (2 * k);
+		if t1 < min_period {
+			break;
+		}
+		// Look for another strong correlation at t1b.
+		let t1b = if k == 2 {
+			if t1 + t0 > max_period {
+				t0
+			} else {
+				t0 + t1
+			}
+		} else {
+			(2 * second_check * t0 + k) / (2 * k)
+		};
+		let xy = 0.5 * (inner_prod(frame, lag(t1)) + inner_prod(frame, lag(t1b)));
+		let yy = 0.5 * (yy_lookup[t1] + yy_lookup[t1b]);
+		let g1 = compute_pitch_gain(xy, xx, yy);
+		let cont = if t1.abs_diff(prev_period) <= 1 {
+			prev_gain
+		} else if t1.abs_diff(prev_period) <= 2 && 5 * k * k < t0 {
+			0.5 * prev_gain
+		} else {
+			0.0
+		};
+		// Bias against very short periods, which short-term correlation fakes.
+		let thresh = if t1 < 3 * min_period {
+			math::max(0.4, 0.85 * g0 - cont)
+		} else if t1 < 2 * min_period {
+			math::max(0.5, 0.9 * g0 - cont)
+		} else {
+			math::max(0.3, 0.7 * g0 - cont)
+		};
+		if g1 > thresh {
+			best_xy = xy;
+			best_yy = yy;
+			t = t1;
+			g = g1;
+		}
+	}
+	let best_xy = math::max(0.0, best_xy);
+	let mut pg = if best_yy <= best_xy {
+		1.0
+	} else {
+		best_xy / (best_yy + 1.0)
+	};
+
+	let xcorr: [f32; 3] = std::array::from_fn(|k| inner_prod(frame, lag(t + k - 1)));
+	let offset = if xcorr[2] - xcorr[0] > 0.7 * (xcorr[1] - xcorr[0]) {
+		1
+	} else if xcorr[0] - xcorr[2] > 0.7 * (xcorr[1] - xcorr[2]) {
+		-1
+	} else {
+		0
+	};
+	if pg > g {
+		pg = g;
+	}
+	let period = (2 * t).saturating_add_signed(offset).max(min_period0);
+	(period, pg)
 }
