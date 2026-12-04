@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.3.0...kodecs-h264-v0.3.1) - 2026-12-04
+
+### Other
+
+- Decode Constrained Baseline ([#130](https://github.com/moq-dev/kodecs/pull/130))
+
 ### Added
 
 - `Decoder` decodes progressive 8-bit 4:2:0 Constrained Baseline streams (CAVLC, I and P
