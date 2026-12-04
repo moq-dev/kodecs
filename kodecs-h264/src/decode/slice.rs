@@ -543,11 +543,10 @@ enum Shape {
 	Other,
 }
 
-/// Each motion vector component's range in quarter samples: horizontal [-2048, 2047.75] and
-/// vertical [-512, 511.75] luma samples, the widest of any level (Table A-1).
 /// The motion vector range of a level, horizontal then vertical, in quarter samples (Table A-1,
-/// A.3.1): levels 6 and up widen both axes to [-8192, 8191.75] samples. Below, levels 3.1 and up
-/// set the vertical range, which lower levels narrow but the decoder doesn't hold them to.
+/// A.3.1): [-8192, 8191.75] luma samples on both axes at levels 6 and up. Below, horizontal
+/// [-2048, 2047.75] and vertical [-512, 511.75], the vertical range of levels 3.1 and up, which
+/// lower levels narrow but the decoder doesn't hold them to.
 pub fn mv_range(level: Level) -> [(i32, i32); 2] {
 	match level {
 		Level::L6 | Level::L6_1 | Level::L6_2 => [(-32768, 32767); 2],

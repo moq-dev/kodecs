@@ -264,8 +264,9 @@ fn ref_idx(r: &mut BitReader, refs: u8) -> Result<u8, Error> {
 	}
 }
 
-/// One `mvd_lX` pair. Each component of a motion vector lies within [-8192, 8191] quarter
-/// samples (Table A-1), so a difference of two lies within twice that.
+/// One `mvd_lX` pair, each component within twice the widest vector range of any level,
+/// [-32768, 32767] quarter samples (Table A-1); the slice checks the vector against its own
+/// level's range.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
 	requires
@@ -274,8 +275,6 @@ fn ref_idx(r: &mut BitReader, refs: u8) -> Result<u8, Error> {
 		final(r).wf(),
 ))]
 fn mvd(r: &mut BitReader) -> Result<[i32; 2], Error> {
-	// Each component of a vector lies within [-32768, 32767] at any level, so a difference
-	// within twice that.
 	let x = r.read_se_bounded(-65535, 65535)?;
 	let y = r.read_se_bounded(-65535, 65535)?;
 	Ok([x, y])
