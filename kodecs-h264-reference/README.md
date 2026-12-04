@@ -31,7 +31,8 @@ Unpublished, and outside the workspace's default members, so `just ci` never run
   `medium`, tuned `zerolatency`, and OpenH264, at matched settings and a bitrate ladder per source.
 - `benches/encode.rs` times each on the 1080p sources, on one thread and on every core, recording
   each frame's latency to its first and last encoded byte:
-  `just bench -- -p kodecs-h264-reference --features encode-bench --bench encode`. Its
+  `just bench -- -p kodecs-h264-reference --features encode-bench --bench encode`, after one
+  `just fetch` (or `just reference`) for the raw sources, which `just bench` leaves out. Its
   `encode-bench` feature keeps it out of `--benches`, and so out of Nightly, until kodecs-h264
   encodes.
 - `examples/compression.rs` prints each one's BD-rate against x264 `medium`, by PSNR, SSIM, and

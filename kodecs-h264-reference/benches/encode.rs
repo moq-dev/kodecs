@@ -1,5 +1,6 @@
 //! Each encoder `kodecs_h264_reference::lineup` compares on each 1080p raw source, through
-//! `just bench -- -p kodecs-h264-reference --features encode-bench --bench encode`: x264 and
+//! `just bench -- -p kodecs-h264-reference --features encode-bench --bench encode` after `just
+//! fetch` has downloaded the raw sources once (`just bench` fetches only Nightly's): x264 and
 //! OpenH264 on one thread, and on every core the host has, x264 with sliced threads
 //! (`zerolatency`'s default, rows of their own since they trade compression for latency), with
 //! threads by frame at `veryfast`, and OpenH264 with a slice a thread, on up to the four threads
