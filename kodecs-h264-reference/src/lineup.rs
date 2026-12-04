@@ -92,8 +92,11 @@ impl fmt::Display for Threads {
 }
 
 /// The bitrates a source's curve takes, in bits per second per pixel of a frame: the camera's
-/// from 1 to 5 Mbit/s at 720p, and the screen's, whose mostly still text the encoders code in far
-/// fewer bits, from 0.14 to 0.8, below where they stop spending what they are given.
+/// from 1 to 5 Mbit/s at 720p; the screen's, whose mostly still text the encoders code in far
+/// fewer bits, from 0.14 to 0.8, below where they stop spending what they are given; and the
+/// slides', from 0.3 to 4.8, since a one-frame rate buffer starves x264's picture at each slide
+/// change while OpenH264, which has none, overshoots, and lower rungs leave their curves no
+/// quality in common.
 ///
 /// # Panics
 ///
@@ -102,6 +105,7 @@ pub fn ladder(source: &Source) -> [f64; 4] {
 	match source.name.split('-').next() {
 		Some("camera") => [1.1, 1.9, 3.3, 5.4],
 		Some("screen") => [0.15, 0.27, 0.48, 0.85],
+		Some("slides") => [0.3, 0.8, 2.0, 4.8],
 		_ => panic!("no bitrate ladder for {}", source.name),
 	}
 }

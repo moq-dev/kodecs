@@ -204,7 +204,7 @@
             };
 
         # kodecs-h264-harness/clips/'s x264, FFmpeg with every hardware encoder its platform has,
-        # and on Linux the virtual display the screen capture is recorded on. Pinned, so the x264
+        # and on Linux the virtual display the screen captures are recorded on. Pinned, so the x264
         # clips re-encode byte for byte.
         devShells.clips = pkgs.mkShell {
           packages = [
@@ -215,6 +215,7 @@
             pkgs.xorg-server
             pkgs.xterm
             pkgs.xdotool
+            pkgs.feh
             pkgs.vim
           ];
           env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

@@ -29,6 +29,10 @@ stays within the frame budget without a long quality dip.
   each macroblock before regular search. Scrolling is the common case.
 - Text: prefer 4x4 intra and transforms on high-contrast blocks, and spend
   bits on edges rather than flat regions.
+- The harness's raw sources cover scrolling text and an editor (`source-screen`) and slide
+  changes (`source-slides`). Add a game capture the same way, with
+  `kodecs-h264-harness/clips/sources.sh` and `upload.sh`, from a game whose art licence allows
+  redistribution.
 - Detect a scene cut (a slide change) from the damage area or a cheap
   difference, and let [rate control](/quest/m2/kodecs-h264/rate.md) spread the
   cost across the next frames instead of one oversized frame.

@@ -22,9 +22,10 @@ decoding than the conformance streams' QCIF and CIF. Each capture is a bare Anne
 without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.txt), which only
 `just bench` and `just reference` fetch.
 
-- The raw sources, `source-camera` and `source-screen`, are 60 frames each at 1080p and 720p as y4m:
-  frames 6500 to 6559 of "Tears of Steel", (CC) Blender Foundation | mango.blender.org, under
-  CC BY 3.0, and a screen capture of an editor recorded for them, under CC0 1.0.
+- The raw sources, `source-camera`, `source-screen`, and `source-slides`, are 60 frames each at
+  1080p and 720p as y4m: frames 6500 to 6559 of "Tears of Steel", (CC) Blender Foundation |
+  mango.blender.org, under CC BY 3.0, and screen captures of an editor and of slide changes
+  recorded for them, under CC0 1.0.
   [`clips/sources.sh`](clips/sources.sh) made them, and only an explicit `just fetch` downloads
   them.
 - [`clips/encode.sh`](clips/encode.sh) encodes each as live streams at Baseline 720p, Baseline

@@ -11,6 +11,12 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Builds benches/encode.rs, which `--benches` skips without it, keeping it out of Nightly's
+# `--workspace --benches`: until kodecs-h264 encodes it times only x264 and OpenH264, whose rows
+# move only with the Nix pins, at 40 minutes a tree.
+encode-bench = []
+
 [dependencies]
 ffmpeg-next = { version = "9.1.0", default-features = false, features = ["format"] }
 kodecs-h264 = { path = "../kodecs-h264" }
@@ -31,6 +37,7 @@ harness = false
 [[bench]]
 name = "encode"
 harness = false
+required-features = ["encode-bench"]
 
 [lints]
 workspace = true

@@ -123,9 +123,9 @@ test: fetch-tests
 # sources against its reconstruction, in the flake's .#reference shell, which alone builds
 # OpenH264.
 reference: fetch
-	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --locked -- -D warnings
-	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --locked
-	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --locked
+	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
+	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
+	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --all-features --locked
 
 # Print each reference encoder's BD-rate against x264 `medium`, by PSNR, SSIM, and VMAF, on every
 # raw source, which swole would recompute in each of its passes as `just bench` setup.

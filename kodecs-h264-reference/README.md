@@ -30,7 +30,10 @@ Unpublished, and outside the workspace's default members, so `just ci` never run
 - `lineup` names what the encoder benchmarks compare: x264 at `ultrafast`, `veryfast`, and
   `medium`, tuned `zerolatency`, and OpenH264, at matched settings and a bitrate ladder per source.
 - `benches/encode.rs` times each on the 1080p sources, on one thread and on every core, recording
-  each frame's latency to its first and last encoded byte: `just bench -- -p kodecs-h264-reference`.
+  each frame's latency to its first and last encoded byte:
+  `just bench -- -p kodecs-h264-reference --features encode-bench --bench encode`. Its
+  `encode-bench` feature keeps it out of `--benches`, and so out of Nightly, until kodecs-h264
+  encodes.
 - `examples/compression.rs` prints each one's BD-rate against x264 `medium`, by PSNR, SSIM, and
   VMAF, on every source: `just compression`. It is deterministic per build, and swole would redo
   its encodes in every pass, so it stays out of the benches.
