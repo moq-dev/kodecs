@@ -3,6 +3,20 @@ use std::ops::Range;
 use super::{ilog, low_mask, State, CODE_BOTTOM, CODE_SHIFT, CODE_TOP, MAX_RAW_BITS, SYMBOL_BITS, UINT_BITS};
 use crate::Error;
 
+/// An [`Encoder`]'s state, without its buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct Checkpoint {
+	front: usize,
+	back: usize,
+	raw: u32,
+	raw_bits: u32,
+	state: State,
+	value: u32,
+	pending_byte: Option<u8>,
+	pending_ffs: usize,
+	error: Option<Error>,
+}
+
 /// Writes range-coded symbols from the front and raw bits from the back of a frame.
 pub(crate) struct Encoder<'a> {
 	buf: &'a mut [u8],
@@ -185,6 +199,46 @@ impl<'a> Encoder<'a> {
 	/// The number of range bytes already written at the front.
 	pub(crate) fn range_bytes(&self) -> usize {
 		self.front
+	}
+
+	/// The coder's state, to [`Self::restore`] later as C copies its `ec_enc`, leaving the
+	/// bytes already written alone.
+	pub(crate) fn checkpoint(&self) -> Checkpoint {
+		Checkpoint {
+			front: self.front,
+			back: self.back,
+			raw: self.raw,
+			raw_bits: self.raw_bits,
+			state: self.state,
+			value: self.value,
+			pending_byte: self.pending_byte,
+			pending_ffs: self.pending_ffs,
+			error: self.error,
+		}
+	}
+
+	/// Rewind to a [`Self::checkpoint`] of this coder.
+	pub(crate) fn restore(&mut self, checkpoint: &Checkpoint) {
+		assert!(checkpoint.front <= checkpoint.back && checkpoint.back <= self.buf.len());
+		self.front = checkpoint.front;
+		self.back = checkpoint.back;
+		self.raw = checkpoint.raw;
+		self.raw_bits = checkpoint.raw_bits;
+		self.state = checkpoint.state;
+		self.value = checkpoint.value;
+		self.pending_byte = checkpoint.pending_byte;
+		self.pending_ffs = checkpoint.pending_ffs;
+		self.error = checkpoint.error;
+	}
+
+	/// The range bytes written at the front so far.
+	pub(crate) fn range_written(&self) -> &[u8] {
+		&self.buf[..self.front]
+	}
+
+	/// The range bytes written at the front so far, to restore after a [`Self::restore`].
+	pub(crate) fn range_written_mut(&mut self) -> &mut [u8] {
+		&mut self.buf[..self.front]
 	}
 
 	/// The current range width, reported as the final range after encoding.

@@ -18,15 +18,15 @@ use super::{
 /// `BWE_AFTER_LOSS_Q16`: the bandwidth expansion after a loss.
 const BWE_AFTER_LOSS_Q16: i32 = 63570;
 /// `QUANT_LEVEL_ADJUST_Q10`.
-const QUANT_LEVEL_ADJUST_Q10: i32 = 80;
+pub(super) const QUANT_LEVEL_ADJUST_Q10: i32 = 80;
 const NLSF_QUANT_MAX_AMPLITUDE: usize = 4;
-const N_LEVELS_QGAIN: i32 = 64;
-const MIN_DELTA_GAIN_QUANT: i32 = -4;
-const MAX_DELTA_GAIN_QUANT: i32 = 36;
+pub(super) const N_LEVELS_QGAIN: i32 = 64;
+pub(super) const MIN_DELTA_GAIN_QUANT: i32 = -4;
+pub(super) const MAX_DELTA_GAIN_QUANT: i32 = 36;
 /// `((MIN_QGAIN_DB * 128) / 6 + 16 * 128)`, for a minimum of 2 dB.
-const GAIN_OFFSET: i32 = 2090;
+pub(super) const GAIN_OFFSET: i32 = 2090;
 /// `INV_SCALE_Q16`, for 64 levels from 2 to 88 dB.
-const GAIN_INV_SCALE_Q16: i32 = 1_907_825;
+pub(super) const GAIN_INV_SCALE_Q16: i32 = 1_907_825;
 
 /// What a frame codes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,17 +55,17 @@ pub(super) enum Coding {
 /// A frame's quantization indices.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Indices {
-	gains: [i8; MAX_NB_SUBFR],
-	ltp: [i8; MAX_NB_SUBFR],
-	nlsf: [i8; MAX_LPC_ORDER + 1],
-	lag: i16,
-	contour: i8,
+	pub gains: [i8; MAX_NB_SUBFR],
+	pub ltp: [i8; MAX_NB_SUBFR],
+	pub nlsf: [i8; MAX_LPC_ORDER + 1],
+	pub lag: i16,
+	pub contour: i8,
 	pub signal_type: SignalType,
-	quant_offset_type: usize,
-	nlsf_interp_q2: i8,
-	per_index: usize,
-	ltp_scale: usize,
-	seed: i8,
+	pub quant_offset_type: usize,
+	pub nlsf_interp_q2: i8,
+	pub per_index: usize,
+	pub ltp_scale: usize,
+	pub seed: i8,
 }
 
 /// The parameters a frame decodes to.
@@ -177,7 +177,7 @@ impl Channel {
 	/// Switch to the internal `rate` and output `api_hz`, after [`Self::nb_subfr`] is set.
 	pub fn set_rate(&mut self, rate: Rate, api_hz: i32) {
 		if self.rate != Some(rate) || self.fs_api_hz != api_hz {
-			self.resampler = Some(Resampler::new(rate, api_hz));
+			self.resampler = Some(Resampler::new(rate.hz(), api_hz, false));
 			self.fs_api_hz = api_hz;
 		}
 		if self.rate != Some(rate) {
@@ -256,7 +256,13 @@ impl Channel {
 	}
 
 	/// Decode the side information.
-	fn decode_indices(&mut self, range: &mut range::Decoder<'_>, frame: usize, redundant: bool, coding: Coding) {
+	pub(super) fn decode_indices(
+		&mut self,
+		range: &mut range::Decoder<'_>,
+		frame: usize,
+		redundant: bool,
+		coding: Coding,
+	) {
 		let codebook = self.codebook();
 		let indices = &mut self.indices;
 		let ix = if redundant || self.vad_flags[frame] {
@@ -439,7 +445,7 @@ impl Channel {
 	}
 
 	/// Inverse noise shaping quantization: long- and short-term prediction from the pulses.
-	fn decode_core(&mut self, control: &mut FrameControl, xq: &mut [i16], pulses: &[i16; MAX_FRAME_LENGTH]) {
+	pub(super) fn decode_core(&mut self, control: &mut FrameControl, xq: &mut [i16], pulses: &[i16; MAX_FRAME_LENGTH]) {
 		let ltp_mem = self.ltp_mem_length();
 		let subfr = self.subfr_length();
 		let order = self.lpc_order();
@@ -566,7 +572,7 @@ impl Channel {
 }
 
 /// Dequantize gain indices, uniform on a log scale, tracking the previous index.
-fn gains_dequant(gains_q16: &mut [i32], indices: &[i8], prev: &mut i8, conditional: bool) {
+pub(super) fn gains_dequant(gains_q16: &mut [i32], indices: &[i8], prev: &mut i8, conditional: bool) {
 	for (k, (gain, &index)) in gains_q16.iter_mut().zip(indices).enumerate() {
 		let mut level = i32::from(*prev);
 		if k == 0 && !conditional {

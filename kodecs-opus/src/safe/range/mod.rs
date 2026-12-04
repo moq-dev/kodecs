@@ -9,8 +9,7 @@ mod encoder;
 mod tests;
 
 pub(crate) use decoder::Decoder;
-#[cfg(test)]
-use encoder::Encoder;
+pub(crate) use encoder::Encoder;
 
 const SYMBOL_BITS: u32 = u8::BITS;
 const CODE_TOP: u32 = 1 << (u32::BITS - 1);
@@ -32,6 +31,7 @@ fn low_mask(bits: u32) -> u32 {
 }
 
 /// The range width and the whole bits accounted for so far.
+#[derive(Clone, Copy)]
 struct State {
 	width: u32,
 	whole_bits: u32,
