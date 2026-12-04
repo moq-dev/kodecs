@@ -1,13 +1,14 @@
 //! Every in-scope conformance stream against its reference output, with no decoder: kodecs-h264's
 //! parser splits the stream into access units and sizes each picture by its SPS's cropping, and
 //! the reference must hold exactly those pictures. The comparison itself is checked by tampering
-//! with what it is given.
+//! with what it is given. Then kodecs-h264's decoder against every stream.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kodecs_h264_harness::conformance::{self, Archive};
-use kodecs_h264_harness::{AccessUnits, Decoder, Error, Picture, Plane, Result, access_units, in_scope};
+use kodecs_h264_harness::kodecs::Kodecs;
+use kodecs_h264_harness::{AccessUnits, Decoder, Error, Picture, Plane, Result, access_units, in_baseline, in_scope};
 
 /// A stand-in decoder that outputs, once flushed, one picture per access unit in decode order,
 /// sized as the splitter found its SPS crops it, and filled from the reference output.
@@ -95,6 +96,39 @@ fn archive(name: &str) -> Archive {
 /// are exactly the reference output.
 #[test]
 fn streams() {
+	each(|archive| {
+		// conformance.txt's scope and `in_scope` agree.
+		if !in_scope(&archive.bitstream()?) {
+			return Err(Error::Unsupported("out of kodecs-h264's scope".into()));
+		}
+		archive.check(&mut Replay::new(archive)?).map(drop)
+	});
+}
+
+/// kodecs-h264's decoder matches every stream that keeps to its tools ([`in_baseline`]) bit
+/// for bit, and refuses every other with `Unsupported`, so a stream it starts decoding fails
+/// this until `in_baseline` takes it in.
+#[test]
+fn kodecs() {
+	each(|archive| {
+		let result = archive.check(&mut Kodecs::new());
+		match (in_baseline(&archive.bitstream()?), result) {
+			(true, result) => result.map(drop),
+			(false, Err(Error::Decoder(err)))
+				if err.downcast_ref::<kodecs_h264::Error>() == Some(&kodecs_h264::Error::Unsupported) =>
+			{
+				Ok(())
+			}
+			(false, Ok(pictures)) => Err(Error::Unsupported(format!(
+				"decoded all {pictures} pictures, though outside `in_baseline`"
+			))),
+			(false, Err(err)) => Err(err),
+		}
+	});
+}
+
+/// Runs `check` on every stream, spread over the cores, and fails listing each it fails.
+fn each(check: impl Fn(&Archive) -> Result<()> + Sync) {
 	let streams = conformance::streams();
 	// Inflating every archive dominates, so spread the streams over the cores.
 	let next = AtomicUsize::new(0);
@@ -105,14 +139,7 @@ fn streams() {
 				scope.spawn(|| {
 					let mut failed = Vec::new();
 					while let Some(&stream) = streams.get(next.fetch_add(1, Ordering::Relaxed)) {
-						let result = Archive::open(stream).and_then(|archive| {
-							// conformance.txt's scope and `in_scope` agree.
-							if !in_scope(&archive.bitstream()?) {
-								return Err(Error::Unsupported("out of kodecs-h264's scope".into()));
-							}
-							archive.check(&mut Replay::new(&archive)?)
-						});
-						if let Err(err) = result {
+						if let Err(err) = Archive::open(stream).and_then(|archive| check(&archive)) {
 							failed.push(format!("{}: {err}", stream.name));
 						}
 					}

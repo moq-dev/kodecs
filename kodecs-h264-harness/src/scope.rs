@@ -39,6 +39,24 @@ pub fn in_scope(stream: &[u8]) -> bool {
 	})
 }
 
+/// Whether `stream` is in [`in_scope`] and uses only the tools kodecs-h264's decoder has so
+/// far, Constrained Baseline's: CAVLC, I and P slices, flat scaling, no weighted prediction,
+/// and no 8x8 transform. The decoder refuses the rest of [`in_scope`] with `Unsupported`.
+pub fn in_baseline(stream: &[u8]) -> bool {
+	if !in_scope(stream) {
+		return false;
+	}
+	let mut parser = Parser::new(stream.len());
+	nal_units(stream).all(|(_, nal)| match parser.parse(nal) {
+		Ok(Unit::Sps(sps)) => sps.scaling.is_none(),
+		Ok(Unit::Pps(pps)) => {
+			!pps.entropy_coding_mode && !pps.weighted_pred && !pps.transform_8x8_mode && pps.scaling.is_none()
+		}
+		Ok(Unit::Slice { header, .. }) => matches!(header.slice_type, SliceType::I | SliceType::P),
+		_ => true,
+	})
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

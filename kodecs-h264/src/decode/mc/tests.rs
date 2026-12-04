@@ -21,11 +21,22 @@ impl Rng {
 }
 
 /// Every kernel set this CPU runs.
-fn isas() -> Vec<Isa> {
-	[Kernels::Scalar, Kernels::Intrinsics, Kernels::Asm]
+fn isas() -> Vec<Kernels> {
+	[Set::Scalar, Set::Intrinsics, Set::Asm]
 		.into_iter()
-		.filter_map(Isa::new)
+		.filter_map(Kernels::new)
 		.collect()
+}
+
+/// A plane holding `samples`, padded.
+fn plane(samples: &[u8], width: usize, height: usize) -> Plane {
+	let mut plane = Plane::new(width, height);
+	for y in 0..height {
+		let at = (y + PAD) * plane.stride + PAD;
+		plane.data[at..at + width].copy_from_slice(&samples[y * width..][..width]);
+	}
+	plane.extend();
+	plane
 }
 
 /// 8.4.2.2.1 read literally, sample by sample: every reference sample through Clip3 into the
@@ -101,7 +112,7 @@ fn kernels_match_scalar() {
 		for kind in [Filter::Copy, Filter::H, Filter::V, Filter::Hv] {
 			let mut want = vec![0; 256];
 			filter(
-				Isa::new(Kernels::Scalar).unwrap(),
+				&Kernels::new(Set::Scalar).unwrap(),
 				kind,
 				&mut want,
 				16,
@@ -113,8 +124,8 @@ fn kernels_match_scalar() {
 			);
 			for isa in isas() {
 				let mut got = vec![0; 256];
-				filter(isa, kind, &mut got, 16, &src, origin, stride, 16, h);
-				assert_eq!(got, want, "{isa:?} {kind:?} h={h} origin={origin}");
+				filter(&isa, kind, &mut got, 16, &src, origin, stride, 16, h);
+				assert_eq!(got, want, "{:?} {kind:?} h={h} origin={origin}", isa.set());
 			}
 		}
 	}
@@ -129,7 +140,7 @@ fn predict_matches_spec() {
 		let width = 16 + rng.below(80) as usize;
 		let height = 16 + rng.below(80) as usize;
 		let samples = rng.bytes(width * height);
-		let plane = Plane::new(&samples, width, height);
+		let plane = plane(&samples, width, height);
 		let (w, h) = ([4, 8, 16][rng.below(3) as usize], [4, 8, 16][rng.below(3) as usize]);
 		let x = rng.below((width - w + 1) as u64) as usize;
 		let y = rng.below((height - h + 1) as u64) as usize;
@@ -145,10 +156,12 @@ fn predict_matches_spec() {
 		let want = reference(&samples, width, height, x, y, w, h, mvx, mvy);
 		for isa in isas() {
 			let mut got = vec![0; w * h];
-			predict(isa, &mut got, w, &plane, x, y, w, h, mvx, mvy);
+			predict(&isa, &mut got, w, &plane, x, y, w, h, mvx, mvy);
 			assert_eq!(
-				got, want,
-				"{isa:?} {width}x{height} block {w}x{h} at ({x}, {y}) mv ({mvx}, {mvy})"
+				got,
+				want,
+				"{:?} {width}x{height} block {w}x{h} at ({x}, {y}) mv ({mvx}, {mvy})",
+				isa.set()
 			);
 		}
 	}
@@ -160,5 +173,5 @@ fn predict_matches_spec() {
 fn filter_refuses_a_short_destination() {
 	let src = vec![0u8; 64 * 64];
 	let mut dst = [0u8; 16];
-	filter(Isa::detect(), Filter::Hv, &mut dst, 16, &src, 0, 64, 16, 16);
+	filter(&Kernels::detect(), Filter::Hv, &mut dst, 16, &src, 0, 64, 16, 16);
 }

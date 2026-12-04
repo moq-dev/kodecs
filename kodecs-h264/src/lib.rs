@@ -26,11 +26,13 @@
 //! # Ok::<(), kodecs_h264::Error>(())
 //! ```
 
+mod decode;
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub mod fuzz;
 mod syntax;
 
+pub use decode::{Decoder, Picture, PlaneRef};
 pub use syntax::*;
 
 #[cfg(test)]

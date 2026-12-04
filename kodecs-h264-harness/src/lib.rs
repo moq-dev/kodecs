@@ -2,18 +2,20 @@
 
 //! Checks H.264 decoders against the ITU-T H.264.1 conformance streams.
 //!
-//! Every decoder sits behind [`Decoder`]. [`conformance`] decodes each conformance stream and
-//! fails on the first picture that differs from the stream's reference output. The reference
+//! Every decoder sits behind [`Decoder`], kodecs-h264's own as [`kodecs::Kodecs`].
+//! [`conformance`] decodes each conformance stream and fails on the first picture that differs
+//! from the stream's reference output. The reference
 //! decoders (OpenH264 and FFmpeg), the differential fuzz body, and the benchmarks live in
 //! `kodecs-h264-reference`, outside the merge queue's build.
 
 pub mod conformance;
 mod error;
+pub mod kodecs;
 mod scope;
 mod split;
 
 pub use error::{Error, Result};
-pub use scope::in_scope;
+pub use scope::{in_baseline, in_scope};
 pub use split::{AccessUnit, AccessUnits, access_units};
 
 /// An H.264 decoder fed one access unit at a time.
