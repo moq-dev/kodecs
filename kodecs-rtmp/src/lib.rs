@@ -24,7 +24,7 @@
 //!
 //! Checked upstream `master` through
 //! [`953fc41df2369d64e9c677369c706da797592e49`](https://github.com/KallDrexx/rust-media-libs/commit/953fc41df2369d64e9c677369c706da797592e49)
-//! (2023-05-31) on 2026-10-31, starting from rml_rtmp 0.8.0
+//! (2023-05-31) on 2026-12-04, starting from rml_rtmp 0.8.0
 //! ([`a25df6bc`](https://github.com/KallDrexx/rust-media-libs/commit/a25df6bc35cdc33f21f7a35efc97e700dcc8fa17))
 //! and rml_amf0 0.3.0. All four subsequent commits were checked:
 //! - [`ec5935a9`](https://github.com/KallDrexx/rust-media-libs/commit/ec5935a97005c7f8a4e75590b95445758a57cccd)
