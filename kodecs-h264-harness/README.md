@@ -38,7 +38,7 @@ without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.tx
 Every decoder sits behind the `Decoder` trait, fed one access unit at a time, split from the
 stream by `access_units` as 7.4.1.2.3 and 7.4.1.2.4 say. `kodecs::Kodecs` puts kodecs-h264's
 own decoder behind it, and `tests/conformance.rs` checks that it matches every stream that
-keeps to its tools (`in_baseline`) and refuses every other with `Unsupported`.
+keeps to its tools (`in_main`) and refuses every other with `Unsupported`.
 
 OpenH264 and FFmpeg, the reference decoders, live in
 [`kodecs-h264-reference`](../kodecs-h264-reference), outside the merge queue's build.

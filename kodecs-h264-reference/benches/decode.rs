@@ -35,12 +35,12 @@ fn clips() -> Vec<&'static str> {
 	CONFORMANCE.into_iter().chain(clip::captures()).collect()
 }
 
-/// The streams above that kodecs-h264 decodes, the Constrained Baseline ones.
-fn baseline() -> Vec<&'static str> {
-	let conformance = ["BA1_FT_C", "CI1_FT_B"];
+/// The streams above that kodecs-h264 decodes: all but High profile's.
+fn main_profile() -> Vec<&'static str> {
+	let conformance = ["BA1_FT_C", "CI1_FT_B", "CABA2_Sony_E", "CAWP1_TOSHIBA_E"];
 	clips()
 		.into_iter()
-		.filter(|name| conformance.contains(name) || name.contains("-baseline-"))
+		.filter(|name| conformance.contains(name) || name.contains("-baseline-") || name.contains("-main-"))
 		.collect()
 }
 
@@ -97,7 +97,7 @@ fn decode(mut decoder: impl Decoder, clip: &Clip) -> usize {
 	pictures
 }
 
-#[bench(args = baseline(), setup = load, items = units)]
+#[bench(args = main_profile(), setup = load, items = units)]
 fn kodecs(clip: &Clip) -> usize {
 	decode(Kodecs::new(), clip)
 }

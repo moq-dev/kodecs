@@ -25,6 +25,9 @@ pub const MAX_FRAMES: usize = 16;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_LIST: usize = 32;
 
+/// List 0 and list 1 of a B slice, as indices into the buffer's frames.
+pub type Lists = (Vec<Option<usize>>, Vec<Option<usize>>);
+
 /// A frame the buffer holds.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug)]
@@ -46,7 +49,7 @@ pub struct Frame {
 	pub poc: i32,
 }
 
-/// One entry of a reference picture list: the picture and its id.
+/// One entry of a reference picture list: the picture and what prediction needs to know of it.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Debug, Clone)]
@@ -55,6 +58,10 @@ pub struct Ref {
 	pub pic: Arc<Picture>,
 	/// The frame's id, which the deblocking filter compares.
 	pub id: u64,
+	/// `PicOrderCnt`, for temporal direct and implicit weighted prediction.
+	pub poc: i32,
+	/// Marked "used for long-term reference".
+	pub long_term: bool,
 }
 
 /// The decoded picture buffer.
@@ -379,6 +386,198 @@ impl Dpb {
 		Ok(list)
 	}
 
+	/// `RefPicList0` and `RefPicList1` of a B slice of the current picture, whose
+	/// `PicOrderCnt` is `poc` (8.2.4.2.3, 8.2.4.3): `active[X]` entries each, `None` past the
+	/// frames the buffer holds. Frames a `frame_num` gap implies stay out under picture order
+	/// count type 0, as `lsb` says it is; under the others they would need picture order counts
+	/// the decoder doesn't derive, so a list that would hold one is unsupported.
+	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+		requires
+			self.wf(),
+			cur.wf(),
+		ensures
+			r matches Ok((l0, l1)) ==> l0.len() == active0 && names(l0@, self.count())
+				&& l1.len() == active1 && names(l1@, self.count()),
+	))]
+	#[allow(clippy::too_many_arguments, reason = "one list's size and modifications each")]
+	pub fn lists_b(
+		&self,
+		cur: &Current,
+		poc: i32,
+		lsb: bool,
+		active0: usize,
+		active1: usize,
+		mods0: Option<&[Modification]>,
+		mods1: Option<&[Modification]>,
+	) -> Result<Lists, Error> {
+		if active0 > MAX_LIST || active1 > MAX_LIST {
+			return Err(Error::Range);
+		}
+		let n = self.frames.len();
+		// Short-term frames before the current picture by descending PicOrderCnt, those after it
+		// by ascending, and long-term ones by ascending LongTermPicNum, each sorted by insertion.
+		let mut before: Vec<usize> = Vec::new();
+		let mut after: Vec<usize> = Vec::new();
+		let mut longs: Vec<usize> = Vec::new();
+		let mut i = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(
+			invariant
+				self.wf(),
+				n == self.frames.len(),
+				i <= n,
+				before.len() <= i,
+				after.len() <= i,
+				longs.len() <= i,
+				within(before@, n as nat),
+				within(after@, n as nat),
+				within(longs@, n as nat),
+			decreases n - i,
+		))]
+		while i < n {
+			let f = &self.frames[i];
+			if short(f) {
+				if f.pic.is_none() && !lsb {
+					return Err(Error::Unsupported);
+				}
+				if f.pic.is_some() {
+					let p = f.poc;
+					if p < poc {
+						let mut at = 0;
+						#[cfg_attr(verus_keep_ghost, verus_spec(
+							invariant
+								n == self.frames.len(),
+								at <= before.len(),
+								within(before@, n as nat),
+							decreases before.len() - at,
+						))]
+						while at < before.len() && self.frames[before[at]].poc >= p {
+							at += 1;
+						}
+						before.insert(at, i);
+					} else {
+						let mut at = 0;
+						#[cfg_attr(verus_keep_ghost, verus_spec(
+							invariant
+								n == self.frames.len(),
+								at <= after.len(),
+								within(after@, n as nat),
+							decreases after.len() - at,
+						))]
+						while at < after.len() && self.frames[after[at]].poc <= p {
+							at += 1;
+						}
+						after.insert(at, i);
+					}
+				}
+			} else if let Some(idx) = long(f) {
+				let mut at = 0;
+				#[cfg_attr(verus_keep_ghost, verus_spec(
+					invariant
+						n == self.frames.len(),
+						at <= longs.len(),
+						within(longs@, n as nat),
+					decreases longs.len() - at,
+				))]
+				while at < longs.len() && long(&self.frames[longs[at]]).unwrap_or(0) <= idx {
+					at += 1;
+				}
+				longs.insert(at, i);
+			}
+			i += 1;
+		}
+
+		let mut l0 = self.concat(&before, &after, &longs);
+		let mut l1 = self.concat(&after, &before, &longs);
+		// With every short-term frame on one side of the current picture the initial lists
+		// match, and list 1 swaps its first two entries.
+		if (before.is_empty() || after.is_empty()) && l1.len() > 1 {
+			let first = l1[0];
+			let second = l1[1];
+			l1[0] = second;
+			l1[1] = first;
+		}
+		self.fit(&mut l0, active0);
+		self.fit(&mut l1, active1);
+		if let Some(mods) = mods0 {
+			self.modify(cur, &mut l0, active0, mods)?;
+		}
+		if let Some(mods) = mods1 {
+			self.modify(cur, &mut l1, active1, mods)?;
+		}
+		l0.truncate(active0);
+		l1.truncate(active1);
+		Ok((l0, l1))
+	}
+
+	/// `a`, `b`, then `c`, as list entries.
+	#[cfg_attr(verus_keep_ghost, verus_spec(list =>
+		requires
+			within(a@, self.count()),
+			within(b@, self.count()),
+			within(c@, self.count()),
+		ensures
+			names(list@, self.count()),
+	))]
+	fn concat(&self, a: &[usize], b: &[usize], c: &[usize]) -> Vec<Option<usize>> {
+		let mut list: Vec<Option<usize>> = Vec::new();
+		let mut k = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(
+			invariant
+				within(a@, self.count()),
+				names(list@, self.count()),
+			decreases a.len() - k,
+		))]
+		while k < a.len() {
+			list.push(Some(a[k]));
+			k += 1;
+		}
+		let mut k = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(
+			invariant
+				within(b@, self.count()),
+				names(list@, self.count()),
+			decreases b.len() - k,
+		))]
+		while k < b.len() {
+			list.push(Some(b[k]));
+			k += 1;
+		}
+		let mut k = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(
+			invariant
+				within(c@, self.count()),
+				names(list@, self.count()),
+			decreases c.len() - k,
+		))]
+		while k < c.len() {
+			list.push(Some(c[k]));
+			k += 1;
+		}
+		list
+	}
+
+	/// Cuts `list` to its first `active` entries (8.2.4.2) and pads it with `None` to
+	/// `active + 1`, the spare the modification process shifts into (8.2.4.3).
+	#[cfg_attr(verus_keep_ghost, verus_spec(
+		requires
+			names(old(list)@, self.count()),
+		ensures
+			final(list).len() == active + 1,
+			names(final(list)@, self.count()),
+	))]
+	fn fit(&self, list: &mut Vec<Option<usize>>, active: usize) {
+		list.truncate(active);
+		#[cfg_attr(verus_keep_ghost, verus_spec(
+			invariant
+				list.len() <= active + 1,
+				names(list@, self.count()),
+			decreases active + 1 - list.len(),
+		))]
+		while list.len() <= active {
+			list.push(None);
+		}
+	}
+
 	/// Applies `ref_pic_list_modification()` (8.2.4.3.1, 8.2.4.3.2) to `list`, which holds
 	/// `active` entries and the spare.
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -501,6 +700,8 @@ impl Dpb {
 			Some(pic) => Some(Ref {
 				pic: Arc::clone(pic),
 				id: frame.id,
+				poc: frame.poc,
+				long_term: frame.long_term.is_some(),
 			}),
 			None => None,
 		}

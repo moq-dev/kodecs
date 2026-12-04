@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::mc::Kernels;
 use super::picture::{Format, Picture};
 use super::refs::{self, Current, Dpb, Frame, Ref};
+use super::slice::Weighting;
 use super::state::{Mbs, SliceParams};
 use super::{deblock, slice};
 use crate::syntax::{
@@ -19,13 +20,14 @@ use crate::syntax::{
 /// A.3.1).
 const MAX_NAL_BYTES: usize = 800_000 * 1200 / 8;
 
-/// An H.264 decoder for progressive 8-bit 4:2:0 Constrained Baseline streams: CAVLC, I and P
-/// slices, and slices in order.
+/// An H.264 decoder for progressive 8-bit 4:2:0 Main profile streams: CAVLC and CABAC, I, P,
+/// and B slices, weighted prediction, and slices in order.
 ///
 /// Feed it NAL units in decoding order with [`decode`](Self::decode), and after each take the
 /// pictures ready for output with [`next_picture`](Self::next_picture) until it returns `None`;
 /// [`flush`](Self::flush) releases the rest at the end of the stream. A stream outside that
-/// scope, such as CABAC, B slices, or interlacing, fails with [`Error::Unsupported`], and a
+/// scope, such as interlacing or High profile's 8x8 transform, fails with
+/// [`Error::Unsupported`], and a
 /// damaged one with another [`Error`]: nothing is concealed. After an error, decoding resumes
 /// at the next picture that needs nothing the error lost.
 pub struct Decoder {
@@ -225,17 +227,33 @@ impl Decoder {
 		};
 		let width = building.sps.width_mbs as usize;
 		let height = building.sps.height_mbs as usize;
-		let p = header.slice_type == SliceType::P;
-		let refs = if p {
-			let cur = Current::new(&building.sps, header.frame_num)?;
-			let active = header.num_ref_idx_l0_active as usize;
-			let list = self.dpb.list0(&cur, active, header.modification_l0.as_deref())?;
+		let cur = Current::new(&building.sps, header.frame_num)?;
+		let active = [
+			usize::from(header.num_ref_idx_l0_active),
+			usize::from(header.num_ref_idx_l1_active),
+		];
+		let (list0, list1) = match header.slice_type {
+			SliceType::P => (
+				self.dpb.list0(&cur, active[0], header.modification_l0.as_deref())?,
+				Vec::new(),
+			),
+			SliceType::B => self.dpb.lists_b(
+				&cur,
+				building.poc as i32,
+				matches!(building.sps.pic_order_cnt, PicOrderCnt::Lsb { .. }),
+				active[0],
+				active[1],
+				header.modification_l0.as_deref(),
+				header.modification_l1.as_deref(),
+			)?,
+			_ => (Vec::new(), Vec::new()),
+		};
+		let resolve = |list: Vec<Option<usize>>| {
 			list.into_iter()
 				.map(|i| i.and_then(|i| self.dpb.get(i)))
 				.collect::<Vec<Option<Ref>>>()
-		} else {
-			Vec::new()
 		};
+		let refs = [resolve(list0), resolve(list1)];
 
 		let index = building.slices.len() as u32;
 		building.slices.push(SliceParams {
@@ -250,20 +268,42 @@ impl Decoder {
 		let rbsp = unescape(&nal[1..end.max(1)], nal.len())?;
 		let mut r = BitReader::rbsp(&rbsp, true)?;
 		r.skip_bits(header.header_bit_size - 8)?;
+		let weighting = match (header.slice_type, &header.weights) {
+			(_, Some(table)) => Weighting::Explicit(table),
+			(SliceType::B, None) if pps.weighted_bipred_idc == 2 => Weighting::Implicit,
+			_ => Weighting::Default,
+		};
 		let mut decoder = slice::Slice {
 			kernels: &self.kernels,
 			pic: &mut building.pic,
 			mbs: &mut self.mbs,
-			refs: &refs,
-			p,
+			refs: [&refs[0], &refs[1]],
+			kind: header.slice_type,
 			index,
 			first: header.first_mb_in_slice as usize,
 			height,
 			qp: header.slice_qp,
 			constrained: pps.constrained_intra_pred,
 			chroma_qp_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
+			poc: building.poc as i32,
+			direct_spatial: header.direct_spatial_mv_pred,
+			direct_8x8: building.sps.direct_8x8_inference,
+			weighting,
+			last_qp_delta: 0,
+			mvd_ctx: [[[0; 2]; 16]; 2],
+			ref_ctx: [0; 2],
 		};
-		let next = decoder.decode(&mut r)?;
+		let next = if pps.entropy_coding_mode {
+			// cabac_alignment_one_bit (7.3.4).
+			while !r.byte_aligned() {
+				if !r.read_bit()? {
+					return Err(Error::Range);
+				}
+			}
+			decoder.decode_cabac(&rbsp, r.position() / 8, header.cabac_init_idc)?
+		} else {
+			decoder.decode_cavlc(&mut r)?
+		};
 		building.next_mb = next;
 
 		// Each row is deblocked once the row below it, which predicts from its unfiltered
@@ -272,6 +312,7 @@ impl Decoder {
 		while building.deblocked + 1 < complete {
 			deblock::row(
 				&mut building.pic.planes,
+				&building.pic.motion,
 				&self.mbs,
 				&building.slices,
 				building.deblocked,
@@ -338,10 +379,11 @@ impl Decoder {
 		if resized {
 			self.free.clear();
 		}
-		let pic = match self.free.pop().and_then(|pic| pic.reuse(&format, tag)) {
+		let mut pic = match self.free.pop().and_then(|pic| pic.reuse(&format, tag)) {
 			Some(pic) => pic,
 			None => Picture::new(&format, tag),
 		};
+		pic.motion.reset(format.width_mbs() * format.height_mbs());
 		self.mbs.reset(format.width_mbs(), format.height_mbs());
 		self.id += 1;
 		self.building = Some(Building {
@@ -443,7 +485,7 @@ impl Decoder {
 		};
 		let height = b.sps.height_mbs as usize;
 		while b.deblocked < height {
-			deblock::row(&mut b.pic.planes, &self.mbs, &b.slices, b.deblocked);
+			deblock::row(&mut b.pic.planes, &b.pic.motion, &self.mbs, &b.slices, b.deblocked);
 			b.deblocked += 1;
 		}
 		b.pic.extend();
@@ -522,9 +564,9 @@ fn same_picture(b: &Building, nal: NaluHeader, header: &SliceHeader, sps: &Arc<S
 		&& (b.nal.ref_idc == 0) == (nal.ref_idc == 0)
 }
 
-/// Fails a slice outside the decoder's scope: anything but progressive 8-bit 4:2:0 CAVLC with
-/// I and P slices, flat scaling, and no weighted prediction, in a Baseline, Main, or High
-/// profile sequence or an Extended one that keeps to Constrained Baseline.
+/// Fails a slice outside the decoder's scope: anything but progressive 8-bit 4:2:0 with I, P,
+/// and B slices, flat scaling, and the 4x4 transform, in a Baseline, Main, or High profile
+/// sequence or an Extended one that keeps to Constrained Baseline.
 fn check_scope(sps: &Sps, pps: &Pps, header: &SliceHeader) -> Result<(), Error> {
 	sps.check_decoder_scope()?;
 	// constraint_set0_flag and constraint_set1_flag: the stream obeys both Baseline and Main
@@ -536,12 +578,10 @@ fn check_scope(sps: &Sps, pps: &Pps, header: &SliceHeader) -> Result<(), Error> 
 		_ => false,
 	};
 	if !profile
-		|| pps.entropy_coding_mode
 		|| pps.transform_8x8_mode
 		|| pps.scaling.is_some()
 		|| sps.scaling.is_some()
-		|| !matches!(header.slice_type, SliceType::I | SliceType::P)
-		|| (pps.weighted_pred && header.slice_type == SliceType::P)
+		|| !matches!(header.slice_type, SliceType::I | SliceType::P | SliceType::B)
 	{
 		return Err(Error::Unsupported);
 	}

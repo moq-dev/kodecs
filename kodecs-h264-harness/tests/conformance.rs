@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kodecs_h264_harness::conformance::{self, Archive};
 use kodecs_h264_harness::kodecs::Kodecs;
-use kodecs_h264_harness::{AccessUnits, Decoder, Error, Picture, Plane, Result, access_units, in_baseline, in_scope};
+use kodecs_h264_harness::{AccessUnits, Decoder, Error, Picture, Plane, Result, access_units, in_main, in_scope};
 
 /// A stand-in decoder that outputs, once flushed, one picture per access unit in decode order,
 /// sized as the splitter found its SPS crops it, and filled from the reference output.
@@ -105,14 +105,14 @@ fn streams() {
 	});
 }
 
-/// kodecs-h264's decoder matches every stream that keeps to its tools ([`in_baseline`]) bit
+/// kodecs-h264's decoder matches every stream that keeps to its tools ([`in_main`]) bit
 /// for bit, and refuses every other with `Unsupported`, so a stream it starts decoding fails
-/// this until `in_baseline` takes it in.
+/// this until `in_main` takes it in.
 #[test]
 fn kodecs() {
 	each(|archive| {
 		let result = archive.check(&mut Kodecs::new());
-		match (in_baseline(&archive.bitstream()?), result) {
+		match (in_main(&archive.bitstream()?), result) {
 			(true, result) => result.map(drop),
 			(false, Err(Error::Decoder(err)))
 				if err.downcast_ref::<kodecs_h264::Error>() == Some(&kodecs_h264::Error::Unsupported) =>
@@ -120,7 +120,7 @@ fn kodecs() {
 				Ok(())
 			}
 			(false, Ok(pictures)) => Err(Error::Unsupported(format!(
-				"decoded all {pictures} pictures, though outside `in_baseline`"
+				"decoded all {pictures} pictures, though outside `in_main`"
 			))),
 			(false, Err(err)) => Err(err),
 		}

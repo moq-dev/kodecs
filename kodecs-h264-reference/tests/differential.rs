@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use kodecs_h264_harness::kodecs::Kodecs;
-use kodecs_h264_harness::{in_baseline, in_scope};
+use kodecs_h264_harness::{in_main, in_scope};
 use kodecs_h264_reference::fuzz::{decode, differential};
 
 /// The streams in `tests/data` that kodecs-h264's parser tests take beyond the decoder's scope,
@@ -24,7 +24,7 @@ const OUT_OF_SCOPE: [&str; 8] = [
 fn corpus() {
 	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
 	let mut inputs = 0;
-	let mut baseline = 0;
+	let mut decoded = 0;
 	for dir in [root.join("tests/data"), root.join("fuzz/regressions/differential")] {
 		// Skip only a missing directory, so an unreadable one fails instead of passing empty.
 		if !dir.try_exists().expect("checking the corpus directory") {
@@ -43,9 +43,9 @@ fn corpus() {
 				assert_eq!(in_scope(&data), !OUT_OF_SCOPE.contains(&name), "{name} in scope");
 				// The target compares a stream only where kodecs-h264 decodes it, so each valid one
 				// in its tools must.
-				if in_baseline(&data) {
+				if in_main(&data) {
 					decode(&mut Kodecs::new(), &data).unwrap_or_else(|err| panic!("{name}: {err}"));
-					baseline += 1;
+					decoded += 1;
 				}
 			}
 			differential(&data);
@@ -53,5 +53,5 @@ fn corpus() {
 		}
 	}
 	assert!(inputs > 0, "the corpus holds inputs");
-	assert!(baseline > 0, "the corpus holds streams kodecs-h264 decodes");
+	assert!(decoded > 0, "the corpus holds streams kodecs-h264 decodes");
 }

@@ -1,6 +1,6 @@
 //! Every capture the benchmarks decode is a valid stream in kodecs-h264's scope, which FFmpeg,
 //! failing on every error it detects, decodes one picture per access unit at its SPS's size. The
-//! captures hold no reference output, so OpenH264, and kodecs-h264 on the Baseline ones, are
+//! captures hold no reference output, so OpenH264, and kodecs-h264 on the Baseline and Main ones, are
 //! checked against FFmpeg, picture by picture matched by access unit. AMD's VA-API decoder agreed
 //! with FFmpeg bit for bit on the captures OpenH264 differs on.
 
@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;
 
 use kodecs_h264_harness::kodecs::Kodecs;
-use kodecs_h264_harness::{Decoder, Error, Result, access_units, clip, in_baseline, in_scope};
+use kodecs_h264_harness::{Decoder, Error, Result, access_units, clip, in_main, in_scope};
 use kodecs_h264_reference::ffmpeg::Ffmpeg;
 use kodecs_h264_reference::fuzz::decode;
 use kodecs_h264_reference::openh264::OpenH264;
@@ -160,19 +160,17 @@ fn openh264() {
 	});
 }
 
-/// kodecs-h264 decodes FFmpeg's pictures from every capture that keeps to its tools
-/// ([`in_baseline`]), the ones the benches name Baseline, and refuses every other with
-/// `Unsupported`.
+/// kodecs-h264 decodes FFmpeg's pictures, in FFmpeg's output order, from every capture that
+/// keeps to its tools ([`in_main`]), the ones the benches name Baseline or Main, and refuses
+/// every other with `Unsupported`.
 #[test]
 fn kodecs() {
 	check_all(|capture| {
-		let baseline = in_baseline(&capture.stream);
-		if baseline != capture.name.contains("-baseline-") {
-			return Err(format!("in_baseline is {baseline}, against the name"));
+		let main = in_main(&capture.stream);
+		if main != (capture.name.contains("-baseline-") || capture.name.contains("-main-")) {
+			return Err(format!("in_main is {main}, against the name"));
 		}
-		// The Baseline captures, without B pictures, output in decode order, so kodecs-h264's output
-		// order is checked too.
-		match (baseline, output(Ok(Kodecs::new()), &capture.stream)) {
+		match (main, output(Ok(Kodecs::new()), &capture.stream)) {
 			(true, Ok(pictures)) if pictures == capture.pictures => Ok(()),
 			(true, Ok(pictures)) => {
 				let differs = pictures
@@ -191,7 +189,7 @@ fn kodecs() {
 			{
 				Ok(())
 			}
-			(false, Ok(_)) => Err("kodecs-h264 decoded it, though outside `in_baseline`".into()),
+			(false, Ok(_)) => Err("kodecs-h264 decoded it, though outside `in_main`".into()),
 			(_, Err(err)) => Err(format!("kodecs-h264: {err}")),
 		}
 	});

@@ -18,7 +18,7 @@ mod scope;
 mod split;
 
 pub use error::{Error, Result};
-pub use scope::{in_baseline, in_scope};
+pub use scope::{in_main, in_scope};
 pub use split::{AccessUnit, AccessUnits, access_units};
 
 /// An H.264 decoder fed one access unit at a time.
