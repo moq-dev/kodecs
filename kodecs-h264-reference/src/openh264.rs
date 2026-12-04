@@ -137,27 +137,35 @@ impl Decoder for OpenH264 {
 		};
 		// SAFETY: a picture OpenH264 output describes itself in the system buffer variant.
 		let buffer = unsafe { info.UsrData.sSystemBuffer };
-		let (width, height) = (buffer.iWidth as usize, buffer.iHeight as usize);
-		let strides = [
-			buffer.iStride[0] as usize,
-			buffer.iStride[1] as usize,
-			buffer.iStride[1] as usize,
-		];
+		let size = |value: i32| usize::try_from(value).ok().filter(|&value| value > 0);
+		let (Some(width), Some(height), Some(luma), Some(chroma)) = (
+			size(buffer.iWidth),
+			size(buffer.iHeight),
+			size(buffer.iStride[0]),
+			size(buffer.iStride[1]),
+		) else {
+			return Err(Error::Unsupported("OpenH264 output an empty picture".into()));
+		};
+		// A row wider than its stride would read past the plane, whatever input caused it.
+		if dst.iter().any(|plane| plane.is_null()) || width > luma || width.div_ceil(2) > chroma {
+			return Err(Error::Unsupported(format!(
+				"OpenH264 output a {width}x{height} picture that doesn't fit its strides ({luma}, {chroma})"
+			)));
+		}
+		let strides = [luma, chroma, chroma];
 		let plane = |index: usize| {
 			let rows = if index == 0 { height } else { height.div_ceil(2) };
 			let cols = if index == 0 { width } else { width.div_ceil(2) };
 			let len = (rows - 1) * strides[index] + cols;
-			// SAFETY: OpenH264 output a picture of these dimensions and strides at `dst`, valid
-			// until the next call into the decoder, which needs `&mut self` this borrow holds.
+			// SAFETY: OpenH264 output a picture of these dimensions and strides at `dst`, each row
+			// within its stride, valid until the next call into the decoder, which needs
+			// `&mut self` this borrow holds.
 			let data = unsafe { &*slice_from_raw_parts(dst[index].cast_const(), len) };
 			Plane {
 				data,
 				stride: strides[index],
 			}
 		};
-		if dst.iter().any(|plane| plane.is_null()) || width == 0 || height == 0 {
-			return Err(Error::Unsupported("OpenH264 output an empty picture".into()));
-		}
 		Ok(Some(Picture {
 			id: info.uiOutYuvTimeStamp,
 			width,

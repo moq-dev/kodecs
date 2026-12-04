@@ -50,8 +50,14 @@ fetch manifest="inputs.txt":
 		[[ -z $name || $name == \#* || -d $cache/$sha256 ]] || echo "$name $sha256 $url"
 	done <<< "$manifest" | xargs -r -n 3 -P 8 bash -c 'fetch "$@"' fetch
 
+# Fetch every input but the H.264 conformance archives (1.6 GB from a slow server), which only
+# kodecs-h264-harness's tests and kodecs-h264-reference read, not builds or fuzz targets.
+[private]
+fetch-builds:
+	grep -v '^h264-' inputs.txt | just fetch -
+
 # Lint, format-check, and compile every crate but kodecs-h264-reference (`just reference`).
-check: fetch
+check: fetch-builds
 	#!/usr/bin/env bash
 	set -euo pipefail
 	quest check
@@ -197,7 +203,7 @@ verify:
 ci: check test verify
 
 # Fix what the checks can fix themselves.
-fix: fetch
+fix: fetch-builds
 	# No --workspace, as in `just check`: kodecs-h264-reference needs the .#reference shell.
 	cargo clippy --fix --allow-staged --allow-dirty --all-targets --all-features
 	cargo shear --fix
@@ -213,11 +219,9 @@ release:
 # `just fuzz --minimize amf0` shrinks its corpus. The .#fuzz shell supplies nightly Rust
 # and cargo-fuzz (install both on Windows). `just test` replays regressions on stable.
 [positional-arguments]
-fuzz *args:
+fuzz *args: fetch-builds
 	#!/usr/bin/env bash
 	set -euo pipefail
-	# No fuzz target reads the H.264 conformance archives, 1.6 GB from a slow server.
-	grep -v '^h264-' inputs.txt | just fetch -
 	action=run
 	if [[ ${1:-} == --minimize ]]; then
 		action=cmin
