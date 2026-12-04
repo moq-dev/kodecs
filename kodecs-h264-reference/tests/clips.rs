@@ -89,8 +89,10 @@ fn check_all(check: impl Fn(&Capture) -> std::result::Result<(), String>) {
 		"{} captures:
 {}",
 		failures.len(),
-		failures.join("
-")
+		failures.join(
+			"
+"
+		)
 	);
 }
 
