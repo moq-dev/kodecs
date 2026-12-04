@@ -115,6 +115,41 @@ nvidia:
 	done
 	LD_LIBRARY_PATH="$driver_dir" cargo test -p kodecs-nvenc --locked -- --ignored
 
+# Run the ignored kodecs-vaapi tests on each Intel and AMD render node in turn, with the
+# .#vaapi shell's libva, drivers, and FFmpeg. Fails if no such node exists, or if any
+# node lacks an encoder, decoder, or video processor the tests use.
+vaapi:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	[[ "$(uname -s)" == Linux ]] || { echo "just vaapi needs Linux" >&2; exit 1; }
+	# libva picks each node's driver itself; an inherited override would force one on every node.
+	unset LIBVA_DRIVER_NAME
+	nodes=()
+	for node in /dev/dri/renderD*; do
+		vendor=/sys/class/drm/${node##*/}/device/vendor
+		# A node with no PCI parent, such as vgem or an SoC GPU, has no vendor file.
+		[[ -r $vendor ]] || continue
+		# Intel's and AMD's PCI vendor IDs: kodecs-vaapi has no driver for another GPU.
+		case $(< "$vendor") in
+			0x8086 | 0x1002) nodes+=("$node") ;;
+		esac
+	done
+	if [[ ${#nodes[@]} -eq 0 ]]; then
+		echo "just vaapi: no Intel or AMD render node under /dev/dri" >&2
+		exit 1
+	fi
+	# Every node runs, so one GPU's failure does not hide another's.
+	failed=()
+	for node in "${nodes[@]}"; do
+		echo "just vaapi: testing $node" >&2
+		KODECS_VAAPI_DEVICE=$node nix develop .#vaapi --command \
+			cargo test -p kodecs-vaapi --lib --locked -- --ignored || failed+=("$node")
+	done
+	if [[ ${#failed[@]} -gt 0 ]]; then
+		echo "just vaapi: failed on ${failed[*]}" >&2
+		exit 1
+	fi
+
 # Time the default members' bench targets with swole: `just bench` alone, `just bench <commit>`
 # beside that commit's, printing each change. Pass swole's options after the commit, and
 # Cargo's after `--`, such as `just bench main -- -p kodecs-rtmp`, or `-- -p kodecs-h264-reference`

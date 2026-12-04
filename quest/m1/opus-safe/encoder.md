@@ -52,4 +52,3 @@ to wire-compatible libopus 1.6.1). Wire: none.
 ## Required
 
 - [Port the libopus 1.6.1 CELT encoder to safe Rust](/quest/m1/opus-safe/encoder-celt.md) - safe CELT 1.6.1 encode path
-- [Port the libopus 1.6.1 SILK encoder to safe Rust](/quest/m1/opus-safe/encoder-silk.md) - safe SILK 1.6.1 encode path

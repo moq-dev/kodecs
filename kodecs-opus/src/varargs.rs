@@ -7,7 +7,6 @@ pub enum VarArg<'a> {
 	F32Ptr(*mut f32),
 	U8Ptr(*mut u8),
 	CustomModeOut(&'a mut *const crate::OpusCustomMode),
-	OpusDecoderOut(&'a mut *mut crate::OpusDecoder),
 	OpusEncoderOut(&'a mut *mut crate::OpusEncoder),
 	AnalysisInfoOut(&'a mut crate::src::analysis::AnalysisInfo),
 	SilkInfoOut(&'a mut crate::celt::celt_encoder::SILKInfo),
@@ -55,7 +54,6 @@ impl_vararg!(&'a mut u32, U32Out);
 impl_vararg!(*mut f32, F32Ptr);
 impl_vararg!(*mut u8, U8Ptr);
 impl_vararg!(&'a mut *const crate::OpusCustomMode, CustomModeOut);
-impl_vararg!(&'a mut *mut crate::OpusDecoder, OpusDecoderOut);
 impl_vararg!(&'a mut *mut crate::OpusEncoder, OpusEncoderOut);
 impl_vararg!(&'a mut crate::src::analysis::AnalysisInfo, AnalysisInfoOut);
 impl_vararg!(&'a mut crate::celt::celt_encoder::SILKInfo, SilkInfoOut);

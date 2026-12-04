@@ -2,16 +2,14 @@
 //! Copyright (c) 2001-2011 Timothy B. Terriberry and 2008-2009 Xiph.Org Foundation.
 
 mod decoder;
+#[allow(dead_code, reason = "the safe encoder will use this range coder")]
 mod encoder;
 
 #[cfg(test)]
 mod tests;
 
-#[allow(
-	unused_imports,
-	reason = "the staged range coder gains callers in the CELT and SILK ports"
-)]
-pub(crate) use {decoder::Decoder, encoder::Encoder};
+pub(crate) use decoder::Decoder;
+pub(crate) use encoder::Encoder;
 
 const SYMBOL_BITS: u32 = u8::BITS;
 const CODE_TOP: u32 = 1 << (u32::BITS - 1);
@@ -33,6 +31,7 @@ fn low_mask(bits: u32) -> u32 {
 }
 
 /// The range width and the whole bits accounted for so far.
+#[derive(Clone, Copy)]
 struct State {
 	width: u32,
 	whole_bits: u32,

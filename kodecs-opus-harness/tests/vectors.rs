@@ -1,5 +1,5 @@
 //! kodecs-opus passes RFC 8251's test vectors under `opus_compare`, mono and stereo, and
-//! decodes them bit for bit as C libopus 1.3.1 does. Like `vectors::compare`, this checks PCM
+//! decodes them bit for bit as C libopus 1.6.1 does. Like `vectors::compare`, this checks PCM
 //! only, not the final range the vectors also carry.
 
 use kodecs_opus_harness::{Diff, Implementation, Version, vectors};
@@ -32,11 +32,11 @@ fn check(number: usize, scratch: &std::path::Path) -> Vec<String> {
 			));
 		}
 
-		let expected = vectors::decode(Implementation::Libopus(Version::V1_3_1), number, channels).unwrap();
+		let expected = vectors::decode(Implementation::Libopus(Version::V1_6_1), number, channels).unwrap();
 		let diff = Diff::new(&expected, &actual);
 		if !diff.exact() {
 			failures.push(format!(
-				"testvector{number:02} {channels}ch differs from libopus 1.3.1: {diff}"
+				"testvector{number:02} {channels}ch differs from libopus 1.6.1: {diff}"
 			));
 		}
 	}

@@ -165,6 +165,7 @@ pub(super) fn log2lin(x: i32) -> i32 {
 }
 
 /// Approximately `128 * log2(x)`.
+#[allow(dead_code, reason = "the SILK encoder converts energy to log units")]
 pub(super) fn lin2log(x: i32) -> i32 {
 	let (zeros, frac) = clz_frac(x);
 	smlawb(frac, frac * (128 - frac), 179) + ((31 - zeros) << 7)
@@ -204,4 +205,20 @@ pub(super) fn limit(a: i32, limit1: i32, limit2: i32) -> i32 {
 /// `a + b`, saturating.
 pub(super) fn add_sat32(a: i32, b: i32) -> i32 {
 	a.saturating_add(b)
+}
+
+/// `silk_ADD_POS_SAT32`: `a + b`, saturating when the sum's sign bit is set, as it is for any
+/// negative sum.
+pub(super) fn add_pos_sat32(a: i32, b: i32) -> i32 {
+	let sum = (a as u32).wrapping_add(b as u32);
+	if sum & 0x8000_0000 != 0 {
+		i32::MAX
+	} else {
+		sum as i32
+	}
+}
+
+/// `a + ((b * (c >> 16)) >> 16)`.
+pub(super) fn smlawt(a: i32, b: i32, c: i32) -> i32 {
+	(i64::from(a) + ((i64::from(b) * i64::from(c >> 16)) >> 16)) as i32
 }

@@ -86,7 +86,7 @@ impl fmt::Display for Version {
 /// An Opus implementation under test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Implementation {
-	/// This repository's crate: libopus 1.3.1 transpiled by c2rust.
+	/// Safe libopus 1.6.1 decoding and c2rust libopus 1.3.1 encoding.
 	KodecsOpus,
 	/// C libopus itself.
 	Libopus(Version),

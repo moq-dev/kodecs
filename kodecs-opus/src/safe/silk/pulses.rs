@@ -6,10 +6,10 @@ use super::range;
 use super::tables::*;
 use super::MAX_FRAME_LENGTH;
 
-const SHELL_CODEC_FRAME_LENGTH: usize = 16;
-const MAX_NB_SHELL_BLOCKS: usize = MAX_FRAME_LENGTH / SHELL_CODEC_FRAME_LENGTH;
-const N_RATE_LEVELS: usize = 10;
-const SILK_MAX_PULSES: usize = 16;
+pub(super) const SHELL_CODEC_FRAME_LENGTH: usize = 16;
+pub(super) const MAX_NB_SHELL_BLOCKS: usize = MAX_FRAME_LENGTH / SHELL_CODEC_FRAME_LENGTH;
+pub(super) const N_RATE_LEVELS: usize = 10;
+pub(super) const SILK_MAX_PULSES: usize = 16;
 
 /// Decode a frame's signed pulses into `pulses`, in blocks of 16 covering `frame_length`.
 pub(super) fn decode(
