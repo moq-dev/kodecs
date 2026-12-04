@@ -1,4 +1,7 @@
-//! Each decoder over the same streams, on one thread, through `just bench -- -p kodecs-h264-reference`.
+//! Each decoder over the same streams, on one thread, through `just bench -- -p kodecs-h264-reference`:
+//! a few conformance streams, and every real camera and screen capture `kodecs_h264_harness::clip`
+//! lists, 60 frames of 720p or 1080p live stream each. OpenH264 decodes a few samples of most
+//! High captures wrong, as `tests/clips.rs` lists.
 //!
 //! A call decodes a whole stream, access unit by access unit, timing speed as swole times any
 //! benchmark. It also records each picture's latency, from the call that fed its access unit's
@@ -11,14 +14,13 @@
 
 use std::time::Instant;
 
-use kodecs_h264_harness::conformance::{self, Archive};
-use kodecs_h264_harness::{AccessUnits, Decoder, access_units};
+use kodecs_h264_harness::{AccessUnits, Decoder, access_units, clip};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, openh264::OpenH264};
 use swole::{Counter, bench};
 
 /// Conformance streams every decoder here decodes bit for bit: Baseline CAVLC, Main CABAC
 /// with B-frames and weighted prediction, and High, from QCIF to 720x480.
-const CLIPS: [&str; 6] = [
+const CONFORMANCE: [&str; 6] = [
 	"BA1_FT_C",
 	"CI1_FT_B",
 	"CABA2_Sony_E",
@@ -26,6 +28,11 @@ const CLIPS: [&str; 6] = [
 	"HCAFR4_HHI_A",
 	"MV1_BRCM_D",
 ];
+
+/// The conformance streams, then the captures.
+fn clips() -> Vec<&'static str> {
+	CONFORMANCE.into_iter().chain(clip::captures()).collect()
+}
 
 static LATENCY: Counter = Counter::new("latency_ns");
 static LATENCY_MAX: Counter = Counter::new("latency_max_ns");
@@ -37,19 +44,15 @@ struct Clip {
 	units: AccessUnits,
 }
 
-fn clip(name: &str) -> Clip {
-	let stream = conformance::stream(name).unwrap_or_else(|| panic!("{name} is a conformance stream"));
-	let archive = Archive::open(stream).unwrap_or_else(|err| panic!("opening {name}: {err}"));
-	let stream = archive
-		.bitstream()
-		.unwrap_or_else(|err| panic!("reading {name}: {err}"));
+fn load(name: &str) -> Clip {
+	let stream = clip::bitstream(name).unwrap_or_else(|err| panic!("reading {name}: {err}"));
 	let units = access_units(&stream, true).unwrap_or_else(|err| panic!("splitting {name}: {err}"));
 	Clip { stream, units }
 }
 
 /// Access units a call decodes.
 fn units(name: &str) -> u64 {
-	clip(name).units.0.len() as u64
+	load(name).units.0.len() as u64
 }
 
 /// Decodes the clip whole, recording latency.
@@ -84,12 +87,12 @@ fn decode(mut decoder: impl Decoder, clip: &Clip) -> usize {
 	pictures
 }
 
-#[bench(args = CLIPS, setup = clip, items = units)]
+#[bench(args = clips(), setup = load, items = units)]
 fn openh264(clip: &Clip) -> usize {
 	decode(OpenH264::new().expect("OpenH264 opens"), clip)
 }
 
-#[bench(args = CLIPS, setup = clip, items = units)]
+#[bench(args = clips(), setup = load, items = units)]
 fn ffmpeg(clip: &Clip) -> usize {
 	decode(Ffmpeg::new().expect("FFmpeg opens"), clip)
 }

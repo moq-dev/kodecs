@@ -14,6 +14,27 @@ kodecs-h264. Unpublished.
   reference output must hold exactly those pictures. It also checks that the comparison
   catches a changed sample and a missing picture.
 
+## Clips
+
+`clip::bitstream` reads any stream the benchmarks decode: a conformance stream, or one of the
+real camera and screen captures `clip::captures` lists, which say more about live 720p and 1080p
+decoding than the conformance streams' QCIF and CIF. Each capture is a bare Annex B stream
+without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.txt), which only
+`just bench` and `just reference` fetch.
+
+- The raw sources, `source-camera` and `source-screen`, are 60 frames each at 1080p and 720p as y4m:
+  frames 6500 to 6559 of "Tears of Steel", (CC) Blender Foundation | mango.blender.org, under
+  CC BY 3.0, and a screen capture of an editor recorded for them, under CC0 1.0.
+  [`clips/sources.sh`](clips/sources.sh) made them, and only an explicit `just fetch` downloads
+  them.
+- [`clips/encode.sh`](clips/encode.sh) encodes each as live streams at Baseline 720p, Baseline
+  1080p with many slices, Main 720p, and High 1080p with B-frames, with x264 (which re-encodes
+  byte for byte from the `.#clips` shell's pinned x264 on x86-64 Linux, though not on aarch64
+  macOS), NVENC, VideoToolbox, and VA-API on AMD and Intel. Apple's hardware encoder ignores
+  the slice size limit, so VideoToolbox's 1080p Baseline streams code one slice.
+- [`clips/upload.sh`](clips/upload.sh) uploads them to the public B2 bucket `kodecs-moq-dev`,
+  under their sha256, and prints their `inputs.txt` lines.
+
 Every decoder sits behind the `Decoder` trait, fed one access unit at a time, split from the
 stream by `access_units` as 7.4.1.2.3 and 7.4.1.2.4 say.
 

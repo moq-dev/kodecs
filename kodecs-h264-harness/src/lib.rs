@@ -3,12 +3,15 @@
 //! Checks H.264 decoders against the ITU-T H.264.1 conformance streams.
 //!
 //! Every decoder sits behind [`Decoder`]. [`conformance`] decodes each conformance stream and
-//! fails on the first picture that differs from the stream's reference output. The reference
+//! fails on the first picture that differs from the stream's reference output. [`clip`] reads
+//! the streams the benchmarks decode, real camera and screen captures among them. The reference
 //! decoders (OpenH264 and FFmpeg), the differential fuzz body, and the benchmarks live in
 //! `kodecs-h264-reference`, outside the merge queue's build.
 
+pub mod clip;
 pub mod conformance;
 mod error;
+mod inputs;
 mod scope;
 mod split;
 
