@@ -66,12 +66,15 @@ jobs:
             max-jobs = auto
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
-      # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # whatever `just fetch` already downloaded, as it skips inputs already unpacked. The
+      # bench job saves the Linux entry, as only it knows the baseline's inputs.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/kodecs
-          key: inputs-${{ runner.os }}-${{ hashFiles('inputs.txt') }}
-          restore-keys: inputs-${{ runner.os }}-
+          key: inputs-v2-${{ runner.os }}-
+          restore-keys: |
+            inputs-v2-${{ runner.os }}-
+            inputs-${{ runner.os }}-
 
       # kodecs-h264-reference binds OpenH264 and libavcodec, which the merge queue
       # leaves out; this is where a harness change that breaks it shows up.
@@ -83,9 +86,10 @@ jobs:
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
     timeout-minutes: 60
+    # actions: write deletes superseded inputs cache entries.
     permissions:
       contents: read
-      actions: read
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -122,11 +126,50 @@ jobs:
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Key the inputs cache
+        id: inputs
+        shell: bash
+        env:
+          BENCH_BASE: ${{ steps.baseline.outputs.sha }}
+        run: echo "key=$(bash .github/inputs-cache.sh key "$BENCH_BASE")" >> "$GITHUB_OUTPUT"
+
+      - name: Restore inputs
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/kodecs
-          key: inputs-${{ runner.os }}-${{ hashFiles('inputs.txt') }}
-          restore-keys: inputs-${{ runner.os }}-
+          key: ${{ steps.inputs.outputs.key }}
+          restore-keys: |
+            inputs-v2-${{ runner.os }}-
+            inputs-${{ runner.os }}-
+
+      - name: Fetch inputs
+        shell: bash
+        env:
+          BENCH_BASE: ${{ steps.baseline.outputs.sha }}
+        run: exec nix develop --command just fetch-bench "$BENCH_BASE"
+
+      # A rerun keeps its original baseline, so only a first attempt saves or cleans up, and an
+      # older run cannot replace a newer entry.
+      - name: Prune inputs
+        if: github.run_attempt == 1 && steps.restore.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash .github/inputs-cache.sh prune
+
+      - name: Save inputs
+        if: github.run_attempt == 1 && steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kodecs
+          key: ${{ steps.inputs.outputs.key }}
+
+      - name: Delete superseded inputs entries
+        if: github.run_attempt == 1
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.inputs.outputs.key }}
+        run: bash .github/inputs-cache.sh cleanup "$KEY"
 
       # Both checkouts use the same mbx objects; the scheduled run restores them
       # on the next hosted runner.
@@ -179,6 +222,10 @@ jobs:
     runs-on: windows-latest
     if: github.repository == 'moq-dev/kodecs'
     timeout-minutes: 60
+    # actions: write deletes superseded inputs cache entries.
+    permissions:
+      contents: read
+      actions: write
     defaults:
       run:
         shell: bash
@@ -214,11 +261,43 @@ jobs:
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Key the inputs cache
+        id: inputs
+        run: echo "key=$(bash .github/inputs-cache.sh key)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore inputs
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/kodecs
-          key: inputs-${{ runner.os }}-${{ hashFiles('inputs.txt') }}
-          restore-keys: inputs-${{ runner.os }}-
+          key: ${{ steps.inputs.outputs.key }}
+          restore-keys: |
+            inputs-v2-${{ runner.os }}-
+            inputs-${{ runner.os }}-
+
+      # Everything `just ci` reads.
+      - name: Fetch inputs
+        run: just fetch-tests
+
+      # A rerun keeps no state worth saving over a newer run's, so only a first attempt saves
+      # or cleans up.
+      - name: Prune inputs
+        if: github.run_attempt == 1 && steps.restore.outputs.cache-hit != 'true'
+        run: bash .github/inputs-cache.sh prune
+
+      - name: Save inputs
+        if: github.run_attempt == 1 && steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kodecs
+          key: ${{ steps.inputs.outputs.key }}
+
+      - name: Delete superseded inputs entries
+        if: github.run_attempt == 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.inputs.outputs.key }}
+        run: bash .github/inputs-cache.sh cleanup "$KEY"
 
       # Installs rust-toolchain.toml's toolchain.
       - run: rustup toolchain install
