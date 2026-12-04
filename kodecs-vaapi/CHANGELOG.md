@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.2.1...kodecs-vaapi-v0.3.0) - 2026-12-04
+
+### Added
+
+- *(kodecs-h264)* [**breaking**] parse 0.1's scope again and check decoder scope apart ([#118](https://github.com/moq-dev/kodecs/pull/118))
+- *(kodecs-vaapi)* [**breaking**] bound the rate controller's quantizer with encode::Config::qp ([#107](https://github.com/moq-dev/kodecs/pull/107))
+
+### Other
+
+- Allowlist checked-in bindgen bindings in kodecs-vaapi ([#119](https://github.com/moq-dev/kodecs/pull/119))
+- run the hardware tests on each Intel and AMD render node (just vaapi) ([#121](https://github.com/moq-dev/kodecs/pull/121))
+
 ### Changed
 
 - **Breaking:** `encode::Config::qp` sets the quantizers the rate controller picks from, `DEFAULT_MIN_QP..=MAX_QP` (24 to 51, both now public) by default. A ceiling below 51 keeps a still, detailed picture's IDRs sharp by spending past the bitrate. `Encoder::new` refuses a range past 51, an empty one, or one ending at 0, which libva reads as no ceiling.
