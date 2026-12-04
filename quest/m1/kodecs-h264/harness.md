@@ -24,11 +24,8 @@ through it.
   streams, where error concealment is unspecified. Compare output only where
   the reference decodes without error; otherwise require only that kodecs-h264
   returns an error or frames without panicking, within its work bound.
-- Benchmark clips: conformance streams plus real camera and screen captures
-  encoded by x264 and by hardware encoders (NVENC, VideoToolbox, VA-API) at
-  Baseline, Main, and High, 720p and 1080p, including single-slice and
-  many-slice live streams. Use clips that are free to redistribute; the
-  [encoder harness](/quest/m2/kodecs-h264/harness.md) reuses them.
+- Benchmark clips: the conformance streams. Real camera and screen captures
+  follow in [clips](/quest/m1/kodecs-h264/clips.md), once this lands.
 - Measure latency as well as throughput: per frame, the time from its last
   input byte to its decoded picture, which frame threading and output
   reordering inflate.
