@@ -40,7 +40,7 @@ pub(super) fn cos_norm(x: f32) -> f32 {
 
 /// libopus's `FLOAT_APPROX` base-2 exponential: a degree-5 polynomial on the fraction, with
 /// the integer part added to the exponent bits.
-pub(super) fn exp2(x: f32) -> f32 {
+pub(in crate::safe) fn exp2(x: f32) -> f32 {
 	const A0: f32 = 9.999_999_4e-1;
 	const A1: f32 = 6.931_531e-1;
 	const A2: f32 = 2.401_536_1e-1;

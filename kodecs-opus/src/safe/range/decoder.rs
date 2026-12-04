@@ -153,6 +153,12 @@ impl<'a> Decoder<'a> {
 		self.buf.len()
 	}
 
+	/// Exclude trailing redundancy from the byte budget, keeping the decoded SILK symbols.
+	pub(crate) fn truncate(&mut self, len: usize) {
+		self.back = self.back.saturating_sub(self.buf.len() - len);
+		self.buf = &self.buf[..len];
+	}
+
 	/// The current range width, reported as the final range after decoding.
 	pub(crate) fn range(&self) -> u32 {
 		self.state.width
@@ -169,6 +175,7 @@ impl<'a> Decoder<'a> {
 	}
 
 	/// Whether an invalid integer codeword was decoded.
+	#[cfg(test)]
 	pub(crate) fn has_error(&self) -> bool {
 		self.corrupt
 	}

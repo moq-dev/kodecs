@@ -2,16 +2,15 @@
 //! Copyright (c) 2001-2011 Timothy B. Terriberry and 2008-2009 Xiph.Org Foundation.
 
 mod decoder;
+#[allow(dead_code, reason = "the safe encoder will use this range coder")]
 mod encoder;
 
 #[cfg(test)]
 mod tests;
 
-#[allow(
-	unused_imports,
-	reason = "the staged range coder gains callers in the CELT and SILK ports"
-)]
-pub(crate) use {decoder::Decoder, encoder::Encoder};
+pub(crate) use decoder::Decoder;
+#[cfg(test)]
+use encoder::Encoder;
 
 const SYMBOL_BITS: u32 = u8::BITS;
 const CODE_TOP: u32 = 1 << (u32::BITS - 1);

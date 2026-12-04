@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `encode::Config::qp` sets the quantizers the rate controller picks from, `DEFAULT_MIN_QP..=MAX_QP` (24 to 51, both now public) by default. A ceiling below 51 keeps a still, detailed picture's IDRs sharp by spending past the bitrate. `Encoder::new` refuses a range past 51, an empty one, or one ending at 0, which libva reads as no ceiling.
+- **Breaking:** `encode::Config` is `#[non_exhaustive]`, so the next field won't break callers. Build it with the new `Config::new` and set the public fields after it; see [MIGRATE.md](MIGRATE.md).
 - The H.264 decoder checks each sequence and slice with kodecs-h264's `Sps::check_decoder_scope`,
   since the parser now takes interlaced, high bit depth, 4:2:2, and 4:4:4 streams. It still
   refuses them at their SPS, and refuses SP, SI, and data partition A slices.

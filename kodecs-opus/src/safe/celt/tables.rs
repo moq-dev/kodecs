@@ -31,7 +31,7 @@ pub(super) const ALLOC_VECTORS: [u8; 231] = [
 pub(super) const LOG_N: [i16; 21] = [0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 16, 16, 16, 21, 21, 24, 29, 34, 36];
 
 /// The MDCT overlap window.
-pub(super) const WINDOW: [f32; 120] = [
+pub(in crate::safe) const WINDOW: [f32; 120] = [
 	6.7286966e-05,
 	0.00060551348,
 	0.0016815970,

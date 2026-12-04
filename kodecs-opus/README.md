@@ -1,51 +1,26 @@
 # kodecs-opus
 
-[libopus](https://github.com/xiph/opus) 1.3.1, transpiled from C to unsafe Rust
-with c2rust. The fork was developed for [moq-audio](https://crates.io/crates/moq-audio)
-to encode and decode Opus without a C toolchain when cross-compiling its
-language bindings.
+Opus decoding in safe Rust, ported from scalar [libopus](https://github.com/xiph/opus)
+1.6.1. `Decoder` handles mono, stereo, and multistream audio through `Mapping`.
+The `packet` helpers read frame sizes and duration without decoding.
 
-This is a fork of [`unsafe-libopus`](https://github.com/DCNick3/unsafe-libopus)
-0.2.0 (BSD-3-Clause, like libopus). By revision `a84a3ba`, upstream `master`
-had dropped the multistream API that `moq-audio` uses to decode surround audio.
+`Encoder` encodes mono and stereo using libopus 1.3.1 transpiled by c2rust. Both
+parts build without a C toolchain when cross-compiling
+[moq-audio](https://crates.io/crates/moq-audio)'s language bindings.
 
-Its public API is a small safe wrapper over what `moq-audio` calls: `Encoder`,
-`Decoder` with its `Mapping`, and the `packet` helpers. The
-transpiled C functions stay private, so a safe implementation can replace them
-without breaking this API.
+[`kodecs-opus-harness`](../kodecs-opus-harness) checks decoding against scalar C
+libopus 1.6.1, including RFC 8251's vectors, packet loss, and differential fuzzing.
+It checks encoding against C libopus 1.3.1.
 
-## Changes from upstream
+## Transpiled encoder
 
-- SILK packet loss concealment and comfort noise no longer saturate to full
-  scale. c2rust expanded `silk_SAT16`'s lower bound, `(opus_int16)0x8000`
-  (-32768), into the literal `0x8000` (+32768), so every concealed or comfort
-  noise sample clamped to +32767. That broke concealment of SILK and hybrid
-  packets and every SILK DTX packet, which libopus decodes as a loss. The six
-  inline clamps in `silk/PLC.rs` and `silk/CNG.rs` now use the lower bound
-  `-0x8000` ([upstream PR #3](https://github.com/DCNick3/unsafe-libopus/pull/3)
-  proposes the three fixes in `PLC.rs`).
+The encoder was vendored from [`unsafe-libopus`](https://github.com/DCNick3/unsafe-libopus)
+0.2.0 ([`3187faf`](https://github.com/DCNick3/unsafe-libopus/commit/3187faf19e11ad32916d1d850e93f2cb5134ec46)).
+
 - Ties round to even in `float2int`, as libopus's `lrintf` does. unsafe-libopus validated
   against a C build patched to round them up, so its SILK and hybrid encodes diverged from
-  stock libopus 1.3.1 within a few frames; they now match it packet for packet.
-- Upstream's tests, which link C libopus, are not carried. Instead
-  [`kodecs-opus-harness`](../kodecs-opus-harness) checks this crate against C libopus 1.3.1,
-  bit for bit: decoding moq-audio's streams through loss, RFC 8251's vectors, encoding, and a
-  differential fuzz target.
-- No pointer subtraction across allocations. c2rust turned libopus's
-  `OPUS_COPY`/`OPUS_MOVE` type check, `0*((dst)-(src))`, into
-  `0 * dst.offset_from(src)`, which is undefined behavior when the two point
-  into different buffers, even multiplied by zero. All 66 of those terms are
-  removed; the copies' byte counts are unchanged.
-- The C API is private: the crate-root exports, `externs`, `varargs`, and the
-  exported `*_ctl!` macros are crate-only, and a safe wrapper is public instead.
-- Formatted with kodecs's rustfmt, and the transpiled modules built with
-  every lint allowed.
-
-## Upstream
-
-Vendored from the crates.io release of v0.2.0
-([`3187faf`](https://github.com/DCNick3/unsafe-libopus/commit/3187faf19e11ad32916d1d850e93f2cb5134ec46)).
-Last checked: master at
-[`a84a3ba`](https://github.com/DCNick3/unsafe-libopus/commit/a84a3bab86cec409b2e08792a8bbee371e21b8a1)
-(2024-07-08), 62 commits of refactoring past v0.2.0 that remove the
-multistream API; nothing there to port beyond the concealment fix above.
+  stock libopus 1.3.1 within a few frames. The Rust encoder matches it packet for packet.
+- c2rust turned libopus's `OPUS_COPY`/`OPUS_MOVE` type check into pointer subtraction
+  across allocations, which is undefined behavior even when multiplied by zero.
+  The Rust copies omit that check and use the original byte counts.
+- The transpiled code and its C API stay private behind `Encoder`.

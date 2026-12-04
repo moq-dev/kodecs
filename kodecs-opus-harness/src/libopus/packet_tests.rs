@@ -1,39 +1,38 @@
-use kodecs_opus::unstable::packet::{Bandwidth, Mode, Packet, SampleRate, Toc, frame_count};
+use kodecs_opus::packet;
 
-use super::{PacketApi, check};
+use super::{Library, check, symbol};
+use crate::Version;
+
+type PacketParse = unsafe extern "C" fn(*const u8, i32, *mut u8, *mut *const u8, *mut i16, *mut i32) -> i32;
+
+struct PacketApi {
+	parse: PacketParse,
+	samples_per_frame: unsafe extern "C" fn(*const u8, i32) -> i32,
+}
+
+impl PacketApi {
+	fn load() -> Self {
+		let library = &Library::load(Version::V1_6_1)._library;
+		// SAFETY: The signatures match opus.h and Library holds the code in a static.
+		unsafe {
+			Self {
+				parse: symbol(library, "opus_packet_parse"),
+				samples_per_frame: symbol(library, "opus_packet_get_samples_per_frame"),
+			}
+		}
+	}
+}
 
 #[test]
-fn toc_matches_libopus_for_every_byte_and_rate() {
+fn samples_per_frame_matches_libopus_for_every_byte_and_rate() {
 	let c = PacketApi::load();
 	for byte in 0..=u8::MAX {
-		let toc = Toc::new(byte);
-		// SAFETY: Both functions read only the TOC byte.
-		let (bandwidth, channels) = unsafe { ((c.bandwidth)(&byte), (c.channels)(&byte)) };
-		let expected_bandwidth = match bandwidth {
-			1101 => Bandwidth::Narrow,
-			1102 => Bandwidth::Medium,
-			1103 => Bandwidth::Wide,
-			1104 => Bandwidth::SuperWide,
-			1105 => Bandwidth::Full,
-			_ => panic!("unexpected libopus bandwidth {bandwidth}"),
-		};
-		assert_eq!(toc.bandwidth(), expected_bandwidth, "TOC {byte:#04x}");
-		assert_eq!(toc.channels(), channels as usize, "TOC {byte:#04x}");
-		// RFC 6716 Table 2 gives the coding mode. Libopus exposes it only internally.
-		let expected_mode = [Mode::Silk; 12]
-			.into_iter()
-			.chain([Mode::Hybrid; 4])
-			.chain([Mode::Celt; 16])
-			.nth(usize::from(byte >> 3))
-			.unwrap();
-		assert_eq!(toc.mode(), expected_mode, "TOC {byte:#04x}");
 		for rate in [8_000, 12_000, 16_000, 24_000, 48_000] {
-			let sample_rate = SampleRate::try_from(rate).unwrap();
-			// SAFETY: Libopus reads only the TOC byte.
+			// SAFETY: libopus reads only the TOC byte.
 			let samples = unsafe { (c.samples_per_frame)(&byte, rate as i32) };
 			assert_eq!(
-				toc.samples_per_frame(sample_rate),
-				samples as usize,
+				packet::samples_per_frame(&[byte], rate),
+				Some(samples as usize),
 				"TOC {byte:#04x}, {rate} Hz"
 			);
 		}
@@ -71,51 +70,19 @@ fn framing_matches_libopus() {
 }
 
 fn compare(c: &PacketApi, data: &[u8]) {
-	let len = data.len() as i32;
-	let mut toc = 0;
-	let mut frames = [std::ptr::null(); 48];
 	let mut sizes = [0; 48];
-	let mut offset = 0;
-	// SAFETY: Libopus may read len bytes, write up to 48 frame pointers and sizes,
-	// and write the TOC byte and the payload offset. Every output points to live storage.
-	let (count, status) = unsafe {
-		(
-			(c.frame_count)(data.as_ptr(), len),
-			(c.parse)(
-				data.as_ptr(),
-				len,
-				&mut toc,
-				frames.as_mut_ptr(),
-				sizes.as_mut_ptr(),
-				&mut offset,
-			),
+	// SAFETY: Libopus may read data.len() bytes and write up to 48 frame sizes.
+	// The other output pointers are optional.
+	let status = unsafe {
+		(c.parse)(
+			data.as_ptr(),
+			data.len() as i32,
+			std::ptr::null_mut(),
+			std::ptr::null_mut(),
+			sizes.as_mut_ptr(),
+			std::ptr::null_mut(),
 		)
 	};
-	assert_eq!(
-		frame_count(data),
-		check(count).map(|count| count as usize),
-		"{data:02x?}"
-	);
-
-	let ours = Packet::parse(data);
-	let count = match check(status) {
-		Ok(count) => count as usize,
-		Err(error) => {
-			assert_eq!(ours.unwrap_err(), error, "{data:02x?}");
-			return;
-		}
-	};
-	let ours = ours.unwrap();
-	assert_eq!(ours.toc().byte(), toc);
-	assert_eq!(ours.payload_offset(), offset as usize);
-	assert_eq!(ours.frames().len(), count);
-	let mut cursor = offset as usize;
-	for ((frame, &size), &pointer) in ours.frames().zip(&sizes[..count]).zip(&frames[..count]) {
-		let end = cursor + size as usize;
-		let expected = &data[cursor..end];
-		assert_eq!(frame, expected);
-		assert_eq!(frame.as_ptr(), pointer);
-		cursor = end;
-	}
-	assert_eq!(ours.padding(), &data[cursor..]);
+	let expected = check(status).map(|count| sizes[..count as usize].iter().map(|&size| size as usize).collect());
+	assert_eq!(packet::frame_sizes(data), expected, "{data:02x?}");
 }

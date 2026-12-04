@@ -1999,14 +1999,16 @@ mod tests {
 	/// particular picture.
 	fn encoder_config(width: u32, height: u32) -> crate::encode::Config {
 		crate::encode::Config {
-			codec: crate::Codec::H264,
-			width,
-			height,
-			framerate: 30,
-			bitrate: 2_000_000,
-			gop: std::num::NonZeroU32::new(30).unwrap(),
-			color: crate::Color::infer(height),
-			device: None,
+			device: Some(crate::testing::device()),
+			..crate::encode::Config::new(width, height, 30, 2_000_000, std::num::NonZeroU32::new(30).unwrap())
+		}
+	}
+
+	/// An H.264 decoder configuration for the node under test.
+	fn config() -> Config {
+		Config {
+			device: Some(crate::testing::device()),
+			..Config::new()
 		}
 	}
 
@@ -2037,7 +2039,7 @@ mod tests {
 	fn exported_pictures_do_not_share_a_surface() {
 		let (width, height) = (320u32, 240u32);
 		let mut encoder = crate::encode::Encoder::new(encoder_config(width, height)).expect("no VA-API H.264 encoder");
-		let mut decoder = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
+		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 
 		let mut exported = Vec::new();
 		for step in 0..8 {
@@ -2108,7 +2110,7 @@ mod tests {
 		const PICTURES: usize = 10;
 
 		let stream = software_encode(Codec::H264, (320, 240), PICTURES, true).expect("no ffmpeg that encodes H.264");
-		let mut decoder = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
+		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 
 		let mut streamed = Vec::new();
 		for (index, unit) in split_access_units(Codec::H264, &stream).iter().enumerate() {
@@ -2171,7 +2173,7 @@ mod tests {
 		}
 
 		for (encoder, units) in streams {
-			let mut decoder = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
+			let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 			for (index, unit) in units.iter().enumerate() {
 				let decoded = decoder.decode(unit, index as u64).expect("decode an access unit");
 				let timestamps: Vec<u64> = decoded.iter().map(|picture| picture.timestamp).collect();
@@ -2268,8 +2270,8 @@ mod tests {
 		const PICTURES: u32 = 60;
 		let (width, height) = (320u32, 240u32);
 		let mut encoder = crate::encode::Encoder::new(encoder_config(width, height)).expect("no VA-API H.264 encoder");
-		let mut exporting = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
-		let mut downloading = Decoder::new(Config::new()).expect("a second decoder");
+		let mut exporting = Decoder::new(config()).expect("no VA-API H.264 decoder");
+		let mut downloading = Decoder::new(config()).expect("a second decoder");
 
 		let mut compared = 0;
 		for step in 0..PICTURES {
@@ -2307,7 +2309,7 @@ mod tests {
 		const HELD: u32 = 40;
 		let (width, height) = (320u32, 240u32);
 		let mut encoder = crate::encode::Encoder::new(encoder_config(width, height)).expect("no VA-API H.264 encoder");
-		let mut decoder = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
+		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 
 		let mut step = 0;
 		let mut decode = |decoder: &mut Decoder| {
@@ -2372,8 +2374,8 @@ mod tests {
 	fn an_exported_picture_downloads_to_the_same_pixels() {
 		let (width, height) = (320u32, 240u32);
 		let mut encoder = crate::encode::Encoder::new(encoder_config(width, height)).expect("no VA-API H.264 encoder");
-		let mut exporting = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
-		let mut downloading = Decoder::new(Config::new()).expect("a second decoder");
+		let mut exporting = Decoder::new(config()).expect("no VA-API H.264 decoder");
+		let mut downloading = Decoder::new(config()).expect("a second decoder");
 
 		let mut exported = Vec::new();
 		let mut downloaded = Vec::new();
@@ -2433,7 +2435,7 @@ mod tests {
 					"ffmpeg decoded a different count"
 				);
 
-				let Ok(mut decoder) = Decoder::new(Config { codec, ..Config::new() }) else {
+				let Ok(mut decoder) = Decoder::new(Config { codec, ..config() }) else {
 					panic!("no VA-API {codec:?} decoder");
 				};
 
@@ -2504,7 +2506,7 @@ mod tests {
 			"ffmpeg decoded a different count"
 		);
 
-		let mut decoder = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
+		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 		let mut decoded = Vec::new();
 		for (index, unit) in split_access_units(Codec::H264, &stream).iter().enumerate() {
 			decoded.extend(decoder.decode(unit, index as u64).expect("decode an access unit"));
@@ -2530,7 +2532,7 @@ mod tests {
 		let stream = software_encode(Codec::H265, (320, 240), PICTURES, false).expect("no ffmpeg that encodes H.265");
 		let mut decoder = Decoder::new(Config {
 			codec: Codec::H265,
-			..Config::new()
+			..config()
 		})
 		.expect("no VA-API H.265 decoder");
 
@@ -2554,7 +2556,7 @@ mod tests {
 		let stream = software_encode(Codec::H265, size, PICTURES, false).expect("no ffmpeg that encodes H.265");
 		let mut decoder = Decoder::new(Config {
 			codec: Codec::H265,
-			..Config::new()
+			..config()
 		})
 		.expect("no VA-API H.265 decoder");
 
@@ -2583,7 +2585,7 @@ mod tests {
 		}
 		let mut decoder = Decoder::new(Config {
 			codec: Codec::H265,
-			..Config::new()
+			..config()
 		})
 		.expect("no VA-API H.265 decoder");
 
@@ -2623,7 +2625,7 @@ mod tests {
 		const PER_SEQUENCE: u32 = 6;
 		let sizes = [(320u32, 240u32), (192u32, 144u32)];
 
-		let mut decoder = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
+		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 
 		let mut decoded = Vec::new();
 		let mut timestamp = 0u64;
@@ -2674,7 +2676,7 @@ mod tests {
 		])
 		.expect("no ffmpeg that encodes H.264 4:2:2");
 
-		let mut decoder = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
+		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 		decoder.decode(&units[0], 0).expect("decode the IDR");
 		let refused = decoder.decode(&high422, 1).expect_err("a 4:2:2 SPS decodes");
 		assert!(format!("{refused:#}").contains("unsupported"), "{refused:#}");
@@ -2705,7 +2707,7 @@ mod tests {
 			command.extend_from_slice(args);
 			command.extend_from_slice(&["-f", "h264", "-"]);
 			let stream = ffmpeg(&command).expect("no ffmpeg that encodes H.264");
-			let mut decoder = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
+			let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 			let refused = decoder.decode(&stream, 0).expect_err("decoded out of scope");
 			assert!(format!("{refused:#}").contains("SPS 0: unsupported"), "{refused:#}");
 		}
@@ -2717,7 +2719,7 @@ mod tests {
 		let stream = software_encode(Codec::H264, (320, 240), 4, false).expect("no ffmpeg that encodes H.264");
 		let units = split_access_units(Codec::H264, &stream);
 
-		let mut decoder = Decoder::new(Config::new()).expect("no VA-API H.264 decoder");
+		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 		let mut decoded = decoder.decode(&units[0], 0).expect("decode the IDR");
 		// PPS 1 naming SPS 1, which the stream never sent: pic_parameter_set_id and
 		// seq_parameter_set_id are both ue(v) 1 (`010`), then the stop bit.
