@@ -8,10 +8,12 @@ refusals as its scope check now calls `Sps::check_decoder_scope()` on each seque
 decodes: it returns `Unsupported` unless the sequence is progressive 8-bit 4:2:0 without
 transform bypass, `Range` for a level Table A-1 lacks for the profile, and `Level` when the
 frame's sides, `max_num_ref_frames`, or the VUI's `max_dec_frame_buffering` exceed the
-level's limits. A
-refused SPS is still stored, so check the SPS of each slice too, and refuse `SliceType::Sp`,
-`SliceType::Si`, and data partition A (`NaluType::SliceDpa`) slices if the decoder lacks
-them.
+level's limits. The `Parser` stores any SPS it reads, and parses each PPS naming its id
+again against it, dropping those the new sequence can't read. So check an SPS with
+`Sps::parse` before handing it to the `Parser`, keep a refused one out, and refuse the
+slices whose PPS names its id until an SPS of that id passes. A stream returning to its
+earlier sequence then needn't resend the PPS. Also refuse `SliceType::Sp`, `SliceType::Si`,
+and data partition A (`NaluType::SliceDpa`) slices if the decoder lacks them.
 
 ### What the parsers take
 
