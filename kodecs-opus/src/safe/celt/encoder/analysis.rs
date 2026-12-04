@@ -468,11 +468,7 @@ fn median_of_5(x: &[f32]) -> f32 {
 		std::mem::swap(&mut t1, &mut t4);
 	}
 	if t2 > t1 {
-		if t1 < t3 {
-			math::min(t2, t3)
-		} else {
-			math::min(t4, t1)
-		}
+		if t1 < t3 { math::min(t2, t3) } else { math::min(t4, t1) }
 	} else if t2 < t3 {
 		math::min(t1, t3)
 	} else {
@@ -777,10 +773,10 @@ pub(super) fn compute_vbr(v: &Vbr) -> i32 {
 		coded_bins += i32::from(EBANDS[intensity.min(coded_bands)]) << lm;
 	}
 	let mut target = base_target;
-	if let Some(analysis) = analysis {
-		if f64::from(analysis.activity) < 0.4 {
-			target -= ((coded_bins << BITRES) as f32 * (0.4 - analysis.activity)) as i32;
-		}
+	if let Some(analysis) = analysis
+		&& f64::from(analysis.activity) < 0.4
+	{
+		target -= ((coded_bins << BITRES) as f32 * (0.4 - analysis.activity)) as i32;
 	}
 	// Stereo savings.
 	if channels == 2 {

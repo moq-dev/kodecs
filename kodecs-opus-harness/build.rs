@@ -1,12 +1,12 @@
-//! Builds C libopus 1.3.1 and 1.6.1 as shared libraries, and 1.3.1's `opus_compare`, from the
+//! Builds C libopus 1.6.1 as a shared library, and its `opus_compare`, from the
 //! source tarballs `just fetch` unpacks (see `/inputs.txt`), and points the crate at them and
 //! at RFC 8251's test vectors.
 //!
-//! Each library is built as unsafe-libopus's c2rust input was, without SIMD or runtime CPU
+//! Each library is built as kodecs-opus's scalar port runs, without SIMD or runtime CPU
 //! detection, and without floating-point contraction, which Rust never does, so scalar float
 //! code in Rust can match it bit for bit. The defines are what `./configure --disable-asm
 //! --disable-rtcd --disable-intrinsics` writes to `config.h` on Linux, so every OS builds the
-//! same code. Shared libraries, loaded at runtime, let both releases' identical symbols share
+//! same code. Shared libraries, loaded at runtime, let releases' identical symbols share
 //! one process.
 
 use std::path::{Path, PathBuf};
@@ -23,7 +23,6 @@ fn main() {
 	let target = Target::new();
 
 	for (version, var, extra) in [
-		("1.3.1", "LIBOPUS_1_3_1", &[][..]),
 		// Configure's defaults from 1.5 on.
 		(
 			"1.6.1",
@@ -45,7 +44,7 @@ fn main() {
 	let manifest = manifest_dir.join("opus_compare.manifest");
 	println!("cargo:rerun-if-changed={}", manifest.display());
 	let compare = target.program(
-		&inputs.unpacked("libopus-1.3.1").join("src/opus_compare.c"),
+		&inputs.unpacked("libopus-1.6.1").join("src/opus_compare.c"),
 		&out.join("opus-compare"),
 		&manifest,
 	);
@@ -170,7 +169,7 @@ impl Target {
 	}
 
 	/// Build release `version`'s tarball, unpacked at `src`, into a shared library under `out`,
-	/// with `extra` defines on top of those both releases take.
+	/// with `extra` defines on top of those every release takes.
 	fn libopus(&self, src: &Path, out: &Path, version: &str, extra: &[(&str, &str)]) -> PathBuf {
 		let obj = out.join("obj");
 		let mut build = self.build(&obj);

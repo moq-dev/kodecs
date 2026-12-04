@@ -2,10 +2,6 @@
 //! Copyright (c) 2001-2011 Timothy B. Terriberry and 2008-2009 Xiph.Org Foundation.
 
 mod decoder;
-#[allow(
-	dead_code,
-	reason = "the safe Opus encoder (quest/m1/opus-safe/encoder.md) will drive it"
-)]
 mod encoder;
 
 #[cfg(test)]

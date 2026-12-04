@@ -35,7 +35,8 @@ pub enum Mode {
 }
 
 /// The audio bandwidth a frame codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Declared narrowest first, so comparisons order by width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Bandwidth {
 	Narrow,
 	Medium,

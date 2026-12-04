@@ -2,7 +2,6 @@
 pub(crate) const CELT_SIG_SCALE: f32 = 32_768.0;
 
 /// Round a finite, representable codec value to the nearest integer, with ties to even.
-#[allow(dead_code, reason = "shared with the safe encoder port")]
 pub(crate) fn float2int(value: f32) -> i32 {
 	value.round_ties_even() as i32
 }

@@ -2,8 +2,8 @@
 
 Checks Opus implementations against C libopus, bit for bit. This harness is unpublished.
 
-Every implementation sits behind one `Decode` and `Encode` trait pair: kodecs-opus, C libopus
-1.3.1 and C libopus 1.6.1. [CANDIDATES.md](CANDIDATES.md) records the comparison that led to
+Every implementation sits behind one `Decode` and `Encode` trait pair: kodecs-opus and C
+libopus 1.6.1. [CANDIDATES.md](CANDIDATES.md) records the comparison that led to
 the safe Rust port.
 
 ## What it checks
@@ -14,7 +14,7 @@ the safe Rust port.
   hybrid, CELT; mono, stereo, 5.1; DTX; 10, 20, 40, and 60 ms) exactly as C libopus 1.6.1 does,
   clean, through isolated, burst, and long losses, across a reset, and with an output gain.
 - `tests/encode.rs`: kodecs-opus encodes moq-audio's settings into the same packets as C
-  libopus 1.3.1.
+  libopus 1.6.1.
 - `tests/vectors.rs`: kodecs-opus passes RFC 8251's test vectors under `opus_compare`, mono and
   stereo, and decodes them exactly as C libopus 1.6.1 does.
 - `libopus::packet_tests`: public packet helpers match libopus 1.6.1 on frame sizes and duration.
@@ -22,7 +22,7 @@ the safe Rust port.
   with mono or stereo output.
 - `fuzz::tests`: the committed fuzz regressions and seeds decode alike in both.
 
-The streams are generated speech and music (`src/stream.rs`), encoded by C libopus 1.3.1, so
+The streams are generated speech and music (`src/stream.rs`), encoded by C libopus 1.6.1, so
 the tests need no recorded audio.
 
 ## The rest
@@ -38,10 +38,10 @@ whole stream per call; `swole sim` counts their instructions.
 
 ## C libopus
 
-`build.rs` builds C libopus 1.3.1 and 1.6.1, and 1.3.1's `opus_compare`, from the official
-tarballs with the `cc` crate, the same way on every OS: without SIMD or runtime CPU detection,
-as kodecs-opus's c2rust input was, and without floating-point contraction, which Rust never
-does. The harness loads each shared library at runtime, so both releases share one process.
+`build.rs` builds C libopus 1.6.1 and its `opus_compare` from the official tarball with the
+`cc` crate, the same way on every OS: without SIMD or runtime CPU detection, as kodecs-opus's
+scalar port runs, and without floating-point contraction, which Rust never does. The harness
+loads the shared library at runtime, so further releases could share one process.
 
 The tarballs and RFC 8251's vectors are pinned by SHA-256 in [`/inputs.txt`](../inputs.txt).
 `just fetch`, which `just check`, `just test`, and `just fuzz` run first, unpacks them into

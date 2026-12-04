@@ -16,10 +16,10 @@ use super::{
 	BANDS, COMBFILTER_MINPERIOD, DECODE_BUFFER_SIZE, LPC_ORDER, MAX_FRAME, MAX_FRAME_BYTES, MAX_LM, MAX_PERIOD,
 	OVERLAP, SHORT_MDCT_SIZE, SPREAD_NORMAL,
 };
+use crate::safe::Error;
 use crate::safe::config::SampleRate;
 use crate::safe::math::CELT_SIG_SCALE;
 use crate::safe::range::{self, BIT_RESOLUTION};
-use crate::safe::Error;
 
 const BITRES: i32 = BIT_RESOLUTION as i32;
 /// The longest pitch lag concealment searches, a 66.67 Hz pitch.

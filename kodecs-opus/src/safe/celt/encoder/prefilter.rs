@@ -4,7 +4,7 @@
 
 use std::f64::consts::PI;
 
-use super::super::comb::{comb_filter, Filter};
+use super::super::comb::{Filter, comb_filter};
 use super::super::math;
 use super::super::pitch;
 use super::super::tables::WINDOW;

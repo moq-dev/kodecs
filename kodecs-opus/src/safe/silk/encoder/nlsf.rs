@@ -3,14 +3,14 @@
 //! wrappers in silk/float/wrappers_FLP.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
+use super::super::MAX_LPC_ORDER;
 use super::super::channel::{Indices, SignalType};
 use super::super::fixed::{div32_varq, lin2log, rshift_round, smlabb, smlawb, smlaww, smulbb};
 use super::super::lpc;
 use super::super::nlsf::{self, Codebook, QUANT_LEVEL_ADJUST_Q10, QUANT_MAX_AMPLITUDE};
 use super::super::tables::LSF_COS_TAB_Q12;
-use super::super::MAX_LPC_ORDER;
-use super::dsp::float2int;
 use super::Config;
+use super::dsp::float2int;
 
 /// Binary divisions per root in [`a2nlsf_fix`].
 const BIN_DIV_STEPS_A2NLSF: i32 = 3;
@@ -615,11 +615,7 @@ mod tests {
 	}
 
 	fn codebook(order: usize) -> &'static Codebook {
-		if order == 16 {
-			&WB
-		} else {
-			&NB_MB
-		}
+		if order == 16 { &WB } else { &NB_MB }
 	}
 
 	fn assert_stable(nlsf: &[i16], cb: &Codebook) {

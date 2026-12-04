@@ -1,14 +1,14 @@
 //! Side information encoding, from silk/encode_indices.c.
 //! Copyright (c) 2006-2011 Skype Limited.
 
+use super::super::MAX_NB_SUBFR;
 use super::super::channel::{Indices, SignalType};
 use super::super::tables::{
 	DELTA_GAIN_ICDF, GAIN_ICDF, LTP_GAIN_ICDF_0, LTP_GAIN_ICDF_1, LTP_GAIN_ICDF_2, LTP_PER_INDEX_ICDF, LTP_SCALE_ICDF,
 	NLSF_EXT_ICDF, NLSF_INTERPOLATION_FACTOR_ICDF, PITCH_DELTA_ICDF, PITCH_LAG_ICDF, TYPE_OFFSET_NO_VAD_ICDF,
 	TYPE_OFFSET_VAD_ICDF, UNIFORM4_ICDF, UNIFORM8_ICDF,
 };
-use super::super::MAX_NB_SUBFR;
-use super::{range, Coding, Config, EcPrev};
+use super::{Coding, Config, EcPrev, range};
 
 use super::super::nlsf::QUANT_MAX_AMPLITUDE as NLSF_QUANT_MAX_AMPLITUDE;
 
@@ -125,8 +125,8 @@ pub(super) fn encode(
 
 #[cfg(test)]
 mod tests {
-	use super::super::super::channel::Channel;
 	use super::super::super::Rate;
+	use super::super::super::channel::Channel;
 	use super::*;
 
 	/// A deterministic pseudorandom sequence, so failures reproduce.

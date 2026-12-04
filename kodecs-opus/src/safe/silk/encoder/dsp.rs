@@ -114,29 +114,17 @@ pub(super) fn warped_autocorrelation(corr: &mut [f32], input: &[f32], warping: f
 
 /// `silk_max_float` on doubles, as C's conditional (not `f64::max`, which differs on NaN).
 fn max_f64(a: f64, b: f64) -> f64 {
-	if a > b {
-		a
-	} else {
-		b
-	}
+	if a > b { a } else { b }
 }
 
 /// `silk_min_float`.
 pub(super) fn min_float(a: f32, b: f32) -> f32 {
-	if a < b {
-		a
-	} else {
-		b
-	}
+	if a < b { a } else { b }
 }
 
 /// `silk_max_float`.
 pub(super) fn max_float(a: f32, b: f32) -> f32 {
-	if a > b {
-		a
-	} else {
-		b
-	}
+	if a > b { a } else { b }
 }
 
 /// `silk_schur_FLP`: reflection coefficients of order `refl.len()` from `auto_corr` (one
@@ -237,7 +225,9 @@ pub(super) fn lpc_analysis_filter(r: &mut [f32], pred_coef: &[f32], s: &[f32]) {
 }
 
 /// `silk_LPC_inverse_pred_gain_FLP`: the inverse prediction gain of `a`, or 0 if unstable.
-pub(super) fn lpc_inverse_pred_gain(a: &[f32]) -> f32 {
+/// libopus's float encoder never calls it; the tests check filters' stability with it.
+#[cfg(test)]
+fn lpc_inverse_pred_gain(a: &[f32]) -> f32 {
 	let order = a.len();
 	assert!((1..=MAX_ORDER_LPC).contains(&order), "LPC order {order}");
 	let mut atmp = [0.0f32; MAX_ORDER_LPC];

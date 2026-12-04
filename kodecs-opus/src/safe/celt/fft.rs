@@ -5,7 +5,7 @@ use super::tables::FFT_TWIDDLES;
 
 /// A complex sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Cpx {
+pub(in crate::safe) struct Cpx {
 	pub r: f32,
 	pub i: f32,
 }
@@ -35,9 +35,9 @@ impl Cpx {
 
 /// One FFT size's precomputed plan.
 #[derive(Debug)]
-pub(super) struct FftState {
+pub(in crate::safe) struct FftState {
 	pub nfft: usize,
-	/// The forward transform's normalization, which only the encoder's MDCT applies.
+	/// The forward transform's normalization, which the encoder's MDCT and tonality analysis apply.
 	pub scale: f32,
 	/// How many times this size halves the largest, whose twiddles every size shares; -1 for
 	/// the largest itself.
@@ -52,6 +52,18 @@ const MAX_FACTORS: usize = 8;
 fn twiddle(index: usize) -> Cpx {
 	let [r, i] = FFT_TWIDDLES[index];
 	Cpx { r, i }
+}
+
+/// libopus's `opus_fft`: the forward transform of `input` into `output`, scaled by
+/// `1 / nfft`.
+pub(in crate::safe) fn fft(state: &FftState, input: &[Cpx], output: &mut [Cpx]) {
+	for (x, &rev) in input[..state.nfft].iter().zip(state.bitrev) {
+		output[rev as usize] = Cpx {
+			r: x.r * state.scale,
+			i: x.i * state.scale,
+		};
+	}
+	fft_impl(state, output);
 }
 
 /// Transform `data`, already in bit-reversed order, in place and unnormalized.
