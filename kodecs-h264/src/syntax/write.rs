@@ -100,11 +100,13 @@ fn parameter_set(ref_idc: u8, type_: NaluType) -> Result<NaluHeader, Error> {
 	}
 }
 
-/// Writes `count` scaling lists, each explicitly. A PPS writes 6 or 8 and an SPS 8.
-fn scaling(w: &mut BitWriter, matrix: &Matrix, count: usize) -> Result<(), Error> {
-	if matrix.lists_4x4.len() != 96 || matrix.lists_8x8.len() != 128 {
+/// Writes the scaling lists, each explicitly: the 4x4 ones, then the 8x8 ones with `lists_8x8`,
+/// which an SPS always signals and a PPS with `transform_8x8_mode_flag`.
+fn scaling(w: &mut BitWriter, matrix: &Matrix, lists_8x8: bool) -> Result<(), Error> {
+	if matrix.lists_4x4.len() != 96 || (matrix.lists_8x8.len() != 128 && matrix.lists_8x8.len() != 384) {
 		return Err(Error::Range);
 	}
+	let count = if lists_8x8 { 6 + matrix.lists_8x8.len() / 64 } else { 6 };
 	let lists = matrix.lists_4x4.chunks(16).chain(matrix.lists_8x8.chunks(64));
 	for list in lists.take(count) {
 		w.bit(true);
@@ -200,10 +202,10 @@ fn vui(w: &mut BitWriter, vui: &Vui) -> Result<(), Error> {
 	})
 }
 
-/// One crop offset in 4:2:0 frame crop units, two luma samples (7.4.2.1.1).
-fn crop_units(samples: u32) -> Result<u32, Error> {
-	match samples % 2 {
-		0 => Ok(samples / 2),
+/// One crop offset in crop units of `unit` luma samples (7.4.2.1.1).
+fn crop_units(samples: u32, unit: u32) -> Result<u32, Error> {
+	match samples % unit {
+		0 => Ok(samples / unit),
 		_ => Err(Error::Range),
 	}
 }
@@ -216,13 +218,31 @@ fn sps_rbsp(sps: &Sps) -> Result<Vec<u8>, Error> {
 	w.ue(sps.id.into())?;
 	// The syntax follows the value written, even from a hand-built `Unknown`.
 	if chroma_format_present(Profile::new(sps.profile.value())) {
-		// 4:2:0 (chroma_format_idc 1), 8-bit luma and chroma, no transform bypass.
-		w.ue(1)?;
-		w.ue(0)?;
-		w.ue(0)?;
-		w.bit(false);
-		optional(&mut w, sps.scaling.as_ref(), |w, m| scaling(w, m, 8))?;
-	} else if sps.scaling.is_some() {
+		let chroma_444 = sps.chroma_format_idc == 3;
+		if sps.separate_colour_plane && !chroma_444 {
+			return Err(Error::Range);
+		}
+		if let Some(m) = &sps.scaling
+			&& m.lists_8x8.len() != if chroma_444 { 384 } else { 128 }
+		{
+			return Err(Error::Range);
+		}
+		w.ue(sps.chroma_format_idc.into())?;
+		if chroma_444 {
+			w.bit(sps.separate_colour_plane);
+		}
+		w.ue_minus(sps.bit_depth_luma.into(), 8)?;
+		w.ue_minus(sps.bit_depth_chroma.into(), 8)?;
+		w.bit(sps.transform_bypass);
+		optional(&mut w, sps.scaling.as_ref(), |w, m| scaling(w, m, true))?;
+	} else if sps.scaling.is_some()
+		|| sps.chroma_format_idc != 1
+		|| sps.separate_colour_plane
+		|| sps.bit_depth_luma != 8
+		|| sps.bit_depth_chroma != 8
+		|| sps.transform_bypass
+	{
+		// The profile implies 8-bit 4:2:0 with flat scaling.
 		return Err(Error::Range);
 	}
 	w.ue_minus(sps.log2_max_frame_num.into(), 4)?;
@@ -251,13 +271,26 @@ fn sps_rbsp(sps: &Sps) -> Result<Vec<u8>, Error> {
 	w.ue(sps.max_num_ref_frames.into())?;
 	w.bit(sps.gaps_in_frame_num_allowed);
 	w.ue_minus(sps.width_mbs, 1)?;
-	w.ue_minus(sps.height_mbs, 1)?;
-	// frame_mbs_only_flag: every picture a frame.
-	w.bit(true);
+	// Field-capable sequences count heights in macroblock pairs.
+	let map_unit_height = if sps.frame_mbs_only { 1 } else { 2 };
+	if !sps.height_mbs.is_multiple_of(map_unit_height) || (sps.frame_mbs_only && sps.mb_adaptive_frame_field) {
+		return Err(Error::Range);
+	}
+	w.ue_minus(sps.height_mbs / map_unit_height, 1)?;
+	w.bit(sps.frame_mbs_only);
+	if !sps.frame_mbs_only {
+		w.bit(sps.mb_adaptive_frame_field);
+	}
 	w.bit(sps.direct_8x8_inference);
+	// Crop units are one chroma sample wide and one map unit high (7.4.2.1.1).
+	let (unit_x, unit_y) = match sps.chroma_array_type() {
+		1 => (2, 2 * map_unit_height),
+		2 => (2, map_unit_height),
+		_ => (1, map_unit_height),
+	};
 	optional(&mut w, sps.crop.as_ref(), |w, c: &Crop| {
-		for offset in [c.left, c.right, c.top, c.bottom] {
-			w.ue(crop_units(offset)?)?;
+		for (offset, unit) in [(c.left, unit_x), (c.right, unit_x), (c.top, unit_y), (c.bottom, unit_y)] {
+			w.ue(crop_units(offset, unit)?)?;
 		}
 		Ok(())
 	})?;
@@ -296,8 +329,9 @@ fn pps_rbsp(pps: &Pps) -> Result<Vec<u8>, Error> {
 		|| pps.second_chroma_qp_index_offset != pps.chroma_qp_index_offset
 	{
 		w.bit(pps.transform_8x8_mode);
-		let count = if pps.transform_8x8_mode { 8 } else { 6 };
-		optional(&mut w, pps.scaling.as_ref(), |w, m| scaling(w, m, count))?;
+		optional(&mut w, pps.scaling.as_ref(), |w, m| {
+			scaling(w, m, pps.transform_8x8_mode)
+		})?;
 		w.se(pps.second_chroma_qp_index_offset)?;
 	}
 	Ok(w.trailing())
@@ -325,8 +359,9 @@ fn modifications(w: &mut BitWriter, ops: Option<&Vec<Modification>>) -> Result<(
 }
 
 /// Writes one reference's weights, flagging each component only when it differs from the
-/// default it would be inferred as (7.4.3.2).
-fn weight(w: &mut BitWriter, weight: &Weight, table: &WeightTable) -> Result<(), Error> {
+/// default it would be inferred as (7.4.3.2). Without `chroma`, the chroma weights must be
+/// their defaults, since the syntax has none.
+fn weight(w: &mut BitWriter, weight: &Weight, table: &WeightTable, chroma: bool) -> Result<(), Error> {
 	let luma = weight.luma_weight != 1 << table.luma_log2_denom || weight.luma_offset != 0;
 	w.bit(luma);
 	if luma {
@@ -334,9 +369,13 @@ fn weight(w: &mut BitWriter, weight: &Weight, table: &WeightTable) -> Result<(),
 		w.se(weight.luma_offset)?;
 	}
 	let chroma_default = 1 << table.chroma_log2_denom;
-	let chroma = weight.chroma_weight != [chroma_default; 2] || weight.chroma_offset != [0; 2];
-	w.bit(chroma);
-	if chroma {
+	let explicit = weight.chroma_weight != [chroma_default; 2] || weight.chroma_offset != [0; 2];
+	match (chroma, explicit) {
+		(true, _) => w.bit(explicit),
+		(false, false) => {}
+		(false, true) => return Err(Error::Range),
+	}
+	if explicit {
 		for c in 0..2 {
 			w.se(weight.chroma_weight[c])?;
 			w.se(weight.chroma_offset[c])?;
@@ -345,19 +384,23 @@ fn weight(w: &mut BitWriter, weight: &Weight, table: &WeightTable) -> Result<(),
 	Ok(())
 }
 
-/// Writes `pred_weight_table()` (7.3.3.2): one weight per active reference of each list.
-fn weight_table(w: &mut BitWriter, table: &WeightTable, header: &SliceHeader) -> Result<(), Error> {
+/// Writes `pred_weight_table()` (7.3.3.2): one weight per active reference of each list, with
+/// chroma weights when `chroma`.
+fn weight_table(w: &mut BitWriter, table: &WeightTable, header: &SliceHeader, chroma: bool) -> Result<(), Error> {
 	if table.luma_log2_denom > 7
 		|| table.chroma_log2_denom > 7
+		|| (!chroma && table.chroma_log2_denom != 0)
 		|| table.l0.len() != usize::from(header.num_ref_idx_l0_active)
 		|| table.l1.len() != usize::from(header.num_ref_idx_l1_active)
 	{
 		return Err(Error::Range);
 	}
 	w.ue(table.luma_log2_denom.into())?;
-	w.ue(table.chroma_log2_denom.into())?;
+	if chroma {
+		w.ue(table.chroma_log2_denom.into())?;
+	}
 	for entry in table.l0.iter().chain(&table.l1) {
-		weight(w, entry, table)?;
+		weight(w, entry, table, chroma)?;
 	}
 	Ok(())
 }
@@ -408,28 +451,45 @@ fn marking(w: &mut BitWriter, marking: &Marking, idr: bool) -> Result<(), Error>
 /// Writes a slice header's syntax, returning it unpadded.
 fn slice_bits(header: &SliceHeader, nal: NaluHeader, sps: &Sps, pps: &Pps) -> Result<BitWriter, Error> {
 	let idr = match NaluType::new(nal.type_.value()) {
-		NaluType::Slice => false,
+		NaluType::Slice | NaluType::SliceDpa => false,
 		NaluType::SliceIdr => true,
 		_ => return Err(Error::Unsupported),
 	};
 	if header.pps_id != pps.id || pps.sps_id != sps.id || header.slice_type_raw % 5 != header.slice_type as u8 {
 		return Err(Error::Range);
 	}
-	let (p, b) = (header.slice_type != SliceType::I, header.slice_type == SliceType::B);
+	let (p, b) = (header.slice_type.inter(), header.slice_type == SliceType::B);
+	let switching = matches!(header.slice_type, SliceType::Sp | SliceType::Si);
 	let mut w = BitWriter::default();
 	w.ue(header.first_mb_in_slice)?;
 	w.ue(header.slice_type_raw.into())?;
 	w.ue(header.pps_id.into())?;
+	match (sps.separate_colour_plane, header.colour_plane_id) {
+		(true, id) => w.bits(2, id.into())?,
+		(false, 0) => {}
+		_ => return Err(Error::Range),
+	}
 	w.bits(sps.log2_max_frame_num.into(), header.frame_num)?;
+	match (sps.frame_mbs_only, header.field_pic, header.bottom_field) {
+		(true, false, false) => {}
+		(false, field, bottom) if field || !bottom => {
+			w.bit(field);
+			if field {
+				w.bit(bottom);
+			}
+		}
+		_ => return Err(Error::Range),
+	}
 	match (idr, header.idr_pic_id) {
 		(true, Some(id)) => w.ue(id)?,
 		(false, None) => {}
 		_ => return Err(Error::Range),
 	}
+	let bottom_present = pps.bottom_field_pic_order_in_frame_present && !header.field_pic;
 	match &sps.pic_order_cnt {
 		PicOrderCnt::Lsb { log2_max_lsb } => {
 			w.bits((*log2_max_lsb).into(), header.pic_order_cnt_lsb)?;
-			if pps.bottom_field_pic_order_in_frame_present {
+			if bottom_present {
 				w.se(header.delta_pic_order_cnt_bottom)?;
 			}
 		}
@@ -438,7 +498,7 @@ fn slice_bits(header: &SliceHeader, nal: NaluHeader, sps: &Sps, pps: &Pps) -> Re
 			..
 		} => {
 			w.se(header.delta_pic_order_cnt[0])?;
-			if pps.bottom_field_pic_order_in_frame_present {
+			if bottom_present {
 				w.se(header.delta_pic_order_cnt[1])?;
 			}
 		}
@@ -466,10 +526,10 @@ fn slice_bits(header: &SliceHeader, nal: NaluHeader, sps: &Sps, pps: &Pps) -> Re
 	if b {
 		modifications(&mut w, header.modification_l1.as_ref())?;
 	}
-	let weighted = (pps.weighted_pred && header.slice_type == SliceType::P)
+	let weighted = (pps.weighted_pred && matches!(header.slice_type, SliceType::P | SliceType::Sp))
 		|| (pps.weighted_bipred_idc == 1 && header.slice_type == SliceType::B);
 	match (weighted, &header.weights) {
-		(true, Some(table)) => weight_table(&mut w, table, header)?,
+		(true, Some(table)) => weight_table(&mut w, table, header, sps.chroma_array_type() != 0)?,
 		(false, None) => {}
 		_ => return Err(Error::Range),
 	}
@@ -482,6 +542,16 @@ fn slice_bits(header: &SliceHeader, nal: NaluHeader, sps: &Sps, pps: &Pps) -> Re
 		w.ue(header.cabac_init_idc.into())?;
 	}
 	w.se(header.slice_qp.checked_sub(pps.pic_init_qp).ok_or(Error::Range)?)?;
+	match (header.slice_type, header.sp_for_switch) {
+		(SliceType::Sp, sp_for_switch) => w.bit(sp_for_switch),
+		(_, false) => {}
+		_ => return Err(Error::Range),
+	}
+	match (switching, header.slice_qs) {
+		(true, qs) => w.se(qs.checked_sub(pps.pic_init_qs).ok_or(Error::Range)?)?,
+		(false, 0) => {}
+		_ => return Err(Error::Range),
+	}
 	if pps.deblocking_filter_control_present {
 		w.ue(header.disable_deblocking_filter_idc.into())?;
 		if header.disable_deblocking_filter_idc != 1 {
@@ -497,6 +567,7 @@ impl SliceHeader {
 	/// and returns the number of padding bits. Slice data starts at the first of those bits, or
 	/// at the next byte when there are none. A header ending in zero bytes gets no trailing
 	/// emulation prevention byte, since the slice data after it decides whether one is needed.
+	/// In data partition A, `slice_id` comes first, at that same point.
 	pub fn write(&self, nal: NaluHeader, sps: &Sps, pps: &Pps, out: &mut Vec<u8>) -> Result<u8, Error> {
 		let w = slice_bits(self, nal, sps, pps)?;
 		let padding = (8 - w.used) % 8;
@@ -531,6 +602,11 @@ impl SpsBuilder {
 					max_nal_bytes: 0,
 				},
 				id: 0,
+				chroma_format_idc: 1,
+				separate_colour_plane: false,
+				bit_depth_luma: 8,
+				bit_depth_chroma: 8,
+				transform_bypass: false,
 				scaling: None,
 				log2_max_frame_num: 4,
 				pic_order_cnt: PicOrderCnt::Lsb { log2_max_lsb: 4 },
@@ -538,6 +614,8 @@ impl SpsBuilder {
 				gaps_in_frame_num_allowed: false,
 				width_mbs: 0,
 				height_mbs: 0,
+				frame_mbs_only: true,
+				mb_adaptive_frame_field: false,
 				direct_8x8_inference: true,
 				crop: None,
 				vui: None,
@@ -668,7 +746,7 @@ impl<'a> PpsBuilder<'a> {
 		self
 	}
 
-	/// `pic_init_qp_minus26 + 26`, in 0..=51.
+	/// `pic_init_qp_minus26 + 26`, in `-QpBdOffsetY..=51`.
 	pub fn pic_init_qp(mut self, qp: i32) -> Self {
 		self.pps.pic_init_qp = qp;
 		self
@@ -705,8 +783,8 @@ impl<'a> SliceHeaderBuilder<'a> {
 	/// its `pic_init_qp`, and sliding window or IDR reference marking.
 	pub fn new(sps: &'a Sps, pps: &'a Pps, slice_type: SliceType) -> Self {
 		let (l0, l1) = match slice_type {
-			SliceType::I => (0, 0),
-			SliceType::P => (pps.num_ref_idx_l0_default_active, 0),
+			SliceType::I | SliceType::Si => (0, 0),
+			SliceType::P | SliceType::Sp => (pps.num_ref_idx_l0_default_active, 0),
 			SliceType::B => (pps.num_ref_idx_l0_default_active, pps.num_ref_idx_l1_default_active),
 		};
 		Self {
@@ -718,7 +796,10 @@ impl<'a> SliceHeaderBuilder<'a> {
 				slice_type_raw: slice_type as u8,
 				slice_type,
 				pps_id: pps.id,
+				colour_plane_id: 0,
 				frame_num: 0,
+				field_pic: false,
+				bottom_field: false,
 				idr_pic_id: None,
 				pic_order_cnt_lsb: 0,
 				delta_pic_order_cnt_bottom: 0,
@@ -733,6 +814,8 @@ impl<'a> SliceHeaderBuilder<'a> {
 				marking: None,
 				cabac_init_idc: 0,
 				slice_qp: pps.pic_init_qp,
+				sp_for_switch: false,
+				slice_qs: 0,
 				disable_deblocking_filter_idc: 0,
 				slice_alpha_c0_offset_div2: 0,
 				slice_beta_offset_div2: 0,
@@ -882,12 +965,13 @@ mod tests {
 			SpsBuilder::new(Profile::Main, Level::L4).resolution(641, 480).build(),
 			Err(Error::Range)
 		);
-		assert_eq!(
-			SpsBuilder::new(Profile::Main, Level::Unknown(7))
-				.resolution(640, 480)
-				.build(),
-			Err(Error::Range)
-		);
+		// The parser takes a level Table A-1 lacks under level 6.2's limits, which a decoder refuses.
+		let unknown = SpsBuilder::new(Profile::Main, Level::Unknown(7))
+			.resolution(640, 480)
+			.build()
+			.unwrap();
+		assert_eq!(unknown.limits, Limits::new(Profile::Main, false, Level::L6_2).unwrap());
+		assert_eq!(unknown.check_decoder_scope(), Err(Error::Range));
 		// Sizes whose macroblock count times 16 overflows, and QPs whose offsets do.
 		let huge = SpsBuilder::new(Profile::Main, Level::L4).resolution(u32::MAX - 1, 1080);
 		assert!(huge.build().is_err());

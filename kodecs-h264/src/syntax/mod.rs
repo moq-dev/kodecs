@@ -1,4 +1,4 @@
-//! H.264 syntax for progressive, 8-bit 4:2:0 streams.
+//! H.264 syntax: NAL units, parameter sets, and slice headers.
 
 #[cfg(not(verus_keep_ghost))]
 macro_rules! proof {

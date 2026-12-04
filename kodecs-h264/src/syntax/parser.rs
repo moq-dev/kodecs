@@ -1,24 +1,41 @@
 //! A stream's parameter sets, and the NAL units that use them (7.3.1).
 
+use std::sync::Arc;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 use super::bits::{BitReader, Error, unescape, unescape_prefix};
-use super::nal::{Nalu, NaluType, split_annex_b};
+use super::nal::{Nalu, NaluHeader, NaluType, split_annex_b};
 use super::pps::Pps;
 use super::slice::SliceHeader;
 use super::sps::Sps;
 
 /// What a NAL unit held.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+// No proof clones a unit, so its `Clone` needs no spec.
+#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+	clippy::large_enum_variant,
+	reason = "a unit is moved out as soon as it's returned, so boxing the header would only add an allocation per slice"
+)]
 pub enum Unit {
-	/// A sequence parameter set, stored under its id.
-	Sps(u8),
-	/// A picture parameter set, stored under its id.
-	Pps(u8),
-	/// A slice, whose header parsed against the parameter sets it names.
-	Slice(SliceHeader),
+	/// A sequence parameter set, now stored under its id.
+	Sps(Arc<Sps>),
+	/// A picture parameter set, now stored under its id.
+	Pps(Arc<Pps>),
+	/// A slice, with the parameter sets its header parsed against.
+	Slice {
+		/// The NAL unit's header, whose type tells data partition A from a whole slice.
+		nal: NaluHeader,
+		/// The slice header.
+		header: SliceHeader,
+		/// The SPS the slice's PPS names.
+		sps: Arc<Sps>,
+		/// The PPS the slice names.
+		pps: Arc<Pps>,
+	},
 	/// Another NAL unit type, unparsed.
 	Other(NaluType),
 }
@@ -29,10 +46,19 @@ pub struct Parser {
 	max_bytes: usize,
 	initial_max_bytes: usize,
 	/// 32 entries, by `seq_parameter_set_id`.
-	sps: Vec<Option<Sps>>,
-	/// 256 entries, by `pic_parameter_set_id`, each with its RBSP to parse again when its SPS
-	/// changes.
-	pps: Vec<Option<(Vec<u8>, Pps)>>,
+	sps: Vec<Option<Arc<Sps>>>,
+	/// 256 entries, by `pic_parameter_set_id`.
+	pps: Vec<Option<StoredPps>>,
+}
+
+/// A PPS as sent, to parse again when the SPS it names changes.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+struct StoredPps {
+	rbsp: Vec<u8>,
+	sps_id: u8,
+	/// `None` while the SPS of `sps_id` can't read it, so a stream returning to the sequence it
+	/// was sent for needn't send it again.
+	parsed: Option<Arc<Pps>>,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -45,7 +71,7 @@ impl Parser {
 		&&& self.pps.len() == 256
 		&&& forall|i: int| 0 <= i < 32 ==> (#[trigger] self.sps@[i] matches Some(s) ==> s.wf())
 		&&& forall|i: int|
-			0 <= i < 256 ==> (#[trigger] self.pps@[i] matches Some((_, p)) ==> p.wf())
+			0 <= i < 256 ==> (#[trigger] self.pps@[i] matches Some(e) ==> (e.parsed matches Some(p) ==> p.wf()))
 	}
 }
 }
@@ -58,8 +84,8 @@ impl Parser {
 			p.wf(),
 	))]
 	pub fn new(max_bytes: usize) -> Parser {
-		let mut sps: Vec<Option<Sps>> = Vec::new();
-		let mut pps: Vec<Option<(Vec<u8>, Pps)>> = Vec::new();
+		let mut sps: Vec<Option<Arc<Sps>>> = Vec::new();
+		let mut pps: Vec<Option<StoredPps>> = Vec::new();
 		let mut i: usize = 0;
 		#[cfg_attr(verus_keep_ghost, verus_spec(
 			invariant
@@ -130,7 +156,7 @@ impl Parser {
 			// A parameter set that fails to parse takes out the one of its id, so the units
 			// naming it fail instead of using what the stream replaced.
 			NaluType::Sps => match self.parse_sps(nal.payload) {
-				Ok(id) => Ok(Unit::Sps(id)),
+				Ok(sps) => Ok(Unit::Sps(sps)),
 				Err(err) => {
 					// seq_parameter_set_id follows profile_idc, the constraint flags, and level_idc.
 					if let Ok(id) = peek_id(nal.payload, 24, 31) {
@@ -141,7 +167,7 @@ impl Parser {
 				}
 			},
 			NaluType::Pps => match self.parse_pps(nal.payload, raw_bytes) {
-				Ok(id) => Ok(Unit::Pps(id)),
+				Ok(pps) => Ok(Unit::Pps(pps)),
 				Err(err) => {
 					if let Ok(id) = peek_id(nal.payload, 0, 255) {
 						self.pps[id as usize] = None;
@@ -149,26 +175,28 @@ impl Parser {
 					Err(err)
 				}
 			},
-			// Data partitioning (Extended profile) and the MVC and SVC extensions, whose
+			// Data partitions B and C (Extended profile) and the MVC and SVC extensions, whose
 			// headers start differently: refused before reading a PPS id they don't hold there.
-			NaluType::SliceDpa
-			| NaluType::SliceDpb
-			| NaluType::SliceDpc
-			| NaluType::SliceExt
-			| NaluType::SliceDepth => {
+			NaluType::SliceDpb | NaluType::SliceDpc | NaluType::SliceExt | NaluType::SliceDepth => {
 				unescape(nal.payload, self.max_bytes)?;
 				Err(Error::Unsupported)
 			}
-			NaluType::Slice | NaluType::SliceIdr => {
+			// Partition A starts with the slice header.
+			NaluType::Slice | NaluType::SliceIdr | NaluType::SliceDpa => {
 				let rbsp = unescape(nal.payload, self.max_bytes)?;
 				let pps_id = SliceHeader::pps_id(rbsp.as_slice())?;
 				let pps = match &self.pps[pps_id as usize] {
-					Some((_, pps)) => pps,
-					None => return Err(Error::Missing),
+					Some(StoredPps { parsed: Some(pps), .. }) => pps,
+					_ => return Err(Error::Missing),
 				};
 				match &self.sps[pps.sps_id as usize] {
 					Some(sps) if raw_bytes > sps.limits.max_nal_bytes => Err(Error::Budget),
-					Some(sps) => Ok(Unit::Slice(SliceHeader::parse(rbsp.as_slice(), nal.header, sps, pps)?)),
+					Some(sps) => Ok(Unit::Slice {
+						nal: nal.header,
+						header: SliceHeader::parse(rbsp.as_slice(), nal.header, sps, pps)?,
+						sps: Arc::clone(sps),
+						pps: Arc::clone(pps),
+					}),
 					None => Err(Error::Missing),
 				}
 			}
@@ -181,14 +209,15 @@ impl Parser {
 
 	/// Parses and stores an SPS, parsing each PPS that names it again.
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), ensures final(self).wf(),))]
-	fn parse_sps(&mut self, payload: &[u8]) -> Result<u8, Error> {
+	fn parse_sps(&mut self, payload: &[u8]) -> Result<Arc<Sps>, Error> {
 		let rbsp = unescape(payload, self.max_bytes)?;
 		let sps = Sps::from_rbsp(rbsp.as_slice())?;
 		let id = sps.id;
 		self.reparse_pps(&sps);
-		self.sps[id as usize] = Some(sps);
+		let sps = Arc::new(sps);
+		self.sps[id as usize] = Some(Arc::clone(&sps));
 		self.max_bytes = self.framing_budget();
-		Ok(id)
+		Ok(sps)
 	}
 
 	/// Parses and stores a PPS against the SPS it names, which must be stored already.
@@ -196,16 +225,20 @@ impl Parser {
 	/// `BitReader::rbsp` refuses an RBSP ending in a zero byte and `Pps::parse` refuses syntax
 	/// after its last element, so the RBSP kept holds only its syntax and stop bit.
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires old(self).wf(), ensures final(self).wf(),))]
-	fn parse_pps(&mut self, payload: &[u8], raw_bytes: usize) -> Result<u8, Error> {
+	fn parse_pps(&mut self, payload: &[u8], raw_bytes: usize) -> Result<Arc<Pps>, Error> {
 		let rbsp = unescape(payload, self.max_bytes)?;
 		let (id, sps_id) = Pps::ids(rbsp.as_slice())?;
 		let pps = match &self.sps[sps_id as usize] {
 			Some(sps) if raw_bytes > sps.limits.max_nal_bytes => return Err(Error::Budget),
-			Some(sps) => Pps::parse(rbsp.as_slice(), sps)?,
+			Some(sps) => Arc::new(Pps::parse(rbsp.as_slice(), sps)?),
 			None => return Err(Error::Missing),
 		};
-		self.pps[id as usize] = Some((rbsp, pps));
-		Ok(id)
+		self.pps[id as usize] = Some(StoredPps {
+			rbsp,
+			sps_id,
+			parsed: Some(Arc::clone(&pps)),
+		});
+		Ok(pps)
 	}
 }
 
@@ -246,7 +279,8 @@ impl Parser {
 		}
 	}
 
-	/// Parses each PPS naming `sps` again against it, dropping those that no longer parse.
+	/// Parses each PPS naming `sps` again against it, keeping the RBSP of those it can't read
+	/// for the next SPS of its id.
 	#[cfg_attr(verus_keep_ghost, verus_spec(
 		requires
 			old(self).wf(),
@@ -265,10 +299,17 @@ impl Parser {
 		))]
 		while i < 256 {
 			let reparsed = match &self.pps[i] {
-				Some((rbsp, pps)) if pps.sps_id == sps.id => match Pps::parse(rbsp.as_slice(), sps) {
-					Ok(pps) => Some(Some((rbsp.clone(), pps))),
-					Err(_) => Some(None),
-				},
+				Some(stored) if stored.sps_id == sps.id => {
+					let parsed = match Pps::parse(stored.rbsp.as_slice(), sps) {
+						Ok(pps) => Some(Arc::new(pps)),
+						Err(_) => None,
+					};
+					Some(Some(StoredPps {
+						rbsp: stored.rbsp.clone(),
+						sps_id: sps.id,
+						parsed,
+					}))
+				}
 				_ => None,
 			};
 			if let Some(entry) = reparsed {
@@ -282,13 +323,13 @@ impl Parser {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Parser {
 	/// The SPS stored under `id`.
-	pub fn sps(&self, id: u8) -> Option<&Sps> {
+	pub fn sps(&self, id: u8) -> Option<&Arc<Sps>> {
 		self.sps.get(usize::from(id))?.as_ref()
 	}
 
-	/// The PPS stored under `id`.
-	pub fn pps(&self, id: u8) -> Option<&Pps> {
-		Some(&self.pps.get(usize::from(id))?.as_ref()?.1)
+	/// The PPS stored under `id`, if the SPS it names can read it.
+	pub fn pps(&self, id: u8) -> Option<&Arc<Pps>> {
+		self.pps.get(usize::from(id))?.as_ref()?.parsed.as_ref()
 	}
 }
 
@@ -333,11 +374,26 @@ mod tests {
 		})
 	}
 
+	/// The id of the parameter set a unit stored.
+	fn stored(unit: Result<Unit, Error>) -> Option<u8> {
+		match unit {
+			Ok(Unit::Sps(sps)) => Some(sps.id),
+			Ok(Unit::Pps(pps)) => Some(pps.id),
+			_ => None,
+		}
+	}
+
 	fn active() -> (Parser, Sps, Pps) {
 		let (sps, mut parser) = (sps(), Parser::new(1 << 20));
 		let pps = pps(&sps);
-		assert_eq!(parser.parse(&nal(|out| sps.write(3, out).unwrap())), Ok(Unit::Sps(0)));
-		assert_eq!(parser.parse(&nal(|out| pps.write(3, out).unwrap())), Ok(Unit::Pps(0)));
+		assert_eq!(
+			parser.parse(&nal(|out| sps.write(3, out).unwrap())),
+			Ok(Unit::Sps(Arc::new(sps.clone())))
+		);
+		assert_eq!(
+			parser.parse(&nal(|out| pps.write(3, out).unwrap())),
+			Ok(Unit::Pps(Arc::new(pps.clone())))
+		);
 		(parser, sps, pps)
 	}
 
@@ -347,7 +403,7 @@ mod tests {
 	fn a_pps_keeps_only_its_syntax() {
 		let (mut parser, sps, pps) = active();
 		let written = nal(|out| pps.write(3, out).unwrap());
-		assert_eq!(parser.pps[0].as_ref().unwrap().0, &written[1..]);
+		assert_eq!(parser.pps[0].as_ref().unwrap().rbsp, &written[1..]);
 
 		// Escaped zero bytes after the stop bit, or a later stop bit, are refused rather than kept.
 		for padding in [&[0, 0, 3][..], &[0, 0, 3, 0, 0, 3], &[0, 0, 3, 1]] {
@@ -355,7 +411,7 @@ mod tests {
 			padded.extend_from_slice(padding);
 			assert!(parser.parse(&padded).is_err());
 			assert!(parser.pps(0).is_none());
-			assert_eq!(parser.parse(&written), Ok(Unit::Pps(0)));
+			assert_eq!(stored(parser.parse(&written)), Some(0));
 		}
 
 		let replaced = SpsBuilder::new(Profile::High, Level::L3_1)
@@ -363,11 +419,11 @@ mod tests {
 			.build()
 			.unwrap();
 		assert_eq!(
-			parser.parse(&nal(|out| replaced.write(3, out).unwrap())),
-			Ok(Unit::Sps(0))
+			stored(parser.parse(&nal(|out| replaced.write(3, out).unwrap()))),
+			Some(0)
 		);
-		assert_eq!(parser.pps(0), Some(&pps));
-		assert!(matches!(parser.parse(&slice(&sps, &pps)), Ok(Unit::Slice(_))));
+		assert_eq!(parser.pps(0).map(|p| &**p), Some(&pps));
+		assert!(matches!(parser.parse(&slice(&sps, &pps)), Ok(Unit::Slice { .. })));
 	}
 
 	/// A parameter set that fails to parse takes the one of its id out, so the sets and slices
@@ -383,10 +439,10 @@ mod tests {
 		assert_eq!(parser.max_nal_bytes(), 1 << 20);
 		assert_eq!(parser.parse(&slice(&sps, &pps)), Err(Error::Missing));
 		// The PPS waits for its SPS, and reads again once it returns.
-		assert_eq!(parser.pps(0), Some(&pps));
-		assert_eq!(parser.parse(&written), Ok(Unit::Sps(0)));
+		assert_eq!(parser.pps(0).map(|p| &**p), Some(&pps));
+		assert_eq!(stored(parser.parse(&written)), Some(0));
 		assert_eq!(parser.max_nal_bytes(), budget);
-		assert!(matches!(parser.parse(&slice(&sps, &pps)), Ok(Unit::Slice(_))));
+		assert!(matches!(parser.parse(&slice(&sps, &pps)), Ok(Unit::Slice { .. })));
 
 		// A PPS that fails, whether damaged, escaped wrongly, or naming a missing SPS.
 		let other = SpsBuilder::new(Profile::High, Level::L3)
@@ -398,11 +454,94 @@ mod tests {
 		let mut damaged = nal(|out| pps.write(3, out).unwrap());
 		damaged.truncate(3);
 		for bad in [damaged.clone(), [&damaged[..], &[0, 0, 2, 0x80]].concat(), orphan] {
-			assert_eq!(parser.parse(&nal(|out| pps.write(3, out).unwrap())), Ok(Unit::Pps(0)));
+			assert_eq!(stored(parser.parse(&nal(|out| pps.write(3, out).unwrap()))), Some(0));
 			assert!(parser.parse(&bad).is_err());
 			assert!(parser.pps(0).is_none());
 			assert_eq!(parser.parse(&slice(&sps, &pps)), Err(Error::Missing));
 		}
+	}
+
+	/// An SPS outside a decoder's scope still replaces the one of its id, so the budget follows
+	/// the sequence the stream sent and each slice carries the SPS a decoder checks. Returning to
+	/// the earlier sequence needs no PPS sent again.
+	#[test]
+	fn a_sequence_outside_the_decoder_scope_is_stored() {
+		let small = SpsBuilder::new(Profile::Main, Level::L1)
+			.resolution(64, 64)
+			.build()
+			.unwrap();
+		let mut wide = SpsBuilder::new(Profile::High422P, Level::L4)
+			.resolution(64, 64)
+			.build()
+			.unwrap();
+		wide.chroma_format_idc = 2;
+		let pps = PpsBuilder::new(&small).build().unwrap();
+		let mut parser = Parser::new(1 << 24);
+		for unit in [
+			nal(|out| small.write(3, out).unwrap()),
+			nal(|out| pps.write(3, out).unwrap()),
+		] {
+			assert_eq!(stored(parser.parse(&unit)), Some(0));
+		}
+		let sei = |len: usize| {
+			let mut sei = vec![NaluType::Sei.value()];
+			sei.resize(len, 0x80);
+			sei
+		};
+		// Main profile's level 1 allows 26250-byte NAL units.
+		assert_eq!(parser.parse(&sei(32 << 10)), Err(Error::Budget));
+
+		let wide_sps = nal(|out| wide.write(3, out).unwrap());
+		let Ok(Unit::Sps(stored_wide)) = parser.parse(&wide_sps) else {
+			panic!("the 4:2:2 SPS parses");
+		};
+		assert_eq!(parser.sps(0), Some(&stored_wide));
+		assert_eq!(parser.max_nal_bytes(), stored_wide.limits.max_nal_bytes);
+		assert_eq!(parser.parse(&sei(32 << 10)), Ok(Unit::Other(NaluType::Sei)));
+		match parser.parse(&slice(&wide, &pps)) {
+			Ok(Unit::Slice { sps, pps: used, .. }) => {
+				assert!(Arc::ptr_eq(&sps, &stored_wide));
+				assert_eq!(*used, pps);
+				assert_eq!(sps.check_decoder_scope(), Err(Error::Unsupported));
+			}
+			other => panic!("the slice parses: {other:?}"),
+		}
+
+		assert_eq!(stored(parser.parse(&nal(|out| small.write(3, out).unwrap()))), Some(0));
+		assert_eq!(parser.parse(&sei(32 << 10)), Err(Error::Budget));
+		match parser.parse(&slice(&small, &pps)) {
+			Ok(Unit::Slice { sps, .. }) => {
+				assert_eq!(*sps, small);
+				assert_eq!(sps.check_decoder_scope(), Ok(()));
+			}
+			other => panic!("the slice parses: {other:?}"),
+		}
+	}
+
+	/// A PPS the replacing SPS can't read is kept for the sequence it was sent for: its slices
+	/// fail until that sequence returns, without the PPS sent again.
+	#[test]
+	fn a_pps_waits_for_an_sps_that_reads_it() {
+		let (mut parser, sps, mut pps) = active();
+		// Two 8x8 lists in 4:2:0, which 4:4:4 reads as six.
+		pps.scaling = Some(crate::syntax::Matrix {
+			lists_4x4: vec![16; 96],
+			lists_8x8: vec![16; 128],
+		});
+		assert_eq!(stored(parser.parse(&nal(|out| pps.write(3, out).unwrap()))), Some(0));
+
+		let mut full = SpsBuilder::new(Profile::High444P, Level::L3)
+			.resolution(64, 64)
+			.build()
+			.unwrap();
+		full.chroma_format_idc = 3;
+		assert_eq!(stored(parser.parse(&nal(|out| full.write(3, out).unwrap()))), Some(0));
+		assert!(parser.pps(0).is_none());
+		assert_eq!(parser.parse(&slice(&sps, &pps)), Err(Error::Missing));
+
+		assert_eq!(stored(parser.parse(&nal(|out| sps.write(3, out).unwrap()))), Some(0));
+		assert_eq!(parser.pps(0).map(|p| &**p), Some(&pps));
+		assert!(matches!(parser.parse(&slice(&sps, &pps)), Ok(Unit::Slice { .. })));
 	}
 
 	/// A unit of another type is refused before it can replace a parameter set of its id.
@@ -414,8 +553,8 @@ mod tests {
 		for type_ in [NaluType::SliceDpa, NaluType::SliceExt, NaluType::Sei] {
 			written[0] = 0x60 | type_.value();
 			let _ = parser.parse(&written);
-			assert_eq!(parser.sps(0), Some(&sps));
-			assert_eq!(parser.pps(0), Some(&pps));
+			assert_eq!(parser.sps(0).map(|s| &**s), Some(&sps));
+			assert_eq!(parser.pps(0).map(|p| &**p), Some(&pps));
 		}
 	}
 }

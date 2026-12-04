@@ -15,8 +15,8 @@ fn transport_padding() {
 			let plain = Sps::parse(&padded, stream.len()).unwrap();
 			padded.extend_from_slice(&[0; 8]);
 			assert_eq!(Sps::parse(&padded, stream.len()), Ok(plain.clone()));
-			assert_eq!(parser.parse(&padded), Ok(Unit::Sps(plain.id)));
-			assert_eq!(parser.sps(plain.id), Some(&plain));
+			assert_eq!(parser.parse(&padded), Ok(Unit::Sps(plain.clone().into())));
+			assert_eq!(parser.sps(plain.id).map(|s| &**s), Some(&plain));
 			assert_eq!(parser.parse(&[0; 8]), Err(Error::Range));
 			return;
 		}
@@ -60,7 +60,12 @@ fn catalog_and_decoder_admission() {
 			fixed_frame_rate: true
 		})
 	);
-	assert_eq!(parser.parse(&field), Err(Error::Unsupported));
+	// The parser takes the field-coded SPS, which the decoder's scope leaves out.
+	let Ok(kodecs_h264::Unit::Sps(sps)) = parser.parse(&field) else {
+		panic!("the field-coded SPS parses");
+	};
+	assert_eq!(sps.id, meta.id);
+	assert_eq!(sps.check_decoder_scope(), Err(Error::Unsupported));
 	let meta = SpsMetadata::parse(&short, short.len()).unwrap();
 	assert_eq!(
 		(meta.profile, meta.constraint_flags, meta.level),
@@ -135,7 +140,7 @@ fn sps_sets_the_budget_for_both_transports() {
 		0x00, 0xca, 0x3c, 0x48, 0x96, 0x58,
 	];
 	let mut parser = Parser::new(100_000);
-	assert_eq!(parser.parse(&sps), Ok(Unit::Sps(0)));
+	assert!(matches!(parser.parse(&sps), Ok(Unit::Sps(set)) if set.id == 0));
 	assert_eq!(parser.max_nal_bytes(), 32_812);
 	let mut nal = vec![6];
 	nal.resize(parser.max_nal_bytes(), 0);
@@ -146,7 +151,7 @@ fn sps_sets_the_budget_for_both_transports() {
 	stream.extend_from_slice(&nal);
 	assert_eq!(parser.next(&mut stream.as_slice()), Err(Error::Budget));
 	let mut small = Parser::new(sps.len());
-	assert_eq!(small.parse(&sps), Ok(Unit::Sps(0)));
+	assert!(matches!(small.parse(&sps), Ok(Unit::Sps(set)) if set.id == 0));
 	assert_eq!(small.max_nal_bytes(), sps.len());
 }
 
@@ -157,10 +162,10 @@ fn referenced_sps_selects_the_nal_limit() {
 	// Two one-macroblock Baseline sequences, with matching SPS and PPS ids.
 	let high = [0x67, 66, 0, 40, 0xda, 0x79];
 	let low = [0x67, 66, 0, 10, 0x56, 0x9e, 0x40];
-	assert_eq!(parser.parse(&high), Ok(Unit::Sps(0)));
-	assert_eq!(parser.parse(&low), Ok(Unit::Sps(1)));
-	assert_eq!(parser.parse(&[0x68, 0xce, 0x38, 0x80]), Ok(Unit::Pps(0)));
-	assert_eq!(parser.parse(&[0x68, 0x48, 0xe3, 0x88]), Ok(Unit::Pps(1)));
+	assert!(matches!(parser.parse(&high), Ok(Unit::Sps(set)) if set.id == 0));
+	assert!(matches!(parser.parse(&low), Ok(Unit::Sps(set)) if set.id == 1));
+	assert!(matches!(parser.parse(&[0x68, 0xce, 0x38, 0x80]), Ok(Unit::Pps(set)) if set.id == 0));
+	assert!(matches!(parser.parse(&[0x68, 0x48, 0xe3, 0x88]), Ok(Unit::Pps(set)) if set.id == 1));
 	for (id, header) in [(0, &[0x65, 0xb8, 0x4e][..]), (1, &[0x65, 0xb4, 0x13, 0x80][..])] {
 		let mut nal = header.to_vec();
 		nal.resize(100_000, 0);
@@ -171,7 +176,7 @@ fn referenced_sps_selects_the_nal_limit() {
 			parser.next(&mut framed.as_slice()).map(Option::unwrap),
 		] {
 			if id == 0 {
-				assert!(matches!(unit, Ok(Unit::Slice(s)) if s.pps_id == id));
+				assert!(matches!(unit, Ok(Unit::Slice { header, .. }) if header.pps_id == id));
 			} else {
 				assert_eq!(unit, Err(Error::Budget));
 			}
@@ -179,7 +184,7 @@ fn referenced_sps_selects_the_nal_limit() {
 	}
 	let mut replaced = high;
 	replaced[3] = 10;
-	assert_eq!(parser.parse(&replaced), Ok(Unit::Sps(0)));
+	assert!(matches!(parser.parse(&replaced), Ok(Unit::Sps(set)) if set.id == 0));
 	assert_eq!(parser.max_nal_bytes(), 26_250);
 }
 
@@ -303,15 +308,15 @@ fn annex_b_reports_a_corrupt_replacement_sps() {
 
 	let mut remaining = stream.as_slice();
 	let mut parser = Parser::new(200_000);
-	assert_eq!(parser.next(&mut remaining), Ok(Some(Unit::Sps(0))));
-	assert_eq!(parser.next(&mut remaining), Ok(Some(Unit::Pps(0))));
+	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Sps(set))) if set.id == 0));
+	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Pps(set))) if set.id == 0));
 	for _ in 0..2 {
-		assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Slice(s))) if s.pps_id == 0));
+		assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Slice { header, .. })) if header.pps_id == 0));
 		assert_eq!(parser.next(&mut remaining), Err(Error::Range));
 		// The damaged header names no trustworthy set, so the cached SPS stays.
 		assert!(parser.sps(0).is_some());
 	}
-	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Slice(_)))));
+	assert!(matches!(parser.next(&mut remaining), Ok(Some(Unit::Slice { .. }))));
 	assert_eq!(parser.next(&mut remaining), Ok(None));
 
 	let mut remaining = stream.as_slice();

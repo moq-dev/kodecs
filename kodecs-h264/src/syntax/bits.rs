@@ -30,7 +30,8 @@ pub enum Error {
 	/// The stream needs more than its level allows (Table A-1).
 	#[cfg_attr(not(verus_keep_ghost), error("the stream exceeds its level's limits"))]
 	Level,
-	/// The stream uses a feature outside the decoder's scope.
+	/// The stream uses a feature the parser leaves out (slice groups, data partitions B and C, or
+	/// the SVC and MVC extensions), or that `Sps::check_decoder_scope` finds outside the decoder's.
 	#[cfg_attr(not(verus_keep_ghost), error("unsupported H.264 feature"))]
 	Unsupported,
 	/// A parameter set refers to one the parser has not seen.

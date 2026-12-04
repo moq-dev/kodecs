@@ -1,6 +1,6 @@
 //! The fuzz target's body, which the tests also run over the fixtures.
 
-use crate::{Nalu, NaluHeader, NaluType, Parser, Sps, SpsMetadata, Unit, escape, unescape};
+use crate::{Nalu, NaluHeader, NaluType, Parser, Pps, SliceHeader, Sps, SpsMetadata, Unit, escape, unescape};
 
 /// The raw NAL budget: larger than any level's, so the levels bound what parses.
 const MAX_BYTES: usize = 1 << 24;
@@ -21,9 +21,12 @@ pub fn stream(data: &[u8]) {
 			let _ = SpsMetadata::parse(&raw, MAX_BYTES);
 		}
 		match parser.parse(&raw) {
-			Ok(Unit::Sps(id)) => sps(parser.sps(id).expect("stored")),
-			Ok(Unit::Pps(id)) => {
-				let pps = parser.pps(id).expect("stored");
+			Ok(Unit::Sps(sps)) => {
+				assert_eq!(parser.sps(sps.id), Some(&sps), "the SPS is stored");
+				self::sps(&sps)
+			}
+			Ok(Unit::Pps(pps)) => {
+				assert_eq!(parser.pps(pps.id), Some(&pps), "the PPS is stored");
 				let sps = parser.sps(pps.sps_id).expect("the PPS's SPS");
 				let mut check = Parser::new(MAX_BYTES);
 				let mut out = Vec::new();
@@ -31,10 +34,21 @@ pub fn stream(data: &[u8]) {
 				pps.write(nal.header.ref_idc, &mut out).expect("a parsed PPS writes");
 				let mut written = &out[..];
 				check.next(&mut written).expect("the SPS reads back");
-				assert_eq!(check.next(&mut written), Ok(Some(Unit::Pps(id))), "the PPS reads back");
-				assert_eq!(check.pps(id), Some(pps), "the PPS round trips");
+				assert_eq!(
+					check.next(&mut written),
+					Ok(Some(Unit::Pps(pps))),
+					"the PPS round trips"
+				);
 			}
-			Ok(Unit::Slice(header)) => slice(&parser, nal.header, header),
+			Ok(Unit::Slice {
+				nal: parsed,
+				header,
+				sps,
+				pps,
+			}) => {
+				assert_eq!(parsed, nal.header, "the slice keeps its NAL header");
+				slice(nal.header, header, &sps, &pps)
+			}
 			Ok(Unit::Other(_)) | Err(_) => {}
 		}
 	}
@@ -50,9 +64,7 @@ fn sps(sps: &Sps) {
 	);
 }
 
-fn slice(parser: &Parser, nal: NaluHeader, header: crate::SliceHeader) {
-	let pps = parser.pps(header.pps_id).expect("the slice's PPS");
-	let sps = parser.sps(pps.sps_id).expect("the PPS's SPS");
+fn slice(nal: NaluHeader, header: SliceHeader, sps: &Sps, pps: &Pps) {
 	let mut out = Vec::new();
 	let padding = header
 		.write(nal, sps, pps, &mut out)
@@ -80,10 +92,10 @@ fn slice(parser: &Parser, nal: NaluHeader, header: crate::SliceHeader) {
 	check.next(&mut sets).expect("the SPS reads back");
 	check.next(&mut sets).expect("the PPS reads back");
 	match check.parse(&written) {
-		Ok(Unit::Slice(reparsed)) => {
+		Ok(Unit::Slice { header: reparsed, .. }) => {
 			assert_eq!(reparsed.header_bit_size, bits, "the header ends where the writer says");
 			// An unneeded override or weight flag in the input changes the size, not the values.
-			let without_size = |mut h: crate::SliceHeader| {
+			let without_size = |mut h: SliceHeader| {
 				h.header_bit_size = 0;
 				h
 			};
