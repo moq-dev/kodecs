@@ -3,7 +3,7 @@
 Checks Opus implementations against C libopus, bit for bit. This harness is unpublished.
 
 Every implementation sits behind one `Decode` and `Encode` trait pair: kodecs-opus and C
-libopus 1.6.1. [CANDIDATES.md](CANDIDATES.md) records the comparison that led to
+libopus 1.6.1, and for the benchmarks, C libopus 1.6.1 with SIMD. [CANDIDATES.md](CANDIDATES.md) records the comparison that led to
 the safe Rust port.
 
 ## What it checks
@@ -23,6 +23,8 @@ the safe Rust port.
 - `tests/random.rs`: random packets and losses decode alike in both, at every output rate and
   with mono or stereo output.
 - `fuzz::tests`: the committed fuzz regressions and seeds decode alike in both.
+- `tests/simd.rs`: the SIMD build of C libopus decodes every stream within rounding of the
+  scalar one, so the benchmarks never time a miscompiled library.
 
 The streams are generated speech and music (`src/stream.rs`), encoded by C libopus 1.6.1, so
 the tests need no recorded audio.
@@ -36,14 +38,18 @@ just fuzz opus_decode                                        # kodecs-opus's dec
 ```
 
 The benchmarks are swole `#[bench]` targets, one case per implementation and stream, each a
-whole stream per call; `swole sim` counts their instructions.
+whole stream per call; `swole sim` counts their instructions. `libopus-1.6.1` is the scalar
+reference kodecs-opus matches; `libopus-1.6.1-simd` is the same release as it ships, the bar
+for kodecs-opus's speed.
 
 ## C libopus
 
 `build.rs` builds C libopus 1.6.1 and its `opus_compare` from the official tarball with the
 `cc` crate, the same way on every OS: without SIMD or runtime CPU detection, as kodecs-opus's
-scalar port runs, and without floating-point contraction, which Rust never does. The harness
-loads the shared library at runtime, so further releases could share one process.
+scalar port runs, and without floating-point contraction, which Rust never does. It builds
+1.6.1 a second time as plain `./configure` does, with SIMD intrinsics (x86-64's SSE4.1 and
+AVX2 chosen at runtime, AArch64's NEON) and the compiler's own contraction. The harness loads
+each shared library at runtime, so every build shares one process.
 
 The tarballs and RFC 8251's vectors are pinned by SHA-256 in [`/inputs.txt`](../inputs.txt).
 `just fetch`, which `just check`, `just test`, and `just fuzz` run first, unpacks them into
