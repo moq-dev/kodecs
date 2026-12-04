@@ -479,12 +479,9 @@ impl H264 {
 			let unit = self
 				.parser
 				.next(&mut sent)
-				.map_err(|e| match e {
-					kodecs_h264::Error::Unsupported => anyhow!("{:?} NAL unit: {e}: {SCOPE}", nal.type_),
-					e => anyhow!(e).context(format!("parse a {:?} NAL unit", nal.type_)),
-				})?
+				.map_err(|e| anyhow!(e).context(format!("parse a {:?} NAL unit", nal.type_)))?
 				.expect("the unit framed above");
-			let Unit::Slice { header, sps, pps } = unit else {
+			let Unit::Slice { header, sps, pps, .. } = unit else {
 				continue;
 			};
 			// Slices of a sequence outside the scope are refused until the stream sends one

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use vstd::prelude::*;
 
 use super::bits::{BitReader, Error, unescape, unescape_prefix};
-use super::nal::{Nalu, NaluType, split_annex_b};
+use super::nal::{Nalu, NaluHeader, NaluType, split_annex_b};
 use super::pps::Pps;
 use super::slice::SliceHeader;
 use super::sps::Sps;
@@ -27,6 +27,8 @@ pub enum Unit {
 	Pps(Arc<Pps>),
 	/// A slice, with the parameter sets its header parsed against.
 	Slice {
+		/// The NAL unit's header, whose type tells data partition A from a whole slice.
+		nal: NaluHeader,
 		/// The slice header.
 		header: SliceHeader,
 		/// The SPS the slice's PPS names.
@@ -190,6 +192,7 @@ impl Parser {
 				match &self.sps[pps.sps_id as usize] {
 					Some(sps) if raw_bytes > sps.limits.max_nal_bytes => Err(Error::Budget),
 					Some(sps) => Ok(Unit::Slice {
+						nal: nal.header,
 						header: SliceHeader::parse(rbsp.as_slice(), nal.header, sps, pps)?,
 						sps: Arc::clone(sps),
 						pps: Arc::clone(pps),

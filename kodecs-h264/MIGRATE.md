@@ -19,8 +19,9 @@ slices if the decoder lacks them.
 
 - `Unit::Sps` and `Unit::Pps` carry the `Arc<Sps>` and `Arc<Pps>` the parser stored, not
   their ids. Read the id from the set (`sps.id`, `pps.id`).
-- `Unit::Slice` is a struct variant, `Unit::Slice { header, sps, pps }`, carrying the
-  `Arc<Sps>` and `Arc<Pps>` its header parsed against. Use those instead of looking the sets
+- `Unit::Slice` is a struct variant, `Unit::Slice { nal, header, sps, pps }`, carrying the
+  NAL header, whose type tells data partition A from a whole slice, and the `Arc<Sps>` and
+  `Arc<Pps>` its header parsed against. Use those instead of looking the sets
   up with `Parser::pps(header.pps_id)` and `Parser::sps(pps.sps_id)`, which a later unit may
   have replaced; holding the `Arc`s also saves deep clones of the sets.
 - `Parser::sps(id)` and `Parser::pps(id)` return `Option<&Arc<Sps>>` and

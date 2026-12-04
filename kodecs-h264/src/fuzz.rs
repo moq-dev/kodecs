@@ -40,7 +40,15 @@ pub fn stream(data: &[u8]) {
 					"the PPS round trips"
 				);
 			}
-			Ok(Unit::Slice { header, sps, pps }) => slice(nal.header, header, &sps, &pps),
+			Ok(Unit::Slice {
+				nal: parsed,
+				header,
+				sps,
+				pps,
+			}) => {
+				assert_eq!(parsed, nal.header, "the slice keeps its NAL header");
+				slice(nal.header, header, &sps, &pps)
+			}
 			Ok(Unit::Other(_)) | Err(_) => {}
 		}
 	}

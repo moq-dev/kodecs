@@ -9,12 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The parsers take what 0.1's did again: field pictures and MBAFF, 4:0:0 to 4:4:4, bit depths up
+- **Breaking:** the parsers take what 0.1's did again: field pictures and MBAFF, 4:0:0 to 4:4:4, bit depths up
   to 14, transform bypass, SP and SI slices, data partition A, levels Table A-1 lacks, and
   streams over their level's DPB and side limits. `Sps` and `SliceHeader` carry the new fields,
   and `SliceType` adds `Sp` and `Si`. See [MIGRATE.md](MIGRATE.md).
 - **Breaking:** `Unit::Sps` and `Unit::Pps` carry the stored `Arc<Sps>` and `Arc<Pps>`, and
-  `Unit::Slice { header, sps, pps }` the ones its header parsed against. `Parser::sps` and
+  `Unit::Slice { nal, header, sps, pps }` its NAL header and the sets its header parsed against. `Parser::sps` and
   `Parser::pps` return `&Arc`s.
 - An SPS that can't read a stored PPS naming its id keeps the PPS for the next SPS that can,
   rather than dropping it.

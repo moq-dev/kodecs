@@ -14,7 +14,7 @@ fn slices(name: &str) -> Vec<(SliceHeader, Sps, i32)> {
 	let mut stream = &data[..];
 	let mut out = Vec::new();
 	while let Some(unit) = parser.next(&mut stream).unwrap_or_else(|err| panic!("{name}: {err}")) {
-		if let Unit::Slice { header, sps, pps } = unit {
+		if let Unit::Slice { header, sps, pps, .. } = unit {
 			out.push((header, Sps::clone(&sps), pps.pic_init_qp));
 		}
 	}
