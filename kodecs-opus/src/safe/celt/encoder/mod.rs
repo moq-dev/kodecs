@@ -224,8 +224,15 @@ impl Encoder {
 		self.stream_channels = channels;
 	}
 
+	/// Target `bitrate`, above 500 b/s and capped at 750 kb/s per channel.
 	pub(crate) fn set_bitrate(&mut self, bitrate: Bitrate) {
-		self.bitrate = bitrate;
+		self.bitrate = match bitrate {
+			Bitrate::Max => Bitrate::Max,
+			Bitrate::Bits(bits) => {
+				assert!(bits > 500, "bitrate {bits} out of range");
+				Bitrate::Bits(bits.min(750_000 * self.channels as i32))
+			}
+		};
 	}
 
 	pub(crate) fn set_vbr(&mut self, vbr: bool) {
