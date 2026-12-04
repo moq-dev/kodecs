@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.2...kodecs-opus-v0.1.3) - 2026-12-04
+
+### Other
+
+- Switch kodecs-opus encoding to the safe libopus 1.6.1 port and delete c2rust ([#126](https://github.com/moq-dev/kodecs/pull/126))
+- Port the libopus 1.6.1 CELT encoder to safe Rust ([#123](https://github.com/moq-dev/kodecs/pull/123))
+- Port the libopus 1.6.1 SILK encoder to safe Rust ([#124](https://github.com/moq-dev/kodecs/pull/124))
+- Switch kodecs-opus decoding to the safe libopus 1.6.1 port ([#116](https://github.com/moq-dev/kodecs/pull/116))
+
 ## [0.1.2](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.1...kodecs-opus-v0.1.2) - 2026-12-03
 
 ### Added
