@@ -27,10 +27,11 @@
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
     };
-    # Pin the CLI to the 0.1.0 release commit. Update it with the harness in Cargo.lock
-    # so they speak the same protocol. Swole keeps its own nixpkgs for Valgrind.
+    # Pin the CLI to the 0.1.1 release commit. Update it with the bench crates' exact swole
+    # requirement, so they speak the same protocol; the exact requirement keeps release-plz's
+    # lockfile update from moving the harness alone. Swole keeps its own nixpkgs for Valgrind.
     swole = {
-      url = "github:kixel-ai/swole/325c12c84fdf0bfb67b505184e5d72a53a89dabd";
+      url = "github:kixel-ai/swole/395f9b60f2632077ea81ea01de64bce939d93953";
       inputs.flake-utils.follows = "flake-utils";
     };
   };
