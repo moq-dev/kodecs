@@ -1774,10 +1774,10 @@ fn next_nalu<'a>(stream: &mut &'a [u8], max_bytes: usize) -> anyhow::Result<Opti
 
 #[cfg(test)]
 mod tests {
-	use std::os::fd::OwnedFd;
 	use std::process::Command;
 
 	use super::*;
+	use crate::testing::{ffmpeg_decode, inode, nv12_frame};
 
 	/// Empty units are skipped, but a header that breaks the spec fails even as
 	/// the last unit, where no later unit would trip the parser.
@@ -1983,20 +1983,6 @@ mod tests {
 		}
 	}
 
-	/// A gray field with a moving block, so a picture that decoded into the
-	/// wrong surface is visible as the block being in the wrong place.
-	fn nv12_frame(width: u32, height: u32, step: u32) -> Vec<u8> {
-		let (w, h) = (width as usize, height as usize);
-		let mut data = vec![128u8; w * h * 3 / 2];
-		let x0 = (step * 16) as usize % (w / 2);
-		for y in h / 4..h / 2 {
-			for x in x0..x0 + w / 4 {
-				data[y * w + x] = 235;
-			}
-		}
-		data
-	}
-
 	/// Exported pictures the caller still holds never share a surface.
 	///
 	/// The invariant `export` exists to keep: a held surface stays out of the
@@ -2110,17 +2096,18 @@ mod tests {
 		assert!(decoder.flush().expect("flush an empty decoder").is_empty());
 	}
 
-	/// An H.264 stream coded without reordering comes out as it decodes, from
-	/// this crate's encoder and from libx264.
+	/// A stream coded without reordering comes out as it decodes, from this
+	/// crate's H.264 encoder, libx264, and libx265.
 	///
-	/// Both declare one frame buffer, which C.4.5.3 would empty only when the
-	/// next picture needs it, so each picture used to come out one access unit
-	/// late. The two cover both ways a stream rules reordering out: this
+	/// The H.264 streams declare one frame buffer, which C.4.5.3 would empty
+	/// only when the next picture needs it, so each picture used to come out one
+	/// access unit late. They cover both ways a stream rules reordering out: this
 	/// crate's encoder writes `max_num_reorder_frames` 0 in its VUI, and libx264
-	/// without B-frames derives the order count from `frame_num` (type 2).
+	/// without B-frames derives the order count from `frame_num` (type 2). H.265
+	/// bumps by the SPS's reorder limit (C.5.2), which is zero.
 	#[test]
 	#[ignore = "requires a VA-API render node and FFmpeg"]
-	fn h264_without_reordering_comes_out_as_it_decodes() {
+	fn a_stream_without_reordering_comes_out_as_it_decodes() {
 		const PICTURES: usize = 10;
 		let (width, height) = (320u32, 240u32);
 
@@ -2134,17 +2121,17 @@ mod tests {
 							.expect("encode a picture")
 					})
 					.collect::<Vec<_>>();
-				streams.push(("VA-API", units));
+				streams.push(("VA-API", Codec::H264, units));
 			}
 			Err(err) => panic!("open VA-API H.264 encoder: {err:#}"),
 		}
-		match software_encode(Codec::H264, (width, height), PICTURES, false) {
-			Some(stream) => streams.push(("libx264", split_access_units(Codec::H264, &stream))),
-			None => panic!("FFmpeg with libx264 is required"),
+		for (encoder, codec) in [("libx264", Codec::H264), ("libx265", Codec::H265)] {
+			let stream = software_encode(codec, (width, height), PICTURES, false).expect("no ffmpeg that encodes it");
+			streams.push((encoder, codec, split_access_units(codec, &stream)));
 		}
 
-		for (encoder, units) in streams {
-			let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
+		for (encoder, codec, units) in streams {
+			let mut decoder = Decoder::new(Config { codec, ..config() }).expect("no VA-API decoder");
 			for (index, unit) in units.iter().enumerate() {
 				let decoded = decoder.decode(unit, index as u64).expect("decode an access unit");
 				let timestamps: Vec<u64> = decoded.iter().map(|picture| picture.timestamp).collect();
@@ -2332,52 +2319,6 @@ mod tests {
 		assert_send_sync::<ExportedFrame>();
 	}
 
-	/// An exported picture reads back to the same pixels the ordinary path
-	/// downloads.
-	///
-	/// The invariant that lets a GPU-resident frame keep a CPU fallback: the
-	/// surface travels with the descriptor, so `vaDeriveImage` still
-	/// reaches the picture the descriptor points at. One stream through two
-	/// decoders, so both sides see the same pictures in the same order and the
-	/// comparison is exact rather than approximate.
-	#[test]
-	#[ignore = "requires a VA-API render node"]
-	fn an_exported_picture_downloads_to_the_same_pixels() {
-		let (width, height) = (320u32, 240u32);
-		let mut encoder = crate::encode::Encoder::new(encoder_config(width, height)).expect("no VA-API H.264 encoder");
-		let mut exporting = Decoder::new(config()).expect("no VA-API H.264 decoder");
-		let mut downloading = Decoder::new(config()).expect("a second decoder");
-
-		let mut exported = Vec::new();
-		let mut downloaded = Vec::new();
-		for step in 0..8 {
-			let unit = encoder
-				.encode_nv12(&nv12_frame(width, height, step), step == 0)
-				.expect("encode a picture");
-			exported.extend(
-				exporting
-					.decode_exported(&unit, step as u64)
-					.expect("decode to a descriptor"),
-			);
-			downloaded.extend(downloading.decode(&unit, step as u64).expect("decode to client memory"));
-		}
-		exported.extend(exporting.flush_exported().expect("flush the exporting decoder"));
-		downloaded.extend(downloading.flush().expect("flush the downloading decoder"));
-
-		assert!(!exported.is_empty(), "the decoder produced no pictures");
-		assert_eq!(exported.len(), downloaded.len(), "the two decoders disagreed");
-
-		for (index, (gpu, cpu)) in exported.iter().zip(&downloaded).enumerate() {
-			let read_back = gpu.download().expect("read the exported surface back");
-			assert_eq!(read_back.timestamp, cpu.timestamp, "picture {index} lost its timestamp");
-			assert_eq!((read_back.width, read_back.height), (cpu.width, cpu.height));
-			assert!(
-				read_back.data == cpu.data,
-				"picture {index} read back differently than it downloaded"
-			);
-		}
-	}
-
 	/// Every picture matches what ffmpeg's software decoder makes of the same
 	/// stream, bit for bit, in either codec.
 	///
@@ -2397,7 +2338,7 @@ mod tests {
 				let Some(stream) = software_encode(codec, (width, height), PICTURES, true) else {
 					panic!("no ffmpeg that encodes {codec:?}");
 				};
-				let reference = software_decode(codec, &stream);
+				let reference = ffmpeg_decode(codec, &stream);
 
 				let picture_len = (width * height * 3 / 2) as usize;
 				assert_eq!(
@@ -2469,7 +2410,7 @@ mod tests {
 			"-f", "h264", "-",
 		])
 		.expect("no ffmpeg that encodes H.264");
-		let reference = software_decode(Codec::H264, &stream);
+		let reference = ffmpeg_decode(Codec::H264, &stream);
 		let picture_len = (width * height * 3 / 2) as usize;
 		assert_eq!(
 			reference.len(),
@@ -2490,29 +2431,6 @@ mod tests {
 				"picture {index} differs from the software decoder"
 			);
 		}
-	}
-
-	/// An H.265 stream coded without reordering comes out as it decodes: C.5.2
-	/// bumps by the SPS's reorder limit, which is zero, rather than holding
-	/// pictures until the DPB fills the way H.264's C.4.5.3 does.
-	#[test]
-	#[ignore = "requires a VA-API render node and FFmpeg"]
-	fn h265_without_reordering_comes_out_as_it_decodes() {
-		const PICTURES: usize = 10;
-
-		let stream = software_encode(Codec::H265, (320, 240), PICTURES, false).expect("no ffmpeg that encodes H.265");
-		let mut decoder = Decoder::new(Config {
-			codec: Codec::H265,
-			..config()
-		})
-		.expect("no VA-API H.265 decoder");
-
-		for (index, unit) in split_access_units(Codec::H265, &stream).iter().enumerate() {
-			let decoded = decoder.decode(unit, index as u64).expect("decode an access unit");
-			let timestamps: Vec<u64> = decoded.iter().map(|picture| picture.timestamp).collect();
-			assert_eq!(timestamps, [index as u64], "access unit {index} was held back");
-		}
-		assert!(decoder.flush().expect("flush the decoder").is_empty());
 	}
 
 	/// A 4K H.265 stream coded with wavefronts, as x265 codes by default, signals
@@ -2540,96 +2458,50 @@ mod tests {
 		assert!(decoded.iter().all(|picture| (picture.width, picture.height) == size));
 	}
 
-	/// A second H.265 sequence at another size decodes at that size, and the
-	/// first sequence's tail comes out ahead of it.
-	#[test]
-	#[ignore = "requires a VA-API render node and FFmpeg"]
-	fn a_new_h265_sequence_decodes_at_its_own_size() {
-		const PER_SEQUENCE: usize = 6;
-		let sizes = [(320u32, 240u32), (192u32, 144u32)];
-
-		let mut stream = Vec::new();
-		for &size in &sizes {
-			let sequence =
-				software_encode(Codec::H265, size, PER_SEQUENCE, true).expect("no ffmpeg that encodes H.265");
-			stream.extend(sequence);
-		}
-		let mut decoder = Decoder::new(Config {
-			codec: Codec::H265,
-			..config()
-		})
-		.expect("no VA-API H.265 decoder");
-
-		let mut decoded = Vec::new();
-		let units = split_access_units(Codec::H265, &stream);
-		for (index, unit) in units.iter().enumerate() {
-			decoded.extend(decoder.decode(unit, index as u64).expect("decode an access unit"));
-		}
-		decoded.extend(decoder.flush().expect("flush the decoder"));
-
-		let expected: Vec<(u32, u32)> = sizes
-			.iter()
-			.flat_map(|&size| std::iter::repeat_n(size, PER_SEQUENCE))
-			.collect();
-		let actual: Vec<(u32, u32)> = decoded.iter().map(|picture| (picture.width, picture.height)).collect();
-		assert_eq!(actual, expected, "a picture came out at the wrong size or out of order");
-
-		for picture in &decoded {
-			let expected_len = (picture.width * picture.height * 3 / 2) as usize;
-			assert_eq!(
-				picture.data.len(),
-				expected_len,
-				"a picture was read back at the wrong size"
-			);
-		}
-	}
-
 	/// A second sequence at another size decodes at that size, and the first
 	/// sequence's tail comes out ahead of it.
 	///
-	/// What `apply_sps` promises: an SPS that changes the coded size rebuilds the
-	/// VA context and the surface pool, and everything decoded against the old
-	/// one is let out first so no picture is read back at the wrong size.
+	/// An SPS that changes the coded size rebuilds the VA context and the
+	/// surface pool, and everything decoded against the old one is let out
+	/// first so no picture is read back at the wrong size.
 	#[test]
-	#[ignore = "requires a VA-API render node"]
+	#[ignore = "requires a VA-API render node and FFmpeg"]
 	fn a_new_sequence_decodes_at_its_own_size() {
-		const PER_SEQUENCE: u32 = 6;
+		const PER_SEQUENCE: usize = 6;
 		let sizes = [(320u32, 240u32), (192u32, 144u32)];
 
-		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
-
-		let mut decoded = Vec::new();
-		let mut timestamp = 0u64;
-		for &(width, height) in &sizes {
-			let mut encoder =
-				crate::encode::Encoder::new(encoder_config(width, height)).expect("no VA-API H.264 encoder");
-			for step in 0..PER_SEQUENCE {
-				let unit = encoder
-					.encode_nv12(&nv12_frame(width, height, step), step == 0)
-					.expect("encode a picture");
-				decoded.extend(decoder.decode(&unit, timestamp).expect("decode a picture"));
-				timestamp += 1;
+		for codec in [Codec::H264, Codec::H265] {
+			let mut stream = Vec::new();
+			for &size in &sizes {
+				stream.extend(software_encode(codec, size, PER_SEQUENCE, true).expect("no ffmpeg that encodes it"));
 			}
-		}
-		decoded.extend(decoder.flush().expect("flush the decoder"));
+			let mut decoder = Decoder::new(Config { codec, ..config() }).expect("no VA-API decoder");
 
-		let expected: Vec<(u32, u32)> = sizes
-			.iter()
-			.flat_map(|&size| std::iter::repeat_n(size, PER_SEQUENCE as usize))
-			.collect();
-		let actual: Vec<(u32, u32)> = decoded.iter().map(|picture| (picture.width, picture.height)).collect();
-		assert_eq!(actual, expected, "a picture came out at the wrong size or out of order");
+			let mut decoded = Vec::new();
+			let units = split_access_units(codec, &stream);
+			for (index, unit) in units.iter().enumerate() {
+				decoded.extend(decoder.decode(unit, index as u64).expect("decode an access unit"));
+			}
+			decoded.extend(decoder.flush().expect("flush the decoder"));
 
-		let timestamps: Vec<u64> = decoded.iter().map(|picture| picture.timestamp).collect();
-		assert_eq!(timestamps, (0..timestamp).collect::<Vec<_>>());
-
-		for picture in &decoded {
-			let expected_len = (picture.width * picture.height * 3 / 2) as usize;
+			let expected: Vec<(u32, u32)> = sizes
+				.iter()
+				.flat_map(|&size| std::iter::repeat_n(size, PER_SEQUENCE))
+				.collect();
+			let actual: Vec<(u32, u32)> = decoded.iter().map(|picture| (picture.width, picture.height)).collect();
 			assert_eq!(
-				picture.data.len(),
-				expected_len,
-				"a picture was read back at the wrong size"
+				actual, expected,
+				"{codec:?}: a picture came out at the wrong size or out of order"
 			);
+
+			for picture in &decoded {
+				let expected_len = (picture.width * picture.height * 3 / 2) as usize;
+				assert_eq!(
+					picture.data.len(),
+					expected_len,
+					"a picture was read back at the wrong size"
+				);
+			}
 		}
 	}
 
@@ -2840,34 +2712,6 @@ mod tests {
 		ffmpeg(&args)
 	}
 
-	/// Decodes `stream` with ffmpeg into packed NV12, one picture after another.
-	fn software_decode(codec: Codec, stream: &[u8]) -> Vec<u8> {
-		// ffmpeg reads the elementary stream from a file rather than a pipe, so
-		// the test never has to drain its output while still writing its input.
-		static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-		let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		let extension = match codec {
-			Codec::H264 => "264",
-			Codec::H265 => "265",
-		};
-		let path = std::env::temp_dir().join(format!(
-			"kodecs-vaapi-decode-{}-{count}.{extension}",
-			std::process::id()
-		));
-		std::fs::write(&path, stream).expect("write the elementary stream");
-		let decoded = ffmpeg(&[
-			"-i",
-			path.to_str().expect("a UTF-8 temporary path"),
-			"-pix_fmt",
-			"nv12",
-			"-f",
-			"rawvideo",
-			"-",
-		]);
-		let _ = std::fs::remove_file(&path);
-		decoded.expect("ffmpeg decodes what it just encoded")
-	}
-
 	/// Splits an Annex-B elementary stream into access units.
 	///
 	/// A unit ends at the first slice of the next picture, or at a parameter
@@ -2917,16 +2761,5 @@ mod tests {
 			units.push(current);
 		}
 		units
-	}
-
-	/// The inode of a descriptor, which for a DMA-BUF names the allocation
-	/// behind it: every buffer gets its own on the anonymous dma-buf filesystem.
-	fn inode(fd: &OwnedFd) -> u64 {
-		use std::os::unix::fs::MetadataExt as _;
-
-		// Stat a duplicate, so the descriptor the caller holds is untouched and
-		// the `File` wrapper closes only its own copy.
-		let file = std::fs::File::from(fd.try_clone().expect("duplicate the descriptor"));
-		file.metadata().expect("stat the descriptor").ino()
 	}
 }

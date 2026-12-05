@@ -1285,10 +1285,10 @@ fn packed_header(kind: EncPackedHeaderType, data: &[u8], bits: usize) -> [Buffer
 mod tests {
 	use std::path::PathBuf;
 	use std::process::Command;
-	use std::sync::atomic::{AtomicU32, Ordering};
 
 	use super::*;
 	use crate::dmabuf::DmaBuf;
+	use crate::testing::{blank_surface, ffmpeg_decode, image_format, nv12_frame, surface_with, temp_path};
 	use crate::{VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420};
 
 	// A size every driver encodes: radeonsi's H.265 minimum on VCN 5 is 384 wide.
@@ -1320,69 +1320,9 @@ mod tests {
 		}
 	}
 
-	/// A diagonal gradient with a block moving across it, so a stale or
-	/// misplaced reference shows up as the block in the wrong place.
-	fn nv12_frame(width: u32, height: u32, step: u32) -> Vec<u8> {
-		let (w, h) = (width as usize, height as usize);
-		let mut data = vec![128u8; w * h + w * h.div_ceil(2)];
-		for y in 0..h {
-			for x in 0..w {
-				data[y * w + x] = (32 + (x + y) * 160 / (w + h)) as u8;
-			}
-		}
-		let x0 = (step as usize * 8) % (w / 2);
-		for y in h / 4..h / 2 {
-			for x in x0..x0 + w / 4 {
-				data[y * w + x] = 220;
-			}
-		}
-		data
-	}
-
-	/// Returns a temporary file path unique to this call.
-	///
-	/// The tests run as threads of one process, so the process id alone would
-	/// let two of them share a file.
-	///
-	/// Its extension names `codec`, for ffmpeg to pick the demuxer by.
-	fn temp_path(codec: Codec, label: &str) -> PathBuf {
-		static NEXT: AtomicU32 = AtomicU32::new(0);
-		let index = NEXT.fetch_add(1, Ordering::Relaxed);
-		let extension = match codec {
-			Codec::H264 => "264",
-			Codec::H265 => "265",
-		};
-		std::env::temp_dir().join(format!(
-			"kodecs-vaapi-{label}-{}-{index}.{extension}",
-			std::process::id()
-		))
-	}
-
-	/// Decodes an Annex-B stream with ffmpeg's software decoder into NV12
-	/// pictures.
-	fn ffmpeg_decode(codec: Codec, stream: &[u8], name: &str) -> Vec<u8> {
-		// ffmpeg reads the elementary stream from a file rather than a pipe, so
-		// the test never has to drain its output while still writing its input.
-		let path = temp_path(codec, name);
-		std::fs::write(&path, stream).expect("write the elementary stream");
-		let output = Command::new("ffmpeg")
-			.args(["-v", "error", "-i"])
-			.arg(&path)
-			.args(["-pix_fmt", "nv12", "-f", "rawvideo", "-"])
-			.output();
-		let _ = std::fs::remove_file(&path);
-		let output = output.expect("run ffmpeg");
-		assert!(
-			output.status.success(),
-			"ffmpeg refused the stream: {}",
-			String::from_utf8_lossy(&output.stderr)
-		);
-		output.stdout
-	}
-
 	/// Asks ffprobe for the stream's `color_range,color_space`.
 	fn ffprobe_color(codec: Codec, stream: &[u8]) -> Option<String> {
-		let path = temp_path(codec, "probe");
+		let path = temp_path(codec);
 		std::fs::write(&path, stream).expect("write the elementary stream");
 		let output = Command::new("ffprobe")
 			.args([
@@ -1448,50 +1388,6 @@ mod tests {
 		types
 	}
 
-	/// Returns a driver surface of `fourcc` on `display` whose pixels are unspecified.
-	fn blank_surface(display: &Arc<Display>, fourcc: u32, rt_format: u32, (width, height): (u32, u32)) -> Surface<()> {
-		display
-			.create_surfaces(
-				rt_format,
-				Some(fourcc),
-				width,
-				height,
-				Some(UsageHint::USAGE_HINT_EXPORT),
-				vec![()],
-			)
-			.expect("allocate a surface")
-			.pop()
-			.expect("one surface")
-	}
-
-	/// Returns the driver's image format for `fourcc`.
-	fn image_format(display: &Display, fourcc: u32) -> VAImageFormat {
-		display
-			.query_image_formats()
-			.expect("query image formats")
-			.into_iter()
-			.find(|f| f.fourcc == fourcc)
-			.expect("the driver has an image format for the surface format")
-	}
-
-	/// Returns a driver surface of `fourcc` on `display`, every pixel written by `fill` through an image.
-	fn surface_with(
-		display: &Arc<Display>,
-		fourcc: u32,
-		rt_format: u32,
-		size: (u32, u32),
-		fill: impl FnOnce(&mut [u8], &crate::bindings::VAImage),
-	) -> Surface<()> {
-		let mut surface = blank_surface(display, fourcc, rt_format, size);
-		let mut image =
-			ImageMut::create_uninitialized(&mut surface, image_format(display, fourcc)).expect("create an image");
-		let va_image = *image.image();
-		fill(image.as_mut(), &va_image);
-		image.put().expect("put the image");
-		surface.sync().expect("sync the filled surface");
-		surface
-	}
-
 	/// Returns an NV12 surface holding `nv12_frame`, exported as a DMA-BUF.
 	fn nv12_dmabuf(display: &Arc<Display>, (width, height): (u32, u32), step: u32) -> DmaBuf {
 		let mut surface = blank_surface(display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (width, height));
@@ -1541,7 +1437,7 @@ mod tests {
 					stream.extend(encoder.encode_nv12(&frame, false).expect("encode"));
 					frames.push(frame);
 				}
-				let decoded = ffmpeg_decode(codec, &stream, "nv12");
+				let decoded = ffmpeg_decode(codec, &stream);
 				let len = frames[0].len();
 				assert_eq!(
 					decoded.len(),
@@ -1597,7 +1493,7 @@ mod tests {
 			let unit = encoder.encode_nv12(&noise, true).expect("encode");
 			// Past the 1.5 MB the buffer used to be, so this checks the sizing.
 			assert!(unit.len() > 2_000_000, "{codec:?}: only {} bytes", unit.len());
-			let decoded = ffmpeg_decode(codec, &unit, "noise");
+			let decoded = ffmpeg_decode(codec, &unit);
 			assert_eq!(decoded.len(), noise.len(), "{codec:?}: ffmpeg decoded a different size");
 			let psnr = luma_psnr(&noise, &decoded, width, height);
 			assert!(psnr > 40.0, "{codec:?}: decoded at {psnr:.1} dB");
@@ -1913,7 +1809,7 @@ mod tests {
 		let unit = encoder
 			.encode_nv12(&nv12_frame(WIDTH, HEIGHT, 0), true)
 			.expect("the CPU path still encodes");
-		let decoded = ffmpeg_decode(Codec::H264, &unit, "refused");
+		let decoded = ffmpeg_decode(Codec::H264, &unit);
 		let psnr = luma_psnr(&nv12_frame(WIDTH, HEIGHT, 0), &decoded, WIDTH, HEIGHT);
 		assert!(psnr > 35.0, "decoded at {psnr:.1} dB");
 	}
@@ -1937,7 +1833,7 @@ mod tests {
 			let unit = encoder
 				.encode_dmabuf(nv12_dmabuf(&display, (width, height), 0), true)
 				.expect("encode the DMA-BUF");
-			let decoded = ffmpeg_decode(codec, &unit, "short");
+			let decoded = ffmpeg_decode(codec, &unit);
 			let frame = nv12_frame(width, height, 0);
 			assert_eq!(decoded.len(), frame.len(), "{codec:?} decoded at another size");
 			let psnr = luma_psnr(&frame, &decoded, width, height);
@@ -1951,56 +1847,52 @@ mod tests {
 	#[ignore = "requires a VA-API render node and FFmpeg"]
 	fn a_yuv_dmabuf_in_another_space_is_converted() {
 		for codec in CODECS {
-			yuv_dmabuf_in_another_space_is_converted(codec);
-		}
-	}
-
-	fn yuv_dmabuf_in_another_space_is_converted(codec: Codec) {
-		let mut encoder = encoder(Config {
-			color: Color::BT601,
-			..config(codec)
-		});
-		let display = crate::testing::display();
-		// Flat red, written in BT.709.
-		let [y, u, v] = limited([255, 0, 0], Color::BT709).map(|value| value.round() as u8);
-		let surface = surface_with(
-			&display,
-			VA_FOURCC_NV12,
-			VA_RT_FORMAT_YUV420,
-			(WIDTH, HEIGHT),
-			|data, image| {
-				for row in 0..HEIGHT as usize {
-					let at = image.offsets[0] as usize + row * image.pitches[0] as usize;
-					data[at..at + WIDTH as usize].fill(y);
-				}
-				for row in 0..HEIGHT as usize / 2 {
-					let at = image.offsets[1] as usize + row * image.pitches[1] as usize;
-					for pair in data[at..at + WIDTH as usize].chunks_exact_mut(2) {
-						pair.copy_from_slice(&[u, v]);
+			let mut encoder = encoder(Config {
+				color: Color::BT601,
+				..config(codec)
+			});
+			let display = crate::testing::display();
+			// Flat red, written in BT.709.
+			let [y, u, v] = limited([255, 0, 0], Color::BT709).map(|value| value.round() as u8);
+			let surface = surface_with(
+				&display,
+				VA_FOURCC_NV12,
+				VA_RT_FORMAT_YUV420,
+				(WIDTH, HEIGHT),
+				|data, image| {
+					for row in 0..HEIGHT as usize {
+						let at = image.offsets[0] as usize + row * image.pitches[0] as usize;
+						data[at..at + WIDTH as usize].fill(y);
 					}
-				}
-			},
-		);
-		let buffer = DmaBuf {
-			color: Some(Color::BT709),
-			..DmaBuf::from_prime(surface.export_prime().expect("export")).expect("one object")
-		};
-		let unit = encoder.encode_dmabuf(buffer, true).expect("encode");
-		let decoded = ffmpeg_decode(codec, &unit, "yuv-color");
-
-		let (w, h) = (WIDTH as usize, HEIGHT as usize);
-		let (luma, chroma) = decoded.split_at(w * h);
-		let actual = [
-			mean(luma, w, (w / 4, h / 4, w * 3 / 4, h * 3 / 4), 1, 0),
-			mean(chroma, w, (w / 8, h / 8, w * 3 / 8, h * 3 / 8), 2, 0),
-			mean(chroma, w, (w / 8, h / 8, w * 3 / 8, h * 3 / 8), 2, 1),
-		];
-		let expected = limited([255, 0, 0], Color::BT601);
-		for (channel, (a, e)) in actual.iter().zip(expected).enumerate() {
-			assert!(
-				(a - e).abs() < 6.0,
-				"{codec:?} channel {channel}: decoded {a:.1}, expected BT.601 {e:.1}"
+					for row in 0..HEIGHT as usize / 2 {
+						let at = image.offsets[1] as usize + row * image.pitches[1] as usize;
+						for pair in data[at..at + WIDTH as usize].chunks_exact_mut(2) {
+							pair.copy_from_slice(&[u, v]);
+						}
+					}
+				},
 			);
+			let buffer = DmaBuf {
+				color: Some(Color::BT709),
+				..DmaBuf::from_prime(surface.export_prime().expect("export")).expect("one object")
+			};
+			let unit = encoder.encode_dmabuf(buffer, true).expect("encode");
+			let decoded = ffmpeg_decode(codec, &unit);
+
+			let (w, h) = (WIDTH as usize, HEIGHT as usize);
+			let (luma, chroma) = decoded.split_at(w * h);
+			let actual = [
+				mean(luma, w, (w / 4, h / 4, w * 3 / 4, h * 3 / 4), 1, 0),
+				mean(chroma, w, (w / 8, h / 8, w * 3 / 8, h * 3 / 8), 2, 0),
+				mean(chroma, w, (w / 8, h / 8, w * 3 / 8, h * 3 / 8), 2, 1),
+			];
+			let expected = limited([255, 0, 0], Color::BT601);
+			for (channel, (a, e)) in actual.iter().zip(expected).enumerate() {
+				assert!(
+					(a - e).abs() < 6.0,
+					"{codec:?} channel {channel}: decoded {a:.1}, expected BT.601 {e:.1}"
+				);
+			}
 		}
 	}
 
@@ -2016,7 +1908,7 @@ mod tests {
 				let buffer = nv12_dmabuf(&display, (WIDTH, HEIGHT), step);
 				stream.extend(encoder.encode_dmabuf(buffer, false).expect("encode the DMA-BUF"));
 			}
-			let decoded = ffmpeg_decode(codec, &stream, "dmabuf");
+			let decoded = ffmpeg_decode(codec, &stream);
 			let len = nv12_frame(WIDTH, HEIGHT, 0).len();
 			assert_eq!(decoded.len(), 5 * len, "{codec:?}");
 			for step in 0..5 {
@@ -2036,34 +1928,30 @@ mod tests {
 	#[ignore = "requires a VA-API render node and FFmpeg"]
 	fn a_dmabuf_at_another_size_is_scaled() {
 		for codec in CODECS {
-			dmabuf_at_another_size_is_scaled(codec);
-		}
-	}
-
-	fn dmabuf_at_another_size_is_scaled(codec: Codec) {
-		let mut encoder = encoder(config(codec));
-		let display = crate::testing::display();
-		let mut stream = Vec::new();
-		for step in 0..3 {
-			let buffer = nv12_dmabuf(&display, (WIDTH * 2, HEIGHT * 2), step);
-			stream.extend(encoder.encode_dmabuf(buffer, false).expect("encode the DMA-BUF"));
-		}
-		let decoded = ffmpeg_decode(codec, &stream, "scaled");
-		let len = nv12_frame(WIDTH, HEIGHT, 0).len();
-		assert_eq!(decoded.len(), 3 * len, "{codec:?}: the output is at the encoder's size");
-		// Compare against the source scaled on the CPU by point sampling, which
-		// differs from the GPU filter only at edges. 25 dB separates a scale
-		// from a crop, which scores about 16 dB on this gradient.
-		for step in 0..3u32 {
-			let source = nv12_frame(WIDTH * 2, HEIGHT * 2, step);
-			let mut expected = vec![0u8; (WIDTH * HEIGHT) as usize];
-			for y in 0..HEIGHT as usize {
-				for x in 0..WIDTH as usize {
-					expected[y * WIDTH as usize + x] = source[(y * 2) * (WIDTH as usize * 2) + x * 2];
-				}
+			let mut encoder = encoder(config(codec));
+			let display = crate::testing::display();
+			let mut stream = Vec::new();
+			for step in 0..3 {
+				let buffer = nv12_dmabuf(&display, (WIDTH * 2, HEIGHT * 2), step);
+				stream.extend(encoder.encode_dmabuf(buffer, false).expect("encode the DMA-BUF"));
 			}
-			let psnr = luma_psnr(&expected, &decoded[step as usize * len..], WIDTH, HEIGHT);
-			assert!(psnr > 25.0, "{codec:?} picture {step} decoded at {psnr:.1} dB");
+			let decoded = ffmpeg_decode(codec, &stream);
+			let len = nv12_frame(WIDTH, HEIGHT, 0).len();
+			assert_eq!(decoded.len(), 3 * len, "{codec:?}: the output is at the encoder's size");
+			// Compare against the source scaled on the CPU by point sampling, which
+			// differs from the GPU filter only at edges. 25 dB separates a scale
+			// from a crop, which scores about 16 dB on this gradient.
+			for step in 0..3u32 {
+				let source = nv12_frame(WIDTH * 2, HEIGHT * 2, step);
+				let mut expected = vec![0u8; (WIDTH * HEIGHT) as usize];
+				for y in 0..HEIGHT as usize {
+					for x in 0..WIDTH as usize {
+						expected[y * WIDTH as usize + x] = source[(y * 2) * (WIDTH as usize * 2) + x * 2];
+					}
+				}
+				let psnr = luma_psnr(&expected, &decoded[step as usize * len..], WIDTH, HEIGHT);
+				assert!(psnr > 25.0, "{codec:?} picture {step} decoded at {psnr:.1} dB");
+			}
 		}
 	}
 
@@ -2101,7 +1989,7 @@ mod tests {
 			let buffer = DmaBuf::from_prime(exported).expect("one object");
 			assert_eq!(buffer.drm_format, crate::dmabuf::drm::XRGB8888);
 			let unit = encoder.encode_dmabuf(buffer, false).expect("encode the RGB DMA-BUF");
-			let decoded = ffmpeg_decode(codec, &unit, "rgb");
+			let decoded = ffmpeg_decode(codec, &unit);
 
 			let (w, h) = (WIDTH as usize, HEIGHT as usize);
 			let (luma, chroma) = decoded.split_at(w * h);
@@ -2175,71 +2063,67 @@ mod tests {
 	#[ignore = "requires a VA-API render node"]
 	fn a_bitrate_change_takes_effect_without_a_keyframe() {
 		for codec in CODECS {
-			bitrate_change_takes_effect_without_a_keyframe(codec);
-		}
-	}
-
-	fn bitrate_change_takes_effect_without_a_keyframe(codec: Codec) {
-		let mut encoder = encoder(Config {
-			gop: NonZeroU32::new(1_000).unwrap(),
-			..config(codec)
-		});
-		let (idr_type, _) = idr_types(codec);
-		// A zone plate whose phase moves every picture: detail motion
-		// compensation cannot predict, so 2 Mbps is spent, yet the drivers
-		// can code it at 250 kbps when the quantizer may go high enough.
-		let frame = |step: u32| {
-			let (w, h) = (WIDTH as usize, HEIGHT as usize);
-			let mut frame = vec![128u8; w * h + w * h.div_ceil(2)];
-			for y in 0..h {
-				for x in 0..w {
-					let (dx, dy) = (x as f64 - w as f64 / 2.0, y as f64 - h as f64 / 2.0);
-					let phase = (dx * dx + dy * dy) * 0.002 + f64::from(step) * 0.5;
-					frame[y * w + x] = (128.0 + 100.0 * phase.cos()) as u8;
-				}
-			}
-			frame
-		};
-		// The mean picture size over the second half of 60 frames, once the
-		// rate controller has settled.
-		// Also asserts that no picture after the first is an IDR.
-		let average = |encoder: &mut Encoder, from: u32| {
-			let sizes: Vec<usize> = (from..from + 60)
-				.map(|step| {
-					let unit = encoder.encode_nv12(&frame(step), false).expect("encode");
-					if step > 0 {
-						assert!(
-							!nal_types(codec, &unit).contains(&idr_type),
-							"{codec:?} picture {step} is an IDR"
-						);
+			let mut encoder = encoder(Config {
+				gop: NonZeroU32::new(1_000).unwrap(),
+				..config(codec)
+			});
+			let (idr_type, _) = idr_types(codec);
+			// A zone plate whose phase moves every picture: detail motion
+			// compensation cannot predict, so 2 Mbps is spent, yet the drivers
+			// can code it at 250 kbps when the quantizer may go high enough.
+			let frame = |step: u32| {
+				let (w, h) = (WIDTH as usize, HEIGHT as usize);
+				let mut frame = vec![128u8; w * h + w * h.div_ceil(2)];
+				for y in 0..h {
+					for x in 0..w {
+						let (dx, dy) = (x as f64 - w as f64 / 2.0, y as f64 - h as f64 / 2.0);
+						let phase = (dx * dx + dy * dy) * 0.002 + f64::from(step) * 0.5;
+						frame[y * w + x] = (128.0 + 100.0 * phase.cos()) as u8;
 					}
-					unit.len()
-				})
-				.collect();
-			sizes[30..].iter().sum::<usize>() / 30
-		};
+				}
+				frame
+			};
+			// The mean picture size over the second half of 60 frames, once the
+			// rate controller has settled.
+			// Also asserts that no picture after the first is an IDR.
+			let average = |encoder: &mut Encoder, from: u32| {
+				let sizes: Vec<usize> = (from..from + 60)
+					.map(|step| {
+						let unit = encoder.encode_nv12(&frame(step), false).expect("encode");
+						if step > 0 {
+							assert!(
+								!nal_types(codec, &unit).contains(&idr_type),
+								"{codec:?} picture {step} is an IDR"
+							);
+						}
+						unit.len()
+					})
+					.collect();
+				sizes[30..].iter().sum::<usize>() / 30
+			};
 
-		// A settled stream within a quarter above its target; a quantizer
-		// ceiling the rate controller cannot get past misses by double or more.
-		let within = |bytes: usize, bitrate: u32| {
-			let target = bitrate as usize / 8 / 30;
+			// A settled stream within a quarter above its target; a quantizer
+			// ceiling the rate controller cannot get past misses by double or more.
+			let within = |bytes: usize, bitrate: u32| {
+				let target = bitrate as usize / 8 / 30;
+				assert!(
+					bytes * 4 <= target * 5,
+					"{codec:?} at {bitrate} bps: {bytes} bytes per picture, the target is {target}"
+				);
+			};
+
+			let high = average(&mut encoder, 0);
+			within(high, 2_000_000);
+			encoder.set_bitrate(250_000).expect("set the bitrate");
+			assert_eq!(encoder.config().bitrate, 250_000);
+			assert!(encoder.set_bitrate(0).is_err(), "a zero bitrate is refused");
+			let low = average(&mut encoder, 60);
+			eprintln!("{codec:?} mean picture at 2 Mbps: {high} bytes, at 250 kbps: {low} bytes");
+			within(low, 250_000);
 			assert!(
-				bytes * 4 <= target * 5,
-				"{codec:?} at {bitrate} bps: {bytes} bytes per picture, the target is {target}"
+				low * 3 < high,
+				"{codec:?}: the rate did not drop: {high} -> {low} bytes per picture"
 			);
-		};
-
-		let high = average(&mut encoder, 0);
-		within(high, 2_000_000);
-		encoder.set_bitrate(250_000).expect("set the bitrate");
-		assert_eq!(encoder.config().bitrate, 250_000);
-		assert!(encoder.set_bitrate(0).is_err(), "a zero bitrate is refused");
-		let low = average(&mut encoder, 60);
-		eprintln!("{codec:?} mean picture at 2 Mbps: {high} bytes, at 250 kbps: {low} bytes");
-		within(low, 250_000);
-		assert!(
-			low * 3 < high,
-			"{codec:?}: the rate did not drop: {high} -> {low} bytes per picture"
-		);
+		}
 	}
 }
