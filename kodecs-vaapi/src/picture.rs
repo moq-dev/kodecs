@@ -34,10 +34,6 @@ mod private {
 /// * PictureRender ->PictureEnd
 /// * PictureEnd -> PictureSync
 ///
-/// Where the surface can be reclaimed in both `PictureNew` and `PictureSync`, as either no
-/// operation took place (as in `PictureNew`), or it is guaranteed that the operation has already
-/// completed (as in `PictureSync`).
-///
 /// More information about the Typestate pattern can be found at
 /// <http://cliffle.com/blog/rust-typestate/>
 pub trait PictureState: private::Sealed {}
@@ -73,8 +69,7 @@ struct PictureInner<T> {
 	context: Rc<Context>,
 	/// Contains the buffers used to decode the data.
 	buffers: Vec<Buffer>,
-	/// Contains the actual decoded data. Note that the surface may be shared in
-	/// interlaced decoding.
+	/// Contains the actual decoded data.
 	surface: Rc<T>,
 }
 

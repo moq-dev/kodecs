@@ -39,42 +39,36 @@ functions=(
     vaEndPicture vaErrorStr vaExportSurfaceHandle vaGetConfigAttributes vaGetDisplayDRM vaGetImage
     vaInitialize vaMapBuffer vaMaxNumEntrypoints vaMaxNumImageFormats vaMaxNumProfiles vaPutImage
     vaQueryConfigEntrypoints vaQueryConfigProfiles vaQueryImageFormats vaQuerySurfaceAttributes
-    vaQuerySurfaceError vaQuerySurfaceStatus vaQueryVendorString vaRenderPicture vaSyncSurface
-    vaTerminate vaUnmapBuffer
+    vaQueryVendorString vaRenderPicture vaSyncSurface vaTerminate vaUnmapBuffer
 )
 types=(
-    VABlendState VABufferID VABufferType VACodedBufferSegment VAConfigAttrib VAConfigAttribType
+    VABufferID VABufferType VACodedBufferSegment VAConfigAttrib VAConfigAttribType
     VAConfigAttribValEncHEVCBlockSizes VAConfigAttribValEncHEVCFeatures VAConfigID VAContextID
-    VADRMPRIMESurfaceDescriptor VADecodeErrorType VADisplay VAEncMacroblockParameterBufferH264
-    VAEncMiscParameterBuffer VAEncMiscParameterBufferMaxFrameSize VAEncMiscParameterBufferQualityLevel
-    VAEncMiscParameterFrameRate VAEncMiscParameterHRD VAEncMiscParameterMaxSliceSize
-    VAEncMiscParameterQuantization VAEncMiscParameterRateControl VAEncMiscParameterSkipFrame
-    VAEncMiscParameterType VAEncPackedHeaderParameterBuffer VAEncPackedHeaderType
-    VAEncPictureParameterBufferH264 VAEncPictureParameterBufferHEVC VAEncSequenceParameterBufferH264
+    VADRMPRIMESurfaceDescriptor VADisplay VAEncMiscParameterBuffer VAEncMiscParameterFrameRate
+    VAEncMiscParameterHRD VAEncMiscParameterRateControl VAEncMiscParameterType
+    VAEncPackedHeaderParameterBuffer VAEncPackedHeaderType VAEncPictureParameterBufferH264
+    VAEncPictureParameterBufferHEVC VAEncSequenceParameterBufferH264
     VAEncSequenceParameterBufferHEVC VAEncSliceParameterBufferH264 VAEncSliceParameterBufferHEVC
-    VAEntrypoint VAGenericFunc VAGenericValue VAGenericValueType VAHdrMetaData VAIQMatrixBufferH264
-    VAIQMatrixBufferHEVC VAImage VAImageFormat VAPictureH264 VAPictureHEVC
-    VAPictureParameterBufferH264 VAPictureParameterBufferHEVC VAPictureParameterBufferHEVCRext
-    VAPictureParameterBufferHEVCScc VAProcColorProperties VAProcColorStandardType
+    VAEntrypoint VAGenericValue VAGenericValueType VAIQMatrixBufferH264 VAIQMatrixBufferHEVC VAImage
+    VAImageFormat VAPictureH264 VAPictureHEVC VAPictureParameterBufferH264
+    VAPictureParameterBufferHEVC VAProcColorProperties VAProcColorStandardType
     VAProcPipelineParameterBuffer VAProfile VARectangle VASliceParameterBufferH264
-    VASliceParameterBufferHEVC VASliceParameterBufferHEVCRext VAStatus VASurfaceAttrib
-    VASurfaceAttribExternalBuffers VASurfaceAttribType VASurfaceDecodeMBErrors VASurfaceID
-    VASurfaceStatus
+    VASliceParameterBufferHEVC VAStatus VASurfaceAttrib VASurfaceAttribExternalBuffers
+    VASurfaceAttribType VASurfaceID
 )
 vars=(
     VA_ATTRIB_NOT_SUPPORTED VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK VA_ENC_PACKED_HEADER_PICTURE
-    VA_ENC_PACKED_HEADER_SEQUENCE
-    VA_ENC_PACKED_HEADER_SLICE VA_EXPORT_SURFACE_COMPOSED_LAYERS VA_EXPORT_SURFACE_READ_ONLY
-    VA_FOURCC_ARGB VA_FOURCC_BGRA VA_FOURCC_BGRX VA_FOURCC_I420 VA_FOURCC_NV12 VA_FOURCC_P010
-    VA_FOURCC_RGBA VA_FOURCC_RGBX VA_FOURCC_XRGB VA_FOURCC_YUY2 VA_FOURCC_YV12 VA_INVALID_ID
-    VA_PICTURE_H264_INVALID VA_PICTURE_H264_LONG_TERM_REFERENCE VA_PICTURE_H264_SHORT_TERM_REFERENCE
-    VA_PICTURE_HEVC_INVALID VA_PICTURE_HEVC_LONG_TERM_REFERENCE VA_PICTURE_HEVC_RPS_LT_CURR
-    VA_PICTURE_HEVC_RPS_ST_CURR_AFTER VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE
-    VA_PREDICTION_DIRECTION_BI_NOT_EMPTY VA_PROGRESSIVE VA_RC_CBR VA_RC_VBR
-    VA_RT_FORMAT_RGB32 VA_RT_FORMAT_YUV420 VA_RT_FORMAT_YUV420_10 VA_RT_FORMAT_YUV422
-    VA_SLICE_DATA_FLAG_ALL VA_SOURCE_RANGE_FULL VA_SOURCE_RANGE_REDUCED VA_STATUS_ERROR_DECODING_ERROR
-    VA_STATUS_ERROR_INVALID_BUFFER VA_STATUS_ERROR_INVALID_IMAGE VA_STATUS_ERROR_OPERATION_FAILED
-    VA_STATUS_SUCCESS VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 VA_SURFACE_ATTRIB_MEM_TYPE_USER_PTR
+    VA_ENC_PACKED_HEADER_SEQUENCE VA_ENC_PACKED_HEADER_SLICE VA_EXPORT_SURFACE_COMPOSED_LAYERS
+    VA_EXPORT_SURFACE_READ_ONLY VA_FOURCC_ARGB VA_FOURCC_BGRA VA_FOURCC_BGRX VA_FOURCC_I420
+    VA_FOURCC_NV12 VA_FOURCC_P010 VA_FOURCC_RGBA VA_FOURCC_RGBX VA_FOURCC_XRGB VA_FOURCC_YUY2
+    VA_FOURCC_YV12 VA_INVALID_ID VA_PICTURE_H264_INVALID VA_PICTURE_H264_LONG_TERM_REFERENCE
+    VA_PICTURE_H264_SHORT_TERM_REFERENCE VA_PICTURE_HEVC_INVALID VA_PICTURE_HEVC_LONG_TERM_REFERENCE
+    VA_PICTURE_HEVC_RPS_LT_CURR VA_PICTURE_HEVC_RPS_ST_CURR_AFTER VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE
+    VA_PREDICTION_DIRECTION_BI_NOT_EMPTY VA_PROGRESSIVE VA_RC_CBR VA_RC_VBR VA_RT_FORMAT_RGB32
+    VA_RT_FORMAT_YUV420 VA_RT_FORMAT_YUV420_10 VA_RT_FORMAT_YUV422 VA_SLICE_DATA_FLAG_ALL
+    VA_SOURCE_RANGE_FULL VA_SOURCE_RANGE_REDUCED VA_STATUS_ERROR_INVALID_BUFFER
+    VA_STATUS_ERROR_INVALID_IMAGE VA_STATUS_ERROR_OPERATION_FAILED VA_STATUS_SUCCESS
+    VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 VA_SURFACE_ATTRIB_MEM_TYPE_USER_PTR
     VA_SURFACE_ATTRIB_MEM_TYPE_V4L2 VA_SURFACE_ATTRIB_MEM_TYPE_VA VA_SURFACE_ATTRIB_SETTABLE
     VA_SURFACE_ATTRIB_USAGE_HINT_DECODER VA_SURFACE_ATTRIB_USAGE_HINT_DISPLAY
     VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER VA_SURFACE_ATTRIB_USAGE_HINT_EXPORT
