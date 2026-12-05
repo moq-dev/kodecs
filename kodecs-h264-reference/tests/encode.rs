@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use kodecs_h264_harness::encode::{self, Encoded, Settings};
 use kodecs_h264_harness::kodecs::Kodecs;
 use kodecs_h264_harness::source::{self, Source};
-use kodecs_h264_harness::{Decoder, Encoder, Result, in_baseline, metrics};
+use kodecs_h264_harness::{Decoder, Encoder, Result, in_main, metrics};
 use kodecs_h264_reference::x264::{self, Preset};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, openh264, openh264::OpenH264};
 
@@ -55,7 +55,7 @@ fn check(source: &Source, mut encoder: impl Encoder) -> Result<bool> {
 		("FFmpeg", Box::new(Ffmpeg::strict()?)),
 		("OpenH264", Box::new(OpenH264::new()?)),
 	];
-	let kodecs = in_baseline(&encoded.stream);
+	let kodecs = in_main(&encoded.stream);
 	if kodecs {
 		decoders.push(("kodecs-h264", Box::new(Kodecs::new())));
 	}
