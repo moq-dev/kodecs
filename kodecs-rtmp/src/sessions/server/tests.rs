@@ -1,7 +1,7 @@
 use super::*;
 use crate::amf0;
 use crate::amf0::Amf0Value;
-use crate::chunk_io::ChunkDeserializer;
+use crate::chunk_io::{ChunkDeserializer, ChunkSerializer};
 use crate::messages::{
 	MessageDeserializationError, MessagePayload, PeerBandwidthLimitType, RtmpMessage, UserControlEvent,
 };

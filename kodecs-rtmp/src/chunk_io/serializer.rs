@@ -157,7 +157,7 @@ impl ChunkSerializer {
 						ChunkHeaderFormat::Full
 					} else {
 						header.timestamp_field = (header.timestamp - previous_header.timestamp).value;
-						get_header_format(&mut header, previous_header)
+						get_header_format(&header, previous_header)
 					}
 				}
 			}
@@ -203,7 +203,7 @@ fn get_csid_for_message_type(message_type_id: u8) -> u8 {
 	}
 }
 
-fn get_header_format(current_header: &mut ChunkHeader, previous_header: &ChunkHeader) -> ChunkHeaderFormat {
+fn get_header_format(current_header: &ChunkHeader, previous_header: &ChunkHeader) -> ChunkHeaderFormat {
 	if current_header.message_stream_id != previous_header.message_stream_id {
 		return ChunkHeaderFormat::Full;
 	}

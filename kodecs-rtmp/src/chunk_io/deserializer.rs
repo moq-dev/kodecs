@@ -38,11 +38,6 @@ struct Assembly {
 	length: usize,
 }
 
-enum ParsedValue<T> {
-	NotEnoughBytes,
-	Value { val: T, next_index: u32 },
-}
-
 enum ParseStage {
 	Csid,
 	InitialTimestamp,
@@ -265,10 +260,9 @@ impl ChunkDeserializer {
 			return Ok(ParseStageResult::NotEnoughBytes);
 		}
 
-		self.current_header_format = get_format(&self.buffer[0]);
-		let (csid, next_index) = match get_csid(&self.buffer[..]) {
-			ParsedValue::NotEnoughBytes => return Ok(ParseStageResult::NotEnoughBytes),
-			ParsedValue::Value { val, next_index } => (val, next_index),
+		self.current_header_format = get_format(self.buffer[0]);
+		let Some((csid, next_index)) = get_csid(&self.buffer) else {
+			return Ok(ParseStageResult::NotEnoughBytes);
 		};
 
 		if !self.previous_headers.contains_key(&csid) && self.previous_headers.len() >= MAX_CHUNK_STREAMS {
@@ -288,7 +282,7 @@ impl ChunkDeserializer {
 			},
 		};
 
-		let _ = self.buffer.split_to(next_index as usize);
+		let _ = self.buffer.split_to(next_index);
 		self.current_stage = ParseStage::InitialTimestamp;
 		Ok(ParseStageResult::Success)
 	}
@@ -436,9 +430,7 @@ impl ChunkDeserializer {
 		}
 
 		let assembly = self.assemblies.get_mut(&csid).unwrap();
-		let remaining = length
-			.checked_sub(assembly.data.len())
-			.ok_or(ChunkDeserializationError::InconsistentMessage { csid })?;
+		let remaining = length - assembly.data.len();
 		let chunk_length = min(remaining, self.max_chunk_size);
 		if self.buffer.len() < chunk_length {
 			return Ok(ParseStageResult::NotEnoughBytes);
@@ -462,56 +454,20 @@ impl ChunkDeserializer {
 	}
 }
 
-fn get_format(byte: &u8) -> ChunkHeaderFormat {
-	const TYPE_0_MASK: u8 = 0b00000000;
-	const TYPE_1_MASK: u8 = 0b01000000;
-	const TYPE_2_MASK: u8 = 0b10000000;
-	const FORMAT_MASK: u8 = 0b11000000;
-
-	let format_id = *byte & FORMAT_MASK;
-
-	match format_id {
-		TYPE_0_MASK => ChunkHeaderFormat::Full,
-		TYPE_1_MASK => ChunkHeaderFormat::TimeDeltaWithoutMessageStreamId,
-		TYPE_2_MASK => ChunkHeaderFormat::TimeDeltaOnly,
+fn get_format(byte: u8) -> ChunkHeaderFormat {
+	match byte >> 6 {
+		0 => ChunkHeaderFormat::Full,
+		1 => ChunkHeaderFormat::TimeDeltaWithoutMessageStreamId,
+		2 => ChunkHeaderFormat::TimeDeltaOnly,
 		_ => ChunkHeaderFormat::Empty,
 	}
 }
 
-fn get_csid(buffer: &[u8]) -> ParsedValue<u32> {
-	const CSID_MASK: u8 = 0b00111111;
-
-	if buffer.is_empty() {
-		return ParsedValue::NotEnoughBytes;
-	}
-
-	match buffer[0] & CSID_MASK {
-		0 => {
-			if buffer.len() < 2 {
-				ParsedValue::NotEnoughBytes
-			} else {
-				ParsedValue::Value {
-					val: buffer[1] as u32 + 64,
-					next_index: 2,
-				}
-			}
-		}
-
-		1 => {
-			if buffer.len() < 3 {
-				ParsedValue::NotEnoughBytes
-			} else {
-				ParsedValue::Value {
-					val: (buffer[2] as u32 * 256) + buffer[1] as u32 + 64,
-					next_index: 3,
-				}
-			}
-		}
-
-		x => ParsedValue::Value {
-			val: x as u32,
-			next_index: 1,
-		},
+fn get_csid(buffer: &[u8]) -> Option<(u32, usize)> {
+	match buffer[0] & 0b0011_1111 {
+		0 => (buffer.len() >= 2).then(|| (buffer[1] as u32 + 64, 2)),
+		1 => (buffer.len() >= 3).then(|| ((buffer[2] as u32 * 256) + buffer[1] as u32 + 64, 3)),
+		x => Some((x as u32, 1)),
 	}
 }
 

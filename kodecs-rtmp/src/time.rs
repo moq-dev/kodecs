@@ -19,7 +19,6 @@
 //! ```
 
 use std::cmp::Ordering;
-use std::num::Wrapping;
 use std::ops::{Add, Sub};
 use std::time::Duration;
 
@@ -65,7 +64,7 @@ impl Add for RtmpTimestamp {
 
 	fn add(self, other: RtmpTimestamp) -> Self {
 		RtmpTimestamp {
-			value: add_values(self.value, other.value),
+			value: self.value.wrapping_add(other.value),
 		}
 	}
 }
@@ -75,7 +74,7 @@ impl Add<u32> for RtmpTimestamp {
 
 	fn add(self, other: u32) -> Self {
 		RtmpTimestamp {
-			value: add_values(self.value, other),
+			value: self.value.wrapping_add(other),
 		}
 	}
 }
@@ -85,7 +84,7 @@ impl Sub for RtmpTimestamp {
 
 	fn sub(self, other: RtmpTimestamp) -> Self {
 		RtmpTimestamp {
-			value: sub_values(self.value, other.value),
+			value: self.value.wrapping_sub(other.value),
 		}
 	}
 }
@@ -95,7 +94,7 @@ impl Sub<u32> for RtmpTimestamp {
 
 	fn sub(self, other: u32) -> Self {
 		RtmpTimestamp {
-			value: sub_values(self.value, other),
+			value: self.value.wrapping_sub(other),
 		}
 	}
 }
@@ -110,14 +109,6 @@ impl PartialEq<RtmpTimestamp> for u32 {
 	fn eq(&self, other: &RtmpTimestamp) -> bool {
 		self == &other.value
 	}
-}
-
-fn add_values(value1: u32, value2: u32) -> u32 {
-	(Wrapping(value1) + Wrapping(value2)).0
-}
-
-fn sub_values(value1: u32, value2: u32) -> u32 {
-	(Wrapping(value1) - Wrapping(value2)).0
 }
 
 #[cfg(test)]

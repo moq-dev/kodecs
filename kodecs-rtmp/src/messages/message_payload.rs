@@ -141,8 +141,16 @@ impl MessagePayload {
 				command_name,
 				transaction_id,
 				command_object,
-				additional_arguments,
-			} => types::amf0_command::serialize(command_name, transaction_id, command_object, additional_arguments)?,
+				mut additional_arguments,
+			} => {
+				let mut values = vec![
+					crate::amf0::Amf0Value::Utf8String(command_name),
+					crate::amf0::Amf0Value::Number(transaction_id),
+					command_object,
+				];
+				values.append(&mut additional_arguments);
+				Bytes::from(crate::amf0::serialize(&values)?)
+			}
 
 			RtmpMessage::Amf0Data { values } => crate::amf0::serialize(&values)?.into(),
 

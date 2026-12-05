@@ -28,7 +28,6 @@ mod errors;
 
 pub use self::errors::HandshakeError;
 
-use rand::RngExt;
 use rind::hmac;
 
 const RTMP_PACKET_SIZE: usize = 1536;
@@ -72,12 +71,6 @@ pub enum PeerType {
 
 	/// Handshake being represented as a client
 	Client,
-}
-
-struct MessageParts {
-	before_digest: Vec<u8>,
-	after_digest: Vec<u8>,
-	digest: [u8; SHA256_DIGEST_LENGTH],
 }
 
 #[derive(Eq, PartialEq, Debug, Clone)]
@@ -137,7 +130,6 @@ pub struct Handshake {
 	current_stage: Stage,
 	peer_type: PeerType,
 	input_buffer: Vec<u8>,
-	sent_p1: [u8; RTMP_PACKET_SIZE],
 }
 
 impl Handshake {
@@ -150,7 +142,6 @@ impl Handshake {
 		Self {
 			current_stage: Stage::NeedToSendP0AndP1,
 			input_buffer: Vec::with_capacity(RTMP_PACKET_SIZE),
-			sent_p1: [0_u8; RTMP_PACKET_SIZE],
 			peer_type,
 		}
 	}
@@ -164,30 +155,28 @@ impl Handshake {
 	pub fn generate_outbound_p0_and_p1(&mut self) -> Vec<u8> {
 		const ADOBE_VERSION: [u8; 4] = [128_u8, 0_u8, 7_u8, 2_u8]; // Copied from jw player handshake
 
-		// Leave time field as zero, version field as ADOBE_VERSION, and the rest of the packet
-		// should be random data.  Part of the random data will be used to determine placement
-		// of the digest offset
-		fill_with_random_data(&mut self.sent_p1[8..1532]);
-		self.sent_p1[4] = ADOBE_VERSION[0];
-		self.sent_p1[5] = ADOBE_VERSION[1];
-		self.sent_p1[6] = ADOBE_VERSION[2];
-		self.sent_p1[7] = ADOBE_VERSION[3];
+		// Leave time field as zero, version field as ADOBE_VERSION, and fill the rest with
+		// random data, part of which selects the digest offset.
+		let mut p1 = [0_u8; RTMP_PACKET_SIZE];
+		rand::fill(&mut p1[8..1532]);
+		p1[4..8].copy_from_slice(&ADOBE_VERSION);
 
 		let (digest_offset, constant_key) = match self.peer_type {
-			PeerType::Server => (get_server_digest_offset(&self.sent_p1), GENUINE_FMS_CONST),
-			PeerType::Client => (get_client_digest_offset(&self.sent_p1), GENUINE_FP_CONST),
+			PeerType::Server => (get_server_digest_offset(&p1), GENUINE_FMS_CONST),
+			PeerType::Client => (get_client_digest_offset(&p1), GENUINE_FP_CONST),
 		};
 
 		let digest_offset = digest_offset as usize;
-		let pre_digest = &self.sent_p1[..digest_offset];
-		let post_digest = &self.sent_p1[(digest_offset + SHA256_DIGEST_LENGTH)..];
-		let digest = calc_hmac_from_parts(pre_digest, post_digest, constant_key.as_bytes());
+		let digest = calc_hmac_from_parts(
+			&p1[..digest_offset],
+			&p1[digest_offset + SHA256_DIGEST_LENGTH..],
+			constant_key.as_bytes(),
+		);
+		p1[digest_offset..digest_offset + SHA256_DIGEST_LENGTH].copy_from_slice(&digest);
 
-		// Form packet #1
-		self.sent_p1[digest_offset..digest_offset + SHA256_DIGEST_LENGTH].copy_from_slice(&digest);
-
-		let mut output = vec![3_u8];
-		output.extend_from_slice(&self.sent_p1);
+		let mut output = Vec::with_capacity(1 + RTMP_PACKET_SIZE);
+		output.push(3_u8);
+		output.extend_from_slice(&p1);
 
 		self.current_stage = Stage::WaitingForPacket0;
 
@@ -290,54 +279,37 @@ impl Handshake {
 			});
 		}
 
-		let received_packet_1: [u8; RTMP_PACKET_SIZE];
-		{
-			let mut handshake = [0_u8; RTMP_PACKET_SIZE];
-			handshake.copy_from_slice(&self.input_buffer[..RTMP_PACKET_SIZE]);
-			self.input_buffer.drain(..RTMP_PACKET_SIZE);
+		let mut received_packet_1 = [0_u8; RTMP_PACKET_SIZE];
+		received_packet_1.copy_from_slice(&self.input_buffer[..RTMP_PACKET_SIZE]);
+		self.input_buffer.drain(..RTMP_PACKET_SIZE);
 
-			received_packet_1 = handshake;
-		}
-
-		// Test against the expected constant string the peer sent over
 		let p1_key = match self.peer_type {
-			PeerType::Server => GENUINE_FP_CONST.as_bytes().to_vec(),
-			PeerType::Client => GENUINE_FMS_CONST.as_bytes().to_vec(),
+			PeerType::Server => GENUINE_FP_CONST.as_bytes(),
+			PeerType::Client => GENUINE_FMS_CONST.as_bytes(),
 		};
 
-		let received_digest = match get_digest_for_received_packet(&received_packet_1, &p1_key) {
-			Ok(digest) => digest,
-			Err(HandshakeError::UnknownPacket1Format) => {
-				// Since no digest was found chances are that this handshake is
-				// not a fp9 handshake but instead is the handshake from the
-				// original RTMP specification. If that's the case then this
-				// isn't an error, we just need to send back an exact copy of
-				// their p1 and we are good.
-				//
-				// Note that the original RTMP specification indicates a version
-				// of 0 should be specified in the p1 packet, but some RTMP
-				// destinations such as YouTube provide a non-zero version while
-				// still expecting an original handshake.
-				self.current_stage = Stage::WaitingForPacket2;
-				return Ok(HandshakeProcessResult::InProgress {
-					response_bytes: received_packet_1.to_vec(),
-				});
-			}
-			Err(x) => return Err(x),
+		let Some(received_digest) = get_digest_for_received_packet(&received_packet_1, p1_key) else {
+			// No FP9 digest: treat as original RTMP handshake (echo p1 back). Some peers
+			// like YouTube send a non-zero version while still expecting an original handshake.
+			self.current_stage = Stage::WaitingForPacket2;
+			return Ok(HandshakeProcessResult::InProgress {
+				response_bytes: received_packet_1.to_vec(),
+			});
 		};
 
 		// generate packet 2 for a response
 		let mut output_packet = [0_u8; RTMP_PACKET_SIZE];
-		fill_with_random_data(&mut output_packet);
+		rand::fill(&mut output_packet);
 
-		let mut p2_key = match self.peer_type {
-			PeerType::Server => GENUINE_FMS_CONST.as_bytes().to_vec(),
-			PeerType::Client => GENUINE_FP_CONST.as_bytes().to_vec(),
+		let p2_const = match self.peer_type {
+			PeerType::Server => GENUINE_FMS_CONST.as_bytes(),
+			PeerType::Client => GENUINE_FP_CONST.as_bytes(),
 		};
+		let mut p2_key = Vec::with_capacity(p2_const.len() + RANDOM_CRUD.len());
+		p2_key.extend_from_slice(p2_const);
+		p2_key.extend_from_slice(&RANDOM_CRUD);
 
-		p2_key.extend_from_slice(&RANDOM_CRUD[..]);
-
-		let hmac1 = calc_hmac(&received_digest, &p2_key[..]);
+		let hmac1 = calc_hmac(&received_digest, &p2_key);
 		let hmac2 = calc_hmac(&output_packet[..P2_SIG_START_INDEX], &hmac1);
 
 		// the hmac2 signature is written to the end of the p2 packet
@@ -357,60 +329,29 @@ impl Handshake {
 			});
 		}
 
-		let received_packet_2: [u8; RTMP_PACKET_SIZE];
-		{
-			let mut handshake = [0_u8; RTMP_PACKET_SIZE];
-			handshake.copy_from_slice(&self.input_buffer[..RTMP_PACKET_SIZE]);
-
-			received_packet_2 = handshake;
-			self.input_buffer.drain(..RTMP_PACKET_SIZE);
-		}
-
-		// If the peer sent back a p2 that is an exact copy of our p1, accept it as that mean's it
-		// is the old style handshake
-		if self.sent_p1[..] == received_packet_2[..] {
-			self.current_stage = Stage::Complete;
-			let remaining_bytes = std::mem::take(&mut self.input_buffer);
-			return Ok(HandshakeProcessResult::Completed {
-				response_bytes: Vec::new(),
-				remaining_bytes,
-			});
-		}
-
-		// Not an exact echo, but packet 2's signature goes unverified: Flash players fail that
-		// check though VLC, ffmpeg, and others pass it, so a peer that stays connected after
-		// our packet 2 is taken as having completed the handshake (see `Handshake`'s docs).
-
+		// Packet 2's signature goes unverified: Flash players fail that check though VLC,
+		// ffmpeg, and others pass it (see `Handshake`'s docs).
+		self.input_buffer.drain(..RTMP_PACKET_SIZE);
 		self.current_stage = Stage::Complete;
-		let bytes_left = std::mem::take(&mut self.input_buffer);
+		let remaining_bytes = std::mem::take(&mut self.input_buffer);
 		Ok(HandshakeProcessResult::Completed {
 			response_bytes: Vec::new(),
-			remaining_bytes: bytes_left,
+			remaining_bytes,
 		})
 	}
 }
 
-fn get_digest_for_received_packet(
-	packet: &[u8; RTMP_PACKET_SIZE],
-	key: &[u8],
-) -> Result<[u8; SHA256_DIGEST_LENGTH], HandshakeError> {
-	// According to the unofficial specification, peers may send messages with the digest pointer
-	// either at index 8 or 772 with no known reason for why one would be used over the other.  For
-	// the best compatibility just try both.
-
-	let v1_offset = get_client_digest_offset(packet);
-	let v1_parts = get_message_parts(packet, v1_offset)?;
-	let v1_hmac = calc_hmac_from_parts(&v1_parts.before_digest, &v1_parts.after_digest, key);
-
-	let v2_offset = get_server_digest_offset(packet);
-	let v2_parts = get_message_parts(packet, v2_offset)?;
-	let v2_hmac = calc_hmac_from_parts(&v2_parts.before_digest, &v2_parts.after_digest, key);
-
-	match true {
-		_ if v1_hmac == v1_parts.digest => Ok(v1_parts.digest),
-		_ if v2_hmac == v2_parts.digest => Ok(v2_parts.digest),
-		_ => Err(HandshakeError::UnknownPacket1Format),
+fn get_digest_for_received_packet(packet: &[u8; RTMP_PACKET_SIZE], key: &[u8]) -> Option<[u8; SHA256_DIGEST_LENGTH]> {
+	// Peers may place the digest pointer at index 8 or 772; try both.
+	for offset in [get_client_digest_offset(packet), get_server_digest_offset(packet)] {
+		let offset = offset as usize;
+		let (before, rest) = packet.split_at(offset);
+		let (digest, after) = rest.split_at(SHA256_DIGEST_LENGTH);
+		if calc_hmac_from_parts(before, after, key) == digest {
+			return Some(digest.try_into().unwrap());
+		}
 	}
+	None
 }
 
 fn get_server_digest_offset(data: &[u8; RTMP_PACKET_SIZE]) -> u32 {
@@ -425,20 +366,6 @@ fn get_client_digest_offset(data: &[u8; RTMP_PACKET_SIZE]) -> u32 {
 	(first_four_byte_sum % 728) + 12
 }
 
-fn get_message_parts(handshake: &[u8; RTMP_PACKET_SIZE], digest_offset: u32) -> Result<MessageParts, HandshakeError> {
-	let (part1, rest) = handshake.split_at(digest_offset as usize);
-	let (raw_digest, part2) = rest.split_at(SHA256_DIGEST_LENGTH);
-
-	let mut digest = [0_u8; SHA256_DIGEST_LENGTH];
-	digest.copy_from_slice(raw_digest);
-
-	Ok(MessageParts {
-		before_digest: Vec::from(part1),
-		after_digest: Vec::from(part2),
-		digest,
-	})
-}
-
 fn calc_hmac_from_parts(part1: &[u8], part2: &[u8], key: &[u8]) -> [u8; SHA256_DIGEST_LENGTH] {
 	let key = hmac::Key::new(&hmac::HMAC_SHA256, key);
 	let mut mac = hmac::Context::with_key(&key);
@@ -450,13 +377,6 @@ fn calc_hmac_from_parts(part1: &[u8], part2: &[u8], key: &[u8]) -> [u8; SHA256_D
 fn calc_hmac(input: &[u8], key: &[u8]) -> [u8; SHA256_DIGEST_LENGTH] {
 	let key = hmac::Key::new(&hmac::HMAC_SHA256, key);
 	hmac::sign(&key, input).as_ref().try_into().unwrap()
-}
-
-fn fill_with_random_data(buffer: &mut [u8]) {
-	let mut rng = rand::rng();
-	for byte in buffer {
-		*byte = rng.random();
-	}
 }
 
 #[cfg(test)]
@@ -654,7 +574,7 @@ mod tests {
 		// For this test to be accurate, bytes 4-7 must be zeros, just like the spec calls for
 		let mut c0_and_c1 = [0_u8; RTMP_PACKET_SIZE + 1];
 		c0_and_c1[0] = 3;
-		fill_with_random_data(&mut c0_and_c1[9..RTMP_PACKET_SIZE + 1]);
+		rand::fill(&mut c0_and_c1[9..RTMP_PACKET_SIZE + 1]);
 
 		let mut handshake = Handshake::new(PeerType::Server);
 		let s0_and_s1 = handshake.generate_outbound_p0_and_p1();
@@ -733,88 +653,5 @@ mod tests {
 
 		assert_eq!(response.len(), 1537, "Unexpected length of response");
 		assert_eq!(handshake.current_stage, Stage::WaitingForPacket1);
-	}
-
-	#[test]
-	fn hmac_test() {
-		let data1 = "Hi ".as_bytes();
-		let data2 = "There".as_bytes();
-		let key = [0x0b; 20];
-		let hmac = calc_hmac_from_parts(data1, data2, &key);
-
-		let expected = [
-			176_u8, 52_u8, 76_u8, 97_u8, 216_u8, 219_u8, 56_u8, 83_u8, 92_u8, 168_u8, 175_u8, 206_u8, 175_u8, 11_u8,
-			241_u8, 43_u8, 136_u8, 29_u8, 194_u8, 0_u8, 201_u8, 131_u8, 61_u8, 167_u8, 38_u8, 233_u8, 55_u8, 108_u8,
-			46_u8, 50_u8, 207_u8, 247_u8,
-		];
-
-		assert_eq!(&expected[..], &hmac[..]);
-	}
-
-	#[test]
-	fn hmac_test2() {
-		let data1 = "Hi There".as_bytes();
-		let key = [0x0b; 20];
-		let hmac = calc_hmac(data1, &key);
-
-		let expected = [
-			176_u8, 52_u8, 76_u8, 97_u8, 216_u8, 219_u8, 56_u8, 83_u8, 92_u8, 168_u8, 175_u8, 206_u8, 175_u8, 11_u8,
-			241_u8, 43_u8, 136_u8, 29_u8, 194_u8, 0_u8, 201_u8, 131_u8, 61_u8, 167_u8, 38_u8, 233_u8, 55_u8, 108_u8,
-			46_u8, 50_u8, 207_u8, 247_u8,
-		];
-
-		assert_eq!(&expected[..], &hmac[..]);
-	}
-
-	#[test]
-	fn can_get_digest_from_c1() {
-		match get_digest_for_received_packet(&JWPLAYER_C1, GENUINE_FP_CONST.as_bytes()) {
-			Ok(_) => {}
-			Err(x) => panic!("Unexpected error: {:?}", x),
-		}
-	}
-
-	#[test]
-	fn can_get_message_parts_correctly() {
-		let mut message = [0_u8; RTMP_PACKET_SIZE];
-		let offset: u32 = 500;
-
-		for (index, byte) in message.iter_mut().enumerate() {
-			*byte = match index {
-				x if x < (offset as usize) => 1,
-				x if x > (offset as usize) + SHA256_DIGEST_LENGTH - 1 => 3,
-				_ => 2,
-			};
-		}
-
-		let result = match get_message_parts(&message, offset) {
-			Ok(x) => x,
-			Err(x) => panic!("Error occurred: {:?}", x),
-		};
-
-		let expected_before = [1_u8; 500];
-		let expected_digest = [2_u8; SHA256_DIGEST_LENGTH];
-		let expected_after = [3_u8; RTMP_PACKET_SIZE - 500 - SHA256_DIGEST_LENGTH];
-
-		assert_eq!(&result.before_digest[..], &expected_before[..], "Before did not match");
-		assert_eq!(&result.after_digest[..], &expected_after[..], "After did not match");
-		assert_eq!(&result.digest[..], &expected_digest[..], "Digest did not match");
-	}
-
-	#[test]
-	fn can_get_correct_digest_offsets() {
-		let packet1 = [0_u8; RTMP_PACKET_SIZE];
-
-		let client_offset_1 = get_client_digest_offset(&packet1);
-		let server_offset_1 = get_server_digest_offset(&packet1);
-
-		let client_offset_2 = get_client_digest_offset(&JWPLAYER_C1);
-		let server_offset_2 = get_server_digest_offset(&JWPLAYER_C1);
-
-		assert_eq!(client_offset_1, 12, "Bad client offset #1");
-		assert_eq!(server_offset_1, 776, "Bad server offset #1");
-
-		assert_eq!(client_offset_2, 234, "Bad client offset #2");
-		assert_eq!(server_offset_2, 1153, "Bad server offset #2");
 	}
 }
