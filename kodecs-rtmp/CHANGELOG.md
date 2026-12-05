@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.2.2...kodecs-rtmp-v0.2.3) - 2026-12-05
+
+### Other
+
+- Fix the Nightly's reference import, swole version clash, and Kani memory ([#154](https://github.com/moq-dev/kodecs/pull/154))
+- Cut dead code and port-bringup tests from kodecs-opus and kodecs-rtmp ([#157](https://github.com/moq-dev/kodecs/pull/157))
+
 ## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.2.1...kodecs-rtmp-v0.2.2) - 2026-12-05
 
 ### Fixed

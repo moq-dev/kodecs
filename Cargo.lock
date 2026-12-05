@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "hex",
  "thiserror",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "byteorder",
  "bytes",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "bitflags",
