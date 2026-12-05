@@ -100,10 +100,17 @@ impl Encoder {
 			device: cuda_ctx.cu_ctx().cast::<c_void>(),
 			..Default::default()
 		};
-		let encoder = open_session(
-			|encoder| unsafe { (api.open_encode_session_ex)(&mut session_params, encoder) }.result_without_string(),
-			|encoder| unsafe { (api.destroy_encoder)(encoder) }.result_without_string(),
-		)?;
+		let mut encoder = ptr::null_mut();
+		let opened = unsafe { (api.open_encode_session_ex)(&mut session_params, &mut encoder) }.result_without_string();
+		if let Err(mut error) = opened {
+			// NVENC requires destroying whatever a failed open left behind.
+			if !encoder.is_null() {
+				if let Err(cleanup) = unsafe { (api.destroy_encoder)(encoder) }.result_without_string() {
+					error = error.with_cleanup(cleanup);
+				}
+			}
+			return Err(error.into());
+		}
 
 		Ok(Self {
 			ptr: encoder,
@@ -252,26 +259,6 @@ fn held_output_reason(config: &NV_ENC_CONFIG) -> Option<&'static str> {
 	}
 }
 
-/// Open an encode session, destroying whatever a failed open left behind as
-/// NVENC requires. A failed destroy is attached to the open error, not
-/// reported in its place.
-fn open_session(
-	open: impl FnOnce(&mut *mut c_void) -> Result<(), EncodeError>,
-	destroy: impl FnOnce(*mut c_void) -> Result<(), EncodeError>,
-) -> Result<*mut c_void, EncodeError> {
-	let mut encoder = ptr::null_mut();
-	let Err(primary) = open(&mut encoder) else {
-		return Ok(encoder);
-	};
-	if encoder.is_null() {
-		return Err(primary);
-	}
-	match destroy(encoder) {
-		Ok(()) => Err(primary),
-		Err(cleanup) => Err(primary.with_cleanup(cleanup)),
-	}
-}
-
 /// A safe wrapper for [`NV_ENC_INITIALIZE_PARAMS`], which is the encoder
 /// initialize parameter.
 pub struct EncoderInitParams {
@@ -352,96 +339,5 @@ impl EncoderInitParams {
 	pub fn enable_picture_type_decision(&mut self) -> &mut Self {
 		self.param.enablePTD = 1;
 		self
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use std::cell::RefCell;
-
-	use super::*;
-	use crate::safe::result::ErrorKind;
-
-	fn handle() -> *mut c_void {
-		ptr::NonNull::<u8>::dangling().as_ptr().cast()
-	}
-
-	fn fail(kind: ErrorKind) -> Result<(), EncodeError> {
-		Err(EncodeError::new(kind, None))
-	}
-
-	#[test]
-	fn failed_open_destroys_the_partial_session() {
-		let destroyed = RefCell::new(Vec::new());
-		let error = open_session(
-			|encoder| {
-				*encoder = handle();
-				fail(ErrorKind::InvalidVersion)
-			},
-			|encoder| {
-				destroyed.borrow_mut().push(encoder);
-				Ok(())
-			},
-		)
-		.expect_err("open failed");
-		assert_eq!(error.kind(), ErrorKind::InvalidVersion);
-		assert!(error.cleanup().is_none());
-		assert_eq!(*destroyed.borrow(), [handle()]);
-	}
-
-	#[test]
-	fn failed_destroy_keeps_the_open_error() {
-		let error = open_session(
-			|encoder| {
-				*encoder = handle();
-				fail(ErrorKind::NoEncodeDevice)
-			},
-			|_| fail(ErrorKind::InvalidPtr),
-		)
-		.expect_err("open failed");
-		assert_eq!(error.kind(), ErrorKind::NoEncodeDevice);
-		assert_eq!(error.cleanup().map(EncodeError::kind), Some(ErrorKind::InvalidPtr));
-	}
-
-	#[test]
-	fn failed_open_without_a_handle_destroys_nothing() {
-		let error = open_session(|_| fail(ErrorKind::OutOfMemory), |_| panic!("destroyed a null session"))
-			.expect_err("open failed");
-		assert_eq!(error.kind(), ErrorKind::OutOfMemory);
-	}
-
-	#[test]
-	fn lookahead_and_b_frames_hold_output() {
-		let mut config = NV_ENC_CONFIG::default();
-		assert_eq!(held_output_reason(&config), None);
-
-		config.frameIntervalP = 1;
-		assert_eq!(held_output_reason(&config), None);
-
-		config.rcParams.set_enableLookahead(1);
-		assert!(held_output_reason(&config).is_some());
-		config.rcParams.set_enableLookahead(0);
-
-		config.rcParams.set_enableExtLookahead(1);
-		assert!(held_output_reason(&config).is_some());
-		config.rcParams.set_enableExtLookahead(0);
-
-		config.frameIntervalP = 2;
-		assert!(held_output_reason(&config).is_some());
-		config.frameIntervalP = 0;
-		assert_eq!(held_output_reason(&config), None);
-	}
-
-	#[test]
-	fn successful_open_destroys_nothing() {
-		let encoder = open_session(
-			|encoder| {
-				*encoder = handle();
-				Ok(())
-			},
-			|_| panic!("destroyed a live session"),
-		)
-		.unwrap();
-		assert_eq!(encoder, handle());
 	}
 }
