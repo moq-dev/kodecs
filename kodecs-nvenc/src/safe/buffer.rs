@@ -144,45 +144,29 @@ impl Session {
 	///
 	/// See [NVIDIA docs](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#input-buffers-allocated-externally).
 	///
+	/// `allocation_height` is the number of luma rows the allocation holds,
+	/// which can exceed the session's encoded height (a CUDA decoder may
+	/// allocate 1088 rows for a 1080-row picture). NVENC locates every later
+	/// plane from it, such as the NV12 chroma plane at `allocation_height`
+	/// rows of `pitch` bytes, and encodes only the session's rows.
+	///
 	/// # Errors
 	///
-	/// Could error if registration fails, if the resource is invalid, or if
-	/// we run out of memory. A failed registration releases `marker`.
+	/// Returns [`ErrorKind::InvalidParam`] when `allocation_height` is below the
+	/// session's encoded height, or a driver error if registration fails, the
+	/// resource is invalid, or we run out of memory. A failed registration
+	/// releases `marker`. Mapping errors surface from [`RegisteredResource::map`].
 	///
 	/// # Safety
 	///
 	/// `resource_to_register` must identify a live allocation of the requested
-	/// type and dimensions. `marker` must own everything needed to keep that
-	/// allocation valid until the returned resource is dropped. For a CUDA device
-	/// pointer, supply the stride in bytes (a multiple of four), with storage
-	/// for every plane. Synchronize writes before mapping and do not write
+	/// type, the session's width, and `allocation_height` luma rows. `marker`
+	/// must own everything needed to keep that allocation valid until the
+	/// returned resource is dropped. For a CUDA device pointer, supply the
+	/// stride in bytes (a multiple of four), with storage for every plane at
+	/// `allocation_height`. Synchronize writes before mapping and do not write
 	/// to the allocation until it is unmapped.
 	pub unsafe fn register_generic_resource<T>(
-		&self,
-		marker: T,
-		resource_type: NV_ENC_INPUT_RESOURCE_TYPE,
-		resource_to_register: *mut c_void,
-		pitch: u32,
-	) -> Result<RegisteredResource<T>, EncodeError> {
-		// SAFETY: the caller guarantees storage for the configured session dimensions.
-		unsafe {
-			self.register_generic_resource_with_height(marker, resource_type, resource_to_register, pitch, self.height)
-		}
-	}
-
-	/// Registers an external surface whose allocated height can exceed the encoded picture height.
-	/// For NV12, the chroma plane starts after `allocation_height` rows of `pitch` bytes.
-	///
-	/// # Safety
-	///
-	/// The requirements of [`Session::register_generic_resource`] apply to the full allocation,
-	/// including any padded luma rows and the backing storage for all chroma planes.
-	///
-	/// # Errors
-	///
-	/// Returns [`ErrorKind::InvalidParam`] for an allocation shorter than the encoded picture,
-	/// or a driver error if registration or mapping fails.
-	pub unsafe fn register_generic_resource_with_height<T>(
 		&self,
 		marker: T,
 		resource_type: NV_ENC_INPUT_RESOURCE_TYPE,
