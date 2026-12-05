@@ -15,7 +15,7 @@
 use std::time::Instant;
 
 use kodecs_h264_harness::kodecs::Kodecs;
-use kodecs_h264_harness::{AccessUnits, Decoder, access_units, clip};
+use kodecs_h264_harness::{AccessUnits, Decoder, access_units, clip, in_main};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, openh264::OpenH264};
 use swole::{Counter, bench};
 
@@ -35,13 +35,9 @@ fn clips() -> Vec<&'static str> {
 	CONFORMANCE.into_iter().chain(clip::captures()).collect()
 }
 
-/// The streams above that kodecs-h264 decodes, the Constrained Baseline ones.
-fn baseline() -> Vec<&'static str> {
-	let conformance = ["BA1_FT_C", "CI1_FT_B"];
-	clips()
-		.into_iter()
-		.filter(|name| conformance.contains(name) || name.contains("-baseline-"))
-		.collect()
+/// The streams above that kodecs-h264 decodes.
+fn main_profile() -> Vec<&'static str> {
+	clips().into_iter().filter(|name| in_main(&load(name).stream)).collect()
 }
 
 static LATENCY: Counter = Counter::new("latency_ns");
@@ -97,7 +93,7 @@ fn decode(mut decoder: impl Decoder, clip: &Clip) -> usize {
 	pictures
 }
 
-#[bench(args = baseline(), setup = load, items = units)]
+#[bench(args = main_profile(), setup = load, items = units)]
 fn kodecs(clip: &Clip) -> usize {
 	decode(Kodecs::new(), clip)
 }

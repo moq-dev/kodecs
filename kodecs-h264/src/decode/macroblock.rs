@@ -18,19 +18,22 @@ pub enum Kind {
 	I16x16(u8),
 	/// `I_PCM`: raw samples.
 	Pcm,
-	/// `P_L0_16x16`.
-	P16x16,
-	/// `P_L0_L0_16x8`.
-	P16x8,
-	/// `P_L0_L0_8x16`.
-	P8x16,
-	/// `P_8x8`, or `P_8x8ref0` when every reference index is 0.
-	P8x8 {
+	/// One 16x16 partition: `P_L0_16x16` or `B_<pred>_16x16`.
+	Inter16x16,
+	/// Two 16x8 partitions.
+	Inter16x8,
+	/// Two 8x16 partitions.
+	Inter8x16,
+	/// Four 8x8 blocks, each with its own `sub_mb_type`: `P_8x8`, `B_8x8`, or `P_8x8ref0`
+	/// when every reference index is 0.
+	Inter8x8 {
 		/// `P_8x8ref0`.
 		ref0: bool,
 	},
-	/// `P_Skip`.
-	PSkip,
+	/// `B_Direct_16x16`.
+	Direct,
+	/// `P_Skip` or `B_Skip`.
+	Skip,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -41,23 +44,88 @@ impl Kind {
 	}
 }
 
+/// Which reference lists a partition predicts from: bit 0 for list 0, bit 1 for list 1, so 3
+/// is bi-prediction; 0 marks a `B_Direct_8x8` block, whose motion direct prediction derives.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const L0: u8 = 1;
+/// List 1; see [`L0`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const L1: u8 = 2;
+
+/// The least `mvd_lX` component in quarter samples: -8192 luma samples (7.4.5.1), a range of its
+/// own beside the vector's, which Annex A bounds.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MVD_MIN: i32 = -32768;
+/// The greatest `mvd_lX` component in quarter samples, 8191.75 luma samples; see [`MVD_MIN`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MVD_MAX: i32 = 32767;
+
+/// The partitions and prediction lists of B slice `mb_type` 1 to 21 (Table 7-14).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(requires 1 <= mb_type <= 21,))]
+pub fn b_mb_type(mb_type: u32) -> (Kind, [u8; 2]) {
+	if mb_type <= 3 {
+		return (Kind::Inter16x16, [mb_type as u8, 0]);
+	}
+	let t = mb_type - 4;
+	let kind = if t & 1 == 0 { Kind::Inter16x8 } else { Kind::Inter8x16 };
+	let pred = match t / 2 {
+		0 => [L0, L0],
+		1 => [L1, L1],
+		2 => [L0, L1],
+		3 => [L1, L0],
+		4 => [L0, 3],
+		5 => [L1, 3],
+		6 => [3, L0],
+		7 => [3, L1],
+		_ => [3, 3],
+	};
+	(kind, pred)
+}
+
+/// The prediction lists and shape (0 for 8x8, 1 for 8x4, 2 for 4x8, 3 for 4x4) of B slice
+/// `sub_mb_type` 0 to 12 (Table 7-18); `B_Direct_8x8` predicts from no list.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => requires sub <= 12, ensures r.1 <= 3,))]
+pub fn b_sub_mb_type(sub: u8) -> (u8, u8) {
+	match sub {
+		0 => (0, 0),
+		1 => (L0, 0),
+		2 => (L1, 0),
+		3 => (3, 0),
+		4 => (L0, 1),
+		5 => (L0, 2),
+		6 => (L1, 1),
+		7 => (L1, 2),
+		8 => (3, 1),
+		9 => (3, 2),
+		10 => (L0, 3),
+		11 => (L1, 3),
+		_ => (3, 3),
+	}
+}
+
 /// A parsed macroblock.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone)]
 pub struct Mb {
 	/// `mb_type`.
 	pub kind: Kind,
-	/// `sub_mb_type` of each 8x8 block of `P_8x8`: 0 for 8x8, 1 for 8x4, 2 for 4x8, 3 for 4x4.
+	/// The prediction lists ([`L0`], [`L1`], or both) of each partition, or of each 8x8 block
+	/// of [`Kind::Inter8x8`], where 0 marks `B_Direct_8x8`.
+	pub pred: [u8; 4],
+	/// The shape of each 8x8 block of [`Kind::Inter8x8`]: 0 for 8x8, 1 for 8x4, 2 for 4x8, 3
+	/// for 4x4.
 	pub sub: [u8; 4],
 	/// `rem_intra4x4_pred_mode` by `luma4x4BlkIdx`, or -1 where
 	/// `prev_intra4x4_pred_mode_flag` takes the predicted mode.
 	pub rem_modes: [i8; 16],
 	/// `intra_chroma_pred_mode`.
 	pub chroma_mode: u8,
-	/// `ref_idx_l0` by partition, or by 8x8 block in `P_8x8`.
-	pub ref_idx: [u8; 4],
-	/// `mvd_l0` by partition (or 8x8 block) and sub-partition.
-	pub mvd: [[[i32; 2]; 4]; 4],
+	/// `ref_idx_l0` and `ref_idx_l1` by partition, or by 8x8 block.
+	pub ref_idx: [[u8; 4]; 2],
+	/// `mvd_l0` and `mvd_l1` by partition (or 8x8 block) and sub-partition.
+	pub mvd: [[[[i32; 2]; 4]; 4]; 2],
 	/// `coded_block_pattern`: luma 8x8 blocks in bits 0 to 3, chroma in bits 4 and 5.
 	pub cbp: u8,
 	/// `mb_qp_delta`.
@@ -71,24 +139,28 @@ pub struct Mb {
 	pub chroma_dc: [[i32; 4]; 2],
 	/// `ChromaACLevel` of Cb and Cr by `chroma4x4BlkIdx`, from scan position 1.
 	pub chroma_ac: [[[i32; 16]; 4]; 2],
-	/// `TotalCoeff` of each 4x4 block, for its neighbours' `nC`: luma in raster order, then
-	/// Cb's four and Cr's four.
+	/// The non-zero coefficients of each 4x4 block (CAVLC's `TotalCoeff`), for its neighbours'
+	/// contexts and the deblocking filter: luma in raster order, then Cb's four and Cr's four.
 	pub total: [u8; 24],
+	/// The `coded_block_flag`s of the luma DC, Cb DC, and Cr DC blocks in bits 0 to 2, for
+	/// CABAC's neighbouring contexts.
+	pub dc_coded: u8,
 	/// `pcm_sample_luma` and `pcm_sample_chroma`.
 	pub pcm: [u8; 384],
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Mb {
-	/// An empty `P_Skip` macroblock.
+	/// An empty skipped macroblock.
 	pub fn new() -> Self {
 		Self {
-			kind: Kind::PSkip,
+			kind: Kind::Skip,
+			pred: [L0; 4],
 			sub: [0; 4],
 			rem_modes: [-1; 16],
 			chroma_mode: 0,
-			ref_idx: [0; 4],
-			mvd: [[[0; 2]; 4]; 4],
+			ref_idx: [[0; 4]; 2],
+			mvd: [[[[0; 2]; 4]; 4]; 2],
 			cbp: 0,
 			qp_delta: 0,
 			dc: [0; 16],
@@ -96,6 +168,7 @@ impl Mb {
 			chroma_dc: [[0; 4]; 2],
 			chroma_ac: [[[0; 16]; 4]; 2],
 			total: [0; 24],
+			dc_coded: 0,
 			pcm: [0; 384],
 		}
 	}
@@ -105,10 +178,12 @@ impl Mb {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy)]
 pub struct Context {
-	/// A P slice, rather than an I slice.
+	/// A P or B slice, rather than an I slice.
 	pub p: bool,
-	/// `num_ref_idx_l0_active_minus1 + 1`.
-	pub refs: u8,
+	/// A B slice.
+	pub b: bool,
+	/// `num_ref_idx_l0_active_minus1 + 1` and `num_ref_idx_l1_active_minus1 + 1`.
+	pub refs: [u8; 2],
 	/// `TotalCoeff` of the blocks left of the macroblock, or -1 where unavailable: luma rows 0
 	/// to 3, then Cb rows 0 and 1, then Cr's.
 	pub left: [i8; 8],
@@ -181,7 +256,7 @@ fn cbp(intra: bool, code: u32) -> u8 {
 	}
 }
 
-/// `ref_idx_l0`, `te(v)` with range `refs - 1` (9.1.2), absent with one reference.
+/// `ref_idx_lX`, `te(v)` with range `refs - 1` (9.1.2), absent with one reference.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
 	requires
@@ -197,8 +272,8 @@ fn ref_idx(r: &mut BitReader, refs: u8) -> Result<u8, Error> {
 	}
 }
 
-/// One `mvd_l0` pair. Each component of a motion vector lies within [-8192, 8191] quarter
-/// samples (Table A-1), so a difference of two lies within twice that.
+/// One `mvd_lX` pair, each component within [`MVD_MIN`, `MVD_MAX`]; the slice checks the vector
+/// it adds up to against its level's range.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
 	requires
@@ -207,8 +282,8 @@ fn ref_idx(r: &mut BitReader, refs: u8) -> Result<u8, Error> {
 		final(r).wf(),
 ))]
 fn mvd(r: &mut BitReader) -> Result<[i32; 2], Error> {
-	let x = r.read_se_bounded(-16384, 16383)?;
-	let y = r.read_se_bounded(-16384, 16383)?;
+	let x = r.read_se_bounded(MVD_MIN, MVD_MAX)?;
+	let y = r.read_se_bounded(MVD_MIN, MVD_MAX)?;
 	Ok([x, y])
 }
 
@@ -217,13 +292,13 @@ fn mvd(r: &mut BitReader) -> Result<[i32; 2], Error> {
 #[cfg_attr(verus_keep_ghost, verus_spec(n => ensures 1 <= n <= 4,))]
 pub fn partitions(kind: Kind) -> usize {
 	match kind {
-		Kind::P16x16 => 1,
-		Kind::P16x8 | Kind::P8x16 => 2,
+		Kind::Inter16x16 => 1,
+		Kind::Inter16x8 | Kind::Inter8x16 => 2,
 		_ => 4,
 	}
 }
 
-/// The sub-partitions of a `sub_mb_type`.
+/// The sub-partitions of a sub-macroblock shape.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(n => ensures 1 <= n <= 4,))]
 pub fn sub_partitions(sub: u8) -> usize {
@@ -244,15 +319,36 @@ pub fn sub_partitions(sub: u8) -> usize {
 ))]
 pub fn parse(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> {
 	*mb = Mb::new();
-	let mut mb_type = r.read_ue_max(if ctx.p { 30 } else { 25 })?;
-	if ctx.p {
+	let mut mb_type = r.read_ue_max(if ctx.b {
+		48
+	} else if ctx.p {
+		30
+	} else {
+		25
+	})?;
+	if ctx.b {
+		if mb_type < 23 {
+			if mb_type == 0 {
+				mb.kind = Kind::Direct;
+				mb.pred = [0; 4];
+			} else if mb_type == 22 {
+				mb.kind = Kind::Inter8x8 { ref0: false };
+			} else {
+				let (kind, pred) = b_mb_type(mb_type);
+				mb.kind = kind;
+				mb.pred = [pred[0], pred[1], 0, 0];
+			}
+			return inter(r, ctx, mb);
+		}
+		mb_type -= 23;
+	} else if ctx.p {
 		if mb_type < 5 {
 			mb.kind = match mb_type {
-				0 => Kind::P16x16,
-				1 => Kind::P16x8,
-				2 => Kind::P8x16,
-				3 => Kind::P8x8 { ref0: false },
-				_ => Kind::P8x8 { ref0: true },
+				0 => Kind::Inter16x16,
+				1 => Kind::Inter16x8,
+				2 => Kind::Inter8x16,
+				3 => Kind::Inter8x8 { ref0: false },
+				_ => Kind::Inter8x8 { ref0: true },
 			};
 			return inter(r, ctx, mb);
 		}
@@ -304,52 +400,85 @@ pub fn parse(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error>
 		final(r).wf(),
 ))]
 fn inter(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> {
-	if let Kind::P8x8 { ref0 } = mb.kind {
+	if let Kind::Inter8x8 { ref0 } = mb.kind {
 		let mut i = 0;
 		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= 4, decreases 4 - i,))]
 		while i < 4 {
-			mb.sub[i] = r.read_ue_max(3)? as u8;
+			if ctx.b {
+				let (pred, shape) = b_sub_mb_type(r.read_ue_max(12)? as u8);
+				mb.pred[i] = pred;
+				mb.sub[i] = shape;
+			} else {
+				mb.sub[i] = r.read_ue_max(3)? as u8;
+			}
 			i += 1;
 		}
-		if !ref0 {
+		let mut l = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), l <= 2, decreases 2 - l,))]
+		while l < 2 {
 			let mut i = 0;
-			#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= 4, decreases 4 - i,))]
+			#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), l < 2, i <= 4, decreases 4 - i,))]
 			while i < 4 {
-				mb.ref_idx[i] = ref_idx(r, ctx.refs)?;
+				if !ref0 && mb.pred[i] & (1u8 << l as u8) != 0 {
+					mb.ref_idx[l][i] = ref_idx(r, ctx.refs[l])?;
+				}
 				i += 1;
 			}
+			l += 1;
 		}
-		let mut i = 0;
-		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= 4, decreases 4 - i,))]
-		while i < 4 {
-			let parts = sub_partitions(mb.sub[i]);
-			let mut s = 0;
-			#[cfg_attr(verus_keep_ghost, verus_spec(
-				invariant
-					r.wf(),
-					i < 4,
-					s <= parts <= 4,
-				decreases parts - s,
-			))]
-			while s < parts {
-				mb.mvd[i][s] = mvd(r)?;
-				s += 1;
+		let mut l = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), l <= 2, decreases 2 - l,))]
+		while l < 2 {
+			let mut i = 0;
+			#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), l < 2, i <= 4, decreases 4 - i,))]
+			while i < 4 {
+				if mb.pred[i] & (1u8 << l as u8) != 0 {
+					let parts = sub_partitions(mb.sub[i]);
+					let mut s = 0;
+					#[cfg_attr(verus_keep_ghost, verus_spec(
+						invariant
+							r.wf(),
+							l < 2,
+							i < 4,
+							s <= parts <= 4,
+						decreases parts - s,
+					))]
+					while s < parts {
+						mb.mvd[l][i][s] = mvd(r)?;
+						s += 1;
+					}
+				}
+				i += 1;
 			}
-			i += 1;
+			l += 1;
 		}
-	} else {
+	} else if mb.kind != Kind::Direct {
 		let parts = partitions(mb.kind);
-		let mut i = 0;
-		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= parts <= 4, decreases parts - i,))]
-		while i < parts {
-			mb.ref_idx[i] = ref_idx(r, ctx.refs)?;
-			i += 1;
+		let mut l = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), l <= 2, parts <= 4, decreases 2 - l,))]
+		while l < 2 {
+			let mut i = 0;
+			#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), l < 2, i <= parts <= 4, decreases parts - i,))]
+			while i < parts {
+				if mb.pred[i] & (1u8 << l as u8) != 0 {
+					mb.ref_idx[l][i] = ref_idx(r, ctx.refs[l])?;
+				}
+				i += 1;
+			}
+			l += 1;
 		}
-		let mut i = 0;
-		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), i <= parts <= 4, decreases parts - i,))]
-		while i < parts {
-			mb.mvd[i][0] = mvd(r)?;
-			i += 1;
+		let mut l = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), l <= 2, parts <= 4, decreases 2 - l,))]
+		while l < 2 {
+			let mut i = 0;
+			#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), l < 2, i <= parts <= 4, decreases parts - i,))]
+			while i < parts {
+				if mb.pred[i] & (1u8 << l as u8) != 0 {
+					mb.mvd[l][i][0] = mvd(r)?;
+				}
+				i += 1;
+			}
+			l += 1;
 		}
 	}
 	let code = r.read_ue_max(47)?;
@@ -424,4 +553,42 @@ fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> 
 		c += 1;
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// `x` then `y` as `se(v)` (9.1.1), zero-padded to bytes.
+	fn se_pair(x: i32, y: i32) -> Vec<u8> {
+		let mut bits = Vec::new();
+		for v in [x, y] {
+			let code = if v > 0 {
+				2 * v.unsigned_abs() - 1
+			} else {
+				2 * v.unsigned_abs()
+			} + 1;
+			let len = 32 - code.leading_zeros();
+			bits.extend((1..len).map(|_| false));
+			bits.extend((0..len).rev().map(|i| (code >> i) & 1 == 1));
+		}
+		let mut bytes = vec![0u8; bits.len().div_ceil(8)];
+		for (n, &bit) in bits.iter().enumerate() {
+			bytes[n / 8] |= u8::from(bit) << (7 - n % 8);
+		}
+		bytes
+	}
+
+	/// An `mvd_lX` component reads within [-8192, 8191.75] luma samples and fails just past it
+	/// (7.4.5.1), on either axis.
+	#[test]
+	fn mvd_range() {
+		let read = |x, y| mvd(&mut BitReader::new(&se_pair(x, y)).unwrap());
+		assert_eq!(read(MVD_MIN, MVD_MAX), Ok([MVD_MIN, MVD_MAX]));
+		assert_eq!(read(MVD_MAX, MVD_MIN), Ok([MVD_MAX, MVD_MIN]));
+		assert_eq!(read(MVD_MIN - 1, 0), Err(Error::Range));
+		assert_eq!(read(MVD_MAX + 1, 0), Err(Error::Range));
+		assert_eq!(read(0, MVD_MIN - 1), Err(Error::Range));
+		assert_eq!(read(0, MVD_MAX + 1), Err(Error::Range));
+	}
 }

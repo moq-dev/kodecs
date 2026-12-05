@@ -32,8 +32,8 @@ pub enum Error {
 	Level,
 	/// The stream uses a feature the parser leaves out (slice groups, data partitions B and C, or
 	/// the SVC and MVC extensions), that `Sps::check_decoder_scope` finds outside the decoder's,
-	/// or that `Decoder` doesn't decode yet: CABAC, B, SP, and SI slices, data partition A,
-	/// weighted prediction, scaling matrices, and the 8x8 transform.
+	/// or that `Decoder` doesn't decode yet: SP and SI slices, data partition A, scaling
+	/// matrices, and the 8x8 transform.
 	#[cfg_attr(not(verus_keep_ghost), error("unsupported H.264 feature"))]
 	Unsupported,
 	/// A parameter set refers to one the parser has not seen.

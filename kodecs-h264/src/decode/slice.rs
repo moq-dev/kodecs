@@ -1,18 +1,29 @@
 //! Slice data (7.3.4): each macroblock parsed, predicted, and reconstructed into the picture.
 
+mod cabac;
+pub(super) mod inter;
+
+use super::cabac::Engine;
 use super::intra::{self, Edges};
 use super::macroblock::{self, Context, Kind, Mb, raster};
-use super::mc::{self, Kernels, PAD, Plane};
+use super::mc::{Kernels, PAD, Plane};
 use super::picture::Picture;
 use super::refs::Ref;
 use super::state::Mbs;
 use super::tables::chroma_qp;
 use super::transform;
-use crate::syntax::{BitReader, Error};
+use crate::syntax::{BitReader, Error, Level, SliceType, WeightTable};
 
-/// Each motion vector component's range in quarter samples: horizontal [-2048, 2047.75] and
-/// vertical [-512, 511.75] luma samples, the widest of any level (Table A-1).
-const MV_RANGE: [(i32, i32); 2] = [(-8192, 8191), (-2048, 2047)];
+/// How inter predictions are weighted (8.4.2.3).
+#[derive(Debug, Clone, Copy)]
+pub enum Weighting<'a> {
+	/// Bi-prediction averages, and single-list prediction copies.
+	Default,
+	/// The slice header's weights.
+	Explicit(&'a WeightTable),
+	/// Bi-prediction weighted by picture order distance (`weighted_bipred_idc` 2).
+	Implicit,
+}
 
 /// What decoding a slice's macroblocks needs.
 pub struct Slice<'a> {
@@ -22,10 +33,10 @@ pub struct Slice<'a> {
 	pub pic: &'a mut Picture,
 	/// The picture's per-macroblock state.
 	pub mbs: &'a mut Mbs,
-	/// `RefPicList0`, `None` where the list holds no picture.
-	pub refs: &'a [Option<Ref>],
-	/// A P slice, rather than an I slice.
-	pub p: bool,
+	/// `RefPicList0` and `RefPicList1`, `None` where a list holds no picture.
+	pub refs: [&'a [Option<Ref>]; 2],
+	/// I, P, or B.
+	pub kind: SliceType,
 	/// The slice's index into the picture's deblocking parameters.
 	pub index: u32,
 	/// `first_mb_in_slice`.
@@ -38,6 +49,22 @@ pub struct Slice<'a> {
 	pub constrained: bool,
 	/// `chroma_qp_index_offset` and `second_chroma_qp_index_offset`.
 	pub chroma_qp_offset: [i32; 2],
+	/// The current picture's `PicOrderCnt`.
+	pub poc: i32,
+	/// `direct_spatial_mv_pred_flag`.
+	pub direct_spatial: bool,
+	/// `direct_8x8_inference_flag`.
+	pub direct_8x8: bool,
+	/// The level's motion vector range, from [`mv_range`].
+	pub mv_range: [(i32, i32); 2],
+	/// How predictions are weighted.
+	pub weighting: Weighting<'a>,
+	/// `mb_qp_delta` of the previous macroblock in the slice, 0 where it had none.
+	pub last_qp_delta: i32,
+	/// CABAC's `Abs(mvd_lX)` of each 4x4 block of the current macroblock, saturated.
+	pub mvd_ctx: [[[u8; 2]; 16]; 2],
+	/// CABAC's 8x8 blocks of the current macroblock whose `ref_idx_lX` is above 0, by list.
+	pub ref_ctx: [u8; 2],
 }
 
 /// The macroblocks around the current one, by address, where available (6.4.9).
@@ -50,12 +77,21 @@ struct Around {
 	d: Option<usize>,
 }
 
-/// The current macroblock's motion so far: each 4x4 block's vector, raster order, and each 8x8
-/// block's reference index.
+/// The current macroblock's motion so far: each 4x4 block's vector by list, raster order, and
+/// each 8x8 block's reference index by list, -1 where unused.
 #[derive(Debug, Clone, Copy)]
 struct Motion {
-	mv: [[i32; 2]; 16],
-	ref_idx: [i8; 4],
+	mv: [[[i32; 2]; 16]; 2],
+	ref_idx: [[i8; 4]; 2],
+}
+
+impl Motion {
+	fn new() -> Self {
+		Self {
+			mv: [[[0; 2]; 16]; 2],
+			ref_idx: [[-1; 4]; 2],
+		}
+	}
 }
 
 /// `luma4x4BlkIdx` of the 4x4 block at (`x`, `y`) (6.4.13.1).
@@ -69,15 +105,26 @@ fn part8(x: usize, y: usize) -> usize {
 }
 
 impl Slice<'_> {
-	/// Decodes the slice data after the header in `r`, from macroblock `first`, returning the
+	/// Fails a motion vector outside the level's range.
+	fn check_mv(&self, mv: [i32; 2]) -> Result<(), Error> {
+		for (v, (min, max)) in mv.into_iter().zip(self.mv_range) {
+			if v < min || v > max {
+				return Err(Error::Range);
+			}
+		}
+		Ok(())
+	}
+
+	/// Decodes CAVLC slice data after the header in `r`, from macroblock `first`, returning the
 	/// address after its last macroblock.
-	pub fn decode(&mut self, r: &mut BitReader) -> Result<usize, Error> {
+	pub fn decode_cavlc(&mut self, r: &mut BitReader) -> Result<usize, Error> {
 		let width = self.mbs.width;
 		let total = width * self.height;
 		let mut addr = self.first;
 		let mut mb = Mb::new();
+		let inter = self.kind != SliceType::I;
 		loop {
-			if self.p {
+			if inter {
 				let run = r.read_ue()? as usize;
 				if run > total - addr {
 					return Err(Error::Range);
@@ -105,6 +152,53 @@ impl Slice<'_> {
 		Ok(addr)
 	}
 
+	/// Decodes CABAC slice data, which starts at byte `at` of `rbsp` after the header and its
+	/// alignment, from macroblock `first`, returning the address after its last macroblock.
+	pub fn decode_cabac(&mut self, rbsp: &[u8], at: usize, init_idc: u8) -> Result<usize, Error> {
+		let width = self.mbs.width;
+		let total = width * self.height;
+		let column = if self.kind == SliceType::I {
+			0
+		} else {
+			1 + usize::from(init_idc)
+		};
+		let mut e = Engine::new(rbsp, at, column, self.qp)?;
+		let mut addr = self.first;
+		let mut mb = Mb::new();
+		self.last_qp_delta = 0;
+		loop {
+			if addr >= total {
+				return Err(Error::Range);
+			}
+			let around = self.around(addr);
+			let skipped = match self.kind {
+				SliceType::I => false,
+				kind => {
+					let offset = if kind == SliceType::B { 24 } else { 11 };
+					let inc = [around.a, around.b]
+						.into_iter()
+						.filter(|n| n.is_some_and(|n| !self.mbs.skip[n]))
+						.count();
+					e.skip(offset, inc)
+				}
+			};
+			if skipped {
+				e.check_eof()?;
+				self.skip(addr)?;
+			} else {
+				self.parse_cabac(&mut e, &around, &mut mb)?;
+				e.check_eof()?;
+				self.reconstruct(&around, &mb)?;
+			}
+			addr += 1;
+			if e.terminate() {
+				break;
+			}
+		}
+		e.finish()?;
+		Ok(addr)
+	}
+
 	/// The neighbours of macroblock `addr` within the slice.
 	fn around(&self, addr: usize) -> Around {
 		let width = self.mbs.width;
@@ -119,7 +213,7 @@ impl Slice<'_> {
 		}
 	}
 
-	/// The neighbours' coefficient counts for parsing.
+	/// The neighbours' coefficient counts for CAVLC parsing.
 	fn context(&self, around: &Around) -> Context {
 		let mut left = [-1i8; 8];
 		let mut top = [-1i8; 8];
@@ -145,9 +239,11 @@ impl Slice<'_> {
 				}
 			}
 		}
+		let refs = |l: usize| self.refs[l].len() as u8;
 		Context {
-			p: self.p,
-			refs: self.refs.len() as u8,
+			p: self.kind != SliceType::I,
+			b: self.kind == SliceType::B,
+			refs: [refs(0), refs(1)],
 			left,
 			top,
 		}
@@ -155,53 +251,89 @@ impl Slice<'_> {
 
 	/// Whether intra prediction may read macroblock `n` (8.3.1.2 and its kin).
 	fn intra_ok(&self, n: Option<usize>) -> bool {
-		n.is_some_and(|n| !self.constrained || self.mbs.intra[n])
+		n.is_some_and(|n| !self.constrained || self.pic.motion.intra[n])
 	}
 
-	/// Records what the neighbours and the deblocking filter need of macroblock `addr`.
-	fn store(&mut self, addr: usize, kind: Kind, qp: i32, total: &[u8; 24], motion: &Motion, ids: [u64; 4]) {
+	/// Records what the neighbours, the deblocking filter, and later pictures need of macroblock
+	/// `addr`.
+	fn store(&mut self, addr: usize, mb: &Mb, qp: i32, motion: &Motion) {
+		let kind = mb.kind;
 		let mbs = &mut *self.mbs;
 		mbs.slice[addr] = self.index;
-		mbs.intra[addr] = kind.intra();
 		mbs.i4x4[addr] = kind == Kind::I4x4;
-		mbs.skip[addr] = kind == Kind::PSkip;
+		mbs.skip[addr] = kind == Kind::Skip;
+		mbs.direct[addr] = kind == Kind::Direct;
 		mbs.qp[addr] = if kind == Kind::Pcm { 0 } else { qp as i8 };
-		mbs.total[addr] = *total;
+		mbs.total[addr] = mb.total;
 		let mut coded = 0u16;
-		for (blk, &t) in total[..16].iter().enumerate() {
+		for (blk, &t) in mb.total[..16].iter().enumerate() {
 			coded |= u16::from(t > 0) << blk;
 		}
 		mbs.coded[addr] = coded;
-		for (out, mv) in mbs.mv[addr].iter_mut().zip(motion.mv) {
-			*out = [mv[0] as i16, mv[1] as i16];
+		let (cbp, chroma_mode, dc_coded) = match kind {
+			Kind::Pcm => (0x2f, 0, 7),
+			Kind::Skip => (0, 0, 0),
+			Kind::I4x4 | Kind::I16x16(_) => (mb.cbp, mb.chroma_mode, mb.dc_coded),
+			_ => (mb.cbp, 0, mb.dc_coded),
+		};
+		mbs.cbp[addr] = cbp;
+		mbs.chroma_mode[addr] = chroma_mode;
+		mbs.dc_coded[addr] = dc_coded;
+		mbs.mvd[addr] = self.mvd_ctx;
+		mbs.ref_ctx[addr] = self.ref_ctx;
+
+		let pic = &mut self.pic.motion;
+		pic.intra[addr] = kind.intra();
+		for l in 0..2 {
+			for (out, mv) in pic.mv[addr][l].iter_mut().zip(motion.mv[l]) {
+				*out = [mv[0] as i16, mv[1] as i16];
+			}
+			pic.ref_idx[addr][l] = motion.ref_idx[l];
+			for b8 in 0..4 {
+				let r = motion.ref_idx[l][b8];
+				pic.refs[addr][l][b8] = if r < 0 {
+					0
+				} else {
+					self.refs[l]
+						.get(r as usize)
+						.and_then(Option::as_ref)
+						.map_or(0, |r| r.id)
+				};
+			}
 		}
-		mbs.ref_idx[addr] = motion.ref_idx;
-		mbs.refs[addr] = ids;
 	}
 
-	/// Decodes a `P_Skip` macroblock (8.4.1.1).
+	/// Decodes a skipped macroblock: `P_Skip` (8.4.1.1) or `B_Skip` (8.4.1.2).
 	fn skip(&mut self, addr: usize) -> Result<(), Error> {
 		let around = self.around(addr);
-		let mut motion = Motion {
-			mv: [[0; 2]; 16],
-			ref_idx: [-1; 4],
-		};
-		let a = self.motion_at(&around, &motion, -1, 0, 0);
-		let b = self.motion_at(&around, &motion, 0, -1, 0);
-		let zero = match (a, b) {
-			(None, _) | (_, None) => true,
-			(Some(a), Some(b)) => (a.0 == 0 && a.1 == [0, 0]) || (b.0 == 0 && b.1 == [0, 0]),
-		};
-		let mv = if zero {
-			[0, 0]
+		let mut motion = Motion::new();
+		if self.kind == SliceType::B {
+			let mut spatial = None;
+			for b8 in 0..4 {
+				self.direct(&around, &mut motion, b8, &mut spatial)?;
+			}
+			self.predict_direct(addr, &motion, [true; 4])?;
 		} else {
-			self.mvp(&around, &motion, 0, 0, 4, 0, Shape::Other)
-		};
-		check_mv(mv)?;
-		motion.mv = [mv; 16];
-		motion.ref_idx = [0; 4];
-		let id = self.predict(&around, 0, 0, 4, 4, 0, mv)?;
-		self.store(addr, Kind::PSkip, self.qp, &[0; 24], &motion, [id; 4]);
+			let a = self.motion_at(&around, &motion, 0, -1, 0, 0);
+			let b = self.motion_at(&around, &motion, 0, 0, -1, 0);
+			let zero = match (a, b) {
+				(None, _) | (_, None) => true,
+				(Some(a), Some(b)) => (a.0 == 0 && a.1 == [0, 0]) || (b.0 == 0 && b.1 == [0, 0]),
+			};
+			let mv = if zero {
+				[0, 0]
+			} else {
+				self.mvp(&around, &motion, 0, 0, 0, 4, 0, Shape::Other)
+			};
+			self.check_mv(mv)?;
+			motion.mv[0] = [mv; 16];
+			motion.ref_idx[0] = [0; 4];
+			self.predict(addr, 0, 0, 4, 4, [0, -1], [mv, [0, 0]])?;
+		}
+		self.mvd_ctx = [[[0; 2]; 16]; 2];
+		self.ref_ctx = [0; 2];
+		self.last_qp_delta = 0;
+		self.store(addr, &Mb::new(), self.qp, &motion);
 		Ok(())
 	}
 
@@ -211,24 +343,21 @@ impl Slice<'_> {
 		if mb.kind != Kind::Pcm {
 			self.qp = (self.qp + mb.qp_delta + 52) % 52;
 		}
-		let mut motion = Motion {
-			mv: [[0; 2]; 16],
-			ref_idx: [-1; 4],
-		};
-		let mut ids = [0u64; 4];
+		self.last_qp_delta = mb.qp_delta;
+		let mut motion = Motion::new();
 		match mb.kind {
 			Kind::Pcm => self.pcm(addr, mb),
 			Kind::I4x4 => self.intra4x4(around, mb)?,
 			Kind::I16x16(mode) => self.intra16x16(around, mb, mode)?,
-			_ => ids = self.inter(around, mb, &mut motion)?,
+			_ => self.inter(around, mb, &mut motion)?,
 		}
 		if mb.kind.intra() && mb.kind != Kind::Pcm {
 			self.chroma_intra(around, mb.chroma_mode)?;
 		}
 		if mb.kind != Kind::Pcm {
-			self.chroma_residual(addr, mb);
+			self.chroma_residual(addr, mb)?;
 		}
-		self.store(addr, mb.kind, self.qp, &mb.total, &motion, ids);
+		self.store(addr, mb, self.qp, &motion);
 		Ok(())
 	}
 
@@ -304,7 +433,7 @@ impl Slice<'_> {
 			intra::pred4x4(&mut self.pic.planes[0], x0 + 4 * x, y0 + 4 * y, mode, edges)?;
 			if mb.total[at] > 0 {
 				let mut d = [0; 16];
-				transform::scale(&mb.luma[blk], 0, self.qp, None, &mut d);
+				transform::scale(&mb.luma[blk], 0, self.qp, None, &mut d)?;
 				add(&mut self.pic.planes[0], x0 + 4 * x, y0 + 4 * y, &d);
 			}
 		}
@@ -315,7 +444,7 @@ impl Slice<'_> {
 	/// `Intra4x4PredMode` of block `at` of neighbour `n` for prediction: `None` when the
 	/// neighbour forces DC (inter under constrained intra prediction), 2 when it is not `I_NxN`.
 	fn mode_of(&self, n: usize, at: usize) -> Option<u8> {
-		if self.constrained && !self.mbs.intra[n] {
+		if self.constrained && !self.pic.motion.intra[n] {
 			None
 		} else if self.mbs.i4x4[n] {
 			Some(self.mbs.modes[n][at])
@@ -335,14 +464,14 @@ impl Slice<'_> {
 		};
 		intra::pred16x16(&mut self.pic.planes[0], x0, y0, mode, edges)?;
 		let mut dc = [0; 16];
-		transform::luma_dc(&mb.dc, self.qp, &mut dc);
+		transform::luma_dc(&mb.dc, self.qp, &mut dc)?;
 		for blk in 0..16 {
 			let at = raster(blk);
 			if dc[at] == 0 && mb.total[at] == 0 {
 				continue;
 			}
 			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 1, self.qp, Some(dc[at]), &mut d);
+			transform::scale(&mb.luma[blk], 1, self.qp, Some(dc[at]), &mut d)?;
 			add(&mut self.pic.planes[0], x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
 		}
 		Ok(())
@@ -364,20 +493,20 @@ impl Slice<'_> {
 	}
 
 	/// Both chroma residuals (8.5.11).
-	fn chroma_residual(&mut self, addr: usize, mb: &Mb) {
+	fn chroma_residual(&mut self, addr: usize, mb: &Mb) -> Result<(), Error> {
 		if mb.cbp >> 4 == 0 {
-			return;
+			return Ok(());
 		}
 		let (x0, y0) = self.origin(addr);
 		for c in 0..2 {
 			let qpc = chroma_qp((self.qp + self.chroma_qp_offset[c]).clamp(0, 51));
-			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc);
+			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc)?;
 			for (blk, dc) in dc.into_iter().enumerate() {
 				if dc == 0 && mb.total[16 + 4 * c + blk] == 0 {
 					continue;
 				}
 				let mut d = [0; 16];
-				transform::scale(&mb.chroma_ac[c][blk], 1, qpc, Some(dc), &mut d);
+				transform::scale(&mb.chroma_ac[c][blk], 1, qpc, Some(dc), &mut d)?;
 				add(
 					&mut self.pic.planes[1 + c],
 					x0 / 2 + 4 * (blk % 2),
@@ -386,245 +515,22 @@ impl Slice<'_> {
 				);
 			}
 		}
+		Ok(())
 	}
 
-	/// An inter macroblock: each partition's motion vector, its prediction, then the luma
-	/// residual (8.4). Returns each 8x8 block's reference picture id.
-	fn inter(&mut self, around: &Around, mb: &Mb, motion: &mut Motion) -> Result<[u64; 4], Error> {
-		let mut ids = [0u64; 4];
-		// Each partition as (x, y, w, h) in 4x4 blocks, its reference index, its mvd, and its
-		// shape for directional prediction.
-		let mut parts = [Part::default(); 16];
-		let mut n = 0;
-		match mb.kind {
-			Kind::P16x16 => {
-				parts[0] = Part::new(0, 0, 4, 4, mb.ref_idx[0], mb.mvd[0][0], Shape::Other);
-				n = 1;
-			}
-			Kind::P16x8 => {
-				for (i, part) in parts.iter_mut().take(2).enumerate() {
-					*part = Part::new(0, 2 * i, 4, 2, mb.ref_idx[i], mb.mvd[i][0], Shape::Wide(i));
-				}
-				n = 2;
-			}
-			Kind::P8x16 => {
-				for (i, part) in parts.iter_mut().take(2).enumerate() {
-					*part = Part::new(2 * i, 0, 2, 4, mb.ref_idx[i], mb.mvd[i][0], Shape::Tall(i));
-				}
-				n = 2;
-			}
-			_ => {
-				for i in 0..4 {
-					let (bx, by) = (2 * (i % 2), 2 * (i / 2));
-					let r = mb.ref_idx[i];
-					for s in 0..macroblock::sub_partitions(mb.sub[i]) {
-						let (sx, sy, w, h) = match mb.sub[i] {
-							0 => (0, 0, 2, 2),
-							1 => (0, s, 2, 1),
-							2 => (s, 0, 1, 2),
-							_ => (s % 2, s / 2, 1, 1),
-						};
-						parts[n] = Part::new(bx + sx, by + sy, w, h, r, mb.mvd[i][s], Shape::Other);
-						n += 1;
-					}
-				}
-			}
-		}
-		for &Part {
-			x,
-			y,
-			w,
-			h,
-			r,
-			mvd,
-			shape,
-		} in &parts[..n]
-		{
-			let mvp = self.mvp(around, motion, x, y, w, r.into(), shape);
-			let mv = [mvp[0] + mvd[0], mvp[1] + mvd[1]];
-			check_mv(mv)?;
-			for by in y..y + h {
-				for bx in x..x + w {
-					motion.mv[bx + 4 * by] = mv;
-				}
-			}
-			for by in (y..y + h).step_by(2) {
-				for bx in (x..x + w).step_by(2) {
-					motion.ref_idx[part8(bx, by)] = r as i8;
-				}
-			}
-			let id = self.predict(around, x, y, w, h, r, mv)?;
-			for by in (y..y + h).step_by(2) {
-				for bx in (x..x + w).step_by(2) {
-					ids[part8(bx, by)] = id;
-				}
-			}
-		}
-
-		let (x0, y0) = self.origin(around.addr);
+	/// The luma residual of an inter macroblock.
+	fn inter_residual(&mut self, addr: usize, mb: &Mb) -> Result<(), Error> {
+		let (x0, y0) = self.origin(addr);
 		for blk in 0..16 {
 			let at = raster(blk);
 			if mb.total[at] == 0 {
 				continue;
 			}
 			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 0, self.qp, None, &mut d);
+			transform::scale(&mb.luma[blk], 0, self.qp, None, &mut d)?;
 			add(&mut self.pic.planes[0], x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
 		}
-		Ok(ids)
-	}
-
-	/// The motion of the 4x4 block at (`x`, `y`) relative to the current macroblock, which may
-	/// lie in a neighbour (6.4.11.7): `None` when unavailable, a reference index of -1 with a
-	/// zero vector when intra. `start` is the current partition's first `luma4x4BlkIdx`, before
-	/// which the current macroblock's blocks are decoded.
-	fn motion_at(&self, around: &Around, motion: &Motion, x: isize, y: isize, start: usize) -> Option<(i32, [i32; 2])> {
-		let (n, bx, by) = match (x < 0, y < 0, x >= 4) {
-			(true, true, _) => (around.d?, 3, 3),
-			(true, false, _) => (around.a?, 3, y as usize),
-			(false, true, false) => (around.b?, x as usize, 3),
-			(false, true, true) => (around.c?, 0, 3),
-			(false, false, true) => return None,
-			(false, false, false) => {
-				let (x, y) = (x as usize, y as usize);
-				if blk_index(x, y) >= start {
-					return None;
-				}
-				return Some((motion.ref_idx[part8(x, y)].into(), motion.mv[x + 4 * y]));
-			}
-		};
-		if self.mbs.intra[n] {
-			return Some((-1, [0, 0]));
-		}
-		let mv = self.mbs.mv[n][bx + 4 * by];
-		Some((self.mbs.ref_idx[n][part8(bx, by)].into(), [mv[0].into(), mv[1].into()]))
-	}
-
-	/// The motion vector predictor of the partition `w` 4x4 blocks wide at (`x`, `y`) with
-	/// reference index `r` (8.4.1.3).
-	#[allow(clippy::too_many_arguments, reason = "a partition's geometry and reference")]
-	fn mvp(&self, around: &Around, motion: &Motion, x: usize, y: usize, w: usize, r: i32, shape: Shape) -> [i32; 2] {
-		let start = blk_index(x, y);
-		let (xi, yi) = (x as isize, y as isize);
-		let a = self.motion_at(around, motion, xi - 1, yi, start);
-		let b = self.motion_at(around, motion, xi, yi - 1, start);
-		let c = self
-			.motion_at(around, motion, xi + w as isize, yi - 1, start)
-			.or_else(|| self.motion_at(around, motion, xi - 1, yi - 1, start));
-		let unavailable = (-1, [0, 0]);
-		let (ra, rb, rc) = (
-			a.unwrap_or(unavailable),
-			b.unwrap_or(unavailable),
-			c.unwrap_or(unavailable),
-		);
-		let directional = match shape {
-			Shape::Wide(0) => Some(rb),
-			Shape::Wide(_) | Shape::Tall(0) => Some(ra),
-			Shape::Tall(_) => Some(rc),
-			Shape::Other => None,
-		};
-		if let Some((nr, mv)) = directional
-			&& nr == r
-		{
-			return mv;
-		}
-		// With neither B nor C available, A stands in for both (8.4.1.3.1).
-		let (rb, rc) = if b.is_none() && c.is_none() && a.is_some() {
-			(ra, ra)
-		} else {
-			(rb, rc)
-		};
-		let matches = [ra, rb, rc].iter().filter(|n| n.0 == r).count();
-		if matches == 1 {
-			return [ra, rb, rc].into_iter().find(|n| n.0 == r).map_or([0, 0], |n| n.1);
-		}
-		let median = |i: usize| {
-			let (p, q, s) = (ra.1[i], rb.1[i], rc.1[i]);
-			p.max(q).min(p.min(q).max(s))
-		};
-		[median(0), median(1)]
-	}
-
-	/// Predicts the partition of `w` by `h` 4x4 blocks at (`x`, `y`) from reference `r` with
-	/// motion vector `mv`, luma and chroma (8.4.2), returning the reference's id.
-	#[allow(clippy::too_many_arguments, reason = "a partition's geometry and motion")]
-	fn predict(
-		&mut self,
-		around: &Around,
-		x: usize,
-		y: usize,
-		w: usize,
-		h: usize,
-		r: u8,
-		mv: [i32; 2],
-	) -> Result<u64, Error> {
-		let reference = self
-			.refs
-			.get(r as usize)
-			.and_then(Option::as_ref)
-			.ok_or(Error::Reference)?;
-		let (x0, y0) = self.origin(around.addr);
-		let (lx, ly) = (x0 + 4 * x, y0 + 4 * y);
-		let luma = &mut self.pic.planes[0];
-		let stride = luma.stride;
-		let at = (ly + PAD) * stride + lx + PAD;
-		mc::predict(
-			self.kernels,
-			&mut luma.data[at..],
-			stride,
-			&reference.pic.planes[0],
-			lx,
-			ly,
-			4 * w,
-			4 * h,
-			mv[0],
-			mv[1],
-		);
-		for c in 1..3 {
-			chroma(
-				&mut self.pic.planes[c],
-				&reference.pic.planes[c],
-				lx / 2,
-				ly / 2,
-				2 * w,
-				2 * h,
-				mv,
-			);
-		}
-		Ok(reference.id)
-	}
-}
-
-/// One motion partition, in 4x4 blocks: its origin and size, `ref_idx_l0`, `mvd_l0`, and shape.
-#[derive(Debug, Clone, Copy)]
-struct Part {
-	x: usize,
-	y: usize,
-	w: usize,
-	h: usize,
-	r: u8,
-	mvd: [i32; 2],
-	shape: Shape,
-}
-
-impl Default for Part {
-	fn default() -> Self {
-		Self::new(0, 0, 0, 0, 0, [0; 2], Shape::Other)
-	}
-}
-
-impl Part {
-	#[allow(clippy::too_many_arguments, reason = "a partition's fields, in order")]
-	fn new(x: usize, y: usize, w: usize, h: usize, r: u8, mvd: [i32; 2], shape: Shape) -> Self {
-		Self {
-			x,
-			y,
-			w,
-			h,
-			r,
-			mvd,
-			shape,
-		}
+		Ok(())
 	}
 }
 
@@ -639,14 +545,15 @@ enum Shape {
 	Other,
 }
 
-/// Fails a motion vector outside every level's range.
-fn check_mv(mv: [i32; 2]) -> Result<(), Error> {
-	for (v, (min, max)) in mv.into_iter().zip(MV_RANGE) {
-		if v < min || v > max {
-			return Err(Error::Range);
-		}
+/// The motion vector range of a level, horizontal then vertical, in quarter samples (Table A-1,
+/// A.3.1): [-8192, 8191.75] luma samples on both axes at levels 6 and up. Below, horizontal
+/// [-2048, 2047.75] and vertical [-512, 511.75], the vertical range of levels 3.1 and up, which
+/// lower levels narrow but the decoder doesn't hold them to.
+pub fn mv_range(level: Level) -> [(i32, i32); 2] {
+	match level {
+		Level::L6 | Level::L6_1 | Level::L6_2 => [(-32768, 32767); 2],
+		_ => [(-8192, 8191), (-2048, 2047)],
 	}
-	Ok(())
 }
 
 /// Adds a scaled 4x4 block's inverse transform to the prediction at (`x`, `y`) of `plane`.
@@ -654,27 +561,4 @@ fn add(plane: &mut Plane, x: usize, y: usize, d: &[i32; 16]) {
 	let stride = plane.stride;
 	let at = (y + PAD) * stride + x + PAD;
 	transform::add4x4(d, &mut plane.data[at..], stride);
-}
-
-/// 4:2:0 chroma sample interpolation (8.4.2.2.2): the `w` by `h` block at (`x`, `y`) of `dst`
-/// from `src`, displaced by the luma vector `mv`, in eighth chroma samples.
-pub(super) fn chroma(dst: &mut Plane, src: &Plane, x: usize, y: usize, w: usize, h: usize, mv: [i32; 2]) {
-	let (fx, fy) = (mv[0] & 7, mv[1] & 7);
-	let (ix, iy) = (x as i32 + (mv[0] >> 3), y as i32 + (mv[1] >> 3));
-	let (maxx, maxy) = (src.width as i32 - 1, src.height as i32 - 1);
-	let sample = |sx: i32, sy: i32| -> i32 {
-		let (sx, sy) = (sx.clamp(0, maxx) as usize, sy.clamp(0, maxy) as usize);
-		src.data[(sy + PAD) * src.stride + sx + PAD].into()
-	};
-	for by in 0..h {
-		let row = (y + by + PAD) * dst.stride + x + PAD;
-		for bx in 0..w {
-			let (sx, sy) = (ix + bx as i32, iy + by as i32);
-			let v = (8 - fx) * (8 - fy) * sample(sx, sy)
-				+ fx * (8 - fy) * sample(sx + 1, sy)
-				+ (8 - fx) * fy * sample(sx, sy + 1)
-				+ fx * fy * sample(sx + 1, sy + 1);
-			dst.data[row + bx] = ((v + 32) >> 6) as u8;
-		}
-	}
 }

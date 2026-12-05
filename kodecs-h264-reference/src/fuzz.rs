@@ -4,7 +4,7 @@
 //! H.264 leaves error concealment unspecified, so decoders may differ on a corrupt stream. The
 //! candidate, kodecs-h264's decoder, is compared where it and the reference, FFmpeg failing on
 //! every error it detects, both decode the stream, and the stream keeps to the tools
-//! kodecs-h264 decodes ([`in_baseline`]), which FFmpeg's are wider than; otherwise the
+//! kodecs-h264 decodes ([`in_main`]), which FFmpeg's are wider than; otherwise the
 //! candidate need only return pictures or an error without panicking.
 //!
 //! The candidate may fail where the reference decodes: it refuses spec violations FFmpeg
@@ -13,7 +13,7 @@
 //! tests check that it decodes every valid stream.
 
 use kodecs_h264_harness::kodecs::Kodecs;
-use kodecs_h264_harness::{Decoder, Result, access_units, in_baseline};
+use kodecs_h264_harness::{Decoder, Result, access_units, in_main};
 
 use crate::ffmpeg::Ffmpeg;
 
@@ -58,7 +58,7 @@ pub fn decode(decoder: &mut dyn Decoder, stream: &[u8]) -> Result<Vec<Decoded>> 
 pub fn differential(data: &[u8]) {
 	// Run on every input, so a panic out of scope still fails.
 	let candidate = decode(&mut Kodecs::new(), data);
-	if !in_baseline(data) {
+	if !in_main(data) {
 		return;
 	}
 	let Ok(candidate) = candidate else {

@@ -70,7 +70,8 @@ fetch-tests:
 	grep -v -e '^clip-' -e '^source-' inputs.txt | just fetch -
 
 # Fetch every input but the clips' raw sources (500 MB of y4m), which only
-# kodecs-h264-harness/clips/encode.sh reads; `just fetch` gets them too.
+# kodecs-h264-harness/clips/encode.sh and kodecs-h264-reference's encoders read; `just fetch` gets
+# them too.
 [private]
 fetch-decoders:
 	#!/usr/bin/env bash
@@ -115,15 +116,21 @@ test: fetch-tests
 	cargo test --all-targets --all-features --locked
 	cargo test --doc --all-features --locked
 
-# Lint and test kodecs-h264-reference, which loads OpenH264 and binds libavcodec, so the merge
-# queue leaves it to this recipe and the nightly: it checks both against the conformance
-# streams, cross-checks them on the benchmark clips, and replays the differential fuzz target's
-# corpus, in the flake's .#reference shell,
-# which alone builds OpenH264.
-reference: fetch-decoders
-	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --locked -- -D warnings
-	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --locked
-	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --locked
+# Lint and test kodecs-h264-reference, which loads OpenH264 and links libavcodec, x264, and
+# libvmaf, so the merge queue leaves it to this recipe and the nightly: it checks both decoders
+# against the conformance streams, cross-checks them on the benchmark clips, replays the
+# differential fuzz target's corpus, and checks every reference encoder's streams on the raw
+# sources against its reconstruction, in the flake's .#reference shell, which alone builds
+# OpenH264.
+reference: fetch
+	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
+	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
+	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --all-features --locked
+
+# Print each reference encoder's BD-rate against x264 `medium`, by PSNR, SSIM, and VMAF, on every
+# raw source, which swole would recompute in each of its passes as `just bench` setup.
+compression: fetch
+	nix develop .#reference --command cargo run --release --locked -p kodecs-h264-reference --example compression
 
 # Stream kodecs-v4l's V4L2 capture through the kernel's vivid
 # virtual camera (`sudo modprobe vivid` first); without one the tests fail.
@@ -233,24 +240,25 @@ verify:
 		--target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
 # Prove kodecs-h264's scalar transforms, deblocking filter, and interpolation match the spec's
-# equations with Kani, in the flake's .#kani shell. Kani's bundle is packaged for x86_64 Linux
-# only, so elsewhere this skips, saying so, and the merge queue proves it.
-kani:
+# equations with Kani, in the flake's .#kani shell, `jobs` harnesses at once. Over an hour of
+# CPU, so the Nightly runs it rather than the merge queue. Kani's bundle is packaged for x86_64
+# Linux only, so elsewhere this skips, saying so.
+kani jobs="8":
 	#!/usr/bin/env bash
 	set -euo pipefail
 	if [ "$(uname -sm)" != "Linux x86_64" ]; then
-		echo "just kani: skipped, as nix/kani.nix packages Kani for x86_64 Linux only; the merge queue runs it" >&2
+		echo "just kani: skipped, as nix/kani.nix packages Kani for x86_64 Linux only; the Nightly runs it" >&2
 		exit 0
 	fi
 	target=$(realpath -m -- "${CARGO_TARGET_DIR:-target}")
 	# cargo-kani, not `cargo kani`: the .#kani shell has no Cargo of its own for a shim to find.
 	cd kodecs-h264
-	# Over an hour of CPU in all, so the harnesses run in parallel, eight at once: each takes
-	# up to 1.5 GB, and more at once can exhaust a shared host's memory.
-	nix develop ..#kani --command cargo-kani --jobs 8 --output-format terse --target-dir "$target/kani"
+	# Each harness takes up to 1.5 GB, so the default of eight at once leaves a shared host's
+	# memory alone; a host's every core can exhaust it.
+	nix develop ..#kani --command cargo-kani --jobs {{ jobs }} --output-format terse --target-dir "$target/kani"
 
 # The gate the merge queue runs (queue-build.yml); run it before pushing.
-ci: check test verify kani
+ci: check test verify
 
 # Fix what the checks can fix themselves.
 fix: fetch-builds

@@ -5,7 +5,7 @@
 For recordings and video on demand, where latency doesn't matter, kodecs-h264's
 encoder trades latency for compression: B-frames, lookahead, macroblock-tree
 rate control, and rate-distortion optimized decisions. On the
-[encoder harness](/quest/m2/kodecs-h264/harness.md), its BD-rate is reported
+[encoder harness](/kodecs-h264-reference/README.md), its BD-rate is reported
 against x264's `veryfast` and `medium` presets (without `zerolatency`) at
 matched speed. The real-time path is unchanged: every child's tool is off in
 the real-time configuration, and its latency doesn't regress.

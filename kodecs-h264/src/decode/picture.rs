@@ -102,6 +102,68 @@ pub struct Picture {
 	pub(super) crop: [usize; 4],
 	/// The tag of the first NAL unit of its access unit.
 	pub(super) tag: u64,
+	/// Its macroblocks' motion, for direct prediction in later B pictures.
+	pub(super) motion: Motion,
+}
+
+/// The motion of each macroblock of a picture: what the deblocking filter compares, and what
+/// direct prediction in a later B picture reads from it as the co-located picture (8.4.1.2.1).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[derive(Debug)]
+pub struct Motion {
+	/// Whether each macroblock is intra predicted.
+	pub intra: Vec<bool>,
+	/// The list 0 and list 1 motion vector of each 4x4 block, in raster order.
+	pub mv: Vec<[[[i16; 2]; 16]; 2]>,
+	/// `refIdxL0` and `refIdxL1` of each 8x8 block, -1 where the block doesn't use the list.
+	pub ref_idx: Vec<[[i8; 4]; 2]>,
+	/// The id of the picture each 8x8 block predicts from through each list, 0 where it doesn't
+	/// use the list: the deblocking filter and temporal direct prediction compare pictures
+	/// rather than indices.
+	pub refs: Vec<[[u64; 4]; 2]>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Motion {
+	/// No macroblocks yet.
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+	pub fn new() -> Self {
+		Self {
+			intra: Vec::new(),
+			mv: Vec::new(),
+			ref_idx: Vec::new(),
+			refs: Vec::new(),
+		}
+	}
+}
+
+// Verus can't see into the opaque type, so the derived impl, which it can, is written out.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Clone for Motion {
+	#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+	fn clone(&self) -> Self {
+		Self {
+			intra: self.intra.clone(),
+			mv: self.mv.clone(),
+			ref_idx: self.ref_idx.clone(),
+			refs: self.refs.clone(),
+		}
+	}
+}
+
+impl Motion {
+	/// Sizes every array for `n` macroblocks.
+	pub fn reset(&mut self, n: usize) {
+		self.intra.clear();
+		self.intra.resize(n, false);
+		self.mv.clear();
+		self.mv.resize(n, [[[0; 2]; 16]; 2]);
+		self.ref_idx.clear();
+		self.ref_idx.resize(n, [[-1; 4]; 2]);
+		self.refs.clear();
+		self.refs.resize(n, [[0; 4]; 2]);
+	}
 }
 
 /// One plane of a [`Picture`], cropped.
@@ -135,6 +197,7 @@ impl Picture {
 			],
 			crop: format.crop,
 			tag,
+			motion: Motion::new(),
 		}
 	}
 

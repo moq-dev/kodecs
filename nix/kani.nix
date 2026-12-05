@@ -26,7 +26,7 @@ let
   };
   asset =
     assets.${pkgs.stdenv.hostPlatform.system}
-      or (throw "kani.nix packages Kani for x86_64 Linux only, which the merge queue runs");
+      or (throw "kani.nix packages Kani for x86_64 Linux only, which the Nightly runs");
 in
 pkgs.stdenv.mkDerivation {
   pname = "kani";

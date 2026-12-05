@@ -1,4 +1,5 @@
-//! The decoder: Constrained Baseline (CAVLC, I and P slices) for progressive 8-bit 4:2:0.
+//! The decoder: Main profile (CAVLC and CABAC, I, P, and B slices, weighted prediction) for
+//! progressive 8-bit 4:2:0.
 //!
 //! Verus proves the modules outside `verus_keep_ghost`'s gate: the residual and macroblock
 //! parsers, reference picture management, picture sizing, and motion compensation's kernel
@@ -18,6 +19,8 @@ mod picture;
 mod refs;
 mod tables;
 
+#[cfg(not(verus_keep_ghost))]
+mod cabac;
 #[cfg(not(verus_keep_ghost))]
 mod deblock;
 #[cfg(not(verus_keep_ghost))]

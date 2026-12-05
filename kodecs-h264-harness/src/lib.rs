@@ -1,24 +1,33 @@
 #![warn(missing_docs)]
 
-//! Checks H.264 decoders against the ITU-T H.264.1 conformance streams.
+//! Checks H.264 decoders against the ITU-T H.264.1 conformance streams, and H.264 encoders
+//! against their own reconstruction.
 //!
 //! Every decoder sits behind [`Decoder`], kodecs-h264's own as [`kodecs::Kodecs`].
 //! [`conformance`] decodes each conformance stream and fails on the first picture that differs
 //! from the stream's reference output. [`clip`] reads the streams the benchmarks decode, real
-//! camera and screen captures among them. The reference
-//! decoders (OpenH264 and FFmpeg), the differential fuzz body, and the benchmarks live in
-//! `kodecs-h264-reference`, outside the merge queue's build.
+//! camera and screen captures among them.
+//!
+//! Every encoder sits behind [`Encoder`]. [`source`] reads the raw captures they take,
+//! [`encode`] checks that each decoder decodes their streams to the encoder's reconstruction, and
+//! [`metrics`] measures their quality and BD-rate. The reference decoders (OpenH264 and FFmpeg),
+//! the reference encoders (x264 and OpenH264), VMAF, the differential fuzz body, and the
+//! benchmarks live in `kodecs-h264-reference`, outside the merge queue's build.
 
 pub mod clip;
 pub mod conformance;
+pub mod encode;
 mod error;
 mod inputs;
 pub mod kodecs;
+pub mod metrics;
 mod scope;
+pub mod source;
 mod split;
 
+pub use encode::Encoder;
 pub use error::{Error, Result};
-pub use scope::{in_baseline, in_scope};
+pub use scope::{in_main, in_scope};
 pub use split::{AccessUnit, AccessUnits, access_units};
 
 /// An H.264 decoder fed one access unit at a time.

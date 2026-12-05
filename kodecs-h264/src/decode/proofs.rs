@@ -27,10 +27,21 @@ fn clip1(z: i32) -> i32 {
 	clip3(0, 255, z)
 }
 
-/// A 16-bit signed value, the range 8.5 bounds transform coefficients to, which holds every
-/// level CAVLC's `level_prefix` of at most 15 codes.
+/// Whether `v` is within 16 bits, the range a conforming stream keeps scaled coefficients and
+/// the transforms' values within (8.5).
+fn fits(v: i32) -> bool {
+	(-(1 << 15)..1 << 15).contains(&v)
+}
+
+/// A 16-bit signed value, the range 8.5 bounds scaled coefficients to.
 fn i16_range() -> i32 {
-	kani::any_where(|v: &i32| (-(1 << 15)..1 << 15).contains(v))
+	kani::any_where(|v: &i32| fits(*v))
+}
+
+/// A coefficient level an 8-bit stream may code, within `-2^15..=2^15` (7.4.5.3.3): CAVLC's
+/// `level_prefix` of at most 15 codes stays inside it, and CABAC reaches both ends.
+fn level() -> i32 {
+	kani::any_where(|v: &i32| (-(1 << 15)..=1 << 15).contains(v))
 }
 
 /// The matrix `v` (8-253).
@@ -80,10 +91,11 @@ const ZIGZAG: [(usize, usize); 16] = [
 	(3, 3),
 ];
 
-/// Scaling a 4x4 block at `qp` (8.5.8, 8-264 and 8-265's later form) matches for every 16-bit level, both
-/// for the whole scan and for the AC scan with a DC coded apart.
+/// Scaling a 4x4 block at `qp` (8.5.8, 8-264 and 8-265's later form) matches for every level,
+/// both for the whole scan and for the AC scan with a DC coded apart, and is refused exactly
+/// when a scaled coefficient leaves 16 bits.
 fn scale(qp: i32) {
-	let levels: [i32; 16] = core::array::from_fn(|_| i16_range());
+	let levels: [i32; 16] = core::array::from_fn(|_| level());
 	for first in 0..2 {
 		// A block whose DC was coded apart, Intra16x16 or chroma, starts its scan at 1.
 		let dc: Option<i32> = if first == 1 { Some(kani::any()) } else { None };
@@ -92,10 +104,11 @@ fn scale(qp: i32) {
 			c[i][j] = levels[idx - first];
 		}
 		let mut out = [0; 16];
-		transform::scale(&levels, first, qp, dc, &mut out);
+		let result = transform::scale(&levels, first, qp, dc, &mut out);
+		let mut want = [0; 16];
 		for i in 0..4 {
 			for j in 0..4 {
-				let d = match dc {
+				want[4 * i + j] = match dc {
 					Some(dc) if i == 0 && j == 0 => dc,
 					_ => {
 						let product = c[i][j] * level_scale(qp as usize % 6, i, j);
@@ -106,8 +119,14 @@ fn scale(qp: i32) {
 						}
 					}
 				};
-				assert_eq!(out[4 * i + j], d);
 			}
+		}
+		// The DC coded apart was already checked where it was derived.
+		if want.iter().skip(first).all(|&d| fits(d)) {
+			assert!(result.is_ok());
+			assert_eq!(out, want);
+		} else {
+			assert!(result.is_err());
 		}
 	}
 }
@@ -149,10 +168,10 @@ fn add4x4() {
 }
 
 /// The Intra16x16 luma DC transform and scaling at `qp` (8-254, then 8-255 and 8-256's later
-/// form) match for every
-/// 16-bit level, without assuming 8.5.6's range on `f` or `dcY`.
+/// form) match for every level, refused exactly when a `dcY` leaves 16 bits, without assuming
+/// 8.5.6's range on `f`.
 fn luma_dc(qp: i32) {
-	let levels: [i32; 16] = core::array::from_fn(|_| i16_range());
+	let levels: [i32; 16] = core::array::from_fn(|_| level());
 	let mut c = [[0i32; 4]; 4];
 	for (idx, &(i, j)) in ZIGZAG.iter().enumerate() {
 		c[i][j] = levels[idx];
@@ -161,17 +180,21 @@ fn luma_dc(qp: i32) {
 	// `A (c A)`: in the code's order, as SAT cannot prove two adder trees equal in time.
 	let f = mul4(&A, &mul4(&c, &A));
 	let mut dc = [0; 16];
-	transform::luma_dc(&levels, qp, &mut dc);
+	let result = transform::luma_dc(&levels, qp, &mut dc);
 	let scale = level_scale(qp as usize % 6, 0, 0);
-	for i in 0..4 {
-		for j in 0..4 {
-			let want = if qp >= 36 {
-				(f[i][j] * scale) << (qp / 6 - 6)
-			} else {
-				(f[i][j] * scale + (1 << (5 - qp / 6))) >> (6 - qp / 6)
-			};
-			assert_eq!(dc[4 * i + j], want);
+	let want: [i32; 16] = core::array::from_fn(|at| {
+		let f = f[at / 4][at % 4];
+		if qp >= 36 {
+			(f * scale) << (qp / 6 - 6)
+		} else {
+			(f * scale + (1 << (5 - qp / 6))) >> (6 - qp / 6)
 		}
+	});
+	if want.iter().all(|&v| fits(v)) {
+		assert!(result.is_ok());
+		assert_eq!(dc, want);
+	} else {
+		assert!(result.is_err());
 	}
 }
 
@@ -180,25 +203,30 @@ fn mul4(a: &[[i32; 4]; 4], b: &[[i32; 4]; 4]) -> [[i32; 4]; 4] {
 	core::array::from_fn(|i| core::array::from_fn(|j| (0..4).map(|k| a[i][k] * b[k][j]).sum()))
 }
 
-/// The chroma DC transform and scaling at `qp` (8-257, then 8-258 and 8-259's later form) match for every 16-bit level
-/// under 8.5.7's 16-bit range on `f` and `dcC`: past it the code's 32-bit product can overflow.
+/// The chroma DC transform and scaling at `qp` (8-257, then 8-258 and 8-259's later form) match
+/// for every level, refused exactly when a `dcC` leaves 16 bits. The model computes in `i64`,
+/// as the code does, since `f` times the scale can pass `i32` before the shift.
 fn chroma_dc(qp: i32) {
-	let levels: [i32; 4] = core::array::from_fn(|_| i16_range());
+	let levels: [i32; 4] = core::array::from_fn(|_| level());
 	let c = [[levels[0], levels[1]], [levels[2], levels[3]]];
 	let a = [[1, 1], [1, -1]];
 	let ac: [[i32; 2]; 2] = core::array::from_fn(|i| core::array::from_fn(|j| a[i][0] * c[0][j] + a[i][1] * c[1][j]));
 	let f: [[i32; 2]; 2] = core::array::from_fn(|i| core::array::from_fn(|j| ac[i][0] * a[0][j] + ac[i][1] * a[1][j]));
-	let fits = |v: i32| (-(1 << 15)..1 << 15).contains(&v);
-	kani::assume(f.iter().flatten().all(|&v| fits(v)));
-	let scale = level_scale(qp as usize % 6, 0, 0);
-	let want = f.map(|row| row.map(|f| ((f * scale) << (qp / 6)) >> 5));
-	kani::assume(want.iter().flatten().all(|&v| fits(v)));
-	let dc = transform::chroma_dc(&levels, qp);
-	for i in 0..2 {
-		for j in 0..2 {
-			assert_eq!(dc[2 * i + j], want[i][j]);
+	let scale = i64::from(level_scale(qp as usize % 6, 0, 0));
+	let want = f.map(|row| row.map(|f| ((i64::from(f) * scale) << (qp / 6)) >> 5));
+	let want = [want[0][0], want[0][1], want[1][0], want[1][1]];
+	match transform::chroma_dc(&levels, qp) {
+		Ok(dc) => {
+			assert!(want.iter().all(|&v| fits_i64(v)));
+			assert_eq!(dc.map(i64::from), want);
 		}
+		Err(_) => assert!(!want.iter().all(|&v| fits_i64(v))),
 	}
+}
+
+/// [`fits`] for an `i64`.
+fn fits_i64(v: i64) -> bool {
+	(-(1 << 15)..1 << 15).contains(&v)
 }
 
 /// One harness per QP for each scaling check: one formula over every QP is too large for
@@ -470,7 +498,7 @@ fn chroma_interpolation() {
 	}
 	let at =
 		|x: i32, y: i32| i32::from(samples[clip3(0, N as i32 - 1, y) as usize][clip3(0, N as i32 - 1, x) as usize]);
-	let mut dst = Plane::new(N, N);
+	let mut dst = [0u8; N * N];
 	// Symbolic, not a loop over each: 64 unrolled passes over two padded planes exhaust CBMC.
 	let (fx, fy): (i32, i32) = (
 		kani::any_where(|f| (0..8).contains(f)),
@@ -478,7 +506,7 @@ fn chroma_interpolation() {
 	);
 	let ix: i32 = kani::any_where(|v| (-3..=3).contains(v));
 	let iy: i32 = kani::any_where(|v| (-3..=3).contains(v));
-	slice::chroma(&mut dst, &src, 0, 0, N, N, [8 * ix + fx, 8 * iy + fy]);
+	slice::inter::chroma(&mut dst, N, &src, 0, 0, N, N, [8 * ix + fx, 8 * iy + fy]);
 	for y in 0..N {
 		for x in 0..N {
 			let (xi, yi) = (ix + x as i32, iy + y as i32);
@@ -487,7 +515,7 @@ fn chroma_interpolation() {
 				+ (8 - fx) * fy * at(xi, yi + 1)
 				+ fx * fy * at(xi + 1, yi + 1)
 				+ 32) >> 6;
-			assert_eq!(i32::from(dst.data[(y + PAD) * dst.stride + x + PAD]), want);
+			assert_eq!(i32::from(dst[y * N + x]), want);
 		}
 	}
 }
