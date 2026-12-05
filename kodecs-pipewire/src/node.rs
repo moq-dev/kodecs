@@ -28,7 +28,6 @@ pub struct Node {
 }
 
 impl Node {
-	// TODO: add non-local version when we'll bind pw_thread_loop_start()
 	#[must_use = "Use the builder to register event callbacks"]
 	pub fn add_listener_local(&self) -> NodeListenerLocalBuilder<'_> {
 		NodeListenerLocalBuilder {

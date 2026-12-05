@@ -57,7 +57,6 @@ pub mod proxy;
 pub mod registry;
 pub mod spa;
 pub mod stream;
-pub mod thread_loop;
 pub mod types;
 
 mod error;
