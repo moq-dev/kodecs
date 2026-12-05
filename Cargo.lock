@@ -1208,9 +1208,9 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swole"
-version = "0.1.2"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "067f1ae7b308f0682d7f9b164ee1e74846fd626c25911d6da2ff60b938213865"
+checksum = "606489dcbfcce9e33b33c0d48f0bc90b732fdae3c47c7f396cdf74f6369d2a58"
 dependencies = [
  "inventory",
  "swole-macros",
@@ -1218,9 +1218,9 @@ dependencies = [
 
 [[package]]
 name = "swole-macros"
-version = "0.1.2"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "232d5bc7bb00b56cbf65d44376fd0fddfe4efb2760383a4cf6a81be4290b200a"
+checksum = "2e51bae6f5d8d86484244c575a6a4993f4f87dccb0438e1d2b92e91f76a0ec25"
 dependencies = [
  "proc-macro2",
  "quote",
