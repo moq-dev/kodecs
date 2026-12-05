@@ -1,7 +1,7 @@
 //! Slice data (7.3.4): each macroblock parsed, predicted, and reconstructed into the picture.
 
 mod cabac;
-mod inter;
+pub(super) mod inter;
 
 use super::cabac::Engine;
 use super::intra::{self, Edges};

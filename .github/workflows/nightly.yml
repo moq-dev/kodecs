@@ -49,6 +49,30 @@ jobs:
       - name: Test
         run: exec nix develop --command just v4l2
 
+  # Kani's proofs of kodecs-h264's scalar kernels take over two hours of CPU, too long for every
+  # merge queue candidate; the kernels rarely change, so a regression surfaces here within a day.
+  kani:
+    name: Kani
+    runs-on: ubuntu-latest
+    if: github.repository == 'moq-dev/kodecs'
+    # About 140 CPU-minutes (measured on a workstation) over the hosted runner's 4 cores, about
+    # 40 minutes, with room for slower cores.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+
+      # One harness per core: each takes up to 1.5 GB, within the runner's 16 GB.
+      - name: Prove
+        run: exec nix develop --command just kani "$(nproc)"
+
   reference:
     name: Reference decoders
     runs-on: ubuntu-latest

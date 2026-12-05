@@ -9,11 +9,19 @@ cargo-fuzz = true
 
 [dependencies]
 kodecs-h264 = { path = ".." }
+libc = "0.2"
 libfuzzer-sys = "0.4"
 
 [[bin]]
 name = "stream"
 path = "fuzz_targets/stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kernels"
+path = "fuzz_targets/kernels.rs"
 test = false
 doc = false
 bench = false

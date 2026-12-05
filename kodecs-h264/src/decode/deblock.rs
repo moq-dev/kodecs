@@ -167,15 +167,15 @@ fn filter_edge(
 ) {
 	let index_a = (qp_av + params.alpha_offset).clamp(0, 51) as usize;
 	let index_b = (qp_av + params.beta_offset).clamp(0, 51) as usize;
-	let alpha = i32::from(ALPHA[index_a]);
-	let beta = i32::from(BETA[index_b]);
-	if alpha == 0 || beta == 0 {
+	if ALPHA[index_a] == 0 || BETA[index_b] == 0 {
 		return;
 	}
 	let stride = plane.stride;
 	let (across, along) = if horizontal { (stride, 1) } else { (1, stride) };
 	let origin = (y + PAD) * stride + x + PAD;
 	let per = len / 4;
+	// Luma reads p3 to q3 and writes p2 to q2; chroma reads p1 to q1 and writes p0 and q0.
+	let (reads, writes) = if chroma { (2..6, 3..5) } else { (0..8, 1..7) };
 	let data = &mut plane.data;
 	for k in 0..len {
 		let strength = bs[k / per];
@@ -183,52 +183,65 @@ fn filter_edge(
 			continue;
 		}
 		let q0i = origin + k * along;
-		let s = |i: isize| -> i32 { data[(q0i as isize + i * across as isize) as usize].into() };
-		let (p0, p1, q0, q1) = (s(-1), s(-2), s(0), s(1));
-		if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
-			continue;
+		let at = |i: usize| q0i + i * across - 4 * across;
+		let mut line = [0u8; 8];
+		for i in reads.clone() {
+			line[i] = data[at(i)];
 		}
-		let (p2, q2) = if chroma { (0, 0) } else { (s(-3), s(2)) };
-		let ap = (p2 - p0).abs();
-		let aq = (q2 - q0).abs();
-		let mut out: [Option<(isize, i32)>; 6] = [None; 6];
-		if strength < 4 {
-			let tc0 = i32::from(TC0[index_a][strength as usize - 1]);
-			let tc = if chroma {
-				tc0 + 1
-			} else {
-				tc0 + i32::from(ap < beta) + i32::from(aq < beta)
-			};
-			let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-			out[0] = Some((-1, (p0 + delta).clamp(0, 255)));
-			out[1] = Some((0, (q0 - delta).clamp(0, 255)));
-			if !chroma && ap < beta {
-				out[2] = Some((-2, p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0)));
+		if let Some(out) = filter_line(line, strength, index_a, index_b, chroma) {
+			for i in writes.clone() {
+				data[at(i)] = out[i];
 			}
-			if !chroma && aq < beta {
-				out[3] = Some((1, q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0)));
-			}
-		} else {
-			let strong = (p0 - q0).abs() < (alpha >> 2) + 2;
-			if !chroma && ap < beta && strong {
-				let p3 = s(-4);
-				out[0] = Some((-1, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3));
-				out[2] = Some((-2, (p2 + p1 + p0 + q0 + 2) >> 2));
-				out[4] = Some((-3, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3));
-			} else {
-				out[0] = Some((-1, (2 * p1 + p0 + q1 + 2) >> 2));
-			}
-			if !chroma && aq < beta && strong {
-				let q3 = s(3);
-				out[1] = Some((0, (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3));
-				out[3] = Some((1, (p0 + q0 + q1 + q2 + 2) >> 2));
-				out[5] = Some((2, (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3));
-			} else {
-				out[1] = Some((0, (2 * q1 + q0 + p1 + 2) >> 2));
-			}
-		}
-		for (offset, value) in out.into_iter().flatten() {
-			data[(q0i as isize + offset * across as isize) as usize] = value as u8;
 		}
 	}
+}
+
+/// Filters one line of samples across an edge, p3 to p0 then q0 to q3 (8.7.2), with
+/// `index_a` and `index_b` already clipped to 0..=51, or `None` when filterSamplesFlag leaves
+/// it as it is. A chroma line reads only p1 to q1.
+pub fn filter_line(line: [u8; 8], bs: u8, index_a: usize, index_b: usize, chroma: bool) -> Option<[u8; 8]> {
+	let s = line.map(i32::from);
+	let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
+	let alpha = i32::from(ALPHA[index_a]);
+	let beta = i32::from(BETA[index_b]);
+	if bs == 0 || (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
+		return None;
+	}
+	let ap = (p2 - p0).abs();
+	let aq = (q2 - q0).abs();
+	let mut out = s;
+	if bs < 4 {
+		let tc0 = i32::from(TC0[index_a][bs as usize - 1]);
+		let tc = if chroma {
+			tc0 + 1
+		} else {
+			tc0 + i32::from(ap < beta) + i32::from(aq < beta)
+		};
+		let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
+		out[3] = (p0 + delta).clamp(0, 255);
+		out[4] = (q0 - delta).clamp(0, 255);
+		if !chroma && ap < beta {
+			out[2] = p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0);
+		}
+		if !chroma && aq < beta {
+			out[5] = q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0);
+		}
+	} else {
+		let strong = (p0 - q0).abs() < (alpha >> 2) + 2;
+		if !chroma && ap < beta && strong {
+			out[3] = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3;
+			out[2] = (p2 + p1 + p0 + q0 + 2) >> 2;
+			out[1] = (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3;
+		} else {
+			out[3] = (2 * p1 + p0 + q1 + 2) >> 2;
+		}
+		if !chroma && aq < beta && strong {
+			out[4] = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3;
+			out[5] = (p0 + q0 + q1 + q2 + 2) >> 2;
+			out[6] = (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3;
+		} else {
+			out[4] = (2 * q1 + q0 + p1 + 2) >> 2;
+		}
+	}
+	Some(out.map(|v| v as u8))
 }

@@ -1,6 +1,8 @@
 //! Luma motion compensation (8.4.2.2.1): the call site Verus proves meets the kernels' memory
 //! contract for every motion vector, including ones pointing far outside the picture.
 
+#[cfg(all(any(test, fuzzing), not(verus_keep_ghost)))]
+pub mod fuzz;
 pub mod kernels;
 
 #[cfg(verus_keep_ghost)]
@@ -351,7 +353,7 @@ type Step = (Filter, usize, usize);
 		r.0.1 <= 1 && r.0.2 <= 1,
 		r.1 matches Some(s) ==> s.1 <= 1 && s.2 <= 1,
 ))]
-fn plan(fx: u8, fy: u8) -> (Step, Option<Step>) {
+pub(super) fn plan(fx: u8, fy: u8) -> (Step, Option<Step>) {
 	match (fx, fy) {
 		(0, 0) => ((Filter::Copy, 0, 0), None),
 		(2, 0) => ((Filter::H, 0, 0), None),
@@ -390,7 +392,7 @@ fn plan(fx: u8, fy: u8) -> (Step, Option<Step>) {
 	clippy::too_many_arguments,
 	reason = "the kernels' memory contract, spelled out for the proof"
 )]
-fn apply(
+pub(super) fn apply(
 	kernels: &Kernels,
 	dst: &mut [u8],
 	dst_stride: usize,
@@ -637,7 +639,7 @@ impl Kernels {
 				avg16: Some(kernels::intrinsics::avg16),
 				..scalar
 			}),
-			#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+			#[cfg(all(target_arch = "x86_64", target_os = "linux", not(kani)))]
 			Set::Asm if std::is_x86_feature_detected!("avx2") => Some(Self {
 				h16: Some(kernels::asm::h16),
 				v16: Some(kernels::asm::v16),

@@ -40,4 +40,3 @@ keeps output bit-exact and every proof passing, and reports its effect.
 ## Required
 
 - [High](/quest/m1/kodecs-h264/decoder/high.md) - the full decoder this measures
-- [Kernels](/quest/m1/kodecs-h264/decoder/kernels.md) - the scalar twins new kernels are checked against

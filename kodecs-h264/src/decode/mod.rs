@@ -3,7 +3,9 @@
 //!
 //! Verus proves the modules outside `verus_keep_ghost`'s gate: the residual and macroblock
 //! parsers, reference picture management, picture sizing, and motion compensation's kernel
-//! calls. The rest is safe Rust, its panic-freedom on hostile input tested by fuzzing.
+//! calls. The rest is safe Rust, its panic-freedom on hostile input tested by fuzzing. Kani
+//! proves the scalar transforms, deblocking filter, and interpolation compute what the spec's
+//! equations give (`proofs`).
 
 #[cfg(not(verus_keep_ghost))]
 macro_rules! proof {
@@ -25,6 +27,8 @@ mod deblock;
 mod decoder;
 #[cfg(not(verus_keep_ghost))]
 mod intra;
+#[cfg(kani)]
+mod proofs;
 #[cfg(not(verus_keep_ghost))]
 mod slice;
 #[cfg(not(verus_keep_ghost))]
@@ -34,4 +38,6 @@ mod transform;
 
 #[cfg(not(verus_keep_ghost))]
 pub use decoder::Decoder;
+#[cfg(all(any(test, fuzzing), not(verus_keep_ghost)))]
+pub use mc::fuzz::{Memory, kernels};
 pub use picture::{Picture, PlaneRef};
