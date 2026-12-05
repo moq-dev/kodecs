@@ -351,7 +351,7 @@ impl Decoder {
 		let context = Rc::clone(&sequence.context);
 		let handle = sequence.handle(timestamp)?;
 
-		let mut picture = Picture::new(timestamp, Rc::clone(&context), handle.clone());
+		let mut picture = Picture::new(Rc::clone(&context), handle.clone());
 		let pic_param = build_pic_param(&pic, handle.surface.id(), &references, &rps, &sps, &pps);
 		picture.add_buffer(create_buffer(&context, pic_param)?);
 		if let Some(lists) = scaling_lists(&sps, &pps) {
@@ -676,7 +676,7 @@ fn add_slice(
 ) -> anyhow::Result<()> {
 	picture.add_buffer(create_buffer(
 		context,
-		BufferType::SliceParameter(SliceParameter::HEVC(param)),
+		BufferType::SliceParameter(SliceParameter::Hevc(param)),
 	)?);
 	picture.add_buffer(create_buffer(context, BufferType::SliceData(data))?);
 	Ok(())
@@ -802,7 +802,7 @@ fn build_pic_param(
 		pic.short_term_ref_pic_set_size_bits,
 	);
 
-	BufferType::PictureParameter(PictureParameter::HEVC(pic_param))
+	BufferType::PictureParameter(PictureParameter::Hevc(pic_param))
 }
 
 /// Describes the picture being decoded, which is in no reference picture set
@@ -857,7 +857,7 @@ fn raster<const N: usize>(list: &[u8; N], scan: &[usize; N]) -> [u8; N] {
 fn build_iq_matrix(lists: &ScalingLists) -> BufferType {
 	// VA carries the 32x32 lists for luma only: matrixId 0 (intra) and 3
 	// (inter) of the six the syntax indexes.
-	BufferType::IQMatrix(IQMatrix::HEVC(IQMatrixBufferHEVC::new(
+	BufferType::IQMatrix(IQMatrix::Hevc(IQMatrixBufferHEVC::new(
 		lists.scaling_list_4x4.map(|list| raster(&list, &UP_RIGHT_DIAGONAL_4X4)),
 		lists.scaling_list_8x8.map(|list| raster(&list, &UP_RIGHT_DIAGONAL_8X8)),
 		lists

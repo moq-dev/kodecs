@@ -5,22 +5,7 @@
 //! Wrappers around `VAProcPipeline` types.
 
 use crate::bindings;
-use std::{marker::PhantomData, ptr};
-
-/// Wrapper over the `VABlendState` ffi type.
-pub struct BlendState(bindings::VABlendState);
-
-impl BlendState {
-	/// Creates the bindgen field
-	pub fn new(flags: u32, global_alpha: f32, min_luma: f32, max_luma: f32) -> Self {
-		Self(bindings::VABlendState {
-			flags,
-			global_alpha,
-			min_luma,
-			max_luma,
-		})
-	}
-}
+use std::ptr;
 
 /// Wrapper over the `VAProcColorProperties` ffi type.
 pub struct ProcColorProperties(bindings::VAProcColorProperties);
@@ -51,21 +36,6 @@ impl Default for ProcColorProperties {
 	}
 }
 
-/// Wrapper over the `VAHdrMetaData` ffi type.
-pub struct HdrMetaData(bindings::VAHdrMetaData);
-
-impl<'a> HdrMetaData {
-	/// Creates the bindgen field
-	pub fn new(metadata_type: u32, metadata: Option<&'a [u8]>, metadata_size: u32) -> Self {
-		Self(bindings::VAHdrMetaData {
-			metadata_type: metadata_type as _,
-			metadata: metadata.map_or(ptr::null_mut(), |f| f.as_ptr() as *mut _),
-			metadata_size,
-			reserved: Default::default(),
-		})
-	}
-}
-
 /// Wrapper over the `VAProcPipelineParameterBuffer` FFI type.
 pub struct ProcPipelineParameterBuffer {
 	c_params: Box<bindings::VAProcPipelineParameterBuffer>,
@@ -76,9 +46,7 @@ pub struct ProcPipelineParameterBuffer {
 	filters: Option<Vec<bindings::VABufferID>>,
 	forward_references: Option<Vec<bindings::VASurfaceID>>,
 	backward_references: Option<Vec<bindings::VASurfaceID>>,
-	blend_state: Option<Vec<BlendState>>,
 	additional_outputs: Option<Vec<bindings::VASurfaceID>>,
-	output_hdr_metadata: Option<Vec<HdrMetaData>>,
 }
 
 impl ProcPipelineParameterBuffer {
@@ -96,7 +64,6 @@ impl ProcPipelineParameterBuffer {
 		forward_references: Option<Vec<bindings::VASurfaceID>>,
 		backward_references: Option<Vec<bindings::VASurfaceID>>,
 		rotation_state: u32,
-		blend_state: Option<Vec<BlendState>>,
 		mirror_state: u32,
 		additional_outputs: Option<Vec<bindings::VASurfaceID>>,
 		input_surface_flag: u32,
@@ -104,7 +71,6 @@ impl ProcPipelineParameterBuffer {
 		input_color_properties: ProcColorProperties,
 		output_color_properties: ProcColorProperties,
 		processing_mode: u32,
-		output_hdr_metadata: Option<Vec<HdrMetaData>>,
 	) -> Self {
 		let mut slf = Self {
 			// SAFETY: The VA-API structures are C-compatible so zeroing is safe.
@@ -114,9 +80,7 @@ impl ProcPipelineParameterBuffer {
 			filters,
 			forward_references,
 			backward_references,
-			blend_state,
 			additional_outputs,
-			output_hdr_metadata,
 		};
 
 		slf.c_params = Box::new(bindings::VAProcPipelineParameterBuffer {
@@ -147,10 +111,7 @@ impl ProcPipelineParameterBuffer {
 				.map_or(ptr::null_mut(), |r| r.as_ptr() as *mut _),
 			num_backward_references: slf.backward_references.as_ref().map_or(0, |b| b.len() as u32),
 			rotation_state,
-			blend_state: slf
-				.blend_state
-				.as_deref()
-				.map_or(ptr::null(), |b| b.as_ptr() as *const bindings::VABlendState),
+			blend_state: ptr::null(),
 			mirror_state,
 			additional_outputs: slf
 				.additional_outputs
@@ -162,10 +123,7 @@ impl ProcPipelineParameterBuffer {
 			input_color_properties: input_color_properties.0,
 			output_color_properties: output_color_properties.0,
 			processing_mode,
-			output_hdr_metadata: slf
-				.output_hdr_metadata
-				.as_deref()
-				.map_or(ptr::null_mut(), |o| o.as_ptr() as *mut bindings::VAHdrMetaData),
+			output_hdr_metadata: ptr::null_mut(),
 			va_reserved: Default::default(),
 		});
 
@@ -174,10 +132,5 @@ impl ProcPipelineParameterBuffer {
 
 	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VAProcPipelineParameterBuffer {
 		self.c_params.as_mut()
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VAProcPipelineParameterBuffer {
-		self.c_params.as_ref()
 	}
 }

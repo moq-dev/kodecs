@@ -101,6 +101,7 @@ pub struct Display {
 	/// Handle to interact with the underlying `VADisplay`.
 	handle: bindings::VADisplay,
 	/// DRM file that must be kept open while the display is in use.
+	#[expect(dead_code, reason = "held only so the fd libva uses stays open until drop")]
 	drm_file: File,
 }
 
