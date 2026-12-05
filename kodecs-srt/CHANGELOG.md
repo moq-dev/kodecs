@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.2.0...kodecs-srt-v0.2.1) - 2026-12-05
+
+### Other
+
+- Check every fork's upstream, and fold the vendor syncs into one quest ([#140](https://github.com/moq-dev/kodecs/pull/140))
+
 ## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.1.0...kodecs-srt-v0.2.0) - 2026-12-03
 
 ### Added
