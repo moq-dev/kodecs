@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.2.4...kodecs-h265-v0.2.5) - 2026-12-05
+
+### Other
+
+- Fix the h264-reference encode tests and cut duplicate spec copies and fake codecs from the H.26x tests ([#158](https://github.com/moq-dev/kodecs/pull/158))
+
+## [0.2.4](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.2.3...kodecs-h265-v0.2.4) - 2026-12-05
+
+### Other
+
+- updated the following local packages: kodecs-h264
+
 ## [0.2.3](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.2.2...kodecs-h265-v0.2.3) - 2026-12-04
 
 ### Other

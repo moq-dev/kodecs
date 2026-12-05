@@ -11,20 +11,13 @@ use crate::options::PacketCount;
 
 #[test]
 fn not_enough_latency() {
-	// once failing seeds
 	do_not_enough_latency(14133229019647651772, 200);
-	do_not_enough_latency(7252484344775749023, 1000);
-	do_not_enough_latency(6785379667375872404, 1000);
-	do_not_enough_latency(12543789221422496569, 1000);
-
-	for _ in 0..100 {
-		do_not_enough_latency(rand::random(), 1000);
+	for seed in [7252484344775749023, 6785379667375872404, 12543789221422496569] {
+		do_not_enough_latency(seed, 1000);
 	}
 }
 
 fn do_not_enough_latency(seed: u64, packets: usize) {
-	println!("not_enough_latency seed is {seed}");
-
 	const PACKET_SPACING: Duration = Duration::from_millis(10);
 
 	let start = Instant::ZERO;

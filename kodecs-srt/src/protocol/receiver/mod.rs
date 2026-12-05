@@ -107,8 +107,7 @@ impl<'a> ReceiverContext<'a> {
 	}
 
 	pub(crate) fn synchronize_clock(&mut self, now: Instant, ts: TimeStamp) {
-		if let Some(_adjustment) = self.receiver.arq.synchronize_clock(now, ts) {
-			//self.debug("clock sync", now, &adjustment);
+		if self.receiver.arq.synchronize_clock(now, ts).is_some() {
 			self.stats.rx_clock_adjustments += 1;
 		}
 	}
@@ -227,8 +226,7 @@ impl<'a> ReceiverContext<'a> {
 		}
 	}
 
-	pub(crate) fn on_close_timeout(&mut self, _now: Instant) {
-		//self.debug("timed out", now, &self.receiver.arq);
+	pub(crate) fn on_close_timeout(&mut self) {
 		self.receiver.arq.clear()
 	}
 }

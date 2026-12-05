@@ -9,10 +9,9 @@ encoders against their own reconstruction, for kodecs-h264. Unpublished.
   from the ITU once (1.6 GB) into the shared input cache; a bare `cargo test` fails until it has.
 - `conformance::Archive::check` decodes a stream through any `Decoder` and fails on the first
   picture that differs from the stream's reference output, or on a wrong picture count.
-- `tests/conformance.rs`, part of `just test`, needs no decoder: kodecs-h264's parser splits
-  every stream into access units and sizes each picture by its SPS's cropping, and the
-  reference output must hold exactly those pictures. It also checks that the comparison
-  catches a changed sample and a missing picture.
+- `tests/conformance.rs`, part of `just test`, decodes every stream kodecs-h264 supports bit for
+  bit against its reference output and expects `Unsupported` from the rest. It also checks that
+  the comparison catches a changed sample and a missing picture.
 
 ## Clips
 

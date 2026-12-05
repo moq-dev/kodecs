@@ -412,6 +412,7 @@ fn pipeline(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::testing::{inode, surface_with};
 	use crate::{VA_FOURCC_NV12, VA_RT_FORMAT_YUV420};
 
 	/// A driver-allocated NV12 surface survives a round trip through the
@@ -464,43 +465,24 @@ mod tests {
 	}
 	/// An NV12 surface whose left half has luma `left` and right half `right`, so a crop and a scale differ.
 	fn split_surface(processor: &Processor, (width, height): (u32, u32), [left, right]: [u8; 2]) -> Surface<()> {
-		let mut source = processor
-			.display()
-			.create_surfaces(
-				VA_RT_FORMAT_YUV420,
-				Some(VA_FOURCC_NV12),
-				width,
-				height,
-				Some(UsageHint::USAGE_HINT_EXPORT),
-				vec![()],
-			)
-			.expect("allocate a surface")
-			.pop()
-			.expect("one surface");
-		let format = processor
-			.display()
-			.query_image_formats()
-			.expect("query image formats")
-			.into_iter()
-			.find(|f| f.fourcc == VA_FOURCC_NV12)
-			.expect("an NV12 image format");
-		{
-			let mut image = crate::ImageMut::create_uninitialized(&mut source, format).expect("create an image");
-			let va_image = *image.image();
-			let data = image.as_mut();
-			for y in 0..height as usize {
-				let row = va_image.offsets[0] as usize + y * va_image.pitches[0] as usize;
-				for x in 0..width as usize {
-					data[row + x] = if x < width as usize / 2 { left } else { right };
+		let (w, h) = (width as usize, height as usize);
+		surface_with(
+			processor.display(),
+			VA_FOURCC_NV12,
+			VA_RT_FORMAT_YUV420,
+			(width, height),
+			|data, image| {
+				for y in 0..h {
+					let row = image.offsets[0] as usize + y * image.pitches[0] as usize;
+					data[row..row + w / 2].fill(left);
+					data[row + w / 2..row + w].fill(right);
 				}
-			}
-			for y in 0..height as usize / 2 {
-				let row = va_image.offsets[1] as usize + y * va_image.pitches[1] as usize;
-				data[row..row + width as usize].fill(128);
-			}
-			image.put().expect("put the image");
-		}
-		source
+				for y in 0..h / 2 {
+					let row = image.offsets[1] as usize + y * image.pitches[1] as usize;
+					data[row..row + w].fill(128);
+				}
+			},
+		)
 	}
 
 	/// Reads `frame` back and returns the luma at the middle of its left and right halves.
@@ -514,19 +496,6 @@ mod tests {
 	/// Whether every value is within 4 of the expected one.
 	fn near(actual: [u8; 2], expected: [u8; 2]) -> bool {
 		actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) < 4)
-	}
-
-	/// The inode of an exported frame's descriptor, which names the allocation
-	/// behind it: every DMA-BUF gets its own on the anonymous dma-buf filesystem,
-	/// while each export of one surface is a new descriptor.
-	fn inode(frame: &ExportedFrame) -> u64 {
-		use std::os::unix::fs::MetadataExt as _;
-
-		let fd = frame.descriptor.objects[0]
-			.fd
-			.try_clone()
-			.expect("duplicate the descriptor");
-		std::fs::File::from(fd).metadata().expect("stat the descriptor").ino()
 	}
 
 	/// A surface scaled by the processor exports and reads back at its new
@@ -560,13 +529,21 @@ mod tests {
 		let resize = |source| processor.resize(source, size, None, None).expect("resize");
 
 		let first = resize(&dark_left);
-		let released = inode(&first);
+		let released = inode(&first.descriptor.objects[0].fd);
 		drop(first);
 		let held = resize(&dark_left);
-		assert_eq!(inode(&held), released, "the released output was not written into again");
+		assert_eq!(
+			inode(&held.descriptor.objects[0].fd),
+			released,
+			"the released output was not written into again"
+		);
 
 		let other = resize(&dark_right);
-		assert_ne!(inode(&other), inode(&held), "an output still held was written over");
+		assert_ne!(
+			inode(&other.descriptor.objects[0].fd),
+			inode(&held.descriptor.objects[0].fd),
+			"an output still held was written over"
+		);
 		let (read, other_read) = (halves(&held), halves(&other));
 		assert!(near(read, [40, 200]), "the held output now reads {read:?}");
 		assert!(near(other_read, [200, 40]), "the second output reads {other_read:?}");

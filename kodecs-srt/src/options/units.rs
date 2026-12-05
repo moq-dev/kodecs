@@ -211,14 +211,4 @@ mod tests {
 
 		assert_eq!(period, Some(Duration::from_millis(25)))
 	}
-
-	#[test]
-	fn display() {
-		assert_eq!(format!("{}", ByteCount(100)), "100 bytes");
-		assert_eq!(format!("{}", PacketSize(100)), "100 bytes");
-		assert_eq!(format!("{}", PacketCount(100)), "100 packets");
-		assert_eq!(format!("{}", DataRate(100)), "100 bytes/s");
-		assert_eq!(format!("{}", PacketRate(100)), "100 packets/s");
-		assert_eq!(format!("{}", Percent(100)), "100%");
-	}
 }

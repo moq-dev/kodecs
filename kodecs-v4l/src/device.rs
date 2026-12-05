@@ -3,8 +3,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::{io, mem};
 
-use libc;
-
 use crate::capability::Capabilities;
 use crate::sys::*;
 use crate::v4l2;
@@ -16,43 +14,12 @@ pub struct Device {
 }
 
 impl Device {
-	/// Returns a capture device by index
-	///
-	/// Devices are usually enumerated by the system.
-	/// An index of zero thus represents the first device the system got to know about.
-	///
-	/// # Arguments
-	///
-	/// * `index` - Index (0: first, 1: second, ..)
-	///
-	/// # Example
-	///
-	/// ```
-	/// use kodecs_v4l::device::Device;
-	/// let dev = Device::new(0);
-	/// ```
+	/// Opens `/dev/video{index}`.
 	pub fn new(index: usize) -> io::Result<Self> {
-		let path = format!("{}{}", "/dev/video", index);
-		let fd = v4l2::open(path, libc::O_RDWR | libc::O_NONBLOCK)?;
-		Ok(Device {
-			handle: Arc::new(Handle::new(fd)),
-		})
+		Self::with_path(format!("/dev/video{index}"))
 	}
 
-	/// Returns a capture device by path
-	///
-	/// Linux device nodes are usually found in /dev/videoX or /sys/class/video4linux/videoX.
-	///
-	/// # Arguments
-	///
-	/// * `path` - Path (e.g. "/dev/video0")
-	///
-	/// # Example
-	///
-	/// ```
-	/// use kodecs_v4l::device::Device;
-	/// let dev = Device::with_path("/dev/video0");
-	/// ```
+	/// Opens the device node at `path`, such as `/dev/video0`.
 	pub fn with_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
 		let fd = v4l2::open(&path, libc::O_RDWR | libc::O_NONBLOCK)?;
 		Ok(Device {

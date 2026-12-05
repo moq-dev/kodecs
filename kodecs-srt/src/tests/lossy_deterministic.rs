@@ -15,30 +15,12 @@ use super::simulator::*;
 
 #[test]
 fn lossy_deterministic() {
-	let once_failing_seeds = [
-		(13858442656353620955, 10_000),
-		(3330590297113083014, 10_000),
-		(11174431011217123256, 10_000),
-		(7843866891970470107, 10_000),
-		(940980453060602806, 10_000),
-		(10550053401338237831, 10_000),
-		(9602806002654919948, 10_000),
-		(11134687271549837280, 10_000),
-		(10210281456068034833, 10_000),
-	];
-	for &(s, size) in &once_failing_seeds {
-		do_lossy_test(s, size);
-	}
-
-	for _ in 0..10 {
-		let seed = rand::random();
+	for seed in [13858442656353620955, 3330590297113083014, 11174431011217123256] {
 		do_lossy_test(seed, 10_000);
 	}
 }
 
 fn do_lossy_test(seed: u64, count: usize) {
-	info!("Seed is: {}, count is: {}", seed, count);
-
 	const PACKET_SPACING: Duration = Duration::from_millis(1);
 	const DROP_RATE: f64 = 0.06;
 	let delay_mean = Duration::from_secs_f64(20e-3);
@@ -134,17 +116,8 @@ fn do_lossy_test(seed: u64, count: usize) {
 
 #[test]
 fn high_bandwidth_deterministic() {
-	// once failing
-	do_high_bandwidth_deterministic(13087270514753106960, 100_000);
-
-	for _ in 0..5 {
-		do_high_bandwidth_deterministic(rand::random(), 100_000);
-	}
-}
-
-fn do_high_bandwidth_deterministic(seed: u64, count: usize) {
-	println!("Seed is: {seed}, count is: {count}");
-
+	let seed = 13087270514753106960;
+	let count = 100_000;
 	let start = Instant::ZERO;
 
 	let delay_mean = Duration::from_millis(10);

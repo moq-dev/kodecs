@@ -19,7 +19,7 @@ use crate::{
 	statistics::SocketStatistics,
 };
 
-use buffer::{AckAction, Loss, SendBuffer, SenderAction};
+use buffer::{Loss, SendBuffer, SenderAction};
 use congestion_control::SenderCongestionControl;
 use encapsulate::Encapsulation;
 
@@ -132,30 +132,22 @@ impl<'a> SenderContext<'a> {
 			self.stats.rx_light_ack += 1;
 		}
 
-		match self.sender.send_buffer.update_largest_acked_seq_number(
-			ack.ack_number(),
-			ack.full_ack_seq_number(),
-			ack.rtt(),
-		) {
-			Ok(AckAction {
-				received: _,
-				recovered: _,
-				send_ack2,
-			}) => {
-				if let Some(stats) = ack.statistics() {
-					self.sender
-						.send_buffer
-						.apply_credit(ack.ack_number(), stats.buffer_available);
-				}
-				if let Some(full_ack) = send_ack2 {
-					self.output.send_control(now, ControlTypes::Ack2(full_ack))
-				}
-			}
-			Err(_error) => {
-				// self.warn("ack", now, &error);
-				// TODO: add statistic
-				// self.statistics.rx_ack2_errors += 1;
-			}
+		let full_ack = ack.full_ack_seq_number();
+		if self
+			.sender
+			.send_buffer
+			.update_largest_acked_seq_number(ack.ack_number(), full_ack, ack.rtt())
+			.is_err()
+		{
+			return;
+		}
+		if let Some(stats) = ack.statistics() {
+			self.sender
+				.send_buffer
+				.apply_credit(ack.ack_number(), stats.buffer_available);
+		}
+		if let Some(full_ack) = full_ack {
+			self.output.send_control(now, ControlTypes::Ack2(full_ack))
 		}
 	}
 
@@ -163,7 +155,6 @@ impl<'a> SenderContext<'a> {
 		self.stats.rx_nak += 1;
 		// 1) Add all sequence numbers carried in the NAK into the sender's loss list.
 		for (loss, range) in self.sender.send_buffer.add_to_loss_list(nak) {
-			//self.debug("nak", now, &(&loss, &range));
 			use Loss::*;
 			match loss {
 				// A range of packets never sent isn't a loss: the peer's report is bogus.
@@ -234,12 +225,7 @@ impl<'a> SenderContext<'a> {
 					self.stats.tx_dropped_data += u64::from(range.end - range.start);
 					self.stats.tx_dropped_bytes += bytes.0;
 				}
-				WaitForInput => {
-					break;
-				}
-				WaitForAck { .. } => {
-					break;
-				}
+				WaitForInput | WaitForAck => break,
 			}
 		}
 	}

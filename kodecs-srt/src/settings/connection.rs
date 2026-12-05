@@ -37,15 +37,6 @@ impl Default for ConnInitSettings {
 	}
 }
 
-impl ConnInitSettings {
-	pub(crate) fn copy_randomize(&self) -> ConnInitSettings {
-		ConnInitSettings {
-			local_sockid: random(),
-			..self.clone()
-		}
-	}
-}
-
 impl TryFrom<options::SocketOptions> for ConnInitSettings {
 	type Error = options::OptionsError;
 

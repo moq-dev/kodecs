@@ -89,32 +89,16 @@ impl Vps {
 		vps.profile_tier_level = ProfileTierLevel::read(&mut r, vps.max_sub_layers_minus1)?;
 
 		vps.sub_layer_ordering_info_present_flag = r.read_bit()?;
-		let highest = usize::from(vps.max_sub_layers_minus1);
-		let first = match vps.sub_layer_ordering_info_present_flag {
-			true => 0,
-			false => highest,
-		};
-		for i in first..=highest {
-			vps.max_dec_pic_buffering_minus1[i] = r.read_ue_max(MAX_PICS as u32 - 1)?;
-			vps.max_num_reorder_pics[i] = r.read_ue_max(vps.max_dec_pic_buffering_minus1[i].into())?;
-			vps.max_latency_increase_plus1[i] = r.read_ue_max(u32::MAX - 1)?;
-			// 7.4.3.1: no sub-layer needs less than the one below it.
-			if i > first {
-				ensure(
-					vps.max_dec_pic_buffering_minus1[i] >= vps.max_dec_pic_buffering_minus1[i - 1],
-					"vps_max_dec_pic_buffering_minus1",
-				)?;
-				ensure(
-					vps.max_num_reorder_pics[i] >= vps.max_num_reorder_pics[i - 1],
-					"vps_max_num_reorder_pics",
-				)?;
-			}
-		}
-		for i in 0..first {
-			vps.max_dec_pic_buffering_minus1[i] = vps.max_dec_pic_buffering_minus1[highest];
-			vps.max_num_reorder_pics[i] = vps.max_num_reorder_pics[highest];
-			vps.max_latency_increase_plus1[i] = vps.max_latency_increase_plus1[highest];
-		}
+		(
+			vps.max_dec_pic_buffering_minus1,
+			vps.max_num_reorder_pics,
+			vps.max_latency_increase_plus1,
+		) = read_sub_layer_ordering(
+			&mut r,
+			vps.max_sub_layers_minus1,
+			vps.sub_layer_ordering_info_present_flag,
+			["vps_max_dec_pic_buffering_minus1", "vps_max_num_reorder_pics"],
+		)?;
 
 		vps.max_layer_id = r.read_bits(6)?;
 		ensure(vps.max_layer_id < 63, "vps_max_layer_id")?;
@@ -158,4 +142,34 @@ impl Vps {
 		}
 		Ok(vps)
 	}
+}
+
+/// Each sub-layer's `max_dec_pic_buffering_minus1`, `max_num_reorder_pics`, and
+/// `max_latency_increase_plus1`, as a VPS or SPS signals them (7.3.2.1, 7.3.2.2), the highest
+/// sub-layer's applying to every one when `present` is unset. `names` are the first two
+/// fields' syntax names, for errors.
+pub(crate) fn read_sub_layer_ordering(
+	r: &mut BitReader,
+	max_sub_layers_minus1: u8,
+	present: bool,
+	names: [&'static str; 2],
+) -> Result<([u8; MAX_SUB_LAYERS], [u8; MAX_SUB_LAYERS], [u32; MAX_SUB_LAYERS])> {
+	let (mut dpb, mut reorder, mut latency) = ([0; MAX_SUB_LAYERS], [0; MAX_SUB_LAYERS], [0; MAX_SUB_LAYERS]);
+	let highest = usize::from(max_sub_layers_minus1);
+	let first = if present { 0 } else { highest };
+	for i in first..=highest {
+		// A.4.2: MaxDpbSize is at most 16.
+		dpb[i] = r.read_ue_max(MAX_PICS as u32 - 1)?;
+		reorder[i] = r.read_ue_max(dpb[i].into())?;
+		latency[i] = r.read_ue_max(u32::MAX - 1)?;
+		// 7.4.3.1, 7.4.3.2.1: no sub-layer needs less than the one below it.
+		if i > first {
+			ensure(dpb[i] >= dpb[i - 1], names[0])?;
+			ensure(reorder[i] >= reorder[i - 1], names[1])?;
+		}
+	}
+	for i in 0..first {
+		(dpb[i], reorder[i], latency[i]) = (dpb[highest], reorder[highest], latency[highest]);
+	}
+	Ok((dpb, reorder, latency))
 }

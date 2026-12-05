@@ -3,6 +3,7 @@ use crate::hrd::Hrd;
 use crate::ptl::{Level, MAX_SUB_LAYERS, ProfileTierLevel};
 use crate::rps::{MAX_PICS, ShortTermRefPicSet};
 use crate::scaling::ScalingLists;
+use crate::vps::read_sub_layer_ordering;
 use crate::{Error, Nalu, NaluType, Result};
 
 /// The most candidate long-term reference pictures an SPS lists (7.4.3.2.1).
@@ -555,34 +556,16 @@ impl Sps {
 		sps.log2_max_pic_order_cnt_lsb_minus4 = r.read_ue_max(12)?;
 		sps.sub_layer_ordering_info_present_flag = r.read_bit()?;
 
-		let highest = usize::from(sps.max_sub_layers_minus1);
-		let first = match sps.sub_layer_ordering_info_present_flag {
-			true => 0,
-			false => highest,
-		};
-		for i in first..=highest {
-			// A.4.2: MaxDpbSize is at most 16.
-			sps.max_dec_pic_buffering_minus1[i] = r.read_ue_max(MAX_PICS as u32 - 1)?;
-			sps.max_num_reorder_pics[i] = r.read_ue_max(sps.max_dec_pic_buffering_minus1[i].into())?;
-			sps.max_latency_increase_plus1[i] = r.read_ue_max(u32::MAX - 1)?;
-			// 7.4.3.2.1: no sub-layer needs less than the one below it.
-			if i > first {
-				ensure(
-					sps.max_dec_pic_buffering_minus1[i] >= sps.max_dec_pic_buffering_minus1[i - 1],
-					"sps_max_dec_pic_buffering_minus1",
-				)?;
-				ensure(
-					sps.max_num_reorder_pics[i] >= sps.max_num_reorder_pics[i - 1],
-					"sps_max_num_reorder_pics",
-				)?;
-			}
-		}
-		// Without the ordering info, the highest sub-layer's applies to every one.
-		for i in 0..first {
-			sps.max_dec_pic_buffering_minus1[i] = sps.max_dec_pic_buffering_minus1[highest];
-			sps.max_num_reorder_pics[i] = sps.max_num_reorder_pics[highest];
-			sps.max_latency_increase_plus1[i] = sps.max_latency_increase_plus1[highest];
-		}
+		(
+			sps.max_dec_pic_buffering_minus1,
+			sps.max_num_reorder_pics,
+			sps.max_latency_increase_plus1,
+		) = read_sub_layer_ordering(
+			r,
+			sps.max_sub_layers_minus1,
+			sps.sub_layer_ordering_info_present_flag,
+			["sps_max_dec_pic_buffering_minus1", "sps_max_num_reorder_pics"],
+		)?;
 
 		// A.3: no profile allows a CTB above 64x64 (CtbLog2SizeY 6).
 		sps.log2_min_luma_coding_block_size_minus3 = r.read_ue_max(3)?;
@@ -647,7 +630,7 @@ impl Sps {
 		}
 
 		sps.num_short_term_ref_pic_sets = r.read_ue_max(64)?;
-		let max_pics = sps.max_dec_pic_buffering_minus1[highest];
+		let max_pics = sps.max_dec_pic_buffering_minus1[usize::from(sps.max_sub_layers_minus1)];
 		for i in 0..sps.num_short_term_ref_pic_sets {
 			let st = ShortTermRefPicSet::read(
 				r,

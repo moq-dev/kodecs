@@ -2,6 +2,15 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-nvenc 0.2 -> 0.3
+
+`Session::register_generic_resource` takes the allocation's luma row count as a
+fifth argument, `allocation_height`. Pass the height the allocation was made
+with, not the encoded height: a CUDA decoder may allocate 1088 rows for a
+1080-row picture, and NVENC finds the NV12 chroma plane from this value. Pass
+the encoded height the session was started with when the allocation matches
+the picture. Heights below the encoded height return `ErrorKind::InvalidParam`.
+
 ## kodecs-nvenc 0.1 -> 0.2
 
 The function pointers in `cuvid::Api` return `cuvid::Status`. Convert each

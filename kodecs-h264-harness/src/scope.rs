@@ -55,6 +55,7 @@ pub fn in_main(stream: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::fixture;
 
 	const FIXTURES: [&str; 6] = [
 		"bframes_64x64_pattern_30f.h264",
@@ -64,14 +65,6 @@ mod tests {
 		"seq_100x66_pattern_5f.h264",
 		"seq_64x64_pattern_5f.h264",
 	];
-
-	fn fixture(name: &str) -> Vec<u8> {
-		std::fs::read(format!(
-			"{}/../kodecs-h264/tests/data/{name}",
-			env!("CARGO_MANIFEST_DIR")
-		))
-		.unwrap()
-	}
 
 	#[test]
 	fn fixtures() {

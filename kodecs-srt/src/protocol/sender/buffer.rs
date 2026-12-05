@@ -143,7 +143,7 @@ impl SendBuffer {
 		ack_number: SeqNumber,
 		full_ack: Option<FullAckSeqNumber>,
 		rtt: Option<Rtt>,
-	) -> Result<AckAction, AckError> {
+	) -> Result<(), AckError> {
 		use AckError::*;
 		let first = match self.front_packet() {
 			Some(first) => first,
@@ -162,11 +162,7 @@ impl SendBuffer {
 		if let Some(received_full_ack) = full_ack {
 			if received_full_ack - self.next_full_ack > (u32::MAX / 2) as usize {
 				if first == next && received_full_ack + 1 == self.next_full_ack {
-					return Ok(AckAction {
-						received: 0,
-						recovered: 0,
-						send_ack2: full_ack,
-					});
+					return Ok(());
 				}
 				return Err(InvalidFullAck {
 					received_full_ack,
@@ -180,24 +176,15 @@ impl SendBuffer {
 			self.rtt = rtt;
 		}
 
-		let mut recovered = 0;
-		let mut received = 0;
 		while self.peek_next_lost(ack_number).is_some() {
 			let _ = self.pop_lost_list();
-			recovered += 1;
 		}
 
 		while self.front_packet().filter(|f| *f < ack_number).is_some() {
 			self.pop_front();
-
-			received += 1;
 		}
 
-		Ok(AckAction {
-			received,
-			recovered,
-			send_ack2: full_ack,
-		})
+		Ok(())
 	}
 
 	/// Add the NAK's losses that are in the buffer to the loss list, classifying every
@@ -475,13 +462,6 @@ pub(super) enum AckError {
 	SendBufferEmpty,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub(super) struct AckAction {
-	pub received: u64,
-	pub recovered: u64,
-	pub send_ack2: Option<FullAckSeqNumber>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Loss {
 	Added,
@@ -500,11 +480,8 @@ pub(super) enum SenderAction {
 	/// Packets dropped as too late to deliver, and their wire bytes.
 	Drop(Range<SeqNumber>, ByteCount),
 	WaitForInput,
-	// sender flow window exceeded"
-	WaitForAck {
-		window_size: u32,
-		unacked_packets: u32,
-	},
+	/// The flow window is full.
+	WaitForAck,
 }
 
 pub(super) struct SenderAlgorithmIterator<'a> {
@@ -550,10 +527,7 @@ impl<'a> SenderAlgorithmIterator<'a> {
 
 	fn wait_for_ack(&mut self) -> Option<SenderAction> {
 		self.packets_to_send = 0;
-		Some(SenderAction::WaitForAck {
-			window_size: self.buffer.flow_window_size as u32,
-			unacked_packets: self.buffer.number_of_unacked_packets() as u32,
-		})
+		Some(SenderAction::WaitForAck)
 	}
 }
 
@@ -604,7 +578,6 @@ impl<'a> Iterator for SenderAlgorithmIterator<'a> {
 		//        a. If the number of unacknowledged packets exceeds the
 		//           flow/congestion window size, wait until an ACK comes. Go to
 		//           1).
-		// TODO: account for looping here <--- WAT?
 		else if self.buffer.flow_window_exceeded() {
 			self.wait_for_ack()
 		} else if let Some(p) = self.buffer.send_next_packet(self.ts_now) {
@@ -911,23 +884,14 @@ mod test {
 		}
 
 		let _ = buffer.next_snd_actions(now, 5, None).count();
-		assert_eq!(
-			buffer.update_largest_acked_seq_number(SeqNumber(2), None, None),
-			Ok(AckAction {
-				received: 2,
-				recovered: 0,
-				send_ack2: None,
-			})
-		);
+		assert_eq!(buffer.update_largest_acked_seq_number(SeqNumber(2), None, None), Ok(()));
+		assert_eq!(buffer.len(), 4);
 		let full_ack = FullAckSeqNumber::new(1);
 		assert_eq!(
 			buffer.update_largest_acked_seq_number(SeqNumber(4), full_ack, None),
-			Ok(AckAction {
-				received: 2,
-				recovered: 0,
-				send_ack2: full_ack,
-			})
+			Ok(())
 		);
+		assert_eq!(buffer.len(), 2);
 
 		// ACK with from a Full ACK from the past should be ignored
 		assert_eq!(
@@ -1011,15 +975,8 @@ mod test {
 		let _ = buffer.add_to_loss_list([SeqNumber(1)].iter().collect()).count();
 
 		// three packets received, one of them was lost but recovered
-		assert_eq!(
-			buffer.update_largest_acked_seq_number(SeqNumber(3), None, None),
-			Ok(AckAction {
-				received: 3,
-				recovered: 1,
-				send_ack2: None
-			})
-		);
-		assert!(!buffer.has_packets_to_send(None));
+		assert_eq!(buffer.update_largest_acked_seq_number(SeqNumber(3), None, None), Ok(()));
+		assert!(buffer.is_flushed());
 	}
 
 	#[test]

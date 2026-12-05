@@ -30,6 +30,16 @@ pub use error::{Error, Result};
 pub use scope::{in_main, in_scope};
 pub use split::{AccessUnit, AccessUnits, access_units};
 
+/// A stream under kodecs-h264's `tests/data`.
+#[cfg(test)]
+fn fixture(name: &str) -> Vec<u8> {
+	std::fs::read(format!(
+		"{}/../kodecs-h264/tests/data/{name}",
+		env!("CARGO_MANIFEST_DIR")
+	))
+	.unwrap()
+}
+
 /// An H.264 decoder fed one access unit at a time.
 ///
 /// The calls follow FFmpeg's send and receive model, which every decoder can follow: after

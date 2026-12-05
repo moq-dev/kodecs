@@ -178,7 +178,7 @@ pub(super) fn gen_access_control_response(
 	)
 }
 
-#[derive(Debug, Clone)] // TOOD: make not clone
+#[derive(Debug, Clone)]
 pub(super) struct StartedInitiator {
 	sent_keys: Option<KeyingMaterialMessage>,
 	cipher: Option<CipherSettings>,
@@ -187,7 +187,6 @@ pub(super) struct StartedInitiator {
 	initiate_time: Instant,
 }
 
-// TODO: this could check that the responder returns the same initial sequence number that we send
 pub(super) fn start_hsv5_initiation(
 	settings: ConnInitSettings,
 	streamid: Option<String>,
@@ -251,7 +250,6 @@ impl StartedInitiator {
 		from: SocketAddr,
 		now: Instant,
 	) -> Result<ConnectionSettings, ConnectError> {
-		// TODO: factor this out with above...
 		let incoming = match &response.info {
 			HandshakeVsInfo::V5(hs) => hs,
 			i => return Err(ConnectError::UnsupportedProtocolVersion(i.version())),

@@ -79,12 +79,8 @@ impl Node {
 	/// Returns name of the device by parsing its sysfs entry
 	pub fn name(&self) -> Option<String> {
 		let index = index(self.path.file_name()?.to_str()?)?;
-		let path = format!("{}{}{}", "/sys/class/video4linux/video", index, "/name");
-		let name = fs::read_to_string(path);
-		match name {
-			Ok(name) => Some(name.trim().to_string()),
-			Err(_) => None,
-		}
+		let name = fs::read_to_string(format!("/sys/class/video4linux/video{index}/name")).ok()?;
+		Some(name.trim().to_string())
 	}
 }
 

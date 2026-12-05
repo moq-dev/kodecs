@@ -76,56 +76,33 @@ impl ShortTermRefPicSet {
 
 			let negative = usize::from(ref_st.num_negative_pics);
 			let positive = usize::from(ref_st.num_positive_pics);
-			let mut s0 = Vec::with_capacity(MAX_PICS + 1);
-			let mut s1 = Vec::with_capacity(MAX_PICS + 1);
-
+			// Each candidate's dPoc and its index `j` into the flags: the reference's S0, its S1,
+			// and deltaRps itself.
+			let s0_ref = (0..negative).map(|j| (ref_st.delta_poc_s0[j] + delta_rps, j));
+			let s1_ref = (0..positive).map(|j| (ref_st.delta_poc_s1[j] + delta_rps, negative + j));
+			let own = std::iter::once((delta_rps, num_delta_pocs));
+			let used = |(d_poc, j): (i32, usize)| use_delta_flag[j].then_some((d_poc, used_by_curr_pic_flag[j]));
 			// (7-61): S1 of the reference reversed, deltaRps itself, then its S0.
-			for j in (0..positive).rev() {
-				let d_poc = ref_st.delta_poc_s1[j] + delta_rps;
-				if d_poc < 0 && use_delta_flag[negative + j] {
-					s0.push((d_poc, used_by_curr_pic_flag[negative + j]));
-				}
-			}
-			if delta_rps < 0 && use_delta_flag[num_delta_pocs] {
-				s0.push((delta_rps, used_by_curr_pic_flag[num_delta_pocs]));
-			}
-			for j in 0..negative {
-				let d_poc = ref_st.delta_poc_s0[j] + delta_rps;
-				if d_poc < 0 && use_delta_flag[j] {
-					s0.push((d_poc, used_by_curr_pic_flag[j]));
-				}
-			}
-
+			let s0: Vec<_> = (s1_ref.clone().rev().chain(own.clone()).chain(s0_ref.clone()))
+				.filter(|&(d_poc, _)| d_poc < 0)
+				.filter_map(used)
+				.collect();
 			// (7-62): S0 of the reference reversed, deltaRps itself, then its S1.
-			for j in (0..negative).rev() {
-				let d_poc = ref_st.delta_poc_s0[j] + delta_rps;
-				if d_poc > 0 && use_delta_flag[j] {
-					s1.push((d_poc, used_by_curr_pic_flag[j]));
-				}
-			}
-			if delta_rps > 0 && use_delta_flag[num_delta_pocs] {
-				s1.push((delta_rps, used_by_curr_pic_flag[num_delta_pocs]));
-			}
-			for j in 0..positive {
-				let d_poc = ref_st.delta_poc_s1[j] + delta_rps;
-				if d_poc > 0 && use_delta_flag[negative + j] {
-					s1.push((d_poc, used_by_curr_pic_flag[negative + j]));
-				}
-			}
+			let s1: Vec<_> = (s0_ref.rev().chain(own).chain(s1_ref))
+				.filter(|&(d_poc, _)| d_poc > 0)
+				.filter_map(used)
+				.collect();
 
 			// 7.4.8 bounds the derived lists as it does the explicit ones.
 			ensure(s0.len() <= usize::from(max_pics), "NumNegativePics")?;
 			ensure(s0.len() + s1.len() <= usize::from(max_pics), "NumPositivePics")?;
-			for (i, (poc, used)) in s0.into_iter().enumerate() {
-				st.delta_poc_s0[i] = poc;
-				st.used_by_curr_pic_s0[i] = used;
-				st.num_negative_pics += 1;
+			for (i, &(poc, used)) in s0.iter().enumerate() {
+				(st.delta_poc_s0[i], st.used_by_curr_pic_s0[i]) = (poc, used);
 			}
-			for (i, (poc, used)) in s1.into_iter().enumerate() {
-				st.delta_poc_s1[i] = poc;
-				st.used_by_curr_pic_s1[i] = used;
-				st.num_positive_pics += 1;
+			for (i, &(poc, used)) in s1.iter().enumerate() {
+				(st.delta_poc_s1[i], st.used_by_curr_pic_s1[i]) = (poc, used);
 			}
+			(st.num_negative_pics, st.num_positive_pics) = (s0.len() as u8, s1.len() as u8);
 		} else {
 			st.num_negative_pics = r.read_ue_max(u32::from(max_pics))?;
 			st.num_positive_pics = r.read_ue_max(u32::from(max_pics - st.num_negative_pics))?;

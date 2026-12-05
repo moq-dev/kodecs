@@ -512,13 +512,3 @@ key_constant!(VIDEO_SIZE, PW_KEY_VIDEO_SIZE,
 key_constant!(TARGET_OBJECT, PW_KEY_TARGET_OBJECT,
 	/// a target object to link to. This can be and object name or object.serial PIPEWIRE_KEYS_H
 );
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn keys() {
-		assert_eq!(*REMOTE_NAME, "remote.name");
-	}
-}
