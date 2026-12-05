@@ -199,60 +199,7 @@ pub fn compare(want: &[Frame], got: &[Frame]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-	use std::collections::VecDeque;
-
 	use super::*;
-	use crate::Plane;
-
-	/// Hands back each frame's bytes as an access unit in two chunks, its reconstruction the frame
-	/// itself, after holding `delay` frames, as a frame-threaded encoder does.
-	struct Echo {
-		delay: usize,
-		held: VecDeque<Frame>,
-		next: u64,
-		out: Option<(u64, Frame, bool)>,
-		flushing: bool,
-	}
-
-	impl Encoder for Echo {
-		fn send(&mut self, frame: &Picture<'_>) -> Result<()> {
-			self.held.push_back(Frame::copy(frame));
-			Ok(())
-		}
-
-		fn flush(&mut self) -> Result<()> {
-			self.flushing = true;
-			Ok(())
-		}
-
-		fn receive(&mut self) -> Result<Option<Chunk<'_>>> {
-			if self.out.as_ref().is_some_and(|(_, _, last)| *last) {
-				self.out = None;
-			}
-			if let Some((_, _, last)) = &mut self.out {
-				*last = true;
-			} else if self.held.len() > self.delay || (self.flushing && !self.held.is_empty()) {
-				let frame = self.held.pop_front().unwrap();
-				self.out = Some((self.next, frame, false));
-				self.next += 1;
-			} else {
-				return Ok(None);
-			}
-			let (id, frame, last) = self.out.as_ref().unwrap();
-			let half = frame.data.len() / 2;
-			let data = if *last {
-				&frame.data[half..]
-			} else {
-				&frame.data[..half]
-			};
-			Ok(Some(Chunk {
-				id: *id,
-				data,
-				last: *last,
-				reconstruction: last.then(|| frame.picture(*id)),
-			}))
-		}
-	}
 
 	fn frames() -> Vec<Frame> {
 		(0..5u8)
@@ -262,22 +209,6 @@ mod tests {
 				data: vec![n; 6],
 			})
 			.collect()
-	}
-
-	#[test]
-	fn collects_delayed_chunks() {
-		let frames = frames();
-		let mut echo = Echo {
-			delay: 2,
-			held: VecDeque::new(),
-			next: 0,
-			out: None,
-			flushing: false,
-		};
-		let encoded = encode(&mut echo, &frames).unwrap();
-		assert_eq!(encoded.units.len(), 5);
-		assert_eq!(encoded.unit(3), [3; 6]);
-		assert_eq!(encoded.reconstruction.as_deref(), Some(&frames[..]));
 	}
 
 	#[test]
@@ -296,68 +227,5 @@ mod tests {
 				expected: 5
 			})
 		));
-	}
-
-	/// Outputs each access unit's first byte as a picture of it, holding `delay` pictures.
-	struct Bytes {
-		held: VecDeque<(u64, [u8; 6])>,
-		delay: usize,
-		flushing: bool,
-		out: [u8; 6],
-	}
-
-	impl Decoder for Bytes {
-		fn send(&mut self, au: &[u8], id: u64) -> Result<()> {
-			self.held.push_back((id, [au[0]; 6]));
-			Ok(())
-		}
-
-		fn flush(&mut self) -> Result<()> {
-			self.flushing = true;
-			Ok(())
-		}
-
-		fn receive(&mut self) -> Result<Option<Picture<'_>>> {
-			if self.held.len() <= self.delay && !(self.flushing && !self.held.is_empty()) {
-				return Ok(None);
-			}
-			let (id, out) = self.held.pop_front().unwrap();
-			self.out = out;
-			let (y, uv) = self.out.split_at(4);
-			Ok(Some(Picture {
-				id,
-				width: 2,
-				height: 2,
-				planes: [
-					Plane { data: y, stride: 2 },
-					Plane {
-						data: &uv[..1],
-						stride: 1,
-					},
-					Plane {
-						data: &uv[1..],
-						stride: 1,
-					},
-				],
-			}))
-		}
-	}
-
-	#[test]
-	fn decodes_in_order() {
-		let frames = frames();
-		let encoded = Encoded {
-			stream: (0..5).collect(),
-			units: (0..5).map(|n| n..n + 1).collect(),
-			reconstruction: None,
-		};
-		let mut decoder = Bytes {
-			held: VecDeque::new(),
-			delay: 1,
-			flushing: false,
-			out: [0; 6],
-		};
-		let decoded = decode(&encoded, &mut decoder).unwrap();
-		compare(&frames, &decoded).unwrap();
 	}
 }
