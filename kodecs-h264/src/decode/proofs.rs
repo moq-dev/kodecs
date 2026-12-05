@@ -205,7 +205,7 @@ fn mul4(a: &[[i32; 4]; 4], b: &[[i32; 4]; 4]) -> [[i32; 4]; 4] {
 
 /// The chroma DC transform and scaling at `qp` (8-257, then 8-258 and 8-259's later form) match
 /// for every level, refused exactly when a `dcC` leaves 16 bits. The model computes in `i64`,
-/// as the code does, since `f` times the scale can pass `i32` before the shift.
+/// as the code does, since the shifted product can pass `i32` before the shift right.
 fn chroma_dc(qp: i32) {
 	let levels: [i32; 4] = core::array::from_fn(|_| level());
 	let c = [[levels[0], levels[1]], [levels[2], levels[3]]];
