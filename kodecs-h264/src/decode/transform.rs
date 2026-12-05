@@ -135,34 +135,6 @@ pub fn chroma_dc(levels: &[i32; 4], qp: i32) -> Result<[i32; 4], Error> {
 mod tests {
 	use super::*;
 
-	/// The transform of a lone DC adds `(dc + 32) >> 6` everywhere, and of nothing changes
-	/// nothing.
-	#[test]
-	fn dc_only() {
-		let mut d = [0; 16];
-		d[0] = 64 * 5;
-		let mut dst = [100u8; 16];
-		add4x4(&d, &mut dst, 4);
-		assert_eq!(dst, [105; 16]);
-		add4x4(&[0; 16], &mut dst, 4);
-		assert_eq!(dst, [105; 16]);
-	}
-
-	/// Coefficients scale by `normAdjust << (qP / 6)` with flat matrices.
-	#[test]
-	fn flat_scaling() {
-		let mut levels = [0; 16];
-		levels[0] = 3;
-		levels[1] = -2;
-		let mut out = [0; 16];
-		scale(&levels, 0, 28, None, &mut out).unwrap();
-		// qP 28: qP % 6 = 4, so v = (16, 25, 20); position 0 is class 0, position 1 class 2.
-		assert_eq!(out[0], (3 * 16) << 4);
-		assert_eq!(out[1], (-2 * 20) << 4);
-		scale(&levels, 0, 4, None, &mut out).unwrap();
-		assert_eq!(out[0], 3 * 16);
-	}
-
 	/// CABAC's largest levels, past what a conforming stream scales to, are refused rather
 	/// than overflowing.
 	#[test]

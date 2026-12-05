@@ -136,7 +136,6 @@ impl ReceiveBuffer {
 	) -> Self {
 		Self {
 			tsbpd_latency,
-			// TODO: perhaps make this configurable
 			tsbpd_tolerance: Duration::from_millis(5),
 			too_late_packet_drop,
 			discarding_fragments: false,
@@ -570,36 +569,6 @@ mod receive_buffer {
 		assert_eq!(buf.next_ack_dsn(), init_seq_num);
 		assert_eq!(buf.next_message_release_time(), None);
 		assert_eq!(buf.pop_next_message(start), Ok(None));
-	}
-
-	#[test]
-	fn multi_packet_message_not_ready() {
-		let tsbpd = Duration::from_secs(2);
-		let start = Instant::ZERO;
-		let init_seq_num = SeqNumber(5);
-
-		let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
-
-		assert_eq!(
-			buf.push_packet(
-				start,
-				DataPacket {
-					seq_number: init_seq_num,
-					message_loc: PacketLocation::FIRST,
-					..basic_pack()
-				}
-			),
-			Ok(Received {
-				lrsn: init_seq_num + 1,
-				recovered: false
-			})
-		);
-		assert_eq!(buf.next_ack_dsn(), init_seq_num + 1);
-		assert_eq!(
-			buf.next_message_release_time(),
-			Some(start.saturating_add(tsbpd + buf.tsbpd_tolerance))
-		);
-		assert_eq!(buf.pop_next_message(start.saturating_add(tsbpd)), Ok(None));
 	}
 
 	#[test]

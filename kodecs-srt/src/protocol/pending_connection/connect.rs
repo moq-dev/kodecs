@@ -31,18 +31,6 @@ enum ConnectState {
 	ConclusionResponseWait(Packet, StartedInitiator),
 }
 
-impl Default for ConnectState {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl ConnectState {
-	pub(crate) fn new() -> ConnectState {
-		Configured
-	}
-}
-
 pub struct Connect {
 	remote: SocketAddr,
 	local_addr: IpAddr,
@@ -63,7 +51,7 @@ impl Connect {
 			remote,
 			local_addr,
 			init_settings,
-			state: ConnectState::new(),
+			state: Configured,
 			streamid,
 			starting_send_seqnum: random(),
 		}
@@ -88,7 +76,7 @@ impl Connect {
 		SendPacket((packet, self.remote))
 	}
 
-	pub(crate) fn wait_for_induction(
+	fn wait_for_induction(
 		&mut self,
 		from: SocketAddr,
 		timestamp: TimeStamp,
@@ -160,7 +148,6 @@ impl Connect {
 					Err(rr) => return NotHandled(rr),
 				};
 
-				// TODO: no handshake retransmit packet needed? is this right? Needs testing.
 				Connected(
 					None,
 					Connection {

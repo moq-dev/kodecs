@@ -87,7 +87,6 @@ bitflags! {
 		/// This entity supports stream ID packets
 		const STREAM = 0x40;
 
-		/// Again not sure... TODO:
 		const PACKET_FILTER = 0x80;
 
 		// currently implemented flags

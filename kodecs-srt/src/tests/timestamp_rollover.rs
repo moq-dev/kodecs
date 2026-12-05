@@ -75,7 +75,8 @@ fn timestamp_rollover() {
 	};
 
 	const PACKET_RATE: u32 = 10; // 10 packet/s
-	const STREAM_DURATION: u32 = 2 * 60 * 60; // 2 hours
+	// Just past the 2^32 microseconds (71.6 minutes) a timestamp wraps at.
+	const STREAM_DURATION: u32 = 75 * 60;
 
 	let packs_to_send = STREAM_DURATION * PACKET_RATE;
 	let latency = Duration::from_millis(10);

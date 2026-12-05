@@ -7,7 +7,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 license = "MIT"
 repository.workspace = true
 
-version = "0.2.0"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 
@@ -23,11 +23,12 @@ fuzz = []
 byteorder = "1"
 bytes = "1.10"
 rand = "0.10.1"
-rind = { version = "0.4.0", default-features = false }
+rind = { version = "0.5.0", default-features = false }
 thiserror = "2"
 
 [dev-dependencies]
-swole = "0.1.0"
+# Exactly the release flake.nix pins for the swole CLI, which refuses any other harness.
+swole = "=0.1.1"
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.

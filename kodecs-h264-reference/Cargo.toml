@@ -28,7 +28,8 @@ bindgen = "0.73.2"
 pkg-config = "0.3.34"
 
 [dev-dependencies]
-swole = "0.1.0"
+# Exactly the release flake.nix pins for the swole CLI, which refuses any other harness.
+swole = "=0.1.1"
 
 [[bench]]
 name = "decode"

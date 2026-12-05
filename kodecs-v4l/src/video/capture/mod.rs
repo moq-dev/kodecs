@@ -93,14 +93,13 @@ mod tests {
 	}
 
 	mod vivid {
-		use crate::capability::Flags;
 		use crate::video::Capture;
 		use crate::Format;
 
 		#[test]
 		#[ignore = "requires the vivid kernel module (`sudo modprobe vivid`)"]
 		fn capture_negotiates_an_enumerated_format() {
-			let device = crate::io::vivid_node(Flags::VIDEO_CAPTURE);
+			let device = crate::io::vivid_node();
 			let formats = device.enum_formats().unwrap();
 			let requested = Format::new(63, 47, formats[0].fourcc);
 			let actual = device.set_format(&requested).unwrap();

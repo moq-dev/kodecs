@@ -1,5 +1,3 @@
-use std::iter::Iterator;
-
 use super::SeqNumber;
 
 /// Iterator for compressing loss lists
@@ -89,60 +87,18 @@ where
 }
 
 #[cfg(test)]
-pub(super) struct DecompressLossList<I> {
-	iterator: I,
-
-	/// The next number of the range being expanded, and its last.
-	loop_next_end: Option<(SeqNumber, SeqNumber)>,
-}
-
-#[cfg(test)]
-impl<I: Iterator<Item = u32>> Iterator for DecompressLossList<I> {
-	type Item = SeqNumber;
-
-	fn next(&mut self) -> Option<SeqNumber> {
-		match self.loop_next_end {
-			Some((next, end)) if next == end => {
-				// loop is over
-				self.loop_next_end = None;
-				Some(next)
-			}
-			Some((next, end)) => {
-				// continue the loop
-				self.loop_next_end = Some((next + 1, end));
-				Some(next)
-			}
-			None => {
-				// no current loop
-				let next = self.iterator.next()?;
-				let start = SeqNumber::new_truncate(next & !(1 << 31));
-
-				// A range start whose end is missing or not after it is just its start.
-				if next & (1 << 31) != 0
-					&& let Some(end) = self.iterator.next().map(SeqNumber::new_truncate)
-					&& end > start
-				{
-					self.loop_next_end = Some((start + 1, end));
-				}
-				Some(start)
-			}
-		}
-	}
-}
-
-#[cfg(test)]
-pub(super) fn decompress_loss_list<I: Iterator<Item = u32>>(loss_list: I) -> DecompressLossList<I> {
-	DecompressLossList {
-		iterator: loss_list,
-		loop_next_end: None,
-	}
-}
-
-#[cfg(test)]
 mod test {
-	use super::*;
+	use super::{super::CompressedLossList, *};
 
 	const ONE: u32 = 1 << 31;
+
+	/// The losses `list` names, each range expanded.
+	fn expand(list: &[u32]) -> Vec<SeqNumber> {
+		CompressedLossList(list.to_vec())
+			.iter_ranges()
+			.flat_map(|(first, last)| std::iter::successors(Some(first), move |seq| (*seq < last).then(|| *seq + 1)))
+			.collect()
+	}
 
 	#[test]
 	fn loss_compression_test() {
@@ -154,7 +110,7 @@ mod test {
 					"Compressed wasn't same as given"
 				);
 				assert_eq!(
-					decompress_loss_list($y.iter().cloned()).collect::<Vec<_>>(),
+					expand(&$y),
 					$x.iter()
 						.cloned()
 						.map(SeqNumber::new_truncate)
@@ -185,13 +141,8 @@ mod test {
 	/// A peer's malformed range never panics or runs away: it counts as its start alone.
 	#[test]
 	fn malformed_ranges() {
-		let decompress = |list: &[u32]| decompress_loss_list(list.iter().copied()).collect::<Vec<_>>();
-		assert_eq!(decompress(&[10 | ONE]), [SeqNumber(10)], "unterminated");
-		assert_eq!(decompress(&[10 | ONE, 10]), [SeqNumber(10)], "empty");
-		assert_eq!(
-			decompress(&[10 | ONE, 5, 7]),
-			[SeqNumber(10), SeqNumber(7)],
-			"backwards"
-		);
+		assert_eq!(expand(&[10 | ONE]), [SeqNumber(10)], "unterminated");
+		assert_eq!(expand(&[10 | ONE, 10]), [SeqNumber(10)], "empty");
+		assert_eq!(expand(&[10 | ONE, 5, 7]), [SeqNumber(10), SeqNumber(7)], "backwards");
 	}
 }

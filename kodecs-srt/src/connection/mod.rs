@@ -324,7 +324,7 @@ impl DuplexConnection {
 				.status
 				.check_receive_close_timeout(now, self.receiver.is_flushed(), self.settings.local_sockid)
 			{
-				self.receiver().on_close_timeout(now);
+				self.receiver().on_close_timeout();
 			}
 			return self.next_timer(now, true);
 		}
@@ -345,7 +345,7 @@ impl DuplexConnection {
 			.status
 			.check_receive_close_timeout(now, self.receiver.is_flushed(), self.settings.local_sockid)
 		{
-			self.receiver().on_close_timeout(now);
+			self.receiver().on_close_timeout();
 		}
 		if self.status.check_sender_shutdown(
 			now,
@@ -495,14 +495,14 @@ impl DuplexConnection {
 			// libsrt sends a delay warning only to its file congestion controller, and a peer
 			// error only when a file transfer fails, so live mode has nothing to do for either.
 			CongestionWarning | PeerError(_) => self.unsolicited(now, "ignored control", &control),
-			// TODO: case UMSG_EXT: // 0x7FFF - reserved and user defined messages
 			Srt(s) => self.handle_srt_control_packet(now, s),
 		}
 	}
 
+	/// A listener repeats its response to a peer's handshake on an open connection.
 	fn handle_handshake_packet(&mut self, now: Instant) {
-		if let Some(control) = self.handshake.handle_handshake() {
-			self.output.send_control(now, control);
+		if let Handshake::Listener(control) = &self.handshake {
+			self.output.send_control(now, control.clone());
 		}
 	}
 
@@ -726,7 +726,7 @@ mod duplex_connection {
 				else {
 					panic!("expected in-window loss feedback");
 				};
-				assert_eq!(holes.iter_decompressed().collect::<Vec<_>>(), [base, base + 1]);
+				assert_eq!(holes.iter_ranges().collect::<Vec<_>>(), [(base, base + 1)]);
 			}
 			let now = start.saturating_add(TSBPD / 2);
 			if repair {

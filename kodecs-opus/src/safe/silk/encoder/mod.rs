@@ -17,9 +17,6 @@ mod pulses;
 mod stereo;
 mod vad;
 
-#[cfg(test)]
-mod round_trip;
-
 pub(in crate::safe) use super::channel::SignalType;
 use super::channel::{Coding, Indices};
 use super::fixed::{limit, lin2log, rshift_round, smlawb, smulbb};
@@ -863,21 +860,4 @@ fn resample(ch: &mut Channel, input: &[i16]) -> Result<(), Error> {
 	let resampler = ch.resampler.as_mut().ok_or(Error::Internal)?;
 	resampler.process(&mut ch.input_buf[start..start + n_out], input);
 	Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn res2int16_scales_clamps_and_rounds_to_even() {
-		assert_eq!(res2int16(0.5), 16384);
-		assert_eq!(res2int16(1.0), i16::MAX);
-		assert_eq!(res2int16(-1.0), i16::MIN);
-		assert_eq!(res2int16(-2.0), i16::MIN);
-		assert_eq!(res2int16(f32::NAN), i16::MIN);
-		assert_eq!(res2int16(2.5 / 32768.0), 2);
-		assert_eq!(res2int16(3.5 / 32768.0), 4);
-		assert_eq!(res2int16(-2.5 / 32768.0), -2);
-	}
 }

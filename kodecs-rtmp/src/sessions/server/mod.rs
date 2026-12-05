@@ -1,24 +1,16 @@
-mod active_stream;
 mod config;
 mod errors;
 mod events;
-mod outstanding_requests;
 mod publish_mode;
 mod result;
-mod session_state;
 
 #[cfg(test)]
 mod tests;
 
-use self::active_stream::{ActiveStream, StreamState};
-use self::outstanding_requests::OutstandingRequest;
-use self::session_state::SessionState;
 use super::connection::{Connection, Session};
 use crate::amf0::{Amf0Value, Value, Values};
 #[cfg(any(test, feature = "fuzz"))]
 use crate::chunk_io::ChunkDeserializer;
-#[cfg(test)]
-use crate::chunk_io::ChunkSerializer;
 use crate::chunk_io::Packet;
 use crate::messages::{Amf0Message, MessagePayload};
 use crate::messages::{PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
@@ -36,6 +28,38 @@ pub use self::errors::ServerSessionError;
 pub use self::events::{PlayStartValue, ServerSessionEvent};
 pub use self::publish_mode::PublishMode;
 pub use self::result::ServerSessionResult;
+
+enum SessionState {
+	Started,
+	/// A connect was accepted for `app_name`.
+	Connected {
+		app_name: String,
+	},
+	Completed,
+}
+
+enum StreamState {
+	Created,
+	Requested,
+	Publishing { stream_key: String },
+	Playing { stream_key: String },
+	Completed,
+}
+
+enum OutstandingRequest {
+	ConnectionRequest { app_name: String, transaction_id: f64 },
+	PublishRequested { stream_key: String },
+	PlayRequested { stream_key: String },
+}
+
+impl OutstandingRequest {
+	fn id(&self) -> u32 {
+		match self {
+			Self::ConnectionRequest { .. } => 0,
+			Self::PublishRequested { .. } | Self::PlayRequested { .. } => 1,
+		}
+	}
+}
 
 /// A session that represents the server side of a single RTMP connection.
 ///
@@ -60,7 +84,7 @@ pub struct ServerSession {
 	current_state: SessionState,
 	fms_version: String,
 	object_encoding: f64,
-	active_stream: Option<ActiveStream>,
+	active_stream: Option<StreamState>,
 	connect_response_properties: HashMap<String, Amf0Value>,
 }
 
@@ -251,13 +275,10 @@ impl ServerSession {
 		request_id: u32,
 		elapsed: Duration,
 	) -> Result<Vec<ServerSessionResult>, ServerSessionError> {
-		if self.request.as_ref().map(OutstandingRequest::id) != Some(request_id) {
-			return Err(ServerSessionError::InvalidRequestId);
-		}
-		let request = match self.request.take() {
-			Some(x) => x,
-			None => return Err(ServerSessionError::InvalidRequestId),
-		};
+		let request = self
+			.request
+			.take_if(|r| r.id() == request_id)
+			.ok_or(ServerSessionError::InvalidRequestId)?;
 
 		let outbound_timestamp = RtmpTimestamp::from_elapsed(elapsed);
 		match request {
@@ -266,12 +287,12 @@ impl ServerSession {
 				transaction_id,
 			} => self.accept_connection_request(app_name, transaction_id, outbound_timestamp),
 
-			OutstandingRequest::PublishRequested { stream_key, stream_id } => {
-				self.accept_publish_request(stream_id, stream_key, outbound_timestamp)
+			OutstandingRequest::PublishRequested { stream_key } => {
+				self.accept_publish_request(1, stream_key, outbound_timestamp)
 			}
 
-			OutstandingRequest::PlayRequested { stream_key, stream_id } => {
-				self.accept_play_request(stream_id, stream_key, outbound_timestamp)
+			OutstandingRequest::PlayRequested { stream_key } => {
+				self.accept_play_request(1, stream_key, outbound_timestamp)
 			}
 		}
 	}
@@ -287,21 +308,17 @@ impl ServerSession {
 		description: &str,
 		elapsed: Duration,
 	) -> Result<Vec<ServerSessionResult>, ServerSessionError> {
-		if self.request.as_ref().map(OutstandingRequest::id) != Some(request_id) {
-			return Err(ServerSessionError::InvalidRequestId);
-		}
-		let request = match self.request.take() {
-			Some(x) => x,
-			None => return Err(ServerSessionError::InvalidRequestId),
-		};
+		let request = self
+			.request
+			.take_if(|r| r.id() == request_id)
+			.ok_or(ServerSessionError::InvalidRequestId)?;
 
 		self.current_state = SessionState::Completed;
 		self.active_stream = None;
 
 		let (transaction_id, stream_id) = match request {
 			OutstandingRequest::ConnectionRequest { transaction_id, .. } => (transaction_id, 0),
-			OutstandingRequest::PublishRequested { stream_id, .. } => (0.0, stream_id),
-			OutstandingRequest::PlayRequested { stream_id, .. } => (0.0, stream_id),
+			OutstandingRequest::PublishRequested { .. } | OutstandingRequest::PlayRequested { .. } => (0.0, 1),
 		};
 
 		let outbound_timestamp = RtmpTimestamp::from_elapsed(elapsed);
@@ -369,18 +386,11 @@ impl ServerSession {
 	/// and must never decrease between calls.
 	pub fn finish_playing(&mut self, stream_id: u32, elapsed: Duration) -> Result<Packet, ServerSessionError> {
 		let stream_key = match self.active_stream.as_mut().filter(|_| stream_id == 1) {
-			Some(ActiveStream { current_state: state }) => {
-				let k = match state {
-					StreamState::Playing { stream_key: k } => k.clone(),
-					_ => {
-						return Err(ServerSessionError::ActionAttemptedOnInactiveStream {
-							action: "complete".to_string(),
-							stream_id,
-						});
-					}
+			Some(state @ StreamState::Playing { .. }) => {
+				let StreamState::Playing { stream_key } = std::mem::replace(state, StreamState::Completed) else {
+					unreachable!();
 				};
-				*state = StreamState::Completed;
-				k
+				stream_key
 			}
 			_ => {
 				return Err(ServerSessionError::ActionAttemptedOnInactiveStream {
@@ -509,66 +519,41 @@ impl ServerSession {
 		let Some(app_name) = self.app_name() else {
 			return Ok(Vec::new());
 		};
-
-		// First argument should be the stream id to close
-		if arguments.is_empty() {
+		let Some(Value::Number(stream_id)) = arguments.next() else {
 			return Ok(Vec::new());
-		}
-
-		let stream_id = match arguments.next().unwrap() {
-			Value::Number(x) => x as u32,
-			_ => return Ok(Vec::new()),
+		};
+		let stream_id = stream_id as u32;
+		let Some(state) = self.active_stream.as_mut().filter(|_| stream_id == 1) else {
+			return Ok(Vec::new());
 		};
 
-		let stream = match self.active_stream.as_mut().filter(|_| stream_id == 1) {
-			Some(x) => x,
-			None => return Ok(Vec::new()),
-		};
-
-		if !matches!(
-			stream.current_state,
-			StreamState::Publishing { .. } | StreamState::Playing { .. }
-		) {
-			let packet = self.create_error_packet(
-				"NetStream.Call.Failed",
-				"stream has not started",
-				0.0,
-				stream_id,
-				outbound_timestamp,
-			)?;
-			return Ok(vec![ServerSessionResult::OutboundResponse(packet)]);
-		}
-
-		// Before we change the stream state we need to grab the info from it for any
-		// events that need to be raised
-		let results = match stream.current_state {
-			StreamState::Publishing { ref stream_key } => {
-				let event = ServerSessionEvent::PublishStreamFinished {
-					app_name,
-					stream_key: stream_key.clone(),
-				};
-
-				vec![ServerSessionResult::RaisedEvent(event)]
+		let event = match state {
+			StreamState::Publishing { stream_key } => ServerSessionEvent::PublishStreamFinished {
+				app_name,
+				stream_key: stream_key.clone(),
+			},
+			StreamState::Playing { stream_key } => ServerSessionEvent::PlayStreamFinished {
+				app_name,
+				stream_key: stream_key.clone(),
+			},
+			_ => {
+				let packet = self.create_error_packet(
+					"NetStream.Call.Failed",
+					"stream has not started",
+					0.0,
+					stream_id,
+					outbound_timestamp,
+				)?;
+				return Ok(vec![ServerSessionResult::OutboundResponse(packet)]);
 			}
-
-			StreamState::Playing { ref stream_key } => {
-				let event = ServerSessionEvent::PlayStreamFinished {
-					app_name,
-					stream_key: stream_key.clone(),
-				};
-
-				vec![ServerSessionResult::RaisedEvent(event)]
-			}
-
-			_ => Vec::new(),
 		};
 
 		// A connection carries one publisher identity or one playback, never a replacement.
-		stream.current_state = StreamState::Completed;
+		*state = StreamState::Completed;
 		self.current_state = SessionState::Completed;
 		self.request = None;
 
-		Ok(results)
+		Ok(vec![ServerSessionResult::RaisedEvent(event)])
 	}
 
 	fn handle_command_create_stream(
@@ -586,22 +571,16 @@ impl ServerSession {
 			)?;
 			return Ok(vec![ServerSessionResult::OutboundResponse(packet)]);
 		}
-		let new_stream_id = 1;
+		self.active_stream = Some(StreamState::Created);
 
-		let new_stream = ActiveStream {
-			current_state: StreamState::Created,
-		};
-
-		self.active_stream = Some(new_stream);
-
-		let packet = self.create_success_response(
+		let message = RtmpMessage::Amf0Command {
+			command_name: "_result".to_string(),
 			transaction_id,
-			Amf0Value::Null,
-			vec![Amf0Value::Number(new_stream_id as f64)],
-			0,
-			outbound_timestamp,
-		)?; // Stream create result must always be on stream 0 for flash clients
-
+			command_object: Amf0Value::Null,
+			additional_arguments: vec![Amf0Value::Number(1.0)],
+		};
+		// Stream create result must always be on stream 0 for flash clients.
+		let packet = self.send(message, outbound_timestamp, 0, false, false)?;
 		Ok(vec![ServerSessionResult::OutboundResponse(packet)])
 	}
 
@@ -639,7 +618,7 @@ impl ServerSession {
 		let Some(stream) = self
 			.active_stream
 			.as_mut()
-			.filter(|s| stream_id == 1 && matches!(s.current_state, StreamState::Created))
+			.filter(|s| stream_id == 1 && matches!(s, StreamState::Created))
 		else {
 			return error(
 				self,
@@ -677,7 +656,6 @@ impl ServerSession {
 			};
 			let request = OutstandingRequest::PublishRequested {
 				stream_key: stream_key.to_owned(),
-				stream_id,
 			};
 			let event = ServerSessionEvent::PublishStreamRequested {
 				request_id: request.id(),
@@ -699,7 +677,6 @@ impl ServerSession {
 			let reset = matches!(arguments.next(), Some(Value::Boolean(true)));
 			let request = OutstandingRequest::PlayRequested {
 				stream_key: stream_key.to_owned(),
-				stream_id,
 			};
 			let event = ServerSessionEvent::PlayStreamRequested {
 				request_id: request.id(),
@@ -712,7 +689,7 @@ impl ServerSession {
 			};
 			(request, event)
 		};
-		stream.current_state = StreamState::Requested;
+		*stream = StreamState::Requested;
 		self.request = Some(request);
 		Ok(vec![ServerSessionResult::RaisedEvent(event)])
 	}
@@ -746,8 +723,8 @@ impl ServerSession {
 	/// The app and stream key `stream_id` is publishing, if it is the publishing stream.
 	fn publishing(&self, stream_id: u32) -> Option<(String, String)> {
 		let app_name = self.app_name()?;
-		match &self.active_stream.as_ref().filter(|_| stream_id == 1)?.current_state {
-			StreamState::Publishing { stream_key, .. } => Some((app_name, stream_key.clone())),
+		match self.active_stream.as_ref().filter(|_| stream_id == 1)? {
+			StreamState::Publishing { stream_key } => Some((app_name, stream_key.clone())),
 			_ => None,
 		}
 	}
@@ -817,20 +794,9 @@ impl ServerSession {
 		stream_key: String,
 		outbound_timestamp: RtmpTimestamp,
 	) -> Result<Vec<ServerSessionResult>, ServerSessionError> {
-		match self.active_stream.as_mut().filter(|_| stream_id == 1) {
-			Some(active_stream) => {
-				active_stream.current_state = StreamState::Publishing {
-					stream_key: stream_key.clone(),
-				};
-			}
-
-			None => {
-				return Err(ServerSessionError::ActionAttemptedOnInactiveStream {
-					action: "publish".to_string(),
-					stream_id,
-				});
-			}
-		};
+		self.active_stream = Some(StreamState::Publishing {
+			stream_key: stream_key.clone(),
+		});
 
 		let description = format!("Successfully started publishing on stream key {}", stream_key);
 
@@ -860,20 +826,9 @@ impl ServerSession {
 		stream_key: String,
 		outbound_timestamp: RtmpTimestamp,
 	) -> Result<Vec<ServerSessionResult>, ServerSessionError> {
-		match self.active_stream.as_mut().filter(|_| stream_id == 1) {
-			Some(active_stream) => {
-				active_stream.current_state = StreamState::Playing {
-					stream_key: stream_key.clone(),
-				};
-			}
-
-			None => {
-				return Err(ServerSessionError::ActionAttemptedOnInactiveStream {
-					action: "play".to_string(),
-					stream_id,
-				});
-			}
-		}
+		self.active_stream = Some(StreamState::Playing {
+			stream_key: stream_key.clone(),
+		});
 
 		let reset_status_object = create_status_object("status", "NetStream.Play.Reset", "Reset stream");
 		let reset_message = RtmpMessage::Amf0Command {
@@ -933,24 +888,6 @@ impl ServerSession {
 			ServerSessionResult::OutboundResponse(data1_packet),
 			ServerSessionResult::OutboundResponse(data2_packet),
 		])
-	}
-
-	fn create_success_response(
-		&mut self,
-		transaction_id: f64,
-		command_object: Amf0Value,
-		additional_arguments: Vec<Amf0Value>,
-		stream_id: u32,
-		outbound_timestamp: RtmpTimestamp,
-	) -> Result<Packet, ServerSessionError> {
-		let message = RtmpMessage::Amf0Command {
-			command_name: "_result".to_string(),
-			transaction_id,
-			command_object,
-			additional_arguments,
-		};
-
-		self.send(message, outbound_timestamp, stream_id, false, false)
 	}
 
 	fn create_error_response(

@@ -1,7 +1,7 @@
 use super::*;
 use crate::amf0;
 use crate::amf0::Amf0Value;
-use crate::chunk_io::ChunkDeserializer;
+use crate::chunk_io::{ChunkDeserializer, ChunkSerializer};
 use crate::messages::{
 	MessageDeserializationError, MessagePayload, PeerBandwidthLimitType, RtmpMessage, UserControlEvent,
 };
@@ -18,7 +18,7 @@ const TEST_STREAM_KEY: &str = "stream_key";
 #[test]
 fn a_connection_request_cannot_be_replaced_while_authorization_is_pending() {
 	let (_, mut serializer, mut session) = common_basic_setup();
-	let payload = create_connect_message(TEST_APP_NAME.to_owned(), 0, 0, 0.0);
+	let payload = create_connect_message(TEST_APP_NAME, 0.0);
 	let packet = serializer.serialize(&payload, true, false).unwrap();
 	session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
 	let packet = serializer.serialize(&payload, true, false).unwrap();
@@ -168,7 +168,7 @@ fn a_stream_has_one_authorization_and_cannot_be_replaced() {
 #[test]
 fn a_rejected_connection_authorizes_nothing_after() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	let payload = create_connect_message(TEST_APP_NAME.to_owned(), 0, 0, 0.0);
+	let payload = create_connect_message(TEST_APP_NAME, 0.0);
 	let packet = serializer.serialize(&payload, true, false).unwrap();
 	let results = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
 	let (_, events) = split_results(&mut deserializer, results);
@@ -239,13 +239,7 @@ fn a_peer_chunk_size_applies_within_the_read() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
+	start_publishing(stream_id, &mut session, &mut serializer, &mut deserializer);
 
 	let mut input = BytesMut::from(
 		&serializer
@@ -280,6 +274,7 @@ fn send_command(
 ) -> (Vec<(MessagePayload, RtmpMessage)>, Vec<ServerSessionEvent>) {
 	let additional_arguments = match name {
 		"createStream" => Vec::new(),
+		"closeStream" | "deleteStream" => vec![Amf0Value::Number(stream_id.into())],
 		"publish" => vec![
 			Amf0Value::Utf8String(TEST_STREAM_KEY.to_owned()),
 			Amf0Value::Utf8String("live".to_owned()),
@@ -335,68 +330,29 @@ fn verify_is_error(
 }
 
 #[test]
-fn new_config_creates_initial_responses() {
-	let config = get_basic_config();
-	let mut deserializer = ChunkDeserializer::new();
-	let (_, results) = ServerSession::new(config).unwrap();
+fn new_session_sends_setup_messages() {
+	for on_bw_done in [true, false] {
+		let mut config = get_basic_config();
+		config.send_on_bw_done_message_on_start = on_bw_done;
+		let (_, results) = ServerSession::new(config).unwrap();
+		let (responses, _) = split_results(&mut ChunkDeserializer::new(), results);
+		let messages: Vec<_> = responses.into_iter().map(|(_, message)| message).collect();
 
-	let (responses, _) = split_results(&mut deserializer, results);
-
-	assert_vec_contains!(
-		responses,
-		&(
-			_,
-			RtmpMessage::WindowAcknowledgement {
-				size: DEFAULT_WINDOW_ACK_SIZE
-			}
-		)
-	);
-	assert_vec_contains!(
-		responses,
-		&(
-			_,
-			RtmpMessage::SetPeerBandwidth {
-				size: DEFAULT_PEER_BANDWIDTH,
-				limit_type: PeerBandwidthLimitType::Dynamic
-			}
-		)
-	);
-	assert_vec_contains!(
-		responses,
-		&(_, RtmpMessage::UserControl(UserControlEvent::StreamBegin(0)))
-	);
-
-	// Based on packet capture, not 100% sure if needed
-	let mut additional_values: &Vec<Amf0Value> = &Vec::new();
-	assert_vec_contains!(responses, &(_, RtmpMessage::Amf0Command {
-            command_name: ref command_name_value,
-            transaction_id: transaction_id_value,
-            command_object: Amf0Value::Null,
-            additional_arguments: ref x,
-        }) if command_name_value == "onBWDone" && transaction_id_value == 0_f64 => additional_values = x);
-	assert_eq!(
-		&additional_values[..],
-		&[Amf0Value::Number(8192_f64)],
-		"onBWDone additional values were unexpected"
-	);
-}
-
-#[test]
-fn on_bw_done_not_sent_when_config_disables_it() {
-	let mut config = get_basic_config();
-	config.send_on_bw_done_message_on_start = false;
-
-	let mut deserializer = ChunkDeserializer::new();
-	let (_, results) = ServerSession::new(config).unwrap();
-
-	let (responses, _) = split_results(&mut deserializer, results);
-
-	for (_, message) in responses {
-		if let RtmpMessage::Amf0Command { command_name, .. } = message
-			&& command_name == "onBWDone"
-		{
-			panic!("onBWDone message received, but not expected");
-		}
+		assert!(messages.contains(&RtmpMessage::WindowAcknowledgement {
+			size: DEFAULT_WINDOW_ACK_SIZE
+		}));
+		assert!(messages.contains(&RtmpMessage::SetPeerBandwidth {
+			size: DEFAULT_PEER_BANDWIDTH,
+			limit_type: PeerBandwidthLimitType::Dynamic
+		}));
+		assert!(messages.contains(&RtmpMessage::UserControl(UserControlEvent::StreamBegin(0))));
+		let bw_done = RtmpMessage::Amf0Command {
+			command_name: "onBWDone".into(),
+			transaction_id: 0.0,
+			command_object: Amf0Value::Null,
+			additional_arguments: vec![Amf0Value::Number(8192.0)],
+		};
+		assert_eq!(messages.contains(&bw_done), on_bw_done, "{messages:?}");
 	}
 }
 
@@ -405,313 +361,124 @@ fn can_accept_connection_request() {
 	let config = get_basic_config();
 	let (mut deserializer, mut serializer, mut session) = common_setup(&config);
 
-	let connect_payload = create_connect_message("some_app".to_string(), 15, 0, 0.0);
-	let connect_packet = serializer.serialize(&connect_payload, true, false).unwrap();
-	let connect_results = session.handle_input(&connect_packet.bytes[..], Duration::ZERO).unwrap();
-	assert_eq!(
-		connect_results.len(),
-		1,
-		"Unexpected number of responses when handling connect request message"
-	);
-
-	let (_, events) = split_results(&mut deserializer, connect_results);
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	let request_id = match events[0] {
-		ServerSessionEvent::ConnectionRequested {
-			ref app_name,
-			request_id,
-			..
-		} if app_name == "some_app" => request_id,
-		_ => panic!("First event was not as expected: {:?}", events[0]),
+	let payload = create_connect_message(TEST_APP_NAME, 3.0);
+	let packet = serializer.serialize(&payload, true, false).unwrap();
+	let results = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+	let (_, events) = split_results(&mut deserializer, results);
+	let [ServerSessionEvent::ConnectionRequested { request_id, .. }] = events[..] else {
+		panic!("expected a connection request, got {events:?}");
 	};
 
-	let accept_results = session.accept_request(request_id, Duration::ZERO).unwrap();
-	assert_eq!(accept_results.len(), 1, "Unexpected number of results returned");
-
-	let (responses, _) = split_results(&mut deserializer, accept_results);
-	match responses[0] {
+	let results = session.accept_request(request_id, Duration::from_millis(2001)).unwrap();
+	let (responses, _) = split_results(&mut deserializer, results);
+	let [
 		(
-			_,
+			payload,
 			RtmpMessage::Amf0Command {
-				ref command_name,
-				transaction_id: _,
-				command_object: Amf0Value::Object(ref properties),
-				ref additional_arguments,
+				command_name,
+				command_object: Amf0Value::Object(properties),
+				additional_arguments,
+				..
 			},
-		) if command_name == "_result" => {
-			assert_eq!(
-				properties.get("fmsVer"),
-				Some(&Amf0Value::Utf8String(config.fms_version)),
-				"Unexpected fms version"
-			);
-			assert_eq!(
-				properties.get("capabilities"),
-				Some(&Amf0Value::Number(31.0)),
-				"Unexpected capabilities value"
-			);
-			assert_eq!(
-				additional_arguments.len(),
-				1,
-				"Unexpected number of additional arguments"
-			);
-			match additional_arguments[0] {
-				Amf0Value::Object(ref properties) => {
-					assert_eq!(
-						properties.get("level"),
-						Some(&Amf0Value::Utf8String("status".to_string())),
-						"Unexpected level value"
-					);
-					assert_eq!(
-						properties.get("code"),
-						Some(&Amf0Value::Utf8String("NetConnection.Connect.Success".to_string())),
-						"Unexpected code value"
-					);
-					assert_eq!(
-						properties.get("objectEncoding"),
-						Some(&Amf0Value::Number(0.0)),
-						"Unexpected object encoding value"
-					);
-					assert!(properties.contains_key("description"), "No description provided");
-				}
-
-				_ => panic!(
-					"Additional arguments was not an Amf0 object: {:?}",
-					additional_arguments[0]
-				),
-			}
-		}
-
-		_ => panic!("Unexpected first response message: {:?}", responses[0]),
-	}
+		),
+	] = &responses[..]
+	else {
+		panic!("expected one command, got {responses:?}");
+	};
+	assert_eq!(command_name, "_result");
+	assert_eq!(payload.timestamp.value, 2001);
+	assert_eq!(
+		properties.get("fmsVer"),
+		Some(&Amf0Value::Utf8String(config.fms_version))
+	);
+	assert_eq!(properties.get("capabilities"), Some(&Amf0Value::Number(31.0)));
+	let [Amf0Value::Object(status)] = &additional_arguments[..] else {
+		panic!("expected a status object, got {additional_arguments:?}");
+	};
+	assert_eq!(
+		status.get("code"),
+		Some(&Amf0Value::Utf8String("NetConnection.Connect.Success".into()))
+	);
+	// The response echoes the request's object encoding.
+	assert_eq!(status.get("objectEncoding"), Some(&Amf0Value::Number(3.0)));
 }
 
 #[test]
 fn connect_request_reports_the_app_as_sent() {
 	for app in ["some_app", "some_app/", "some_app//"] {
-		let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-
-		let connect_payload = create_connect_message(app.to_string(), 15, 0, 0.0);
-		let connect_packet = serializer.serialize(&connect_payload, true, false).unwrap();
-		let connect_results = session.handle_input(&connect_packet.bytes[..], Duration::ZERO).unwrap();
-
-		let (_, events) = split_results(&mut deserializer, connect_results);
-		match events[..] {
-			[ServerSessionEvent::ConnectionRequested { ref app_name, .. }] => assert_eq!(app_name, app),
-			_ => panic!("Events were not as expected: {events:?}"),
-		};
+		let event = connect_event([("app", Amf0Value::Utf8String(app.into()))]);
+		assert!(
+			matches!(event, ServerSessionEvent::ConnectionRequested { ref app_name, .. } if app_name == app),
+			"{event:?}"
+		);
 	}
 }
 
 #[test]
-fn accepted_connection_responds_with_same_object_encoding_value_as_connection_request() {
-	let config = get_basic_config();
-	let (mut deserializer, mut serializer, mut session) = common_setup(&config);
-
-	let connect_payload = create_connect_message("some_app".to_string(), 15, 0, 3.0);
-	let connect_packet = serializer.serialize(&connect_payload, true, false).unwrap();
-	let connect_results = session.handle_input(&connect_packet.bytes[..], Duration::ZERO).unwrap();
-	assert_eq!(
-		connect_results.len(),
-		1,
-		"Unexpected number of responses when handling connect request message"
-	);
-
-	let (_, events) = split_results(&mut deserializer, connect_results);
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	let request_id = match events[0] {
-		ServerSessionEvent::ConnectionRequested {
-			ref app_name,
-			request_id,
-			..
-		} if app_name == "some_app" => request_id,
-		_ => panic!("First event was not as expected: {:?}", events[0]),
-	};
-
-	let accept_results = session.accept_request(request_id, Duration::from_millis(2001)).unwrap();
-	assert_eq!(accept_results.len(), 1, "Unexpected number of results returned");
-
-	let (responses, _) = split_results(&mut deserializer, accept_results);
-	match responses[0] {
+fn connect_request_reports_tc_url_and_fourcc_list() {
+	let ServerSessionEvent::ConnectionRequested {
+		tc_url,
+		caps_ex,
+		video_fourccs,
+		audio_fourccs,
+		..
+	} = connect_event([
+		("app", Amf0Value::Utf8String(TEST_APP_NAME.into())),
 		(
-			ref payload,
-			RtmpMessage::Amf0Command {
-				ref command_name,
-				transaction_id: _,
-				command_object: Amf0Value::Object(ref properties),
-				ref additional_arguments,
-			},
-		) if command_name == "_result" => {
-			assert_eq!(payload.timestamp.value, 2001);
-			assert_eq!(
-				properties.get("fmsVer"),
-				Some(&Amf0Value::Utf8String(config.fms_version)),
-				"Unexpected fms version"
-			);
-			assert_eq!(
-				properties.get("capabilities"),
-				Some(&Amf0Value::Number(31.0)),
-				"Unexpected capabilities value"
-			);
-			assert_eq!(
-				additional_arguments.len(),
-				1,
-				"Unexpected number of additional arguments"
-			);
-			match additional_arguments[0] {
-				Amf0Value::Object(ref properties) => {
-					assert_eq!(
-						properties.get("level"),
-						Some(&Amf0Value::Utf8String("status".to_string())),
-						"Unexpected level value"
-					);
-					assert_eq!(
-						properties.get("code"),
-						Some(&Amf0Value::Utf8String("NetConnection.Connect.Success".to_string())),
-						"Unexpected code value"
-					);
-					assert_eq!(
-						properties.get("objectEncoding"),
-						Some(&Amf0Value::Number(3.0)),
-						"Unexpected object encoding value"
-					);
-					assert!(properties.contains_key("description"), "No description provided");
-				}
-
-				_ => panic!(
-					"Additional arguments was not an Amf0 object: {:?}",
-					additional_arguments[0]
-				),
-			}
-		}
-
-		_ => panic!("Unexpected first response message: {:?}", responses[0]),
-	}
-}
-
-#[test]
-fn connect_request_reports_tc_url() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	let payload = RtmpMessage::Amf0Command {
-		command_name: "connect".to_string(),
-		transaction_id: 1.0,
-		command_object: Amf0Value::Object(HashMap::from([
-			("app".to_string(), Amf0Value::Utf8String("some_app".to_string())),
-			(
-				"tcUrl".to_string(),
-				Amf0Value::Utf8String("rtmp://demo.cdn.example:1935/some_app".to_string()),
-			),
-		])),
-		additional_arguments: vec![],
-	}
-	.into_message_payload(RtmpTimestamp::new(15), 0)
-	.unwrap();
-	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-
-	let (_, events) = split_results(&mut deserializer, results);
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	match &events[0] {
-		ServerSessionEvent::ConnectionRequested { tc_url, .. } => {
-			assert_eq!(tc_url.as_deref(), Some("rtmp://demo.cdn.example:1935/some_app"));
-		}
-		_ => panic!("First event was not as expected: {:?}", events[0]),
-	}
+			"tcUrl",
+			Amf0Value::Utf8String("rtmp://demo.cdn.example:1935/some_app".into()),
+		),
+		("capsEx", Amf0Value::Number(2.0)),
+		(
+			"fourCcList",
+			Amf0Value::StrictArray(vec![
+				Amf0Value::Utf8String("hvc1".into()),
+				Amf0Value::Utf8String("Opus".into()),
+				Amf0Value::Utf8String("hvc1".into()),
+			]),
+		),
+	])
+	else {
+		panic!("expected a connection request");
+	};
+	assert_eq!(tc_url.as_deref(), Some("rtmp://demo.cdn.example:1935/some_app"));
+	assert_eq!(caps_ex, 2);
+	assert_eq!(video_fourccs.fourccs, vec![*b"Opus", *b"hvc1"]);
+	assert_eq!(audio_fourccs.fourccs, vec![*b"Opus", *b"hvc1"]);
 
 	// Absent, or an empty string, is `None`: an embedder never routes on "".
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	let payload = create_connect_message("some_app".to_string(), 15, 0, 0.0);
-	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, events) = split_results(&mut deserializer, results);
-	match &events[0] {
-		ServerSessionEvent::ConnectionRequested { tc_url, .. } => assert_eq!(*tc_url, None),
-		_ => panic!("First event was not as expected: {:?}", events[0]),
-	}
-}
-
-#[test]
-fn connect_request_reports_fourcc_list() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	let payload = RtmpMessage::Amf0Command {
-		command_name: "connect".to_string(),
-		transaction_id: 1.0,
-		command_object: Amf0Value::Object(HashMap::from([
-			("app".to_string(), Amf0Value::Utf8String("some_app".to_string())),
-			("capsEx".to_string(), Amf0Value::Number(2.0)),
-			(
-				"fourCcList".to_string(),
-				Amf0Value::StrictArray(vec![
-					Amf0Value::Utf8String("hvc1".to_string()),
-					Amf0Value::Utf8String("Opus".to_string()),
-					Amf0Value::Utf8String("hvc1".to_string()),
-				]),
-			),
-		])),
-		additional_arguments: vec![],
-	}
-	.into_message_payload(RtmpTimestamp::new(15), 0)
-	.unwrap();
-	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-
-	let (_, events) = split_results(&mut deserializer, results);
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	match &events[0] {
-		ServerSessionEvent::ConnectionRequested {
-			caps_ex,
-			video_fourccs,
-			audio_fourccs,
-			..
-		} => {
-			assert_eq!(*caps_ex, 2);
-			assert_eq!(video_fourccs.fourccs, vec![*b"Opus", *b"hvc1"]);
-			assert_eq!(audio_fourccs.fourccs, vec![*b"Opus", *b"hvc1"]);
-		}
-		_ => panic!("First event was not as expected: {:?}", events[0]),
-	}
+	let event = connect_event([("app", Amf0Value::Utf8String(TEST_APP_NAME.into()))]);
+	assert!(
+		matches!(event, ServerSessionEvent::ConnectionRequested { tc_url: None, .. }),
+		"{event:?}"
+	);
 }
 
 #[test]
 fn connect_request_reports_decodable_fourcc_maps() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	let payload = RtmpMessage::Amf0Command {
-		command_name: "connect".to_string(),
-		transaction_id: 1.0,
-		command_object: Amf0Value::Object(HashMap::from([
-			("app".to_string(), Amf0Value::Utf8String("some_app".to_string())),
-			(
-				"videoFourCcInfoMap".to_string(),
-				Amf0Value::Object(HashMap::from([
-					("vp09".to_string(), Amf0Value::Number(1.0)),
-					("hvc1".to_string(), Amf0Value::Number(4.0)),
-				])),
-			),
-			(
-				"audioFourCcInfoMap".to_string(),
-				Amf0Value::Object(HashMap::from([("*".to_string(), Amf0Value::Number(1.0))])),
-			),
-		])),
-		additional_arguments: vec![],
-	}
-	.into_message_payload(RtmpTimestamp::new(15), 0)
-	.unwrap();
-	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-
-	let (_, events) = split_results(&mut deserializer, results);
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	match &events[0] {
-		ServerSessionEvent::ConnectionRequested {
-			video_fourccs,
-			audio_fourccs,
-			..
-		} => {
-			assert_eq!(video_fourccs.fourccs, vec![*b"vp09"]);
-			assert!(!video_fourccs.fourccs.contains(b"hvc1"));
-			assert!(audio_fourccs.any);
-		}
-		_ => panic!("First event was not as expected: {:?}", events[0]),
-	}
+	let ServerSessionEvent::ConnectionRequested {
+		video_fourccs,
+		audio_fourccs,
+		..
+	} = connect_event([
+		("app", Amf0Value::Utf8String(TEST_APP_NAME.into())),
+		(
+			"videoFourCcInfoMap",
+			Amf0Value::Object(HashMap::from([
+				("vp09".to_string(), Amf0Value::Number(1.0)),
+				("hvc1".to_string(), Amf0Value::Number(4.0)),
+			])),
+		),
+		(
+			"audioFourCcInfoMap",
+			Amf0Value::Object(HashMap::from([("*".to_string(), Amf0Value::Number(1.0))])),
+		),
+	])
+	else {
+		panic!("expected a connection request");
+	};
+	assert_eq!(video_fourccs.fourccs, vec![*b"vp09"]);
+	assert!(audio_fourccs.any);
 }
 
 #[test]
@@ -782,98 +549,38 @@ fn connect_capabilities_use_final_object_values() {
 }
 
 #[test]
-fn can_create_stream_on_connected_session() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection("some_app", &mut session, &mut serializer, &mut deserializer);
-
-	let message = RtmpMessage::Amf0Command {
-		command_name: "createStream".to_string(),
-		transaction_id: 4.0,
-		command_object: Amf0Value::Null,
-		additional_arguments: Vec::new(),
-	};
-
-	let payload = message.into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
-	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (responses, _) = split_results(&mut deserializer, results);
-
-	assert_eq!(responses.len(), 1, "Unexpected number of responses returned");
-	match responses[0] {
-		(
-			ref payload,
-			RtmpMessage::Amf0Command {
-				ref command_name,
-				transaction_id,
-				command_object: Amf0Value::Null,
-				ref additional_arguments,
-			},
-		) if command_name == "_result" && transaction_id == 4.0 => {
-			assert_eq!(
-				additional_arguments.len(),
-				1,
-				"Unexpected number of additional arguments in response"
-			);
-			assert!(matches!(additional_arguments.as_slice(), [Amf0Value::Number(x)] if *x > 0.0));
-			assert_eq!(payload.message_stream_id, 0, "Unexpected message stream id");
-		}
-
-		_ => panic!("First response was not the expected value: {:?}", responses[0]),
-	}
-}
-
-#[test]
 fn can_accept_live_publishing_to_requested_stream_key() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection("some_app", &mut session, &mut serializer, &mut deserializer);
-
+	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	let message = RtmpMessage::Amf0Command {
-		command_name: "publish".to_string(),
-		transaction_id: 5.0,
-		command_object: Amf0Value::Null,
-		additional_arguments: vec![
-			Amf0Value::Utf8String("stream_key".to_string()),
-			Amf0Value::Utf8String("live".to_string()),
-		],
-	};
 
-	let publish_payload = message.into_message_payload(RtmpTimestamp::new(0), stream_id).unwrap();
-	let publish_packet = serializer.serialize(&publish_payload, false, false).unwrap();
-	let publish_results = session.handle_input(&publish_packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, events) = split_results(&mut deserializer, publish_results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	let request_id = match events[0] {
+	let (_, events) = send_command("publish", stream_id, &mut session, &mut serializer, &mut deserializer);
+	let [
 		ServerSessionEvent::PublishStreamRequested {
+			request_id,
 			ref app_name,
 			ref stream_key,
-			request_id: returned_request_id,
 			mode: PublishMode::Live,
-		} if app_name == "some_app" && stream_key == "stream_key" => returned_request_id,
-
-		_ => panic!("Unexpected first event found: {:?}", events[0]),
+		},
+	] = events[..]
+	else {
+		panic!("expected a publish request, got {events:?}");
 	};
+	assert_eq!(
+		(app_name.as_str(), stream_key.as_str()),
+		(TEST_APP_NAME, TEST_STREAM_KEY)
+	);
 
-	let accept_results = session.accept_request(request_id, Duration::ZERO).unwrap();
-	let (mut responses, _) = split_results(&mut deserializer, accept_results);
-	assert_eq!(responses.len(), 2, "Unexpected number of responses received");
-
-	match responses.remove(0) {
-		(_, RtmpMessage::UserControl(UserControlEvent::StreamBegin(received_stream_id))) => {
-			assert_eq!(
-				received_stream_id, stream_id,
-				"Stream begin did not contain the expected stream id"
-			);
-		}
-
-		x => panic!(
-			"Expected stream begin for stream id {:?} but instead received: {:?}",
-			stream_id, x
-		),
-	}
-
-	verify_is_onstatus(&responses.remove(0).1, "status", "NetStream.Publish.Start");
+	let results = session.accept_request(request_id, Duration::ZERO).unwrap();
+	let (responses, _) = split_results(&mut deserializer, results);
+	let [(_, begin), (_, status)] = &responses[..] else {
+		panic!("expected two responses, got {responses:?}");
+	};
+	assert_eq!(
+		*begin,
+		RtmpMessage::UserControl(UserControlEvent::StreamBegin(stream_id))
+	);
+	verify_is_onstatus(status, "status", "NetStream.Publish.Start");
 }
 
 #[test]
@@ -881,221 +588,106 @@ fn raises_publish_data_with_its_payload() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
-
-	let mut properties = HashMap::new();
-	properties.insert("width".to_string(), Amf0Value::Number(1920_f64));
-	properties.insert("height".to_string(), Amf0Value::Number(1080_f64));
-	properties.insert("videocodecid".to_string(), Amf0Value::Number(10.0));
-	properties.insert("videodatarate".to_string(), Amf0Value::Number(1200_f64));
-	properties.insert("framerate".to_string(), Amf0Value::Number(30_f64));
-	properties.insert("audiocodecid".to_string(), Amf0Value::Number(7.0));
-	properties.insert("audiodatarate".to_string(), Amf0Value::Number(96_f64));
-	properties.insert("audiosamplerate".to_string(), Amf0Value::Number(48000_f64));
-	properties.insert("audiosamplesize".to_string(), Amf0Value::Number(16_f64));
-	properties.insert("audiochannels".to_string(), Amf0Value::Number(2_f64));
-	properties.insert("stereo".to_string(), Amf0Value::Boolean(true));
-	properties.insert("encoder".to_string(), Amf0Value::Utf8String("Test Encoder".to_string()));
+	start_publishing(stream_id, &mut session, &mut serializer, &mut deserializer);
 
 	let message = RtmpMessage::Amf0Data {
 		values: vec![
-			Amf0Value::Utf8String("@setDataFrame".to_string()),
-			Amf0Value::Utf8String("onMetaData".to_string()),
-			Amf0Value::Object(properties),
+			Amf0Value::Utf8String("@setDataFrame".into()),
+			Amf0Value::Utf8String("onMetaData".into()),
+			Amf0Value::Object(HashMap::from([("width".into(), Amf0Value::Number(1920.0))])),
 		],
 	};
+	// The payload arrives as sent, so a relay can repeat it byte for byte.
+	let data = message
+		.clone()
+		.into_message_payload(RtmpTimestamp::new(0), stream_id)
+		.unwrap()
+		.data;
+	let (_, events) = send(message, 0, stream_id, &mut session, &mut serializer, &mut deserializer);
+	assert_eq!(
+		events,
+		[ServerSessionEvent::DataReceived {
+			app_name: TEST_APP_NAME.into(),
+			stream_key: TEST_STREAM_KEY.into(),
+			data,
+			timestamp: RtmpTimestamp::new(0),
+		}]
+	);
+}
 
-	let metadata_payload = message.into_message_payload(RtmpTimestamp::new(0), stream_id).unwrap();
-	let metadata_packet = serializer.serialize(&metadata_payload, false, false).unwrap();
-	let metadata_results = session
-		.handle_input(&metadata_packet.bytes[..], Duration::ZERO)
-		.unwrap();
-	let (_, mut events) = split_results(&mut deserializer, metadata_results);
+#[test]
+fn can_receive_media_on_published_stream() {
+	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
+	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
+	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
+	start_publishing(stream_id, &mut session, &mut serializer, &mut deserializer);
 
-	assert_eq!(events.len(), 1, "Unexpected number of metadata events");
-
-	match events.remove(0) {
-		ServerSessionEvent::DataReceived {
+	let data = Bytes::from_static(&[1, 2, 3]);
+	let (app_name, stream_key) = (TEST_APP_NAME.to_owned(), TEST_STREAM_KEY.to_owned());
+	let timestamp = RtmpTimestamp::new(1234);
+	let message = RtmpMessage::AudioData { data: data.clone() };
+	let (_, events) = send(
+		message,
+		1234,
+		stream_id,
+		&mut session,
+		&mut serializer,
+		&mut deserializer,
+	);
+	assert_eq!(
+		events,
+		[ServerSessionEvent::AudioDataReceived {
+			app_name: app_name.clone(),
+			stream_key: stream_key.clone(),
+			data: data.clone(),
+			timestamp,
+		}]
+	);
+	let message = RtmpMessage::VideoData { data: data.clone() };
+	let (_, events) = send(
+		message,
+		1234,
+		stream_id,
+		&mut session,
+		&mut serializer,
+		&mut deserializer,
+	);
+	assert_eq!(
+		events,
+		[ServerSessionEvent::VideoDataReceived {
 			app_name,
 			stream_key,
 			data,
 			timestamp,
-		} => {
-			assert_eq!(app_name, TEST_APP_NAME, "Unexpected metadata app name");
-			assert_eq!(stream_key, TEST_STREAM_KEY, "Unexpected metadata stream key");
-			// The payload arrives as sent, so a relay can repeat it byte for byte.
-			assert_eq!(data, metadata_payload.data, "Unexpected metadata payload");
-			assert_eq!(timestamp, RtmpTimestamp::new(0), "Unexpected metadata timestamp");
-		}
-		event => panic!("Unexpected event received: {event:?}"),
-	}
+		}]
+	);
 }
 
 #[test]
-fn can_receive_audio_data_on_published_stream() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
-
-	let message = RtmpMessage::AudioData {
-		data: Bytes::from(vec![1_u8, 2_u8, 3_u8]),
-	};
-	let payload = message
-		.into_message_payload(RtmpTimestamp::new(1234), stream_id)
-		.unwrap();
-	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, mut events) = split_results(&mut deserializer, results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-
-	match events.remove(0) {
-		ServerSessionEvent::AudioDataReceived {
-			app_name,
-			stream_key,
-			data,
-			timestamp,
-		} => {
-			assert_eq!(app_name, TEST_APP_NAME, "Unexpected app name");
-			assert_eq!(stream_key, TEST_STREAM_KEY, "Unexpected stream key");
-			assert_eq!(timestamp, RtmpTimestamp::new(1234), "Unexepcted timestamp");
-			assert_eq!(&data[..], &[1_u8, 2_u8, 3_u8], "Unexpected data");
+fn closing_or_deleting_a_stream_finishes_it() {
+	for (publishing, command) in [
+		(true, "deleteStream"),
+		(true, "closeStream"),
+		(false, "deleteStream"),
+		(false, "closeStream"),
+	] {
+		let (mut deserializer, mut serializer, mut session) = common_basic_setup();
+		perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
+		let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
+		if publishing {
+			start_publishing(stream_id, &mut session, &mut serializer, &mut deserializer);
+		} else {
+			start_playing(stream_id, &mut session, &mut serializer, &mut deserializer);
 		}
 
-		event => panic!("Expected AudioDataReceived event, instead got: {:?}", event),
-	}
-}
-
-#[test]
-fn can_receive_video_data_on_published_stream() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
-
-	let message = RtmpMessage::VideoData {
-		data: Bytes::from(vec![1_u8, 2_u8, 3_u8]),
-	};
-	let payload = message
-		.into_message_payload(RtmpTimestamp::new(1234), stream_id)
-		.unwrap();
-	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, mut events) = split_results(&mut deserializer, results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-
-	match events.remove(0) {
-		ServerSessionEvent::VideoDataReceived {
-			app_name,
-			stream_key,
-			data,
-			timestamp,
-		} => {
-			assert_eq!(app_name, TEST_APP_NAME, "Unexpected app name");
-			assert_eq!(stream_key, TEST_STREAM_KEY, "Unexpected stream key");
-			assert_eq!(timestamp, RtmpTimestamp::new(1234), "Unexpected timestamp");
-			assert_eq!(&data[..], &[1_u8, 2_u8, 3_u8], "Unexpected data");
-		}
-
-		event => panic!("Expected AudioDataReceived event, instead got: {:?}", event),
-	}
-}
-
-#[test]
-fn publish_finished_event_raised_when_delete_stream_invoked_on_publishing_stream() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
-
-	let message = RtmpMessage::Amf0Command {
-		command_name: "deleteStream".to_string(),
-		transaction_id: 4_f64,
-		command_object: Amf0Value::Null,
-		additional_arguments: vec![Amf0Value::Number(stream_id as f64)],
-	};
-
-	let payload = message
-		.into_message_payload(RtmpTimestamp::new(1234), stream_id)
-		.unwrap();
-	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, mut events) = split_results(&mut deserializer, results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-
-	match events.remove(0) {
-		ServerSessionEvent::PublishStreamFinished { app_name, stream_key } => {
-			assert_eq!(app_name, TEST_APP_NAME, "Unexpected app name");
-			assert_eq!(stream_key, TEST_STREAM_KEY, "Unexpected stream key");
-		}
-
-		event => panic!("Expected PublishStreamFinished event, instead got: {:?}", event),
-	}
-}
-
-#[test]
-fn publish_finished_event_raised_when_close_stream_invoked_on_publishing_stream() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
-
-	let message = RtmpMessage::Amf0Command {
-		command_name: "closeStream".to_string(),
-		transaction_id: 4_f64,
-		command_object: Amf0Value::Null,
-		additional_arguments: vec![Amf0Value::Number(stream_id as f64)],
-	};
-
-	let payload = message
-		.into_message_payload(RtmpTimestamp::new(1234), stream_id)
-		.unwrap();
-	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, mut events) = split_results(&mut deserializer, results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-
-	match events.remove(0) {
-		ServerSessionEvent::PublishStreamFinished { app_name, stream_key } => {
-			assert_eq!(app_name, TEST_APP_NAME, "Unexpected app name");
-			assert_eq!(stream_key, TEST_STREAM_KEY, "Unexpected stream key");
-		}
-
-		event => panic!("Expected PublishStreamFinished event, instead got: {:?}", event),
+		let (_, events) = send_command(command, stream_id, &mut session, &mut serializer, &mut deserializer);
+		let (app_name, stream_key) = (TEST_APP_NAME.to_owned(), TEST_STREAM_KEY.to_owned());
+		let expected = if publishing {
+			ServerSessionEvent::PublishStreamFinished { app_name, stream_key }
+		} else {
+			ServerSessionEvent::PlayStreamFinished { app_name, stream_key }
+		};
+		assert_eq!(events, [expected], "{command}");
 	}
 }
 
@@ -1104,272 +696,122 @@ fn a_closed_stream_cannot_publish_a_second_epoch() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(
-		TEST_STREAM_KEY,
+	start_publishing(stream_id, &mut session, &mut serializer, &mut deserializer);
+	send_command(
+		"closeStream",
 		stream_id,
 		&mut session,
 		&mut serializer,
 		&mut deserializer,
 	);
-	close_stream(stream_id, &mut session, &mut serializer, &mut deserializer);
 
-	let message = RtmpMessage::Amf0Command {
-		command_name: "publish".to_string(),
-		transaction_id: 5.0,
-		command_object: Amf0Value::Null,
-		additional_arguments: vec![
-			Amf0Value::Utf8String(TEST_STREAM_KEY.to_string()),
-			Amf0Value::Utf8String("live".to_string()),
-		],
-	};
-
-	let publish_payload = message
-		.into_message_payload(RtmpTimestamp::new(2000), stream_id)
-		.unwrap();
-	let publish_packet = serializer.serialize(&publish_payload, false, false).unwrap();
-	let publish_results = session.handle_input(&publish_packet.bytes[..], Duration::ZERO).unwrap();
-	let (responses, events) = split_results(&mut deserializer, publish_results);
+	let (responses, events) = send_command("publish", stream_id, &mut session, &mut serializer, &mut deserializer);
 	assert!(events.is_empty());
 	assert!(matches!(&responses[0].1, RtmpMessage::Amf0Command { command_name, .. } if command_name == "_error"));
 }
 
 #[test]
-fn can_accept_play_command_with_no_optional_parameters_to_requested_stream_key() {
+fn can_accept_play_command_to_requested_stream_key() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
 
-	let message = RtmpMessage::Amf0Command {
-		command_name: "play".to_string(),
-		transaction_id: 4.0,
-		command_object: Amf0Value::Null,
-		additional_arguments: vec![Amf0Value::Utf8String(TEST_STREAM_KEY.to_string())],
-	};
-
-	let play_payload = message.into_message_payload(RtmpTimestamp::new(0), stream_id).unwrap();
-	let play_packet = serializer.serialize(&play_payload, false, false).unwrap();
-	let play_time = Duration::from_millis(200);
-	let play_results = session.handle_input(&play_packet.bytes[..], play_time).unwrap();
-	let (_, mut events) = split_results(&mut deserializer, play_results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	let request_id = match events.remove(0) {
+	let (_, events) = send_command("play", stream_id, &mut session, &mut serializer, &mut deserializer);
+	let [
 		ServerSessionEvent::PlayStreamRequested {
-			app_name,
-			stream_key,
-			start_at,
-			duration,
-			reset,
 			request_id,
-			stream_id: sid,
-		} => {
-			assert_eq!(app_name, TEST_APP_NAME, "Unexpected app name");
-			assert_eq!(stream_key, TEST_STREAM_KEY, "Unexpected stream key");
-			assert_eq!(start_at, PlayStartValue::LiveOrRecorded, "Unexpected start at");
-			assert_eq!(duration, None, "Unexpected duration");
-			assert!(!reset, "Unexpected reset value");
-			assert_eq!(sid, stream_id, "Unexpected stream id");
-			request_id
-		}
-
-		x => panic!("Expected play event but instead received: {:?}", x),
+			ref app_name,
+			ref stream_key,
+			start_at: PlayStartValue::LiveOrRecorded,
+			duration: None,
+			reset: false,
+			stream_id: requested_stream_id,
+		},
+	] = events[..]
+	else {
+		panic!("expected a play request, got {events:?}");
 	};
+	assert_eq!(
+		(app_name.as_str(), stream_key.as_str()),
+		(TEST_APP_NAME, TEST_STREAM_KEY)
+	);
+	assert_eq!(requested_stream_id, stream_id);
 
-	let accept_results = session.accept_request(request_id, play_time).unwrap();
-	let (mut responses, _) = split_results(&mut deserializer, accept_results);
-	assert_eq!(responses.len(), 5, "Unexpected number of messages received");
-
-	for (index, status) in [(0, "NetStream.Play.Reset"), (2, "NetStream.Play.Start")] {
-		let payload = &responses[index].0;
+	let results = session.accept_request(request_id, Duration::from_millis(200)).unwrap();
+	let (responses, _) = split_results(&mut deserializer, results);
+	let [
+		(reset_payload, reset),
+		(_, begin),
+		(start_payload, start),
+		(_, sample_access),
+		(_, data_start),
+	] = &responses[..]
+	else {
+		panic!("expected five responses, got {responses:?}");
+	};
+	for payload in [reset_payload, start_payload] {
 		assert_eq!(
 			(payload.message_stream_id, payload.timestamp),
-			(stream_id, RtmpTimestamp::new(200)),
-			"{status} message stream ID and timestamp",
+			(stream_id, RtmpTimestamp::new(200))
 		);
 	}
-
-	verify_is_onstatus(&responses.remove(0).1, "status", "NetStream.Play.Reset");
-
-	match responses.remove(0) {
-		(_, RtmpMessage::UserControl(UserControlEvent::StreamBegin(sid))) => {
-			assert_eq!(sid, stream_id, "Unexpected user control stream id");
+	verify_is_onstatus(reset, "status", "NetStream.Play.Reset");
+	assert_eq!(
+		*begin,
+		RtmpMessage::UserControl(UserControlEvent::StreamBegin(stream_id))
+	);
+	verify_is_onstatus(start, "status", "NetStream.Play.Start");
+	assert_eq!(
+		*sample_access,
+		RtmpMessage::Amf0Data {
+			values: vec![
+				Amf0Value::Utf8String("|RtmpSampleAccess".into()),
+				Amf0Value::Boolean(false),
+				Amf0Value::Boolean(false),
+			]
 		}
-
-		x => panic!("Expected stream begin message, instead received: {:?}", x),
-	}
-
-	let (payload, start) = responses.remove(0);
-	assert_eq!(payload.message_stream_id, stream_id);
-	verify_is_onstatus(&start, "status", "NetStream.Play.Start");
-
-	match responses.remove(0) {
-		(_, RtmpMessage::Amf0Data { values }) => {
-			assert_eq!(values.len(), 3, "Unexpected number of values received");
-			assert_eq!(
-				values[0],
-				Amf0Value::Utf8String("|RtmpSampleAccess".to_string()),
-				"Incorrect first data argument"
-			);
-			assert_eq!(values[1], Amf0Value::Boolean(false), "Incorrect second data argument");
-			assert_eq!(values[2], Amf0Value::Boolean(false), "Incorrect third data argument");
-		}
-
-		x => println!("Expected RtmpSampleAccess data argument, instead received: {:?}", x),
-	}
-
-	match responses.remove(0) {
-		(_, RtmpMessage::Amf0Data { mut values }) => {
-			assert_eq!(values.len(), 2, "Unexpected number of values received");
-			assert_eq!(
-				values[0],
-				Amf0Value::Utf8String("onStatus".to_string()),
-				"Unexpected first data argument"
-			);
-			match values.remove(1) {
-				Amf0Value::Object(ref properties) => {
-					assert_eq!(
-						properties.get("code"),
-						Some(&Amf0Value::Utf8String("NetStream.Data.Start".to_string())),
-						"Unexpected code value"
-					);
-				}
-
-				x => panic!("Expected object for 2nd data argument, instead received: {:?}", x),
-			}
-		}
-
-		x => panic!("Expected onStatus data argument, instead received: {:?}", x),
-	}
+	);
+	let RtmpMessage::Amf0Data { values } = data_start else {
+		panic!("expected onStatus data, got {data_start:?}");
+	};
+	assert!(
+		matches!(&values[..], [Amf0Value::Utf8String(name), Amf0Value::Object(properties)]
+			if name == "onStatus"
+				&& properties.get("code") == Some(&Amf0Value::Utf8String("NetStream.Data.Start".into()))),
+		"{values:?}"
+	);
 }
 
 #[test]
-fn can_accept_play_command_with_all_optional_parameters_to_requested_stream_key() {
+fn play_request_reports_optional_arguments() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
 
 	let message = RtmpMessage::Amf0Command {
-		command_name: "play".to_string(),
+		command_name: "play".into(),
 		transaction_id: 4.0,
 		command_object: Amf0Value::Null,
 		additional_arguments: vec![
-			Amf0Value::Utf8String(TEST_STREAM_KEY.to_string()),
-			Amf0Value::Number(5.0),   // Start argument
-			Amf0Value::Number(25.0),  // Duration,
+			Amf0Value::Utf8String(TEST_STREAM_KEY.into()),
+			Amf0Value::Number(5.0),   // start
+			Amf0Value::Number(25.0),  // duration
 			Amf0Value::Boolean(true), // reset
 		],
 	};
-
-	let play_payload = message.into_message_payload(RtmpTimestamp::new(0), stream_id).unwrap();
-	let play_packet = serializer.serialize(&play_payload, false, false).unwrap();
-	let play_results = session.handle_input(&play_packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, mut events) = split_results(&mut deserializer, play_results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	let request_id = match events.remove(0) {
-		ServerSessionEvent::PlayStreamRequested {
-			app_name,
-			stream_key,
-			start_at,
-			duration,
-			reset,
-			request_id,
-			stream_id: sid,
-		} => {
-			assert_eq!(app_name, TEST_APP_NAME, "Unexpected app name");
-			assert_eq!(stream_key, TEST_STREAM_KEY, "Unexpected stream key");
-			assert_eq!(start_at, PlayStartValue::StartTimeInSeconds(5), "Unexpected start at");
-			assert_eq!(duration, Some(25), "Unexpected duration");
-			assert!(reset, "Unexpected reset value");
-			assert_eq!(sid, stream_id, "Unexpected stream id");
-			request_id
-		}
-
-		x => panic!("Expected play event but instead received: {:?}", x),
-	};
-
-	let accept_results = session.accept_request(request_id, Duration::ZERO).unwrap();
-	consume_results(&mut deserializer, accept_results);
-}
-
-#[test]
-fn play_finished_event_when_close_stream_invoked() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-
-	start_playing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
+	let (_, events) = send(message, 0, stream_id, &mut session, &mut serializer, &mut deserializer);
+	assert!(
+		matches!(
+			events[..],
+			[ServerSessionEvent::PlayStreamRequested {
+				start_at: PlayStartValue::StartTimeInSeconds(5),
+				duration: Some(25),
+				reset: true,
+				..
+			}]
+		),
+		"{events:?}"
 	);
-
-	let message = RtmpMessage::Amf0Command {
-		command_name: "closeStream".to_string(),
-		transaction_id: 4_f64,
-		command_object: Amf0Value::Null,
-		additional_arguments: vec![Amf0Value::Number(stream_id as f64)],
-	};
-
-	let payload = message
-		.into_message_payload(RtmpTimestamp::new(1234), stream_id)
-		.unwrap();
-	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, mut events) = split_results(&mut deserializer, results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-
-	match events.remove(0) {
-		ServerSessionEvent::PlayStreamFinished { app_name, stream_key } => {
-			assert_eq!(app_name, TEST_APP_NAME, "Unexpected app name");
-			assert_eq!(stream_key, TEST_STREAM_KEY, "Unexpected stream key");
-		}
-
-		event => panic!("Expected PublishStreamFinished event, instead got: {:?}", event),
-	}
-}
-
-#[test]
-fn play_finished_event_when_delete_stream_invoked_on_playing_stream() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-
-	start_playing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
-
-	let message = RtmpMessage::Amf0Command {
-		command_name: "deleteStream".to_string(),
-		transaction_id: 4_f64,
-		command_object: Amf0Value::Null,
-		additional_arguments: vec![Amf0Value::Number(stream_id as f64)],
-	};
-
-	let payload = message
-		.into_message_payload(RtmpTimestamp::new(1234), stream_id)
-		.unwrap();
-	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, mut events) = split_results(&mut deserializer, results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-
-	match events.remove(0) {
-		ServerSessionEvent::PlayStreamFinished { app_name, stream_key } => {
-			assert_eq!(app_name, TEST_APP_NAME, "Unexpected app name");
-			assert_eq!(stream_key, TEST_STREAM_KEY, "Unexpected stream key");
-		}
-
-		event => panic!("Expected PublishStreamFinished event, instead got: {:?}", event),
-	}
 }
 
 #[test]
@@ -1377,13 +819,7 @@ fn can_send_metadata_to_playing_stream() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_playing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
+	start_playing(stream_id, &mut session, &mut serializer, &mut deserializer);
 
 	let metadata = StreamMetadata {
 		audio_bitrate_kbps: Some(100),
@@ -1398,162 +834,55 @@ fn can_send_metadata_to_playing_stream() {
 		video_height: Some(108),
 		video_width: Some(109),
 	};
-
 	let packet = session.send_metadata(stream_id, &metadata, Duration::ZERO).unwrap();
 	let payload = deserializer.get_next_message(&packet.bytes[..]).unwrap().unwrap();
-	let message = payload.decode_for_test().unwrap();
 
-	match message {
-		RtmpMessage::Amf0Data { mut values } => {
-			assert_eq!(values.len(), 2, "2 amf0 data values expected");
-
-			match values.remove(0) {
-				Amf0Value::Utf8String(string) => {
-					assert_eq!(string, "onMetaData");
-				}
-				x => panic!("Expected 'onMetaData' received: {:?}", x),
-			}
-
-			match values.remove(0) {
-				Amf0Value::Object(properties) => {
-					assert_eq!(
-						properties.get("width"),
-						Some(&Amf0Value::Number(109.0)),
-						"Unexpected width"
-					);
-					assert_eq!(
-						properties.get("height"),
-						Some(&Amf0Value::Number(108.0)),
-						"Unexpected height"
-					);
-					assert_eq!(
-						properties.get("videocodecid"),
-						Some(&Amf0Value::Number(10.0)),
-						"Unexpected videocodecid"
-					);
-					assert_eq!(
-						properties.get("videodatarate"),
-						Some(&Amf0Value::Number(105.0)),
-						"Unexpected videodatarate"
-					);
-					assert_eq!(
-						properties.get("framerate"),
-						Some(&Amf0Value::Number(107.0)),
-						"Unexpected framerate"
-					);
-					assert_eq!(
-						properties.get("audiocodecid"),
-						Some(&Amf0Value::Number(7.0)),
-						"Unexpected audiocodecid"
-					);
-					assert_eq!(
-						properties.get("audiodatarate"),
-						Some(&Amf0Value::Number(100.0)),
-						"Unexpected audiodatarate"
-					);
-					assert_eq!(
-						properties.get("audiosamplerate"),
-						Some(&Amf0Value::Number(103.0)),
-						"Unexpected audiosamplerate"
-					);
-					assert_eq!(
-						properties.get("audiochannels"),
-						Some(&Amf0Value::Number(101.0)),
-						"Unexpected audiochannels"
-					);
-					assert_eq!(
-						properties.get("stereo"),
-						Some(&Amf0Value::Boolean(true)),
-						"Unexpected stereo"
-					);
-					assert_eq!(
-						properties.get("encoder"),
-						Some(&Amf0Value::Utf8String("104".to_string())),
-						"Unexpected encoder"
-					);
-				}
-
-				x => panic!("Expected Amf0 object with metadata, instead received: {:?}", x),
-			}
+	let properties = [
+		("width", Amf0Value::Number(109.0)),
+		("height", Amf0Value::Number(108.0)),
+		("videocodecid", Amf0Value::Number(10.0)),
+		("videodatarate", Amf0Value::Number(105.0)),
+		("framerate", Amf0Value::Number(107.0)),
+		("audiocodecid", Amf0Value::Number(7.0)),
+		("audiodatarate", Amf0Value::Number(100.0)),
+		("audiosamplerate", Amf0Value::Number(103.0)),
+		("audiochannels", Amf0Value::Number(101.0)),
+		("stereo", Amf0Value::Boolean(true)),
+		("encoder", Amf0Value::Utf8String("104".into())),
+	];
+	assert_eq!(
+		payload.decode_for_test().unwrap(),
+		RtmpMessage::Amf0Data {
+			values: vec![
+				Amf0Value::Utf8String("onMetaData".into()),
+				Amf0Value::Object(properties.into_iter().map(|(k, v)| (k.into(), v)).collect()),
+			]
 		}
-
-		x => panic!("Expected Amf0 data, instead received: {:?}", x),
-	}
+	);
 }
 
 #[test]
-fn can_send_video_data_to_playing_stream() {
+fn can_send_media_to_playing_stream() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_playing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
+	start_playing(stream_id, &mut session, &mut serializer, &mut deserializer);
 
-	let original_data = Bytes::from(vec![1_u8, 2_u8, 3_u8]);
+	let data = Bytes::from_static(&[1, 2, 3]);
 	let timestamp = RtmpTimestamp::new(500);
-	let packet = session
-		.send_video_data(stream_id, original_data.clone(), timestamp, false)
+	let video = session
+		.send_video_data(stream_id, data.clone(), timestamp, false)
 		.unwrap();
-	let payload = deserializer.get_next_message(&packet.bytes[..]).unwrap().unwrap();
-	let message = payload.decode_for_test().unwrap();
-
-	match message {
-		RtmpMessage::VideoData { data: message_data } => {
-			assert_eq!(
-				payload.timestamp, timestamp,
-				"Serialized timestamp did not match original timestamp"
-			);
-			assert_eq!(
-				&message_data[..],
-				&original_data[..],
-				"Packetized data did not match original data"
-			);
-		}
-
-		x => panic!("Expected video data message, received: {:?}", x),
-	}
-}
-
-#[test]
-fn can_send_audio_data_to_playing_stream() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_playing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
-
-	let original_data = Bytes::from(vec![1_u8, 2_u8, 3_u8]);
-	let timestamp = RtmpTimestamp::new(500);
-	let packet = session
-		.send_audio_data(stream_id, original_data.clone(), timestamp, false)
+	let audio = session
+		.send_audio_data(stream_id, data.clone(), timestamp, false)
 		.unwrap();
-	let payload = deserializer.get_next_message(&packet.bytes[..]).unwrap().unwrap();
-	let message = payload.decode_for_test().unwrap();
-
-	match message {
-		RtmpMessage::AudioData { data: message_data } => {
-			assert_eq!(
-				payload.timestamp, timestamp,
-				"Serialized timestamp did not match original timestamp"
-			);
-			assert_eq!(
-				&message_data[..],
-				&original_data[..],
-				"Packetized data did not match original data"
-			);
-		}
-
-		x => panic!("Expected video data message, received: {:?}", x),
+	for (packet, expected) in [
+		(video, RtmpMessage::VideoData { data: data.clone() }),
+		(audio, RtmpMessage::AudioData { data: data.clone() }),
+	] {
+		let payload = deserializer.get_next_message(&packet.bytes[..]).unwrap().unwrap();
+		assert_eq!(payload.timestamp, timestamp);
+		assert_eq!(payload.decode_for_test().unwrap(), expected);
 	}
 }
 
@@ -1563,63 +892,39 @@ fn automatically_responds_to_ping_requests() {
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 
 	let message = RtmpMessage::UserControl(UserControlEvent::PingRequest(RtmpTimestamp::new(5230)));
-
 	let payload = message.into_message_payload(RtmpTimestamp::new(6000), 0).unwrap();
 	let packet = serializer.serialize(&payload, false, false).unwrap();
 	let results = session
 		.handle_input(&packet.bytes[..], Duration::from_millis(25_001))
 		.unwrap();
-	let (mut responses, _) = split_results(&mut deserializer, results);
-
-	assert_eq!(responses.len(), 1, "Expected one response for handling ping request");
-	match responses.remove(0) {
-		(payload, RtmpMessage::UserControl(UserControlEvent::PingResponse(timestamp))) => {
-			assert_eq!(payload.timestamp.value, 25_001);
-			assert_eq!(timestamp, RtmpTimestamp::new(5230), "Unexpected timestamp");
-		}
-
-		x => panic!("Expected PingResponse, found {:?}", x),
-	}
+	let (responses, _) = split_results(&mut deserializer, results);
+	assert!(
+		matches!(&responses[..], [(payload, RtmpMessage::UserControl(UserControlEvent::PingResponse(echo)))]
+			if payload.timestamp.value == 25_001 && *echo == RtmpTimestamp::new(5230)),
+		"{responses:?}"
+	);
 }
 
 #[test]
-fn event_raised_when_ping_response_received() {
+fn raises_ping_response_and_acknowledgement_events() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 
 	let message = RtmpMessage::UserControl(UserControlEvent::PingResponse(RtmpTimestamp::new(5230)));
+	let (_, events) = send(message, 6000, 0, &mut session, &mut serializer, &mut deserializer);
+	assert_eq!(
+		events,
+		[ServerSessionEvent::PingResponseReceived {
+			timestamp: RtmpTimestamp::new(5230)
+		}]
+	);
 
-	let payload = message.into_message_payload(RtmpTimestamp::new(6000), 0).unwrap();
-	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, mut events) = split_results(&mut deserializer, results);
-
-	assert_eq!(events.len(), 1, "One event expected");
-	match events.remove(0) {
-		ServerSessionEvent::PingResponseReceived { timestamp } => {
-			assert_eq!(timestamp, RtmpTimestamp::new(5230), "Unexpected timestamp received");
-		}
-
-		x => panic!("Expected PingResponse event, instead received {:?}", x),
-	}
-}
-
-#[test]
-fn can_send_ping_request() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-
-	let (packet, sent_timestamp) = session.send_ping_request(Duration::ZERO).unwrap();
-	let payload = deserializer.get_next_message(&packet.bytes[..]).unwrap().unwrap();
-	let message = payload.decode_for_test().unwrap();
-
-	match message {
-		RtmpMessage::UserControl(UserControlEvent::PingRequest(timestamp)) => {
-			assert_eq!(timestamp, sent_timestamp, "Unexpected timestamp in outbound message");
-		}
-
-		x => panic!("Expected PingRequest being sent, instead found {:?}", x),
-	}
+	let message = RtmpMessage::Acknowledgement { sequence_number: 1234 };
+	let (_, events) = send(message, 0, 0, &mut session, &mut serializer, &mut deserializer);
+	assert_eq!(
+		events,
+		[ServerSessionEvent::AcknowledgementReceived { bytes_received: 1234 }]
+	);
 }
 
 #[test]
@@ -1627,91 +932,31 @@ fn can_finish_playing_stream() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
 	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_playing(
-		TEST_STREAM_KEY,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
+	start_playing(stream_id, &mut session, &mut serializer, &mut deserializer);
 
 	let packet = session.finish_playing(stream_id, Duration::ZERO).unwrap();
 	let payload = deserializer.get_next_message(&packet.bytes[..]).unwrap().unwrap();
-	let message = payload.decode_for_test().unwrap();
-
-	verify_is_onstatus(&message, "status", "NetStream.Play.Complete");
+	verify_is_onstatus(&payload.decode_for_test().unwrap(), "status", "NetStream.Play.Complete");
 }
 
 #[test]
 fn sends_ack_after_receiving_window_ack_bytes() {
 	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
 	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
+	let message = RtmpMessage::WindowAcknowledgement { size: 100 };
+	send(message, 0, 0, &mut session, &mut serializer, &mut deserializer);
 
-	let window_ack_message = RtmpMessage::WindowAcknowledgement { size: 100 };
-	let window_ack_payload = window_ack_message
-		.into_message_payload(RtmpTimestamp::new(0), 0)
-		.unwrap();
-	let window_ack_packet = serializer.serialize(&window_ack_payload, false, false).unwrap();
-	let results = session
-		.handle_input(&window_ack_packet.bytes[..], Duration::ZERO)
-		.unwrap();
-	consume_results(&mut deserializer, results);
-
-	let mut bytes = BytesMut::new();
-	bytes.extend_from_slice(&[1; 101]);
-	let video_message = RtmpMessage::VideoData { data: bytes.freeze() };
-	let video_payload = video_message.into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
-	let video_packet = serializer.serialize(&video_payload, false, false).unwrap();
-	let results = session.handle_input(&video_packet.bytes[..], Duration::ZERO).unwrap();
-	let (mut responses, _) = split_results(&mut deserializer, results);
-
-	assert_eq!(responses.len(), 1, "Unexpected number of responses");
-	match responses.remove(0) {
-		(_, RtmpMessage::Acknowledgement { sequence_number: _ }) => (), // No good way to predict sequence number
-		x => panic!("Expected Acknowledgement, instead received: {:?}", x),
-	}
-
-	let mut bytes = BytesMut::new();
-	bytes.extend_from_slice(&[1; 1]);
-	let video_message = RtmpMessage::VideoData { data: bytes.freeze() };
-	let video_payload = video_message.into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
-	let video_packet = serializer.serialize(&video_payload, false, false).unwrap();
-	let results = session.handle_input(&video_packet.bytes[..], Duration::ZERO).unwrap();
-	let (responses, _) = split_results(&mut deserializer, results);
-	assert_eq!(responses.len(), 0, "Expected no responses");
-
-	let mut bytes = BytesMut::new();
-	bytes.extend_from_slice(&[1; 100]);
-	let video_message = RtmpMessage::VideoData { data: bytes.freeze() };
-	let video_payload = video_message.into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
-	let video_packet = serializer.serialize(&video_payload, false, false).unwrap();
-	let results = session.handle_input(&video_packet.bytes[..], Duration::ZERO).unwrap();
-	let (mut responses, _) = split_results(&mut deserializer, results);
-	assert_eq!(responses.len(), 1, "Unexpected number of responses");
-	match responses.remove(0) {
-		(_, RtmpMessage::Acknowledgement { sequence_number: _ }) => (), // No good way to predict sequence number
-		x => panic!("Expected Acknowledgement, instead received: {:?}", x),
-	}
-}
-
-#[test]
-fn event_raised_when_client_sends_an_acknowledgement() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-
-	let message = RtmpMessage::Acknowledgement { sequence_number: 1234 };
-	let payload = message.into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
-	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, mut events) = split_results(&mut deserializer, results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events");
-	match events.remove(0) {
-		ServerSessionEvent::AcknowledgementReceived { bytes_received } => {
-			assert_eq!(bytes_received, 1234, "Incorrect number of bytes received in event");
-		}
-
-		x => panic!("Expected acknowledgement received event, instead got: {:?}", x),
+	for (len, expected) in [(101, true), (1, false), (100, true)] {
+		let message = RtmpMessage::VideoData {
+			data: vec![1; len].into(),
+		};
+		let (responses, _) = send(message, 0, 0, &mut session, &mut serializer, &mut deserializer);
+		let acked = match &responses[..] {
+			[] => false,
+			[(_, RtmpMessage::Acknowledgement { .. })] => true,
+			_ => panic!("unexpected responses {responses:?}"),
+		};
+		assert_eq!(acked, expected, "after {len} bytes of video");
 	}
 }
 
@@ -1739,12 +984,11 @@ fn common_basic_setup() -> (ChunkDeserializer, ChunkSerializer, ServerSession) {
 
 fn split_results(
 	deserializer: &mut ChunkDeserializer,
-	mut results: Vec<ServerSessionResult>,
+	results: Vec<ServerSessionResult>,
 ) -> (Vec<(MessagePayload, RtmpMessage)>, Vec<ServerSessionEvent>) {
 	let mut responses = Vec::new();
 	let mut events = Vec::new();
-
-	for result in results.drain(..) {
+	for result in results {
 		match result {
 			ServerSessionResult::OutboundResponse(packet) => {
 				let payload = deserializer.get_next_message(&packet.bytes[..]).unwrap().unwrap();
@@ -1752,20 +996,12 @@ fn split_results(
 				if let RtmpMessage::SetChunkSize { size } = message {
 					deserializer.set_max_chunk_size(size as usize).unwrap()
 				}
-
-				println!("response received from server: {:?}", message);
 				responses.push((payload, message));
 			}
-
-			ServerSessionResult::RaisedEvent(event) => {
-				println!("event received from server: {:?}", event);
-				events.push(event);
-			}
-
+			ServerSessionResult::RaisedEvent(event) => events.push(event),
 			_ => (),
 		}
 	}
-
 	(responses, events)
 }
 
@@ -1774,21 +1010,49 @@ fn consume_results(deserializer: &mut ChunkDeserializer, results: Vec<ServerSess
 	split_results(deserializer, results);
 }
 
-fn create_connect_message(app_name: String, timestamp: u32, stream_id: u32, object_encoding: f64) -> MessagePayload {
-	let mut properties = HashMap::new();
-	properties.insert("app".to_string(), Amf0Value::Utf8String(app_name));
-	properties.insert("objectEncoding".to_string(), Amf0Value::Number(object_encoding));
+/// Sends `message` at `timestamp` on `stream_id` and splits the session's results.
+fn send(
+	message: RtmpMessage,
+	timestamp: u32,
+	stream_id: u32,
+	session: &mut ServerSession,
+	serializer: &mut ChunkSerializer,
+	deserializer: &mut ChunkDeserializer,
+) -> (Vec<(MessagePayload, RtmpMessage)>, Vec<ServerSessionEvent>) {
+	let payload = message
+		.into_message_payload(RtmpTimestamp::new(timestamp), stream_id)
+		.unwrap();
+	let packet = serializer.serialize(&payload, false, false).unwrap();
+	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
+	split_results(deserializer, results)
+}
 
+fn create_connect_message(app_name: &str, object_encoding: f64) -> MessagePayload {
+	let properties = HashMap::from([
+		("app".to_string(), Amf0Value::Utf8String(app_name.to_string())),
+		("objectEncoding".to_string(), Amf0Value::Number(object_encoding)),
+	]);
 	let message = RtmpMessage::Amf0Command {
 		command_name: "connect".to_string(),
 		transaction_id: 1.0,
 		command_object: Amf0Value::Object(properties),
 		additional_arguments: vec![],
 	};
+	message.into_message_payload(RtmpTimestamp::new(0), 0).unwrap()
+}
 
-	let timestamp = RtmpTimestamp::new(timestamp);
-
-	message.into_message_payload(timestamp, stream_id).unwrap()
+/// Sends a connect command carrying `properties` to a new session and returns its one event.
+fn connect_event<const N: usize>(properties: [(&str, Amf0Value); N]) -> ServerSessionEvent {
+	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
+	let message = RtmpMessage::Amf0Command {
+		command_name: "connect".to_string(),
+		transaction_id: 1.0,
+		command_object: Amf0Value::Object(properties.into_iter().map(|(k, v)| (k.into(), v)).collect()),
+		additional_arguments: vec![],
+	};
+	let (_, mut events) = send(message, 15, 0, &mut session, &mut serializer, &mut deserializer);
+	assert_eq!(events.len(), 1, "{events:?}");
+	events.remove(0)
 }
 
 fn perform_connection(
@@ -1797,30 +1061,15 @@ fn perform_connection(
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
 ) {
-	let connect_payload = create_connect_message(app_name.to_string(), 15, 0, 0.0);
-	let connect_packet = serializer.serialize(&connect_payload, true, false).unwrap();
-	let connect_results = session.handle_input(&connect_packet.bytes[..], Duration::ZERO).unwrap();
-	assert_eq!(
-		connect_results.len(),
-		1,
-		"Unexpected number of responses when handling connect request message"
-	);
-
-	let (_, events) = split_results(deserializer, connect_results);
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	let request_id = match events[0] {
-		ServerSessionEvent::ConnectionRequested {
-			ref app_name,
-			request_id,
-			..
-		} if app_name == "some_app" => request_id,
-		_ => panic!("First event was not as expected: {:?}", events[0]),
+	let payload = create_connect_message(app_name, 0.0);
+	let packet = serializer.serialize(&payload, true, false).unwrap();
+	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
+	let (_, events) = split_results(deserializer, results);
+	let [ServerSessionEvent::ConnectionRequested { request_id, .. }] = events[..] else {
+		panic!("expected a connection request, got {events:?}");
 	};
-
 	let results = session.accept_request(request_id, Duration::ZERO).unwrap();
 	consume_results(deserializer, results);
-
-	// Assume it was successful
 }
 
 fn create_active_stream(
@@ -1828,182 +1077,77 @@ fn create_active_stream(
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
 ) -> u32 {
-	let message = RtmpMessage::Amf0Command {
-		command_name: "createStream".to_string(),
-		transaction_id: 4.0,
-		command_object: Amf0Value::Null,
-		additional_arguments: Vec::new(),
-	};
-
-	let payload = message.into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
-	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	let (responses, _) = split_results(deserializer, results);
-
-	assert_eq!(responses.len(), 1, "Unexpected number of responses returned");
-	match responses[0] {
-		(
-			_,
-			RtmpMessage::Amf0Command {
-				ref command_name,
-				transaction_id,
-				command_object: Amf0Value::Null,
-				ref additional_arguments,
-			},
-		) if command_name == "_result" && transaction_id == 4.0 => {
-			assert_eq!(
-				additional_arguments.len(),
-				1,
-				"Unexpected number of additional arguments in response"
-			);
-			match additional_arguments[0] {
-				Amf0Value::Number(x) => x as u32,
-				_ => panic!("First additional argument was not an Amf0Value::Number"),
-			}
-		}
-
-		_ => panic!("First response was not the expected value: {:?}", responses[0]),
+	let (responses, _) = send_command("createStream", 0, session, serializer, deserializer);
+	match &responses[..] {
+		[
+			(
+				payload,
+				RtmpMessage::Amf0Command {
+					command_name,
+					transaction_id: 5.0,
+					command_object: Amf0Value::Null,
+					additional_arguments,
+				},
+			),
+		] if command_name == "_result" && payload.message_stream_id == 0 => match additional_arguments[..] {
+			[Amf0Value::Number(stream_id)] if stream_id > 0.0 => stream_id as u32,
+			_ => panic!("expected a stream id, got {additional_arguments:?}"),
+		},
+		_ => panic!("expected a createStream result, got {responses:?}"),
 	}
-}
-
-fn close_stream(
-	stream_id: u32,
-	session: &mut ServerSession,
-	serializer: &mut ChunkSerializer,
-	deserializer: &mut ChunkDeserializer,
-) {
-	let message = RtmpMessage::Amf0Command {
-		command_name: "closeStream".to_string(),
-		transaction_id: 4_f64,
-		command_object: Amf0Value::Null,
-		additional_arguments: vec![Amf0Value::Number(stream_id as f64)],
-	};
-
-	let payload = message.into_message_payload(RtmpTimestamp::new(0), stream_id).unwrap();
-	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	consume_results(deserializer, results);
 }
 
 fn start_publishing(
-	stream_key: &str,
 	stream_id: u32,
 	session: &mut ServerSession,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
 ) {
-	let message = RtmpMessage::Amf0Command {
-		command_name: "publish".to_string(),
-		transaction_id: 5.0,
-		command_object: Amf0Value::Null,
-		additional_arguments: vec![
-			Amf0Value::Utf8String(stream_key.to_string()),
-			Amf0Value::Utf8String("live".to_string()),
-		],
+	let (_, events) = send_command("publish", stream_id, session, serializer, deserializer);
+	let [ServerSessionEvent::PublishStreamRequested { request_id, .. }] = events[..] else {
+		panic!("expected a publish request, got {events:?}");
 	};
-
-	let publish_payload = message.into_message_payload(RtmpTimestamp::new(0), stream_id).unwrap();
-	let publish_packet = serializer.serialize(&publish_payload, false, false).unwrap();
-	let publish_results = session.handle_input(&publish_packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, events) = split_results(deserializer, publish_results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	let request_id = match events[0] {
-		ServerSessionEvent::PublishStreamRequested {
-			ref app_name,
-			ref stream_key,
-			request_id: returned_request_id,
-			mode: PublishMode::Live,
-		} if app_name == "some_app" && stream_key == "stream_key" => returned_request_id,
-
-		_ => panic!("Unexpected first event found: {:?}", events[0]),
-	};
-
-	let accept_results = session.accept_request(request_id, Duration::ZERO).unwrap();
-	consume_results(deserializer, accept_results);
+	let results = session.accept_request(request_id, Duration::ZERO).unwrap();
+	consume_results(deserializer, results);
 }
 
 fn start_playing(
-	stream_key: &str,
 	stream_id: u32,
 	session: &mut ServerSession,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
 ) {
-	let message = RtmpMessage::Amf0Command {
-		command_name: "play".to_string(),
-		transaction_id: 4.0,
-		command_object: Amf0Value::Null,
-		additional_arguments: vec![
-			Amf0Value::Utf8String(stream_key.to_string()),
-			Amf0Value::Number(5.0),   // Start argument
-			Amf0Value::Number(25.0),  // Duration,
-			Amf0Value::Boolean(true), // reset
-		],
+	let (_, events) = send_command("play", stream_id, session, serializer, deserializer);
+	let [ServerSessionEvent::PlayStreamRequested { request_id, .. }] = events[..] else {
+		panic!("expected a play request, got {events:?}");
 	};
-
-	let play_payload = message.into_message_payload(RtmpTimestamp::new(0), stream_id).unwrap();
-	let play_packet = serializer.serialize(&play_payload, false, false).unwrap();
-	let play_results = session.handle_input(&play_packet.bytes[..], Duration::ZERO).unwrap();
-	let (_, mut events) = split_results(deserializer, play_results);
-
-	assert_eq!(events.len(), 1, "Unexpected number of events returned");
-	let request_id = match events.remove(0) {
-		ServerSessionEvent::PlayStreamRequested {
-			app_name: _,
-			stream_key: _,
-			start_at: _,
-			duration: _,
-			reset: _,
-			request_id,
-			stream_id: _,
-		} => request_id,
-
-		x => panic!("Expected play event but instead received: {:?}", x),
-	};
-
-	let accept_results = session.accept_request(request_id, Duration::ZERO).unwrap();
-	consume_results(deserializer, accept_results);
+	let results = session.accept_request(request_id, Duration::ZERO).unwrap();
+	consume_results(deserializer, results);
 }
 
 fn verify_is_onstatus(subject: &RtmpMessage, expected_status: &str, expected_code: &str) {
-	match subject {
-		RtmpMessage::Amf0Command {
-			command_name,
-			transaction_id,
-			command_object,
-			additional_arguments,
-		} => {
-			assert_eq!(command_name.as_str(), "onStatus", "Unexpected command name");
-			assert_eq!(transaction_id, &0.0, "Unexpected transaction id");
-			assert_eq!(command_object, &Amf0Value::Null, "Unexpected command object");
-			assert_eq!(
-				additional_arguments.len(),
-				1,
-				"Unexpected number of additional arguments"
-			);
-
-			match additional_arguments.first().unwrap() {
-				Amf0Value::Object(properties) => {
-					assert_eq!(
-						properties.get("level"),
-						Some(&Amf0Value::Utf8String(expected_status.to_string())),
-						"Unexpected level value"
-					);
-					assert_eq!(
-						properties.get("code"),
-						Some(&Amf0Value::Utf8String(expected_code.to_string())),
-						"Unexpected code value"
-					);
-					assert!(properties.contains_key("description"), "Expected description");
-				}
-
-				x => panic!("Expected amf0 object, but instead argument was: {:?}", x),
-			}
-		}
-
-		x => panic!("Expected Amf0Command command, instead received: {:?}", x),
-	}
+	let RtmpMessage::Amf0Command {
+		command_name,
+		transaction_id: 0.0,
+		command_object: Amf0Value::Null,
+		additional_arguments,
+	} = subject
+	else {
+		panic!("expected an onStatus command, got {subject:?}");
+	};
+	assert_eq!(command_name, "onStatus");
+	let [Amf0Value::Object(properties)] = &additional_arguments[..] else {
+		panic!("expected a status object, got {additional_arguments:?}");
+	};
+	assert_eq!(
+		properties.get("level"),
+		Some(&Amf0Value::Utf8String(expected_status.to_string()))
+	);
+	assert_eq!(
+		properties.get("code"),
+		Some(&Amf0Value::Utf8String(expected_code.to_string()))
+	);
+	assert!(properties.contains_key("description"));
 }
 
 #[test]

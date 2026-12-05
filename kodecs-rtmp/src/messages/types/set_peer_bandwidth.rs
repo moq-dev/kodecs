@@ -35,99 +35,22 @@ pub fn deserialize(data: Bytes) -> Result<RtmpMessage, MessageDeserializationErr
 #[cfg(test)]
 mod tests {
 	use super::{deserialize, serialize};
-	use byteorder::{BigEndian, WriteBytesExt};
-	use bytes::Bytes;
-	use std::io::Cursor;
-
 	use crate::messages::{PeerBandwidthLimitType, RtmpMessage};
+	use bytes::Bytes;
 
 	#[test]
-	fn can_serialize_message_with_soft_limit_type() {
-		let size = 523;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u32::<BigEndian>(size).unwrap();
-		cursor.write_u8(1).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(PeerBandwidthLimitType::Soft, size);
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_serialize_message_with_hard_limit_type() {
-		let size = 523;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u32::<BigEndian>(size).unwrap();
-		cursor.write_u8(0).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(PeerBandwidthLimitType::Hard, size);
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_serialize_message_with_dynamic_limit_type() {
-		let size = 523;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u32::<BigEndian>(size).unwrap();
-		cursor.write_u8(2).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(PeerBandwidthLimitType::Dynamic, size);
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_deserialize_message_with_hard_limit_type() {
-		let size = 523;
-		let expected = RtmpMessage::SetPeerBandwidth {
-			size,
-			limit_type: PeerBandwidthLimitType::Hard,
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u32::<BigEndian>(size).unwrap();
-		cursor.write_u8(0).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_message_with_soft_limit_type() {
-		let size = 523;
-		let expected = RtmpMessage::SetPeerBandwidth {
-			size,
-			limit_type: PeerBandwidthLimitType::Soft,
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u32::<BigEndian>(size).unwrap();
-		cursor.write_u8(1).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_message_with_dynamic_limit_type() {
-		let size = 523;
-		let expected = RtmpMessage::SetPeerBandwidth {
-			size,
-			limit_type: PeerBandwidthLimitType::Dynamic,
-		};
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u32::<BigEndian>(size).unwrap();
-		cursor.write_u8(2).unwrap();
-
-		let data = Bytes::from(cursor.into_inner());
-		let result = deserialize(data).unwrap();
-		assert_eq!(result, expected);
+	fn limit_types_use_their_wire_values() {
+		for (limit_type, byte) in [
+			(PeerBandwidthLimitType::Hard, 0),
+			(PeerBandwidthLimitType::Soft, 1),
+			(PeerBandwidthLimitType::Dynamic, 2),
+		] {
+			let bytes = [0, 0, 2, 11, byte];
+			assert_eq!(&serialize(limit_type.clone(), 523)[..], &bytes);
+			assert_eq!(
+				deserialize(Bytes::copy_from_slice(&bytes)).unwrap(),
+				RtmpMessage::SetPeerBandwidth { size: 523, limit_type }
+			);
+		}
 	}
 }

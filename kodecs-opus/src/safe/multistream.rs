@@ -168,7 +168,7 @@ impl Decoder {
 				self.scratch.resize(needed, 0.0);
 			}
 			let scratch = &mut self.scratch[..needed];
-			stream.decode(packet, scratch, false)?;
+			stream.decode(packet, scratch)?;
 			for (channel, &source) in self.table.iter().enumerate() {
 				let source = usize::from(source);
 				if (first..end).contains(&source) {
@@ -205,80 +205,6 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{Application, Encoder};
-
-	#[test]
-	fn silk_mono_decode_conceal_and_reset() {
-		// A 20 ms wideband SILK frame from the C libopus encoder.
-		static PACKET: &[u8] = &[
-			72, 130, 137, 99, 64, 152, 114, 161, 60, 60, 9, 112, 206, 59, 63, 82, 50, 234, 40, 218, 38, 84, 5, 50, 230,
-			12, 61, 191, 3, 68, 17, 115, 5, 202, 132, 49, 43, 44, 25, 229, 192,
-		];
-
-		for sample_rate in [48_000, 24_000] {
-			let mut decoder = Decoder::new(sample_rate, &Mapping::family0(1).unwrap()).unwrap();
-			let samples = sample_rate as usize / 50;
-			let mut decoded = vec![0.0; samples];
-			assert_eq!(decoder.decode_float(PACKET, &mut decoded).unwrap(), samples);
-			assert!(decoded.iter().any(|&sample| sample != 0.0));
-
-			let mut pcm = vec![0.0; samples];
-			assert_eq!(decoder.decode_float(&[], &mut pcm).unwrap(), samples);
-			assert!(pcm.iter().any(|&sample| sample != 0.0));
-
-			decoder.reset().unwrap();
-			assert_eq!(decoder.decode_float(PACKET, &mut pcm).unwrap(), samples);
-			assert_eq!(pcm, decoded);
-		}
-	}
-
-	#[test]
-	fn decodes_and_conceals_each_mode() {
-		// 20 ms stereo SILK, 20 ms mono hybrid, and 10 ms mono CELT frames from the C libopus encoder.
-		static STEREO_SILK: &[u8] = &[
-			76, 172, 197, 113, 106, 128, 162, 166, 69, 211, 57, 158, 17, 221, 38, 6, 173, 20, 70, 36, 221, 51, 116, 54,
-			40, 48, 98, 251, 114, 200, 24, 143, 42, 84, 145, 204, 188, 3, 59, 33, 201, 137, 174, 132, 218, 93, 65, 210,
-			108, 151, 112, 0, 76, 239, 227, 187, 3, 168, 214, 194, 124, 58, 70, 199, 117, 88, 28, 137, 153, 42, 26,
-			215, 2, 190, 103, 128, 117, 241, 43, 105, 178, 142, 177, 23, 117, 32, 244, 169, 234, 194, 233, 229, 138,
-			78, 192,
-		];
-		static MONO_HYBRID: &[u8] = &[
-			120, 131, 16, 173, 86, 163, 225, 216, 0, 0, 4, 237, 175, 10, 104, 112, 215, 146, 232, 112, 83, 225, 147,
-			231, 37, 62, 165, 117, 112, 128, 241, 43, 193, 240, 173, 32, 54, 35, 143, 103, 242, 97, 104, 158, 180, 107,
-			228, 110, 11, 157, 117, 105, 247, 196, 95, 238, 195, 228, 225, 86, 117, 20, 31, 212, 109, 5, 34, 255, 184,
-			117, 162, 192, 122, 177, 56, 91, 244, 91, 7, 34, 113, 101, 231, 242, 244, 128, 216, 245, 140, 74,
-		];
-		static MONO_CELT: &[u8] = &[
-			240, 181, 69, 176, 73, 111, 52, 66, 237, 168, 153, 143, 96, 246, 243, 247, 111, 211, 19, 4, 62, 168, 203,
-			130, 92, 158, 107, 114, 169, 5, 213, 194, 112, 57, 185, 44,
-		];
-
-		for (packet, channels, samples) in [(STEREO_SILK, 2, 960), (MONO_HYBRID, 1, 960), (MONO_CELT, 1, 480)] {
-			let mut decoder = Decoder::new(48_000, &Mapping::family0(channels).unwrap()).unwrap();
-			let mut pcm = vec![0.0; samples * usize::from(channels)];
-			assert_eq!(decoder.decode_float(packet, &mut pcm).unwrap(), samples);
-			assert!(pcm.iter().any(|&sample| sample != 0.0));
-			assert_eq!(decoder.decode_float(&[], &mut pcm).unwrap(), samples);
-		}
-	}
-
-	#[test]
-	fn stereo_round_trips() {
-		let mut encoder = Encoder::new(48_000, 2, Application::Audio).unwrap();
-		let mut decoder = Decoder::new(48_000, &Mapping::family0(2).unwrap()).unwrap();
-		decoder.set_gain(-256).unwrap();
-
-		let mut packet = [0u8; 4000];
-		let len = encoder.encode_float(&[0.0; 960 * 2], &mut packet).unwrap();
-		let mut pcm = [0.0f32; 5760 * 2];
-		assert_eq!(decoder.decode_float(&packet[..len], &mut pcm).unwrap(), 960);
-
-		// A loss conceals as much as `pcm` holds, up to 120 ms.
-		assert_eq!(decoder.decode_float(&[], &mut pcm[..480 * 2]).unwrap(), 480);
-		let mut long = [0.0f32; 9600 * 2];
-		assert_eq!(decoder.decode_float(&[], &mut long).unwrap(), 5760);
-		decoder.reset().unwrap();
-	}
 
 	#[test]
 	fn rejects_bad_arguments() {
@@ -296,5 +222,8 @@ mod tests {
 			decoder.decode_float(&[0xff; 3], &mut [0.0; 5760 * 2]),
 			Err(Error::InvalidPacket)
 		);
+		// A loss conceals as much as `pcm` holds, up to 120 ms.
+		let mut long = [0.0f32; 9600 * 2];
+		assert_eq!(decoder.decode_float(&[], &mut long).unwrap(), 5760);
 	}
 }

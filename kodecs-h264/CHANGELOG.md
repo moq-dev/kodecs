@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.3.2...kodecs-h264-v0.3.3) - 2026-12-05
+
+### Other
+
+- Fix the h264-reference encode tests and cut duplicate spec copies and fake codecs from the H.26x tests ([#158](https://github.com/moq-dev/kodecs/pull/158))
+
+## [0.3.2](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.3.1...kodecs-h264-v0.3.2) - 2026-12-05
+
+### Other
+
+- Prove the scalar kernels equal the spec with Kani, and fuzz the SIMD kernels ([#142](https://github.com/moq-dev/kodecs/pull/142))
+- Decode Main profile: CABAC, B slices, and weighted prediction ([#141](https://github.com/moq-dev/kodecs/pull/141))
+
 ### Added
 
 - `Decoder` decodes progressive 8-bit 4:2:0 Main profile streams: CABAC, B slices with spatial

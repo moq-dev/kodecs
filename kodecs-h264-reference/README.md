@@ -24,7 +24,8 @@ Unpublished, and outside the workspace's default members, so `just ci` never run
   input byte: `just bench -- -p kodecs-h264-reference`.
 - `tests/encode.rs` encodes every raw source with x264 (each preset, Constrained Baseline and its
   own High tools, threads by frame and sliced) and OpenH264 (one thread, and a slice each on four),
-  and checks that FFmpeg, OpenH264, and, on Constrained Baseline streams, kodecs-h264 decode each
+  and checks that FFmpeg, OpenH264, and, on streams within its tools (`in_main`), kodecs-h264
+  decode each
   stream bit for bit to x264's reconstruction, or, as OpenH264 exposes none, to FFmpeg's pictures.
   This is the check kodecs-h264's encoder will get, proven first on encoders known to be right.
 - `lineup` names what the encoder benchmarks compare: x264 at `ultrafast`, `veryfast`, and

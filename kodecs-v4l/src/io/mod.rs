@@ -15,15 +15,10 @@ pub(crate) enum State {
 	Streaming { held: bool },
 }
 
-/// A poll timeout in milliseconds, saturating at the longest one `poll` takes.
-pub(crate) fn timeout_ms(duration: std::time::Duration) -> i32 {
-	i32::try_from(duration.as_millis()).unwrap_or(i32::MAX)
-}
-
-/// The first `vivid` node streaming `flag`, found by driver name rather than a
-/// fixed `/dev/videoN`. A host without one fails the test.
+/// The first `vivid` node streaming capture, found by driver name rather than
+/// a fixed `/dev/videoN`. A host without one fails the test.
 #[cfg(test)]
-pub(crate) fn vivid_node(flag: crate::capability::Flags) -> crate::Device {
+pub(crate) fn vivid_node() -> crate::Device {
 	use crate::capability::Flags;
 
 	let mut nodes = crate::context::enum_devices();
@@ -33,22 +28,8 @@ pub(crate) fn vivid_node(flag: crate::capability::Flags) -> crate::Device {
 		.find_map(|node| {
 			let device = crate::Device::with_path(node.path()).ok()?;
 			let caps = device.query_caps().ok()?;
-			(caps.driver == "vivid" && caps.capabilities.contains(flag | Flags::STREAMING)).then_some(device)
+			(caps.driver == "vivid" && caps.capabilities.contains(Flags::VIDEO_CAPTURE | Flags::STREAMING))
+				.then_some(device)
 		})
 		.expect("no vivid node; load it with `sudo modprobe vivid`")
-}
-
-#[cfg(test)]
-mod tests {
-	use std::time::Duration;
-
-	use super::*;
-
-	#[test]
-	fn timeout_saturates() {
-		assert_eq!(timeout_ms(Duration::from_millis(250)), 250);
-		assert_eq!(timeout_ms(Duration::from_millis(i32::MAX as u64)), i32::MAX);
-		assert_eq!(timeout_ms(Duration::from_millis(i32::MAX as u64 + 1)), i32::MAX);
-		assert_eq!(timeout_ms(Duration::MAX), i32::MAX);
-	}
 }

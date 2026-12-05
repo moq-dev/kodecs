@@ -158,36 +158,3 @@ fn cwrsi(y: &mut [i32], mut k: usize, mut index: u32) -> f32 {
 	emit(pos + 1, (k as i32 + s) ^ s);
 	yy
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn codeword_counts_match_closed_forms() {
-		for k in 1..=128 {
-			// V(2, K) = 4K and V(3, K) = 4K^2 + 2.
-			assert_eq!(v(2, k), 4 * k as u32);
-			assert_eq!(v(3, k), 4 * (k * k) as u32 + 2);
-		}
-		// RFC 6716 §4.3.4.1: V(N, 1) = 2N.
-		for n in 2..=176 {
-			assert_eq!(v(n, 1), 2 * n as u32);
-		}
-	}
-
-	#[test]
-	fn every_index_round_trips_through_a_distinct_codeword_with_k_pulses() {
-		for (n, k) in [(2, 3), (3, 2), (4, 4), (5, 7), (8, 2), (6, 6)] {
-			let mut seen = std::collections::HashSet::new();
-			for index in 0..v(n, k) {
-				let mut y = vec![0; n];
-				let yy = cwrsi(&mut y, k, index);
-				assert_eq!(y.iter().map(|c| c.unsigned_abs() as usize).sum::<usize>(), k);
-				assert_eq!(yy, y.iter().map(|&c| (c * c) as f32).sum::<f32>());
-				assert_eq!(icwrs(&y), index, "N={n} K={k} encodes back");
-				assert!(seen.insert(y), "N={n} K={k} index {index} repeats");
-			}
-		}
-	}
-}

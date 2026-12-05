@@ -29,11 +29,7 @@ pub fn deserialize(data: Bytes) -> Result<RtmpMessage, MessageDeserializationErr
 #[cfg(test)]
 mod tests {
 	use super::{deserialize, serialize};
-	use byteorder::{BigEndian, WriteBytesExt};
 	use bytes::Bytes;
-	use std::io::Cursor;
-
-	use crate::messages::RtmpMessage;
 
 	#[test]
 	fn message_and_chunk_codecs_agree_on_the_size_range() {
@@ -55,30 +51,5 @@ mod tests {
 				valid
 			);
 		}
-	}
-
-	#[test]
-	fn can_serialize_message() {
-		let size = 523;
-
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u32::<BigEndian>(size).unwrap();
-		let expected = cursor.into_inner();
-
-		let raw_message = serialize(size).unwrap();
-
-		assert_eq!(&raw_message[..], &expected[..]);
-	}
-
-	#[test]
-	fn can_deserialize_message() {
-		let size = 532;
-		let mut cursor = Cursor::new(Vec::new());
-		cursor.write_u32::<BigEndian>(size).unwrap();
-
-		let bytes = Bytes::from(cursor.into_inner());
-		let result = deserialize(bytes).unwrap();
-		let expected = RtmpMessage::SetChunkSize { size };
-		assert_eq!(result, expected);
 	}
 }

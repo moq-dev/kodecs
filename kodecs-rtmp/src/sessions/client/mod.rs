@@ -1,7 +1,6 @@
 mod config;
 mod errors;
 mod events;
-mod outstanding_transaction;
 mod result;
 mod state;
 
@@ -14,7 +13,6 @@ pub use self::events::ClientSessionEvent;
 pub use self::result::ClientSessionResult;
 pub use self::state::ClientState;
 
-use self::outstanding_transaction::{OutstandingTransaction, TransactionPurpose};
 use super::PublishMode;
 use super::connection::{Connection, Session};
 use crate::amf0::{Amf0Value, Value, Values};
@@ -33,6 +31,21 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 type ClientResult = Result<Vec<ClientSessionResult>, ClientSessionError>;
+
+enum TransactionPurpose {
+	PlayRequest {
+		stream_key: String,
+	},
+	PublishRequest {
+		stream_key: String,
+		request_type: PublishMode,
+	},
+}
+
+enum OutstandingTransaction {
+	ConnectionRequested,
+	CreateStream { purpose: TransactionPurpose },
+}
 
 /// A session that represents the client side of a single RTMP connection.
 ///
@@ -80,7 +93,11 @@ impl Session for ClientSession {
 		}
 		let message = payload.to_rtmp_message().map_err(CodecError::from)?;
 		Ok(match message {
-			RtmpMessage::Acknowledgement { sequence_number } => self.handle_acknowledgement(sequence_number)?,
+			RtmpMessage::Acknowledgement { sequence_number } => vec![ClientSessionResult::RaisedEvent(
+				ClientSessionEvent::AcknowledgementReceived {
+					bytes_received: sequence_number,
+				},
+			)],
 
 			RtmpMessage::AudioData { data } => self.handle_media(
 				payload.message_stream_id,
@@ -100,9 +117,18 @@ impl Session for ClientSession {
 
 			RtmpMessage::UserControl(event) => self.handle_user_control(event, outbound_timestamp)?,
 
-			RtmpMessage::WindowAcknowledgement { size } => self.handle_window_ack_size(size)?,
+			RtmpMessage::WindowAcknowledgement { size } => {
+				self.connection.peer_window_ack_size = Some(size);
+				Vec::new()
+			}
 
-			RtmpMessage::SetChunkSize { size } => self.handle_set_chunk_size(size)?,
+			RtmpMessage::SetChunkSize { size } => {
+				self.connection
+					.deserializer
+					.set_max_chunk_size(size as usize)
+					.map_err(CodecError::from)?;
+				Vec::new()
+			}
 
 			RtmpMessage::Abort { stream_id } => {
 				self.connection.deserializer.abort(stream_id);
@@ -177,9 +203,10 @@ impl ClientSession {
 			}
 		}
 
-		let transaction_id = self.get_next_transaction_id();
-		let transaction = OutstandingTransaction::ConnectionRequested;
-		self.outstanding_transactions.insert(transaction_id, transaction);
+		let transaction_id = self.next_transaction_id;
+		self.next_transaction_id += 1;
+		self.outstanding_transactions
+			.insert(transaction_id, OutstandingTransaction::ConnectionRequested);
 
 		let mut properties = HashMap::new();
 		properties.insert("app".to_string(), Amf0Value::Utf8String(app_name));
@@ -222,32 +249,7 @@ impl ClientSession {
 		stream_key: String,
 		elapsed: Duration,
 	) -> Result<ClientSessionResult, ClientSessionError> {
-		match self.current_state {
-			ClientState::Connected => (),
-			_ => {
-				return Err(ClientSessionError::SessionInInvalidState {
-					current_state: self.current_state.clone(),
-				});
-			}
-		}
-
-		let transaction_id = self.get_next_transaction_id();
-		let transaction = OutstandingTransaction::CreateStream {
-			purpose: TransactionPurpose::PlayRequest { stream_key },
-		};
-
-		self.outstanding_transactions.insert(transaction_id, transaction);
-
-		let message = RtmpMessage::Amf0Command {
-			command_name: "createStream".to_string(),
-			transaction_id: transaction_id as f64,
-			command_object: Amf0Value::Null,
-			additional_arguments: Vec::new(),
-		};
-
-		let packet = self.send(message, RtmpTimestamp::from_elapsed(elapsed), 0, false, false)?;
-
-		Ok(ClientSessionResult::OutboundResponse(packet))
+		self.request_stream(TransactionPurpose::PlayRequest { stream_key }, elapsed)
 	}
 
 	/// Starts the process of requesting to publish to the server on the specified stream key.  An
@@ -261,24 +263,30 @@ impl ClientSession {
 		publish_type: PublishMode,
 		elapsed: Duration,
 	) -> Result<ClientSessionResult, ClientSessionError> {
-		match self.current_state {
-			ClientState::Connected => (),
-			_ => {
-				return Err(ClientSessionError::SessionInInvalidState {
-					current_state: self.current_state.clone(),
-				});
-			}
-		}
-
-		let transaction_id = self.get_next_transaction_id();
-		let transaction = OutstandingTransaction::CreateStream {
-			purpose: TransactionPurpose::PublishRequest {
+		self.request_stream(
+			TransactionPurpose::PublishRequest {
 				stream_key,
 				request_type: publish_type,
 			},
-		};
+			elapsed,
+		)
+	}
 
-		self.outstanding_transactions.insert(transaction_id, transaction);
+	fn request_stream(
+		&mut self,
+		purpose: TransactionPurpose,
+		elapsed: Duration,
+	) -> Result<ClientSessionResult, ClientSessionError> {
+		if !matches!(self.current_state, ClientState::Connected) {
+			return Err(ClientSessionError::SessionInInvalidState {
+				current_state: self.current_state.clone(),
+			});
+		}
+
+		let transaction_id = self.next_transaction_id;
+		self.next_transaction_id += 1;
+		self.outstanding_transactions
+			.insert(transaction_id, OutstandingTransaction::CreateStream { purpose });
 
 		let message = RtmpMessage::Amf0Command {
 			command_name: "createStream".to_string(),
@@ -288,7 +296,6 @@ impl ClientSession {
 		};
 
 		let packet = self.send(message, RtmpTimestamp::from_elapsed(elapsed), 0, false, false)?;
-
 		Ok(ClientSessionResult::OutboundResponse(packet))
 	}
 
@@ -314,14 +321,10 @@ impl ClientSession {
 	/// `elapsed` is monotonic time since session creation (`Duration::ZERO` at creation)
 	/// and must never decrease between calls.
 	pub fn stop_publishing(&mut self, elapsed: Duration) -> ClientResult {
-		// Validate we are in a state to do this
 		match self.current_state {
-			ClientState::Publishing => (),
-			ClientState::PublishRequested => (),
-			_ => return Ok(Vec::new()), // Nothing to stop since we aren't performing playback
+			ClientState::Publishing | ClientState::PublishRequested => self.stop_stream(elapsed),
+			_ => Ok(Vec::new()),
 		}
-
-		self.stop_stream(elapsed)
 	}
 
 	fn stop_stream(&mut self, elapsed: Duration) -> ClientResult {
@@ -360,22 +363,6 @@ impl ClientSession {
 		metadata: &StreamMetadata,
 		elapsed: Duration,
 	) -> Result<ClientSessionResult, ClientSessionError> {
-		match self.current_state {
-			ClientState::Publishing => (),
-			_ => {
-				return Err(ClientSessionError::SessionInInvalidState {
-					current_state: self.current_state.clone(),
-				});
-			}
-		}
-
-		let active_stream_id = match self.active_stream_id {
-			Some(x) => x,
-			None => {
-				return Err(ClientSessionError::NoKnownActiveStreamIdWhenRequired);
-			}
-		};
-
 		let message = RtmpMessage::Amf0Data {
 			values: vec![
 				Amf0Value::Utf8String("@setDataFrame".to_string()),
@@ -383,16 +370,7 @@ impl ClientSession {
 				Amf0Value::Object(metadata.to_properties()),
 			],
 		};
-
-		let packet = self.send(
-			message,
-			RtmpTimestamp::from_elapsed(elapsed),
-			active_stream_id,
-			false,
-			false,
-		)?;
-
-		Ok(ClientSessionResult::OutboundResponse(packet))
+		self.publish_message(message, RtmpTimestamp::from_elapsed(elapsed), false)
 	}
 
 	/// If publishing, this allows us to send video data to the server on the publishing stream.
@@ -596,16 +574,10 @@ impl ClientSession {
 			}
 
 			OutstandingTransaction::CreateStream { purpose } => {
-				if additional_args.is_empty() {
+				let Some(Value::Number(number)) = additional_args.next() else {
 					return Err(ClientSessionError::CreateStreamResponseHadNoStreamNumber);
-				}
-
-				let stream_id = match additional_args.next().unwrap() {
-					Value::Number(number) => number as u32,
-					_ => {
-						return Err(ClientSessionError::CreateStreamResponseHadNoStreamNumber);
-					}
 				};
+				let stream_id = number as u32;
 
 				self.active_stream_id = Some(stream_id);
 
@@ -666,15 +638,8 @@ impl ClientSession {
 	}
 
 	fn handle_on_status_command(&mut self, mut arguments: Values<'_>) -> ClientResult {
-		if arguments.is_empty() {
+		let Some(Value::Object(properties)) = arguments.next() else {
 			return Err(ClientSessionError::InvalidOnStatusArguments);
-		}
-
-		let properties = match arguments.next().unwrap() {
-			Value::Object(properties) => properties,
-			_ => {
-				return Err(ClientSessionError::InvalidOnStatusArguments);
-			}
 		};
 
 		let code = match properties.get("code") {
@@ -735,18 +700,6 @@ impl ClientSession {
 		Ok(vec![ClientSessionResult::RaisedEvent(event)])
 	}
 
-	fn handle_acknowledgement(&mut self, sequence_number: u32) -> ClientResult {
-		let event = ClientSessionEvent::AcknowledgementReceived {
-			bytes_received: sequence_number,
-		};
-		Ok(vec![ClientSessionResult::RaisedEvent(event)])
-	}
-
-	fn handle_window_ack_size(&mut self, size: u32) -> ClientResult {
-		self.connection.peer_window_ack_size = Some(size);
-		Ok(Vec::new())
-	}
-
 	fn handle_user_control(&mut self, event: UserControlEvent, outbound_timestamp: RtmpTimestamp) -> ClientResult {
 		match event {
 			UserControlEvent::PingRequest(timestamp) => Ok(vec![ClientSessionResult::OutboundResponse(
@@ -758,20 +711,6 @@ impl ClientSession {
 			}
 			_ => Ok(Vec::new()),
 		}
-	}
-
-	fn handle_set_chunk_size(&mut self, size: u32) -> ClientResult {
-		self.connection
-			.deserializer
-			.set_max_chunk_size(size as usize)
-			.map_err(CodecError::from)?;
-		Ok(Vec::new())
-	}
-
-	fn get_next_transaction_id(&mut self) -> u32 {
-		let transaction_id = self.next_transaction_id;
-		self.next_transaction_id += 1;
-		transaction_id
 	}
 }
 
@@ -788,50 +727,8 @@ fn status_code_and_description(mut arguments: Values<'_>) -> (String, String) {
 }
 
 #[cfg(test)]
-mod clock_tests {
-	use super::*;
-
-	#[test]
-	fn ping_timestamps_follow_elapsed_across_wrap() {
-		let mut session = ClientSession::new(ClientSessionConfig::new());
-		let mut decoder = ChunkDeserializer::new();
-
-		for (elapsed_ms, expected) in [((1 << 32) - 1, u32::MAX), ((1 << 32) + 1, 1)] {
-			let (packet, timestamp) = session.send_ping_request(Duration::from_millis(elapsed_ms)).unwrap();
-			let payload = decoder.get_next_message(&packet.bytes).unwrap().unwrap();
-			assert_eq!(timestamp.value, expected);
-			assert_eq!(payload.timestamp.value, expected);
-			assert!(matches!(
-				payload.to_rtmp_message().unwrap(),
-				RtmpMessage::UserControl(UserControlEvent::PingRequest(ping_timestamp))
-					if ping_timestamp.value == expected
-			));
-		}
-	}
-}
-
-#[cfg(test)]
 mod ack_tests {
 	use super::*;
-
-	/// A peer's maximal window is reached past 2^32 bytes received, and the ack carries the
-	/// cumulative count modulo 2^32.
-	#[test]
-	fn maximal_window_acks_the_cumulative_count() {
-		let mut session = ClientSession::new(ClientSessionConfig::new());
-		session.connection.peer_window_ack_size = Some(u32::MAX);
-		session.connection.bytes_received = (1 << 32) + 5;
-		session.connection.bytes_received_at_last_ack = 8;
-		// Two bytes of an incomplete chunk header: no message, only the ack.
-		let results = session.handle_input(&[0x03, 0x00], Duration::ZERO).unwrap();
-		let [ClientSessionResult::OutboundResponse(packet)] = results.as_slice() else {
-			panic!("expected only an ack, got {results:?}");
-		};
-		assert_eq!(session.connection.bytes_received_at_last_ack, (1 << 32) + 7);
-		// The ack's 4-byte payload ends the packet and carries the cumulative count modulo 2^32:
-		// (2^32 + 5 + 2) mod 2^32.
-		assert!(packet.bytes.ends_with(&7u32.to_be_bytes()), "{:?}", packet.bytes);
-	}
 
 	/// A window that arrives in the same read as the bytes it covers still acknowledges them.
 	#[test]

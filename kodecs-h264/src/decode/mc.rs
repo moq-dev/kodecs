@@ -659,12 +659,6 @@ impl Kernels {
 			.expect("the scalar kernels run everywhere")
 	}
 
-	/// Which set the table holds.
-	#[cfg(test)]
-	pub fn set(&self) -> Set {
-		self.set
-	}
-
 	/// [`blend`]'s body, outside Verus. Verus proves every call in this crate meets `blend`'s
 	/// precondition, but Rust erases it, so the check guards callers Verus never saw.
 	fn blend(&self, dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: usize) {

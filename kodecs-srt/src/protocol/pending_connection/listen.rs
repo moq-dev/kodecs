@@ -16,7 +16,6 @@ use ListenState::*;
 pub(crate) struct Listen {
 	init_settings: ConnInitSettings,
 	state: ListenState,
-	enable_access_control: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -63,7 +62,6 @@ impl Listen {
 	/// carrying `cookie`, and now waits for the conclusion.
 	pub(crate) fn concluding(
 		init_settings: ConnInitSettings,
-		enable_access_control: bool,
 		from: SocketAddr,
 		cookie: i32,
 		induction_response: Packet,
@@ -75,26 +73,19 @@ impl Listen {
 				induction_response,
 			}),
 			init_settings,
-			enable_access_control,
 		}
 	}
 
-	pub(crate) fn handle_packet(&mut self, now: Instant, packet: ReceivePacketResult) -> ConnectionResult {
-		use ReceivePacketError::*;
+	pub(crate) fn handle_packet(&mut self, now: Instant, (packet, from): (Packet, SocketAddr)) -> ConnectionResult {
 		match packet {
-			Ok((packet, from)) => match packet {
-				Packet::Control(control) => self.handle_control_packets(now, from, control),
-				Packet::Data(data) => NotHandled(ConnectError::ControlExpected(data)),
-			},
-			Err(Io(error)) => Failure(error),
-			Err(Parse(e)) => NotHandled(ConnectError::ParseFailed(e)),
+			Packet::Control(control) => self.handle_control_packets(now, from, control),
+			Packet::Data(data) => NotHandled(ConnectError::ControlExpected(data)),
 		}
 	}
 
 	/// The connection's clock starts when the conclusion arrived.
 	pub(crate) fn handle_access_control_response(&mut self, response: AccessControlResponse) -> ConnectionResult {
 		match self.state.clone() {
-			// TODO: something other than ExpectedHsReq
 			ConclusionWait(_) => NotHandled(ConnectError::ExpectedHsReq),
 			AccessControlRequested(state, timestamp, shake, info, arrived) => {
 				use AccessControlResponse::*;
@@ -151,10 +142,7 @@ impl Listen {
 				let incoming = match &shake.info {
 					HandshakeVsInfo::V5(hs) => hs,
 					_ => {
-						let r = ConnectionReject::Rejecting(
-							// TODO: this error is technically reserved for access control handlers, as the ref impl supports hsv4+5, while we only support 5
-							ServerRejectReason::Version.into(),
-						);
+						let r = ConnectionReject::Rejecting(ServerRejectReason::Version.into());
 						return self.make_rejection(&shake, from, timestamp, r);
 					}
 				}
@@ -166,11 +154,7 @@ impl Listen {
 					return self.make_rejection(&shake, from, timestamp, r);
 				}
 
-				if self.enable_access_control {
-					self.request_access(now, from, timestamp, state, shake, incoming)
-				} else {
-					self.accept_connection(now, &state, timestamp, shake, incoming, None)
-				}
+				self.request_access(now, from, timestamp, state, shake, incoming)
 			}
 			(ShakeType::Conclusion, VERSION_5, syn_cookie) => {
 				NotHandled(ConnectError::InvalidHandshakeCookie(state.cookie, syn_cookie))
@@ -309,15 +293,19 @@ mod test {
 
 	const COOKIE: i32 = 0x1234_5678;
 
-	/// A listener that answered `test_induction` with `COOKIE`, with access control on or off.
-	fn listen(access_control: bool) -> Listen {
+	/// A listener that answered `test_induction` with `COOKIE`.
+	fn listen() -> Listen {
 		let settings = ConnInitSettings::default();
 		let response = induction_response(&settings, TimeStamp::from_micros(0), test_induction(), COOKIE);
-		Listen::concluding(settings, access_control, conn_addr(), COOKIE, response)
+		Listen::concluding(settings, conn_addr(), COOKIE, response)
 	}
 
-	fn test_listen() -> Listen {
-		listen(false)
+	/// What `listen` answers `shake` with once access control accepts it with `accepted`.
+	fn conclude(shake: HandshakeControlInfo, accepted: Option<KeySettings>) -> ConnectionResult {
+		let mut l = listen();
+		let resp = l.handle_packet(Instant::ZERO, (build_hs_pack(shake), conn_addr()));
+		assert_matches!(resp, RequestAccess(_));
+		l.handle_access_control_response(AccessControlResponse::Accepted(accepted))
 	}
 
 	fn test_induction() -> HandshakeControlInfo {
@@ -364,12 +352,9 @@ mod test {
 
 	#[test]
 	fn correct() {
-		let mut l = test_listen();
-
-		let resp = l.handle_packet(Instant::ZERO, Ok((build_hs_pack(test_conclusion()), conn_addr())));
 		// make sure it returns hs_ext
 		assert_matches!(
-			resp,
+			conclude(test_conclusion(), None),
 			Connected(
 				Some(_),
 				Connection {
@@ -385,7 +370,7 @@ mod test {
 
 	#[test]
 	fn send_data_packet() {
-		let mut l = test_listen();
+		let mut l = listen();
 
 		let dp = DataPacket {
 			seq_number: random(),
@@ -399,27 +384,27 @@ mod test {
 			payload: Bytes::from(&b"asdf"[..]),
 		};
 		assert_matches!(
-			l.handle_packet(Instant::ZERO, Ok(( Packet::Data(dp.clone()), conn_addr()))),
+			l.handle_packet(Instant::ZERO, ( Packet::Data(dp.clone()), conn_addr())),
 			NotHandled(ConnectError::ControlExpected(d)) if d == dp
 		);
 	}
 
 	#[test]
 	fn send_ack2() {
-		let mut l = test_listen();
+		let mut l = listen();
 
-		let a2 = ControlTypes::Ack2(FullAckSeqNumber::new(random::<u32>() + 1).unwrap());
+		let a2 = ControlTypes::Ack2(FullAckSeqNumber::INITIAL);
 		assert_matches!(
 			l.handle_packet(
 				Instant::ZERO,
-				Ok((
+				(
 					Packet::Control(ControlPacket {
 						timestamp: TimeStamp::from_micros(0),
 						dest_sockid: random(),
 						control_type: a2.clone()
 					}),
 					conn_addr()
-				)),
+				),
 			),
 			NotHandled(ConnectError::HandshakeExpected)
 		);
@@ -427,26 +412,26 @@ mod test {
 
 	#[test]
 	fn send_induction_twice() {
-		let mut l = test_listen();
+		let mut l = listen();
 
 		// send a rendezvous handshake after an induction
 
 		let mut shake = test_induction();
 		shake.shake_type = ShakeType::Waveahand;
 		assert_matches!(
-			l.handle_packet(Instant::ZERO, Ok((build_hs_pack(shake.clone()), conn_addr()))),
+			l.handle_packet(Instant::ZERO, (build_hs_pack(shake.clone()), conn_addr())),
 			NotHandled(ConnectError::ConclusionExpected)
 		)
 	}
 
 	#[test]
 	fn send_v4_conclusion() {
-		let mut l = test_listen();
+		let mut l = listen();
 
 		let mut c = test_conclusion();
 		c.info = HandshakeVsInfo::V4(SocketType::Datagram);
 
-		let resp = l.handle_packet(Instant::ZERO, Ok((build_hs_pack(c), conn_addr())));
+		let resp = l.handle_packet(Instant::ZERO, (build_hs_pack(c), conn_addr()));
 
 		assert_matches!(resp, NotHandled(ConnectError::UnsupportedProtocolVersion(4)));
 	}
@@ -457,30 +442,20 @@ mod test {
 	fn send_no_ext_hs_conclusion() {
 		let mut c = test_conclusion();
 		c.info = HandshakeVsInfo::V5(HsV5Info::default());
-		let rogue = |resp| {
-			assert_matches!(
-				resp,
-				Reject(
-					Some(_),
-					ConnectionReject::Rejecting(RejectReason::Core(CoreRejectReason::Rogue))
-				)
+		assert_matches!(
+			conclude(c, None),
+			Reject(
+				Some(_),
+				ConnectionReject::Rejecting(RejectReason::Core(CoreRejectReason::Rogue))
 			)
-		};
-
-		let mut l = test_listen();
-		rogue(l.handle_packet(Instant::ZERO, Ok((build_hs_pack(c.clone()), conn_addr()))));
-
-		let mut l = listen(true);
-		let resp = l.handle_packet(Instant::ZERO, Ok((build_hs_pack(c), conn_addr())));
-		assert_matches!(resp, RequestAccess(_));
-		rogue(l.handle_access_control_response(AccessControlResponse::Accepted(None)));
+		);
 	}
 
 	#[test]
 	fn reject() {
-		let mut l = listen(true);
+		let mut l = listen();
 
-		let resp = l.handle_packet(Instant::ZERO, Ok((build_hs_pack(test_conclusion()), conn_addr())));
+		let resp = l.handle_packet(Instant::ZERO, (build_hs_pack(test_conclusion()), conn_addr()));
 		assert_matches!(resp, RequestAccess(_));
 
 		let resp = l.handle_access_control_response(AccessControlResponse::Rejected(RejectReason::Server(
@@ -497,7 +472,7 @@ mod test {
 
 	#[test]
 	fn refuses_unsupported_features_before_access_control() {
-		let mut l = listen(true);
+		let mut l = listen();
 
 		let shake = HandshakeControlInfo {
 			info: HandshakeVsInfo::V5(HsV5Info {
@@ -507,7 +482,7 @@ mod test {
 			..test_conclusion()
 		};
 
-		let resp = l.handle_packet(Instant::ZERO, Ok((build_hs_pack(shake), conn_addr())));
+		let resp = l.handle_packet(Instant::ZERO, (build_hs_pack(shake), conn_addr()));
 		assert_matches!(
 			resp,
 			Reject(
@@ -534,7 +509,6 @@ mod test {
 
 	/// A conclusion carrying `ext_km`, answered by access control with `accepted`.
 	fn conclude_with_keys(ext_km: Option<SrtControlPacket>, accepted: Option<KeySettings>) -> ConnectionResult {
-		let mut l = listen(true);
 		let shake = HandshakeControlInfo {
 			info: HandshakeVsInfo::V5(HsV5Info {
 				ext_km,
@@ -542,9 +516,7 @@ mod test {
 			}),
 			..test_conclusion()
 		};
-		let resp = l.handle_packet(Instant::ZERO, Ok((build_hs_pack(shake), conn_addr())));
-		assert_matches!(resp, RequestAccess(_));
-		l.handle_access_control_response(AccessControlResponse::Accepted(accepted))
+		conclude(shake, accepted)
 	}
 
 	fn key_material(passphrase: &str, key_size: KeySize) -> KeyingMaterialMessage {
@@ -621,16 +593,13 @@ mod test {
 
 	#[test]
 	fn refuses_a_tiny_packet_size() {
-		let mut l = listen(false);
-
 		let shake = HandshakeControlInfo {
 			max_segment_size: PacketSize(0),
 			..test_conclusion()
 		};
 
-		let resp = l.handle_packet(Instant::ZERO, Ok((build_hs_pack(shake), conn_addr())));
 		assert_matches!(
-			resp,
+			conclude(shake, None),
 			Reject(
 				Some(_),
 				ConnectionReject::Rejecting(RejectReason::Core(CoreRejectReason::Rogue))
