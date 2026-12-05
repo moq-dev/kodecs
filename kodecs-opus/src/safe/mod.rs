@@ -11,7 +11,6 @@ mod multistream;
 pub mod packet;
 pub(crate) mod range;
 mod silk;
-mod soft_clip;
 
 pub use encoder::{Application, Encoder, Signal};
 pub use error::Error;

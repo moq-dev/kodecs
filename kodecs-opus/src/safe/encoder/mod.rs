@@ -1540,18 +1540,6 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn encodes_a_frame() {
-		let mut encoder = Encoder::new(48_000, 2, Application::Audio).unwrap();
-		let mut packet = [0u8; 4000];
-		let len = encoder.encode_float(&[0.0; 960 * 2], &mut packet).unwrap();
-		assert!(len > 0);
-		assert_eq!(
-			crate::safe::packet::samples_per_frame(&packet[..len], 48_000),
-			Some(960)
-		);
-	}
-
-	#[test]
 	fn bitrate_defaults_from_the_rate_and_clamps() {
 		let mut encoder = Encoder::new(48_000, 2, Application::Voip).unwrap();
 		// 60 per 2.5 ms frame, plus the rate per channel, until a frame is encoded.

@@ -3,7 +3,7 @@
 
 use super::celt::{self, Frame, WINDOW};
 use super::packet::{Bandwidth, Mode, Packet, SampleRate, Toc};
-use super::{Error, range, silk, soft_clip};
+use super::{Error, range, silk};
 
 const MAX_5_MS_STEREO: usize = 2 * 48_000 / 200;
 const MAX_10_MS_STEREO: usize = 2 * 48_000 / 100;
@@ -22,7 +22,6 @@ pub(super) struct Stream {
 	previous_mode: Option<Mode>,
 	/// The previous frame ended with SILK-to-CELT redundancy. CELT now owns the overlap.
 	previous_redundancy: bool,
-	clip_memory: [f32; 2],
 }
 
 impl Stream {
@@ -46,7 +45,6 @@ impl Stream {
 			stream_channels: channels,
 			previous_mode: None,
 			previous_redundancy: false,
-			clip_memory: [0.0; 2],
 		})
 	}
 
@@ -57,11 +55,10 @@ impl Stream {
 		self.stream_channels = self.channels;
 		self.previous_mode = None;
 		self.previous_redundancy = false;
-		self.clip_memory = [0.0; 2];
 	}
 
 	/// Decode a validated packet, or fill `pcm` with concealment when the packet was lost.
-	pub(super) fn decode(&mut self, packet: Option<&Packet<'_>>, pcm: &mut [f32], clip: bool) -> Result<(), Error> {
+	pub(super) fn decode(&mut self, packet: Option<&Packet<'_>>, pcm: &mut [f32]) -> Result<(), Error> {
 		let Some(packet) = packet else {
 			return self.conceal(pcm);
 		};
@@ -79,11 +76,6 @@ impl Stream {
 			} else {
 				self.decode_frame(Some((toc, frame)), out)?;
 			}
-		}
-		if clip {
-			soft_clip::apply(pcm, &mut self.clip_memory[..self.channels]);
-		} else {
-			self.clip_memory.fill(0.0);
 		}
 		Ok(())
 	}

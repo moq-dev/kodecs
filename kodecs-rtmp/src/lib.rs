@@ -47,13 +47,6 @@
 
 pub mod amf0;
 
-#[cfg(test)]
-#[macro_use]
-mod test_utils {
-	#[macro_use]
-	pub mod assert_vec_contains_macro;
-}
-
 pub mod chunk_io;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;

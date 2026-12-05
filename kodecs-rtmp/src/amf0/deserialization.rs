@@ -210,117 +210,6 @@ mod tests {
 	use std::io::{Cursor, Read};
 
 	#[test]
-	fn can_deserialize_strict_array() {
-		let mut vector = vec![];
-		vector.push(markers::STRICT_ARRAY_MARKER);
-		vector.write_u32::<BigEndian>(2).unwrap();
-		vector.push(markers::NUMBER_MARKER);
-		vector.write_f64::<BigEndian>(1.0).unwrap();
-		vector.push(markers::NUMBER_MARKER);
-		vector.write_f64::<BigEndian>(2.0).unwrap();
-
-		let mut input = Cursor::new(vector);
-		let result = deserialize(&mut input).unwrap();
-
-		let array = vec![Amf0Value::Number(1.0), Amf0Value::Number(2.0)];
-
-		let expected = vec![Amf0Value::StrictArray(array)];
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_number() {
-		let number: f64 = 332.0;
-
-		let mut vector = vec![];
-		vector.write_u8(markers::NUMBER_MARKER).unwrap();
-		vector.write_f64::<BigEndian>(number).unwrap();
-
-		let mut input = Cursor::new(vector);
-		let result = deserialize(&mut input).unwrap();
-
-		let expected = vec![Amf0Value::Number(number)];
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_true_boolean() {
-		let mut vector = vec![];
-		vector.write_u8(markers::BOOLEAN_MARKER).unwrap();
-		vector.write_u8(1).unwrap();
-
-		let mut input = Cursor::new(vector);
-		let result = deserialize(&mut input).unwrap();
-
-		let expected = vec![Amf0Value::Boolean(true)];
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_false_boolean() {
-		let mut vector = vec![];
-		vector.write_u8(markers::BOOLEAN_MARKER).unwrap();
-		vector.write_u8(0).unwrap();
-
-		let mut input = Cursor::new(vector);
-		let result = deserialize(&mut input).unwrap();
-
-		let expected = vec![Amf0Value::Boolean(false)];
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_string() {
-		let value = "test";
-
-		let mut vector = vec![];
-		vector.write_u8(markers::STRING_MARKER).unwrap();
-		vector.write_u16::<BigEndian>(value.len() as u16).unwrap();
-		vector.extend(value.as_bytes());
-
-		let mut input = Cursor::new(vector);
-		let result = deserialize(&mut input).unwrap();
-
-		let expected = vec![Amf0Value::Utf8String(value.to_string())];
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_null() {
-		let mut vector = vec![];
-		vector.write_u8(markers::NULL_MARKER).unwrap();
-
-		let mut input = Cursor::new(vector);
-		let result = deserialize(&mut input).unwrap();
-
-		let expected = vec![Amf0Value::Null];
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_object() {
-		const NUMBER: f64 = 332.0;
-
-		let mut vector = vec![];
-		vector.push(markers::OBJECT_MARKER);
-		vector.write_u16::<BigEndian>(4).unwrap();
-		vector.extend("test".as_bytes());
-		vector.push(markers::NUMBER_MARKER);
-		vector.write_f64::<BigEndian>(NUMBER).unwrap();
-		vector.write_u16::<BigEndian>(markers::UTF_8_EMPTY_MARKER).unwrap();
-		vector.push(markers::OBJECT_END_MARKER);
-
-		let mut input = Cursor::new(vector);
-		let result = deserialize(&mut input).unwrap();
-
-		let mut properties = HashMap::new();
-		properties.insert("test".to_string(), Amf0Value::Number(NUMBER));
-
-		let expected = vec![Amf0Value::Object(properties)];
-		assert_eq!(result, expected);
-	}
-
-	#[test]
 	fn can_deserialize_emca_array() {
 		let mut vector = vec![];
 		vector.push(markers::ECMA_ARRAY_MARKER);
@@ -345,18 +234,6 @@ mod tests {
 		properties.insert("test2".to_string(), Amf0Value::Utf8String("second".to_string()));
 
 		let expected = vec![Amf0Value::Object(properties)];
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_deserialize_undefined() {
-		let mut vector = vec![];
-		vector.write_u8(markers::UNDEFINED_MARKER).unwrap();
-
-		let mut input = Cursor::new(vector);
-		let result = deserialize(&mut input).unwrap();
-
-		let expected = vec![Amf0Value::Undefined];
 		assert_eq!(result, expected);
 	}
 

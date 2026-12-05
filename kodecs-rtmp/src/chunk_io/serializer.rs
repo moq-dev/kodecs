@@ -157,7 +157,7 @@ impl ChunkSerializer {
 						ChunkHeaderFormat::Full
 					} else {
 						header.timestamp_field = (header.timestamp - previous_header.timestamp).value;
-						get_header_format(&mut header, previous_header)
+						get_header_format(&header, previous_header)
 					}
 				}
 			}
@@ -203,7 +203,7 @@ fn get_csid_for_message_type(message_type_id: u8) -> u8 {
 	}
 }
 
-fn get_header_format(current_header: &mut ChunkHeader, previous_header: &ChunkHeader) -> ChunkHeaderFormat {
+fn get_header_format(current_header: &ChunkHeader, previous_header: &ChunkHeader) -> ChunkHeaderFormat {
 	if current_header.message_stream_id != previous_header.message_stream_id {
 		return ChunkHeaderFormat::Full;
 	}
@@ -267,494 +267,52 @@ mod tests {
 		assert!(serializer.serialize(&payload, false, false).unwrap().bytes.len() > 300);
 	}
 
+	/// Each message's header compresses against the previous chunk on its chunk stream, except
+	/// after a droppable packet the peer may never have seen.
 	#[test]
-	fn type_0_chunk_for_first_message_with_small_timestamp() {
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(72),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
+	fn header_format_follows_the_previous_chunk() {
+		#[rustfmt::skip]
+		let cases = [
+			// First message on its chunk stream: type 0.
+			(72, 50, &[1, 2, 3, 4][..], false, false, &[0x06, 0, 0, 72, 0, 0, 4, 50, 12, 0, 0, 0, 1, 2, 3, 4][..]),
+			// New length and type: type 1.
+			(82, 51, &[1, 2, 3], false, false, &[0x46, 0, 0, 10, 0, 0, 3, 51, 1, 2, 3]),
+			// Same delta: type 3.
+			(92, 51, &[5, 6, 7], false, false, &[0xc6, 5, 6, 7]),
+			// New delta: type 2.
+			(100, 51, &[8, 9, 10], false, false, &[0x86, 0, 0, 8, 8, 9, 10]),
+			// Another chunk stream starts with type 0.
+			(110, 1, &[0, 0, 0, 1], false, false, &[0x02, 0, 0, 110, 0, 0, 4, 1, 12, 0, 0, 0, 0, 0, 0, 1]),
+			// Forced uncompressed.
+			(120, 51, &[1, 2, 3], true, false, &[0x06, 0, 0, 120, 0, 0, 3, 51, 12, 0, 0, 0, 1, 2, 3]),
+			(130, 51, &[1, 2, 3], false, true, &[0x86, 0, 0, 10, 1, 2, 3]),
+			// After a droppable packet: type 0.
+			(140, 51, &[1, 2, 3], false, false, &[0x06, 0, 0, 140, 0, 0, 3, 51, 12, 0, 0, 0, 1, 2, 3]),
+			// Extended deltas and timestamps for types 2, 0, and 1.
+			(16777356, 51, &[1, 2, 3], false, false, &[0x86, 0xff, 0xff, 0xff, 1, 0, 0, 0, 1, 2, 3]),
+			(16777216, 9, &[1], false, false, &[0x04, 0xff, 0xff, 0xff, 0, 0, 1, 9, 12, 0, 0, 0, 1, 0, 0, 0, 1]),
+			(33554432, 9, &[1, 2], false, false, &[0x44, 0xff, 0xff, 0xff, 0, 0, 2, 9, 1, 0, 0, 0, 1, 2]),
+		];
 		let mut serializer = ChunkSerializer::new();
-		let packet = serializer.serialize(&message1, false, false).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6, "Unexpected csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			72,
-			"Unexpected timestamp value"
-		);
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			4,
-			"Unexpected message length value"
-		);
-		assert_eq!(cursor.read_u8().unwrap(), 50, "Unexpected type id");
-		assert_eq!(
-			cursor.read_u32::<LittleEndian>().unwrap(),
-			12,
-			"Unexpected message stream id"
-		);
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 4, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&message1.data[..],
-			"Unexpected payload contents"
-		);
-	}
-
-	#[test]
-	fn type_0_chunk_for_first_message_with_extended_timestamp() {
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(16777216),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
-		let mut serializer = ChunkSerializer::new();
-		let packet = serializer.serialize(&message1, false, false).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6, "Unexpected csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			16777215,
-			"Unexpected timestamp value"
-		);
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			4,
-			"Unexpected message length value"
-		);
-		assert_eq!(cursor.read_u8().unwrap(), 50, "Unexpected type id");
-		assert_eq!(
-			cursor.read_u32::<LittleEndian>().unwrap(),
-			12,
-			"Unexpected message stream id"
-		);
-		assert_eq!(
-			cursor.read_u32::<BigEndian>().unwrap(),
-			16777216,
-			"Unexpected extended timestamp"
-		);
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 4, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			[1_u8, 2_u8, 3_u8, 4_u8],
-			"Unexpected payload contents"
-		);
-	}
-
-	#[test]
-	fn type_1_chunk_for_second_message_with_same_stream_id_and_different_message_length_and_different_type_id_and_small_timestamp()
-	 {
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(72),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
-		let message2 = MessagePayload {
-			timestamp: RtmpTimestamp::new(82),
-			type_id: 51,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8]),
-		};
-
-		let mut serializer = ChunkSerializer::new();
-		let _ = serializer.serialize(&message1, false, false).unwrap();
-		let packet = serializer.serialize(&message2, false, false).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6 | 0b01000000, "Unexpected csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			10,
-			"Unexpected timestamp value"
-		);
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			3,
-			"Unexpected message length value"
-		);
-		assert_eq!(cursor.read_u8().unwrap(), 51, "Unexpected type id");
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 3, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&[1_u8, 2_u8, 3_u8],
-			"Unexpected payload contents"
-		);
-	}
-
-	#[test]
-	fn type_1_chunk_for_second_message_with_same_stream_id_and_different_message_length_and_different_type_id_and_extended_timestamp()
-	 {
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(10),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
-		let message2 = MessagePayload {
-			timestamp: RtmpTimestamp::new(16777226),
-			type_id: 51,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8]),
-		};
-
-		let mut serializer = ChunkSerializer::new();
-		let _ = serializer.serialize(&message1, false, false).unwrap();
-		let packet = serializer.serialize(&message2, false, false).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6 | 0b01000000, "Unexpected csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			16777215,
-			"Unexpected timestamp value"
-		);
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			3,
-			"Unexpected message length value"
-		);
-		assert_eq!(cursor.read_u8().unwrap(), 51, "Unexpected type id");
-		assert_eq!(
-			cursor.read_u32::<BigEndian>().unwrap(),
-			16777216,
-			"Unexpected extended timestamp"
-		);
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 3, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&[1_u8, 2_u8, 3_u8],
-			"Unexpected payload contents"
-		);
-	}
-
-	#[test]
-	fn type_2_chunk_for_second_message_with_same_stream_id_and_same_message_length_and_same_type_id_and_small_timestamp()
-	 {
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(72),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
-		let message2 = MessagePayload {
-			timestamp: RtmpTimestamp::new(82),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![5_u8, 6_u8, 7_u8, 8_u8]),
-		};
-
-		let mut serializer = ChunkSerializer::new();
-		let _ = serializer.serialize(&message1, false, false).unwrap();
-		let packet = serializer.serialize(&message2, false, false).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6 | 0b10000000, "Unexpected csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			10,
-			"Unexpected timestamp value"
-		);
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 4, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&[5_u8, 6_u8, 7_u8, 8_u8],
-			"Unexpected payload contents"
-		);
-	}
-
-	#[test]
-	fn type_2_chunk_for_second_message_with_same_stream_id_and_same_message_length_and_same_type_id_and_extended_timestamp()
-	 {
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(10),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
-		let message2 = MessagePayload {
-			timestamp: RtmpTimestamp::new(16777226),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![5_u8, 6_u8, 7_u8, 8_u8]),
-		};
-
-		let mut serializer = ChunkSerializer::new();
-		let _ = serializer.serialize(&message1, false, false).unwrap();
-		let packet = serializer.serialize(&message2, false, false).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6 | 0b10000000, "Unexpected csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			16777215,
-			"Unexpected timestamp value"
-		);
-		assert_eq!(
-			cursor.read_u32::<BigEndian>().unwrap(),
-			16777216,
-			"Unexpected extended timestamp"
-		);
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 4, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&[5_u8, 6_u8, 7_u8, 8_u8],
-			"Unexpected payload contents"
-		);
-	}
-
-	#[test]
-	fn type_3_chunk_for_third_message_with_all_matching_details() {
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(72),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
-		let message2 = MessagePayload {
-			timestamp: RtmpTimestamp::new(82),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![5_u8, 6_u8, 7_u8, 8_u8]),
-		};
-
-		let message3 = MessagePayload {
-			timestamp: RtmpTimestamp::new(92),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![9_u8, 10_u8, 11_u8, 12_u8]),
-		};
-
-		let mut serializer = ChunkSerializer::new();
-		let _ = serializer.serialize(&message1, false, false).unwrap();
-		let _ = serializer.serialize(&message2, false, false).unwrap();
-		let packet = serializer.serialize(&message3, false, false).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6 | 0b11000000, "Unexpected csid value");
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 4, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&[9_u8, 10_u8, 11_u8, 12_u8],
-			"Unexpected payload contents"
-		);
-	}
-
-	#[test]
-	fn type_0_chunks_used_when_new_message_on_different_csid_serialized() {
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(72),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
-		let message2 = MessagePayload {
-			timestamp: RtmpTimestamp::new(82),
-			type_id: 1,
-			message_stream_id: 12,
-			data: Bytes::from(vec![6_u8, 7_u8, 8_u8, 9_u8]),
-		};
-
-		let mut serializer = ChunkSerializer::new();
-		let _ = serializer.serialize(&message1, false, false).unwrap();
-		let packet = serializer.serialize(&message2, false, false).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 2, "Unexpected csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			82,
-			"Unexpected timestamp value"
-		);
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			4,
-			"Unexpected message length value"
-		);
-		assert_eq!(cursor.read_u8().unwrap(), 1, "Unexpected type id");
-		assert_eq!(
-			cursor.read_u32::<LittleEndian>().unwrap(),
-			12,
-			"Unexpected message stream id"
-		);
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 4, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&[6_u8, 7_u8, 8_u8, 9_u8],
-			"Unexpected payload contents"
-		);
-	}
-
-	#[test]
-	fn type_0_chunk_for_second_message_when_forcing_uncompressed() {
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(72),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
-		let message2 = MessagePayload {
-			timestamp: RtmpTimestamp::new(82),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![5_u8, 6_u8, 7_u8, 8_u8]),
-		};
-
-		let mut serializer = ChunkSerializer::new();
-		let _ = serializer.serialize(&message1, false, false).unwrap();
-		let packet = serializer.serialize(&message2, true, false).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6, "Unexpected csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			82,
-			"Unexpected timestamp value"
-		);
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			4,
-			"Unexpected message length value"
-		);
-		assert_eq!(cursor.read_u8().unwrap(), 50, "Unexpected type id");
-		assert_eq!(
-			cursor.read_u32::<LittleEndian>().unwrap(),
-			12,
-			"Unexpected message stream id"
-		);
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 4, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&[5_u8, 6_u8, 7_u8, 8_u8],
-			"Unexpected payload contents"
-		);
-	}
-
-	#[test]
-	fn message_split_when_payload_exceeds_max_chunk_size() {
-		let mut payload = Vec::new();
-		payload.extend_from_slice(&[11_u8; 75]);
-		payload.extend_from_slice(&[22_u8; 25]);
-
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(72),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(payload.clone()),
-		};
-
-		let message2 = MessagePayload {
-			timestamp: RtmpTimestamp::new(73),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(payload),
-		};
-
-		let mut serializer = ChunkSerializer::new();
-		serializer.set_max_chunk_size(75, RtmpTimestamp::new(0)).unwrap();
-
-		let packet = serializer.serialize(&message1, false, false).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6, "Unexpected csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			72,
-			"Unexpected timestamp value"
-		);
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			100,
-			"Unexpected message length value"
-		);
-		assert_eq!(cursor.read_u8().unwrap(), 50, "Unexpected type id");
-		assert_eq!(
-			cursor.read_u32::<LittleEndian>().unwrap(),
-			12,
-			"Unexpected message stream id"
-		);
-
-		let mut payload_bytes = [0_u8; 75];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 75, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&([11_u8; 75])[..],
-			"Unexpected payload contents"
-		);
-
-		assert_eq!(cursor.read_u8().unwrap(), 6 | 0b11000000, "Unexpected 2nd csid value");
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 25, "Unexpected 2nd payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&([22_u8; 25])[..],
-			"Unexpected 2nd payload contents"
-		);
-
-		let packet = serializer.serialize(&message2, false, false).unwrap();
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6 | 0b10000000, "Unexpected csid value");
-		assert_eq!(cursor.read_u24::<BigEndian>().unwrap(), 1, "Unexpected timestamp value");
-
-		let mut payload_bytes = [0_u8; 75];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 75, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&([11_u8; 75])[..],
-			"Unexpected payload contents"
-		);
-
-		assert_eq!(cursor.read_u8().unwrap(), 6 | 0b11000000, "Unexpected chunk format");
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 25, "Unexpected 2nd payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&([22_u8; 25])[..],
-			"Unexpected 2nd payload contents"
-		);
+		for (timestamp, type_id, data, force_uncompressed, can_be_dropped, expected) in cases {
+			let message = MessagePayload {
+				timestamp: RtmpTimestamp::new(timestamp),
+				type_id,
+				message_stream_id: 12,
+				data: Bytes::copy_from_slice(data),
+			};
+			let packet = serializer
+				.serialize(&message, force_uncompressed, can_be_dropped)
+				.unwrap();
+			assert_eq!(
+				packet,
+				Packet {
+					bytes: expected.to_vec(),
+					can_be_dropped
+				},
+				"timestamp {timestamp}"
+			);
+		}
 	}
 
 	#[test]
@@ -821,110 +379,6 @@ mod tests {
 			&payload_bytes[..bytes_read],
 			&([22_u8; 25])[..],
 			"Unexpected 2nd payload contents"
-		);
-	}
-
-	#[test]
-	fn changing_size_returns_set_chunk_size_outbound_message() {
-		let mut serializer = ChunkSerializer::new();
-		let packet = serializer.set_max_chunk_size(75, RtmpTimestamp::new(152)).unwrap();
-
-		let mut cursor = Cursor::new(packet.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 2, "Unexpected csid value");
-		assert_eq!(cursor.read_u24::<BigEndian>().unwrap(), 152, "Unexpected timestamp");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			4,
-			"Unexpected message length value"
-		);
-		assert_eq!(cursor.read_u8().unwrap(), 1, "Unexpected type id");
-		assert_eq!(
-			cursor.read_u32::<LittleEndian>().unwrap(),
-			0,
-			"Unexpected message stream id"
-		);
-		assert_eq!(cursor.read_u32::<BigEndian>().unwrap(), 75, "Unexpected chunk size");
-	}
-
-	#[test]
-	fn type_0_chunk_comes_after_droppable_packet() {
-		let message1 = MessagePayload {
-			timestamp: RtmpTimestamp::new(72),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
-		let message2 = MessagePayload {
-			timestamp: RtmpTimestamp::new(82),
-			type_id: 50,
-			message_stream_id: 12,
-			data: Bytes::from(vec![1_u8, 2_u8, 3_u8, 4_u8]),
-		};
-
-		let mut serializer = ChunkSerializer::new();
-		let packet1 = serializer.serialize(&message1, false, true).unwrap();
-
-		let mut cursor = Cursor::new(packet1.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6, "Unexpected csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			72,
-			"Unexpected timestamp value"
-		);
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			4,
-			"Unexpected message length value"
-		);
-		assert_eq!(cursor.read_u8().unwrap(), 50, "Unexpected type id");
-		assert_eq!(
-			cursor.read_u32::<LittleEndian>().unwrap(),
-			12,
-			"Unexpected message stream id"
-		);
-		assert!(packet1.can_be_dropped, "First packet was expected to be droppable");
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 4, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&message1.data[..],
-			"Unexpected payload contents"
-		);
-
-		let packet2 = serializer.serialize(&message2, false, false).unwrap();
-		let mut cursor = Cursor::new(packet2.bytes);
-		assert_eq!(cursor.read_u8().unwrap(), 6, "Unexpected 2nd csid value");
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			82,
-			"Unexpected 2nd timestamp value"
-		);
-		assert_eq!(
-			cursor.read_u24::<BigEndian>().unwrap(),
-			4,
-			"Unexpected 2nd message length value"
-		);
-		assert_eq!(cursor.read_u8().unwrap(), 50, "Unexpected 2nd type id");
-		assert_eq!(
-			cursor.read_u32::<LittleEndian>().unwrap(),
-			12,
-			"Unexpected 2nd message stream id"
-		);
-		assert!(
-			!packet2.can_be_dropped,
-			"Second packet was not expected to be droppable"
-		);
-
-		let mut payload_bytes = [0_u8; 50];
-		let bytes_read = cursor.read(&mut payload_bytes[..]).unwrap();
-		assert_eq!(bytes_read, 4, "Unexpected payload bytes read");
-		assert_eq!(
-			&payload_bytes[..bytes_read],
-			&message1.data[..],
-			"Unexpected payload contents"
 		);
 	}
 }

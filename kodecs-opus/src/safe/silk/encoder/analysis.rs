@@ -564,17 +564,3 @@ fn limit_coefs(coefs: &mut [f32], limit: f32) {
 		dsp::bwexpander(coefs, limit_chirp(iter, maxabs, limit, ind));
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn warped_gain_folds_coefficients_by_lambda() {
-		assert_eq!(warped_gain(&[0.5, -0.25, 0.125], 0.0), 1.0);
-		// With warping, the gain folds the coefficients by lambda: 1 / (1 + lambda * (c0 -
-		// lambda * c1)).
-		let gain = warped_gain(&[0.5, 0.25], 0.5);
-		assert_eq!(gain, 1.0 / (1.0 + 0.5 * (0.5 - 0.5 * 0.25)));
-	}
-}

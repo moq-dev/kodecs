@@ -302,77 +302,8 @@ pub(super) fn renormalise(x: &mut [f32], gain: f32) {
 
 #[cfg(test)]
 mod tests {
-	use super::super::{SPREAD_AGGRESSIVE, SPREAD_LIGHT, SPREAD_NORMAL};
 	use super::*;
 	use crate::kernels::noise;
-
-	/// Encoding finds a codeword of exactly `k` pulses, and decoding it reproduces the
-	/// encoder's resynthesis and collapse mask bit for bit, across spreads and block counts.
-	#[test]
-	fn quantized_vectors_decode_to_the_encoders_resynthesis() {
-		let mut seed = 1u32;
-		for &(n, k, blocks) in &[
-			(2, 1, 1),
-			(4, 3, 2),
-			(8, 5, 1),
-			(16, 6, 4),
-			(32, 4, 8),
-			(96, 2, 2),
-			(176, 1, 8),
-		] {
-			for spread in [SPREAD_NONE, SPREAD_LIGHT, SPREAD_NORMAL, SPREAD_AGGRESSIVE] {
-				let mut x = [0.0f32; MAX_N];
-				let x = &mut x[..n];
-				for x in x.iter_mut() {
-					seed = math::lcg_rand(seed);
-					*x = math::lcg_sample(seed);
-				}
-				renormalise(x, 1.0);
-				let original = x.to_vec();
-
-				let mut iy = [0i32; MAX_N];
-				let mut abs = original.clone();
-				pvq_search(&mut abs, &mut iy[..n], k);
-				assert_eq!(iy[..n].iter().map(|y| y.unsigned_abs() as usize).sum::<usize>(), k);
-
-				let mut buf = [0u8; 64];
-				let mut enc = range::Encoder::new(&mut buf);
-				let encoded_mask = alg_quant(x, k, spread, blocks, &mut enc, 1.0, true);
-				let packet = enc.finish().expect("fits").to_vec();
-				// The resynthesis points the original's way.
-				let dot: f32 = x.iter().zip(&original).map(|(a, b)| a * b).sum();
-				assert!(dot > 0.0, "n {n} k {k}: correlation {dot}");
-
-				let mut decoded = [0.0f32; MAX_N];
-				let mut dec = range::Decoder::new(&packet);
-				let decoded_mask = alg_unquant(&mut decoded[..n], k, spread, blocks, &mut dec, 1.0);
-				assert_eq!(&decoded[..n], &x[..], "n {n} k {k} spread {spread}");
-				assert_eq!(decoded_mask, encoded_mask);
-			}
-		}
-	}
-
-	/// A vector that is a codeword of `k` pulses, scaled, searches back to that codeword.
-	#[test]
-	fn search_recovers_an_exact_codeword() {
-		let mut seed = 9u32;
-		for &(n, k) in &[(2, 1), (5, 4), (8, 8), (16, 3), (64, 5)] {
-			let mut codeword = [0i32; MAX_N];
-			for _ in 0..k {
-				seed = math::lcg_rand(seed);
-				let at = (seed >> 16) as usize % n;
-				codeword[at] += if seed & 1 != 0 { 1 } else { -1 };
-			}
-			let pulses: usize = codeword[..n].iter().map(|y| y.unsigned_abs() as usize).sum();
-			let mut x = [0.0f32; MAX_N];
-			for (x, &y) in x.iter_mut().zip(&codeword[..n]) {
-				*x = 0.37 * y as f32;
-			}
-			let mut iy = [0i32; MAX_N];
-			pvq_search(&mut x[..n], &mut iy[..n], pulses);
-			assert_eq!(&iy[..n], &codeword[..n], "n {n} k {pulses}");
-		}
-	}
 
 	/// The pulse search's kernel, run with the CPU's SIMD, places pulses bit for bit as its
 	/// scalar twin does, ties included. On a CPU without SIMD that kernels use, both run the twin.

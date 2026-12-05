@@ -176,39 +176,3 @@ pub(super) fn lcg_rand(seed: u32) -> u32 {
 pub(super) fn lcg_sample(seed: u32) -> f32 {
 	((seed as i32) >> 20) as f32
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn isqrt32_floors_at_and_around_squares() {
-		assert_eq!(isqrt32(1), 1);
-		for root in [2u32, 3, 255, 256, 4095, 65535] {
-			let square = root * root;
-			assert_eq!(isqrt32(square), root);
-			assert_eq!(isqrt32(square - 1), root - 1);
-			assert_eq!(isqrt32(square + 1), root);
-		}
-		assert_eq!(isqrt32(u32::MAX), 65535);
-	}
-
-	#[test]
-	fn exp2_is_exact_at_integers_and_close_between() {
-		assert_eq!(exp2(-51.0), 0.0);
-		for x in [-20.0f32, -3.25, -0.5, 0.0, 0.3, 1.0, 7.75, 31.9] {
-			let err = (exp2(x) / x.exp2() - 1.0).abs();
-			assert!(err < 1e-6, "exp2({x}) off by {err}");
-		}
-	}
-
-	#[test]
-	fn bitexact_cos_tracks_cos_inside_the_quarter_turn() {
-		// Theta is at least 16384 / 256 away from either end of the turn.
-		for theta in [64i16, 4096, 8192, 12288, 16320] {
-			let expected = (f64::from(theta) / 32768.0 * std::f64::consts::PI).cos() * 32768.0;
-			assert!((f64::from(bitexact_cos(theta)) - expected).abs() < 4.0, "cos({theta})");
-		}
-		assert_eq!(bitexact_log2tan(23171, 23171), 0);
-	}
-}

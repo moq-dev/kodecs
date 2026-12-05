@@ -19,7 +19,6 @@
 //! ```
 
 use std::cmp::Ordering;
-use std::num::Wrapping;
 use std::ops::{Add, Sub};
 use std::time::Duration;
 
@@ -65,7 +64,7 @@ impl Add for RtmpTimestamp {
 
 	fn add(self, other: RtmpTimestamp) -> Self {
 		RtmpTimestamp {
-			value: add_values(self.value, other.value),
+			value: self.value.wrapping_add(other.value),
 		}
 	}
 }
@@ -75,7 +74,7 @@ impl Add<u32> for RtmpTimestamp {
 
 	fn add(self, other: u32) -> Self {
 		RtmpTimestamp {
-			value: add_values(self.value, other),
+			value: self.value.wrapping_add(other),
 		}
 	}
 }
@@ -85,7 +84,7 @@ impl Sub for RtmpTimestamp {
 
 	fn sub(self, other: RtmpTimestamp) -> Self {
 		RtmpTimestamp {
-			value: sub_values(self.value, other.value),
+			value: self.value.wrapping_sub(other.value),
 		}
 	}
 }
@@ -95,7 +94,7 @@ impl Sub<u32> for RtmpTimestamp {
 
 	fn sub(self, other: u32) -> Self {
 		RtmpTimestamp {
-			value: sub_values(self.value, other),
+			value: self.value.wrapping_sub(other),
 		}
 	}
 }
@@ -112,14 +111,6 @@ impl PartialEq<RtmpTimestamp> for u32 {
 	}
 }
 
-fn add_values(value1: u32, value2: u32) -> u32 {
-	(Wrapping(value1) + Wrapping(value2)).0
-}
-
-fn sub_values(value1: u32, value2: u32) -> u32 {
-	(Wrapping(value1) - Wrapping(value2)).0
-}
-
 #[cfg(test)]
 mod tests {
 	use std::cmp::Ordering;
@@ -127,71 +118,12 @@ mod tests {
 	use super::RtmpTimestamp;
 
 	#[test]
-	fn two_timestamps_can_be_added_together() {
-		let time1 = RtmpTimestamp::new(50);
-		let time2 = RtmpTimestamp::new(60);
-		let result = time1 + time2;
-
-		assert_eq!(result.value, 110);
-	}
-
-	#[test]
-	fn can_add_number_to_timestamp() {
-		let time = RtmpTimestamp::new(50);
-		let result = time + 60;
-
-		assert_eq!(result.value, 110);
-	}
-
-	#[test]
-	fn can_add_timestamps_that_overflow_u32() {
-		let time1 = RtmpTimestamp::new(u32::MAX);
-		let time2 = RtmpTimestamp::new(60);
-		let result = time1 + time2;
-
-		assert_eq!(result.value, 59);
-	}
-
-	#[test]
-	fn can_add_number_to_timestamp_that_overflows_u32() {
-		let time = RtmpTimestamp::new(u32::MAX);
-		let result = time + 60;
-
-		assert_eq!(result.value, 59);
-	}
-
-	#[test]
-	fn two_timestamps_can_be_subtracted_from_each_other() {
-		let time1 = RtmpTimestamp::new(60);
-		let time2 = RtmpTimestamp::new(50);
-		let result = time1 - time2;
-
-		assert_eq!(result.value, 10);
-	}
-
-	#[test]
-	fn can_subtract_number_from_timestamp() {
-		let time = RtmpTimestamp::new(60);
-		let result = time - 50;
-
-		assert_eq!(result.value, 10);
-	}
-
-	#[test]
-	fn can_subtract_timestamps_that_underflow() {
-		let time1 = RtmpTimestamp::new(0);
-		let time2 = RtmpTimestamp::new(50);
-		let result = time1 - time2;
-
-		assert_eq!(result.value, u32::MAX - 49);
-	}
-
-	#[test]
-	fn can_subtract_number_from_timestamp_that_underflow_u32() {
-		let time = RtmpTimestamp::new(0);
-		let result = time - 50;
-
-		assert_eq!(result.value, u32::MAX - 49);
+	fn arithmetic_wraps_modulo_2_32() {
+		let (max, zero) = (RtmpTimestamp::new(u32::MAX), RtmpTimestamp::new(0));
+		assert_eq!((max + RtmpTimestamp::new(60)).value, 59);
+		assert_eq!((max + 60).value, 59);
+		assert_eq!((zero - RtmpTimestamp::new(50)).value, u32::MAX - 49);
+		assert_eq!((zero - 50).value, u32::MAX - 49);
 	}
 
 	#[test]
