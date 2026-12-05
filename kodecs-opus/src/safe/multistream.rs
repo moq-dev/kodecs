@@ -168,7 +168,7 @@ impl Decoder {
 				self.scratch.resize(needed, 0.0);
 			}
 			let scratch = &mut self.scratch[..needed];
-			stream.decode(packet, scratch, false)?;
+			stream.decode(packet, scratch)?;
 			for (channel, &source) in self.table.iter().enumerate() {
 				let source = usize::from(source);
 				if (first..end).contains(&source) {
