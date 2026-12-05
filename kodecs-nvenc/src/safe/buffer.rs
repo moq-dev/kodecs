@@ -47,6 +47,42 @@ pub trait EncoderInput: sealed::Input {
 	fn encoder(&self) -> &Rc<Encoder>;
 }
 
+/// The driver calls behind an external resource, injectable so rollback can be
+/// tested without an NVIDIA driver.
+trait ResourceApi {
+	fn register_resource(&self, params: &mut NV_ENC_REGISTER_RESOURCE) -> Result<*mut c_void, EncodeError>;
+	fn map_input_resource(&self, registered: *mut c_void) -> Result<*mut c_void, EncodeError>;
+	fn unmap_input_resource(&self, mapped: *mut c_void) -> Result<(), EncodeError>;
+	fn unregister_resource(&self, registered: *mut c_void) -> Result<(), EncodeError>;
+}
+
+impl ResourceApi for Rc<Encoder> {
+	fn register_resource(&self, params: &mut NV_ENC_REGISTER_RESOURCE) -> Result<*mut c_void, EncodeError> {
+		unsafe { (self.api.register_resource)(self.ptr, params) }.result(self)?;
+		Ok(params.registeredResource)
+	}
+
+	fn map_input_resource(&self, registered: *mut c_void) -> Result<*mut c_void, EncodeError> {
+		let mut params = NV_ENC_MAP_INPUT_RESOURCE {
+			version: NV_ENC_MAP_INPUT_RESOURCE_VER,
+			registeredResource: registered,
+			mappedResource: ptr::null_mut(),
+			mappedBufferFmt: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_UNDEFINED,
+			..Default::default()
+		};
+		unsafe { (self.api.map_input_resource)(self.ptr, &mut params) }.result(self)?;
+		Ok(params.mappedResource)
+	}
+
+	fn unmap_input_resource(&self, mapped: *mut c_void) -> Result<(), EncodeError> {
+		unsafe { (self.api.unmap_input_resource)(self.ptr, mapped) }.result(self)
+	}
+
+	fn unregister_resource(&self, registered: *mut c_void) -> Result<(), EncodeError> {
+		unsafe { (self.api.unregister_resource)(self.ptr, registered) }.result(self)
+	}
+}
+
 /// Functions for creating input and output buffers.
 impl Session {
 	/// Create a [`Buffer`].
@@ -154,15 +190,8 @@ impl Session {
 			bufferFormat: self.buffer_format,
 			..Default::default()
 		};
-		// A failed registration holds nothing, so `marker` is released.
-		unsafe { (self.encoder.api.register_resource)(self.encoder.ptr, &mut params) }.result(&self.encoder)?;
-		Ok(RegisteredResource {
-			reg_ptr: params.registeredResource,
-			encoder: self.encoder.clone(),
-			marker: ManuallyDrop::new(marker),
-			mapped: false,
-			pitch,
-		})
+		let registration = Registration::new(self.encoder.clone(), marker, &mut params)?;
+		Ok(RegisteredResource { registration, pitch })
 	}
 }
 
@@ -444,14 +473,7 @@ impl Drop for BitstreamLock<'_> {
 /// ```
 #[derive(Debug)]
 pub struct RegisteredResource<T> {
-	reg_ptr: *mut c_void,
-	encoder: Rc<Encoder>,
-	// Dropped only once the resource is unregistered.
-	marker: ManuallyDrop<T>,
-	/// Set before a mapping is handed out and cleared only once it unmaps, so a
-	/// mapping that never does (forgotten, abandoned, or failed) leaves the
-	/// registration and the owner of its memory leaked rather than released.
-	mapped: bool,
+	registration: Registration<Rc<Encoder>, T>,
 	pitch: u32,
 }
 
@@ -472,51 +494,19 @@ impl<T> RegisteredResource<T> {
 	/// abandoned, or failed to unmap: NVENC may still hold it, so the
 	/// registration is retired and its allocation must not be written again.
 	pub fn map(&mut self) -> Result<MappedResource<'_, T>, EncodeError> {
-		if self.mapped {
-			return Err(EncodeError::new(
-				ErrorKind::InvalidCall,
-				Some("an earlier mapping was never unmapped".into()),
-			));
-		}
-		let mut params = NV_ENC_MAP_INPUT_RESOURCE {
-			version: NV_ENC_MAP_INPUT_RESOURCE_VER,
-			registeredResource: self.reg_ptr,
-			mappedResource: ptr::null_mut(),
-			mappedBufferFmt: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_UNDEFINED,
-			..Default::default()
-		};
-		unsafe { (self.encoder.api.map_input_resource)(self.encoder.ptr, &mut params) }.result(&self.encoder)?;
-		self.mapped = true;
+		let pitch = self.pitch;
 		Ok(MappedResource {
-			registration: self,
-			map_ptr: params.mappedResource,
+			mapped: self.registration.map()?,
+			pitch,
 		})
-	}
-}
-
-impl<T> Drop for RegisteredResource<T> {
-	fn drop(&mut self) {
-		// NVENC may still read a mapping that never unmapped.
-		if self.mapped {
-			return;
-		}
-		// NVENC may still refer to an allocation it failed to unregister, so
-		// leak its owner rather than free it.
-		if unsafe { (self.encoder.api.unregister_resource)(self.encoder.ptr, self.reg_ptr) }
-			.result(&self.encoder)
-			.is_ok()
-		{
-			// SAFETY: dropped once, here, and never touched again.
-			unsafe { ManuallyDrop::drop(&mut self.marker) };
-		}
 	}
 }
 
 /// A [`RegisteredResource`] mapped for one encode, unmapped on drop.
 #[derive(Debug)]
 pub struct MappedResource<'a, T> {
-	registration: &'a mut RegisteredResource<T>,
-	map_ptr: *mut c_void,
+	mapped: Mapped<'a, Rc<Encoder>, T>,
+	pitch: u32,
 }
 
 impl<T> MappedResource<'_, T> {
@@ -528,50 +518,233 @@ impl<T> MappedResource<'_, T> {
 	/// still hold it, so the registration and its allocation are leaked and
 	/// the allocation must not be written again.
 	pub fn unmap(self) -> Result<(), EncodeError> {
-		ManuallyDrop::new(self).release()
+		self.mapped.unmap()
+	}
+}
+
+/// A registered external resource plus the owner keeping its allocation alive.
+#[derive(Debug)]
+struct Registration<A: ResourceApi, T> {
+	reg_ptr: *mut c_void,
+	api: A,
+	// Dropped only once the resource is unregistered.
+	marker: ManuallyDrop<T>,
+	/// Set before a mapping is handed out and cleared only once it unmaps, so a
+	/// mapping that never does (forgotten, abandoned, or failed) leaves the
+	/// registration and the owner of its memory leaked rather than released.
+	mapped: bool,
+}
+
+impl<A: ResourceApi, T> Registration<A, T> {
+	/// Register `marker`'s allocation. A failed registration holds nothing, so
+	/// `marker` is released.
+	fn new(api: A, marker: T, params: &mut NV_ENC_REGISTER_RESOURCE) -> Result<Self, EncodeError> {
+		let reg_ptr = api.register_resource(params)?;
+		Ok(Self {
+			reg_ptr,
+			api,
+			marker: ManuallyDrop::new(marker),
+			mapped: false,
+		})
+	}
+
+	fn map(&mut self) -> Result<Mapped<'_, A, T>, EncodeError> {
+		if self.mapped {
+			return Err(EncodeError::new(
+				ErrorKind::InvalidCall,
+				Some("an earlier mapping was never unmapped".into()),
+			));
+		}
+		let map_ptr = self.api.map_input_resource(self.reg_ptr)?;
+		self.mapped = true;
+		Ok(Mapped {
+			registration: self,
+			map_ptr,
+		})
+	}
+}
+
+/// Unregister the external resource when it goes out of scope.
+impl<A: ResourceApi, T> Drop for Registration<A, T> {
+	fn drop(&mut self) {
+		// NVENC may still read a mapping that never unmapped.
+		if self.mapped {
+			return;
+		}
+		// NVENC may still refer to an allocation it failed to unregister, so
+		// leak its owner rather than free it.
+		if self.api.unregister_resource(self.reg_ptr).is_ok() {
+			// SAFETY: dropped once, here, and never touched again.
+			unsafe { ManuallyDrop::drop(&mut self.marker) };
+		}
+	}
+}
+
+/// One mapping of a [`Registration`].
+#[derive(Debug)]
+struct Mapped<'a, A: ResourceApi, T> {
+	registration: &'a mut Registration<A, T>,
+	map_ptr: *mut c_void,
+}
+
+impl<A: ResourceApi, T> Mapped<'_, A, T> {
+	/// Give up a mapping the driver may still be reading: never unmap it, so the
+	/// registration stays marked mapped and is never unregistered or released.
+	fn abandon(self) {
+		std::mem::forget(self);
+	}
+
+	fn unmap(self) -> Result<(), EncodeError> {
+		let mut this = ManuallyDrop::new(self);
+		this.release()
 	}
 
 	/// A failed unmap leaves the registration marked mapped: unregistering or
 	/// freeing it could release memory NVENC still holds.
 	fn release(&mut self) -> Result<(), EncodeError> {
-		let encoder = &self.registration.encoder;
-		unsafe { (encoder.api.unmap_input_resource)(encoder.ptr, self.map_ptr) }.result(encoder)?;
+		self.registration.api.unmap_input_resource(self.map_ptr)?;
 		self.registration.mapped = false;
 		Ok(())
 	}
 }
 
-impl<T> Drop for MappedResource<'_, T> {
+impl<A: ResourceApi, T> Drop for Mapped<'_, A, T> {
 	fn drop(&mut self) {
 		let _ = self.release();
 	}
 }
 
 impl<T> sealed::Input for MappedResource<'_, T> {
-	/// Never unmap, so the registration stays marked mapped and is never
-	/// unregistered or released.
 	fn abandon(self) {
-		std::mem::forget(self);
+		self.mapped.abandon();
 	}
 }
 
 impl<T> EncoderInput for MappedResource<'_, T> {
 	fn pitch(&self) -> u32 {
-		self.registration.pitch
+		self.pitch
 	}
 
 	fn handle(&mut self) -> *mut c_void {
-		self.map_ptr
+		self.mapped.map_ptr
 	}
 
 	fn encoder(&self) -> &Rc<Encoder> {
-		&self.registration.encoder
+		&self.mapped.registration.api
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use std::{
+		cell::{Cell, RefCell},
+		rc::Rc,
+	};
+
 	use super::*;
+
+	#[derive(Debug, Default, PartialEq, Eq)]
+	struct Calls {
+		register: usize,
+		map: usize,
+		unmap: usize,
+		unregister: usize,
+	}
+
+	#[derive(Debug)]
+	struct TestApi {
+		calls: RefCell<Calls>,
+		mapped: Cell<bool>,
+		owner_alive: Rc<Cell<bool>>,
+		map_error: Option<ErrorKind>,
+		unmap_error: Option<ErrorKind>,
+		unregister_error: Option<ErrorKind>,
+	}
+
+	impl TestApi {
+		fn new(owner_alive: Rc<Cell<bool>>) -> Self {
+			Self {
+				calls: RefCell::new(Calls::default()),
+				mapped: Cell::new(false),
+				owner_alive,
+				map_error: None,
+				unmap_error: None,
+				unregister_error: None,
+			}
+		}
+
+		fn handle() -> *mut c_void {
+			std::ptr::NonNull::<u8>::dangling().as_ptr().cast()
+		}
+
+		fn assert_owner_alive(&self) {
+			assert!(
+				self.owner_alive.get(),
+				"input owner was dropped before cleanup finished"
+			);
+		}
+	}
+
+	impl ResourceApi for &TestApi {
+		fn register_resource(&self, _params: &mut NV_ENC_REGISTER_RESOURCE) -> Result<*mut c_void, EncodeError> {
+			self.assert_owner_alive();
+			self.calls.borrow_mut().register += 1;
+			Ok(TestApi::handle())
+		}
+
+		fn map_input_resource(&self, _registered: *mut c_void) -> Result<*mut c_void, EncodeError> {
+			self.assert_owner_alive();
+			self.calls.borrow_mut().map += 1;
+			match self.map_error {
+				Some(kind) => Err(EncodeError::new(kind, None)),
+				None => {
+					self.mapped.set(true);
+					Ok(TestApi::handle())
+				}
+			}
+		}
+
+		fn unmap_input_resource(&self, _mapped: *mut c_void) -> Result<(), EncodeError> {
+			self.assert_owner_alive();
+			self.calls.borrow_mut().unmap += 1;
+			match self.unmap_error {
+				Some(kind) => Err(EncodeError::new(kind, None)),
+				None => {
+					self.mapped.set(false);
+					Ok(())
+				}
+			}
+		}
+
+		fn unregister_resource(&self, _registered: *mut c_void) -> Result<(), EncodeError> {
+			self.assert_owner_alive();
+			assert!(!self.mapped.get(), "unregistered a resource that is still mapped");
+			self.calls.borrow_mut().unregister += 1;
+			match self.unregister_error {
+				Some(kind) => Err(EncodeError::new(kind, None)),
+				None => Ok(()),
+			}
+		}
+	}
+
+	#[derive(Debug)]
+	struct Owner(Rc<Cell<bool>>);
+
+	impl Drop for Owner {
+		fn drop(&mut self) {
+			assert!(self.0.replace(false), "input owner dropped more than once");
+		}
+	}
+
+	fn setup() -> (Owner, Rc<Cell<bool>>) {
+		let alive = Rc::new(Cell::new(true));
+		(Owner(alive.clone()), alive)
+	}
+
+	fn register(api: &TestApi, owner: Owner) -> Result<Registration<&TestApi, Owner>, EncodeError> {
+		let mut params = NV_ENC_REGISTER_RESOURCE::default();
+		Registration::new(api, owner, &mut params)
+	}
 
 	#[test]
 	fn locked_data_never_builds_a_slice_from_null() {
@@ -581,5 +754,172 @@ mod tests {
 		let bytes = [1u8, 2, 3];
 		assert_eq!(unsafe { locked_data(bytes.as_ptr(), 3) }, Some(&bytes[..]));
 		assert_eq!(unsafe { locked_data(bytes.as_ptr(), 0) }, Some(&[][..]));
+	}
+
+	#[test]
+	fn one_registration_serves_every_mapping() {
+		let (owner, alive) = setup();
+		let api = TestApi::new(alive.clone());
+
+		let mut registration = register(&api, owner).expect("registration should succeed");
+		for _ in 0..3 {
+			drop(registration.map().expect("mapping should succeed"));
+			assert!(!api.mapped.get(), "each mapping is released before the next");
+		}
+		assert!(alive.get());
+		drop(registration);
+
+		assert!(!alive.get(), "owner should be released after destruction");
+		assert_eq!(
+			*api.calls.borrow(),
+			Calls {
+				register: 1,
+				map: 3,
+				unmap: 3,
+				unregister: 1,
+			}
+		);
+	}
+
+	#[test]
+	fn mapping_failure_keeps_the_registration() {
+		let (owner, alive) = setup();
+		let mut api = TestApi::new(alive.clone());
+		api.map_error = Some(ErrorKind::MapFailed);
+
+		let mut registration = register(&api, owner).expect("registration should succeed");
+		let error = registration.map().expect_err("mapping should fail");
+		assert_eq!(error.kind(), ErrorKind::MapFailed);
+		assert!(alive.get());
+		drop(registration);
+
+		assert!(!alive.get(), "owner should be released after unregistering");
+		assert_eq!(
+			*api.calls.borrow(),
+			Calls {
+				register: 1,
+				map: 1,
+				unmap: 0,
+				unregister: 1,
+			}
+		);
+	}
+
+	#[test]
+	fn failed_unmap_retains_the_owner() {
+		let (owner, alive) = setup();
+		let mut api = TestApi::new(alive.clone());
+		api.unmap_error = Some(ErrorKind::ResourceNotMapped);
+
+		let mut registration = register(&api, owner).expect("registration should succeed");
+		let error = registration
+			.map()
+			.expect("mapping should succeed")
+			.unmap()
+			.expect_err("unmapping should fail");
+		assert_eq!(error.kind(), ErrorKind::ResourceNotMapped);
+		drop(registration);
+
+		assert!(alive.get(), "a possibly mapped allocation must remain owned");
+		assert_eq!(
+			*api.calls.borrow(),
+			Calls {
+				register: 1,
+				map: 1,
+				unmap: 1,
+				unregister: 0,
+			}
+		);
+	}
+
+	#[test]
+	fn an_abandoned_mapping_retains_the_owner() {
+		let (owner, alive) = setup();
+		let api = TestApi::new(alive.clone());
+
+		let mut registration = register(&api, owner).expect("registration should succeed");
+		registration.map().expect("mapping should succeed").abandon();
+		drop(registration);
+
+		assert!(alive.get(), "an allocation the driver may still read must remain owned");
+		assert_eq!(
+			*api.calls.borrow(),
+			Calls {
+				register: 1,
+				map: 1,
+				unmap: 0,
+				unregister: 0,
+			}
+		);
+	}
+
+	#[test]
+	fn a_forgotten_mapping_retains_the_owner() {
+		let (owner, alive) = setup();
+		let api = TestApi::new(alive.clone());
+
+		let mut registration = register(&api, owner).expect("registration should succeed");
+		// Safe code can skip every destructor, so this must not rely on one.
+		std::mem::forget(registration.map().expect("mapping should succeed"));
+		drop(registration);
+
+		assert!(alive.get(), "an allocation the driver may still read must remain owned");
+		assert_eq!(
+			*api.calls.borrow(),
+			Calls {
+				register: 1,
+				map: 1,
+				unmap: 0,
+				unregister: 0,
+			}
+		);
+	}
+
+	#[test]
+	fn a_mapping_never_unmapped_refuses_the_next() {
+		let (owner, alive) = setup();
+		let mut api = TestApi::new(alive.clone());
+		api.unmap_error = Some(ErrorKind::ResourceNotMapped);
+
+		let mut registration = register(&api, owner).expect("registration should succeed");
+		std::mem::forget(registration.map().expect("mapping should succeed"));
+		let error = registration
+			.map()
+			.expect_err("a forgotten mapping should refuse the next");
+		assert_eq!(error.kind(), ErrorKind::InvalidCall);
+
+		let mut registration = register(&api, Owner(alive.clone())).expect("registration should succeed");
+		registration.map().expect("mapping should succeed").abandon();
+		let error = registration
+			.map()
+			.expect_err("an abandoned mapping should refuse the next");
+		assert_eq!(error.kind(), ErrorKind::InvalidCall);
+
+		let mut registration = register(&api, Owner(alive.clone())).expect("registration should succeed");
+		let _ = registration.map().expect("mapping should succeed").unmap();
+		let error = registration.map().expect_err("a failed unmap should refuse the next");
+		assert_eq!(error.kind(), ErrorKind::InvalidCall);
+
+		assert_eq!(api.calls.borrow().map, 3, "a refused mapping never reaches the driver");
+	}
+
+	#[test]
+	fn failed_unregister_on_drop_retains_the_owner() {
+		let (owner, alive) = setup();
+		let mut api = TestApi::new(alive.clone());
+		api.unregister_error = Some(ErrorKind::ResourceNotRegistered);
+
+		drop(register(&api, owner).expect("registration should succeed"));
+
+		assert!(alive.get(), "a possibly registered allocation must remain owned");
+		assert_eq!(
+			*api.calls.borrow(),
+			Calls {
+				register: 1,
+				map: 0,
+				unmap: 0,
+				unregister: 1,
+			}
+		);
 	}
 }

@@ -211,7 +211,7 @@ impl Session {
 			let error = EncodeError::new(ErrorKind::InvalidCall, Some("the stream already ended".into()));
 			return Err(reject(error, input_buffer, output_bitstream));
 		}
-		if !Rc::ptr_eq(input_buffer.encoder(), &self.encoder) || !Rc::ptr_eq(&output_bitstream.encoder, &self.encoder) {
+		if !same_session(input_buffer.encoder(), &output_bitstream.encoder, &self.encoder) {
 			let error = EncodeError::new(
 				ErrorKind::InvalidParam,
 				Some("input and output must belong to this session".into()),
@@ -332,11 +332,7 @@ pub struct EncodePictureParams {
 #[derive(Debug)]
 #[must_use = "dropping a submission waits for completion before releasing its resources"]
 pub struct Submission<I> {
-	/// `None` once finished or abandoned.
-	buffers: Option<(I, Bitstream)>,
-	// A function rather than an `EncoderInput` bound, which `Submission` would
-	// have to repeat in its public signature.
-	abandon_input: fn(I),
+	pending: Pending<SdkDriver<I>>,
 }
 
 impl<I> Submission<I> {
@@ -344,9 +340,11 @@ impl<I> Submission<I> {
 	where
 		I: EncoderInput,
 	{
-		Self {
-			buffers: Some((input, output)),
+		let driver = SdkDriver {
 			abandon_input: I::abandon,
+		};
+		Self {
+			pending: Pending::new(driver, input, output),
 		}
 	}
 
@@ -357,35 +355,12 @@ impl<I> Submission<I> {
 	/// Returns the driver's error when the output cannot be locked. Both
 	/// buffers are then abandoned, since the driver may still be using them.
 	pub fn finish(mut self) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE, I, Bitstream), EncodeError> {
-		self.wait()
-	}
-
-	fn wait(&mut self) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE, I, Bitstream), EncodeError> {
-		let (input, mut output) = self.buffers.take().expect("submission buffers");
-		// Wait without sending end-of-stream: flushing here would end the
-		// session, while the caller may still submit further frames.
-		let locked = output.lock().map(|lock| (lock.data().to_vec(), lock.picture_type));
-		match locked {
-			Ok((data, picture_type)) => Ok((data, picture_type, input, output)),
-			Err(error) => {
-				// A failed wait cannot prove the driver released either buffer, so
-				// leak them rather than permit a use-after-free. Their encoder
-				// reference still goes: a session left open at exit deadlocks the
-				// driver's own exit handler, hanging the process.
-				(self.abandon_input)(input);
-				output.abandon();
-				Err(error)
-			}
-		}
+		self.pending.finish()
 	}
 }
 
-impl<I> Drop for Submission<I> {
-	fn drop(&mut self) {
-		if self.buffers.is_some() {
-			let _ = self.wait();
-		}
-	}
+fn same_session<T>(input: &Rc<T>, output: &Rc<T>, session: &Rc<T>) -> bool {
+	Rc::ptr_eq(input, session) && Rc::ptr_eq(output, session)
 }
 
 /// Submit `config` retuned to `bitrate` and commit it only once `submit`
@@ -455,8 +430,91 @@ fn retune(
 	Ok(())
 }
 
+trait CompletionDriver {
+	type Input;
+	type Output;
+
+	fn wait(&self, output: &mut Self::Output) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE), EncodeError>;
+
+	/// Give up both buffers after a failed wait.
+	fn abandon(&self, input: Self::Input, output: Self::Output);
+}
+
+#[derive(Debug)]
+struct SdkDriver<I> {
+	// A function rather than an `EncoderInput` bound, which `Submission` would
+	// have to repeat in its public signature.
+	abandon_input: fn(I),
+}
+
+impl<I> CompletionDriver for SdkDriver<I> {
+	type Input = I;
+	type Output = Bitstream;
+
+	fn wait(&self, output: &mut Self::Output) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE), EncodeError> {
+		let lock = output.lock()?;
+		Ok((lock.data().to_vec(), lock.picture_type))
+	}
+
+	fn abandon(&self, input: I, output: Bitstream) {
+		(self.abandon_input)(input);
+		output.abandon();
+	}
+}
+
+/// A finished submission's bitstream bytes, with its buffers handed back.
+type Finished<D> = (
+	Vec<u8>,
+	NV_ENC_PIC_TYPE,
+	<D as CompletionDriver>::Input,
+	<D as CompletionDriver>::Output,
+);
+
+#[derive(Debug)]
+struct Pending<D: CompletionDriver> {
+	driver: D,
+	/// `None` once finished or abandoned.
+	buffers: Option<(D::Input, D::Output)>,
+}
+
+impl<D: CompletionDriver> Pending<D> {
+	fn new(driver: D, input: D::Input, output: D::Output) -> Self {
+		Self {
+			driver,
+			buffers: Some((input, output)),
+		}
+	}
+
+	fn finish(&mut self) -> Result<Finished<D>, EncodeError> {
+		let (input, mut output) = self.buffers.take().expect("submission buffers");
+		// Wait without sending end-of-stream: flushing here would end the
+		// session, while the caller may still submit further frames.
+		match self.driver.wait(&mut output) {
+			Ok((data, picture_type)) => Ok((data, picture_type, input, output)),
+			Err(error) => {
+				// A failed wait cannot prove the driver released either buffer, so
+				// leak them rather than permit a use-after-free. Their encoder
+				// reference still goes: a session left open at exit deadlocks the
+				// driver's own exit handler, hanging the process.
+				self.driver.abandon(input, output);
+				Err(error)
+			}
+		}
+	}
+}
+
+impl<D: CompletionDriver> Drop for Pending<D> {
+	fn drop(&mut self) {
+		if self.buffers.is_some() {
+			let _ = self.finish();
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
+	use std::sync::{Arc, Mutex};
+
 	use cudarc::driver::CudaContext;
 
 	use super::*;
@@ -468,6 +526,71 @@ mod tests {
 		},
 		EncoderInitParams,
 	};
+
+	type Events = Arc<Mutex<Vec<&'static str>>>;
+
+	#[derive(Debug)]
+	struct Resource(&'static str, Events);
+
+	impl Drop for Resource {
+		fn drop(&mut self) {
+			self.1.lock().unwrap().push(self.0);
+		}
+	}
+
+	#[derive(Debug)]
+	struct FakeDriver {
+		events: Events,
+		fail: bool,
+	}
+
+	impl CompletionDriver for FakeDriver {
+		type Input = Resource;
+		type Output = Resource;
+
+		fn wait(&self, _: &mut Self::Output) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE), EncodeError> {
+			self.events.lock().unwrap().push("wait");
+			if self.fail {
+				return Err(EncodeError::new(ErrorKind::InvalidParam, None));
+			}
+			Ok((vec![1, 2, 3], NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P))
+		}
+
+		fn abandon(&self, input: Resource, output: Resource) {
+			self.events.lock().unwrap().push("abandon");
+			std::mem::forget((input, output));
+		}
+	}
+
+	fn pending(events: &Events, fail: bool) -> Pending<FakeDriver> {
+		let driver = FakeDriver {
+			events: events.clone(),
+			fail,
+		};
+		Pending::new(
+			driver,
+			Resource("input", events.clone()),
+			Resource("output", events.clone()),
+		)
+	}
+
+	#[test]
+	fn delayed_completion_retains_resources_until_wait() {
+		let events = Events::default();
+		let (data, picture_type, input, output) = pending(&events, false).finish().unwrap();
+		assert_eq!(picture_type, NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P);
+		assert_eq!(data, [1, 2, 3]);
+		assert_eq!(*events.lock().unwrap(), ["wait"]);
+		drop((input, output));
+		assert_eq!(*events.lock().unwrap(), ["wait", "input", "output"]);
+	}
+
+	#[test]
+	fn cancellation_completes_before_releasing_resources() {
+		let events = Events::default();
+		drop(pending(&events, false));
+		assert_eq!(*events.lock().unwrap(), ["wait", "input", "output"]);
+	}
 
 	fn rate_config(bitrate: u32, vbv: u32) -> NV_ENC_CONFIG {
 		let mut config = NV_ENC_CONFIG::default();
@@ -544,16 +667,36 @@ mod tests {
 	}
 
 	#[test]
+	fn rate_that_zeroes_a_nonzero_vbv_is_refused_before_the_driver() {
+		let init = NV_ENC_INITIALIZE_PARAMS::default();
+		let mut config = rate_config(1_000, 1);
+		let error =
+			retune(&init, &mut config, 1, |_| panic!("submitted a zero VBV")).expect_err("the scaled VBV is zero");
+		assert_eq!(error.kind(), ErrorKind::InvalidParam);
+		assert_eq!(rates(&config), (1_000, 1, 1));
+	}
+
+	#[test]
 	fn invalid_rate_change_is_refused_before_the_driver() {
 		let init = NV_ENC_INITIALIZE_PARAMS::default();
-		// A zero rate, a VBV that scales to zero, and one that overflows.
-		for (average, vbv, bitrate) in [(1, u32::MAX, 0), (1_000, 1, 1), (1, u32::MAX, 2)] {
-			let mut config = rate_config(average, vbv);
+		let mut config = rate_config(1, u32::MAX);
+		for bitrate in [0, 2] {
 			let error = retune(&init, &mut config, bitrate, |_| panic!("submitted an invalid rate"))
 				.expect_err("the rate is invalid");
 			assert_eq!(error.kind(), ErrorKind::InvalidParam);
-			assert_eq!(rates(&config), (average, vbv, vbv));
+			assert_eq!(rates(&config), (1, u32::MAX, u32::MAX));
 		}
+	}
+
+	#[test]
+	fn failed_wait_abandons_without_waiting_again() {
+		let events = Events::default();
+		assert!(pending(&events, true).finish().is_err());
+		assert_eq!(*events.lock().unwrap(), ["wait", "abandon"]);
+
+		let events = Events::default();
+		drop(pending(&events, true));
+		assert_eq!(*events.lock().unwrap(), ["wait", "abandon"]);
 	}
 
 	/// An encoder on CUDA device 0. Panics without one: the hardware tests that
