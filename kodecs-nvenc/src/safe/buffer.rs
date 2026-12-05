@@ -144,18 +144,27 @@ impl Session {
 	///
 	/// See [NVIDIA docs](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#input-buffers-allocated-externally).
 	///
+	/// `allocation_height` is the number of luma rows the allocation holds,
+	/// which can exceed the session's encoded height (a CUDA decoder may
+	/// allocate 1088 rows for a 1080-row picture). NVENC locates every later
+	/// plane from it, such as the NV12 chroma plane at `allocation_height`
+	/// rows of `pitch` bytes, and encodes only the session's rows.
+	///
 	/// # Errors
 	///
-	/// Could error if registration fails, if the resource is invalid, or if
-	/// we run out of memory. A failed registration releases `marker`.
+	/// Returns [`ErrorKind::InvalidParam`] when `allocation_height` is below the
+	/// session's encoded height, or a driver error if registration fails, the
+	/// resource is invalid, or we run out of memory. A failed registration
+	/// releases `marker`. Mapping errors surface from [`RegisteredResource::map`].
 	///
 	/// # Safety
 	///
 	/// `resource_to_register` must identify a live allocation of the requested
-	/// type and dimensions. `marker` must own everything needed to keep that
-	/// allocation valid until the returned resource is dropped. For a CUDA device
-	/// pointer, supply the stride in bytes (a multiple of four), with storage
-	/// for every plane. Synchronize writes before mapping and do not write
+	/// type, the session's width, and `allocation_height` luma rows. `marker`
+	/// must own everything needed to keep that allocation valid until the
+	/// returned resource is dropped. For a CUDA device pointer, supply the
+	/// stride in bytes (a multiple of four), with storage for every plane at
+	/// `allocation_height`. Synchronize writes before mapping and do not write
 	/// to the allocation until it is unmapped.
 	pub unsafe fn register_generic_resource<T>(
 		&self,
@@ -163,12 +172,19 @@ impl Session {
 		resource_type: NV_ENC_INPUT_RESOURCE_TYPE,
 		resource_to_register: *mut c_void,
 		pitch: u32,
+		allocation_height: u32,
 	) -> Result<RegisteredResource<T>, EncodeError> {
+		if allocation_height < self.height {
+			return Err(EncodeError::new(
+				ErrorKind::InvalidParam,
+				Some("allocation shorter than the encoded picture".into()),
+			));
+		}
 		let mut params = NV_ENC_REGISTER_RESOURCE {
 			version: NV_ENC_REGISTER_RESOURCE_VER,
 			resourceType: resource_type,
 			width: self.width,
-			height: self.height,
+			height: allocation_height,
 			pitch,
 			resourceToRegister: resource_to_register,
 			bufferFormat: self.buffer_format,
