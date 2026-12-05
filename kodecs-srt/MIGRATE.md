@@ -35,8 +35,8 @@ Drivers pass these through without naming them, so nothing replaces them:
   `PacketParseError`, `ReceivePacketError`, and `ReceivePacketResult`. `DataPacket` and
   `ControlPacket` have no public fields; a packet's public methods are `parse`,
   `serialize`, and `dest_sockid`.
-- `settings::{CipherSettings, KeyMaterialRefreshSettings, KeyMaterialRefreshSettingsError}`,
-  every `ConnInitSettings` field, and `ConnInitSettings::copy_randomize`.
+- `settings::{CipherSettings, KeyMaterialRefreshSettings, KeyMaterialRefreshSettingsError}`
+  and every `ConnInitSettings` field.
 - `Connection::handshake`, and the `ConnectionSettings` fields a connection keeps for
   itself: `remote_sockid`, `local_sockid`, `socket_start_time`, `init_seq_num`,
   `max_recv_payload_size`, `max_flow_size`, `peer_last_seen`, `cipher`, `bandwidth`, and
