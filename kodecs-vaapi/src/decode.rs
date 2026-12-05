@@ -625,7 +625,9 @@ impl H264 {
 
 		// A slice may refer to a different PPS than the one that started the
 		// picture, as long as it names the same sequence.
-		if !Arc::ptr_eq(&slice.sps, &current.sps) && h264_format(&slice.sps)? != h264_format(&current.sps)? {
+		if !Arc::ptr_eq(&slice.sps, &current.sps)
+			&& (slice.sps.profile != current.sps.profile || h264_format(&slice.sps)? != h264_format(&current.sps)?)
+		{
 			bail!("invalid stream: the sequence changed between slices of one picture");
 		}
 		current.sps = slice.sps;
@@ -2317,6 +2319,52 @@ mod tests {
 	fn an_exported_frame_is_send_and_sync() {
 		const fn assert_send_sync<T: Send + Sync>() {}
 		assert_send_sync::<ExportedFrame>();
+	}
+
+	/// An exported picture reads back to the same pixels the ordinary path
+	/// downloads.
+	///
+	/// The invariant that lets a GPU-resident frame keep a CPU fallback: the
+	/// surface travels with the descriptor, so `vaDeriveImage` still
+	/// reaches the picture the descriptor points at. One stream through two
+	/// decoders, so both sides see the same pictures in the same order and the
+	/// comparison is exact rather than approximate.
+	#[test]
+	#[ignore = "requires a VA-API render node"]
+	fn an_exported_picture_downloads_to_the_same_pixels() {
+		let (width, height) = (320u32, 240u32);
+		let mut encoder = crate::encode::Encoder::new(encoder_config(width, height)).expect("no VA-API H.264 encoder");
+		let mut exporting = Decoder::new(config()).expect("no VA-API H.264 decoder");
+		let mut downloading = Decoder::new(config()).expect("a second decoder");
+
+		let mut exported = Vec::new();
+		let mut downloaded = Vec::new();
+		for step in 0..8 {
+			let unit = encoder
+				.encode_nv12(&nv12_frame(width, height, step), step == 0)
+				.expect("encode a picture");
+			exported.extend(
+				exporting
+					.decode_exported(&unit, step as u64)
+					.expect("decode to a descriptor"),
+			);
+			downloaded.extend(downloading.decode(&unit, step as u64).expect("decode to client memory"));
+		}
+		exported.extend(exporting.flush_exported().expect("flush the exporting decoder"));
+		downloaded.extend(downloading.flush().expect("flush the downloading decoder"));
+
+		assert!(!exported.is_empty(), "the decoder produced no pictures");
+		assert_eq!(exported.len(), downloaded.len(), "the two decoders disagreed");
+
+		for (index, (gpu, cpu)) in exported.iter().zip(&downloaded).enumerate() {
+			let read_back = gpu.download().expect("read the exported surface back");
+			assert_eq!(read_back.timestamp, cpu.timestamp, "picture {index} lost its timestamp");
+			assert_eq!((read_back.width, read_back.height), (cpu.width, cpu.height));
+			assert!(
+				read_back.data == cpu.data,
+				"picture {index} read back differently than it downloaded"
+			);
+		}
 	}
 
 	/// Every picture matches what ffmpeg's software decoder makes of the same
