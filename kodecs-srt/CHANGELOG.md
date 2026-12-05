@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.2.1...kodecs-srt-v0.2.2) - 2026-12-05
+
+### Other
+
+- Cut dead handshake paths, write-only fields, and slow redundant tests from kodecs-srt ([#156](https://github.com/moq-dev/kodecs/pull/156))
+
 ## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.2.0...kodecs-srt-v0.2.1) - 2026-12-05
 
 ### Other
