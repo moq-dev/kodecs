@@ -235,6 +235,7 @@ struct PictureInfo<'a> {
 }
 
 /// The bitstream syntax of the stream being encoded.
+#[expect(clippy::large_enum_variant, reason = "one per encoder, built once and never moved")]
 enum Syntax {
 	H264 {
 		sps: Sps,
@@ -495,7 +496,7 @@ impl Encoder {
 		let color = self.config.color;
 		let size = (self.config.width, self.config.height);
 		let unpadded = match &self.syntax {
-			Syntax::H264 { .. } => size.0 % 16 == 0 && size.1 % 16 == 0,
+			Syntax::H264 { .. } => size.0.is_multiple_of(16) && size.1.is_multiple_of(16),
 			Syntax::H265 { stream, .. } => stream.coded() == size,
 		};
 		let in_place = fourcc == VA_FOURCC_NV12
@@ -569,7 +570,7 @@ impl Encoder {
 		source: &Surface<D>,
 		keyframe: bool,
 	) -> anyhow::Result<Vec<u8>> {
-		let is_idr = keyframe || self.counter % self.config.gop.get() == 0;
+		let is_idr = keyframe || self.counter.is_multiple_of(self.config.gop.get());
 		if is_idr {
 			// An IDR restarts the picture count and drops the reference.
 			self.counter = 0;
@@ -599,7 +600,7 @@ impl Encoder {
 			Syntax::H265 { stream, packed } => stream.buffers(&self.config, &info, *packed),
 		};
 
-		let mut picture = Picture::new(self.counter as u64, Rc::clone(&self.context), source);
+		let mut picture = Picture::new(Rc::clone(&self.context), source);
 
 		// VA-API spec buffer order: sequence, picture, slice, then packed headers,
 		// then rate-control misc params.
@@ -631,7 +632,7 @@ impl Encoder {
 		picture.add_buffer(self.create(BufferType::EncMiscParameter(EncMiscParameter::RateControl(rc)))?);
 		// After the rate control parameters, which radeonsi reads as resetting the buffer.
 		let hrd = hrd_size(bits_per_second, self.config.framerate);
-		picture.add_buffer(self.create(BufferType::EncMiscParameter(EncMiscParameter::HRD(
+		picture.add_buffer(self.create(BufferType::EncMiscParameter(EncMiscParameter::Hrd(
 			EncMiscParameterHRD::new(hrd, hrd),
 		)))?);
 
@@ -1866,7 +1867,7 @@ mod tests {
 					}
 					for row in 0..HEIGHT as usize / 2 {
 						let at = image.offsets[1] as usize + row * image.pitches[1] as usize;
-						for pair in data[at..at + WIDTH as usize].chunks_exact_mut(2) {
+						for pair in data[at..at + WIDTH as usize].as_chunks_mut::<2>().0 {
 							pair.copy_from_slice(&[u, v]);
 						}
 					}

@@ -40,15 +40,6 @@ impl<T: Clone> Dpb<T> {
 		self.entries.iter().map(|h| h.0.borrow_mut())
 	}
 
-	/// Returns the length of the DPB.
-	pub fn len(&self) -> usize {
-		self.entries.len()
-	}
-
-	pub fn is_empty(&self) -> bool {
-		self.len() == 0
-	}
-
 	/// Get a reference to the whole DPB entries.
 	pub fn entries(&self) -> &Vec<DpbEntry<T>> {
 		&self.entries
@@ -57,11 +48,6 @@ impl<T: Clone> Dpb<T> {
 	/// Set the dpb's max num pics.
 	pub fn set_max_num_pics(&mut self, max_num_pics: usize) {
 		self.max_num_pics = max_num_pics;
-	}
-
-	/// Get a reference to the dpb's max num pics.
-	pub fn max_num_pics(&self) -> usize {
-		self.max_num_pics
 	}
 
 	/// Mark all pictures in the DPB as unused for reference.

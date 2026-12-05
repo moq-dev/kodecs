@@ -4,6 +4,11 @@
 
 //! Wrappers and helpers around `VABuffer`s.
 
+#![allow(
+	clippy::too_many_arguments,
+	reason = "each constructor takes one argument per field of the libva struct it fills"
+)]
+
 mod enc_misc;
 mod h264;
 mod hevc;
@@ -47,15 +52,7 @@ impl Buffer {
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
-				PictureParameter::HEVC(ref mut wrapper) => (
-					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
-					std::mem::size_of_val(wrapper.inner_mut()),
-				),
-				PictureParameter::HEVCRext(ref mut wrapper) => (
-					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
-					std::mem::size_of_val(wrapper.inner_mut()),
-				),
-				PictureParameter::HEVCScc(ref mut wrapper) => (
+				PictureParameter::Hevc(ref mut wrapper) => (
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
@@ -66,11 +63,7 @@ impl Buffer {
 					wrapper.inner_mut().as_mut_ptr() as *mut std::ffi::c_void,
 					std::mem::size_of::<bindings::VASliceParameterBufferH264>(),
 				),
-				SliceParameter::HEVC(ref mut wrapper) => (
-					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
-					std::mem::size_of_val(wrapper.inner_mut()),
-				),
-				SliceParameter::HEVCRext(ref mut wrapper) => (
+				SliceParameter::Hevc(ref mut wrapper) => (
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
@@ -81,7 +74,7 @@ impl Buffer {
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
-				IQMatrix::HEVC(ref mut wrapper) => (
+				IQMatrix::Hevc(ref mut wrapper) => (
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
@@ -94,7 +87,7 @@ impl Buffer {
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
-				EncSequenceParameter::HEVC(ref mut wrapper) => (
+				EncSequenceParameter::Hevc(ref mut wrapper) => (
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
@@ -105,7 +98,7 @@ impl Buffer {
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
-				EncPictureParameter::HEVC(ref mut wrapper) => (
+				EncPictureParameter::Hevc(ref mut wrapper) => (
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
@@ -116,14 +109,7 @@ impl Buffer {
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
-				EncSliceParameter::HEVC(ref mut wrapper) => (
-					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
-					std::mem::size_of_val(wrapper.inner_mut()),
-				),
-			},
-
-			BufferType::EncMacroblockParameterBuffer(ref mut mb_param) => match mb_param {
-				EncMacroblockParameterBuffer::H264(ref mut wrapper) => (
+				EncSliceParameter::Hevc(ref mut wrapper) => (
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
@@ -140,27 +126,7 @@ impl Buffer {
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
-				EncMiscParameter::MaxSliceSize(ref mut wrapper) => (
-					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
-					std::mem::size_of_val(wrapper.inner_mut()),
-				),
-				EncMiscParameter::MaxFrameSize(ref mut wrapper) => (
-					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
-					std::mem::size_of_val(wrapper.inner_mut()),
-				),
-				EncMiscParameter::SkipFrame(ref mut wrapper) => (
-					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
-					std::mem::size_of_val(wrapper.inner_mut()),
-				),
-				EncMiscParameter::HRD(ref mut wrapper) => (
-					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
-					std::mem::size_of_val(wrapper.inner_mut()),
-				),
-				EncMiscParameter::QualityLevel(ref mut wrapper) => (
-					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
-					std::mem::size_of_val(wrapper.inner_mut()),
-				),
-				EncMiscParameter::Quantization(ref mut wrapper) => (
+				EncMiscParameter::Hrd(ref mut wrapper) => (
 					wrapper.inner_mut() as *mut _ as *mut std::ffi::c_void,
 					std::mem::size_of_val(wrapper.inner_mut()),
 				),
@@ -208,8 +174,8 @@ impl Drop for Buffer {
 		// vaCreateBuffers.
 		let status = va_check(unsafe { bindings::va().vaDestroyBuffer(self.context.display().handle(), self.id) });
 
-		if status.is_err() {
-			error!("vaDestroyBuffer failed: {}", status.unwrap_err());
+		if let Err(e) = status {
+			error!("vaDestroyBuffer failed: {e}");
 		}
 	}
 }
@@ -230,8 +196,6 @@ pub enum BufferType {
 	EncPictureParameter(EncPictureParameter),
 	/// Abstraction over `VAEncSliceParameterBufferType`. Needed for H264, HEVC.
 	EncSliceParameter(EncSliceParameter),
-	/// Abstraction over `VAEncMacroblockMapBufferType`. Needed for H264.
-	EncMacroblockParameterBuffer(EncMacroblockParameterBuffer),
 	/// Abstraction over `VAEncCodedBufferType`. Needed for H264, HEVC.
 	EncCodedBuffer(usize),
 	/// Abstraction over `VAEncMiscParameterBuffer`.
@@ -259,8 +223,6 @@ impl BufferType {
 
 			BufferType::EncSliceParameter(_) => bindings::VABufferType::VAEncSliceParameterBufferType,
 
-			BufferType::EncMacroblockParameterBuffer(_) => bindings::VABufferType::VAEncMacroblockMapBufferType,
-
 			BufferType::EncCodedBuffer(_) => bindings::VABufferType::VAEncCodedBufferType,
 
 			BufferType::EncMiscParameter(_) => bindings::VABufferType::VAEncMiscParameterBufferType,
@@ -279,11 +241,7 @@ pub enum PictureParameter {
 	/// Wrapper over VAPictureParameterBufferH264.
 	H264(h264::PictureParameterBufferH264),
 	/// Wrapper over VAPictureParameterBufferHEVC
-	HEVC(hevc::PictureParameterBufferHEVC),
-	/// Wrapper over VAPictureParameterBufferHEVCRext
-	HEVCRext(hevc::PictureParameterBufferHEVCRext),
-	/// Wrapper over VAPictureParameterBufferHEVCScc
-	HEVCScc(hevc::PictureParameterBufferHEVCScc),
+	Hevc(hevc::PictureParameterBufferHEVC),
 }
 
 /// Abstraction over the `SliceParameterBuffer` types we support
@@ -291,9 +249,7 @@ pub enum SliceParameter {
 	/// Wrapper over VASliceParameterBufferH264
 	H264(h264::SliceParameterBufferH264),
 	/// Wrapper over VASliceParameterBufferHEVC
-	HEVC(hevc::SliceParameterBufferHEVC),
-	/// Wrapper over VASliceParameterBufferHEVCRext
-	HEVCRext(hevc::SliceParameterBufferHEVCRext),
+	Hevc(hevc::SliceParameterBufferHEVC),
 }
 
 /// Abstraction over the `IQMatrixBuffer` types we support.
@@ -301,7 +257,7 @@ pub enum IQMatrix {
 	/// Abstraction over `VAIQMatrixBufferH264`
 	H264(h264::IQMatrixBufferH264),
 	/// Abstraction over `VAIQMatrixBufferHEVC`
-	HEVC(hevc::IQMatrixBufferHEVC),
+	Hevc(hevc::IQMatrixBufferHEVC),
 }
 
 /// Abstraction over the `EncSequenceParameter` types we support.
@@ -309,7 +265,7 @@ pub enum EncSequenceParameter {
 	/// Abstraction over `VAEncSequenceParameterBufferH264`
 	H264(h264::EncSequenceParameterBufferH264),
 	/// Abstraction over `VAEncSequenceParameterBufferHEVC`
-	HEVC(hevc::EncSequenceParameterBufferHEVC),
+	Hevc(hevc::EncSequenceParameterBufferHEVC),
 }
 
 /// Abstraction over the `EncPictureParameter` types we support.
@@ -317,7 +273,7 @@ pub enum EncPictureParameter {
 	/// Abstraction over `VAEncPictureParameterBufferH264`
 	H264(h264::EncPictureParameterBufferH264),
 	/// Abstraction over `VAEncPictureParameterBufferHEVC`
-	HEVC(hevc::EncPictureParameterBufferHEVC),
+	Hevc(hevc::EncPictureParameterBufferHEVC),
 }
 
 /// Abstraction over the `EncSliceParameter` types we support.
@@ -325,13 +281,7 @@ pub enum EncSliceParameter {
 	/// Abstraction over `VAEncSliceParameterBufferH264`
 	H264(h264::EncSliceParameterBufferH264),
 	/// Abstraction over `VAEncSliceParameterBufferHEVC`
-	HEVC(hevc::EncSliceParameterBufferHEVC),
-}
-
-/// Abstraction over the `EncMacroblockParameterBuffer` types we support.
-pub enum EncMacroblockParameterBuffer {
-	/// Abstraction over `VAEncMacroblockParameterBufferH264`
-	H264(h264::EncMacroblockParameterBufferH264),
+	Hevc(hevc::EncSliceParameterBufferHEVC),
 }
 
 /// Wrapper type representing a buffer created with `vaCreateBuffer` with VAEncCodedBufferType.
@@ -350,7 +300,6 @@ impl EncCodedBuffer {
 
 /// Helper to access a single segment of mapped coded buffer
 pub struct MappedCodedSegment<'s> {
-	pub bit_offset: u32,
 	pub status: u32,
 	pub buf: &'s [u8],
 }
@@ -385,7 +334,6 @@ impl<'p> MappedCodedBuffer<'p> {
 			};
 
 			mapped.segments.push(MappedCodedSegment {
-				bit_offset: segment.bit_offset,
 				status: segment.status,
 				buf,
 			});
@@ -400,11 +348,6 @@ impl<'p> MappedCodedBuffer<'p> {
 	pub fn iter(&self) -> impl Iterator<Item = &MappedCodedSegment<'p>> {
 		self.segments.iter()
 	}
-
-	/// Returns the segments of mapped coded buffers.
-	pub fn segments(&self) -> &Vec<MappedCodedSegment<'p>> {
-		&self.segments
-	}
 }
 
 impl<'p> Drop for MappedCodedBuffer<'p> {
@@ -413,8 +356,8 @@ impl<'p> Drop for MappedCodedBuffer<'p> {
 			bindings::va().vaUnmapBuffer(self.buffer.0.context.display().handle(), self.buffer.id())
 		});
 
-		if status.is_err() {
-			error!("vaUnmapBuffer failed: {}", status.unwrap_err());
+		if let Err(e) = status {
+			error!("vaUnmapBuffer failed: {e}");
 		}
 	}
 }
@@ -425,18 +368,8 @@ pub enum EncMiscParameter {
 	FrameRate(EncMiscParameterFrameRate),
 	/// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterRateControl`.
 	RateControl(EncMiscParameterRateControl),
-	/// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterMaxSliceSize`.
-	MaxSliceSize(EncMiscParameterMaxSliceSize),
-	/// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterBufferMaxFrameSize`.
-	MaxFrameSize(EncMiscParameterBufferMaxFrameSize),
-	/// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterSkipFrame`.
-	SkipFrame(EncMiscParameterSkipFrame),
 	/// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterHRD`.
-	HRD(EncMiscParameterHRD),
-	/// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterBufferQualityLevel`.
-	QualityLevel(EncMiscParameterBufferQualityLevel),
-	/// Wrapper over `VAEncMiscParameterBuffer` with `VAEncMiscParameterQuantization`.
-	Quantization(EncMiscParameterQuantization),
+	Hrd(EncMiscParameterHRD),
 }
 
 /// Abstraction over the `VAEncPackedHeaderType` enum values we support.
@@ -448,8 +381,6 @@ pub enum EncPackedHeaderType {
 	Picture = bindings::VAEncPackedHeaderType::VAEncPackedHeaderPicture,
 	/// Slice header
 	Slice = bindings::VAEncPackedHeaderType::VAEncPackedHeaderSlice,
-	/// Raw data
-	RawData = bindings::VAEncPackedHeaderType::VAEncPackedHeaderRawData,
 }
 
 /// Abstraction over `EncPackedHeaderParameterBuffer` types we support

@@ -588,7 +588,7 @@ impl H264 {
 		let context = Rc::clone(&sequence.context);
 		let handle = sequence.handle(timestamp)?;
 
-		let mut picture = Picture::new(timestamp, Rc::clone(&context), handle.clone());
+		let mut picture = Picture::new(Rc::clone(&context), handle.clone());
 		let pic_param = build_pic_param(&slice.header, &pic, handle.surface.id(), &self.dpb, &sps, &pps);
 		picture.add_buffer(create_buffer(&context, pic_param)?);
 		picture.add_buffer(create_buffer(&context, build_iq_matrix(&sps, &pps))?);
@@ -849,6 +849,10 @@ impl H264 {
 	}
 
 	/// 8.2.4.3.1: modification for short-term reference pictures.
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "the list being modified and the spec's predictor state"
+	)]
 	fn short_term_modification<'a>(
 		&'a self,
 		pic: &PictureData,
@@ -1563,14 +1567,14 @@ fn build_iq_matrix(sps: &Sps, pps: &Pps) -> BufferType {
 	let matrix = pps.scaling.as_ref().or(sps.scaling.as_ref()).unwrap_or(&flat);
 
 	let mut scaling_list4x4 = [[0u8; 16]; 6];
-	for (list, src) in scaling_list4x4.iter_mut().zip(matrix.lists_4x4.chunks_exact(16)) {
+	for (list, src) in scaling_list4x4.iter_mut().zip(matrix.lists_4x4.as_chunks::<16>().0) {
 		for (i, &value) in src.iter().enumerate() {
 			list[ZIGZAG_4X4[i]] = value;
 		}
 	}
 
 	let mut scaling_list8x8 = [[0u8; 64]; 2];
-	for (list, src) in scaling_list8x8.iter_mut().zip(matrix.lists_8x8.chunks_exact(64)) {
+	for (list, src) in scaling_list8x8.iter_mut().zip(matrix.lists_8x8.as_chunks::<64>().0) {
 		for (i, &value) in src.iter().enumerate() {
 			list[ZIGZAG_8X8[i]] = value;
 		}

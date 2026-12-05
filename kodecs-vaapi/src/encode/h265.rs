@@ -293,7 +293,7 @@ impl Stream {
 			0,
 			0,
 		);
-		BufferType::EncSequenceParameter(EncSequenceParameter::HEVC(EncSequenceParameterBufferHEVC::new(
+		BufferType::EncSequenceParameter(EncSequenceParameter::Hevc(EncSequenceParameterBufferHEVC::new(
 			MAIN,
 			self.level_idc,
 			0, // Main tier
@@ -360,9 +360,9 @@ impl Stream {
 		);
 		let mut references: [PictureHEVC; 15] = std::array::from_fn(|_| invalid());
 		if let Some(reference) = reference {
-			references[0] = reference.clone();
+			references[0] = *reference;
 		}
-		BufferType::EncPictureParameter(EncPictureParameter::HEVC(EncPictureParameterBufferHEVC::new(
+		BufferType::EncPictureParameter(EncPictureParameter::Hevc(EncPictureParameterBufferHEVC::new(
 			current,
 			references,
 			coded.id(),
@@ -394,9 +394,9 @@ impl Stream {
 		let mut list0: [PictureHEVC; 15] = std::array::from_fn(|_| invalid());
 		let mut list1: [PictureHEVC; 15] = std::array::from_fn(|_| invalid());
 		if let Some(reference) = reference {
-			list0[0] = reference.clone();
+			list0[0] = *reference;
 			if slice_type == SLICE_B {
-				list1[0] = reference.clone();
+				list1[0] = *reference;
 			}
 		}
 		let fields = HevcEncSliceFields::new(
@@ -413,7 +413,7 @@ impl Stream {
 			0,
 			1, // collocated_from_l0_flag
 		);
-		BufferType::EncSliceParameter(EncSliceParameter::HEVC(EncSliceParameterBufferHEVC::new(
+		BufferType::EncSliceParameter(EncSliceParameter::Hevc(EncSliceParameterBufferHEVC::new(
 			0,
 			self.ctb_count(),
 			slice_type,

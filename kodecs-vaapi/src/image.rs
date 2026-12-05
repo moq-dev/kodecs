@@ -260,9 +260,9 @@ impl AsRef<[u8]> for Image<'_> {
 ///
 /// ```compile_fail,E0502
 /// fn alias(surface: &mut kodecs_vaapi::Surface<()>, format: kodecs_vaapi::VAImageFormat) {
-/// 	let read = kodecs_vaapi::Image::create_from(surface, format, surface.size(), surface.size()).unwrap();
-/// 	let write = kodecs_vaapi::ImageMut::create_uninitialized(surface, format).unwrap();
-/// 	drop((read, write));
+///     let read = kodecs_vaapi::Image::create_from(surface, format, surface.size(), surface.size()).unwrap();
+///     let write = kodecs_vaapi::ImageMut::create_uninitialized(surface, format).unwrap();
+///     drop((read, write));
 /// }
 /// ```
 ///
@@ -271,10 +271,10 @@ impl AsRef<[u8]> for Image<'_> {
 ///
 /// ```compile_fail,E0502
 /// fn alias(surface: &mut kodecs_vaapi::Surface<()>) {
-/// 	let size = surface.size();
-/// 	let view = kodecs_vaapi::Image::derive_from(surface, size).unwrap();
-/// 	let shared: &kodecs_vaapi::Surface<()> = surface;
-/// 	drop((view, shared));
+///     let size = surface.size();
+///     let view = kodecs_vaapi::Image::derive_from(surface, size).unwrap();
+///     let shared: &kodecs_vaapi::Surface<()> = surface;
+///     drop((view, shared));
 /// }
 /// ```
 ///
@@ -282,24 +282,24 @@ impl AsRef<[u8]> for Image<'_> {
 ///
 /// ```compile_fail,E0505
 /// fn destroy_first(mut surface: kodecs_vaapi::Surface<()>) {
-/// 	let size = surface.size();
-/// 	let _view = kodecs_vaapi::Image::derive_from(&mut surface, size).unwrap();
-/// 	drop(surface);
+///     let size = surface.size();
+///     let _view = kodecs_vaapi::Image::derive_from(&mut surface, size).unwrap();
+///     drop(surface);
 /// }
 /// ```
 ///
 /// ```compile_fail,E0505
 /// fn destroy_first(mut surface: kodecs_vaapi::Surface<()>, format: kodecs_vaapi::VAImageFormat) {
-/// 	let _write = kodecs_vaapi::ImageMut::create_uninitialized(&mut surface, format).unwrap();
-/// 	drop(surface);
+///     let _write = kodecs_vaapi::ImageMut::create_uninitialized(&mut surface, format).unwrap();
+///     drop(surface);
 /// }
 /// ```
 ///
 /// ```compile_fail,E0499
 /// fn alias(surface: &mut kodecs_vaapi::Surface<()>, format: kodecs_vaapi::VAImageFormat) {
-/// 	let first = kodecs_vaapi::ImageMut::create_uninitialized(surface, format).unwrap();
-/// 	let second = kodecs_vaapi::ImageMut::create_uninitialized(surface, format).unwrap();
-/// 	drop((first, second));
+///     let first = kodecs_vaapi::ImageMut::create_uninitialized(surface, format).unwrap();
+///     let second = kodecs_vaapi::ImageMut::create_uninitialized(surface, format).unwrap();
+///     drop((first, second));
 /// }
 /// ```
 #[must_use = "an image is written into its surface only by `put`"]

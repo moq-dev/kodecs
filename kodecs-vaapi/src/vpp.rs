@@ -326,7 +326,7 @@ fn run_blit<E: SurfaceMemoryDescriptor>(
 		.create_buffer(BufferType::ProcPipelineParameter(parameters))
 		.map_err(|e| anyhow::anyhow!("create VPP pipeline buffer: {e:?}"))?;
 
-	let mut picture = Picture::new(0, Rc::clone(context), output);
+	let mut picture = Picture::new(Rc::clone(context), output);
 	picture.add_buffer(buffer);
 	picture
 		.begin()
@@ -397,7 +397,6 @@ fn pipeline(
 		None,
 		None,
 		0,
-		None,
 		0,
 		None,
 		0,
@@ -405,7 +404,6 @@ fn pipeline(
 		input_properties,
 		output_properties,
 		0,
-		None,
 	)
 }
 

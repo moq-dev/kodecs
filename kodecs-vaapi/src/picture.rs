@@ -11,7 +11,6 @@ use crate::buffer::Buffer;
 use crate::context::Context;
 use crate::surface::Surface;
 use crate::va_check;
-use crate::Image;
 use crate::SurfaceMemoryDescriptor;
 use crate::VaError;
 
@@ -68,17 +67,8 @@ pub enum PictureSync {}
 impl PictureState for PictureSync {}
 impl private::Sealed for PictureSync {}
 
-/// Represents a state where one can reclaim the underlying `Surface` for this `Picture`. This is
-/// true when either no decoding has been initiated or, alternatively, when the decoding operation
-/// has completed for the underlying `vaSurface`
-pub trait PictureReclaimableSurface: PictureState + private::Sealed {}
-impl PictureReclaimableSurface for PictureNew {}
-impl PictureReclaimableSurface for PictureSync {}
-
 /// Inner type for [`Picture`], that is, the part that exists in all states.
 struct PictureInner<T> {
-	/// Timestamp of the picture.
-	timestamp: u64,
 	/// A context associated with this picture.
 	context: Rc<Context>,
 	/// Contains the buffers used to decode the data.
@@ -108,35 +98,16 @@ pub struct Picture<S: PictureState, T> {
 }
 
 impl<T> Picture<PictureNew, T> {
-	/// Creates a new Picture with a given `timestamp`. `surface` is the underlying surface that
-	/// libva will render to.
-	pub fn new<D: SurfaceMemoryDescriptor>(timestamp: u64, context: Rc<Context>, surface: T) -> Self
+	/// Creates a new Picture. `surface` is the underlying surface that libva will render to.
+	pub fn new<D: SurfaceMemoryDescriptor>(context: Rc<Context>, surface: T) -> Self
 	where
 		T: Borrow<Surface<D>>,
 	{
 		Self {
 			inner: Box::new(PictureInner {
-				timestamp,
 				context,
 				buffers: Default::default(),
 				surface: Rc::new(surface),
-			}),
-
-			phantom: PhantomData,
-		}
-	}
-
-	/// Creates a new Picture with a given `timestamp` to identify it,
-	/// reusing the Surface from `picture`. This is useful for interlaced
-	/// decoding as one can render both fields to the same underlying surface.
-	pub fn new_from_same_surface<S: PictureState>(timestamp: u64, picture: &Picture<S, T>) -> Self {
-		let context = Rc::clone(&picture.inner.context);
-		Picture {
-			inner: Box::new(PictureInner {
-				timestamp,
-				context,
-				buffers: Default::default(),
-				surface: Rc::clone(&picture.inner.surface),
 			}),
 
 			phantom: PhantomData,
@@ -223,11 +194,6 @@ impl<T> Picture<PictureEnd, T> {
 }
 
 impl<S: PictureState, T> Picture<S, T> {
-	/// Returns the timestamp of this picture.
-	pub fn timestamp(&self) -> u64 {
-		self.inner.timestamp
-	}
-
 	/// Returns a reference to the underlying `Surface`.
 	///
 	/// If you are interested in obtaining the container of the `Surface`, use `as_ref()` instead.
@@ -238,44 +204,6 @@ impl<S: PictureState, T> Picture<S, T> {
 		T: Borrow<Surface<D>>,
 	{
 		self.as_ref().borrow()
-	}
-}
-
-impl<S: PictureReclaimableSurface, T> Picture<S, T> {
-	/// Reclaim ownership of the Surface this picture has been created from, consuming the picture
-	/// in the process. Useful if the Surface is part of a pool.
-	///
-	/// This will fail and return the passed object if there are more than one reference to the
-	/// underlying surface.
-	pub fn take_surface(self) -> Result<T, Self> {
-		let inner = self.inner;
-		match Rc::try_unwrap(inner.surface) {
-			Ok(surface) => Ok(surface),
-			Err(surface) => Err(Self {
-				inner: Box::new(PictureInner {
-					surface,
-					context: inner.context,
-					buffers: inner.buffers,
-					timestamp: inner.timestamp,
-				}),
-				phantom: PhantomData,
-			}),
-		}
-	}
-
-	/// Create new image from the `Picture` using `vaCreateImage` and `vaGetImage`.
-	///
-	/// The image will contain a copy of the `Picture` in the desired `format` and `coded_resolution`.
-	pub fn create_image<'a, D: SurfaceMemoryDescriptor + 'a>(
-		&'a self,
-		format: bindings::VAImageFormat,
-		coded_resolution: (u32, u32),
-		visible_rect: (u32, u32),
-	) -> Result<Image<'a>, VaError>
-	where
-		T: Borrow<Surface<D>>,
-	{
-		Image::create_from(self.surface(), format, coded_resolution, visible_rect)
 	}
 }
 
