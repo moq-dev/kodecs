@@ -174,12 +174,6 @@ impl<'a> Decoder<'a> {
 		self.state.tell_frac()
 	}
 
-	/// Whether an invalid integer codeword was decoded.
-	#[cfg(test)]
-	pub(crate) fn has_error(&self) -> bool {
-		self.corrupt
-	}
-
 	/// Count the whole frame as read, as a silent CELT frame does without reading it.
 	pub(crate) fn skip_to_end(&mut self) {
 		self.state.whole_bits = ilog(self.state.width) + 8 * self.buf.len() as u32;

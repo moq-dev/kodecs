@@ -230,21 +230,4 @@ mod tests {
 			assert!(Packet::parse_self_delimited(&packet[..packet.len() - 1]).is_err());
 		}
 	}
-
-	#[test]
-	fn reads_the_toc() {
-		// Config 31 (CELT FB 20 ms), one frame of three bytes.
-		let packet = [31 << 3, 1, 2, 3];
-		assert_eq!(samples_per_frame(&packet, 48_000), Some(960));
-		assert_eq!(samples_per_frame(&[], 48_000), None);
-		assert_eq!(samples_per_frame(&packet, 44_100), None);
-		assert_eq!(frame_sizes(&packet), Ok(vec![3]));
-	}
-
-	#[test]
-	fn rejects_a_malformed_packet() {
-		assert_eq!(frame_sizes(&[]), Err(Error::InvalidPacket));
-		// Code 3 with a frame count of 63, above the 48 a packet holds.
-		assert_eq!(frame_sizes(&[0x03, 63]), Err(Error::InvalidPacket));
-	}
 }

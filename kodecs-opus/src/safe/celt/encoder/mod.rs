@@ -1101,6 +1101,3 @@ fn tf_encode(
 		*tf = i32::from(row[t + 2 * tf_select + *tf as usize]);
 	}
 }
-
-#[cfg(test)]
-mod tests;

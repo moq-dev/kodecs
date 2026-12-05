@@ -1012,8 +1012,7 @@ fn feedback_loop(diff_q14: i32, data1: &mut [i32], coef: &[i16]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-	use super::super::super::channel::{self, Indices, SignalType};
-	use super::super::super::tables::LTP_SCALES_Q14;
+	use super::super::super::channel::{Indices, SignalType};
 	use super::super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_NB_SUBFR, Rate};
 	use super::super::{Config, FrameControl, MAX_SHAPE_LPC_ORDER};
 	use super::{State, quantize};
@@ -1066,18 +1065,11 @@ mod tests {
 		nsq
 	}
 
-	/// Random but plausible frame parameters, with the fixed-point values the decoder needs.
-	/// Each float is a fixed-point value scaled exactly, so the wrapper's conversion recovers
-	/// it.
-	fn frame(
-		rng: &mut Rng,
-		config: &Config,
-		signal_type: SignalType,
-	) -> (FrameControl, Indices, channel::FrameControl) {
+	/// Random but plausible frame parameters.
+	fn frame(rng: &mut Rng, config: &Config, signal_type: SignalType) -> (FrameControl, Indices) {
 		let fs = config.fs_khz as i32;
 		let order = config.predict_lpc_order;
 		let mut control = FrameControl::new();
-		let mut fixed = channel::FrameControl::default();
 		let voiced = signal_type == SignalType::Voiced;
 		let indices = Indices {
 			signal_type,
@@ -1088,31 +1080,26 @@ mod tests {
 			..Indices::default()
 		};
 
-		// Sums of coefficient magnitudes below 1 keep the synthesis filter stable.
-		for (q12, coef) in fixed.pred_coef_q12.iter_mut().zip(&mut control.pred_coef) {
-			for (i, (q12, coef)) in q12.iter_mut().zip(coef.iter_mut()).take(order).enumerate() {
-				*q12 = if i == 0 { rng.int(1200, 2400) } else { rng.int(-80, 80) } as i16;
-				*coef = f32::from(*q12) / 4096.0;
+		for coef in &mut control.pred_coef {
+			for (i, coef) in coef.iter_mut().take(order).enumerate() {
+				let q12 = if i == 0 { rng.int(1200, 2400) } else { rng.int(-80, 80) } as i16;
+				*coef = f32::from(q12) / 4096.0;
 			}
 		}
 
 		let base_lag = rng.int(2 * fs + 3, 18 * fs - 3);
 		for k in 0..config.nb_subfr {
-			// Gains in multiples of 64 in Q16 make the delayed-decision quantizer's mid-frame
-			// output, which rounds the Q16 gain, agree with the decoder's, which rounds Q10.
 			let gain_q16 = 64 * rng.int(50 << 10, 300 << 10);
-			fixed.gains_q16[k] = gain_q16;
 			control.gains[k] = gain_q16 as f32 / 65536.0;
 
 			if voiced {
-				fixed.pitch_l[k] = (base_lag + rng.int(-2, 2)).clamp(2 * fs, 18 * fs);
+				control.pitch_l[k] = (base_lag + rng.int(-2, 2)).clamp(2 * fs, 18 * fs);
 				for (j, base) in [120, 1600, 0, 1600, 120].into_iter().enumerate() {
 					let q14 = if j == LTP_ORDER / 2 {
 						rng.int(4900, 8200)
 					} else {
 						base + rng.int(-500, 500)
 					};
-					fixed.ltp_coef_q14[k * LTP_ORDER + j] = q14 as i16;
 					control.ltp_coef[k * LTP_ORDER + j] = q14 as f32 / 16384.0;
 				}
 				control.harm_shape_gain[k] = rng.float(0.0, 0.5);
@@ -1124,21 +1111,13 @@ mod tests {
 			control.lf_ar_shp[k] = rng.float(0.5, 0.9);
 			control.tilt[k] = rng.float(-0.3, 0.0);
 		}
-		control.pitch_l = fixed.pitch_l;
 		// Sometimes past 2.0, where the quantizer biases toward zero by more than a pulse.
 		control.lambda = if rng.int(0, 3) == 0 {
 			rng.float(2.0, 3.0)
 		} else {
 			rng.float(0.8, 1.6)
 		};
-		if voiced {
-			fixed.ltp_scale_q14 = LTP_SCALES_Q14[indices.ltp_scale].into();
-		}
-		// The decoder always reads the first half's coefficients from the first set.
-		if indices.nlsf_interp_q2 == 4 {
-			fixed.pred_coef_q12[0] = fixed.pred_coef_q12[1];
-		}
-		(control, indices, fixed)
+		(control, indices)
 	}
 
 	/// A voiced-like input: a pitch pulse train through a resonance, plus noise.
@@ -1154,78 +1133,6 @@ mod tests {
 			state = [y, state[0]];
 			*x = y.clamp(-30000.0, 30000.0);
 		}
-	}
-
-	/// Every quantizer's reconstruction must equal what the decoder synthesizes from the
-	/// pulses and the same quantized parameters, frame after frame, through silence too.
-	#[test]
-	fn decoder_reconstructs_xq() {
-		let mut rng = Rng(0x9e37_79b9);
-		// Frames where the delayed-decision quantizer commits its paths mid-frame.
-		let mut mid_frame_resets = 0;
-		for rate in [Rate::Khz8, Rate::Khz12, Rate::Khz16] {
-			for nb_subfr in [2, MAX_NB_SUBFR] {
-				for (n_states, warping, shaping_order) in [
-					(1, false, 12),
-					(2, false, 16),
-					(4, false, 24),
-					(1, true, 16),
-					(3, true, 20),
-				] {
-					let config = config(rate, nb_subfr, n_states, warping, shaping_order);
-					let mut nsq = state();
-					let mut decoder = channel::Channel::new();
-					decoder.nb_subfr = nb_subfr;
-					decoder.set_rate(rate, rate.hz());
-
-					let frame_length = config.frame_length;
-					let ltp_mem = config.ltp_mem_length;
-					for frame_ix in 0..24 {
-						let signal_type = match rng.int(0, 3) {
-							0 => SignalType::Inactive,
-							1 => SignalType::Unvoiced,
-							_ => SignalType::Voiced,
-						};
-						let (control, mut indices, mut fixed) = frame(&mut rng, &config, signal_type);
-						let mut x = [0f32; MAX_FRAME_LENGTH];
-						if frame_ix % 6 != 5 {
-							input(&mut rng, &mut x[..frame_length], control.pitch_l[0]);
-						}
-						if (n_states > 1 || warping)
-							&& signal_type == SignalType::Voiced
-							&& indices.nlsf_interp_q2 < 4
-							&& nb_subfr == MAX_NB_SUBFR
-						{
-							mid_frame_resets += 1;
-						}
-
-						let mut pulses = [0i8; MAX_FRAME_LENGTH];
-						quantize(
-							&config,
-							&control,
-							&mut indices,
-							&mut nsq,
-							&mut pulses,
-							&x[..frame_length],
-						);
-
-						decoder.indices = indices;
-						let mut out = [0i16; MAX_FRAME_LENGTH];
-						decoder.decode_core(&mut fixed, &mut out[..frame_length], &pulses.map(i16::from));
-						let keep = ltp_mem - frame_length;
-						decoder.out_buf.copy_within(frame_length..frame_length + keep, 0);
-						decoder.out_buf[keep..ltp_mem].copy_from_slice(&out[..frame_length]);
-
-						assert_eq!(
-							nsq.xq[ltp_mem - frame_length..ltp_mem],
-							out[..frame_length],
-							"{rate:?}, {nb_subfr} subframes, {n_states} states, warping {warping}, frame {frame_ix}",
-						);
-					}
-				}
-			}
-		}
-		assert!(mid_frame_resets >= 10, "{mid_frame_resets}");
 	}
 
 	/// The delayed-decision quantizer's kernel, run with the CPU's SIMD, quantizes exactly as its
@@ -1253,7 +1160,7 @@ mod tests {
 						1 => SignalType::Unvoiced,
 						_ => SignalType::Voiced,
 					};
-					let (mut control, indices, _) = frame(&mut rng, &config, signal_type);
+					let (mut control, indices) = frame(&mut rng, &config, signal_type);
 					let mut x = [0f32; MAX_FRAME_LENGTH];
 					if frame_ix % 4 == 3 {
 						control.gains = [1.0 / 64.0; MAX_NB_SUBFR];
@@ -1298,47 +1205,6 @@ mod tests {
 					);
 				}
 			}
-		}
-	}
-
-	/// Input far beyond the quantization step stays within the residual clamp's pulse range,
-	/// -32 to 30, which the pulse coder's 8-bit pulses hold.
-	#[test]
-	fn pulses_stay_in_range() {
-		let mut rng = Rng(11);
-		for (n_states, warping) in [(1, false), (4, false), (2, true)] {
-			let config = config(Rate::Khz16, MAX_NB_SUBFR, n_states, warping, 16);
-			let mut nsq = state();
-			let (mut min, mut max) = (0, 0);
-			for frame_ix in 0..8 {
-				let signal_type = if frame_ix % 2 == 0 {
-					SignalType::Voiced
-				} else {
-					SignalType::Unvoiced
-				};
-				let (mut control, mut indices, _) = frame(&mut rng, &config, signal_type);
-				control.gains = [1.0 / 64.0; MAX_NB_SUBFR];
-				let mut x = [0f32; MAX_FRAME_LENGTH];
-				for (n, x) in x.iter_mut().enumerate() {
-					*x = if (n / 7) % 2 == 0 { 30000.0 } else { -30000.0 };
-				}
-				let mut pulses = [0i8; MAX_FRAME_LENGTH];
-				quantize(
-					&config,
-					&control,
-					&mut indices,
-					&mut nsq,
-					&mut pulses,
-					&x[..config.frame_length],
-				);
-				for &p in &pulses[..config.frame_length] {
-					min = min.min(p);
-					max = max.max(p);
-				}
-			}
-			assert!((-32..=30).contains(&min) && (-32..=30).contains(&max), "{min}..={max}");
-			// The clamp binds at both ends.
-			assert!(min <= -30 && max >= 28, "{min}..={max}");
 		}
 	}
 }

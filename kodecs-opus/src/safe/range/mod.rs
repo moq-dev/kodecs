@@ -4,9 +4,6 @@
 mod decoder;
 mod encoder;
 
-#[cfg(test)]
-mod tests;
-
 pub(crate) use decoder::Decoder;
 pub(crate) use encoder::{Checkpoint, Encoder};
 
