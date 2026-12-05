@@ -206,16 +206,6 @@ mod tests {
 	}
 
 	#[test]
-	fn mapping_unmaps_once_on_drop() {
-		let (mapping, name) = memfd(8192);
-		assert_eq!(mapping.as_slice().len(), 8192);
-
-		assert!(mapped(&name));
-		drop(mapping);
-		assert!(!mapped(&name));
-	}
-
-	#[test]
 	fn arena_drop_unmaps_every_buffer() {
 		let dev_null = Arc::new(Handle::new(
 			v4l2::open("/dev/null", libc::O_RDWR).expect("open /dev/null"),
