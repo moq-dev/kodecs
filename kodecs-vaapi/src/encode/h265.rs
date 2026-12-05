@@ -17,8 +17,6 @@
 //! Intel's low-power encoder among them) gets each P picture as a generalized
 //! B picture: a B slice whose list 1 repeats list 0.
 
-use std::rc::Rc;
-
 use anyhow::{anyhow, bail};
 
 use super::{Config, Reference};
@@ -654,7 +652,7 @@ impl Stream {
 		w.se(0); // slice_qp_delta
 		   // Loop filtering is on, so this is present; with one slice it filters nothing.
 		w.flag(false); // slice_loop_filter_across_slices_enabled_flag
-		w.byte_alignment();
+		w.trailing(); // byte_alignment(), the same bits
 		nal(nal_type, &w.finish())
 	}
 }
@@ -813,11 +811,6 @@ impl Rbsp {
 		while self.filled != 0 {
 			self.flag(false);
 		}
-	}
-
-	/// Writes `byte_alignment` at the end of a slice header, which is the same bits.
-	fn byte_alignment(&mut self) {
-		self.trailing();
 	}
 
 	fn finish(self) -> Vec<u8> {
