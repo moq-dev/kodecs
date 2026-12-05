@@ -90,10 +90,7 @@ pub const MAX_QP: u8 = 51;
 /// scene banks: the first busy frames after one spend all of it, so that second
 /// runs this many frames over the bitrate.
 pub const HRD_FRAMES: u32 = 3;
-/// Window over which libva's rate controller targets the configured bitrate.
-///
-/// This matches cros-codecs. The old `framerate * 1000` value confused frames
-/// per second with seconds and gave a 30 fps encoder a 30-second window.
+/// Window over which libva's rate controller targets the configured bitrate; matches cros-codecs.
 pub const RATE_CONTROL_WINDOW_MS: u32 = 1_500;
 /// `max_frame_num` upper bound for the low-delay GOP; matches cros-codecs.
 const LIMIT: u32 = 2048;
@@ -193,7 +190,7 @@ impl RateControl {
 	}
 }
 
-/// Per-frame reference metadata. (Mirrors cros-codecs `DpbEntryMeta`.)
+/// Per-frame reference metadata.
 #[derive(Copy, Clone)]
 struct FrameMeta {
 	poc: u32,
@@ -353,7 +350,12 @@ impl Encoder {
 			Codec::H264 => VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE,
 			Codec::H265 => VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_SLICE,
 		};
-		let packed = packed_headers(&display, codec, entrypoint) & wanted;
+		let packed = config_attribute(
+			&display,
+			codec,
+			entrypoint,
+			VAConfigAttribType::VAConfigAttribEncPackedHeaders,
+		) & wanted;
 		// VA's H.265 sequence parameters have no conformance window and carry no
 		// VUI here, so an SPS the driver writes would lose the crop and the color.
 		if codec == Codec::H265 && packed & VA_ENC_PACKED_HEADER_SEQUENCE == 0 {
@@ -795,26 +797,10 @@ fn encode_entrypoint(display: &Display, codec: Codec) -> anyhow::Result<VAEntryp
 	let entrypoints = display
 		.query_config_entrypoints(profile(codec))
 		.map_err(|e| anyhow::anyhow!("query {codec:?} Main entrypoints: {e:?}"))?;
-	pick_entrypoint(&entrypoints).ok_or_else(|| anyhow::anyhow!("the device has no {codec:?} Main encode entrypoint"))
-}
-
-/// Returns the encode entrypoint to use out of those a device offers: the full one when present.
-fn pick_entrypoint(offered: &[VAEntrypoint::Type]) -> Option<VAEntrypoint::Type> {
 	[VAEntrypoint::VAEntrypointEncSlice, VAEntrypoint::VAEntrypointEncSliceLP]
 		.into_iter()
-		.find(|entrypoint| offered.contains(entrypoint))
-}
-
-/// Returns the packed header kinds the driver takes for `codec` at `entrypoint`.
-///
-/// Zero when it takes none, or when asking fails.
-fn packed_headers(display: &Display, codec: Codec, entrypoint: VAEntrypoint::Type) -> u32 {
-	config_attribute(
-		display,
-		codec,
-		entrypoint,
-		VAConfigAttribType::VAConfigAttribEncPackedHeaders,
-	)
+		.find(|entrypoint| entrypoints.contains(entrypoint))
+		.ok_or_else(|| anyhow::anyhow!("the device has no {codec:?} Main encode entrypoint"))
 }
 
 /// Returns the bits of attribute `type_` the driver offers for encoding `codec`, or none when it does not say.
@@ -1114,23 +1100,9 @@ fn build_h264_pic(surface_id: u32, meta: FrameMeta) -> PictureH264 {
 
 /// Ported from cros-codecs `build_enc_seq_param` (BSD-3-Clause).
 fn build_enc_seq_param(sps: &Sps, bits_per_second: u32, intra_period: u32, ip_period: u32) -> BufferType {
-	let (log2_max_lsb, delta_always_zero, offset_for_non_ref_pic, offset_for_top_to_bottom_field, cycle) =
-		match &sps.pic_order_cnt {
-			PicOrderCnt::Lsb { log2_max_lsb } => (*log2_max_lsb, false, 0, 0, &[][..]),
-			PicOrderCnt::Cycle {
-				delta_always_zero,
-				offset_for_non_ref_pic,
-				offset_for_top_to_bottom_field,
-				offset_for_ref_frame,
-			} => (
-				4,
-				*delta_always_zero,
-				*offset_for_non_ref_pic,
-				*offset_for_top_to_bottom_field,
-				&offset_for_ref_frame[..],
-			),
-			PicOrderCnt::Decode => (4, false, 0, 0, &[][..]),
-		};
+	let PicOrderCnt::Lsb { log2_max_lsb } = sps.pic_order_cnt else {
+		unreachable!("build_sps_pps writes picture order count type 0")
+	};
 	let seq_fields = H264EncSeqFields::new(
 		1, // chroma_format_idc: 4:2:0
 		1, // frame_mbs_only_flag
@@ -1138,9 +1110,9 @@ fn build_enc_seq_param(sps: &Sps, bits_per_second: u32, intra_period: u32, ip_pe
 		sps.scaling.is_some() as u32,
 		sps.direct_8x8_inference as u32,
 		u32::from(sps.log2_max_frame_num - 4),
-		poc_type(&sps.pic_order_cnt),
+		0, // pic_order_cnt_type
 		u32::from(log2_max_lsb - 4),
-		delta_always_zero as u32,
+		0, // delta_pic_order_always_zero_flag
 	);
 
 	// VA takes the offsets in 4:2:0 crop units, two luma samples each.
@@ -1165,9 +1137,6 @@ fn build_enc_seq_param(sps: &Sps, bits_per_second: u32, intra_period: u32, ip_pe
 		)
 	});
 
-	let mut offset_for_ref_frame = [0i32; 256];
-	offset_for_ref_frame[..cycle.len()].copy_from_slice(cycle);
-
 	// The parser bounds the frame to 1055 macroblocks a side.
 	BufferType::EncSequenceParameter(EncSequenceParameter::H264(EncSequenceParameterBufferH264::new(
 		sps.id,
@@ -1182,10 +1151,10 @@ fn build_enc_seq_param(sps: &Sps, bits_per_second: u32, intra_period: u32, ip_pe
 		&seq_fields,
 		0, // bit_depth_luma_minus8
 		0, // bit_depth_chroma_minus8
-		cycle.len() as u8,
-		offset_for_non_ref_pic,
-		offset_for_top_to_bottom_field,
-		offset_for_ref_frame,
+		0,
+		0,
+		0,
+		[0; 256],
 		frame_crop,
 		vui_fields,
 		aspect_ratio.map_or(0, |a| a.idc),
@@ -1194,15 +1163,6 @@ fn build_enc_seq_param(sps: &Sps, bits_per_second: u32, intra_period: u32, ip_pe
 		timing.map_or(0, |t| t.num_units_in_tick),
 		timing.map_or(0, |t| t.time_scale),
 	)))
-}
-
-/// Returns `pic_order_cnt_type`.
-fn poc_type(poc: &PicOrderCnt) -> u32 {
-	match poc {
-		PicOrderCnt::Lsb { .. } => 0,
-		PicOrderCnt::Cycle { .. } => 1,
-		PicOrderCnt::Decode => 2,
-	}
 }
 
 /// Ported from cros-codecs `build_enc_pic_param` (BSD-3-Clause).
@@ -1267,15 +1227,9 @@ fn build_enc_slice_param(
 	let ref_pic_list_1: [PictureH264; 32] = std::array::from_fn(|_| build_invalid_pic());
 
 	// The header holds the counts in effect, the PPS's defaults unless it
-	// overrides them; an I slice uses neither.
-	let override_counts = match header.slice_type {
-		SliceType::I | SliceType::Si => false,
-		SliceType::P | SliceType::Sp => header.num_ref_idx_l0_active != pps.num_ref_idx_l0_default_active,
-		SliceType::B => {
-			header.num_ref_idx_l0_active != pps.num_ref_idx_l0_default_active
-				|| header.num_ref_idx_l1_active != pps.num_ref_idx_l1_default_active
-		}
-	};
+	// overrides them; an I slice uses neither, and no B slice is written.
+	let override_counts =
+		header.slice_type == SliceType::P && header.num_ref_idx_l0_active != pps.num_ref_idx_l0_default_active;
 	let (l0, l1) = match override_counts {
 		true => (header.num_ref_idx_l0_active, header.num_ref_idx_l1_active),
 		false => (pps.num_ref_idx_l0_default_active, pps.num_ref_idx_l1_default_active),
@@ -1935,16 +1889,6 @@ mod tests {
 				);
 			}
 		}
-	}
-
-	#[test]
-	fn the_full_entrypoint_wins_and_low_power_is_the_fallback() {
-		use VAEntrypoint::{
-			VAEntrypointEncSlice as Full, VAEntrypointEncSliceLP as LowPower, VAEntrypointVLD as Decode,
-		};
-		assert_eq!(pick_entrypoint(&[Decode, LowPower, Full]), Some(Full));
-		assert_eq!(pick_entrypoint(&[Decode, LowPower]), Some(LowPower));
-		assert_eq!(pick_entrypoint(&[Decode]), None);
 	}
 
 	/// A buffer the driver refuses leaves the encoder usable, so the caller's

@@ -545,19 +545,11 @@ impl H264 {
 	/// Applies `sps` to the DPB limits, rebuilding the VA config, context, and
 	/// surface pool if it changes anything they depend on.
 	fn apply_sps(&mut self, sps: &Sps) -> anyhow::Result<()> {
-		let info = SequenceInfo::new(sps)?;
+		let format = h264_format(sps)?;
 		// C.4.5.3: the DPB limits follow the active SPS whether or not the VA
 		// state has to be rebuilt.
 		self.dpb
-			.set_limits(info.max_dpb_frames, reorder_limit(sps, info.max_dpb_frames));
-
-		let format = Format {
-			codec: Codec::H264,
-			profile: va_profile(info.profile)?,
-			coded: info.coded,
-			visible: info.visible,
-			max_dpb_frames: info.max_dpb_frames,
-		};
+			.set_limits(format.max_dpb_frames, reorder_limit(sps, format.max_dpb_frames));
 		if self.sequence.as_ref().map(|sequence| &sequence.format) == Some(&format) {
 			return Ok(());
 		}
@@ -633,8 +625,7 @@ impl H264 {
 
 		// A slice may refer to a different PPS than the one that started the
 		// picture, as long as it names the same sequence.
-		if !Arc::ptr_eq(&slice.sps, &current.sps) && SequenceInfo::new(&slice.sps)? != SequenceInfo::new(&current.sps)?
-		{
+		if !Arc::ptr_eq(&slice.sps, &current.sps) && h264_format(&slice.sps)? != h264_format(&current.sps)? {
 			bail!("invalid stream: the sequence changed between slices of one picture");
 		}
 		current.sps = slice.sps;
@@ -998,16 +989,6 @@ impl std::borrow::Borrow<Surface<()>> for Handle {
 	}
 }
 
-/// The properties of an SPS that the VA config, context, and surface pool are
-/// built from. A change in any of them forces them to be rebuilt.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SequenceInfo {
-	visible: (u32, u32),
-	coded: (u32, u32),
-	profile: Profile,
-	max_dpb_frames: usize,
-}
-
 /// What [`check_scope`] admits.
 const SCOPE: &str = "only progressive 8-bit 4:2:0 up to High profile, within its level, decodes";
 
@@ -1017,24 +998,24 @@ fn check_scope(sps: &Sps) -> anyhow::Result<()> {
 		.map_err(|e| anyhow!("H.264 SPS {}: {e}: {SCOPE}", sps.id))
 }
 
-impl SequenceInfo {
-	/// `submit` refused the slices of a sequence outside the decoder's scope, and the parser a
-	/// crop that leaves nothing visible.
-	fn new(sps: &Sps) -> anyhow::Result<Self> {
-		let (right, bottom) = match sps.crop {
-			Some(crop) if crop.left != 0 || crop.top != 0 => bail!("left and top H.264 cropping is not supported"),
-			Some(crop) => (crop.right, crop.bottom),
-			None => (0, 0),
-		};
-		let coded = (16 * sps.width_mbs, 16 * sps.height_mbs);
-
-		Ok(Self {
-			visible: (coded.0 - right, coded.1 - bottom),
-			coded,
-			profile: sps.profile,
-			max_dpb_frames: max_dpb_frames(sps),
-		})
-	}
+/// Returns what an H.264 sequence's VA state is built for.
+///
+/// `submit` refused the slices of a sequence outside the decoder's scope, and the parser a
+/// crop that leaves nothing visible.
+fn h264_format(sps: &Sps) -> anyhow::Result<Format> {
+	let (right, bottom) = match sps.crop {
+		Some(crop) if crop.left != 0 || crop.top != 0 => bail!("left and top H.264 cropping is not supported"),
+		Some(crop) => (crop.right, crop.bottom),
+		None => (0, 0),
+	};
+	let coded = (16 * sps.width_mbs, 16 * sps.height_mbs);
+	Ok(Format {
+		codec: Codec::H264,
+		profile: va_profile(sps.profile)?,
+		coded,
+		visible: (coded.0 - right, coded.1 - bottom),
+		max_dpb_frames: max_dpb_frames(sps),
+	})
 }
 
 /// What the VA config, context, and surface pool of a sequence are built for.
@@ -1963,16 +1944,13 @@ mod tests {
 				top,
 				bottom: 0,
 			});
-			assert!(SequenceInfo::new(&sps)
-				.unwrap_err()
-				.to_string()
-				.contains("left and top"));
+			assert!(h264_format(&sps).unwrap_err().to_string().contains("left and top"));
 		}
 	}
 
 	#[test]
 	fn crop_only_updates_change_sequence_identity() {
-		let original = SequenceInfo::new(&progressive_sps()).unwrap();
+		let original = h264_format(&progressive_sps()).unwrap();
 		for (right, bottom, expected) in [(2, 0, (318, 240)), (0, 2, (320, 238))] {
 			let mut sps = progressive_sps();
 			sps.crop = Some(kodecs_h264::Crop {
@@ -1981,7 +1959,7 @@ mod tests {
 				top: 0,
 				bottom,
 			});
-			let cropped = SequenceInfo::new(&sps).unwrap();
+			let cropped = h264_format(&sps).unwrap();
 			assert_eq!(original.coded, cropped.coded);
 			assert_eq!(cropped.visible, expected);
 			assert_ne!(original, cropped);
