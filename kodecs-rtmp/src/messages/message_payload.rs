@@ -274,247 +274,62 @@ mod tests {
 	}
 
 	#[test]
-	fn can_get_payload_from_abort_message() {
+	fn messages_round_trip_through_their_type_ids() {
 		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
-		let message = RtmpMessage::Abort { stream_id: 23 };
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
+		for (type_id, message) in [
+			(1, RtmpMessage::SetChunkSize { size: 33 }),
+			(2, RtmpMessage::Abort { stream_id: 23 }),
+			(3, RtmpMessage::Acknowledgement { sequence_number: 23 }),
+			(5, RtmpMessage::WindowAcknowledgement { size: 23 }),
+			(
+				6,
+				RtmpMessage::SetPeerBandwidth {
+					size: 33,
+					limit_type: PeerBandwidthLimitType::Hard,
+				},
+			),
+			(
+				8,
+				RtmpMessage::AudioData {
+					data: Bytes::from_static(&[3]),
+				},
+			),
+			(
+				9,
+				RtmpMessage::VideoData {
+					data: Bytes::from_static(&[3]),
+				},
+			),
+			(
+				18,
+				RtmpMessage::Amf0Data {
+					values: vec![Amf0Value::Number(23.3)],
+				},
+			),
+			(
+				20,
+				RtmpMessage::Amf0Command {
+					command_name: "test".to_string(),
+					transaction_id: 15.0,
+					command_object: Amf0Value::Number(23.0),
+					additional_arguments: vec![Amf0Value::Null],
+				},
+			),
+		] {
+			let payload = MessagePayload::from_rtmp_message(message.clone(), timestamp, 52).unwrap();
+			assert_eq!(
+				(payload.type_id, payload.timestamp, payload.message_stream_id),
+				(type_id, timestamp, 52)
+			);
+			assert_eq!(payload.decode_for_test().unwrap(), message);
+		}
 
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 2, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
-	fn can_get_payload_from_acknowledgement_message() {
-		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
-		let message = RtmpMessage::Acknowledgement { sequence_number: 23 };
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
-
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 3, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
-	fn can_get_payload_from_amf0_command_message() {
-		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
-		let message = RtmpMessage::Amf0Command {
-			command_name: "test".to_string(),
-			command_object: Amf0Value::Null,
-			transaction_id: 23.0,
-			additional_arguments: vec![],
-		};
-
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
-
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 20, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
-	fn can_get_payload_from_amf0_data_message() {
-		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
-		let message = RtmpMessage::Amf0Data {
-			values: vec![Amf0Value::Number(23.0)],
-		};
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
-
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 18, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
-	fn can_get_payload_from_audio_data_message() {
-		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
-		let message = RtmpMessage::AudioData {
-			data: Bytes::from(vec![33_u8]),
-		};
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
-
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 8, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
-	fn can_get_payload_from_set_chunk_size_message() {
-		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
-		let message = RtmpMessage::SetChunkSize { size: 33 };
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
-
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 1, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
-	fn can_get_payload_from_set_peer_bandwidth_message() {
-		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
-		let message = RtmpMessage::SetPeerBandwidth {
-			size: 33,
-			limit_type: PeerBandwidthLimitType::Hard,
-		};
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
-
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 6, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
-	fn can_get_payload_from_video_data_message() {
-		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
-		let message = RtmpMessage::VideoData {
-			data: Bytes::from(vec![23_u8]),
-		};
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
-
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 9, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
-	fn can_get_payload_from_window_acknowledgement_message() {
-		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
-		let message = RtmpMessage::WindowAcknowledgement { size: 23 };
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
-
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 5, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
-	fn can_get_payload_from_unknown_message() {
-		let timestamp = RtmpTimestamp::new(55);
-		let stream_id = 52;
 		let message = RtmpMessage::Unknown {
 			type_id: 33,
-			data: Bytes::from(vec![23_u8]),
+			data: Bytes::from_static(&[23]),
 		};
-		let result = MessagePayload::from_rtmp_message(message, timestamp, stream_id).unwrap();
-
-		assert_ne!(result.data.len(), 0, "Empty payload data seen");
-		assert_eq!(result.type_id, 33, "Incorrect type id");
-		assert_eq!(result.message_stream_id, stream_id, "Incorrect message stream id");
-		assert_eq!(result.timestamp, 55, "Incorrect timestamp");
-	}
-
-	#[test]
-	fn can_get_rtmp_message_for_abort_payload() {
-		let message = RtmpMessage::Abort { stream_id: 15 };
-		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.decode_for_test().unwrap();
-
-		assert_eq!(result, message);
-	}
-
-	#[test]
-	fn can_get_rtmp_message_for_acknowledgement_payload() {
-		let message = RtmpMessage::Acknowledgement { sequence_number: 15 };
-		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.decode_for_test().unwrap();
-
-		assert_eq!(result, message);
-	}
-
-	#[test]
-	fn can_get_rtmp_message_for_amf0_command_payload() {
-		let message = RtmpMessage::Amf0Command {
-			command_name: "test".to_string(),
-			transaction_id: 15.0,
-			command_object: Amf0Value::Number(23.0),
-			additional_arguments: vec![Amf0Value::Null],
-		};
-
-		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.decode_for_test().unwrap();
-
-		assert_eq!(result, message);
-	}
-
-	#[test]
-	fn can_get_rtmp_message_for_amf0_data_payload() {
-		let message = RtmpMessage::Amf0Data {
-			values: vec![Amf0Value::Number(23.3)],
-		};
-		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.decode_for_test().unwrap();
-
-		assert_eq!(result, message);
-	}
-
-	#[test]
-	fn can_get_rtmp_message_for_audio_data_payload() {
-		let message = RtmpMessage::AudioData {
-			data: Bytes::from(vec![3_u8]),
-		};
-		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.decode_for_test().unwrap();
-
-		assert_eq!(result, message);
-	}
-
-	#[test]
-	fn can_get_rtmp_message_for_set_chunk_size_payload() {
-		let message = RtmpMessage::SetChunkSize { size: 15 };
-		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.decode_for_test().unwrap();
-
-		assert_eq!(result, message);
-	}
-
-	#[test]
-	fn can_get_rtmp_message_for_set_peer_bandwidth_payload() {
-		let message = RtmpMessage::SetPeerBandwidth {
-			size: 15,
-			limit_type: PeerBandwidthLimitType::Hard,
-		};
-		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.decode_for_test().unwrap();
-
-		assert_eq!(result, message);
-	}
-
-	#[test]
-	fn can_get_rtmp_message_for_video_data_payload() {
-		let message = RtmpMessage::VideoData {
-			data: Bytes::from(vec![3_u8]),
-		};
-		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.decode_for_test().unwrap();
-
-		assert_eq!(result, message);
-	}
-
-	#[test]
-	fn can_get_rtmp_message_for_window_acknowledgement_payload() {
-		let message = RtmpMessage::WindowAcknowledgement { size: 25 };
-		let payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
-		let result = payload.decode_for_test().unwrap();
-
-		assert_eq!(result, message);
+		let payload = MessagePayload::from_rtmp_message(message, timestamp, 52).unwrap();
+		assert_eq!((payload.type_id, &payload.data[..]), (33, &[23][..]));
 	}
 
 	#[test]

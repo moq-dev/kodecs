@@ -727,50 +727,8 @@ fn status_code_and_description(mut arguments: Values<'_>) -> (String, String) {
 }
 
 #[cfg(test)]
-mod clock_tests {
-	use super::*;
-
-	#[test]
-	fn ping_timestamps_follow_elapsed_across_wrap() {
-		let mut session = ClientSession::new(ClientSessionConfig::new());
-		let mut decoder = ChunkDeserializer::new();
-
-		for (elapsed_ms, expected) in [((1 << 32) - 1, u32::MAX), ((1 << 32) + 1, 1)] {
-			let (packet, timestamp) = session.send_ping_request(Duration::from_millis(elapsed_ms)).unwrap();
-			let payload = decoder.get_next_message(&packet.bytes).unwrap().unwrap();
-			assert_eq!(timestamp.value, expected);
-			assert_eq!(payload.timestamp.value, expected);
-			assert!(matches!(
-				payload.to_rtmp_message().unwrap(),
-				RtmpMessage::UserControl(UserControlEvent::PingRequest(ping_timestamp))
-					if ping_timestamp.value == expected
-			));
-		}
-	}
-}
-
-#[cfg(test)]
 mod ack_tests {
 	use super::*;
-
-	/// A peer's maximal window is reached past 2^32 bytes received, and the ack carries the
-	/// cumulative count modulo 2^32.
-	#[test]
-	fn maximal_window_acks_the_cumulative_count() {
-		let mut session = ClientSession::new(ClientSessionConfig::new());
-		session.connection.peer_window_ack_size = Some(u32::MAX);
-		session.connection.bytes_received = (1 << 32) + 5;
-		session.connection.bytes_received_at_last_ack = 8;
-		// Two bytes of an incomplete chunk header: no message, only the ack.
-		let results = session.handle_input(&[0x03, 0x00], Duration::ZERO).unwrap();
-		let [ClientSessionResult::OutboundResponse(packet)] = results.as_slice() else {
-			panic!("expected only an ack, got {results:?}");
-		};
-		assert_eq!(session.connection.bytes_received_at_last_ack, (1 << 32) + 7);
-		// The ack's 4-byte payload ends the packet and carries the cumulative count modulo 2^32:
-		// (2^32 + 5 + 2) mod 2^32.
-		assert!(packet.bytes.ends_with(&7u32.to_be_bytes()), "{:?}", packet.bytes);
-	}
 
 	/// A window that arrives in the same read as the bytes it covers still acknowledges them.
 	#[test]

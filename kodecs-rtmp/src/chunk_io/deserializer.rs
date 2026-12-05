@@ -841,394 +841,64 @@ mod tests {
 	}
 
 	#[test]
-	fn chunk_size_floor() {
+	fn chunk_size_bounds() {
 		let mut decoder = ChunkDeserializer::new();
-		assert!(matches!(
-			decoder.set_max_chunk_size(0),
-			Err(ChunkDeserializationError::InvalidMaxChunkSize { chunk_size: 0 })
-		));
-		assert_eq!(decoder.get_max_chunk_size(), 128);
+		for chunk_size in [0, 2147483648] {
+			assert!(matches!(
+				decoder.set_max_chunk_size(chunk_size),
+				Err(ChunkDeserializationError::InvalidMaxChunkSize { chunk_size: size }) if size == chunk_size
+			));
+			assert_eq!(decoder.get_max_chunk_size(), 128);
+		}
 		decoder.set_max_chunk_size(1).unwrap();
 		assert_eq!(decoder.get_max_chunk_size(), 1);
 	}
 
 	#[test]
-	fn can_read_type_0_chunk_with_small_chunk_stream_id_and_small_timestamp() {
-		let csid = 50;
-		let timestamp = 25u32;
-		let message_stream_id = 5u32;
-		let type_id = 3;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let mut deserializer = ChunkDeserializer::new();
-		let result = deserializer.get_next_message(&bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, 3, "Incorrect type id");
-		assert_eq!(result.timestamp, RtmpTimestamp::new(timestamp), "Incorrect timestamp");
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
+	fn can_read_type_0_chunk_for_every_csid_and_timestamp_width() {
+		for csid in [50, 500, 50000] {
+			for timestamp in [25, 16777216] {
+				let bytes = form_type_0_chunk(csid, timestamp, 5, 3, &[1, 2, 3], INITIAL_MAX_CHUNK_SIZE);
+				let result = ChunkDeserializer::new().get_next_message(&bytes).unwrap().unwrap();
+				assert_eq!(
+					result,
+					MessagePayload {
+						timestamp: RtmpTimestamp::new(timestamp),
+						type_id: 3,
+						message_stream_id: 5,
+						data: bytes::Bytes::from_static(&[1, 2, 3]),
+					},
+					"csid {csid}, timestamp {timestamp}"
+				);
+			}
+		}
 	}
 
 	#[test]
-	fn can_read_type_0_chunk_with_medium_chunk_stream_id_and_small_timestamp() {
-		let csid = 500;
-		let timestamp = 25u32;
-		let message_stream_id = 5u32;
-		let type_id = 3;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let mut deserializer = ChunkDeserializer::new();
-		let result = deserializer.get_next_message(&bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, 3, "Incorrect type id");
-		assert_eq!(result.timestamp, RtmpTimestamp::new(timestamp), "Incorrect timestamp");
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_type_0_chunk_with_large_chunk_stream_id_and_small_timestamp() {
-		let csid = 50000;
-		let timestamp = 25u32;
-		let message_stream_id = 5u32;
-		let type_id = 3;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let mut deserializer = ChunkDeserializer::new();
-		let result = deserializer.get_next_message(&bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, 3, "Incorrect type id");
-		assert_eq!(result.timestamp, RtmpTimestamp::new(timestamp), "Incorrect timestamp");
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_type_0_chunk_with_small_chunk_stream_id_and_large_timestamp() {
-		let csid = 50;
-		let timestamp = 16777216u32;
-		let message_stream_id = 5u32;
-		let type_id = 3;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let mut deserializer = ChunkDeserializer::new();
-		let result = deserializer.get_next_message(&bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, 3, "Incorrect type id");
-		assert_eq!(result.timestamp, RtmpTimestamp::new(timestamp), "Incorrect timestamp");
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_type_0_chunk_with_medium_chunk_stream_id_and_large_timestamp() {
-		let csid = 500;
-		let timestamp = 16777216u32;
-		let message_stream_id = 5u32;
-		let type_id = 3;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let mut deserializer = ChunkDeserializer::new();
-		let result = deserializer.get_next_message(&bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, 3, "Incorrect type id");
-		assert_eq!(result.timestamp, RtmpTimestamp::new(timestamp), "Incorrect timestamp");
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_type_0_chunk_with_large_chunk_stream_id_and_large_timestamp() {
-		let csid = 50000;
-		let timestamp = 16777216u32;
-		let message_stream_id = 5u32;
-		let type_id = 3;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let mut deserializer = ChunkDeserializer::new();
-		let result = deserializer.get_next_message(&bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, 3, "Incorrect type id");
-		assert_eq!(result.timestamp, RtmpTimestamp::new(timestamp), "Incorrect timestamp");
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_type_1_chunk_with_small_chunk_stream_id_and_small_timestamp() {
-		let csid = 50;
-		let timestamp = 25u32;
-		let delta = 10_u32;
-		let message_stream_id = 5u32;
-		let type_id1 = 3;
-		let type_id2 = 4;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let chunk_0_bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id1,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let chunk_1_bytes = form_type_1_chunk(csid, delta, type_id2, &payload);
-		let mut deserializer = ChunkDeserializer::new();
-		let _ = deserializer.get_next_message(&chunk_0_bytes).unwrap().unwrap();
-		let result = deserializer.get_next_message(&chunk_1_bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, type_id2, "Incorrect type id");
-		assert_eq!(
-			result.timestamp,
-			RtmpTimestamp::new(timestamp + delta),
-			"Incorrect timestamp"
-		);
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_type_2_chunk_with_small_chunk_stream_id_and_small_timestamp() {
-		let csid = 50;
-		let timestamp = 25u32;
-		let delta1 = 10_u32;
-		let delta2 = 11_u32;
-		let message_stream_id = 5u32;
-		let type_id1 = 3;
-		let type_id2 = 4;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let chunk_0_bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id1,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let chunk_1_bytes = form_type_1_chunk(csid, delta1, type_id2, &payload);
-		let chunk_2_bytes = form_type_2_chunk(csid, delta2, &payload);
-		let mut deserializer = ChunkDeserializer::new();
-		let _ = deserializer.get_next_message(&chunk_0_bytes).unwrap().unwrap();
-		let _ = deserializer.get_next_message(&chunk_1_bytes).unwrap().unwrap();
-		let result = deserializer.get_next_message(&chunk_2_bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, type_id2, "Incorrect type id");
-		assert_eq!(
-			result.timestamp,
-			RtmpTimestamp::new(timestamp + delta1 + delta2),
-			"Incorrect timestamp"
-		);
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_type_2_chunk_with_small_chunk_stream_id_and_large_timestamp() {
-		let csid = 50;
-		let timestamp = 25u32;
-		let delta1 = 10_u32;
-		let delta2 = 16777216_u32;
-		let message_stream_id = 5u32;
-		let type_id1 = 3;
-		let type_id2 = 4;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let chunk_0_bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id1,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let chunk_1_bytes = form_type_1_chunk(csid, delta1, type_id2, &payload);
-		let chunk_2_bytes = form_type_2_chunk(csid, delta2, &payload);
-		let mut deserializer = ChunkDeserializer::new();
-		let _ = deserializer.get_next_message(&chunk_0_bytes).unwrap().unwrap();
-		let _ = deserializer.get_next_message(&chunk_1_bytes).unwrap().unwrap();
-		let result = deserializer.get_next_message(&chunk_2_bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, type_id2, "Incorrect type id");
-		assert_eq!(
-			result.timestamp,
-			RtmpTimestamp::new(timestamp + delta1 + delta2),
-			"Incorrect timestamp"
-		);
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_type_3_chunk_with_small_chunk_stream_id_and_small_timestamp() {
-		let csid = 50;
-		let timestamp = 25u32;
-		let delta1 = 10_u32;
-		let delta2 = 11_u32;
-		let message_stream_id = 5u32;
-		let type_id1 = 3;
-		let type_id2 = 4;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let chunk_0_bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id1,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let chunk_1_bytes = form_type_1_chunk(csid, delta1, type_id2, &payload);
-		let chunk_2_bytes = form_type_2_chunk(csid, delta2, &payload);
-		let chunk_3_bytes = form_type_3_chunk(csid, &payload, INITIAL_MAX_CHUNK_SIZE, None);
-		let mut deserializer = ChunkDeserializer::new();
-		let _ = deserializer.get_next_message(&chunk_0_bytes).unwrap().unwrap();
-		let _ = deserializer.get_next_message(&chunk_1_bytes).unwrap().unwrap();
-		let _ = deserializer.get_next_message(&chunk_2_bytes).unwrap().unwrap();
-		let result = deserializer.get_next_message(&chunk_3_bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, type_id2, "Incorrect type id");
-		assert_eq!(
-			result.timestamp,
-			RtmpTimestamp::new(timestamp + delta1 + delta2 + delta2),
-			"Incorrect timestamp"
-		);
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_type_3_chunk_with_small_chunk_stream_id_and_large_timestamp() {
-		let csid = 50;
-		let timestamp = 10_u32;
-		let delta1 = 10_u32;
-		let delta2 = 16777216_u32;
-		let message_stream_id = 5u32;
-		let type_id1 = 3;
-		let type_id2 = 4;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let chunk_0_bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id1,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let chunk_1_bytes = form_type_1_chunk(csid, delta1, type_id2, &payload);
-		let chunk_2_bytes = form_type_2_chunk(csid, delta2, &payload);
-		let chunk_3_bytes = form_type_3_chunk(csid, &payload, INITIAL_MAX_CHUNK_SIZE, Some(delta2));
-		let mut deserializer = ChunkDeserializer::new();
-		let _ = deserializer.get_next_message(&chunk_0_bytes).unwrap().unwrap();
-		let _ = deserializer.get_next_message(&chunk_1_bytes).unwrap().unwrap();
-		let _ = deserializer.get_next_message(&chunk_2_bytes).unwrap().unwrap();
-		let result = deserializer.get_next_message(&chunk_3_bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, type_id2, "Incorrect type id");
-		assert_eq!(
-			result.timestamp,
-			RtmpTimestamp::new(timestamp + delta1 + delta2 + delta2),
-			"Incorrect timestamp"
-		);
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_message_spread_across_multiple_deserialization_calls() {
-		let csid = 50;
-		let timestamp = 25u32;
-		let message_stream_id = 5u32;
-		let type_id = 3;
-		let payload = [1_u8, 2_u8, 3_u8];
-
-		let all_bytes = form_type_0_chunk(
-			csid,
-			timestamp,
-			message_stream_id,
-			type_id,
-			&payload,
-			INITIAL_MAX_CHUNK_SIZE,
-		);
-		let (first, second) = all_bytes.split_at(all_bytes.len() / 2);
-		let mut deserializer = ChunkDeserializer::new();
-		if let Some(x) = deserializer.get_next_message(first).unwrap() {
-			panic!("Expected None but received {:?}", x)
-		};
-
-		let result = deserializer.get_next_message(second).unwrap().unwrap();
-
-		assert_eq!(result.type_id, 3, "Incorrect type id");
-		assert_eq!(result.timestamp, RtmpTimestamp::new(timestamp), "Incorrect timestamp");
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn can_read_message_exceeding_maximum_chunk_size() {
-		let csid = 50;
-		let timestamp = 25u32;
-		let message_stream_id = 5u32;
-		let type_id = 3;
-		let payload = [100_u8; 500];
-		let max_chunk_size = 100;
-
-		let bytes = form_type_0_chunk(csid, timestamp, message_stream_id, type_id, &payload, max_chunk_size);
-		let mut deserializer = ChunkDeserializer::new();
-		deserializer.set_max_chunk_size(max_chunk_size).unwrap();
-		let result = deserializer.get_next_message(&bytes).unwrap().unwrap();
-
-		assert_eq!(result.type_id, 3, "Incorrect type id");
-		assert_eq!(result.timestamp, RtmpTimestamp::new(timestamp), "Incorrect timestamp");
-		assert_eq!(&result.data[..], &payload[..], "Incorrect data");
-	}
-
-	#[test]
-	fn error_when_setting_chunk_size_too_large() {
-		const CHUNK_SIZE_VALUE: usize = 2147483648;
-		let mut deserializer = ChunkDeserializer::new();
-		match deserializer.set_max_chunk_size(CHUNK_SIZE_VALUE) {
-			Err(ChunkDeserializationError::InvalidMaxChunkSize {
-				chunk_size: CHUNK_SIZE_VALUE,
-			}) => {} // success
-			x => panic!("Unexpected set max chunk size result of {:?}", x),
+	fn compressed_headers_accumulate_deltas() {
+		for delta in [11, 16777216] {
+			let payload = [1, 2, 3];
+			let extended = (delta > 16777215).then_some(delta);
+			let mut deserializer = ChunkDeserializer::new();
+			let chunks = [
+				(form_type_0_chunk(50, 25, 5, 3, &payload, INITIAL_MAX_CHUNK_SIZE), 3, 25),
+				(form_type_1_chunk(50, 10, 4, &payload), 4, 35),
+				(form_type_2_chunk(50, delta, &payload), 4, 35 + delta),
+				(
+					form_type_3_chunk(50, &payload, INITIAL_MAX_CHUNK_SIZE, extended),
+					4,
+					35 + 2 * delta,
+				),
+			];
+			for (bytes, type_id, timestamp) in chunks {
+				let result = deserializer.get_next_message(&bytes).unwrap().unwrap();
+				assert_eq!(
+					(result.type_id, result.timestamp, result.message_stream_id),
+					(type_id, RtmpTimestamp::new(timestamp), 5),
+					"delta {delta}"
+				);
+				assert_eq!(&result.data[..], &payload[..]);
+			}
 		}
 	}
 

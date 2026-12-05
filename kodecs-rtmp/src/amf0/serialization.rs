@@ -58,149 +58,56 @@ fn write_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), Amf0Serializatio
 #[cfg(test)]
 mod tests {
 	use super::super::Amf0Value;
+	use super::super::deserialization::deserialize;
 	use super::super::errors::Amf0SerializationError;
 	use super::super::markers;
 	use super::serialize;
-	use byteorder::{BigEndian, WriteBytesExt};
 	use std::collections::HashMap;
 
 	#[test]
-	fn can_serialize_strict_array() {
-		let number: f64 = 332.0;
-
-		let value = Amf0Value::Number(number);
-
-		let input = vec![Amf0Value::StrictArray(vec![value])];
-
-		let result = serialize(&input).unwrap();
-
-		let mut expected = vec![];
-
-		expected.write_u8(markers::STRICT_ARRAY_MARKER).unwrap();
-		expected.write_u32::<BigEndian>(1).unwrap();
-		expected.write_u8(markers::NUMBER_MARKER).unwrap();
-		expected.write_f64::<BigEndian>(number).unwrap();
-
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_serialize_number() {
-		let number: f64 = 332.0;
-
-		let input = vec![Amf0Value::Number(number)];
-		let result = serialize(&input).unwrap();
-
-		let mut expected = vec![];
-		expected.write_u8(markers::NUMBER_MARKER).unwrap();
-		expected.write_f64::<BigEndian>(number).unwrap();
-
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_serialize_true_boolean() {
-		let input = vec![Amf0Value::Boolean(true)];
-		let result = serialize(&input).unwrap();
-
-		let mut expected = vec![];
-		expected.write_u8(markers::BOOLEAN_MARKER).unwrap();
-		expected.write_u8(1).unwrap();
-
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_serialize_false_boolean() {
-		let input = vec![Amf0Value::Boolean(false)];
-		let result = serialize(&input).unwrap();
-
-		let mut expected = vec![];
-		expected.write_u8(markers::BOOLEAN_MARKER).unwrap();
-		expected.write_u8(0).unwrap();
-
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_serialize_string() {
-		let value = "test";
-
-		let input = vec![Amf0Value::Utf8String(value.to_string())];
-		let result = serialize(&input).unwrap();
-
-		let mut expected = vec![];
-		expected.write_u8(markers::STRING_MARKER).unwrap();
-		expected.write_u16::<BigEndian>(value.len() as u16).unwrap();
-		expected.extend(value.as_bytes());
-
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_serialize_null() {
-		let input = vec![Amf0Value::Null];
-		let result = serialize(&input).unwrap();
-
-		let mut expected = vec![];
-		expected.write_u8(markers::NULL_MARKER).unwrap();
-
-		assert_eq!(result, expected);
-	}
-
-	#[test]
-	fn can_serialize_object() {
-		const NUMBER: f64 = 332.0;
-
-		let mut properties = HashMap::new();
-		properties.insert("test".to_string(), Amf0Value::Number(NUMBER));
-
-		let input = vec![Amf0Value::Object(properties)];
-		let result = serialize(&input).unwrap();
-
-		let mut expected = vec![];
-		expected.push(markers::OBJECT_MARKER);
-		expected.write_u16::<BigEndian>(4).unwrap();
-		expected.extend("test".as_bytes());
-		expected.push(markers::NUMBER_MARKER);
-		expected.write_f64::<BigEndian>(NUMBER).unwrap();
-		expected.write_u16::<BigEndian>(markers::UTF_8_EMPTY_MARKER).unwrap();
-		expected.push(markers::OBJECT_END_MARKER);
-
-		assert_eq!(result, expected);
+	fn values_round_trip_through_their_wire_bytes() {
+		let number = [&[markers::NUMBER_MARKER][..], &332f64.to_be_bytes()].concat();
+		let property = [&[0, 4][..], b"test", &number].concat();
+		for (value, bytes) in [
+			(Amf0Value::Number(332.0), number.clone()),
+			(Amf0Value::Boolean(true), vec![markers::BOOLEAN_MARKER, 1]),
+			(Amf0Value::Boolean(false), vec![markers::BOOLEAN_MARKER, 0]),
+			(
+				Amf0Value::Utf8String("test".into()),
+				[&[markers::STRING_MARKER, 0, 4][..], b"test"].concat(),
+			),
+			(Amf0Value::Null, vec![markers::NULL_MARKER]),
+			(Amf0Value::Undefined, vec![markers::UNDEFINED_MARKER]),
+			(
+				Amf0Value::Object(HashMap::from([("test".into(), Amf0Value::Number(332.0))])),
+				[
+					&[markers::OBJECT_MARKER][..],
+					&property,
+					&[0, 0, markers::OBJECT_END_MARKER],
+				]
+				.concat(),
+			),
+			(
+				Amf0Value::StrictArray(vec![Amf0Value::Number(332.0)]),
+				[&[markers::STRICT_ARRAY_MARKER, 0, 0, 0, 1][..], &number].concat(),
+			),
+		] {
+			assert_eq!(serialize(&vec![value.clone()]).unwrap(), bytes, "{value:?}");
+			assert_eq!(deserialize(&mut bytes.as_slice()).unwrap(), vec![value]);
+		}
 	}
 
 	#[test]
 	fn error_when_string_length_greater_than_u16() {
-		let mut value = String::new();
-		let max = (u16::MAX as u32) + 1;
-		for _ in 0..max {
-			value.push('a');
+		let long = "a".repeat(usize::from(u16::MAX) + 1);
+		for value in [
+			Amf0Value::Utf8String(long.clone()),
+			Amf0Value::Object(HashMap::from([(long, Amf0Value::Null)])),
+		] {
+			assert!(matches!(
+				serialize(&vec![value]),
+				Err(Amf0SerializationError::NormalStringTooLong)
+			));
 		}
-
-		let input = vec![Amf0Value::Utf8String(value)];
-		let result = serialize(&input);
-
-		assert!(matches!(result, Err(Amf0SerializationError::NormalStringTooLong)));
-	}
-
-	#[test]
-	fn error_when_property_name_length_greater_than_u16() {
-		let name = "a".repeat(usize::from(u16::MAX) + 1);
-		let properties = HashMap::from([(name, Amf0Value::Null)]);
-		let result = serialize(&vec![Amf0Value::Object(properties)]);
-
-		assert!(matches!(result, Err(Amf0SerializationError::NormalStringTooLong)));
-	}
-
-	#[test]
-	fn can_serialize_undefined() {
-		let input = vec![Amf0Value::Undefined];
-		let result = serialize(&input).unwrap();
-
-		let mut expected = vec![];
-		expected.write_u8(markers::UNDEFINED_MARKER).unwrap();
-
-		assert_eq!(result, expected);
 	}
 }
