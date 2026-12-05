@@ -62,7 +62,6 @@ impl Registry {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 
-	// TODO: add non-local version when we'll bind pw_thread_loop_start()
 	#[must_use = "Use the builder to register event callbacks"]
 	pub fn add_listener_local(&self) -> ListenerLocalBuilder<'_> {
 		ListenerLocalBuilder {

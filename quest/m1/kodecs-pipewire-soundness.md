@@ -32,8 +32,7 @@ are in [#115](https://github.com/moq-dev/kodecs/issues/115).
   buffer, its metadata (such as `Chunk`), and its payload must all stay valid
   for the whole Rust borrow, including across disconnect and renegotiation.
 - Local (`!Send`) callbacks run off their owning thread: process callbacks under
-  [`RT_PROCESS`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238013),
-  and every local callback once `ThreadLoop::start` runs the loop (Codex 2).
+  [`RT_PROCESS`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238013) (Codex 2).
 - Stream callbacks [reenter](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238051)
   their own `FnMut` and data (Codex 3), or
   [drop their own listener](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781238065)
@@ -47,9 +46,8 @@ are in [#115](https://github.com/moq-dev/kodecs/issues/115).
   borrowed user data, so PipeWire later dispatches with stale data. Any
   registration that can outlive its handle must require `'static` user data.
 - Proxies from `Registry::bind` and `Core::create_object_cstr` outlive their core (Codex 5).
-- [`ThreadLoop::wait`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4785675059),
-  `timed_wait`, `timed_wait_full`, `signal`, and `accept` run without proof the
-  caller holds that loop's lock, which PipeWire's wait protocol requires.
+
+The `thread_loop` module was deleted rather than fixed, since no consumer uses it.
 
 ## Plan
 
@@ -61,8 +59,7 @@ are in [#115](https://github.com/moq-dev/kodecs/issues/115).
   test in `src/tests.rs` for runtime behavior.
 - Prefer types that make misuse unrepresentable (listeners borrowing or owning
   their object, owned property snapshots, plane slices scoped to a mapping
-  that stays valid for the whole borrow, a lock-guard argument for waits, a
-  separate thread-safe callback API)
+  that stays valid for the whole borrow, a separate thread-safe callback API)
   over `unsafe` methods; use `unsafe` only where no safe shape fits.
 - moq-video's switch to `kodecs-pipewire` then needs source changes. The PR
   lists them for moq-dev/moq's `video-pipewire-kodecs` quest.

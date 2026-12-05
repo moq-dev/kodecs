@@ -13,7 +13,7 @@ bindgen --no-prepend-enum-name --no-doc-comments --no-layout-tests --with-derive
 # The client's table holds only the calls the safe wrappers make; loading requires every entry.
 symbols=$(grep -rhoE '\.pw_[a-z0-9_]+\)?\(' src --exclude sys.rs | tr -d '.()' | sort -u | paste -sd'|')
 bindgen --no-prepend-enum-name --no-doc-comments --no-layout-tests --clang-macro-fallback \
-  --allowlist-type 'pw_(buffer|context|core(|_info|_events|_methods)|loop|main_loop|thread_loop|metadata(|_events|_methods)|node(|_info|_events|_methods|_state)|permission|properties|proxy(|_events)|registry(|_events|_methods)|stream(|_control|_events|_flags|_state)|time)' \
+  --allowlist-type 'pw_(buffer|context|core(|_info|_events|_methods)|loop|main_loop|metadata(|_events|_methods)|node(|_info|_events|_methods|_state)|permission|properties|proxy(|_events)|registry(|_events|_methods)|stream(|_control|_events|_flags|_state)|time)' \
   --allowlist-var 'PW_(ID_.*|PERM_.*|VERSION_.*|KEY_.*|TYPE_INTERFACE_.*|(CORE|NODE)_CHANGE_MASK_.*)' \
   --allowlist-function "($symbols)" --dynamic-loading Symbols --dynamic-link-require-all --wrap-unsafe-ops \
   --blocklist-type 'spa_.*|timespec' --raw-line 'use crate::spa::sys::*;' \
