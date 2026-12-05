@@ -240,7 +240,7 @@ verify:
 		--target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
 # Prove kodecs-h264's scalar transforms, deblocking filter, and interpolation match the spec's
-# equations with Kani, in the flake's .#kani shell, `jobs` harnesses at once. Over an hour of
+# equations with Kani, in the flake's .#kani shell, `jobs` harnesses at once. Over two hours of
 # CPU, so the Nightly runs it rather than the merge queue. Kani's bundle is packaged for x86_64
 # Linux only, so elsewhere this skips, saying so.
 kani jobs="8":
