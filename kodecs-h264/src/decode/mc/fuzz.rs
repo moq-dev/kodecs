@@ -109,7 +109,7 @@ mod tests {
 	/// height with the tightest strides.
 	#[test]
 	fn regressions() {
-		// Like `mc::tests`, skip a CPU without AVX2; the fuzz target fails on one instead.
+		// Skip a CPU without AVX2; the fuzz target fails on one instead.
 		if [Set::Intrinsics, Set::Asm]
 			.into_iter()
 			.all(|set| Kernels::new(set).is_none())
