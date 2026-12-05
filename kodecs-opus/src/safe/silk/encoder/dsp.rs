@@ -10,7 +10,7 @@ use super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR};
 use super::MAX_SHAPE_LPC_ORDER;
 use crate::kernels::Isa;
 
-/// `SILK_MAX_ORDER_LPC`: the highest order Schur, Burg, and the inverse prediction gain take.
+/// `SILK_MAX_ORDER_LPC`: the highest order Schur and Burg take.
 const MAX_ORDER_LPC: usize = 24;
 /// `FIND_LPC_COND_FAC`: white noise added to Burg's correlations, relative to the energy.
 const FIND_LPC_COND_FAC: f32 = 1e-5;

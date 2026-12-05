@@ -13,7 +13,6 @@ pub(crate) struct Decoder<'a> {
 	/// Distance from the top of the current interval to the input value, minus one.
 	value: u32,
 	previous: u8,
-	corrupt: bool,
 }
 
 impl<'a> Decoder<'a> {
@@ -32,7 +31,6 @@ impl<'a> Decoder<'a> {
 			},
 			value: 0,
 			previous: 0,
-			corrupt: false,
 		};
 		decoder.previous = decoder.read_front();
 		decoder.value = decoder.state.width - 1 - (u32::from(decoder.previous) >> (SYMBOL_BITS - CODE_EXTRA));
@@ -118,7 +116,7 @@ impl<'a> Decoder<'a> {
 		unreachable!("an inverse CDF ends in zero");
 	}
 
-	/// Decode a uniform integer below `total`, latching an error on an invalid codeword.
+	/// Decode a uniform integer below `total`, clamping an invalid codeword to `total - 1`.
 	pub(crate) fn uint(&mut self, total: u32) -> u32 {
 		assert!(total > 1);
 		let raw_bits = ilog(total - 1).saturating_sub(UINT_BITS);
@@ -126,9 +124,6 @@ impl<'a> Decoder<'a> {
 		let high = symbol.index();
 		symbol.update(high..high + 1);
 		let value = (high << raw_bits) | self.bits(raw_bits);
-		if value >= total {
-			self.corrupt = true;
-		}
 		value.min(total - 1)
 	}
 
