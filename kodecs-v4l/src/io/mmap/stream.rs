@@ -45,9 +45,9 @@ impl Stream {
 		})
 	}
 
-	/// Sets a timeout of the v4l file handle.
+	/// Sets how long `next` waits for a frame, saturating at `poll`'s longest wait.
 	pub fn set_timeout(&mut self, duration: Duration) {
-		self.timeout = Some(crate::io::timeout_ms(duration));
+		self.timeout = Some(i32::try_from(duration.as_millis()).unwrap_or(i32::MAX));
 	}
 
 	fn buffer_desc(&self) -> v4l2_buffer {
@@ -180,12 +180,8 @@ impl<'b> CaptureStream<'b> for Stream {
 			State::Streaming { held: false } => {}
 		}
 
-		self.arena_index = CaptureStream::dequeue(self)?;
-
-		// The index used to access the buffer elements is given to us by v4l2, so we assume it
-		// will always be valid.
-		let bytes = self.arena.get(self.arena_index);
-		Ok((bytes, &self.metadata))
+		let index = CaptureStream::dequeue(self)?;
+		Ok((self.arena.get(index), &self.metadata))
 	}
 }
 
@@ -194,7 +190,6 @@ mod tests {
 	use std::time::Duration;
 
 	use super::*;
-	use crate::capability::Flags;
 
 	/// Against the kernel's `vivid` virtual driver, which nightly loads with
 	/// `modprobe vivid`; run with `just v4l2`.
@@ -219,7 +214,7 @@ mod tests {
 		#[test]
 		#[ignore = "requires the vivid kernel module (`sudo modprobe vivid`)"]
 		fn capture_streams_however_it_starts() {
-			let device = crate::io::vivid_node(Flags::VIDEO_CAPTURE);
+			let device = crate::io::vivid_node();
 			let mut stream = stream(&device, Type::VideoCapture);
 			capture(&mut stream);
 			stream.stop().expect("stop");
@@ -232,7 +227,7 @@ mod tests {
 		#[test]
 		#[ignore = "requires the vivid kernel module (`sudo modprobe vivid`)"]
 		fn capture_retries_a_timed_out_dequeue() {
-			let device = crate::io::vivid_node(Flags::VIDEO_CAPTURE);
+			let device = crate::io::vivid_node();
 			let mut stream = stream(&device, Type::VideoCapture);
 			stream.set_timeout(Duration::from_millis(1));
 			let (mut frames, mut timeouts) = (0, 0);

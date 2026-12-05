@@ -28,7 +28,7 @@ pub enum Type {
 }
 
 bitflags! {
-	#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+	#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 	pub struct Flags: u32 {
 		/// Buffer is mapped
 		const MAPPED                = 0x00000001;
@@ -68,12 +68,6 @@ bitflags! {
 		const LAST                  = 0x00100000;
 		/// request_fd is valid
 		const REQUEST_FD            = 0x00800000;
-	}
-}
-
-impl Default for Flags {
-	fn default() -> Self {
-		Flags::from(0)
 	}
 }
 

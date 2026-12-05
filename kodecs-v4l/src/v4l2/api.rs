@@ -5,23 +5,11 @@ use std::{io, path::Path};
 
 use crate::v4l2::vidioc;
 
-/// Opens the device node at `path`, closed when the returned fd drops.
+/// Opens the device node at `path` with `open(2)` `flags`, closed when the
+/// returned fd drops.
 ///
-/// In case of errors, the last OS error will be reported, aka errno on Linux.
-/// A path holding a NUL byte fails with [`io::ErrorKind::InvalidInput`].
-///
-/// # Arguments
-///
-/// * `path` - Path to the device node
-/// * `flags` - Open flags
-///
-/// # Example
-///
-/// ```
-/// use kodecs_v4l::v4l2;
-///
-/// let fd = v4l2::open("/dev/video0", libc::O_RDWR);
-/// ```
+/// Errors carry errno. A path holding a NUL byte fails with
+/// [`io::ErrorKind::InvalidInput`].
 pub fn open<P: AsRef<Path>>(path: P, flags: i32) -> io::Result<OwnedFd> {
 	let c_path = CString::new(path.as_ref().as_os_str().as_bytes())
 		.map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
@@ -38,12 +26,7 @@ pub fn open<P: AsRef<Path>>(path: P, flags: i32) -> io::Result<OwnedFd> {
 /// Calls the `ioctl` syscall.
 ///
 /// In case of errors, the last OS error will be reported, aka errno on Linux.
-///
-/// # Arguments
-///
-/// * `fd` - File descriptor
-/// * `request` - IO control code (see [`vidioc`])
-/// * `argp` - Pointer to memory region holding the argument type
+/// `request` is a [`vidioc`] code and `argp` points at its argument.
 ///
 /// # Safety
 ///
@@ -92,39 +75,9 @@ pub unsafe fn ioctl(
 ///
 /// In case of errors, the last OS error will be reported, aka errno on Linux.
 ///
-/// # Arguments
-///
-/// * `start` - Starting address of the new mapping, usually NULL
-/// * `length` - Length of the mapped region
-/// * `prot` - Desired memory protection of the mapped region
-/// * `flags` - Mapping flags
-/// * `fd` - File descriptor representing an opened device
-/// * `offset` - Offset in the source region, usually 0
-///
 /// # Safety
 ///
 /// Start must be a raw pointer. Thus, the entire function is unsafe.
-///
-/// # Example
-///
-/// ```
-/// use std::os::fd::AsRawFd;
-/// use std::ptr;
-/// use kodecs_v4l::v4l2;
-///
-/// let fd = v4l2::open("/dev/video0", libc::O_RDWR);
-/// if let Ok(fd) = fd {
-///     /* VIDIOC_REQBUFS */
-///     /* VIDIOC_QUERYBUF */
-///     let mapping_length: usize = 1000;
-///
-///     unsafe {
-///         let mapping = v4l2::mmap(ptr::null_mut(), mapping_length,
-///                                  libc::PROT_READ | libc::PROT_WRITE,
-///                                  libc::MAP_SHARED, fd.as_raw_fd(), 0);
-///     }
-/// }
-/// ```
 pub unsafe fn mmap(
 	start: *mut std::os::raw::c_void,
 	length: usize,
@@ -145,38 +98,9 @@ pub unsafe fn mmap(
 ///
 /// In case of errors, the last OS error will be reported, aka errno on Linux.
 ///
-/// # Arguments
-///
-/// * `start` - Starting address of the mapping
-/// * `length` - Length of the mapped region
-///
 /// # Safety
 ///
 /// Start must be a raw pointer. Thus, the entire function is unsafe.
-///
-/// # Example
-///
-/// ```
-/// use std::os::fd::AsRawFd;
-/// use std::ptr;
-/// use kodecs_v4l::v4l2;
-///
-/// let fd = v4l2::open("/dev/video0", libc::O_RDWR);
-/// if let Ok(fd) = fd {
-///     /* VIDIOC_REQBUFS */
-///     /* VIDIOC_QUERYBUF */
-///     let mapping_length: usize = 1000;
-///
-///     unsafe {
-///         let mapping = v4l2::mmap(ptr::null_mut(), mapping_length,
-///                                  libc::PROT_READ | libc::PROT_WRITE,
-///                                  libc::MAP_SHARED, fd.as_raw_fd(), 0);
-///         if let Ok(mapping) = mapping {
-///             v4l2::munmap(mapping, mapping_length).unwrap();
-///         }
-///     }
-/// }
-/// ```
 pub unsafe fn munmap(start: *mut std::os::raw::c_void, length: usize) -> io::Result<()> {
 	let ret = unsafe { libc::munmap(start, length) };
 	if ret == -1 {

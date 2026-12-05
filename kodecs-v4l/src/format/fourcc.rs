@@ -7,30 +7,16 @@ pub struct FourCC {
 }
 
 impl FourCC {
-	/// Returns a pixelformat as four character code
-	///
-	/// # Arguments
-	///
-	/// * `repr` - Four characters as raw bytes
-	///
-	/// # Example
-	///
-	/// ```
-	/// use kodecs_v4l::format::FourCC;
-	/// let fourcc = FourCC::new(b"YUYV");
-	/// ```
+	/// A pixelformat from its four characters, such as `b"YUYV"`.
 	pub fn new(repr: &[u8; 4]) -> FourCC {
 		FourCC { repr: *repr }
 	}
 }
 
 impl fmt::Display for FourCC {
+	/// Writes nothing for a code that isn't UTF-8.
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let string = str::from_utf8(&self.repr);
-		if let Ok(string) = string {
-			write!(f, "{}", string)?;
-		}
-		Ok(())
+		f.write_str(str::from_utf8(&self.repr).unwrap_or_default())
 	}
 }
 

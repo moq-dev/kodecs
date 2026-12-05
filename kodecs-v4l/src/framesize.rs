@@ -11,11 +11,9 @@ pub enum FrameSizeEnum {
 impl fmt::Display for FrameSizeEnum {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
-			FrameSizeEnum::Discrete(val) => write!(f, "Discrete({})", val)?,
-			FrameSizeEnum::Stepwise(val) => write!(f, "Stepwise({})", val)?,
+			FrameSizeEnum::Discrete(val) => write!(f, "Discrete({val})"),
+			FrameSizeEnum::Stepwise(val) => write!(f, "Stepwise({val})"),
 		}
-
-		Ok(())
 	}
 }
 
@@ -59,8 +57,7 @@ pub struct Discrete {
 
 impl fmt::Display for Discrete {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "{}x{}", self.width, self.height)?;
-		Ok(())
+		write!(f, "{}x{}", self.width, self.height)
 	}
 }
 
@@ -86,7 +83,6 @@ impl fmt::Display for Stepwise {
 			f,
 			"{}x{} - {}x{} with step {}/{}",
 			self.min_width, self.min_height, self.max_width, self.max_height, self.step_width, self.step_height,
-		)?;
-		Ok(())
+		)
 	}
 }

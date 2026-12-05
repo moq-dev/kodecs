@@ -24,20 +24,7 @@ pub struct Format {
 }
 
 impl Format {
-	/// Returns a capture format
-	///
-	/// # Arguments
-	///
-	/// * `width` - Width in pixels
-	/// * `height` - Height in pixels
-	/// * `fourcc` - Four character code (pixelformat)
-	///
-	/// # Example
-	///
-	/// ```
-	/// use kodecs_v4l::{Format, FourCC};
-	/// let fmt = Format::new(640, 480, FourCC::new(b"YUYV"));
-	/// ```
+	/// A capture format request; the driver fills in stride and size.
 	pub const fn new(width: u32, height: u32, fourcc: FourCC) -> Self {
 		Format {
 			width,
