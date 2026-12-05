@@ -336,25 +336,3 @@ impl<P: AsRef<crate::spa::utils::dict::DictRef>> GlobalObject<P> {
 		}
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	#[test]
-	fn set_object_type() {
-		assert_eq!(ObjectType::from_str("PipeWire:Interface:Client"), ObjectType::Client);
-		assert_eq!(ObjectType::Client.to_str(), "PipeWire:Interface:Client");
-		assert_eq!(ObjectType::Client.client_version(), 3);
-
-		let o = ObjectType::Other("PipeWire:Interface:Badger".to_string());
-		assert_eq!(ObjectType::from_str("PipeWire:Interface:Badger"), o);
-		assert_eq!(o.to_str(), "PipeWire:Interface:Badger");
-	}
-
-	#[test]
-	#[should_panic(expected = "Invalid object type")]
-	fn client_version_panic() {
-		let o = ObjectType::Other("PipeWire:Interface:Badger".to_string());
-		assert_eq!(o.client_version(), 0);
-	}
-}

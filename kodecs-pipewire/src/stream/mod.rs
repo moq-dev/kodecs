@@ -102,17 +102,17 @@ impl Time {
 		self.0.queued
 	}
 
-	/// Extra frames buffered in the resampler. Since PipeWire 0.3.50.
+	/// Extra frames buffered in the resampler.
 	pub fn buffered(&self) -> u64 {
 		self.0.buffered
 	}
 
-	/// Number of buffers currently queued. Since PipeWire 0.3.50.
+	/// Number of buffers currently queued.
 	pub fn queued_buffers(&self) -> u32 {
 		self.0.queued_buffers
 	}
 
-	/// Number of buffers available to dequeue. Since PipeWire 0.3.50.
+	/// Number of buffers available to dequeue.
 	pub fn avail_buffers(&self) -> u32 {
 		self.0.avail_buffers
 	}
@@ -120,18 +120,16 @@ impl Time {
 
 impl Debug for Time {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		let mut s = f.debug_struct("Time");
-		s.field("now", &self.now())
+		f.debug_struct("Time")
+			.field("now", &self.now())
 			.field("rate", &self.rate())
 			.field("ticks", &self.ticks())
 			.field("delay", &self.delay())
-			.field("queued", &self.queued());
-
-		s.field("buffered", &self.buffered())
+			.field("queued", &self.queued())
+			.field("buffered", &self.buffered())
 			.field("queued_buffers", &self.queued_buffers())
-			.field("avail_buffers", &self.avail_buffers());
-
-		s.finish()
+			.field("avail_buffers", &self.avail_buffers())
+			.finish()
 	}
 }
 
@@ -366,9 +364,6 @@ impl Stream {
 	/// meaningful when used together with `now`: use `pw_stream_get_nsec()` to
 	/// get the current timestamp and interpolate.
 	///
-	/// Uses `pw_stream_get_time_n()`, which also populates the `buffered`,
-	/// `queued_buffers`, and `avail_buffers` fields.
-	///
 	/// This function is RT-safe.
 	pub fn time(&self) -> Result<Time, Error> {
 		unsafe {
@@ -384,9 +379,6 @@ impl Stream {
 			Ok(Time(time.assume_init()))
 		}
 	}
-
-	// TODO: pw_stream_get_core()
-	// TODO: pw_stream_get_nsec() (since PipeWire 1.1.0, needs v1_1 feature)
 }
 
 /// The C array of pod pointers: `&Pod` is a fat pointer over the pod's bytes.

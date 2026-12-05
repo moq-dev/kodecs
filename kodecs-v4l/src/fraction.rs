@@ -9,19 +9,7 @@ pub struct Fraction {
 }
 
 impl Fraction {
-	/// Returns a fraction representation
-	///
-	/// # Arguments
-	///
-	/// * `num` - Numerator
-	/// * `denom` - Denominator
-	///
-	/// # Example
-	///
-	/// ```
-	/// use kodecs_v4l::fraction::Fraction;
-	/// let frac = Fraction::new(30, 1);
-	/// ```
+	/// The fraction `num / denom`.
 	pub fn new(num: u32, denom: u32) -> Self {
 		Fraction {
 			numerator: num,

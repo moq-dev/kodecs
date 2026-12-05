@@ -74,7 +74,6 @@ pub use loader::{LoadError, load};
 	non_upper_case_globals,
 	non_camel_case_types,
 	non_snake_case,
-	dead_code,
 	clippy::all,
 	reason = "names and table from the C headers"
 )]
