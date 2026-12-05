@@ -240,14 +240,7 @@ impl First {
 #[cfg(test)]
 mod tests {
 	use super::*;
-
-	fn fixture(name: &str) -> Vec<u8> {
-		std::fs::read(format!(
-			"{}/../kodecs-h264/tests/data/{name}",
-			env!("CARGO_MANIFEST_DIR")
-		))
-		.unwrap()
-	}
+	use crate::fixture;
 
 	/// Each fixture splits into one access unit a picture, which together cover the stream.
 	#[test]
