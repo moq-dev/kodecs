@@ -164,11 +164,43 @@ impl Session {
 		resource_to_register: *mut c_void,
 		pitch: u32,
 	) -> Result<RegisteredResource<T>, EncodeError> {
+		// SAFETY: the caller guarantees storage for the configured session dimensions.
+		unsafe {
+			self.register_generic_resource_with_height(marker, resource_type, resource_to_register, pitch, self.height)
+		}
+	}
+
+	/// Registers an external surface whose allocated height can exceed the encoded picture height.
+	/// For NV12, the chroma plane starts after `allocation_height` rows of `pitch` bytes.
+	///
+	/// # Safety
+	///
+	/// The requirements of [`Session::register_generic_resource`] apply to the full allocation,
+	/// including any padded luma rows and the backing storage for all chroma planes.
+	///
+	/// # Errors
+	///
+	/// Returns [`ErrorKind::InvalidParam`] for an allocation shorter than the encoded picture,
+	/// or a driver error if registration or mapping fails.
+	pub unsafe fn register_generic_resource_with_height<T>(
+		&self,
+		marker: T,
+		resource_type: NV_ENC_INPUT_RESOURCE_TYPE,
+		resource_to_register: *mut c_void,
+		pitch: u32,
+		allocation_height: u32,
+	) -> Result<RegisteredResource<T>, EncodeError> {
+		if allocation_height < self.height {
+			return Err(EncodeError::new(
+				ErrorKind::InvalidParam,
+				Some("allocation shorter than the encoded picture".into()),
+			));
+		}
 		let mut params = NV_ENC_REGISTER_RESOURCE {
 			version: NV_ENC_REGISTER_RESOURCE_VER,
 			resourceType: resource_type,
 			width: self.width,
-			height: self.height,
+			height: allocation_height,
 			pitch,
 			resourceToRegister: resource_to_register,
 			bufferFormat: self.buffer_format,
