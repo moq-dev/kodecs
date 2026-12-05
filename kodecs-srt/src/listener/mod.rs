@@ -90,29 +90,15 @@ impl MultiplexListener {
 
 	pub fn handle_input(&mut self, now: Instant, input: Input) -> Action<'_> {
 		match input {
-			Input::Packet(packet) => self.handle_input_packet(now, packet),
-			Input::AccessResponse(response) => self.handle_input_access_response(now, response),
+			Input::Packet(Ok(packet)) => self.handle_packet(now, packet),
+			Input::Packet(Err(error)) => self.handle_packet_receive_error(now, error),
+			Input::AccessResponse(Some((session_id, response))) => {
+				self.handle_access_control_response(now, session_id, response)
+			}
+			Input::AccessResponse(None) => Action::Close,
 			Input::Timer => self.handle_timer(now),
 			Input::Success(result_of) => self.handle_success(now, result_of),
 			Input::Failure(result_of) => self.handle_failure(now, result_of),
-		}
-	}
-
-	fn handle_input_packet(&mut self, now: Instant, packet: ReceivePacketResult) -> Action<'_> {
-		match packet {
-			Ok(packet) => self.handle_packet(now, packet),
-			Err(error) => self.handle_packet_receive_error(now, error),
-		}
-	}
-
-	fn handle_input_access_response(
-		&mut self,
-		now: Instant,
-		response: Option<(SessionId, AccessControlResponse)>,
-	) -> Action<'_> {
-		match response {
-			Some((session_id, response)) => self.handle_access_control_response(now, session_id, response),
-			None => self.handle_close(),
 		}
 	}
 
@@ -192,11 +178,13 @@ impl MultiplexListener {
 					info: HandshakeVsInfo::V5(HsV5Info::default()),
 					..shake.clone()
 				};
-				let settings = self.settings.copy_randomize();
+				let settings = ConnInitSettings {
+					local_sockid: rand::random(),
+					..self.settings.clone()
+				};
 				let local_sockid = settings.local_sockid;
 				let listen = Listen::concluding(
 					settings,
-					true,
 					from,
 					cookie,
 					induction_response(&self.settings, timestamp, induction, cookie),
@@ -217,7 +205,7 @@ impl MultiplexListener {
 					cookie,
 					cookie_expiry,
 					id: session_id,
-					state: SessionState::new_pending(listen),
+					state: SessionState::Pending(listen),
 					last_seen: now,
 				};
 				let action = session.state.handle_packet(now, session_id, (packet, from));
@@ -344,8 +332,6 @@ impl MultiplexListener {
 		if self.stats_timer.check_expired(now).is_some() {
 			Action::UpdateStatistics(&self.stats)
 		} else {
-			// TODO: create an action that returns an action with an Iterator that ticks time forward
-			//  for all the sessions, yielding the results to the I/O loop
 			Action::WaitForInput
 		}
 	}
@@ -410,13 +396,8 @@ impl MultiplexListener {
 				Action::WaitForInput
 			}
 			DelegatePacket(id) if self.session(id, now).is_some() => Action::DropConnection(id),
-			// TODO: stats? anything else?
 			_ => Action::WaitForInput,
 		}
-	}
-
-	fn handle_close(&mut self) -> Action<'_> {
-		Action::Close
 	}
 
 	fn debug(&self, now: Instant, tag: &str, detail: &impl Debug) {

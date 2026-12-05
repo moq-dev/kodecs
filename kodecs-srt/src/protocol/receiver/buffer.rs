@@ -136,7 +136,6 @@ impl ReceiveBuffer {
 	) -> Self {
 		Self {
 			tsbpd_latency,
-			// TODO: perhaps make this configurable
 			tsbpd_tolerance: Duration::from_millis(5),
 			too_late_packet_drop,
 			discarding_fragments: false,

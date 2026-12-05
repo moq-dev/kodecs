@@ -29,7 +29,6 @@ impl SynchronizedRemoteClock {
 
 	pub(super) fn new(now: Instant) -> Self {
 		Self {
-			// TODO: Drift deviation tolerance should be parameterized.
 			//       It wasn't in the reference implementation, but I added it because the reference
 			//       implementation is susceptible to invalid clock adjustments during periods of
 			//       acute network latency
