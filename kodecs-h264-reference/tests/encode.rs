@@ -82,11 +82,7 @@ fn x264_baseline() {
 				reconstruct: true,
 			};
 			let encoder = x264::Encoder::new(&settings(source, 1), config).unwrap();
-			assert!(
-				check(source, encoder).unwrap(),
-				"{}: outside `in_main`",
-				source.name
-			);
+			assert!(check(source, encoder).unwrap(), "{}: outside `in_main`", source.name);
 		}
 	}
 }
@@ -127,11 +123,7 @@ fn x264_threads() {
 				reconstruct: true,
 			};
 			let encoder = x264::Encoder::new(&settings(source, 4), config).unwrap();
-			assert!(
-				check(source, encoder).unwrap(),
-				"{}: outside `in_main`",
-				source.name
-			);
+			assert!(check(source, encoder).unwrap(), "{}: outside `in_main`", source.name);
 		}
 	}
 }
@@ -142,11 +134,7 @@ fn openh264() {
 	for source in sources() {
 		for threads in [1, 4] {
 			let encoder = openh264::Encoder::new(&settings(source, threads)).unwrap();
-			assert!(
-				check(source, encoder).unwrap(),
-				"{}: outside `in_main`",
-				source.name
-			);
+			assert!(check(source, encoder).unwrap(), "{}: outside `in_main`", source.name);
 		}
 	}
 }
