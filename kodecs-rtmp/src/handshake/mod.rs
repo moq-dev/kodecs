@@ -555,7 +555,11 @@ mod tests {
 
 		assert_eq!(p1_response.len(), 1536, "Expected 1536 bytes as p1 response");
 		// The original-handshake fallback would echo C1; FP9 answers with a signed P2.
-		assert_ne!(p1_response[..], JWPLAYER_C1[..], "Expected the FP9 digest to be recognized");
+		assert_ne!(
+			p1_response[..],
+			JWPLAYER_C1[..],
+			"Expected the FP9 digest to be recognized"
+		);
 		assert_eq!(handshake.current_stage, Stage::WaitingForPacket2);
 
 		let remaining_bytes = match handshake.process_bytes(&s0_and_s1[1..]) {
