@@ -16,12 +16,13 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     if: github.repository == 'moq-dev/kodecs'
-    runs-on: ubuntu-24.04-arm
+    # kernels compares the x86_64 SIMD kernels with their scalar twins, so it needs x86_64.
+    runs-on: ${{ matrix.target == 'kernels' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        target: [amf0, h265, opus_decode, session, srt_connection, srt_listener, srt_packet, stream]
+        target: [amf0, differential, h265, kernels, opus_decode, session, srt_connection, srt_listener, srt_packet, stream]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

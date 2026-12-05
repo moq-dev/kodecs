@@ -122,9 +122,10 @@ h264-HPCVNL_BRCM_A	c10d99f463417a75e0e21b7435f6c0755b2d332b214b0871b79de990d179a
 #
 # The raw sources, 60 frames each at 1080p and 720p as y4m, which the encoders below read:
 # camera, from the short film "Tears of Steel", (CC) Blender Foundation | mango.blender.org,
-# under CC BY 3.0; screen, a capture recorded for these clips, under CC0 1.0.
+# under CC BY 3.0; screen (an editor) and slides, captures recorded for these clips, under CC0 1.0.
 source-camera	9da6f337215eecb0d80cc265cf016bd0007d9560cecb609f46100b01b84aec8d	https://f005.backblazeb2.com/file/kodecs-moq-dev/9da6f337215eecb0d80cc265cf016bd0007d9560cecb609f46100b01b84aec8d/camera.tar.gz
 source-screen	c1f4122188e363add7cad9ccb051c30997b384ceecc8d442418c1b5594333030	https://f005.backblazeb2.com/file/kodecs-moq-dev/c1f4122188e363add7cad9ccb051c30997b384ceecc8d442418c1b5594333030/screen.tar.gz
+source-slides	caad07312ecdd59f9a5be59a3de463d2c9a4521ee2a3bc1d1e8731b53185ada0	https://f005.backblazeb2.com/file/kodecs-moq-dev/caad07312ecdd59f9a5be59a3de463d2c9a4521ee2a3bc1d1e8731b53185ada0/slides.tar.gz
 
 # Each source encoded as 720p and 1080p live streams, <encoder>-<source>-<variant>, as
 # kodecs-h264-harness/clips/encode.sh says.

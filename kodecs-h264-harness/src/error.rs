@@ -12,7 +12,16 @@ pub enum Error {
 	#[error("decoder: {0}")]
 	Decoder(Box<dyn std::error::Error + Send + Sync>),
 
-	/// A decoder output a picture outside the scope it was given, such as 4:2:2 or 10-bit.
+	/// The encoder under test failed.
+	#[error("encoder: {0}")]
+	Encoder(Box<dyn std::error::Error + Send + Sync>),
+
+	/// Measuring quality failed.
+	#[error("measuring quality: {0}")]
+	Measure(Box<dyn std::error::Error + Send + Sync>),
+
+	/// A codec was given or output something outside the scope it was given, such as a 4:2:2
+	/// picture, or an encoder an access unit out of order.
 	#[error("unsupported picture: {0}")]
 	Unsupported(String),
 

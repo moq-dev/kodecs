@@ -2,10 +2,9 @@
 //! intrinsics, and AVX2 `global_asm!`.
 //!
 //! Every kernel has the same memory contract, which [`super::filter`] states and Verus proves
-//! each of this crate's calls through it meets (a direct call, as in `mc_bench`, must meet it
-//! itself): with `src` at the block's top-left integer sample G, it reads rows -2 to
-//! `h + 2` and columns -2 to `w + 2` around the block, and writes `h` rows of `w` bytes from
-//! `dst`, `dst_stride` apart. The SIMD kernels take only `w == 16`.
+//! each of this crate's calls through it meets: with `src` at the block's top-left integer
+//! sample G, it reads rows -2 to `h + 2` and columns -2 to `w + 2` around the block, and writes
+//! `h` rows of `w` bytes from `dst`, `dst_stride` apart. The SIMD kernels take only `w == 16`.
 
 /// The 6-tap filter (1, -5, 20, 20, -5, 1) at `src[i]`, unrounded: `b1` and `h1` in 8-4 and 8-5.
 #[inline(always)]
@@ -203,18 +202,43 @@ pub mod intrinsics {
 /// # Safety
 /// Each needs AVX2, the module's memory contract, and `h > 0`: a loop runs its first row before
 /// testing the count.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+// Kani cannot compile `global_asm!`, and proves only the scalar twins.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", not(kani)))]
 pub mod asm {
 	unsafe extern "sysv64" {
-		/// The horizontal half samples b of a 16-wide block.
-		#[link_name = "kodecs_h264_spike_h16_avx2"]
-		pub fn h16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize);
-		/// The vertical half samples h of a 16-wide block.
-		#[link_name = "kodecs_h264_spike_v16_avx2"]
-		pub fn v16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize);
-		/// The center half samples j of a 16-wide block.
-		#[link_name = "kodecs_h264_spike_hv16_avx2"]
-		pub fn hv16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize);
+		#[link_name = "kodecs_h264_h16_avx2"]
+		fn h16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize);
+		#[link_name = "kodecs_h264_v16_avx2"]
+		fn v16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize);
+		#[link_name = "kodecs_h264_hv16_avx2"]
+		fn hv16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize);
+	}
+
+	/// The horizontal half samples b of a 16-wide block.
+	///
+	/// # Safety
+	/// AVX2, the module's memory contract, and `h > 0`.
+	pub unsafe fn h16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
+		// SAFETY: the caller's contract is the kernel's.
+		unsafe { h16_avx2(dst, dst_stride, src, src_stride, h) }
+	}
+
+	/// The vertical half samples h of a 16-wide block.
+	///
+	/// # Safety
+	/// AVX2, the module's memory contract, and `h > 0`.
+	pub unsafe fn v16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
+		// SAFETY: the caller's contract is the kernel's.
+		unsafe { v16_avx2(dst, dst_stride, src, src_stride, h) }
+	}
+
+	/// The center half samples j of a 16-wide block.
+	///
+	/// # Safety
+	/// AVX2, the module's memory contract, and `h > 0`.
+	pub unsafe fn hv16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
+		// SAFETY: the caller's contract is the kernel's.
+		unsafe { hv16_avx2(dst, dst_stride, src, src_stride, h) }
 	}
 
 	// rdi = dst, rsi = dst_stride, rdx = src (the block's G), rcx = src_stride, r8 = h > 0.
@@ -258,9 +282,9 @@ pub mod asm {
 	.endm
 
 	.p2align 4
-	.globl kodecs_h264_spike_h16_avx2
-	.type kodecs_h264_spike_h16_avx2, @function
-kodecs_h264_spike_h16_avx2:
+	.globl kodecs_h264_h16_avx2
+	.type kodecs_h264_h16_avx2, @function
+kodecs_h264_h16_avx2:
 		CONSTANTS
 		mov eax, 16
 		vmovd xmm13, eax
@@ -274,12 +298,12 @@ kodecs_h264_spike_h16_avx2:
 		jnz 2b
 		vzeroupper
 		ret
-	.size kodecs_h264_spike_h16_avx2, . - kodecs_h264_spike_h16_avx2
+	.size kodecs_h264_h16_avx2, . - kodecs_h264_h16_avx2
 
 	.p2align 4
-	.globl kodecs_h264_spike_v16_avx2
-	.type kodecs_h264_spike_v16_avx2, @function
-kodecs_h264_spike_v16_avx2:
+	.globl kodecs_h264_v16_avx2
+	.type kodecs_h264_v16_avx2, @function
+kodecs_h264_v16_avx2:
 		CONSTANTS
 		mov eax, 16
 		vmovd xmm13, eax
@@ -299,13 +323,13 @@ kodecs_h264_spike_v16_avx2:
 		jnz 2b
 		vzeroupper
 		ret
-	.size kodecs_h264_spike_v16_avx2, . - kodecs_h264_spike_v16_avx2
+	.size kodecs_h264_v16_avx2, . - kodecs_h264_v16_avx2
 
 	// ymm0 to ymm5 hold the unrounded horizontal sums of rows y - 2 to y + 3.
 	.p2align 4
-	.globl kodecs_h264_spike_hv16_avx2
-	.type kodecs_h264_spike_hv16_avx2, @function
-kodecs_h264_spike_hv16_avx2:
+	.globl kodecs_h264_hv16_avx2
+	.type kodecs_h264_hv16_avx2, @function
+kodecs_h264_hv16_avx2:
 		CONSTANTS
 		// Word pairs (1, -5), (20, 20), and (-5, 1), and 512 in each dword.
 		mov eax, 0xfffb0001
@@ -371,7 +395,7 @@ kodecs_h264_spike_hv16_avx2:
 		jnz 2b
 		vzeroupper
 		ret
-	.size kodecs_h264_spike_hv16_avx2, . - kodecs_h264_spike_hv16_avx2
+	.size kodecs_h264_hv16_avx2, . - kodecs_h264_hv16_avx2
 	"#
 	);
 }

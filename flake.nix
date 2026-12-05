@@ -119,14 +119,16 @@
             '';
           };
 
-        # kodecs-h264-reference's OpenH264 and FFmpeg, kept out of the default shell so only the
-        # jobs that decode with them build OpenH264, which no binary cache holds.
+        # kodecs-h264-reference's OpenH264, FFmpeg, x264, and libvmaf, kept out of the default shell
+        # so only the jobs that run them build OpenH264, which no binary cache holds.
         reference-shell =
           extraPackages:
           (dev-shell (
             [
-              # libavcodec, bound with bindgen, which needs libclang.
+              # libavcodec, x264, and libvmaf, bound with bindgen, which needs libclang.
               pkgs.ffmpeg-headless
+              pkgs.x264
+              pkgs.libvmaf
               pkgs.pkg-config
               pkgs.rustPlatform.bindgenHook
             ]
@@ -174,6 +176,25 @@
               '';
             };
 
+        # `just kani`'s Kani and its pinned nightly (nix/kani.nix), apart from the default
+        # shell as Verus is. Kani's bundle ships for x86_64 Linux here; elsewhere the shell
+        # refuses to start.
+        devShells.kani =
+          if system == "x86_64-linux" then
+            let
+              kani = pkgs.callPackage ./nix/kani.nix { inherit (pkgs) rust-bin; };
+            in
+            pkgs.mkShell {
+              packages = [ kani ];
+            }
+          else
+            pkgs.mkShell {
+              shellHook = ''
+                echo "the .#kani shell needs x86_64 Linux, which nix/kani.nix packages" >&2
+                exit 1
+              '';
+            };
+
         # `just vaapi`'s libva, VA-API drivers, and FFmpeg, from nixpkgs because a
         # distro's may leave H.264 and H.265 out (Fedora's Mesa and FFmpeg do), and
         # the shell's loader cannot dlopen a non-NixOS host's libva anyway.
@@ -202,7 +223,7 @@
             };
 
         # kodecs-h264-harness/clips/'s x264, FFmpeg with every hardware encoder its platform has,
-        # and on Linux the virtual display the screen capture is recorded on. Pinned, so the x264
+        # and on Linux the virtual display the screen captures are recorded on. Pinned, so the x264
         # clips re-encode byte for byte.
         devShells.clips = pkgs.mkShell {
           packages = [
@@ -213,6 +234,7 @@
             pkgs.xorg-server
             pkgs.xterm
             pkgs.xdotool
+            pkgs.feh
             pkgs.vim
           ];
           env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

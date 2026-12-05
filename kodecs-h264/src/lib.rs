@@ -1,7 +1,8 @@
 #![warn(missing_docs)]
 
 //! H.264 bitstream syntax: NAL units, sequence parameter sets with their VUI and HRD, picture
-//! parameter sets, and slice headers, read and written.
+//! parameter sets, and slice headers, read and written, and a [`Decoder`] for Main profile
+//! streams.
 //!
 //! Section numbers refer to ITU-T H.264 (08/2024). The parsers take frames and fields (PAFF and
 //! MBAFF), 4:0:0 to 4:4:4, and bit depths up to 14, as timestamp derivation and remuxing need.
@@ -11,6 +12,12 @@
 //! [`Sps::check_decoder_scope`] tells a decoder whether a sequence is progressive 8-bit 4:2:0
 //! within its level. [`SpsMetadata`] reads catalog fields from any SPS, keeping them when its
 //! VUI is damaged.
+//!
+//! The [`Decoder`] takes progressive 8-bit 4:2:0 Main profile streams (CAVLC and CABAC; I, P,
+//! and B slices; weighted prediction), returning [`Picture`]s in output order, and refuses
+//! others, such as High profile's 8x8 transform, with [`Error::Unsupported`]. It decodes the
+//! base layer of an SVC or MVC stream, skipping the extensions' NAL units as the spec has a
+//! decoder without them do.
 //!
 //! ```
 //! // libx264's Constrained Baseline SPS for 64x64 pictures at 30 fps.
@@ -26,11 +33,13 @@
 //! # Ok::<(), kodecs_h264::Error>(())
 //! ```
 
+mod decode;
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub mod fuzz;
 mod syntax;
 
+pub use decode::{Decoder, Picture, PlaneRef};
 pub use syntax::*;
 
 #[cfg(test)]

@@ -8,9 +8,9 @@ Run the `deps` audit: `quest audit deps` prints what it checks, what each findin
 
 Baseline: 2026-11-30. Compare Cargo releases against the resolved versions in
 `Cargo.lock` and check the standalone H.264 and RTMP fuzz manifests separately.
-Use GitHub tag SHAs to compare workflow pins, and official release pages for
-libopus and the NVIDIA Video Codec SDK. Read the existing vendor-sync quests
-before planning ports. Compare the Rust build pin with moq-dev/moq's for shared
+Use GitHub tag SHAs to compare workflow pins. Leave libopus, the NVIDIA Video
+Codec SDK, and every forked upstream to
+[upstream-sync](/quest/m1/upstream-sync.md). Compare the Rust build pin with moq-dev/moq's for shared
 mbx artifacts, and treat the published crates' Rust floor as a separate check.
 
 ## Audit

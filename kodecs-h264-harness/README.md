@@ -1,7 +1,7 @@
 # kodecs-h264-harness
 
-Checks H.264 decoders bit for bit against the ITU-T H.264.1 conformance streams, for
-kodecs-h264. Unpublished.
+Checks H.264 decoders bit for bit against the ITU-T H.264.1 conformance streams, and H.264
+encoders against their own reconstruction, for kodecs-h264. Unpublished.
 
 - [`conformance.txt`](conformance.txt) lists every conformance stream in kodecs-h264's scope
   (Baseline, Main, and High; progressive, 8-bit, 4:2:0, one slice group). Each one's archive
@@ -22,9 +22,11 @@ decoding than the conformance streams' QCIF and CIF. Each capture is a bare Anne
 without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.txt), which only
 `just bench` and `just reference` fetch.
 
-- The raw sources, `source-camera` and `source-screen`, are 60 frames each at 1080p and 720p as y4m:
-  frames 6500 to 6559 of "Tears of Steel", (CC) Blender Foundation | mango.blender.org, under
-  CC BY 3.0, and a screen capture of an editor recorded for them, under CC0 1.0.
+- The raw sources, `source-camera`, `source-screen`, and `source-slides`, are 60 frames each at
+  1080p and 720p as y4m: frames 6500 to 6559 of "Tears of Steel", (CC) Blender Foundation |
+  mango.blender.org, under CC BY 3.0, and screen captures of an editor and of slide changes
+  recorded for them, under CC0 1.0. The encoders read all three; the decoder clips below come
+  from the camera and screen sources.
   [`clips/sources.sh`](clips/sources.sh) made them, and only an explicit `just fetch` downloads
   them.
 - [`clips/encode.sh`](clips/encode.sh) encodes each as live streams at Baseline 720p, Baseline
@@ -36,7 +38,27 @@ without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.tx
   under their sha256, and prints their `inputs.txt` lines.
 
 Every decoder sits behind the `Decoder` trait, fed one access unit at a time, split from the
-stream by `access_units` as 7.4.1.2.3 and 7.4.1.2.4 say.
+stream by `access_units` as 7.4.1.2.3 and 7.4.1.2.4 say. `kodecs::Kodecs` puts kodecs-h264's
+own decoder behind it, and `tests/conformance.rs` checks that it matches every stream that
+keeps to its tools (`in_main`) and refuses every other with `Unsupported`.
 
 OpenH264 and FFmpeg, the reference decoders, live in
 [`kodecs-h264-reference`](../kodecs-h264-reference), outside the merge queue's build.
+
+## Encoders
+
+Every encoder sits behind the `Encoder` trait, fed one frame at a time and handing out each access
+unit's bytes in chunks as they become final, the last with the picture a decoder must output for
+it when the encoder exposes its reconstruction.
+
+- `source::Source` reads the raw sources above, each at 1080p and 720p, as I420 frames.
+- `encode::encode` collects a stream, `encode::decode` decodes it through any `Decoder`, and
+  `encode::compare` fails on the first picture that differs, bit for bit.
+- `encode::Settings` is the live stream every encoder is held to: one IDR picture, then P pictures
+  only, no B-frames or lookahead, and a rate buffer one frame long where the encoder has one.
+- `metrics::quality` measures PSNR (Y, Cb, Cr weighted 6:1:1) and luma SSIM against the source,
+  and `metrics::bd_rate` the Bjøntegaard delta rate between two curves, interpolating each with a
+  monotone piecewise cubic over its efficient points.
+
+The reference encoders, x264 and OpenH264, and VMAF live in
+[`kodecs-h264-reference`](../kodecs-h264-reference).

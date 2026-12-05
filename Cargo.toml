@@ -5,7 +5,6 @@ members = [
     "kodecs-h264",
     "kodecs-h264-harness",
     "kodecs-h264-reference",
-    "kodecs-h264-spike",
     "kodecs-h265",
     "kodecs-nvenc",
     "kodecs-opus",
@@ -22,7 +21,6 @@ default-members = [
     "kodecs-alsa",
     "kodecs-h264",
     "kodecs-h264-harness",
-    "kodecs-h264-spike",
     "kodecs-h265",
     "kodecs-nvenc",
     "kodecs-opus",
@@ -47,8 +45,8 @@ rust-version = "1.91"
 allow_attributes_without_reason = "warn"
 
 [workspace.lints.rust]
-# cargo-fuzz builds with `--cfg fuzzing`.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(verus_keep_ghost)"] }
+# cargo-fuzz builds with `--cfg fuzzing`, and Kani with `--cfg kani`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(kani)", "cfg(verus_keep_ghost)"] }
 
 # kodecs-h264-harness inflates over a gigabyte of conformance streams in every `just test`, and
 # kodecs-h264-reference checks every picture OpenH264 and FFmpeg decode from them.
@@ -58,5 +56,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(verus_keep
 crc32fast.opt-level = 3
 kodecs-h264-harness.opt-level = 3
 kodecs-h264-reference.opt-level = 3
+kodecs-h264.opt-level = 3
 kodecs-opus.opt-level = 1
 zlib-rs.opt-level = 3

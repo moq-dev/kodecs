@@ -34,12 +34,13 @@ for the generation scripts.
 
 ## Upstream
 
-Last checked on 2026-10-31: upstream `master` at
+Last checked on 2026-12-04: upstream `master` at
 [`88c2ca67406a5087ac117758d0f375d73441c040`](https://github.com/ViliamVadocz/nvidia-video-codec-sdk/commit/88c2ca67406a5087ac117758d0f375d73441c040)
 (2026-03-31), the base of the vendored `dynamic-loading` branch. Upstream
 has no commits since that baseline and no
 [published security advisories](https://github.com/ViliamVadocz/nvidia-video-codec-sdk/security/advisories),
-so there are no wrapper fixes to port this run.
+so there are no wrapper fixes to port. Video Codec SDK 13.1 is still
+NVIDIA's latest release.
 
 The vendored encoder header targets NVENC API 12.1. NVIDIA's
 [Video Codec SDK 13.1 release notes](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/read-me/index.html)
