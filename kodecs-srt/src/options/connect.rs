@@ -46,7 +46,6 @@ pub struct Connect {
 	pub linger: Option<Duration>,
 }
 
-impl Connect {}
 impl Default for Connect {
 	fn default() -> Self {
 		Self {

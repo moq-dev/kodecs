@@ -130,7 +130,6 @@ mod tests {
 	proptest! {
 		#[test]
 		fn nak(simulated_rtt in 0i32..500_000) {
-			prop_assume!(simulated_rtt >= 0);
 			let mut rtt = Rtt::default();
 			for _ in 0..1000 {
 				rtt.update(TimeSpan::from_micros(simulated_rtt));
@@ -155,11 +154,8 @@ mod tests {
 			assert_eq!(timers.full_ack.next_instant() - start, ms(10));
 		}
 
-
-
 		#[test]
-		fn nak_lower_bound(simulated_rtt in 0i32..100_000) {
-			prop_assume!(simulated_rtt >= 10_000);
+		fn nak_lower_bound(simulated_rtt in 10_000i32..100_000) {
 			let mut rtt = Rtt::default();
 			for _ in 0..1000 {
 				rtt.update(TimeSpan::from_micros(simulated_rtt));
@@ -183,8 +179,6 @@ mod tests {
 			// ACK is always 10ms
 			assert_eq!(timers.full_ack.next_instant() - start, ms(10));
 		}
-
-
 	}
 
 	#[test]

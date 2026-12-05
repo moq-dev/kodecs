@@ -73,7 +73,6 @@ pub struct Receiver {
 	/// delivered in time. It is automatically enabled in sender if receiver supports it.
 	pub too_late_packet_drop: bool,
 
-	// TODO: What is drift tracer?
 	/// SRTO_DRIFTTRACER - Enable/disable drift tracer - unit: bool, default: true, range: t|f
 	/// Enables or disables time drift tracer (receiver).
 	pub drift_tracer: bool,

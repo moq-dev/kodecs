@@ -24,8 +24,6 @@ use crate::{
 use super::*;
 
 use loss_compression::compress_loss_list;
-#[cfg(test)]
-use loss_compression::decompress_loss_list;
 
 /// A UDP packet carrying control information
 ///
@@ -521,7 +519,7 @@ impl ControlTypes {
 				// it's ok to only have the lower 16 bits here for the socket type because socket types always have a zero upper 16 bits
 				let type_ext_socket_type = buf.try_get_u16()?;
 
-				let init_seq_num = SeqNumber::new_truncate(buf.try_get_u32()?); // TODO: should this truncate?
+				let init_seq_num = SeqNumber::new_truncate(buf.try_get_u32()?);
 				let max_segment_size = PacketSize(buf.try_get_u32()? as u64);
 				let max_flow_size = PacketCount(buf.try_get_u32()? as u64);
 				let shake_type = match ShakeType::try_from(buf.try_get_i32()?) {
@@ -551,7 +549,6 @@ impl ControlTypes {
 					5 => {
 						if shake_type == ShakeType::Induction {
 							if type_ext_socket_type != SRT_MAGIC_CODE {
-								// TODO: should this bail? What does the reference implementation do?
 								debug!("HSv5 induction response did not have SRT_MAGIC_CODE, which is suspicious")
 							}
 
@@ -866,7 +863,7 @@ impl Debug for ControlTypes {
 			ControlTypes::KeepAlive => write!(f, "KeepAlive"),
 			ControlTypes::Ack(aci) => write!(f, "{aci:?}"),
 			ControlTypes::Nak(nak) => {
-				write!(f, "Nak({nak:?})") // TODO could be better, show ranges
+				write!(f, "Nak({nak:?})")
 			}
 			ControlTypes::CongestionWarning => write!(f, "CongestionWarning"),
 			ControlTypes::Shutdown => write!(f, "Shutdown"),
@@ -905,11 +902,6 @@ impl CompressedLossList {
 
 	pub(crate) fn iter_compressed(&self) -> impl Iterator<Item = u32> + '_ {
 		self.0.iter().copied()
-	}
-
-	#[cfg(test)]
-	pub(crate) fn iter_decompressed(&self) -> impl Iterator<Item = SeqNumber> + '_ {
-		decompress_loss_list(self.iter_compressed())
 	}
 
 	/// The losses as inclusive `(first, last)` ranges, without expanding them.
@@ -1915,7 +1907,4 @@ mod test {
 		// So does a block claiming more words than remain.
 		assert_eq!(sid(conclusion(&[0, 5, 0, 9, b'd', b'c', b'b', b'a'])), None);
 	}
-
-	#[test]
-	fn drop_request() {}
 }

@@ -67,7 +67,7 @@ impl<'a> Iterator for MessageEncapsulationIterator<'a> {
 
 		Some(DataPacket {
 			dest_sockid: self.remote_socket_id,
-			in_order_delivery: false, // TODO: research this
+			in_order_delivery: false,
 			encryption: DataEncryption::None,
 			retransmitted: false,
 			message_number: self.message_number,

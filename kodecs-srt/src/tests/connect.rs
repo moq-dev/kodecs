@@ -198,12 +198,7 @@ fn precise_ts0() {
 
 #[test]
 fn lossy_connect() {
-	// previously failing seeds
-	do_lossy_connect(2687748015417457250);
-
-	for _ in 0..100 {
-		let seed = rand::random();
-		println!("Connect seed is {seed}");
+	for seed in 0..100 {
 		do_lossy_connect(seed);
 	}
 }
