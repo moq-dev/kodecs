@@ -393,7 +393,7 @@ mod test {
 	fn send_ack2() {
 		let mut l = listen();
 
-		let a2 = ControlTypes::Ack2(FullAckSeqNumber::new(random::<u32>() + 1).unwrap());
+		let a2 = ControlTypes::Ack2(FullAckSeqNumber::INITIAL);
 		assert_matches!(
 			l.handle_packet(
 				Instant::ZERO,

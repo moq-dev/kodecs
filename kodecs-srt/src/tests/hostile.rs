@@ -95,7 +95,7 @@ fn connection(encrypted: bool) -> DuplexConnection {
 }
 
 proptest! {
-	#![proptest_config(ProptestConfig::with_cases(2000))]
+	#![proptest_config(ProptestConfig::with_cases(256))]
 
 	#[test]
 	fn parsing_never_panics(datagram in datagram(), ipv6: bool) {

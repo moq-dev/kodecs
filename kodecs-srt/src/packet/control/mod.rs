@@ -1907,7 +1907,4 @@ mod test {
 		// So does a block claiming more words than remain.
 		assert_eq!(sid(conclusion(&[0, 5, 0, 9, b'd', b'c', b'b', b'a'])), None);
 	}
-
-	#[test]
-	fn drop_request() {}
 }
