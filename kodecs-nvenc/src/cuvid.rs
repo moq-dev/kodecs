@@ -246,21 +246,6 @@ mod tests {
 	}
 
 	#[test]
-	fn unknown_driver_status_is_an_error() {
-		unsafe extern "C" fn destroy_parser(_: CUvideoparser) -> u32 {
-			9
-		}
-
-		// SAFETY: Status is ABI-compatible with u32.
-		let destroy: DestroyVideoParser = unsafe {
-			std::mem::transmute::<unsafe extern "C" fn(CUvideoparser) -> u32, DestroyVideoParser>(destroy_parser)
-		};
-		// SAFETY: the stub ignores the parser pointer.
-		let status = unsafe { destroy(std::ptr::null_mut()) };
-		assert_eq!(CUresult::try_from(status), Err(UnknownStatus(9)));
-	}
-
-	#[test]
 	fn known_driver_statuses_convert_to_cuda_results() {
 		for result in [
 			CUresult::CUDA_SUCCESS,
@@ -269,5 +254,6 @@ mod tests {
 		] {
 			assert_eq!(CUresult::try_from(Status(result as u32)), Ok(result));
 		}
+		assert_eq!(CUresult::try_from(Status(9)), Err(UnknownStatus(9)));
 	}
 }
