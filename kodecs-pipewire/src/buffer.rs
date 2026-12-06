@@ -1,9 +1,33 @@
+//! Buffers dequeued from a [stream](crate::stream).
+
 use super::stream::Stream;
 
 use crate::spa::buffer::Data;
+use std::cell::Cell;
 use std::convert::TryFrom;
 use std::ptr::NonNull;
 
+thread_local! {
+	// Buffers this thread has dequeued and not yet queued back. Streams are !Send, so every
+	// call that could unmap one of them runs on this thread and checks this first.
+	static DEQUEUED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Panic if this thread borrows a dequeued [`Buffer`], which `action` could unmap or free.
+pub(crate) fn assert_none_dequeued(action: &str) {
+	let dequeued = DEQUEUED.get();
+	assert!(
+		dequeued == 0,
+		"cannot {action} while {dequeued} dequeued PipeWire buffer(s) are borrowed"
+	);
+}
+
+/// A buffer dequeued in a [`process`](crate::stream::ListenerLocalBuilder::process) callback,
+/// queued back to its stream when dropped.
+///
+/// Its planes, chunks, and mapped bytes stay valid for the whole borrow: it cannot leave the
+/// callback, and while it lives this thread panics rather than disconnect, mutate, or destroy a
+/// stream, or run a loop.
 pub struct Buffer<'s> {
 	buf: NonNull<crate::sys::pw_buffer>,
 
@@ -13,8 +37,13 @@ pub struct Buffer<'s> {
 }
 
 impl Buffer<'_> {
+	/// # Safety
+	/// `buf` must be NULL or dequeued from `stream` and not queued back, and the returned buffer
+	/// must not outlive the callback it was dequeued in.
 	pub(crate) unsafe fn from_raw(buf: *mut crate::sys::pw_buffer, stream: &Stream) -> Option<Buffer<'_>> {
-		NonNull::new(buf).map(|buf| Buffer { buf, stream })
+		let buf = NonNull::new(buf)?;
+		DEQUEUED.set(DEQUEUED.get() + 1);
+		Some(Buffer { buf, stream })
 	}
 
 	pub fn datas_mut(&mut self) -> &mut [Data] {
@@ -40,5 +69,6 @@ impl Drop for Buffer<'_> {
 		unsafe {
 			self.stream.queue_raw_buffer(self.buf.as_ptr());
 		}
+		DEQUEUED.set(DEQUEUED.get() - 1);
 	}
 }

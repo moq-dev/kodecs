@@ -43,11 +43,12 @@ impl Context {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 
-	pub fn properties(&self) -> &Properties {
+	/// Copy the context's properties, which [`update_properties`](Self::update_properties) changes.
+	pub fn properties(&self) -> PropertiesBox {
 		unsafe {
 			let props = crate::loaded().pw_context_get_properties(self.as_raw_ptr());
 			let props = ptr::NonNull::new(props.cast_mut()).expect("context properties is NULL");
-			props.cast().as_ref()
+			props.cast::<Properties>().as_ref().to_owned()
 		}
 	}
 

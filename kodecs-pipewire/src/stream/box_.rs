@@ -14,6 +14,9 @@ use super::Stream;
 ///
 /// For shared ownership, see [`StreamRc`](super::StreamRc).
 ///
+/// Dropping it panics while this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer),
+/// which destroying the stream would free.
+///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 pub struct StreamBox<'c> {
 	ptr: ptr::NonNull<crate::sys::pw_stream>,
@@ -59,6 +62,8 @@ impl<'c> StreamBox<'c> {
 	}
 
 	pub fn into_raw(self) -> ptr::NonNull<crate::sys::pw_stream> {
+		// Whoever destroys the raw stream can't forget its node, so forget it now.
+		super::forget_node(self.as_raw_ptr());
 		std::mem::ManuallyDrop::new(self).ptr
 	}
 }
@@ -84,6 +89,8 @@ impl<'c> std::fmt::Debug for StreamBox<'c> {
 
 impl<'c> std::ops::Drop for StreamBox<'c> {
 	fn drop(&mut self) {
+		crate::buffer::assert_none_dequeued("destroy a stream");
+		super::forget_node(self.as_raw_ptr());
 		unsafe { crate::loaded().pw_stream_destroy(self.as_raw_ptr()) }
 	}
 }

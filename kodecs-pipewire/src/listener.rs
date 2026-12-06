@@ -1,0 +1,92 @@
+//! The hook every listener registers, kept sound whatever order it and its object drop in.
+
+use std::{ffi::c_void, mem, ptr::NonNull, rc::Rc};
+
+use crate::spa::sys::spa_hook;
+
+/// A hook linked into an object's listener list, with the events table and callbacks it dispatches to.
+///
+/// Dropping it unlinks the hook, whether its object is alive or already destroyed: a proxy
+/// object is held by a reference so its hook list outlives the hook, and an object that cleans
+/// its list on destroy, such as a stream, marks the hook unlinked through `removed`.
+pub(crate) struct Registration<E, C> {
+	hook: Box<spa_hook>,
+	// Read by PipeWire through the hook until it is unlinked.
+	_events: Box<E>,
+	// Shared with every dispatch in progress, so a callback dropping its own listener keeps running.
+	_callbacks: Rc<C>,
+	proxy: Option<NonNull<crate::sys::pw_proxy>>,
+}
+
+impl<E, C> Registration<E, C> {
+	/// Register `callbacks` with `add`, which links the hook into its object's list.
+	///
+	/// `proxy`, when the object is a proxy, gains a reference released after the hook unlinks.
+	///
+	/// # Safety
+	/// `add` must link the hook into a list on this thread that dispatches `events` with the data
+	/// pointer it is given, which points to `C` and is valid only through [`dispatch`]. A `proxy`
+	/// must be live and the object whose list `add` links into.
+	pub(crate) unsafe fn new(
+		events: E,
+		callbacks: C,
+		proxy: Option<NonNull<crate::sys::pw_proxy>>,
+		add: impl FnOnce(*mut spa_hook, *const E, *mut c_void),
+	) -> Self {
+		// SAFETY: the zeroed hook is an unlinked one, and `add` links it at its stable heap address.
+		let mut hook: Box<spa_hook> = Box::new(unsafe { mem::zeroed() });
+		let events = Box::new(events);
+		let callbacks = Rc::new(callbacks);
+		if let Some(proxy) = proxy {
+			// SAFETY: the caller passes a live proxy, released in `Drop`.
+			unsafe { crate::loaded().pw_proxy_ref(proxy.as_ptr()) };
+		}
+		add(&mut *hook, &*events, Rc::as_ptr(&callbacks).cast_mut().cast());
+		// Linking zeroes the hook, so set this afterward. PipeWire calls it when an owner cleans its list.
+		hook.removed = Some(unlinked);
+		Self {
+			hook,
+			_events: events,
+			_callbacks: callbacks,
+			proxy,
+		}
+	}
+
+	/// Whether the hook is still in its object's list.
+	#[cfg(test)]
+	pub(crate) fn linked(&self) -> bool {
+		!self.hook.link.prev.is_null()
+	}
+}
+
+impl<E, C> Drop for Registration<E, C> {
+	fn drop(&mut self) {
+		// SAFETY: the hook is either unlinked and zeroed by `unlinked`, or linked into a list kept
+		// alive by the proxy reference or by its live owner on this thread. Drop runs once.
+		unsafe { crate::spa::utils::hook::remove(&mut *self.hook) };
+		if let Some(proxy) = self.proxy {
+			// SAFETY: the reference taken in `new`; the proxy frees only once every reference is gone.
+			unsafe { crate::loaded().pw_proxy_unref(proxy.as_ptr()) };
+		}
+	}
+}
+
+/// Mark a hook its owner unlinked, so dropping its listener leaves the freed list alone.
+unsafe extern "C" fn unlinked(hook: *mut spa_hook) {
+	// SAFETY: PipeWire passes the live hook it just unlinked.
+	unsafe { (*hook).link = mem::zeroed() };
+}
+
+/// Run `f` on the callbacks a hook registered, keeping them alive even if `f` drops their listener.
+///
+/// # Safety
+/// `data` must be the data pointer a live [`Registration<_, C>`] registered.
+pub(crate) unsafe fn dispatch<C, R>(data: *mut c_void, f: impl FnOnce(&C) -> R) -> R {
+	let data = data.cast_const().cast::<C>();
+	// SAFETY: the registration's `Rc` holds a strong count, so this adds one for the dispatch.
+	let callbacks = unsafe {
+		Rc::increment_strong_count(data);
+		Rc::from_raw(data)
+	};
+	f(&callbacks)
+}

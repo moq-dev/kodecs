@@ -22,15 +22,10 @@
 
 use libc::{c_char, c_void};
 
-use std::{ffi::CString, mem, pin::Pin, ptr};
+use std::{mem, ptr};
 
-use crate::{
-	Error,
-	permissions::PermissionFlags,
-	properties::PropertiesBox,
-	proxy::{Proxy, ProxyT},
-	types::ObjectType,
-};
+use crate::listener::{Registration, dispatch};
+use crate::{permissions::PermissionFlags, properties::PropertiesBox, types::ObjectType};
 
 mod box_;
 pub use box_::*;
@@ -63,41 +58,6 @@ impl Registry {
 			registry: self,
 			cbs: ListenerLocalCallbacks::default(),
 		}
-	}
-
-	/// Bind to a global object.
-	///
-	/// Bind to the global object and get a proxy to the object. After this call, methods can be sent to the remote global object and events can be received.
-	///
-	/// Usually this is called in callbacks for the [`global`](ListenerLocalBuilder::global) event.
-	///
-	/// # Errors
-	/// If `T` does not match the type of the global object, [`Error::WrongProxyType`] is returned.
-	pub fn bind<T: ProxyT, P: AsRef<crate::spa::utils::dict::DictRef>>(
-		&self,
-		object: &GlobalObject<P>,
-	) -> Result<T, Error> {
-		if let ObjectType::Other(_) = object.type_ {
-			return Err(Error::WrongProxyType);
-		}
-		let proxy = unsafe {
-			let type_ = CString::new(object.type_.to_str()).unwrap();
-			let version = object.type_.client_version();
-
-			crate::spa::spa_interface_call_method!(
-				self.as_raw_ptr(),
-				crate::sys::pw_registry_methods,
-				bind,
-				object.id,
-				type_.as_ptr(),
-				version,
-				0
-			)
-		};
-
-		let proxy = ptr::NonNull::new(proxy.cast()).ok_or(Error::NoMemory)?;
-
-		Proxy::new(proxy).downcast().map_err(|(_, e)| e)
 	}
 
 	/// Attempt to destroy the global object with the specified id on the remote.
@@ -152,22 +112,12 @@ pub struct ListenerLocalBuilder<'a> {
 ///
 /// This is created by [`registry::ListenerLocalBuilder`](ListenerLocalBuilder) and will receive events as long as it is alive.
 /// When this gets dropped, the listener gets unregistered and no events will be received by it.
+/// It may outlive its registry, and a callback may drop it.
 #[must_use = "Listeners unregister themselves when dropped. Keep the listener alive in order to receive events."]
 pub struct Listener {
-	// Need to stay allocated while the listener is registered
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	events: Pin<Box<crate::sys::pw_registry_events>>,
-	listener: Pin<Box<crate::spa::sys::spa_hook>>,
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	data: Box<ListenerLocalCallbacks>,
+	_registration: Registration<crate::sys::pw_registry_events, ListenerLocalCallbacks>,
 }
 
-impl Drop for Listener {
-	fn drop(&mut self) {
-		// SAFETY: the hook was linked on this thread when registered, and Drop runs once.
-		unsafe { crate::spa::utils::hook::remove(&mut *self.listener) };
-	}
-}
 
 impl<'a> ListenerLocalBuilder<'a> {
 	/// Set the registry `global` event callback of the listener.
@@ -233,20 +183,16 @@ impl<'a> ListenerLocalBuilder<'a> {
 			unsafe {
 				let type_ = crate::lossy(type_);
 				let obj = GlobalObject::new(id, permissions, &type_, version, props);
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				callbacks.global.as_ref().unwrap()(&obj);
+				dispatch(data, |cbs: &ListenerLocalCallbacks| cbs.global.as_ref().unwrap()(&obj));
 			}
 		}
 
 		unsafe extern "C" fn registry_events_global_remove(data: *mut c_void, id: u32) {
-			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				callbacks.global_remove.as_ref().unwrap()(id);
-			}
+			unsafe { dispatch(data, |cbs: &ListenerLocalCallbacks| cbs.global_remove.as_ref().unwrap()(id)) }
 		}
 
 		let e = unsafe {
-			let mut e: Pin<Box<crate::sys::pw_registry_events>> = Box::pin(mem::zeroed());
+			let mut e: crate::sys::pw_registry_events = mem::zeroed();
 			e.version = crate::sys::PW_VERSION_REGISTRY_EVENTS;
 
 			if self.cbs.global.is_some() {
@@ -259,28 +205,23 @@ impl<'a> ListenerLocalBuilder<'a> {
 			e
 		};
 
-		let (listener, data) = unsafe {
-			let ptr = self.registry.as_raw_ptr();
-			let data = Box::into_raw(Box::new(self.cbs));
-			let mut listener: Pin<Box<crate::spa::sys::spa_hook>> = Box::pin(mem::zeroed());
-			let listener_ptr: *mut crate::spa::sys::spa_hook = listener.as_mut().get_unchecked_mut();
-
-			crate::spa::spa_interface_call_method!(
-				ptr,
-				crate::sys::pw_registry_methods,
-				add_listener,
-				listener_ptr.cast(),
-				e.as_ref().get_ref(),
-				data as *mut _
-			);
-
-			(listener, Box::from_raw(data))
+		let ptr = self.registry.as_raw_ptr();
+		// SAFETY: a registry is a proxy, which dispatches `e` with the callbacks' pointer on this thread.
+		let registration = unsafe {
+			Registration::new(e, self.cbs, ptr::NonNull::new(ptr.cast()), |hook, events, data| {
+				crate::spa::spa_interface_call_method!(
+					ptr,
+					crate::sys::pw_registry_methods,
+					add_listener,
+					hook.cast(),
+					events,
+					data
+				);
+			})
 		};
 
 		Listener {
-			events: e,
-			listener,
-			data,
+			_registration: registration,
 		}
 	}
 }

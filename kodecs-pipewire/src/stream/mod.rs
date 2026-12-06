@@ -5,17 +5,33 @@
 //!
 //! This module contains wrappers for [`pw_stream`](crate::sys::pw_stream) and related itmes.
 
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, assert_none_dequeued};
+use crate::listener::{Registration, dispatch};
 use crate::spa::utils::result::SpaResult;
-use crate::{error::Error, properties::Properties};
+use crate::{error::Error, properties::PropertiesBox};
 use bitflags::bitflags;
 use std::{
+	cell::RefCell,
+	collections::HashSet,
 	ffi::{CStr, CString},
 	fmt::Debug,
-	mem, os,
-	pin::Pin,
-	ptr,
+	mem, os, ptr,
 };
+
+thread_local! {
+	// Streams whose `connect` created their node, which `is_driving` and `trigger_process`
+	// dereference. Streams are !Send, so each lives on one thread's set.
+	static CONNECTED: RefCell<HashSet<*mut crate::sys::pw_stream>> = RefCell::default();
+}
+
+fn connected(stream: *mut crate::sys::pw_stream) -> bool {
+	CONNECTED.with_borrow(|set| set.contains(&stream))
+}
+
+/// Forget a stream's node, before `disconnect` or `destroy` frees it.
+pub(crate) fn forget_node(stream: *mut crate::sys::pw_stream) {
+	CONNECTED.with_borrow_mut(|set| set.remove(&stream));
+}
 
 mod box_;
 pub use box_::*;
@@ -146,19 +162,40 @@ impl Stream {
 	}
 
 	/// Add a local listener builder
+	///
+	/// The listener can be leaked with [`mem::forget`] and keep receiving events, so its user
+	/// data must not borrow:
+	///
+	/// ```compile_fail,E0597
+	/// # use kodecs_pipewire::stream::Stream;
+	/// fn leak(stream: &Stream) {
+	///     let frames = 0u32;
+	///     let listener = stream.add_local_listener_with_user_data(&frames).register();
+	///     std::mem::forget(listener);
+	/// }
+	/// ```
+	///
+	/// Owned data is fine:
+	///
+	/// ```no_run
+	/// # use kodecs_pipewire::stream::Stream;
+	/// fn leak(stream: &Stream) {
+	///     let frames = 0u32;
+	///     let listener = stream.add_local_listener_with_user_data(frames).register();
+	///     std::mem::forget(listener);
+	/// }
+	/// ```
 	#[must_use = "Use the builder to register event callbacks"]
-	pub fn add_local_listener_with_user_data<D>(&self, user_data: D) -> ListenerLocalBuilder<'_, D> {
-		let mut callbacks = ListenerLocalCallbacks::with_user_data(user_data);
-		callbacks.stream = Some(ptr::NonNull::new(self.as_raw_ptr()).expect("Pointer should be nonnull"));
+	pub fn add_local_listener_with_user_data<D: 'static>(&self, user_data: D) -> ListenerLocalBuilder<'_, D> {
 		ListenerLocalBuilder {
 			stream: self,
-			callbacks,
+			callbacks: ListenerLocalCallbacks::with_user_data(user_data, self.as_raw_ptr()),
 		}
 	}
 
 	/// Add a local listener builder. User data is initialized with its default value
 	#[must_use = "Use the builder to register event callbacks"]
-	pub fn add_local_listener<D: Default>(&self) -> ListenerLocalBuilder<'_, D> {
+	pub fn add_local_listener<D: Default + 'static>(&self) -> ListenerLocalBuilder<'_, D> {
 		self.add_local_listener_with_user_data(Default::default())
 	}
 
@@ -166,6 +203,12 @@ impl Stream {
 	///
 	/// Tries to connect to the node `id` in the given `direction`. If no node
 	/// is provided then any suitable node will be used.
+	///
+	/// Fails with [`Error::UnsupportedFlags`] for flags [`StreamFlags`] does not define, such
+	/// as PipeWire's `RT_PROCESS`, which would run the `!Send` process callback on another thread.
+	///
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`].
 	// FIXME: high-level API for params
 	pub fn connect(
 		&self,
@@ -174,6 +217,10 @@ impl Stream {
 		flags: StreamFlags,
 		params: &mut [&crate::spa::pod::Pod],
 	) -> Result<(), Error> {
+		assert_none_dequeued("connect a stream");
+		if !StreamFlags::all().contains(flags) {
+			return Err(Error::UnsupportedFlags);
+		}
 		let mut raw = raw_pods(params);
 		let r = unsafe {
 			crate::loaded().pw_stream_connect(
@@ -187,6 +234,7 @@ impl Stream {
 		};
 
 		SpaResult::from_c(r).into_sync_result()?;
+		CONNECTED.with_borrow_mut(|set| set.insert(self.as_raw_ptr()));
 		Ok(())
 	}
 
@@ -194,8 +242,12 @@ impl Stream {
 	///
 	/// Call from the `param_changed` callback to negotiate a new set of
 	/// parameters for the stream.
+	///
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`].
 	// FIXME: high-level API for params
 	pub fn update_params(&self, params: &mut [&crate::spa::pod::Pod]) -> Result<(), Error> {
+		assert_none_dequeued("update stream params");
 		let mut raw = raw_pods(params);
 		let r = unsafe {
 			crate::loaded().pw_stream_update_params(self.as_raw_ptr(), raw.as_mut_ptr(), raw.len().try_into().unwrap())
@@ -206,7 +258,11 @@ impl Stream {
 	}
 
 	/// Activate or deactivate the stream
+	///
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`].
 	pub fn set_active(&self, active: bool) -> Result<(), Error> {
+		assert_none_dequeued("activate a stream");
 		let r = unsafe { crate::loaded().pw_stream_set_active(self.as_raw_ptr(), active) };
 
 		SpaResult::from_c(r).into_sync_result()?;
@@ -217,18 +273,16 @@ impl Stream {
 	///
 	/// Removes a buffer from the stream. If this is an input stream the buffer
 	/// will contain data ready to process. If this is an output stream it can
-	/// be filled.
+	/// be filled. [`Process::dequeue_buffer`] is the safe form.
 	///
 	/// # Safety
 	///
 	/// The pointer returned could be NULL if no buffer is available. The buffer
-	/// should be returned to the stream once processing is complete.
+	/// should be returned to the stream once processing is complete. Its data stays
+	/// mapped only until the stream disconnects, renegotiates, or is destroyed, which
+	/// can happen whenever the loop iterates.
 	pub unsafe fn dequeue_raw_buffer(&self) -> *mut crate::sys::pw_buffer {
 		unsafe { crate::loaded().pw_stream_dequeue_buffer(self.as_raw_ptr()) }
-	}
-
-	pub fn dequeue_buffer(&self) -> Option<Buffer<'_>> {
-		unsafe { Buffer::from_raw(self.dequeue_raw_buffer(), self) }
 	}
 
 	/// Return a Buffer to the Stream
@@ -248,7 +302,12 @@ impl Stream {
 	}
 
 	/// Disconnect the stream
+	///
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`], which disconnecting would unmap.
 	pub fn disconnect(&self) -> Result<(), Error> {
+		assert_none_dequeued("disconnect a stream");
+		forget_node(self.as_raw_ptr());
 		let r = unsafe { crate::loaded().pw_stream_disconnect(self.as_raw_ptr()) };
 
 		SpaResult::from_c(r).into_sync_result()?;
@@ -258,7 +317,7 @@ impl Stream {
 	/// Set the stream in error state
 	///
 	/// # Panics
-	/// Will panic if `error` contains a 0 byte.
+	/// Will panic if `error` contains a 0 byte, or while this thread borrows a dequeued [`Buffer`].
 	///
 	pub fn set_error(&mut self, res: i32, error: &str) {
 		let error = CString::new(error).expect("failed to convert error to CString");
@@ -269,9 +328,10 @@ impl Stream {
 	/// Set the stream in error state with CStr
 	///
 	/// # Panics
-	/// Will panic if `error` contains a 0 byte.
+	/// While this thread borrows a dequeued [`Buffer`].
 	///
 	pub fn set_error_cstr(&mut self, res: i32, error: &CStr) {
+		assert_none_dequeued("set a stream error");
 		unsafe {
 			// The message is a printf format; route it through `%s` so `%` stays literal.
 			(crate::loaded().pw_stream_set_error)(self.as_raw_ptr(), res, c"%s".as_ptr(), error.as_ptr());
@@ -280,14 +340,21 @@ impl Stream {
 
 	/// Flush the stream. When  `drain` is `true`, the `drained` callback will
 	/// be called when all data is played or recorded.
+	///
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`].
 	pub fn flush(&self, drain: bool) -> Result<(), Error> {
+		assert_none_dequeued("flush a stream");
 		let r = unsafe { crate::loaded().pw_stream_flush(self.as_raw_ptr(), drain) };
 
 		SpaResult::from_c(r).into_sync_result()?;
 		Ok(())
 	}
 
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`].
 	pub fn set_control(&self, id: u32, values: &[f32]) -> Result<(), Error> {
+		assert_none_dequeued("set a stream control");
 		// PipeWire's debug log reads `values[0]` even when resetting with no values.
 		let reset = [0.0];
 		let storage = if values.is_empty() { &reset[..] } else { values };
@@ -319,12 +386,12 @@ impl Stream {
 		StreamState::from_raw(state, error)
 	}
 
-	/// Get the properties of the stream.
-	pub fn properties(&self) -> &Properties {
+	/// Copy the stream's properties, which connecting and PipeWire's updates change.
+	pub fn properties(&self) -> PropertiesBox {
 		unsafe {
 			let props = crate::loaded().pw_stream_get_properties(self.as_raw_ptr());
 			let props = ptr::NonNull::new(props.cast_mut()).expect("stream properties is NULL");
-			props.cast().as_ref()
+			props.cast::<crate::properties::Properties>().as_ref().to_owned()
 		}
 	}
 
@@ -333,11 +400,22 @@ impl Stream {
 		unsafe { crate::loaded().pw_stream_get_node_id(self.as_raw_ptr()) }
 	}
 
+	/// Whether the stream drives the graph, `false` until [`connect`](Self::connect) succeeds.
 	pub fn is_driving(&self) -> bool {
-		unsafe { crate::loaded().pw_stream_is_driving(self.as_raw_ptr()) }
+		// PipeWire 1.x reads the node `connect` creates without checking it exists.
+		connected(self.as_raw_ptr()) && unsafe { crate::loaded().pw_stream_is_driving(self.as_raw_ptr()) }
 	}
 
+	/// Start a graph cycle, failing with `ENOTCONN` until [`connect`](Self::connect) succeeds.
+	///
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`].
 	pub fn trigger_process(&self) -> Result<(), Error> {
+		assert_none_dequeued("trigger a stream");
+		// PipeWire 1.x reads the node `connect` creates without checking it exists.
+		if !connected(self.as_raw_ptr()) {
+			return Err(crate::spa::utils::result::Error::new(libc::ENOTCONN).into());
+		}
 		let r = unsafe { crate::loaded().pw_stream_trigger_process(self.as_raw_ptr()) };
 
 		SpaResult::from_c(r).into_result()?;
@@ -373,50 +451,52 @@ fn raw_pods(params: &[&crate::spa::pod::Pod]) -> Vec<*const crate::spa::sys::spa
 	params.iter().map(|pod| pod.as_raw_ptr().cast_const()).collect()
 }
 
-type ParamChangedCB<D> = dyn FnMut(&Stream, &mut D, u32, Option<&crate::spa::pod::Pod>);
-type ProcessCB<D> = dyn FnMut(&Stream, &mut D);
+type StateChangedCB<D> = dyn Fn(&Stream, &D, StreamState, StreamState);
+type ControlInfoCB<D> = dyn Fn(&Stream, &D, u32, *const crate::sys::pw_stream_control);
+type IoChangedCB<D> = dyn Fn(&Stream, &D, u32, *mut os::raw::c_void, u32);
+type ParamChangedCB<D> = dyn Fn(&Stream, &D, u32, Option<&crate::spa::pod::Pod>);
+type BufferCB<D> = dyn Fn(&Stream, &D, *mut crate::sys::pw_buffer);
+type ProcessCB<D> = dyn Fn(&Process<'_>, &D);
+type DrainedCB<D> = dyn Fn(&Stream, &D);
 
-#[allow(clippy::type_complexity, reason = "boxed callback signatures")]
-pub struct ListenerLocalCallbacks<D> {
-	pub state_changed: Option<Box<dyn FnMut(&Stream, &mut D, StreamState, StreamState)>>,
-	pub control_info: Option<Box<dyn FnMut(&Stream, &mut D, u32, *const crate::sys::pw_stream_control)>>,
-	pub io_changed: Option<Box<dyn FnMut(&Stream, &mut D, u32, *mut os::raw::c_void, u32)>>,
-	pub param_changed: Option<Box<ParamChangedCB<D>>>,
-	pub add_buffer: Option<Box<dyn FnMut(&Stream, &mut D, *mut crate::sys::pw_buffer)>>,
-	pub remove_buffer: Option<Box<dyn FnMut(&Stream, &mut D, *mut crate::sys::pw_buffer)>>,
-	pub process: Option<Box<ProcessCB<D>>>,
-	pub drained: Option<Box<dyn FnMut(&Stream, &mut D)>>,
-	pub user_data: D,
-	stream: Option<ptr::NonNull<crate::sys::pw_stream>>,
-}
-
-unsafe fn unwrap_stream_ptr<'a>(stream: Option<ptr::NonNull<crate::sys::pw_stream>>) -> &'a Stream {
-	unsafe {
-		stream
-			.map(|ptr| ptr.cast::<Stream>().as_ref())
-			.expect("stream cannot be null")
-	}
+// `Fn` and shared user data, because a callback that calls back into its stream, such as
+// `disconnect` emitting `state_changed`, reenters this listener.
+struct ListenerLocalCallbacks<D> {
+	state_changed: Option<Box<StateChangedCB<D>>>,
+	control_info: Option<Box<ControlInfoCB<D>>>,
+	io_changed: Option<Box<IoChangedCB<D>>>,
+	param_changed: Option<Box<ParamChangedCB<D>>>,
+	add_buffer: Option<Box<BufferCB<D>>>,
+	remove_buffer: Option<Box<BufferCB<D>>>,
+	process: Option<Box<ProcessCB<D>>>,
+	drained: Option<Box<DrainedCB<D>>>,
+	user_data: D,
+	// Events stop when the stream is destroyed, so this is live whenever a callback runs.
+	stream: ptr::NonNull<crate::sys::pw_stream>,
 }
 
 impl<D> ListenerLocalCallbacks<D> {
-	fn with_user_data(user_data: D) -> Self {
+	fn with_user_data(user_data: D, stream: *mut crate::sys::pw_stream) -> Self {
 		ListenerLocalCallbacks {
-			process: Default::default(),
-			stream: Default::default(),
-			drained: Default::default(),
-			add_buffer: Default::default(),
-			control_info: Default::default(),
-			io_changed: Default::default(),
-			param_changed: Default::default(),
-			remove_buffer: Default::default(),
-			state_changed: Default::default(),
+			process: None,
+			drained: None,
+			add_buffer: None,
+			control_info: None,
+			io_changed: None,
+			param_changed: None,
+			remove_buffer: None,
+			state_changed: None,
 			user_data,
+			stream: ptr::NonNull::new(stream).expect("stream is NULL"),
 		}
 	}
 
-	pub(crate) fn into_raw(self) -> (Pin<Box<crate::sys::pw_stream_events>>, Box<ListenerLocalCallbacks<D>>) {
-		let callbacks = Box::new(self);
+	fn stream(&self) -> &Stream {
+		// SAFETY: see `stream`.
+		unsafe { self.stream.cast().as_ref() }
+	}
 
+	fn events(&self) -> crate::sys::pw_stream_events {
 		unsafe extern "C" fn on_state_changed<D>(
 			data: *mut os::raw::c_void,
 			old: crate::sys::pw_stream_state,
@@ -424,14 +504,11 @@ impl<D> ListenerLocalCallbacks<D> {
 			error: *const os::raw::c_char,
 		) {
 			unsafe {
-				if let Some(state) = (data as *mut ListenerLocalCallbacks<D>).as_mut()
-					&& let Some(cb) = &mut state.state_changed
-				{
-					let stream = unwrap_stream_ptr(state.stream);
+				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
 					let old = StreamState::from_raw(old, error);
 					let new = StreamState::from_raw(new, error);
-					cb(stream, &mut state.user_data, old, new)
-				};
+					state.state_changed.as_ref().unwrap()(state.stream(), &state.user_data, old, new)
+				})
 			}
 		}
 
@@ -441,12 +518,9 @@ impl<D> ListenerLocalCallbacks<D> {
 			control: *const crate::sys::pw_stream_control,
 		) {
 			unsafe {
-				if let Some(state) = (data as *mut ListenerLocalCallbacks<D>).as_mut()
-					&& let Some(cb) = &mut state.control_info
-				{
-					let stream = unwrap_stream_ptr(state.stream);
-					cb(stream, &mut state.user_data, id, control);
-				}
+				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					state.control_info.as_ref().unwrap()(state.stream(), &state.user_data, id, control)
+				})
 			}
 		}
 
@@ -457,12 +531,9 @@ impl<D> ListenerLocalCallbacks<D> {
 			size: u32,
 		) {
 			unsafe {
-				if let Some(state) = (data as *mut ListenerLocalCallbacks<D>).as_mut()
-					&& let Some(cb) = &mut state.io_changed
-				{
-					let stream = unwrap_stream_ptr(state.stream);
-					cb(stream, &mut state.user_data, id, area, size);
-				}
+				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					state.io_changed.as_ref().unwrap()(state.stream(), &state.user_data, id, area, size)
+				})
 			}
 		}
 
@@ -472,101 +543,126 @@ impl<D> ListenerLocalCallbacks<D> {
 			param: *const crate::spa::sys::spa_pod,
 		) {
 			unsafe {
-				if let Some(state) = (data as *mut ListenerLocalCallbacks<D>).as_mut()
-					&& let Some(cb) = &mut state.param_changed
-				{
-					let stream = unwrap_stream_ptr(state.stream);
-					let param = if !param.is_null() {
-						Some(crate::spa::pod::Pod::from_raw(param))
-					} else {
-						None
-					};
-
-					cb(stream, &mut state.user_data, id, param);
-				}
+				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					let param = (!param.is_null()).then(|| crate::spa::pod::Pod::from_raw(param));
+					state.param_changed.as_ref().unwrap()(state.stream(), &state.user_data, id, param)
+				})
 			}
 		}
 
-		unsafe extern "C" fn on_add_buffer<D>(data: *mut ::std::os::raw::c_void, buffer: *mut crate::sys::pw_buffer) {
+		unsafe extern "C" fn on_add_buffer<D>(data: *mut os::raw::c_void, buffer: *mut crate::sys::pw_buffer) {
 			unsafe {
-				if let Some(state) = (data as *mut ListenerLocalCallbacks<D>).as_mut()
-					&& let Some(cb) = &mut state.add_buffer
-				{
-					let stream = unwrap_stream_ptr(state.stream);
-					cb(stream, &mut state.user_data, buffer);
-				}
+				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					state.add_buffer.as_ref().unwrap()(state.stream(), &state.user_data, buffer)
+				})
 			}
 		}
 
-		unsafe extern "C" fn on_remove_buffer<D>(
-			data: *mut ::std::os::raw::c_void,
-			buffer: *mut crate::sys::pw_buffer,
-		) {
+		unsafe extern "C" fn on_remove_buffer<D>(data: *mut os::raw::c_void, buffer: *mut crate::sys::pw_buffer) {
 			unsafe {
-				if let Some(state) = (data as *mut ListenerLocalCallbacks<D>).as_mut()
-					&& let Some(cb) = &mut state.remove_buffer
-				{
-					let stream = unwrap_stream_ptr(state.stream);
-					cb(stream, &mut state.user_data, buffer);
-				}
+				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					state.remove_buffer.as_ref().unwrap()(state.stream(), &state.user_data, buffer)
+				})
 			}
 		}
 
-		unsafe extern "C" fn on_process<D>(data: *mut ::std::os::raw::c_void) {
+		unsafe extern "C" fn on_process<D>(data: *mut os::raw::c_void) {
 			unsafe {
-				if let Some(state) = (data as *mut ListenerLocalCallbacks<D>).as_mut()
-					&& let Some(cb) = &mut state.process
-				{
-					let stream = unwrap_stream_ptr(state.stream);
-					cb(stream, &mut state.user_data);
-				}
+				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					let process = Process { stream: state.stream() };
+					state.process.as_ref().unwrap()(&process, &state.user_data)
+				})
 			}
 		}
 
-		unsafe extern "C" fn on_drained<D>(data: *mut ::std::os::raw::c_void) {
+		unsafe extern "C" fn on_drained<D>(data: *mut os::raw::c_void) {
 			unsafe {
-				if let Some(state) = (data as *mut ListenerLocalCallbacks<D>).as_mut()
-					&& let Some(cb) = &mut state.drained
-				{
-					let stream = unwrap_stream_ptr(state.stream);
-					cb(stream, &mut state.user_data);
-				}
+				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					state.drained.as_ref().unwrap()(state.stream(), &state.user_data)
+				})
 			}
 		}
 
-		let events = unsafe {
-			let mut events: Pin<Box<crate::sys::pw_stream_events>> = Box::pin(mem::zeroed());
-			events.version = crate::sys::PW_VERSION_STREAM_EVENTS;
+		// SAFETY: a zeroed table has no callbacks; version and the set ones follow.
+		let mut events: crate::sys::pw_stream_events = unsafe { mem::zeroed() };
+		events.version = crate::sys::PW_VERSION_STREAM_EVENTS;
+		if self.state_changed.is_some() {
+			events.state_changed = Some(on_state_changed::<D>);
+		}
+		if self.control_info.is_some() {
+			events.control_info = Some(on_control_info::<D>);
+		}
+		if self.io_changed.is_some() {
+			events.io_changed = Some(on_io_changed::<D>);
+		}
+		if self.param_changed.is_some() {
+			events.param_changed = Some(on_param_changed::<D>);
+		}
+		if self.add_buffer.is_some() {
+			events.add_buffer = Some(on_add_buffer::<D>);
+		}
+		if self.remove_buffer.is_some() {
+			events.remove_buffer = Some(on_remove_buffer::<D>);
+		}
+		if self.process.is_some() {
+			events.process = Some(on_process::<D>);
+		}
+		if self.drained.is_some() {
+			events.drained = Some(on_drained::<D>);
+		}
+		events
+	}
+}
 
-			if callbacks.state_changed.is_some() {
-				events.state_changed = Some(on_state_changed::<D>);
-			}
-			if callbacks.control_info.is_some() {
-				events.control_info = Some(on_control_info::<D>);
-			}
-			if callbacks.io_changed.is_some() {
-				events.io_changed = Some(on_io_changed::<D>);
-			}
-			if callbacks.param_changed.is_some() {
-				events.param_changed = Some(on_param_changed::<D>);
-			}
-			if callbacks.add_buffer.is_some() {
-				events.add_buffer = Some(on_add_buffer::<D>);
-			}
-			if callbacks.remove_buffer.is_some() {
-				events.remove_buffer = Some(on_remove_buffer::<D>);
-			}
-			if callbacks.process.is_some() {
-				events.process = Some(on_process::<D>);
-			}
-			if callbacks.drained.is_some() {
-				events.drained = Some(on_drained::<D>);
-			}
+/// The stream inside its [`process`](ListenerLocalBuilder::process) callback, the only place
+/// a [`Buffer`] can be dequeued.
+///
+/// It dereferences to the [`Stream`]. A buffer cannot leave the callback, since PipeWire unmaps
+/// buffers whenever the loop runs on:
+///
+/// ```compile_fail,E0521
+/// # use kodecs_pipewire::{buffer::Buffer, stream::Stream};
+/// # use std::cell::RefCell;
+/// fn keep(stream: &Stream, kept: &'static RefCell<Option<Buffer<'static>>>) {
+///     let _listener = stream
+///         .add_local_listener::<()>()
+///         .process(|stream, _| *kept.borrow_mut() = stream.dequeue_buffer())
+///         .register();
+/// }
+/// ```
+///
+/// Reading it in the callback is fine:
+///
+/// ```no_run
+/// # use kodecs_pipewire::{buffer::Buffer, stream::Stream};
+/// # use std::cell::RefCell;
+/// fn keep(stream: &Stream, kept: &'static RefCell<Option<u64>>) {
+///     let _listener = stream
+///         .add_local_listener::<()>()
+///         .process(|stream, _| *kept.borrow_mut() = stream.dequeue_buffer().map(|b| b.requested()))
+///         .register();
+/// }
+/// ```
+pub struct Process<'a> {
+	stream: &'a Stream,
+}
 
-			events
-		};
+impl Process<'_> {
+	/// Take a buffer to fill or read, queued back to the stream when dropped.
+	///
+	/// While any dequeued buffer is borrowed, this thread cannot disconnect, mutate, or destroy
+	/// a stream, or run a loop, any of which could unmap it; those calls panic instead.
+	pub fn dequeue_buffer(&self) -> Option<Buffer<'_>> {
+		// SAFETY: the buffer is dequeued from this stream and borrows it only inside this callback.
+		unsafe { Buffer::from_raw(self.stream.dequeue_raw_buffer(), self.stream) }
+	}
+}
 
-		(events, callbacks)
+impl std::ops::Deref for Process<'_> {
+	type Target = Stream;
+
+	fn deref(&self) -> &Stream {
+		self.stream
 	}
 }
 
@@ -598,6 +694,30 @@ impl<D> ListenerLocalCallbacks<D> {
 ///     .register();
 /// # }
 /// ```
+///
+/// Callbacks share their user data, since a callback that calls back into its stream reenters
+/// the listener, so mutable state needs a cell:
+///
+/// ```compile_fail,E0594
+/// # use kodecs_pipewire::stream::Stream;
+/// fn count(stream: &Stream) {
+///     let _listener = stream
+///         .add_local_listener_with_user_data(0u32)
+///         .process(|_, frames| *frames += 1)
+///         .register();
+/// }
+/// ```
+///
+/// ```no_run
+/// # use kodecs_pipewire::stream::Stream;
+/// # use std::cell::Cell;
+/// fn count(stream: &Stream) {
+///     let _listener = stream
+///         .add_local_listener_with_user_data(Cell::new(0u32))
+///         .process(|_, frames| frames.set(frames.get() + 1))
+///         .register();
+/// }
+/// ```
 pub struct ListenerLocalBuilder<'a, D> {
 	stream: &'a Stream,
 	callbacks: ListenerLocalCallbacks<D>,
@@ -626,7 +746,7 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 	#[must_use = "Call `.register()` to start receiving events"]
 	pub fn state_changed<F>(mut self, callback: F) -> Self
 	where
-		F: FnMut(&Stream, &mut D, StreamState, StreamState) + 'static,
+		F: Fn(&Stream, &D, StreamState, StreamState) + 'static,
 	{
 		self.callbacks.state_changed = Some(Box::new(callback));
 		self
@@ -654,7 +774,7 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 	#[must_use = "Call `.register()` to start receiving events"]
 	pub fn control_info<F>(mut self, callback: F) -> Self
 	where
-		F: FnMut(&Stream, &mut D, u32, *const crate::sys::pw_stream_control) + 'static,
+		F: Fn(&Stream, &D, u32, *const crate::sys::pw_stream_control) + 'static,
 	{
 		self.callbacks.control_info = Some(Box::new(callback));
 		self
@@ -683,7 +803,7 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 	#[must_use = "Call `.register()` to start receiving events"]
 	pub fn io_changed<F>(mut self, callback: F) -> Self
 	where
-		F: FnMut(&Stream, &mut D, u32, *mut os::raw::c_void, u32) + 'static,
+		F: Fn(&Stream, &D, u32, *mut os::raw::c_void, u32) + 'static,
 	{
 		self.callbacks.io_changed = Some(Box::new(callback));
 		self
@@ -713,7 +833,7 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 	#[must_use = "Call `.register()` to start receiving events"]
 	pub fn param_changed<F>(mut self, callback: F) -> Self
 	where
-		F: FnMut(&Stream, &mut D, u32, Option<&crate::spa::pod::Pod>) + 'static,
+		F: Fn(&Stream, &D, u32, Option<&crate::spa::pod::Pod>) + 'static,
 	{
 		self.callbacks.param_changed = Some(Box::new(callback));
 		self
@@ -740,7 +860,7 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 	#[must_use = "Call `.register()` to start receiving events"]
 	pub fn add_buffer<F>(mut self, callback: F) -> Self
 	where
-		F: FnMut(&Stream, &mut D, *mut crate::sys::pw_buffer) + 'static,
+		F: Fn(&Stream, &D, *mut crate::sys::pw_buffer) + 'static,
 	{
 		self.callbacks.add_buffer = Some(Box::new(callback));
 		self
@@ -767,7 +887,7 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 	#[must_use = "Call `.register()` to start receiving events"]
 	pub fn remove_buffer<F>(mut self, callback: F) -> Self
 	where
-		F: FnMut(&Stream, &mut D, *mut crate::sys::pw_buffer) + 'static,
+		F: Fn(&Stream, &D, *mut crate::sys::pw_buffer) + 'static,
 	{
 		self.callbacks.remove_buffer = Some(Box::new(callback));
 		self
@@ -800,7 +920,7 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 	#[must_use = "Call `.register()` to start receiving events"]
 	pub fn process<F>(mut self, callback: F) -> Self
 	where
-		F: FnMut(&Stream, &mut D) + 'static,
+		F: Fn(&Process<'_>, &D) + 'static,
 	{
 		self.callbacks.process = Some(Box::new(callback));
 		self
@@ -826,7 +946,7 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 	#[must_use = "Call `.register()` to start receiving events"]
 	pub fn drained<F>(mut self, callback: F) -> Self
 	where
-		F: FnMut(&Stream, &mut D) + 'static,
+		F: Fn(&Stream, &D) + 'static,
 	{
 		self.callbacks.drained = Some(Box::new(callback));
 		self
@@ -834,23 +954,17 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 
 	/// Subscribe to events and register any provided callbacks.
 	pub fn register(self) -> Result<StreamListener<D>, Error> {
-		let (events, data) = self.callbacks.into_raw();
-		let (listener, data) = unsafe {
-			let listener: Box<crate::spa::sys::spa_hook> = Box::new(mem::zeroed());
-			let raw_listener = Box::into_raw(listener);
-			let raw_data = Box::into_raw(data);
-			crate::loaded().pw_stream_add_listener(
-				self.stream.as_raw_ptr(),
-				raw_listener,
-				events.as_ref().get_ref(),
-				raw_data as *mut _,
-			);
-			(Box::from_raw(raw_listener), Box::from_raw(raw_data))
+		let events = self.callbacks.events();
+		let stream = self.stream.as_raw_ptr();
+		// SAFETY: the stream dispatches `events` with the callbacks' pointer on this thread, and
+		// cleans its hook list when destroyed, which `Registration` observes.
+		let registration = unsafe {
+			Registration::new(events, self.callbacks, None, |hook, events, data| {
+				crate::loaded().pw_stream_add_listener(stream, hook, events, data)
+			})
 		};
 		Ok(StreamListener {
-			listener,
-			_events: events,
-			_data: data,
+			_registration: registration,
 		})
 	}
 }
@@ -859,12 +973,10 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 ///
 /// This is created by [`stream::ListenerLocalBuilder`][ListenerLocalBuilder] and will receive events as long as it is alive.
 /// When this gets dropped, the listener gets unregistered and no events will be received by it.
+/// It may outlive its stream, and a callback may drop it.
 #[must_use = "Listeners unregister themselves when dropped. Keep the listener alive in order to receive events."]
 pub struct StreamListener<D> {
-	listener: Box<crate::spa::sys::spa_hook>,
-	// Need to stay allocated while the listener is registered
-	_events: Pin<Box<crate::sys::pw_stream_events>>,
-	_data: Box<ListenerLocalCallbacks<D>>,
+	_registration: Registration<crate::sys::pw_stream_events, ListenerLocalCallbacks<D>>,
 }
 
 impl<D> StreamListener<D> {
@@ -874,24 +986,32 @@ impl<D> StreamListener<D> {
 	pub fn unregister(self) {
 		// do nothing, drop will clean up.
 	}
-}
 
-impl<D> std::ops::Drop for StreamListener<D> {
-	fn drop(&mut self) {
-		// SAFETY: the hook was linked on this thread when registered, and Drop runs once.
-		unsafe { crate::spa::utils::hook::remove(&mut *self.listener) };
+	#[cfg(test)]
+	pub(crate) fn linked(&self) -> bool {
+		self._registration.linked()
 	}
 }
 
 bitflags! {
 	/// Extra flags that can be used in [`Stream::connect()`]
+	///
+	/// PipeWire's `RT_PROCESS` is left out: it would run the `!Send` process callback on the
+	/// realtime thread.
+	///
+	/// ```compile_fail,E0599
+	/// let _ = kodecs_pipewire::stream::StreamFlags::RT_PROCESS;
+	/// ```
+	///
+	/// ```
+	/// let _ = kodecs_pipewire::stream::StreamFlags::DRIVER;
+	/// ```
 	#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 	pub struct StreamFlags: crate::sys::pw_stream_flags {
 		const AUTOCONNECT = crate::sys::PW_STREAM_FLAG_AUTOCONNECT;
 		const INACTIVE = crate::sys::PW_STREAM_FLAG_INACTIVE;
 		const MAP_BUFFERS = crate::sys::PW_STREAM_FLAG_MAP_BUFFERS;
 		const DRIVER = crate::sys::PW_STREAM_FLAG_DRIVER;
-		const RT_PROCESS = crate::sys::PW_STREAM_FLAG_RT_PROCESS;
 		const NO_CONVERT = crate::sys::PW_STREAM_FLAG_NO_CONVERT;
 		const EXCLUSIVE = crate::sys::PW_STREAM_FLAG_EXCLUSIVE;
 		const DONT_RECONNECT = crate::sys::PW_STREAM_FLAG_DONT_RECONNECT;

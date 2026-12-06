@@ -2,12 +2,18 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
+	ffi::CString,
 	ops::Deref,
 	ptr,
 	rc::{Rc, Weak},
 };
 
-use super::{Registry, RegistryBox};
+use super::{GlobalObject, Registry, RegistryBox};
+use crate::{
+	Error,
+	proxy::{Proxy, ProxyT},
+	types::ObjectType,
+};
 
 #[derive(Debug)]
 struct RegistryRcInner {
@@ -43,6 +49,45 @@ impl RegistryRc {
 		Self {
 			inner: Rc::new(RegistryRcInner { registry, _core: core }),
 		}
+	}
+
+	/// Bind to a global object.
+	///
+	/// Bind to the global object and get a proxy to the object. After this call, methods can be sent to the remote global object and events can be received.
+	///
+	/// Usually this is called in callbacks for the [`global`](super::ListenerLocalBuilder::global) event.
+	/// The proxy holds this registry's core, so it stays connected while the proxy lives.
+	///
+	/// # Errors
+	/// If `T` does not match the type of the global object, [`Error::WrongProxyType`] is returned.
+	pub fn bind<T: ProxyT, P: AsRef<crate::spa::utils::dict::DictRef>>(
+		&self,
+		object: &GlobalObject<P>,
+	) -> Result<T, Error> {
+		if let ObjectType::Other(_) = object.type_ {
+			return Err(Error::WrongProxyType);
+		}
+		let proxy = unsafe {
+			let type_ = CString::new(object.type_.to_str()).unwrap();
+			let version = object.type_.client_version();
+
+			crate::spa::spa_interface_call_method!(
+				self.as_raw_ptr(),
+				crate::sys::pw_registry_methods,
+				bind,
+				object.id,
+				type_.as_ptr(),
+				version,
+				0
+			)
+		};
+
+		let proxy = ptr::NonNull::new(proxy.cast()).ok_or(Error::NoMemory)?;
+
+		// SAFETY: the registry's core made this new proxy, which nothing else owns.
+		unsafe { Proxy::new(proxy, self.inner._core.clone()) }
+			.downcast()
+			.map_err(|(_, e)| e)
 	}
 
 	pub fn downgrade(&self) -> RegistryWeak {

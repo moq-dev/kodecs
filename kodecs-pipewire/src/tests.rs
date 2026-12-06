@@ -1,15 +1,18 @@
 //! The client against the real `libpipewire-0.3.so.0` and a private headless daemon.
 
 use crate::{
+	Error,
 	context::ContextRc,
+	core::{CoreRc, PW_ID_CORE},
 	keys,
+	loop_::Timeout,
 	main_loop::MainLoopRc,
 	metadata::Metadata,
 	node::Node,
 	permissions::PermissionFlags,
 	properties::properties,
 	proxy::{Proxy, ProxyT},
-	registry::GlobalObject,
+	registry::{GlobalObject, RegistryRc},
 	spa::{
 		self,
 		param::{
@@ -28,6 +31,7 @@ use std::{
 	cell::{Cell, RefCell},
 	io::{BufRead, BufReader},
 	os::unix::{net::UnixStream, process::CommandExt},
+	panic::AssertUnwindSafe,
 	path::PathBuf,
 	process::{Child, Command, Stdio},
 	rc::Rc,
@@ -298,14 +302,6 @@ fn buffers() -> Vec<u8> {
 	})
 }
 
-/// Per-stream state the listeners share with the test.
-#[derive(Default)]
-struct Side {
-	format: Option<VideoInfoRaw>,
-	streaming: bool,
-	frames: u32,
-}
-
 #[test]
 fn video_stream_negotiates_and_flows() {
 	let (daemon, mainloop, context) = setup();
@@ -318,10 +314,11 @@ fn video_stream_negotiates_and_flows() {
 	let source = StreamRc::new(core.clone(), "kodecs-source", video.clone()).unwrap();
 	let sink = StreamRc::new(core.clone(), "kodecs-sink", video).unwrap();
 
-	fn listen<'a>(stream: &'a StreamRc, role: &'static str) -> ListenerLocalBuilder<'a, Side> {
+	// Each stream's user data counts the frames it processed.
+	fn listen<'a>(stream: &'a StreamRc, role: &'static str) -> ListenerLocalBuilder<'a, Cell<u32>> {
 		stream
-			.add_local_listener_with_user_data(Side::default())
-			.param_changed(move |stream, side, id, param| {
+			.add_local_listener_with_user_data(Cell::new(0))
+			.param_changed(move |stream, _, id, param| {
 				let Some(param) = param.filter(|_| id == ParamType::Format.as_raw()) else {
 					return;
 				};
@@ -331,27 +328,26 @@ fn video_stream_negotiates_and_flows() {
 				);
 				let mut info = VideoInfoRaw::new();
 				info.parse(param).unwrap();
-				side.format = Some(info);
+				assert_eq!((info.format(), info.size()), (VideoFormat::BGRx, SIZE), "{role}");
 				let buffers = buffers();
 				stream
 					.update_params(&mut [Pod::from_bytes(&buffers).unwrap()])
 					.unwrap_or_else(|e| panic!("{role}: {e}"));
 			})
-			.state_changed(move |_, side, _, new| {
+			.state_changed(move |_, _, _, new| {
 				assert!(!matches!(new, StreamState::Error(_)), "{role}: {new:?}");
-				side.streaming = matches!(new, StreamState::Streaming);
 			})
 	}
 
 	let received = Rc::new(Cell::new(None));
 	let _source = listen(&source, "source")
-		.process(|stream, side| {
+		.process(|stream, frames| {
 			let Some(mut buffer) = stream.dequeue_buffer() else {
 				return;
 			};
-			side.frames += 1;
+			frames.set(frames.get() + 1);
 			let data = &mut buffer.datas_mut()[0];
-			data.data_mut().expect("mapped buffer").fill(side.frames as u8);
+			data.data_mut().expect("mapped buffer").fill(frames.get() as u8);
 			let chunk = data.chunk_mut();
 			*chunk.offset_mut() = 0;
 			*chunk.size_mut() = FRAME;
@@ -359,9 +355,11 @@ fn video_stream_negotiates_and_flows() {
 		})
 		.register()
 		.unwrap();
+	// Whether disconnecting and running the loop, which would unmap the borrowed buffer, panicked.
+	let refused = Rc::new(Cell::new(None));
 	let _sink = listen(&sink, "sink")
 		.process({
-			let received = received.clone();
+			let (received, refused, mainloop) = (received.clone(), refused.clone(), mainloop.downgrade());
 			move |stream, _| {
 				let Some(mut buffer) = stream.dequeue_buffer() else {
 					return;
@@ -372,6 +370,12 @@ fn video_stream_negotiates_and_flows() {
 				// Keep the first frame while the clock waits for the enumerated formats.
 				if received.get().is_none() {
 					received.set(Some((size, bytes[0], bytes.iter().all(|&b| b == bytes[0]))));
+					let panics = |action: &dyn Fn()| std::panic::catch_unwind(AssertUnwindSafe(action)).is_err();
+					let mainloop = mainloop.upgrade().unwrap();
+					refused.set(Some((
+						panics(&|| drop(stream.disconnect())),
+						panics(&|| drop(mainloop.loop_().iterate(Timeout::None))),
+					)));
 				}
 			}
 		})
@@ -471,8 +475,320 @@ fn video_stream_negotiates_and_flows() {
 	clock.update_timer(Some(frame), Some(frame)).into_result().unwrap();
 	run(&mainloop);
 
+	assert_eq!(refused.get(), Some((true, true)));
 	let (size, first, uniform) = received.get().unwrap();
 	assert_eq!(size, FRAME as usize);
 	assert!(first > 0 && uniform);
 	assert_eq!(*offers.borrow(), [(VideoFormat::BGRx, SIZE)]);
+}
+
+/// Connect to the private daemon by its socket path.
+fn connect(daemon: &Daemon, context: &ContextRc) -> CoreRc {
+	let socket = daemon.socket();
+	context
+		.connect_rc(Some(properties! { *keys::REMOTE_NAME => socket.to_str().unwrap() }))
+		.unwrap()
+}
+
+/// Run `mainloop` until the daemon has answered every request sent on `core` before this.
+fn roundtrip(mainloop: &MainLoopRc, core: &CoreRc) {
+	let pending = core.sync(0).unwrap();
+	let _listener = core
+		.add_listener_local()
+		.done({
+			let mainloop = mainloop.downgrade();
+			move |id, seq| {
+				if id == PW_ID_CORE && seq == pending {
+					mainloop.upgrade().unwrap().quit();
+				}
+			}
+		})
+		.register();
+	run(mainloop);
+}
+
+/// The global id of the daemon's `default` metadata.
+fn default_metadata(mainloop: &MainLoopRc, core: &CoreRc, registry: &RegistryRc) -> u32 {
+	let id = Rc::new(Cell::new(None));
+	let _listener = registry
+		.add_listener_local()
+		.global({
+			let id = id.clone();
+			move |global| {
+				if global.props.and_then(|props| props.get("metadata.name")) == Some("default") {
+					id.set(Some(global.id));
+				}
+			}
+		})
+		.register();
+	roundtrip(mainloop, core);
+	id.get().expect("the daemon has default metadata")
+}
+
+fn metadata(registry: &RegistryRc, id: u32) -> Metadata {
+	registry
+		.bind(&GlobalObject {
+			id,
+			permissions: PermissionFlags::empty(),
+			type_: ObjectType::Metadata,
+			version: 0,
+			props: None::<&DictRef>,
+		})
+		.unwrap()
+}
+
+#[test]
+fn listener_outlives_its_proxy() {
+	let (daemon, mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let registry = core.get_registry_rc().unwrap();
+	let id = default_metadata(&mainloop, &core, &registry);
+
+	let first = metadata(&registry, id);
+	let stale = first.add_listener_local().property(|_, _, _, _| 0).register();
+	drop(first);
+	// The daemon confirms the destroy, which frees the proxy unless the listener holds it.
+	roundtrip(&mainloop, &core);
+
+	// A freed proxy's memory goes to the next proxy of its size, whose listener list the
+	// stale listener would then unlink itself from, dropping this listener with it.
+	let second = metadata(&registry, id);
+	let changes = Rc::new(Cell::new(0));
+	let _listener = second
+		.add_listener_local()
+		.property({
+			let (changes, mainloop) = (changes.clone(), mainloop.downgrade());
+			move |_, key, _, _| {
+				if key == Some("kodecs.outlives") {
+					changes.set(changes.get() + 1);
+					mainloop.upgrade().unwrap().quit();
+				}
+				0
+			}
+		})
+		.register();
+	drop(stale);
+	second.set_property(0, "kodecs.outlives", None, Some("1"));
+	run(&mainloop);
+	assert_eq!(changes.get(), 1);
+}
+
+#[test]
+fn proxy_keeps_its_core_connected() {
+	let (daemon, mainloop, context) = setup();
+	let id = {
+		let core = connect(&daemon, &context);
+		let registry = core.get_registry_rc().unwrap();
+		default_metadata(&mainloop, &core, &registry)
+	};
+	let (metadata, listener) = {
+		let core = connect(&daemon, &context);
+		let registry = core.get_registry_rc().unwrap();
+		let listener = registry.add_listener_local().global(|_| ()).register();
+		(metadata(&registry, id), listener)
+	};
+	// The registry, its core, and this proxy's listeners outlive every handle the test
+	// dropped; a stranded proxy would dereference its disconnected core here.
+	let changes = Rc::new(Cell::new(0));
+	let _changes = metadata
+		.add_listener_local()
+		.property({
+			let (changes, mainloop) = (changes.clone(), mainloop.downgrade());
+			move |_, key, _, _| {
+				if key == Some("kodecs.connected") {
+					changes.set(changes.get() + 1);
+					mainloop.upgrade().unwrap().quit();
+				}
+				0
+			}
+		})
+		.register();
+	metadata.set_property(0, "kodecs.connected", None, Some("1"));
+	run(&mainloop);
+	assert_eq!(changes.get(), 1);
+	drop(metadata);
+	drop(listener);
+}
+
+thread_local! {
+	// Callback environments dropped so far on this test's thread.
+	static DROPPED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Counts its drop in [`DROPPED`], read without touching the environment that held it.
+struct Canary;
+
+impl Drop for Canary {
+	fn drop(&mut self) {
+		DROPPED.set(DROPPED.get() + 1);
+	}
+}
+
+/// Drop the handle in `slot` from its own callback, returning whether the callback's
+/// environment survived until the callback returned.
+fn drop_self<T>(slot: &RefCell<Option<T>>) -> bool {
+	let before = DROPPED.get();
+	drop(slot.borrow_mut().take());
+	DROPPED.get() == before
+}
+
+#[test]
+fn callbacks_drop_their_own_listener() {
+	let (daemon, mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let registry = core.get_registry_rc().unwrap();
+	let survived = Rc::new(RefCell::new(Vec::new()));
+
+	let registry_slot = Rc::new(RefCell::new(None));
+	*registry_slot.borrow_mut() = Some(
+		registry
+			.add_listener_local()
+			.global({
+				let (slot, survived, canary) = (Rc::downgrade(&registry_slot), survived.clone(), Canary);
+				move |_| {
+					let _ = &canary;
+					if let Some(slot) = slot.upgrade() {
+						survived.borrow_mut().push(("registry", drop_self(&slot)));
+					}
+				}
+			})
+			.register(),
+	);
+
+	let core_slot = Rc::new(RefCell::new(None));
+	*core_slot.borrow_mut() = Some(
+		core.add_listener_local()
+			.done({
+				let (slot, survived, canary) = (Rc::downgrade(&core_slot), survived.clone(), Canary);
+				move |_, _| {
+					let _ = &canary;
+					if let Some(slot) = slot.upgrade() {
+						survived.borrow_mut().push(("core", drop_self(&slot)));
+					}
+				}
+			})
+			.register(),
+	);
+
+	let stream = StreamRc::new(core.clone(), "kodecs-self-drop", properties! { *keys::MEDIA_TYPE => "Video" })
+		.unwrap();
+	let stream_slot = Rc::new(RefCell::new(None));
+	*stream_slot.borrow_mut() = Some(
+		stream
+			.add_local_listener::<()>()
+			.state_changed({
+				let (slot, survived, canary) = (Rc::downgrade(&stream_slot), survived.clone(), Canary);
+				move |_, _, _, _| {
+					let _ = &canary;
+					if let Some(slot) = slot.upgrade() {
+						survived.borrow_mut().push(("stream", drop_self(&slot)));
+					}
+				}
+			})
+			.register()
+			.unwrap(),
+	);
+	// Connecting enters the connecting state from inside this call.
+	let video = video_format(VideoFormat::BGRx, Value::Rectangle(SIZE));
+	stream
+		.connect(
+			Direction::Input,
+			None,
+			StreamFlags::empty(),
+			&mut [Pod::from_bytes(&video).unwrap()],
+		)
+		.unwrap();
+
+	roundtrip(&mainloop, &core);
+
+	// A leaked loop lets the timer own its source.
+	let leaked: &'static MainLoopRc = Box::leak(Box::new(mainloop.clone()));
+	let timer_slot = Rc::new(RefCell::new(None));
+	let timer = leaked.loop_().add_timer({
+		let (slot, survived, canary) = (Rc::downgrade(&timer_slot), survived.clone(), Canary);
+		move |_| {
+			let _ = &canary;
+			if let Some(slot) = slot.upgrade() {
+				survived.borrow_mut().push(("timer", drop_self(&slot)));
+				leaked.quit();
+			}
+		}
+	});
+	timer.update_timer(Some(Duration::from_millis(1)), None).into_result().unwrap();
+	*timer_slot.borrow_mut() = Some(timer);
+	run(&mainloop);
+	let mut survived = survived.take();
+	survived.sort();
+	assert_eq!(
+		survived,
+		[("core", true), ("registry", true), ("stream", true), ("timer", true)]
+	);
+	assert_eq!(DROPPED.get(), 4);
+}
+
+#[test]
+fn stream_listener_outlives_its_stream() {
+	let (daemon, _mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let stream = StreamRc::new(core, "kodecs-outlived", properties! { *keys::MEDIA_TYPE => "Video" }).unwrap();
+	let listener = stream.add_local_listener::<()>().drained(|_, _| ()).register().unwrap();
+	assert!(listener.linked());
+	drop(stream);
+	// Destroying the stream unlinked the hook, so dropping the listener leaves the freed list alone.
+	assert!(!listener.linked());
+}
+
+#[test]
+fn unconnected_stream_has_no_node() {
+	let (daemon, _mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let stream = StreamRc::new(core, "kodecs-unconnected", properties! { *keys::MEDIA_TYPE => "Video" }).unwrap();
+	let unconnected = |stream: &StreamRc| {
+		assert!(!stream.is_driving());
+		let Err(Error::SpaError(error)) = stream.trigger_process() else {
+			panic!("triggered a stream without a node");
+		};
+		assert_eq!(error.raw_os_error(), libc::ENOTCONN);
+	};
+	unconnected(&stream);
+
+	// PipeWire's realtime flag is refused before it creates a node.
+	let realtime = StreamFlags::from_bits_retain(crate::sys::PW_STREAM_FLAG_RT_PROCESS);
+	assert!(matches!(
+		stream.connect(Direction::Input, None, realtime, &mut []),
+		Err(Error::UnsupportedFlags)
+	));
+	unconnected(&stream);
+
+	stream.connect(Direction::Input, None, StreamFlags::DRIVER, &mut []).unwrap();
+	assert!(stream.is_driving());
+	stream.disconnect().unwrap();
+	unconnected(&stream);
+}
+
+#[test]
+fn properties_are_snapshots() {
+	let (daemon, _mainloop, context) = setup();
+	// Each value is long enough that a freed copy loses its first bytes to the allocator.
+	const OLD: &str = "kodecs-snapshot-old-value";
+	context.update_properties(properties! { "kodecs.snapshot" => OLD }.dict());
+	let props = context.properties();
+	let value = props.get("kodecs.snapshot").unwrap();
+	context.update_properties(properties! { "kodecs.snapshot" => "kodecs-snapshot-new-value" }.dict());
+	assert_eq!(value, OLD);
+	assert_eq!(context.properties().get("kodecs.snapshot"), Some("kodecs-snapshot-new-value"));
+
+	// Connecting overwrites `node.async`.
+	let core = connect(&daemon, &context);
+	let stream = StreamRc::new(
+		core,
+		"kodecs-snapshot",
+		properties! { *keys::MEDIA_TYPE => "Video", "node.async" => OLD },
+	)
+	.unwrap();
+	let props = stream.properties();
+	let value = props.get("node.async").unwrap();
+	stream.connect(Direction::Input, None, StreamFlags::empty(), &mut []).unwrap();
+	assert_eq!(value, OLD);
+	assert_eq!(stream.properties().get("node.async"), Some("true"));
 }

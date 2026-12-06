@@ -803,6 +803,8 @@ pub(crate) struct Symbols {
 		data: *mut ::std::os::raw::c_void,
 	),
 	pub pw_proxy_destroy: unsafe extern "C" fn(proxy: *mut pw_proxy),
+	pub pw_proxy_ref: unsafe extern "C" fn(proxy: *mut pw_proxy),
+	pub pw_proxy_unref: unsafe extern "C" fn(proxy: *mut pw_proxy),
 	pub pw_proxy_get_id: unsafe extern "C" fn(proxy: *mut pw_proxy) -> u32,
 	pub pw_proxy_get_type:
 		unsafe extern "C" fn(proxy: *mut pw_proxy, version: *mut u32) -> *const ::std::os::raw::c_char,
@@ -898,6 +900,8 @@ impl Symbols {
 			unsafe { __library.get(b"pw_context_update_properties\0") }.map(|sym| *sym)?;
 		let pw_proxy_add_listener = unsafe { __library.get(b"pw_proxy_add_listener\0") }.map(|sym| *sym)?;
 		let pw_proxy_destroy = unsafe { __library.get(b"pw_proxy_destroy\0") }.map(|sym| *sym)?;
+		let pw_proxy_ref = unsafe { __library.get(b"pw_proxy_ref\0") }.map(|sym| *sym)?;
+		let pw_proxy_unref = unsafe { __library.get(b"pw_proxy_unref\0") }.map(|sym| *sym)?;
 		let pw_proxy_get_id = unsafe { __library.get(b"pw_proxy_get_id\0") }.map(|sym| *sym)?;
 		let pw_proxy_get_type = unsafe { __library.get(b"pw_proxy_get_type\0") }.map(|sym| *sym)?;
 		let pw_main_loop_new = unsafe { __library.get(b"pw_main_loop_new\0") }.map(|sym| *sym)?;
@@ -945,6 +949,8 @@ impl Symbols {
 			pw_context_update_properties,
 			pw_proxy_add_listener,
 			pw_proxy_destroy,
+			pw_proxy_ref,
+			pw_proxy_unref,
 			pw_proxy_get_id,
 			pw_proxy_get_type,
 			pw_main_loop_new,
@@ -1060,6 +1066,12 @@ impl Symbols {
 	}
 	pub unsafe fn pw_proxy_destroy(&self, proxy: *mut pw_proxy) {
 		unsafe { (self.pw_proxy_destroy)(proxy) }
+	}
+	pub unsafe fn pw_proxy_ref(&self, proxy: *mut pw_proxy) {
+		unsafe { (self.pw_proxy_ref)(proxy) }
+	}
+	pub unsafe fn pw_proxy_unref(&self, proxy: *mut pw_proxy) {
+		unsafe { (self.pw_proxy_unref)(proxy) }
 	}
 	pub unsafe fn pw_proxy_get_id(&self, proxy: *mut pw_proxy) -> u32 {
 		unsafe { (self.pw_proxy_get_id)(proxy) }

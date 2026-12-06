@@ -40,7 +40,12 @@ impl MainLoop {
 		}
 	}
 
+	/// Run the loop until [`quit`](Self::quit).
+	///
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer), which events could unmap.
 	pub fn run(&self) {
+		crate::buffer::assert_none_dequeued("run a loop");
 		unsafe {
 			crate::loaded().pw_main_loop_run(self.as_raw_ptr());
 		}
