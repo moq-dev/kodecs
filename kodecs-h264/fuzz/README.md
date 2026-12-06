@@ -5,7 +5,7 @@ that parses writes back out to the same values. It starts with the checked-in
 streams in `tests/data`.
 
 `split` decodes an Annex B stream twice, each NAL unit whole and then pushed in
-pieces split at random (its first 8 bytes seed the splits), and checks both give
+pieces split at random (a hash of the stream seeds the splits), and checks both give
 the same pictures, each ready by the end of the same unit, and the same error for
 each unit.
 

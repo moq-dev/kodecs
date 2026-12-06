@@ -47,8 +47,9 @@ impl Kodecs {
 	/// [`Decoder::receive`] without it.
 	fn feed(&mut self, au: &[u8], id: u64, size: usize, mut each: Option<&mut dyn FnMut(Packet<'_>)>) -> Result<()> {
 		let size = size.max(1);
-		let count = au.len().div_ceil(size);
-		let mut packets = au.chunks(size).enumerate();
+		let count = au.len().div_ceil(size).max(1);
+		// An empty access unit is one empty packet, still its last.
+		let mut packets = au.chunks(size).chain(au.is_empty().then_some(&[][..])).enumerate();
 		// Takes the next packet, telling `each` first if it is the last.
 		let mut next = |each: &mut Option<&mut dyn FnMut(Packet<'_>)>| {
 			let (index, packet) = packets.next()?;
@@ -87,10 +88,12 @@ impl Kodecs {
 				first = result.map_err(fail);
 			}
 		};
-		// The bytes of the open unit the packet carries.
+		// The bytes of the open unit the packet carries, and whether the unit has any, as
+		// `send` skips an empty one.
 		let mut piece = Vec::new();
 		'units: loop {
 			let mut unit = self.decoder.unit(id);
+			let mut empty = true;
 			loop {
 				while let Some((&byte, rest)) = packet.split_first() {
 					packet = rest;
@@ -99,7 +102,9 @@ impl Kodecs {
 						// A start code ends the unit, less the zeros before it, and opens the next.
 						1 if zeros >= 2 => {
 							zeros = 0;
-							keep(unit.finish_with(&piece));
+							if !(empty && piece.is_empty()) {
+								keep(unit.finish_with(&piece));
+							}
 							piece.clear();
 							continue 'units;
 						}
@@ -110,6 +115,7 @@ impl Kodecs {
 						}
 					}
 				}
+				empty &= piece.is_empty();
 				keep(unit.push(&piece));
 				piece.clear();
 				if let Some(each) = each.as_mut() {
@@ -120,7 +126,9 @@ impl Kodecs {
 				match next(&mut each) {
 					Some(more) => packet = more,
 					None => {
-						keep(unit.finish());
+						if !empty {
+							keep(unit.finish());
+						}
 						break 'units;
 					}
 				}

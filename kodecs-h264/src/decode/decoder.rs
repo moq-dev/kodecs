@@ -56,8 +56,10 @@ const PPS_ID_BYTES: usize = 48;
 /// the same however a unit is split.
 ///
 /// A stream outside that scope, such as interlacing or High profile's 8x8 transform, fails with
-/// [`Error::Unsupported`], and a damaged one with another [`Error`]: nothing is concealed. After
-/// an error, decoding resumes at the next picture that needs nothing the error lost.
+/// [`Error::Unsupported`], and a damaged one with another [`Error`]: nothing is concealed, except
+/// that a picture goes out at its last macroblock, before the bytes after it are checked, so
+/// damage there is reported when its unit finishes, after the picture. After an error, decoding
+/// resumes at the next picture that needs nothing the error lost.
 pub struct Decoder {
 	parser: Parser,
 	kernels: Kernels,
@@ -157,6 +159,10 @@ struct Receiving {
 	rbsp: Vec<u8>,
 	/// The slice, once its header has arrived.
 	data: Option<Data>,
+	/// The RBSP bytes already searched for a set bit the header may end at.
+	scanned: usize,
+	/// Whether the decoder skips the slice, checking only its bytes.
+	skip: bool,
 }
 
 /// A slice whose header has arrived.
@@ -447,6 +453,8 @@ impl Decoder {
 						unescaper: Unescaper::default(),
 						rbsp: Vec::new(),
 						data: None,
+						scanned: 0,
+						skip: false,
 					}))
 				}
 				Some(_) => Incoming::Whole(Vec::new()),
@@ -475,8 +483,7 @@ impl Decoder {
 				}
 			}
 			Incoming::Slice(mut slice) => match self.receive_slice(&mut slice, bytes, complete) {
-				Ok(true) => (Ok(()), Incoming::Slice(slice)),
-				Ok(false) => (Ok(()), Incoming::Discard),
+				Ok(()) => (Ok(()), Incoming::Slice(slice)),
 				Err(err) => (Err(err), Incoming::Discard),
 			},
 		};
@@ -500,8 +507,8 @@ impl Decoder {
 		}
 	}
 
-	/// Takes the next bytes of a slice, returning whether to take the rest of its unit.
-	fn receive_slice(&mut self, slice: &mut Receiving, mut bytes: &[u8], complete: bool) -> Result<bool, Error> {
+	/// Takes the next bytes of a slice.
+	fn receive_slice(&mut self, slice: &mut Receiving, mut bytes: &[u8], complete: bool) -> Result<(), Error> {
 		// Bytes past damage or the size limit are refused only after those before them decode,
 		// so the error is the same however the unit is split.
 		let mut status = Ok(());
@@ -511,7 +518,7 @@ impl Decoder {
 			bytes = &bytes[take..];
 			let limit = match self.slice_limit(&slice.head) {
 				Some(limit) => limit,
-				None if slice.head.len() < PPS_ID_BYTES && !complete => return Ok(true),
+				None if slice.head.len() < PPS_ID_BYTES && !complete => return Ok(()),
 				None => self.parser.max_nal_bytes(),
 			};
 			slice.limit = Some(limit);
@@ -521,10 +528,23 @@ impl Decoder {
 		if status.is_ok() {
 			status = slice.take(bytes, slice.limit.unwrap_or(0));
 		}
+		if slice.skip {
+			// A skipped slice's bytes are still checked, as when it arrives whole.
+			slice.rbsp.clear();
+			return status;
+		}
 		let decoded = self.decode_slice(slice, complete && status.is_ok());
 		match (decoded, status) {
-			(Err(err), _) | (_, Err(err)) => Err(err),
-			(Ok(keep), Ok(())) => Ok(keep),
+			(Err(err), _) => Err(err),
+			(_, Err(err)) => {
+				// As for a macroblock that fails, the picture this slice was decoding is lost
+				// with it, not reported again as incomplete by the next.
+				if slice.data.is_some() {
+					self.building = None;
+				}
+				Err(err)
+			}
+			(Ok(()), Ok(())) => Ok(()),
 		}
 	}
 
@@ -539,9 +559,15 @@ impl Decoder {
 	}
 
 	/// Decodes what the slice's RBSP so far allows: its header once whole, then its macroblocks.
-	/// Returns whether to take the rest of the unit.
-	fn decode_slice(&mut self, slice: &mut Receiving, complete: bool) -> Result<bool, Error> {
-		if slice.data.is_none() {
+	fn decode_slice(&mut self, slice: &mut Receiving, complete: bool) -> Result<(), Error> {
+		if slice.data.is_none() && !slice.skip {
+			// The header so far ends at the RBSP's last set bit, so until a later one arrives it
+			// fails the same; checking only the new bytes keeps a long run of zeros linear.
+			let fresh = slice.rbsp[slice.scanned..].iter().any(|&b| b != 0);
+			slice.scanned = slice.rbsp.len();
+			if !complete && !fresh {
+				return Ok(());
+			}
 			let parsed = (|| {
 				let pps = self
 					.parser
@@ -553,14 +579,16 @@ impl Decoder {
 			})();
 			let (header, sps, pps) = match parsed {
 				// The header runs past the bytes so far.
-				Err(Error::Eof | Error::NoStopBit) if !complete => return Ok(true),
+				Err(Error::Eof | Error::NoStopBit) if !complete => return Ok(()),
 				// A header that fails leaves the picture being decoded alone.
 				Err(err) => return Err(err),
 				Ok(parsed) => parsed,
 			};
 			// A decoder may discard redundant pictures when the primary one decodes (7.4.3).
 			if header.redundant_pic_cnt > 0 {
-				return Ok(false);
+				slice.skip = true;
+				slice.rbsp.clear();
+				return Ok(());
 			}
 			// A slice of another picture while one still misses macroblocks loses that one, but
 			// starts its own, so a lost slice costs no more than its picture.
@@ -584,7 +612,7 @@ impl Decoder {
 			}
 		}
 		let Some(data) = slice.data.as_mut() else {
-			return Ok(true);
+			return Ok(());
 		};
 		let result = self.decode_data(data, &slice.rbsp, complete);
 		if result.is_err() {
@@ -594,7 +622,7 @@ impl Decoder {
 		if data.lost && complete {
 			return Err(Error::Incomplete);
 		}
-		Ok(true)
+		Ok(())
 	}
 
 	/// Opens a slice of the current picture, or starts the next picture with it.
@@ -733,7 +761,7 @@ impl Decoder {
 				);
 				building.deblocked += 1;
 			}
-			if next == width * height {
+			if data.done && next == width * height {
 				self.finish()?;
 			}
 		}

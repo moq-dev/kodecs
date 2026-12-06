@@ -65,12 +65,13 @@ type Output = (usize, u64, usize, usize, [Vec<u8>; 3]);
 
 /// Decodes an Annex B stream twice, each NAL unit whole and then pushed in pieces split at
 /// random, checking that both give the same pictures, each ready by the end of the same unit,
-/// and the same error for each unit. The first 8 bytes seed the splits.
+/// and the same error for each unit. A hash of the stream seeds the splits, so every byte of it
+/// is the stream's.
 pub fn split(data: &[u8]) {
-	let (seed, mut stream) = data.split_at(data.len().min(8));
-	let mut seed = seed.iter().fold(0x9e37_79b9_7f4a_7c15u64, |s, &b| {
+	let mut stream = data;
+	let mut seed = data.iter().fold(0x9e37_79b9_7f4a_7c15u64, |s, &b| {
 		(s ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-	});
+	}) | 1;
 	let mut next = move |n: usize| {
 		seed ^= seed << 13;
 		seed ^= seed >> 7;
@@ -205,8 +206,9 @@ mod tests {
 	fn fixtures_split() {
 		for name in super::super::tests::FIXTURES {
 			let data = std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-			for seed in 0..4u8 {
-				let mut input = vec![seed; 8];
+			// Leading zero bytes change the hash, and so the splits, not the stream.
+			for zeros in 0..4 {
+				let mut input = vec![0; zeros];
 				input.extend_from_slice(&data);
 				super::split(&input);
 			}

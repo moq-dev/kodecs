@@ -130,10 +130,7 @@ impl Cavlc {
 	/// `pos` that isn't the RBSP's last, its stop bit.
 	fn more_data(&mut self, rbsp: &[u8], complete: bool) -> Result<Option<bool>, Error> {
 		if complete {
-			let stop = match self.stop {
-				Some(stop) => stop,
-				None => *self.stop.insert(stop_bit(rbsp)?),
-			};
+			let stop = self.stop(rbsp)?;
 			return match self.pos.cmp(&stop) {
 				std::cmp::Ordering::Less => Ok(Some(true)),
 				std::cmp::Ordering::Equal => Ok(Some(false)),
@@ -141,7 +138,35 @@ impl Cavlc {
 				std::cmp::Ordering::Greater => Err(Error::Eof),
 			};
 		}
-		while let Some(&byte) = rbsp.get(self.scanned) {
+		Ok(self.ones(rbsp, 2).then_some(true))
+	}
+
+	/// Whether the stop bit can still follow the picture's last macroblock, ending at `pos`, or
+	/// `None` until the data so far tells: a last macroblock that read the stop bit is damaged,
+	/// and its picture must not go out.
+	fn stop_follows(&mut self, rbsp: &[u8], complete: bool) -> Result<Option<()>, Error> {
+		if complete {
+			if self.pos > self.stop(rbsp)? {
+				return Err(Error::Eof);
+			}
+			return Ok(Some(()));
+		}
+		Ok(self.ones(rbsp, 1).then_some(()))
+	}
+
+	/// The RBSP's stop bit, once it is whole.
+	fn stop(&mut self, rbsp: &[u8]) -> Result<usize, Error> {
+		match self.stop {
+			Some(stop) => Ok(stop),
+			None => Ok(*self.stop.insert(stop_bit(rbsp)?)),
+		}
+	}
+
+	/// Whether the data so far holds `want` set bits from `pos` on.
+	fn ones(&mut self, rbsp: &[u8], want: u32) -> bool {
+		while self.ones < want
+			&& let Some(&byte) = rbsp.get(self.scanned)
+		{
 			let mask = if self.scanned == self.pos / 8 {
 				0xff >> (self.pos % 8)
 			} else {
@@ -149,11 +174,8 @@ impl Cavlc {
 			};
 			self.ones += (byte & mask).count_ones();
 			self.scanned += 1;
-			if self.ones >= 2 {
-				return Ok(Some(true));
-			}
 		}
-		Ok(None)
+		self.ones >= want
 	}
 }
 
@@ -300,9 +322,13 @@ impl Slice<'_> {
 		let inter = self.kind != SliceType::I;
 		let mut mb = Mb::new();
 		loop {
-			// Whatever follows the picture's last macroblock is checked once the slice ends.
+			// Past the picture's last macroblock, only its stop bit is checked before the picture
+			// goes out; whatever follows it is checked once the slice ends.
 			if *addr == total {
-				return Ok(Progress::Done);
+				return Ok(match state.stop_follows(rbsp, complete)? {
+					Some(()) => Progress::Done,
+					None => Progress::More,
+				});
 			}
 			if state.check {
 				match state.more_data(rbsp, complete)? {

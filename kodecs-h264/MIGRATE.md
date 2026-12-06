@@ -1,5 +1,23 @@
 # Migrating kodecs-h264
 
+## kodecs-h264 0.3 -> 0.4
+
+`Decoder` takes each NAL unit through a `Decoding` handle that `Decoder::unit(tag)` returns,
+which borrows the decoder until the unit ends, so units can't interleave. `Decoder::decode` is
+gone:
+
+- Replace `decoder.decode(nal, tag)?` with `decoder.unit(tag).finish_with(nal)?`.
+- To decode a unit as its bytes arrive, call `unit.push(piece)?` for each piece, take the
+  pictures ready so far with `unit.next_picture()`, then call `unit.finish()?`. Dropping the
+  handle also ends the unit, but discards the error `finish` would return.
+- `Picture::tag` is the tag of the unit holding the picture's first slice.
+
+Pictures come out sooner. A picture is ready at its last macroblock, before its unit ends. A
+stream whose VUI declares `max_num_reorder_frames`, or that uses picture order count type 2,
+has its pictures output once more wait than it reorders, rather than when the buffer fills.
+So a picture can come out before damage after its last macroblock is reported, and a stream
+that reorders more than it declares fails with `Error::Order` instead of being output in order.
+
 ## kodecs-h264 0.2 -> 0.3
 
 The parsers take everything 0.1's parser did, so MPEG-TS import and other remuxers can read
