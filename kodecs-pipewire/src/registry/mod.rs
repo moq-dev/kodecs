@@ -22,12 +22,7 @@
 
 use libc::{c_char, c_void};
 
-use std::{
-	ffi::{CStr, CString},
-	mem,
-	pin::Pin,
-	ptr,
-};
+use std::{ffi::CString, mem, pin::Pin, ptr};
 
 use crate::{
 	Error,
@@ -82,6 +77,9 @@ impl Registry {
 		&self,
 		object: &GlobalObject<P>,
 	) -> Result<T, Error> {
+		if let ObjectType::Other(_) = object.type_ {
+			return Err(Error::WrongProxyType);
+		}
 		let proxy = unsafe {
 			let type_ = CString::new(object.type_.to_str()).unwrap();
 			let version = object.type_.client_version();
@@ -233,8 +231,8 @@ impl<'a> ListenerLocalBuilder<'a> {
 			props: *const crate::spa::sys::spa_dict,
 		) {
 			unsafe {
-				let type_ = CStr::from_ptr(type_).to_str().unwrap();
-				let obj = GlobalObject::new(id, permissions, type_, version, props);
+				let type_ = crate::lossy(type_);
+				let obj = GlobalObject::new(id, permissions, &type_, version, props);
 				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
 				callbacks.global.as_ref().unwrap()(&obj);
 			}

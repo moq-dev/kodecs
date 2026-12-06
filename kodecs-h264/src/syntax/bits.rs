@@ -46,6 +46,10 @@ pub enum Error {
 	/// A picture's slices don't cover it in order: some are missing, or arrive out of order.
 	#[cfg_attr(not(verus_keep_ghost), error("a picture's slices are missing or out of order"))]
 	Incomplete,
+	/// A picture would be output after one that follows it in output order: the stream breaks
+	/// its declared `max_num_reorder_frames` or `max_dec_frame_buffering`.
+	#[cfg_attr(not(verus_keep_ghost), error("a picture would be output out of order"))]
+	Order,
 }
 
 /// Reads bits from a payload after emulation prevention has been removed.

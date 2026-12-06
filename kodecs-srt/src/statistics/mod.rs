@@ -24,8 +24,6 @@ pub struct SocketStatistics {
 	pub rx_decrypted_data: u64,
 
 	pub rx_clock_adjustments: u64,
-	pub rx_clock_drift_mean: i64,
-	pub rx_clock_drift_stddev: i64,
 
 	pub rx_ack2_errors: i64,
 
@@ -138,12 +136,6 @@ pub struct SocketStatistics {
 	/// The total number of received ACK2 (Acknowledgement Acknowledgement) control packets.
 	pub rx_ack2: u64,
 
-	/// The total accumulated time, during which the SRT sender has some data to
-	/// transmit, including packets that have been sent, but not yet acknowledged. In other words,
-	/// the total accumulated duration in microseconds when there was something to deliver (non-empty
-	/// senders' buffer).
-	pub tx_buffer_time: Duration, // usSndDurationTotal
-
 	/// The total number of DATA packets _dropped_ by the SRT sender that have no chance to be
 	/// delivered in time (refer to [TLPKTDROP](https://github.com/Haivision/srt-rfc/blob/master/draft-sharabayko-mops-srt.md#too-late-packet-drop-too-late-packet-drop)
 	/// mechanism).
@@ -172,10 +164,6 @@ pub struct SocketStatistics {
 	/// (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT).
 	pub rx_bytes: u64, // byteRecvTotal
 
-	/// Same as [tx_unique_data](#tx_unique_data), but expressed in bytes, including payload and all
-	/// the headers (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT).
-	pub tx_unique_bytes: u64, // byteSentUniqueTotal
-
 	/// Same as [rx_unique_data](#tx_unique_data), but expressed in bytes, including payload and all
 	/// the headers (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT).
 	pub rx_unique_bytes: u64, // byteRecvUniqueTotal
@@ -184,10 +172,6 @@ pub struct SocketStatistics {
 	/// headers (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT). Bytes for the presently missing (either
 	/// reordered or lost) packets' payloads are estimated based on the average packet size.
 	pub rx_loss_bytes: u64, // byteRcvLossTotal
-
-	/// Same as [tx_retransmit_data](#tx_retransmit_data), but expressed in bytes, including payload
-	/// and all the headers (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT).
-	pub tx_retransmit_bytes: u64, // byteRetransTotal
 
 	/// Same as [tx_dropped_data](#tx_dropped_data), but expressed in bytes, including payload and
 	/// all the headers (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT).
@@ -204,79 +188,6 @@ pub struct SocketStatistics {
 	/// and all the headers (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT).
 	pub rx_decrypt_error_bytes: u64, // byteRcvUndecryptTotal
 
-	/// Current minimum time interval between which consecutive packets are sent microseconds.
-	///
-	/// The `tx_snd_period` is the minimum time (sending period) that must be kept between two
-	/// packets sent consecutively over the link used by an SRT socket. It is not the EXACT time
-	/// interval between two consecutive packets. In the case where the time spent by an application
-	/// between sending two consecutive packets exceeds `tx_snd_period`, the next packet will be
-	/// sent faster, or even immediately, to preserve the average sending rate.
-	///
-	/// **Note**: Does not apply to probing packets.
-	pub tx_snd_period: Duration, // usPktSndPeriod
-
-	/// The maximum number of packets that can be "in flight".
-	///  See also [tx_unacknowledged_data](#tx_unacknowledged_data).
-	///
-	/// The value retrieved on the sender side represents an estimation of the amount of free space
-	/// in the buffer of the peer receiver. The actual amount of available space is periodically
-	/// reported back by the receiver in ACK packets. When this value drops to zero, the next packet
-	/// sent will be dropped by the receiver without processing. The receiver buffer contents should
-	/// normally occupy no more than half of the buffer size (default 8192). If `tx_flow_window`
-	/// value is less than that and becomes even less in the next reports, it means that the receiver
-	/// application on the peer side cannot process the incoming stream fast enough and this may lead
-	/// to a dropped connection.
-	pub tx_flow_window: u64, // pktFlowWindow
-
-	/// The number of packets in flight, therefore `tx_unacknowledged_data <= tx_flow_window`.
-	///
-	/// This is the distance between the packet sequence number that was last reported by an ACK
-	/// message and the sequence number of the latest packet sent (at the moment when the statistics
-	/// are being read).
-	///
-	/// **NOTE:** ACKs are received periodically (at least every 10 ms). This value is most accurate
-	/// just after receiving an ACK and becomes a little exaggerated over time until the next ACK
-	/// arrives. This is because with a new packet sent, while the ACK number stays the same for a
-	/// moment, the value of `tx_unacknowledged_data` increases. But the exact number of packets
-	/// arrived since the last ACK report is unknown. A new statistic might be added which only
-	/// reports the distance between the ACK sequence and the sent sequence at the moment when an
-	/// ACK arrives, and isn't updated until the next ACK arrives. The difference between this value
-	/// and `tx_unacknowledged_data` would then reveal the number of packets with an unknown state
-	/// at that moment.
-	pub tx_unacknowledged_data: u64, // pktFlightSize
-
-	/// Smoothed round-trip time (SRTT), an exponentially-weighted moving average (EWMA) of an
-	/// endpoint's RTT samples, in milliseconds.
-	///
-	/// See [Section 4.10. Round-Trip Time Estimation](https://tools.ietf.org/html/draft-sharabayko-srt-00#section-4.10)
-	/// of the [SRT RFC](https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-00)
-	/// and [RFC 6298: Paxson, V., Allman, M., Chu, J., and M. Sargent, "Computing TCP's Retransmission Timer"](https://datatracker.ietf.org/doc/html/rfc6298)
-	/// for more details.
-	pub tx_average_rtt: Duration, // msRTT
-	pub rx_average_rtt: Duration,
-
-	/// Estimated bandwidth of the network link.
-	///
-	/// The bandwidth is estimated at the receiver. The estimation is based on the time between two
-	/// probing DATA packets. Every 16th data packet is sent immediately after the previous data
-	/// packet. By measuring the delay between probe packets on arrival, it is possible to estimate
-	/// the maximum available transmission rate, which is interpreted as the bandwidth of the link.
-	/// The receiver then sends back a running average calculation to the sender with an ACK message.
-	pub tx_bandwidth: u64, // mbpsBandwidth
-	pub rx_bandwidth: u64,
-
-	/// The available space in the sender's buffer.
-	///
-	/// This value decreases with data scheduled for sending by the application, and increases with
-	/// every ACK received from the receiver, after the packets are sent over the UDP link.
-	pub tx_buffer_available_bytes: u64, // byteAvailSndBuf
-
-	/// The available space in the receiver's buffer, in bytes.
-	///
-	/// This value increases after the application extracts the data from the socket and decreases
-	/// with every packet received from the sender over the UDP link.
-	pub rx_buffer_available_bytes: u64, // byteAvailRcvBuf
-
 	/// Packets in the sender's buffer, sent or not, that are not yet acknowledged or dropped.
 	pub tx_buffered_data: u64, // pktSndBuf
 
@@ -285,17 +196,6 @@ pub struct SocketStatistics {
 
 	/// The timespan of packets in the sender's buffer.
 	pub tx_buffered_time: Duration, // msSndBuf
-
-	/// The number of acknowledged packets in receiver's buffer.
-	///
-	/// This measurement does not include received but not acknowledged packets, stored in the
-	/// receiver's buffer.
-	pub rx_acknowledged_data: u64, // pktRcvBuf
-
-	/// Instantaneous (current) value of `pktRcvBuf`, expressed in bytes, including payload and all
-	/// headers (SRT+UDP+IP). \
-	/// 20 bytes IPv4 + 8 bytes of UDP + 16 bytes SRT header.
-	pub rx_acknowledged_bytes: u64, // byteRcvBuf
 
 	/// The timespan of acknowledged packets in the receiver's buffer.
 	///
@@ -313,10 +213,6 @@ pub struct SocketStatistics {
 	///
 	/// Retransmitted packets can also be considered late.
 	pub rx_belated_data: u64, // pktRcvBelated
-
-	/// Accumulated difference between the current time and the time-to-play of a packet that is
-	/// received late.
-	pub rx_belated_time: Duration, // pktRcvAvgBelatedTime
 }
 
 impl SocketStatistics {

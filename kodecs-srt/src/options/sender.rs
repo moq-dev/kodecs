@@ -72,33 +72,6 @@ pub struct Sender {
 	/// SRTO_PACKETFILTER option additional header space is usually required, which decreases the
 	/// maximum possible value for SRTO_PAYLOADSIZE.
 	pub max_payload_size: PacketSize,
-
-	/// SRTO_RETRANSMITALGO - prioritize this
-	///
-	/// An SRT sender option to choose between two retransmission algorithms:
-	///
-	/// 0 - an intensive retransmission algorithm (default until SRT v1.4.4), and
-	/// 1 - a new efficient retransmission algorithm (introduced in SRT v1.4.2; default since
-	/// SRT v1.4.4).
-	///
-	/// The intensive retransmission algorithm causes the SRT sender to schedule a packet for
-	/// retransmission each time it receives a negative acknowledgement (NAK). On a network
-	/// characterized by low packet loss levels and link capacity high enough to accommodate extra
-	/// retransmission overhead, this algorithm increases the chances of recovering from packet loss
-	/// with a minimum delay, and may better suit end-to-end latency constraints.
-	///
-	/// The new efficient algorithm optimizes the bandwidth usage by producing fewer retransmissions
-	/// per lost packet. It takes SRT statistics into account to determine if a retransmitted packet
-	/// is still in flight and could reach the receiver in time, so that some of the NAK reports are
-	/// ignored by the sender. This algorithm better fits general use cases, as well as cases where
-	/// channel bandwidth is limited.
-	///
-	/// NOTE: This option is effective only on the sending side. It influences the decision as to
-	/// whether a particular reported lost packet should be retransmitted at a certain time or not.
-	///
-	/// NOTE: The efficient retransmission algorithm can only be used when a receiver sends Periodic
-	/// NAK reports. See SRTO_NAKREPORT.
-	pub intensive_retransmission: bool,
 }
 
 impl Default for Sender {
@@ -109,7 +82,6 @@ impl Default for Sender {
 			bandwidth: Default::default(),
 			flow_control_window_size: PacketCount(25600),
 			max_payload_size: PacketSize(1316),
-			intensive_retransmission: false,
 		}
 	}
 }
