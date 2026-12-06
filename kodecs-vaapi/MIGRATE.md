@@ -64,4 +64,6 @@ config.qp = DEFAULT_MIN_QP..=34;
 ## From moq-vaapi
 
 Depend on `kodecs-vaapi` and change imports to `kodecs_vaapi`, then follow
-each section above.
+each section above from the bottom up. The 0.2 -> 0.3 section's
+`Config::new` is gone in 0.4; build `encode::Config` as a struct literal
+instead.

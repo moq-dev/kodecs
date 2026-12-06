@@ -62,10 +62,10 @@ use kodecs_h264::{
 
 mod h265;
 
-/// The default quantizer floor, the start of [`Config::qp`].
+/// The recommended quantizer floor, the start of [`Config::qp`].
 ///
-/// This is the default, not the finest floor [`Encoder::new`] accepts, which
-/// is 0. The floor is the quality: the rate controller holds the stream to
+/// This is a recommendation, not the finest floor [`Encoder::new`] accepts,
+/// which is 0. The floor is the quality: the rate controller holds the stream to
 /// [`Config::bitrate`], and a calm scene the floor already codes cleanly spends
 /// less instead of buying a finer quantizer than anyone can see. 24 is the
 /// coarsest that kept a 720p30 talking head at VMAF 95, the usual mark for
@@ -74,8 +74,8 @@ mod h265;
 /// 95.4 at 1.5). It also keeps an IDR on easy content from taking a large share
 /// of the rate.
 pub const DEFAULT_MIN_QP: u8 = 24;
-/// The coarsest quantizer H.264 and H.265 define, the default ceiling and the
-/// end of [`Config::qp`].
+/// The coarsest quantizer H.264 and H.265 define, the recommended ceiling and
+/// the end of [`Config::qp`].
 ///
 /// iHD and radeonsi both honor the ceiling, so a lower one sets a smallest
 /// picture, and a stream asked for less overshoots its rate several times
