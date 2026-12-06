@@ -17,8 +17,7 @@ Culprit PR: [#97](https://github.com/moq-dev/kodecs/pull/97) (final review at
 [#115](https://github.com/moq-dev/kodecs/issues/115)):
 
 - `LoadError`: ✅ wrap `libloading::Error` in a crate-owned opaque `LoadError`
-  (matching `kodecs-nvenc` and aligned with
-  [kodecs-alsa 0.2](/quest/m1/kodecs-alsa-0.2.md)), so a `libloading` major
+  (matching `kodecs-nvenc` and `kodecs-alsa`'s `loader.rs`), so a `libloading` major
   bump does not break `kodecs-pipewire`'s semver surface (rejected: keeping
   `pub type LoadError = Arc<libloading::Error>`).
 - Dead stream callbacks: ✅ delete the unwired `command` and `trigger_done`
@@ -67,4 +66,3 @@ Concrete items to fix and test:
 ## Related
 
 - [Fix kodecs-pipewire's inherited soundness holes](/quest/m1/kodecs-pipewire-soundness.md) - sibling pre-publish quest
-- [Ship kodecs-alsa 0.2](/quest/m1/kodecs-alsa-0.2.md) - same opaque `LoadError` convention

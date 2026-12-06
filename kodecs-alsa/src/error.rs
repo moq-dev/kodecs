@@ -1,8 +1,5 @@
 use libc::{c_char, c_int};
-use std::{
-	ffi::{CStr, NulError},
-	fmt,
-};
+use std::{ffi::CStr, fmt};
 
 /// A runtime loading, argument, or ALSA operation error.
 #[derive(Debug)]
@@ -17,11 +14,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl From<crate::LoadError> for Error {
 	fn from(e: crate::LoadError) -> Self {
 		Self::Load(e)
-	}
-}
-impl From<NulError> for Error {
-	fn from(_: NulError) -> Self {
-		Self::invalid("ALSA name contains a NUL")
 	}
 }
 impl Error {

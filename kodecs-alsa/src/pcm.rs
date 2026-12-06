@@ -7,8 +7,6 @@ use libc::{c_int, c_short, c_uint, pollfd};
 
 use core::ffi::CStr;
 
-use std::ffi::CString;
-
 use super::error::*;
 use super::{Direction, ValueOr, poll};
 use core::ptr;
@@ -54,12 +52,8 @@ impl Info {
 		unsafe { from_const("snd_pcm_info_get_subdevice_name", c) }
 	}
 
-	pub fn get_stream(&self) -> Direction {
-		match unsafe { crate::loaded().snd_pcm_info_get_stream(self.0) } {
-			alsa::SND_PCM_STREAM_CAPTURE => Direction::Capture,
-			alsa::SND_PCM_STREAM_PLAYBACK => Direction::Playback,
-			n => panic!("snd_pcm_info_get_stream invalid direction '{}'", n),
-		}
+	pub fn get_stream(&self) -> Result<Direction> {
+		direction_from_c(unsafe { crate::loaded().snd_pcm_info_get_stream(self.0) })
 	}
 
 	pub fn get_subdevices_count(&self) -> u32 {
@@ -87,6 +81,14 @@ impl Info {
 	}
 }
 
+fn direction_from_c(stream: alsa::snd_pcm_stream_t) -> Result<Direction> {
+	match stream {
+		alsa::SND_PCM_STREAM_CAPTURE => Ok(Direction::Capture),
+		alsa::SND_PCM_STREAM_PLAYBACK => Ok(Direction::Playback),
+		_ => Err(Error::unsupported("snd_pcm_info_get_stream")),
+	}
+}
+
 impl Drop for Info {
 	fn drop(&mut self) {
 		unsafe { crate::loaded().snd_pcm_info_free(self.0) };
@@ -101,11 +103,6 @@ pub struct PCM(*mut alsa::snd_pcm_t, Direction);
 unsafe impl Send for PCM {}
 
 impl PCM {
-	/// Wrapper around open that takes a &str instead of a &CStr
-	pub fn new(name: &str, dir: Direction, nonblock: bool) -> Result<PCM> {
-		Self::open(&CString::new(name)?, dir, nonblock)
-	}
-
 	/// Open a playback or capture stream by its ALSA device name.
 	pub fn open(name: &CStr, dir: Direction, nonblock: bool) -> Result<PCM> {
 		let mut r = ptr::null_mut();
@@ -162,18 +159,12 @@ impl PCM {
 		acheck!(snd_pcm_wait(self.0, timeout)).map(|i| i == 1)
 	}
 
-	pub fn state(&self) -> State {
-		let rawstate = self.state_raw();
-		if let Ok(state) = State::from_c_int(rawstate, "snd_pcm_state") {
-			state
-		} else {
-			panic!("snd_pcm_state returned an invalid value of {}", rawstate);
-		}
-	}
-
-	/// Only used internally, and for debugging the alsa library. Please use the "state" function instead.
-	pub fn state_raw(&self) -> c_int {
-		unsafe { crate::loaded().snd_pcm_state(self.0) as c_int }
+	/// Read the stream state, failing on a value this crate does not know.
+	pub fn state(&self) -> Result<State> {
+		State::from_c_int(
+			unsafe { crate::loaded().snd_pcm_state(self.0) } as c_int,
+			"snd_pcm_state",
+		)
 	}
 
 	pub fn avail_update(&self) -> Result<Frames> {
@@ -903,12 +894,12 @@ impl Drop for Status {
 }
 
 impl Status {
-	pub fn get_state(&self) -> State {
+	/// Read the snapshot's stream state, failing on a value this crate does not know.
+	pub fn get_state(&self) -> Result<State> {
 		State::from_c_int(
 			unsafe { crate::loaded().snd_pcm_status_get_state(self.0) } as _,
 			"snd_pcm_status_get_state",
 		)
-		.unwrap()
 	}
 	pub fn get_delay(&self) -> Frames {
 		unsafe { crate::loaded().snd_pcm_status_get_delay(self.0) }
@@ -1046,7 +1037,8 @@ pub(crate) fn test_null() {
 			.audio_htstamp_config(AudioTstampType::Compat, false)
 			.build(&pcm)
 			.unwrap();
-		assert_eq!(status.get_state(), State::Running);
+		assert_eq!(status.get_state().unwrap(), State::Running);
+		assert_eq!(pcm.state().unwrap(), State::Running);
 		let after = monotonic();
 		let now = status.get_htstamp();
 		assert!(now.tv_nsec < 1_000_000_000);
@@ -1061,4 +1053,37 @@ pub(crate) fn test_null() {
 			.unwrap()
 			.any(|hint| hint.name.as_deref() == Some("null"))
 	);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn unknown_state() {
+		assert_eq!(
+			State::from_c_int(State::Running as c_int, "state").unwrap(),
+			State::Running
+		);
+		assert!(matches!(
+			State::from_c_int(1_000, "snd_pcm_state"),
+			Err(Error::Alsa("snd_pcm_state", libc::ENOTSUP))
+		));
+	}
+
+	#[test]
+	fn unknown_stream() {
+		assert_eq!(
+			direction_from_c(alsa::SND_PCM_STREAM_CAPTURE).unwrap(),
+			Direction::Capture
+		);
+		assert_eq!(
+			direction_from_c(alsa::SND_PCM_STREAM_PLAYBACK).unwrap(),
+			Direction::Playback
+		);
+		assert!(matches!(
+			direction_from_c(1_000),
+			Err(Error::Alsa("snd_pcm_info_get_stream", libc::ENOTSUP))
+		));
+	}
 }
