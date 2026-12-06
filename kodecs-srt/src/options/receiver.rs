@@ -40,18 +40,6 @@ pub struct Receiver {
 	/// jitter) in the network, providing a (close to) constant end-to-end latency of the transmission.
 	pub latency: Duration,
 
-	/// SRTO_LOSSMAXTTL
-	/// The value up to which the Reorder Tolerance may grow. The Reorder Tolerance is the number of
-	/// packets that must follow the experienced "gap" in sequence numbers of incoming packets so
-	/// that the loss report is sent (in the hope that the gap is due to packet reordering rather
-	/// than because of loss). The value of Reorder Tolerance starts from 0 and is set to a greater
-	/// value when packet reordering is detected This happens when a "belated" packet, with sequence
-	/// number older than the latest received, has been received, but without retransmission flag.
-	/// When this is detected the Reorder Tolerance is set to the value of the interval between
-	/// latest sequence and this packet's sequence, but not more than the value set by
-	/// SRTO_LOSSMAXTTL. By default this value is set to 0, which means that this mechanism is off.
-	pub reorder_tolerance_max: PacketCount,
-
 	/// SRTO_RCVBUF
 	///
 	/// Receive Buffer Size, in bytes. Note, however, that the internal setting of this value is in
@@ -72,20 +60,14 @@ pub struct Receiver {
 	/// enabled on the receiving peer, sender drops the older packets that have no chance to be
 	/// delivered in time. It is automatically enabled in sender if receiver supports it.
 	pub too_late_packet_drop: bool,
-
-	/// SRTO_DRIFTTRACER - Enable/disable drift tracer - unit: bool, default: true, range: t|f
-	/// Enables or disables time drift tracer (receiver).
-	pub drift_tracer: bool,
 }
 
 impl Default for Receiver {
 	fn default() -> Self {
 		Self {
 			latency: Duration::from_millis(120),
-			reorder_tolerance_max: PacketCount(0),
 			buffer_size: ByteCount(8192 * 1500),
 			too_late_packet_drop: true,
-			drift_tracer: false,
 		}
 	}
 }
