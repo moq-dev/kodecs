@@ -127,8 +127,9 @@ reference: fetch
 	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
 	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --all-features --locked
 
-# Print each reference encoder's BD-rate against x264 `medium`, by PSNR, SSIM, and VMAF, on every
-# raw source, which swole would recompute in each of its passes as `just bench` setup.
+# Print each encoder's BD-rate against x264 `medium`, by PSNR, SSIM, and VMAF, on every raw source,
+# live and every picture intra, which swole would recompute in each of its passes as `just bench`
+# setup.
 compression: fetch
 	nix develop .#reference --command cargo run --release --locked -p kodecs-h264-reference --example compression
 

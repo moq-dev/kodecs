@@ -54,7 +54,9 @@ impl Encoder {
 	/// thread: kodecs-h264 has no P pictures, rate control, or threads yet.
 	pub fn new(settings: &Settings) -> Result<Self> {
 		let Rate::Qp(qp) = settings.rate else {
-			return Err(Error::Unsupported("a bitrate for kodecs-h264, which has no rate control".into()));
+			return Err(Error::Unsupported(
+				"a bitrate for kodecs-h264, which has no rate control".into(),
+			));
 		};
 		if !settings.intra || settings.threads != 1 {
 			return Err(Error::Unsupported(
@@ -274,7 +276,10 @@ mod tests {
 		};
 		let mut encoder = Encoder::new(&settings).unwrap();
 		let encoded = encode::encode(&mut encoder, &frames).unwrap();
-		let want = encoded.reconstruction.clone().expect("kodecs-h264 exposes its reconstruction");
+		let want = encoded
+			.reconstruction
+			.clone()
+			.expect("kodecs-h264 exposes its reconstruction");
 		encode::compare(&want, &encode::decode(&encoded, &mut Kodecs::new()).unwrap()).unwrap();
 		assert!(crate::in_main(&encoded.stream));
 
@@ -283,7 +288,10 @@ mod tests {
 				rate: Rate::Bitrate(1_000_000),
 				..settings
 			},
-			Settings { intra: false, ..settings },
+			Settings {
+				intra: false,
+				..settings
+			},
 			Settings { threads: 2, ..settings },
 		] {
 			assert!(

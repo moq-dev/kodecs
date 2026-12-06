@@ -250,7 +250,11 @@ mod tests {
 			let data = reader(w);
 			let mut r = BitReader::rbsp(&data, false).unwrap();
 			let mut back = [0i32; 16];
-			assert_eq!(cavlc::residual_block(&mut r, nc, kind, &mut back), Ok(total), "{coeff:?}");
+			assert_eq!(
+				cavlc::residual_block(&mut r, nc, kind, &mut back),
+				Ok(total),
+				"{coeff:?}"
+			);
 			assert_eq!(back, coeff, "nc {nc} {kind:?}");
 			assert_eq!(r.position(), bits, "{coeff:?}");
 		}

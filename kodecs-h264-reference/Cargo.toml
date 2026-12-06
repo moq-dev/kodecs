@@ -13,8 +13,8 @@ rust-version.workspace = true
 
 [features]
 # Builds benches/encode.rs, which `--benches` skips without it, keeping it out of Nightly's
-# `--workspace --benches`: until kodecs-h264 encodes it times only x264 and OpenH264, whose rows
-# move only with the Nix pins, at 40 minutes a tree.
+# `--workspace --benches`, at 40 minutes a tree, until its rows are bounded to fit Nightly's
+# budget (https://github.com/moq-dev/kodecs/issues/150).
 encode-bench = []
 
 [dependencies]

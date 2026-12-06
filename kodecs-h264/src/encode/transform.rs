@@ -148,9 +148,8 @@ mod tests {
 			let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
 			for _ in 0..200 {
 				let pred = rng.below(256) as u8;
-				let r: [i32; 16] = std::array::from_fn(|_| {
-					(rng.below(64) as i32 - 32).clamp(-i32::from(pred), 255 - i32::from(pred))
-				});
+				let r: [i32; 16] =
+					std::array::from_fn(|_| (rng.below(64) as i32 - 32).clamp(-i32::from(pred), 255 - i32::from(pred)));
 				let mut levels = [0; 16];
 				quant4x4(&forward4x4(&r), qp, 0, &mut levels);
 				let mut d = [0; 16];

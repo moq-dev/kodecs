@@ -12,8 +12,8 @@ use crate::decode::picture::{Format, Picture};
 use crate::decode::state::{Mbs, SliceParams};
 use crate::syntax::write::{BitWriter, nal, slice_bits};
 use crate::syntax::{
-	Error, Level, Limits, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Profile, Restriction,
-	SliceHeaderBuilder, SliceType, Sps, SpsBuilder, Timing, Vui,
+	Error, Level, Limits, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Profile, Restriction, SliceHeaderBuilder,
+	SliceType, Sps, SpsBuilder, Timing, Vui,
 };
 
 use macroblock::{Coder, Source};
@@ -211,7 +211,13 @@ impl Encoder {
 				deblock::row(&mut coder.pic.planes, &coder.pic.motion, coder.mbs, &params, y - 1);
 			}
 		}
-		deblock::row(&mut self.pic.planes, &self.pic.motion, &self.mbs, &params, height_mbs - 1);
+		deblock::row(
+			&mut self.pic.planes,
+			&self.pic.motion,
+			&self.mbs,
+			&params,
+			height_mbs - 1,
+		);
 
 		if idr {
 			self.sps.write(3, out)?;
@@ -226,14 +232,17 @@ impl Encoder {
 	fn load(&mut self, frame: &[PlaneRef<'_>; 3], width_mbs: usize, height_mbs: usize) -> Result<(), Error> {
 		for (index, plane) in frame.iter().enumerate() {
 			let shift = usize::from(index > 0);
-			let (width, height) = (self.config.width as usize >> shift, self.config.height as usize >> shift);
+			let (width, height) = (
+				self.config.width as usize >> shift,
+				self.config.height as usize >> shift,
+			);
 			if (plane.width, plane.height) != (width, height)
 				|| plane.stride < width
 				|| plane.data.len() < (height - 1) * plane.stride + width
 			{
 				return Err(Error::Range);
 			}
-			let (stride, rows) = (16 * width_mbs >> shift, 16 * height_mbs >> shift);
+			let (stride, rows) = ((16 * width_mbs) >> shift, (16 * height_mbs) >> shift);
 			let out = &mut self.src.planes[index];
 			out.clear();
 			for row in 0..rows {
@@ -387,7 +396,11 @@ pub(crate) mod tests {
 
 	/// PSNR of `got` against `want`, in dB.
 	fn psnr(want: &[u8], got: &[u8]) -> f64 {
-		let sse: f64 = want.iter().zip(got).map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum();
+		let sse: f64 = want
+			.iter()
+			.zip(got)
+			.map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+			.sum();
 		10.0 * (255.0f64.powi(2) * want.len() as f64 / sse.max(1e-9)).log10()
 	}
 
@@ -427,7 +440,10 @@ pub(crate) mod tests {
 		}
 		assert_eq!(got.len(), frames);
 		for (n, (want, got)) in want.iter().zip(&got).enumerate() {
-			assert!(want == got, "{width}x{height} at QP {qp}: frame {n} differs from the reconstruction");
+			assert!(
+				want == got,
+				"{width}x{height} at QP {qp}: frame {n} differs from the reconstruction"
+			);
 		}
 		(stream, worst)
 	}
@@ -441,7 +457,11 @@ pub(crate) mod tests {
 		for qp in [0, 8, 16, 24, 32, 40, 51] {
 			let (stream, quality) = round_trip(64, 48, qp, 3);
 			assert!(quality <= last + 0.01, "QP {qp}: {quality:.2} dB after {last:.2}");
-			assert!(stream.len() <= last_len, "QP {qp}: {} bytes after {last_len}", stream.len());
+			assert!(
+				stream.len() <= last_len,
+				"QP {qp}: {} bytes after {last_len}",
+				stream.len()
+			);
 			last = quality;
 			last_len = stream.len();
 			if qp <= 24 {
@@ -460,8 +480,11 @@ pub(crate) mod tests {
 		config.qp = 0;
 		let mut encoder = Encoder::new(config).unwrap();
 		let mut rng = Rng::new(9);
-		let planes: [Vec<u8>; 3] =
-			std::array::from_fn(|i| (0..if i == 0 { 1024 } else { 256 }).map(|_| rng.below(256) as u8).collect());
+		let planes: [Vec<u8>; 3] = std::array::from_fn(|i| {
+			(0..if i == 0 { 1024 } else { 256 })
+				.map(|_| rng.below(256) as u8)
+				.collect()
+		});
 		let frame: [PlaneRef<'_>; 3] = std::array::from_fn(|i| PlaneRef {
 			data: &planes[i],
 			stride: if i == 0 { 32 } else { 16 },
