@@ -1182,15 +1182,15 @@ impl Dpb {
 
 	/// Stores the current picture once decoded and marked (C.4.5.1, C.4.5.2), bumping frames out
 	/// to `out` while the buffer of `size` frames, from [`size`], is full. A picture that
-	/// precedes one already output in output order is an [`Error::Order`], refused before it
-	/// waits, as the stream breaks its declared reorder limit.
+	/// precedes one already output in output order is an [`Error::Order`], as the stream breaks
+	/// its declared reorder limit: it is never output, and only a reference one is kept.
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
 		requires
 			old(self).wf(),
 		ensures
 			final(self).wf(),
 	))]
-	pub fn store(&mut self, frame: Frame, size: usize, out: &mut Vec<Arc<Picture>>) -> Result<(), Error> {
+	pub fn store(&mut self, mut frame: Frame, size: usize, out: &mut Vec<Arc<Picture>>) -> Result<(), Error> {
 		if size == 0 || size > MAX_FRAMES {
 			return Err(Error::Level);
 		}
@@ -1228,10 +1228,17 @@ impl Dpb {
 			}
 		}
 		// A frame a gap implies never waits for output, and has no picture order count to follow.
-		if frame.output && self.late(frame.poc) {
+		let late = frame.output && self.late(frame.poc);
+		if late {
+			// A late reference picture still predicts what follows it, though it is never output.
+			frame.output = false;
+		}
+		if !late || frame.reference {
+			self.frames.push(frame);
+		}
+		if late {
 			return Err(Error::Order);
 		}
-		self.frames.push(frame);
 		Ok(())
 	}
 }
@@ -1302,16 +1309,22 @@ mod tests {
 		let mut out = Vec::new();
 		held.store(waiting(0, 130, false), 3, &mut out).unwrap();
 		assert!(held.bump().is_some());
-		// The buffer has room, but 4 still follows the 130 already output.
+		// The buffer has room, but 4 still follows the 130 already output. A reference picture
+		// stays to predict from, never waiting for output.
 		assert_eq!(held.store(waiting(1, 4, false), 3, &mut out), Err(Error::Order));
 		assert!(held.frames.is_empty());
+		assert_eq!(held.store(waiting(1, 4, true), 3, &mut out), Err(Error::Order));
+		assert_eq!((held.frames.len(), held.frames[0].output), (1, false));
+		assert!(held.bump().is_none());
 		// An equal count is no violation.
 		held.store(waiting(2, 130, false), 3, &mut out).unwrap();
 		held.flush(&mut out);
 		held.store(waiting(3, 0, false), 3, &mut out).unwrap();
 		assert!(held.bump().is_some());
+		held.store(waiting(4, 9, false), 3, &mut out).unwrap();
+		assert!(held.bump().is_some());
 		held.clear();
-		held.store(waiting(4, 0, false), 3, &mut out).unwrap();
+		held.store(waiting(5, 0, false), 3, &mut out).unwrap();
 	}
 
 	/// A picture bumped to make room is the last output, and one that then follows it is refused,
@@ -1324,9 +1337,7 @@ mod tests {
 		held.store(waiting(0, 130, false), 1, &mut out).unwrap();
 		assert_eq!(held.store(waiting(1, 4, true), 1, &mut out), Err(Error::Order));
 		assert_eq!(out.len(), 1);
-		assert!(held.frames.is_empty());
-		held.store(waiting(2, 131, true), 1, &mut out).unwrap();
-		assert_eq!(out.len(), 1);
+		assert_eq!((held.frames.len(), held.frames[0].output), (1, false));
 		// A non-reference picture ahead of everything waiting goes straight out, after 130.
 		let mut held = Dpb::new();
 		out.clear();
