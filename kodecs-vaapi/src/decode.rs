@@ -151,13 +151,17 @@ pub struct ExportedFrame {
 
 /// Why a decoded picture could not be handed out as a DRM PRIME descriptor.
 ///
-/// The picture itself decoded: a caller that gets this from
-/// [`Decoder::decode_exported`] or [`Decoder::flush_exported`] finds it, and
-/// every other picture from that call, still queued for the next
-/// [`Decoder::decode`] or [`Decoder::flush`] to download.
+/// A caller that gets this from [`Decoder::decode_exported`] or
+/// [`Decoder::flush_exported`] finds every other picture from that call still
+/// queued for the next [`Decoder::decode`] or [`Decoder::flush`] to download.
+/// [`ExportPrime`](Self::ExportPrime) and
+/// [`UnexpectedFourcc`](Self::UnexpectedFourcc) are the driver declining to
+/// export, and keep the failing picture queued too.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
-	/// `vaSyncSurface` failed while waiting for the picture to finish.
+	/// `vaSyncSurface` failed on the picture, which libva also reports for a
+	/// picture that failed to decode, so the decoder drops that picture: it
+	/// would not download either. This says nothing about exporting.
 	#[error("sync the surface: {0}")]
 	Sync(VaError),
 	/// `vaExportSurfaceHandle` failed, typically a driver that does not export.
@@ -175,8 +179,8 @@ pub enum DecodeExportedError {
 	/// bumped out of the DPB stay queued for the next call.
 	#[error(transparent)]
 	Decode(anyhow::Error),
-	/// The pictures that came due decoded but could not be exported; see
-	/// [`ExportError`] for how to download them instead.
+	/// A picture that came due could not be exported; see [`ExportError`]
+	/// for what is still queued to download instead.
 	#[error(transparent)]
 	Export(#[from] ExportError),
 }
@@ -380,12 +384,14 @@ impl Decoder {
 	/// # Errors
 	///
 	/// [`DecodeExportedError::Decode`] when the access unit does not decode,
-	/// and [`DecodeExportedError::Export`] when it did but the driver would not
-	/// export a picture that came due. On an export failure no picture of the
-	/// batch is lost: the next [`Decoder::decode`] downloads them all, ahead of
-	/// its own, so a caller can switch to it without dropping the keyframe.
-	/// Calling this again instead retries them, with one more surface held for
-	/// each picture decoded meanwhile.
+	/// and [`DecodeExportedError::Export`] when a picture that came due could
+	/// not be exported. On an export failure the batch stays queued, less a
+	/// picture that failed [`ExportError::Sync`]: the next [`Decoder::decode`]
+	/// downloads it ahead of its own pictures, so a caller can switch to it
+	/// without dropping the keyframe. Calling this again instead retries the
+	/// batch, holding one more surface for each picture decoded meanwhile, so a
+	/// caller that keeps retrying a driver that keeps refusing grows without
+	/// bound.
 	pub fn decode_exported(
 		&mut self,
 		access_unit: &[u8],
@@ -437,8 +443,8 @@ impl Decoder {
 	///
 	/// # Errors
 	///
-	/// Fails when the driver would not export a picture, leaving them all
-	/// queued for [`Decoder::flush`] to download.
+	/// Fails when a picture would not export, leaving the pictures
+	/// [`ExportError`] names queued for [`Decoder::flush`] to download.
 	pub fn flush_exported(&mut self) -> Result<Vec<ExportedFrame>, ExportError> {
 		self.reset();
 		self.take_exported()
@@ -469,7 +475,7 @@ impl Decoder {
 	/// Exports every picture waiting in the ready queue, leaving the pixels
 	/// where the hardware wrote them.
 	fn take_exported(&mut self) -> Result<Vec<ExportedFrame>, ExportError> {
-		take_all(self.ready(), export)
+		export_all(self.ready(), export)
 	}
 
 	/// The VA state of the active sequence, for tests that look at its pool.
@@ -1201,15 +1207,30 @@ fn max_frame_num(sps: &Sps) -> u32 {
 	1 << sps.log2_max_frame_num
 }
 
-/// Maps every entry of `queue` through `f`, emptying it only once all succeed.
+/// Exports every entry of `queue` through `export`, emptying it only once all succeed.
 ///
-/// A failure part way through leaves the whole queue in place, so a caller
-/// can take the same pictures another way rather than lose those `f` had
-/// already mapped.
-fn take_all<H, T, E>(queue: &mut Vec<H>, f: impl FnMut(&H) -> Result<T, E>) -> Result<Vec<T>, E> {
-	let taken = queue.iter().map(f).collect::<Result<_, _>>()?;
+/// A failure part way through leaves the queue in place, those already
+/// exported included, so a caller can download the same pictures instead. The
+/// exception is the picture that failed [`ExportError::Sync`], which is
+/// dropped: it would fail to download too, and kept it would fail every retry.
+fn export_all<H, T>(
+	queue: &mut Vec<H>,
+	mut export: impl FnMut(&H) -> Result<T, ExportError>,
+) -> Result<Vec<T>, ExportError> {
+	let mut exported = Vec::with_capacity(queue.len());
+	for index in 0..queue.len() {
+		match export(&queue[index]) {
+			Ok(frame) => exported.push(frame),
+			Err(err) => {
+				if let ExportError::Sync(_) = err {
+					queue.remove(index);
+				}
+				return Err(err);
+			}
+		}
+	}
 	queue.clear();
-	Ok(taken)
+	Ok(exported)
 }
 
 /// Exports a decoded surface as a DRM PRIME descriptor, copying nothing.
@@ -2107,19 +2128,33 @@ mod tests {
 		}
 	}
 
-	/// A failure part way through a batch keeps the whole batch, including
-	/// what was mapped before it, and a later success empties it.
+	/// A driver refusing part way through a batch keeps the whole batch,
+	/// including what exported before it, a picture failing sync is dropped
+	/// alone, and a later success empties the queue.
 	#[test]
-	fn take_all_keeps_the_batch_on_failure() {
+	fn export_all_keeps_the_batch_on_failure() {
+		let refuse = |failing: u32, err: fn() -> ExportError| {
+			move |&n: &u32| match n == failing {
+				true => Err(err()),
+				false => Ok(n * 10),
+			}
+		};
+
 		let mut queue = vec![1, 2, 3];
-		let failed = take_all(&mut queue, |&n| match n {
-			2 => Err(n),
-			_ => Ok(n * 10),
-		});
-		assert_eq!(failed, Err(2));
+		let failed = export_all(&mut queue, refuse(2, || ExportError::UnexpectedFourcc(0)));
+		assert!(matches!(failed, Err(ExportError::UnexpectedFourcc(0))), "{failed:?}");
 		assert_eq!(queue, [1, 2, 3]);
 
-		assert_eq!(take_all(&mut queue, |&n| Ok::<_, ()>(n * 10)), Ok(vec![10, 20, 30]));
+		let failed = export_all(
+			&mut queue,
+			refuse(2, || {
+				ExportError::Sync(VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED))
+			}),
+		);
+		assert!(matches!(failed, Err(ExportError::Sync(_))), "{failed:?}");
+		assert_eq!(queue, [1, 3]);
+
+		assert_eq!(export_all(&mut queue, refuse(0, || unreachable!())).unwrap(), [10, 30]);
 		assert!(queue.is_empty());
 	}
 
@@ -2169,7 +2204,7 @@ mod tests {
 
 		// The driver refusing the second picture, after the first exported.
 		let mut exported = 0;
-		let failed = take_all(exporting.ready(), |handle| {
+		let failed = export_all(exporting.ready(), |handle| {
 			exported += 1;
 			match exported {
 				2 => Err(ExportError::UnexpectedFourcc(0)),

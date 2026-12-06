@@ -181,8 +181,8 @@ impl Display {
 		self.0.handle
 	}
 
-	/// Whether `self` and `other` are clones of the same opened display.
-	pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+	/// Whether `self` and `other` are clones of the same opened display, which a surface must share to move between them.
+	pub fn ptr_eq(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.0, &other.0)
 	}
 

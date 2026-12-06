@@ -30,11 +30,16 @@ let config = Config {
 `vpp::Processor::with_display`.
 
 `Decoder::decode_exported` returns `DecodeExportedError` and `flush_exported`
-returns `ExportError`; both convert to `anyhow::Error` with `?`. Match
-`DecodeExportedError::Export` to tell a driver that cannot export from a
-stream that does not decode. After an export failure the batch is still
-queued: switch to `Decoder::decode` or `Decoder::flush`, and its first call
-downloads those pictures ahead of its own.
+returns `ExportError`; both convert to `anyhow::Error` with `?`. A driver that
+cannot export shows up as `ExportError::ExportPrime` or
+`ExportError::UnexpectedFourcc`; `DecodeExportedError::Decode` and
+`ExportError::Sync` are the stream failing to decode. After an export failure
+the batch is still queued, less a picture that failed `Sync`: switch to
+`Decoder::decode` or `Decoder::flush`, and its first call downloads those
+pictures ahead of its own.
+
+`Display::ptr_eq` replaces `Arc::ptr_eq` for checking that two displays are
+the same one.
 
 ## kodecs-vaapi 0.2 -> 0.3
 
