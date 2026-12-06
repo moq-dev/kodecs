@@ -24,11 +24,11 @@ use crate::{
 		pod::{self, Object, Pod, Property, Value, serialize::PodSerializer},
 		utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Rectangle, SpaTypes, dict::DictRef},
 	},
-	stream::{ListenerLocalBuilder, StreamFlags, StreamRc, StreamState},
+	stream::{ListenerLocalBuilder, StreamFlags, StreamListener, StreamRc, StreamState},
 	types::ObjectType,
 };
 use std::{
-	cell::{Cell, RefCell},
+	cell::{Cell, OnceCell, RefCell},
 	io::{BufRead, BufReader},
 	os::unix::{net::UnixStream, process::CommandExt},
 	panic::AssertUnwindSafe,
@@ -346,43 +346,52 @@ fn video_stream_negotiates_and_flows() {
 				return;
 			};
 			frames.set(frames.get() + 1);
-			let data = &mut buffer.datas_mut()[0];
-			data.data_mut().expect("mapped buffer").fill(frames.get() as u8);
-			let chunk = data.chunk_mut();
+			buffer.data_mut(0).expect("mapped buffer").fill(frames.get() as u8);
+			let chunk = buffer.chunk_mut(0).unwrap();
 			*chunk.offset_mut() = 0;
 			*chunk.size_mut() = FRAME;
 			*chunk.stride_mut() = STRIDE as i32;
 		})
 		.register()
 		.unwrap();
-	// Whether disconnecting and running the loop, which would unmap the borrowed buffer, panicked.
-	let refused = Rc::new(Cell::new(None));
-	let _sink = listen(&sink, "sink")
-		.process({
-			let (received, refused, mainloop) = (received.clone(), refused.clone(), mainloop.downgrade());
-			move |stream, _| {
-				let Some(mut buffer) = stream.dequeue_buffer() else {
-					return;
-				};
-				let data = &mut buffer.datas_mut()[0];
-				let size = data.chunk().size() as usize;
-				let bytes = &data.data().expect("mapped buffer")[..size];
-				// Keep the first frame while the clock waits for the enumerated formats.
-				if received.get().is_none() {
-					received.set(Some((size, bytes[0], bytes.iter().all(|&b| b == bytes[0]))));
+	// The sink's only owner, which its first frame drops.
+	let owner = Rc::new(RefCell::new(None));
+	// Whether disconnecting and running the loop, which would unmap the borrowed buffer, panicked,
+	// whether dropping the sink's last owner did, and the sink's name after that drop.
+	let refused = Rc::new(RefCell::new(None));
+	let sink_listener = Rc::new(
+		listen(&sink, "sink")
+			.process({
+				let (received, refused, owner, mainloop) =
+					(received.clone(), refused.clone(), owner.clone(), mainloop.downgrade());
+				move |stream, _| {
+					let Some(buffer) = stream.dequeue_buffer() else {
+						return;
+					};
+					// The stream lives until this first callback returns.
+					if received.get().is_some() {
+						return;
+					}
 					let panics = |action: &dyn Fn()| std::panic::catch_unwind(AssertUnwindSafe(action)).is_err();
 					let mainloop = mainloop.upgrade().unwrap();
-					refused.set(Some((
+					*refused.borrow_mut() = Some((
 						panics(&|| drop(stream.disconnect())),
 						panics(&|| {
 							mainloop.loop_().iterate(Timeout::None);
 						}),
-					)));
+						panics(&|| drop(owner.borrow_mut().take())),
+						stream.name(),
+					));
+					// Destroying the stream would have unmapped the buffer.
+					let data = &buffer.datas()[0];
+					let size = data.chunk().size() as usize;
+					let bytes = &data.data().expect("mapped buffer")[..size];
+					received.set(Some((size, bytes[0], bytes.iter().all(|&b| b == bytes[0]))));
 				}
-			}
-		})
-		.register()
-		.unwrap();
+			})
+			.register()
+			.unwrap(),
+	);
 
 	let fixed = video_format(VideoFormat::BGRx, Value::Rectangle(SIZE));
 	let range = Value::Choice(pod::ChoiceValue::Rectangle(Choice(
@@ -418,6 +427,9 @@ fn video_stream_negotiates_and_flows() {
 	)
 	.unwrap();
 
+	let sink_weak = sink.downgrade();
+	*owner.borrow_mut() = Some(sink);
+
 	// With no session manager, link the streams once both expose their ports, and bind
 	// the source node to enumerate its formats as moq-video's camera path does. Then act
 	// as the source's frame clock, triggering a cycle every frame interval until a frame
@@ -425,16 +437,20 @@ fn video_stream_negotiates_and_flows() {
 	let offers = Rc::new(RefCell::new(Vec::new()));
 	let linked = RefCell::new(None);
 	let clock = mainloop.loop_().add_timer({
-		let (source, sink, offers) = (source.downgrade(), sink.downgrade(), offers.clone());
-		let (received, mainloop) = (received.clone(), mainloop.downgrade());
+		let (source, sink, offers) = (source.downgrade(), sink_weak, offers.clone());
+		let (received, sink_listener, mainloop) = (received.clone(), sink_listener.clone(), mainloop.downgrade());
 		move |_| {
-			if received.get().is_some() && !offers.borrow().is_empty() {
+			// A later iteration destroys the sink its first frame dropped, unlinking its listener.
+			if received.get().is_some() && !offers.borrow().is_empty() && !sink_listener.linked() {
 				mainloop.upgrade().unwrap().quit();
 				return;
 			}
-			let (source, sink) = (source.upgrade().unwrap(), sink.upgrade().unwrap());
+			let source = source.upgrade().unwrap();
 			let paused = |stream: &StreamRc| matches!(stream.state(), StreamState::Paused | StreamState::Streaming);
-			if linked.borrow().is_none() && paused(&source) && paused(&sink) {
+			// Linking precedes every frame, so the sink is alive until then.
+			let sink = || sink.upgrade().expect("the sink lives until its first frame");
+			if linked.borrow().is_none() && paused(&source) && paused(&sink()) {
+				let sink = sink();
 				let link: Link = core
 					.create_object(
 						"link-factory",
@@ -477,7 +493,8 @@ fn video_stream_negotiates_and_flows() {
 	clock.update_timer(Some(frame), Some(frame)).into_result().unwrap();
 	run(&mainloop);
 
-	assert_eq!(refused.get(), Some((true, true)));
+	assert_eq!(*refused.borrow(), Some((true, true, false, "kodecs-sink".to_owned())));
+	assert!(owner.borrow().is_none());
 	let (size, first, uniform) = received.get().unwrap();
 	assert_eq!(size, FRAME as usize);
 	assert!(first > 0 && uniform);
@@ -807,4 +824,102 @@ fn properties_are_snapshots() {
 		.unwrap();
 	assert_eq!(value, OLD);
 	assert_eq!(stream.properties().get("node.async"), Some("true"));
+}
+
+#[test]
+fn owners_dropped_in_callbacks() {
+	let (daemon, mainloop, context) = setup();
+
+	// A core event drops the last owners of its core and their context.
+	let core = connect(&daemon, &context);
+	let owners = Rc::new(RefCell::new(Some((core.clone(), context))));
+	let pending = core.sync(0).unwrap();
+	let _core_listener = core
+		.add_listener_local()
+		.done({
+			let (owners, mainloop) = (owners.clone(), mainloop.downgrade());
+			move |id, seq| {
+				if id == PW_ID_CORE && seq == pending {
+					drop(owners.borrow_mut().take());
+					mainloop.upgrade().unwrap().quit();
+				}
+			}
+		})
+		.register();
+	drop(core);
+	run(&mainloop);
+	assert!(owners.borrow().is_none());
+
+	// A stream event drops the last owner of its stream, which owns the last core and context.
+	let context = ContextRc::new(&mainloop, None).unwrap();
+	let core = connect(&daemon, &context);
+	drop(context);
+	let stream = StreamRc::new(core, "kodecs-dropped", properties! { *keys::MEDIA_TYPE => "Video" }).unwrap();
+	let owner = Rc::new(RefCell::new(None));
+	// Whether the listener was still linked after the drop, which destroying the stream undoes.
+	let linked = Rc::new(Cell::new(None));
+	let stream_listener: Rc<OnceCell<StreamListener<()>>> = Rc::default();
+	let registered = stream
+		.add_local_listener::<()>()
+		.state_changed({
+			let (owner, linked, listener, mainloop) = (
+				owner.clone(),
+				linked.clone(),
+				Rc::downgrade(&stream_listener),
+				mainloop.downgrade(),
+			);
+			move |stream, _, _, new| {
+				if new == StreamState::Paused {
+					drop(owner.borrow_mut().take());
+					// The stream lives until this callback returns.
+					linked.set(Some(listener.upgrade().unwrap().get().unwrap().linked()));
+					assert_eq!(stream.name(), "kodecs-dropped");
+					mainloop.upgrade().unwrap().quit();
+				}
+			}
+		})
+		.register()
+		.unwrap();
+	assert!(stream_listener.set(registered).is_ok());
+	stream
+		.connect(Direction::Input, None, StreamFlags::empty(), &mut [])
+		.unwrap();
+	*owner.borrow_mut() = Some(stream);
+	run(&mainloop);
+	assert_eq!(linked.get(), Some(true));
+	// The loop destroyed the stream once its callback returned, unlinking its listener.
+	assert!(!stream_listener.get().unwrap().linked());
+}
+
+#[test]
+fn disconnect_during_connect_is_refused() {
+	let (daemon, _mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let stream = StreamRc::new(core, "kodecs-reentrant", properties! { *keys::MEDIA_TYPE => "Video" }).unwrap();
+	let refused = Rc::new(RefCell::new(Vec::new()));
+	let _listener = stream
+		.add_local_listener::<()>()
+		.state_changed({
+			let refused = refused.clone();
+			move |stream, _, _, new| {
+				// `connect` emits this before it builds the node it goes on to use.
+				if new == StreamState::Connecting {
+					refused
+						.borrow_mut()
+						.push(stream.disconnect().map_err(|error| match error {
+							Error::SpaError(error) => Some(error.raw_os_error()),
+							_ => None,
+						}));
+				}
+			}
+		})
+		.register()
+		.unwrap();
+	stream
+		.connect(Direction::Input, None, StreamFlags::DRIVER, &mut [])
+		.unwrap();
+	assert_eq!(*refused.borrow(), [Err(Some(libc::EBUSY))]);
+	assert!(stream.is_driving());
+	stream.disconnect().unwrap();
+	assert!(!stream.is_driving());
 }

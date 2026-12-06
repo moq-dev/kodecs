@@ -11,6 +11,8 @@ use super::Core;
 ///
 /// For shared ownership, see [`CoreRc`](super::CoreRc).
 ///
+/// Dropped inside a callback, it disconnects once this thread is outside every callback.
+///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]
 pub struct CoreBox<'c> {
@@ -57,8 +59,10 @@ impl<'c> AsRef<Core> for CoreBox<'c> {
 
 impl<'c> std::ops::Drop for CoreBox<'c> {
 	fn drop(&mut self) {
-		unsafe {
-			crate::loaded().pw_core_disconnect(self.as_raw_ptr());
-		}
+		let ptr = self.ptr;
+		// SAFETY: this box owned the core, and `destroy` runs outside every callback.
+		crate::teardown::destroy(move || unsafe {
+			crate::loaded().pw_core_disconnect(ptr.as_ptr());
+		});
 	}
 }

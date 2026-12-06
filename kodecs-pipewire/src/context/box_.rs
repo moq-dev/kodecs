@@ -11,6 +11,8 @@ use super::Context;
 ///
 /// For shared ownership, see [`ContextRc`](super::ContextRc).
 ///
+/// Dropped inside a callback, it destroys the context once this thread is outside every callback.
+///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]
 pub struct ContextBox<'l> {
@@ -67,8 +69,10 @@ impl<'l> AsRef<Context> for ContextBox<'l> {
 
 impl<'l> std::ops::Drop for ContextBox<'l> {
 	fn drop(&mut self) {
-		unsafe {
-			crate::loaded().pw_context_destroy(self.as_raw_ptr());
-		}
+		let ptr = self.ptr;
+		// SAFETY: this box owned the context, and `destroy` runs outside every callback.
+		crate::teardown::destroy(move || unsafe {
+			crate::loaded().pw_context_destroy(ptr.as_ptr());
+		});
 	}
 }

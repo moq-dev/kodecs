@@ -45,7 +45,8 @@ impl Properties {
 	pub fn to_owned(&self) -> PropertiesBox {
 		unsafe {
 			let ptr = crate::loaded().pw_properties_copy(self.as_raw_ptr());
-			PropertiesBox::from_raw(ptr::NonNull::new_unchecked(ptr))
+			// libpipewire returns NULL when the copy cannot allocate.
+			PropertiesBox::from_raw(ptr::NonNull::new(ptr).expect("pw_properties_copy returned NULL"))
 		}
 	}
 

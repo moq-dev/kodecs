@@ -115,13 +115,16 @@ impl Loop {
 			}
 		}
 
-		unsafe {
+		let dispatched = unsafe {
 			self.enter();
 
 			let _guard = LeaveGuard(self);
 
 			self.iterate_unguarded(timeout)
-		}
+		};
+		// Destroy what this iteration's callbacks dropped, rather than wait for the next one.
+		crate::teardown::drain();
+		dispatched
 	}
 
 	/// A variant of [`iterate()`](`Self::iterate()`) that does not call [`Self::enter()`]  and [`Self::leave()`] on the loop.

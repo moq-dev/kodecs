@@ -12,25 +12,46 @@ use crate::{error::Error, properties::PropertiesBox};
 use bitflags::bitflags;
 use std::{
 	cell::RefCell,
-	collections::HashSet,
+	collections::HashMap,
 	ffi::{CStr, CString},
 	fmt::Debug,
 	mem, os, ptr,
 };
 
-thread_local! {
-	// Streams whose `connect` created their node, which `is_driving` and `trigger_process`
-	// dereference. Streams are !Send, so each lives on one thread's set.
-	static CONNECTED: RefCell<HashSet<*mut crate::sys::pw_stream>> = RefCell::default();
+/// How far a stream's `connect` got, which libpipewire does not expose.
+#[derive(Clone, Copy, PartialEq)]
+enum Node {
+	/// `connect` is running and emitting events, and may not have created the node yet.
+	Connecting,
+	/// `connect` created the node, which `is_driving` and `trigger_process` dereference.
+	Created,
 }
 
-fn connected(stream: *mut crate::sys::pw_stream) -> bool {
-	CONNECTED.with_borrow(|set| set.contains(&stream))
+thread_local! {
+	// Streams that are connecting or connected. Streams are !Send, so each lives on one
+	// thread's map.
+	static NODES: RefCell<HashMap<*mut crate::sys::pw_stream, Node>> = RefCell::default();
+}
+
+fn node(stream: *mut crate::sys::pw_stream) -> Option<Node> {
+	NODES.with_borrow(|nodes| nodes.get(&stream).copied())
+}
+
+fn set_node(stream: *mut crate::sys::pw_stream, node: Option<Node>) {
+	NODES.with_borrow_mut(|nodes| match node {
+		Some(node) => nodes.insert(stream, node),
+		None => nodes.remove(&stream),
+	});
 }
 
 /// Forget a stream's node, before `disconnect` or `destroy` frees it.
 pub(crate) fn forget_node(stream: *mut crate::sys::pw_stream) {
-	CONNECTED.with_borrow_mut(|set| set.remove(&stream));
+	set_node(stream, None);
+}
+
+/// libpipewire's `EBUSY`, for a stream whose `connect` is still running.
+fn busy() -> Error {
+	crate::spa::utils::result::Error::new(libc::EBUSY).into()
 }
 
 mod box_;
@@ -206,6 +227,7 @@ impl Stream {
 	///
 	/// Fails with [`Error::UnsupportedFlags`] for flags [`StreamFlags`] does not define, such
 	/// as PipeWire's `RT_PROCESS`, which would run the `!Send` process callback on another thread.
+	/// Fails with `EBUSY` from a callback this call emits.
 	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
@@ -221,7 +243,14 @@ impl Stream {
 		if !StreamFlags::all().contains(flags) {
 			return Err(Error::UnsupportedFlags);
 		}
+		let before = node(self.as_raw_ptr());
+		if before == Some(Node::Connecting) {
+			return Err(busy());
+		}
 		let mut raw = raw_pods(params);
+		// libpipewire emits events while it builds the node, and a callback disconnecting
+		// then would free the node it goes on to use.
+		set_node(self.as_raw_ptr(), Some(Node::Connecting));
 		let r = unsafe {
 			crate::loaded().pw_stream_connect(
 				self.as_raw_ptr(),
@@ -233,8 +262,10 @@ impl Stream {
 			)
 		};
 
-		SpaResult::from_c(r).into_sync_result()?;
-		CONNECTED.with_borrow_mut(|set| set.insert(self.as_raw_ptr()));
+		let r = SpaResult::from_c(r).into_sync_result();
+		// A failed connect, such as on a connected stream, leaves any node as it was.
+		set_node(self.as_raw_ptr(), if r.is_ok() { Some(Node::Created) } else { before });
+		r?;
 		Ok(())
 	}
 
@@ -303,10 +334,16 @@ impl Stream {
 
 	/// Disconnect the stream
 	///
+	/// Fails with `EBUSY` from a callback [`connect`](Self::connect) emits, since libpipewire
+	/// goes on using the node it is building.
+	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`], which disconnecting would unmap.
 	pub fn disconnect(&self) -> Result<(), Error> {
 		assert_none_dequeued("disconnect a stream");
+		if node(self.as_raw_ptr()) == Some(Node::Connecting) {
+			return Err(busy());
+		}
 		forget_node(self.as_raw_ptr());
 		let r = unsafe { crate::loaded().pw_stream_disconnect(self.as_raw_ptr()) };
 
@@ -403,7 +440,8 @@ impl Stream {
 	/// Whether the stream drives the graph, `false` until [`connect`](Self::connect) succeeds.
 	pub fn is_driving(&self) -> bool {
 		// PipeWire 1.x reads the node `connect` creates without checking it exists.
-		connected(self.as_raw_ptr()) && unsafe { crate::loaded().pw_stream_is_driving(self.as_raw_ptr()) }
+		node(self.as_raw_ptr()) == Some(Node::Created)
+			&& unsafe { crate::loaded().pw_stream_is_driving(self.as_raw_ptr()) }
 	}
 
 	/// Start a graph cycle, failing with `ENOTCONN` until [`connect`](Self::connect) succeeds.
@@ -413,7 +451,7 @@ impl Stream {
 	pub fn trigger_process(&self) -> Result<(), Error> {
 		assert_none_dequeued("trigger a stream");
 		// PipeWire 1.x reads the node `connect` creates without checking it exists.
-		if !connected(self.as_raw_ptr()) {
+		if node(self.as_raw_ptr()) != Some(Node::Created) {
 			return Err(crate::spa::utils::result::Error::new(libc::ENOTCONN).into());
 		}
 		let r = unsafe { crate::loaded().pw_stream_trigger_process(self.as_raw_ptr()) };
@@ -650,8 +688,8 @@ pub struct Process<'a> {
 impl Process<'_> {
 	/// Take a buffer to fill or read, queued back to the stream when dropped.
 	///
-	/// While any dequeued buffer is borrowed, this thread cannot disconnect, mutate, or destroy
-	/// a stream, or run a loop, any of which could unmap it; those calls panic instead.
+	/// While any dequeued buffer is borrowed, this thread cannot disconnect or mutate a stream,
+	/// or run a loop, any of which could unmap it; those calls panic instead.
 	pub fn dequeue_buffer(&self) -> Option<Buffer<'_>> {
 		// SAFETY: the buffer is dequeued from this stream and borrows it only inside this callback.
 		unsafe { Buffer::from_raw(self.stream.dequeue_raw_buffer(), self.stream) }

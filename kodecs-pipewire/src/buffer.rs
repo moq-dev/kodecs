@@ -2,9 +2,8 @@
 
 use super::stream::Stream;
 
-use crate::spa::buffer::Data;
+use crate::spa::buffer::{Chunk, Data};
 use std::cell::Cell;
-use std::convert::TryFrom;
 use std::ptr::NonNull;
 
 thread_local! {
@@ -26,8 +25,8 @@ pub(crate) fn assert_none_dequeued(action: &str) {
 /// queued back to its stream when dropped.
 ///
 /// Its planes, chunks, and mapped bytes stay valid for the whole borrow: it cannot leave the
-/// callback, and while it lives this thread panics rather than disconnect, mutate, or destroy a
-/// stream, or run a loop.
+/// callback, a stream dropped in the callback is destroyed after it, and while the buffer lives
+/// this thread panics rather than disconnect or mutate a stream, or run a loop.
 pub struct Buffer<'s> {
 	buf: NonNull<crate::sys::pw_buffer>,
 
@@ -46,17 +45,56 @@ impl Buffer<'_> {
 		Some(Buffer { buf, stream })
 	}
 
-	pub fn datas_mut(&mut self) -> &mut [Data] {
-		let buffer: *mut crate::spa::sys::spa_buffer = unsafe { self.buf.as_ref().buffer };
+	fn spa(&mut self) -> Option<&mut crate::spa::buffer::Buffer> {
+		let buffer = unsafe { self.buf.as_ref().buffer };
+		// SAFETY: libpipewire's buffers stay mapped and dequeued, so exclusively ours, while
+		// this borrows them, and keep chunks apart from mappings.
+		(!buffer.is_null()).then(|| unsafe { crate::spa::buffer::Buffer::from_raw(buffer) })
+	}
 
-		(if !buffer.is_null() && unsafe { (*buffer).n_datas > 0 && !(*buffer).datas.is_null() } {
-			unsafe {
-				let datas = (*buffer).datas as *mut Data;
-				std::slice::from_raw_parts_mut(datas, usize::try_from((*buffer).n_datas).unwrap())
-			}
-		} else {
-			&mut []
-		}) as _
+	/// The buffer's planes.
+	pub fn datas(&self) -> &[Data] {
+		let buffer = unsafe { self.buf.as_ref().buffer };
+		if buffer.is_null() {
+			return &[];
+		}
+		// SAFETY: as in `spa`, shared for this borrow; the wrapper is transparent.
+		unsafe { &*buffer.cast::<crate::spa::buffer::Buffer>() }.datas()
+	}
+
+	/// Mutably borrow the mapped bytes of writable plane `index`.
+	///
+	/// Planes can share memory, such as NV12's two planes in one `MemFd`, so only one is
+	/// borrowed at a time:
+	///
+	/// ```compile_fail,E0499
+	/// # use kodecs_pipewire::buffer::Buffer;
+	/// fn split(buffer: &mut Buffer<'_>) {
+	///     let luma = buffer.data_mut(0);
+	///     let chroma = buffer.data_mut(1);
+	///     drop((luma, chroma));
+	/// }
+	/// ```
+	///
+	/// One after another is fine:
+	///
+	/// ```no_run
+	/// # use kodecs_pipewire::buffer::Buffer;
+	/// fn clear(buffer: &mut Buffer<'_>) {
+	///     for plane in 0..buffer.datas().len() {
+	///         if let Some(bytes) = buffer.data_mut(plane) {
+	///             bytes.fill(0);
+	///         }
+	///     }
+	/// }
+	/// ```
+	pub fn data_mut(&mut self, index: usize) -> Option<&mut [u8]> {
+		self.spa()?.data_mut(index)
+	}
+
+	/// Mutably borrow the chunk of plane `index`, which says where its valid bytes lie.
+	pub fn chunk_mut(&mut self, index: usize) -> Option<&mut Chunk> {
+		self.spa()?.chunk_mut(index)
 	}
 
 	pub fn requested(&self) -> u64 {

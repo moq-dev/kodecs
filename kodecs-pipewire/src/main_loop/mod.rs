@@ -49,6 +49,8 @@ impl MainLoop {
 		unsafe {
 			crate::loaded().pw_main_loop_run(self.as_raw_ptr());
 		}
+		// Destroy what the last iteration's callbacks dropped, rather than wait for another run.
+		crate::teardown::drain();
 	}
 
 	pub fn quit(&self) {

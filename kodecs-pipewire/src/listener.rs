@@ -78,11 +78,15 @@ unsafe extern "C" fn unlinked(hook: *mut spa_hook) {
 }
 
 /// Run `f` on the callbacks behind a hook's or loop source's data pointer, keeping them alive
-/// even if `f` drops the listener or source that owns them.
+/// even if `f` drops the listener or source that owns them, and deferring any object an owner
+/// dropped meanwhile destroys (see [`teardown`](crate::teardown)).
 ///
 /// # Safety
 /// `data` must be [`Rc::as_ptr`] of an `Rc<C>` that a live [`Registration`] or loop source holds.
 pub(crate) unsafe fn dispatch<C, R>(data: *mut c_void, f: impl FnOnce(&C) -> R) -> R {
+	// Declared first so it drops last: the callbacks' environment, released below if `f`
+	// dropped their listener, can hold the last owner of an object libpipewire is using.
+	let _dispatching = crate::teardown::Dispatching::enter();
 	let data = data.cast_const().cast::<C>();
 	// SAFETY: the registration's `Rc` holds a strong count, so this adds one for the dispatch.
 	let callbacks = unsafe {

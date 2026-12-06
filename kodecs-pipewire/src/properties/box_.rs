@@ -150,7 +150,8 @@ impl Clone for PropertiesBox {
 	fn clone(&self) -> Self {
 		unsafe {
 			let ptr = crate::loaded().pw_properties_copy(self.as_raw_ptr());
-			let ptr = ptr::NonNull::new_unchecked(ptr);
+			// libpipewire returns NULL when the copy cannot allocate.
+			let ptr = ptr::NonNull::new(ptr).expect("pw_properties_copy returned NULL");
 
 			Self { ptr }
 		}
