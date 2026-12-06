@@ -56,3 +56,26 @@ fn decode(data: &[u8]) -> (usize, Result<(), Error>) {
 fn reorder_limit_broken() {
 	assert_eq!(decode(&stream()), (2, Err(Error::Order)));
 }
+
+/// A stream that continues past the error finds its numbering unbroken: each later picture that
+/// follows the 130 output is refused for its order too, not for a missing reference.
+#[test]
+fn continues_after_order_error() {
+	let data = stream();
+	let mut decoder = Decoder::new();
+	let mut errors = Vec::new();
+	for (tag, nal) in nals(&data).into_iter().enumerate() {
+		if let Err(err) = decoder.decode(nal, tag as u64) {
+			errors.push(err);
+		}
+	}
+	if let Err(err) = decoder.flush() {
+		errors.push(err);
+	}
+	assert!(!errors.is_empty() && errors.iter().all(|&e| e == Error::Order), "{errors:?}");
+	let mut pictures = 0;
+	while decoder.next_picture().is_some() {
+		pictures += 1;
+	}
+	assert_eq!(pictures, 2);
+}
