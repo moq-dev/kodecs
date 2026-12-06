@@ -615,6 +615,7 @@ dependencies = [
  "bitflags",
  "libc",
  "libloading 0.9.1",
+ "thiserror",
 ]
 
 [[package]]
