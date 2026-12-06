@@ -204,8 +204,8 @@ fn reference_intra() {
 	}
 }
 
-/// kodecs-h264's encoder at the ends of the intra curves, and at QP 0 on a few frames, where
-/// `I_PCM` codes the macroblocks whose residual would take more bits than one may.
+/// kodecs-h264's encoder at the ends of the intra curves, and at QP 0, its highest rate, on a few
+/// frames.
 #[test]
 fn kodecs() {
 	for source in sources() {

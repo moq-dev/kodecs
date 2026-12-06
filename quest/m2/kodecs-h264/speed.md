@@ -14,6 +14,9 @@ and quantization. On the harness, kodecs-h264 matches or beats x264 `ultrafast` 
 - x264's kernels are mature and hand-tuned, so expect the wins from
   architecture (the pipeline, skipped work on screen content) more than from
   out-coding its assembly; profile before writing each kernel.
+- The intra encoder's scalar SATD, forward transforms, and quantizers are
+  plain functions; route each through the dispatch table with its SIMD twin and
+  scalar-twin test.
 - AVX2 and NEON first, then AVX-512 (on a host found with `every-host`),
   then SVE2, as in the [decoder's speed quest](/quest/m1/kodecs-h264/decoder/speed.md).
 

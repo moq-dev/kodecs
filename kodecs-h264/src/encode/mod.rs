@@ -36,7 +36,8 @@ pub struct Config {
 	/// Frames per second, as a numerator and denominator, which the stream's timing and level
 	/// carry.
 	pub fps: (u32, u32),
-	/// The QP of every macroblock, up to 51: lower is better quality and more bits.
+	/// The QP of every macroblock, up to 51: lower is better quality and more bits. A fixed QP
+	/// bounds no bitrate, so the stream's level holds its frame size and rate but not `MaxBR`.
 	pub qp: u8,
 }
 
@@ -236,9 +237,12 @@ impl Encoder {
 				self.config.width as usize >> shift,
 				self.config.height as usize >> shift,
 			);
+			let span = (height - 1)
+				.checked_mul(plane.stride)
+				.and_then(|rows| rows.checked_add(width));
 			if (plane.width, plane.height) != (width, height)
 				|| plane.stride < width
-				|| plane.data.len() < (height - 1) * plane.stride + width
+				|| span.is_none_or(|span| plane.data.len() < span)
 			{
 				return Err(Error::Range);
 			}
@@ -264,6 +268,9 @@ impl Encoder {
 
 /// The lowest level whose frame size, macroblock rate, and NAL unit size (Table A-1) hold
 /// frames of `width_mbs` by `height_mbs` macroblocks at `fps`, every macroblock at its most bits.
+///
+/// A fixed QP bounds no bitrate, so `MaxBR` is left to rate control, as x264 leaves it in CQP
+/// without a VBV.
 fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32)) -> Result<Level, Error> {
 	// Each level with its MaxFS and MaxMBPS.
 	const LEVELS: [(Level, u64); 19] = [
@@ -289,6 +296,10 @@ fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32)) -> Result<Level, Erro
 	];
 	let (w, h) = (u64::from(width_mbs), u64::from(height_mbs));
 	let frame = w * h;
+	// Past every level, and bounding the products below.
+	if frame > u64::from(crate::syntax::MAX_FS) {
+		return Err(Error::Level);
+	}
 	// The macroblocks a second, rounded up.
 	let rate = (frame * u64::from(fps.0)).div_ceil(u64::from(fps.1));
 	// Every macroblock at its most, plus emulation prevention's worst case, a byte in three.
@@ -509,9 +520,14 @@ pub(crate) mod tests {
 		assert_eq!(config(0, 64, (30, 1), 26), Some(Error::Range));
 		assert!(config(63, 64, (30, 1), 26).is_some());
 		assert_eq!(config(1 << 16, 16, (30, 1), 26), Some(Error::Level));
+		assert_eq!(config(u32::MAX - 1, u32::MAX - 1, (30, 1), 26), Some(Error::Level));
 		let mut encoder = Encoder::new(Config::new(32, 32, (30, 1))).unwrap();
 		let small = Frame::new(16, 16, 0, &mut Rng::new(1));
 		assert_eq!(encoder.encode(small.planes(), &mut Vec::new()), Err(Error::Range));
+		let frame = Frame::new(32, 32, 0, &mut Rng::new(1));
+		let mut wide = frame.planes();
+		wide[0].stride = usize::MAX;
+		assert_eq!(encoder.encode(wide, &mut Vec::new()), Err(Error::Range));
 	}
 
 	/// Levels follow the frame size and rate.
