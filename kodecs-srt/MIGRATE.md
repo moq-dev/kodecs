@@ -1,5 +1,35 @@
 # Migrating kodecs-srt
 
+## kodecs-srt 0.2 -> 0.3
+
+0.3 removes options `kodecs-srt` never read and statistics it never populated. SRT wire
+behavior is unchanged.
+
+### Removed options
+
+- `options::Connect` and `SocketOptions::connect` are gone. Bind the socket, time out the
+  connect, and set linger, IP TTL, and UDP buffer sizes in your driver, which owns the
+  socket. With them go `OptionsError::{InvalidIpTtl, UdpReceiveBufferTooLarge,
+  UdpSenderBufferTooLarge}`, so UDP buffers larger than the flow window no longer fail
+  validation.
+- `options::Receiver::{reorder_tolerance_max, drift_tracer}` and
+  `options::Sender::intensive_retransmission` are gone; drop them from struct literals.
+
+### Removed statistics
+
+These fields were always zero; delete reads of them:
+
+- `SocketStatistics::{rx_clock_drift_mean, rx_clock_drift_stddev, tx_buffer_time,
+  tx_unique_bytes, tx_retransmit_bytes, tx_snd_period, tx_flow_window,
+  tx_unacknowledged_data, tx_average_rtt, rx_average_rtt, tx_bandwidth, rx_bandwidth,
+  tx_buffer_available_bytes, rx_buffer_available_bytes, rx_acknowledged_data,
+  rx_acknowledged_bytes, rx_belated_time}`
+- `ListenerStatistics::{rx_bytes, tx_bytes, delegated_bytes, cx_accepted}`
+
+### Calls that changed
+
+- `caller::Connect::handle_tick(now)` is `handle_tick()`.
+
 ## kodecs-srt 0.1 -> 0.2
 
 ### Moved paths

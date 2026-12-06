@@ -386,8 +386,6 @@ pub struct _snd_ctl {
 pub type snd_ctl_t = _snd_ctl;
 pub struct Symbols {
 	__library: ::libloading::Library,
-	pub snd_config_update: unsafe extern "C" fn() -> ::std::os::raw::c_int,
-	pub snd_config_update_free_global: unsafe extern "C" fn() -> ::std::os::raw::c_int,
 	pub snd_pcm_open: unsafe extern "C" fn(
 		pcm: *mut *mut snd_pcm_t,
 		name: *const ::std::os::raw::c_char,
@@ -746,9 +744,6 @@ impl Symbols {
 		L: Into<::libloading::Library>,
 	{
 		let __library = library.into();
-		let snd_config_update = unsafe { __library.get(b"snd_config_update\0") }.map(|sym| *sym)?;
-		let snd_config_update_free_global =
-			unsafe { __library.get(b"snd_config_update_free_global\0") }.map(|sym| *sym)?;
 		let snd_pcm_open = unsafe { __library.get(b"snd_pcm_open\0") }.map(|sym| *sym)?;
 		let snd_pcm_close = unsafe { __library.get(b"snd_pcm_close\0") }.map(|sym| *sym)?;
 		let snd_pcm_poll_descriptors_count =
@@ -920,8 +915,6 @@ impl Symbols {
 		let snd_device_name_get_hint = unsafe { __library.get(b"snd_device_name_get_hint\0") }.map(|sym| *sym)?;
 		Ok(Symbols {
 			__library,
-			snd_config_update,
-			snd_config_update_free_global,
 			snd_pcm_open,
 			snd_pcm_close,
 			snd_pcm_poll_descriptors_count,
@@ -1039,12 +1032,6 @@ impl Symbols {
 			snd_device_name_free_hint,
 			snd_device_name_get_hint,
 		})
-	}
-	pub unsafe fn snd_config_update(&self) -> ::std::os::raw::c_int {
-		unsafe { (self.snd_config_update)() }
-	}
-	pub unsafe fn snd_config_update_free_global(&self) -> ::std::os::raw::c_int {
-		unsafe { (self.snd_config_update_free_global)() }
 	}
 	pub unsafe fn snd_pcm_open(
 		&self,

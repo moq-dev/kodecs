@@ -97,7 +97,7 @@ impl ConnectEntity {
 		if now >= *nct {
 			*nct = nct.saturating_add(CONN_TICK_TIME);
 			let res = match self {
-				ConnectEntity::PendingC(c, _) => c.handle_tick(now),
+				ConnectEntity::PendingC(c, _) => c.handle_tick(),
 				_ => unreachable!(),
 			};
 			match res {

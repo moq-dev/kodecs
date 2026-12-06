@@ -10,7 +10,7 @@ use crate::spa::utils::result::SpaResult;
 use crate::{error::Error, properties::Properties};
 use bitflags::bitflags;
 use std::{
-	ffi::{self, CStr, CString},
+	ffi::{CStr, CString},
 	fmt::Debug,
 	mem, os,
 	pin::Pin,
@@ -38,15 +38,7 @@ impl StreamState {
 			crate::sys::PW_STREAM_STATE_CONNECTING => StreamState::Connecting,
 			crate::sys::PW_STREAM_STATE_PAUSED => StreamState::Paused,
 			crate::sys::PW_STREAM_STATE_STREAMING => StreamState::Streaming,
-			_ => {
-				let error = if error.is_null() {
-					"".to_string()
-				} else {
-					unsafe { ffi::CStr::from_ptr(error).to_string_lossy().to_string() }
-				};
-
-				StreamState::Error(error)
-			}
+			_ => StreamState::Error(unsafe { crate::lossy(error) }.into_owned()),
 		}
 	}
 }
@@ -317,12 +309,7 @@ impl Stream {
 
 	/// Get the name of the stream.
 	pub fn name(&self) -> String {
-		let name = unsafe {
-			let name = crate::loaded().pw_stream_get_name(self.as_raw_ptr());
-			CStr::from_ptr(name)
-		};
-
-		name.to_string_lossy().to_string()
+		unsafe { crate::lossy(crate::loaded().pw_stream_get_name(self.as_raw_ptr())) }.into_owned()
 	}
 
 	/// Get the current state of the stream.
@@ -399,8 +386,6 @@ pub struct ListenerLocalCallbacks<D> {
 	pub remove_buffer: Option<Box<dyn FnMut(&Stream, &mut D, *mut crate::sys::pw_buffer)>>,
 	pub process: Option<Box<ProcessCB<D>>>,
 	pub drained: Option<Box<dyn FnMut(&Stream, &mut D)>>,
-	pub command: Option<Box<dyn FnMut(&Stream, &mut D, *const crate::spa::sys::spa_command)>>,
-	pub trigger_done: Option<Box<dyn FnMut(&Stream, &mut D)>>,
 	pub user_data: D,
 	stream: Option<ptr::NonNull<crate::sys::pw_stream>>,
 }
@@ -425,8 +410,6 @@ impl<D> ListenerLocalCallbacks<D> {
 			param_changed: Default::default(),
 			remove_buffer: Default::default(),
 			state_changed: Default::default(),
-			command: Default::default(),
-			trigger_done: Default::default(),
 			user_data,
 		}
 	}
@@ -551,31 +534,6 @@ impl<D> ListenerLocalCallbacks<D> {
 			}
 		}
 
-		unsafe extern "C" fn on_command<D>(
-			data: *mut ::std::os::raw::c_void,
-			command: *const crate::spa::sys::spa_command,
-		) {
-			unsafe {
-				if let Some(state) = (data as *mut ListenerLocalCallbacks<D>).as_mut()
-					&& let Some(cb) = &mut state.command
-				{
-					let stream = unwrap_stream_ptr(state.stream);
-					cb(stream, &mut state.user_data, command);
-				}
-			}
-		}
-
-		unsafe extern "C" fn on_trigger_done<D>(data: *mut ::std::os::raw::c_void) {
-			unsafe {
-				if let Some(state) = (data as *mut ListenerLocalCallbacks<D>).as_mut()
-					&& let Some(cb) = &mut state.trigger_done
-				{
-					let stream = unwrap_stream_ptr(state.stream);
-					cb(stream, &mut state.user_data);
-				}
-			}
-		}
-
 		let events = unsafe {
 			let mut events: Pin<Box<crate::sys::pw_stream_events>> = Box::pin(mem::zeroed());
 			events.version = crate::sys::PW_VERSION_STREAM_EVENTS;
@@ -603,12 +561,6 @@ impl<D> ListenerLocalCallbacks<D> {
 			}
 			if callbacks.drained.is_some() {
 				events.drained = Some(on_drained::<D>);
-			}
-			if callbacks.command.is_some() {
-				events.command = Some(on_command::<D>);
-			}
-			if callbacks.trigger_done.is_some() {
-				events.trigger_done = Some(on_trigger_done::<D>);
 			}
 
 			events

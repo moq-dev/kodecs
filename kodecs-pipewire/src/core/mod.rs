@@ -8,6 +8,7 @@
 use bitflags::bitflags;
 use libc::{c_char, c_void};
 use std::{
+	borrow::Cow,
 	ffi::{CStr, CString},
 	fmt, mem,
 	pin::Pin,
@@ -310,8 +311,7 @@ impl<'a> ListenerLocalBuilder<'a> {
 		unsafe extern "C" fn core_events_error(data: *mut c_void, id: u32, seq: i32, res: i32, message: *const c_char) {
 			unsafe {
 				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				// The daemon sends this text, so it need not be UTF-8.
-				let message = CStr::from_ptr(message).to_string_lossy();
+				let message = crate::lossy(message);
 				callbacks.error.as_ref().unwrap()(id, seq, res, &message);
 			}
 		}
@@ -379,20 +379,20 @@ impl Info {
 		unsafe { self.ptr.as_ref().cookie }
 	}
 
-	pub fn user_name(&self) -> &str {
-		unsafe { CStr::from_ptr(self.ptr.as_ref().user_name).to_str().unwrap() }
+	pub fn user_name(&self) -> Cow<'_, str> {
+		unsafe { crate::lossy(self.ptr.as_ref().user_name) }
 	}
 
-	pub fn host_name(&self) -> &str {
-		unsafe { CStr::from_ptr(self.ptr.as_ref().host_name).to_str().unwrap() }
+	pub fn host_name(&self) -> Cow<'_, str> {
+		unsafe { crate::lossy(self.ptr.as_ref().host_name) }
 	}
 
-	pub fn version(&self) -> &str {
-		unsafe { CStr::from_ptr(self.ptr.as_ref().version).to_str().unwrap() }
+	pub fn version(&self) -> Cow<'_, str> {
+		unsafe { crate::lossy(self.ptr.as_ref().version) }
 	}
 
-	pub fn name(&self) -> &str {
-		unsafe { CStr::from_ptr(self.ptr.as_ref().name).to_str().unwrap() }
+	pub fn name(&self) -> Cow<'_, str> {
+		unsafe { crate::lossy(self.ptr.as_ref().name) }
 	}
 
 	pub fn change_mask(&self) -> ChangeMask {

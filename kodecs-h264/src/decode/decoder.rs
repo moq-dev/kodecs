@@ -866,10 +866,13 @@ impl Decoder {
 			output: true,
 			poc: poc as i32,
 		};
-		self.dpb.store(frame, refs::size(&b.sps)?, &mut out)?;
+		let stored = self.dpb.store(frame, refs::size(&b.sps)?, &mut out);
 		// Frames go out once more wait than the stream reorders, not only when the buffer fills
-		// (C.4.5.3): a stream that never reorders outputs each picture as it finishes.
-		if let Some(reorder) = reorder(&b.sps) {
+		// (C.4.5.3): a stream that never reorders outputs each picture as it finishes. The
+		// picture was stored first, so one out of order was already refused rather than bumped.
+		if (stored.is_ok() || stored == Err(Error::Order))
+			&& let Some(reorder) = reorder(&b.sps)
+		{
 			while self.dpb.waiting() > reorder {
 				match self.dpb.bump() {
 					Some(pic) => out.push(pic),
@@ -877,7 +880,13 @@ impl Decoder {
 				}
 			}
 		}
+		// The pictures out before an error still go out.
 		self.out.extend(out);
+		// A picture refused for its order still counts to what follows, so a stream that
+		// continues past the error finds the numbering unbroken.
+		if stored.is_err() && stored != Err(Error::Order) {
+			return stored;
+		}
 
 		let order = &mut self.order;
 		if matches!(b.sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
@@ -899,7 +908,7 @@ impl Decoder {
 		if reference {
 			order.prev_ref_frame_num = frame_num;
 		}
-		Ok(())
+		stored
 	}
 }
 
