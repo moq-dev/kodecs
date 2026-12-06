@@ -77,6 +77,9 @@ impl Registry {
 		&self,
 		object: &GlobalObject<P>,
 	) -> Result<T, Error> {
+		if let ObjectType::Other(_) = object.type_ {
+			return Err(Error::WrongProxyType);
+		}
 		let proxy = unsafe {
 			let type_ = CString::new(object.type_.to_str()).unwrap();
 			let version = object.type_.client_version();

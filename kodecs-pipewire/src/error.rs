@@ -15,11 +15,12 @@ pub enum Error {
 impl std::error::Error for Error {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
 		match self {
-			Self::Load(error) => Some(error),
+			// Display already prints these, so a chain would repeat them.
+			Self::Load(_) => None,
 			Self::CreationFailed => None,
 			Self::NoMemory => None,
 			Self::WrongProxyType => None,
-			Self::SpaError(error) => Some(error),
+			Self::SpaError(_) => None,
 		}
 	}
 }
