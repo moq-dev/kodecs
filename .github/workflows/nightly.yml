@@ -101,8 +101,8 @@ jobs:
             inputs-v2-${{ runner.os }}-
             inputs-${{ runner.os }}-
 
-      # kodecs-h264-reference binds OpenH264 and libavcodec, which the merge queue
-      # leaves out; this is where a harness change that breaks it shows up.
+      # kodecs-h264-reference binds OpenH264 and libavcodec, so the merge queue only
+      # lints it; this is where a change that breaks its tests shows up.
       - name: Test
         run: exec nix develop --command just reference
 

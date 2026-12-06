@@ -271,7 +271,8 @@ ci: check test verify
 
 # Fix what the checks can fix themselves.
 fix: fetch-builds
-	# No --workspace, as in `just check`: kodecs-h264-reference needs the .#reference shell.
+	# No --workspace, as in `just check`: kodecs-h264-reference needs the .#reference-build shell,
+	# so fix its lints there by hand.
 	cargo clippy --fix --allow-staged --allow-dirty --all-targets --all-features
 	cargo shear --fix
 	cargo sort --workspace
