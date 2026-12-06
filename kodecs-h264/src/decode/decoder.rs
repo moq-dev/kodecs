@@ -274,8 +274,9 @@ impl Decoder {
 	pub fn flush(&mut self) -> Result<(), Error> {
 		let incomplete = self.building.take().is_some();
 		let mut out = Vec::new();
-		self.dpb.flush(&mut out);
+		let flushed = self.dpb.flush(&mut out);
 		self.out.extend(out);
+		flushed?;
 		if incomplete {
 			return Err(Error::Incomplete);
 		}
@@ -453,8 +454,9 @@ impl Decoder {
 			// Prior pictures go out, unless no_output_of_prior_pics_flag discards them, then
 			// nothing stays for reference (C.4.4).
 			if !matches!(header.marking, Some(Marking::Idr(true, _))) {
-				self.dpb.flush(&mut out);
+				let flushed = self.dpb.flush(&mut out);
 				self.out.extend(out.drain(..));
+				flushed?;
 			}
 			self.dpb.clear();
 			self.order = Order::default();
@@ -594,7 +596,10 @@ impl Decoder {
 			long_term = self.dpb.mark(&cur, idr.then_some(idr_long.unwrap_or(false)), ops)?;
 			if mmco5 {
 				// As after an IDR picture, prior pictures go out before this one (C.4.4).
-				self.dpb.flush(&mut out);
+				let flushed = self.dpb.flush(&mut out);
+				// The pictures out before the error still go out.
+				self.out.extend(out.drain(..));
+				flushed?;
 			}
 			self.dpb.check_references(&cur, true)?;
 		}
@@ -611,8 +616,9 @@ impl Decoder {
 			output: true,
 			poc: poc as i32,
 		};
-		self.dpb.store(frame, refs::size(&b.sps)?, &mut out)?;
+		let stored = self.dpb.store(frame, refs::size(&b.sps)?, &mut out);
 		self.out.extend(out);
+		stored?;
 
 		let order = &mut self.order;
 		if matches!(b.sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
