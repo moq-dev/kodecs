@@ -35,14 +35,8 @@ impl fmt::Display for Error {
 		}
 	}
 }
-impl std::error::Error for Error {
-	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		match self {
-			Self::Load(e) => Some(e),
-			Self::Alsa(..) => None,
-		}
-	}
-}
+// Load forwards Display to the LoadError, so it reports no source to avoid printing it twice.
+impl std::error::Error for Error {}
 
 macro_rules! acheck {
     ($f:ident ( $($arg:expr),* )) => {{
