@@ -72,7 +72,10 @@ fn continues_after_order_error() {
 	if let Err(err) = decoder.flush() {
 		errors.push(err);
 	}
-	assert!(!errors.is_empty() && errors.iter().all(|&e| e == Error::Order), "{errors:?}");
+	assert!(
+		!errors.is_empty() && errors.iter().all(|&e| e == Error::Order),
+		"{errors:?}"
+	);
 	let mut pictures = 0;
 	while decoder.next_picture().is_some() {
 		pictures += 1;
