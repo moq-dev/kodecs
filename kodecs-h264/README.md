@@ -19,9 +19,12 @@ is progressive 8-bit 4:2:0 within its level.
 - `BitReader` reads the Exp-Golomb syntax H.264 and H.265 share, and `escape`
   and `unescape` add and remove emulation prevention.
 - `Decoder` decodes progressive 8-bit 4:2:0 Main profile: CAVLC and CABAC, I, P,
-  and B slices, weighted prediction, and slices in order. Feed it NAL units with
-  `decode` and take each `Picture` ready for output with `next_picture`; `flush`
-  releases the rest. It matches every progressive Main conformance stream bit for
+  and B slices, weighted prediction, and slices in order. Feed it NAL units whole
+  with `decode`, or in pieces as they arrive with `push` and `end_nal`, which
+  decodes every macroblock each piece completes, and take each `Picture` ready
+  for output with `next_picture`; `flush` releases the rest. A picture is ready
+  at its last macroblock when the stream needs no reordering
+  (`max_num_reorder_frames` of 0, or picture order count type 2). It matches every progressive Main conformance stream bit for
   bit, decodes the base layer of an SVC or MVC stream by skipping the extensions'
   NAL units, and returns `Error::Unsupported` for anything else, such as High
   profile's 8x8 transform. A damaged stream fails with another `Error`, never
@@ -33,8 +36,9 @@ Verus proves they stay within the bounds the largest level sets, and that the
 decoder's CAVLC macroblock parsers, reference picture management, and picture
 sizing do too, and that every motion compensation kernel call meets its memory
 contract; conformance streams and fuzzing check CABAC. The
-[fuzz target](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
-checks that every SPS, PPS, and slice header that parses writes back to the same
-values. [Migration notes](MIGRATE.md) cover each breaking release.
+[fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
+check that every SPS, PPS, and slice header that parses writes back to the same
+values, and that a stream decodes the same pushed in random pieces as whole.
+[Migration notes](MIGRATE.md) cover each breaking release.
 
 Licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).

@@ -12,8 +12,8 @@ threads at the same core count, with better BD-rate than that mode.
 ## Plan
 
 - Report the end-to-end latency, capture to decoded picture, with this
-  encoder streaming rows into the [latency](/quest/m1/kodecs-h264/decoder/latency.md)
-  decoder, against x264 `zerolatency` into ffmpeg.
+  encoder streaming rows into the decoder's partial-slice input
+  (`Decoder::push`, which `kodecs_h264_harness::kodecs::Kodecs::send_part` drives), against x264 `zerolatency` into ffmpeg.
 - A macroblock depends on its left, top-left, top, and top-right neighbors, so
   each row runs two macroblocks behind the one above it. CABAC and CAVLC are
   serial within a slice; the entropy coder follows the wavefront in raster
@@ -35,5 +35,4 @@ threads at the same core count, with better BD-rate than that mode.
 
 ## Required
 
-- [Decoder latency](/quest/m1/kodecs-h264/decoder/latency.md) - the partial-slice decoder the end-to-end latency is measured with
 - [Inter](/quest/m2/kodecs-h264/inter.md) - the P-frame analysis the wavefront parallelizes

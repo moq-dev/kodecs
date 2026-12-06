@@ -34,6 +34,22 @@ fn kodecs() {
 	});
 }
 
+/// kodecs-h264's decoder fed each access unit in pieces, as packets off a network arrive,
+/// decodes every stream it decodes whole bit for bit. Each stream takes one of three sizes,
+/// picked by its name, to keep the check's cost near one whole decode: a byte at a time, which
+/// splits every macroblock, a few bytes at a time, and an RTP packet's worth, which splits slices.
+#[test]
+fn packets() {
+	each(|archive| {
+		if !in_main(&archive.bitstream()?) {
+			return Ok(());
+		}
+		let pick = archive.stream.name.bytes().map(usize::from).sum::<usize>() % 3;
+		let size = [1, 7, 1200][pick];
+		archive.check(&mut Kodecs::packets(size)).map(drop)
+	});
+}
+
 /// BA1_FT_C, whose pictures hold several slices each, decodes the same as the base layer of an
 /// SVC stream: with a prefix unit before each slice and an extension slice after it, it splits
 /// strictly into as many access units, and kodecs-h264 outputs the same pictures.

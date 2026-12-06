@@ -8,12 +8,76 @@ use crate::{Decoder, Error, Picture, Plane, Result};
 #[derive(Default)]
 pub struct Kodecs {
 	decoder: kodecs_h264::Decoder,
+	/// The size of the pieces [`Decoder::send`] feeds each access unit in, if not whole units.
+	packet: Option<usize>,
+	/// The zero bytes [`send_part`](Self::send_part) has held back, which may open a start code
+	/// or trail a unit.
+	zeros: usize,
+	/// Whether a NAL unit is open.
+	open: bool,
+	/// The bytes of the open unit a call takes.
+	piece: Vec<u8>,
 }
 
 impl Kodecs {
 	/// A decoder that has seen no parameter sets.
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// A decoder fed each access unit in `size`-byte pieces through
+	/// [`send_part`](Self::send_part), as packets off a network arrive.
+	pub fn packets(size: usize) -> Self {
+		Self {
+			packet: Some(size.max(1)),
+			..Self::default()
+		}
+	}
+
+	/// Takes the next bytes of an Annex B access unit, decoding every macroblock they complete;
+	/// `end` marks its last bytes. A NAL unit may span calls. Returns the first error of the
+	/// call's units, after the rest of its bytes decode.
+	pub fn send_part(&mut self, bytes: &[u8], id: u64, end: bool) -> Result<()> {
+		let mut first = Ok(());
+		let mut keep = |result: std::result::Result<(), kodecs_h264::Error>| {
+			if first.is_ok() {
+				first = result.map_err(fail);
+			}
+		};
+		for &byte in bytes {
+			match byte {
+				0 => self.zeros += 1,
+				// A start code ends the open unit, less the zeros before it, and opens the next.
+				1 if self.zeros >= 2 => {
+					if self.open {
+						keep(self.decoder.push(&self.piece, id));
+						keep(self.decoder.end_nal());
+					}
+					self.piece.clear();
+					self.zeros = 0;
+					self.open = true;
+				}
+				_ if self.open => {
+					self.piece.resize(self.piece.len() + self.zeros, 0);
+					self.piece.push(byte);
+					self.zeros = 0;
+				}
+				// Bytes before the first start code belong to no unit.
+				_ => self.zeros = 0,
+			}
+		}
+		if self.open {
+			keep(self.decoder.push(&self.piece, id));
+			self.piece.clear();
+			if end {
+				keep(self.decoder.end_nal());
+			}
+		}
+		if end {
+			self.zeros = 0;
+			self.open = false;
+		}
+		first
 	}
 }
 
@@ -23,6 +87,17 @@ fn fail(err: kodecs_h264::Error) -> Error {
 
 impl Decoder for Kodecs {
 	fn send(&mut self, au: &[u8], id: u64) -> Result<()> {
+		if let Some(size) = self.packet {
+			let mut first = Ok(());
+			let count = au.len().div_ceil(size).max(1);
+			for (index, piece) in au.chunks(size).chain(au.is_empty().then_some(&[][..])).enumerate() {
+				let result = self.send_part(piece, id, index + 1 == count);
+				if first.is_ok() {
+					first = result;
+				}
+			}
+			return first;
+		}
 		let mut rest = au;
 		// The first error, after the rest of the access unit decodes: a slice that reports the
 		// picture before it lost still starts its own.

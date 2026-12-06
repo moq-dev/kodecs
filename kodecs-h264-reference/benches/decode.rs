@@ -11,6 +11,12 @@
 //! - `latency_max_ns`, the worst;
 //! - `delay_units_max`, the most access units fed after a picture's own before it came out,
 //!   which wall-clock noise never moves and, on a live stream, costs a frame interval each.
+//!
+//! OpenH264 and FFmpeg take whole access units, so their last byte arrives with the whole unit
+//! and the latency is the unit's whole decode. `kodecs` does the same, and `kodecs_packets`
+//! feeds each unit in 1200-byte pieces, as an RTP stream arrives, decoding the macroblocks each
+//! piece completes as it comes: its latency is what the piece holding the last byte leaves to
+//! decode. The `baseline-1080p-slices` captures code many slices a picture, and the rest one.
 
 use std::time::Instant;
 
@@ -61,41 +67,78 @@ fn units(name: &str) -> u64 {
 	load(name).units.0.len() as u64
 }
 
-/// Decodes the clip whole, recording latency.
-fn decode(mut decoder: impl Decoder, clip: &Clip) -> usize {
-	let count = clip.units.0.len();
-	let mut sent = Vec::with_capacity(count);
-	let (mut pictures, mut total, mut worst, mut delay) = (0, 0, 0, 0);
-	let mut receive = |decoder: &mut dyn Decoder, sent: &[Instant]| {
+/// The bytes of the RTP packets `kodecs_packets` feeds, as the captures' slices are sized for.
+const PACKET: usize = 1200;
+
+/// Each picture's latency, from when its access unit's last byte was fed.
+#[derive(Default)]
+struct Latency {
+	/// When each access unit's last byte was fed, by id.
+	sent: Vec<Instant>,
+	pictures: usize,
+	total: u64,
+	worst: u64,
+	delay: usize,
+}
+
+impl Latency {
+	/// Takes every picture `decoder` has ready.
+	fn receive(&mut self, decoder: &mut dyn Decoder) {
 		while let Some(picture) = decoder.receive().expect("decodes") {
 			let id = picture.id as usize;
-			let latency = sent[id].elapsed().as_nanos() as u64;
-			total += latency;
-			worst = worst.max(latency);
+			let latency = self.sent[id].elapsed().as_nanos() as u64;
+			self.total += latency;
+			self.worst = self.worst.max(latency);
 			// The access units fed after this picture's own, before it came out.
-			delay = delay.max(sent.len() - 1 - id);
-			pictures += 1;
+			self.delay = self.delay.max(self.sent.len() - 1 - id);
+			self.pictures += 1;
 		}
-	};
-
-	for (id, au) in clip.units.iter(&clip.stream).enumerate() {
-		sent.push(Instant::now());
-		decoder.send(au, id as u64).expect("decodes");
-		receive(&mut decoder, &sent);
 	}
-	decoder.flush().expect("flushes");
-	// Pictures only the end of the stream released waited for every unit after their own.
-	receive(&mut decoder, &sent);
 
-	LATENCY.add(total / pictures.max(1) as u64);
-	LATENCY_MAX.add(worst);
-	DELAY_MAX.add(delay as u64);
-	pictures
+	/// Flushes `decoder` and records the counters, returning the pictures.
+	fn finish(mut self, decoder: &mut dyn Decoder) -> usize {
+		decoder.flush().expect("flushes");
+		// Pictures only the end of the stream released waited for every unit after their own.
+		self.receive(decoder);
+		LATENCY.add(self.total / self.pictures.max(1) as u64);
+		LATENCY_MAX.add(self.worst);
+		DELAY_MAX.add(self.delay as u64);
+		self.pictures
+	}
+}
+
+/// Decodes the clip whole, recording latency.
+fn decode(mut decoder: impl Decoder, clip: &Clip) -> usize {
+	let mut latency = Latency::default();
+	for (id, au) in clip.units.iter(&clip.stream).enumerate() {
+		latency.sent.push(Instant::now());
+		decoder.send(au, id as u64).expect("decodes");
+		latency.receive(&mut decoder);
+	}
+	latency.finish(&mut decoder)
 }
 
 #[bench(args = main_profile(), setup = load, items = units)]
 fn kodecs(clip: &Clip) -> usize {
 	decode(Kodecs::new(), clip)
+}
+
+#[bench(args = main_profile(), setup = load, items = units)]
+fn kodecs_packets(clip: &Clip) -> usize {
+	let mut decoder = Kodecs::new();
+	let mut latency = Latency::default();
+	for (id, au) in clip.units.iter(&clip.stream).enumerate() {
+		let count = au.len().div_ceil(PACKET);
+		for (index, piece) in au.chunks(PACKET).enumerate() {
+			let last = index + 1 == count;
+			if last {
+				latency.sent.push(Instant::now());
+			}
+			decoder.send_part(piece, id as u64, last).expect("decodes");
+			latency.receive(&mut decoder);
+		}
+	}
+	latency.finish(&mut decoder)
 }
 
 #[bench(args = clips(), setup = load, items = units)]

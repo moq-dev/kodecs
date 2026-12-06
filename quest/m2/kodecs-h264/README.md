@@ -20,7 +20,7 @@ instead (recommended; each child owns its part):
 - Whole frames out: x264 returns a frame's NAL units only once the whole frame
   is encoded, even with sliced threads. kodecs-h264 streams each macroblock row's
   bytes as soon as they are final ([pipeline](/quest/m2/kodecs-h264/pipeline.md)),
-  which the decoder's [partial-slice input](/quest/m1/kodecs-h264/decoder/latency.md)
+  which the decoder's partial-slice input (`Decoder::push`)
   consumes.
 - Parallelism costs compression: without frame threads, x264 parallelizes a
   frame only by splitting it into slices, each of which loses prediction across

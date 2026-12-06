@@ -1211,6 +1211,11 @@ impl Dpb {
 // decoder sets them.
 #[cfg(not(verus_keep_ghost))]
 impl Dpb {
+	/// How many frames wait for output.
+	pub fn waiting(&self) -> usize {
+		self.frames.iter().filter(|f| f.output).count()
+	}
+
 	/// Gives each frame a `frame_num` gap implied after id `since` the picture order count `poc`
 	/// derives from its `FrameNum` (8.2.5.2).
 	pub fn order_inferred(&mut self, since: u64, poc: impl Fn(u32) -> Result<i32, Error>) -> Result<(), Error> {

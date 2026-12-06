@@ -67,9 +67,15 @@ const MAX_LEVEL: u32 = 1 << 15;
 
 /// The arithmetic decoder over one slice's data, with its context variables.
 pub struct Engine<'a> {
-	/// The slice's RBSP.
+	/// The slice's RBSP, or as much of it as has arrived.
 	data: &'a [u8],
-	/// The next byte of `data` to load; past its end, zeros load.
+	s: State,
+}
+
+/// What an [`Engine`] keeps between pieces of its slice's data: everything but the data.
+#[derive(Clone)]
+pub struct State {
+	/// The next byte of the data to load; past its end, zeros load.
 	pos: usize,
 	/// `codIOffset` in the bits above the low `bits`, which hold the stream's next bits.
 	value: u64,
@@ -99,28 +105,52 @@ impl<'a> Engine<'a> {
 		}
 		let mut engine = Self {
 			data,
-			pos: at,
-			value: 0,
-			bits: 0,
-			range: 510,
-			ctx,
+			s: State {
+				pos: at,
+				value: 0,
+				bits: 0,
+				range: 510,
+				ctx,
+			},
 		};
 		engine.start(at)?;
 		Ok(engine)
 	}
 
+	/// Resumes an engine over `data`, which holds at least the bits `state` consumed.
+	///
+	/// The stream bits `state` had loaded past its data's end were zeros, so they load again
+	/// from `data`: what it decodes from here on depends only on the bits it consumes.
+	pub fn resume(data: &'a [u8], state: State) -> Self {
+		let mut engine = Self { data, s: state };
+		let at = engine.consumed();
+		let offset = engine.s.value >> engine.s.bits;
+		engine.s.pos = at / 8;
+		let skip = (at % 8) as u32;
+		let byte = u64::from(engine.byte()) & (0xff >> skip);
+		engine.s.value = (offset << (8 - skip)) | byte;
+		engine.s.bits = 8 - skip;
+		engine.refill();
+		engine
+	}
+
+	/// What to [`resume`](Self::resume) from.
+	pub fn save(&self) -> State {
+		self.s.clone()
+	}
+
 	/// (Re)starts the engine at byte `at` (9.3.1.2): `codIRange` 510 and `codIOffset` the next
 	/// 9 bits, which may not be 510 or 511.
 	fn start(&mut self, at: usize) -> Result<(), Error> {
-		self.pos = at;
-		self.value = 0;
-		self.range = 510;
+		self.s.pos = at;
+		self.s.value = 0;
+		self.s.range = 510;
 		// Eight bytes hold the 9 bits of codIOffset and 55 more.
 		for _ in 0..8 {
-			self.value = (self.value << 8) | u64::from(self.byte());
+			self.s.value = (self.s.value << 8) | u64::from(self.byte());
 		}
-		self.bits = 55;
-		if self.value >> self.bits >= 510 {
+		self.s.bits = 55;
+		if self.s.value >> self.s.bits >= 510 {
 			return Err(Error::Range);
 		}
 		Ok(())
@@ -128,23 +158,23 @@ impl<'a> Engine<'a> {
 
 	/// The next byte, or zero past the data.
 	fn byte(&mut self) -> u8 {
-		let byte = self.data.get(self.pos).copied().unwrap_or(0);
-		self.pos += 1;
+		let byte = self.data.get(self.s.pos).copied().unwrap_or(0);
+		self.s.pos += 1;
 		byte
 	}
 
 	/// Tops up the stream bits below `codIOffset`, keeping all 64 bits in use.
 	#[inline]
 	fn refill(&mut self) {
-		while self.bits <= 47 {
-			self.value = (self.value << 8) | u64::from(self.byte());
-			self.bits += 8;
+		while self.s.bits <= 47 {
+			self.s.value = (self.s.value << 8) | u64::from(self.byte());
+			self.s.bits += 8;
 		}
 	}
 
 	/// The stream bits consumed, counting `codIOffset`'s.
-	fn consumed(&self) -> usize {
-		self.pos * 8 - self.bits as usize
+	pub fn consumed(&self) -> usize {
+		self.s.pos * 8 - self.s.bits as usize
 	}
 
 	/// Fails once the engine has read past the slice's data, which it fills with zeros, so a
@@ -160,51 +190,51 @@ impl<'a> Engine<'a> {
 	#[inline]
 	pub fn decision(&mut self, i: usize) -> bool {
 		// A renormalisation shifts in at most 6 bits, after an LPS of range 6.
-		if self.bits < 8 {
+		if self.s.bits < 8 {
 			self.refill();
 		}
-		let s = self.ctx[i] as usize;
-		let lps = u32::from(RANGE_LPS[s >> 1][((self.range >> 6) & 3) as usize]);
-		let mps = self.range - lps;
-		let scaled = u64::from(mps) << self.bits;
+		let s = self.s.ctx[i] as usize;
+		let lps = u32::from(RANGE_LPS[s >> 1][((self.s.range >> 6) & 3) as usize]);
+		let mps = self.s.range - lps;
+		let scaled = u64::from(mps) << self.s.bits;
 		// Whether a bin is the LPS is the data itself, which a branch predictor can't learn.
-		let is_lps = self.value >= scaled;
-		self.value = select_unpredictable(is_lps, self.value.wrapping_sub(scaled), self.value);
+		let is_lps = self.s.value >= scaled;
+		self.s.value = select_unpredictable(is_lps, self.s.value.wrapping_sub(scaled), self.s.value);
 		let range = select_unpredictable(is_lps, lps, mps);
-		self.ctx[i] = TRANSITIONS[s][usize::from(is_lps)];
+		self.s.ctx[i] = TRANSITIONS[s][usize::from(is_lps)];
 		let shift = range.leading_zeros() - 23;
-		self.range = range << shift;
-		self.bits -= shift;
+		self.s.range = range << shift;
+		self.s.bits -= shift;
 		(s & 1 != 0) ^ is_lps
 	}
 
 	/// `DecodeBypass` (9.3.3.2.3).
 	#[inline]
 	pub fn bypass(&mut self) -> bool {
-		if self.bits < 8 {
+		if self.s.bits < 8 {
 			self.refill();
 		}
-		self.bits -= 1;
-		let scaled = u64::from(self.range) << self.bits;
-		let one = self.value >= scaled;
-		self.value = select_unpredictable(one, self.value.wrapping_sub(scaled), self.value);
+		self.s.bits -= 1;
+		let scaled = u64::from(self.s.range) << self.s.bits;
+		let one = self.s.value >= scaled;
+		self.s.value = select_unpredictable(one, self.s.value.wrapping_sub(scaled), self.s.value);
 		one
 	}
 
 	/// `DecodeTerminate` (9.3.3.2.4): after a 1, the last bit `codIOffset` took is the last the
 	/// engine reads.
 	pub fn terminate(&mut self) -> bool {
-		if self.bits < 8 {
+		if self.s.bits < 8 {
 			self.refill();
 		}
-		self.range -= 2;
-		let scaled = u64::from(self.range) << self.bits;
-		if self.value >= scaled {
+		self.s.range -= 2;
+		let scaled = u64::from(self.s.range) << self.s.bits;
+		if self.s.value >= scaled {
 			return true;
 		}
-		if self.range < 256 {
-			self.range <<= 1;
-			self.bits -= 1;
+		if self.s.range < 256 {
+			self.s.range <<= 1;
+			self.s.bits -= 1;
 		}
 		false
 	}

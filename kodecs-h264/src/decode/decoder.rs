@@ -6,12 +6,13 @@ use std::sync::Arc;
 use super::mc::Kernels;
 use super::picture::{Format, Picture};
 use super::refs::{self, Current, Dpb, Frame, Ref};
-use super::slice::Weighting;
+use super::slice::{Progress, Weighting};
 use super::state::{Mbs, SliceParams};
+use super::unescape::Unescaper;
 use super::{deblock, slice};
 use crate::syntax::{
-	BitReader, Error, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader,
-	SliceType, Sps, Unit, unescape,
+	Error, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader, SliceType, Sps,
+	Unit, unescape, unescape_prefix,
 };
 
 /// The largest NAL unit the decoder's parser takes, in bytes, before each SPS's level bounds
@@ -20,16 +21,27 @@ use crate::syntax::{
 /// A.3.1).
 const MAX_NAL_BYTES: usize = 800_000 * 1200 / 8;
 
+/// How many bytes of a slice NAL unit, its header byte included, hold its PPS id: three `ue(v)`
+/// of at most 63 bits each, with room for emulation prevention.
+const PPS_ID_BYTES: usize = 48;
+
 /// An H.264 decoder for progressive 8-bit 4:2:0 Main profile streams: CAVLC and CABAC, I, P,
 /// and B slices, weighted prediction, and slices in order.
 ///
-/// Feed it NAL units in decoding order with [`decode`](Self::decode), and after each take the
-/// pictures ready for output with [`next_picture`](Self::next_picture) until it returns `None`;
-/// [`flush`](Self::flush) releases the rest at the end of the stream. A stream outside that
-/// scope, such as interlacing or High profile's 8x8 transform, fails with
-/// [`Error::Unsupported`], and a
-/// damaged one with another [`Error`]: nothing is concealed. After an error, decoding resumes
-/// at the next picture that needs nothing the error lost.
+/// Feed it NAL units in decoding order, each whole with [`decode`](Self::decode) or in pieces
+/// as they arrive with [`push`](Self::push) and then [`end_nal`](Self::end_nal), and after each
+/// call take the pictures ready for output with [`next_picture`](Self::next_picture) until it
+/// returns `None`; [`flush`](Self::flush) releases the rest at the end of the stream.
+///
+/// A slice decodes as its bytes arrive: each call decodes every macroblock the bytes so far
+/// complete, and a picture is ready the moment its last macroblock is, before the unit ends. A
+/// picture goes out as soon as the stream allows: at once when it says no reordering is needed
+/// (`max_num_reorder_frames` of 0, or picture order count type 2). The pictures and errors are
+/// the same however a unit is split.
+///
+/// A stream outside that scope, such as interlacing or High profile's 8x8 transform, fails with
+/// [`Error::Unsupported`], and a damaged one with another [`Error`]: nothing is concealed. After
+/// an error, decoding resumes at the next picture that needs nothing the error lost.
 pub struct Decoder {
 	parser: Parser,
 	kernels: Kernels,
@@ -49,6 +61,57 @@ pub struct Decoder {
 	order: Order,
 	/// The id of the last picture or inferred frame.
 	id: u64,
+	/// The NAL unit being received.
+	incoming: Incoming,
+}
+
+/// The NAL unit [`Decoder::push`] is receiving.
+#[derive(Default)]
+enum Incoming {
+	/// None: the next byte starts one.
+	#[default]
+	Idle,
+	/// A unit that decodes once whole: a parameter set, SEI message, or the like, its bytes so
+	/// far.
+	Whole(Vec<u8>),
+	/// A slice, decoding as it arrives.
+	Slice(Box<Receiving>),
+	/// The rest of a unit that failed, or that the decoder skips.
+	Discard,
+}
+
+/// A slice NAL unit being received.
+struct Receiving {
+	nal: NaluHeader,
+	/// The tag of the call that started the unit.
+	tag: u64,
+	/// The unit's first bytes, held until they name its PPS, whose SPS's level bounds the
+	/// unit's size, so the bytes decoded are the same however the unit is split.
+	head: Vec<u8>,
+	/// The most bytes the unit may hold, once known.
+	limit: Option<usize>,
+	/// The bytes taken past `head`, the header byte included.
+	taken: usize,
+	unescaper: Unescaper,
+	/// The RBSP so far.
+	rbsp: Vec<u8>,
+	/// The slice, once its header has arrived.
+	data: Option<Data>,
+}
+
+/// A slice whose header has arrived.
+struct Data {
+	header: SliceHeader,
+	pps: Arc<Pps>,
+	refs: [Vec<Option<Ref>>; 2],
+	/// The slice's index into its picture's deblocking parameters.
+	index: u32,
+	cursor: slice::Cursor,
+	/// Whether the last macroblock is decoded, leaving only the trailing bits to check.
+	done: bool,
+	/// Whether the slice started a picture over one still missing macroblocks, which its end
+	/// reports.
+	lost: bool,
 }
 
 /// The state picture order counts and `frame_num` gaps carry from one picture to the next
@@ -170,6 +233,34 @@ fn check_gap(pic_order_cnt: &PicOrderCnt, order: &Order, max_frame_num: u32, fra
 	Ok(())
 }
 
+impl Receiving {
+	/// Takes `bytes` of the unit into its RBSP, up to `limit` bytes in all.
+	fn take(&mut self, bytes: &[u8], limit: usize) -> Result<(), Error> {
+		let room = limit.saturating_sub(self.taken);
+		let now = &bytes[..bytes.len().min(room)];
+		// The header byte is no part of the RBSP.
+		let payload = if self.taken == 0 {
+			now.get(1..).unwrap_or(&[])
+		} else {
+			now
+		};
+		self.taken += now.len();
+		self.unescaper.push(payload, &mut self.rbsp)?;
+		if now.len() < bytes.len() {
+			return Err(Error::Budget);
+		}
+		Ok(())
+	}
+}
+
+/// Whether a NAL unit whose first byte is `first` belongs to the SVC, MVC, or 3D-AVC extensions.
+fn extension(first: u8) -> bool {
+	matches!(
+		NaluType::new(first & 0x1f),
+		NaluType::PrefixUnit | NaluType::SubsetSps | NaluType::DepthSps | NaluType::SliceExt | NaluType::SliceDepth
+	)
+}
+
 /// The picture being decoded.
 struct Building {
 	pic: Picture,
@@ -209,73 +300,50 @@ impl Decoder {
 			mbs: Mbs::default(),
 			order: Order::default(),
 			id: 0,
+			incoming: Incoming::Idle,
 		}
 	}
 
-	/// Decodes one NAL unit, without its start code. The picture its slices belong to carries
-	/// the `tag` of its first slice out through [`Picture::tag`].
+	/// Decodes one whole NAL unit, without its start code: the same as [`push`](Self::push)
+	/// then [`end_nal`](Self::end_nal).
 	pub fn decode(&mut self, nal: &[u8], tag: u64) -> Result<(), Error> {
-		// The SVC, MVC, and 3D-AVC units an Annex A decoder ignores to decode the base layer
-		// (7.4.1.2.2). Their layers' levels live in subset SPSes the parser doesn't read, so the
-		// decoder's own bound checks them instead of the base layer's level.
-		let extension = nal.first().is_some_and(|&first| {
-			matches!(
-				NaluType::new(first & 0x1f),
-				NaluType::PrefixUnit
-					| NaluType::SubsetSps
-					| NaluType::DepthSps
-					| NaluType::SliceExt
-					| NaluType::SliceDepth
-			)
-		});
-		if extension {
-			unescape(Nalu::new(nal, MAX_NAL_BYTES)?.payload, MAX_NAL_BYTES)?;
-			return Ok(());
+		if nal.is_empty() && matches!(self.incoming, Incoming::Idle) {
+			// An empty unit is malformed, where an empty piece of one is nothing.
+			return self.whole(nal);
 		}
-		let Unit::Slice {
-			nal: header_nal,
-			header,
-			sps,
-			pps,
-		} = self.parser.parse(nal)?
-		else {
-			return Ok(());
-		};
-		if header_nal.type_ == NaluType::SliceDpa {
-			return Err(Error::Unsupported);
-		}
-		// A decoder may discard redundant pictures when the primary one decodes (7.4.3).
-		if header.redundant_pic_cnt > 0 {
-			return Ok(());
-		}
-		// A slice of another picture while one still misses macroblocks loses that one, but
-		// starts its own, so a lost slice costs no more than its picture.
-		// A first slice starts a picture even when it repeats the lost one's identity, as an IDR
-		// after a burst of loss can.
-		let lost = self.building.as_ref().is_some_and(|b| {
-			!same_picture(b, header_nal, &header, &sps) || (header.first_mb_in_slice == 0 && b.next_mb != 0)
-		});
-		if lost {
-			self.building = None;
-		}
-		let result = self.slice(nal, header_nal, header, &sps, &pps, tag);
-		if result.is_err() {
-			self.building = None;
-		}
-		result?;
-		if lost {
-			return Err(Error::Incomplete);
-		}
-		Ok(())
+		let result = self.receive(nal, tag, true);
+		self.incoming = Incoming::Idle;
+		result
 	}
 
-	/// Ends the stream, releasing every picture held for output. A picture missing macroblocks
-	/// is dropped, and an error once the rest are released.
+	/// Takes the next bytes of a NAL unit, without its start code, starting one if none is
+	/// open, and decodes every macroblock they complete. The picture a slice starts carries the
+	/// `tag` of the call that started that slice out through [`Picture::tag`].
+	///
+	/// A unit fails at most once: after an error its remaining bytes are ignored. Each call
+	/// retries at most one macroblock the bytes before it left incomplete, so feed it pieces
+	/// as they arrive, not a byte at a time.
+	pub fn push(&mut self, bytes: &[u8], tag: u64) -> Result<(), Error> {
+		self.receive(bytes, tag, false)
+	}
+
+	/// Ends the NAL unit [`push`](Self::push) was given, decoding the rest of it and checking
+	/// its end.
+	pub fn end_nal(&mut self) -> Result<(), Error> {
+		let result = self.receive(&[], 0, true);
+		self.incoming = Incoming::Idle;
+		result
+	}
+
+	/// Ends the stream, ending any open NAL unit and releasing every picture held for output. A
+	/// picture missing macroblocks is dropped, and an error once the rest are released.
 	pub fn flush(&mut self) -> Result<(), Error> {
+		let ended = self.end_nal();
 		let incomplete = self.building.take().is_some();
 		let mut out = Vec::new();
 		self.dpb.flush(&mut out);
 		self.out.extend(out);
+		ended?;
 		if incomplete {
 			return Err(Error::Incomplete);
 		}
@@ -301,17 +369,187 @@ impl Decoder {
 		}
 	}
 
-	/// Decodes one slice of the current picture, or starts the next picture with it.
-	fn slice(
+	/// Takes the next bytes of the unit being received, `complete` once no more follow.
+	fn receive(&mut self, bytes: &[u8], tag: u64, complete: bool) -> Result<(), Error> {
+		let incoming = match std::mem::take(&mut self.incoming) {
+			Incoming::Idle => match bytes.first() {
+				None => return Ok(()),
+				// Slices decode as they arrive; a malformed header byte fails once whole.
+				Some(&first)
+					if first & 0x80 == 0 && matches!(NaluType::new(first), NaluType::Slice | NaluType::SliceIdr) =>
+				{
+					Incoming::Slice(Box::new(Receiving {
+						nal: NaluHeader {
+							ref_idc: (first >> 5) & 3,
+							type_: NaluType::new(first),
+						},
+						tag,
+						head: Vec::new(),
+						limit: None,
+						taken: 0,
+						unescaper: Unescaper::default(),
+						rbsp: Vec::new(),
+						data: None,
+					}))
+				}
+				Some(_) => Incoming::Whole(Vec::new()),
+			},
+			incoming => incoming,
+		};
+		let (result, incoming) = match incoming {
+			Incoming::Idle | Incoming::Discard => (Ok(()), Incoming::Discard),
+			Incoming::Whole(mut raw) => {
+				let first = raw.first().or(bytes.first()).copied().unwrap_or(0);
+				let limit = if extension(first) {
+					MAX_NAL_BYTES
+				} else {
+					self.parser.max_nal_bytes()
+				};
+				if raw.len() + bytes.len() > limit {
+					(Err(Error::Budget), Incoming::Discard)
+				} else if complete && raw.is_empty() {
+					(self.whole(bytes), Incoming::Discard)
+				} else if complete {
+					raw.extend_from_slice(bytes);
+					(self.whole(&raw), Incoming::Discard)
+				} else {
+					raw.extend_from_slice(bytes);
+					(Ok(()), Incoming::Whole(raw))
+				}
+			}
+			Incoming::Slice(mut slice) => match self.receive_slice(&mut slice, bytes, complete) {
+				Ok(true) => (Ok(()), Incoming::Slice(slice)),
+				Ok(false) => (Ok(()), Incoming::Discard),
+				Err(err) => (Err(err), Incoming::Discard),
+			},
+		};
+		self.incoming = incoming;
+		result
+	}
+
+	/// Decodes a unit that decodes only whole: anything but a slice of a picture.
+	fn whole(&mut self, nal: &[u8]) -> Result<(), Error> {
+		// The SVC, MVC, and 3D-AVC units an Annex A decoder ignores to decode the base layer
+		// (7.4.1.2.2). Their layers' levels live in subset SPSes the parser doesn't read, so the
+		// decoder's own bound checks them instead of the base layer's level.
+		if nal.first().is_some_and(|&first| extension(first)) {
+			unescape(Nalu::new(nal, MAX_NAL_BYTES)?.payload, MAX_NAL_BYTES)?;
+			return Ok(());
+		}
+		match self.parser.parse(nal)? {
+			// Only data partition A comes here.
+			Unit::Slice { .. } => Err(Error::Unsupported),
+			_ => Ok(()),
+		}
+	}
+
+	/// Takes the next bytes of a slice, returning whether to take the rest of its unit.
+	fn receive_slice(&mut self, slice: &mut Receiving, mut bytes: &[u8], complete: bool) -> Result<bool, Error> {
+		// Bytes past damage or the size limit are refused only after those before them decode,
+		// so the error is the same however the unit is split.
+		let mut status = Ok(());
+		if slice.limit.is_none() {
+			let take = bytes.len().min(PPS_ID_BYTES - slice.head.len());
+			slice.head.extend_from_slice(&bytes[..take]);
+			bytes = &bytes[take..];
+			let limit = match self.slice_limit(&slice.head) {
+				Some(limit) => limit,
+				None if slice.head.len() < PPS_ID_BYTES && !complete => return Ok(true),
+				None => self.parser.max_nal_bytes(),
+			};
+			slice.limit = Some(limit);
+			let head = std::mem::take(&mut slice.head);
+			status = slice.take(&head, limit);
+		}
+		if status.is_ok() {
+			status = slice.take(bytes, slice.limit.unwrap_or(0));
+		}
+		let decoded = self.decode_slice(slice, complete && status.is_ok());
+		match (decoded, status) {
+			(Err(err), _) | (_, Err(err)) => Err(err),
+			(Ok(keep), Ok(())) => Ok(keep),
+		}
+	}
+
+	/// The most bytes a slice whose unit starts with `head` may hold, once `head` names its PPS:
+	/// its SPS's level's bound (A.3.1), or the parser's when it has neither.
+	fn slice_limit(&self, head: &[u8]) -> Option<usize> {
+		let (rbsp, _) = unescape_prefix(head.get(1..)?);
+		let id = SliceHeader::pps_id(&rbsp).ok()?;
+		let max = self.parser.max_nal_bytes();
+		let sps = self.parser.pps(id).and_then(|pps| self.parser.sps(pps.sps_id));
+		Some(sps.map_or(max, |sps| max.min(sps.limits.max_nal_bytes)))
+	}
+
+	/// Decodes what the slice's RBSP so far allows: its header once whole, then its macroblocks.
+	/// Returns whether to take the rest of the unit.
+	fn decode_slice(&mut self, slice: &mut Receiving, complete: bool) -> Result<bool, Error> {
+		if slice.data.is_none() {
+			let parsed = (|| {
+				let pps = self
+					.parser
+					.pps(SliceHeader::pps_id(&slice.rbsp)?)
+					.ok_or(Error::Missing)?;
+				let sps = self.parser.sps(pps.sps_id).ok_or(Error::Missing)?;
+				let header = SliceHeader::parse(&slice.rbsp, slice.nal, sps, pps)?;
+				Ok((header, Arc::clone(sps), Arc::clone(pps)))
+			})();
+			let (header, sps, pps) = match parsed {
+				// The header runs past the bytes so far.
+				Err(Error::Eof | Error::NoStopBit) if !complete => return Ok(true),
+				// A header that fails leaves the picture being decoded alone.
+				Err(err) => return Err(err),
+				Ok(parsed) => parsed,
+			};
+			// A decoder may discard redundant pictures when the primary one decodes (7.4.3).
+			if header.redundant_pic_cnt > 0 {
+				return Ok(false);
+			}
+			// A slice of another picture while one still misses macroblocks loses that one, but
+			// starts its own, so a lost slice costs no more than its picture.
+			// A first slice starts a picture even when it repeats the lost one's identity, as an
+			// IDR after a burst of loss can.
+			let lost = self.building.as_ref().is_some_and(|b| {
+				!same_picture(b, slice.nal, &header, &sps) || (header.first_mb_in_slice == 0 && b.next_mb != 0)
+			});
+			if lost {
+				self.building = None;
+			}
+			match self.open(slice.nal, header, &sps, pps, slice.tag) {
+				Ok(mut data) => {
+					data.lost = lost;
+					slice.data = Some(data);
+				}
+				Err(err) => {
+					self.building = None;
+					return Err(err);
+				}
+			}
+		}
+		let Some(data) = slice.data.as_mut() else {
+			return Ok(true);
+		};
+		let result = self.decode_data(data, &slice.rbsp, complete);
+		if result.is_err() {
+			self.building = None;
+		}
+		result?;
+		if data.lost && complete {
+			return Err(Error::Incomplete);
+		}
+		Ok(true)
+	}
+
+	/// Opens a slice of the current picture, or starts the next picture with it.
+	fn open(
 		&mut self,
-		nal: &[u8],
 		header_nal: NaluHeader,
 		header: SliceHeader,
 		sps: &Arc<Sps>,
-		pps: &Arc<Pps>,
+		pps: Arc<Pps>,
 		tag: u64,
-	) -> Result<(), Error> {
-		check_scope(sps, pps, &header)?;
+	) -> Result<Data, Error> {
+		check_scope(sps, &pps, &header)?;
 		match &self.building {
 			None => {
 				if header.first_mb_in_slice != 0 {
@@ -330,8 +568,6 @@ impl Decoder {
 		let Some(building) = self.building.as_mut() else {
 			return Err(Error::Incomplete);
 		};
-		let width = building.sps.width_mbs as usize;
-		let height = building.sps.height_mbs as usize;
 		let cur = Current::new(&building.sps, header.frame_num)?;
 		let active = [
 			usize::from(header.num_ref_idx_l0_active),
@@ -367,66 +603,85 @@ impl Decoder {
 			beta_offset: header.slice_beta_offset_div2 << 1,
 			chroma_qp_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
 		});
-
-		// The parser read the header past any trailing_zero_8bits, which unescaping would refuse.
-		let end = nal.iter().rposition(|&byte| byte != 0).map_or(1, |last| last + 1);
-		let rbsp = unescape(&nal[1..end.max(1)], nal.len())?;
-		let mut r = BitReader::rbsp(&rbsp, true)?;
-		r.skip_bits(header.header_bit_size - 8)?;
-		let weighting = match (header.slice_type, &header.weights) {
-			(_, Some(table)) => Weighting::Explicit(table),
-			(SliceType::B, None) if pps.weighted_bipred_idc == 2 => Weighting::Implicit,
-			_ => Weighting::Default,
-		};
-		let mut decoder = slice::Slice {
-			kernels: &self.kernels,
-			pic: &mut building.pic,
-			mbs: &mut self.mbs,
-			refs: [&refs[0], &refs[1]],
-			kind: header.slice_type,
+		let cursor = slice::Cursor::new(
+			header.first_mb_in_slice as usize,
+			header.slice_qp,
+			header.header_bit_size - 8,
+			header.slice_type,
+			pps.entropy_coding_mode.then_some(header.cabac_init_idc),
+		);
+		Ok(Data {
+			header,
+			pps,
+			refs,
 			index,
-			first: header.first_mb_in_slice as usize,
-			height,
-			qp: header.slice_qp,
-			constrained: pps.constrained_intra_pred,
-			chroma_qp_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
-			poc: building.poc as i32,
-			direct_spatial: header.direct_spatial_mv_pred,
-			direct_8x8: building.sps.direct_8x8_inference,
-			mv_range: slice::mv_range(building.sps.level),
-			weighting,
-			last_qp_delta: 0,
-			mvd_ctx: [[[0; 2]; 16]; 2],
-			ref_ctx: [0; 2],
-		};
-		let next = if pps.entropy_coding_mode {
-			// cabac_alignment_one_bit (7.3.4).
-			while !r.byte_aligned() {
-				if !r.read_bit()? {
-					return Err(Error::Range);
-				}
-			}
-			decoder.decode_cabac(&rbsp, r.position() / 8, header.cabac_init_idc)?
-		} else {
-			decoder.decode_cavlc(&mut r)?
-		};
-		building.next_mb = next;
+			cursor,
+			done: false,
+			lost: false,
+		})
+	}
 
-		// Each row is deblocked once the row below it, which predicts from its unfiltered
-		// samples, is reconstructed.
-		let complete = next / width;
-		while building.deblocked + 1 < complete {
-			deblock::row(
-				&mut building.pic.planes,
-				&building.pic.motion,
-				&self.mbs,
-				&building.slices,
-				building.deblocked,
-			);
-			building.deblocked += 1;
+	/// Decodes the macroblocks the RBSP so far completes, deblocking each row once the row
+	/// below it is reconstructed and finishing the picture at its last macroblock. Once the
+	/// RBSP is `complete`, checks its trailing bits.
+	fn decode_data(&mut self, data: &mut Data, rbsp: &[u8], complete: bool) -> Result<(), Error> {
+		if !data.done {
+			let Some(building) = self.building.as_mut() else {
+				return Err(Error::Incomplete);
+			};
+			let (header, pps) = (&data.header, &data.pps);
+			let width = building.sps.width_mbs as usize;
+			let height = building.sps.height_mbs as usize;
+			let weighting = match (header.slice_type, &header.weights) {
+				(_, Some(table)) => Weighting::Explicit(table),
+				(SliceType::B, None) if pps.weighted_bipred_idc == 2 => Weighting::Implicit,
+				_ => Weighting::Default,
+			};
+			let mut decoder = slice::Slice {
+				kernels: &self.kernels,
+				pic: &mut building.pic,
+				mbs: &mut self.mbs,
+				refs: [&data.refs[0], &data.refs[1]],
+				kind: header.slice_type,
+				index: data.index,
+				first: header.first_mb_in_slice as usize,
+				height,
+				qp: header.slice_qp,
+				constrained: pps.constrained_intra_pred,
+				chroma_qp_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
+				poc: building.poc as i32,
+				direct_spatial: header.direct_spatial_mv_pred,
+				direct_8x8: building.sps.direct_8x8_inference,
+				mv_range: slice::mv_range(building.sps.level),
+				weighting,
+				last_qp_delta: 0,
+				mvd_ctx: [[[0; 2]; 16]; 2],
+				ref_ctx: [0; 2],
+			};
+			let progress = decoder.decode(rbsp, complete, &mut data.cursor)?;
+			data.done = progress == Progress::Done;
+			let next = data.cursor.addr;
+			building.next_mb = next;
+
+			// Each row is deblocked once the row below it, which predicts from its unfiltered
+			// samples, is reconstructed.
+			let rows = next / width;
+			while building.deblocked + 1 < rows {
+				deblock::row(
+					&mut building.pic.planes,
+					&building.pic.motion,
+					&self.mbs,
+					&building.slices,
+					building.deblocked,
+				);
+				building.deblocked += 1;
+			}
+			if next == width * height {
+				self.finish()?;
+			}
 		}
-		if next == width * height {
-			self.finish()?;
+		if complete {
+			data.cursor.finish(rbsp)?;
 		}
 		Ok(())
 	}
@@ -612,6 +867,16 @@ impl Decoder {
 			poc: poc as i32,
 		};
 		self.dpb.store(frame, refs::size(&b.sps)?, &mut out)?;
+		// Frames go out once more wait than the stream reorders, not only when the buffer fills
+		// (C.4.5.3): a stream that never reorders outputs each picture as it finishes.
+		if let Some(reorder) = reorder(&b.sps) {
+			while self.dpb.waiting() > reorder {
+				match self.dpb.bump() {
+					Some(pic) => out.push(pic),
+					None => break,
+				}
+			}
+		}
 		self.out.extend(out);
 
 		let order = &mut self.order;
@@ -636,6 +901,17 @@ impl Decoder {
 		}
 		Ok(())
 	}
+}
+
+/// The most frames that may wait for output with no more decoded: `max_num_reorder_frames`
+/// when the VUI gives it (E.2.1), none under picture order count type 2, whose output order is
+/// decoding order (8.2.1.3), and otherwise unknown, leaving output to the buffer's fullness.
+fn reorder(sps: &Sps) -> Option<usize> {
+	if matches!(sps.pic_order_cnt, PicOrderCnt::Decode) {
+		return Some(0);
+	}
+	let restriction = sps.vui.as_ref()?.restriction.as_ref()?;
+	Some(usize::from(restriction.max_num_reorder_frames))
 }
 
 /// Whether a slice belongs to the picture being built: every field 7.4.1.2.4 says starts a new
@@ -723,6 +999,42 @@ mod tests {
 			check_gap(&PicOrderCnt::Lsb { log2_max_lsb: 4 }, &after(0, i64::MAX / 2), 16, 3),
 			Ok(())
 		);
+	}
+
+	/// A stream that says it never reorders, by `max_num_reorder_frames` (Main CABAC) or picture
+	/// order count type 2 (Baseline CAVLC), outputs each picture at its last macroblock: once
+	/// its slice's bytes are pushed, before the unit ends.
+	#[test]
+	fn outputs_at_last_macroblock() {
+		for name in ["main_poc0_64x64_pattern_5f.h264", "seq_64x64_pattern_5f.h264"] {
+			let data = std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+			let mut decoder = Decoder::new();
+			let mut stream = &data[..];
+			let mut pictures = 0;
+			let mut tag = 0;
+			while let Some(nal) = crate::split_annex_b(&mut stream, data.len()).unwrap() {
+				tag += 1;
+				let slice = matches!(NaluType::new(nal[0]), NaluType::Slice | NaluType::SliceIdr);
+				// Every piece but the last, which carries the last macroblock, leaves the picture
+				// incomplete.
+				let (head, last) = nal.split_at(nal.len() / 2);
+				decoder.push(head, tag).unwrap();
+				assert!(decoder.next_picture().is_none(), "{name}: unit {tag} is half pushed");
+				decoder.push(last, tag).unwrap();
+				if slice {
+					let picture = decoder
+						.next_picture()
+						.unwrap_or_else(|| panic!("{name}: unit {tag} is out"));
+					assert_eq!(picture.tag(), tag, "{name}");
+					pictures += 1;
+				}
+				decoder.end_nal().unwrap();
+				assert!(decoder.next_picture().is_none(), "{name}: unit {tag} left nothing");
+			}
+			decoder.flush().unwrap();
+			assert!(decoder.next_picture().is_none(), "{name}: the flush leaves nothing");
+			assert_eq!(pictures, 5, "{name}");
+		}
 	}
 
 	/// Checking only a gap's first and last cycle of frames agrees with checking every frame.

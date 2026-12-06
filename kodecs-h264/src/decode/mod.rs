@@ -35,6 +35,8 @@ mod slice;
 mod state;
 #[cfg(not(verus_keep_ghost))]
 mod transform;
+#[cfg(not(verus_keep_ghost))]
+mod unescape;
 
 #[cfg(not(verus_keep_ghost))]
 pub use decoder::Decoder;

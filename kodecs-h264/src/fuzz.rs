@@ -1,8 +1,11 @@
-//! The fuzz targets' bodies: `stream`, which the tests also run over the fixtures, and
-//! `kernels`.
+//! The fuzz targets' bodies: `stream` and `split`, which the tests also run over the fixtures,
+//! and `kernels`.
 
 pub use crate::decode::{Memory, kernels};
-use crate::{Nalu, NaluHeader, NaluType, Parser, Pps, SliceHeader, Sps, SpsMetadata, Unit, escape, unescape};
+use crate::{
+	Decoder, Nalu, NaluHeader, NaluType, Parser, Picture, Pps, SliceHeader, Sps, SpsMetadata, Unit, escape,
+	split_annex_b, unescape,
+};
 
 /// The raw NAL budget: larger than any level's, so the levels bound what parses.
 const MAX_BYTES: usize = 1 << 24;
@@ -54,6 +57,82 @@ pub fn stream(data: &[u8]) {
 			Ok(Unit::Other(_)) | Err(_) => {}
 		}
 	}
+}
+
+/// A picture as `split` compares it: its tag, size, and cropped planes, and the NAL unit by whose
+/// end it was ready.
+type Output = (usize, u64, usize, usize, [Vec<u8>; 3]);
+
+/// Decodes an Annex B stream twice, each NAL unit whole and then pushed in pieces split at
+/// random, checking that both give the same pictures, each ready by the end of the same unit,
+/// and the same error for each unit. The first 8 bytes seed the splits.
+pub fn split(data: &[u8]) {
+	let (seed, mut stream) = data.split_at(data.len().min(8));
+	let mut seed = seed.iter().fold(0x9e37_79b9_7f4a_7c15u64, |s, &b| {
+		(s ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+	});
+	let mut next = move |n: usize| {
+		seed ^= seed << 13;
+		seed ^= seed >> 7;
+		seed ^= seed << 17;
+		(seed % n as u64) as usize
+	};
+	let mut units = Vec::new();
+	while let Ok(Some(unit)) = split_annex_b(&mut stream, MAX_BYTES) {
+		// The decoder refuses an empty unit given whole, where an empty piece is nothing.
+		if !unit.is_empty() {
+			units.push(unit);
+		}
+	}
+
+	let mut whole = Decoder::new();
+	let mut pieces = Decoder::new();
+	let (mut want, mut got) = (Vec::new(), Vec::new());
+	for (index, unit) in units.iter().enumerate() {
+		let tag = index as u64;
+		let want_result = whole.decode(unit, tag);
+		drain(&mut whole, index, &mut want);
+
+		let mut got_result = Ok(());
+		let mut rest = *unit;
+		while !rest.is_empty() {
+			// Mostly small pieces, so most macroblocks and headers split.
+			let size = 1 + if next(4) == 0 { next(rest.len()) } else { next(8) };
+			let (piece, after) = rest.split_at(size.min(rest.len()));
+			rest = after;
+			let result = pieces.push(piece, tag);
+			got_result = got_result.and(result);
+			drain(&mut pieces, index, &mut got);
+		}
+		got_result = got_result.and(pieces.end_nal());
+		drain(&mut pieces, index, &mut got);
+		assert_eq!(got_result, want_result, "unit {index} fails the same in pieces");
+		assert_eq!(got, want, "unit {index} outputs the same pictures in pieces");
+	}
+	let want_result = whole.flush();
+	drain(&mut whole, units.len(), &mut want);
+	assert_eq!(pieces.flush(), want_result, "the flush fails the same");
+	drain(&mut pieces, units.len(), &mut got);
+	assert_eq!(got, want, "the flush outputs the same pictures");
+}
+
+/// Takes every picture `decoder` holds ready, as of unit `index`.
+fn drain(decoder: &mut Decoder, index: usize, out: &mut Vec<Output>) {
+	while let Some(picture) = decoder.next_picture() {
+		out.push(output(index, picture));
+	}
+}
+
+fn output(index: usize, picture: &Picture) -> Output {
+	let planes = [0, 1, 2].map(|i| {
+		let plane = picture.plane(i);
+		let rows = plane.data.len().div_ceil(plane.stride.max(1));
+		(0..rows)
+			.flat_map(|row| &plane.data[row * plane.stride..(row * plane.stride + plane.width).min(plane.data.len())])
+			.copied()
+			.collect()
+	});
+	(index, picture.tag(), picture.width(), picture.height(), planes)
 }
 
 fn sps(sps: &Sps) {
@@ -122,11 +201,31 @@ mod tests {
 		}
 	}
 
-	/// Replays the inputs committed under `fuzz/regressions/stream/`, so a crash the fuzzer
-	/// found stays fixed on the stable toolchain.
+	/// Every fixture decodes the same pushed in pieces as whole, under a few splits.
+	#[test]
+	fn fixtures_split() {
+		for name in super::super::tests::FIXTURES {
+			let data = std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+			for seed in 0..4u8 {
+				let mut input = vec![seed; 8];
+				input.extend_from_slice(&data);
+				super::split(&input);
+			}
+		}
+	}
+
+	/// Replays the inputs committed under `fuzz/regressions/stream/` and `split/`, so a crash
+	/// the fuzzer found stays fixed on the stable toolchain.
 	#[test]
 	fn regressions() {
-		let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions/stream");
+		replay("stream", super::stream);
+		replay("split", super::split);
+	}
+
+	fn replay(target: &str, run: fn(&[u8])) {
+		let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+			.join("fuzz/regressions")
+			.join(target);
 		// The published crate leaves out `fuzz/`. Skip only a missing directory, so an unreadable
 		// one fails instead of passing empty.
 		if !dir.try_exists().expect("could not check the regression directory") {
@@ -134,7 +233,7 @@ mod tests {
 		}
 		for entry in std::fs::read_dir(&dir).expect("could not read the regression directory") {
 			let path = entry.expect("could not read the regression directory").path();
-			super::stream(&std::fs::read(&path).expect("could not read a regression input"));
+			run(&std::fs::read(&path).expect("could not read a regression input"));
 		}
 	}
 }

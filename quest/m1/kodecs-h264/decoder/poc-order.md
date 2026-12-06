@@ -29,6 +29,9 @@ Culprit PR: [#130](https://github.com/moq-dev/kodecs/pull/130) (`Dpb::bump` in
   `Decoder::flush` (`decoder.rs:277`) all clear it consistently (verify whether
   an MMCO-5 picture itself is output before or after the reset per 8.2.1 /
   C.4.5).
+- `Decoder::finish` also bumps once more frames wait than the SPS's
+  `max_num_reorder_frames` (or none under POC type 2); that path goes through
+  `Dpb::bump`, so the check there covers it.
 - Verify any Verus proofs on `Dpb` stay green (`just verify`).
 - Add the 208-byte reproducer from
   [#151](https://github.com/moq-dev/kodecs/issues/151) plus a direct-output
@@ -39,7 +42,3 @@ Culprit PR: [#130](https://github.com/moq-dev/kodecs/pull/130) (`Dpb::bump` in
 ## Closes
 
 - [#151](https://github.com/moq-dev/kodecs/issues/151)
-
-## Related
-
-- [Decode with no added latency](/quest/m1/kodecs-h264/decoder/latency.md) - immediate output on `max_num_reorder_frames == 0` should keep this check
