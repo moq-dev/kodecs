@@ -58,7 +58,7 @@ const PPS_ID_BYTES: usize = 48;
 /// A stream outside that scope, such as interlacing or High profile's 8x8 transform, fails with
 /// [`Error::Unsupported`], and a damaged one with another [`Error`]: nothing is concealed, except
 /// that a picture goes out at its last macroblock, before the bytes after it are checked, so
-/// damage there is reported when its unit finishes, after the picture. After an error, decoding
+/// damage there is reported after the picture, by the unit's later `push` or `finish`. After an error, decoding
 /// resumes at the next picture that needs nothing the error lost.
 pub struct Decoder {
 	parser: Parser,

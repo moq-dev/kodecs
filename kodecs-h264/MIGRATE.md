@@ -15,8 +15,9 @@ gone:
 Pictures come out sooner. A picture is ready at its last macroblock, before its unit ends. A
 stream whose VUI declares `max_num_reorder_frames`, or that uses picture order count type 2,
 has its pictures output once more wait than it reorders, rather than when the buffer fills.
-So a picture can come out before damage after its last macroblock is reported, and a stream
-that reorders more than it declares fails with `Error::Order` instead of being output in order.
+So a picture can come out before a later `push` or `finish` reports damage after its last
+macroblock, and a stream that reorders more than it declares fails with `Error::Order` instead
+of being output in order.
 
 ## kodecs-h264 0.2 -> 0.3
 

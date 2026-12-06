@@ -30,7 +30,8 @@ is progressive 8-bit 4:2:0 within its level.
   NAL units, and returns `Error::Unsupported` for anything else, such as High
   profile's 8x8 transform. A damaged stream fails with another `Error`, never
   concealed, except that a picture goes out at its last macroblock, before the
-  bytes after it are checked: damage there is reported when its unit finishes.
+  bytes after it are checked: damage there is reported after the picture, by the
+  unit's later `push` or `finish`.
 
 The parsers refuse malformed input, frames larger than their level allows, slice
 groups, data partitions B and C, and the SVC and MVC extensions with an `Error`.
