@@ -55,7 +55,7 @@ pub(super) struct Decoder {
 	/// Pictures bumped out of the DPB, in output order, awaiting download.
 	pub(super) ready: Vec<Handle>,
 	/// Drop order: everything above borrows the display.
-	display: Arc<Display>,
+	display: Display,
 }
 
 /// The picture being assembled, held across the slices that make it up.
@@ -152,7 +152,7 @@ impl RefPicSet {
 }
 
 impl Decoder {
-	pub(super) fn new(display: Arc<Display>) -> Self {
+	pub(super) fn new(display: Display) -> Self {
 		Self {
 			parser: Parser::default(),
 			dpb: Dpb::default(),

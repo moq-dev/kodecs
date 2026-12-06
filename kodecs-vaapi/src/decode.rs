@@ -54,7 +54,7 @@ use crate::{
 	bindings, Buffer, BufferType, Config as VaConfig, Context, Display, DrmPrimeSurfaceDescriptor, H264PicFields,
 	H264SeqFields, IQMatrix, IQMatrixBufferH264, Image, Picture, PictureH264, PictureParameter,
 	PictureParameterBufferH264, SliceParameter, SliceParameterBufferH264, Surface, UsageHint, VAConfigAttrib,
-	VAConfigAttribType, VAEntrypoint, VAProfile, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID,
+	VAConfigAttribType, VAEntrypoint, VAProfile, VaError, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID,
 	VA_PICTURE_H264_LONG_TERM_REFERENCE, VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RT_FORMAT_YUV420,
 	VA_SLICE_DATA_FLAG_ALL,
 };
@@ -149,6 +149,38 @@ pub struct ExportedFrame {
 	surface: Arc<PooledSurface>,
 }
 
+/// Why a decoded picture could not be handed out as a DRM PRIME descriptor.
+///
+/// The picture itself decoded: a caller that gets this from
+/// [`Decoder::decode_exported`] or [`Decoder::flush_exported`] finds it, and
+/// every other picture from that call, still queued for the next
+/// [`Decoder::decode`] or [`Decoder::flush`] to download.
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+	/// `vaSyncSurface` failed while waiting for the picture to finish.
+	#[error("sync the surface: {0}")]
+	Sync(VaError),
+	/// `vaExportSurfaceHandle` failed, typically a driver that does not export.
+	#[error("export the surface: {0}")]
+	ExportPrime(VaError),
+	/// The driver exported a format other than NV12.
+	#[error("exported fourcc {0:#010x}, expected NV12")]
+	UnexpectedFourcc(u32),
+}
+
+/// Why [`Decoder::decode_exported`] returned no pictures.
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeExportedError {
+	/// The access unit did not decode. Pictures it or an earlier one already
+	/// bumped out of the DPB stay queued for the next call.
+	#[error(transparent)]
+	Decode(anyhow::Error),
+	/// The pictures that came due decoded but could not be exported; see
+	/// [`ExportError`] for how to download them instead.
+	#[error(transparent)]
+	Export(#[from] ExportError),
+}
+
 impl ExportedFrame {
 	/// Exports `surface`, an NV12 picture from somewhere other than the decoder, the way the decoder exports its own.
 	///
@@ -163,7 +195,11 @@ impl ExportedFrame {
 	/// not export it.
 	pub fn from_surface(surface: Surface<()>, timestamp: u64) -> anyhow::Result<Self> {
 		let size = surface.size();
-		Self::export(Arc::new(PooledSurface::unpooled(surface)), timestamp, size)
+		Ok(Self::export(
+			Arc::new(PooledSurface::unpooled(surface)),
+			timestamp,
+			size,
+		)?)
 	}
 
 	/// Exports `surface`, whose picture is the top-left `width` by `height` of it, copying nothing.
@@ -175,14 +211,11 @@ impl ExportedFrame {
 		surface: Arc<PooledSurface>,
 		timestamp: u64,
 		(width, height): (u32, u32),
-	) -> anyhow::Result<Self> {
-		surface.get().sync().map_err(|e| anyhow!("surface sync: {e:?}"))?;
-		let descriptor = surface
-			.get()
-			.export_prime()
-			.map_err(|e| anyhow!("export the surface: {e:?}"))?;
+	) -> Result<Self, ExportError> {
+		surface.get().sync().map_err(ExportError::Sync)?;
+		let descriptor = surface.get().export_prime().map_err(ExportError::ExportPrime)?;
 		if descriptor.fourcc != VA_FOURCC_NV12 {
-			anyhow::bail!("exported fourcc {:#010x}, expected NV12", descriptor.fourcc);
+			return Err(ExportError::UnexpectedFourcc(descriptor.fourcc));
 		}
 		Ok(Self {
 			timestamp,
@@ -279,7 +312,7 @@ struct H264 {
 	/// Pictures bumped out of the DPB, in output order, awaiting download.
 	ready: Vec<Handle>,
 	/// Drop order: everything above borrows the display.
-	display: Arc<Display>,
+	display: Display,
 }
 
 impl Decoder {
@@ -343,9 +376,24 @@ impl Decoder {
 	/// A consumer that turns out to want bytes after all is not stuck: the
 	/// surface travels with the descriptor, and [`ExportedFrame::download`] reads
 	/// it back.
-	pub fn decode_exported(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<Vec<ExportedFrame>> {
-		self.submit(access_unit, timestamp)?;
-		self.take_exported()
+	///
+	/// # Errors
+	///
+	/// [`DecodeExportedError::Decode`] when the access unit does not decode,
+	/// and [`DecodeExportedError::Export`] when it did but the driver would not
+	/// export a picture that came due. On an export failure no picture of the
+	/// batch is lost: the next [`Decoder::decode`] downloads them all, ahead of
+	/// its own, so a caller can switch to it without dropping the keyframe.
+	/// Calling this again instead retries them, with one more surface held for
+	/// each picture decoded meanwhile.
+	pub fn decode_exported(
+		&mut self,
+		access_unit: &[u8],
+		timestamp: u64,
+	) -> Result<Vec<ExportedFrame>, DecodeExportedError> {
+		self.submit(access_unit, timestamp)
+			.map_err(DecodeExportedError::Decode)?;
+		Ok(self.take_exported()?)
 	}
 
 	/// Decodes one access unit, leaving the pictures that came due in the ready
@@ -386,7 +434,12 @@ impl Decoder {
 	}
 
 	/// [`Decoder::flush`] for a caller taking its pictures on the GPU.
-	pub fn flush_exported(&mut self) -> anyhow::Result<Vec<ExportedFrame>> {
+	///
+	/// # Errors
+	///
+	/// Fails when the driver would not export a picture, leaving them all
+	/// queued for [`Decoder::flush`] to download.
+	pub fn flush_exported(&mut self) -> Result<Vec<ExportedFrame>, ExportError> {
 		self.reset();
 		self.take_exported()
 	}
@@ -415,8 +468,8 @@ impl Decoder {
 
 	/// Exports every picture waiting in the ready queue, leaving the pixels
 	/// where the hardware wrote them.
-	fn take_exported(&mut self) -> anyhow::Result<Vec<ExportedFrame>> {
-		std::mem::take(self.ready()).iter().map(export).collect()
+	fn take_exported(&mut self) -> Result<Vec<ExportedFrame>, ExportError> {
+		take_all(self.ready(), export)
 	}
 
 	/// The VA state of the active sequence, for tests that look at its pool.
@@ -430,7 +483,7 @@ impl Decoder {
 }
 
 impl H264 {
-	fn new(display: Arc<Display>) -> Self {
+	fn new(display: Display) -> Self {
 		Self {
 			// The access unit is already in memory, so the budget only has to
 			// bound what a level allows, which the parser caps it to once an SPS
@@ -1047,7 +1100,7 @@ struct Sequence {
 }
 
 impl Sequence {
-	fn new(display: &Arc<Display>, format: Format) -> anyhow::Result<Self> {
+	fn new(display: &Display, format: Format) -> anyhow::Result<Self> {
 		let attrs = vec![VAConfigAttrib {
 			type_: VAConfigAttribType::VAConfigAttribRTFormat,
 			value: VA_RT_FORMAT_YUV420,
@@ -1148,8 +1201,19 @@ fn max_frame_num(sps: &Sps) -> u32 {
 	1 << sps.log2_max_frame_num
 }
 
+/// Maps every entry of `queue` through `f`, emptying it only once all succeed.
+///
+/// A failure part way through leaves the whole queue in place, so a caller
+/// can take the same pictures another way rather than lose those `f` had
+/// already mapped.
+fn take_all<H, T, E>(queue: &mut Vec<H>, f: impl FnMut(&H) -> Result<T, E>) -> Result<Vec<T>, E> {
+	let taken = queue.iter().map(f).collect::<Result<_, _>>()?;
+	queue.clear();
+	Ok(taken)
+}
+
 /// Exports a decoded surface as a DRM PRIME descriptor, copying nothing.
-fn export(handle: &Handle) -> anyhow::Result<ExportedFrame> {
+fn export(handle: &Handle) -> Result<ExportedFrame, ExportError> {
 	ExportedFrame::export(
 		Arc::clone(&handle.surface),
 		handle.timestamp,
@@ -1977,7 +2041,7 @@ mod tests {
 	fn encoder_config(width: u32, height: u32) -> crate::encode::Config {
 		crate::encode::Config {
 			device: Some(crate::testing::device()),
-			..crate::encode::Config::new(width, height, 30, 2_000_000, std::num::NonZeroU32::new(30).unwrap())
+			..crate::testing::encode_config(width, height, 2_000_000, 30)
 		}
 	}
 
@@ -2040,6 +2104,95 @@ mod tests {
 				"picture {index} was decoded into an allocation an earlier one still holds"
 			);
 			seen.push(inode);
+		}
+	}
+
+	/// A failure part way through a batch keeps the whole batch, including
+	/// what was mapped before it, and a later success empties it.
+	#[test]
+	fn take_all_keeps_the_batch_on_failure() {
+		let mut queue = vec![1, 2, 3];
+		let failed = take_all(&mut queue, |&n| match n {
+			2 => Err(n),
+			_ => Ok(n * 10),
+		});
+		assert_eq!(failed, Err(2));
+		assert_eq!(queue, [1, 2, 3]);
+
+		assert_eq!(take_all(&mut queue, |&n| Ok::<_, ()>(n * 10)), Ok(vec![10, 20, 30]));
+		assert!(queue.is_empty());
+	}
+
+	/// An access unit that does not decode is a decode error, not an export
+	/// one, so a caller does not read a corrupt stream as a driver that cannot
+	/// export.
+	#[test]
+	#[ignore = "requires a VA-API render node"]
+	fn a_decode_failure_is_not_an_export_failure() {
+		let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
+		// PPS 1 naming SPS 1, which was never sent.
+		let refused = decoder
+			.decode_exported(&[0, 0, 0, 1, 0x68, 0b0100_1010], 0)
+			.expect_err("a PPS naming a missing SPS decodes");
+		assert!(matches!(refused, DecodeExportedError::Decode(_)), "{refused:?}");
+	}
+
+	/// An export failure on any picture of a batch leaves every picture of it,
+	/// including those exported before the failure, for [`Decoder::decode`] and
+	/// [`Decoder::flush`] to download, matching a decoder that never exported.
+	#[test]
+	#[ignore = "requires a VA-API render node"]
+	fn an_export_failure_keeps_the_batch_for_download() {
+		let (width, height) = (320u32, 240u32);
+		let mut encoder = crate::encode::Encoder::new(encoder_config(width, height)).expect("no VA-API H.264 encoder");
+		let mut exporting = Decoder::new(config()).expect("no VA-API H.264 decoder");
+		let mut downloading = Decoder::new(config()).expect("a second decoder");
+
+		let units: Vec<_> = (0..6)
+			.map(|step| {
+				encoder
+					.encode_nv12(&nv12_frame(width, height, step), step == 0)
+					.expect("encode a picture")
+			})
+			.collect();
+
+		let mut expected = Vec::new();
+		for (step, unit) in (0..).zip(&units[..4]) {
+			exporting.submit(unit, step).expect("decode a picture");
+			expected.extend(downloading.decode(unit, step).expect("decode to client memory"));
+		}
+		let batch = exporting.ready().len();
+		assert!(
+			batch >= 2,
+			"{batch} pictures came due, too few to fail part way through"
+		);
+
+		// The driver refusing the second picture, after the first exported.
+		let mut exported = 0;
+		let failed = take_all(exporting.ready(), |handle| {
+			exported += 1;
+			match exported {
+				2 => Err(ExportError::UnexpectedFourcc(0)),
+				_ => export(handle),
+			}
+		});
+		assert!(matches!(failed, Err(ExportError::UnexpectedFourcc(0))), "{failed:?}");
+		assert_eq!(exporting.ready().len(), batch, "the failed export lost pictures");
+
+		// The caller falls back to downloading for the rest of the stream.
+		let mut actual = Vec::new();
+		for (step, unit) in (4..).zip(&units[4..]) {
+			actual.extend(exporting.decode(unit, step).expect("decode to client memory"));
+			expected.extend(downloading.decode(unit, step).expect("decode to client memory"));
+		}
+		actual.extend(exporting.flush().expect("flush the decoder"));
+		expected.extend(downloading.flush().expect("flush the decoder"));
+
+		assert_eq!(actual.len(), units.len(), "lost or invented pictures");
+		assert_eq!(actual.len(), expected.len());
+		for (got, want) in actual.iter().zip(&expected) {
+			assert_eq!(got.timestamp, want.timestamp);
+			assert!(got.data == want.data, "picture {} came back wrong", got.timestamp);
 		}
 	}
 

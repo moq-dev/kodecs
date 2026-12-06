@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::sync::Arc;
-
 use thiserror::Error;
 use tracing::error;
 
@@ -16,7 +14,7 @@ use crate::VaError;
 
 /// A configuration for a given [`Display`].
 pub struct Config {
-	display: Arc<Display>,
+	display: Display,
 	id: bindings::VAConfigID,
 }
 
@@ -32,7 +30,7 @@ impl Config {
 	/// Creates a Config by wrapping around the `vaCreateConfig` call. This is just a helper for
 	/// [`Display::create_config`].
 	pub(crate) fn new(
-		display: Arc<Display>,
+		display: Display,
 		mut attrs: Vec<bindings::VAConfigAttrib>,
 		profile: bindings::VAProfile::Type,
 		entrypoint: bindings::VAEntrypoint::Type,

@@ -37,7 +37,6 @@ use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use anyhow::Context as _;
 
@@ -97,11 +96,29 @@ const LIMIT: u32 = 2048;
 
 /// Encoder configuration. Dimensions must be even (4:2:0 chroma).
 ///
-/// Build one with [`Config::new`] and set the public fields after it.
+/// Build it as a struct literal naming every field:
+///
+/// ```no_run
+/// use std::num::NonZeroU32;
+///
+/// use kodecs_vaapi::encode::{Config, DEFAULT_MIN_QP, MAX_QP};
+/// use kodecs_vaapi::{Codec, Color};
+///
+/// let config = Config {
+///     codec: Codec::H264,
+///     width: 1280,
+///     height: 720,
+///     framerate: 30,
+///     bitrate: 2_000_000,
+///     gop: NonZeroU32::new(60).unwrap(),
+///     qp: DEFAULT_MIN_QP..=MAX_QP,
+///     device: None,
+///     color: Color::infer(720),
+/// };
+/// ```
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub struct Config {
-	/// The format to encode, H.264 unless set. Main profile either way.
+	/// The format to encode, Main profile either way.
 	pub codec: Codec,
 	pub width: u32,
 	pub height: u32,
@@ -113,41 +130,24 @@ pub struct Config {
 	/// Keyframe interval in frames.
 	pub gop: NonZeroU32,
 	/// The quantizers the rate controller may pick between, from the finest to
-	/// the coarsest, [`DEFAULT_MIN_QP`] to [`MAX_QP`] unless set. A picture the
-	/// bitrate cannot code at the ceiling spends past the bitrate instead.
+	/// the coarsest. [`DEFAULT_MIN_QP`]`..=`[`MAX_QP`] leaves the ceiling to
+	/// the bitrate. A picture the bitrate cannot code at the ceiling spends past
+	/// the bitrate instead.
 	///
 	/// [`Encoder::new`] refuses a range past [`MAX_QP`], an empty one, and a
 	/// ceiling of 0, which libva reads as no ceiling at all.
 	pub qp: RangeInclusive<u8>,
 	/// DRM render node to open (e.g. `/dev/dri/renderD128`).
 	///
-	/// `None`, the default, opens the first node whose driver can encode
+	/// `None` opens the first node whose driver can encode
 	/// [`codec`](Self::codec) at this frame size, and [`Encoder::config`] then
 	/// names the node it picked.
 	pub device: Option<PathBuf>,
 	/// Color space written into the SPS, and the target of a conversion from RGB.
 	///
-	/// Defaults to [`Color::infer`] for the height, which is what a decoder
-	/// assumes for an unlabelled stream.
+	/// [`Color::infer`] for the height is what a decoder assumes for an
+	/// unlabelled stream.
 	pub color: Color,
-}
-
-impl Config {
-	/// Returns an H.264 configuration with the default [`qp`](Self::qp) range,
-	/// the first render node that encodes it, and [`Color::infer`] for the height.
-	pub fn new(width: u32, height: u32, framerate: u32, bitrate: u32, gop: NonZeroU32) -> Self {
-		Self {
-			codec: Codec::H264,
-			width,
-			height,
-			framerate,
-			bitrate,
-			gop,
-			qp: DEFAULT_MIN_QP..=MAX_QP,
-			device: None,
-			color: Color::infer(height),
-		}
-	}
 }
 
 /// The rate control mode that holds a stream to [`Config::bitrate`], picked at
@@ -280,7 +280,7 @@ pub struct Encoder {
 	coded: EncCodedBuffer,
 	context: Rc<Context>,
 	_va_config: VaConfig,
-	display: Arc<Display>,
+	display: Display,
 }
 
 impl Encoder {
@@ -559,7 +559,7 @@ impl Encoder {
 	/// Returns the video processor, opening it on first use.
 	fn processor(&mut self) -> anyhow::Result<&Processor> {
 		if self.processor.is_none() {
-			self.processor = Some(Processor::with_display(Arc::clone(&self.display))?);
+			self.processor = Some(Processor::with_display(self.display.clone())?);
 		}
 		Ok(self.processor.as_ref().expect("opened above"))
 	}
@@ -736,7 +736,7 @@ impl Limits {
 /// profile encode entrypoint for `codec`, refuses an encode config for it, or
 /// cannot be asked, and for H.265 when it requires a coding tool this encoder
 /// does not write.
-pub fn probe(display: &Arc<Display>, codec: Codec) -> anyhow::Result<Limits> {
+pub fn probe(display: &Display, codec: Codec) -> anyhow::Result<Limits> {
 	let entrypoint = encode_entrypoint(display, codec)?;
 	let attrs = vec![VAConfigAttrib {
 		type_: VAConfigAttribType::VAConfigAttribRTFormat,
@@ -884,7 +884,7 @@ fn is_rgb(fourcc: u32) -> bool {
 }
 
 /// Allocate one NV12 encode surface.
-fn make_surface(display: &Arc<Display>, (width, height): (u32, u32)) -> anyhow::Result<Surface<()>> {
+fn make_surface(display: &Display, (width, height): (u32, u32)) -> anyhow::Result<Surface<()>> {
 	let mut surfaces = display
 		.create_surfaces::<()>(
 			VA_RT_FORMAT_YUV420,
@@ -1300,7 +1300,7 @@ mod tests {
 	fn config(codec: Codec) -> Config {
 		Config {
 			codec,
-			..Config::new(WIDTH, HEIGHT, 30, 2_000_000, NonZeroU32::new(30).unwrap())
+			..crate::testing::encode_config(WIDTH, HEIGHT, 2_000_000, 30)
 		}
 	}
 
@@ -1390,7 +1390,7 @@ mod tests {
 	}
 
 	/// Returns an NV12 surface holding `nv12_frame`, exported as a DMA-BUF.
-	fn nv12_dmabuf(display: &Arc<Display>, (width, height): (u32, u32), step: u32) -> DmaBuf {
+	fn nv12_dmabuf(display: &Display, (width, height): (u32, u32), step: u32) -> DmaBuf {
 		let mut surface = blank_surface(display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (width, height));
 		let format = image_format(display, VA_FOURCC_NV12);
 		upload_nv12(format, &mut surface, width, height, &nv12_frame(width, height, step)).expect("upload");
@@ -1489,7 +1489,7 @@ mod tests {
 			let mut encoder = encoder(Config {
 				codec,
 				qp: 1..=8,
-				..Config::new(width, height, 30, 2_000_000, NonZeroU32::new(30).unwrap())
+				..crate::testing::encode_config(width, height, 2_000_000, 30)
 			});
 			let unit = encoder.encode_nv12(&noise, true).expect("encode");
 			// Past the 1.5 MB the buffer used to be, so this checks the sizing.
@@ -1671,7 +1671,7 @@ mod tests {
 				let config = Config {
 					codec,
 					qp,
-					..Config::new(SIZE.0, SIZE.1, 30, 1_400_000, NonZeroU32::new(30).unwrap())
+					..crate::testing::encode_config(SIZE.0, SIZE.1, 1_400_000, 30)
 				};
 				coded_sizes(config, 31, |_| text.clone())[30]
 			};
@@ -1709,7 +1709,7 @@ mod tests {
 				let config = Config {
 					codec,
 					qp,
-					..Config::new(SIZE.0, SIZE.1, 30, 8_000_000, NonZeroU32::new(300).unwrap())
+					..crate::testing::encode_config(SIZE.0, SIZE.1, 8_000_000, 300)
 				};
 				let sizes = coded_sizes(config, 90, calm);
 				sizes[30..].iter().sum::<usize>() / 60
