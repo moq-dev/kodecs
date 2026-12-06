@@ -8,7 +8,8 @@
 A trimmed fork of [`pipewire-rs`](https://gitlab.freedesktop.org/pipewire/pipewire-rs) 0.10
 that needs no PipeWire headers, `pkg-config`, or C compiler to build and links no
 PipeWire library. Call [`load`] at setup to choose the PipeWire path; once it succeeds,
-the rest of the API matches upstream's, minus its `thread_loop` module. Loading needs
+the rest of the API matches upstream's, minus its `thread_loop` module and with lossy
+`Cow<str>` daemon strings in `core::Info` and `node::NodeState::Error`. Loading needs
 libpipewire 0.3.50 or newer.
 
 ```no_run
@@ -79,6 +80,19 @@ pub use loader::{LoadError, load};
 )]
 pub mod sys;
 
+/// Daemon text as UTF-8, replacing invalid bytes and mapping NULL to `""`.
+///
+/// # Safety
+///
+/// A non-NULL `ptr` must point to a NUL-terminated string that outlives `'a`.
+pub(crate) unsafe fn lossy<'a>(ptr: *const std::os::raw::c_char) -> std::borrow::Cow<'a, str> {
+	if ptr.is_null() {
+		std::borrow::Cow::Borrowed("")
+	} else {
+		unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy()
+	}
+}
+
 static INITIALIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// Initialize PipeWire once per process, reading `PIPEWIRE_DEBUG` for logging.
@@ -98,5 +112,14 @@ pub fn init() {
 pub unsafe fn deinit() {
 	if INITIALIZED.get().is_some() {
 		unsafe { loaded().pw_deinit() }
+	}
+}
+
+#[cfg(test)]
+mod lossy {
+	#[test]
+	fn null_and_invalid_utf8() {
+		assert_eq!(unsafe { super::lossy(std::ptr::null()) }, "");
+		assert_eq!(unsafe { super::lossy(c"ok\xff".as_ptr()) }, "ok\u{fffd}");
 	}
 }

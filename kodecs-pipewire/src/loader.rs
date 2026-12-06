@@ -1,20 +1,33 @@
 use crate::sys::Symbols;
-use std::{
-	ffi::OsStr,
-	sync::{Arc, OnceLock},
-};
+use std::{ffi::OsStr, fmt, sync::OnceLock};
 
 /// Failure to open libpipewire or resolve a required symbol.
-pub type LoadError = Arc<libloading::Error>;
+#[derive(Debug, Clone)]
+pub struct LoadError {
+	// A string, not `libloading::Error`, so the loader stays out of the public API.
+	reason: String,
+}
+
+impl fmt::Display for LoadError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "libpipewire-0.3 unavailable ({})", self.reason)
+	}
+}
+
+impl std::error::Error for LoadError {}
 
 type Table = Result<Symbols, LoadError>;
 static TABLE: OnceLock<Table> = OnceLock::new();
 
 fn load_with<'a>(slot: &'a OnceLock<Table>, path: &OsStr) -> Result<&'a Symbols, LoadError> {
 	// Both callers select the libpipewire-0.3 ABI. The table owns the library for its lifetime.
-	slot.get_or_init(|| unsafe { Symbols::new(path).map_err(Arc::new) })
-		.as_ref()
-		.map_err(Arc::clone)
+	slot.get_or_init(|| {
+		unsafe { Symbols::new(path) }.map_err(|error| LoadError {
+			reason: error.to_string(),
+		})
+	})
+	.as_ref()
+	.map_err(Clone::clone)
 }
 
 pub(crate) fn api() -> Result<&'static Symbols, LoadError> {
@@ -25,7 +38,7 @@ pub(crate) fn api() -> Result<&'static Symbols, LoadError> {
 pub(crate) fn loaded() -> &'static Symbols {
 	match api() {
 		Ok(api) => api,
-		Err(e) => panic!("libpipewire-0.3 is unavailable ({e}); check kodecs_pipewire::load() first"),
+		Err(e) => panic!("{e}; check kodecs_pipewire::load() first"),
 	}
 }
 
@@ -52,7 +65,13 @@ mod tests {
 	#[test]
 	fn missing_library() {
 		let table = OnceLock::new();
-		assert!(load_with(&table, OsStr::new("/dev/null/missing-libpipewire-0.3.so.0")).is_err());
+		let Err(error) = load_with(&table, OsStr::new("/dev/null/missing-libpipewire-0.3.so.0")) else {
+			panic!("loaded a missing library");
+		};
+		assert!(
+			error.to_string().starts_with("libpipewire-0.3 unavailable ("),
+			"{error}"
+		);
 		assert!(table.get().unwrap().is_err());
 	}
 }

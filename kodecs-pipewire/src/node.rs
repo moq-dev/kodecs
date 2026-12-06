@@ -12,7 +12,7 @@
 use bitflags::bitflags;
 use libc::c_void;
 use std::pin::Pin;
-use std::{ffi::CStr, ptr};
+use std::{borrow::Cow, ptr};
 use std::{fmt, mem};
 
 use crate::spa::{pod::Pod, spa_interface_call_method};
@@ -198,13 +198,7 @@ impl NodeInfoRef {
 	pub fn state(&self) -> NodeState<'_> {
 		let raw_state = self.0.state;
 		match raw_state {
-			crate::sys::PW_NODE_STATE_ERROR => {
-				let error = unsafe {
-					let error = self.0.error;
-					CStr::from_ptr(error).to_str().unwrap()
-				};
-				NodeState::Error(error)
-			}
+			crate::sys::PW_NODE_STATE_ERROR => NodeState::Error(unsafe { crate::lossy(self.0.error) }),
 			crate::sys::PW_NODE_STATE_CREATING => NodeState::Creating,
 			crate::sys::PW_NODE_STATE_SUSPENDED => NodeState::Suspended,
 			crate::sys::PW_NODE_STATE_IDLE => NodeState::Idle,
@@ -261,7 +255,7 @@ bitflags! {
 
 #[derive(Debug)]
 pub enum NodeState<'a> {
-	Error(&'a str),
+	Error(Cow<'a, str>),
 	Creating,
 	Suspended,
 	Idle,

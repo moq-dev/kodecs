@@ -9,7 +9,7 @@ use libc::{c_char, c_void};
 use std::fmt;
 use std::mem;
 use std::pin::Pin;
-use std::{ffi::CStr, ptr};
+use std::ptr;
 
 use crate::{Error, types::ObjectType};
 
@@ -49,12 +49,7 @@ impl Proxy {
 		unsafe {
 			let mut version = 0;
 			let proxy_type = crate::loaded().pw_proxy_get_type(self.as_ptr(), &mut version);
-			let proxy_type = CStr::from_ptr(proxy_type);
-
-			(
-				ObjectType::from_str(proxy_type.to_str().expect("invalid proxy type")),
-				version,
-			)
+			(ObjectType::from_str(&crate::lossy(proxy_type)), version)
 		}
 	}
 
@@ -330,8 +325,7 @@ impl<'a> ProxyListenerLocalBuilder<'a> {
 		unsafe extern "C" fn proxy_error(data: *mut c_void, seq: i32, res: i32, message: *const c_char) {
 			unsafe {
 				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				// The daemon sends this text, so it need not be UTF-8.
-				let message = CStr::from_ptr(message).to_string_lossy();
+				let message = crate::lossy(message);
 				callbacks.error.as_ref().unwrap()(seq, res, &message);
 			}
 		}
