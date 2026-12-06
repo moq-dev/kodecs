@@ -133,6 +133,17 @@ impl Error {
 
 		Self(e)
 	}
+
+	/// The positive errno, such as `libc::EINVAL`.
+	pub fn raw_os_error(&self) -> i32 {
+		self.0
+	}
+}
+
+impl From<Error> for std::io::Error {
+	fn from(value: Error) -> Self {
+		Self::from_raw_os_error(value.0)
+	}
 }
 
 impl std::error::Error for Error {}
@@ -140,5 +151,19 @@ impl std::error::Error for Error {}
 impl fmt::Display for Error {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		std::io::Error::from_raw_os_error(self.0).fmt(f)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn errno() {
+		let error = SpaResult::from_c(-libc::ENOENT).into_result().unwrap_err();
+		assert_eq!(error.raw_os_error(), libc::ENOENT);
+		let io: std::io::Error = error.into();
+		assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+		assert_eq!(io.raw_os_error(), Some(libc::ENOENT));
 	}
 }

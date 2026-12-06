@@ -125,6 +125,15 @@ bitflags! {
 	}
 }
 
+/// A dictionary string, with NULL (a native-protocol None) as empty.
+unsafe fn c_str<'a>(ptr: *const std::os::raw::c_char) -> &'a CStr {
+	if ptr.is_null() {
+		c""
+	} else {
+		unsafe { CStr::from_ptr(ptr) }
+	}
+}
+
 /// Iterator on a dictionary's keys and values exposed as [`CStr`].
 #[derive(Clone)]
 pub struct CIter<'a> {
@@ -138,9 +147,7 @@ impl<'a> Iterator for CIter<'a> {
 	fn next(&mut self) -> Option<Self::Item> {
 		self.items.split_first().map(|(item, rest)| {
 			self.items = rest;
-			let k = unsafe { CStr::from_ptr(item.key) };
-			let v = unsafe { CStr::from_ptr(item.value) };
-			(k, v)
+			(unsafe { c_str(item.key) }, unsafe { c_str(item.value) })
 		})
 	}
 
@@ -200,5 +207,25 @@ impl<'a> Iterator for Values<'a> {
 
 	fn size_hint(&self) -> (usize, Option<usize>) {
 		(0, self.inner.size_hint().1)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn null_value() {
+		let items = [spa_dict_item {
+			key: c"media.class".as_ptr(),
+			value: std::ptr::null(),
+		}];
+		let raw = crate::spa::sys::spa_dict {
+			flags: 0,
+			n_items: 1,
+			items: items.as_ptr(),
+		};
+		let dict = unsafe { &*(&raw as *const crate::spa::sys::spa_dict as *const DictRef) };
+		assert_eq!(dict.iter().collect::<Vec<_>>(), [("media.class", "")]);
 	}
 }

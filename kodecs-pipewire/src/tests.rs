@@ -77,12 +77,20 @@ struct Daemon {
 impl Daemon {
 	fn start() -> Self {
 		static NEXT: AtomicUsize = AtomicUsize::new(0);
-		let dir = std::env::temp_dir().join(format!(
-			"kodecs-pipewire-{}-{}",
-			std::process::id(),
-			NEXT.fetch_add(1, Ordering::Relaxed)
-		));
-		std::fs::create_dir(&dir).unwrap();
+		// An aborted run can leave a directory behind for a later process with the same PID,
+		// so skip names that exist; `create_dir` still claims each one exclusively.
+		let dir = loop {
+			let dir = std::env::temp_dir().join(format!(
+				"kodecs-pipewire-{}-{}",
+				std::process::id(),
+				NEXT.fetch_add(1, Ordering::Relaxed)
+			));
+			match std::fs::create_dir(&dir) {
+				Ok(()) => break dir,
+				Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+				Err(error) => panic!("create {}: {error}", dir.display()),
+			}
+		};
 		std::fs::write(dir.join("pipewire.conf"), CONFIG).unwrap();
 		let mut command = Command::new("pipewire");
 		command
