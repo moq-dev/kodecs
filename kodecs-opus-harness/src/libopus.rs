@@ -306,6 +306,13 @@ impl Encode for Encoder {
 		check(unsafe { ctl(self.inner, OPUS_RESET_STATE) })?;
 		Ok(())
 	}
+
+	fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
+		self.ctl(
+			OPUS_SET_BITRATE_REQUEST,
+			i32::try_from(bitrate).map_err(|_| Error::BadArg)?,
+		)
+	}
 }
 
 impl Drop for Encoder {
