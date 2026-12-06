@@ -79,10 +79,7 @@ pub fn split(data: &[u8]) {
 	};
 	let mut units = Vec::new();
 	while let Ok(Some(unit)) = split_annex_b(&mut stream, MAX_BYTES) {
-		// The decoder refuses an empty unit given whole, where an empty piece is nothing.
-		if !unit.is_empty() {
-			units.push(unit);
-		}
+		units.push(unit);
 	}
 
 	let mut whole = Decoder::new();
@@ -90,21 +87,23 @@ pub fn split(data: &[u8]) {
 	let (mut want, mut got) = (Vec::new(), Vec::new());
 	for (index, unit) in units.iter().enumerate() {
 		let tag = index as u64;
-		let want_result = whole.decode(unit, tag);
+		let want_result = whole.unit(tag).finish_with(unit);
 		drain(&mut whole, index, &mut want);
 
 		let mut got_result = Ok(());
 		let mut rest = *unit;
+		let mut handle = pieces.unit(tag);
 		while !rest.is_empty() {
 			// Mostly small pieces, so most macroblocks and headers split.
 			let size = 1 + if next(4) == 0 { next(rest.len()) } else { next(8) };
 			let (piece, after) = rest.split_at(size.min(rest.len()));
 			rest = after;
-			let result = pieces.push(piece, tag);
-			got_result = got_result.and(result);
-			drain(&mut pieces, index, &mut got);
+			got_result = got_result.and(handle.push(piece));
+			while let Some(picture) = handle.next_picture() {
+				got.push(output(index, picture));
+			}
 		}
-		got_result = got_result.and(pieces.end_nal());
+		got_result = got_result.and(handle.finish());
 		drain(&mut pieces, index, &mut got);
 		assert_eq!(got_result, want_result, "unit {index} fails the same in pieces");
 		assert_eq!(got, want, "unit {index} outputs the same pictures in pieces");

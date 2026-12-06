@@ -20,7 +20,7 @@
 
 use std::time::Instant;
 
-use kodecs_h264_harness::kodecs::Kodecs;
+use kodecs_h264_harness::kodecs::{Kodecs, Packet};
 use kodecs_h264_harness::{AccessUnits, Decoder, access_units, clip, in_main};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, openh264::OpenH264};
 use swole::{Counter, bench};
@@ -85,16 +85,21 @@ impl Latency {
 	/// Takes every picture `decoder` has ready.
 	fn receive(&mut self, decoder: &mut dyn Decoder) {
 		while let Some(picture) = decoder.receive().expect("decodes") {
-			let id = picture.id as usize;
-			// A picture ready before its unit's last byte, which only bytes after its last
-			// macroblock follow, waited for nothing.
-			let latency = self.sent.get(id).map_or(0, |sent| sent.elapsed().as_nanos() as u64);
-			self.total += latency;
-			self.worst = self.worst.max(latency);
-			// The access units fed after this picture's own, before it came out.
-			self.delay = self.delay.max(self.sent.len().saturating_sub(id + 1));
-			self.pictures += 1;
+			self.record(picture.id);
 		}
+	}
+
+	/// Records the picture from access unit `id`, ready now.
+	fn record(&mut self, id: u64) {
+		let id = id as usize;
+		// A picture ready before its unit's last byte, which only bytes after its last
+		// macroblock follow, waited for nothing.
+		let latency = self.sent.get(id).map_or(0, |sent| sent.elapsed().as_nanos() as u64);
+		self.total += latency;
+		self.worst = self.worst.max(latency);
+		// The access units fed after this picture's own, before it came out.
+		self.delay = self.delay.max(self.sent.len().saturating_sub(id + 1));
+		self.pictures += 1;
 	}
 
 	/// Flushes `decoder` and records the counters, returning the pictures.
@@ -130,15 +135,12 @@ fn kodecs_packets(clip: &Clip) -> usize {
 	let mut decoder = Kodecs::new();
 	let mut latency = Latency::default();
 	for (id, au) in clip.units.iter(&clip.stream).enumerate() {
-		let count = au.len().div_ceil(PACKET);
-		for (index, piece) in au.chunks(PACKET).enumerate() {
-			let last = index + 1 == count;
-			if last {
-				latency.sent.push(Instant::now());
-			}
-			decoder.send_part(piece, id as u64, last).expect("decodes");
-			latency.receive(&mut decoder);
-		}
+		decoder
+			.send_packets(au, id as u64, PACKET, |packet| match packet {
+				Packet::Last => latency.sent.push(Instant::now()),
+				Packet::Picture(picture) => latency.record(picture.id),
+			})
+			.expect("decodes");
 	}
 	latency.finish(&mut decoder)
 }

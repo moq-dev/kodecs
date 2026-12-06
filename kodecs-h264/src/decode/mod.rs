@@ -39,7 +39,7 @@ mod transform;
 mod unescape;
 
 #[cfg(not(verus_keep_ghost))]
-pub use decoder::Decoder;
+pub use decoder::{Decoder, Decoding};
 #[cfg(all(any(test, fuzzing), not(verus_keep_ghost)))]
 pub use mc::fuzz::{Memory, kernels};
 pub use picture::{Picture, PlaneRef};

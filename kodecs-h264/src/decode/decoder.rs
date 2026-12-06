@@ -28,10 +28,26 @@ const PPS_ID_BYTES: usize = 48;
 /// An H.264 decoder for progressive 8-bit 4:2:0 Main profile streams: CAVLC and CABAC, I, P,
 /// and B slices, weighted prediction, and slices in order.
 ///
-/// Feed it NAL units in decoding order, each whole with [`decode`](Self::decode) or in pieces
-/// as they arrive with [`push`](Self::push) and then [`end_nal`](Self::end_nal), and after each
-/// call take the pictures ready for output with [`next_picture`](Self::next_picture) until it
-/// returns `None`; [`flush`](Self::flush) releases the rest at the end of the stream.
+/// Feed it NAL units in decoding order, each through the [`Decoding`] handle [`unit`](Self::unit)
+/// returns: whole with [`finish_with`](Decoding::finish_with), or in pieces as they arrive with
+/// [`push`](Decoding::push) and then [`finish`](Decoding::finish). After each call take the
+/// pictures ready for output with [`next_picture`](Self::next_picture), on the handle while the
+/// unit is open, until it returns `None`; [`flush`](Self::flush) releases the rest at the end of
+/// the stream.
+///
+/// ```no_run
+/// # fn run(units: &[&[u8]]) -> Result<(), kodecs_h264::Error> {
+/// let mut decoder = kodecs_h264::Decoder::new();
+/// for (tag, nal) in units.iter().enumerate() {
+///     decoder.unit(tag as u64).finish_with(nal)?;
+///     while let Some(picture) = decoder.next_picture() {
+///         // Show `picture`.
+///     }
+/// }
+/// decoder.flush()?;
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// A slice decodes as its bytes arrive: each call decodes every macroblock the bytes so far
 /// complete, and a picture is ready the moment its last macroblock is, before the unit ends. A
@@ -65,7 +81,51 @@ pub struct Decoder {
 	incoming: Incoming,
 }
 
-/// The NAL unit [`Decoder::push`] is receiving.
+/// A NAL unit being fed to a [`Decoder`], from [`Decoder::unit`]: its bytes go in with
+/// [`push`](Self::push) as they arrive, and [`finish`](Self::finish) ends it. Dropping the handle
+/// ends the unit too, discarding the error `finish` would return.
+///
+/// A unit fails at most once: after an error, its remaining bytes are ignored.
+#[must_use = "a unit ends when dropped; `finish` returns its error"]
+pub struct Decoding<'a> {
+	decoder: &'a mut Decoder,
+	tag: u64,
+}
+
+impl Decoding<'_> {
+	/// Takes the unit's next bytes and decodes every macroblock they complete. Each call retries
+	/// at most one macroblock the bytes before it left incomplete, so feed it pieces as they
+	/// arrive, not a byte at a time.
+	pub fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
+		self.decoder.receive(bytes, self.tag, false)
+	}
+
+	/// Ends the unit, decoding the rest of it and checking its end.
+	pub fn finish(self) -> Result<(), Error> {
+		self.finish_with(&[])
+	}
+
+	/// Ends the unit with its last `bytes`: the whole unit, when it arrives at once.
+	pub fn finish_with(self, bytes: &[u8]) -> Result<(), Error> {
+		// Dropping `self` afterwards finds the unit ended.
+		self.decoder.end_with(bytes, self.tag)
+	}
+
+	/// The next picture in output order, if one is ready, borrowed until the next call: a picture
+	/// is ready at its last macroblock, before its unit ends.
+	pub fn next_picture(&mut self) -> Option<&Picture> {
+		self.decoder.next_picture()
+	}
+}
+
+impl Drop for Decoding<'_> {
+	fn drop(&mut self) {
+		// Nothing is left to take the error; `finish` returns it.
+		let _ = self.decoder.end();
+	}
+}
+
+/// The NAL unit a [`Decoding`] is receiving.
 #[derive(Default)]
 enum Incoming {
 	/// None: the next byte starts one.
@@ -83,7 +143,7 @@ enum Incoming {
 /// A slice NAL unit being received.
 struct Receiving {
 	nal: NaluHeader,
-	/// The tag of the call that started the unit.
+	/// The unit's tag.
 	tag: u64,
 	/// The unit's first bytes, held until they name its PPS, whose SPS's level bounds the
 	/// unit's size, so the bytes decoded are the same however the unit is split.
@@ -304,46 +364,24 @@ impl Decoder {
 		}
 	}
 
-	/// Decodes one whole NAL unit, without its start code: the same as [`push`](Self::push)
-	/// then [`end_nal`](Self::end_nal).
-	pub fn decode(&mut self, nal: &[u8], tag: u64) -> Result<(), Error> {
-		if nal.is_empty() && matches!(self.incoming, Incoming::Idle) {
-			// An empty unit is malformed, where an empty piece of one is nothing.
-			return self.whole(nal);
-		}
-		let result = self.receive(nal, tag, true);
-		self.incoming = Incoming::Idle;
-		result
+	/// Starts a NAL unit whose pictures carry `tag` out through [`Picture::tag`]. Feed its bytes,
+	/// without its start code, through the handle, which ends the unit when finished or dropped.
+	pub fn unit(&mut self, tag: u64) -> Decoding<'_> {
+		// A handle leaked with `mem::forget` left its unit open; end it rather than join the next
+		// unit's bytes to it. That unit's error has no caller left to take it.
+		let _ = self.end();
+		Decoding { decoder: self, tag }
 	}
 
-	/// Takes the next bytes of a NAL unit, without its start code, starting one if none is
-	/// open, and decodes every macroblock they complete. The picture a slice starts carries the
-	/// `tag` of the call that started that slice out through [`Picture::tag`].
-	///
-	/// A unit fails at most once: after an error its remaining bytes are ignored. Each call
-	/// retries at most one macroblock the bytes before it left incomplete, so feed it pieces
-	/// as they arrive, not a byte at a time.
-	pub fn push(&mut self, bytes: &[u8], tag: u64) -> Result<(), Error> {
-		self.receive(bytes, tag, false)
-	}
-
-	/// Ends the NAL unit [`push`](Self::push) was given, decoding the rest of it and checking
-	/// its end.
-	pub fn end_nal(&mut self) -> Result<(), Error> {
-		let result = self.receive(&[], 0, true);
-		self.incoming = Incoming::Idle;
-		result
-	}
-
-	/// Ends the stream, ending any open NAL unit and releasing every picture held for output. A
-	/// picture missing macroblocks is dropped, and an error once the rest are released.
+	/// Ends the stream, releasing every picture held for output. A picture missing macroblocks
+	/// is dropped, and an error once the rest are released.
 	pub fn flush(&mut self) -> Result<(), Error> {
-		let ended = self.end_nal();
+		// As in `unit`, for a leaked handle.
+		let _ = self.end();
 		let incomplete = self.building.take().is_some();
 		let mut out = Vec::new();
 		self.dpb.flush(&mut out);
 		self.out.extend(out);
-		ended?;
 		if incomplete {
 			return Err(Error::Incomplete);
 		}
@@ -367,6 +405,25 @@ impl Decoder {
 				self.free.push(pic);
 			}
 		}
+	}
+
+	/// Ends the open NAL unit with its last `bytes`, decoding the rest of it and checking its end.
+	fn end_with(&mut self, bytes: &[u8], tag: u64) -> Result<(), Error> {
+		if bytes.is_empty() && matches!(self.incoming, Incoming::Idle) {
+			// A unit holds at least its header byte.
+			return self.whole(bytes);
+		}
+		let result = self.receive(bytes, tag, true);
+		self.incoming = Incoming::Idle;
+		result
+	}
+
+	/// Ends the open unit, if any.
+	fn end(&mut self) -> Result<(), Error> {
+		if matches!(self.incoming, Incoming::Idle) {
+			return Ok(());
+		}
+		self.end_with(&[], 0)
 	}
 
 	/// Takes the next bytes of the unit being received, `complete` once no more follow.
@@ -1012,7 +1069,7 @@ mod tests {
 
 	/// A stream that says it never reorders, by `max_num_reorder_frames` (Main CABAC) or picture
 	/// order count type 2 (Baseline CAVLC), outputs each picture at its last macroblock: once
-	/// its slice's bytes are pushed, before the unit ends.
+	/// its slice's bytes are pushed, before the unit finishes.
 	#[test]
 	fn outputs_at_last_macroblock() {
 		for name in ["main_poc0_64x64_pattern_5f.h264", "seq_64x64_pattern_5f.h264"] {
@@ -1027,23 +1084,53 @@ mod tests {
 				// Every piece but the last, which carries the last macroblock, leaves the picture
 				// incomplete.
 				let (head, last) = nal.split_at(nal.len() / 2);
-				decoder.push(head, tag).unwrap();
-				assert!(decoder.next_picture().is_none(), "{name}: unit {tag} is half pushed");
-				decoder.push(last, tag).unwrap();
+				let mut unit = decoder.unit(tag);
+				unit.push(head).unwrap();
+				assert!(unit.next_picture().is_none(), "{name}: unit {tag} is half pushed");
+				unit.push(last).unwrap();
 				if slice {
-					let picture = decoder
+					let picture = unit
 						.next_picture()
 						.unwrap_or_else(|| panic!("{name}: unit {tag} is out"));
 					assert_eq!(picture.tag(), tag, "{name}");
 					pictures += 1;
 				}
-				decoder.end_nal().unwrap();
+				unit.finish().unwrap();
 				assert!(decoder.next_picture().is_none(), "{name}: unit {tag} left nothing");
 			}
 			decoder.flush().unwrap();
 			assert!(decoder.next_picture().is_none(), "{name}: the flush leaves nothing");
 			assert_eq!(pictures, 5, "{name}");
 		}
+	}
+
+	/// A handle dropped without `finish` ends its unit, and one leaked with `mem::forget` is
+	/// ended by the next `unit`, so no unit's bytes join another's.
+	#[test]
+	fn handles_end_units() {
+		let name = "seq_64x64_pattern_5f.h264";
+		let data = std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+		let mut decoder = Decoder::new();
+		let mut stream = &data[..];
+		let mut pictures = 0;
+		while let Some(nal) = crate::split_annex_b(&mut stream, data.len()).unwrap() {
+			// Half a unit, left open.
+			let mut leaked = decoder.unit(0);
+			leaked.push(&nal[..nal.len() / 2]).unwrap();
+			std::mem::forget(leaked);
+
+			let mut unit = decoder.unit(1);
+			unit.push(nal).unwrap();
+			drop(unit);
+			while decoder.next_picture().is_some() {
+				pictures += 1;
+			}
+		}
+		decoder.flush().unwrap();
+		while decoder.next_picture().is_some() {
+			pictures += 1;
+		}
+		assert_eq!(pictures, 5);
 	}
 
 	/// Checking only a gap's first and last cycle of frames agrees with checking every frame.

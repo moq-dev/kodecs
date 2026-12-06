@@ -35,7 +35,7 @@ fn decode(data: &[u8]) -> (usize, Result<(), Error>) {
 	let mut decoder = Decoder::new();
 	let mut pictures = 0;
 	for (tag, nal) in nals(data).into_iter().enumerate() {
-		let result = decoder.decode(nal, tag as u64);
+		let result = decoder.unit(tag as u64).finish_with(nal);
 		while decoder.next_picture().is_some() {
 			pictures += 1;
 		}
@@ -65,7 +65,7 @@ fn continues_after_order_error() {
 	let mut decoder = Decoder::new();
 	let mut errors = Vec::new();
 	for (tag, nal) in nals(&data).into_iter().enumerate() {
-		if let Err(err) = decoder.decode(nal, tag as u64) {
+		if let Err(err) = decoder.unit(tag as u64).finish_with(nal) {
 			errors.push(err);
 		}
 	}

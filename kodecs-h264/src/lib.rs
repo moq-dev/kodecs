@@ -41,7 +41,7 @@ mod decode;
 pub mod fuzz;
 mod syntax;
 
-pub use decode::{Decoder, Picture, PlaneRef};
+pub use decode::{Decoder, Decoding, Picture, PlaneRef};
 pub use syntax::*;
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ threads at the same core count, with better BD-rate than that mode.
 
 - Report the end-to-end latency, capture to decoded picture, with this
   encoder streaming rows into the decoder's partial-slice input
-  (`Decoder::push`, which `kodecs_h264_harness::kodecs::Kodecs::send_part` drives), against x264 `zerolatency` into ffmpeg.
+  (`Decoding::push`, which `kodecs_h264_harness::kodecs::Kodecs::send_packets` drives), against x264 `zerolatency` into ffmpeg.
 - A macroblock depends on its left, top-left, top, and top-right neighbors, so
   each row runs two macroblocks behind the one above it. CABAC and CAVLC are
   serial within a slice; the entropy coder follows the wavefront in raster

@@ -34,19 +34,16 @@ fn kodecs() {
 	});
 }
 
-/// kodecs-h264's decoder fed each access unit in pieces, as packets off a network arrive,
-/// decodes every stream it decodes whole bit for bit. Each stream takes one of three sizes,
-/// picked by its name, to keep the check's cost near one whole decode: a byte at a time, which
-/// splits every macroblock, a few bytes at a time, and an RTP packet's worth, which splits slices.
+/// kodecs-h264's decoder fed each access unit in 7-byte pieces, as packets off a network arrive,
+/// which split most macroblocks and slice headers, decodes every stream it decodes whole bit for
+/// bit. The `split` fuzz target covers other splits.
 #[test]
 fn packets() {
 	each(|archive| {
 		if !in_main(&archive.bitstream()?) {
 			return Ok(());
 		}
-		let pick = archive.stream.name.bytes().map(usize::from).sum::<usize>() % 3;
-		let size = [1, 7, 1200][pick];
-		archive.check(&mut Kodecs::packets(size)).map(drop)
+		archive.check(&mut Kodecs::packets(7)).map(drop)
 	});
 }
 

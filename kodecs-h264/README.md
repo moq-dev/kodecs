@@ -19,9 +19,10 @@ is progressive 8-bit 4:2:0 within its level.
 - `BitReader` reads the Exp-Golomb syntax H.264 and H.265 share, and `escape`
   and `unescape` add and remove emulation prevention.
 - `Decoder` decodes progressive 8-bit 4:2:0 Main profile: CAVLC and CABAC, I, P,
-  and B slices, weighted prediction, and slices in order. Feed it NAL units whole
-  with `decode`, or in pieces as they arrive with `push` and `end_nal`, which
-  decodes every macroblock each piece completes, and take each `Picture` ready
+  and B slices, weighted prediction, and slices in order. Feed it each NAL unit
+  through the handle `unit` returns, whole with `finish_with` or in pieces as
+  they arrive with `push` and `finish`, which decodes every macroblock each
+  piece completes, and take each `Picture` ready
   for output with `next_picture`; `flush` releases the rest. A picture is ready
   at its last macroblock when the stream needs no reordering
   (`max_num_reorder_frames` of 0, or picture order count type 2). It matches every progressive Main conformance stream bit for
