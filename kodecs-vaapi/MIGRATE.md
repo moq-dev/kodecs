@@ -32,9 +32,10 @@ let config = Config {
 `Decoder::decode_exported` returns `DecodeExportedError` and `flush_exported`
 returns `ExportError`; both convert to `anyhow::Error` with `?`. A driver that
 cannot export shows up as `ExportError::ExportPrime` or
-`ExportError::UnexpectedFourcc`; `DecodeExportedError::Decode` and
-`ExportError::Sync` are the stream failing to decode. After an export failure
-the batch is still queued, less a picture that failed `Sync`: switch to
+`ExportError::UnexpectedFourcc`; `DecodeExportedError::Decode`, and `ExportError::Sync` with
+`VA_STATUS_ERROR_DECODING_ERROR`, are the stream failing to decode. After an
+export failure the batch is still queued, less a picture that failed to
+decode: switch to
 `Decoder::decode` or `Decoder::flush`, and its first call downloads those
 pictures ahead of its own.
 

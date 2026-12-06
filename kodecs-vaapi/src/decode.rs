@@ -154,14 +154,13 @@ pub struct ExportedFrame {
 /// A caller that gets this from [`Decoder::decode_exported`] or
 /// [`Decoder::flush_exported`] finds every other picture from that call still
 /// queued for the next [`Decoder::decode`] or [`Decoder::flush`] to download.
-/// [`ExportPrime`](Self::ExportPrime) and
-/// [`UnexpectedFourcc`](Self::UnexpectedFourcc) are the driver declining to
-/// export, and keep the failing picture queued too.
+/// The failing picture stays queued too, unless it failed to decode.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
-	/// `vaSyncSurface` failed on the picture, which libva also reports for a
-	/// picture that failed to decode, so the decoder drops that picture: it
-	/// would not download either. This says nothing about exporting.
+	/// `vaSyncSurface` failed on the picture. With
+	/// `VA_STATUS_ERROR_DECODING_ERROR` the picture failed to decode, which
+	/// says nothing about exporting, and the decoder drops it: it would not
+	/// download either.
 	#[error("sync the surface: {0}")]
 	Sync(VaError),
 	/// `vaExportSurfaceHandle` failed, typically a driver that does not export.
@@ -386,7 +385,7 @@ impl Decoder {
 	/// [`DecodeExportedError::Decode`] when the access unit does not decode,
 	/// and [`DecodeExportedError::Export`] when a picture that came due could
 	/// not be exported. On an export failure the batch stays queued, less a
-	/// picture that failed [`ExportError::Sync`]: the next [`Decoder::decode`]
+	/// picture that failed to decode ([`ExportError::Sync`]): the next [`Decoder::decode`]
 	/// downloads it ahead of its own pictures, so a caller can switch to it
 	/// without dropping the keyframe. Calling this again instead retries the
 	/// batch, holding one more surface for each picture decoded meanwhile, so a
@@ -1211,7 +1210,7 @@ fn max_frame_num(sps: &Sps) -> u32 {
 ///
 /// A failure part way through leaves the queue in place, those already
 /// exported included, so a caller can download the same pictures instead. The
-/// exception is the picture that failed [`ExportError::Sync`], which is
+/// exception is a picture whose sync reports it failed to decode, which is
 /// dropped: it would fail to download too, and kept it would fail every retry.
 fn export_all<H, T>(
 	queue: &mut Vec<H>,
@@ -1222,8 +1221,10 @@ fn export_all<H, T>(
 		match export(&queue[index]) {
 			Ok(frame) => exported.push(frame),
 			Err(err) => {
-				if let ExportError::Sync(_) = err {
-					queue.remove(index);
+				if let ExportError::Sync(status) = &err {
+					if status.va_status() as u32 == bindings::VA_STATUS_ERROR_DECODING_ERROR {
+						queue.remove(index);
+					}
 				}
 				return Err(err);
 			}
@@ -2129,28 +2130,29 @@ mod tests {
 	}
 
 	/// A driver refusing part way through a batch keeps the whole batch,
-	/// including what exported before it, a picture failing sync is dropped
-	/// alone, and a later success empties the queue.
+	/// including what exported before it, as does any sync failure but a
+	/// decoding error, whose picture is dropped alone. A later success empties
+	/// the queue.
 	#[test]
 	fn export_all_keeps_the_batch_on_failure() {
-		let refuse = |failing: u32, err: fn() -> ExportError| {
-			move |&n: &u32| match n == failing {
+		fn refuse(failing: u32, err: impl Fn() -> ExportError) -> impl FnMut(&u32) -> Result<u32, ExportError> {
+			move |&n| match n == failing {
 				true => Err(err()),
 				false => Ok(n * 10),
 			}
-		};
+		}
+		let sync = |status| move || ExportError::Sync(VaError::status(status));
 
 		let mut queue = vec![1, 2, 3];
 		let failed = export_all(&mut queue, refuse(2, || ExportError::UnexpectedFourcc(0)));
 		assert!(matches!(failed, Err(ExportError::UnexpectedFourcc(0))), "{failed:?}");
 		assert_eq!(queue, [1, 2, 3]);
 
-		let failed = export_all(
-			&mut queue,
-			refuse(2, || {
-				ExportError::Sync(VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED))
-			}),
-		);
+		let failed = export_all(&mut queue, refuse(2, sync(bindings::VA_STATUS_ERROR_OPERATION_FAILED)));
+		assert!(matches!(failed, Err(ExportError::Sync(_))), "{failed:?}");
+		assert_eq!(queue, [1, 2, 3]);
+
+		let failed = export_all(&mut queue, refuse(2, sync(bindings::VA_STATUS_ERROR_DECODING_ERROR)));
 		assert!(matches!(failed, Err(ExportError::Sync(_))), "{failed:?}");
 		assert_eq!(queue, [1, 3]);
 
