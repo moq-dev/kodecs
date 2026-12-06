@@ -49,40 +49,20 @@ pub(super) fn transient_analysis(
 	// risks unstable energy and partial collapse.
 	let forward_decay: f32 = if allow_weak_transients { 0.03125 } else { 0.0625 };
 	let len2 = len / 2;
-	let mut tmp = [0.0f32; MAX_FRAME + OVERLAP];
+	let mut tmp = [[0.0f32; MAX_FRAME + OVERLAP]; 2];
+	let thresholds = match channels {
+		1 => {
+			let [only] = masking::<1>(input, len, forward_decay, &mut tmp);
+			[Some(only), None]
+		}
+		_ => {
+			let [first, second] = masking::<2>(input, len, forward_decay, &mut tmp);
+			[Some(first), Some(second)]
+		}
+	};
 	let mut mask_metric = 0;
 	let mut tf_chan = 0;
-	for c in 0..channels {
-		// High-pass filter: (1 - 2*z^-1 + z^-2) / (1 - z^-1 + .5*z^-2).
-		let (mut mem0, mut mem1) = (0.0f32, 0.0f32);
-		for (t, &x) in tmp.iter_mut().zip(&input[c * len..(c + 1) * len]) {
-			let y = mem0 + x;
-			let mem00 = mem0;
-			mem0 = mem0 - x + 0.5 * mem1;
-			mem1 = x - mem00;
-			*t = y;
-		}
-		// The first few samples are bad, as the memory starts empty.
-		tmp[..12].fill(0.0);
-
-		// The post-echo threshold, grouping samples by two.
-		let mut mean = 0.0f32;
-		let mut mem0 = 0.0f32;
-		for i in 0..len2 {
-			let x2 = tmp[2 * i] * tmp[2 * i] + tmp[2 * i + 1] * tmp[2 * i + 1];
-			mean += x2;
-			mem0 = x2 + (1.0 - forward_decay) * mem0;
-			tmp[i] = forward_decay * mem0;
-		}
-		// The pre-echo threshold, from backward masking of 13.9 dB/ms.
-		let mut mem0 = 0.0f32;
-		let mut max_e = 0.0f32;
-		for t in tmp[..len2].iter_mut().rev() {
-			mem0 = *t + 0.875 * mem0;
-			*t = 0.125 * mem0;
-			max_e = math::max(max_e, 0.125 * mem0);
-		}
-
+	for (c, (tmp, (mean, max_e))) in tmp.iter().zip(thresholds.into_iter().flatten()).enumerate() {
 		// The frame energy is the geometric mean of the energy and half the max.
 		let mean = (f64::from(mean * max_e) * 0.5 * len2 as f64).sqrt() as f32;
 		let norm = len2 as f32 / (EPSILON + mean);
@@ -120,6 +100,61 @@ pub(super) fn transient_analysis(
 		tf_estimate,
 		tf_chan,
 	}
+}
+
+/// The masking threshold of each of the `C` channels of `len` samples in `input`, high-passed
+/// and smoothed by forward then backward masking into the first `len / 2` samples of `tmp`,
+/// with each channel's energy and the threshold's maximum.
+///
+/// Each pass is a recursive filter, so stereo runs its two channels in lockstep: two
+/// independent chains, each in the order of libopus's per-channel loops.
+fn masking<const C: usize>(
+	input: &[f32],
+	len: usize,
+	forward_decay: f32,
+	tmp: &mut [[f32; MAX_FRAME + OVERLAP]; 2],
+) -> [(f32, f32); C] {
+	let len2 = len / 2;
+	// High-pass filter: (1 - 2*z^-1 + z^-2) / (1 - z^-1 + .5*z^-2).
+	let (mut mem0, mut mem1) = ([0.0f32; C], [0.0f32; C]);
+	for i in 0..len {
+		for c in 0..C {
+			let x = input[c * len + i];
+			let y = mem0[c] + x;
+			let mem00 = mem0[c];
+			mem0[c] = mem0[c] - x + 0.5 * mem1[c];
+			mem1[c] = x - mem00;
+			tmp[c][i] = y;
+		}
+	}
+	for tmp in &mut tmp[..C] {
+		// The first few samples are bad, as the memory starts empty.
+		tmp[..12].fill(0.0);
+	}
+
+	// The post-echo threshold, grouping samples by two.
+	let mut mean = [0.0f32; C];
+	let mut mem0 = [0.0f32; C];
+	for i in 0..len2 {
+		for c in 0..C {
+			let tmp = &mut tmp[c];
+			let x2 = tmp[2 * i] * tmp[2 * i] + tmp[2 * i + 1] * tmp[2 * i + 1];
+			mean[c] += x2;
+			mem0[c] = x2 + (1.0 - forward_decay) * mem0[c];
+			tmp[i] = forward_decay * mem0[c];
+		}
+	}
+	// The pre-echo threshold, from backward masking of 13.9 dB/ms.
+	let mut mem0 = [0.0f32; C];
+	let mut max_e = [0.0f32; C];
+	for i in (0..len2).rev() {
+		for c in 0..C {
+			mem0[c] = tmp[c][i] + 0.875 * mem0[c];
+			tmp[c][i] = 0.125 * mem0[c];
+			max_e[c] = math::max(max_e[c], 0.125 * mem0[c]);
+		}
+	}
+	std::array::from_fn(|c| (mean[c], max_e[c]))
 }
 
 /// Whether the band energies `new_e` rose suddenly over `old_e`, a transient the time-domain
