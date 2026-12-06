@@ -8,16 +8,13 @@ their head/base timing ratios and intervals.
 
 ## Plan
 
-The current swole 0.1.1 pin contains the corrected timing verdict. Finish
-verifying the gate on the full paired suite.
+Keep all benchmarks in the gate. Run the paired suite in parallel on hosted
+runners, using the full suite size for swole's timing verdicts. Verify all 187
+cases complete within the Nightly job budget with cold timing floors.
 
 ## Waiting
 
-- Maintainer: The [December 6 Nightly bench job](https://github.com/moq-dev/kodecs/actions/runs/47671507615/job/146151464007)
-  timed out after 40 of 187 benchmarks, before swole wrote the report. Which
-  coverage should the gate launch with?
-  - Keep full coverage (Recommended) - reduce cold A/A calibration cost and
-    verify a full paired hosted run within Nightly's budget before enabling
-    the gate.
-  - Gate RTMP first - start with the hosted 39-case suite while working on
-    timing coverage for the decoder and Opus benchmarks.
+- kixel-ai/swole: [Suite-wide significance when sharding paired benchmarks](https://github.com/kixel-ai/swole/issues/255)
+  is needed before Nightly can split the suite across hosted runners. The
+  [December 6 paired run](https://github.com/moq-dev/kodecs/actions/runs/47671507615/job/146151464007)
+  reached 40 of 187 cases within the 60-minute limit.
