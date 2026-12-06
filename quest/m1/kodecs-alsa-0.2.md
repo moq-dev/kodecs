@@ -19,8 +19,7 @@ Settled decisions (2026-12-06, `/quest-import` of
 [#165](https://github.com/moq-dev/kodecs/issues/165)):
 
 - `LoadError`: ✅ wrap `libloading::Error` in a crate-owned opaque `LoadError`
-  (aligned with `kodecs-nvenc` and
-  [kodecs-pipewire pre-publish](/quest/m1/kodecs-pipewire-pre-publish.md)),
+  (aligned with `kodecs-nvenc` and `kodecs-pipewire`),
   removing `libloading` from the semver surface (rejected: keeping
   `pub type LoadError = Arc<libloading::Error>`).
 - `Info::get_stream`: ✅ make `Info::get_stream` (`kodecs-alsa/src/pcm.rs:57-63`)
@@ -50,7 +49,3 @@ Concrete API changes for 0.2:
 ## Closes
 
 - [#165](https://github.com/moq-dev/kodecs/issues/165)
-
-## Related
-
-- [Fix kodecs-pipewire's remaining pre-publish review findings](/quest/m1/kodecs-pipewire-pre-publish.md) - same opaque `LoadError` convention
