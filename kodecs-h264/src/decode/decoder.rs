@@ -611,8 +611,14 @@ impl Decoder {
 			output: true,
 			poc: poc as i32,
 		};
-		self.dpb.store(frame, refs::size(&b.sps)?, &mut out)?;
+		let stored = self.dpb.store(frame, refs::size(&b.sps)?, &mut out);
+		// The pictures out before an error still go out.
 		self.out.extend(out);
+		// A picture refused for its order still counts to what follows, so a stream that
+		// continues past the error finds the numbering unbroken.
+		if stored.is_err() && stored != Err(Error::Order) {
+			return stored;
+		}
 
 		let order = &mut self.order;
 		if matches!(b.sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
@@ -634,7 +640,7 @@ impl Decoder {
 		if reference {
 			order.prev_ref_frame_num = frame_num;
 		}
-		Ok(())
+		stored
 	}
 }
 
