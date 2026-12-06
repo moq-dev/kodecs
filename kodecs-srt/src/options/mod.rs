@@ -1,5 +1,4 @@
 mod bandwidth;
-mod connect;
 mod encryption;
 mod error;
 mod receiver;
@@ -12,7 +11,6 @@ mod units;
 mod validation;
 
 pub use bandwidth::*;
-pub use connect::*;
 pub use encryption::*;
 pub use error::*;
 pub use receiver::*;

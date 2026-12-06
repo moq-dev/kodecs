@@ -208,7 +208,7 @@ impl Connect {
 		}
 	}
 
-	pub fn handle_tick(&mut self, _now: Instant) -> ConnectionResult {
+	pub fn handle_tick(&mut self) -> ConnectionResult {
 		match &self.state {
 			Configured => self.on_start(),
 			InductionResponseWait(request_packet) => SendPacket((request_packet.clone(), self.remote)),
@@ -236,7 +236,7 @@ mod test {
 	#[test]
 	fn reject() {
 		let mut c = test_connect(Some("#!::u=test".parse().unwrap()));
-		c.handle_tick(Instant::ZERO);
+		c.handle_tick();
 
 		let first = Packet::Control(ControlPacket {
 			timestamp: TimeStamp::from_micros(0),
