@@ -42,7 +42,7 @@ own decoder behind it, and `tests/conformance.rs` checks that it matches every s
 keeps to its tools (`in_main`) and refuses every other with `Unsupported`.
 
 OpenH264 and FFmpeg, the reference decoders, live in
-[`kodecs-h264-reference`](../kodecs-h264-reference), outside the merge queue's build.
+[`kodecs-h264-reference`](../kodecs-h264-reference), which the merge queue only lints, never testing.
 
 ## Encoders
 
