@@ -86,11 +86,13 @@ impl Latency {
 	fn receive(&mut self, decoder: &mut dyn Decoder) {
 		while let Some(picture) = decoder.receive().expect("decodes") {
 			let id = picture.id as usize;
-			let latency = self.sent[id].elapsed().as_nanos() as u64;
+			// A picture ready before its unit's last byte, which only bytes after its last
+			// macroblock follow, waited for nothing.
+			let latency = self.sent.get(id).map_or(0, |sent| sent.elapsed().as_nanos() as u64);
 			self.total += latency;
 			self.worst = self.worst.max(latency);
 			// The access units fed after this picture's own, before it came out.
-			self.delay = self.delay.max(self.sent.len() - 1 - id);
+			self.delay = self.delay.max(self.sent.len().saturating_sub(id + 1));
 			self.pictures += 1;
 		}
 	}
