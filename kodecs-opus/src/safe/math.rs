@@ -11,12 +11,13 @@ const INTEGRAL: f32 = 8_388_608.0;
 /// subtracting 2^23 rounds the same way, in the default rounding mode, inline.
 pub(crate) fn float2int(value: f32) -> i32 {
 	let magnitude = value.abs();
-	if !(magnitude < INTEGRAL) {
-		// Integral, infinite, or NaN, which `as` saturates or zeroes as before.
-		return value as i32;
+	if magnitude < INTEGRAL {
+		let rounded = ((magnitude + INTEGRAL) - INTEGRAL) as i32;
+		if value.is_sign_negative() { -rounded } else { rounded }
+	} else {
+		// Integral, infinite, or NaN, which `as` saturates or zeroes as `round_ties_even` did.
+		value as i32
 	}
-	let rounded = ((magnitude + INTEGRAL) - INTEGRAL) as i32;
-	if value.is_sign_negative() { -rounded } else { rounded }
 }
 
 /// `floor(value)` as an integer, saturating like `as`, without `floor`'s libm call on x86-64's
