@@ -53,13 +53,13 @@ impl DictRef {
 		Iter { inner: self.present() }
 	}
 
-	/// An iterator over all keys that are valid utf-8.
+	/// An iterator over all keys that are valid utf-8, skipping entries with a NULL (None) value.
 	/// The iterator element type is &str.
 	pub fn keys(&self) -> Keys<'_> {
 		Keys { inner: self.present() }
 	}
 
-	/// An iterator over all values that are valid utf-8.
+	/// An iterator over all values that are valid utf-8, skipping NULL (None) values.
 	/// The iterator element type is &str.
 	pub fn values(&self) -> Values<'_> {
 		Values { inner: self.present() }
@@ -83,7 +83,7 @@ impl DictRef {
 
 	/// Get the value associated with the provided key.
 	///
-	/// If the dict does not contain the key or the value is non-utf8, `None` is returned.
+	/// If the dict does not contain the key or the value is NULL or non-utf8, `None` is returned.
 	/// Use [`iter_cstr`] if you need a non-utf8 key or value.
 	///
 	/// [`iter_cstr`]: #method.iter_cstr

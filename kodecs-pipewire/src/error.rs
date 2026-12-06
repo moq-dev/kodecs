@@ -15,12 +15,11 @@ pub enum Error {
 impl std::error::Error for Error {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
 		match self {
-			// Display already prints these, so a chain would repeat them.
-			Self::Load(_) => None,
+			Self::Load(error) => Some(error),
 			Self::CreationFailed => None,
 			Self::NoMemory => None,
 			Self::WrongProxyType => None,
-			Self::SpaError(_) => None,
+			Self::SpaError(error) => Some(error),
 		}
 	}
 }
@@ -28,11 +27,12 @@ impl std::error::Error for Error {
 impl std::fmt::Display for Error {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
-			Self::Load(error) => write!(f, "{error}"),
+			// Each cause is the source, so name the context without repeating it.
+			Self::Load(_) => f.write_str("failed to load PipeWire"),
 			Self::CreationFailed => f.write_str("Creation failed"),
 			Self::NoMemory => f.write_str("No memory"),
 			Self::WrongProxyType => f.write_str("Wrong proxy type"),
-			Self::SpaError(error) => write!(f, "{}", error),
+			Self::SpaError(_) => f.write_str("PipeWire call failed"),
 		}
 	}
 }
