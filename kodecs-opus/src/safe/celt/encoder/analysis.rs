@@ -90,7 +90,7 @@ pub(super) fn transient_analysis(
 		// unreliable edges.
 		let mut unmask = 0;
 		for &t in tmp[12..len2 - 5].iter().step_by(4) {
-			let id = f64::from(64.0 * norm * (t + EPSILON)).floor().clamp(0.0, 127.0) as usize;
+			let id = math::floor_int(64.0 * norm * (t + EPSILON)).clamp(0, 127) as usize;
 			unmask += i32::from(INV_TABLE[id]);
 		}
 		// Compensate for the quarter of the samples and the table's factor of six.
