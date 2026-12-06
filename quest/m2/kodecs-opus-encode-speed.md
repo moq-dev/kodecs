@@ -6,8 +6,9 @@ Close `kodecs-opus`'s remaining encode speed gap to SIMD C libopus 1.6.1 (+14%
 to +29% on wall clock after [#132](https://github.com/moq-dev/kodecs/pull/132))
 by removing per-frame max-size stack zeroing and adding safe bit-exact SIMD
 kernels for the remaining scalar hot spots, while keeping output byte-identical
-to scalar C libopus 1.6.1. Non-goal: relaxing bit-exactness or adding unsafe
-intrinsics.
+to scalar C libopus 1.6.1 outside the documented multi-frame mono-latch fix in
+[kodecs-opus-mono-latch](/quest/m1/kodecs-opus-mono-latch.md). Non-goal:
+relaxing bit-exactness elsewhere or adding unsafe intrinsics.
 
 ## Plan
 
@@ -42,8 +43,18 @@ Verified candidates from `perf` and callgrind profiles at `HEAD`:
 
 Measure before and after with `swole quick` (instructions) and `swole bench`
 (wall clock) against `libopus-1.6.1-simd` and `libopus-1.6.1` scalar, and
-verify all `kodecs-opus-harness` bit-exact tests pass.
+verify all `kodecs-opus-harness` bit-exact tests pass (respecting the
+documented multi-frame mono-latch exception from
+[kodecs-opus-mono-latch](/quest/m1/kodecs-opus-mono-latch.md)).
+
+## Hosts
+
+- linux - x86_64 AVX2 kernels (`kodecs-opus/src/kernels.rs`) and `swole` profiling
 
 ## Closes
 
 - [#134](https://github.com/moq-dev/kodecs/issues/134)
+
+## Related
+
+- [Stop multi-frame packets from latching kodecs-opus to mono](/quest/m1/kodecs-opus-mono-latch.md) - documented bit-exact exception from scalar libopus 1.6.1

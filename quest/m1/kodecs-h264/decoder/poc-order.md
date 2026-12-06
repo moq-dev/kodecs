@@ -15,18 +15,26 @@ Culprit PR: [#130](https://github.com/moq-dev/kodecs/pull/130) (`Dpb::bump` in
 
 - Settled (2026-12-06, `/quest-import` of
   [#151](https://github.com/moq-dev/kodecs/issues/151)): ✅ fail loud with an
-  error when bumping would output a picture whose POC is strictly below the
-  last output POC since the previous IDR or MMCO 5 reset (rejected: keeping
-  bumping order and ignoring reorder-limit violations in the differential
-  fuzzer).
-- Track `last_output_poc: Option<i32>` in `Dpb`, clearing it on IDR and on
-  MMCO 5 (which resets POC to 0 for the current picture; check whether the
-  MMCO-5 picture itself is output before or after the reset per 8.2.1 / C.4.5).
+  error when the DPB would output a picture whose POC is strictly below the
+  last output POC since the previous DPB reset (rejected: keeping bumping order
+  and ignoring reorder-limit violations in the differential fuzzer).
+- Track `last_output_poc: Option<i32>` in `Dpb` (`kodecs-h264/src/decode/refs.rs`).
+  Enforce and update `last_output_poc` on **both** output paths: `Dpb::bump`
+  and `Dpb::store`'s direct-output path (where a full DPB bumps a reference
+  picture retained for prediction and then emits the current non-reference
+  picture directly).
+- Reset `last_output_poc = None` inside `Dpb::flush` and `Dpb::clear`
+  (`refs.rs:1132`), rather than at individual call sites, so IDR
+  (`decoder.rs:456, 459`), MMCO 5 (`decoder.rs:597`), and end-of-stream
+  `Decoder::flush` (`decoder.rs:277`) all clear it consistently (verify whether
+  an MMCO-5 picture itself is output before or after the reset per 8.2.1 /
+  C.4.5).
 - Verify any Verus proofs on `Dpb` stay green (`just verify`).
 - Add the 208-byte reproducer from
-  [#151](https://github.com/moq-dev/kodecs/issues/151) as a regression test and
-  re-run the H.264 conformance suite (`just reference`) and
-  `just fuzz differential` to confirm no conformant stream trips the check.
+  [#151](https://github.com/moq-dev/kodecs/issues/151) plus a direct-output
+  non-reference regression test, and re-run the H.264 conformance suite
+  (`just reference`) and `just fuzz differential` to confirm no conformant
+  stream trips the check.
 
 ## Closes
 
@@ -34,4 +42,4 @@ Culprit PR: [#130](https://github.com/moq-dev/kodecs/pull/130) (`Dpb::bump` in
 
 ## Related
 
-- [Decode with no added latency](/quest/m1/kodecs-h264/decoder/latency.md) - immediate output on `max_num_reorder_frames == 0` relies on the same monotonic-POC check
+- [Decode with no added latency](/quest/m1/kodecs-h264/decoder/latency.md) - immediate output on `max_num_reorder_frames == 0` should keep this check

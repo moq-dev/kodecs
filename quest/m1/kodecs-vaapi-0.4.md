@@ -52,12 +52,22 @@ Implementation notes:
   `self.take_exported()`, so it can return `Result<Vec<ExportedFrame>,
   ExportError>` directly (or share `DecodeExportedError` if callers prefer one
   type; check ergonomics with `moq-video`).
-- In `take_exported` (`kodecs-vaapi/src/decode.rs`), export all pictures in
-  `self.ready` before clearing `self.ready` (or export from the front and only
-  pop on success) so an export failure leaves undrained frames available for
-  CPU download. Add a unit test for error separation and frame preservation.
-- Document the breaking changes in `kodecs-vaapi/MIGRATE.md` and run `just vaapi`
-  on Linux hardware (Intel/AMD render node) in addition to `just ci`.
+- In `take_exported` (`kodecs-vaapi/src/decode.rs`), export every picture in
+  `self.ready` into a new `Vec<ExportedFrame>` and clear `self.ready` only
+  after the whole batch succeeds, so an export failure on any picture leaves
+  the entire batch queued for CPU fallback without losing earlier frames. Add a
+  unit test for error separation and multi-frame batch preservation.
+- Rewrite the `encode::Config` docs that currently promise defaults removed
+  with `Config::new` (`kodecs-vaapi/src/encode.rs`: struct doc citing
+  `Config::new`, `qp`, `device`, and `color`), and update
+  `kodecs-vaapi/MIGRATE.md` to show a full struct literal using
+  `DEFAULT_MIN_QP..=MAX_QP` and `Color::infer(height)`.
+- Run `just vaapi` on Linux hardware (Intel/AMD render node) in addition to
+  `just ci`.
+
+## Hosts
+
+- linux - `kodecs-vaapi` is Linux-only and tests require an Intel or AMD render node (`just vaapi`)
 
 ## Closes
 

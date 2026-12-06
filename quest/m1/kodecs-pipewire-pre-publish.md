@@ -36,7 +36,9 @@ Concrete items to fix and test:
    and `proxy_error` (`kodecs-pipewire/src/proxy.rs:334`), mapping NULL to `""`
    as `StreamState::from_raw` does. Audit other `CStr::from_ptr` calls on
    daemon-supplied pointers (`node.rs`, `core/mod.rs`, `registry/mod.rs`,
-   `proxy.rs`, `stream/mod.rs`) and guard any nullable pointer.
+   `proxy.rs`, `stream/mod.rs`, and `spa/utils/dict.rs:141-142` where native
+   protocol dicts can carry NULL `item.value` for None pods) and guard every
+   nullable pointer.
 2. **Non-UTF-8 aborts in `extern "C"` callbacks:** replace `.to_str().unwrap()`
    with `to_string_lossy()` or `Option<&str>` in `node.rs:204`,
    `registry/mod.rs:236`, and `core/mod.rs:383-395` so non-UTF-8 daemon strings
@@ -53,6 +55,10 @@ Concrete items to fix and test:
 6. **Exclusive test temp directories:** generate a unique/random directory name
    (or `tempfile`) in `kodecs-pipewire/src/tests.rs:79-86` so an aborted test
    run followed by PID reuse cannot fail `create_dir` with `EEXIST`.
+
+## Hosts
+
+- linux - the crate is empty elsewhere, and the tests need a PipeWire daemon
 
 ## Closes
 

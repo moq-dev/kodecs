@@ -31,6 +31,10 @@ Culprit PRs: [#141](https://github.com/moq-dev/kodecs/pull/141) and
   that an intentional import break in `kodecs-h264-reference/tests/encode.rs`
   fails `just ci`.
 
+## Hosts
+
+- linux - the `just check` compile step and merge queue gate run on Linux
+
 ## Closes
 
 - [#153](https://github.com/moq-dev/kodecs/issues/153)

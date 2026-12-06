@@ -19,11 +19,14 @@ it actually populates.
 Settled decision (2026-12-06, `/quest-import` of
 [#163](https://github.com/moq-dev/kodecs/issues/163)):
 
-- `options::Connect`: ✅ delete `Connect::{local, timeout, linger}` along with
-  the 3 unread protocol options, keeping `kodecs-srt`'s options strictly to
-  what the sans-io state machine honors; socket binding, timeouts, and linger
-  belong in the tokio driver (`moq-srt`) (rejected: keeping `Connect::{local,
-  timeout, linger}` as inert driver config inside `kodecs-srt`).
+- `options::Connect`: ✅ remove all driver-only socket options in
+  `options::Connect` (`local`, `timeout`, `linger`, `ip_ttl`,
+  `udp_recv_buffer_size`, `udp_send_buffer_size`, which `kodecs-srt` either
+  ignores or only validates and discards) along with the 3 unread protocol
+  options, keeping `kodecs-srt`'s options strictly to what the sans-io state
+  machine honors; socket binding, timeouts, linger, TTL, and UDP buffer sizing
+  belong in the tokio driver (`moq-srt`) (rejected: keeping `Connect` fields as
+  inert driver config inside `kodecs-srt`).
 
 Items to remove:
 
@@ -37,8 +40,14 @@ Items to remove:
 - `ListenerStatistics` (`kodecs-srt/src/listener/statistics.rs`): remove the 4
   never-populated fields (`rx_bytes`, `tx_bytes`, `delegated_bytes`,
   `cx_accepted`).
-- Unread options: `options::Connect::{local, timeout, linger}`
-  (`options/connect.rs`), `options::Receiver::{reorder_tolerance_max,
+- Driver-only `Connect` options and their validation: delete `options::Connect`
+  (`options/connect.rs`, all 6 fields: `local`, `timeout`, `linger`, `ip_ttl`,
+  `udp_recv_buffer_size`, `udp_send_buffer_size`) and `SocketOptions.connect`,
+  together with `OptionsError::{InvalidIpTtl, UdpReceiveBufferTooLarge,
+  UdpSenderBufferTooLarge}` and their validation checks and tests in
+  `options/socket.rs` (note the UDP buffer checks previously rejected valid
+  48 KB SRT buffers against the default 64 KB UDP buffers).
+- Unread protocol options: `options::Receiver::{reorder_tolerance_max,
   drift_tracer}` (`options/receiver.rs`), and
   `options::Sender::intensive_retransmission` (`options/sender.rs`).
 - `caller::Connect::handle_tick` (`protocol/pending_connection/connect.rs`):

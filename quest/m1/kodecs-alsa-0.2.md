@@ -43,6 +43,10 @@ Concrete API changes for 0.2:
 - Replace `pub type LoadError = Arc<libloading::Error>` (`loader.rs:8`) with a
   crate-owned `Clone + Debug + Display + Error` wrapper.
 
+## Hosts
+
+- linux - `kodecs-alsa` is Linux-only (`#![cfg(target_os = "linux")]`)
+
 ## Closes
 
 - [#165](https://github.com/moq-dev/kodecs/issues/165)

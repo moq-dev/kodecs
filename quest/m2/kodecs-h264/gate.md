@@ -13,18 +13,26 @@ Follow-up from [#143](https://github.com/moq-dev/kodecs/pull/143) and
 [kodecs-h264 root policy](/quest/m1/kodecs-h264/README.md).
 
 - **Compression (BD-rate):** `just compression` is deterministic per build on
-  one thread. Store the last accepted BD-rate table for `kodecs-h264` and fail
-  Nightly when PSNR, SSIM, or VMAF BD-rate worsens on any source. Swole
+  one thread, and reports BD-rate against the current x264 `medium` anchor
+  (which can move when x264 updates or span different quality ranges). Save the
+  accepted `kodecs-h264` rate-quality curves directly and compute BD-rate
+  between the current and saved `kodecs-h264` curves on matching sources,
+  failing Nightly when PSNR, SSIM, or VMAF BD-rate worsens on any source. Swole
   counters were rejected for compression because swole repeats setup in every
   measurement process.
 - **Speed and latency in Nightly:** bring `benches/encode.rs` (currently behind
-  `kodecs-h264-reference`'s `encode-bench` feature) into Nightly. Add
-  `source-*` to the bench job's `inputs-cache.sh` key (which
-  [#136](https://github.com/moq-dev/kodecs/pull/136) currently excludes and
-  prunes) and bound the row set (for example gating only `kodecs-h264` rows, or
-  splitting competitor rows) so the job fits comfortably inside Nightly's
-  60-minute budget on a 4-core runner. Use instruction counts (`swole sim`) as
-  the speed regression signal alongside swole's corrected timing verdict.
+  `kodecs-h264-reference`'s `encode-bench` feature) into Nightly. Include
+  `source-*` in both the head and baseline fetches (`just fetch-bench` /
+  Nightly bench setup) **and** in the bench job's `inputs-cache.sh` key before
+  pruning and saving the cache (today [#136](https://github.com/moq-dev/kodecs/pull/136)
+  omits `source-*` from both the fetch and the cache key). Select the **last
+  accepted** encoder benchmark run as the timing baseline rather than the
+  previous scheduled tree, so a failed run never becomes the next night's
+  baseline and masks a regression. Bound the row set (for example gating only
+  `kodecs-h264` rows, or splitting competitor rows) so the job fits comfortably
+  inside Nightly's 60-minute budget on a 4-core runner. Use instruction counts
+  (`swole sim`) as the speed regression signal alongside swole's corrected
+  timing verdict.
 
 ## Required
 
