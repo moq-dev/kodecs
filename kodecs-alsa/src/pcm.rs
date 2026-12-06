@@ -52,6 +52,7 @@ impl Info {
 		unsafe { from_const("snd_pcm_info_get_subdevice_name", c) }
 	}
 
+	/// Read the stream direction; an unknown value fails with `ENOTSUP`.
 	pub fn get_stream(&self) -> Result<Direction> {
 		direction_from_c(unsafe { crate::loaded().snd_pcm_info_get_stream(self.0) })
 	}
@@ -159,7 +160,7 @@ impl PCM {
 		acheck!(snd_pcm_wait(self.0, timeout)).map(|i| i == 1)
 	}
 
-	/// Read the stream state, failing on a value this crate does not know.
+	/// Read the stream state; an unknown value fails with `ENOTSUP`.
 	pub fn state(&self) -> Result<State> {
 		State::from_c_int(
 			unsafe { crate::loaded().snd_pcm_state(self.0) } as c_int,
@@ -894,7 +895,7 @@ impl Drop for Status {
 }
 
 impl Status {
-	/// Read the snapshot's stream state, failing on a value this crate does not know.
+	/// Read the snapshot's stream state; an unknown value fails with `ENOTSUP`.
 	pub fn get_state(&self) -> Result<State> {
 		State::from_c_int(
 			unsafe { crate::loaded().snd_pcm_status_get_state(self.0) } as _,
