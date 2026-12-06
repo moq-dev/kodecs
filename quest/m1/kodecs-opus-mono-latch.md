@@ -16,12 +16,13 @@ replacing 1.3.1's restore behavior).
 Settled decision (2026-12-06, `/quest-import` of
 [#173](https://github.com/moq-dev/kodecs/issues/173)):
 
-- ✅ Fix locally now by saving and restoring the encoder's channel forcing
-  across the multi-frame subframe loop (as libopus 1.3.1 did with
-  `bak_channels`), documenting the single intentional divergence from C libopus
-  1.6.1 in `kodecs-opus` and `kodecs-opus-harness`, and reporting the latch
-  upstream to `xiph/opus` (rejected: keeping strict 1.6.1 bit-exact parity and
-  blocking on an upstream `xiph/opus` release).
+- ✅ Fix locally now by preventing multi-frame delayed stereo-to-mono
+  transitions from persisting channel forcing across later packets (matching
+  libopus 1.3.1's behavior, implemented here by deleting `force_mono` as noted
+  below), documenting the single intentional divergence from C libopus 1.6.1 in
+  `kodecs-opus` and `kodecs-opus-harness`, and reporting the latch upstream to
+  `xiph/opus` (rejected: keeping strict 1.6.1 bit-exact parity and blocking on
+  an upstream `xiph/opus` release).
 
 Implementation notes:
 
