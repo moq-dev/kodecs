@@ -13,13 +13,14 @@ The crate lands with a `[[package]]` entry for `kodecs-pipewire` setting
 
 ## Waiting
 
-- Maintainer (action): after the complete crate and its soundness fixes land,
-  publish its first version from the landed tree with a short-lived token. Add
-  its crates.io trusted publisher (repository `moq-dev/kodecs`, workflow
-  `release.yml`, environment `publish`) and verify it on the crate's Settings
-  page. Then remove the `release = false` entry so the workflow can publish
-  subsequent versions.
+- Maintainer (action): after the complete crate, its soundness fixes, and its
+  pre-publish review fixes land, publish its first version from the landed tree
+  with a short-lived token. Add its crates.io trusted publisher (repository
+  `moq-dev/kodecs`, workflow `release.yml`, environment `publish`) and verify
+  it on the crate's Settings page. Then remove the `release = false` entry so
+  the workflow can publish subsequent versions.
 
 ## Required
 
 - [Fix kodecs-pipewire's inherited soundness holes](/quest/m1/kodecs-pipewire-soundness.md) - no unsound version is published
+- [Fix kodecs-pipewire's remaining pre-publish review findings](/quest/m1/kodecs-pipewire-pre-publish.md) - fix NULL/UTF-8 callback bugs and pre-0.1.0 API notes before first publish

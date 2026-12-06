@@ -15,7 +15,9 @@ Findings, each a CodeRabbit thread on #97 or a `quest review` finding on its
 head 522f996 (Codex 1-7, Claude 9). That review left only these and
 Codex 8 open; #97 fixed Codex 8 (`timed_wait` reporting success on timeout) and
 every other finding before landing. Non-soundness notes from its final review
-are in [#115](https://github.com/moq-dev/kodecs/issues/115).
+are tracked in
+[kodecs-pipewire-pre-publish](/quest/m1/kodecs-pipewire-pre-publish.md)
+([#115](https://github.com/moq-dev/kodecs/issues/115)).
 
 - Listeners outlive their owner and unlink through freed hook lists:
   [`ProxyListener`](https://github.com/moq-dev/kodecs/pull/97#discussion_r4781237978),
