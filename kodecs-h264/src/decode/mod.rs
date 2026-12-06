@@ -12,29 +12,29 @@ macro_rules! proof {
 	($($proof:tt)*) => {};
 }
 
-mod cavlc;
-mod macroblock;
-mod mc;
-mod picture;
+pub(crate) mod cavlc;
+pub(crate) mod macroblock;
+pub(crate) mod mc;
+pub(crate) mod picture;
 mod refs;
-mod tables;
+pub(crate) mod tables;
 
 #[cfg(not(verus_keep_ghost))]
 mod cabac;
 #[cfg(not(verus_keep_ghost))]
-mod deblock;
+pub(crate) mod deblock;
 #[cfg(not(verus_keep_ghost))]
 mod decoder;
 #[cfg(not(verus_keep_ghost))]
-mod intra;
+pub(crate) mod intra;
 #[cfg(kani)]
 mod proofs;
 #[cfg(not(verus_keep_ghost))]
 mod slice;
 #[cfg(not(verus_keep_ghost))]
-mod state;
+pub(crate) mod state;
 #[cfg(not(verus_keep_ghost))]
-mod transform;
+pub(crate) mod transform;
 
 #[cfg(not(verus_keep_ghost))]
 pub use decoder::Decoder;

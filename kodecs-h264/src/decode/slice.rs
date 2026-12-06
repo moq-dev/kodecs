@@ -95,7 +95,7 @@ impl Motion {
 }
 
 /// `luma4x4BlkIdx` of the 4x4 block at (`x`, `y`) (6.4.13.1).
-fn blk_index(x: usize, y: usize) -> usize {
+pub(super) fn blk_index(x: usize, y: usize) -> usize {
 	8 * (y / 2) + 4 * (x / 2) + 2 * (y % 2) + (x % 2)
 }
 
@@ -215,30 +215,7 @@ impl Slice<'_> {
 
 	/// The neighbours' coefficient counts for CAVLC parsing.
 	fn context(&self, around: &Around) -> Context {
-		let mut left = [-1i8; 8];
-		let mut top = [-1i8; 8];
-		if let Some(a) = around.a {
-			let t = &self.mbs.total[a];
-			for y in 0..4 {
-				left[y] = t[3 + 4 * y] as i8;
-			}
-			for c in 0..2 {
-				for y in 0..2 {
-					left[4 + 2 * c + y] = t[16 + 4 * c + 1 + 2 * y] as i8;
-				}
-			}
-		}
-		if let Some(b) = around.b {
-			let t = &self.mbs.total[b];
-			for x in 0..4 {
-				top[x] = t[12 + x] as i8;
-			}
-			for c in 0..2 {
-				for x in 0..2 {
-					top[4 + 2 * c + x] = t[16 + 4 * c + 2 + x] as i8;
-				}
-			}
-		}
+		let (left, top) = self.mbs.neighbour_totals(around.a, around.b);
 		let refs = |l: usize| self.refs[l].len() as u8;
 		Context {
 			p: self.kind != SliceType::I,
@@ -403,10 +380,7 @@ impl Slice<'_> {
 			} else {
 				around.b.map(|b| self.mode_of(b, 12 + x))
 			};
-			let predicted = match (a, b) {
-				(Some(Some(a)), Some(Some(b))) => a.min(b),
-				_ => 2,
-			};
+			let predicted = intra::predicted4x4(a, b);
 			let mode = match mb.rem_modes[blk] {
 				-1 => predicted,
 				rem if (rem as u8) < predicted => rem as u8,
@@ -414,22 +388,13 @@ impl Slice<'_> {
 			};
 			modes[at] = mode;
 
-			let edges = Edges {
-				left: x > 0 || self.intra_ok(around.a),
-				top: y > 0 || self.intra_ok(around.b),
-				top_left: match (x > 0, y > 0) {
-					(true, true) => true,
-					(false, true) => self.intra_ok(around.a),
-					(true, false) => self.intra_ok(around.b),
-					(false, false) => self.intra_ok(around.d),
-				},
-				top_right: match (y, x) {
-					(0, 3) => self.intra_ok(around.c),
-					(0, _) => self.intra_ok(around.b),
-					(_, 3) => false,
-					_ => blk_index(x + 1, y - 1) < blk,
-				},
-			};
+			let edges = Edges::block4x4(
+				blk,
+				self.intra_ok(around.a),
+				self.intra_ok(around.b),
+				self.intra_ok(around.c),
+				self.intra_ok(around.d),
+			);
 			intra::pred4x4(&mut self.pic.planes[0], x0 + 4 * x, y0 + 4 * y, mode, edges)?;
 			if mb.total[at] > 0 {
 				let mut d = [0; 16];

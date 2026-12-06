@@ -34,12 +34,16 @@
 //! ```
 
 mod decode;
+#[cfg(not(verus_keep_ghost))]
+pub mod encode;
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub mod fuzz;
 mod syntax;
 
 pub use decode::{Decoder, Picture, PlaneRef};
+#[cfg(not(verus_keep_ghost))]
+pub use encode::Encoder;
 pub use syntax::*;
 
 #[cfg(test)]

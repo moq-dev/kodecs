@@ -92,7 +92,7 @@ pub fn luma_dc(levels: &[i32; 16], qp: i32, dc: &mut [i32; 16]) -> Result<(), Er
 }
 
 /// `A c A` with the 4x4 Hadamard matrix (8-320).
-fn hadamard4(c: &[i32; 16]) -> [i32; 16] {
+pub fn hadamard4(c: &[i32; 16]) -> [i32; 16] {
 	let mut t = [0i32; 16];
 	for i in 0..4 {
 		let r = &c[4 * i..4 * i + 4];
