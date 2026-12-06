@@ -159,9 +159,10 @@ impl Loop {
 	///
 	/// ```compile_fail,E0597
 	/// # use kodecs_pipewire::{loop_::Loop, spa::support::system::IoFlags};
+	/// # use std::os::fd::AsFd;
 	/// fn leak(loop_: &Loop) {
 	///     let file = std::fs::File::open("/dev/null").unwrap();
-	///     std::mem::forget(loop_.add_io(&file, IoFlags::IN, |_| ()));
+	///     std::mem::forget(loop_.add_io(file.as_fd(), IoFlags::IN, |_| ()));
 	/// }
 	/// ```
 	///
