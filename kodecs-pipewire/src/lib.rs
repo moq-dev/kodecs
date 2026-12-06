@@ -8,7 +8,8 @@
 A trimmed fork of [`pipewire-rs`](https://gitlab.freedesktop.org/pipewire/pipewire-rs) 0.10
 that needs no PipeWire headers, `pkg-config`, or C compiler to build and links no
 PipeWire library. Call [`load`] at setup to choose the PipeWire path; once it succeeds,
-the rest of the API matches upstream's. Loading needs libpipewire 0.3.50 or newer.
+the rest of the API matches upstream's, minus its `thread_loop` module. Loading needs
+libpipewire 0.3.50 or newer.
 
 ```no_run
 use kodecs_pipewire::{context::ContextRc, main_loop::MainLoopRc};
@@ -57,7 +58,6 @@ pub mod proxy;
 pub mod registry;
 pub mod spa;
 pub mod stream;
-pub mod thread_loop;
 pub mod types;
 
 mod error;

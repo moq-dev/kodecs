@@ -320,8 +320,6 @@ pub const PW_KEY_ENDPOINT_LINK_OUTPUT_ENDPOINT: &[u8; 30] = b"endpoint-link.outp
 pub const PW_KEY_ENDPOINT_LINK_OUTPUT_STREAM: &[u8; 28] = b"endpoint-link.output.stream\0";
 pub const PW_KEY_ENDPOINT_LINK_INPUT_ENDPOINT: &[u8; 29] = b"endpoint-link.input.endpoint\0";
 pub const PW_KEY_ENDPOINT_LINK_INPUT_STREAM: &[u8; 27] = b"endpoint-link.input.stream\0";
-pub type __time_t = ::std::os::raw::c_long;
-pub type __syscall_slong_t = ::std::os::raw::c_long;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_proxy {
@@ -718,12 +716,6 @@ pub const PW_STREAM_FLAG_RT_TRIGGER_DONE: pw_stream_flags = 4096;
 pub type pw_stream_flags = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct pw_thread_loop {
-	_unused: [u8; 0],
-	_marker: ::core::marker::PhantomData<(*mut u8, ::core::marker::PhantomPinned)>,
-}
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
 pub struct pw_metadata {
 	_unused: [u8; 0],
 	_marker: ::core::marker::PhantomData<(*mut u8, ::core::marker::PhantomPinned)>,
@@ -872,22 +864,6 @@ pub struct Symbols {
 	pub pw_stream_flush: unsafe extern "C" fn(stream: *mut pw_stream, drain: bool) -> ::std::os::raw::c_int,
 	pub pw_stream_is_driving: unsafe extern "C" fn(stream: *mut pw_stream) -> bool,
 	pub pw_stream_trigger_process: unsafe extern "C" fn(stream: *mut pw_stream) -> ::std::os::raw::c_int,
-	pub pw_thread_loop_new:
-		unsafe extern "C" fn(name: *const ::std::os::raw::c_char, props: *const spa_dict) -> *mut pw_thread_loop,
-	pub pw_thread_loop_destroy: unsafe extern "C" fn(loop_: *mut pw_thread_loop),
-	pub pw_thread_loop_get_loop: unsafe extern "C" fn(loop_: *mut pw_thread_loop) -> *mut pw_loop,
-	pub pw_thread_loop_start: unsafe extern "C" fn(loop_: *mut pw_thread_loop) -> ::std::os::raw::c_int,
-	pub pw_thread_loop_stop: unsafe extern "C" fn(loop_: *mut pw_thread_loop),
-	pub pw_thread_loop_lock: unsafe extern "C" fn(loop_: *mut pw_thread_loop),
-	pub pw_thread_loop_unlock: unsafe extern "C" fn(loop_: *mut pw_thread_loop),
-	pub pw_thread_loop_wait: unsafe extern "C" fn(loop_: *mut pw_thread_loop),
-	pub pw_thread_loop_get_time:
-		unsafe extern "C" fn(loop_: *mut pw_thread_loop, abstime: *mut timespec, timeout: i64) -> ::std::os::raw::c_int,
-	pub pw_thread_loop_timed_wait_full:
-		unsafe extern "C" fn(loop_: *mut pw_thread_loop, abstime: *const timespec) -> ::std::os::raw::c_int,
-	pub pw_thread_loop_signal: unsafe extern "C" fn(loop_: *mut pw_thread_loop, wait_for_accept: bool),
-	pub pw_thread_loop_accept: unsafe extern "C" fn(loop_: *mut pw_thread_loop),
-	pub pw_thread_loop_in_thread: unsafe extern "C" fn(loop_: *mut pw_thread_loop) -> bool,
 	pub pw_init: unsafe extern "C" fn(argc: *mut ::std::os::raw::c_int, argv: *mut *mut *mut ::std::os::raw::c_char),
 	pub pw_deinit: unsafe extern "C" fn(),
 }
@@ -948,20 +924,6 @@ impl Symbols {
 		let pw_stream_flush = unsafe { __library.get(b"pw_stream_flush\0") }.map(|sym| *sym)?;
 		let pw_stream_is_driving = unsafe { __library.get(b"pw_stream_is_driving\0") }.map(|sym| *sym)?;
 		let pw_stream_trigger_process = unsafe { __library.get(b"pw_stream_trigger_process\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_new = unsafe { __library.get(b"pw_thread_loop_new\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_destroy = unsafe { __library.get(b"pw_thread_loop_destroy\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_get_loop = unsafe { __library.get(b"pw_thread_loop_get_loop\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_start = unsafe { __library.get(b"pw_thread_loop_start\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_stop = unsafe { __library.get(b"pw_thread_loop_stop\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_lock = unsafe { __library.get(b"pw_thread_loop_lock\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_unlock = unsafe { __library.get(b"pw_thread_loop_unlock\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_wait = unsafe { __library.get(b"pw_thread_loop_wait\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_get_time = unsafe { __library.get(b"pw_thread_loop_get_time\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_timed_wait_full =
-			unsafe { __library.get(b"pw_thread_loop_timed_wait_full\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_signal = unsafe { __library.get(b"pw_thread_loop_signal\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_accept = unsafe { __library.get(b"pw_thread_loop_accept\0") }.map(|sym| *sym)?;
-		let pw_thread_loop_in_thread = unsafe { __library.get(b"pw_thread_loop_in_thread\0") }.map(|sym| *sym)?;
 		let pw_init = unsafe { __library.get(b"pw_init\0") }.map(|sym| *sym)?;
 		let pw_deinit = unsafe { __library.get(b"pw_deinit\0") }.map(|sym| *sym)?;
 		Ok(Symbols {
@@ -1009,19 +971,6 @@ impl Symbols {
 			pw_stream_flush,
 			pw_stream_is_driving,
 			pw_stream_trigger_process,
-			pw_thread_loop_new,
-			pw_thread_loop_destroy,
-			pw_thread_loop_get_loop,
-			pw_thread_loop_start,
-			pw_thread_loop_stop,
-			pw_thread_loop_lock,
-			pw_thread_loop_unlock,
-			pw_thread_loop_wait,
-			pw_thread_loop_get_time,
-			pw_thread_loop_timed_wait_full,
-			pw_thread_loop_signal,
-			pw_thread_loop_accept,
-			pw_thread_loop_in_thread,
 			pw_init,
 			pw_deinit,
 		})
@@ -1220,58 +1169,6 @@ impl Symbols {
 	}
 	pub unsafe fn pw_stream_trigger_process(&self, stream: *mut pw_stream) -> ::std::os::raw::c_int {
 		unsafe { (self.pw_stream_trigger_process)(stream) }
-	}
-	pub unsafe fn pw_thread_loop_new(
-		&self,
-		name: *const ::std::os::raw::c_char,
-		props: *const spa_dict,
-	) -> *mut pw_thread_loop {
-		unsafe { (self.pw_thread_loop_new)(name, props) }
-	}
-	pub unsafe fn pw_thread_loop_destroy(&self, loop_: *mut pw_thread_loop) {
-		unsafe { (self.pw_thread_loop_destroy)(loop_) }
-	}
-	pub unsafe fn pw_thread_loop_get_loop(&self, loop_: *mut pw_thread_loop) -> *mut pw_loop {
-		unsafe { (self.pw_thread_loop_get_loop)(loop_) }
-	}
-	pub unsafe fn pw_thread_loop_start(&self, loop_: *mut pw_thread_loop) -> ::std::os::raw::c_int {
-		unsafe { (self.pw_thread_loop_start)(loop_) }
-	}
-	pub unsafe fn pw_thread_loop_stop(&self, loop_: *mut pw_thread_loop) {
-		unsafe { (self.pw_thread_loop_stop)(loop_) }
-	}
-	pub unsafe fn pw_thread_loop_lock(&self, loop_: *mut pw_thread_loop) {
-		unsafe { (self.pw_thread_loop_lock)(loop_) }
-	}
-	pub unsafe fn pw_thread_loop_unlock(&self, loop_: *mut pw_thread_loop) {
-		unsafe { (self.pw_thread_loop_unlock)(loop_) }
-	}
-	pub unsafe fn pw_thread_loop_wait(&self, loop_: *mut pw_thread_loop) {
-		unsafe { (self.pw_thread_loop_wait)(loop_) }
-	}
-	pub unsafe fn pw_thread_loop_get_time(
-		&self,
-		loop_: *mut pw_thread_loop,
-		abstime: *mut timespec,
-		timeout: i64,
-	) -> ::std::os::raw::c_int {
-		unsafe { (self.pw_thread_loop_get_time)(loop_, abstime, timeout) }
-	}
-	pub unsafe fn pw_thread_loop_timed_wait_full(
-		&self,
-		loop_: *mut pw_thread_loop,
-		abstime: *const timespec,
-	) -> ::std::os::raw::c_int {
-		unsafe { (self.pw_thread_loop_timed_wait_full)(loop_, abstime) }
-	}
-	pub unsafe fn pw_thread_loop_signal(&self, loop_: *mut pw_thread_loop, wait_for_accept: bool) {
-		unsafe { (self.pw_thread_loop_signal)(loop_, wait_for_accept) }
-	}
-	pub unsafe fn pw_thread_loop_accept(&self, loop_: *mut pw_thread_loop) {
-		unsafe { (self.pw_thread_loop_accept)(loop_) }
-	}
-	pub unsafe fn pw_thread_loop_in_thread(&self, loop_: *mut pw_thread_loop) -> bool {
-		unsafe { (self.pw_thread_loop_in_thread)(loop_) }
 	}
 	pub unsafe fn pw_init(&self, argc: *mut ::std::os::raw::c_int, argv: *mut *mut *mut ::std::os::raw::c_char) {
 		unsafe { (self.pw_init)(argc, argv) }

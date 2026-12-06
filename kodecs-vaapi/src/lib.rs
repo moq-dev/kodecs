@@ -7,14 +7,6 @@
 //! [`encode::Encoder`] and [`decode::Decoder`] each open their own [`Display`], and
 //! [`vpp::Processor`] imports, scales, and converts [`dmabuf::DmaBuf`]s on the GPU.
 
-#![allow(
-	dead_code,
-	unused_imports,
-	unexpected_cfgs,
-	mismatched_lifetime_syntaxes,
-	clippy::all,
-	reason = "vendored from discord/cros-libva and discord/cros-codecs; kept close to upstream so fixes port cleanly"
-)]
 // VA-API and DMA-BUF are Linux-only, so elsewhere the crate is an empty stub and
 // moq-video only depends on it there.
 #![cfg_attr(

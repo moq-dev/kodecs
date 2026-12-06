@@ -69,11 +69,6 @@ impl H264SeqFields {
 			},
 		})
 	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&mut self) -> &bindings::_VAPictureParameterBufferH264__bindgen_ty_1 {
-		&self.0
-	}
 }
 
 /// Wrapper over the `pic_fields` bindgen field in `VAPictureParameterBufferH264`.
@@ -113,11 +108,6 @@ impl H264PicFields {
 				__bindgen_padding_0: Default::default(),
 			},
 		})
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&mut self) -> &bindings::_VAPictureParameterBufferH264__bindgen_ty_2 {
-		&self.0
 	}
 }
 
@@ -180,11 +170,6 @@ impl PictureParameterBufferH264 {
 
 	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VAPictureParameterBufferH264 {
 		self.0.as_mut()
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VAPictureParameterBufferH264 {
-		self.0.as_ref()
 	}
 }
 
@@ -344,11 +329,6 @@ impl SliceParameterBufferH264 {
 	pub(crate) fn inner_mut(&mut self) -> &mut Vec<bindings::VASliceParameterBufferH264> {
 		&mut self.0
 	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &Vec<bindings::VASliceParameterBufferH264> {
-		&self.0
-	}
 }
 
 /// Wrapper over the `VAIQMatrixBufferH264` FFI type
@@ -366,11 +346,6 @@ impl IQMatrixBufferH264 {
 
 	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VAIQMatrixBufferH264 {
 		self.0.as_mut()
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VAIQMatrixBufferH264 {
-		self.0.as_ref()
 	}
 }
 
@@ -408,10 +383,6 @@ impl H264EncSeqFields {
 				__bindgen_padding_0: Default::default(),
 			},
 		})
-	}
-
-	pub fn inner(&self) -> &bindings::_VAEncSequenceParameterBufferH264__bindgen_ty_1 {
-		&self.0
 	}
 }
 
@@ -727,65 +698,5 @@ impl EncSliceParameterBufferH264 {
 
 	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VAEncSliceParameterBufferH264 {
 		self.0.as_mut()
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VAEncSliceParameterBufferH264 {
-		self.0.as_ref()
-	}
-}
-
-pub struct H264EncMacroblockInfo(bindings::_VAEncMacroblockParameterBufferH264__bindgen_ty_1);
-
-impl H264EncMacroblockInfo {
-	pub fn new_intra(pred_avail_override_flag: u32, pred_avail_flags: u32) -> Self {
-		let _bitfield_1 =
-			bindings::_VAEncMacroblockParameterBufferH264__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-				pred_avail_override_flag,
-				pred_avail_flags,
-			);
-
-		Self(bindings::_VAEncMacroblockParameterBufferH264__bindgen_ty_1 {
-			intra_fields: bindings::_VAEncMacroblockParameterBufferH264__bindgen_ty_1__bindgen_ty_1 {
-				bits: bindings::_VAEncMacroblockParameterBufferH264__bindgen_ty_1__bindgen_ty_1__bindgen_ty_1 {
-					_bitfield_align_1: Default::default(),
-					_bitfield_1,
-					__bindgen_padding_0: Default::default(),
-				},
-			},
-		})
-	}
-
-	pub fn new_inter() -> Self {
-		Self(bindings::_VAEncMacroblockParameterBufferH264__bindgen_ty_1 {
-			inter_fields: bindings::_VAEncMacroblockParameterBufferH264__bindgen_ty_1__bindgen_ty_2 {
-				bits: bindings::_VAEncMacroblockParameterBufferH264__bindgen_ty_1__bindgen_ty_2__bindgen_ty_1 {
-					reserved: Default::default(),
-				},
-			},
-		})
-	}
-}
-
-pub struct EncMacroblockParameterBufferH264(Box<bindings::VAEncMacroblockParameterBufferH264>);
-
-impl EncMacroblockParameterBufferH264 {
-	pub fn new(qp: u8, info: &H264EncMacroblockInfo) -> Self {
-		let info = info.0;
-
-		Self(Box::new(bindings::VAEncMacroblockParameterBufferH264 {
-			qp,
-			info,
-			..Default::default()
-		}))
-	}
-
-	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VAEncMacroblockParameterBufferH264 {
-		self.0.as_mut()
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VAEncMacroblockParameterBufferH264 {
-		self.0.as_ref()
 	}
 }

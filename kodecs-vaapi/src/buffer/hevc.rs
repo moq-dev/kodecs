@@ -20,21 +20,6 @@ impl PictureHEVC {
 			va_reserved: Default::default(),
 		})
 	}
-
-	/// Returns the `picture_id` field.
-	pub fn picture_id(&self) -> u32 {
-		self.0.picture_id
-	}
-
-	/// Returns the `pic_order_cnt` field.
-	pub fn pic_order_cnt(&self) -> i32 {
-		self.0.pic_order_cnt
-	}
-
-	/// Returns the `flags` field.
-	pub fn flags(&self) -> u32 {
-		self.0.flags
-	}
 }
 
 /// Wrapper over the `pic_fields` bindgen field in `VAPictureParameterBufferHEVC`.
@@ -95,11 +80,6 @@ impl HevcPicFields {
 			},
 		})
 	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&mut self) -> &bindings::_VAPictureParameterBufferHEVC__bindgen_ty_1 {
-		&self.0
-	}
 }
 
 /// Wrapper over the `slice_parsing_fields` bindgen field in `VAPictureParameterBufferHEVC`.
@@ -147,11 +127,6 @@ impl HevcSliceParsingFields {
 				_bitfield_1,
 			},
 		})
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&mut self) -> &bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2 {
-		&self.0
 	}
 }
 
@@ -255,173 +230,6 @@ impl PictureParameterBufferHEVC {
 	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VAPictureParameterBufferHEVC {
 		self.0.as_mut()
 	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VAPictureParameterBufferHEVC {
-		self.0.as_ref()
-	}
-}
-
-/// Wrapper over the `range_extension_pic_fields` bindgen field in `VAPictureParameterBufferHEVCRext`.
-pub struct HevcRangeExtensionPicFields(bindings::_VAPictureParameterBufferHEVCRext__bindgen_ty_1);
-
-impl HevcRangeExtensionPicFields {
-	/// Creates the bindgen field
-	pub fn new(
-		transform_skip_rotation_enabled_flag: u32,
-		transform_skip_context_enabled_flag: u32,
-		implicit_rdpcm_enabled_flag: u32,
-		explicit_rdpcm_enabled_flag: u32,
-		extended_precision_processing_flag: u32,
-		intra_smoothing_disabled_flag: u32,
-		high_precision_offsets_enabled_flag: u32,
-		persistent_rice_adaptation_enabled_flag: u32,
-		cabac_bypass_alignment_enabled_flag: u32,
-		cross_component_prediction_enabled_flag: u32,
-		chroma_qp_offset_list_enabled_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAPictureParameterBufferHEVCRext__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			transform_skip_rotation_enabled_flag,
-			transform_skip_context_enabled_flag,
-			implicit_rdpcm_enabled_flag,
-			explicit_rdpcm_enabled_flag,
-			extended_precision_processing_flag,
-			intra_smoothing_disabled_flag,
-			high_precision_offsets_enabled_flag,
-			persistent_rice_adaptation_enabled_flag,
-			cabac_bypass_alignment_enabled_flag,
-			cross_component_prediction_enabled_flag,
-			chroma_qp_offset_list_enabled_flag,
-			0,
-		);
-
-		Self(bindings::_VAPictureParameterBufferHEVCRext__bindgen_ty_1 {
-			bits: bindings::_VAPictureParameterBufferHEVCRext__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&mut self) -> &bindings::_VAPictureParameterBufferHEVCRext__bindgen_ty_1 {
-		&self.0
-	}
-}
-
-/// A wrapper over `VAPictureParameterBufferHEVCRext` FFI type
-pub struct PictureParameterBufferHEVCRext(Box<bindings::VAPictureParameterBufferHEVCRext>);
-
-impl PictureParameterBufferHEVCRext {
-	/// Creates the wrapper
-	pub fn new(
-		range_extension_pic_fields: &HevcRangeExtensionPicFields,
-		diff_cu_chroma_qp_offset_depth: u8,
-		chroma_qp_offset_list_len_minus1: u8,
-		log2_sao_offset_scale_luma: u8,
-		log2_sao_offset_scale_chroma: u8,
-		log2_max_transform_skip_block_size_minus2: u8,
-		cb_qp_offset_list: [i8; 6usize],
-		cr_qp_offset_list: [i8; 6usize],
-	) -> Self {
-		let range_extension_pic_fields = range_extension_pic_fields.0;
-
-		Self(Box::new(bindings::VAPictureParameterBufferHEVCRext {
-			range_extension_pic_fields,
-			diff_cu_chroma_qp_offset_depth,
-			chroma_qp_offset_list_len_minus1,
-			log2_sao_offset_scale_luma,
-			log2_sao_offset_scale_chroma,
-			log2_max_transform_skip_block_size_minus2,
-			cb_qp_offset_list,
-			cr_qp_offset_list,
-		}))
-	}
-
-	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VAPictureParameterBufferHEVCRext {
-		self.0.as_mut()
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VAPictureParameterBufferHEVCRext {
-		self.0.as_ref()
-	}
-}
-
-/// Wrapper over the `screen_content_pic_fields` bindgen field in `VAPictureParameterBufferHEVCScc`.
-pub struct HevcScreenContentPicFields(bindings::_VAPictureParameterBufferHEVCScc__bindgen_ty_1);
-
-impl HevcScreenContentPicFields {
-	/// Creates the bindgen field
-	pub fn new(
-		pps_curr_pic_ref_enabled_flag: u32,
-		palette_mode_enabled_flag: u32,
-		motion_vector_resolution_control_idc: u32,
-		intra_boundary_filtering_disabled_flag: u32,
-		residual_adaptive_colour_transform_enabled_flag: u32,
-		pps_slice_act_qp_offsets_present_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAPictureParameterBufferHEVCScc__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			pps_curr_pic_ref_enabled_flag,
-			palette_mode_enabled_flag,
-			motion_vector_resolution_control_idc,
-			intra_boundary_filtering_disabled_flag,
-			residual_adaptive_colour_transform_enabled_flag,
-			pps_slice_act_qp_offsets_present_flag,
-			0,
-		);
-
-		Self(bindings::_VAPictureParameterBufferHEVCScc__bindgen_ty_1 {
-			bits: bindings::_VAPictureParameterBufferHEVCScc__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&mut self) -> &bindings::_VAPictureParameterBufferHEVCScc__bindgen_ty_1 {
-		&self.0
-	}
-}
-
-/// A wrapper over `VAPictureParameterBufferScc` FFI type
-pub struct PictureParameterBufferHEVCScc(Box<bindings::VAPictureParameterBufferHEVCScc>);
-
-impl PictureParameterBufferHEVCScc {
-	/// Creates the wrapper
-	pub fn new(
-		screen_content_pic_fields: &HevcScreenContentPicFields,
-		palette_max_size: u8,
-		delta_palette_max_predictor_size: u8,
-		predictor_palette_size: u8,
-		predictor_palette_entries: [[u16; 128usize]; 3usize],
-		pps_act_y_qp_offset_plus5: i8,
-		pps_act_cb_qp_offset_plus5: i8,
-		pps_act_cr_qp_offset_plus3: i8,
-	) -> Self {
-		let screen_content_pic_fields = screen_content_pic_fields.0;
-
-		Self(Box::new(bindings::VAPictureParameterBufferHEVCScc {
-			screen_content_pic_fields,
-			palette_max_size,
-			delta_palette_max_predictor_size,
-			predictor_palette_size,
-			predictor_palette_entries,
-			pps_act_y_qp_offset_plus5,
-			pps_act_cb_qp_offset_plus5,
-			pps_act_cr_qp_offset_plus3,
-		}))
-	}
-
-	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VAPictureParameterBufferHEVCScc {
-		self.0.as_mut()
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VAPictureParameterBufferHEVCScc {
-		self.0.as_ref()
-	}
 }
 
 /// Wrapper over the `long_slice_flags` bindgen field in `VASliceParameterBufferHEVC`.
@@ -465,11 +273,6 @@ impl HevcLongSliceFlags {
 				_bitfield_1,
 			},
 		})
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&mut self) -> &bindings::_VASliceParameterBufferHEVC__bindgen_ty_1 {
-		&self.0
 	}
 }
 
@@ -558,76 +361,6 @@ impl SliceParameterBufferHEVC {
 	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VASliceParameterBufferHEVC {
 		self.0.as_mut()
 	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VASliceParameterBufferHEVC {
-		self.0.as_ref()
-	}
-}
-
-/// Wrapper over the `slice_ext_flags` bindgen field in `VASliceParameterBufferHEVCRext`.
-pub struct HevcSliceExtFlags(bindings::_VASliceParameterBufferHEVCRext__bindgen_ty_1);
-
-impl HevcSliceExtFlags {
-	/// Creates the bindgen field
-	pub fn new(cu_chroma_qp_offset_enabled_flag: u32, use_integer_mv_flag: u32) -> Self {
-		let _bitfield_1 = bindings::_VASliceParameterBufferHEVCRext__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			cu_chroma_qp_offset_enabled_flag,
-			use_integer_mv_flag,
-			0,
-		);
-
-		Self(bindings::_VASliceParameterBufferHEVCRext__bindgen_ty_1 {
-			bits: bindings::_VASliceParameterBufferHEVCRext__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&mut self) -> &bindings::_VASliceParameterBufferHEVCRext__bindgen_ty_1 {
-		&self.0
-	}
-}
-
-/// A wrapper over `VASliceParameterBufferHEVCRext` FFI type
-pub struct SliceParameterBufferHEVCRext(Box<bindings::VASliceParameterBufferHEVCRext>);
-
-impl SliceParameterBufferHEVCRext {
-	/// Creates the wrapper
-	pub fn new(
-		luma_offset_l0: [i16; 15usize],
-		chroma_offset_l0: [[i16; 2usize]; 15usize],
-		luma_offset_l1: [i16; 15usize],
-		chroma_offset_l1: [[i16; 2usize]; 15usize],
-		slice_ext_flags: &HevcSliceExtFlags,
-		slice_act_y_qp_offset: i8,
-		slice_act_cb_qp_offset: i8,
-		slice_act_cr_qp_offset: i8,
-	) -> Self {
-		let slice_ext_flags = slice_ext_flags.0;
-
-		Self(Box::new(bindings::VASliceParameterBufferHEVCRext {
-			luma_offset_l0,
-			ChromaOffsetL0: chroma_offset_l0,
-			luma_offset_l1,
-			ChromaOffsetL1: chroma_offset_l1,
-			slice_ext_flags,
-			slice_act_y_qp_offset,
-			slice_act_cb_qp_offset,
-			slice_act_cr_qp_offset,
-		}))
-	}
-
-	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VASliceParameterBufferHEVCRext {
-		self.0.as_mut()
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VASliceParameterBufferHEVCRext {
-		self.0.as_ref()
-	}
 }
 
 /// A wrapper over `VAIQMatrixBufferHEVC` FFI type
@@ -656,11 +389,6 @@ impl IQMatrixBufferHEVC {
 
 	pub(crate) fn inner_mut(&mut self) -> &mut bindings::VAIQMatrixBufferHEVC {
 		self.0.as_mut()
-	}
-
-	/// Returns the inner FFI type. Useful for testing purposes.
-	pub fn inner(&self) -> &bindings::VAIQMatrixBufferHEVC {
-		self.0.as_ref()
 	}
 }
 
@@ -710,42 +438,6 @@ impl HEVCEncSeqFields {
 
 #[derive(Default)]
 pub struct HevcEncVuiFields(bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_2);
-
-impl HevcEncVuiFields {
-	pub fn new(
-		aspect_ratio_info_present_flag: u32,
-		neutral_chroma_indication_flag: u32,
-		field_seq_flag: u32,
-		vui_timing_info_present_flag: u32,
-		bitstream_restriction_flag: u32,
-		tiles_fixed_structure_flag: u32,
-		motion_vectors_over_pic_boundaries_flag: u32,
-		restricted_ref_pic_lists_flag: u32,
-		log2_max_mv_length_horizontal: u32,
-		log2_max_mv_length_vertical: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1::new_bitfield_1(
-			aspect_ratio_info_present_flag,
-			neutral_chroma_indication_flag,
-			field_seq_flag,
-			vui_timing_info_present_flag,
-			bitstream_restriction_flag,
-			tiles_fixed_structure_flag,
-			motion_vectors_over_pic_boundaries_flag,
-			restricted_ref_pic_lists_flag,
-			log2_max_mv_length_horizontal,
-			log2_max_mv_length_vertical,
-		);
-
-		Self(bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_2 {
-			bits: bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-				__bindgen_padding_0: Default::default(),
-			},
-		})
-	}
-}
 
 pub struct HevcEncSeqSccFields(bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_3);
 

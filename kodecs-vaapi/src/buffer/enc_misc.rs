@@ -57,10 +57,6 @@ impl EncMiscParameterFrameRate {
 		))
 	}
 
-	pub fn inner(&self) -> &MiscEncParamBuffer<bindings::VAEncMiscParameterFrameRate> {
-		&self.0
-	}
-
 	pub(crate) fn inner_mut(&mut self) -> &mut MiscEncParamBuffer<bindings::VAEncMiscParameterFrameRate> {
 		&mut self.0
 	}
@@ -139,83 +135,7 @@ impl EncMiscParameterRateControl {
 		))
 	}
 
-	pub fn inner(&self) -> &MiscEncParamBuffer<bindings::VAEncMiscParameterRateControl> {
-		&self.0
-	}
-
 	pub(crate) fn inner_mut(&mut self) -> &mut MiscEncParamBuffer<bindings::VAEncMiscParameterRateControl> {
-		&mut self.0
-	}
-}
-
-#[derive(Default)]
-pub struct EncMiscParameterMaxSliceSize(Box<MiscEncParamBuffer<bindings::VAEncMiscParameterMaxSliceSize>>);
-
-impl EncMiscParameterMaxSliceSize {
-	pub fn new(max_slice_size: u32) -> Self {
-		Self(MiscEncParamBuffer::new_boxed(
-			bindings::VAEncMiscParameterType::VAEncMiscParameterTypeMaxFrameSize,
-			bindings::VAEncMiscParameterMaxSliceSize {
-				max_slice_size,
-				..Default::default()
-			},
-		))
-	}
-
-	pub fn inner(&self) -> &MiscEncParamBuffer<bindings::VAEncMiscParameterMaxSliceSize> {
-		&self.0
-	}
-
-	pub(crate) fn inner_mut(&mut self) -> &mut MiscEncParamBuffer<bindings::VAEncMiscParameterMaxSliceSize> {
-		&mut self.0
-	}
-}
-
-#[derive(Default)]
-pub struct EncMiscParameterBufferMaxFrameSize(Box<MiscEncParamBuffer<bindings::VAEncMiscParameterBufferMaxFrameSize>>);
-
-impl EncMiscParameterBufferMaxFrameSize {
-	pub fn new(max_frame_size: u32) -> Self {
-		Self(MiscEncParamBuffer::new_boxed(
-			bindings::VAEncMiscParameterType::VAEncMiscParameterTypeMaxFrameSize,
-			bindings::VAEncMiscParameterBufferMaxFrameSize {
-				type_: bindings::VAEncMiscParameterType::VAEncMiscParameterTypeMaxFrameSize,
-				max_frame_size,
-				..Default::default()
-			},
-		))
-	}
-
-	pub fn inner(&self) -> &MiscEncParamBuffer<bindings::VAEncMiscParameterBufferMaxFrameSize> {
-		&self.0
-	}
-
-	pub(crate) fn inner_mut(&mut self) -> &mut MiscEncParamBuffer<bindings::VAEncMiscParameterBufferMaxFrameSize> {
-		&mut self.0
-	}
-}
-
-#[derive(Default)]
-pub struct EncMiscParameterSkipFrame(Box<MiscEncParamBuffer<bindings::VAEncMiscParameterSkipFrame>>);
-
-impl EncMiscParameterSkipFrame {
-	pub fn new(skip_frame_flag: u8, num_skip_frames: u8, size_skip_frames: u32) -> Self {
-		Self(MiscEncParamBuffer::new_boxed(
-			bindings::VAEncMiscParameterType::VAEncMiscParameterTypeSkipFrame,
-			bindings::VAEncMiscParameterSkipFrame {
-				skip_frame_flag,
-				num_skip_frames,
-				size_skip_frames,
-				..Default::default()
-			},
-		))
-	}
-
-	pub fn inner(&self) -> &MiscEncParamBuffer<bindings::VAEncMiscParameterSkipFrame> {
-		&self.0
-	}
-
-	pub(crate) fn inner_mut(&mut self) -> &mut MiscEncParamBuffer<bindings::VAEncMiscParameterSkipFrame> {
 		&mut self.0
 	}
 }
@@ -235,70 +155,7 @@ impl EncMiscParameterHRD {
 		))
 	}
 
-	pub fn inner(&self) -> &MiscEncParamBuffer<bindings::VAEncMiscParameterHRD> {
-		&self.0
-	}
-
 	pub(crate) fn inner_mut(&mut self) -> &mut MiscEncParamBuffer<bindings::VAEncMiscParameterHRD> {
-		&mut self.0
-	}
-}
-
-#[derive(Default)]
-pub struct EncMiscParameterBufferQualityLevel(Box<MiscEncParamBuffer<bindings::VAEncMiscParameterBufferQualityLevel>>);
-
-impl EncMiscParameterBufferQualityLevel {
-	pub fn new(quality_level: u32) -> Self {
-		Self(MiscEncParamBuffer::new_boxed(
-			bindings::VAEncMiscParameterType::VAEncMiscParameterTypeQualityLevel,
-			bindings::VAEncMiscParameterBufferQualityLevel {
-				quality_level,
-				..Default::default()
-			},
-		))
-	}
-
-	pub fn inner(&self) -> &MiscEncParamBuffer<bindings::VAEncMiscParameterBufferQualityLevel> {
-		&self.0
-	}
-
-	pub(crate) fn inner_mut(&mut self) -> &mut MiscEncParamBuffer<bindings::VAEncMiscParameterBufferQualityLevel> {
-		&mut self.0
-	}
-}
-
-#[derive(Default)]
-pub struct EncMiscParameterQuantization(Box<MiscEncParamBuffer<bindings::VAEncMiscParameterQuantization>>);
-
-impl EncMiscParameterQuantization {
-	pub fn new(disable_trellis: bool, enable_trellis_i: bool, enable_trellis_p: bool, enable_trellis_b: bool) -> Self {
-		let _bitfield_1 = bindings::_VAEncMiscParameterQuantization__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			disable_trellis as u32,
-			enable_trellis_i as u32,
-			enable_trellis_p as u32,
-			enable_trellis_b as u32,
-			Default::default(),
-		);
-
-		Self(MiscEncParamBuffer::new_boxed(
-			bindings::VAEncMiscParameterType::VAEncMiscParameterTypeQuantization,
-			bindings::VAEncMiscParameterQuantization {
-				quantization_flags: bindings::_VAEncMiscParameterQuantization__bindgen_ty_1 {
-					bits: bindings::_VAEncMiscParameterQuantization__bindgen_ty_1__bindgen_ty_1 {
-						_bitfield_align_1: Default::default(),
-						_bitfield_1,
-					},
-				},
-				..Default::default()
-			},
-		))
-	}
-
-	pub fn inner(&self) -> &MiscEncParamBuffer<bindings::VAEncMiscParameterQuantization> {
-		&self.0
-	}
-
-	pub(crate) fn inner_mut(&mut self) -> &mut MiscEncParamBuffer<bindings::VAEncMiscParameterQuantization> {
 		&mut self.0
 	}
 }
