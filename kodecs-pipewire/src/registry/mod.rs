@@ -10,7 +10,7 @@
 //! out [`global`](self::ListenerLocalBuilder::global) and [`global_remove`](self::ListenerLocalBuilder::global_remove) events to keep the client up to date with the changes. To mark the end of the initial
 //! burst of events, the client can use the [`Core::sync`](crate::core::Core::sync) method immediately after getting the registry from the core.
 //!
-//! A client can bind to a global object by using [`bind`](Registry::bind). This creates a client-side proxy that lets the
+//! A client can bind to a global object by using [`bind`](RegistryRc::bind). This creates a client-side proxy that lets the
 //! object emit events to the client and lets the client invoke methods on the object. See
 //! [`proxy`](crate::proxy).
 //!
@@ -118,7 +118,6 @@ pub struct Listener {
 	_registration: Registration<crate::sys::pw_registry_events, ListenerLocalCallbacks>,
 }
 
-
 impl<'a> ListenerLocalBuilder<'a> {
 	/// Set the registry `global` event callback of the listener.
 	///
@@ -188,7 +187,11 @@ impl<'a> ListenerLocalBuilder<'a> {
 		}
 
 		unsafe extern "C" fn registry_events_global_remove(data: *mut c_void, id: u32) {
-			unsafe { dispatch(data, |cbs: &ListenerLocalCallbacks| cbs.global_remove.as_ref().unwrap()(id)) }
+			unsafe {
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					cbs.global_remove.as_ref().unwrap()(id)
+				})
+			}
 		}
 
 		let e = unsafe {

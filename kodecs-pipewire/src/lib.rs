@@ -12,6 +12,12 @@ the rest of the API matches upstream's, minus its `thread_loop` module and with 
 `Cow<str>` daemon strings in `core::Info` and `node::NodeState::Error`. Loading needs
 libpipewire 0.3.50 or newer.
 
+Unlike upstream, safe code cannot cause a use-after-free, data race, or null dereference:
+listeners may outlive their objects and drop themselves from their callbacks, stream
+callbacks are `Fn` over shared user data, buffers dequeue only inside the `process`
+callback, proxies hold their core, property getters return copies, and streams refuse
+PipeWire's `RT_PROCESS` flag.
+
 ```no_run
 use kodecs_pipewire::{context::ContextRc, main_loop::MainLoopRc};
 

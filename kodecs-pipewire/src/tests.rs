@@ -374,7 +374,9 @@ fn video_stream_negotiates_and_flows() {
 					let mainloop = mainloop.upgrade().unwrap();
 					refused.set(Some((
 						panics(&|| drop(stream.disconnect())),
-						panics(&|| drop(mainloop.loop_().iterate(Timeout::None))),
+						panics(&|| {
+							mainloop.loop_().iterate(Timeout::None);
+						}),
 					)));
 				}
 			}
@@ -670,8 +672,12 @@ fn callbacks_drop_their_own_listener() {
 			.register(),
 	);
 
-	let stream = StreamRc::new(core.clone(), "kodecs-self-drop", properties! { *keys::MEDIA_TYPE => "Video" })
-		.unwrap();
+	let stream = StreamRc::new(
+		core.clone(),
+		"kodecs-self-drop",
+		properties! { *keys::MEDIA_TYPE => "Video" },
+	)
+	.unwrap();
 	let stream_slot = Rc::new(RefCell::new(None));
 	*stream_slot.borrow_mut() = Some(
 		stream
@@ -714,7 +720,10 @@ fn callbacks_drop_their_own_listener() {
 			}
 		}
 	});
-	timer.update_timer(Some(Duration::from_millis(1)), None).into_result().unwrap();
+	timer
+		.update_timer(Some(Duration::from_millis(1)), None)
+		.into_result()
+		.unwrap();
 	*timer_slot.borrow_mut() = Some(timer);
 	run(&mainloop);
 	let mut survived = survived.take();
@@ -760,7 +769,9 @@ fn unconnected_stream_has_no_node() {
 	));
 	unconnected(&stream);
 
-	stream.connect(Direction::Input, None, StreamFlags::DRIVER, &mut []).unwrap();
+	stream
+		.connect(Direction::Input, None, StreamFlags::DRIVER, &mut [])
+		.unwrap();
 	assert!(stream.is_driving());
 	stream.disconnect().unwrap();
 	unconnected(&stream);
@@ -776,7 +787,10 @@ fn properties_are_snapshots() {
 	let value = props.get("kodecs.snapshot").unwrap();
 	context.update_properties(properties! { "kodecs.snapshot" => "kodecs-snapshot-new-value" }.dict());
 	assert_eq!(value, OLD);
-	assert_eq!(context.properties().get("kodecs.snapshot"), Some("kodecs-snapshot-new-value"));
+	assert_eq!(
+		context.properties().get("kodecs.snapshot"),
+		Some("kodecs-snapshot-new-value")
+	);
 
 	// Connecting overwrites `node.async`.
 	let core = connect(&daemon, &context);
@@ -788,7 +802,9 @@ fn properties_are_snapshots() {
 	.unwrap();
 	let props = stream.properties();
 	let value = props.get("node.async").unwrap();
-	stream.connect(Direction::Input, None, StreamFlags::empty(), &mut []).unwrap();
+	stream
+		.connect(Direction::Input, None, StreamFlags::empty(), &mut [])
+		.unwrap();
 	assert_eq!(value, OLD);
 	assert_eq!(stream.properties().get("node.async"), Some("true"));
 }

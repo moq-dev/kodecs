@@ -77,10 +77,11 @@ unsafe extern "C" fn unlinked(hook: *mut spa_hook) {
 	unsafe { (*hook).link = mem::zeroed() };
 }
 
-/// Run `f` on the callbacks a hook registered, keeping them alive even if `f` drops their listener.
+/// Run `f` on the callbacks behind a hook's or loop source's data pointer, keeping them alive
+/// even if `f` drops the listener or source that owns them.
 ///
 /// # Safety
-/// `data` must be the data pointer a live [`Registration<_, C>`] registered.
+/// `data` must be [`Rc::as_ptr`] of an `Rc<C>` that a live [`Registration`] or loop source holds.
 pub(crate) unsafe fn dispatch<C, R>(data: *mut c_void, f: impl FnOnce(&C) -> R) -> R {
 	let data = data.cast_const().cast::<C>();
 	// SAFETY: the registration's `Rc` holds a strong count, so this adds one for the dispatch.

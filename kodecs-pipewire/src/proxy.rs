@@ -297,7 +297,11 @@ impl<'a> ProxyListenerLocalBuilder<'a> {
 		}
 
 		unsafe extern "C" fn proxy_bound(data: *mut c_void, global_id: u32) {
-			unsafe { dispatch(data, |cbs: &ListenerLocalCallbacks| cbs.bound.as_ref().unwrap()(global_id)) }
+			unsafe {
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					cbs.bound.as_ref().unwrap()(global_id)
+				})
+			}
 		}
 
 		unsafe extern "C" fn proxy_removed(data: *mut c_void) {
@@ -311,7 +315,9 @@ impl<'a> ProxyListenerLocalBuilder<'a> {
 		unsafe extern "C" fn proxy_error(data: *mut c_void, seq: i32, res: i32, message: *const c_char) {
 			unsafe {
 				let message = crate::lossy(message);
-				dispatch(data, |cbs: &ListenerLocalCallbacks| cbs.error.as_ref().unwrap()(seq, res, &message))
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					cbs.error.as_ref().unwrap()(seq, res, &message)
+				})
 			}
 		}
 
