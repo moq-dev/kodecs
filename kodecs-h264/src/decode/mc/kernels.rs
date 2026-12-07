@@ -159,14 +159,22 @@ pub mod portable {
 		by_width!(hv_w, w, dst, dst_stride, src, origin, src_stride, h)
 	}
 
-	/// `dst = (a + b + 1) >> 1` over `h` rows of `w`, with `a` and `b` 16 apart.
-	pub fn average(dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: usize) {
+	fn average_w<const W: usize>(dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], h: usize) {
 		for y in 0..h {
-			let out = &mut dst[y * dst_stride..y * dst_stride + w];
-			let (a, b) = (&a[16 * y..16 * y + w], &b[16 * y..16 * y + w]);
-			for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
-				*o = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
+			let out = row_mut::<W>(dst, y * dst_stride);
+			let (a, b) = (row::<W>(a, 16 * y), row::<W>(b, 16 * y));
+			for x in 0..W {
+				out[x] = ((u16::from(a[x]) + u16::from(b[x]) + 1) >> 1) as u8;
 			}
+		}
+	}
+
+	/// `dst = (a + b + 1) >> 1` over `h` rows of `w`, with `a` and `b` 16 apart: luma's widths,
+	/// and chroma's 2.
+	pub fn average(dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: usize) {
+		match w {
+			2 => average_w::<2>(dst, dst_stride, a, b, h),
+			w => by_width!(average_w, w, dst, dst_stride, a, b, h),
 		}
 	}
 }

@@ -24,6 +24,19 @@ struct Weights {
 	o: [i32; 2],
 }
 
+impl Weights {
+	/// Whether list `l` alone weights each sample to itself: 8-218 and 8-219 with `w` of
+	/// `2^logWD` and no offset, as a reference without explicit weights gets.
+	fn identity(&self, l: usize) -> bool {
+		self.w[l] == 1 << self.log_wd && self.o[l] == 0
+	}
+
+	/// Whether both lists' weights reduce 8-220 to the default average, 8-221.
+	fn average(&self) -> bool {
+		self.identity(0) && self.identity(1)
+	}
+}
+
 /// `MinPositive` (8-140).
 fn min_positive(x: i32, y: i32) -> i32 {
 	if x >= 0 && y >= 0 { x.min(y) } else { x.max(y) }
@@ -344,6 +357,15 @@ impl<'a> Slice<'a> {
 	/// Predicts the direct 8x8 blocks of `blocks` from their motion: whole, under
 	/// `direct_8x8_inference_flag`, where every 4x4 block shares it, or block by block.
 	pub(super) fn predict_direct(&mut self, addr: usize, motion: &Motion, blocks: [bool; 4]) -> Result<(), Error> {
+		// One motion throughout, as spatial direct prediction mostly gives, predicts as one
+		// block: interpolation works sample by sample, whatever the block's size.
+		if blocks == [true; 4]
+			&& motion.ref_idx.iter().all(|r| r.iter().all(|&i| i == r[0]))
+			&& motion.mv.iter().all(|mv| mv.iter().all(|&v| v == mv[0]))
+		{
+			let ref_idx = [motion.ref_idx[0][0], motion.ref_idx[1][0]];
+			return self.predict(addr, 0, 0, 4, 4, ref_idx, [motion.mv[0][0], motion.mv[1][0]]);
+		}
 		for b8 in (0..4).filter(|&b8| blocks[b8]) {
 			let (bx, by) = (2 * (b8 % 2), 2 * (b8 / 2));
 			let ref_idx = [motion.ref_idx[0][b8], motion.ref_idx[1][b8]];
@@ -477,13 +499,8 @@ impl<'a> Slice<'a> {
 						bh,
 						mv[l],
 					);
-					if let Some(weights) = &weights {
-						let wt = weights[c];
-						for row in 0..bh {
-							for p in &mut plane.data[at + row * stride..at + row * stride + bw] {
-								*p = weight1(*p, wt.w[l], wt.o[l], wt.log_wd);
-							}
-						}
+					if let Some(wt) = weights.map(|w| w[c]).filter(|wt| !wt.identity(l)) {
+						by_width(bw, |w| weight1(w, &mut plane.data[at..], stride, bh, wt, l));
 					}
 				}
 			}
@@ -501,22 +518,9 @@ impl<'a> Slice<'a> {
 					let plane = &mut self.pic.planes[c];
 					let stride = plane.stride;
 					let at = (by + PAD) * stride + bx + PAD;
-					for row in 0..bh {
-						let out = &mut plane.data[at + row * stride..at + row * stride + bw];
-						let (a, b) = (&p0[16 * row..16 * row + bw], &p1[16 * row..16 * row + bw]);
-						match &weights {
-							None => {
-								for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
-									*o = ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
-								}
-							}
-							Some(weights) => {
-								let wt = weights[c];
-								for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
-									*o = weight2(a, b, wt);
-								}
-							}
-						}
+					match weights.map(|w| w[c]).filter(|wt| !wt.average()) {
+						None => mc::kernels::portable::average(&mut plane.data[at..], stride, &p0, &p1, bw, bh),
+						Some(wt) => by_width(bw, |w| weight2(w, &mut plane.data[at..], stride, &p0, &p1, bh, wt)),
 					}
 				}
 			}
@@ -632,22 +636,48 @@ pub(in crate::decode) fn chroma(
 	}
 }
 
-/// One list's explicitly weighted sample (8-218, 8-219).
-fn weight1(p: u8, w: i32, o: i32, log_wd: u32) -> u8 {
-	let p = i32::from(p);
-	let v = if log_wd >= 1 {
-		((p * w + (1 << (log_wd - 1))) >> log_wd) + o
-	} else {
-		p * w + o
-	};
-	v.clamp(0, 255) as u8
+/// Calls `f` with the block width `w` a constant in each arm, so once `f` is inlined each row is
+/// a fixed-length loop the compiler vectorizes.
+#[inline(always)]
+fn by_width(w: usize, f: impl FnOnce(usize)) {
+	match w {
+		16 => f(16),
+		8 => f(8),
+		4 => f(4),
+		2 => f(2),
+		w => unreachable!("no {w}-wide block"),
+	}
 }
 
-/// Two lists' weighted sample (8-220).
-fn weight2(a: u8, b: u8, wt: Weights) -> u8 {
-	let v = ((i32::from(a) * wt.w[0] + i32::from(b) * wt.w[1] + (1 << wt.log_wd)) >> (wt.log_wd + 1))
-		+ ((wt.o[0] + wt.o[1] + 1) >> 1);
-	v.clamp(0, 255) as u8
+/// List `l`'s explicitly weighted samples (8-218, 8-219), in place over `h` rows of `w` from
+/// `data[0]`, `stride` apart.
+#[inline(always)]
+fn weight1(w: usize, data: &mut [u8], stride: usize, h: usize, wt: Weights, l: usize) {
+	// With logWD 0 the rounding term is 0 and the shift nothing, so one expression serves both.
+	let round = (1 << wt.log_wd) >> 1;
+	let (scale, offset) = (wt.w[l], wt.o[l]);
+	for row in 0..h {
+		for p in &mut data[row * stride..row * stride + w] {
+			*p = (((i32::from(*p) * scale + round) >> wt.log_wd) + offset).clamp(0, 255) as u8;
+		}
+	}
+}
+
+/// Two lists' weighted samples (8-220) of `a` and `b`, rows 16 apart, into `h` rows of `w` from
+/// `data[0]`, `stride` apart.
+#[inline(always)]
+#[allow(clippy::too_many_arguments, reason = "a block's geometry and its weights")]
+fn weight2(w: usize, data: &mut [u8], stride: usize, a: &[u8; 256], b: &[u8; 256], h: usize, wt: Weights) {
+	let round = 1 << wt.log_wd;
+	let offset = (wt.o[0] + wt.o[1] + 1) >> 1;
+	for row in 0..h {
+		let out = &mut data[row * stride..row * stride + w];
+		let (a, b) = (&a[16 * row..16 * row + w], &b[16 * row..16 * row + w]);
+		for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+			let v = ((i32::from(a) * wt.w[0] + i32::from(b) * wt.w[1] + round) >> (wt.log_wd + 1)) + offset;
+			*o = v.clamp(0, 255) as u8;
+		}
+	}
 }
 
 #[cfg(test)]
