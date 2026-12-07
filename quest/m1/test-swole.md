@@ -45,6 +45,13 @@ Implementation:
   swole should handle itself. It also fuses clippy with warnings denied: drop
   `just check`'s separate clippy pass only if the fused one covers every
   target that pass lints.
+- The sandbox replaces `HOME`, clears `XDG_CACHE_HOME`, and denies reads
+  outside the workspace, so the conformance harnesses can't see the fixtures
+  `just fetch-tests` caches (`kodecs-h264-harness/src/inputs.rs` finds them
+  through `HOME`/`XDG_CACHE_HOME`, `kodecs-opus-harness/src/vectors.rs`
+  through a path embedded at build time). Prefer a way to expose that cache
+  read-only that swole supports (file an issue if it has none); until then,
+  run both harnesses in the `--no-sandbox` invocation.
 - Keep `#[ignore]` handling for the GPU and V4L2 recipes. Measure `just test`
   before and after on the same host, and file swole issues for what blocks
   adoption.
