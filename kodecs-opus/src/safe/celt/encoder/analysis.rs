@@ -38,48 +38,13 @@ pub(super) fn transient_analysis(
 	tone_freq: f32,
 	toneishness: f32,
 ) -> Transient {
-	// 6*64/x, trained on real data to minimize the average error.
-	const INV_TABLE: [u8; 128] = [
-		255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15, 15,
-		14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6,
-		6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-		4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
-	];
 	// Forward masking of 6.7 dB/ms, or 3.3 dB/ms at low bitrates, where coding transients
 	// risks unstable energy and partial collapse.
 	let forward_decay: f32 = if allow_weak_transients { 0.03125 } else { 0.0625 };
-	let len2 = len / 2;
-	let mut tmp = [[0.0f32; MAX_FRAME + OVERLAP]; 2];
-	let thresholds = match channels {
-		1 => {
-			let [only] = masking::<1>(input, len, forward_decay, &mut tmp);
-			[Some(only), None]
-		}
-		_ => {
-			let [first, second] = masking::<2>(input, len, forward_decay, &mut tmp);
-			[Some(first), Some(second)]
-		}
+	let (mut mask_metric, tf_chan) = match channels {
+		1 => mask_metric::<1>(input, len, forward_decay),
+		_ => mask_metric::<2>(input, len, forward_decay),
 	};
-	let mut mask_metric = 0;
-	let mut tf_chan = 0;
-	for (c, (tmp, (mean, max_e))) in tmp.iter().zip(thresholds.into_iter().flatten()).enumerate() {
-		// The frame energy is the geometric mean of the energy and half the max.
-		let mean = (f64::from(mean * max_e) * 0.5 * len2 as f64).sqrt() as f32;
-		let norm = len2 as f32 / (EPSILON + mean);
-		// The harmonic mean of the threshold over a quarter of the samples, skipping the
-		// unreliable edges.
-		let mut unmask = 0;
-		for &t in tmp[12..len2 - 5].iter().step_by(4) {
-			let id = math::floor_int(64.0 * norm * (t + EPSILON)).clamp(0, 127) as usize;
-			unmask += i32::from(INV_TABLE[id]);
-		}
-		// Compensate for the quarter of the samples and the table's factor of six.
-		let unmask = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
-		if unmask > mask_metric {
-			tf_chan = c;
-			mask_metric = unmask;
-		}
-	}
 	let mut transient = mask_metric > 200;
 	// Don't mistake a partial cycle of a very low tone for a transient.
 	if toneishness > 0.98 && tone_freq < 0.026 {
@@ -102,6 +67,42 @@ pub(super) fn transient_analysis(
 	}
 }
 
+/// The largest unmasking metric of the `C` channels of `len` samples in `input`, and the channel
+/// it came from.
+fn mask_metric<const C: usize>(input: &[f32], len: usize, forward_decay: f32) -> (i32, usize) {
+	// 6*64/x, trained on real data to minimize the average error.
+	const INV_TABLE: [u8; 128] = [
+		255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25, 23, 22, 21, 20, 19, 18, 17, 16, 16, 15, 15,
+		14, 13, 13, 12, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6,
+		6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+		4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
+	];
+	let len2 = len / 2;
+	let mut tmp = [[0.0f32; MAX_FRAME + OVERLAP]; C];
+	let thresholds = masking::<C>(input, len, forward_decay, &mut tmp);
+	let mut mask_metric = 0;
+	let mut tf_chan = 0;
+	for (c, (tmp, (mean, max_e))) in tmp.iter().zip(thresholds).enumerate() {
+		// The frame energy is the geometric mean of the energy and half the max.
+		let mean = (f64::from(mean * max_e) * 0.5 * len2 as f64).sqrt() as f32;
+		let norm = len2 as f32 / (EPSILON + mean);
+		// The harmonic mean of the threshold over a quarter of the samples, skipping the
+		// unreliable edges.
+		let mut unmask = 0;
+		for &t in tmp[12..len2 - 5].iter().step_by(4) {
+			let id = math::floor_int(64.0 * norm * (t + EPSILON)).clamp(0, 127) as usize;
+			unmask += i32::from(INV_TABLE[id]);
+		}
+		// Compensate for the quarter of the samples and the table's factor of six.
+		let unmask = 64 * unmask * 4 / (6 * (len2 as i32 - 17));
+		if unmask > mask_metric {
+			tf_chan = c;
+			mask_metric = unmask;
+		}
+	}
+	(mask_metric, tf_chan)
+}
+
 /// The masking threshold of each of the `C` channels of `len` samples in `input`, high-passed
 /// and smoothed by forward then backward masking into the first `len / 2` samples of `tmp`,
 /// with each channel's energy and the threshold's maximum.
@@ -112,7 +113,7 @@ fn masking<const C: usize>(
 	input: &[f32],
 	len: usize,
 	forward_decay: f32,
-	tmp: &mut [[f32; MAX_FRAME + OVERLAP]; 2],
+	tmp: &mut [[f32; MAX_FRAME + OVERLAP]; C],
 ) -> [(f32, f32); C] {
 	let len2 = len / 2;
 	// High-pass filter: (1 - 2*z^-1 + z^-2) / (1 - z^-1 + .5*z^-2).
@@ -127,7 +128,7 @@ fn masking<const C: usize>(
 			tmp[c][i] = y;
 		}
 	}
-	for tmp in &mut tmp[..C] {
+	for tmp in tmp.iter_mut() {
 		// The first few samples are bad, as the memory starts empty.
 		tmp[..12].fill(0.0);
 	}
