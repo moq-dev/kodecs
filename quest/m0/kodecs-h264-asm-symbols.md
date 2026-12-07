@@ -27,8 +27,10 @@ Settled (2026-12-07, `/quest-import` of
 Implementation:
 
 - Turn each kernel into an `#[unsafe(naked)] unsafe extern "sysv64" fn` whose
-  body is the existing assembly (`core::arch::naked_asm!`), keeping the
-  `CONSTANTS`/`TAP6` macros. Rust mangles naked functions per crate version, so
+  body is the existing assembly (`core::arch::naked_asm!`). The assembler
+  macros (`CONSTANTS`, `TAP6`, `STORE_HALF`) can't be defined in each of three
+  bodies in one object, so share them as Rust `macro_rules!` string fragments
+  (or `.purgem` them at the end of each body). Rust mangles naked functions per crate version, so
   no global symbol remains. Naked functions are stable since Rust 1.88, below
   the libraries' 1.91 MSRV. Keep the `cfg` that hides them from Kani.
 - Only one side has to change: 0.4.2's mangled names no longer clash with

@@ -21,9 +21,14 @@ Evidence from `swole sim` on the `opus` bench at `afba871`
 Give the CELT decoder a scratch buffer it owns and pass `&mut [Cpx]` into
 `backward`, so nothing is zeroed per call (no `unsafe`/`MaybeUninit`). Have
 multistream parse its elementary packets as byte ranges into a buffer the
-`Decoder` keeps beside `self.scratch`, sized when it is built. Confirm the
-change with `swole sim` against the base on the `opus` bench (cycles down,
-allocations 0); `kodecs-opus-harness` checks bit-exactness.
+`Decoder` keeps beside `self.scratch`. Size both, and the PCM `self.scratch`
+that grows lazily today, for the largest packet when the `Decoder` is built,
+so the first packet and a larger one after a smaller one allocate nothing
+either. Check `safe/decoder.rs`'s per-call `[0.0; MAX_10_MS_STEREO]` for the
+same zeroing cost. Confirm with `swole sim` against the base on the `opus`
+bench (cycles down, allocations 0), plus a test that counts allocations on a
+first decode and on a larger packet after a smaller one;
+`kodecs-opus-harness` checks bit-exactness.
 
 ## Closes
 
