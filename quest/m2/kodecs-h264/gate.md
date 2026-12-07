@@ -2,10 +2,10 @@
 
 ## Goal
 
-Once `kodecs-h264` encodes and Nightly swole gating is live, fail Nightly when
+Once Nightly swole gating is live, fail Nightly when
 `kodecs-h264`'s BD-rate (PSNR, SSIM, VMAF) or encoder speed/latency regresses
-against its own last accepted run within Nightly's runner budget. Non-goal:
-gating x264 or OpenH264 rows or benchmarking before an encoder exists.
+against its own last accepted run within Nightly's runner budget. Gate only
+the kodecs-h264 rows. Report x264 and OpenH264 for comparison.
 
 ## Plan
 

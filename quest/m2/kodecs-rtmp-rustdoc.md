@@ -8,11 +8,11 @@ exports through rustdoc.
 
 ## Plan
 
-The docs audit found 150 missing-docs warnings on the handwritten API. Start
-with `RUSTDOCFLAGS="--force-warn missing_docs" cargo doc -p kodecs-rtmp --no-deps
---all-features --locked` in the Nix dev shell. Inventory the exports again after
-the API changes proposed by the [code audit](https://github.com/moq-dev/kodecs/pull/23),
-then enable `missing_docs` for the remaining API.
+The docs audit found 150 missing-docs warnings on the handwritten API before
+the 0.2 trim. Take a fresh inventory with `RUSTDOCFLAGS="--force-warn missing_docs"
+cargo doc -p kodecs-rtmp --no-deps --all-features --locked` in the Nix dev shell,
+then enable `missing_docs` for the current API.
+[RTMP trim](https://github.com/moq-dev/kodecs/pull/83)
 
 ## Required
 
