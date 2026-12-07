@@ -58,7 +58,12 @@ Implementation notes:
   `ServerSessionEvent::UnhandleableAmf0Data`,
   `ClientSessionEvent::UnhandleableAmf0Data`, and `kodecs-rtmp/src/lib.rs` to
   match (removing the "already validated as AMF0" guarantee and the type-15
-  source on `DataReceived`).
+  source on `DataReceived`), and note both behavior changes in the release
+  notes: `DataReceived` keeps its signature but no longer carries type-15 data,
+  and type-18 payloads are no longer AMF0-validated.
+- Update the existing server nesting-limit test: keep the session
+  `MaxDepthExceeded` assertions for command types 17 and 20, and assert
+  `MaxDepthExceeded` via `MessagePayload::amf0()` for data types 15 and 18.
 - Add unit tests for both `ServerSession` and `ClientSession` covering type-18
   data with unsupported AMF0 markers (Date `0x0B`, LongString `0x0C`) and
   malformed bytes, type-15 data (including AMF3 bytes that also decode as AMF0, such as `01 01`,
