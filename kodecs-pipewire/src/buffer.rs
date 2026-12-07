@@ -28,26 +28,36 @@ pub(crate) fn assert_none_dequeued(action: &str) {
 ///
 /// Its planes, chunks, and mapped bytes stay valid for the whole borrow: it cannot leave the
 /// callback, a stream dropped in the callback is destroyed after it, and while the buffer lives
-/// this thread panics rather than disconnect or mutate a stream, or run a loop.
+/// this thread panics rather than disconnect or mutate a stream, or run a loop. Forgetting it
+/// with [`std::mem::forget`] leaves those calls panicking on this thread for good.
 pub struct Buffer<'s> {
 	buf: NonNull<crate::sys::pw_buffer>,
 
 	/// In Pipewire, buffers are owned by the stream that generated them.
 	/// This reference ensures that this rule is respected.
 	stream: &'s Stream,
+	/// Whether the planes are mapped writable, which only an output stream's are.
+	writable: bool,
 }
 
 impl Buffer<'_> {
 	/// # Safety
 	/// `buf` must be NULL or dequeued from `stream` and not queued back, and the returned buffer
-	/// must not outlive the callback it was dequeued in.
-	pub(crate) unsafe fn from_raw(buf: *mut crate::sys::pw_buffer, stream: &Stream) -> Option<Buffer<'_>> {
+	/// must not outlive the callback it was dequeued in. `writable` planes must be mapped writable.
+	pub(crate) unsafe fn from_raw(
+		buf: *mut crate::sys::pw_buffer,
+		stream: &Stream,
+		writable: bool,
+	) -> Option<Buffer<'_>> {
 		let buf = NonNull::new(buf)?;
 		DEQUEUED.set(DEQUEUED.get() + 1);
-		Some(Buffer { buf, stream })
+		Some(Buffer { buf, stream, writable })
 	}
 
 	fn spa(&mut self) -> Option<&mut crate::spa::buffer::Buffer> {
+		if !self.writable {
+			return None;
+		}
 		let buffer = unsafe { self.buf.as_ref().buffer };
 		// SAFETY: libpipewire's buffers stay mapped and dequeued, so exclusively ours, while
 		// this borrows them, and keep chunks apart from mappings.
@@ -64,7 +74,7 @@ impl Buffer<'_> {
 		unsafe { &*buffer.cast::<crate::spa::buffer::Buffer>() }.datas()
 	}
 
-	/// Mutably borrow the mapped bytes of writable plane `index`.
+	/// Mutably borrow the mapped bytes of writable plane `index`, `None` on an input stream.
 	///
 	/// Planes can share memory, such as NV12's two planes in one `MemFd`, so only one is
 	/// borrowed at a time:
@@ -94,7 +104,8 @@ impl Buffer<'_> {
 		self.spa()?.data_mut(index)
 	}
 
-	/// Mutably borrow the chunk of plane `index`, which says where its valid bytes lie.
+	/// Mutably borrow the chunk of plane `index`, which says where its valid bytes lie, `None` on
+	/// an input stream.
 	pub fn chunk_mut(&mut self, index: usize) -> Option<&mut Chunk> {
 		self.spa()?.chunk_mut(index)
 	}

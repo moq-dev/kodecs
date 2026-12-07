@@ -10,7 +10,7 @@ use crate::spa::sys::spa_hook;
 /// object is held by a reference so its hook list outlives the hook, and an object that cleans
 /// its list on destroy, such as a stream, marks the hook unlinked through `removed`.
 pub(crate) struct Registration<E, C> {
-	hook: Box<spa_hook>,
+	hook: Box<Hook>,
 	// Read by PipeWire through the hook until it is unlinked.
 	_events: Box<E>,
 	// Shared with every dispatch in progress, so a callback dropping its own listener keeps running.
@@ -33,17 +33,24 @@ impl<E, C> Registration<E, C> {
 		proxy: Option<NonNull<crate::sys::pw_proxy>>,
 		add: impl FnOnce(*mut spa_hook, *const E, *mut c_void),
 	) -> Self {
-		// SAFETY: the zeroed hook is an unlinked one, and `add` links it at its stable heap address.
-		let mut hook: Box<spa_hook> = Box::new(unsafe { mem::zeroed() });
+		// SAFETY: a zeroed hook is an unlinked one, and `add` links it at its stable heap address.
+		let mut hook = Box::new(Hook {
+			hook: unsafe { mem::zeroed() },
+			owner_removed: None,
+			owner_priv: std::ptr::null_mut(),
+		});
 		let events = Box::new(events);
 		let callbacks = Rc::new(callbacks);
 		if let Some(proxy) = proxy {
 			// SAFETY: the caller passes a live proxy, released in `Drop`.
 			unsafe { crate::loaded().pw_proxy_ref(proxy.as_ptr()) };
 		}
-		add(&mut *hook, &*events, Rc::as_ptr(&callbacks).cast_mut().cast());
-		// Linking zeroes the hook, so set this afterward. PipeWire calls it when an owner cleans its list.
-		hook.removed = Some(unlinked);
+		add(&mut hook.hook, &*events, Rc::as_ptr(&callbacks).cast_mut().cast());
+		// Linking zeroes the hook, so set this afterward. PipeWire calls it when an owner cleans its
+		// list. An owner can set its own first, as a stream does to forget a cached `process`
+		// callback, so `unlinked` calls that one too.
+		hook.owner_removed = hook.hook.removed.replace(unlinked);
+		hook.owner_priv = hook.hook.priv_;
 		Self {
 			hook,
 			_events: events,
@@ -55,7 +62,7 @@ impl<E, C> Registration<E, C> {
 	/// Whether the hook is still in its object's list.
 	#[cfg(test)]
 	pub(crate) fn linked(&self) -> bool {
-		!self.hook.link.prev.is_null()
+		!self.hook.hook.link.prev.is_null()
 	}
 }
 
@@ -63,7 +70,7 @@ impl<E, C> Drop for Registration<E, C> {
 	fn drop(&mut self) {
 		// SAFETY: the hook is either unlinked and zeroed by `unlinked`, or linked into a list kept
 		// alive by the proxy reference or by its live owner on this thread. Drop runs once.
-		unsafe { crate::spa::utils::hook::remove(&mut *self.hook) };
+		unsafe { crate::spa::utils::hook::remove(&mut self.hook.hook) };
 		if let Some(proxy) = self.proxy {
 			// SAFETY: the reference taken in `new`; the proxy frees only once every reference is gone.
 			unsafe { crate::loaded().pw_proxy_unref(proxy.as_ptr()) };
@@ -71,10 +78,29 @@ impl<E, C> Drop for Registration<E, C> {
 	}
 }
 
-/// Mark a hook its owner unlinked, so dropping its listener leaves the freed list alone.
+/// A hook with the `removed` callback its owner set, which [`unlinked`] replaces and calls.
+#[repr(C)]
+struct Hook {
+	// First, so `unlinked` finds the rest from the hook's address.
+	hook: spa_hook,
+	owner_removed: Option<unsafe extern "C" fn(*mut spa_hook)>,
+	owner_priv: *mut c_void,
+}
+
+/// Mark a hook unlinked, after running its owner's `removed`, so dropping its listener leaves
+/// the freed list alone. Runs once, whether the owner cleans its list or the listener drops.
 unsafe extern "C" fn unlinked(hook: *mut spa_hook) {
-	// SAFETY: PipeWire passes the live hook it just unlinked.
-	unsafe { (*hook).link = mem::zeroed() };
+	let hook = hook.cast::<Hook>();
+	// SAFETY: every hook with this callback is the first field of a live `Hook`, which PipeWire
+	// or `Registration::drop` just unlinked.
+	unsafe {
+		(*hook).hook.removed = None;
+		if let Some(removed) = (*hook).owner_removed.take() {
+			(*hook).hook.priv_ = (*hook).owner_priv;
+			removed(&mut (*hook).hook);
+		}
+		(*hook).hook.link = mem::zeroed();
+	}
 }
 
 /// Run `f` on the callbacks behind a hook's or loop source's data pointer, keeping them alive

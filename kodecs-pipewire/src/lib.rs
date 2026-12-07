@@ -117,10 +117,13 @@ pub fn init() {
 
 /// Deinitialize PipeWire, a no-op unless [`init`] initialized it.
 ///
+/// First destroys what owners dropped inside callbacks left for the next loop iteration.
+///
 /// # Safety
-/// Call at most once per process, once no PipeWire threads run and every
-/// PipeWire resource is released.
+/// Call at most once per process, outside every callback, once no PipeWire threads run and
+/// every PipeWire handle is dropped.
 pub unsafe fn deinit() {
+	teardown::drain();
 	if INITIALIZED.get().is_some() {
 		unsafe { loaded().pw_deinit() }
 	}

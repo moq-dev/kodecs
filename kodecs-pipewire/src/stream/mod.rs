@@ -23,36 +23,82 @@ use std::{
 enum Node {
 	/// `connect` is running and emitting events, and may not have created the node yet.
 	Connecting,
-	/// `connect` created the node, which `is_driving` and `trigger_process` dereference.
-	Created,
+	/// `connect` created the node, which `is_driving`, `trigger_process`, `flush`, and
+	/// `set_control` dereference. Only an output stream's planes are mapped writable.
+	Created { output: bool },
+	/// The stream is being destroyed, which disconnects it and emits events first.
+	Destroying,
 }
 
 thread_local! {
-	// Streams that are connecting or connected. Streams are !Send, so each lives on one
-	// thread's map.
+	// Streams that are connecting, connected, or being destroyed. Streams are !Send, so each
+	// lives on one thread's map.
 	static NODES: RefCell<HashMap<*mut crate::sys::pw_stream, Node>> = RefCell::default();
+	// Streams whose own callbacks are running on this thread, innermost last.
+	static CALLING: RefCell<Vec<*mut crate::sys::pw_stream>> = RefCell::default();
 }
 
 fn node(stream: *mut crate::sys::pw_stream) -> Option<Node> {
-	NODES.with_borrow(|nodes| nodes.get(&stream).copied())
+	// A thread-local owner dropping during thread exit can find the map gone, with nothing in it.
+	NODES
+		.try_with(|nodes| nodes.borrow().get(&stream).copied())
+		.ok()
+		.flatten()
 }
 
 fn set_node(stream: *mut crate::sys::pw_stream, node: Option<Node>) {
-	NODES.with_borrow_mut(|nodes| match node {
-		Some(node) => nodes.insert(stream, node),
-		None => nodes.remove(&stream),
+	let _ = NODES.try_with(|nodes| match node {
+		Some(node) => nodes.borrow_mut().insert(stream, node),
+		None => nodes.borrow_mut().remove(&stream),
 	});
 }
 
-/// Forget a stream's node, before `disconnect` or `destroy` frees it.
+/// Mark a stream as being destroyed, so its events cannot connect it again, until [`forget_node`].
+pub(crate) fn destroying(stream: *mut crate::sys::pw_stream) {
+	set_node(stream, Some(Node::Destroying));
+}
+
+/// Forget a stream's node, before `disconnect` frees it or after `destroy` has.
 pub(crate) fn forget_node(stream: *mut crate::sys::pw_stream) {
 	set_node(stream, None);
 }
 
-/// libpipewire's `EBUSY`, for a stream whose `connect` is still running.
+/// Whether one of this stream's own callbacks is running on this thread.
+fn calling(stream: *mut crate::sys::pw_stream) -> bool {
+	CALLING.with_borrow(|calling| calling.contains(&stream))
+}
+
+/// Marks one of a stream's callbacks running until dropped.
+struct Calling(*mut crate::sys::pw_stream);
+
+impl Calling {
+	fn enter(stream: *mut crate::sys::pw_stream) -> Self {
+		CALLING.with_borrow_mut(|calling| calling.push(stream));
+		Self(stream)
+	}
+}
+
+impl Drop for Calling {
+	fn drop(&mut self) {
+		CALLING.with_borrow_mut(|calling| {
+			let last = calling.iter().rposition(|&stream| stream == self.0);
+			calling.remove(last.expect("entered"));
+		});
+	}
+}
+
+/// libpipewire's `EBUSY`, for a stream that is busy connecting, connected, or emitting events.
 fn busy() -> Error {
 	crate::spa::utils::result::Error::new(libc::EBUSY).into()
 }
+
+/// `ENOTCONN`, for a call that needs the node `connect` creates.
+fn not_connected() -> Error {
+	crate::spa::utils::result::Error::new(libc::ENOTCONN).into()
+}
+
+/// The node loop libpipewire 1.x runs a stream's callbacks on: `main` unless properties pick another.
+const NODE_LOOP_CLASS: &str = "node.loop.class";
 
 mod box_;
 pub(crate) use box_::*;
@@ -227,7 +273,9 @@ impl Stream {
 	///
 	/// Fails with [`Error::UnsupportedFlags`] for flags [`StreamFlags`] does not define, such
 	/// as PipeWire's `RT_PROCESS`, which would run the `!Send` process callback on another thread.
-	/// Fails with `EBUSY` from a callback this call emits.
+	/// Fails with `ENOTSUP` for the same reason when the stream's properties, or PipeWire's
+	/// configuration, set `node.loop.class` to anything but `main`. Fails with `EBUSY` while
+	/// connected, from a callback this call emits, or while the stream is being destroyed.
 	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
@@ -243,9 +291,12 @@ impl Stream {
 		if !StreamFlags::all().contains(flags) {
 			return Err(Error::UnsupportedFlags);
 		}
-		let before = node(self.as_raw_ptr());
-		if before == Some(Node::Connecting) {
+		// libpipewire 0.3 builds a second node over a connected stream's first.
+		if node(self.as_raw_ptr()).is_some() {
 			return Err(busy());
+		}
+		if !self.on_main_loop() {
+			return Err(unsupported_loop());
 		}
 		let mut raw = raw_pods(params);
 		// libpipewire emits events while it builds the node, and a callback disconnecting
@@ -263,10 +314,35 @@ impl Stream {
 		};
 
 		let r = SpaResult::from_c(r).into_sync_result();
-		// A failed connect, such as on a connected stream, leaves any node as it was.
-		set_node(self.as_raw_ptr(), if r.is_ok() { Some(Node::Created) } else { before });
-		r?;
+		if let Err(error) = r {
+			forget_node(self.as_raw_ptr());
+			return Err(error.into());
+		}
+		let output = direction == crate::spa::utils::Direction::Output;
+		set_node(self.as_raw_ptr(), Some(Node::Created { output }));
+		// PipeWire's `stream.rules` can change properties during `connect`. The node cannot run
+		// before the loop dispatches the daemon's replies, so disconnecting now is in time.
+		if !self.on_main_loop() {
+			forget_node(self.as_raw_ptr());
+			unsafe { crate::loaded().pw_stream_disconnect(self.as_raw_ptr()) };
+			return Err(unsupported_loop());
+		}
 		Ok(())
+	}
+
+	/// Whether libpipewire 1.x runs this stream's node, and so its callbacks, on the main loop.
+	fn on_main_loop(&self) -> bool {
+		self.properties()
+			.get(NODE_LOOP_CLASS)
+			.is_none_or(|class| class == "main")
+	}
+
+	/// Fail with `ENOTCONN` unless `connect` created the node.
+	fn require_node(&self) -> Result<(), Error> {
+		match node(self.as_raw_ptr()) {
+			Some(Node::Created { .. }) => Ok(()),
+			_ => Err(not_connected()),
+		}
 	}
 
 	/// Update Parameters
@@ -334,14 +410,15 @@ impl Stream {
 
 	/// Disconnect the stream
 	///
-	/// Fails with `EBUSY` from a callback [`connect`](Self::connect) emits, since libpipewire
-	/// goes on using the node it is building.
+	/// Fails with `EBUSY` from a callback [`connect`](Self::connect) emits, or from one of this
+	/// stream's own callbacks, since libpipewire goes on using the node after emitting them.
+	/// Dropping the stream's last owner there destroys it once the callback returns instead.
 	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`], which disconnecting would unmap.
 	pub fn disconnect(&self) -> Result<(), Error> {
 		assert_none_dequeued("disconnect a stream");
-		if node(self.as_raw_ptr()) == Some(Node::Connecting) {
+		if matches!(node(self.as_raw_ptr()), Some(Node::Connecting | Node::Destroying)) || calling(self.as_raw_ptr()) {
 			return Err(busy());
 		}
 		forget_node(self.as_raw_ptr());
@@ -378,20 +455,28 @@ impl Stream {
 	/// Flush the stream. When  `drain` is `true`, the `drained` callback will
 	/// be called when all data is played or recorded.
 	///
+	/// Fails with `ENOTCONN` until [`connect`](Self::connect) succeeds.
+	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
 	pub fn flush(&self, drain: bool) -> Result<(), Error> {
 		assert_none_dequeued("flush a stream");
+		// libpipewire 0.3 sends the flush to the node without checking it exists.
+		self.require_node()?;
 		let r = unsafe { crate::loaded().pw_stream_flush(self.as_raw_ptr(), drain) };
 
 		SpaResult::from_c(r).into_sync_result()?;
 		Ok(())
 	}
 
+	/// Fails with `ENOTCONN` until [`connect`](Self::connect) succeeds.
+	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
 	pub fn set_control(&self, id: u32, values: &[f32]) -> Result<(), Error> {
 		assert_none_dequeued("set a stream control");
+		// libpipewire 0.3 sets the control on the node without checking it exists.
+		self.require_node()?;
 		// PipeWire's debug log reads `values[0]` even when resetting with no values.
 		let reset = [0.0];
 		let storage = if values.is_empty() { &reset[..] } else { values };
@@ -440,8 +525,7 @@ impl Stream {
 	/// Whether the stream drives the graph, `false` until [`connect`](Self::connect) succeeds.
 	pub fn is_driving(&self) -> bool {
 		// PipeWire 1.x reads the node `connect` creates without checking it exists.
-		node(self.as_raw_ptr()) == Some(Node::Created)
-			&& unsafe { crate::loaded().pw_stream_is_driving(self.as_raw_ptr()) }
+		self.require_node().is_ok() && unsafe { crate::loaded().pw_stream_is_driving(self.as_raw_ptr()) }
 	}
 
 	/// Start a graph cycle, failing with `ENOTCONN` until [`connect`](Self::connect) succeeds.
@@ -451,9 +535,7 @@ impl Stream {
 	pub fn trigger_process(&self) -> Result<(), Error> {
 		assert_none_dequeued("trigger a stream");
 		// PipeWire 1.x reads the node `connect` creates without checking it exists.
-		if node(self.as_raw_ptr()) != Some(Node::Created) {
-			return Err(crate::spa::utils::result::Error::new(libc::ENOTCONN).into());
-		}
+		self.require_node()?;
 		let r = unsafe { crate::loaded().pw_stream_trigger_process(self.as_raw_ptr()) };
 
 		SpaResult::from_c(r).into_result()?;
@@ -482,6 +564,11 @@ impl Stream {
 			Ok(Time(time.assume_init()))
 		}
 	}
+}
+
+/// `ENOTSUP`, for a stream whose node would run off the main loop.
+fn unsupported_loop() -> Error {
+	crate::spa::utils::result::Error::new(libc::ENOTSUP).into()
 }
 
 /// The C array of pod pointers: `&Pod` is a fat pointer over the pod's bytes.
@@ -543,6 +630,7 @@ impl<D> ListenerLocalCallbacks<D> {
 		) {
 			unsafe {
 				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					let _calling = Calling::enter(state.stream.as_ptr());
 					let old = StreamState::from_raw(old, error);
 					let new = StreamState::from_raw(new, error);
 					state.state_changed.as_ref().unwrap()(state.stream(), &state.user_data, old, new)
@@ -557,6 +645,7 @@ impl<D> ListenerLocalCallbacks<D> {
 		) {
 			unsafe {
 				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					let _calling = Calling::enter(state.stream.as_ptr());
 					state.control_info.as_ref().unwrap()(state.stream(), &state.user_data, id, control)
 				})
 			}
@@ -570,6 +659,7 @@ impl<D> ListenerLocalCallbacks<D> {
 		) {
 			unsafe {
 				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					let _calling = Calling::enter(state.stream.as_ptr());
 					state.io_changed.as_ref().unwrap()(state.stream(), &state.user_data, id, area, size)
 				})
 			}
@@ -582,6 +672,7 @@ impl<D> ListenerLocalCallbacks<D> {
 		) {
 			unsafe {
 				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					let _calling = Calling::enter(state.stream.as_ptr());
 					let param = (!param.is_null()).then(|| crate::spa::pod::Pod::from_raw(param));
 					state.param_changed.as_ref().unwrap()(state.stream(), &state.user_data, id, param)
 				})
@@ -591,6 +682,7 @@ impl<D> ListenerLocalCallbacks<D> {
 		unsafe extern "C" fn on_add_buffer<D>(data: *mut os::raw::c_void, buffer: *mut crate::sys::pw_buffer) {
 			unsafe {
 				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					let _calling = Calling::enter(state.stream.as_ptr());
 					state.add_buffer.as_ref().unwrap()(state.stream(), &state.user_data, buffer)
 				})
 			}
@@ -599,6 +691,7 @@ impl<D> ListenerLocalCallbacks<D> {
 		unsafe extern "C" fn on_remove_buffer<D>(data: *mut os::raw::c_void, buffer: *mut crate::sys::pw_buffer) {
 			unsafe {
 				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					let _calling = Calling::enter(state.stream.as_ptr());
 					state.remove_buffer.as_ref().unwrap()(state.stream(), &state.user_data, buffer)
 				})
 			}
@@ -607,6 +700,7 @@ impl<D> ListenerLocalCallbacks<D> {
 		unsafe extern "C" fn on_process<D>(data: *mut os::raw::c_void) {
 			unsafe {
 				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					let _calling = Calling::enter(state.stream.as_ptr());
 					let process = Process { stream: state.stream() };
 					state.process.as_ref().unwrap()(&process, &state.user_data)
 				})
@@ -616,6 +710,7 @@ impl<D> ListenerLocalCallbacks<D> {
 		unsafe extern "C" fn on_drained<D>(data: *mut os::raw::c_void) {
 			unsafe {
 				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
+					let _calling = Calling::enter(state.stream.as_ptr());
 					state.drained.as_ref().unwrap()(state.stream(), &state.user_data)
 				})
 			}
@@ -691,8 +786,10 @@ impl Process<'_> {
 	/// While any dequeued buffer is borrowed, this thread cannot disconnect or mutate a stream,
 	/// or run a loop, any of which could unmap it; those calls panic instead.
 	pub fn dequeue_buffer(&self) -> Option<Buffer<'_>> {
+		// libpipewire 0.3 maps an input stream's planes read-only, whatever their flags say.
+		let writable = node(self.stream.as_raw_ptr()) == Some(Node::Created { output: true });
 		// SAFETY: the buffer is dequeued from this stream and borrows it only inside this callback.
-		unsafe { Buffer::from_raw(self.stream.dequeue_raw_buffer(), self.stream) }
+		unsafe { Buffer::from_raw(self.stream.dequeue_raw_buffer(), self.stream, writable) }
 	}
 }
 

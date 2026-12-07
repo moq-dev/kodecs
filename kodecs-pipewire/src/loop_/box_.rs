@@ -39,7 +39,7 @@ impl LoopBox {
 	///
 	/// The raw loop should not be manually destroyed or moved, as the new [`LoopBox`] takes ownership of it.
 	pub(crate) unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_loop>) -> Self {
-		// SAFETY: the caller passes a live loop, which `Drop` and `into_raw` unhook.
+		// SAFETY: the caller passes a live loop, which `Drop` unhooks.
 		let hook = unsafe { crate::teardown::add_hook(ptr.as_ptr()) };
 		Self { ptr, hook }
 	}

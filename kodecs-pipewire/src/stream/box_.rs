@@ -10,8 +10,9 @@ use super::Stream;
 ///
 /// For shared ownership, see [`StreamRc`](super::StreamRc).
 ///
-/// Dropped inside a callback, it destroys the stream once this thread is outside every
-/// callback, since libpipewire keeps using a stream after emitting its events.
+/// Dropped inside a callback, it destroys the stream at the next loop iteration, when
+/// `iterate` or `run` returns, or when another owner drops, since libpipewire keeps using a
+/// stream after emitting its events.
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 pub(crate) struct StreamBox<'c> {
@@ -62,9 +63,11 @@ impl<'c> std::ops::Drop for StreamBox<'c> {
 		// A dequeued buffer exists only inside a `process` callback, so this destroy waits for it.
 		let ptr = self.ptr;
 		crate::teardown::destroy(move || {
-			super::forget_node(ptr.as_ptr());
+			// Destroying disconnects and emits events, whose callbacks must not reconnect.
+			super::destroying(ptr.as_ptr());
 			// SAFETY: this box owned the stream, and no callback is running.
 			unsafe { crate::loaded().pw_stream_destroy(ptr.as_ptr()) }
+			super::forget_node(ptr.as_ptr());
 		});
 	}
 }

@@ -11,7 +11,8 @@ use super::Context;
 ///
 /// For shared ownership, see [`ContextRc`](super::ContextRc).
 ///
-/// Dropped inside a callback, it destroys the context once this thread is outside every callback.
+/// Dropped inside a callback, it destroys the context at the next loop iteration, when
+/// `iterate` or `run` returns, or when another owner drops.
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]

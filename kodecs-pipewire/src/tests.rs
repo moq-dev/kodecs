@@ -340,6 +340,15 @@ fn video_stream_negotiates_and_flows() {
 	}
 
 	let received = Rc::new(Cell::new(None));
+	// libpipewire 1.x caches the first `process` callback outside the hook list, until the hook's
+	// own `removed` forgets it; a stale cache would call this freed closure instead of the next.
+	drop(
+		source
+			.add_local_listener::<()>()
+			.process(|_, _| panic!("a dropped listener processed"))
+			.register()
+			.unwrap(),
+	);
 	let _source = listen(&source, "source")
 		.process(|stream, frames| {
 			let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -359,13 +368,21 @@ fn video_stream_negotiates_and_flows() {
 	// Whether disconnecting and running the loop, which would unmap the borrowed buffer, panicked,
 	// whether dropping the sink's last owner did, and the sink's name after that drop.
 	let refused = Rc::new(RefCell::new(None));
+	// Whether the input buffer lent writable bytes, and the error from disconnecting after
+	// returning it, which libpipewire would still use the node after.
+	let released = Rc::new(Cell::new(None));
 	let sink_listener = Rc::new(
 		listen(&sink, "sink")
 			.process({
-				let (received, refused, owner, mainloop) =
-					(received.clone(), refused.clone(), owner.clone(), mainloop.downgrade());
+				let (received, refused, released, owner, mainloop) = (
+					received.clone(),
+					refused.clone(),
+					released.clone(),
+					owner.clone(),
+					mainloop.downgrade(),
+				);
 				move |stream, _| {
-					let Some(buffer) = stream.dequeue_buffer() else {
+					let Some(mut buffer) = stream.dequeue_buffer() else {
 						return;
 					};
 					// The stream lives until this first callback returns.
@@ -387,6 +404,9 @@ fn video_stream_negotiates_and_flows() {
 					let size = data.chunk().size() as usize;
 					let bytes = &data.data().expect("mapped buffer")[..size];
 					received.set(Some((size, bytes[0], bytes.iter().all(|&b| b == bytes[0]))));
+					let writable = buffer.data_mut(0).is_some();
+					drop(buffer);
+					released.set(Some((writable, errno(stream.disconnect()))));
 				}
 			})
 			.register()
@@ -494,11 +514,21 @@ fn video_stream_negotiates_and_flows() {
 	run(&mainloop);
 
 	assert_eq!(*refused.borrow(), Some((true, true, false, "kodecs-sink".to_owned())));
+	assert_eq!(released.get(), Some((false, Some(libc::EBUSY))));
 	assert!(owner.borrow().is_none());
 	let (size, first, uniform) = received.get().unwrap();
 	assert_eq!(size, FRAME as usize);
 	assert!(first > 0 && uniform);
 	assert_eq!(*offers.borrow(), [(VideoFormat::BGRx, SIZE)]);
+}
+
+/// The errno a stream call failed with, `None` if it succeeded.
+fn errno(result: Result<(), Error>) -> Option<i32> {
+	match result {
+		Ok(()) => None,
+		Err(Error::SpaError(error)) => Some(error.raw_os_error()),
+		Err(error) => panic!("not an errno: {error:?}"),
+	}
 }
 
 /// Connect to the private daemon by its socket path.
@@ -771,10 +801,10 @@ fn unconnected_stream_has_no_node() {
 	let stream = StreamRc::new(core, "kodecs-unconnected", properties! { *keys::MEDIA_TYPE => "Video" }).unwrap();
 	let unconnected = |stream: &StreamRc| {
 		assert!(!stream.is_driving());
-		let Err(Error::SpaError(error)) = stream.trigger_process() else {
-			panic!("triggered a stream without a node");
-		};
-		assert_eq!(error.raw_os_error(), libc::ENOTCONN);
+		assert_eq!(errno(stream.trigger_process()), Some(libc::ENOTCONN));
+		// libpipewire 0.3 dereferences the missing node for both.
+		assert_eq!(errno(stream.flush(false)), Some(libc::ENOTCONN));
+		assert_eq!(errno(stream.set_control(0, &[])), Some(libc::ENOTCONN));
 	};
 	unconnected(&stream);
 
@@ -790,8 +820,27 @@ fn unconnected_stream_has_no_node() {
 		.connect(Direction::Input, None, StreamFlags::DRIVER, &mut [])
 		.unwrap();
 	assert!(stream.is_driving());
+	// libpipewire 0.3 would build a second node over the first.
+	assert_eq!(
+		errno(stream.connect(Direction::Input, None, StreamFlags::DRIVER, &mut [])),
+		Some(libc::EBUSY)
+	);
 	stream.disconnect().unwrap();
 	unconnected(&stream);
+
+	// A data loop would run the `!Send` process callback on its own thread.
+	let core = connect(&daemon, &context);
+	let realtime = StreamRc::new(
+		core,
+		"kodecs-data-loop",
+		properties! { *keys::MEDIA_TYPE => "Video", "node.loop.class" => "data.rt" },
+	)
+	.unwrap();
+	assert_eq!(
+		errno(realtime.connect(Direction::Input, None, StreamFlags::empty(), &mut [])),
+		Some(libc::ENOTSUP)
+	);
+	unconnected(&realtime);
 }
 
 #[test]
@@ -904,12 +953,7 @@ fn disconnect_during_connect_is_refused() {
 			move |stream, _, _, new| {
 				// `connect` emits this before it builds the node it goes on to use.
 				if new == StreamState::Connecting {
-					refused
-						.borrow_mut()
-						.push(stream.disconnect().map_err(|error| match error {
-							Error::SpaError(error) => Some(error.raw_os_error()),
-							_ => None,
-						}));
+					refused.borrow_mut().push(errno(stream.disconnect()));
 				}
 			}
 		})
@@ -918,7 +962,7 @@ fn disconnect_during_connect_is_refused() {
 	stream
 		.connect(Direction::Input, None, StreamFlags::DRIVER, &mut [])
 		.unwrap();
-	assert_eq!(*refused.borrow(), [Err(Some(libc::EBUSY))]);
+	assert_eq!(*refused.borrow(), [Some(libc::EBUSY)]);
 	assert!(stream.is_driving());
 	stream.disconnect().unwrap();
 	assert!(!stream.is_driving());

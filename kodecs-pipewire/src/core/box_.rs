@@ -11,7 +11,8 @@ use super::Core;
 ///
 /// For shared ownership, see [`CoreRc`](super::CoreRc).
 ///
-/// Dropped inside a callback, it disconnects once this thread is outside every callback.
+/// Dropped inside a callback, it disconnects at the next loop iteration, when `iterate` or
+/// `run` returns, or when another owner drops.
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]
