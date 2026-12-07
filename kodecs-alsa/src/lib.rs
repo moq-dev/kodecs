@@ -56,16 +56,6 @@ pub enum Direction {
 	Playback,
 	Capture,
 }
-impl Direction {
-	#[inline]
-	pub fn input() -> Direction {
-		Direction::Capture
-	}
-	#[inline]
-	pub fn output() -> Direction {
-		Direction::Playback
-	}
-}
 
 /// Used to restrict hw parameters. In case the submitted
 /// value is unavailable, in which direction should one search
@@ -84,7 +74,6 @@ pub mod card;
 pub use card::Card;
 pub mod ctl;
 pub use ctl::Ctl;
-pub mod config;
 pub mod device_name;
 pub mod pcm;
 pub use pcm::PCM;

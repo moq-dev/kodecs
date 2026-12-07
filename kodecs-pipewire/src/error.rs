@@ -10,16 +10,19 @@ pub enum Error {
 	NoMemory,
 	WrongProxyType,
 	SpaError(crate::spa::utils::result::Error),
+	/// [`Stream::connect`](crate::stream::Stream::connect) got a flag [`StreamFlags`](crate::stream::StreamFlags) does not define.
+	UnsupportedFlags,
 }
 
 impl std::error::Error for Error {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
 		match self {
-			Self::Load(error) => Some(error.as_ref()),
+			Self::Load(error) => Some(error),
 			Self::CreationFailed => None,
 			Self::NoMemory => None,
 			Self::WrongProxyType => None,
 			Self::SpaError(error) => Some(error),
+			Self::UnsupportedFlags => None,
 		}
 	}
 }
@@ -27,11 +30,13 @@ impl std::error::Error for Error {
 impl std::fmt::Display for Error {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
-			Self::Load(error) => write!(f, "libpipewire-0.3 unavailable: {error}"),
+			// Each cause is the source, so name the context without repeating it.
+			Self::Load(_) => f.write_str("failed to load PipeWire"),
 			Self::CreationFailed => f.write_str("Creation failed"),
 			Self::NoMemory => f.write_str("No memory"),
 			Self::WrongProxyType => f.write_str("Wrong proxy type"),
-			Self::SpaError(error) => write!(f, "{}", error),
+			Self::SpaError(_) => f.write_str("PipeWire call failed"),
+			Self::UnsupportedFlags => f.write_str("Unsupported stream flags"),
 		}
 	}
 }

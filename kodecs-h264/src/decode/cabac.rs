@@ -4,13 +4,13 @@
 use std::hint::select_unpredictable;
 
 use super::macroblock::{MVD_MAX, MVD_MIN};
-use super::tables::{CABAC_INIT, RANGE_LPS, TRANS_LPS, TRANS_MPS};
+use super::tables::{CABAC_INIT, CABAC_INIT_8X8, LAST_8X8, RANGE_LPS, SIGNIFICANT_8X8, TRANS_LPS, TRANS_MPS};
 use crate::syntax::Error;
 
-/// The context variables a progressive slice reads: ctxIdx 0 to 275. The field-coded
-/// significance maps (277 to 398) belong to interlaced pictures, and ctxIdx 276 is the
-/// terminating bin, which has no state.
-const CONTEXTS: usize = 276;
+/// The state index of ctxIdx 399. The terminating bin (276) has no state, and 277 to 398
+/// belong to field-coded pictures, so ctxIdx 399 to 435 follow 0 to 275 directly.
+const TRANSFORM_8X8: usize = CABAC_INIT.len();
+const CONTEXTS: usize = TRANSFORM_8X8 + CABAC_INIT_8X8.len();
 
 /// Each context state `pStateIdx << 1 | valMPS` after an MPS, then after an LPS (9.3.3.2.1.1).
 const TRANSITIONS: [[u8; 2]; 128] = transitions();
@@ -67,9 +67,15 @@ const MAX_LEVEL: u32 = 1 << 15;
 
 /// The arithmetic decoder over one slice's data, with its context variables.
 pub struct Engine<'a> {
-	/// The slice's RBSP.
+	/// The slice's RBSP, or as much of it as has arrived.
 	data: &'a [u8],
-	/// The next byte of `data` to load; past its end, zeros load.
+	s: State,
+}
+
+/// What an [`Engine`] keeps between pieces of its slice's data: everything but the data.
+#[derive(Clone)]
+pub struct State {
+	/// The next byte of the data to load; past its end, zeros load.
 	pos: usize,
 	/// `codIOffset` in the bits above the low `bits`, which hold the stream's next bits.
 	value: u64,
@@ -84,11 +90,12 @@ pub struct Engine<'a> {
 impl<'a> Engine<'a> {
 	/// Initialises the contexts for a slice (9.3.1.1), column 0 of [`CABAC_INIT`] for I slices
 	/// and `1 + cabac_init_idc` otherwise, at `SliceQPY` `qp`, and the engine at byte `at` of
-	/// `data`, the first after `cabac_alignment_one_bit`.
-	pub fn new(data: &'a [u8], at: usize, column: usize, qp: i32) -> Result<Self, Error> {
+	/// `data`, the first after `cabac_alignment_one_bit`. The PPS enables the 8x8 contexts.
+	pub fn new(data: &'a [u8], at: usize, column: usize, qp: i32, transform_8x8: bool) -> Result<Self, Error> {
 		let qp = qp.clamp(0, 51);
 		let mut ctx = [0u8; CONTEXTS];
-		for (state, init) in ctx.iter_mut().zip(CABAC_INIT.iter()) {
+		let high = if transform_8x8 { &CABAC_INIT_8X8[..] } else { &[] };
+		for (state, init) in ctx.iter_mut().zip(CABAC_INIT.iter().chain(high)) {
 			let (m, n) = init[column];
 			let pre = (((i32::from(m) * qp) >> 4) + i32::from(n)).clamp(1, 126);
 			*state = if pre <= 63 {
@@ -99,28 +106,52 @@ impl<'a> Engine<'a> {
 		}
 		let mut engine = Self {
 			data,
-			pos: at,
-			value: 0,
-			bits: 0,
-			range: 510,
-			ctx,
+			s: State {
+				pos: at,
+				value: 0,
+				bits: 0,
+				range: 510,
+				ctx,
+			},
 		};
 		engine.start(at)?;
 		Ok(engine)
 	}
 
+	/// Resumes an engine over `data`, which holds at least the bits `state` consumed.
+	///
+	/// The stream bits `state` had loaded past its data's end were zeros, so they load again
+	/// from `data`: what it decodes from here on depends only on the bits it consumes.
+	pub fn resume(data: &'a [u8], state: State) -> Self {
+		let mut engine = Self { data, s: state };
+		let at = engine.consumed();
+		let offset = engine.s.value >> engine.s.bits;
+		engine.s.pos = at / 8;
+		let skip = (at % 8) as u32;
+		let byte = u64::from(engine.byte()) & (0xff >> skip);
+		engine.s.value = (offset << (8 - skip)) | byte;
+		engine.s.bits = 8 - skip;
+		engine.refill();
+		engine
+	}
+
+	/// What to [`resume`](Self::resume) from.
+	pub fn save(&self) -> State {
+		self.s.clone()
+	}
+
 	/// (Re)starts the engine at byte `at` (9.3.1.2): `codIRange` 510 and `codIOffset` the next
 	/// 9 bits, which may not be 510 or 511.
 	fn start(&mut self, at: usize) -> Result<(), Error> {
-		self.pos = at;
-		self.value = 0;
-		self.range = 510;
+		self.s.pos = at;
+		self.s.value = 0;
+		self.s.range = 510;
 		// Eight bytes hold the 9 bits of codIOffset and 55 more.
 		for _ in 0..8 {
-			self.value = (self.value << 8) | u64::from(self.byte());
+			self.s.value = (self.s.value << 8) | u64::from(self.byte());
 		}
-		self.bits = 55;
-		if self.value >> self.bits >= 510 {
+		self.s.bits = 55;
+		if self.s.value >> self.s.bits >= 510 {
 			return Err(Error::Range);
 		}
 		Ok(())
@@ -128,23 +159,23 @@ impl<'a> Engine<'a> {
 
 	/// The next byte, or zero past the data.
 	fn byte(&mut self) -> u8 {
-		let byte = self.data.get(self.pos).copied().unwrap_or(0);
-		self.pos += 1;
+		let byte = self.data.get(self.s.pos).copied().unwrap_or(0);
+		self.s.pos += 1;
 		byte
 	}
 
 	/// Tops up the stream bits below `codIOffset`, keeping all 64 bits in use.
 	#[inline]
 	fn refill(&mut self) {
-		while self.bits <= 47 {
-			self.value = (self.value << 8) | u64::from(self.byte());
-			self.bits += 8;
+		while self.s.bits <= 47 {
+			self.s.value = (self.s.value << 8) | u64::from(self.byte());
+			self.s.bits += 8;
 		}
 	}
 
 	/// The stream bits consumed, counting `codIOffset`'s.
-	fn consumed(&self) -> usize {
-		self.pos * 8 - self.bits as usize
+	pub fn consumed(&self) -> usize {
+		self.s.pos * 8 - self.s.bits as usize
 	}
 
 	/// Fails once the engine has read past the slice's data, which it fills with zeros, so a
@@ -160,51 +191,51 @@ impl<'a> Engine<'a> {
 	#[inline]
 	pub fn decision(&mut self, i: usize) -> bool {
 		// A renormalisation shifts in at most 6 bits, after an LPS of range 6.
-		if self.bits < 8 {
+		if self.s.bits < 8 {
 			self.refill();
 		}
-		let s = self.ctx[i] as usize;
-		let lps = u32::from(RANGE_LPS[s >> 1][((self.range >> 6) & 3) as usize]);
-		let mps = self.range - lps;
-		let scaled = u64::from(mps) << self.bits;
+		let s = self.s.ctx[i] as usize;
+		let lps = u32::from(RANGE_LPS[s >> 1][((self.s.range >> 6) & 3) as usize]);
+		let mps = self.s.range - lps;
+		let scaled = u64::from(mps) << self.s.bits;
 		// Whether a bin is the LPS is the data itself, which a branch predictor can't learn.
-		let is_lps = self.value >= scaled;
-		self.value = select_unpredictable(is_lps, self.value.wrapping_sub(scaled), self.value);
+		let is_lps = self.s.value >= scaled;
+		self.s.value = select_unpredictable(is_lps, self.s.value.wrapping_sub(scaled), self.s.value);
 		let range = select_unpredictable(is_lps, lps, mps);
-		self.ctx[i] = TRANSITIONS[s][usize::from(is_lps)];
+		self.s.ctx[i] = TRANSITIONS[s][usize::from(is_lps)];
 		let shift = range.leading_zeros() - 23;
-		self.range = range << shift;
-		self.bits -= shift;
+		self.s.range = range << shift;
+		self.s.bits -= shift;
 		(s & 1 != 0) ^ is_lps
 	}
 
 	/// `DecodeBypass` (9.3.3.2.3).
 	#[inline]
 	pub fn bypass(&mut self) -> bool {
-		if self.bits < 8 {
+		if self.s.bits < 8 {
 			self.refill();
 		}
-		self.bits -= 1;
-		let scaled = u64::from(self.range) << self.bits;
-		let one = self.value >= scaled;
-		self.value = select_unpredictable(one, self.value.wrapping_sub(scaled), self.value);
+		self.s.bits -= 1;
+		let scaled = u64::from(self.s.range) << self.s.bits;
+		let one = self.s.value >= scaled;
+		self.s.value = select_unpredictable(one, self.s.value.wrapping_sub(scaled), self.s.value);
 		one
 	}
 
 	/// `DecodeTerminate` (9.3.3.2.4): after a 1, the last bit `codIOffset` took is the last the
 	/// engine reads.
 	pub fn terminate(&mut self) -> bool {
-		if self.bits < 8 {
+		if self.s.bits < 8 {
 			self.refill();
 		}
-		self.range -= 2;
-		let scaled = u64::from(self.range) << self.bits;
-		if self.value >= scaled {
+		self.s.range -= 2;
+		let scaled = u64::from(self.s.range) << self.s.bits;
+		if self.s.value >= scaled {
 			return true;
 		}
-		if self.range < 256 {
-			self.range <<= 1;
-			self.bits -= 1;
+		if self.s.range < 256 {
+			self.s.range <<= 1;
+			self.s.bits -= 1;
 		}
 		false
 	}
@@ -418,9 +449,8 @@ impl<'a> Engine<'a> {
 		Ok(if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) })
 	}
 
-	/// `prev_intra4x4_pred_mode_flag` and `rem_intra4x4_pred_mode`: -1 for the predicted mode,
-	/// or the remaining mode.
-	pub fn intra4x4_mode(&mut self) -> i8 {
+	/// The Intra 4x4 or 8x8 prediction mode syntax, returning -1 for the predicted mode.
+	pub fn intra_nxn_mode(&mut self) -> i8 {
 		if self.decision(68) {
 			return -1;
 		}
@@ -460,6 +490,11 @@ impl<'a> Engine<'a> {
 		self.decision(offset + inc)
 	}
 
+	/// `transform_size_8x8_flag`, with increment `inc` from the two neighbours.
+	pub fn transform_8x8(&mut self, inc: usize) -> bool {
+		self.decision(TRANSFORM_8X8 + inc)
+	}
+
 	/// `residual_block_cabac()` (7.3.5.3.3) of `cat` with `coded_block_flag` increment `inc`,
 	/// writing the coefficients in scan order to the start of `coeff`, which the caller zeroed,
 	/// and returning how many are non-zero.
@@ -470,34 +505,45 @@ impl<'a> Engine<'a> {
 		}
 		let max = cat.max();
 		let (sig, last) = (105 + MAP_OFFSET[c], 166 + MAP_OFFSET[c]);
-		// The significant scan positions, lowest first.
-		let mut at = [0u8; 16];
-		let mut n = 0;
-		let mut ended = false;
-		for i in 0..max - 1 {
-			if self.decision(sig + i) {
-				at[n] = i as u8;
-				n += 1;
-				if self.decision(last + i) {
-					ended = true;
-					break;
+		let positions = self.significance(max, |i| (sig + i, last + i));
+		self.levels(positions, 227 + LEVEL_OFFSET[c], cat == Cat::ChromaDc, coeff)
+	}
+
+	/// Luma 8x8 residual, whose `coded_block_flag` is inferred to be 1 in 4:2:0 (7.3.5.3.3).
+	pub fn residual8x8(&mut self, coeff: &mut [i32; 64]) -> Result<(), Error> {
+		let positions = self.significance(64, |i| {
+			(TRANSFORM_8X8 + 3 + SIGNIFICANT_8X8[i], TRANSFORM_8X8 + 18 + LAST_8X8[i])
+		});
+		self.levels(positions, TRANSFORM_8X8 + 27, false, coeff)?;
+		Ok(())
+	}
+
+	/// Bits marking the significant scan positions (9.3.3.1.3).
+	fn significance(&mut self, size: usize, contexts: impl Fn(usize) -> (usize, usize)) -> u64 {
+		let mut positions = 0;
+		for i in 0..size - 1 {
+			let (sig, last) = contexts(i);
+			if self.decision(sig) {
+				positions |= 1 << i;
+				if self.decision(last) {
+					return positions;
 				}
 			}
 		}
-		if !ended {
-			at[n] = (max - 1) as u8;
-			n += 1;
-		}
+		positions | (1 << (size - 1))
+	}
 
-		// Levels, highest frequency first (9.3.3.1.3).
-		let base = 227 + LEVEL_OFFSET[c];
+	/// Reads the levels in reverse scan order (9.3.3.1.3).
+	fn levels(&mut self, mut positions: u64, base: usize, chroma_dc: bool, coeff: &mut [i32]) -> Result<u8, Error> {
 		let (mut eq1, mut gt1) = (0usize, 0usize);
-		for &pos in at[..n].iter().rev() {
+		while positions != 0 {
+			let pos = 63 - positions.leading_zeros() as usize;
+			positions ^= 1 << pos;
 			let first = base + if gt1 != 0 { 0 } else { (1 + eq1).min(4) };
 			let mut abs = 1u32;
 			if self.decision(first) {
 				// Chroma DC's contexts stop one short, before chroma AC's (9.3.3.1.3).
-				let ctx = base + 5 + gt1.min(4 - usize::from(cat == Cat::ChromaDc));
+				let ctx = base + 5 + gt1.min(4 - usize::from(chroma_dc));
 				let mut prefix = 1;
 				while prefix < 14 && self.decision(ctx) {
 					prefix += 1;
@@ -513,9 +559,13 @@ impl<'a> Engine<'a> {
 			} else {
 				eq1 += 1;
 			}
-			coeff[pos as usize] = if self.bypass() { -(abs as i32) } else { abs as i32 };
+			let negative = self.bypass();
+			if !negative && abs == MAX_LEVEL {
+				return Err(Error::Range);
+			}
+			coeff[pos] = if negative { -(abs as i32) } else { abs as i32 };
 		}
-		Ok(n as u8)
+		Ok((eq1 + gt1) as u8)
 	}
 }
 
@@ -526,15 +576,15 @@ mod tests {
 	/// A stream of 0xff bytes is no valid start, as codIOffset would be 511.
 	#[test]
 	fn start_refuses_full_offset() {
-		assert!(Engine::new(&[0xff; 4], 0, 0, 26).is_err());
-		assert!(Engine::new(&[0x00; 4], 0, 0, 26).is_ok());
+		assert!(Engine::new(&[0xff; 4], 0, 0, 26, false).is_err());
+		assert!(Engine::new(&[0x00; 4], 0, 0, 26, false).is_ok());
 	}
 
 	/// The engine fails once it has read a bit past the data, though it reads on in zeros.
 	#[test]
 	fn check_eof() {
 		// codIOffset takes 9 of the 16 bits.
-		let mut engine = Engine::new(&[0; 2], 0, 0, 26).unwrap();
+		let mut engine = Engine::new(&[0; 2], 0, 0, 26, false).unwrap();
 		for _ in 0..7 {
 			assert_eq!(engine.check_eof(), Ok(()));
 			engine.bypass();

@@ -249,16 +249,16 @@ impl StartedInitiator {
 		response: &HandshakeControlInfo,
 		from: SocketAddr,
 		now: Instant,
-	) -> Result<ConnectionSettings, ConnectError> {
+	) -> Result<ConnectionSettings, (Self, ConnectError)> {
 		let incoming = match &response.info {
 			HandshakeVsInfo::V5(hs) => hs,
-			i => return Err(ConnectError::UnsupportedProtocolVersion(i.version())),
+			i => return Err((self, ConnectError::UnsupportedProtocolVersion(i.version()))),
 		};
 
 		let hs = match incoming.ext_hs {
 			Some(SrtControlPacket::HandshakeResponse(hs)) => hs,
-			Some(_) => return Err(ConnectError::ExpectedHsResp),
-			None => return Err(ConnectError::ExpectedExtFlags),
+			Some(_) => return Err((self, ConnectError::ExpectedHsResp)),
+			None => return Err((self, ConnectError::ExpectedExtFlags)),
 		};
 
 		// validate response
@@ -268,7 +268,7 @@ impl StartedInitiator {
 			.as_ref()
 			.is_some_and(|keys| !supports_direction(keys, hs.flags))
 		{
-			return Err(ConnectError::IncompatibleMediaDirection);
+			return Err((self, ConnectError::IncompatibleMediaDirection));
 		}
 		Ok(ConnectionSettings {
 			remote: from,

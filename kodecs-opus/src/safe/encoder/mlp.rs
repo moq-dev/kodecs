@@ -54,10 +54,14 @@ fn sigmoid(x: f32) -> f32 {
 
 /// Add the product of `x` and the `rows` columns of `weights`, whose rows are `stride` apart,
 /// to `out`.
+///
+/// Each output sums over `x` in order, as libopus's loop over outputs does; looping over `x`
+/// outside makes the outputs independent, so they vectorize.
 fn gemm_accum(out: &mut [f32], weights: &[i8], rows: usize, stride: usize, x: &[f32]) {
-	for (i, out) in out[..rows].iter_mut().enumerate() {
-		for (j, &x) in x.iter().enumerate() {
-			*out += f32::from(weights[j * stride + i]) * x;
+	let out = &mut out[..rows];
+	for (j, &x) in x.iter().enumerate() {
+		for (out, &weight) in out.iter_mut().zip(&weights[j * stride..j * stride + rows]) {
+			*out += f32::from(weight) * x;
 		}
 	}
 }
@@ -117,5 +121,29 @@ impl Gru {
 		for ((s, &z), &h) in state.iter_mut().zip(&z).zip(&h) {
 			*s = z * *s + (1.0 - z) * tansig(WEIGHTS_SCALE * h);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::kernels::noise;
+
+	/// The loop over inputs sums each output as libopus's loop over outputs does, bit for bit.
+	#[test]
+	fn gemm_accum_matches_reference() {
+		let (rows, stride, cols) = (24, 72, 25);
+		let weights: Vec<i8> = noise(stride * cols, 5).iter().map(|v| (v * 127.0) as i8).collect();
+		let x = noise(cols, 6);
+		let mut expected = noise(rows, 7);
+		let mut got = expected.clone();
+		for (i, out) in expected.iter_mut().enumerate() {
+			for (j, &x) in x.iter().enumerate() {
+				*out += f32::from(weights[j * stride + i]) * x;
+			}
+		}
+		gemm_accum(&mut got, &weights, rows, stride, &x);
+		let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+		assert_eq!(bits(&got), bits(&expected));
 	}
 }

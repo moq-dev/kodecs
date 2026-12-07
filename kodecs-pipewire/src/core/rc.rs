@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
+	ffi::{CStr, CString},
 	ops::Deref,
 	ptr,
 	rc::{Rc, Weak},
@@ -9,7 +10,11 @@ use std::{
 
 use crate::spa::spa_interface_call_method;
 
-use crate::{Error, registry::RegistryRc};
+use crate::{
+	Error,
+	proxy::{Proxy, ProxyT},
+	registry::RegistryRc,
+};
 
 use super::{Core, CoreBox};
 
@@ -25,7 +30,6 @@ struct CoreRcInner {
 /// Reference counting smart pointer providing shared ownership of a PipeWire [core](super).
 ///
 /// For the non-owning variant, see [`CoreWeak`].
-/// For unique ownership, see [`CoreBox`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug, Clone)]
@@ -47,6 +51,63 @@ impl CoreRc {
 				_context: context,
 			}),
 		}
+	}
+
+	/// Create a new object on the PipeWire server from a factory.
+	///
+	/// You will need specify what type you are expecting to be constructed by either using type inference or the
+	/// turbofish syntax.
+	///
+	/// # Parameters
+	/// - `factory_name` the name of the factory to use
+	/// - `properties` extra properties that the new object will have
+	///
+	/// # Panics
+	/// If `factory_name` contains a null byte.
+	///
+	/// # Returns
+	/// One of:
+	/// - `Ok(P)` on success, where `P` is the newly created object
+	/// - `Err(Error::CreationFailed)` if the object could not be created
+	/// - `Err(Error::WrongProxyType)` if the created type does not match the type `P` that the user is trying to create
+	///
+	/// `P` names the proxy type, such as a [`ProxyT`] for `link-factory`'s links. The proxy holds
+	/// this core, so it stays connected while the proxy lives.
+	pub fn create_object<P: ProxyT>(
+		&self,
+		factory_name: &str,
+		properties: &impl AsRef<crate::spa::utils::dict::DictRef>,
+	) -> Result<P, Error> {
+		let factory_name = CString::new(factory_name).expect("Null byte in factory_name parameter");
+		let factory_name_cstr = factory_name.as_c_str();
+		self.create_object_cstr(factory_name_cstr, properties)
+	}
+
+	pub fn create_object_cstr<P: ProxyT>(
+		&self,
+		factory_name: &CStr,
+		properties: &impl AsRef<crate::spa::utils::dict::DictRef>,
+	) -> Result<P, Error> {
+		let type_ = P::type_();
+		let type_str = CString::new(type_.to_string()).expect("Null byte in string representation of type_ parameter");
+
+		let res = unsafe {
+			spa_interface_call_method!(
+				self.as_raw_ptr(),
+				crate::sys::pw_core_methods,
+				create_object,
+				factory_name.as_ptr(),
+				type_str.as_ptr(),
+				type_.client_version(),
+				properties.as_ref().as_raw_ptr(),
+				0
+			)
+		};
+
+		let ptr = ptr::NonNull::new(res.cast()).ok_or(Error::CreationFailed)?;
+
+		// SAFETY: this core made the new proxy, which nothing else owns.
+		unsafe { Proxy::new(ptr, self.clone()) }.downcast().map_err(|(_, e)| e)
 	}
 
 	pub fn downgrade(&self) -> CoreWeak {

@@ -13,12 +13,13 @@ It is also expected that a session has been created *after* handshaking has been
 */
 
 mod capabilities;
-mod client;
+pub mod client;
 mod connection;
-mod server;
+pub mod server;
 
 pub use self::capabilities::FourCcSupport;
 pub use self::client::ClientSession;
+pub use self::client::ClientSessionAny;
 pub use self::client::ClientSessionConfig;
 pub use self::client::ClientSessionError;
 pub use self::client::ClientSessionEvent;
@@ -29,10 +30,12 @@ pub use self::connection::CodecError;
 pub use self::server::PlayStartValue;
 pub use self::server::PublishMode;
 pub use self::server::ServerSession;
+pub use self::server::ServerSessionAny;
 pub use self::server::ServerSessionConfig;
 pub use self::server::ServerSessionError;
 pub use self::server::ServerSessionEvent;
 pub use self::server::ServerSessionResult;
+pub use self::server::ServerState;
 
 use crate::amf0::{Amf0Value, Properties};
 use std::collections::HashMap;

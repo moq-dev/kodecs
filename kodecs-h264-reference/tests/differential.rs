@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
+use kodecs_h264_harness::in_scope;
 use kodecs_h264_harness::kodecs::Kodecs;
-use kodecs_h264_harness::{in_main, in_scope};
 use kodecs_h264_reference::fuzz::{decode, differential};
 
 /// The streams in `tests/data` that kodecs-h264's parser tests take beyond the decoder's scope,
@@ -43,7 +43,7 @@ fn corpus() {
 				assert_eq!(in_scope(&data), !OUT_OF_SCOPE.contains(&name), "{name} in scope");
 				// The target compares a stream only where kodecs-h264 decodes it, so each valid one
 				// in its tools must.
-				if in_main(&data) {
+				if in_scope(&data) {
 					decode(&mut Kodecs::new(), &data).unwrap_or_else(|err| panic!("{name}: {err}"));
 					decoded += 1;
 				}

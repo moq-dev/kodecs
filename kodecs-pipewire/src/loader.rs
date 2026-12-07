@@ -1,31 +1,73 @@
-use crate::sys::Symbols;
-use std::{
-	ffi::OsStr,
-	sync::{Arc, OnceLock},
-};
+use crate::sys::{Symbols, pw_loop, pw_stream};
+use std::{ffi::OsStr, fmt, sync::OnceLock};
 
 /// Failure to open libpipewire or resolve a required symbol.
-pub type LoadError = Arc<libloading::Error>;
+#[derive(Debug, Clone)]
+pub struct LoadError {
+	// A string, not `libloading::Error`, so the loader stays out of the public API.
+	reason: String,
+}
 
-type Table = Result<Symbols, LoadError>;
+impl fmt::Display for LoadError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "libpipewire-0.3 unavailable ({})", self.reason)
+	}
+}
+
+impl std::error::Error for LoadError {}
+
+/// `pw_stream_get_data_loop`, which PipeWire 1.1 added along with per-node data loops.
+pub(crate) type StreamGetDataLoop = unsafe extern "C" fn(*mut pw_stream) -> *mut pw_loop;
+
+struct Library {
+	symbols: Symbols,
+	// Resolved from the library `symbols` owns, so it stays valid as long as they do.
+	stream_get_data_loop: Option<StreamGetDataLoop>,
+}
+
+type Table = Result<Library, LoadError>;
 static TABLE: OnceLock<Table> = OnceLock::new();
 
-fn load_with<'a>(slot: &'a OnceLock<Table>, path: &OsStr) -> Result<&'a Symbols, LoadError> {
-	// Both callers select the libpipewire-0.3 ABI. The table owns the library for its lifetime.
-	slot.get_or_init(|| unsafe { Symbols::new(path).map_err(Arc::new) })
-		.as_ref()
-		.map_err(Arc::clone)
+fn open(path: &OsStr) -> Result<Library, libloading::Error> {
+	// Both callers select the libpipewire-0.3 ABI.
+	let library = unsafe { libloading::Library::new(path) }?;
+	let stream_get_data_loop = unsafe { library.get::<StreamGetDataLoop>(b"pw_stream_get_data_loop\0") }
+		.ok()
+		.map(|symbol| *symbol);
+	Ok(Library {
+		symbols: unsafe { Symbols::from_library(library) }?,
+		stream_get_data_loop,
+	})
+}
+
+fn load_with<'a>(slot: &'a OnceLock<Table>, path: &OsStr) -> Result<&'a Library, LoadError> {
+	slot.get_or_init(|| {
+		open(path).map_err(|error| LoadError {
+			reason: error.to_string(),
+		})
+	})
+	.as_ref()
+	.map_err(Clone::clone)
 }
 
 pub(crate) fn api() -> Result<&'static Symbols, LoadError> {
+	library().map(|library| &library.symbols)
+}
+
+fn library() -> Result<&'static Library, LoadError> {
 	load_with(&TABLE, OsStr::new("libpipewire-0.3.so.0"))
+}
+
+/// The optional `pw_stream_get_data_loop`, absent before PipeWire 1.1.
+pub(crate) fn stream_get_data_loop() -> Option<StreamGetDataLoop> {
+	library().ok()?.stream_get_data_loop
 }
 
 /// The table behind a live PipeWire object, or a panic naming the missing [`load`] call.
 pub(crate) fn loaded() -> &'static Symbols {
 	match api() {
 		Ok(api) => api,
-		Err(e) => panic!("libpipewire-0.3 is unavailable ({e}); check kodecs_pipewire::load() first"),
+		Err(e) => panic!("{e}; check kodecs_pipewire::load() first"),
 	}
 }
 
@@ -52,7 +94,13 @@ mod tests {
 	#[test]
 	fn missing_library() {
 		let table = OnceLock::new();
-		assert!(load_with(&table, OsStr::new("/dev/null/missing-libpipewire-0.3.so.0")).is_err());
+		let Err(error) = load_with(&table, OsStr::new("/dev/null/missing-libpipewire-0.3.so.0")) else {
+			panic!("loaded a missing library");
+		};
+		assert!(
+			error.to_string().starts_with("libpipewire-0.3 unavailable ("),
+			"{error}"
+		);
 		assert!(table.get().unwrap().is_err());
 	}
 }

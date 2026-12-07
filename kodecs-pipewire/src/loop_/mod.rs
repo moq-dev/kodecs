@@ -7,13 +7,14 @@
 //!
 //! This module contains wrappers for [`pw_loop`](crate::sys::pw_loop) and related items.
 
-use std::{convert::TryInto, os::unix::prelude::*, ptr, time::Duration};
+use std::{convert::TryInto, os::unix::prelude::*, ptr, rc::Rc, time::Duration};
 
+use crate::listener::dispatch;
 use crate::spa::{spa_interface_call_method, support::system::IoFlags, utils::result::SpaResult};
 use libc::{c_int, c_void};
 
 mod box_;
-pub use box_::*;
+pub(crate) use box_::*;
 mod rc;
 pub use rc::*;
 
@@ -21,7 +22,7 @@ pub use rc::*;
 ///
 /// This does not own the underlying object and is usually seen behind a `&` reference.
 ///
-/// For owning wrappers that can construct loops, see [`LoopBox`] and [`LoopRc`].
+/// For the owning wrapper that can construct loops, see [`LoopRc`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[repr(transparent)]
@@ -102,7 +103,7 @@ impl Loop {
 	///
 	/// # Panics
 	/// This function will panic if the provided timeout as milliseconds does not fit inside a
-	/// `c_int` integer.
+	/// `c_int` integer, or while this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer).
 	pub fn iterate(&self, timeout: Timeout) -> i32 {
 		struct LeaveGuard<'a>(&'a Loop);
 
@@ -114,20 +115,27 @@ impl Loop {
 			}
 		}
 
-		unsafe {
+		let dispatched = unsafe {
 			self.enter();
 
 			let _guard = LeaveGuard(self);
 
 			self.iterate_unguarded(timeout)
-		}
+		};
+		// Destroy what this iteration's callbacks dropped, rather than wait for the next one.
+		crate::teardown::drain();
+		dispatched
 	}
 
 	/// A variant of [`iterate()`](`Self::iterate()`) that does not call [`Self::enter()`]  and [`Self::leave()`] on the loop.
 	///
 	/// # Safety
 	/// Before calling this, [`Self::enter()`] must be called, and [`Self::leave()`] must be called afterwards.
+	///
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer), which events could unmap.
 	pub unsafe fn iterate_unguarded(&self, timeout: Timeout) -> i32 {
+		crate::buffer::assert_none_dequeued("run a loop");
 		unsafe {
 			let mut iface = self.as_raw().control.as_ref().unwrap().iface;
 
@@ -148,25 +156,42 @@ impl Loop {
 	/// The specified `event_mask` determines whether to trigger when either input, output, or any of the two is available.
 	///
 	/// The returned IoSource needs to take ownership of the IO object, but will provide a reference to the callback when called.
+	/// A callback that runs the loop again reenters itself, so it gets a shared reference.
+	///
+	/// A leaked source keeps calling its callback, so the IO object must not borrow:
+	///
+	/// ```compile_fail,E0597
+	/// # use kodecs_pipewire::{loop_::Loop, spa::support::system::IoFlags};
+	/// # use std::os::fd::AsFd;
+	/// fn leak(loop_: &Loop) {
+	///     let file = std::fs::File::open("/dev/null").unwrap();
+	///     std::mem::forget(loop_.add_io(file.as_fd(), IoFlags::IN, |_| ()));
+	/// }
+	/// ```
+	///
+	/// ```no_run
+	/// # use kodecs_pipewire::{loop_::Loop, spa::support::system::IoFlags};
+	/// fn leak(loop_: &Loop) {
+	///     let file = std::fs::File::open("/dev/null").unwrap();
+	///     std::mem::forget(loop_.add_io(file, IoFlags::IN, |_| ()));
+	/// }
+	/// ```
 	#[must_use]
 	pub fn add_io<I, F>(&self, io: I, event_mask: IoFlags, callback: F) -> IoSource<'_, I>
 	where
-		I: AsRawFd,
-		F: Fn(&mut I) + 'static,
+		I: AsRawFd + 'static,
+		F: Fn(&I) + 'static,
 		Self: Sized,
 	{
 		unsafe extern "C" fn call_closure<I>(data: *mut c_void, _fd: RawFd, _mask: u32)
 		where
 			I: AsRawFd,
 		{
-			unsafe {
-				let (io, callback) = (data as *mut IoSourceData<I>).as_mut().unwrap();
-				callback(io);
-			}
+			unsafe { dispatch(data, |(io, callback): &IoSourceData<I>| callback(io)) }
 		}
 
 		let fd = io.as_raw_fd();
-		let data = Box::into_raw(Box::new((io, Box::new(callback) as Box<dyn Fn(&mut I)>)));
+		let data: Rc<IoSourceData<I>> = Rc::new((io, Box::new(callback)));
 
 		let (source, data) = unsafe {
 			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
@@ -180,10 +205,10 @@ impl Loop {
 				// Never let the loop close the fd, this should be handled via `Drop` implementations.
 				false,
 				Some(call_closure::<I>),
-				data as *mut _
+				Rc::as_ptr(&data).cast_mut().cast()
 			);
 
-			(source, Box::from_raw(data))
+			(source, data)
 		};
 
 		let ptr = ptr::NonNull::new(source).expect("source is NULL");
@@ -195,6 +220,24 @@ impl Loop {
 		}
 	}
 
+	fn add_source<'a, F, S>(
+		&'a self,
+		callback: F,
+		register: impl FnOnce(*mut crate::spa::sys::spa_interface, *mut c_void) -> *mut crate::spa::sys::spa_source,
+		wrap: impl FnOnce(ptr::NonNull<crate::spa::sys::spa_source>, &'a Self, Rc<F>) -> S,
+	) -> S {
+		let data = Rc::new(callback);
+		let source = unsafe {
+			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
+			register(
+				&mut iface as *mut crate::spa::sys::spa_interface,
+				Rc::as_ptr(&data).cast_mut().cast(),
+			)
+		};
+		let ptr = ptr::NonNull::new(source).expect("source is NULL");
+		wrap(ptr, self, data)
+	}
+
 	/// Register a callback to be called whenever the loop is idle.
 	///
 	/// This can be enabled and disabled as needed with the `enabled` parameter,
@@ -204,40 +247,24 @@ impl Loop {
 	where
 		F: Fn() + 'static,
 	{
-		unsafe extern "C" fn call_closure<F>(data: *mut c_void)
-		where
-			F: Fn(),
-		{
-			unsafe {
-				let callback = (data as *mut F).as_ref().unwrap();
-				callback();
-			}
+		unsafe extern "C" fn call_closure<F: Fn()>(data: *mut c_void) {
+			unsafe { dispatch(data, |callback: &F| callback()) }
 		}
 
-		let data = Box::into_raw(Box::new(callback));
-
-		let (source, data) = unsafe {
-			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
-
-			let source = spa_interface_call_method!(
-				&mut iface as *mut crate::spa::sys::spa_interface,
-				crate::spa::sys::spa_loop_utils_methods,
-				add_idle,
-				enabled,
-				Some(call_closure::<F>),
-				data as *mut _
-			);
-
-			(source, Box::from_raw(data))
-		};
-
-		let ptr = ptr::NonNull::new(source).expect("source is NULL");
-
-		IdleSource {
-			ptr,
-			loop_: self,
-			_data: data,
-		}
+		self.add_source(
+			callback,
+			|iface, user_data| unsafe {
+				spa_interface_call_method!(
+					iface,
+					crate::spa::sys::spa_loop_utils_methods,
+					add_idle,
+					enabled,
+					Some(call_closure::<F>),
+					user_data
+				)
+			},
+			|ptr, loop_, _data| IdleSource { ptr, loop_, _data },
+		)
 	}
 
 	/// Register a new event with a callback that is called when the event happens.
@@ -249,38 +276,23 @@ impl Loop {
 		F: Fn() + 'static,
 		Self: Sized,
 	{
-		unsafe extern "C" fn call_closure<F>(data: *mut c_void, _count: u64)
-		where
-			F: Fn(),
-		{
-			unsafe {
-				let callback = (data as *mut F).as_ref().unwrap();
-				callback();
-			}
+		unsafe extern "C" fn call_closure<F: Fn()>(data: *mut c_void, _count: u64) {
+			unsafe { dispatch(data, |callback: &F| callback()) }
 		}
 
-		let data = Box::into_raw(Box::new(callback));
-
-		let (source, data) = unsafe {
-			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
-
-			let source = spa_interface_call_method!(
-				&mut iface as *mut crate::spa::sys::spa_interface,
-				crate::spa::sys::spa_loop_utils_methods,
-				add_event,
-				Some(call_closure::<F>),
-				data as *mut _
-			);
-			(source, Box::from_raw(data))
-		};
-
-		let ptr = ptr::NonNull::new(source).expect("source is NULL");
-
-		EventSource {
-			ptr,
-			loop_: self,
-			_data: data,
-		}
+		self.add_source(
+			callback,
+			|iface, user_data| unsafe {
+				spa_interface_call_method!(
+					iface,
+					crate::spa::sys::spa_loop_utils_methods,
+					add_event,
+					Some(call_closure::<F>),
+					user_data
+				)
+			},
+			|ptr, loop_, _data| EventSource { ptr, loop_, _data },
+		)
 	}
 
 	/// Register a timer with the loop with a callback that is called after the timer expired.
@@ -294,38 +306,23 @@ impl Loop {
 		F: Fn(u64) + 'static,
 		Self: Sized,
 	{
-		unsafe extern "C" fn call_closure<F>(data: *mut c_void, expirations: u64)
-		where
-			F: Fn(u64),
-		{
-			unsafe {
-				let callback = (data as *mut F).as_ref().unwrap();
-				callback(expirations);
-			}
+		unsafe extern "C" fn call_closure<F: Fn(u64)>(data: *mut c_void, expirations: u64) {
+			unsafe { dispatch(data, |callback: &F| callback(expirations)) }
 		}
 
-		let data = Box::into_raw(Box::new(callback));
-
-		let (source, data) = unsafe {
-			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
-
-			let source = spa_interface_call_method!(
-				&mut iface as *mut crate::spa::sys::spa_interface,
-				crate::spa::sys::spa_loop_utils_methods,
-				add_timer,
-				Some(call_closure::<F>),
-				data as *mut _
-			);
-			(source, Box::from_raw(data))
-		};
-
-		let ptr = ptr::NonNull::new(source).expect("source is NULL");
-
-		TimerSource {
-			ptr,
-			loop_: self,
-			_data: data,
-		}
+		self.add_source(
+			callback,
+			|iface, user_data| unsafe {
+				spa_interface_call_method!(
+					iface,
+					crate::spa::sys::spa_loop_utils_methods,
+					add_timer,
+					Some(call_closure::<F>),
+					user_data
+				)
+			},
+			|ptr, loop_, _data| TimerSource { ptr, loop_, _data },
+		)
 	}
 
 	/// Destroy a source that belongs to this loop.
@@ -377,7 +374,7 @@ pub trait IsSource {
 	fn as_ptr(&self) -> *mut crate::spa::sys::spa_source;
 }
 
-type IoSourceData<I> = (I, Box<dyn Fn(&mut I) + 'static>);
+type IoSourceData<I> = (I, Box<dyn Fn(&I) + 'static>);
 
 /// A source that can be used to react to IO events.
 ///
@@ -388,8 +385,8 @@ where
 {
 	ptr: ptr::NonNull<crate::spa::sys::spa_source>,
 	loop_: &'l Loop,
-	// Store data wrapper to prevent leak
-	_data: Box<IoSourceData<I>>,
+	// Shared with every dispatch in progress, so a callback dropping its own source keeps running.
+	_data: Rc<IoSourceData<I>>,
 }
 
 impl<'l, I> IsSource for IoSource<'l, I>
@@ -416,8 +413,8 @@ where
 pub struct IdleSource<'l> {
 	ptr: ptr::NonNull<crate::spa::sys::spa_source>,
 	loop_: &'l Loop,
-	// Store data wrapper to prevent leak
-	_data: Box<dyn Fn() + 'static>,
+	// Shared with every dispatch in progress, so a callback dropping its own source keeps running.
+	_data: Rc<dyn Fn() + 'static>,
 }
 
 impl<'l> IdleSource<'l> {
@@ -458,8 +455,8 @@ impl<'l> Drop for IdleSource<'l> {
 pub struct EventSource<'l> {
 	ptr: ptr::NonNull<crate::spa::sys::spa_source>,
 	loop_: &'l Loop,
-	// Store data wrapper to prevent leak
-	_data: Box<dyn Fn() + 'static>,
+	// Shared with every dispatch in progress, so a callback dropping its own source keeps running.
+	_data: Rc<dyn Fn() + 'static>,
 }
 
 impl<'l> IsSource for EventSource<'l> {
@@ -502,8 +499,8 @@ impl<'l> Drop for EventSource<'l> {
 pub struct TimerSource<'l> {
 	ptr: ptr::NonNull<crate::spa::sys::spa_source>,
 	loop_: &'l Loop,
-	// Store data wrapper to prevent leak
-	_data: Box<dyn Fn(u64) + 'static>,
+	// Shared with every dispatch in progress, so a callback dropping its own source keeps running.
+	_data: Rc<dyn Fn(u64) + 'static>,
 }
 
 impl<'l> TimerSource<'l> {

@@ -8,8 +8,17 @@
 A trimmed fork of [`pipewire-rs`](https://gitlab.freedesktop.org/pipewire/pipewire-rs) 0.10
 that needs no PipeWire headers, `pkg-config`, or C compiler to build and links no
 PipeWire library. Call [`load`] at setup to choose the PipeWire path; once it succeeds,
-the rest of the API matches upstream's, minus its `thread_loop` module. Loading needs
+the rest of the API matches upstream's, minus its `thread_loop` module and lifetime-bound
+`*Box` owners (apart from `PropertiesBox`), and with lossy
+`Cow<str>` daemon strings in `core::Info` and `node::NodeState::Error`. Loading needs
 libpipewire 0.3.50 or newer.
+
+Unlike upstream, safe code cannot cause a use-after-free, data race, or null dereference:
+listeners may outlive their objects and drop themselves from their callbacks, a stream,
+core, context, or loop dropped in a callback is destroyed after it, stream callbacks are
+`Fn` over shared user data, `disconnect` refuses to run inside `connect`, buffers dequeue
+only inside the `process` callback and lend one writable plane at a time, proxies hold
+their core, property getters return copies, and streams refuse PipeWire's `RT_PROCESS` flag.
 
 ```no_run
 use kodecs_pipewire::{context::ContextRc, main_loop::MainLoopRc};
@@ -35,9 +44,10 @@ it through a [`channel`].
 
 ## Smart pointers to PipeWire objects
 
-`*Box` types borrow the objects they depend on, such as a core's context, so lifetimes
-keep those alive. `*Rc` types instead hold a reference to them, for when lifetimes get in
-the way.
+`*Rc` types share ownership of an object and hold a reference to the objects it depends
+on, such as a core's context, so those stay alive in any drop order. `*Weak` types refer to
+an `*Rc`'s object without keeping it alive. [`properties::PropertiesBox`] uniquely owns a
+properties dictionary.
 "#
 )]
 #![cfg(target_os = "linux")]
@@ -61,7 +71,9 @@ pub mod stream;
 pub mod types;
 
 mod error;
+mod listener;
 mod loader;
+mod teardown;
 #[cfg(test)]
 mod tests;
 
@@ -79,6 +91,19 @@ pub use loader::{LoadError, load};
 )]
 pub mod sys;
 
+/// Daemon text as UTF-8, replacing invalid bytes and mapping NULL to `""`.
+///
+/// # Safety
+///
+/// A non-NULL `ptr` must point to a NUL-terminated string that outlives `'a`.
+pub(crate) unsafe fn lossy<'a>(ptr: *const std::os::raw::c_char) -> std::borrow::Cow<'a, str> {
+	if ptr.is_null() {
+		std::borrow::Cow::Borrowed("")
+	} else {
+		unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy()
+	}
+}
+
 static INITIALIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// Initialize PipeWire once per process, reading `PIPEWIRE_DEBUG` for logging.
@@ -92,11 +117,23 @@ pub fn init() {
 
 /// Deinitialize PipeWire, a no-op unless [`init`] initialized it.
 ///
+/// First destroys what owners dropped inside callbacks left for the next loop iteration.
+///
 /// # Safety
-/// Call at most once per process, once no PipeWire threads run and every
-/// PipeWire resource is released.
+/// Call at most once per process, outside every callback, once no PipeWire threads run and
+/// every PipeWire handle is dropped.
 pub unsafe fn deinit() {
+	teardown::drain();
 	if INITIALIZED.get().is_some() {
 		unsafe { loaded().pw_deinit() }
+	}
+}
+
+#[cfg(test)]
+mod lossy {
+	#[test]
+	fn null_and_invalid_utf8() {
+		assert_eq!(unsafe { super::lossy(std::ptr::null()) }, "");
+		assert_eq!(unsafe { super::lossy(c"ok\xff".as_ptr()) }, "ok\u{fffd}");
 	}
 }

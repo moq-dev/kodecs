@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.2.3...kodecs-rtmp-v0.3.0) - 2026-12-07
+
+### Other
+
+- [**breaking**] move state machines to typestate and deduplicate shared patterns ([#199](https://github.com/moq-dev/kodecs/pull/199))
+
+### Changed
+
+- **Breaking:** `Handshake`, `ClientSession`, and `ServerSession` take a state type parameter, and
+  calls that change the state consume the value. `process_bytes` returns `HandshakeStep`, and
+  `handle_input` returns the session as `ClientSessionAny` or `ServerSessionAny`. Calls made in
+  the wrong state no longer compile. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** a server answers requests with `accept_connect` / `reject_connect`,
+  `accept_publish` / `reject_publish`, and `accept_play` / `reject_play` in place of
+  `accept_request` and `reject_request`, and the request events lose `request_id`. Playback
+  calls drop their `stream_id` argument.
+
+### Removed
+
+- **Breaking:** `HandshakeProcessResult`, the `ClientState` enum (now a marker trait),
+  `HandshakeError::{HandshakeAlreadyCompleted, UnknownPacket1Format}`,
+  `ClientSessionError::{CantConnectWhileAlreadyConnected, NoKnownActiveStreamIdWhenRequired}`,
+  and `ServerSessionError::{InvalidRequestId, ActionAttemptedOnInactiveStream}`.
+
+## [0.2.3](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.2.2...kodecs-rtmp-v0.2.3) - 2026-12-06
+
+### Other
+
+- Fix the Nightly's reference import, swole version clash, and Kani memory ([#154](https://github.com/moq-dev/kodecs/pull/154))
+- Cut dead code and port-bringup tests from kodecs-opus and kodecs-rtmp ([#157](https://github.com/moq-dev/kodecs/pull/157))
+
 ## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.2.1...kodecs-rtmp-v0.2.2) - 2026-12-05
 
 ### Fixed

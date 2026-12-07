@@ -61,7 +61,9 @@ pub mod time;
 fn sessions_stay_send_sync_and_unwind_safe() {
 	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
 	check::<sessions::ServerSession>();
+	check::<sessions::ServerSessionAny>();
 	check::<sessions::ClientSession>();
+	check::<sessions::ClientSessionAny>();
 	check::<sessions::ServerSessionConfig>();
 	check::<sessions::ClientSessionConfig>();
 }

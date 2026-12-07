@@ -3,7 +3,7 @@
 mod cabac;
 pub(super) mod inter;
 
-use super::cabac::Engine;
+use super::cabac::{Engine, State as EngineState};
 use super::intra::{self, Edges};
 use super::macroblock::{self, Context, Kind, Mb, raster};
 use super::mc::{Kernels, PAD, Plane};
@@ -11,7 +11,7 @@ use super::picture::Picture;
 use super::refs::Ref;
 use super::state::Mbs;
 use super::tables::chroma_qp;
-use super::transform;
+use super::transform::{self, Scaling};
 use crate::syntax::{BitReader, Error, Level, SliceType, WeightTable};
 
 /// How inter predictions are weighted (8.4.2.3).
@@ -43,12 +43,18 @@ pub struct Slice<'a> {
 	pub first: usize,
 	/// `PicHeightInMbs`.
 	pub height: usize,
-	/// `SliceQPY`.
+	/// `QPY` of the previous macroblock, which [`decode`](Self::decode) loads from its cursor.
 	pub qp: i32,
 	/// `constrained_intra_pred_flag`.
 	pub constrained: bool,
 	/// `chroma_qp_index_offset` and `second_chroma_qp_index_offset`.
 	pub chroma_qp_offset: [i32; 2],
+	/// `transform_8x8_mode_flag` in the PPS.
+	pub transform_8x8: bool,
+	/// Whether the SPS uses High profile's longer CAVLC level prefixes.
+	pub extended_levels: bool,
+	/// The effective scaling lists from the PPS and SPS.
+	pub scaling: Scaling<'a>,
 	/// The current picture's `PicOrderCnt`.
 	pub poc: i32,
 	/// `direct_spatial_mv_pred_flag`.
@@ -59,12 +65,188 @@ pub struct Slice<'a> {
 	pub mv_range: [(i32, i32); 2],
 	/// How predictions are weighted.
 	pub weighting: Weighting<'a>,
-	/// `mb_qp_delta` of the previous macroblock in the slice, 0 where it had none.
+	/// `mb_qp_delta` of the previous macroblock in the slice, 0 where it had none, which
+	/// [`decode`](Self::decode) loads from its cursor.
 	pub last_qp_delta: i32,
 	/// CABAC's `Abs(mvd_lX)` of each 4x4 block of the current macroblock, saturated.
 	pub mvd_ctx: [[[u8; 2]; 16]; 2],
 	/// CABAC's 8x8 blocks of the current macroblock whose `ref_idx_lX` is above 0, by list.
 	pub ref_ctx: [u8; 2],
+}
+
+/// How far a slice's data has decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+	/// The next macroblock, or whether one follows, needs more of the slice's data.
+	More,
+	/// The slice's last macroblock is decoded; [`Cursor::finish`] checks what follows it.
+	Done,
+}
+
+/// Where a slice's decoding stands between pieces of its data.
+pub struct Cursor {
+	/// The next macroblock's address.
+	pub addr: usize,
+	/// `QPY` of the last macroblock decoded.
+	qp: i32,
+	/// `mb_qp_delta` of the last macroblock decoded.
+	last_qp_delta: i32,
+	entropy: Entropy,
+}
+
+#[allow(
+	clippy::large_enum_variant,
+	reason = "a slice has one cursor, so boxing the engine's state would only add an allocation per slice"
+)]
+enum Entropy {
+	Cavlc(Cavlc),
+	Cabac(Cabac),
+}
+
+/// Where CAVLC slice data stands: the next syntax element and the bit it starts at.
+struct Cavlc {
+	/// The RBSP bit the next syntax element starts at.
+	pos: usize,
+	/// Whether `mb_skip_run` comes next, rather than a macroblock.
+	run: bool,
+	/// Whether `more_rbsp_data()` decides what comes next.
+	check: bool,
+	/// The bytes from `pos` on already searched for set bits, and how many those held, so data
+	/// arriving a byte at a time is searched once.
+	scanned: usize,
+	ones: u32,
+	/// The stop bit, found once the RBSP is whole.
+	stop: Option<usize>,
+}
+
+impl Cavlc {
+	/// Moves on to the syntax element at bit `pos`.
+	fn advance(&mut self, pos: usize, run: bool, check: bool) {
+		*self = Self {
+			pos,
+			run,
+			check,
+			scanned: pos / 8,
+			ones: 0,
+			stop: self.stop,
+		};
+	}
+
+	/// `more_rbsp_data()` (7.2) at `pos`, or `None` until the data so far tells: a set bit after
+	/// `pos` that isn't the RBSP's last, its stop bit.
+	fn more_data(&mut self, rbsp: &[u8], complete: bool) -> Result<Option<bool>, Error> {
+		if complete {
+			let stop = self.stop(rbsp)?;
+			return match self.pos.cmp(&stop) {
+				std::cmp::Ordering::Less => Ok(Some(true)),
+				std::cmp::Ordering::Equal => Ok(Some(false)),
+				// The last macroblock read past the stop bit.
+				std::cmp::Ordering::Greater => Err(Error::Eof),
+			};
+		}
+		Ok(self.ones(rbsp, 2).then_some(true))
+	}
+
+	/// Whether the stop bit can still follow the picture's last macroblock, ending at `pos`, or
+	/// `None` until the data so far tells: a last macroblock that read the stop bit is damaged,
+	/// and its picture must not go out.
+	fn stop_follows(&mut self, rbsp: &[u8], complete: bool) -> Result<Option<()>, Error> {
+		if complete {
+			if self.pos > self.stop(rbsp)? {
+				return Err(Error::Eof);
+			}
+			return Ok(Some(()));
+		}
+		Ok(self.ones(rbsp, 1).then_some(()))
+	}
+
+	/// The RBSP's stop bit, once it is whole.
+	fn stop(&mut self, rbsp: &[u8]) -> Result<usize, Error> {
+		match self.stop {
+			Some(stop) => Ok(stop),
+			None => Ok(*self.stop.insert(stop_bit(rbsp)?)),
+		}
+	}
+
+	/// Whether the data so far holds `want` set bits from `pos` on.
+	fn ones(&mut self, rbsp: &[u8], want: u32) -> bool {
+		while self.ones < want
+			&& let Some(&byte) = rbsp.get(self.scanned)
+		{
+			let mask = if self.scanned == self.pos / 8 {
+				0xff >> (self.pos % 8)
+			} else {
+				0xff
+			};
+			self.ones += (byte & mask).count_ones();
+			self.scanned += 1;
+		}
+		self.ones >= want
+	}
+}
+
+/// Where CABAC slice data stands.
+struct Cabac {
+	/// The slice header's length in RBSP bits, which `cabac_alignment_one_bit`s follow.
+	header_bits: usize,
+	/// The column of [`CABAC_INIT`](super::tables::CABAC_INIT) the slice initialises from.
+	column: usize,
+	/// The engine, once started.
+	engine: Option<EngineState>,
+}
+
+impl Cursor {
+	/// The start of a slice's data, after a header `header_bits` RBSP bits long, at macroblock
+	/// `first` with `SliceQPY` `qp`; `cabac_init_idc` for a CABAC slice of `kind`.
+	pub fn new(first: usize, qp: i32, header_bits: usize, kind: SliceType, cabac: Option<u8>) -> Self {
+		let entropy = match cabac {
+			Some(init_idc) => Entropy::Cabac(Cabac {
+				header_bits,
+				column: if kind == SliceType::I {
+					0
+				} else {
+					1 + usize::from(init_idc)
+				},
+				engine: None,
+			}),
+			None => Entropy::Cavlc(Cavlc {
+				pos: header_bits,
+				run: true,
+				check: false,
+				scanned: header_bits / 8,
+				ones: 0,
+				stop: None,
+			}),
+		};
+		Self {
+			addr: first,
+			qp,
+			last_qp_delta: 0,
+			entropy,
+		}
+	}
+
+	/// Checks, once the whole RBSP has arrived and [`Slice::decode`] returned
+	/// [`Progress::Done`], that the RBSP's trailing bits follow the slice's last macroblock and
+	/// nothing else does.
+	pub fn finish(&mut self, rbsp: &[u8]) -> Result<(), Error> {
+		match &mut self.entropy {
+			Entropy::Cavlc(cavlc) => match cavlc.more_data(rbsp, true)? {
+				Some(false) => Ok(()),
+				_ => Err(Error::Range),
+			},
+			Entropy::Cabac(Cabac {
+				engine: Some(saved), ..
+			}) => Engine::resume(rbsp, saved.clone()).finish(),
+			Entropy::Cabac(_) => Err(Error::Eof),
+		}
+	}
+}
+
+/// The position of an RBSP's stop bit, its last set bit.
+fn stop_bit(rbsp: &[u8]) -> Result<usize, Error> {
+	let last = rbsp.iter().rposition(|&b| b != 0).ok_or(Error::NoStopBit)?;
+	Ok(8 * last + 7 - rbsp[last].trailing_zeros() as usize)
 }
 
 /// The macroblocks around the current one, by address, where available (6.4.9).
@@ -95,7 +277,7 @@ impl Motion {
 }
 
 /// `luma4x4BlkIdx` of the 4x4 block at (`x`, `y`) (6.4.13.1).
-fn blk_index(x: usize, y: usize) -> usize {
+pub(super) fn blk_index(x: usize, y: usize) -> usize {
 	8 * (y / 2) + 4 * (x / 2) + 2 * (y % 2) + (x % 2)
 }
 
@@ -115,88 +297,160 @@ impl Slice<'_> {
 		Ok(())
 	}
 
-	/// Decodes CAVLC slice data after the header in `r`, from macroblock `first`, returning the
-	/// address after its last macroblock.
-	pub fn decode_cavlc(&mut self, r: &mut BitReader) -> Result<usize, Error> {
-		let width = self.mbs.width;
-		let total = width * self.height;
-		let mut addr = self.first;
-		let mut mb = Mb::new();
+	/// Decodes the macroblocks the slice data so far completes, from where `cursor` stands.
+	///
+	/// `rbsp` is the slice's RBSP as far as it has arrived, and `complete` says whether that is
+	/// all of it. Each macroblock is attempted on the bytes there, and committed only once it
+	/// decodes without reading past them; otherwise the attempt is undone and the call returns
+	/// [`Progress::More`]. So the macroblocks decoded, and any error, are the same however the
+	/// RBSP is split.
+	pub fn decode(&mut self, rbsp: &[u8], complete: bool, cursor: &mut Cursor) -> Result<Progress, Error> {
+		self.qp = cursor.qp;
+		self.last_qp_delta = cursor.last_qp_delta;
+		let result = match &mut cursor.entropy {
+			Entropy::Cavlc(cavlc) => self.decode_cavlc(rbsp, complete, &mut cursor.addr, cavlc),
+			Entropy::Cabac(cabac) => self.decode_cabac(rbsp, complete, &mut cursor.addr, cabac),
+		};
+		cursor.qp = self.qp;
+		cursor.last_qp_delta = self.last_qp_delta;
+		result
+	}
+
+	/// CAVLC slice data (7.3.4).
+	fn decode_cavlc(
+		&mut self,
+		rbsp: &[u8],
+		complete: bool,
+		addr: &mut usize,
+		state: &mut Cavlc,
+	) -> Result<Progress, Error> {
+		let total = self.mbs.width * self.height;
 		let inter = self.kind != SliceType::I;
+		let mut mb = Mb::new();
 		loop {
-			if inter {
-				let run = r.read_ue()? as usize;
-				if run > total - addr {
+			// Past the picture's last macroblock, only its stop bit is checked before the picture
+			// goes out; whatever follows it is checked once the slice ends.
+			if *addr == total {
+				return Ok(match state.stop_follows(rbsp, complete)? {
+					Some(()) => Progress::Done,
+					None => Progress::More,
+				});
+			}
+			if state.check {
+				match state.more_data(rbsp, complete)? {
+					None => return Ok(Progress::More),
+					Some(false) => return Ok(Progress::Done),
+					Some(true) => state.check = false,
+				}
+			}
+			let mut r = BitReader::new(rbsp)?;
+			r.skip_bits(state.pos)?;
+			// Until the slice is whole, a failed read may have run past the data so far, or
+			// matched no code against the zeros a peek reads there, so it waits for more.
+			if inter && state.run {
+				let run = match r.read_ue() {
+					Ok(run) => run as usize,
+					Err(_) if !complete => return Ok(Progress::More),
+					Err(err) => return Err(err),
+				};
+				if run > total - *addr {
 					return Err(Error::Range);
 				}
 				for _ in 0..run {
-					self.skip(addr)?;
-					addr += 1;
+					self.skip(*addr)?;
+					*addr += 1;
 				}
-				if run > 0 && !r.more_data() {
-					break;
-				}
+				state.advance(r.position(), false, run > 0);
+				continue;
 			}
-			if addr >= total {
-				return Err(Error::Range);
-			}
-			let around = self.around(addr);
+			let around = self.around(*addr);
 			let ctx = self.context(&around);
-			macroblock::parse(r, &ctx, &mut mb)?;
-			self.reconstruct(&around, &mb)?;
-			addr += 1;
-			if !r.more_data() {
-				break;
+			match macroblock::parse(&mut r, &ctx, &mut mb) {
+				Ok(()) => {}
+				Err(_) if !complete => return Ok(Progress::More),
+				Err(err) => return Err(err),
 			}
+			self.reconstruct(&around, &mb)?;
+			*addr += 1;
+			state.advance(r.position(), true, true);
 		}
-		Ok(addr)
 	}
 
-	/// Decodes CABAC slice data, which starts at byte `at` of `rbsp` after the header and its
-	/// alignment, from macroblock `first`, returning the address after its last macroblock.
-	pub fn decode_cabac(&mut self, rbsp: &[u8], at: usize, init_idc: u8) -> Result<usize, Error> {
-		let width = self.mbs.width;
-		let total = width * self.height;
-		let column = if self.kind == SliceType::I {
-			0
-		} else {
-			1 + usize::from(init_idc)
+	/// CABAC slice data (7.3.4).
+	fn decode_cabac(
+		&mut self,
+		rbsp: &[u8],
+		complete: bool,
+		addr: &mut usize,
+		state: &mut Cabac,
+	) -> Result<Progress, Error> {
+		let total = self.mbs.width * self.height;
+		let mut e = match state.engine.take() {
+			Some(saved) => Engine::resume(rbsp, saved),
+			None => {
+				// cabac_alignment_one_bit, then the 9 bits of codIOffset, which the engine must
+				// not start on zeros standing in for bits yet to arrive.
+				let at = state.header_bits.div_ceil(8);
+				if !complete && rbsp.len() < at + 2 {
+					return Ok(Progress::More);
+				}
+				for bit in state.header_bits..8 * at {
+					let byte = rbsp.get(bit / 8).ok_or(Error::Eof)?;
+					if byte & (0x80 >> (bit % 8)) == 0 {
+						return Err(Error::Range);
+					}
+				}
+				Engine::new(rbsp, at, state.column, self.qp, self.transform_8x8)?
+			}
 		};
-		let mut e = Engine::new(rbsp, at, column, self.qp)?;
-		let mut addr = self.first;
 		let mut mb = Mb::new();
-		self.last_qp_delta = 0;
 		loop {
-			if addr >= total {
+			if *addr >= total {
 				return Err(Error::Range);
 			}
-			let around = self.around(addr);
-			let skipped = match self.kind {
-				SliceType::I => false,
-				kind => {
-					let offset = if kind == SliceType::B { 24 } else { 11 };
-					let inc = [around.a, around.b]
-						.into_iter()
-						.filter(|n| n.is_some_and(|n| !self.mbs.skip[n]))
-						.count();
-					e.skip(offset, inc)
-				}
-			};
+			let saved = (!complete).then(|| e.save());
+			let attempt = self.attempt_cabac(&mut e, *addr, &mut mb);
+			// The engine reads zeros past the data, so an attempt that consumed more bits than
+			// have arrived waits for them, as does an I_PCM macroblock's samples.
+			let short = e.check_eof().is_err() || matches!(attempt, Err(Error::Eof));
+			if short && let Some(saved) = saved {
+				state.engine = Some(saved);
+				return Ok(Progress::More);
+			}
+			let (around, skipped, end) = attempt?;
+			e.check_eof()?;
 			if skipped {
-				e.check_eof()?;
-				self.skip(addr)?;
+				self.skip(*addr)?;
 			} else {
-				self.parse_cabac(&mut e, &around, &mut mb)?;
-				e.check_eof()?;
 				self.reconstruct(&around, &mb)?;
 			}
-			addr += 1;
-			if e.terminate() {
-				break;
+			*addr += 1;
+			if end {
+				state.engine = Some(e.save());
+				return Ok(Progress::Done);
 			}
 		}
-		e.finish()?;
-		Ok(addr)
+	}
+
+	/// Parses one CABAC macroblock: `mb_skip_flag`, `macroblock_layer()` unless skipped, and
+	/// `end_of_slice_flag`.
+	fn attempt_cabac(&mut self, e: &mut Engine, addr: usize, mb: &mut Mb) -> Result<(Around, bool, bool), Error> {
+		let around = self.around(addr);
+		let skipped = match self.kind {
+			SliceType::I => false,
+			kind => {
+				let offset = if kind == SliceType::B { 24 } else { 11 };
+				let inc = [around.a, around.b]
+					.into_iter()
+					.filter(|n| n.is_some_and(|n| !self.mbs.skip[n]))
+					.count();
+				e.skip(offset, inc)
+			}
+		};
+		if !skipped {
+			self.parse_cabac(e, &around, mb)?;
+		}
+		Ok((around, skipped, e.terminate()))
 	}
 
 	/// The neighbours of macroblock `addr` within the slice.
@@ -215,34 +469,14 @@ impl Slice<'_> {
 
 	/// The neighbours' coefficient counts for CAVLC parsing.
 	fn context(&self, around: &Around) -> Context {
-		let mut left = [-1i8; 8];
-		let mut top = [-1i8; 8];
-		if let Some(a) = around.a {
-			let t = &self.mbs.total[a];
-			for y in 0..4 {
-				left[y] = t[3 + 4 * y] as i8;
-			}
-			for c in 0..2 {
-				for y in 0..2 {
-					left[4 + 2 * c + y] = t[16 + 4 * c + 1 + 2 * y] as i8;
-				}
-			}
-		}
-		if let Some(b) = around.b {
-			let t = &self.mbs.total[b];
-			for x in 0..4 {
-				top[x] = t[12 + x] as i8;
-			}
-			for c in 0..2 {
-				for x in 0..2 {
-					top[4 + 2 * c + x] = t[16 + 4 * c + 2 + x] as i8;
-				}
-			}
-		}
+		let (left, top) = self.mbs.neighbour_totals(around.a, around.b);
 		let refs = |l: usize| self.refs[l].len() as u8;
 		Context {
 			p: self.kind != SliceType::I,
 			b: self.kind == SliceType::B,
+			transform_8x8: self.transform_8x8,
+			direct_8x8: self.direct_8x8,
+			extended_levels: self.extended_levels,
 			refs: [refs(0), refs(1)],
 			left,
 			top,
@@ -260,7 +494,8 @@ impl Slice<'_> {
 		let kind = mb.kind;
 		let mbs = &mut *self.mbs;
 		mbs.slice[addr] = self.index;
-		mbs.i4x4[addr] = kind == Kind::I4x4;
+		mbs.i_nxn[addr] = kind == Kind::INxN;
+		mbs.transform_8x8[addr] = mb.transform_8x8;
 		mbs.skip[addr] = kind == Kind::Skip;
 		mbs.direct[addr] = kind == Kind::Direct;
 		mbs.qp[addr] = if kind == Kind::Pcm { 0 } else { qp as i8 };
@@ -269,11 +504,19 @@ impl Slice<'_> {
 		for (blk, &t) in mb.total[..16].iter().enumerate() {
 			coded |= u16::from(t > 0) << blk;
 		}
+		if mb.transform_8x8 {
+			// Any nonzero coefficient in an 8x8 transform contributes to bS on all its edges.
+			for mask in [0x0033, 0x00cc, 0x3300, 0xcc00] {
+				if coded & mask != 0 {
+					coded |= mask;
+				}
+			}
+		}
 		mbs.coded[addr] = coded;
 		let (cbp, chroma_mode, dc_coded) = match kind {
 			Kind::Pcm => (0x2f, 0, 7),
 			Kind::Skip => (0, 0, 0),
-			Kind::I4x4 | Kind::I16x16(_) => (mb.cbp, mb.chroma_mode, mb.dc_coded),
+			Kind::INxN | Kind::I16x16(_) => (mb.cbp, mb.chroma_mode, mb.dc_coded),
 			_ => (mb.cbp, 0, mb.dc_coded),
 		};
 		mbs.cbp[addr] = cbp;
@@ -347,7 +590,7 @@ impl Slice<'_> {
 		let mut motion = Motion::new();
 		match mb.kind {
 			Kind::Pcm => self.pcm(addr, mb),
-			Kind::I4x4 => self.intra4x4(around, mb)?,
+			Kind::INxN => self.intra_nxn(around, mb)?,
 			Kind::I16x16(mode) => self.intra16x16(around, mb, mode)?,
 			_ => self.inter(around, mb, &mut motion)?,
 		}
@@ -384,13 +627,16 @@ impl Slice<'_> {
 		}
 	}
 
-	/// An `I_NxN` macroblock: each 4x4 block's mode, prediction, and residual in turn (8.3.1).
-	fn intra4x4(&mut self, around: &Around, mb: &Mb) -> Result<(), Error> {
+	/// An `I_NxN` macroblock: each block's mode, prediction, and residual in turn (8.3.1–2).
+	fn intra_nxn(&mut self, around: &Around, mb: &Mb) -> Result<(), Error> {
 		let addr = around.addr;
 		let (x0, y0) = self.origin(addr);
 		let mut modes = [2u8; 16];
-		for blk in 0..16 {
-			let at = raster(blk);
+		let step = if mb.transform_8x8 { 2 } else { 1 };
+		let group = step * step;
+		let neighbours = [around.a, around.b, around.c, around.d].map(|n| self.intra_ok(n));
+		for blk in 0..16 / group {
+			let at = raster(blk * group);
 			let (x, y) = (at % 4, at / 4);
 			// The neighbours' modes, or 2 where they have none (8.3.1.1).
 			let a = if x > 0 {
@@ -403,50 +649,42 @@ impl Slice<'_> {
 			} else {
 				around.b.map(|b| self.mode_of(b, 12 + x))
 			};
-			let predicted = match (a, b) {
-				(Some(Some(a)), Some(Some(b))) => a.min(b),
-				_ => 2,
-			};
+			let predicted = intra::predicted4x4(a, b);
 			let mode = match mb.rem_modes[blk] {
 				-1 => predicted,
 				rem if (rem as u8) < predicted => rem as u8,
 				rem => rem as u8 + 1,
 			};
-			modes[at] = mode;
+			// Replicate an 8x8 mode so either block size can read any adjacent position.
+			for row in y..y + step {
+				modes[4 * row + x..4 * row + x + step].fill(mode);
+			}
 
-			let edges = Edges {
-				left: x > 0 || self.intra_ok(around.a),
-				top: y > 0 || self.intra_ok(around.b),
-				top_left: match (x > 0, y > 0) {
-					(true, true) => true,
-					(false, true) => self.intra_ok(around.a),
-					(true, false) => self.intra_ok(around.b),
-					(false, false) => self.intra_ok(around.d),
-				},
-				top_right: match (y, x) {
-					(0, 3) => self.intra_ok(around.c),
-					(0, _) => self.intra_ok(around.b),
-					(_, 3) => false,
-					_ => blk_index(x + 1, y - 1) < blk,
-				},
-			};
-			intra::pred4x4(&mut self.pic.planes[0], x0 + 4 * x, y0 + 4 * y, mode, edges)?;
-			if mb.total[at] > 0 {
-				let mut d = [0; 16];
-				transform::scale(&mb.luma[blk], 0, self.qp, None, &mut d)?;
-				add(&mut self.pic.planes[0], x0 + 4 * x, y0 + 4 * y, &d);
+			let edges = Edges::block(blk * group, step, neighbours);
+			let (x, y) = (x0 + 4 * x, y0 + 4 * y);
+			if mb.transform_8x8 {
+				intra::pred8x8(&mut self.pic.planes[0], x, y, mode, edges)?;
+				self.luma_residual8x8(mb, blk, x, y)?;
+			} else {
+				intra::pred4x4(&mut self.pic.planes[0], x, y, mode, edges)?;
+				if mb.total[at] > 0 {
+					let mut d = [0; 16];
+					let weights = self.scaling.list4(true, 0);
+					transform::scale(&mb.luma[blk], 0, self.qp, None, weights, &mut d)?;
+					add(&mut self.pic.planes[0], x, y, &d);
+				}
 			}
 		}
 		self.mbs.modes[addr] = modes;
 		Ok(())
 	}
 
-	/// `Intra4x4PredMode` of block `at` of neighbour `n` for prediction: `None` when the
+	/// Intra mode of block `at` of neighbour `n`: `None` when the
 	/// neighbour forces DC (inter under constrained intra prediction), 2 when it is not `I_NxN`.
 	fn mode_of(&self, n: usize, at: usize) -> Option<u8> {
 		if self.constrained && !self.pic.motion.intra[n] {
 			None
-		} else if self.mbs.i4x4[n] {
+		} else if self.mbs.i_nxn[n] {
 			Some(self.mbs.modes[n][at])
 		} else {
 			Some(2)
@@ -464,14 +702,15 @@ impl Slice<'_> {
 		};
 		intra::pred16x16(&mut self.pic.planes[0], x0, y0, mode, edges)?;
 		let mut dc = [0; 16];
-		transform::luma_dc(&mb.dc, self.qp, &mut dc)?;
+		let weights = self.scaling.list4(true, 0);
+		transform::luma_dc(&mb.dc, self.qp, weights[0], &mut dc)?;
 		for blk in 0..16 {
 			let at = raster(blk);
 			if dc[at] == 0 && mb.total[at] == 0 {
 				continue;
 			}
 			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 1, self.qp, Some(dc[at]), &mut d)?;
+			transform::scale(&mb.luma[blk], 1, self.qp, Some(dc[at]), weights, &mut d)?;
 			add(&mut self.pic.planes[0], x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
 		}
 		Ok(())
@@ -500,13 +739,14 @@ impl Slice<'_> {
 		let (x0, y0) = self.origin(addr);
 		for c in 0..2 {
 			let qpc = chroma_qp((self.qp + self.chroma_qp_offset[c]).clamp(0, 51));
-			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc)?;
+			let weights = self.scaling.list4(mb.kind.intra(), c + 1);
+			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc, weights[0])?;
 			for (blk, dc) in dc.into_iter().enumerate() {
 				if dc == 0 && mb.total[16 + 4 * c + blk] == 0 {
 					continue;
 				}
 				let mut d = [0; 16];
-				transform::scale(&mb.chroma_ac[c][blk], 1, qpc, Some(dc), &mut d)?;
+				transform::scale(&mb.chroma_ac[c][blk], 1, qpc, Some(dc), weights, &mut d)?;
 				add(
 					&mut self.pic.planes[1 + c],
 					x0 / 2 + 4 * (blk % 2),
@@ -521,14 +761,33 @@ impl Slice<'_> {
 	/// The luma residual of an inter macroblock.
 	fn inter_residual(&mut self, addr: usize, mb: &Mb) -> Result<(), Error> {
 		let (x0, y0) = self.origin(addr);
+		if mb.transform_8x8 {
+			for blk in 0..4 {
+				self.luma_residual8x8(mb, blk, x0 + 8 * (blk % 2), y0 + 8 * (blk / 2))?;
+			}
+			return Ok(());
+		}
+		let weights = self.scaling.list4(false, 0);
 		for blk in 0..16 {
 			let at = raster(blk);
 			if mb.total[at] == 0 {
 				continue;
 			}
 			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 0, self.qp, None, &mut d)?;
+			transform::scale(&mb.luma[blk], 0, self.qp, None, weights, &mut d)?;
 			add(&mut self.pic.planes[0], x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
+		}
+		Ok(())
+	}
+
+	/// Adds the luma residual of 8x8 block `blk` at (`x`, `y`).
+	fn luma_residual8x8(&mut self, mb: &Mb, blk: usize, x: usize, y: usize) -> Result<(), Error> {
+		if mb.cbp & (1 << blk) != 0 {
+			let weights = self.scaling.list8(mb.kind.intra());
+			let d = transform::scale8x8(&mb.luma.as_chunks::<4>().0[blk], self.qp, weights)?;
+			let plane = &mut self.pic.planes[0];
+			let at = (y + PAD) * plane.stride + x + PAD;
+			transform::add8x8(&d, &mut plane.data[at..], plane.stride);
 		}
 		Ok(())
 	}

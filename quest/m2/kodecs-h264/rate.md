@@ -22,6 +22,8 @@ refresh at equal BD-rate.
   coded in this frame and the same rows in the last one.
 - Motion vectors in refreshed regions must not reference the not-yet-refreshed
   area, or the refresh never completes; constrain search there.
+- Count the target bitrate against the level's `MaxBR`, and each frame's byte
+  budget against its access unit's `MinCR` bound, when picking the SPS level.
 - A moq group starts at a keyframe for subscribers joining it. Recommended:
   an IDR on group boundaries the application requests, intra refresh between
   them; the API exposes both.

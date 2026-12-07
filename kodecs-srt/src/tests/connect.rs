@@ -10,7 +10,9 @@ use crate::{
 	connection::{DuplexConnection, Input},
 	listener::{self, AccessControlResponse, MultiplexListener},
 	packet::*,
-	protocol::pending_connection::{ConnectionResult, connect::Connect},
+	protocol::pending_connection::connect::{
+		ConclusionStep, ConclusionWait, Configured, Connect, InductionStep, InductionWait,
+	},
 	settings::*,
 };
 
@@ -19,10 +21,17 @@ use super::simulator::*;
 const CONN_TICK_TIME: Duration = Duration::from_millis(100);
 
 #[allow(clippy::large_enum_variant, reason = "a test")]
+enum CallerPhase {
+	Configured(Connect<Configured>),
+	Induction(Connect<InductionWait>),
+	Conclusion(Connect<ConclusionWait>),
+}
+
+#[allow(clippy::large_enum_variant, reason = "a test")]
 enum ConnectEntity {
 	/// A listener, and the passphrase it accepts each caller with.
 	PendingL(MultiplexListener, Option<KeySettings>),
-	PendingC(Connect, Instant),
+	PendingC(CallerPhase, Instant),
 	Done(Option<DuplexConnection>),
 }
 
@@ -42,9 +51,8 @@ impl ConnectEntity {
 		conn: &mut NetworkSimulator,
 		sim: &mut RandomLossSimulation,
 	) {
-		use ConnectionResult::*;
-		let res = match self {
-			ConnectEntity::PendingL(l, key_settings) => {
+		match std::mem::replace(self, ConnectEntity::Done(None)) {
+			ConnectEntity::PendingL(mut l, key_settings) => {
 				// Accept whatever asks, and hand the connection over once it opens.
 				let mut input = listener::Input::Packet(Ok((packet, remote_sa)));
 				let opened = loop {
@@ -61,62 +69,78 @@ impl ConnectEntity {
 						_ => break None,
 					};
 				};
-				match opened {
-					Some((pack, c)) => Connected(pack, c),
-					None => NoAction,
+				if let Some((pack, c)) = opened {
+					if let Some(pack) = pack {
+						conn.send_lossy(sim, now, pack);
+					}
+					*self = ConnectEntity::Done(Some(DuplexConnection::new(c)));
+				} else {
+					*self = ConnectEntity::PendingL(l, key_settings);
 				}
 			}
-			ConnectEntity::PendingC(c, _) => c.handle_packet(Ok((packet, remote_sa)), now),
-			ConnectEntity::Done(Some(c)) => {
+			ConnectEntity::PendingC(phase, nct) => match phase {
+				CallerPhase::Configured(c) => {
+					*self = ConnectEntity::PendingC(CallerPhase::Configured(c), nct);
+				}
+				CallerPhase::Induction(c) => match c.handle_packet(Ok((packet, remote_sa)), now) {
+					InductionStep::Concluding(next, pack) => {
+						conn.send_lossy(sim, now, pack);
+						*self = ConnectEntity::PendingC(CallerPhase::Conclusion(next), nct);
+					}
+					InductionStep::Pending(c) | InductionStep::NotHandled(c, _) => {
+						*self = ConnectEntity::PendingC(CallerPhase::Induction(c), nct);
+					}
+					InductionStep::Failure(err) => panic!("unexpected caller failure: {err}"),
+				},
+				CallerPhase::Conclusion(c) => match c.handle_packet(Ok((packet, remote_sa)), now) {
+					ConclusionStep::Connected(c) => {
+						*self = ConnectEntity::Done(Some(DuplexConnection::new(c)));
+					}
+					ConclusionStep::Rejected(r) => panic!("Reject? {r:?}"),
+					ConclusionStep::Pending(c) | ConclusionStep::NotHandled(c, _) => {
+						*self = ConnectEntity::PendingC(CallerPhase::Conclusion(c), nct);
+					}
+					ConclusionStep::Failure(err) => panic!("unexpected caller failure: {err}"),
+				},
+			},
+			ConnectEntity::Done(Some(mut c)) => {
 				c.handle_packet_input(now, Ok((packet, remote_sa)));
-				c.next_packet(now).map_or(NoAction, SendPacket)
+				if let Some(pack) = c.next_packet(now) {
+					conn.send_lossy(sim, now, pack);
+				}
+				*self = ConnectEntity::Done(Some(c));
 			}
-			_ => unreachable!("ConnectEntity is drained"),
-		};
-
-		match res {
-			Reject(_, _) => panic!("Reject?"),
-			SendPacket(pack) => conn.send_lossy(sim, now, pack),
-			Connected(Some(pack), c) => {
-				conn.send_lossy(sim, now, pack);
-				*self = ConnectEntity::Done(Some(DuplexConnection::new(c)));
-			}
-			Connected(None, conn) => *self = ConnectEntity::Done(Some(DuplexConnection::new(conn))),
-			NotHandled(_) | ConnectionResult::NoAction => {}
-			Failure(_) => {}
-			RequestAccess(_) => {}
+			ConnectEntity::Done(None) => unreachable!("ConnectEntity is drained"),
 		}
 	}
 
 	fn handle_tick(&mut self, now: Instant, sim: &mut RandomLossSimulation, conn: &mut NetworkSimulator) {
-		let nct = match self {
-			ConnectEntity::PendingL(..) | ConnectEntity::Done(_) => return,
-			ConnectEntity::PendingC(_, nct) => nct,
+		let ConnectEntity::PendingC(_, nct) = self else {
+			return;
 		};
-
-		if now >= *nct {
-			*nct = nct.saturating_add(CONN_TICK_TIME);
-			let res = match self {
-				ConnectEntity::PendingC(c, _) => c.handle_tick(now),
-				_ => unreachable!(),
-			};
-			match res {
-				ConnectionResult::Reject(_, _) => panic!("Reject?"),
-				ConnectionResult::SendPacket(pack) => {
-					conn.send_lossy(sim, now, pack);
-				}
-				ConnectionResult::Connected(Some(pack), c) => {
-					conn.send_lossy(sim, now, pack);
-					*self = ConnectEntity::Done(Some(DuplexConnection::new(c)));
-				}
-				ConnectionResult::Connected(None, conn) => {
-					*self = ConnectEntity::Done(Some(DuplexConnection::new(conn)))
-				}
-				ConnectionResult::NotHandled(_) | ConnectionResult::NoAction => {}
-				ConnectionResult::Failure(_) => {}
-				ConnectionResult::RequestAccess(_) => {}
-			}
+		if now < *nct {
+			return;
 		}
+		let next_tick = nct.saturating_add(CONN_TICK_TIME);
+		let ConnectEntity::PendingC(phase, _) = std::mem::replace(self, ConnectEntity::Done(None)) else {
+			unreachable!();
+		};
+		let (next_phase, pack) = match phase {
+			CallerPhase::Configured(c) => {
+				let (next, pack) = c.start();
+				(CallerPhase::Induction(next), pack)
+			}
+			CallerPhase::Induction(c) => {
+				let pack = c.retransmit();
+				(CallerPhase::Induction(c), pack)
+			}
+			CallerPhase::Conclusion(c) => {
+				let pack = c.retransmit();
+				(CallerPhase::Conclusion(c), pack)
+			}
+		};
+		conn.send_lossy(sim, now, pack);
+		*self = ConnectEntity::PendingC(next_phase, next_tick);
 	}
 
 	fn next_tick_time(&self) -> Option<Instant> {
@@ -399,8 +423,8 @@ fn complete(mut conn: Conn, start: Instant) -> (DuplexConnection, DuplexConnecti
 }
 
 /// A caller starting at sequence number 0, so the test can predict what it sends.
-fn connect(remote: SocketAddr, local: std::net::IpAddr, settings: ConnInitSettings) -> Connect {
+fn connect(remote: SocketAddr, local: std::net::IpAddr, settings: ConnInitSettings) -> CallerPhase {
 	let mut connect = Connect::new(remote, local, settings, None);
 	connect.starting_send_seqnum = SeqNumber::new_truncate(0);
-	connect
+	CallerPhase::Configured(connect)
 }

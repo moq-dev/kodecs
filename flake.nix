@@ -120,11 +120,11 @@
             '';
           };
 
-        # kodecs-h264-reference's OpenH264, FFmpeg, x264, and libvmaf, kept out of the default shell
-        # so only the jobs that run them build OpenH264, which no binary cache holds.
-        reference-shell =
+        # The FFmpeg, x264, and libvmaf kodecs-h264-reference's build script binds, all from
+        # cache.nixos.org, so `just check` can compile the crate without building OpenH264.
+        reference-build-shell =
           extraPackages:
-          (dev-shell (
+          dev-shell (
             [
               # libavcodec, x264, and libvmaf, bound with bindgen, which needs libclang.
               pkgs.ffmpeg-headless
@@ -134,14 +134,19 @@
               pkgs.rustPlatform.bindgenHook
             ]
             ++ extraPackages
-          )).overrideAttrs
-            (old: {
-              env = old.env // {
-                # kodecs-h264-reference's tests, fuzz target, and benches load OpenH264 from here,
-                # and fail without it.
-                KODECS_OPENH264 = "${openh264}/lib/libopenh264${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
-              };
-            });
+          );
+
+        # The above plus the OpenH264 kodecs-h264-reference loads at runtime, kept out of every
+        # other shell so only the jobs that run the crate build OpenH264, which no binary cache holds.
+        reference-shell =
+          extraPackages:
+          (reference-build-shell extraPackages).overrideAttrs (old: {
+            env = old.env // {
+              # kodecs-h264-reference's tests, fuzz target, and benches load OpenH264 from here,
+              # and fail without it.
+              KODECS_OPENH264 = "${openh264}/lib/libopenh264${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+            };
+          });
       in
       {
         # The quest CLI alone, to validate the tree without the full shell.
@@ -244,6 +249,8 @@
         };
 
         devShells.default = dev-shell [ ];
+        # `just check`'s compile-only shell for kodecs-h264-reference, without OpenH264.
+        devShells.reference-build = reference-build-shell [ ];
         devShells.reference = reference-shell [ ];
         # The nightly benches every member, kodecs-h264-reference's OpenH264 and FFmpeg included.
         devShells.bench = reference-shell [ swole.packages.${system}.default ];

@@ -12,7 +12,8 @@ pub use box_::*;
 
 /// Transparent wrapper around a [properties](self) object.
 ///
-/// This does not own the underlying object and is usually seen behind a `&` reference.
+/// This does not own the underlying object and is only seen behind a `&` reference: a
+/// `&mut Properties` could swap headers between two allocations whose items they then share.
 ///
 /// For an owning wrapper that can construct properties, see [`PropertiesBox`].
 ///
@@ -44,7 +45,8 @@ impl Properties {
 	pub fn to_owned(&self) -> PropertiesBox {
 		unsafe {
 			let ptr = crate::loaded().pw_properties_copy(self.as_raw_ptr());
-			PropertiesBox::from_raw(ptr::NonNull::new_unchecked(ptr))
+			// libpipewire returns NULL when the copy cannot allocate.
+			PropertiesBox::from_raw(ptr::NonNull::new(ptr).expect("pw_properties_copy returned NULL"))
 		}
 	}
 
@@ -62,28 +64,6 @@ impl Properties {
 		// FIXME: Don't return `None` if result is non-utf8
 		res.and_then(|res| res.to_str().ok())
 	}
-
-	pub fn insert<K, V>(&mut self, key: K, value: V)
-	where
-		K: Into<Vec<u8>>,
-		V: Into<Vec<u8>>,
-	{
-		let k = CString::new(key).unwrap();
-		let v = CString::new(value).unwrap();
-		unsafe { crate::loaded().pw_properties_set(self.as_raw_ptr(), k.as_ptr(), v.as_ptr()) };
-	}
-
-	pub fn remove<T>(&mut self, key: T)
-	where
-		T: Into<Vec<u8>>,
-	{
-		let key = CString::new(key).unwrap();
-		unsafe { crate::loaded().pw_properties_set(self.as_raw_ptr(), key.as_ptr(), std::ptr::null()) };
-	}
-
-	pub fn clear(&mut self) {
-		unsafe { crate::loaded().pw_properties_clear(self.as_raw_ptr()) }
-	}
 }
 
 impl AsRef<crate::spa::utils::dict::DictRef> for Properties {
@@ -96,18 +76,6 @@ impl fmt::Debug for Properties {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		// FIXME: Debug-print dict key and values directly
 		f.debug_tuple("Properties").field(self.as_ref()).finish()
-	}
-}
-
-impl<K, V> Extend<(K, V)> for Properties
-where
-	K: Into<Vec<u8>>,
-	V: Into<Vec<u8>>,
-{
-	fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
-		for (k, v) in iter {
-			self.insert(k, v);
-		}
 	}
 }
 

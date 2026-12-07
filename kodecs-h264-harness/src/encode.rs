@@ -22,9 +22,8 @@ pub trait Encoder {
 	fn receive(&mut self) -> Result<Option<Chunk<'_>>>;
 }
 
-/// The live stream every encoder the benchmarks compare is configured for, at matched
-/// settings: one IDR picture, then P pictures only, with no B-frames, no lookahead, and a rate
-/// buffer one frame long, where the encoder has one.
+/// The stream every encoder the benchmarks compare is configured for, at matched settings: no
+/// B-frames and no lookahead, with one IDR picture then P pictures, or every picture intra.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
 	/// Luma width in pixels.
@@ -33,10 +32,23 @@ pub struct Settings {
 	pub height: usize,
 	/// Frames per second, as a numerator and denominator.
 	pub fps: (u32, u32),
-	/// Target bitrate in bits per second.
-	pub bitrate: u32,
+	/// How the encoder spends bits.
+	pub rate: Rate,
+	/// Whether every picture is intra coded, an IDR picture where the encoder only codes intra
+	/// pictures as IDR, rather than P pictures after the first.
+	pub intra: bool,
 	/// Threads the encoder may use.
 	pub threads: usize,
+}
+
+/// How an encoder spends bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rate {
+	/// A target bitrate in bits per second, with a rate buffer one frame long where the encoder
+	/// has one.
+	Bitrate(u32),
+	/// Every macroblock at this QP, without rate control.
+	Qp(u8),
 }
 
 /// Part or all of an access unit, borrowed from the encoder that output it.

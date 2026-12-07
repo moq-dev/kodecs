@@ -3,8 +3,8 @@ name = "kodecs-h264-reference"
 description = "OpenH264, FFmpeg, and x264 as reference H.264 codecs: their conformance, differential fuzzing, and benchmarks"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 version = "0.0.0"
-# Dev tooling for kodecs-h264. Outside the workspace's default members, so the merge queue never
-# loads OpenH264 or binds libavcodec; `just reference` and the nightly run it.
+# Dev tooling for kodecs-h264. Outside the workspace's default members, so the merge queue only
+# compiles it, never building OpenH264; `just reference` and the nightly run it.
 publish = false
 edition.workspace = true
 license.workspace = true
@@ -13,8 +13,8 @@ rust-version.workspace = true
 
 [features]
 # Builds benches/encode.rs, which `--benches` skips without it, keeping it out of Nightly's
-# `--workspace --benches`: until kodecs-h264 encodes it times only x264 and OpenH264, whose rows
-# move only with the Nix pins, at 40 minutes a tree.
+# `--workspace --benches`, at 40 minutes a tree, until its rows are bounded to fit Nightly's
+# budget (https://github.com/moq-dev/kodecs/issues/150).
 encode-bench = []
 
 [dependencies]

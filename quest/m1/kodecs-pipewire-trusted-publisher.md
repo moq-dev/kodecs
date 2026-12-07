@@ -22,5 +22,4 @@ The crate lands with a `[[package]]` entry for `kodecs-pipewire` setting
 
 ## Required
 
-- [Fix kodecs-pipewire's inherited soundness holes](/quest/m1/kodecs-pipewire-soundness.md) - no unsound version is published
-- [Fix kodecs-pipewire's remaining pre-publish review findings](/quest/m1/kodecs-pipewire-pre-publish.md) - fix NULL/UTF-8 callback bugs and pre-0.1.0 API notes before first publish
+- [Daemon values](/quest/m1/kodecs-pipewire-node-state.md) - changes the public `NodeState` enum, so it must land before 0.1.0 publishes

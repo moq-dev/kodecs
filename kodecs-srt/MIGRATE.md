@@ -1,5 +1,60 @@
 # Migrating kodecs-srt
 
+## kodecs-srt 0.3 -> 0.4
+
+`caller::Connect` is `Connect<S>`. The handshake moves through `Configured`
+(what `Connect::new` returns), `InductionWait`, and `ConclusionWait`, and each
+step consumes the handshake. `ConnectionResult` and `handle_tick` are gone.
+
+| 0.3 | 0.4 |
+| --- | --- |
+| First `handle_tick()` | `start()`, which returns `(Connect<InductionWait>, (Packet, SocketAddr))`; send the packet |
+| Later `handle_tick()` on a retransmit timer | `retransmit()` on the `InductionWait` or `ConclusionWait` handshake |
+| `handle_packet(packet, now)` returning `ConnectionResult` | `handle_packet(packet, now)` returning `caller::InductionStep` or `caller::ConclusionStep`, depending on the state |
+
+Match the step and keep the handshake it hands back:
+
+- `InductionStep::Concluding(next, packet)`: send `packet` and continue with
+  `next`, which is in `ConclusionWait`.
+- `ConclusionStep::Connected(connection)`: the handshake is done.
+- `ConclusionStep::Rejected(reject)` replaces `ConnectionResult::Reject`.
+- `Pending(next)` replaces `NoAction`, and `NotHandled(next, error)` hands
+  back the handshake with the error.
+- `Failure(error)` ends the handshake.
+
+`ConnectError::{ExpectedHsReq, ExpectedNoExtFlags, ExpectedAccessControlResponse}`
+are gone; remove match arms for them.
+
+## kodecs-srt 0.2 -> 0.3
+
+0.3 removes options `kodecs-srt` never read and statistics it never populated. SRT wire
+behavior is unchanged.
+
+### Removed options
+
+- `options::Connect` and `SocketOptions::connect` are gone. Bind the socket, time out the
+  connect, and set linger, IP TTL, and UDP buffer sizes in your driver, which owns the
+  socket. With them go `OptionsError::{InvalidIpTtl, UdpReceiveBufferTooLarge,
+  UdpSenderBufferTooLarge}`, so UDP buffers larger than the flow window no longer fail
+  validation.
+- `options::Receiver::{reorder_tolerance_max, drift_tracer}` and
+  `options::Sender::intensive_retransmission` are gone; drop them from struct literals.
+
+### Removed statistics
+
+These fields were always zero; delete reads of them:
+
+- `SocketStatistics::{rx_clock_drift_mean, rx_clock_drift_stddev, tx_buffer_time,
+  tx_unique_bytes, tx_retransmit_bytes, tx_snd_period, tx_flow_window,
+  tx_unacknowledged_data, tx_average_rtt, rx_average_rtt, tx_bandwidth, rx_bandwidth,
+  tx_buffer_available_bytes, rx_buffer_available_bytes, rx_acknowledged_data,
+  rx_acknowledged_bytes, rx_belated_time}`
+- `ListenerStatistics::{rx_bytes, tx_bytes, delegated_bytes, cx_accepted}`
+
+### Calls that changed
+
+- `caller::Connect::handle_tick(now)` is `handle_tick()`.
+
 ## kodecs-srt 0.1 -> 0.2
 
 ### Moved paths

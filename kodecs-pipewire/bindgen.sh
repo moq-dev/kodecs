@@ -18,8 +18,11 @@ bindgen --no-prepend-enum-name --no-doc-comments --no-layout-tests --clang-macro
   --allowlist-function "($symbols)" --dynamic-loading Symbols --dynamic-link-require-all --wrap-unsafe-ops \
   --blocklist-type 'spa_.*|timespec' --raw-line 'use crate::spa::sys::*;' \
   -o src/sys.rs pipewire.h -- -I"$include/pipewire-0.3" -I"$include/spa-0.2"
-# bindgen 0.72 emits the libloading 0.8 path bound. Pass its OsStr to 0.9.
-sed -i 's/Library::new(path)/Library::new(path.as_ref())/' src/sys.rs
+# The loader opens the library itself, to resolve optional symbols the table leaves out.
+sed -i '/^\s*pub unsafe fn new</,/^\s*}$/d' src/sys.rs
 # Opaque PipeWire objects are thread-affine, so keep them !Send and !Sync.
 sed -i 's/^\t_unused: \[u8; 0\],$/\t_unused: [u8; 0],\n\t_marker: ::core::marker::PhantomData<(*mut u8, ::core::marker::PhantomPinned)>,/' src/sys.rs
+# Keep libloading out of the public API; only the crate's loader uses the table.
+sed -i -e 's/^pub struct Symbols /pub(crate) struct Symbols /' \
+  -e 's/^\(\s*\)pub unsafe fn from_library</\1pub(crate) unsafe fn from_library</' src/sys.rs
 rustfmt --edition 2024 src/sys.rs src/spa/sys.rs

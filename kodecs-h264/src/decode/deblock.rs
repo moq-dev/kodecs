@@ -28,7 +28,8 @@ fn macroblock(planes: &mut [Plane; 3], motion: &Motion, mbs: &Mbs, slices: &[Sli
 	let mut bs = [[[0u8; 4]; 4]; 2];
 	for (dir, edges) in bs.iter_mut().enumerate() {
 		for (edge, strengths) in edges.iter_mut().enumerate() {
-			if edge == 0 && !(if dir == 0 { left } else { top }) {
+			// With an 8x8 transform, only luma edges 0 and 2 are filtered (8.7).
+			if (edge == 0 && !(if dir == 0 { left } else { top })) || (edge % 2 != 0 && mbs.transform_8x8[addr]) {
 				continue;
 			}
 			for (k, strength_k) in strengths.iter_mut().enumerate() {

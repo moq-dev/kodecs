@@ -72,6 +72,10 @@ pub struct Dpb {
 	frames: Vec<Frame>,
 	/// `MaxLongTermFrameIdx`, `None` for "no long-term frame indices".
 	max_long_term: Option<u32>,
+	/// The `PicOrderCnt` of the last picture output since the buffer was last emptied by an IDR
+	/// picture or `memory_management_control_operation` 5, which [`Dpb::flush`] and
+	/// [`Dpb::clear`] cover. Every frame waiting follows it, as [`Dpb::store`] refuses the rest.
+	last_output_poc: Option<i32>,
 }
 
 /// What marking needs to know about the current picture.
@@ -228,6 +232,7 @@ impl Dpb {
 		Self {
 			frames: Vec::new(),
 			max_long_term: None,
+			last_output_poc: None,
 		}
 	}
 
@@ -236,6 +241,7 @@ impl Dpb {
 	pub fn clear(&mut self) {
 		self.frames.clear();
 		self.max_long_term = None;
+		self.last_output_poc = None;
 	}
 
 	/// Sets frame `i`'s marking.
@@ -1112,6 +1118,7 @@ impl Dpb {
 			i += 1;
 		}
 		let i = first?;
+		self.last_output_poc = Some(self.frames[i].poc);
 		let mut f = self.frames.remove(i);
 		f.output = false;
 		// Only frames with samples wait for output.
@@ -1141,6 +1148,18 @@ impl Dpb {
 			budget -= 1;
 		}
 		self.prune();
+		// What follows starts a new sequence of picture order counts (8.2.1).
+		self.last_output_poc = None;
+	}
+
+	/// Whether a frame at `poc` would be output after one that follows it, which a stream that
+	/// breaks its `max_num_reorder_frames` leaves the buffer no order to avoid.
+	#[cfg_attr(verus_keep_ghost, verus_spec(requires self.wf(),))]
+	fn late(&self, poc: i32) -> bool {
+		match self.last_output_poc {
+			Some(last) => poc < last,
+			None => false,
+		}
 	}
 
 	/// Whether every frame waiting for output follows `poc`.
@@ -1162,14 +1181,16 @@ impl Dpb {
 	}
 
 	/// Stores the current picture once decoded and marked (C.4.5.1, C.4.5.2), bumping frames out
-	/// to `out` while the buffer of `size` frames, from [`size`], is full.
+	/// to `out` while the buffer of `size` frames, from [`size`], is full. A picture that
+	/// precedes one already output in output order is an [`Error::Order`], as the stream breaks
+	/// its declared reorder limit: it is never output, and only a reference one is kept.
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
 		requires
 			old(self).wf(),
 		ensures
 			final(self).wf(),
 	))]
-	pub fn store(&mut self, frame: Frame, size: usize, out: &mut Vec<Arc<Picture>>) -> Result<(), Error> {
+	pub fn store(&mut self, mut frame: Frame, size: usize, out: &mut Vec<Arc<Picture>>) -> Result<(), Error> {
 		if size == 0 || size > MAX_FRAMES {
 			return Err(Error::Level);
 		}
@@ -1186,6 +1207,10 @@ impl Dpb {
 			// A non-reference picture ahead of everything waiting goes straight out (C.4.5.2),
 			// as it can once bumping leaves only references behind.
 			if !frame.reference && self.ahead(frame.poc) {
+				if self.late(frame.poc) {
+					return Err(Error::Order);
+				}
+				self.last_output_poc = Some(frame.poc);
 				if let Some(pic) = frame.pic {
 					out.push(pic);
 				}
@@ -1202,7 +1227,18 @@ impl Dpb {
 				None => return Err(Error::Reference),
 			}
 		}
-		self.frames.push(frame);
+		// A frame a gap implies never waits for output, and has no picture order count to follow.
+		let late = frame.output && self.late(frame.poc);
+		if late {
+			// A late reference picture still predicts what follows it, though it is never output.
+			frame.output = false;
+		}
+		if !late || frame.reference {
+			self.frames.push(frame);
+		}
+		if late {
+			return Err(Error::Order);
+		}
 		Ok(())
 	}
 }
@@ -1211,6 +1247,11 @@ impl Dpb {
 // decoder sets them.
 #[cfg(not(verus_keep_ghost))]
 impl Dpb {
+	/// How many frames wait for output.
+	pub fn waiting(&self) -> usize {
+		self.frames.iter().filter(|f| f.output).count()
+	}
+
 	/// Gives each frame a `frame_num` gap implied after id `since` the picture order count `poc`
 	/// derives from its `FrameNum` (8.2.5.2).
 	pub fn order_inferred(&mut self, since: u64, poc: impl Fn(u32) -> Result<i32, Error>) -> Result<(), Error> {
@@ -1250,6 +1291,68 @@ mod tests {
 			});
 		}
 		dpb
+	}
+
+	/// A frame waiting for output at `poc`.
+	fn waiting(id: u64, poc: i32, reference: bool) -> Frame {
+		Frame {
+			pic: Some(Arc::new(Picture::tiny(id))),
+			id,
+			frame_num: id as u32,
+			long_term: None,
+			reference,
+			output: true,
+			poc,
+		}
+	}
+
+	/// A picture behind one already output is refused before it waits, until an IDR picture or
+	/// MMCO 5 (a flush or clear) starts the counts over.
+	#[test]
+	fn store_refuses_earlier_poc() {
+		let mut held = Dpb::new();
+		let mut out = Vec::new();
+		held.store(waiting(0, 130, false), 3, &mut out).unwrap();
+		assert!(held.bump().is_some());
+		// The buffer has room, but 4 still follows the 130 already output. A reference picture
+		// stays to predict from, never waiting for output.
+		assert_eq!(held.store(waiting(1, 4, false), 3, &mut out), Err(Error::Order));
+		assert!(held.frames.is_empty());
+		assert_eq!(held.store(waiting(1, 4, true), 3, &mut out), Err(Error::Order));
+		assert_eq!((held.frames.len(), held.frames[0].output), (1, false));
+		assert!(held.bump().is_none());
+		// An equal count is no violation.
+		held.store(waiting(2, 130, false), 3, &mut out).unwrap();
+		held.flush(&mut out);
+		held.store(waiting(3, 0, false), 3, &mut out).unwrap();
+		assert!(held.bump().is_some());
+		held.store(waiting(4, 9, false), 3, &mut out).unwrap();
+		assert!(held.bump().is_some());
+		held.clear();
+		held.store(waiting(5, 0, false), 3, &mut out).unwrap();
+	}
+
+	/// A picture bumped to make room is the last output, and one that then follows it is refused,
+	/// whether it would wait or go straight out.
+	#[test]
+	fn store_refuses_after_bump_for_room() {
+		let mut out = Vec::new();
+		// One frame of buffer: 130 goes out for 4, which is refused (moq-dev/kodecs#151).
+		let mut held = Dpb::new();
+		held.store(waiting(0, 130, false), 1, &mut out).unwrap();
+		assert_eq!(held.store(waiting(1, 4, true), 1, &mut out), Err(Error::Order));
+		assert_eq!(out.len(), 1);
+		assert_eq!((held.frames.len(), held.frames[0].output), (1, false));
+		// A non-reference picture ahead of everything waiting goes straight out, after 130.
+		let mut held = Dpb::new();
+		out.clear();
+		held.store(waiting(0, 130, true), 1, &mut out).unwrap();
+		assert_eq!(held.store(waiting(1, 140, false), 1, &mut out), Ok(()));
+		assert_eq!(out.len(), 2);
+		assert_eq!(held.store(waiting(2, 135, false), 1, &mut out), Err(Error::Order));
+		assert_eq!(out.len(), 2);
+		held.store(waiting(3, 150, false), 1, &mut out).unwrap();
+		assert_eq!(out.len(), 3);
 	}
 
 	/// A command naming a picture the buffer lacks is an error, not ignored.

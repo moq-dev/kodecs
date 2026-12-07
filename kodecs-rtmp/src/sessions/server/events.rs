@@ -29,7 +29,6 @@ pub enum ServerSessionEvent {
 	/// support fields combine `fourCcList` with any per-kind `*FourCcInfoMap`
 	/// entries that set the `CanDecode` bit.
 	ConnectionRequested {
-		request_id: u32,
 		app_name: String,
 		tc_url: Option<String>,
 		caps_ex: u32,
@@ -39,7 +38,6 @@ pub enum ServerSessionEvent {
 
 	/// The client is requesting the ability to publish on the specified stream key,
 	PublishStreamRequested {
-		request_id: u32,
 		app_name: String,
 		stream_key: String,
 		mode: PublishMode,
@@ -83,7 +81,6 @@ pub enum ServerSessionEvent {
 
 	/// The client is requesting playback of the specified stream
 	PlayStreamRequested {
-		request_id: u32,
 		app_name: String,
 		stream_key: String,
 		start_at: PlayStartValue,

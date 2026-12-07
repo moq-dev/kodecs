@@ -1,12 +1,8 @@
 // Copyright The pipewire-rs Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::{core::Core, error::Error, properties::PropertiesBox};
-use std::{
-	ffi::{CStr, CString},
-	marker::PhantomData,
-	ptr,
-};
+use crate::core::Core;
+use std::{marker::PhantomData, ptr};
 
 use super::Stream;
 
@@ -14,33 +10,17 @@ use super::Stream;
 ///
 /// For shared ownership, see [`StreamRc`](super::StreamRc).
 ///
+/// Dropped inside a callback, it destroys the stream at the next loop iteration, when
+/// `iterate` or `run` returns, or when another owner drops, since libpipewire keeps using a
+/// stream after emitting its events.
+///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
-pub struct StreamBox<'c> {
+pub(crate) struct StreamBox<'c> {
 	ptr: ptr::NonNull<crate::sys::pw_stream>,
 	core: PhantomData<&'c Core>,
 }
 
 impl<'c> StreamBox<'c> {
-	/// Create a [`StreamBox`]
-	///
-	/// Initialises a new stream with the given `name` and `properties`.
-	pub fn new(core: &'c Core, name: &str, properties: PropertiesBox) -> Result<StreamBox<'c>, Error> {
-		let name = CString::new(name).expect("Invalid byte in stream name");
-
-		let c_str = name.as_c_str();
-		StreamBox::new_cstr(core, c_str, properties)
-	}
-
-	/// Initialises a new stream with the given `name` as C String and `properties`.
-	pub fn new_cstr(core: &'c Core, name: &CStr, properties: PropertiesBox) -> Result<StreamBox<'c>, Error> {
-		unsafe {
-			let stream = crate::loaded().pw_stream_new(core.as_raw_ptr(), name.as_ptr(), properties.into_raw());
-			let stream = ptr::NonNull::new(stream).ok_or(Error::CreationFailed)?;
-
-			Ok(Self::from_raw(stream))
-		}
-	}
-
 	/// Create a [`StreamBox`] by taking ownership of a raw [`pw_stream`](`crate::sys::pw_stream`).
 	///
 	/// # Safety
@@ -51,15 +31,11 @@ impl<'c> StreamBox<'c> {
 	///
 	/// The lifetime of the returned box is unbounded. The caller is responsible to make sure
 	/// that the `core` used with this stream outlives the stream.
-	pub unsafe fn from_raw(raw: ptr::NonNull<crate::sys::pw_stream>) -> StreamBox<'c> {
+	pub(crate) unsafe fn from_raw(raw: ptr::NonNull<crate::sys::pw_stream>) -> StreamBox<'c> {
 		Self {
 			ptr: raw,
 			core: PhantomData,
 		}
-	}
-
-	pub fn into_raw(self) -> ptr::NonNull<crate::sys::pw_stream> {
-		std::mem::ManuallyDrop::new(self).ptr
 	}
 }
 
@@ -84,6 +60,14 @@ impl<'c> std::fmt::Debug for StreamBox<'c> {
 
 impl<'c> std::ops::Drop for StreamBox<'c> {
 	fn drop(&mut self) {
-		unsafe { crate::loaded().pw_stream_destroy(self.as_raw_ptr()) }
+		// A dequeued buffer exists only inside a `process` callback, so this destroy waits for it.
+		let ptr = self.ptr;
+		crate::teardown::destroy(move || {
+			// Destroying disconnects and emits events, whose callbacks must not reconnect.
+			super::destroying(ptr.as_ptr());
+			// SAFETY: this box owned the stream, and no callback is running.
+			unsafe { crate::loaded().pw_stream_destroy(ptr.as_ptr()) }
+			super::forget_node(ptr.as_ptr());
+		});
 	}
 }

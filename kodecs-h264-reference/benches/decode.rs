@@ -11,11 +11,17 @@
 //! - `latency_max_ns`, the worst;
 //! - `delay_units_max`, the most access units fed after a picture's own before it came out,
 //!   which wall-clock noise never moves and, on a live stream, costs a frame interval each.
+//!
+//! OpenH264 and FFmpeg take whole access units, so their last byte arrives with the whole unit
+//! and the latency is the unit's whole decode. `kodecs` does the same, and `kodecs_packets`
+//! feeds each unit in 1200-byte pieces, as an RTP stream arrives, decoding the macroblocks each
+//! piece completes as it comes: its latency is what the piece holding the last byte leaves to
+//! decode. The `baseline-1080p-slices` captures code many slices a picture, and the rest one.
 
 use std::time::Instant;
 
-use kodecs_h264_harness::kodecs::Kodecs;
-use kodecs_h264_harness::{AccessUnits, Decoder, access_units, clip, in_main};
+use kodecs_h264_harness::kodecs::{Kodecs, Packet};
+use kodecs_h264_harness::{AccessUnits, Decoder, access_units, clip};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, openh264::OpenH264};
 use swole::{Counter, bench};
 
@@ -33,11 +39,6 @@ const CONFORMANCE: [&str; 6] = [
 /// The conformance streams, then the captures.
 fn clips() -> Vec<&'static str> {
 	CONFORMANCE.into_iter().chain(clip::captures()).collect()
-}
-
-/// The streams above that kodecs-h264 decodes.
-fn main_profile() -> Vec<&'static str> {
-	clips().into_iter().filter(|name| in_main(&load(name).stream)).collect()
 }
 
 static LATENCY: Counter = Counter::new("latency_ns");
@@ -61,41 +62,82 @@ fn units(name: &str) -> u64 {
 	load(name).units.0.len() as u64
 }
 
-/// Decodes the clip whole, recording latency.
-fn decode(mut decoder: impl Decoder, clip: &Clip) -> usize {
-	let count = clip.units.0.len();
-	let mut sent = Vec::with_capacity(count);
-	let (mut pictures, mut total, mut worst, mut delay) = (0, 0, 0, 0);
-	let mut receive = |decoder: &mut dyn Decoder, sent: &[Instant]| {
-		while let Some(picture) = decoder.receive().expect("decodes") {
-			let id = picture.id as usize;
-			let latency = sent[id].elapsed().as_nanos() as u64;
-			total += latency;
-			worst = worst.max(latency);
-			// The access units fed after this picture's own, before it came out.
-			delay = delay.max(sent.len() - 1 - id);
-			pictures += 1;
-		}
-	};
+/// The bytes of the RTP packets `kodecs_packets` feeds, as the captures' slices are sized for.
+const PACKET: usize = 1200;
 
-	for (id, au) in clip.units.iter(&clip.stream).enumerate() {
-		sent.push(Instant::now());
-		decoder.send(au, id as u64).expect("decodes");
-		receive(&mut decoder, &sent);
-	}
-	decoder.flush().expect("flushes");
-	// Pictures only the end of the stream released waited for every unit after their own.
-	receive(&mut decoder, &sent);
-
-	LATENCY.add(total / pictures.max(1) as u64);
-	LATENCY_MAX.add(worst);
-	DELAY_MAX.add(delay as u64);
-	pictures
+/// Each picture's latency, from when its access unit's last byte was fed.
+#[derive(Default)]
+struct Latency {
+	/// When each access unit's last byte was fed, by id.
+	sent: Vec<Instant>,
+	pictures: usize,
+	total: u64,
+	worst: u64,
+	delay: usize,
 }
 
-#[bench(args = main_profile(), setup = load, items = units)]
+impl Latency {
+	/// Takes every picture `decoder` has ready.
+	fn receive(&mut self, decoder: &mut dyn Decoder) {
+		while let Some(picture) = decoder.receive().expect("decodes") {
+			self.record(picture.id);
+		}
+	}
+
+	/// Records the picture from access unit `id`, ready now.
+	fn record(&mut self, id: u64) {
+		let id = id as usize;
+		// A picture ready before its unit's last byte, which only bytes after its last
+		// macroblock follow, waited for nothing.
+		let latency = self.sent.get(id).map_or(0, |sent| sent.elapsed().as_nanos() as u64);
+		self.total += latency;
+		self.worst = self.worst.max(latency);
+		// The access units fed after this picture's own, before it came out.
+		self.delay = self.delay.max(self.sent.len().saturating_sub(id + 1));
+		self.pictures += 1;
+	}
+
+	/// Flushes `decoder` and records the counters, returning the pictures.
+	fn finish(mut self, decoder: &mut dyn Decoder) -> usize {
+		decoder.flush().expect("flushes");
+		// Pictures only the end of the stream released waited for every unit after their own.
+		self.receive(decoder);
+		LATENCY.add(self.total / self.pictures.max(1) as u64);
+		LATENCY_MAX.add(self.worst);
+		DELAY_MAX.add(self.delay as u64);
+		self.pictures
+	}
+}
+
+/// Decodes the clip whole, recording latency.
+fn decode(mut decoder: impl Decoder, clip: &Clip) -> usize {
+	let mut latency = Latency::default();
+	for (id, au) in clip.units.iter(&clip.stream).enumerate() {
+		latency.sent.push(Instant::now());
+		decoder.send(au, id as u64).expect("decodes");
+		latency.receive(&mut decoder);
+	}
+	latency.finish(&mut decoder)
+}
+
+#[bench(args = clips(), setup = load, items = units)]
 fn kodecs(clip: &Clip) -> usize {
 	decode(Kodecs::new(), clip)
+}
+
+#[bench(args = clips(), setup = load, items = units)]
+fn kodecs_packets(clip: &Clip) -> usize {
+	let mut decoder = Kodecs::new();
+	let mut latency = Latency::default();
+	for (id, au) in clip.units.iter(&clip.stream).enumerate() {
+		decoder
+			.send_packets(au, id as u64, PACKET, |packet| match packet {
+				Packet::Last => latency.sent.push(Instant::now()),
+				Packet::Picture(picture) => latency.record(picture.id),
+			})
+			.expect("decodes");
+	}
+	latency.finish(&mut decoder)
 }
 
 #[bench(args = clips(), setup = load, items = units)]

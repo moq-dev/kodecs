@@ -26,7 +26,6 @@ struct LoopRcInner {
 /// Reference counting smart pointer providing shared ownership of a PipeWire [loop](super).
 ///
 /// For the non-owning variant, see [`LoopWeak`].
-/// For unique ownership, see [`LoopBox`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Clone, Debug)]

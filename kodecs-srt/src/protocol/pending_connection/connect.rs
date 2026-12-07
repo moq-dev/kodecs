@@ -1,11 +1,9 @@
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 
 use crate::Instant;
 
 use ConnectError::*;
-use ConnectState::*;
-use ConnectionResult::*;
 use rand::random;
 use tracing::info;
 
@@ -14,33 +12,117 @@ use crate::{
 };
 
 use super::{
-	ConclusionError, ConnectError, ConnectionReject, ConnectionResult,
+	ConclusionError, ConnectError, ConnectionReject,
 	hsv5::{MIN_PACKET_SIZE, StartedInitiator, segment_size, start_hsv5_initiation},
 };
 
-#[derive(Clone)]
+mod sealed {
+	#[allow(
+		unnameable_types,
+		reason = "sealed typestate trait prevents downstream implementations"
+	)]
+	pub trait Sealed {}
+}
+
+/// Marker trait for the phase of an SRT caller's [`Connect`] handshake.
+///
+/// The handshake advances strictly forward:
+/// - [`Configured`]: initial state before sending the induction packet (`Connect::start`).
+/// - [`InductionWait`]: waiting for the listener's induction reply.
+/// - [`ConclusionWait`]: waiting for the listener's conclusion reply, which consumes the
+///   handshake and yields a [`Connection`].
+pub trait ConnectState: sealed::Sealed {}
+
+/// Initial state before the induction packet has been sent.
+#[derive(Debug)]
+pub struct Configured;
+
+impl sealed::Sealed for Configured {}
+impl ConnectState for Configured {}
+
+/// Waiting for the listener's induction response; retains the induction packet for retransmission.
+#[derive(Debug)]
+pub struct InductionWait {
+	packet: Packet,
+}
+
+impl sealed::Sealed for InductionWait {}
+impl ConnectState for InductionWait {}
+
+/// Waiting for the listener's conclusion response; retains the conclusion packet and HSv5 initiator.
+#[derive(Debug)]
+pub struct ConclusionWait {
+	packet: Packet,
+	syn_cookie: i32,
+	init_seq_num: SeqNumber,
+	initiator: StartedInitiator,
+}
+
+impl sealed::Sealed for ConclusionWait {}
+impl ConnectState for ConclusionWait {}
+
+/// Outcome of feeding a received packet into [`Connect<InductionWait>::handle_packet`].
+#[derive(Debug)]
 #[allow(
 	clippy::large_enum_variant,
 	reason = "short-lived and one per connection, so boxing buys nothing"
 )]
-enum ConnectState {
-	Configured,
-	/// keep induction packet around for retransmit
-	InductionResponseWait(Packet),
-	/// keep conclusion packet around for retransmit
-	ConclusionResponseWait(Packet, StartedInitiator),
+pub enum InductionStep {
+	/// Induction succeeded: send the conclusion packet and continue in [`ConclusionWait`].
+	Concluding(Connect<ConclusionWait>, (Packet, SocketAddr)),
+	/// No state change (unsolicited packet or transient `ConnectionReset`).
+	Pending(Connect<InductionWait>),
+	/// The packet was malformed or unexpected; stay in [`InductionWait`].
+	NotHandled(Connect<InductionWait>, ConnectError),
+	/// Fatal I/O error; the handshake cannot continue.
+	Failure(io::Error),
 }
 
-pub struct Connect {
+/// Outcome of feeding a received packet into [`Connect<ConclusionWait>::handle_packet`].
+#[derive(Debug)]
+#[allow(
+	clippy::large_enum_variant,
+	reason = "short-lived and one per connection, so boxing buys nothing"
+)]
+pub enum ConclusionStep {
+	/// Handshake succeeded and produced an open [`Connection`].
+	Connected(Connection),
+	/// The listener rejected the connection.
+	Rejected(ConnectionReject),
+	/// No state change (unsolicited packet, duplicate induction, or transient `ConnectionReset`).
+	Pending(Connect<ConclusionWait>),
+	/// The packet was malformed or unexpected; stay in [`ConclusionWait`].
+	NotHandled(Connect<ConclusionWait>, ConnectError),
+	/// Fatal I/O or negotiation error; the handshake cannot continue.
+	Failure(io::Error),
+}
+
+/// An SRT caller handshake in phase `S`.
+#[derive(Debug)]
+pub struct Connect<S: ConnectState = Configured> {
 	remote: SocketAddr,
 	local_addr: IpAddr,
 	init_settings: ConnInitSettings,
-	state: ConnectState,
 	streamid: Option<StreamId>,
 	pub(crate) starting_send_seqnum: SeqNumber,
+	state: S,
 }
 
-impl Connect {
+impl<S: ConnectState> Connect<S> {
+	fn transition<N: ConnectState>(self, state: N) -> Connect<N> {
+		Connect {
+			remote: self.remote,
+			local_addr: self.local_addr,
+			init_settings: self.init_settings,
+			streamid: self.streamid,
+			starting_send_seqnum: self.starting_send_seqnum,
+			state,
+		}
+	}
+}
+
+impl Connect<Configured> {
+	/// Configure a new caller handshake targeting `remote`.
 	pub fn new(
 		remote: SocketAddr,
 		local_addr: IpAddr,
@@ -51,13 +133,14 @@ impl Connect {
 			remote,
 			local_addr,
 			init_settings,
-			state: Configured,
 			streamid,
 			starting_send_seqnum: random(),
+			state: Configured,
 		}
 	}
 
-	fn on_start(&mut self) -> ConnectionResult {
+	/// Build the initial induction packet and advance to [`InductionWait`].
+	pub fn start(self) -> (Connect<InductionWait>, (Packet, SocketAddr)) {
 		let packet = Packet::Control(ControlPacket {
 			dest_sockid: SocketId(0),
 			timestamp: TimeStamp::from_micros(0), // TODO: this is not zero in the reference implementation
@@ -72,147 +155,189 @@ impl Connect {
 				info: HandshakeVsInfo::V4(SocketType::Datagram),
 			}),
 		});
-		self.state = InductionResponseWait(packet.clone());
-		SendPacket((packet, self.remote))
+		let remote = self.remote;
+		let next = self.transition(InductionWait { packet: packet.clone() });
+		(next, (packet, remote))
+	}
+}
+
+impl Connect<InductionWait> {
+	/// Return the induction packet to retransmit on timeout.
+	pub fn retransmit(&self) -> (Packet, SocketAddr) {
+		(self.state.packet.clone(), self.remote)
 	}
 
-	fn wait_for_induction(
-		&mut self,
-		from: SocketAddr,
-		timestamp: TimeStamp,
-		info: HandshakeControlInfo,
-		now: Instant,
-	) -> ConnectionResult {
-		match (info.shake_type, &info.info, from) {
-			(ShakeType::Induction, HandshakeVsInfo::V5 { .. }, from) if from == self.remote => {
-				let (hsv5, cm) =
-					start_hsv5_initiation(self.init_settings.clone(), self.streamid.as_deref().cloned(), now);
-
-				// send back a packet with the same syn cookie
-				let packet = Packet::Control(ControlPacket {
-					timestamp,
-					dest_sockid: SocketId(0),
-					control_type: ControlTypes::Handshake(HandshakeControlInfo {
-						shake_type: ShakeType::Conclusion,
-						socket_id: self.init_settings.local_sockid,
-						info: hsv5,
-						init_seq_num: self.starting_send_seqnum,
-						..info
-					}),
-				});
-				self.state = ConclusionResponseWait(packet.clone(), cm);
-				SendPacket((packet, from))
-			}
-			(ShakeType::Induction, HandshakeVsInfo::V5 { .. }, from) => NotHandled(UnexpectedHost(self.remote, from)),
-			(ShakeType::Induction, version, _) => NotHandled(UnsupportedProtocolVersion(version.version())),
-			(_, _, _) => NotHandled(InductionExpected),
-		}
-	}
-
-	fn wait_for_conclusion(
-		&mut self,
-		from: SocketAddr,
-		now: Instant,
-		info: HandshakeControlInfo,
-		initiator: StartedInitiator,
-	) -> ConnectionResult {
-		match (info.shake_type, info.info.version(), from) {
-			(ShakeType::Conclusion, 5, from) if from == self.remote => {
-				if self.init_settings.max_flow_size.min(info.max_flow_size).0 == 0 {
-					return Failure(std::io::Error::new(
-						ErrorKind::ConnectionRefused,
-						"listener negotiated a zero flight window",
-					));
-				}
-				// A listener that answers with what this crate can't speak never will.
-				let refused = match &info.info {
-					HandshakeVsInfo::V5(HsV5Info {
-						unsupported: Some(unsupported),
-						..
-					}) => Some(ConclusionError::Unsupported(*unsupported)),
-					_ if segment_size(&self.init_settings, info.max_segment_size) < MIN_PACKET_SIZE => {
-						Some(ConclusionError::PacketSizeTooSmall(info.max_segment_size))
-					}
-					_ if !initiator.accepts_key_material(&info.info) => Some(ConclusionError::Unsecure),
-					_ => None,
-				};
-				if let Some(refused) = refused {
-					return Failure(std::io::Error::new(ErrorKind::ConnectionRefused, refused));
-				}
-
-				let settings = match initiator.finish_hsv5_initiation(&info, from, now) {
-					Ok(s) => s,
-					Err(e @ ConnectError::IncompatibleMediaDirection) => {
-						return Failure(std::io::Error::new(ErrorKind::ConnectionRefused, e));
-					}
-					Err(rr) => return NotHandled(rr),
-				};
-
-				Connected(
-					None,
-					Connection {
-						settings,
-						handshake: Handshake::Connector,
-					},
-				)
-			}
-			(ShakeType::Conclusion, 5, from) => NotHandled(UnexpectedHost(self.remote, from)),
-			(ShakeType::Conclusion, version, _) => NotHandled(UnsupportedProtocolVersion(version)),
-			(ShakeType::Rejection(rej), _, from) if from == self.remote => {
-				Reject(None, ConnectionReject::Rejected(rej))
-			}
-			(ShakeType::Rejection(_), _, from) => NotHandled(UnexpectedHost(self.remote, from)),
-			(ShakeType::Induction, _, _) => NoAction,
-			(_, _, _) => NotHandled(ConclusionExpected),
-		}
-	}
-
-	pub fn handle_packet(&mut self, packet: ReceivePacketResult, now: Instant) -> ConnectionResult {
+	/// Process an incoming packet while waiting for the listener's induction response.
+	pub fn handle_packet(self, packet: ReceivePacketResult, now: Instant) -> InductionStep {
 		use ReceivePacketError::*;
 		match packet {
-			Ok((packet, _)) if packet.dest_sockid() != self.init_settings.local_sockid => NoAction,
-			Ok((packet, from)) => match (self.state.clone(), packet) {
-				(InductionResponseWait(_), Packet::Control(control)) => match control.control_type {
-					ControlTypes::Handshake(shake) => self.wait_for_induction(from, control.timestamp, shake, now),
-					_ => NotHandled(HandshakeExpected),
-				},
-				(ConclusionResponseWait(request, cm), Packet::Control(control)) => match control.control_type {
-					ControlTypes::Handshake(shake) => {
-						let Some(ControlPacket {
-							control_type: ControlTypes::Handshake(sent),
-							..
-						}) = request.control()
-						else {
-							unreachable!()
-						};
-						// libsrt can rebuild a reply to a retry with a zero cookie.
-						if (shake.syn_cookie != 0 && shake.syn_cookie != sent.syn_cookie)
-							|| shake.init_seq_num != sent.init_seq_num
-						{
-							return NoAction;
-						}
-						self.wait_for_conclusion(from, now, shake, cm)
+			Ok((packet, _)) if packet.dest_sockid() != self.init_settings.local_sockid => InductionStep::Pending(self),
+			Ok((Packet::Control(control), from)) => match control.control_type {
+				ControlTypes::Handshake(info) => match (info.shake_type, &info.info, from) {
+					(ShakeType::Induction, HandshakeVsInfo::V5 { .. }, from) if from == self.remote => {
+						let (hsv5, initiator) =
+							start_hsv5_initiation(self.init_settings.clone(), self.streamid.as_deref().cloned(), now);
+						let syn_cookie = info.syn_cookie;
+						let init_seq_num = self.starting_send_seqnum;
+
+						// send back a packet with the same syn cookie
+						let packet = Packet::Control(ControlPacket {
+							timestamp: control.timestamp,
+							dest_sockid: SocketId(0),
+							control_type: ControlTypes::Handshake(HandshakeControlInfo {
+								shake_type: ShakeType::Conclusion,
+								socket_id: self.init_settings.local_sockid,
+								info: hsv5,
+								init_seq_num,
+								..info
+							}),
+						});
+						let next = self.transition(ConclusionWait {
+							packet: packet.clone(),
+							syn_cookie,
+							init_seq_num,
+							initiator,
+						});
+						InductionStep::Concluding(next, (packet, from))
 					}
-					_ => NotHandled(HandshakeExpected),
+					(ShakeType::Induction, HandshakeVsInfo::V5 { .. }, from) => {
+						let expected = self.remote;
+						InductionStep::NotHandled(self, UnexpectedHost(expected, from))
+					}
+					(ShakeType::Induction, version, _) => {
+						InductionStep::NotHandled(self, UnsupportedProtocolVersion(version.version()))
+					}
+					(_, _, _) => InductionStep::NotHandled(self, InductionExpected),
 				},
-				(_, Packet::Data(data)) => NotHandled(ControlExpected(data)),
-				(_, _) => NoAction,
+				_ => InductionStep::NotHandled(self, HandshakeExpected),
 			},
+			Ok((Packet::Data(data), _)) => InductionStep::NotHandled(self, ControlExpected(data)),
 			Err(Io(error)) if error.kind() == ErrorKind::ConnectionReset => {
 				info!("ConnectionReset received, listener may not have opened the port yet...");
-				NoAction
+				InductionStep::Pending(self)
 			}
-			Err(Io(error)) => Failure(error),
-
-			Err(Parse(e)) => NotHandled(ConnectError::ParseFailed(e)),
+			Err(Io(error)) => InductionStep::Failure(error),
+			Err(Parse(e)) => InductionStep::NotHandled(self, ConnectError::ParseFailed(e)),
 		}
 	}
+}
 
-	pub fn handle_tick(&mut self, _now: Instant) -> ConnectionResult {
-		match &self.state {
-			Configured => self.on_start(),
-			InductionResponseWait(request_packet) => SendPacket((request_packet.clone(), self.remote)),
-			ConclusionResponseWait(request_packet, _) => SendPacket((request_packet.clone(), self.remote)),
+impl Connect<ConclusionWait> {
+	/// Return the conclusion packet to retransmit on timeout.
+	pub fn retransmit(&self) -> (Packet, SocketAddr) {
+		(self.state.packet.clone(), self.remote)
+	}
+
+	/// Process an incoming packet while waiting for the listener's conclusion response.
+	pub fn handle_packet(self, packet: ReceivePacketResult, now: Instant) -> ConclusionStep {
+		use ReceivePacketError::*;
+		match packet {
+			Ok((packet, _)) if packet.dest_sockid() != self.init_settings.local_sockid => ConclusionStep::Pending(self),
+			Ok((Packet::Control(control), from)) => match control.control_type {
+				ControlTypes::Handshake(shake) => {
+					// libsrt can rebuild a reply to a retry with a zero cookie.
+					if (shake.syn_cookie != 0 && shake.syn_cookie != self.state.syn_cookie)
+						|| shake.init_seq_num != self.state.init_seq_num
+					{
+						return ConclusionStep::Pending(self);
+					}
+					match (shake.shake_type, shake.info.version(), from) {
+						(ShakeType::Conclusion, 5, from) if from == self.remote => {
+							if self.init_settings.max_flow_size.min(shake.max_flow_size).0 == 0 {
+								return ConclusionStep::Failure(io::Error::new(
+									ErrorKind::ConnectionRefused,
+									"listener negotiated a zero flight window",
+								));
+							}
+							// A listener that answers with what this crate can't speak never will.
+							let refused = match &shake.info {
+								HandshakeVsInfo::V5(HsV5Info {
+									unsupported: Some(unsupported),
+									..
+								}) => Some(ConclusionError::Unsupported(*unsupported)),
+								_ if segment_size(&self.init_settings, shake.max_segment_size) < MIN_PACKET_SIZE => {
+									Some(ConclusionError::PacketSizeTooSmall(shake.max_segment_size))
+								}
+								_ if !self.state.initiator.accepts_key_material(&shake.info) => {
+									Some(ConclusionError::Unsecure)
+								}
+								_ => None,
+							};
+							if let Some(refused) = refused {
+								return ConclusionStep::Failure(io::Error::new(ErrorKind::ConnectionRefused, refused));
+							}
+
+							let Self {
+								remote,
+								local_addr,
+								init_settings,
+								streamid,
+								starting_send_seqnum,
+								state:
+									ConclusionWait {
+										packet,
+										syn_cookie,
+										init_seq_num,
+										initiator,
+									},
+							} = self;
+							let settings = match initiator.finish_hsv5_initiation(&shake, from, now) {
+								Ok(s) => s,
+								Err((_, e @ ConnectError::IncompatibleMediaDirection)) => {
+									return ConclusionStep::Failure(io::Error::new(ErrorKind::ConnectionRefused, e));
+								}
+								Err((initiator, rr)) => {
+									return ConclusionStep::NotHandled(
+										Connect {
+											remote,
+											local_addr,
+											init_settings,
+											streamid,
+											starting_send_seqnum,
+											state: ConclusionWait {
+												packet,
+												syn_cookie,
+												init_seq_num,
+												initiator,
+											},
+										},
+										rr,
+									);
+								}
+							};
+
+							ConclusionStep::Connected(Connection {
+								settings,
+								handshake: Handshake::Connector,
+							})
+						}
+						(ShakeType::Conclusion, 5, from) => {
+							let expected = self.remote;
+							ConclusionStep::NotHandled(self, UnexpectedHost(expected, from))
+						}
+						(ShakeType::Conclusion, version, _) => {
+							ConclusionStep::NotHandled(self, UnsupportedProtocolVersion(version))
+						}
+						(ShakeType::Rejection(rej), _, from) if from == self.remote => {
+							ConclusionStep::Rejected(ConnectionReject::Rejected(rej))
+						}
+						(ShakeType::Rejection(_), _, from) => {
+							let expected = self.remote;
+							ConclusionStep::NotHandled(self, UnexpectedHost(expected, from))
+						}
+						(ShakeType::Induction, _, _) => ConclusionStep::Pending(self),
+						(_, _, _) => ConclusionStep::NotHandled(self, ConclusionExpected),
+					}
+				}
+				_ => ConclusionStep::NotHandled(self, HandshakeExpected),
+			},
+			Ok((Packet::Data(data), _)) => ConclusionStep::NotHandled(self, ControlExpected(data)),
+			Err(Io(error)) if error.kind() == ErrorKind::ConnectionReset => {
+				info!("ConnectionReset received, listener may not have opened the port yet...");
+				ConclusionStep::Pending(self)
+			}
+			Err(Io(error)) => ConclusionStep::Failure(error),
+			Err(Parse(e)) => ConclusionStep::NotHandled(self, ConnectError::ParseFailed(e)),
 		}
 	}
 }
@@ -235,8 +360,7 @@ mod test {
 
 	#[test]
 	fn reject() {
-		let mut c = test_connect(Some("#!::u=test".parse().unwrap()));
-		c.handle_tick(Instant::ZERO);
+		let (c, _) = test_connect(Some("#!::u=test".parse().unwrap())).start();
 
 		let first = Packet::Control(ControlPacket {
 			timestamp: TimeStamp::from_micros(0),
@@ -253,17 +377,20 @@ mod test {
 			}),
 		});
 
-		let resp = c.handle_packet(Ok((first, test_remote())), Instant::ZERO);
+		let InductionStep::Concluding(c, (packet, _)) = c.handle_packet(Ok((first, test_remote())), Instant::ZERO)
+		else {
+			panic!("expected conclusion transition");
+		};
 		assert_matches!(
-			resp,
-			ConnectionResult::SendPacket((Packet::Control(ControlPacket {
+			packet,
+			Packet::Control(ControlPacket {
 				control_type: ControlTypes::Handshake(HandshakeControlInfo {
 					shake_type: ShakeType::Conclusion,
 					socket_id,
 					syn_cookie: 5554,
 					..
 				}), ..
-			}), _)) if socket_id == TEST_SOCKID
+			}) if socket_id == TEST_SOCKID
 		);
 
 		// send rejection
@@ -285,10 +412,9 @@ mod test {
 		let resp = c.handle_packet(Ok((rejection, test_remote())), Instant::ZERO);
 		assert_matches!(
 			resp,
-			ConnectionResult::Reject(
-				_,
-				ConnectionReject::Rejected(RejectReason::Server(ServerRejectReason::BadMode)),
-			)
+			ConclusionStep::Rejected(ConnectionReject::Rejected(RejectReason::Server(
+				ServerRejectReason::BadMode
+			)))
 		);
 	}
 
@@ -296,7 +422,7 @@ mod test {
 		([127, 0, 0, 1], 6666).into()
 	}
 
-	fn test_connect(sid: Option<StreamId>) -> Connect {
+	fn test_connect(sid: Option<StreamId>) -> Connect<Configured> {
 		Connect::new(
 			test_remote(),
 			[127, 0, 0, 1].into(),

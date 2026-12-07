@@ -29,40 +29,40 @@ impl DictRef {
 	///
 	/// Use [`iter`](Self::iter) to iterate over all valid utf-8 pairs as (&str, &str) tuples instead.
 	pub fn iter_cstr(&self) -> CIter<'_> {
-		let items = if self.0.items.is_null() {
-			&[]
-		} else {
-			unsafe { std::slice::from_raw_parts(self.0.items, self.len()) }
-		};
-
 		CIter {
-			items,
+			items: self.items(),
 			_phantom: PhantomData,
 		}
 	}
 
-	/// An iterator over all key-value pairs that are valid utf-8.
+	fn items(&self) -> &[crate::spa::sys::spa_dict_item] {
+		if self.0.items.is_null() {
+			&[]
+		} else {
+			unsafe { std::slice::from_raw_parts(self.0.items, self.len()) }
+		}
+	}
+
+	fn present(&self) -> Present<'_> {
+		Present(self.items().iter())
+	}
+
+	/// An iterator over all key-value pairs that are valid utf-8, skipping NULL (None) values.
 	/// The iterator element type is `(&str, &str)`.
 	pub fn iter(&self) -> Iter<'_> {
-		Iter {
-			inner: self.iter_cstr(),
-		}
+		Iter { inner: self.present() }
 	}
 
-	/// An iterator over all keys that are valid utf-8.
+	/// An iterator over all keys that are valid utf-8, skipping entries with a NULL (None) value.
 	/// The iterator element type is &str.
 	pub fn keys(&self) -> Keys<'_> {
-		Keys {
-			inner: self.iter_cstr(),
-		}
+		Keys { inner: self.present() }
 	}
 
-	/// An iterator over all values that are valid utf-8.
+	/// An iterator over all values that are valid utf-8, skipping NULL (None) values.
 	/// The iterator element type is &str.
 	pub fn values(&self) -> Values<'_> {
-		Values {
-			inner: self.iter_cstr(),
-		}
+		Values { inner: self.present() }
 	}
 
 	/// Returns the number of key-value-pairs in the dict.
@@ -83,7 +83,7 @@ impl DictRef {
 
 	/// Get the value associated with the provided key.
 	///
-	/// If the dict does not contain the key or the value is non-utf8, `None` is returned.
+	/// If the dict does not contain the key or the value is NULL or non-utf8, `None` is returned.
 	/// Use [`iter_cstr`] if you need a non-utf8 key or value.
 	///
 	/// [`iter_cstr`]: #method.iter_cstr
@@ -125,6 +125,33 @@ bitflags! {
 	}
 }
 
+/// A dictionary string, with NULL (a native-protocol None) as empty.
+unsafe fn c_str<'a>(ptr: *const std::os::raw::c_char) -> &'a CStr {
+	if ptr.is_null() {
+		c""
+	} else {
+		unsafe { CStr::from_ptr(ptr) }
+	}
+}
+
+/// Entries whose key and value are both non-NULL, as `pw_properties` keeps when copying.
+struct Present<'a>(std::slice::Iter<'a, crate::spa::sys::spa_dict_item>);
+
+impl<'a> Iterator for Present<'a> {
+	type Item = (&'a CStr, &'a CStr);
+
+	fn next(&mut self) -> Option<Self::Item> {
+		self.0.by_ref().find_map(|item| {
+			(!item.key.is_null() && !item.value.is_null())
+				.then(|| unsafe { (CStr::from_ptr(item.key), CStr::from_ptr(item.value)) })
+		})
+	}
+
+	fn size_hint(&self) -> (usize, Option<usize>) {
+		(0, Some(self.0.len()))
+	}
+}
+
 /// Iterator on a dictionary's keys and values exposed as [`CStr`].
 #[derive(Clone)]
 pub struct CIter<'a> {
@@ -138,9 +165,7 @@ impl<'a> Iterator for CIter<'a> {
 	fn next(&mut self) -> Option<Self::Item> {
 		self.items.split_first().map(|(item, rest)| {
 			self.items = rest;
-			let k = unsafe { CStr::from_ptr(item.key) };
-			let v = unsafe { CStr::from_ptr(item.value) };
-			(k, v)
+			(unsafe { c_str(item.key) }, unsafe { c_str(item.value) })
 		})
 	}
 
@@ -153,7 +178,7 @@ impl<'a> Iterator for CIter<'a> {
 
 /// Iterator on a dictionary's keys and values exposed as [`str`].
 pub struct Iter<'a> {
-	inner: CIter<'a>,
+	inner: Present<'a>,
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -171,7 +196,7 @@ impl<'a> Iterator for Iter<'a> {
 
 /// Iterator on a dictionary's keys.
 pub struct Keys<'a> {
-	inner: CIter<'a>,
+	inner: Present<'a>,
 }
 
 impl<'a> Iterator for Keys<'a> {
@@ -188,7 +213,7 @@ impl<'a> Iterator for Keys<'a> {
 
 /// Iterator on a dictionary's values.
 pub struct Values<'a> {
-	inner: CIter<'a>,
+	inner: Present<'a>,
 }
 
 impl<'a> Iterator for Values<'a> {
@@ -200,5 +225,27 @@ impl<'a> Iterator for Values<'a> {
 
 	fn size_hint(&self) -> (usize, Option<usize>) {
 		(0, self.inner.size_hint().1)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn null_value() {
+		let items = [spa_dict_item {
+			key: c"media.class".as_ptr(),
+			value: std::ptr::null(),
+		}];
+		let raw = crate::spa::sys::spa_dict {
+			flags: 0,
+			n_items: 1,
+			items: items.as_ptr(),
+		};
+		let dict = unsafe { &*(&raw as *const crate::spa::sys::spa_dict as *const DictRef) };
+		assert_eq!(dict.iter_cstr().collect::<Vec<_>>(), [(c"media.class", c"")]);
+		assert_eq!(dict.iter().count(), 0);
+		assert_eq!(dict.get("media.class"), None);
 	}
 }

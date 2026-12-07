@@ -63,6 +63,6 @@ Architecture, recommended for the first child so later ones don't refactor it:
 - Deblock each macroblock row one row behind reconstruction, while its pixels
   are still in cache.
 - Keep the decode loop resumable at macroblock boundaries, so the
-  [latency child](/quest/m1/kodecs-h264/decoder/latency.md) can feed it partial slices.
+  decoder can take partial slices (`Decoding::push`).
 - One frame on one core is the unit; no frame threading (it adds a frame of
   latency per thread).

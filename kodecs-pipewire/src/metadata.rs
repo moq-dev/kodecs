@@ -5,14 +5,14 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::{
 	ffi::{CStr, c_void},
-	mem,
-	pin::Pin,
-	ptr,
+	mem, ptr,
 };
+
+use crate::listener::{Registration, dispatch};
 
 use crate::spa::spa_interface_call_method;
 use crate::{
-	proxy::{Listener, Proxy, ProxyT},
+	proxy::{Listener, Proxy},
 	types::ObjectType,
 };
 
@@ -22,26 +22,7 @@ pub struct Metadata {
 	proxy: Proxy,
 }
 
-impl ProxyT for Metadata {
-	fn type_() -> ObjectType {
-		ObjectType::Metadata
-	}
-
-	fn upcast(self) -> Proxy {
-		self.proxy
-	}
-
-	fn upcast_ref(&self) -> &Proxy {
-		&self.proxy
-	}
-
-	unsafe fn from_proxy_unchecked(proxy: Proxy) -> Self
-	where
-		Self: Sized,
-	{
-		Self { proxy }
-	}
-}
+crate::proxy::impl_proxy_wrapper!(Metadata, ObjectType::Metadata);
 
 impl Metadata {
 	#[must_use = "Use the builder to register event callbacks"]
@@ -104,6 +85,7 @@ impl Metadata {
 ///
 /// This is created by [`MetadataListenerLocalBuilder`] and will receive events as long as it is alive.
 /// When this gets dropped, the listener gets unregistered and no events will be received by it.
+/// It may outlive its proxy, and a callback may drop it.
 ///
 /// # Examples
 /// ```
@@ -119,22 +101,10 @@ impl Metadata {
 /// ```
 #[must_use = "Listeners unregister themselves when dropped. Keep the listener alive in order to receive events."]
 pub struct MetadataListener {
-	// Need to stay allocated while the listener is registered
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	events: Pin<Box<crate::sys::pw_metadata_events>>,
-	listener: Pin<Box<crate::spa::sys::spa_hook>>,
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	data: Box<ListenerLocalCallbacks>,
+	_registration: Registration<crate::sys::pw_metadata_events, ListenerLocalCallbacks>,
 }
 
 impl Listener for MetadataListener {}
-
-impl Drop for MetadataListener {
-	fn drop(&mut self) {
-		// SAFETY: the hook was linked on this thread when registered, and Drop runs once.
-		unsafe { crate::spa::utils::hook::remove(&mut *self.listener) };
-	}
-}
 
 #[derive(Default)]
 struct ListenerLocalCallbacks {
@@ -203,7 +173,6 @@ impl<'meta> MetadataListenerLocalBuilder<'meta> {
 			value: *const c_char,
 		) -> i32 {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
 				let key = if !key.is_null() {
 					Some(CStr::from_ptr(key).to_string_lossy())
 				} else {
@@ -219,12 +188,14 @@ impl<'meta> MetadataListenerLocalBuilder<'meta> {
 				} else {
 					None
 				};
-				callbacks.property.as_ref().unwrap()(subject, key.as_deref(), type_.as_deref(), value.as_deref())
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					cbs.property.as_ref().unwrap()(subject, key.as_deref(), type_.as_deref(), value.as_deref())
+				})
 			}
 		}
 
 		let e = unsafe {
-			let mut e: Pin<Box<crate::sys::pw_metadata_events>> = Box::pin(mem::zeroed());
+			let mut e: crate::sys::pw_metadata_events = mem::zeroed();
 			e.version = crate::sys::PW_VERSION_METADATA_EVENTS;
 
 			if self.cbs.property.is_some() {
@@ -234,29 +205,23 @@ impl<'meta> MetadataListenerLocalBuilder<'meta> {
 			e
 		};
 
-		let (listener, data) = unsafe {
-			let metadata = &self.metadata.proxy.as_ptr();
-
-			let data = Box::into_raw(Box::new(self.cbs));
-			let mut listener: Pin<Box<crate::spa::sys::spa_hook>> = Box::pin(mem::zeroed());
-			let listener_ptr: *mut crate::spa::sys::spa_hook = listener.as_mut().get_unchecked_mut();
-
-			spa_interface_call_method!(
-				metadata,
-				crate::sys::pw_metadata_methods,
-				add_listener,
-				listener_ptr.cast(),
-				e.as_ref().get_ref(),
-				data as *mut _
-			);
-
-			(listener, Box::from_raw(data))
+		let proxy = self.metadata.proxy.as_ptr();
+		// SAFETY: the proxy dispatches `e` with the callbacks' pointer on this thread.
+		let registration = unsafe {
+			Registration::new(e, self.cbs, ptr::NonNull::new(proxy), |hook, events, data| {
+				spa_interface_call_method!(
+					proxy,
+					crate::sys::pw_metadata_methods,
+					add_listener,
+					hook.cast(),
+					events,
+					data
+				);
+			})
 		};
 
 		MetadataListener {
-			events: e,
-			listener,
-			data,
+			_registration: registration,
 		}
 	}
 }
