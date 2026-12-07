@@ -6,7 +6,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 license = "Apache-2.0"
 repository.workspace = true
 
-version = "0.2.2"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 
