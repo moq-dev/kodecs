@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [**breaking**] move state machines to typestate and deduplicate shared patterns ([#199](https://github.com/moq-dev/kodecs/pull/199))
 
+### Changed
+
+- **Breaking:** `Session` is `Session<S>`, `Active` by default. `Session::end_of_stream` consumes
+  the session and returns `Session<Ended>`, or the error with the active session, so encoding
+  after end of stream no longer compiles. See [MIGRATE.md](MIGRATE.md).
+
 ## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.2.0...kodecs-nvenc-v0.3.0) - 2026-12-05
 
 ### Fixed

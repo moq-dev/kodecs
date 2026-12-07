@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-h265"
-version = "0.3.0"
+version = "0.2.7"
 description = "H.265 bitstream parsing: NAL units, VPS, SPS with VUI and HRD, PPS, and slice headers"
 authors = ["The ChromiumOS Authors", "Discord", "Luke Curley <kixelated@gmail.com>"]
 # Derived from discord/cros-codecs, whose license this keeps.

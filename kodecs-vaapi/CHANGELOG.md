@@ -7,11 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.4.0...kodecs-vaapi-v0.5.0) - 2026-12-07
+## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.4.0...kodecs-vaapi-v0.4.1) - 2026-12-07
 
 ### Other
 
-- [**breaking**] move state machines to typestate and deduplicate shared patterns ([#199](https://github.com/moq-dev/kodecs/pull/199))
+- move state machines to typestate and deduplicate shared patterns ([#199](https://github.com/moq-dev/kodecs/pull/199))
 
 ## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.3.4...kodecs-vaapi-v0.4.0) - 2026-12-07
 
