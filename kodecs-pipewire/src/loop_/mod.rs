@@ -521,7 +521,7 @@ impl<'l> TimerSource<'l> {
 
 			timespec.tv_sec = duration.as_secs().try_into().expect("Duration too long");
 
-			#[allow(
+			#[expect(
 				clippy::unnecessary_fallible_conversions,
 				reason = "the field width depends on the architecture"
 			)]
