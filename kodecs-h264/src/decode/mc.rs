@@ -46,7 +46,10 @@ pub type Average16 = unsafe fn(*mut u8, usize, *const u8, *const u8, usize);
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[derive(Debug)]
 pub struct Kernels {
-	#[cfg_attr(not(test), expect(dead_code, reason = "the tests name the set that failed"))]
+	#[cfg_attr(
+		not(any(test, fuzzing)),
+		expect(dead_code, reason = "the tests and fuzzers name the set that failed")
+	)]
 	set: Set,
 	h16: Option<Filter16>,
 	v16: Option<Filter16>,
