@@ -873,7 +873,7 @@ mod tests {
 	fn the_coded_size_is_whole_coding_blocks() {
 		let config = Config {
 			codec: crate::Codec::H265,
-			..Config::new(852, 478, 30, 1_000_000, std::num::NonZeroU32::new(30).unwrap())
+			..crate::testing::encode_config(852, 478, 1_000_000, 30)
 		};
 		let stream = Stream::with_tools(Tools::FALLBACK, (1, 1), &config).unwrap();
 		assert_eq!(stream.coded(), (864, 480));

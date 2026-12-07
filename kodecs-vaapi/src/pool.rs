@@ -19,7 +19,7 @@ use crate::{bindings, Display, Surface, UsageHint, VA_FOURCC_NV12, VA_RT_FORMAT_
 /// any returned past that, so a consumer that held many pictures and then let
 /// them all go does not leave that many parked here.
 pub(crate) struct SurfacePool {
-	display: Arc<Display>,
+	display: Display,
 	width: u32,
 	height: u32,
 	hint: UsageHint,
@@ -39,9 +39,9 @@ pub(crate) struct FreeList {
 
 impl SurfacePool {
 	/// Returns an empty pool of `width` by `height` surfaces allocated with `hint`, keeping at most `capacity` free.
-	pub(crate) fn new(display: &Arc<Display>, (width, height): (u32, u32), hint: UsageHint, capacity: usize) -> Self {
+	pub(crate) fn new(display: &Display, (width, height): (u32, u32), hint: UsageHint, capacity: usize) -> Self {
 		Self {
-			display: Arc::clone(display),
+			display: display.clone(),
 			width,
 			height,
 			hint,

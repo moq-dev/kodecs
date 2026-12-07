@@ -3,13 +3,16 @@
 use super::tables::{NORM_ADJUST, NORM_CLASS, ZIGZAG};
 use crate::syntax::{Error, Matrix};
 
+/// The 4x4 scaling list when neither the SPS nor the PPS signals a matrix.
+pub const FLAT_4X4: [u8; 16] = [16; 16];
+
 /// Scaling lists selected for a slice (7.4.2.2), in scan order.
 pub struct Scaling<'a>(pub Option<&'a Matrix>);
 
 impl Scaling<'_> {
 	/// A 4x4 list of Y, Cb, or Cr, by macroblock prediction kind (8.5.9).
 	pub fn list4(&self, intra: bool, plane: usize) -> &[u8; 16] {
-		self.0.map_or(&[16; 16], |m| {
+		self.0.map_or(&FLAT_4X4, |m| {
 			&m.lists_4x4.as_chunks::<16>().0[3 * usize::from(!intra) + plane]
 		})
 	}
@@ -102,7 +105,7 @@ pub fn luma_dc(levels: &[i32; 16], qp: i32, weight: u8, dc: &mut [i32; 16]) -> R
 }
 
 /// `A c A` with the 4x4 Hadamard matrix (8-320).
-fn hadamard4(c: &[i32; 16]) -> [i32; 16] {
+pub fn hadamard4(c: &[i32; 16]) -> [i32; 16] {
 	let mut t = [0i32; 16];
 	for i in 0..4 {
 		let r = &c[4 * i..4 * i + 4];

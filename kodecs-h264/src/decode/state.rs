@@ -68,6 +68,39 @@ impl Mbs {
 	}
 }
 
+impl Mbs {
+	/// `TotalCoeff` of the blocks left of and above a macroblock whose left and top neighbours
+	/// are `a` and `b`, as [`Context`](super::macroblock::Context) holds them: -1 where
+	/// unavailable.
+	pub fn neighbour_totals(&self, a: Option<usize>, b: Option<usize>) -> ([i8; 8], [i8; 8]) {
+		let mut left = [-1i8; 8];
+		let mut top = [-1i8; 8];
+		if let Some(a) = a {
+			let t = &self.total[a];
+			for y in 0..4 {
+				left[y] = t[3 + 4 * y] as i8;
+			}
+			for c in 0..2 {
+				for y in 0..2 {
+					left[4 + 2 * c + y] = t[16 + 4 * c + 1 + 2 * y] as i8;
+				}
+			}
+		}
+		if let Some(b) = b {
+			let t = &self.total[b];
+			for x in 0..4 {
+				top[x] = t[12 + x] as i8;
+			}
+			for c in 0..2 {
+				for x in 0..2 {
+					top[4 + 2 * c + x] = t[16 + 4 * c + 2 + x] as i8;
+				}
+			}
+		}
+		(left, top)
+	}
+}
+
 /// What the deblocking filter takes from each slice's header and PPS.
 #[derive(Debug, Clone, Copy)]
 pub struct SliceParams {

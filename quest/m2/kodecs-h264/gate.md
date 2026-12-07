@@ -43,7 +43,6 @@ Follow-up from [#143](https://github.com/moq-dev/kodecs/pull/143) and
 
 ## Required
 
-- [Encode Constrained Baseline I frames](/quest/m2/kodecs-h264/intra.md) - adds kodecs-h264 to the encoder harness lineup
 - [Fail Nightly on verified benchmark regressions](/quest/m1/bench-nightly.md) - Nightly swole regression gate
 
 ## Closes

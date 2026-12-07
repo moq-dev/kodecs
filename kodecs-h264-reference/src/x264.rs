@@ -4,7 +4,7 @@ use std::ffi::{CStr, c_int};
 use std::mem::MaybeUninit;
 use std::ptr::{null_mut, slice_from_raw_parts};
 
-use kodecs_h264_harness::encode::{Chunk, Settings};
+use kodecs_h264_harness::encode::{Chunk, Rate, Settings};
 use kodecs_h264_harness::{Error, Picture, Result, source::Frame};
 
 use crate::sys;
@@ -96,16 +96,30 @@ impl Encoder {
 		param.b_vfr_input = 0;
 		param.i_threads = int(settings.threads)?;
 		param.b_sliced_threads = c_int::from(config.sliced);
-		param.i_keyint_max = sys::X264_KEYINT_MAX_INFINITE as c_int;
+		param.i_keyint_max = if settings.intra {
+			1
+		} else {
+			sys::X264_KEYINT_MAX_INFINITE as c_int
+		};
 		param.b_annexb = 1;
 		param.b_repeat_headers = 1;
 		param.b_full_recon = c_int::from(config.reconstruct);
-		let kbps = int(settings.bitrate as usize / 1000)?;
-		param.rc.i_rc_method = sys::X264_RC_ABR as c_int;
-		param.rc.i_bitrate = kbps;
-		param.rc.i_vbv_max_bitrate = kbps;
-		// One frame's worth, in kbit.
-		param.rc.i_vbv_buffer_size = (kbps * den as c_int / num as c_int).max(1);
+		match settings.rate {
+			Rate::Bitrate(bitrate) => {
+				let kbps = int(bitrate as usize / 1000)?;
+				param.rc.i_rc_method = sys::X264_RC_ABR as c_int;
+				param.rc.i_bitrate = kbps;
+				param.rc.i_vbv_max_bitrate = kbps;
+				// One frame's worth, in kbit.
+				param.rc.i_vbv_buffer_size = (kbps * den as c_int / num as c_int).max(1);
+			}
+			Rate::Qp(qp) => {
+				param.rc.i_rc_method = sys::X264_RC_CQP as c_int;
+				param.rc.i_qp_constant = qp.into();
+				// I pictures at the QP itself, not the step below it x264 gives them by default.
+				param.rc.f_ip_factor = 1.0;
+			}
+		}
 		if config.baseline {
 			// SAFETY: the param is initialized and the profile name NUL-terminated.
 			if unsafe { sys::x264_param_apply_profile(param, c"baseline".as_ptr()) } != 0 {

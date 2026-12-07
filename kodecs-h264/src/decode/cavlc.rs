@@ -25,7 +25,7 @@ pub enum Block {
 impl Block {
 	/// `maxNumCoeff`.
 	#[cfg_attr(verus_keep_ghost, verus_spec(n => ensures 4 <= n <= 16, self is ChromaDc ==> n == 4,))]
-	fn max(self) -> usize {
+	pub fn max(self) -> usize {
 		match self {
 			Block::Full => 16,
 			Block::Ac => 15,

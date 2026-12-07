@@ -14,7 +14,6 @@
 
 use std::io::{Seek, SeekFrom};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::Arc;
 
 use crate::{
 	Color, Display, DrmPrimeSurfaceDescriptor, ExternalBufferDescriptor, MemoryType, Surface, UsageHint,
@@ -191,7 +190,7 @@ impl DmaBuf {
 	/// Fails when the format has no VA-API mapping, when the plane count is not
 	/// one to four, and when the driver refuses the import, which it does for a
 	/// modifier or pitch it cannot address.
-	pub fn import(self, display: &Arc<Display>, usage_hint: Option<UsageHint>) -> anyhow::Result<Surface<DmaBuf>> {
+	pub fn import(self, display: &Display, usage_hint: Option<UsageHint>) -> anyhow::Result<Surface<DmaBuf>> {
 		let fourcc = self
 			.fourcc()
 			.ok_or_else(|| anyhow::anyhow!("no VA-API format for DRM format {:#010x}", self.drm_format))?;

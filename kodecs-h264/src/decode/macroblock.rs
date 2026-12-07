@@ -250,7 +250,7 @@ fn predict(a: i8, b: i8) -> i32 {
 /// `nC` of the luma block at raster index `at`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(requires at < 16,))]
-fn luma_nc(ctx: &Context, total: &[u8; 24], at: usize) -> i32 {
+pub fn luma_nc(ctx: &Context, total: &[u8; 24], at: usize) -> i32 {
 	let (x, y) = (at % 4, at / 4);
 	let a = if x > 0 { total[at - 1] as i8 } else { ctx.left[y] };
 	let b = if y > 0 { total[at - 4] as i8 } else { ctx.top[x] };
@@ -260,7 +260,7 @@ fn luma_nc(ctx: &Context, total: &[u8; 24], at: usize) -> i32 {
 /// `nC` of chroma block `blk` (raster in its 2x2) of component `c` (0 for Cb).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(requires c < 2, blk < 4,))]
-fn chroma_nc(ctx: &Context, total: &[u8; 24], c: usize, blk: usize) -> i32 {
+pub fn chroma_nc(ctx: &Context, total: &[u8; 24], c: usize, blk: usize) -> i32 {
 	let (x, y) = (blk % 2, blk / 2);
 	let base = 16 + 4 * c;
 	let a = if x > 0 {

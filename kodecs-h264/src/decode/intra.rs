@@ -1,6 +1,8 @@
 //! Intra prediction (8.3.1.2, 8.3.2.2, 8.3.3, 8.3.4) for 8-bit 4:2:0, straight into the picture.
 
+use super::macroblock::raster;
 use super::mc::{PAD, Plane};
+use super::slice::blk_index;
 use crate::syntax::Error;
 
 /// Which neighbouring samples a block may predict from.
@@ -14,6 +16,40 @@ pub struct Edges {
 	pub top_left: bool,
 	/// The row above and right of it (for Intra 4x4 and 8x8).
 	pub top_right: bool,
+}
+
+impl Edges {
+	/// The edges of a luma block `step` 4x4 blocks wide, starting at `luma4x4BlkIdx` `blk`,
+	/// given which neighbouring macroblocks A, B, C, and D intra prediction may read.
+	pub fn block(blk: usize, step: usize, [a, b, c, d]: [bool; 4]) -> Self {
+		let at = raster(blk);
+		let (x, y) = (at % 4, at / 4);
+		Self {
+			left: x > 0 || a,
+			top: y > 0 || b,
+			top_left: match (x > 0, y > 0) {
+				(true, true) => true,
+				(false, true) => a,
+				(true, false) => b,
+				(false, false) => d,
+			},
+			top_right: match (y == 0, x + step == 4) {
+				(true, true) => c,
+				(true, false) => b,
+				(false, true) => false,
+				(false, false) => blk_index(x + step, y - 1) < blk,
+			},
+		}
+	}
+}
+
+/// `predIntra4x4PredMode` (8.3.1.1) from the modes of the blocks left of and above the block:
+/// `None` where that block is unavailable, `Some(None)` where it forces DC.
+pub fn predicted4x4(a: Option<Option<u8>>, b: Option<Option<u8>>) -> u8 {
+	match (a, b) {
+		(Some(Some(a)), Some(Some(b))) => a.min(b),
+		_ => 2,
+	}
 }
 
 /// The index of sample (`x`, `y`) of `plane`, which may be one left of or above the picture

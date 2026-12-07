@@ -1,13 +1,13 @@
 //! The encoders `benches/encode.rs` and `examples/compression.rs` compare, and the settings
 //! they hold each to: x264 at `ultrafast`, `veryfast`, and `medium`, each tuned `zerolatency`,
-//! and OpenH264.
+//! OpenH264, and kodecs-h264, live or every picture intra.
 
 use std::fmt;
 use std::thread::available_parallelism;
 
-use kodecs_h264_harness::encode::Settings;
+use kodecs_h264_harness::encode::{Rate, Settings};
 use kodecs_h264_harness::source::Source;
-use kodecs_h264_harness::{Encoder, Result};
+use kodecs_h264_harness::{Encoder, Result, kodecs};
 
 use crate::{openh264, x264};
 
@@ -21,44 +21,127 @@ pub enum Codec {
 		preset: x264::Preset,
 		/// Whether threads slice each frame rather than coding successive frames.
 		sliced: bool,
+		/// Constrained Baseline, kodecs-h264's tools, rather than the preset's.
+		baseline: bool,
 	},
 	/// OpenH264's real-time camera mode.
 	OpenH264,
+	/// kodecs-h264, which codes intra pictures only, so only in [`Mode::Intra`].
+	Kodecs,
+}
+
+/// What a comparison holds every encoder to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+	/// The live stream: an IDR picture then P pictures, at each rung of the source's bitrate
+	/// [`ladder`].
+	Live,
+	/// Every picture intra, at each of [`QPS`], which takes kodecs-h264 until it codes P
+	/// pictures and holds a bitrate.
+	Intra,
+}
+
+/// The QPs an intra curve takes, those of the common test conditions video coding standards
+/// compare tools at.
+pub const QPS: [u8; 4] = [22, 27, 32, 37];
+
+impl Mode {
+	/// The rates a curve of `source` takes.
+	pub fn rungs(self, source: &Source) -> [Rate; 4] {
+		match self {
+			Self::Live => {
+				let frame = &source.frames[0];
+				ladder(source).map(|rate| Rate::Bitrate((rate * (frame.width * frame.height) as f64) as u32))
+			}
+			Self::Intra => QPS.map(Rate::Qp),
+		}
+	}
+
+	/// The encoders the mode compares, each with its threads, [`ANCHOR`] among them.
+	pub fn codecs(self) -> Vec<(Codec, Threads)> {
+		let x264 = |preset, sliced, baseline| Codec::X264 {
+			preset,
+			sliced,
+			baseline,
+		};
+		let mut codecs: Vec<_> = PRESETS.map(|preset| (x264(preset, false, false), Threads::One)).into();
+		match self {
+			Self::Live => {
+				codecs.extend(PRESETS.map(|preset| (x264(preset, true, false), Threads::All)));
+				codecs.push((Codec::OpenH264, Threads::One));
+			}
+			Self::Intra => {
+				codecs.push((x264(x264::Preset::Medium, false, true), Threads::One));
+				codecs.push((Codec::OpenH264, Threads::One));
+				codecs.push((Codec::Kodecs, Threads::One));
+			}
+		}
+		codecs
+	}
+}
+
+impl fmt::Display for Mode {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
+			Self::Live => "live",
+			Self::Intra => "intra",
+		})
+	}
 }
 
 /// x264's presets, fastest first.
 pub const PRESETS: [x264::Preset; 3] = [x264::Preset::Ultrafast, x264::Preset::Veryfast, x264::Preset::Medium];
 
-/// What every compression row is measured against: x264 `medium` on one thread.
+/// What every compression row is measured against, in either mode: x264 `medium` with its own
+/// tools on one thread.
 pub const ANCHOR: Codec = Codec::X264 {
 	preset: x264::Preset::Medium,
 	sliced: false,
+	baseline: false,
 };
 
 impl fmt::Display for Codec {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
-			Self::X264 { preset, sliced: false } => write!(f, "x264-{}", preset.name()),
-			Self::X264 { preset, sliced: true } => write!(f, "x264-{}-sliced", preset.name()),
+			Self::X264 {
+				preset,
+				sliced,
+				baseline,
+			} => {
+				write!(f, "x264-{}", preset.name())?;
+				if *baseline {
+					f.write_str("-baseline")?;
+				}
+				if *sliced {
+					f.write_str("-sliced")?;
+				}
+				Ok(())
+			}
 			Self::OpenH264 => write!(f, "openh264"),
+			Self::Kodecs => write!(f, "kodecs-h264"),
 		}
 	}
 }
 
 impl Codec {
-	/// Opens the encoder for `settings`, without its reconstruction.
+	/// Opens the encoder for `settings`, without x264's reconstruction, which costs it speed.
 	pub fn open(self, settings: &Settings) -> Result<Box<dyn Encoder>> {
 		Ok(match self {
-			Self::X264 { preset, sliced } => Box::new(x264::Encoder::new(
+			Self::X264 {
+				preset,
+				sliced,
+				baseline,
+			} => Box::new(x264::Encoder::new(
 				settings,
 				x264::Config {
 					preset,
 					sliced,
-					baseline: false,
+					baseline,
 					reconstruct: false,
 				},
 			)?),
 			Self::OpenH264 => Box::new(openh264::Encoder::new(settings)?),
+			Self::Kodecs => Box::new(kodecs::Encoder::new(settings)?),
 		})
 	}
 }
@@ -114,14 +197,15 @@ pub fn ladder(source: &Source) -> [f64; 4] {
 	}
 }
 
-/// `source`'s settings at `rate` bits per second per pixel.
-pub fn settings(source: &Source, rate: f64, threads: Threads) -> Settings {
+/// `source`'s settings in `mode` at `rate`, one of its [`Mode::rungs`].
+pub fn settings(source: &Source, mode: Mode, rate: Rate, threads: Threads) -> Settings {
 	let frame = &source.frames[0];
 	Settings {
 		width: frame.width,
 		height: frame.height,
 		fps: source.fps,
-		bitrate: (rate * (frame.width * frame.height) as f64) as u32,
+		rate,
+		intra: mode == Mode::Intra,
 		threads: threads.count(),
 	}
 }
