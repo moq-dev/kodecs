@@ -70,19 +70,16 @@ fn random_settings_match_libopus() {
 				_ => 1275 * 6,
 			};
 			let (mut expected, mut actual) = (vec![0; room], vec![0; room]);
-			let latched = reference.forced_channels().unwrap() == Some(1);
+			// libopus 1.6.1 forces mono for good after a delayed stereo to mono switch, the one
+			// divergence kodecs-opus keeps (tests/encode_mono_latch.rs); undo it so every packet
+			// still compares.
+			reference.unforce_channels().unwrap();
 			let e = reference.encode(&input, &mut expected);
 			let a = ours.encode(&input, &mut actual);
 			let same = match (e, a) {
 				(Ok(e), Ok(a)) => expected[..e] == actual[..a],
 				(e, a) => e == a,
 			};
-			// kodecs-opus's one intentional divergence (tests/encode_mono_latch.rs): once 1.6.1 has
-			// latched to mono, it codes mono and freezes its stereo width where kodecs-opus need
-			// not, so stop comparing at the first mismatch.
-			if latched && !same && e.is_ok() && a.is_ok() {
-				break;
-			}
 			if !same {
 				failures.push(format!(
 					"{label}: packet {index} with {room} bytes: {e:?} {:02x?} vs {a:?} {:02x?}",

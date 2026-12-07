@@ -21,7 +21,7 @@ the safe Rust port.
   recovery, then codes stereo where 1.6.1 stays mono.
 - `tests/encode_random.rs`: random rates, channels, frame durations, bitrates, tunings, packet
   buffers, gains, and resets encode into the same packets as C libopus 1.6.1, or fail alike,
-  until 1.6.1 latches to mono, where a case stops at the first difference.
+  with 1.6.1's mono latch undone before each packet.
 - `tests/vectors.rs`: kodecs-opus passes RFC 8251's test vectors under `opus_compare`, mono and
   stereo, and decodes them exactly as C libopus 1.6.1 does.
 - `libopus::packet_tests`: public packet helpers match libopus 1.6.1 on frame sizes and duration.
