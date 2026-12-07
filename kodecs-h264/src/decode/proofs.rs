@@ -38,10 +38,9 @@ fn i16_range() -> i32 {
 	kani::any_where(|v: &i32| fits(*v))
 }
 
-/// A coefficient level an 8-bit stream may code, within `-2^15..=2^15` (7.4.5.3.3): CAVLC's
-/// `level_prefix` of at most 15 codes stays inside it, and CABAC reaches both ends.
+/// A coefficient level an 8-bit stream may code (7.4.5.3.3, 8.5.12.1).
 fn level() -> i32 {
-	kani::any_where(|v: &i32| (-(1 << 15)..=1 << 15).contains(v))
+	kani::any_where(|v: &i32| (-(1 << 15)..1 << 15).contains(v))
 }
 
 /// The matrix `v` (8-253).
@@ -104,7 +103,7 @@ fn scale(qp: i32) {
 			c[i][j] = levels[idx - first];
 		}
 		let mut out = [0; 16];
-		let result = transform::scale(&levels, first, qp, dc, &mut out);
+		let result = transform::scale(&levels, first, qp, dc, &[16; 16], &mut out);
 		let mut want = [0; 16];
 		for i in 0..4 {
 			for j in 0..4 {
@@ -180,7 +179,7 @@ fn luma_dc(qp: i32) {
 	// `A (c A)`: in the code's order, as SAT cannot prove two adder trees equal in time.
 	let f = mul4(&A, &mul4(&c, &A));
 	let mut dc = [0; 16];
-	let result = transform::luma_dc(&levels, qp, &mut dc);
+	let result = transform::luma_dc(&levels, qp, 16, &mut dc);
 	let scale = level_scale(qp as usize % 6, 0, 0);
 	let want: [i32; 16] = core::array::from_fn(|at| {
 		let f = f[at / 4][at % 4];
@@ -215,7 +214,7 @@ fn chroma_dc(qp: i32) {
 	let scale = i64::from(level_scale(qp as usize % 6, 0, 0));
 	let want = f.map(|row| row.map(|f| ((i64::from(f) * scale) << (qp / 6)) >> 5));
 	let want = [want[0][0], want[0][1], want[1][0], want[1][1]];
-	match transform::chroma_dc(&levels, qp) {
+	match transform::chroma_dc(&levels, qp, 16) {
 		Ok(dc) => {
 			assert!(want.iter().all(|&v| fits_i64(v)));
 			assert_eq!(dc.map(i64::from), want);

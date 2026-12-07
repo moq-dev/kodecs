@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use kodecs_h264_harness::encode::{self, Encoded, Settings};
 use kodecs_h264_harness::kodecs::Kodecs;
 use kodecs_h264_harness::source::{self, Source};
-use kodecs_h264_harness::{Decoder, Encoder, Result, in_main, metrics};
+use kodecs_h264_harness::{Decoder, Encoder, Result, in_scope, metrics};
 use kodecs_h264_reference::x264::{self, Preset};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, openh264, openh264::OpenH264};
 
@@ -38,10 +38,10 @@ fn settings(source: &Source, threads: usize) -> Settings {
 }
 
 /// Encodes `source`, then decodes the stream with each decoder that supports it, comparing each
-/// picture with the encoder's reconstruction, or FFmpeg's picture where it has none. Returns
-/// whether kodecs-h264's decoder was among them.
-fn check(source: &Source, mut encoder: impl Encoder) -> Result<bool> {
+/// picture with the encoder's reconstruction, or FFmpeg's picture where it has none.
+fn check(source: &Source, mut encoder: impl Encoder) -> Result<()> {
 	let encoded = encode::encode(&mut encoder, &source.frames)?;
+	assert!(in_scope(&encoded.stream), "{}: outside decoder scope", source.name);
 	let want = match &encoded.reconstruction {
 		Some(frames) => frames.clone(),
 		None => encode::decode(&encoded, &mut Ffmpeg::strict()?)?,
@@ -51,19 +51,16 @@ fn check(source: &Source, mut encoder: impl Encoder) -> Result<bool> {
 	let quality = metrics::quality(&source.frames, &want);
 	assert!(quality.psnr > 30.0, "{}: PSNR {:.2} dB", source.name, quality.psnr);
 
-	let mut decoders: Vec<(&str, Box<dyn Decoder>)> = vec![
+	let decoders: [(&str, Box<dyn Decoder>); 3] = [
 		("FFmpeg", Box::new(Ffmpeg::strict()?)),
 		("OpenH264", Box::new(OpenH264::new()?)),
+		("kodecs-h264", Box::new(Kodecs::new())),
 	];
-	let kodecs = in_main(&encoded.stream);
-	if kodecs {
-		decoders.push(("kodecs-h264", Box::new(Kodecs::new())));
-	}
-	for (name, decoder) in &mut decoders {
+	for (name, mut decoder) in decoders {
 		compare(&encoded, &want, decoder.as_mut())
 			.map_err(|err| kodecs_h264_harness::Error::Decoder(format!("{}: {name}: {err}", source.name).into()))?;
 	}
-	Ok(kodecs)
+	Ok(())
 }
 
 fn compare(encoded: &Encoded, want: &[source::Frame], decoder: &mut dyn Decoder) -> Result<()> {
@@ -82,13 +79,12 @@ fn x264_baseline() {
 				reconstruct: true,
 			};
 			let encoder = x264::Encoder::new(&settings(source, 1), config).unwrap();
-			assert!(check(source, encoder).unwrap(), "{}: outside `in_main`", source.name);
+			check(source, encoder).unwrap();
 		}
 	}
 }
 
-/// x264 at each preset with its own tools (High profile), which kodecs-h264's decoder checks
-/// only at `ultrafast`, the one preset that leaves out the 8x8 transform (`in_main`).
+/// x264 at each preset, with the High profile tools the preset enables.
 #[test]
 fn x264_high() {
 	for source in sources() {
@@ -100,12 +96,7 @@ fn x264_high() {
 				reconstruct: true,
 			};
 			let encoder = x264::Encoder::new(&settings(source, 1), config).unwrap();
-			assert_eq!(
-				check(source, encoder).unwrap(),
-				preset == Preset::Ultrafast,
-				"{}: {preset:?} in `in_main`",
-				source.name
-			);
+			check(source, encoder).unwrap();
 		}
 	}
 }
@@ -123,7 +114,7 @@ fn x264_threads() {
 				reconstruct: true,
 			};
 			let encoder = x264::Encoder::new(&settings(source, 4), config).unwrap();
-			assert!(check(source, encoder).unwrap(), "{}: outside `in_main`", source.name);
+			check(source, encoder).unwrap();
 		}
 	}
 }
@@ -134,7 +125,7 @@ fn openh264() {
 	for source in sources() {
 		for threads in [1, 4] {
 			let encoder = openh264::Encoder::new(&settings(source, threads)).unwrap();
-			assert!(check(source, encoder).unwrap(), "{}: outside `in_main`", source.name);
+			check(source, encoder).unwrap();
 		}
 	}
 }

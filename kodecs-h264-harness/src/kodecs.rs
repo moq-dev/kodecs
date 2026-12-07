@@ -199,7 +199,7 @@ mod tests {
 	use kodecs_h264::NaluType;
 
 	use super::*;
-	use crate::split::nal_units;
+	use crate::split::{MAX_EXTENSION_BYTES, nal_units};
 	use crate::{access_units, fixture};
 
 	/// Every picture's I420 samples, in output order.
@@ -241,7 +241,7 @@ mod tests {
 		}
 		// Above the base layer's level, and above MAX_NAL_BYTES.
 		let mut large = vec![0x55; 1 << 20];
-		let mut oversized = vec![0x55; 800_000 * 1200 / 8 + 1];
+		let mut oversized = vec![0x55; MAX_EXTENSION_BYTES + 1];
 		// Types 14, 15, 16, 20, and 21.
 		for header in [0x6e, 0x6f, 0x70, 0x74, 0x75] {
 			assert_eq!(

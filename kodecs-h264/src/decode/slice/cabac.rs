@@ -15,8 +15,9 @@ impl Slice<'_> {
 		self.ref_ctx = [0; 2];
 		let mbs = &*self.mbs;
 		let count = |f: &dyn Fn(usize) -> bool| [around.a, around.b].into_iter().flatten().filter(|&n| f(n)).count();
+		let transform_context = count(&|n| mbs.transform_8x8[n]);
 		let intra_type = match self.kind {
-			SliceType::I => Some(e.mb_type_i(3, count(&|n| !mbs.i4x4[n]))),
+			SliceType::I => Some(e.mb_type_i(3, count(&|n| !mbs.i_nxn[n]))),
 			SliceType::P => match e.mb_type_p() {
 				Some(t) => {
 					mb.kind = match t {
@@ -57,9 +58,11 @@ impl Slice<'_> {
 			}
 			Some(t) => {
 				if t == 0 {
-					mb.kind = Kind::I4x4;
-					for mode in &mut mb.rem_modes {
-						*mode = e.intra4x4_mode();
+					mb.kind = Kind::INxN;
+					mb.transform_8x8 = self.transform_8x8 && e.transform_8x8(transform_context);
+					let blocks = if mb.transform_8x8 { 4 } else { 16 };
+					for mode in &mut mb.rem_modes[..blocks] {
+						*mode = e.intra_nxn_mode();
 					}
 				} else {
 					let t = (t - 1) as u8;
@@ -103,6 +106,9 @@ impl Slice<'_> {
 			};
 			let chroma = e.cbp_chroma([chroma(0), chroma(1)]);
 			mb.cbp = luma | chroma << 4;
+			if mb.inter_transform_8x8(self.transform_8x8, self.direct_8x8) {
+				mb.transform_8x8 = e.transform_8x8(transform_context);
+			}
 		}
 		if mb.cbp == 0 && !i16x16 {
 			return Ok(());
@@ -282,26 +288,44 @@ impl Slice<'_> {
 			mb.dc_coded |= u8::from(n > 0);
 			mb.dc = block;
 		}
-		let cat = if i16x16 { Cat::LumaAc } else { Cat::Luma };
-		for blk in 0..16 {
-			if mb.cbp & (1 << (blk / 4)) == 0 {
-				continue;
+		if mb.transform_8x8 {
+			for blk in 0..4 {
+				if mb.cbp & (1 << blk) == 0 {
+					continue;
+				}
+				let mut coeff = [0; 64];
+				e.residual8x8(&mut coeff)?;
+				for (i, level) in coeff.into_iter().enumerate() {
+					mb.luma[4 * blk + i % 4][i / 4] = level;
+				}
+				// In 4:2:0 a coded 8x8 block has an inferred coded_block_flag of 1.
+				// Each adjoining 4x4 block reads that flag as its neighbour's context.
+				for i in 0..4 {
+					mb.total[raster(4 * blk + i)] = 1;
+				}
 			}
-			let at = raster(blk);
-			let (x, y) = (at % 4, at / 4);
-			let left = if x > 0 {
-				usize::from(mb.total[at - 1] > 0)
-			} else {
-				around.a.map_or(missing, |n| usize::from(mbs.total[n][3 + 4 * y] > 0))
-			};
-			let top = if y > 0 {
-				usize::from(mb.total[at - 4] > 0)
-			} else {
-				around.b.map_or(missing, |n| usize::from(mbs.total[n][12 + x] > 0))
-			};
-			block = [0; 16];
-			mb.total[at] = e.residual(cat, left + 2 * top, &mut block)?;
-			mb.luma[blk] = block;
+		} else {
+			let cat = if i16x16 { Cat::LumaAc } else { Cat::Luma };
+			for blk in 0..16 {
+				if mb.cbp & (1 << (blk / 4)) == 0 {
+					continue;
+				}
+				let at = raster(blk);
+				let (x, y) = (at % 4, at / 4);
+				let left = if x > 0 {
+					usize::from(mb.total[at - 1] > 0)
+				} else {
+					around.a.map_or(missing, |n| usize::from(mbs.total[n][3 + 4 * y] > 0))
+				};
+				let top = if y > 0 {
+					usize::from(mb.total[at - 4] > 0)
+				} else {
+					around.b.map_or(missing, |n| usize::from(mbs.total[n][12 + x] > 0))
+				};
+				block = [0; 16];
+				mb.total[at] = e.residual(cat, left + 2 * top, &mut block)?;
+				mb.luma[blk] = block;
+			}
 		}
 
 		let chroma = mb.cbp >> 4;

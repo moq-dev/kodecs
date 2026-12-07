@@ -1,4 +1,4 @@
-//! Intra prediction (8.3.1.2, 8.3.3, 8.3.4) for 8-bit 4:2:0, straight into the picture.
+//! Intra prediction (8.3.1.2, 8.3.2.2, 8.3.3, 8.3.4) for 8-bit 4:2:0, straight into the picture.
 
 use super::mc::{PAD, Plane};
 use crate::syntax::Error;
@@ -12,7 +12,7 @@ pub struct Edges {
 	pub top: bool,
 	/// The sample above and left of it.
 	pub top_left: bool,
-	/// The row above and right of it (4x4 blocks only).
+	/// The row above and right of it (for Intra 4x4 and 8x8).
 	pub top_right: bool,
 }
 
@@ -25,35 +25,16 @@ fn at(plane: &Plane, x: isize, y: isize) -> usize {
 /// Predicts the 4x4 luma block at (`x`, `y`) with `Intra4x4PredMode` `mode` (8.3.1.2), failing
 /// when the mode needs samples `edges` lacks.
 pub fn pred4x4(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
-	let (x, y) = (x as isize, y as isize);
-	// p[-1, -1] at 0, then p[0..8, -1]; p[-1, -1] at 0, then p[-1, 0..4].
-	let mut top = [0i32; 9];
-	let mut left = [0i32; 5];
-	if edges.top {
-		for i in 0..4 {
-			top[1 + i] = plane.data[at(plane, x + i as isize, y - 1)].into();
-		}
-		for i in 4..8 {
-			top[1 + i] = if edges.top_right {
-				plane.data[at(plane, x + i as isize, y - 1)].into()
-			} else {
-				top[4]
-			};
-		}
-	}
-	if edges.left {
-		for i in 0..4 {
-			left[1 + i] = plane.data[at(plane, x - 1, y + i as isize)].into();
-		}
-	}
-	if edges.top_left {
-		top[0] = plane.data[at(plane, x - 1, y - 1)].into();
-		left[0] = top[0];
-	}
-	// p[i, -1] for i in -1..8 and p[-1, j] for j in -1..4.
-	let t = |i: i32| top[(i + 1) as usize];
-	let l = |j: i32| left[(j + 1) as usize];
+	pred_nxn::<4>(plane, x, y, mode, edges)
+}
 
+/// Predicts the 8x8 luma block at (`x`, `y`) with `Intra8x8PredMode` `mode` (8.3.2.2).
+pub fn pred8x8(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
+	pred_nxn::<8>(plane, x, y, mode, edges)
+}
+
+/// Intra 4x4 and 8x8 use the same directional predictions, with filtered references for 8x8.
+fn pred_nxn<const N: usize>(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
 	let needs = match mode {
 		0 | 3 | 7 => edges.top,
 		1 | 8 => edges.left,
@@ -63,80 +44,118 @@ pub fn pred4x4(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) ->
 	if !needs {
 		return Err(Error::Range);
 	}
-	let mut pred = [0i32; 16];
-	for py in 0..4i32 {
-		for px in 0..4i32 {
-			pred[(4 * py + px) as usize] = match mode {
-				0 => t(px),
-				1 => l(py),
-				2 => match (edges.top, edges.left) {
-					(true, true) => (t(0) + t(1) + t(2) + t(3) + l(0) + l(1) + l(2) + l(3) + 4) >> 3,
-					(false, true) => (l(0) + l(1) + l(2) + l(3) + 2) >> 2,
-					(true, false) => (t(0) + t(1) + t(2) + t(3) + 2) >> 2,
-					(false, false) => 128,
-				},
-				3 => {
-					if px == 3 && py == 3 {
-						(t(6) + 3 * t(7) + 2) >> 2
-					} else {
-						(t(px + py) + 2 * t(px + py + 1) + t(px + py + 2) + 2) >> 2
-					}
-				}
-				4 => {
-					if px > py {
-						(t(px - py - 2) + 2 * t(px - py - 1) + t(px - py) + 2) >> 2
-					} else if px < py {
-						(l(py - px - 2) + 2 * l(py - px - 1) + l(py - px) + 2) >> 2
-					} else {
-						(t(0) + 2 * t(-1) + l(0) + 2) >> 2
-					}
-				}
-				5 => {
-					let z = 2 * px - py;
-					match z {
-						0 | 2 | 4 | 6 => (t(px - (py >> 1) - 1) + t(px - (py >> 1)) + 1) >> 1,
-						1 | 3 | 5 => (t(px - (py >> 1) - 2) + 2 * t(px - (py >> 1) - 1) + t(px - (py >> 1)) + 2) >> 2,
-						-1 => (l(0) + 2 * l(-1) + t(0) + 2) >> 2,
-						_ => (l(py - 1) + 2 * l(py - 2) + l(py - 3) + 2) >> 2,
-					}
-				}
-				6 => {
-					let z = 2 * py - px;
-					match z {
-						0 | 2 | 4 | 6 => (l(py - (px >> 1) - 1) + l(py - (px >> 1)) + 1) >> 1,
-						1 | 3 | 5 => (l(py - (px >> 1) - 2) + 2 * l(py - (px >> 1) - 1) + l(py - (px >> 1)) + 2) >> 2,
-						-1 => (l(0) + 2 * l(-1) + t(0) + 2) >> 2,
-						_ => (t(px - 1) + 2 * t(px - 2) + t(px - 3) + 2) >> 2,
-					}
-				}
-				7 => {
-					let i = px + (py >> 1);
-					if py % 2 == 0 {
-						(t(i) + t(i + 1) + 1) >> 1
-					} else {
-						(t(i) + 2 * t(i + 1) + t(i + 2) + 2) >> 2
-					}
-				}
-				_ => {
-					let z = px + 2 * py;
-					let j = py + (px >> 1);
-					match z {
-						0 | 2 | 4 => (l(j) + l(j + 1) + 1) >> 1,
-						1 | 3 => (l(j) + 2 * l(j + 1) + l(j + 2) + 2) >> 2,
-						5 => (l(2) + 3 * l(3) + 2) >> 2,
-						_ => l(3),
-					}
-				}
-			};
+
+	let (x, y) = (x as isize, y as isize);
+	let mut top = [0i32; 16];
+	let mut left = [0i32; 8];
+	if edges.top {
+		let n = if edges.top_right { 2 * N } else { N };
+		for (i, sample) in top[..n].iter_mut().enumerate() {
+			*sample = plane.data[at(plane, x + i as isize, y - 1)].into();
+		}
+		let last = top[n - 1];
+		top[n..2 * N].fill(last);
+	}
+	if edges.left {
+		for (i, sample) in left[..N].iter_mut().enumerate() {
+			*sample = plane.data[at(plane, x - 1, y + i as isize)].into();
 		}
 	}
-	for py in 0..4 {
+	let mut corner = if edges.top_left {
+		i32::from(plane.data[at(plane, x - 1, y - 1)])
+	} else {
+		0
+	};
+
+	if N == 8 {
+		// Each filter reads the original references. An unavailable endpoint repeats the
+		// adjacent sample on its edge (8.3.2.2.1).
+		let top0 = top[0];
+		let left0 = left[0];
+		if edges.top {
+			filter_refs(&mut top, if edges.top_left { corner } else { top0 });
+		}
+		if edges.left {
+			filter_refs(&mut left, if edges.top_left { corner } else { left0 });
+		}
+		if edges.top_left {
+			corner = filter3(
+				if edges.top { top0 } else { corner },
+				corner,
+				if edges.left { left0 } else { corner },
+			);
+		}
+	}
+
+	let n = N as i32;
+	let t = |i: i32| if i < 0 { corner } else { top[i.min(2 * n - 1) as usize] };
+	let l = |i: i32| if i < 0 { corner } else { left[i.min(n - 1) as usize] };
+	let dc = if mode == 2 {
+		match (edges.top, edges.left) {
+			(true, true) => (top[..N].iter().sum::<i32>() + left[..N].iter().sum::<i32>() + n) / (2 * n),
+			(true, false) => (top[..N].iter().sum::<i32>() + n / 2) / n,
+			(false, true) => (left[..N].iter().sum::<i32>() + n / 2) / n,
+			(false, false) => 128,
+		}
+	} else {
+		0
+	};
+	for py in 0..n {
 		let row = at(plane, x, y + py as isize);
-		for px in 0..4 {
-			plane.data[row + px] = pred[4 * py + px] as u8;
+		for px in 0..n {
+			let sample = match mode {
+				0 => t(px),
+				1 => l(py),
+				2 => dc,
+				3 => filter3(t(px + py), t(px + py + 1), t(px + py + 2)),
+				4 if px > py => filter3(t(px - py - 2), t(px - py - 1), t(px - py)),
+				4 if px < py => filter3(l(py - px - 2), l(py - px - 1), l(py - px)),
+				4 => filter3(t(0), corner, l(0)),
+				5 => down(px, py, t, l),
+				6 => down(py, px, l, t),
+				7 => along(px, py, t),
+				_ => along(py, px, l),
+			};
+			plane.data[row + px as usize] = sample as u8;
 		}
 	}
 	Ok(())
+}
+
+/// A [1, 2, 1] filter, rounded.
+fn filter3(a: i32, b: i32, c: i32) -> i32 {
+	(a + 2 * b + c + 2) >> 2
+}
+
+/// Filters one edge in place, retaining its last unfiltered sample while advancing.
+fn filter_refs(edge: &mut [i32], mut prev: i32) {
+	for i in 0..edge.len() {
+		let cur = edge[i];
+		edge[i] = filter3(prev, cur, edge.get(i + 1).copied().unwrap_or(cur));
+		prev = cur;
+	}
+}
+
+/// Vertical-right, or horizontal-down with the coordinates and edges transposed.
+fn down(x: i32, y: i32, top: impl Fn(i32) -> i32, left: impl Fn(i32) -> i32) -> i32 {
+	let z = 2 * x - y;
+	let i = x - (y >> 1);
+	match z {
+		0.. if z % 2 == 0 => (top(i - 1) + top(i) + 1) >> 1,
+		0.. => filter3(top(i - 2), top(i - 1), top(i)),
+		-1 => filter3(left(0), top(-1), top(0)),
+		_ => filter3(left(-z - 1), left(-z - 2), left(-z - 3)),
+	}
+}
+
+/// Vertical-left, or horizontal-up with the coordinates and edges transposed.
+fn along(x: i32, y: i32, edge: impl Fn(i32) -> i32) -> i32 {
+	let i = x + (y >> 1);
+	if y % 2 == 0 {
+		(edge(i) + edge(i + 1) + 1) >> 1
+	} else {
+		filter3(edge(i), edge(i + 1), edge(i + 2))
+	}
 }
 
 /// Predicts a `size` by `size` block (16 for luma, 8 for chroma) at (`x`, `y`) with a DC,

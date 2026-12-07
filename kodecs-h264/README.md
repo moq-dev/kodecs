@@ -2,7 +2,7 @@
 
 H.264 bitstream syntax for Rust: NAL units, sequence parameter sets with their
 VUI and HRD, picture parameter sets, and slice headers, both parsed and written,
-and a decoder for Main profile streams.
+and a decoder for streams up to High profile.
 The parsers take frames and fields (PAFF and MBAFF), 4:0:0 to 4:4:4, and bit
 depths up to 14. `Sps::check_decoder_scope` tells a decoder whether a sequence
 is progressive 8-bit 4:2:0 within its level.
@@ -18,17 +18,18 @@ is progressive 8-bit 4:2:0 within its level.
   next byte when the count is zero.
 - `BitReader` reads the Exp-Golomb syntax H.264 and H.265 share, and `escape`
   and `unescape` add and remove emulation prevention.
-- `Decoder` decodes progressive 8-bit 4:2:0 Main profile: CAVLC and CABAC, I, P,
-  and B slices, weighted prediction, and slices in order. Feed it each NAL unit
+- `Decoder` decodes progressive 8-bit 4:2:0 up to High profile. It takes I, P,
+  and B slices in order with CAVLC or CABAC, weighted prediction, 8x8 transforms
+  and intra prediction, and scaling matrices. Feed it each NAL unit
   through the handle `unit` returns, whole with `finish_with` or in pieces as
   they arrive with `push` and `finish`, which decodes every macroblock each
   piece completes, and take each `Picture` ready
   for output with `next_picture`; `flush` releases the rest. A picture is ready
   at its last macroblock when the stream needs no reordering
-  (`max_num_reorder_frames` of 0, or picture order count type 2). It matches every progressive Main conformance stream bit for
+  (`max_num_reorder_frames` of 0, or picture order count type 2). It matches every in-scope conformance stream bit for
   bit, decodes the base layer of an SVC or MVC stream by skipping the extensions'
-  NAL units, and returns `Error::Unsupported` for anything else, such as High
-  profile's 8x8 transform. A damaged stream fails with another `Error`, never
+  NAL units, and returns `Error::Unsupported` for unsupported tools such as
+  interlacing. A damaged stream fails with another `Error`, never
   concealed, except that a picture goes out at its last macroblock, before the
   bytes after it are checked: damage there is reported after the picture, by the
   unit's later `push` or `finish`.
