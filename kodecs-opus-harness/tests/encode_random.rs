@@ -45,8 +45,9 @@ fn random_settings_match_libopus() {
 		let mut ours = Implementation::KodecsOpus.encoder(&config).unwrap();
 
 		let channels = usize::from(channels);
-		// Over 20 ms, some modes code a packet as several frames.
-		let multi_frame = channels == 2 && frame > sample_rate as usize / 50;
+		// Whether 1.6.1 may have latched: only a stereo SILK or hybrid packet of several frames
+		// can start its delayed mono switch. A reset doesn't clear its latch, so neither does this.
+		let mut latchable = false;
 		for (index, input) in spec.pcm().chunks_exact(frame * channels).enumerate() {
 			let roll = next();
 			let mut input = input.to_vec();
@@ -74,14 +75,18 @@ fn random_settings_match_libopus() {
 				(Ok(e), Ok(a)) => expected[..e] == actual[..a],
 				(e, a) => e == a,
 			};
-			// kodecs-opus's one intentional divergence (tests/encode_mono_latch.rs): where 1.6.1
-			// has latched a stereo multi-frame encoder to mono, kodecs-opus may code stereo.
+			// kodecs-opus's one intentional divergence (tests/encode_mono_latch.rs): after such a
+			// packet, where 1.6.1 codes mono, kodecs-opus may code stereo.
 			let latched = match (e, a) {
-				(Ok(e), Ok(a)) => multi_frame && e > 0 && a > 0 && expected[0] & 4 == 0 && actual[0] & 4 != 0,
+				(Ok(e), Ok(a)) => latchable && e > 0 && a > 0 && expected[0] & 4 == 0 && actual[0] & 4 != 0,
 				_ => false,
 			};
 			if latched {
 				break;
+			}
+			if let Ok(1..) = e {
+				let toc = expected[0];
+				latchable |= toc & 4 != 0 && toc & 3 != 0 && toc >> 3 < 16;
 			}
 			if !same {
 				failures.push(format!(
