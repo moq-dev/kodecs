@@ -1,7 +1,7 @@
 //! Differential checks of random encoder settings and inputs against C libopus 1.6.1.
 
 use kodecs_opus_harness::stream::{Mode, Source, Spec};
-use kodecs_opus_harness::{Application, EncoderConfig, Implementation, Signal, Version};
+use kodecs_opus_harness::{Application, Encode, EncoderConfig, Implementation, Signal, Version};
 
 /// Random rates, frame sizes, bitrates, tunings, packet buffers, gains, and resets encode into
 /// the same packets, or fail alike. They reach what moq-audio's settings rarely do: mode and
@@ -41,14 +41,14 @@ fn random_settings_match_libopus() {
 			mode: Mode::Celt,
 		};
 		let label = format!("case {case}: {config:?}, {frame} samples, {:?}", spec.source);
-		let mut reference = Implementation::Libopus(Version::V1_6_1).encoder(&config).unwrap();
+		let mut reference = Implementation::Libopus(Version::V1_6_1)
+			.libopus()
+			.unwrap()
+			.encoder(&config)
+			.unwrap();
 		let mut ours = Implementation::KodecsOpus.encoder(&config).unwrap();
 
 		let channels = usize::from(channels);
-		// 1.6.1 latches to mono (tests/encode_mono_latch.rs) when a stereo SILK or hybrid packet of
-		// several frames starts the delayed mono switch, which shows as its next packet coding
-		// mono. A reset doesn't clear the latch, so neither does this.
-		let (mut switching, mut latched) = (false, false);
 		for (index, input) in spec.pcm().chunks_exact(frame * channels).enumerate() {
 			let roll = next();
 			let mut input = input.to_vec();
@@ -70,20 +70,16 @@ fn random_settings_match_libopus() {
 				_ => 1275 * 6,
 			};
 			let (mut expected, mut actual) = (vec![0; room], vec![0; room]);
+			let latched = reference.forced_channels().unwrap() == Some(1);
 			let e = reference.encode(&input, &mut expected);
 			let a = ours.encode(&input, &mut actual);
 			let same = match (e, a) {
 				(Ok(e), Ok(a)) => expected[..e] == actual[..a],
 				(e, a) => e == a,
 			};
-			if let Ok(1..) = e {
-				let toc = expected[0];
-				latched |= switching && toc & 4 == 0;
-				switching = toc & 4 != 0 && toc & 3 != 0 && toc >> 3 < 16;
-			}
-			// kodecs-opus's one intentional divergence: from the packet that shows the latch on,
-			// 1.6.1 codes mono and freezes its stereo width where kodecs-opus need not, so stop
-			// comparing at the first mismatch.
+			// kodecs-opus's one intentional divergence (tests/encode_mono_latch.rs): once 1.6.1 has
+			// latched to mono, it codes mono and freezes its stereo width where kodecs-opus need
+			// not, so stop comparing at the first mismatch.
 			if latched && !same && e.is_ok() && a.is_ok() {
 				break;
 			}

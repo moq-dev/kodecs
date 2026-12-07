@@ -17,6 +17,7 @@ const OPUS_SIGNAL_VOICE: c_int = 3001;
 const OPUS_SIGNAL_MUSIC: c_int = 3002;
 const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
 const OPUS_SET_DTX_REQUEST: c_int = 4016;
+const OPUS_GET_FORCE_CHANNELS_REQUEST: c_int = 4023;
 const OPUS_SET_SIGNAL_REQUEST: c_int = 4024;
 const OPUS_RESET_STATE: c_int = 4028;
 const OPUS_SET_GAIN_REQUEST: c_int = 4034;
@@ -267,6 +268,22 @@ impl Encoder {
 	/// The mapping a surround encoder's packets decode with, or `None` for a single stream.
 	pub fn surround(&self) -> Option<&Mapping> {
 		self.surround.as_ref()
+	}
+
+	/// The channel count a single-stream encoder is forced to, or `None` when it chooses.
+	pub fn forced_channels(&mut self) -> Result<Option<u8>, Error> {
+		if self.surround.is_some() {
+			return Err(Error::BadArg);
+		}
+		let mut value: c_int = 0;
+		// SAFETY: `inner` is a live single-stream encoder and the request writes one int.
+		check(unsafe {
+			(self.library.encoder_ctl)(self.inner, OPUS_GET_FORCE_CHANNELS_REQUEST, &mut value as *mut c_int)
+		})?;
+		Ok(match value {
+			OPUS_AUTO => None,
+			n => Some(u8::try_from(n).map_err(|_| Error::Internal)?),
+		})
 	}
 
 	fn ctl(&mut self, request: c_int, value: c_int) -> Result<(), Error> {
