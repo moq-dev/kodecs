@@ -12,11 +12,11 @@ pub trait Memory {
 	fn place(&mut self, bytes: &[u8], at_start: bool) -> &mut [u8];
 }
 
-/// Exact-length vectors, for the tests: a sanitizer, if any, flags accesses outside them.
-#[cfg(test)]
+/// Exact-length vectors, for the x86_64 tests: a sanitizer, if any, flags accesses outside them.
+#[cfg(all(test, target_arch = "x86_64"))]
 pub struct Exact(Vec<u8>);
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 impl Memory for Exact {
 	fn place(&mut self, bytes: &[u8], _at_start: bool) -> &mut [u8] {
 		self.0 = bytes.to_vec();
