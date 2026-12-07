@@ -142,7 +142,13 @@ impl Coder<'_> {
 	/// instead.
 	pub fn code(&mut self, addr: usize) -> Result<Mb, Error> {
 		let best16 = self.best16(addr);
-		self.intra(addr, best16)
+		let around = self.around(addr);
+		let mut mb = match self.intra4x4(addr, &around, best16.0)? {
+			Some(mb) => mb,
+			None => self.intra16x16(addr, best16.1)?,
+		};
+		self.chroma(addr, &mut mb)?;
+		Ok(mb)
 	}
 
 	/// The cheapest Intra 16x16 prediction of macroblock `addr`, by SATD, and its mode.
@@ -159,22 +165,10 @@ impl Coder<'_> {
 		best
 	}
 
-	/// Codes macroblock `addr` intra, as `I_NxN` or with `best16`, its cheapest Intra 16x16
-	/// prediction, whichever costs less.
-	pub(super) fn intra(&mut self, addr: usize, best16: (u32, u8)) -> Result<Mb, Error> {
-		let around = self.around(addr);
-		let edges = around.edges();
-		let (cost4, mut mb) = self.intra4x4(addr, &around)?;
-		if best16.0 < cost4 {
-			mb = self.intra16x16(addr, best16.1, edges)?;
-		}
-		self.chroma(addr, edges, &mut mb)?;
-		Ok(mb)
-	}
-
 	/// Codes the luma of macroblock `addr` as `I_NxN`, each 4x4 block predicted with its
-	/// cheapest mode and reconstructed before the next, returning its cost.
-	fn intra4x4(&mut self, addr: usize, around: &Around) -> Result<(u32, Mb), Error> {
+	/// cheapest mode and reconstructed before the next, or stops with `None` once its cost
+	/// reaches `limit`, what another prediction costs.
+	pub(super) fn intra4x4(&mut self, addr: usize, around: &Around, limit: u32) -> Result<Option<Mb>, Error> {
 		let (x0, y0) = self.origin(addr);
 		let mut mb = Mb::new();
 		mb.kind = Kind::INxN;
@@ -210,6 +204,9 @@ impl Coder<'_> {
 			}
 			let mode = best.1;
 			cost += best.0;
+			if cost >= limit {
+				return Ok(None);
+			}
 			modes[at] = mode;
 			mb.rem_modes[blk] = match mode {
 				_ if mode == predicted => -1,
@@ -227,11 +224,12 @@ impl Coder<'_> {
 			}
 		}
 		self.mbs.modes[addr] = modes;
-		Ok((cost, mb))
+		Ok(Some(mb))
 	}
 
 	/// Codes the luma of macroblock `addr` as Intra 16x16 with `mode`.
-	fn intra16x16(&mut self, addr: usize, mode: u8, edges: Edges) -> Result<Mb, Error> {
+	pub(super) fn intra16x16(&mut self, addr: usize, mode: u8) -> Result<Mb, Error> {
+		let edges = self.around(addr).edges();
 		let (x0, y0) = self.origin(addr);
 		let mut mb = Mb::new();
 		mb.kind = Kind::I16x16(mode);
@@ -261,9 +259,10 @@ impl Coder<'_> {
 		Ok(mb)
 	}
 
-	/// Chooses both chroma blocks' prediction by their summed SATD, then codes and reconstructs
-	/// their residuals.
-	fn chroma(&mut self, addr: usize, edges: Edges, mb: &mut Mb) -> Result<(), Error> {
+	/// Chooses both chroma blocks' intra prediction by their summed SATD, then codes and
+	/// reconstructs their residuals.
+	pub(super) fn chroma(&mut self, addr: usize, mb: &mut Mb) -> Result<(), Error> {
+		let edges = self.around(addr).edges();
 		let (x0, y0) = self.origin(addr);
 		let (x0, y0) = (x0 / 2, y0 / 2);
 		let mut best = (u32::MAX, 0);

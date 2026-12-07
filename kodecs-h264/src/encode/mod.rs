@@ -666,8 +666,11 @@ pub(crate) mod tests {
 						.count();
 					assert!(found * 4 >= 3 * motion.len(), "{what}: frame {n}: {motion:?}");
 				}
-				// Most macroblocks need no intra prediction.
-				assert!(checked.intra[1..].iter().all(|&n| n < 4), "{what}: {:?}", checked.intra);
+				// Only content panning in at the right or bottom edge needs intra prediction.
+				for (n, motion) in checked.motion.iter().enumerate().skip(1) {
+					let mut inside = motion.iter().enumerate().filter(|(addr, _)| addr % 6 < 5 && addr / 6 < 3);
+					assert!(inside.all(|(_, m)| m.0 >= 0), "{what}: frame {n}: {motion:?}");
+				}
 			}
 		}
 	}

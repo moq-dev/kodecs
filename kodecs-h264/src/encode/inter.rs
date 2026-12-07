@@ -4,7 +4,7 @@
 //!
 //! Live content mostly holds still or pans, so the search starts from the vectors the
 //! neighbours, the motion vector predictor, `P_Skip`, and the co-located macroblock of the last
-//! picture hold, refines the cheapest by SAD with a small diamond at full samples until it stops
+//! picture hold, refines the cheapest by SAD with x264's hexagon at full samples until it stops
 //! improving, then by SATD at half and quarter samples, read from half-sample planes each
 //! reference computes once.
 
@@ -26,8 +26,9 @@ const MARGIN: i32 = 24;
 /// refinement adds, and the rest of the kernels' 4-sample step.
 const HALF_MARGIN: usize = 28;
 
-/// The most full-sample diamond steps one search takes, as x264's default range of 16 allows.
-const STEPS: usize = 16;
+/// The most hexagon steps one search takes, each up to 2 samples, as x264's default range of 16
+/// allows.
+const STEPS: usize = 8;
 
 /// A reference picture, with the half samples the motion search reads.
 pub struct Reference {
@@ -267,20 +268,31 @@ impl Search<'_> {
 			count += 1;
 			best = best.min((self.sad(mv), mv));
 		}
-		for _ in 0..STEPS {
+		let step = |best: &mut (u32, [i32; 2]), offsets: &[[i32; 2]]| {
 			let center = best.1;
-			for [dx, dy] in [[0, -1], [-1, 0], [1, 0], [0, 1]] {
+			for [dx, dy] in offsets {
 				let mv = [center[0] + dx, center[1] + dy];
 				if (min[0]..=max[0]).contains(&mv[0]) && (min[1]..=max[1]).contains(&mv[1]) {
-					best = best.min((self.sad(mv), mv));
+					*best = (*best).min((self.sad(mv), mv));
 				}
 			}
-			if best.1 == center {
+			best.1 != center
+		};
+		for _ in 0..STEPS {
+			if !step(&mut best, &[[-2, 0], [-1, -2], [1, -2], [2, 0], [1, 2], [-1, 2]]) {
 				break;
 			}
 		}
+		step(
+			&mut best,
+			&[[-1, -1], [0, -1], [1, -1], [-1, 0], [1, 0], [-1, 1], [0, 1], [1, 1]],
+		);
 		let mv = best.1.map(|v| 4 * v);
 		let mut best = (self.satd(mv), mv);
+		// The predictor's own fraction, which a pan's vectors share, as x264 tries.
+		if self.mvp != mv && self.inside(self.mvp) {
+			best = best.min((self.satd(self.mvp), self.mvp));
+		}
 		// Half samples, then quarter samples, each at most twice.
 		for step in [2, 1] {
 			for _ in 0..2 {
@@ -352,10 +364,16 @@ impl Coder<'_> {
 			}
 		}
 
+		// Intra where it costs less, I_NxN tried as long as it does, as x264 does.
 		let best16 = self.best16(addr);
-		// An intra mb_type costs a P slice a few bits more than P_L0_16x16's one.
-		if best16.0 + 4 * self.lambda < best.0 {
-			return Ok((self.intra(addr, best16)?, None));
+		let intra = match self.intra4x4(addr, &around, best.0.min(best16.0))? {
+			Some(mb) => Some(mb),
+			None if best16.0 < best.0 => Some(self.intra16x16(addr, best16.1)?),
+			None => None,
+		};
+		if let Some(mut mb) = intra {
+			self.chroma(addr, &mut mb)?;
+			return Ok((mb, None));
 		}
 		let (_, r, mv, mvp) = best;
 		let mb = self.inter(addr, r, mv, mvp)?;
