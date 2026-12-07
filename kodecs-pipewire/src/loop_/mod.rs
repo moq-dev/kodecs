@@ -521,9 +521,12 @@ impl<'l> TimerSource<'l> {
 
 			timespec.tv_sec = duration.as_secs().try_into().expect("Duration too long");
 
-			#[expect(
-				clippy::unnecessary_fallible_conversions,
-				reason = "the field width depends on the architecture"
+			#[cfg_attr(
+				target_pointer_width = "64",
+				expect(
+					clippy::unnecessary_fallible_conversions,
+					reason = "`tv_nsec` is 64-bit here but 32-bit on 32-bit targets"
+				)
 			)]
 			{
 				timespec.tv_nsec = duration
