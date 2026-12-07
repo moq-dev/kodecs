@@ -3,7 +3,7 @@
 
 pub mod meta;
 
-use std::{convert::TryFrom, fmt::Debug, os::fd::RawFd};
+use std::{fmt::Debug, os::fd::RawFd};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct DataType(crate::spa::sys::spa_data_type);
@@ -89,33 +89,11 @@ impl Data {
 		Some(unsafe { std::slice::from_raw_parts(self.0.data.cast(), self.0.maxsize as usize) })
 	}
 
-	/// Mutably borrow the mapped bytes of a writable plane.
-	pub fn data_mut(&mut self) -> Option<&mut [u8]> {
-		if self.0.data.is_null() || !self.flags().contains(DataFlags::WRITABLE) {
-			None
-		} else {
-			unsafe {
-				Some(std::slice::from_raw_parts_mut(
-					self.0.data as *mut u8,
-					usize::try_from(self.0.maxsize).unwrap(),
-				))
-			}
-		}
-	}
-
 	pub fn chunk(&self) -> &Chunk {
 		assert_ne!(self.0.chunk, std::ptr::null_mut());
 		unsafe {
 			let chunk: *const crate::spa::sys::spa_chunk = self.0.chunk;
 			&*(chunk as *const Chunk)
-		}
-	}
-
-	pub fn chunk_mut(&mut self) -> &mut Chunk {
-		assert_ne!(self.0.chunk, std::ptr::null_mut());
-		unsafe {
-			let chunk: *mut crate::spa::sys::spa_chunk = self.0.chunk;
-			&mut *(chunk as *mut Chunk)
 		}
 	}
 }
@@ -195,18 +173,42 @@ pub struct Buffer(crate::spa::sys::spa_buffer);
 impl Buffer {
 	/// # Safety
 	/// The buffer and its plane, chunk, mapping, and metadata allocations must
-	/// be valid for their advertised lengths and exclusively borrowed for the returned lifetime.
+	/// be valid for their advertised lengths and exclusively borrowed for the returned lifetime,
+	/// and no chunk may overlap a mapping.
 	/// Mappings and metadata exposed as slices must be initialized. Writable planes must be
 	/// exclusively writable for the duration of the borrow.
 	pub unsafe fn from_raw<'a>(raw: *mut crate::spa::sys::spa_buffer) -> &'a mut Self {
 		unsafe { &mut *raw.cast() }
 	}
 
-	pub fn datas_mut(&mut self) -> &mut [Data] {
-		if self.0.n_datas == 0 {
-			return &mut [];
+	/// The buffer's planes.
+	pub fn datas(&self) -> &[Data] {
+		if self.0.n_datas == 0 || self.0.datas.is_null() {
+			return &[];
 		}
-		unsafe { std::slice::from_raw_parts_mut(self.0.datas.cast(), self.0.n_datas as usize) }
+		unsafe { std::slice::from_raw_parts(self.0.datas.cast(), self.0.n_datas as usize) }
+	}
+
+	/// Mutably borrow the mapped bytes of writable plane `index`.
+	///
+	/// Planes can share memory, such as NV12's two planes in one `MemFd`, so only one is
+	/// borrowed at a time.
+	pub fn data_mut(&mut self, index: usize) -> Option<&mut [u8]> {
+		let data = &self.datas().get(index)?.0;
+		if data.data.is_null() || !DataFlags::from_bits_retain(data.flags).contains(DataFlags::WRITABLE) {
+			return None;
+		}
+		// SAFETY: `from_raw` makes the plane's mapping exclusively writable while `self` is
+		// borrowed, and `&mut self` keeps every other plane, which may overlap it, unborrowed.
+		Some(unsafe { std::slice::from_raw_parts_mut(data.data.cast(), data.maxsize as usize) })
+	}
+
+	/// Mutably borrow the chunk of plane `index`, which says where its valid bytes lie.
+	pub fn chunk_mut(&mut self, index: usize) -> Option<&mut Chunk> {
+		let chunk = self.datas().get(index)?.0.chunk;
+		assert!(!chunk.is_null(), "plane {index} has no chunk");
+		// SAFETY: `from_raw` makes the chunk exclusively borrowed while `self` is.
+		Some(unsafe { &mut *chunk.cast::<Chunk>() })
 	}
 
 	/// The payload of the first metadata record with the requested SPA type.
@@ -233,25 +235,43 @@ mod tests {
 
 	#[test]
 	fn mapped_access_follows_plane_permissions() {
-		let mut bytes = [11u8, 22];
-		let mut plane = Data(spa_data {
+		let bytes: *mut u8 = Box::into_raw(Box::new([11u8, 22])).cast();
+		let plane = Box::into_raw(Box::new(spa_data {
 			type_: DataType::MemPtr.as_raw(),
 			flags: DataFlags::READABLE.bits(),
 			fd: -1,
 			mapoffset: 0,
 			maxsize: 2,
-			data: bytes.as_mut_ptr().cast(),
+			data: bytes.cast(),
 			chunk: std::ptr::null_mut(),
-		});
-		assert_eq!(plane.data(), Some([11, 22].as_slice()));
-		assert!(plane.data_mut().is_none());
-		plane.0.flags = DataFlags::WRITABLE.bits();
-		assert!(plane.data().is_none());
-		plane.data_mut().unwrap()[1] = 33;
-		plane.0.flags = DataFlags::READWRITE.bits();
-		assert_eq!(plane.data(), Some([11, 33].as_slice()));
-		plane.0.data = std::ptr::null_mut();
-		assert!(plane.data().is_none());
-		assert!(plane.data_mut().is_none());
+		}));
+		// SAFETY: a zeroed buffer has no planes or metadata; it gets the one plane above.
+		let raw = Box::into_raw(Box::new(unsafe { std::mem::zeroed::<crate::spa::sys::spa_buffer>() }));
+		// SAFETY: every pointer is a live allocation above, borrowed one buffer at a time.
+		unsafe {
+			(*raw).n_datas = 1;
+			(*raw).datas = plane;
+			let set = |flags: DataFlags, data: *mut u8| {
+				(*plane).flags = flags.bits();
+				(*plane).data = data.cast();
+			};
+			let buffer = || Buffer::from_raw(raw);
+
+			assert_eq!(buffer().datas()[0].data(), Some([11, 22].as_slice()));
+			assert!(buffer().data_mut(0).is_none());
+			assert!(buffer().data_mut(1).is_none());
+			set(DataFlags::WRITABLE, bytes);
+			assert!(buffer().datas()[0].data().is_none());
+			buffer().data_mut(0).unwrap()[1] = 33;
+			set(DataFlags::READWRITE, bytes);
+			assert_eq!(buffer().datas()[0].data(), Some([11, 33].as_slice()));
+			set(DataFlags::READWRITE, std::ptr::null_mut());
+			assert!(buffer().datas()[0].data().is_none());
+			assert!(buffer().data_mut(0).is_none());
+
+			drop(Box::from_raw(raw));
+			drop(Box::from_raw(plane));
+			drop(Box::from_raw(bytes.cast::<[u8; 2]>()));
+		}
 	}
 }

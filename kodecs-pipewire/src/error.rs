@@ -10,6 +10,8 @@ pub enum Error {
 	NoMemory,
 	WrongProxyType,
 	SpaError(crate::spa::utils::result::Error),
+	/// [`Stream::connect`](crate::stream::Stream::connect) got a flag [`StreamFlags`](crate::stream::StreamFlags) does not define.
+	UnsupportedFlags,
 }
 
 impl std::error::Error for Error {
@@ -20,6 +22,7 @@ impl std::error::Error for Error {
 			Self::NoMemory => None,
 			Self::WrongProxyType => None,
 			Self::SpaError(error) => Some(error),
+			Self::UnsupportedFlags => None,
 		}
 	}
 }
@@ -33,6 +36,7 @@ impl std::fmt::Display for Error {
 			Self::NoMemory => f.write_str("No memory"),
 			Self::WrongProxyType => f.write_str("Wrong proxy type"),
 			Self::SpaError(_) => f.write_str("PipeWire call failed"),
+			Self::UnsupportedFlags => f.write_str("Unsupported stream flags"),
 		}
 	}
 }

@@ -27,7 +27,6 @@ struct StreamRcInner {
 /// Reference counting smart pointer providing shared ownership of a PipeWire [stream](super).
 ///
 /// For the non-owning variant, see [`StreamWeak`].
-/// For unique ownership, see [`StreamBox`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Clone, Debug)]
