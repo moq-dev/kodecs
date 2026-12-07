@@ -25,20 +25,22 @@ crate, and the nightly runs it.
   input byte: `just bench -- -p kodecs-h264-reference`.
 - `tests/encode.rs` encodes every raw source with x264 (each preset, Constrained Baseline and its
   own High tools, threads by frame and sliced), OpenH264 (one thread, and a slice each on four),
-  both with every picture intra at a fixed QP, and kodecs-h264 (intra, at the ends of the QP
-  ladder, and at QP 0, where `I_PCM` codes what overflows). Every encode must be in kodecs-h264's
+  both with every picture intra at a fixed QP, and kodecs-h264 (intra and with P pictures, at the
+  ends of the QP ladder, and at QP 0, where `I_PCM` codes what overflows). Every encode must be in kodecs-h264's
   scope. The test checks that FFmpeg, OpenH264, and kodecs-h264 decode each stream bit for bit to
   the encoder's reconstruction or, for OpenH264's encodes, to FFmpeg's pictures.
 - `lineup` names what the encoder benchmarks compare, at matched settings: live
   (`lineup::Mode::Live`), x264 at `ultrafast`, `veryfast`, and `medium`, tuned `zerolatency`, and
-  OpenH264, at a bitrate ladder per source; and every picture intra (`Mode::Intra`), those plus
-  x264 `medium` in Constrained Baseline and kodecs-h264, at QPs 22, 27, 32, and 37.
+  OpenH264, at a bitrate ladder per source; the same pictures at QPs 22, 27, 32, and 37
+  (`Mode::LiveQp`), those plus x264 `veryfast` in Constrained Baseline and kodecs-h264, which
+  holds no bitrate yet; and every picture intra (`Mode::Intra`), at the same QPs, with x264
+  `medium` in Constrained Baseline in its place.
 - `benches/encode.rs` times each on the 1080p sources, live on one thread and on every core, and
-  intra on one thread, recording each frame's latency to its first and last encoded byte:
+  live at a fixed QP and intra on one thread, recording each frame's latency to its first and last encoded byte:
   `just bench -- -p kodecs-h264-reference --features encode-bench --bench encode`, after one
   `just fetch` (or `just reference`) for the raw sources, which `just bench` leaves out. Its
   `encode-bench` feature keeps it out of `--benches`, and so out of Nightly, until its rows are
   bounded to fit Nightly's budget ([#150](https://github.com/moq-dev/kodecs/issues/150)).
 - `examples/compression.rs` prints each one's BD-rate against x264 `medium`, by PSNR, SSIM, and
-  VMAF, on every source, live and intra: `just compression`. It is deterministic per build, and
+  VMAF, on every source, in each mode: `just compression`. It is deterministic per build, and
   swole would redo its encodes in every pass, so it stays out of the benches.

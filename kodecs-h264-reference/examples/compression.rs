@@ -1,9 +1,9 @@
 //! Prints each encoder's BD-rate against x264 `medium` on one thread (`lineup::ANCHOR`), on
 //! every raw source, by PSNR, SSIM, and VMAF: `just compression`.
 //!
-//! Two tables: live streams, each source at the four bitrates of its `lineup::ladder`, and
-//! every picture intra at `lineup::QPS`, which kodecs-h264 joins until it codes P pictures. FFmpeg
-//! decodes the streams for scoring. A negative BD-rate spends fewer bits than the anchor for the
+//! Three tables: live streams, each source at the four bitrates of its `lineup::ladder`; the
+//! same pictures at `lineup::QPS` without rate control, where kodecs-h264 joins until it holds a
+//! bitrate; and every picture intra at `lineup::QPS`. FFmpeg decodes the streams for scoring. A negative BD-rate spends fewer bits than the anchor for the
 //! same quality. Encoders on one thread code the same streams on any host, so the tables are
 //! deterministic per build; x264's sliced threads run on every core, whose slices cost the
 //! compression they report.
@@ -62,7 +62,7 @@ fn curve(codec: Codec, mode: Mode, source: &Source, threads: Threads) -> Curve {
 }
 
 fn main() {
-	for mode in [Mode::Live, Mode::Intra] {
+	for mode in [Mode::Live, Mode::LiveQp, Mode::Intra] {
 		println!("{mode}: BD-rate against {ANCHOR} on one thread; negative spends fewer bits for the same quality");
 		println!();
 		println!(

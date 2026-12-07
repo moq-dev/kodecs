@@ -56,8 +56,8 @@ it when the encoder exposes its reconstruction.
 - `encode::Settings` is the stream every encoder is held to: no B-frames or lookahead, one IDR
   picture then P pictures, or every picture intra, at a target bitrate with a rate buffer one
   frame long where the encoder has one, or at a fixed QP (`encode::Rate`).
-- `kodecs::Encoder` puts kodecs-h264's encoder behind the trait, intra pictures at a fixed QP on
-  one thread, with its reconstruction.
+- `kodecs::Encoder` puts kodecs-h264's encoder behind the trait, at a fixed QP on one thread,
+  with its reconstruction.
 - `metrics::quality` measures PSNR (Y, Cb, Cr weighted 6:1:1) and luma SSIM against the source,
   and `metrics::bd_rate` the Bjøntegaard delta rate between two curves, interpolating each with a
   monotone piecewise cubic over its efficient points.

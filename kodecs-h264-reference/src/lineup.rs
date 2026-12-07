@@ -1,6 +1,6 @@
 //! The encoders `benches/encode.rs` and `examples/compression.rs` compare, and the settings
 //! they hold each to: x264 at `ultrafast`, `veryfast`, and `medium`, each tuned `zerolatency`,
-//! OpenH264, and kodecs-h264, live or every picture intra.
+//! OpenH264, and kodecs-h264, live at a bitrate or a fixed QP, or every picture intra.
 
 use std::fmt;
 use std::thread::available_parallelism;
@@ -26,7 +26,8 @@ pub enum Codec {
 	},
 	/// OpenH264's real-time camera mode.
 	OpenH264,
-	/// kodecs-h264, which codes intra pictures only, so only in [`Mode::Intra`].
+	/// kodecs-h264, which holds no bitrate, so only at fixed QPs: [`Mode::LiveQp`] and
+	/// [`Mode::Intra`].
 	Kodecs,
 }
 
@@ -36,8 +37,11 @@ pub enum Mode {
 	/// The live stream: an IDR picture then P pictures, at each rung of the source's bitrate
 	/// [`ladder`].
 	Live,
-	/// Every picture intra, at each of [`QPS`], which takes kodecs-h264 until it codes P
-	/// pictures and holds a bitrate.
+	/// The live stream's pictures at each of [`QPS`] without rate control, which takes
+	/// kodecs-h264 until it holds a bitrate: one thread each, x264 in Constrained Baseline
+	/// too, kodecs-h264's tools.
+	LiveQp,
+	/// Every picture intra, at each of [`QPS`].
 	Intra,
 }
 
@@ -53,7 +57,7 @@ impl Mode {
 				let frame = &source.frames[0];
 				ladder(source).map(|rate| Rate::Bitrate((rate * (frame.width * frame.height) as f64) as u32))
 			}
-			Self::Intra => QPS.map(Rate::Qp),
+			Self::LiveQp | Self::Intra => QPS.map(Rate::Qp),
 		}
 	}
 
@@ -70,6 +74,11 @@ impl Mode {
 				codecs.extend(PRESETS.map(|preset| (x264(preset, true, false), Threads::All)));
 				codecs.push((Codec::OpenH264, Threads::One));
 			}
+			Self::LiveQp => {
+				codecs.push((x264(x264::Preset::Veryfast, false, true), Threads::One));
+				codecs.push((Codec::OpenH264, Threads::One));
+				codecs.push((Codec::Kodecs, Threads::One));
+			}
 			Self::Intra => {
 				codecs.push((x264(x264::Preset::Medium, false, true), Threads::One));
 				codecs.push((Codec::OpenH264, Threads::One));
@@ -84,6 +93,7 @@ impl fmt::Display for Mode {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str(match self {
 			Self::Live => "live",
+			Self::LiveQp => "live-qp",
 			Self::Intra => "intra",
 		})
 	}

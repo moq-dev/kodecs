@@ -166,8 +166,8 @@ fn picture(picture: &kodecs_h264::Picture) -> Picture<'_> {
 	}
 }
 
-/// kodecs-h264's encoder, on one thread, at a fixed QP, coding every picture intra, with its
-/// reconstruction.
+/// kodecs-h264's encoder, on one thread, at a fixed QP, coding an IDR picture then P pictures
+/// predicting from the last, or every picture intra, with its reconstruction.
 pub struct Encoder {
 	encoder: kodecs_h264::Encoder,
 	/// The access unit the last frame coded, until it is received.
@@ -176,22 +176,21 @@ pub struct Encoder {
 }
 
 impl Encoder {
-	/// Opens an encoder for `settings`, which must ask for intra pictures at a fixed QP on one
-	/// thread: kodecs-h264 has no P pictures, rate control, or threads yet.
+	/// Opens an encoder for `settings`, which must ask for a fixed QP on one thread:
+	/// kodecs-h264 has no rate control or threads yet.
 	pub fn new(settings: &Settings) -> Result<Self> {
 		let Rate::Qp(qp) = settings.rate else {
 			return Err(Error::Unsupported(
 				"a bitrate for kodecs-h264, which has no rate control".into(),
 			));
 		};
-		if !settings.intra || settings.threads != 1 {
-			return Err(Error::Unsupported(
-				"kodecs-h264 codes intra pictures only, on one thread".into(),
-			));
+		if settings.threads != 1 {
+			return Err(Error::Unsupported("kodecs-h264 codes on one thread".into()));
 		}
 		let size = |value: usize| u32::try_from(value).map_err(|_| Error::Unsupported(format!("{value} pixels")));
 		let mut config = kodecs_h264::encode::Config::new(size(settings.width)?, size(settings.height)?, settings.fps);
 		config.qp = qp;
+		config.refs = if settings.intra { 0 } else { 1 };
 		Ok(Self {
 			encoder: kodecs_h264::Encoder::new(config).map_err(|err| Error::Encoder(Box::new(err)))?,
 			ready: None,
@@ -381,8 +380,8 @@ mod tests {
 		}
 	}
 
-	/// The encoder's streams go through `encode::encode` in order, each picture decoding to its
-	/// reconstruction, at a size that crops.
+	/// The encoder's streams, intra and with P pictures, go through `encode::encode` in order,
+	/// each picture decoding to its reconstruction, at a size that crops.
 	#[test]
 	fn encodes_what_decodes() {
 		let (width, height) = (50, 34);
@@ -403,22 +402,23 @@ mod tests {
 			intra: true,
 			threads: 1,
 		};
-		let mut encoder = Encoder::new(&settings).unwrap();
-		let encoded = encode::encode(&mut encoder, &frames).unwrap();
-		let want = encoded
-			.reconstruction
-			.clone()
-			.expect("kodecs-h264 exposes its reconstruction");
-		encode::compare(&want, &encode::decode(&encoded, &mut Kodecs::new()).unwrap()).unwrap();
-		assert!(crate::in_scope(&encoded.stream));
+		let mut lengths = Vec::new();
+		for intra in [true, false] {
+			let mut encoder = Encoder::new(&Settings { intra, ..settings }).unwrap();
+			let encoded = encode::encode(&mut encoder, &frames).unwrap();
+			let want = encoded
+				.reconstruction
+				.clone()
+				.expect("kodecs-h264 exposes its reconstruction");
+			encode::compare(&want, &encode::decode(&encoded, &mut Kodecs::new()).unwrap()).unwrap();
+			assert!(crate::in_scope(&encoded.stream));
+			lengths.push(encoded.stream.len());
+		}
+		assert!(lengths[1] < lengths[0], "P pictures cost more than intra ones: {lengths:?}");
 
 		for settings in [
 			Settings {
 				rate: Rate::Bitrate(1_000_000),
-				..settings
-			},
-			Settings {
-				intra: false,
 				..settings
 			},
 			Settings { threads: 2, ..settings },

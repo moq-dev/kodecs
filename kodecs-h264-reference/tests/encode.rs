@@ -49,6 +49,14 @@ fn intra(source: &Source, qp: u8) -> Settings {
 	}
 }
 
+/// `source`'s settings with P pictures at `qp`, on one thread.
+fn live_qp(source: &Source, qp: u8) -> Settings {
+	Settings {
+		rate: Rate::Qp(qp),
+		..settings(source, 1)
+	}
+}
+
 /// Encodes `source` with `encoder`, then [`check`]s the stream and that every slice of it is an
 /// I slice at `qp`.
 fn check_intra_stream(source: &Source, encoder: &mut dyn Encoder, qp: u8) {
@@ -190,19 +198,20 @@ fn reference_intra() {
 	}
 }
 
-/// kodecs-h264's encoder at the ends of the intra curves, and at QP 0, its highest rate, on a few
-/// frames.
+/// kodecs-h264's encoder at the ends of the QP curves, with P pictures and every picture intra,
+/// and at QP 0, its highest rate, on a few frames.
 #[test]
 fn kodecs() {
 	for source in sources() {
 		for qp in [QPS[0], QPS[3]] {
 			check_intra_stream(source, &mut kodecs::Encoder::new(&intra(source, qp)).unwrap(), qp);
+			check(source, kodecs::Encoder::new(&live_qp(source, qp)).unwrap()).unwrap();
 		}
 		let few = Source {
 			frames: source.frames[..3].to_vec(),
 			..source.clone()
 		};
-		let encoder = kodecs::Encoder::new(&intra(source, 0)).unwrap();
-		check(&few, encoder).unwrap();
+		check(&few, kodecs::Encoder::new(&intra(source, 0)).unwrap()).unwrap();
+		check(&few, kodecs::Encoder::new(&live_qp(source, 0)).unwrap()).unwrap();
 	}
 }
