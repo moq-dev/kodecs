@@ -14,7 +14,7 @@ mod slice;
 mod sps;
 // The writer is checked by reading back what it writes, not proven.
 #[cfg(not(verus_keep_ghost))]
-mod write;
+pub(crate) mod write;
 
 pub use bits::{BitReader, Error, escape, unescape, unescape_prefix};
 pub use nal::{Nalu, NaluHeader, NaluType, split_annex_b};

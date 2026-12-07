@@ -13,15 +13,15 @@ use super::sps::{Crop, Hrd, Level, Limits, PicOrderCnt, Profile, Sps, Vui, chrom
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
 /// Accumulates an RBSP, most significant bit first.
-#[derive(Default)]
-struct BitWriter {
+#[derive(Debug, Default, Clone)]
+pub(crate) struct BitWriter {
 	bytes: Vec<u8>,
 	/// Bits used in the last byte, 0 when it is whole.
 	used: u8,
 }
 
 impl BitWriter {
-	fn bit(&mut self, bit: bool) {
+	pub(crate) fn bit(&mut self, bit: bool) {
 		if self.used == 0 {
 			self.bytes.push(0);
 		}
@@ -32,7 +32,7 @@ impl BitWriter {
 	}
 
 	/// Writes `u(n)`, refusing a value that needs more than `n` bits.
-	fn bits(&mut self, n: u32, value: u32) -> Result<(), Error> {
+	pub(crate) fn bits(&mut self, n: u32, value: u32) -> Result<(), Error> {
 		if n > 32 || u64::from(value) >> n != 0 {
 			return Err(Error::Range);
 		}
@@ -43,7 +43,7 @@ impl BitWriter {
 	}
 
 	/// Writes `ue(v)` (9.1), up to the largest value the reader takes.
-	fn ue(&mut self, value: u32) -> Result<(), Error> {
+	pub(crate) fn ue(&mut self, value: u32) -> Result<(), Error> {
 		if value == u32::MAX {
 			return Err(Error::Range);
 		}
@@ -61,7 +61,7 @@ impl BitWriter {
 	}
 
 	/// Writes `se(v)` (9.1.1).
-	fn se(&mut self, value: i32) -> Result<(), Error> {
+	pub(crate) fn se(&mut self, value: i32) -> Result<(), Error> {
 		let code = match value {
 			i32::MIN => return Err(Error::Range),
 			v if v > 0 => 2 * v.unsigned_abs() - 1,
@@ -70,8 +70,53 @@ impl BitWriter {
 		self.ue(code)
 	}
 
+	/// The bits written.
+	pub(crate) fn len(&self) -> usize {
+		8 * self.bytes.len() - usize::from((8 - self.used) % 8)
+	}
+
+	/// Whether the next bit starts a byte.
+	pub(crate) fn byte_aligned(&self) -> bool {
+		self.used == 0
+	}
+
+	/// Appends every bit `other` holds.
+	pub(crate) fn append(&mut self, other: &BitWriter) {
+		if self.used == 0 {
+			self.bytes.extend_from_slice(&other.bytes);
+			self.used = other.used;
+			return;
+		}
+		let whole = other.bytes.len() - usize::from(other.used != 0);
+		for &byte in &other.bytes[..whole] {
+			self.byte(byte);
+		}
+		if other.used != 0 {
+			let last = other.bytes[whole];
+			for i in 0..other.used {
+				self.bit(last & (0x80 >> i) != 0);
+			}
+		}
+	}
+
+	/// Writes 8 bits.
+	pub(crate) fn byte(&mut self, value: u8) {
+		if self.used == 0 {
+			self.bytes.push(value);
+		} else {
+			*self.bytes.last_mut().expect("a partial byte") |= value >> self.used;
+			self.bytes.push(value << (8 - self.used));
+		}
+	}
+
+	/// Empties the writer.
+	pub(crate) fn clear(&mut self) {
+		self.bytes.clear();
+		self.used = 0;
+	}
+
 	/// Writes `rbsp_trailing_bits()` (7.3.2.11).
-	fn trailing(mut self) -> Vec<u8> {
+	pub(crate) fn trailing(mut self) -> Vec<u8> {
 		self.bit(true);
 		while self.used != 0 {
 			self.bit(false);
@@ -81,7 +126,7 @@ impl BitWriter {
 }
 
 /// Appends a start code, the NAL header byte, and the escaped RBSP.
-fn nal(header: NaluHeader, rbsp: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+pub(crate) fn nal(header: NaluHeader, rbsp: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
 	let unit_type = header.type_.value();
 	if header.ref_idc > 3 || unit_type > 31 {
 		return Err(Error::Range);
@@ -449,7 +494,7 @@ fn marking(w: &mut BitWriter, marking: &Marking, idr: bool) -> Result<(), Error>
 }
 
 /// Writes a slice header's syntax, returning it unpadded.
-fn slice_bits(header: &SliceHeader, nal: NaluHeader, sps: &Sps, pps: &Pps) -> Result<BitWriter, Error> {
+pub(crate) fn slice_bits(header: &SliceHeader, nal: NaluHeader, sps: &Sps, pps: &Pps) -> Result<BitWriter, Error> {
 	let idr = match NaluType::new(nal.type_.value()) {
 		NaluType::Slice | NaluType::SliceDpa => false,
 		NaluType::SliceIdr => true,

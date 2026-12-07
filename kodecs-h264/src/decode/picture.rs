@@ -97,13 +97,13 @@ impl Format {
 #[derive(Debug, Clone)]
 pub struct Picture {
 	/// Y, Cb, and Cr, padded.
-	pub(super) planes: [Plane; 3],
+	pub(crate) planes: [Plane; 3],
 	/// Luma samples cropped from the left, right, top, and bottom.
 	pub(super) crop: [usize; 4],
 	/// The tag of the first NAL unit of its access unit.
-	pub(super) tag: u64,
+	pub(crate) tag: u64,
 	/// Its macroblocks' motion, for direct prediction in later B pictures.
-	pub(super) motion: Motion,
+	pub(crate) motion: Motion,
 }
 
 /// The motion of each macroblock of a picture: what the deblocking filter compares, and what
@@ -184,7 +184,7 @@ impl Picture {
 	/// A picture of `format`, tagged `tag`.
 	#[cfg_attr(verus_keep_ghost, verus_verify)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires format.wf(),))]
-	pub(super) fn new(format: &Format, tag: u64) -> Self {
+	pub(crate) fn new(format: &Format, tag: u64) -> Self {
 		proof! {
 			assert(16 * MAX_MBS == MAX_DIM);
 		}
@@ -235,7 +235,8 @@ impl Picture {
 	}
 
 	/// The tag [`Decoder::unit`](super::Decoder::unit) was given with the NAL unit of the
-	/// picture's first slice.
+	/// picture's first slice, or for an [`Encoder`](crate::Encoder)'s reconstruction, the
+	/// frame's index from 0.
 	pub fn tag(&self) -> u64 {
 		self.tag
 	}
