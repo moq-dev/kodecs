@@ -21,7 +21,8 @@ Settled decisions (2026-12-06, `/quest-import` of
 
 - ✅ Pass type-18 payloads verbatim to `ServerSessionEvent::DataReceived` without
   AMF0 validation, and emit `ServerSessionEvent::UnhandleableAmf0Data {}` for
-  undecodable type-15 payloads (rejected: emitting `UnhandleableAmf0Data` on
+  every type-15 payload, since a successful AMF0 decode cannot tell AMF0 from
+  AMF3 (rejected: emitting `UnhandleableAmf0Data` on
   decode failure for both type-18 and type-15; carrying message type/encoding
   on `DataReceived` and `ClientSession::publish_data` as a breaking 0.3 API
   change). This keeps `DataReceived` non-breaking, lets forwarders such as
@@ -42,10 +43,13 @@ Implementation notes:
   calling `payload.amf0()`, so publishing-stream type-18 data messages emit
   `DataReceived` with raw `payload.data` (and non-publishing streams still emit
   `UnhandleableAmf0Data {}`).
-- For `type_id == 15` in `ServerSession::handle_message`, preserve existing
-  behavior when `payload.amf0()` succeeds (type-15 carrying AMF0), and emit
-  `ServerSessionEvent::UnhandleableAmf0Data {}` when `payload.amf0()` fails
-  instead of returning `Err`.
+- For `type_id == 15` in `ServerSession::handle_message`, emit
+  `ServerSessionEvent::UnhandleableAmf0Data {}` without calling
+  `payload.amf0()` and never raise `DataReceived`: a successful AMF0 decode
+  does not prove the bytes are AMF0 (the AMF3 body `01 01` decodes as an AMF0
+  Boolean), so relaying any type-15 payload risks `ClientSession::publish_data`
+  re-tagging AMF3 as type 18. This drops today's relay of type-15 payloads that
+  happen to decode as AMF0.
 - In `ClientSession::handle_message` (`kodecs-rtmp/src/sessions/client/mod.rs`),
   when `type_id` is 15 or 18 and `payload.amf0()` fails, emit
   `ClientSessionEvent::UnhandleableAmf0Data {}` instead of returning `Err`;
@@ -53,10 +57,12 @@ Implementation notes:
 - Update rustdoc on `ServerSessionEvent::DataReceived`,
   `ServerSessionEvent::UnhandleableAmf0Data`,
   `ClientSessionEvent::UnhandleableAmf0Data`, and `kodecs-rtmp/src/lib.rs` to
-  match (removing the "already validated as AMF0" guarantee on `DataReceived`).
+  match (removing the "already validated as AMF0" guarantee and the type-15
+  source on `DataReceived`).
 - Add unit tests for both `ServerSession` and `ClientSession` covering type-18
   data with unsupported AMF0 markers (Date `0x0B`, LongString `0x0C`) and
-  malformed bytes, type-15 AMF3/undecodable data, continued media/command
+  malformed bytes, type-15 data (including AMF3 bytes that also decode as AMF0, such as `01 01`,
+  never reaching `DataReceived`), continued media/command
   handling afterward, and continued rejection of undecodable commands (types 17
   and 20).
 
