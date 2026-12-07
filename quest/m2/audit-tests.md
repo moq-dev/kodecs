@@ -20,9 +20,11 @@ Baseline (2026-11-30, without a GPU or vivid), lines covered:
   [`kodecs-opus-harness`](/kodecs-opus-harness) diffs it against C libopus
 - kodecs-v4l 17.2% (1,407): streaming needs vivid, which the Nightly's `just v4l2` loads
 
-Check first: tests the sibling quests landed since (Opus harness and Miri, vivid
-mmap and userptr retries, H.264 conformance and differential fuzz, nightly benches),
-and whether a GPU host joined the merge queue so the ignored hardware tests run.
+Review the Opus differential harness, vivid mmap restart and timeout recovery,
+H.264 conformance and differential fuzzing, and Nightly benchmarks. Check
+whether CI now runs Miri for Opus or exercises the ignored hardware tests on a
+GPU host. The V4L2 trim removed userptr streaming and its tests.
+[V4L2 trim](https://github.com/moq-dev/kodecs/pull/60)
 
 ## Audit
 

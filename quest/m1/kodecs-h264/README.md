@@ -2,14 +2,13 @@
 
 ## Goal
 
-`kodecs-h264`, today H.264 bitstream parsing and writing,
-grows into an H.264 decoder and real-time encoder in Rust and assembly. What sets
-it apart is latency, encoding above all: the time from a captured frame to its
-last encoded byte, and from a frame's last received byte to the decoded picture,
-should be lower than OpenH264 and x264 `--tune zerolatency` can manage, with
-no worse speed or compression. It
-is meant as the software codec for live media such as moq-video, replacing
-OpenH264 there.
+`kodecs-h264` has bitstream parsing and writing, progressive High-profile
+decoding, and Constrained Baseline encoding. The goal is a low-latency H.264
+decoder and real-time encoder in Rust and assembly. The time from a captured
+frame to its last encoded byte, and from a frame's last received byte to the
+decoded picture, should be lower than OpenH264 and x264 `--tune zerolatency`
+can manage, with no worse speed or compression. It is meant as the software
+codec for live media such as moq-video, replacing OpenH264 there.
 
 Decoder output matches the reference decoder bit for bit, and every stream the
 encoder writes decodes identically in kodecs-h264, ffmpeg, and OpenH264. Code is safe
@@ -53,16 +52,11 @@ they would add map-unit machinery to the parsers and decoder.
 
 What changed since #2 planned a standalone repository:
 
-- The crate already exists: `kodecs-h264` 0.1.0 (renamed from `k264`, and
-  its directory from `k264/`, by https://github.com/moq-dev/kodecs/pull/15,
-  and published on crates.io) parses and writes NAL units,
-  SPS (with VUI and HRD), PPS, and slice headers, starting from the
-  cros-codecs parser moq-dev/moq's `moq-vaapi` carried, and is fuzzed for
-  panics and round trips. It is BSD-3-Clause, the license cros-codecs
-  requires. Per the decision below, the decoder builds on new parsers, and
-  the derived ones served as the differential oracle until
-  https://github.com/moq-dev/kodecs/pull/90 deleted them and made the clean
-  parsers the crate's API.
+- The first release, `kodecs-h264` 0.1.0, shipped the BSD-3-Clause parsers
+  derived from the cros-codecs code in `moq-vaapi`. Those parsers served as
+  the differential oracle for the clean parsers that now make up the API.
+  [Crate rename](https://github.com/moq-dev/kodecs/pull/15) ·
+  [Parser replacement](https://github.com/moq-dev/kodecs/pull/90)
 - The repository is public moq-dev/kodecs, so the Name and Home decisions
   below are settled history.
 
