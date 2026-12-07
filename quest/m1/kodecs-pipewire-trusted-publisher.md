@@ -11,6 +11,10 @@ publish it via OIDC rather than `CARGO_REGISTRY_TOKEN`.
 The crate lands with a `[[package]]` entry for `kodecs-pipewire` setting
 `release = false` in `.release-plz.toml` so automatic releases skip it.
 
+## Required
+
+- [Handle unknown daemon node states in kodecs-pipewire](/quest/m1/kodecs-pipewire-node-state.md) - land the public NodeState enum change before 0.1.0 publishes
+
 ## Waiting
 
 - Maintainer (action): after the complete crate, its soundness fixes, and its
