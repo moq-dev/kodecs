@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.2.6...kodecs-h265-v0.2.7) - 2026-12-07
+
+### Other
+
+- move state machines to typestate and deduplicate shared patterns ([#199](https://github.com/moq-dev/kodecs/pull/199))
+
 ## [0.2.6](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.2.5...kodecs-h265-v0.2.6) - 2026-12-07
 
 ### Other

@@ -2,6 +2,31 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-v4l 0.2 -> 0.3
+
+`io::mmap::Stream` is `Stream<S>`, where `S` is `Stopped` (the default, which
+`Stream::with_buffers` returns) or `Streaming`. The `io::traits` module and its
+`Stream` and `CaptureStream` traits are gone: drop the `traits::CaptureStream`
+import and call the inherent methods.
+
+- `next` no longer starts the stream on first use. Call `start()` on the
+  `Stopped` stream, which queues every buffer and runs `VIDIOC_STREAMON`, then
+  read frames with `next_frame()` on the `Streaming` stream it returns.
+- `start` and `stop` consume the stream. On failure they return the error with
+  the stream in its previous state, so you can retry or drop it.
+- Dropping a `Streaming` stream runs `VIDIOC_STREAMOFF`.
+- `queue` and `dequeue` are no longer public. `next_frame` queues the
+  previously returned buffer back before dequeuing the next one.
+
+```rust
+use kodecs_v4l::io::mmap::Stream;
+
+let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 4)?
+    .start()
+    .map_err(|(err, _)| err)?;
+let (buf, meta) = stream.next_frame()?;
+```
+
 ## kodecs-v4l 0.1 -> 0.2
 
 - Import `Device` and `io::mmap::Stream` directly. The prelude and user-pointer backend are gone. Create a capture stream with `Stream::with_buffers(&dev, buf_type, 4)` for the old default buffer count. Get the handle from `dev.handle()`. A new stream waits indefinitely until you call `set_timeout`.
