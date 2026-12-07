@@ -649,3 +649,36 @@ fn weight2(a: u8, b: u8, wt: Weights) -> u8 {
 		+ ((wt.o[0] + wt.o[1] + 1) >> 1);
 	v.clamp(0, 255) as u8
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::encode::tests::Rng;
+
+	/// Chroma read straight from a padded plane matches [`chroma`]'s clipping, which Kani proves
+	/// against the spec, for every block size and vectors inside, across, and past the padding.
+	#[test]
+	fn padded_chroma_matches_clipped() {
+		let mut rng = Rng::new(4);
+		for _ in 0..5_000 {
+			let (width, height) = (8 + rng.below(24) as usize, 8 + rng.below(24) as usize);
+			let mut plane = Plane::new(width, height);
+			for y in 0..height {
+				for x in 0..width {
+					plane.data[(y + PAD) * plane.stride + x + PAD] = rng.next() as u8;
+				}
+			}
+			plane.extend();
+			let w = [2, 4, 8][rng.below(3) as usize];
+			let h = [2, 4, 8][rng.below(3) as usize];
+			let x = rng.below((width - w + 1) as u64) as usize;
+			let y = rng.below((height - h + 1) as u64) as usize;
+			let reach = 8 * (PAD as i32 + 40);
+			let mv = [0; 2].map(|_| rng.below(2 * reach as u64) as i32 - reach);
+			let (mut want, mut got) = ([0u8; 64], [0u8; 64]);
+			chroma(&mut want, 8, &plane, x, y, w, h, mv);
+			chroma_padded(&mut got, 8, &plane, x, y, w, h, mv);
+			assert_eq!(got, want, "{w}x{h} at ({x}, {y}), mv {mv:?}");
+		}
+	}
+}

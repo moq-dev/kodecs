@@ -95,7 +95,8 @@ fn strengths(motion: &Motion, mbs: &Mbs, addr: usize, outer: [bool; 2]) -> [[[u8
 	}
 	let q = Block::new(motion, mbs, addr);
 	// A macroblock predicted whole, as most are, moves alike on every inner edge.
-	let uniform = q.mv.iter().all(|mv| mv.iter().all(|v| *v == mv[0])) && q.refs.iter().all(|r| r.iter().all(|v| *v == r[0]));
+	let uniform =
+		q.mv.iter().all(|mv| mv.iter().all(|v| *v == mv[0])) && q.refs.iter().all(|r| r.iter().all(|v| *v == r[0]));
 	for (dir, edges) in bs.iter_mut().enumerate() {
 		if outer[dir] {
 			let paddr = neighbours[dir];
@@ -387,7 +388,10 @@ mod transpose {
 	/// `lanes[i][k]` is byte `i` of `lines[k]`, its bytes little-endian.
 	#[inline(always)]
 	pub fn to_lanes<const N: usize>(lines: &[u64; N]) -> [[u8; N]; 8] {
-		#[cfg(any(all(target_arch = "aarch64", target_feature = "neon"), all(target_arch = "x86_64", target_feature = "sse2")))]
+		#[cfg(any(
+			all(target_arch = "aarch64", target_feature = "neon"),
+			all(target_arch = "x86_64", target_feature = "sse2")
+		))]
 		{
 			if let Ok(lines) = <&[u64; 16]>::try_from(lines.as_slice()) {
 				// SAFETY: the target has the feature, by the `cfg` above.
@@ -406,7 +410,10 @@ mod transpose {
 	/// The inverse of [`to_lanes`].
 	#[inline(always)]
 	pub fn to_lines<const N: usize>(lanes: &[[u8; N]; 8]) -> [u64; N] {
-		#[cfg(any(all(target_arch = "aarch64", target_feature = "neon"), all(target_arch = "x86_64", target_feature = "sse2")))]
+		#[cfg(any(
+			all(target_arch = "aarch64", target_feature = "neon"),
+			all(target_arch = "x86_64", target_feature = "sse2")
+		))]
 		{
 			if N == 16 {
 				let cols: [[u8; 16]; 8] = core::array::from_fn(|i| lanes[i].as_slice().try_into().expect("16 lanes"));
@@ -415,9 +422,8 @@ mod transpose {
 				return lines.as_slice().try_into().expect("N lines");
 			}
 			if N == 8 {
-				let cols: [u64; 8] = core::array::from_fn(|i| {
-					u64::from_le_bytes(lanes[i].as_slice().try_into().expect("8 lanes"))
-				});
+				let cols: [u64; 8] =
+					core::array::from_fn(|i| u64::from_le_bytes(lanes[i].as_slice().try_into().expect("8 lanes")));
 				// SAFETY: as above.
 				return unsafe { simd::eight(&cols) }.as_slice().try_into().expect("N lines");
 			}
@@ -528,7 +534,12 @@ mod transpose {
 				}
 			};
 			// Each row's byte pairs interleaved with the next row's.
-			let b = [bytes(r[0], r[1]), bytes(r[2], r[3]), bytes(r[4], r[5]), bytes(r[6], r[7])];
+			let b = [
+				bytes(r[0], r[1]),
+				bytes(r[2], r[3]),
+				bytes(r[4], r[5]),
+				bytes(r[6], r[7]),
+			];
 			let w = [
 				_mm_unpacklo_epi16(b[0], b[1]),
 				_mm_unpackhi_epi16(b[0], b[1]),
@@ -604,6 +615,10 @@ mod transpose {
 /// Filters one line of samples across an edge, p3 to p0 then q0 to q3 (8.7.2), with
 /// `index_a` and `index_b` already clipped to 0..=51, or `None` when filterSamplesFlag leaves
 /// it as it is. A chroma line reads only p1 to q1.
+#[cfg_attr(
+	not(any(test, kani)),
+	allow(dead_code, reason = "the reference the lanes are tested against, which Kani proves")
+)]
 pub fn filter_line(line: [u8; 8], bs: u8, index_a: usize, index_b: usize, chroma: bool) -> Option<[u8; 8]> {
 	let s = line.map(i32::from);
 	let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
@@ -649,4 +664,81 @@ pub fn filter_line(line: [u8; 8], bs: u8, index_a: usize, index_b: usize, chroma
 		}
 	}
 	Some(out.map(|v| v as u8))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::encode::tests::Rng;
+
+	/// Each edge filtered whole, its lines in lanes, matches [`filter_line`], which Kani proves
+	/// against the spec, on each line alone: luma and chroma, across and along rows, at every bS,
+	/// indexA, and indexB, over samples close enough that most lines filter.
+	#[test]
+	fn edges_match_lines() {
+		let mut rng = Rng::new(1);
+		for _ in 0..20_000 {
+			let chroma = rng.below(2) == 1;
+			let horizontal = rng.below(2) == 1;
+			let len = if chroma { 8 } else { 16 };
+			let mut plane = Plane::new(32, 32);
+			let base = rng.below(256) as i32;
+			let spread = [3, 9, 33, 256][rng.below(4) as usize];
+			for v in &mut plane.data {
+				*v = (base + rng.below(spread) as i32 - spread as i32 / 2).clamp(0, 255) as u8;
+			}
+			let bs: [u8; 4] = core::array::from_fn(|_| rng.below(5) as u8);
+			let index_a = rng.below(52) as usize;
+			let index_b = rng.below(52) as usize;
+
+			let mut want = plane.clone();
+			let stride = plane.stride;
+			let origin = (8 + PAD) * stride + 8 + PAD;
+			let (across, along) = if horizontal { (stride, 1) } else { (1, stride) };
+			for k in 0..len {
+				let at = |i: usize| origin + k * along + i * across - 4 * across;
+				let line = core::array::from_fn(|i| want.data[at(i)]);
+				if let Some(out) = filter_line(line, bs[k / (len / 4)], index_a, index_b, chroma) {
+					for i in if chroma { 3..5 } else { 1..7 } {
+						want.data[at(i)] = out[i];
+					}
+				}
+			}
+
+			let edge = Edge::new(bs, index_a, index_b);
+			if chroma {
+				edge.filter::<8, true>(&mut plane.data, origin, stride, horizontal);
+			} else {
+				edge.filter::<16, false>(&mut plane.data, origin, stride, horizontal);
+			}
+			assert!(
+				plane.data == want.data,
+				"bS {bs:?}, indexA {index_a}, indexB {index_b}, chroma {chroma}, horizontal {horizontal}"
+			);
+		}
+	}
+
+	/// The SIMD transposes match the plain one, both ways.
+	#[test]
+	fn transposes() {
+		let mut rng = Rng::new(2);
+		for _ in 0..100 {
+			let lines: [u64; 16] = core::array::from_fn(|_| rng.next());
+			let lanes = transpose::to_lanes(&lines);
+			for (i, lane) in lanes.iter().enumerate() {
+				for (k, line) in lines.iter().enumerate() {
+					assert_eq!(lane[k], line.to_le_bytes()[i]);
+				}
+			}
+			assert_eq!(transpose::to_lines(&lanes), lines);
+			let lines: [u64; 8] = core::array::from_fn(|_| rng.next());
+			let lanes = transpose::to_lanes(&lines);
+			for (i, lane) in lanes.iter().enumerate() {
+				for (k, line) in lines.iter().enumerate() {
+					assert_eq!(lane[k], line.to_le_bytes()[i]);
+				}
+			}
+			assert_eq!(transpose::to_lines(&lanes), lines);
+		}
+	}
 }
