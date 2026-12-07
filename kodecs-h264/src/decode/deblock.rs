@@ -94,6 +94,8 @@ fn strengths(motion: &Motion, mbs: &Mbs, addr: usize, outer: [bool; 2]) -> [[[u8
 		return bs;
 	}
 	let q = Block::new(motion, mbs, addr);
+	// A macroblock predicted whole, as most are, moves alike on every inner edge.
+	let uniform = q.mv.iter().all(|mv| mv.iter().all(|v| *v == mv[0])) && q.refs.iter().all(|r| r.iter().all(|v| *v == r[0]));
 	for (dir, edges) in bs.iter_mut().enumerate() {
 		if outer[dir] {
 			let paddr = neighbours[dir];
@@ -116,7 +118,12 @@ fn strengths(motion: &Motion, mbs: &Mbs, addr: usize, outer: [bool; 2]) -> [[[u8
 				} else {
 					(k + 4 * edge, k + 4 * edge - 4)
 				};
-				q.strength(pb, &q, qb)
+				if uniform {
+					// One motion throughout: only the coefficients set bS.
+					2 * u8::from((q.coded >> pb) & 1 != 0 || (q.coded >> qb) & 1 != 0)
+				} else {
+					q.strength(pb, &q, qb)
+				}
 			});
 		}
 	}
@@ -265,13 +272,11 @@ impl Edge {
 				}
 			}
 		} else {
-			for k in 0..N {
+			let lines: [u64; N] = core::array::from_fn(|k| {
 				let at = origin + k * stride - 4;
-				let line: &[u8; 8] = data[at..at + 8].try_into().expect("8 samples");
-				for (i, s) in s.iter_mut().enumerate() {
-					s[k] = line[i];
-				}
-			}
+				u64::from_le_bytes(data[at..at + 8].try_into().expect("8 samples"))
+			});
+			s = transpose::to_lanes(&lines);
 		}
 		let mut out = s;
 		self.lanes::<N, CHROMA>(&s, &mut out);
@@ -284,12 +289,10 @@ impl Edge {
 				}
 			}
 		} else {
-			for k in 0..N {
+			// p3 and q3 go back as they came.
+			for (k, line) in transpose::to_lines(&out).into_iter().enumerate() {
 				let at = origin + k * stride - 4;
-				let line: &mut [u8; 8] = (&mut data[at..at + 8]).try_into().expect("8 samples");
-				for (i, out) in out.iter().enumerate() {
-					line[i] = out[k];
-				}
+				data[at..at + 8].copy_from_slice(&line.to_le_bytes());
 			}
 		}
 	}
@@ -373,6 +376,227 @@ impl Edge {
 			u0[k] = pick(q0, wq0, sq0);
 			u1[k] = pick(q1, wq1, sq1);
 			u2[k] = pick(q2, q2, sq2);
+		}
+	}
+}
+
+/// Lines of 8 samples, one per lane, to and from the lanes' samples by position across the edge:
+/// a byte transpose, in NEON or SSE2 where the target has it (every aarch64 and x86_64 target),
+/// which the compiler cannot find on its own.
+mod transpose {
+	/// `lanes[i][k]` is byte `i` of `lines[k]`, its bytes little-endian.
+	#[inline(always)]
+	pub fn to_lanes<const N: usize>(lines: &[u64; N]) -> [[u8; N]; 8] {
+		#[cfg(any(all(target_arch = "aarch64", target_feature = "neon"), all(target_arch = "x86_64", target_feature = "sse2")))]
+		{
+			if let Ok(lines) = <&[u64; 16]>::try_from(lines.as_slice()) {
+				// SAFETY: the target has the feature, by the `cfg` above.
+				let cols = unsafe { simd::sixteen(lines) };
+				return core::array::from_fn(|i| cols[i].as_slice().try_into().expect("N lanes"));
+			}
+			if let Ok(lines) = <&[u64; 8]>::try_from(lines.as_slice()) {
+				// SAFETY: as above.
+				let cols = unsafe { simd::eight(lines) };
+				return core::array::from_fn(|i| cols[i].to_le_bytes().as_slice().try_into().expect("N lanes"));
+			}
+		}
+		core::array::from_fn(|i| core::array::from_fn(|k| lines[k].to_le_bytes()[i]))
+	}
+
+	/// The inverse of [`to_lanes`].
+	#[inline(always)]
+	pub fn to_lines<const N: usize>(lanes: &[[u8; N]; 8]) -> [u64; N] {
+		#[cfg(any(all(target_arch = "aarch64", target_feature = "neon"), all(target_arch = "x86_64", target_feature = "sse2")))]
+		{
+			if N == 16 {
+				let cols: [[u8; 16]; 8] = core::array::from_fn(|i| lanes[i].as_slice().try_into().expect("16 lanes"));
+				// SAFETY: as above.
+				let lines = unsafe { simd::sixteen_back(&cols) };
+				return lines.as_slice().try_into().expect("N lines");
+			}
+			if N == 8 {
+				let cols: [u64; 8] = core::array::from_fn(|i| {
+					u64::from_le_bytes(lanes[i].as_slice().try_into().expect("8 lanes"))
+				});
+				// SAFETY: as above.
+				return unsafe { simd::eight(&cols) }.as_slice().try_into().expect("N lines");
+			}
+		}
+		core::array::from_fn(|k| u64::from_le_bytes(core::array::from_fn(|i| lanes[i][k])))
+	}
+
+	#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+	mod simd {
+		use core::arch::aarch64::*;
+
+		/// Transposes eight rows of 8 bytes, in each 64-bit half of `r` independently.
+		#[inline]
+		#[target_feature(enable = "neon")]
+		fn transpose(r: [uint8x16_t; 8]) -> [uint8x16_t; 8] {
+			let b = [
+				vtrnq_u8(r[0], r[1]),
+				vtrnq_u8(r[2], r[3]),
+				vtrnq_u8(r[4], r[5]),
+				vtrnq_u8(r[6], r[7]),
+			];
+			let h = |v: uint8x16_t| vreinterpretq_u16_u8(v);
+			let w = [
+				vtrnq_u16(h(b[0].0), h(b[1].0)),
+				vtrnq_u16(h(b[0].1), h(b[1].1)),
+				vtrnq_u16(h(b[2].0), h(b[3].0)),
+				vtrnq_u16(h(b[2].1), h(b[3].1)),
+			];
+			let d = |v: uint16x8_t| vreinterpretq_u32_u16(v);
+			let c = [
+				vtrnq_u32(d(w[0].0), d(w[2].0)),
+				vtrnq_u32(d(w[1].0), d(w[3].0)),
+				vtrnq_u32(d(w[0].1), d(w[2].1)),
+				vtrnq_u32(d(w[1].1), d(w[3].1)),
+			];
+			let u = |v: uint32x4_t| vreinterpretq_u8_u32(v);
+			[
+				u(c[0].0),
+				u(c[1].0),
+				u(c[2].0),
+				u(c[3].0),
+				u(c[0].1),
+				u(c[1].1),
+				u(c[2].1),
+				u(c[3].1),
+			]
+		}
+
+		#[inline]
+		#[target_feature(enable = "neon")]
+		fn halves(v: uint8x16_t) -> [u64; 2] {
+			let v = vreinterpretq_u64_u8(v);
+			[vgetq_lane_u64::<0>(v), vgetq_lane_u64::<1>(v)]
+		}
+
+		#[inline]
+		#[target_feature(enable = "neon")]
+		fn join(lo: u64, hi: u64) -> uint8x16_t {
+			vcombine_u8(vcreate_u8(lo), vcreate_u8(hi))
+		}
+
+		/// Sixteen lines to eight columns of 16.
+		#[inline]
+		#[target_feature(enable = "neon")]
+		pub fn sixteen(lines: &[u64; 16]) -> [[u8; 16]; 8] {
+			let cols = transpose(core::array::from_fn(|k| join(lines[k], lines[k + 8])));
+			cols.map(|c| {
+				let [lo, hi] = halves(c);
+				let mut out = [0u8; 16];
+				out[..8].copy_from_slice(&lo.to_le_bytes());
+				out[8..].copy_from_slice(&hi.to_le_bytes());
+				out
+			})
+		}
+
+		/// Eight columns of 16 back to sixteen lines.
+		#[inline]
+		#[target_feature(enable = "neon")]
+		pub fn sixteen_back(cols: &[[u8; 16]; 8]) -> [u64; 16] {
+			let half = |c: &[u8; 16], h: usize| u64::from_le_bytes(c[8 * h..8 * h + 8].try_into().expect("8 bytes"));
+			let rows = transpose(core::array::from_fn(|i| join(half(&cols[i], 0), half(&cols[i], 1))));
+			let rows = rows.map(|r| halves(r));
+			core::array::from_fn(|k| rows[k % 8][k / 8])
+		}
+
+		/// Eight lines of 8 to eight columns of 8, or back.
+		#[inline]
+		#[target_feature(enable = "neon")]
+		pub fn eight(lines: &[u64; 8]) -> [u64; 8] {
+			transpose(core::array::from_fn(|k| join(lines[k], 0))).map(|c| halves(c)[0])
+		}
+	}
+
+	#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+	mod simd {
+		use core::arch::x86_64::*;
+
+		/// Transposes eight rows of 8 bytes, held in the low halves of `r`, into eight columns in
+		/// the low halves of the result; `hi` takes the rows from the high halves instead.
+		#[inline]
+		#[target_feature(enable = "sse2")]
+		fn transpose(r: [__m128i; 8], hi: bool) -> [__m128i; 8] {
+			let bytes = |a, b| {
+				if hi {
+					_mm_unpackhi_epi8(a, b)
+				} else {
+					_mm_unpacklo_epi8(a, b)
+				}
+			};
+			// Each row's byte pairs interleaved with the next row's.
+			let b = [bytes(r[0], r[1]), bytes(r[2], r[3]), bytes(r[4], r[5]), bytes(r[6], r[7])];
+			let w = [
+				_mm_unpacklo_epi16(b[0], b[1]),
+				_mm_unpackhi_epi16(b[0], b[1]),
+				_mm_unpacklo_epi16(b[2], b[3]),
+				_mm_unpackhi_epi16(b[2], b[3]),
+			];
+			// Two columns of eight in each.
+			let d = [
+				_mm_unpacklo_epi32(w[0], w[2]),
+				_mm_unpackhi_epi32(w[0], w[2]),
+				_mm_unpacklo_epi32(w[1], w[3]),
+				_mm_unpackhi_epi32(w[1], w[3]),
+			];
+			let zero = _mm_setzero_si128();
+			[
+				d[0],
+				_mm_unpackhi_epi64(d[0], zero),
+				d[1],
+				_mm_unpackhi_epi64(d[1], zero),
+				d[2],
+				_mm_unpackhi_epi64(d[2], zero),
+				d[3],
+				_mm_unpackhi_epi64(d[3], zero),
+			]
+		}
+
+		#[inline]
+		#[target_feature(enable = "sse2")]
+		fn low(v: __m128i) -> u64 {
+			_mm_cvtsi128_si64(v) as u64
+		}
+
+		#[inline]
+		#[target_feature(enable = "sse2")]
+		fn join(lo: u64, hi: u64) -> __m128i {
+			_mm_set_epi64x(hi as i64, lo as i64)
+		}
+
+		/// Sixteen lines to eight columns of 16.
+		#[inline]
+		#[target_feature(enable = "sse2")]
+		pub fn sixteen(lines: &[u64; 16]) -> [[u8; 16]; 8] {
+			let top = transpose(core::array::from_fn(|k| join(lines[k], 0)), false);
+			let bottom = transpose(core::array::from_fn(|k| join(lines[k + 8], 0)), false);
+			core::array::from_fn(|i| {
+				let mut out = [0u8; 16];
+				out[..8].copy_from_slice(&low(top[i]).to_le_bytes());
+				out[8..].copy_from_slice(&low(bottom[i]).to_le_bytes());
+				out
+			})
+		}
+
+		/// Eight columns of 16 back to sixteen lines.
+		#[inline]
+		#[target_feature(enable = "sse2")]
+		pub fn sixteen_back(cols: &[[u8; 16]; 8]) -> [u64; 16] {
+			let half = |c: &[u8; 16], h: usize| u64::from_le_bytes(c[8 * h..8 * h + 8].try_into().expect("8 bytes"));
+			let regs: [__m128i; 8] = core::array::from_fn(|i| join(half(&cols[i], 0), half(&cols[i], 1)));
+			let top = transpose(regs, false);
+			let bottom = transpose(regs, true);
+			core::array::from_fn(|k| if k < 8 { low(top[k]) } else { low(bottom[k - 8]) })
+		}
+
+		/// Eight lines of 8 to eight columns of 8, or back.
+		#[inline]
+		#[target_feature(enable = "sse2")]
+		pub fn eight(lines: &[u64; 8]) -> [u64; 8] {
+			transpose(core::array::from_fn(|k| join(lines[k], 0)), false).map(|v| low(v))
 		}
 	}
 }
