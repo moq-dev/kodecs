@@ -1,10 +1,9 @@
-//! The decoder: Main profile (CAVLC and CABAC, I, P, and B slices, weighted prediction) for
-//! progressive 8-bit 4:2:0.
+//! The decoder for progressive 8-bit 4:2:0 streams up to High profile.
 //!
 //! Verus proves the modules outside `verus_keep_ghost`'s gate: the residual and macroblock
 //! parsers, reference picture management, picture sizing, and motion compensation's kernel
 //! calls. The rest is safe Rust, its panic-freedom on hostile input tested by fuzzing. Kani
-//! proves the scalar transforms, deblocking filter, and interpolation compute what the spec's
+//! proves the scalar 4x4 transforms, deblocking filter, and interpolation compute what the spec's
 //! equations give (`proofs`).
 
 #[cfg(not(verus_keep_ghost))]

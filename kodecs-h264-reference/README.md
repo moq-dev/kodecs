@@ -26,9 +26,9 @@ crate, and the nightly runs it.
 - `tests/encode.rs` encodes every raw source with x264 (each preset, Constrained Baseline and its
   own High tools, threads by frame and sliced), OpenH264 (one thread, and a slice each on four),
   both with every picture intra at a fixed QP, and kodecs-h264 (intra, at the ends of the QP
-  ladder, and at QP 0, where `I_PCM` codes what overflows), and checks that FFmpeg, OpenH264,
-  and, on streams within its tools (`in_main`), kodecs-h264 decode each stream bit for bit to
-  the encoder's reconstruction, or, as OpenH264 exposes none, to FFmpeg's pictures.
+  ladder, and at QP 0, where `I_PCM` codes what overflows). Every encode must be in kodecs-h264's
+  scope. The test checks that FFmpeg, OpenH264, and kodecs-h264 decode each stream bit for bit to
+  the encoder's reconstruction or, for OpenH264's encodes, to FFmpeg's pictures.
 - `lineup` names what the encoder benchmarks compare, at matched settings: live
   (`lineup::Mode::Live`), x264 at `ultrafast`, `veryfast`, and `medium`, tuned `zerolatency`, and
   OpenH264, at a bitrate ladder per source; and every picture intra (`Mode::Intra`), those plus

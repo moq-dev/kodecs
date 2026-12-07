@@ -8,7 +8,7 @@ use crate::decode::mc::{PAD, Plane};
 use crate::decode::picture::Picture;
 use crate::decode::state::Mbs;
 use crate::decode::tables::chroma_qp;
-use crate::decode::transform;
+use crate::decode::transform::{self, FLAT_4X4};
 use crate::syntax::Error;
 
 use super::transform::{forward4x4, quant_chroma_dc, quant_luma_dc, quant4x4, satd4x4};
@@ -149,11 +149,12 @@ impl Coder<'_> {
 	fn intra4x4(&mut self, addr: usize, around: &Around) -> Result<(u32, Mb), Error> {
 		let (x0, y0) = self.origin(addr);
 		let mut mb = Mb::new();
-		mb.kind = Kind::I4x4;
+		mb.kind = Kind::INxN;
 		// x264's estimate of what coding sixteen modes and their residuals costs over one.
 		let mut cost = 24 * self.lambda;
 		let mut modes = [2u8; 16];
-		let mode_of = |mbs: &Mbs, n: usize, at: usize| Some(if mbs.i4x4[n] { mbs.modes[n][at] } else { 2 });
+		let mode_of = |mbs: &Mbs, n: usize, at: usize| Some(if mbs.i_nxn[n] { mbs.modes[n][at] } else { 2 });
+		let neighbours = [around.a, around.b, around.c, around.d].map(|n| n.is_some());
 		for blk in 0..16 {
 			let at = raster(blk);
 			let (bx, by) = (at % 4, at / 4);
@@ -168,13 +169,7 @@ impl Coder<'_> {
 				around.b.map(|b| mode_of(self.mbs, b, 12 + bx))
 			};
 			let predicted = intra::predicted4x4(a, b);
-			let edges = Edges::block4x4(
-				blk,
-				around.a.is_some(),
-				around.b.is_some(),
-				around.c.is_some(),
-				around.d.is_some(),
-			);
+			let edges = Edges::block(blk, 1, neighbours);
 			let (x, y) = (x0 + 4 * bx, y0 + 4 * by);
 			let plane = &mut self.pic.planes[0];
 			let mut best = (u32::MAX, 2);
@@ -199,7 +194,7 @@ impl Coder<'_> {
 			if mb.total[at] > 0 {
 				mb.cbp |= 1 << (blk / 4);
 				let mut d = [0; 16];
-				transform::scale(&mb.luma[blk], 0, self.qp, None, &mut d)?;
+				transform::scale(&mb.luma[blk], 0, self.qp, None, &FLAT_4X4, &mut d)?;
 				add(plane, x, y, &d);
 			}
 		}
@@ -225,14 +220,14 @@ impl Coder<'_> {
 			mb.cbp = 15;
 		}
 		quant_luma_dc(&dc, self.qp, &mut mb.dc);
-		transform::luma_dc(&mb.dc, self.qp, &mut dc)?;
+		transform::luma_dc(&mb.dc, self.qp, FLAT_4X4[0], &mut dc)?;
 		for blk in 0..16 {
 			let at = raster(blk);
 			if dc[at] == 0 && mb.total[at] == 0 {
 				continue;
 			}
 			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 1, self.qp, Some(dc[at]), &mut d)?;
+			transform::scale(&mb.luma[blk], 1, self.qp, Some(dc[at]), &FLAT_4X4, &mut d)?;
 			add(plane, x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
 		}
 		Ok(mb)
@@ -281,13 +276,13 @@ impl Coder<'_> {
 		}
 		for c in 0..2 {
 			let plane = &mut self.pic.planes[1 + c];
-			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc)?;
+			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc, FLAT_4X4[0])?;
 			for (blk, dc) in dc.into_iter().enumerate() {
 				if dc == 0 && mb.total[16 + 4 * c + blk] == 0 {
 					continue;
 				}
 				let mut d = [0; 16];
-				transform::scale(&mb.chroma_ac[c][blk], 1, qpc, Some(dc), &mut d)?;
+				transform::scale(&mb.chroma_ac[c][blk], 1, qpc, Some(dc), &FLAT_4X4, &mut d)?;
 				add(plane, x0 + 4 * (blk % 2), y0 + 4 * (blk / 2), &d);
 			}
 		}
@@ -318,7 +313,7 @@ impl Coder<'_> {
 	/// Records what later macroblocks and the deblocking filter read of macroblock `addr`.
 	pub fn store(&mut self, addr: usize, mb: &Mb) {
 		let mbs = &mut *self.mbs;
-		mbs.i4x4[addr] = mb.kind == Kind::I4x4;
+		mbs.i_nxn[addr] = mb.kind == Kind::INxN;
 		mbs.qp[addr] = if mb.kind == Kind::Pcm { 0 } else { self.qp as i8 };
 		mbs.total[addr] = mb.total;
 		mbs.coded[addr] = (0..16).fold(0, |coded, blk| coded | u16::from(mb.total[blk] > 0) << blk);

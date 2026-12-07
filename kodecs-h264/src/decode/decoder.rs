@@ -8,6 +8,7 @@ use super::picture::{Format, Picture};
 use super::refs::{self, Current, Dpb, Frame, Ref};
 use super::slice::{Progress, Weighting};
 use super::state::{Mbs, SliceParams};
+use super::transform::Scaling;
 use super::unescape::Unescaper;
 use super::{deblock, slice};
 use crate::syntax::{
@@ -16,17 +17,17 @@ use crate::syntax::{
 };
 
 /// The largest NAL unit the decoder's parser takes, in bytes, before each SPS's level bounds
-/// the units after it, and the largest extension unit it skips: the most a Main profile stream
-/// can carry, level 6.2's MaxCPB of 800,000 kbit at cpbBrNalFactor 1200 (Table A-1,
+/// the units after it, and the largest extension unit it skips: the most a High profile stream
+/// can carry, level 6.2's MaxCPB of 800,000 kbit at cpbBrNalFactor 1500 (Table A-1,
 /// A.3.1).
-const MAX_NAL_BYTES: usize = 800_000 * 1200 / 8;
+const MAX_NAL_BYTES: usize = 800_000 * 1500 / 8;
 
 /// How many bytes of a slice NAL unit, its header byte included, hold its PPS id: three `ue(v)`
 /// of at most 63 bits each, with room for emulation prevention.
 const PPS_ID_BYTES: usize = 48;
 
-/// An H.264 decoder for progressive 8-bit 4:2:0 Main profile streams: CAVLC and CABAC, I, P,
-/// and B slices, weighted prediction, and slices in order.
+/// An H.264 decoder for progressive 8-bit 4:2:0 streams up to High profile. It takes I, P,
+/// and B slices with CAVLC or CABAC, weighted prediction, and scaling matrices.
 ///
 /// Feed it NAL units in decoding order, each through the [`Decoding`] handle [`unit`](Self::unit)
 /// returns: whole with [`finish_with`](Decoding::finish_with), or in pieces as they arrive with
@@ -55,7 +56,7 @@ const PPS_ID_BYTES: usize = 48;
 /// (`max_num_reorder_frames` of 0, or picture order count type 2). The pictures and errors are
 /// the same however a unit is split.
 ///
-/// A stream outside that scope, such as interlacing or High profile's 8x8 transform, fails with
+/// A stream outside that scope, such as interlaced video, fails with
 /// [`Error::Unsupported`], and a damaged one with another [`Error`]: nothing is concealed, except
 /// that a picture goes out at its last macroblock, before the bytes after it are checked, so
 /// damage there is reported after the picture, by the unit's later `push` or `finish`. After an error, decoding
@@ -634,7 +635,7 @@ impl Decoder {
 		pps: Arc<Pps>,
 		tag: u64,
 	) -> Result<Data, Error> {
-		check_scope(sps, &pps, &header)?;
+		check_scope(sps, &header)?;
 		match &self.building {
 			None => {
 				if header.first_mb_in_slice != 0 {
@@ -734,6 +735,9 @@ impl Decoder {
 				qp: header.slice_qp,
 				constrained: pps.constrained_intra_pred,
 				chroma_qp_offset: [pps.chroma_qp_index_offset, pps.second_chroma_qp_index_offset],
+				transform_8x8: pps.transform_8x8_mode,
+				extended_levels: building.sps.profile == Profile::High,
+				scaling: Scaling(pps.scaling.as_ref().or(building.sps.scaling.as_ref())),
 				poc: building.poc as i32,
 				direct_spatial: header.direct_spatial_mv_pred,
 				direct_8x8: building.sps.direct_8x8_inference,
@@ -1023,9 +1027,9 @@ fn same_picture(b: &Building, nal: NaluHeader, header: &SliceHeader, sps: &Arc<S
 }
 
 /// Fails a slice outside the decoder's scope: anything but progressive 8-bit 4:2:0 with I, P,
-/// and B slices, flat scaling, and the 4x4 transform, in a Baseline, Main, or High profile
-/// sequence or an Extended one that keeps to Constrained Baseline.
-fn check_scope(sps: &Sps, pps: &Pps, header: &SliceHeader) -> Result<(), Error> {
+/// and B slices in a Baseline, Main, or High profile sequence or an Extended one that keeps to
+/// Constrained Baseline.
+fn check_scope(sps: &Sps, header: &SliceHeader) -> Result<(), Error> {
 	sps.check_decoder_scope()?;
 	// constraint_set0_flag and constraint_set1_flag: the stream obeys both Baseline and Main
 	// (7.4.2.1.1), which is Constrained Baseline (RFC 6184, Table 5).
@@ -1035,12 +1039,7 @@ fn check_scope(sps: &Sps, pps: &Pps, header: &SliceHeader) -> Result<(), Error> 
 		Profile::Extended => constrained_baseline,
 		_ => false,
 	};
-	if !profile
-		|| pps.transform_8x8_mode
-		|| pps.scaling.is_some()
-		|| sps.scaling.is_some()
-		|| !matches!(header.slice_type, SliceType::I | SliceType::P | SliceType::B)
-	{
+	if !profile || !matches!(header.slice_type, SliceType::I | SliceType::P | SliceType::B) {
 		return Err(Error::Unsupported);
 	}
 	Ok(())

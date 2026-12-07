@@ -115,7 +115,7 @@ pub fn satd4x4(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::decode::transform::{add4x4, chroma_dc, luma_dc, scale};
+	use crate::decode::transform::{FLAT_4X4, add4x4, chroma_dc, luma_dc, scale};
 	use crate::encode::tests::Rng;
 
 	/// The core transform is `Cf X Cf^T` as the spec's matrix gives it (8.5.12's inverse).
@@ -153,7 +153,7 @@ mod tests {
 				let mut levels = [0; 16];
 				quant4x4(&forward4x4(&r), qp, 0, &mut levels);
 				let mut d = [0; 16];
-				scale(&levels, 0, qp, None, &mut d).unwrap();
+				scale(&levels, 0, qp, None, &FLAT_4X4, &mut d).unwrap();
 				let mut out = [pred; 16];
 				add4x4(&d, &mut out, 4);
 				for (o, r) in out.iter().zip(r) {
@@ -181,14 +181,14 @@ mod tests {
 				let mut levels = [0; 16];
 				quant_luma_dc(&dc, qp, &mut levels);
 				let mut back = [0; 16];
-				luma_dc(&levels, qp, &mut back).unwrap();
+				luma_dc(&levels, qp, FLAT_4X4[0], &mut back).unwrap();
 				let tolerance = 64 * (2.0 * 0.625 * 2f64.powf(f64::from(qp) / 6.0)) as i32 + 64;
 				for b in back {
 					assert!((b - 64 * flat).abs() <= tolerance, "qp {qp}: {b} for {flat}");
 				}
 				let mut levels = [0; 4];
 				quant_chroma_dc(&[16 * flat; 4], qp, &mut levels);
-				for b in chroma_dc(&levels, qp).unwrap() {
+				for b in chroma_dc(&levels, qp, FLAT_4X4[0]).unwrap() {
 					assert!((b - 64 * flat).abs() <= tolerance, "qp {qp}: {b} for {flat}");
 				}
 			}

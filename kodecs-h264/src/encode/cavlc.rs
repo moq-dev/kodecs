@@ -114,7 +114,7 @@ pub fn write(w: &mut BitWriter, ctx: &Context, mb: &Mb) -> Result<(), Error> {
 		0
 	};
 	match mb.kind {
-		Kind::I4x4 => {
+		Kind::INxN => {
 			w.ue(offset)?;
 			for &rem in &mb.rem_modes {
 				w.bit(rem < 0);
@@ -251,7 +251,7 @@ mod tests {
 			let mut r = BitReader::rbsp(&data, false).unwrap();
 			let mut back = [0i32; 16];
 			assert_eq!(
-				cavlc::residual_block(&mut r, nc, kind, &mut back),
+				cavlc::residual_block(&mut r, nc, kind, false, &mut back),
 				Ok(total),
 				"{coeff:?}"
 			);
@@ -272,7 +272,7 @@ mod tests {
 				return mb;
 			}
 			1 | 2 => {
-				mb.kind = Kind::I4x4;
+				mb.kind = Kind::INxN;
 				for rem in &mut mb.rem_modes {
 					*rem = rng.below(9) as i8 - 1;
 				}
@@ -287,10 +287,10 @@ mod tests {
 			}
 		}
 		mb.chroma_mode = rng.below(4) as u8;
-		if mb.cbp != 0 || mb.kind != Kind::I4x4 {
+		if mb.cbp != 0 || mb.kind != Kind::INxN {
 			mb.qp_delta = rng.below(52) as i32 - 26;
 		}
-		let max = if mb.kind == Kind::I4x4 { 16 } else { 15 };
+		let max = if mb.kind == Kind::INxN { 16 } else { 15 };
 		for blk in 0..16 {
 			if mb.cbp & (1 << (blk / 4)) != 0 {
 				for c in &mut mb.luma[blk][..max] {
@@ -327,6 +327,9 @@ mod tests {
 			let ctx = Context {
 				p: n % 3 > 0,
 				b: n % 3 == 2,
+				transform_8x8: false,
+				direct_8x8: false,
+				extended_levels: false,
 				refs: [1, 1],
 				left: side(&mut rng),
 				top: side(&mut rng),

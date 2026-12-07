@@ -180,6 +180,9 @@ impl Encoder {
 			let ctx = Context {
 				p: false,
 				b: false,
+				transform_8x8: self.pps.transform_8x8_mode,
+				direct_8x8: self.sps.direct_8x8_inference,
+				extended_levels: false,
 				refs: [0, 0],
 				left,
 				top,
