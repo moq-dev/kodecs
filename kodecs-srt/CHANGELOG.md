@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.3.0...kodecs-srt-v0.4.0) - 2026-12-07
+
+### Other
+
+- [**breaking**] move state machines to typestate and deduplicate shared patterns ([#199](https://github.com/moq-dev/kodecs/pull/199))
+
 ## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.2.2...kodecs-srt-v0.3.0) - 2026-12-07
 
 ### Other

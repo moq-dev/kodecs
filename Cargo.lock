@@ -507,9 +507,9 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "js-sys",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-alsa"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bitflags",
  "libc",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "thiserror",
 ]
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h265"
-version = "0.2.6"
+version = "0.3.0"
 dependencies = [
  "kodecs-h264",
  "thiserror",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cudarc",
  "libloading 0.9.1",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "byteorder",
  "bytes",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "aes-kw",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-v4l"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "bitflags",
  "libc",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -991,9 +991,9 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"

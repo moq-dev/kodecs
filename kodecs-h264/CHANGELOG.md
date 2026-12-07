@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.4.0...kodecs-h264-v0.4.1) - 2026-12-07
+
+### Added
+
+- *(kodecs-h264)* encode Constrained Baseline I frames ([#180](https://github.com/moq-dev/kodecs/pull/180))
+
+### Other
+
+- Decode High profile: 8x8 transform and scaling matrices ([#195](https://github.com/moq-dev/kodecs/pull/195))
+
 ### Added
 
 - `Decoder` decodes progressive 8-bit 4:2:0 High profile streams, including 8x8
