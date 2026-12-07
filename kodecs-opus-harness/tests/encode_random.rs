@@ -45,9 +45,10 @@ fn random_settings_match_libopus() {
 		let mut ours = Implementation::KodecsOpus.encoder(&config).unwrap();
 
 		let channels = usize::from(channels);
-		// Whether 1.6.1 may have latched: only a stereo SILK or hybrid packet of several frames
-		// can start its delayed mono switch. A reset doesn't clear its latch, so neither does this.
-		let mut latchable = false;
+		// 1.6.1 latches to mono (tests/encode_mono_latch.rs) when a stereo SILK or hybrid packet of
+		// several frames starts the delayed mono switch, which shows as its next packet coding
+		// mono. A reset doesn't clear the latch, so neither does this.
+		let (mut switching, mut latched) = (false, false);
 		for (index, input) in spec.pcm().chunks_exact(frame * channels).enumerate() {
 			let roll = next();
 			let mut input = input.to_vec();
@@ -75,18 +76,16 @@ fn random_settings_match_libopus() {
 				(Ok(e), Ok(a)) => expected[..e] == actual[..a],
 				(e, a) => e == a,
 			};
-			// kodecs-opus's one intentional divergence (tests/encode_mono_latch.rs): after such a
-			// packet, where 1.6.1 codes mono, kodecs-opus may code stereo.
-			let latched = match (e, a) {
-				(Ok(e), Ok(a)) => latchable && e > 0 && a > 0 && expected[0] & 4 == 0 && actual[0] & 4 != 0,
-				_ => false,
-			};
-			if latched {
-				break;
-			}
 			if let Ok(1..) = e {
 				let toc = expected[0];
-				latchable |= toc & 4 != 0 && toc & 3 != 0 && toc >> 3 < 16;
+				latched |= switching && toc & 4 == 0;
+				switching = toc & 4 != 0 && toc & 3 != 0 && toc >> 3 < 16;
+			}
+			// kodecs-opus's one intentional divergence: from the packet that shows the latch on,
+			// 1.6.1 codes mono and freezes its stereo width where kodecs-opus need not, so stop
+			// comparing at the first mismatch.
+			if latched && !same && e.is_ok() && a.is_ok() {
+				break;
 			}
 			if !same {
 				failures.push(format!(
