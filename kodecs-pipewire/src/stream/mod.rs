@@ -100,8 +100,8 @@ unsafe fn call<D, R>(data: *mut os::raw::c_void, f: impl FnOnce(&ListenerLocalCa
 	// and these fields never change.
 	let (owner, stream) = unsafe { ((*callbacks).owner, (*callbacks).stream) };
 	if std::thread::current().id() != owner {
-		// A node on a data loop, which PipeWire's `node.rules` can choose, would run these `!Send`
-		// callbacks on its thread. `connect` refuses the properties that choose one.
+		// A node on a data loop would run these `!Send` callbacks on its thread. `connect`
+		// refuses one, so this is a backstop.
 		eprintln!("kodecs-pipewire: a stream callback ran off its thread; refuse non-main node loops");
 		std::process::abort();
 	}
@@ -123,9 +123,6 @@ fn busy() -> Error {
 fn not_connected() -> Error {
 	crate::spa::utils::result::Error::new(libc::ENOTCONN).into()
 }
-
-/// The node loop libpipewire 1.x runs a stream's callbacks on: `main` unless properties pick another.
-const NODE_LOOP_CLASS: &str = "node.loop.class";
 
 mod box_;
 pub(crate) use box_::*;
@@ -300,8 +297,9 @@ impl Stream {
 	///
 	/// Fails with [`Error::UnsupportedFlags`] for flags [`StreamFlags`] does not define, such
 	/// as PipeWire's `RT_PROCESS`, which would run the `!Send` process callback on another thread.
-	/// Fails with `ENOTSUP` for the same reason when the stream's properties, or PipeWire's
-	/// configuration, set `node.loop.class` to anything but `main`. Fails with `EBUSY` while
+	/// Fails with `ENOTSUP` for the same reason when PipeWire 1.1 or later puts the stream's node
+	/// on a data loop instead of the main loop, as `node.loop.class` can ask from the stream's
+	/// properties or PipeWire's `stream.rules` or `node.rules`. Fails with `EBUSY` while
 	/// connected, from a callback this call emits, or while the stream is being destroyed.
 	///
 	/// # Panics
@@ -321,9 +319,6 @@ impl Stream {
 		// libpipewire 0.3 builds a second node over a connected stream's first.
 		if node(self.as_raw_ptr()).is_some() {
 			return Err(busy());
-		}
-		if !self.on_main_loop() {
-			return Err(unsupported_loop());
 		}
 		let mut raw = raw_pods(params);
 		// libpipewire emits events while it builds the node, and a callback disconnecting
@@ -347,8 +342,9 @@ impl Stream {
 		}
 		let output = direction == crate::spa::utils::Direction::Output;
 		set_node(self.as_raw_ptr(), Some(Node::Created { output }));
-		// PipeWire's `stream.rules` can change properties during `connect`. The node cannot run
-		// before the loop dispatches the daemon's replies, so disconnecting now is in time.
+		// Only the built node knows its loop, since `node.rules` changes the node's properties and
+		// not the stream's. It cannot run before the loop dispatches the daemon's replies, so
+		// disconnecting now is in time.
 		if !self.on_main_loop() {
 			forget_node(self.as_raw_ptr());
 			unsafe { crate::loaded().pw_stream_disconnect(self.as_raw_ptr()) };
@@ -357,11 +353,19 @@ impl Stream {
 		Ok(())
 	}
 
-	/// Whether libpipewire 1.x runs this stream's node, and so its callbacks, on the main loop.
+	/// Whether the connected stream's node, and so its callbacks, runs on its context's main loop.
 	fn on_main_loop(&self) -> bool {
-		self.properties()
-			.get(NODE_LOOP_CLASS)
-			.is_none_or(|class| class == "main")
+		// PipeWire before 1.1 has neither the getter nor per-node loops, and runs every
+		// callback of a stream without `RT_PROCESS` on the main loop.
+		let Some(data_loop) = crate::loader::stream_get_data_loop() else {
+			return true;
+		};
+		let api = crate::loaded();
+		// SAFETY: the stream is live, and its core and context outlive it.
+		unsafe {
+			let context = api.pw_core_get_context(api.pw_stream_get_core(self.as_raw_ptr()));
+			data_loop(self.as_raw_ptr()) == api.pw_context_get_main_loop(context)
+		}
 	}
 
 	/// Fail with `ENOTCONN` unless `connect` created the node.

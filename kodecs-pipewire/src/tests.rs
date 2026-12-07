@@ -843,6 +843,62 @@ fn unconnected_stream_has_no_node() {
 	unconnected(&realtime);
 }
 
+/// Client configuration that puts one stream's node on a data loop, through `node.rules`,
+/// which changes the node's properties but not the stream's.
+const NODE_RULES: &str = r#"
+node.rules = [
+	{
+		matches = [ { node.name = "kodecs-node-rules" } ]
+		actions = { update-props = { node.loop.class = "data.rt" } }
+	}
+]
+"#;
+
+#[test]
+fn node_rules_data_loop_is_refused() {
+	let (daemon, mainloop, _) = setup();
+	std::fs::write(daemon.dir.join("kodecs-client.conf"), NODE_RULES).unwrap();
+	let context = ContextRc::new(
+		&mainloop,
+		Some(properties! {
+			"config.override.prefix" => daemon.dir.to_str().unwrap(),
+			"config.override.name" => "kodecs-client.conf",
+		}),
+	)
+	.unwrap();
+	let core = connect(&daemon, &context);
+	// libpipewire applies `node.rules` before picking the loop only when it builds an adapter,
+	// which takes a raw audio or video format.
+	let format = video_format(VideoFormat::BGRx, Value::Rectangle(SIZE));
+	let stream = |name| {
+		let properties = properties! { *keys::MEDIA_TYPE => "Video", *keys::NODE_NAME => name };
+		let stream = StreamRc::new(core.clone(), name, properties).unwrap();
+		let result = stream.connect(
+			Direction::Input,
+			None,
+			StreamFlags::empty(),
+			&mut [Pod::from_bytes(&format).unwrap()],
+		);
+		(stream, result)
+	};
+
+	// The rule matches only its own node.
+	let (main, result) = stream("kodecs-main-loop");
+	result.unwrap();
+	main.disconnect().unwrap();
+
+	let (rules, result) = stream("kodecs-node-rules");
+	assert_eq!(rules.properties().get("node.loop.class"), Some("main"));
+	if crate::loader::stream_get_data_loop().is_some() {
+		assert_eq!(errno(result), Some(libc::ENOTSUP));
+		assert!(!rules.is_driving());
+		assert_eq!(errno(rules.flush(false)), Some(libc::ENOTCONN));
+	} else {
+		// Before 1.1 every node runs on the main loop.
+		result.unwrap();
+	}
+}
+
 #[test]
 fn properties_are_snapshots() {
 	let (daemon, _mainloop, context) = setup();
