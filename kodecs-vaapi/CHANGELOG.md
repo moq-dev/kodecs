@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.3.4...kodecs-vaapi-v0.4.0) - 2026-12-07
+
+### Added
+
+- *(kodecs-vaapi)* [**breaking**] named encode::Config, typed export errors, cloneable Display ([#184](https://github.com/moq-dev/kodecs/pull/184))
+
 ### Changed
 
 - **Breaking:** `encode::Config` is a plain struct again: `#[non_exhaustive]` and the positional `Config::new` are gone, so build it as a struct literal naming every field, like `decode::Config`. See [MIGRATE.md](MIGRATE.md).

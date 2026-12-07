@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.2.2...kodecs-srt-v0.3.0) - 2026-12-07
+
+### Other
+
+- *(kodecs-srt)* [**breaking**] ship 0.3 without always-zero stats and unread options ([#183](https://github.com/moq-dev/kodecs/pull/183))
+
 ## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.2.1...kodecs-srt-v0.2.2) - 2026-12-05
 
 ### Other
