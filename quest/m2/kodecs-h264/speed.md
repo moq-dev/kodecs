@@ -27,5 +27,4 @@ and quantization. On the harness, kodecs-h264 matches or beats x264 `ultrafast` 
 
 ## Required
 
-- [Inter](/quest/m2/kodecs-h264/inter.md) - the motion search and mode decision these kernels serve
 - [Decoder speed](/quest/m1/kodecs-h264/decoder/speed.md) - the shared kernels and dispatch this extends

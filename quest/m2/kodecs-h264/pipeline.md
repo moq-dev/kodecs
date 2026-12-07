@@ -32,7 +32,3 @@ threads at the same core count, with better BD-rate than that mode.
   except the bits CABAC hasn't flushed yet, and emulation prevention needs only
   the last two bytes of context, so hand out each completed run of whole bytes.
 - Threads are a fixed pool set at construction; no per-frame spawning.
-
-## Required
-
-- [Inter](/quest/m2/kodecs-h264/inter.md) - the P-frame analysis the wavefront parallelizes
