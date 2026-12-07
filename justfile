@@ -89,7 +89,8 @@ fetch-bench base="": fetch-decoders
 		git show "$1:inputs.txt" | grep -v '^source-' | just fetch -
 	fi
 
-# Lint, format-check, and compile every crate but kodecs-h264-reference (`just reference`).
+# Lint, format-check, and compile every crate. kodecs-h264-reference compiles on Linux alone, in the
+# flake's .#reference-build shell, which skips OpenH264; `just reference` runs it.
 check: fetch-builds
 	#!/usr/bin/env bash
 	set -euo pipefail
@@ -104,6 +105,14 @@ check: fetch-builds
 	fi
 	# No --workspace: the default members leave out kodecs-h264-reference.
 	cargo clippy --all-targets --all-features --locked -- -D warnings
+	# Its tests and benches, so a kodecs-h264 API change that breaks them fails here, not in the
+	# Nightly. Windows has no Nix for the C libraries it binds, and the Linux merge queue covers it.
+	if [ "$(uname -s)" = Linux ]; then
+		nix develop .#reference-build --command \
+			cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
+	else
+		echo "just check: skipped kodecs-h264-reference, as it needs Nix's FFmpeg, x264, and libvmaf on Linux" >&2
+	fi
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
 	cargo fmt --all --check
 	cargo shear
@@ -117,11 +126,11 @@ test: fetch-tests
 	cargo test --doc --all-features --locked
 
 # Lint and test kodecs-h264-reference, which loads OpenH264 and links libavcodec, x264, and
-# libvmaf, so the merge queue leaves it to this recipe and the nightly: it checks both decoders
-# against the conformance streams, cross-checks them on the benchmark clips, replays the
-# differential fuzz target's corpus, and checks every reference encoder's streams on the raw
-# sources against its reconstruction, in the flake's .#reference shell, which alone builds
-# OpenH264.
+# libvmaf, so the merge queue only compiles it and leaves its tests to this recipe and the
+# nightly: it checks both decoders against the conformance streams, cross-checks them on the
+# benchmark clips, replays the differential fuzz target's corpus, and checks every reference
+# encoder's streams on the raw sources against its reconstruction, in the flake's .#reference
+# shell, which alone builds OpenH264.
 reference: fetch
 	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
 	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
@@ -263,7 +272,8 @@ ci: check test verify
 
 # Fix what the checks can fix themselves.
 fix: fetch-builds
-	# No --workspace, as in `just check`: kodecs-h264-reference needs the .#reference shell.
+	# No --workspace, as in `just check`: kodecs-h264-reference needs the .#reference-build shell,
+	# so fix its lints there by hand.
 	cargo clippy --fix --allow-staged --allow-dirty --all-targets --all-features
 	cargo shear --fix
 	cargo sort --workspace

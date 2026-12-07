@@ -758,7 +758,7 @@ pub struct pw_metadata_methods {
 	pub clear:
 		::std::option::Option<unsafe extern "C" fn(object: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int>,
 }
-pub struct Symbols {
+pub(crate) struct Symbols {
 	__library: ::libloading::Library,
 	pub pw_properties_new_dict: unsafe extern "C" fn(dict: *const spa_dict) -> *mut pw_properties,
 	pub pw_properties_copy: unsafe extern "C" fn(properties: *const pw_properties) -> *mut pw_properties,
@@ -868,14 +868,14 @@ pub struct Symbols {
 	pub pw_deinit: unsafe extern "C" fn(),
 }
 impl Symbols {
-	pub unsafe fn new<P>(path: P) -> Result<Self, ::libloading::Error>
+	pub(crate) unsafe fn new<P>(path: P) -> Result<Self, ::libloading::Error>
 	where
 		P: AsRef<::std::ffi::OsStr>,
 	{
 		let library = unsafe { ::libloading::Library::new(path.as_ref()) }?;
 		unsafe { Self::from_library(library) }
 	}
-	pub unsafe fn from_library<L>(library: L) -> Result<Self, ::libloading::Error>
+	pub(crate) unsafe fn from_library<L>(library: L) -> Result<Self, ::libloading::Error>
 	where
 		L: Into<::libloading::Library>,
 	{

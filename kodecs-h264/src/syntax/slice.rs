@@ -204,7 +204,7 @@ impl SliceHeader {
 		ensures
 			res matches Ok(h) ==> h.wf(sps),
 	))]
-	pub(super) fn parse(rbsp: &[u8], nal: NaluHeader, sps: &Sps, pps: &Pps) -> Result<SliceHeader, Error> {
+	pub(crate) fn parse(rbsp: &[u8], nal: NaluHeader, sps: &Sps, pps: &Pps) -> Result<SliceHeader, Error> {
 		let idr = match nal.type_ {
 			NaluType::Slice | NaluType::SliceDpa => false,
 			NaluType::SliceIdr => true,

@@ -15,8 +15,8 @@ members = [
     "kodecs-v4l",
     "kodecs-vaapi",
 ]
-# What `just ci` builds: every member but kodecs-h264-reference, which loads OpenH264 and binds
-# libavcodec, so the merge queue never does; `just reference` covers it.
+# What `just ci` builds and tests: every member but kodecs-h264-reference, which loads OpenH264 and
+# binds libavcodec, so the merge queue only lints it on Linux; `just reference` tests it.
 default-members = [
     "kodecs-alsa",
     "kodecs-h264",

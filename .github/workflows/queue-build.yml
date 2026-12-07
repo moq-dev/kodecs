@@ -62,7 +62,7 @@ jobs:
       - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
         id: mbx
         with:
-          version: 1.31.0
+          version: 2.0.0
           backend: local
           namespace: ${{ runner.os }}-${{ runner.arch }}
 

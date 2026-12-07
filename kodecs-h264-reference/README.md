@@ -5,8 +5,9 @@ libavcodec as reference H.264 decoders for kodecs-h264, behind
 [`kodecs-h264-harness`](../kodecs-h264-harness)'s `Decoder` trait, and x264 and OpenH264 as
 reference encoders behind its `Encoder` trait, with libvmaf to score them. x264 and libvmaf are
 nixpkgs' builds, bound with bindgen and linked from the `.#reference` shell.
-Unpublished, and outside the workspace's default members, so `just ci` never runs them;
-`just reference` lints and tests this crate, and the nightly runs it.
+Unpublished, and outside the workspace's default members, so `just ci` only compiles it, on Linux
+in the `.#reference-build` shell, which leaves out OpenH264; `just reference` lints and tests this
+crate, and the nightly runs it.
 
 - `tests/conformance.rs` checks both against every conformance stream, each with the exact
   list of streams it fails, so one that starts passing fails the test too.

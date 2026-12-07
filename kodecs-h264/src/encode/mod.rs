@@ -439,17 +439,18 @@ pub(crate) mod tests {
 		let mut rest = &stream[..];
 		while let Some(nal) = crate::split_annex_b(&mut rest, stream.len()).unwrap() {
 			decoder
-				.decode(nal, 0)
+				.unit(0)
+				.finish_with(nal)
 				.unwrap_or_else(|err| panic!("{width}x{height} at QP {qp}: {err}"));
 			while let Some(picture) = decoder.next_picture() {
 				got.push(samples(std::array::from_fn(|i| picture.plane(i))));
 			}
 		}
+		// Picture order count type 2 lets the decoder output each picture at its last macroblock,
+		// so none waits for the flush.
+		assert_eq!(got.len(), frames, "{width}x{height} at QP {qp}: pictures held back");
 		decoder.flush().unwrap();
-		while let Some(picture) = decoder.next_picture() {
-			got.push(samples(std::array::from_fn(|i| picture.plane(i))));
-		}
-		assert_eq!(got.len(), frames);
+		assert!(decoder.next_picture().is_none());
 		for (n, (want, got)) in want.iter().zip(&got).enumerate() {
 			assert!(
 				want == got,

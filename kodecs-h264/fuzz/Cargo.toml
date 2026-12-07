@@ -20,6 +20,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "split"
+path = "fuzz_targets/split.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "kernels"
 path = "fuzz_targets/kernels.rs"
 test = false

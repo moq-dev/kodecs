@@ -101,8 +101,8 @@ jobs:
             inputs-v2-${{ runner.os }}-
             inputs-${{ runner.os }}-
 
-      # kodecs-h264-reference binds OpenH264 and libavcodec, which the merge queue
-      # leaves out; this is where a harness change that breaks it shows up.
+      # kodecs-h264-reference binds OpenH264 and libavcodec, so the merge queue only
+      # lints it; this is where a change that breaks its tests shows up.
       - name: Test
         run: exec nix develop --command just reference
 
@@ -153,7 +153,7 @@ jobs:
 
       - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
         with:
-          version: 1.31.0
+          version: 2.0.0
           backend: local
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
@@ -210,8 +210,8 @@ jobs:
         if: github.event_name == 'schedule'
         with:
           path: ~/.cache/mbx/actions
-          key: bench-mbx-1.31.0-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: bench-mbx-1.31.0-${{ runner.os }}-${{ runner.arch }}-
+          key: bench-mbx-2.0.0-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: bench-mbx-2.0.0-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Benchmark both trees on this runner
         shell: bash
@@ -279,8 +279,8 @@ jobs:
       # release asset's SHA256SUMS entry.
       - name: Install quest
         env:
-          QUEST_TAG: v0.34.1
-          QUEST_SHA256: 91c042649887ae94d13667e45e89f50b6f8bc3f379185dbfc2b8da1bb2e89a7a
+          QUEST_TAG: v0.38.0
+          QUEST_SHA256: c37e40215de472f5465cb73530750e4e26f4aa6b74530375435d680085e8f5cf
         run: |
           tag_rev=$(git ls-remote https://github.com/kixel-ai/quest "refs/tags/$QUEST_TAG" "refs/tags/$QUEST_TAG^{}" | tail -1 | cut -f1)
           lock_rev=$(jq -r '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)

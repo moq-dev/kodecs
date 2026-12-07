@@ -85,7 +85,7 @@ fn a_caller_sends_a_listener_a_payload() {
 	let mut connect = Connect::new(LISTENER.into(), local, settings(), Some("live".parse().unwrap()));
 
 	let mut to_listener = VecDeque::new();
-	let mut result = connect.handle_tick(now);
+	let mut result = connect.handle_tick();
 	let (mut called, mut accepted) = (None, None);
 	for _ in 0..10 {
 		match result {

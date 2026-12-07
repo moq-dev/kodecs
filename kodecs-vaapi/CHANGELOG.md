@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.3.3...kodecs-vaapi-v0.3.4) - 2026-12-06
+
+### Other
+
+- *(kodecs-vaapi)* delete unused upstream copies and the crate-wide allow ([#171](https://github.com/moq-dev/kodecs/pull/171))
+
 ## [0.3.3](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.3.2...kodecs-vaapi-v0.3.3) - 2026-12-05
 
 ### Other
