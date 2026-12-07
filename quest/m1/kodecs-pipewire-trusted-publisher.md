@@ -22,4 +22,4 @@ The crate lands with a `[[package]]` entry for `kodecs-pipewire` setting
 
 ## Required
 
-- [Node state](/quest/m1/kodecs-pipewire-node-state.md) - changes the public `NodeState` enum, so it must land before 0.1.0 publishes
+- [Daemon values](/quest/m1/kodecs-pipewire-node-state.md) - changes the public `NodeState` enum, so it must land before 0.1.0 publishes
