@@ -11,7 +11,7 @@ use crate::spa::utils::result::SpaResult;
 use crate::{error::Error, properties::PropertiesBox};
 use bitflags::bitflags;
 use std::{
-	cell::RefCell,
+	cell::{Cell, RefCell},
 	collections::HashMap,
 	ffi::{CStr, CString},
 	fmt::Debug,
@@ -34,8 +34,9 @@ thread_local! {
 	// Streams that are connecting, connected, or being destroyed. Streams are !Send, so each
 	// lives on one thread's map.
 	static NODES: RefCell<HashMap<*mut crate::sys::pw_stream, Node>> = RefCell::default();
-	// Streams whose own callbacks are running on this thread, innermost last.
-	static CALLING: RefCell<Vec<*mut crate::sys::pw_stream>> = RefCell::default();
+	// The innermost of the streams whose own callbacks are running on this thread, linked
+	// through the `Calling` guards. A const cell has no destructor, so thread exit leaves it.
+	static CALLING: Cell<*const Calling> = const { Cell::new(ptr::null()) };
 }
 
 fn node(stream: *mut crate::sys::pw_stream) -> Option<Node> {
@@ -65,26 +66,52 @@ pub(crate) fn forget_node(stream: *mut crate::sys::pw_stream) {
 
 /// Whether one of this stream's own callbacks is running on this thread.
 fn calling(stream: *mut crate::sys::pw_stream) -> bool {
-	CALLING.with_borrow(|calling| calling.contains(&stream))
+	let mut next = CALLING.get();
+	// SAFETY: every linked guard is alive, since each unlinks itself when dropped, innermost first.
+	while let Some(guard) = unsafe { next.as_ref() } {
+		if guard.stream == stream {
+			return true;
+		}
+		next = guard.outer;
+	}
+	false
 }
 
-/// Marks one of a stream's callbacks running until dropped.
-struct Calling(*mut crate::sys::pw_stream);
-
-impl Calling {
-	fn enter(stream: *mut crate::sys::pw_stream) -> Self {
-		CALLING.with_borrow_mut(|calling| calling.push(stream));
-		Self(stream)
-	}
+/// Marks one of a stream's callbacks running until dropped, which guards drop innermost first.
+struct Calling {
+	stream: *mut crate::sys::pw_stream,
+	outer: *const Calling,
 }
 
 impl Drop for Calling {
 	fn drop(&mut self) {
-		CALLING.with_borrow_mut(|calling| {
-			let last = calling.iter().rposition(|&stream| stream == self.0);
-			calling.remove(last.expect("entered"));
-		});
+		CALLING.set(self.outer);
 	}
+}
+
+/// Dispatch a stream event to `data`'s callbacks, on the thread that registered them, with the
+/// stream marked as calling until their environment, which `f` may release, is gone.
+///
+/// # Safety
+/// As [`dispatch`], for a [`ListenerLocalCallbacks`].
+unsafe fn call<D, R>(data: *mut os::raw::c_void, f: impl FnOnce(&ListenerLocalCallbacks<D>) -> R) -> R {
+	let callbacks = data.cast_const().cast::<ListenerLocalCallbacks<D>>();
+	// SAFETY: the registration holding the callbacks is alive while PipeWire dispatches to them,
+	// and these fields never change.
+	let (owner, stream) = unsafe { ((*callbacks).owner, (*callbacks).stream) };
+	if std::thread::current().id() != owner {
+		// A node on a data loop, which PipeWire's `node.rules` can choose, would run these `!Send`
+		// callbacks on its thread. `connect` refuses the properties that choose one.
+		eprintln!("kodecs-pipewire: a stream callback ran off its thread; refuse non-main node loops");
+		std::process::abort();
+	}
+	let calling = Calling {
+		stream: stream.as_ptr(),
+		outer: CALLING.get(),
+	};
+	// Linked at its final address: it stays in this frame until it drops and unlinks.
+	CALLING.set(&calling);
+	unsafe { dispatch(data, f) }
 }
 
 /// libpipewire's `EBUSY`, for a stream that is busy connecting, connected, or emitting events.
@@ -598,6 +625,8 @@ struct ListenerLocalCallbacks<D> {
 	user_data: D,
 	// Events stop when the stream is destroyed, so this is live whenever a callback runs.
 	stream: ptr::NonNull<crate::sys::pw_stream>,
+	// The thread that registered the callbacks, the only one they may run on.
+	owner: std::thread::ThreadId,
 }
 
 impl<D> ListenerLocalCallbacks<D> {
@@ -613,6 +642,7 @@ impl<D> ListenerLocalCallbacks<D> {
 			state_changed: None,
 			user_data,
 			stream: ptr::NonNull::new(stream).expect("stream is NULL"),
+			owner: std::thread::current().id(),
 		}
 	}
 
@@ -629,8 +659,7 @@ impl<D> ListenerLocalCallbacks<D> {
 			error: *const os::raw::c_char,
 		) {
 			unsafe {
-				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
-					let _calling = Calling::enter(state.stream.as_ptr());
+				call(data, |state: &ListenerLocalCallbacks<D>| {
 					let old = StreamState::from_raw(old, error);
 					let new = StreamState::from_raw(new, error);
 					state.state_changed.as_ref().unwrap()(state.stream(), &state.user_data, old, new)
@@ -644,8 +673,7 @@ impl<D> ListenerLocalCallbacks<D> {
 			control: *const crate::sys::pw_stream_control,
 		) {
 			unsafe {
-				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
-					let _calling = Calling::enter(state.stream.as_ptr());
+				call(data, |state: &ListenerLocalCallbacks<D>| {
 					state.control_info.as_ref().unwrap()(state.stream(), &state.user_data, id, control)
 				})
 			}
@@ -658,8 +686,7 @@ impl<D> ListenerLocalCallbacks<D> {
 			size: u32,
 		) {
 			unsafe {
-				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
-					let _calling = Calling::enter(state.stream.as_ptr());
+				call(data, |state: &ListenerLocalCallbacks<D>| {
 					state.io_changed.as_ref().unwrap()(state.stream(), &state.user_data, id, area, size)
 				})
 			}
@@ -671,8 +698,7 @@ impl<D> ListenerLocalCallbacks<D> {
 			param: *const crate::spa::sys::spa_pod,
 		) {
 			unsafe {
-				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
-					let _calling = Calling::enter(state.stream.as_ptr());
+				call(data, |state: &ListenerLocalCallbacks<D>| {
 					let param = (!param.is_null()).then(|| crate::spa::pod::Pod::from_raw(param));
 					state.param_changed.as_ref().unwrap()(state.stream(), &state.user_data, id, param)
 				})
@@ -681,8 +707,7 @@ impl<D> ListenerLocalCallbacks<D> {
 
 		unsafe extern "C" fn on_add_buffer<D>(data: *mut os::raw::c_void, buffer: *mut crate::sys::pw_buffer) {
 			unsafe {
-				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
-					let _calling = Calling::enter(state.stream.as_ptr());
+				call(data, |state: &ListenerLocalCallbacks<D>| {
 					state.add_buffer.as_ref().unwrap()(state.stream(), &state.user_data, buffer)
 				})
 			}
@@ -690,8 +715,7 @@ impl<D> ListenerLocalCallbacks<D> {
 
 		unsafe extern "C" fn on_remove_buffer<D>(data: *mut os::raw::c_void, buffer: *mut crate::sys::pw_buffer) {
 			unsafe {
-				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
-					let _calling = Calling::enter(state.stream.as_ptr());
+				call(data, |state: &ListenerLocalCallbacks<D>| {
 					state.remove_buffer.as_ref().unwrap()(state.stream(), &state.user_data, buffer)
 				})
 			}
@@ -699,8 +723,7 @@ impl<D> ListenerLocalCallbacks<D> {
 
 		unsafe extern "C" fn on_process<D>(data: *mut os::raw::c_void) {
 			unsafe {
-				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
-					let _calling = Calling::enter(state.stream.as_ptr());
+				call(data, |state: &ListenerLocalCallbacks<D>| {
 					let process = Process { stream: state.stream() };
 					state.process.as_ref().unwrap()(&process, &state.user_data)
 				})
@@ -709,8 +732,7 @@ impl<D> ListenerLocalCallbacks<D> {
 
 		unsafe extern "C" fn on_drained<D>(data: *mut os::raw::c_void) {
 			unsafe {
-				dispatch(data, |state: &ListenerLocalCallbacks<D>| {
-					let _calling = Calling::enter(state.stream.as_ptr());
+				call(data, |state: &ListenerLocalCallbacks<D>| {
 					state.drained.as_ref().unwrap()(state.stream(), &state.user_data)
 				})
 			}
