@@ -1,8 +1,8 @@
 //! Every capture the benchmarks decode is a valid stream in kodecs-h264's scope, which FFmpeg,
 //! failing on every error it detects, decodes one picture per access unit at its SPS's size. The
-//! captures hold no reference output, so OpenH264, and kodecs-h264 on the Baseline and Main ones, are
-//! checked against FFmpeg, picture by picture matched by access unit. AMD's VA-API decoder agreed
-//! with FFmpeg bit for bit on the captures OpenH264 differs on.
+//! captures hold no reference output, so OpenH264 and kodecs-h264 are checked against FFmpeg,
+//! picture by picture matched by access unit. AMD's VA-API decoder agreed with FFmpeg bit for bit
+//! on the captures OpenH264 differs on.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::OnceLock;

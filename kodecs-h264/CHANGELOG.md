@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Decoder` decodes progressive 8-bit 4:2:0 High profile streams, including 8x8
+  transforms and intra prediction, scaling matrices, and longer CAVLC level prefixes.
+
+### Changed
+
+- A CABAC coefficient level of +32768 now fails with `Error::Range`.
+
 ## [0.3.3](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.3.2...kodecs-h264-v0.3.3) - 2026-12-05
 
 ### Other

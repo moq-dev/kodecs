@@ -24,10 +24,9 @@ crate, and the nightly runs it.
   [swole](https://github.com/kixel-ai/swole), recording each picture's latency from its last
   input byte: `just bench -- -p kodecs-h264-reference`.
 - `tests/encode.rs` encodes every raw source with x264 (each preset, Constrained Baseline and its
-  own High tools, threads by frame and sliced) and OpenH264 (one thread, and a slice each on four),
-  and checks that FFmpeg, OpenH264, and, on streams within its tools (`in_scope`), kodecs-h264
-  decode each
-  stream bit for bit to x264's reconstruction, or, as OpenH264 exposes none, to FFmpeg's pictures.
+  own High tools, threads by frame and sliced) and OpenH264 (one thread, and a slice each on four).
+  Every encode must be in kodecs-h264's scope. The test checks FFmpeg, OpenH264, and kodecs-h264
+  bit for bit against x264's reconstruction or, for OpenH264's encodes, against FFmpeg's pictures.
   This is the check kodecs-h264's encoder will get, proven first on encoders known to be right.
 - `lineup` names what the encoder benchmarks compare: x264 at `ultrafast`, `veryfast`, and
   `medium`, tuned `zerolatency`, and OpenH264, at matched settings and a bitrate ladder per source.
