@@ -17,12 +17,14 @@ Capture a frame from `/dev/video0` using memory-mapped buffers.
 
 ```no_run
 use kodecs_v4l::buffer::Type;
-use kodecs_v4l::io::{mmap::Stream, traits::CaptureStream};
+use kodecs_v4l::io::mmap::Stream;
 use kodecs_v4l::Device;
 
 let dev = Device::new(0)?;
-let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 4)?;
-let (buf, meta) = stream.next()?;
+let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 4)?
+    .start()
+    .map_err(|(err, _)| err)?;
+let (buf, meta) = stream.next_frame()?;
 let frame = buf.get(..meta.bytesused as usize).ok_or(std::io::ErrorKind::InvalidData)?;
 println!("Frame size: {}, seq: {}, timestamp: {}", frame.len(), meta.sequence, meta.timestamp);
 # Ok::<(), std::io::Error>(())

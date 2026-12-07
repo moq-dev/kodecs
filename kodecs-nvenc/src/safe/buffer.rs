@@ -98,18 +98,20 @@ impl Session {
 	pub fn create_input_buffer(&self) -> Result<Buffer, EncodeError> {
 		let mut create_input_buffer_params = NV_ENC_CREATE_INPUT_BUFFER {
 			version: NV_ENC_CREATE_INPUT_BUFFER_VER,
-			width: self.width,
-			height: self.height,
-			bufferFmt: self.buffer_format,
+			width: self.inner.width,
+			height: self.inner.height,
+			bufferFmt: self.inner.buffer_format,
 			inputBuffer: ptr::null_mut(),
 			..Default::default()
 		};
-		unsafe { (self.encoder.api.create_input_buffer)(self.encoder.ptr, &mut create_input_buffer_params) }
-			.result(&self.encoder)?;
+		unsafe {
+			(self.inner.encoder.api.create_input_buffer)(self.inner.encoder.ptr, &mut create_input_buffer_params)
+		}
+		.result(&self.inner.encoder)?;
 		Ok(Buffer {
 			ptr: create_input_buffer_params.inputBuffer,
-			pitch: self.width,
-			encoder: self.encoder.clone(),
+			pitch: self.inner.width,
+			encoder: self.inner.encoder.clone(),
 		})
 	}
 
@@ -128,11 +130,16 @@ impl Session {
 			bitstreamBuffer: ptr::null_mut(),
 			..Default::default()
 		};
-		unsafe { (self.encoder.api.create_bitstream_buffer)(self.encoder.ptr, &mut create_bitstream_buffer_params) }
-			.result(&self.encoder)?;
+		unsafe {
+			(self.inner.encoder.api.create_bitstream_buffer)(
+				self.inner.encoder.ptr,
+				&mut create_bitstream_buffer_params,
+			)
+		}
+		.result(&self.inner.encoder)?;
 		Ok(Bitstream {
 			ptr: create_bitstream_buffer_params.bitstreamBuffer,
-			encoder: self.encoder.clone(),
+			encoder: self.inner.encoder.clone(),
 		})
 	}
 
@@ -174,7 +181,7 @@ impl Session {
 		pitch: u32,
 		allocation_height: u32,
 	) -> Result<RegisteredResource<T>, EncodeError> {
-		if allocation_height < self.height {
+		if allocation_height < self.inner.height {
 			return Err(EncodeError::new(
 				ErrorKind::InvalidParam,
 				Some("allocation shorter than the encoded picture".into()),
@@ -183,14 +190,14 @@ impl Session {
 		let mut params = NV_ENC_REGISTER_RESOURCE {
 			version: NV_ENC_REGISTER_RESOURCE_VER,
 			resourceType: resource_type,
-			width: self.width,
+			width: self.inner.width,
 			height: allocation_height,
 			pitch,
 			resourceToRegister: resource_to_register,
-			bufferFormat: self.buffer_format,
+			bufferFormat: self.inner.buffer_format,
 			..Default::default()
 		};
-		let registration = Registration::new(self.encoder.clone(), marker, &mut params)?;
+		let registration = Registration::new(self.inner.encoder.clone(), marker, &mut params)?;
 		Ok(RegisteredResource { registration, pitch })
 	}
 }

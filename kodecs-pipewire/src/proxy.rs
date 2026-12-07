@@ -95,6 +95,32 @@ impl fmt::Debug for Proxy {
 	}
 }
 
+macro_rules! impl_proxy_wrapper {
+	($ty:ty, $object_type:expr) => {
+		impl crate::proxy::ProxyT for $ty {
+			fn type_() -> crate::types::ObjectType {
+				$object_type
+			}
+
+			fn upcast(self) -> crate::proxy::Proxy {
+				self.proxy
+			}
+
+			fn upcast_ref(&self) -> &crate::proxy::Proxy {
+				&self.proxy
+			}
+
+			unsafe fn from_proxy_unchecked(proxy: crate::proxy::Proxy) -> Self
+			where
+				Self: Sized,
+			{
+				Self { proxy }
+			}
+		}
+	};
+}
+pub(crate) use impl_proxy_wrapper;
+
 // Trait implemented by high level proxy wrappers
 pub trait ProxyT {
 	// Add Sized restriction on those methods so it can be used as a

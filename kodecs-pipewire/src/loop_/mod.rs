@@ -220,6 +220,24 @@ impl Loop {
 		}
 	}
 
+	fn add_source<'a, F, S>(
+		&'a self,
+		callback: F,
+		register: impl FnOnce(*mut crate::spa::sys::spa_interface, *mut c_void) -> *mut crate::spa::sys::spa_source,
+		wrap: impl FnOnce(ptr::NonNull<crate::spa::sys::spa_source>, &'a Self, Rc<F>) -> S,
+	) -> S {
+		let data = Rc::new(callback);
+		let source = unsafe {
+			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
+			register(
+				&mut iface as *mut crate::spa::sys::spa_interface,
+				Rc::as_ptr(&data).cast_mut().cast(),
+			)
+		};
+		let ptr = ptr::NonNull::new(source).expect("source is NULL");
+		wrap(ptr, self, data)
+	}
+
 	/// Register a callback to be called whenever the loop is idle.
 	///
 	/// This can be enabled and disabled as needed with the `enabled` parameter,
@@ -229,37 +247,24 @@ impl Loop {
 	where
 		F: Fn() + 'static,
 	{
-		unsafe extern "C" fn call_closure<F>(data: *mut c_void)
-		where
-			F: Fn(),
-		{
+		unsafe extern "C" fn call_closure<F: Fn()>(data: *mut c_void) {
 			unsafe { dispatch(data, |callback: &F| callback()) }
 		}
 
-		let data = Rc::new(callback);
-
-		let (source, data) = unsafe {
-			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
-
-			let source = spa_interface_call_method!(
-				&mut iface as *mut crate::spa::sys::spa_interface,
-				crate::spa::sys::spa_loop_utils_methods,
-				add_idle,
-				enabled,
-				Some(call_closure::<F>),
-				Rc::as_ptr(&data).cast_mut().cast()
-			);
-
-			(source, data)
-		};
-
-		let ptr = ptr::NonNull::new(source).expect("source is NULL");
-
-		IdleSource {
-			ptr,
-			loop_: self,
-			_data: data,
-		}
+		self.add_source(
+			callback,
+			|iface, user_data| unsafe {
+				spa_interface_call_method!(
+					iface,
+					crate::spa::sys::spa_loop_utils_methods,
+					add_idle,
+					enabled,
+					Some(call_closure::<F>),
+					user_data
+				)
+			},
+			|ptr, loop_, _data| IdleSource { ptr, loop_, _data },
+		)
 	}
 
 	/// Register a new event with a callback that is called when the event happens.
@@ -271,35 +276,23 @@ impl Loop {
 		F: Fn() + 'static,
 		Self: Sized,
 	{
-		unsafe extern "C" fn call_closure<F>(data: *mut c_void, _count: u64)
-		where
-			F: Fn(),
-		{
+		unsafe extern "C" fn call_closure<F: Fn()>(data: *mut c_void, _count: u64) {
 			unsafe { dispatch(data, |callback: &F| callback()) }
 		}
 
-		let data = Rc::new(callback);
-
-		let (source, data) = unsafe {
-			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
-
-			let source = spa_interface_call_method!(
-				&mut iface as *mut crate::spa::sys::spa_interface,
-				crate::spa::sys::spa_loop_utils_methods,
-				add_event,
-				Some(call_closure::<F>),
-				Rc::as_ptr(&data).cast_mut().cast()
-			);
-			(source, data)
-		};
-
-		let ptr = ptr::NonNull::new(source).expect("source is NULL");
-
-		EventSource {
-			ptr,
-			loop_: self,
-			_data: data,
-		}
+		self.add_source(
+			callback,
+			|iface, user_data| unsafe {
+				spa_interface_call_method!(
+					iface,
+					crate::spa::sys::spa_loop_utils_methods,
+					add_event,
+					Some(call_closure::<F>),
+					user_data
+				)
+			},
+			|ptr, loop_, _data| EventSource { ptr, loop_, _data },
+		)
 	}
 
 	/// Register a timer with the loop with a callback that is called after the timer expired.
@@ -313,35 +306,23 @@ impl Loop {
 		F: Fn(u64) + 'static,
 		Self: Sized,
 	{
-		unsafe extern "C" fn call_closure<F>(data: *mut c_void, expirations: u64)
-		where
-			F: Fn(u64),
-		{
+		unsafe extern "C" fn call_closure<F: Fn(u64)>(data: *mut c_void, expirations: u64) {
 			unsafe { dispatch(data, |callback: &F| callback(expirations)) }
 		}
 
-		let data = Rc::new(callback);
-
-		let (source, data) = unsafe {
-			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
-
-			let source = spa_interface_call_method!(
-				&mut iface as *mut crate::spa::sys::spa_interface,
-				crate::spa::sys::spa_loop_utils_methods,
-				add_timer,
-				Some(call_closure::<F>),
-				Rc::as_ptr(&data).cast_mut().cast()
-			);
-			(source, data)
-		};
-
-		let ptr = ptr::NonNull::new(source).expect("source is NULL");
-
-		TimerSource {
-			ptr,
-			loop_: self,
-			_data: data,
-		}
+		self.add_source(
+			callback,
+			|iface, user_data| unsafe {
+				spa_interface_call_method!(
+					iface,
+					crate::spa::sys::spa_loop_utils_methods,
+					add_timer,
+					Some(call_closure::<F>),
+					user_data
+				)
+			},
+			|ptr, loop_, _data| TimerSource { ptr, loop_, _data },
+		)
 	}
 
 	/// Destroy a source that belongs to this loop.

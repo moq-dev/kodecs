@@ -81,15 +81,7 @@ impl<'a> BitReader<'a> {
 	}
 
 	pub fn read_ue_bounded<U: TryFrom<u32>>(&mut self, min: u32, max: u32) -> Result<U> {
-		let value = self.inner.read_ue().map_err(error)?;
-		if !(min..=max).contains(&value) {
-			return Err(Error::Range {
-				value: value.into(),
-				min: min.into(),
-				max: max.into(),
-			});
-		}
-		U::try_from(value).map_err(|_| Error::Fit(value.into()))
+		bounded(self.inner.read_ue().map_err(error)?, min, max)
 	}
 
 	pub fn read_ue_max<U: TryFrom<u32>>(&mut self, max: u32) -> Result<U> {
@@ -97,15 +89,7 @@ impl<'a> BitReader<'a> {
 	}
 
 	pub fn read_se_bounded<U: TryFrom<i32>>(&mut self, min: i32, max: i32) -> Result<U> {
-		let value = self.inner.read_se().map_err(error)?;
-		if !(min..=max).contains(&value) {
-			return Err(Error::Range {
-				value: value.into(),
-				min: min.into(),
-				max: max.into(),
-			});
-		}
-		U::try_from(value).map_err(|_| Error::Fit(value.into()))
+		bounded(self.inner.read_se().map_err(error)?, min, max)
 	}
 
 	/// The RBSP bits read.
@@ -152,6 +136,17 @@ impl<'a> BitReader<'a> {
 			"data after rbsp_trailing_bits",
 		)
 	}
+}
+
+fn bounded<T: Copy + Ord + Into<i64>, U: TryFrom<T>>(value: T, min: T, max: T) -> Result<U> {
+	if !(min..=max).contains(&value) {
+		return Err(Error::Range {
+			value: value.into(),
+			min: min.into(),
+			max: max.into(),
+		});
+	}
+	U::try_from(value).map_err(|_| Error::Fit(value.into()))
 }
 
 /// `Ceil(Log2(n))`, the width of a fixed-length index into `n` entries.

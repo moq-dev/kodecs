@@ -20,11 +20,71 @@ use crate::{
 	Bitstream, EncoderInput,
 };
 
+mod sealed {
+	pub trait Sealed {}
+}
+
+/// Marker trait for the lifecycle state of a [`Session`].
+///
+/// The states form a one-way transition:
+/// - [`Active`]: accepts frames via [`Session::encode_picture`] and sends EOS on drop.
+/// - [`Ended`]: entered once [`Session::end_of_stream`] succeeds; takes no further frames.
+pub trait SessionState: sealed::Sealed {}
+
+/// An active [`Session`] that accepts frames and flushes with EOS on drop.
+pub struct Active {
+	/// Present until [`Session::end_of_stream`] succeeds, so drop sends EOS at most once.
+	eos: Option<Rc<Encoder>>,
+}
+
+impl Active {
+	pub(crate) fn new(encoder: Rc<Encoder>) -> Self {
+		Self { eos: Some(encoder) }
+	}
+
+	fn disarm(mut self) {
+		self.eos = None;
+	}
+}
+
+impl Drop for Active {
+	fn drop(&mut self) {
+		if let Some(encoder) = self.eos.take() {
+			let _ = send_eos(&encoder);
+		}
+	}
+}
+
+impl sealed::Sealed for Active {}
+impl SessionState for Active {}
+
+/// A [`Session`] after [`Session::end_of_stream`] has been accepted by the driver.
+///
+/// The encoder takes no further pictures in this state, so `encode_picture`,
+/// `reconfigure`, and `end_of_stream` are unavailable at compile time.
+#[derive(Debug)]
+pub struct Ended;
+
+impl sealed::Sealed for Ended {}
+impl SessionState for Ended {}
+
+/// Send an EOS notification to flush `encoder`.
+fn send_eos(encoder: &Encoder) -> Result<(), EncodeError> {
+	let mut encode_pic_params = NV_ENC_PIC_PARAMS {
+		version: NV_ENC_PIC_PARAMS_VER,
+		encodePicFlags: NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_EOS as u32,
+		..Default::default()
+	};
+	unsafe { (encoder.api.encode_picture)(encoder.ptr, &mut encode_pic_params) }.result(encoder)
+}
+
 /// An encoding session to create input/output buffers and encode frames.
 ///
 /// You need to call [`Encoder::start_session`] before you can
-/// encode frames using the session. On drop, the session will automatically
-/// send an empty EOS frame to flush the encoder.
+/// encode frames using the session. While [`Active`], dropping the session
+/// automatically sends an empty EOS frame to flush the encoder. Calling
+/// [`Session::end_of_stream`] transitions the session to [`Ended`], making
+/// further submissions a compile-time error.
 ///
 /// The driver session is not thread-safe, so a `Session` cannot leave its
 /// thread, and submitting to it takes `&mut self`:
@@ -33,14 +93,19 @@ use crate::{
 /// fn is_send<T: Send>() {}
 /// is_send::<kodecs_nvenc::Session>();
 /// ```
-pub struct Session {
+pub struct Session<S: SessionState = Active> {
+	pub(crate) state: S,
+	pub(crate) inner: Box<SessionInner>,
+}
+
+pub(crate) struct SessionInner {
 	pub(crate) encoder: Rc<Encoder>,
 	pub(crate) width: u32,
 	pub(crate) height: u32,
 	pub(crate) buffer_format: NV_ENC_BUFFER_FORMAT,
 
 	/// The parameters the session was initialized with, retained so
-	/// [`reconfigure`](Self::reconfigure) can resubmit them with one field
+	/// [`Session::reconfigure`] can resubmit them with one field
 	/// changed: `NvEncReconfigureEncoder` takes the *whole* init params, not a
 	/// delta.
 	pub(crate) init: NV_ENC_INITIALIZE_PARAMS,
@@ -50,26 +115,22 @@ pub struct Session {
 	/// the caller supplied no config (NVENC then uses preset defaults, which we
 	/// can't resubmit because we never saw them).
 	pub(crate) config: Option<Box<NV_ENC_CONFIG>>,
-
-	/// Set once [`end_of_stream`](Self::end_of_stream) is accepted: the driver
-	/// takes no pictures after it.
-	pub(crate) ended: bool,
 }
 
 // Hand-written because the retained bindgen params are plain C structs with no
 // `Debug`, and dumping hundreds of codec fields would drown the useful ones.
-impl Debug for Session {
+impl<S: SessionState> Debug for Session<S> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Session")
-			.field("encoder", &self.encoder)
-			.field("width", &self.width)
-			.field("height", &self.height)
-			.field("buffer_format", &self.buffer_format)
+			.field("encoder", &self.inner.encoder)
+			.field("width", &self.inner.width)
+			.field("height", &self.inner.height)
+			.field("buffer_format", &self.inner.buffer_format)
 			.finish_non_exhaustive()
 	}
 }
 
-impl Session {
+impl Session<Active> {
 	/// Change the bitrate (bits per second) the running session is held to, taking
 	/// effect from roughly the next frame: the peak of a VBR config that set one,
 	/// else the average (CBR ignores the peak). The other rates and the VBV the
@@ -92,20 +153,20 @@ impl Session {
 	/// [`ErrorKind::UnsupportedParam`] if the driver rejects the rate change.
 	/// After any error the session keeps its last accepted rate settings.
 	pub fn reconfigure(&mut self, bitrate: u32) -> Result<(), EncodeError> {
-		let Some(config) = self.config.as_mut() else {
+		let Some(config) = self.inner.config.as_mut() else {
 			return Err(EncodeError::new(
 				ErrorKind::InvalidParam,
 				Some("session was started without an encode config to reconfigure".into()),
 			));
 		};
 		debug_assert_eq!(
-			self.init.encodeConfig,
+			self.inner.init.encodeConfig,
 			std::ptr::from_mut::<NV_ENC_CONFIG>(&mut **config),
 			"init.encodeConfig must point at our owned copy, not the caller's dead one"
 		);
 
-		let encoder = &self.encoder;
-		retune(&self.init, config, bitrate, |params| {
+		let encoder = &self.inner.encoder;
+		retune(&self.inner.init, config, bitrate, |params| {
 			unsafe { (encoder.api.reconfigure_encoder)(encoder.ptr, params) }.result(encoder)
 		})
 	}
@@ -121,9 +182,9 @@ impl Session {
 	///
 	/// A refused picture hands both buffers back in [`Rejected`], so the caller
 	/// can retry after [`ErrorKind::EncoderBusy`](super::ErrorKind::EncoderBusy)
-	/// without recreating them. Once [`end_of_stream`](Self::end_of_stream) has
-	/// been accepted, every picture is refused with
-	/// [`ErrorKind::InvalidCall`](super::ErrorKind::InvalidCall).
+	/// without recreating them. Once [`end_of_stream`](Self::end_of_stream)
+	/// succeeds, the session transitions to [`Session<Ended>`](Ended) and this
+	/// method is no longer available.
 	/// A need-more-input result is instead represented by the returned
 	/// [`Submission`], which retains both buffers until completion.
 	/// [`Encoder::start_session`] refuses lookahead and B-frames, which are what
@@ -207,11 +268,7 @@ impl Session {
 		params: EncodePictureParams,
 	) -> Result<Submission<I>, Rejected<I>> {
 		let reject = |error, input, output| Rejected { error, input, output };
-		if self.ended {
-			let error = EncodeError::new(ErrorKind::InvalidCall, Some("the stream already ended".into()));
-			return Err(reject(error, input_buffer, output_bitstream));
-		}
-		if !same_session(input_buffer.encoder(), &output_bitstream.encoder, &self.encoder) {
+		if !same_session(input_buffer.encoder(), &output_bitstream.encoder, &self.inner.encoder) {
 			let error = EncodeError::new(
 				ErrorKind::InvalidParam,
 				Some("input and output must belong to this session".into()),
@@ -220,12 +277,12 @@ impl Session {
 		}
 		let mut encode_pic_params = NV_ENC_PIC_PARAMS {
 			version: NV_ENC_PIC_PARAMS_VER,
-			inputWidth: self.width,
-			inputHeight: self.height,
+			inputWidth: self.inner.width,
+			inputHeight: self.inner.height,
 			inputPitch: input_buffer.pitch(),
 			inputBuffer: input_buffer.handle(),
 			outputBitstream: output_bitstream.ptr,
-			bufferFmt: self.buffer_format,
+			bufferFmt: self.inner.buffer_format,
 			pictureStruct: NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME,
 			inputTimeStamp: params.input_timestamp,
 			// Force an IDR at this frame regardless of the encoder's own GOP /
@@ -240,8 +297,8 @@ impl Session {
 			},
 			..Default::default()
 		};
-		let result = unsafe { (self.encoder.api.encode_picture)(self.encoder.ptr, &mut encode_pic_params) }
-			.result(&self.encoder);
+		let result = unsafe { (self.inner.encoder.api.encode_picture)(self.inner.encoder.ptr, &mut encode_pic_params) }
+			.result(&self.inner.encoder);
 		match result {
 			Ok(()) => Ok(Submission::new(input_buffer, output_bitstream)),
 			Err(error) if error.kind() == ErrorKind::NeedMoreInput => {
@@ -251,45 +308,40 @@ impl Session {
 		}
 	}
 
-	/// Send an EOS notifications to flush the encoder.
+	/// Send an EOS notification to flush the encoder and transition to [`Ended`].
 	///
-	/// This function is called automatically on drop, but if you wish to
-	/// get the data after flushing, you should call this function yourself.
-	/// The session takes no more pictures once it is accepted, and a second call
-	/// errors with [`ErrorKind::InvalidCall`](super::ErrorKind::InvalidCall).
+	/// This function is called automatically on drop, but if you wish to observe
+	/// driver errors when flushing, call it yourself. Once accepted, the session
+	/// moves to `Session<Ended>`, making further submissions or a second EOS call
+	/// a compile-time error:
+	///
+	/// ```compile_fail,E0599
+	/// # use kodecs_nvenc::{Bitstream, Buffer, EncodePictureParams, Ended, Session};
+	/// fn after_eos(mut session: Session<Ended>, input: Buffer, output: Bitstream) {
+	///     let _ = session.encode_picture(input, output, EncodePictureParams::default());
+	/// }
+	/// ```
+	///
+	/// ```compile_fail,E0599
+	/// # use kodecs_nvenc::{Ended, Session};
+	/// fn double_eos(session: Session<Ended>) {
+	///     let _ = session.end_of_stream();
+	/// }
+	/// ```
 	///
 	/// # Errors
 	///
-	/// Could error if we run out of memory.
-	///
-	/// If this returns an error with
-	/// [`ErrorKind::EncoderBusy`](super::ErrorKind::EncoderBusy) then you
-	/// should retry after a few milliseconds.
-	pub fn end_of_stream(&mut self) -> Result<(), EncodeError> {
-		if self.ended {
-			return Err(EncodeError::new(
-				ErrorKind::InvalidCall,
-				Some("the stream already ended".into()),
-			));
+	/// Returns the error together with the still-[`Active`] session when EOS is
+	/// refused (for instance [`ErrorKind::EncoderBusy`](super::ErrorKind::EncoderBusy)),
+	/// so the caller can retry without losing the session.
+	pub fn end_of_stream(self) -> Result<Session<Ended>, (EncodeError, Self)> {
+		if let Err(error) = send_eos(&self.inner.encoder) {
+			return Err((error, self));
 		}
-		let mut encode_pic_params = NV_ENC_PIC_PARAMS {
-			version: NV_ENC_PIC_PARAMS_VER,
-			encodePicFlags: NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_EOS as u32,
-			..Default::default()
-		};
-		unsafe { (self.encoder.api.encode_picture)(self.encoder.ptr, &mut encode_pic_params) }.result(&self.encoder)?;
-		// Only after the driver accepts it: a busy or failed EOS may be retried.
-		self.ended = true;
-		Ok(())
-	}
-}
-
-/// Send an EOS notifications on drop to flush the encoder.
-impl Drop for Session {
-	fn drop(&mut self) {
-		if !self.ended {
-			let _ = self.end_of_stream();
-		}
+		let Self { state, inner } = self;
+		// Only after the driver accepts EOS: drop no longer needs to send it.
+		state.disarm();
+		Ok(Session { state: Ended, inner })
 	}
 }
 
@@ -795,7 +847,7 @@ mod tests {
 	#[ignore = "requires an NVIDIA GPU with NVENC and its driver"]
 	fn failed_submission_releases_the_session() {
 		let session = low_latency_session();
-		let encoder = Rc::downgrade(&session.encoder);
+		let encoder = Rc::downgrade(&session.inner.encoder);
 
 		let reject = || {
 			let input = session.create_input_buffer().unwrap();
@@ -811,26 +863,19 @@ mod tests {
 		assert!(encoder.upgrade().is_none(), "failed submissions kept the session open");
 	}
 
-	/// The driver takes no picture after end-of-stream, so the session refuses
-	/// it before the driver does and hands the buffers back unused.
+	/// End-of-stream transitions the session to `Session<Ended>` and lets existing
+	/// buffers destroy cleanly while dropping the encoder once everything releases.
 	#[test]
 	#[ignore = "requires an NVIDIA GPU with NVENC and its driver"]
-	fn pictures_after_end_of_stream_are_rejected_with_their_buffers() {
-		let mut session = low_latency_session();
+	fn end_of_stream_transitions_to_ended_and_releases_buffers() {
+		let session = low_latency_session();
+		let encoder = Rc::downgrade(&session.inner.encoder);
 		let input = session.create_input_buffer().unwrap();
 		let output = session.create_output_bitstream().unwrap();
 
-		session.end_of_stream().expect("end of stream was refused");
-		let error = session
-			.end_of_stream()
-			.expect_err("a second end of stream was accepted");
-		assert_eq!(error.kind(), ErrorKind::InvalidCall);
-
-		let rejected = session
-			.encode_picture(input, output, EncodePictureParams::default())
-			.expect_err("a picture after end of stream was accepted");
-		assert_eq!(rejected.error.kind(), ErrorKind::InvalidCall);
-		// The buffers are intact and still destroy cleanly.
-		drop((rejected.input, rejected.output));
+		let ended: Session<Ended> = session.end_of_stream().expect("end of stream was refused");
+		// The buffers and ended session still destroy cleanly without sending EOS twice.
+		drop((input, output, ended));
+		assert!(encoder.upgrade().is_none(), "ended session kept the encoder alive");
 	}
 }

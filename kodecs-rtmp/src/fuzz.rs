@@ -15,11 +15,11 @@
 
 use crate::amf0::{Amf0Value, Value, allocation::measure, serialize};
 use crate::chunk_io::{ChunkDeserializer, Packet};
-use crate::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use crate::handshake::{Handshake, HandshakeInProgress, HandshakeStep, PeerType};
 use crate::messages::{MessagePayload, RtmpMessage};
 use crate::sessions::{
-	ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode, ServerSession,
-	ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
+	ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode,
+	ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
 };
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -96,6 +96,12 @@ fn run(data: &[u8]) -> Option<bool> {
 	let mut elapsed = Duration::ZERO;
 	let mut shaken = false;
 
+	enum HandshakePhase {
+		Initial(Handshake),
+		InProgress(HandshakeInProgress),
+		Done,
+	}
+
 	let mut side = match mode % 3 {
 		0 => {
 			let (session, results) = ServerSession::new(ServerSessionConfig::new()).expect("the server starts");
@@ -105,7 +111,7 @@ fn run(data: &[u8]) -> Option<bool> {
 					result => panic!("starting returned {result:?}"),
 				}
 			}
-			Side::Server(session)
+			Side::Server(ServerSessionAny::from(session))
 		}
 		mode => {
 			let mut session = ClientSession::new(ClientSessionConfig::new());
@@ -114,27 +120,42 @@ fn run(data: &[u8]) -> Option<bool> {
 				result => panic!("connecting returned {result:?}"),
 			}
 			Side::Client {
-				session,
+				session: ClientSessionAny::from(session),
 				publish: mode == 2,
 			}
 		}
 	};
-	let mut handshake = Handshake::new(match side {
+	let mut handshake = HandshakePhase::Initial(Handshake::new(match side {
 		Side::Server(_) => PeerType::Server,
 		Side::Client { .. } => PeerType::Client,
-	});
+	}));
 
 	for read in reads(*split, input) {
 		elapsed += Duration::from_millis(10);
-		if shaken {
-			side.handle(read, elapsed, &mut peer, &mut reached)?;
-			continue;
-		}
-		let result = handshake.process_bytes(read).ok()?;
-		handshake.assert_bounded();
-		if let HandshakeProcessResult::Completed { remaining_bytes, .. } = result {
-			shaken = true;
-			side.handle(&remaining_bytes, elapsed, &mut peer, &mut reached)?;
+		match std::mem::replace(&mut handshake, HandshakePhase::Done) {
+			HandshakePhase::Done => {
+				side = side.handle(read, elapsed, &mut peer, &mut reached)?;
+			}
+			HandshakePhase::Initial(h) => match h.process_bytes(read).ok()? {
+				HandshakeStep::InProgress { handshake: next, .. } => {
+					next.assert_bounded();
+					handshake = HandshakePhase::InProgress(next);
+				}
+				HandshakeStep::Completed { remaining_bytes, .. } => {
+					shaken = true;
+					side = side.handle(&remaining_bytes, elapsed, &mut peer, &mut reached)?;
+				}
+			},
+			HandshakePhase::InProgress(h) => match h.process_bytes(read).ok()? {
+				HandshakeStep::InProgress { handshake: next, .. } => {
+					next.assert_bounded();
+					handshake = HandshakePhase::InProgress(next);
+				}
+				HandshakeStep::Completed { remaining_bytes, .. } => {
+					shaken = true;
+					side = side.handle(&remaining_bytes, elapsed, &mut peer, &mut reached)?;
+				}
+			},
 		}
 	}
 	shaken.then_some(reached)
@@ -165,52 +186,73 @@ fn reads(split: u8, mut input: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// The session under test, past the handshake.
 enum Side {
-	Server(ServerSession),
-	Client { session: ClientSession, publish: bool },
+	Server(ServerSessionAny),
+	Client { session: ClientSessionAny, publish: bool },
 }
 
 impl Side {
 	/// Hand a read to the session and answer what it raises, returning `None` once it errors.
-	fn handle(&mut self, read: &[u8], elapsed: Duration, peer: &mut Peer, reached: &mut bool) -> Option<()> {
+	fn handle(self, read: &[u8], elapsed: Duration, peer: &mut Peer, reached: &mut bool) -> Option<Self> {
 		match self {
 			Side::Server(session) => {
-				let mut results: VecDeque<_> = session.handle_input(read, elapsed).ok()?.into();
+				let (mut session, raw_results) = session.handle_input(read, elapsed).ok()?;
 				session.deserializer().assert_bounded();
+				let mut results: VecDeque<_> = raw_results.into();
 				while let Some(result) = results.pop_front() {
-					let request_id = match result {
-						ServerSessionResult::OutboundResponse(packet) => {
-							peer.receive(&packet);
-							continue;
+					match result {
+						ServerSessionResult::OutboundResponse(packet) => peer.receive(&packet),
+						ServerSessionResult::RaisedEvent(ServerSessionEvent::ConnectionRequested { .. }) => {
+							session = match session {
+								ServerSessionAny::ConnectRequested(s) => {
+									let (next, emitted) = s.accept_connect(elapsed).ok()?;
+									results.extend(emitted);
+									ServerSessionAny::from(next)
+								}
+								other => other,
+							};
 						}
-						ServerSessionResult::RaisedEvent(
-							ServerSessionEvent::PublishStreamRequested { request_id, .. }
-							| ServerSessionEvent::PlayStreamRequested { request_id, .. },
-						) => {
+						ServerSessionResult::RaisedEvent(ServerSessionEvent::PublishStreamRequested { .. }) => {
 							*reached = true;
-							request_id
+							session = match session {
+								ServerSessionAny::PublishRequested(s) => {
+									let (next, emitted) = s.accept_publish(elapsed).ok()?;
+									results.extend(emitted);
+									ServerSessionAny::from(next)
+								}
+								other => other,
+							};
 						}
-						ServerSessionResult::RaisedEvent(ServerSessionEvent::ConnectionRequested {
-							request_id,
-							..
-						}) => request_id,
-						_ => continue,
-					};
-					// A later request in the same read replaces an earlier one, so this can fail.
-					results.extend(session.accept_request(request_id, elapsed).ok()?);
+						ServerSessionResult::RaisedEvent(ServerSessionEvent::PlayStreamRequested { .. }) => {
+							*reached = true;
+							session = match session {
+								ServerSessionAny::PlayRequested(s) => {
+									let (next, emitted) = s.accept_play(elapsed).ok()?;
+									results.extend(emitted);
+									ServerSessionAny::from(next)
+								}
+								other => other,
+							};
+						}
+						_ => {}
+					}
 				}
+				Some(Side::Server(session))
 			}
 			Side::Client { session, publish } => {
-				let mut results: VecDeque<_> = session.handle_input(read, elapsed).ok()?.into();
+				let (mut session, raw_results) = session.handle_input(read, elapsed).ok()?;
 				session.deserializer().assert_bounded();
+				let mut results: VecDeque<_> = raw_results.into();
 				while let Some(result) = results.pop_front() {
 					match result {
 						ClientSessionResult::OutboundResponse(packet) => peer.receive(&packet),
 						ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
-							let request = match publish {
-								true => session.request_publishing("stream".into(), PublishMode::Live, elapsed),
-								false => session.request_playback("stream".into(), elapsed),
-							};
-							results.push_back(request.ok()?);
+							if let ClientSessionAny::Connected(ref mut s) = session {
+								let request = match publish {
+									true => s.request_publishing("stream".into(), PublishMode::Live, elapsed),
+									false => s.request_playback("stream".into(), elapsed),
+								};
+								results.push_back(request.ok()?);
+							}
 						}
 						ClientSessionResult::RaisedEvent(
 							ClientSessionEvent::PlaybackRequestAccepted | ClientSessionEvent::PublishRequestAccepted,
@@ -218,9 +260,9 @@ impl Side {
 						_ => {}
 					}
 				}
+				Some(Side::Client { session, publish })
 			}
 		}
-		Some(())
 	}
 }
 

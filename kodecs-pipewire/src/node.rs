@@ -18,7 +18,7 @@ use crate::listener::{Registration, dispatch};
 
 use crate::spa::{pod::Pod, spa_interface_call_method};
 use crate::{
-	proxy::{Listener, Proxy, ProxyT},
+	proxy::{Listener, Proxy},
 	types::ObjectType,
 };
 
@@ -107,26 +107,7 @@ impl Node {
 	}
 }
 
-impl ProxyT for Node {
-	fn type_() -> ObjectType {
-		ObjectType::Node
-	}
-
-	fn upcast(self) -> Proxy {
-		self.proxy
-	}
-
-	fn upcast_ref(&self) -> &Proxy {
-		&self.proxy
-	}
-
-	unsafe fn from_proxy_unchecked(proxy: Proxy) -> Self
-	where
-		Self: Sized,
-	{
-		Self { proxy }
-	}
-}
+crate::proxy::impl_proxy_wrapper!(Node, ObjectType::Node);
 
 #[derive(Default)]
 struct ListenerLocalCallbacks {
