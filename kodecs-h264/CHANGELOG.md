@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.3.3...kodecs-h264-v0.4.0) - 2026-12-07
+
+### Added
+
+- *(kodecs-h264)* [**breaking**] decode with no added latency through a unit handle: frames out at their last macroblock, slices decoded as their bytes arrive ([#176](https://github.com/moq-dev/kodecs/pull/176))
+
+### Fixed
+
+- *(kodecs-h264)* refuse pictures output out of POC order ([#179](https://github.com/moq-dev/kodecs/pull/179))
+
+### Other
+
+- *(ci)* pin mbx 2.0.0 ([#190](https://github.com/moq-dev/kodecs/pull/190))
+
+### Changed
+
+- **Breaking:** `Decoder::decode` is gone. `Decoder::unit(tag)` returns a `Decoding` handle that
+  takes a NAL unit whole (`finish_with`) or as its bytes arrive (`push`, then `finish`), and
+  hands out pictures as they become ready (`next_picture`). See [MIGRATE.md](MIGRATE.md).
+- A picture is output at its last macroblock, before its unit ends, and a stream that declares
+  `max_num_reorder_frames` or uses picture order count type 2 is output once it has reordered
+  that much, rather than when the buffer fills. A stream that reorders more than it declares
+  fails with `Error::Order`.
+
 ## [0.3.3](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.3.2...kodecs-h264-v0.3.3) - 2026-12-05
 
 ### Other

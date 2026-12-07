@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use crate::bindings;
 use crate::va_check;
@@ -14,7 +13,7 @@ use crate::VaError;
 
 /// A `VAImage` libva created, destroyed on drop.
 struct Created {
-	display: Arc<Display>,
+	display: Display,
 	image: bindings::VAImage,
 }
 
@@ -94,7 +93,7 @@ impl Drop for Mapping {
 
 /// Creates a `VAImage` in `format` at `coded_resolution`.
 fn create(
-	display: &Arc<Display>,
+	display: &Display,
 	mut format: bindings::VAImageFormat,
 	coded_resolution: (u32, u32),
 ) -> Result<Created, VaError> {
@@ -111,7 +110,7 @@ fn create(
 		)
 	})?;
 	Ok(Created {
-		display: Arc::clone(display),
+		display: display.clone(),
 		image,
 	})
 }
@@ -179,7 +178,7 @@ impl<'a> Image<'a> {
 		// Safe because `surface` has a valid display handle and ID.
 		va_check(unsafe { bindings::va().vaDeriveImage(surface.display().handle(), surface.id(), &mut image) })?;
 		let created = Created {
-			display: Arc::clone(surface.display()),
+			display: surface.display().clone(),
 			image,
 		};
 
