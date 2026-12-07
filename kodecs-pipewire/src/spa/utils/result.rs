@@ -13,8 +13,19 @@ pub struct SpaResult(i32);
 /// An asynchronous sequence number returned by a SPA component.
 ///
 /// Use [`AsyncSeq::seq`] to retrieve the actual sequence number.
-#[derive(PartialEq, Eq, Copy, Clone)]
+///
+/// Two values are equal when their sequence numbers are, whether or not both carry the
+/// `SPA_ASYNC_BIT` bit: a peer's value may omit it.
+#[derive(Copy, Clone)]
 pub struct AsyncSeq(i32);
+
+impl PartialEq for AsyncSeq {
+	fn eq(&self, other: &Self) -> bool {
+		self.seq() == other.seq()
+	}
+}
+
+impl Eq for AsyncSeq {}
 
 /// A successful result from a SPA method.
 #[derive(Debug, Eq, PartialEq)]
@@ -41,7 +52,8 @@ impl AsyncSeq {
 		async_seq(self.0)
 	}
 
-	/// The raw value, this is the sequence number with the `SPA_ASYNC_BIT` bit set
+	/// The raw value: the sequence number with the `SPA_ASYNC_BIT` bit set, unless built by
+	/// [`AsyncSeq::from_raw`] from a value without it
 	pub fn raw(&self) -> i32 {
 		self.0
 	}
@@ -174,5 +186,6 @@ mod tests {
 		let seq = AsyncSeq::from_raw(7);
 		assert_eq!(seq.raw(), 7);
 		assert_eq!(seq.seq(), 7);
+		assert_eq!(seq, AsyncSeq::from_seq(7));
 	}
 }
