@@ -54,9 +54,10 @@ impl AsyncSeq {
 		Self(res)
 	}
 
-	/// Create a new [`AsyncSeq`] from a raw value having the `SPA_ASYNC_BIT` bit set
+	/// Create a new [`AsyncSeq`] from a raw value, such as a sequence number the daemon sent.
+	///
+	/// The value is taken as-is; it is not checked for the `SPA_ASYNC_BIT` bit, because a peer may omit it.
 	pub fn from_raw(val: i32) -> Self {
-		debug_assert!(is_async(val));
 		Self(val)
 	}
 }
@@ -165,5 +166,13 @@ mod tests {
 		let io: std::io::Error = error.into();
 		assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
 		assert_eq!(io.raw_os_error(), Some(libc::ENOENT));
+	}
+
+	/// A `done` event's sequence number comes from the daemon, which may omit `SPA_ASYNC_BIT`.
+	#[test]
+	fn daemon_sequence_without_async_bit() {
+		let seq = AsyncSeq::from_raw(7);
+		assert_eq!(seq.raw(), 7);
+		assert_eq!(seq.seq(), 7);
 	}
 }
