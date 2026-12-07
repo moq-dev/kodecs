@@ -22,11 +22,12 @@ C libopus 1.6.1 bit for bit, including RFC 8251's vectors, packet loss, and diff
 fuzzing.
 
 The encoder departs from 1.6.1 in one place. When a stereo packet coding several frames
-(over 20 ms in hybrid or CELT, over 60 ms in SILK) starts the delayed switch to mono, 1.6.1
+(over 20 ms in hybrid, over 60 ms in SILK) starts the delayed switch to mono, 1.6.1
 forces mono for the rest of the encoder's life, even across a reset, so a bitrate that drops
 and recovers never codes stereo again. kodecs-opus lets later packets choose their channels
 again, as libopus 1.3.1 did and [xiph/opus#525](https://github.com/xiph/opus/pull/525)
-proposes upstream; the harness checks that its packets match 1.6.1 until the channels differ.
+proposes upstream. Its packets match 1.6.1's up to the latch and may differ after it, mostly
+in channels, though 1.6.1 also stops measuring stereo width, which can change its mode choice.
 
 The `ent-dump` feature prints the encoder's range coder calls, tonality analysis, and CELT
 prefilter state to stderr, for finding where an encode diverges from C libopus.

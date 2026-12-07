@@ -89,6 +89,8 @@ fn multi_frame_packets_recover_stereo() {
 			// The latch is what this checks: if 1.6.1 recovers, the scenario no longer reaches it.
 			assert!(!reference_recovered, "{label}: C libopus 1.6.1 recovered stereo");
 			assert!(ours_recovered, "{label}: kodecs-opus stayed mono");
+			// Holds only while the bitrates stay below where 1.6.1's frozen stereo width changes its
+			// mode choice; past that, mono packets after the latch can differ too.
 			assert_eq!(diverged, Some(recover), "{label}: diverged before the recovery");
 		}
 	}
