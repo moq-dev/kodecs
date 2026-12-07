@@ -177,8 +177,8 @@ mod rtmp_connect_fourccs {
 
 	/// Handles the command in a fresh session, which drops inside the measurement; the packet
 	/// is returned so its free does not count.
-	fn handle((mut session, packet): (ServerSession, Vec<u8>)) -> (Vec<ServerSessionResult>, Vec<u8>) {
-		(session.handle_input(&packet, Duration::ZERO).unwrap(), packet)
+	fn handle((session, packet): (ServerSession, Vec<u8>)) -> (Vec<ServerSessionResult>, Vec<u8>) {
+		(session.handle_input(&packet, Duration::ZERO).unwrap().1, packet)
 	}
 
 	#[bench(args = COUNTS, setup = array_input, items = |count| count)]

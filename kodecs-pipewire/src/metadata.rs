@@ -12,7 +12,7 @@ use crate::listener::{Registration, dispatch};
 
 use crate::spa::spa_interface_call_method;
 use crate::{
-	proxy::{Listener, Proxy, ProxyT},
+	proxy::{Listener, Proxy},
 	types::ObjectType,
 };
 
@@ -22,26 +22,7 @@ pub struct Metadata {
 	proxy: Proxy,
 }
 
-impl ProxyT for Metadata {
-	fn type_() -> ObjectType {
-		ObjectType::Metadata
-	}
-
-	fn upcast(self) -> Proxy {
-		self.proxy
-	}
-
-	fn upcast_ref(&self) -> &Proxy {
-		&self.proxy
-	}
-
-	unsafe fn from_proxy_unchecked(proxy: Proxy) -> Self
-	where
-		Self: Sized,
-	{
-		Self { proxy }
-	}
-}
+crate::proxy::impl_proxy_wrapper!(Metadata, ObjectType::Metadata);
 
 impl Metadata {
 	#[must_use = "Use the builder to register event callbacks"]

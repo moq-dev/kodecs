@@ -1,7 +1,7 @@
 use kodecs_rtmp::amf0::Amf0Value;
 use kodecs_rtmp::sessions::{
-	ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, FourCcSupport, ServerSession,
-	ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
+	ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, FourCcSupport,
+	ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionResult,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -12,7 +12,11 @@ fn connect_result_reports_capabilities_from_a_server_session() {
 	let mut client = ClientSession::new(ClientSessionConfig::new());
 	for result in initial {
 		if let ServerSessionResult::OutboundResponse(packet) = result {
-			client.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+			let (ClientSessionAny::Disconnected(next), _) = client.handle_input(&packet.bytes, Duration::ZERO).unwrap()
+			else {
+				panic!("client should remain Disconnected during server setup");
+			};
+			client = next;
 		}
 	}
 	server.set_connect_response_properties(HashMap::from([
@@ -29,31 +33,25 @@ fn connect_result_reports_capabilities_from_a_server_session() {
 	else {
 		panic!("expected a connect command");
 	};
-	let requests = server.handle_input(&connect.bytes, Duration::from_millis(31)).unwrap();
-	let request_id = requests
-		.into_iter()
-		.find_map(|result| match result {
-			ServerSessionResult::RaisedEvent(ServerSessionEvent::ConnectionRequested { request_id, .. }) => {
-				Some(request_id)
-			}
-			_ => None,
-		})
-		.unwrap();
-	let events: Vec<_> = server
-		.accept_request(request_id, Duration::from_millis(32))
-		.unwrap()
-		.into_iter()
-		.flat_map(|result| match result {
-			ServerSessionResult::OutboundResponse(packet) => {
-				client.handle_input(&packet.bytes, Duration::from_millis(57)).unwrap()
-			}
-			_ => Vec::new(),
-		})
-		.filter_map(|result| match result {
-			ClientSessionResult::RaisedEvent(event) => Some(event),
-			_ => None,
-		})
-		.collect();
+	let (ServerSessionAny::ConnectRequested(server), _requests) =
+		server.handle_input(&connect.bytes, Duration::from_millis(31)).unwrap()
+	else {
+		panic!("server should transition to ConnectRequested");
+	};
+	let (_server, responses) = server.accept_connect(Duration::from_millis(32)).unwrap();
+	let mut client = ClientSessionAny::from(client);
+	let mut events = Vec::new();
+	for result in responses {
+		if let ServerSessionResult::OutboundResponse(packet) = result {
+			let (next, results) = client.handle_input(&packet.bytes, Duration::from_millis(57)).unwrap();
+			client = next;
+			events.extend(results.into_iter().filter_map(|result| match result {
+				ClientSessionResult::RaisedEvent(event) => Some(event),
+				_ => None,
+			}));
+		}
+	}
+	assert!(matches!(client, ClientSessionAny::Connected(_)));
 	assert_eq!(
 		events,
 		[ClientSessionEvent::ConnectionRequestAccepted {

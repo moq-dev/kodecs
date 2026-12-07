@@ -73,14 +73,6 @@ impl Arena {
 		self.bufs[index].as_slice()
 	}
 
-	fn buffer_desc(&self) -> v4l2_buffer {
-		v4l2_buffer {
-			type_: self.buf_type as u32,
-			memory: Memory::Mmap as u32,
-			..unsafe { mem::zeroed() }
-		}
-	}
-
 	fn requestbuffers_desc(&self) -> v4l2_requestbuffers {
 		v4l2_requestbuffers {
 			type_: self.buf_type as u32,
@@ -108,7 +100,7 @@ impl Arena {
 		for index in 0..v4l2_reqbufs.count {
 			let mut v4l2_buf = v4l2_buffer {
 				index,
-				..self.buffer_desc()
+				..super::buffer_desc(self.buf_type)
 			};
 			unsafe {
 				v4l2::ioctl(

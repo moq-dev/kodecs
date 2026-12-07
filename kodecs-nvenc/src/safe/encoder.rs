@@ -229,14 +229,17 @@ impl Encoder {
 			None => std::ptr::null_mut(),
 		};
 
+		let encoder = std::rc::Rc::new(self);
 		Ok(Session {
-			encoder: std::rc::Rc::new(self),
-			width,
-			height,
-			buffer_format,
-			init,
-			config,
-			ended: false,
+			state: super::session::Active::new(std::rc::Rc::clone(&encoder)),
+			inner: Box::new(super::session::SessionInner {
+				encoder,
+				width,
+				height,
+				buffer_format,
+				init,
+				config,
+			}),
 		})
 	}
 }

@@ -64,13 +64,13 @@ fn sessions_discard_dense_script_data_without_materializing_values() {
 				..MessagePayload::new()
 			};
 			let packet = ChunkSerializer::new().serialize(&payload, false, false).unwrap();
-			let (mut server, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+			let (server, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 			let (_, peak) = measure(|| server.handle_input(&packet.bytes, Duration::ZERO).unwrap());
 			assert!(
 				peak <= 4 * length,
 				"listener allocated {peak} bytes for {length} input bytes"
 			);
-			let mut client = ClientSession::new(ClientSessionConfig::new());
+			let client = ClientSession::new(ClientSessionConfig::new());
 			let (_, peak) = measure(|| client.handle_input(&packet.bytes, Duration::ZERO).unwrap());
 			assert!(
 				peak <= 4 * length,

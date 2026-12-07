@@ -22,12 +22,15 @@ impl PictureHEVC {
 	}
 }
 
-/// Wrapper over the `pic_fields` bindgen field in `VAPictureParameterBufferHEVC`.
-pub struct HevcPicFields(bindings::_VAPictureParameterBufferHEVC__bindgen_ty_1);
-
-impl HevcPicFields {
+va_bitfield_wrapper! {
+	/// Wrapper over the `pic_fields` bindgen field in `VAPictureParameterBufferHEVC`.
+	pub struct HevcPicFields(
+		_VAPictureParameterBufferHEVC__bindgen_ty_1,
+		bits: _VAPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1,
+		trailing: 0
+	);
 	/// Creates the bindgen field
-	pub fn new(
+	fields: [
 		chroma_format_idc: u32,
 		separate_colour_plane_flag: u32,
 		pcm_enabled_flag: u32,
@@ -48,46 +51,18 @@ impl HevcPicFields {
 		pcm_loop_filter_disabled_flag: u32,
 		no_pic_reordering_flag: u32,
 		no_bi_pred_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			chroma_format_idc,
-			separate_colour_plane_flag,
-			pcm_enabled_flag,
-			scaling_list_enabled_flag,
-			transform_skip_enabled_flag,
-			amp_enabled_flag,
-			strong_intra_smoothing_enabled_flag,
-			sign_data_hiding_enabled_flag,
-			constrained_intra_pred_flag,
-			cu_qp_delta_enabled_flag,
-			weighted_pred_flag,
-			weighted_bipred_flag,
-			transquant_bypass_enabled_flag,
-			tiles_enabled_flag,
-			entropy_coding_sync_enabled_flag,
-			pps_loop_filter_across_slices_enabled_flag,
-			loop_filter_across_tiles_enabled_flag,
-			pcm_loop_filter_disabled_flag,
-			no_pic_reordering_flag,
-			no_bi_pred_flag,
-			0,
-		);
-
-		Self(bindings::_VAPictureParameterBufferHEVC__bindgen_ty_1 {
-			bits: bindings::_VAPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
+	]
 }
 
-/// Wrapper over the `slice_parsing_fields` bindgen field in `VAPictureParameterBufferHEVC`.
-pub struct HevcSliceParsingFields(bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2);
-
-impl HevcSliceParsingFields {
+va_bitfield_wrapper! {
+	/// Wrapper over the `slice_parsing_fields` bindgen field in `VAPictureParameterBufferHEVC`.
+	pub struct HevcSliceParsingFields(
+		_VAPictureParameterBufferHEVC__bindgen_ty_2,
+		bits: _VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1,
+		trailing: 0
+	);
 	/// Creates the bindgen field
-	pub fn new(
+	fields: [
 		lists_modification_present_flag: u32,
 		long_term_ref_pics_present_flag: u32,
 		sps_temporal_mvp_enabled_flag: u32,
@@ -102,32 +77,7 @@ impl HevcSliceParsingFields {
 		rap_pic_flag: u32,
 		idr_pic_flag: u32,
 		intra_pic_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1::new_bitfield_1(
-			lists_modification_present_flag,
-			long_term_ref_pics_present_flag,
-			sps_temporal_mvp_enabled_flag,
-			cabac_init_present_flag,
-			output_flag_present_flag,
-			dependent_slice_segments_enabled_flag,
-			pps_slice_chroma_qp_offsets_present_flag,
-			sample_adaptive_offset_enabled_flag,
-			deblocking_filter_override_enabled_flag,
-			pps_disable_deblocking_filter_flag,
-			slice_segment_header_extension_present_flag,
-			rap_pic_flag,
-			idr_pic_flag,
-			intra_pic_flag,
-			0,
-		);
-
-		Self(bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2 {
-			bits: bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
+	]
 }
 
 /// A wrapper over `VAPictureParameterBufferHEVC` FFI type
@@ -232,12 +182,15 @@ impl PictureParameterBufferHEVC {
 	}
 }
 
-/// Wrapper over the `long_slice_flags` bindgen field in `VASliceParameterBufferHEVC`.
-pub struct HevcLongSliceFlags(bindings::_VASliceParameterBufferHEVC__bindgen_ty_1);
-
-impl HevcLongSliceFlags {
+va_bitfield_wrapper! {
+	/// Wrapper over the `long_slice_flags` bindgen field in `VASliceParameterBufferHEVC`.
+	pub struct HevcLongSliceFlags(
+		_VASliceParameterBufferHEVC__bindgen_ty_1,
+		fields: _VASliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1,
+		trailing: 0
+	);
 	/// Creates the bindgen field
-	pub fn new(
+	fields: [
 		last_slice_of_pic: u32,
 		dependent_slice_segment_flag: u32,
 		slice_type: u32,
@@ -250,30 +203,7 @@ impl HevcLongSliceFlags {
 		slice_deblocking_filter_disabled_flag: u32,
 		collocated_from_l0_flag: u32,
 		slice_loop_filter_across_slices_enabled_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VASliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			last_slice_of_pic,
-			dependent_slice_segment_flag,
-			slice_type,
-			color_plane_id,
-			slice_sao_luma_flag,
-			slice_sao_chroma_flag,
-			mvd_l1_zero_flag,
-			cabac_init_flag,
-			slice_temporal_mvp_enabled_flag,
-			slice_deblocking_filter_disabled_flag,
-			collocated_from_l0_flag,
-			slice_loop_filter_across_slices_enabled_flag,
-			0,
-		);
-
-		Self(bindings::_VASliceParameterBufferHEVC__bindgen_ty_1 {
-			fields: bindings::_VASliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
+	]
 }
 
 /// A wrapper over `VASliceParameterBufferHEVC` FFI type
@@ -392,10 +322,13 @@ impl IQMatrixBufferHEVC {
 	}
 }
 
-pub struct HEVCEncSeqFields(bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_1);
-
-impl HEVCEncSeqFields {
-	pub fn new(
+va_bitfield_wrapper! {
+	pub struct HEVCEncSeqFields(
+		_VAEncSequenceParameterBufferHEVC__bindgen_ty_1,
+		bits: _VAEncSequenceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1,
+		trailing: Default::default()
+	);
+	fields: [
 		chroma_format_idc: u32,
 		separate_colour_plane_flag: u32,
 		bit_depth_luma_minus8: u32,
@@ -409,52 +342,19 @@ impl HEVCEncSeqFields {
 		sps_temporal_mvp_enabled_flag: u32,
 		low_delay_seq: u32,
 		hierachical_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			chroma_format_idc,
-			separate_colour_plane_flag,
-			bit_depth_luma_minus8,
-			bit_depth_chroma_minus8,
-			scaling_list_enabled_flag,
-			strong_intra_smoothing_enabled_flag,
-			amp_enabled_flag,
-			sample_adaptive_offset_enabled_flag,
-			pcm_enabled_flag,
-			pcm_loop_filter_disabled_flag,
-			sps_temporal_mvp_enabled_flag,
-			low_delay_seq,
-			hierachical_flag,
-			Default::default(),
-		);
-
-		Self(bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_1 {
-			bits: bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
+	]
 }
 
 #[derive(Default)]
 pub struct HevcEncVuiFields(bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_2);
 
-pub struct HevcEncSeqSccFields(bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_3);
-
-impl HevcEncSeqSccFields {
-	pub fn new(palette_mode_enabled_flag: u32) -> Self {
-		let _bitfield_1 = bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_3__bindgen_ty_1::new_bitfield_1(
-			palette_mode_enabled_flag,
-			Default::default(),
-		);
-
-		Self(bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_3 {
-			bits: bindings::_VAEncSequenceParameterBufferHEVC__bindgen_ty_3__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
+va_bitfield_wrapper! {
+	pub struct HevcEncSeqSccFields(
+		_VAEncSequenceParameterBufferHEVC__bindgen_ty_3,
+		bits: _VAEncSequenceParameterBufferHEVC__bindgen_ty_3__bindgen_ty_1,
+		trailing: Default::default()
+	);
+	fields: [palette_mode_enabled_flag: u32]
 }
 
 pub struct EncSequenceParameterBufferHEVC(Box<bindings::VAEncSequenceParameterBufferHEVC>);
@@ -538,10 +438,13 @@ impl EncSequenceParameterBufferHEVC {
 	}
 }
 
-pub struct HEVCEncPicFields(bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_1);
-
-impl HEVCEncPicFields {
-	pub fn new(
+va_bitfield_wrapper! {
+	pub struct HEVCEncPicFields(
+		_VAEncPictureParameterBufferHEVC__bindgen_ty_1,
+		bits: _VAEncPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1,
+		trailing: Default::default()
+	);
+	fields: [
 		idr_pic_flag: u32,
 		coding_type: u32,
 		reference_pic_flag: u32,
@@ -561,55 +464,16 @@ impl HEVCEncPicFields {
 		screen_content_flag: u32,
 		enable_gpu_weighted_prediction: u32,
 		no_output_of_prior_pics_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			idr_pic_flag,
-			coding_type,
-			reference_pic_flag,
-			dependent_slice_segments_enabled_flag,
-			sign_data_hiding_enabled_flag,
-			constrained_intra_pred_flag,
-			transform_skip_enabled_flag,
-			cu_qp_delta_enabled_flag,
-			weighted_pred_flag,
-			weighted_bipred_flag,
-			transquant_bypass_enabled_flag,
-			tiles_enabled_flag,
-			entropy_coding_sync_enabled_flag,
-			loop_filter_across_tiles_enabled_flag,
-			pps_loop_filter_across_slices_enabled_flag,
-			scaling_list_data_present_flag,
-			screen_content_flag,
-			enable_gpu_weighted_prediction,
-			no_output_of_prior_pics_flag,
-			Default::default(),
-		);
-
-		Self(bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_1 {
-			bits: bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
+	]
 }
 
-pub struct HevcEncPicSccFields(bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_2);
-
-impl HevcEncPicSccFields {
-	pub fn new(pps_curr_pic_ref_enabled_flag: u16) -> Self {
-		let _bitfield_1 = bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1::new_bitfield_1(
-			pps_curr_pic_ref_enabled_flag,
-			Default::default(),
-		);
-
-		Self(bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_2 {
-			bits: bindings::_VAEncPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
+va_bitfield_wrapper! {
+	pub struct HevcEncPicSccFields(
+		_VAEncPictureParameterBufferHEVC__bindgen_ty_2,
+		bits: _VAEncPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1,
+		trailing: Default::default()
+	);
+	fields: [pps_curr_pic_ref_enabled_flag: u16]
 }
 
 pub struct EncPictureParameterBufferHEVC(Box<bindings::VAEncPictureParameterBufferHEVC>);
@@ -685,10 +549,13 @@ impl EncPictureParameterBufferHEVC {
 	}
 }
 
-pub struct HevcEncSliceFields(bindings::_VAEncSliceParameterBufferHEVC__bindgen_ty_1);
-
-impl HevcEncSliceFields {
-	pub fn new(
+va_bitfield_wrapper! {
+	pub struct HevcEncSliceFields(
+		_VAEncSliceParameterBufferHEVC__bindgen_ty_1,
+		bits: _VAEncSliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1,
+		padding: __bindgen_padding_0
+	);
+	fields: [
 		last_slice_of_pic_flag: u32,
 		dependent_slice_segment_flag: u32,
 		colour_plane_id: u32,
@@ -701,30 +568,7 @@ impl HevcEncSliceFields {
 		slice_deblocking_filter_disabled_flag: u32,
 		slice_loop_filter_across_slices_enabled_flag: u32,
 		collocated_from_l0_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAEncSliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			last_slice_of_pic_flag,
-			dependent_slice_segment_flag,
-			colour_plane_id,
-			slice_temporal_mvp_enabled_flag,
-			slice_sao_luma_flag,
-			slice_sao_chroma_flag,
-			num_ref_idx_active_override_flag,
-			mvd_l1_zero_flag,
-			cabac_init_flag,
-			slice_deblocking_filter_disabled_flag,
-			slice_loop_filter_across_slices_enabled_flag,
-			collocated_from_l0_flag,
-		);
-
-		Self(bindings::_VAEncSliceParameterBufferHEVC__bindgen_ty_1 {
-			bits: bindings::_VAEncSliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-				__bindgen_padding_0: Default::default(),
-			},
-		})
-	}
+	]
 }
 
 pub struct EncSliceParameterBufferHEVC(Box<bindings::VAEncSliceParameterBufferHEVC>);

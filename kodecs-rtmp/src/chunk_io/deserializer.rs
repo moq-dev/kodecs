@@ -23,9 +23,7 @@ const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 /// chunks, so any chunks missing from the stream may cause deserialization errors.
 pub struct ChunkDeserializer {
 	max_chunk_size: usize,
-	current_header_format: ChunkHeaderFormat,
-	current_header: ChunkHeader,
-	current_stage: ParseStage,
+	stage: ParseStage,
 	assemblies: HashMap<u32, Assembly>,
 	assembly_bytes: usize,
 	buffer: BytesMut,
@@ -38,20 +36,25 @@ struct Assembly {
 	length: usize,
 }
 
-enum ParseStage {
-	Csid,
-	InitialTimestamp,
-	MessageLength,
-	MessageTypeId,
-	MessageStreamId,
-	MessagePayload,
-	ExtendedTimestamp,
+struct PendingHeader {
+	format: ChunkHeaderFormat,
+	header: ChunkHeader,
 }
 
-#[derive(Eq, PartialEq, Debug)]
-enum ParseStageResult {
-	Success,
-	NotEnoughBytes,
+enum ParseStage {
+	Csid,
+	InitialTimestamp(PendingHeader),
+	MessageLength(PendingHeader),
+	MessageTypeId(PendingHeader),
+	MessageStreamId(PendingHeader),
+	ExtendedTimestamp(PendingHeader),
+	MessagePayload(ChunkHeader),
+}
+
+enum StageStep {
+	Advance(ParseStage),
+	Wait(ParseStage),
+	Complete(MessagePayload),
 }
 
 impl Default for ChunkDeserializer {
@@ -68,9 +71,7 @@ impl ChunkDeserializer {
 	pub fn new() -> ChunkDeserializer {
 		ChunkDeserializer {
 			max_chunk_size: INITIAL_MAX_CHUNK_SIZE,
-			current_header_format: ChunkHeaderFormat::Full,
-			current_header: ChunkHeader::new(),
-			current_stage: ParseStage::Csid,
+			stage: ParseStage::Csid,
 			buffer: BytesMut::with_capacity(4096),
 			previous_headers: HashMap::new(),
 			assemblies: HashMap::new(),
@@ -169,19 +170,24 @@ impl ChunkDeserializer {
 		self.buffer.extend_from_slice(bytes);
 
 		loop {
-			let mut complete_message = None;
-			let result = match self.current_stage {
-				ParseStage::Csid => self.form_header()?,
-				ParseStage::InitialTimestamp => self.get_initial_timestamp(),
-				ParseStage::MessageLength => self.get_message_length(),
-				ParseStage::MessageTypeId => self.get_message_type_id(),
-				ParseStage::MessageStreamId => self.get_message_stream_id(),
-				ParseStage::ExtendedTimestamp => self.get_extended_timestamp()?,
-				ParseStage::MessagePayload => self.get_message_data(&mut complete_message)?,
+			let stage = mem::replace(&mut self.stage, ParseStage::Csid);
+			let step = match stage {
+				ParseStage::Csid => self.parse_csid()?,
+				ParseStage::InitialTimestamp(pending) => self.parse_initial_timestamp(pending),
+				ParseStage::MessageLength(pending) => self.parse_message_length(pending),
+				ParseStage::MessageTypeId(pending) => self.parse_message_type_id(pending),
+				ParseStage::MessageStreamId(pending) => self.parse_message_stream_id(pending),
+				ParseStage::ExtendedTimestamp(pending) => self.parse_extended_timestamp(pending)?,
+				ParseStage::MessagePayload(header) => self.parse_message_data(header)?,
 			};
 
-			if result == ParseStageResult::NotEnoughBytes || complete_message.is_some() {
-				return Ok(complete_message);
+			match step {
+				StageStep::Advance(next) => self.stage = next,
+				StageStep::Wait(same) => {
+					self.stage = same;
+					return Ok(None);
+				}
+				StageStep::Complete(payload) => return Ok(Some(payload)),
 			}
 		}
 	}
@@ -255,21 +261,21 @@ impl ChunkDeserializer {
 		}
 	}
 
-	fn form_header(&mut self) -> Result<ParseStageResult, ChunkDeserializationError> {
+	fn parse_csid(&mut self) -> Result<StageStep, ChunkDeserializationError> {
 		if self.buffer.is_empty() {
-			return Ok(ParseStageResult::NotEnoughBytes);
+			return Ok(StageStep::Wait(ParseStage::Csid));
 		}
 
-		self.current_header_format = get_format(self.buffer[0]);
+		let format = get_format(self.buffer[0]);
 		let Some((csid, next_index)) = get_csid(&self.buffer) else {
-			return Ok(ParseStageResult::NotEnoughBytes);
+			return Ok(StageStep::Wait(ParseStage::Csid));
 		};
 
 		if !self.previous_headers.contains_key(&csid) && self.previous_headers.len() >= MAX_CHUNK_STREAMS {
 			return Err(ChunkDeserializationError::ChunkStreamLimit);
 		}
 
-		self.current_header = match self.current_header_format {
+		let header = match format {
 			ChunkHeaderFormat::Full => {
 				let mut new_header = ChunkHeader::new();
 				new_header.chunk_stream_id = csid;
@@ -283,129 +289,117 @@ impl ChunkDeserializer {
 		};
 
 		let _ = self.buffer.split_to(next_index);
-		self.current_stage = ParseStage::InitialTimestamp;
-		Ok(ParseStageResult::Success)
+		Ok(StageStep::Advance(ParseStage::InitialTimestamp(PendingHeader {
+			format,
+			header,
+		})))
 	}
 
-	fn get_initial_timestamp(&mut self) -> ParseStageResult {
-		if self.current_header_format == ChunkHeaderFormat::Empty {
+	fn parse_initial_timestamp(&mut self, mut pending: PendingHeader) -> StageStep {
+		if pending.format == ChunkHeaderFormat::Empty {
 			// Some encoders send an empty header after a type 1 header due to a message split
 			// across multiple chunks.  We need to be careful *NOT* to apply the delta to each
 			// type 3 chunk that's trying to serve a single message, otherwise timestamps will
 			// get out of control.
-			if !self.assemblies.contains_key(&self.current_header.chunk_stream_id) {
+			if !self.assemblies.contains_key(&pending.header.chunk_stream_id) {
 				// Apply the inherited delta once, when this CSID starts a message.
-				self.current_header.timestamp = self.current_header.timestamp + self.current_header.timestamp_field;
+				pending.header.timestamp = pending.header.timestamp + pending.header.timestamp_field;
 			}
 
-			self.current_stage = ParseStage::MessageLength;
-			return ParseStageResult::Success;
+			return StageStep::Advance(ParseStage::MessageLength(pending));
 		}
 
 		let Ok(timestamp) = self.buffer.try_get_uint(3) else {
-			return ParseStageResult::NotEnoughBytes;
+			return StageStep::Wait(ParseStage::InitialTimestamp(pending));
 		};
 		let timestamp = timestamp as u32;
 
-		if self.current_header_format == ChunkHeaderFormat::Full {
-			self.current_header.timestamp.set(timestamp);
+		if pending.format == ChunkHeaderFormat::Full {
+			pending.header.timestamp.set(timestamp);
 		} else {
 			// Non full headers are deltas only
-			self.current_header.timestamp = self.current_header.timestamp + timestamp;
+			pending.header.timestamp = pending.header.timestamp + timestamp;
 		}
 
-		//apply the timestamp field
-		self.current_header.timestamp_field = timestamp;
+		// apply the timestamp field
+		pending.header.timestamp_field = timestamp;
 
-		self.current_stage = ParseStage::MessageLength;
-		ParseStageResult::Success
+		StageStep::Advance(ParseStage::MessageLength(pending))
 	}
 
-	fn get_message_length(&mut self) -> ParseStageResult {
-		if self.current_header_format == ChunkHeaderFormat::TimeDeltaOnly
-			|| self.current_header_format == ChunkHeaderFormat::Empty
-		{
-			self.current_stage = ParseStage::MessageTypeId;
-			return ParseStageResult::Success;
+	fn parse_message_length(&mut self, mut pending: PendingHeader) -> StageStep {
+		if matches!(
+			pending.format,
+			ChunkHeaderFormat::TimeDeltaOnly | ChunkHeaderFormat::Empty
+		) {
+			return StageStep::Advance(ParseStage::MessageTypeId(pending));
 		}
 
 		let Ok(length) = self.buffer.try_get_uint(3) else {
-			return ParseStageResult::NotEnoughBytes;
+			return StageStep::Wait(ParseStage::MessageLength(pending));
 		};
-		let length = length as u32;
-
-		self.current_header.message_length = length;
-		self.current_stage = ParseStage::MessageTypeId;
-		ParseStageResult::Success
+		pending.header.message_length = length as u32;
+		StageStep::Advance(ParseStage::MessageTypeId(pending))
 	}
 
-	fn get_message_type_id(&mut self) -> ParseStageResult {
-		if self.current_header_format == ChunkHeaderFormat::TimeDeltaOnly
-			|| self.current_header_format == ChunkHeaderFormat::Empty
-		{
-			self.current_stage = ParseStage::MessageStreamId;
-			return ParseStageResult::Success;
+	fn parse_message_type_id(&mut self, mut pending: PendingHeader) -> StageStep {
+		if matches!(
+			pending.format,
+			ChunkHeaderFormat::TimeDeltaOnly | ChunkHeaderFormat::Empty
+		) {
+			return StageStep::Advance(ParseStage::MessageStreamId(pending));
 		}
 
 		let Ok(type_id) = self.buffer.try_get_u8() else {
-			return ParseStageResult::NotEnoughBytes;
+			return StageStep::Wait(ParseStage::MessageTypeId(pending));
 		};
-		self.current_header.message_type_id = type_id;
-		self.current_stage = ParseStage::MessageStreamId;
-		ParseStageResult::Success
+		pending.header.message_type_id = type_id;
+		StageStep::Advance(ParseStage::MessageStreamId(pending))
 	}
 
-	fn get_message_stream_id(&mut self) -> ParseStageResult {
-		if self.current_header_format != ChunkHeaderFormat::Full {
-			self.current_stage = ParseStage::ExtendedTimestamp;
-			return ParseStageResult::Success;
+	fn parse_message_stream_id(&mut self, mut pending: PendingHeader) -> StageStep {
+		if pending.format != ChunkHeaderFormat::Full {
+			return StageStep::Advance(ParseStage::ExtendedTimestamp(pending));
 		}
 
 		let Ok(stream_id) = self.buffer.try_get_u32_le() else {
-			return ParseStageResult::NotEnoughBytes;
+			return StageStep::Wait(ParseStage::MessageStreamId(pending));
 		};
-
-		self.current_header.message_stream_id = stream_id;
-		self.current_stage = ParseStage::ExtendedTimestamp;
-		ParseStageResult::Success
+		pending.header.message_stream_id = stream_id;
+		StageStep::Advance(ParseStage::ExtendedTimestamp(pending))
 	}
 
-	fn get_extended_timestamp(&mut self) -> Result<ParseStageResult, ChunkDeserializationError> {
-		if self.current_header.timestamp_field < MAX_INITIAL_TIMESTAMP {
-			self.current_stage = ParseStage::MessagePayload;
-			return Ok(ParseStageResult::Success);
+	fn parse_extended_timestamp(&mut self, mut pending: PendingHeader) -> Result<StageStep, ChunkDeserializationError> {
+		if pending.header.timestamp_field < MAX_INITIAL_TIMESTAMP {
+			return Ok(StageStep::Advance(ParseStage::MessagePayload(pending.header)));
 		}
 
 		let Ok(timestamp) = self.buffer.try_get_u32() else {
-			return Ok(ParseStageResult::NotEnoughBytes);
+			return Ok(StageStep::Wait(ParseStage::ExtendedTimestamp(pending)));
 		};
 
 		// A continuation's type 3 timestamp does not advance the message timestamp.
-		if self.current_header_format == ChunkHeaderFormat::Full {
-			self.current_header.timestamp.set(timestamp);
-		} else if !self.assemblies.contains_key(&self.current_header.chunk_stream_id) {
+		if pending.format == ChunkHeaderFormat::Full {
+			pending.header.timestamp.set(timestamp);
+		} else if !self.assemblies.contains_key(&pending.header.chunk_stream_id) {
 			// Since we already added the MAX_INITIAL_TIMESTAMP to the timestamp, only add the delta difference
 			let delta = timestamp
 				.checked_sub(MAX_INITIAL_TIMESTAMP)
 				.ok_or(ChunkDeserializationError::InvalidExtendedTimestamp { timestamp })?;
-			self.current_header.timestamp = self.current_header.timestamp + delta;
+			pending.header.timestamp = pending.header.timestamp + delta;
 		}
 
-		self.current_stage = ParseStage::MessagePayload;
-		Ok(ParseStageResult::Success)
+		Ok(StageStep::Advance(ParseStage::MessagePayload(pending.header)))
 	}
 
-	fn get_message_data(
-		&mut self,
-		message_to_return: &mut Option<MessagePayload>,
-	) -> Result<ParseStageResult, ChunkDeserializationError> {
-		let csid = self.current_header.chunk_stream_id;
-		let length = self.current_header.message_length as usize;
+	fn parse_message_data(&mut self, header: ChunkHeader) -> Result<StageStep, ChunkDeserializationError> {
+		let csid = header.chunk_stream_id;
+		let length = header.message_length as usize;
 		if let Some(assembly) = self.assemblies.get(&csid) {
 			if assembly.length != length
-				|| assembly.payload.type_id != self.current_header.message_type_id
-				|| assembly.payload.message_stream_id != self.current_header.message_stream_id
-				|| assembly.payload.timestamp != self.current_header.timestamp
+				|| assembly.payload.type_id != header.message_type_id
+				|| assembly.payload.message_stream_id != header.message_stream_id
+				|| assembly.payload.timestamp != header.timestamp
 			{
 				return Err(ChunkDeserializationError::InconsistentMessage { csid });
 			}
@@ -418,9 +412,9 @@ impl ChunkDeserializer {
 				csid,
 				Assembly {
 					payload: MessagePayload {
-						timestamp: self.current_header.timestamp,
-						type_id: self.current_header.message_type_id,
-						message_stream_id: self.current_header.message_stream_id,
+						timestamp: header.timestamp,
+						type_id: header.message_type_id,
+						message_stream_id: header.message_stream_id,
 						..MessagePayload::new()
 					},
 					data: BytesMut::with_capacity(length),
@@ -433,24 +427,26 @@ impl ChunkDeserializer {
 		let remaining = length - assembly.data.len();
 		let chunk_length = min(remaining, self.max_chunk_size);
 		if self.buffer.len() < chunk_length {
-			return Ok(ParseStageResult::NotEnoughBytes);
+			return Ok(StageStep::Wait(ParseStage::MessagePayload(header)));
 		}
 
 		let bytes = self.buffer.split_to(chunk_length);
 		assembly.data.extend_from_slice(&bytes);
-		if assembly.data.len() == length {
+		let complete_message = if assembly.data.len() == length {
 			let mut assembly = self.assemblies.remove(&csid).unwrap();
 			self.assembly_bytes -= assembly.length;
 			assembly.payload.data = assembly.data.freeze();
-			*message_to_return = Some(assembly.payload);
-		}
+			Some(assembly.payload)
+		} else {
+			None
+		};
 
 		// This completes the current chunk, so cycle the header into the map and start a new one
-		let current_header = mem::replace(&mut self.current_header, ChunkHeader::new());
-		self.previous_headers
-			.insert(current_header.chunk_stream_id, current_header);
-		self.current_stage = ParseStage::Csid;
-		Ok(ParseStageResult::Success)
+		self.previous_headers.insert(csid, header);
+		Ok(match complete_message {
+			Some(payload) => StageStep::Complete(payload),
+			None => StageStep::Advance(ParseStage::Csid),
+		})
 	}
 }
 
@@ -776,8 +772,8 @@ mod tests {
 			ClientSession, ClientSessionConfig, ClientSessionResult, ServerSession, ServerSessionConfig,
 			ServerSessionResult,
 		};
-		let (mut server, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
-		let mut client = ClientSession::new(ClientSessionConfig::new());
+		let (server, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		let client = ClientSession::new(ClientSessionConfig::new());
 		let a = form_type_0_chunk(6, 100, 11, 99, &[0xa1; 200], 128);
 		let b = form_type_0_chunk(4, 200, 22, 99, &[0xb2; 200], 128);
 		let abort = form_type_0_chunk(2, 0, 0, 2, &6u32.to_be_bytes(), 128);
@@ -798,8 +794,8 @@ mod tests {
 				data: bytes::Bytes::from(vec![0xb2; 200]),
 			},
 		];
-		let server_results = server.handle_input(&bytes, Duration::ZERO).unwrap();
-		let client_results = client.handle_input(&bytes, Duration::ZERO).unwrap();
+		let (server, server_results) = server.handle_input(&bytes, Duration::ZERO).unwrap();
+		let (client, client_results) = client.handle_input(&bytes, Duration::ZERO).unwrap();
 		let server_payloads: Vec<_> = server_results
 			.into_iter()
 			.map(|result| match result {
@@ -816,8 +812,8 @@ mod tests {
 			.collect();
 		assert_eq!(server_payloads, expected);
 		assert_eq!(client_payloads, expected);
-		assert!(server.handle_input(&[], Duration::ZERO).unwrap().is_empty());
-		assert!(client.handle_input(&[], Duration::ZERO).unwrap().is_empty());
+		assert!(server.handle_input(&[], Duration::ZERO).unwrap().1.is_empty());
+		assert!(client.handle_input(&[], Duration::ZERO).unwrap().1.is_empty());
 	}
 
 	#[test]

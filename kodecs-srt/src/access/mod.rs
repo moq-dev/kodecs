@@ -105,51 +105,40 @@ impl FromStr for AccessControlEntry {
 	}
 }
 
-impl Display for ConnectionType {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		match self {
-			ConnectionType::Stream => write!(f, "stream"),
-			ConnectionType::File => write!(f, "file"),
-			ConnectionType::Auth => write!(f, "auth"),
+macro_rules! string_enum {
+	($ty:ident { $($variant:ident => $text:literal),* $(,)? }) => {
+		impl Display for $ty {
+			fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+				match self {
+					$(Self::$variant => f.write_str($text),)*
+				}
+			}
 		}
-	}
+
+		impl FromStr for $ty {
+			type Err = ();
+
+			fn from_str(s: &str) -> Result<Self, Self::Err> {
+				match s {
+					$($text => Ok(Self::$variant),)*
+					_ => Err(()),
+				}
+			}
+		}
+	};
 }
 
-impl FromStr for ConnectionType {
-	type Err = ();
+string_enum!(ConnectionType {
+	Stream => "stream",
+	File => "file",
+	Auth => "auth",
+});
 
-	fn from_str(s: &str) -> Result<Self, Self::Err> {
-		match s {
-			"stream" => Ok(ConnectionType::Stream),
-			"file" => Ok(ConnectionType::File),
-			"auth" => Ok(ConnectionType::Auth),
-			_ => Err(()),
-		}
-	}
-}
-
-impl Display for ConnectionMode {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		match self {
-			ConnectionMode::Request => write!(f, "request"),
-			ConnectionMode::Publish => write!(f, "publish"),
-			ConnectionMode::Bidirectional => write!(f, "bidirectional"),
-		}
-	}
-}
-
-impl FromStr for ConnectionMode {
-	type Err = ();
-
-	fn from_str(s: &str) -> Result<Self, Self::Err> {
-		match s {
-			"request" => Ok(ConnectionMode::Request),
-			"publish" => Ok(ConnectionMode::Publish),
-			"bidirectional" => Ok(ConnectionMode::Bidirectional),
-			_ => Err(()),
-		}
-	}
-}
+string_enum!(ConnectionMode {
+	Request => "request",
+	Publish => "publish",
+	Bidirectional => "bidirectional",
+});
 
 impl TryFrom<AccessControlEntry> for StandardAccessControlEntry {
 	type Error = ();
