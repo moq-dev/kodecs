@@ -13,6 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(kodecs-alsa)* [**breaking**] ship 0.2 with a trimmed API, fallible state readers, and an opaque LoadError ([#182](https://github.com/moq-dev/kodecs/pull/182))
 
+### Changed
+
+- **Breaking:** `PCM::open`, `Ctl::open`, and `HintIter::new` take a `&CStr`; their `&str`
+  duplicates `PCM::new`, `Ctl::new`, and `HintIter::new_str` are gone, with
+  `impl From<NulError> for Error`. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** `PCM::state`, `Status::get_state`, and `Info::get_stream` return `Result`, with
+  `Error::Alsa(func, ENOTSUP)` for a value the crate doesn't know, instead of panicking.
+- **Breaking:** `LoadError` is an opaque struct instead of `Arc<libloading::Error>`.
+
+### Removed
+
+- **Breaking:** `Direction::input()`, `Direction::output()`, `PCM::state_raw()`, and the
+  `config` module (`update`, `update_free_global`). See [MIGRATE.md](MIGRATE.md).
+
 ## [0.1.1](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.1.0...kodecs-alsa-v0.1.1) - 2026-12-05
 
 ### Other

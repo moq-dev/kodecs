@@ -13,6 +13,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(kodecs-srt)* [**breaking**] ship 0.3 without always-zero stats and unread options ([#183](https://github.com/moq-dev/kodecs/pull/183))
 
+### Changed
+
+- **Breaking:** `caller::Connect::handle_tick` takes no arguments.
+
+### Removed
+
+- **Breaking:** options the crate never read: `options::Connect` and `SocketOptions::connect`,
+  with `OptionsError::{InvalidIpTtl, UdpReceiveBufferTooLarge, UdpSenderBufferTooLarge}`,
+  `options::Receiver::{reorder_tolerance_max, drift_tracer}`, and
+  `options::Sender::intensive_retransmission`. UDP buffers larger than the flow window no
+  longer fail validation. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** statistics that were always zero: 17 `SocketStatistics` fields and
+  `ListenerStatistics::{rx_bytes, tx_bytes, delegated_bytes, cx_accepted}`. See
+  [MIGRATE.md](MIGRATE.md) for the list.
+
 ## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.2.1...kodecs-srt-v0.2.2) - 2026-12-05
 
 ### Other
