@@ -4,6 +4,34 @@
 use crate::decode::tables::{NORM_CLASS, ZIGZAG};
 use crate::decode::transform::hadamard4;
 
+/// The 4-point Hadamard butterflies of `s`, each element a lane: the sums and differences
+/// [`satd4x4`] and [`satd16x16`] take whole rows and columns at a time.
+#[inline(always)]
+fn hadamard<T: Copy + std::ops::Add<Output = T> + std::ops::Sub<Output = T>>(s: [T; 4]) -> [T; 4] {
+	let (t0, t1, t2, t3) = (s[0] + s[1], s[0] - s[1], s[2] + s[3], s[2] - s[3]);
+	[t0 + t2, t1 + t3, t0 - t2, t1 - t3]
+}
+
+/// Lanes of [`satd16x16`]: one per 4x4 block.
+#[derive(Clone, Copy)]
+struct Lanes([i16; 16]);
+
+impl std::ops::Add for Lanes {
+	type Output = Self;
+	#[inline(always)]
+	fn add(self, other: Self) -> Self {
+		Self(std::array::from_fn(|i| self.0[i] + other.0[i]))
+	}
+}
+
+impl std::ops::Sub for Lanes {
+	type Output = Self;
+	#[inline(always)]
+	fn sub(self, other: Self) -> Self {
+		Self(std::array::from_fn(|i| self.0[i] - other.0[i]))
+	}
+}
+
 /// The quantization multipliers by `qP % 6` and coefficient class, as `NORM_CLASS` numbers
 /// them: `2^15 / (LevelScale4x4 / 16)` scaled by the core transform's norms, so that a level
 /// times the decoder's scale gives back the coefficient.
@@ -138,14 +166,44 @@ pub fn sad16x16(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) 
 /// The sum of absolute Hadamard-transformed differences of a 4x4 block, halved: a closer
 /// estimate of the bits a residual costs than its plain sum of absolute differences.
 pub fn satd4x4(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> u32 {
-	let mut d = [0i32; 16];
-	for y in 0..4 {
-		for x in 0..4 {
-			d[4 * y + x] = i32::from(src[y * src_stride + x]) - i32::from(pred[y * pred_stride + x]);
+	let rows: [[i32; 4]; 4] = std::array::from_fn(|y| {
+		let (s, p) = (&src[y * src_stride..][..4], &pred[y * pred_stride..][..4]);
+		hadamard(std::array::from_fn(|x| i32::from(s[x]) - i32::from(p[x])))
+	});
+	let mut sum = 0;
+	for x in 0..4 {
+		for v in hadamard(rows.map(|row| row[x])) {
+			sum += v.unsigned_abs();
 		}
 	}
-	let sum: u32 = hadamard4(&d).iter().map(|v| v.unsigned_abs()).sum();
 	sum.div_ceil(2)
+}
+
+/// The sum of [`satd4x4`] over a 16x16 block's sixteen 4x4 blocks, the transforms run on all
+/// sixteen at once, a block in each lane, so they vectorize.
+pub fn satd16x16(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> u32 {
+	// The differences by position in their 4x4 block, raster, then by block.
+	let mut d = [Lanes([0; 16]); 16];
+	for y in 0..16 {
+		let (s, p) = (&src[y * src_stride..][..16], &pred[y * pred_stride..][..16]);
+		for x in 0..16 {
+			d[4 * (y % 4) + x % 4].0[4 * (y / 4) + x / 4] = i16::from(s[x]) - i16::from(p[x]);
+		}
+	}
+	// At most 16 * 255 in magnitude after both passes, and 16 times that summed: within i16 and
+	// u16.
+	for row in d.as_chunks_mut::<4>().0 {
+		*row = hadamard(*row);
+	}
+	let mut sums = [0u16; 16];
+	for x in 0..4 {
+		for v in hadamard([d[x], d[4 + x], d[8 + x], d[12 + x]]) {
+			for (sum, v) in sums.iter_mut().zip(v.0) {
+				*sum += v.unsigned_abs();
+			}
+		}
+	}
+	sums.iter().map(|&sum| u32::from(sum).div_ceil(2)).sum()
 }
 
 #[cfg(test)]
@@ -255,6 +313,33 @@ mod tests {
 		b[17] = 13;
 		b[255] = 4;
 		assert_eq!(sad16x16(&a, 16, &b, 16), 9);
+	}
+
+	/// Both SATDs sum the absolute values of the spec's Hadamard transform, the 16x16 one block
+	/// by block, including at the extremes.
+	#[test]
+	fn satd_matches_the_transform() {
+		let mut rng = Rng::new(6);
+		for n in 0..500 {
+			let src: Vec<u8> = (0..256).map(|_| rng.below(256) as u8).collect();
+			let pred: Vec<u8> = match n % 3 {
+				0 => (0..256).map(|_| rng.below(256) as u8).collect(),
+				1 => src.iter().map(|&s| if s < 128 { 255 } else { 0 }).collect(),
+				_ => src.iter().map(|&s| s.saturating_add(rng.below(8) as u8)).collect(),
+			};
+			let mut total = 0;
+			for b in 0..16 {
+				let at = 64 * (b / 4) + 4 * (b % 4);
+				let d: [i32; 16] = std::array::from_fn(|i| {
+					let k = at + 16 * (i / 4) + i % 4;
+					i32::from(src[k]) - i32::from(pred[k])
+				});
+				let want = hadamard4(&d).iter().map(|v| v.unsigned_abs()).sum::<u32>().div_ceil(2);
+				assert_eq!(satd4x4(&src[at..], 16, &pred[at..], 16), want);
+				total += want;
+			}
+			assert_eq!(satd16x16(&src, 16, &pred, 16), total);
+		}
 	}
 
 	#[test]

@@ -13,7 +13,7 @@ use crate::decode::transform::{self, FLAT_4X4};
 use crate::syntax::Error;
 
 use super::inter::{Partition, Reference};
-use super::transform::{decimate_score, forward4x4, quant_chroma_dc, quant_luma_dc, quant4x4, satd4x4};
+use super::transform::{decimate_score, forward4x4, quant_chroma_dc, quant_luma_dc, quant4x4, satd4x4, satd16x16};
 
 /// A frame's samples, padded to whole macroblocks by repeating the last column and row.
 #[derive(Debug, Default)]
@@ -39,6 +39,10 @@ pub(super) fn at(plane: &Plane, x: usize, y: usize) -> usize {
 /// SATD of the `w` by `h` block at (`x`, `y`) of plane `index`, the picture's prediction against
 /// the source.
 pub(super) fn satd(src: &Source, plane: &Plane, index: usize, x: usize, y: usize, w: usize, h: usize) -> u32 {
+	if (w, h) == (16, 16) {
+		let pred = &plane.data[at(plane, x, y)..];
+		return satd16x16(src.row(index, x, y), src.strides[index], pred, plane.stride);
+	}
 	let mut sum = 0;
 	for by in (0..h).step_by(4) {
 		for bx in (0..w).step_by(4) {

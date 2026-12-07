@@ -546,7 +546,10 @@ pub(crate) mod tests {
 	/// Encodes `frames` with `config`, decodes the stream with the crate's own decoder, and
 	/// checks every picture against the encoder's reconstruction, bit for bit.
 	fn check(config: Config, frames: &[Frame]) -> Checked {
-		let what = format!("{}x{} at QP {} with {} refs", config.width, config.height, config.qp, config.refs);
+		let what = format!(
+			"{}x{} at QP {} with {} refs",
+			config.width, config.height, config.qp, config.refs
+		);
 		let mut encoder = Encoder::new(config).unwrap();
 		let mut stream = Vec::new();
 		let mut want = Vec::new();
@@ -568,8 +571,12 @@ pub(crate) mod tests {
 			);
 			want.push(samples(std::array::from_fn(|i| recon.plane(i))));
 			checked.worst = checked.worst.min(psnr(&samples(frame.planes()), want.last().unwrap()));
-			checked.intra.push(recon.motion.intra.iter().filter(|&&intra| intra).count());
-			checked.skipped.push(encoder.mbs.skip.iter().filter(|&&skip| skip).count());
+			checked
+				.intra
+				.push(recon.motion.intra.iter().filter(|&&intra| intra).count());
+			checked
+				.skipped
+				.push(encoder.mbs.skip.iter().filter(|&&skip| skip).count());
 			let m = &encoder.reconstruction().motion;
 			checked
 				.motion
@@ -660,15 +667,16 @@ pub(crate) mod tests {
 				for (n, motion) in checked.motion.iter().enumerate().skip(1) {
 					let found = motion
 						.iter()
-						.filter(|(r, mv)| {
-							(0..2).all(|i| (f64::from(mv[i]) - f64::from(r + 1) * truth[i]).abs() <= 1.0)
-						})
+						.filter(|(r, mv)| (0..2).all(|i| (f64::from(mv[i]) - f64::from(r + 1) * truth[i]).abs() <= 1.0))
 						.count();
 					assert!(found * 4 >= 3 * motion.len(), "{what}: frame {n}: {motion:?}");
 				}
 				// Only content panning in at the right or bottom edge needs intra prediction.
 				for (n, motion) in checked.motion.iter().enumerate().skip(1) {
-					let mut inside = motion.iter().enumerate().filter(|(addr, _)| addr % 6 < 5 && addr / 6 < 3);
+					let mut inside = motion
+						.iter()
+						.enumerate()
+						.filter(|(addr, _)| addr % 6 < 5 && addr / 6 < 3);
 					assert!(inside.all(|(_, m)| m.0 >= 0), "{what}: frame {n}: {motion:?}");
 				}
 			}

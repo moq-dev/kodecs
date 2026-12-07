@@ -1,12 +1,14 @@
 //! P macroblock analysis: `P_Skip` probed first, then a motion search for one 16x16 partition
-//! in each reference picture, then the cheaper of the best vector and Intra 16x16 by SATD, with
-//! no rate-distortion optimization.
+//! in each reference picture, then the cheapest of the best vector, Intra 16x16, and, where
+//! intra looks likely, Intra 4x4 by SATD, with no rate-distortion optimization.
 //!
-//! Live content mostly holds still or pans, so the search starts from the vectors the
-//! neighbours, the motion vector predictor, `P_Skip`, and the co-located macroblock of the last
-//! picture hold, refines the cheapest by SAD with x264's hexagon at full samples until it stops
-//! improving, then by SATD at half and quarter samples, read from half-sample planes each
-//! reference computes once.
+//! Live content mostly holds still or pans, so the search starts from the vectors the motion
+//! vector predictor, `P_Skip`, neighbours A to D, and the last picture's macroblocks here, right,
+//! and below hold, refines the cheapest by SAD with x264's hexagon then a square at full
+//! samples, checks the predictor by SATD, and refines by SATD with a diamond at half and quarter
+//! samples, read from half-sample planes each reference computes once. Skip probes and inter
+//! residuals take x264's inter deadzone and decimation, zeroing blocks whose few small levels
+//! cost more bits than they restore.
 
 use crate::decode::macroblock::{Kind, Mb, raster};
 use crate::decode::mc::{self, Filter, Kernels, PAD, Plane};
@@ -17,7 +19,7 @@ use crate::decode::transform::{self, FLAT_4X4};
 use crate::syntax::Error;
 
 use super::macroblock::{Around, Coder, add, at, residual, ue_bits};
-use super::transform::{decimate_score, quant_chroma_dc, quant4x4, sad16x16, satd4x4};
+use super::transform::{decimate_score, quant_chroma_dc, quant4x4, sad16x16, satd16x16};
 
 /// How far past the picture's edges a searched block may reach, in luma samples, as x264 allows.
 const MARGIN: i32 = 24;
@@ -236,13 +238,7 @@ impl Search<'_> {
 	fn satd(&self, mv: [i32; 2]) -> u32 {
 		let mut pred = [0u8; 256];
 		self.reference.predict(self.x, self.y, mv, &mut pred);
-		let mut sum = 0;
-		for by in (0..16).step_by(4) {
-			for bx in (0..16).step_by(4) {
-				sum += satd4x4(&self.src[by * self.stride + bx..], self.stride, &pred[16 * by + bx..], 16);
-			}
-		}
-		sum + self.bits(mv)
+		satd16x16(self.src, self.stride, &pred, 16) + self.bits(mv)
 	}
 
 	/// Whether the search may choose quarter-sample vector `mv`.
@@ -253,7 +249,7 @@ impl Search<'_> {
 	/// The cheapest vector found from quarter-sample `candidates`, and its SATD cost.
 	fn run(&self, candidates: &[[i32; 2]]) -> (u32, [i32; 2]) {
 		let (min, max) = (self.lo.map(|v| (v + 3).div_euclid(4)), self.hi.map(|v| v.div_euclid(4)));
-		let mut tried = [[0; 2]; 8];
+		let mut tried = [[0; 2]; 10];
 		let mut count = 0;
 		let mut best = (u32::MAX, [0, 0]);
 		for &c in candidates {
@@ -333,19 +329,39 @@ impl Coder<'_> {
 			(4 * (width + MARGIN - 16 - x)).min(hmax),
 			(4 * (height + MARGIN - 16 - y)).min(vmax),
 		];
-		let neighbours = neighbours(&self.pic.motion, &around);
-		// The last picture's motion here; an I picture's is all intra.
-		let colocated = (!self.refs[0].pic.motion.intra[addr]).then(|| {
-			let mv = self.refs[0].pic.motion.mv[addr][0][0];
-			[i32::from(mv[0]), i32::from(mv[1])]
+		// Where to start: the vectors of neighbours A to D, and of the last picture's macroblocks
+		// here, right, and below, as x264 takes them; an I picture's are all intra.
+		let motion = &self.pic.motion;
+		let last = &self.refs[0].pic.motion;
+		let width = self.mbs.width;
+		let spatial = [(around.a, 3), (around.b, 12), (around.c, 12), (around.d, 15)]
+			.map(|(n, blk)| n.map(|n| neighbour(motion, n, blk)).filter(|n| n.0 >= 0).map(|n| n.1));
+		let temporal = [
+			Some(addr),
+			(addr % width + 1 < width).then_some(addr + 1),
+			(addr + width < last.intra.len()).then_some(addr + width),
+		]
+		.map(|n| {
+			n.filter(|&n| !last.intra[n]).map(|n| {
+				let mv = last.mv[n][0][0];
+				[i32::from(mv[0]), i32::from(mv[1])]
+			})
 		});
 		let src = &self.src.planes[0][y0 * self.src.strides[0] + x0..];
 		let mut best = (u32::MAX, 0, [0; 2], [0; 2]);
 		for (r, reference) in self.refs.iter().enumerate() {
-			let mvp = mvp(&self.pic.motion, &around, r as i8);
-			let mut candidates = vec![mvp, skip, [0, 0]];
-			candidates.extend(neighbours.iter().flatten().filter(|n| n.0 >= 0).map(|n| n.1));
-			candidates.extend(colocated);
+			let mvp = mvp(motion, &around, r as i8);
+			let mut candidates = [[0; 2]; 10];
+			let mut count = 0;
+			for c in [Some(mvp), Some(skip), Some([0, 0])]
+				.into_iter()
+				.chain(spatial)
+				.chain(temporal)
+				.flatten()
+			{
+				candidates[count] = c;
+				count += 1;
+			}
 			let search = Search {
 				src,
 				stride: self.src.strides[0],
@@ -357,16 +373,29 @@ impl Coder<'_> {
 				lo,
 				hi,
 			};
-			let (cost, mv) = search.run(&candidates);
+			let (cost, mv) = search.run(&candidates[..count]);
 			let cost = cost + self.lambda * ref_bits(r, self.refs.len());
 			if cost < best.0 {
 				best = (cost, r as u8, mv, mvp);
 			}
 		}
 
-		// Intra where it costs less, I_NxN tried as long as it does, as x264 does.
+		// Intra where it costs less. I_NxN is tried, as long as it does cost less, only where
+		// intra is likely: beside an intra neighbour or co-located macroblock, or where Intra
+		// 16x16 already beats the vector (x264's fast intra decision).
 		let best16 = self.best16(addr);
-		let intra = match self.intra4x4(addr, &around, best.0.min(best16.0))? {
+		let likely = best16.0 < best.0
+			|| self.refs[0].pic.motion.intra[addr]
+			|| [around.a, around.b, around.c, around.d]
+				.into_iter()
+				.flatten()
+				.any(|n| self.pic.motion.intra[n]);
+		let attempt = if likely {
+			self.intra4x4(addr, &around, best.0.min(best16.0))?
+		} else {
+			None
+		};
+		let intra = match attempt {
 			Some(mb) => Some(mb),
 			None if best16.0 < best.0 => Some(self.intra16x16(addr, best16.1)?),
 			None => None,
@@ -387,6 +416,12 @@ impl Coder<'_> {
 	/// Predicts macroblock `addr` from reference `r` displaced by `mv` into the picture, luma
 	/// and chroma, with the decoder's interpolation.
 	fn predict(&mut self, addr: usize, r: u8, mv: [i32; 2]) {
+		self.predict_luma(addr, r, mv);
+		self.predict_chroma(addr, r, mv);
+	}
+
+	/// [`predict`](Self::predict)'s luma.
+	fn predict_luma(&mut self, addr: usize, r: u8, mv: [i32; 2]) {
 		let (x0, y0) = self.origin(addr);
 		let reference = &self.refs[usize::from(r)];
 		let plane = &mut self.pic.planes[0];
@@ -404,6 +439,12 @@ impl Coder<'_> {
 			mv[0],
 			mv[1],
 		);
+	}
+
+	/// [`predict`](Self::predict)'s chroma.
+	fn predict_chroma(&mut self, addr: usize, r: u8, mv: [i32; 2]) {
+		let (x0, y0) = self.origin(addr);
+		let reference = &self.refs[usize::from(r)];
 		for c in 1..3 {
 			let plane = &mut self.pic.planes[c];
 			let start = at(plane, x0 / 2, y0 / 2);
@@ -425,7 +466,7 @@ impl Coder<'_> {
 	/// coding would drop whole: every level 0 after x264's decimation. Leaves the prediction in
 	/// the picture, which is then the reconstruction.
 	fn probe_skip(&mut self, addr: usize, mv: [i32; 2]) -> bool {
-		self.predict(addr, 0, mv);
+		self.predict_luma(addr, 0, mv);
 		let (x0, y0) = self.origin(addr);
 		let mut levels = [0; 16];
 		let mut score = 0;
@@ -438,12 +479,19 @@ impl Coder<'_> {
 				}
 			}
 		}
+		self.predict_chroma(addr, 0, mv);
 		let qpc = chroma_qp(self.qp);
 		for c in 1..3 {
 			let mut dc = [0; 4];
 			let mut score = 0;
 			for (blk, dc) in dc.iter_mut().enumerate() {
-				let w = residual(self.src, &self.pic.planes[c], c, x0 / 2 + 4 * (blk % 2), y0 / 2 + 4 * (blk / 2));
+				let w = residual(
+					self.src,
+					&self.pic.planes[c],
+					c,
+					x0 / 2 + 4 * (blk % 2),
+					y0 / 2 + 4 * (blk / 2),
+				);
 				*dc = w[0];
 				if quant4x4(&w, qpc, 1, false, &mut levels) > 0 {
 					score += decimate_score(&levels[..15]);

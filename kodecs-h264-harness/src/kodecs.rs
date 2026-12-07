@@ -414,7 +414,10 @@ mod tests {
 			assert!(crate::in_scope(&encoded.stream));
 			lengths.push(encoded.stream.len());
 		}
-		assert!(lengths[1] < lengths[0], "P pictures cost more than intra ones: {lengths:?}");
+		assert!(
+			lengths[1] < lengths[0],
+			"P pictures cost more than intra ones: {lengths:?}"
+		);
 
 		for settings in [
 			Settings {
