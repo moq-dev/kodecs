@@ -8,7 +8,9 @@ use std::ptr::NonNull;
 
 thread_local! {
 	// Buffers this thread has dequeued and not yet queued back. Streams are !Send, so every
-	// call that could unmap one of them runs on this thread and checks this first.
+	// call that could unmap one of them runs on this thread and checks this first. Types can't
+	// do it: callbacks are `'static`, so they can capture `Rc` handles, or any token that
+	// mutators might require, and reach them while a buffer is borrowed.
 	static DEQUEUED: Cell<usize> = const { Cell::new(0) };
 }
 

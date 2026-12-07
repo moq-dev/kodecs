@@ -9,15 +9,15 @@ use bitflags::bitflags;
 use libc::{c_char, c_void};
 use std::{borrow::Cow, fmt, mem, ptr};
 
+use crate::Error;
 use crate::listener::{Registration, dispatch};
 use crate::spa::{
 	spa_interface_call_method,
 	utils::result::{AsyncSeq, SpaResult},
 };
-use crate::{Error, registry::RegistryBox};
 
 mod box_;
-pub use box_::*;
+pub(crate) use box_::*;
 mod rc;
 pub use rc::*;
 
@@ -27,7 +27,7 @@ pub const PW_ID_CORE: u32 = crate::sys::PW_ID_CORE;
 ///
 /// This does not own the underlying object and is usually seen behind a `&` reference.
 ///
-/// For owning wrappers, see [`CoreBox`] and [`CoreRc`].
+/// For the owning wrapper, see [`CoreRc`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire
 /// objects](crate#smart-pointers-to-pipewire-objects).
@@ -48,20 +48,6 @@ impl Core {
 		ListenerLocalBuilder {
 			core: self,
 			cbs: ListenerLocalCallbacks::default(),
-		}
-	}
-
-	pub fn get_registry(&self) -> Result<RegistryBox<'_>, Error> {
-		unsafe {
-			let registry = spa_interface_call_method!(
-				self.as_raw_ptr(),
-				crate::sys::pw_core_methods,
-				get_registry,
-				crate::sys::PW_VERSION_REGISTRY,
-				0
-			);
-			let registry = ptr::NonNull::new(registry).ok_or(Error::CreationFailed)?;
-			Ok(RegistryBox::from_raw(registry))
 		}
 	}
 

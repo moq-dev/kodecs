@@ -8,7 +8,8 @@
 A trimmed fork of [`pipewire-rs`](https://gitlab.freedesktop.org/pipewire/pipewire-rs) 0.10
 that needs no PipeWire headers, `pkg-config`, or C compiler to build and links no
 PipeWire library. Call [`load`] at setup to choose the PipeWire path; once it succeeds,
-the rest of the API matches upstream's, minus its `thread_loop` module and with lossy
+the rest of the API matches upstream's, minus its `thread_loop` module and lifetime-bound
+`*Box` owners (apart from `PropertiesBox`), and with lossy
 `Cow<str>` daemon strings in `core::Info` and `node::NodeState::Error`. Loading needs
 libpipewire 0.3.50 or newer.
 
@@ -43,9 +44,10 @@ it through a [`channel`].
 
 ## Smart pointers to PipeWire objects
 
-`*Box` types borrow the objects they depend on, such as a core's context, so lifetimes
-keep those alive. `*Rc` types instead hold a reference to them, for when lifetimes get in
-the way.
+`*Rc` types share ownership of an object and hold a reference to the objects it depends
+on, such as a core's context, so those stay alive in any drop order. `*Weak` types refer to
+an `*Rc`'s object without keeping it alive. [`properties::PropertiesBox`] uniquely owns a
+properties dictionary.
 "#
 )]
 #![cfg(target_os = "linux")]

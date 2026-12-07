@@ -12,7 +12,7 @@ use crate::Error;
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]
-pub struct LoopBox {
+pub(crate) struct LoopBox {
 	ptr: std::ptr::NonNull<crate::sys::pw_loop>,
 	// Destroys objects dropped inside callbacks at the start of each iteration.
 	hook: ptr::NonNull<crate::spa::sys::spa_hook>,
@@ -20,7 +20,7 @@ pub struct LoopBox {
 
 impl LoopBox {
 	/// Create a new [`LoopBox`].
-	pub fn new(properties: Option<&crate::spa::utils::dict::DictRef>) -> Result<Self, Error> {
+	pub(crate) fn new(properties: Option<&crate::spa::utils::dict::DictRef>) -> Result<Self, Error> {
 		// This is a potential "entry point" to the library, so we need to ensure it is initialized.
 		crate::init();
 
@@ -38,17 +38,10 @@ impl LoopBox {
 	/// The provided pointer must point to a valid, well aligned [`pw_loop`](`crate::sys::pw_loop`).
 	///
 	/// The raw loop should not be manually destroyed or moved, as the new [`LoopBox`] takes ownership of it.
-	pub unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_loop>) -> Self {
+	pub(crate) unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_loop>) -> Self {
 		// SAFETY: the caller passes a live loop, which `Drop` and `into_raw` unhook.
 		let hook = unsafe { crate::teardown::add_hook(ptr.as_ptr()) };
 		Self { ptr, hook }
-	}
-
-	pub fn into_raw(self) -> std::ptr::NonNull<crate::sys::pw_loop> {
-		let this = std::mem::ManuallyDrop::new(self);
-		// SAFETY: the hook `from_raw` added, on the still live loop.
-		unsafe { crate::teardown::remove_hook(this.hook) };
-		this.ptr
 	}
 }
 

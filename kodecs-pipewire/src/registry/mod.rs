@@ -28,7 +28,7 @@ use crate::listener::{Registration, dispatch};
 use crate::{permissions::PermissionFlags, properties::PropertiesBox, types::ObjectType};
 
 mod box_;
-pub use box_::*;
+pub(crate) use box_::*;
 mod rc;
 pub use rc::*;
 
@@ -36,7 +36,7 @@ pub use rc::*;
 ///
 /// This does not own the underlying object and is usually seen behind a `&` reference.
 ///
-/// For owning wrappers, see [`RegistryBox`] and [`RegistryRc`].
+/// For the owning wrapper, see [`RegistryRc`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire
 /// objects](crate#smart-pointers-to-pipewire-objects).

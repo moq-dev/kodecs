@@ -8,7 +8,7 @@
 use crate::loop_::Loop;
 
 mod box_;
-pub use box_::*;
+pub(crate) use box_::*;
 mod rc;
 pub use rc::*;
 
@@ -16,7 +16,7 @@ pub use rc::*;
 ///
 /// This does not own the underlying object and is usually seen behind a `&` reference.
 ///
-/// For owning wrappers that can construct main loops, see [`MainLoopBox`] and [`MainLoopRc`].
+/// For the owning wrapper that can construct main loops, see [`MainLoopRc`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire
 /// objects](crate#smart-pointers-to-pipewire-objects).

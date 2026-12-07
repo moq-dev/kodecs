@@ -13,7 +13,7 @@ use super::Registry;
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]
-pub struct RegistryBox<'c> {
+pub(crate) struct RegistryBox<'c> {
 	ptr: ptr::NonNull<crate::sys::pw_registry>,
 	core: PhantomData<&'c Core>,
 }
@@ -29,7 +29,7 @@ impl<'c> RegistryBox<'c> {
 	///
 	/// The lifetime of the returned box is unbounded. The caller is responsible to make sure
 	/// that the core used with this registry outlives the registry.
-	pub unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_registry>) -> Self {
+	pub(crate) unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_registry>) -> Self {
 		Self { ptr, core: PhantomData }
 	}
 }

@@ -36,7 +36,7 @@ impl fmt::Debug for ContextRcInner {
 
 /// Reference counting smart pointer providing shared ownership of a PipeWire [context](super).
 ///
-/// For the non-owning variant, see [`ContextWeak`]. For unique ownership, see [`ContextBox`].
+/// For the non-owning variant, see [`ContextWeak`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Clone, Debug)]

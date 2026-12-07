@@ -14,7 +14,7 @@ use crate::spa::{spa_interface_call_method, support::system::IoFlags, utils::res
 use libc::{c_int, c_void};
 
 mod box_;
-pub use box_::*;
+pub(crate) use box_::*;
 mod rc;
 pub use rc::*;
 
@@ -22,7 +22,7 @@ pub use rc::*;
 ///
 /// This does not own the underlying object and is usually seen behind a `&` reference.
 ///
-/// For owning wrappers that can construct loops, see [`LoopBox`] and [`LoopRc`].
+/// For the owning wrapper that can construct loops, see [`LoopRc`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[repr(transparent)]

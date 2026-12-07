@@ -30,7 +30,6 @@ struct CoreRcInner {
 /// Reference counting smart pointer providing shared ownership of a PipeWire [core](super).
 ///
 /// For the non-owning variant, see [`CoreWeak`].
-/// For unique ownership, see [`CoreBox`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug, Clone)]

@@ -15,7 +15,7 @@ use super::Core;
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]
-pub struct CoreBox<'c> {
+pub(crate) struct CoreBox<'c> {
 	ptr: std::ptr::NonNull<crate::sys::pw_core>,
 	context: PhantomData<&'c Context>,
 }
@@ -31,15 +31,11 @@ impl<'c> CoreBox<'c> {
 	///
 	/// The lifetime of the returned box is unbounded. The caller is responsible to make sure
 	/// that the context used with this core outlives the core.
-	pub unsafe fn from_raw(raw: std::ptr::NonNull<crate::sys::pw_core>) -> CoreBox<'c> {
+	pub(crate) unsafe fn from_raw(raw: std::ptr::NonNull<crate::sys::pw_core>) -> CoreBox<'c> {
 		Self {
 			ptr: raw,
 			context: PhantomData,
 		}
-	}
-
-	pub fn into_raw(self) -> std::ptr::NonNull<crate::sys::pw_core> {
-		std::mem::ManuallyDrop::new(self).ptr
 	}
 }
 
