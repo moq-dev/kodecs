@@ -172,27 +172,164 @@ fn filter_edge(
 		return;
 	}
 	let stride = plane.stride;
-	let (across, along) = if horizontal { (stride, 1) } else { (1, stride) };
 	let origin = (y + PAD) * stride + x + PAD;
-	let per = len / 4;
-	// Luma reads p3 to q3 and writes p2 to q2; chroma reads p1 to q1 and writes p0 and q0.
-	let (reads, writes) = if chroma { (2..6, 3..5) } else { (0..8, 1..7) };
-	let data = &mut plane.data;
-	for k in 0..len {
-		let strength = bs[k / per];
-		if strength == 0 {
-			continue;
+	let edge = Edge::new(bs, index_a, index_b);
+	match (len, chroma) {
+		(16, false) => edge.filter::<16, false>(&mut plane.data, origin, stride, horizontal),
+		(8, true) => edge.filter::<8, true>(&mut plane.data, origin, stride, horizontal),
+		_ => unreachable!("a luma edge is 16 samples long and a chroma edge 8"),
+	}
+}
+
+/// One edge's filter inputs (8.7.2.2), with each bS repeated over its quarter of the lines.
+struct Edge {
+	bs: [u8; 4],
+	alpha: i16,
+	beta: i16,
+	/// tC0 by bS, 0 where bS is 0 or 4.
+	tc0: [i16; 5],
+}
+
+impl Edge {
+	fn new(bs: [u8; 4], index_a: usize, index_b: usize) -> Self {
+		let tc0 = |b: usize| i16::from(TC0[index_a][b]);
+		Self {
+			bs,
+			alpha: ALPHA[index_a].into(),
+			beta: BETA[index_b].into(),
+			tc0: [0, tc0(0), tc0(1), tc0(2), 0],
 		}
-		let q0i = origin + k * along;
-		let at = |i: usize| q0i + i * across - 4 * across;
-		let mut line = [0u8; 8];
-		for i in reads.clone() {
-			line[i] = data[at(i)];
-		}
-		if let Some(out) = filter_line(line, strength, index_a, index_b, chroma) {
-			for i in writes.clone() {
-				data[at(i)] = out[i];
+	}
+
+	/// Filters the `N` lines of the edge whose first q0 sample is `data[origin]`, reading p3 to
+	/// q3 (p1 to q1 for `CHROMA`) across it, as [`filter_line`] does each, but every line at once:
+	/// the lines are loaded into lanes, transposed for a vertical edge, and filtered without
+	/// branches, which the compiler vectorizes.
+	#[inline(always)]
+	fn filter<const N: usize, const CHROMA: bool>(
+		&self,
+		data: &mut [u8],
+		origin: usize,
+		stride: usize,
+		horizontal: bool,
+	) {
+		let mut s = [[0u8; N]; 8];
+		if horizontal {
+			for (i, s) in s.iter_mut().enumerate() {
+				if !CHROMA || (2..6).contains(&i) {
+					let at = origin + i * stride - 4 * stride;
+					*s = data[at..at + N].try_into().expect("N samples");
+				}
 			}
+		} else {
+			for k in 0..N {
+				let at = origin + k * stride - 4;
+				let line: &[u8; 8] = data[at..at + 8].try_into().expect("8 samples");
+				for (i, s) in s.iter_mut().enumerate() {
+					s[k] = line[i];
+				}
+			}
+		}
+		let mut out = s;
+		self.lanes::<N, CHROMA>(&s, &mut out);
+		// Chroma writes p0 and q0, and luma p2 to q2; the rest pass through.
+		if horizontal {
+			for (i, out) in out.iter().enumerate() {
+				if (if CHROMA { 3..5 } else { 1..7 }).contains(&i) {
+					let at = origin + i * stride - 4 * stride;
+					data[at..at + N].copy_from_slice(out);
+				}
+			}
+		} else {
+			for k in 0..N {
+				let at = origin + k * stride - 4;
+				let line: &mut [u8; 8] = (&mut data[at..at + 8]).try_into().expect("8 samples");
+				for (i, out) in out.iter().enumerate() {
+					line[i] = out[k];
+				}
+			}
+		}
+	}
+
+	/// [`filter_line`] on each lane of `s`, its eight samples p3 to q3 by lane, into `out`: one
+	/// loop of selects without branches, which the compiler vectorizes across the lanes.
+	#[inline(always)]
+	fn lanes<const N: usize, const CHROMA: bool>(&self, s: &[[u8; N]; 8], out: &mut [[u8; N]; 8]) {
+		let per = N / 4;
+		let mut bs = [0i16; N];
+		let mut tc0 = [0i16; N];
+		for k in 0..N {
+			let b = self.bs[k / per];
+			bs[k] = b.into();
+			tc0[k] = self.tc0[usize::from(b)];
+		}
+		let (alpha, beta) = (self.alpha, self.beta);
+		let near_bound = (alpha >> 2) + 2;
+		let [s3, s2, s1, s0, t0, t1, t2, t3] = s;
+		let [_, o2, o1, o0, u0, u1, u2, _] = out;
+		for k in 0..N {
+			let (p3, p2, p1, p0) = (i16::from(s3[k]), i16::from(s2[k]), i16::from(s1[k]), i16::from(s0[k]));
+			let (q0, q1, q2, q3) = (i16::from(t0[k]), i16::from(t1[k]), i16::from(t2[k]), i16::from(t3[k]));
+			let filter = (bs[k] != 0) & ((p0 - q0).abs() < alpha) & ((p1 - p0).abs() < beta) & ((q1 - q0).abs() < beta);
+			let ap = !CHROMA & ((p2 - p0).abs() < beta);
+			let aq = !CHROMA & ((q2 - q0).abs() < beta);
+			let tc0 = tc0[k];
+			// bS < 4 (8-334 to 8-345).
+			let tc = if CHROMA {
+				tc0 + 1
+			} else {
+				tc0 + i16::from(ap) + i16::from(aq)
+			};
+			let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).max(-tc).min(tc);
+			let avg = (p0 + q0 + 1) >> 1;
+			let wp1 = if ap {
+				p1 + ((p2 + avg - (p1 << 1)) >> 1).max(-tc0).min(tc0)
+			} else {
+				p1
+			};
+			let wq1 = if aq {
+				q1 + ((q2 + avg - (q1 << 1)) >> 1).max(-tc0).min(tc0)
+			} else {
+				q1
+			};
+			let wp0 = (p0 + delta).max(0).min(255);
+			let wq0 = (q0 - delta).max(0).min(255);
+			// bS == 4 (8-346 to 8-360).
+			let near = (p0 - q0).abs() < near_bound;
+			let (sp, sq) = (ap & near, aq & near);
+			let sp2 = if sp {
+				(2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3
+			} else {
+				p2
+			};
+			let sp1 = if sp { (p2 + p1 + p0 + q0 + 2) >> 2 } else { p1 };
+			let sp0 = if sp {
+				(p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3
+			} else {
+				(2 * p1 + p0 + q1 + 2) >> 2
+			};
+			let sq0 = if sq {
+				(p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3
+			} else {
+				(2 * q1 + q0 + p1 + 2) >> 2
+			};
+			let sq1 = if sq { (p0 + q0 + q1 + q2 + 2) >> 2 } else { q1 };
+			let sq2 = if sq {
+				(2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3
+			} else {
+				q2
+			};
+			let strong = bs[k] == 4;
+			let pick = |same: i16, weak: i16, strong_v: i16| {
+				let v = if strong { strong_v } else { weak };
+				(if filter { v } else { same }) as u8
+			};
+			o2[k] = pick(p2, p2, sp2);
+			o1[k] = pick(p1, wp1, sp1);
+			o0[k] = pick(p0, wp0, sp0);
+			u0[k] = pick(q0, wq0, sq0);
+			u1[k] = pick(q1, wq1, sq1);
+			u2[k] = pick(q2, q2, sq2);
 		}
 	}
 }

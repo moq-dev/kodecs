@@ -545,7 +545,57 @@ fn block(
 	if c == 0 {
 		mc::predict(kernels, dst, stride, src, x, y, w, h, mv[0], mv[1]);
 	} else {
+		chroma_padded(dst, stride, src, x, y, w, h, mv);
+	}
+}
+
+/// [`chroma`] from a reference picture's padded plane: straight from its samples where the block's
+/// footprint stays inside the padding, which replicates the edges as [`chroma`]'s clipping does,
+/// and through [`chroma`] elsewhere.
+#[allow(clippy::too_many_arguments, reason = "a block's geometry and motion")]
+fn chroma_padded(dst: &mut [u8], stride: usize, src: &Plane, x: usize, y: usize, w: usize, h: usize, mv: [i32; 2]) {
+	let (ix, iy) = (x as i64 + i64::from(mv[0] >> 3), y as i64 + i64::from(mv[1] >> 3));
+	let pad = PAD as i64;
+	// The footprint is one sample wider and taller than the block.
+	if ix < -pad
+		|| iy < -pad
+		|| ix + w as i64 + 1 > src.width as i64 + pad
+		|| iy + h as i64 + 1 > src.height as i64 + pad
+	{
 		chroma(dst, stride, src, x, y, w, h, mv);
+		return;
+	}
+	let (fx, fy) = ((mv[0] & 7) as u16, (mv[1] & 7) as u16);
+	let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
+	let at = (iy + pad) as usize * src.stride + (ix + pad) as usize;
+	match w {
+		8 => chroma_rows::<8>(dst, stride, &src.data, at, src.stride, h, weights),
+		4 => chroma_rows::<4>(dst, stride, &src.data, at, src.stride, h, weights),
+		2 => chroma_rows::<2>(dst, stride, &src.data, at, src.stride, h, weights),
+		w => unreachable!("no {w}-wide chroma block"),
+	}
+}
+
+/// 8-266's weighted sum over `h` rows of `W`, from the footprint at `at` in `src`.
+#[allow(clippy::too_many_arguments, reason = "a block's geometry and its weights")]
+#[inline(always)]
+fn chroma_rows<const W: usize>(
+	dst: &mut [u8],
+	stride: usize,
+	src: &[u8],
+	at: usize,
+	src_stride: usize,
+	h: usize,
+	[a, b, c, d]: [u16; 4],
+) {
+	let row = |r: usize, dx: usize| -> &[u8; W] { src[at + r * src_stride + dx..][..W].try_into().expect("W samples") };
+	for y in 0..h {
+		let (r0, r0x, r1, r1x) = (row(y, 0), row(y, 1), row(y + 1, 0), row(y + 1, 1));
+		let out: &mut [u8; W] = (&mut dst[y * stride..y * stride + W]).try_into().expect("W samples");
+		for x in 0..W {
+			let v = a * u16::from(r0[x]) + b * u16::from(r0x[x]) + c * u16::from(r1[x]) + d * u16::from(r1x[x]);
+			out[x] = ((v + 32) >> 6) as u8;
+		}
 	}
 }
 
