@@ -70,10 +70,12 @@ pub mod portable {
 	/// The unrounded taps of `W` samples from six rows, `rows[k][x]` the `k`th tap of sample `x`.
 	#[inline(always)]
 	fn taps<const W: usize>(rows: [&[u8; W]; 6]) -> [i16; W] {
-		core::array::from_fn(|x| {
+		let mut out = [0; W];
+		for (x, out) in out.iter_mut().enumerate() {
 			let p = |k: usize| i16::from(rows[k][x]);
-			(p(0) + p(5)) - 5 * (p(1) + p(4)) + 20 * (p(2) + p(3))
-		})
+			*out = (p(0) + p(5)) - 5 * (p(1) + p(4)) + 20 * (p(2) + p(3));
+		}
+		out
 	}
 
 	/// `Clip1Y((v + 16) >> 5)` of each.
@@ -99,7 +101,7 @@ pub mod portable {
 	fn h_w<const W: usize>(dst: &mut [u8], dst_stride: usize, src: &[u8], origin: usize, src_stride: usize, h: usize) {
 		for y in 0..h {
 			let at = origin + y * src_stride - 2;
-			let rows = core::array::from_fn(|k| row::<W>(src, at + k));
+			let rows = [0, 1, 2, 3, 4, 5].map(|k| row::<W>(src, at + k));
 			round(taps(rows), row_mut::<W>(dst, y * dst_stride));
 		}
 	}
@@ -107,7 +109,7 @@ pub mod portable {
 	fn v_w<const W: usize>(dst: &mut [u8], dst_stride: usize, src: &[u8], origin: usize, src_stride: usize, h: usize) {
 		for y in 0..h {
 			let at = origin + y * src_stride - 2 * src_stride;
-			let rows = core::array::from_fn(|k| row::<W>(src, at + k * src_stride));
+			let rows = [0, 1, 2, 3, 4, 5].map(|k| row::<W>(src, at + k * src_stride));
 			round(taps(rows), row_mut::<W>(dst, y * dst_stride));
 		}
 	}
@@ -117,7 +119,7 @@ pub mod portable {
 		let mut b1 = [[0i16; W]; 21];
 		for (r, b1) in b1.iter_mut().enumerate().take(h + 5) {
 			let at = origin + r * src_stride - 2 * src_stride - 2;
-			*b1 = taps(core::array::from_fn(|k| row::<W>(src, at + k)));
+			*b1 = taps([0, 1, 2, 3, 4, 5].map(|k| row::<W>(src, at + k)));
 		}
 		for y in 0..h {
 			let out = row_mut::<W>(dst, y * dst_stride);

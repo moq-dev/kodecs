@@ -242,7 +242,12 @@ struct Edge {
 }
 
 impl Edge {
+	/// # Panics
+	///
+	/// When some bS are 4 and others not, which no edge has: 4 is a macroblock edge with an
+	/// intra macroblock on either side, so all of it.
 	fn new(bs: [u8; 4], index_a: usize, index_b: usize) -> Self {
+		assert!(bs == [4; 4] || !bs.contains(&4), "an edge's bS of 4 is all of it");
 		let tc0 = |b: usize| i16::from(TC0[index_a][b]);
 		Self {
 			bs,
@@ -302,26 +307,39 @@ impl Edge {
 	/// loop of selects without branches, which the compiler vectorizes across the lanes.
 	#[inline(always)]
 	fn lanes<const N: usize, const CHROMA: bool>(&self, s: &[[u8; N]; 8], out: &mut [[u8; N]; 8]) {
-		let per = N / 4;
-		let mut bs = [0i16; N];
-		let mut tc0 = [0i16; N];
-		for k in 0..N {
-			let b = self.bs[k / per];
-			bs[k] = b.into();
-			tc0[k] = self.tc0[usize::from(b)];
+		if self.bs[0] == 4 {
+			self.strong::<N, CHROMA>(s, out);
+		} else {
+			self.weak::<N, CHROMA>(s, out);
 		}
-		let (alpha, beta) = (self.alpha, self.beta);
-		let near_bound = (alpha >> 2) + 2;
-		let [s3, s2, s1, s0, t0, t1, t2, t3] = s;
-		let [_, o2, o1, o0, u0, u1, u2, _] = out;
+	}
+
+	/// filterSamplesFlag (8-333) of one line.
+	#[inline(always)]
+	fn on(&self, p1: i16, p0: i16, q0: i16, q1: i16) -> bool {
+		((p0 - q0).abs() < self.alpha) & ((p1 - p0).abs() < self.beta) & ((q1 - q0).abs() < self.beta)
+	}
+
+	/// [`lanes`](Self::lanes) where every bS is under 4 (8-334 to 8-345).
+	#[inline(always)]
+	fn weak<const N: usize, const CHROMA: bool>(&self, s: &[[u8; N]; 8], out: &mut [[u8; N]; 8]) {
+		let per = N / 4;
+		// tC0 by lane, and -1 where bS is 0, which filters nothing.
+		let mut tc0 = [0i16; N];
+		for (k, tc0) in tc0.iter_mut().enumerate() {
+			let b = self.bs[k / per];
+			*tc0 = if b == 0 { -1 } else { self.tc0[usize::from(b)] };
+		}
+		let beta = self.beta;
+		let [_, s2, s1, s0, t0, t1, t2, _] = s;
+		let [_, _, o1, o0, u0, u1, _, _] = out;
 		for k in 0..N {
-			let (p3, p2, p1, p0) = (i16::from(s3[k]), i16::from(s2[k]), i16::from(s1[k]), i16::from(s0[k]));
-			let (q0, q1, q2, q3) = (i16::from(t0[k]), i16::from(t1[k]), i16::from(t2[k]), i16::from(t3[k]));
-			let filter = (bs[k] != 0) & ((p0 - q0).abs() < alpha) & ((p1 - p0).abs() < beta) & ((q1 - q0).abs() < beta);
+			let (p2, p1, p0) = (i16::from(s2[k]), i16::from(s1[k]), i16::from(s0[k]));
+			let (q0, q1, q2) = (i16::from(t0[k]), i16::from(t1[k]), i16::from(t2[k]));
+			let tc0 = tc0[k];
+			let filter = (tc0 >= 0) & self.on(p1, p0, q0, q1);
 			let ap = !CHROMA & ((p2 - p0).abs() < beta);
 			let aq = !CHROMA & ((q2 - q0).abs() < beta);
-			let tc0 = tc0[k];
-			// bS < 4 (8-334 to 8-345).
 			let tc = if CHROMA {
 				tc0 + 1
 			} else {
@@ -329,54 +347,51 @@ impl Edge {
 			};
 			let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).max(-tc).min(tc);
 			let avg = (p0 + q0 + 1) >> 1;
-			let wp1 = if ap {
-				p1 + ((p2 + avg - (p1 << 1)) >> 1).max(-tc0).min(tc0)
-			} else {
-				p1
-			};
-			let wq1 = if aq {
-				q1 + ((q2 + avg - (q1 << 1)) >> 1).max(-tc0).min(tc0)
-			} else {
-				q1
-			};
-			let wp0 = (p0 + delta).max(0).min(255);
-			let wq0 = (q0 - delta).max(0).min(255);
-			// bS == 4 (8-346 to 8-360).
+			let wp1 = p1 + ((p2 + avg - (p1 << 1)) >> 1).max(-tc0).min(tc0);
+			let wq1 = q1 + ((q2 + avg - (q1 << 1)) >> 1).max(-tc0).min(tc0);
+			let pick = |set: bool, new: i16, old: i16| (if filter & set { new } else { old }) as u8;
+			o0[k] = pick(true, (p0 + delta).clamp(0, 255), p0);
+			u0[k] = pick(true, (q0 - delta).clamp(0, 255), q0);
+			if !CHROMA {
+				o1[k] = pick(ap, wp1, p1);
+				u1[k] = pick(aq, wq1, q1);
+			}
+		}
+	}
+
+	/// [`lanes`](Self::lanes) where every bS is 4 (8-346 to 8-360).
+	#[inline(always)]
+	fn strong<const N: usize, const CHROMA: bool>(&self, s: &[[u8; N]; 8], out: &mut [[u8; N]; 8]) {
+		let (alpha, beta) = (self.alpha, self.beta);
+		let near_bound = (alpha >> 2) + 2;
+		let [s3, s2, s1, s0, t0, t1, t2, t3] = s;
+		let [_, o2, o1, o0, u0, u1, u2, _] = out;
+		for k in 0..N {
+			let (p3, p2, p1, p0) = (i16::from(s3[k]), i16::from(s2[k]), i16::from(s1[k]), i16::from(s0[k]));
+			let (q0, q1, q2, q3) = (i16::from(t0[k]), i16::from(t1[k]), i16::from(t2[k]), i16::from(t3[k]));
+			let filter = self.on(p1, p0, q0, q1);
 			let near = (p0 - q0).abs() < near_bound;
-			let (sp, sq) = (ap & near, aq & near);
-			let sp2 = if sp {
-				(2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3
-			} else {
-				p2
-			};
-			let sp1 = if sp { (p2 + p1 + p0 + q0 + 2) >> 2 } else { p1 };
-			let sp0 = if sp {
+			let sp = !CHROMA & ((p2 - p0).abs() < beta) & near;
+			let sq = !CHROMA & ((q2 - q0).abs() < beta) & near;
+			let pick = |set: bool, new: i16, old: i16| (if set { new } else { old }) as u8;
+			let p0f = if sp {
 				(p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3
 			} else {
 				(2 * p1 + p0 + q1 + 2) >> 2
 			};
-			let sq0 = if sq {
+			let q0f = if sq {
 				(p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3
 			} else {
 				(2 * q1 + q0 + p1 + 2) >> 2
 			};
-			let sq1 = if sq { (p0 + q0 + q1 + q2 + 2) >> 2 } else { q1 };
-			let sq2 = if sq {
-				(2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3
-			} else {
-				q2
-			};
-			let strong = bs[k] == 4;
-			let pick = |same: i16, weak: i16, strong_v: i16| {
-				let v = if strong { strong_v } else { weak };
-				(if filter { v } else { same }) as u8
-			};
-			o2[k] = pick(p2, p2, sp2);
-			o1[k] = pick(p1, wp1, sp1);
-			o0[k] = pick(p0, wp0, sp0);
-			u0[k] = pick(q0, wq0, sq0);
-			u1[k] = pick(q1, wq1, sq1);
-			u2[k] = pick(q2, q2, sq2);
+			o0[k] = pick(filter, p0f, p0);
+			u0[k] = pick(filter, q0f, q0);
+			if !CHROMA {
+				o1[k] = pick(filter & sp, (p2 + p1 + p0 + q0 + 2) >> 2, p1);
+				o2[k] = pick(filter & sp, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2);
+				u1[k] = pick(filter & sq, (p0 + q0 + q1 + q2 + 2) >> 2, q1);
+				u2[k] = pick(filter & sq, (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3, q2);
+			}
 		}
 	}
 }
@@ -687,7 +702,12 @@ mod tests {
 			for v in &mut plane.data {
 				*v = (base + rng.below(spread) as i32 - spread as i32 / 2).clamp(0, 255) as u8;
 			}
-			let bs: [u8; 4] = core::array::from_fn(|_| rng.below(5) as u8);
+			// An edge's bS is 4 throughout or nowhere.
+			let bs: [u8; 4] = if rng.below(4) == 0 {
+				[4; 4]
+			} else {
+				core::array::from_fn(|_| rng.below(4) as u8)
+			};
 			let index_a = rng.below(52) as usize;
 			let index_b = rng.below(52) as usize;
 

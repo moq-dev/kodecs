@@ -262,6 +262,7 @@ impl Plane {
 	ensures
 		final(data).len() == old(data).len(),
 ))]
+#[allow(clippy::ptr_arg, reason = "Verus states the vector's length, not a slice's")]
 fn fill(data: &mut Vec<u8>, at: usize, len: usize, v: u8) {
 	data[at..at + len].fill(v);
 }
@@ -277,6 +278,7 @@ fn fill(data: &mut Vec<u8>, at: usize, len: usize, v: u8) {
 	ensures
 		final(data).len() == old(data).len(),
 ))]
+#[allow(clippy::ptr_arg, reason = "Verus states the vector's length, not a slice's")]
 fn copy_row(data: &mut Vec<u8>, from: usize, to: usize, len: usize) {
 	data.copy_within(from..from + len, to);
 }
