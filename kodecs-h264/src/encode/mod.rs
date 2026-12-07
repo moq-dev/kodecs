@@ -1,6 +1,6 @@
 //! The encoder: Constrained Baseline at a fixed QP, CAVLC, an IDR picture then P pictures, each
-//! macroblock's prediction chosen by SATD: `P_Skip`, one motion vector found by a fast search
-//! ([`inter`]), or 16x16 or 4x4 intra prediction.
+//! macroblock's prediction chosen by SATD: `P_Skip`, one motion vector found by a fast search,
+//! or 16x16 or 4x4 intra prediction.
 
 mod cavlc;
 mod inter;
