@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `encode::Config` is a plain struct again: `#[non_exhaustive]` and the positional `Config::new` are gone, so build it as a struct literal naming every field, like `decode::Config`. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** `Display` is a cheap-clone handle. `Display::open_drm_display` and `Display::open` return `Display` rather than `Arc<Display>`, and `Display::create_surfaces`, `Surface::display`, `vpp::Processor::with_display`, `vpp::Processor::display`, `DmaBuf::import`, and `encode::probe` take or return `Display` or `&Display`, and `Display::ptr_eq` replaces `Arc::ptr_eq`.
+- **Breaking:** `decode::Decoder::decode_exported` returns `DecodeExportedError`, telling an access unit that did not decode (`Decode`) from pictures that decoded but would not export (`Export`), and `flush_exported` returns `ExportError` (`Sync`, `ExportPrime`, `UnexpectedFourcc`). On an export failure the batch stays queued, less a picture whose `Sync` reports it failed to decode, so the next `decode` or `flush` downloads it instead of dropping it.
+
 ## [0.3.4](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.3.3...kodecs-vaapi-v0.3.4) - 2026-12-06
 
 ### Other
