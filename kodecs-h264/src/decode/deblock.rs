@@ -24,28 +24,7 @@ fn macroblock(planes: &mut [Plane; 3], motion: &Motion, mbs: &Mbs, slices: &[Sli
 	let left = col > 0 && (params.disable != 2 || mbs.slice[addr - 1] == mbs.slice[addr]);
 	let top = row > 0 && (params.disable != 2 || mbs.slice[addr - mbs.width] == mbs.slice[addr]);
 
-	// bS of every luma edge: [vertical, horizontal][edge][4x4 block along it].
-	let mut bs = [[[0u8; 4]; 4]; 2];
-	for (dir, edges) in bs.iter_mut().enumerate() {
-		for (edge, strengths) in edges.iter_mut().enumerate() {
-			// With an 8x8 transform, only luma edges 0 and 2 are filtered (8.7).
-			if (edge == 0 && !(if dir == 0 { left } else { top })) || (edge % 2 != 0 && mbs.transform_8x8[addr]) {
-				continue;
-			}
-			for (k, strength_k) in strengths.iter_mut().enumerate() {
-				// The q block in the current macroblock, and the p block across the edge.
-				let (qx, qy) = if dir == 0 { (edge, k) } else { (k, edge) };
-				let q = qx + 4 * qy;
-				let (paddr, p) = match (dir, edge) {
-					(0, 0) => (addr - 1, 3 + 4 * qy),
-					(1, 0) => (addr - mbs.width, qx + 12),
-					(0, _) => (addr, q - 1),
-					_ => (addr, q - 4),
-				};
-				*strength_k = strength(motion, mbs, paddr, p, addr, q, edge == 0);
-			}
-		}
-	}
+	let bs = strengths(motion, mbs, addr, [left, top]);
 
 	let qp = i32::from(mbs.qp[addr]);
 	let qp_left = if left { i32::from(mbs.qp[addr - 1]) } else { 0 };
@@ -96,21 +75,85 @@ fn macroblock(planes: &mut [Plane; 3], motion: &Motion, mbs: &Mbs, slices: &[Sli
 	}
 }
 
-/// The boundary strength between 4x4 block `p` of macroblock `paddr` and block `q` of `qaddr`,
-/// both raster indices (8.7.2.1), on a macroblock edge when `mb_edge`.
-fn strength(motion: &Motion, mbs: &Mbs, paddr: usize, p: usize, qaddr: usize, q: usize, mb_edge: bool) -> u8 {
-	if motion.intra[paddr] || motion.intra[qaddr] {
-		return if mb_edge { 4 } else { 3 };
+/// bS of every luma edge of macroblock `addr`, by [vertical, horizontal][edge][4x4 block
+/// along it], with the left and top macroblock edges filtered where `outer` says (8.7.2.1).
+fn strengths(motion: &Motion, mbs: &Mbs, addr: usize, outer: [bool; 2]) -> [[[u8; 4]; 4]; 2] {
+	let mut bs = [[[0u8; 4]; 4]; 2];
+	// With an 8x8 transform, only luma edges 0 and 2 are filtered (8.7).
+	let step = if mbs.transform_8x8[addr] { 2 } else { 1 };
+	let neighbours = [addr.wrapping_sub(1), addr.wrapping_sub(mbs.width)];
+	if motion.intra[addr] {
+		for (dir, edges) in bs.iter_mut().enumerate() {
+			if outer[dir] {
+				edges[0] = [4; 4];
+			}
+			for edge in (step..4).step_by(step) {
+				edges[edge] = [3; 4];
+			}
+		}
+		return bs;
 	}
-	if mbs.coded[paddr] & (1 << p) != 0 || mbs.coded[qaddr] & (1 << q) != 0 {
-		return 2;
+	let q = Block::new(motion, mbs, addr);
+	for (dir, edges) in bs.iter_mut().enumerate() {
+		if outer[dir] {
+			let paddr = neighbours[dir];
+			edges[0] = if motion.intra[paddr] {
+				[4; 4]
+			} else {
+				let p = Block::new(motion, mbs, paddr);
+				// The q block on the edge, and the p block across it: the left macroblock's
+				// right column, or the top's bottom row.
+				core::array::from_fn(|k| {
+					let (qb, pb) = if dir == 0 { (4 * k, 4 * k + 3) } else { (k, k + 12) };
+					p.strength(pb, &q, qb)
+				})
+			};
+		}
+		for edge in (step..4).step_by(step) {
+			edges[edge] = core::array::from_fn(|k| {
+				let (qb, pb) = if dir == 0 {
+					(edge + 4 * k, edge + 4 * k - 1)
+				} else {
+					(k + 4 * edge, k + 4 * edge - 4)
+				};
+				q.strength(pb, &q, qb)
+			});
+		}
 	}
-	let block = |addr: usize, blk: usize| {
-		let b8 = part8(blk);
-		let refs = [motion.refs[addr][0][b8], motion.refs[addr][1][b8]];
-		(refs, motion.mv[addr][0][blk], motion.mv[addr][1][blk])
-	};
-	u8::from(differs(block(paddr, p), block(qaddr, q)))
+	bs
+}
+
+/// An inter macroblock's motion and coded blocks, as bS compares them.
+struct Block<'a> {
+	coded: u16,
+	refs: &'a [[u64; 4]; 2],
+	mv: &'a [[[i16; 2]; 16]; 2],
+}
+
+impl<'a> Block<'a> {
+	fn new(motion: &'a Motion, mbs: &Mbs, addr: usize) -> Self {
+		Self {
+			coded: mbs.coded[addr],
+			refs: &motion.refs[addr],
+			mv: &motion.mv[addr],
+		}
+	}
+
+	/// The boundary strength between this macroblock's 4x4 block `p` and `q`'s block `qb`,
+	/// both raster indices, neither macroblock intra.
+	#[inline(always)]
+	fn strength(&self, p: usize, q: &Block<'_>, qb: usize) -> u8 {
+		if (self.coded >> p) & 1 != 0 || (q.coded >> qb) & 1 != 0 {
+			return 2;
+		}
+		let motion = |b: &Block<'_>, blk: usize| {
+			let b8 = part8(blk);
+			([b.refs[0][b8], b.refs[1][b8]], b.mv[0][blk], b.mv[1][blk])
+		};
+		let (pm, qm) = (motion(self, p), motion(q, qb));
+		// Most neighbours move alike, which `differs` would find the long way.
+		u8::from(pm != qm && differs(pm, qm))
+	}
 }
 
 /// Whether two blocks' motion, each the pictures it predicts from by list (0 for none) and
