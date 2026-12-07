@@ -204,6 +204,13 @@ impl Plane {
 			row += 1;
 		}
 		// The rows above and below repeat the first and last padded rows whole.
+		proof! {
+			assert((PAD + self.height - 1) * stride <= self.data.len()) by (nonlinear_arith)
+				requires
+					self.height >= 1,
+					self.data.len() == stride * (self.height + 2 * PAD),
+			;
+		}
 		let first = PAD * stride;
 		let last = (PAD + self.height - 1) * stride;
 		let mut k: usize = 0;
