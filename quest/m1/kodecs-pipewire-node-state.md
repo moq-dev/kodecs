@@ -1,38 +1,37 @@
-# [XS] Handle unknown daemon node states in kodecs-pipewire
+# [XS] kodecs-pipewire callbacks never panic on daemon values
 
 ## Goal
 
-`kodecs_pipewire::node::NodeInfoRef::state` (and `NodeInfoRef`'s `Debug` impl)
-returns a non-panicking `NodeState` for daemon node states outside `-1..=3`
-instead of panicking across `extern "C"`, landing before `kodecs-pipewire` 0.1.0
-publishes so the public `NodeState` enum does not require a breaking change
-later. Non-goal: changing other PipeWire object types.
+No value the PipeWire daemon sends makes a kodecs-pipewire callback panic.
+A panic there unwinds into `extern "C"` and aborts the process. This lands
+before kodecs-pipewire's first publish (0.1.0), because one fix changes a
+public enum. Two known cases:
+
+- `node::NodeInfoRef::state()`, and through it `NodeInfoRef`'s `Debug` impl,
+  calls `panic!("Invalid node state: {raw_state}")` on a state outside the
+  ones the crate names. It runs inside the user's node `info` callback.
+- A core `done` event passes the daemon's sequence number to
+  `AsyncSeq::from_raw` (`kodecs-pipewire/src/core/mod.rs`), which runs
+  `debug_assert!(is_async(val))` (`spa/utils/result.rs`). So in debug builds,
+  a sequence number without `SPA_ASYNC_BIT` panics.
+
+Not affected: `ObjectType::client_version` panics on `ObjectType::Other`, but
+`RegistryRc::bind` returns `Error::WrongProxyType` before it gets there.
 
 ## Plan
 
-Inherited from `pipewire-rs` (imported in
-[#97](https://github.com/moq-dev/kodecs/pull/97)) and flagged during review of
-[#178](https://github.com/moq-dev/kodecs/pull/178).
-
-Settled decision (2026-12-06, `/quest-import` of
-[#186](https://github.com/moq-dev/kodecs/issues/186)):
-
-- ✅ Mark `NodeState<'a>` as `#[non_exhaustive]` and add an `Unknown(i32)`
-  variant (rejected: `Unknown(i32)` without `#[non_exhaustive]`; mapping unknown
-  values to `NodeState::Error`). Preserves the raw daemon state code losslessly
-  for callers and `Debug`, and lets future PipeWire node states be added as
-  named variants without a breaking release.
-
-Implementation notes:
-
-- In `kodecs-pipewire/src/node.rs`, add `#[non_exhaustive]` and `Unknown(i32)`
-  to `pub enum NodeState<'a>`.
-- In `NodeInfoRef::state()`, replace `_ => panic!("Invalid node state: {raw_state}")`
-  with `other => NodeState::Unknown(other)` (`pw_node_state` is `c_int`, which
-  is `i32` on Linux).
-- Add a unit test constructing a `pw_node_info` with out-of-range states (such
-  as `-2` and `99`) and checking both `NodeInfoRef::state()` (returns
-  `NodeState::Unknown(...)`) and `format!("{info:?}")` without panicking.
+- Add `NodeState::Unknown(i32)` carrying the raw state, and mark `NodeState`
+  `#[non_exhaustive]` so later PipeWire states can get named variants without
+  a breaking release. Maintainer: ✅ `Unknown(i32)` plus `#[non_exhaustive]`
+  (rejected: an exhaustive enum with `Unknown(i32)`, and mapping unknown
+  states to `Error`, as `StreamState::from_raw` does).
+- Stop the `done` path from asserting on a daemon value. Either take the raw
+  value as-is or check it fallibly; don't keep a debug-only panic.
+  Maintainer: ✅ in this quest (rejected: a separate issue).
+- Cover both with unit tests: a `pw_node_info` with an out-of-range state
+  (`state()` and `format!("{info:?}")`), and a `done` sequence number
+  without the async bit, run in a debug build.
+- Note both in the crate's CHANGELOG under `## [Unreleased]`.
 
 ## Closes
 
