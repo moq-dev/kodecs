@@ -235,7 +235,8 @@ impl Picture {
 	}
 
 	/// The tag [`Decoder::unit`](super::Decoder::unit) was given with the NAL unit of the
-	/// picture's first slice.
+	/// picture's first slice, or for an [`Encoder`](crate::Encoder)'s reconstruction, the
+	/// frame's index from 0.
 	pub fn tag(&self) -> u64 {
 		self.tag
 	}

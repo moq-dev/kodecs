@@ -37,7 +37,8 @@ pub struct Config {
 	/// carry.
 	pub fps: (u32, u32),
 	/// The QP of every macroblock, up to 51: lower is better quality and more bits. A fixed QP
-	/// bounds no bitrate, so the stream's level holds its frame size and rate but not `MaxBR`.
+	/// bounds no bitrate or picture size, so the stream's level holds its frame size and rate
+	/// but not `MaxBR` or `MinCR`.
 	pub qp: u8,
 }
 
@@ -260,39 +261,40 @@ impl Encoder {
 	}
 
 	/// The picture a decoder outputs for the last frame [`encode`](Self::encode) coded, deblocked
-	/// and cropped: the reference later frames will predict from.
+	/// and cropped, tagged with that frame's index from 0.
 	pub fn reconstruction(&self) -> &Picture {
 		&self.pic
 	}
 }
 
-/// The lowest level whose frame size, macroblock rate, and NAL unit size (Table A-1) hold
-/// frames of `width_mbs` by `height_mbs` macroblocks at `fps`, every macroblock at its most bits.
+/// The lowest level whose frame size, macroblock rate, and NAL unit size (Table A-1), and frame
+/// interval (A.3.1's `fR`), hold frames of `width_mbs` by `height_mbs` macroblocks at `fps`,
+/// every macroblock at its most bits.
 ///
-/// A fixed QP bounds no bitrate, so `MaxBR` is left to rate control, as x264 leaves it in CQP
-/// without a VBV.
+/// A fixed QP bounds no bitrate or picture size, so `MaxBR` and each access unit's `MinCR`
+/// bound are left to rate control, as x264 leaves them in CQP without a VBV.
 fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32)) -> Result<Level, Error> {
-	// Each level with its MaxFS and MaxMBPS.
-	const LEVELS: [(Level, u64); 19] = [
-		(Level::L1, 1485),
-		(Level::L1_1, 3000),
-		(Level::L1_2, 6000),
-		(Level::L1_3, 11880),
-		(Level::L2, 11880),
-		(Level::L2_1, 19800),
-		(Level::L2_2, 20250),
-		(Level::L3, 40500),
-		(Level::L3_1, 108000),
-		(Level::L3_2, 216000),
-		(Level::L4, 245760),
-		(Level::L4_1, 245760),
-		(Level::L4_2, 522240),
-		(Level::L5, 589824),
-		(Level::L5_1, 983040),
-		(Level::L5_2, 2073600),
-		(Level::L6, 4177920),
-		(Level::L6_1, 8355840),
-		(Level::L6_2, 16711680),
+	// Each level with its MaxMBPS and its most frames a second, `1 / fR`.
+	const LEVELS: [(Level, u64, u64); 19] = [
+		(Level::L1, 1485, 172),
+		(Level::L1_1, 3000, 172),
+		(Level::L1_2, 6000, 172),
+		(Level::L1_3, 11880, 172),
+		(Level::L2, 11880, 172),
+		(Level::L2_1, 19800, 172),
+		(Level::L2_2, 20250, 172),
+		(Level::L3, 40500, 172),
+		(Level::L3_1, 108000, 172),
+		(Level::L3_2, 216000, 172),
+		(Level::L4, 245760, 172),
+		(Level::L4_1, 245760, 172),
+		(Level::L4_2, 522240, 172),
+		(Level::L5, 589824, 172),
+		(Level::L5_1, 983040, 172),
+		(Level::L5_2, 2073600, 172),
+		(Level::L6, 4177920, 300),
+		(Level::L6_1, 8355840, 300),
+		(Level::L6_2, 16711680, 300),
 	];
 	let (w, h) = (u64::from(width_mbs), u64::from(height_mbs));
 	let frame = w * h;
@@ -304,13 +306,14 @@ fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32)) -> Result<Level, Erro
 	let rate = (frame * u64::from(fps.0)).div_ceil(u64::from(fps.1));
 	// Every macroblock at its most, plus emulation prevention's worst case, a byte in three.
 	let bytes = frame as usize * MAX_MB_BITS / 8 * 3 / 2 + 1024;
-	for (level, max_mbps) in LEVELS {
+	for (level, max_mbps, max_fps) in LEVELS {
 		let limits = Limits::new(Profile::Baseline, false, level)?;
 		let max_fs = u64::from(limits.max_fs);
 		if frame <= max_fs
 			&& w * w <= 8 * max_fs
 			&& h * h <= 8 * max_fs
 			&& rate <= max_mbps
+			&& u64::from(fps.0) <= max_fps * u64::from(fps.1)
 			&& bytes <= limits.max_nal_bytes
 		{
 			return Ok(level);
@@ -539,5 +542,9 @@ pub(crate) mod tests {
 		assert_eq!(level(80, 45, (60, 1)), Ok(Level::L3_2));
 		assert_eq!(level(120, 68, (30, 1)), Ok(Level::L4_1));
 		assert_eq!(level(120, 68, (60, 1)), Ok(Level::L4_2));
+		// Past 172 frames a second, A.3.1's fR allows only level 6 and up.
+		assert_eq!(level(80, 45, (172, 1)), Ok(Level::L5_1));
+		assert_eq!(level(80, 45, (240, 1)), Ok(Level::L6));
+		assert_eq!(level(80, 45, (301, 1)), Err(Error::Level));
 	}
 }
