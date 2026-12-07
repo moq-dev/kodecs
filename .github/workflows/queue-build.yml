@@ -59,7 +59,7 @@ jobs:
       # Cargo goes through mbx's store the runners share with moq-dev/moq's
       # queue, so a dependency either already built is restored, not rebuilt.
       # Local storage only: a self-hosted runner gets no remote cache key.
-      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
         id: mbx
         with:
           version: 2.0.0
