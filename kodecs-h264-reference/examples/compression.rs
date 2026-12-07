@@ -1,6 +1,9 @@
 //! Prints each encoder's BD-rate against x264 `medium` on one thread (`lineup::ANCHOR`), on
 //! every raw source, by PSNR, SSIM, and VMAF: `just compression`.
 //!
+//! `just compression [mode] [source]` prints only the mode named as the tables are (`live`,
+//! `live-qp`, or `intra`) and the sources whose names start with `source`, such as `camera`.
+//!
 //! Three tables: live streams, each source at the four bitrates of its `lineup::ladder`; the
 //! same pictures at `lineup::QPS` without rate control, where kodecs-h264 joins until it holds a
 //! bitrate; and every picture intra at `lineup::QPS`. FFmpeg decodes the streams for scoring. A negative BD-rate spends fewer bits than the anchor for the
@@ -62,14 +65,20 @@ fn curve(codec: Codec, mode: Mode, source: &Source, threads: Threads) -> Curve {
 }
 
 fn main() {
-	for mode in [Mode::Live, Mode::LiveQp, Mode::Intra] {
+	let mut args = std::env::args().skip(1);
+	let (only_mode, only_source) = (args.next(), args.next());
+	let modes = [Mode::Live, Mode::LiveQp, Mode::Intra]
+		.into_iter()
+		.filter(|mode| only_mode.as_ref().is_none_or(|only| *only == mode.to_string()));
+	for mode in modes {
 		println!("{mode}: BD-rate against {ANCHOR} on one thread; negative spends fewer bits for the same quality");
 		println!();
 		println!(
 			"{:<40} {:>8} {:>8} {:>8}",
 			"encoder/source/threads", "PSNR", "SSIM", "VMAF"
 		);
-		for name in source::sources() {
+		let sources = source::sources().into_iter();
+		for name in sources.filter(|name| only_source.as_ref().is_none_or(|only| name.starts_with(only.as_str()))) {
 			let source = Source::open(&name).unwrap_or_else(|err| panic!("reading {name}: {err}"));
 			let anchor = curve(ANCHOR, mode, &source, Threads::One);
 			for (codec, threads) in mode.codecs() {
