@@ -886,6 +886,13 @@ impl<'a> SliceHeaderBuilder<'a> {
 		self
 	}
 
+	/// `num_ref_idx_l0_active_minus1 + 1` of a P or B slice, in 1..=32, overriding the PPS's
+	/// default.
+	pub fn num_ref_idx_l0_active(mut self, count: u8) -> Self {
+		self.header.num_ref_idx_l0_active = count;
+		self
+	}
+
 	/// `idr_pic_id`, which IDR pictures require and others refuse.
 	pub fn idr_pic_id(mut self, id: u32) -> Self {
 		self.header.idr_pic_id = Some(id);

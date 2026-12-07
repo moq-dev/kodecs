@@ -40,24 +40,26 @@ pub fn forward4x4(r: &[i32; 16]) -> [i32; 16] {
 	w
 }
 
-/// Quantizes `value` with multiplier `quant` and `bits` of shift, rounding a third of a step
-/// up, as intra blocks favour.
-fn quantize(value: i32, quant: i32, bits: u32) -> i32 {
-	let magnitude = ((i64::from(value.unsigned_abs()) * i64::from(quant) + (1i64 << bits) / 3) >> bits) as i32;
+/// Quantizes `value` with multiplier `quant` and `bits` of shift, rounding up from a third of a
+/// step for intra blocks and a sixth for inter ones, whose prediction leaves noisier residuals
+/// (x264's deadzones).
+fn quantize(value: i32, quant: i32, bits: u32, intra: bool) -> i32 {
+	let round = (1i64 << bits) / if intra { 3 } else { 6 };
+	let magnitude = ((i64::from(value.unsigned_abs()) * i64::from(quant) + round) >> bits) as i32;
 	if value < 0 { -magnitude } else { magnitude }
 }
 
 /// Quantizes a 4x4 block's coefficients `w` (raster order) at `qp` into `levels` in scan order
 /// from scan position `first`, which the decoder's
 /// [`scale`](crate::decode::transform::scale) takes back, returning the non-zero count.
-pub fn quant4x4(w: &[i32; 16], qp: i32, first: usize, levels: &mut [i32; 16]) -> u8 {
+pub fn quant4x4(w: &[i32; 16], qp: i32, first: usize, intra: bool, levels: &mut [i32; 16]) -> u8 {
 	*levels = [0; 16];
 	let bits = 15 + (qp / 6) as u32;
 	let row = &QUANT[(qp % 6) as usize];
 	let mut count = 0;
 	for i in first..16 {
 		let at = ZIGZAG[i] as usize;
-		let level = quantize(w[at], row[NORM_CLASS[at] as usize], bits);
+		let level = quantize(w[at], row[NORM_CLASS[at] as usize], bits, intra);
 		levels[i - first] = level;
 		count += u8::from(level != 0);
 	}
@@ -73,7 +75,7 @@ pub fn quant_luma_dc(dc: &[i32; 16], qp: i32, levels: &mut [i32; 16]) -> u8 {
 	let quant = QUANT[(qp % 6) as usize][0];
 	let mut count = 0;
 	for (i, level) in levels.iter_mut().enumerate() {
-		*level = quantize(f[ZIGZAG[i] as usize] >> 1, quant, bits);
+		*level = quantize(f[ZIGZAG[i] as usize] >> 1, quant, bits, true);
 		count += u8::from(*level != 0);
 	}
 	count
@@ -82,7 +84,7 @@ pub fn quant_luma_dc(dc: &[i32; 16], qp: i32, levels: &mut [i32; 16]) -> u8 {
 /// 4:2:0 chroma DC: the 2x2 Hadamard transform of the four blocks' DC coefficients, raster
 /// order, quantized at QP'C into raster order, which the decoder's
 /// [`chroma_dc`](crate::decode::transform::chroma_dc) takes back. Returns the non-zero count.
-pub fn quant_chroma_dc(c: &[i32; 4], qp: i32, levels: &mut [i32; 4]) -> u8 {
+pub fn quant_chroma_dc(c: &[i32; 4], qp: i32, intra: bool, levels: &mut [i32; 4]) -> u8 {
 	let f = [
 		c[0] + c[1] + c[2] + c[3],
 		c[0] - c[1] + c[2] - c[3],
@@ -93,10 +95,44 @@ pub fn quant_chroma_dc(c: &[i32; 4], qp: i32, levels: &mut [i32; 4]) -> u8 {
 	let quant = QUANT[(qp % 6) as usize][0];
 	let mut count = 0;
 	for (level, f) in levels.iter_mut().zip(f) {
-		*level = quantize(f, quant, bits);
+		*level = quantize(f, quant, bits, intra);
 		count += u8::from(*level != 0);
 	}
 	count
+}
+
+/// How much a block of quantized `levels` (scan order) is worth coding, x264's decimation score:
+/// 9, past any threshold, once a level exceeds 1, and otherwise more the more its ones cluster
+/// at the low frequencies. Inter coding drops blocks scoring under a threshold, whose isolated
+/// ones cost more bits than the distortion they save.
+pub fn decimate_score(levels: &[i32]) -> u32 {
+	/// The score of a one by the zeros before it in scan order.
+	const RUN: [u32; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+	let mut score = 0;
+	// The zeros since the last one, or the block's start.
+	let mut run = 0;
+	for &level in levels {
+		match level.unsigned_abs() {
+			0 => run += 1,
+			1 => {
+				score += RUN[run];
+				run = 0;
+			}
+			_ => return 9,
+		}
+	}
+	score
+}
+
+/// The sum of absolute differences of a 16x16 block, which the full-sample motion search
+/// compares.
+pub fn sad16x16(src: &[u8], src_stride: usize, pred: &[u8], pred_stride: usize) -> u32 {
+	let mut sum = 0;
+	for y in 0..16 {
+		let (s, p) = (&src[y * src_stride..][..16], &pred[y * pred_stride..][..16]);
+		sum += s.iter().zip(p).map(|(&a, &b)| u32::from(a.abs_diff(b))).sum::<u32>();
+	}
+	sum
 }
 
 /// The sum of absolute Hadamard-transformed differences of a 4x4 block, halved: a closer
@@ -151,7 +187,7 @@ mod tests {
 				let r: [i32; 16] =
 					std::array::from_fn(|_| (rng.below(64) as i32 - 32).clamp(-i32::from(pred), 255 - i32::from(pred)));
 				let mut levels = [0; 16];
-				quant4x4(&forward4x4(&r), qp, 0, &mut levels);
+				quant4x4(&forward4x4(&r), qp, 0, qp % 2 == 0, &mut levels);
 				let mut d = [0; 16];
 				scale(&levels, 0, qp, None, &FLAT_4X4, &mut d).unwrap();
 				let mut out = [pred; 16];
@@ -187,12 +223,38 @@ mod tests {
 					assert!((b - 64 * flat).abs() <= tolerance, "qp {qp}: {b} for {flat}");
 				}
 				let mut levels = [0; 4];
-				quant_chroma_dc(&[16 * flat; 4], qp, &mut levels);
+				quant_chroma_dc(&[16 * flat; 4], qp, true, &mut levels);
 				for b in chroma_dc(&levels, qp, FLAT_4X4[0]).unwrap() {
 					assert!((b - 64 * flat).abs() <= tolerance, "qp {qp}: {b} for {flat}");
 				}
 			}
 		}
+	}
+
+	/// x264's worked cases: a level past 1 scores 9, and ones score by the zeros before them.
+	#[test]
+	fn decimation_scores() {
+		let mut levels = [0i32; 16];
+		assert_eq!(decimate_score(&levels), 0);
+		levels[0] = 1;
+		assert_eq!(decimate_score(&levels), 3);
+		levels[2] = -1;
+		// The one at 2 follows a zero (2), the one at 0 none (3).
+		assert_eq!(decimate_score(&levels), 5);
+		levels[15] = 1;
+		// Twelve zeros before the last one score nothing.
+		assert_eq!(decimate_score(&levels), 5);
+		levels[5] = 2;
+		assert_eq!(decimate_score(&levels), 9);
+	}
+
+	#[test]
+	fn sad_counts_differences() {
+		let a = [10u8; 256];
+		let mut b = a;
+		b[17] = 13;
+		b[255] = 4;
+		assert_eq!(sad16x16(&a, 16, &b, 16), 9);
 	}
 
 	#[test]

@@ -353,7 +353,7 @@ type Step = (Filter, usize, usize);
 		r.0.1 <= 1 && r.0.2 <= 1,
 		r.1 matches Some(s) ==> s.1 <= 1 && s.2 <= 1,
 ))]
-pub(super) fn plan(fx: u8, fy: u8) -> (Step, Option<Step>) {
+pub(crate) fn plan(fx: u8, fy: u8) -> (Step, Option<Step>) {
 	match (fx, fy) {
 		(0, 0) => ((Filter::Copy, 0, 0), None),
 		(2, 0) => ((Filter::H, 0, 0), None),

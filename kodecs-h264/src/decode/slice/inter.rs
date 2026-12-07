@@ -553,7 +553,7 @@ fn block(
 /// `src`, displaced by the luma vector `mv`, in eighth chroma samples, into `dst` with rows
 /// `stride` apart.
 #[allow(clippy::too_many_arguments, reason = "a block's geometry and motion")]
-pub(in crate::decode) fn chroma(
+pub(crate) fn chroma(
 	dst: &mut [u8],
 	stride: usize,
 	src: &Plane,

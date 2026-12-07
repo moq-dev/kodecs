@@ -3,7 +3,7 @@
 
 use crate::decode::cavlc::Block;
 use crate::decode::macroblock::{Context, Kind, Mb, chroma_nc, luma_nc, raster};
-use crate::decode::tables::{CBP_INTRA, COEFF_TOKEN, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_DC};
+use crate::decode::tables::{CBP_INTER, CBP_INTRA, COEFF_TOKEN, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_DC};
 use crate::syntax::Error;
 use crate::syntax::write::BitWriter;
 
@@ -104,7 +104,7 @@ pub fn residual_block(w: &mut BitWriter, nc: i32, kind: Block, coeff: &[i32; 16]
 }
 
 /// Writes `macroblock_layer()` for `mb`, as [`parse`](crate::decode::macroblock::parse) reads
-/// it back: intra macroblocks only, in any slice type.
+/// it back: intra macroblocks in any slice type, and `P_L0_16x16` in P slices.
 pub fn write(w: &mut BitWriter, ctx: &Context, mb: &Mb) -> Result<(), Error> {
 	let offset = if ctx.b {
 		23
@@ -137,6 +137,20 @@ pub fn write(w: &mut BitWriter, ctx: &Context, mb: &Mb) -> Result<(), Error> {
 			}
 			w.ue(offset + 1 + u32::from(mode) + 4 * u32::from(mb.cbp >> 4) + ac)?;
 			w.ue(mb.chroma_mode.into())?;
+		}
+		Kind::Inter16x16 if ctx.p && !ctx.b => {
+			w.ue(0)?;
+			// ref_idx_l0, te(v) (9.1.2): absent with one reference, an inverted bit with two.
+			match ctx.refs[0] {
+				0 | 1 => {}
+				2 => w.bit(mb.ref_idx[0][0] == 0),
+				_ => w.ue(mb.ref_idx[0][0].into())?,
+			}
+			for v in mb.mvd[0][0][0] {
+				w.se(v)?;
+			}
+			let code = CBP_INTER.iter().position(|&cbp| cbp == mb.cbp).ok_or(Error::Range)?;
+			w.ue(code as u32)?;
 		}
 		Kind::Pcm => {
 			w.ue(offset + 25)?;
@@ -261,10 +275,11 @@ mod tests {
 		assert!(refused > 0, "no level past CAVLC's range was tried");
 	}
 
-	/// A random intra macroblock, its counts consistent with its coefficients.
-	fn random_mb(rng: &mut Rng) -> Mb {
+	/// A random macroblock, `P_L0_16x16` among them in P slices, its counts consistent with its
+	/// coefficients.
+	fn random_mb(rng: &mut Rng, ctx: &Context) -> Mb {
 		let mut mb = Mb::new();
-		match rng.below(5) {
+		match rng.below(if ctx.p && !ctx.b { 6 } else { 5 }) {
 			0 => {
 				mb.kind = Kind::Pcm;
 				mb.pcm = std::array::from_fn(|_| rng.below(256) as u8);
@@ -278,6 +293,12 @@ mod tests {
 				}
 				mb.cbp = CBP_INTRA[rng.below(48) as usize];
 			}
+			5 => {
+				mb.kind = Kind::Inter16x16;
+				mb.ref_idx[0][0] = rng.below(ctx.refs[0].into()) as u8;
+				mb.mvd[0][0][0] = [0; 2].map(|_| coefficient(rng, true));
+				mb.cbp = CBP_INTER[rng.below(48) as usize];
+			}
 			_ => {
 				mb.kind = Kind::I16x16(rng.below(4) as u8);
 				mb.cbp = if rng.below(2) == 0 { 0 } else { 15 } | (rng.below(3) as u8) << 4;
@@ -286,11 +307,13 @@ mod tests {
 				}
 			}
 		}
-		mb.chroma_mode = rng.below(4) as u8;
-		if mb.cbp != 0 || mb.kind != Kind::INxN {
+		if mb.kind.intra() {
+			mb.chroma_mode = rng.below(4) as u8;
+		}
+		if mb.cbp != 0 || matches!(mb.kind, Kind::I16x16(_)) {
 			mb.qp_delta = rng.below(52) as i32 - 26;
 		}
-		let max = if mb.kind == Kind::INxN { 16 } else { 15 };
+		let max = if matches!(mb.kind, Kind::I16x16(_)) { 15 } else { 16 };
 		for blk in 0..16 {
 			if mb.cbp & (1 << (blk / 4)) != 0 {
 				for c in &mut mb.luma[blk][..max] {
@@ -317,8 +340,8 @@ mod tests {
 		mb
 	}
 
-	/// Every intra macroblock the writer codes parses back to itself, in I, P, and B slices,
-	/// beside any neighbours.
+	/// Every macroblock the writer codes parses back to itself, intra ones in I, P, and B slices
+	/// and inter ones in P slices with one to three references, beside any neighbours.
 	#[test]
 	fn macroblocks_round_trip() {
 		let mut rng = Rng::new(5);
@@ -330,11 +353,11 @@ mod tests {
 				transform_8x8: false,
 				direct_8x8: false,
 				extended_levels: false,
-				refs: [1, 1],
+				refs: [1 + (n / 3 % 3) as u8, 1],
 				left: side(&mut rng),
 				top: side(&mut rng),
 			};
-			let mb = random_mb(&mut rng);
+			let mb = random_mb(&mut rng, &ctx);
 			let mut w = BitWriter::default();
 			// An offset start, so PCM's alignment has bits to fill.
 			for _ in 0..n % 8 {
