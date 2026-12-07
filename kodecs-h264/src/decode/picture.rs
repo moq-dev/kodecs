@@ -234,8 +234,8 @@ impl Picture {
 		self.planes[0].height - self.crop[2] - self.crop[3]
 	}
 
-	/// The tag [`Decoder::decode`](super::Decoder::decode) was given with the first NAL unit of
-	/// the picture's access unit.
+	/// The tag [`Decoder::unit`](super::Decoder::unit) was given with the NAL unit of the
+	/// picture's first slice.
 	pub fn tag(&self) -> u64 {
 		self.tag
 	}

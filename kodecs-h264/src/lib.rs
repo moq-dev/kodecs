@@ -15,7 +15,9 @@
 //!
 //! The [`Decoder`] takes progressive 8-bit 4:2:0 Main profile streams (CAVLC and CABAC; I, P,
 //! and B slices; weighted prediction), returning [`Picture`]s in output order, and refuses
-//! others, such as High profile's 8x8 transform, with [`Error::Unsupported`]. It decodes the
+//! others, such as High profile's 8x8 transform, with [`Error::Unsupported`]. It takes NAL
+//! units whole or in pieces as they arrive, decoding every macroblock each piece completes, and
+//! outputs a picture at its last macroblock when the stream needs no reordering. It decodes the
 //! base layer of an SVC or MVC stream, skipping the extensions' NAL units as the spec has a
 //! decoder without them do.
 //!
@@ -39,7 +41,7 @@ mod decode;
 pub mod fuzz;
 mod syntax;
 
-pub use decode::{Decoder, Picture, PlaneRef};
+pub use decode::{Decoder, Decoding, Picture, PlaneRef};
 pub use syntax::*;
 
 #[cfg(test)]

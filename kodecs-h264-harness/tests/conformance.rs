@@ -34,6 +34,19 @@ fn kodecs() {
 	});
 }
 
+/// kodecs-h264's decoder fed each access unit in 7-byte pieces, as packets off a network arrive,
+/// which split most macroblocks and slice headers, decodes every stream it decodes whole bit for
+/// bit. The `split` fuzz target covers other splits.
+#[test]
+fn packets() {
+	each(|archive| {
+		if !in_main(&archive.bitstream()?) {
+			return Ok(());
+		}
+		archive.check(&mut Kodecs::packets(7)).map(drop)
+	});
+}
+
 /// BA1_FT_C, whose pictures hold several slices each, decodes the same as the base layer of an
 /// SVC stream: with a prefix unit before each slice and an extension slice after it, it splits
 /// strictly into as many access units, and kodecs-h264 outputs the same pictures.
