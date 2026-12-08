@@ -164,6 +164,10 @@ pub struct SocketStatistics {
 	/// (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT).
 	pub rx_bytes: u64, // byteRecvTotal
 
+	/// Same as [tx_retransmit_data](#tx_retransmit_data), but expressed in bytes, with the headers
+	/// [tx_bytes](#tx_bytes) counts.
+	pub tx_retransmit_bytes: u64, // byteRetransTotal
+
 	/// Same as [rx_unique_data](#tx_unique_data), but expressed in bytes, including payload and all
 	/// the headers (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT).
 	pub rx_unique_bytes: u64, // byteRecvUniqueTotal
@@ -202,6 +206,16 @@ pub struct SocketStatistics {
 	/// A packet can be acknowledged, but not yet ready to play. This range includes all packets
 	/// regardless of whether they are ready to play or not.
 	pub rx_acknowledged_time: Duration, // msRcvBuf
+
+	/// The peer receiver's smoothed round-trip time, as its latest accepted ACK carries it.
+	///
+	/// `None` until an ACK carries one, or while the peer's estimate is negative.
+	pub tx_average_rtt: Option<Duration>, // msRTT
+
+	/// The receiver's smoothed round-trip time, measured from each ACK to its ACK2.
+	///
+	/// `None` until the first ACK2 arrives.
+	pub rx_average_rtt: Option<Duration>, // msRTT
 
 	/// The number of packets received but IGNORED due to having arrived too late.
 	///

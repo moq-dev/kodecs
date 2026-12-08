@@ -42,6 +42,11 @@ impl Rtt {
 		Duration::from_micros(self.mean.as_micros().try_into().unwrap())
 	}
 
+	/// The mean, or `None` if it is negative, as a peer's ACK may claim.
+	pub(crate) fn checked_mean(&self) -> Option<Duration> {
+		u64::try_from(self.mean.as_micros()).ok().map(Duration::from_micros)
+	}
+
 	pub(crate) fn variance_as_duration(&self) -> Duration {
 		Duration::from_micros(self.variance.as_micros().try_into().unwrap())
 	}
