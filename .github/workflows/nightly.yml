@@ -151,7 +151,7 @@ jobs:
             accept-flake-config = true
             max-jobs = auto
 
-      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
         with:
           version: 2.0.0
           backend: local
@@ -268,7 +268,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: just@1.59.0,cargo-shear@1.14.1,cargo-sort@2.1.4
 
@@ -279,8 +279,8 @@ jobs:
       # release asset's SHA256SUMS entry.
       - name: Install quest
         env:
-          QUEST_TAG: v0.38.0
-          QUEST_SHA256: c37e40215de472f5465cb73530750e4e26f4aa6b74530375435d680085e8f5cf
+          QUEST_TAG: v0.39.1
+          QUEST_SHA256: a4ac0f0836b83d7fec03e8c8066d10d56066911e9cb61d7efa7bb058be280e85
         run: |
           tag_rev=$(git ls-remote https://github.com/kixel-ai/quest "refs/tags/$QUEST_TAG" "refs/tags/$QUEST_TAG^{}" | tail -1 | cut -f1)
           lock_rev=$(jq -r '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)

@@ -2,10 +2,9 @@ pub(crate) mod connect;
 mod hsv5;
 pub(crate) mod listen;
 
-use std::{error::Error, fmt, io, net::SocketAddr};
+use std::{error::Error, fmt, net::SocketAddr};
 
 use crate::{
-	connection::Connection,
 	options::{PacketSize, StreamId},
 	packet::*,
 	settings::KeySettings,
@@ -25,11 +24,8 @@ pub enum ConnectError {
 	ConclusionExpected,
 	UnsupportedProtocolVersion(u32),
 	InvalidHandshakeCookie(i32, i32),
-	ExpectedHsReq,
 	ExpectedHsResp,
 	ExpectedExtFlags,
-	ExpectedNoExtFlags,
-	ExpectedAccessControlResponse,
 	ParseFailed(PacketParseError),
 }
 
@@ -83,21 +79,6 @@ pub enum ConnectionReject {
 	Rejected(RejectReason),
 }
 
-#[derive(Debug)]
-#[allow(
-	clippy::large_enum_variant,
-	reason = "short-lived and one per connection, so boxing buys nothing"
-)]
-pub enum ConnectionResult {
-	NotHandled(ConnectError),
-	Reject(Option<(Packet, SocketAddr)>, ConnectionReject),
-	SendPacket((Packet, SocketAddr)),
-	Connected(Option<(Packet, SocketAddr)>, Connection),
-	NoAction,
-	RequestAccess(AccessControlRequest),
-	Failure(io::Error),
-}
-
 impl fmt::Display for ConnectError {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		use ConnectError::*;
@@ -116,17 +97,9 @@ impl fmt::Display for ConnectError {
 			InvalidHandshakeCookie(expected, got) => {
 				write!(f, "Received invalid cookie, expected {expected}, got {got}")
 			}
-			ExpectedHsReq => write!(f, "Responder got handshake flags, but expected request, not response"),
 			ExpectedHsResp => write!(f, "Initiator got handshake flags, but expected response, not request"),
 			ExpectedExtFlags => write!(f, "Responder expected handshake flags, but got none"),
-			ExpectedNoExtFlags => {
-				write!(f, "Initiator did not expect handshake flags, but got some")
-			}
 			ParseFailed(e) => write!(f, "Failed to parse packet: {e}"),
-			ExpectedAccessControlResponse => write!(
-				f,
-				"Expected an access control response but instead received a packet from the peer"
-			),
 		}
 	}
 }

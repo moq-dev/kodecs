@@ -72,7 +72,7 @@ pub fn probe(display: &Display) -> anyhow::Result<()> {
 /// which are what cost something to build. A caller converting every frame of
 /// a stream, or of a few renditions, pays for each once.
 pub struct Processor {
-	display: Arc<Display>,
+	display: Display,
 	/// How the driver reads a named color space; see [`Colors`].
 	colors: Colors,
 	/// The NV12 surfaces [`resize`](Self::resize) writes into, recycled per size.
@@ -101,8 +101,8 @@ impl Processor {
 	/// which GPU should use. A machine with more than one wants
 	/// [`Processor::new`] or [`Processor::with_display`] instead.
 	pub fn open() -> anyhow::Result<Self> {
-		let (_, display) = crate::display::open_first(|display| probe(display))
-			.map_err(|e| e.context("find a render node that post-processes video"))?;
+		let (_, display) =
+			crate::display::open_first(probe).map_err(|e| e.context("find a render node that post-processes video"))?;
 		Self::with_display(display)
 	}
 
@@ -115,7 +115,7 @@ impl Processor {
 	///
 	/// Fails when the device has no `VAEntrypointVideoProc`, which is how a
 	/// caller finds out before the first frame rather than during it.
-	pub fn with_display(display: Arc<Display>) -> anyhow::Result<Self> {
+	pub fn with_display(display: Display) -> anyhow::Result<Self> {
 		// Asking for the attribute is the probe: a device without the VPP
 		// entrypoint fails here instead of at vaCreateConfig, with an error that
 		// says which entrypoint was missing.
@@ -154,7 +154,7 @@ impl Processor {
 	}
 
 	/// Returns the display this processor runs on, to share with a decoder or an encoder.
-	pub fn display(&self) -> &Arc<Display> {
+	pub fn display(&self) -> &Display {
 		&self.display
 	}
 
@@ -196,7 +196,7 @@ impl Processor {
 	{
 		// A surface id means something only on the display that made it, and
 		// the driver would read another display's id as one of its own.
-		if !Arc::ptr_eq(input.display(), &self.display) || !Arc::ptr_eq(output.display(), &self.display) {
+		if !input.display().ptr_eq(&self.display) || !output.display().ptr_eq(&self.display) {
 			anyhow::bail!("a VPP blit between surfaces of another display");
 		}
 		let size = output.size();
@@ -243,7 +243,7 @@ impl Processor {
 			})
 			.alloc()?;
 		self.blit(input, output.get(), input_color, output_color)?;
-		ExportedFrame::export(Arc::new(output), 0, size)
+		Ok(ExportedFrame::export(Arc::new(output), 0, size)?)
 	}
 
 	/// Blits `input` into a new driver-allocated surface of `fourcc`, `width` and `height`.

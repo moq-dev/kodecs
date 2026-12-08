@@ -29,12 +29,15 @@ impl PictureH264 {
 	}
 }
 
-/// Wrapper over the `seq_fields` bindgen field in `VAPictureParameterBufferH264`.
-pub struct H264SeqFields(bindings::_VAPictureParameterBufferH264__bindgen_ty_1);
-
-impl H264SeqFields {
+va_bitfield_wrapper! {
+	/// Wrapper over the `seq_fields` bindgen field in `VAPictureParameterBufferH264`.
+	pub struct H264SeqFields(
+		_VAPictureParameterBufferH264__bindgen_ty_1,
+		bits: _VAPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1,
+		padding: __bindgen_padding_0
+	);
 	/// Creates the bindgen field
-	pub fn new(
+	fields: [
 		chroma_format_idc: u32,
 		residual_colour_transform_flag: u32,
 		gaps_in_frame_num_value_allowed_flag: u32,
@@ -46,37 +49,18 @@ impl H264SeqFields {
 		pic_order_cnt_type: u32,
 		log2_max_pic_order_cnt_lsb_minus4: u32,
 		delta_pic_order_always_zero_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			chroma_format_idc,
-			residual_colour_transform_flag,
-			gaps_in_frame_num_value_allowed_flag,
-			frame_mbs_only_flag,
-			mb_adaptive_frame_field_flag,
-			direct_8x8_inference_flag,
-			min_luma_bi_pred_size8x8,
-			log2_max_frame_num_minus4,
-			pic_order_cnt_type,
-			log2_max_pic_order_cnt_lsb_minus4,
-			delta_pic_order_always_zero_flag,
-		);
-
-		Self(bindings::_VAPictureParameterBufferH264__bindgen_ty_1 {
-			bits: bindings::_VAPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-				__bindgen_padding_0: Default::default(),
-			},
-		})
-	}
+	]
 }
 
-/// Wrapper over the `pic_fields` bindgen field in `VAPictureParameterBufferH264`.
-pub struct H264PicFields(bindings::_VAPictureParameterBufferH264__bindgen_ty_2);
-
-impl H264PicFields {
+va_bitfield_wrapper! {
+	/// Wrapper over the `pic_fields` bindgen field in `VAPictureParameterBufferH264`.
+	pub struct H264PicFields(
+		_VAPictureParameterBufferH264__bindgen_ty_2,
+		bits: _VAPictureParameterBufferH264__bindgen_ty_2__bindgen_ty_1,
+		padding: __bindgen_padding_0
+	);
 	/// Creates the bindgen field
-	pub fn new(
+	fields: [
 		entropy_coding_mode_flag: u32,
 		weighted_pred_flag: u32,
 		weighted_bipred_idc: u32,
@@ -87,28 +71,7 @@ impl H264PicFields {
 		deblocking_filter_control_present_flag: u32,
 		redundant_pic_cnt_present_flag: u32,
 		reference_pic_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAPictureParameterBufferH264__bindgen_ty_2__bindgen_ty_1::new_bitfield_1(
-			entropy_coding_mode_flag,
-			weighted_pred_flag,
-			weighted_bipred_idc,
-			transform_8x8_mode_flag,
-			field_pic_flag,
-			constrained_intra_pred_flag,
-			pic_order_present_flag,
-			deblocking_filter_control_present_flag,
-			redundant_pic_cnt_present_flag,
-			reference_pic_flag,
-		);
-
-		Self(bindings::_VAPictureParameterBufferH264__bindgen_ty_2 {
-			bits: bindings::_VAPictureParameterBufferH264__bindgen_ty_2__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-				__bindgen_padding_0: Default::default(),
-			},
-		})
-	}
+	]
 }
 
 /// A wrapper over `VAPictureParameterBufferH264` FFI type
@@ -349,11 +312,14 @@ impl IQMatrixBufferH264 {
 	}
 }
 
-/// Wrapper over the `seq_fields` bindgen field in `VAEncSequenceParameterBufferH264`
-pub struct H264EncSeqFields(bindings::_VAEncSequenceParameterBufferH264__bindgen_ty_1);
-
-impl H264EncSeqFields {
-	pub fn new(
+va_bitfield_wrapper! {
+	/// Wrapper over the `seq_fields` bindgen field in `VAEncSequenceParameterBufferH264`
+	pub struct H264EncSeqFields(
+		_VAEncSequenceParameterBufferH264__bindgen_ty_1,
+		bits: _VAEncSequenceParameterBufferH264__bindgen_ty_1__bindgen_ty_1,
+		padding: __bindgen_padding_0
+	);
+	fields: [
 		chroma_format_idc: u32,
 		frame_mbs_only_flag: u32,
 		mb_adaptive_frame_field_flag: u32,
@@ -363,34 +329,17 @@ impl H264EncSeqFields {
 		pic_order_cnt_type: u32,
 		log2_max_pic_order_cnt_lsb_minus4: u32,
 		delta_pic_order_always_zero_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAEncSequenceParameterBufferH264__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			chroma_format_idc,
-			frame_mbs_only_flag,
-			mb_adaptive_frame_field_flag,
-			seq_scaling_matrix_present_flag,
-			direct_8x8_inference_flag,
-			log2_max_frame_num_minus4,
-			pic_order_cnt_type,
-			log2_max_pic_order_cnt_lsb_minus4,
-			delta_pic_order_always_zero_flag,
-		);
-
-		Self(bindings::_VAEncSequenceParameterBufferH264__bindgen_ty_1 {
-			bits: bindings::_VAEncSequenceParameterBufferH264__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-				__bindgen_padding_0: Default::default(),
-			},
-		})
-	}
+	]
 }
 
-#[derive(Default)]
-pub struct H264VuiFields(bindings::_VAEncSequenceParameterBufferH264__bindgen_ty_2);
-
-impl H264VuiFields {
-	pub fn new(
+va_bitfield_wrapper! {
+	#[derive(Default)]
+	pub struct H264VuiFields(
+		_VAEncSequenceParameterBufferH264__bindgen_ty_2,
+		bits: _VAEncSequenceParameterBufferH264__bindgen_ty_2__bindgen_ty_1,
+		trailing: Default::default()
+	);
+	fields: [
 		aspect_ratio_info_present_flag: u32,
 		timing_info_present_flag: u32,
 		bitstream_restriction_flag: u32,
@@ -399,26 +348,7 @@ impl H264VuiFields {
 		fixed_frame_rate_flag: u32,
 		low_delay_hrd_flag: u32,
 		motion_vectors_over_pic_boundaries_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAEncSequenceParameterBufferH264__bindgen_ty_2__bindgen_ty_1::new_bitfield_1(
-			aspect_ratio_info_present_flag,
-			timing_info_present_flag,
-			bitstream_restriction_flag,
-			log2_max_mv_length_horizontal,
-			log2_max_mv_length_vertical,
-			fixed_frame_rate_flag,
-			low_delay_hrd_flag,
-			motion_vectors_over_pic_boundaries_flag,
-			Default::default(),
-		);
-
-		Self(bindings::_VAEncSequenceParameterBufferH264__bindgen_ty_2 {
-			bits: bindings::_VAEncSequenceParameterBufferH264__bindgen_ty_2__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
+	]
 }
 
 #[derive(Default)]
@@ -524,10 +454,13 @@ impl EncSequenceParameterBufferH264 {
 	}
 }
 
-pub struct H264EncPicFields(bindings::_VAEncPictureParameterBufferH264__bindgen_ty_1);
-
-impl H264EncPicFields {
-	pub fn new(
+va_bitfield_wrapper! {
+	pub struct H264EncPicFields(
+		_VAEncPictureParameterBufferH264__bindgen_ty_1,
+		bits: _VAEncPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1,
+		padding: __bindgen_padding_0
+	);
+	fields: [
 		idr_pic_flag: u32,
 		reference_pic_flag: u32,
 		entropy_coding_mode_flag: u32,
@@ -539,29 +472,7 @@ impl H264EncPicFields {
 		redundant_pic_cnt_present_flag: u32,
 		pic_order_present_flag: u32,
 		pic_scaling_matrix_present_flag: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAEncPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			idr_pic_flag,
-			reference_pic_flag,
-			entropy_coding_mode_flag,
-			weighted_pred_flag,
-			weighted_bipred_idc,
-			constrained_intra_pred_flag,
-			transform_8x8_mode_flag,
-			deblocking_filter_control_present_flag,
-			redundant_pic_cnt_present_flag,
-			pic_order_present_flag,
-			pic_scaling_matrix_present_flag,
-		);
-
-		Self(bindings::_VAEncPictureParameterBufferH264__bindgen_ty_1 {
-			bits: bindings::_VAEncPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-				__bindgen_padding_0: Default::default(),
-			},
-		})
-	}
+	]
 }
 
 pub struct EncPictureParameterBufferH264(Box<bindings::VAEncPictureParameterBufferH264>);

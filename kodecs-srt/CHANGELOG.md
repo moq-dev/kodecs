@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.3.0...kodecs-srt-v0.4.0) - 2026-12-07
+
+### Other
+
+- [**breaking**] move state machines to typestate and deduplicate shared patterns ([#199](https://github.com/moq-dev/kodecs/pull/199))
+
+### Changed
+
+- **Breaking:** `caller::Connect` is `Connect<S>`, moving from `Configured` through
+  `InductionWait` to `ConclusionWait`. `start` sends the induction, `retransmit` replaces
+  `handle_tick`, and `handle_packet` consumes the handshake and returns `InductionStep` or
+  `ConclusionStep` in place of `ConnectionResult`. See [MIGRATE.md](MIGRATE.md).
+
+### Removed
+
+- **Breaking:** `caller::ConnectionResult` and `ConnectError::{ExpectedHsReq,
+  ExpectedNoExtFlags, ExpectedAccessControlResponse}`.
+
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.2.2...kodecs-srt-v0.3.0) - 2026-12-07
+
+### Other
+
+- *(kodecs-srt)* [**breaking**] ship 0.3 without always-zero stats and unread options ([#183](https://github.com/moq-dev/kodecs/pull/183))
+
+### Changed
+
+- **Breaking:** `caller::Connect::handle_tick` takes no arguments.
+
+### Removed
+
+- **Breaking:** options the crate never read: `options::Connect` and `SocketOptions::connect`,
+  with `OptionsError::{InvalidIpTtl, UdpReceiveBufferTooLarge, UdpSenderBufferTooLarge}`,
+  `options::Receiver::{reorder_tolerance_max, drift_tracer}`, and
+  `options::Sender::intensive_retransmission`. UDP buffers larger than the flow window no
+  longer fail validation. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** statistics that were always zero: 17 `SocketStatistics` fields and
+  `ListenerStatistics::{rx_bytes, tx_bytes, delegated_bytes, cx_accepted}`. See
+  [MIGRATE.md](MIGRATE.md) for the list.
+
 ## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.2.1...kodecs-srt-v0.2.2) - 2026-12-05
 
 ### Other

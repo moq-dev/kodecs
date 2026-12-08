@@ -6,7 +6,6 @@ use std::any::Any;
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
 use std::os::raw::c_void;
-use std::sync::Arc;
 
 use crate::bindings;
 use crate::display::Display;
@@ -93,7 +92,7 @@ where
 
 /// An owned VA surface that is tied to a particular `Display`.
 pub struct Surface<D: SurfaceMemoryDescriptor> {
-	display: Arc<Display>,
+	display: Display,
 	id: bindings::VASurfaceID,
 	descriptor: D,
 	width: u32,
@@ -166,7 +165,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 	/// Create `Surfaces` by wrapping around a `vaCreateSurfaces` call. This is just a helper for
 	/// [`Display::create_surfaces`].
 	pub(crate) fn new(
-		display: Arc<Display>,
+		display: Display,
 		rt_format: u32,
 		va_fourcc: Option<u32>,
 		width: u32,
@@ -210,7 +209,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 				)
 			}) {
 				Ok(()) => surfaces.push(Self {
-					display: Arc::clone(&display),
+					display: display.clone(),
 					id: surface_id,
 					descriptor,
 					width,
@@ -223,7 +222,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 		Ok(surfaces)
 	}
 
-	pub fn display(&self) -> &Arc<Display> {
+	pub fn display(&self) -> &Display {
 		&self.display
 	}
 

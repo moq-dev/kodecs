@@ -41,21 +41,24 @@ const RANDOM_CRUD: [u8; 32] = [
 const GENUINE_FMS_CONST: &str = "Genuine Adobe Flash Media Server 001";
 const GENUINE_FP_CONST: &str = "Genuine Adobe Flash Player 001";
 
-/// Contains the result after processing bytes for the handshaking process
-#[derive(PartialEq, Eq, Debug)]
-pub enum HandshakeProcessResult {
-	/// The handshake process is still on-going
+/// Outcome of advancing an in-progress RTMP [`Handshake`] with incoming bytes.
+#[derive(Debug)]
+pub enum HandshakeStep {
+	/// The handshake is still waiting for more peer bytes.
 	InProgress {
-		/// Any bytes that should be sent to the peer as a response
+		/// The handshake in its current typed stage.
+		handshake: HandshakeInProgress,
+
+		/// Any bytes that should be sent to the peer as a response.
 		response_bytes: Vec<u8>,
 	},
 
-	/// The handshake process has successfully concluded
+	/// The handshake has concluded; the `Handshake` has been consumed and cannot be driven again.
 	Completed {
-		/// Any bytes that should be sent to the peer as a response
+		/// Any bytes that should be sent to the peer as a response.
 		response_bytes: Vec<u8>,
 
-		/// Any bytes left over after completing the handshake
+		/// Any bytes left over after completing the handshake.
 		remaining_bytes: Vec<u8>,
 	},
 }
@@ -64,7 +67,7 @@ pub enum HandshakeProcessResult {
 ///
 /// This only matters due to the FP9 handshaking process, where the client and server use different
 /// calculations for packet generation.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
 pub enum PeerType {
 	/// Handshake being represented as a server
 	Server,
@@ -73,16 +76,74 @@ pub enum PeerType {
 	Client,
 }
 
-#[derive(Eq, PartialEq, Debug, Clone)]
-enum Stage {
-	NeedToSendP0AndP1,
-	WaitingForPacket0,
-	WaitingForPacket1,
-	WaitingForPacket2,
-	Complete,
+mod sealed {
+	pub trait Sealed {}
 }
 
-/// Struct that handles the handshaking process.
+/// Marker trait for the stage of an RTMP [`Handshake`].
+///
+/// The handshake advances strictly forward:
+/// - [`Initial`] -> [`WaitingForP0`] -> [`WaitingForP1`] -> [`WaitingForP2`] -> [`HandshakeStep::Completed`].
+pub trait HandshakeState: sealed::Sealed {}
+
+/// Initial stage before outbound packets 0 and 1 have been emitted.
+#[derive(Debug)]
+pub struct Initial;
+impl sealed::Sealed for Initial {}
+impl HandshakeState for Initial {}
+
+/// Outbound packets 0 and 1 have been emitted; waiting for the peer's 1-byte version (P0).
+#[derive(Debug)]
+pub struct WaitingForP0;
+impl sealed::Sealed for WaitingForP0 {}
+impl HandshakeState for WaitingForP0 {}
+
+/// Received P0; buffering bytes until the peer's 1536-byte P1 arrives.
+#[derive(Debug)]
+pub struct WaitingForP1 {
+	input_buffer: Vec<u8>,
+}
+impl sealed::Sealed for WaitingForP1 {}
+impl HandshakeState for WaitingForP1 {}
+
+/// Received P1 and emitted P2; buffering bytes until the peer's 1536-byte P2 arrives.
+#[derive(Debug)]
+pub struct WaitingForP2 {
+	input_buffer: Vec<u8>,
+}
+impl sealed::Sealed for WaitingForP2 {}
+impl HandshakeState for WaitingForP2 {}
+
+/// An active RTMP handshake in one of its post-initiation waiting stages.
+#[derive(Debug)]
+pub enum HandshakeInProgress {
+	WaitingForP0(Handshake<WaitingForP0>),
+	WaitingForP1(Handshake<WaitingForP1>),
+	WaitingForP2(Handshake<WaitingForP2>),
+}
+
+impl HandshakeInProgress {
+	/// Feed incoming bytes into whichever stage the handshake is currently in.
+	pub fn process_bytes(self, data: &[u8]) -> Result<HandshakeStep, HandshakeError> {
+		match self {
+			Self::WaitingForP0(h) => h.process_bytes(data),
+			Self::WaitingForP1(h) => h.process_bytes(data),
+			Self::WaitingForP2(h) => h.process_bytes(data),
+		}
+	}
+
+	/// Panics if the handshake holds a whole packet it should have consumed.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		match self {
+			Self::WaitingForP0(_) => {}
+			Self::WaitingForP1(h) => h.assert_bounded(),
+			Self::WaitingForP2(h) => h.assert_bounded(),
+		}
+	}
+}
+
+/// Struct that handles the handshaking process in stage `S`.
 ///
 /// It should be noted that the current system does not perform validation on the peer's p2 packet.
 /// This is due to the complicated hmac verification.  While this verification was successful when
@@ -98,61 +159,55 @@ enum Stage {
 /// ## Examples
 ///
 /// ```
-/// use kodecs_rtmp::handshake::{Handshake, PeerType, HandshakeProcessResult};
+/// use kodecs_rtmp::handshake::{Handshake, HandshakeStep, PeerType};
 ///
-/// let mut client = Handshake::new(PeerType::Client);
-/// let mut server = Handshake::new(PeerType::Server);
+/// let client = Handshake::new(PeerType::Client);
+/// let server = Handshake::new(PeerType::Server);
 ///
-/// let c0_and_c1 = client.generate_outbound_p0_and_p1();
-/// let s0_s1_and_s2 = match server.process_bytes(&c0_and_c1[..]) {
-///     Ok(HandshakeProcessResult::InProgress {response_bytes: bytes}) => bytes,
+/// let (client, c0_and_c1) = client.generate_outbound_p0_and_p1();
+/// let (server, s0_s1_and_s2) = match server.process_bytes(&c0_and_c1[..]) {
+///     Ok(HandshakeStep::InProgress { handshake, response_bytes }) => (handshake, response_bytes),
 ///     x => panic!("Unexpected process_bytes response: {:?}", x),
 /// };
 ///
 /// let c2 = match client.process_bytes(&s0_s1_and_s2[..]) {
-///     Ok(HandshakeProcessResult::Completed {
-///         response_bytes: bytes,
-///         remaining_bytes: _
-///     }) => bytes,
+///     Ok(HandshakeStep::Completed { response_bytes, .. }) => response_bytes,
 ///     x => panic!("Unexpected s0_s1_and_s2 process_bytes response: {:?}", x),
 /// };
 ///
 /// match server.process_bytes(&c2[..]) {
-///     Ok(HandshakeProcessResult::Completed {
-///             response_bytes: _,
-///             remaining_bytes: _
-///         }) => {},
+///     Ok(HandshakeStep::Completed { .. }) => {},
 ///     x => panic!("Unexpected process_bytes response: {:?}", x),
 /// }
 /// ```
 ///
-pub struct Handshake {
-	current_stage: Stage,
+#[derive(Debug)]
+pub struct Handshake<S: HandshakeState = Initial> {
 	peer_type: PeerType,
-	input_buffer: Vec<u8>,
+	state: S,
 }
 
-impl Handshake {
-	/// Creates a new handshake handling instance.
+impl Handshake<Initial> {
+	/// Creates a new handshake handling instance in the [`Initial`] stage.
 	///
 	/// The Flash Player 9 handshake requires generating a different packet 1 depending if you
 	/// are the client or the server, and thus this must be specified when creating a new
 	/// `Handshake` instance.
 	pub fn new(peer_type: PeerType) -> Self {
 		Self {
-			current_stage: Stage::NeedToSendP0AndP1,
-			input_buffer: Vec::with_capacity(RTMP_PACKET_SIZE),
 			peer_type,
+			state: Initial,
 		}
 	}
 
-	/// Creates the packets 0 and 1 that should get sent to the peer.  This is only strictly
-	/// required to be called by the client in the connection process to initiate the handshake
-	/// process.  The server can wait until `process_bytes()` is called, and the outbound
-	/// packets #0 and #1 will be included as the handshake's response.
+	/// Creates packets 0 and 1 to send to the peer and advances to [`WaitingForP0`].
+	///
+	/// This is required for clients to initiate the handshake; servers may also call
+	/// [`process_bytes`](Self::process_bytes) directly, which emits packets 0 and 1 in the
+	/// response before parsing the peer's bytes.
 	///
 	/// For now this only sends a command byte of 3 (no encryption).
-	pub fn generate_outbound_p0_and_p1(&mut self) -> Vec<u8> {
+	pub fn generate_outbound_p0_and_p1(self) -> (Handshake<WaitingForP0>, Vec<u8>) {
 		const ADOBE_VERSION: [u8; 4] = [128_u8, 0_u8, 7_u8, 2_u8]; // Copied from jw player handshake
 
 		// Leave time field as zero, version field as ADOBE_VERSION, and fill the rest with
@@ -178,166 +233,178 @@ impl Handshake {
 		output.push(3_u8);
 		output.extend_from_slice(&p1);
 
-		self.current_stage = Stage::WaitingForPacket0;
-
-		output
+		(
+			Handshake {
+				peer_type: self.peer_type,
+				state: WaitingForP0,
+			},
+			output,
+		)
 	}
 
-	/// Processes the passed in bytes as part of the handshake process.  If not enough bytes
-	/// were received to complete the next handshake step then the handshake handler will
-	/// hold onto the currently received bytes until it has enough to either error out or
-	/// move onto the next stage of the handshake.
-	///
-	/// If the handshake is still in progress it will potentially return bytes that should be
-	/// sent to the peer.  If the handshake has completed it will return any overflow bytes it
-	/// received that were not part of the handshaking process.  This overflow will most likely
-	/// contain RTMP chunks that need to be deserialized.
-	///
-	/// If the `Handshake` has not generated the outbound packets 0 and 1 yet, then
-	/// the first call to `process_bytes` will include packets 0 and 1 in the `response_bytes`
-	/// field.
-	pub fn process_bytes(&mut self, data: &[u8]) -> Result<HandshakeProcessResult, HandshakeError> {
-		self.input_buffer.extend_from_slice(data);
-
-		let mut bytes_for_response: Vec<u8> = Vec::new();
-		let mut left_over_bytes: Vec<u8> = Vec::new();
-
-		loop {
-			let starting_stage = self.current_stage.clone();
-			let result = match self.current_stage {
-				Stage::NeedToSendP0AndP1 => Ok(HandshakeProcessResult::InProgress {
-					response_bytes: self.generate_outbound_p0_and_p1(),
-				}),
-				Stage::WaitingForPacket0 => self.parse_p0(),
-				Stage::WaitingForPacket1 => self.parse_p1(),
-				Stage::WaitingForPacket2 => self.parse_p2(),
-				Stage::Complete => Err(HandshakeError::HandshakeAlreadyCompleted),
-			};
-
-			match result? {
-				HandshakeProcessResult::InProgress { response_bytes: bytes } => bytes_for_response.extend(bytes),
-				HandshakeProcessResult::Completed {
-					response_bytes: _,
-					remaining_bytes: bytes,
-				} => left_over_bytes.extend(bytes),
+	/// Emits outbound packets 0 and 1 and then processes `data`.
+	pub fn process_bytes(self, data: &[u8]) -> Result<HandshakeStep, HandshakeError> {
+		let (next, mut response_bytes) = self.generate_outbound_p0_and_p1();
+		match next.process_bytes(data)? {
+			HandshakeStep::InProgress {
+				handshake,
+				response_bytes: more,
+			} => {
+				response_bytes.extend(more);
+				Ok(HandshakeStep::InProgress {
+					handshake,
+					response_bytes,
+				})
 			}
-
-			if self.current_stage == Stage::Complete || starting_stage == self.current_stage {
-				// If we are still on the same stage assume that we didn't have
-				// enough bytes to process the current packet and wait to try again
-				break;
+			HandshakeStep::Completed {
+				response_bytes: more,
+				remaining_bytes,
+			} => {
+				response_bytes.extend(more);
+				Ok(HandshakeStep::Completed {
+					response_bytes,
+					remaining_bytes,
+				})
 			}
 		}
-
-		if self.current_stage == Stage::Complete {
-			Ok(HandshakeProcessResult::Completed {
-				response_bytes: bytes_for_response,
-				remaining_bytes: left_over_bytes,
-			})
-		} else {
-			Ok(HandshakeProcessResult::InProgress {
-				response_bytes: bytes_for_response,
-			})
-		}
 	}
+}
 
-	/// Panics if the handshake holds a whole packet it should have consumed, or input once complete.
-	#[cfg(any(test, feature = "fuzz"))]
-	pub(crate) fn assert_bounded(&self) {
-		let limit = match self.current_stage {
-			Stage::NeedToSendP0AndP1 | Stage::WaitingForPacket0 | Stage::Complete => 0,
-			Stage::WaitingForPacket1 | Stage::WaitingForPacket2 => RTMP_PACKET_SIZE - 1,
-		};
-		assert!(
-			self.input_buffer.len() <= limit,
-			"{} handshake bytes buffered",
-			self.input_buffer.len()
-		);
-	}
-
-	fn parse_p0(&mut self) -> Result<HandshakeProcessResult, HandshakeError> {
-		if self.input_buffer.is_empty() {
-			return Ok(HandshakeProcessResult::InProgress {
+impl Handshake<WaitingForP0> {
+	/// Processes incoming bytes starting with the peer's P0 version byte.
+	pub fn process_bytes(self, data: &[u8]) -> Result<HandshakeStep, HandshakeError> {
+		let Some((&version, rest)) = data.split_first() else {
+			return Ok(HandshakeStep::InProgress {
+				handshake: HandshakeInProgress::WaitingForP0(self),
 				response_bytes: Vec::new(),
 			});
-		}
-
-		if self.input_buffer.remove(0) != 3_u8 {
-			return Err(HandshakeError::BadVersionId);
 		};
 
-		self.current_stage = Stage::WaitingForPacket1;
-		Ok(HandshakeProcessResult::InProgress {
-			response_bytes: Vec::new(),
-		})
-	}
+		if version != 3_u8 {
+			return Err(HandshakeError::BadVersionId);
+		}
 
-	fn parse_p1(&mut self) -> Result<HandshakeProcessResult, HandshakeError> {
-		if self.input_buffer.len() < RTMP_PACKET_SIZE {
-			return Ok(HandshakeProcessResult::InProgress {
+		let next = Handshake {
+			peer_type: self.peer_type,
+			state: WaitingForP1 {
+				input_buffer: Vec::with_capacity(RTMP_PACKET_SIZE),
+			},
+		};
+		next.process_bytes(rest)
+	}
+}
+
+impl Handshake<WaitingForP1> {
+	/// Processes incoming bytes until P1 is complete, then continues into [`WaitingForP2`].
+	pub fn process_bytes(mut self, data: &[u8]) -> Result<HandshakeStep, HandshakeError> {
+		self.state.input_buffer.extend_from_slice(data);
+		if self.state.input_buffer.len() < RTMP_PACKET_SIZE {
+			return Ok(HandshakeStep::InProgress {
+				handshake: HandshakeInProgress::WaitingForP1(self),
 				response_bytes: Vec::new(),
 			});
 		}
 
 		let mut received_packet_1 = [0_u8; RTMP_PACKET_SIZE];
-		received_packet_1.copy_from_slice(&self.input_buffer[..RTMP_PACKET_SIZE]);
-		self.input_buffer.drain(..RTMP_PACKET_SIZE);
+		received_packet_1.copy_from_slice(&self.state.input_buffer[..RTMP_PACKET_SIZE]);
+		self.state.input_buffer.drain(..RTMP_PACKET_SIZE);
 
 		let p1_key = match self.peer_type {
 			PeerType::Server => GENUINE_FP_CONST.as_bytes(),
 			PeerType::Client => GENUINE_FMS_CONST.as_bytes(),
 		};
 
-		let Some(received_digest) = get_digest_for_received_packet(&received_packet_1, p1_key) else {
-			// No FP9 digest: treat as original RTMP handshake (echo p1 back). Some peers
-			// like YouTube send a non-zero version while still expecting an original handshake.
-			self.current_stage = Stage::WaitingForPacket2;
-			return Ok(HandshakeProcessResult::InProgress {
-				response_bytes: received_packet_1.to_vec(),
-			});
+		let p2_response = match get_digest_for_received_packet(&received_packet_1, p1_key) {
+			None => {
+				// No FP9 digest: treat as original RTMP handshake (echo p1 back). Some peers
+				// like YouTube send a non-zero version while still expecting an original handshake.
+				received_packet_1.to_vec()
+			}
+			Some(received_digest) => {
+				let mut output_packet = [0_u8; RTMP_PACKET_SIZE];
+				rand::fill(&mut output_packet);
+
+				let p2_const = match self.peer_type {
+					PeerType::Server => GENUINE_FMS_CONST.as_bytes(),
+					PeerType::Client => GENUINE_FP_CONST.as_bytes(),
+				};
+				let mut p2_key = Vec::with_capacity(p2_const.len() + RANDOM_CRUD.len());
+				p2_key.extend_from_slice(p2_const);
+				p2_key.extend_from_slice(&RANDOM_CRUD);
+
+				let hmac1 = calc_hmac(&received_digest, &p2_key);
+				let hmac2 = calc_hmac(&output_packet[..P2_SIG_START_INDEX], &hmac1);
+
+				// the hmac2 signature is written to the end of the p2 packet
+				output_packet[P2_SIG_START_INDEX..P2_SIG_START_INDEX + SHA256_DIGEST_LENGTH]
+					.copy_from_slice(&hmac2[..SHA256_DIGEST_LENGTH]);
+				output_packet.to_vec()
+			}
 		};
 
-		// generate packet 2 for a response
-		let mut output_packet = [0_u8; RTMP_PACKET_SIZE];
-		rand::fill(&mut output_packet);
-
-		let p2_const = match self.peer_type {
-			PeerType::Server => GENUINE_FMS_CONST.as_bytes(),
-			PeerType::Client => GENUINE_FP_CONST.as_bytes(),
+		let next = Handshake {
+			peer_type: self.peer_type,
+			state: WaitingForP2 {
+				input_buffer: self.state.input_buffer,
+			},
 		};
-		let mut p2_key = Vec::with_capacity(p2_const.len() + RANDOM_CRUD.len());
-		p2_key.extend_from_slice(p2_const);
-		p2_key.extend_from_slice(&RANDOM_CRUD);
-
-		let hmac1 = calc_hmac(&received_digest, &p2_key);
-		let hmac2 = calc_hmac(&output_packet[..P2_SIG_START_INDEX], &hmac1);
-
-		// the hmac2 signature is written to the end of the p2 packet
-		output_packet[P2_SIG_START_INDEX..P2_SIG_START_INDEX + SHA256_DIGEST_LENGTH]
-			.copy_from_slice(&hmac2[..SHA256_DIGEST_LENGTH]);
-
-		self.current_stage = Stage::WaitingForPacket2;
-		Ok(HandshakeProcessResult::InProgress {
-			response_bytes: output_packet.to_vec(),
-		})
+		match next.process_bytes(&[])? {
+			HandshakeStep::InProgress {
+				handshake,
+				response_bytes: _,
+			} => Ok(HandshakeStep::InProgress {
+				handshake,
+				response_bytes: p2_response,
+			}),
+			HandshakeStep::Completed {
+				response_bytes: _,
+				remaining_bytes,
+			} => Ok(HandshakeStep::Completed {
+				response_bytes: p2_response,
+				remaining_bytes,
+			}),
+		}
 	}
 
-	fn parse_p2(&mut self) -> Result<HandshakeProcessResult, HandshakeError> {
-		if self.input_buffer.len() < RTMP_PACKET_SIZE {
-			return Ok(HandshakeProcessResult::InProgress {
+	/// Panics if the handshake holds a whole P1 it should have consumed.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		assert!(
+			self.state.input_buffer.len() < RTMP_PACKET_SIZE,
+			"{} handshake bytes buffered",
+			self.state.input_buffer.len()
+		);
+	}
+}
+
+impl Handshake<WaitingForP2> {
+	/// Processes incoming bytes until P2 is complete, consuming the handshake.
+	pub fn process_bytes(mut self, data: &[u8]) -> Result<HandshakeStep, HandshakeError> {
+		self.state.input_buffer.extend_from_slice(data);
+		if self.state.input_buffer.len() < RTMP_PACKET_SIZE {
+			return Ok(HandshakeStep::InProgress {
+				handshake: HandshakeInProgress::WaitingForP2(self),
 				response_bytes: Vec::new(),
 			});
 		}
 
 		// Packet 2's signature goes unverified: Flash players fail that check though VLC,
 		// ffmpeg, and others pass it (see `Handshake`'s docs).
-		self.input_buffer.drain(..RTMP_PACKET_SIZE);
-		self.current_stage = Stage::Complete;
-		let remaining_bytes = std::mem::take(&mut self.input_buffer);
-		Ok(HandshakeProcessResult::Completed {
+		self.state.input_buffer.drain(..RTMP_PACKET_SIZE);
+		Ok(HandshakeStep::Completed {
 			response_bytes: Vec::new(),
-			remaining_bytes,
+			remaining_bytes: self.state.input_buffer,
 		})
+	}
+
+	/// Panics if the handshake holds a whole P2 it should have consumed.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		assert!(
+			self.state.input_buffer.len() < RTMP_PACKET_SIZE,
+			"{} handshake bytes buffered",
+			self.state.input_buffer.len()
+		);
 	}
 }
 
@@ -519,38 +586,39 @@ mod tests {
 
 	#[test]
 	fn bad_version_if_first_byte_is_not_a_3() {
-		let mut handshake = Handshake::new(PeerType::Server);
+		let handshake = Handshake::new(PeerType::Server);
 		let input = [4_u8];
 
 		match handshake.process_bytes(&input) {
 			Ok(_) => panic!("No error was returned"),
 			Err(HandshakeError::BadVersionId) => {}
-			Err(x) => panic!("Unexpected error received of {:?}", x),
 		}
 	}
 
 	#[test]
 	fn can_accept_jw_player_example_p0_and_p1() {
-		let mut handshake = Handshake::new(PeerType::Server);
-		let s0_and_s1 = handshake.generate_outbound_p0_and_p1();
+		let handshake = Handshake::new(PeerType::Server);
+		let (handshake, s0_and_s1) = handshake.generate_outbound_p0_and_p1();
 
 		assert_eq!(s0_and_s1.len(), 1537, "Expected s0_and_s1 to be 1537 in length");
 		assert_eq!(&s0_and_s1[0..1], [3_u8], "Expected s0 to be a 3");
-		assert_eq!(handshake.current_stage, Stage::WaitingForPacket0);
 
-		let p0_response = match handshake.process_bytes(&JWPLAYER_C0) {
-			Ok(HandshakeProcessResult::InProgress { response_bytes: data }) => data,
-			Ok(x) => panic!("Unexpected response of {:?}", x),
-			Err(x) => panic!("Unexpected error of {:?}", x),
+		let (handshake, p0_response) = match handshake.process_bytes(&JWPLAYER_C0) {
+			Ok(HandshakeStep::InProgress {
+				handshake: HandshakeInProgress::WaitingForP1(h),
+				response_bytes,
+			}) => (h, response_bytes),
+			other => panic!("Unexpected response of {:?}", other),
 		};
 
 		assert_eq!(p0_response.len(), 0, "Empty p0 response expected");
-		assert_eq!(handshake.current_stage, Stage::WaitingForPacket1);
 
-		let p1_response = match handshake.process_bytes(&JWPLAYER_C1) {
-			Ok(HandshakeProcessResult::InProgress { response_bytes: data }) => data,
-			Ok(x) => panic!("Unexpected response of {:?}", x),
-			Err(x) => panic!("Unexpected error of {:?}", x),
+		let (handshake, p1_response) = match handshake.process_bytes(&JWPLAYER_C1) {
+			Ok(HandshakeStep::InProgress {
+				handshake: HandshakeInProgress::WaitingForP2(h),
+				response_bytes,
+			}) => (h, response_bytes),
+			other => panic!("Unexpected response of {:?}", other),
 		};
 
 		assert_eq!(p1_response.len(), 1536, "Expected 1536 bytes as p1 response");
@@ -560,19 +628,16 @@ mod tests {
 			JWPLAYER_C1[..],
 			"Expected the FP9 digest to be recognized"
 		);
-		assert_eq!(handshake.current_stage, Stage::WaitingForPacket2);
 
 		let remaining_bytes = match handshake.process_bytes(&s0_and_s1[1..]) {
-			Ok(HandshakeProcessResult::Completed {
+			Ok(HandshakeStep::Completed {
 				response_bytes: _,
-				remaining_bytes: data,
-			}) => data,
-			Ok(x) => panic!("Unexpected response of {:?}", x),
-			Err(x) => panic!("Unexpected error of {:?}", x),
+				remaining_bytes,
+			}) => remaining_bytes,
+			other => panic!("Unexpected response of {:?}", other),
 		};
 
 		assert_eq!(remaining_bytes.len(), 0, "Expected no remaining bytes");
-		assert_eq!(handshake.current_stage, Stage::Complete);
 	}
 
 	#[test]
@@ -582,29 +647,28 @@ mod tests {
 		c0_and_c1[0] = 3;
 		rand::fill(&mut c0_and_c1[9..RTMP_PACKET_SIZE + 1]);
 
-		let mut handshake = Handshake::new(PeerType::Server);
-		let s0_and_s1 = handshake.generate_outbound_p0_and_p1();
+		let handshake = Handshake::new(PeerType::Server);
+		let (handshake, s0_and_s1) = handshake.generate_outbound_p0_and_p1();
 
-		let s2 = match handshake.process_bytes(&c0_and_c1) {
-			Ok(HandshakeProcessResult::InProgress { response_bytes: data }) => data,
-			Ok(x) => panic!("Unexpected response of {:?}", x),
-			Err(x) => panic!("Unexpected error of {:?}", x),
+		let (handshake, s2) = match handshake.process_bytes(&c0_and_c1) {
+			Ok(HandshakeStep::InProgress {
+				handshake: HandshakeInProgress::WaitingForP2(h),
+				response_bytes,
+			}) => (h, response_bytes),
+			other => panic!("Unexpected response of {:?}", other),
 		};
 
 		assert_eq!(&s2[..], &c0_and_c1[1..], "Expected s2 value matching our c1");
-		assert_eq!(handshake.current_stage, Stage::WaitingForPacket2);
 
 		let remaining_bytes = match handshake.process_bytes(&s0_and_s1[1..]) {
-			Ok(HandshakeProcessResult::Completed {
+			Ok(HandshakeStep::Completed {
 				response_bytes: _,
-				remaining_bytes: data,
-			}) => data,
-			Ok(x) => panic!("Unexpected response of {:?}", x),
-			Err(x) => panic!("Unexpected error of {:?}", x),
+				remaining_bytes,
+			}) => remaining_bytes,
+			other => panic!("Unexpected response of {:?}", other),
 		};
 
 		assert_eq!(remaining_bytes.len(), 0, "Expected no remaining bytes");
-		assert_eq!(handshake.current_stage, Stage::Complete);
 	}
 
 	#[test]
@@ -612,52 +676,43 @@ mod tests {
 		// This is the best way to verify we can handle the fp9 handshake method
 		// without reimplementing the exact algorithims for the test.
 
-		let mut client = Handshake::new(PeerType::Client);
-		let mut server = Handshake::new(PeerType::Server);
+		let client = Handshake::new(PeerType::Client);
+		let server = Handshake::new(PeerType::Server);
 
-		let c0_and_c1 = client.generate_outbound_p0_and_p1();
+		let (client, c0_and_c1) = client.generate_outbound_p0_and_p1();
 
-		assert_eq!(client.current_stage, Stage::WaitingForPacket0);
-
-		let s0_s1_and_s2 = match server.process_bytes(&c0_and_c1[..]) {
-			Ok(HandshakeProcessResult::InProgress { response_bytes: bytes }) => bytes,
+		let (server, s0_s1_and_s2) = match server.process_bytes(&c0_and_c1[..]) {
+			Ok(HandshakeStep::InProgress {
+				handshake: HandshakeInProgress::WaitingForP2(h),
+				response_bytes,
+			}) => (h, response_bytes),
 			x => panic!("Unexpected process_bytes response: {:?}", x),
 		};
 
-		assert_eq!(server.current_stage, Stage::WaitingForPacket2);
-
 		let c2 = match client.process_bytes(&s0_s1_and_s2[..]) {
-			Ok(HandshakeProcessResult::Completed {
-				response_bytes: bytes,
-				remaining_bytes: _,
-			}) => bytes,
+			Ok(HandshakeStep::Completed { response_bytes, .. }) => response_bytes,
 			x => panic!("Unexpected s0_s1_and_s2 process_bytes response: {:?}", x),
 		};
 
-		assert_eq!(client.current_stage, Stage::Complete);
-
 		match server.process_bytes(&c2[..]) {
-			Ok(HandshakeProcessResult::Completed {
-				response_bytes: _,
-				remaining_bytes: _,
-			}) => {}
+			Ok(HandshakeStep::Completed { .. }) => {}
 			x => panic!("Unexpected process_bytes response: {:?}", x),
 		}
-
-		assert_eq!(server.current_stage, Stage::Complete);
 	}
 
 	#[test]
 	fn sends_outbound_p0_p1_if_p0_received_and_outbound_p0_and_p1_not_yet_sent() {
-		let mut handshake = Handshake::new(PeerType::Server);
+		let handshake = Handshake::new(PeerType::Server);
 		let input = [3_u8];
 
 		let response = match handshake.process_bytes(&input) {
-			Ok(HandshakeProcessResult::InProgress { response_bytes: bytes }) => bytes,
+			Ok(HandshakeStep::InProgress {
+				handshake: HandshakeInProgress::WaitingForP1(_),
+				response_bytes,
+			}) => response_bytes,
 			x => panic!("Unexpected process_bytes response: {:?}", x),
 		};
 
 		assert_eq!(response.len(), 1537, "Unexpected length of response");
-		assert_eq!(handshake.current_stage, Stage::WaitingForPacket1);
 	}
 }

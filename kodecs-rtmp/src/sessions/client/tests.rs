@@ -190,7 +190,8 @@ fn assert_connect_result(
 		.unwrap();
 	consume_results(&mut deserializer, vec![request]);
 	let response = ChunkSerializer::new().serialize(payload, false, false).unwrap();
-	let results = client.handle_input(&response.bytes, Duration::from_millis(57)).unwrap();
+	let (next, results) = client.handle_input(&response.bytes, Duration::from_millis(57)).unwrap();
+	assert!(matches!(next, ClientSessionAny::Connected(_)));
 	let (responses, events) = split_results(&mut deserializer, results);
 	assert!(matches!(
 		responses.as_slice(),
@@ -218,7 +219,8 @@ fn event_raised_when_connect_request_rejected() {
 	consume_results(&mut deserializer, vec![request]);
 
 	let response = connect_response("_error", "error", "NetConnection.Connect.Failed");
-	let (_, events) = send(response, 0, 0, &mut session, &mut serializer, &mut deserializer);
+	let (session, _, events) = send(response, 0, 0, session.into(), &mut serializer, &mut deserializer);
+	assert!(matches!(session, ClientSessionAny::Disconnected(_)));
 	assert_eq!(
 		events,
 		[ClientSessionEvent::ConnectionRequestRejected {
@@ -226,19 +228,6 @@ fn event_raised_when_connect_request_rejected() {
 			description: "hi".into(),
 		}]
 	);
-}
-
-#[test]
-fn error_thrown_when_connect_request_made_after_successful_connection() {
-	let mut deserializer = ChunkDeserializer::new();
-	let mut serializer = ChunkSerializer::new();
-	let mut session = ClientSession::new(ClientSessionConfig::new());
-	perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
-
-	assert!(matches!(
-		session.request_connection("test".into(), Duration::ZERO),
-		Err(ClientSessionError::CantConnectWhileAlreadyConnected)
-	));
 }
 
 #[test]
@@ -252,7 +241,8 @@ fn successful_connect_sends_window_ack_size_and_chunk_size() {
 	consume_results(&mut deserializer, vec![request]);
 
 	let response = connect_response("_result", "status", "NetConnection.Connect.Success");
-	let (responses, _) = send(response, 0, 0, &mut session, &mut serializer, &mut deserializer);
+	let (session, responses, _) = send(response, 0, 0, session.into(), &mut serializer, &mut deserializer);
+	assert!(matches!(session, ClientSessionAny::Connected(_)));
 	let [
 		(window, RtmpMessage::WindowAcknowledgement { size }),
 		(_, RtmpMessage::SetChunkSize { size: chunk_size }),
@@ -269,9 +259,10 @@ fn successful_connect_sends_window_ack_size_and_chunk_size() {
 fn active_play_session_raises_events_when_stream_metadata_changes() {
 	let mut deserializer = ChunkDeserializer::new();
 	let mut serializer = ChunkSerializer::new();
-	let mut session = ClientSession::new(ClientSessionConfig::new());
-	perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
-	let stream_id = perform_successful_play_request(&mut session, &mut serializer, &mut deserializer);
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let session = perform_successful_play_request(session, &mut serializer, &mut deserializer);
+	let stream_id = session.stream_id();
 
 	let properties = [
 		("width", Amf0Value::Number(1920.0)),
@@ -293,7 +284,14 @@ fn active_play_session_raises_events_when_stream_metadata_changes() {
 			Amf0Value::Object(properties.into_iter().map(|(k, v)| (k.into(), v)).collect()),
 		],
 	};
-	let (_, events) = send(message, 0, stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (_, _, events) = send(
+		message,
+		0,
+		stream_id,
+		session.into(),
+		&mut serializer,
+		&mut deserializer,
+	);
 	let metadata = StreamMetadata {
 		video_width: Some(1920),
 		video_height: Some(1080),
@@ -314,10 +312,11 @@ fn active_play_session_raises_events_when_stream_metadata_changes() {
 fn active_play_session_raises_media_events() {
 	let mut deserializer = ChunkDeserializer::new();
 	let mut serializer = ChunkSerializer::new();
-	let mut session = ClientSession::new(ClientSessionConfig::new());
-	perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
-	let stream_id = perform_successful_play_request(&mut session, &mut serializer, &mut deserializer);
-	assert_receives_media(stream_id, &mut session, &mut serializer, &mut deserializer);
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let session = perform_successful_play_request(session, &mut serializer, &mut deserializer);
+	let stream_id = session.stream_id();
+	assert_receives_media(stream_id, session.into(), &mut serializer, &mut deserializer);
 }
 
 /// Servers may send media before the play's onStatus.
@@ -325,10 +324,11 @@ fn active_play_session_raises_media_events() {
 fn can_receive_media_before_play_request_is_accepted() {
 	let mut deserializer = ChunkDeserializer::new();
 	let mut serializer = ChunkSerializer::new();
-	let mut session = ClientSession::new(ClientSessionConfig::new());
-	perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
-	let stream_id = request_play(&mut session, &mut serializer, &mut deserializer);
-	assert_receives_media(stream_id, &mut session, &mut serializer, &mut deserializer);
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let session = request_play(session, &mut serializer, &mut deserializer);
+	let stream_id = session.stream_id();
+	assert_receives_media(stream_id, session.into(), &mut serializer, &mut deserializer);
 }
 
 /// The server's SetChunkSize applies to the chunks after it in the same read, as servers send
@@ -337,9 +337,10 @@ fn can_receive_media_before_play_request_is_accepted() {
 fn a_server_chunk_size_applies_within_the_read() {
 	let mut deserializer = ChunkDeserializer::new();
 	let mut serializer = ChunkSerializer::new();
-	let mut session = ClientSession::new(ClientSessionConfig::new());
-	perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
-	let stream_id = perform_successful_play_request(&mut session, &mut serializer, &mut deserializer);
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let session = perform_successful_play_request(session, &mut serializer, &mut deserializer);
+	let stream_id = session.stream_id();
 
 	let mut input = BytesMut::from(
 		&serializer
@@ -356,7 +357,7 @@ fn a_server_chunk_size_applies_within_the_read() {
 	assert!(packet.bytes.len() < video.len() + 20);
 	input.extend_from_slice(&packet.bytes);
 
-	let results = session.handle_input(&input, Duration::ZERO).unwrap();
+	let (_, results) = session.handle_input(&input, Duration::ZERO).unwrap();
 	let (_, events) = split_results(&mut deserializer, results);
 	assert!(
 		matches!(&events[..], [ClientSessionEvent::VideoDataReceived { data, .. }] if *data == video),
@@ -369,17 +370,21 @@ fn stopping_deletes_the_stream() {
 	for publishing in [false, true] {
 		let mut deserializer = ChunkDeserializer::new();
 		let mut serializer = ChunkSerializer::new();
-		let mut session = ClientSession::new(ClientSessionConfig::new());
-		perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
-		let (stream_id, results) = if publishing {
-			let stream_id = perform_successful_publish_request(&mut session, &mut serializer, &mut deserializer);
-			(stream_id, session.stop_publishing(Duration::ZERO).unwrap())
+		let session = ClientSession::new(ClientSessionConfig::new());
+		let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+		let (stream_id, _connected, packet) = if publishing {
+			let session = perform_successful_publish_request(session, &mut serializer, &mut deserializer);
+			let stream_id = session.stream_id();
+			let (connected, packet) = session.stop_publishing(Duration::ZERO).unwrap();
+			(stream_id, connected, packet)
 		} else {
-			let stream_id = perform_successful_play_request(&mut session, &mut serializer, &mut deserializer);
-			(stream_id, session.stop_playback(Duration::ZERO).unwrap())
+			let session = perform_successful_play_request(session, &mut serializer, &mut deserializer);
+			let stream_id = session.stream_id();
+			let (connected, packet) = session.stop_playback(Duration::ZERO).unwrap();
+			(stream_id, connected, packet)
 		};
 
-		let (responses, _) = split_results(&mut deserializer, results);
+		let (responses, _) = split_results(&mut deserializer, vec![ClientSessionResult::OutboundResponse(packet)]);
 		let [(payload, message)] = &responses[..] else {
 			panic!("expected one response, got {responses:?}");
 		};
@@ -400,13 +405,13 @@ fn stopping_deletes_the_stream() {
 fn automatically_responds_to_ping_requests() {
 	let mut deserializer = ChunkDeserializer::new();
 	let mut serializer = ChunkSerializer::new();
-	let mut session = ClientSession::new(ClientSessionConfig::new());
-	perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
 
 	let message = RtmpMessage::UserControl(UserControlEvent::PingRequest(RtmpTimestamp::new(5230)));
 	let payload = message.into_message_payload(RtmpTimestamp::new(6000), 0).unwrap();
 	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session
+	let (_, results) = session
 		.handle_input(&packet.bytes[..], Duration::from_millis(25_001))
 		.unwrap();
 	let (responses, _) = split_results(&mut deserializer, results);
@@ -421,11 +426,11 @@ fn automatically_responds_to_ping_requests() {
 fn raises_ping_response_and_acknowledgement_events() {
 	let mut deserializer = ChunkDeserializer::new();
 	let mut serializer = ChunkSerializer::new();
-	let mut session = ClientSession::new(ClientSessionConfig::new());
-	perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
 
 	let message = RtmpMessage::UserControl(UserControlEvent::PingResponse(RtmpTimestamp::new(5230)));
-	let (_, events) = send(message, 6000, 0, &mut session, &mut serializer, &mut deserializer);
+	let (session, _, events) = send(message, 6000, 0, session.into(), &mut serializer, &mut deserializer);
 	assert_eq!(
 		events,
 		[ClientSessionEvent::PingResponseReceived {
@@ -434,7 +439,7 @@ fn raises_ping_response_and_acknowledgement_events() {
 	);
 
 	let message = RtmpMessage::Acknowledgement { sequence_number: 1234 };
-	let (_, events) = send(message, 0, 0, &mut session, &mut serializer, &mut deserializer);
+	let (_, _, events) = send(message, 0, 0, session, &mut serializer, &mut deserializer);
 	assert_eq!(
 		events,
 		[ClientSessionEvent::AcknowledgementReceived { bytes_received: 1234 }]
@@ -445,9 +450,10 @@ fn raises_ping_response_and_acknowledgement_events() {
 fn publisher_can_send_metadata() {
 	let mut deserializer = ChunkDeserializer::new();
 	let mut serializer = ChunkSerializer::new();
-	let mut session = ClientSession::new(ClientSessionConfig::new());
-	perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
-	let stream_id = perform_successful_publish_request(&mut session, &mut serializer, &mut deserializer);
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let mut session = perform_successful_publish_request(session, &mut serializer, &mut deserializer);
+	let stream_id = session.stream_id();
 
 	let mut metadata = StreamMetadata::new();
 	metadata.video_width = Some(100);
@@ -473,9 +479,10 @@ fn publisher_can_send_metadata() {
 fn publisher_can_send_media() {
 	let mut deserializer = ChunkDeserializer::new();
 	let mut serializer = ChunkSerializer::new();
-	let mut session = ClientSession::new(ClientSessionConfig::new());
-	perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
-	let stream_id = perform_successful_publish_request(&mut session, &mut serializer, &mut deserializer);
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let mut session = perform_successful_publish_request(session, &mut serializer, &mut deserializer);
+	let stream_id = session.stream_id();
 
 	let data = Bytes::from_static(&[1, 2, 3, 4, 5]);
 	let timestamp = RtmpTimestamp::new(1234);
@@ -497,15 +504,20 @@ fn publisher_can_send_media() {
 fn a_repeated_publish_start_is_ignored() {
 	let mut deserializer = ChunkDeserializer::new();
 	let mut serializer = ChunkSerializer::new();
-	let mut session = ClientSession::new(ClientSessionConfig::new());
-	perform_successful_connect(&mut session, &mut serializer, &mut deserializer);
-	let stream_id = perform_successful_publish_request(&mut session, &mut serializer, &mut deserializer);
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let session = perform_successful_publish_request(session, &mut serializer, &mut deserializer);
+	let stream_id = session.stream_id();
 
 	let payload = on_status("NetStream.Publish.Start")
 		.into_message_payload(RtmpTimestamp::new(0), stream_id)
 		.unwrap();
 	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
+	let (ClientSessionAny::Publishing(mut session), results) =
+		session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap()
+	else {
+		panic!("expected session to stay Publishing");
+	};
 	assert!(results.is_empty(), "{results:?}");
 	session
 		.publish_video_data(Bytes::from_static(&[1]), RtmpTimestamp::new(0), false)
@@ -545,16 +557,21 @@ fn send(
 	message: RtmpMessage,
 	timestamp: u32,
 	stream_id: u32,
-	session: &mut ClientSession,
+	session: ClientSessionAny,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) -> (Vec<(MessagePayload, RtmpMessage)>, Vec<ClientSessionEvent>) {
+) -> (
+	ClientSessionAny,
+	Vec<(MessagePayload, RtmpMessage)>,
+	Vec<ClientSessionEvent>,
+) {
 	let payload = message
 		.into_message_payload(RtmpTimestamp::new(timestamp), stream_id)
 		.unwrap();
 	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	split_results(deserializer, results)
+	let (session, results) = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
+	let (responses, events) = split_results(deserializer, results);
+	(session, responses, events)
 }
 
 fn connect_response(command_name: &str, level: &str, code: &str) -> RtmpMessage {
@@ -588,28 +605,32 @@ fn on_status(code: &str) -> RtmpMessage {
 }
 
 fn perform_successful_connect(
-	session: &mut ClientSession,
+	mut session: ClientSession<Disconnected>,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) {
+) -> ClientSession<Connected> {
 	let request = session.request_connection("test".into(), Duration::ZERO).unwrap();
 	consume_results(deserializer, vec![request]);
 	let response = connect_response("_result", "status", "NetConnection.Connect.Success");
-	let (_, events) = send(response, 0, 0, session, serializer, deserializer);
+	let (session, _, events) = send(response, 0, 0, session.into(), serializer, deserializer);
 	assert!(
 		matches!(events[..], [ClientSessionEvent::ConnectionRequestAccepted { .. }]),
 		"{events:?}"
 	);
+	let ClientSessionAny::Connected(session) = session else {
+		panic!("expected Connected");
+	};
+	session
 }
 
-/// Answers the `createStream` that `request` sent and returns the stream's ID and the
-/// session's responses.
+/// Answers the `createStream` that `request` sent and returns the updated session, stream ID,
+/// and the session's responses.
 fn create_stream(
 	request: ClientSessionResult,
-	session: &mut ClientSession,
+	session: ClientSession<Connected>,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) -> (u32, Vec<(MessagePayload, RtmpMessage)>) {
+) -> (ClientSessionAny, u32, Vec<(MessagePayload, RtmpMessage)>) {
 	let (responses, _) = split_results(deserializer, vec![request]);
 	let [
 		(
@@ -635,20 +656,20 @@ fn create_stream(
 		command_object: Amf0Value::Null,
 		additional_arguments: vec![Amf0Value::Number(stream_id.into())],
 	};
-	let (responses, _) = send(message, 0, 0, session, serializer, deserializer);
-	(stream_id, responses)
+	let (session, responses, _) = send(message, 0, 0, session.into(), serializer, deserializer);
+	(session, stream_id, responses)
 }
 
 /// Requests playback up to the play command, without the server accepting it.
 fn request_play(
-	session: &mut ClientSession,
+	mut session: ClientSession<Connected>,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) -> u32 {
+) -> ClientSession<PlayRequested> {
 	let request = session
 		.request_playback(TEST_STREAM_KEY.into(), Duration::ZERO)
 		.unwrap();
-	let (stream_id, responses) = create_stream(request, session, serializer, deserializer);
+	let (session, stream_id, responses) = create_stream(request, session, serializer, deserializer);
 	let [(control, buffer), (play_payload, play)] = &responses[..] else {
 		panic!("expected buffer length and play, got {responses:?}");
 	};
@@ -670,30 +691,38 @@ fn request_play(
 			additional_arguments: vec![Amf0Value::Utf8String(TEST_STREAM_KEY.into())],
 		}
 	);
-	stream_id
+	let ClientSessionAny::PlayRequested(session) = session else {
+		panic!("expected PlayRequested");
+	};
+	assert_eq!(session.stream_id(), stream_id);
+	session
 }
 
 fn perform_successful_play_request(
-	session: &mut ClientSession,
+	session: ClientSession<Connected>,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) -> u32 {
-	let stream_id = request_play(session, serializer, deserializer);
+) -> ClientSession<Playing> {
+	let session = request_play(session, serializer, deserializer);
+	let stream_id = session.stream_id();
 	let response = on_status("NetStream.Play.Start");
-	let (_, events) = send(response, 0, stream_id, session, serializer, deserializer);
+	let (session, _, events) = send(response, 0, stream_id, session.into(), serializer, deserializer);
 	assert_eq!(events, [ClientSessionEvent::PlaybackRequestAccepted]);
-	stream_id
+	let ClientSessionAny::Playing(session) = session else {
+		panic!("expected Playing");
+	};
+	session
 }
 
 fn perform_successful_publish_request(
-	session: &mut ClientSession,
+	mut session: ClientSession<Connected>,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) -> u32 {
+) -> ClientSession<Publishing> {
 	let request = session
 		.request_publishing(TEST_STREAM_KEY.into(), PublishMode::Live, Duration::ZERO)
 		.unwrap();
-	let (stream_id, responses) = create_stream(request, session, serializer, deserializer);
+	let (session, stream_id, responses) = create_stream(request, session, serializer, deserializer);
 	let [(payload, publish)] = &responses[..] else {
 		panic!("expected a publish command, got {responses:?}");
 	};
@@ -712,21 +741,24 @@ fn perform_successful_publish_request(
 	);
 
 	let response = on_status("NetStream.Publish.Start");
-	let (_, events) = send(response, 0, stream_id, session, serializer, deserializer);
+	let (session, _, events) = send(response, 0, stream_id, session, serializer, deserializer);
 	assert_eq!(events, [ClientSessionEvent::PublishRequestAccepted]);
-	stream_id
+	let ClientSessionAny::Publishing(session) = session else {
+		panic!("expected Publishing");
+	};
+	session
 }
 
 fn assert_receives_media(
 	stream_id: u32,
-	session: &mut ClientSession,
+	session: ClientSessionAny,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
 ) {
 	let data = Bytes::from_static(&[1, 2, 3, 4, 5]);
 	let timestamp = RtmpTimestamp::new(1234);
 	let message = RtmpMessage::VideoData { data: data.clone() };
-	let (_, events) = send(message, 1234, stream_id, session, serializer, deserializer);
+	let (session, _, events) = send(message, 1234, stream_id, session, serializer, deserializer);
 	assert_eq!(
 		events,
 		[ClientSessionEvent::VideoDataReceived {
@@ -735,6 +767,6 @@ fn assert_receives_media(
 		}]
 	);
 	let message = RtmpMessage::AudioData { data: data.clone() };
-	let (_, events) = send(message, 1234, stream_id, session, serializer, deserializer);
+	let (_, _, events) = send(message, 1234, stream_id, session, serializer, deserializer);
 	assert_eq!(events, [ClientSessionEvent::AudioDataReceived { data, timestamp }]);
 }

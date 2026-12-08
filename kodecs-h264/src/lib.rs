@@ -1,8 +1,8 @@
 #![warn(missing_docs)]
 
 //! H.264 bitstream syntax: NAL units, sequence parameter sets with their VUI and HRD, picture
-//! parameter sets, and slice headers, read and written, and a [`Decoder`] for Main profile
-//! streams.
+//! parameter sets, and slice headers, read and written, a [`Decoder`] for streams up to High
+//! profile, and an [`Encoder`] of Constrained Baseline I frames.
 //!
 //! Section numbers refer to ITU-T H.264 (08/2024). The parsers take frames and fields (PAFF and
 //! MBAFF), 4:0:0 to 4:4:4, and bit depths up to 14, as timestamp derivation and remuxing need.
@@ -13,13 +13,17 @@
 //! within its level. [`SpsMetadata`] reads catalog fields from any SPS, keeping them when its
 //! VUI is damaged.
 //!
-//! The [`Decoder`] takes progressive 8-bit 4:2:0 Main profile streams (CAVLC and CABAC; I, P,
-//! and B slices; weighted prediction), returning [`Picture`]s in output order, and refuses
-//! others, such as High profile's 8x8 transform, with [`Error::Unsupported`]. It takes NAL
+//! The [`Decoder`] takes progressive 8-bit 4:2:0 streams up to High profile and returns
+//! [`Picture`]s in output order. It supports CAVLC and CABAC, I, P, and B slices, weighted
+//! prediction, 8x8 transforms and intra prediction, and scaling matrices. It takes NAL
 //! units whole or in pieces as they arrive, decoding every macroblock each piece completes, and
 //! outputs a picture at its last macroblock when the stream needs no reordering. It decodes the
 //! base layer of an SVC or MVC stream, skipping the extensions' NAL units as the spec has a
 //! decoder without them do.
+//!
+//! The [`Encoder`] writes Constrained Baseline streams of I frames at a fixed QP, with each
+//! macroblock's intra prediction chosen by SATD, and exposes its reconstruction, which the
+//! decoder's own prediction and inverse transforms build.
 //!
 //! ```
 //! // libx264's Constrained Baseline SPS for 64x64 pictures at 30 fps.
@@ -36,12 +40,16 @@
 //! ```
 
 mod decode;
+#[cfg(not(verus_keep_ghost))]
+pub mod encode;
 #[cfg(any(test, fuzzing))]
 #[doc(hidden)]
 pub mod fuzz;
 mod syntax;
 
 pub use decode::{Decoder, Decoding, Picture, PlaneRef};
+#[cfg(not(verus_keep_ghost))]
+pub use encode::Encoder;
 pub use syntax::*;
 
 #[cfg(test)]

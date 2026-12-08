@@ -9,20 +9,23 @@ pub struct Mbs {
 	pub width: usize,
 	/// The index into the picture's [`SliceParams`] of each macroblock's slice.
 	pub slice: Vec<u32>,
-	/// Whether each macroblock is `I_NxN`, whose 4x4 modes its neighbours predict from.
-	pub i4x4: Vec<bool>,
+	/// Whether each macroblock is `I_NxN`, whose modes its neighbours predict from.
+	pub i_nxn: Vec<bool>,
+	/// `transform_size_8x8_flag`, for CABAC neighbours and the deblocking filter.
+	pub transform_8x8: Vec<bool>,
 	/// Whether each macroblock is `P_Skip` or `B_Skip`.
 	pub skip: Vec<bool>,
 	/// Whether each macroblock is `B_Direct_16x16`.
 	pub direct: Vec<bool>,
 	/// `QPY`, 0 for `I_PCM` (8.7.2.2).
 	pub qp: Vec<i8>,
-	/// The non-zero coefficients of each 4x4 block: luma in raster order, then Cb, then Cr; 16
-	/// throughout `I_PCM`, as its neighbours' contexts count it.
+	/// Coefficient counts of luma blocks in raster order, then Cb, then Cr. CABAC reads each
+	/// as a flag and stores 1 across the four positions of a coded 8x8 luma block.
+	/// `I_PCM` counts as 16 throughout.
 	pub total: Vec<[u8; 24]>,
 	/// The luma 4x4 blocks, by raster bit, holding coefficients, for the deblocking filter.
 	pub coded: Vec<u16>,
-	/// `Intra4x4PredMode` of each 4x4 block, in raster order.
+	/// Intra mode at each 4x4 position in raster order, including when shared by an 8x8 block.
 	pub modes: Vec<[u8; 16]>,
 	/// `coded_block_pattern`, with `I_PCM` counted as every block coded and a skipped
 	/// macroblock as none, as CABAC's contexts read them.
@@ -49,7 +52,8 @@ impl Mbs {
 		let n = width * height;
 		self.width = width;
 		fill(&mut self.slice, n, 0);
-		fill(&mut self.i4x4, n, false);
+		fill(&mut self.i_nxn, n, false);
+		fill(&mut self.transform_8x8, n, false);
 		fill(&mut self.skip, n, false);
 		fill(&mut self.direct, n, false);
 		fill(&mut self.qp, n, 0);
@@ -61,6 +65,39 @@ impl Mbs {
 		fill(&mut self.dc_coded, n, 0);
 		fill(&mut self.mvd, n, [[[0; 2]; 16]; 2]);
 		fill(&mut self.ref_ctx, n, [0; 2]);
+	}
+}
+
+impl Mbs {
+	/// `TotalCoeff` of the blocks left of and above a macroblock whose left and top neighbours
+	/// are `a` and `b`, as [`Context`](super::macroblock::Context) holds them: -1 where
+	/// unavailable.
+	pub fn neighbour_totals(&self, a: Option<usize>, b: Option<usize>) -> ([i8; 8], [i8; 8]) {
+		let mut left = [-1i8; 8];
+		let mut top = [-1i8; 8];
+		if let Some(a) = a {
+			let t = &self.total[a];
+			for y in 0..4 {
+				left[y] = t[3 + 4 * y] as i8;
+			}
+			for c in 0..2 {
+				for y in 0..2 {
+					left[4 + 2 * c + y] = t[16 + 4 * c + 1 + 2 * y] as i8;
+				}
+			}
+		}
+		if let Some(b) = b {
+			let t = &self.total[b];
+			for x in 0..4 {
+				top[x] = t[12 + x] as i8;
+			}
+			for c in 0..2 {
+				for x in 0..2 {
+					top[4 + 2 * c + x] = t[16 + 4 * c + 2 + x] as i8;
+				}
+			}
+		}
+		(left, top)
 	}
 }
 

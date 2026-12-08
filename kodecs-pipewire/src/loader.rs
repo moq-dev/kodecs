@@ -1,4 +1,4 @@
-use crate::sys::Symbols;
+use crate::sys::{Symbols, pw_loop, pw_stream};
 use std::{ffi::OsStr, fmt, sync::OnceLock};
 
 /// Failure to open libpipewire or resolve a required symbol.
@@ -16,13 +16,33 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-type Table = Result<Symbols, LoadError>;
+/// `pw_stream_get_data_loop`, which PipeWire 1.1 added along with per-node data loops.
+pub(crate) type StreamGetDataLoop = unsafe extern "C" fn(*mut pw_stream) -> *mut pw_loop;
+
+struct Library {
+	symbols: Symbols,
+	// Resolved from the library `symbols` owns, so it stays valid as long as they do.
+	stream_get_data_loop: Option<StreamGetDataLoop>,
+}
+
+type Table = Result<Library, LoadError>;
 static TABLE: OnceLock<Table> = OnceLock::new();
 
-fn load_with<'a>(slot: &'a OnceLock<Table>, path: &OsStr) -> Result<&'a Symbols, LoadError> {
-	// Both callers select the libpipewire-0.3 ABI. The table owns the library for its lifetime.
+fn open(path: &OsStr) -> Result<Library, libloading::Error> {
+	// Both callers select the libpipewire-0.3 ABI.
+	let library = unsafe { libloading::Library::new(path) }?;
+	let stream_get_data_loop = unsafe { library.get::<StreamGetDataLoop>(b"pw_stream_get_data_loop\0") }
+		.ok()
+		.map(|symbol| *symbol);
+	Ok(Library {
+		symbols: unsafe { Symbols::from_library(library) }?,
+		stream_get_data_loop,
+	})
+}
+
+fn load_with<'a>(slot: &'a OnceLock<Table>, path: &OsStr) -> Result<&'a Library, LoadError> {
 	slot.get_or_init(|| {
-		unsafe { Symbols::new(path) }.map_err(|error| LoadError {
+		open(path).map_err(|error| LoadError {
 			reason: error.to_string(),
 		})
 	})
@@ -31,7 +51,16 @@ fn load_with<'a>(slot: &'a OnceLock<Table>, path: &OsStr) -> Result<&'a Symbols,
 }
 
 pub(crate) fn api() -> Result<&'static Symbols, LoadError> {
+	library().map(|library| &library.symbols)
+}
+
+fn library() -> Result<&'static Library, LoadError> {
 	load_with(&TABLE, OsStr::new("libpipewire-0.3.so.0"))
+}
+
+/// The optional `pw_stream_get_data_loop`, absent before PipeWire 1.1.
+pub(crate) fn stream_get_data_loop() -> Option<StreamGetDataLoop> {
+	library().ok()?.stream_get_data_loop
 }
 
 /// The table behind a live PipeWire object, or a panic naming the missing [`load`] call.

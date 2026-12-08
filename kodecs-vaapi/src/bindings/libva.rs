@@ -171,6 +171,7 @@ pub const VA_STATUS_SUCCESS: u32 = 0;
 pub const VA_STATUS_ERROR_OPERATION_FAILED: u32 = 1;
 pub const VA_STATUS_ERROR_INVALID_BUFFER: u32 = 7;
 pub const VA_STATUS_ERROR_INVALID_IMAGE: u32 = 8;
+pub const VA_STATUS_ERROR_DECODING_ERROR: u32 = 23;
 #[doc = "< YUV 4:2:0 8-bit."]
 pub const VA_RT_FORMAT_YUV420: u32 = 1;
 #[doc = "< YUV 4:2:2 8-bit."]

@@ -9,6 +9,35 @@
 	reason = "each constructor takes one argument per field of the libva struct it fills"
 )]
 
+macro_rules! va_bitfield_wrapper {
+	(
+		$(#[$meta:meta])*
+		pub struct $name:ident($outer:ident, $field:ident: $inner:ident $(, trailing: $trailing:expr)? $(, padding: $pad:ident)?);
+		$(#[$new_meta:meta])*
+		fields: [$($arg:ident: $ty:ty),* $(,)?]
+	) => {
+		$(#[$meta])*
+		pub struct $name(bindings::$outer);
+
+		impl $name {
+			$(#[$new_meta])*
+			pub fn new($($arg: $ty),*) -> Self {
+				let _bitfield_1 = bindings::$inner::new_bitfield_1(
+					$($arg,)*
+					$($trailing,)?
+				);
+				Self(bindings::$outer {
+					$field: bindings::$inner {
+						_bitfield_align_1: Default::default(),
+						_bitfield_1,
+						$($pad: Default::default(),)?
+					},
+				})
+			}
+		}
+	};
+}
+
 mod enc_misc;
 mod h264;
 mod hevc;

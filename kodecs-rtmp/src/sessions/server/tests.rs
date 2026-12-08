@@ -17,10 +17,11 @@ const TEST_STREAM_KEY: &str = "stream_key";
 
 #[test]
 fn a_connection_request_cannot_be_replaced_while_authorization_is_pending() {
-	let (_, mut serializer, mut session) = common_basic_setup();
+	let (_, mut serializer, session) = common_basic_setup();
 	let payload = create_connect_message(TEST_APP_NAME, 0.0);
 	let packet = serializer.serialize(&payload, true, false).unwrap();
-	session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+	let (session, _) = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+	assert!(matches!(session, ServerSessionAny::ConnectRequested(_)));
 	let packet = serializer.serialize(&payload, true, false).unwrap();
 	assert!(session.handle_input(&packet.bytes, Duration::ZERO).is_err());
 }
@@ -31,9 +32,10 @@ fn publish_and_play_require_the_connections_created_stream() {
 		("publish", "NetStream.Publish.Failed"),
 		("play", "NetStream.Play.Failed"),
 	] {
-		let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-		perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-		let (responses, events) = send_command(name, 1, &mut session, &mut serializer, &mut deserializer);
+		let (mut deserializer, mut serializer, session) = common_basic_setup();
+		let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+		let (session, responses, events) = send_command(name, 1, session.into(), &mut serializer, &mut deserializer);
+		assert!(matches!(session, ServerSessionAny::Connected(_)));
 		assert!(events.is_empty(), "an invalid stream reached authorization");
 		verify_is_error(
 			&responses,
@@ -47,9 +49,10 @@ fn publish_and_play_require_the_connections_created_stream() {
 
 #[test]
 fn invalid_stream_arguments_report_a_failure_code() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+	let mut session = ServerSessionAny::from(session);
 	for (name, stream_id, arguments, code, description) in [
 		(
 			"play",
@@ -105,7 +108,9 @@ fn invalid_stream_arguments_report_a_failure_code() {
 		};
 		let payload = message.into_message_payload(RtmpTimestamp::new(0), stream_id).unwrap();
 		let packet = serializer.serialize(&payload, false, false).unwrap();
-		let results = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+		let (next, results) = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+		session = next;
+		assert!(matches!(session, ServerSessionAny::StreamCreated(_)));
 		let (responses, events) = split_results(&mut deserializer, results);
 		assert!(events.is_empty());
 		verify_is_error(&responses, 5.0, stream_id, code, description);
@@ -114,8 +119,9 @@ fn invalid_stream_arguments_report_a_failure_code() {
 
 #[test]
 fn play_before_connect_reports_a_failure_code() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	let (responses, events) = send_command("play", 7, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let (session, responses, events) = send_command("play", 7, session.into(), &mut serializer, &mut deserializer);
+	assert!(matches!(session, ServerSessionAny::Started(_)));
 	assert!(events.is_empty());
 	verify_is_error(
 		&responses,
@@ -128,12 +134,16 @@ fn play_before_connect_reports_a_failure_code() {
 
 #[test]
 fn a_stream_has_one_authorization_and_cannot_be_replaced() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	let (responses, events) = send_command("createStream", 0, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, _) = create_active_stream(session, &mut serializer, &mut deserializer);
+	let (session, responses, events) =
+		send_command("createStream", 0, session.into(), &mut serializer, &mut deserializer);
 	assert!(events.is_empty());
 	assert!(matches!(&responses[0].1, RtmpMessage::Amf0Command { command_name, .. } if command_name == "_error"));
+	let ServerSessionAny::StreamCreated(session) = session else {
+		panic!("expected StreamCreated");
+	};
 	let message = RtmpMessage::Amf0Command {
 		command_name: "publish".into(),
 		transaction_id: 5.0,
@@ -145,52 +155,49 @@ fn a_stream_has_one_authorization_and_cannot_be_replaced() {
 	};
 	let payload = message.into_message_payload(RtmpTimestamp::new(0), 1).unwrap();
 	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let first = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+	let (mut session, first) = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
 	let (_, events) = split_results(&mut deserializer, first);
-	assert!(matches!(
-		&events[0],
-		ServerSessionEvent::PublishStreamRequested { request_id: 1, .. }
-	));
+	assert!(matches!(&events[0], ServerSessionEvent::PublishStreamRequested { .. }));
 	for _ in 0..100 {
 		let packet = serializer.serialize(&payload, true, false).unwrap();
-		let results = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+		let (next, results) = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+		session = next;
 		let (responses, events) = split_results(&mut deserializer, results);
 		assert!(events.is_empty());
 		assert!(matches!(&responses[0].1, RtmpMessage::Amf0Command { command_name, .. } if command_name == "_error"));
 	}
-	assert!(session.accept_request(0, Duration::ZERO).is_err());
-	session.accept_request(1, Duration::ZERO).unwrap();
-	assert!(session.accept_request(1, Duration::ZERO).is_err());
+	let ServerSessionAny::PublishRequested(session) = session else {
+		panic!("expected PublishRequested");
+	};
+	let (_publishing, _) = session.accept_publish(Duration::ZERO).unwrap();
 }
 
 /// A rejected connection answers `_error` with the application's code and ends the session,
 /// so nothing the peer sends afterward reaches authorization.
 #[test]
 fn a_rejected_connection_authorizes_nothing_after() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
 	let payload = create_connect_message(TEST_APP_NAME, 0.0);
 	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let results = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+	let (session, results) = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
 	let (_, events) = split_results(&mut deserializer, results);
-	let [ServerSessionEvent::ConnectionRequested { request_id, .. }] = events[..] else {
-		panic!("expected a connection request, got {events:?}");
+	assert!(matches!(events[..], [ServerSessionEvent::ConnectionRequested { .. }]));
+	let ServerSessionAny::ConnectRequested(session) = session else {
+		panic!("expected ConnectRequested");
 	};
 
-	let results = session
-		.reject_request(request_id, "NetConnection.Connect.Rejected", "bad key", Duration::ZERO)
+	let (completed, results) = session
+		.reject_connect("NetConnection.Connect.Rejected", "bad key", Duration::ZERO)
 		.unwrap();
 	let (responses, events) = split_results(&mut deserializer, results);
 	assert!(events.is_empty());
 	verify_is_error(&responses, 1.0, 0, "NetConnection.Connect.Rejected", "bad key");
-	assert!(session.accept_request(request_id, Duration::ZERO).is_err());
-	assert!(
-		session
-			.reject_request(request_id, "again", "again", Duration::ZERO)
-			.is_err()
-	);
 
+	let mut session = ServerSessionAny::from(completed);
 	for (name, stream_id) in [("createStream", 0), ("publish", 1), ("play", 1)] {
-		let (responses, events) = send_command(name, stream_id, &mut session, &mut serializer, &mut deserializer);
+		let (next, responses, events) = send_command(name, stream_id, session, &mut serializer, &mut deserializer);
+		session = next;
+		assert!(matches!(session, ServerSessionAny::Completed(_)));
 		assert!(
 			events.is_empty(),
 			"{name} after a rejected connection raised {events:?}"
@@ -206,28 +213,36 @@ fn a_rejected_connection_authorizes_nothing_after() {
 #[test]
 fn a_rejected_stream_request_authorizes_no_retry() {
 	for name in ["publish", "play"] {
-		let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-		perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-		let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-		let (_, events) = send_command(name, stream_id, &mut session, &mut serializer, &mut deserializer);
-		let request_id = match events[..] {
-			[ServerSessionEvent::PublishStreamRequested { request_id, .. }]
-			| [ServerSessionEvent::PlayStreamRequested { request_id, .. }] => request_id,
-			_ => panic!("expected a {name} request, got {events:?}"),
-		};
+		let (mut deserializer, mut serializer, session) = common_basic_setup();
+		let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+		let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+		let (session, _, events) = send_command(name, stream_id, session.into(), &mut serializer, &mut deserializer);
+		assert!(
+			matches!(
+				events[..],
+				[ServerSessionEvent::PublishStreamRequested { .. }] | [ServerSessionEvent::PlayStreamRequested { .. }]
+			),
+			"expected a {name} request, got {events:?}"
+		);
 
-		let code = match name {
-			"publish" => "NetStream.Publish.BadName",
-			_ => "NetStream.Play.StreamNotFound",
+		let (code, completed, results) = match session {
+			ServerSessionAny::PublishRequested(s) => {
+				let code = "NetStream.Publish.BadName";
+				let (c, r) = s.reject_publish(code, "refused", Duration::ZERO).unwrap();
+				(code, c, r)
+			}
+			ServerSessionAny::PlayRequested(s) => {
+				let code = "NetStream.Play.StreamNotFound";
+				let (c, r) = s.reject_play(code, "refused", Duration::ZERO).unwrap();
+				(code, c, r)
+			}
+			_ => panic!("expected pending stream request"),
 		};
-		let results = session
-			.reject_request(request_id, code, "refused", Duration::ZERO)
-			.unwrap();
 		let (responses, _) = split_results(&mut deserializer, results);
 		verify_is_error(&responses, 0.0, stream_id, code, "refused");
-		assert!(session.accept_request(request_id, Duration::ZERO).is_err());
 
-		let (_, events) = send_command(name, stream_id, &mut session, &mut serializer, &mut deserializer);
+		let (session, _, events) = send_command(name, stream_id, completed.into(), &mut serializer, &mut deserializer);
+		assert!(matches!(session, ServerSessionAny::Completed(_)));
 		assert!(events.is_empty(), "a {name} retry after rejection raised {events:?}");
 	}
 }
@@ -236,10 +251,10 @@ fn a_rejected_stream_request_authorizes_no_retry() {
 /// before messages longer than the default 128-byte chunk.
 #[test]
 fn a_peer_chunk_size_applies_within_the_read() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+	let session = start_publishing(stream_id, session, &mut serializer, &mut deserializer);
 
 	let mut input = BytesMut::from(
 		&serializer
@@ -256,7 +271,8 @@ fn a_peer_chunk_size_applies_within_the_read() {
 	assert!(packet.bytes.len() < video.len() + 20);
 	input.extend_from_slice(&packet.bytes);
 
-	let results = session.handle_input(&input, Duration::ZERO).unwrap();
+	let (session, results) = session.handle_input(&input, Duration::ZERO).unwrap();
+	assert!(matches!(session, ServerSessionAny::Publishing(_)));
 	let (_, events) = split_results(&mut deserializer, results);
 	assert!(
 		matches!(&events[..], [ServerSessionEvent::VideoDataReceived { data, .. }] if *data == video),
@@ -268,10 +284,14 @@ fn a_peer_chunk_size_applies_within_the_read() {
 fn send_command(
 	name: &str,
 	stream_id: u32,
-	session: &mut ServerSession,
+	session: ServerSessionAny,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) -> (Vec<(MessagePayload, RtmpMessage)>, Vec<ServerSessionEvent>) {
+) -> (
+	ServerSessionAny,
+	Vec<(MessagePayload, RtmpMessage)>,
+	Vec<ServerSessionEvent>,
+) {
 	let additional_arguments = match name {
 		"createStream" => Vec::new(),
 		"closeStream" | "deleteStream" => vec![Amf0Value::Number(stream_id.into())],
@@ -289,8 +309,9 @@ fn send_command(
 	};
 	let payload = message.into_message_payload(RtmpTimestamp::new(0), stream_id).unwrap();
 	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let results = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
-	split_results(deserializer, results)
+	let (session, results) = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+	let (responses, events) = split_results(deserializer, results);
+	(session, responses, events)
 }
 
 /// Asserts `responses` is one `_error` for `transaction_id` on `stream_id`, carrying `code` and
@@ -359,17 +380,18 @@ fn new_session_sends_setup_messages() {
 #[test]
 fn can_accept_connection_request() {
 	let config = get_basic_config();
-	let (mut deserializer, mut serializer, mut session) = common_setup(&config);
+	let (mut deserializer, mut serializer, session) = common_setup(&config);
 
 	let payload = create_connect_message(TEST_APP_NAME, 3.0);
 	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let results = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+	let (session, results) = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
 	let (_, events) = split_results(&mut deserializer, results);
-	let [ServerSessionEvent::ConnectionRequested { request_id, .. }] = events[..] else {
-		panic!("expected a connection request, got {events:?}");
+	assert!(matches!(events[..], [ServerSessionEvent::ConnectionRequested { .. }]));
+	let ServerSessionAny::ConnectRequested(session) = session else {
+		panic!("expected ConnectRequested");
 	};
 
-	let results = session.accept_request(request_id, Duration::from_millis(2001)).unwrap();
+	let (_connected, results) = session.accept_connect(Duration::from_millis(2001)).unwrap();
 	let (responses, _) = split_results(&mut deserializer, results);
 	let [
 		(
@@ -484,7 +506,7 @@ fn connect_request_reports_decodable_fourcc_maps() {
 #[test]
 fn connect_capabilities_use_final_object_values() {
 	for field in ["videoFourCcInfoMap", "audioFourCcInfoMap", "fourCcList"] {
-		let (mut deserializer, mut serializer, mut session) = common_basic_setup();
+		let (mut deserializer, mut serializer, session) = common_basic_setup();
 		let mut data = amf0::serialize(&vec![Amf0Value::Utf8String("connect".into()), Amf0Value::Number(1.0)]).unwrap();
 		data.extend_from_slice(b"\x03\x00\x03app\x02\x00\x04live");
 		data.extend_from_slice(&(field.len() as u16).to_be_bytes());
@@ -523,7 +545,7 @@ fn connect_capabilities_use_final_object_values() {
 			data: data.into(),
 		};
 		let packet = serializer.serialize(&payload, true, false).unwrap();
-		let results = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+		let (_, results) = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
 		let (_, events) = split_results(&mut deserializer, results);
 		let ServerSessionEvent::ConnectionRequested {
 			video_fourccs,
@@ -550,14 +572,13 @@ fn connect_capabilities_use_final_object_values() {
 
 #[test]
 fn can_accept_live_publishing_to_requested_stream_key() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
 
-	let (_, events) = send_command("publish", stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (session, _, events) = send_command("publish", stream_id, session.into(), &mut serializer, &mut deserializer);
 	let [
 		ServerSessionEvent::PublishStreamRequested {
-			request_id,
 			ref app_name,
 			ref stream_key,
 			mode: PublishMode::Live,
@@ -570,8 +591,11 @@ fn can_accept_live_publishing_to_requested_stream_key() {
 		(app_name.as_str(), stream_key.as_str()),
 		(TEST_APP_NAME, TEST_STREAM_KEY)
 	);
+	let ServerSessionAny::PublishRequested(session) = session else {
+		panic!("expected PublishRequested");
+	};
 
-	let results = session.accept_request(request_id, Duration::ZERO).unwrap();
+	let (_publishing, results) = session.accept_publish(Duration::ZERO).unwrap();
 	let (responses, _) = split_results(&mut deserializer, results);
 	let [(_, begin), (_, status)] = &responses[..] else {
 		panic!("expected two responses, got {responses:?}");
@@ -585,10 +609,10 @@ fn can_accept_live_publishing_to_requested_stream_key() {
 
 #[test]
 fn raises_publish_data_with_its_payload() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+	let session = start_publishing(stream_id, session, &mut serializer, &mut deserializer);
 
 	let message = RtmpMessage::Amf0Data {
 		values: vec![
@@ -603,7 +627,14 @@ fn raises_publish_data_with_its_payload() {
 		.into_message_payload(RtmpTimestamp::new(0), stream_id)
 		.unwrap()
 		.data;
-	let (_, events) = send(message, 0, stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (_, _, events) = send(
+		message,
+		0,
+		stream_id,
+		session.into(),
+		&mut serializer,
+		&mut deserializer,
+	);
 	assert_eq!(
 		events,
 		[ServerSessionEvent::DataReceived {
@@ -617,20 +648,20 @@ fn raises_publish_data_with_its_payload() {
 
 #[test]
 fn can_receive_media_on_published_stream() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+	let session = start_publishing(stream_id, session, &mut serializer, &mut deserializer);
 
 	let data = Bytes::from_static(&[1, 2, 3]);
 	let (app_name, stream_key) = (TEST_APP_NAME.to_owned(), TEST_STREAM_KEY.to_owned());
 	let timestamp = RtmpTimestamp::new(1234);
 	let message = RtmpMessage::AudioData { data: data.clone() };
-	let (_, events) = send(
+	let (session, _, events) = send(
 		message,
 		1234,
 		stream_id,
-		&mut session,
+		session.into(),
 		&mut serializer,
 		&mut deserializer,
 	);
@@ -644,14 +675,7 @@ fn can_receive_media_on_published_stream() {
 		}]
 	);
 	let message = RtmpMessage::VideoData { data: data.clone() };
-	let (_, events) = send(
-		message,
-		1234,
-		stream_id,
-		&mut session,
-		&mut serializer,
-		&mut deserializer,
-	);
+	let (_, _, events) = send(message, 1234, stream_id, session, &mut serializer, &mut deserializer);
 	assert_eq!(
 		events,
 		[ServerSessionEvent::VideoDataReceived {
@@ -671,16 +695,17 @@ fn closing_or_deleting_a_stream_finishes_it() {
 		(false, "deleteStream"),
 		(false, "closeStream"),
 	] {
-		let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-		perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-		let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-		if publishing {
-			start_publishing(stream_id, &mut session, &mut serializer, &mut deserializer);
+		let (mut deserializer, mut serializer, session) = common_basic_setup();
+		let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+		let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+		let session: ServerSessionAny = if publishing {
+			start_publishing(stream_id, session, &mut serializer, &mut deserializer).into()
 		} else {
-			start_playing(stream_id, &mut session, &mut serializer, &mut deserializer);
-		}
+			start_playing(stream_id, session, &mut serializer, &mut deserializer).into()
+		};
 
-		let (_, events) = send_command(command, stream_id, &mut session, &mut serializer, &mut deserializer);
+		let (session, _, events) = send_command(command, stream_id, session, &mut serializer, &mut deserializer);
+		assert!(matches!(session, ServerSessionAny::Completed(_)));
 		let (app_name, stream_key) = (TEST_APP_NAME.to_owned(), TEST_STREAM_KEY.to_owned());
 		let expected = if publishing {
 			ServerSessionEvent::PublishStreamFinished { app_name, stream_key }
@@ -693,33 +718,34 @@ fn closing_or_deleting_a_stream_finishes_it() {
 
 #[test]
 fn a_closed_stream_cannot_publish_a_second_epoch() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_publishing(stream_id, &mut session, &mut serializer, &mut deserializer);
-	send_command(
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+	let session = start_publishing(stream_id, session, &mut serializer, &mut deserializer);
+	let (session, _, _) = send_command(
 		"closeStream",
 		stream_id,
-		&mut session,
+		session.into(),
 		&mut serializer,
 		&mut deserializer,
 	);
+	assert!(matches!(session, ServerSessionAny::Completed(_)));
 
-	let (responses, events) = send_command("publish", stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (session, responses, events) = send_command("publish", stream_id, session, &mut serializer, &mut deserializer);
+	assert!(matches!(session, ServerSessionAny::Completed(_)));
 	assert!(events.is_empty());
 	assert!(matches!(&responses[0].1, RtmpMessage::Amf0Command { command_name, .. } if command_name == "_error"));
 }
 
 #[test]
 fn can_accept_play_command_to_requested_stream_key() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
 
-	let (_, events) = send_command("play", stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (session, _, events) = send_command("play", stream_id, session.into(), &mut serializer, &mut deserializer);
 	let [
 		ServerSessionEvent::PlayStreamRequested {
-			request_id,
 			ref app_name,
 			ref stream_key,
 			start_at: PlayStartValue::LiveOrRecorded,
@@ -736,8 +762,11 @@ fn can_accept_play_command_to_requested_stream_key() {
 		(TEST_APP_NAME, TEST_STREAM_KEY)
 	);
 	assert_eq!(requested_stream_id, stream_id);
+	let ServerSessionAny::PlayRequested(session) = session else {
+		panic!("expected PlayRequested");
+	};
 
-	let results = session.accept_request(request_id, Duration::from_millis(200)).unwrap();
+	let (_playing, results) = session.accept_play(Duration::from_millis(200)).unwrap();
 	let (responses, _) = split_results(&mut deserializer, results);
 	let [
 		(reset_payload, reset),
@@ -784,9 +813,9 @@ fn can_accept_play_command_to_requested_stream_key() {
 
 #[test]
 fn play_request_reports_optional_arguments() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
 
 	let message = RtmpMessage::Amf0Command {
 		command_name: "play".into(),
@@ -799,7 +828,15 @@ fn play_request_reports_optional_arguments() {
 			Amf0Value::Boolean(true), // reset
 		],
 	};
-	let (_, events) = send(message, 0, stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (session, _, events) = send(
+		message,
+		0,
+		stream_id,
+		session.into(),
+		&mut serializer,
+		&mut deserializer,
+	);
+	assert!(matches!(session, ServerSessionAny::PlayRequested(_)));
 	assert!(
 		matches!(
 			events[..],
@@ -816,10 +853,10 @@ fn play_request_reports_optional_arguments() {
 
 #[test]
 fn can_send_metadata_to_playing_stream() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_playing(stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+	let mut session = start_playing(stream_id, session, &mut serializer, &mut deserializer);
 
 	let metadata = StreamMetadata {
 		audio_bitrate_kbps: Some(100),
@@ -834,7 +871,7 @@ fn can_send_metadata_to_playing_stream() {
 		video_height: Some(108),
 		video_width: Some(109),
 	};
-	let packet = session.send_metadata(stream_id, &metadata, Duration::ZERO).unwrap();
+	let packet = session.send_metadata(&metadata, Duration::ZERO).unwrap();
 	let payload = deserializer.get_next_message(&packet.bytes[..]).unwrap().unwrap();
 
 	let properties = [
@@ -863,19 +900,15 @@ fn can_send_metadata_to_playing_stream() {
 
 #[test]
 fn can_send_media_to_playing_stream() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_playing(stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+	let mut session = start_playing(stream_id, session, &mut serializer, &mut deserializer);
 
 	let data = Bytes::from_static(&[1, 2, 3]);
 	let timestamp = RtmpTimestamp::new(500);
-	let video = session
-		.send_video_data(stream_id, data.clone(), timestamp, false)
-		.unwrap();
-	let audio = session
-		.send_audio_data(stream_id, data.clone(), timestamp, false)
-		.unwrap();
+	let video = session.send_video_data(data.clone(), timestamp, false).unwrap();
+	let audio = session.send_audio_data(data.clone(), timestamp, false).unwrap();
 	for (packet, expected) in [
 		(video, RtmpMessage::VideoData { data: data.clone() }),
 		(audio, RtmpMessage::AudioData { data: data.clone() }),
@@ -888,13 +921,13 @@ fn can_send_media_to_playing_stream() {
 
 #[test]
 fn automatically_responds_to_ping_requests() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
 
 	let message = RtmpMessage::UserControl(UserControlEvent::PingRequest(RtmpTimestamp::new(5230)));
 	let payload = message.into_message_payload(RtmpTimestamp::new(6000), 0).unwrap();
 	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session
+	let (_, results) = session
 		.handle_input(&packet.bytes[..], Duration::from_millis(25_001))
 		.unwrap();
 	let (responses, _) = split_results(&mut deserializer, results);
@@ -907,11 +940,11 @@ fn automatically_responds_to_ping_requests() {
 
 #[test]
 fn raises_ping_response_and_acknowledgement_events() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
 
 	let message = RtmpMessage::UserControl(UserControlEvent::PingResponse(RtmpTimestamp::new(5230)));
-	let (_, events) = send(message, 6000, 0, &mut session, &mut serializer, &mut deserializer);
+	let (session, _, events) = send(message, 6000, 0, session.into(), &mut serializer, &mut deserializer);
 	assert_eq!(
 		events,
 		[ServerSessionEvent::PingResponseReceived {
@@ -920,7 +953,7 @@ fn raises_ping_response_and_acknowledgement_events() {
 	);
 
 	let message = RtmpMessage::Acknowledgement { sequence_number: 1234 };
-	let (_, events) = send(message, 0, 0, &mut session, &mut serializer, &mut deserializer);
+	let (_, _, events) = send(message, 0, 0, session, &mut serializer, &mut deserializer);
 	assert_eq!(
 		events,
 		[ServerSessionEvent::AcknowledgementReceived { bytes_received: 1234 }]
@@ -929,28 +962,29 @@ fn raises_ping_response_and_acknowledgement_events() {
 
 #[test]
 fn can_finish_playing_stream() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
-	let stream_id = create_active_stream(&mut session, &mut serializer, &mut deserializer);
-	start_playing(stream_id, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+	let session = start_playing(stream_id, session, &mut serializer, &mut deserializer);
 
-	let packet = session.finish_playing(stream_id, Duration::ZERO).unwrap();
+	let (_completed, packet) = session.finish_playing(Duration::ZERO).unwrap();
 	let payload = deserializer.get_next_message(&packet.bytes[..]).unwrap().unwrap();
 	verify_is_onstatus(&payload.decode_for_test().unwrap(), "status", "NetStream.Play.Complete");
 }
 
 #[test]
 fn sends_ack_after_receiving_window_ack_bytes() {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
-	perform_connection(TEST_APP_NAME, &mut session, &mut serializer, &mut deserializer);
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
 	let message = RtmpMessage::WindowAcknowledgement { size: 100 };
-	send(message, 0, 0, &mut session, &mut serializer, &mut deserializer);
+	let (mut session, _, _) = send(message, 0, 0, session.into(), &mut serializer, &mut deserializer);
 
 	for (len, expected) in [(101, true), (1, false), (100, true)] {
 		let message = RtmpMessage::VideoData {
 			data: vec![1; len].into(),
 		};
-		let (responses, _) = send(message, 0, 0, &mut session, &mut serializer, &mut deserializer);
+		let (next, responses, _) = send(message, 0, 0, session, &mut serializer, &mut deserializer);
+		session = next;
 		let acked = match &responses[..] {
 			[] => false,
 			[(_, RtmpMessage::Acknowledgement { .. })] => true,
@@ -970,7 +1004,7 @@ fn get_basic_config() -> ServerSessionConfig {
 	}
 }
 
-fn common_setup(config: &ServerSessionConfig) -> (ChunkDeserializer, ChunkSerializer, ServerSession) {
+fn common_setup(config: &ServerSessionConfig) -> (ChunkDeserializer, ChunkSerializer, ServerSession<Started>) {
 	let mut deserializer = ChunkDeserializer::new();
 	let serializer = ChunkSerializer::new();
 	let (session, initial_results) = ServerSession::new(config.clone()).unwrap();
@@ -978,7 +1012,7 @@ fn common_setup(config: &ServerSessionConfig) -> (ChunkDeserializer, ChunkSerial
 	(deserializer, serializer, session)
 }
 
-fn common_basic_setup() -> (ChunkDeserializer, ChunkSerializer, ServerSession) {
+fn common_basic_setup() -> (ChunkDeserializer, ChunkSerializer, ServerSession<Started>) {
 	common_setup(&get_basic_config())
 }
 
@@ -1015,16 +1049,21 @@ fn send(
 	message: RtmpMessage,
 	timestamp: u32,
 	stream_id: u32,
-	session: &mut ServerSession,
+	session: ServerSessionAny,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) -> (Vec<(MessagePayload, RtmpMessage)>, Vec<ServerSessionEvent>) {
+) -> (
+	ServerSessionAny,
+	Vec<(MessagePayload, RtmpMessage)>,
+	Vec<ServerSessionEvent>,
+) {
 	let payload = message
 		.into_message_payload(RtmpTimestamp::new(timestamp), stream_id)
 		.unwrap();
 	let packet = serializer.serialize(&payload, false, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
-	split_results(deserializer, results)
+	let (session, results) = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
+	let (responses, events) = split_results(deserializer, results);
+	(session, responses, events)
 }
 
 fn create_connect_message(app_name: &str, object_encoding: f64) -> MessagePayload {
@@ -1043,42 +1082,47 @@ fn create_connect_message(app_name: &str, object_encoding: f64) -> MessagePayloa
 
 /// Sends a connect command carrying `properties` to a new session and returns its one event.
 fn connect_event<const N: usize>(properties: [(&str, Amf0Value); N]) -> ServerSessionEvent {
-	let (mut deserializer, mut serializer, mut session) = common_basic_setup();
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
 	let message = RtmpMessage::Amf0Command {
 		command_name: "connect".to_string(),
 		transaction_id: 1.0,
 		command_object: Amf0Value::Object(properties.into_iter().map(|(k, v)| (k.into(), v)).collect()),
 		additional_arguments: vec![],
 	};
-	let (_, mut events) = send(message, 15, 0, &mut session, &mut serializer, &mut deserializer);
+	let (_, _, mut events) = send(message, 15, 0, session.into(), &mut serializer, &mut deserializer);
 	assert_eq!(events.len(), 1, "{events:?}");
 	events.remove(0)
 }
 
 fn perform_connection(
 	app_name: &str,
-	session: &mut ServerSession,
+	session: ServerSession<Started>,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) {
+) -> ServerSession<Connected> {
 	let payload = create_connect_message(app_name, 0.0);
 	let packet = serializer.serialize(&payload, true, false).unwrap();
-	let results = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
+	let (session, results) = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
 	let (_, events) = split_results(deserializer, results);
-	let [ServerSessionEvent::ConnectionRequested { request_id, .. }] = events[..] else {
-		panic!("expected a connection request, got {events:?}");
+	assert!(
+		matches!(events[..], [ServerSessionEvent::ConnectionRequested { .. }]),
+		"expected a connection request, got {events:?}"
+	);
+	let ServerSessionAny::ConnectRequested(session) = session else {
+		panic!("expected ConnectRequested");
 	};
-	let results = session.accept_request(request_id, Duration::ZERO).unwrap();
+	let (connected, results) = session.accept_connect(Duration::ZERO).unwrap();
 	consume_results(deserializer, results);
+	connected
 }
 
 fn create_active_stream(
-	session: &mut ServerSession,
+	session: ServerSession<Connected>,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) -> u32 {
-	let (responses, _) = send_command("createStream", 0, session, serializer, deserializer);
-	match &responses[..] {
+) -> (ServerSession<StreamCreated>, u32) {
+	let (session, responses, _) = send_command("createStream", 0, session.into(), serializer, deserializer);
+	let stream_id = match &responses[..] {
 		[
 			(
 				payload,
@@ -1094,35 +1138,49 @@ fn create_active_stream(
 			_ => panic!("expected a stream id, got {additional_arguments:?}"),
 		},
 		_ => panic!("expected a createStream result, got {responses:?}"),
-	}
+	};
+	let ServerSessionAny::StreamCreated(session) = session else {
+		panic!("expected StreamCreated");
+	};
+	(session, stream_id)
 }
 
 fn start_publishing(
 	stream_id: u32,
-	session: &mut ServerSession,
+	session: ServerSession<StreamCreated>,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) {
-	let (_, events) = send_command("publish", stream_id, session, serializer, deserializer);
-	let [ServerSessionEvent::PublishStreamRequested { request_id, .. }] = events[..] else {
-		panic!("expected a publish request, got {events:?}");
+) -> ServerSession<Publishing> {
+	let (session, _, events) = send_command("publish", stream_id, session.into(), serializer, deserializer);
+	assert!(
+		matches!(events[..], [ServerSessionEvent::PublishStreamRequested { .. }]),
+		"expected a publish request, got {events:?}"
+	);
+	let ServerSessionAny::PublishRequested(session) = session else {
+		panic!("expected PublishRequested");
 	};
-	let results = session.accept_request(request_id, Duration::ZERO).unwrap();
+	let (publishing, results) = session.accept_publish(Duration::ZERO).unwrap();
 	consume_results(deserializer, results);
+	publishing
 }
 
 fn start_playing(
 	stream_id: u32,
-	session: &mut ServerSession,
+	session: ServerSession<StreamCreated>,
 	serializer: &mut ChunkSerializer,
 	deserializer: &mut ChunkDeserializer,
-) {
-	let (_, events) = send_command("play", stream_id, session, serializer, deserializer);
-	let [ServerSessionEvent::PlayStreamRequested { request_id, .. }] = events[..] else {
-		panic!("expected a play request, got {events:?}");
+) -> ServerSession<Playing> {
+	let (session, _, events) = send_command("play", stream_id, session.into(), serializer, deserializer);
+	assert!(
+		matches!(events[..], [ServerSessionEvent::PlayStreamRequested { .. }]),
+		"expected a play request, got {events:?}"
+	);
+	let ServerSessionAny::PlayRequested(session) = session else {
+		panic!("expected PlayRequested");
 	};
-	let results = session.accept_request(request_id, Duration::ZERO).unwrap();
+	let (playing, results) = session.accept_play(Duration::ZERO).unwrap();
 	consume_results(deserializer, results);
+	playing
 }
 
 fn verify_is_onstatus(subject: &RtmpMessage, expected_status: &str, expected_code: &str) {
@@ -1162,7 +1220,7 @@ fn amf0_nesting_limit() {
 					// AMF0 data, AMF0 command, and their AMF3-labelled forms.
 					for type_id in [18, 20, 15, 17] {
 						let packet = nested_amf0_packet(marker, depth, type_id);
-						let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+						let (session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 						let result = session.handle_input(&packet, Duration::ZERO);
 						let case = format!("marker {marker}, depth {depth}, type {type_id}");
 						if depth <= 64 {

@@ -12,8 +12,8 @@ use crate::syntax::{BitReader, Error};
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-	/// `I_NxN`: sixteen 4x4 blocks, each with its own mode.
-	I4x4,
+	/// `I_NxN`: four 8x8 or sixteen 4x4 blocks, each with its own mode.
+	INxN,
 	/// `I_16x16_<mode>_<cbp>`: one mode for the whole luma block.
 	I16x16(u8),
 	/// `I_PCM`: raw samples.
@@ -40,7 +40,7 @@ pub enum Kind {
 impl Kind {
 	/// Whether the macroblock is intra predicted.
 	pub fn intra(self) -> bool {
-		matches!(self, Kind::I4x4 | Kind::I16x16(_) | Kind::Pcm)
+		matches!(self, Kind::INxN | Kind::I16x16(_) | Kind::Pcm)
 	}
 }
 
@@ -117,9 +117,10 @@ pub struct Mb {
 	/// The shape of each 8x8 block of [`Kind::Inter8x8`]: 0 for 8x8, 1 for 8x4, 2 for 4x8, 3
 	/// for 4x4.
 	pub sub: [u8; 4],
-	/// `rem_intra4x4_pred_mode` by `luma4x4BlkIdx`, or -1 where
-	/// `prev_intra4x4_pred_mode_flag` takes the predicted mode.
+	/// `rem_intra{4x4,8x8}_pred_mode` by block index, or -1 to use the predicted mode.
 	pub rem_modes: [i8; 16],
+	/// `transform_size_8x8_flag`.
+	pub transform_8x8: bool,
 	/// `intra_chroma_pred_mode`.
 	pub chroma_mode: u8,
 	/// `ref_idx_l0` and `ref_idx_l1` by partition, or by 8x8 block.
@@ -133,7 +134,8 @@ pub struct Mb {
 	/// `Intra16x16DCLevel`, in scan order.
 	pub dc: [i32; 16],
 	/// Each luma 4x4 block by `luma4x4BlkIdx`, in scan order; an AC-only block of Intra 16x16
-	/// starts at scan position 1.
+	/// starts at scan position 1. For an 8x8 transform, its four lists take scan positions
+	/// 4 * i + j, where j is the list index within the 8x8 block (7.3.5.3.1).
 	pub luma: [[i32; 16]; 16],
 	/// `ChromaDCLevel` of Cb and Cr.
 	pub chroma_dc: [[i32; 4]; 2],
@@ -158,6 +160,7 @@ impl Mb {
 			pred: [L0; 4],
 			sub: [0; 4],
 			rem_modes: [-1; 16],
+			transform_8x8: false,
 			chroma_mode: 0,
 			ref_idx: [[0; 4]; 2],
 			mvd: [[[[0; 2]; 4]; 4]; 2],
@@ -172,6 +175,29 @@ impl Mb {
 			pcm: [0; 384],
 		}
 	}
+
+	/// Whether an inter macroblock signals `transform_size_8x8_flag` after its CBP (7.3.5).
+	pub fn inter_transform_8x8(&self, enabled: bool, direct_8x8: bool) -> bool {
+		if !enabled || self.cbp & 15 == 0 {
+			return false;
+		}
+		match self.kind {
+			Kind::Direct => direct_8x8,
+			Kind::Inter8x8 { .. } => {
+				let mut i = 0;
+				#[cfg_attr(verus_keep_ghost, verus_spec(invariant i <= 4, decreases 4 - i,))]
+				while i < 4 {
+					if self.sub[i] != 0 || (self.pred[i] == 0 && !direct_8x8) {
+						return false;
+					}
+					i += 1;
+				}
+				true
+			}
+			Kind::Inter16x16 | Kind::Inter16x8 | Kind::Inter8x16 => true,
+			_ => false,
+		}
+	}
 }
 
 /// What parsing a macroblock needs from its slice and neighbours.
@@ -182,6 +208,12 @@ pub struct Context {
 	pub p: bool,
 	/// A B slice.
 	pub b: bool,
+	/// `transform_8x8_mode_flag` in the PPS.
+	pub transform_8x8: bool,
+	/// `direct_8x8_inference_flag` in the SPS.
+	pub direct_8x8: bool,
+	/// Whether the SPS uses High profile's longer CAVLC level prefixes.
+	pub extended_levels: bool,
 	/// `num_ref_idx_l0_active_minus1 + 1` and `num_ref_idx_l1_active_minus1 + 1`.
 	pub refs: [u8; 2],
 	/// `TotalCoeff` of the blocks left of the macroblock, or -1 where unavailable: luma rows 0
@@ -218,7 +250,7 @@ fn predict(a: i8, b: i8) -> i32 {
 /// `nC` of the luma block at raster index `at`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(requires at < 16,))]
-fn luma_nc(ctx: &Context, total: &[u8; 24], at: usize) -> i32 {
+pub fn luma_nc(ctx: &Context, total: &[u8; 24], at: usize) -> i32 {
 	let (x, y) = (at % 4, at / 4);
 	let a = if x > 0 { total[at - 1] as i8 } else { ctx.left[y] };
 	let b = if y > 0 { total[at - 4] as i8 } else { ctx.top[x] };
@@ -228,7 +260,7 @@ fn luma_nc(ctx: &Context, total: &[u8; 24], at: usize) -> i32 {
 /// `nC` of chroma block `blk` (raster in its 2x2) of component `c` (0 for Cb).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(requires c < 2, blk < 4,))]
-fn chroma_nc(ctx: &Context, total: &[u8; 24], c: usize, blk: usize) -> i32 {
+pub fn chroma_nc(ctx: &Context, total: &[u8; 24], c: usize, blk: usize) -> i32 {
 	let (x, y) = (blk % 2, blk / 2);
 	let base = 16 + 4 * c;
 	let a = if x > 0 {
@@ -355,10 +387,12 @@ pub fn parse(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error>
 		mb_type -= 5;
 	}
 	if mb_type == 0 {
-		mb.kind = Kind::I4x4;
+		mb.kind = Kind::INxN;
+		mb.transform_8x8 = ctx.transform_8x8 && r.flag()?;
+		let blocks = if mb.transform_8x8 { 4 } else { 16 };
 		let mut blk = 0;
-		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), blk <= 16, decreases 16 - blk,))]
-		while blk < 16 {
+		#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), blk <= blocks <= 16, decreases blocks - blk,))]
+		while blk < blocks {
 			mb.rem_modes[blk] = if r.flag()? { -1 } else { r.read_bits(3)? as i8 };
 			blk += 1;
 		}
@@ -483,6 +517,7 @@ fn inter(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> {
 	}
 	let code = r.read_ue_max(47)?;
 	mb.cbp = cbp(false, code);
+	mb.transform_8x8 = mb.inter_transform_8x8(ctx.transform_8x8, ctx.direct_8x8) && r.flag()?;
 	residual(r, ctx, mb)
 }
 
@@ -506,7 +541,7 @@ fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> 
 	let mut block = [0i32; 16];
 	if i16x16 {
 		let nc = luma_nc(ctx, &mb.total, 0);
-		residual_block(r, nc, Block::Full, &mut block)?;
+		residual_block(r, nc, Block::Full, ctx.extended_levels, &mut block)?;
 		mb.dc = block;
 	}
 	let kind = if i16x16 { Block::Ac } else { Block::Full };
@@ -517,7 +552,7 @@ fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> 
 			let at = raster(blk);
 			let nc = luma_nc(ctx, &mb.total, at);
 			block = [0; 16];
-			mb.total[at] = residual_block(r, nc, kind, &mut block)?;
+			mb.total[at] = residual_block(r, nc, kind, ctx.extended_levels, &mut block)?;
 			mb.luma[blk] = block;
 		}
 		blk += 1;
@@ -531,7 +566,7 @@ fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> 
 	#[cfg_attr(verus_keep_ghost, verus_spec(invariant r.wf(), c <= 2, decreases 2 - c,))]
 	while c < 2 {
 		block = [0; 16];
-		residual_block(r, -1, Block::ChromaDc, &mut block)?;
+		residual_block(r, -1, Block::ChromaDc, ctx.extended_levels, &mut block)?;
 		mb.chroma_dc[c] = [block[0], block[1], block[2], block[3]];
 		c += 1;
 	}
@@ -546,7 +581,7 @@ fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> 
 		while blk < 4 {
 			let nc = chroma_nc(ctx, &mb.total, c, blk);
 			block = [0; 16];
-			mb.total[16 + 4 * c + blk] = residual_block(r, nc, Block::Ac, &mut block)?;
+			mb.total[16 + 4 * c + blk] = residual_block(r, nc, Block::Ac, ctx.extended_levels, &mut block)?;
 			mb.chroma_ac[c][blk] = block;
 			blk += 1;
 		}

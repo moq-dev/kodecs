@@ -597,9 +597,9 @@ impl<'a> HwParams<'a> {
 	}
 
 	pub fn set_rate_near(&self, v: u32, dir: ValueOr) -> Result<u32> {
-		let mut d = dir as c_int;
-		let mut r = v;
-		acheck!(snd_pcm_hw_params_set_rate_near((self.1).0, self.0, &mut r, &mut d)).map(|_| r)
+		self.set_near_dir(v, dir, |pcm, params, r, d| {
+			acheck!(snd_pcm_hw_params_set_rate_near(pcm, params, r, d))
+		})
 	}
 
 	pub fn set_rate(&self, v: u32, dir: ValueOr) -> Result<()> {
@@ -666,15 +666,9 @@ impl<'a> HwParams<'a> {
 	}
 
 	pub fn set_period_size_near(&self, v: UFrames, dir: ValueOr) -> Result<UFrames> {
-		let mut d = dir as c_int;
-		let mut r = v;
-		acheck!(snd_pcm_hw_params_set_period_size_near(
-			(self.1).0,
-			self.0,
-			&mut r,
-			&mut d
-		))
-		.map(|_| r)
+		self.set_near_dir(v, dir, |pcm, params, r, d| {
+			acheck!(snd_pcm_hw_params_set_period_size_near(pcm, params, r, d))
+		})
 	}
 
 	pub fn set_period_size(&self, v: UFrames, dir: ValueOr) -> Result<()> {
@@ -682,15 +676,9 @@ impl<'a> HwParams<'a> {
 	}
 
 	pub fn set_period_time_near(&self, v: u32, dir: ValueOr) -> Result<u32> {
-		let mut d = dir as c_int;
-		let mut r = v;
-		acheck!(snd_pcm_hw_params_set_period_time_near(
-			(self.1).0,
-			self.0,
-			&mut r,
-			&mut d
-		))
-		.map(|_| r)
+		self.set_near_dir(v, dir, |pcm, params, r, d| {
+			acheck!(snd_pcm_hw_params_set_period_time_near(pcm, params, r, d))
+		})
 	}
 
 	pub fn get_period_time(&self) -> Result<u32> {
@@ -713,9 +701,9 @@ impl<'a> HwParams<'a> {
 	}
 
 	pub fn set_periods_near(&self, v: u32, dir: ValueOr) -> Result<u32> {
-		let mut d = dir as c_int;
-		let mut r = v;
-		acheck!(snd_pcm_hw_params_set_periods_near((self.1).0, self.0, &mut r, &mut d)).map(|_| r)
+		self.set_near_dir(v, dir, |pcm, params, r, d| {
+			acheck!(snd_pcm_hw_params_set_periods_near(pcm, params, r, d))
+		})
 	}
 
 	pub fn set_periods(&self, v: u32, dir: ValueOr) -> Result<()> {
@@ -737,15 +725,19 @@ impl<'a> HwParams<'a> {
 	}
 
 	pub fn set_buffer_time_near(&self, v: u32, dir: ValueOr) -> Result<u32> {
+		self.set_near_dir(v, dir, |pcm, params, r, d| {
+			acheck!(snd_pcm_hw_params_set_buffer_time_near(pcm, params, r, d))
+		})
+	}
+
+	fn set_near_dir<T>(
+		&self,
+		mut value: T,
+		dir: ValueOr,
+		f: impl FnOnce(*mut alsa::snd_pcm_t, *mut alsa::snd_pcm_hw_params_t, &mut T, &mut c_int) -> Result<c_int>,
+	) -> Result<T> {
 		let mut d = dir as c_int;
-		let mut r = v;
-		acheck!(snd_pcm_hw_params_set_buffer_time_near(
-			(self.1).0,
-			self.0,
-			&mut r,
-			&mut d
-		))
-		.map(|_| r)
+		f((self.1).0, self.0, &mut value, &mut d).map(|_| value)
 	}
 
 	pub fn get_buffer_size(&self) -> Result<UFrames> {

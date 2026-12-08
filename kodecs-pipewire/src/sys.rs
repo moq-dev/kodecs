@@ -785,6 +785,7 @@ pub(crate) struct Symbols {
 		user_data_size: usize,
 	) -> *mut pw_core,
 	pub pw_core_disconnect: unsafe extern "C" fn(core: *mut pw_core) -> ::std::os::raw::c_int,
+	pub pw_core_get_context: unsafe extern "C" fn(core: *mut pw_core) -> *mut pw_context,
 	pub pw_loop_new: unsafe extern "C" fn(props: *const spa_dict) -> *mut pw_loop,
 	pub pw_loop_destroy: unsafe extern "C" fn(loop_: *mut pw_loop),
 	pub pw_context_new: unsafe extern "C" fn(
@@ -796,6 +797,7 @@ pub(crate) struct Symbols {
 	pub pw_context_get_properties: unsafe extern "C" fn(context: *mut pw_context) -> *const pw_properties,
 	pub pw_context_update_properties:
 		unsafe extern "C" fn(context: *mut pw_context, dict: *const spa_dict) -> ::std::os::raw::c_int,
+	pub pw_context_get_main_loop: unsafe extern "C" fn(context: *mut pw_context) -> *mut pw_loop,
 	pub pw_proxy_add_listener: unsafe extern "C" fn(
 		proxy: *mut pw_proxy,
 		listener: *mut spa_hook,
@@ -803,6 +805,8 @@ pub(crate) struct Symbols {
 		data: *mut ::std::os::raw::c_void,
 	),
 	pub pw_proxy_destroy: unsafe extern "C" fn(proxy: *mut pw_proxy),
+	pub pw_proxy_ref: unsafe extern "C" fn(proxy: *mut pw_proxy),
+	pub pw_proxy_unref: unsafe extern "C" fn(proxy: *mut pw_proxy),
 	pub pw_proxy_get_id: unsafe extern "C" fn(proxy: *mut pw_proxy) -> u32,
 	pub pw_proxy_get_type:
 		unsafe extern "C" fn(proxy: *mut pw_proxy, version: *mut u32) -> *const ::std::os::raw::c_char,
@@ -826,6 +830,7 @@ pub(crate) struct Symbols {
 	pub pw_stream_get_state:
 		unsafe extern "C" fn(stream: *mut pw_stream, error: *mut *const ::std::os::raw::c_char) -> pw_stream_state,
 	pub pw_stream_get_name: unsafe extern "C" fn(stream: *mut pw_stream) -> *const ::std::os::raw::c_char,
+	pub pw_stream_get_core: unsafe extern "C" fn(stream: *mut pw_stream) -> *mut pw_core,
 	pub pw_stream_get_properties: unsafe extern "C" fn(stream: *mut pw_stream) -> *const pw_properties,
 	pub pw_stream_connect: unsafe extern "C" fn(
 		stream: *mut pw_stream,
@@ -868,13 +873,6 @@ pub(crate) struct Symbols {
 	pub pw_deinit: unsafe extern "C" fn(),
 }
 impl Symbols {
-	pub(crate) unsafe fn new<P>(path: P) -> Result<Self, ::libloading::Error>
-	where
-		P: AsRef<::std::ffi::OsStr>,
-	{
-		let library = unsafe { ::libloading::Library::new(path.as_ref()) }?;
-		unsafe { Self::from_library(library) }
-	}
 	pub(crate) unsafe fn from_library<L>(library: L) -> Result<Self, ::libloading::Error>
 	where
 		L: Into<::libloading::Library>,
@@ -889,6 +887,7 @@ impl Symbols {
 		let pw_context_connect = unsafe { __library.get(b"pw_context_connect\0") }.map(|sym| *sym)?;
 		let pw_context_connect_fd = unsafe { __library.get(b"pw_context_connect_fd\0") }.map(|sym| *sym)?;
 		let pw_core_disconnect = unsafe { __library.get(b"pw_core_disconnect\0") }.map(|sym| *sym)?;
+		let pw_core_get_context = unsafe { __library.get(b"pw_core_get_context\0") }.map(|sym| *sym)?;
 		let pw_loop_new = unsafe { __library.get(b"pw_loop_new\0") }.map(|sym| *sym)?;
 		let pw_loop_destroy = unsafe { __library.get(b"pw_loop_destroy\0") }.map(|sym| *sym)?;
 		let pw_context_new = unsafe { __library.get(b"pw_context_new\0") }.map(|sym| *sym)?;
@@ -896,8 +895,11 @@ impl Symbols {
 		let pw_context_get_properties = unsafe { __library.get(b"pw_context_get_properties\0") }.map(|sym| *sym)?;
 		let pw_context_update_properties =
 			unsafe { __library.get(b"pw_context_update_properties\0") }.map(|sym| *sym)?;
+		let pw_context_get_main_loop = unsafe { __library.get(b"pw_context_get_main_loop\0") }.map(|sym| *sym)?;
 		let pw_proxy_add_listener = unsafe { __library.get(b"pw_proxy_add_listener\0") }.map(|sym| *sym)?;
 		let pw_proxy_destroy = unsafe { __library.get(b"pw_proxy_destroy\0") }.map(|sym| *sym)?;
+		let pw_proxy_ref = unsafe { __library.get(b"pw_proxy_ref\0") }.map(|sym| *sym)?;
+		let pw_proxy_unref = unsafe { __library.get(b"pw_proxy_unref\0") }.map(|sym| *sym)?;
 		let pw_proxy_get_id = unsafe { __library.get(b"pw_proxy_get_id\0") }.map(|sym| *sym)?;
 		let pw_proxy_get_type = unsafe { __library.get(b"pw_proxy_get_type\0") }.map(|sym| *sym)?;
 		let pw_main_loop_new = unsafe { __library.get(b"pw_main_loop_new\0") }.map(|sym| *sym)?;
@@ -910,6 +912,7 @@ impl Symbols {
 		let pw_stream_add_listener = unsafe { __library.get(b"pw_stream_add_listener\0") }.map(|sym| *sym)?;
 		let pw_stream_get_state = unsafe { __library.get(b"pw_stream_get_state\0") }.map(|sym| *sym)?;
 		let pw_stream_get_name = unsafe { __library.get(b"pw_stream_get_name\0") }.map(|sym| *sym)?;
+		let pw_stream_get_core = unsafe { __library.get(b"pw_stream_get_core\0") }.map(|sym| *sym)?;
 		let pw_stream_get_properties = unsafe { __library.get(b"pw_stream_get_properties\0") }.map(|sym| *sym)?;
 		let pw_stream_connect = unsafe { __library.get(b"pw_stream_connect\0") }.map(|sym| *sym)?;
 		let pw_stream_get_node_id = unsafe { __library.get(b"pw_stream_get_node_id\0") }.map(|sym| *sym)?;
@@ -937,14 +940,18 @@ impl Symbols {
 			pw_context_connect,
 			pw_context_connect_fd,
 			pw_core_disconnect,
+			pw_core_get_context,
 			pw_loop_new,
 			pw_loop_destroy,
 			pw_context_new,
 			pw_context_destroy,
 			pw_context_get_properties,
 			pw_context_update_properties,
+			pw_context_get_main_loop,
 			pw_proxy_add_listener,
 			pw_proxy_destroy,
+			pw_proxy_ref,
+			pw_proxy_unref,
 			pw_proxy_get_id,
 			pw_proxy_get_type,
 			pw_main_loop_new,
@@ -957,6 +964,7 @@ impl Symbols {
 			pw_stream_add_listener,
 			pw_stream_get_state,
 			pw_stream_get_name,
+			pw_stream_get_core,
 			pw_stream_get_properties,
 			pw_stream_connect,
 			pw_stream_get_node_id,
@@ -1022,6 +1030,9 @@ impl Symbols {
 	pub unsafe fn pw_core_disconnect(&self, core: *mut pw_core) -> ::std::os::raw::c_int {
 		unsafe { (self.pw_core_disconnect)(core) }
 	}
+	pub unsafe fn pw_core_get_context(&self, core: *mut pw_core) -> *mut pw_context {
+		unsafe { (self.pw_core_get_context)(core) }
+	}
 	pub unsafe fn pw_loop_new(&self, props: *const spa_dict) -> *mut pw_loop {
 		unsafe { (self.pw_loop_new)(props) }
 	}
@@ -1049,6 +1060,9 @@ impl Symbols {
 	) -> ::std::os::raw::c_int {
 		unsafe { (self.pw_context_update_properties)(context, dict) }
 	}
+	pub unsafe fn pw_context_get_main_loop(&self, context: *mut pw_context) -> *mut pw_loop {
+		unsafe { (self.pw_context_get_main_loop)(context) }
+	}
 	pub unsafe fn pw_proxy_add_listener(
 		&self,
 		proxy: *mut pw_proxy,
@@ -1060,6 +1074,12 @@ impl Symbols {
 	}
 	pub unsafe fn pw_proxy_destroy(&self, proxy: *mut pw_proxy) {
 		unsafe { (self.pw_proxy_destroy)(proxy) }
+	}
+	pub unsafe fn pw_proxy_ref(&self, proxy: *mut pw_proxy) {
+		unsafe { (self.pw_proxy_ref)(proxy) }
+	}
+	pub unsafe fn pw_proxy_unref(&self, proxy: *mut pw_proxy) {
+		unsafe { (self.pw_proxy_unref)(proxy) }
 	}
 	pub unsafe fn pw_proxy_get_id(&self, proxy: *mut pw_proxy) -> u32 {
 		unsafe { (self.pw_proxy_get_id)(proxy) }
@@ -1111,6 +1131,9 @@ impl Symbols {
 	}
 	pub unsafe fn pw_stream_get_name(&self, stream: *mut pw_stream) -> *const ::std::os::raw::c_char {
 		unsafe { (self.pw_stream_get_name)(stream) }
+	}
+	pub unsafe fn pw_stream_get_core(&self, stream: *mut pw_stream) -> *mut pw_core {
+		unsafe { (self.pw_stream_get_core)(stream) }
 	}
 	pub unsafe fn pw_stream_get_properties(&self, stream: *mut pw_stream) -> *const pw_properties {
 		unsafe { (self.pw_stream_get_properties)(stream) }

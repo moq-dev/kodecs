@@ -1030,6 +1030,7 @@ fn compute_mdcts(
 		(1, SHORT_MDCT_SIZE << lm, MAX_LM - lm)
 	};
 	let frame = blocks * n;
+	let mut scratch: mdct::Scratch = [Default::default(); MAX_FRAME / 2];
 	for ch in 0..cc {
 		for b in 0..blocks {
 			mdct::forward(
@@ -1037,6 +1038,7 @@ fn compute_mdcts(
 				&mut freq[b + ch * frame..],
 				shift,
 				blocks,
+				&mut scratch,
 			);
 		}
 	}

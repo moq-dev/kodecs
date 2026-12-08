@@ -5,21 +5,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kodecs_h264_harness::conformance::{self, Archive};
 use kodecs_h264_harness::kodecs::Kodecs;
-use kodecs_h264_harness::{Decoder, Error, Picture, Plane, Result, access_units, in_main};
+use kodecs_h264_harness::{Decoder, Error, Picture, Plane, Result, access_units, in_scope};
 
 fn archive(name: &str) -> Archive {
 	let stream = conformance::stream(name).unwrap_or_else(|| panic!("{name} is a conformance stream"));
 	Archive::open(stream).unwrap_or_else(|err| panic!("{name}: {err}"))
 }
 
-/// kodecs-h264's decoder matches every stream that keeps to its tools ([`in_main`]) bit
-/// for bit, and refuses every other with `Unsupported`, so a stream it starts decoding fails
-/// this until `in_main` takes it in.
+/// kodecs-h264 matches every in-scope conformance stream bit for bit.
 #[test]
 fn kodecs() {
 	each(|archive| {
 		let result = archive.check(&mut Kodecs::new());
-		match (in_main(&archive.bitstream()?), result) {
+		match (in_scope(&archive.bitstream()?), result) {
 			(true, result) => result.map(drop),
 			(false, Err(Error::Decoder(err)))
 				if err.downcast_ref::<kodecs_h264::Error>() == Some(&kodecs_h264::Error::Unsupported) =>
@@ -27,7 +25,7 @@ fn kodecs() {
 				Ok(())
 			}
 			(false, Ok(pictures)) => Err(Error::Unsupported(format!(
-				"decoded all {pictures} pictures, though outside `in_main`"
+				"decoded all {pictures} pictures, though outside `in_scope`"
 			))),
 			(false, Err(err)) => Err(err),
 		}
@@ -40,7 +38,7 @@ fn kodecs() {
 #[test]
 fn packets() {
 	each(|archive| {
-		if !in_main(&archive.bitstream()?) {
+		if !in_scope(&archive.bitstream()?) {
 			return Ok(());
 		}
 		archive.check(&mut Kodecs::packets(7)).map(drop)

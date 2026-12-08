@@ -15,7 +15,3 @@ against x264 and OpenH264, and every stream passes the decode check.
   mostly holds still or pans, so predictors carry most blocks.
 - Mode decision by SATD, not full rate-distortion optimization, at this stage;
   [offline compression](/quest/m3/kodecs-h264/README.md) adds RDO.
-
-## Required
-
-- [Intra](/quest/m2/kodecs-h264/intra.md) - the bitstream writer and intra coding P frames use

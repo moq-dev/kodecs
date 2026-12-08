@@ -205,7 +205,7 @@ impl MultiplexListener {
 					cookie,
 					cookie_expiry,
 					id: session_id,
-					state: SessionState::Pending(listen),
+					state: SessionState::ConclusionWait(listen),
 					last_seen: now,
 				};
 				let action = session.state.handle_packet(now, session_id, (packet, from));
@@ -378,10 +378,7 @@ impl MultiplexListener {
 		use ResultOf::*;
 		match result_of {
 			RequestAccess(id) => {
-				if self
-					.session(id, now)
-					.is_some_and(|s| matches!(s.state, SessionState::Pending(_)))
-				{
+				if self.session(id, now).is_some_and(|s| s.state.is_pending()) {
 					self.remove_session(id.0, now);
 				}
 				Action::WaitForInput

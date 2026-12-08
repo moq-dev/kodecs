@@ -7,6 +7,23 @@ use super::Properties;
 
 /// Smart pointer providing unique ownership of a PipeWire [properties](super) object.
 ///
+/// It edits its properties itself, never through a `&mut Properties`, so swapping two boxes'
+/// contents swaps whole allocations:
+///
+/// ```compile_fail,E0596
+/// # use kodecs_pipewire::properties::PropertiesBox;
+/// fn swap(a: &mut PropertiesBox, b: &mut PropertiesBox) {
+///     std::mem::swap(&mut **a, &mut **b);
+/// }
+/// ```
+///
+/// ```
+/// # use kodecs_pipewire::properties::PropertiesBox;
+/// fn swap(a: &mut PropertiesBox, b: &mut PropertiesBox) {
+///     std::mem::swap(a, b);
+/// }
+/// ```
+///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 ///
 /// # Examples
@@ -69,6 +86,28 @@ impl PropertiesBox {
 	// TODO: `fn from_string` that calls `crate::sys::pw_properties_new_string`
 	// TODO: bindings for pw_properties_update_keys, pw_properties_update, pw_properties_add, pw_properties_add_keys
 
+	pub fn insert<K, V>(&mut self, key: K, value: V)
+	where
+		K: Into<Vec<u8>>,
+		V: Into<Vec<u8>>,
+	{
+		let k = std::ffi::CString::new(key).unwrap();
+		let v = std::ffi::CString::new(value).unwrap();
+		unsafe { crate::loaded().pw_properties_set(self.as_raw_ptr(), k.as_ptr(), v.as_ptr()) };
+	}
+
+	pub fn remove<T>(&mut self, key: T)
+	where
+		T: Into<Vec<u8>>,
+	{
+		let key = std::ffi::CString::new(key).unwrap();
+		unsafe { crate::loaded().pw_properties_set(self.as_raw_ptr(), key.as_ptr(), std::ptr::null()) };
+	}
+
+	pub fn clear(&mut self) {
+		unsafe { crate::loaded().pw_properties_clear(self.as_raw_ptr()) }
+	}
+
 	/// Create a new `Properties` from a given dictionary.
 	///
 	/// All the keys and values from `dict` are copied.
@@ -101,12 +140,6 @@ impl std::ops::Deref for PropertiesBox {
 	}
 }
 
-impl std::ops::DerefMut for PropertiesBox {
-	fn deref_mut(&mut self) -> &mut Self::Target {
-		unsafe { self.ptr.cast().as_mut() }
-	}
-}
-
 impl Default for PropertiesBox {
 	fn default() -> Self {
 		Self::new()
@@ -117,7 +150,8 @@ impl Clone for PropertiesBox {
 	fn clone(&self) -> Self {
 		unsafe {
 			let ptr = crate::loaded().pw_properties_copy(self.as_raw_ptr());
-			let ptr = ptr::NonNull::new_unchecked(ptr);
+			// libpipewire returns NULL when the copy cannot allocate.
+			let ptr = ptr::NonNull::new(ptr).expect("pw_properties_copy returned NULL");
 
 			Self { ptr }
 		}
@@ -135,6 +169,18 @@ where
 		props.extend(iter);
 
 		props
+	}
+}
+
+impl<K, V> Extend<(K, V)> for PropertiesBox
+where
+	K: Into<Vec<u8>>,
+	V: Into<Vec<u8>>,
+{
+	fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
+		for (k, v) in iter {
+			self.insert(k, v);
+		}
 	}
 }
 

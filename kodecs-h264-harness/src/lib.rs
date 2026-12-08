@@ -27,7 +27,7 @@ mod split;
 
 pub use encode::Encoder;
 pub use error::{Error, Result};
-pub use scope::{in_main, in_scope};
+pub use scope::in_scope;
 pub use split::{AccessUnit, AccessUnits, access_units};
 
 /// A stream under kodecs-h264's `tests/data`.

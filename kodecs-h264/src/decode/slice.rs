@@ -11,7 +11,7 @@ use super::picture::Picture;
 use super::refs::Ref;
 use super::state::Mbs;
 use super::tables::chroma_qp;
-use super::transform;
+use super::transform::{self, Scaling};
 use crate::syntax::{BitReader, Error, Level, SliceType, WeightTable};
 
 /// How inter predictions are weighted (8.4.2.3).
@@ -49,6 +49,12 @@ pub struct Slice<'a> {
 	pub constrained: bool,
 	/// `chroma_qp_index_offset` and `second_chroma_qp_index_offset`.
 	pub chroma_qp_offset: [i32; 2],
+	/// `transform_8x8_mode_flag` in the PPS.
+	pub transform_8x8: bool,
+	/// Whether the SPS uses High profile's longer CAVLC level prefixes.
+	pub extended_levels: bool,
+	/// The effective scaling lists from the PPS and SPS.
+	pub scaling: Scaling<'a>,
 	/// The current picture's `PicOrderCnt`.
 	pub poc: i32,
 	/// `direct_spatial_mv_pred_flag`.
@@ -271,7 +277,7 @@ impl Motion {
 }
 
 /// `luma4x4BlkIdx` of the 4x4 block at (`x`, `y`) (6.4.13.1).
-fn blk_index(x: usize, y: usize) -> usize {
+pub(super) fn blk_index(x: usize, y: usize) -> usize {
 	8 * (y / 2) + 4 * (x / 2) + 2 * (y % 2) + (x % 2)
 }
 
@@ -394,7 +400,7 @@ impl Slice<'_> {
 						return Err(Error::Range);
 					}
 				}
-				Engine::new(rbsp, at, state.column, self.qp)?
+				Engine::new(rbsp, at, state.column, self.qp, self.transform_8x8)?
 			}
 		};
 		let mut mb = Mb::new();
@@ -463,34 +469,14 @@ impl Slice<'_> {
 
 	/// The neighbours' coefficient counts for CAVLC parsing.
 	fn context(&self, around: &Around) -> Context {
-		let mut left = [-1i8; 8];
-		let mut top = [-1i8; 8];
-		if let Some(a) = around.a {
-			let t = &self.mbs.total[a];
-			for y in 0..4 {
-				left[y] = t[3 + 4 * y] as i8;
-			}
-			for c in 0..2 {
-				for y in 0..2 {
-					left[4 + 2 * c + y] = t[16 + 4 * c + 1 + 2 * y] as i8;
-				}
-			}
-		}
-		if let Some(b) = around.b {
-			let t = &self.mbs.total[b];
-			for x in 0..4 {
-				top[x] = t[12 + x] as i8;
-			}
-			for c in 0..2 {
-				for x in 0..2 {
-					top[4 + 2 * c + x] = t[16 + 4 * c + 2 + x] as i8;
-				}
-			}
-		}
+		let (left, top) = self.mbs.neighbour_totals(around.a, around.b);
 		let refs = |l: usize| self.refs[l].len() as u8;
 		Context {
 			p: self.kind != SliceType::I,
 			b: self.kind == SliceType::B,
+			transform_8x8: self.transform_8x8,
+			direct_8x8: self.direct_8x8,
+			extended_levels: self.extended_levels,
 			refs: [refs(0), refs(1)],
 			left,
 			top,
@@ -508,7 +494,8 @@ impl Slice<'_> {
 		let kind = mb.kind;
 		let mbs = &mut *self.mbs;
 		mbs.slice[addr] = self.index;
-		mbs.i4x4[addr] = kind == Kind::I4x4;
+		mbs.i_nxn[addr] = kind == Kind::INxN;
+		mbs.transform_8x8[addr] = mb.transform_8x8;
 		mbs.skip[addr] = kind == Kind::Skip;
 		mbs.direct[addr] = kind == Kind::Direct;
 		mbs.qp[addr] = if kind == Kind::Pcm { 0 } else { qp as i8 };
@@ -517,11 +504,19 @@ impl Slice<'_> {
 		for (blk, &t) in mb.total[..16].iter().enumerate() {
 			coded |= u16::from(t > 0) << blk;
 		}
+		if mb.transform_8x8 {
+			// Any nonzero coefficient in an 8x8 transform contributes to bS on all its edges.
+			for mask in [0x0033, 0x00cc, 0x3300, 0xcc00] {
+				if coded & mask != 0 {
+					coded |= mask;
+				}
+			}
+		}
 		mbs.coded[addr] = coded;
 		let (cbp, chroma_mode, dc_coded) = match kind {
 			Kind::Pcm => (0x2f, 0, 7),
 			Kind::Skip => (0, 0, 0),
-			Kind::I4x4 | Kind::I16x16(_) => (mb.cbp, mb.chroma_mode, mb.dc_coded),
+			Kind::INxN | Kind::I16x16(_) => (mb.cbp, mb.chroma_mode, mb.dc_coded),
 			_ => (mb.cbp, 0, mb.dc_coded),
 		};
 		mbs.cbp[addr] = cbp;
@@ -595,7 +590,7 @@ impl Slice<'_> {
 		let mut motion = Motion::new();
 		match mb.kind {
 			Kind::Pcm => self.pcm(addr, mb),
-			Kind::I4x4 => self.intra4x4(around, mb)?,
+			Kind::INxN => self.intra_nxn(around, mb)?,
 			Kind::I16x16(mode) => self.intra16x16(around, mb, mode)?,
 			_ => self.inter(around, mb, &mut motion)?,
 		}
@@ -632,13 +627,16 @@ impl Slice<'_> {
 		}
 	}
 
-	/// An `I_NxN` macroblock: each 4x4 block's mode, prediction, and residual in turn (8.3.1).
-	fn intra4x4(&mut self, around: &Around, mb: &Mb) -> Result<(), Error> {
+	/// An `I_NxN` macroblock: each block's mode, prediction, and residual in turn (8.3.1–2).
+	fn intra_nxn(&mut self, around: &Around, mb: &Mb) -> Result<(), Error> {
 		let addr = around.addr;
 		let (x0, y0) = self.origin(addr);
 		let mut modes = [2u8; 16];
-		for blk in 0..16 {
-			let at = raster(blk);
+		let step = if mb.transform_8x8 { 2 } else { 1 };
+		let group = step * step;
+		let neighbours = [around.a, around.b, around.c, around.d].map(|n| self.intra_ok(n));
+		for blk in 0..16 / group {
+			let at = raster(blk * group);
 			let (x, y) = (at % 4, at / 4);
 			// The neighbours' modes, or 2 where they have none (8.3.1.1).
 			let a = if x > 0 {
@@ -651,50 +649,42 @@ impl Slice<'_> {
 			} else {
 				around.b.map(|b| self.mode_of(b, 12 + x))
 			};
-			let predicted = match (a, b) {
-				(Some(Some(a)), Some(Some(b))) => a.min(b),
-				_ => 2,
-			};
+			let predicted = intra::predicted4x4(a, b);
 			let mode = match mb.rem_modes[blk] {
 				-1 => predicted,
 				rem if (rem as u8) < predicted => rem as u8,
 				rem => rem as u8 + 1,
 			};
-			modes[at] = mode;
+			// Replicate an 8x8 mode so either block size can read any adjacent position.
+			for row in y..y + step {
+				modes[4 * row + x..4 * row + x + step].fill(mode);
+			}
 
-			let edges = Edges {
-				left: x > 0 || self.intra_ok(around.a),
-				top: y > 0 || self.intra_ok(around.b),
-				top_left: match (x > 0, y > 0) {
-					(true, true) => true,
-					(false, true) => self.intra_ok(around.a),
-					(true, false) => self.intra_ok(around.b),
-					(false, false) => self.intra_ok(around.d),
-				},
-				top_right: match (y, x) {
-					(0, 3) => self.intra_ok(around.c),
-					(0, _) => self.intra_ok(around.b),
-					(_, 3) => false,
-					_ => blk_index(x + 1, y - 1) < blk,
-				},
-			};
-			intra::pred4x4(&mut self.pic.planes[0], x0 + 4 * x, y0 + 4 * y, mode, edges)?;
-			if mb.total[at] > 0 {
-				let mut d = [0; 16];
-				transform::scale(&mb.luma[blk], 0, self.qp, None, &mut d)?;
-				add(&mut self.pic.planes[0], x0 + 4 * x, y0 + 4 * y, &d);
+			let edges = Edges::block(blk * group, step, neighbours);
+			let (x, y) = (x0 + 4 * x, y0 + 4 * y);
+			if mb.transform_8x8 {
+				intra::pred8x8(&mut self.pic.planes[0], x, y, mode, edges)?;
+				self.luma_residual8x8(mb, blk, x, y)?;
+			} else {
+				intra::pred4x4(&mut self.pic.planes[0], x, y, mode, edges)?;
+				if mb.total[at] > 0 {
+					let mut d = [0; 16];
+					let weights = self.scaling.list4(true, 0);
+					transform::scale(&mb.luma[blk], 0, self.qp, None, weights, &mut d)?;
+					add(&mut self.pic.planes[0], x, y, &d);
+				}
 			}
 		}
 		self.mbs.modes[addr] = modes;
 		Ok(())
 	}
 
-	/// `Intra4x4PredMode` of block `at` of neighbour `n` for prediction: `None` when the
+	/// Intra mode of block `at` of neighbour `n`: `None` when the
 	/// neighbour forces DC (inter under constrained intra prediction), 2 when it is not `I_NxN`.
 	fn mode_of(&self, n: usize, at: usize) -> Option<u8> {
 		if self.constrained && !self.pic.motion.intra[n] {
 			None
-		} else if self.mbs.i4x4[n] {
+		} else if self.mbs.i_nxn[n] {
 			Some(self.mbs.modes[n][at])
 		} else {
 			Some(2)
@@ -712,14 +702,15 @@ impl Slice<'_> {
 		};
 		intra::pred16x16(&mut self.pic.planes[0], x0, y0, mode, edges)?;
 		let mut dc = [0; 16];
-		transform::luma_dc(&mb.dc, self.qp, &mut dc)?;
+		let weights = self.scaling.list4(true, 0);
+		transform::luma_dc(&mb.dc, self.qp, weights[0], &mut dc)?;
 		for blk in 0..16 {
 			let at = raster(blk);
 			if dc[at] == 0 && mb.total[at] == 0 {
 				continue;
 			}
 			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 1, self.qp, Some(dc[at]), &mut d)?;
+			transform::scale(&mb.luma[blk], 1, self.qp, Some(dc[at]), weights, &mut d)?;
 			add(&mut self.pic.planes[0], x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
 		}
 		Ok(())
@@ -748,13 +739,14 @@ impl Slice<'_> {
 		let (x0, y0) = self.origin(addr);
 		for c in 0..2 {
 			let qpc = chroma_qp((self.qp + self.chroma_qp_offset[c]).clamp(0, 51));
-			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc)?;
+			let weights = self.scaling.list4(mb.kind.intra(), c + 1);
+			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc, weights[0])?;
 			for (blk, dc) in dc.into_iter().enumerate() {
 				if dc == 0 && mb.total[16 + 4 * c + blk] == 0 {
 					continue;
 				}
 				let mut d = [0; 16];
-				transform::scale(&mb.chroma_ac[c][blk], 1, qpc, Some(dc), &mut d)?;
+				transform::scale(&mb.chroma_ac[c][blk], 1, qpc, Some(dc), weights, &mut d)?;
 				add(
 					&mut self.pic.planes[1 + c],
 					x0 / 2 + 4 * (blk % 2),
@@ -769,14 +761,33 @@ impl Slice<'_> {
 	/// The luma residual of an inter macroblock.
 	fn inter_residual(&mut self, addr: usize, mb: &Mb) -> Result<(), Error> {
 		let (x0, y0) = self.origin(addr);
+		if mb.transform_8x8 {
+			for blk in 0..4 {
+				self.luma_residual8x8(mb, blk, x0 + 8 * (blk % 2), y0 + 8 * (blk / 2))?;
+			}
+			return Ok(());
+		}
+		let weights = self.scaling.list4(false, 0);
 		for blk in 0..16 {
 			let at = raster(blk);
 			if mb.total[at] == 0 {
 				continue;
 			}
 			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 0, self.qp, None, &mut d)?;
+			transform::scale(&mb.luma[blk], 0, self.qp, None, weights, &mut d)?;
 			add(&mut self.pic.planes[0], x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
+		}
+		Ok(())
+	}
+
+	/// Adds the luma residual of 8x8 block `blk` at (`x`, `y`).
+	fn luma_residual8x8(&mut self, mb: &Mb, blk: usize, x: usize, y: usize) -> Result<(), Error> {
+		if mb.cbp & (1 << blk) != 0 {
+			let weights = self.scaling.list8(mb.kind.intra());
+			let d = transform::scale8x8(&mb.luma.as_chunks::<4>().0[blk], self.qp, weights)?;
+			let plane = &mut self.pic.planes[0];
+			let at = (y + PAD) * plane.stride + x + PAD;
+			transform::add8x8(&d, &mut plane.data[at..], plane.stride);
 		}
 		Ok(())
 	}

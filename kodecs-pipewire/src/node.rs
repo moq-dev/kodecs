@@ -11,13 +11,14 @@
 
 use bitflags::bitflags;
 use libc::c_void;
-use std::pin::Pin;
 use std::{borrow::Cow, ptr};
 use std::{fmt, mem};
 
+use crate::listener::{Registration, dispatch};
+
 use crate::spa::{pod::Pod, spa_interface_call_method};
 use crate::{
-	proxy::{Listener, Proxy, ProxyT},
+	proxy::{Listener, Proxy},
 	types::ObjectType,
 };
 
@@ -106,26 +107,7 @@ impl Node {
 	}
 }
 
-impl ProxyT for Node {
-	fn type_() -> ObjectType {
-		ObjectType::Node
-	}
-
-	fn upcast(self) -> Proxy {
-		self.proxy
-	}
-
-	fn upcast_ref(&self) -> &Proxy {
-		&self.proxy
-	}
-
-	unsafe fn from_proxy_unchecked(proxy: Proxy) -> Self
-	where
-		Self: Sized,
-	{
-		Self { proxy }
-	}
-}
+crate::proxy::impl_proxy_wrapper!(Node, ObjectType::Node);
 
 #[derive(Default)]
 struct ListenerLocalCallbacks {
@@ -266,24 +248,13 @@ pub enum NodeState<'a> {
 ///
 /// This is created by [`NodeListenerLocalBuilder`] and will receive events as long as it is alive.
 /// When this gets dropped, the listener gets unregistered and no events will be received by it.
+/// It may outlive its proxy, and a callback may drop it.
 #[must_use = "Listeners unregister themselves when dropped. Keep the listener alive in order to receive events."]
 pub struct NodeListener {
-	// Need to stay allocated while the listener is registered
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	events: Pin<Box<crate::sys::pw_node_events>>,
-	listener: Pin<Box<crate::spa::sys::spa_hook>>,
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	data: Box<ListenerLocalCallbacks>,
+	_registration: Registration<crate::sys::pw_node_events, ListenerLocalCallbacks>,
 }
 
 impl Listener for NodeListener {}
-
-impl Drop for NodeListener {
-	fn drop(&mut self) {
-		// SAFETY: the hook was linked on this thread when registered, and Drop runs once.
-		unsafe { crate::spa::utils::hook::remove(&mut *self.listener) };
-	}
-}
 
 impl<'a> NodeListenerLocalBuilder<'a> {
 	/// Set the node `info` event callback of the listener.
@@ -346,10 +317,9 @@ impl<'a> NodeListenerLocalBuilder<'a> {
 	pub fn register(self) -> NodeListener {
 		unsafe extern "C" fn node_events_info(data: *mut c_void, info: *const crate::sys::pw_node_info) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
 				let info = ptr::NonNull::new(info as *mut crate::sys::pw_node_info).expect("info is NULL");
 				let info = info.cast::<NodeInfoRef>().as_ref();
-				callbacks.info.as_ref().unwrap()(info);
+				dispatch(data, |cbs: &ListenerLocalCallbacks| cbs.info.as_ref().unwrap()(info));
 			}
 		}
 
@@ -362,8 +332,6 @@ impl<'a> NodeListenerLocalBuilder<'a> {
 			param: *const crate::spa::sys::spa_pod,
 		) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-
 				let id = crate::spa::param::ParamType::from_raw(id);
 				let param = if !param.is_null() {
 					Some(Pod::from_raw(param))
@@ -371,12 +339,14 @@ impl<'a> NodeListenerLocalBuilder<'a> {
 					None
 				};
 
-				callbacks.param.as_ref().unwrap()(seq, id, index, next, param);
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					cbs.param.as_ref().unwrap()(seq, id, index, next, param)
+				});
 			}
 		}
 
 		let e = unsafe {
-			let mut e: Pin<Box<crate::sys::pw_node_events>> = Box::pin(mem::zeroed());
+			let mut e: crate::sys::pw_node_events = mem::zeroed();
 			e.version = crate::sys::PW_VERSION_NODE_EVENTS;
 
 			if self.cbs.info.is_some() {
@@ -389,29 +359,23 @@ impl<'a> NodeListenerLocalBuilder<'a> {
 			e
 		};
 
-		let (listener, data) = unsafe {
-			let node = &self.node.proxy.as_ptr();
-
-			let data = Box::into_raw(Box::new(self.cbs));
-			let mut listener: Pin<Box<crate::spa::sys::spa_hook>> = Box::pin(mem::zeroed());
-			let listener_ptr: *mut crate::spa::sys::spa_hook = listener.as_mut().get_unchecked_mut();
-
-			spa_interface_call_method!(
-				node,
-				crate::sys::pw_node_methods,
-				add_listener,
-				listener_ptr.cast(),
-				e.as_ref().get_ref(),
-				data as *mut _
-			);
-
-			(listener, Box::from_raw(data))
+		let proxy = self.node.proxy.as_ptr();
+		// SAFETY: the proxy dispatches `e` with the callbacks' pointer on this thread.
+		let registration = unsafe {
+			Registration::new(e, self.cbs, ptr::NonNull::new(proxy), |hook, events, data| {
+				spa_interface_call_method!(
+					proxy,
+					crate::sys::pw_node_methods,
+					add_listener,
+					hook.cast(),
+					events,
+					data
+				);
+			})
 		};
 
 		NodeListener {
-			events: e,
-			listener,
-			data,
+			_registration: registration,
 		}
 	}
 }

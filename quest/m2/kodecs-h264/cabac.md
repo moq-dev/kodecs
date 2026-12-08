@@ -20,4 +20,3 @@ Constrained Baseline output, and latency and speed are reported against x264
 ## Required
 
 - [Pipeline](/quest/m2/kodecs-h264/pipeline.md) - the entropy stage CABAC replaces CAVLC in
-- [High decoder](/quest/m1/kodecs-h264/decoder/high.md) - the 8x8 transform to check output against and share; the decoder's CABAC tables and engine (`decode/cabac.rs`, `decode/tables.rs`) already ship

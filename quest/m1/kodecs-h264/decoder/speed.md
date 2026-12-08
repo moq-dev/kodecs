@@ -36,7 +36,3 @@ keeps output bit-exact and every proof passing, and reports its effect.
 
 - linux - x86_64 kernels (AVX2, AVX-512)
 - macos - arm64 kernels (NEON)
-
-## Required
-
-- [High](/quest/m1/kodecs-h264/decoder/high.md) - the full decoder this measures

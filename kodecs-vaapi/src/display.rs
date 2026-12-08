@@ -70,9 +70,7 @@ impl Iterator for DrmDeviceIterator {
 /// # Errors
 ///
 /// Fails when no node passes, naming each node tried and why it was passed over.
-pub(crate) fn open_first(
-	probe: impl Fn(&Arc<Display>) -> anyhow::Result<()>,
-) -> anyhow::Result<(PathBuf, Arc<Display>)> {
+pub(crate) fn open_first(probe: impl Fn(&Display) -> anyhow::Result<()>) -> anyhow::Result<(PathBuf, Display)> {
 	let mut refused = Vec::new();
 	for node in DrmDeviceIterator::default() {
 		let opened = Display::open_drm_display(&node)
@@ -97,7 +95,14 @@ pub(crate) fn open_first(
 /// Although libva offers several ways to create a display, this struct currently only supports
 /// opening through DRM. It may be extended to support other display types (X11, Wayland) in the
 /// future.
-pub struct Display {
+///
+/// Cloning is cheap and shares the one `VADisplay`, which libva terminates when the last clone
+/// and the last surface, config, or context made from it drop.
+#[derive(Clone)]
+pub struct Display(Arc<Inner>);
+
+/// The state every clone of a [`Display`] shares.
+struct Inner {
 	/// Handle to interact with the underlying `VADisplay`.
 	handle: bindings::VADisplay,
 	/// DRM file that must be kept open while the display is in use.
@@ -122,7 +127,7 @@ impl Display {
 	/// Opens and initializes a specific DRM `Display`.
 	///
 	/// `path` is the path to a DRM device that supports VAAPI, e.g. `/dev/dri/renderD128`.
-	pub fn open_drm_display<P: AsRef<Path>>(path: P) -> Result<Arc<Self>, OpenDrmDisplayError> {
+	pub fn open_drm_display<P: AsRef<Path>>(path: P) -> Result<Self, OpenDrmDisplayError> {
 		// dlopen libva up front so a libva-less host fails here (and the caller
 		// falls back) instead of panicking on the first va* call below.
 		bindings::load().map_err(OpenDrmDisplayError::LibvaUnavailable)?;
@@ -146,10 +151,10 @@ impl Display {
 		// vaInitialize. The File will close the DRM fd on drop.
 		va_check(unsafe { bindings::va().vaInitialize(display, &mut major, &mut minor) })
 			.map(|()| {
-				Arc::new(Self {
+				Self(Arc::new(Inner {
 					handle: display,
 					drm_file: file,
-				})
+				}))
 			})
 			.map_err(OpenDrmDisplayError::VaInitialize)
 	}
@@ -158,7 +163,7 @@ impl Display {
 	///
 	/// If an error occurs on a given device, it is ignored and the next one is tried until one
 	/// succeeds or we reach the end of the iterator.
-	pub fn open() -> Option<Arc<Self>> {
+	pub fn open() -> Option<Self> {
 		let devices = DrmDeviceIterator::default();
 
 		// Try all the DRM devices until one succeeds.
@@ -173,16 +178,21 @@ impl Display {
 
 	/// Returns the handle of this display.
 	pub(crate) fn handle(&self) -> bindings::VADisplay {
-		self.handle
+		self.0.handle
+	}
+
+	/// Whether `self` and `other` are clones of the same opened display, which a surface must share to move between them.
+	pub fn ptr_eq(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.0, &other.0)
 	}
 
 	/// Queries supported profiles by this display by wrapping `vaQueryConfigProfiles`.
 	pub fn query_config_profiles(&self) -> Result<Vec<bindings::VAProfile::Type>, VaError> {
 		// Safe because `self` represents a valid VADisplay.
-		let max = unsafe { bindings::va().vaMaxNumProfiles(self.handle) };
+		let max = unsafe { bindings::va().vaMaxNumProfiles(self.handle()) };
 		// Safe because `self` represents a valid `VADisplay` and `query` passes a buffer of `max`.
 		query(max, |profiles, num| unsafe {
-			bindings::va().vaQueryConfigProfiles(self.handle, profiles, num)
+			bindings::va().vaQueryConfigProfiles(self.handle(), profiles, num)
 		})
 	}
 
@@ -194,7 +204,7 @@ impl Display {
 	/// 2.0.0.32L.0005`.
 	pub fn query_vendor_string(&self) -> std::result::Result<String, &'static str> {
 		// Safe because `self` represents a valid VADisplay.
-		let vendor_string = unsafe { bindings::va().vaQueryVendorString(self.handle) };
+		let vendor_string = unsafe { bindings::va().vaQueryVendorString(self.handle()) };
 
 		if vendor_string.is_null() {
 			return Err("vaQueryVendorString() returned NULL");
@@ -210,10 +220,10 @@ impl Display {
 		profile: bindings::VAProfile::Type,
 	) -> Result<Vec<bindings::VAEntrypoint::Type>, VaError> {
 		// Safe because `self` represents a valid VADisplay.
-		let max = unsafe { bindings::va().vaMaxNumEntrypoints(self.handle) };
+		let max = unsafe { bindings::va().vaMaxNumEntrypoints(self.handle()) };
 		// Safe because `self` represents a valid VADisplay and `query` passes a buffer of `max`.
 		query(max, |entrypoints, num| unsafe {
-			bindings::va().vaQueryConfigEntrypoints(self.handle, profile, entrypoints, num)
+			bindings::va().vaQueryConfigEntrypoints(self.handle(), profile, entrypoints, num)
 		})
 	}
 
@@ -232,7 +242,7 @@ impl Display {
 		// function, so it is impossible to write past the end of the slice's storage by mistake.
 		va_check(unsafe {
 			bindings::va().vaGetConfigAttributes(
-				self.handle,
+				self.handle(),
 				profile,
 				entrypoint,
 				attributes.as_mut_ptr(),
@@ -263,7 +273,7 @@ impl Display {
 	/// case of error the `descriptors` will be destroyed. Make sure to duplicate the descriptors
 	/// if you need something outside of libva to access them.
 	pub fn create_surfaces<D: SurfaceMemoryDescriptor>(
-		self: &Arc<Self>,
+		&self,
 		rt_format: u32,
 		va_fourcc: Option<u32>,
 		width: u32,
@@ -272,7 +282,7 @@ impl Display {
 		descriptors: Vec<D>,
 	) -> Result<Vec<Surface<D>>, VaError> {
 		Surface::new(
-			Arc::clone(self),
+			self.clone(),
 			rt_format,
 			va_fourcc,
 			width,
@@ -292,21 +302,14 @@ impl Display {
 	/// * `surfaces` - Optional hint for the amount of surfaces tied to the context
 	/// * `progressive` - Whether only progressive frame pictures are present in the sequence
 	pub(crate) fn create_context<D: SurfaceMemoryDescriptor>(
-		self: &Arc<Self>,
+		&self,
 		config: &Config,
 		coded_width: u32,
 		coded_height: u32,
 		surfaces: Option<&Vec<Surface<D>>>,
 		progressive: bool,
 	) -> Result<Rc<Context>, VaError> {
-		Context::new(
-			Arc::clone(self),
-			config,
-			coded_width,
-			coded_height,
-			surfaces,
-			progressive,
-		)
+		Context::new(self.clone(), config, coded_width, coded_height, surfaces, progressive)
 	}
 
 	/// Creates a `Config` by wrapping around the `vaCreateConfig` call.
@@ -316,21 +319,21 @@ impl Display {
 	/// [`Display::get_config_attributes`]. Other attributes will take their default values, and
 	/// `attrs` can be empty in order to obtain a default configuration.
 	pub(crate) fn create_config(
-		self: &Arc<Self>,
+		&self,
 		attrs: Vec<bindings::VAConfigAttrib>,
 		profile: bindings::VAProfile::Type,
 		entrypoint: bindings::VAEntrypoint::Type,
 	) -> Result<Config, VaError> {
-		Config::new(Arc::clone(self), attrs, profile, entrypoint)
+		Config::new(self.clone(), attrs, profile, entrypoint)
 	}
 
 	/// Returns available image formats for this display by wrapping around `vaQueryImageFormats`.
 	pub fn query_image_formats(&self) -> Result<Vec<bindings::VAImageFormat>, VaError> {
 		// Safe because `self` represents a valid VADisplay.
-		let max = unsafe { bindings::va().vaMaxNumImageFormats(self.handle) };
+		let max = unsafe { bindings::va().vaMaxNumImageFormats(self.handle()) };
 		// Safe because `self` represents a valid VADisplay and `query` passes a buffer of `max`.
 		query(max, |formats, num| unsafe {
-			bindings::va().vaQueryImageFormats(self.handle, formats, num)
+			bindings::va().vaQueryImageFormats(self.handle(), formats, num)
 		})
 	}
 }
@@ -352,9 +355,9 @@ fn query<T>(max: c_int, query: impl FnOnce(*mut T, *mut c_int) -> bindings::VASt
 	Ok(list)
 }
 
-impl Drop for Display {
+impl Drop for Inner {
 	fn drop(&mut self) {
-		// Safe because `self` represents a valid VADisplay.
+		// Safe because `self` represents a valid VADisplay, and this is the last reference to it.
 		unsafe {
 			bindings::va().vaTerminate(self.handle);
 			// The File will close the DRM fd on drop.
@@ -364,5 +367,5 @@ impl Drop for Display {
 
 // Safe because because it only contains a `File` (which is Send+Sync), and a VADisplay handle
 // which is also thread-safe. The Drop handler can also be safely called from any thread.
-unsafe impl Send for Display {}
-unsafe impl Sync for Display {}
+unsafe impl Send for Inner {}
+unsafe impl Sync for Inner {}

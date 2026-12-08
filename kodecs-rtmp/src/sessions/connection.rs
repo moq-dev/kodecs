@@ -1,7 +1,9 @@
+use crate::amf0::Amf0Value;
 use crate::chunk_io::{ChunkDeserializationError, ChunkDeserializer, ChunkSerializationError, ChunkSerializer, Packet};
 use crate::messages::{
 	MessageDeserializationError, MessagePayload, MessageSerializationError, RtmpMessage, UserControlEvent,
 };
+use crate::sessions::StreamMetadata;
 use crate::time::RtmpTimestamp;
 use std::time::Duration;
 use thiserror::Error;
@@ -35,82 +37,54 @@ pub(super) struct Connection {
 	pub(super) bytes_received_at_last_ack: u64,
 }
 
-pub(super) trait Session {
-	type Error: From<CodecError>;
-	type Result;
-	fn connection(&mut self) -> &mut Connection;
+/// Result of handling protocol control messages shared by client and server sessions.
+pub(super) enum CommonControl {
+	Handled(Option<Packet>),
+	Acknowledgement { bytes_received: u32 },
+	PingResponse { timestamp: RtmpTimestamp },
+	Unhandled(RtmpMessage),
+}
 
-	fn handle_message(
-		&mut self,
-		payload: MessagePayload,
-		timestamp: RtmpTimestamp,
-	) -> Result<Vec<Self::Result>, Self::Error>;
-	fn outbound(packet: Packet) -> Self::Result;
-
-	fn receive(&mut self, mut bytes: &[u8], elapsed: Duration) -> Result<Vec<Self::Result>, Self::Error> {
-		let timestamp = RtmpTimestamp::from_elapsed(elapsed);
-		let mut results = Vec::new();
-		self.connection().bytes_received += bytes.len() as u64;
-		while let Some(payload) = self
-			.connection()
-			.deserializer
-			.get_next_message(bytes)
-			.map_err(CodecError::from)?
-		{
-			results.extend(self.handle_message(payload, timestamp)?);
-			bytes = &[];
-		}
-		// A window received in this read already applies to its bytes.
-		if let Some(packet) = self.acknowledge(timestamp)? {
-			results.push(Self::outbound(packet));
-		}
-		Ok(results)
-	}
-
-	fn send(
+impl Connection {
+	pub(super) fn send(
 		&mut self,
 		message: RtmpMessage,
 		timestamp: RtmpTimestamp,
 		stream_id: u32,
 		force_uncompressed: bool,
 		can_be_dropped: bool,
-	) -> Result<Packet, Self::Error> {
-		let payload = message
-			.into_message_payload(timestamp, stream_id)
-			.map_err(CodecError::from)?;
+	) -> Result<Packet, CodecError> {
+		let payload = message.into_message_payload(timestamp, stream_id)?;
 		Ok(self
-			.connection()
 			.serializer
-			.serialize(&payload, force_uncompressed, can_be_dropped)
-			.map_err(CodecError::from)?)
+			.serialize(&payload, force_uncompressed, can_be_dropped)?)
 	}
 
-	fn acknowledge(&mut self, timestamp: RtmpTimestamp) -> Result<Option<Packet>, Self::Error> {
-		let connection = self.connection();
-		let received = connection.bytes_received;
-		if connection
+	pub(super) fn acknowledge(&mut self, timestamp: RtmpTimestamp) -> Result<Option<Packet>, CodecError> {
+		let received = self.bytes_received;
+		if self
 			.peer_window_ack_size
-			.is_some_and(|window| received - connection.bytes_received_at_last_ack >= u64::from(window))
+			.is_some_and(|window| received - self.bytes_received_at_last_ack >= u64::from(window))
 		{
 			// RTMP carries the cumulative count modulo 2^32.
 			let message = RtmpMessage::Acknowledgement {
 				sequence_number: received as u32,
 			};
 			let packet = self.send(message, timestamp, 0, false, false)?;
-			self.connection().bytes_received_at_last_ack = received;
+			self.bytes_received_at_last_ack = received;
 			Ok(Some(packet))
 		} else {
 			Ok(None)
 		}
 	}
 
-	fn ping(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), Self::Error> {
+	pub(super) fn ping(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), CodecError> {
 		let timestamp = RtmpTimestamp::from_elapsed(elapsed);
 		let message = RtmpMessage::UserControl(UserControlEvent::PingRequest(timestamp));
 		Ok((self.send(message, timestamp, 0, false, false)?, timestamp))
 	}
 
-	fn pong(&mut self, echo: RtmpTimestamp, timestamp: RtmpTimestamp) -> Result<Packet, Self::Error> {
+	pub(super) fn pong(&mut self, echo: RtmpTimestamp, timestamp: RtmpTimestamp) -> Result<Packet, CodecError> {
 		self.send(
 			RtmpMessage::UserControl(UserControlEvent::PingResponse(echo)),
 			timestamp,
@@ -119,4 +93,92 @@ pub(super) trait Session {
 			false,
 		)
 	}
+
+	/// Handles control messages whose behavior is identical across client and server sessions.
+	pub(super) fn handle_common(
+		&mut self,
+		message: RtmpMessage,
+		outbound_timestamp: RtmpTimestamp,
+	) -> Result<CommonControl, CodecError> {
+		Ok(match message {
+			RtmpMessage::Abort { stream_id } => {
+				self.deserializer.abort(stream_id);
+				CommonControl::Handled(None)
+			}
+			RtmpMessage::SetChunkSize { size } => {
+				self.deserializer.set_max_chunk_size(size as usize)?;
+				CommonControl::Handled(None)
+			}
+			RtmpMessage::WindowAcknowledgement { size } => {
+				self.peer_window_ack_size = Some(size);
+				CommonControl::Handled(None)
+			}
+			RtmpMessage::Acknowledgement { sequence_number } => CommonControl::Acknowledgement {
+				bytes_received: sequence_number,
+			},
+			RtmpMessage::UserControl(UserControlEvent::PingRequest(timestamp)) => {
+				CommonControl::Handled(Some(self.pong(timestamp, outbound_timestamp)?))
+			}
+			RtmpMessage::UserControl(UserControlEvent::PingResponse(timestamp)) => {
+				CommonControl::PingResponse { timestamp }
+			}
+			RtmpMessage::UserControl(_) => CommonControl::Handled(None),
+			other => CommonControl::Unhandled(other),
+		})
+	}
+}
+
+/// Feeds `bytes` through `session`'s chunk deserializer, advancing `session` across any
+/// state transitions triggered by the decoded messages, then emits a window ack if due.
+pub(super) fn receive<S, R, E>(
+	mut session: S,
+	mut bytes: &[u8],
+	elapsed: Duration,
+	mut on_message: impl FnMut(S, MessagePayload, RtmpTimestamp) -> Result<(S, Vec<R>), E>,
+	connection: impl Fn(&mut S) -> &mut Connection,
+	outbound: impl Fn(Packet) -> R,
+) -> Result<(S, Vec<R>), E>
+where
+	E: From<CodecError>,
+{
+	let timestamp = RtmpTimestamp::from_elapsed(elapsed);
+	let mut results = Vec::new();
+	connection(&mut session).bytes_received += bytes.len() as u64;
+	while let Some(payload) = connection(&mut session)
+		.deserializer
+		.get_next_message(bytes)
+		.map_err(CodecError::from)?
+	{
+		let (next, emitted) = on_message(session, payload, timestamp)?;
+		session = next;
+		results.extend(emitted);
+		bytes = &[];
+	}
+	// A window received in this read already applies to its bytes.
+	if let Some(packet) = connection(&mut session).acknowledge(timestamp)? {
+		results.push(outbound(packet));
+	}
+	Ok((session, results))
+}
+
+/// Builds an `onMetaData` AMF0 data message, optionally prefixed with `@setDataFrame` for publishers.
+pub(super) fn metadata_message(metadata: &StreamMetadata, with_set_data_frame: bool) -> RtmpMessage {
+	let mut values = Vec::with_capacity(if with_set_data_frame { 3 } else { 2 });
+	if with_set_data_frame {
+		values.push(Amf0Value::Utf8String("@setDataFrame".to_string()));
+	}
+	values.push(Amf0Value::Utf8String("onMetaData".to_string()));
+	values.push(Amf0Value::Object(metadata.to_properties()));
+	RtmpMessage::Amf0Data { values }
+}
+
+#[cfg(test)]
+pub(super) fn assert_window_ack_in_same_read(mut handle: impl FnMut(&[u8]) -> Option<Packet>) {
+	let payload = RtmpMessage::WindowAcknowledgement { size: 1 }
+		.into_message_payload(RtmpTimestamp::new(0), 0)
+		.unwrap();
+	let packet = ChunkSerializer::new().serialize(&payload, false, false).unwrap();
+	let ack = handle(&packet.bytes).expect("expected an outbound ack packet");
+	let received = u32::try_from(packet.bytes.len()).unwrap();
+	assert!(ack.bytes.ends_with(&received.to_be_bytes()), "{:?}", ack.bytes);
 }

@@ -1,5 +1,47 @@
 # Migrating kodecs-vaapi
 
+## kodecs-vaapi 0.3 -> 0.4
+
+`encode::Config` is a plain struct again, without `Config::new`. Name every
+field; these values are what `Config::new` filled in:
+
+```rust,no_run
+use std::num::NonZeroU32;
+
+use kodecs_vaapi::encode::{Config, DEFAULT_MIN_QP, MAX_QP};
+use kodecs_vaapi::{Codec, Color};
+
+let config = Config {
+    codec: Codec::H264,
+    width: 1280,
+    height: 720,
+    framerate: 30,
+    bitrate: 2_000_000,
+    gop: NonZeroU32::new(60).unwrap(),
+    qp: DEFAULT_MIN_QP..=MAX_QP,
+    device: None,
+    color: Color::infer(720),
+};
+```
+
+`Display` is a cheap-clone handle, so drop `Arc` wherever it named one:
+`Display::open_drm_display` returns a `Display`, pass `&display` to
+`encode::probe` and `DmaBuf::import`, and `display.clone()` to
+`vpp::Processor::with_display`.
+
+`Decoder::decode_exported` returns `DecodeExportedError` and `flush_exported`
+returns `ExportError`; both convert to `anyhow::Error` with `?`. A driver that
+cannot export shows up as `ExportError::ExportPrime` or
+`ExportError::UnexpectedFourcc`; `DecodeExportedError::Decode`, and `ExportError::Sync` with
+`VA_STATUS_ERROR_DECODING_ERROR`, are the stream failing to decode. After an
+export failure the batch is still queued, less a picture that failed to
+decode: switch to
+`Decoder::decode` or `Decoder::flush`, and its first call downloads those
+pictures ahead of its own.
+
+`Display::ptr_eq` replaces `Arc::ptr_eq` for checking that two displays are
+the same one.
+
 ## kodecs-vaapi 0.2 -> 0.3
 
 `encode::Config` is `#[non_exhaustive]`, so struct literals and struct
@@ -21,5 +63,7 @@ config.qp = DEFAULT_MIN_QP..=34;
 
 ## From moq-vaapi
 
-Depend on `kodecs-vaapi` and change imports to `kodecs_vaapi`. moq-vaapi's
-`encode::Config::new` takes the same arguments.
+Depend on `kodecs-vaapi` and change imports to `kodecs_vaapi`, then follow
+each section above from the bottom up. The 0.2 -> 0.3 section's
+`Config::new` is gone in 0.4; build `encode::Config` as a struct literal
+instead.

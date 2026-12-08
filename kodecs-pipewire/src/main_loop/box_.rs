@@ -13,13 +13,15 @@ use super::MainLoop;
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]
-pub struct MainLoopBox {
+pub(crate) struct MainLoopBox {
 	ptr: std::ptr::NonNull<crate::sys::pw_main_loop>,
+	// Destroys objects dropped inside callbacks at the start of each iteration.
+	hook: ptr::NonNull<crate::spa::sys::spa_hook>,
 }
 
 impl MainLoopBox {
 	/// Initialize Pipewire and create a new [`MainLoopBox`]
-	pub fn new(properties: Option<&crate::spa::utils::dict::DictRef>) -> Result<Self, Error> {
+	pub(crate) fn new(properties: Option<&crate::spa::utils::dict::DictRef>) -> Result<Self, Error> {
 		crate::init();
 
 		unsafe {
@@ -38,13 +40,10 @@ impl MainLoopBox {
 	/// The provided pointer must point to a valid, well aligned [`pw_main_loop`](`crate::sys::pw_main_loop`).
 	///
 	/// The raw loop should not be manually destroyed or moved, as the new [`MainLoopBox`] takes ownership of it.
-	pub unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_main_loop>) -> Self {
-		Self { ptr }
-	}
-
-	pub fn into_raw(self) -> std::ptr::NonNull<crate::sys::pw_main_loop> {
-		// Use ManuallyDrop to give up ownership of the managed struct and not run the destructor.
-		std::mem::ManuallyDrop::new(self).ptr
+	pub(crate) unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_main_loop>) -> Self {
+		// SAFETY: the caller passes a live main loop, whose loop `Drop` unhooks.
+		let hook = unsafe { crate::teardown::add_hook(crate::loaded().pw_main_loop_get_loop(ptr.as_ptr())) };
+		Self { ptr, hook }
 	}
 }
 
@@ -64,8 +63,12 @@ impl AsRef<MainLoop> for MainLoopBox {
 
 impl std::ops::Drop for MainLoopBox {
 	fn drop(&mut self) {
-		unsafe {
-			crate::loaded().pw_main_loop_destroy(self.as_raw_ptr());
-		}
+		let (ptr, hook) = (self.ptr, self.hook);
+		// SAFETY: this box owned the main loop and its hook, and `destroy` runs outside every
+		// callback, after anything queued that uses the loop.
+		crate::teardown::destroy(move || unsafe {
+			crate::teardown::remove_hook(hook);
+			crate::loaded().pw_main_loop_destroy(ptr.as_ptr());
+		});
 	}
 }

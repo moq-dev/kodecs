@@ -1,7 +1,9 @@
-//! kodecs-h264's own decoder behind [`Decoder`].
+//! kodecs-h264's own decoder behind [`Decoder`], and its encoder behind
+//! [`Encoder`](crate::Encoder).
 
-use kodecs_h264::split_annex_b;
+use kodecs_h264::{PlaneRef, split_annex_b};
 
+use crate::encode::{Chunk, Rate, Settings};
 use crate::{Decoder, Error, Picture, Plane, Result};
 
 /// kodecs-h264's decoder.
@@ -164,6 +166,78 @@ fn picture(picture: &kodecs_h264::Picture) -> Picture<'_> {
 	}
 }
 
+/// kodecs-h264's encoder, on one thread, at a fixed QP, coding every picture intra, with its
+/// reconstruction.
+pub struct Encoder {
+	encoder: kodecs_h264::Encoder,
+	/// The access unit the last frame coded, until it is received.
+	ready: Option<u64>,
+	out: Vec<u8>,
+}
+
+impl Encoder {
+	/// Opens an encoder for `settings`, which must ask for intra pictures at a fixed QP on one
+	/// thread: kodecs-h264 has no P pictures, rate control, or threads yet.
+	pub fn new(settings: &Settings) -> Result<Self> {
+		let Rate::Qp(qp) = settings.rate else {
+			return Err(Error::Unsupported(
+				"a bitrate for kodecs-h264, which has no rate control".into(),
+			));
+		};
+		if !settings.intra || settings.threads != 1 {
+			return Err(Error::Unsupported(
+				"kodecs-h264 codes intra pictures only, on one thread".into(),
+			));
+		}
+		let size = |value: usize| u32::try_from(value).map_err(|_| Error::Unsupported(format!("{value} pixels")));
+		let mut config = kodecs_h264::encode::Config::new(size(settings.width)?, size(settings.height)?, settings.fps);
+		config.qp = qp;
+		Ok(Self {
+			encoder: kodecs_h264::Encoder::new(config).map_err(|err| Error::Encoder(Box::new(err)))?,
+			ready: None,
+			out: Vec::new(),
+		})
+	}
+}
+
+impl crate::Encoder for Encoder {
+	fn send(&mut self, frame: &Picture<'_>) -> Result<()> {
+		let planes = std::array::from_fn(|index| {
+			let (width, height) = frame.size(index);
+			PlaneRef {
+				data: frame.planes[index].data,
+				stride: frame.planes[index].stride,
+				width,
+				height,
+			}
+		});
+		self.out.clear();
+		self.encoder
+			.encode(planes, &mut self.out)
+			.map_err(|err| Error::Encoder(Box::new(err)))?;
+		self.ready = Some(frame.id);
+		Ok(())
+	}
+
+	fn flush(&mut self) -> Result<()> {
+		Ok(())
+	}
+
+	fn receive(&mut self) -> Result<Option<Chunk<'_>>> {
+		let Some(id) = self.ready.take() else {
+			return Ok(None);
+		};
+		let mut reconstruction = picture(self.encoder.reconstruction());
+		reconstruction.id = id;
+		Ok(Some(Chunk {
+			id,
+			data: &self.out,
+			last: true,
+			reconstruction: Some(reconstruction),
+		}))
+	}
+}
+
 impl Decoder for Kodecs {
 	fn send(&mut self, au: &[u8], id: u64) -> Result<()> {
 		if let Some(size) = self.packet {
@@ -199,8 +273,9 @@ mod tests {
 	use kodecs_h264::NaluType;
 
 	use super::*;
-	use crate::split::nal_units;
-	use crate::{access_units, fixture};
+	use crate::source::Frame;
+	use crate::split::{MAX_EXTENSION_BYTES, nal_units};
+	use crate::{access_units, encode, fixture};
 
 	/// Every picture's I420 samples, in output order.
 	fn decode(stream: &[u8]) -> Result<Vec<Vec<u8>>> {
@@ -241,7 +316,7 @@ mod tests {
 		}
 		// Above the base layer's level, and above MAX_NAL_BYTES.
 		let mut large = vec![0x55; 1 << 20];
-		let mut oversized = vec![0x55; 800_000 * 1200 / 8 + 1];
+		let mut oversized = vec![0x55; MAX_EXTENSION_BYTES + 1];
 		// Types 14, 15, 16, 20, and 21.
 		for header in [0x6e, 0x6f, 0x70, 0x74, 0x75] {
 			assert_eq!(
@@ -303,6 +378,55 @@ mod tests {
 				}
 				other => panic!("{flags:#x}: {other:?}"),
 			}
+		}
+	}
+
+	/// The encoder's streams go through `encode::encode` in order, each picture decoding to its
+	/// reconstruction, at a size that crops.
+	#[test]
+	fn encodes_what_decodes() {
+		let (width, height) = (50, 34);
+		let frames: Vec<Frame> = (0..4u32)
+			.map(|n| Frame {
+				width,
+				height,
+				data: (0..width * height + 2 * 25 * 17)
+					.map(|i| (i as u32 * 7 + n * 13 + (i as u32 / 50) * 3) as u8)
+					.collect(),
+			})
+			.collect();
+		let settings = Settings {
+			width,
+			height,
+			fps: (30, 1),
+			rate: Rate::Qp(30),
+			intra: true,
+			threads: 1,
+		};
+		let mut encoder = Encoder::new(&settings).unwrap();
+		let encoded = encode::encode(&mut encoder, &frames).unwrap();
+		let want = encoded
+			.reconstruction
+			.clone()
+			.expect("kodecs-h264 exposes its reconstruction");
+		encode::compare(&want, &encode::decode(&encoded, &mut Kodecs::new()).unwrap()).unwrap();
+		assert!(crate::in_scope(&encoded.stream));
+
+		for settings in [
+			Settings {
+				rate: Rate::Bitrate(1_000_000),
+				..settings
+			},
+			Settings {
+				intra: false,
+				..settings
+			},
+			Settings { threads: 2, ..settings },
+		] {
+			assert!(
+				matches!(Encoder::new(&settings), Err(Error::Unsupported(_))),
+				"{settings:?}"
+			);
 		}
 	}
 }

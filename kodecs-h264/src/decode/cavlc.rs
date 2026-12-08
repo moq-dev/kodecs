@@ -25,7 +25,7 @@ pub enum Block {
 impl Block {
 	/// `maxNumCoeff`.
 	#[cfg_attr(verus_keep_ghost, verus_spec(n => ensures 4 <= n <= 16, self is ChromaDc ==> n == 4,))]
-	fn max(self) -> usize {
+	pub fn max(self) -> usize {
 		match self {
 			Block::Full => 16,
 			Block::Ac => 15,
@@ -94,6 +94,80 @@ fn vlc(r: &mut BitReader, table: &[(u8, u8)]) -> Result<usize, Error> {
 	Err(Error::Range)
 }
 
+/// Reads a non-trailing-one coefficient level (9.2.2).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+	requires
+		old(r).wf(),
+		suffix_length <= 6,
+	ensures
+		final(r).wf(),
+		res matches Ok(value) ==> -32768 <= value <= 32767,
+))]
+fn level_value(r: &mut BitReader, suffix_length: u32, first: bool, extended_levels: bool) -> Result<i32, Error> {
+	// Annex A caps level_prefix at 15 through Main. 8-bit High can use up to 19 (9.2.2.1).
+	let limit = if extended_levels { 19 } else { 15 };
+	let mut prefix: u32 = 0;
+	#[cfg_attr(verus_keep_ghost, verus_spec(
+		invariant
+			r.wf(),
+			prefix <= limit <= 19,
+		decreases r.remaining(),
+	))]
+	while !r.read_bit()? {
+		if prefix == limit {
+			return Err(Error::Range);
+		}
+		prefix += 1;
+	}
+	let head = if prefix < 15 { prefix } else { 15 };
+	proof! {
+		assert(head << suffix_length <= 960) by (bit_vector)
+			requires head <= 15, suffix_length <= 6;
+	}
+	let mut code = (head << suffix_length) as i32;
+	let size = if prefix == 14 && suffix_length == 0 {
+		4
+	} else if prefix >= 15 {
+		prefix - 3
+	} else {
+		suffix_length
+	};
+	if size != 0 {
+		let suffix = r.read_bits(size)?;
+		proof! {
+			lemma2_to64();
+			if size < 16 {
+				lemma_pow2_strictly_increases(size as nat, 16);
+			}
+		}
+		code += suffix as i32;
+	}
+	if prefix >= 15 && suffix_length == 0 {
+		code += 15;
+	}
+	if prefix >= 16 {
+		let extra = 1u32 << (prefix - 3);
+		proof! {
+			assert(8192 <= 1u32 << ((prefix - 3) as u32) <= 65536) by (bit_vector)
+				requires 16 <= prefix <= 19;
+		}
+		code += extra as i32 - 4096;
+	}
+	if first {
+		code += 2;
+	}
+	let value = if code % 2 == 0 {
+		(code + 2) / 2
+	} else {
+		-((code + 1) / 2)
+	};
+	match value {
+		-32768..=32767 => Ok(value),
+		_ => Err(Error::Range),
+	}
+}
+
 /// Reads `residual_block_cavlc()` of `kind` with neighbour prediction `nc` (9.2.1), writing its
 /// coefficients in scan order to the start of `coeff`, which the caller zeroed, and returning
 /// `TotalCoeff`.
@@ -105,7 +179,13 @@ fn vlc(r: &mut BitReader, table: &[(u8, u8)]) -> Result<usize, Error> {
 		final(r).wf(),
 		res matches Ok(total) ==> total <= 16,
 ))]
-pub fn residual_block(r: &mut BitReader, nc: i32, kind: Block, coeff: &mut [i32; 16]) -> Result<u8, Error> {
+pub fn residual_block(
+	r: &mut BitReader,
+	nc: i32,
+	kind: Block,
+	extended_levels: bool,
+	coeff: &mut [i32; 16],
+) -> Result<u8, Error> {
 	let class = match nc {
 		-1 => 4,
 		0 | 1 => 0,
@@ -142,55 +222,7 @@ pub fn residual_block(r: &mut BitReader, nc: i32, kind: Block, coeff: &mut [i32;
 			i += 1;
 			continue;
 		}
-		let mut prefix: u32 = 0;
-		#[cfg_attr(verus_keep_ghost, verus_spec(
-			invariant
-				r.wf(),
-				prefix <= 15,
-			decreases r.remaining(),
-		))]
-		while !r.read_bit()? {
-			// Baseline, Main, and 8-bit High keep level_prefix within 15 (9.2.2.1).
-			if prefix == 15 {
-				return Err(Error::Range);
-			}
-			prefix += 1;
-		}
-		proof! {
-			assert(prefix << suffix_length <= 960) by (bit_vector)
-				requires
-					prefix <= 15,
-					suffix_length <= 6;
-		}
-		let mut code = (prefix << suffix_length) as i32;
-		if suffix_length > 0 || prefix >= 14 {
-			let size = if prefix == 14 && suffix_length == 0 {
-				4
-			} else if prefix == 15 {
-				12
-			} else {
-				suffix_length
-			};
-			let suffix = r.read_bits(size)?;
-			proof! {
-				lemma2_to64();
-				if size < 12 {
-					lemma_pow2_strictly_increases(size as nat, 12);
-				}
-			}
-			code += suffix as i32;
-		}
-		if prefix == 15 && suffix_length == 0 {
-			code += 15;
-		}
-		if i == ones && ones < 3 {
-			code += 2;
-		}
-		let value = if code % 2 == 0 {
-			(code + 2) / 2
-		} else {
-			-((code + 1) / 2)
-		};
+		let value = level_value(r, suffix_length, i == ones && ones < 3, extended_levels)?;
 		level[i] = value;
 		if suffix_length == 0 {
 			suffix_length = 1;
