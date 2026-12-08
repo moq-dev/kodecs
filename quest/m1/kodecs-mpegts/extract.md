@@ -35,21 +35,25 @@ Settled (2026-12-07, maintainer, `/quest-plan` in `moq-dev/moq` and
 
 Scope moved from `moq-dev/moq`'s `rs/moq-mux/src/container/ts/`:
 
-- **Packet and wire layer**: `Pid`, `StreamType`, `VersionNumber`,
-  188/192/204-byte `Framer`, adaptation-field/PCR/discontinuity helpers, and
+- **Packet and wire layer**: `Pid`, `StreamType`, `VersionNumber`, 188-byte
+  `Framer` (preserving stride-probing rejection of 192- and 204-byte packets
+  via `PacketSize` error), adaptation-field/PCR/discontinuity helpers, and
   packet/PES/section serialization (replacing `mpeg2ts`).
-- **PSI / SI**: CRC-32/MPEG-2 checked PAT/PMT/PES header parsing and encoding
-  (`psi.rs`), `PatAssembler`, `SectionReassembler`, descriptors, SCTE-35 splice
-  helpers (`adjust_splice`, `splice_lead`), and ETSI EN 300 468 SI sub-table
-  identity plus SDT actual service filtering (from `si.rs`).
+- **PSI / SI**: CRC-32/MPEG-2 checked PAT/PMT section parsing and encoding
+  (`psi.rs`), PES header parsing and encoding with length and marker-bit
+  validation (no CRC-32 on PES), `PatAssembler`, `SectionReassembler`,
+  descriptors, SCTE-35 splice helpers (`adjust_splice`, `splice_lead`), and
+  ETSI EN 300 468 SI sub-table identity plus SDT actual service filtering (from
+  `si.rs`).
 - **T-STD scheduler**: `schedule.rs` (TB/MB/EB models, `Rx`/`Rbx` leak rates,
   PCR grid, CBR null-packet padding, periodic PAT/PMT/SI repetition, Dolby
   removal timing).
 - **TR 101 290 health and clocks**: `health.rs`, `mux_rate.rs`, `demux.rs`,
-  `step.rs`, `unclaimed.rs`, `damage.rs`, pure-TS stats types (`Snapshot`,
-  `Stream`, `Class`), `PtsUnwrap`, PCR `Sample`/`locate`/`splice`/`Placement`,
-  `Liveness`, and PCR run-timing recovery (`release_clock.rs` without
-  `moq_mux::container::Frame`).
+  `step.rs`, `unclaimed.rs`, `damage.rs`, pure-TS PID and transport-level
+  TR 101 290 counters (keeping MoQ-facing report types, track names such as
+  `.avc3`/`.hev1`, and publication counts in `moq-mux`), `PtsUnwrap`, PCR
+  `Sample`/`locate`/`splice`/`Placement`, `Liveness`, and PCR run-timing
+  recovery (`release_clock.rs` without `moq_mux::container::Frame`).
 - **TS elementary wrappers and AVC/HEVC timing**: PES reassembly plus partial
   header buffering, Opus-in-TS control header/descriptors, DVB Dolby
   descriptors, and `video.rs` plus `video_timing.rs` using workspace
@@ -63,8 +67,10 @@ Non-goals (stay in `moq-dev/moq`):
 - `catalog.rs` (`Mpegts`, `Ext`, Hang/MSFTS catalog schema).
 - `follower.rs`, `republish.rs`, `release.rs` (MoQ identity following,
   `origin::Route`, `jitter::Buffer`, `kio::clock::Sleep`).
-- MoQ adapter shells of `Import`, `Programs`, `Export`, `Passthrough`, and
-  `si::Capture`/`si::Snapshot`.
+- MoQ adapter shells of `Import`, `Programs`, `Export`, `Passthrough`,
+  `si::Capture`/`si::Snapshot`, and MoQ report types carrying track names
+  (`stats::Report`, `stats::Snapshot`/`Stream` track suffixes and publication
+  counts).
 - Audio ES framers (`FramedStream` for ADTS/MP2/AC-3/E-AC-3).
 
 Workspace and sync requirements:

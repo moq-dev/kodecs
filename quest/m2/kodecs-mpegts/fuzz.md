@@ -20,20 +20,24 @@ Match `kodecs-srt` and `kodecs-rtmp`'s fuzzing setup so `just fuzz` and
 - Expose the `fuzz` Cargo feature and add `kodecs-mpegts/examples/fuzz-seeds.rs`
   (invoked by `just fuzz`) to generate seeds covering SCTE-35, SI/EIT, MPTS,
   Opus, AC-3, fragmented PES, and broadcast stream patterns.
-- Seed with real broadcast capture snippets (`kyrion_dirtystart.ts`,
-  `kyrion_mpeg2av_ac3.ts`, etc.): keep compact seeds in
-  `kodecs-mpegts/tests/data/` (which `just fuzz` passes to libFuzzer) or pin
-  large captures in `inputs.txt` instead of committing large binaries to git.
-- Add `kodecs-mpegts/fuzz/fuzz_targets/*.rs` covering demux, PSI/SI,
-  PES/verbatim/SCTE-35, `mux_rate`, `step`, `video`/`video_timing`, and
-  `Schedule`/packet writing under linear memory/allocation caps.
+- Seed with compact real broadcast capture snippets (`kyrion_dirtystart.ts`,
+  `kyrion_mpeg2av_ac3.ts`, etc.) under `kodecs-mpegts/src/fuzz/captures/` (via
+  `include_bytes!`, matching `kodecs-srt` and `kodecs-rtmp`) or
+  `kodecs-mpegts/tests/data/` (which `just fuzz` feeds directly to libFuzzer);
+  do not add them to `inputs.txt`.
+- Add `kodecs-mpegts/fuzz/fuzz_targets/mpegts_*.rs` (using an `mpegts_` prefix,
+  matching `kodecs-srt`'s `srt_`, because `just fuzz` resolves bare target names
+  workspace-wide and would otherwise collide with `stream`, `split`, `session`,
+  or `differential`) covering demux, PSI/SI, PES/verbatim/SCTE-35, `mux_rate`,
+  `step`, `video`/`video_timing`, and `Schedule`/packet writing under linear
+  memory/allocation caps.
 - Add regression tests replaying `kodecs-mpegts/fuzz/regressions/` under
   `just test` (and therefore `just ci`), and register the new target names in
   `.github/workflows/fuzz.yml`.
 
 ## Required
 
-- [Extract kodecs-mpegts](/quest/m1/kodecs-mpegts/extract.md) - crate must exist in workspace
+- [Consolidate kodecs-mpegts](/quest/m2/kodecs-mpegts/consolidate.md) - waits for `0.1.0` publication and the unified post-consolidation `Demux`/`Schedule`/module surfaces
 
 ## Related
 

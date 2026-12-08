@@ -5,9 +5,11 @@
 Verify `kodecs-mpegts`'s `Schedule` (T-STD buffer bounds, byte conservation,
 monotonic PCRs within +/-500 ns, CC progression, and TR 101 290 PAT/PMT/SI
 cadence) and demux/`Step`/SI/`ProgramClock` (chunk-size invariance, bounded
-memory, and monotonic timestamps across drops, duplicates, 33-bit wraps, PMT
-revisions/PID moves, and clock steps) with fast `proptest` state-machine models,
-leaving MoQ-layer `jitter.rs` proptests in `moq-dev/moq`.
+memory, and monotonic unwrapped program clock and per-stream decode time using
+DTS when present, allowing reordered B-picture video PTS in decode order, across
+drops, duplicates, 33-bit wraps, PMT revisions/PID moves, and clock steps) with
+fast `proptest` state-machine models, leaving MoQ-layer `jitter.rs` proptests in
+`moq-dev/moq`.
 
 ## Plan
 
@@ -29,10 +31,12 @@ Scope:
 - Demux / `Step` / SI / `ProgramClock` property model: generate valid TS streams
   subjected to arbitrary byte chunking, packet drops, packet duplicates, 33-bit
   PCR/PTS wraps, mid-stream PMT revisions/PID moves, and flagged/unflagged clock
-  steps; assert chunk-size invariance, bounded memory, and monotonic timestamps
-  per timeline.
-- Keep default `proptest` case counts fast for local and merge-queue runs, with
-  higher case counts configurable via env var for Nightly.
+  steps; assert chunk-size invariance, bounded memory, and per-timeline
+  monotonicity of the unwrapped program clock and per-stream decode time (using
+  DTS when present, allowing reordered B-picture video PTS in decode order).
+- Keep default `proptest` case counts fast for local and merge-queue `just ci`
+  runs, relying on `proptest`'s standard `PROPTEST_CASES` env var for deeper
+  local or manual runs.
 
 ## Required
 

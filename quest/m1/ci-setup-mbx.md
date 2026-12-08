@@ -25,8 +25,10 @@ Settled (2026-12-07, `/quest-import` of
 
 Implementation guidance:
 
-- Pin `kixel-ai/quest/.github/actions/setup-mbx@<sha>` to the full commit SHA
-  (matching `flake.lock` or latest `kixel-ai/quest` `main` containing `#1578`).
+- Pin `kixel-ai/quest/.github/actions/setup-mbx@<sha>` to
+  `54e5e7a1a27cd1ede68b91d1ae99becb8fa6f0f3` or a verified descendant containing
+  `#1578` (do not use `flake.lock`'s older `005acfec` revision; if aligning
+  `flake.lock`, bump its `quest` input in the same PR).
 - Grant `id-token: write` in `permissions:` for `bench`, `v4l2`, `reference`,
   and `windows` (preserving `contents: read`, plus `actions: write` on `bench`
   and `windows` for inputs cache cleanup).

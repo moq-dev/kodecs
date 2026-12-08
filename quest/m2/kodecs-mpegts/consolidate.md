@@ -24,11 +24,11 @@ Settled (2026-12-07, `/quest-import` of
 
 Scope:
 
-1. **Single `ProgramClock`**: consolidate the 8 overlapping PCR/clock trackers
-   (`Demux::pcrs`, `Import::placement`, `Import::liveness`, `Import::mux_rate`,
-   `Health::clock`'s duplicate `mux_rate::Meter`, `si::Clock`, `Steps::clock`,
-   `Programs::clock` pure-TS counterparts) behind one monotonic 27 MHz
-   `ProgramClock` shared by placement, liveness, health, mux-rate, and SI.
+1. **Single `ProgramClock`**: consolidate `kodecs-mpegts`'s overlapping
+   PCR/clock trackers (`Demux::pcrs`, `Health`'s duplicate `mux_rate::Meter`,
+   `Steps::clock`, and the standalone `Placement`/`Liveness`/mux-rate/SI clock
+   state) behind one monotonic 27 MHz `ProgramClock` shared by placement,
+   liveness, health, mux-rate, and SI.
 2. **Single `Continuity` layer in `Demux`**: remove the 3 redundant per-packet
    `Continuity` copies (`Multiplex::continuity`, `SectionReassembler::continuity`,
    `step::Headers`), passing `Continuation` verdicts from `Demux`.
@@ -36,10 +36,12 @@ Scope:
    `PMT_error_2`, and per-PCR-PID checks out of per-program `Health` into
    `Demux`, eliminating counter-ownership handoff and `N+1` CRC warnings on
    shared PMT PIDs.
-4. **Single Annex-B NAL scan and cohesive module layout**: pass parsed NAL
-   slices from one shared Annex-B AU assembler into parameter-set handling and
-   `video_timing`, and organize modules cleanly (`framer`, `clock`, `psi`, `si`,
-   `pes`, `video`, `packetize`, `tstd`, `schedule`, etc.).
+4. **Single Annex-B NAL scan and cohesive module layout**: build the shared
+   Annex-B AU assembler on `kodecs_h264::split_annex_b` (already reused by
+   `kodecs-h265`) instead of keeping a third Annex-B start-code scanner, pass
+   parsed NAL slices into parameter-set handling and `video_timing`, and
+   organize modules cleanly (`framer`, `clock`, `psi`, `si`, `pes`, `video`,
+   `packetize`, `tstd`, `schedule`, etc.).
 5. **Single-owner table scheduling and unpadded/padded unification**: give
    `Schedule` sole ownership of periodic PAT/PMT/SI repetition on wire time with
    immutable `Arc<Laid>` table snapshots (removing dual `Psi` state mirroring),
