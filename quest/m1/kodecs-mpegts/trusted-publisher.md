@@ -1,0 +1,34 @@
+# [XS] crates.io trusts kodecs's release workflow for kodecs-mpegts
+
+## Goal
+
+`kodecs-mpegts` 0.1.0 is published on crates.io with a trusted publisher for
+`moq-dev/kodecs`, workflow `release.yml`, and environment `publish`, and its
+`release = false` entry in `.release-plz.toml` is removed so automatic releases
+publish future versions via OIDC rather than `CARGO_REGISTRY_TOKEN`.
+
+## Plan
+
+`kodecs-mpegts` lands with a `[[package]]` entry setting `release = false` in
+`.release-plz.toml` because crates.io Trusted Publishing cannot create a new
+crate. After the maintainer publishes `0.1.0` and configures the trusted
+publisher, delete that `.release-plz.toml` entry and update `README.md`'s
+`kodecs-mpegts` row to link crates.io. Once `cargo info kodecs-mpegts` resolves
+`0.1.0`, `moq-dev/moq`'s adoption quest unblocks.
+
+## Waiting
+
+- Maintainer (action): after `extract.md` lands, publish `kodecs-mpegts 0.1.0`
+  from the landed tree with a short-lived token, add its crates.io trusted
+  publisher (repository `moq-dev/kodecs`, workflow `release.yml`, environment
+  `publish`), and verify `cargo info kodecs-mpegts` resolves `0.1.0` and the
+  trusted publisher appears on the crate's Settings page. Then remove the
+  `release = false` entry from `.release-plz.toml`.
+
+## Required
+
+- [Extract kodecs-mpegts](/quest/m1/kodecs-mpegts/extract.md) - crate must land before publishing `0.1.0`
+
+## Closes
+
+- [#218](https://github.com/moq-dev/kodecs/issues/218)
