@@ -45,5 +45,8 @@ Implementation:
     kernels are added).
   - Add differential tests for `-0.0` and subnormals (matching C 1.6.1 bit for
     bit), plus `f32::INFINITY`, `f32::NEG_INFINITY`, and finite energy-overflow
-    frames such as `f32::MAX` (verifying the documented non-latching DTX
-    recovery behavior, and matching C 1.6.1 when DTX is off).
+    frames such as `f32::MAX` (verifying the documented non-latching DTX and
+    activity recovery behavior; because `peak_signal_energy` also feeds SILK's
+    VAD via `activity` even with DTX off, output after a non-finite-energy
+    frame follows the documented departure, and any C bit-exact check for those
+    streams is limited to CELT-only encoding with DTX off).
