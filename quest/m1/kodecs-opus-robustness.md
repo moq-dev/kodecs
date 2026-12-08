@@ -15,12 +15,14 @@ Implementation:
 - **Robustness fixes**:
   - Skip updating `self.state.peak_signal_energy` in
     `kodecs-opus/src/safe/encoder/mod.rs` when `compute_frame_energy(pcm)` is
-    non-finite, preventing `f32::INFINITY` from latching activity/DTX detection
-    permanently until `reset()` without altering behavior on loud finite inputs
-    (such as `f32::MAX`). Document this as a deliberate departure from C
-    libopus 1.6.1 in `kodecs-opus/README.md` (alongside the mono-latch
-    departure, to propose upstream), and scope the `f32::INFINITY` differential
-    test expectations to that documented departure.
+    non-finite, preventing any non-finite frame energy (whether from
+    `f32::INFINITY` / `f32::NEG_INFINITY` or from finite samples whose squared
+    `f32` sum overflows, such as `f32::MAX`) from latching activity/DTX
+    detection permanently until `reset()`, without altering behavior on finite
+    frames whose energy stays finite. Document this as a deliberate departure
+    from C libopus 1.6.1 in both `kodecs-opus/README.md` and
+    `kodecs-opus-harness/README.md` (alongside the mono-latch departure, to
+    propose upstream), and scope the differential test expectations accordingly.
   - Audit non-`_ovflw` ops (`smlabb`, `smultt`, `rshift_round`, `div32_varq`,
     `inverse32_varq`) in `kodecs-opus/src/safe/silk/fixed.rs` so hostile
     packets and `i32::MIN`/`0` operands never panic in debug/dev builds
@@ -41,6 +43,7 @@ Implementation:
     [kodecs-opus-simd-oracle.md](/quest/m1/kodecs-opus-simd-oracle.md) then
     transitions to the tolerance tier once non-bit-exact FMA/reassociated SIMD
     kernels are added).
-  - Add differential tests for `f32::MAX`, `-0.0`, and subnormals (matching C
-    1.6.1 bit for bit) plus `f32::INFINITY` / `f32::NEG_INFINITY` (verifying
-    the documented non-latching DTX behavior).
+  - Add differential tests for `-0.0` and subnormals (matching C 1.6.1 bit for
+    bit), plus `f32::INFINITY`, `f32::NEG_INFINITY`, and finite energy-overflow
+    frames such as `f32::MAX` (verifying the documented non-latching DTX
+    recovery behavior, and matching C 1.6.1 when DTX is off).

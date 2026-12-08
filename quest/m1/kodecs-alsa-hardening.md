@@ -3,8 +3,9 @@
 ## Goal
 
 Fix `kodecs-alsa`'s error-code negation overflow/truncation and silent poll-flag
-truncation, and expose `load_from(path)` so tests and NixOS callers do not
-depend on global initialization ordering.
+truncation, and define explicit `libasound` path loading (either handle-scoped
+or before the first probe with isolated test state) so tests and NixOS callers
+have predictable loader behavior.
 
 ## Plan
 

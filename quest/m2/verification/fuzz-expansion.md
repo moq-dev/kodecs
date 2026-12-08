@@ -40,7 +40,9 @@ Implementation:
   - Add an `h265_differential` fuzz target in `kodecs-h264-reference` (or a
     dedicated reference target) comparing `kodecs-h265` VPS/SPS/PPS/slice
     parsing against FFmpeg's HEVC parser, replaying regressions under
-    `just reference`.
+    `just reference`. Update the regression-replay comments in
+    `.github/workflows/fuzz.yml` and `justfile` to name `just reference`
+    alongside `just test` for FFmpeg-backed targets.
 - **`kodecs-vaapi` mocked decode fuzzer**:
   - Fuzz `kodecs-vaapi`'s H.264 and H.265 Annex B -> DPB/RPS/POC/pic-param/
     slice-param pipeline against the offline `VaApi` mock to catch panics and
