@@ -318,6 +318,96 @@ fn input_data_close() {
 	assert_eq!(connection.handle_input(now, Input::Timer), Close);
 }
 
+/// Opens a sender and sends `count` empty payloads, numbered from 2.
+fn send_payloads(count: u32) -> (DuplexConnection, Instant) {
+	let start = Instant::ZERO;
+	let mut config = new_connection(start);
+	config.settings.init_seq_num = SeqNumber(2);
+	let mut connection = DuplexConnection::new(config);
+	let mut now = start;
+	for _ in 0..count {
+		connection.handle_input(now, Input::Data(Some((start, Bytes::new()))));
+	}
+	for _ in 0..count {
+		now = now.saturating_add(SND);
+		assert_matches!(connection.handle_input(now, Input::Timer), SendPacket((Data(_), _)));
+	}
+	(connection, now)
+}
+
+fn full_ack(acked: u32, rtt: Duration, full_ack: FullAckSeqNumber) -> Packet {
+	Control(ControlPacket {
+		timestamp: TimeStamp::MIN,
+		dest_sockid: SocketId(2),
+		control_type: Ack(Acknowledgement::Full(
+			SeqNumber(acked),
+			AckStatistics {
+				rtt: Rtt::new(TimeSpan::saturating_from(rtt), TimeSpan::ZERO).unwrap(),
+				buffer_available: 10000,
+				packet_receive_rate: None,
+				estimated_link_capacity: None,
+				data_receive_rate: None,
+			},
+			full_ack,
+		)),
+	})
+}
+
+/// A sender reports the round trip its peer's latest accepted ACK carries, and a duplicate of
+/// the last full ACK, accepted without being applied, leaves it.
+#[test]
+fn the_sender_reports_the_peer_round_trip() {
+	let (mut connection, now) = send_payloads(2);
+	assert_eq!(connection.statistics().tx_average_rtt, None);
+
+	for (acked, rtt, full, reported) in [
+		(3, 40, FullAckSeqNumber::INITIAL, 40),
+		(4, 50, FullAckSeqNumber::INITIAL + 1, 50),
+		(4, 70, FullAckSeqNumber::INITIAL + 1, 50),
+	] {
+		let packet = full_ack(acked, rtt * MILLIS, full);
+		assert_matches!(
+			connection.handle_input(now, Input::Packet(Ok((packet, remote_addr())))),
+			SendPacket((
+				Control(ControlPacket {
+					control_type: Ack2(_),
+					..
+				}),
+				_
+			))
+		);
+		assert_eq!(connection.statistics().tx_average_rtt, Some(reported * MILLIS));
+	}
+}
+
+/// Retransmissions count when they leave the output queue, as `tx_data` does, so a snapshot
+/// taken while some wait in it still splits `tx_data` into new and retransmitted packets.
+#[test]
+fn queued_retransmissions_are_not_counted_yet() {
+	let (mut connection, now) = send_payloads(3);
+	let nak = Control(ControlPacket {
+		timestamp: TimeStamp::MIN,
+		dest_sockid: SocketId(2),
+		control_type: Nak((SeqNumber(2)..SeqNumber(5)).into()),
+	});
+	connection.handle_input(now, Input::Packet(Ok((nak, remote_addr()))));
+	assert_matches!(
+		connection.handle_input(now.saturating_add(3 * SND), Input::Timer),
+		SendPacket((
+			Data(DataPacket {
+				retransmitted: true,
+				..
+			}),
+			_
+		))
+	);
+	let stats = connection.statistics();
+	assert_eq!(stats.tx_data, 4);
+	assert_eq!(stats.tx_unique_data, 3);
+	assert_eq!(stats.tx_retransmit_data, 1);
+	assert_eq!(stats.tx_retransmit_bytes, stats.tx_bytes / 4);
+}
+
 /// A driver with no room for released data isn't woken by a message waiting for that room.
 #[test]
 fn a_full_driver_sleeps_through_a_waiting_message() {

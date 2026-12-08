@@ -6,7 +6,7 @@ use std::{str, time::Duration};
 
 use crate::Instant;
 
-use crate::{connection::Input, options::*};
+use crate::{connection::Input, options::*, packet::Packet};
 use rand::{SeedableRng, distr::Bernoulli, rngs::StdRng};
 use rand_distr::Normal;
 use tracing::{info, trace};
@@ -40,11 +40,17 @@ fn do_lossy_test(seed: u64, count: usize) {
 	let mut next_data = 0i32;
 	let mut dropped = 0i32;
 	let mut received = 0i32;
+	let mut retransmitted_bytes = 0;
 	loop {
 		let sender_next_time = if sender.is_open() {
 			assert_eq!(sender.next_data(now), None);
 
 			while let Some(packet) = sender.next_packet(now) {
+				if let (Packet::Data(data), _) = &packet
+					&& data.retransmitted
+				{
+					retransmitted_bytes += data.wire_size() as u64;
+				}
 				match simulation.next_packet_schedule(now) {
 					Some(release_at) => network.send(release_at, packet),
 					None => trace!("Dropping {:?}", packet),
@@ -112,6 +118,24 @@ fn do_lossy_test(seed: u64, count: usize) {
 
 	assert_ne!(received, 0);
 	assert!(dropped < 15, "Expected less than 15 drops, got {dropped}");
+
+	// Each side reports the round trip its role measures, and none the other way: the receiver
+	// times ACK to ACK2, the sender reads the estimate each ACK carries, so the two agree. This
+	// simulation's ACK2 samples average about 30 ms against a 40 ms two-way mean, so the bound is
+	// the link's span rather than its mean.
+	let (sent, got) = (sender.statistics(), receiver.statistics());
+	let (tx, rx) = (sent.tx_average_rtt.unwrap(), got.rx_average_rtt.unwrap());
+	assert!(tx.abs_diff(rx) < Duration::from_millis(5), "{tx:?} against {rx:?}");
+	for rtt in [tx, rx] {
+		assert!(
+			delay_mean < rtt && rtt < 2 * delay_mean + Duration::from_millis(10),
+			"{rtt:?}"
+		);
+	}
+	assert_eq!((sent.rx_average_rtt, got.tx_average_rtt), (None, None));
+	// A 6% loss makes the sender repeat packets, and it counts every repeated byte it put out.
+	assert_ne!(retransmitted_bytes, 0);
+	assert_eq!(sent.tx_retransmit_bytes, retransmitted_bytes);
 }
 
 #[test]

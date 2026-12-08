@@ -112,6 +112,9 @@ pub struct SocketStatistics {
 	/// Wire bytes for [`Self::rx_data`].
 	pub rx_bytes: u64, // byteRecvTotal
 
+	/// Wire bytes for [`Self::tx_retransmit_data`], counted as each retransmission is sent.
+	pub tx_retransmit_bytes: u64, // byteRetransTotal
+
 	/// Wire bytes for [`Self::rx_unique_data`].
 	pub rx_unique_bytes: u64, // byteRecvUniqueTotal
 
@@ -149,6 +152,18 @@ pub struct SocketStatistics {
 	/// A packet can be acknowledged, but not yet ready to play. This range includes all packets
 	/// regardless of whether they are ready to play or not.
 	pub rx_acknowledged_time: Duration, // msRcvBuf
+
+	/// The peer receiver's smoothed round-trip time, as its latest accepted ACK carries it.
+	///
+	/// Until the peer takes a sample of its own, this is its starting guess: libsrt's is the
+	/// handshake's round trip, at most 100 ms. `None` until an ACK carrying one is accepted.
+	pub tx_average_rtt: Option<Duration>, // msRTT
+
+	/// The receiver's smoothed round-trip time, measured from each ACK to its ACK2.
+	///
+	/// It starts from the first sample, not the handshake's guess. `None` until the first ACK2
+	/// arrives.
+	pub rx_average_rtt: Option<Duration>, // msRTT
 
 	/// Arrivals with sequence numbers behind the start of the receive buffer, including
 	/// retransmissions of packets already released or skipped.
