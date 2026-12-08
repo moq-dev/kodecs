@@ -39,8 +39,10 @@ Implementation:
 - **Wire-protocol correctness**:
   - Decode any non-zero AMF0 boolean byte as `true` per AMF0 §2.3
     (`kodecs-rtmp/src/amf0/deserialization.rs`).
-  - Strip the leading `0x00` format byte for AMF3 Data (type 15) as type 17
-    already does (`kodecs-rtmp/src/messages/message_payload.rs`).
+  - Keep leading-zero stripping in `MessagePayload::amf0()` reserved for
+    type 17 (leaving type-15 AMF3 data routing to
+    [kodecs-rtmp-raw-data.md](/quest/m1/kodecs-rtmp-raw-data.md) so AMF3 bytes
+    are not silently relayed as AMF0).
   - Send `StreamBegin` on `message_stream_id = 0` per RTMP §6.2 and before
     `NetStream.Play.Reset` (`kodecs-rtmp/src/sessions/server/mod.rs`).
   - Read `closeStream`'s stream ID from the chunk header's `message_stream_id`

@@ -25,15 +25,21 @@ Implementation:
 
 - Add `decode` and `encode` features (both in `default`) to
   `kodecs-h264/Cargo.toml`, keeping `syntax` (including `BitReader`,
-  `escape`/`unescape`/`unescape_prefix`, `split_annex_b`) always enabled. Verify
-  `cargo check -p kodecs-h264 --no-default-features` and
-  `cargo test -p kodecs-h264 --no-default-features` pass cleanly alongside
-  `--all-features`.
+  `escape`/`unescape`/`unescape_prefix`, `split_annex_b`) always enabled. Gate
+  `kodecs-h264/src/fuzz.rs`'s `crate::decode` re-export behind
+  `#[cfg(feature = "decode")]`, and add `cargo check -p kodecs-h264 --no-default-features`
+  (and `-p kodecs-h265`) to `just check` so CI catches syntax-only regressions
+  that workspace feature unification would otherwise hide.
 - Update `kodecs-h265/Cargo.toml` to depend on `kodecs-h264` with
   `default-features = false`.
 - Replace `usize::MAX` in `kodecs-h265/src/nal.rs` and `kodecs-h265/src/bits.rs`
   with caller-supplied `max_bytes` budgets on `Nalu::next` / `Nalu::parse` /
   `Parser`, mirroring `kodecs-h264`.
+- Update the in-workspace caller `kodecs-vaapi` (`kodecs-vaapi/Cargo.toml` and
+  `kodecs-vaapi/src/decode/h265.rs`) in the same PR: pass a real byte budget
+  into `Parser` creation/reset and enforce that budget before `kodecs-vaapi`'s
+  own Annex B splitter starts scanning an access unit (note any follow-up bump
+  for `moq-dev/moq`).
 - Validate SPS dimensions against level limits (`max_luma_ps`) in addition to
   `MAX_DIMENSION`.
 - Replace the bit-by-bit scan in `kodecs-h265/src/bits.rs`

@@ -26,15 +26,19 @@ Implementation:
   `--newtype-enum` or `--constified-enum-module` for `NVENCSTATUS` so unknown
   driver status codes cannot cause enum UB through `sys`, and delete the 19
   function-pointer `transmute`s in `kodecs-nvenc/src/safe/api.rs`.
-- **`NeedMoreInput` buffer leak**: in `kodecs-nvenc/src/safe/session.rs`, do
-  not wrap `NV_ENC_ERR_NEED_MORE_INPUT` inside `Ok(Submission)` where
-  `Submission::finish()` fails `output.lock()` and abandons both input and
-  output buffers; return buffers cleanly.
+- **`NeedMoreInput` buffer ownership**: `NV_ENC_ERR_NEED_MORE_INPUT` means the
+  driver accepted the input picture and needs more input before producing
+  output. In `kodecs-nvenc/src/safe/session.rs`, do not wrap
+  `NV_ENC_ERR_NEED_MORE_INPUT` inside `Ok(Submission)` where
+  `Submission::finish()` fails `output.lock()` and abandons buffers, and do not
+  hand either buffer back to the caller prematurely; retain both buffers in the
+  session until completion or confirmed teardown.
 - **`Session::reconfigure` drift**: compute `vbvBufferSize` / `averageBitRate`
   from stored target parameters rather than rescaling already-truncated integer
   `config` fields on every retune call.
 - **Loader cleanup**: store `Library` in a `OnceLock` beside the function table
-  in `kodecs-nvenc/src/loader.rs` (instead of `Box::leak`) and preserve
-  `dlerror()` via `Error::source`.
+  in `kodecs-nvenc/src/loader.rs` (instead of `Box::leak`) and include
+  `libloading`'s `Error::source` detail in `LoadError`'s message while keeping
+  `libloading` out of the public API (as `kodecs-alsa/src/loader.rs` does).
 - Cover each fix with offline mocked-vtable tests in `just ci` (and check
   `just nvidia` if an NVIDIA host is available).

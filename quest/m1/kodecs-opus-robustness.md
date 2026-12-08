@@ -13,9 +13,14 @@ ranges in `kodecs-opus-harness`, and run full harness suites across both
 Implementation:
 
 - **Robustness fixes**:
-  - Run the NaN/non-finite input sanitizer before `compute_frame_energy(pcm)`
-    in `kodecs-opus/src/safe/encoder/mod.rs` so `f32::INFINITY` cannot
-    permanently latch `self.state.peak_signal_energy` to `+inf` until `reset()`.
+  - Skip updating `self.state.peak_signal_energy` in
+    `kodecs-opus/src/safe/encoder/mod.rs` when `compute_frame_energy(pcm)` is
+    non-finite, preventing `f32::INFINITY` from latching activity/DTX detection
+    permanently until `reset()` without altering behavior on loud finite inputs
+    (such as `f32::MAX`). Document this as a deliberate departure from C
+    libopus 1.6.1 in `kodecs-opus/README.md` (alongside the mono-latch
+    departure, to propose upstream), and scope the `f32::INFINITY` differential
+    test expectations to that documented departure.
   - Audit non-`_ovflw` ops (`smlabb`, `smultt`, `rshift_round`, `div32_varq`,
     `inverse32_varq`) in `kodecs-opus/src/safe/silk/fixed.rs` so hostile
     packets and `i32::MIN`/`0` operands never panic in debug/dev builds
@@ -28,8 +33,14 @@ Implementation:
   - Expose `final_range(&self) -> u32` on `Decoder` and `Encoder` (matching
     `OPUS_GET_FINAL_RANGE`) and verify every RFC 8251 `.bit` packet's recorded
     `final_range` in `kodecs-opus-harness/src/vectors.rs`.
-  - Add a test/harness toggle to force `Isa::BASELINE` vs `Isa::detect()`, and
-    assert bit-exact parity between both across `decode.rs`, `encode.rs`,
-    `encode_random.rs`, `random.rs`, and `vectors.rs`.
-  - Add differential tests for `f32::INFINITY`, `f32::NEG_INFINITY`, `-0.0`,
-    subnormals, and `f32::MAX` encoder inputs against C libopus 1.6.1.
+  - Add a test/harness toggle to force `Isa::BASELINE` vs `Isa::detect()`,
+    checking the scalar tier (`Isa::BASELINE`) bit for bit against C
+    `Build::Scalar` across `decode.rs`, `encode.rs`, `encode_random.rs`,
+    `random.rs`, and `vectors.rs`, and checking `Isa::detect()` against
+    `Isa::BASELINE` for today's bit-exact AVX2 kernels (which
+    [kodecs-opus-simd-oracle.md](/quest/m1/kodecs-opus-simd-oracle.md) then
+    transitions to the tolerance tier once non-bit-exact FMA/reassociated SIMD
+    kernels are added).
+  - Add differential tests for `f32::MAX`, `-0.0`, and subnormals (matching C
+    1.6.1 bit for bit) plus `f32::INFINITY` / `f32::NEG_INFINITY` (verifying
+    the documented non-latching DTX behavior).

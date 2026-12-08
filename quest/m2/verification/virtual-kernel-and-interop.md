@@ -18,7 +18,8 @@ Implementation:
 
 - **Virtual-kernel ALSA (`just alsa` + Nightly job)**:
   - Mirror `just v4l2` / `vivid`: load kernel `snd-dummy` and `snd-aloop` in
-    Nightly (`modprobe snd-dummy snd-aloop`) and add `#[ignore = "requires snd-aloop"]`
+    Nightly (`sudo modprobe -a snd-dummy snd-aloop`) and add
+    `#[ignore = "requires snd-aloop"]`
     tests exercising real playback/capture loopback, `Card`/`Ctl`/`DeviceIter`
     enumeration, `HwParams`/`SwParams` negotiation, `poll::Descriptors`, xrun
     recovery (`recover`/`try_recover`), and `htstamp` timestamps.

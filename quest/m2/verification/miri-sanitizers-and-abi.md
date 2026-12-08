@@ -28,11 +28,16 @@ Implementation:
   `pipewire` daemon (`kodecs-pipewire`), `vivid` (`kodecs-v4l`), and `null`
   ALSA PCM (`kodecs-alsa`), catching C-heap leaks and callback UAFs.
 - **Restore bindgen ABI layout tests**: drop `--no-layout-tests` from
-  `kodecs-alsa/bindgen.sh`, `kodecs-pipewire/bindgen.sh`,
-  `kodecs-v4l/src/sys/bindgen.sh`, and `kodecs-vaapi/bindgen.sh`, gating the
-  generated layout tests under `#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]`
-  (matching `kodecs-nvenc/src/sys/mod.rs`) so `just test` checks struct sizes
-  and field offsets on Linux x86_64.
+  `kodecs-alsa/bindgen.sh`, `kodecs-pipewire/bindgen.sh`, and
+  `kodecs-v4l/src/sys/bindgen.sh`, gating generated layout tests under
+  `#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]` (and note
+  that `kodecs-nvenc/src/sys/linux_sys/` currently gates its layout tests on
+  `#[cfg(target_os = "linux")]`). For `kodecs-vaapi/bindgen.sh`, keep the
+  x86_64 vs i686 dual-arch parity diff clean by generating layout tests from
+  the wide (x86_64) pass only and appending them behind the x86_64 Linux test
+  gate after the merge check. Update `kodecs-vaapi/README.md`,
+  `kodecs-v4l/README.md`, and `kodecs-v4l/src/sys/mod.rs` to reflect the
+  Linux x86_64 layout-test gate.
 - **Wire `cargo-semver-checks` in Nightly**: `flake.nix` already installs
   `cargo-semver-checks`, but nothing runs it. Add a Nightly step (and `just`
   recipe) checking every published crate against its last crates.io release so

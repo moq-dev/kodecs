@@ -13,10 +13,11 @@ Implementation:
 
 - **Listener and wire DoS fixes**:
   - In `kodecs-srt/src/listener/mod.rs`, only retire replaced sessions that
-    reached `Open` or `Rejecting` (matching `remove_session`), stopping a
-    single UDP socket from inserting unbounded entries into `self.retired` for
-    120s; cap active sessions or bound `retired` explicitly and strengthen
-    `assert_bounded`.
+    reached `Open` or `Rejecting` (matching `remove_session`), and bound
+    `self.retired` independently of live sessions so repeated rejected
+    handshakes for distinct caller identities on the same address cannot grow
+    `retired` unboundedly; require admission to account for still-valid
+    retirement records and strengthen `assert_bounded`.
   - Cap each NAK `CompressedLossList` in
     `kodecs-srt/src/protocol/receiver/buffer.rs` to `max_payload_size` so loss
     reports never exceed MSS/MTU.
@@ -32,9 +33,11 @@ Implementation:
   - Prevent 2-rotation-old KM packet replay from overwriting the active key in
     `kodecs-srt/src/protocol/encryption/stream.rs`, and zeroize plaintext keys,
     KEKs, passphrases, and unwrap scratch buffers on drop/rotation.
-  - Call `synchronize_clock` on data packets (not only control packets) in
-    `kodecs-srt/src/connection/mod.rs`, and pass `ConnectionSettings::rtt` from
-    the handshake into `Sender`, `Receiver`, and `Timers`.
+  - Keep clock-offset drift sampling on control timestamps (avoiding media
+    queuing and retransmission delay from distorting drift), track the 32-bit
+    timestamp epoch separately if data traffic needs to advance it, and pass
+    `ConnectionSettings::rtt` from the handshake into `Sender`, `Receiver`, and
+    `Timers`.
   - Include `statistics` and `Output::keepalive` in `Timers::next_timer`, and
     expose `MultiplexListener::next_timer(&self, now: Instant) -> Instant`.
   - Fix `TimeSpan`, `Timer::elapsed_periods` (`u128 -> u32` truncation and idle

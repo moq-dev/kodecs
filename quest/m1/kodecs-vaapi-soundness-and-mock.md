@@ -32,7 +32,9 @@ Implementation:
   - Pass `--dynamic-link-require-all` in `kodecs-vaapi/bindgen.sh` (or return a
     typed error for optional symbols) so missing `libva` symbols fail at load
     instead of panicking at call time, and replace `&'static str` load errors
-    with a typed `LoadError` preserving `dlerror()` via `Error::source`.
+    with a typed `LoadError` that includes `libloading`'s `Error::source`
+    detail in its message while keeping `libloading` out of the public API (as
+    `kodecs-alsa/src/loader.rs` does).
   - Call `vaTerminate(display)` when `vaInitialize` fails in
     `kodecs-vaapi/src/display.rs` so probing non-VA-API render nodes does not
     leak `VADisplayContext`.

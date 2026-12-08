@@ -21,8 +21,11 @@ Settled (2026-12-07, `/quest-plan`):
 Implementation:
 
 - **Two-tier oracle in `kodecs-opus-harness`**:
-  - Keep the scalar path selectable for differential verification against
-    `Build::Scalar` (exact bit-for-bit PCM and packet parity).
+  - Keep the scalar path (`Isa::BASELINE`) selectable for exact bit-for-bit
+    differential verification against `Build::Scalar` across all harness suites,
+    and transition `kodecs-opus-robustness.md`'s temporary bit-exact
+    `Isa::detect() == Isa::BASELINE` assertions to the tolerance tier below
+    once non-bit-exact FMA/reassociated SIMD kernels are introduced.
   - Tighten `kodecs-opus-harness/tests/simd.rs` beyond its current 60 dB
     clean-decode check: verify clean float SIMD decode at high SNR (target
     >= 120 dB vs `Build::Scalar`), exact `final_range` and `opus_compare` on
@@ -37,9 +40,10 @@ Implementation:
     route `encoder/mlp.rs` (`gemm_accum`) through `Isa::run`.
   - Hoist per-band scratch buffers out of `bands::quant_all_bands` and track
     written lengths in `celt/coder.rs`'s `Snapshot` instead of zeroing ~7.5 KB
-    per band; defer the 4.2 KB `nsq::State` clone and 1,275 B `ec_buf_copy`
-    zeroing in `silk/encoder/frame.rs` until VBR needs a second iteration or
-    CBR is active.
+    per band; keep the pre-pass `ch.nsq` checkpoint in
+    `silk/encoder/frame.rs` (since pass 0 mutates `ch.nsq` before checking the
+    bit budget) and defer only the 1,275 B `ec_buf_copy` candidate output
+    scratch space until a retry or CBR needs it.
 - **Per-kernel `swole` microbenchmarks**:
   - Add microbenchmarks for `mdct` (forward/backward), `fft`, `pitch_xcorr`,
     `pvq_search`, `nsq_del_dec`, `resampler`, `comb_filter`, and `gemm_accum`

@@ -37,16 +37,19 @@ Implementation:
   `Stream::set_error_cstr` (`kodecs-pipewire/src/stream/mod.rs`) from
   `&mut self` to `&self` so `StreamRc` callers can invoke them (matching every
   other `Stream` method).
-- **Loader errors and docs**: preserve `dlerror()` via
-  `std::error::Error::source` in `kodecs-pipewire/src/loader.rs` (matching
-  `kodecs-alsa/src/loader.rs`), and fix the stale doc comment in
+- **Loader errors and docs**: include `libloading`'s `Error::source` detail in
+  `LoadError`'s message while keeping `libloading` out of the public API (as
+  `kodecs-alsa/src/loader.rs` does), and fix the stale doc comment in
   `kodecs-pipewire/src/lib.rs` claiming `load` takes a path (or expose
   `load_from(path)`).
 - **Defensive FFI bounds**: check `values.len()` fits `u32` in
-  `Stream::set_control`, and return `None`/`Result` instead of panicking on
-  interior NUL bytes in safe wrappers (`Properties::get`, `PropertiesBox`,
+  `Stream::set_control`; validate that `pw_main_loop_get_loop` returns a
+  non-null pointer during `MainLoop` construction before calling
+  `teardown::add_hook` (keeping `MainLoop::loop_()` and `AsRef<Loop>`
+  infallible); and return `None`/`Result` instead of panicking on interior NUL
+  bytes in safe wrappers (`Properties::get`, `PropertiesBox`,
   `Metadata::set_property`, `CoreRc::create_object`, `StreamRc::new`) and NULL
-  `Data::chunk` / `MainLoop::loop_`.
+  `Data::chunk`.
 
 ## Hosts
 

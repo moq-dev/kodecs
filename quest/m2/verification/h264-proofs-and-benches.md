@@ -37,8 +37,10 @@ Implementation:
     `just ci`.
 - **Cross-kernel conformance & `kernels` fuzzer throughput**:
   - Expose a test-only `mc::Set` selector on `Decoder` so conformance tests
-    exercise every available set (`Scalar`, `Portable`, `Intrinsics`, `Asm`)
-    and assert bit-exact equality instead of testing only `Kernels::detect()`.
+    exercise every `mc::Set` variant supported on the host (`Scalar`,
+    `Intrinsics`, `Asm`, plus any portable set added by
+    [H.264 decoder speed](/quest/m1/kodecs-h264/decoder/speed.md)) and assert
+    bit-exact equality instead of testing only `Kernels::detect()`.
   - Reuse guard-page mappings inside `Guarded` in
     `kodecs-h264/fuzz/fuzz_targets/kernels.rs` when the buffer size fits,
     avoiding 3x `munmap`/`sysconf`/`mmap`/`mprotect` syscalls per fuzz

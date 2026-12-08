@@ -16,8 +16,12 @@ Implementation:
 - Use `poll::Flags::from_bits_retain` instead of `from_bits_truncate` in
   `kodecs-alsa/src/pcm.rs` so unknown `POLL*` bits returned by
   `snd_pcm_poll_descriptors_revents` are not silently dropped.
-- Expose `load_from(path)` in `kodecs-alsa/src/loader.rs` and eliminate the
-  `KODECS_LIBASOUND` test-ordering hazard in `pcm::tests`.
+- Define explicit library path selection cleanly in `kodecs-alsa/src/loader.rs`:
+  since the process-wide `OnceLock` caches the first load (including a failed
+  default soname lookup), either scope explicit path loading to handles that
+  use it, or document first-use-only `load_from(path)` selection that rejects
+  conflicting later paths and isolates loader state in `pcm::tests` so
+  `KODECS_LIBASOUND` is never sensitive to test execution order.
 - Add unit tests for `MIN` error codes, poll flag retention, and loader errors
   (exercised in `just ci`).
 

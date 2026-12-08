@@ -3,15 +3,16 @@
 ## Goal
 
 Close the highest-risk fuzzing blind spots across the workspace and wire every
-new target into `.github/workflows/fuzz.yml` (with regression replay in
-`just test`).
+new target into `.github/workflows/fuzz.yml`, replaying default-shell
+regressions in `just test` and FFmpeg-backed regressions in `just reference`.
 
 ## Plan
 
 Settled (2026-12-07, `/quest-plan`):
 
-- ✅ Run all new fuzz targets in Nightly (`fuzz.yml`) while replaying committed
-  regressions in `just test` (keeping `just ci` fast).
+- ✅ Run all new fuzz targets in Nightly (`fuzz.yml`), replaying default-shell
+  regressions in `just test` and FFmpeg-backed regressions in `just reference`
+  (keeping `just ci` fast and free of reference dependencies).
 
 Implementation:
 
@@ -30,13 +31,16 @@ Implementation:
     `set_gain()` including `i16::MAX`, packet-0 loss, short `pcm` buffers, and
     7.1/8ch multistream mappings.
 - **`kodecs-h264` encoder & `kodecs-h265` differential fuzzing**:
-  - Add an `h264_encode` fuzz target (random dimensions including odd and
-    non-multiple-of-16, QPs `0..=51`, strides, high-entropy noise triggering
-    `I_PCM`) asserting clean decode and identical reconstruction in both
-    `kodecs_h264::Decoder` and strict FFmpeg.
+  - Add an `h264_encode` fuzz target (random dimensions, QPs `0..=51`, strides,
+    high-entropy noise triggering `I_PCM`): assert clean error rejection for
+    odd widths or heights (invalid for 4:2:0 cropping) and assert clean decode
+    and identical reconstruction in both `kodecs_h264::Decoder` and strict
+    FFmpeg for valid even sizes (including non-multiples of 16). Replay its
+    FFmpeg-backed regressions under `just reference`.
   - Add an `h265_differential` fuzz target in `kodecs-h264-reference` (or a
     dedicated reference target) comparing `kodecs-h265` VPS/SPS/PPS/slice
-    parsing against FFmpeg's HEVC parser.
+    parsing against FFmpeg's HEVC parser, replaying regressions under
+    `just reference`.
 - **`kodecs-vaapi` mocked decode fuzzer**:
   - Fuzz `kodecs-vaapi`'s H.264 and H.265 Annex B -> DPB/RPS/POC/pic-param/
     slice-param pipeline against the offline `VaApi` mock to catch panics and
