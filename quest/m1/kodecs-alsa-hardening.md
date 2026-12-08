@@ -1,0 +1,26 @@
+# [XS] Fix kodecs-alsa error overflow, poll flag truncation, and loader path
+
+## Goal
+
+Fix `kodecs-alsa`'s error-code negation overflow/truncation and silent poll-flag
+truncation, and expose `load_from(path)` so tests and NixOS callers do not
+depend on global initialization ordering.
+
+## Plan
+
+Implementation:
+
+- Fix `acheck!` and `Error::from_code` (`kodecs-alsa/src/error.rs`) so
+  `i32::MIN` / `c_long::MIN` cannot panic on negation and 64-bit
+  `snd_pcm_sframes_t` error values are not silently truncated before checking.
+- Use `poll::Flags::from_bits_retain` instead of `from_bits_truncate` in
+  `kodecs-alsa/src/pcm.rs` so unknown `POLL*` bits returned by
+  `snd_pcm_poll_descriptors_revents` are not silently dropped.
+- Expose `load_from(path)` in `kodecs-alsa/src/loader.rs` and eliminate the
+  `KODECS_LIBASOUND` test-ordering hazard in `pcm::tests`.
+- Add unit tests for `MIN` error codes, poll flag retention, and loader errors
+  (exercised in `just ci`).
+
+## Hosts
+
+- linux - ALSA is Linux-only
