@@ -152,8 +152,8 @@ jobs:
             max-jobs = auto
 
       - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        id: mbx
         with:
-          version: 2.0.0
           backend: local
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
@@ -210,8 +210,8 @@ jobs:
         if: github.event_name == 'schedule'
         with:
           path: ~/.cache/mbx/actions
-          key: bench-mbx-2.0.0-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: bench-mbx-2.0.0-${{ runner.os }}-${{ runner.arch }}-
+          key: bench-mbx-${{ steps.mbx.outputs.mbx-version }}-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: bench-mbx-${{ steps.mbx.outputs.mbx-version }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Benchmark both trees on this runner
         shell: bash
