@@ -22,5 +22,5 @@ Implementation guidance:
 
 ## Related
 
-- [Adopt quest.toml content-addressed task caching](/quest/m0/quest-toml-task-cache.md) - skips unchanged queue tasks
+- [Adopt quest.toml content-addressed task caching](/quest/m1/quest-toml-task-cache.md) - skips unchanged queue tasks
 - [Audit build and CI cost](/quest/m2/audit-cost.md) - cost audit tracking merge-queue latency

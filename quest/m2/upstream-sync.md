@@ -10,8 +10,13 @@ implementations are filed as quests or issues.
 
 ## Plan
 
-Recurs once per MoQ release cycle: recreate this quest after each run with a
-`Scheduled` date about two months out.
+Settled (2026-12-10, `/quest-plan` backlog audit):
+
+- ✅ Move from `m1` to `m2` alongside the other recurring scheduled audits
+  (rejected: keeping a February 2027 recurring quest in `m1`).
+
+Recurs once per MoQ release cycle: recreate this quest in `m2` after each run
+with a `Scheduled` date about two months out.
 
 Each run, for every row below:
 

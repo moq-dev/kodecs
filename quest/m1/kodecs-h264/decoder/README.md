@@ -4,10 +4,13 @@
 
 kodecs-h264 decodes progressive 8-bit 4:2:0 H.264 up to High profile and passes the
 conformance streams in scope, with the [root goal's](/quest/m1/kodecs-h264/README.md) safety
-proofs holding throughout. Its own work, once every child lands: settle the
-public API, a `Decoder` that takes NAL units (or parts of them) and returns
-frames or a typed error. Then present the maintainer with whether moq-video
-should replace OpenH264's decoder with it, with benchmark numbers.
+proofs holding throughout. `Decoder::unit` already returns a `Decoding` handle
+for whole or partial NAL units. `next_picture` yields the decoded pictures, and
+the handle returns typed errors from `push` and `finish`.
+Once the remaining decoder work lands, review that API and present the
+maintainer with benchmark numbers and a recommendation on replacing OpenH264's
+decoder in moq-video. [Streaming API](https://github.com/moq-dev/kodecs/pull/176) ·
+[High-profile decoding](https://github.com/moq-dev/kodecs/pull/195)
 
 ## Plan
 

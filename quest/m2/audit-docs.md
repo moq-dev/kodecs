@@ -15,13 +15,14 @@ guide has moved. Use the existing `just check` and `just test` for rustdoc and
 doctests. For a missing-docs inventory, count handwritten exports separately
 from generated bindings.
 
+Settled (2026-12-10, `/quest-plan` backlog audit):
+
+- ✅ Run by schedule without gating on all of `m1` (rejected: keeping the `m1`
+  milestone gate).
+
 ## Audit
 
 - docs
-
-## Required
-
-- [m1](/quest/m1/README.md) - audit after the current milestone's changes land
 
 ## Scheduled
 

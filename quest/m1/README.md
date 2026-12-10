@@ -2,4 +2,4 @@
 
 ## Goal
 
-Everything not urgent: improvements, upstream syncs, and audits.
+Next priority work: crate fixes, CI speedups, first publishes and extractions (such as `kodecs-mpegts`), and `kodecs-h264`'s decoder. Recurring audits and upstream syncs live in `m2`.
