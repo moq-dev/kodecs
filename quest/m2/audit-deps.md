@@ -7,11 +7,17 @@ Run the `deps` audit: `quest audit deps` prints what it checks, what each findin
 ## Plan
 
 Baseline: 2026-11-30. Compare Cargo releases against the resolved versions in
-`Cargo.lock` and check the standalone H.264 and RTMP fuzz manifests separately.
+`Cargo.lock` and check the standalone `*/fuzz/Cargo.toml` and
+`kodecs-h264/verify/Cargo.toml` manifests separately.
 Use GitHub tag SHAs to compare workflow pins. Leave libopus, the NVIDIA Video
 Codec SDK, and every forked upstream to
-[upstream-sync](/quest/m1/upstream-sync.md). Compare the Rust build pin with moq-dev/moq's for shared
+[upstream-sync](/quest/m2/upstream-sync.md). Compare the Rust build pin with moq-dev/moq's for shared
 mbx artifacts, and treat the published crates' Rust floor as a separate check.
+
+Settled (2026-12-10, `/quest-plan` backlog audit):
+
+- ✅ Run by schedule without gating on all of `m1` (rejected: keeping the `m1`
+  milestone gate).
 
 ## Audit
 
@@ -20,7 +26,3 @@ mbx artifacts, and treat the published crates' Rust floor as a separate check.
 ## Scheduled
 
 - 2026-12-07
-
-## Required
-
-- [Milestone 1](/quest/m1/README.md) - finish the first round of audits and codec work before the next dependency audit

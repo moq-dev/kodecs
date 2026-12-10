@@ -12,24 +12,25 @@ Baselines and exclusions from the 2026-11-30 run:
   `kodecs-v4l/src/sys/`). kodecs-opus's c2rust modules are gone: audit its safe
   1.6.1 port, which keeps libopus's operation order for bit-exactness. kodecs-h264's derived `parser.rs`, `write.rs`, and `bits.rs` are gone;
   audit the `syntax` module that replaced them.
-- Every crate now passes `clippy -D warnings` and `rustdoc -D warnings` without
-  a crate-wide allow; the remaining suppressions are the bindgen modules'.
-  Re-check each by dropping it and re-linting.
+- The first run removed crate-wide lint opt-outs. Check the current handwritten
+  lint exceptions as well as the generated binding modules' exceptions by
+  dropping them and re-linting.
 - Check public items against moq-dev/moq's actual usage (`gh search code --repo
-  moq-dev/moq kodecs_<crate>`, or the `quest/m2/kodecs/*` branches while a crate's
-  switch is unmerged) before calling them dead; moq formats kodecs errors with
-  `{e:?}` and rarely matches variants.
+  moq-dev/moq kodecs_<crate>`). Check any open MoQ adoption PR for a crate whose
+  switch has yet to land. MoQ usually formats kodecs errors with `{e:?}` and
+  rarely matches variants.
 - Kept on purpose: kodecs-nvenc's `ResourceApi`, `CompletionDriver`, and
   `same_session` test seams (each has fake-driver tests), and kodecs-rtmp's
   unverified handshake packet 2 (Flash players fail the check).
 
+Settled (2026-12-10, `/quest-plan` backlog audit):
+
+- ✅ Run by schedule without gating on all of `m1` (rejected: keeping the `m1`
+  milestone gate, which holds this audit behind multi-month decoder work).
+
 ## Audit
 
 - code
-
-## Required
-
-- [m1](/quest/m1/README.md) - the next run follows m1's work
 
 ## Scheduled
 

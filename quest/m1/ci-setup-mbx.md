@@ -41,8 +41,10 @@ Implementation guidance:
   Linux jobs, `flake.nix`'s `shellHook` already puts `$(dirname "$shim")` ahead
   of Nix's Cargo; on `windows`, verify `cargo` resolves to the mbx shim ahead of
   `rustup`'s `~/.cargo/bin`.
-- Leave `.github/workflows/queue-build.yml` (`[self-hosted, public]`,
-  `backend: local`, which `setup-mbx` refuses), `.github/workflows/release.yml`
+- Leave `.github/workflows/queue-build.yml` (`[self-hosted, public]`, which
+  uses `backend: remote` with runner-exported credentials since
+  [moq-dev/kodecs#228](https://github.com/moq-dev/kodecs/pull/228), not
+  `setup-mbx` OIDC), `.github/workflows/release.yml`
   (publish credentials, no cache by design), `kani` (`cargo-kani`), and
   `.github/workflows/fuzz.yml` (nightly ASan `cargo-fuzz`) unchanged.
 - Verify on the first migrated Nightly run (or `workflow_dispatch`) that

@@ -4,10 +4,18 @@
 
 Run the `ci` audit: `quest audit ci` prints what it checks, what each finding becomes, and how to plan its next run.
 
+## Plan
+
+Settled (2026-12-10, `/quest-plan` backlog audit):
+
+- ✅ Gate `audit-ci` on the active Nightly and Nix-cache fixes rather than all of `m1` (rejected: keeping the `m1` milestone gate, which holds this audit behind multi-month codec work).
+
 ## Audit
 
 - ci
 
 ## Required
 
-- [m1](/quest/m1/README.md) - the audit runs after it
+- [Fix Nightly Windows and isolate Kani](/quest/m0/fix-and-prune-nightly.md) - finishes the active Nightly breakage fixes first
+- [Publish kodecs's dev shells to nix.moq.dev](/quest/m0/nix-cache-publish.md) - finishes the active Nix binary cache rollout first
+- [Adopt kixel-ai/quest's shared setup-mbx action on Nightly](/quest/m1/ci-setup-mbx.md) - finishes the active Nightly mbx migration first

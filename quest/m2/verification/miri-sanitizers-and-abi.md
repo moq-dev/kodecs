@@ -43,6 +43,10 @@ Implementation:
   recipe) checking every published crate against its last crates.io release so
   unintended breaking changes surface before release.
 
+## Hosts
+
+- linux - Linux FFI ASan/LSan and x86_64 Linux bindgen layout tests require Linux
+
 ## Required
 
 - [PipeWire channel and soundness](/quest/m1/kodecs-pipewire-channel-and-soundness.md) - fixes PipeWire soundness before running Miri/ASan
