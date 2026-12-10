@@ -18,9 +18,9 @@ Coordinate with [moq-dev/kodecs#209](https://github.com/moq-dev/kodecs/pull/209)
 
 Implementation guidance:
 
-- The pinned `quest` CLI in `flake.lock` (`005acfe`) already supports `quest test` manifest execution (coordinate with `#194` if a newer `quest.toml` feature is needed).
+- The pinned `quest` CLI in `flake.lock` (`005acfe`) already supports `quest test` manifest execution (`quest test --help`; coordinate with `#194` if a newer `quest.toml` feature is needed).
 - Add `quest.toml` partitioning `just ci` (`ci: check test verify` in `justfile`) into coarse, high-value tasks with explicit input globs (focusing on the slow work: `quest-check`, `lint`, `clippy`, `test`, and `verify` for `kodecs-h264` Verus proofs), ensuring every task's inputs include lockfiles (`Cargo.lock`, `flake.lock`, `rust-toolchain.toml`, `inputs.txt`) and scripts that affect its result.
-- Update `just ci` on Unix to invoke the manifest runner over the full gate (for example `quest test --tier gate --all` or `quest run --tier gate --all` matching the pinned CLI, so shallow merge-queue checkouts do not need a merge base) while keeping standalone `just check`, `just test`, `just verify`, and Windows Git Bash compatibility intact.
+- Update `just ci` on Unix to invoke `quest test --tier gate --all` (so shallow merge-queue checkouts do not need a merge base) while keeping standalone `just check`, `just test`, `just verify`, and Windows Git Bash compatibility intact.
 - Measure before and after wall time on a clean second `just ci`, a quest-only edit (confirming Rust compiles and Verus `verify` skip), and a `kodecs-h264` edit (confirming `verify` still runs).
 
 ## Related

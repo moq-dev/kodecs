@@ -4,13 +4,13 @@
 
 `.github/workflows/nightly.yml` stops failing on `Windows` after 17 seconds and stops burning two hours every night on unchanged `Kani` proofs: the `Windows` job extracts both its tools and `quest` reliably, and the 120-minute `Kani` job moves out of `nightly.yml` onto a path-filtered `main` workflow so unchanged nights skip `kodecs-h264` proofs.
 
-Non-goals: migrating Nightly's mbx setup to `setup-mbx` OIDC (owned by [ci-setup-mbx](/quest/m1/ci-setup-mbx.md)), or pruning/sharding the `Rust benchmarks` job (owned by [bench-nightly](/quest/m1/bench-nightly.md) / open PR [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177) and `kixel-ai/swole`'s `quest/m1/bench-sharding.md`).
+Non-goals: migrating Nightly's mbx setup to `setup-mbx` OIDC (owned by [ci-setup-mbx](/quest/m1/ci-setup-mbx.md)), or pruning/sharding the `Rust benchmarks` job (owned by [bench-nightly](/quest/m1/bench-nightly.md) / open PR [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177), adopting `swole bench --shard` from merged [kixel-ai/swole#263](https://github.com/kixel-ai/swole/pull/263)).
 
 ## Plan
 
 Settled (2026-12-10, `/quest-plan` backlog audit):
 
-- ✅ Scope this quest to fixing Windows ZIP extraction and moving `Kani` onto a path-filtered `main` workflow, leaving paired `Rust benchmarks` runtime to [bench-nightly](/quest/m1/bench-nightly.md) and `kixel-ai/swole`'s `quest/m1/bench-sharding.md` (rejected: pruning or splitting Nightly benchmark groups here, which contradicts the settled keep-all-187-cases decision on [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177#issuecomment-7462563180); temporarily switching Nightly `bench` to head-only here).
+- ✅ Scope this quest to fixing Windows ZIP extraction and moving `Kani` onto a path-filtered `main` workflow, leaving paired `Rust benchmarks` sharding and its 60-minute budget to [bench-nightly](/quest/m1/bench-nightly.md) via merged [kixel-ai/swole#263](https://github.com/kixel-ai/swole/pull/263) (`swole bench --shard`) (rejected: pruning or splitting Nightly benchmark groups here, which contradicts the settled keep-all-187-cases decision on [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177#issuecomment-7462563180); temporarily switching Nightly `bench` to head-only here).
 
 Evidence from scheduled Nightly run `48417103015` (2026-12-09, 125m40s total, conclusion `failure`):
 - `Windows` failed after 17s: `taiki-e/install-action` failed with `unzip: command not found` while extracting `just@1.59.0`; the next step (`Install quest`, `nightly.yml:292`) also runs `unzip -q quest.zip` and fails identically without `unzip`.

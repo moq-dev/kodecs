@@ -142,17 +142,18 @@ Decided 2026-11-28 (maintainer, the second `/quest-plan`), replacing the rest of
   [Kyber](https://gitlab.com/kyber) (VideoLAN's low-latency stack: AGPL, and its
   software path is stock x264 `ultrafast` + `zerolatency`) are copyleft:
   benchmark against them, never read their source while writing kodecs-h264's.
-- Kernels: ✅ hot kernels in `#[unsafe(naked)]` functions using `naked_asm!`
-  (updated per [kodecs-h264-asm-symbols](/quest/m0/kodecs-h264-asm-symbols.md),
-  superseding `global_asm!` so Rust mangles symbols per crate version and two
-  major versions link into one binary), glue in `core::arch` intrinsics,
+- Kernels: ✅ hot kernels in `global_asm!`, glue in `core::arch` intrinsics,
   chosen once at startup by CPU features (x86-64 AVX2 and AVX-512, arm64 NEON,
   dotprod, and SVE2), each with a scalar Rust twin (rejected: NASM with
   `x86inc.asm`, which adds a build-time tool and a `build.rs`; intrinsics only,
   which loses where LLVM spills registers: CABAC, 6-tap interpolation,
-  deblocking, SATD). The spike measured hand-written assembly 6 to 16% faster
-  than intrinsics on luma 6-tap interpolation (verdict in the
-  [decoder epic's](/quest/m1/kodecs-h264/decoder/README.md) Plan).
+  deblocking, SATD). The spike measured `global_asm!` 6 to 16% faster than
+  intrinsics on luma 6-tap interpolation (verdict in the
+  [decoder epic's](/quest/m1/kodecs-h264/decoder/README.md) Plan). Note:
+  [kodecs-h264-asm-symbols](/quest/m0/kodecs-h264-asm-symbols.md) (settled on
+  2026-12-07 for [#214](https://github.com/moq-dev/kodecs/issues/214)) moves
+  new and existing assembly kernels to `#[unsafe(naked)]` with `naked_asm!` so
+  Rust mangles symbols per crate version and two major versions link together.
 - Verification: ✅ Verus and Kani where untrusted input has leverage: NAL,
   parameter-set, and slice-header parsing, reference picture management, and
   the memory contract at every kernel call site. Kani also proves the scalar
@@ -167,14 +168,18 @@ Decided 2026-11-28 (maintainer, the second `/quest-plan`), replacing the rest of
   live encoder until lookahead, B-frames, and mb-tree land; live only). The
   maintainer: real-time latency is the difference maker, especially for
   encoding.
-- Benchmarks (updated 2026-12-10, `/quest-plan` backlog audit): ✅ track speed,
-  latency, and compression against OpenH264, x264, and ffmpeg in Nightly (failing
-  only on kodecs-h264's regression against its own last accepted run) and
-  benchmark performance-affecting changes in their PRs (rejected: requiring
-  competitor benchmarks on every H.264 change; a parity gate against OpenH264,
-  which would fail every early run).
+- Benchmarks: ✅ report speed, latency, and compression against OpenH264,
+  x264, and ffmpeg, failing only on kodecs-h264's regression against its own last run
+  (rejected: a parity gate against OpenH264, which would fail every early run).
 - Milestones: ✅ unparked; the harness and spike start now (rejected: parked
   until picked up, as #1 had them).
+
+Decided 2026-12-10 (maintainer, `/quest-plan`,
+[moq-dev/kodecs#231](https://github.com/moq-dev/kodecs/pull/231)): ✅ track
+speed, latency, and compression against OpenH264, x264, and ffmpeg in Nightly
+and benchmark performance-affecting changes in their PRs, superseding the
+"on every change" wording above (rejected: requiring competitor benchmarks on
+every H.264 change).
 
 The spike proved the approach. The harness (`kodecs-h264-harness`, with
 OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.

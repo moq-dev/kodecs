@@ -5,7 +5,8 @@
 Once Nightly swole gating is live, fail Nightly when
 `kodecs-h264`'s BD-rate (PSNR, SSIM, VMAF) or encoder speed/latency regresses
 against its own last accepted run within Nightly's runner budget. Gate only
-the `kodecs-h264` rows; report x264 and OpenH264 for comparison.
+the `kodecs-h264` rows; report x264 and OpenH264 comparisons outside the
+tightly budgeted gate (for example in a separate shard/job or via `just compression`).
 
 ## Plan
 
@@ -13,8 +14,8 @@ Follow-up from [#143](https://github.com/moq-dev/kodecs/pull/143) and
 [kodecs-h264 root policy](/quest/m1/kodecs-h264/README.md). Constrained Baseline
 I-frame encoding landed in [#180](https://github.com/moq-dev/kodecs/pull/180);
 adding `benches/encode.rs` into Nightly coordinates with
-[bench-nightly](/quest/m1/bench-nightly.md) and `kixel-ai/swole`'s
-`quest/m1/bench-sharding.md`.
+[bench-nightly](/quest/m1/bench-nightly.md) adopting `swole bench --shard`
+from merged [kixel-ai/swole#263](https://github.com/kixel-ai/swole/pull/263).
 
 - **Compression (BD-rate):** `just compression` is deterministic per build on
   one thread, and reports BD-rate against the current x264 `medium` anchor

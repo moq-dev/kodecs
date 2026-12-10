@@ -28,6 +28,10 @@ Settled (2026-12-10, `/quest-plan` backlog audit):
 
 - invariants
 
+## Hosts
+
+- linux - Verus (`just verify`), NVIDIA hardware tests (`just nvidia`), and `vivid` (`just v4l2`) require a Linux host with an NVIDIA GPU and the `vivid` kernel module
+
 ## Scheduled
 
 - 2026-12-09 - one week after the previous run

@@ -14,8 +14,10 @@ Check first:
   PR before treating a version as published. Keep version numbers that identify
   historical decisions, baselines, or regressions.
 - Check open PRs that already change quest files with `quest pr list`. Search
-  moq-dev/moq's open PRs for kodecs adoption and verify the downstream quest
-  paths on its default branch. Check current manifest pins for dependency waits.
+  moq-dev/moq's open PRs and quests for kodecs adoption or kodecs-owned work
+  (such as trusted publishers or `release.yml`, which belongs here) and verify
+  downstream quest paths on its default branch. Check current manifest pins for
+  dependency waits.
 - Search for time-sensitive language next to PR references, including across
   line breaks (`rg -inU 'until[^\n]*(\n[^\n]*)?(#[0-9]|pull/|lands)' quest`).
   Verify each PR's state and check the landed tree before clearing a prerequisite.

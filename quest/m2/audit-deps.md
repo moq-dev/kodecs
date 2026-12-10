@@ -7,7 +7,8 @@ Run the `deps` audit: `quest audit deps` prints what it checks, what each findin
 ## Plan
 
 Baseline: 2026-11-30. Compare Cargo releases against the resolved versions in
-`Cargo.lock` and check the standalone `*/fuzz/Cargo.toml` manifests separately.
+`Cargo.lock` and check the standalone `*/fuzz/Cargo.toml` and
+`kodecs-h264/verify/Cargo.toml` manifests separately.
 Use GitHub tag SHAs to compare workflow pins. Leave libopus, the NVIDIA Video
 Codec SDK, and every forked upstream to
 [upstream-sync](/quest/m2/upstream-sync.md). Compare the Rust build pin with moq-dev/moq's for shared

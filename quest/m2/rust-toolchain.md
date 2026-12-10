@@ -20,9 +20,10 @@ repos after the synchronized bump. Compare Cargo's
 with `cargo shear` across feature and target-specific dependencies. Replace the
 standalone check only if Cargo catches the same unused declarations and the
 manifest still works at the library MSRV. Verify a consumer can resolve and
-build each crate on the active library MSRV (currently Rust 1.91; check
-`moq-dev/moq`'s `quest/0.22.x/rust-1-96-msrv.md` when this unblocks to confirm
-whether kodecs stays at 1.91 or follows 1.96).
+build each crate on kodecs's declared `rust-version` (currently Rust 1.91 in
+workspace `Cargo.toml`; any MSRV increase, such as matching `moq-dev/moq`'s
+`quest/0.22.x/rust-1-96-msrv.md`, is a separate kodecs decision and must not be
+silently assumed during this build-toolchain bump).
 
 ## Waiting
 
