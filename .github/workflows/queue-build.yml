@@ -56,15 +56,15 @@ jobs:
         with:
           persist-credentials: false
 
-      # Cargo goes through mbx's store the runners share with moq-dev/moq's
-      # queue, so a dependency either already built is restored, not rebuilt.
-      # Local storage only: a self-hosted runner gets no remote cache key.
+      # Remote, with the URL, namespace, and token the runner's unit exports
+      # (kixel-ai/dotfiles' ci-slot/), so CI shares the public mbx cache across
+      # hosts and with moq-dev/moq's queue; `local` would blank MBX_REMOTE_URL
+      # and keep each runner on its own store.
       - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
         id: mbx
         with:
           version: 2.0.0
-          backend: local
-          namespace: ${{ runner.os }}-${{ runner.arch }}
+          backend: remote
 
       # The runner keeps this workspace's target between groups, and Cargo
       # trusts whatever outputs it finds there, so state another mbx version
