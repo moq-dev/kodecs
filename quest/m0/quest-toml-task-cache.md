@@ -2,22 +2,25 @@
 
 ## Goal
 
-`kodecs` declares its `just ci` checks (`check`, `test`, `verify`, workflow/TOML/Nix lints) as granular input-scoped tasks in `quest.toml` run via `quest run`, so unchanged tasks (such as Verus proofs when only non-H.264 crates or docs change, or Rust builds on quest-only edits) skip in milliseconds across local pre-push runs and merge-queue rebuilds.
+`kodecs` declares its `just ci` gate tasks (`check`, `test`, `verify`, and lints) in `quest.toml` with explicit input globs so merge-queue candidates and local pre-push runs skip unchanged heavy tasks (such as `just verify` Verus proofs and the 40s to 136s test harnesses when only docs, quests, or unrelated crates change).
 
 Non-goals: replacing `cargo test` with `swole test` (owned by [test-swole](/quest/m1/test-swole.md)) or changing the Windows Nightly runner.
 
 ## Plan
 
-Coordinate with the cost audit in open PR [moq-dev/kodecs#209](https://github.com/moq-dev/kodecs/pull/209) and [test-swole](/quest/m1/test-swole.md).
+Evidence from the cost audit in open PR [moq-dev/kodecs#209](https://github.com/moq-dev/kodecs/pull/209) (151 merge-queue runs): the merge gate grew to a median of 72 s on `desktop`, 88 s on `fedora`, and 277 to 283 s on `nixos` slots (run `48612696787` took 6m39s in `Check and test the merge group`), dominated by `just verify` (Verus proofs) and the conformance/Opus harnesses even on PRs that do not touch those crates.
+
+Coordinate with [moq-dev/kodecs#209](https://github.com/moq-dev/kodecs/pull/209), [test-swole](/quest/m1/test-swole.md), and the `quest` CLI bump in [moq-dev/kodecs#194](https://github.com/moq-dev/kodecs/pull/194).
 
 Implementation guidance:
 
-- Add `quest.toml` partitioning `just ci` into granular tasks with explicit input globs (for example `quest-check`, `lint-meta` for `actionlint`/`taplo`/`nixfmt`, `fmt-and-sort`, `clippy`, `test`, and `verify` for `kodecs-h264` Verus proofs), ensuring every task's inputs include the lockfiles (`Cargo.lock`, `flake.lock`, `rust-toolchain.toml`, `inputs.txt`) and scripts that can change its result.
-- Keep `just ci` delegating to `quest run --tier gate` on Unix (while preserving standalone `just check`, `just test`, `just verify`, and Windows Git Bash compatibility).
-- Verify that a second consecutive `just ci` hits the local content-addressed cache on every cacheable task, that a doc/quest-only edit skips Rust compilation and Verus verification, and that editing `kodecs-h264` still re-runs `verify`.
+- Verify the pinned `quest` CLI in `flake.lock` supports `quest.toml` manifest execution (`quest test` / `quest run`, bumping the `quest` input if needed, or building after `#194` lands).
+- Add `quest.toml` partitioning `just ci` (`ci: check test verify` in `justfile`) into coarse, high-value tasks with explicit input globs (focusing on the slow work: `quest-check`, `lint`, `clippy`, `test`, and `verify` for `kodecs-h264` Verus proofs), ensuring every task's inputs include lockfiles (`Cargo.lock`, `flake.lock`, `rust-toolchain.toml`, `inputs.txt`) and scripts that affect its result.
+- Update `just ci` on Unix to invoke the manifest runner over the full gate (for example `quest test --tier gate --all` or `quest run --tier gate --all` matching the pinned CLI, so shallow merge-queue checkouts do not need a merge base) while keeping standalone `just check`, `just test`, `just verify`, and Windows Git Bash compatibility intact.
+- Measure before and after wall time on a clean second `just ci`, a quest-only edit (confirming Rust compiles and Verus `verify` skip), and a `kodecs-h264` edit (confirming `verify` still runs).
 
 ## Related
 
-- [Remove synchronous inline mbx gc from queue-build.yml](/quest/m0/queue-drop-inline-mbx-gc.md) - cuts merge-queue overhead alongside task caching
+- [Remove duplicate inline mbx gc from queue-build.yml](/quest/m0/queue-drop-inline-mbx-gc.md) - cuts merge-queue overhead alongside task caching
 - [Run tests concurrently with swole test](/quest/m1/test-swole.md) - speeds up uncached Rust test execution
 - [Audit build and CI cost](/quest/m2/audit-cost.md) - tracks merge-queue timing
