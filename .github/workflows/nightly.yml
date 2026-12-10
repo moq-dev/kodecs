@@ -228,25 +228,29 @@ jobs:
           exec nix develop --command just bench "${base[@]}" --report "$RUNNER_TEMP/bench.json" \
             -- --workspace --benches --locked
 
-      - name: Report benchmark changes
+      - name: Fail on benchmark regressions
         shell: bash
         run: |
-          # Added and removed benchmarks have only one side and no interval.
-          changes=$(jq -r '
-            if .schema_version != 1 or .mode != "bench" or (.benchmarks | length) == 0 then
+          # Head-only runs and added or removed benchmarks have no paired verdict.
+          regressions=$(jq -rs '
+            if length != 1 then error("expected exactly one swole report") else .[0] end
+            | if .schema_version != 1 or .mode != "bench" or (.benchmarks | type) != "object" or (.benchmarks | length) == 0 then
               error("expected a nonempty swole bench report (schema 1)")
             else .benchmarks | to_entries[] end
             | select(.value.base and .value.head)
             | .value.change as $change
-            | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number")) then
-                error("invalid change interval for \(.key)")
+            | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number"))
+                or ($change.verdict | IN("unchanged", "slower", "faster") | not) then
+                error("invalid paired change for \(.key)")
               else . end
-            | select($change.lower > 1 or $change.upper < 1)
-            | "- `\(.key)` · \($change.value)× [\($change.lower), \($change.upper)]"
+            | select($change.verdict == "slower")
+            | if ($change.cutoff | type) != "number" then error("invalid slowdown cutoff for \(.key)") else . end
+            | "- `\(.key)` · \($change.value)× [\($change.lower), \($change.upper)], cutoff \($change.cutoff)×"
           ' "$RUNNER_TEMP/bench.json")
-          if [[ -n $changes ]]; then
-            printf 'Estimated benchmark changes (head/base, 95%% interval)\n\n%s\n' "$changes" |
+          if [[ -n $regressions ]]; then
+            printf 'Benchmark regressions (head/base, 95%% interval)\n\n%s\n' "$regressions" |
               tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
 
   # Native Windows (MSVC, no Nix) as a breakage signal; the merge queue gates
