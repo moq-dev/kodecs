@@ -7,10 +7,11 @@ each published on crates.io under its own version line.
 
 ## Plan
 
-m0 holds urgent work: broken landing or publishing, and fixes that cannot wait.
-m1 holds everything else, kodecs-h264's harness and decoder
-included; its real-time encoder (m2) and offline compression (m3) follow the
-decoder ([kodecs-h264](/quest/m1/kodecs-h264/README.md)). Kodecs owns reusable
-crate extractions (such as [kodecs-mpegts](/quest/m1/kodecs-mpegts/README.md))
-and publishing; MoQ owns downstream adoption in its
-[quest tree](https://github.com/moq-dev/moq/tree/main/quest).
+m0 holds urgent work: broken landing, CI, or publishing, and fixes that cannot wait.
+m1 holds the next work, including [kodecs-h264's decoder](/quest/m1/kodecs-h264/decoder/README.md)
+and reusable crate extractions such as [kodecs-mpegts](/quest/m1/kodecs-mpegts/README.md).
+m2 holds the [real-time encoder](/quest/m2/kodecs-h264/README.md), recurring audits,
+verification groundwork, and post-0.1.0 follow-ups;
+[offline compression](/quest/m3/kodecs-h264/README.md) is in m3.
+Kodecs owns reusable crate changes and publishing; MoQ owns downstream adoption
+in its [quest tree](https://github.com/moq-dev/moq/tree/main/quest).

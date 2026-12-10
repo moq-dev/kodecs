@@ -42,3 +42,7 @@ Implementation:
   `libloading` out of the public API (as `kodecs-alsa/src/loader.rs` does).
 - Cover each fix with offline mocked-vtable tests in `just ci` (and check
   `just nvidia` if an NVIDIA host is available).
+
+## Hosts
+
+- linux - NVENC/NVDEC dynamic loading and bindgen layout target Linux

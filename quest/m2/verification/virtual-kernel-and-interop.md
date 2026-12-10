@@ -45,6 +45,10 @@ Implementation:
     missing `ChunkSerializer` / `Handshake` / session media-frame throughput
     benches to `kodecs-rtmp/benches/`.
 
+## Hosts
+
+- linux - virtual ALSA kernel modules (`snd-dummy`/`snd-aloop`) require Linux
+
 ## Required
 
 - [ALSA hardening](/quest/m1/kodecs-alsa-hardening.md) - fixes error overflow, poll flags, and `load_from` first

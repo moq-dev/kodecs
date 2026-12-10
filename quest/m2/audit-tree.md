@@ -8,11 +8,20 @@ Run the `tree` audit: `quest audit tree` prints what it checks, what each findin
 
 Check first:
 
-- Published versions against every quest that names one: `curl -s -A kodecs-audit https://crates.io/api/v1/crates/<crate> | jq -r .crate.max_version` for each published workspace crate (not `publish = false`).
-- moq-dev/moq's open kodecs PRs (`gh pr list -R moq-dev/moq --search kodecs`): their quests sometimes track kodecs work (trusted publishers, `release.yml`), which belongs here.
-- Quest text written while a PR was open ("until #N lands") goes stale when it merges; search for `until` near `#[0-9]`, `pull/`, or `lands` (`rg -inU 'until[^\n]*(\n[^\n]*)?(#[0-9]|pull/|lands)' quest`, which also matches text wrapped onto the next line) and check each PR's state.
+- Compare the workspace manifests with crates.io's `max_version` for each crate
+  eligible to publish (`curl -s -A kodecs-audit https://crates.io/api/v1/crates/<crate> | jq -r .crate.max_version`).
+  Check `.release-plz.toml` for first-publish holds and check any open release
+  PR before treating a version as published. Keep version numbers that identify
+  historical decisions, baselines, or regressions.
+- Check open PRs that already change quest files with `quest pr list`. Search
+  moq-dev/moq's open PRs for kodecs adoption and verify the downstream quest
+  paths on its default branch. Check current manifest pins for dependency waits.
+- Search for time-sensitive language next to PR references, including across
+  line breaks (`rg -inU 'until[^\n]*(\n[^\n]*)?(#[0-9]|pull/|lands)' quest`).
+  Verify each PR's state and check the landed tree before clearing a prerequisite.
 
-No `Required` on m1: m1 also holds kodecs-h264's decoder, which would hold this audit for months.
+Recurs weekly in `m2` by `Scheduled` date without `Required` on `m1` (m1 holds
+multi-month decoder work and the real-time H.264 encoder spans m2).
 
 ## Audit
 
@@ -20,4 +29,4 @@ No `Required` on m1: m1 also holds kodecs-h264's decoder, which would hold this 
 
 ## Scheduled
 
-- 2026-12-07 - one week after the last run
+- 2026-12-17 - one week after the 2026-12-10 backlog audit
