@@ -21,6 +21,5 @@ Implementation guidance:
 
 ## Related
 
-- [Remove duplicate inline mbx gc from queue-build.yml](/quest/m0/queue-drop-inline-mbx-gc.md) - cuts merge-queue overhead alongside task caching
 - [Run tests concurrently with swole test](/quest/m1/test-swole.md) - speeds up uncached Rust test execution
 - [Audit build and CI cost](/quest/m2/audit-cost.md) - tracks merge-queue timing
