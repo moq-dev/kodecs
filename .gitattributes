@@ -2,4 +2,4 @@
 # Raw test and fuzz inputs, which may hold CR bytes.
 **/tests/data/** -text
 **/fuzz/regressions/** -text
-quest/** merge=quest
+quest/**/*.md merge=quest
