@@ -76,25 +76,16 @@ Non-goals (stay in `moq-dev/moq`):
 Workspace and sync requirements:
 
 - Verify all six prerequisite `m3` TS PRs in `moq-dev/moq` (`#10979`, `#10980`,
-  `#10982`, `#10985`, `#10986`, `#10987`) are ancestors of the `moq-dev/moq`
-  `main` commit extracted from, and record that exact commit SHA in the
-  extraction PR description and in a comment on
+  `#10982`, `#10985`, `#10986`, `#10987`, all merged by 2026-12-08) are
+  ancestors of the `moq-dev/moq` `main` commit extracted from, and record that
+  exact commit SHA in the extraction PR description and in a comment on
   [#218](https://github.com/moq-dev/kodecs/issues/218) so `moq-dev/moq`'s
   adoption quest can audit `git log <sha>..HEAD -- rs/moq-mux/src/container/ts/`.
 - Add `kodecs-mpegts` to workspace `members` and `default-members` in
   `Cargo.toml`, document it in `README.md` as `Pending first release`, and add
   `[[package]] name = "kodecs-mpegts" release = false` to `.release-plz.toml`.
 
-## Waiting
-
-- moq-dev/moq: wait for the three remaining prerequisite `m3` TS PRs to merge to
-  `main` ([moq-dev/moq#10979](https://github.com/moq-dev/moq/pull/10979),
-  [moq-dev/moq#10982](https://github.com/moq-dev/moq/pull/10982), and
-  [moq-dev/moq#10987](https://github.com/moq-dev/moq/pull/10987); `#10980`,
-  `#10985`, and `#10986` are already merged). Check with
-  `gh pr view <num> -R moq-dev/moq --json state` returning `MERGED` for all
-  three.
-
 ## Related
 
 - [crates.io trusted publisher](/quest/m1/kodecs-mpegts/trusted-publisher.md) - publishes `0.1.0`, enables trusted publishing, and closes `#218`
+- [H.265 decouple and bounds](/quest/m1/kodecs-h265-decouple-and-bounds.md) - breaking `kodecs-h265` API change to coordinate with `kodecs-mpegts` `0.1.0` publish

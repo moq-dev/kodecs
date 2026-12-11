@@ -36,7 +36,7 @@ Implementation:
   keeping the CLI and the bench crates' `swole` dependency on one release as
   `flake.nix`'s comment requires. Bump the pin if a fix the queue needs
   landed after it. Make sure its closure substitutes from a cache
-  ([nix-cache-publish](/quest/m1/nix-cache-publish.md) covers kodecs's shells).
+  ([nix-cache-publish](/quest/m0/nix-cache-publish.md) covers kodecs's shells).
 - `swole test` sandboxes tests on Linux and gives them a deterministic clock
   that aborts on real sleeps and expired timeouts. Fix kodecs tests that rely
   on real time; where a test legitimately needs it (for example kodecs-srt's

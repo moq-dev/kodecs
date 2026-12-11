@@ -13,6 +13,10 @@ ran out of disk building Verus.
 
 ## Plan
 
+Settled (2026-12-10, `/quest-plan` backlog audit):
+
+- ✅ Promote to `m0` because uncached Verus closures caused real out-of-disk merge-queue failures and 2 to 4 minute rebuilds on 32 of 54 runs (rejected: keeping in `m1`).
+
 Settled (2026-12-07, `/quest-import` of
 [#212](https://github.com/moq-dev/kodecs/issues/212)):
 

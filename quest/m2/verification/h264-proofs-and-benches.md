@@ -12,7 +12,10 @@ overhead in `kernels` fuzzing; and add per-kernel `swole` microbenchmarks.
 Settled (2026-12-07, `/quest-plan`):
 
 - ✅ Keep `just ci` fast: run cross-kernel conformance tests and Verus in
-  `just ci`, and keep Kani in Nightly (rejected: gating Kani in `just ci`,
+  `just ci`, and keep Kani off the merge gate (originally in Nightly; updated
+  2026-12-10 in [fix-and-prune-nightly](/quest/m0/fix-and-prune-nightly.md)
+  to move Kani into its own path-filtered `push: main` workflow after 120-minute
+  unchanged-night runs) (rejected: gating Kani in `just ci`,
   which pulls the Kani toolchain into every merge group; Nightly-only for
   cross-kernel conformance).
 
@@ -26,9 +29,10 @@ Implementation:
   - Add refinement harnesses proving fast paths equal their spec-proved scalar
     oracles (e.g. buffered `BitReader`, CAVLC LUTs, portable/lane-vectorized
     luma MC, padded chroma fast path, lane-vectorized deblocking).
-  - Add a fast Kani recipe (`just kani-fast` or harness filter) alongside full
-    Nightly `just kani` so developers can run single-function equivalence proofs
-    in seconds without waiting for the 144 per-QP scaling harnesses.
+  - Add a fast Kani recipe (`just kani-fast` or harness filter) alongside the
+    full post-merge `just kani` workflow so developers can run single-function
+    equivalence proofs in seconds without waiting for the 144 per-QP scaling
+    harnesses.
 - **Verus expansion (`kodecs-h264/verify/`)**:
   - Bring excluded decode/syntax modules under Verus (`decode/cabac.rs`,
     `decode/unescape.rs`, `decode/slice/inter.rs` chroma bounds,
