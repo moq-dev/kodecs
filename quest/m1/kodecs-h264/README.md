@@ -1,33 +1,32 @@
-# kodecs-h264 decodes and encodes H.264 with less latency than OpenH264 and x264
+# kodecs-h264 decodes H.264 with less latency than OpenH264 and ffmpeg
 
 ## Goal
 
-`kodecs-h264` has bitstream parsing and writing, progressive High-profile
-decoding, and Constrained Baseline encoding. The goal is a low-latency H.264
-decoder and real-time encoder in Rust and assembly. The time from a captured
-frame to its last encoded byte, and from a frame's last received byte to the
-decoded picture, should be lower than OpenH264 and x264 `--tune zerolatency`
-can manage, with no worse speed or compression. It is meant as the software
-codec for live media such as moq-video, replacing OpenH264 there.
+`kodecs-h264` provides H.264 bitstream parsing and writing plus a low-latency
+progressive High-profile decoder in Rust and assembly. The time from a frame's
+last received byte to the decoded picture should be lower than OpenH264 can
+manage, with single-core speed matching or beating ffmpeg. It is meant as the
+software decoder for live media such as `moq-video`, replacing OpenH264 decode
+there.
 
-Decoder output matches the reference decoder bit for bit, and every stream the
-encoder writes decodes identically in kodecs-h264, ffmpeg, and OpenH264. Code is safe
-Rust except the wrappers around SIMD and assembly kernels, whose memory
-contracts are proven met at every call site. The parsers of untrusted bytes are
-proven to bound work and allocation by the level limits: the stream's own for
-frame and NAL unit size, and the largest level's for the rest. Speed,
-compression, and latency are tracked against OpenH264, x264, and ffmpeg in
-Nightly and benchmarked with matched numbers in performance PRs.
+Decoder output matches the reference decoder bit for bit. Code is safe Rust
+except the wrappers around SIMD and assembly kernels, whose memory contracts
+are proven met at every call site. The parsers of untrusted bytes are proven
+with Verus to bound work and allocation by the level limits: the stream's own
+for frame and NAL unit size, and the largest level's for the rest. Decoder
+speed and latency are tracked against OpenH264 and ffmpeg in Nightly and
+benchmarked with matched numbers in performance PRs.
 
 The parser's scope is what the 0.1 (cros-codecs-derived) parser took: frames
 and fields (PAFF and MBAFF), 4:0:0 to 4:4:4, bit depths up to 14, SP and SI
 slices, and streams over their level's DPB and side limits, so remuxers such as
-moq-mux derive timestamps for them. Slice groups (FMO), data partitions B and C, SVC,
-and MVC fail with an error. The decoder's scope is progressive 8-bit 4:2:0 up
-to High profile within its level; it fails every other stream with an error,
-never a guess. Out of scope:
-hardware encoders and decoders, and a proof that the output matches the H.264
-spec (no formal model of the spec exists, and the conformance streams test it far
+`moq-mux` derive timestamps for them. Slice groups (FMO), data partitions B and C,
+SVC, and MVC fail with an error. The decoder's scope is progressive 8-bit 4:2:0
+up to High profile within its level; it fails every other stream with an error,
+never a guess. Out of scope: software H.264 encoding (removed in
+[drop-h264-encoder](/quest/m1/drop-h264-encoder.md)), hardware encoders and
+decoders, Kani proofs (removed in [drop-kani](/quest/m0/drop-kani.md)), and a
+proof that the output matches the H.264 spec (conformance streams test it far
 more cheaply).
 
 ## Plan
@@ -181,9 +180,25 @@ and benchmark performance-affecting changes in their PRs, superseding the
 "on every change" wording above (rejected: requiring competitor benchmarks on
 every H.264 change).
 
+Decided 2026-12-10 (maintainer, `/quest-plan` scope audit), superseding the
+2026-11-28 Scope, Verification (Kani), Encoder priority, and x264/compression
+benchmark decisions above and the earlier 2026-12-10 `#231` benchmark line:
+
+- ✅ Scope: keep H.264 bitstream syntax, the High-profile decoder, and decoder
+  speed optimizations ([decoder/speed.md](/quest/m1/kodecs-h264/decoder/speed.md));
+  drop the software encoder ([drop-h264-encoder](/quest/m1/drop-h264-encoder.md))
+  (rejected: syntax-only; freezing the decoder without speed work; keeping the
+  real-time or offline encoder).
+- ✅ Verification: drop Kani ([drop-kani](/quest/m0/drop-kani.md)) and keep
+  Verus frozen on the existing verified surface (parsers, reference picture
+  management, and kernel call contracts) (rejected: keeping Kani; dropping
+  Verus).
+- ✅ Benchmarks: track decoder speed and latency against OpenH264 and ffmpeg
+  only (dropping x264 and compression/BD-rate tracking).
+
 The spike proved the approach. The harness (`kodecs-h264-harness`, with
 OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.
 What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1),
-[the real-time encoder](/quest/m2/kodecs-h264/README.md) (m2), and
-[offline compression](/quest/m3/kodecs-h264/README.md) (m3). Each
-child's `## Required` holds it until what it builds on lands.
+while [drop-h264-encoder](/quest/m1/drop-h264-encoder.md) removes the software
+encoder and [drop-kani](/quest/m0/drop-kani.md) removes Kani proofs (keeping
+Verus frozen on the existing verified surface).

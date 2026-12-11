@@ -8,11 +8,14 @@ regressions in `just test` and FFmpeg-backed regressions in `just reference`.
 
 ## Plan
 
-Settled (2026-12-07, `/quest-plan`):
+Settled (2026-12-07, `/quest-plan`; updated 2026-12-10, `/quest-plan` scope audit):
 
 - ✅ Run all new fuzz targets in Nightly (`fuzz.yml`), replaying default-shell
   regressions in `just test` and FFmpeg-backed regressions in `just reference`
   (keeping `just ci` fast and free of reference dependencies).
+- ✅ Drop the `h264_encode` fuzz target because `kodecs-h264`'s encoder is
+  being removed ([drop-h264-encoder](/quest/m1/drop-h264-encoder.md))
+  (rejected: keeping encoder fuzzing).
 
 Implementation:
 
@@ -30,13 +33,7 @@ Implementation:
   - Expand `kodecs-opus-harness/src/fuzz.rs` (`decode`) to exercise `reset()`,
     `set_gain()` including `i16::MAX`, packet-0 loss, short `pcm` buffers, and
     7.1/8ch multistream mappings.
-- **`kodecs-h264` encoder & `kodecs-h265` differential fuzzing**:
-  - Add an `h264_encode` fuzz target (random dimensions, QPs `0..=51`, strides,
-    high-entropy noise triggering `I_PCM`): assert clean error rejection for
-    odd widths or heights (invalid for 4:2:0 cropping) and assert clean decode
-    and identical reconstruction in both `kodecs_h264::Decoder` and strict
-    FFmpeg for valid even sizes (including non-multiples of 16). Replay its
-    FFmpeg-backed regressions under `just reference`.
+- **`kodecs-h265` differential fuzzing**:
   - Add an `h265_differential` fuzz target in `kodecs-h264-reference` (or a
     dedicated reference target) comparing `kodecs-h265` VPS/SPS/PPS/slice
     parsing against FFmpeg's HEVC parser, replaying regressions under

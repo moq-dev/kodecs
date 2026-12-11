@@ -6,7 +6,7 @@ Adopt `kixel-ai/quest`'s pinned `setup-mbx` action with `auth: oidc` across all
 four hosted stable-Cargo Nightly jobs (`bench`, `v4l2`, `reference`, `windows`)
 so Cargo builds share the Kixel Quest remote cache and enforce `mbx doctor` and
 the standard `MBX_*` defaults, without touching self-hosted `queue-build.yml`,
-`release.yml`, `kani`, or `fuzz.yml`.
+`release.yml`, or `fuzz.yml`.
 
 ## Plan
 
@@ -45,7 +45,7 @@ Implementation guidance:
   uses `backend: remote` with runner-exported credentials since
   [moq-dev/kodecs#228](https://github.com/moq-dev/kodecs/pull/228), not
   `setup-mbx` OIDC), `.github/workflows/release.yml`
-  (publish credentials, no cache by design), `kani` (`cargo-kani`), and
+  (publish credentials, no cache by design) and
   `.github/workflows/fuzz.yml` (nightly ASan `cargo-fuzz`) unchanged.
 - Verify on the first migrated Nightly run (or `workflow_dispatch`) that
   `Check the mbx cache` passes and builds hit the remote cache on all four jobs;
