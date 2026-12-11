@@ -1,14 +1,22 @@
-# [S] Fix kodecs-opus edge-case panics, ent-dump overhead, and final_range checks
+# [S] Fix kodecs-opus edge-case panics, remove dead features, and check final_range
 
 ## Goal
 
 Close `kodecs-opus`'s edge-case robustness bugs (`f32::INFINITY` energy latch,
-debug arithmetic/shift panics in `silk/fixed.rs`, `ent-dump` firing under
-`--all-features`), expose `final_range()` and verify RFC 8251 `.bit` final
-ranges in `kodecs-opus-harness`, and run full harness suites across both
-`Isa::BASELINE` and `Isa::detect()`.
+debug arithmetic/shift panics in `silk/fixed.rs`), delete the unused `ent-dump`
+(and optional `hex` dependency) and `unstable` Cargo features, expose
+`final_range()` and verify RFC 8251 `.bit` final ranges in
+`kodecs-opus-harness`, and run full harness suites across both `Isa::BASELINE`
+and `Isa::detect()`.
 
 ## Plan
+
+Settled (2026-12-10, `/quest-plan` scope audit):
+
+- ✅ Delete `ent-dump` (`dep:hex`) and `unstable` from `kodecs-opus` outright
+  as a 0.x cleanup rather than keeping `ent-dump` behind an env var or cfg flag
+  (rejected: keeping `ent-dump` and `unstable`). Neither feature has a consumer
+  and `ent-dump` previously caused `--all-features` overhead.
 
 Implementation:
 
@@ -27,10 +35,10 @@ Implementation:
     `inverse32_varq`) in `kodecs-opus/src/safe/silk/fixed.rs` so hostile
     packets and `i32::MIN`/`0` operands never panic in debug/dev builds
     (`overflow-checks = true`), matching C wrapping/clamping behavior.
-  - Stop `just test` (`--all-features`) from activating per-symbol `eprintln!`
-    and `Vec<u32>` allocations via `kodecs-opus/ent-dump` (for example, guard
-    emission with an env var or move `ent-dump` behind a `cfg` flag rather than
-    a Cargo feature enabled by `--all-features`).
+  - Delete the `ent-dump` feature (including its `#[cfg(feature = "ent-dump")]`
+    blocks in `range/encoder.rs`, `encoder/analysis.rs`, and
+    `celt/encoder/mod.rs`, optional `hex` dependency, and `README.md` note) and
+    the legacy no-op `unstable` feature from `kodecs-opus/Cargo.toml`.
 - **Verification upgrades in `kodecs-opus-harness`**:
   - Expose `final_range(&self) -> u32` on `Decoder` and `Encoder` (matching
     `OPUS_GET_FINAL_RANGE`) and verify every RFC 8251 `.bit` packet's recorded

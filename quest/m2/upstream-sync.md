@@ -31,7 +31,7 @@ Each run, for every row below:
   bug class that peers guard against and we don't. File each one worth having
   as a quest with `/quest-plan`, or as an issue in this repository; post
   nothing on the peers' projects. Don't port during the survey. Study copyleft
-  peers (FFmpeg, x264, GStreamer, libcamera) through their behavior, docs and
+  peers (FFmpeg, GStreamer, libcamera) through their behavior, docs and
   benchmarks, never their source.
 - Update the record, keeping the dispositions short.
 
@@ -45,7 +45,7 @@ Each run, for every row below:
 | kodecs-alsa | [diwic/alsa-rs](https://github.com/diwic/alsa-rs) | `kodecs-alsa/README.md` | cpal's ALSA host |
 | kodecs-pipewire | [pipewire-rs](https://gitlab.freedesktop.org/pipewire/pipewire-rs) | `kodecs-pipewire/README.md` | PipeWire's C examples, OBS's PipeWire capture |
 | kodecs-opus | [xiph/opus](https://github.com/xiph/opus) releases | `kodecs-opus/README.md` | other Rust Opus implementations on crates.io |
-| kodecs-h264 | none: written here | none | OpenH264 and edge264, and FFmpeg and x264 as benchmarks only, per the [clean-room rule](/quest/m1/kodecs-h264/README.md) |
+| kodecs-h264 | none: written here | none | OpenH264 and edge264, and FFmpeg as a decoder benchmark only, per the [clean-room rule](/quest/m1/kodecs-h264/README.md) |
 
 kodecs-opus is checked bit for bit against a libopus release, so it moves only
 when libopus tags a release: plan the port of a new release's core changes with
