@@ -18,7 +18,7 @@ Run the `invariants` audit: `quest audit invariants` prints what it checks, what
   single chunk reader the writer's packets in send order, including empty
   bodies, changes of chunk size, timestamp wrap, and dropped media.
 - These libraries keep stream state in memory. Recheck that assumption if a crate gains a persistent store.
-- Use the latest completed test-coverage audit for changes in what the suite exercises.
+- Use the coverage results from the latest completed [code audit](/quest/m2/audit-code.md#test-coverage) for changes in what the suite exercises.
 
 Settled (2026-12-10, `/quest-plan` backlog audit):
 

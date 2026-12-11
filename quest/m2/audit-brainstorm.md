@@ -8,6 +8,6 @@ Run the `brainstorm` audit: `quest audit brainstorm` prints what it checks, what
 
 - brainstorm
 
-## Required
+## Scheduled
 
-- [m0](/quest/m0/README.md) - the audit runs after it
+- 2026-12-17 - earliest start date, one week after the backlog audit
