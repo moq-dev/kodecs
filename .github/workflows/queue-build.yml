@@ -63,7 +63,6 @@ jobs:
       - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
         id: mbx
         with:
-          version: 2.0.0
           backend: remote
 
       # The runner keeps this workspace's target between groups, and Cargo
