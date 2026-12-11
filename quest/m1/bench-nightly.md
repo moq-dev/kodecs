@@ -9,13 +9,18 @@ lists the affected benchmarks and their head/base timing ratios and intervals.
 
 ## Plan
 
-Settled (2026-12-06, maintainer on [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177#issuecomment-7462563180); updated 2026-12-10, `/quest-plan` scope audit):
+Settled (2026-12-06, maintainer on [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177#issuecomment-7462563180)):
 
-- ✅ Keep paired Nightly regression sharding for the active decoder, Opus, and
-  RTMP suites (H.264 encoder benchmarks are dropped in
-  [drop-h264-encoder](/quest/m1/drop-h264-encoder.md)) and verify the sharded
-  run fits within the 60-minute budget (rejected: making benchmarks on-demand
-  only and closing `#177`).
+- ✅ Keep all 187 benchmark cases and verify a full paired hosted run fits
+  within the job budget rather than pruning to RTMP first.
+
+Confirmed (2026-12-10, `/quest-plan` scope audit):
+
+- ✅ Keep paired Nightly regression sharding for the full active 187-case
+  decoder, Opus, and RTMP suite (rejected: making benchmarks on-demand only
+  and closing `#177`). Nightly already omits `encode-bench`, so
+  [drop-h264-encoder](/quest/m1/drop-h264-encoder.md) leaves the Nightly case
+  count unchanged and shards must still accommodate all 187 cases.
 
 [kixel-ai/swole#159](https://github.com/kixel-ai/swole/pull/159) (paired timing
 noise) and [kixel-ai/swole#263](https://github.com/kixel-ai/swole/pull/263)

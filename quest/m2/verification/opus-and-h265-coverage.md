@@ -5,8 +5,10 @@
 Fill the remaining differential test and benchmark blind spots in
 `kodecs-opus-harness` so Opus edge cases and SIMD optimizations are
 continuously verified against C libopus 1.6.1. Non-goals: Kani or Verus proofs
-for `kodecs-opus`, or an ITU-T H.265 conformance / FFmpeg differential / Verus
-harness (H.265 stays covered by unit tests and fuzzing).
+for `kodecs-opus`, or a separate ITU-T H.265 conformance, non-fuzz FFmpeg
+differential test suite, Verus, or benchmark harness (`kodecs-h265` stays
+covered by unit tests and the `h265_differential` fuzz target in
+[fuzz-expansion](/quest/m2/verification/fuzz-expansion.md)).
 
 ## Plan
 

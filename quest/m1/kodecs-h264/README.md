@@ -180,6 +180,22 @@ and benchmark performance-affecting changes in their PRs, superseding the
 "on every change" wording above (rejected: requiring competitor benchmarks on
 every H.264 change).
 
+Decided 2026-12-10 (maintainer, `/quest-plan` scope audit), superseding the
+2026-11-28 Scope, Verification (Kani), Encoder priority, and x264/compression
+benchmark decisions above and the earlier 2026-12-10 `#231` benchmark line:
+
+- ✅ Scope: keep H.264 bitstream syntax, the High-profile decoder, and decoder
+  speed optimizations ([decoder/speed.md](/quest/m1/kodecs-h264/decoder/speed.md));
+  drop the software encoder ([drop-h264-encoder](/quest/m1/drop-h264-encoder.md))
+  (rejected: syntax-only; freezing the decoder without speed work; keeping the
+  real-time or offline encoder).
+- ✅ Verification: drop Kani ([drop-kani](/quest/m0/drop-kani.md)) and keep
+  Verus frozen on the existing verified surface (parsers, reference picture
+  management, and kernel call contracts) (rejected: keeping Kani; dropping
+  Verus).
+- ✅ Benchmarks: track decoder speed and latency against OpenH264 and ffmpeg
+  only (dropping x264 and compression/BD-rate tracking).
+
 The spike proved the approach. The harness (`kodecs-h264-harness`, with
 OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.
 What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1),
