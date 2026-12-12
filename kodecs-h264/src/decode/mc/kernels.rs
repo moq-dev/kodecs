@@ -205,8 +205,7 @@ pub mod intrinsics {
 /// # Safety
 /// Each needs AVX2, the module's memory contract, and `h > 0`: a loop runs its first row before
 /// testing the count.
-// Kani cannot compile inline assembly, and proves only the scalar twins.
-#[cfg(all(target_arch = "x86_64", target_os = "linux", not(kani)))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub mod asm {
 	// rdi = dst, rsi = dst_stride, rdx = src (the block's G), rcx = src_stride, r8 = h > 0.
 	// ymm15 = 20 and ymm14 = 5 in each word throughout.
