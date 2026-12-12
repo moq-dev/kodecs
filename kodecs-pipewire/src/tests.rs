@@ -220,13 +220,14 @@ fn registry_and_default_metadata() {
 						}
 					})
 					.register();
-				metadata.set_property(
-					0,
-					"default.audio.sink",
-					Some("Spa:String:JSON"),
-					Some(r#"{"name":"kodecs"}"#),
-				)
-				.unwrap();
+				metadata
+					.set_property(
+						0,
+						"default.audio.sink",
+						Some("Spa:String:JSON"),
+						Some(r#"{"name":"kodecs"}"#),
+					)
+					.unwrap();
 				*bound.borrow_mut() = Some((metadata, listener));
 			}
 		})
@@ -639,7 +640,10 @@ fn proxy_and_registry_drop_in_their_own_callbacks() {
 	// view never destroys it, and leaks only a core reference.
 	// SAFETY: the registry is a live proxy `core` made.
 	let view = std::mem::ManuallyDrop::new(unsafe {
-		Proxy::new(std::ptr::NonNull::new(registry.as_raw_ptr().cast()).unwrap(), core.clone())
+		Proxy::new(
+			std::ptr::NonNull::new(registry.as_raw_ptr().cast()).unwrap(),
+			core.clone(),
+		)
 	});
 	let _destroyed = view
 		.add_listener_local()
@@ -891,7 +895,10 @@ fn unconnected_stream_has_no_node() {
 	));
 	let stream = StreamRc::new(core, "kodecs-unconnected", video).unwrap();
 	// Shared owners can put the stream in error, but not with a message C cannot hold.
-	assert!(matches!(stream.set_error(-libc::EIO, "kodecs\0error"), Err(Error::InteriorNul)));
+	assert!(matches!(
+		stream.set_error(-libc::EIO, "kodecs\0error"),
+		Err(Error::InteriorNul)
+	));
 	let unconnected = |stream: &StreamRc| {
 		assert!(!stream.is_driving());
 		assert_eq!(errno(stream.trigger_process()), Some(libc::ENOTCONN));

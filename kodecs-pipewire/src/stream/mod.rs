@@ -506,8 +506,7 @@ impl Stream {
 	/// While this thread borrows a dequeued [`Buffer`].
 	pub fn set_control(&self, id: u32, values: &[f32]) -> Result<(), Error> {
 		assert_none_dequeued("set a stream control");
-		let n_values = u32::try_from(values.len())
-			.map_err(|_| crate::spa::utils::result::Error::new(libc::EINVAL))?;
+		let n_values = u32::try_from(values.len()).map_err(|_| crate::spa::utils::result::Error::new(libc::EINVAL))?;
 		// libpipewire 0.3 sets the control on the node without checking it exists.
 		self.require_node()?;
 		// PipeWire's debug log reads `values[0]` even when resetting with no values.

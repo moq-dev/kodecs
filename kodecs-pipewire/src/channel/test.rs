@@ -60,7 +60,9 @@ fn spurious_wakeup_delivers_nothing() {
 	// A loop polls each fd once, so the other source polls a duplicate of the same eventfd.
 	let channel = attached.receiver.channel.clone();
 	let duplicate = channel.wakeup.try_clone().unwrap();
-	let resetter = mainloop.loop_().add_io(duplicate, IoFlags::IN, move |_| channel.reset());
+	let resetter = mainloop
+		.loop_()
+		.add_io(duplicate, IoFlags::IN, move |_| channel.reset());
 	for _ in 0..2 {
 		attached.receiver.channel.signal();
 		assert_eq!(mainloop.loop_().iterate(Timeout::None), 2);
