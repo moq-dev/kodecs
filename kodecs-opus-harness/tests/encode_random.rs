@@ -4,9 +4,10 @@ use kodecs_opus_harness::stream::{Mode, Source, Spec};
 use kodecs_opus_harness::{Application, Encode, EncoderConfig, Implementation, Signal, Version};
 
 /// Random rates, frame sizes, bitrates, tunings, packet buffers, gains, and resets encode into
-/// the same packets with the same final ranges on both kodecs-opus tiers, or fail alike. They reach what moq-audio's settings rarely do: mode and
-/// bandwidth switches with their redundant frames, every frame duration, packets too small
-/// for a frame, and silent, clipping, and non-finite input.
+/// the same packets with the same final ranges on both kodecs-opus tiers, or fail alike. They
+/// reach what moq-audio's settings rarely do: mode and bandwidth switches with their redundant
+/// frames, every frame duration, packets too small for a frame, and silent, clipping, and
+/// non-finite input.
 #[test]
 fn random_settings_match_libopus() {
 	let mut rng = 0x9e37_79b9_7f4a_7c15u64;

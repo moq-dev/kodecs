@@ -53,8 +53,8 @@ pub fn packets(number: usize) -> Vec<Packet> {
 pub struct Decoded {
 	/// Interleaved float output.
 	pub pcm: Vec<f32>,
-	/// The indices of packets whose decoder final range differs from the one recorded, which
-	/// `opus_demo` checks only after a received packet and only where the encoder's is not 0.
+	/// The indices of packets whose decoder final range differs from the one recorded, checked
+	/// as `opus_demo` does after a received packet where the encoder's is not 0, and on the first.
 	pub range_mismatches: Vec<usize>,
 }
 
@@ -80,8 +80,9 @@ pub fn decode_with(decoder: &mut dyn Decode, channels: usize, packets: &[Packet]
 	};
 	let mut pcm = vec![0.0; MAX_FRAME * channels];
 	let mut last = MAX_FRAME;
-	// opus_demo skips the first packet's check, and each after a loss.
-	let mut lost_prev = true;
+	// Each packet after a loss goes unchecked, as in opus_demo, which also skips the first; every
+	// vector starts with a received packet, so this checks it.
+	let mut lost_prev = false;
 	for (index, packet) in packets.iter().enumerate() {
 		let lost = packet.data.is_empty();
 		let room = if lost { last } else { MAX_FRAME };

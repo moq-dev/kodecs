@@ -157,7 +157,10 @@ impl Stream {
 		let mut redundancy = None;
 		// The shared range coder's state once SILK and the redundancy header are read.
 		let mut silk_range = 0;
+		// The main layers' bytes, without redundancy; libopus reports no final range for 1 or less.
+		let mut main_len = 0;
 		if let (Some((_, data)), Some(range)) = (coded, &mut range) {
+			main_len = data.len();
 			if let Some((celt_to_silk, bytes)) = redundancy_header(mode, range, data.len()) {
 				if let Some(len) = data
 					.len()
@@ -165,11 +168,13 @@ impl Stream {
 					.filter(|&len| len * 8 >= range.tell() as usize)
 				{
 					range.truncate(len);
+					main_len = len;
 					redundancy = Some((celt_to_silk, &data[len..]));
 					transition = false;
 				} else {
 					// A malformed size is handled like an empty CELT layer in libopus.
 					range.truncate(0);
+					main_len = 0;
 				}
 			}
 			silk_range = range.range();
@@ -255,11 +260,7 @@ impl Stream {
 				*sample *= self.gain;
 			}
 		}
-		self.final_range = if coded.is_some() {
-			main_range ^ redundant_range
-		} else {
-			0
-		};
+		self.final_range = if main_len > 1 { main_range ^ redundant_range } else { 0 };
 		self.previous_mode = Some(mode);
 		self.previous_redundancy = matches!(redundancy, Some((false, _)));
 		celt_result.map(|_| samples)

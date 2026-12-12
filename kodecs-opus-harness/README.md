@@ -8,12 +8,12 @@ the safe Rust port.
 
 ## What it checks
 
-`just test` runs:
-
 Each differential suite runs kodecs-opus twice, as the CPU allows (`kodecs-opus`, with AVX2
 kernels on x86-64 CPUs that have it) and with every kernel on the target's baseline
 (`kodecs-opus-scalar`, through `kodecs_opus::scalar`), and checks both against scalar C
 libopus 1.6.1 bit for bit, final ranges (`OPUS_GET_FINAL_RANGE`) included.
+
+`just test` runs:
 
 - `tests/decode.rs`: kodecs-opus decodes the streams moq-audio's encoder produces (SILK,
   hybrid, CELT; mono, stereo, 5.1; DTX; 10, 20, 40, and 60 ms) exactly as C libopus 1.6.1 does,
