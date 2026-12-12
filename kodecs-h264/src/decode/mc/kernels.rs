@@ -1,5 +1,5 @@
 //! Luma 6-tap interpolation kernels (8.4.2.2.1), three ways: scalar Rust, `core::arch` AVX2
-//! intrinsics, and AVX2 `global_asm!`.
+//! intrinsics, and AVX2 naked-function assembly.
 //!
 //! Every kernel has the same memory contract, which [`super::filter`] states and Verus proves
 //! each of this crate's calls through it meets: with `src` at the block's top-left integer
@@ -199,52 +199,23 @@ pub mod intrinsics {
 
 /// The hand-written AVX2 kernels, for `w == 16`, in the System V calling convention.
 ///
+/// Naked functions rather than `global_asm!`: Rust mangles their symbols per crate version, so two
+/// semver-incompatible copies of this crate link into one binary.
+///
 /// # Safety
 /// Each needs AVX2, the module's memory contract, and `h > 0`: a loop runs its first row before
 /// testing the count.
-// Kani cannot compile `global_asm!`, and proves only the scalar twins.
+// Kani cannot compile inline assembly, and proves only the scalar twins.
 #[cfg(all(target_arch = "x86_64", target_os = "linux", not(kani)))]
 pub mod asm {
-	unsafe extern "sysv64" {
-		#[link_name = "kodecs_h264_h16_avx2"]
-		fn h16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize);
-		#[link_name = "kodecs_h264_v16_avx2"]
-		fn v16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize);
-		#[link_name = "kodecs_h264_hv16_avx2"]
-		fn hv16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize);
-	}
-
-	/// The horizontal half samples b of a 16-wide block.
-	///
-	/// # Safety
-	/// AVX2, the module's memory contract, and `h > 0`.
-	pub unsafe fn h16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
-		// SAFETY: the caller's contract is the kernel's.
-		unsafe { h16_avx2(dst, dst_stride, src, src_stride, h) }
-	}
-
-	/// The vertical half samples h of a 16-wide block.
-	///
-	/// # Safety
-	/// AVX2, the module's memory contract, and `h > 0`.
-	pub unsafe fn v16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
-		// SAFETY: the caller's contract is the kernel's.
-		unsafe { v16_avx2(dst, dst_stride, src, src_stride, h) }
-	}
-
-	/// The center half samples j of a 16-wide block.
-	///
-	/// # Safety
-	/// AVX2, the module's memory contract, and `h > 0`.
-	pub unsafe fn hv16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
-		// SAFETY: the caller's contract is the kernel's.
-		unsafe { hv16_avx2(dst, dst_stride, src, src_stride, h) }
-	}
-
 	// rdi = dst, rsi = dst_stride, rdx = src (the block's G), rcx = src_stride, r8 = h > 0.
 	// ymm15 = 20 and ymm14 = 5 in each word throughout.
-	core::arch::global_asm!(
-		r#"
+	//
+	// Every naked function lands in one assembler input, which rejects a `.macro` defined twice,
+	// so each body defines these and `purge!` drops them at its end.
+	macro_rules! macros {
+		() => {
+			r#"
 	.macro CONSTANTS
 		mov eax, 20
 		vmovd xmm15, eax
@@ -280,11 +251,30 @@ pub mod asm {
 		vpackuswb xmm0, xmm0, xmm1
 		vmovdqu xmmword ptr [rdi], xmm0
 	.endm
+	"#
+		};
+	}
 
-	.p2align 4
-	.globl kodecs_h264_h16_avx2
-	.type kodecs_h264_h16_avx2, @function
-kodecs_h264_h16_avx2:
+	macro_rules! purge {
+		() => {
+			".purgem CONSTANTS\n.purgem TAP6\n.purgem STORE_HALF"
+		};
+	}
+
+	/// The horizontal half samples b of a 16-wide block.
+	///
+	/// # Safety
+	/// AVX2, the module's memory contract, and `h > 0`.
+	pub unsafe fn h16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
+		// SAFETY: the caller's contract is the kernel's.
+		unsafe { h16_avx2(dst, dst_stride, src, src_stride, h) }
+	}
+
+	#[unsafe(naked)]
+	unsafe extern "sysv64" fn h16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
+		core::arch::naked_asm!(
+			macros!(),
+			r#"
 		CONSTANTS
 		mov eax, 16
 		vmovd xmm13, eax
@@ -298,12 +288,25 @@ kodecs_h264_h16_avx2:
 		jnz 2b
 		vzeroupper
 		ret
-	.size kodecs_h264_h16_avx2, . - kodecs_h264_h16_avx2
+	"#,
+			purge!(),
+		)
+	}
 
-	.p2align 4
-	.globl kodecs_h264_v16_avx2
-	.type kodecs_h264_v16_avx2, @function
-kodecs_h264_v16_avx2:
+	/// The vertical half samples h of a 16-wide block.
+	///
+	/// # Safety
+	/// AVX2, the module's memory contract, and `h > 0`.
+	pub unsafe fn v16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
+		// SAFETY: the caller's contract is the kernel's.
+		unsafe { v16_avx2(dst, dst_stride, src, src_stride, h) }
+	}
+
+	#[unsafe(naked)]
+	unsafe extern "sysv64" fn v16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
+		core::arch::naked_asm!(
+			macros!(),
+			r#"
 		CONSTANTS
 		mov eax, 16
 		vmovd xmm13, eax
@@ -323,13 +326,26 @@ kodecs_h264_v16_avx2:
 		jnz 2b
 		vzeroupper
 		ret
-	.size kodecs_h264_v16_avx2, . - kodecs_h264_v16_avx2
+	"#,
+			purge!(),
+		)
+	}
+
+	/// The center half samples j of a 16-wide block.
+	///
+	/// # Safety
+	/// AVX2, the module's memory contract, and `h > 0`.
+	pub unsafe fn hv16(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
+		// SAFETY: the caller's contract is the kernel's.
+		unsafe { hv16_avx2(dst, dst_stride, src, src_stride, h) }
+	}
 
 	// ymm0 to ymm5 hold the unrounded horizontal sums of rows y - 2 to y + 3.
-	.p2align 4
-	.globl kodecs_h264_hv16_avx2
-	.type kodecs_h264_hv16_avx2, @function
-kodecs_h264_hv16_avx2:
+	#[unsafe(naked)]
+	unsafe extern "sysv64" fn hv16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
+		core::arch::naked_asm!(
+			macros!(),
+			r#"
 		CONSTANTS
 		// Word pairs (1, -5), (20, 20), and (-5, 1), and 512 in each dword.
 		mov eax, 0xfffb0001
@@ -395,7 +411,8 @@ kodecs_h264_hv16_avx2:
 		jnz 2b
 		vzeroupper
 		ret
-	.size kodecs_h264_hv16_avx2, . - kodecs_h264_hv16_avx2
-	"#
-	);
+	"#,
+			purge!(),
+		)
+	}
 }
