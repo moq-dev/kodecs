@@ -141,6 +141,9 @@ impl<'a> SenderContext<'a> {
 		{
 			return;
 		}
+		if let Some(rtt) = ack.rtt() {
+			self.stats.tx_average_rtt = rtt.checked_mean();
+		}
 		if let Some(stats) = ack.statistics() {
 			self.sender
 				.send_buffer
@@ -213,12 +216,9 @@ impl<'a> SenderContext<'a> {
 					self.stats.tx_unique_data += 1;
 					self.output.send_data(now, d);
 				}
-				RetransmitNak(d) => {
+				RetransmitNak(d) | RetransmitRto(d) => {
 					self.stats.tx_retransmit_data += 1;
-					self.output.send_data(now, d);
-				}
-				RetransmitRto(d) => {
-					self.stats.tx_retransmit_data += 1;
+					self.stats.tx_retransmit_bytes += u64::try_from(d.wire_size()).unwrap();
 					self.output.send_data(now, d);
 				}
 				Drop(range, bytes) => {

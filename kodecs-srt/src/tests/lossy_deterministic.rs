@@ -6,7 +6,7 @@ use std::{str, time::Duration};
 
 use crate::Instant;
 
-use crate::{connection::Input, options::*};
+use crate::{connection::Input, options::*, packet::Packet};
 use rand::{SeedableRng, distr::Bernoulli, rngs::StdRng};
 use rand_distr::Normal;
 use tracing::{info, trace};
@@ -40,11 +40,17 @@ fn do_lossy_test(seed: u64, count: usize) {
 	let mut next_data = 0i32;
 	let mut dropped = 0i32;
 	let mut received = 0i32;
+	let mut retransmitted_bytes = 0;
 	loop {
 		let sender_next_time = if sender.is_open() {
 			assert_eq!(sender.next_data(now), None);
 
 			while let Some(packet) = sender.next_packet(now) {
+				if let (Packet::Data(data), _) = &packet
+					&& data.retransmitted
+				{
+					retransmitted_bytes += data.wire_size() as u64;
+				}
 				match simulation.next_packet_schedule(now) {
 					Some(release_at) => network.send(release_at, packet),
 					None => trace!("Dropping {:?}", packet),
@@ -112,6 +118,18 @@ fn do_lossy_test(seed: u64, count: usize) {
 
 	assert_ne!(received, 0);
 	assert!(dropped < 15, "Expected less than 15 drops, got {dropped}");
+
+	// Each side reports the round trip its role measures, twice the one-way delay, and none the
+	// other way: the receiver times ACK to ACK2, the sender reads the estimate each ACK carries.
+	let (sent, got) = (sender.statistics(), receiver.statistics());
+	for rtt in [sent.tx_average_rtt, got.rx_average_rtt] {
+		let rtt = rtt.expect("a measured round trip");
+		assert!(rtt.abs_diff(2 * delay_mean) < Duration::from_millis(10), "{rtt:?}");
+	}
+	assert_eq!((sent.rx_average_rtt, got.tx_average_rtt), (None, None));
+	// A 6% loss makes the sender repeat packets, and it counts every repeated byte it put out.
+	assert_ne!(retransmitted_bytes, 0);
+	assert_eq!(sent.tx_retransmit_bytes, retransmitted_bytes);
 }
 
 #[test]

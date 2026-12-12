@@ -898,6 +898,47 @@ mod duplex_connection {
 		assert_eq!(connection.handle_input(now, Input::Timer), Close);
 	}
 
+	/// A sender reports the round trip its peer's latest accepted ACK carries, and none while
+	/// that estimate is negative.
+	#[test]
+	fn the_sender_reports_the_peer_round_trip() {
+		let start = Instant::ZERO;
+		let mut config = new_connection(start);
+		config.settings.init_seq_num = SeqNumber(2);
+		let mut connection = DuplexConnection::new(config);
+		let mut now = start;
+		for _ in 0..2 {
+			connection.handle_input(now, Input::Data(Some((start, Bytes::new()))));
+		}
+		for _ in 0..2 {
+			now = now.saturating_add(SND);
+			assert_matches!(connection.handle_input(now, Input::Timer), SendPacket((Data(_), _)));
+		}
+		assert_eq!(connection.statistics().tx_average_rtt, None);
+
+		let mut full_ack = FullAckSeqNumber::INITIAL;
+		for (acked, rtt, reported) in [(3, 40_000, Some(40 * MILLIS)), (4, -1, None)] {
+			let packet = Control(ControlPacket {
+				timestamp: TimeStamp::MIN,
+				dest_sockid: SocketId(2),
+				control_type: Ack(Acknowledgement::Full(
+					SeqNumber(acked),
+					AckStatistics {
+						rtt: Rtt::new(TimeSpan::from_micros(rtt), TimeSpan::ZERO),
+						buffer_available: 10000,
+						packet_receive_rate: None,
+						estimated_link_capacity: None,
+						data_receive_rate: None,
+					},
+					full_ack,
+				)),
+			});
+			connection.handle_input(now, Input::Packet(Ok((packet, remote_addr()))));
+			assert_eq!(connection.statistics().tx_average_rtt, reported);
+			full_ack = full_ack + 1;
+		}
+	}
+
 	/// A driver with no room for released data isn't woken by a message waiting for that room.
 	#[test]
 	fn a_full_driver_sleeps_through_a_waiting_message() {
