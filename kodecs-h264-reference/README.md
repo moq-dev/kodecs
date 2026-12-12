@@ -33,7 +33,8 @@ crate, and the nightly runs it.
   (`lineup::Mode::Live`), x264 at `ultrafast`, `veryfast`, and `medium`, tuned `zerolatency`, and
   OpenH264 at a bitrate ladder per source. Both P pictures (`Mode::LiveQp`) and all-intra
   (`Mode::Intra`) compare those encoders plus Constrained Baseline x264 `medium` and
-  kodecs-h264 on one thread at QPs 22, 27, 32, and 37.
+  kodecs-h264 on one thread at QPs 22, 27, 32, and 37. Both x264 and OpenH264 disable
+  automatic scene cuts so each P curve uses one initial IDR, even across slide changes.
 - `benches/encode.rs` times each on the 1080p sources, live on one thread and on every core, and
   both fixed-QP modes on one thread, recording each frame's latency to its first and last encoded byte:
   `just bench -- -p kodecs-h264-reference --features encode-bench --bench encode`, after one

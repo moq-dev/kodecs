@@ -206,6 +206,5 @@ tools, and offline compression stay dropped.
 The spike proved the approach. The harness (`kodecs-h264-harness`, with
 OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.
 What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1),
-[the encoder's](/quest/m1/kodecs-h264/encoder/README.md) P frames and rate
-control (m1), and [drop-kani](/quest/m0/drop-kani.md) removes Kani proofs (keeping
+[the encoder's](/quest/m1/kodecs-h264/encoder/README.md) rate control (m1), and [drop-kani](/quest/m0/drop-kani.md) removes Kani proofs (keeping
 Verus frozen on the existing verified surface).

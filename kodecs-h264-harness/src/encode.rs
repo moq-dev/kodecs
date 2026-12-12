@@ -22,8 +22,8 @@ pub trait Encoder {
 	fn receive(&mut self) -> Result<Option<Chunk<'_>>>;
 }
 
-/// The stream every encoder the benchmarks compare is configured for, at matched settings: no
-/// B-frames and no lookahead, with one IDR picture then P pictures, or every picture intra.
+/// Matched streams without B frames or lookahead. The first picture and any further
+/// key requests are IDRs, with P pictures between them unless every picture is intra.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
 	/// Luma width in pixels.
@@ -34,8 +34,7 @@ pub struct Settings {
 	pub fps: (u32, u32),
 	/// How the encoder spends bits.
 	pub rate: Rate,
-	/// Whether every picture is intra coded, an IDR picture where the encoder only codes intra
-	/// pictures as IDR, rather than P pictures after the first.
+	/// Whether to code every picture intra regardless of key requests.
 	pub intra: bool,
 	/// Threads the encoder may use.
 	pub threads: usize,
