@@ -33,15 +33,22 @@ Implementation:
   - Replay a small 3-slot `Dpb<u8>` across bounded sequences (depth 4 to 5) of
     IDR, short-term reference, non-reference, MMCO operations (unmark
     short/long-term, assign long-term, clear/MMCO 5), bump, and drain.
-  - Assert `len() <= max_num_pics`, strictly monotonic output POC across bumps
-    between clears, bounded `reorder_shortfall`, no duplicate or orphaned handle
-    IDs, and no panics on erroring MMCOs.
+  - Assert `len() <= max_num_pics`, strictly monotonic output POC between
+    clears on conforming histories (where reordering does not exceed the SPS
+    limit), bounded `reorder_shortfall` with every out-of-order output raising
+    `reorder_shortfall` (up to `max_num_pics`) on histories that understate
+    reorder depth, no duplicate or orphaned handle IDs, and no panics on
+    erroring MMCOs.
 - **H.265 DPB history model (`codec/h265/dpb.rs`)**:
   - Replay a small 3-slot `Dpb<u8>` across bounded sequences (depth 4 to 5) of
     IDR/CRA, short-term and long-term RPS updates, `needs_bumping`/`bump`,
-    `mark_all_as_unused_for_ref`, and `drain`.
-  - Assert `entries().len() <= max_num_pics`, monotonic output POC between
-    drains, `output_overdue` consistency, and no leaked entries after `drain()`.
+    `mark_all_as_unused_for_ref`, `drain`, and `clear`.
+  - Assert `entries().len() <= max_num_pics`, monotonic output POC on
+    conforming histories between resets (restarting POC tracking on both
+    `drain()` + `clear()` and direct IDR `clear()`), `output_overdue`
+    consistency, no `needed_for_output` entries remaining after `drain()`, and
+    `entries().is_empty()` after the full reset (`drain()` + `clear()`, or
+    direct `clear()`).
 - **Verification**:
   - Add `.find(...)` witnesses reaching full-DPB bump, long-term reference
     replacement, and drain, and confirm each invariant fails on a temporarily

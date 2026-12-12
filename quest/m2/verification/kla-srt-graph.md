@@ -20,27 +20,45 @@ Settled (2026-12-11, `/quest-plan`):
   and `DuplexConnection` to bounded `kla::history` once released (rejected:
   putting all four SRT models on graph `Machine`, or leaving ARQ to bounded
   `kla::history` without cycle merging or liveness).
-- ✅ Derive `Clone, PartialEq, Eq, Hash` unconditionally on the internal
-  `kodecs-srt` structs used by these graph models for a simpler `cfg` surface
-  (rejected: `#[cfg_attr(test, derive(...))]` guards, or standalone mirror
-  structs that can drift from production code).
+- ✅ Implement `Clone, PartialEq, Eq, Hash` unconditionally on the internal
+  `kodecs-srt` structs used by these graph models (simpler `cfg` surface;
+  use a manual `PartialEq`/`Eq`/`Hash` on the cached-cipher key holder so the
+  derived expanded `aes` cipher is skipped while key bytes and rotation state
+  stay hashed, and zeroize-on-drop still clears every copy) (rejected:
+  `#[cfg_attr(test, derive(...))]` guards, or standalone mirror structs that
+  can drift from production code).
 - ✅ Run every `kla` model in `just test` / `just ci` with `kla.opt-level = 3`
-  in `[profile.dev.package]` and explicit `.max_states(...)` bounds keeping
+  in `[profile.dev.package]` (adding `aes`/`ctr` or `kodecs-srt` there too if
+  dev-profile runtime needs it) and explicit `.max_states(...)` bounds keeping
   total `kla` runtime to a few seconds (rejected: fast smoke bounds in
   `just test` plus deeper `#[ignore]` models in Nightly).
 
 Implementation:
 
-- **Workspace setup and internal derives**:
-  - Add `kla` to `kodecs-srt/Cargo.toml` `[dev-dependencies]` and add
-    `kla.opt-level = 3` to root `Cargo.toml` `[profile.dev.package]`.
-  - Derive `Clone, PartialEq, Eq, Hash` on the crate-private structs exercised
-    by the graph models (`ConnectionStatus`, `Encryption`, `Decryption`,
-    `StreamEncryptionKeys`, `SendBuffer`, `ReceiveBuffer`, `AckHistoryWindow`,
-    and their helper types), feeding every field that steps or rules read into
-    `Hash` (keeping `SendBuffer`'s RTO queue hashable after
-    [kodecs-srt-dos-and-correctness](/quest/m1/kodecs-srt-dos-and-correctness.md)
-    replaces its cyclic `Ord` ordering).
+- **Workspace setup and internal trait impls**:
+  - Add `kla = "0.4"` (published on crates.io with `Machine`, `Explore`, `Fair`,
+    and `Checker::live`; MSRV 1.88) to `kodecs-srt/Cargo.toml`
+    `[dev-dependencies]` and add `kla.opt-level = 3` to root `Cargo.toml`
+    `[profile.dev.package]` (plus `aes`/`ctr` if dev-profile AES-CTR makes the
+    key-rotation model slow).
+  - Implement `Clone, PartialEq, Eq, Hash` on the crate-private structs
+    exercised by the graph models (`ConnectionStatus`, `Encryption`,
+    `Decryption`, `StreamEncryptionKeys`, `SendBuffer`, `ReceiveBuffer`,
+    `AckHistoryWindow`, `Rtt`, and their helper types), feeding every field that
+    steps or rules read into `Hash`:
+    - On the encryption key/cipher holder (where
+      [kodecs-srt-dos-and-correctness](/quest/m1/kodecs-srt-dos-and-correctness.md)
+      caches expanded `aes::Aes{128,192,256}` block ciphers that lack
+      `Eq`/`Hash`), implement `PartialEq`/`Eq`/`Hash` manually to compare and
+      hash the key bytes and metadata while skipping the cached cipher (which is
+      a pure function of the key bytes).
+    - Replace `SendBuffer::rto_queue`'s `KeyedPriorityQueue` (which lacks
+      `Eq`/`Hash`) with a hashable ordered container (such as `BTreeSet` or
+      `BTreeMap`), or implement `PartialEq`/`Eq`/`Hash` over its canonical
+      sorted entries.
+    - Widen `SendBuffer`, `ReceiveBuffer`, and `AckHistoryWindow` from
+      `pub(super)` to `pub(crate)` (or drive the ARQ model through `Sender` and
+      `Receiver` under `protocol/`) so one test module can compose both sides.
 - **Key rotation model (`protocol/encryption/mod.rs`, `stream.rs`)**:
   - Compose real `Encryption` and `Decryption` over a small bounded
     lossy/duplicating/reordering channel with deterministic key generation and a
@@ -55,8 +73,11 @@ Implementation:
     close, remote shutdown packet, socket close, peer idle timeout, buffer flush
     completion, and coarse deadline ticks.
   - Check safety invariants and `kla::live`: every behavior reaches
-    `LinkStatus::Closed` without deadlocking or discarding unflushed media
-    before its drain deadline expires.
+    `LinkStatus::Closed` without deadlocking; graceful shutdown (local
+    data-stream close or remote shutdown packet) preserves unflushed sender
+    media until flushed or the sender drain deadline expires, while
+    `peer_idle` closes the sender immediately and preserves receiver drain until
+    flushed or the receiver drain deadline expires.
 - **Small-window ARQ model (`protocol/sender/buffer.rs`, `protocol/receiver/buffer.rs`, `history.rs`)**:
   - Compose real `SendBuffer`, `ReceiveBuffer`, and `AckHistoryWindow` with a
     small 3 to 4 packet window initialized near the 31-bit `SeqNumber` wrap
