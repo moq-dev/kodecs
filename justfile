@@ -130,10 +130,15 @@ test: fetch-tests
 		rlib=$(cargo test --all-targets --all-features --locked --no-run --message-format=json 2> /dev/null |
 			jq -r 'select(.reason == "compiler-artifact" and .target.name == "kodecs_h264" and (.target.kind | index("lib")))
 				| .filenames[] | select(endswith(".rlib"))')
-		[ -n "$rlib" ] || { echo 'just test: no kodecs-h264 rlib to check for unmangled symbols' >&2; exit 1; }
-		# Rust's v0 and legacy manglings start with _R and _ZN.
-		if nm --defined-only --extern-only "$rlib" 2> /dev/null | awk '$2 == "T" && $3 !~ /^(_R|_ZN)/' | grep .; then
-			echo 'just test: kodecs-h264 exports the unmangled symbols above' >&2
+		# Exactly one path: none, or a multi-line value, names no file.
+		[ -f "$rlib" ] || { echo "just test: expected one kodecs-h264 rlib, got: $rlib" >&2; exit 1; }
+		# Assigned apart from the test so an nm failure fails the recipe. Rust's v0 and legacy
+		# manglings start with _R and _ZN; rlibs' metadata members have no symbols to report.
+		symbols=$(nm --defined-only --extern-only "$rlib" 2> >(grep -v ': no symbols$' >&2))
+		unmangled=$(awk '$2 == "T" && $3 !~ /^(_R|_ZN)/' <<< "$symbols")
+		if [ -n "$unmangled" ]; then
+			echo "just test: kodecs-h264 exports unmangled symbols:" >&2
+			echo "$unmangled" >&2
 			exit 1
 		fi
 	fi

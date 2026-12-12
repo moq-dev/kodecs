@@ -211,53 +211,77 @@ pub mod asm {
 	// rdi = dst, rsi = dst_stride, rdx = src (the block's G), rcx = src_stride, r8 = h > 0.
 	// ymm15 = 20 and ymm14 = 5 in each word throughout.
 	//
-	// Every naked function lands in one assembler input, which rejects a `.macro` defined twice,
-	// so each body defines these and `purge!` drops them at its end.
-	macro_rules! macros {
+	// The kernels' shared steps, spliced in as text: assembler `.macro`s would collide by name with
+	// another copy of this crate's in one assembler input, as under fat LTO.
+	macro_rules! constants {
 		() => {
-			r#"
-	.macro CONSTANTS
+			"
 		mov eax, 20
 		vmovd xmm15, eax
 		vpbroadcastw ymm15, xmm15
 		mov eax, 5
 		vmovd xmm14, eax
-		vpbroadcastw ymm14, xmm14
-	.endm
+		vpbroadcastw ymm14, xmm14"
+		};
+	}
 
-	// \out = the unrounded 6-tap sum of the 16-wide rows at \p - 2 to \p + 3, in words:
+	// `$out` = the unrounded 6-tap sum of the 16-wide rows at `$p0` to `$p5`, in words:
 	// E + J + 20 (G + H) - 5 (F + I). Clobbers ymm8 and ymm9.
-	.macro TAP6 out, p0, p1, p2, p3, p4, p5
-		vpmovzxbw \out, xmmword ptr \p0
-		vpmovzxbw ymm8, xmmword ptr \p5
-		vpaddw \out, \out, ymm8
-		vpmovzxbw ymm8, xmmword ptr \p2
-		vpmovzxbw ymm9, xmmword ptr \p3
-		vpaddw ymm8, ymm8, ymm9
-		vpmullw ymm8, ymm8, ymm15
-		vpaddw \out, \out, ymm8
-		vpmovzxbw ymm8, xmmword ptr \p1
-		vpmovzxbw ymm9, xmmword ptr \p4
-		vpaddw ymm8, ymm8, ymm9
-		vpmullw ymm8, ymm8, ymm14
-		vpsubw \out, \out, ymm8
-	.endm
+	macro_rules! tap6 {
+		($out:literal, $p0:literal, $p1:literal, $p2:literal, $p3:literal, $p4:literal, $p5:literal) => {
+			concat!(
+				"vpmovzxbw ",
+				$out,
+				", xmmword ptr ",
+				$p0,
+				"\n",
+				"vpmovzxbw ymm8, xmmword ptr ",
+				$p5,
+				"\n",
+				"vpaddw ",
+				$out,
+				", ",
+				$out,
+				", ymm8\n",
+				"vpmovzxbw ymm8, xmmword ptr ",
+				$p2,
+				"\n",
+				"vpmovzxbw ymm9, xmmword ptr ",
+				$p3,
+				"\n",
+				"vpaddw ymm8, ymm8, ymm9\n",
+				"vpmullw ymm8, ymm8, ymm15\n",
+				"vpaddw ",
+				$out,
+				", ",
+				$out,
+				", ymm8\n",
+				"vpmovzxbw ymm8, xmmword ptr ",
+				$p1,
+				"\n",
+				"vpmovzxbw ymm9, xmmword ptr ",
+				$p4,
+				"\n",
+				"vpaddw ymm8, ymm8, ymm9\n",
+				"vpmullw ymm8, ymm8, ymm14\n",
+				"vpsubw ",
+				$out,
+				", ",
+				$out,
+				", ymm8",
+			)
+		};
+	}
 
 	// Rounds ymm0 by (v + 16) >> 5, clips it to bytes, and stores 16 at [rdi].
-	.macro STORE_HALF
+	macro_rules! store_half {
+		() => {
+			"
 		vpaddw ymm0, ymm0, ymm13
 		vpsraw ymm0, ymm0, 5
 		vextracti128 xmm1, ymm0, 1
 		vpackuswb xmm0, xmm0, xmm1
-		vmovdqu xmmword ptr [rdi], xmm0
-	.endm
-	"#
-		};
-	}
-
-	macro_rules! purge {
-		() => {
-			".purgem CONSTANTS\n.purgem TAP6\n.purgem STORE_HALF"
+		vmovdqu xmmword ptr [rdi], xmm0"
 		};
 	}
 
@@ -273,15 +297,16 @@ pub mod asm {
 	#[unsafe(naked)]
 	unsafe extern "sysv64" fn h16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
 		core::arch::naked_asm!(
-			macros!(),
+			constants!(),
 			r#"
-		CONSTANTS
 		mov eax, 16
 		vmovd xmm13, eax
 		vpbroadcastw ymm13, xmm13
 	2:
-		TAP6 ymm0, [rdx-2], [rdx-1], [rdx], [rdx+1], [rdx+2], [rdx+3]
-		STORE_HALF
+		"#,
+			tap6!("ymm0", "[rdx-2]", "[rdx-1]", "[rdx]", "[rdx+1]", "[rdx+2]", "[rdx+3]"),
+			store_half!(),
+			r#"
 		add rdx, rcx
 		add rdi, rsi
 		dec r8
@@ -289,7 +314,6 @@ pub mod asm {
 		vzeroupper
 		ret
 	"#,
-			purge!(),
 		)
 	}
 
@@ -305,9 +329,8 @@ pub mod asm {
 	#[unsafe(naked)]
 	unsafe extern "sysv64" fn v16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
 		core::arch::naked_asm!(
-			macros!(),
+			constants!(),
 			r#"
-		CONSTANTS
 		mov eax, 16
 		vmovd xmm13, eax
 		vpbroadcastw ymm13, xmm13
@@ -318,8 +341,18 @@ pub mod asm {
 		lea r10, [rcx + rcx*2]
 	2:
 		lea r11, [r9 + rcx*4]
-		TAP6 ymm0, [r9], [r9+rcx], [r9+rcx*2], [r9+r10], [r11], [r11+rcx]
-		STORE_HALF
+		"#,
+			tap6!(
+				"ymm0",
+				"[r9]",
+				"[r9+rcx]",
+				"[r9+rcx*2]",
+				"[r9+r10]",
+				"[r11]",
+				"[r11+rcx]"
+			),
+			store_half!(),
+			r#"
 		add r9, rcx
 		add rdi, rsi
 		dec r8
@@ -327,7 +360,6 @@ pub mod asm {
 		vzeroupper
 		ret
 	"#,
-			purge!(),
 		)
 	}
 
@@ -344,9 +376,8 @@ pub mod asm {
 	#[unsafe(naked)]
 	unsafe extern "sysv64" fn hv16_avx2(dst: *mut u8, dst_stride: usize, src: *const u8, src_stride: usize, h: usize) {
 		core::arch::naked_asm!(
-			macros!(),
+			constants!(),
 			r#"
-		CONSTANTS
 		// Word pairs (1, -5), (20, 20), and (-5, 1), and 512 in each dword.
 		mov eax, 0xfffb0001
 		vmovd xmm13, eax
@@ -364,18 +395,22 @@ pub mod asm {
 		mov r9, rdx
 		sub r9, rcx
 		sub r9, rcx
-		TAP6 ymm0, [r9-2], [r9-1], [r9], [r9+1], [r9+2], [r9+3]
-		add r9, rcx
-		TAP6 ymm1, [r9-2], [r9-1], [r9], [r9+1], [r9+2], [r9+3]
-		add r9, rcx
-		TAP6 ymm2, [r9-2], [r9-1], [r9], [r9+1], [r9+2], [r9+3]
-		add r9, rcx
-		TAP6 ymm3, [r9-2], [r9-1], [r9], [r9+1], [r9+2], [r9+3]
-		add r9, rcx
-		TAP6 ymm4, [r9-2], [r9-1], [r9], [r9+1], [r9+2], [r9+3]
+		"#,
+			tap6!("ymm0", "[r9-2]", "[r9-1]", "[r9]", "[r9+1]", "[r9+2]", "[r9+3]"),
+			"add r9, rcx",
+			tap6!("ymm1", "[r9-2]", "[r9-1]", "[r9]", "[r9+1]", "[r9+2]", "[r9+3]"),
+			"add r9, rcx",
+			tap6!("ymm2", "[r9-2]", "[r9-1]", "[r9]", "[r9+1]", "[r9+2]", "[r9+3]"),
+			"add r9, rcx",
+			tap6!("ymm3", "[r9-2]", "[r9-1]", "[r9]", "[r9+1]", "[r9+2]", "[r9+3]"),
+			"add r9, rcx",
+			tap6!("ymm4", "[r9-2]", "[r9-1]", "[r9]", "[r9+1]", "[r9+2]", "[r9+3]"),
+			r#"
 		add r9, rcx
 	2:
-		TAP6 ymm5, [r9-2], [r9-1], [r9], [r9+1], [r9+2], [r9+3]
+		"#,
+			tap6!("ymm5", "[r9-2]", "[r9-1]", "[r9]", "[r9+1]", "[r9+2]", "[r9+3]"),
+			r#"
 		add r9, rcx
 		vpunpcklwd ymm6, ymm0, ymm1
 		vpmaddwd ymm6, ymm6, ymm13
@@ -412,7 +447,6 @@ pub mod asm {
 		vzeroupper
 		ret
 	"#,
-			purge!(),
 		)
 	}
 }
