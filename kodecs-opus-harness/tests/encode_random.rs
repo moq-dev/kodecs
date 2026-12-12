@@ -1,7 +1,7 @@
 //! Differential checks of random encoder settings and inputs against C libopus 1.6.1.
 
 use kodecs_opus_harness::stream::{Mode, Source, Spec};
-use kodecs_opus_harness::{Application, EncoderConfig, Implementation, Signal, Version};
+use kodecs_opus_harness::{Application, Encode, EncoderConfig, Implementation, Signal, Version};
 
 /// Random rates, frame sizes, bitrates, tunings, packet buffers, gains, and resets encode into
 /// the same packets, or fail alike. They reach what moq-audio's settings rarely do: mode and
@@ -41,7 +41,11 @@ fn random_settings_match_libopus() {
 			mode: Mode::Celt,
 		};
 		let label = format!("case {case}: {config:?}, {frame} samples, {:?}", spec.source);
-		let mut reference = Implementation::Libopus(Version::V1_6_1).encoder(&config).unwrap();
+		let mut reference = Implementation::Libopus(Version::V1_6_1)
+			.libopus()
+			.unwrap()
+			.encoder(&config)
+			.unwrap();
 		let mut ours = Implementation::KodecsOpus.encoder(&config).unwrap();
 
 		let channels = usize::from(channels);
@@ -66,6 +70,10 @@ fn random_settings_match_libopus() {
 				_ => 1275 * 6,
 			};
 			let (mut expected, mut actual) = (vec![0; room], vec![0; room]);
+			// libopus 1.6.1 forces mono for good after a delayed stereo to mono switch, the one
+			// divergence kodecs-opus keeps (tests/encode_mono_latch.rs); undo it so every packet
+			// still compares.
+			reference.unforce_channels().unwrap();
 			let e = reference.encode(&input, &mut expected);
 			let a = ours.encode(&input, &mut actual);
 			let same = match (e, a) {

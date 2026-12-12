@@ -172,9 +172,6 @@ pub struct Encoder {
 	user_bitrate: Option<i32>,
 	/// The bitrate the current packet targets.
 	bitrate_bps: i32,
-	/// Set for good once a multi-frame packet delays a stereo to mono switch, as libopus 1.6.1
-	/// sets `force_channels` and never restores it.
-	force_mono: bool,
 	/// The tonality analysis's percent chance of speech, kept over silence.
 	voice_ratio: Option<i32>,
 	silk_mode: silk::Control,
@@ -204,7 +201,6 @@ impl Encoder {
 			signal: Signal::Auto,
 			user_bitrate: None,
 			bitrate_bps: 3000 + fs * channels as i32,
-			force_mono: false,
 			voice_ratio: None,
 			silk_mode: silk::Control {
 				api_channels: channels,
@@ -272,11 +268,6 @@ impl Encoder {
 	}
 
 	/// Forget all history, as if newly created, keeping every setting.
-	///
-	/// Like libopus 1.6.1, once a stereo encoder coding several frames per packet (over 20 ms
-	/// in hybrid, over 60 ms in SILK) starts a delayed switch to mono, it codes mono from then
-	/// on, even across a reset and though that packet itself may still be stereo; create a new
-	/// encoder to code stereo again.
 	pub fn reset(&mut self) -> Result<(), Error> {
 		self.analysis.reset();
 		self.celt.reset();
@@ -381,7 +372,7 @@ impl Encoder {
 		if (!analysis_info.valid || analysis_info.activity_probability > DTX_ACTIVITY_THRESHOLD) && !is_silence {
 			self.state.peak_signal_energy = max(0.999 * self.state.peak_signal_energy, compute_frame_energy(pcm));
 		}
-		let stereo_width = if channels == 2 && !self.force_mono {
+		let stereo_width = if channels == 2 {
 			compute_stereo_width(pcm, frame_size, fs, &mut self.state.width)
 		} else {
 			0.0
@@ -452,9 +443,7 @@ impl Encoder {
 			(Signal::Auto, None) => 48,
 		};
 
-		if self.force_mono && channels == 2 {
-			self.state.stream_channels = 1;
-		} else if channels == 2 {
+		if channels == 2 {
 			let mut stereo_threshold = STEREO_MUSIC_THRESHOLD
 				+ ((voice_est * voice_est * (STEREO_VOICE_THRESHOLD - STEREO_MUSIC_THRESHOLD)) >> 14);
 			if self.state.stream_channels == 2 {
@@ -671,10 +660,11 @@ impl Encoder {
 			let mut tmp_data = [0u8; MAX_PACKET];
 			let mut rp = Repacketizer::new();
 
+			// libopus 1.6.1 also sets `force_channels` to mono here and never restores it, so one
+			// delayed stereo to mono switch codes mono for good, even across a reset. Like 1.3.1,
+			// we let later packets choose their channels again: the one divergence from 1.6.1.
 			let bak_to_mono = self.silk_mode.to_mono;
-			if bak_to_mono {
-				self.force_mono = true;
-			} else {
+			if !bak_to_mono {
 				self.state.prev_channels = self.state.stream_channels;
 			}
 

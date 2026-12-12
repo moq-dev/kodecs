@@ -21,7 +21,7 @@ the workspace had 96 `allow(` sites vs 15 `expect(` sites.
   deleting any suppression that triggers `unfulfilled_lint_expectations`.
 - Handle genuinely un-expectable sites carefully so cross-platform (`linux`,
   `macos`, `windows`; `x86_64`, `aarch64`) and multi-tool (`cargo clippy`,
-  `cargo doc`, `just reference`, `just verify`, `just kani`) runs never hit
+  `cargo doc`, `just reference`, `just verify`) runs never hit
   false `unfulfilled_lint_expectations`:
   - Bindgen / FFI modules (`kodecs-nvenc/src/sys/mod.rs`,
     `kodecs-vaapi/src/bindings.rs`, `kodecs-pipewire/src/lib.rs`,

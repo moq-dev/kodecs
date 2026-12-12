@@ -8,12 +8,14 @@ exports through rustdoc.
 
 ## Plan
 
-The docs audit found 150 missing-docs warnings on the handwritten API. Start
-with `RUSTDOCFLAGS="--force-warn missing_docs" cargo doc -p kodecs-rtmp --no-deps
---all-features --locked` in the Nix dev shell. Inventory the exports again after
-the API changes proposed by the [code audit](https://github.com/moq-dev/kodecs/pull/23),
-then enable `missing_docs` for the remaining API.
+The docs audit found 150 missing-docs warnings on the handwritten API before
+the 0.2 trim ([moq-dev/kodecs#83](https://github.com/moq-dev/kodecs/pull/83)).
+Take a fresh inventory with `RUSTDOCFLAGS="--force-warn missing_docs"
+cargo doc -p kodecs-rtmp --no-deps --all-features --locked` in the Nix dev
+shell, then enable `missing_docs` for the current API.
 
-## Required
+Settled (2026-12-10, `/quest-plan` backlog audit):
 
-- [m1](/quest/m1/README.md) - document the API after the current cleanup lands
+- ✅ Clear the `m1` milestone gate and document the current API directly so
+  later changes satisfy the lint when they land (rejected: keeping the `m1`
+  gate; gating on `m1` RTMP quests).
