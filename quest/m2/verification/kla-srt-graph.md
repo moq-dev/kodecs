@@ -1,0 +1,83 @@
+# [M] Model-check kodecs-srt key rotation, shutdown, and ARQ with kla
+
+## Goal
+
+Exhaustively verify `kodecs-srt`'s cyclic protocol sub-machines (key rotation,
+shutdown/drain lifecycle, and small-window ARQ) with `kla` graph `Machine` and
+`kla::live` tests running inside `just test` / `just ci` on every platform, so
+replay, IV-reuse, wraparound, and termination bugs are caught before landing
+without slowing CI. Non-goals: modeling `MultiplexListener` or full
+`DuplexConnection` here (covered by
+[kla-srt-history](/quest/m2/verification/kla-srt-history.md)), re-proving
+`kodecs-h264`'s Verus surface, or adding a separate Nightly-only proof job.
+
+## Plan
+
+Settled (2026-12-11, `/quest-plan`):
+
+- ✅ Use graph `Machine` + `kla::live` for `kodecs-srt` key rotation,
+  shutdown/drain, and small-window ARQ, and leave `MultiplexListener`/`Connect`
+  and `DuplexConnection` to bounded `kla::history` once released (rejected:
+  putting all four SRT models on graph `Machine`, or leaving ARQ to bounded
+  `kla::history` without cycle merging or liveness).
+- ✅ Derive `Clone, PartialEq, Eq, Hash` unconditionally on the internal
+  `kodecs-srt` structs used by these graph models for a simpler `cfg` surface
+  (rejected: `#[cfg_attr(test, derive(...))]` guards, or standalone mirror
+  structs that can drift from production code).
+- ✅ Run every `kla` model in `just test` / `just ci` with `kla.opt-level = 3`
+  in `[profile.dev.package]` and explicit `.max_states(...)` bounds keeping
+  total `kla` runtime to a few seconds (rejected: fast smoke bounds in
+  `just test` plus deeper `#[ignore]` models in Nightly).
+
+Implementation:
+
+- **Workspace setup and internal derives**:
+  - Add `kla` to `kodecs-srt/Cargo.toml` `[dev-dependencies]` and add
+    `kla.opt-level = 3` to root `Cargo.toml` `[profile.dev.package]`.
+  - Derive `Clone, PartialEq, Eq, Hash` on the crate-private structs exercised
+    by the graph models (`ConnectionStatus`, `Encryption`, `Decryption`,
+    `StreamEncryptionKeys`, `SendBuffer`, `ReceiveBuffer`, `AckHistoryWindow`,
+    and their helper types), feeding every field that steps or rules read into
+    `Hash` (keeping `SendBuffer`'s RTO queue hashable after
+    [kodecs-srt-dos-and-correctness](/quest/m1/kodecs-srt-dos-and-correctness.md)
+    replaces its cyclic `Ord` ordering).
+- **Key rotation model (`protocol/encryption/mod.rs`, `stream.rs`)**:
+  - Compose real `Encryption` and `Decryption` over a small bounded
+    lossy/duplicating/reordering channel with deterministic key generation and a
+    short refresh period.
+  - Check safety invariants: never reuse an AES-CTR `(key, seq)` IV; delayed or
+    replayed KM packets (including two-rotation-old replays) never overwrite the
+    active key or break decryption of in-flight packets.
+  - Check `kla::live` under weak fairness on KM delivery: key rotation completes
+    and advances generations before `KeyExpired`.
+- **Shutdown and drain model (`connection/status.rs`)**:
+  - Drive real `ConnectionStatus` across all interleavings of local data-stream
+    close, remote shutdown packet, socket close, peer idle timeout, buffer flush
+    completion, and coarse deadline ticks.
+  - Check safety invariants and `kla::live`: every behavior reaches
+    `LinkStatus::Closed` without deadlocking or discarding unflushed media
+    before its drain deadline expires.
+- **Small-window ARQ model (`protocol/sender/buffer.rs`, `protocol/receiver/buffer.rs`, `history.rs`)**:
+  - Compose real `SendBuffer`, `ReceiveBuffer`, and `AckHistoryWindow` with a
+    small 3 to 4 packet window initialized near the 31-bit `SeqNumber` wrap
+    boundary, coarse discrete ticks, and bounded packet loss, duplication,
+    reordering, NAK, ACK/ACK2, and TSBPD drop.
+  - Check safety invariants: `buffer_len_bytes` matches the buffered wire sizes,
+    send and receive buffers stay within their configured limits, `lost_list`
+    and the RTO queue stay consistent with `buffer`, delivered messages stay in
+    order, and hostile ACK/NAK/DropReq inputs never panic.
+  - Check `kla::live` under fair delivery: every sent packet is eventually
+    delivered or dropped by TSBPD, never wedged forever.
+- **Verification**:
+  - Add `.find(...)` witness tests proving each model actually reaches key
+    rotation, graceful drain, and loss recovery, and confirm each invariant and
+    liveness property fails on a temporarily broken variant during development.
+  - Verify total `kla` test runtime stays within a few seconds under `just ci`.
+
+## Required
+
+- [Fix kodecs-srt DoS and correctness](/quest/m1/kodecs-srt-dos-and-correctness.md) - lands deterministic RNG injection, replaces cyclic `rto_queue` ordering, and fixes the known KM-replay and `AckHistoryWindow::is_finished` bugs before model checking
+
+## Related
+
+- [Model-check kodecs-srt listener and connection with kla::history](/quest/m2/verification/kla-srt-history.md) - covers end-to-end `MultiplexListener`/`Connect` and `DuplexConnection` sequences once `kla::history` ships
