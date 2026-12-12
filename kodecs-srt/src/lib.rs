@@ -58,6 +58,7 @@ pub mod options;
 /// The datagram a driver parses and serializes.
 pub mod packet;
 mod protocol;
+mod rng;
 /// Validated options for the listener and caller.
 pub mod settings;
 /// Connection and listener statistics.

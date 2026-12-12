@@ -10,6 +10,7 @@ use bytes::Bytes;
 
 use crate::{
 	connection::{ConnectionSettings, ConnectionStatus},
+	settings::CipherSettings,
 	options::*,
 	packet::*,
 	protocol::{
@@ -32,11 +33,11 @@ pub(crate) struct Sender {
 }
 
 impl Sender {
-	pub(crate) fn new(settings: ConnectionSettings) -> Self {
+	pub(crate) fn new(settings: &ConnectionSettings, cipher: Option<CipherSettings>) -> Self {
 		Self {
 			time_base: TimeBase::new(settings.socket_start_time),
-			encapsulation: Encapsulation::new(&settings),
-			send_buffer: SendBuffer::new(&settings),
+			encapsulation: Encapsulation::new(settings),
+			send_buffer: SendBuffer::new(settings, cipher),
 			congestion_control: SenderCongestionControl::new(settings.bandwidth.clone()),
 		}
 	}
@@ -61,6 +62,11 @@ impl Sender {
 
 	pub(crate) fn tx_buffered_bytes(&self) -> u64 {
 		u64::try_from(self.send_buffer.len_bytes()).unwrap()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn stream_keys(&self) -> Option<&crate::protocol::encryption::stream::StreamEncryptionKeys> {
+		self.send_buffer.encryption.stream_keys()
 	}
 
 	#[cfg(any(test, feature = "fuzz"))]

@@ -10,6 +10,7 @@ use keyed_priority_queue::KeyedPriorityQueue;
 
 use crate::{
 	connection::ConnectionSettings,
+	settings::CipherSettings,
 	options::{ByteCount, PacketCount},
 	packet::*,
 	protocol::{
@@ -54,9 +55,9 @@ type DroppedPackets = (PacketCount, ByteCount);
 type PushDataResult = Result<(), DroppedPackets>;
 
 impl SendBuffer {
-	pub(super) fn new(settings: &ConnectionSettings) -> Self {
+	pub(super) fn new(settings: &ConnectionSettings, cipher: Option<CipherSettings>) -> Self {
 		Self {
-			encryption: Encryption::new(settings.cipher.clone()),
+			encryption: Encryption::new(cipher),
 			next_ordinal: 0,
 			buffer: VecDeque::new(),
 			buffer_len_bytes: 0,
@@ -639,7 +640,6 @@ mod test {
 			max_flow_size: PacketCount(8192),
 			send_tsbpd_latency: TSBPD,
 			recv_tsbpd_latency: TSBPD,
-			cipher: None,
 			stream_id: None,
 			bandwidth: Default::default(),
 			recv_buffer_size: PacketCount(8196),
@@ -680,19 +680,18 @@ mod test {
 	#[test]
 	fn queued_plaintext_rotates_at_send_and_retains_retransmittable_keys() {
 		use crate::{protocol::encryption::Decryption, settings::*};
+		let key_settings = KeySettings {
+			passphrase: Passphrase::try_from("window test".to_owned()).unwrap(),
+			key_size: KeySize::AES128,
+			direction: MediaDirection::Send,
+		};
 		let cipher = CipherSettings::new_random(
-			&KeySettings {
-				passphrase: Passphrase::try_from("window test".to_owned()).unwrap(),
-				key_size: KeySize::AES128,
-				direction: MediaDirection::Send,
-			},
+			&key_settings,
 			&KeyMaterialRefreshSettings::new(4, 2).unwrap(),
+			&mut crate::rng::test_rng(),
 		);
-		let mut receiver = Decryption::new(Some(cipher.clone()));
-		let mut buffer = SendBuffer::new(&ConnectionSettings {
-			cipher: Some(cipher),
-			..new_settings()
-		});
+		let mut receiver = Decryption::new(Some(cipher.peer(&key_settings)));
+		let mut buffer = SendBuffer::new(&new_settings(), Some(cipher));
 		let ts = TimeStamp::MIN;
 		let payload = Bytes::from_static(b"rotate while retained");
 		for n in 0..12 {
@@ -757,7 +756,7 @@ mod test {
 			send_buffer_size: PacketCount(1),
 			..new_settings()
 		};
-		let mut buffer = SendBuffer::new(&settings);
+		let mut buffer = SendBuffer::new(&settings, None);
 		let first = test_data_packet(0, false);
 		let next = test_data_packet(1, false);
 		buffer.push_data(first).unwrap();
@@ -778,7 +777,7 @@ mod test {
 	fn send_packets() {
 		use SenderAction::*;
 		let start = TimeStamp::MIN;
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 		for n in 0..=16u32 {
 			let _ = buffer.push_data(test_data_packet(n, false));
 		}
@@ -806,7 +805,7 @@ mod test {
 	fn nak_retransmit() {
 		use SenderAction::*;
 		let start = TimeStamp::MIN;
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 
 		for n in 0..=13 {
 			let _ = buffer.push_data(test_data_packet(n, false));
@@ -847,7 +846,7 @@ mod test {
 	fn rto_retransmit() {
 		use SenderAction::*;
 		let start = TimeStamp::MAX;
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 
 		for n in 0..=2 {
 			let _ = buffer.push_data(test_data_packet(n, false));
@@ -877,7 +876,7 @@ mod test {
 	fn ack() {
 		use AckError::*;
 		let now = TimeStamp::MIN;
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 
 		for n in 0..=5 {
 			let _ = buffer.push_data(test_data_packet(n, false));
@@ -927,7 +926,7 @@ mod test {
 	fn nak() {
 		use Loss::*;
 		let now = TimeStamp::MIN;
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 
 		for n in 0..=2 {
 			let _ = buffer.push_data(test_data_packet(n, false));
@@ -965,7 +964,7 @@ mod test {
 	#[test]
 	fn nak_then_ack() {
 		let now = TimeStamp::MIN;
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 
 		for n in 0..=2 {
 			let _ = buffer.push_data(test_data_packet(n, false));
@@ -982,7 +981,7 @@ mod test {
 	#[test]
 	fn loss_ranges_spanning_half_the_space() {
 		use Loss::*;
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 		for n in 0..=4 {
 			let _ = buffer.push_data(test_data_packet(n, false));
 		}
@@ -1025,7 +1024,7 @@ mod test {
 		use Loss::*;
 		use SenderAction::*;
 		let start = TimeStamp::MIN;
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 		for n in 0..=4 {
 			let _ = buffer.push_data(test_data_packet(n, false));
 		}
@@ -1068,7 +1067,7 @@ mod test {
 	fn buffer_duration_size() {
 		use SenderAction::*;
 
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 		assert_eq!(buffer.duration(), Duration::from_micros(0));
 
 		let wire_size = test_data_packet(0, false).wire_size();
@@ -1105,7 +1104,7 @@ mod test {
 
 	#[test]
 	fn flow_window_exceeded() {
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 
 		let max_flow_size = new_settings().max_flow_size.0 as u32 + 1;
 		for n in 0..max_flow_size {
@@ -1134,7 +1133,7 @@ mod test {
 	/// drain deadline is resent once, early, even through a full flow window, and stays buffered.
 	#[test]
 	fn closing_retries_the_tail_once() {
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 		for n in 0..2 {
 			assert_eq!(buffer.push_data(test_data_packet(n, false)), Ok(()));
 		}
@@ -1159,7 +1158,7 @@ mod test {
 	/// handshake's window.
 	#[test]
 	fn ack_credit_bounds_the_flow_window() {
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 		for n in 0..4 {
 			assert_eq!(buffer.push_data(test_data_packet(n, false)), Ok(()));
 		}
@@ -1195,7 +1194,7 @@ mod test {
 		let mut buffer = SendBuffer::new(&ConnectionSettings {
 			send_buffer_size: PacketCount(2),
 			..new_settings()
-		});
+		}, None);
 		buffer.apply_credit(SeqNumber(0), 1);
 		buffer.push_data(test_data_packet(0, false)).unwrap();
 		buffer.push_data(test_data_packet(1, false)).unwrap();
@@ -1210,7 +1209,7 @@ mod test {
 
 	#[test]
 	fn max_send_buffer_size() {
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 
 		let send_buffer_size = new_settings().send_buffer_size.0 as u32;
 		for n in 0..send_buffer_size {
@@ -1228,7 +1227,7 @@ mod test {
 	#[test]
 	fn loss_then_fill_buffer() {
 		let now = TimeStamp::MIN;
-		let mut buffer = SendBuffer::new(&new_settings());
+		let mut buffer = SendBuffer::new(&new_settings(), None);
 
 		for n in 0..=2 {
 			assert_matches!(buffer.push_data(test_data_packet(n, false)), Ok(_));

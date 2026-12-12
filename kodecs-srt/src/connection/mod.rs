@@ -30,6 +30,8 @@ use crate::{
 #[derive(Debug, Eq, PartialEq)]
 pub struct Connection {
 	pub settings: ConnectionSettings,
+	/// The keys, if the connection is encrypted, which only its media direction gets.
+	pub(crate) cipher: Option<CipherSettings>,
 	pub(crate) handshake: Handshake,
 }
 
@@ -83,8 +85,6 @@ pub struct ConnectionSettings {
 	pub recv_buffer_size: PacketCount,
 	/// Size of the send buffer, in packets
 	pub send_buffer_size: PacketCount,
-	/// The keys, if the connection is encrypted.
-	pub(crate) cipher: Option<CipherSettings>,
 	pub stream_id: Option<String>,
 	pub(crate) bandwidth: LiveBandwidthMode,
 	pub(crate) statistics_interval: Duration,
@@ -93,6 +93,8 @@ pub struct ConnectionSettings {
 #[derive(Debug)]
 pub struct DuplexConnection {
 	settings: ConnectionSettings,
+	/// The one direction media flows in, if the connection is encrypted.
+	encrypted: Option<MediaDirection>,
 	timers: Timers,
 	handshake: Handshake,
 	output: Output,
@@ -157,9 +159,14 @@ impl Debug for Action<'_> {
 impl DuplexConnection {
 	pub fn new(connection: Connection) -> DuplexConnection {
 		let settings = connection.settings;
+		let encrypted = connection.cipher.as_ref().map(|cipher| cipher.direction);
+		let (send_cipher, receive_cipher) = match connection.cipher {
+			Some(cipher) if cipher.direction == MediaDirection::Send => (Some(cipher), None),
+			cipher => (None, cipher),
+		};
 
 		DuplexConnection {
-			settings: settings.clone(),
+			encrypted,
 			handshake: connection.handshake,
 			output: Output::new(&settings),
 			status: ConnectionStatus::with_timeouts(settings.send_tsbpd_latency * 2, settings.recv_tsbpd_latency * 2),
@@ -169,8 +176,9 @@ impl DuplexConnection {
 				settings.peer_idle_timeout,
 			),
 			stats: SocketStatistics::new(),
-			receiver: Receiver::new(settings.clone()),
-			sender: Sender::new(settings),
+			receiver: Receiver::new(&settings, receive_cipher),
+			sender: Sender::new(&settings, send_cipher),
+			settings,
 		}
 	}
 
@@ -206,6 +214,14 @@ impl DuplexConnection {
 
 	pub fn settings(&self) -> &ConnectionSettings {
 		&self.settings
+	}
+
+	/// The keys of whichever direction owns them.
+	#[cfg(test)]
+	pub(crate) fn stream_keys(&self) -> Option<&crate::protocol::encryption::stream::StreamEncryptionKeys> {
+		self.sender
+			.stream_keys()
+			.or(self.receiver.decryption.stream_keys())
 	}
 
 	/// Panics if the send or receive buffer escapes its own capacity or ordering.
@@ -367,13 +383,7 @@ impl DuplexConnection {
 		}
 		self.debug(now, "input", &data.as_ref().map(Media));
 		match data {
-			Some(_)
-				if self
-					.settings
-					.cipher
-					.as_ref()
-					.is_some_and(|c| c.direction == MediaDirection::Receive) =>
-			{
+			Some(_) if self.encrypted == Some(MediaDirection::Receive) => {
 				self.abort(now)
 			}
 			Some(item) => {
@@ -458,13 +468,7 @@ impl DuplexConnection {
 		self.stats.rx_all_packets += 1;
 		self.stats.rx_all_bytes += u64::try_from(packet.wire_size()).unwrap();
 		match packet {
-			Packet::Data(_)
-				if self
-					.settings
-					.cipher
-					.as_ref()
-					.is_some_and(|c| c.direction == MediaDirection::Send) =>
-			{
+			Packet::Data(_) if self.encrypted == Some(MediaDirection::Send) => {
 				self.abort(now)
 			}
 			Packet::Data(data) => {
@@ -510,12 +514,7 @@ impl DuplexConnection {
 		use self::SrtControlPacket::*;
 		match pack {
 			HandshakeRequest(_) | HandshakeResponse(_) => self.unsolicited(now, "handshake", &pack),
-			KeyRefreshRequest(_)
-				if self
-					.settings
-					.cipher
-					.as_ref()
-					.is_some_and(|c| c.direction == MediaDirection::Send) => {}
+			KeyRefreshRequest(_) if self.encrypted == Some(MediaDirection::Send) => {}
 			KeyRefreshRequest(keying_material) => self.receiver().handle_key_refresh_request(now, *keying_material),
 			KeyRefreshResponse(keying_material) => self.sender().handle_key_refresh_response(*keying_material),
 			Reject | StreamId(_) => self.unsolicited(now, "unexpected SRT control", &pack),
@@ -620,13 +619,13 @@ mod duplex_connection {
 				recv_tsbpd_latency: TSBPD,
 				recv_buffer_size: PacketCount(1024),
 				send_buffer_size: PacketCount(1024),
-				cipher: None,
 				stream_id: None,
 				bandwidth: LiveBandwidthMode::Unlimited,
 				statistics_interval: Duration::from_secs(10),
 				peer_idle_timeout: Duration::from_secs(5),
 				too_late_packet_drop: true,
 			},
+			cipher: None,
 			handshake: crate::protocol::handshake::Handshake::Connector,
 		}
 	}

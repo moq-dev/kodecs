@@ -2,13 +2,12 @@ mod input;
 mod session;
 mod statistics;
 
-use std::{
-	collections::HashMap,
-	fmt::Debug,
-	hash::{BuildHasher, RandomState},
-	net::SocketAddr,
-	time::Duration,
-};
+use std::{collections::HashMap, fmt::Debug, net::SocketAddr, time::Duration};
+
+use hmac::{Hmac, KeyInit, Mac};
+use rand::CryptoRng;
+use sha1::Sha1;
+use zeroize::Zeroizing;
 
 use crate::Instant;
 
@@ -18,6 +17,7 @@ use crate::{
 		pending_connection::listen::{Listen, induction_response},
 		time::Timer,
 	},
+	rng::Rng,
 	settings::ConnInitSettings,
 };
 
@@ -28,6 +28,11 @@ pub use statistics::*;
 
 /// How long a SYN cookie stays valid: the bucket it was minted in and the next one.
 const COOKIE_BUCKET: Duration = Duration::from_secs(60);
+
+/// The callers one address can hold memory for: its live session, which retires once it ends,
+/// plus the retired caller of the session it replaced. A conclusion that would need more waits
+/// for the oldest retired caller's cookies to expire, at most two cookie buckets.
+const CALLERS_PER_ADDRESS: usize = 2;
 
 /// Accepts many SRT callers on one socket, demultiplexing them by remote address.
 ///
@@ -44,14 +49,17 @@ pub struct MultiplexListener {
 	start_time: Instant,
 	local_address: SocketAddr,
 	settings: ConnInitSettings,
-	/// The key SYN cookies are hashed with, random per listener.
-	cookie_key: RandomState,
+	/// The socket id induction responses carry.
+	socket_id: SocketId,
+	/// Draws each session's socket id and keys.
+	rng: Rng,
+	/// The HMAC key SYN cookies are minted with, random per listener.
+	cookie_key: Zeroizing<[u8; 20]>,
 	sessions: HashMap<SocketAddr, Session>,
-	/// The callers of ended or replaced sessions, each until its cookie expires, so a late copy
-	/// of a conclusion can't open its session again or displace a newer one. An entry costs a
-	/// conclusion echoing a cookie from its address, as a session does, and lasts at most two
-	/// cookie buckets.
-	retired: HashMap<(SocketAddr, Caller), Instant>,
+	/// The callers of ended or replaced sessions at each address, each until its cookie
+	/// expires, so a late copy of a conclusion can't open its session again or displace a
+	/// newer one. With the address's session, at most [`CALLERS_PER_ADDRESS`].
+	retired: HashMap<SocketAddr, Vec<(Caller, Instant)>>,
 	next_generation: u64,
 	stats: ListenerStatistics,
 	stats_timer: Timer,
@@ -74,12 +82,21 @@ struct Session {
 }
 
 impl MultiplexListener {
-	pub fn new(now: Instant, local_address: SocketAddr, settings: ConnInitSettings) -> Self {
+	/// A listener drawing its socket ids, cookie key, and keys from `rng`.
+	pub fn new(
+		now: Instant,
+		local_address: SocketAddr,
+		settings: ConnInitSettings,
+		rng: &mut (impl CryptoRng + ?Sized),
+	) -> Self {
+		let mut rng = Rng::from_source(rng);
 		Self {
 			start_time: now,
 			local_address,
 			settings,
-			cookie_key: RandomState::new(),
+			socket_id: rng.random(),
+			cookie_key: Zeroizing::new(rng.random()),
+			rng,
 			sessions: Default::default(),
 			retired: Default::default(),
 			next_generation: 0,
@@ -147,7 +164,10 @@ impl MultiplexListener {
 				if dest_sockid == SocketId(0) && shake.info == HandshakeVsInfo::V4(SocketType::Datagram) =>
 			{
 				let cookie = self.cookie(from, self.bucket(now), caller);
-				Action::SendPacket((induction_response(&self.settings, timestamp, shake, cookie), from))
+				Action::SendPacket((
+					induction_response(&self.settings, self.socket_id, timestamp, shake, cookie),
+					from,
+				))
 			}
 			ShakeType::Conclusion => {
 				let bucket = self.bucket(now);
@@ -160,9 +180,19 @@ impl MultiplexListener {
 				};
 				// The caller of the current or an ended session at this address, concluding
 				// again, is a copy of a handshake already answered.
-				if self.sessions.get(&from).is_some_and(|session| session.caller == caller)
-					|| self.retired.get(&(from, caller)).is_some_and(|until| now < *until)
+				self.forget_expired(from, now);
+				let retired = self.retired.get(&from).map_or(&[][..], Vec::as_slice);
+				let replaced = self.sessions.get(&from);
+				if replaced.is_some_and(|session| session.caller == caller)
+					|| retired.iter().any(|(retired, _)| *retired == caller)
 				{
+					self.stats.rx_unsolicited += 1;
+					return Action::WaitForInput;
+				}
+				// Admit it only if the callers this address is remembered for, including the
+				// one it replaces and its own, fit.
+				let callers = retired.len() + usize::from(replaced.is_some_and(|s| s.state.retires())) + 1;
+				if callers > CALLERS_PER_ADDRESS {
 					self.stats.rx_unsolicited += 1;
 					return Action::WaitForInput;
 				}
@@ -178,16 +208,14 @@ impl MultiplexListener {
 					info: HandshakeVsInfo::V5(HsV5Info::default()),
 					..shake.clone()
 				};
-				let settings = ConnInitSettings {
-					local_sockid: rand::random(),
-					..self.settings.clone()
-				};
-				let local_sockid = settings.local_sockid;
+				let local_sockid = self.rng.random();
 				let listen = Listen::concluding(
-					settings,
+					self.settings.clone(),
+					local_sockid,
+					self.rng.fork(),
 					from,
 					cookie,
-					induction_response(&self.settings, timestamp, induction, cookie),
+					induction_response(&self.settings, local_sockid, timestamp, induction, cookie),
 				);
 				let packet = Packet::Control(ControlPacket {
 					timestamp,
@@ -209,7 +237,9 @@ impl MultiplexListener {
 					last_seen: now,
 				};
 				let action = session.state.handle_packet(now, session_id, (packet, from));
-				if let Some(replaced) = self.sessions.insert(from, session) {
+				if let Some(replaced) = self.sessions.insert(from, session)
+					&& replaced.state.retires()
+				{
 					self.retire(from, replaced, now);
 				}
 				action
@@ -222,17 +252,39 @@ impl MultiplexListener {
 	}
 
 	/// Panics if the listener, just after a timer, remembers an ended caller whose cookies
-	/// have expired, or one past the expiry of any cookie it could replay. That expiry is what
-	/// bounds this memory.
+	/// have expired, or one past the expiry of any cookie it could replay, or more callers at an
+	/// address than [`CALLERS_PER_ADDRESS`]. Those bound this memory by the addresses that
+	/// answer, however many callers each names.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn assert_bounded(&self, now: Instant) {
-		for until in self.retired.values() {
-			assert!(now < *until, "a retired caller outlived its cookies at {until:?}");
+		for (from, callers) in &self.retired {
+			assert!(!callers.is_empty(), "{from} keeps an empty record");
+			let live = usize::from(self.sessions.contains_key(from));
 			assert!(
-				*until <= now.saturating_add(2 * COOKIE_BUCKET),
-				"a retired caller is kept until {until:?}, past {now:?}'s cookies"
+				callers.len() + live <= CALLERS_PER_ADDRESS,
+				"{from} remembers {} callers beside {live} session",
+				callers.len()
 			);
+			for (_, until) in callers {
+				assert!(now < *until, "a retired caller outlived its cookies at {until:?}");
+				assert!(
+					*until <= now.saturating_add(2 * COOKIE_BUCKET),
+					"a retired caller is kept until {until:?}, past {now:?}'s cookies"
+				);
+			}
 		}
+	}
+
+	/// When the listener next needs [`Input::Timer`]: a session's peer goes idle, a retired
+	/// caller's cookies expire, or statistics are due.
+	pub fn next_timer(&self, now: Instant) -> Instant {
+		let idle = self.settings.peer_idle_timeout;
+		let sessions = self.sessions.values().map(|s| s.last_seen.saturating_add(idle));
+		let retired = self.retired.values().flatten().map(|(_, until)| *until);
+		sessions
+			.chain(retired)
+			.fold(self.stats_timer.next_instant(), Instant::min)
+			.max(now)
 	}
 
 	/// The cookie bucket `now` falls in.
@@ -243,14 +295,39 @@ impl MultiplexListener {
 	/// The SYN cookie for the handshake identity `caller` at `from` in `bucket`, which only this
 	/// listener can mint. A duplicate induction gets the same cookie within a bucket.
 	fn cookie(&self, from: SocketAddr, bucket: u64, caller: Caller) -> i32 {
-		// Truncating to the handshake's 32-bit field keeps 32 bits of the keyed hash.
-		self.cookie_key.hash_one((from, bucket, caller)) as i32
+		let mut mac = Hmac::<Sha1>::new_from_slice(&*self.cookie_key).expect("HMAC takes any key length");
+		let ip = match from.ip() {
+			std::net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+			std::net::IpAddr::V6(ip) => ip,
+		};
+		mac.update(&ip.octets());
+		mac.update(&from.port().to_be_bytes());
+		mac.update(&bucket.to_be_bytes());
+		mac.update(&caller.0.0.to_be_bytes());
+		mac.update(&caller.1.as_raw().to_be_bytes());
+		// The handshake's field keeps 32 bits of the MAC.
+		let tag = mac.finalize().into_bytes();
+		i32::from_be_bytes([tag[0], tag[1], tag[2], tag[3]])
 	}
 
-	/// Remember an ended session's caller while its cookie is still accepted.
+	/// Remember an ended session's caller while its cookie is still accepted. Admission left
+	/// room for it.
 	fn retire(&mut self, from: SocketAddr, session: Session, now: Instant) {
 		if now < session.cookie_expiry {
-			self.retired.insert((from, session.caller), session.cookie_expiry);
+			self.retired
+				.entry(from)
+				.or_default()
+				.push((session.caller, session.cookie_expiry));
+		}
+	}
+
+	/// Forget `from`'s retired callers whose cookies have expired.
+	fn forget_expired(&mut self, from: SocketAddr, now: Instant) {
+		if let Some(callers) = self.retired.get_mut(&from) {
+			callers.retain(|(_, until)| now < *until);
+			if callers.is_empty() {
+				self.retired.remove(&from);
+			}
 		}
 	}
 
@@ -258,7 +335,7 @@ impl MultiplexListener {
 	/// since nothing was sent under its keys.
 	fn remove_session(&mut self, from: SocketAddr, now: Instant) {
 		if let Some(session) = self.sessions.remove(&from)
-			&& matches!(session.state, SessionState::Open | SessionState::Rejecting(_))
+			&& session.state.retires()
 		{
 			self.retire(from, session, now);
 		}
@@ -327,7 +404,10 @@ impl MultiplexListener {
 		for from in expired {
 			self.remove_session(from, now);
 		}
-		self.retired.retain(|_, until| now < *until);
+		self.retired.retain(|_, callers| {
+			callers.retain(|(_, until)| now < *until);
+			!callers.is_empty()
+		});
 
 		if self.stats_timer.check_expired(now).is_some() {
 			Action::UpdateStatistics(&self.stats)
@@ -437,7 +517,12 @@ mod test {
 	}
 
 	fn listener() -> MultiplexListener {
-		MultiplexListener::new(start(), "127.0.0.1:2000".parse().unwrap(), ConnInitSettings::default())
+		MultiplexListener::new(
+			start(),
+			"127.0.0.1:2000".parse().unwrap(),
+			ConnInitSettings::default(),
+			&mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(3),
+		)
 	}
 
 	fn test_induction() -> HandshakeControlInfo {
@@ -633,7 +718,7 @@ mod test {
 		});
 		assert_eq!(packet(&mut listener, start(), keepalive), Action::WaitForInput);
 		assert!(listener.sessions.is_empty());
-		let response = induction_response(&listener.settings, TimeStamp::MIN, test_induction(), 1);
+		let response = induction_response(&listener.settings, listener.socket_id, TimeStamp::MIN, test_induction(), 1);
 		assert_eq!(packet(&mut listener, start(), response), Action::WaitForInput);
 		assert_eq!(listener.stats.rx_unsolicited, 2);
 	}
@@ -696,23 +781,58 @@ mod test {
 			panic!("new connection")
 		};
 		assert_ne!(new, old);
-		assert_ne!(request.local_socket_id, listener.settings.local_sockid);
+		assert_ne!(request.local_socket_id, listener.socket_id);
 		// A late copy of the first caller's conclusion can't displace its replacement.
 		assert_eq!(packet(&mut listener, now, first.clone()), Action::WaitForInput);
 		open(&mut listener, now, new);
 
-		// Nor that of a replacement's replacement.
-		let cookie = induce_as(&mut listener, now, (SocketId(17), SeqNumber(80)));
-		let third = HandshakeControlInfo {
-			socket_id: SocketId(17),
-			init_seq_num: SeqNumber(80),
-			..test_conclusion(cookie)
+		// A replacement's replacement waits until the first caller's cookies expire, so the
+		// address never holds more than its session and one retired caller.
+		let third = |listener: &mut MultiplexListener, now| {
+			let cookie = induce_as(listener, now, (SocketId(17), SeqNumber(80)));
+			build_hs_pack(HandshakeControlInfo {
+				socket_id: SocketId(17),
+				init_seq_num: SeqNumber(80),
+				..test_conclusion(cookie)
+			})
 		};
-		assert_matches!(
-			packet(&mut listener, now, build_hs_pack(third)),
-			Action::RequestAccess(..)
-		);
-		assert_eq!(packet(&mut listener, now, first), Action::WaitForInput);
+		let refused = third(&mut listener, now);
+		assert_eq!(packet(&mut listener, now, refused), Action::WaitForInput);
+		listener.assert_bounded(now);
+		let later = now.saturating_add(2 * COOKIE_BUCKET);
+		let admitted = third(&mut listener, later);
+		assert_matches!(packet(&mut listener, later, admitted), Action::RequestAccess(..));
+		assert_eq!(packet(&mut listener, later, first), Action::WaitForInput);
+		listener.assert_bounded(later);
+	}
+
+	/// Callers that conclude and are refused, each under a new identity from one address, cost
+	/// that address no more memory than [`CALLERS_PER_ADDRESS`], however many there are.
+	#[test]
+	fn refused_callers_from_one_address_stay_bounded() {
+		let now = start();
+		let mut listener = listener();
+		let mut admitted = 0;
+		for n in 0..100 {
+			let caller = (SocketId(100 + n), SeqNumber(n));
+			let cookie = induce_as(&mut listener, now, caller);
+			let conclusion = HandshakeControlInfo {
+				socket_id: caller.0,
+				init_seq_num: caller.1,
+				..test_conclusion(cookie)
+			};
+			if let Action::RequestAccess(id, _) = packet(&mut listener, now, build_hs_pack(conclusion)) {
+				admitted += 1;
+				let action = listener.handle_input(
+					now,
+					Input::AccessResponse(Some((id, AccessControlResponse::Rejected(crate::access::ServerRejectReason::Forbidden.into())))),
+				);
+				assert_matches!(action, Action::RejectConnection(..));
+			}
+			listener.assert_bounded(now);
+		}
+		assert_eq!(admitted, CALLERS_PER_ADDRESS);
+		assert_eq!(listener.retired.values().flatten().count(), 1);
 	}
 
 	/// A restart's cookie doesn't depend on the session it replaces, so it still opens a session
@@ -797,7 +917,7 @@ mod test {
 			panic!("open");
 		};
 		let local = opened.1.settings.local_sockid;
-		assert_ne!(local, listener.settings.local_sockid);
+		assert_ne!(local, listener.socket_id);
 		listener.handle_input(now, Input::Success(ResultOf::OpenConnection(id)));
 		let shutdown = |dest_sockid| {
 			Packet::Control(ControlPacket {
@@ -806,7 +926,7 @@ mod test {
 				control_type: ControlTypes::Shutdown,
 			})
 		};
-		let spoofed = shutdown(listener.settings.local_sockid);
+		let spoofed = shutdown(listener.socket_id);
 		assert_eq!(packet(&mut listener, now, spoofed), Action::WaitForInput);
 		assert_matches!(packet(&mut listener, now, shutdown(local)), Action::DelegatePacket(i, _) if i == id);
 	}

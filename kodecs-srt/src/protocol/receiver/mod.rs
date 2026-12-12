@@ -11,6 +11,7 @@ use arq::AutomaticRepeatRequestAlgorithm;
 
 use crate::{
 	connection::ConnectionSettings,
+	settings::CipherSettings,
 	packet::*,
 	protocol::{
 		encryption::{Decryption, DecryptionError},
@@ -61,7 +62,7 @@ pub(crate) struct Receiver {
 }
 
 impl Receiver {
-	pub(crate) fn new(settings: ConnectionSettings) -> Self {
+	pub(crate) fn new(settings: &ConnectionSettings, cipher: Option<CipherSettings>) -> Self {
 		Self {
 			arq: AutomaticRepeatRequestAlgorithm::new(
 				settings.socket_start_time,
@@ -70,7 +71,7 @@ impl Receiver {
 				settings.init_seq_num,
 				settings.recv_buffer_size,
 			),
-			decryption: Decryption::new(settings.cipher),
+			decryption: Decryption::new(cipher),
 			max_payload_size: usize::try_from(settings.max_recv_payload_size.0).unwrap_or(usize::MAX),
 		}
 	}

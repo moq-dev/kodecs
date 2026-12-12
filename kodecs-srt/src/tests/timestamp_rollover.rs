@@ -39,7 +39,6 @@ fn timestamp_rollover() {
 		max_flow_size: PacketCount(8192),
 		send_tsbpd_latency: Duration::from_millis(20),
 		recv_tsbpd_latency: Duration::from_millis(20),
-		cipher: None,
 		stream_id: None,
 		bandwidth: Default::default(),
 		recv_buffer_size: PacketCount(8192),
@@ -64,7 +63,6 @@ fn timestamp_rollover() {
 
 		send_tsbpd_latency: Duration::from_millis(20),
 		recv_tsbpd_latency: Duration::from_millis(20),
-		cipher: None,
 		stream_id: None,
 		bandwidth: Default::default(),
 		recv_buffer_size: PacketCount(8192),
@@ -84,10 +82,12 @@ fn timestamp_rollover() {
 	let mut network = NetworkSimulator::new(s1_addr, s2_addr);
 	let mut sender = DuplexConnection::new(Connection {
 		settings: s1,
+		cipher: None,
 		handshake: Handshake::Connector,
 	});
 	let mut receiver = DuplexConnection::new(Connection {
 		settings: s2,
+		cipher: None,
 		handshake: Handshake::Connector,
 	});
 	input_data_simulation(
