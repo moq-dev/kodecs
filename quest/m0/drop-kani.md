@@ -30,7 +30,3 @@ Implementation:
 - Update `README.md` (and `kodecs-h264/README.md` if it mentions Kani) to
   remove `just kani` references.
 - Validate with `just ci` and `actionlint`.
-
-## Related
-
-- [Fix failing Nightly Windows job](/quest/m0/fix-and-prune-nightly.md) - fixes the other active Nightly failure in `.github/workflows/nightly.yml`
