@@ -216,10 +216,12 @@ impl Stream<Streaming> {
 				&mut v4l2_buf as *mut _ as *mut std::os::raw::c_void,
 			)?;
 		}
-		let index = v4l2_buf.index as usize;
-		self.state.held = Some(index);
+		let inner = &mut *self.inner;
+		// Checked before holding it, so a bad index is never queued back.
+		let buf = inner.arena.get(v4l2_buf.index)?;
+		self.state.held = Some(v4l2_buf.index as usize);
 
-		self.inner.metadata = Metadata {
+		inner.metadata = Metadata {
 			bytesused: v4l2_buf.bytesused,
 			flags: v4l2_buf.flags.into(),
 			field: v4l2_buf.field,
@@ -230,7 +232,7 @@ impl Stream<Streaming> {
 			sequence: v4l2_buf.sequence,
 		};
 
-		Ok((self.inner.arena.get(index), &self.inner.metadata))
+		Ok((buf, &inner.metadata))
 	}
 }
 
