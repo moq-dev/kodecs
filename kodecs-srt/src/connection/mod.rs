@@ -861,7 +861,7 @@ mod duplex_connection {
 			control_type: Ack(Acknowledgement::Full(
 				SeqNumber(3),
 				AckStatistics {
-					rtt: Rtt::new(TimeSpan::ZERO, TimeSpan::ZERO),
+					rtt: Rtt::new(TimeSpan::ZERO, TimeSpan::ZERO).unwrap(),
 					buffer_available: 10000,
 					packet_receive_rate: None,
 					estimated_link_capacity: None,

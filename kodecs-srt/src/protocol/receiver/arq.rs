@@ -58,7 +58,7 @@ impl ArrivalSpeed {
 			return None;
 		}
 
-		let mut window: [_; 16] = from_iter(self.packet_history_window.iter()).unwrap();
+		let mut window: [_; 16] = from_iter(self.packet_history_window.iter())?;
 
 		// the median AI
 		let ai = window
@@ -81,17 +81,20 @@ impl ArrivalSpeed {
 		// average of the left values AI', and the packet arrival speed is
 		// 1/AI' (number of packets per second). Otherwise, return 0.
 
-		let sum_us = filtered.iter().map(|(dt, _)| i64::from(dt.as_micros())).sum::<i64>() as u64; // all these dts are guaranteed to be positive
+		// A driver's clock can stand still or step back, leaving no positive interval to divide.
+		let sum_us = filtered.iter().map(|(dt, _)| i64::from(dt.as_micros())).sum::<i64>();
+		let sum_us = u64::try_from(sum_us).ok().filter(|sum| *sum > 0)?;
 
 		let sum_bytes: u64 = filtered.iter().map(|(_, size)| size).sum();
 
 		// 1e6 / (sum / len) = len * 1e6 / sum
-		let rr_packets = (1_000_000 * filtered.len()) as u64 / sum_us;
+		let rr_packets = (1_000_000 * filtered.len() as u64) / sum_us;
 
 		// 1e6 / (sum / bytes) = bytes * 1e6 / sum
-		let rr_bytes = sum_bytes * 1_000_000 / sum_us;
+		let rr_bytes = sum_bytes.saturating_mul(1_000_000) / sum_us;
 
-		Some((rr_packets as u32, rr_bytes as u32))
+		let saturate = |rate: u64| u32::try_from(rate).unwrap_or(u32::MAX);
+		Some((saturate(rr_packets), saturate(rr_bytes)))
 	}
 }
 
@@ -124,9 +127,11 @@ impl LinkCapacityEstimate {
 		//  intervals (PI) using the values in Packet Pair Window, and the
 		//  link capacity is 1/PI (number of packets per second).
 		let window = self.packet_pair_window.iter().copied();
-		let mut sorted: [TimeSpan; 16] = from_iter(window).unwrap();
+		let mut sorted: [TimeSpan; 16] = from_iter(window)?;
 		sorted.sort_unstable();
-		Some((1. / (sorted[7].as_secs_f64())) as u32)
+		// A median pair that arrived together, or out of order, measures no capacity.
+		let median = sorted[7].as_secs_f64();
+		(median > 0.).then(|| (1. / median) as u32)
 	}
 
 	pub(super) fn record_data_packet(&mut self, now: Instant, seq_number: SeqNumber) {

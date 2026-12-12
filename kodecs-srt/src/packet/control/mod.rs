@@ -701,8 +701,9 @@ impl ControlTypes {
 					Acknowledgement::Lite(ack_number)
 				} else {
 					// short/full
-					let rtt_mean = TimeSpan::from_micros(buf.try_get_i32()?);
-					let rtt_variance = TimeSpan::from_micros(buf.try_get_i32()?);
+					let (mean, variance) = (buf.try_get_i32()?, buf.try_get_i32()?);
+					let rtt = Rtt::new(TimeSpan::from_micros(mean), TimeSpan::from_micros(variance))
+						.ok_or(PacketParseError::NegativeRtt { mean, variance })?;
 					let buffer_available = buf.try_get_u32()?;
 
 					let packet_receive_rate = (buf.remaining() >= size_of::<u32>()).then(|| buf.get_u32());
@@ -710,7 +711,7 @@ impl ControlTypes {
 					let data_receive_rate = (buf.remaining() >= size_of::<u32>()).then(|| buf.get_u32());
 
 					let stats = AckStatistics {
-						rtt: Rtt::new(rtt_mean, rtt_variance),
+						rtt,
 						buffer_available,
 						packet_receive_rate,
 						estimated_link_capacity,
@@ -1482,7 +1483,7 @@ mod test {
 			control_type: ControlTypes::Ack(Acknowledgement::Full(
 				SeqNumber::new_truncate(282_049_186),
 				AckStatistics {
-					rtt: Rtt::new(TimeSpan::from_micros(10_002), TimeSpan::from_micros(1000)),
+					rtt: Rtt::new(TimeSpan::from_micros(10_002), TimeSpan::from_micros(1000)).unwrap(),
 					buffer_available: 1314,
 					packet_receive_rate: Some(0),
 					estimated_link_capacity: Some(0),
