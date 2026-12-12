@@ -18,11 +18,11 @@ the encoder reopens it. If picked, start from the gate plan
 
 - Maintainer: the 2026-12-10 scope audit limited Nightly benchmarks to decoder speed and latency, and keeping the encoder for rust2's web types (2026-12-12) did not revisit that. Should Nightly gate the encoder too, or does #150 close as not planned?
   - Close #150 as not planned (Recommended) - Nightly's 60-minute budget is already tight, compression stays on demand via `just compression`, and rust2 needs correctness, not a BD-rate gate
-  - Gate the encoder after rate control - catches compression and speed regressions automatically, at Nightly runner time and harness work
+  - Gate the encoder after P frames - catches compression and speed regressions automatically, at Nightly runner time and harness work
 
 ## Required
 
-- [Rate control](/quest/m1/kodecs-h264/encoder/rate.md) - the encoder's rate-controlled curves the gate tracks
+- [P frames](/quest/m1/kodecs-h264/encoder/p-frames.md) - the fixed-QP P-frame curves the gate tracks
 - [Fail Nightly on verified benchmark regressions](/quest/m1/bench-nightly.md) - Nightly swole regression gate
 
 ## Closes
