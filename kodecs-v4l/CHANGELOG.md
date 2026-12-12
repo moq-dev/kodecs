@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-v4l-v0.2.2...kodecs-v4l-v0.3.0) - 2026-12-07
+
+### Other
+
+- [**breaking**] move state machines to typestate and deduplicate shared patterns ([#199](https://github.com/moq-dev/kodecs/pull/199))
+
+### Changed
+
+- **Breaking:** `io::mmap::Stream` is `Stream<S>`: `with_buffers` returns a `Stopped` stream,
+  `start` returns a `Streaming` one that reads frames with `next_frame` and runs
+  `VIDIOC_STREAMOFF` on drop, and `next` no longer starts the stream on first use. See
+  [MIGRATE.md](MIGRATE.md).
+
+### Removed
+
+- **Breaking:** the `io::traits` module with its `Stream` and `CaptureStream` traits.
+
 ## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-v4l-v0.2.1...kodecs-v4l-v0.2.2) - 2026-12-05
 
 ### Other
