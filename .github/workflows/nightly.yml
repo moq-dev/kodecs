@@ -151,9 +151,9 @@ jobs:
             accept-flake-config = true
             max-jobs = auto
 
-      - uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1.7.4
+      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        id: mbx
         with:
-          version: 2.0.0
           backend: local
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
@@ -210,8 +210,8 @@ jobs:
         if: github.event_name == 'schedule'
         with:
           path: ~/.cache/mbx/actions
-          key: bench-mbx-2.0.0-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: bench-mbx-2.0.0-${{ runner.os }}-${{ runner.arch }}-
+          key: bench-mbx-${{ steps.mbx.outputs.mbx-version }}-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: bench-mbx-${{ steps.mbx.outputs.mbx-version }}-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Benchmark both trees on this runner
         shell: bash
@@ -268,7 +268,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: just@1.59.0,cargo-shear@1.14.1,cargo-sort@2.1.4
 
@@ -279,8 +279,8 @@ jobs:
       # release asset's SHA256SUMS entry.
       - name: Install quest
         env:
-          QUEST_TAG: v0.38.0
-          QUEST_SHA256: c37e40215de472f5465cb73530750e4e26f4aa6b74530375435d680085e8f5cf
+          QUEST_TAG: v0.39.9
+          QUEST_SHA256: adcc7da1eaf47fc570576973ef5efd0af0670e20b41cc3bc606cb12bdb1c6400
         run: |
           tag_rev=$(git ls-remote https://github.com/kixel-ai/quest "refs/tags/$QUEST_TAG" "refs/tags/$QUEST_TAG^{}" | tail -1 | cut -f1)
           lock_rev=$(jq -r '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)

@@ -2,6 +2,25 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-nvenc 0.3 -> 0.4
+
+`Session` is `Session<S>`, where `S` is `Active` (the default, so `Session` still
+names it) or `Ended`. Import `Active`, `Ended`, and `SessionState` from `safe` if
+you name a state.
+
+`Session::end_of_stream` consumes the session. It returns `Session<Ended>` once
+the end-of-stream picture is sent, or `(EncodeError, Session<Active>)` to retry
+or drop. Keep the `Session<Ended>` until you have finished every `Submission`
+and dropped every buffer, then drop it. Calls that the old session rejected with
+`ErrorKind::InvalidCall` after end of stream, `encode_picture` and a second
+`end_of_stream` among them, no longer compile.
+
+```rust
+let ended = session.end_of_stream().map_err(|(error, _session)| error)?;
+```
+
+Dropping an active session still sends end of stream.
+
 ## kodecs-nvenc 0.2 -> 0.3
 
 `Session::register_generic_resource` takes the allocation's luma row count as a

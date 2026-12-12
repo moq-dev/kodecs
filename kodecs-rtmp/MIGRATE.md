@@ -1,5 +1,112 @@
 # Migrating kodecs-rtmp
 
+## kodecs-rtmp 0.2 -> 0.3
+
+The handshake and both sessions are typestates: each type parameter names a
+protocol state, and calls that change the state consume the value and return
+it in the new state. The `sessions::client` and `sessions::server` modules are
+public and export the state types.
+
+### Handshake
+
+`Handshake` is `Handshake<S>`. `Handshake::new` returns `Handshake<Initial>`.
+
+- `generate_outbound_p0_and_p1()` consumes the handshake and returns
+  `(Handshake<WaitingForP0>, Vec<u8>)`.
+- `process_bytes` consumes the handshake and returns `HandshakeStep` in place of
+  `HandshakeProcessResult`. `HandshakeStep::InProgress` carries the
+  `handshake: HandshakeInProgress` to feed the next bytes into, alongside
+  `response_bytes`. `Completed` is unchanged.
+- `HandshakeError::{HandshakeAlreadyCompleted, UnknownPacket1Format}` are gone.
+
+```rust
+let (handshake, p0_and_p1) = Handshake::new(PeerType::Client).generate_outbound_p0_and_p1();
+let mut handshake = HandshakeInProgress::WaitingForP0(handshake);
+// For each read from the peer:
+handshake = match handshake.process_bytes(&bytes)? {
+    HandshakeStep::InProgress { handshake, response_bytes } => {
+        // Send response_bytes, then keep reading.
+        handshake
+    }
+    HandshakeStep::Completed { response_bytes, remaining_bytes } => {
+        // Send response_bytes, then feed remaining_bytes to the session.
+        break;
+    }
+};
+```
+
+### Sessions
+
+`ClientSession` is `ClientSession<S>`, with `client::{Disconnected, Connected,
+PlayRequested, Playing, PublishRequested, Publishing}`; `ClientSession::new`
+returns `ClientSession<Disconnected>`. `ServerSession` is `ServerSession<S>`,
+with `server::{Started, ConnectRequested, Connected, StreamCreated,
+PublishRequested, PlayRequested, Publishing, Playing, Completed}`;
+`ServerSession::new` returns `ServerSession<Started>`. `ClientState` is now
+the marker trait for the client states instead of an enum, and `ServerState`
+is the server's.
+
+`handle_input` consumes the session and returns the session in whatever state
+the input moved it to, as `ClientSessionAny` or `ServerSessionAny`, together
+with the results: `Ok((session, results))`. Both enums also have
+`handle_input` and `send_ping_request`, so a read loop can keep the enum and
+match it only to call state-specific methods. An `Err` from `handle_input` ends
+the session.
+
+```rust
+let (next, results) = session.handle_input(&bytes, elapsed)?;
+session = next;
+```
+
+Only the state that allows a call has it, so a call in the wrong state no
+longer compiles instead of returning an error:
+
+| Session | Call | State |
+| --- | --- | --- |
+| Client | `set_connect_request_properties`, `request_connection` | `Disconnected` |
+| Client | `request_playback`, `request_publishing` | `Connected` |
+| Client | `stop_playback` | `PlayRequested`, `Playing` |
+| Client | `stop_publishing` | `PublishRequested`, `Publishing` |
+| Client | `publish_metadata`, `publish_video_data`, `publish_audio_data`, `publish_data` | `Publishing` |
+| Server | `send_metadata`, `send_video_data`, `send_audio_data`, `finish_playing` | `Playing` |
+
+`stop_playback` and `stop_publishing` consume the session and return
+`(ClientSession<Connected>, Packet)` in place of a result list. The request
+methods leave the session where it is; `handle_input` moves it once the server
+answers.
+
+### Server requests
+
+Requests are answered by state instead of by ID. The `request_id` field is gone
+from `ServerSessionEvent::{ConnectionRequested, PublishStreamRequested,
+PlayStreamRequested}`, and `accept_request` and `reject_request` are replaced:
+
+| Event | Session state | Accept | Reject |
+| --- | --- | --- | --- |
+| `ConnectionRequested` | `ConnectRequested` | `accept_connect(elapsed)` | `reject_connect(code, description, elapsed)` |
+| `PublishStreamRequested` | `PublishRequested` | `accept_publish(elapsed)` | `reject_publish(code, description, elapsed)` |
+| `PlayStreamRequested` | `PlayRequested` | `accept_play(elapsed)` | `reject_play(code, description, elapsed)` |
+
+Each consumes the session and returns it in the next state with the results:
+`Connected`, `Publishing`, or `Playing` on accept, and `Completed` on reject.
+
+Media for playback goes out on stream 1, so the `Playing` session's
+`send_metadata`, `send_video_data`, and `send_audio_data` drop their
+`stream_id` argument. `finish_playing(elapsed)` drops it too and returns
+`(ServerSession<Completed>, Packet)`. Every state from `ConnectRequested` to
+`Playing` exposes `app_name()`, and those after a `publish` or `play` request
+expose `stream_key()`.
+
+### Removed errors
+
+| Type | Removed variants |
+| --- | --- |
+| `ClientSessionError` | `CantConnectWhileAlreadyConnected`, `NoKnownActiveStreamIdWhenRequired` |
+| `ServerSessionError` | `InvalidRequestId`, `ActionAttemptedOnInactiveStream` |
+
+`ClientSessionError::SessionInInvalidState::current_state` is the state's name
+as a `&'static str`.
+
 ## kodecs-rtmp 0.1 -> 0.2
 
 ### Caller-supplied session time

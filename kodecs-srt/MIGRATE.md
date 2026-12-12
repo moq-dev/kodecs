@@ -1,5 +1,30 @@
 # Migrating kodecs-srt
 
+## kodecs-srt 0.3 -> 0.4
+
+`caller::Connect` is `Connect<S>`. The handshake moves through `Configured`
+(what `Connect::new` returns), `InductionWait`, and `ConclusionWait`, and each
+step consumes the handshake. `ConnectionResult` and `handle_tick` are gone.
+
+| 0.3 | 0.4 |
+| --- | --- |
+| First `handle_tick()` | `start()`, which returns `(Connect<InductionWait>, (Packet, SocketAddr))`; send the packet |
+| Later `handle_tick()` on a retransmit timer | `retransmit()` on the `InductionWait` or `ConclusionWait` handshake |
+| `handle_packet(packet, now)` returning `ConnectionResult` | `handle_packet(packet, now)` returning `caller::InductionStep` or `caller::ConclusionStep`, depending on the state |
+
+Match the step and keep the handshake it hands back:
+
+- `InductionStep::Concluding(next, packet)`: send `packet` and continue with
+  `next`, which is in `ConclusionWait`.
+- `ConclusionStep::Connected(connection)`: the handshake is done.
+- `ConclusionStep::Rejected(reject)` replaces `ConnectionResult::Reject`.
+- `Pending(next)` replaces `NoAction`, and `NotHandled(next, error)` hands
+  back the handshake with the error.
+- `Failure(error)` ends the handshake.
+
+`ConnectError::{ExpectedHsReq, ExpectedNoExtFlags, ExpectedAccessControlResponse}`
+are gone; remove match arms for them.
+
 ## kodecs-srt 0.2 -> 0.3
 
 0.3 removes options `kodecs-srt` never read and statistics it never populated. SRT wire
