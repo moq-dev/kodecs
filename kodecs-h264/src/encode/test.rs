@@ -351,7 +351,7 @@ fn skip_and_pan() {
 		*pixel = ((i % 32) * 7 + (i / 32) * 13) as u8;
 	}
 	send(&frame, true);
-	for row in frame.planes[0].chunks_exact_mut(32) {
+	for row in frame.planes[0].as_chunks_mut::<32>().0 {
 		row.rotate_left(1);
 	}
 	let pan = send(&frame, false);
