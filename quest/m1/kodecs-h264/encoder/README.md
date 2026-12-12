@@ -28,6 +28,6 @@ The work is what rust2's `video-encode` needs, in that order: P frames with
 explicit key-frame requests, which it requires, then rate control to a target
 bitrate, without which it reports a bitrate config as `NotSupported`.
 Compression is reported on demand by `just compression` against x264 and
-OpenH264; Nightly tracks decoder speed and latency only, and whether to gate
-the encoder there waits on
-[the encoder gate's](/quest/m2/kodecs-h264-encoder-gate.md) decision.
+OpenH264; Nightly tracks decoder speed and latency only: the
+encoder's speed and quality are not gated there
+([#150](https://github.com/moq-dev/kodecs/issues/150), not planned 2026-12-12).
