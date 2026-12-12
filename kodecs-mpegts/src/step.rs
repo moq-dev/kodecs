@@ -2,10 +2,8 @@
 //! program, either of which ends the import's identity.
 //!
 //! A contribution switched between two encoders whose clocks were never locked steps every
-//! timestamp at once without `discontinuity_indicator`. Splicing the two would put two sources
-//! on one timeline, and a step back would break the rule that group starts never go
-//! backwards within an identity, so the import ends its identity at the step and hands the
-//! input from there to a caller that republishes it under a new identity.
+//! timestamp at once without `discontinuity_indicator`. A caller can start a new timeline at
+//! the step to avoid splicing together timestamps from unrelated clocks.
 //!
 //! The step is judged the way ffmpeg infers an unflagged one: the program clock and every
 //! elementary stream that keeps a timestamp cadence step together, forward by more than

@@ -883,7 +883,7 @@ impl Sync {
 /// from drifting into two, and `Continuity_count_error` reads the same verdict.
 #[derive(Clone, Default)]
 pub struct Continuity {
-	/// Last continuity_counter seen on a packet with payload, to spot gaps.
+	/// Last continuity_counter, which advances only on packets carrying payload.
 	last_cc: Option<u8>,
 	/// Last payload packet, to identify ISO 13818-1 retransmissions.
 	last_pkt: Option<[u8; 188]>,
@@ -959,9 +959,16 @@ impl Continuity {
 		// an adaptation-only packet, and it counts just the same.
 		let discontinuity = discontinuity_indicator(pkt);
 
+		let cc = pkt[3] & 0x0f;
 		if !has_payload {
 			if discontinuity {
 				self.last_cc = None;
+				self.last_pkt = None;
+				return Continuation::Broken;
+			}
+			// Adaptation-only packets repeat the current value. On a gap,
+			// resynchronize here so the next payload does not count it again.
+			if afc == 2 && self.last_cc.replace(cc).is_some_and(|last| last != cc) {
 				self.last_pkt = None;
 				return Continuation::Broken;
 			}
@@ -980,7 +987,6 @@ impl Continuity {
 		self.repeats = 0;
 
 		// Only payload packets advance the counter, so this is the one place it moves.
-		let cc = pkt[3] & 0x0f;
 		let cc_gap = matches!(self.last_cc, Some(last) if cc != (last + 1) & 0x0f);
 		self.last_cc = Some(cc);
 		if discontinuity || cc_gap {

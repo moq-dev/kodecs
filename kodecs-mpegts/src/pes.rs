@@ -6,11 +6,10 @@ use std::sync::{
 	atomic::{AtomicUsize, Ordering},
 };
 
-// Match the raw TS accumulator's group roll triggers: they bound one program's staged input.
 /// Maximum bytes held across PES, sections and video.
-pub const STAGING_BYTES_MAX: usize = crate::GROUP_BYTES_MAX as usize;
+pub const STAGING_BYTES_MAX: usize = 16 * 1024 * 1024;
 /// Maximum held whole packets, sections and video timestamp owners.
-pub const STAGING_UNITS_MAX: usize = crate::GROUP_OBJECTS_MAX;
+pub const STAGING_UNITS_MAX: usize = 4096;
 
 /// The shared retention budget of one program. Pass clones of the same `Arc<Staging>`
 /// to every PID. All outstanding assemblies and emitted units share its limits.
@@ -250,14 +249,22 @@ impl Pes {
 		let data = std::mem::take(&mut self.data);
 		self.data_len = self.data_len.map(|len| len - data.len());
 		let retained = self.retained.take(data.len(), 0);
+		// A read ending exactly at the header has no elementary bytes to stamp.
+		let continuation = self.continuation;
+		let (pts, dts) = if data.is_empty() {
+			(None, None)
+		} else {
+			self.continuation = true;
+			(self.pts.take(), self.dts.take())
+		};
 		Ok(Self {
 			retained,
 			data,
 			data_len: None,
-			pts: self.pts.take(),
-			dts: self.dts.take(),
+			pts,
+			dts,
 			span: None,
-			continuation: std::mem::replace(&mut self.continuation, true),
+			continuation,
 		})
 	}
 }

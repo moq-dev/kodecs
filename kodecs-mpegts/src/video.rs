@@ -160,6 +160,7 @@ impl Codec {
 				}
 				let kind = (header >> 1) & 63;
 				let layer = layer_id(nal).context("short video NAL")?;
+				ensure!(nal[1] & 7 != 0, "HEVC nuh_temporal_id_plus1 must be nonzero");
 				// The slice types `h265::Split` frames: reserved VCL types open no picture.
 				let slice = matches!(kind, 0..=9 | 16..=23);
 				let first = if slice {
@@ -330,6 +331,19 @@ impl Assembly {
 					}
 				} else if self.codec.boundary(&self.tail[start..])?.0 {
 					return self.emit();
+				}
+			}
+			if !self.has_slice && matches!(self.codec, Codec::Hevc) {
+				// A join can land on a continuation slice. Reacquire before
+				// consuming the PES stamp needed by the next intact picture.
+				if self.tail.len() < start + 3 && !eof {
+					return Ok(None);
+				}
+				if self.codec.boundary(&self.tail[start..])? == (false, true) {
+					self.discard(start)?;
+					self.acquiring = true;
+					self.searched = 0;
+					continue;
 				}
 			}
 			if self.stamp.is_none() {

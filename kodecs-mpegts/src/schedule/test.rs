@@ -83,7 +83,7 @@ fn checked_transport(schedule: &mut Schedule, clock: u8) -> usize {
 			.chunks(188)
 			.enumerate()
 		{
-			let at = slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * 1504.0 / rate as f64;
+			let at = packet_start(slot.pcr, rate as f64) + position as f64 * 1504.0 / rate as f64;
 			if let Some(previous) = previous {
 				fill = (fill - (at - previous) * rx as f64 / 8.0).max(0.0);
 			}
@@ -111,7 +111,7 @@ fn wire(schedule: &mut Schedule, clock: &[u8]) -> Vec<(f64, Vec<u8>)> {
 			.chunks(crate::PACKET_SIZE)
 			.enumerate()
 		{
-			let at = slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * 1504.0 / rate;
+			let at = packet_start(slot.pcr, rate) + position as f64 * 1504.0 / rate;
 			out.push((at, packet.to_vec()));
 		}
 	}
@@ -1263,7 +1263,7 @@ fn bsys_across_falls(null: &[u8], from: u64, to: u64) {
 		while let Some(mut slot) = schedule.next(None).unwrap() {
 			let rate = schedule.rate().unwrap();
 			let rsys = system_rate(rate) as f64;
-			let begin = slot.pcr as f64 / SYSTEM_CLOCK as f64;
+			let begin = packet_start(slot.pcr, rate as f64);
 			if at < begin {
 				level = (level - (begin - at) * drain / 8.0).max(0.0);
 			} else {
@@ -1503,7 +1503,7 @@ fn teletext_keeps_within_its_smaller_transport_buffer() {
 			if pid(packet) != 9 {
 				continue;
 			}
-			let start = slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * wire;
+			let start = packet_start(slot.pcr, 1504.0 / wire) + position as f64 * wire;
 			leave = (start + wire).max(leave.max(start) + drain);
 			peak = peak.max((leave - start - wire) * teletext.rate as f64 / 8.0);
 			sent += 1;
@@ -1543,7 +1543,7 @@ fn a_busy_transport_buffer_empties_every_second() {
 				if pid(packet) != 9 {
 					continue;
 				}
-				let start = slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * wire;
+				let start = packet_start(slot.pcr, 1504.0 / wire) + position as f64 * wire;
 				if leave <= start {
 					since = start;
 				}
@@ -1794,7 +1794,7 @@ fn video_keeps_up_with_its_full_leak() {
 			.chunks(188)
 			.enumerate()
 		{
-			let at = slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * 1504.0 / rate as f64;
+			let at = packet_start(slot.pcr, rate as f64) + position as f64 * 1504.0 / rate as f64;
 			if let Some(previous) = previous {
 				tb = (tb - (at - previous) * RX / 8.0).max(0.0);
 				mb = (mb - (at - previous) * RBX / 8.0).max(0.0);
@@ -2067,7 +2067,7 @@ fn freed_decoder_room_is_used_after_the_exact_in_slot_instant() {
 	let mut sent = Vec::new();
 	while let Some(slot) = schedule.next(None).unwrap() {
 		for &position in slot.positions.as_ref().unwrap() {
-			sent.push(slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * 1504.0 / 25_000_000.0);
+			sent.push(packet_start(slot.pcr, 25_000_000.0) + position as f64 * 1504.0 / 25_000_000.0);
 		}
 	}
 	assert_eq!(sent.len(), 4);
@@ -2123,7 +2123,7 @@ fn atsc_ac3_frames_finish_at_every_high_bitrate() {
 				.iter()
 				.zip(slot.packets.as_chunks::<{ crate::PACKET_SIZE }>().0)
 			{
-				let at = slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * 1504.0 / 25_000_000.0;
+				let at = packet_start(slot.pcr, 25_000_000.0) + position as f64 * 1504.0 / 25_000_000.0;
 				if packet[1] & 0x40 != 0 {
 					frames += 1;
 				}
@@ -2185,7 +2185,7 @@ fn the_pcr_is_its_byte_position_at_the_rate() {
 			"slot {}",
 			slot.index
 		);
-		let grid = grid_pcr(slot.index);
+		let grid = grid_pcr(slot.index) + u128::from(crate::PCR_OFFSET) * 8 * SYSTEM_CLOCK / u128::from(rate);
 		let packet = crate::PACKET_SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
 		assert!(
 			grid - u128::from(slot.pcr) < packet,
@@ -2197,7 +2197,7 @@ fn the_pcr_is_its_byte_position_at_the_rate() {
 }
 
 /// A rate that takes over from another mid-stream counts on from the last byte the old rate
-/// laid, so each PCR stays the time of its first byte to within a tick or two (TR 101 290 asks
+/// laid, so each PCR stays the time of its reference byte to within a tick or two (TR 101 290 asks
 /// for 500 ns, 13.5 ticks) and the clock never steps back, however often the rate changes:
 /// counted from the start of the timeline instead, the new rate's lattice would put its first
 /// slot up to a packet off. Every slot still trails its grid boundary by less than a packet.
@@ -2223,7 +2223,9 @@ fn a_rate_change_keeps_each_pcr_on_its_byte() {
 	let mut changes = 0;
 	while let Some(slot) = schedule.next(None).unwrap() {
 		let pace = slot.pace.expect("padded");
-		let pcr = u128::from(slot.pcr);
+		// Compare packet starts across the rate change. The reference byte
+		// moves by a different time at each rate.
+		let pcr = u128::from(slot.pcr) - u128::from(crate::PCR_OFFSET) * 8 * SYSTEM_CLOCK / u128::from(pace.rate);
 		if let Some((before, rate, packets)) = last {
 			let expected = before + packets * BITS * SYSTEM_CLOCK / u128::from(rate);
 			assert!(
@@ -2724,7 +2726,7 @@ fn packed_frames_leave_the_decoder_buffer_one_by_one() {
 			.enumerate()
 		{
 			if pid(packet) == 1 && packet[1] & 0x40 != 0 {
-				starts.push(slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * 1504.0 / RATE as f64);
+				starts.push(packet_start(slot.pcr, RATE as f64) + position as f64 * 1504.0 / RATE as f64);
 			}
 		}
 	}
@@ -2837,4 +2839,105 @@ fn refuse_invalid_grid_and_truncated_packets_before_queueing() {
 		));
 	}
 	assert!(schedule.is_empty());
+}
+
+#[test]
+fn placed_frames_free_room_at_the_next_slot_boundary() {
+	let mut schedule = Schedule::<()>::new(Duration::ZERO);
+	schedule.set_rate(Some(RATE)).unwrap();
+	schedule
+		.set_buffer(
+			1,
+			Buffer {
+				size: Some(2592),
+				..VIDEO
+			},
+		)
+		.unwrap();
+	schedule
+		.push_placed(
+			1,
+			(ms(950), ms(1000)),
+			0,
+			audio(5120),
+			false,
+			vec![(ms(1000), 2560), (ms(1032), 2560)],
+		)
+		.unwrap();
+	let out = drain(&mut schedule);
+	let last = out.iter().rev().find(|(_, pids, _)| pids.contains_key(&1)).unwrap().0;
+	assert_eq!(last, 41, "the second frame fits between 1000 and 1025 ms");
+}
+
+#[test]
+fn rejected_unit_does_not_commit_tables_or_lose_delivery_data() {
+	let mut schedule = Schedule::new(Duration::ZERO);
+	schedule.set_tables(100);
+	schedule
+		.set_psi(Psi {
+			packets: [unit(0, 1), unit(100, 1)].concat(),
+			flagged: None,
+			clock: 7,
+		})
+		.unwrap();
+	schedule
+		.set_buffer(
+			1,
+			Buffer {
+				size: Some(256),
+				..VIDEO
+			},
+		)
+		.unwrap();
+	schedule.lead(Tables {
+		rate: Some(RATE),
+		added: vec![1],
+	});
+	schedule.complete(77);
+	assert!(matches!(
+		schedule.push(1, timing(25), audio(300), false),
+		Err(Error::Unit { .. })
+	));
+	assert!(schedule.advance(None, false).unwrap().is_none());
+	schedule.push(1, timing(50), audio(200), false).unwrap();
+	let mut tables = 0;
+	let mut delivered = Vec::new();
+	while let Some(mut out) = schedule.advance(None, false).unwrap() {
+		tables += out.tables;
+		for (_, items) in out.layout(packet(&unit(7, 1)), 100, &crate::NULL_PACKET).1 {
+			delivered.extend(items);
+		}
+	}
+	assert_eq!((tables, delivered), (1, vec![77]));
+}
+
+#[test]
+fn final_removal_outlasts_the_transport_deadline() {
+	let mut schedule = Schedule::<()>::new(Duration::ZERO);
+	schedule
+		.push(
+			1,
+			Timing {
+				by: ms(1000),
+				decode: ms(1001),
+			},
+			unit(1, 1),
+			false,
+		)
+		.unwrap();
+	assert_eq!(drain(&mut schedule).last().unwrap().0, 41);
+}
+
+#[test]
+fn skipping_an_empty_live_grid_flags_only_the_resumed_slot() {
+	let mut schedule = Schedule::<()>::new(Duration::ZERO);
+	schedule.push(1, timing(100), unit(1, 1), false).unwrap();
+	drain(&mut schedule);
+	schedule.skip_empty(200).unwrap();
+	assert!(schedule.advance(Some(202), true).unwrap().unwrap().discontinuity);
+	assert!(!schedule.advance(Some(202), true).unwrap().unwrap().discontinuity);
+}
+
+fn packet_start(pcr: u64, rate: f64) -> f64 {
+	pcr as f64 / SYSTEM_CLOCK as f64 - crate::PCR_OFFSET as f64 * 8.0 / rate
 }

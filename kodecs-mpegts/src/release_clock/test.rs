@@ -38,3 +38,24 @@ fn runs_keep_their_input_times_and_pid_across_wrap() {
 	assert_eq!(eof.payload.as_ref(), &NULL_PACKET);
 	assert!(clock.is_empty());
 }
+
+#[test]
+fn one_packet_reads_reach_the_next_table_or_clock_at_high_rates() {
+	let now = Instant::now();
+	for pid in [None, Some(101)] {
+		let mut clock = Clock::default();
+		clock.declare(pid, None).unwrap();
+		for _ in 0..6650 {
+			clock
+				.push(Input {
+					payload: bytes::Bytes::from_static(&NULL_PACKET),
+					keyframe: false,
+					arrived: now,
+					read: now,
+					after_loss: false,
+				})
+				.unwrap();
+			assert!(clock.next(false).unwrap().is_none());
+		}
+	}
+}

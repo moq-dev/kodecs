@@ -3,20 +3,12 @@ use crate::mux_rate::PCR_WRAP;
 use std::collections::{HashMap, HashSet, VecDeque};
 /// The PCR clock, in Hz.
 pub const PCR_HZ: u64 = 27_000_000;
-/// PCR ticks in a microsecond, the unit of an object's timestamp.
+/// PCR ticks in a microsecond.
 pub const TICKS_PER_MICRO: u64 = PCR_HZ / 1_000_000;
 
 /// The longest step forward taken as elapsed time, in PCR ticks: the media-aware import's
 /// [`LEAP`](super::step::LEAP).
 const LEAP_TICKS: u64 = super::step::LEAP.as_micros() as u64 * TICKS_PER_MICRO;
-
-/// The most bytes a group holds before its next object starts another, so a source with sparse
-/// random access points still gives a joiner a group it can take whole.
-pub const GROUP_BYTES_MAX: u64 = 16 * 1024 * 1024;
-
-/// The most objects a group holds before its next object starts another, which a source stamping
-/// PCRs far more often than the 40 ms norm could otherwise grow without a boundary.
-pub const GROUP_OBJECTS_MAX: usize = 4096;
 
 /// The bytes a PCR sits into its packet: four of header, the adaptation field's length and flags,
 /// and the five bytes the 33-bit base ends in.

@@ -1,4 +1,4 @@
-//! Recover packet positions on the PCR clock independently of object and group boundaries.
+//! Recover packet positions on the PCR clock independently of input read boundaries.
 
 use std::collections::VecDeque;
 
@@ -9,7 +9,7 @@ use super::error::unsupported;
 use super::mux_rate::PCR_WRAP;
 use super::psi::{self, Pmt};
 use crate::Error;
-use crate::{GROUP_BYTES_MAX, GROUP_OBJECTS_MAX, PCR_OFFSET, Sample, TICKS_PER_MICRO, locate, splice};
+use crate::{PCR_OFFSET, STAGING_BYTES_MAX, Sample, TICKS_PER_MICRO, locate, splice};
 use crate::{PatReader, SectionReassembler, adaptation_valid, discontinuity_indicator, pcr};
 use std::time::Duration;
 
@@ -36,10 +36,10 @@ pub struct Clock {
 	pmt: SectionReassembler,
 	association: Option<psi::Association>,
 	pmt_pcr_pid: Option<u16>,
-	// A group may start after its PAT and PMT. Keep its opening packets until the next PMT
+	// A read may start after its PAT and PMT. Keep its opening packets until the next PMT
 	// names the PID, then use the PCRs already in those packets to recover their timing.
 	probed: u64,
-	probe_bytes: u64,
+
 	probe_loss: bool,
 
 	offset: u64,
@@ -124,17 +124,18 @@ impl Clock {
 		}
 		if self.last.is_none() && self.pid().is_none() {
 			for packet in packets {
+				// All inputs contain at least one packet. Limit the byte span so read
+				// granularity cannot change whether an otherwise valid stream fits.
 				self.probed += crate::PACKET_SIZE as u64;
+				if self.probed.saturating_sub(self.offset) > STAGING_BYTES_MAX as u64 {
+					return Err(Error::MissingClock {
+						when: "the MPEG-TS probe budget was exhausted",
+					});
+				}
 				self.tables(packet_pid(packet), packet);
 				if self.pid().is_some() {
 					break;
 				}
-			}
-			self.probe_bytes += frame.payload.len() as u64;
-			if self.pid().is_none() && (self.probe_bytes > GROUP_BYTES_MAX || self.input.len() >= GROUP_OBJECTS_MAX) {
-				return Err(Error::MissingClock {
-					when: "a group's worth of packets passed",
-				});
 			}
 		}
 		let probe_loss = std::mem::take(&mut self.probe_loss);
@@ -241,7 +242,7 @@ impl Clock {
 		self.pending.clear();
 		self.pending_bytes = 0;
 		self.probed = self.offset;
-		self.probe_bytes = 0;
+
 		true
 	}
 
@@ -283,16 +284,16 @@ impl Clock {
 		}
 		let payload = input.frame.payload.slice(input.from..input.cursor);
 		let at = end - payload.len() as u64;
-		// A small slice must not pin a large external object in the jitter buffer.
+		// A small slice must not pin a large input buffer.
 		let payload = if payload.len() < input.frame.payload.len() / 2 {
 			bytes::Bytes::copy_from_slice(&payload)
 		} else {
 			payload
 		};
-		self.pending_bytes += payload.len() as u64;
-		if self.pending_bytes > GROUP_BYTES_MAX || self.pending.len() >= GROUP_OBJECTS_MAX {
+		if self.pending_bytes + payload.len() as u64 > STAGING_BYTES_MAX as u64 {
 			return Err(unsupported!("too much MPEG-TS data between PCR samples"));
 		}
+		self.pending_bytes += payload.len() as u64;
 		self.pending.push_back((
 			at,
 			Timed {

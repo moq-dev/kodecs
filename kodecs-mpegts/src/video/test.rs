@@ -341,3 +341,26 @@ fn lost_tail_releases_bytes_stamps_and_clock() {
 	let unit = assembly.next(true).unwrap().unwrap();
 	assert!(unit.pts.is_none());
 }
+
+#[test]
+fn empty_pes_split_preserves_the_picture_timestamp() {
+	let mut pes = pending(&Arc::default(), &[], Some(90_000));
+	pes.dts = Some(87_000);
+	let mut assembly = Assembly::new(Codec::Avc);
+	assembly.push(pes.split().unwrap()).unwrap();
+	pes.push(&[0, 0, 1, 0x65, 0x80, 0xcd]).unwrap();
+	assembly.push(pes).unwrap();
+	let unit = assembly.next(true).unwrap().unwrap();
+	assert_eq!((unit.pts, unit.reorder), (Some(Timestamp::Ticks(90_000)), Some(3000)));
+}
+
+#[test]
+fn a_join_mid_hevc_picture_keeps_the_stamp_for_the_first_intact_picture() {
+	let bytes = [0, 0, 1, 0x02, 1, 0x21, 0xaa, 0, 0, 1, 0x26, 1, 0x80, 0xbb];
+	let mut assembly = Assembly::new(Codec::Hevc);
+	assembly.push(pending(&Arc::default(), &bytes, Some(90_000))).unwrap();
+	let unit = assembly.next(true).unwrap().unwrap();
+	assert_eq!(unit.data.as_ref(), [0, 0, 0, 1, 0x26, 1, 0x80, 0xbb]);
+	assert_eq!(unit.pts, Some(Timestamp::Ticks(90_000)));
+	assert!(assembly.next(true).unwrap().is_none());
+}

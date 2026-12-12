@@ -116,3 +116,16 @@ fn a_held_packet_is_graded_only_when_consumed() {
 	sync.drained(&bad, 188, &mut errors);
 	assert_eq!(errors.sync_byte_error, 1);
 }
+
+#[test]
+fn adaptation_only_repeats_the_counter_without_advancing_it() {
+	let mut mux = super::Multiplex::default();
+	let mut clock: crate::TsPacket = crate::pcr_packet(42, 27).unwrap().try_into().unwrap();
+	for cc in [14, 14, 15, 15] {
+		clock[3] = 0x20 | cc;
+		mux.packet(&clock);
+	}
+	clock[3] = 0x10;
+	mux.packet(&clock);
+	assert_eq!(mux.errors().totals().continuity_count_error, 1);
+}
