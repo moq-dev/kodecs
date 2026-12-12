@@ -19,7 +19,3 @@ The crate lands with a `[[package]]` entry for `kodecs-pipewire` setting
   `moq-dev/kodecs`, workflow `release.yml`, environment `publish`) and verify
   it on the crate's Settings page. Then remove the `release = false` entry so
   the workflow can publish subsequent versions.
-
-## Required
-
-- [Daemon values](/quest/m1/kodecs-pipewire-node-state.md) - changes the public `NodeState` enum, so it must land before 0.1.0 publishes
