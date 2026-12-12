@@ -2,4 +2,8 @@
 # The build toolchain, matching moq-dev/moq's so the shared mbx cache serves
 # both repositories. Each crate's lower `rust-version` is what users see.
 channel = "1.98.1"
+# Not the default profile, whose rust-docs (740 MB on x86_64 Linux, in about
+# 67,000 files) every dev shell would carry and the merge queue's Nix store
+# would unpack.
+profile = "minimal"
 components = ["rustfmt", "clippy"]

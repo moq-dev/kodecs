@@ -1,9 +1,11 @@
 {
   description = "kodecs - reusable media crates";
 
-  # moq-dev/moq's binary cache, which already holds this shell's toolchain.
-  # --accept-flake-config opts into it for one command; `fallback` builds
-  # whatever the cache has expired instead of failing the substitution.
+  # moq-dev/moq's binary cache, which holds the Rust components this shell's
+  # toolchain joins, as moq-dev/moq's own shell uses them, though not the join
+  # itself or the .#verus shell's toolchain. --accept-flake-config opts into it
+  # for one command; `fallback` builds whatever the cache has expired instead of
+  # failing the substitution.
   nixConfig = {
     extra-substituters = [ "https://nix.moq.dev" ];
     extra-trusted-public-keys = [
