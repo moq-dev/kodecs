@@ -73,11 +73,12 @@ Implementation:
     close, remote shutdown packet, socket close, peer idle timeout, buffer flush
     completion, and coarse deadline ticks.
   - Check safety invariants and `kla::live`: every behavior reaches
-    `LinkStatus::Closed` without deadlocking; graceful shutdown (local
-    data-stream close or remote shutdown packet) preserves unflushed sender
-    media until flushed or the sender drain deadline expires, while
-    `peer_idle` closes the sender immediately and preserves receiver drain until
-    flushed or the receiver drain deadline expires.
+    `LinkStatus::Closed` without deadlocking; local data-stream close (while
+    sender drain controls closure, with no remote shutdown or `peer_idle`)
+    preserves unflushed sender media until flushed or the sender drain deadline
+    expires, while remote shutdown and `peer_idle` drive receiver drain until
+    flushed or the receiver drain deadline expires (`peer_idle` closing the
+    sender immediately).
 - **Small-window ARQ model (`protocol/sender/buffer.rs`, `protocol/receiver/buffer.rs`, `history.rs`)**:
   - Compose real `SendBuffer`, `ReceiveBuffer`, and `AckHistoryWindow` with a
     small 3 to 4 packet window initialized near the 31-bit `SeqNumber` wrap

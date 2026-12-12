@@ -35,10 +35,10 @@ Implementation:
     short/long-term, assign long-term, clear/MMCO 5), bump, and drain.
   - Assert `len() <= max_num_pics`, strictly monotonic output POC between
     clears on conforming histories (where reordering does not exceed the SPS
-    limit), bounded `reorder_shortfall` with every out-of-order output raising
-    `reorder_shortfall` (up to `max_num_pics`) on histories that understate
-    reorder depth, no duplicate or orphaned handle IDs, and no panics on
-    erroring MMCOs.
+    limit), bounded `reorder_shortfall` with every late picture decoded behind
+    `last_output_poc` raising `reorder_shortfall` (while `reorder_limit() < max_num_pics`)
+    on histories that understate reorder depth, no duplicate or orphaned handle
+    IDs, and no panics on erroring MMCOs.
 - **H.265 DPB history model (`codec/h265/dpb.rs`)**:
   - Replay a small 3-slot `Dpb<u8>` across bounded sequences (depth 4 to 5) of
     IDR/CRA, short-term and long-term RPS updates, `needs_bumping`/`bump`,
