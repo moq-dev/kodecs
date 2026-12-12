@@ -7,7 +7,7 @@
 
 A trimmed fork of [`pipewire-rs`](https://gitlab.freedesktop.org/pipewire/pipewire-rs) 0.10
 that needs no PipeWire headers, `pkg-config`, or C compiler to build and links no
-PipeWire library. Call [`load`] at setup to choose the PipeWire path; once it succeeds,
+PipeWire library. Call [`load`] at setup to open `libpipewire-0.3.so.0`; once it succeeds,
 the rest of the API matches upstream's, minus its `thread_loop` module and lifetime-bound
 `*Box` owners (apart from `PropertiesBox`), and with lossy
 `Cow<str>` daemon strings in `core::Info` and `node::NodeState::Error`. Loading needs

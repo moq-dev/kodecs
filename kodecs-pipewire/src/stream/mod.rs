@@ -464,10 +464,10 @@ impl Stream {
 	/// # Panics
 	/// Will panic if `error` contains a 0 byte, or while this thread borrows a dequeued [`Buffer`].
 	///
-	pub fn set_error(&mut self, res: i32, error: &str) {
-		let error = CString::new(error).expect("failed to convert error to CString");
-		let error_cstr = error.as_c_str();
-		Stream::set_error_cstr(self, res, error_cstr)
+	pub fn set_error(&self, res: i32, error: &str) -> Result<(), Error> {
+		let error = CString::new(error)?;
+		self.set_error_cstr(res, &error);
+		Ok(())
 	}
 
 	/// Set the stream in error state with CStr
@@ -475,7 +475,7 @@ impl Stream {
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
 	///
-	pub fn set_error_cstr(&mut self, res: i32, error: &CStr) {
+	pub fn set_error_cstr(&self, res: i32, error: &CStr) {
 		assert_none_dequeued("set a stream error");
 		unsafe {
 			// The message is a printf format; route it through `%s` so `%` stays literal.
@@ -506,6 +506,8 @@ impl Stream {
 	/// While this thread borrows a dequeued [`Buffer`].
 	pub fn set_control(&self, id: u32, values: &[f32]) -> Result<(), Error> {
 		assert_none_dequeued("set a stream control");
+		let n_values = u32::try_from(values.len())
+			.map_err(|_| crate::spa::utils::result::Error::new(libc::EINVAL))?;
 		// libpipewire 0.3 sets the control on the node without checking it exists.
 		self.require_node()?;
 		// PipeWire's debug log reads `values[0]` even when resetting with no values.
@@ -515,7 +517,7 @@ impl Stream {
 			(crate::loaded().pw_stream_set_control)(
 				self.as_raw_ptr(),
 				id,
-				values.len() as u32,
+				n_values,
 				storage.as_ptr() as *mut f32,
 				// Further `id, n_values, values` triples follow until a zero id.
 				0 as std::ffi::c_uint,

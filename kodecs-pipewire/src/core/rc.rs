@@ -78,9 +78,7 @@ impl CoreRc {
 		factory_name: &str,
 		properties: &impl AsRef<crate::spa::utils::dict::DictRef>,
 	) -> Result<P, Error> {
-		let factory_name = CString::new(factory_name).expect("Null byte in factory_name parameter");
-		let factory_name_cstr = factory_name.as_c_str();
-		self.create_object_cstr(factory_name_cstr, properties)
+		self.create_object_cstr(&CString::new(factory_name)?, properties)
 	}
 
 	pub fn create_object_cstr<P: ProxyT>(

@@ -77,9 +77,10 @@ impl Proxy {
 
 impl Drop for Proxy {
 	fn drop(&mut self) {
-		unsafe {
-			crate::loaded().pw_proxy_destroy(self.as_ptr());
-		}
+		let ptr = self.ptr;
+		// SAFETY: this proxy owned `ptr`, and `destroy` runs outside every callback, before the
+		// core's own destroy, which drops after it and queues behind it.
+		crate::teardown::destroy(move || unsafe { crate::loaded().pw_proxy_destroy(ptr.as_ptr()) });
 	}
 }
 
