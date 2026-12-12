@@ -2,19 +2,23 @@
 
 use kodecs_opus_harness::{Decode, DecoderConfig, Diff, Implementation, Mapping, Version};
 
-fn decoders(sample_rate: u32, channels: u8) -> (Box<dyn Decode>, Box<dyn Decode>) {
+/// C libopus's decoder, and each kodecs-opus tier's.
+type Decoders = (Box<dyn Decode>, [(Implementation, Box<dyn Decode>); 2]);
+
+fn decoders(sample_rate: u32, channels: u8) -> Decoders {
 	let config = DecoderConfig {
 		sample_rate,
 		mapping: Mapping::family0(channels).unwrap(),
 		gain: 0,
 	};
 	let reference = Implementation::Libopus(Version::V1_6_1).decoder(&config).unwrap();
-	let ours = Implementation::KodecsOpus.decoder(&config).unwrap();
+	let ours = Implementation::KODECS.map(|implementation| (implementation, implementation.decoder(&config).unwrap()));
 	(reference, ours)
 }
 
 /// Random packets switch among modes and exercise codewords no encoder writes, such as invalid integers,
-/// truncated frames, and extreme energies, with occasional losses between them.
+/// truncated frames, and extreme energies, with occasional losses between them. Both kodecs-opus
+/// tiers decode them with C's output and final range, or fail alike.
 #[test]
 fn random_packets_match_libopus() {
 	let mut rng = 0x2545_f491_4f6c_dd1du64;
@@ -57,22 +61,30 @@ fn random_packets_match_libopus() {
 					continue;
 				}
 				let expected = reference.decode(&packet, &mut expected_pcm[..room * channels]);
-				let actual = ours.decode(&packet, &mut actual_pcm[..room * channels]);
 				if let Ok(samples) = expected
 					&& !packet.is_empty()
 				{
 					last = samples;
 				}
-				let same = match (expected, actual) {
-					(Ok(e), Ok(a)) => {
-						e == a && Diff::new(&expected_pcm[..e * channels], &actual_pcm[..a * channels]).exact()
+				let mut diverged = false;
+				for (implementation, decoder) in &mut ours {
+					let actual = decoder.decode(&packet, &mut actual_pcm[..room * channels]);
+					let same = match (expected, actual) {
+						(Ok(e), Ok(a)) => {
+							e == a
+								&& Diff::new(&expected_pcm[..e * channels], &actual_pcm[..a * channels]).exact()
+								&& reference.final_range() == decoder.final_range()
+						}
+						(e, a) => e == a,
+					};
+					if !same {
+						failures.push(format!(
+							"{sample_rate} Hz {channels}ch {implementation} packet {index} ({packet:02x?}): {expected:?} vs {actual:?}"
+						));
+						diverged = true;
 					}
-					(e, a) => e == a,
-				};
-				if !same {
-					failures.push(format!(
-						"{sample_rate} Hz {channels}ch packet {index} ({packet:02x?}): {expected:?} vs {actual:?}"
-					));
+				}
+				if diverged {
 					break;
 				}
 			}
