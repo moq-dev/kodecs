@@ -12,8 +12,8 @@ use crate::{Decoder, Error, Picture, Result, source::Frame};
 /// [`flush`](Self::flush), receive what the encoder still held. An encoder may hand out an access
 /// unit in several chunks, as its bytes become final, so a caller sees its first byte early.
 pub trait Encoder {
-	/// Encodes one frame, tagging its access unit with the frame's `id`.
-	fn send(&mut self, frame: &Picture<'_>) -> Result<()>;
+	/// Encodes one frame, requesting an IDR picture when `key` is set and tagging it with the frame's `id`.
+	fn send(&mut self, frame: &Picture<'_>, key: bool) -> Result<()>;
 
 	/// Ends the stream, so the encoder releases every access unit it holds.
 	fn flush(&mut self) -> Result<()>;
@@ -84,14 +84,18 @@ impl Encoded {
 	}
 }
 
-/// Encodes `frames`, tagged `0..`, in order, and collects the stream.
+/// Encodes (frame, key-frame request) pairs, tagged `0..`, in order, and collects the stream.
 ///
 /// Fails when the encoder outputs access units out of order, starts one before ending the last,
 /// or outputs a different number of them than it took frames, since an encoder without B-frames,
 /// as a live one is, codes each frame in its own access unit as it arrives.
-pub fn encode(encoder: &mut dyn Encoder, frames: &[Frame]) -> Result<Encoded> {
+pub fn encode<'a>(
+	encoder: &mut dyn Encoder,
+	frames: impl ExactSizeIterator<Item = (&'a Frame, bool)>,
+) -> Result<Encoded> {
+	let count = frames.len();
 	let mut encoded = Encoded {
-		reconstruction: Some(Vec::with_capacity(frames.len())),
+		reconstruction: Some(Vec::with_capacity(count)),
 		..Default::default()
 	};
 	let mut start = None;
@@ -119,8 +123,8 @@ pub fn encode(encoder: &mut dyn Encoder, frames: &[Frame]) -> Result<Encoded> {
 		}
 		Ok(())
 	};
-	for (id, frame) in frames.iter().enumerate() {
-		encoder.send(&frame.picture(id as u64))?;
+	for (id, (frame, key)) in frames.enumerate() {
+		encoder.send(&frame.picture(id as u64), key)?;
 		drain(encoder, &mut encoded)?;
 	}
 	encoder.flush()?;
@@ -128,10 +132,10 @@ pub fn encode(encoder: &mut dyn Encoder, frames: &[Frame]) -> Result<Encoded> {
 	if start.is_some() {
 		return Err(order("an access unit without its last chunk".into()));
 	}
-	if encoded.units.len() != frames.len() {
+	if encoded.units.len() != count {
 		return Err(Error::Count {
 			decoded: encoded.units.len(),
-			expected: frames.len(),
+			expected: count,
 		});
 	}
 	Ok(encoded)

@@ -29,7 +29,7 @@ pub(crate) mod intra;
 #[cfg(kani)]
 mod proofs;
 #[cfg(not(verus_keep_ghost))]
-mod slice;
+pub(crate) mod slice;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod state;
 #[cfg(not(verus_keep_ghost))]

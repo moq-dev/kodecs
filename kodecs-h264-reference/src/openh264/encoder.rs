@@ -142,7 +142,7 @@ impl Encoder {
 }
 
 impl kodecs_h264_harness::Encoder for Encoder {
-	fn send(&mut self, frame: &Picture<'_>) -> Result<()> {
+	fn send(&mut self, frame: &Picture<'_>, key: bool) -> Result<()> {
 		let Settings { width, height, fps, .. } = self.settings;
 		if (frame.width, frame.height) != (width, height) {
 			return Err(Error::Unsupported(format!(
@@ -163,6 +163,13 @@ impl kodecs_h264_harness::Encoder for Encoder {
 			source.pData[index] = plane.data.as_ptr().cast_mut();
 			source.iStride[index] =
 				c_int::try_from(plane.stride).map_err(|_| Error::Unsupported("a stride over 2 GiB".into()))?;
+		}
+		if key {
+			// SAFETY: the encoder is initialized and exclusively borrowed for this call.
+			let forced = unsafe { (self.vtable().ForceIntraFrame.unwrap())(self.encoder, true) };
+			if forced != 0 {
+				return Err(fail("OpenH264 refused the IDR request", forced));
+			}
 		}
 		let mut info = SFrameBSInfo::default();
 		self.ready = None;

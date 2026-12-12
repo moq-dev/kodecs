@@ -46,7 +46,7 @@ OpenH264 and FFmpeg, the reference decoders, live in
 
 ## Encoders
 
-Every encoder sits behind the `Encoder` trait, fed one frame at a time and handing out each access
+Every encoder sits behind the `Encoder` trait, fed a frame and a key-frame request at a time and handing out each access
 unit's bytes in chunks as they become final, the last with the picture a decoder must output for
 it when the encoder exposes its reconstruction.
 
@@ -56,7 +56,7 @@ it when the encoder exposes its reconstruction.
 - `encode::Settings` is the stream every encoder is held to: no B-frames or lookahead, one IDR
   picture then P pictures, or every picture intra, at a target bitrate with a rate buffer one
   frame long where the encoder has one, or at a fixed QP (`encode::Rate`).
-- `kodecs::Encoder` puts kodecs-h264's encoder behind the trait, intra pictures at a fixed QP on
+- `kodecs::Encoder` puts kodecs-h264's encoder behind the trait, I and P pictures at a fixed QP on
   one thread, with its reconstruction.
 - `metrics::quality` measures PSNR (Y, Cb, Cr weighted 6:1:1) and luma SSIM against the source,
   and `metrics::bd_rate` the Bjøntegaard delta rate between two curves, interpolating each with a
