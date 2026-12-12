@@ -607,26 +607,22 @@ impl ServerSessionAny {
 			}
 			_ => {}
 		}
-		if let Some(amf0) = payload.amf0().map_err(CodecError::from)? {
-			return match amf0 {
-				Amf0Message::Command {
-					name,
-					transaction_id,
-					object,
-					arguments,
-				} => self.handle_amf0_command(
-					payload.message_stream_id,
-					name,
-					transaction_id,
-					object,
-					arguments,
-					outbound_timestamp,
-				),
-				Amf0Message::Data(_) => {
-					let results = self.handle_amf0_data(&payload);
-					Ok((self, results))
-				}
-			};
+		// Data types 15 and 18 returned above, so only commands remain.
+		if let Some(Amf0Message::Command {
+			name,
+			transaction_id,
+			object,
+			arguments,
+		}) = payload.amf0().map_err(CodecError::from)?
+		{
+			return self.handle_amf0_command(
+				payload.message_stream_id,
+				name,
+				transaction_id,
+				object,
+				arguments,
+				outbound_timestamp,
+			);
 		}
 		let message = payload.to_rtmp_message().map_err(CodecError::from)?;
 		match self.connection_mut().handle_common(message, outbound_timestamp)? {

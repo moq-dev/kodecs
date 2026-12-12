@@ -692,7 +692,7 @@ fn type_15_data_is_never_raised_as_data_and_keeps_the_session() {
 	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
 	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
 	let mut session: ServerSessionAny = start_publishing(stream_id, session, &mut serializer, &mut deserializer).into();
-	// `01 01` is an AMF3 `true` that also decodes as an AMF0 Boolean.
+	// `01 01` is two AMF3 nulls that also decode as an AMF0 Boolean.
 	let amf0 = amf0::serialize(&vec![Amf0Value::Utf8String("onCuePoint".into())]).unwrap();
 	let payloads: [&[u8]; 3] = [&[0x01, 0x01], &[0x00, 0x06, 0x05, b'h', b'i'], &amf0];
 	for (at, data) in payloads.into_iter().enumerate() {
