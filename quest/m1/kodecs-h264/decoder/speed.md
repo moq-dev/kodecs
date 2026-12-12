@@ -23,9 +23,9 @@ keeps output bit-exact and every proof passing, and reports its effect.
   58) times slower than ffmpeg, from 2.1 to 6.7 before it, and passes OpenH264 on
   CAWP1_TOSHIBA_E and the x264 Main screen capture. It added portable safe-Rust
   kernels the compiler vectorizes (luma and chroma motion compensation at every
-  width, the deblocking filter's lines in lanes, weighted prediction) checked
-  against the Kani-proven scalar ones, with NEON and SSE2 only for the deblocking
-  filter's byte transposes. Profiles (Instruments, x264 Main 720p): deblocking
+  width, the deblocking filter's lines in lanes) checked against the Kani-proven
+  scalar ones, fixed-width weighted prediction, and NEON and SSE2 only for the
+  deblocking filter's byte transposes. Profiles (Instruments, x264 Main 720p): deblocking
   about 27% (half the per-edge filter, half bS and per-edge setup), CABAC 27%,
   motion compensation about 20% (the reference rows' loads lead, so prefetching
   is next there), transforms 7%; on CAWP1_TOSHIBA_E, CABAC's significance map
