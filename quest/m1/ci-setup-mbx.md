@@ -54,3 +54,7 @@ Implementation guidance:
 ## Closes
 
 - [#217](https://github.com/moq-dev/kodecs/issues/217)
+
+## Related
+
+- [Run async x86 Linux CI jobs on self-hosted public-async runners](/quest/m1/ci-public-async.md) - moves `reference` on `main` to self-hosted `public-async`, where it uses runner-exported remote mbx and keeps `setup-mbx` OIDC for hosted fallback runs
