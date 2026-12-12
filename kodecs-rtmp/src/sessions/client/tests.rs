@@ -524,6 +524,211 @@ fn a_repeated_publish_start_is_ignored() {
 		.unwrap();
 }
 
+/// A remote repeating its Play.Start leaves the playback running.
+#[test]
+fn a_repeated_play_start_is_ignored() {
+	let mut deserializer = ChunkDeserializer::new();
+	let mut serializer = ChunkSerializer::new();
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let session = perform_successful_play_request(session, &mut serializer, &mut deserializer);
+	let stream_id = session.stream_id();
+	let message = on_status("NetStream.Play.Start");
+	let (session, responses, events) = send(
+		message,
+		0,
+		stream_id,
+		session.into(),
+		&mut serializer,
+		&mut deserializer,
+	);
+	assert!(responses.is_empty() && events.is_empty(), "{responses:?} {events:?}");
+	assert!(matches!(session, ClientSessionAny::Playing(_)), "{session:?}");
+	assert_receives_media(stream_id, session, &mut serializer, &mut deserializer);
+}
+
+/// A server refuses a publish or play with `_error` or an error-level onStatus. Either
+/// returns the session to `Connected`, from which it can request again.
+#[test]
+fn a_refused_stream_request_returns_to_connected() {
+	for publish in [false, true] {
+		for command_name in ["_error", "onStatus"] {
+			let mut deserializer = ChunkDeserializer::new();
+			let mut serializer = ChunkSerializer::new();
+			let session = ClientSession::new(ClientSessionConfig::new());
+			let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+			let (session, stream_id): (ClientSessionAny, _) = if publish {
+				let mut session = session;
+				let request = session
+					.request_publishing(TEST_STREAM_KEY.into(), PublishMode::Live, Duration::ZERO)
+					.unwrap();
+				let (session, stream_id, _) = create_stream(request, session, &mut serializer, &mut deserializer);
+				(session, stream_id)
+			} else {
+				let session = request_play(session, &mut serializer, &mut deserializer);
+				let stream_id = session.stream_id();
+				(session.into(), stream_id)
+			};
+			let message = RtmpMessage::Amf0Command {
+				command_name: command_name.into(),
+				transaction_id: 0.0,
+				command_object: Amf0Value::Null,
+				additional_arguments: vec![object([
+					("level", Amf0Value::Utf8String("error".into())),
+					("code", Amf0Value::Utf8String("NetStream.Failed".into())),
+					("description", Amf0Value::Utf8String("refused".into())),
+				])],
+			};
+			let (session, _, events) = send(message, 0, stream_id, session, &mut serializer, &mut deserializer);
+			let (code, description) = ("NetStream.Failed".to_owned(), "refused".to_owned());
+			let expected = if publish {
+				ClientSessionEvent::PublishRequestRejected { code, description }
+			} else {
+				ClientSessionEvent::PlaybackRequestRejected { code, description }
+			};
+			assert_eq!(events, [expected], "{command_name}");
+			let ClientSessionAny::Connected(session) = session else {
+				panic!("{command_name}: expected Connected, got {session:?}");
+			};
+			perform_successful_play_request(session, &mut serializer, &mut deserializer);
+		}
+	}
+}
+
+/// A transaction or stream ID must be an exact integer; `as u32` would match 1.5 to 1.
+#[test]
+fn inexact_transaction_and_stream_ids_match_nothing() {
+	for transaction_id in [1.5, f64::NAN, 4294967297.0] {
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let mut deserializer = ChunkDeserializer::new();
+		let request = session.request_connection("test".into(), Duration::ZERO).unwrap();
+		consume_results(&mut deserializer, vec![request]);
+		let RtmpMessage::Amf0Command {
+			command_name,
+			command_object,
+			additional_arguments,
+			..
+		} = connect_response("_result", "status", "NetConnection.Connect.Success")
+		else {
+			unreachable!()
+		};
+		let message = RtmpMessage::Amf0Command {
+			command_name,
+			transaction_id,
+			command_object,
+			additional_arguments,
+		};
+		let (session, _, events) = send(
+			message,
+			0,
+			0,
+			session.into(),
+			&mut ChunkSerializer::new(),
+			&mut deserializer,
+		);
+		assert!(matches!(session, ClientSessionAny::Disconnected(_)), "{transaction_id}");
+		assert!(
+			matches!(events[..], [ClientSessionEvent::UnknownTransactionResultReceived { .. }]),
+			"{transaction_id}: {events:?}"
+		);
+	}
+
+	for stream_id in [7.5, f64::NAN, -1.0] {
+		let mut deserializer = ChunkDeserializer::new();
+		let mut serializer = ChunkSerializer::new();
+		let session = ClientSession::new(ClientSessionConfig::new());
+		let mut session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+		let request = session
+			.request_playback(TEST_STREAM_KEY.into(), Duration::ZERO)
+			.unwrap();
+		let (responses, _) = split_results(&mut deserializer, vec![request]);
+		let [(_, RtmpMessage::Amf0Command { transaction_id, .. })] = &responses[..] else {
+			panic!("expected createStream, got {responses:?}");
+		};
+		let message = RtmpMessage::Amf0Command {
+			command_name: "_result".into(),
+			transaction_id: *transaction_id,
+			command_object: Amf0Value::Null,
+			additional_arguments: vec![Amf0Value::Number(stream_id)],
+		};
+		let payload = message.into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
+		let packet = serializer.serialize(&payload, false, false).unwrap();
+		let session: ClientSessionAny = session.into();
+		assert!(
+			matches!(
+				session.handle_input(&packet.bytes, Duration::ZERO),
+				Err(ClientSessionError::CreateStreamResponseHadNoStreamNumber)
+			),
+			"{stream_id}"
+		);
+	}
+}
+
+/// Set Peer Bandwidth (RTMP 5.4.5) is answered with the window it implies when that differs
+/// from the window last announced. Soft limits only lower the limit, and Dynamic ones apply
+/// only over a Hard one.
+#[test]
+fn set_peer_bandwidth_announces_changed_windows() {
+	use crate::messages::PeerBandwidthLimitType::{Dynamic, Hard, Soft};
+	let mut deserializer = ChunkDeserializer::new();
+	let mut serializer = ChunkSerializer::new();
+	let session = ClientSession::new(ClientSessionConfig::new());
+	// Connecting announced the configured window.
+	let configured = ClientSessionConfig::new().window_ack_size;
+	let mut session: ClientSessionAny = perform_successful_connect(session, &mut serializer, &mut deserializer).into();
+	for (size, limit_type, announced) in [
+		(1000, Dynamic, None),
+		(configured, Soft, None),
+		(1000, Hard, Some(1000)),
+		(1000, Hard, None),
+		(5000, Soft, None),
+		(500, Soft, Some(500)),
+		(800, Dynamic, None),
+		(900, Hard, Some(900)),
+		(700, Dynamic, Some(700)),
+	] {
+		let message = RtmpMessage::SetPeerBandwidth {
+			size,
+			limit_type: limit_type.clone(),
+		};
+		let payload = message.into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
+		let packet = serializer.serialize(&payload, false, false).unwrap();
+		let (next, results) = session.handle_input(&packet.bytes, Duration::ZERO).unwrap();
+		session = next;
+		assert!(
+			!results
+				.iter()
+				.any(|result| matches!(result, ClientSessionResult::UnhandleableMessageReceived(_))),
+			"{size} {limit_type:?} was not handled"
+		);
+		let (responses, _) = split_results(&mut deserializer, results);
+		let responses: Vec<_> = responses.into_iter().map(|(_, message)| message).collect();
+		let expected: Vec<_> = announced
+			.map(|size| RtmpMessage::WindowAcknowledgement { size })
+			.into_iter()
+			.collect();
+		assert_eq!(responses, expected, "{size} {limit_type:?}");
+	}
+}
+
+/// A zero acknowledgement window would acknowledge every read, so it disables them.
+#[test]
+fn a_zero_window_sends_no_acknowledgements() {
+	let mut deserializer = ChunkDeserializer::new();
+	let mut serializer = ChunkSerializer::new();
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let mut session: ClientSessionAny = perform_successful_connect(session, &mut serializer, &mut deserializer).into();
+	for message in [
+		RtmpMessage::WindowAcknowledgement { size: 0 },
+		RtmpMessage::UserControl(UserControlEvent::StreamBegin(1)),
+		RtmpMessage::UserControl(UserControlEvent::StreamBegin(1)),
+	] {
+		let (next, responses, _) = send(message, 0, 0, session, &mut serializer, &mut deserializer);
+		session = next;
+		assert!(responses.is_empty(), "{responses:?}");
+	}
+}
+
 fn split_results(
 	deserializer: &mut ChunkDeserializer,
 	results: Vec<ClientSessionResult>,

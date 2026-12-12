@@ -16,13 +16,13 @@ pub use self::state::{ClientState, Connected, Disconnected, PlayRequested, Playi
 use self::state::TransactionPurpose;
 use super::PublishMode;
 use super::connection::{CommonControl, Connection, metadata_message, receive};
-use crate::amf0::{Amf0Value, Value, Values};
+use crate::amf0::{Amf0Value, Properties, Value, Values};
 #[cfg(any(test, feature = "fuzz"))]
 use crate::chunk_io::ChunkDeserializer;
 use crate::chunk_io::Packet;
 use crate::messages::{Amf0Message, MessagePayload, RtmpMessage, UserControlEvent};
 use crate::sessions::capabilities::{
-	FOURCC_CAN_DECODE, FOURCC_CAN_FORWARD, parse_caps_ex, parse_fourcc_info_map, parse_fourcc_list,
+	FOURCC_CAN_DECODE, FOURCC_CAN_FORWARD, exact_u32, parse_caps_ex, parse_fourcc_info_map, parse_fourcc_list,
 };
 use crate::sessions::{CodecError, StreamMetadata};
 use crate::time::RtmpTimestamp;
@@ -600,30 +600,33 @@ impl ClientSessionAny {
 		}
 	}
 
-	fn handle_amf0_command_failed_result(
-		mut self,
-		transaction_id: f64,
-		additional_args: Values<'_>,
-	) -> ClientStepResult {
+	fn handle_amf0_command_failed_result(self, transaction_id: f64, additional_args: Values<'_>) -> ClientStepResult {
 		let (code, description) = status_code_and_description(additional_args);
-		let tx = transaction_id as u32;
-		let event = match &mut self {
-			Self::Disconnected(s) if s.state.pending_connect_transactions.contains(&tx) => {
-				s.state.pending_connect_transactions.remove(&tx);
-				ClientSessionEvent::ConnectionRequestRejected { code, description }
+		let tx = exact_u32(transaction_id);
+		let (session, event) = match self {
+			Self::Disconnected(mut s) if tx.is_some_and(|tx| s.state.pending_connect_transactions.contains(&tx)) => {
+				if let Some(tx) = tx {
+					s.state.pending_connect_transactions.remove(&tx);
+				}
+				(
+					Self::Disconnected(s),
+					ClientSessionEvent::ConnectionRequestRejected { code, description },
+				)
 			}
-			Self::Connected(s) if s.state.pending_stream_transactions.contains_key(&tx) => {
-				s.state.pending_stream_transactions.remove(&tx);
+			Self::Connected(s) if tx.is_some_and(|tx| s.state.pending_stream_transactions.contains_key(&tx)) => {
 				return Err(ClientSessionError::CreateStreamFailed);
 			}
 			// `publish` and `play` carry transaction 0 and have no outstanding transaction,
 			// so their `_error` is matched by the request we're waiting on.
-			Self::PublishRequested(_) => ClientSessionEvent::PublishRequestRejected { code, description },
-			Self::PlayRequested(_) => ClientSessionEvent::PlaybackRequestRejected { code, description },
-			_ => ClientSessionEvent::UnknownTransactionResultReceived { transaction_id },
+			Self::PublishRequested(s) => {
+				return Ok(rejected(s, ClientSessionEvent::PublishRequestRejected { code, description }));
+			}
+			Self::PlayRequested(s) => {
+				return Ok(rejected(s, ClientSessionEvent::PlaybackRequestRejected { code, description }));
+			}
+			other => (other, ClientSessionEvent::UnknownTransactionResultReceived { transaction_id }),
 		};
-
-		Ok((self, vec![ClientSessionResult::RaisedEvent(event)]))
+		Ok((session, vec![ClientSessionResult::RaisedEvent(event)]))
 	}
 
 	fn handle_amf0_command_success_result(
@@ -633,10 +636,12 @@ impl ClientSessionAny {
 		mut additional_args: Values<'_>,
 		outbound_timestamp: RtmpTimestamp,
 	) -> ClientStepResult {
-		let tx = transaction_id as u32;
+		let tx = exact_u32(transaction_id);
 		match self {
-			Self::Disconnected(mut s) if s.state.pending_connect_transactions.contains(&tx) => {
-				s.state.pending_connect_transactions.remove(&tx);
+			Self::Disconnected(mut s) if tx.is_some_and(|tx| s.state.pending_connect_transactions.contains(&tx)) => {
+				if let Some(tx) = tx {
+					s.state.pending_connect_transactions.remove(&tx);
+				}
 				let (caps_ex, video_fourccs, audio_fourccs) =
 					object.get_object_properties().map_or((0, None, None), |properties| {
 						let advertised = |name| {
@@ -653,10 +658,9 @@ impl ClientSessionAny {
 						(parse_caps_ex(properties), video, audio)
 					});
 
-				let message = RtmpMessage::WindowAcknowledgement {
-					size: s.config.window_ack_size,
-				};
-				let packet = s.send(message, outbound_timestamp, 0, false, false)?;
+				let packet = s
+					.connection
+					.window_acknowledgement(s.config.window_ack_size, outbound_timestamp, false)?;
 				let event = ClientSessionEvent::ConnectionRequestAccepted {
 					caps_ex,
 					video_fourccs,
@@ -680,14 +684,13 @@ impl ClientSessionAny {
 			}
 
 			Self::Connected(mut s) => {
-				let Some(purpose) = s.state.pending_stream_transactions.remove(&tx) else {
+				let Some(purpose) = tx.and_then(|tx| s.state.pending_stream_transactions.remove(&tx)) else {
 					let event = ClientSessionEvent::UnknownTransactionResultReceived { transaction_id };
 					return Ok((Self::Connected(s), vec![ClientSessionResult::RaisedEvent(event)]));
 				};
-				let Some(Value::Number(number)) = additional_args.next() else {
+				let Some(stream_id) = additional_args.next().and_then(Value::get_number).and_then(exact_u32) else {
 					return Err(ClientSessionError::CreateStreamResponseHadNoStreamNumber);
 				};
-				let stream_id = number as u32;
 
 				match purpose {
 					TransactionPurpose::PlayRequest { stream_key } => {
@@ -765,6 +768,21 @@ impl ClientSessionAny {
 
 		// An error level wins over any code, a start code included.
 		match (code, error, self) {
+			// Servers may refuse a publish or play with an error status instead of `_error`.
+			(code, true, Self::PublishRequested(s)) => Ok(rejected(
+				s,
+				ClientSessionEvent::PublishRequestRejected {
+					code: code.to_owned(),
+					description: status_field(properties, "description"),
+				},
+			)),
+			(code, true, Self::PlayRequested(s)) => Ok(rejected(
+				s,
+				ClientSessionEvent::PlaybackRequestRejected {
+					code: code.to_owned(),
+					description: status_field(properties, "description"),
+				},
+			)),
 			("NetStream.Play.Start", false, Self::PlayRequested(s)) => {
 				let stream_id = s.state.stream_id;
 				Ok((
@@ -783,8 +801,9 @@ impl ClientSessionAny {
 					)],
 				))
 			}
-			// A repeat changes nothing, so it must not end the publish.
+			// A repeat changes nothing, so it must not end the publish or playback.
 			("NetStream.Publish.Start", false, Self::Publishing(s)) => Ok((Self::Publishing(s), Vec::new())),
+			("NetStream.Play.Start", false, Self::Playing(s)) => Ok((Self::Playing(s), Vec::new())),
 			("NetStream.Play.Start" | "NetStream.Publish.Start", false, session) => {
 				Err(ClientSessionError::SessionInInvalidState {
 					current_state: session.state_name(),
@@ -803,16 +822,32 @@ impl ClientSessionAny {
 	}
 }
 
+/// The server refused a pending publish or play request, which returns the session to
+/// [`Connected`] so it can request again.
+fn rejected<S: ClientState>(
+	session: ClientSession<S>,
+	event: ClientSessionEvent,
+) -> (ClientSessionAny, Vec<ClientSessionResult>) {
+	(
+		ClientSessionAny::Connected(session.transition(Connected::new())),
+		vec![ClientSessionResult::RaisedEvent(event)],
+	)
+}
+
 /// The `code` and `description` of the status object an `_error` carries, empty when absent.
 fn status_code_and_description(mut arguments: Values<'_>) -> (String, String) {
 	let Some(Value::Object(properties)) = arguments.next() else {
 		return Default::default();
 	};
-	let field = |name| match properties.get(name) {
-		Some(Value::Utf8String(value)) => value.to_string(),
+	(status_field(properties, "code"), status_field(properties, "description"))
+}
+
+/// A status object's string field, empty when absent.
+fn status_field(properties: Properties<'_>, name: &str) -> String {
+	match properties.get(name) {
+		Some(Value::Utf8String(value)) => value.to_owned(),
 		_ => String::new(),
-	};
-	(field("code"), field("description"))
+	}
 }
 
 #[cfg(test)]
