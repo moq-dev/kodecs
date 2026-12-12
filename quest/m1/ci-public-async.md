@@ -5,9 +5,10 @@
 The eligible trusted async x86_64 Linux jobs in `.github/workflows/nightly.yml`
 (`reference`) and `.github/workflows/fuzz.yml` (`fuzz` `kernels` target) run on
 `azure-ci`'s self-hosted `[self-hosted, public-async]` runners on upstream
-`main`, while falling back to GitHub's hosted Ubuntu runners on branches and
-forks. Each switched workflow's next `main` run completes on `public-async`,
-with before-and-after durations reported and any job that hits a container
+`main`, while falling back to GitHub's hosted Ubuntu runners on non-`main`
+branches (fork runs remain skipped by each job's existing repository guard).
+Each switched workflow's next `main` run completes on `public-async`, with
+before-and-after durations reported and any job that hits a container
 restriction kept hosted with the reason documented.
 
 Non-goals: moving `nightly.yml`'s `v4l2` (requires `sudo modprobe vivid` and
@@ -26,9 +27,11 @@ low-priority `public-async` slots. `moq-dev`'s `public-async` runner group
 already allowlists `moq-dev/kodecs/.github/workflows/nightly.yml@refs/heads/main`
 and `moq-dev/kodecs/.github/workflows/fuzz.yml@refs/heads/main`.
 
-- **Routing**: guard `runs-on` on upstream `main` so branch and fork
+- **Routing**: guard `runs-on` on upstream `main` so non-`main` branch
   `workflow_dispatch` runs keep using hosted runners instead of sitting queued
-  for 24 hours:
+  for 24 hours (each job's existing `if: github.repository == 'moq-dev/kodecs'`
+  continues to skip fork runs; keeping the repository term in `runs-on` matches
+  `#243`'s routing snippet as defense-in-depth):
   - In `.github/workflows/nightly.yml` (`reference`):
     ```yaml
     runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-latest' }}
@@ -40,17 +43,22 @@ and `moq-dev/kodecs/.github/workflows/fuzz.yml@refs/heads/main`.
 - **Nix setup**: guard `cachix/install-nix-action` with
   `if: runner.environment != 'self-hosted'` in `nightly.yml` (`reference`) and
   `fuzz.yml` (`fuzz`), because `mq-async` is a NixOS guest that already ships
-  Nix and the shared public daemon.
+  Nix and the shared public daemon (matching `queue-build.yml`, which calls
+  `nix develop` directly). Confirm on the first `public-async` run that Nix
+  substitutes from `nix.moq.dev` rather than building FFmpeg/x264/OpenH264 from
+  source (or set `NIX_CONFIG` if `accept-flake-config` is needed).
 - **mbx on `reference`**: on `self-hosted`, wire `reference` to the guest's
   remote mbx store (which configures `scheduler.priority = "low"` so async
-  compiles yield permits to merge-queue builds) using
-  `jdx/mr-boxington-action` (`backend: remote`) and `mbx setup --yes` as in
-  `.github/workflows/queue-build.yml`, guarded with
+  compiles yield permits to merge-queue builds) by reusing
+  `.github/workflows/queue-build.yml`'s `jdx/mr-boxington-action`
+  (`backend: remote`), `Prepare the cache` (cleans `$RUNNER_WORKSPACE` on mbx
+  version bumps and checks `gc.auto = false`), and `Cargo shim`
+  (`mbx setup --yes`) steps, each guarded with
   `if: runner.environment == 'self-hosted'`. If
   [ci-setup-mbx](/quest/m1/ci-setup-mbx.md) has already added `setup-mbx`
-  (`auth: oidc`) to `reference`, guard that step with
+  (`auth: oidc`) to `reference`, ensure that step is guarded with
   `if: runner.environment != 'self-hosted'` so only hosted fallback runs use
-  OIDC.
+  OIDC (and `ci-setup-mbx` applies the same guard if it lands later).
 - **Jobs kept hosted**:
   - `nightly.yml` `v4l2`: loads `vivid` via `sudo apt-get` / `sudo modprobe vivid`
     and writes `/dev/video*`, which the `mq-async` container does not grant.
