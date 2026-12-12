@@ -26,15 +26,18 @@ accepts a config with a bitrate instead of reporting it `NotSupported`.
   is ever dropped, because the caller counts one output per input.
 - Requested key frames get a larger budget from the same window, so a key
   frame dips quality less than a fixed QP spike would.
-- Level: count the target bitrate against the level's `MaxBR` when picking
-  the SPS level, failing `Encoder::new` with `Level` past every level.
-- Harness: let `kodecs-h264-harness`'s `kodecs` adapter accept
-  `Rate::Bitrate`, mapping it to `Rate::Constant`, so `just compression`
-  reports kodecs-h264's rate-controlled curves beside x264's and OpenH264's.
+- Level: pick the SPS level so the target bitrate fits `MaxBR` and the
+  one-second buffer fits `MaxCPB` (Table A-1), since no HRD parameters are
+  signaled and a decoder assumes the level's CPB, failing `Encoder::new`
+  with `Level` past every level.
+- Harness: `kodecs-h264-harness`'s `Rate::Bitrate` promises a one-frame
+  buffer, which neither mode offers, so its `kodecs` adapter keeps refusing
+  it and `just compression` compares kodecs-h264 at fixed QP only.
 - Checks: a `kodecs-h264` test runs both modes over still, panning, and
   noise clips and asserts the constant mode's buffer never overflows at QP
-  below 51, and a reference test reports each mode's achieved bitrate
-  against its target on the camera and screen sources, without a threshold.
+  below 51, and a `kodecs-h264-reference` test reports each mode's achieved
+  bitrate against its target on the camera and screen sources, without a
+  threshold.
 
 ## Required
 

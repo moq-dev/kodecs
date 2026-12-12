@@ -11,8 +11,7 @@ decodes bit for bit to its reconstruction in kodecs-h264's, OpenH264's, and
 FFmpeg's decoders, and puts key frames exactly where the caller asks.
 
 Non-goals: competing with x264 on compression, intra refresh, sub-frame
-output, multithreading, High profile encoding, and a Nightly gate on encoder
-speed or BD-rate.
+output, multithreading, and High profile encoding.
 
 ## Plan
 
@@ -29,4 +28,6 @@ The work is what rust2's `video-encode` needs, in that order: P frames with
 explicit key-frame requests, which it requires, then rate control to a target
 bitrate, without which it reports a bitrate config as `NotSupported`.
 Compression is reported on demand by `just compression` against x264 and
-OpenH264, never gated; Nightly keeps tracking decoder speed and latency only.
+OpenH264; Nightly tracks decoder speed and latency only, and whether to gate
+the encoder there waits on
+[the encoder gate's](/quest/m2/kodecs-h264-encoder-gate.md) decision.

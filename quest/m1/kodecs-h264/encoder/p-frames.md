@@ -17,20 +17,22 @@ it requested them.
   change, noted in `MIGRATE.md`.
 - Stream: Constrained Baseline as now, `num_ref_frames` 1 and
   `max_dec_frame_buffering` 1, sliding-window reference marking, P slices
-  with `nal_ref_idc` nonzero so each is the next frame's reference, and
-  `frame_num` reset at each IDR. The encoder keeps its reconstruction as the
+  with `nal_ref_idc` nonzero so each is the next frame's reference,
+  `frame_num` reset at each IDR, and `idr_pic_id` alternating between
+  consecutive IDRs (7.4.3), which back-to-back key requests produce. The encoder keeps its reconstruction as the
   reference picture.
-- Partitions and modes: P_Skip, P_L0_16x16, P_L0_16x8, P_L0_8x16, and P_8x8
-  without sub-8x8 partitions, plus the existing intra modes in P slices;
-  choose among them by SATD plus a lambda-weighted motion vector cost, not
-  full rate-distortion optimization.
+- Modes: P_Skip and P_L0_16x16, plus the existing intra modes in P slices,
+  chosen by SATD plus a lambda-weighted motion vector cost, not full
+  rate-distortion optimization. Smaller partitions wait until `just
+  compression` shows a need; compression against x264 is a non-goal.
 - Motion search: start from the predicted motion vector, the left, top, and
   top-right neighbors', and the co-located previous frame's; refine with a
   small diamond at integer pels, then half and quarter pels with the
   decoder's interpolation kernels; check P_Skip first and stop early when the
   cost stops improving. Live camera and screen content mostly holds still or
-  pans, so the predictors carry most blocks. Keep motion vectors within the
-  level's limits and the SPS's `log2_max_mv_length`.
+  pans, so the predictors carry most blocks. Keep motion vectors within
+  [-2048, 2047.75] horizontally and the level's MaxVmvR vertically
+  (Table A-1).
 - Clean room as for the rest of kodecs-h264: the spec, papers, and
   permissively licensed OpenH264 and edge264, never x264 or FFmpeg source.
   Closed [#203](https://github.com/moq-dev/kodecs/pull/203) started this
@@ -39,10 +41,11 @@ it requested them.
   request, and let its `kodecs` adapter accept `intra: false`, so
   `kodecs-h264-reference`'s encode tests check P streams bit for bit in all
   three decoders on the camera and screen sources, and `just compression`
-  reports kodecs-h264's P-frame BD-rate against x264 and OpenH264.
+  reports kodecs-h264's fixed-QP P-frame curve beside x264's and
+  OpenH264's.
 - Second check, in `just ci` without the reference shell: a `kodecs-h264`
   property test that encodes random frames (still, panning, and noise) with
-  random key-frame requests, decodes with kodecs-h264's decoder, and checks
+  random key-frame requests, back-to-back ones included, decodes with kodecs-h264's decoder, and checks
   the pictures equal the encoder's reconstruction and that IDR pictures sit
   exactly at the first and requested frames.
 

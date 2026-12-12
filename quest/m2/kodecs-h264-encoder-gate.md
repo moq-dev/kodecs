@@ -9,14 +9,10 @@ outside the gate.
 
 ## Plan
 
-`drop-h264-encoder` would have closed this issue; the 2026-12-12 decision to
-keep the encoder reopens it. The earlier plan (`quest/m2/kodecs-h264/gate.md`
-before [#235](https://github.com/moq-dev/kodecs/pull/235)) holds: compare saved
-kodecs-h264 rate-quality curves rather than BD-rate against a moving x264
-anchor, fail with both ranges printed when the curves don't overlap, fetch
-`source-*` in Nightly's bench setup and cache key, take the last accepted run
-as the timing baseline, and use `swole sim` instruction counts as the speed
-signal.
+`drop-h264-encoder` would have closed #150; the 2026-12-12 decision to keep
+the encoder reopens it. If picked, start from the gate plan
+[#235](https://github.com/moq-dev/kodecs/pull/235) deleted
+(`quest/m2/kodecs-h264/gate.md`).
 
 ## Waiting
 
