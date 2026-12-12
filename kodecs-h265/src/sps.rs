@@ -438,12 +438,14 @@ pub struct Sps {
 }
 
 impl Sps {
-	/// Parses an SPS NAL unit, `nal` opening with its two header bytes.
+	/// Parses an SPS NAL unit, `nal` opening with its two header bytes, refusing one longer
+	/// than `max_bytes` with [`Error::Budget`] and a picture larger than its level allows with
+	/// [`Error::Level`].
 	///
 	/// An SPS of a layer above the base that inherits its profile from the VPS
 	/// (`MultiLayerExtSpsFlag`, F.7.3.2.2.1) is [`Error::Unsupported`].
-	pub fn parse(nal: &[u8]) -> Result<Self> {
-		Self::parse_with(nal, true)
+	pub fn parse(nal: &[u8], max_bytes: usize) -> Result<Self> {
+		Self::parse_with(nal, max_bytes, true)
 	}
 
 	/// Parses an SPS NAL unit as [`Sps::parse`] does, but checks none of its VUI's values, only
@@ -451,8 +453,8 @@ impl Sps {
 	///
 	/// For an SPS whose VUI breaks the specification's value constraints, as some encoders'
 	/// do, when the fields outside it are needed. A truncated SPS is still refused.
-	pub fn parse_without_vui(nal: &[u8]) -> Result<Self> {
-		Self::parse_with(nal, false)
+	pub fn parse_without_vui(nal: &[u8], max_bytes: usize) -> Result<Self> {
+		Self::parse_with(nal, max_bytes, false)
 	}
 
 	/// Reads the `sps_seq_parameter_set_id` of an SPS payload ([`crate::Nalu::payload`]).
@@ -473,14 +475,14 @@ impl Sps {
 		r.read_ue_max(15)
 	}
 
-	fn parse_with(nal: &[u8], vui: bool) -> Result<Self> {
-		let nalu = Nalu::new(nal)?;
+	fn parse_with(nal: &[u8], max_bytes: usize, vui: bool) -> Result<Self> {
+		let nalu = Nalu::new(nal, max_bytes)?;
 		if nalu.header.type_ != NaluType::Sps {
 			return Err(Error::NalType(nalu.header.type_));
 		}
 		// 7.4.2.2: a parameter set applies from sub-layer 0.
 		ensure(nalu.header.nuh_temporal_id() == 0, "nuh_temporal_id_plus1")?;
-		let rbsp = rbsp(nalu.payload())?;
+		let rbsp = rbsp(nalu.payload(), max_bytes)?;
 		let mut r = BitReader::new(&rbsp);
 		let mut sps = Self::read(&mut r, nalu.header.nuh_layer_id, vui)?;
 		if sps.extension_4bits != 0 {
@@ -589,6 +591,16 @@ impl Sps {
 		sps.pic_size_in_ctbs_y = sps.pic_width_in_ctbs_y * sps.pic_height_in_ctbs_y;
 		sps.pic_size_in_samples_y =
 			u32::from(sps.pic_width_in_luma_samples) * u32::from(sps.pic_height_in_luma_samples);
+		// A.4.1: at most MaxLumaPs samples, and Sqrt(MaxLumaPs * 8) on either side, at the
+		// largest level's limits when `general_level_idc` is unknown.
+		let max_luma_ps = sps.level().unwrap_or(Level::L6_2).max_luma_ps();
+		let fits = |side: u16| u64::from(side).pow(2) <= 8 * u64::from(max_luma_ps);
+		if sps.pic_size_in_samples_y > max_luma_ps
+			|| !fits(sps.pic_width_in_luma_samples)
+			|| !fits(sps.pic_height_in_luma_samples)
+		{
+			return Err(Error::Level);
+		}
 
 		// 7.4.3.2.1: MinTbLog2SizeY < MinCbLog2SizeY, and MaxTbLog2SizeY <= Min(CtbLog2SizeY, 5).
 		sps.log2_min_luma_transform_block_size_minus2 = r.read_ue_max(sps.min_cb_log2_size_y - 3)?;

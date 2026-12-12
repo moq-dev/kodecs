@@ -88,4 +88,3 @@ Workspace and sync requirements:
 ## Related
 
 - [crates.io trusted publisher](/quest/m1/kodecs-mpegts/trusted-publisher.md) - publishes `0.1.0`, enables trusted publishing, and closes `#218`
-- [H.265 decouple and bounds](/quest/m1/kodecs-h265-decouple-and-bounds.md) - breaking `kodecs-h265` API change to coordinate with `kodecs-mpegts` `0.1.0` publish

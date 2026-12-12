@@ -25,6 +25,9 @@
 //! macroblock's intra prediction chosen by SATD, and exposes its reconstruction, which the
 //! decoder's own prediction and inverse transforms build.
 //!
+//! The decoder and encoder sit behind the default `decode` and `encode` features; without them
+//! the crate is the syntax alone.
+//!
 //! ```
 //! // libx264's Constrained Baseline SPS for 64x64 pictures at 30 fps.
 //! let sps = kodecs_h264::Sps::parse(
@@ -39,16 +42,18 @@
 //! # Ok::<(), kodecs_h264::Error>(())
 //! ```
 
+#[cfg(feature = "decode")]
 mod decode;
-#[cfg(not(verus_keep_ghost))]
+#[cfg(all(feature = "encode", not(verus_keep_ghost)))]
 pub mod encode;
-#[cfg(any(test, fuzzing))]
+#[cfg(all(any(test, fuzzing), feature = "decode"))]
 #[doc(hidden)]
 pub mod fuzz;
 mod syntax;
 
+#[cfg(feature = "decode")]
 pub use decode::{Decoder, Decoding, Picture, PlaneRef};
-#[cfg(not(verus_keep_ghost))]
+#[cfg(all(feature = "encode", not(verus_keep_ghost)))]
 pub use encode::Encoder;
 pub use syntax::*;
 

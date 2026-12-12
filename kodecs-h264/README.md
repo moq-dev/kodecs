@@ -43,6 +43,9 @@ is progressive 8-bit 4:2:0 within its level.
   build. Every stream decodes to it bit for bit in this decoder, FFmpeg, and
   OpenH264. P frames and rate control come next.
 
+`Decoder` and `Encoder` sit behind the default `decode` and `encode` features;
+`default-features = false` leaves the syntax alone, as `kodecs-h265` takes it.
+
 The parsers refuse malformed input, frames larger than their level allows, slice
 groups, data partitions B and C, and the SVC and MVC extensions with an `Error`.
 Verus proves they stay within the bounds the largest level sets, and that the

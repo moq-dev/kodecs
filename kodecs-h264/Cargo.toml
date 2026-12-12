@@ -12,8 +12,19 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["decode", "encode"]
+# The decoder; without it the crate is the syntax alone.
+decode = []
+# The encoder, which predicts and reconstructs with the decoder's kernels.
+encode = ["decode"]
+
 [dependencies]
 thiserror = "2"
+
+[[test]]
+name = "order"
+required-features = ["decode"]
 
 [lints]
 workspace = true
