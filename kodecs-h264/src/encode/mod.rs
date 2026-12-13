@@ -98,21 +98,22 @@ impl Encoder {
 			return Err(Error::Range);
 		}
 		let (width_mbs, height_mbs) = (config.width.div_ceil(16), config.height.div_ceil(16));
-		// Past every level's MaxFS when it saturates, which `level` refuses.
-		let macroblocks = width_mbs.saturating_mul(height_mbs);
-		let (spend, bitrate) = match config.rate {
-			Rate::Quantizer(qp) if qp <= 51 => (Spend::Fixed(qp), None),
-			Rate::Quantizer(_) => return Err(Error::Range),
-			Rate::Variable { bitrate } => (
-				Spend::Rate(Control::new(bitrate, false, config.fps, macroblocks)),
-				Some(bitrate),
-			),
-			Rate::Constant { bitrate } => (
-				Spend::Rate(Control::new(bitrate, true, config.fps, macroblocks)),
-				Some(bitrate),
-			),
+		let bitrate = match config.rate {
+			Rate::Variable { bitrate } | Rate::Constant { bitrate } => Some(bitrate),
+			Rate::Quantizer(_) => None,
 		};
 		let level = level(width_mbs, height_mbs, config.fps, bitrate)?;
+		// The level bounds the macroblocks.
+		let control = |bitrate, constant| {
+			let cap = au_bits(level, config.fps);
+			Spend::Rate(Control::new(bitrate, constant, config.fps, width_mbs * height_mbs, cap))
+		};
+		let spend = match config.rate {
+			Rate::Quantizer(qp) if qp <= 51 => Spend::Fixed(qp),
+			Rate::Quantizer(_) => return Err(Error::Range),
+			Rate::Variable { bitrate } => control(bitrate, false),
+			Rate::Constant { bitrate } => control(bitrate, true),
+		};
 		let sps = SpsBuilder::new(Profile::Baseline, level)
 			// constraint_set0_flag and constraint_set1_flag: Constrained Baseline.
 			.constraint_flags(0xc0)
@@ -195,22 +196,23 @@ impl Encoder {
 			Spend::Rate(control) => {
 				let reference = (!idr).then_some(&self.reference);
 				let complexity = macroblock::complexity(&self.src, reference, width_mbs, height_mbs);
-				(control.qp(idr, complexity, 0), complexity)
+				(control.qp(idr, complexity), complexity)
 			}
 		};
 		let start = out.len();
+		let mut first = true;
 		loop {
 			self.picture(idr, frame_num, qp, out)?;
 			let Spend::Rate(control) = &mut self.spend else {
 				break;
 			};
 			let bits = 8 * (out.len() - start);
-			// QP only rises on each retry, so this ends by QP 51.
-			if control.observe(idr, complexity, qp, bits) || qp == 51 {
-				control.commit(idr, qp, bits);
+			// QP rises on each retry, so this ends by QP 51.
+			if qp == 51 || control.fits(bits) {
+				control.commit(idr, complexity, qp, bits);
 				break;
 			}
-			qp = control.qp(idr, complexity, qp + 1);
+			qp = control.retry(qp, bits, std::mem::take(&mut first));
 			out.truncate(start);
 		}
 		self.pic.extend();
@@ -367,37 +369,40 @@ impl Encoder {
 	}
 }
 
+/// Each level with its MaxMBPS, its most frames a second (`1 / fR`), and its MaxBR in the 1000
+/// bits (`cpbBrVclFactor`) that bound even a stream of VCL NAL units alone, and MinCR (Table A-1).
+const LEVELS: [(Level, u64, u64, u64, u64); 19] = [
+	(Level::L1, 1485, 172, 64, 2),
+	(Level::L1_1, 3000, 172, 192, 2),
+	(Level::L1_2, 6000, 172, 384, 2),
+	(Level::L1_3, 11880, 172, 768, 2),
+	(Level::L2, 11880, 172, 2000, 2),
+	(Level::L2_1, 19800, 172, 4000, 2),
+	(Level::L2_2, 20250, 172, 4000, 2),
+	(Level::L3, 40500, 172, 10000, 2),
+	(Level::L3_1, 108000, 172, 14000, 4),
+	(Level::L3_2, 216000, 172, 20000, 4),
+	(Level::L4, 245760, 172, 20000, 4),
+	(Level::L4_1, 245760, 172, 50000, 2),
+	(Level::L4_2, 522240, 172, 50000, 2),
+	(Level::L5, 589824, 172, 135000, 2),
+	(Level::L5_1, 983040, 172, 240000, 2),
+	(Level::L5_2, 2073600, 172, 240000, 2),
+	(Level::L6, 4177920, 300, 240000, 2),
+	(Level::L6_1, 8355840, 300, 480000, 2),
+	(Level::L6_2, 16711680, 300, 800000, 2),
+];
+
 /// The lowest level whose frame size, macroblock rate, and NAL unit size (Table A-1), and frame
 /// interval (A.3.1's `fR`), hold frames of `width_mbs` by `height_mbs` macroblocks at `fps`,
-/// every macroblock at its most bits, and whose `MaxBR` and `MaxCPB` hold `bitrate` and its
-/// one-second buffer. No HRD parameters are signaled, so a decoder assumes the level's.
+/// every macroblock at its most bits, and whose `MaxBR` holds `bitrate`. No HRD parameters are
+/// signaled, so a decoder assumes the level's; its `MaxCPB` is at least a second at `MaxBR`, so
+/// it holds a bitrate's one-second buffer too.
 ///
 /// A fixed QP bounds no bitrate or picture size, so without a `bitrate`, `MaxBR` and each access
-/// unit's `MinCR` bound are left unchecked, as x264 leaves them in CQP without a VBV.
+/// unit's `MinCR` bound are left unchecked, as x264 leaves them in CQP without a VBV; with one,
+/// rate control holds each access unit to [`au_bits`].
 fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32), bitrate: Option<NonZeroU32>) -> Result<Level, Error> {
-	// Each level with its MaxMBPS, its most frames a second, `1 / fR`, and its MaxBR and MaxCPB
-	// in the 1000 bits (`cpbBrVclFactor`) that bound even a stream of VCL NAL units alone.
-	const LEVELS: [(Level, u64, u64, u64, u64); 19] = [
-		(Level::L1, 1485, 172, 64, 175),
-		(Level::L1_1, 3000, 172, 192, 500),
-		(Level::L1_2, 6000, 172, 384, 1000),
-		(Level::L1_3, 11880, 172, 768, 2000),
-		(Level::L2, 11880, 172, 2000, 2000),
-		(Level::L2_1, 19800, 172, 4000, 4000),
-		(Level::L2_2, 20250, 172, 4000, 4000),
-		(Level::L3, 40500, 172, 10000, 10000),
-		(Level::L3_1, 108000, 172, 14000, 14000),
-		(Level::L3_2, 216000, 172, 20000, 20000),
-		(Level::L4, 245760, 172, 20000, 25000),
-		(Level::L4_1, 245760, 172, 50000, 62500),
-		(Level::L4_2, 522240, 172, 50000, 62500),
-		(Level::L5, 589824, 172, 135000, 135000),
-		(Level::L5_1, 983040, 172, 240000, 240000),
-		(Level::L5_2, 2073600, 172, 240000, 240000),
-		(Level::L6, 4177920, 300, 240000, 240000),
-		(Level::L6_1, 8355840, 300, 480000, 480000),
-		(Level::L6_2, 16711680, 300, 800000, 800000),
-	];
 	let (w, h) = (u64::from(width_mbs), u64::from(height_mbs));
 	let frame = w * h;
 	// Past every level, and bounding the products below.
@@ -408,10 +413,11 @@ fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32), bitrate: Option<NonZe
 	let rate = (frame * u64::from(fps.0)).div_ceil(u64::from(fps.1));
 	// Every macroblock at its most, plus emulation prevention's worst case, a byte in three.
 	let bytes = frame as usize * MAX_MB_BITS / 8 * 3 / 2 + 1024;
-	// Bits a second, and the buffer's bits, one second of them.
 	let bits = bitrate.map_or(0, |bitrate| u64::from(bitrate.get()));
-	for (level, max_mbps, max_fps, max_br, max_cpb) in LEVELS {
+	for (level, max_mbps, max_fps, max_br, _) in LEVELS {
 		let limits = Limits::new(Profile::Baseline, false, level)?;
+		// MaxCPB, at cpbBrNalFactor's 1200 bits, is at least MaxBR at every level.
+		debug_assert!(8 * limits.max_nal_bytes as u64 >= 1200 * max_br);
 		let max_fs = u64::from(limits.max_fs);
 		if frame <= max_fs
 			&& w * w <= 8 * max_fs
@@ -420,12 +426,22 @@ fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32), bitrate: Option<NonZe
 			&& u64::from(fps.0) <= max_fps * u64::from(fps.1)
 			&& bytes <= limits.max_nal_bytes
 			&& bits <= 1000 * max_br
-			&& bits <= 1000 * max_cpb
 		{
 			return Ok(level);
 		}
 	}
 	Err(Error::Level)
+}
+
+/// The most bits `level` lets an access unit after the first take at `fps`,
+/// `384 * MaxMBPS * (tr(n) - tr(n - 1)) / MinCR` bytes (A.3.1), which holds the first too:
+/// `level` picks a MaxMBPS of at least a frame's macroblocks per frame interval.
+fn au_bits(level: Level, fps: (u32, u32)) -> f64 {
+	let (_, max_mbps, _, _, min_cr) = LEVELS
+		.into_iter()
+		.find(|row| row.0 == level)
+		.unwrap_or(LEVELS[LEVELS.len() - 1]);
+	8.0 * 384.0 * max_mbps as f64 * f64::from(fps.1) / f64::from(fps.0) / min_cr as f64
 }
 
 #[cfg(test)]

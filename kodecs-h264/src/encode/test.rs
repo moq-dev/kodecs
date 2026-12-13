@@ -452,7 +452,8 @@ fn rate_control() {
 							"{kind} at {bitrate}: frame {n} overflows the buffer at QP {qp}"
 						);
 					}
-					fill = (fill + bits as f64 - drain).max(0.0);
+					// The encoder forgives fill past the buffer, which only QP 51 leaves.
+					fill = (fill + bits as f64 - drain).clamp(0.0, buffer);
 
 					let mut rest = au.as_slice();
 					while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {

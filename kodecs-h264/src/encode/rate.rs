@@ -103,12 +103,14 @@ pub(super) struct Control {
 	/// as when every macroblock skips, the slice header's fixed bits outweigh the complexity's,
 	/// as x264's predictor skips such frames.
 	least: f64,
+	/// The most bits the level lets an access unit take (A.3.1's `MinCR` bound).
+	cap: f64,
 }
 
 impl Control {
 	/// Control to `bitrate` bits a second at `fps`, its buffer `constant` or not, for pictures of
-	/// `macroblocks`.
-	pub fn new(bitrate: NonZeroU32, constant: bool, fps: (u32, u32), macroblocks: u32) -> Self {
+	/// `macroblocks` at a level that lets each access unit take `cap` bits.
+	pub fn new(bitrate: NonZeroU32, constant: bool, fps: (u32, u32), macroblocks: u32, cap: f64) -> Self {
 		let bitrate = f64::from(bitrate.get());
 		let fps = f64::from(fps.0) / f64::from(fps.1);
 		Self {
@@ -123,15 +125,16 @@ impl Control {
 			models: [Model::new(1.0), Model::new(0.5)],
 			last: None,
 			least: f64::from(macroblocks),
+			cap,
 		}
 	}
 
-	/// The QP for a picture of `complexity`, at least `floor`.
-	pub fn qp(&self, idr: bool, complexity: u64, floor: u8) -> u8 {
+	/// The QP for a picture of `complexity`.
+	pub fn qp(&self, idr: bool, complexity: u64) -> u8 {
 		let complexity = (complexity as f64).max(1.0);
 		let model = self.models[usize::from(!idr)];
 		let lowest = |budget: f64| {
-			(floor..51)
+			(0..51)
 				.find(|&qp| model.predict(complexity, qp) <= budget)
 				.unwrap_or(51)
 		};
@@ -145,33 +148,51 @@ impl Control {
 			// The first frame is an IDR picture.
 			(false, None) => lowest(budget),
 		};
-		qp.max(lowest(self.room())).max(floor)
+		qp.max(lowest(self.room()))
 	}
 
 	/// The most bits an access unit may take short of QP 51: the room left in the buffer when
 	/// it is constant, else the whole window, so not even a variable bitrate's first frame,
-	/// which no model has seen yet, spends more than a second.
+	/// which no model has seen yet, spends more than a second; and never more than the level's
+	/// [`cap`](Self::cap).
 	fn room(&self) -> f64 {
-		if self.constant {
+		let room = if self.constant {
 			self.buffer - self.fill
 		} else {
 			self.buffer
+		};
+		room.min(self.cap)
+	}
+
+	/// Whether an access unit of `bits` fits in the [`room`](Self::room) left.
+	pub fn fits(&self, bits: usize) -> bool {
+		bits as f64 <= self.room()
+	}
+
+	/// A higher QP for an access unit that took `bits` at `qp`, below 51, and didn't fit: the
+	/// lowest the attempt's own bits predict fits, and after the `first` retry at least halfway
+	/// to 51, so a picture whose bits barely fall with QP takes a few attempts, not one per QP.
+	pub fn retry(&self, qp: u8, bits: usize, first: bool) -> u8 {
+		let (room, bits) = (self.room(), bits as f64);
+		let predicted = (qp + 1..51)
+			.find(|&next| bits * scale(qp) / scale(next) <= room)
+			.unwrap_or(51);
+		if first {
+			predicted
+		} else {
+			predicted.max(qp + (51 - qp).div_ceil(2))
 		}
 	}
 
-	/// Learns from an access unit of `bits` coded at `qp` from a picture of `complexity`, and
-	/// returns whether it fits in the [`room`](Self::room) left.
-	pub fn observe(&mut self, idr: bool, complexity: u64, qp: u8, bits: usize) -> bool {
+	/// Learns from the access unit of `bits` coded at `qp` from a picture of `complexity` that
+	/// the stream keeps, and adds it to the bucket. Fill past the buffer, which only QP 51 leaves,
+	/// is forgiven, so a stretch QP 51 can't hold doesn't pin the frames after it there too.
+	pub fn commit(&mut self, idr: bool, complexity: u64, qp: u8, bits: usize) {
 		let (complexity, bits) = (complexity as f64, bits as f64);
 		if complexity >= self.least {
 			self.models[usize::from(!idr)].update(complexity, qp, bits);
 		}
-		bits <= self.room()
-	}
-
-	/// Adds the access unit of `bits` coded at `qp` that the stream keeps to the bucket.
-	pub fn commit(&mut self, idr: bool, qp: u8, bits: usize) {
-		self.fill = (self.fill + bits as f64 - self.frame).max(0.0);
+		self.fill = (self.fill + bits - self.frame).clamp(0.0, self.buffer);
 		if !idr {
 			self.last = Some(qp);
 		}
