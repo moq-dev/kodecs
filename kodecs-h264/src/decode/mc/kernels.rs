@@ -1,5 +1,5 @@
-//! Luma 6-tap interpolation kernels (8.4.2.2.1), four ways: scalar Rust, which Kani proves
-//! against the spec's equations; portable Rust the compiler vectorizes for any target; `core::arch`
+//! Luma 6-tap interpolation kernels (8.4.2.2.1), four ways: scalar Rust written
+//! from the spec's equations; portable Rust the compiler vectorizes for any target; `core::arch`
 //! AVX2 intrinsics; and AVX2 `global_asm!`.
 //!
 //! Every kernel has the same memory contract, which [`super::filter`] states and Verus proves

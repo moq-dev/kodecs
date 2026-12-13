@@ -556,7 +556,7 @@ fn block(
 /// [`chroma`] from a reference picture's padded plane: straight from its samples where the block's
 /// footprint stays inside the padding, which replicates the edges as [`chroma`]'s clipping does,
 /// and through [`chroma`] elsewhere.
-#[allow(clippy::too_many_arguments, reason = "a block's geometry and motion")]
+#[expect(clippy::too_many_arguments, reason = "a block's geometry and motion")]
 fn chroma_padded(dst: &mut [u8], stride: usize, src: &Plane, x: usize, y: usize, w: usize, h: usize, mv: [i32; 2]) {
 	let (ix, iy) = (x as i64 + i64::from(mv[0] >> 3), y as i64 + i64::from(mv[1] >> 3));
 	let pad = PAD as i64;
@@ -581,7 +581,6 @@ fn chroma_padded(dst: &mut [u8], stride: usize, src: &Plane, x: usize, y: usize,
 }
 
 /// 8-266's weighted sum over `h` rows of `W`, from the footprint at `at` in `src`.
-#[allow(clippy::too_many_arguments, reason = "a block's geometry and its weights")]
 #[inline(always)]
 fn chroma_rows<const W: usize>(
 	dst: &mut [u8],
@@ -666,7 +665,6 @@ fn weight1(w: usize, data: &mut [u8], stride: usize, h: usize, wt: Weights, l: u
 /// Two lists' weighted samples (8-220) of `a` and `b`, rows 16 apart, into `h` rows of `w` from
 /// `data[0]`, `stride` apart.
 #[inline(always)]
-#[allow(clippy::too_many_arguments, reason = "a block's geometry and its weights")]
 fn weight2(w: usize, data: &mut [u8], stride: usize, a: &[u8; 256], b: &[u8; 256], h: usize, wt: Weights) {
 	let round = 1 << wt.log_wd;
 	let offset = (wt.o[0] + wt.o[1] + 1) >> 1;
@@ -685,8 +683,7 @@ mod tests {
 	use super::*;
 	use crate::encode::tests::Rng;
 
-	/// Chroma read straight from a padded plane matches [`chroma`]'s clipping, which Kani proves
-	/// against the spec, for every block size and vectors inside, across, and past the padding.
+	/// Chroma read straight from a padded plane matches [`chroma`]'s clipping, for every block size and vectors inside, across, and past the padding.
 	#[test]
 	fn padded_chroma_matches_clipped() {
 		let mut rng = Rng::new(4);

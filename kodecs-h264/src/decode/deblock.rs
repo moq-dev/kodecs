@@ -630,10 +630,7 @@ mod transpose {
 /// Filters one line of samples across an edge, p3 to p0 then q0 to q3 (8.7.2), with
 /// `index_a` and `index_b` already clipped to 0..=51, or `None` when filterSamplesFlag leaves
 /// it as it is. A chroma line reads only p1 to q1.
-#[cfg_attr(
-	not(any(test, kani)),
-	allow(dead_code, reason = "the reference the lanes are tested against, which Kani proves")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the reference the lanes are tested against"))]
 pub fn filter_line(line: [u8; 8], bs: u8, index_a: usize, index_b: usize, chroma: bool) -> Option<[u8; 8]> {
 	let s = line.map(i32::from);
 	let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
@@ -686,8 +683,8 @@ mod tests {
 	use super::*;
 	use crate::encode::tests::Rng;
 
-	/// Each edge filtered whole, its lines in lanes, matches [`filter_line`], which Kani proves
-	/// against the spec, on each line alone: luma and chroma, across and along rows, at every bS,
+	/// Each edge filtered whole, its lines in lanes, matches [`filter_line`] on each
+	/// line alone: luma and chroma, across and along rows, at every bS,
 	/// indexA, and indexB, over samples close enough that most lines filter.
 	#[test]
 	fn edges_match_lines() {
