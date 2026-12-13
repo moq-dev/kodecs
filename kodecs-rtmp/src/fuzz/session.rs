@@ -19,7 +19,7 @@ use std::time::Duration;
 ///
 /// The first byte modulo 3 picks the session: a server, a client that plays, or a client that
 /// publishes. The quotient's bit pairs, lowest first, answer each request the session raises in
-/// turn (see [`Answer`]), so 0 through 2 accept everything. The second byte sets how the rest
+/// turn (see `Answer`), so 0 through 2 accept everything. The second byte sets how the rest
 /// splits into reads, with 0 keeping it whole; a server given one read handles `createStream`
 /// before the connect is accepted, so only split reads reach publishing or playing. Returns
 /// whether the handshake completed and the session accepted every read.

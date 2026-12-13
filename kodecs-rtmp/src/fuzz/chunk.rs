@@ -28,7 +28,7 @@ const HANDSHAKE_LENGTH: usize = 1 + 2 * 1536;
 /// Interleaved chunk streams that must decode to exactly the messages sent, or hostile bytes.
 ///
 /// The first byte's low bit picks the mode: clear round-trips the operations the rest of the
-/// input encodes (see [`round_trip`]), with the byte's remaining bits seeding which chunk stream
+/// input encodes (see `round_trip`), with the byte's remaining bits seeding which chunk stream
 /// sends next; set feeds the rest to the decoder as a peer's bytes. The second byte seeds how
 /// the wire splits into reads, with 0 keeping it whole. Returns whether the input decoded.
 pub fn rtmp_chunk(data: &[u8]) -> bool {
