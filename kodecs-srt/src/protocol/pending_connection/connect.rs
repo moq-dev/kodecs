@@ -496,7 +496,7 @@ mod test {
 			panic!("expected RequestAccess");
 		};
 		let AccessControlOutcome::Connected((response, _), _) =
-			listener.handle_access_control_response(AccessControlResponse::Accepted(None))
+			listener.handle_access_control_response(sent, AccessControlResponse::Accepted(None))
 		else {
 			panic!("expected the listener to accept");
 		};

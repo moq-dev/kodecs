@@ -296,6 +296,40 @@ fn retransmission_follows_the_rtt_learned_since_sending() {
 	);
 }
 
+/// A higher RTT the peer reports after a packet was sent never postpones its retransmission:
+/// libsrt's first full ACK carries its unmeasured 100 ms guess, which would push a 23 ms retry
+/// on a measured 1 ms link to 320 ms, past a 200 ms latency if the packet's only NAK was lost.
+#[test]
+fn retransmission_keeps_the_deadline_it_was_armed_with() {
+	use SenderAction::*;
+	let settings = ConnectionSettings {
+		rtt: MILLIS,
+		..new_settings()
+	};
+	let mut buffer = SendBuffer::new(&settings, None);
+	for n in 0..2 {
+		buffer.push_data(test_data_packet(n, false)).unwrap();
+	}
+	assert_eq!(buffer.next_snd_actions(Instant::ZERO, 2, None).count(), 2);
+	// 1 + 4 × 0.5 + 2 × 10 ms.
+	let rto = at(23 * MILLIS);
+	assert_eq!(buffer.next_deadline(Instant::ZERO), Some(rto));
+
+	// The peer acknowledges the first with its unmeasured guess.
+	let guess = Rtt::new(TimeSpan::from_micros(100_000), TimeSpan::from_micros(50_000)).unwrap();
+	let full_ack = FullAckSeqNumber::new(1);
+	assert_eq!(
+		buffer.update_largest_acked_seq_number(SeqNumber(1), full_ack, Some(guess)),
+		Ok(())
+	);
+	assert_eq!(buffer.next_deadline(Instant::ZERO), Some(rto));
+	assert_eq!(
+		buffer.next_snd_actions(rto, 1, None).collect::<Vec<_>>(),
+		vec![RetransmitRto(test_data_packet(1, true))]
+	);
+	buffer.assert_bounded();
+}
+
 #[test]
 fn ack() {
 	use AckError::*;

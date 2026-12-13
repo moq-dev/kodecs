@@ -241,8 +241,14 @@ impl Listen<ConclusionWait> {
 }
 
 impl Listen<AccessControlWait> {
-	/// The connection's clock starts when the conclusion arrived.
-	pub(crate) fn handle_access_control_response(mut self, response: AccessControlResponse) -> AccessControlOutcome {
+	/// The connection's clock starts when the conclusion arrived, and its response is stamped
+	/// `now`, at the verdict: libsrt anchors the listener's clock at the response's arrival, so
+	/// a stamp from before a slow verdict would delay its playout by the wait.
+	pub(crate) fn handle_access_control_response(
+		mut self,
+		now: Instant,
+		response: AccessControlResponse,
+	) -> AccessControlOutcome {
 		use AccessControlResponse::*;
 		let AccessControlWait {
 			conclusion,
@@ -274,7 +280,7 @@ impl Listen<AccessControlWait> {
 				// Stamped on this side's clock, not echoed: libsrt anchors every later
 				// timestamp at this one's arrival.
 				let resp_handshake = ControlPacket {
-					timestamp: TimeBase::new(settings.socket_start_time).timestamp_from(arrived),
+					timestamp: TimeBase::new(settings.socket_start_time).timestamp_from(now),
 					dest_sockid: shake.socket_id,
 					control_type: ControlTypes::Handshake(HandshakeControlInfo {
 						syn_cookie: conclusion.cookie,
@@ -365,7 +371,7 @@ pub(super) mod test {
 		else {
 			panic!("expected RequestAccess");
 		};
-		l.handle_access_control_response(AccessControlResponse::Accepted(accepted))
+		l.handle_access_control_response(Instant::ZERO, AccessControlResponse::Accepted(accepted))
 	}
 
 	fn test_induction() -> HandshakeControlInfo {
@@ -461,11 +467,35 @@ pub(super) mod test {
 			panic!("expected RequestAccess");
 		};
 		let AccessControlOutcome::Connected((Packet::Control(response), _), connection) =
-			l.handle_access_control_response(AccessControlResponse::Accepted(None))
+			l.handle_access_control_response(arrived, AccessControlResponse::Accepted(None))
 		else {
 			panic!("expected a connection");
 		};
 		let later = arrived.saturating_add(Duration::from_secs(1));
+		assert_eq!(
+			first_data_timestamp(connection, later),
+			response.timestamp + Duration::from_secs(1)
+		);
+	}
+
+	/// The response is stamped when access control answers, not when the request arrived: a
+	/// stamp from the arrival would have libsrt anchor the listener's clock at the response's
+	/// arrival minus the verdict's wait, so a slow verdict would delay its playout by that wait.
+	#[test]
+	fn response_is_stamped_at_the_verdict() {
+		let arrived = Instant::from_elapsed(Duration::from_secs(3));
+		let ListenPacketOutcome::RequestAccess(l, _) =
+			listen().handle_packet(arrived, (build_hs_pack(test_conclusion()), conn_addr()))
+		else {
+			panic!("expected RequestAccess");
+		};
+		let verdict = arrived.saturating_add(Duration::from_secs(2));
+		let AccessControlOutcome::Connected((Packet::Control(response), _), connection) =
+			l.handle_access_control_response(verdict, AccessControlResponse::Accepted(None))
+		else {
+			panic!("expected a connection");
+		};
+		let later = verdict.saturating_add(Duration::from_secs(1));
 		assert_eq!(
 			first_data_timestamp(connection, later),
 			response.timestamp + Duration::from_secs(1)
@@ -568,9 +598,10 @@ pub(super) mod test {
 			panic!("expected RequestAccess");
 		};
 
-		let resp = l.handle_access_control_response(AccessControlResponse::Rejected(RejectReason::Server(
-			ServerRejectReason::Overload,
-		)));
+		let resp = l.handle_access_control_response(
+			Instant::ZERO,
+			AccessControlResponse::Rejected(RejectReason::Server(ServerRejectReason::Overload)),
+		);
 		assert_matches!(
 			resp,
 			AccessControlOutcome::Reject(

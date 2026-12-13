@@ -431,10 +431,15 @@ impl Peer {
 		}
 	}
 
+	/// The lines of its stderr so far.
+	fn log(&mut self) -> &[String] {
+		self.log.extend(self.stderr.try_iter());
+		&self.log
+	}
+
 	/// Whether a line of its stderr so far contains `needle`.
 	fn logged(&mut self, needle: &str) -> bool {
-		self.log.extend(self.stderr.try_iter());
-		self.log.iter().any(|line| line.contains(needle))
+		self.log().iter().any(|line| line.contains(needle))
 	}
 
 	/// `srt-live-transmit` from `input` to `output`, exiting once its connection ends.
@@ -602,7 +607,7 @@ fn transfer_until(
 		assert!(
 			!socket.timed_out(),
 			"{total} of {length} bytes arrived, and the connection stayed open: {:?}",
-			peer.log
+			peer.log()
 		);
 		if input.is_some() && peer.logged(CONNECTED) {
 			peer.feed(input.take().unwrap());
