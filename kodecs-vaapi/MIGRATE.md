@@ -11,9 +11,14 @@ library or symbol that failed to load.
 convert to `anyhow::Error` with `?`. A failed access unit no longer leaves the
 pictures that came due before it queued for the next call: they are in
 `DecodeError::frames`, so a caller that wants every picture takes them from the
-error instead of waiting for the next call to return them. Ignoring the error,
-or propagating it with `?`, drops them. This includes the pictures an export
-failure left queued for the next `Decoder::decode` when that call fails.
+error instead of waiting for the next call to return them. Ignoring the error
+drops them; propagating it with `?` moves them into the `anyhow::Error`, which
+holds them, exported surfaces included, until it is dropped. This includes the
+pictures an export failure left queued for the next `Decoder::decode` when that
+call fails. When `Decoder::decode_exported` fails both to decode the access unit
+and to export the pictures already due, it now returns
+`DecodeExportedError::Export` and logs the decode error, where it used to return
+`DecodeExportedError::Decode`.
 `DecodeError` displays as "decode the access unit" with `DecodeError::error` as
 its source; print it with `{:#}`, before or after `?`, to see why.
 
