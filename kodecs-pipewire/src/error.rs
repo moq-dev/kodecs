@@ -13,7 +13,7 @@ pub enum Error {
 	NoMemory,
 	/// The interface is unknown or does not match the requested proxy type.
 	WrongProxyType,
-	/// A PipeWire call returned a negative SPA result.
+	/// A PipeWire or system call failed with an errno.
 	SpaError(crate::spa::utils::result::Error),
 	/// [`Stream::connect`](crate::stream::Stream::connect) got a flag [`StreamFlags`](crate::stream::StreamFlags) does not define.
 	UnsupportedFlags,
