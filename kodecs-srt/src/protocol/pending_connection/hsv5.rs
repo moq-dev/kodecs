@@ -68,7 +68,7 @@ fn supports_direction(settings: &KeySettings, peer: SrtShakeFlags) -> bool {
 	})
 }
 
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "short-lived and one per connection, so boxing buys nothing"
 )]
@@ -77,7 +77,7 @@ pub(super) enum GenHsv5Result {
 	Reject(ConnectionReject),
 }
 
-#[allow(clippy::too_many_arguments, reason = "the handshake's parts, once per connection")]
+#[expect(clippy::too_many_arguments, reason = "the handshake's parts, once per connection")]
 pub(super) fn gen_access_control_response(
 	now: Instant,
 	settings: &mut ConnInitSettings,
@@ -247,7 +247,7 @@ impl StartedInitiator {
 		}
 	}
 
-	#[allow(clippy::result_large_err, reason = "once per handshake")]
+	#[expect(clippy::result_large_err, reason = "once per handshake")]
 	pub(super) fn finish_hsv5_initiation(
 		self,
 		response: &HandshakeControlInfo,

@@ -1,9 +1,8 @@
 {
   description = "kodecs - reusable media crates";
 
-  # moq-dev/moq's binary cache, which already holds this shell's toolchain.
-  # --accept-flake-config opts into it for one command; `fallback` builds
-  # whatever the cache has expired instead of failing the substitution.
+  # Opt into moq-dev/moq's binary cache with --accept-flake-config.
+  # `fallback` allows local builds if a cached path expires.
   nixConfig = {
     extra-substituters = [ "https://nix.moq.dev" ];
     extra-trusted-public-keys = [
@@ -92,6 +91,8 @@
               pkgs.cargo-sort
               pkgs.cargo-semver-checks
               pkgs.curl
+              # `just test` reads cargo's JSON messages to find the kodecs-h264 rlib it checks.
+              pkgs.jq
               pkgs.release-plz
             ]
             # kodecs-pipewire's tests start a private `pipewire` daemon.
@@ -178,25 +179,6 @@
             pkgs.mkShell {
               shellHook = ''
                 echo "the .#verus shell needs Linux: Verus releases only for it" >&2
-                exit 1
-              '';
-            };
-
-        # `just kani`'s Kani and its pinned nightly (nix/kani.nix), apart from the default
-        # shell as Verus is. Kani's bundle ships for x86_64 Linux here; elsewhere the shell
-        # refuses to start.
-        devShells.kani =
-          if system == "x86_64-linux" then
-            let
-              kani = pkgs.callPackage ./nix/kani.nix { inherit (pkgs) rust-bin; };
-            in
-            pkgs.mkShell {
-              packages = [ kani ];
-            }
-          else
-            pkgs.mkShell {
-              shellHook = ''
-                echo "the .#kani shell needs x86_64 Linux, which nix/kani.nix packages" >&2
                 exit 1
               '';
             };
