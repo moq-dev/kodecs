@@ -296,6 +296,13 @@ impl Edge {
 					data[at..at + N].copy_from_slice(out);
 				}
 			}
+		} else if CHROMA {
+			// Interleave just p0 and q0 to avoid a full inverse transpose. Taking
+			// the same eight-byte slice as the load lets LLVM reuse its bounds check.
+			for k in 0..N {
+				let at = origin + k * stride - 4;
+				data[at..at + 8][3..5].copy_from_slice(&[out[3][k], out[4][k]]);
+			}
 		} else {
 			// p3 and q3 go back as they came.
 			for (k, line) in transpose::to_lines(&out).into_iter().enumerate() {
