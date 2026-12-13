@@ -18,7 +18,7 @@
   handle it there instead of as a connection-ending error.
 - `request_publishing` and `request_playback` fail with the new
   `ClientSessionError::StreamAlreadyRequested` while an earlier request awaits its
-  `createStream` answer; request again once it is accepted or rejected.
+  `createStream` answer; request again once the session is back in `Connected`.
 - A server in `PublishRequested` or `PlayRequested` moves to `Completed` with
   `PublishStreamFinished` or `PlayStreamFinished` when its client closes or deletes the stream,
   so an application still deciding whether to accept must drop the request on those events.

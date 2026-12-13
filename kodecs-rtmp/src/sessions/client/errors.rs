@@ -19,7 +19,7 @@ pub enum ClientSessionError {
 	},
 
 	/// A publish or play request is already waiting for the server's `createStream` answer.
-	/// Request again once it is accepted or rejected.
+	/// Request again once the session is back in `Connected`.
 	#[error("A stream request is already pending")]
 	StreamAlreadyRequested,
 
