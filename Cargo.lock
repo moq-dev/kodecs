@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-alsa"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bitflags",
  "libc",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "thiserror",
 ]
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h265"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "kodecs-h264",
  "thiserror",
@@ -702,7 +702,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "cudarc",
  "libloading 0.9.1",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hex",
  "thiserror",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "byteorder",
  "bytes",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes",
  "aes-kw",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-v4l"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bitflags",
  "libc",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "bitflags",

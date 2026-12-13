@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Time, timer, rate, and sequence-number arithmetic saturates instead of overflowing or
   dividing by zero on a peer's values.
 
+## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.4.0...kodecs-srt-v0.4.1) - 2026-12-13
+
+### Other
+
+- Enable clippy::allow_attributes workspace-wide ([#204](https://github.com/moq-dev/kodecs/pull/204))
+
 ## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.3.0...kodecs-srt-v0.4.0) - 2026-12-07
 
 ### Other
