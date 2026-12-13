@@ -195,6 +195,10 @@ impl Stream<Streaming> {
 	}
 
 	/// Dequeues the next frame, queueing back the previously held buffer first.
+	///
+	/// An [`io::ErrorKind::InvalidData`] error means the driver dequeued a
+	/// buffer index it never granted; that buffer leaves rotation, so restart
+	/// the stream.
 	pub fn next_frame(&mut self) -> io::Result<(&[u8], &Metadata)> {
 		if let Some(index) = self.state.held {
 			// After a timed-out dequeue the driver already holds every buffer, and
