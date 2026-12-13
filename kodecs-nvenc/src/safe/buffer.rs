@@ -205,8 +205,9 @@ impl Session {
 	///
 	/// `resource_to_register` must identify a live allocation of the requested
 	/// type, the session's width, and `allocation_height` luma rows. `marker`
-	/// must own everything needed to keep that allocation valid until the
-	/// returned resource is dropped. For a CUDA device pointer, supply the
+	/// must own everything needed to keep that allocation valid until it is
+	/// unregistered, which a session still holding its mapping can delay past
+	/// the returned resource's drop. For a CUDA device pointer, supply the
 	/// stride in bytes (a multiple of four), with storage for every plane at
 	/// `allocation_height`. Synchronize writes before mapping and do not write
 	/// to the allocation until it is unmapped.
