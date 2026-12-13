@@ -807,7 +807,7 @@ fn an_empty_buffer_resynchronizes_past_its_capacity() {
 	let mut buf = ReceiveBuffer::new(start, Duration::ZERO, false, SeqNumber(5), PacketCount(10));
 	assert!(matches!(
 		buf.push_packet(start, at(SeqNumber(25))),
-		Err(BufferFull { .. } | PacketTooEarly { .. })
+		Err(PacketTooEarly { .. })
 	));
 	assert_eq!(buf.permanent_drops(), 0);
 }
