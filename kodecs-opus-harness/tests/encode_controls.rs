@@ -91,7 +91,12 @@ impl Encoders {
 				packet.truncate(len);
 				Ok::<_, Error>((packet, encoder.final_range()?))
 			});
-			let Some(Ok((packet, _))) = coded else { break };
+			let Some(coded) = coded else { break };
+			let Ok((packet, _)) = coded else {
+				// Every input here is valid, so an error all share is still a failure.
+				failures.push(format!("{at}: every encoder failed: {coded:?}"));
+				break;
+			};
 			if !self.getters(&at, failures) {
 				break;
 			}
@@ -181,7 +186,11 @@ fn synthetic_signals_match_libopus() {
 	for config in configs() {
 		for dtx in [false, true] {
 			let config = EncoderConfig { dtx, ..config };
-			for source in Source::SYNTHETIC {
+			// Panning and phase only differ from music with a second channel.
+			let sources = Source::SYNTHETIC
+				.into_iter()
+				.filter(|source| config.channels == 2 || !matches!(source, Source::HardPan | Source::PhaseInvert));
+			for source in sources {
 				let spec = Spec {
 					name: "synthetic",
 					encoder: config,

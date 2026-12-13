@@ -44,8 +44,11 @@ impl fmt::Display for Case {
 }
 
 impl Case {
+	/// Milliseconds in the whole frames the stream codes, which a frame that does not divide
+	/// its input leaves short of its length.
 	fn millis(self) -> usize {
-		self.spec.seconds * 1000
+		let rate = self.spec.encoder.sample_rate as usize;
+		self.spec.seconds * rate / self.spec.frame * self.spec.frame * 1000 / rate
 	}
 }
 
@@ -79,6 +82,7 @@ const STREAMS: &[&str] = &[
 	"silk-dtx",
 	"hybrid-fb",
 	"hybrid-fb-stereo",
+	"celt-fb",
 	"celt-fb-stereo",
 	"celt-2.5ms",
 	"celt-10ms",

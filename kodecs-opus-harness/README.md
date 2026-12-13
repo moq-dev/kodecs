@@ -23,7 +23,7 @@ libopus 1.6.1 bit for bit, final ranges (`OPUS_GET_FINAL_RANGE`) included.
 - `tests/decode_edges.rs`: invalid rates, mappings, buffers, and packets fail alike;
   concealment past 120 ms matches; every self-delimited framing of a multistream packet's
   first stream parses alike; and truncated, corrupted, duration-mismatched, and random 5.1 and
-  7.1 packets decode alike, silent channels and every output rate included.
+  7.1 packets decode alike, silent channels included, at 8, 16, and 48 kHz.
 - `tests/encode.rs`: kodecs-opus encodes moq-audio's settings into the same packets, with the
   same final ranges, as C libopus 1.6.1.
 - `tests/encode_controls.rs`: bitrate, signal, and DTX changes mid-stream, invalid bitrates
@@ -65,9 +65,9 @@ just fuzz opus_decode                                        # kodecs-opus's dec
 
 The benchmarks are swole `#[bench]` targets, one case per implementation and stream, each a
 whole stream per call: every mode, mono and stereo, DTX, `Signal::Auto`, and 2.5 to 60 ms
-frames, decoded clean, through burst losses, and resampled to 8, 16, and 24 kHz; `swole sim` counts their instructions. `libopus-1.6.1` is the scalar
-reference kodecs-opus matches; `libopus-1.6.1-simd` is the same release as it ships, the bar
-for kodecs-opus's speed.
+frames, decoded clean, through burst losses, and resampled to 8, 16, and 24 kHz; `swole sim`
+counts their instructions. `libopus-1.6.1` is the scalar reference kodecs-opus matches;
+`libopus-1.6.1-simd` is the same release as it ships, the bar for kodecs-opus's speed.
 
 ## C libopus
 

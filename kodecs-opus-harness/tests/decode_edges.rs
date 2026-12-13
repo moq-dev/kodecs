@@ -159,7 +159,7 @@ fn invalid_decoder_arguments_match_libopus() {
 	assert!(failures.is_empty(), "decoders differ:\n{}", failures.join("\n"));
 }
 
-/// A gap longer than 120 ms conceals 120 ms a call, in every mode and at every rate, and
+/// A gap longer than 120 ms conceals 120 ms a call, in every mode at 8, 24, and 48 kHz, and
 /// decoding resumes alike after it.
 #[test]
 fn long_concealment_matches_libopus() {
@@ -234,7 +234,7 @@ fn self_delimited_framing_matches_libopus() {
 
 /// Real 5.1 and 7.1 packets, truncated, corrupted, spliced with other streams' durations, or
 /// replaced by random bytes, with losses between, decode alike on 5.1, 7.1, and a layout with
-/// silent channels, at every output rate.
+/// silent channels, at 8, 16, and 48 kHz.
 #[test]
 fn malformed_multistream_packets_match_libopus() {
 	let mut rng = 0x2545_f491_4f6c_dd1du64;

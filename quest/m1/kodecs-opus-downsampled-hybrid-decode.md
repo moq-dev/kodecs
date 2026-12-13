@@ -24,6 +24,12 @@ the SILK side's output resampling (or hybrid's CELT decimation) at low rates. Fi
 and confirm with `swole sim <base>`; `kodecs-opus-harness`'s decode suites check
 bit-exactness at every rate.
 
+## Waiting
+
+- Maintainer: moq-audio opens its decoders at 48 kHz, so only a caller decoding below 48 kHz benefits; is the gap worth closing now?
+  - Keep it (Recommended) - kodecs-opus is published for any caller, and 8 to 24 kHz output is a documented, tested mode whose gap is 2.5 times the 48 kHz one
+  - Drop it - no known caller decodes below 48 kHz yet, so the work pays off for no one today
+
 ## Related
 
 - [SIMD oracle](/quest/m1/kodecs-opus-simd-oracle.md) - adds a `resampler` microbenchmark
