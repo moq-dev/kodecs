@@ -124,6 +124,7 @@ fn detached_receiver_keeps_messages() {
 /// A process at `RLIMIT_NOFILE` gets the errno back instead of a panic. The limit is
 /// process-wide, so the child process lowers it, not this test binary's other tests.
 #[test]
+#[cfg_attr(miri, ignore = "spawns a process and calls setrlimit, which Miri cannot run")]
 fn creation_fails_with_errno_at_fd_limit() {
 	if std::env::var_os(CHILD).is_some() {
 		let limit = libc::rlimit {

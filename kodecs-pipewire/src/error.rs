@@ -43,7 +43,7 @@ impl std::fmt::Display for Error {
 			Self::CreationFailed => f.write_str("Creation failed"),
 			Self::NoMemory => f.write_str("No memory"),
 			Self::WrongProxyType => f.write_str("Wrong proxy type"),
-			Self::SpaError(_) => f.write_str("PipeWire call failed"),
+			Self::SpaError(_) => f.write_str("PipeWire or system call failed"),
 			Self::UnsupportedFlags => f.write_str("Unsupported stream flags"),
 			Self::InteriorNul => f.write_str("String contains a NUL byte"),
 		}
