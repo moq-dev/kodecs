@@ -855,10 +855,7 @@ impl ServerSessionAny {
 				return Ok((self, Vec::new()));
 			}
 		};
-		Ok((
-			Self::Completed(session),
-			vec![ServerSessionResult::RaisedEvent(event)],
-		))
+		Ok((Self::Completed(session), vec![ServerSessionResult::RaisedEvent(event)]))
 	}
 
 	fn handle_command_create_stream(

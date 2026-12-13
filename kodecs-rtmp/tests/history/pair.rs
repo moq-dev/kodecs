@@ -3,8 +3,8 @@
 
 use klaw::{Disabled, History};
 use kodecs_rtmp::sessions::{
-	ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult,
-	PublishMode, ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
+	ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode,
+	ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
 };
 use kodecs_rtmp::time::RtmpTimestamp;
 use std::time::Duration;
@@ -238,12 +238,10 @@ impl Seen {
 				};
 				self.server_step(rejected.map(|(s, r)| (s.into(), r)))
 			}
-			(Event::Finish, ServerSessionAny::Playing(s)) => {
-				self.server_step(
-					s.finish_playing(elapsed)
-						.map(|(s, packet)| (s.into(), vec![ServerSessionResult::OutboundResponse(packet)])),
-				)
-			}
+			(Event::Finish, ServerSessionAny::Playing(s)) => self.server_step(
+				s.finish_playing(elapsed)
+					.map(|(s, packet)| (s.into(), vec![ServerSessionResult::OutboundResponse(packet)])),
+			),
 			(Event::ServerMedia, ServerSessionAny::Playing(mut s)) => {
 				self.media_down_sent += 1;
 				let packet = s
@@ -254,7 +252,10 @@ impl Seen {
 			}
 			(Event::ToServer, server) if !self.to_server.is_empty() => {
 				let bytes = std::mem::take(&mut self.to_server);
-				let requested = matches!(server, ServerSessionAny::PublishRequested(_) | ServerSessionAny::PlayRequested(_));
+				let requested = matches!(
+					server,
+					ServerSessionAny::PublishRequested(_) | ServerSessionAny::PlayRequested(_)
+				);
 				let server = self.server_step(server.handle_input(&bytes, elapsed));
 				self.withdrawn |= requested && matches!(server, Some(ServerSessionAny::Completed(_)));
 				server
@@ -353,7 +354,10 @@ impl History for Pair {
 fn ended(seen: &Seen) -> bool {
 	matches!(
 		(&seen.client, &seen.server),
-		(Some(ClientSessionAny::Connected(_)), Some(ServerSessionAny::Completed(_)))
+		(
+			Some(ClientSessionAny::Connected(_)),
+			Some(ServerSessionAny::Completed(_))
+		)
 	)
 }
 
@@ -378,9 +382,7 @@ fn client_and_server_agree() {
 		.cover("Stopped", |_, seen| {
 			seen.publish_accepted > 0 && seen.quiescent() && matches!(seen.server, Some(ServerSessionAny::Completed(_)))
 		})
-		.cover("Withdrawn", |_, seen| {
-			seen.withdrawn && seen.quiescent() && ended(seen)
-		})
+		.cover("Withdrawn", |_, seen| seen.withdrawn && seen.quiescent() && ended(seen))
 		.cover("PlaybackFinished", |_, seen| {
 			seen.playback_finished > 0 && seen.quiescent() && ended(seen)
 		})
