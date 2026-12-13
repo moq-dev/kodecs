@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-opus"
-version = "0.1.8"
+version = "0.1.9"
 edition.workspace = true
 license = "BSD-3-Clause"
 rust-version.workspace = true
@@ -12,15 +12,7 @@ readme = "README.md"
 keywords = ["opus", "audio", "codec"]
 categories = ["multimedia::audio", "multimedia::encoding"]
 
-[features]
-# Prints the encoder's range coder calls, tonality analysis, and prefilter state, for finding
-# where an encode diverges from C libopus.
-ent-dump = ["dep:hex"]
-# Reserved for manifests that still enable the previous decoder staging feature.
-unstable = []
-
 [dependencies]
-hex = { version = "0.4.3", optional = true }
 thiserror = "2"
 
 [lints]

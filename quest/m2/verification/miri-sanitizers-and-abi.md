@@ -50,5 +50,4 @@ Implementation:
 
 ## Required
 
-- [PipeWire channel and soundness](/quest/m1/kodecs-pipewire-channel-and-soundness.md) - fixes PipeWire soundness before running Miri/ASan
 - [NVENC soundness](/quest/m1/kodecs-nvenc-soundness.md) - fixes NVENC soundness before Miri
