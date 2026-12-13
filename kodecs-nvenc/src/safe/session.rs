@@ -208,7 +208,10 @@ impl Session<Active> {
 	/// both buffers, so the session keeps them until the driver accepts end of
 	/// stream: it then destroys them, or unmaps a
 	/// [`MappedResource`](super::MappedResource) input so its registration can
-	/// map again. [`Encoder::start_session`] refuses lookahead and B-frames,
+	/// map again. The session shares ownership of a held mapping's
+	/// registration, so if the caller drops the
+	/// [`RegisteredResource`](super::RegisteredResource) first, the session
+	/// unregisters it and releases its owner. [`Encoder::start_session`] refuses lookahead and B-frames,
 	/// which are what make the driver hold a frame.
 	///
 	/// Safe code cannot release the input while it is in flight because the

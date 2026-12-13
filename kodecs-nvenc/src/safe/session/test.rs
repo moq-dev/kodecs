@@ -319,6 +319,62 @@ fn held_mapping_is_unmapped_after_end_of_stream() {
 	}
 }
 
+/// Dropping the registration while the session holds its mapping hands the
+/// registration to the session, which unregisters it and releases its owner
+/// after unmapping; without proof the driver is done, both stay leaked.
+#[test]
+fn held_mapping_outlives_its_registration() {
+	for eos in [NVENCSTATUS::NV_ENC_SUCCESS, NVENCSTATUS::NV_ENC_ERR_GENERIC] {
+		let mut session = mock::session(rate_config(1_000_000, 100_000));
+		let encoder = mock::encoder_of(&session);
+		let owner = std::rc::Rc::new(());
+		// SAFETY: the scripted driver never dereferences the resource.
+		let mut resource = unsafe {
+			session.register_generic_resource(
+				owner.clone(),
+				NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+				NonNull::<u8>::dangling().as_ptr().cast(),
+				4,
+				2,
+			)
+		}
+		.unwrap();
+		let output = session.create_output_bitstream().unwrap();
+		mock::driver(|driver| {
+			driver.encode.push_back(NVENCSTATUS::NV_ENC_ERR_NEED_MORE_INPUT);
+			driver.eos = eos;
+		});
+		let held = session.encode_picture(resource.map().unwrap(), output, EncodePictureParams::default());
+		assert!(held.unwrap().is_none());
+		drop(resource);
+		mock::driver(|driver| driver.calls.clear());
+
+		drop(session);
+		let calls = mock::driver(|driver| std::mem::take(&mut driver.calls));
+		match eos == NVENCSTATUS::NV_ENC_SUCCESS {
+			true => {
+				assert_eq!(
+					calls,
+					["eos", "unmap", "unregister", "destroy_output", "destroy_encoder"]
+				);
+				assert_eq!(std::rc::Rc::strong_count(&owner), 1, "the owner was never released");
+			}
+			false => {
+				assert_eq!(calls, ["eos", "destroy_encoder"]);
+				assert_eq!(
+					std::rc::Rc::strong_count(&owner),
+					2,
+					"an unconfirmed owner was released"
+				);
+			}
+		}
+		assert!(
+			encoder.upgrade().is_none(),
+			"the held registration kept the encoder alive"
+		);
+	}
+}
+
 #[test]
 fn failed_wait_abandons_without_waiting_again() {
 	let events = Events::default();

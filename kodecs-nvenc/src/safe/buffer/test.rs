@@ -105,9 +105,9 @@ fn setup() -> (Owner, Rc<Cell<bool>>) {
 	(Owner(alive.clone()), alive)
 }
 
-fn register(api: &TestApi, owner: Owner) -> Result<Registration<&TestApi, Owner>, EncodeError> {
+fn register(api: &TestApi, owner: Owner) -> Result<Rc<Registration<&TestApi, Owner>>, EncodeError> {
 	let mut params = NV_ENC_REGISTER_RESOURCE::default();
-	Registration::new(api, owner, &mut params)
+	Registration::new(api, owner, &mut params).map(Rc::new)
 }
 
 /// A lock at a null address is refused and unlocked, and the buffer it was
@@ -202,7 +202,7 @@ fn one_registration_serves_every_mapping() {
 	let (owner, alive) = setup();
 	let api = TestApi::new(alive.clone());
 
-	let mut registration = register(&api, owner).expect("registration should succeed");
+	let registration = register(&api, owner).expect("registration should succeed");
 	for _ in 0..3 {
 		drop(registration.map().expect("mapping should succeed"));
 		assert!(!api.mapped.get(), "each mapping is released before the next");
@@ -228,7 +228,7 @@ fn mapping_failure_keeps_the_registration() {
 	let mut api = TestApi::new(alive.clone());
 	api.map_error = Some(ErrorKind::MapFailed);
 
-	let mut registration = register(&api, owner).expect("registration should succeed");
+	let registration = register(&api, owner).expect("registration should succeed");
 	let error = registration.map().expect_err("mapping should fail");
 	assert_eq!(error.kind(), ErrorKind::MapFailed);
 	assert!(alive.get());
@@ -252,7 +252,7 @@ fn failed_unmap_retains_the_owner() {
 	let mut api = TestApi::new(alive.clone());
 	api.unmap_error = Some(ErrorKind::ResourceNotMapped);
 
-	let mut registration = register(&api, owner).expect("registration should succeed");
+	let registration = register(&api, owner).expect("registration should succeed");
 	let error = registration
 		.map()
 		.expect("mapping should succeed")
@@ -278,7 +278,7 @@ fn an_abandoned_mapping_retains_the_owner() {
 	let (owner, alive) = setup();
 	let api = TestApi::new(alive.clone());
 
-	let mut registration = register(&api, owner).expect("registration should succeed");
+	let registration = register(&api, owner).expect("registration should succeed");
 	registration.map().expect("mapping should succeed").abandon();
 	drop(registration);
 
@@ -299,7 +299,7 @@ fn a_forgotten_mapping_retains_the_owner() {
 	let (owner, alive) = setup();
 	let api = TestApi::new(alive.clone());
 
-	let mut registration = register(&api, owner).expect("registration should succeed");
+	let registration = register(&api, owner).expect("registration should succeed");
 	// Safe code can skip every destructor, so this must not rely on one.
 	std::mem::forget(registration.map().expect("mapping should succeed"));
 	drop(registration);
@@ -322,21 +322,21 @@ fn a_mapping_never_unmapped_refuses_the_next() {
 	let mut api = TestApi::new(alive.clone());
 	api.unmap_error = Some(ErrorKind::ResourceNotMapped);
 
-	let mut registration = register(&api, owner).expect("registration should succeed");
+	let registration = register(&api, owner).expect("registration should succeed");
 	std::mem::forget(registration.map().expect("mapping should succeed"));
 	let error = registration
 		.map()
 		.expect_err("a forgotten mapping should refuse the next");
 	assert_eq!(error.kind(), ErrorKind::InvalidCall);
 
-	let mut registration = register(&api, Owner(alive.clone())).expect("registration should succeed");
+	let registration = register(&api, Owner(alive.clone())).expect("registration should succeed");
 	registration.map().expect("mapping should succeed").abandon();
 	let error = registration
 		.map()
 		.expect_err("an abandoned mapping should refuse the next");
 	assert_eq!(error.kind(), ErrorKind::InvalidCall);
 
-	let mut registration = register(&api, Owner(alive.clone())).expect("registration should succeed");
+	let registration = register(&api, Owner(alive.clone())).expect("registration should succeed");
 	let _ = registration.map().expect("mapping should succeed").unmap();
 	let error = registration.map().expect_err("a failed unmap should refuse the next");
 	assert_eq!(error.kind(), ErrorKind::InvalidCall);

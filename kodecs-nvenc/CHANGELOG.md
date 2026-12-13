@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accepts end of stream instead of failing `Submission::finish` and abandoning them. Later
   pictures are refused, since the held output can never be returned in order. See
   [MIGRATE.md](MIGRATE.md).
+- **Breaking:** a `MappedResource<T>` is an encoder input only when `T: 'static`. A session holding
+  a mapping for more input shares ownership of its registration, so dropping the
+  `RegisteredResource` first no longer leaks the registration and its owner.
 - **Breaking:** `BufferLock::write_rows` is safe: it bounds-checks the write against the locked
   picture and returns an error instead of writing out of bounds.
 - **Breaking:** `sys::nvEncodeAPI::NVENCSTATUS` is an integer newtype, so a status code newer than

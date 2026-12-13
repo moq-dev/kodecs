@@ -234,7 +234,7 @@ impl Session {
 			bufferFormat: self.inner.buffer_format,
 			..Default::default()
 		};
-		let registration = Registration::new(self.inner.encoder.clone(), marker, &mut params)?;
+		let registration = Rc::new(Registration::new(self.inner.encoder.clone(), marker, &mut params)?);
 		Ok(RegisteredResource { registration, pitch })
 	}
 }
@@ -572,8 +572,8 @@ impl Drop for BitstreamLock<'_> {
 /// [`map`](Self::map) it for each encode: registration is the expensive half,
 /// and NVENC forbids touching the allocation only while it is mapped.
 ///
-/// The resource is unregistered when dropped, and only then is its owner
-/// released. The external buffer memory should still be properly destroyed
+/// The resource is unregistered, and only then its owner released, once both
+/// it and any mapping a session still holds for more input have dropped. The external buffer memory should still be properly destroyed
 /// by the client.
 ///
 /// Like the session it belongs to, it cannot leave its thread:
@@ -584,7 +584,7 @@ impl Drop for BitstreamLock<'_> {
 /// ```
 #[derive(Debug)]
 pub struct RegisteredResource<T> {
-	registration: Registration<Rc<Encoder>, T>,
+	registration: Rc<Registration<Rc<Encoder>, T>>,
 	pitch: u32,
 }
 
@@ -643,8 +643,7 @@ struct Registration<A: ResourceApi, T> {
 	/// Set before a mapping is handed out and cleared only once it unmaps, so a
 	/// mapping that never does (forgotten, abandoned, or failed) leaves the
 	/// registration and the owner of its memory leaked rather than released.
-	/// Shared with a session holding the mapping, which clears it on unmapping.
-	mapped: Rc<Cell<bool>>,
+	mapped: Cell<bool>,
 }
 
 impl<A: ResourceApi, T> Registration<A, T> {
@@ -656,11 +655,13 @@ impl<A: ResourceApi, T> Registration<A, T> {
 			reg_ptr,
 			api,
 			marker: ManuallyDrop::new(marker),
-			mapped: Rc::new(Cell::new(false)),
+			mapped: Cell::new(false),
 		})
 	}
 
-	fn map(&mut self) -> Result<Mapped<'_, A, T>, EncodeError> {
+	/// Shared ownership lets a session holding the mapping keep the
+	/// registration alive past the caller's handle.
+	fn map(self: &Rc<Self>) -> Result<Mapped<'_, A, T>, EncodeError> {
 		if self.mapped.get() {
 			return Err(EncodeError::new(
 				ErrorKind::InvalidCall,
@@ -676,7 +677,23 @@ impl<A: ResourceApi, T> Registration<A, T> {
 	}
 }
 
-/// Unregister the external resource when it goes out of scope.
+/// Unmaps one mapping of a registration, for a session holding it with the
+/// registration's type erased.
+trait Unmap {
+	/// A failed unmap leaves the registration marked mapped: unregistering or
+	/// freeing it could release memory NVENC still holds.
+	fn unmap(&self, map_ptr: *mut c_void) -> Result<(), EncodeError>;
+}
+
+impl<A: ResourceApi, T> Unmap for Registration<A, T> {
+	fn unmap(&self, map_ptr: *mut c_void) -> Result<(), EncodeError> {
+		self.api.unmap_input_resource(map_ptr)?;
+		self.mapped.set(false);
+		Ok(())
+	}
+}
+
+/// Unregister the external resource once its last owner drops.
 impl<A: ResourceApi, T> Drop for Registration<A, T> {
 	fn drop(&mut self) {
 		// NVENC may still read a mapping that never unmapped.
@@ -695,7 +712,7 @@ impl<A: ResourceApi, T> Drop for Registration<A, T> {
 /// One mapping of a [`Registration`].
 #[derive(Debug)]
 struct Mapped<'a, A: ResourceApi, T> {
-	registration: &'a mut Registration<A, T>,
+	registration: &'a Rc<Registration<A, T>>,
 	map_ptr: *mut c_void,
 }
 
@@ -711,12 +728,8 @@ impl<A: ResourceApi, T> Mapped<'_, A, T> {
 		this.release()
 	}
 
-	/// A failed unmap leaves the registration marked mapped: unregistering or
-	/// freeing it could release memory NVENC still holds.
 	fn release(&mut self) -> Result<(), EncodeError> {
-		self.registration.api.unmap_input_resource(self.map_ptr)?;
-		self.registration.mapped.set(false);
-		Ok(())
+		self.registration.unmap(self.map_ptr)
 	}
 }
 
@@ -726,53 +739,58 @@ impl<A: ResourceApi, T> Drop for Mapped<'_, A, T> {
 	}
 }
 
-impl<T> sealed::Input for MappedResource<'_, T> {
+// `'static` because the session holds the registration with its type erased.
+impl<T: 'static> sealed::Input for MappedResource<'_, T> {
 	fn abandon(self) {
 		self.mapped.abandon();
 	}
 
-	// The mapping borrows its registration, so the session keeps only what it
-	// needs to unmap it later.
+	// The mapping borrows the caller's handle, so the session takes its own
+	// share of the registration, keeping it alive until the mapping unmaps.
 	fn hold(self) -> sealed::HeldInput {
 		let this = ManuallyDrop::new(self.mapped);
 		sealed::HeldInput::Mapping(HeldMapping {
-			api: this.registration.api.clone(),
+			registration: this.registration.clone(),
 			map_ptr: this.map_ptr,
-			mapped: this.registration.mapped.clone(),
 		})
 	}
 }
 
-/// A mapping the driver still reads, detached from its [`Registration`].
-#[derive(Debug)]
+/// A mapping the driver still reads, sharing ownership of its [`Registration`]
+/// so that whichever of it and the caller's handle drops last unregisters it.
 pub struct HeldMapping {
-	api: Rc<Encoder>,
+	registration: Rc<dyn Unmap>,
 	map_ptr: *mut c_void,
-	mapped: Rc<Cell<bool>>,
+}
+
+impl std::fmt::Debug for HeldMapping {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("HeldMapping")
+			.field("map_ptr", &self.map_ptr)
+			.finish_non_exhaustive()
+	}
 }
 
 impl HeldMapping {
-	/// Never unmap, so the registration stays retired, but release the encoder
-	/// reference so the session can still be destroyed.
+	/// Never unmap, so the registration stays retired and its owner leaks, but
+	/// release this share so the encoder reference and session can still go.
 	fn abandon(self) {
 		let this = ManuallyDrop::new(self);
-		// SAFETY: each field is read once from a value whose destructor never runs.
-		drop(unsafe { (ptr::read(&this.api), ptr::read(&this.mapped)) });
+		// SAFETY: read once from a value whose destructor never runs.
+		drop(unsafe { ptr::read(&this.registration) });
 	}
 }
 
 /// Dropped only from a [`HeldPicture`](sealed::HeldPicture) the driver is done
-/// with: unmap, letting a live registration map again; a failed unmap keeps it
-/// retired.
+/// with: unmap, letting the registration map again or unregister once its last
+/// owner drops; a failed unmap keeps it retired.
 impl Drop for HeldMapping {
 	fn drop(&mut self) {
-		if self.api.unmap_input_resource(self.map_ptr).is_ok() {
-			self.mapped.set(false);
-		}
+		let _ = self.registration.unmap(self.map_ptr);
 	}
 }
 
-impl<T> EncoderInput for MappedResource<'_, T> {
+impl<T: 'static> EncoderInput for MappedResource<'_, T> {
 	fn pitch(&self) -> u32 {
 		self.pitch
 	}

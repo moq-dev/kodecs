@@ -11,6 +11,12 @@ picture with `ErrorKind::InvalidCall`, and keeps both buffers until end of
 stream, so restart the stream in a new session. Sessions refuse lookahead and
 B-frames, so a low-latency session should never see it.
 
+A `MappedResource<T>` is an encoder input only when `T: 'static`, because a
+session holding it for more input keeps a type-erased share of its
+registration, releasing the owner itself if the `RegisteredResource` drops
+first. Markers that own their allocation already are; a borrowing marker must
+own (or `Rc`/`Arc`) what it borrowed instead.
+
 ```rust
 let Some(submission) = session.encode_picture(input, output, params)? else {
     return Err("the driver held a frame".into());
