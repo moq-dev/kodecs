@@ -229,7 +229,7 @@ impl Loop {
 			(source, data)
 		};
 
-		// NULL means libpipewire could not allocate the source or poll the fd.
+		// NULL means libpipewire ran out of memory or fds, or could not poll the fd.
 		#[expect(clippy::expect_used, reason = "the public API returns no Result")]
 		let ptr = ptr::NonNull::new(source).expect("source is NULL");
 
@@ -252,7 +252,7 @@ impl Loop {
 			&mut iface as *mut crate::spa::sys::spa_interface,
 			Rc::as_ptr(&data).cast_mut().cast(),
 		);
-		// NULL means libpipewire could not allocate the source or poll the fd.
+		// NULL means libpipewire ran out of memory or fds, or could not poll the fd.
 		#[expect(clippy::expect_used, reason = "the public API returns no Result")]
 		let ptr = ptr::NonNull::new(source).expect("source is NULL");
 		wrap(ptr, self, data)
@@ -540,22 +540,8 @@ impl<'l> TimerSource<'l> {
 
 			timespec.tv_sec = duration.as_secs().try_into().unwrap_or(libc::time_t::MAX);
 
-			#[cfg_attr(
-				any(
-					target_pointer_width = "64",
-					all(target_arch = "x86_64", target_pointer_width = "32")
-				),
-				expect(
-					clippy::unnecessary_fallible_conversions,
-					reason = "`tv_nsec` is 64-bit here (x32 included) but 32-bit on other 32-bit targets"
-				)
-			)]
-			{
-				timespec.tv_nsec = duration
-					.subsec_nanos()
-					.try_into()
-					.expect("Nanoseconds should fit into timespec");
-			}
+			// Below one billion, so it fits `tv_nsec` on every target.
+			timespec.tv_nsec = duration.subsec_nanos() as _;
 
 			timespec
 		}

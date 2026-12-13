@@ -1,18 +1,12 @@
-# [S] Return errors where kodecs-pipewire's public API panics
+# [S] Return errors from kodecs-pipewire's loop source constructors
 
 ## Goal
 
 [moq-dev/kodecs#294](https://github.com/moq-dev/kodecs/pull/294) denied the
-panicking lints in `kodecs-pipewire`, but kept a reasoned `#[expect]` on the
-public functions that have no error path to report a failure through:
-
-- `Loop::add_io`, `add_idle`, `add_event`, and `add_timer` panic when
-  libpipewire returns no source, which `add_io` does for an fd it cannot poll,
-  so a caller's bad fd panics instead of failing.
-- Every call into libpipewire before `load` succeeds, such as
-  `PropertiesBox::new`, panics in `loaded()`.
-- `SpaResult::into_async_result` and `into_sync_result` panic on the other
-  kind of success.
-
-Make each return `Result` with a typed `Error` variant and drop its
-`#[expect]`. This breaks the public API, so it lands with a `!` title.
+panicking lints in `kodecs-pipewire`, but `Loop::add_io`, `add_idle`,
+`add_event`, and `add_timer` keep a reasoned `#[expect]` because they return
+no `Result`. libpipewire returns no source when `eventfd`, `timerfd_create`,
+or `epoll_ctl` fails, as a long-running process near `RLIMIT_NOFILE` (EMFILE)
+or `max_user_watches` hits, and for an fd it cannot poll, so these runtime
+failures panic. Make the four return `Result<_, Error>` carrying the errno and
+drop the `#[expect]`. This breaks the public API, so it lands with a `!` title.

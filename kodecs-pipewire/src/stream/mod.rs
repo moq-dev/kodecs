@@ -119,9 +119,9 @@ fn busy() -> Error {
 	crate::spa::utils::result::Error::new(libc::EBUSY).into()
 }
 
-/// `E2BIG`, for more params than libpipewire's `u32` count holds.
+/// `EINVAL`, as `set_control` returns, for more params than libpipewire's `u32` count holds.
 fn too_many() -> Error {
-	crate::spa::utils::result::Error::new(libc::E2BIG).into()
+	crate::spa::utils::result::Error::new(libc::EINVAL).into()
 }
 
 /// `ENOTCONN`, for a call that needs the node `connect` creates.
@@ -326,6 +326,7 @@ impl Stream {
 			return Err(busy());
 		}
 		let mut raw = raw_pods(params);
+		let len = u32::try_from(raw.len()).map_err(|_| too_many())?;
 		// libpipewire emits events while it builds the node, and a callback disconnecting
 		// then would free the node it goes on to use.
 		set_node(self.as_raw_ptr(), Some(Node::Connecting));
@@ -336,7 +337,7 @@ impl Stream {
 				id.unwrap_or(crate::constants::ID_ANY),
 				flags.bits(),
 				raw.as_mut_ptr(),
-				u32::try_from(raw.len()).map_err(|_| too_many())?,
+				len,
 			)
 		};
 
