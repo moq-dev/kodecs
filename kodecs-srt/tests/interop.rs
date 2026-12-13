@@ -447,13 +447,7 @@ impl Peer {
 	fn live_transmit(input: &str, output: &str) -> Self {
 		Self::spawn(
 			"srt-live-transmit",
-			&[
-				"-a:no",
-				"-loglevel:error",
-				&format!("-chunk:{CHUNK}"),
-				input,
-				output,
-			],
+			&["-a:no", "-loglevel:error", &format!("-chunk:{CHUNK}"), input, output],
 		)
 	}
 
