@@ -38,6 +38,8 @@
 //!   packets instead of 32, and logs through `tracing`, with a peer's malformed or
 //!   unsolicited packets at debug and counted in [`statistics::SocketStatistics`].
 
+// Time and randomness come only from the driver; see clippy.toml.
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 // The public API is what a driver names; everything else stays crate-private.
 #![warn(unreachable_pub, unnameable_types)]
 

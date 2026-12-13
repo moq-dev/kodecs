@@ -76,6 +76,10 @@ pub struct DataRate(pub u64);
 impl Mul<Duration> for DataRate {
 	type Output = ByteCount;
 
+	#[expect(
+		clippy::suspicious_arithmetic_impl,
+		reason = "a rate per second scales microseconds down"
+	)]
 	fn mul(self, rhs: Duration) -> Self::Output {
 		let bytes_nearest_second = self.0.saturating_mul(rhs.as_secs());
 		let bytes_scaled_for_micros = self.0.saturating_mul(u64::from(rhs.subsec_micros()));
@@ -105,6 +109,10 @@ pub struct PacketRate(pub u64);
 impl Mul<Duration> for PacketRate {
 	type Output = PacketCount;
 
+	#[expect(
+		clippy::suspicious_arithmetic_impl,
+		reason = "a rate per second scales microseconds down"
+	)]
 	fn mul(self, rhs: Duration) -> Self::Output {
 		let packets_nearest_second = self.0.saturating_mul(rhs.as_secs());
 		let packets_scaled_for_micros = self.0.saturating_mul(u64::from(rhs.subsec_micros()));
@@ -165,6 +173,7 @@ pub struct Percent(pub u64);
 impl Mul<DataRate> for Percent {
 	type Output = DataRate;
 
+	#[expect(clippy::suspicious_arithmetic_impl, reason = "a percentage scales by hundredths")]
 	fn mul(self, rhs: DataRate) -> Self::Output {
 		DataRate(self.0.saturating_mul(rhs.0) / 100)
 	}

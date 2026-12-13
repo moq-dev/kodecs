@@ -309,7 +309,7 @@ mod test {
 		assert_eq!(format!("{kek:?}"), "KeyEncryptionKey::Bytes16");
 		assert_eq!(format!("{:?}", kek.0), "EncryptionKey::Bytes16");
 
-		let mut rng = crate::rng::Rng::from_source(&mut rand::rng());
+		let mut rng = crate::rng::test_rng();
 		assert_ne!(Salt::new_random(&mut rng), Salt::new_random(&mut rng));
 	}
 

@@ -50,6 +50,9 @@ pub(super) fn input_data_simulation(start: Instant, count: usize, pace: Duration
 pub(super) struct PeerSimulator {
 	addr: SocketAddr,
 	input: BinaryHeap<ScheduledInput>,
+	/// Timer wakes in a row at one instant, which a connection that makes no progress repeats
+	/// forever.
+	idle_wakes: (Instant, u32),
 }
 
 impl PeerSimulator {
@@ -57,6 +60,7 @@ impl PeerSimulator {
 		PeerSimulator {
 			addr,
 			input: BinaryHeap::new(),
+			idle_wakes: (Instant::ZERO, 0),
 		}
 	}
 
@@ -70,8 +74,17 @@ impl PeerSimulator {
 
 	pub(super) fn select_next_input(&mut self, now: Instant, next_timer: Instant) -> (Instant, Input) {
 		if self.has_scheduled_input(next_timer) {
+			self.idle_wakes = (now, 0);
 			self.input.pop().map(|i| (max(now, i.0), i.1)).unwrap()
 		} else {
+			let (at, wakes) = self.idle_wakes;
+			let wakes = if at == next_timer { wakes + 1 } else { 0 };
+			assert!(
+				wakes < 1000,
+				"{} asks to wake at {next_timer:?} without progress",
+				self.addr
+			);
+			self.idle_wakes = (next_timer, wakes);
 			(next_timer, Input::Timer)
 		}
 	}

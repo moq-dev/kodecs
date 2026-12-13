@@ -265,43 +265,4 @@ impl Add<TimeSpan> for Instant {
 }
 
 #[cfg(test)]
-mod timestamp {
-	use super::*;
-
-	#[test]
-	#[allow(clippy::eq_op, reason = "checks an operator against itself")]
-	fn timestamp_operators() {
-		let ts = TimeStamp::from_micros(u32::MAX >> 1);
-		let a = ts + Duration::from_micros(10);
-		let b = ts + Duration::from_micros(11);
-
-		assert_eq!(a - a, TimeSpan::ZERO);
-		assert_eq!(b - a, TimeSpan::from_micros(1));
-		assert_eq!(a - b, TimeSpan::from_micros(-1));
-		assert!(b > a);
-
-		let d = Duration::from_micros(10);
-		assert_eq!(d + TimeSpan::from_micros(1), Duration::from_micros(11));
-		assert_eq!(d + TimeSpan::from_micros(1), d - TimeSpan::from_micros(-1));
-
-		let max = TimeStamp::MIN - TimeSpan::from_micros(1);
-		let min = TimeStamp::MAX + TimeSpan::from_micros(1);
-		assert_eq!(max.as_micros(), u32::MAX);
-		assert_eq!(min.as_micros(), u32::MIN);
-		assert_eq!(max - min, TimeSpan::from_micros(-1));
-		assert_eq!(min - max, TimeSpan::from_micros(1));
-		assert!(max > a);
-		assert!(b < max);
-		// this is counter intuitive, but a modulo counter wraps
-		//  so max + 1 == min and max + 1 > max
-		assert!(min > max);
-		assert!(max < min);
-	}
-
-	#[test]
-	fn debug_fmt() {
-		assert_eq!("00:00.000001", format!("{:?}", TimeStamp::from_micros(1)));
-		assert_eq!("01:02.030040", format!("{:?}", TimeStamp::from_micros(62030040)));
-		assert_eq!("-35:47.483648", format!("{:?}", TimeSpan::from_micros(i32::MIN)));
-	}
-}
+mod test;
