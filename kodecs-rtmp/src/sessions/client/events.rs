@@ -57,9 +57,9 @@ pub enum ClientSessionEvent {
 		description: String,
 	},
 
-	/// The server sent an `onStatus` `NetStream.Play.Complete` on the stream we are playing, so
-	/// the session deletes that stream and returns to `Connected`. The `onPlayStatus` data
-	/// form is raised as `UnhandleableAmf0Data`.
+	/// The server sent `NetStream.Play.Complete`, as an `onStatus` command or an `onPlayStatus`
+	/// data message, on the stream we are playing, so the session deletes that stream and
+	/// returns to `Connected`.
 	PlaybackFinished,
 
 	/// The server has sent over new metadata for the stream
