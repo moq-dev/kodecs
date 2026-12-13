@@ -371,7 +371,8 @@ impl Client {
 			context.peer.receive(&packet);
 			session = ClientSessionAny::from(connected);
 			stop = false;
-			stopped = Some(id);
+			// Like the client, never treat stream 0 as stopped: it carries the connection's own commands.
+			stopped = (id != 0).then_some(id);
 		}
 		Some(Client {
 			session,
