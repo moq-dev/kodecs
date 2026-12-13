@@ -26,6 +26,8 @@ array-init = "2.0.0"
 arraydeque = "0.5.1"
 bitflags = "2.0.2"
 bytes = "1.10.0"
+# `rand`'s `StdRng` generator, whose state a model check's copy needs.
+chacha20 = { version = "0.10.2", default-features = false, features = ["rng"] }
 cipher = "0.5.2"
 ctr = { version = "0.10.1", features = ["zeroize"] }
 derive_more = { version = "2", features = ["add", "deref", "display", "into", "mul"] }
