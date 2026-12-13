@@ -87,7 +87,10 @@ fn push_size(out: &mut Vec<u8>, size: usize) {
 /// `packet` reframed as a self-delimited code 3 packet (RFC 6716 Appendix B).
 fn self_delimited(packet: &[u8]) -> Vec<u8> {
 	let sizes = packet::frame_sizes(packet).unwrap();
-	assert!(packet[0] & 3 != 3 || packet[1] & 0x40 == 0, "padded packets are not reframed");
+	assert!(
+		packet[0] & 3 != 3 || packet[1] & 0x40 == 0,
+		"padded packets are not reframed"
+	);
 	let payload = &packet[packet.len() - sizes.iter().sum::<usize>()..];
 	let mut out = vec![packet[0] | 3, 0x80 | sizes.len() as u8];
 	for &size in &sizes {

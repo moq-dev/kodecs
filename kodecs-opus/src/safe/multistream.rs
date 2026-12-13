@@ -141,7 +141,11 @@ impl Decoder {
 		if samples > capacity {
 			return Err(Error::BufferTooSmall);
 		}
-		self.decode_streams(elementary(packet, self.streams.len()).map(|parsed| parsed.map(Some)), samples, pcm)
+		self.decode_streams(
+			elementary(packet, self.streams.len()).map(|parsed| parsed.map(Some)),
+			samples,
+			pcm,
+		)
 	}
 
 	/// Decode each stream's packet, or conceal it when `None`, into its channels of `pcm`.
