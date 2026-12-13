@@ -10,4 +10,5 @@ supertrait (sealing `CanonicalFixedSizedPod` so only the crate's scalar and pair
 types implement it), and replace `_FAKE` with an empty `ChoiceFlags` (SPA
 defines no choice flags). moq-dev/moq's `moq-video` uses the trait only as a
 generic bound and `ChoiceFlags::empty()`, so it keeps compiling. Sealing forbids
-outside impls, so this lands with a `!` title.
+outside impls, which is free only until kodecs-pipewire's first crates.io
+release; after it, land with a `!` title.

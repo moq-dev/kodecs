@@ -446,7 +446,8 @@ impl VideoInfoRaw {
 	/// Apply negotiated video properties. Clears all flags and restores only the modifier
 	/// flags indicated by the POD. Other omitted fields keep their previous values.
 	/// Returns `EINVAL` without modifying `self` for a non-format object, invalid framing
-	/// or an undecodable video property. Check the media type separately.
+	/// or a malformed video property; properties of an unexpected type are ignored.
+	/// Check the media type separately.
 	pub fn parse(&mut self, format: &crate::spa::pod::Pod) -> Result<SpaSuccess, Error> {
 		crate::spa::param::format_utils::video(format, self)
 	}

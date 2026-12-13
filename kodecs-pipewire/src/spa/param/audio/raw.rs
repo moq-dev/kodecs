@@ -98,8 +98,8 @@ impl AudioInfoRaw {
 	/// positions and replaces all flags with `UNPOSITIONED`.
 	///
 	/// Returns `EINVAL` without modifying `self` for a non-format object, invalid framing,
-	/// undecodable audio properties, negative rates or channel counts, or more than
-	/// [`MAX_CHANNELS`](super::MAX_CHANNELS) channels.
+	/// a malformed audio property, negative rates or channel counts, or more than
+	/// [`MAX_CHANNELS`](super::MAX_CHANNELS) channels. Properties of an unexpected type are ignored.
 	pub fn parse(&mut self, format: &crate::spa::pod::Pod) -> Result<SpaSuccess, Error> {
 		crate::spa::param::format_utils::audio(format, self)
 	}
