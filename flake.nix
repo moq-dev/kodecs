@@ -4,10 +4,16 @@
   # moq-dev/moq's binary cache, which already holds this shell's toolchain.
   # --accept-flake-config opts into it for one command; `fallback` builds
   # whatever the cache has expired instead of failing the substitution.
+  # nix.kixel.quest serves the toolchains the quest input pins, and quest.toml
+  # requires it (`quest check`).
   nixConfig = {
-    extra-substituters = [ "https://nix.moq.dev" ];
+    extra-substituters = [
+      "https://nix.moq.dev"
+      "https://nix.kixel.quest"
+    ];
     extra-trusted-public-keys = [
       "nix.moq.dev-1:BZ0DtCypDFv1ESX3hxuB42yc0vitSA1YHojSmVwB5bk="
+      "nix.kixel.quest-2:VxG5pPqlpBKsAoH+pudaBvTehL5DRBbkMtblKZnK8qY="
     ];
     fallback = true;
   };
