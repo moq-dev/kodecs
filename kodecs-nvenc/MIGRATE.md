@@ -6,9 +6,10 @@ How to update your code for each breaking change, newest first.
 
 `Session::encode_picture` returns `Result<Option<Submission<I>>, Rejected<I>>`.
 `Ok(None)` means the driver accepted the picture but needs more input before
-it produces output; the session keeps both buffers until end of stream, so
-create new ones for the next picture. Sessions refuse lookahead and B-frames,
-so a low-latency session should never see it.
+it produces output. That output is lost, the session refuses every later
+picture with `ErrorKind::InvalidCall`, and keeps both buffers until end of
+stream, so restart the stream in a new session. Sessions refuse lookahead and
+B-frames, so a low-latency session should never see it.
 
 ```rust
 let Some(submission) = session.encode_picture(input, output, params)? else {
@@ -21,10 +22,12 @@ let Some(submission) = session.encode_picture(input, output, params)? else {
 nothing, when the rows would end past the locked picture or `src` is shorter
 than `rows * row_bytes`.
 
-`sys::nvEncodeAPI::NVENCSTATUS` is a newtype over `u32` with an associated
-constant per status, not a Rust enum. Paths such as
-`NVENCSTATUS::NV_ENC_SUCCESS` still work; replace `status as u32` with
-`status.0`, and add a wildcard arm to exhaustive matches.
+`sys::nvEncodeAPI::NVENCSTATUS`, `NV_ENC_PIC_STRUCT`,
+`NV_ENC_PARAMS_FRAME_FIELD_MODE`, and `NV_ENC_STATE_RESTORE_TYPE` are newtypes
+over `u32` with an associated constant per value, not Rust enums. Paths such as
+`NVENCSTATUS::NV_ENC_SUCCESS` still work, but `use` cannot import the
+constants; replace `value as u32` with `value.0`, and add a wildcard arm to
+exhaustive matches.
 
 ## kodecs-nvenc 0.3 -> 0.4
 

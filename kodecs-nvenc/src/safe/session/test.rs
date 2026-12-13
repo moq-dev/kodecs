@@ -8,7 +8,7 @@ use cudarc::driver::CudaContext;
 use super::*;
 use crate::{
 	safe::mock,
-	sys::nvEncodeAPI::NVENCSTATUS,
+	sys::nvEncodeAPI::{NVENCSTATUS, NV_ENC_INPUT_RESOURCE_TYPE},
 	sys::nvEncodeAPI::{
 		NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
 		NV_ENC_CODEC_H264_GUID, NV_ENC_CONFIG, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P7_GUID,
@@ -101,41 +101,36 @@ fn rates(config: &NV_ENC_CONFIG) -> (u32, u32, u32) {
 	(rc.averageBitRate, rc.vbvBufferSize, rc.vbvInitialDelay)
 }
 
-/// Retune a config the session started with.
-fn retune_once(
-	init: &NV_ENC_INITIALIZE_PARAMS,
-	config: &mut NV_ENC_CONFIG,
-	bitrate: u32,
-	submit: impl FnOnce(&mut NV_ENC_RECONFIGURE_PARAMS) -> Result<(), EncodeError>,
-) -> Result<(), EncodeError> {
-	let start = config.rcParams;
-	retune(init, &start, config, bitrate, submit)
+/// The config a successful retune of `config` to `bitrate` submitted.
+fn retuned(init: &NV_ENC_INITIALIZE_PARAMS, config: &NV_ENC_CONFIG, bitrate: u32) -> NV_ENC_CONFIG {
+	let mut submitted = None;
+	retune(init, config, bitrate, |params| {
+		submitted = Some(unsafe { *params.reInitEncodeParams.encodeConfig });
+		Ok(())
+	})
+	.unwrap();
+	submitted.expect("retune submitted nothing")
 }
 
 #[test]
-fn rejected_rate_change_keeps_the_last_accepted_rates() {
+fn retune_submits_the_session_params_with_scaled_rates() {
 	let init = NV_ENC_INITIALIZE_PARAMS {
 		encodeWidth: 1280,
 		..Default::default()
 	};
-	let mut config = rate_config(1_000_000, 100_000);
+	let config = rate_config(1_000_000, 100_000);
 
-	let error = retune_once(&init, &mut config, 500_000, |params| {
+	let error = retune(&init, &config, 500_000, |params| {
 		assert_eq!(submitted(params), (500_000, 50_000, 50_000));
 		assert_eq!(params.reInitEncodeParams.encodeWidth, 1280);
 		Err(EncodeError::new(ErrorKind::UnsupportedParam, None))
 	})
 	.expect_err("the driver rejected the change");
 	assert_eq!(error.kind(), ErrorKind::UnsupportedParam);
-	assert_eq!(rates(&config), (1_000_000, 100_000, 100_000));
-
-	// Nothing of the rejected change was committed.
-	retune_once(&init, &mut config, 2_000_000, |params| {
-		assert_eq!(submitted(params), (2_000_000, 200_000, 200_000));
-		Ok(())
-	})
-	.unwrap();
-	assert_eq!(rates(&config), (2_000_000, 200_000, 200_000));
+	assert_eq!(
+		rates(&retuned(&init, &config, 2_000_000)),
+		(2_000_000, 200_000, 200_000)
+	);
 }
 
 /// A VBR config moves its peak, and the average, if any, and the VBV keep
@@ -149,43 +144,43 @@ fn peak_is_the_rate_a_vbr_session_moves() {
 		config.rcParams.maxBitRate = 4_000_000;
 		config
 	};
-	let held = |config: &NV_ENC_CONFIG| (config.rcParams.maxBitRate, rates(config));
+	let held = |config: NV_ENC_CONFIG| (config.rcParams.maxBitRate, rates(&config));
 
 	// Constant quality: no average, only the peak.
-	let mut config = peak(0);
-	retune_once(&init, &mut config, 2_000_000, |_| Ok(())).unwrap();
-	assert_eq!(held(&config), (2_000_000, (0, 66_666, 66_666)));
-
-	let mut config = peak(3_000_000);
-	retune_once(&init, &mut config, 2_000_000, |_| Ok(())).unwrap();
-	assert_eq!(held(&config), (2_000_000, (1_500_000, 66_666, 66_666)));
+	assert_eq!(
+		held(retuned(&init, &peak(0), 2_000_000)),
+		(2_000_000, (0, 66_666, 66_666))
+	);
+	assert_eq!(
+		held(retuned(&init, &peak(3_000_000), 2_000_000)),
+		(2_000_000, (1_500_000, 66_666, 66_666))
+	);
 
 	// CBR ignores the peak, so the average is what moves, to the rate asked.
 	let mut config = peak(2_000_000);
 	config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
-	retune_once(&init, &mut config, 1_000_000, |_| Ok(())).unwrap();
-	assert_eq!(held(&config), (4_000_000, (1_000_000, 66_666, 66_666)));
+	assert_eq!(
+		held(retuned(&init, &config, 1_000_000)),
+		(4_000_000, (1_000_000, 66_666, 66_666))
+	);
 }
 
 #[test]
 fn rate_that_zeroes_a_nonzero_vbv_is_refused_before_the_driver() {
 	let init = NV_ENC_INITIALIZE_PARAMS::default();
-	let mut config = rate_config(1_000, 1);
-	let error =
-		retune_once(&init, &mut config, 1, |_| panic!("submitted a zero VBV")).expect_err("the scaled VBV is zero");
+	let config = rate_config(1_000, 1);
+	let error = retune(&init, &config, 1, |_| panic!("submitted a zero VBV")).expect_err("the scaled VBV is zero");
 	assert_eq!(error.kind(), ErrorKind::InvalidParam);
-	assert_eq!(rates(&config), (1_000, 1, 1));
 }
 
 #[test]
 fn invalid_rate_change_is_refused_before_the_driver() {
 	let init = NV_ENC_INITIALIZE_PARAMS::default();
-	let mut config = rate_config(1, u32::MAX);
+	let config = rate_config(1, u32::MAX);
 	for bitrate in [0, 2] {
-		let error = retune_once(&init, &mut config, bitrate, |_| panic!("submitted an invalid rate"))
-			.expect_err("the rate is invalid");
+		let error =
+			retune(&init, &config, bitrate, |_| panic!("submitted an invalid rate")).expect_err("the rate is invalid");
 		assert_eq!(error.kind(), ErrorKind::InvalidParam);
-		assert_eq!(rates(&config), (1, u32::MAX, u32::MAX));
 	}
 }
 
@@ -229,6 +224,18 @@ fn need_more_input_holds_buffers_until_end_of_stream() {
 		assert!(submission.is_none(), "a held picture has no output to wait for");
 		assert_eq!(mock::driver(|driver| std::mem::take(&mut driver.calls)), ["encode"]);
 
+		// Its output can never be returned in order, so nothing may follow it.
+		let refused = session
+			.encode_picture(
+				session.create_input_buffer().unwrap(),
+				session.create_output_bitstream().unwrap(),
+				EncodePictureParams::default(),
+			)
+			.expect_err("a picture after a held one was submitted");
+		assert_eq!(refused.error.kind(), ErrorKind::InvalidCall);
+		drop(refused);
+		assert!(!mock::driver(|driver| std::mem::take(&mut driver.calls)).contains(&"encode"));
+
 		// Explicitly or on drop.
 		match eos {
 			true => drop(session.end_of_stream().map_err(|(error, _)| error).unwrap()),
@@ -268,6 +275,48 @@ fn held_buffers_are_abandoned_when_end_of_stream_fails() {
 		["encode", "eos", "destroy_encoder"]
 	);
 	assert!(encoder.upgrade().is_none(), "abandoned buffers kept the encoder alive");
+}
+
+/// A held mapped input is unmapped once the driver accepts end of stream, so
+/// its registration maps again; without that proof it stays retired.
+#[test]
+fn held_mapping_is_unmapped_after_end_of_stream() {
+	for eos in [NVENCSTATUS::NV_ENC_SUCCESS, NVENCSTATUS::NV_ENC_ERR_GENERIC] {
+		let mut session = mock::session(rate_config(1_000_000, 100_000));
+		// SAFETY: the scripted driver never dereferences the resource.
+		let mut resource = unsafe {
+			session.register_generic_resource(
+				(),
+				NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+				NonNull::<u8>::dangling().as_ptr().cast(),
+				4,
+				2,
+			)
+		}
+		.unwrap();
+		let output = session.create_output_bitstream().unwrap();
+		mock::driver(|driver| {
+			driver.encode.push_back(NVENCSTATUS::NV_ENC_ERR_NEED_MORE_INPUT);
+			driver.eos = eos;
+		});
+		let held = session.encode_picture(resource.map().unwrap(), output, EncodePictureParams::default());
+		assert!(held.unwrap().is_none());
+		mock::driver(|driver| driver.calls.clear());
+
+		drop(session);
+		let calls = mock::driver(|driver| std::mem::take(&mut driver.calls));
+		match eos == NVENCSTATUS::NV_ENC_SUCCESS {
+			true => {
+				assert_eq!(calls, ["eos", "unmap", "destroy_output"]);
+				drop(resource.map().expect("the registration maps again"));
+			}
+			false => {
+				assert_eq!(calls, ["eos"]);
+				let error = resource.map().expect_err("an unconfirmed mapping was released");
+				assert_eq!(error.kind(), ErrorKind::InvalidCall);
+			}
+		}
+	}
 }
 
 #[test]

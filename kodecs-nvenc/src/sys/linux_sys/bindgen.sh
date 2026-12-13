@@ -42,8 +42,9 @@ common=(
 	--rustfmt-configuration-file "$rustfmt_config"
 )
 
-# NVENCSTATUS is an integer newtype: the driver may return codes newer than
-# these headers, which a Rust enum could not hold without undefined behavior.
+# Integer newtypes, not Rust enums: the driver may return status codes newer
+# than these headers, and the zero-filled `Default`s hold 0 in enums with no
+# zero variant; either would be undefined behavior in a Rust enum.
 bindgen \
 	--allowlist-type 'NVENC.*' \
 	--allowlist-type 'NV_ENC.*' \
@@ -60,7 +61,7 @@ bindgen \
 	--blocklist-file '.*/std.*\.h' \
 	--blocklist-file '.*/cuviddec\.h' \
 	--must-use-type NVENCSTATUS \
-	--newtype-enum '_?NVENCSTATUS' \
+	--newtype-enum '_?(NVENCSTATUS|NV_ENC_PARAMS_FRAME_FIELD_MODE|NV_ENC_STATE_RESTORE_TYPE|NV_ENC_PIC_STRUCT)' \
 	"${common[@]}" \
 	--output nvEncodeAPI.rs ../headers/nvEncodeAPI.h
 

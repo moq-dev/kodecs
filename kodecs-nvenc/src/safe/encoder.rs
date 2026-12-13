@@ -197,7 +197,7 @@ impl Encoder {
 		mut initialize_params: EncoderInitParams,
 	) -> Result<Session, EncodeError> {
 		// Refuse before initialize. A held frame comes back as need-more-input,
-		// and locking it fails, which no caller can recover from here.
+		// and the session cannot return its output (see `Session::encode_picture`).
 		let reason = match initialize_params.config.as_deref() {
 			Some(config) => held_output_reason(config),
 			// No config: the driver applies the preset, so those are the settings.
@@ -228,10 +228,6 @@ impl Encoder {
 			Some(config) => std::ptr::from_mut::<NV_ENC_CONFIG>(&mut **config),
 			None => std::ptr::null_mut(),
 		};
-		let retune = config.map(|config| super::session::Retune {
-			start: config.rcParams,
-			config,
-		});
 
 		let encoder = std::rc::Rc::new(self);
 		Ok(Session {
@@ -242,7 +238,7 @@ impl Encoder {
 				height,
 				buffer_format,
 				init,
-				retune,
+				config,
 			}),
 		})
 	}

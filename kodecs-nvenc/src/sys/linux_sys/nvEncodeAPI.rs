@@ -338,6 +338,15 @@ pub struct _NVENC_RECT {
 }
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct _NV_ENC_PARAMS_FRAME_FIELD_MODE(pub ::core::ffi::c_uint);
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct _NV_ENC_STATE_RESTORE_TYPE(pub ::core::ffi::c_uint);
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct _NV_ENC_PIC_STRUCT(pub ::core::ffi::c_uint);
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
 pub struct _NVENCSTATUS(pub ::core::ffi::c_uint);
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
@@ -7314,13 +7323,6 @@ fn bindgen_test_layout__NV_ENCODE_API_FUNCTION_LIST() {
 }
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum _NV_ENC_PARAMS_FRAME_FIELD_MODE {
-    NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME = 1,
-    NV_ENC_PARAMS_FRAME_FIELD_MODE_FIELD = 2,
-    NV_ENC_PARAMS_FRAME_FIELD_MODE_MBAFF = 3,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
 pub enum _NV_ENC_PARAMS_RC_MODE {
     NV_ENC_PARAMS_RC_CONSTQP = 0,
     NV_ENC_PARAMS_RC_VBR = 1,
@@ -7332,13 +7334,6 @@ pub enum _NV_ENC_MULTI_PASS {
     NV_ENC_MULTI_PASS_DISABLED = 0,
     NV_ENC_TWO_PASS_QUARTER_RESOLUTION = 1,
     NV_ENC_TWO_PASS_FULL_RESOLUTION = 2,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum _NV_ENC_STATE_RESTORE_TYPE {
-    NV_ENC_STATE_RESTORE_FULL = 1,
-    NV_ENC_STATE_RESTORE_RATE_CONTROL = 2,
-    NV_ENC_STATE_RESTORE_ENCODE = 3,
 }
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
@@ -7364,13 +7359,6 @@ pub enum _NV_ENC_QP_MAP_MODE {
     NV_ENC_QP_MAP_EMPHASIS = 1,
     NV_ENC_QP_MAP_DELTA = 2,
     NV_ENC_QP_MAP = 3,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum _NV_ENC_PIC_STRUCT {
-    NV_ENC_PIC_STRUCT_FRAME = 1,
-    NV_ENC_PIC_STRUCT_FIELD_TOP_BOTTOM = 2,
-    NV_ENC_PIC_STRUCT_FIELD_BOTTOM_TOP = 3,
 }
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
@@ -7837,6 +7825,38 @@ where
             self.set_bit(index + bit_offset, val_bit_is_set);
         }
     }
+}
+impl _NV_ENC_PARAMS_FRAME_FIELD_MODE {
+    pub const NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME: _NV_ENC_PARAMS_FRAME_FIELD_MODE =
+        _NV_ENC_PARAMS_FRAME_FIELD_MODE(1);
+}
+impl _NV_ENC_PARAMS_FRAME_FIELD_MODE {
+    pub const NV_ENC_PARAMS_FRAME_FIELD_MODE_FIELD: _NV_ENC_PARAMS_FRAME_FIELD_MODE =
+        _NV_ENC_PARAMS_FRAME_FIELD_MODE(2);
+}
+impl _NV_ENC_PARAMS_FRAME_FIELD_MODE {
+    pub const NV_ENC_PARAMS_FRAME_FIELD_MODE_MBAFF: _NV_ENC_PARAMS_FRAME_FIELD_MODE =
+        _NV_ENC_PARAMS_FRAME_FIELD_MODE(3);
+}
+impl _NV_ENC_STATE_RESTORE_TYPE {
+    pub const NV_ENC_STATE_RESTORE_FULL: _NV_ENC_STATE_RESTORE_TYPE = _NV_ENC_STATE_RESTORE_TYPE(1);
+}
+impl _NV_ENC_STATE_RESTORE_TYPE {
+    pub const NV_ENC_STATE_RESTORE_RATE_CONTROL: _NV_ENC_STATE_RESTORE_TYPE =
+        _NV_ENC_STATE_RESTORE_TYPE(2);
+}
+impl _NV_ENC_STATE_RESTORE_TYPE {
+    pub const NV_ENC_STATE_RESTORE_ENCODE: _NV_ENC_STATE_RESTORE_TYPE =
+        _NV_ENC_STATE_RESTORE_TYPE(3);
+}
+impl _NV_ENC_PIC_STRUCT {
+    pub const NV_ENC_PIC_STRUCT_FRAME: _NV_ENC_PIC_STRUCT = _NV_ENC_PIC_STRUCT(1);
+}
+impl _NV_ENC_PIC_STRUCT {
+    pub const NV_ENC_PIC_STRUCT_FIELD_TOP_BOTTOM: _NV_ENC_PIC_STRUCT = _NV_ENC_PIC_STRUCT(2);
+}
+impl _NV_ENC_PIC_STRUCT {
+    pub const NV_ENC_PIC_STRUCT_FIELD_BOTTOM_TOP: _NV_ENC_PIC_STRUCT = _NV_ENC_PIC_STRUCT(3);
 }
 impl _NV_ENC_LEVEL {
     pub const NV_ENC_LEVEL_HEVC_1: _NV_ENC_LEVEL = _NV_ENC_LEVEL::NV_ENC_LEVEL_H264_3;

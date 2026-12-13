@@ -10,18 +10,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking:** `Session::encode_picture` returns `Ok(None)` when the driver holds a picture for
-  more input, and the session keeps its buffers until end of stream instead of failing
-  `Submission::finish` and abandoning them. See [MIGRATE.md](MIGRATE.md).
+  more input, and the session keeps its buffers, unmapping a mapped input, until the driver
+  accepts end of stream instead of failing `Submission::finish` and abandoning them. Later
+  pictures are refused, since the held output can never be returned in order. See
+  [MIGRATE.md](MIGRATE.md).
 - **Breaking:** `BufferLock::write_rows` is safe: it bounds-checks the write against the locked
   picture and returns an error instead of writing out of bounds.
 - **Breaking:** `sys::nvEncodeAPI::NVENCSTATUS` is an integer newtype, so a status code newer than
-  the headers is no longer undefined behavior.
+  the headers is no longer undefined behavior. So are `NV_ENC_PIC_STRUCT`,
+  `NV_ENC_PARAMS_FRAME_FIELD_MODE`, and `NV_ENC_STATE_RESTORE_TYPE`, whose zero-filled `Default`s
+  (built on every end of stream) were undefined behavior.
 
 ### Fixed
 
 - `Buffer::lock` refuses a lock at a null address, and a new `Buffer` reports the driver's pitch
   before its first lock.
-- `Session::reconfigure` scales every retune from the session's starting rates, so repeated
+- `Session::reconfigure` scales every retune from the session's starting config, so repeated
   calls no longer drift by integer truncation.
 - Library and symbol `LoadError`s include the `dlerror()` message.
 

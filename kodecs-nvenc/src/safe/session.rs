@@ -15,8 +15,8 @@ use super::{
 use crate::{
 	sys::nvEncodeAPI::{
 		NV_ENC_BUFFER_FORMAT, NV_ENC_CONFIG, NV_ENC_INITIALIZE_PARAMS, NV_ENC_PARAMS_RC_MODE, NV_ENC_PIC_FLAGS,
-		NV_ENC_PIC_PARAMS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT, NV_ENC_PIC_TYPE, NV_ENC_RC_PARAMS,
-		NV_ENC_RECONFIGURE_PARAMS, NV_ENC_RECONFIGURE_PARAMS_VER,
+		NV_ENC_PIC_PARAMS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT, NV_ENC_PIC_TYPE, NV_ENC_RECONFIGURE_PARAMS,
+		NV_ENC_RECONFIGURE_PARAMS_VER,
 	},
 	Bitstream, EncoderInput,
 };
@@ -39,14 +39,14 @@ pub struct Active {
 	/// Buffers of pictures the driver accepted without producing output. Only
 	/// an accepted EOS proves it is done with them, so they are destroyed after
 	/// one and abandoned otherwise.
-	held: Held,
+	held: Box<Held>,
 }
 
 impl Active {
 	pub(crate) fn new(encoder: Rc<Encoder>) -> Self {
 		Self {
 			eos: Some(encoder),
-			held: Held::default(),
+			held: Box::default(),
 		}
 	}
 
@@ -60,7 +60,7 @@ impl Drop for Active {
 	fn drop(&mut self) {
 		if let Some(encoder) = self.eos.take() {
 			if send_eos(&encoder).is_err() {
-				std::mem::take(&mut self.held).abandon();
+				std::mem::take(&mut *self.held).abandon();
 			}
 		}
 	}
@@ -121,19 +121,13 @@ pub(crate) struct SessionInner {
 	/// delta.
 	pub(crate) init: NV_ENC_INITIALIZE_PARAMS,
 
-	/// `None` when the caller supplied no config (NVENC then uses preset
-	/// defaults, which we can't resubmit because we never saw them).
-	pub(crate) retune: Option<Retune>,
-}
-
-/// What [`Session::reconfigure`] resubmits and scales from.
-pub(crate) struct Retune {
 	/// The encode config `init.encodeConfig` points at, taken from the
 	/// `EncoderInitParams`. Boxed so the pointer survives moving the `Session`.
-	pub(crate) config: Box<NV_ENC_CONFIG>,
-	/// The rate control the session started with. Every retune scales from it,
-	/// so integer truncation never compounds across calls.
-	pub(crate) start: NV_ENC_RC_PARAMS,
+	/// Never modified: every retune scales a copy of it, so integer truncation
+	/// never compounds across calls. `None` when the caller supplied no config
+	/// (NVENC then uses preset defaults, which we can't resubmit because we
+	/// never saw them).
+	pub(crate) config: Option<Box<NV_ENC_CONFIG>>,
 }
 
 // Hand-written because the retained bindgen params are plain C structs with no
@@ -170,9 +164,9 @@ impl Session<Active> {
 	/// overflow.
 	/// Otherwise returns whatever `NvEncReconfigureEncoder` reports, e.g.
 	/// [`ErrorKind::UnsupportedParam`] if the driver rejects the rate change.
-	/// After any error the session keeps its last accepted rate settings.
+	/// After an error the driver keeps its last accepted rate settings.
 	pub fn reconfigure(&mut self, bitrate: u32) -> Result<(), EncodeError> {
-		let Some(Retune { config, start }) = self.inner.retune.as_mut() else {
+		let Some(config) = self.inner.config.as_mut() else {
 			return Err(EncodeError::new(
 				ErrorKind::InvalidParam,
 				Some("session was started without an encode config to reconfigure".into()),
@@ -185,7 +179,7 @@ impl Session<Active> {
 		);
 
 		let encoder = &self.inner.encoder;
-		retune(&self.inner.init, start, config, bitrate, |params| {
+		retune(&self.inner.init, config, bitrate, |params| {
 			unsafe { (encoder.api.reconfigure_encoder)(encoder.ptr, params) }.result(encoder)
 		})
 	}
@@ -206,12 +200,15 @@ impl Session<Active> {
 	/// method is no longer available.
 	///
 	/// Returns `Ok(None)` when the driver accepted the picture but needs more
-	/// input before it produces output (`NV_ENC_ERR_NEED_MORE_INPUT`). The
-	/// driver still owns both buffers then, so the session keeps them and
-	/// destroys them only after the driver accepts end of stream. A
-	/// [`MappedResource`](super::MappedResource) input is abandoned instead,
-	/// retiring its registration as [`RegisteredResource::map`](super::RegisteredResource::map)
-	/// describes. [`Encoder::start_session`] refuses lookahead and B-frames,
+	/// input before it produces output (`NV_ENC_ERR_NEED_MORE_INPUT`). That
+	/// output is lost: NVENC returns outputs in submission order, which the
+	/// session cannot do for one it never locks, so every later picture is
+	/// refused with [`ErrorKind::InvalidCall`](super::ErrorKind::InvalidCall)
+	/// and the stream must restart in a new session. The driver still owns
+	/// both buffers, so the session keeps them until the driver accepts end of
+	/// stream: it then destroys them, or unmaps a
+	/// [`MappedResource`](super::MappedResource) input so its registration can
+	/// map again. [`Encoder::start_session`] refuses lookahead and B-frames,
 	/// which are what make the driver hold a frame.
 	///
 	/// Safe code cannot release the input while it is in flight because the
@@ -288,6 +285,14 @@ impl Session<Active> {
 		params: EncodePictureParams,
 	) -> Result<Option<Submission<I>>, Rejected<I>> {
 		let reject = |error, input, output| Rejected { error, input, output };
+		if !self.state.held.is_empty() {
+			// NVENC hands outputs back in submission order, and the held one can never be locked.
+			let error = EncodeError::new(
+				ErrorKind::InvalidCall,
+				Some("an earlier picture is held for more input; end the stream and start a new session".into()),
+			);
+			return Err(reject(error, input_buffer, output_bitstream));
+		}
 		if !same_session(input_buffer.encoder(), &output_bitstream.encoder, &self.inner.encoder) {
 			let error = EncodeError::new(
 				ErrorKind::InvalidParam,
@@ -439,12 +444,10 @@ fn same_session<T>(input: &Rc<T>, output: &Rc<T>, session: &Rc<T>) -> bool {
 	Rc::ptr_eq(input, session) && Rc::ptr_eq(output, session)
 }
 
-/// Submit `config` retuned to `bitrate`, scaled from the `start` rates, and
-/// commit it only once `submit` accepts.
+/// Submit a copy of the session's starting `config` retuned to `bitrate`.
 fn retune(
 	init: &NV_ENC_INITIALIZE_PARAMS,
-	start: &NV_ENC_RC_PARAMS,
-	config: &mut NV_ENC_CONFIG,
+	config: &NV_ENC_CONFIG,
 	bitrate: u32,
 	submit: impl FnOnce(&mut NV_ENC_RECONFIGURE_PARAMS) -> Result<(), EncodeError>,
 ) -> Result<(), EncodeError> {
@@ -455,6 +458,7 @@ fn retune(
 	}
 
 	let mut candidate = *config;
+	let start = &config.rcParams;
 	let rc = &mut candidate.rcParams;
 	// The rate the session is held to: the peak of a VBR session that sets one,
 	// else the average (CBR ignores the peak). Every other rate the caller set
@@ -501,9 +505,7 @@ fn retune(
 	params.set_resetEncoder(0);
 	params.set_forceIDR(0);
 
-	submit(&mut params)?;
-	*config = candidate;
-	Ok(())
+	submit(&mut params)
 }
 
 trait CompletionDriver {

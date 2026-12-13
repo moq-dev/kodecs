@@ -1,6 +1,6 @@
 //! Defines traits and types for dealing with input and output buffers.
 
-use std::{ffi::c_void, mem::ManuallyDrop, ptr, rc::Rc};
+use std::{cell::Cell, ffi::c_void, mem::ManuallyDrop, ptr, rc::Rc};
 
 use super::{
 	encoder::Encoder,
@@ -25,18 +25,37 @@ pub(crate) mod sealed {
 	}
 
 	/// Buffers the driver accepted without producing output, kept until it proves
-	/// it is done with them.
+	/// it is done with them. Dropping releases them: destroying buffers and
+	/// unmapping mapped resources.
 	#[derive(Debug, Default)]
 	pub struct Held {
 		pub(crate) inputs: Vec<super::Buffer>,
+		pub(crate) mappings: Vec<super::HeldMapping>,
 		pub(crate) outputs: Vec<super::Bitstream>,
 	}
 
 	impl Held {
+		/// Whether no picture is held; each one holds its output.
+		pub(crate) fn is_empty(&self) -> bool {
+			self.outputs.is_empty()
+		}
+
 		/// Give up every buffer: the driver may still be using them.
-		pub(crate) fn abandon(self) {
-			self.inputs.into_iter().for_each(Input::abandon);
-			self.outputs.into_iter().for_each(super::Bitstream::abandon);
+		pub(crate) fn abandon(mut self) {
+			std::mem::take(&mut self.inputs).into_iter().for_each(Input::abandon);
+			// Never unmapped, so each registration stays retired.
+			self.mappings.clear();
+			std::mem::take(&mut self.outputs)
+				.into_iter()
+				.for_each(super::Bitstream::abandon);
+		}
+	}
+
+	impl Drop for Held {
+		fn drop(&mut self) {
+			for mapping in self.mappings.drain(..) {
+				mapping.release();
+			}
 		}
 	}
 }
@@ -632,7 +651,8 @@ struct Registration<A: ResourceApi, T> {
 	/// Set before a mapping is handed out and cleared only once it unmaps, so a
 	/// mapping that never does (forgotten, abandoned, or failed) leaves the
 	/// registration and the owner of its memory leaked rather than released.
-	mapped: bool,
+	/// Shared with a session holding the mapping, which clears it on unmapping.
+	mapped: Rc<Cell<bool>>,
 }
 
 impl<A: ResourceApi, T> Registration<A, T> {
@@ -644,19 +664,19 @@ impl<A: ResourceApi, T> Registration<A, T> {
 			reg_ptr,
 			api,
 			marker: ManuallyDrop::new(marker),
-			mapped: false,
+			mapped: Rc::new(Cell::new(false)),
 		})
 	}
 
 	fn map(&mut self) -> Result<Mapped<'_, A, T>, EncodeError> {
-		if self.mapped {
+		if self.mapped.get() {
 			return Err(EncodeError::new(
 				ErrorKind::InvalidCall,
 				Some("an earlier mapping was never unmapped".into()),
 			));
 		}
 		let map_ptr = self.api.map_input_resource(self.reg_ptr)?;
-		self.mapped = true;
+		self.mapped.set(true);
 		Ok(Mapped {
 			registration: self,
 			map_ptr,
@@ -668,7 +688,7 @@ impl<A: ResourceApi, T> Registration<A, T> {
 impl<A: ResourceApi, T> Drop for Registration<A, T> {
 	fn drop(&mut self) {
 		// NVENC may still read a mapping that never unmapped.
-		if self.mapped {
+		if self.mapped.get() {
 			return;
 		}
 		// NVENC may still refer to an allocation it failed to unregister, so
@@ -703,7 +723,7 @@ impl<A: ResourceApi, T> Mapped<'_, A, T> {
 	/// freeing it could release memory NVENC still holds.
 	fn release(&mut self) -> Result<(), EncodeError> {
 		self.registration.api.unmap_input_resource(self.map_ptr)?;
-		self.registration.mapped = false;
+		self.registration.mapped.set(false);
 		Ok(())
 	}
 }
@@ -719,9 +739,33 @@ impl<T> sealed::Input for MappedResource<'_, T> {
 		self.mapped.abandon();
 	}
 
-	// The mapping borrows its registration, so the session cannot keep it.
-	fn hold(self, _: &mut sealed::Held) {
-		self.mapped.abandon();
+	// The mapping borrows its registration, so the session keeps only what it
+	// needs to unmap it later.
+	fn hold(self, held: &mut sealed::Held) {
+		let this = ManuallyDrop::new(self.mapped);
+		held.mappings.push(HeldMapping {
+			api: this.registration.api.clone(),
+			map_ptr: this.map_ptr,
+			mapped: this.registration.mapped.clone(),
+		});
+	}
+}
+
+/// A mapping the driver still reads, detached from its [`Registration`].
+#[derive(Debug)]
+pub(crate) struct HeldMapping {
+	api: Rc<Encoder>,
+	map_ptr: *mut c_void,
+	mapped: Rc<Cell<bool>>,
+}
+
+impl HeldMapping {
+	/// Unmap once the driver is done, letting a live registration map again;
+	/// a failed unmap keeps it retired.
+	fn release(self) {
+		if self.api.unmap_input_resource(self.map_ptr).is_ok() {
+			self.mapped.set(false);
+		}
 	}
 }
 
