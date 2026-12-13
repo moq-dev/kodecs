@@ -29,7 +29,15 @@ mod test;
 fn source_or_abort(source: *mut crate::spa::sys::spa_source) -> ptr::NonNull<crate::spa::sys::spa_source> {
 	let Some(ptr) = ptr::NonNull::new(source) else {
 		let err = std::io::Error::last_os_error();
-		eprintln!("kodecs-pipewire: PipeWire could not create a loop source: {err}");
+		// Nothing here may unwind past `abort`: `eprintln!` panics when stderr fails, and formatting
+		// an OS error panics when `strerror_r` does, so write fallibly and catch any panic.
+		let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			use std::io::Write as _;
+			let _ = writeln!(
+				std::io::stderr(),
+				"kodecs-pipewire: PipeWire could not create a loop source: {err}"
+			);
+		}));
 		std::process::abort();
 	};
 	ptr
