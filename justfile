@@ -266,7 +266,7 @@ verify:
 
 # The gate the merge queue runs (queue-build.yml); run it before pushing. Elsewhere than Windows it
 # runs quest.toml's gate tasks at once, each skipped when its inputs match a pass this host
-# recorded (`quest test --help`); `--no-cache` runs them all.
+# recorded (`quest test --help`); `--no-cache` runs them all. Windows ignores the arguments.
 [positional-arguments]
 ci *args:
 	#!/usr/bin/env bash
