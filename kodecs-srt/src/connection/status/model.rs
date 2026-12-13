@@ -306,9 +306,11 @@ const MAX_STATES: usize = 200_000;
 /// With an application that keeps reading, closing either direction closes the link.
 #[test]
 fn shutdown_closes() {
-	let closes = [Property::leads_to("ClosingCloses", Shutdown::closing, |model: &Shutdown| {
-		model.status.is_closed()
-	})];
+	let closes = [Property::leads_to(
+		"ClosingCloses",
+		Shutdown::closing,
+		|model: &Shutdown| model.status.is_closed(),
+	)];
 	let stats = kla::checker(Shutdown::new(false))
 		.max_states(MAX_STATES)
 		.live(&closes)
@@ -324,9 +326,11 @@ fn shutdown_drains_end_on_stalled_application() {
 		Property::leads_to("SenderDrainEnds", Shutdown::sender_draining, |model: &Shutdown| {
 			model.status.sender == SenderStatus::Closed || model.status.is_closed()
 		}),
-		Property::leads_to("ReceiverDrainCloses", Shutdown::receiver_draining, |model: &Shutdown| {
-			model.status.is_closed()
-		}),
+		Property::leads_to(
+			"ReceiverDrainCloses",
+			Shutdown::receiver_draining,
+			|model: &Shutdown| model.status.is_closed(),
+		),
 	];
 	kla::checker(Shutdown::new(true))
 		.max_states(MAX_STATES)
@@ -345,12 +349,18 @@ fn shutdown_reaches_each_close() {
 			.is_some()
 	};
 	// The sender drains its media, then closes the link.
-	assert!(witness(|m| m.status.is_closed() && m.receiver_deadline.is_none() && m.send_flushed));
+	assert!(witness(|m| m.status.is_closed()
+		&& m.receiver_deadline.is_none()
+		&& m.send_flushed));
 	// The sender's drain deadline passes with media still unacknowledged.
-	assert!(witness(|m| m.status.is_closed() && m.receiver_deadline.is_none() && !m.send_flushed));
+	assert!(witness(|m| m.status.is_closed()
+		&& m.receiver_deadline.is_none()
+		&& !m.send_flushed));
 	// The receiver releases what it holds after the peer's SHUTDOWN.
-	assert!(witness(|m| m.status.is_closed() && !m.socket_closed && !m.peer_idle && m.receiver_deadline.is_some()));
+	assert!(witness(|m| m.status.is_closed()
+		&& !m.socket_closed
+		&& !m.peer_idle
+		&& m.receiver_deadline.is_some()));
 	// The receiver's drain deadline passes with media still held, after the peer went idle.
 	assert!(witness(|m| m.status.is_closed() && m.peer_idle && !m.receive_drained));
 }
-

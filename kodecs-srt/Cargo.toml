@@ -33,7 +33,6 @@ ctr = { version = "0.10.1", features = ["zeroize"] }
 derive_more = { version = "2", features = ["add", "deref", "display", "into", "mul"] }
 # Keys the listener's SYN cookies.
 hmac = "0.13.0"
-keyed_priority_queue = "0.4.1"
 pbkdf2 = "0.13.0"
 rand = "0.10.1"
 sha1 = "0.11.0"

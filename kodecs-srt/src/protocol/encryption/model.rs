@@ -379,7 +379,9 @@ fn key_rotation_survives_loss() {
 	assert!(reaches(budget.clone(), |m| m.rotations >= 2 && m.lost > 0));
 	// The sender switches keys with packets under the previous one still in flight.
 	assert!(reaches(budget, |m| m.rotations >= 1
-		&& m.data.iter().any(|data| data.message.packet.encryption != m.state().active_sek)));
+		&& m.data
+			.iter()
+			.any(|data| data.message.packet.encryption != m.state().active_sek)));
 }
 
 /// Key material arriving again, however old, changes neither side's keys.
@@ -406,4 +408,3 @@ fn key_rotation_expires_before_reuse() {
 	assert!(check(budget.clone()) > 1_000);
 	assert!(reaches(budget, |m| m.expired));
 }
-
