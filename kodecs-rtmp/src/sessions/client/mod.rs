@@ -315,7 +315,10 @@ fn delete_stream<S: ClientState>(
 	};
 
 	let packet = session.send(message, timestamp, stream_id, false, false)?;
-	session.deleted_streams.insert(stream_id);
+	// Stream 0 carries the connection's own commands, which must never be dropped.
+	if stream_id != 0 {
+		session.deleted_streams.insert(stream_id);
+	}
 	Ok((session.transition(Connected::new()), packet))
 }
 
@@ -521,12 +524,13 @@ impl ClientSessionAny {
 			Ok(amf0) => amf0,
 			// Undecodable script data is reported, not fatal; a command must still decode.
 			Err(_) if matches!(payload.type_id, 15 | 18) => {
-				return Ok((
-					self,
-					vec![ClientSessionResult::RaisedEvent(
+				let results = match self.is_deleted(payload.message_stream_id) {
+					true => Vec::new(),
+					false => vec![ClientSessionResult::RaisedEvent(
 						ClientSessionEvent::UnhandleableAmf0Data {},
 					)],
-				));
+				};
+				return Ok((self, results));
 			}
 			Err(error) => return Err(CodecError::from(error).into()),
 		};

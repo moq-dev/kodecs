@@ -396,9 +396,7 @@ fn stream_traffic(decoder: &mut ChunkDeserializer, read: &[u8], stopped: Option<
 			_ => matches!(payload.amf0(), Ok(Some(Amf0Message::Command { name: "onStatus", .. }))),
 		};
 		foreign |= checked && Some(payload.message_stream_id) != stopped;
-		if let Ok(RtmpMessage::SetChunkSize { size }) = payload.to_rtmp_message() {
-			decoder.set_max_chunk_size(size as usize).ok()?;
-		}
+		super::chunk::control(decoder, &payload).ok()?;
 	}
 	Some(foreign)
 }
