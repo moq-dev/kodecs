@@ -126,6 +126,22 @@ fn input_lock_refuses_a_null_address() {
 	);
 }
 
+/// A format without a known plane layout is refused before the driver
+/// allocates anything.
+#[test]
+fn input_buffer_refuses_an_unlisted_format() {
+	let init = crate::EncoderInitParams::new(crate::sys::nvEncodeAPI::GUID::default(), 4, 2);
+	let session = mock::encoder()
+		.start_session(NV_ENC_BUFFER_FORMAT(0x7fff_0000), init)
+		.unwrap();
+	mock::driver(|driver| driver.calls.clear());
+	let error = session
+		.create_input_buffer()
+		.expect_err("an unknown layout was accepted");
+	assert_eq!(error.kind(), ErrorKind::UnsupportedParam);
+	assert!(mock::driver(|driver| driver.calls.is_empty()));
+}
+
 /// A picture type newer than the headers passes through as a plain value.
 #[test]
 fn output_lock_reports_an_unlisted_picture_type() {

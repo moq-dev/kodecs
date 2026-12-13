@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `BufferLock::write_rows` is safe: it bounds-checks the write against the locked
   picture and returns an error instead of writing out of bounds.
 - **Breaking:** every `sys::nvEncodeAPI` enum, such as `NVENCSTATUS`, is an integer newtype, so a
-  value newer than the headers, such as a picture type from `Bitstream::lock` or a preset field
+  value newer than the headers, such as a picture type from `Submission::finish` or a preset field
   from `Encoder::get_preset_config`, is no longer undefined behavior. Neither are the zero-filled
   `Default`s of `NV_ENC_PIC_STRUCT`, `NV_ENC_PARAMS_FRAME_FIELD_MODE`, and
   `NV_ENC_STATE_RESTORE_TYPE` (built on every end of stream). See [MIGRATE.md](MIGRATE.md).

@@ -122,10 +122,18 @@ impl Session {
 	/// # Errors
 	///
 	/// Could error if the `width`, `height`, or `buffer_format` is invalid,
-	/// or if we run out of memory.
+	/// or if we run out of memory. Returns [`ErrorKind::UnsupportedParam`] for
+	/// a `buffer_format` whose plane layout this crate does not know.
 	///
 	/// See [`Session::encode_picture`] for a complete encoding example.
 	pub fn create_input_buffer(&self) -> Result<Buffer, EncodeError> {
+		// Refuse up front: without the layout, no lock could be bounded.
+		if frame_len(self.inner.buffer_format, 0, 0).is_none() {
+			return Err(EncodeError::new(
+				ErrorKind::UnsupportedParam,
+				Some(format!("no input buffer layout for {:?}", self.inner.buffer_format)),
+			));
+		}
 		let mut create_input_buffer_params = NV_ENC_CREATE_INPUT_BUFFER {
 			version: NV_ENC_CREATE_INPUT_BUFFER_VER,
 			width: self.inner.width,
