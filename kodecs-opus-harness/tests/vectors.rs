@@ -32,13 +32,15 @@ fn check(number: usize, scratch: &std::path::Path) -> Vec<String> {
 				expected.range_mismatches
 			));
 		}
+		let expected_i16 = vectors::to_i16(&expected.pcm);
 		for &implementation in Implementation::CHECKED {
 			let actual = vectors::decode(implementation, number, channels).unwrap();
 			let diff = Diff::new(&expected.pcm, &actual.pcm);
-			// opus_compare takes seconds, so it runs on kodecs-opus's output and on any other
-			// that differs from 1.6.1's.
-			if implementation == Implementation::KodecsOpus || !diff.exact() {
-				let verdict = vectors::compare(number, channels, &vectors::to_i16(&actual.pcm), scratch, false);
+			// opus_compare reads 16-bit output and takes seconds, so it runs on kodecs-opus's and
+			// on any other whose 16 bits differ from 1.6.1's.
+			let pcm = vectors::to_i16(&actual.pcm);
+			if implementation == Implementation::KodecsOpus || pcm != expected_i16 {
+				let verdict = vectors::compare(number, channels, &pcm, scratch, false);
 				if !verdict.pass {
 					failures.push(format!(
 						"testvector{number:02} {channels}ch {implementation} fails opus_compare: {verdict:?}"
