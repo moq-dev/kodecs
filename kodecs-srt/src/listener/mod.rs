@@ -43,7 +43,8 @@ const CALLERS_PER_ADDRESS: usize = 2;
 ///
 /// A caller restarting from an address that still has a session replaces it. The driver keeps
 /// the replaced connection, whose packets no longer reach it, until it closes on its own idle
-/// timeout.
+/// timeout. An address holds at most two callers, its session and one retired, so a restart
+/// that would need more is ignored until the oldest retired caller's cookies expire.
 #[derive(Debug)]
 pub struct MultiplexListener {
 	start_time: Instant,
