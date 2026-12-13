@@ -786,7 +786,10 @@ fn an_empty_buffer_resynchronizes_past_its_capacity() {
 	assert_eq!(buf.permanent_drops(), 20);
 	buf.assert_bounded();
 	assert_eq!(buf.pop_next_message(start).map(|m| m.is_some()), Ok(true));
-	assert!(matches!(buf.push_packet(start, at(SeqNumber(24))), Err(PacketTooLate { .. })));
+	assert!(matches!(
+		buf.push_packet(start, at(SeqNumber(24))),
+		Err(PacketTooLate { .. })
+	));
 
 	// Packets still buffered mark the gap as the sender's to fill, not to skip.
 	assert_eq!(
