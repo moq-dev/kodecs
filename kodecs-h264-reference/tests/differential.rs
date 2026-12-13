@@ -22,7 +22,7 @@ const OUT_OF_SCOPE: [&str; 8] = [
 
 #[test]
 fn corpus() {
-	let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
+	let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
 	let mut inputs = 0;
 	let mut decoded = 0;
 	for dir in [root.join("tests/data"), root.join("fuzz/regressions/differential")] {

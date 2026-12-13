@@ -74,8 +74,7 @@ mod tests {
 	#[test]
 	fn regressions() {
 		let dir =
-			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"))
-				.join("fuzz/regressions/h265");
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("fuzz/regressions/h265");
 		// Skip only a missing directory, so an unreadable one fails instead of passing empty.
 		if !dir.try_exists().expect("could not check the regression directory") {
 			return;

@@ -196,13 +196,10 @@ mod tests {
 	#[test]
 	fn fixtures() {
 		for name in super::super::tests::FIXTURES {
-			let data = std::fs::read(
-				std::path::PathBuf::from(
-					std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"),
-				)
-				.join("tests/data")
-				.join(name),
-			)
+			let data = std::fs::read(format!(
+				"{}/tests/data/{name}",
+				std::env::var("CARGO_MANIFEST_DIR").unwrap()
+			))
 			.unwrap();
 			super::stream(&data);
 		}
@@ -212,13 +209,10 @@ mod tests {
 	#[test]
 	fn fixtures_split() {
 		for name in super::super::tests::FIXTURES {
-			let data = std::fs::read(
-				std::path::PathBuf::from(
-					std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"),
-				)
-				.join("tests/data")
-				.join(name),
-			)
+			let data = std::fs::read(format!(
+				"{}/tests/data/{name}",
+				std::env::var("CARGO_MANIFEST_DIR").unwrap()
+			))
 			.unwrap();
 			// Leading zero bytes change the hash, and so the splits, not the stream.
 			for zeros in 0..4 {
@@ -238,10 +232,9 @@ mod tests {
 	}
 
 	fn replay(target: &str, run: fn(&[u8])) {
-		let dir =
-			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"))
-				.join("fuzz/regressions")
-				.join(target);
+		let dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+			.join("fuzz/regressions")
+			.join(target);
 		// The published crate leaves out `fuzz/`. Skip only a missing directory, so an unreadable
 		// one fails instead of passing empty.
 		if !dir.try_exists().expect("could not check the regression directory") {
