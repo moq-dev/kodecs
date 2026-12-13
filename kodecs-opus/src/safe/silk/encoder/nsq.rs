@@ -194,6 +194,7 @@ impl Paths {
 
 	/// Replace path `dst` with path `src` from sample `i` on: C copies the struct's bytes from
 	/// `sLPC_Q14[i]`, its first field, to the end.
+	#[inline(always)]
 	fn copy_from(&mut self, dst: usize, src: usize, i: usize) {
 		fn copy(rows: &mut [Lanes], dst: usize, src: usize) {
 			for row in rows {
@@ -234,6 +235,7 @@ struct Samples {
 
 impl Samples {
 	/// Set path `dst`'s candidate to path `src`'s in `from`.
+	#[inline(always)]
 	fn copy_from(&mut self, dst: usize, from: &Self, src: usize) {
 		self.q_q10[dst] = from.q_q10[src];
 		self.rd_q10[dst] = from.rd_q10[src];
