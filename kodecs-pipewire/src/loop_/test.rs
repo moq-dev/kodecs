@@ -1,25 +1,42 @@
-use super::source_or_errno;
-use crate::Error;
+use std::os::unix::{io::RawFd, prelude::*, process::ExitStatusExt};
+use std::process::Command;
 
-// libpipewire's failure path frees a source still linked into the loop (up to at least 1.6.11),
-// so destroying the loop after a real failure is use-after-free; drive the mapping directly.
-fn null_with_errno(errno: i32) -> Result<std::ptr::NonNull<crate::spa::sys::spa_source>, Error> {
-	// SAFETY: __errno_location returns this thread's errno slot, valid for the thread's lifetime.
-	unsafe { *libc::__errno_location() = errno };
-	source_or_errno(std::ptr::null_mut())
-}
+use super::LoopRc;
+use crate::spa::support::system::IoFlags;
 
-/// The errno libpipewire sets when it returns no source reaches the caller.
-#[test]
-fn null_source_reports_errno() {
-	match null_with_errno(libc::EMFILE) {
-		Err(Error::SpaError(error)) => assert_eq!(error.raw_os_error(), libc::EMFILE),
-		other => panic!("not EMFILE: {other:?}"),
+const CHILD: &str = "KODECS_PIPEWIRE_SOURCE_ABORT_CHILD";
+
+struct BadFd;
+
+impl AsRawFd for BadFd {
+	fn as_raw_fd(&self) -> RawFd {
+		-1
 	}
 }
 
-/// A NULL source without an errno is still an error, not a zero errno.
+/// A source libpipewire cannot create aborts the process with its errno instead of returning
+/// into a loop libpipewire left corrupt.
 #[test]
-fn null_source_without_errno_fails() {
-	assert!(matches!(null_with_errno(0), Err(Error::CreationFailed)));
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn failed_source_aborts_with_errno() {
+	if std::env::var_os(CHILD).is_some() {
+		crate::loader::load_test();
+		crate::init();
+		let loop_ = LoopRc::new(None).unwrap();
+		let _source = loop_.add_io(BadFd, IoFlags::IN, |_| ());
+		// Reaching here means the failure was not caught; exit cleanly so the parent fails.
+		std::process::exit(0);
+	}
+
+	let output = Command::new(std::env::current_exe().unwrap())
+		.args(["--exact", "loop_::test::failed_source_aborts_with_errno", "--nocapture"])
+		.env(CHILD, "1")
+		.output()
+		.unwrap();
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
+	assert!(
+		stderr.contains(&std::io::Error::from_raw_os_error(libc::EBADF).to_string()),
+		"{stderr}"
+	);
 }

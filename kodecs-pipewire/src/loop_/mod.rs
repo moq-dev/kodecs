@@ -20,6 +20,21 @@ pub use rc::*;
 #[cfg(test)]
 mod test;
 
+/// Unwrap a source libpipewire created, aborting with its errno when it returned NULL.
+///
+/// NULL means libpipewire ran out of memory or fds, or could not poll the fd. Its failure path
+/// (`spa/plugins/support/loop.c` `error_exit_free`, through 1.6.11 and upstream master) frees the
+/// source while it is still linked into the loop's source list, so the loop is corrupt: returning
+/// an error, or a panic that unwinds, would let safe code reach a use-after-free on that loop.
+fn source_or_abort(source: *mut crate::spa::sys::spa_source) -> ptr::NonNull<crate::spa::sys::spa_source> {
+	let Some(ptr) = ptr::NonNull::new(source) else {
+		let err = std::io::Error::last_os_error();
+		eprintln!("kodecs-pipewire: PipeWire could not create a loop source: {err}");
+		std::process::abort();
+	};
+	ptr
+}
+
 /// Transparent wrapper around a [loop](self).
 ///
 /// This does not own the underlying object and is usually seen behind a `&` reference.
@@ -199,10 +214,10 @@ impl Loop {
 	/// }
 	/// ```
 	///
-	/// # Errors
-	/// Fails with the errno when PipeWire cannot create the source, such as `EMFILE` when the
-	/// process is out of file descriptors.
-	pub fn add_io<I, F>(&self, io: I, event_mask: IoFlags, callback: F) -> Result<IoSource<'_, I>, crate::Error>
+	/// # Aborts
+	/// Aborts the process if PipeWire cannot create the source, such as at `RLIMIT_NOFILE`.
+	#[must_use]
+	pub fn add_io<I, F>(&self, io: I, event_mask: IoFlags, callback: F) -> IoSource<'_, I>
 	where
 		I: AsRawFd + 'static,
 		F: Fn(&I) + 'static,
@@ -236,13 +251,13 @@ impl Loop {
 			(source, data)
 		};
 
-		let ptr = source_or_errno(source)?;
+		let ptr = source_or_abort(source);
 
-		Ok(IoSource {
+		IoSource {
 			ptr,
 			loop_: self,
 			_data: data,
-		})
+		}
 	}
 
 	fn add_source<'a, F, S>(
@@ -250,15 +265,15 @@ impl Loop {
 		callback: F,
 		register: impl FnOnce(*mut crate::spa::sys::spa_interface, *mut c_void) -> *mut crate::spa::sys::spa_source,
 		wrap: impl FnOnce(ptr::NonNull<crate::spa::sys::spa_source>, &'a Self, Rc<F>) -> S,
-	) -> Result<S, crate::Error> {
+	) -> S {
 		let data = Rc::new(callback);
 		let mut iface = self.utils();
 		let source = register(
 			&mut iface as *mut crate::spa::sys::spa_interface,
 			Rc::as_ptr(&data).cast_mut().cast(),
 		);
-		let ptr = source_or_errno(source)?;
-		Ok(wrap(ptr, self, data))
+		let ptr = source_or_abort(source);
+		wrap(ptr, self, data)
 	}
 
 	/// Register a callback to be called whenever the loop is idle.
@@ -266,10 +281,10 @@ impl Loop {
 	/// This can be enabled and disabled as needed with the `enabled` parameter,
 	/// and also with the `enable` method on the returned source.
 	///
-	/// # Errors
-	/// Fails with the errno when PipeWire cannot create the source, such as `EMFILE` when the
-	/// process is out of file descriptors.
-	pub fn add_idle<F>(&self, enabled: bool, callback: F) -> Result<IdleSource<'_>, crate::Error>
+	/// # Aborts
+	/// Aborts the process if PipeWire cannot create the source, such as at `RLIMIT_NOFILE`.
+	#[must_use]
+	pub fn add_idle<F>(&self, enabled: bool, callback: F) -> IdleSource<'_>
 	where
 		F: Fn() + 'static,
 	{
@@ -297,10 +312,10 @@ impl Loop {
 	///
 	/// The returned [`EventSource`] can be used to trigger the event.
 	///
-	/// # Errors
-	/// Fails with the errno when PipeWire cannot create the source, such as `EMFILE` when the
-	/// process is out of file descriptors.
-	pub fn add_event<F>(&self, callback: F) -> Result<EventSource<'_>, crate::Error>
+	/// # Aborts
+	/// Aborts the process if PipeWire cannot create the source, such as at `RLIMIT_NOFILE`.
+	#[must_use]
+	pub fn add_event<F>(&self, callback: F) -> EventSource<'_>
 	where
 		F: Fn() + 'static,
 		Self: Sized,
@@ -330,10 +345,10 @@ impl Loop {
 	///
 	/// The callback will be provided with the number of timer expirations since the callback was last called.
 	///
-	/// # Errors
-	/// Fails with the errno when PipeWire cannot create the source, such as `EMFILE` when the
-	/// process is out of file descriptors.
-	pub fn add_timer<F>(&self, callback: F) -> Result<TimerSource<'_>, crate::Error>
+	/// # Aborts
+	/// Aborts the process if PipeWire cannot create the source, such as at `RLIMIT_NOFILE`.
+	#[must_use]
+	pub fn add_timer<F>(&self, callback: F) -> TimerSource<'_>
 	where
 		F: Fn(u64) + 'static,
 		Self: Sized,
@@ -402,17 +417,6 @@ impl TryFrom<Timeout> for c_int {
 			Timeout::Finite(duration) => duration.as_millis().try_into(),
 		}
 	}
-}
-
-/// The source libpipewire returned, or the errno it set when returning NULL.
-fn source_or_errno(
-	source: *mut crate::spa::sys::spa_source,
-) -> Result<ptr::NonNull<crate::spa::sys::spa_source>, crate::Error> {
-	ptr::NonNull::new(source).ok_or_else(|| match std::io::Error::last_os_error().raw_os_error() {
-		Some(errno) if errno > 0 => crate::spa::utils::result::Error::new(errno).into(),
-		// libpipewire sets errno on every NULL return, so this is only a defensive fallback.
-		_ => crate::Error::CreationFailed,
-	})
 }
 
 /// A registered event source with a borrowed SPA handle.

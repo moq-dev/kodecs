@@ -25,18 +25,16 @@ fn burst_from_threads_arrives_in_order() {
 	let mainloop = mainloop();
 	let (tx, rx) = channel::<(usize, usize)>();
 	let received = Rc::new(RefCell::new(vec![Vec::new(); SENDERS]));
-	let _attached = rx
-		.attach(mainloop.loop_(), {
-			let (received, mainloop) = (received.clone(), mainloop.downgrade());
-			move |(sender, n)| {
-				let mut received = received.borrow_mut();
-				received[sender].push(n);
-				if received.iter().all(|r| r.len() == MESSAGES) {
-					mainloop.upgrade().unwrap().quit();
-				}
+	let _attached = rx.attach(mainloop.loop_(), {
+		let (received, mainloop) = (received.clone(), mainloop.downgrade());
+		move |(sender, n)| {
+			let mut received = received.borrow_mut();
+			received[sender].push(n);
+			if received.iter().all(|r| r.len() == MESSAGES) {
+				mainloop.upgrade().unwrap().quit();
 			}
-		})
-		.unwrap();
+		}
+	});
 	// No sender waits on the loop, which only starts once they all finish.
 	std::thread::scope(|scope| {
 		for sender in 0..SENDERS {
@@ -55,12 +53,10 @@ fn spurious_wakeup_delivers_nothing() {
 	let mainloop = mainloop();
 	let (tx, rx) = channel::<u8>();
 	let received = Rc::new(RefCell::new(Vec::new()));
-	let attached = rx
-		.attach(mainloop.loop_(), {
-			let received = received.clone();
-			move |n| received.borrow_mut().push(n)
-		})
-		.unwrap();
+	let attached = rx.attach(mainloop.loop_(), {
+		let received = received.clone();
+		move |n| received.borrow_mut().push(n)
+	});
 	// Another source on the eventfd resets it in the same dispatch, so whichever of the two
 	// runs second wakes to nothing; a blocking read there would hang the loop.
 	// A loop polls each fd once, so the other source polls a duplicate of the same eventfd.
@@ -68,8 +64,7 @@ fn spurious_wakeup_delivers_nothing() {
 	let duplicate = channel.wakeup.try_clone().unwrap();
 	let resetter = mainloop
 		.loop_()
-		.add_io(duplicate, IoFlags::IN, move |_| channel.reset())
-		.unwrap();
+		.add_io(duplicate, IoFlags::IN, move |_| channel.reset());
 	for _ in 0..2 {
 		attached.receiver.channel.signal();
 		assert_eq!(mainloop.loop_().iterate(Timeout::None), 2);
@@ -88,18 +83,16 @@ fn callback_sends_to_its_own_channel() {
 	let mainloop = mainloop();
 	let (tx, rx) = channel::<u32>();
 	let received = Rc::new(RefCell::new(Vec::new()));
-	let _attached = rx
-		.attach(mainloop.loop_(), {
-			let (tx, received, mainloop) = (tx.clone(), received.clone(), mainloop.downgrade());
-			move |n| {
-				received.borrow_mut().push(n);
-				match n {
-					3 => mainloop.upgrade().unwrap().quit(),
-					_ => tx.send(n + 1).unwrap(),
-				}
+	let _attached = rx.attach(mainloop.loop_(), {
+		let (tx, received, mainloop) = (tx.clone(), received.clone(), mainloop.downgrade());
+		move |n| {
+			received.borrow_mut().push(n);
+			match n {
+				3 => mainloop.upgrade().unwrap().quit(),
+				_ => tx.send(n + 1).unwrap(),
 			}
-		})
-		.unwrap();
+		}
+	});
 	tx.send(0).unwrap();
 	run(&mainloop);
 	assert_eq!(*received.borrow(), [0, 1, 2, 3]);
@@ -114,7 +107,6 @@ fn detached_receiver_keeps_messages() {
 	let attach = |rx: Receiver<u8>| {
 		let received = received.clone();
 		rx.attach(mainloop.loop_(), move |n| received.borrow_mut().push(n))
-			.unwrap()
 	};
 	let rx = attach(rx).deattach();
 	tx.send(1).unwrap();

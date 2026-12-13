@@ -48,12 +48,12 @@
 //!     let _receiver = pw_receiver.attach(mainloop.loop_(), {
 //!         let mainloop = mainloop.clone();
 //!         move |_| mainloop.quit()
-//!     }).expect("Failed to attach receiver");
+//!     });
 //!
 //!     // Every 100ms, send `"Hello"` to the main thread.
 //!     let timer = mainloop.loop_().add_timer(move |_| {
 //!         main_sender.send(String::from("Hello"));
-//!     }).expect("Failed to add timer");
+//!     });
 //!     timer.update_timer(
 //!         Some(Duration::from_millis(1)), // Send the first message immediately
 //!         Some(Duration::from_millis(100))
@@ -84,10 +84,10 @@ impl<T: 'static> Receiver<T> {
 	///
 	/// The loop invokes the callback for queued messages on its own thread.
 	///
-	/// # Errors
-	/// Fails with the errno when PipeWire cannot register the channel descriptor, dropping
-	/// the receiver so senders see it closed.
-	pub fn attach<F>(self, loop_: &Loop, callback: F) -> Result<AttachedReceiver<'_, T>, crate::Error>
+	/// # Aborts
+	/// Aborts the process if PipeWire cannot register the channel descriptor.
+	#[must_use]
+	pub fn attach<F>(self, loop_: &Loop, callback: F) -> AttachedReceiver<'_, T>
 	where
 		F: Fn(T) + 'static,
 	{
@@ -99,12 +99,12 @@ impl<T: 'static> Receiver<T> {
 			let messages = std::mem::take(&mut channel.lock().queue);
 			// Unlocked, so the callback may send on this channel.
 			messages.into_iter().for_each(&callback);
-		})?;
+		});
 
-		Ok(AttachedReceiver {
+		AttachedReceiver {
 			_source: iosource,
 			receiver: self,
-		})
+		}
 	}
 }
 
