@@ -19,9 +19,10 @@ successful call returns all 40 pictures.
 
 Decided 2026-12-13 (maintainer, /quest-run): ✅ return the pending pictures with the error (rejected: cap the queue at the DPB size plus one, dropping the oldest; drop pending pictures on failure), because the bound then follows from the DPB size by design; it breaks the API.
 
-- Make `decode`'s and `decode_exported`'s errors carry the pictures that
-  came due, so the ready queue never outlives a call, and record the break in
-  `kodecs-vaapi/MIGRATE.md`.
+- Make `decode`'s error and `DecodeExportedError::Decode` carry the pictures
+  that came due, so a failed access unit never leaves them queued, and record
+  the break in `kodecs-vaapi/MIGRATE.md`. Export failures keep retaining
+  pictures for the download fallback, as documented.
 - Make the fuzz body (`kodecs-vaapi/src/fuzz.rs`) check the
   live-surface bound after every call, not only successful ones, and commit
   the repro as a regression input under

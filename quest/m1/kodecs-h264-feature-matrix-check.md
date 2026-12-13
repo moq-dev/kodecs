@@ -1,4 +1,4 @@
-# [S] Check kodecs-h264 decoder-only feature combination in just check
+# [S] Check kodecs-h264 decoder-only feature combination in just clippy
 
 ## Goal
 
@@ -41,6 +41,8 @@ Implementation:
   `decode/deblock/test.rs`) and encoder tests (`encode/transform.rs`,
   `encode/cavlc/test.rs`, `encode/test.rs`) at it. Culprit for the coupling:
   [moq-dev/kodecs#202](https://github.com/moq-dev/kodecs/pull/202).
+- Decide whether `internals.rs`'s non-test xorshift `Rng`, which the moved
+  kernel benchmark uses, shares this definition or stays separate.
 - Add `cargo clippy -p kodecs-h264 --all-targets --no-default-features
   --features decode --locked -- -D warnings` to `justfile`'s `clippy` recipe
   next to the `--no-default-features` one.

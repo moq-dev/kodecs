@@ -27,7 +27,10 @@ Do as the Nightly's other Linux jobs (V4L2, Semver, Interop) do:
   `mbx stats` hits). If mbx cannot cache `cargo miri` or `-Zbuild-std` builds,
   file the gap on mbx's repository and keep only what hits.
 
+## Required
+
+- [Publish kodecs's dev shells to nix.moq.dev](/quest/m0/nix-cache-publish.md) - the publish path `.#nightly` joins
+
 ## Related
 
-- [Publish kodecs's dev shells to nix.moq.dev](/quest/m0/nix-cache-publish.md) - publishes the other shells
 - [Audit scheduled CI and cold builds](/quest/m2/audit-ci.md) - the recurring audit this cold build would surface in

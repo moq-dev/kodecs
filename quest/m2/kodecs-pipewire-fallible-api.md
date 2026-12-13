@@ -22,7 +22,7 @@ public API, so it lands with a `!` title.
 
 ## Plan
 
-Decided 2026-12-13 (maintainer, /quest-run): ✅ file the libpipewire use-after-free upstream on freedesktop GitLab (rejected: don't file), because this quest cannot start until a release fixes it. The orchestrator is filing it; its link will be added here.
+Decided 2026-12-13 (maintainer, /quest-run): ✅ file the libpipewire use-after-free upstream on freedesktop GitLab (rejected: don't file), because this quest cannot start until a release fixes it. The orchestrator is filing it; its link will be added here. Report: "spa loop: `loop_add_io`, `loop_add_event`, `loop_add_timer`, and `loop_add_signal` free a source still linked into `impl->source_list` on failure. `get_source` appends the new source to `source_list`; when `eventfd`, `timerfd_create`, `signalfd`, or `spa_system_loop_add` (`epoll_ctl`) then fails, `error_exit_free` calls `free(source)` without `spa_list_remove(&source->link)`. The next source insert writes through the freed node, and `loop_destroy`/`impl_clear` walks it (reproduced as an abort in `remove_from_poll` after `pw_loop_add_io` on fd -1, on 1.6.11 and master). Fix: `spa_list_remove(&source->link)` before `free(source)` on each `error_exit_free` path."
 
 ## Waiting
 
