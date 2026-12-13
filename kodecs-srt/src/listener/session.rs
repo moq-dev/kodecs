@@ -20,7 +20,7 @@ use super::*;
 pub(super) enum SessionState {
 	ConclusionWait(Listen<ConclusionWait>),
 	AccessControlWait(Listen<AccessControlWait>),
-	Rejecting(Option<(Packet, SocketAddr)>),
+	Rejecting(RejectReason, (Packet, SocketAddr)),
 	Dropping,
 	Opening,
 	Open,
@@ -29,6 +29,12 @@ pub(super) enum SessionState {
 impl SessionState {
 	pub(super) fn is_pending(&self) -> bool {
 		matches!(self, Self::ConclusionWait(_) | Self::AccessControlWait(_))
+	}
+
+	/// Whether its caller is remembered once it ends: it answered the caller, so a late copy
+	/// of the conclusion must not open it again. One that never answered can start over.
+	pub(super) fn retires(&self) -> bool {
+		matches!(self, Self::Open | Self::Rejecting(..))
 	}
 
 	pub(super) fn handle_packet(
@@ -48,9 +54,10 @@ impl SessionState {
 					*self = AccessControlWait(listen);
 					Action::RequestAccess(session_id, r)
 				}
-				ListenPacketOutcome::Reject(p, _) => {
-					*self = Rejecting(Some(p.clone()));
-					Action::RejectConnection(session_id, Some(p))
+				ListenPacketOutcome::Reject(p, r) => {
+					let reason = r.reason();
+					*self = Rejecting(reason, p.clone());
+					Action::RejectConnection(session_id, reason, p)
 				}
 				ListenPacketOutcome::NotHandled(listen, _) => {
 					*self = ConclusionWait(listen);
@@ -61,9 +68,9 @@ impl SessionState {
 				*self = AccessControlWait(listen);
 				Action::WaitForInput
 			}
-			Rejecting(reject) => {
-				*self = Rejecting(reject.clone());
-				Action::RejectConnection(session_id, reject)
+			Rejecting(reason, reject) => {
+				*self = Rejecting(reason, reject.clone());
+				Action::RejectConnection(session_id, reason, reject)
 			}
 			Opening => {
 				*self = Opening;
@@ -89,18 +96,19 @@ impl SessionState {
 					*self = Opening;
 					Action::OpenConnection(session_id, Box::new((Some(p), c)))
 				}
-				AccessControlOutcome::Reject(p, _) => {
-					*self = Rejecting(Some(p.clone()));
-					Action::RejectConnection(session_id, Some(p))
+				AccessControlOutcome::Reject(p, r) => {
+					let reason = r.reason();
+					*self = Rejecting(reason, p.clone());
+					Action::RejectConnection(session_id, reason, p)
 				}
 			},
 			ConclusionWait(listen) => {
 				*self = ConclusionWait(listen);
 				Action::WaitForInput
 			}
-			Rejecting(reject) => {
-				*self = Rejecting(reject.clone());
-				Action::RejectConnection(session_id, reject)
+			Rejecting(reason, reject) => {
+				*self = Rejecting(reason, reject.clone());
+				Action::RejectConnection(session_id, reason, reject)
 			}
 			// A verdict that outlived its handshake, now open again from the same address.
 			Opening => {

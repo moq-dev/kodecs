@@ -26,9 +26,10 @@ use crate::{
 	options::{PacketCount, PacketSize},
 	packet::{
 		Acknowledgement, CompressedLossList, ControlPacket, ControlTypes, DataEncryption, DataPacket, MsgNumber,
-		Packet, PacketLocation, SeqNumber, SocketId, TimeStamp,
+		Packet, PacketLocation, SeqNumber, ShakeType, SocketId, TimeStamp,
 	},
 	protocol::handshake::Handshake,
+	rng::Rng,
 	settings::{CipherSettings, ConnInitSettings, KeySettings, KeySize, MediaDirection, Passphrase},
 };
 
@@ -155,7 +156,7 @@ pub fn listener(data: &[u8]) -> bool {
 		..ConnInitSettings::default()
 	};
 	let mut now = start();
-	let mut listener = MultiplexListener::new(now, ([127, 0, 0, 1], 9001).into(), settings);
+	let mut listener = MultiplexListener::new(now, ([127, 0, 0, 1], 9001).into(), settings, &mut seeded());
 	let mut peers: HashMap<SocketAddr, Peer> = HashMap::new();
 	let mut opened = false;
 	for record in records(input) {
@@ -214,10 +215,17 @@ fn handle(listener: &mut MultiplexListener, peers: &mut HashMap<SocketAddr, Peer
 				input = Input::AccessResponse(Some((session, AccessControlResponse::Accepted(None))));
 				continue;
 			}
-			Action::RejectConnection(_, packet) => {
-				if let Some((packet, _)) = packet {
-					wire(&packet);
-				}
+			Action::RejectConnection(_, reason, (packet, _)) => {
+				wire(&packet);
+				// The reason a driver reads is the one the caller is told.
+				let Packet::Control(ControlPacket {
+					control_type: ControlTypes::Handshake(shake),
+					..
+				}) = &packet
+				else {
+					panic!("refused with {packet:?}, not a handshake");
+				};
+				assert_eq!(shake.shake_type, ShakeType::Rejection(reason));
 				Ok(())
 			}
 			Action::OpenConnection(session, opening) => {
@@ -299,6 +307,11 @@ fn peer() -> SocketAddr {
 	([127, 0, 0, 1], 9000).into()
 }
 
+/// The fixed source every fuzzed listener and connection draws from, so an input replays.
+pub(crate) fn seeded() -> rand::rngs::StdRng {
+	rand::SeedableRng::seed_from_u64(0)
+}
+
 pub(crate) fn start() -> Instant {
 	Instant::from_elapsed(Duration::from_secs(60))
 }
@@ -324,7 +337,6 @@ pub(crate) fn open_connection(encrypted: bool, init_seq_num: SeqNumber) -> Conne
 			socket_start_time: start(),
 			rtt: Duration::from_millis(100),
 			init_seq_num,
-			cipher: encrypted.then(|| CipherSettings::new_random(&key_settings(), &Default::default())),
 			max_payload_size: PacketSize(1316),
 			max_recv_payload_size: PacketSize(1456),
 			max_flow_size: PacketCount(8192),
@@ -338,6 +350,13 @@ pub(crate) fn open_connection(encrypted: bool, init_seq_num: SeqNumber) -> Conne
 			peer_idle_timeout: Duration::from_secs(5),
 			too_late_packet_drop: true,
 		},
+		cipher: encrypted.then(|| {
+			CipherSettings::new_random(
+				&key_settings(),
+				&Default::default(),
+				&mut Rng::from_source(&mut seeded()),
+			)
+		}),
 		handshake: Handshake::Connector,
 	}
 }

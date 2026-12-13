@@ -1,7 +1,7 @@
 [package]
 name = "kodecs-h264"
 version = "0.4.2"
-description = "H.264 bitstream parsing and writing (NAL units, SPS with VUI and HRD, PPS, and slice headers), a High profile decoder, and a Constrained Baseline intra encoder"
+description = "H.264 bitstream parsing and writing (NAL units, SPS with VUI and HRD, PPS, and slice headers), a High profile decoder, and a Constrained Baseline encoder"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 readme = "README.md"
 exclude = ["fuzz", "verify"]
@@ -12,8 +12,33 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["decode", "encode"]
+# The decoder; without it the crate is the syntax alone.
+decode = []
+# The encoder, which predicts and reconstructs with the decoder's kernels.
+encode = ["decode"]
+# Names the decoder's kernels, for this repository's conformance tests and benchmarks: the
+# `internals` module, which no semver promise covers. Off by default; it reads the encoder's CAVLC
+# writer, so it needs `encode`.
+internals = ["encode"]
+
 [dependencies]
 thiserror = "2"
+
+[dev-dependencies]
+# Itself with `internals`, which the kernel benchmarks read, so `swole` builds them unasked.
+kodecs-h264 = { path = ".", features = ["internals"] }
+# Exactly the release flake.nix pins for the swole CLI, which refuses any other harness.
+swole = "=0.1.1"
+
+[[bench]]
+name = "kernels"
+harness = false
+
+[[test]]
+name = "order"
+required-features = ["decode"]
 
 [lints]
 workspace = true

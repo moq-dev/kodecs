@@ -38,7 +38,3 @@ Implementation:
     `buffer_available == 0` recovery.
   - Add missing `ChunkSerializer` / `Handshake` / session media-frame
     throughput benches to `kodecs-rtmp/benches/`.
-
-## Required
-
-- [SRT DoS and correctness](/quest/m1/kodecs-srt-dos-and-correctness.md) - fixes state-machine, clock, and RNG determinism before simulation and interop
