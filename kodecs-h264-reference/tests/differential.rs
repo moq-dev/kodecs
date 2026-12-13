@@ -1,7 +1,7 @@
 //! The differential fuzz target over its checked-in corpus: kodecs-h264's test streams, linked as
 //! `tests/data`, and each input the fuzzer found failing, under `fuzz/regressions/differential/`.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use kodecs_h264_harness::in_scope;
 use kodecs_h264_harness::kodecs::Kodecs;
