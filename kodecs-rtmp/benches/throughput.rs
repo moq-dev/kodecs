@@ -61,7 +61,9 @@ struct Serializing {
 
 fn serializing(case: Chunking) -> Serializing {
 	let mut serializer = ChunkSerializer::new();
-	serializer.set_max_chunk_size(case.chunk, RtmpTimestamp::new(0)).unwrap();
+	serializer
+		.set_max_chunk_size(case.chunk, RtmpTimestamp::new(0))
+		.unwrap();
 	serializer.serialize(&video(case.length, 0), false, false).unwrap();
 	Serializing {
 		serializer,
