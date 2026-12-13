@@ -140,7 +140,11 @@ fn creation_fails_with_errno_at_fd_limit() {
 	}
 
 	let output = std::process::Command::new(std::env::current_exe().unwrap())
-		.args(["--exact", "channel::test::creation_fails_with_errno_at_fd_limit", "--nocapture"])
+		.args([
+			"--exact",
+			"channel::test::creation_fails_with_errno_at_fd_limit",
+			"--nocapture",
+		])
 		.env(CHILD, "1")
 		.output()
 		.unwrap();

@@ -69,9 +69,9 @@ use std::{
 	sync::{Arc, Mutex},
 };
 
+use crate::Error;
 use crate::loop_::{IoSource, Loop};
 use crate::spa;
-use crate::Error;
 use crate::spa::support::system::IoFlags;
 
 /// A receiver that has not been attached to a loop.
