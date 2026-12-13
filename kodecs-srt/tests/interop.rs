@@ -1,7 +1,7 @@
 //! Live interop over loopback UDP with libsrt's `srt-live-transmit` and FFmpeg: this crate's
 //! caller and listener, each sending and receiving, in the clear and under AES-128, 192, and
 //! 256 with keys rotated every few hundred packets, over IPv4 and IPv6, through a socket that
-//! that drops one datagram of media from each libsrt and FFmpeg sender ([`DROPPED`]) and can
+//! drops one datagram of media from each libsrt and FFmpeg sender ([`DROPPED`]) and can
 //! drop a share of all datagrams each way ([`LOSS`], none yet), plus stream id access control
 //! and the reasons each side gives for a refusal.
 //!

@@ -28,4 +28,8 @@ loopback, 200 ms latency, 0.1 ms RTT; every lossless case passes.
   dropped packet mid-stream is, which the interop tests now check). With no
   later packet the receiver can't see the gap, so recovery rests on libsrt's
   sender timer; find what keeps it from firing against our receiver.
+- Before turning loss on, have the receive tests watch `srt-live-transmit`'s
+  stderr from inside `transfer_until` instead of blocking in `Peer::wait_for`,
+  so the listener still answers a retransmitted conclusion request when its
+  response is lost.
 - Fix both at the root, then set `LOSS` back to 0.05 and drop its comment.
