@@ -33,9 +33,9 @@ pub enum ClientSessionEvent {
 	/// The server has accepted our request to publish video
 	PublishRequestAccepted,
 
-	/// The server rejected our request to play a stream key, with `_error` or an error-level
-	/// `onStatus` on the requested stream. The session deletes that stream and returns to
-	/// `Connected`.
+	/// The server rejected our request to play a stream key: with `_error` to its
+	/// `createStream`, leaving the session `Connected`, or with `_error` or an error-level
+	/// `onStatus` on the requested stream, which the session deletes, returning to `Connected`.
 	PlaybackRequestRejected {
 		/// The status object's `code`, such as `NetStream.Play.StreamNotFound`, or empty
 		/// when absent.
@@ -44,8 +44,9 @@ pub enum ClientSessionEvent {
 		description: String,
 	},
 
-	/// The server rejected our request to publish, with `_error` or an error-level `onStatus`
-	/// on the requested stream. The session deletes that stream and returns to `Connected`.
+	/// The server rejected our request to publish: with `_error` to its `createStream`,
+	/// leaving the session `Connected`, or with `_error` or an error-level `onStatus` on the
+	/// requested stream, which the session deletes, returning to `Connected`.
 	PublishRequestRejected {
 		/// The status object's `code`, such as `NetStream.Publish.BadName`, or empty
 		/// when absent.
@@ -53,6 +54,10 @@ pub enum ClientSessionEvent {
 		/// The status object's `description`, or empty when absent.
 		description: String,
 	},
+
+	/// The server sent `NetStream.Play.Complete` on the stream we are playing, so the session
+	/// deletes that stream and returns to `Connected`.
+	PlaybackFinished,
 
 	/// The server has sent over new metadata for the stream
 	StreamMetadataReceived {

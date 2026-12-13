@@ -18,10 +18,6 @@ pub enum ClientSessionError {
 		current_state: &'static str,
 	},
 
-	/// Encountered when the client requests a stream be created and the server rejects the command
-	#[error("An attempt to create a stream on the server failed")]
-	CreateStreamFailed,
-
 	/// A response to a `createStream` request should have a numeric as the first parameter
 	/// in the additional values property of the amf0 command.  This error is thrown if this is
 	/// not present.  Without a stream ID we have no way to know what stream to communicate with

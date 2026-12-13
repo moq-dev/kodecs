@@ -54,7 +54,8 @@ pub enum ServerSessionEvent {
 		mode: PublishMode,
 	},
 
-	/// The client is finished publishing on the specified stream key
+	/// The client is finished publishing on the specified stream key, or withdrew its publish
+	/// request before the application answered it
 	PublishStreamFinished {
 		/// The application name the connection was accepted for.
 		app_name: String,
@@ -131,7 +132,8 @@ pub enum ServerSessionEvent {
 		stream_id: u32,
 	},
 
-	/// The client is finished with playback of the specified stream
+	/// The client is finished with playback of the specified stream, or withdrew its play
+	/// request before the application answered it
 	PlayStreamFinished {
 		/// The application name the connection was accepted for.
 		app_name: String,
