@@ -1,6 +1,6 @@
 //! The even and odd stream encryption keys, wrapped into and out of key material.
 
-use std::fmt::Debug;
+use std::{collections::VecDeque, fmt::Debug};
 
 use zeroize::Zeroizing;
 
@@ -39,11 +39,13 @@ pub(crate) struct StreamEncryptionKeys {
 	kek: KeyEncryptionKey,
 	even_key: Option<StreamKey>,
 	odd_key: Option<StreamKey>,
-	/// The slot the last accepted refresh, or the first key material, filled. The peer sends
-	/// with that key until it announces the next one, so every later refresh carries it
-	/// unchanged and replaces only the other slot.
-	current: DataEncryption,
+	/// The keys refreshes replaced, newest last, which no later key material may put back.
+	retired: VecDeque<EncryptionKey>,
 }
+
+/// How many replaced keys a receiver remembers: key material replayed from further back gets
+/// through, which at libsrt's default of a refresh every 2^24 packets is hours of media.
+const RETIRED_KEYS: usize = 16;
 
 impl StreamEncryptionKeys {
 	pub(crate) fn new_random(passphrase: &Passphrase, key_size: KeySize, rng: &mut Rng) -> Self {
@@ -53,7 +55,7 @@ impl StreamEncryptionKeys {
 			salt,
 			even_key: Some(StreamKey::new(EncryptionKey::new_random(key_size, rng))),
 			odd_key: Some(StreamKey::new(EncryptionKey::new_random(key_size, rng))),
-			current: DataEncryption::Even,
+			retired: VecDeque::new(),
 		}
 	}
 
@@ -98,53 +100,48 @@ impl StreamEncryptionKeys {
 		let (salt, key_size) = Self::check(key_material)?;
 		let kek = KeyEncryptionKey::new(passphrase, key_size, &salt);
 		let (even_key, odd_key) = Self::unwrap_keys(&kek, key_material)?;
-		let current = if even_key.is_some() {
-			DataEncryption::Even
-		} else {
-			DataEncryption::Odd
-		};
 		Ok(StreamEncryptionKeys {
 			salt,
 			kek,
 			even_key: even_key.map(StreamKey::new),
 			odd_key: odd_key.map(StreamKey::new),
-			current,
+			retired: VecDeque::new(),
 		})
 	}
 
 	/// Takes the keys a key refresh carries, under the passphrase key the connection already
 	/// has, so a refresh costs an unwrap rather than a key derivation.
 	///
-	/// Only the refresh after the last one changes anything: it carries the key in use
-	/// unchanged and a new key for the other slot. Any other authentic key material, such as a
-	/// late copy of an older refresh, changes nothing but is still `Ok`, so the peer, which
-	/// retries until answered, hears back.
+	/// Each new key replaces its slot's, as libsrt's pre-announcement of the next key and its
+	/// later message with that key alone both do, so missing one still leaves the other to
+	/// install it. Key material that would put back a key a refresh replaced, such as a late
+	/// copy or a replay of an older refresh, changes nothing but is still `Ok`, so the peer,
+	/// which retries until answered, hears back.
 	pub(crate) fn refresh(&mut self, key_material: &KeyingMaterialMessage) -> Result<(), KeyMaterialError> {
-		use DataEncryption::*;
 		let (salt, key_size) = Self::check(key_material)?;
 		if salt != self.salt || key_size != self.key_size() {
 			return Err(KeyMaterialError::Rekeyed);
 		}
 		let (even, odd) = Self::unwrap_keys(&self.kek, key_material)?;
-		let (kept, next, next_slot) = match self.current {
-			Even => (even, odd, Odd),
-			Odd => (odd, even, Even),
-			None => unreachable!("a key is installed"),
-		};
-		let (Some(kept), Some(next)) = (kept, next) else {
-			return Ok(());
-		};
-		if self.get_key(self.current).map(StreamKey::key) != Some(&kept)
-			|| self.get_key(next_slot).map(StreamKey::key) == Some(&next)
+		if [&even, &odd]
+			.into_iter()
+			.flatten()
+			.any(|key| self.retired.contains(key))
 		{
 			return Ok(());
 		}
-		let slot = match next_slot {
-			Even => &mut self.even_key,
-			_ => &mut self.odd_key,
-		};
-		*slot = Some(StreamKey::new(next));
-		self.current = next_slot;
+		for (slot, key) in [(&mut self.even_key, even), (&mut self.odd_key, odd)] {
+			let Some(key) = key else { continue };
+			if slot.as_ref().map(StreamKey::key) == Some(&key) {
+				continue;
+			}
+			if let Some(replaced) = slot.replace(StreamKey::new(key)) {
+				if self.retired.len() == RETIRED_KEYS {
+					self.retired.pop_front();
+				}
+				self.retired.push_back(replaced.into_key());
+			}
+		}
 		Ok(())
 	}
 

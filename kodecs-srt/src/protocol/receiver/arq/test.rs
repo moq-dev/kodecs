@@ -32,7 +32,7 @@ fn handle_data_packet_with_loss() {
 		arq.pop_next_message(start.saturating_add(Duration::from_secs(10))),
 		Ok(None)
 	);
-	assert!(arq.is_flushed());
+	assert!(arq.is_drained());
 
 	assert_eq!(
 		arq.handle_data_packet(
@@ -47,7 +47,7 @@ fn handle_data_packet_with_loss() {
 			recovered: false
 		})
 	);
-	assert!(!arq.is_flushed());
+	assert!(!arq.is_drained());
 	assert_eq!(
 		arq.handle_data_packet(
 			start,
@@ -59,7 +59,7 @@ fn handle_data_packet_with_loss() {
 		Ok(ReceivedWithLoss((init_seq_num + 1..init_seq_num + 3).into()))
 	);
 
-	assert!(!arq.is_flushed());
+	assert!(!arq.is_drained());
 
 	assert_eq!(
 		arq.pop_next_message(start.saturating_add(Duration::from_secs(10))),
@@ -131,7 +131,7 @@ fn ack_event() {
 			recovered: false
 		})
 	);
-	assert!(!arq.is_flushed());
+	assert!(!arq.is_drained());
 }
 
 #[test]
@@ -164,18 +164,18 @@ fn ack2_packet() {
 		},
 	);
 	assert_eq!(arq.rtt.mean(), Rtt::default().mean());
-	assert!(!arq.is_flushed());
+	assert!(!arq.is_drained());
 
 	let rtt = arq.handle_ack2_packet(
 		start.saturating_add(Duration::from_millis(1)),
 		FullAckSeqNumber::INITIAL,
 	);
 	assert_ne!(rtt.map(|r| r.mean()), Some(Rtt::default().mean()));
-	assert!(!arq.is_flushed());
+	assert!(!arq.is_drained());
 }
 
 #[test]
-fn is_flushed() {
+fn is_drained() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(1);
 	let mut arq =
@@ -211,7 +211,7 @@ fn is_flushed() {
 
 	let now = start.saturating_add(Duration::from_secs(10));
 	assert_eq!(arq.pop_next_message(now), Ok(Some((start, Bytes::from(vec![0u8; 10])))));
-	assert!(arq.is_flushed());
+	assert!(arq.is_drained());
 }
 
 #[test]
@@ -348,31 +348,4 @@ fn link_capacity_estimate() {
 		data_seq_number += 1;
 	}
 	assert_eq!(link_capacity_estimate.calculate(), Some(1_000));
-}
-
-/// Releasing everything drains a receiver, but it is flushed only once the peer confirms an
-/// ACK of what it received, which it can't before any Full ACK.
-#[test]
-fn drained_before_any_full_ack_is_not_flushed() {
-	let start = Instant::ZERO;
-	let mut arq =
-		AutomaticRepeatRequestAlgorithm::new(start, Duration::from_secs(1), true, SeqNumber(1), PacketCount(8192));
-	assert!(arq.is_flushed(), "nothing received needs no ACK");
-	let _ = arq.handle_data_packet(
-		start,
-		DataPacket {
-			seq_number: SeqNumber(1),
-			message_loc: PacketLocation::ONLY,
-			..basic_pack()
-		},
-	);
-	let now = start.saturating_add(Duration::from_secs(2));
-	assert_matches!(arq.pop_next_message(now), Ok(Some(_)));
-	assert!(arq.is_drained());
-	assert!(!arq.is_flushed());
-
-	assert_matches!(arq.on_full_ack_event(now), Some(_));
-	assert!(!arq.is_flushed());
-	assert_matches!(arq.handle_ack2_packet(now, FullAckSeqNumber::INITIAL), Some(_));
-	assert!(arq.is_flushed());
 }

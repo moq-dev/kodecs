@@ -318,14 +318,13 @@ impl DuplexConnection {
 			self.receiver.has_loss().then(|| self.timers.next_nak()),
 			(self.receiver.arq.unacked_packet_count() > 0).then(|| self.timers.next_full_ack()),
 			self.timers.next_snd(busy),
-			// A due timeout makes the sender busy, so pacing then decides when it goes out.
-			(!busy).then(|| self.sender.next_rto()).flatten(),
+			// A due deadline makes the sender busy, so pacing then decides when it is served.
+			(!busy).then(|| self.sender.next_deadline(now)).flatten(),
 			next_message,
 			self.status.next_check(
 				now,
 				self.sender.is_flushed(),
 				self.receiver.is_drained(),
-				self.receiver.is_flushed(),
 				self.output.is_empty(),
 			),
 		];
@@ -394,6 +393,11 @@ impl DuplexConnection {
 			if !self.is_open() {
 				return now;
 			}
+			// Sending all it had idles the pacer now, so work queued before the next poll waits
+			// out the period instead of finding credit for it.
+			if !self.sender.has_packets_to_send(now, self.status.sender_deadline()) {
+				self.timers.check_snd(now, false);
+			}
 		}
 
 		if self
@@ -405,7 +409,7 @@ impl DuplexConnection {
 		if self.status.check_sender_shutdown(
 			now,
 			self.sender.is_flushed(),
-			self.receiver.is_flushed(),
+			self.receiver.is_drained(),
 			self.output.is_empty(),
 		) {
 			self.output.send_control(now, ControlTypes::Shutdown);

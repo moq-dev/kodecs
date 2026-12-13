@@ -292,28 +292,22 @@ fn a_restarted_caller_can_connect_before_the_previous_route_expires() {
 	assert_eq!(packet(&mut listener, now, first.clone()), Action::WaitForInput);
 	open(&mut listener, now, new);
 
-	// A replacement's replacement waits until the first caller's cookies expire, so the
-	// address never holds more than its session and one retired caller.
-	let third = |listener: &mut MultiplexListener, now| {
-		let cookie = induce_as(listener, now, (SocketId(17), SeqNumber(80)));
-		build_hs_pack(HandshakeControlInfo {
-			socket_id: SocketId(17),
-			init_seq_num: SeqNumber(80),
-			..test_conclusion(cookie)
-		})
-	};
-	let refused = third(&mut listener, now);
-	assert_eq!(packet(&mut listener, now, refused), Action::WaitForInput);
+	// A replacement's replacement is admitted at once, forgetting the first caller to keep the
+	// address to its session and one retired caller.
+	let cookie = induce_as(&mut listener, now, (SocketId(17), SeqNumber(80)));
+	let third = build_hs_pack(HandshakeControlInfo {
+		socket_id: SocketId(17),
+		init_seq_num: SeqNumber(80),
+		..test_conclusion(cookie)
+	});
+	assert_matches!(packet(&mut listener, now, third), Action::RequestAccess(..));
 	listener.assert_bounded(now);
-	let later = now.saturating_add(2 * COOKIE_BUCKET);
-	let admitted = third(&mut listener, later);
-	assert_matches!(packet(&mut listener, later, admitted), Action::RequestAccess(..));
-	assert_eq!(packet(&mut listener, later, first), Action::WaitForInput);
-	listener.assert_bounded(later);
+	assert_eq!(listener.retired.values().flatten().count(), 1);
 }
 
-/// Callers that conclude and are refused, each under a new identity from one address, cost
-/// that address no more memory than [`CALLERS_PER_ADDRESS`], however many there are.
+/// Callers that conclude and are refused, each under a new identity from one address, are all
+/// heard, and cost that address no more memory than [`CALLERS_PER_ADDRESS`], however many there
+/// are.
 #[test]
 fn refused_callers_from_one_address_stay_bounded() {
 	let now = start();
@@ -340,8 +334,8 @@ fn refused_callers_from_one_address_stay_bounded() {
 		}
 		listener.assert_bounded(now);
 	}
-	assert_eq!(admitted, CALLERS_PER_ADDRESS);
-	assert_eq!(listener.retired.values().flatten().count(), 1);
+	assert_eq!(admitted, 100);
+	assert_eq!(listener.retired.values().flatten().count(), CALLERS_PER_ADDRESS - 1);
 }
 
 /// A restart's cookie doesn't depend on the session it replaces, so it still opens a session

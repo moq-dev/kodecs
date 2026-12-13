@@ -24,10 +24,11 @@ impl Rtt {
 		(mean >= TimeSpan::ZERO && variance >= TimeSpan::ZERO).then_some(Self { mean, variance })
 	}
 
-	/// The estimate before any sample: libsrt's, a mean of the handshake's `rtt` and half that
-	/// as its variance.
+	/// The estimate before any sample: a mean of the handshake's `rtt` and half that as its
+	/// variance, as libsrt's. A caller's measurement spans its retries and the listener's
+	/// access control, so the mean is at most libsrt's initial 100 ms.
 	pub(crate) fn initial(rtt: Duration) -> Self {
-		let mean = TimeSpan::saturating_from(rtt);
+		let mean = TimeSpan::saturating_from(rtt.min(Duration::from_millis(100)));
 		Self {
 			mean,
 			variance: mean / 2,

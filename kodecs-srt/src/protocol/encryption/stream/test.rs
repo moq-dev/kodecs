@@ -19,7 +19,7 @@ fn wrap_keys() {
 		salt: salt_,
 		odd_key: None,
 		even_key: key(b"\r\xab\xc8n/2\xb4\xa7\xb9\xbb\xa2\xf31*\xe4\""),
-		current: DataEncryption::Even,
+		retired: VecDeque::new(),
 	};
 
 	let expected_wrapped_keys = b"31ea\x11\xe8\xb0P\xfe\x99\x9f\xd5h\xc2b\xfb\x1a3\xcc\xc8\x9cNw\xca";
@@ -195,4 +195,43 @@ fn refreshes_advance_one_rotation_at_a_time() {
 	};
 	assert_eq!(receiver.refresh(&current), Ok(()));
 	assert_eq!(receiver.wrap(), sender.wrap());
+}
+
+/// A receiver that missed libsrt's pre-announcement of the next key still installs it from the
+/// key material libsrt sends with that key alone once it switches, and a replay of the missed
+/// pre-announcement after a later rotation can't put the replaced key back.
+#[test]
+fn a_missed_refresh_is_repaired_by_the_next_key_alone() {
+	let pass = passphrase("password123");
+	let mut sender = StreamEncryptionKeys::new_random(&pass, KeySize::AES128, &mut test_rng());
+	let mut receiver = sender.peer(&pass);
+	let alone = |keys: &StreamEncryptionKeys, slot: DataEncryption| {
+		let peer = keys.peer(&pass);
+		let (even_key, odd_key) = match slot {
+			DataEncryption::Even => (peer.even_key, None),
+			_ => (None, peer.odd_key),
+		};
+		StreamEncryptionKeys {
+			even_key,
+			odd_key,
+			..keys.peer(&pass)
+		}
+		.wrap()
+		.unwrap()
+	};
+
+	let missed = sender
+		.commission_next_key(DataEncryption::Even, &mut test_rng())
+		.unwrap();
+	assert_ne!(receiver.wrap(), sender.wrap(), "the pre-announcement was lost");
+	assert_eq!(receiver.refresh(&alone(&sender, DataEncryption::Odd)), Ok(()));
+	assert_eq!(receiver.wrap(), sender.wrap(), "the switched-to key installed");
+
+	let next = sender
+		.commission_next_key(DataEncryption::Odd, &mut test_rng())
+		.unwrap();
+	assert_eq!(receiver.refresh(&next), Ok(()));
+	assert_eq!(receiver.wrap(), sender.wrap());
+	assert_eq!(receiver.refresh(&missed), Ok(()), "a replay is still answered");
+	assert_eq!(receiver.wrap(), sender.wrap(), "but puts back no replaced key");
 }

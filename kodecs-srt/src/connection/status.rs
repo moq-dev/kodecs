@@ -73,14 +73,13 @@ impl ConnectionStatus {
 		now: Instant,
 		send_buffer_flushed: bool,
 		receive_buffer_drained: bool,
-		receive_buffer_flushed: bool,
 		output_empty: bool,
 	) -> Option<Instant> {
 		let sender = match self.sender {
 			SenderStatus::Shutdown(_) | SenderStatus::Drain(_) if send_buffer_flushed && output_empty => Some(now),
 			SenderStatus::Shutdown(deadline) | SenderStatus::Drain(deadline) => Some(deadline),
 			SenderStatus::Closed
-				if matches!(self.connection, LinkStatus::Open) && receive_buffer_flushed && output_empty =>
+				if matches!(self.connection, LinkStatus::Open) && receive_buffer_drained && output_empty =>
 			{
 				Some(now)
 			}
@@ -139,11 +138,13 @@ impl ConnectionStatus {
 		}
 	}
 
+	/// Moves the sender through shutdown, and closes the connection once it is closed and the
+	/// receiver released what it holds. A peer stops on our SHUTDOWN, so no ACK2 is awaited.
 	pub(crate) fn check_sender_shutdown(
 		&mut self,
 		now: Instant,
 		send_buffer_flushed: bool,
-		receive_buffer_flushed: bool,
+		receive_buffer_drained: bool,
 		output_empty: bool,
 	) -> bool {
 		let result = match self.sender {
@@ -159,8 +160,8 @@ impl ConnectionStatus {
 			}
 			_ => false,
 		};
-		if matches!(self.sender, SenderStatus::Closed) && receive_buffer_flushed && output_empty {
-			info!("sender closed and receiver flushed, socket is closed");
+		if matches!(self.sender, SenderStatus::Closed) && receive_buffer_drained && output_empty {
+			info!("sender closed and receiver drained, socket is closed");
 			self.connection = LinkStatus::Closed;
 		}
 		result

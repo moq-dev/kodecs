@@ -632,3 +632,37 @@ fn loss_then_fill_buffer() {
 
 	buffer.send_next_lost_packet(now);
 }
+
+/// Behind a full flow window, the oldest packet still drops once too late, and a peer's huge
+/// RTT delays its retransmission no longer than the peer may stay idle.
+#[test]
+fn late_packets_drop_behind_a_full_window() {
+	use SenderAction::*;
+	let settings = new_settings();
+	let mut buffer = SendBuffer::new(&settings, None);
+	// What a Full ACK at the wire's limit reports.
+	let longest = TimeSpan::from_micros(i32::MAX);
+	buffer.rtt = Rtt::new(longest, longest).unwrap();
+	for n in 0..2 {
+		buffer.push_data(test_data_packet(n, false)).unwrap();
+	}
+	assert_eq!(
+		buffer.next_snd_actions(Instant::ZERO, 1, None).next(),
+		Some(send_data_packet(0))
+	);
+	buffer.apply_credit(SeqNumber(0), 1);
+	assert!(buffer.flow_window_exceeded());
+	let rto = buffer.rto_queue.peek().map(|(_, Reverse((rto, _)))| *rto);
+	assert_eq!(rto, Some(at(settings.peer_idle_timeout)), "capped");
+
+	// 125% of the 2 s latency, a microsecond past which packet 0 is too late.
+	let expiry = at(TSBPD + TSBPD / 4 + Duration::from_micros(1));
+	assert_eq!(buffer.next_deadline(Instant::ZERO), Some(expiry));
+	assert!(!buffer.has_packets_to_send(at(TSBPD + TSBPD / 4), None));
+	assert!(buffer.has_packets_to_send(expiry, None));
+	assert_eq!(
+		buffer.next_snd_actions(expiry, 1, None).next(),
+		// Packet 1 shares packet 0's message.
+		Some(Drop(SeqNumber(0)..SeqNumber(2), wire(2)))
+	);
+}

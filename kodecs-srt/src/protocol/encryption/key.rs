@@ -173,6 +173,10 @@ impl StreamKey {
 		&self.key
 	}
 
+	pub(crate) fn into_key(self) -> EncryptionKey {
+		self.key
+	}
+
 	/// Applies the AES-CTR keystream at `iv` to `data`, which encrypts and decrypts alike.
 	pub(crate) fn apply(&self, iv: &StreamInitializationVector, data: &mut [u8]) {
 		let iv = iv.as_bytes().into();

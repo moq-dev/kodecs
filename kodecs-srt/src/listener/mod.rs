@@ -30,8 +30,8 @@ pub use statistics::*;
 const COOKIE_BUCKET: Duration = Duration::from_secs(60);
 
 /// The callers one address can hold memory for: its live session, which retires once it ends,
-/// plus the retired caller of the session it replaced. A conclusion that would need more waits
-/// for the oldest retired caller's cookies to expire, at most two cookie buckets.
+/// plus the retired caller of the session it replaced. A conclusion that would need more evicts
+/// the oldest retired caller.
 const CALLERS_PER_ADDRESS: usize = 2;
 
 /// Accepts many SRT callers on one socket, demultiplexing them by remote address.
@@ -189,12 +189,15 @@ impl MultiplexListener {
 					self.stats.rx_unsolicited += 1;
 					return Action::WaitForInput;
 				}
-				// Admit it only if the callers this address is remembered for, including the
-				// one it replaces and its own, fit.
-				let callers = retired.len() + usize::from(replaced.is_some_and(|s| s.state.retires())) + 1;
-				if callers > CALLERS_PER_ADDRESS {
-					self.stats.rx_unsolicited += 1;
-					return Action::WaitForInput;
+				// The address keeps its callers within bounds by forgetting its oldest retired
+				// ones, whose late conclusions could then open a session again, rather than
+				// refusing a caller that restarted again from the same port.
+				let keep = CALLERS_PER_ADDRESS - 1 - usize::from(replaced.is_some_and(|s| s.state.retires()));
+				if let Some(retired) = self.retired.get_mut(&from) {
+					retired.drain(..retired.len().saturating_sub(keep));
+					if retired.is_empty() {
+						self.retired.remove(&from);
+					}
 				}
 				let cookie = shake.syn_cookie;
 				let cookie_expiry = self.start_time.saturating_add(

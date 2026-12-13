@@ -235,12 +235,6 @@ impl AutomaticRepeatRequestAlgorithm {
 		self.receive_buffer.is_empty()
 	}
 
-	/// Whether it is drained and the peer confirmed the ACK of everything received, so it has
-	/// nothing left to retransmit to us.
-	pub(crate) fn is_flushed(&self) -> bool {
-		self.is_drained() && self.ack_history_window.is_finished(self.receive_buffer.next_ack_dsn())
-	}
-
 	/// Whether a packet is missing, which the NAK timer reports.
 	pub(crate) fn has_loss(&self) -> bool {
 		self.receive_buffer.has_loss()

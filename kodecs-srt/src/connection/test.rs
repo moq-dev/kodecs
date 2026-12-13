@@ -564,3 +564,57 @@ fn a_nak_fits_the_negotiated_segment() {
 	}
 	assert_eq!(reported, 1456 / 4, "one full NAK this period");
 }
+
+/// A connection that received media and then ends its own stream closes once the application
+/// takes that media: the peer stops on our SHUTDOWN, so no ACK2 for it ever comes.
+#[test]
+fn closing_after_receiving_awaits_no_ack2() {
+	let start = Instant::ZERO;
+	let mut c = DuplexConnection::new(new_connection(start));
+	c.handle_packet_input(start, Ok(media(SeqNumber(0), b"last")));
+
+	let mut now = start;
+	let mut input = Input::Data(None);
+	let mut released = false;
+	loop {
+		match c.handle_input(now, input) {
+			Close => break,
+			ReleaseData(_) => {
+				released = true;
+				input = Input::DataReleased;
+			}
+			SendPacket(_) => input = Input::PacketSent,
+			WaitForData(wait) => {
+				now = now.saturating_add(wait);
+				input = Input::Timer;
+			}
+			action => panic!("{action:?}"),
+		}
+	}
+	assert!(released);
+	assert_eq!(now, start.saturating_add(TSBPD), "closed as the media is released");
+}
+
+/// A driver that drains `next_packet` without reporting `PacketSent` still paces: the pacer
+/// idles once it has sent all it had, so a frame queued later doesn't find credit for the idle
+/// periods in between.
+#[test]
+fn a_split_driver_keeps_pacing_after_idling() {
+	let start = Instant::ZERO;
+	let mut c = DuplexConnection::new(new_connection(start));
+	let sent = |c: &mut DuplexConnection, now: Instant| {
+		c.check_timers(now);
+		std::iter::from_fn(|| c.next_packet(now))
+			.filter(|(p, _)| matches!(p, Data(_)))
+			.count()
+	};
+	c.handle_data_input(start, Some((start, Bytes::from_static(b"first"))));
+	assert_eq!(sent(&mut c, start.saturating_add(SND)), 1);
+
+	let frame = start.saturating_add(11 * SND);
+	for _ in 0..10 {
+		c.handle_data_input(frame, Some((frame, Bytes::from_static(b"frame"))));
+	}
+	assert_eq!(sent(&mut c, frame), 1, "one period's worth");
+	assert_eq!(sent(&mut c, frame.saturating_add(SND)), 1);
+}

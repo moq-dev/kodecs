@@ -47,6 +47,8 @@ pub(super) struct SendBuffer {
 	// half their space.
 	lost_list: BTreeSet<u64>,
 	rtt: Rtt,
+	/// The longest retransmission timeout, whatever RTT the peer reports.
+	max_rto: Duration,
 	/// Each sent packet's retransmission deadline on the driver's clock, by ordinal.
 	rto_queue: KeyedPriorityQueue<u64, Reverse<(Instant, u64)>>,
 }
@@ -84,6 +86,7 @@ impl SendBuffer {
 				)
 			}),
 			rtt: Rtt::initial(settings.rtt),
+			max_rto: settings.peer_idle_timeout,
 			rto_queue: Default::default(),
 		}
 	}
@@ -114,19 +117,30 @@ impl SendBuffer {
 	}
 
 	/// Whether the pacing timer has work at `now`: a lost packet, a new one the flow window
-	/// lets out, a retransmission timeout that has passed, or the closing retry of the last
-	/// packet before the sender's drain `deadline`. Behind a full window only an ACK or a
-	/// retransmission timeout changes anything; [`next_rto`](Self::next_rto) wakes for the latter.
+	/// lets out, a retransmission timeout or late packet drop that has come due, or the closing
+	/// retry of the last packet before the sender's drain `deadline`. Behind a full window only
+	/// an ACK or one of those deadlines changes anything; [`next_deadline`](Self::next_deadline)
+	/// wakes for the latter.
 	pub(super) fn has_packets_to_send(&self, now: Instant, deadline: Option<Instant>) -> bool {
 		!self.lost_list.is_empty()
 			|| (self.get(self.next_send).is_some() && !self.flow_window_exceeded())
-			|| self.next_rto().is_some_and(|rto| rto <= now)
+			|| self.next_deadline(now).is_some_and(|due| due <= now)
 			|| deadline.is_some_and(|deadline| self.tail_retry(deadline).is_some())
 	}
 
-	/// The earliest retransmission timeout.
-	pub(super) fn next_rto(&self) -> Option<Instant> {
-		self.rto_queue.peek().map(|(_, Reverse((rto, _)))| *rto)
+	/// The earliest retransmission timeout or late packet drop, whatever the flow window.
+	pub(super) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+		let rto = self.rto_queue.peek().map(|(_, Reverse((rto, _)))| *rto);
+		[rto, self.next_drop(now)].into_iter().flatten().min()
+	}
+
+	/// When the oldest packet becomes too late to deliver: a microsecond past its latency
+	/// window, measured from `now` on the wrapping timestamp clock as the drop itself is.
+	fn next_drop(&self, now: Instant) -> Option<Instant> {
+		let window = self.latency_window?;
+		let front = self.buffer.front()?;
+		let remaining = (front.packet.timestamp + window) - self.time_base.timestamp_from(now);
+		Some(now + remaining + TimeSpan::from_micros(1))
 	}
 
 	pub(super) fn duration(&self) -> Duration {
@@ -323,6 +337,9 @@ impl SendBuffer {
 			Ok(0) | Err(_) => base,
 			Ok(count) => base.saturating_mul(count).saturating_add(Timers::SYN),
 		};
+		// The peer reports the RTT, so however long it claims, a lost packet is resent before
+		// the peer could have gone idle.
+		let rto = rto.min(self.max_rto);
 		let _ = self
 			.rto_queue
 			.push(entry.ordinal, Reverse((now.saturating_add(rto), entry.ordinal)));

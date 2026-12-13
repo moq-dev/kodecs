@@ -32,10 +32,12 @@ impl Debug for Rng {
 	}
 }
 
-/// A generator with a fresh fixed seed per call, so tests replay yet draw distinct keys.
+/// A generator with a fresh fixed seed per call, so a test draws distinct keys yet replays: the
+/// seeds count per thread, and the test harness runs each test on its own.
 #[cfg(test)]
 pub(crate) fn test_rng() -> Rng {
-	use std::sync::atomic::{AtomicU64, Ordering};
-	static SEED: AtomicU64 = AtomicU64::new(0);
-	Rng(StdRng::seed_from_u64(SEED.fetch_add(1, Ordering::Relaxed)))
+	thread_local! {
+		static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+	}
+	Rng(StdRng::seed_from_u64(SEED.replace(SEED.get() + 1)))
 }

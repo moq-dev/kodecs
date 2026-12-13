@@ -86,11 +86,6 @@ impl Receiver {
 		self.arq.is_drained()
 	}
 
-	/// Whether every received packet has been released and the peer confirmed the final ACK.
-	pub(crate) fn is_flushed(&self) -> bool {
-		self.arq.is_flushed()
-	}
-
 	pub(crate) fn has_loss(&self) -> bool {
 		self.arq.has_loss()
 	}

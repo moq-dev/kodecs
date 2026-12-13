@@ -52,9 +52,10 @@ impl Sender {
 		self.send_buffer.has_packets_to_send(now, deadline)
 	}
 
-	/// The earliest retransmission timeout, which the pacing timer serves once it passes.
-	pub(crate) fn next_rto(&self) -> Option<Instant> {
-		self.send_buffer.next_rto()
+	/// The earliest retransmission timeout or late packet drop, which the pacing timer serves
+	/// once it passes.
+	pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+		self.send_buffer.next_deadline(now)
 	}
 
 	pub(crate) fn tx_buffered_time(&self) -> Duration {

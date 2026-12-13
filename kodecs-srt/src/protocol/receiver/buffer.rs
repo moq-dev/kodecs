@@ -359,18 +359,24 @@ impl ReceiveBuffer {
 			}
 		}
 
-		let mut lost = Vec::new();
+		let mut ranges = Vec::with_capacity(runs.len());
 		for run in runs {
+			let mut first = None;
+			let mut last = None;
 			for packet in self.buffer.range_mut(run) {
-				let lost_packet = packet
+				let lost = packet
 					.lost_ready_for_feedback_mut(now, rtt_mean)
 					.expect("a run is ready for feedback");
-				lost_packet.k = lost_packet.k.saturating_add(1);
-				lost_packet.feedback_time = now;
-				lost.push(lost_packet.data_sequence_number);
+				lost.k = lost.k.saturating_add(1);
+				lost.feedback_time = now;
+				first.get_or_insert(lost.data_sequence_number);
+				last = Some(lost.data_sequence_number);
+			}
+			if let (Some(first), Some(last)) = (first, last) {
+				ranges.push(first..last + 1);
 			}
 		}
-		CompressedLossList::try_from_iter(lost.into_iter())
+		CompressedLossList::try_from_ranges(ranges)
 	}
 
 	/// Returns how many packets were actually dropped

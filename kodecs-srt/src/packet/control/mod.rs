@@ -901,6 +901,16 @@ impl CompressedLossList {
 		}
 	}
 
+	/// The loss list of consecutive `ranges`, each an entry or a two-entry range.
+	pub(crate) fn try_from_ranges(ranges: impl IntoIterator<Item = Range<SeqNumber>>) -> Option<CompressedLossList> {
+		let list: Vec<u32> = ranges
+			.into_iter()
+			.filter_map(Self::try_from_range)
+			.flat_map(|range| range.0)
+			.collect();
+		(!list.is_empty()).then_some(CompressedLossList(list))
+	}
+
 	pub(crate) fn iter_compressed(&self) -> impl Iterator<Item = u32> + '_ {
 		self.0.iter().copied()
 	}

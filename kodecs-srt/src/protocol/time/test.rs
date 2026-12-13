@@ -85,6 +85,8 @@ fn timers() {
 #[test]
 fn the_handshake_rtt_sets_the_nak_period() {
 	let rtt = Rtt::initial(Duration::from_millis(100));
+	// A handshake slowed by retries or access control seeds no longer an estimate.
+	assert_eq!(Rtt::initial(Duration::from_secs(2)), rtt);
 	let timers = Timers::new(Instant::ZERO, Duration::MAX, Duration::from_secs(5), &rtt);
 	// (100 + 4 * 50) / 2
 	assert_eq!(timers.next_nak(), Instant::from_elapsed(Duration::from_millis(150)));
