@@ -394,7 +394,7 @@ impl History for Model {
 fn conforming(decoded: &[Decoded], sequence: usize) -> bool {
 	let pocs: Vec<i32> = decoded
 		.iter()
-		.filter(|d| d.sequence == sequence)
+		.filter(|d| d.sequence == sequence && d.fate != Fate::Refused)
 		.map(|d| d.poc)
 		.collect();
 	pocs.iter()

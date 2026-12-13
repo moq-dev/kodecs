@@ -85,19 +85,19 @@ struct Observation {
 	store_refused: bool,
 }
 
-struct Driver {
-	sps: Sps,
+struct Driver<'a> {
+	sps: &'a Sps,
 	obs: Observation,
 	sequence: usize,
 }
 
-impl Driver {
+impl Driver<'_> {
 	/// Checks `output_overdue` against the number of pictures waiting for output, which with no
 	/// latency limit is all that makes output overdue, and once bumping has `settled`, that none is.
 	fn check_overdue(&mut self, settled: bool) {
 		let dpb = &self.obs.dpb;
 		let waiting = dpb.pictures().filter(|pic| pic.needed_for_output).count();
-		let overdue = dpb.output_overdue(&self.sps);
+		let overdue = dpb.output_overdue(self.sps);
 		self.obs.overdue |= overdue != (waiting > usize::from(MAX_NUM_REORDER)) || (settled && overdue);
 	}
 
@@ -185,7 +185,7 @@ impl Driver {
 				let dpb = &mut self.obs.dpb;
 				dpb.remove_unused();
 				let full = dpb.entries().len() >= MAX_NUM_PICS;
-				while dpb.needs_bumping(&self.sps) {
+				while dpb.needs_bumping(self.sps) {
 					let Some(entry) = dpb.bump(false) else {
 						break;
 					};
@@ -207,7 +207,7 @@ impl Driver {
 		self.obs.store_refused |= dpb.store_picture(Rc::new(RefCell::new(pic)), handle).is_err();
 		self.check_overdue(false);
 		let dpb = &mut self.obs.dpb;
-		while dpb.needs_additional_bumping(&self.sps) {
+		while dpb.needs_additional_bumping(self.sps) {
 			let Some(entry) = dpb.bump(false) else {
 				break;
 			};
@@ -224,7 +224,10 @@ impl Driver {
 	}
 }
 
-struct Model;
+/// The search, over an SPS with `MAX_NUM_PICS` and `MAX_NUM_REORDER`.
+struct Model {
+	sps: Sps,
+}
 
 impl History for Model {
 	type Event = Event;
@@ -254,13 +257,10 @@ impl History for Model {
 	}
 
 	fn replay(&self, history: &[Event]) -> Result<Observation, Disabled> {
-		let mut sps = Sps::default();
-		sps.max_dec_pic_buffering_minus1[0] = (MAX_NUM_PICS - 1) as u8;
-		sps.max_num_reorder_pics[0] = MAX_NUM_REORDER;
 		let mut dpb = Dpb::default();
 		dpb.set_max_num_pics(MAX_NUM_PICS);
 		let mut driver = Driver {
-			sps,
+			sps: &self.sps,
 			obs: Observation {
 				dpb,
 				decoded: Vec::new(),
@@ -355,7 +355,10 @@ fn conforming(decoded: &[Decoded], sequence: usize) -> bool {
 #[test]
 #[cfg_attr(miri, ignore = "replays hundreds of thousands of histories through safe code")]
 fn history() {
-	if let Err(err) = klaw::history(Model, 6)
+	let mut sps = Sps::default();
+	sps.max_dec_pic_buffering_minus1[0] = (MAX_NUM_PICS - 1) as u8;
+	sps.max_num_reorder_pics[0] = MAX_NUM_REORDER;
+	if let Err(err) = klaw::history(Model { sps }, 6)
 		.cover("bumped_full", |_, obs| obs.bumped_full)
 		.cover("long_term_replaced", |_, obs| obs.long_term_replaced)
 		.cover("drained", |_, obs| obs.drained)
