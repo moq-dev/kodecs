@@ -15,17 +15,17 @@ libopus 1.6.1 bit for bit, final ranges (`OPUS_GET_FINAL_RANGE`) included.
 
 `just test` runs:
 
-- `tests/decode.rs`: kodecs-opus decodes the streams moq-audio's encoder produces (SILK,
-  hybrid, CELT; mono, stereo, 5.1, 7.1; DTX; 2.5, 10, 20, 40, and 60 ms) exactly as C libopus
-  1.6.1 does, at every output rate, clean, through isolated, burst, long, and leading losses,
-  across a reset, and with negative, positive, and extreme output gains, and its final range
-  after every packet matches the encoder's.
+- `tests/decode.rs`: kodecs-opus decodes mono and stereo streams plus 5.1 and 7.1 streams
+  that only C libopus encodes here. The cases cover SILK, hybrid, CELT, DTX, and packets
+  of 2.5, 10, 20, 40, and 60 ms. Samples match C libopus 1.6.1 at every output rate,
+  through isolated, burst, long, and leading losses, across a reset, and with a range of
+  output gains. On the clean stream each packet's final range matches the encoder's.
 - `tests/decode_edges.rs`: invalid rates, mappings, buffers, and packets fail alike;
   concealment past 120 ms matches; every self-delimited framing of a multistream packet's
   first stream parses alike; and truncated, corrupted, duration-mismatched, and random 5.1 and
   7.1 packets decode alike, silent channels included, at 8, 16, and 48 kHz.
-- `tests/encode.rs`: kodecs-opus encodes moq-audio's settings into the same packets, with the
-  same final ranges, as C libopus 1.6.1.
+- `tests/encode.rs`: the mono and stereo cases produce the same packets and final ranges
+  in kodecs-opus and C libopus 1.6.1.
 - `tests/encode_controls.rs`: bitrate, signal, and DTX changes mid-stream, invalid bitrates
   among them, code the same packets with the same `OPUS_GET_BITRATE`, `OPUS_GET_IN_DTX`, and
   `OPUS_GET_LOOKAHEAD`; pure tones, impulses, noise, a DC offset, and hard-panned and
