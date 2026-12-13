@@ -1534,7 +1534,6 @@ pub type v4l2_mpeg_video_frame_skip_mode = ::std::os::raw::c_uint;
 pub const v4l2_mpeg_video_av1_profile_V4L2_MPEG_VIDEO_AV1_PROFILE_MAIN: v4l2_mpeg_video_av1_profile = 0;
 pub const v4l2_mpeg_video_av1_profile_V4L2_MPEG_VIDEO_AV1_PROFILE_HIGH: v4l2_mpeg_video_av1_profile = 1;
 pub const v4l2_mpeg_video_av1_profile_V4L2_MPEG_VIDEO_AV1_PROFILE_PROFESSIONAL: v4l2_mpeg_video_av1_profile = 2;
-#[doc = " enum v4l2_mpeg_video_av1_profile - AV1 profiles\n\n @V4L2_MPEG_VIDEO_AV1_PROFILE_MAIN: compliant decoders must be able to decode\n streams with seq_profile equal to 0.\n @V4L2_MPEG_VIDEO_AV1_PROFILE_HIGH: compliant decoders must be able to decode\n streams with seq_profile equal less than or equal to 1.\n @V4L2_MPEG_VIDEO_AV1_PROFILE_PROFESSIONAL: compliant decoders must be able to\n decode streams with seq_profile less than or equal to 2.\n\n Conveys the highest profile a decoder can work with."]
 pub type v4l2_mpeg_video_av1_profile = ::std::os::raw::c_uint;
 pub const v4l2_mpeg_video_av1_level_V4L2_MPEG_VIDEO_AV1_LEVEL_2_0: v4l2_mpeg_video_av1_level = 0;
 pub const v4l2_mpeg_video_av1_level_V4L2_MPEG_VIDEO_AV1_LEVEL_2_1: v4l2_mpeg_video_av1_level = 1;
@@ -1560,7 +1559,6 @@ pub const v4l2_mpeg_video_av1_level_V4L2_MPEG_VIDEO_AV1_LEVEL_7_0: v4l2_mpeg_vid
 pub const v4l2_mpeg_video_av1_level_V4L2_MPEG_VIDEO_AV1_LEVEL_7_1: v4l2_mpeg_video_av1_level = 21;
 pub const v4l2_mpeg_video_av1_level_V4L2_MPEG_VIDEO_AV1_LEVEL_7_2: v4l2_mpeg_video_av1_level = 22;
 pub const v4l2_mpeg_video_av1_level_V4L2_MPEG_VIDEO_AV1_LEVEL_7_3: v4l2_mpeg_video_av1_level = 23;
-#[doc = " enum v4l2_mpeg_video_av1_level - AV1 levels\n\n @V4L2_MPEG_VIDEO_AV1_LEVEL_2_0: Level 2.0.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_2_1: Level 2.1.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_2_2: Level 2.2.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_2_3: Level 2.3.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_3_0: Level 3.0.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_3_1: Level 3.1.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_3_2: Level 3.2.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_3_3: Level 3.3.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_4_0: Level 4.0.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_4_1: Level 4.1.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_4_2: Level 4.2.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_4_3: Level 4.3.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_5_0: Level 5.0.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_5_1: Level 5.1.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_5_2: Level 5.2.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_5_3: Level 5.3.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_6_0: Level 6.0.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_6_1: Level 6.1.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_6_2: Level 6.2.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_6_3: Level 6.3.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_7_0: Level 7.0.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_7_1: Level 7.1.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_7_2: Level 7.2.\n @V4L2_MPEG_VIDEO_AV1_LEVEL_7_3: Level 7.3.\n\n Conveys the highest level a decoder can work with."]
 pub type v4l2_mpeg_video_av1_level = ::std::os::raw::c_uint;
 pub const v4l2_mpeg_cx2341x_video_spatial_filter_mode_V4L2_MPEG_CX2341X_VIDEO_SPATIAL_FILTER_MODE_MANUAL:
 	v4l2_mpeg_cx2341x_video_spatial_filter_mode = 0;
@@ -1698,13 +1696,10 @@ pub const v4l2_stateless_h264_decode_mode_V4L2_STATELESS_H264_DECODE_MODE_SLICE_
 	0;
 pub const v4l2_stateless_h264_decode_mode_V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED: v4l2_stateless_h264_decode_mode =
 	1;
-#[doc = " enum v4l2_stateless_h264_decode_mode - Decoding mode\n\n @V4L2_STATELESS_H264_DECODE_MODE_SLICE_BASED: indicates that decoding\n is performed one slice at a time. In this mode,\n V4L2_CID_STATELESS_H264_SLICE_PARAMS must contain the parsed slice\n parameters and the OUTPUT buffer must contain a single slice.\n V4L2_BUF_CAP_SUPPORTS_M2M_HOLD_CAPTURE_BUF feature is used\n in order to support multislice frames.\n @V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED: indicates that\n decoding is performed per frame. The OUTPUT buffer must contain\n all slices and also both fields. This mode is typically supported\n by device drivers that are able to parse the slice(s) header(s)\n in hardware. When this mode is selected,\n V4L2_CID_STATELESS_H264_SLICE_PARAMS is not used."]
 pub type v4l2_stateless_h264_decode_mode = ::std::os::raw::c_uint;
 pub const v4l2_stateless_h264_start_code_V4L2_STATELESS_H264_START_CODE_NONE: v4l2_stateless_h264_start_code = 0;
 pub const v4l2_stateless_h264_start_code_V4L2_STATELESS_H264_START_CODE_ANNEX_B: v4l2_stateless_h264_start_code = 1;
-#[doc = " enum v4l2_stateless_h264_start_code - Start code\n\n @V4L2_STATELESS_H264_START_CODE_NONE: slices are passed\n to the driver without any start code.\n @V4L2_STATELESS_H264_START_CODE_ANNEX_B: slices are passed\n to the driver with an Annex B start code prefix\n (legal start codes can be 3-bytes 0x000001 or 4-bytes 0x00000001).\n This mode is typically supported by device drivers that parse\n the start code in hardware."]
 pub type v4l2_stateless_h264_start_code = ::std::os::raw::c_uint;
-#[doc = " struct v4l2_ctrl_h264_sps - H264 sequence parameter set\n\n All the members on this sequence parameter set structure match the\n sequence parameter set syntax as specified by the H264 specification.\n\n @profile_idc: see H264 specification.\n @constraint_set_flags: see H264 specification.\n @level_idc: see H264 specification.\n @seq_parameter_set_id: see H264 specification.\n @chroma_format_idc: see H264 specification.\n @bit_depth_luma_minus8: see H264 specification.\n @bit_depth_chroma_minus8: see H264 specification.\n @log2_max_frame_num_minus4: see H264 specification.\n @pic_order_cnt_type: see H264 specification.\n @log2_max_pic_order_cnt_lsb_minus4: see H264 specification.\n @max_num_ref_frames: see H264 specification.\n @num_ref_frames_in_pic_order_cnt_cycle: see H264 specification.\n @offset_for_ref_frame: see H264 specification.\n @offset_for_non_ref_pic: see H264 specification.\n @offset_for_top_to_bottom_field: see H264 specification.\n @pic_width_in_mbs_minus1: see H264 specification.\n @pic_height_in_map_units_minus1: see H264 specification.\n @flags: see V4L2_H264_SPS_FLAG_{}."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_h264_sps {
@@ -1766,7 +1761,6 @@ const _: () = {
 		[::std::mem::offset_of!(v4l2_ctrl_h264_sps, pic_height_in_map_units_minus1) - 1042usize];
 	["Offset of field: v4l2_ctrl_h264_sps::flags"][::std::mem::offset_of!(v4l2_ctrl_h264_sps, flags) - 1044usize];
 };
-#[doc = " struct v4l2_ctrl_h264_pps - H264 picture parameter set\n\n Except where noted, all the members on this picture parameter set\n structure match the picture parameter set syntax as specified\n by the H264 specification.\n\n In particular, V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT flag\n has a specific meaning. This flag should be set if a non-flat\n scaling matrix applies to the picture. In this case, applications\n are expected to use V4L2_CID_STATELESS_H264_SCALING_MATRIX,\n to pass the values of the non-flat matrices.\n\n @pic_parameter_set_id: see H264 specification.\n @seq_parameter_set_id: see H264 specification.\n @num_slice_groups_minus1: see H264 specification.\n @num_ref_idx_l0_default_active_minus1: see H264 specification.\n @num_ref_idx_l1_default_active_minus1: see H264 specification.\n @weighted_bipred_idc: see H264 specification.\n @pic_init_qp_minus26: see H264 specification.\n @pic_init_qs_minus26: see H264 specification.\n @chroma_qp_index_offset: see H264 specification.\n @second_chroma_qp_index_offset: see H264 specification.\n @flags: see V4L2_H264_PPS_FLAG_{}."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_h264_pps {
@@ -1808,7 +1802,6 @@ const _: () = {
 		[::std::mem::offset_of!(v4l2_ctrl_h264_pps, second_chroma_qp_index_offset) - 9usize];
 	["Offset of field: v4l2_ctrl_h264_pps::flags"][::std::mem::offset_of!(v4l2_ctrl_h264_pps, flags) - 10usize];
 };
-#[doc = " struct v4l2_ctrl_h264_scaling_matrix - H264 scaling matrices\n\n @scaling_list_4x4: scaling matrix after applying the inverse\n scanning process. Expected list order is Intra Y, Intra Cb,\n Intra Cr, Inter Y, Inter Cb, Inter Cr. The values on each\n scaling list are expected in raster scan order.\n @scaling_list_8x8: scaling matrix after applying the inverse\n scanning process. Expected list order is Intra Y, Inter Y,\n Intra Cb, Inter Cb, Intra Cr, Inter Cr. The values on each\n scaling list are expected in raster scan order.\n\n Note that the list order is different for the 4x4 and 8x8\n matrices as per the H264 specification, see table 7-2 \"Assignment\n of mnemonic names to scaling list indices and specification of\n fall-back rule\"."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_h264_scaling_matrix {
@@ -1845,7 +1838,6 @@ const _: () = {
 	["Offset of field: v4l2_h264_weight_factors::chroma_offset"]
 		[::std::mem::offset_of!(v4l2_h264_weight_factors, chroma_offset) - 256usize];
 };
-#[doc = " struct v4l2_ctrl_h264_pred_weights - Prediction weight table\n\n Prediction weight table, which matches the syntax specified\n by the H264 specification.\n\n @luma_log2_weight_denom: see H264 specification.\n @chroma_log2_weight_denom: see H264 specification.\n @weight_factors: luma and chroma weight factors."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_h264_pred_weights {
@@ -1864,7 +1856,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_h264_pred_weights::weight_factors"]
 		[::std::mem::offset_of!(v4l2_ctrl_h264_pred_weights, weight_factors) - 4usize];
 };
-#[doc = " struct v4l2_h264_reference - H264 picture reference\n\n @fields: indicates how the picture is referenced.\n Valid values are V4L2_H264_{}_REF.\n @index: index into v4l2_ctrl_h264_decode_params.dpb[]."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_h264_reference {
@@ -1878,7 +1869,6 @@ const _: () = {
 	["Offset of field: v4l2_h264_reference::fields"][::std::mem::offset_of!(v4l2_h264_reference, fields) - 0usize];
 	["Offset of field: v4l2_h264_reference::index"][::std::mem::offset_of!(v4l2_h264_reference, index) - 1usize];
 };
-#[doc = " struct v4l2_ctrl_h264_slice_params - H264 slice parameters\n\n This structure holds the H264 syntax elements that are specified\n as non-invariant for the slices in a given frame.\n\n Slice invariant syntax elements are contained in struct\n v4l2_ctrl_h264_decode_params. This is done to reduce the API surface\n on frame-based decoders, where slice header parsing is done by the\n hardware.\n\n Slice invariant syntax elements are specified in specification section\n \"7.4.3 Slice header semantics\".\n\n Except where noted, the members on this struct match the slice header syntax.\n\n @header_bit_size: offset in bits to slice_data() from the beginning of this slice.\n @first_mb_in_slice: see H264 specification.\n @slice_type: see H264 specification.\n @colour_plane_id: see H264 specification.\n @redundant_pic_cnt: see H264 specification.\n @cabac_init_idc: see H264 specification.\n @slice_qp_delta: see H264 specification.\n @slice_qs_delta: see H264 specification.\n @disable_deblocking_filter_idc: see H264 specification.\n @slice_alpha_c0_offset_div2: see H264 specification.\n @slice_beta_offset_div2: see H264 specification.\n @num_ref_idx_l0_active_minus1: see H264 specification.\n @num_ref_idx_l1_active_minus1: see H264 specification.\n @reserved: padding field. Should be zeroed by applications.\n @ref_pic_list0: reference picture list 0 after applying the per-slice modifications.\n @ref_pic_list1: reference picture list 1 after applying the per-slice modifications.\n @flags: see V4L2_H264_SLICE_FLAG_{}."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_h264_slice_params {
@@ -1939,7 +1929,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_h264_slice_params::flags"]
 		[::std::mem::offset_of!(v4l2_ctrl_h264_slice_params, flags) - 148usize];
 };
-#[doc = " struct v4l2_h264_dpb_entry - H264 decoded picture buffer entry\n\n @reference_ts: timestamp of the V4L2 capture buffer to use as reference.\n The timestamp refers to the timestamp field in struct v4l2_buffer.\n Use v4l2_timeval_to_ns() to convert the struct timeval to a __u64.\n @pic_num: matches PicNum variable assigned during the reference\n picture lists construction process.\n @frame_num: frame identifier which matches frame_num syntax element.\n @fields: indicates how the DPB entry is referenced. Valid values are\n V4L2_H264_{}_REF.\n @reserved: padding field. Should be zeroed by applications.\n @top_field_order_cnt: matches TopFieldOrderCnt picture value.\n @bottom_field_order_cnt: matches BottomFieldOrderCnt picture value.\n Note that picture field is indicated by v4l2_buffer.field.\n @flags: see V4L2_H264_DPB_ENTRY_FLAG_{}."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_h264_dpb_entry {
@@ -1969,7 +1958,6 @@ const _: () = {
 		[::std::mem::offset_of!(v4l2_h264_dpb_entry, bottom_field_order_cnt) - 24usize];
 	["Offset of field: v4l2_h264_dpb_entry::flags"][::std::mem::offset_of!(v4l2_h264_dpb_entry, flags) - 28usize];
 };
-#[doc = " struct v4l2_ctrl_h264_decode_params - H264 decoding parameters\n\n @dpb: decoded picture buffer.\n @nal_ref_idc: slice header syntax element.\n @frame_num: slice header syntax element.\n @top_field_order_cnt: matches TopFieldOrderCnt picture value.\n @bottom_field_order_cnt: matches BottomFieldOrderCnt picture value.\n Note that picture field is indicated by v4l2_buffer.field.\n @idr_pic_id: slice header syntax element.\n @pic_order_cnt_lsb: slice header syntax element.\n @delta_pic_order_cnt_bottom: slice header syntax element.\n @delta_pic_order_cnt0: slice header syntax element.\n @delta_pic_order_cnt1: slice header syntax element.\n @dec_ref_pic_marking_bit_size: size in bits of dec_ref_pic_marking()\n syntax element.\n @pic_order_cnt_bit_size: size in bits of pic order count syntax.\n @slice_group_change_cycle: slice header syntax element.\n @reserved: padding field. Should be zeroed by applications.\n @flags: see V4L2_H264_DECODE_PARAM_FLAG_{}."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_h264_decode_params {
@@ -2024,7 +2012,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_h264_decode_params::flags"]
 		[::std::mem::offset_of!(v4l2_ctrl_h264_decode_params, flags) - 556usize];
 };
-#[doc = " struct v4l2_ctrl_fwht_params - FWHT parameters\n\n @backward_ref_ts: timestamp of the V4L2 capture buffer to use as reference.\n The timestamp refers to the timestamp field in struct v4l2_buffer.\n Use v4l2_timeval_to_ns() to convert the struct timeval to a __u64.\n @version: must be V4L2_FWHT_VERSION.\n @width: width of frame.\n @height: height of frame.\n @flags: FWHT flags (see V4L2_FWHT_FL_*).\n @colorspace: the colorspace (enum v4l2_colorspace).\n @xfer_func: the transfer function (enum v4l2_xfer_func).\n @ycbcr_enc: the Y'CbCr encoding (enum v4l2_ycbcr_encoding).\n @quantization: the quantization (enum v4l2_quantization)."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_fwht_params {
@@ -2058,7 +2045,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_fwht_params::quantization"]
 		[::std::mem::offset_of!(v4l2_ctrl_fwht_params, quantization) - 36usize];
 };
-#[doc = " struct v4l2_vp8_segment - VP8 segment-based adjustments parameters\n\n @quant_update: update values for the segment quantizer.\n @lf_update: update values for the loop filter level.\n @segment_probs: branch probabilities of the segment_id decoding tree.\n @padding: padding field. Should be zeroed by applications.\n @flags: see V4L2_VP8_SEGMENT_FLAG_{}.\n\n This structure contains segment-based adjustments related parameters.\n See the 'update_segmentation()' part of the frame header syntax,\n and section '9.3. Segment-Based Adjustments' of the VP8 specification\n for more details."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_vp8_segment {
@@ -2080,7 +2066,6 @@ const _: () = {
 	["Offset of field: v4l2_vp8_segment::padding"][::std::mem::offset_of!(v4l2_vp8_segment, padding) - 11usize];
 	["Offset of field: v4l2_vp8_segment::flags"][::std::mem::offset_of!(v4l2_vp8_segment, flags) - 12usize];
 };
-#[doc = " struct v4l2_vp8_loop_filter - VP8 loop filter parameters\n\n @ref_frm_delta: Reference frame signed delta values.\n @mb_mode_delta: MB prediction mode signed delta values.\n @sharpness_level: matches sharpness_level syntax element.\n @level: matches loop_filter_level syntax element.\n @padding: padding field. Should be zeroed by applications.\n @flags: see V4L2_VP8_LF_{}.\n\n This structure contains loop filter related parameters.\n See the 'mb_lf_adjustments()' part of the frame header syntax,\n and section '9.4. Loop Filter Type and Levels' of the VP8 specification\n for more details."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_vp8_loop_filter {
@@ -2105,7 +2090,6 @@ const _: () = {
 	["Offset of field: v4l2_vp8_loop_filter::padding"][::std::mem::offset_of!(v4l2_vp8_loop_filter, padding) - 10usize];
 	["Offset of field: v4l2_vp8_loop_filter::flags"][::std::mem::offset_of!(v4l2_vp8_loop_filter, flags) - 12usize];
 };
-#[doc = " struct v4l2_vp8_quantization - VP8 quantizattion indices\n\n @y_ac_qi: luma AC coefficient table index.\n @y_dc_delta: luma DC delta vaue.\n @y2_dc_delta: y2 block DC delta value.\n @y2_ac_delta: y2 block AC delta value.\n @uv_dc_delta: chroma DC delta value.\n @uv_ac_delta: chroma AC delta value.\n @padding: padding field. Should be zeroed by applications.\n\n This structure contains the quantization indices present\n in 'quant_indices()' part of the frame header syntax.\n See section '9.6. Dequantization Indices' of the VP8 specification\n for more details."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_vp8_quantization {
@@ -2136,7 +2120,6 @@ const _: () = {
 	["Offset of field: v4l2_vp8_quantization::padding"]
 		[::std::mem::offset_of!(v4l2_vp8_quantization, padding) - 6usize];
 };
-#[doc = " struct v4l2_vp8_entropy - VP8 update probabilities\n\n @coeff_probs: coefficient probability update values.\n @y_mode_probs: luma intra-prediction probabilities.\n @uv_mode_probs: chroma intra-prediction probabilities.\n @mv_probs: mv decoding probability.\n @padding: padding field. Should be zeroed by applications.\n\n This structure contains the update probabilities present in\n 'token_prob_update()' and 'mv_prob_update()' part of the frame header.\n See section '17.2. Probability Updates' of the VP8 specification\n for more details."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_vp8_entropy {
@@ -2158,7 +2141,6 @@ const _: () = {
 	["Offset of field: v4l2_vp8_entropy::mv_probs"][::std::mem::offset_of!(v4l2_vp8_entropy, mv_probs) - 1063usize];
 	["Offset of field: v4l2_vp8_entropy::padding"][::std::mem::offset_of!(v4l2_vp8_entropy, padding) - 1101usize];
 };
-#[doc = " struct v4l2_vp8_entropy_coder_state - VP8 boolean coder state\n\n @range: coder state value for \"Range\"\n @value: coder state value for \"Value\"\n @bit_count: number of bits left in range \"Value\".\n @padding: padding field. Should be zeroed by applications.\n\n This structure contains the state for the boolean coder, as\n explained in section '7. Boolean Entropy Decoder' of the VP8 specification."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_vp8_entropy_coder_state {
@@ -2180,7 +2162,6 @@ const _: () = {
 	["Offset of field: v4l2_vp8_entropy_coder_state::padding"]
 		[::std::mem::offset_of!(v4l2_vp8_entropy_coder_state, padding) - 3usize];
 };
-#[doc = " struct v4l2_ctrl_vp8_frame - VP8 frame parameters\n\n @segment: segmentation parameters. See &v4l2_vp8_segment for more details\n @lf: loop filter parameters. See &v4l2_vp8_loop_filter for more details\n @quant: quantization parameters. See &v4l2_vp8_quantization for more details\n @entropy: update probabilities. See &v4l2_vp8_entropy for more details\n @coder_state: boolean coder state. See &v4l2_vp8_entropy_coder_state for more details\n @width: frame width.\n @height: frame height.\n @horizontal_scale: horizontal scaling factor.\n @vertical_scale: vertical scaling factor.\n @version: bitstream version.\n @prob_skip_false: frame header syntax element.\n @prob_intra: frame header syntax element.\n @prob_last: frame header syntax element.\n @prob_gf: frame header syntax element.\n @num_dct_parts: number of DCT coefficients partitions.\n @first_part_size: size of the first partition, i.e. the control partition.\n @first_part_header_bits: size in bits of the first partition header portion.\n @dct_part_sizes: DCT coefficients sizes.\n @last_frame_ts: \"last\" reference buffer timestamp.\n The timestamp refers to the timestamp field in struct v4l2_buffer.\n Use v4l2_timeval_to_ns() to convert the struct timeval to a __u64.\n @golden_frame_ts: \"golden\" reference buffer timestamp.\n @alt_frame_ts: \"alt\" reference buffer timestamp.\n @flags: see V4L2_VP8_FRAME_FLAG_{}."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_vp8_frame {
@@ -2247,7 +2228,6 @@ const _: () = {
 		[::std::mem::offset_of!(v4l2_ctrl_vp8_frame, alt_frame_ts) - 1216usize];
 	["Offset of field: v4l2_ctrl_vp8_frame::flags"][::std::mem::offset_of!(v4l2_ctrl_vp8_frame, flags) - 1224usize];
 };
-#[doc = " struct v4l2_ctrl_mpeg2_sequence - MPEG-2 sequence header\n\n All the members on this structure match the sequence header and sequence\n extension syntaxes as specified by the MPEG-2 specification.\n\n Fields horizontal_size, vertical_size and vbv_buffer_size are a\n combination of respective _value and extension syntax elements,\n as described in section 6.3.3 \"Sequence header\".\n\n @horizontal_size: combination of elements horizontal_size_value and\n horizontal_size_extension.\n @vertical_size: combination of elements vertical_size_value and\n vertical_size_extension.\n @vbv_buffer_size: combination of elements vbv_buffer_size_value and\n vbv_buffer_size_extension.\n @profile_and_level_indication: see MPEG-2 specification.\n @chroma_format: see MPEG-2 specification.\n @flags: see V4L2_MPEG2_SEQ_FLAG_{}."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_mpeg2_sequence {
@@ -2275,7 +2255,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_mpeg2_sequence::flags"]
 		[::std::mem::offset_of!(v4l2_ctrl_mpeg2_sequence, flags) - 11usize];
 };
-#[doc = " struct v4l2_ctrl_mpeg2_picture - MPEG-2 picture header\n\n All the members on this structure match the picture header and picture\n coding extension syntaxes as specified by the MPEG-2 specification.\n\n @backward_ref_ts: timestamp of the V4L2 capture buffer to use as\n reference for backward prediction.\n @forward_ref_ts: timestamp of the V4L2 capture buffer to use as\n reference for forward prediction. These timestamp refers to the\n timestamp field in struct v4l2_buffer. Use v4l2_timeval_to_ns()\n to convert the struct timeval to a __u64.\n @flags: see V4L2_MPEG2_PIC_FLAG_{}.\n @f_code: see MPEG-2 specification.\n @picture_coding_type: see MPEG-2 specification.\n @picture_structure: see V4L2_MPEG2_PIC_{}_FIELD.\n @intra_dc_precision: see MPEG-2 specification.\n @reserved: padding field. Should be zeroed by applications."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_mpeg2_picture {
@@ -2309,7 +2288,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_mpeg2_picture::reserved"]
 		[::std::mem::offset_of!(v4l2_ctrl_mpeg2_picture, reserved) - 27usize];
 };
-#[doc = " struct v4l2_ctrl_mpeg2_quantisation - MPEG-2 quantisation\n\n Quantisation matrices as specified by section 6.3.7\n \"Quant matrix extension\".\n\n @intra_quantiser_matrix: The quantisation matrix coefficients\n for intra-coded frames, in zigzag scanning order. It is relevant\n for both luma and chroma components, although it can be superseded\n by the chroma-specific matrix for non-4:2:0 YUV formats.\n @non_intra_quantiser_matrix: The quantisation matrix coefficients\n for non-intra-coded frames, in zigzag scanning order. It is relevant\n for both luma and chroma components, although it can be superseded\n by the chroma-specific matrix for non-4:2:0 YUV formats.\n @chroma_intra_quantiser_matrix: The quantisation matrix coefficients\n for the chominance component of intra-coded frames, in zigzag scanning\n order. Only relevant for 4:2:2 and 4:4:4 YUV formats.\n @chroma_non_intra_quantiser_matrix: The quantisation matrix coefficients\n for the chrominance component of non-intra-coded frames, in zigzag scanning\n order. Only relevant for 4:2:2 and 4:4:4 YUV formats."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_mpeg2_quantisation {
@@ -2339,7 +2317,6 @@ pub type v4l2_stateless_hevc_decode_mode = ::std::os::raw::c_uint;
 pub const v4l2_stateless_hevc_start_code_V4L2_STATELESS_HEVC_START_CODE_NONE: v4l2_stateless_hevc_start_code = 0;
 pub const v4l2_stateless_hevc_start_code_V4L2_STATELESS_HEVC_START_CODE_ANNEX_B: v4l2_stateless_hevc_start_code = 1;
 pub type v4l2_stateless_hevc_start_code = ::std::os::raw::c_uint;
-#[doc = " struct v4l2_ctrl_hevc_sps - ITU-T Rec. H.265: Sequence parameter set\n\n @video_parameter_set_id: specifies the value of the\n\t\t\tvps_video_parameter_set_id of the active VPS\n @seq_parameter_set_id: provides an identifier for the SPS for\n\t\t\t  reference by other syntax elements\n @pic_width_in_luma_samples:\tspecifies the width of each decoded picture\n\t\t\t\tin units of luma samples\n @pic_height_in_luma_samples: specifies the height of each decoded picture\n\t\t\t\tin units of luma samples\n @bit_depth_luma_minus8: this value plus 8specifies the bit depth of the\n                         samples of the luma array\n @bit_depth_chroma_minus8: this value plus 8 specifies the bit depth of the\n                           samples of the chroma arrays\n @log2_max_pic_order_cnt_lsb_minus4: this value plus 4 specifies the value of\n                                     the variable MaxPicOrderCntLsb\n @sps_max_dec_pic_buffering_minus1: this value plus 1 specifies the maximum\n                                    required size of the decoded picture\n                                    buffer for the codec video sequence\n @sps_max_num_reorder_pics: indicates the maximum allowed number of pictures\n @sps_max_latency_increase_plus1: not equal to 0 is used to compute the\n\t\t\t\t    value of SpsMaxLatencyPictures array\n @log2_min_luma_coding_block_size_minus3: plus 3 specifies the minimum\n\t\t\t\t\t    luma coding block size\n @log2_diff_max_min_luma_coding_block_size: specifies the difference between\n\t\t\t\t\t      the maximum and minimum luma\n\t\t\t\t\t      coding block size\n @log2_min_luma_transform_block_size_minus2: plus 2 specifies the minimum luma\n\t\t\t\t\t       transform block size\n @log2_diff_max_min_luma_transform_block_size: specifies the difference between\n\t\t\t\t\t\t the maximum and minimum luma\n\t\t\t\t\t\t transform block size\n @max_transform_hierarchy_depth_inter: specifies the maximum hierarchy\n\t\t\t\t\t depth for transform units of\n\t\t\t\t\t coding units coded in inter\n\t\t\t\t\t prediction mode\n @max_transform_hierarchy_depth_intra: specifies the maximum hierarchy\n\t\t\t\t\t depth for transform units of\n\t\t\t\t\t coding units coded in intra\n\t\t\t\t\t prediction mode\n @pcm_sample_bit_depth_luma_minus1: this value plus 1 specifies the number of\n                                    bits used to represent each of PCM sample\n                                    values of the luma component\n @pcm_sample_bit_depth_chroma_minus1: this value plus 1 specifies the number\n                                      of bits used to represent each of PCM\n                                      sample values of the chroma components\n @log2_min_pcm_luma_coding_block_size_minus3: this value plus 3 specifies the\n                                              minimum size of coding blocks\n @log2_diff_max_min_pcm_luma_coding_block_size: specifies the difference between\n\t\t\t\t\t\t  the maximum and minimum size of\n\t\t\t\t\t\t  coding blocks\n @num_short_term_ref_pic_sets: specifies the number of st_ref_pic_set()\n\t\t\t\t syntax structures included in the SPS\n @num_long_term_ref_pics_sps: specifies the number of candidate long-term\n\t\t\t\treference pictures that are specified in the SPS\n @chroma_format_idc: specifies the chroma sampling\n @sps_max_sub_layers_minus1: this value plus 1 specifies the maximum number\n                             of temporal sub-layers\n @reserved: padding field. Should be zeroed by applications.\n @flags: see V4L2_HEVC_SPS_FLAG_{}"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_hevc_sps {
@@ -2425,7 +2402,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_hevc_sps::reserved"][::std::mem::offset_of!(v4l2_ctrl_hevc_sps, reserved) - 26usize];
 	["Offset of field: v4l2_ctrl_hevc_sps::flags"][::std::mem::offset_of!(v4l2_ctrl_hevc_sps, flags) - 32usize];
 };
-#[doc = " struct v4l2_ctrl_hevc_pps - ITU-T Rec. H.265: Picture parameter set\n\n @pic_parameter_set_id: identifies the PPS for reference by other\n\t\t\t  syntax elements\n @num_extra_slice_header_bits: specifies the number of extra slice header\n\t\t\t\t bits that are present in the slice header RBSP\n\t\t\t\t for coded pictures referring to the PPS.\n @num_ref_idx_l0_default_active_minus1: this value plus 1 specifies the\n                                        inferred value of num_ref_idx_l0_active_minus1\n @num_ref_idx_l1_default_active_minus1: this value plus 1 specifies the\n                                        inferred value of num_ref_idx_l1_active_minus1\n @init_qp_minus26: this value plus 26 specifies the initial value of SliceQp Y for\n\t\t     each slice referring to the PPS\n @diff_cu_qp_delta_depth: specifies the difference between the luma coding\n\t\t\t    tree block size and the minimum luma coding block\n\t\t\t    size of coding units that convey cu_qp_delta_abs\n\t\t\t    and cu_qp_delta_sign_flag\n @pps_cb_qp_offset: specify the offsets to the luma quantization parameter Cb\n @pps_cr_qp_offset: specify the offsets to the luma quantization parameter Cr\n @num_tile_columns_minus1: this value plus 1 specifies the number of tile columns\n\t\t\t     partitioning the picture\n @num_tile_rows_minus1: this value plus 1 specifies the number of tile rows partitioning\n\t\t\t  the picture\n @column_width_minus1: this value plus 1 specifies the width of the each tile column in\n\t\t\t units of coding tree blocks\n @row_height_minus1: this value plus 1 specifies the height of the each tile row in\n\t\t       units of coding tree blocks\n @pps_beta_offset_div2: specify the default deblocking parameter offsets for\n\t\t\t  beta divided by 2\n @pps_tc_offset_div2: specify the default deblocking parameter offsets for tC\n\t\t\tdivided by 2\n @log2_parallel_merge_level_minus2: this value plus 2 specifies the value of\n                                    the variable Log2ParMrgLevel\n @reserved: padding field. Should be zeroed by applications.\n @flags: see V4L2_HEVC_PPS_FLAG_{}"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_hevc_pps {
@@ -2484,7 +2460,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_hevc_pps::reserved"][::std::mem::offset_of!(v4l2_ctrl_hevc_pps, reserved) - 55usize];
 	["Offset of field: v4l2_ctrl_hevc_pps::flags"][::std::mem::offset_of!(v4l2_ctrl_hevc_pps, flags) - 56usize];
 };
-#[doc = " struct v4l2_hevc_dpb_entry - HEVC decoded picture buffer entry\n\n @timestamp: timestamp of the V4L2 capture buffer to use as reference.\n @flags: long term flag for the reference frame\n @field_pic: whether the reference is a field picture or a frame.\n @reserved: padding field. Should be zeroed by applications.\n @pic_order_cnt_val: the picture order count of the current picture."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_hevc_dpb_entry {
@@ -2507,7 +2482,6 @@ const _: () = {
 	["Offset of field: v4l2_hevc_dpb_entry::pic_order_cnt_val"]
 		[::std::mem::offset_of!(v4l2_hevc_dpb_entry, pic_order_cnt_val) - 12usize];
 };
-#[doc = " struct v4l2_hevc_pred_weight_table - HEVC weighted prediction parameters\n\n @delta_luma_weight_l0: the difference of the weighting factor applied\n\t\t\t  to the luma prediction value for list 0\n @luma_offset_l0: the additive offset applied to the luma prediction value\n\t\t    for list 0\n @delta_chroma_weight_l0: the difference of the weighting factor applied\n\t\t\t    to the chroma prediction values for list 0\n @chroma_offset_l0: the difference of the additive offset applied to\n\t\t      the chroma prediction values for list 0\n @delta_luma_weight_l1: the difference of the weighting factor applied\n\t\t\t  to the luma prediction value for list 1\n @luma_offset_l1: the additive offset applied to the luma prediction value\n\t\t    for list 1\n @delta_chroma_weight_l1: the difference of the weighting factor applied\n\t\t\t    to the chroma prediction values for list 1\n @chroma_offset_l1: the difference of the additive offset applied to\n\t\t      the chroma prediction values for list 1\n @luma_log2_weight_denom: the base 2 logarithm of the denominator for\n\t\t\t    all luma weighting factors\n @delta_chroma_log2_weight_denom: the difference of the base 2 logarithm\n\t\t\t\t    of the denominator for all chroma\n\t\t\t\t    weighting factors"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_hevc_pred_weight_table {
@@ -2547,7 +2521,6 @@ const _: () = {
 	["Offset of field: v4l2_hevc_pred_weight_table::delta_chroma_log2_weight_denom"]
 		[::std::mem::offset_of!(v4l2_hevc_pred_weight_table, delta_chroma_log2_weight_denom) - 193usize];
 };
-#[doc = " struct v4l2_ctrl_hevc_slice_params - HEVC slice parameters\n\n This control is a dynamically sized 1-dimensional array,\n V4L2_CTRL_FLAG_DYNAMIC_ARRAY flag must be set when using it.\n\n @bit_size: size (in bits) of the current slice data\n @data_byte_offset: offset (in bytes) to the video data in the current slice data\n @num_entry_point_offsets: specifies the number of entry point offset syntax\n\t\t\t     elements in the slice header.\n @nal_unit_type: specifies the coding type of the slice (B, P or I)\n @nuh_temporal_id_plus1: minus 1 specifies a temporal identifier for the NAL unit\n @slice_type: see V4L2_HEVC_SLICE_TYPE_{}\n @colour_plane_id: specifies the colour plane associated with the current slice\n @slice_pic_order_cnt: specifies the picture order count\n @num_ref_idx_l0_active_minus1: this value plus 1 specifies the maximum\n                                reference index for reference picture list 0\n                                that may be used to decode the slice\n @num_ref_idx_l1_active_minus1: this value plus 1 specifies the maximum\n                                reference index for reference picture list 1\n                                that may be used to decode the slice\n @collocated_ref_idx: specifies the reference index of the collocated picture used\n\t\t\tfor temporal motion vector prediction\n @five_minus_max_num_merge_cand: specifies the maximum number of merging\n\t\t\t\t   motion vector prediction candidates supported in\n\t\t\t\t   the slice subtracted from 5\n @slice_qp_delta: specifies the initial value of QpY to be used for the coding\n\t\t    blocks in the slice\n @slice_cb_qp_offset: specifies a difference to be added to the value of pps_cb_qp_offset\n @slice_cr_qp_offset: specifies a difference to be added to the value of pps_cr_qp_offset\n @slice_act_y_qp_offset: screen content extension parameters\n @slice_act_cb_qp_offset: screen content extension parameters\n @slice_act_cr_qp_offset: screen content extension parameters\n @slice_beta_offset_div2: specify the deblocking parameter offsets for beta divided by 2\n @slice_tc_offset_div2: specify the deblocking parameter offsets for tC divided by 2\n @pic_struct: indicates whether a picture should be displayed as a frame or as one or\n\t\tmore fields\n @reserved0: padding field. Should be zeroed by applications.\n @slice_segment_addr: specifies the address of the first coding tree block in\n\t\t\tthe slice segment\n @ref_idx_l0: the list of L0 reference elements as indices in the DPB\n @ref_idx_l1: the list of L1 reference elements as indices in the DPB\n @short_term_ref_pic_set_size: specifies the size of short-term reference\n\t\t\t\t pictures set included in the SPS\n @long_term_ref_pic_set_size: specifies the size of long-term reference\n\t\t\t\tpictures set include in the SPS\n @pred_weight_table: the prediction weight coefficients for inter-picture\n\t\t       prediction\n @reserved1: padding field. Should be zeroed by applications.\n @flags: see V4L2_HEVC_SLICE_PARAMS_FLAG_{}"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_hevc_slice_params {
@@ -2647,7 +2620,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_hevc_slice_params::flags"]
 		[::std::mem::offset_of!(v4l2_ctrl_hevc_slice_params, flags) - 272usize];
 };
-#[doc = " struct v4l2_ctrl_hevc_decode_params - HEVC decode parameters\n\n @pic_order_cnt_val: picture order count\n @short_term_ref_pic_set_size: specifies the size of short-term reference\n\t\t\t\t pictures set included in the SPS of the first slice\n @long_term_ref_pic_set_size: specifies the size of long-term reference\n\t\t\t\tpictures set include in the SPS of the first slice\n @num_active_dpb_entries: the number of entries in dpb\n @num_poc_st_curr_before: the number of reference pictures in the short-term\n\t\t\t    set that come before the current frame\n @num_poc_st_curr_after: the number of reference pictures in the short-term\n\t\t\t   set that come after the current frame\n @num_poc_lt_curr: the number of reference pictures in the long-term set\n @poc_st_curr_before: provides the index of the short term before references\n\t\t\tin DPB array\n @poc_st_curr_after: provides the index of the short term after references\n\t\t       in DPB array\n @poc_lt_curr: provides the index of the long term references in DPB array\n @num_delta_pocs_of_ref_rps_idx: same as the derived value NumDeltaPocs[RefRpsIdx],\n\t\t\t\t   can be used to parse the RPS data in slice headers\n\t\t\t\t   instead of skipping it with @short_term_ref_pic_set_size.\n @reserved: padding field. Should be zeroed by applications.\n @dpb: the decoded picture buffer, for meta-data about reference frames\n @flags: see V4L2_HEVC_DECODE_PARAM_FLAG_{}"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_hevc_decode_params {
@@ -2699,7 +2671,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_hevc_decode_params::flags"]
 		[::std::mem::offset_of!(v4l2_ctrl_hevc_decode_params, flags) - 320usize];
 };
-#[doc = " struct v4l2_ctrl_hevc_scaling_matrix - HEVC scaling lists parameters\n\n @scaling_list_4x4: scaling list is used for the scaling process for\n\t\t      transform coefficients. The values on each scaling\n\t\t      list are expected in raster scan order\n @scaling_list_8x8: scaling list is used for the scaling process for\n\t\t      transform coefficients. The values on each scaling\n\t\t      list are expected in raster scan order\n @scaling_list_16x16:\tscaling list is used for the scaling process for\n\t\t\ttransform coefficients. The values on each scaling\n\t\t\tlist are expected in raster scan order\n @scaling_list_32x32:\tscaling list is used for the scaling process for\n\t\t\ttransform coefficients. The values on each scaling\n\t\t\tlist are expected in raster scan order\n @scaling_list_dc_coef_16x16:\tscaling list is used for the scaling process\n\t\t\t\tfor transform coefficients. The values on each\n\t\t\t\tscaling list are expected in raster scan order.\n @scaling_list_dc_coef_32x32:\tscaling list is used for the scaling process\n\t\t\t\tfor transform coefficients. The values on each\n\t\t\t\tscaling list are expected in raster scan order."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_hevc_scaling_matrix {
@@ -2770,7 +2741,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_hdr10_mastering_display::min_display_mastering_luminance"]
 		[::std::mem::offset_of!(v4l2_ctrl_hdr10_mastering_display, min_display_mastering_luminance) - 20usize];
 };
-#[doc = " struct v4l2_vp9_loop_filter - VP9 loop filter parameters\n\n @ref_deltas: contains the adjustment needed for the filter level based on the\n chosen reference frame. If this syntax element is not present in the bitstream,\n users should pass its last value.\n @mode_deltas: contains the adjustment needed for the filter level based on the\n chosen mode.\tIf this syntax element is not present in the bitstream, users should\n pass its last value.\n @level: indicates the loop filter strength.\n @sharpness: indicates the sharpness level.\n @flags: combination of V4L2_VP9_LOOP_FILTER_FLAG_{} flags.\n @reserved: padding field. Should be zeroed by applications.\n\n This structure contains all loop filter related parameters. See sections\n '7.2.8 Loop filter semantics' of the VP9 specification for more details."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_vp9_loop_filter {
@@ -2796,7 +2766,6 @@ const _: () = {
 	["Offset of field: v4l2_vp9_loop_filter::reserved"]
 		[::std::mem::offset_of!(v4l2_vp9_loop_filter, reserved) - 9usize];
 };
-#[doc = " struct v4l2_vp9_quantization - VP9 quantization parameters\n\n @base_q_idx: indicates the base frame qindex.\n @delta_q_y_dc: indicates the Y DC quantizer relative to base_q_idx.\n @delta_q_uv_dc: indicates the UV DC quantizer relative to base_q_idx.\n @delta_q_uv_ac: indicates the UV AC quantizer relative to base_q_idx.\n @reserved: padding field. Should be zeroed by applications.\n\n Encodes the quantization parameters. See section '7.2.9 Quantization params\n syntax' of the VP9 specification for more details."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_vp9_quantization {
@@ -2821,7 +2790,6 @@ const _: () = {
 	["Offset of field: v4l2_vp9_quantization::reserved"]
 		[::std::mem::offset_of!(v4l2_vp9_quantization, reserved) - 4usize];
 };
-#[doc = " struct v4l2_vp9_segmentation - VP9 segmentation parameters\n\n @feature_data: data attached to each feature. Data entry is only valid if\n the feature is enabled. The array shall be indexed with segment number as\n the first dimension (0..7) and one of V4L2_VP9_SEG_{} as the second dimension.\n @feature_enabled: bitmask defining which features are enabled in each segment.\n The value for each segment is a combination of V4L2_VP9_SEGMENT_FEATURE_ENABLED(id)\n values where id is one of V4L2_VP9_SEG_LVL_{}.\n @tree_probs: specifies the probability values to be used when decoding a\n Segment-ID. See '5.15. Segmentation map' section of the VP9 specification\n for more details.\n @pred_probs: specifies the probability values to be used when decoding a\n Predicted-Segment-ID. See '6.4.14. Get segment id syntax' section of :ref:`vp9`\n for more details.\n @flags: combination of V4L2_VP9_SEGMENTATION_FLAG_{} flags.\n @reserved: padding field. Should be zeroed by applications.\n\n Encodes the quantization parameters. See section '7.2.10 Segmentation params syntax' of\n the VP9 specification for more details."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_vp9_segmentation {
@@ -2848,7 +2816,6 @@ const _: () = {
 	["Offset of field: v4l2_vp9_segmentation::reserved"]
 		[::std::mem::offset_of!(v4l2_vp9_segmentation, reserved) - 83usize];
 };
-#[doc = " struct v4l2_ctrl_vp9_frame - VP9 frame decoding control\n\n @lf: loop filter parameters. See &v4l2_vp9_loop_filter for more details.\n @quant: quantization parameters. See &v4l2_vp9_quantization for more details.\n @seg: segmentation parameters. See &v4l2_vp9_segmentation for more details.\n @flags: combination of V4L2_VP9_FRAME_FLAG_{} flags.\n @compressed_header_size: compressed header size in bytes.\n @uncompressed_header_size: uncompressed header size in bytes.\n @frame_width_minus_1: add 1 to it and you'll get the frame width expressed in pixels.\n @frame_height_minus_1: add 1 to it and you'll get the frame height expressed in pixels.\n @render_width_minus_1: add 1 to it and you'll get the expected render width expressed in\n pixels. This is not used during the decoding process but might be used by HW scalers\n to prepare a frame that's ready for scanout.\n @render_height_minus_1: add 1 to it and you'll get the expected render height expressed in\n pixels. This is not used during the decoding process but might be used by HW scalers\n to prepare a frame that's ready for scanout.\n @last_frame_ts: \"last\" reference buffer timestamp.\n The timestamp refers to the timestamp field in struct v4l2_buffer.\n Use v4l2_timeval_to_ns() to convert the struct timeval to a __u64.\n @golden_frame_ts: \"golden\" reference buffer timestamp.\n The timestamp refers to the timestamp field in struct v4l2_buffer.\n Use v4l2_timeval_to_ns() to convert the struct timeval to a __u64.\n @alt_frame_ts: \"alt\" reference buffer timestamp.\n The timestamp refers to the timestamp field in struct v4l2_buffer.\n Use v4l2_timeval_to_ns() to convert the struct timeval to a __u64.\n @ref_frame_sign_bias: a bitfield specifying whether the sign bias is set for a given\n reference frame. Either of V4L2_VP9_SIGN_BIAS_{}.\n @reset_frame_context: specifies whether the frame context should be reset to default values.\n Either of V4L2_VP9_RESET_FRAME_CTX_{}.\n @frame_context_idx: frame context that should be used/updated.\n @profile: VP9 profile. Can be 0, 1, 2 or 3.\n @bit_depth: bits per components. Can be 8, 10 or 12. Note that not all profiles support\n 10 and/or 12 bits depths.\n @interpolation_filter: specifies the filter selection used for performing inter prediction.\n Set to one of V4L2_VP9_INTERP_FILTER_{}.\n @tile_cols_log2: specifies the base 2 logarithm of the width of each tile (where the width\n is measured in units of 8x8 blocks). Shall be less than or equal to 6.\n @tile_rows_log2: specifies the base 2 logarithm of the height of each tile (where the height\n is measured in units of 8x8 blocks).\n @reference_mode: specifies the type of inter prediction to be used.\n Set to one of V4L2_VP9_REFERENCE_MODE_{}.\n @reserved: padding field. Should be zeroed by applications."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_vp9_frame {
@@ -2922,7 +2889,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_vp9_frame::reserved"]
 		[::std::mem::offset_of!(v4l2_ctrl_vp9_frame, reserved) - 161usize];
 };
-#[doc = " struct v4l2_vp9_mv_probs - VP9 Motion vector probability updates\n @joint: motion vector joint probability updates.\n @sign: motion vector sign probability updates.\n @classes: motion vector class probability updates.\n @class0_bit: motion vector class0 bit probability updates.\n @bits: motion vector bits probability updates.\n @class0_fr: motion vector class0 fractional bit probability updates.\n @fr: motion vector fractional bit probability updates.\n @class0_hp: motion vector class0 high precision fractional bit probability updates.\n @hp: motion vector high precision fractional bit probability updates.\n\n This structure contains new values of motion vector probabilities.\n A value of zero in an array element means there is no update of the relevant probability.\n See `struct v4l2_vp9_prob_updates` for details."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_vp9_mv_probs {
@@ -2950,7 +2916,6 @@ const _: () = {
 	["Offset of field: v4l2_vp9_mv_probs::class0_hp"][::std::mem::offset_of!(v4l2_vp9_mv_probs, class0_hp) - 65usize];
 	["Offset of field: v4l2_vp9_mv_probs::hp"][::std::mem::offset_of!(v4l2_vp9_mv_probs, hp) - 67usize];
 };
-#[doc = " struct v4l2_ctrl_vp9_compressed_hdr - VP9 probability updates control\n @tx_mode: specifies the TX mode. Set to one of V4L2_VP9_TX_MODE_{}.\n @tx8: TX 8x8 probability updates.\n @tx16: TX 16x16 probability updates.\n @tx32: TX 32x32 probability updates.\n @coef: coefficient probability updates.\n @skip: skip probability updates.\n @inter_mode: inter mode probability updates.\n @interp_filter: interpolation filter probability updates.\n @is_inter: is inter-block probability updates.\n @comp_mode: compound prediction mode probability updates.\n @single_ref: single ref probability updates.\n @comp_ref: compound ref probability updates.\n @y_mode: Y prediction mode probability updates.\n @uv_mode: UV prediction mode probability updates.\n @partition: partition probability updates.\n @mv: motion vector probability updates.\n\n This structure holds the probabilities update as parsed in the compressed\n header (Spec 6.3). These values represent the value of probability update after\n being translated with inv_map_table[] (see 6.3.5). A value of zero in an array element\n means that there is no update of the relevant probability.\n\n This control is optional and needs to be used when dealing with the hardware which is\n not capable of parsing the compressed header itself. Only drivers which need it will\n implement it."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_vp9_compressed_hdr {
@@ -3008,7 +2973,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_vp9_compressed_hdr::mv"]
 		[::std::mem::offset_of!(v4l2_ctrl_vp9_compressed_hdr, mv) - 1971usize];
 };
-#[doc = " struct v4l2_ctrl_av1_sequence - AV1 Sequence\n\n Represents an AV1 Sequence OBU. See section 5.5 \"Sequence header OBU syntax\"\n for more details.\n\n @flags: See V4L2_AV1_SEQUENCE_FLAG_{}.\n @seq_profile: specifies the features that can be used in the coded video\n sequence.\n @order_hint_bits: specifies the number of bits used for the order_hint field\n at each frame.\n @bit_depth: the bitdepth to use for the sequence as described in section\n 5.5.2 \"Color config syntax\".\n @reserved: padding field. Should be zeroed by applications.\n @max_frame_width_minus_1: specifies the maximum frame width minus 1 for the\n frames represented by this sequence header.\n @max_frame_height_minus_1: specifies the maximum frame height minus 1 for the\n frames represented by this sequence header."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_av1_sequence {
@@ -3038,7 +3002,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_av1_sequence::max_frame_height_minus_1"]
 		[::std::mem::offset_of!(v4l2_ctrl_av1_sequence, max_frame_height_minus_1) - 10usize];
 };
-#[doc = " struct v4l2_ctrl_av1_tile_group_entry - AV1 Tile Group entry\n\n Represents a single AV1 tile inside an AV1 Tile Group. Note that MiRowStart,\n MiRowEnd, MiColStart and MiColEnd can be retrieved from struct\n v4l2_av1_tile_info in struct v4l2_ctrl_av1_frame using tile_row and\n tile_col. See section 6.10.1 \"General tile group OBU semantics\" for more\n details.\n\n @tile_offset: offset from the OBU data, i.e. where the coded tile data\n actually starts.\n @tile_size: specifies the size in bytes of the coded tile. Equivalent to\n \"TileSize\" in the AV1 Specification.\n @tile_row: specifies the row of the current tile. Equivalent to \"TileRow\" in\n the AV1 Specification.\n @tile_col: specifies the col of the current tile. Equivalent to \"TileCol\" in\n the AV1 Specification."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_av1_tile_group_entry {
@@ -3064,7 +3027,6 @@ pub const v4l2_av1_warp_model_V4L2_AV1_WARP_MODEL_IDENTITY: v4l2_av1_warp_model 
 pub const v4l2_av1_warp_model_V4L2_AV1_WARP_MODEL_TRANSLATION: v4l2_av1_warp_model = 1;
 pub const v4l2_av1_warp_model_V4L2_AV1_WARP_MODEL_ROTZOOM: v4l2_av1_warp_model = 2;
 pub const v4l2_av1_warp_model_V4L2_AV1_WARP_MODEL_AFFINE: v4l2_av1_warp_model = 3;
-#[doc = " enum v4l2_av1_warp_model - AV1 Warp Model as described in section 3\n \"Symbols and abbreviated terms\" of the AV1 Specification.\n\n @V4L2_AV1_WARP_MODEL_IDENTITY: Warp model is just an identity transform.\n @V4L2_AV1_WARP_MODEL_TRANSLATION: Warp model is a pure translation.\n @V4L2_AV1_WARP_MODEL_ROTZOOM: Warp model is a rotation + symmetric zoom +\n translation.\n @V4L2_AV1_WARP_MODEL_AFFINE: Warp model is a general affine transform."]
 pub type v4l2_av1_warp_model = ::std::os::raw::c_uint;
 pub const v4l2_av1_reference_frame_V4L2_AV1_REF_INTRA_FRAME: v4l2_av1_reference_frame = 0;
 pub const v4l2_av1_reference_frame_V4L2_AV1_REF_LAST_FRAME: v4l2_av1_reference_frame = 1;
@@ -3074,9 +3036,7 @@ pub const v4l2_av1_reference_frame_V4L2_AV1_REF_GOLDEN_FRAME: v4l2_av1_reference
 pub const v4l2_av1_reference_frame_V4L2_AV1_REF_BWDREF_FRAME: v4l2_av1_reference_frame = 5;
 pub const v4l2_av1_reference_frame_V4L2_AV1_REF_ALTREF2_FRAME: v4l2_av1_reference_frame = 6;
 pub const v4l2_av1_reference_frame_V4L2_AV1_REF_ALTREF_FRAME: v4l2_av1_reference_frame = 7;
-#[doc = " enum v4l2_av1_reference_frame - AV1 reference frames\n\n @V4L2_AV1_REF_INTRA_FRAME: Intra Frame Reference\n @V4L2_AV1_REF_LAST_FRAME: Last Reference Frame\n @V4L2_AV1_REF_LAST2_FRAME: Last2 Reference Frame\n @V4L2_AV1_REF_LAST3_FRAME: Last3 Reference Frame\n @V4L2_AV1_REF_GOLDEN_FRAME: Golden Reference Frame\n @V4L2_AV1_REF_BWDREF_FRAME: BWD Reference Frame\n @V4L2_AV1_REF_ALTREF2_FRAME: Alternative2 Reference Frame\n @V4L2_AV1_REF_ALTREF_FRAME: Alternative Reference Frame"]
 pub type v4l2_av1_reference_frame = ::std::os::raw::c_uint;
-#[doc = " struct v4l2_av1_global_motion - AV1 Global Motion parameters as described in\n section 6.8.17 \"Global motion params semantics\" of the AV1 specification.\n\n @flags: A bitfield containing the flags per reference frame. See\n V4L2_AV1_GLOBAL_MOTION_FLAG_{}\n @type: The type of global motion transform used.\n @params: this field has the same meaning as \"gm_params\" in the AV1\n specification.\n @invalid: bitfield indicating whether the global motion params are invalid\n for a given reference frame. See section 7.11.3.6 Setup shear process and\n the variable \"warpValid\". Use V4L2_AV1_GLOBAL_MOTION_IS_INVALID(ref) to\n create a suitable mask.\n @reserved: padding field. Should be zeroed by applications."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_av1_global_motion {
@@ -3103,9 +3063,7 @@ pub const v4l2_av1_frame_restoration_type_V4L2_AV1_FRAME_RESTORE_NONE: v4l2_av1_
 pub const v4l2_av1_frame_restoration_type_V4L2_AV1_FRAME_RESTORE_WIENER: v4l2_av1_frame_restoration_type = 1;
 pub const v4l2_av1_frame_restoration_type_V4L2_AV1_FRAME_RESTORE_SGRPROJ: v4l2_av1_frame_restoration_type = 2;
 pub const v4l2_av1_frame_restoration_type_V4L2_AV1_FRAME_RESTORE_SWITCHABLE: v4l2_av1_frame_restoration_type = 3;
-#[doc = " enum v4l2_av1_frame_restoration_type - AV1 Frame Restoration Type\n @V4L2_AV1_FRAME_RESTORE_NONE: no filtering is applied.\n @V4L2_AV1_FRAME_RESTORE_WIENER: Wiener filter process is invoked.\n @V4L2_AV1_FRAME_RESTORE_SGRPROJ: self guided filter process is invoked.\n @V4L2_AV1_FRAME_RESTORE_SWITCHABLE: restoration filter is swichtable."]
 pub type v4l2_av1_frame_restoration_type = ::std::os::raw::c_uint;
-#[doc = " struct v4l2_av1_loop_restoration - AV1 Loop Restauration as described in\n section 6.10.15 \"Loop restoration params semantics\" of the AV1 specification.\n\n @flags: See V4L2_AV1_LOOP_RESTORATION_FLAG_{}.\n @lr_unit_shift: specifies if the luma restoration size should be halved.\n @lr_uv_shift: specifies if the chroma size should be half the luma size.\n @reserved: padding field. Should be zeroed by applications.\n @frame_restoration_type: specifies the type of restoration used for each\n plane. See enum v4l2_av1_frame_restoration_type.\n @loop_restoration_size: specifies the size of loop restoration units in units\n of samples in the current plane."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_av1_loop_restoration {
@@ -3133,7 +3091,6 @@ const _: () = {
 	["Offset of field: v4l2_av1_loop_restoration::loop_restoration_size"]
 		[::std::mem::offset_of!(v4l2_av1_loop_restoration, loop_restoration_size) - 16usize];
 };
-#[doc = " struct v4l2_av1_cdef - AV1 CDEF params semantics as described in section\n 6.10.14 \"CDEF params semantics\" of the AV1 specification\n\n @damping_minus_3: controls the amount of damping in the deringing filter.\n @bits: specifies the number of bits needed to specify which CDEF filter to\n apply.\n @y_pri_strength: specifies the strength of the primary filter.\n @y_sec_strength: specifies the strength of the secondary filter.\n @uv_pri_strength: specifies the strength of the primary filter.\n @uv_sec_strength: specifies the strength of the secondary filter."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_av1_cdef {
@@ -3164,9 +3121,7 @@ pub const v4l2_av1_segment_feature_V4L2_AV1_SEG_LVL_REF_FRAME: v4l2_av1_segment_
 pub const v4l2_av1_segment_feature_V4L2_AV1_SEG_LVL_REF_SKIP: v4l2_av1_segment_feature = 6;
 pub const v4l2_av1_segment_feature_V4L2_AV1_SEG_LVL_REF_GLOBALMV: v4l2_av1_segment_feature = 7;
 pub const v4l2_av1_segment_feature_V4L2_AV1_SEG_LVL_MAX: v4l2_av1_segment_feature = 8;
-#[doc = " enum v4l2_av1_segment_feature - AV1 segment features as described in section\n 3 \"Symbols and abbreviated terms\" of the AV1 specification.\n\n @V4L2_AV1_SEG_LVL_ALT_Q: Index for quantizer segment feature.\n @V4L2_AV1_SEG_LVL_ALT_LF_Y_V: Index for vertical luma loop filter segment\n feature.\n @V4L2_AV1_SEG_LVL_REF_FRAME: Index for reference frame segment feature.\n @V4L2_AV1_SEG_LVL_REF_SKIP: Index for skip segment feature.\n @V4L2_AV1_SEG_LVL_REF_GLOBALMV: Index for global mv feature.\n @V4L2_AV1_SEG_LVL_MAX: Number of segment features."]
 pub type v4l2_av1_segment_feature = ::std::os::raw::c_uint;
-#[doc = " struct v4l2_av1_segmentation - AV1 Segmentation params as defined in section\n 6.8.13 \"Segmentation params semantics\" of the AV1 specification.\n\n @flags: see V4L2_AV1_SEGMENTATION_FLAG_{}.\n @last_active_seg_id: indicates the highest numbered segment id that has some\n enabled feature. This is used when decoding the segment id to only decode\n choices corresponding to used segments.\n @feature_enabled: bitmask defining which features are enabled in each\n segment. Use V4L2_AV1_SEGMENT_FEATURE_ENABLED to build a suitable mask.\n @feature_data: data attached to each feature. Data entry is only valid if the\n feature is enabled"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_av1_segmentation {
@@ -3187,7 +3142,6 @@ const _: () = {
 	["Offset of field: v4l2_av1_segmentation::feature_data"]
 		[::std::mem::offset_of!(v4l2_av1_segmentation, feature_data) - 10usize];
 };
-#[doc = " struct v4l2_av1_loop_filter - AV1 Loop filter params as defined in section\n 6.8.10 \"Loop filter semantics\" and 6.8.16 \"Loop filter delta parameters\n semantics\" of the AV1 specification.\n\n @flags: see V4L2_AV1_LOOP_FILTER_FLAG_{}\n @level: an array containing loop filter strength values. Different loop\n filter strength values from the array are used depending on the image plane\n being filtered, and the edge direction (vertical or horizontal) being\n filtered.\n @sharpness: indicates the sharpness level. The loop_filter_level and\n loop_filter_sharpness together determine when a block edge is filtered, and\n by how much the filtering can change the sample values. The loop filter\n process is described in section 7.14 of the AV1 specification.\n @ref_deltas: contains the adjustment needed for the filter level based on the\n chosen reference frame. If this syntax element is not present, it maintains\n its previous value.\n @mode_deltas: contains the adjustment needed for the filter level based on\n the chosen mode. If this syntax element is not present, it maintains its\n previous value.\n @delta_lf_res: specifies the left shift which should be applied to decoded\n loop filter delta values."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_av1_loop_filter {
@@ -3213,7 +3167,6 @@ const _: () = {
 	["Offset of field: v4l2_av1_loop_filter::delta_lf_res"]
 		[::std::mem::offset_of!(v4l2_av1_loop_filter, delta_lf_res) - 16usize];
 };
-#[doc = " struct v4l2_av1_quantization - AV1 Quantization params as defined in section\n 6.8.11 \"Quantization params semantics\" of the AV1 specification.\n\n @flags: see V4L2_AV1_QUANTIZATION_FLAG_{}\n @base_q_idx: indicates the base frame qindex. This is used for Y AC\n coefficients and as the base value for the other quantizers.\n @delta_q_y_dc: indicates the Y DC quantizer relative to base_q_idx.\n @delta_q_u_dc: indicates the U DC quantizer relative to base_q_idx.\n @delta_q_u_ac: indicates the U AC quantizer relative to base_q_idx.\n @delta_q_v_dc: indicates the V DC quantizer relative to base_q_idx.\n @delta_q_v_ac: indicates the V AC quantizer relative to base_q_idx.\n @qm_y: specifies the level in the quantizer matrix that should be used for\n luma plane decoding.\n @qm_u: specifies the level in the quantizer matrix that should be used for\n chroma U plane decoding.\n @qm_v: specifies the level in the quantizer matrix that should be used for\n chroma V plane decoding.\n @delta_q_res: specifies the left shift which should be applied to decoded\n quantizer index delta values."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_av1_quantization {
@@ -3252,7 +3205,6 @@ const _: () = {
 	["Offset of field: v4l2_av1_quantization::delta_q_res"]
 		[::std::mem::offset_of!(v4l2_av1_quantization, delta_q_res) - 10usize];
 };
-#[doc = " struct v4l2_av1_tile_info - AV1 Tile info as defined in section 6.8.14 \"Tile\n info semantics\" of the AV1 specification.\n\n @flags: see V4L2_AV1_TILE_INFO_FLAG_{}\n @context_update_tile_id: specifies which tile to use for the CDF update.\n @tile_rows: specifies the number of tiles down the frame.\n @tile_cols: specifies the number of tiles across the frame.\n @mi_col_starts: an array specifying the start column (in units of 4x4 luma\n samples) for each tile across the image.\n @mi_row_starts: an array specifying the start row (in units of 4x4 luma\n samples) for each tile down the image.\n @width_in_sbs_minus_1: specifies the width of a tile minus 1 in units of\n superblocks.\n @height_in_sbs_minus_1:  specifies the height of a tile minus 1 in units of\n superblocks.\n @tile_size_bytes: specifies the number of bytes needed to code each tile\n size.\n @reserved: padding field. Should be zeroed by applications."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_av1_tile_info {
@@ -3292,7 +3244,6 @@ pub const v4l2_av1_frame_type_V4L2_AV1_KEY_FRAME: v4l2_av1_frame_type = 0;
 pub const v4l2_av1_frame_type_V4L2_AV1_INTER_FRAME: v4l2_av1_frame_type = 1;
 pub const v4l2_av1_frame_type_V4L2_AV1_INTRA_ONLY_FRAME: v4l2_av1_frame_type = 2;
 pub const v4l2_av1_frame_type_V4L2_AV1_SWITCH_FRAME: v4l2_av1_frame_type = 3;
-#[doc = " enum v4l2_av1_frame_type - AV1 Frame Type\n\n @V4L2_AV1_KEY_FRAME: Key frame\n @V4L2_AV1_INTER_FRAME: Inter frame\n @V4L2_AV1_INTRA_ONLY_FRAME: Intra-only frame\n @V4L2_AV1_SWITCH_FRAME: Switch frame"]
 pub type v4l2_av1_frame_type = ::std::os::raw::c_uint;
 pub const v4l2_av1_interpolation_filter_V4L2_AV1_INTERPOLATION_FILTER_EIGHTTAP: v4l2_av1_interpolation_filter = 0;
 pub const v4l2_av1_interpolation_filter_V4L2_AV1_INTERPOLATION_FILTER_EIGHTTAP_SMOOTH: v4l2_av1_interpolation_filter =
@@ -3300,14 +3251,11 @@ pub const v4l2_av1_interpolation_filter_V4L2_AV1_INTERPOLATION_FILTER_EIGHTTAP_S
 pub const v4l2_av1_interpolation_filter_V4L2_AV1_INTERPOLATION_FILTER_EIGHTTAP_SHARP: v4l2_av1_interpolation_filter = 2;
 pub const v4l2_av1_interpolation_filter_V4L2_AV1_INTERPOLATION_FILTER_BILINEAR: v4l2_av1_interpolation_filter = 3;
 pub const v4l2_av1_interpolation_filter_V4L2_AV1_INTERPOLATION_FILTER_SWITCHABLE: v4l2_av1_interpolation_filter = 4;
-#[doc = " enum v4l2_av1_interpolation_filter - AV1 interpolation filter types\n\n @V4L2_AV1_INTERPOLATION_FILTER_EIGHTTAP: eight tap filter\n @V4L2_AV1_INTERPOLATION_FILTER_EIGHTTAP_SMOOTH: eight tap smooth filter\n @V4L2_AV1_INTERPOLATION_FILTER_EIGHTTAP_SHARP: eight tap sharp filter\n @V4L2_AV1_INTERPOLATION_FILTER_BILINEAR: bilinear filter\n @V4L2_AV1_INTERPOLATION_FILTER_SWITCHABLE: filter selection is signaled at\n the block level\n\n See section 6.8.9 \"Interpolation filter semantics\" of the AV1 specification\n for more details."]
 pub type v4l2_av1_interpolation_filter = ::std::os::raw::c_uint;
 pub const v4l2_av1_tx_mode_V4L2_AV1_TX_MODE_ONLY_4X4: v4l2_av1_tx_mode = 0;
 pub const v4l2_av1_tx_mode_V4L2_AV1_TX_MODE_LARGEST: v4l2_av1_tx_mode = 1;
 pub const v4l2_av1_tx_mode_V4L2_AV1_TX_MODE_SELECT: v4l2_av1_tx_mode = 2;
-#[doc = " enum v4l2_av1_tx_mode - AV1 Tx mode as described in section 6.8.21 \"TX mode\n semantics\" of the AV1 specification.\n @V4L2_AV1_TX_MODE_ONLY_4X4: the inverse transform will use only 4x4\n transforms\n @V4L2_AV1_TX_MODE_LARGEST: the inverse transform will use the largest\n transform size that fits inside the block\n @V4L2_AV1_TX_MODE_SELECT: the choice of transform size is specified\n explicitly for each block."]
 pub type v4l2_av1_tx_mode = ::std::os::raw::c_uint;
-#[doc = " struct v4l2_ctrl_av1_frame - Represents an AV1 Frame Header OBU.\n\n @tile_info: tile info\n @quantization: quantization params\n @segmentation: segmentation params\n @superres_denom: the denominator for the upscaling ratio.\n @loop_filter: loop filter params\n @cdef: cdef params\n @skip_mode_frame: specifies the frames to use for compound prediction when\n skip_mode is equal to 1.\n @primary_ref_frame: specifies which reference frame contains the CDF values\n and other state that should be loaded at the start of the frame.\n @loop_restoration: loop restoration params\n @global_motion: global motion params\n @flags: see V4L2_AV1_FRAME_FLAG_{}\n @frame_type: specifies the AV1 frame type\n @order_hint: specifies OrderHintBits least significant bits of the expected\n output order for this frame.\n @upscaled_width: the upscaled width.\n @interpolation_filter: specifies the filter selection used for performing\n inter prediction.\n @tx_mode: specifies how the transform size is determined.\n @frame_width_minus_1: add 1 to get the frame's width.\n @frame_height_minus_1: add 1 to get the frame's height\n @render_width_minus_1: add 1 to get the render width of the frame in luma\n samples.\n @render_height_minus_1: add 1 to get the render height of the frame in luma\n samples.\n @current_frame_id: specifies the frame id number for the current frame. Frame\n id numbers are additional information that do not affect the decoding\n process, but provide decoders with a way of detecting missing reference\n frames so that appropriate action can be taken.\n @buffer_removal_time: specifies the frame removal time in units of DecCT clock\n ticks counted from the removal time of the last random access point for\n operating point opNum.\n @reserved: padding field. Should be zeroed by applications.\n @order_hints: specifies the expected output order hint for each reference\n frame. This field corresponds to the OrderHints variable from the\n specification (section 5.9.2 \"Uncompressed header syntax\"). As such, this is\n only used for non-intra frames and ignored otherwise. order_hints[0] is\n always ignored.\n @reference_frame_ts: the V4L2 timestamp of the reference frame slots.\n @ref_frame_idx: used to index into @reference_frame_ts when decoding\n inter-frames. The meaning of this array is the same as in the specification.\n The timestamp refers to the timestamp field in struct v4l2_buffer. Use\n v4l2_timeval_to_ns() to convert the struct timeval to a __u64.\n @refresh_frame_flags: contains a bitmask that specifies which reference frame\n slots will be updated with the current frame after it is decoded."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_av1_frame {
@@ -3395,7 +3343,6 @@ const _: () = {
 	["Offset of field: v4l2_ctrl_av1_frame::refresh_frame_flags"]
 		[::std::mem::offset_of!(v4l2_ctrl_av1_frame, refresh_frame_flags) - 1783usize];
 };
-#[doc = " struct v4l2_ctrl_av1_film_grain - AV1 Film Grain parameters.\n\n Film grain parameters as specified by section 6.8.20 of the AV1 Specification.\n\n @flags: see V4L2_AV1_FILM_GRAIN_{}.\n @cr_mult: represents a multiplier for the cr component used in derivation of\n the input index to the cr component scaling function.\n @grain_seed: specifies the starting value for the pseudo-random numbers used\n during film grain synthesis.\n @film_grain_params_ref_idx: indicates which reference frame contains the\n film grain parameters to be used for this frame.\n @num_y_points: specifies the number of points for the piece-wise linear\n scaling function of the luma component.\n @point_y_value: represents the x (luma value) coordinate for the i-th point\n of the piecewise linear scaling function for luma component. The values are\n signaled on the scale of 0..255. In case of 10 bit video, these values\n correspond to luma values divided by 4. In case of 12 bit video, these values\n correspond to luma values divided by 16.\n @point_y_scaling:  represents the scaling (output) value for the i-th point\n of the piecewise linear scaling function for luma component.\n @num_cb_points: specifies the number of points for the piece-wise linear\n scaling function of the cb component.\n @point_cb_value: represents the x coordinate for the i-th point of the\n piece-wise linear scaling function for cb component. The values are signaled\n on the scale of 0..255.\n @point_cb_scaling: represents the scaling (output) value for the i-th point\n of the piecewise linear scaling function for cb component.\n @num_cr_points: specifies represents the number of points for the piece-wise\n linear scaling function of the cr component.\n @point_cr_value:  represents the x coordinate for the i-th point of the\n piece-wise linear scaling function for cr component. The values are signaled\n on the scale of 0..255.\n @point_cr_scaling:  represents the scaling (output) value for the i-th point\n of the piecewise linear scaling function for cr component.\n @grain_scaling_minus_8: represents the shift – 8 applied to the values of the\n chroma component. The grain_scaling_minus_8 can take values of 0..3 and\n determines the range and quantization step of the standard deviation of film\n grain.\n @ar_coeff_lag: specifies the number of auto-regressive coefficients for luma\n and chroma.\n @ar_coeffs_y_plus_128: specifies auto-regressive coefficients used for the Y\n plane.\n @ar_coeffs_cb_plus_128: specifies auto-regressive coefficients used for the U\n plane.\n @ar_coeffs_cr_plus_128: specifies auto-regressive coefficients used for the V\n plane.\n @ar_coeff_shift_minus_6: specifies the range of the auto-regressive\n coefficients. Values of 0, 1, 2, and 3 correspond to the ranges for\n auto-regressive coefficients of [-2, 2), [-1, 1), [-0.5, 0.5) and [-0.25,\n 0.25) respectively.\n @grain_scale_shift: specifies how much the Gaussian random numbers should be\n scaled down during the grain synthesis process.\n @cb_mult: represents a multiplier for the cb component used in derivation of\n the input index to the cb component scaling function.\n @cb_luma_mult: represents a multiplier for the average luma component used in\n derivation of the input index to the cb component scaling function.\n @cr_luma_mult: represents a multiplier for the average luma component used in\n derivation of the input index to the cr component scaling function.\n @cb_offset: represents an offset used in derivation of the input index to the\n cb component scaling function.\n @cr_offset: represents an offset used in derivation of the input index to the\n cr component scaling function.\n @reserved: padding field. Should be zeroed by applications."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_ctrl_av1_film_grain {
@@ -3610,7 +3557,6 @@ const _: () = {
 	["Offset of field: v4l2_area::width"][::std::mem::offset_of!(v4l2_area, width) - 0usize];
 	["Offset of field: v4l2_area::height"][::std::mem::offset_of!(v4l2_area, height) - 4usize];
 };
-#[doc = " struct v4l2_capability - Describes V4L2 device caps returned by VIDIOC_QUERYCAP\n\n @driver:\t   name of the driver module (e.g. \"bttv\")\n @card:\t   name of the card (e.g. \"Hauppauge WinTV\")\n @bus_info:\t   name of the bus (e.g. \"PCI:\" + pci_name(pci_dev) )\n @version:\t   KERNEL_VERSION\n @capabilities: capabilities of the physical device as a whole\n @device_caps:  capabilities accessed via this particular device (node)\n @reserved:\t   reserved fields for future extensions"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_capability {
@@ -3910,7 +3856,6 @@ const _: () = {
 	["Offset of field: v4l2_requestbuffers::flags"][::std::mem::offset_of!(v4l2_requestbuffers, flags) - 16usize];
 	["Offset of field: v4l2_requestbuffers::reserved"][::std::mem::offset_of!(v4l2_requestbuffers, reserved) - 17usize];
 };
-#[doc = " struct v4l2_plane - plane info for multi-planar buffers\n @bytesused:\t\tnumber of bytes occupied by data in the plane (payload)\n @length:\t\tsize of this plane (NOT the payload) in bytes\n @m.mem_offset:\twhen memory in the associated struct v4l2_buffer is\n\t\t\tV4L2_MEMORY_MMAP, equals the offset from the start of\n\t\t\tthe device memory for this plane (or is a \"cookie\" that\n\t\t\tshould be passed to mmap() called on the video node)\n @m.userptr:\t\twhen memory is V4L2_MEMORY_USERPTR, a userspace pointer\n\t\t\tpointing to this plane\n @m.fd:\t\twhen memory is V4L2_MEMORY_DMABUF, a userspace file\n\t\t\tdescriptor associated with this plane\n @m:\t\t\tunion of @mem_offset, @userptr and @fd\n @data_offset:\toffset in the plane to the start of data; usually 0,\n\t\t\tunless there is a header in front of the data\n @reserved:\t\tdrivers and applications must zero this array\n\n Multi-planar buffers consist of one or more planes, e.g. an YCbCr buffer\n with two planes can have one plane for Y, and another for interleaved CbCr\n components. Each plane can reside in a separate memory buffer, or even in\n a completely separate memory node (e.g. in embedded devices)."]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct v4l2_plane {
@@ -3947,7 +3892,6 @@ const _: () = {
 	["Offset of field: v4l2_plane::data_offset"][::std::mem::offset_of!(v4l2_plane, data_offset) - 16usize];
 	["Offset of field: v4l2_plane::reserved"][::std::mem::offset_of!(v4l2_plane, reserved) - 20usize];
 };
-#[doc = " struct v4l2_buffer - video buffer info\n @index:\tid number of the buffer\n @type:\tenum v4l2_buf_type; buffer type (type == *_MPLANE for\n\t\tmultiplanar buffers);\n @bytesused:\tnumber of bytes occupied by data in the buffer (payload);\n\t\tunused (set to 0) for multiplanar buffers\n @flags:\tbuffer informational flags\n @field:\tenum v4l2_field; field order of the image in the buffer\n @timestamp:\tframe timestamp\n @timecode:\tframe timecode\n @sequence:\tsequence count of this frame\n @memory:\tenum v4l2_memory; the method, in which the actual video data is\n\t\tpassed\n @m.offset:\tfor non-multiplanar buffers with memory == V4L2_MEMORY_MMAP;\n\t\toffset from the start of the device memory for this plane,\n\t\t(or a \"cookie\" that should be passed to mmap() as offset)\n @m.userptr:\tfor non-multiplanar buffers with memory == V4L2_MEMORY_USERPTR;\n\t\ta userspace pointer pointing to this buffer\n @m.fd:\t\tfor non-multiplanar buffers with memory == V4L2_MEMORY_DMABUF;\n\t\ta userspace file descriptor associated with this buffer\n @m.planes:\tfor multiplanar buffers; userspace pointer to the array of plane\n\t\tinfo structs for this buffer\n @m:\t\tunion of @offset, @userptr, @planes and @fd\n @length:\tsize in bytes of the buffer (NOT its payload) for single-plane\n\t\tbuffers (when type != *_MPLANE); number of elements in the\n\t\tplanes array for multi-plane buffers\n @reserved2:\tdrivers and applications must zero this field\n @request_fd: fd of the request that this buffer should use\n @reserved:\tfor backwards compatibility with applications that do not know\n\t\tabout @request_fd\n\n Contains data exchanged by application and driver using one of the Streaming\n I/O methods."]
 #[repr(C)]
 pub struct v4l2_buffer {
 	pub index: __u32,
@@ -4016,7 +3960,6 @@ const _: () = {
 	["Offset of field: v4l2_buffer::length"][::std::mem::offset_of!(v4l2_buffer, length) - 72usize];
 	["Offset of field: v4l2_buffer::reserved2"][::std::mem::offset_of!(v4l2_buffer, reserved2) - 76usize];
 };
-#[doc = " struct v4l2_exportbuffer - export of video buffer as DMABUF file descriptor\n\n @index:\tid number of the buffer\n @type:\tenum v4l2_buf_type; buffer type (type == *_MPLANE for\n\t\tmultiplanar buffers);\n @plane:\tindex of the plane to be exported, 0 for single plane queues\n @flags:\tflags for newly created file, currently only O_CLOEXEC is\n\t\tsupported, refer to manual of open syscall for more details\n @fd:\t\tfile descriptor associated with DMABUF (set by driver)\n @reserved:\tdrivers and applications must zero this array\n\n Contains data used for exporting a video buffer as DMABUF file descriptor.\n The buffer is identified by a 'cookie' returned by VIDIOC_QUERYBUF\n (identical to the cookie used to mmap() the buffer to userspace). All\n reserved fields must be set to zero. The field reserved0 is expected to\n become a structure 'type' allowing an alternative layout of the structure\n content. Therefore this field should not be used for any other extensions."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_exportbuffer {
@@ -4198,7 +4141,6 @@ const _: () = {
 	["Offset of field: v4l2_crop::type_"][::std::mem::offset_of!(v4l2_crop, type_) - 0usize];
 	["Offset of field: v4l2_crop::c"][::std::mem::offset_of!(v4l2_crop, c) - 4usize];
 };
-#[doc = " struct v4l2_selection - selection info\n @type:\tbuffer type (do not use *_MPLANE types)\n @target:\tSelection target, used to choose one of possible rectangles;\n\t\tdefined in v4l2-common.h; V4L2_SEL_TGT_* .\n @flags:\tconstraints flags, defined in v4l2-common.h; V4L2_SEL_FLAG_*.\n @r:\t\tcoordinates of selection window\n @reserved:\tfor future use, rounds structure size to 64 bytes, set to zero\n\n Hardware may use multiple helper windows to process a video stream.\n The structure is used to exchange this selection areas between\n an application and a driver."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_selection {
@@ -4240,7 +4182,6 @@ const _: () = {
 	["Offset of field: v4l2_standard::framelines"][::std::mem::offset_of!(v4l2_standard, framelines) - 48usize];
 	["Offset of field: v4l2_standard::reserved"][::std::mem::offset_of!(v4l2_standard, reserved) - 52usize];
 };
-#[doc = " struct v4l2_bt_timings - BT.656/BT.1120 timing data\n @width:\ttotal width of the active video in pixels\n @height:\ttotal height of the active video in lines\n @interlaced:\tInterlaced or progressive\n @polarities:\tPositive or negative polarities\n @pixelclock:\tPixel clock in HZ. Ex. 74.25MHz->74250000\n @hfrontporch:Horizontal front porch in pixels\n @hsync:\tHorizontal Sync length in pixels\n @hbackporch:\tHorizontal back porch in pixels\n @vfrontporch:Vertical front porch in lines\n @vsync:\tVertical Sync length in lines\n @vbackporch:\tVertical back porch in lines\n @il_vfrontporch:Vertical front porch for the even field\n\t\t(aka field 2) of interlaced field formats\n @il_vsync:\tVertical Sync length for the even field\n\t\t(aka field 2) of interlaced field formats\n @il_vbackporch:Vertical back porch for the even field\n\t\t(aka field 2) of interlaced field formats\n @standards:\tStandards the timing belongs to\n @flags:\tFlags\n @picture_aspect: The picture aspect ratio (hor/vert).\n @cea861_vic:\tVIC code as per the CEA-861 standard.\n @hdmi_vic:\tVIC code as per the HDMI standard.\n @reserved:\tReserved fields, must be zeroed.\n\n A note regarding vertical interlaced timings: height refers to the total\n height of the active video frame (= two fields). The blanking timings refer\n to the blanking of each field. So the height of the total frame is\n calculated as follows:\n\n tot_height = height + vfrontporch + vsync + vbackporch +\n                       il_vfrontporch + il_vsync + il_vbackporch\n\n The active height of each field is height / 2."]
 #[repr(C, packed)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_bt_timings {
@@ -4293,7 +4234,6 @@ const _: () = {
 	["Offset of field: v4l2_bt_timings::hdmi_vic"][::std::mem::offset_of!(v4l2_bt_timings, hdmi_vic) - 77usize];
 	["Offset of field: v4l2_bt_timings::reserved"][::std::mem::offset_of!(v4l2_bt_timings, reserved) - 78usize];
 };
-#[doc = " struct v4l2_dv_timings - DV timings\n @type:\tthe type of the timings\n @bt:\tBT656/1120 timings"]
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
 pub struct v4l2_dv_timings {
@@ -4321,7 +4261,6 @@ const _: () = {
 	["Alignment of v4l2_dv_timings"][::std::mem::align_of::<v4l2_dv_timings>() - 1usize];
 	["Offset of field: v4l2_dv_timings::type_"][::std::mem::offset_of!(v4l2_dv_timings, type_) - 0usize];
 };
-#[doc = " struct v4l2_enum_dv_timings - DV timings enumeration\n @index:\tenumeration index\n @pad:\tthe pad number for which to enumerate timings (used with\n\t\tv4l-subdev nodes only)\n @reserved:\tmust be zeroed\n @timings:\tthe timings for the given index"]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct v4l2_enum_dv_timings {
@@ -4340,7 +4279,6 @@ const _: () = {
 		[::std::mem::offset_of!(v4l2_enum_dv_timings, reserved) - 8usize];
 	["Offset of field: v4l2_enum_dv_timings::timings"][::std::mem::offset_of!(v4l2_enum_dv_timings, timings) - 16usize];
 };
-#[doc = " struct v4l2_bt_timings_cap - BT.656/BT.1120 timing capabilities\n @min_width:\t\twidth in pixels\n @max_width:\t\twidth in pixels\n @min_height:\t\theight in lines\n @max_height:\t\theight in lines\n @min_pixelclock:\tPixel clock in HZ. Ex. 74.25MHz->74250000\n @max_pixelclock:\tPixel clock in HZ. Ex. 74.25MHz->74250000\n @standards:\t\tSupported standards\n @capabilities:\tSupported capabilities\n @reserved:\t\tMust be zeroed"]
 #[repr(C, packed)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_bt_timings_cap {
@@ -4376,7 +4314,6 @@ const _: () = {
 		[::std::mem::offset_of!(v4l2_bt_timings_cap, capabilities) - 36usize];
 	["Offset of field: v4l2_bt_timings_cap::reserved"][::std::mem::offset_of!(v4l2_bt_timings_cap, reserved) - 40usize];
 };
-#[doc = " struct v4l2_dv_timings_cap - DV timings capabilities\n @type:\tthe type of the timings (same as in struct v4l2_dv_timings)\n @pad:\tthe pad number for which to query capabilities (used with\n\t\tv4l-subdev nodes only)\n @bt:\t\tthe BT656/1120 timings capabilities"]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct v4l2_dv_timings_cap {
@@ -5263,7 +5200,6 @@ const _: () = {
 	["Alignment of v4l2_mpeg_vbi_fmt_ivtv"][::std::mem::align_of::<v4l2_mpeg_vbi_fmt_ivtv>() - 1usize];
 	["Offset of field: v4l2_mpeg_vbi_fmt_ivtv::magic"][::std::mem::offset_of!(v4l2_mpeg_vbi_fmt_ivtv, magic) - 0usize];
 };
-#[doc = " struct v4l2_plane_pix_format - additional, per-plane format definition\n @sizeimage:\t\tmaximum size in bytes required for data, for which\n\t\t\tthis plane will be used\n @bytesperline:\tdistance in bytes between the leftmost pixels in two\n\t\t\tadjacent lines\n @reserved:\t\tdrivers and applications must zero this array"]
 #[repr(C, packed)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_plane_pix_format {
@@ -5282,7 +5218,6 @@ const _: () = {
 	["Offset of field: v4l2_plane_pix_format::reserved"]
 		[::std::mem::offset_of!(v4l2_plane_pix_format, reserved) - 8usize];
 };
-#[doc = " struct v4l2_pix_format_mplane - multiplanar format definition\n @width:\t\timage width in pixels\n @height:\t\timage height in pixels\n @pixelformat:\tlittle endian four character code (fourcc)\n @field:\t\tenum v4l2_field; field order (for interlaced video)\n @colorspace:\t\tenum v4l2_colorspace; supplemental to pixelformat\n @plane_fmt:\t\tper-plane information\n @num_planes:\t\tnumber of planes for this format\n @flags:\t\tformat flags (V4L2_PIX_FMT_FLAG_*)\n @ycbcr_enc:\t\tenum v4l2_ycbcr_encoding, Y'CbCr encoding\n @hsv_enc:\t\tenum v4l2_hsv_encoding, HSV encoding\n @quantization:\tenum v4l2_quantization, colorspace quantization\n @xfer_func:\t\tenum v4l2_xfer_func, colorspace transfer function\n @reserved:\t\tdrivers and applications must zero this array"]
 #[repr(C, packed)]
 #[derive(Copy, Clone)]
 pub struct v4l2_pix_format_mplane {
@@ -5341,7 +5276,6 @@ const _: () = {
 	["Offset of field: v4l2_pix_format_mplane::reserved"]
 		[::std::mem::offset_of!(v4l2_pix_format_mplane, reserved) - 185usize];
 };
-#[doc = " struct v4l2_sdr_format - SDR format definition\n @pixelformat:\tlittle endian four character code (fourcc)\n @buffersize:\t\tmaximum size in bytes required for data\n @reserved:\t\tdrivers and applications must zero this array"]
 #[repr(C, packed)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_sdr_format {
@@ -5357,7 +5291,6 @@ const _: () = {
 	["Offset of field: v4l2_sdr_format::buffersize"][::std::mem::offset_of!(v4l2_sdr_format, buffersize) - 4usize];
 	["Offset of field: v4l2_sdr_format::reserved"][::std::mem::offset_of!(v4l2_sdr_format, reserved) - 8usize];
 };
-#[doc = " struct v4l2_meta_format - metadata format definition\n @dataformat:\t\tlittle endian four character code (fourcc)\n @buffersize:\t\tmaximum size in bytes required for data\n @width:\t\tnumber of data units of data per line (valid for line\n\t\t\tbased formats only, see format documentation)\n @height:\t\tnumber of lines of data per buffer (valid for line based\n\t\t\tformats only)\n @bytesperline:\toffset between the beginnings of two adjacent lines in\n\t\t\tbytes (valid for line based formats only)"]
 #[repr(C, packed)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_meta_format {
@@ -5378,7 +5311,6 @@ const _: () = {
 	["Offset of field: v4l2_meta_format::bytesperline"]
 		[::std::mem::offset_of!(v4l2_meta_format, bytesperline) - 16usize];
 };
-#[doc = " struct v4l2_format - stream data format\n @type:\t\tenum v4l2_buf_type; type of the data stream\n @fmt.pix:\t\tdefinition of an image format\n @fmt.pix_mp:\t\tdefinition of a multiplanar image format\n @fmt.win:\t\tdefinition of an overlaid image\n @fmt.vbi:\t\traw VBI capture or output parameters\n @fmt.sliced:\t\tsliced VBI capture or output parameters\n @fmt.raw_data:\tplaceholder for future extensions and custom formats\n @fmt:\t\tunion of @pix, @pix_mp, @win, @vbi, @sliced, @sdr,\n\t\t\t@meta and @raw_data"]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct v4l2_format {
@@ -5531,7 +5463,6 @@ const _: () = {
 	["Offset of field: v4l2_event_src_change::changes"]
 		[::std::mem::offset_of!(v4l2_event_src_change, changes) - 0usize];
 };
-#[doc = " struct v4l2_event_motion_det - motion detection event\n @flags:             if V4L2_EVENT_MD_FL_HAVE_FRAME_SEQ is set, then the\n                     frame_sequence field is valid.\n @frame_sequence:    the frame sequence number associated with this event.\n @region_mask:       which regions detected motion."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_event_motion_det {
@@ -5679,7 +5610,6 @@ const _: () = {
 	["Offset of field: v4l2_dbg_chip_info::flags"][::std::mem::offset_of!(v4l2_dbg_chip_info, flags) - 68usize];
 	["Offset of field: v4l2_dbg_chip_info::reserved"][::std::mem::offset_of!(v4l2_dbg_chip_info, reserved) - 72usize];
 };
-#[doc = " struct v4l2_create_buffers - VIDIOC_CREATE_BUFS argument\n @index:\ton return, index of the first created buffer\n @count:\tentry: number of requested buffers,\n\t\treturn: number of created buffers\n @memory:\tenum v4l2_memory; buffer memory type\n @format:\tframe format, for which buffers are requested\n @capabilities: capabilities of this buffer type.\n @flags:\tadditional buffer management attributes (ignored unless the\n\t\tqueue has V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS capability\n\t\tand configured for MMAP streaming I/O).\n @max_num_buffers: if V4L2_BUF_CAP_SUPPORTS_MAX_NUM_BUFFERS capability flag is set\n\t\tthis field indicate the maximum possible number of buffers\n\t\tfor this queue.\n @reserved:\tfuture extensions"]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct v4l2_create_buffers {
@@ -5708,7 +5638,6 @@ const _: () = {
 	["Offset of field: v4l2_create_buffers::reserved"]
 		[::std::mem::offset_of!(v4l2_create_buffers, reserved) - 236usize];
 };
-#[doc = " struct v4l2_remove_buffers - VIDIOC_REMOVE_BUFS argument\n @index:\tthe first buffer to be removed\n @count:\tnumber of buffers to removed\n @type:\tenum v4l2_buf_type\n @reserved:\tfuture extensions"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct v4l2_remove_buffers {

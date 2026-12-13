@@ -11,6 +11,7 @@ include=${1:?pass the kernel UAPI include directory holding linux/videodev2.h}
 echo '#include <linux/videodev2.h>' >wrapper.h
 trap 'rm -f wrapper.h' EXIT
 bindgen wrapper.h \
+    --no-doc-comments \
     --allowlist-type 'v4l2.*' \
     --allowlist-var 'V4L2_.*' \
     --blocklist-type '(timeval|timespec|__time_t|__suseconds_t|__syscall_slong_t)' \
