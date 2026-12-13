@@ -157,14 +157,17 @@ impl Drop for Daemon {
 /// A main loop that quits with a failure once [`DEADLINE`] passes.
 pub(crate) fn run(mainloop: &MainLoopRc) {
 	let expired = Rc::new(Cell::new(false));
-	let timer = mainloop.loop_().add_timer({
-		let mainloop = mainloop.downgrade();
-		let expired = expired.clone();
-		move |_| {
-			expired.set(true);
-			mainloop.upgrade().unwrap().quit();
-		}
-	});
+	let timer = mainloop
+		.loop_()
+		.add_timer({
+			let mainloop = mainloop.downgrade();
+			let expired = expired.clone();
+			move |_| {
+				expired.set(true);
+				mainloop.upgrade().unwrap().quit();
+			}
+		})
+		.unwrap();
 	timer.update_timer(Some(DEADLINE), None).into_result().unwrap();
 	mainloop.run();
 	assert!(!expired.get(), "timed out");
@@ -474,59 +477,62 @@ fn video_stream_negotiates_and_flows() {
 	// arrives and the enumerated formats are back.
 	let offers = Rc::new(RefCell::new(Vec::new()));
 	let linked = RefCell::new(None);
-	let clock = mainloop.loop_().add_timer({
-		let (source, sink, offers) = (source.downgrade(), sink_weak, offers.clone());
-		let (received, sink_listener, mainloop) = (received.clone(), sink_listener.clone(), mainloop.downgrade());
-		move |_| {
-			// A later iteration destroys the sink its first frame dropped, unlinking its listener.
-			if received.get().is_some() && !offers.borrow().is_empty() && !sink_listener.linked() {
-				mainloop.upgrade().unwrap().quit();
-				return;
+	let clock = mainloop
+		.loop_()
+		.add_timer({
+			let (source, sink, offers) = (source.downgrade(), sink_weak, offers.clone());
+			let (received, sink_listener, mainloop) = (received.clone(), sink_listener.clone(), mainloop.downgrade());
+			move |_| {
+				// A later iteration destroys the sink its first frame dropped, unlinking its listener.
+				if received.get().is_some() && !offers.borrow().is_empty() && !sink_listener.linked() {
+					mainloop.upgrade().unwrap().quit();
+					return;
+				}
+				let source = source.upgrade().unwrap();
+				let paused = |stream: &StreamRc| matches!(stream.state(), StreamState::Paused | StreamState::Streaming);
+				// Linking precedes every frame, so the sink is alive until then.
+				let sink = || sink.upgrade().expect("the sink lives until its first frame");
+				if linked.borrow().is_none() && paused(&source) && paused(&sink()) {
+					let sink = sink();
+					let link: Link = core
+						.create_object(
+							"link-factory",
+							&properties! {
+								"link.output.node" => source.node_id().to_string(),
+								"link.input.node" => sink.node_id().to_string(),
+							},
+						)
+						.unwrap();
+					let node: Node = registry
+						.bind(&GlobalObject {
+							id: source.node_id(),
+							permissions: PermissionFlags::empty(),
+							type_: ObjectType::Node,
+							version: 0,
+							props: None::<&DictRef>,
+						})
+						.unwrap();
+					let listener = node
+						.add_listener_local()
+						.param({
+							let offers = offers.clone();
+							move |_, id, _, _, param| {
+								assert_eq!(id, ParamType::EnumFormat);
+								let mut info = VideoInfoRaw::new();
+								info.parse(param.unwrap()).unwrap();
+								offers.borrow_mut().push((info.format(), info.size()));
+							}
+						})
+						.register();
+					node.enum_params(0, Some(ParamType::EnumFormat), 0, u32::MAX);
+					*linked.borrow_mut() = Some((link, node, listener));
+				}
+				if source.state() == StreamState::Streaming {
+					source.trigger_process().unwrap();
+				}
 			}
-			let source = source.upgrade().unwrap();
-			let paused = |stream: &StreamRc| matches!(stream.state(), StreamState::Paused | StreamState::Streaming);
-			// Linking precedes every frame, so the sink is alive until then.
-			let sink = || sink.upgrade().expect("the sink lives until its first frame");
-			if linked.borrow().is_none() && paused(&source) && paused(&sink()) {
-				let sink = sink();
-				let link: Link = core
-					.create_object(
-						"link-factory",
-						&properties! {
-							"link.output.node" => source.node_id().to_string(),
-							"link.input.node" => sink.node_id().to_string(),
-						},
-					)
-					.unwrap();
-				let node: Node = registry
-					.bind(&GlobalObject {
-						id: source.node_id(),
-						permissions: PermissionFlags::empty(),
-						type_: ObjectType::Node,
-						version: 0,
-						props: None::<&DictRef>,
-					})
-					.unwrap();
-				let listener = node
-					.add_listener_local()
-					.param({
-						let offers = offers.clone();
-						move |_, id, _, _, param| {
-							assert_eq!(id, ParamType::EnumFormat);
-							let mut info = VideoInfoRaw::new();
-							info.parse(param.unwrap()).unwrap();
-							offers.borrow_mut().push((info.format(), info.size()));
-						}
-					})
-					.register();
-				node.enum_params(0, Some(ParamType::EnumFormat), 0, u32::MAX);
-				*linked.borrow_mut() = Some((link, node, listener));
-			}
-			if source.state() == StreamState::Streaming {
-				source.trigger_process().unwrap();
-			}
-		}
-	});
+		})
+		.unwrap();
 	let frame = Duration::from_millis(33);
 	clock.update_timer(Some(frame), Some(frame)).into_result().unwrap();
 	run(&mainloop);
@@ -863,16 +869,19 @@ fn callbacks_drop_their_own_listener() {
 	// A leaked loop lets the timer own its source.
 	let leaked = leak_main_loop(&mainloop);
 	let timer_slot = Rc::new(RefCell::new(None));
-	let timer = leaked.loop_().add_timer({
-		let (slot, survived, canary) = (Rc::downgrade(&timer_slot), survived.clone(), Canary);
-		move |_| {
-			let _ = &canary;
-			if let Some(slot) = slot.upgrade() {
-				survived.borrow_mut().push(("timer", drop_self(&slot)));
-				leaked.quit();
+	let timer = leaked
+		.loop_()
+		.add_timer({
+			let (slot, survived, canary) = (Rc::downgrade(&timer_slot), survived.clone(), Canary);
+			move |_| {
+				let _ = &canary;
+				if let Some(slot) = slot.upgrade() {
+					survived.borrow_mut().push(("timer", drop_self(&slot)));
+					leaked.quit();
+				}
 			}
-		}
-	});
+		})
+		.unwrap();
 	timer
 		.update_timer(Some(Duration::from_millis(1)), None)
 		.into_result()
