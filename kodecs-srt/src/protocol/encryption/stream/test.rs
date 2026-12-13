@@ -246,13 +246,17 @@ fn a_replaced_key_is_remembered_only_by_its_digest() {
 	let first = receiver.wrap().unwrap();
 	let replaced = receiver.odd_key.as_ref().unwrap().key().clone();
 
-	let km = sender.commission_next_key(DataEncryption::Even, &mut test_rng()).unwrap();
+	let km = sender
+		.commission_next_key(DataEncryption::Even, &mut test_rng())
+		.unwrap();
 	assert_eq!(receiver.refresh(&km), Ok(()));
 	assert_eq!(receiver.retired.len(), 1);
 	for retired in &receiver.retired {
 		let retained = retired.as_ref();
 		assert!(
-			!retained.windows(4).any(|w| replaced.as_bytes().windows(4).any(|k| k == w)),
+			!retained
+				.windows(4)
+				.any(|w| replaced.as_bytes().windows(4).any(|k| k == w)),
 			"the retired record holds part of the replaced key"
 		);
 	}
