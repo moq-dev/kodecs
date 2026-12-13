@@ -84,7 +84,7 @@ pub(super) fn run(data: &[u8], reached: &mut BTreeSet<Milestone>) -> bool {
 				publish: mode == 2,
 				stop: false,
 				stopped: None,
-				inbound: Some(ChunkDeserializer::new()),
+				inbound: Some(Box::new(ChunkDeserializer::new())),
 			});
 			(side, PeerType::Client)
 		}
@@ -174,7 +174,7 @@ struct Client {
 	stopped: Option<u32>,
 	/// Decodes the server's messages alongside the session, so a failure can be traced to the
 	/// stream that caused it; `None` once the server's bytes stop decoding.
-	inbound: Option<ChunkDeserializer>,
+	inbound: Option<Box<ChunkDeserializer>>,
 }
 
 impl Side {
