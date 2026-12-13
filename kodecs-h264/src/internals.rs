@@ -48,7 +48,7 @@ pub enum Kernel {
 	Average {
 		/// The kernel set.
 		set: Set,
-		/// 4, 8, or 16.
+		/// 2 (chroma's), 4, 8, or 16.
 		width: usize,
 	},
 	/// Chroma eighth-sample interpolation of square blocks `width` wide.
@@ -103,6 +103,10 @@ impl Kernel {
 				}
 				all.push(Kernel::Average { set, width });
 			}
+			// Chroma bi-prediction's 2-wide blocks.
+			if matches!(set, Set::Scalar | Set::Portable) {
+				all.push(Kernel::Average { set, width: 2 });
+			}
 		}
 		all.extend([8, 4, 2].map(|width| Kernel::Chroma { width }));
 		all.extend([4, 8].map(|size| Kernel::Transform { size }));
@@ -130,7 +134,8 @@ impl Kernel {
 				BLOCKS * width * width
 			}
 			Kernel::Transform { size } => BLOCKS * size * size,
-			Kernel::Deblock { chroma, .. } => BLOCKS * if chroma { 8 } else { 16 } * 8,
+			// Chroma filters p1 to q1 across its 8 lines, and luma p3 to q3 across its 16.
+			Kernel::Deblock { chroma, .. } => BLOCKS * if chroma { 8 * 4 } else { 16 * 8 },
 			Kernel::Intra { size } => BLOCKS * if size == 0 { 64 } else { size * size },
 			Kernel::Extend => (EXTEND.0 + 2 * PAD) * (EXTEND.1 + 2 * PAD) - EXTEND.0 * EXTEND.1,
 		};
