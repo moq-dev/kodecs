@@ -196,6 +196,7 @@ impl Paths {
 	/// `sLPC_Q14[i]`, its first field, to the end.
 	#[inline(always)]
 	fn copy_from(&mut self, dst: usize, src: usize, i: usize) {
+		#[inline(always)]
 		fn copy(rows: &mut [Lanes], dst: usize, src: usize) {
 			for row in rows {
 				row[dst] = row[src];

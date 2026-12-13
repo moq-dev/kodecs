@@ -67,7 +67,9 @@ pub fn decode(data: &[u8]) {
 	let channels = config.mapping.table.len();
 	let mut ours = IMPLEMENTATION.decoder(&config).unwrap();
 	let exact = IMPLEMENTATION.oracle() == Oracle::Exact;
-	let (mut ours_out, mut theirs_out) = (Vec::new(), Vec::new());
+	// A close tier's rounding compounds over packets, so its output is checked as a whole, by
+	// running energies that keep memory flat however many packets the input holds.
+	let (mut signal, mut noise) = (0.0f64, 0.0f64);
 	let mut theirs = Implementation::Libopus(Version::V1_6_1).decoder(&config).unwrap();
 	let mut ours_pcm = vec![0.0; MAX_FRAME * channels];
 	let mut theirs_pcm = vec![0.0; MAX_FRAME * channels];
@@ -100,18 +102,22 @@ pub fn decode(data: &[u8]) {
 			if exact {
 				let diff = Diff::new(theirs_pcm, ours_pcm);
 				assert!(diff.exact(), "packet {index}'s output differs: {diff}");
+			} else {
+				for (&t, &o) in theirs_pcm.iter().zip(ours_pcm) {
+					signal += f64::from(t).powi(2);
+					noise += (f64::from(t) - f64::from(o)).powi(2);
+				}
 			}
-			ours_out.extend_from_slice(ours_pcm);
-			theirs_out.extend_from_slice(theirs_pcm);
 			if !packet.is_empty() {
 				last = Some(samples);
 			}
 		}
 		index += 1;
 	}
-	// A close tier's rounding compounds over packets, so its output is checked as a whole.
-	let diff = Diff::new(&theirs_out, &ours_out);
-	assert!(IMPLEMENTATION.oracle().accepts(&diff, true), "output strays: {diff}");
+	if noise > 0.0 {
+		let snr = 10.0 * (signal / noise).log10();
+		assert!(snr >= Oracle::MIN_CONCEALED_SNR, "output strays: SNR {snr:.1} dB");
+	}
 }
 
 /// Seeds for each target, keyed by name: up to 64 packets of every reference stream from 1.6 s

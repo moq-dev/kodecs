@@ -22,6 +22,11 @@ const MAX_PACKET_BYTES: usize = 1275;
 const MAX_ITER: usize = 6;
 
 const LAMBDA_OFFSET: f32 = 1.2;
+const LAMBDA_SPEECH_ACT: f32 = -0.2;
+const LAMBDA_DELAYED_DECISIONS: f32 = -0.05;
+const LAMBDA_INPUT_QUALITY: f32 = -0.1;
+const LAMBDA_CODING_QUALITY: f32 = -0.2;
+const LAMBDA_QUANT_OFFSET: f32 = 0.8;
 
 /// The rate control loop's best iteration under the budget, to restore if no later one does
 /// better: made only when one is, so most frames never fill its buffer.
@@ -32,11 +37,6 @@ struct Lower {
 	nsq: nsq::State,
 	last_gain_index: i8,
 }
-const LAMBDA_SPEECH_ACT: f32 = -0.2;
-const LAMBDA_DELAYED_DECISIONS: f32 = -0.05;
-const LAMBDA_INPUT_QUALITY: f32 = -0.1;
-const LAMBDA_CODING_QUALITY: f32 = -0.2;
-const LAMBDA_QUANT_OFFSET: f32 = 0.8;
 
 /// `silk_encode_do_VAD_FLP`: measure the frame's speech activity and set its VAD and DTX
 /// state. `activity` is false when the Opus layer's detector found none.
