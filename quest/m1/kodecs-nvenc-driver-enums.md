@@ -1,4 +1,4 @@
-# [S] Read driver-written NVENC enums as integers
+# [S] Make every NVENC enum an integer newtype
 
 ## Goal
 
@@ -9,7 +9,9 @@ others the driver fills are still Rust enums: `NV_ENC_LOCK_BITSTREAM.pictureType
 (`NV_ENC_PIC_TYPE`, read by `Bitstream::lock`), and every enum field of the
 `NV_ENC_CONFIG` that `Encoder::get_preset_config` returns, such as
 `NV_ENC_PARAMS_RC_MODE`. A driver newer than the vendored headers can return a
-value they do not list, which is undefined behavior to read.
+value they do not list, which is undefined behavior to read. Every NVENC enum
+becomes an integer newtype, including input-only ones, so the rule needs no
+per-struct audit when the SDK changes.
 
 ## Plan
 
