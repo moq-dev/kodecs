@@ -61,3 +61,10 @@ summarizes every non-`unchanged` verdict with `value`, `lower`, and `upper`:
     the summary;
   - complete coverage accounting against `swole list`, plus `actionlint` and
     `nix develop --command just ci`.
+
+Measured (2026-12-13, `swole 0.2.0`, one hosted runner, paired against `f53e137`):
+the suite is 409 cases, and an A/A run timed out at 60 minutes after 264 of
+them ([run 49141790314](https://github.com/moq-dev/kodecs/actions/runs/49141790314)),
+so the matrix sharding branch applies. The same A/A run gave three `slower`
+verdicts on identical sources
+([kixel-ai/swole#370](https://github.com/kixel-ai/swole/issues/370)).
