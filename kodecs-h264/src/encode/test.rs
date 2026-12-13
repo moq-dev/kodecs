@@ -410,7 +410,8 @@ fn clip(kind: &str, width: usize, height: usize, frames: usize) -> Vec<Frame> {
 }
 
 /// Both bitrate modes over still, panning, noise, and cut clips, with a key frame requested midway:
-/// every picture decodes to the reconstruction, and the constant mode's one-second buffer, replayed here from the stream alone, overflows only at
+/// every picture decodes to the reconstruction, a higher bitrate codes at lower QPs, and the
+/// constant mode's one-second buffer, replayed here from the stream alone, overflows only at
 /// QP 51.
 #[test]
 fn rate_control() {
@@ -421,6 +422,7 @@ fn rate_control() {
 		// At one frame a second, each frame's budget is all the room the buffer has left, so a
 		// frame the model underestimates overflows unless it is coded again.
 		for (constant, fps) in [(false, 30), (true, 30), (true, 1)] {
+			let (mut first, mut last) = (None, i32::MAX);
 			for bitrate in [100_000, 400_000, 1_600_000] {
 				let bitrate = NonZeroU32::new(bitrate).unwrap();
 				let mut config = Config::new(width as u32, height as u32, (fps, 1));
@@ -434,6 +436,7 @@ fn rate_control() {
 				let mut decoder = Decoder::new();
 				let (buffer, drain) = (f64::from(bitrate.get()), f64::from(bitrate.get()) / f64::from(fps));
 				let mut fill = 0.0;
+				let mut qps = 0;
 				for (n, frame) in clip.iter().enumerate() {
 					let mut au = Vec::new();
 					encoder.encode(frame.planes(), n == frames / 2, &mut au).unwrap();
@@ -452,8 +455,10 @@ fn rate_control() {
 							"{kind} at {bitrate}: frame {n} overflows the buffer at QP {qp}"
 						);
 					}
-					// The encoder forgives fill past the buffer, which only QP 51 leaves.
-					fill = (fill + bits as f64 - drain).clamp(0.0, buffer);
+					// The encoder forgives what a picture at QP 51 adds past the buffer.
+					let next = (fill + bits as f64 - drain).max(0.0);
+					fill = if qp == 51 { next.min(fill.max(buffer)) } else { next };
+					qps += qp;
 
 					let mut rest = au.as_slice();
 					while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
@@ -467,7 +472,19 @@ fn rate_control() {
 						"{kind} at {bitrate}: frame {n} differs from the reconstruction"
 					);
 				}
+				// A higher rate never raises the QPs, and every clip needs more bits than the lowest
+				// rate gives at QP 0, so the highest lowers them.
+				assert!(
+					qps <= last,
+					"{kind} at {bitrate}: QPs summing {qps} where a lower rate's summed {last}"
+				);
+				first.get_or_insert(qps);
+				last = qps;
 			}
+			assert!(
+				Some(last) < first,
+				"{kind}: the highest rate's QPs are no lower than the lowest's"
+			);
 		}
 	}
 }

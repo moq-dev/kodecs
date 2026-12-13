@@ -104,9 +104,10 @@ impl Encoder {
 		};
 		let level = level(width_mbs, height_mbs, config.fps, bitrate)?;
 		// The level bounds the macroblocks.
+		let macroblocks = width_mbs * height_mbs;
 		let control = |bitrate, constant| {
-			let cap = au_bits(level, config.fps);
-			Spend::Rate(Control::new(bitrate, constant, config.fps, width_mbs * height_mbs, cap))
+			let caps = au_bits(level, config.fps, macroblocks);
+			Spend::Rate(Control::new(bitrate, constant, config.fps, macroblocks, caps))
 		};
 		let spend = match config.rate {
 			Rate::Quantizer(qp) if qp <= 51 => Spend::Fixed(qp),
@@ -208,11 +209,11 @@ impl Encoder {
 			};
 			let bits = 8 * (out.len() - start);
 			// QP rises on each retry, so this ends by QP 51.
-			if qp == 51 || control.fits(bits) {
+			if qp == 51 || control.fits(idr, bits) {
 				control.commit(idr, complexity, qp, bits);
 				break;
 			}
-			qp = control.retry(qp, bits, std::mem::take(&mut first));
+			qp = control.retry(idr, qp, bits, std::mem::take(&mut first));
 			out.truncate(start);
 		}
 		self.pic.extend();
@@ -433,15 +434,18 @@ fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32), bitrate: Option<NonZe
 	Err(Error::Level)
 }
 
-/// The most bits `level` lets an access unit after the first take at `fps`,
-/// `384 * MaxMBPS * (tr(n) - tr(n - 1)) / MinCR` bytes (A.3.1), which holds the first too:
-/// `level` picks a MaxMBPS of at least a frame's macroblocks per frame interval.
-fn au_bits(level: Level, fps: (u32, u32)) -> f64 {
-	let (_, max_mbps, _, _, min_cr) = LEVELS
+/// The most bits `level` lets the first access unit and each later one take, for pictures of
+/// `macroblocks` at `fps`: `384 * Max(PicSizeInMbs, fR * MaxMBPS) / MinCR` bytes, and
+/// `384 * MaxMBPS * (tr(n) - tr(n - 1)) / MinCR` (A.3.1).
+fn au_bits(level: Level, fps: (u32, u32), macroblocks: u32) -> [f64; 2] {
+	let (_, max_mbps, max_fps, _, min_cr) = LEVELS
 		.into_iter()
 		.find(|row| row.0 == level)
 		.unwrap_or(LEVELS[LEVELS.len() - 1]);
-	8.0 * 384.0 * max_mbps as f64 * f64::from(fps.1) / f64::from(fps.0) / min_cr as f64
+	let (max_mbps, max_fps, min_cr) = (max_mbps as f64, max_fps as f64, min_cr as f64);
+	let first = f64::from(macroblocks).max(max_mbps / max_fps);
+	let later = max_mbps * f64::from(fps.1) / f64::from(fps.0);
+	[first, later].map(|mbs| 8.0 * 384.0 * mbs / min_cr)
 }
 
 #[cfg(test)]
