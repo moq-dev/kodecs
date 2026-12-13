@@ -11,7 +11,11 @@ library or symbol that failed to load.
 convert to `anyhow::Error` with `?`. A failed access unit no longer leaves the
 pictures that came due before it queued for the next call: they are in
 `DecodeError::frames`, so a caller that wants every picture takes them from the
-error instead of waiting for the next call to return them.
+error instead of waiting for the next call to return them. Ignoring the error,
+or propagating it with `?`, drops them. This includes the pictures an export
+failure left queued for the next `Decoder::decode` when that call fails.
+`DecodeError` displays as "decode the access unit" with `DecodeError::error` as
+its source, so print it with `{:#}` to see why.
 
 ```rust,no_run
 # fn run(decoder: &mut kodecs_vaapi::decode::Decoder, unit: &[u8]) {

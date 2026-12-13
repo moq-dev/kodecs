@@ -197,13 +197,15 @@ impl<F> DecodeError<F> {
 
 impl<F> std::fmt::Display for DecodeError<F> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		std::fmt::Display::fmt(&self.error, f)
+		f.write_str("decode the access unit")
 	}
 }
 
+/// The cause is [`DecodeError::error`] itself, so a caller that converts this
+/// to `anyhow::Error` still finds it, and everything under it, in `chain()`.
 impl<F: std::fmt::Debug> std::error::Error for DecodeError<F> {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		self.error.source()
+		Some(self.error.as_ref())
 	}
 }
 
@@ -445,7 +447,8 @@ impl Decoder {
 	/// [`DecodeExportedError::Decode`] when the access unit does not decode,
 	/// holding the pictures that came due before it failed, and
 	/// [`DecodeExportedError::Export`] when a picture that came due could not
-	/// be exported, whether or not the access unit decoded. On an export
+	/// be exported, whether or not the access unit decoded: a decode failure
+	/// in the same call is only logged. On an export
 	/// failure the batch stays queued, less a picture that failed to decode
 	/// ([`ExportError::Sync`]): the next [`Decoder::decode`] downloads it ahead
 	/// of its own pictures, so a caller can switch to it
