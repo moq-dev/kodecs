@@ -177,9 +177,15 @@ impl StreamKey {
 	pub(crate) fn apply(&self, iv: &StreamInitializationVector, data: &mut [u8]) {
 		let iv = iv.as_bytes().into();
 		match &self.cipher {
-			BlockCipher::Aes128(c) => ctr::Ctr64BE::<&Aes128>::from_core(ctr::CtrCore::inner_iv_init(c, iv)).apply_keystream(data),
-			BlockCipher::Aes192(c) => ctr::Ctr64BE::<&Aes192>::from_core(ctr::CtrCore::inner_iv_init(c, iv)).apply_keystream(data),
-			BlockCipher::Aes256(c) => ctr::Ctr64BE::<&Aes256>::from_core(ctr::CtrCore::inner_iv_init(c, iv)).apply_keystream(data),
+			BlockCipher::Aes128(c) => {
+				ctr::Ctr64BE::<&Aes128>::from_core(ctr::CtrCore::inner_iv_init(c, iv)).apply_keystream(data)
+			}
+			BlockCipher::Aes192(c) => {
+				ctr::Ctr64BE::<&Aes192>::from_core(ctr::CtrCore::inner_iv_init(c, iv)).apply_keystream(data)
+			}
+			BlockCipher::Aes256(c) => {
+				ctr::Ctr64BE::<&Aes256>::from_core(ctr::CtrCore::inner_iv_init(c, iv)).apply_keystream(data)
+			}
 		}
 	}
 }

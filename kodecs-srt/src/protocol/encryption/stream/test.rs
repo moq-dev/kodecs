@@ -10,10 +10,6 @@ fn key(bytes: &[u8]) -> Option<StreamKey> {
 	EncryptionKey::try_from(bytes).map(StreamKey::new)
 }
 
-fn rng() -> Rng {
-	Rng::from_source(&mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7))
-}
-
 #[test]
 fn wrap_keys() {
 	let salt = b"\x00\x00\x00\x00\x00\x00\x00\x00\x85\x2c\x3c\xcd\x02\x65\x1a\x22";
@@ -89,7 +85,9 @@ fn unwrap_checks_the_key_material() {
 		assert_eq!(StreamEncryptionKeys::unwrap_from(&pass, &km), Ok(keys));
 	}
 
-	let km = StreamEncryptionKeys::new_random(&pass, KeySize::AES128, &mut test_rng()).wrap().unwrap();
+	let km = StreamEncryptionKeys::new_random(&pass, KeySize::AES128, &mut test_rng())
+		.wrap()
+		.unwrap();
 	// Both keys read as one of twice the size, which then fails to unwrap.
 	let one_flag = KeyingMaterialMessage {
 		key_flags: KeyFlags::EVEN,
@@ -139,16 +137,22 @@ fn refresh_keeps_the_salt_and_size() {
 	let mut receiver = StreamEncryptionKeys::new_random(&pass, KeySize::AES128, &mut test_rng());
 	let mut sender = receiver.peer(&pass);
 
-	let km = sender.commission_next_key(DataEncryption::Even, &mut test_rng()).unwrap();
+	let km = sender
+		.commission_next_key(DataEncryption::Even, &mut test_rng())
+		.unwrap();
 	assert_eq!(receiver.refresh(&km), Ok(()));
 	assert_eq!(receiver.wrap(), sender.wrap());
 
-	let other_salt = StreamEncryptionKeys::new_random(&pass, KeySize::AES128, &mut test_rng()).wrap().unwrap();
+	let other_salt = StreamEncryptionKeys::new_random(&pass, KeySize::AES128, &mut test_rng())
+		.wrap()
+		.unwrap();
 	assert_eq!(receiver.refresh(&other_salt), Err(KeyMaterialError::Rekeyed));
 
 	let other_size = KeyingMaterialMessage {
 		salt: km.salt.clone(),
-		..StreamEncryptionKeys::new_random(&pass, KeySize::AES256, &mut test_rng()).wrap().unwrap()
+		..StreamEncryptionKeys::new_random(&pass, KeySize::AES256, &mut test_rng())
+			.wrap()
+			.unwrap()
 	};
 	assert_eq!(receiver.refresh(&other_size), Err(KeyMaterialError::Rekeyed));
 	assert_eq!(receiver.wrap(), sender.wrap());

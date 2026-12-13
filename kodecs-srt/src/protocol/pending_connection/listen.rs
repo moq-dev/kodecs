@@ -270,8 +270,7 @@ impl Listen<AccessControlWait> {
 				let (hsv5, settings, cipher) = match response {
 					GenHsv5Result::Accept(h, c, k) => (h, c, k),
 					GenHsv5Result::Reject(r) => {
-						let (packet, r) =
-							make_rejection(self.local_sockid, &shake, conclusion.from, timestamp, r);
+						let (packet, r) = make_rejection(self.local_sockid, &shake, conclusion.from, timestamp, r);
 						return AccessControlOutcome::Reject(packet, r);
 					}
 				};
@@ -331,9 +330,9 @@ mod test {
 		time::Duration,
 	};
 
+	use crate::rng::test_rng;
 	use assert_matches::assert_matches;
 	use bytes::Bytes;
-	use crate::rng::test_rng;
 
 	use crate::options::*;
 
@@ -589,9 +588,13 @@ mod test {
 	}
 
 	fn key_material(passphrase: &str, key_size: KeySize) -> KeyingMaterialMessage {
-		CipherSettings::new_random(&key_settings(passphrase, key_size), &Default::default(), &mut test_rng())
-			.wrap_keying_material()
-			.unwrap()
+		CipherSettings::new_random(
+			&key_settings(passphrase, key_size),
+			&Default::default(),
+			&mut test_rng(),
+		)
+		.wrap_keying_material()
+		.unwrap()
 	}
 
 	/// Every key material mismatch a caller can send is refused with libsrt's reason, where

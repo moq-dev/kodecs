@@ -65,6 +65,35 @@ impl ConnectionStatus {
 		}
 	}
 
+	/// When [`check_sender_shutdown`](Self::check_sender_shutdown) or
+	/// [`check_receive_close_timeout`](Self::check_receive_close_timeout) next changes anything,
+	/// given what each waits for.
+	pub(crate) fn next_check(
+		&self,
+		now: Instant,
+		send_buffer_flushed: bool,
+		receive_buffer_drained: bool,
+		receive_buffer_flushed: bool,
+		output_empty: bool,
+	) -> Option<Instant> {
+		let sender = match self.sender {
+			SenderStatus::Shutdown(_) | SenderStatus::Drain(_) if send_buffer_flushed && output_empty => Some(now),
+			SenderStatus::Shutdown(deadline) | SenderStatus::Drain(deadline) => Some(deadline),
+			SenderStatus::Closed
+				if matches!(self.connection, LinkStatus::Open) && receive_buffer_flushed && output_empty =>
+			{
+				Some(now)
+			}
+			SenderStatus::Open(_) | SenderStatus::Closed => None,
+		};
+		let receiver = match self.receiver {
+			ReceiverStatus::Drain(_) if receive_buffer_drained => Some(now),
+			ReceiverStatus::Drain(deadline) => Some(deadline),
+			ReceiverStatus::Open(_) | ReceiverStatus::Closed => None,
+		};
+		[sender, receiver].into_iter().flatten().min()
+	}
+
 	pub(crate) fn on_data_stream_closed(&mut self, now: Instant) {
 		if let SenderStatus::Open(timeout) = self.sender {
 			info!("data stream closed, sender is in shutdown");
@@ -118,12 +147,12 @@ impl ConnectionStatus {
 		output_empty: bool,
 	) -> bool {
 		let result = match self.sender {
-			SenderStatus::Shutdown(timeout) if send_buffer_flushed && output_empty || now > timeout => {
+			SenderStatus::Shutdown(timeout) if send_buffer_flushed && output_empty || now >= timeout => {
 				info!("sender Shutdown -> Drain");
 				self.sender = SenderStatus::Drain(timeout);
 				true
 			}
-			SenderStatus::Drain(timeout) if send_buffer_flushed && output_empty || now > timeout => {
+			SenderStatus::Drain(timeout) if send_buffer_flushed && output_empty || now >= timeout => {
 				info!("sender Drain -> Closed");
 				self.sender = SenderStatus::Closed;
 				false
@@ -137,14 +166,16 @@ impl ConnectionStatus {
 		result
 	}
 
+	/// Close a draining receiver once it releases what it holds, or at its deadline. Only the
+	/// application is left to wait for, so this needs no ACK2.
 	pub(crate) fn check_receive_close_timeout(
 		&mut self,
 		now: Instant,
-		receive_buffer_flushed: bool,
+		receive_buffer_drained: bool,
 		log_sockid: SocketId,
 	) -> bool {
 		match self.receiver {
-			ReceiverStatus::Drain(_) if receive_buffer_flushed => {
+			ReceiverStatus::Drain(_) if receive_buffer_drained => {
 				self.receiver = ReceiverStatus::Closed;
 				self.connection = LinkStatus::Closed;
 				info!(socket_id = ?log_sockid, "receiver closed and flushed, connection is closed");

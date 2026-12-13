@@ -156,7 +156,6 @@ fn precise_ts0() {
 	let r_sa = ([127, 0, 0, 1], 2222).into();
 	let s_sa: SocketAddr = ([127, 0, 0, 1], 2224).into();
 
-
 	let rtt2 = Duration::from_millis(500);
 
 	let start = Instant::ZERO;
@@ -227,7 +226,6 @@ fn lossy_connect() {
 fn do_lossy_connect(seed: u64) {
 	let c_sa: SocketAddr = ([127, 0, 0, 1], 2222).into();
 	let l_sa: SocketAddr = ([127, 0, 0, 1], 2224).into();
-
 
 	let start = Instant::ZERO;
 

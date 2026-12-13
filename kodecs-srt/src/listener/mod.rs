@@ -718,7 +718,13 @@ mod test {
 		});
 		assert_eq!(packet(&mut listener, start(), keepalive), Action::WaitForInput);
 		assert!(listener.sessions.is_empty());
-		let response = induction_response(&listener.settings, listener.socket_id, TimeStamp::MIN, test_induction(), 1);
+		let response = induction_response(
+			&listener.settings,
+			listener.socket_id,
+			TimeStamp::MIN,
+			test_induction(),
+			1,
+		);
 		assert_eq!(packet(&mut listener, start(), response), Action::WaitForInput);
 		assert_eq!(listener.stats.rx_unsolicited, 2);
 	}
@@ -825,7 +831,10 @@ mod test {
 				admitted += 1;
 				let action = listener.handle_input(
 					now,
-					Input::AccessResponse(Some((id, AccessControlResponse::Rejected(crate::access::ServerRejectReason::Forbidden.into())))),
+					Input::AccessResponse(Some((
+						id,
+						AccessControlResponse::Rejected(crate::access::ServerRejectReason::Forbidden.into()),
+					))),
 				);
 				assert_matches!(action, Action::RejectConnection(..));
 			}

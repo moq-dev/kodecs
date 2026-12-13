@@ -10,13 +10,13 @@ use bytes::Bytes;
 
 use crate::{
 	connection::{ConnectionSettings, ConnectionStatus},
-	settings::CipherSettings,
 	options::*,
 	packet::*,
 	protocol::{
 		output::Output,
 		time::{TimeBase, Timers},
 	},
+	settings::CipherSettings,
 	statistics::SocketStatistics,
 };
 
@@ -46,10 +46,15 @@ impl Sender {
 		self.send_buffer.is_flushed()
 	}
 
-	/// Whether the pacing timer has work, given the sender's drain `deadline` once closing.
-	pub(crate) fn has_packets_to_send(&self, deadline: Option<Instant>) -> bool {
-		self.send_buffer
-			.has_packets_to_send(deadline.map(|deadline| self.time_base.timestamp_from(deadline)))
+	/// Whether the pacing timer has work at `now`, given the sender's drain `deadline` once
+	/// closing.
+	pub(crate) fn has_packets_to_send(&self, now: Instant, deadline: Option<Instant>) -> bool {
+		self.send_buffer.has_packets_to_send(now, deadline)
+	}
+
+	/// The earliest retransmission timeout, which the pacing timer serves once it passes.
+	pub(crate) fn next_rto(&self) -> Option<Instant> {
+		self.send_buffer.next_rto()
 	}
 
 	pub(crate) fn tx_buffered_time(&self) -> Duration {
@@ -190,15 +195,8 @@ impl<'a> SenderContext<'a> {
 
 	pub(crate) fn on_snd_event(&mut self, now: Instant, elapsed_periods: u32) {
 		use SenderAction::*;
-		let ts_now = self.sender.time_base.timestamp_from(now);
-		let deadline = self
-			.status
-			.sender_deadline()
-			.map(|deadline| self.sender.time_base.timestamp_from(deadline));
-		let actions = self
-			.sender
-			.send_buffer
-			.next_snd_actions(ts_now, elapsed_periods, deadline);
+		let deadline = self.status.sender_deadline();
+		let actions = self.sender.send_buffer.next_snd_actions(now, elapsed_periods, deadline);
 		for action in actions {
 			match action {
 				Close => {

@@ -167,15 +167,41 @@ pub(crate) struct AutomaticRepeatRequestAlgorithm {
 	ack_history_window: AckHistoryWindow,
 
 	rtt: Rtt,
+
+	/// The most loss list entries a NAK carries: as many as fit the negotiated payload.
+	nak_capacity: usize,
 }
 
 impl AutomaticRepeatRequestAlgorithm {
+	#[cfg(test)]
 	pub(crate) fn new(
 		socket_start_time: Instant,
 		tsbpd_latency: Duration,
 		too_late_packet_drop: bool,
 		init_seq_num: SeqNumber,
 		buffer_size_packets: PacketCount,
+	) -> Self {
+		Self::with_link(
+			socket_start_time,
+			tsbpd_latency,
+			too_late_packet_drop,
+			init_seq_num,
+			buffer_size_packets,
+			Rtt::default(),
+			usize::MAX,
+		)
+	}
+
+	/// A receiver starting from the handshake's `rtt`, whose NAKs carry at most `nak_capacity`
+	/// loss list entries.
+	pub(crate) fn with_link(
+		socket_start_time: Instant,
+		tsbpd_latency: Duration,
+		too_late_packet_drop: bool,
+		init_seq_num: SeqNumber,
+		buffer_size_packets: PacketCount,
+		rtt: Rtt,
+		nak_capacity: usize,
 	) -> Self {
 		Self {
 			link_capacity_estimate: LinkCapacityEstimate::new(),
@@ -188,7 +214,9 @@ impl AutomaticRepeatRequestAlgorithm {
 				buffer_size_packets,
 			),
 			ack_history_window: AckHistoryWindow::new(tsbpd_latency, init_seq_num),
-			rtt: Rtt::default(),
+			rtt,
+			// A range takes two entries, so a NAK always fits one.
+			nak_capacity: nak_capacity.max(2),
 		}
 	}
 
@@ -201,8 +229,21 @@ impl AutomaticRepeatRequestAlgorithm {
 		self.receive_buffer.assert_bounded();
 	}
 
+	/// Whether every received message was released or dropped. Only this matters once the
+	/// network is gone.
+	pub(crate) fn is_drained(&self) -> bool {
+		self.receive_buffer.is_empty()
+	}
+
+	/// Whether it is drained and the peer confirmed the ACK of everything received, so it has
+	/// nothing left to retransmit to us.
 	pub(crate) fn is_flushed(&self) -> bool {
-		self.receive_buffer.is_empty() && self.ack_history_window.is_finished(self.receive_buffer.next_ack_dsn())
+		self.is_drained() && self.ack_history_window.is_finished(self.receive_buffer.next_ack_dsn())
+	}
+
+	/// Whether a packet is missing, which the NAK timer reports.
+	pub(crate) fn has_loss(&self) -> bool {
+		self.receive_buffer.has_loss()
 	}
 
 	pub(crate) fn unacked_packet_count(&self) -> u32 {
@@ -250,7 +291,8 @@ impl AutomaticRepeatRequestAlgorithm {
 	}
 
 	pub(crate) fn on_nak_event(&mut self, now: Instant) -> Option<CompressedLossList> {
-		self.receive_buffer.prepare_loss_list(now, self.rtt.mean())
+		self.receive_buffer
+			.prepare_loss_list(now, self.rtt.mean(), self.nak_capacity)
 	}
 
 	pub(crate) fn handle_data_packet(

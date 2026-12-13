@@ -21,7 +21,7 @@ use crate::{
 		output::Output,
 		receiver::{Receiver, ReceiverContext},
 		sender::{Sender, SenderContext},
-		time::Timers,
+		time::{Rtt, Timers},
 	},
 	settings::CipherSettings,
 	statistics::SocketStatistics,
@@ -101,6 +101,8 @@ pub struct DuplexConnection {
 	sender: Sender,
 	receiver: Receiver,
 	stats: SocketStatistics,
+	/// Whether the statistics timer fired since the driver last took a report.
+	statistics_due: bool,
 	status: ConnectionStatus,
 }
 
@@ -174,8 +176,10 @@ impl DuplexConnection {
 				settings.peer_last_seen,
 				settings.statistics_interval,
 				settings.peer_idle_timeout,
+				&Rtt::initial(settings.rtt),
 			),
 			stats: SocketStatistics::new(),
+			statistics_due: false,
 			receiver: Receiver::new(&settings, receive_cipher),
 			sender: Sender::new(&settings, send_cipher),
 			settings,
@@ -219,9 +223,7 @@ impl DuplexConnection {
 	/// The keys of whichever direction owns them.
 	#[cfg(test)]
 	pub(crate) fn stream_keys(&self) -> Option<&crate::protocol::encryption::stream::StreamEncryptionKeys> {
-		self.sender
-			.stream_keys()
-			.or(self.receiver.decryption.stream_keys())
+		self.sender.stream_keys().or(self.receiver.decryption.stream_keys())
 	}
 
 	/// Panics if the send or receive buffer escapes its own capacity or ordering.
@@ -291,22 +293,47 @@ impl DuplexConnection {
 		}
 	}
 
-	/// When the connection next needs a turn. A driver with no room for released data passes
-	/// `releasing: false`, so a message waiting for that room doesn't wake it until then.
+	/// When the connection next needs a turn: the earliest deadline it schedules, each from the
+	/// state that arms it, so a quiet connection sleeps until something is due. A driver with no
+	/// room for released data passes `releasing: false`, so a message waiting for that room
+	/// doesn't wake it until then.
 	pub fn next_timer(&self, now: Instant, releasing: bool) -> Instant {
-		let has_packets_to_send = self.sender.has_packets_to_send(self.status.sender_deadline());
+		if !self.is_open() {
+			return now;
+		}
 		let next_message = releasing
 			.then(|| self.receiver.arq.next_message_release_time())
 			.flatten();
 		if let Some(deadline) = self.status.local_drain_deadline() {
-			if self.receiver.is_flushed() {
+			if self.receiver.is_drained() {
 				return now;
 			}
 			return next_message.map_or(deadline, |release| release.min(deadline)).max(now);
 		}
-		let unacked_packets = self.receiver.arq.unacked_packet_count();
-		self.timers
-			.next_timer(now, has_packets_to_send, next_message, unacked_packets)
+		let busy = self.sender.has_packets_to_send(now, self.status.sender_deadline());
+		let deadlines = [
+			Some(self.timers.next_peer_idle()),
+			Some(self.timers.next_statistics()),
+			Some(self.output.next_keepalive()),
+			self.receiver.has_loss().then(|| self.timers.next_nak()),
+			(self.receiver.arq.unacked_packet_count() > 0).then(|| self.timers.next_full_ack()),
+			self.timers.next_snd(busy),
+			// A due timeout makes the sender busy, so pacing then decides when it goes out.
+			(!busy).then(|| self.sender.next_rto()).flatten(),
+			next_message,
+			self.status.next_check(
+				now,
+				self.sender.is_flushed(),
+				self.receiver.is_drained(),
+				self.receiver.is_flushed(),
+				self.output.is_empty(),
+			),
+		];
+		deadlines
+			.into_iter()
+			.flatten()
+			.min()
+			.map_or(now, |deadline| deadline.max(now))
 	}
 
 	pub fn should_close(&mut self, now: Instant) -> bool {
@@ -318,8 +345,18 @@ impl DuplexConnection {
 		}
 	}
 
+	/// Whether a statistics report is due, which a driver takes once with
+	/// [`update_statistics`](Self::update_statistics). A report [`check_timers`](Self::check_timers)
+	/// found due waits here until then.
 	pub fn should_update_statistics(&mut self, now: Instant) -> bool {
-		self.timers.check_statistics(now).is_some()
+		self.check_statistics(now);
+		std::mem::take(&mut self.statistics_due)
+	}
+
+	fn check_statistics(&mut self, now: Instant) {
+		if self.timers.check_statistics(now).is_some() {
+			self.statistics_due = true;
+		}
 	}
 
 	pub fn statistics(&self) -> &SocketStatistics {
@@ -338,19 +375,21 @@ impl DuplexConnection {
 		if self.status.local_drain_deadline().is_some() {
 			if self
 				.status
-				.check_receive_close_timeout(now, self.receiver.is_flushed(), self.settings.local_sockid)
+				.check_receive_close_timeout(now, self.receiver.is_drained(), self.settings.local_sockid)
 			{
 				self.receiver().on_close_timeout();
 			}
 			return self.next_timer(now, true);
 		}
+		self.check_statistics(now);
 		if self.timers.check_full_ack(now).is_some() {
 			self.receiver().on_full_ack_event(now);
 		}
 		if self.timers.check_nak(now).is_some() {
 			self.receiver().on_nak_event(now);
 		}
-		if let Some(elapsed_periods) = self.timers.check_snd(now) {
+		let busy = self.sender.has_packets_to_send(now, self.status.sender_deadline());
+		if let Some(elapsed_periods) = self.timers.check_snd(now, busy) {
 			self.sender().on_snd_event(now, elapsed_periods);
 			if !self.is_open() {
 				return now;
@@ -359,7 +398,7 @@ impl DuplexConnection {
 
 		if self
 			.status
-			.check_receive_close_timeout(now, self.receiver.is_flushed(), self.settings.local_sockid)
+			.check_receive_close_timeout(now, self.receiver.is_drained(), self.settings.local_sockid)
 		{
 			self.receiver().on_close_timeout();
 		}
@@ -383,9 +422,7 @@ impl DuplexConnection {
 		}
 		self.debug(now, "input", &data.as_ref().map(Media));
 		match data {
-			Some(_) if self.encrypted == Some(MediaDirection::Receive) => {
-				self.abort(now)
-			}
+			Some(_) if self.encrypted == Some(MediaDirection::Receive) => self.abort(now),
 			Some(item) => {
 				self.sender().handle_data(now, item);
 			}
@@ -468,9 +505,7 @@ impl DuplexConnection {
 		self.stats.rx_all_packets += 1;
 		self.stats.rx_all_bytes += u64::try_from(packet.wire_size()).unwrap();
 		match packet {
-			Packet::Data(_) if self.encrypted == Some(MediaDirection::Send) => {
-				self.abort(now)
-			}
+			Packet::Data(_) if self.encrypted == Some(MediaDirection::Send) => self.abort(now),
 			Packet::Data(data) => {
 				if self.receiver().handle_data_packet(now, data).is_err() {
 					self.abort(now);
@@ -946,13 +981,16 @@ mod duplex_connection {
 			SendPacket((Data(DataPacket {seq_number, retransmitted: false, ..}), _)) if seq_number.0 == 1
 		);
 
-		// Both unacknowledged probe packets are retransmitted.
+		// Both unacknowledged probe packets are retransmitted, paced a period apart: an idle
+		// sender banks no burst.
 		now = now.saturating_add(TSBPD);
 
 		assert_matches!(
 			connection.handle_input(now, Input::Timer),
 			SendPacket((Data(DataPacket {seq_number, retransmitted: true, ..}), _)) if seq_number.0 == 0
 		);
+		assert_eq!(connection.handle_input(now, Input::Timer), WaitForData(SND));
+		now = now.saturating_add(SND);
 		assert_matches!(
 			connection.handle_input(now, Input::Timer),
 			SendPacket((Data(DataPacket {seq_number, retransmitted: true, ..}), _)) if seq_number.0 == 1
@@ -985,7 +1023,7 @@ mod duplex_connection {
 				now,
 				Input::Packet(Ok((
 					Control(ControlPacket {
-						timestamp: TimeStamp::MIN + SND + TSBPD + TSBPD / 4,
+						timestamp: TimeStamp::MIN + 2 * SND + TSBPD + TSBPD / 4,
 						dest_sockid: remote_sockid(),
 						control_type: Nak((SeqNumber(0)..SeqNumber(2)).into()),
 					}),
@@ -994,7 +1032,7 @@ mod duplex_connection {
 			),
 			SendPacket((
 				Control(ControlPacket {
-					timestamp: TimeStamp::MIN + SND + TSBPD + TSBPD / 4,
+					timestamp: TimeStamp::MIN + 2 * SND + TSBPD + TSBPD / 4,
 					dest_sockid: remote_sockid(),
 					control_type: DropRequest {
 						msg_to_drop: MsgNumber(0),

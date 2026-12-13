@@ -155,8 +155,10 @@ impl Encryption {
 			state.until_retry = 0;
 		}
 		let keys = &state.cipher.stream_keys;
-		apply_in_place(&mut packet.payload, |data| keys.apply(state.active_sek, packet.seq_number, data))
-			.expect("active key is installed");
+		apply_in_place(&mut packet.payload, |data| {
+			keys.apply(state.active_sek, packet.seq_number, data)
+		})
+		.expect("active key is installed");
 		packet.encryption = state.active_sek;
 		state.sent += 1;
 

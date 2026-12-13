@@ -313,9 +313,12 @@ mod tests {
 	/// An empty stream id sends no SID extension, whose empty block a peer would refuse.
 	#[test]
 	fn an_empty_stream_id_sends_no_extension() {
-		let (HandshakeVsInfo::V5(info), _) =
-			start_hsv5_initiation(ConnInitSettings::default(), Some(String::new()), Instant::ZERO, &mut crate::rng::test_rng())
-		else {
+		let (HandshakeVsInfo::V5(info), _) = start_hsv5_initiation(
+			ConnInitSettings::default(),
+			Some(String::new()),
+			Instant::ZERO,
+			&mut crate::rng::test_rng(),
+		) else {
 			panic!("HSv5");
 		};
 		assert_eq!(info.sid, None);

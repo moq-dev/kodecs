@@ -181,6 +181,19 @@ impl ReceiveBuffer {
 			self.seqno0,
 			self.buffer.len()
 		);
+		// The loss list starts at `lrsn`, which is how a NAK finds it without a scan.
+		let first_lost = self.buffer.iter().position(|p| matches!(p, BufferPacket::Lost(_)));
+		assert_eq!(
+			first_lost.unwrap_or(self.buffer.len()),
+			(self.lrsn - self.seqno0) as usize,
+			"lrsn {:?} isn't the first loss",
+			self.lrsn
+		);
+	}
+
+	/// Whether a packet is missing. `lrsn` is the first loss, or the next packet without one.
+	pub(super) fn has_loss(&self) -> bool {
+		self.lrsn != self.next_packet_dsn()
 	}
 
 	/// Discard everything buffered, moving past it so a late copy is not taken as new.
@@ -304,24 +317,60 @@ impl ReceiveBuffer {
 		))
 	}
 
-	pub(super) fn prepare_loss_list(&mut self, now: Instant, rtt_mean: TimeSpan) -> Option<CompressedLossList> {
+	/// The losses due feedback at `now`, in at most `capacity` loss list entries.
+	pub(super) fn prepare_loss_list(
+		&mut self,
+		now: Instant,
+		rtt_mean: TimeSpan,
+		capacity: usize,
+	) -> Option<CompressedLossList> {
 		// Search the receiver's loss list, find out all those sequence numbers
 		// whose last feedback time is k*RTT before, where k is initialized as 2
 		// and increased by 1 each time the number is fed back. Compress
 		// (according to section 6.4) and send these numbers back to the sender
 		// in an NAK packet.
-		let loss_list = self
-			.buffer
-			.range_mut(self.lost_list_index()..)
-			.filter_map(|p| p.lost_ready_for_feedback_mut(now, rtt_mean))
-			.map(|lost| {
-				// increment k and change feedback time, returning sequence numbers
-				lost.k += 1;
-				lost.feedback_time = now;
-				lost.data_sequence_number
-			});
+		//
+		// Each run of consecutive losses costs one entry, or two as a range, and a run that
+		// doesn't fit waits whole for a later NAK, as libsrt's does; only the losses sent count
+		// as fed back.
+		let first = self.lost_list_index();
+		let mut runs: Vec<Range<usize>> = Vec::new();
+		let mut entries = 0;
+		for (offset, packet) in self.buffer.range_mut(first..).enumerate() {
+			if packet.lost_ready_for_feedback_mut(now, rtt_mean).is_none() {
+				continue;
+			}
+			let index = first + offset;
+			match runs.last_mut().filter(|run| run.end == index) {
+				Some(run) => {
+					// A single loss becomes a two-entry range.
+					entries += usize::from(run.len() == 1);
+					run.end += 1;
+				}
+				None => {
+					entries += 1;
+					runs.push(index..index + 1);
+				}
+			}
+			if entries > capacity {
+				// The newest run doesn't fit whole, so it waits for a later NAK.
+				runs.pop();
+				break;
+			}
+		}
 
-		CompressedLossList::try_from_iter(loss_list)
+		let mut lost = Vec::new();
+		for run in runs {
+			for packet in self.buffer.range_mut(run) {
+				let lost_packet = packet
+					.lost_ready_for_feedback_mut(now, rtt_mean)
+					.expect("a run is ready for feedback");
+				lost_packet.k = lost_packet.k.saturating_add(1);
+				lost_packet.feedback_time = now;
+				lost.push(lost_packet.data_sequence_number);
+			}
+		}
+		CompressedLossList::try_from_iter(lost.into_iter())
 	}
 
 	/// Returns how many packets were actually dropped
@@ -429,8 +478,9 @@ impl ReceiveBuffer {
 		}
 	}
 
+	/// Where the losses start: no packet before `lrsn` is missing.
 	fn lost_list_index(&self) -> usize {
-		self.buffer.iter().take_while(|b| b.data_packet().is_some()).count()
+		min((self.lrsn - self.seqno0) as usize, self.buffer.len())
 	}
 
 	fn message_packet_count_at(&self, start: usize) -> Option<usize> {
@@ -796,7 +846,7 @@ mod receive_buffer {
 
 		let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
 
-		assert_eq!(buf.prepare_loss_list(start, mean_rtt), None);
+		assert_eq!(buf.prepare_loss_list(start, mean_rtt, usize::MAX), None);
 
 		let now = start;
 		assert_eq!(
@@ -826,7 +876,7 @@ mod receive_buffer {
 			),
 			Ok(ReceivedWithLoss((init_seq_num + 1..init_seq_num + 5).into()))
 		);
-		assert_eq!(buf.prepare_loss_list(now, mean_rtt), None);
+		assert_eq!(buf.prepare_loss_list(now, mean_rtt, usize::MAX), None);
 
 		let now = now + mean_rtt;
 		assert_eq!(
@@ -841,14 +891,14 @@ mod receive_buffer {
 			),
 			Ok(ReceivedWithLoss((init_seq_num + 6..init_seq_num + 15).into()))
 		);
-		assert_eq!(buf.prepare_loss_list(now, mean_rtt), None);
+		assert_eq!(buf.prepare_loss_list(now, mean_rtt, usize::MAX), None);
 
 		let now = now + mean_rtt * 3;
 		assert_eq!(
-			buf.prepare_loss_list(now, mean_rtt),
+			buf.prepare_loss_list(now, mean_rtt, usize::MAX),
 			Some((1..5).chain(6..15).map(|a| init_seq_num + a).collect())
 		);
-		assert_eq!(buf.prepare_loss_list(now, mean_rtt), None);
+		assert_eq!(buf.prepare_loss_list(now, mean_rtt, usize::MAX), None);
 	}
 
 	#[test]
@@ -998,7 +1048,7 @@ mod receive_buffer {
 
 		// no longer schedule the dropped packets for NAK
 		let now = now + mean_rtt * 3;
-		assert_eq!(buf.prepare_loss_list(now, mean_rtt), None);
+		assert_eq!(buf.prepare_loss_list(now, mean_rtt, usize::MAX), None);
 	}
 
 	#[test]

@@ -90,7 +90,11 @@ pub(crate) struct CipherSettings {
 
 impl CipherSettings {
 	/// New random keys, for the side that sends them first.
-	pub(crate) fn new_random(key_settings: &KeySettings, km_refresh: &KeyMaterialRefreshSettings, rng: &mut Rng) -> Self {
+	pub(crate) fn new_random(
+		key_settings: &KeySettings,
+		km_refresh: &KeyMaterialRefreshSettings,
+		rng: &mut Rng,
+	) -> Self {
 		Self {
 			direction: key_settings.direction,
 			key_refresh: km_refresh.clone(),

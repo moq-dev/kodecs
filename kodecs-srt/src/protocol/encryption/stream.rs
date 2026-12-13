@@ -131,7 +131,9 @@ impl StreamEncryptionKeys {
 			Odd => (odd, even, Even),
 			None => unreachable!("a key is installed"),
 		};
-		let (Some(kept), Some(next)) = (kept, next) else { return Ok(()) };
+		let (Some(kept), Some(next)) = (kept, next) else {
+			return Ok(());
+		};
 		if self.get_key(self.current).map(StreamKey::key) != Some(&kept)
 			|| self.get_key(next_slot).map(StreamKey::key) == Some(&next)
 		{

@@ -41,8 +41,10 @@ impl AckHistoryWindow {
 		lrsn - self.largest_ack2_dsn
 	}
 
+	/// Whether the peer confirmed, with an ACK2, an ACK of everything up to `lrsn`. Before any
+	/// Full ACK, that holds only if nothing arrived to acknowledge.
 	pub(super) fn is_finished(&self, lrsn: SeqNumber) -> bool {
-		self.buffer.is_empty() || lrsn >= self.largest_ack2_dsn
+		self.largest_ack2_dsn >= lrsn
 	}
 
 	pub(super) fn reset(&mut self, lrsn: SeqNumber) {

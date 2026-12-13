@@ -5,7 +5,6 @@
 use std::{net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
-use rand::{SeedableRng, rngs::StdRng};
 use kodecs_srt::{
 	Instant,
 	caller::{ConclusionStep, Connect, InductionStep},
@@ -15,6 +14,7 @@ use kodecs_srt::{
 	packet::Packet,
 	settings::ConnInitSettings,
 };
+use rand::{SeedableRng, rngs::StdRng};
 
 const CALLER: ([u8; 4], u16) = ([127, 0, 0, 1], 5000);
 const LISTENER: ([u8; 4], u16) = ([127, 0, 0, 1], 6000);
@@ -84,8 +84,14 @@ fn a_caller_sends_a_listener_a_payload() {
 	let mut rng = StdRng::seed_from_u64(0);
 	let mut listener = MultiplexListener::new(now, LISTENER.into(), settings(), &mut rng);
 	let local = SocketAddr::from(CALLER).ip();
-	let (mut caller_ind, induction) =
-		Connect::new(LISTENER.into(), local, settings(), Some("live".parse().unwrap()), &mut rng).start();
+	let (mut caller_ind, induction) = Connect::new(
+		LISTENER.into(),
+		local,
+		settings(),
+		Some("live".parse().unwrap()),
+		&mut rng,
+	)
+	.start();
 
 	// Induction phase: send induction until the listener answers with HSv5.
 	let (replies, opened) = listen(&mut listener, now, [wire(&induction.0)]);

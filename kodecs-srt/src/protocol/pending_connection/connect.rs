@@ -298,32 +298,36 @@ impl Connect<ConclusionWait> {
 										initiator,
 									},
 							} = self;
-							let (settings, cipher) = match initiator.finish_hsv5_initiation(&shake, from, local_sockid, now) {
-								Ok(s) => s,
-								Err((_, e @ ConnectError::IncompatibleMediaDirection)) => {
-									return ConclusionStep::Failure(io::Error::new(ErrorKind::ConnectionRefused, e));
-								}
-								Err((initiator, rr)) => {
-									return ConclusionStep::NotHandled(
-										Connect {
-											remote,
-											local_addr,
-											init_settings,
-											streamid,
-											local_sockid,
-											starting_send_seqnum,
-											rng,
-											state: ConclusionWait {
-												packet,
-												syn_cookie,
-												init_seq_num,
-												initiator,
+							let (settings, cipher) =
+								match initiator.finish_hsv5_initiation(&shake, from, local_sockid, now) {
+									Ok(s) => s,
+									Err((_, e @ ConnectError::IncompatibleMediaDirection)) => {
+										return ConclusionStep::Failure(io::Error::new(
+											ErrorKind::ConnectionRefused,
+											e,
+										));
+									}
+									Err((initiator, rr)) => {
+										return ConclusionStep::NotHandled(
+											Connect {
+												remote,
+												local_addr,
+												init_settings,
+												streamid,
+												local_sockid,
+												starting_send_seqnum,
+												rng,
+												state: ConclusionWait {
+													packet,
+													syn_cookie,
+													init_seq_num,
+													initiator,
+												},
 											},
-										},
-										rr,
-									);
-								}
-							};
+											rr,
+										);
+									}
+								};
 
 							ConclusionStep::Connected(Connection {
 								settings,
@@ -366,8 +370,8 @@ impl Connect<ConclusionWait> {
 mod test {
 	use std::time::Duration;
 
-	use assert_matches::assert_matches;
 	use crate::rng::test_rng;
+	use assert_matches::assert_matches;
 	use rand::SeedableRng;
 
 	use crate::{

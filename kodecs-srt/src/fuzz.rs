@@ -344,7 +344,11 @@ pub(crate) fn open_connection(encrypted: bool, init_seq_num: SeqNumber) -> Conne
 			too_late_packet_drop: true,
 		},
 		cipher: encrypted.then(|| {
-			CipherSettings::new_random(&key_settings(), &Default::default(), &mut Rng::from_source(&mut seeded()))
+			CipherSettings::new_random(
+				&key_settings(),
+				&Default::default(),
+				&mut Rng::from_source(&mut seeded()),
+			)
 		}),
 		handshake: Handshake::Connector,
 	}
