@@ -191,7 +191,7 @@ v4l2:
 	[ "$(uname -s)" = Linux ] || { echo "just v4l2 needs Linux" >&2; exit 1; }
 	cargo test -p kodecs-v4l --lib --locked -- --ignored --test-threads=1 vivid::
 
-# Interpret the FFI crates' offline tests under Miri, in the flake's .#miri shell, to catch the
+# Interpret the FFI crates' offline tests under Miri, in the flake's .#nightly shell, to catch the
 # undefined behavior in their unsafe code that a native run misses. Tests that dlopen a library or
 # spawn a process are `cfg_attr(miri, ignore)`. The Nightly runs it.
 miri:
@@ -199,7 +199,7 @@ miri:
 	set -euo pipefail
 	# The crates are empty elsewhere, so the tests would pass by running none.
 	[ "$(uname -s)" = Linux ] || { echo "just miri needs Linux" >&2; exit 1; }
-	miri() { nix develop .#miri --command cargo miri test --locked "$@"; }
+	miri() { nix develop .#nightly --command cargo miri test --locked "$@"; }
 	miri -p kodecs-alsa
 	miri -p kodecs-pipewire
 	# The mocked display opens /dev/null, which isolation refuses.
@@ -222,6 +222,65 @@ miri:
 	fi
 	miri -p kodecs-nvenc -- --exact "${leaky[@]/#/--skip=}"
 	MIRIFLAGS=-Zmiri-ignore-leaks miri -p kodecs-nvenc --lib -- --exact "${leaky[@]}"
+
+# Run the FFI crates' live tests under AddressSanitizer and LeakSanitizer, in the flake's .#nightly
+# shell: kodecs-pipewire's against a private PipeWire daemon, kodecs-alsa's against libasound's
+# `null` PCM, and kodecs-v4l's against the kernel's vivid camera (`sudo modprobe vivid` first;
+# without one they fail). Only the Rust side is instrumented, so ASan catches the crates' own bad
+# accesses, callbacks C makes included, and bad frees of C memory, but not a bad access made
+# entirely inside the C libraries; LSan catches leaks on either side. The Nightly runs it.
+sanitize:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# The crates are empty elsewhere, so the tests would pass by running none.
+	[ "$(uname -s)" = Linux ] || { echo "just sanitize needs Linux" >&2; exit 1; }
+	# PipeWire unloads its plugins by default, taking the globals that still reach their
+	# allocations with them, so LSan reports those allocations as leaks.
+	export PIPEWIRE_DLCLOSE=false
+	export LSAN_OPTIONS="suppressions=$PWD/lsan.supp:print_suppressions=0"
+	sanitize() {
+		# --target keeps the instrumentation off build scripts and proc-macros, and -Zbuild-std
+		# instruments std too.
+		nix develop .#nightly --command bash -c '
+			host=$(rustc -vV | sed -n "s/^host: //p")
+			export RUSTFLAGS=-Zsanitizer=address RUSTDOCFLAGS=-Zsanitizer=address
+			exec cargo test -Zbuild-std --target "$host" --target-dir "${CARGO_TARGET_DIR:-target}/sanitize" \
+				--locked "$@"' sanitize "$@"
+	}
+	sanitize -p kodecs-pipewire -p kodecs-alsa --lib --tests
+	# One thread, as in `just v4l2`.
+	sanitize -p kodecs-v4l --lib -- --ignored --test-threads=1 vivid::
+
+# Check every crate release-plz publishes against its last release on crates.io, failing on a
+# breaking change no `!` commit since then announces. The Nightly runs it.
+semver:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# release-plz has not published these yet, so they have no baseline.
+	unreleased=$(awk '/^\[\[package\]\]/ { name = "" } /^name = / { gsub(/"/, "", $3); name = $3 }
+		/^release = false/ { print name }' .release-plz.toml)
+	packages=()
+	while read -r name version dir; do
+		if grep -qxF "$name" <<< "$unreleased"; then
+			continue
+		fi
+		tag=$name-v$version
+		git rev-parse --quiet --verify "$tag^{commit}" > /dev/null ||
+			{ echo "just semver: no tag $tag for $name's released version; fetch tags" >&2; exit 1; }
+		# A conventional commit marked `!` makes release-plz bump the version a breaking change needs.
+		if git log --format=%s "$tag..HEAD" -- "$dir" | grep -qE '^[a-z]+(\([^)]*\))?!:'; then
+			echo "just semver: skipped $name, whose commits since $tag include a breaking (!) one" >&2
+			continue
+		fi
+		packages+=(--package "$name")
+	done < <(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[]
+		| select(.publish != [])
+		| "\(.name) \(.version) \(.manifest_path | sub("/Cargo.toml$"; "") | ltrimstr("'"$PWD"'/"))"')
+	if [[ ${#packages[@]} -eq 0 ]]; then
+		echo "just semver: every released crate has a breaking (!) commit since its release" >&2
+		exit 0
+	fi
+	cargo semver-checks check-release "${packages[@]}"
 
 # Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux.
 nvidia:
