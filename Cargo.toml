@@ -57,7 +57,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(verus_keep
 # which runs tens of times slower unoptimized. kodecs-srt's and kodecs-rtmp's `klaw` model checks
 # step their state machines through every reachable state and replay their sessions through every
 # bounded history, five to six times faster optimized (which optimizes every dev build of
-# kodecs-rtmp, its unit tests included).
+# kodecs-rtmp, its unit tests included). kodecs-vaapi's `klaw` history models spend their time in
+# its unoptimized DPBs, which they replay in about two seconds.
 [profile.dev.package]
 crc32fast.opt-level = 3
 klaw.opt-level = 3
