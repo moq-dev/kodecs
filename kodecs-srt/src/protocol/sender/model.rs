@@ -80,6 +80,8 @@ struct Arq {
 	released: Vec<u8>,
 	/// Packets the receiver gave up on as too late.
 	dropped: u8,
+	/// Whether the network lost a data packet's first send.
+	lost_original: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -133,6 +135,7 @@ impl Arq {
 			back: Vec::new(),
 			released: Vec::new(),
 			dropped: 0,
+			lost_original: false,
 		}
 	}
 
@@ -162,7 +165,10 @@ impl Arq {
 
 	/// Whether every packet was released or dropped at both ends.
 	fn settled(&self) -> bool {
-		self.pushed == self.budget.packets && self.send.is_flushed() && self.receiver.arq.is_drained()
+		self.pushed == self.budget.packets
+			&& self.send.is_flushed()
+			&& self.receiver.arq.is_drained()
+			&& self.released.len() + usize::from(self.dropped) == usize::from(self.pushed)
 	}
 
 	/// The forged control packets the peer may send in this state: an ACK past what was sent,
@@ -355,7 +361,9 @@ impl Machine for Arq {
 			}
 			LoseForward(i) if i < self.forward.len() && self.budget.losses > 0 => {
 				self.budget.losses -= 1;
-				self.forward.remove(i);
+				if let ToReceiver::Data(data) = self.forward.remove(i).message {
+					self.lost_original |= !data.retransmitted;
+				}
 			}
 			LoseBack(i) if i < self.back.len() && self.budget.losses > 0 => {
 				self.budget.losses -= 1;
@@ -474,7 +482,7 @@ fn arq_recovers_loss() {
 	};
 	check(budget.clone());
 	let all = |m: &Arq| m.released.len() == usize::from(m.budget.packets);
-	assert!(reaches(budget.clone(), |m| m.budget.losses == 0 && all(m)));
+	assert!(reaches(budget.clone(), |m| m.lost_original && all(m)));
 	assert!(reaches(budget, |m| m.dropped > 0));
 }
 

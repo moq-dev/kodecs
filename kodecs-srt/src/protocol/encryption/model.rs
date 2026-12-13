@@ -56,6 +56,8 @@ struct KeyRotation {
 	ordinal: u64,
 	/// Whether the sender stopped on [`KeyExpired`].
 	expired: bool,
+	/// The ordinal of the active key's first packet.
+	key_start: Option<u64>,
 	/// Times the sender switched keys.
 	rotations: u8,
 	/// Key material lost.
@@ -113,6 +115,7 @@ impl KeyRotation {
 			sender: Encryption::new(Some(cipher)),
 			ordinal: 0,
 			expired: false,
+			key_start: None,
 			rotations: 0,
 			lost: 0,
 			data: Vec::new(),
@@ -169,7 +172,9 @@ impl KeyRotation {
 		};
 		if self.state().active_sek != active {
 			self.rotations += 1;
+			self.key_start = Some(ordinal);
 		}
+		self.key_start.get_or_insert(ordinal);
 		let mut keystream = plaintext(ordinal);
 		for (byte, sent) in keystream.iter_mut().zip(&packet.payload[..]) {
 			*byte ^= sent;
@@ -273,6 +278,14 @@ impl Machine for KeyRotation {
 		let bound = PERIOD + 3 * usize::from(DELAY) - 1 + usize::from(self.lost) * (PRE_ANNOUNCE + 1);
 		if self.state().sent > bound {
 			return Err("KeyRetires");
+		}
+		// A key expires only once its packets span the sequence space, at most one short of
+		// reusing its first IV.
+		if self.expired {
+			let start = self.key_start.expect("an expiring key sent a packet");
+			if self.ordinal - 1 - start < u64::from(SeqNumber::MAX) {
+				return Err("PrematureExpiry");
+			}
 		}
 		// The receiver holds the key the sender encrypts with.
 		let active = self.state().active_sek;

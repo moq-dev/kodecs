@@ -238,7 +238,14 @@ impl Explore for Shutdown {
 		]);
 	}
 
-	fn transition(&self, _: &Event, next: &Self, _: &[()]) -> Result<(), &'static str> {
+	fn transition(&self, event: &Event, next: &Self, _: &[()]) -> Result<(), &'static str> {
+		use Event::*;
+		if matches!(event, CloseData | ShutdownPacket | CloseSocket | PeerIdle)
+			&& !next.closing()
+			&& !next.status.is_closed()
+		{
+			return Err("CloseInputIgnored");
+		}
 		if self.status.is_closed() || next.status.is_open() {
 			return Ok(());
 		}
