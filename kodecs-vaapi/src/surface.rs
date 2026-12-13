@@ -9,6 +9,7 @@ use std::os::raw::c_void;
 
 use crate::bindings;
 use crate::display::Display;
+use crate::ffi_int;
 use crate::va_check;
 use crate::UsageHint;
 use crate::VASurfaceID;
@@ -197,7 +198,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 			// Also all the pointers in `attrs` are pointing to valid objects that haven't been
 			// moved or destroyed.
 			match va_check(unsafe {
-				bindings::va().vaCreateSurfaces(
+				display.api().vaCreateSurfaces(
 					display.handle(),
 					rt_format,
 					width,
@@ -205,7 +206,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 					&mut surface_id,
 					1,
 					attrs.as_mut_ptr(),
-					attrs.len() as u32,
+					ffi_int(attrs.len())?,
 				)
 			}) {
 				Ok(()) => surfaces.push(Self {
@@ -233,7 +234,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 	/// is safe to use the render target for a different picture.
 	pub fn sync(&self) -> Result<(), VaError> {
 		// Safe because `self` represents a valid VASurface.
-		va_check(unsafe { bindings::va().vaSyncSurface(self.display.handle(), self.id) })
+		va_check(unsafe { self.display.api().vaSyncSurface(self.display.handle(), self.id) })
 	}
 
 	/// Convenience function to return a VASurfaceID vector. Useful to interface with the C API
@@ -257,7 +258,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 		let mut desc: bindings::VADRMPRIMESurfaceDescriptor = Default::default();
 
 		va_check(unsafe {
-			bindings::va().vaExportSurfaceHandle(
+			self.display.api().vaExportSurfaceHandle(
 				self.display.handle(),
 				self.id(),
 				bindings::VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
@@ -328,22 +329,22 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 	}
 }
 
+// No `AsMut`: the surface reads the descriptor's memory, such as a DMA-BUF's fds, for as
+// long as it lives, so nothing may replace or close it before the surface drops.
 impl<D: SurfaceMemoryDescriptor> AsRef<D> for Surface<D> {
 	fn as_ref(&self) -> &D {
 		&self.descriptor
 	}
 }
 
-impl<D: SurfaceMemoryDescriptor> AsMut<D> for Surface<D> {
-	fn as_mut(&mut self) -> &mut D {
-		&mut self.descriptor
-	}
-}
-
 impl<D: SurfaceMemoryDescriptor> Drop for Surface<D> {
 	fn drop(&mut self) {
 		// Safe because `self` represents a valid VASurface.
-		unsafe { bindings::va().vaDestroySurfaces(self.display.handle(), &mut self.id, 1) };
+		unsafe {
+			self.display
+				.api()
+				.vaDestroySurfaces(self.display.handle(), &mut self.id, 1)
+		};
 	}
 }
 
@@ -371,3 +372,6 @@ pub struct DrmPrimeSurfaceDescriptor {
 	pub objects: Vec<DrmPrimeSurfaceDescriptorObject>,
 	pub layers: Vec<DrmPrimeSurfaceDescriptorLayer>,
 }
+
+#[cfg(test)]
+mod test;

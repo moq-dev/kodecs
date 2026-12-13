@@ -20,7 +20,8 @@ Implementation:
   - `kodecs-pipewire` (`spa/pod/{serialize,deserialize,frame}`, `teardown`,
     `listener`)
   - `kodecs-vaapi` (`buffer/proc_pipeline`, `codec/{h264,h265}`, offline
-    mocked `VaApi` tests)
+    mocked `VaApi` tests; the fake display opens `/dev/null`, so pass
+    `-Zmiri-disable-isolation`, and skip `bindings::test`, which dlopens)
   - `kodecs-nvenc` (offline mocked `safe/{api,buffer,session}` tests)
   - `kodecs-alsa` (`pcm::timestamp` union/sentinel tests)
 - **Nightly ASan + LSan job** (`.github/workflows/nightly.yml`): run live C-FFI
@@ -50,6 +51,5 @@ Implementation:
 ## Required
 
 - [PipeWire channel and soundness](/quest/m1/kodecs-pipewire-channel-and-soundness.md) - fixes PipeWire soundness before running Miri/ASan
-- [VA-API soundness and mock](/quest/m1/kodecs-vaapi-soundness-and-mock.md) - fixes `proc_pipeline` Stacked Borrows UB and adds the offline `VaApi` mock for Miri
 - [V4L2 ABI and safety](/quest/m1/kodecs-v4l-abi-and-safety.md) - fixes ioctl ABI before ASan and layout tests
 - [NVENC soundness](/quest/m1/kodecs-nvenc-soundness.md) - fixes NVENC soundness before Miri
