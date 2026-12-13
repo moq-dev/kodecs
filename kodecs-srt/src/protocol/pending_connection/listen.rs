@@ -2,7 +2,13 @@ use std::{convert::TryInto, net::SocketAddr};
 
 use crate::Instant;
 
-use crate::{connection::Connection, packet::*, protocol::handshake::Handshake, rng::Rng, settings::*};
+use crate::{
+	connection::Connection,
+	packet::*,
+	protocol::{handshake::Handshake, time::TimeBase},
+	rng::Rng,
+	settings::*,
+};
 
 use super::{
 	AccessControlRequest, AccessControlResponse, ConnectError, ConnectionReject,
@@ -265,8 +271,10 @@ impl Listen<AccessControlWait> {
 					}
 				};
 
+				// Stamped on this side's clock, not echoed: libsrt anchors every later
+				// timestamp at this one's arrival.
 				let resp_handshake = ControlPacket {
-					timestamp,
+					timestamp: TimeBase::new(settings.socket_start_time).timestamp_from(arrived),
 					dest_sockid: shake.socket_id,
 					control_type: ControlTypes::Handshake(HandshakeControlInfo {
 						syn_cookie: conclusion.cookie,
@@ -314,7 +322,7 @@ impl Listen<AccessControlWait> {
 }
 
 #[cfg(test)]
-mod test {
+pub(super) mod test {
 	use std::{
 		net::{IpAddr, Ipv4Addr},
 		time::Duration,
@@ -394,6 +402,24 @@ mod test {
 		}
 	}
 
+	/// The timestamp of the first data packet `connection` sends for a message at `at`.
+	pub(in crate::protocol::pending_connection) fn first_data_timestamp(
+		connection: Connection,
+		at: Instant,
+	) -> TimeStamp {
+		let mut connection = crate::connection::DuplexConnection::new(connection);
+		connection.handle_data_input(at, Some((at, Bytes::from_static(b"media"))));
+		let mut now = at;
+		loop {
+			while let Some((packet, _)) = connection.next_packet(now) {
+				if let Packet::Data(data) = packet {
+					return data.timestamp;
+				}
+			}
+			now = connection.check_timers(now);
+		}
+	}
+
 	fn build_hs_pack(i: HandshakeControlInfo) -> Packet {
 		Packet::Control(ControlPacket {
 			timestamp: TimeStamp::from_micros(0),
@@ -417,6 +443,32 @@ mod test {
 					..
 				},
 			)
+		);
+	}
+
+	/// The response carries the listener's own clock rather than echoing the caller's: libsrt
+	/// anchors the listener's timestamps at the response's arrival minus its timestamp, so a
+	/// packet sent a second after the conclusion arrived is stamped a second after the response.
+	#[test]
+	fn response_carries_the_listeners_clock() {
+		let arrived = Instant::from_elapsed(Duration::from_secs(3));
+		let request = Packet::Control(ControlPacket {
+			timestamp: TimeStamp::from_micros(7_000_000),
+			dest_sockid: random(),
+			control_type: ControlTypes::Handshake(test_conclusion()),
+		});
+		let ListenPacketOutcome::RequestAccess(l, _) = listen().handle_packet(arrived, (request, conn_addr())) else {
+			panic!("expected RequestAccess");
+		};
+		let AccessControlOutcome::Connected((Packet::Control(response), _), connection) =
+			l.handle_access_control_response(AccessControlResponse::Accepted(None))
+		else {
+			panic!("expected a connection");
+		};
+		let later = arrived.saturating_add(Duration::from_secs(1));
+		assert_eq!(
+			first_data_timestamp(connection, later),
+			response.timestamp + Duration::from_secs(1)
 		);
 	}
 

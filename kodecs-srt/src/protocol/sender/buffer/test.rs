@@ -263,6 +263,39 @@ fn rto_retransmit() {
 	);
 }
 
+/// A packet sent on the handshake's 100 ms RTT guess is resent on the RTT the peer reports
+/// after: libsrt NAKs a loss once, so against it the timeout alone recovers a lost NAK, and
+/// held to the guess it waits 100 + 4 × 50 + 20 = 320 ms, past a 200 ms latency.
+#[test]
+fn retransmission_follows_the_rtt_learned_since_sending() {
+	use SenderAction::*;
+	let settings = ConnectionSettings {
+		rtt: 100 * MILLIS,
+		..new_settings()
+	};
+	let mut buffer = SendBuffer::new(&settings, None);
+	for n in 0..2 {
+		buffer.push_data(test_data_packet(n, false)).unwrap();
+	}
+	assert_eq!(buffer.next_snd_actions(Instant::ZERO, 2, None).count(), 2);
+	assert_eq!(buffer.next_deadline(Instant::ZERO), Some(at(320 * MILLIS)));
+
+	// The peer acknowledges the first and measures a 1 ms round trip.
+	let rtt = Rtt::new(TimeSpan::from_micros(1_000), TimeSpan::from_micros(500)).unwrap();
+	let full_ack = FullAckSeqNumber::new(1);
+	assert_eq!(
+		buffer.update_largest_acked_seq_number(SeqNumber(1), full_ack, Some(rtt)),
+		Ok(())
+	);
+	// 1 + 4 × 0.5 + 2 × 10 ms.
+	let rto = at(23 * MILLIS);
+	assert_eq!(buffer.next_deadline(Instant::ZERO), Some(rto));
+	assert_eq!(
+		buffer.next_snd_actions(rto, 1, None).collect::<Vec<_>>(),
+		vec![RetransmitRto(test_data_packet(1, true))]
+	);
+}
+
 #[test]
 fn ack() {
 	use AckError::*;
@@ -652,7 +685,7 @@ fn late_packets_drop_behind_a_full_window() {
 	);
 	buffer.apply_credit(SeqNumber(0), 1);
 	assert!(buffer.flow_window_exceeded());
-	let rto = buffer.rto_queue.first().map(|(rto, _)| *rto);
+	let rto = buffer.next_rto().map(|(rto, _)| rto);
 	assert_eq!(rto, Some(at(settings.peer_idle_timeout)), "capped");
 
 	// 125% of the 2 s latency, a microsecond past which packet 0 is too late.
