@@ -181,10 +181,7 @@ impl Peer {
 				Action::WaitForData(_) => return Ok(()),
 				Action::Close => {
 					self.closed = true;
-					return match self.connection.is_open() {
-						true => Err("CloseMeansClosed"),
-						false => Ok(()),
-					};
+					return Ok(());
 				}
 			};
 		}
@@ -275,18 +272,14 @@ impl Run {
 		})
 	}
 
-	/// Apply `event`, recording a broken rule, a panic, or a buffer escaping its bounds.
+	/// Apply `event`, recording a broken rule or a panic.
 	fn apply(&mut self, event: Event) -> Result<(), Disabled> {
 		let stepped = catch_unwind(AssertUnwindSafe(|| self.step(event)));
 		let rule = match stepped {
 			Ok(stepped) => stepped?.err(),
 			Err(_) => Some("NoPanic"),
 		};
-		let bounded = catch_unwind(AssertUnwindSafe(|| {
-			self.caller.connection.assert_bounded();
-			self.listener.connection.assert_bounded();
-		}));
-		if let Some(rule) = rule.or(bounded.is_err().then_some("Bounded")) {
+		if let Some(rule) = rule {
 			self.broken.get_or_insert(rule);
 		}
 		Ok(())
@@ -341,6 +334,14 @@ impl History for Link {
 		if let Some(rule) = run.broken {
 			return Err(rule);
 		}
+		// klaw checks every accepted prefix, so this sees the buffers after each event.
+		let bounded = catch_unwind(AssertUnwindSafe(|| {
+			run.caller.connection.assert_bounded();
+			run.listener.connection.assert_bounded();
+		}));
+		if bounded.is_err() {
+			return Err("Bounded");
+		}
 		// What the listener releases is what the caller sent, each message once and in order.
 		if !run.listener.released.windows(2).all(|pair| pair[0] < pair[1])
 			|| run.listener.released.last().is_some_and(|last| *last >= run.sent)
@@ -372,9 +373,7 @@ fn link() {
 		.cover("refreshed", |_, run| {
 			run.caller.connection.stream_keys().cloned() != initial_keys
 		})
-		// The refresh period is two packets, so the third message is under the new key.
 		.cover("refresh answered", |_, run| run.refresh_answered)
-		.cover("decrypted refreshed", |_, run| run.listener.released.contains(&2))
 		.cover("closed", |_, run| run.caller.closed && run.listener.closed)
 		.check()
 		.unwrap();

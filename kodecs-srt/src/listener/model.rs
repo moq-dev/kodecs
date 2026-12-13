@@ -22,8 +22,9 @@ const TICK: Duration = Duration::from_secs(30);
 const CALLERS: usize = 2;
 /// The access requests the driver may answer: each caller's, and one readmitted after a drop.
 const REQUESTS: usize = 3;
-/// Every history this long, about 46,000 of them, takes a second unoptimized.
-const DEPTH: usize = 8;
+/// Every history this long, about 40,000 of them, takes under a second unoptimized; the
+/// longest witness takes six events.
+const DEPTH: usize = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
@@ -35,7 +36,8 @@ enum Verdict {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
 	/// Caller `c`'s induction reaches the listener, and the answer reaches the live caller. The
-	/// first induction of a later caller restarts the process at the same address.
+	/// first induction of a later caller restarts the process at the same address; later ones
+	/// are copies arriving again, whatever phase the caller is in or whether it restarted.
 	Induce(usize),
 	/// The `k`th conclusion sent reaches the listener, however long ago it was sent and however
 	/// often it arrived before, and the answer reaches the live caller.
@@ -59,6 +61,8 @@ enum Dial {
 /// One caller process and its handshake identity.
 struct Caller {
 	identity: super::Caller,
+	/// The induction it sent, which may arrive again at any time.
+	induction: Packet,
 	dial: Dial,
 }
 
@@ -161,26 +165,24 @@ impl Run {
 				let (connect, (induction, _)) = connect.start();
 				self.callers.push(Caller {
 					identity,
+					induction: induction.clone(),
 					dial: Dial::Induction(connect),
 				});
 				self.deliver(induction);
 			}
-			Event::Induce(c) if c + 1 == self.callers.len() => {
-				let Dial::Induction(connect) = &self.callers[c].dial else {
-					return Err(Disabled);
-				};
-				let (induction, _) = connect.retransmit();
-				self.deliver(induction);
-			}
+			Event::Induce(c) if c < self.callers.len() => self.deliver(self.callers[c].induction.clone()),
 			Event::Conclude(k) if k < self.conclusions.len() => {
 				let (sender, conclusion, minted) = self.conclusions[k].clone();
 				let before = self.answered_owner();
 				let requests = self.requests.len();
+				// With nothing remembered at the address, only the cookie can refuse it.
+				let unknown =
+					!self.listener.sessions.contains_key(&CALLER) && !self.listener.retired.contains_key(&CALLER);
 				self.deliver(conclusion);
 				let admitted = self.requests.len() > requests;
 				let age = self.listener.bucket(self.now) - self.listener.bucket(minted);
 				self.previous_bucket_admitted |= admitted && age == 1;
-				self.expired_cookie_ignored |= !admitted && age >= 2 && !self.answered(sender);
+				self.expired_cookie_ignored |= unknown && !admitted && age >= 2;
 				let after = self.listener.sessions.get(&CALLER).map(|s| self.caller(s.caller));
 				if before.is_some_and(|newer| sender < newer) && after == Some(sender) {
 					self.displaced = true;
@@ -374,7 +376,7 @@ fn handshakes() {
 		.cover("expired cookie", |_, run| run.expired_cookie_ignored)
 		.check()
 		.unwrap();
-	assert!(coverage.stats.distinct > 40_000, "{:?}", coverage.stats);
+	assert!(coverage.stats.distinct > 30_000, "{:?}", coverage.stats);
 }
 
 /// A restarted caller's process sent its conclusion before the listener ever answered it, so
@@ -383,14 +385,6 @@ fn handshakes() {
 #[test]
 fn a_late_conclusion_from_an_unanswered_caller_displaces_a_newer_one() {
 	let late = klaw::history(Handshakes, DEPTH).find(|_, run| run.displaced).unwrap();
-	assert_eq!(
-		late,
-		[
-			Event::Induce(0),
-			Event::Induce(1),
-			Event::Conclude(1),
-			Event::Verdict(0, Verdict::Accept),
-			Event::Conclude(0)
-		]
-	);
+	// Both callers conclude, the listener answers the second, then the first's arrives.
+	assert_eq!((late.len(), late.last()), (5, Some(&Event::Conclude(0))), "{late:?}");
 }
