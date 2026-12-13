@@ -18,15 +18,15 @@ Media crates for Rust that work independently of [MoQ](https://github.com/moq-de
 
 ## Development
 
-Three workspace members are for testing and benchmarking only. [`kodecs-h264-harness`](kodecs-h264-harness) checks H.264 conformance and encoder reconstructions.
+Three workspace members are for testing and benchmarking only. [`kodecs-h264-harness`](kodecs-h264-harness) checks H.264 conformance and encoder reconstructions, and benchmarks kodecs-h264's decoder kernels.
 [`kodecs-h264-reference`](kodecs-h264-reference) supplies OpenH264, FFmpeg and x264 for comparisons.
 [`kodecs-opus-harness`](kodecs-opus-harness) checks the Rust port against C libopus.
 
 Run inside the Nix dev shell so local tooling matches the merge queue:
 
 ```bash
-nix develop --command just check  # lint, format, and compile checks
-nix develop --command just test   # tests
+nix develop --command just check  # lint, format, and compile checks (outside Windows, just test lints the test targets)
+nix develop --command just test   # tests, and lints of test, bench, and example targets
 nix develop --command just verify # Verus proofs, Linux only
 nix develop --command just ci     # all of the above: what the merge queue runs, skipping checks whose inputs are unchanged (quest.toml)
 nix develop --command just fix    # fix what the checks can

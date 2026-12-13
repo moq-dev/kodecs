@@ -19,6 +19,8 @@
   checks, and the driver owns the socket addresses now. A handshake filter extension is
   still refused as `CoreRejectReason::Filter`, and a standalone one with
   `UnsupportedSrtExtensionType`.
+- Pass the current time to `Connect<ConclusionWait>::retransmit(now)`, the same clock you
+  pass to `handle_packet`. `Connect<InductionWait>::retransmit()` is unchanged.
 
 ## kodecs-srt 0.3 -> 0.4
 
