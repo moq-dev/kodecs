@@ -50,7 +50,11 @@ impl<E, C> Registration<E, C> {
 		}
 		let raw = hook.as_ptr();
 		// SAFETY: `hook` is the live, unaliased allocation above.
-		add(unsafe { &raw mut (*raw).hook }, events.as_ptr(), Rc::as_ptr(&callbacks).cast_mut().cast());
+		add(
+			unsafe { &raw mut (*raw).hook },
+			events.as_ptr(),
+			Rc::as_ptr(&callbacks).cast_mut().cast(),
+		);
 		// Linking zeroes the hook, so set this afterward. PipeWire calls it when an owner cleans its
 		// list. An owner can set its own first, as a stream does to forget a cached `process`
 		// callback, so `unlinked` calls that one too.
