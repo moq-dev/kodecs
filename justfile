@@ -191,6 +191,38 @@ v4l2:
 	[ "$(uname -s)" = Linux ] || { echo "just v4l2 needs Linux" >&2; exit 1; }
 	cargo test -p kodecs-v4l --lib --locked -- --ignored --test-threads=1 vivid::
 
+# Interpret the FFI crates' offline tests under Miri, in the flake's .#miri shell, to catch the
+# undefined behavior in their unsafe code that a native run misses. Tests that dlopen a library or
+# spawn a process are `cfg_attr(miri, ignore)`. The Nightly runs it.
+miri:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# The crates are empty elsewhere, so the tests would pass by running none.
+	[ "$(uname -s)" = Linux ] || { echo "just miri needs Linux" >&2; exit 1; }
+	miri() { nix develop .#miri --command cargo miri test --locked "$@"; }
+	miri -p kodecs-alsa
+	miri -p kodecs-pipewire
+	# The mocked display opens /dev/null, which isolation refuses.
+	MIRIFLAGS=-Zmiri-disable-isolation miri -p kodecs-vaapi
+	# These keep an allocation the driver may still read alive by leaking it, and assert they do.
+	# Only they run without leak checks.
+	leaky=(
+		safe::buffer::test::a_forgotten_mapping_retains_the_owner
+		safe::buffer::test::a_mapping_never_unmapped_refuses_the_next
+		safe::buffer::test::an_abandoned_mapping_retains_the_owner
+		safe::buffer::test::failed_unmap_retains_the_owner
+		safe::buffer::test::failed_unregister_on_drop_retains_the_owner
+		safe::session::test::failed_wait_abandons_without_waiting_again
+		safe::session::test::held_mapping_outlives_its_registration
+	)
+	listed=$(miri -p kodecs-nvenc --lib -q -- --list --exact "${leaky[@]}" | grep -c ': test$' || true)
+	if [[ $listed -ne ${#leaky[@]} ]]; then
+		echo "just miri: found $listed of the ${#leaky[@]} leaky kodecs-nvenc tests; update the list" >&2
+		exit 1
+	fi
+	miri -p kodecs-nvenc -- --exact "${leaky[@]/#/--skip=}"
+	MIRIFLAGS=-Zmiri-ignore-leaks miri -p kodecs-nvenc --lib -- --exact "${leaky[@]}"
+
 # Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux.
 nvidia:
 	#!/usr/bin/env bash

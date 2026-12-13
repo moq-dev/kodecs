@@ -179,6 +179,19 @@
           ];
         };
 
+        # `just miri`'s interpreter, on the fuzz shell's nightly so the two share one toolchain.
+        # Miri builds its own sysroot from rust-src.
+        devShells.miri = pkgs.mkShell {
+          packages = [
+            (pkgs.rust-bin.nightly."2026-11-22".minimal.override {
+              extensions = [
+                "miri"
+                "rust-src"
+              ];
+            })
+          ];
+        };
+
         # `just verify`'s Verus, on its own pinned toolchain (nix/verus.nix), so the
         # default shell never fetches it. Verus releases only for Linux; elsewhere the
         # shell refuses to start.
