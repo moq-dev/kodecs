@@ -9,6 +9,8 @@ pub struct Sender {
 	pub peer_latency: Duration,
 
 	/// Send capacity in bytes, at least 46,592. Defaults to 8,192 payloads of 1,456 bytes.
+	/// Leave room for a full keyframe alongside unacknowledged packets. When the buffer
+	/// fills, each new packet evicts the oldest one.
 	pub buffer_size: ByteCount,
 
 	/// Rate limit for outgoing traffic, including retransmissions.

@@ -53,7 +53,7 @@ pub struct ConnectionSettings {
 	/// This is precisely the time that the Initiator sends the first packet (or an approximation if not the initiator, assuming symmetrical latency)
 	pub(crate) socket_start_time: Instant,
 
-	/// Initial round-trip time estimated during the handshake.
+	/// Initial round-trip time. The caller measures it during the handshake. The listener uses 100 ms.
 	pub rtt: Duration,
 
 	/// The first sequence number that will be sent/received
@@ -101,8 +101,10 @@ pub struct ConnectionSettings {
 /// [`Action::WaitForData`] asks you to wait. Recompute the deadline after each event,
 /// even while shutting down. Keep driving until [`Action::Close`].
 ///
-/// Alternatively, feed packets and data directly, run [`Self::check_timers`], and drain
-/// [`Self::next_packet`] and [`Self::next_data`] before scheduling [`Self::next_timer`].
+/// Alternatively, feed packets and data directly and run [`Self::check_timers`].
+/// Drain [`Self::next_packet`] and stop if [`Self::is_open`] is false. Otherwise, call
+/// [`Self::update_statistics`] if [`Self::should_update_statistics`] returns true and
+/// drain [`Self::next_data`] before scheduling [`Self::next_timer`].
 #[derive(Debug)]
 pub struct DuplexConnection {
 	settings: ConnectionSettings,
