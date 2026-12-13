@@ -43,9 +43,10 @@ fn non_integer_masks_advertise_nothing() {
 			parse_fourcc_info_map(value, FOURCC_CAN_DECODE)
 		});
 		assert_eq!(support, FourCcSupport::default(), "{mask}");
-		let caps = with_value(Amf0Value::Object(HashMap::from([("capsEx".into(), Amf0Value::Number(mask))])), |value| {
-			parse_caps_ex(value.get_object_properties().unwrap())
-		});
+		let caps = with_value(
+			Amf0Value::Object(HashMap::from([("capsEx".into(), Amf0Value::Number(mask))])),
+			|value| parse_caps_ex(value.get_object_properties().unwrap()),
+		);
 		assert_eq!(caps, 0, "{mask}");
 	}
 }

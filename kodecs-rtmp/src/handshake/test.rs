@@ -4,7 +4,10 @@ use super::*;
 fn seeded_exchange(client_seed: u64, server_seed: u64) -> (Vec<u8>, Vec<u8>) {
 	let (client, c0_and_c1) = Handshake::with_seed(PeerType::Client, client_seed).generate_outbound_p0_and_p1();
 	let (server, s0_s1_and_s2) = match Handshake::with_seed(PeerType::Server, server_seed).process_bytes(&c0_and_c1) {
-		Ok(HandshakeStep::InProgress { handshake, response_bytes }) => (handshake, response_bytes),
+		Ok(HandshakeStep::InProgress {
+			handshake,
+			response_bytes,
+		}) => (handshake, response_bytes),
 		other => panic!("unexpected server step: {other:?}"),
 	};
 	let c2 = match client.process_bytes(&s0_s1_and_s2) {

@@ -628,7 +628,10 @@ fn inexact_transaction_and_stream_ids_match_nothing() {
 		);
 		assert!(matches!(session, ClientSessionAny::Disconnected(_)), "{transaction_id}");
 		assert!(
-			matches!(events[..], [ClientSessionEvent::UnknownTransactionResultReceived { .. }]),
+			matches!(
+				events[..],
+				[ClientSessionEvent::UnknownTransactionResultReceived { .. }]
+			),
 			"{transaction_id}: {events:?}"
 		);
 	}

@@ -619,12 +619,21 @@ impl ClientSessionAny {
 			// `publish` and `play` carry transaction 0 and have no outstanding transaction,
 			// so their `_error` is matched by the request we're waiting on.
 			Self::PublishRequested(s) => {
-				return Ok(rejected(s, ClientSessionEvent::PublishRequestRejected { code, description }));
+				return Ok(rejected(
+					s,
+					ClientSessionEvent::PublishRequestRejected { code, description },
+				));
 			}
 			Self::PlayRequested(s) => {
-				return Ok(rejected(s, ClientSessionEvent::PlaybackRequestRejected { code, description }));
+				return Ok(rejected(
+					s,
+					ClientSessionEvent::PlaybackRequestRejected { code, description },
+				));
 			}
-			other => (other, ClientSessionEvent::UnknownTransactionResultReceived { transaction_id }),
+			other => (
+				other,
+				ClientSessionEvent::UnknownTransactionResultReceived { transaction_id },
+			),
 		};
 		Ok((session, vec![ClientSessionResult::RaisedEvent(event)]))
 	}
@@ -658,9 +667,9 @@ impl ClientSessionAny {
 						(parse_caps_ex(properties), video, audio)
 					});
 
-				let packet = s
-					.connection
-					.window_acknowledgement(s.config.window_ack_size, outbound_timestamp, false)?;
+				let packet =
+					s.connection
+						.window_acknowledgement(s.config.window_ack_size, outbound_timestamp, false)?;
 				let event = ClientSessionEvent::ConnectionRequestAccepted {
 					caps_ex,
 					video_fourccs,
@@ -839,7 +848,10 @@ fn status_code_and_description(mut arguments: Values<'_>) -> (String, String) {
 	let Some(Value::Object(properties)) = arguments.next() else {
 		return Default::default();
 	};
-	(status_field(properties, "code"), status_field(properties, "description"))
+	(
+		status_field(properties, "code"),
+		status_field(properties, "description"),
+	)
 }
 
 /// A status object's string field, empty when absent.

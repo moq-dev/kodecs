@@ -185,10 +185,9 @@ impl ServerSession<Started> {
 			.map_err(CodecError::from)?;
 		results.push(ServerSessionResult::OutboundResponse(chunk_size_packet));
 
-		let window_ack_packet =
-			session
-				.connection
-				.window_acknowledgement(config.window_ack_size, timestamp, true)?;
+		let window_ack_packet = session
+			.connection
+			.window_acknowledgement(config.window_ack_size, timestamp, true)?;
 		results.push(ServerSessionResult::OutboundResponse(window_ack_packet));
 
 		let begin_message = RtmpMessage::UserControl(UserControlEvent::StreamBegin(0));
@@ -705,7 +704,10 @@ impl ServerSessionAny {
 			return Err(ServerSessionError::NoAppNameForConnectionRequest);
 		};
 
-		let Some(Value::Utf8String(app)) = properties.get("app").filter(|app| !matches!(app, Value::Utf8String(""))) else {
+		let Some(Value::Utf8String(app)) = properties
+			.get("app")
+			.filter(|app| !matches!(app, Value::Utf8String("")))
+		else {
 			return Err(ServerSessionError::NoAppNameForConnectionRequest);
 		};
 		let app_name = app.to_string();

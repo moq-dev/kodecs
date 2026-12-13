@@ -82,6 +82,10 @@ pub enum PeerType {
 }
 
 mod sealed {
+	#[expect(
+		unnameable_types,
+		reason = "sealed typestate trait prevents downstream implementations"
+	)]
 	pub trait Sealed {}
 }
 
@@ -188,8 +192,9 @@ impl HandshakeInProgress {
 ///
 pub struct Handshake<S: HandshakeState = Initial> {
 	peer_type: PeerType,
-	/// Fills the random bytes of our packets 1 and 2.
-	rng: StdRng,
+	/// Fills the random bytes of our packets 1 and 2. Boxed so the generator's state does not
+	/// inflate every stage the handshake moves through.
+	rng: Box<StdRng>,
 	state: S,
 }
 
@@ -220,16 +225,16 @@ impl Handshake<Initial> {
 	/// are the client or the server, and thus this must be specified when creating a new
 	/// `Handshake` instance.
 	pub fn new(peer_type: PeerType) -> Self {
-		Self::from_rng(peer_type, rand::make_rng())
+		Self::from_rng(peer_type, Box::new(rand::make_rng()))
 	}
 
 	/// Creates a handshake whose random packet bytes derive from `seed`, so a test, fuzz
 	/// target, or simulation replays the same packets. [`Handshake::new`] seeds from the OS.
 	pub fn with_seed(peer_type: PeerType, seed: u64) -> Self {
-		Self::from_rng(peer_type, StdRng::seed_from_u64(seed))
+		Self::from_rng(peer_type, Box::new(StdRng::seed_from_u64(seed)))
 	}
 
-	fn from_rng(peer_type: PeerType, rng: StdRng) -> Self {
+	fn from_rng(peer_type: PeerType, rng: Box<StdRng>) -> Self {
 		Self {
 			peer_type,
 			rng,

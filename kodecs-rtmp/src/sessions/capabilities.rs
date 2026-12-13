@@ -83,7 +83,8 @@ pub(super) fn parse_fourcc_info_map(value: Value<'_>, accepted: u32) -> FourCcSu
 	}
 	let mut codecs = HashMap::new();
 	for (name, value) in properties {
-		let supported = matches!(value, Value::Number(mask) if exact_u32(mask).is_some_and(|mask| mask & accepted != 0));
+		let supported =
+			matches!(value, Value::Number(mask) if exact_u32(mask).is_some_and(|mask| mask & accepted != 0));
 		if name == "*" {
 			support.any = supported;
 		} else if let Ok(fourcc) = <[u8; 4]>::try_from(name.as_bytes()) {
