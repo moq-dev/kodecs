@@ -1,12 +1,15 @@
 //! The decoder fuzz target body, enabled by the `fuzz` feature, and its seeds.
 //!
 //! The target decodes a sequence of hostile packets through kodecs-opus and C libopus 1.6.1,
-//! the release it ports, and asserts the two agree on every result and every output
-//! sample's bits. It lives here rather than in `fuzz/fuzz_targets/` so `just test` replays the
+//! the release it ports, and asserts the two agree on every result and final range, and on
+//! the output by kodecs-opus's oracle: every sample's bits while it is exact. It lives here rather than in `fuzz/fuzz_targets/` so `just test` replays the
 //! committed regressions on stable. See `fuzz/README.md` for the workflow.
 
 use crate::stream::SPECS;
-use crate::{DecoderConfig, Implementation, MAX_FRAME, Mapping, Version};
+use crate::{DecoderConfig, Diff, Implementation, MAX_FRAME, Mapping, Oracle, Version};
+
+/// The tier the target decodes through: the one that ships.
+const IMPLEMENTATION: Implementation = Implementation::KodecsOpus;
 
 /// One fuzz target body.
 pub type Target = fn(&[u8]);
@@ -62,7 +65,9 @@ pub fn decode(data: &[u8]) {
 		gain: [0, -256, 1536, i16::MIN][usize::from(selector >> 3) % 4],
 	};
 	let channels = config.mapping.table.len();
-	let mut ours = Implementation::KodecsOpus.decoder(&config).unwrap();
+	let mut ours = IMPLEMENTATION.decoder(&config).unwrap();
+	let exact = IMPLEMENTATION.oracle() == Oracle::Exact;
+	let (mut ours_out, mut theirs_out) = (Vec::new(), Vec::new());
 	let mut theirs = Implementation::Libopus(Version::V1_6_1).decoder(&config).unwrap();
 	let mut ours_pcm = vec![0.0; MAX_FRAME * channels];
 	let mut theirs_pcm = vec![0.0; MAX_FRAME * channels];
@@ -85,18 +90,28 @@ pub fn decode(data: &[u8]) {
 		let theirs_result = theirs.decode(packet, &mut theirs_pcm[..room * channels]);
 		assert_eq!(ours_result, theirs_result, "packet {index} decoded differently");
 		if let Ok(samples) = ours_result {
+			assert_eq!(
+				ours.final_range(),
+				theirs.final_range(),
+				"packet {index}'s final range differs"
+			);
 			let len = samples * channels;
-			let differs = ours_pcm[..len]
-				.iter()
-				.zip(&theirs_pcm[..len])
-				.position(|(a, b)| a.to_bits() != b.to_bits());
-			assert_eq!(differs, None, "packet {index}'s output differs");
+			let (ours_pcm, theirs_pcm) = (&ours_pcm[..len], &theirs_pcm[..len]);
+			if exact {
+				let diff = Diff::new(theirs_pcm, ours_pcm);
+				assert!(diff.exact(), "packet {index}'s output differs: {diff}");
+			}
+			ours_out.extend_from_slice(ours_pcm);
+			theirs_out.extend_from_slice(theirs_pcm);
 			if !packet.is_empty() {
 				last = Some(samples);
 			}
 		}
 		index += 1;
 	}
+	// A close tier's rounding compounds over packets, so its output is checked as a whole.
+	let diff = Diff::new(&theirs_out, &ours_out);
+	assert!(IMPLEMENTATION.oracle().accepts(&diff, true), "output strays: {diff}");
 }
 
 /// Seeds for each target, keyed by name: up to 64 packets of every reference stream from 1.6 s
