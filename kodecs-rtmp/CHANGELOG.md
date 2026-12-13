@@ -24,10 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stream per connection does for a second, raises `PublishRequestRejected` or
   `PlaybackRequestRejected` and stays `Connected`, where `handle_input` failed with the
   removed `ClientSessionError::CreateStreamFailed`.
-- A server whose client closes or deletes the stream before the application answers its
-  `publish` or `play` moves to `Completed` and raises `PublishStreamFinished` or
+- **Breaking:** a server whose client closes or deletes the stream before the application
+  answers its `publish` or `play` moves to `Completed` and raises `PublishStreamFinished` or
   `PlayStreamFinished`, where it answered `_error` and kept the request open for the
-  application to accept.
+  application to accept. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** a connected client refuses a second `request_publishing` or
+  `request_playback` with the new `ClientSessionError::StreamAlreadyRequested` while the first
+  awaits its `createStream` answer, whose arrival would otherwise orphan the second.
 - A client that stops playing or publishing keeps its session when the server's `onStatus`,
   script data, or media for that stream arrives afterwards: it drops them silently, where it
   used to fail with `SessionInInvalidState` or raise `UnhandleableOnStatusCode` or

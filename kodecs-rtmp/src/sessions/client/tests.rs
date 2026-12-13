@@ -822,6 +822,29 @@ fn a_refused_create_stream_rejects_its_request() {
 	}
 }
 
+/// A second request while the first awaits its `createStream` answer is refused locally,
+/// since the first answer leaves `Connected` and would orphan the second's.
+#[test]
+fn one_stream_request_at_a_time() {
+	let mut deserializer = ChunkDeserializer::new();
+	let mut serializer = ChunkSerializer::new();
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let mut session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let request = session
+		.request_playback(TEST_STREAM_KEY.into(), Duration::ZERO)
+		.unwrap();
+	assert!(matches!(
+		session.request_publishing(TEST_STREAM_KEY.into(), PublishMode::Live, Duration::ZERO),
+		Err(ClientSessionError::StreamAlreadyRequested)
+	));
+	assert!(matches!(
+		session.request_playback(TEST_STREAM_KEY.into(), Duration::ZERO),
+		Err(ClientSessionError::StreamAlreadyRequested)
+	));
+	let (session, _, _) = create_stream(request, session, &mut serializer, &mut deserializer);
+	assert!(matches!(session, ClientSessionAny::PlayRequested(_)), "{session:?}");
+}
+
 /// `NetStream.Play.Complete` on the playing stream finishes playback: the client deletes the
 /// stream and returns to `Connected`. On another stream it changes nothing.
 #[test]

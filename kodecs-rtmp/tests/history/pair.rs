@@ -3,8 +3,8 @@
 
 use klaw::{Disabled, History};
 use kodecs_rtmp::sessions::{
-	ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode,
-	ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
+	ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionError, ClientSessionEvent, ClientSessionResult,
+	PublishMode, ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
 };
 use kodecs_rtmp::time::RtmpTimestamp;
 use std::time::Duration;
@@ -166,16 +166,16 @@ impl Seen {
 				Some(s.into())
 			}
 			(Event::Publish, ClientSessionAny::Connected(mut s)) => {
-				self.publishes += 1;
 				let result = s
 					.request_publishing("key".into(), PublishMode::Live, elapsed)
-					.expect("createStream encodes");
+					.map_err(requested)?;
+				self.publishes += 1;
 				self.client_results([result]);
 				Some(s.into())
 			}
 			(Event::Play, ClientSessionAny::Connected(mut s)) => {
+				let result = s.request_playback("key".into(), elapsed).map_err(requested)?;
 				self.plays += 1;
-				let result = s.request_playback("key".into(), elapsed).expect("createStream encodes");
 				self.client_results([result]);
 				Some(s.into())
 			}
@@ -394,4 +394,12 @@ fn client_and_server_agree() {
 		})
 		.check()
 		.unwrap();
+}
+
+/// A request the client refuses while another awaits its `createStream` answer cannot happen.
+fn requested(error: ClientSessionError) -> Disabled {
+	match error {
+		ClientSessionError::StreamAlreadyRequested => Disabled,
+		error => panic!("createStream encodes: {error}"),
+	}
 }

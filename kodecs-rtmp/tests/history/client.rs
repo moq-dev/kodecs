@@ -189,12 +189,12 @@ impl Seen {
 			(Event::Publish, ClientSessionAny::Connected(mut s)) => {
 				let result = s
 					.request_publishing("key".into(), PublishMode::Live, elapsed)
-					.expect("createStream encodes");
+					.map_err(requested)?;
 				self.requests += 1;
 				(s.into(), result)
 			}
 			(Event::Play, ClientSessionAny::Connected(mut s)) => {
-				let result = s.request_playback("key".into(), elapsed).expect("createStream encodes");
+				let result = s.request_playback("key".into(), elapsed).map_err(requested)?;
 				self.requests += 1;
 				(s.into(), result)
 			}
@@ -393,4 +393,12 @@ fn client_survives_any_server() {
 		.cover("RefusalRecovered", recovered)
 		.check()
 		.unwrap();
+}
+
+/// A request the client refuses while another awaits its `createStream` answer cannot happen.
+fn requested(error: ClientSessionError) -> Disabled {
+	match error {
+		ClientSessionError::StreamAlreadyRequested => Disabled,
+		error => panic!("createStream encodes: {error}"),
+	}
 }

@@ -18,6 +18,11 @@ pub enum ClientSessionError {
 		current_state: &'static str,
 	},
 
+	/// A publish or play request is already waiting for the server's `createStream` answer.
+	/// Request again once it is accepted or rejected.
+	#[error("A stream request is already pending")]
+	StreamAlreadyRequested,
+
 	/// A response to a `createStream` request should have a numeric as the first parameter
 	/// in the additional values property of the amf0 command.  This error is thrown if this is
 	/// not present.  Without a stream ID we have no way to know what stream to communicate with

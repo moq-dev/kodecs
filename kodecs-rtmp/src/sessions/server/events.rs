@@ -44,7 +44,9 @@ pub enum ServerSessionEvent {
 
 	/// The client is requesting the ability to publish on the specified stream key.
 	/// Answer with [`ServerSession::accept_publish`](super::ServerSession::accept_publish) or
-	/// [`ServerSession::reject_publish`](super::ServerSession::reject_publish).
+	/// [`ServerSession::reject_publish`](super::ServerSession::reject_publish). When the same
+	/// input also withdraws the request, `PublishStreamFinished` follows it and the session is
+	/// already `Completed`.
 	PublishStreamRequested {
 		/// The application name the connection was accepted for.
 		app_name: String,
@@ -116,7 +118,9 @@ pub enum ServerSessionEvent {
 
 	/// The client is requesting playback of the specified stream.
 	/// Answer with [`ServerSession::accept_play`](super::ServerSession::accept_play) or
-	/// [`ServerSession::reject_play`](super::ServerSession::reject_play).
+	/// [`ServerSession::reject_play`](super::ServerSession::reject_play). When the same input
+	/// also withdraws the request, `PlayStreamFinished` follows it and the session is already
+	/// `Completed`.
 	PlayStreamRequested {
 		/// The application name the connection was accepted for.
 		app_name: String,
