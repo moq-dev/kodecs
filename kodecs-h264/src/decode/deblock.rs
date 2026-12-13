@@ -373,17 +373,18 @@ impl Edge {
 			let near = (p0 - q0).abs() < near_bound;
 			let sp = !CHROMA & ((p2 - p0).abs() < beta) & near;
 			let sq = !CHROMA & ((q2 - q0).abs() < beta) & near;
-			let pick = |set: bool, new: i16, old: i16| (if set { new } else { old }) as u8;
-			let p0f = if sp {
-				(p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3
-			} else {
-				(2 * p1 + p0 + q1 + 2) >> 2
-			};
-			let q0f = if sq {
-				(p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3
-			} else {
-				(2 * q1 + q0 + p1 + 2) >> 2
-			};
+			// Keep both candidate averages branchless so LLVM can vectorize across the edge.
+			let pick = |set, new: i16, old| std::hint::select_unpredictable(set, new, old) as u8;
+			let p0f = std::hint::select_unpredictable(
+				sp,
+				(p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3,
+				(2 * p1 + p0 + q1 + 2) >> 2,
+			);
+			let q0f = std::hint::select_unpredictable(
+				sq,
+				(p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3,
+				(2 * q1 + q0 + p1 + 2) >> 2,
+			);
 			o0[k] = pick(filter, p0f, p0);
 			u0[k] = pick(filter, q0f, q0);
 			if !CHROMA {
