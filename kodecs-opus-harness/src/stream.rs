@@ -89,7 +89,7 @@ impl fmt::Display for Spec {
 	}
 }
 
-/// moq-audio's `Voice` tuning when `dtx` is enabled.
+/// Each case chooses whether to keep the DTX that moq-audio enables for `Voice`.
 const fn voice(sample_rate: u32, channels: u8, bitrate: u32, dtx: bool) -> EncoderConfig {
 	EncoderConfig {
 		sample_rate,

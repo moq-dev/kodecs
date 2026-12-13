@@ -2,9 +2,9 @@
 
 ## Goal
 
-Stream and registry clients can interpret callbacks, buffer lifetimes and SPA
-formats from rustdoc. Every handwritten export has documentation, and
-`just check` catches new gaps.
+Stream and registry clients of the [planned first release](/quest/m1/kodecs-pipewire-trusted-publisher.md)
+can interpret callbacks, buffer lifetimes and SPA formats from rustdoc.
+Every handwritten export has documentation, and `just check` catches new gaps.
 
 ## Plan
 

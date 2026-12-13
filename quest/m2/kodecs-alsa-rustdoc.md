@@ -2,7 +2,8 @@
 
 ## Goal
 
-Callers can configure, start and recover PCM streams using the Rust API docs.
+Capture and playback clients [migrating to 0.2](/kodecs-alsa/MIGRATE.md)
+can configure, start and recover PCM streams using the Rust API docs.
 Every public export has documentation, and `just check` catches new gaps.
 
 ## Plan

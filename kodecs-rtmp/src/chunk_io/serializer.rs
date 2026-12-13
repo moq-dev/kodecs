@@ -84,9 +84,10 @@ impl ChunkSerializer {
 	/// stream. Set `force_uncompressed` for peers that require a full type 0 header.
 	/// Continuation chunks always use type 3.
 	///
-	/// Set `can_be_dropped` only if the application can tolerate losing this message.
-	/// The next message on this chunk stream will use a full header so it can be
-	/// decoded even if the caller skips this packet.
+	/// Set `can_be_dropped` only for media the peer can afford to miss. Keep it
+	/// false for control messages and codec sequence headers such as AVC and AAC.
+	/// After a droppable packet, the next message on this chunk stream uses a
+	/// full header so the peer can parse it even if the caller skips this packet.
 	pub fn serialize(
 		&mut self,
 		message: &MessagePayload,
