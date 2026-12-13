@@ -2,9 +2,9 @@
 //! Copyright (c) 2007-2008 CSIRO, 2007-2009 Xiph.Org Foundation, and 2007-2009 Jean-Marc
 //! Valin.
 
-use super::{BANDS, MAX_FRAME_BYTES};
 use super::coder::Snapshot;
 use super::math;
+use super::{BANDS, MAX_FRAME_BYTES};
 use crate::safe::range;
 
 /// The most fine energy bits a band takes.

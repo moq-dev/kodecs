@@ -58,7 +58,7 @@ fn sigmoid(x: f32) -> f32 {
 ///
 /// A kernel: each output sums over `x` in order, as libopus's loop over outputs does; looping
 /// over `x` outside makes the outputs independent, so the wider build computes several at once.
-fn gemm_accum(out: &mut [f32], weights: &[i8], rows: usize, stride: usize, x: &[f32]) {
+pub(super) fn gemm_accum(out: &mut [f32], weights: &[i8], rows: usize, stride: usize, x: &[f32]) {
 	Isa::detect().run(
 		#[inline(always)]
 		|| {
