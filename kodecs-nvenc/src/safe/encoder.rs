@@ -5,7 +5,7 @@
 //! structs used by the interface.
 
 use crate::LoadError;
-use std::{ffi::c_void, ptr, sync::Arc};
+use std::{any::Any, ffi::c_void, ptr, sync::Arc};
 
 use cudarc::driver::CudaContext;
 
@@ -41,8 +41,8 @@ use crate::sys::nvEncodeAPI::{
 pub struct Encoder {
 	pub(crate) ptr: *mut c_void,
 	pub(crate) api: &'static EncodeAPI,
-	// Keeps the CUDA context alive until the encoder is destroyed.
-	_ctx: Arc<CudaContext>,
+	// Keeps the encode device (the CUDA context) alive until the encoder is destroyed.
+	pub(crate) _device: Arc<dyn Any>,
 }
 
 /// The client must flush the encoder before freeing any resources.
@@ -108,7 +108,7 @@ impl Encoder {
 		Ok(Self {
 			ptr: encoder,
 			api,
-			_ctx: cuda_ctx,
+			_device: cuda_ctx,
 		})
 	}
 
@@ -228,6 +228,10 @@ impl Encoder {
 			Some(config) => std::ptr::from_mut::<NV_ENC_CONFIG>(&mut **config),
 			None => std::ptr::null_mut(),
 		};
+		let retune = config.map(|config| super::session::Retune {
+			start: config.rcParams,
+			config,
+		});
 
 		let encoder = std::rc::Rc::new(self);
 		Ok(Session {
@@ -238,7 +242,7 @@ impl Encoder {
 				height,
 				buffer_format,
 				init,
-				config,
+				retune,
 			}),
 		})
 	}

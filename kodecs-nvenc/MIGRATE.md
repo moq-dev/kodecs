@@ -2,6 +2,30 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-nvenc 0.4 -> 0.5
+
+`Session::encode_picture` returns `Result<Option<Submission<I>>, Rejected<I>>`.
+`Ok(None)` means the driver accepted the picture but needs more input before
+it produces output; the session keeps both buffers until end of stream, so
+create new ones for the next picture. Sessions refuse lookahead and B-frames,
+so a low-latency session should never see it.
+
+```rust
+let Some(submission) = session.encode_picture(input, output, params)? else {
+    return Err("the driver held a frame".into());
+};
+```
+
+`BufferLock::write_rows` is safe and returns `Result<(), EncodeError>`. Drop the
+`unsafe` block and handle `ErrorKind::InvalidParam`, which it returns, writing
+nothing, when the rows would end past `BufferLock::size` or `src` is shorter
+than `rows * row_bytes`.
+
+`sys::nvEncodeAPI::NVENCSTATUS` is a newtype over `u32` with an associated
+constant per status, not a Rust enum. Paths such as
+`NVENCSTATUS::NV_ENC_SUCCESS` still work; replace `status as u32` with
+`status.0`, and add a wildcard arm to exhaustive matches.
+
 ## kodecs-nvenc 0.3 -> 0.4
 
 `Session` is `Session<S>`, where `S` is `Active` (the default, so `Session` still

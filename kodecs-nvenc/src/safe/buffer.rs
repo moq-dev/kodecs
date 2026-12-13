@@ -19,6 +19,25 @@ pub(crate) mod sealed {
 		/// Give up an input the driver may still be reading: leak its handle, but
 		/// release its encoder reference so the session can still be destroyed.
 		fn abandon(self);
+
+		/// Leave an input the driver accepted but has not finished with in `held`.
+		fn hold(self, held: &mut Held);
+	}
+
+	/// Buffers the driver accepted without producing output, kept until it proves
+	/// it is done with them.
+	#[derive(Debug, Default)]
+	pub struct Held {
+		pub(crate) inputs: Vec<super::Buffer>,
+		pub(crate) outputs: Vec<super::Bitstream>,
+	}
+
+	impl Held {
+		/// Give up every buffer: the driver may still be using them.
+		pub(crate) fn abandon(self) {
+			self.inputs.into_iter().for_each(Input::abandon);
+			self.outputs.into_iter().for_each(super::Bitstream::abandon);
+		}
 	}
 }
 
@@ -108,11 +127,18 @@ impl Session {
 			(self.inner.encoder.api.create_input_buffer)(self.inner.encoder.ptr, &mut create_input_buffer_params)
 		}
 		.result(&self.inner.encoder)?;
-		Ok(Buffer {
+		let mut buffer = Buffer {
 			ptr: create_input_buffer_params.inputBuffer,
-			pitch: self.inner.width,
+			// Learned by the probe lock below.
+			pitch: 0,
+			format: self.inner.buffer_format,
+			height: self.inner.height,
 			encoder: self.inner.encoder.clone(),
-		})
+		};
+		// NVENC picks the pitch, and reports it only from a lock, so take one now:
+		// a submission must never describe the buffer with a guessed pitch.
+		drop(buffer.lock()?);
+		Ok(buffer)
 	}
 
 	/// Create a [`Bitstream`].
@@ -215,7 +241,11 @@ impl Session {
 #[derive(Debug)]
 pub struct Buffer {
 	pub(crate) ptr: *mut c_void,
+	/// The pitch NVENC reported at the latest lock.
 	pitch: u32,
+	format: NV_ENC_BUFFER_FORMAT,
+	/// Luma rows, the session's encoded height.
+	height: u32,
 	encoder: Rc<Encoder>,
 }
 
@@ -246,13 +276,51 @@ impl Buffer {
 
 		let data_ptr = lock_input_buffer_params.bufferDataPtr;
 		let pitch = lock_input_buffer_params.pitch;
+		let len = frame_len(self.format, pitch, self.height);
+		let (false, Some(len)) = (data_ptr.is_null(), len) else {
+			// The caller never receives a lock to drop, so unlock here.
+			let _ = unsafe { (self.encoder.api.unlock_input_buffer)(self.encoder.ptr, self.ptr) }.result(&self.encoder);
+			let reason = match data_ptr.is_null() {
+				true => "the driver locked an input buffer at a null address",
+				false => "the locked input buffer's size is unknown or overflows",
+			};
+			return Err(EncodeError::new(ErrorKind::InvalidPtr, Some(reason.into())));
+		};
 		self.pitch = pitch;
 
 		Ok(BufferLock {
 			buffer: self,
-			data_ptr,
+			data_ptr: data_ptr.cast(),
+			len,
 			pitch,
 		})
+	}
+}
+
+/// The bytes a pitched picture of `format` occupies, laid out as NVENC reads
+/// it: planar 4:2:0 chroma rows are half the luma pitch, rounded up.
+fn frame_len(format: NV_ENC_BUFFER_FORMAT, pitch: u32, height: u32) -> Option<usize> {
+	use NV_ENC_BUFFER_FORMAT::*;
+	let pitch = usize::try_from(pitch).ok()?;
+	let height = usize::try_from(height).ok()?;
+	let luma = pitch.checked_mul(height)?;
+	let chroma_height = height.div_ceil(2);
+	match format {
+		NV_ENC_BUFFER_FORMAT_NV12 | NV_ENC_BUFFER_FORMAT_YUV420_10BIT => {
+			luma.checked_add(pitch.checked_mul(chroma_height)?)
+		}
+		NV_ENC_BUFFER_FORMAT_YV12 | NV_ENC_BUFFER_FORMAT_IYUV => {
+			let chroma = pitch.div_ceil(2).checked_mul(chroma_height)?;
+			luma.checked_add(chroma.checked_mul(2)?)
+		}
+		NV_ENC_BUFFER_FORMAT_YUV444 | NV_ENC_BUFFER_FORMAT_YUV444_10BIT => luma.checked_mul(3),
+		NV_ENC_BUFFER_FORMAT_ARGB
+		| NV_ENC_BUFFER_FORMAT_ARGB10
+		| NV_ENC_BUFFER_FORMAT_AYUV
+		| NV_ENC_BUFFER_FORMAT_ABGR
+		| NV_ENC_BUFFER_FORMAT_ABGR10
+		| NV_ENC_BUFFER_FORMAT_U8 => Some(luma),
+		NV_ENC_BUFFER_FORMAT_UNDEFINED => None,
 	}
 }
 
@@ -268,6 +336,10 @@ impl sealed::Input for Buffer {
 		let this = ManuallyDrop::new(self);
 		// SAFETY: read once from a value whose destructor never runs.
 		drop(unsafe { ptr::read(&this.encoder) });
+	}
+
+	fn hold(self, held: &mut sealed::Held) {
+		held.inputs.push(self);
 	}
 }
 
@@ -293,7 +365,9 @@ impl EncoderInput for Buffer {
 #[derive(Debug)]
 pub struct BufferLock<'a> {
 	buffer: &'a Buffer,
-	data_ptr: *mut c_void,
+	data_ptr: *mut u8,
+	/// The bytes the locked picture occupies from `data_ptr`.
+	len: usize,
 	pitch: u32,
 }
 
@@ -306,33 +380,58 @@ impl BufferLock<'_> {
 		self.pitch
 	}
 
+	/// The bytes the locked picture occupies: every plane at [`pitch`](Self::pitch),
+	/// with planar 4:2:0 chroma rows at half the pitch, rounded up.
+	#[must_use]
+	pub fn size(&self) -> usize {
+		self.len
+	}
+
 	/// Copy `rows` rows of `row_bytes` bytes each from tightly-packed `src` into
 	/// the buffer, starting at byte offset `dst_offset` and placing successive
 	/// rows `dst_stride` bytes apart. This is the pitched write needed for planar
 	/// input (e.g. IYUV) whose plane row stride differs from the visible width.
 	///
-	/// # Safety
+	/// # Errors
 	///
-	/// `dst_offset + (rows - 1) * dst_stride + row_bytes` must be within the
-	/// buffer, `src` must hold at least `rows * row_bytes` bytes, and
-	/// `row_bytes <= dst_stride`.
-	pub unsafe fn write_rows(
+	/// Returns [`ErrorKind::InvalidParam`] without writing anything when `src`
+	/// holds fewer than `rows * row_bytes` bytes or the last row would end past
+	/// [`size`](Self::size).
+	pub fn write_rows(
 		&mut self,
 		dst_offset: usize,
 		dst_stride: usize,
 		src: &[u8],
 		row_bytes: usize,
 		rows: usize,
-	) {
-		let base = self.data_ptr.cast::<u8>();
+	) -> Result<(), EncodeError> {
+		let invalid = |reason: &str| EncodeError::new(ErrorKind::InvalidParam, Some(reason.into()));
+		let Some(last) = rows.checked_sub(1) else {
+			return Ok(());
+		};
+		let src_len = rows.checked_mul(row_bytes);
+		if src_len.is_none_or(|len| src.len() < len) {
+			return Err(invalid("source shorter than rows * row_bytes"));
+		}
+		let end = last
+			.checked_mul(dst_stride)
+			.and_then(|start| start.checked_add(dst_offset))
+			.and_then(|start| start.checked_add(row_bytes));
+		if end.is_none_or(|end| end > self.len) {
+			return Err(invalid("rows end past the locked buffer"));
+		}
 		for row in 0..rows {
-			let src_row = &src[row * row_bytes..row * row_bytes + row_bytes];
+			let src_row = &src[row * row_bytes..][..row_bytes];
+			// SAFETY: the lock maps `len` writable bytes at `data_ptr` until it drops,
+			// and the check above keeps every row within them; `src` is a separate
+			// Rust slice, so the ranges cannot overlap.
 			unsafe {
 				src_row
 					.as_ptr()
-					.copy_to_nonoverlapping(base.add(dst_offset + row * dst_stride), row_bytes);
+					.copy_to_nonoverlapping(self.data_ptr.add(dst_offset + row * dst_stride), row_bytes);
 			}
 		}
+		Ok(())
 	}
 }
 
@@ -625,6 +724,11 @@ impl<T> sealed::Input for MappedResource<'_, T> {
 	fn abandon(self) {
 		self.mapped.abandon();
 	}
+
+	// The mapping borrows its registration, so the session cannot keep it.
+	fn hold(self, _: &mut sealed::Held) {
+		self.mapped.abandon();
+	}
 }
 
 impl<T> EncoderInput for MappedResource<'_, T> {
@@ -642,291 +746,4 @@ impl<T> EncoderInput for MappedResource<'_, T> {
 }
 
 #[cfg(test)]
-mod tests {
-	use std::{
-		cell::{Cell, RefCell},
-		rc::Rc,
-	};
-
-	use super::*;
-
-	#[derive(Debug, Default, PartialEq, Eq)]
-	struct Calls {
-		register: usize,
-		map: usize,
-		unmap: usize,
-		unregister: usize,
-	}
-
-	#[derive(Debug)]
-	struct TestApi {
-		calls: RefCell<Calls>,
-		mapped: Cell<bool>,
-		owner_alive: Rc<Cell<bool>>,
-		map_error: Option<ErrorKind>,
-		unmap_error: Option<ErrorKind>,
-		unregister_error: Option<ErrorKind>,
-	}
-
-	impl TestApi {
-		fn new(owner_alive: Rc<Cell<bool>>) -> Self {
-			Self {
-				calls: RefCell::new(Calls::default()),
-				mapped: Cell::new(false),
-				owner_alive,
-				map_error: None,
-				unmap_error: None,
-				unregister_error: None,
-			}
-		}
-
-		fn handle() -> *mut c_void {
-			std::ptr::NonNull::<u8>::dangling().as_ptr().cast()
-		}
-
-		fn assert_owner_alive(&self) {
-			assert!(
-				self.owner_alive.get(),
-				"input owner was dropped before cleanup finished"
-			);
-		}
-	}
-
-	impl ResourceApi for &TestApi {
-		fn register_resource(&self, _params: &mut NV_ENC_REGISTER_RESOURCE) -> Result<*mut c_void, EncodeError> {
-			self.assert_owner_alive();
-			self.calls.borrow_mut().register += 1;
-			Ok(TestApi::handle())
-		}
-
-		fn map_input_resource(&self, _registered: *mut c_void) -> Result<*mut c_void, EncodeError> {
-			self.assert_owner_alive();
-			self.calls.borrow_mut().map += 1;
-			match self.map_error {
-				Some(kind) => Err(EncodeError::new(kind, None)),
-				None => {
-					self.mapped.set(true);
-					Ok(TestApi::handle())
-				}
-			}
-		}
-
-		fn unmap_input_resource(&self, _mapped: *mut c_void) -> Result<(), EncodeError> {
-			self.assert_owner_alive();
-			self.calls.borrow_mut().unmap += 1;
-			match self.unmap_error {
-				Some(kind) => Err(EncodeError::new(kind, None)),
-				None => {
-					self.mapped.set(false);
-					Ok(())
-				}
-			}
-		}
-
-		fn unregister_resource(&self, _registered: *mut c_void) -> Result<(), EncodeError> {
-			self.assert_owner_alive();
-			assert!(!self.mapped.get(), "unregistered a resource that is still mapped");
-			self.calls.borrow_mut().unregister += 1;
-			match self.unregister_error {
-				Some(kind) => Err(EncodeError::new(kind, None)),
-				None => Ok(()),
-			}
-		}
-	}
-
-	#[derive(Debug)]
-	struct Owner(Rc<Cell<bool>>);
-
-	impl Drop for Owner {
-		fn drop(&mut self) {
-			assert!(self.0.replace(false), "input owner dropped more than once");
-		}
-	}
-
-	fn setup() -> (Owner, Rc<Cell<bool>>) {
-		let alive = Rc::new(Cell::new(true));
-		(Owner(alive.clone()), alive)
-	}
-
-	fn register(api: &TestApi, owner: Owner) -> Result<Registration<&TestApi, Owner>, EncodeError> {
-		let mut params = NV_ENC_REGISTER_RESOURCE::default();
-		Registration::new(api, owner, &mut params)
-	}
-
-	#[test]
-	fn locked_data_never_builds_a_slice_from_null() {
-		// An empty output may carry any address; a null one still reads as empty.
-		assert_eq!(unsafe { locked_data(ptr::null(), 0) }, Some(&[][..]));
-		assert_eq!(unsafe { locked_data(ptr::null(), 4) }, None);
-		let bytes = [1u8, 2, 3];
-		assert_eq!(unsafe { locked_data(bytes.as_ptr(), 3) }, Some(&bytes[..]));
-		assert_eq!(unsafe { locked_data(bytes.as_ptr(), 0) }, Some(&[][..]));
-	}
-
-	#[test]
-	fn one_registration_serves_every_mapping() {
-		let (owner, alive) = setup();
-		let api = TestApi::new(alive.clone());
-
-		let mut registration = register(&api, owner).expect("registration should succeed");
-		for _ in 0..3 {
-			drop(registration.map().expect("mapping should succeed"));
-			assert!(!api.mapped.get(), "each mapping is released before the next");
-		}
-		assert!(alive.get());
-		drop(registration);
-
-		assert!(!alive.get(), "owner should be released after destruction");
-		assert_eq!(
-			*api.calls.borrow(),
-			Calls {
-				register: 1,
-				map: 3,
-				unmap: 3,
-				unregister: 1,
-			}
-		);
-	}
-
-	#[test]
-	fn mapping_failure_keeps_the_registration() {
-		let (owner, alive) = setup();
-		let mut api = TestApi::new(alive.clone());
-		api.map_error = Some(ErrorKind::MapFailed);
-
-		let mut registration = register(&api, owner).expect("registration should succeed");
-		let error = registration.map().expect_err("mapping should fail");
-		assert_eq!(error.kind(), ErrorKind::MapFailed);
-		assert!(alive.get());
-		drop(registration);
-
-		assert!(!alive.get(), "owner should be released after unregistering");
-		assert_eq!(
-			*api.calls.borrow(),
-			Calls {
-				register: 1,
-				map: 1,
-				unmap: 0,
-				unregister: 1,
-			}
-		);
-	}
-
-	#[test]
-	fn failed_unmap_retains_the_owner() {
-		let (owner, alive) = setup();
-		let mut api = TestApi::new(alive.clone());
-		api.unmap_error = Some(ErrorKind::ResourceNotMapped);
-
-		let mut registration = register(&api, owner).expect("registration should succeed");
-		let error = registration
-			.map()
-			.expect("mapping should succeed")
-			.unmap()
-			.expect_err("unmapping should fail");
-		assert_eq!(error.kind(), ErrorKind::ResourceNotMapped);
-		drop(registration);
-
-		assert!(alive.get(), "a possibly mapped allocation must remain owned");
-		assert_eq!(
-			*api.calls.borrow(),
-			Calls {
-				register: 1,
-				map: 1,
-				unmap: 1,
-				unregister: 0,
-			}
-		);
-	}
-
-	#[test]
-	fn an_abandoned_mapping_retains_the_owner() {
-		let (owner, alive) = setup();
-		let api = TestApi::new(alive.clone());
-
-		let mut registration = register(&api, owner).expect("registration should succeed");
-		registration.map().expect("mapping should succeed").abandon();
-		drop(registration);
-
-		assert!(alive.get(), "an allocation the driver may still read must remain owned");
-		assert_eq!(
-			*api.calls.borrow(),
-			Calls {
-				register: 1,
-				map: 1,
-				unmap: 0,
-				unregister: 0,
-			}
-		);
-	}
-
-	#[test]
-	fn a_forgotten_mapping_retains_the_owner() {
-		let (owner, alive) = setup();
-		let api = TestApi::new(alive.clone());
-
-		let mut registration = register(&api, owner).expect("registration should succeed");
-		// Safe code can skip every destructor, so this must not rely on one.
-		std::mem::forget(registration.map().expect("mapping should succeed"));
-		drop(registration);
-
-		assert!(alive.get(), "an allocation the driver may still read must remain owned");
-		assert_eq!(
-			*api.calls.borrow(),
-			Calls {
-				register: 1,
-				map: 1,
-				unmap: 0,
-				unregister: 0,
-			}
-		);
-	}
-
-	#[test]
-	fn a_mapping_never_unmapped_refuses_the_next() {
-		let (owner, alive) = setup();
-		let mut api = TestApi::new(alive.clone());
-		api.unmap_error = Some(ErrorKind::ResourceNotMapped);
-
-		let mut registration = register(&api, owner).expect("registration should succeed");
-		std::mem::forget(registration.map().expect("mapping should succeed"));
-		let error = registration
-			.map()
-			.expect_err("a forgotten mapping should refuse the next");
-		assert_eq!(error.kind(), ErrorKind::InvalidCall);
-
-		let mut registration = register(&api, Owner(alive.clone())).expect("registration should succeed");
-		registration.map().expect("mapping should succeed").abandon();
-		let error = registration
-			.map()
-			.expect_err("an abandoned mapping should refuse the next");
-		assert_eq!(error.kind(), ErrorKind::InvalidCall);
-
-		let mut registration = register(&api, Owner(alive.clone())).expect("registration should succeed");
-		let _ = registration.map().expect("mapping should succeed").unmap();
-		let error = registration.map().expect_err("a failed unmap should refuse the next");
-		assert_eq!(error.kind(), ErrorKind::InvalidCall);
-
-		assert_eq!(api.calls.borrow().map, 3, "a refused mapping never reaches the driver");
-	}
-
-	#[test]
-	fn failed_unregister_on_drop_retains_the_owner() {
-		let (owner, alive) = setup();
-		let mut api = TestApi::new(alive.clone());
-		api.unregister_error = Some(ErrorKind::ResourceNotRegistered);
-
-		drop(register(&api, owner).expect("registration should succeed"));
-
-		assert!(alive.get(), "a possibly registered allocation must remain owned");
-		assert_eq!(
-			*api.calls.borrow(),
-			Calls {
-				register: 1,
-				map: 0,
-				unmap: 0,
-				unregister: 1,
-			}
-		);
-	}
-}
+mod test;
