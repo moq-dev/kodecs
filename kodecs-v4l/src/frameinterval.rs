@@ -3,9 +3,16 @@ use std::fmt;
 use crate::fraction::Fraction;
 use crate::sys::*;
 
+/// A frame interval a driver supports for one format and size.
+///
+/// The crate issues no `VIDIOC_ENUM_FRAMEINTERVALS` itself: call it through
+/// [`v4l2::ioctl`](crate::v4l2::ioctl) and convert each `v4l2_frmivalenum` with
+/// `TryFrom`, which fails on an interval type this crate doesn't know.
 #[derive(Debug)]
 pub enum FrameIntervalEnum {
+	/// One supported interval; a driver lists each in turn
 	Discrete(Fraction),
+	/// A range of intervals; a continuous range has a step of `1/1`
 	Stepwise(Stepwise),
 }
 
@@ -22,8 +29,9 @@ impl TryFrom<v4l2_frmivalenum> for FrameIntervalEnum {
 	type Error = String;
 
 	fn try_from(desc: v4l2_frmivalenum) -> Result<Self, Self::Error> {
+		// SAFETY: `type_` names the union member the driver filled, and every
+		// member is plain integers, valid for any bits.
 		unsafe {
-			// Unsafe because of access to union __bindgen_anon_1
 			#[expect(non_upper_case_globals, reason = "the arms match bindgen's C constant names")]
 			match desc.type_ {
 				v4l2_frmivaltypes_V4L2_FRMIVAL_TYPE_DISCRETE => Ok(FrameIntervalEnum::Discrete(Fraction::from(
@@ -42,6 +50,7 @@ impl TryFrom<v4l2_frmivalenum> for FrameIntervalEnum {
 	}
 }
 
+/// A range of frame intervals from `min` to `max` in `step` increments.
 #[derive(Debug)]
 pub struct Stepwise {
 	/// Minimum frame interval (in seconds).
