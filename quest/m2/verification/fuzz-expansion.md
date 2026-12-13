@@ -45,6 +45,11 @@ Implementation:
   - Fuzz `kodecs-vaapi`'s H.264 and H.265 Annex B -> DPB/RPS/POC/pic-param/
     slice-param pipeline against the offline `VaApi` mock to catch panics and
     integer overflows on hostile bitstreams.
+  - The fake driver (`kodecs-vaapi/src/mock.rs`) is `#[cfg(test)]` and fakes
+    only display, config, context, surface, and buffer calls; expose it to
+    fuzz builds behind a feature and fake the decode entry points
+    (`vaQueryConfigProfiles`, `vaBeginPicture` through `vaSyncSurface`, and the
+    image calls) first.
 - **`kodecs-rtmp` and `kodecs-srt` gaps**:
   - Add `rtmp_chunk` (interleaved round-trip) and `rtmp_handshake` fuzz
     targets, and expand `session` to cover `reject_*`, `stop_*`, Enhanced RTMP,

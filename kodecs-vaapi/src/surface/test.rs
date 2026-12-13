@@ -44,3 +44,45 @@ fn a_surface_keeps_its_display_alive() {
 		]
 	);
 }
+
+/// The driver reads an imported buffer's descriptor through the attribute pointing at it.
+#[test]
+fn an_imported_dmabuf_hands_the_driver_its_descriptor() {
+	use std::os::fd::{AsRawFd, OwnedFd};
+
+	use crate::dmabuf::{drm, DmaBuf, Plane};
+
+	let (display, mock) = Mock::open(State::default());
+	let fd = OwnedFd::from(std::fs::File::open("/dev/null").expect("open /dev/null"));
+	let raw = fd.as_raw_fd();
+	let buffer = DmaBuf {
+		drm_format: drm::NV12,
+		modifier: 0,
+		width: 64,
+		height: 48,
+		planes: vec![
+			Plane { offset: 0, pitch: 64 },
+			Plane {
+				offset: 64 * 48,
+				pitch: 64,
+			},
+		],
+		fd,
+		color: None,
+	};
+	let surface = buffer.import(&display, None).expect("import the buffer");
+
+	let state = mock.state();
+	let [imported] = &state.imports[..] else {
+		panic!("one descriptor read: {:?}", state.imports);
+	};
+	assert_eq!(
+		(imported.fourcc, imported.width, imported.height),
+		(VA_FOURCC_NV12, 64, 48)
+	);
+	assert_eq!(imported.objects[0].fd, raw);
+	assert_eq!(imported.layers[0].num_planes, 2);
+	assert_eq!(imported.layers[0].offset[1], 64 * 48);
+	drop(state);
+	drop(surface);
+}

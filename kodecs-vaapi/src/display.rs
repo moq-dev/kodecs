@@ -119,7 +119,7 @@ struct Inner {
 #[derive(Debug, Error)]
 pub enum OpenDrmDisplayError {
 	#[error("libva could not be loaded: {0}")]
-	LibvaUnavailable(#[from] LoadError),
+	LibvaUnavailable(LoadError),
 	#[error("cannot open DRM device: {0}")]
 	DeviceOpen(io::Error),
 	#[error("vaGetDisplayDRM returned NULL")]
@@ -135,7 +135,8 @@ impl Display {
 	pub fn open_drm_display<P: AsRef<Path>>(path: P) -> Result<Self, OpenDrmDisplayError> {
 		// dlopen libva up front so a libva-less host fails here (and the caller
 		// falls back) instead of panicking on the first va* call below.
-		Self::open_with(Arc::new(bindings::load()?), path.as_ref())
+		let api = bindings::load().map_err(OpenDrmDisplayError::LibvaUnavailable)?;
+		Self::open_with(Arc::new(api), path.as_ref())
 	}
 
 	/// Opens `path` as [`open_drm_display`](Self::open_drm_display) does, calling libva through `api`.

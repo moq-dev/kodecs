@@ -37,19 +37,21 @@ type Table = Result<Va, LoadError>;
 /// cached (success or failure) so a missing libva is probed at most once.
 static VA: OnceLock<Table> = OnceLock::new();
 
+fn load_error(error: libloading::Error) -> LoadError {
+	// libloading's Display says only "dlopen failed" or "dlsym failed"; the loader's message,
+	// which names the file or symbol, is its source.
+	let reason = match std::error::Error::source(&error) {
+		Some(source) => format!("{error}: {source}"),
+		None => error.to_string(),
+	};
+	LoadError { reason }
+}
+
 fn load_with<'a>(slot: &'a OnceLock<Table>, path: &str) -> Result<&'a Va, LoadError> {
 	slot.get_or_init(|| {
 		// Safe because the path names libva, whose initializers have no preconditions, and the
 		// table owns the library for as long as its symbols are reachable.
-		unsafe { Va::new(path) }.map_err(|error| {
-			// libloading's Display says only "dlopen failed" or "dlsym failed"; the loader's
-			// message, which names the file or symbol, is its source.
-			let reason = match std::error::Error::source(&error) {
-				Some(source) => format!("{error}: {source}"),
-				None => error.to_string(),
-			};
-			LoadError { reason }
-		})
+		unsafe { Va::new(path) }.map_err(load_error)
 	})
 	.as_ref()
 	.map_err(Clone::clone)

@@ -37,3 +37,10 @@ fn the_last_clone_terminates_the_display_once() {
 	drop(clone);
 	assert_eq!(mock.take_calls(), [Call::Terminate]);
 }
+
+#[test]
+fn a_display_stays_unwind_safe() {
+	fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	assert_unwind_safe::<Display>();
+	assert_unwind_safe::<crate::Surface<()>>();
+}

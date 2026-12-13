@@ -48,6 +48,8 @@ pub mod vpp;
 #[cfg(test)]
 mod mock;
 #[cfg(test)]
+mod test;
+#[cfg(test)]
 mod testing;
 
 // The vendored modules name each other's items through these crate-root globs,
@@ -94,21 +96,20 @@ impl VaError {
 
 impl std::fmt::Display for VaError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		use std::ffi::CStr;
-
-		let code = self.0.get();
 		// An error from a driver means libva loaded; one made up without it has only its code.
-		let Some(va) = bindings::loaded() else {
-			return write!(f, "VA-API status {code:#x}");
-		};
-		// Safe because `vaErrorStr` returns a statically allocated, NUL-terminated string for any
-		// status, an unknown one included.
-		let text = unsafe { va.vaErrorStr(code) };
-		match text.is_null() {
-			true => write!(f, "VA-API status {code:#x}"),
-			// Safe because the string is non-null, NUL-terminated, and never freed.
-			false => f.write_str(&unsafe { CStr::from_ptr(text) }.to_string_lossy()),
-		}
+		f.write_str(&describe(self.0.get(), bindings::loaded()))
+	}
+}
+
+/// Describes `status` with `vaErrorStr` from `va`, or by its code without libva.
+fn describe(status: VAStatus, va: Option<&bindings::Va>) -> std::borrow::Cow<'static, str> {
+	// Safe because `vaErrorStr` returns a statically allocated, NUL-terminated string for any
+	// status, an unknown one included.
+	let text = va.map_or(std::ptr::null(), |va| unsafe { va.vaErrorStr(status) });
+	match text.is_null() {
+		true => format!("VA-API status {status:#x}").into(),
+		// Safe because the string is non-null, NUL-terminated, and never freed.
+		false => unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy(),
 	}
 }
 

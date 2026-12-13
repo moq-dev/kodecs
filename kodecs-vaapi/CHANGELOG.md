@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A render node whose `vaInitialize` fails no longer leaks libva's display context, so probing every node no longer leaks one per node that is not VA-API's.
 - Decoder surfaces are allocated with the export usage hint, since decoded pictures leave as DMA-BUFs.
-- Stacked Borrows violations in the video processor's pipeline parameters and in buffer creation, a coded buffer that could be mapped twice or read after its unmap, sizes and lengths that wrapped when cast for libva, a panic formatting a non-UTF-8 libva error, and an encoder left without its input surface after a panic mid-frame.
+- Stacked Borrows violations in DMA-BUF import, the video processor's pipeline parameters, and buffer creation, a coded buffer that could be mapped twice or read after its unmap, sizes and lengths that wrapped when cast for libva, a panic formatting a non-UTF-8 libva error, and an encoder left without its input surface after a panic mid-frame.
 
 ## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.4.0...kodecs-vaapi-v0.4.1) - 2026-12-07
 

@@ -1,66 +1,37 @@
-use crate::bindings::VARectangle;
-use crate::mock::{context, ProcPipeline, State};
+use crate::mock::{context, State};
 use crate::{BufferType, ProcColorProperties, ProcPipelineParameterBuffer};
 
-fn rectangle(x: i16) -> VARectangle {
-	VARectangle {
-		x,
-		y: 2,
-		width: 64,
-		height: 48,
-	}
-}
-
-fn parameters(filters: Option<Vec<u32>>, references: Option<Vec<u32>>) -> ProcPipelineParameterBuffer {
-	ProcPipelineParameterBuffer::new(
-		7,
-		Some(rectangle(1)),
-		0,
-		Some(rectangle(3)),
-		0,
-		0,
-		0,
-		0,
-		filters,
-		references.clone(),
-		references,
-		0,
-		0,
-		Some(vec![9]),
-		0,
-		0,
-		ProcColorProperties::default(),
-		ProcColorProperties::default(),
-		0,
-	)
-}
-
-/// The driver reads what the parameters own through their pointers, however often the
-/// wrapper moved between being built and being handed over.
+/// The struct points at nothing, since the driver would follow a pointer after the buffer it
+/// was copied into outlived what the wrapper owned.
 #[test]
-fn the_driver_reads_the_owned_parameters_after_moves() {
+fn the_parameters_point_at_nothing() {
 	let (context, _config, mock) = context(State::default());
-	// Through a box and back out, so the wrapper and the regions it holds inline move.
-	let moved = *Box::new(parameters(Some(vec![4, 5]), Some(vec![])));
-	let mut moved = vec![moved];
+	let properties = ProcColorProperties::new(0, 1, 2, 3, 4);
 	context
-		.create_buffer(BufferType::ProcPipelineParameter(moved.remove(0)))
-		.expect("create a pipeline buffer");
-	context
-		.create_buffer(BufferType::ProcPipelineParameter(parameters(None, None)))
+		.create_buffer(BufferType::ProcPipelineParameter(ProcPipelineParameterBuffer::new(
+			7,
+			5,
+			6,
+			properties,
+			ProcColorProperties::default(),
+		)))
 		.expect("create a pipeline buffer");
 
-	let expected = |filters, references: Option<Vec<u32>>| ProcPipeline {
-		surface: 7,
-		surface_region: Some(rectangle(1)),
-		output_region: Some(rectangle(3)),
-		filters,
-		forward_references: references.clone(),
-		backward_references: references,
-		additional_outputs: Some(vec![9]),
+	let state = mock.state();
+	let [params] = &state.pipelines[..] else {
+		panic!("one pipeline buffer");
 	};
 	assert_eq!(
-		mock.state().pipelines,
-		[expected(Some(vec![4, 5]), Some(vec![])), expected(None, None)]
+		(
+			params.surface,
+			params.surface_color_standard,
+			params.output_color_standard
+		),
+		(7, 5, 6)
 	);
+	assert_eq!(params.input_color_properties.matrix_coefficients, 4);
+	assert!(params.surface_region.is_null() && params.output_region.is_null());
+	assert!(params.filters.is_null() && params.forward_references.is_null());
+	assert!(params.backward_references.is_null() && params.additional_outputs.is_null());
+	assert!(params.blend_state.is_null() && params.output_hdr_metadata.is_null());
 }

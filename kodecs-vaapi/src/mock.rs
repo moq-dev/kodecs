@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::api::VaApi;
 use crate::bindings::{
-	VABufferID, VABufferType, VACodedBufferSegment, VAConfigAttrib, VAConfigID, VAContextID, VADisplay, VAEntrypoint,
-	VAImage, VAImageFormat, VAImageID, VAProcPipelineParameterBuffer, VAProfile, VARectangle, VAStatus,
-	VASurfaceAttrib, VASurfaceID, VA_STATUS_ERROR_OPERATION_FAILED, VA_STATUS_SUCCESS,
+	VABufferID, VABufferType, VACodedBufferSegment, VAConfigAttrib, VAConfigID, VAContextID,
+	VADRMPRIMESurfaceDescriptor, VADisplay, VAEntrypoint, VAImage, VAImageFormat, VAImageID,
+	VAProcPipelineParameterBuffer, VAProfile, VAStatus, VASurfaceAttrib, VASurfaceAttribType, VASurfaceID,
+	VA_STATUS_ERROR_OPERATION_FAILED, VA_STATUS_SUCCESS,
 };
 use crate::{Config, Context, Display};
 
@@ -48,18 +49,6 @@ impl Segment {
 	}
 }
 
-/// What a `VAProcPipelineParameterBuffer` pointed at when the fake read it, as a driver does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProcPipeline {
-	pub(crate) surface: VASurfaceID,
-	pub(crate) surface_region: Option<VARectangle>,
-	pub(crate) output_region: Option<VARectangle>,
-	pub(crate) filters: Option<Vec<VABufferID>>,
-	pub(crate) forward_references: Option<Vec<VASurfaceID>>,
-	pub(crate) backward_references: Option<Vec<VASurfaceID>>,
-	pub(crate) additional_outputs: Option<Vec<VASurfaceID>>,
-}
-
 /// How the fake behaves, and what it saw.
 #[derive(Default)]
 pub(crate) struct State {
@@ -75,8 +64,10 @@ pub(crate) struct State {
 	pub(crate) coded: Vec<Segment>,
 	/// The calls the fake saw, in order.
 	pub(crate) calls: Vec<Call>,
-	/// Every processing pipeline buffer created, as read when it was.
-	pub(crate) pipelines: Vec<ProcPipeline>,
+	/// Every processing pipeline buffer created, as copied when it was.
+	pub(crate) pipelines: Vec<VAProcPipelineParameterBuffer>,
+	/// Every DRM PRIME descriptor a surface imported, as read when it was.
+	pub(crate) imports: Vec<VADRMPRIMESurfaceDescriptor>,
 	/// What the fake keeps for itself.
 	pub(crate) own: Own,
 }
@@ -153,16 +144,6 @@ pub(crate) fn context(state: State) -> (Rc<Context>, Config, Arc<Mock>) {
 	(context, config, mock)
 }
 
-/// Reads the `len` elements at `list`, or `None` for a null pointer.
-///
-/// # Safety
-///
-/// A non-null `list` points at `len` readable elements.
-unsafe fn read_list<T: Copy>(list: *const T, len: u32) -> Option<Vec<T>> {
-	// Safe because the caller passes `len` readable elements at a non-null `list`.
-	(!list.is_null()).then(|| unsafe { std::slice::from_raw_parts(list, len as usize) }.to_vec())
-}
-
 fn status(failed: bool) -> VAStatus {
 	match failed {
 		true => VA_STATUS_ERROR_OPERATION_FAILED as VAStatus,
@@ -213,11 +194,24 @@ impl VaApi for Mock {
 		_height: c_uint,
 		surfaces: *mut VASurfaceID,
 		num_surfaces: c_uint,
-		_attrib_list: *mut VASurfaceAttrib,
-		_num_attribs: c_uint,
+		attrib_list: *mut VASurfaceAttrib,
+		num_attribs: c_uint,
 	) -> VAStatus {
 		assert_eq!(num_surfaces, 1, "the crate makes surfaces one at a time");
+		let attribs = match num_attribs {
+			0 => &[][..],
+			// Safe because libva's contract makes `num_attribs` attributes at `attrib_list` readable.
+			_ => unsafe { std::slice::from_raw_parts(attrib_list, num_attribs as usize) },
+		};
 		let mut state = self.state();
+		for attrib in attribs {
+			if attrib.type_ == VASurfaceAttribType::VASurfaceAttribExternalBufferDescriptor {
+				// Safe because the crate imports only DRM PRIME descriptors, and libva's contract
+				// has this attribute point at one, which the driver reads during the call.
+				let descriptor = unsafe { attrib.value.value.p.cast::<VADRMPRIMESurfaceDescriptor>().read() };
+				state.imports.push(descriptor);
+			}
+		}
 		match &mut state.surfaces_left {
 			Some(0) => return status(true),
 			Some(left) => *left -= 1,
@@ -281,21 +275,9 @@ impl VaApi for Mock {
 				(size as usize, num_elements),
 				(size_of::<VAProcPipelineParameterBuffer>(), 1)
 			);
-			// Safe because libva's contract has `data` point at the parameters, whose pointers
-			// point at what they name, as a driver reads them.
-			let pipeline = unsafe {
-				let params = data.cast::<VAProcPipelineParameterBuffer>().read();
-				ProcPipeline {
-					surface: params.surface,
-					surface_region: params.surface_region.as_ref().copied(),
-					output_region: params.output_region.as_ref().copied(),
-					filters: read_list(params.filters, params.num_filters),
-					forward_references: read_list(params.forward_references, params.num_forward_references),
-					backward_references: read_list(params.backward_references, params.num_backward_references),
-					additional_outputs: read_list(params.additional_outputs, params.num_additional_outputs),
-				}
-			};
-			state.pipelines.push(pipeline);
+			// Safe because libva's contract has `data` point at the parameters, which libva copies.
+			let params = unsafe { data.cast::<VAProcPipelineParameterBuffer>().read() };
+			state.pipelines.push(params);
 		}
 		let id = state.id();
 		drop(state);

@@ -15,7 +15,7 @@ macro_rules! va_api {
 		/// through: the dlopen'd `&'static Va` in production, and a fake driver in tests.
 		#[expect(non_snake_case, reason = "each method is named for the libva function it stands for")]
 		#[expect(clippy::too_many_arguments, reason = "each method takes the arguments of its libva function")]
-		pub(crate) trait VaApi: Send + Sync {
+		pub(crate) trait VaApi: Send + Sync + std::panic::RefUnwindSafe {
 			$(
 				/// # Safety
 				///
