@@ -73,6 +73,10 @@ type Caller = (SocketId, SeqNumber);
 
 /// What the listener remembers of one caller at an address.
 #[derive(Debug)]
+#[expect(
+	clippy::large_enum_variant,
+	reason = "at most two per address, each retired one for at most two cookie buckets, so boxing buys nothing"
+)]
 enum Slot {
 	/// Its session, until its peer goes silent or its connection drops.
 	Live(Session),
