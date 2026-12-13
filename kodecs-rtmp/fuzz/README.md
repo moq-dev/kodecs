@@ -84,6 +84,8 @@ stopped as the input chooses. After each read the handshake holds less than a pa
 and the chunk decoder's buffered input, chunk streams, and incomplete messages stay
 within the limits it enforces on a peer. Every packet the session sends back decodes on
 a peer decoder fed everything the session sent.
+`fuzz::test` also requires every scripted client seed to run to the end, so a client that
+stops its stream while the server's reply or media for it is in flight keeps its session.
 
 ## When something fails
 
