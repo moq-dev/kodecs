@@ -5,7 +5,10 @@ use std::{
 };
 
 use super::*;
-use crate::{safe::mock, sys::nvEncodeAPI::NV_ENC_CONFIG};
+use crate::{
+	safe::mock,
+	sys::nvEncodeAPI::{NV_ENC_CONFIG, NV_ENC_PIC_TYPE},
+};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Calls {
@@ -123,6 +126,17 @@ fn input_lock_refuses_a_null_address() {
 	);
 }
 
+/// A picture type newer than the headers passes through as a plain value.
+#[test]
+fn output_lock_reports_an_unlisted_picture_type() {
+	let session = mock::session(NV_ENC_CONFIG::default());
+	let mut output = session.create_output_bitstream().unwrap();
+	mock::driver(|driver| driver.picture_type = NV_ENC_PIC_TYPE(0x7fff_0000));
+	let lock = output.lock().unwrap();
+	assert_eq!(lock.picture_type, NV_ENC_PIC_TYPE(0x7fff_0000));
+	assert_eq!(lock.data(), []);
+}
+
 /// The pitch a submission reports is the one NVENC chose, even before the
 /// caller ever locks the buffer.
 #[test]
@@ -175,16 +189,18 @@ fn write_rows_stays_within_the_locked_picture() {
 
 #[test]
 fn frame_len_follows_nvenc_plane_layout() {
-	use NV_ENC_BUFFER_FORMAT::*;
+	type F = NV_ENC_BUFFER_FORMAT;
 	// Planar 4:2:0 chroma rows are half the pitch and half the rows, rounded up.
-	assert_eq!(frame_len(NV_ENC_BUFFER_FORMAT_IYUV, 5, 3), Some(15 + 2 * 3 * 2));
-	assert_eq!(frame_len(NV_ENC_BUFFER_FORMAT_YV12, 4, 2), Some(8 + 2 * 2));
-	assert_eq!(frame_len(NV_ENC_BUFFER_FORMAT_NV12, 4, 3), Some(12 + 8));
-	assert_eq!(frame_len(NV_ENC_BUFFER_FORMAT_YUV420_10BIT, 8, 2), Some(16 + 8));
-	assert_eq!(frame_len(NV_ENC_BUFFER_FORMAT_YUV444, 4, 2), Some(24));
-	assert_eq!(frame_len(NV_ENC_BUFFER_FORMAT_ARGB, 16, 2), Some(32));
-	assert_eq!(frame_len(NV_ENC_BUFFER_FORMAT_UNDEFINED, 4, 2), None);
-	assert_eq!(frame_len(NV_ENC_BUFFER_FORMAT_YUV444, u32::MAX, u32::MAX), None);
+	assert_eq!(frame_len(F::NV_ENC_BUFFER_FORMAT_IYUV, 5, 3), Some(15 + 2 * 3 * 2));
+	assert_eq!(frame_len(F::NV_ENC_BUFFER_FORMAT_YV12, 4, 2), Some(8 + 2 * 2));
+	assert_eq!(frame_len(F::NV_ENC_BUFFER_FORMAT_NV12, 4, 3), Some(12 + 8));
+	assert_eq!(frame_len(F::NV_ENC_BUFFER_FORMAT_YUV420_10BIT, 8, 2), Some(16 + 8));
+	assert_eq!(frame_len(F::NV_ENC_BUFFER_FORMAT_YUV444, 4, 2), Some(24));
+	assert_eq!(frame_len(F::NV_ENC_BUFFER_FORMAT_ARGB, 16, 2), Some(32));
+	assert_eq!(frame_len(F::NV_ENC_BUFFER_FORMAT_UNDEFINED, 4, 2), None);
+	// A format newer than these headers is refused, not undefined behavior.
+	assert_eq!(frame_len(NV_ENC_BUFFER_FORMAT(0x7fff_0000), 4, 2), None);
+	assert_eq!(frame_len(F::NV_ENC_BUFFER_FORMAT_YUV444, u32::MAX, u32::MAX), None);
 }
 
 #[test]
