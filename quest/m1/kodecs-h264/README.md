@@ -1,34 +1,32 @@
-# kodecs-h264 decodes and encodes H.264 with less latency than OpenH264 and x264
+# kodecs-h264 decodes H.264 with less latency than OpenH264 and ffmpeg
 
 ## Goal
 
-`kodecs-h264`, today H.264 bitstream parsing and writing,
-grows into an H.264 decoder and real-time encoder in Rust and assembly. What sets
-it apart is latency, encoding above all: the time from a captured frame to its
-last encoded byte, and from a frame's last received byte to the decoded picture,
-should be lower than OpenH264 and x264 `--tune zerolatency` can manage, with
-no worse speed or compression. It
-is meant as the software codec for live media such as moq-video, replacing
-OpenH264 there.
+`kodecs-h264` provides H.264 bitstream parsing and writing plus a low-latency
+progressive High-profile decoder in Rust and assembly. The time from a frame's
+last received byte to the decoded picture should be lower than OpenH264 can
+manage, with single-core speed matching or beating ffmpeg. It is meant as the
+software decoder for live media such as `moq-video`, replacing OpenH264 decode
+there.
 
-Decoder output matches the reference decoder bit for bit, and every stream the
-encoder writes decodes identically in kodecs-h264, ffmpeg, and OpenH264. Code is safe
-Rust except the wrappers around SIMD and assembly kernels, whose memory
-contracts are proven met at every call site. The parsers of untrusted bytes are
-proven to bound work and allocation by the level limits: the stream's own for
-frame and NAL unit size, and the largest level's for the rest. Speed,
-compression, and latency are benchmarked against OpenH264, x264, and ffmpeg on
-every change.
+Decoder output matches the reference decoder bit for bit. Code is safe Rust
+except the wrappers around SIMD and assembly kernels, whose memory contracts
+are proven met at every call site. The parsers of untrusted bytes are proven
+with Verus to bound work and allocation by the level limits: the stream's own
+for frame and NAL unit size, and the largest level's for the rest. Decoder
+speed and latency are tracked against OpenH264 and ffmpeg in Nightly and
+benchmarked with matched numbers in performance PRs.
 
 The parser's scope is what the 0.1 (cros-codecs-derived) parser took: frames
 and fields (PAFF and MBAFF), 4:0:0 to 4:4:4, bit depths up to 14, SP and SI
 slices, and streams over their level's DPB and side limits, so remuxers such as
-moq-mux derive timestamps for them. Slice groups (FMO), data partitions B and C, SVC,
-and MVC fail with an error. The decoder's scope is progressive 8-bit 4:2:0 up
-to High profile within its level; it fails every other stream with an error,
-never a guess. Out of scope:
-hardware encoders and decoders, and a proof that the output matches the H.264
-spec (no formal model of the spec exists, and the conformance streams test it far
+`moq-mux` derive timestamps for them. Slice groups (FMO), data partitions B and C,
+SVC, and MVC fail with an error. The decoder's scope is progressive 8-bit 4:2:0
+up to High profile within its level; it fails every other stream with an error,
+never a guess. Its Constrained Baseline software encoder is
+[its own epic](/quest/m1/kodecs-h264/encoder/README.md). Out of scope:
+hardware encoders and decoders, Kani proofs, and a
+proof that the output matches the H.264 spec (conformance streams test it far
 more cheaply).
 
 ## Plan
@@ -53,16 +51,11 @@ they would add map-unit machinery to the parsers and decoder.
 
 What changed since #2 planned a standalone repository:
 
-- The crate already exists: `kodecs-h264` 0.1.0 (renamed from `k264`, and
-  its directory from `k264/`, by https://github.com/moq-dev/kodecs/pull/15,
-  and published on crates.io) parses and writes NAL units,
-  SPS (with VUI and HRD), PPS, and slice headers, starting from the
-  cros-codecs parser moq-dev/moq's `moq-vaapi` carried, and is fuzzed for
-  panics and round trips. It is BSD-3-Clause, the license cros-codecs
-  requires. Per the decision below, the decoder builds on new parsers, and
-  the derived ones served as the differential oracle until
-  https://github.com/moq-dev/kodecs/pull/90 deleted them and made the clean
-  parsers the crate's API.
+- The first release, `kodecs-h264` 0.1.0, shipped the BSD-3-Clause parsers
+  derived from the cros-codecs code in `moq-vaapi`. Those parsers served as
+  the differential oracle for the clean parsers that now make up the API.
+  [Crate rename](https://github.com/moq-dev/kodecs/pull/15) ·
+  [Parser replacement](https://github.com/moq-dev/kodecs/pull/90)
 - The repository is public moq-dev/kodecs, so the Name and Home decisions
   below are settled history.
 
@@ -155,11 +148,14 @@ Decided 2026-11-28 (maintainer, the second `/quest-plan`), replacing the rest of
   which loses where LLVM spills registers: CABAC, 6-tap interpolation,
   deblocking, SATD). The spike measured `global_asm!` 6 to 16% faster than
   intrinsics on luma 6-tap interpolation (verdict in the
-  [decoder epic's](/quest/m1/kodecs-h264/decoder/README.md) Plan).
-- Verification: ✅ Verus and Kani where untrusted input has leverage: NAL,
+  [decoder epic's](/quest/m1/kodecs-h264/decoder/README.md) Plan). Note:
+  [kodecs-h264-asm-symbols](/quest/m0/kodecs-h264-asm-symbols.md) (settled on
+  2026-12-07 for [#214](https://github.com/moq-dev/kodecs/issues/214)) moves
+  new and existing assembly kernels to `#[unsafe(naked)]` with `naked_asm!` so
+  Rust mangles symbols per crate version and two major versions link together.
+- Verification: ✅ Verus where untrusted input has leverage: NAL,
   parameter-set, and slice-header parsing, reference picture management, and
-  the memory contract at every kernel call site. Kani also proves the scalar
-  transforms, deblocking, and interpolation equal the spec's equations. The hot
+  the memory contract at every kernel call site. The hot
   paths (CABAC, SIMD, motion search, mode decision) are checked by bit-exact
   conformance, differential fuzzing, and sanitizers instead (rejected: Verus
   over the whole decoder, as #1 planned, a proof cost that fights every
@@ -176,9 +172,38 @@ Decided 2026-11-28 (maintainer, the second `/quest-plan`), replacing the rest of
 - Milestones: ✅ unparked; the harness and spike start now (rejected: parked
   until picked up, as #1 had them).
 
+Decided 2026-12-10 (maintainer, `/quest-plan`,
+[moq-dev/kodecs#231](https://github.com/moq-dev/kodecs/pull/231)): ✅ track
+speed, latency, and compression against OpenH264, x264, and ffmpeg in Nightly
+and benchmark performance-affecting changes in their PRs, superseding the
+"on every change" wording above (rejected: requiring competitor benchmarks on
+every H.264 change).
+
+Decided 2026-12-10 (maintainer, `/quest-plan` scope audit), superseding the
+2026-11-28 Scope, Verification (Kani), Encoder priority, and x264/compression
+benchmark decisions above and the earlier 2026-12-10 `#231` benchmark line:
+
+- ✅ Scope: keep H.264 bitstream syntax, the High-profile decoder, and decoder
+  speed optimizations ([decoder/speed.md](/quest/m1/kodecs-h264/decoder/speed.md));
+  drop the software encoder (rejected: syntax-only; freezing the decoder
+  without speed work; keeping the real-time or offline encoder). The
+  encoder half is reversed below.
+- ✅ Verification: drop Kani and keep
+  Verus frozen on the existing verified surface (parsers, reference picture
+  management, and kernel call contracts) (rejected: keeping Kani; dropping
+  Verus).
+- ✅ Benchmarks: track decoder speed and latency against OpenH264 and ffmpeg
+  only (dropping x264 and compression/BD-rate tracking).
+
+Decided 2026-12-12 (maintainer), superseding the 2026-12-10 Scope line's
+encoder drop: ✅ keep the Constrained Baseline encoder as the native encoder
+behind rust2's web types, and add P frames and rate control
+([encoder epic](/quest/m1/kodecs-h264/encoder/README.md)) (rejected: deleting
+it). The real-time roadmap's sub-frame output, intra refresh, screen-content
+tools, and offline compression stay dropped.
+
 The spike proved the approach. The harness (`kodecs-h264-harness`, with
 OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.
-What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1),
-[the real-time encoder](/quest/m2/kodecs-h264/README.md) (m2), and
-[offline compression](/quest/m3/kodecs-h264/README.md) (m3). Each
-child's `## Required` holds it until what it builds on lands.
+What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1) and
+[the encoder's](/quest/m1/kodecs-h264/encoder/README.md) P frames and rate
+control (m1). Verus stays frozen on the existing verified surface.

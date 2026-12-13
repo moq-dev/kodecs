@@ -5,8 +5,9 @@ Media crates for Rust that are useful without [MoQ](https://github.com/moq-dev/m
 | Crate | Purpose | Releases |
 | --- | --- | --- |
 | [`kodecs-alsa`](kodecs-alsa) | ALSA PCM streaming and device enumeration, loaded at runtime on Linux | [crates.io](https://crates.io/crates/kodecs-alsa) |
-| [`kodecs-h264`](kodecs-h264) | H.264 bitstream parsing and writing | [crates.io](https://crates.io/crates/kodecs-h264) |
+| [`kodecs-h264`](kodecs-h264) | H.264 bitstream parsing and writing, software decoding through High profile, and Constrained Baseline encoding | [crates.io](https://crates.io/crates/kodecs-h264) |
 | [`kodecs-h265`](kodecs-h265) | H.265 bitstream parsing | [crates.io](https://crates.io/crates/kodecs-h265) |
+| [`kodecs-mpegts`](kodecs-mpegts) | Sans-io MPEG transport stream parsing, packetization, scheduling and clock recovery | Pending first release |
 | [`kodecs-nvenc`](kodecs-nvenc) | NVENC and NVDEC, loaded from the NVIDIA driver at runtime on Linux | [crates.io](https://crates.io/crates/kodecs-nvenc) |
 | [`kodecs-opus`](kodecs-opus) | Opus decoding and encoding in safe Rust from libopus 1.6.1, checked against C libopus by the unpublished [`kodecs-opus-harness`](kodecs-opus-harness) | [crates.io](https://crates.io/crates/kodecs-opus) |
 | [`kodecs-pipewire`](kodecs-pipewire) | PipeWire streaming, registry, and SPA types, loaded at runtime on Linux | Pending first release |
@@ -24,7 +25,6 @@ nix develop --command just check  # lint, format, and compile checks
 nix develop --command just test   # tests
 nix develop --command just verify # Verus proofs, Linux only
 nix develop --command just ci     # all of the above: what the merge queue runs
-nix develop --command just kani   # Kani proofs of kodecs-h264's scalar kernels, x86_64 Linux only, which just ci leaves to the Nightly
 nix develop --command just fix    # fix what the checks can
 nix develop --command just reference  # OpenH264 and FFmpeg (kodecs-h264-reference), which just ci only compiles, on Linux
 nix develop --command just v4l2   # kodecs-v4l's tests against the vivid virtual camera

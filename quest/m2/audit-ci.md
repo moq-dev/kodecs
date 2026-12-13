@@ -2,12 +2,19 @@
 
 ## Goal
 
-Run the `ci` audit: `quest audit ci` prints what it checks, what each finding becomes, and how to plan its next run.
+Audit scheduled CI workflows and cold builds across the repository, propose concrete reductions or fixes, and update the baseline for the next run.
 
-## Audit
+## Plan
 
-- ci
+Settled (2026-12-10, `/quest-plan` backlog audit):
+
+- ✅ Gate `audit-ci` on the active Nightly and Nix-cache fixes rather than all of `m1` (rejected: keeping the `m1` milestone gate, which holds this audit behind multi-month codec work).
+
+## Role
+
+- advice
 
 ## Required
 
-- [m1](/quest/m1/README.md) - the audit runs after it
+- [Publish kodecs's dev shells to nix.moq.dev](/quest/m0/nix-cache-publish.md) - finishes the active Nix binary cache rollout first
+- [Adopt kixel-ai/quest's shared setup-mbx action on Nightly](/quest/m1/ci-setup-mbx.md) - finishes the active Nightly mbx migration first

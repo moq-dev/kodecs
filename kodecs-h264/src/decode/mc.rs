@@ -15,7 +15,7 @@ pub const PAD: usize = 32;
 
 /// The widest picture any level allows, in samples: 16 * 1055 (see `Sps::lemma_dpb_bounded`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(not(verus_keep_ghost), allow(dead_code, reason = "only the proofs read it"))]
+#[cfg_attr(not(verus_keep_ghost), expect(dead_code, reason = "only the proofs read it"))]
 pub const MAX_DIM: usize = 16880;
 
 /// Which kernel set a [`Kernels`] table holds.
@@ -49,7 +49,10 @@ pub type Average16 = unsafe fn(*mut u8, usize, *const u8, *const u8, usize);
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[derive(Debug)]
 pub struct Kernels {
-	#[cfg_attr(not(test), allow(dead_code, reason = "the tests name the set that failed"))]
+	#[cfg_attr(
+		not(any(test, fuzzing)),
+		expect(dead_code, reason = "the tests and fuzzers name the set that failed")
+	)]
 	set: Set,
 	/// Whether the narrow blocks and empty entries run the portable kernels, not the scalar ones.
 	portable: bool,
@@ -123,7 +126,7 @@ impl Plane {
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
-#[allow(
+#[expect(
 	clippy::too_many_arguments,
 	reason = "the kernels' memory contract, spelled out for the proof"
 )]
@@ -310,7 +313,7 @@ const SCRATCH_STRIDE: usize = 22;
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
-#[allow(
+#[expect(
 	clippy::too_many_arguments,
 	reason = "the kernels' memory contract, spelled out for the proof"
 )]
@@ -436,7 +439,7 @@ pub(super) fn plan(fx: u8, fy: u8) -> (Step, Option<Step>) {
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
-#[allow(
+#[expect(
 	clippy::too_many_arguments,
 	reason = "the kernels' memory contract, spelled out for the proof"
 )]
@@ -688,7 +691,7 @@ impl Kernels {
 				avg16: Some(kernels::intrinsics::avg16),
 				..scalar
 			}),
-			#[cfg(all(target_arch = "x86_64", target_os = "linux", not(kani)))]
+			#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 			Set::Asm if std::is_x86_feature_detected!("avx2") => Some(Self {
 				h16: Some(kernels::asm::h16),
 				v16: Some(kernels::asm::v16),
@@ -731,7 +734,7 @@ impl Kernels {
 
 	/// [`filter`]'s body, outside Verus. Verus proves every call in this crate meets
 	/// [`contract`], but Rust erases it, so the check guards callers Verus never saw.
-	#[allow(clippy::too_many_arguments, reason = "the kernels' contract, spelled out")]
+	#[expect(clippy::too_many_arguments, reason = "the kernels' contract, spelled out")]
 	fn filter(
 		&self,
 		kind: Filter,

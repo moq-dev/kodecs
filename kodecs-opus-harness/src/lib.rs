@@ -41,6 +41,9 @@ pub trait Encode {
 
 	/// Forget all history, keeping every setting.
 	fn reset(&mut self) -> Result<(), Error>;
+
+	/// Target `bitrate` bits per second from the next frame on.
+	fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error>;
 }
 
 /// What a decoder outputs.
@@ -172,6 +175,10 @@ impl Encode for KodecsEncoder {
 
 	fn reset(&mut self) -> Result<(), Error> {
 		self.inner.reset()
+	}
+
+	fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
+		self.inner.set_bitrate(bitrate)
 	}
 }
 

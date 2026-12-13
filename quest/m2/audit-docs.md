@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `docs` audit as described by `quest audit docs`.
+Audit repository documentation, crate lists, and downstream adoption claims against the code, plan follow-up fixes, and update the baseline for the next run.
 
 ## Plan
 
@@ -15,13 +15,14 @@ guide has moved. Use the existing `just check` and `just test` for rustdoc and
 doctests. For a missing-docs inventory, count handwritten exports separately
 from generated bindings.
 
-## Audit
+Settled (2026-12-10, `/quest-plan` backlog audit):
 
-- docs
+- ✅ Run by schedule without gating on all of `m1` (rejected: keeping the `m1`
+  milestone gate).
 
-## Required
+## Role
 
-- [m1](/quest/m1/README.md) - audit after the current milestone's changes land
+- advice
 
 ## Scheduled
 

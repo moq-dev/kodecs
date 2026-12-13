@@ -6,6 +6,7 @@ members = [
     "kodecs-h264-harness",
     "kodecs-h264-reference",
     "kodecs-h265",
+    "kodecs-mpegts",
     "kodecs-nvenc",
     "kodecs-opus",
     "kodecs-opus-harness",
@@ -22,6 +23,7 @@ default-members = [
     "kodecs-h264",
     "kodecs-h264-harness",
     "kodecs-h265",
+    "kodecs-mpegts",
     "kodecs-nvenc",
     "kodecs-opus",
     "kodecs-opus-harness",
@@ -42,11 +44,12 @@ rust-version = "1.91"
 
 [workspace.lints.clippy]
 # Every suppression says why, so the next lint audit can judge it.
+allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 
 [workspace.lints.rust]
-# cargo-fuzz builds with `--cfg fuzzing`, and Kani with `--cfg kani`.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(kani)", "cfg(verus_keep_ghost)"] }
+# cargo-fuzz builds with `--cfg fuzzing`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(verus_keep_ghost)"] }
 
 # kodecs-h264-harness inflates over a gigabyte of conformance streams in every `just test`, and
 # kodecs-h264-reference checks every picture OpenH264 and FFmpeg decode from them.

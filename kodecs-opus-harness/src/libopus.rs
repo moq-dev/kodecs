@@ -17,6 +17,7 @@ const OPUS_SIGNAL_VOICE: c_int = 3001;
 const OPUS_SIGNAL_MUSIC: c_int = 3002;
 const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
 const OPUS_SET_DTX_REQUEST: c_int = 4016;
+const OPUS_SET_FORCE_CHANNELS_REQUEST: c_int = 4022;
 const OPUS_SET_SIGNAL_REQUEST: c_int = 4024;
 const OPUS_RESET_STATE: c_int = 4028;
 const OPUS_SET_GAIN_REQUEST: c_int = 4034;
@@ -269,6 +270,11 @@ impl Encoder {
 		self.surround.as_ref()
 	}
 
+	/// Let the encoder choose its coded channel count again (`OPUS_SET_FORCE_CHANNELS(OPUS_AUTO)`).
+	pub fn unforce_channels(&mut self) -> Result<(), Error> {
+		self.ctl(OPUS_SET_FORCE_CHANNELS_REQUEST, OPUS_AUTO)
+	}
+
 	fn ctl(&mut self, request: c_int, value: c_int) -> Result<(), Error> {
 		let ctl = match self.surround {
 			None => self.library.encoder_ctl,
@@ -305,6 +311,13 @@ impl Encode for Encoder {
 		// SAFETY: `inner` is live and OPUS_RESET_STATE takes no arguments.
 		check(unsafe { ctl(self.inner, OPUS_RESET_STATE) })?;
 		Ok(())
+	}
+
+	fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
+		self.ctl(
+			OPUS_SET_BITRATE_REQUEST,
+			i32::try_from(bitrate).map_err(|_| Error::BadArg)?,
+		)
 	}
 }
 
