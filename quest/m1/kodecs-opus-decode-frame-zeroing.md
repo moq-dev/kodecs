@@ -13,9 +13,9 @@ into the CELT decoder, `swole inspect` on the `opus` bench's
 The decoder-only buffers behind it, each zeroed on every frame:
 
 - `celt::Decoder::decode`'s `spectrum = [0.0f32; 2 * MAX_FRAME]` (7,680 bytes), and
-  `synthesis`'s `freq` and `freq2` (3,840 bytes each), which `bands::denormalise` overwrites
-  in full: keep them in the decoder beside `mdct_scratch`, proving each read element is
-  written first.
+  `synthesis`'s `freq` and `freq2` (3,840 bytes each), of which `bands::denormalise` writes
+  `[..n]` and the IMDCT reads only that slice: keep them in the decoder beside `mdct_scratch`,
+  still passing `[..n]`, proving each read element is written first.
 - `Stream::decode`'s `transition_pcm` and `redundant_pcm` (`[0.0; MAX_5_MS_STEREO]`,
   1,920 bytes each, `safe/decoder.rs`), which only mode transitions and redundancy read:
   declare them only on those paths, as `decode_silk`'s short buffer is.
