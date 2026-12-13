@@ -1,8 +1,9 @@
 //! Live interop over loopback UDP with libsrt's `srt-live-transmit` and FFmpeg: this crate's
 //! caller and listener, each sending and receiving, in the clear and under AES-128, 192, and
 //! 256 with keys rotated every few hundred packets, over IPv4 and IPv6, through a socket that
-//! can drop a share of datagrams each way ([`LOSS`]), plus stream id access control and the
-//! reasons each side gives for a refusal.
+//! that drops one datagram of media from each libsrt and FFmpeg sender ([`DROPPED`]) and can
+//! drop a share of all datagrams each way ([`LOSS`], none yet), plus stream id access control
+//! and the reasons each side gives for a refusal.
 //!
 //! Ignored, as they need `srt-live-transmit` and `ffmpeg` on `PATH`; run them with
 //! `just interop`, which the Nightly workflow does.
@@ -14,10 +15,11 @@
 	reason = "real sockets and processes"
 )]
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -42,8 +44,14 @@ const LATENCY: Duration = Duration::from_millis(200);
 const CHUNK: usize = 1316;
 const MESSAGES: usize = 600;
 const PASSPHRASE: &str = "an interop passphrase";
-/// The stream id the listener admits; any other is refused as forbidden.
+/// The stream ids the listener admits, to publish or to play; any other is refused as forbidden.
 const PUBLISH: &str = "#!::r=live,m=publish";
+const PLAY: &str = "#!::r=live,m=request";
+/// What `srt-live-transmit` logs once its output connects: "SRT target connected" as a caller,
+/// "Accepted SRT target connection" as a listener.
+const CONNECTED: &str = "SRT target conn";
+/// A data datagram, well inside the stream, that the receiving socket drops once.
+const DROPPED: usize = 100;
 
 #[derive(Clone, Copy, Debug)]
 enum Family {
@@ -125,6 +133,11 @@ struct Socket {
 	start: std::time::Instant,
 	loss: f64,
 	rng: StdRng,
+	/// Data datagrams received so far, for [`Socket::drop_data`].
+	data: usize,
+	/// The one data datagram, counted from zero, it drops on receipt.
+	drop_data: Option<usize>,
+	dropped: bool,
 }
 
 impl Socket {
@@ -135,7 +148,16 @@ impl Socket {
 			start: std::time::Instant::now(),
 			loss,
 			rng: StdRng::seed_from_u64(seed),
+			data: 0,
+			drop_data: None,
+			dropped: false,
 		}
+	}
+
+	/// Drop the `index`th data datagram the peer sends, so the transfer must recover it.
+	fn drop_data(mut self, index: usize) -> Self {
+		self.drop_data = Some(index);
+		self
 	}
 
 	fn port(&self) -> u16 {
@@ -181,6 +203,13 @@ impl Socket {
 		}
 		let packet =
 			Packet::parse(&mut &buffer[..length], matches!(self.family, Family::V6)).expect("libsrt sends valid SRT");
+		if let Packet::Data(_) = packet {
+			self.data += 1;
+			if self.drop_data == Some(self.data - 1) {
+				self.dropped = true;
+				return None;
+			}
+		}
 		Some((packet, from))
 	}
 }
@@ -227,10 +256,10 @@ fn call(
 	}
 }
 
-/// Admits [`PUBLISH`] alone, refusing any other stream id as forbidden.
+/// Admits [`PUBLISH`] and [`PLAY`], refusing any other stream id as forbidden.
 fn admit(request: &AccessControlRequest) -> AccessControlResponse {
 	match request.stream_id.as_deref().map(String::as_str) {
-		Some(PUBLISH) => AccessControlResponse::Accepted(None),
+		Some(PUBLISH | PLAY) => AccessControlResponse::Accepted(None),
 		_ => AccessControlResponse::Rejected(RejectReason::Server(ServerRejectReason::Forbidden)),
 	}
 }
@@ -357,6 +386,10 @@ struct Peer {
 	feeder: Option<JoinHandle<ChildStdin>>,
 	stdout: Arc<Mutex<Vec<u8>>>,
 	reader: Option<JoinHandle<()>>,
+	/// Its stderr, a line at a time, read as it runs.
+	stderr: Receiver<String>,
+	/// The lines of stderr read so far.
+	log: Vec<String>,
 }
 
 impl Peer {
@@ -377,12 +410,36 @@ impl Peer {
 				sink.lock().unwrap().extend_from_slice(&buffer[..length]);
 			}
 		});
+		let (lines, stderr) = mpsc::channel();
+		let pipe = BufReader::new(child.stderr.take().unwrap());
+		std::thread::spawn(move || {
+			for line in pipe.lines() {
+				let Ok(line) = line else { break };
+				if lines.send(line).is_err() {
+					break;
+				}
+			}
+		});
 		Self {
 			stdin: child.stdin.take(),
 			feeder: None,
 			child,
 			stdout,
 			reader: Some(reader),
+			stderr,
+			log: Vec::new(),
+		}
+	}
+
+	/// Block until a line of its stderr contains `needle`, within [`TIMEOUT`].
+	fn wait_for(&mut self, needle: &str) {
+		let deadline = std::time::Instant::now() + TIMEOUT;
+		while !self.log.iter().any(|line| line.contains(needle)) {
+			let wait = deadline.saturating_duration_since(std::time::Instant::now());
+			match self.stderr.recv_timeout(wait) {
+				Ok(line) => self.log.push(line),
+				Err(error) => panic!("no {needle:?} on stderr ({error}): {:?}", self.log),
+			}
 		}
 	}
 
@@ -392,7 +449,6 @@ impl Peer {
 			"srt-live-transmit",
 			&[
 				"-a:no",
-				"-q",
 				"-loglevel:error",
 				&format!("-chunk:{CHUNK}"),
 				input,
@@ -435,12 +491,11 @@ impl Peer {
 			std::thread::sleep(Duration::from_millis(20));
 		};
 		self.reader.take().unwrap().join().unwrap();
-		let mut stderr = Vec::new();
-		self.child.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+		self.log.extend(self.stderr.iter());
 		Output {
 			status,
 			stdout: std::mem::take(&mut self.stdout.lock().unwrap()),
-			stderr,
+			stderr: self.log.join("\n").into_bytes(),
 		}
 	}
 }
@@ -508,7 +563,7 @@ fn listener_receives_from_a_libsrt_caller() {
 	let messages = messages();
 	let expected = concat(&messages);
 	for (family, cipher, seed) in matrix() {
-		let mut socket = Socket::bind(family, LOSS, seed);
+		let mut socket = Socket::bind(family, LOSS, seed).drop_data(DROPPED);
 		let mut peer = Peer::live_transmit(
 			"file://con",
 			&format!(
@@ -520,6 +575,7 @@ fn listener_receives_from_a_libsrt_caller() {
 		let connection = listen(&mut socket, cipher.options(MediaDirection::Receive))
 			.unwrap_or_else(|reason| panic!("{family:?} {cipher:?}: {reason:?}"));
 		// libsrt's caller discards what it reads before it connects.
+		peer.wait_for(CONNECTED);
 		peer.feed(padded(&expected));
 		let received = transfer_until(&mut socket, connection, expected.len(), &mut peer);
 		let received = concat(&received);
@@ -570,7 +626,13 @@ fn transfer_until(socket: &mut Socket, connection: Connection, length: usize, pe
 				}
 			}
 			ConnectionAction::UpdateStatistics(_) => ConnectionInput::StatisticsUpdated,
-			ConnectionAction::Close => return received,
+			ConnectionAction::Close => {
+				assert!(
+					socket.drop_data.is_none() || socket.dropped,
+					"the peer sent too little for the drop"
+				);
+				return received;
+			}
 			ConnectionAction::WaitForData(wait) => match socket.recv(wait) {
 				Some(packet) => ConnectionInput::Packet(Ok(packet)),
 				None => ConnectionInput::Timer,
@@ -595,11 +657,12 @@ fn caller_receives_from_a_libsrt_listener() {
 				cipher.query()
 			),
 		);
-		let mut socket = Socket::bind(family, LOSS, seed);
+		let mut socket = Socket::bind(family, LOSS, seed).drop_data(DROPPED);
 		let remote = SocketAddr::new(family.loopback(), port);
 		let connection = call(&mut socket, remote, cipher.options(MediaDirection::Receive), None)
 			.unwrap_or_else(|reject| panic!("{family:?} {cipher:?}: {reject:?}"));
 		// libsrt's listener discards what it reads before a caller connects.
+		peer.wait_for(CONNECTED);
 		peer.feed(padded(&expected));
 		let received = transfer_until(&mut socket, connection, expected.len(), &mut peer);
 		let received = concat(&received);
@@ -758,7 +821,7 @@ fn ffmpeg_publishes_to_the_listener() {
 	let source = transport_stream(&dir);
 	let expected = std::fs::read(&source).unwrap();
 	for (cipher, seed) in [(Cipher::Clear, 30), (Cipher::Aes(KeySize::AES128), 31)] {
-		let mut socket = Socket::bind(Family::V4, LOSS, seed);
+		let mut socket = Socket::bind(Family::V4, LOSS, seed).drop_data(DROPPED);
 		let url = format!(
 			"srt://127.0.0.1:{}?streamid={PUBLISH}&{}",
 			socket.port(),
@@ -804,6 +867,64 @@ fn caller_publishes_to_ffmpeg() {
 		let remote = SocketAddr::new(Family::V4.loopback(), port);
 		let connection = call(&mut socket, remote, cipher.options(MediaDirection::Send), None)
 			.unwrap_or_else(|reject| panic!("{cipher:?}: {reject:?}"));
+		transfer(&mut socket, connection, &messages);
+		let output = peer.wait();
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		assert_eq!(frames(&received), frames(&source), "{cipher:?}");
+	}
+}
+
+/// `ffmpeg -listen` serves an MPEG-TS file to our caller, and every packet it muxed arrives.
+#[test]
+#[ignore = "requires ffmpeg"]
+fn caller_plays_from_ffmpeg() {
+	let dir = scratch("caller-plays");
+	let source = transport_stream(&dir);
+	for (cipher, seed) in [(Cipher::Clear, 50), (Cipher::Aes(KeySize::AES192), 51)] {
+		let port = free_port(Family::V4);
+		let url = format!("srt://127.0.0.1:{port}?mode=listener&{}", ffmpeg_query(cipher));
+		let mut peer = ffmpeg(&[
+			"-re",
+			"-i",
+			source.to_str().unwrap(),
+			"-c",
+			"copy",
+			"-f",
+			"mpegts",
+			&url,
+		]);
+		let mut socket = Socket::bind(Family::V4, LOSS, seed).drop_data(DROPPED);
+		let remote = SocketAddr::new(Family::V4.loopback(), port);
+		let connection = call(&mut socket, remote, cipher.options(MediaDirection::Receive), None)
+			.unwrap_or_else(|reject| panic!("{cipher:?}: {reject:?}"));
+		let received = transfer_until(&mut socket, connection, usize::MAX, &mut peer);
+		let output = peer.wait();
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		let file = dir.join("received.ts");
+		std::fs::write(&file, concat(&received)).unwrap();
+		assert_eq!(frames(&file), frames(&source), "{cipher:?}");
+	}
+}
+
+/// FFmpeg calls our listener to play, and remuxes every packet of the file it serves.
+#[test]
+#[ignore = "requires ffmpeg"]
+fn listener_serves_ffmpeg() {
+	let dir = scratch("listener-serves");
+	let source = transport_stream(&dir);
+	let file = std::fs::read(&source).unwrap();
+	let messages: Vec<Bytes> = file.chunks(CHUNK).map(Bytes::copy_from_slice).collect();
+	for (cipher, seed) in [(Cipher::Clear, 60), (Cipher::Aes(KeySize::AES192), 61)] {
+		let mut socket = Socket::bind(Family::V4, LOSS, seed);
+		let received = dir.join("received.ts");
+		let url = format!(
+			"srt://127.0.0.1:{}?streamid={PLAY}&{}",
+			socket.port(),
+			ffmpeg_query(cipher)
+		);
+		let peer = ffmpeg(&["-i", &url, "-c", "copy", "-f", "mpegts", received.to_str().unwrap()]);
+		let connection = listen(&mut socket, cipher.options(MediaDirection::Send))
+			.unwrap_or_else(|reason| panic!("{cipher:?}: {reason:?}"));
 		transfer(&mut socket, connection, &messages);
 		let output = peer.wait();
 		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

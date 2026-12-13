@@ -14,15 +14,18 @@ loopback, 200 ms latency, 0.1 ms RTT; every lossless case passes.
 
 - Sending to libsrt (`srt-live-transmit` or `ffmpeg` receiving): libsrt
   reported 33 lost, 28 retransmissions received, 19 of them belated, and 23
-  packets dropped, though each NAK was answered within 10 ms. It NAKs each loss
-  once and never again, so a retransmission the link drops is gone: the sender
-  arms its RTO from the last ACK, and libsrt keeps ACKing up to the gap.
-  Compare with libsrt's sender, which retransmits everything past the last ACK
-  on an ACK timeout (`FASTREXMIT`, `checkRexmitTimer` in `srtcore/core.cpp`)
-  unless the peer promised periodic NAKs, and find why libsrt counts prompt
-  retransmissions as belated (its TSBPD base from our handshake timestamp,
-  which `Connect::start` leaves at zero, is the first suspect).
-- Receiving from libsrt's caller: a lost final packet is never recovered. With
-  no later packet the receiver can't see the gap; check whether its periodic
-  full ACKs reset libsrt's ACK timeout and so keep libsrt from retransmitting.
+  packets dropped, though each NAK was answered within 10 ms. libsrt NAKs each
+  loss once, so a retransmission it judges belated is never asked for again.
+  Our sender already keeps a per-packet retransmission deadline
+  (`RetransmitRto` in `src/protocol/sender/buffer.rs`), so start from why
+  libsrt counts prompt retransmissions as belated: its TSBPD base from our
+  handshake timestamp, which `Connect::start` leaves at zero, is the first
+  suspect, then the timestamps and retransmit flag our retransmissions carry.
+  Then check that a dropped retransmission is resent before the deadline
+  passes, as libsrt's `FASTREXMIT` (`checkRexmitTimer` in `srtcore/core.cpp`)
+  would.
+- Receiving from libsrt's caller: a lost final packet is never recovered (a
+  dropped packet mid-stream is, which the interop tests now check). With no
+  later packet the receiver can't see the gap, so recovery rests on libsrt's
+  sender timer; find what keeps it from firing against our receiver.
 - Fix both at the root, then set `LOSS` back to 0.05 and drop its comment.

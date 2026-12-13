@@ -95,7 +95,7 @@ struct Outcome {
 	released: u32,
 	/// Messages never released, each counted by a drop on one side or the other.
 	lost: u32,
-	/// Distinct key material the sender announced after the handshake's.
+	/// Distinct key material the sender announced after the handshake's, one per rotation.
 	rotations: u32,
 	replays: u32,
 	/// The least room the receive buffer had after any step, in packets. It never ACKs with
@@ -370,17 +370,17 @@ fn run(mut scenario: Scenario) -> Outcome {
 		lost += 1;
 		lost_packets += packets_of[skipped as usize];
 	}
-	let (s, r) = (sender.statistics().clone(), receiver.statistics().clone());
+	let r = receiver.statistics().clone();
+	// The receiver counts every gap it skips, whichever side gave up on it.
 	assert!(
-		lost_packets <= s.tx_dropped_data + r.rx_dropped_data,
-		"{lost} messages ({lost_packets} packets) lost, but only {} dropped by the sender and {} by the receiver",
-		s.tx_dropped_data,
+		lost_packets <= r.rx_dropped_data,
+		"{lost} messages ({lost_packets} packets) lost, but the receiver counted {} dropped",
 		r.rx_dropped_data
 	);
 	Outcome {
 		released,
 		lost,
-		rotations: announced.len().saturating_sub(1) as u32,
+		rotations: announced.len() as u32,
 		replays,
 		min_buffer_available,
 		receiver: r,

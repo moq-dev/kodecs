@@ -174,6 +174,7 @@ fn connect(port: u16) -> TcpStream {
 		match TcpStream::connect(("127.0.0.1", port)) {
 			Ok(stream) => {
 				stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+				stream.set_write_timeout(Some(TIMEOUT)).unwrap();
 				return stream;
 			}
 			Err(error) if Instant::now() < deadline && error.kind() == ErrorKind::ConnectionRefused => {
@@ -192,6 +193,7 @@ fn accept(listener: &TcpListener) -> TcpStream {
 			Ok((stream, _)) => {
 				stream.set_nonblocking(false).unwrap();
 				stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+				stream.set_write_timeout(Some(TIMEOUT)).unwrap();
 				return stream;
 			}
 			Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
@@ -274,7 +276,7 @@ const ACCEPT: Policy = Policy {
 	play: true,
 };
 
-/// What a server session saw, and whether its peer stayed until the end.
+/// What a server session saw.
 #[derive(Default)]
 struct Served {
 	events: Vec<ServerSessionEvent>,
