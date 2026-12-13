@@ -21,9 +21,9 @@ new identities.
 `kodecs-srt/src/listener/model.rs` pins today's behavior. The fix turns it
 into a rule of the `handshakes` model.
 
-## Waiting
-
-- Maintainer: How should `MultiplexListener` stop a late conclusion from an unanswered earlier caller replacing a newer caller's answered session at the same address?
-  - Key sessions by caller identity (Recommended) - each caller at an address gets its own session, routed by the listener socket id its packets carry, as libsrt does, and a replaced caller idles out instead of being displaced; `CALLERS_PER_ADDRESS` still bounds memory, but the driver may hold two live connections per address
-  - Guard recently heard sessions - keep address-keyed sessions, but a different caller can't replace an answered session whose peer was heard in the last second, so a genuine restart waits up to that long
-  - Document the limit - keep the behavior and document it, since it needs a conclusion delayed past a restart and a whole handshake; an orphaned caller redials after its idle timeout
+Decided 2026-12-13 (maintainer, /quest-run): key sessions by caller identity.
+Each caller at an address gets its own session, routed by the listener socket id
+its packets carry, as libsrt does, and a replaced caller idles out instead of
+being displaced. `CALLERS_PER_ADDRESS` still bounds memory, though the driver may
+hold two live connections per address. Rejected: guarding recently heard
+sessions, and documenting the limit.
