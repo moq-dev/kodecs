@@ -13,6 +13,11 @@
 - Match `Action::RejectConnection(id, reason, (packet, to))`: send `packet` without
   unwrapping an `Option`, and read why the caller was refused from `reason` instead of
   parsing the refusal's handshake type.
+- Remove match arms for `OptionsError::{LocalPortRequiredToListen, MismatchedAddressFamilies,
+  InvalidRemoteAddress, InvalidLocalAddress, InvalidStreamId}` and
+  `PacketParseError::BadFilter`; the driver owns the socket addresses, so nothing returned
+  them. A handshake filter extension is still refused as `CoreRejectReason::Filter`, and a
+  standalone one with `UnsupportedSrtExtensionType`.
 
 ## kodecs-srt 0.3 -> 0.4
 
