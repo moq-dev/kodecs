@@ -160,14 +160,15 @@ test: fetch-tests
 		swole test --no-clippy -- "${sandboxed[@]}" --all-features --locked
 		swole test --no-clippy --no-sandbox --real-time --timeout 5m -- "${host[@]/#/--package=}" \
 			--all-features --locked
-		# swole skips benches; a pass of each harness = false bench checks it still runs.
-		cargo test --benches --all-features --locked
+		# swole skips benches and examples: run each harness = false bench once to check it still
+		# runs, and build the examples. `--benches` would also rerun every library's unit tests.
+		cargo test --bench '*' --examples --all-features --locked
 	fi
 	cargo test --doc --all-features --locked
 	# An unmangled global symbol in kodecs-h264, such as a `global_asm!` `.globl`, collides when a
 	# binary links two of its major versions. Here, not in `check`: only a build emits the rlib.
 	if [ "$(uname -s)" = Linux ]; then
-		rlib=$(cargo test --benches --all-features --locked --no-run --message-format=json 2> /dev/null |
+		rlib=$(cargo test --bench kernels --all-features --locked --no-run --message-format=json 2> /dev/null |
 			jq -r 'select(.reason == "compiler-artifact" and .target.name == "kodecs_h264" and (.target.kind | index("lib")))
 				| .filenames[] | select(endswith(".rlib"))')
 		# Exactly one path: none, or a multi-line value, names no file.
