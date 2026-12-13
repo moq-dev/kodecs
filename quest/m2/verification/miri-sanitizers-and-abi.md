@@ -47,7 +47,3 @@ Implementation:
 ## Hosts
 
 - linux - Linux FFI ASan/LSan and x86_64 Linux bindgen layout tests require Linux
-
-## Required
-
-- [NVENC soundness](/quest/m1/kodecs-nvenc-soundness.md) - fixes NVENC soundness before Miri

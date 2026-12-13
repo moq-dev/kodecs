@@ -15,8 +15,7 @@ Settled (2026-12-07, `/quest-plan`; updated 2026-12-10, `/quest-plan` scope audi
   (keeping `just ci` fast and free of reference dependencies).
 - ✅ Add no `h264_encode` fuzz target (rejected: encoder fuzzing). The
   encoder, kept on 2026-12-12, takes caller frames rather than untrusted
-  bytes, and [P frames](/quest/m1/kodecs-h264/encoder/p-frames.md) adds a
-  randomized encode-decode round trip in `just ci`.
+  bytes, and `just ci` checks a randomized encode-decode round trip with P frames.
 
 Implementation:
 
@@ -57,7 +56,3 @@ Implementation:
   - Add `srt_caller` (`caller::Connect`) fuzz target, assert table-size bounds
     in `srt_listener`, and cover key rotation and `MediaDirection::Receive` in
     `srt_connection`.
-
-## Required
-
-- [H.265 decouple and bounds](/quest/m1/kodecs-h265-decouple-and-bounds.md) - establishes bounded H.265 parsing before differential fuzzing
