@@ -118,7 +118,9 @@ mod tests {
 				]);
 			}
 		}
-		let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions/kernels");
+		let dir =
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"))
+				.join("fuzz/regressions/kernels");
 		// The published crate leaves out `fuzz/`. Skip only a missing directory, so an unreadable
 		// one fails instead of passing empty.
 		if !dir.try_exists().expect("could not check the regression directory") {
