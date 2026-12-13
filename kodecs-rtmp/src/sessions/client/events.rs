@@ -92,8 +92,8 @@ pub enum ClientSessionEvent {
 		transaction_id: f64,
 	},
 
-	/// The server sent a data message that isn't stream metadata, such as `onCuePoint`, or
-	/// one that does not decode as AMF0
+	/// The server sent a data message the session doesn't recognize, such as `onCuePoint` or an
+	/// `onPlayStatus` other than playback completion, or one that does not decode as AMF0
 	UnhandleableAmf0Data {},
 
 	/// The server sent us a result to a transaction that we don't know about
