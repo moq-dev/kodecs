@@ -65,7 +65,7 @@ pub struct ClientSession<S: ClientState = Disconnected> {
 	config: ClientSessionConfig,
 	next_transaction_id: u32,
 	/// Streams this client deleted whose id the server has not handed out again. The server's
-	/// `onStatus` and media for one may still be in flight, so they are dropped, not fatal.
+	/// `onStatus`, script data, and media for one may still be in flight, so they are dropped.
 	deleted_streams: HashSet<u32>,
 	state: S,
 }
@@ -634,6 +634,7 @@ impl ClientSessionAny {
 		outbound_timestamp: RtmpTimestamp,
 	) -> ClientStepResult {
 		match message {
+			Amf0Message::Data(_) if self.is_deleted(message_stream_id) => Ok((self, Vec::new())),
 			Amf0Message::Data(values) => {
 				let results = self.handle_amf0_data(values, message_stream_id);
 				Ok((self, results))

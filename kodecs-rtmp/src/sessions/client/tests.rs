@@ -517,6 +517,9 @@ fn replies_in_flight_for_a_stopped_stream_are_dropped() {
 		for message in [
 			on_status(start),
 			on_status("NetStream.Play.Stop"),
+			RtmpMessage::Amf0Data {
+				values: vec![Amf0Value::Utf8String("onMetaData".into()), object([])],
+			},
 			RtmpMessage::VideoData {
 				data: Bytes::from_static(&[1, 2, 3]),
 			},
