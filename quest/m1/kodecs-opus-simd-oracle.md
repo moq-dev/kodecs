@@ -21,11 +21,11 @@ Settled (2026-12-07, `/quest-plan`):
 Implementation:
 
 - **Two-tier oracle in `kodecs-opus-harness`**:
-  - Keep the scalar path (`Isa::BASELINE`) selectable for exact bit-for-bit
-    differential verification against `Build::Scalar` across all harness suites,
-    and transition `kodecs-opus-robustness.md`'s temporary bit-exact
-    `Isa::detect() == Isa::BASELINE` assertions to the tolerance tier below
-    once non-bit-exact FMA/reassociated SIMD kernels are introduced.
+  - Keep the scalar tier (`Implementation::KodecsOpusScalar`, through
+    `kodecs_opus::scalar`) checked bit for bit against `Build::Scalar` across
+    all harness suites, and move the `Implementation::KodecsOpus` (AVX2) tier's
+    bit-exact checks to the tolerance tier below once non-bit-exact
+    FMA/reassociated SIMD kernels are introduced.
   - Tighten `kodecs-opus-harness/tests/simd.rs` beyond its current 60 dB
     clean-decode check: verify clean float SIMD decode at high SNR (target
     >= 120 dB vs `Build::Scalar`), exact `final_range` and `opus_compare` on
@@ -49,8 +49,3 @@ Implementation:
     `pvq_search`, `nsq_del_dec`, `resampler`, `comb_filter`, and `gemm_accum`
     so `swole sim` verifies instruction-count wins and confirms LLVM vectorizes
     `Isa::Avx2` over `Isa::Baseline`.
-
-## Required
-
-- [Opus robustness and final_range](/quest/m1/kodecs-opus-robustness.md) - provides `final_range()` and the `Isa` toggle this builds on
-- [Opus decode scratch](/quest/m1/kodecs-opus-decode-scratch.md) - lands the decode scratch refactor first to avoid conflicts in `kodecs-opus`

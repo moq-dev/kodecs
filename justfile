@@ -118,6 +118,9 @@ lint:
 clippy: fetch-builds
 	# No --workspace: the default members leave out kodecs-h264-reference.
 	cargo clippy --all-targets --all-features --locked -- -D warnings
+	# kodecs-h264's syntax alone, as kodecs-h265 takes it, which the workspace's feature
+	# unification would otherwise hide.
+	cargo clippy -p kodecs-h264 -p kodecs-h265 --no-default-features --locked -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
 
 # Its tests and benches, so a kodecs-h264 API change that breaks them fails here, not in the
@@ -170,10 +173,12 @@ reference: fetch
 	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --all-features --locked
 
 # Print each encoder's BD-rate against x264 `medium`, by PSNR, SSIM, and VMAF, on every raw source,
-# live and every picture intra, which swole would recompute in each of its passes as `just bench`
-# setup.
-compression: fetch
-	nix develop .#reference --command cargo run --release --locked -p kodecs-h264-reference --example compression
+# live at a bitrate and at fixed QPs, and every picture intra, which swole would recompute in each
+# of its passes as `just bench` setup. `just compression live-qp camera` prints one mode on the
+# sources whose names start with `camera`.
+[positional-arguments]
+compression *args: fetch
+	nix develop .#reference --command cargo run --release --locked -p kodecs-h264-reference --example compression -- "$@"
 
 # Stream kodecs-v4l's V4L2 capture through the kernel's vivid
 # virtual camera (`sudo modprobe vivid` first); without one the tests fail.
