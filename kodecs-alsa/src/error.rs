@@ -10,7 +10,8 @@ pub enum Error {
 	///
 	/// ALSA reports `EPIPE` for an xrun and `ESTRPIPE` for a suspend, which
 	/// [`PCM::try_recover`](crate::PCM::try_recover) handles. The crate reports `EINVAL` for
-	/// arguments it rejects and `ENOTSUP` for a value libasound returns that it does not know.
+	/// arguments it rejects and `ENOTSUP` for a value libasound returns that it does not know, among
+	/// others.
 	Alsa(&'static str, c_int),
 }
 

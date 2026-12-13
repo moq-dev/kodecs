@@ -8,6 +8,7 @@ use std::{
 };
 
 /// [snd_ctl_pcm_next_device](https://www.alsa-project.org/alsa-doc/alsa-lib/control_8c.html#accbb0be6e5ca7361ffec0ea304ed1b05) wrapper.
+///
 /// Iterate over a card's PCM device indices, the `D` in `hw:C,D`.
 #[derive(Debug)]
 pub struct DeviceIter<'a>(&'a Ctl, Option<c_int>);

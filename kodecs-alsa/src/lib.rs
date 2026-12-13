@@ -25,11 +25,18 @@
 //! // Ten milliseconds of stereo frames at a time, for one second.
 //! let silence = vec![0_i16; 2 * (rate as usize / 100)];
 //! for _ in 0..100 {
-//!     let io = pcm.io_checked::<i16>()?;
-//!     if let Err(err) = io.writei(&silence) {
-//!         // `io` borrows the stream mutably, so release it before recovering.
-//!         drop(io);
-//!         pcm.try_recover(err, false)?;
+//!     let mut pending = &silence[..];
+//!     while !pending.is_empty() {
+//!         let io = pcm.io_checked::<i16>()?;
+//!         match io.writei(pending) {
+//!             // A signal or underrun can cut a write short; retry the rest.
+//!             Ok(frames) => pending = &pending[2 * frames..],
+//!             Err(err) => {
+//!                 // `io` borrows the stream mutably, so release it before recovering.
+//!                 drop(io);
+//!                 pcm.try_recover(err, false)?;
+//!             }
+//!         }
 //!     }
 //! }
 //! pcm.drain()?;

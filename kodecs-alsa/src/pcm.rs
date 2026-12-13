@@ -117,8 +117,10 @@ impl PCM {
 	/// `c"hw:0,0"`.
 	///
 	/// The stream starts in [`State::Open`]; negotiate it with [`HwParams::any`] and
-	/// [`PCM::hw_params`] before transferring samples. With `nonblock`, opening a busy device
-	/// and transfers or waits that would block fail with `EAGAIN` instead.
+	/// [`PCM::hw_params`] before transferring samples. A busy device fails with `EBUSY` when
+	/// `nonblock` is set, and blocks until it is free otherwise. `nonblock` also makes transfers
+	/// and [`PCM::drain`] fail with `EAGAIN` instead of blocking; [`PCM::wait`] still honors its
+	/// timeout.
 	pub fn open(name: &CStr, dir: Direction, nonblock: bool) -> Result<PCM> {
 		let mut r = ptr::null_mut();
 		let stream = match dir {
@@ -159,8 +161,8 @@ impl PCM {
 	/// Stop the stream after its pending frames, then return to [`State::Setup`].
 	///
 	/// Playback plays every written frame first, blocking unless the stream is nonblocking, which
-	/// fails with `EAGAIN` and continues in [`State::Draining`]. Capture stops at once and leaves the
-	/// remaining frames readable.
+	/// fails with `EAGAIN` and continues in [`State::Draining`]. Capture stops at once; it stays in
+	/// [`State::Draining`] until the remaining frames are read.
 	pub fn drain(&self) -> Result<()> {
 		acheck!(snd_pcm_drain(self.0)).map(|_| ())
 	}
@@ -342,7 +344,8 @@ alsa_enum!(
 	Running = SND_PCM_STATE_RUNNING,
 	/// Stopped by an underrun (playback) or overrun (capture); transfers fail with `EPIPE`.
 	XRun = SND_PCM_STATE_XRUN,
-	/// Playing out the remaining frames after [`PCM::drain`].
+	/// Stopping after [`PCM::drain`]: playback plays its remaining frames, and capture waits for
+	/// its remaining frames to be read.
 	Draining = SND_PCM_STATE_DRAINING,
 	/// Paused by [`PCM::pause`].
 	Paused = SND_PCM_STATE_PAUSED,
@@ -490,146 +493,120 @@ impl Format {
 	}
 
 	/// The native-endian signed 24-bit in 32 format.
-	#[cfg(target_endian = "little")]
 	pub const fn s24() -> Format {
-		Format::S24LE
-	}
-	/// The native-endian signed 24-bit in 32 format.
-	#[cfg(target_endian = "big")]
-	pub const fn s24() -> Format {
-		Format::S24BE
+		if cfg!(target_endian = "little") {
+			Format::S24LE
+		} else {
+			Format::S24BE
+		}
 	}
 
 	/// The native-endian signed 24-bit packed in 3 bytes format.
-	#[cfg(target_endian = "little")]
 	pub const fn s24_3() -> Format {
-		Format::S243LE
-	}
-	/// The native-endian signed 24-bit packed in 3 bytes format.
-	#[cfg(target_endian = "big")]
-	pub const fn s24_3() -> Format {
-		Format::S243BE
+		if cfg!(target_endian = "little") {
+			Format::S243LE
+		} else {
+			Format::S243BE
+		}
 	}
 
 	/// The native-endian unsigned 24-bit in 32 format.
-	#[cfg(target_endian = "little")]
 	pub const fn u24() -> Format {
-		Format::U24LE
-	}
-	/// The native-endian unsigned 24-bit in 32 format.
-	#[cfg(target_endian = "big")]
-	pub const fn u24() -> Format {
-		Format::U24BE
+		if cfg!(target_endian = "little") {
+			Format::U24LE
+		} else {
+			Format::U24BE
+		}
 	}
 
 	/// The native-endian unsigned 24-bit packed in 3 bytes format.
-	#[cfg(target_endian = "little")]
 	pub const fn u24_3() -> Format {
-		Format::U243LE
-	}
-	/// The native-endian unsigned 24-bit packed in 3 bytes format.
-	#[cfg(target_endian = "big")]
-	pub const fn u24_3() -> Format {
-		Format::U243BE
+		if cfg!(target_endian = "little") {
+			Format::U243LE
+		} else {
+			Format::U243BE
+		}
 	}
 
 	/// The native-endian signed 20-bit in 32 format.
-	#[cfg(target_endian = "little")]
 	pub const fn s20() -> Format {
-		Format::S20LE
-	}
-	/// The native-endian signed 20-bit in 32 format.
-	#[cfg(target_endian = "big")]
-	pub const fn s20() -> Format {
-		Format::S20BE
+		if cfg!(target_endian = "little") {
+			Format::S20LE
+		} else {
+			Format::S20BE
+		}
 	}
 
 	/// The native-endian signed 20-bit packed in 3 bytes format.
-	#[cfg(target_endian = "little")]
 	pub const fn s20_3() -> Format {
-		Format::S203LE
-	}
-	/// The native-endian signed 20-bit packed in 3 bytes format.
-	#[cfg(target_endian = "big")]
-	pub const fn s20_3() -> Format {
-		Format::S203BE
+		if cfg!(target_endian = "little") {
+			Format::S203LE
+		} else {
+			Format::S203BE
+		}
 	}
 
 	/// The native-endian unsigned 20-bit in 32 format.
-	#[cfg(target_endian = "little")]
 	pub const fn u20() -> Format {
-		Format::U20LE
-	}
-	/// The native-endian unsigned 20-bit in 32 format.
-	#[cfg(target_endian = "big")]
-	pub const fn u20() -> Format {
-		Format::U20BE
+		if cfg!(target_endian = "little") {
+			Format::U20LE
+		} else {
+			Format::U20BE
+		}
 	}
 
 	/// The native-endian unsigned 20-bit packed in 3 bytes format.
-	#[cfg(target_endian = "little")]
 	pub const fn u20_3() -> Format {
-		Format::U203LE
-	}
-	/// The native-endian unsigned 20-bit packed in 3 bytes format.
-	#[cfg(target_endian = "big")]
-	pub const fn u20_3() -> Format {
-		Format::U203BE
+		if cfg!(target_endian = "little") {
+			Format::U203LE
+		} else {
+			Format::U203BE
+		}
 	}
 
 	/// The native-endian signed 18-bit packed in 3 bytes format.
-	#[cfg(target_endian = "little")]
 	pub const fn s18_3() -> Format {
-		Format::S183LE
-	}
-	/// The native-endian signed 18-bit packed in 3 bytes format.
-	#[cfg(target_endian = "big")]
-	pub const fn s18_3() -> Format {
-		Format::S183BE
+		if cfg!(target_endian = "little") {
+			Format::S183LE
+		} else {
+			Format::S183BE
+		}
 	}
 
 	/// The native-endian unsigned 18-bit packed in 3 bytes format.
-	#[cfg(target_endian = "little")]
 	pub const fn u18_3() -> Format {
-		Format::U183LE
-	}
-	/// The native-endian unsigned 18-bit packed in 3 bytes format.
-	#[cfg(target_endian = "big")]
-	pub const fn u18_3() -> Format {
-		Format::U183BE
+		if cfg!(target_endian = "little") {
+			Format::U183LE
+		} else {
+			Format::U183BE
+		}
 	}
 
 	/// The native-endian 16-bit DSD format.
-	#[cfg(target_endian = "little")]
 	pub const fn dsd_u16() -> Format {
-		Format::DSDU16LE
-	}
-	/// The native-endian 16-bit DSD format.
-	#[cfg(target_endian = "big")]
-	pub const fn dsd_u16() -> Format {
-		Format::DSDU16BE
+		if cfg!(target_endian = "little") {
+			Format::DSDU16LE
+		} else {
+			Format::DSDU16BE
+		}
 	}
 
 	/// The native-endian 32-bit DSD format.
-	#[cfg(target_endian = "little")]
 	pub const fn dsd_u32() -> Format {
-		Format::DSDU32LE
-	}
-	/// The native-endian 32-bit DSD format.
-	#[cfg(target_endian = "big")]
-	pub const fn dsd_u32() -> Format {
-		Format::DSDU32BE
+		if cfg!(target_endian = "little") {
+			Format::DSDU32LE
+		} else {
+			Format::DSDU32BE
+		}
 	}
 
 	/// The native-endian IEC 958 subframe format.
-	#[cfg(target_endian = "little")]
 	pub const fn iec958_subframe() -> Format {
-		Format::IEC958SubframeLE
-	}
-	/// The native-endian IEC 958 subframe format.
-	#[cfg(target_endian = "big")]
-	pub const fn iec958_subframe() -> Format {
-		Format::IEC958SubframeBE
+		if cfg!(target_endian = "little") {
+			Format::IEC958SubframeLE
+		} else {
+			Format::IEC958SubframeBE
+		}
 	}
 }
 /// Native Rust sample types whose bit patterns are valid PCM samples.
@@ -793,7 +770,7 @@ impl<'a> HwParams<'a> {
 		})
 	}
 
-	/// Restrict to a rate of exactly `v` Hz, failing if unsupported.
+	/// Restrict to a rate of `v` Hz, failing if unsupported; exact with [`ValueOr::Nearest`].
 	pub fn set_rate(&self, v: u32, dir: ValueOr) -> Result<()> {
 		acheck!(snd_pcm_hw_params_set_rate(
 			(self.1).0,
@@ -876,7 +853,8 @@ impl<'a> HwParams<'a> {
 		})
 	}
 
-	/// Restrict to a period size of exactly `v` frames, failing if unsupported.
+	/// Restrict to a period size of `v` frames, failing if unsupported; exact with
+	/// [`ValueOr::Nearest`].
 	pub fn set_period_size(&self, v: UFrames, dir: ValueOr) -> Result<()> {
 		acheck!(snd_pcm_hw_params_set_period_size((self.1).0, self.0, v, dir as c_int)).map(|_| ())
 	}
@@ -918,7 +896,7 @@ impl<'a> HwParams<'a> {
 		})
 	}
 
-	/// Restrict to exactly `v` periods per buffer, failing if unsupported.
+	/// Restrict to `v` periods per buffer, failing if unsupported; exact with [`ValueOr::Nearest`].
 	pub fn set_periods(&self, v: u32, dir: ValueOr) -> Result<()> {
 		acheck!(snd_pcm_hw_params_set_periods(
 			(self.1).0,
@@ -1202,7 +1180,7 @@ pub struct IO<'a, S> {
 impl PCM {
 	/// Borrow the stream for interleaved transfers of `S` samples.
 	///
-	/// Fails with `EINVAL` unless the installed parameters use `S`'s [`IoFormat::FORMAT`],
+	/// Fails until [`PCM::hw_params`] installs a configuration, then with `EINVAL` unless the installed parameters use `S`'s [`IoFormat::FORMAT`],
 	/// [`Access::RWInterleaved`] and at least one channel.
 	pub fn io_checked<S: IoFormat>(&mut self) -> Result<IO<'_, S>> {
 		let hw = self.hw_params_current()?;
@@ -1231,8 +1209,9 @@ impl<S: IoFormat> IO<'_, S> {
 	/// Write whole frames of interleaved samples to a playback stream, returning the frames written.
 	///
 	/// Blocks until every frame is written unless the stream is nonblocking, which writes what
-	/// fits and fails with `EAGAIN` when nothing does. A partial frame or a capture stream fails
-	/// with `EINVAL`; an underrun fails with `EPIPE`, which [`PCM::try_recover`] handles.
+	/// fits and fails with `EAGAIN` when nothing does. Either mode can write fewer frames when a
+	/// signal or an underrun interrupts it, so retry the rest. A partial frame or a capture stream
+	/// fails with `EINVAL`; an underrun fails with `EPIPE`, which [`PCM::try_recover`] handles.
 	pub fn writei(&self, samples: &[S]) -> Result<usize> {
 		let frames = self.frames(samples.len(), Direction::Playback)?;
 		acheck!(snd_pcm_writei(self.pcm.0, samples.as_ptr().cast(), frames)).map(|n| n as usize)
@@ -1240,8 +1219,10 @@ impl<S: IoFormat> IO<'_, S> {
 	/// Read whole frames of interleaved samples from a capture stream, returning the frames read.
 	///
 	/// Blocks until `samples` is full unless the stream is nonblocking, which reads what is
-	/// ready and fails with `EAGAIN` when nothing is. A partial frame or a playback stream fails
-	/// with `EINVAL`; an overrun fails with `EPIPE`, which [`PCM::try_recover`] handles.
+	/// ready and fails with `EAGAIN` when nothing is. Either mode can read fewer frames when a
+	/// signal or an overrun interrupts it, or after [`PCM::drain`], so use only the returned
+	/// frames. A partial frame or a playback stream fails with `EINVAL`; an overrun fails with
+	/// `EPIPE`, which [`PCM::try_recover`] handles.
 	pub fn readi(&self, samples: &mut [S]) -> Result<usize> {
 		let frames = self.frames(samples.len(), Direction::Capture)?;
 		acheck!(snd_pcm_readi(self.pcm.0, samples.as_mut_ptr().cast(), frames)).map(|n| n as usize)
