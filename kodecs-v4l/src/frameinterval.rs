@@ -12,7 +12,8 @@ use crate::sys::*;
 pub enum FrameIntervalEnum {
 	/// One supported interval; a driver lists each in turn
 	Discrete(Fraction),
-	/// A range of intervals; a continuous range has a step of `1/1`
+	/// A range of intervals; a continuous range accepts any interval from
+	/// `min` to `max`, and its `step` means nothing
 	Stepwise(Stepwise),
 }
 

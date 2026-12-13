@@ -74,8 +74,11 @@ fn streamoff(handle: &Handle, buf_type: Type) -> io::Result<()> {
 /// opened on. It owns its buffers: dropping it in either state stops the queue
 /// if streaming, unmaps every buffer, and asks the driver to free them.
 ///
-/// Only one stream at a time can own a queue's buffers; the driver refuses a
-/// second [`with_buffers`](Stream::with_buffers) (`EBUSY`) until the first drops.
+/// Keep at most one stream per queue. A second
+/// [`with_buffers`](Stream::with_buffers) on the same queue fails (`EBUSY`) while
+/// the first streams or from another open of the node, but otherwise replaces
+/// the first stream's buffers: the first then reads stale memory and, when
+/// dropped, frees the second's buffers.
 ///
 /// ```compile_fail,E0599
 /// # use kodecs_v4l::io::mmap::{Stopped, Stream};

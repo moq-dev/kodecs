@@ -41,6 +41,10 @@ pub fn open<P: AsRef<Path>>(path: P, flags: i32) -> io::Result<OwnedFd> {
 /// - The call must not let the kernel write memory that Rust code still
 ///   borrows, such as by queueing a buffer whose frame a
 ///   [`Stream`](crate::io::mmap::Stream) has lent out.
+/// - Memory the driver keeps using after the call returns, such as a
+///   `V4L2_MEMORY_USERPTR` buffer it queues, must stay allocated and free of
+///   conflicting Rust access until the driver releases it, by a dequeue or
+///   `VIDIOC_STREAMOFF`.
 ///
 /// # Example
 ///

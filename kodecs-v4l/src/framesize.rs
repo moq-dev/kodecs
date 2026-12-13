@@ -11,7 +11,7 @@ use crate::sys::*;
 pub enum FrameSizeEnum {
 	/// One supported size; a driver lists each in turn
 	Discrete(Discrete),
-	/// A range of sizes; a continuous range has a step of one pixel
+	/// A range of sizes; a continuous range accepts any size between its limits
 	Stepwise(Stepwise),
 }
 

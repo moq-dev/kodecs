@@ -71,15 +71,15 @@ impl Handle {
 	///
 	/// The handle owns it: never close it, and stop using it once the handle
 	/// drops. Raw calls that change state a stream relies on, such as
-	/// `VIDIOC_STREAMOFF` or `VIDIOC_REQBUFS`, make that stream's later calls
-	/// fail.
+	/// `VIDIOC_STREAMOFF` or `VIDIOC_REQBUFS`, break that stream: its later
+	/// calls fail or read stale buffers.
 	pub fn fd(&self) -> std::os::raw::c_int {
 		self.fd.as_raw_fd()
 	}
 
 	/// Waits until the file descriptor reports one of `events`, a `libc::POLL*`
-	/// mask such as `POLLIN`, or an error or hangup, returning one; or zero on
-	/// timeout.
+	/// mask such as `POLLIN`, or an error or hangup. Returns 1 when it's ready
+	/// and 0 on timeout; which events fired (`revents`) isn't exposed.
 	///
 	/// `timeout` is in milliseconds: zero returns at once, and a negative value
 	/// waits forever.

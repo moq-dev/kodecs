@@ -36,9 +36,9 @@ println!("Frame size: {}, seq: {}, timestamp: {}", frame.len(), meta.sequence, m
 A [`Device`] and every stream opened on it share one
 [`Handle`](device::Handle), so the device node stays open until the last of
 them drops, and a stream may outlive its `Device`. A
-[`Stream`](io::mmap::Stream) owns its memory-mapped buffers, unmapping and
-freeing them when dropped, and lends each captured frame as a slice that the
-next [`next_frame`](io::mmap::Stream::next_frame) call hands back to the driver.
+[`Stream`](io::mmap::Stream) owns its memory-mapped buffers and lends each
+captured frame until the next [`next_frame`](io::mmap::Stream::next_frame)
+call; see each for the details.
 
 # Raw access
 
