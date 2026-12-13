@@ -1,31 +1,34 @@
-# [S] Model-check kodecs-srt listener and connection with kla::history
+# [S] Model-check kodecs-srt listener and connection with klaw::history
 
 ## Goal
 
 Exhaustively check bounded event sequences on real production
 `MultiplexListener`, `Connect`, and `DuplexConnection` instances in `kodecs-srt`
-using `kla::history` inside `just test` / `just ci`, catching handshake,
+using `klaw::history` inside `just test` / `just ci`, catching handshake,
 SYN-cookie, retirement, and end-to-end connection edge cases without forcing
 `HashMap`, `RandomState`, `ArrivalSpeed`, or `SocketStatistics` into
 `Clone + Eq + Hash`. Non-goals: proving multi-cycle liveness here (covered by
-[kla-srt-graph](/quest/m2/verification/kla-srt-graph.md)).
+[klaw-srt-graph](/quest/m2/verification/klaw-srt-graph.md)).
 
 ## Plan
 
-Settled (2026-12-11, `/quest-plan`):
+Settled (2026-12-11, `/quest-plan`; updated 2026-12-12, `/quest-plan` — `kixel-ai/kla`
+renamed to `kixel-ai/klaw` and published `klaw 0.4.1` with `klaw::history`,
+clearing the upstream wait):
 
-- ✅ Use bounded `kla::history` for end-to-end `MultiplexListener`/`Connect` and
+- ✅ Use bounded `klaw::history` for end-to-end `MultiplexListener`/`Connect` and
   `DuplexConnection` sequences rather than refactoring telemetry and hash-map
   fields into `Clone + Eq + Hash` (rejected: putting all four SRT models on
   graph `Machine`).
-- ✅ Run all models in `just test` / `just ci` with `kla.opt-level = 3` and
+- ✅ Run all models in `just test` / `just ci` with `klaw.opt-level = 3` and
   depths tuned to finish in a few seconds total (rejected: Nightly-only
   `#[ignore]` models).
 
 Implementation:
 
-- Bump `kla` in `kodecs-srt/Cargo.toml` `[dev-dependencies]` to the first
-  release shipping `kla::history`.
+- Ensure `klaw = "0.4.1"` (which ships `klaw::history`) is wired in
+  `kodecs-srt/Cargo.toml` `[dev-dependencies]` and `klaw.opt-level = 3` is set
+  in root `Cargo.toml` `[profile.dev.package]`.
 - **Listener and caller handshake history model (`listener/mod.rs`, `listener/session.rs`, `pending_connection/connect.rs`)**:
   - Replay fresh `MultiplexListener` (with deterministic RNG/cookie key from
     [kodecs-srt-dos-and-correctness](/quest/m1/kodecs-srt-dos-and-correctness.md))
@@ -46,11 +49,7 @@ Implementation:
     confirming each check fails on a temporarily broken variant during
     development.
 
-## Waiting
-
-- kixel-ai/kla: release `kla` with the bounded `History` API (`https://github.com/kixel-ai/kla/blob/main/quest/m1/history/serial.md`); verify with `cargo info kla` and `https://docs.rs/kla`
-
 ## Required
 
 - [Fix kodecs-srt DoS and correctness](/quest/m1/kodecs-srt-dos-and-correctness.md) - supplies deterministic RNG injection and listener `retired` bounds
-- [Model-check kodecs-srt key rotation, shutdown, and ARQ with kla](/quest/m2/verification/kla-srt-graph.md) - wires `kla` dev-dependency and `kla.opt-level = 3` for `kodecs-srt`
+- [Model-check kodecs-srt key rotation, shutdown, and ARQ with klaw](/quest/m2/verification/klaw-srt-graph.md) - wires `klaw` dev-dependency and `klaw.opt-level = 3` for `kodecs-srt`

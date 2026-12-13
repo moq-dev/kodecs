@@ -34,10 +34,13 @@ accepts a config with a bitrate instead of reporting it `NotSupported`.
   buffer, which neither mode offers, so its `kodecs` adapter keeps refusing
   it and `just compression` compares kodecs-h264 at fixed QP only.
 - Checks: a `kodecs-h264` test runs both modes over still, panning, and
-  noise clips and asserts the constant mode's buffer never overflows at QP
-  below 51, and a `kodecs-h264-reference` test reports each mode's achieved
-  bitrate against its target on the camera and screen sources, without a
-  threshold.
+  noise clips, independently reconstructs constant-mode leaky-bucket buffer
+  occupancy to assert it never overflows at QP below 51, and verifies that
+  raising/lowering attainable target bitrates actually moves achieved bitrate
+  in the same direction (settled 2026-12-12, `/quest-plan`, so a degenerate
+  always-QP-51 encoder fails the unit test). A `kodecs-h264-reference` test
+  reports each mode's achieved bitrate against its target on the camera and
+  screen sources, without a threshold.
 
 ## Required
 

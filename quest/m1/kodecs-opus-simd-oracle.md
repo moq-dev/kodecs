@@ -27,11 +27,15 @@ Implementation:
     `Isa::detect() == Isa::BASELINE` assertions to the tolerance tier below
     once non-bit-exact FMA/reassociated SIMD kernels are introduced.
   - Tighten `kodecs-opus-harness/tests/simd.rs` beyond its current 60 dB
-    clean-decode check: verify clean float SIMD decode at high SNR (target
-    >= 120 dB vs `Build::Scalar`), exact `final_range` and `opus_compare` on
-    all RFC 8251 vectors, packet loss/PLC parity, and SIMD encode parity
-    (valid C libopus 1.6.1 decode, bitrate bounds, and `opus_compare`/SNR vs
-    C `Build::Simd`). Update `kodecs-opus/README.md` to document the two tiers.
+    clean-decode check: require exact sample lengths (`expected.len() ==
+    actual.len()`) before checking numerical tolerances (with a unit test
+    proving a truncated silent tail fails even though `Diff::snr` is
+    infinite; settled 2026-12-12, `/quest-plan`), verify clean float SIMD
+    decode at high SNR (target >= 120 dB vs `Build::Scalar`), exact
+    `final_range` and `opus_compare` on all RFC 8251 vectors, packet loss/PLC
+    parity, and SIMD encode parity (valid C libopus 1.6.1 decode, bitrate
+    bounds, and `opus_compare`/SNR vs C `Build::Simd`). Update
+    `kodecs-opus/README.md` to document the two tiers.
 - **AVX2 inlining and encoder scratch wins**:
   - Cache `Isa::detect()` instead of re-probing per call in `celt/pitch.rs`,
     `celt/vq.rs`, and `silk/encoder/dsp.rs`; add `#[inline(always)]` to callees
