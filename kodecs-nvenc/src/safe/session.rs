@@ -8,7 +8,7 @@
 use std::{error::Error, fmt, fmt::Debug, rc::Rc};
 
 use super::{
-	buffer::sealed::Held,
+	buffer::sealed::HeldPicture,
 	encoder::Encoder,
 	result::{EncodeError, ErrorKind, StatusExt},
 };
@@ -36,17 +36,17 @@ pub trait SessionState: sealed::Sealed {}
 pub struct Active {
 	/// Present until [`Session::end_of_stream`] succeeds, so drop sends EOS at most once.
 	eos: Option<Rc<Encoder>>,
-	/// Buffers of pictures the driver accepted without producing output. Only
-	/// an accepted EOS proves it is done with them, so they are destroyed after
-	/// one and abandoned otherwise.
-	held: Box<Held>,
+	/// The picture the driver accepted without producing output, if any. Only
+	/// an accepted EOS proves it is done with its buffers, so they are released
+	/// after one and abandoned otherwise.
+	held: Option<Box<HeldPicture>>,
 }
 
 impl Active {
 	pub(crate) fn new(encoder: Rc<Encoder>) -> Self {
 		Self {
 			eos: Some(encoder),
-			held: Box::default(),
+			held: None,
 		}
 	}
 
@@ -59,8 +59,8 @@ impl Active {
 impl Drop for Active {
 	fn drop(&mut self) {
 		if let Some(encoder) = self.eos.take() {
-			if send_eos(&encoder).is_err() {
-				std::mem::take(&mut *self.held).abandon();
+			if let (Err(_), Some(held)) = (send_eos(&encoder), self.held.take()) {
+				held.abandon();
 			}
 		}
 	}
@@ -285,7 +285,7 @@ impl Session<Active> {
 		params: EncodePictureParams,
 	) -> Result<Option<Submission<I>>, Rejected<I>> {
 		let reject = |error, input, output| Rejected { error, input, output };
-		if !self.state.held.is_empty() {
+		if self.state.held.is_some() {
 			// NVENC hands outputs back in submission order, and the held one can never be locked.
 			let error = EncodeError::new(
 				ErrorKind::InvalidCall,
@@ -329,8 +329,10 @@ impl Session<Active> {
 			// Accepted, but its output is not ready to lock, so the driver keeps
 			// using both buffers.
 			Err(error) if error.kind() == ErrorKind::NeedMoreInput => {
-				input_buffer.hold(&mut self.state.held);
-				self.state.held.outputs.push(output_bitstream);
+				self.state.held = Some(Box::new(HeldPicture {
+					input: input_buffer.hold(),
+					output: output_bitstream,
+				}));
 				Ok(None)
 			}
 			Err(error) => Err(reject(error, input_buffer, output_bitstream)),
@@ -492,7 +494,7 @@ fn retune(
 	}
 
 	// NVENC copies the config during the call, so pointing it at the local
-	// candidate is sound; `init` keeps pointing at the committed copy.
+	// candidate is sound; `init` keeps pointing at the starting copy.
 	let mut params = NV_ENC_RECONFIGURE_PARAMS {
 		version: NV_ENC_RECONFIGURE_PARAMS_VER,
 		reInitEncodeParams: NV_ENC_INITIALIZE_PARAMS {

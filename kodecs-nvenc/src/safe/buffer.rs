@@ -20,42 +20,34 @@ pub(crate) mod sealed {
 		/// release its encoder reference so the session can still be destroyed.
 		fn abandon(self);
 
-		/// Leave an input the driver accepted but has not finished with in `held`.
-		fn hold(self, held: &mut Held);
+		/// Detach an input the driver accepted but has not finished with.
+		fn hold(self) -> HeldInput;
 	}
 
-	/// Buffers the driver accepted without producing output, kept until it proves
-	/// it is done with them. Dropping releases them: destroying buffers and
-	/// unmapping mapped resources.
-	#[derive(Debug, Default)]
-	pub struct Held {
-		pub(crate) inputs: Vec<super::Buffer>,
-		pub(crate) mappings: Vec<super::HeldMapping>,
-		pub(crate) outputs: Vec<super::Bitstream>,
+	/// The input of a held picture.
+	#[derive(Debug)]
+	pub enum HeldInput {
+		Buffer(super::Buffer),
+		Mapping(super::HeldMapping),
 	}
 
-	impl Held {
-		/// Whether no picture is held; each one holds its output.
-		pub(crate) fn is_empty(&self) -> bool {
-			self.outputs.is_empty()
-		}
-
-		/// Give up every buffer: the driver may still be using them.
-		pub(crate) fn abandon(mut self) {
-			std::mem::take(&mut self.inputs).into_iter().for_each(Input::abandon);
-			// Never unmapped, so each registration stays retired.
-			self.mappings.clear();
-			std::mem::take(&mut self.outputs)
-				.into_iter()
-				.for_each(super::Bitstream::abandon);
-		}
+	/// A picture the driver accepted without producing output, kept until it
+	/// proves it is done with its buffers. Dropping releases them: destroying
+	/// buffers and unmapping a mapped input.
+	#[derive(Debug)]
+	pub struct HeldPicture {
+		pub(crate) input: HeldInput,
+		pub(crate) output: super::Bitstream,
 	}
 
-	impl Drop for Held {
-		fn drop(&mut self) {
-			for mapping in self.mappings.drain(..) {
-				mapping.release();
+	impl HeldPicture {
+		/// Give up both buffers: the driver may still be using them.
+		pub(crate) fn abandon(self) {
+			match self.input {
+				HeldInput::Buffer(buffer) => buffer.abandon(),
+				HeldInput::Mapping(mapping) => mapping.abandon(),
 			}
+			self.output.abandon();
 		}
 	}
 }
@@ -357,8 +349,8 @@ impl sealed::Input for Buffer {
 		drop(unsafe { ptr::read(&this.encoder) });
 	}
 
-	fn hold(self, held: &mut sealed::Held) {
-		held.inputs.push(self);
+	fn hold(self) -> sealed::HeldInput {
+		sealed::HeldInput::Buffer(self)
 	}
 }
 
@@ -741,28 +733,39 @@ impl<T> sealed::Input for MappedResource<'_, T> {
 
 	// The mapping borrows its registration, so the session keeps only what it
 	// needs to unmap it later.
-	fn hold(self, held: &mut sealed::Held) {
+	fn hold(self) -> sealed::HeldInput {
 		let this = ManuallyDrop::new(self.mapped);
-		held.mappings.push(HeldMapping {
+		sealed::HeldInput::Mapping(HeldMapping {
 			api: this.registration.api.clone(),
 			map_ptr: this.map_ptr,
 			mapped: this.registration.mapped.clone(),
-		});
+		})
 	}
 }
 
 /// A mapping the driver still reads, detached from its [`Registration`].
 #[derive(Debug)]
-pub(crate) struct HeldMapping {
+pub struct HeldMapping {
 	api: Rc<Encoder>,
 	map_ptr: *mut c_void,
 	mapped: Rc<Cell<bool>>,
 }
 
 impl HeldMapping {
-	/// Unmap once the driver is done, letting a live registration map again;
-	/// a failed unmap keeps it retired.
-	fn release(self) {
+	/// Never unmap, so the registration stays retired, but release the encoder
+	/// reference so the session can still be destroyed.
+	fn abandon(self) {
+		let this = ManuallyDrop::new(self);
+		// SAFETY: each field is read once from a value whose destructor never runs.
+		drop(unsafe { (ptr::read(&this.api), ptr::read(&this.mapped)) });
+	}
+}
+
+/// Dropped only from a [`HeldPicture`](sealed::HeldPicture) the driver is done
+/// with: unmap, letting a live registration map again; a failed unmap keeps it
+/// retired.
+impl Drop for HeldMapping {
+	fn drop(&mut self) {
 		if self.api.unmap_input_resource(self.map_ptr).is_ok() {
 			self.mapped.set(false);
 		}
