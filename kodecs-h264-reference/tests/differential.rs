@@ -1,10 +1,10 @@
 //! The differential fuzz target over its checked-in corpus: kodecs-h264's test streams, linked as
 //! `tests/data`, and each input the fuzzer found failing, under `fuzz/regressions/differential/`.
 
-use std::path::Path;
+use std::path::PathBuf;
 
+use kodecs_h264_harness::in_scope;
 use kodecs_h264_harness::kodecs::Kodecs;
-use kodecs_h264_harness::{in_main, in_scope};
 use kodecs_h264_reference::fuzz::{decode, differential};
 
 /// The streams in `tests/data` that kodecs-h264's parser tests take beyond the decoder's scope,
@@ -22,7 +22,7 @@ const OUT_OF_SCOPE: [&str; 8] = [
 
 #[test]
 fn corpus() {
-	let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+	let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
 	let mut inputs = 0;
 	let mut decoded = 0;
 	for dir in [root.join("tests/data"), root.join("fuzz/regressions/differential")] {
@@ -43,7 +43,7 @@ fn corpus() {
 				assert_eq!(in_scope(&data), !OUT_OF_SCOPE.contains(&name), "{name} in scope");
 				// The target compares a stream only where kodecs-h264 decodes it, so each valid one
 				// in its tools must.
-				if in_main(&data) {
+				if in_scope(&data) {
 					decode(&mut Kodecs::new(), &data).unwrap_or_else(|err| panic!("{name}: {err}"));
 					decoded += 1;
 				}

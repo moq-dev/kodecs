@@ -12,13 +12,15 @@ use crate::Error;
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]
-pub struct LoopBox {
+pub(crate) struct LoopBox {
 	ptr: std::ptr::NonNull<crate::sys::pw_loop>,
+	// Destroys objects dropped inside callbacks at the start of each iteration.
+	hook: ptr::NonNull<crate::spa::sys::spa_hook>,
 }
 
 impl LoopBox {
 	/// Create a new [`LoopBox`].
-	pub fn new(properties: Option<&crate::spa::utils::dict::DictRef>) -> Result<Self, Error> {
+	pub(crate) fn new(properties: Option<&crate::spa::utils::dict::DictRef>) -> Result<Self, Error> {
 		// This is a potential "entry point" to the library, so we need to ensure it is initialized.
 		crate::init();
 
@@ -36,12 +38,10 @@ impl LoopBox {
 	/// The provided pointer must point to a valid, well aligned [`pw_loop`](`crate::sys::pw_loop`).
 	///
 	/// The raw loop should not be manually destroyed or moved, as the new [`LoopBox`] takes ownership of it.
-	pub unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_loop>) -> Self {
-		Self { ptr }
-	}
-
-	pub fn into_raw(self) -> std::ptr::NonNull<crate::sys::pw_loop> {
-		std::mem::ManuallyDrop::new(self).ptr
+	pub(crate) unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_loop>) -> Self {
+		// SAFETY: the caller passes a live loop, which `Drop` unhooks.
+		let hook = unsafe { crate::teardown::add_hook(ptr.as_ptr()) };
+		Self { ptr, hook }
 	}
 }
 
@@ -62,8 +62,12 @@ impl AsRef<Loop> for LoopBox {
 // The owning type implements the Drop trait to clean up the raw type automatically.
 impl std::ops::Drop for LoopBox {
 	fn drop(&mut self) {
-		unsafe {
-			crate::loaded().pw_loop_destroy(self.as_raw_ptr());
-		}
+		let (ptr, hook) = (self.ptr, self.hook);
+		// SAFETY: this box owned the loop and its hook, and `destroy` runs outside every
+		// callback, after anything queued that uses the loop.
+		crate::teardown::destroy(move || unsafe {
+			crate::teardown::remove_hook(hook);
+			crate::loaded().pw_loop_destroy(ptr.as_ptr());
+		});
 	}
 }

@@ -2,14 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::any::Any;
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
 use std::os::raw::c_void;
-use std::sync::Arc;
 
 use crate::bindings;
 use crate::display::Display;
+use crate::ffi_int;
 use crate::va_check;
 use crate::UsageHint;
 use crate::VASurfaceID;
@@ -20,80 +19,33 @@ use crate::VaError;
 /// Using external memory for backing a VA surface is done in two steps:
 ///
 /// 1. Build the descriptor specific to the memory type we want to use,
-/// 2. Mention this descriptor as an attribute to be passed to `vaDeriveImage`.
-///
-/// This trait allows to do that in a as-safe-as-possible way, by adding the required attributes
-/// and returning a heap-allocated object containing the data pointed to by the attributes. That
-/// way, the caller can keep that object alive until `vaCreateSurfaces` has returned.
+/// 2. Mention this descriptor as an attribute to be passed to `vaCreateSurfaces`.
 pub trait SurfaceMemoryDescriptor {
-	/// Add the required attributes to `attr` in order to attach the memory of this descriptor to
-	/// the surface when it is created.
+	/// Calls `create` with `attrs` and the attributes that attach this memory to the surface.
 	///
-	/// The returned object, if any, is the descriptor pointed to by the attributes. The caller
-	/// must keep it around and unmoved until `vaCreateSurfaces` has returned.
-	fn add_attrs(&mut self, attrs: &mut Vec<bindings::VASurfaceAttrib>) -> Option<Box<dyn Any>>;
-}
-
-/// VA memory types, aka `VA_SURFACE_ATTRIB_MEM_TYPE_*`.
-#[repr(u32)]
-pub enum MemoryType {
-	Va = bindings::VA_SURFACE_ATTRIB_MEM_TYPE_VA,
-	V4L2 = bindings::VA_SURFACE_ATTRIB_MEM_TYPE_V4L2,
-	UserPtr = bindings::VA_SURFACE_ATTRIB_MEM_TYPE_USER_PTR,
-	DrmPrime2 = bindings::VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+	/// Whatever those attributes point at lives, unmoved, until `create` returns.
+	fn create_with<R>(
+		&mut self,
+		attrs: Vec<bindings::VASurfaceAttrib>,
+		create: impl FnOnce(&mut [bindings::VASurfaceAttrib]) -> R,
+	) -> R;
 }
 
 /// Used when we want the VA driver to allocate surface memory for us. In this case we don't need
 /// to add any specific attribute for surface creation.
 impl SurfaceMemoryDescriptor for () {
-	fn add_attrs(&mut self, _: &mut Vec<bindings::VASurfaceAttrib>) -> Option<Box<dyn Any>> {
-		None
-	}
-}
-
-/// Sealed trait pattern to avoid reimplementation of our local traits.
-mod private {
-	pub trait Sealed {}
-}
-
-/// Trait for types that can be used as a `VASurfaceAttribExternalBufferDescriptor`.
-pub trait SurfaceExternalDescriptor: private::Sealed {}
-impl private::Sealed for bindings::VASurfaceAttribExternalBuffers {}
-impl SurfaceExternalDescriptor for bindings::VASurfaceAttribExternalBuffers {}
-impl private::Sealed for bindings::VADRMPRIMESurfaceDescriptor {}
-impl SurfaceExternalDescriptor for bindings::VADRMPRIMESurfaceDescriptor {}
-
-/// Trait allowing to import an external memory source to use with a surface by setting the
-/// `VASurfaceAttribMemoryType` and `VASurfaceAttribExternalBuffers` attributes.
-pub trait ExternalBufferDescriptor {
-	/// Memory type to set for `VASurfaceAttribMemoryType`.
-	const MEMORY_TYPE: MemoryType;
-	/// Type of the descriptor to be set with `VASurfaceAttribExternalBuffers`.
-	type DescriptorAttribute: SurfaceExternalDescriptor;
-
-	/// Returns the `Self::DescriptorAttribute` instance allowing this memory to be imported
-	/// into VAAPI.
-	fn va_surface_attribute(&mut self) -> Self::DescriptorAttribute;
-}
-
-impl<T> SurfaceMemoryDescriptor for T
-where
-	T: ExternalBufferDescriptor,
-	<T as ExternalBufferDescriptor>::DescriptorAttribute: 'static,
-{
-	fn add_attrs(&mut self, attrs: &mut Vec<bindings::VASurfaceAttrib>) -> Option<Box<dyn Any>> {
-		let mut desc = Box::new(self.va_surface_attribute());
-
-		attrs.push(bindings::VASurfaceAttrib::new_memory_type(Self::MEMORY_TYPE));
-		attrs.push(bindings::VASurfaceAttrib::new_buffer_descriptor(desc.as_mut()));
-
-		Some(desc)
+	fn create_with<R>(
+		&mut self,
+		mut attrs: Vec<bindings::VASurfaceAttrib>,
+		create: impl FnOnce(&mut [bindings::VASurfaceAttrib]) -> R,
+	) -> R {
+		create(&mut attrs)
 	}
 }
 
 /// An owned VA surface that is tied to a particular `Display`.
 pub struct Surface<D: SurfaceMemoryDescriptor> {
-	display: Arc<Display>,
+	display: Display,
 	id: bindings::VASurfaceID,
 	descriptor: D,
 	width: u32,
@@ -145,15 +97,17 @@ impl bindings::VASurfaceAttrib {
 		}
 	}
 
-	pub fn new_memory_type(mem_type: MemoryType) -> Self {
+	/// Marks the surface as importing DRM PRIME 2 memory, the only external memory the crate takes.
+	pub fn new_drm_prime_2_memory_type() -> Self {
 		Self {
 			type_: bindings::VASurfaceAttribType::VASurfaceAttribMemoryType,
 			flags: bindings::VA_SURFACE_ATTRIB_SETTABLE,
-			value: bindings::VAGenericValue::from(mem_type as i32),
+			value: bindings::VAGenericValue::from(bindings::VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 as i32),
 		}
 	}
 
-	pub fn new_buffer_descriptor<T: SurfaceExternalDescriptor>(desc: &mut T) -> Self {
+	/// Points the driver at `desc`, which must stay in place until `vaCreateSurfaces` returns.
+	pub fn new_drm_prime_2_descriptor(desc: &mut bindings::VADRMPRIMESurfaceDescriptor) -> Self {
 		Self {
 			type_: bindings::VASurfaceAttribType::VASurfaceAttribExternalBufferDescriptor,
 			flags: bindings::VA_SURFACE_ATTRIB_SETTABLE,
@@ -166,7 +120,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 	/// Create `Surfaces` by wrapping around a `vaCreateSurfaces` call. This is just a helper for
 	/// [`Display::create_surfaces`].
 	pub(crate) fn new(
-		display: Arc<Display>,
+		display: Display,
 		rt_format: u32,
 		va_fourcc: Option<u32>,
 		width: u32,
@@ -187,43 +141,38 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 				attrs.push(bindings::VASurfaceAttrib::new_pixel_format(fourcc));
 			}
 
-			// Just to be kept alive until we call `vaCreateSurfaces`...
-			let mut _va_desc = descriptor.add_attrs(&mut attrs);
 			let mut surface_id: VASurfaceID = 0;
-
-			// Safe because `self` represents a valid VADisplay. The `surface` and `attrs` vectors are
-			// properly initialized and valid sizes are passed to the C function, so it is impossible to
-			// write past the end of their storage by mistake.
-			//
-			// Also all the pointers in `attrs` are pointing to valid objects that haven't been
-			// moved or destroyed.
-			match va_check(unsafe {
-				bindings::va().vaCreateSurfaces(
-					display.handle(),
-					rt_format,
-					width,
-					height,
-					&mut surface_id,
-					1,
-					attrs.as_mut_ptr(),
-					attrs.len() as u32,
-				)
-			}) {
-				Ok(()) => surfaces.push(Self {
-					display: Arc::clone(&display),
-					id: surface_id,
-					descriptor,
-					width,
-					height,
-				}),
-				Err(e) => return Err(e),
-			}
+			descriptor.create_with(attrs, |attrs| {
+				// Safe because `display` is a valid VADisplay, `surface_id` holds the one surface
+				// asked for, `attrs` is passed with its length, and what its pointers name lives
+				// until `create_with` returns.
+				va_check(unsafe {
+					display.api().vaCreateSurfaces(
+						display.handle(),
+						rt_format,
+						width,
+						height,
+						&mut surface_id,
+						1,
+						attrs.as_mut_ptr(),
+						ffi_int(attrs.len())?,
+					)
+				})
+			})?;
+			surfaces.push(Self {
+				display: display.clone(),
+				id: surface_id,
+				descriptor,
+				width,
+				height,
+			});
 		}
 
 		Ok(surfaces)
 	}
 
-	pub fn display(&self) -> &Arc<Display> {
+	/// The display that created this surface.
+	pub fn display(&self) -> &Display {
 		&self.display
 	}
 
@@ -234,7 +183,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 	/// is safe to use the render target for a different picture.
 	pub fn sync(&self) -> Result<(), VaError> {
 		// Safe because `self` represents a valid VASurface.
-		va_check(unsafe { bindings::va().vaSyncSurface(self.display.handle(), self.id) })
+		va_check(unsafe { self.display.api().vaSyncSurface(self.display.handle(), self.id) })
 	}
 
 	/// Convenience function to return a VASurfaceID vector. Useful to interface with the C API
@@ -253,12 +202,14 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 		(self.width, self.height)
 	}
 
-	/// Returns a PRIME descriptor for this surface.
+	/// Exports the surface for reading, with its planes composed into layers.
+	///
+	/// Call [`Self::sync`] before reading the exported memory if the GPU may still be writing it.
 	pub fn export_prime(&self) -> Result<DrmPrimeSurfaceDescriptor, VaError> {
 		let mut desc: bindings::VADRMPRIMESurfaceDescriptor = Default::default();
 
 		va_check(unsafe {
-			bindings::va().vaExportSurfaceHandle(
+			self.display.api().vaExportSurfaceHandle(
 				self.display.handle(),
 				self.id(),
 				bindings::VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
@@ -329,46 +280,62 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 	}
 }
 
+// No `AsMut`: the surface reads the descriptor's memory, such as a DMA-BUF's fds, for as
+// long as it lives, so nothing may replace or close it before the surface drops.
 impl<D: SurfaceMemoryDescriptor> AsRef<D> for Surface<D> {
 	fn as_ref(&self) -> &D {
 		&self.descriptor
 	}
 }
 
-impl<D: SurfaceMemoryDescriptor> AsMut<D> for Surface<D> {
-	fn as_mut(&mut self) -> &mut D {
-		&mut self.descriptor
-	}
-}
-
 impl<D: SurfaceMemoryDescriptor> Drop for Surface<D> {
 	fn drop(&mut self) {
 		// Safe because `self` represents a valid VASurface.
-		unsafe { bindings::va().vaDestroySurfaces(self.display.handle(), &mut self.id, 1) };
+		unsafe {
+			self.display
+				.api()
+				.vaDestroySurfaces(self.display.handle(), &mut self.id, 1)
+		};
 	}
 }
 
-/// Safe wrapper for the `object` member of `VADRMPRIMESurfaceDescriptor`.
+/// One DMA-BUF backing an exported surface.
 pub struct DrmPrimeSurfaceDescriptorObject {
+	/// Owned handle to the buffer.
 	pub fd: OwnedFd,
+	/// Buffer size in bytes.
 	pub size: u32,
+	/// DRM modifier describing the memory layout, such as tiling or compression.
 	pub drm_format_modifier: u64,
 }
 
-/// Safe wrapper for the `layers` member of `VADRMPRIMESurfaceDescriptor`.
+/// One DRM image and the location of each of its planes.
 pub struct DrmPrimeSurfaceDescriptorLayer {
+	/// DRM fourcc for this layer.
 	pub drm_format: u32,
+	/// Number of valid entries at the start of each plane array.
 	pub num_planes: u32,
+	/// Index of each plane's DMA-BUF in [`DrmPrimeSurfaceDescriptor::objects`].
 	pub object_index: [u8; 4],
+	/// Byte offset of each plane within its DMA-BUF.
 	pub offset: [u32; 4],
+	/// Row stride in bytes for each plane.
 	pub pitch: [u32; 4],
 }
 
-/// Safe wrapper around `VADRMPRIMESurfaceDescriptor`.
+/// A surface exported by [`Surface::export_prime`].
 pub struct DrmPrimeSurfaceDescriptor {
+	/// VA fourcc for the whole surface.
 	pub fourcc: u32,
+	/// Surface width in pixels.
 	pub width: u32,
+	/// Surface height in pixels.
 	pub height: u32,
+	/// DMA-BUFs that own the storage for the planes.
 	pub objects: Vec<DrmPrimeSurfaceDescriptorObject>,
+	/// Images describing how to read the planes from [`Self::objects`].
 	pub layers: Vec<DrmPrimeSurfaceDescriptorLayer>,
 }
+
+#[cfg(test)]
+mod test;

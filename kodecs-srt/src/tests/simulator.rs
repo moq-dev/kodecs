@@ -50,6 +50,9 @@ pub(super) fn input_data_simulation(start: Instant, count: usize, pace: Duration
 pub(super) struct PeerSimulator {
 	addr: SocketAddr,
 	input: BinaryHeap<ScheduledInput>,
+	/// Timer wakes in a row at the current instant, which a connection that makes no progress
+	/// repeats forever.
+	idle_wakes: (Instant, u32),
 }
 
 impl PeerSimulator {
@@ -57,6 +60,7 @@ impl PeerSimulator {
 		PeerSimulator {
 			addr,
 			input: BinaryHeap::new(),
+			idle_wakes: (Instant::ZERO, 0),
 		}
 	}
 
@@ -70,8 +74,14 @@ impl PeerSimulator {
 
 	pub(super) fn select_next_input(&mut self, now: Instant, next_timer: Instant) -> (Instant, Input) {
 		if self.has_scheduled_input(next_timer) {
+			self.idle_wakes = (now, 0);
 			self.input.pop().map(|i| (max(now, i.0), i.1)).unwrap()
 		} else {
+			// Only a wake at the current instant can repeat without time moving on.
+			let (at, wakes) = self.idle_wakes;
+			let wakes = if next_timer <= now && at == now { wakes + 1 } else { 0 };
+			assert!(wakes < 1000, "{} asks to wake at {now:?} without progress", self.addr);
+			self.idle_wakes = (now, wakes);
 			(next_timer, Input::Timer)
 		}
 	}
@@ -95,6 +105,7 @@ impl NetworkSimulator {
 	}
 
 	pub(super) fn send(&mut self, release_at: Instant, (packet, to): (Packet, SocketAddr)) {
+		let packet = wire(&packet);
 		if to == self.sender.addr() {
 			self.sender
 				.schedule_input(release_at, Input::Packet(Ok((packet, self.receiver.addr()))));
@@ -117,6 +128,70 @@ impl NetworkSimulator {
 			},
 			packet,
 		)
+	}
+}
+
+/// The largest datagram, IP and UDP headers included, any packet may take: libsrt's default
+/// and largest MSS.
+pub(super) const MSS: usize = 1500;
+
+/// The packet a peer parses from the datagram `packet` serializes to, which must fit the MSS
+/// (a NAK's loss list included) and parse back as the same packet.
+pub(super) fn wire(packet: &Packet) -> Packet {
+	assert!(
+		packet.wire_size() <= MSS,
+		"{} bytes overflow the MSS: {packet:?}",
+		packet.wire_size()
+	);
+	let mut bytes = Vec::new();
+	packet.serialize(&mut bytes);
+	let parsed = Packet::parse(&mut &bytes[..], false).expect("a serialized packet parses");
+	assert_eq!(&parsed, packet, "the packet changed crossing the wire");
+	parsed
+}
+
+/// A link that loses packets in bursts, as a two-state Gilbert-Elliott channel does, delays
+/// each by its own draw so a later one can overtake an earlier one, and duplicates some.
+pub(super) struct Link {
+	/// One-way delay in seconds; its spread reorders packets.
+	pub(super) delay: Normal<f64>,
+	/// Loss probability in the good state and in the bad (burst) state.
+	pub(super) loss: (f64, f64),
+	/// Probability per packet of entering, and of leaving, the bad state.
+	pub(super) burst: (f64, f64),
+	/// Probability a delivered packet arrives twice.
+	pub(super) duplicate: f64,
+	pub(super) bad: bool,
+}
+
+impl Link {
+	/// A link that delivers everything after a fixed `delay`.
+	pub(super) fn clean(delay: Duration) -> Self {
+		Self {
+			delay: Normal::new(delay.as_secs_f64(), 0.0).unwrap(),
+			loss: (0.0, 0.0),
+			burst: (0.0, 1.0),
+			duplicate: 0.0,
+			bad: false,
+		}
+	}
+
+	/// When each copy of a packet sent at `now` arrives: none if lost, two if duplicated.
+	pub(super) fn transmit(&mut self, rng: &mut StdRng, now: Instant) -> Vec<Instant> {
+		let (enter, leave) = self.burst;
+		self.bad = if self.bad {
+			!rng.random_bool(leave)
+		} else {
+			rng.random_bool(enter)
+		};
+		let loss = if self.bad { self.loss.1 } else { self.loss.0 };
+		if rng.random_bool(loss) {
+			return Vec::new();
+		}
+		let copies = if rng.random_bool(self.duplicate) { 2 } else { 1 };
+		(0..copies)
+			.map(|_| now.saturating_add(Duration::from_secs_f64(self.delay.sample(rng).abs())))
+			.collect()
 	}
 }
 
@@ -146,10 +221,12 @@ impl RandomLossSimulation {
 		let network = NetworkSimulator::new(receiver.remote, sender.remote);
 		let sender = DuplexConnection::new(Connection {
 			settings: sender,
+			cipher: None,
 			handshake: Handshake::Connector,
 		});
 		let receiver = DuplexConnection::new(Connection {
 			settings: receiver,
+			cipher: None,
 			handshake: Handshake::Connector,
 		});
 
@@ -179,7 +256,6 @@ impl RandomLossSimulation {
 			max_flow_size: PacketCount(8192),
 			send_tsbpd_latency: latency,
 			recv_tsbpd_latency: latency,
-			cipher: None,
 			stream_id: None,
 			bandwidth: Default::default(),
 			recv_buffer_size: PacketCount(8192),

@@ -6,6 +6,8 @@
 //! without in-band FEC, forced modes, bandwidths, or channels, surround masking, or DRED.
 
 mod analysis;
+#[cfg(feature = "internals")]
+pub(crate) mod internals;
 mod mlp;
 mod mlp_data;
 mod repacketizer;
@@ -130,6 +132,8 @@ struct State {
 	peak_signal_energy: f32,
 	/// The frame being coded is not a packet's last.
 	nonfinal_frame: bool,
+	/// The last frame's range coder state, or 0 when it coded nothing for the decoder to check.
+	final_range: u32,
 	/// The input's last 10 ms, interleaved.
 	delay_buffer: [f32; MAX_ENCODER_BUFFER * 2],
 }
@@ -155,6 +159,7 @@ impl State {
 			nb_no_activity_ms_q1: 0,
 			peak_signal_energy: 0.0,
 			nonfinal_frame: false,
+			final_range: 0,
 			delay_buffer: [0.0; MAX_ENCODER_BUFFER * 2],
 		}
 	}
@@ -172,9 +177,6 @@ pub struct Encoder {
 	user_bitrate: Option<i32>,
 	/// The bitrate the current packet targets.
 	bitrate_bps: i32,
-	/// Set for good once a multi-frame packet delays a stereo to mono switch, as libopus 1.6.1
-	/// sets `force_channels` and never restores it.
-	force_mono: bool,
 	/// The tonality analysis's percent chance of speech, kept over silence.
 	voice_ratio: Option<i32>,
 	silk_mode: silk::Control,
@@ -204,7 +206,6 @@ impl Encoder {
 			signal: Signal::Auto,
 			user_bitrate: None,
 			bitrate_bps: 3000 + fs * channels as i32,
-			force_mono: false,
 			voice_ratio: None,
 			silk_mode: silk::Control {
 				api_channels: channels,
@@ -266,17 +267,19 @@ impl Encoder {
 		)
 	}
 
+	/// The range coder's state after the last packet, as `OPUS_GET_FINAL_RANGE` reports it: a
+	/// decoder's [`Decoder::final_range`](crate::Decoder::final_range) after that packet matches.
+	/// 0 when the packet carries no coded frame, such as under DTX.
+	pub fn final_range(&self) -> u32 {
+		self.state.final_range
+	}
+
 	/// Samples per channel the encoder delays its input by, at its sample rate.
 	pub fn lookahead(&self) -> Result<usize, Error> {
 		Ok((self.fs / 400 + self.delay_compensation()) as usize)
 	}
 
 	/// Forget all history, as if newly created, keeping every setting.
-	///
-	/// Like libopus 1.6.1, once a stereo encoder coding several frames per packet (over 20 ms
-	/// in hybrid, over 60 ms in SILK) starts a delayed switch to mono, it codes mono from then
-	/// on, even across a reset and though that packet itself may still be stereo; create a new
-	/// encoder to code stereo again.
 	pub fn reset(&mut self) -> Result<(), Error> {
 		self.analysis.reset();
 		self.celt.reset();
@@ -335,6 +338,7 @@ impl Encoder {
 		let max_data_bytes = out_data_bytes.min(MAX_PACKET * 6);
 		let fs = self.fs;
 		let channels = self.channels;
+		self.state.final_range = 0;
 		if max_data_bytes == 0 {
 			return Err(Error::BadArg);
 		}
@@ -379,9 +383,15 @@ impl Encoder {
 		}
 
 		if (!analysis_info.valid || analysis_info.activity_probability > DTX_ACTIVITY_THRESHOLD) && !is_silence {
-			self.state.peak_signal_energy = max(0.999 * self.state.peak_signal_energy, compute_frame_energy(pcm));
+			// Unlike libopus 1.6.1, a non-finite energy (infinite samples, or finite ones whose squares
+			// overflow) never reaches the peak, where it would mark every later frame inactive until reset.
+			let energy = compute_frame_energy(pcm);
+
+			if energy.is_finite() {
+				self.state.peak_signal_energy = max(0.999 * self.state.peak_signal_energy, energy);
+			}
 		}
-		let stereo_width = if channels == 2 && !self.force_mono {
+		let stereo_width = if channels == 2 {
 			compute_stereo_width(pcm, frame_size, fs, &mut self.state.width)
 		} else {
 			0.0
@@ -452,9 +462,7 @@ impl Encoder {
 			(Signal::Auto, None) => 48,
 		};
 
-		if self.force_mono && channels == 2 {
-			self.state.stream_channels = 1;
-		} else if channels == 2 {
+		if channels == 2 {
 			let mut stereo_threshold = STEREO_MUSIC_THRESHOLD
 				+ ((voice_est * voice_est * (STEREO_VOICE_THRESHOLD - STEREO_MUSIC_THRESHOLD)) >> 14);
 			if self.state.stream_channels == 2 {
@@ -671,10 +679,11 @@ impl Encoder {
 			let mut tmp_data = [0u8; MAX_PACKET];
 			let mut rp = Repacketizer::new();
 
+			// libopus 1.6.1 also sets `force_channels` to mono here and never restores it, so one
+			// delayed stereo to mono switch codes mono for good, even across a reset. Like 1.3.1,
+			// we let later packets choose their channels again, one of two divergences from 1.6.1.
 			let bak_to_mono = self.silk_mode.to_mono;
-			if bak_to_mono {
-				self.force_mono = true;
-			} else {
+			if !bak_to_mono {
 				self.state.prev_channels = self.state.stream_channels;
 			}
 
@@ -759,6 +768,7 @@ impl Encoder {
 		} = flags;
 		let orig_max_data_bytes = data.len();
 		let max_data_bytes = orig_max_data_bytes.min(MAX_PACKET);
+		self.state.final_range = 0;
 		let fs = self.fs;
 		let channels = self.channels;
 		let stream_channels = self.state.stream_channels;
@@ -1066,11 +1076,15 @@ impl Encoder {
 		// SILK busted its budget, so the decoder must conceal the frame.
 		let mut busted = false;
 		let mut nb_compr_bytes;
+		// The final range is the main frame's, XOR any redundant frame's.
+		let mut main_range = 0;
+		let mut redundant_range = 0;
 		if self.state.mode == Mode::Silk {
 			let silk_enc = enc.take().expect("the range coder is still open");
 			let tell = silk_enc.tell() as usize;
 			ret = tell.div_ceil(8);
 			busted = tell > (max_data_bytes - 1) * 8;
+			main_range = silk_enc.range();
 			// libopus ignores a failed flush; a busted frame is dropped below.
 			let _ = silk_enc.finish();
 			nb_compr_bytes = ret;
@@ -1109,6 +1123,7 @@ impl Encoder {
 					range::Encoder::new(&mut redundant[..redundancy_bytes]),
 				)
 				.map_err(|_| Error::Internal)?;
+			redundant_range = self.celt.final_range();
 			self.celt.reset();
 		}
 
@@ -1149,6 +1164,8 @@ impl Encoder {
 			} else {
 				busted = tell > (max_data_bytes - 1) * 8;
 			}
+			// Even a skipped encode reports CELT's last range, as libopus does.
+			main_range = self.celt.final_range();
 		}
 		if redundancy && celt_to_silk {
 			data[1 + nb_compr_bytes..1 + nb_compr_bytes + redundancy_bytes]
@@ -1182,7 +1199,9 @@ impl Encoder {
 					range::Encoder::new(&mut data[1 + nb_compr_bytes..1 + nb_compr_bytes + redundancy_bytes]),
 				)
 				.map_err(|_| Error::Internal)?;
+			redundant_range = self.celt.final_range();
 		}
+		self.state.final_range = main_range ^ redundant_range;
 
 		data[0] = gen_toc(self.state.mode, frame_rate, curr_bandwidth, stream_channels);
 
@@ -1198,6 +1217,7 @@ impl Encoder {
 				2 * 1000 * frame_size as i32 / fs,
 			) {
 				data[0] = gen_toc(self.state.mode, frame_rate, curr_bandwidth, stream_channels);
+				self.state.final_range = 0;
 				return Ok(1);
 			}
 		} else {
@@ -1211,6 +1231,7 @@ impl Encoder {
 			}
 			data[1] = 0;
 			ret = 1;
+			self.state.final_range = 0;
 		} else if self.state.mode == Mode::Silk && !redundancy {
 			// The range decoder fills in trailing zeros, which SILK alone can drop; the MDCT
 			// modes need the length for allocation.

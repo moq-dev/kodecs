@@ -14,16 +14,18 @@ use vstd::prelude::*;
 pub const PAD: usize = 32;
 
 /// The widest picture any level allows, in samples: 16 * 1055 (see `Sps::lemma_dpb_bounded`).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(not(verus_keep_ghost), allow(dead_code, reason = "only the proofs read it"))]
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
 pub const MAX_DIM: usize = 16880;
 
-/// Which kernel set a [`Kernels`] table holds.
+/// Which motion compensation kernels a `Kernels` table, and so a decoder, runs.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Set {
-	/// The scalar twins alone.
+	/// The scalar twins alone, written from the spec's equations.
 	Scalar,
+	/// Portable Rust the compiler vectorizes, for every width.
+	Portable,
 	/// `core::arch` AVX2 intrinsics.
 	Intrinsics,
 	/// Hand-written AVX2 assembly.
@@ -38,15 +40,16 @@ pub type Filter16 = unsafe fn(*mut u8, usize, *const u8, usize, usize);
 /// 16 apart.
 pub type Average16 = unsafe fn(*mut u8, usize, *const u8, *const u8, usize);
 
-/// The kernels this CPU runs, chosen once: a table of function pointers, each with a scalar
-/// twin the safe wrappers run where the entry is empty or the block is narrower than 16.
+/// The kernels this CPU runs, chosen once: a table of function pointers, each with a portable
+/// twin the safe wrappers run where the entry is empty or the block is narrower than 16 (the
+/// scalar twin in [`Set::Scalar`]).
 // Opaque to Verus, which has no function pointer types: the proofs reach the kernels only
 // through `filter` and `blend`, whose contracts they state.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verifier::external_derive(Debug))]
 #[derive(Debug)]
 pub struct Kernels {
-	#[cfg_attr(not(test), allow(dead_code, reason = "the tests name the set that failed"))]
 	set: Set,
 	h16: Option<Filter16>,
 	v16: Option<Filter16>,
@@ -118,7 +121,7 @@ impl Plane {
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
-#[allow(
+#[expect(
 	clippy::too_many_arguments,
 	reason = "the kernels' memory contract, spelled out for the proof"
 )]
@@ -170,76 +173,119 @@ impl Plane {
 			final(self).height == old(self).height,
 	))]
 	pub fn extend(&mut self) {
-		let rows = self.height + 2 * PAD;
-		let mut row: usize = 0;
+		let stride = self.stride;
+		let mut row: usize = PAD;
+		// Each picture row's side padding, from its first and last samples.
 		#[cfg_attr(verus_keep_ghost, verus_spec(
 			invariant
 				self.wf(),
 				self.width == old(self).width,
 				self.height == old(self).height,
-				rows == self.height + 2 * PAD,
-				row <= rows,
-			decreases rows - row,
+				stride == self.stride,
+				PAD <= row <= PAD + self.height,
+			decreases PAD + self.height - row,
 		))]
-		while row < rows {
-			let sy = clamp(row, PAD, self.height);
-			let mut col: usize = 0;
-			#[cfg_attr(verus_keep_ghost, verus_spec(
-				invariant
-					self.wf(),
-					self.width == old(self).width,
-					self.height == old(self).height,
-					rows == self.height + 2 * PAD,
-					row < rows,
-					sy < self.height,
-					col <= self.stride,
-				decreases self.stride - col,
-			))]
-			while col < self.stride {
-				// Inside the picture's rows, only the side padding changes.
-				if row < PAD || row >= PAD + self.height || col < PAD || col >= PAD + self.width {
-					let sx = clamp(col, PAD, self.width);
-					proof! {
-						assert((sy + PAD) * self.stride + sx + PAD < self.data.len()) by (nonlinear_arith)
-							requires
-								sy < self.height,
-								sx < self.width,
-								self.stride == self.width + 2 * PAD,
-								self.data.len() == self.stride * (self.height + 2 * PAD),
-						;
-						assert(row * self.stride + col < self.data.len()) by (nonlinear_arith)
-							requires
-								row < self.height + 2 * PAD,
-								col < self.stride,
-								self.data.len() == self.stride * (self.height + 2 * PAD),
-						;
-					}
-					let v = self.data[(sy + PAD) * self.stride + sx + PAD];
-					self.data[row * self.stride + col] = v;
-				}
-				col += 1;
+		while row < PAD + self.height {
+			proof! {
+				assert((row + 1) * stride <= self.data.len()) by (nonlinear_arith)
+					requires
+						row < self.height + 2 * PAD,
+						self.data.len() == stride * (self.height + 2 * PAD),
+				;
+				assert((row + 1) * stride == row * stride + stride) by (nonlinear_arith);
 			}
+			let at = row * stride;
+			let left = self.data[at + PAD];
+			let right = self.data[at + PAD + self.width - 1];
+			fill(&mut self.data, at, PAD, left);
+			fill(&mut self.data, at + PAD + self.width, PAD, right);
 			row += 1;
+		}
+		// The rows above and below repeat the first and last padded rows whole.
+		proof! {
+			assert((PAD + self.height - 1) * stride <= self.data.len()) by (nonlinear_arith)
+				requires
+					self.height >= 1,
+					self.data.len() == stride * (self.height + 2 * PAD),
+			;
+		}
+		let first = PAD * stride;
+		let last = (PAD + self.height - 1) * stride;
+		let mut k: usize = 0;
+		#[cfg_attr(verus_keep_ghost, verus_spec(
+			invariant
+				self.wf(),
+				self.width == old(self).width,
+				self.height == old(self).height,
+				stride == self.stride,
+				first == PAD * stride,
+				last == (PAD + self.height - 1) * stride,
+				k <= PAD,
+			decreases PAD - k,
+		))]
+		while k < PAD {
+			proof! {
+				assert((PAD + self.height + k + 1) * stride <= self.data.len()) by (nonlinear_arith)
+					requires
+						k < PAD,
+						self.data.len() == stride * (self.height + 2 * PAD),
+				;
+				assert((PAD + self.height + k) * stride + stride == (PAD + self.height + k + 1) * stride)
+					by (nonlinear_arith);
+				assert(k * stride + stride <= first) by (nonlinear_arith)
+					requires
+						k < PAD,
+						first == PAD * stride,
+				;
+				assert(last + stride <= self.data.len()) by (nonlinear_arith)
+					requires
+						self.height >= 1,
+						last == (PAD + self.height - 1) * stride,
+						self.data.len() == stride * (self.height + 2 * PAD),
+				;
+				assert(first + stride <= self.data.len()) by (nonlinear_arith)
+					requires
+						self.height >= 1,
+						first == PAD * stride,
+						self.data.len() == stride * (self.height + 2 * PAD),
+				;
+			}
+			copy_row(&mut self.data, first, k * stride, stride);
+			copy_row(&mut self.data, last, (PAD + self.height + k) * stride, stride);
+			k += 1;
 		}
 	}
 }
 
-/// `Clip3(0, len - 1, i - pad)`: a padded index's sample in an unpadded row or column.
+/// Sets `len` bytes from `at` to `v`.
+// Trusted: a safe slice fill, opaque to Verus, which can't change the vector's length.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
 	requires
-		len >= 1,
+		at + len <= old(data).len(),
 	ensures
-		r < len,
+		final(data).len() == old(data).len(),
 ))]
-fn clamp(i: usize, pad: usize, len: usize) -> usize {
-	if i < pad {
-		0
-	} else if i - pad >= len {
-		len - 1
-	} else {
-		i - pad
-	}
+#[expect(clippy::ptr_arg, reason = "Verus states the vector's length, not a slice's")]
+fn fill(data: &mut Vec<u8>, at: usize, len: usize, v: u8) {
+	data[at..at + len].fill(v);
+}
+
+/// Copies `len` bytes from `from` to `to`.
+// Trusted: a safe `copy_within`, opaque to Verus, which can't change the vector's length.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+	requires
+		from + len <= old(data).len(),
+		to + len <= old(data).len(),
+	ensures
+		final(data).len() == old(data).len(),
+))]
+#[expect(clippy::ptr_arg, reason = "Verus states the vector's length, not a slice's")]
+fn copy_row(data: &mut Vec<u8>, from: usize, to: usize, len: usize) {
+	data.copy_within(from..from + len, to);
 }
 
 /// The footprint every prediction reads, one wider and taller than a kernel's for the quarter
@@ -262,7 +308,7 @@ const SCRATCH_STRIDE: usize = 22;
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
-#[allow(
+#[expect(
 	clippy::too_many_arguments,
 	reason = "the kernels' memory contract, spelled out for the proof"
 )]
@@ -388,7 +434,7 @@ pub(super) fn plan(fx: u8, fy: u8) -> (Step, Option<Step>) {
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
-#[allow(
+#[expect(
 	clippy::too_many_arguments,
 	reason = "the kernels' memory contract, spelled out for the proof"
 )]
@@ -551,7 +597,7 @@ fn clamp_i64(i: i64, len: usize) -> usize {
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
-fn blend(kernels: &Kernels, dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: usize) {
+pub fn blend(kernels: &Kernels, dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: usize) {
 	kernels.blend(dst, dst_stride, a, b, w, h)
 }
 
@@ -622,7 +668,7 @@ fn average(dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: u
 impl Kernels {
 	/// The table of set `set`, when this CPU runs it.
 	pub fn new(set: Set) -> Option<Self> {
-		let scalar = Self {
+		let base = Self {
 			set,
 			h16: None,
 			v16: None,
@@ -630,22 +676,22 @@ impl Kernels {
 			avg16: None,
 		};
 		match set {
-			Set::Scalar => Some(scalar),
+			Set::Scalar | Set::Portable => Some(base),
 			#[cfg(target_arch = "x86_64")]
 			Set::Intrinsics if std::is_x86_feature_detected!("avx2") => Some(Self {
 				h16: Some(kernels::intrinsics::h16),
 				v16: Some(kernels::intrinsics::v16),
 				hv16: Some(kernels::intrinsics::hv16),
 				avg16: Some(kernels::intrinsics::avg16),
-				..scalar
+				..base
 			}),
-			#[cfg(all(target_arch = "x86_64", target_os = "linux", not(kani)))]
+			#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 			Set::Asm if std::is_x86_feature_detected!("avx2") => Some(Self {
 				h16: Some(kernels::asm::h16),
 				v16: Some(kernels::asm::v16),
 				hv16: Some(kernels::asm::hv16),
 				avg16: Some(kernels::intrinsics::avg16),
-				..scalar
+				..base
 			}),
 			_ => None,
 		}
@@ -653,10 +699,10 @@ impl Kernels {
 
 	/// The fastest kernels this CPU runs: one choice at startup, never a fallback per call.
 	pub fn detect() -> Self {
-		[Set::Asm, Set::Intrinsics, Set::Scalar]
+		[Set::Asm, Set::Intrinsics, Set::Portable]
 			.into_iter()
 			.find_map(Self::new)
-			.expect("the scalar kernels run everywhere")
+			.expect("the portable kernels run everywhere")
 	}
 
 	/// [`blend`]'s body, outside Verus. Verus proves every call in this crate meets `blend`'s
@@ -673,12 +719,16 @@ impl Kernels {
 			unsafe { avg16(dst.as_mut_ptr(), dst_stride, a.as_ptr(), b.as_ptr(), h) };
 			return;
 		}
-		average(dst, dst_stride, a, b, w, h);
+		if self.set == Set::Scalar {
+			average(dst, dst_stride, a, b, w, h);
+		} else {
+			kernels::portable::average(dst, dst_stride, a, b, w, h);
+		}
 	}
 
 	/// [`filter`]'s body, outside Verus. Verus proves every call in this crate meets
 	/// [`contract`], but Rust erases it, so the check guards callers Verus never saw.
-	#[allow(clippy::too_many_arguments, reason = "the kernels' contract, spelled out")]
+	#[expect(clippy::too_many_arguments, reason = "the kernels' contract, spelled out")]
 	fn filter(
 		&self,
 		kind: Filter,
@@ -719,11 +769,14 @@ impl Kernels {
 			unsafe { kernel(dst.as_mut_ptr(), dst_stride, src.as_ptr().add(g), src_stride, h) };
 			return;
 		}
-		let f = match kind {
-			Filter::Copy => kernels::scalar::copy,
-			Filter::H => kernels::scalar::h,
-			Filter::V => kernels::scalar::v,
-			Filter::Hv => kernels::scalar::hv,
+		let f = match (kind, self.set) {
+			(Filter::Copy, _) => kernels::scalar::copy,
+			(Filter::H, Set::Scalar) => kernels::scalar::h,
+			(Filter::V, Set::Scalar) => kernels::scalar::v,
+			(Filter::Hv, Set::Scalar) => kernels::scalar::hv,
+			(Filter::H, _) => kernels::portable::h,
+			(Filter::V, _) => kernels::portable::v,
+			(Filter::Hv, _) => kernels::portable::hv,
 		};
 		f(dst, dst_stride, src, g, src_stride, w, h);
 	}

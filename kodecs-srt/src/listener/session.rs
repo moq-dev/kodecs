@@ -1,28 +1,42 @@
+use std::mem;
 use std::net::SocketAddr;
 
 use crate::Instant;
 
 use crate::{
 	packet::Packet,
-	protocol::pending_connection::{ConnectionResult, listen::Listen},
+	protocol::pending_connection::listen::{
+		AccessControlOutcome, AccessControlWait, ConclusionWait, Listen, ListenPacketOutcome,
+	},
 };
 
 use super::*;
 
 #[derive(Debug)]
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "short-lived and one per connection, so boxing buys nothing"
 )]
 pub(super) enum SessionState {
-	Pending(Listen),
-	Rejecting(Option<(Packet, SocketAddr)>),
+	ConclusionWait(Listen<ConclusionWait>),
+	AccessControlWait(Listen<AccessControlWait>),
+	Rejecting(RejectReason, (Packet, SocketAddr)),
 	Dropping,
 	Opening,
 	Open,
 }
 
 impl SessionState {
+	pub(super) fn is_pending(&self) -> bool {
+		matches!(self, Self::ConclusionWait(_) | Self::AccessControlWait(_))
+	}
+
+	/// Whether its caller is remembered once it ends: it answered the caller, so a late copy
+	/// of the conclusion must not open it again. One that never answered can start over.
+	pub(super) fn retires(&self) -> bool {
+		matches!(self, Self::Open | Self::Rejecting(..))
+	}
+
 	pub(super) fn handle_packet(
 		&mut self,
 		now: Instant,
@@ -30,58 +44,83 @@ impl SessionState {
 		packet: (Packet, SocketAddr),
 	) -> Action<'static> {
 		use SessionState::*;
-		match self {
-			Pending(listen) => {
-				let result = listen.handle_packet(now, packet);
-				self.handle_connection_result(session_id, result)
+		match mem::replace(self, Dropping) {
+			ConclusionWait(listen) => match listen.handle_packet(now, packet) {
+				ListenPacketOutcome::SendPacket(listen, p) => {
+					*self = ConclusionWait(listen);
+					Action::SendPacket(p)
+				}
+				ListenPacketOutcome::RequestAccess(listen, r) => {
+					*self = AccessControlWait(listen);
+					Action::RequestAccess(session_id, r)
+				}
+				ListenPacketOutcome::Reject(p, r) => {
+					let reason = r.reason();
+					*self = Rejecting(reason, p.clone());
+					Action::RejectConnection(session_id, reason, p)
+				}
+				ListenPacketOutcome::NotHandled(listen, _) => {
+					*self = ConclusionWait(listen);
+					Action::WaitForInput
+				}
+			},
+			AccessControlWait(listen) => {
+				*self = AccessControlWait(listen);
+				Action::WaitForInput
 			}
-			Rejecting(reject) => Action::RejectConnection(session_id, reject.clone()),
-			Opening => Action::WaitForInput,
-			Open => Action::DelegatePacket(session_id, packet),
+			Rejecting(reason, reject) => {
+				*self = Rejecting(reason, reject.clone());
+				Action::RejectConnection(session_id, reason, reject)
+			}
+			Opening => {
+				*self = Opening;
+				Action::WaitForInput
+			}
+			Open => {
+				*self = Open;
+				Action::DelegatePacket(session_id, packet)
+			}
 			Dropping => Action::DropConnection(session_id),
 		}
 	}
 
 	pub(super) fn handle_access_control_response(
 		&mut self,
+		now: Instant,
 		session_id: SessionId,
 		response: AccessControlResponse,
 	) -> Action<'static> {
 		use SessionState::*;
-		match self {
-			Pending(listen) => {
-				let result = listen.handle_access_control_response(response);
-				self.handle_connection_result(session_id, result)
+		match mem::replace(self, Dropping) {
+			AccessControlWait(listen) => match listen.handle_access_control_response(now, response) {
+				AccessControlOutcome::Connected(p, c) => {
+					*self = Opening;
+					Action::OpenConnection(session_id, Box::new((Some(p), c)))
+				}
+				AccessControlOutcome::Reject(p, r) => {
+					let reason = r.reason();
+					*self = Rejecting(reason, p.clone());
+					Action::RejectConnection(session_id, reason, p)
+				}
+			},
+			ConclusionWait(listen) => {
+				*self = ConclusionWait(listen);
+				Action::WaitForInput
 			}
-			Rejecting(reject) => {
-				let reject = reject.clone();
-				self.reject(session_id, reject)
+			Rejecting(reason, reject) => {
+				*self = Rejecting(reason, reject.clone());
+				Action::RejectConnection(session_id, reason, reject)
 			}
 			// A verdict that outlived its handshake, now open again from the same address.
-			Opening | Open => Action::WaitForInput,
+			Opening => {
+				*self = Opening;
+				Action::WaitForInput
+			}
+			Open => {
+				*self = Open;
+				Action::WaitForInput
+			}
 			Dropping => Action::DropConnection(session_id),
 		}
-	}
-
-	fn handle_connection_result(&mut self, session_id: SessionId, result: ConnectionResult) -> Action<'static> {
-		use ConnectionResult::*;
-		match result {
-			NotHandled(_) => Action::WaitForInput,
-			Reject(p, _) => self.reject(session_id, p),
-			SendPacket(p) => Action::SendPacket(p),
-			Connected(p, c) => {
-				*self = SessionState::Opening;
-				Action::OpenConnection(session_id, Box::new((p, c)))
-			}
-			RequestAccess(r) => Action::RequestAccess(session_id, r),
-			NoAction | Failure(_) => unreachable!("a listener's handshake sees no I/O and never idles"),
-		}
-	}
-
-	fn reject(&mut self, session_id: SessionId, packet: Option<(Packet, SocketAddr)>) -> Action<'static> {
-		if !matches!(self, SessionState::Rejecting(_)) {
-			*self = SessionState::Rejecting(packet.clone());
-		}
-		Action::RejectConnection(session_id, packet)
 	}
 }

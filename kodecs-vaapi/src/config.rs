@@ -2,13 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::sync::Arc;
-
 use thiserror::Error;
 use tracing::error;
 
 use crate::bindings;
 use crate::display::Display;
+use crate::ffi_int;
 use crate::generic_value::GenericValue;
 use crate::va_check;
 use crate::GenericValueError;
@@ -16,7 +15,7 @@ use crate::VaError;
 
 /// A configuration for a given [`Display`].
 pub struct Config {
-	display: Arc<Display>,
+	display: Display,
 	id: bindings::VAConfigID,
 }
 
@@ -32,7 +31,7 @@ impl Config {
 	/// Creates a Config by wrapping around the `vaCreateConfig` call. This is just a helper for
 	/// [`Display::create_config`].
 	pub(crate) fn new(
-		display: Arc<Display>,
+		display: Display,
 		mut attrs: Vec<bindings::VAConfigAttrib>,
 		profile: bindings::VAProfile::Type,
 		entrypoint: bindings::VAEntrypoint::Type,
@@ -44,12 +43,12 @@ impl Config {
 		// The `attrs` vector is also properly initialized and its actual size is passed to
 		// `vaCreateConfig`, so it is impossible to write past the end of its storage by mistake.
 		va_check(unsafe {
-			bindings::va().vaCreateConfig(
+			display.api().vaCreateConfig(
 				display.handle(),
 				profile,
 				entrypoint,
 				attrs.as_mut_ptr(),
-				attrs.len() as i32,
+				ffi_int(attrs.len())?,
 				&mut config_id,
 			)
 		})?;
@@ -73,7 +72,7 @@ impl Config {
 		// call to `vaQuerySurfaceAttributes`.
 		let mut attrs_len: std::os::raw::c_uint = 0;
 		va_check(unsafe {
-			bindings::va().vaQuerySurfaceAttributes(
+			self.display.api().vaQuerySurfaceAttributes(
 				self.display.handle(),
 				self.id,
 				std::ptr::null_mut(),
@@ -88,7 +87,9 @@ impl Config {
 		// returned by the initial call to vaQuerySurfaceAttributes. We then
 		// pass a valid pointer to it.
 		va_check(unsafe {
-			bindings::va().vaQuerySurfaceAttributes(self.display.handle(), self.id, attrs.as_mut_ptr(), &mut len)
+			self.display
+				.api()
+				.vaQuerySurfaceAttributes(self.display.handle(), self.id, attrs.as_mut_ptr(), &mut len)
 		})?;
 		if len as usize > capacity {
 			return Err(VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED));
@@ -121,7 +122,7 @@ impl Config {
 impl Drop for Config {
 	fn drop(&mut self) {
 		// Safe because `self` represents a valid Config.
-		let status = va_check(unsafe { bindings::va().vaDestroyConfig(self.display.handle(), self.id) });
+		let status = va_check(unsafe { self.display.api().vaDestroyConfig(self.display.handle(), self.id) });
 
 		if let Err(e) = status {
 			error!("vaDestroyConfig failed: {e}");

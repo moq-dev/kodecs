@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-vaapi"
-version = "0.3.3"
+version = "0.4.2"
 edition = "2021"
 license = "BSD-3-Clause"
 rust-version.workspace = true
@@ -16,16 +16,32 @@ categories = ["multimedia::encoding", "hardware-support", "external-ffi-bindings
 # Only bindgen.sh reads the wrapper header; the bindings it generates are checked in.
 exclude = ["bindgen.sh", "libva-wrapper.h"]
 
-[dependencies]
+[features]
+# Exposes the fuzz target bodies, the fake driver they decode on, and their seeds to the `fuzz/`
+# harness through the `fuzz` module. Off by default.
+fuzz = []
+
+# VA-API is Linux-only, and elsewhere the crate is empty, so nothing is pulled in there.
+[target.'cfg(target_os = "linux")'.dependencies]
 anyhow = "1"
 bitflags = "2"
-# 0.2.1 evicts a parameter set whose replacement fails to parse, and 0.2.2 adds `split_annex_b`, which the decoder relies on.
-kodecs-h264 = { path = "../kodecs-h264", version = "0.3.3" }
+kodecs-h264 = { path = "../kodecs-h264", version = "0.4.2" }
 kodecs-h265 = { path = "../kodecs-h265", version = "0.2" }
 # dlopen libva at runtime: the bindings' `Va` struct is built on libloading.
 libloading = "0.9"
 thiserror = "2"
 tracing = "0.1"
+
+# Model-checks the H.264 and H.265 DPBs over every bounded picture-management history.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+klaw = "0.5.0"
+
+# Writes the fuzzer corpus to disk. Needs the `fuzz` feature, so a default `--all-targets`
+# build skips it rather than failing to find the module.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["fuzz"]
 
 [lints]
 workspace = true

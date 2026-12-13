@@ -1,43 +1,40 @@
-//! The decoder: Main profile (CAVLC and CABAC, I, P, and B slices, weighted prediction) for
-//! progressive 8-bit 4:2:0.
+//! The decoder for progressive 8-bit 4:2:0 streams up to High profile.
 //!
 //! Verus proves the modules outside `verus_keep_ghost`'s gate: the residual and macroblock
 //! parsers, reference picture management, picture sizing, and motion compensation's kernel
-//! calls. The rest is safe Rust, its panic-freedom on hostile input tested by fuzzing. Kani
-//! proves the scalar transforms, deblocking filter, and interpolation compute what the spec's
-//! equations give (`proofs`).
+//! calls. The rest is safe Rust, its panic-freedom on hostile input tested by fuzzing.
 
 #[cfg(not(verus_keep_ghost))]
 macro_rules! proof {
 	($($proof:tt)*) => {};
 }
 
-mod cavlc;
-mod macroblock;
-mod mc;
-mod picture;
+pub(crate) mod cavlc;
+pub(crate) mod macroblock;
+pub(crate) mod mc;
+pub(crate) mod picture;
 mod refs;
-mod tables;
+pub(crate) mod tables;
 
 #[cfg(not(verus_keep_ghost))]
-mod cabac;
+pub(crate) mod cabac;
 #[cfg(not(verus_keep_ghost))]
-mod deblock;
+pub(crate) mod deblock;
 #[cfg(not(verus_keep_ghost))]
 mod decoder;
 #[cfg(not(verus_keep_ghost))]
-mod intra;
-#[cfg(kani)]
-mod proofs;
+pub(crate) mod intra;
 #[cfg(not(verus_keep_ghost))]
-mod slice;
+pub(crate) mod slice;
 #[cfg(not(verus_keep_ghost))]
-mod state;
+pub(crate) mod state;
 #[cfg(not(verus_keep_ghost))]
-mod transform;
+pub(crate) mod transform;
+#[cfg(not(verus_keep_ghost))]
+mod unescape;
 
 #[cfg(not(verus_keep_ghost))]
-pub use decoder::Decoder;
+pub use decoder::{Decoder, Decoding};
 #[cfg(all(any(test, fuzzing), not(verus_keep_ghost)))]
 pub use mc::fuzz::{Memory, kernels};
 pub use picture::{Picture, PlaneRef};

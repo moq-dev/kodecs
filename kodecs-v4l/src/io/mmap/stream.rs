@@ -1,32 +1,146 @@
 use std::time::Duration;
-use std::{io, mem, sync::Arc};
+use std::{io, sync::Arc};
 
 use crate::buffer::{Metadata, Type};
 use crate::device::{Device, Handle};
 use crate::io::mmap::arena::Arena;
-use crate::io::traits::{CaptureStream, Stream as StreamTrait};
-use crate::io::State;
-use crate::memory::Memory;
 use crate::sys::*;
 use crate::v4l2;
 
-/// Stream of mapped buffers
+mod sealed {
+	pub trait Sealed {}
+}
+
+/// Marker trait for the lifecycle state of a memory-mapped [`Stream`].
 ///
-/// An arena instance is used internally for buffer handling.
-pub struct Stream {
+/// The states enforce V4L2 queue ordering at compile time:
+/// - [`Stopped`]: buffers are allocated and held by userspace; call [`Stream::start`] to queue them and start streaming.
+/// - [`Streaming`]: buffers are queued with the driver; call [`Stream::next_frame`] to dequeue frames or [`Stream::stop`] to stop streaming.
+pub trait StreamState: sealed::Sealed {}
+
+/// A [`Stream`] whose buffers are allocated but not streaming.
+pub struct Stopped;
+
+impl sealed::Sealed for Stopped {}
+impl StreamState for Stopped {}
+
+/// A [`Stream`] actively capturing frames from the driver.
+///
+/// Dropping a `Stream<Streaming>` stops the queue with `VIDIOC_STREAMOFF`.
+pub struct Streaming {
+	/// Present until [`Stream::stop`] succeeds, so drop runs `STREAMOFF` at most once.
+	handle: Option<Arc<Handle>>,
+	buf_type: Type,
+	/// Index of the buffer userspace currently holds from the previous dequeue,
+	/// which the next [`Stream::next_frame`] queues back first. `None` before the first
+	/// dequeue or after a timed-out dequeue.
+	held: Option<usize>,
+}
+
+impl Streaming {
+	fn disarm(mut self) {
+		self.handle = None;
+	}
+}
+
+impl Drop for Streaming {
+	fn drop(&mut self) {
+		if let Some(handle) = self.handle.take() {
+			// Fails once the device is gone (ENODEV), which stops the queue anyway.
+			let _ = streamoff(&handle, self.buf_type);
+		}
+	}
+}
+
+impl sealed::Sealed for Streaming {}
+impl StreamState for Streaming {}
+
+fn streamoff(handle: &Handle, buf_type: Type) -> io::Result<()> {
+	let mut typ = buf_type as u32;
+	// SAFETY: the fd is open while `handle` lives, and STREAMOFF reads one
+	// buffer type.
+	unsafe {
+		v4l2::ioctl(
+			handle.fd(),
+			v4l2::vidioc::VIDIOC_STREAMOFF,
+			&mut typ as *mut _ as *mut std::os::raw::c_void,
+		)
+	}
+}
+
+/// A queue of memory-mapped buffers that the driver fills with frames.
+///
+/// The stream holds its own [`Handle`], so it may outlive the [`Device`] it was
+/// opened on. It owns its buffers: dropping it in either state stops the queue
+/// if streaming, unmaps every buffer, and asks the driver to free them.
+///
+/// A [`Device`] holds at most one stream per queue: a second
+/// [`with_buffers`](Stream::with_buffers) for the same [`Type`] fails until the
+/// first drops.
+///
+/// ```compile_fail,E0599
+/// # use kodecs_v4l::io::mmap::{Stopped, Stream};
+/// fn cannot_read_when_stopped(mut stream: Stream<Stopped>) {
+///     let _ = stream.next_frame();
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use kodecs_v4l::io::mmap::{Stream, Streaming};
+/// fn cannot_start_when_streaming(stream: Stream<Streaming>) {
+///     let _ = stream.start();
+/// }
+/// ```
+pub struct Stream<S: StreamState = Stopped> {
+	state: S,
+	inner: Box<StreamInner>,
+}
+
+struct StreamInner {
 	handle: Arc<Handle>,
 	arena: Arena,
-	arena_index: usize,
 	buf_type: Type,
 	metadata: Metadata,
 	timeout: Option<i32>,
-	state: State,
 }
 
-impl Stream {
-	/// Allocates memory-mapped capture buffers on the device.
+impl<S: StreamState> Stream<S> {
+	/// Sets how long [`Stream<Streaming>::next_frame`](Stream::next_frame) waits for a frame,
+	/// saturating at `poll`'s longest wait.
+	pub fn set_timeout(&mut self, duration: Duration) {
+		self.inner.timeout = Some(i32::try_from(duration.as_millis()).unwrap_or(i32::MAX));
+	}
+
+	fn queue(&mut self, index: usize) -> io::Result<()> {
+		let mut v4l2_buf = v4l2_buffer {
+			index: index as u32,
+			..super::buffer_desc(self.inner.buf_type)
+		};
+
+		// SAFETY: the fd is open while `inner` lives, and QBUF reads and writes
+		// one single-planar `v4l2_buffer`, which holds no pointers to pass.
+		unsafe {
+			v4l2::ioctl(
+				self.inner.handle.fd(),
+				v4l2::vidioc::VIDIOC_QBUF,
+				&mut v4l2_buf as *mut _ as *mut std::os::raw::c_void,
+			)?;
+		}
+
+		Ok(())
+	}
+}
+
+impl Stream<Stopped> {
+	/// Asks the driver for `buf_count` buffers of `buf_type` and maps each one.
+	///
+	/// The driver may grant more or fewer than `buf_count`; none at all fails
+	/// with [`io::ErrorKind::InvalidInput`]. `buf_type` must be a single-planar
+	/// [`Type`]: a multi-planar one fails, as no plane array is passed. A
+	/// queue that another stream on `dev` holds fails with
+	/// [`io::ErrorKind::ResourceBusy`].
 	pub fn with_buffers(dev: &Device, buf_type: Type, buf_count: u32) -> io::Result<Self> {
-		let mut arena = Arena::new(dev.handle(), buf_type);
+		let mut arena = Arena::new(&dev.handle, buf_type)?;
 		if arena.allocate(buf_count)? == 0 {
 			return Err(io::Error::new(
 				io::ErrorKind::InvalidInput,
@@ -35,111 +149,112 @@ impl Stream {
 		}
 
 		Ok(Stream {
-			handle: dev.handle(),
-			arena,
-			arena_index: 0,
-			buf_type,
-			metadata: Metadata::default(),
-			timeout: None,
-			state: State::Stopped,
+			state: Stopped,
+			inner: Box::new(StreamInner {
+				handle: dev.handle(),
+				arena,
+				buf_type,
+				metadata: Metadata::default(),
+				timeout: None,
+			}),
 		})
 	}
 
-	/// Sets how long `next` waits for a frame, saturating at `poll`'s longest wait.
-	pub fn set_timeout(&mut self, duration: Duration) {
-		self.timeout = Some(i32::try_from(duration.as_millis()).unwrap_or(i32::MAX));
-	}
-
-	fn buffer_desc(&self) -> v4l2_buffer {
-		v4l2_buffer {
-			type_: self.buf_type as u32,
-			memory: Memory::Mmap as u32,
-			..unsafe { mem::zeroed() }
+	/// Queues every allocated buffer and starts streaming (`VIDIOC_STREAMON`).
+	///
+	/// A start that fails partway calls `VIDIOC_STREAMOFF` to reclaim what it
+	/// queued and hands the [`Stopped`] stream back with the error so callers
+	/// can retry cleanly.
+	pub fn start(mut self) -> Result<Stream<Streaming>, (io::Error, Self)> {
+		let started = (0..self.inner.arena.len())
+			.try_for_each(|index| self.queue(index))
+			.and_then(|()| {
+				let mut typ = self.inner.buf_type as u32;
+				// SAFETY: the fd is open while `inner` lives, and STREAMON reads
+				// one buffer type.
+				unsafe {
+					v4l2::ioctl(
+						self.inner.handle.fd(),
+						v4l2::vidioc::VIDIOC_STREAMON,
+						&mut typ as *mut _ as *mut std::os::raw::c_void,
+					)
+				}
+			});
+		if let Err(err) = started {
+			// The start's error is the one the caller needs; STREAMOFF reclaims any
+			// buffers queued before the failure even on a queue that never streamed.
+			let _ = streamoff(&self.inner.handle, self.inner.buf_type);
+			return Err((err, self));
 		}
+
+		let handle = Arc::clone(&self.inner.handle);
+		let buf_type = self.inner.buf_type;
+		Ok(Stream {
+			state: Streaming {
+				handle: Some(handle),
+				buf_type,
+				held: None,
+			},
+			inner: self.inner,
+		})
 	}
 }
 
-impl Drop for Stream {
-	fn drop(&mut self) {
-		// Fails once the device is gone (ENODEV), which stops the queue anyway.
-		let _ = self.stop();
-	}
-}
-
-impl StreamTrait for Stream {
-	type Item = [u8];
-
-	fn start(&mut self) -> io::Result<()> {
-		unsafe {
-			let mut typ = self.buf_type as u32;
-			v4l2::ioctl(
-				self.handle.fd(),
-				v4l2::vidioc::VIDIOC_STREAMON,
-				&mut typ as *mut _ as *mut std::os::raw::c_void,
-			)?;
+impl Stream<Streaming> {
+	/// Stops streaming (`VIDIOC_STREAMOFF`), returning the [`Stopped`] stream
+	/// with its allocated buffers intact.
+	pub fn stop(self) -> Result<Stream<Stopped>, (io::Error, Self)> {
+		if let Err(err) = streamoff(&self.inner.handle, self.inner.buf_type) {
+			return Err((err, self));
 		}
-
-		// STREAMON on a streaming queue does nothing, and leaves a dequeued
-		// buffer with userspace.
-		if let State::Stopped = self.state {
-			self.state = State::Started;
-		}
-		Ok(())
+		let Self { state, inner } = self;
+		state.disarm();
+		Ok(Stream { state: Stopped, inner })
 	}
 
-	fn stop(&mut self) -> io::Result<()> {
-		unsafe {
-			let mut typ = self.buf_type as u32;
-			v4l2::ioctl(
-				self.handle.fd(),
-				v4l2::vidioc::VIDIOC_STREAMOFF,
-				&mut typ as *mut _ as *mut std::os::raw::c_void,
-			)?;
+	/// Waits for the next frame, first handing the previous frame's buffer
+	/// back to the driver.
+	///
+	/// The returned slice is the whole mapped buffer; its first
+	/// [`bytesused`](Metadata::bytesused) bytes hold the frame. It borrows the
+	/// stream, so it lives only until the next call, when the driver may
+	/// overwrite it: copy out what you keep.
+	///
+	/// The wait lasts as long as [`set_timeout`](Stream::set_timeout) allows,
+	/// forever by default; one that runs out fails with
+	/// [`io::ErrorKind::TimedOut`] and can be retried.
+	///
+	/// An [`io::ErrorKind::InvalidData`] error means the driver dequeued a
+	/// buffer index it never granted; that buffer leaves rotation, so restart
+	/// the stream.
+	pub fn next_frame(&mut self) -> io::Result<(&[u8], &Metadata)> {
+		if let Some(index) = self.state.held {
+			// After a timed-out dequeue the driver already holds every buffer, and
+			// queueing one twice fails with EINVAL.
+			self.queue(index)?;
+			self.state.held = None;
 		}
 
-		self.state = State::Stopped;
-		Ok(())
-	}
-}
+		let mut v4l2_buf = super::buffer_desc(self.inner.buf_type);
 
-impl<'b> CaptureStream<'b> for Stream {
-	fn queue(&mut self, index: usize) -> io::Result<()> {
-		let mut v4l2_buf = v4l2_buffer {
-			index: index as u32,
-			..self.buffer_desc()
-		};
-
-		unsafe {
-			v4l2::ioctl(
-				self.handle.fd(),
-				v4l2::vidioc::VIDIOC_QBUF,
-				&mut v4l2_buf as *mut _ as *mut std::os::raw::c_void,
-			)?;
-		}
-
-		Ok(())
-	}
-
-	fn dequeue(&mut self) -> io::Result<usize> {
-		let mut v4l2_buf = self.buffer_desc();
-
-		if self.handle.poll(libc::POLLIN, self.timeout.unwrap_or(-1))? == 0 {
+		if self.inner.handle.poll(libc::POLLIN, self.inner.timeout.unwrap_or(-1))? == 0 {
 			return Err(io::Error::new(io::ErrorKind::TimedOut, "VIDIOC_DQBUF"));
 		}
 
+		// SAFETY: as for QBUF, and DQBUF writes the dequeued buffer's fields back.
 		unsafe {
 			v4l2::ioctl(
-				self.handle.fd(),
+				self.inner.handle.fd(),
 				v4l2::vidioc::VIDIOC_DQBUF,
 				&mut v4l2_buf as *mut _ as *mut std::os::raw::c_void,
 			)?;
 		}
-		self.arena_index = v4l2_buf.index as usize;
-		if let State::Streaming { held } = &mut self.state {
-			*held = true;
-		}
+		let inner = &mut *self.inner;
+		// Checked before holding it, so a bad index is never queued back.
+		let buf = inner.arena.get(v4l2_buf.index)?;
+		self.state.held = Some(v4l2_buf.index as usize);
 
-		self.metadata = Metadata {
+		inner.metadata = Metadata {
 			bytesused: v4l2_buf.bytesused,
 			flags: v4l2_buf.flags.into(),
 			field: v4l2_buf.field,
@@ -150,95 +265,9 @@ impl<'b> CaptureStream<'b> for Stream {
 			sequence: v4l2_buf.sequence,
 		};
 
-		Ok(self.arena_index)
-	}
-
-	fn next(&'b mut self) -> io::Result<(&'b Self::Item, &'b Metadata)> {
-		match self.state {
-			State::Stopped | State::Started => {
-				// Hand the driver every buffer once per start, however it started. A
-				// start that fails partway hands back what it queued, which STREAMOFF
-				// does even on a queue that never streamed, so the next call starts
-				// from the same place rather than queueing a buffer twice.
-				let started = (0..self.arena.len())
-					.try_for_each(|index| CaptureStream::queue(self, index))
-					.and_then(|()| self.start());
-				if let Err(err) = started {
-					// The start's error is the one the caller needs; a STREAMOFF that
-					// also fails leaves buffers queued, which the retry reports.
-					let _ = self.stop();
-					return Err(err);
-				}
-				self.state = State::Streaming { held: false };
-			}
-			State::Streaming { held: true } => {
-				// After a timed-out dequeue the driver already holds every buffer, and
-				// queueing one twice fails with EINVAL.
-				CaptureStream::queue(self, self.arena_index)?;
-				self.state = State::Streaming { held: false };
-			}
-			State::Streaming { held: false } => {}
-		}
-
-		let index = CaptureStream::dequeue(self)?;
-		Ok((self.arena.get(index), &self.metadata))
+		Ok((buf, &inner.metadata))
 	}
 }
 
 #[cfg(test)]
-mod tests {
-	use std::time::Duration;
-
-	use super::*;
-
-	/// Against the kernel's `vivid` virtual driver, which nightly loads with
-	/// `modprobe vivid`; run with `just v4l2`.
-	mod vivid {
-		use super::*;
-
-		const FRAMES: usize = 8;
-
-		fn stream(device: &Device, buf_type: Type) -> Stream {
-			let mut stream = Stream::with_buffers(device, buf_type, 4).expect("allocate buffers");
-			stream.set_timeout(Duration::from_secs(2));
-			stream
-		}
-
-		fn capture(stream: &mut Stream) {
-			for _ in 0..FRAMES {
-				let (buf, meta) = CaptureStream::next(stream).expect("capture a frame");
-				assert!(meta.bytesused > 0 && buf.len() >= meta.bytesused as usize);
-			}
-		}
-
-		#[test]
-		#[ignore = "requires the vivid kernel module (`sudo modprobe vivid`)"]
-		fn capture_streams_however_it_starts() {
-			let device = crate::io::vivid_node();
-			let mut stream = stream(&device, Type::VideoCapture);
-			capture(&mut stream);
-			stream.stop().expect("stop");
-			stream.start().expect("start");
-			capture(&mut stream);
-		}
-
-		/// A wait shorter than a frame makes most dequeues fail; a retry must
-		/// neither queue a buffer twice (EINVAL) nor lose one.
-		#[test]
-		#[ignore = "requires the vivid kernel module (`sudo modprobe vivid`)"]
-		fn capture_retries_a_timed_out_dequeue() {
-			let device = crate::io::vivid_node();
-			let mut stream = stream(&device, Type::VideoCapture);
-			stream.set_timeout(Duration::from_millis(1));
-			let (mut frames, mut timeouts) = (0, 0);
-			while frames < FRAMES {
-				match CaptureStream::next(&mut stream) {
-					Ok(_) => frames += 1,
-					Err(err) if err.kind() == io::ErrorKind::TimedOut => timeouts += 1,
-					Err(err) => panic!("after {frames} frames and {timeouts} timeouts: {err}"),
-				}
-			}
-			assert!(timeouts > 0, "no dequeue timed out, so no retry was exercised");
-		}
-	}
-}
+mod test;

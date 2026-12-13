@@ -4,12 +4,12 @@ use std::ffi::{c_int, c_void};
 use std::ptr::{null_mut, slice_from_raw_parts};
 
 use openh264_sys2::{
-	CAMERA_VIDEO_REAL_TIME, CONSTANT_ID, ENCODER_OPTION_TRACE_LEVEL, ISVCEncoder, RC_BITRATE_MODE, SEncParamExt,
-	SFrameBSInfo, SM_FIXEDSLCNUM_SLICE, SM_SINGLE_SLICE, SSourcePicture, WELS_LOG_QUIET, videoFormatI420,
+	CAMERA_VIDEO_REAL_TIME, CONSTANT_ID, ENCODER_OPTION_TRACE_LEVEL, ISVCEncoder, RC_BITRATE_MODE, RC_OFF_MODE,
+	SEncParamExt, SFrameBSInfo, SM_FIXEDSLCNUM_SLICE, SM_SINGLE_SLICE, SSourcePicture, WELS_LOG_QUIET, videoFormatI420,
 	videoFrameTypeInvalid, videoFrameTypeSkip,
 };
 
-use kodecs_h264_harness::encode::{Chunk, Settings};
+use kodecs_h264_harness::encode::{Chunk, Rate, Settings};
 use kodecs_h264_harness::{Error, Picture, Result};
 
 use super::library;
@@ -71,7 +71,6 @@ impl Encoder {
 		}
 		let (num, den) = settings.fps;
 		let fps = num as f32 / den as f32;
-		let bitrate = int(settings.bitrate as usize)?;
 		// OpenH264 clamps its threads to MAX_THREADS_NUM, so more would code that many slices on four.
 		if settings.threads > MAX_THREADS {
 			return Err(Error::Unsupported(format!(
@@ -83,22 +82,15 @@ impl Encoder {
 		params.iUsageType = CAMERA_VIDEO_REAL_TIME;
 		params.iPicWidth = int(settings.width)?;
 		params.iPicHeight = int(settings.height)?;
-		params.iRCMode = RC_BITRATE_MODE;
-		params.iTargetBitrate = bitrate;
-		params.iMaxBitrate = bitrate;
 		params.fMaxFrameRate = fps;
 		params.iTemporalLayerNum = 1;
 		params.iSpatialLayerNum = 1;
-		// No IDR after the first, at a period or a scene cut, and every frame coded: a skipped frame
-		// would leave its picture out.
-		params.uiIntraPeriod = 0;
+		// No IDR after the first, at a period or a scene cut, unless every picture is to be intra,
+		// and every frame coded: a skipped frame would leave its picture out.
+		params.uiIntraPeriod = u32::from(settings.intra);
 		params.bEnableSceneChangeDetect = false;
 		params.bEnableFrameSkip = false;
 		params.eSpsPpsIdStrategy = CONSTANT_ID;
-		// H.264's whole QP range, as x264 has by default: given none, OpenH264 caps QP at 42, so
-		// it overshoots low bitrates. It raises the minimum to its own floor.
-		params.iMinQp = 1;
-		params.iMaxQp = 51;
 		params.iMultipleThreadIdc = threads;
 		// Load balancing moves slice boundaries by how long each thread took, which differs run to run.
 		params.bUseLoadBalancing = false;
@@ -106,8 +98,28 @@ impl Encoder {
 		layer.iVideoWidth = params.iPicWidth;
 		layer.iVideoHeight = params.iPicHeight;
 		layer.fFrameRate = fps;
-		layer.iSpatialBitrate = bitrate;
-		layer.iMaxSpatialBitrate = bitrate;
+		match settings.rate {
+			Rate::Bitrate(bitrate) => {
+				let bitrate = int(bitrate as usize)?;
+				params.iRCMode = RC_BITRATE_MODE;
+				params.iTargetBitrate = bitrate;
+				params.iMaxBitrate = bitrate;
+				layer.iSpatialBitrate = bitrate;
+				layer.iMaxSpatialBitrate = bitrate;
+				// H.264's whole QP range, as x264 has by default: given none, OpenH264 caps QP at
+				// 42, so it overshoots low bitrates. It raises the minimum to its own floor.
+				params.iMinQp = 1;
+				params.iMaxQp = 51;
+			}
+			Rate::Qp(qp) => {
+				params.iRCMode = RC_OFF_MODE;
+				layer.iDLayerQp = qp.into();
+				params.iMinQp = qp.into();
+				params.iMaxQp = qp.into();
+				// Every macroblock at the QP, as x264 codes them without rate control.
+				params.bEnableAdaptiveQuant = false;
+			}
+		}
 		if threads > 1 {
 			layer.sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
 			layer.sSliceArgument.uiSliceNum = u32::from(threads);
@@ -130,7 +142,7 @@ impl Encoder {
 }
 
 impl kodecs_h264_harness::Encoder for Encoder {
-	fn send(&mut self, frame: &Picture<'_>) -> Result<()> {
+	fn send(&mut self, frame: &Picture<'_>, key: bool) -> Result<()> {
 		let Settings { width, height, fps, .. } = self.settings;
 		if (frame.width, frame.height) != (width, height) {
 			return Err(Error::Unsupported(format!(
@@ -151,6 +163,18 @@ impl kodecs_h264_harness::Encoder for Encoder {
 			source.pData[index] = plane.data.as_ptr().cast_mut();
 			source.iStride[index] =
 				c_int::try_from(plane.stride).map_err(|_| Error::Unsupported("a stride over 2 GiB".into()))?;
+		}
+		if key {
+			// SAFETY: library() checks OpenH264 2.7.0. WelsCreateSVCEncoder returns the
+			// C++ object directly. Its codec_api.h virtual method takes an int layer ID
+			// after bIDR, omitted in the C declaration that openh264-sys2 binds.
+			type ForceIntraFrame = unsafe extern "C" fn(*mut ISVCEncoder, bool, c_int) -> c_int;
+			let force: ForceIntraFrame = unsafe { std::mem::transmute(self.vtable().ForceIntraFrame.unwrap()) };
+			// SAFETY: the initialized encoder is exclusively borrowed, and -1 selects all layers.
+			let forced = unsafe { force(self.encoder, true, -1) };
+			if forced != 0 {
+				return Err(fail("OpenH264 refused the IDR request", forced));
+			}
 		}
 		let mut info = SFrameBSInfo::default();
 		self.ready = None;

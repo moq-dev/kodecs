@@ -8,47 +8,67 @@ use std::{
 pub use crate::packet::control::{CoreRejectReason, RejectReason, ServerRejectReason};
 
 // See https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-00#appendix-B
+/// Ordered stream ID entries. Parsing requires a `#!::` prefix and comma-separated `key=value` pairs.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AccessControlList(pub Vec<AccessControlEntry>);
 
+/// One stream ID entry, split at the first equals sign.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AccessControlEntry {
+	/// Field name, including any application-defined key.
 	pub key: String,
+	/// Text after the first equals sign, possibly empty.
 	pub value: String,
 }
 
+/// Purpose advertised by the stream ID's `t` field.
 #[non_exhaustive]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ConnectionType {
+	/// Live media stream.
 	Stream,
+	/// File transfer request. Parsing the ID does not enable file mode.
 	File,
+	/// Authentication request.
 	Auth,
 }
 
+/// Direction requested by the caller in the `m` field.
 #[non_exhaustive]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum ConnectionMode {
+	/// Receive a resource from the listener.
 	Request,
+	/// Send a resource to the listener.
 	Publish,
+	/// Send and receive on the same connection.
 	Bidirectional,
 }
 
+/// A recognized stream ID entry. Conversion fails for unknown keys or type and mode values.
 #[derive(Debug, Clone)]
 pub enum StandardAccessControlEntry {
+	/// Caller identity (`u`).
 	UserName(String),
+	/// Requested resource (`r`).
 	ResourceName(String),
+	/// Virtual host (`h`).
 	HostName(String),
+	/// Application session identifier (`s`).
 	SessionId(String),
+	/// Connection purpose (`t`).
 	Type(ConnectionType),
+	/// Requested direction (`m`).
 	Mode(ConnectionMode),
 }
 
+/// Syntax error parsing a stream ID list or one of its entries.
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ParseAccessControlEntryError {
-	/// key was found with no value
+	/// An entry lacks an equals sign.
 	NoValue,
-	/// doesn't start with #!::
+	/// The stream ID lacks the `#!::` prefix.
 	WrongStart,
 }
 
@@ -105,51 +125,40 @@ impl FromStr for AccessControlEntry {
 	}
 }
 
-impl Display for ConnectionType {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		match self {
-			ConnectionType::Stream => write!(f, "stream"),
-			ConnectionType::File => write!(f, "file"),
-			ConnectionType::Auth => write!(f, "auth"),
+macro_rules! string_enum {
+	($ty:ident { $($variant:ident => $text:literal),* $(,)? }) => {
+		impl Display for $ty {
+			fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+				match self {
+					$(Self::$variant => f.write_str($text),)*
+				}
+			}
 		}
-	}
+
+		impl FromStr for $ty {
+			type Err = ();
+
+			fn from_str(s: &str) -> Result<Self, Self::Err> {
+				match s {
+					$($text => Ok(Self::$variant),)*
+					_ => Err(()),
+				}
+			}
+		}
+	};
 }
 
-impl FromStr for ConnectionType {
-	type Err = ();
+string_enum!(ConnectionType {
+	Stream => "stream",
+	File => "file",
+	Auth => "auth",
+});
 
-	fn from_str(s: &str) -> Result<Self, Self::Err> {
-		match s {
-			"stream" => Ok(ConnectionType::Stream),
-			"file" => Ok(ConnectionType::File),
-			"auth" => Ok(ConnectionType::Auth),
-			_ => Err(()),
-		}
-	}
-}
-
-impl Display for ConnectionMode {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		match self {
-			ConnectionMode::Request => write!(f, "request"),
-			ConnectionMode::Publish => write!(f, "publish"),
-			ConnectionMode::Bidirectional => write!(f, "bidirectional"),
-		}
-	}
-}
-
-impl FromStr for ConnectionMode {
-	type Err = ();
-
-	fn from_str(s: &str) -> Result<Self, Self::Err> {
-		match s {
-			"request" => Ok(ConnectionMode::Request),
-			"publish" => Ok(ConnectionMode::Publish),
-			"bidirectional" => Ok(ConnectionMode::Bidirectional),
-			_ => Err(()),
-		}
-	}
-}
+string_enum!(ConnectionMode {
+	Request => "request",
+	Publish => "publish",
+	Bidirectional => "bidirectional",
+});
 
 impl TryFrom<AccessControlEntry> for StandardAccessControlEntry {
 	type Error = ();

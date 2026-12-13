@@ -4,3 +4,6 @@ result
 
 # Agent scratch
 /.tmp/
+
+# Core dumps from crashed tests
+vgcore.*

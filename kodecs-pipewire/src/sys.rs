@@ -356,11 +356,31 @@ pub struct pw_core_info {
 	pub change_mask: u64,
 	pub props: *mut spa_dict,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_core_info"][::std::mem::size_of::<pw_core_info>() - 56usize];
+	["Alignment of pw_core_info"][::std::mem::align_of::<pw_core_info>() - 8usize];
+	["Offset of field: pw_core_info::id"][::std::mem::offset_of!(pw_core_info, id) - 0usize];
+	["Offset of field: pw_core_info::cookie"][::std::mem::offset_of!(pw_core_info, cookie) - 4usize];
+	["Offset of field: pw_core_info::user_name"][::std::mem::offset_of!(pw_core_info, user_name) - 8usize];
+	["Offset of field: pw_core_info::host_name"][::std::mem::offset_of!(pw_core_info, host_name) - 16usize];
+	["Offset of field: pw_core_info::version"][::std::mem::offset_of!(pw_core_info, version) - 24usize];
+	["Offset of field: pw_core_info::name"][::std::mem::offset_of!(pw_core_info, name) - 32usize];
+	["Offset of field: pw_core_info::change_mask"][::std::mem::offset_of!(pw_core_info, change_mask) - 40usize];
+	["Offset of field: pw_core_info::props"][::std::mem::offset_of!(pw_core_info, props) - 48usize];
+};
 #[repr(C)]
 pub struct pw_properties {
 	pub dict: spa_dict,
 	pub flags: u32,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_properties"][::std::mem::size_of::<pw_properties>() - 24usize];
+	["Alignment of pw_properties"][::std::mem::align_of::<pw_properties>() - 8usize];
+	["Offset of field: pw_properties::dict"][::std::mem::offset_of!(pw_properties, dict) - 0usize];
+	["Offset of field: pw_properties::flags"][::std::mem::offset_of!(pw_properties, flags) - 16usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_core_events {
@@ -398,6 +418,21 @@ pub struct pw_core_events {
 		unsafe extern "C" fn(data: *mut ::std::os::raw::c_void, id: u32, global_id: u32, props: *const spa_dict),
 	>,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_core_events"][::std::mem::size_of::<pw_core_events>() - 80usize];
+	["Alignment of pw_core_events"][::std::mem::align_of::<pw_core_events>() - 8usize];
+	["Offset of field: pw_core_events::version"][::std::mem::offset_of!(pw_core_events, version) - 0usize];
+	["Offset of field: pw_core_events::info"][::std::mem::offset_of!(pw_core_events, info) - 8usize];
+	["Offset of field: pw_core_events::done"][::std::mem::offset_of!(pw_core_events, done) - 16usize];
+	["Offset of field: pw_core_events::ping"][::std::mem::offset_of!(pw_core_events, ping) - 24usize];
+	["Offset of field: pw_core_events::error"][::std::mem::offset_of!(pw_core_events, error) - 32usize];
+	["Offset of field: pw_core_events::remove_id"][::std::mem::offset_of!(pw_core_events, remove_id) - 40usize];
+	["Offset of field: pw_core_events::bound_id"][::std::mem::offset_of!(pw_core_events, bound_id) - 48usize];
+	["Offset of field: pw_core_events::add_mem"][::std::mem::offset_of!(pw_core_events, add_mem) - 56usize];
+	["Offset of field: pw_core_events::remove_mem"][::std::mem::offset_of!(pw_core_events, remove_mem) - 64usize];
+	["Offset of field: pw_core_events::bound_props"][::std::mem::offset_of!(pw_core_events, bound_props) - 72usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_core_methods {
@@ -460,6 +495,21 @@ pub struct pw_core_methods {
 		) -> ::std::os::raw::c_int,
 	>,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_core_methods"][::std::mem::size_of::<pw_core_methods>() - 72usize];
+	["Alignment of pw_core_methods"][::std::mem::align_of::<pw_core_methods>() - 8usize];
+	["Offset of field: pw_core_methods::version"][::std::mem::offset_of!(pw_core_methods, version) - 0usize];
+	["Offset of field: pw_core_methods::add_listener"][::std::mem::offset_of!(pw_core_methods, add_listener) - 8usize];
+	["Offset of field: pw_core_methods::hello"][::std::mem::offset_of!(pw_core_methods, hello) - 16usize];
+	["Offset of field: pw_core_methods::sync"][::std::mem::offset_of!(pw_core_methods, sync) - 24usize];
+	["Offset of field: pw_core_methods::pong"][::std::mem::offset_of!(pw_core_methods, pong) - 32usize];
+	["Offset of field: pw_core_methods::error"][::std::mem::offset_of!(pw_core_methods, error) - 40usize];
+	["Offset of field: pw_core_methods::get_registry"][::std::mem::offset_of!(pw_core_methods, get_registry) - 48usize];
+	["Offset of field: pw_core_methods::create_object"]
+		[::std::mem::offset_of!(pw_core_methods, create_object) - 56usize];
+	["Offset of field: pw_core_methods::destroy"][::std::mem::offset_of!(pw_core_methods, destroy) - 64usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_registry_events {
@@ -476,6 +526,15 @@ pub struct pw_registry_events {
 	>,
 	pub global_remove: ::std::option::Option<unsafe extern "C" fn(data: *mut ::std::os::raw::c_void, id: u32)>,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_registry_events"][::std::mem::size_of::<pw_registry_events>() - 24usize];
+	["Alignment of pw_registry_events"][::std::mem::align_of::<pw_registry_events>() - 8usize];
+	["Offset of field: pw_registry_events::version"][::std::mem::offset_of!(pw_registry_events, version) - 0usize];
+	["Offset of field: pw_registry_events::global"][::std::mem::offset_of!(pw_registry_events, global) - 8usize];
+	["Offset of field: pw_registry_events::global_remove"]
+		[::std::mem::offset_of!(pw_registry_events, global_remove) - 16usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_registry_methods {
@@ -501,6 +560,16 @@ pub struct pw_registry_methods {
 		unsafe extern "C" fn(object: *mut ::std::os::raw::c_void, id: u32) -> ::std::os::raw::c_int,
 	>,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_registry_methods"][::std::mem::size_of::<pw_registry_methods>() - 32usize];
+	["Alignment of pw_registry_methods"][::std::mem::align_of::<pw_registry_methods>() - 8usize];
+	["Offset of field: pw_registry_methods::version"][::std::mem::offset_of!(pw_registry_methods, version) - 0usize];
+	["Offset of field: pw_registry_methods::add_listener"]
+		[::std::mem::offset_of!(pw_registry_methods, add_listener) - 8usize];
+	["Offset of field: pw_registry_methods::bind"][::std::mem::offset_of!(pw_registry_methods, bind) - 16usize];
+	["Offset of field: pw_registry_methods::destroy"][::std::mem::offset_of!(pw_registry_methods, destroy) - 24usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_loop {
@@ -510,6 +579,16 @@ pub struct pw_loop {
 	pub utils: *mut spa_loop_utils,
 	pub name: *const ::std::os::raw::c_char,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_loop"][::std::mem::size_of::<pw_loop>() - 40usize];
+	["Alignment of pw_loop"][::std::mem::align_of::<pw_loop>() - 8usize];
+	["Offset of field: pw_loop::system"][::std::mem::offset_of!(pw_loop, system) - 0usize];
+	["Offset of field: pw_loop::loop_"][::std::mem::offset_of!(pw_loop, loop_) - 8usize];
+	["Offset of field: pw_loop::control"][::std::mem::offset_of!(pw_loop, control) - 16usize];
+	["Offset of field: pw_loop::utils"][::std::mem::offset_of!(pw_loop, utils) - 24usize];
+	["Offset of field: pw_loop::name"][::std::mem::offset_of!(pw_loop, name) - 32usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_proxy_events {
@@ -531,12 +610,31 @@ pub struct pw_proxy_events {
 		unsafe extern "C" fn(data: *mut ::std::os::raw::c_void, global_id: u32, props: *const spa_dict),
 	>,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_proxy_events"][::std::mem::size_of::<pw_proxy_events>() - 56usize];
+	["Alignment of pw_proxy_events"][::std::mem::align_of::<pw_proxy_events>() - 8usize];
+	["Offset of field: pw_proxy_events::version"][::std::mem::offset_of!(pw_proxy_events, version) - 0usize];
+	["Offset of field: pw_proxy_events::destroy"][::std::mem::offset_of!(pw_proxy_events, destroy) - 8usize];
+	["Offset of field: pw_proxy_events::bound"][::std::mem::offset_of!(pw_proxy_events, bound) - 16usize];
+	["Offset of field: pw_proxy_events::removed"][::std::mem::offset_of!(pw_proxy_events, removed) - 24usize];
+	["Offset of field: pw_proxy_events::done"][::std::mem::offset_of!(pw_proxy_events, done) - 32usize];
+	["Offset of field: pw_proxy_events::error"][::std::mem::offset_of!(pw_proxy_events, error) - 40usize];
+	["Offset of field: pw_proxy_events::bound_props"][::std::mem::offset_of!(pw_proxy_events, bound_props) - 48usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_permission {
 	pub id: u32,
 	pub permissions: u32,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_permission"][::std::mem::size_of::<pw_permission>() - 8usize];
+	["Alignment of pw_permission"][::std::mem::align_of::<pw_permission>() - 4usize];
+	["Offset of field: pw_permission::id"][::std::mem::offset_of!(pw_permission, id) - 0usize];
+	["Offset of field: pw_permission::permissions"][::std::mem::offset_of!(pw_permission, permissions) - 4usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_main_loop {
@@ -570,6 +668,23 @@ pub struct pw_node_info {
 	pub params: *mut spa_param_info,
 	pub n_params: u32,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_node_info"][::std::mem::size_of::<pw_node_info>() - 72usize];
+	["Alignment of pw_node_info"][::std::mem::align_of::<pw_node_info>() - 8usize];
+	["Offset of field: pw_node_info::id"][::std::mem::offset_of!(pw_node_info, id) - 0usize];
+	["Offset of field: pw_node_info::max_input_ports"][::std::mem::offset_of!(pw_node_info, max_input_ports) - 4usize];
+	["Offset of field: pw_node_info::max_output_ports"]
+		[::std::mem::offset_of!(pw_node_info, max_output_ports) - 8usize];
+	["Offset of field: pw_node_info::change_mask"][::std::mem::offset_of!(pw_node_info, change_mask) - 16usize];
+	["Offset of field: pw_node_info::n_input_ports"][::std::mem::offset_of!(pw_node_info, n_input_ports) - 24usize];
+	["Offset of field: pw_node_info::n_output_ports"][::std::mem::offset_of!(pw_node_info, n_output_ports) - 28usize];
+	["Offset of field: pw_node_info::state"][::std::mem::offset_of!(pw_node_info, state) - 32usize];
+	["Offset of field: pw_node_info::error"][::std::mem::offset_of!(pw_node_info, error) - 40usize];
+	["Offset of field: pw_node_info::props"][::std::mem::offset_of!(pw_node_info, props) - 48usize];
+	["Offset of field: pw_node_info::params"][::std::mem::offset_of!(pw_node_info, params) - 56usize];
+	["Offset of field: pw_node_info::n_params"][::std::mem::offset_of!(pw_node_info, n_params) - 64usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_node_events {
@@ -586,6 +701,14 @@ pub struct pw_node_events {
 		),
 	>,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_node_events"][::std::mem::size_of::<pw_node_events>() - 24usize];
+	["Alignment of pw_node_events"][::std::mem::align_of::<pw_node_events>() - 8usize];
+	["Offset of field: pw_node_events::version"][::std::mem::offset_of!(pw_node_events, version) - 0usize];
+	["Offset of field: pw_node_events::info"][::std::mem::offset_of!(pw_node_events, info) - 8usize];
+	["Offset of field: pw_node_events::param"][::std::mem::offset_of!(pw_node_events, param) - 16usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_node_methods {
@@ -623,6 +746,18 @@ pub struct pw_node_methods {
 		unsafe extern "C" fn(object: *mut ::std::os::raw::c_void, command: *const spa_command) -> ::std::os::raw::c_int,
 	>,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_node_methods"][::std::mem::size_of::<pw_node_methods>() - 48usize];
+	["Alignment of pw_node_methods"][::std::mem::align_of::<pw_node_methods>() - 8usize];
+	["Offset of field: pw_node_methods::version"][::std::mem::offset_of!(pw_node_methods, version) - 0usize];
+	["Offset of field: pw_node_methods::add_listener"][::std::mem::offset_of!(pw_node_methods, add_listener) - 8usize];
+	["Offset of field: pw_node_methods::subscribe_params"]
+		[::std::mem::offset_of!(pw_node_methods, subscribe_params) - 16usize];
+	["Offset of field: pw_node_methods::enum_params"][::std::mem::offset_of!(pw_node_methods, enum_params) - 24usize];
+	["Offset of field: pw_node_methods::set_param"][::std::mem::offset_of!(pw_node_methods, set_param) - 32usize];
+	["Offset of field: pw_node_methods::send_command"][::std::mem::offset_of!(pw_node_methods, send_command) - 40usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_stream {
@@ -644,6 +779,16 @@ pub struct pw_buffer {
 	pub requested: u64,
 	pub time: u64,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_buffer"][::std::mem::size_of::<pw_buffer>() - 40usize];
+	["Alignment of pw_buffer"][::std::mem::align_of::<pw_buffer>() - 8usize];
+	["Offset of field: pw_buffer::buffer"][::std::mem::offset_of!(pw_buffer, buffer) - 0usize];
+	["Offset of field: pw_buffer::user_data"][::std::mem::offset_of!(pw_buffer, user_data) - 8usize];
+	["Offset of field: pw_buffer::size"][::std::mem::offset_of!(pw_buffer, size) - 16usize];
+	["Offset of field: pw_buffer::requested"][::std::mem::offset_of!(pw_buffer, requested) - 24usize];
+	["Offset of field: pw_buffer::time"][::std::mem::offset_of!(pw_buffer, time) - 32usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_stream_control {
@@ -656,6 +801,19 @@ pub struct pw_stream_control {
 	pub n_values: u32,
 	pub max_values: u32,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_stream_control"][::std::mem::size_of::<pw_stream_control>() - 40usize];
+	["Alignment of pw_stream_control"][::std::mem::align_of::<pw_stream_control>() - 8usize];
+	["Offset of field: pw_stream_control::name"][::std::mem::offset_of!(pw_stream_control, name) - 0usize];
+	["Offset of field: pw_stream_control::flags"][::std::mem::offset_of!(pw_stream_control, flags) - 8usize];
+	["Offset of field: pw_stream_control::def"][::std::mem::offset_of!(pw_stream_control, def) - 12usize];
+	["Offset of field: pw_stream_control::min"][::std::mem::offset_of!(pw_stream_control, min) - 16usize];
+	["Offset of field: pw_stream_control::max"][::std::mem::offset_of!(pw_stream_control, max) - 20usize];
+	["Offset of field: pw_stream_control::values"][::std::mem::offset_of!(pw_stream_control, values) - 24usize];
+	["Offset of field: pw_stream_control::n_values"][::std::mem::offset_of!(pw_stream_control, n_values) - 32usize];
+	["Offset of field: pw_stream_control::max_values"][::std::mem::offset_of!(pw_stream_control, max_values) - 36usize];
+};
 #[repr(C)]
 pub struct pw_time {
 	pub now: i64,
@@ -668,6 +826,20 @@ pub struct pw_time {
 	pub avail_buffers: u32,
 	pub size: u64,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_time"][::std::mem::size_of::<pw_time>() - 64usize];
+	["Alignment of pw_time"][::std::mem::align_of::<pw_time>() - 8usize];
+	["Offset of field: pw_time::now"][::std::mem::offset_of!(pw_time, now) - 0usize];
+	["Offset of field: pw_time::rate"][::std::mem::offset_of!(pw_time, rate) - 8usize];
+	["Offset of field: pw_time::ticks"][::std::mem::offset_of!(pw_time, ticks) - 16usize];
+	["Offset of field: pw_time::delay"][::std::mem::offset_of!(pw_time, delay) - 24usize];
+	["Offset of field: pw_time::queued"][::std::mem::offset_of!(pw_time, queued) - 32usize];
+	["Offset of field: pw_time::buffered"][::std::mem::offset_of!(pw_time, buffered) - 40usize];
+	["Offset of field: pw_time::queued_buffers"][::std::mem::offset_of!(pw_time, queued_buffers) - 48usize];
+	["Offset of field: pw_time::avail_buffers"][::std::mem::offset_of!(pw_time, avail_buffers) - 52usize];
+	["Offset of field: pw_time::size"][::std::mem::offset_of!(pw_time, size) - 56usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_stream_events {
@@ -699,6 +871,28 @@ pub struct pw_stream_events {
 		::std::option::Option<unsafe extern "C" fn(data: *mut ::std::os::raw::c_void, command: *const spa_command)>,
 	pub trigger_done: ::std::option::Option<unsafe extern "C" fn(data: *mut ::std::os::raw::c_void)>,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_stream_events"][::std::mem::size_of::<pw_stream_events>() - 96usize];
+	["Alignment of pw_stream_events"][::std::mem::align_of::<pw_stream_events>() - 8usize];
+	["Offset of field: pw_stream_events::version"][::std::mem::offset_of!(pw_stream_events, version) - 0usize];
+	["Offset of field: pw_stream_events::destroy"][::std::mem::offset_of!(pw_stream_events, destroy) - 8usize];
+	["Offset of field: pw_stream_events::state_changed"]
+		[::std::mem::offset_of!(pw_stream_events, state_changed) - 16usize];
+	["Offset of field: pw_stream_events::control_info"]
+		[::std::mem::offset_of!(pw_stream_events, control_info) - 24usize];
+	["Offset of field: pw_stream_events::io_changed"][::std::mem::offset_of!(pw_stream_events, io_changed) - 32usize];
+	["Offset of field: pw_stream_events::param_changed"]
+		[::std::mem::offset_of!(pw_stream_events, param_changed) - 40usize];
+	["Offset of field: pw_stream_events::add_buffer"][::std::mem::offset_of!(pw_stream_events, add_buffer) - 48usize];
+	["Offset of field: pw_stream_events::remove_buffer"]
+		[::std::mem::offset_of!(pw_stream_events, remove_buffer) - 56usize];
+	["Offset of field: pw_stream_events::process"][::std::mem::offset_of!(pw_stream_events, process) - 64usize];
+	["Offset of field: pw_stream_events::drained"][::std::mem::offset_of!(pw_stream_events, drained) - 72usize];
+	["Offset of field: pw_stream_events::command"][::std::mem::offset_of!(pw_stream_events, command) - 80usize];
+	["Offset of field: pw_stream_events::trigger_done"]
+		[::std::mem::offset_of!(pw_stream_events, trigger_done) - 88usize];
+};
 pub const PW_STREAM_FLAG_NONE: pw_stream_flags = 0;
 pub const PW_STREAM_FLAG_AUTOCONNECT: pw_stream_flags = 1;
 pub const PW_STREAM_FLAG_INACTIVE: pw_stream_flags = 2;
@@ -734,6 +928,13 @@ pub struct pw_metadata_events {
 		) -> ::std::os::raw::c_int,
 	>,
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_metadata_events"][::std::mem::size_of::<pw_metadata_events>() - 16usize];
+	["Alignment of pw_metadata_events"][::std::mem::align_of::<pw_metadata_events>() - 8usize];
+	["Offset of field: pw_metadata_events::version"][::std::mem::offset_of!(pw_metadata_events, version) - 0usize];
+	["Offset of field: pw_metadata_events::property"][::std::mem::offset_of!(pw_metadata_events, property) - 8usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct pw_metadata_methods {
@@ -758,7 +959,18 @@ pub struct pw_metadata_methods {
 	pub clear:
 		::std::option::Option<unsafe extern "C" fn(object: *mut ::std::os::raw::c_void) -> ::std::os::raw::c_int>,
 }
-pub struct Symbols {
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_metadata_methods"][::std::mem::size_of::<pw_metadata_methods>() - 32usize];
+	["Alignment of pw_metadata_methods"][::std::mem::align_of::<pw_metadata_methods>() - 8usize];
+	["Offset of field: pw_metadata_methods::version"][::std::mem::offset_of!(pw_metadata_methods, version) - 0usize];
+	["Offset of field: pw_metadata_methods::add_listener"]
+		[::std::mem::offset_of!(pw_metadata_methods, add_listener) - 8usize];
+	["Offset of field: pw_metadata_methods::set_property"]
+		[::std::mem::offset_of!(pw_metadata_methods, set_property) - 16usize];
+	["Offset of field: pw_metadata_methods::clear"][::std::mem::offset_of!(pw_metadata_methods, clear) - 24usize];
+};
+pub(crate) struct Symbols {
 	__library: ::libloading::Library,
 	pub pw_properties_new_dict: unsafe extern "C" fn(dict: *const spa_dict) -> *mut pw_properties,
 	pub pw_properties_copy: unsafe extern "C" fn(properties: *const pw_properties) -> *mut pw_properties,
@@ -785,6 +997,7 @@ pub struct Symbols {
 		user_data_size: usize,
 	) -> *mut pw_core,
 	pub pw_core_disconnect: unsafe extern "C" fn(core: *mut pw_core) -> ::std::os::raw::c_int,
+	pub pw_core_get_context: unsafe extern "C" fn(core: *mut pw_core) -> *mut pw_context,
 	pub pw_loop_new: unsafe extern "C" fn(props: *const spa_dict) -> *mut pw_loop,
 	pub pw_loop_destroy: unsafe extern "C" fn(loop_: *mut pw_loop),
 	pub pw_context_new: unsafe extern "C" fn(
@@ -796,6 +1009,7 @@ pub struct Symbols {
 	pub pw_context_get_properties: unsafe extern "C" fn(context: *mut pw_context) -> *const pw_properties,
 	pub pw_context_update_properties:
 		unsafe extern "C" fn(context: *mut pw_context, dict: *const spa_dict) -> ::std::os::raw::c_int,
+	pub pw_context_get_main_loop: unsafe extern "C" fn(context: *mut pw_context) -> *mut pw_loop,
 	pub pw_proxy_add_listener: unsafe extern "C" fn(
 		proxy: *mut pw_proxy,
 		listener: *mut spa_hook,
@@ -803,6 +1017,8 @@ pub struct Symbols {
 		data: *mut ::std::os::raw::c_void,
 	),
 	pub pw_proxy_destroy: unsafe extern "C" fn(proxy: *mut pw_proxy),
+	pub pw_proxy_ref: unsafe extern "C" fn(proxy: *mut pw_proxy),
+	pub pw_proxy_unref: unsafe extern "C" fn(proxy: *mut pw_proxy),
 	pub pw_proxy_get_id: unsafe extern "C" fn(proxy: *mut pw_proxy) -> u32,
 	pub pw_proxy_get_type:
 		unsafe extern "C" fn(proxy: *mut pw_proxy, version: *mut u32) -> *const ::std::os::raw::c_char,
@@ -826,6 +1042,7 @@ pub struct Symbols {
 	pub pw_stream_get_state:
 		unsafe extern "C" fn(stream: *mut pw_stream, error: *mut *const ::std::os::raw::c_char) -> pw_stream_state,
 	pub pw_stream_get_name: unsafe extern "C" fn(stream: *mut pw_stream) -> *const ::std::os::raw::c_char,
+	pub pw_stream_get_core: unsafe extern "C" fn(stream: *mut pw_stream) -> *mut pw_core,
 	pub pw_stream_get_properties: unsafe extern "C" fn(stream: *mut pw_stream) -> *const pw_properties,
 	pub pw_stream_connect: unsafe extern "C" fn(
 		stream: *mut pw_stream,
@@ -868,14 +1085,7 @@ pub struct Symbols {
 	pub pw_deinit: unsafe extern "C" fn(),
 }
 impl Symbols {
-	pub unsafe fn new<P>(path: P) -> Result<Self, ::libloading::Error>
-	where
-		P: AsRef<::std::ffi::OsStr>,
-	{
-		let library = unsafe { ::libloading::Library::new(path.as_ref()) }?;
-		unsafe { Self::from_library(library) }
-	}
-	pub unsafe fn from_library<L>(library: L) -> Result<Self, ::libloading::Error>
+	pub(crate) unsafe fn from_library<L>(library: L) -> Result<Self, ::libloading::Error>
 	where
 		L: Into<::libloading::Library>,
 	{
@@ -889,6 +1099,7 @@ impl Symbols {
 		let pw_context_connect = unsafe { __library.get(b"pw_context_connect\0") }.map(|sym| *sym)?;
 		let pw_context_connect_fd = unsafe { __library.get(b"pw_context_connect_fd\0") }.map(|sym| *sym)?;
 		let pw_core_disconnect = unsafe { __library.get(b"pw_core_disconnect\0") }.map(|sym| *sym)?;
+		let pw_core_get_context = unsafe { __library.get(b"pw_core_get_context\0") }.map(|sym| *sym)?;
 		let pw_loop_new = unsafe { __library.get(b"pw_loop_new\0") }.map(|sym| *sym)?;
 		let pw_loop_destroy = unsafe { __library.get(b"pw_loop_destroy\0") }.map(|sym| *sym)?;
 		let pw_context_new = unsafe { __library.get(b"pw_context_new\0") }.map(|sym| *sym)?;
@@ -896,8 +1107,11 @@ impl Symbols {
 		let pw_context_get_properties = unsafe { __library.get(b"pw_context_get_properties\0") }.map(|sym| *sym)?;
 		let pw_context_update_properties =
 			unsafe { __library.get(b"pw_context_update_properties\0") }.map(|sym| *sym)?;
+		let pw_context_get_main_loop = unsafe { __library.get(b"pw_context_get_main_loop\0") }.map(|sym| *sym)?;
 		let pw_proxy_add_listener = unsafe { __library.get(b"pw_proxy_add_listener\0") }.map(|sym| *sym)?;
 		let pw_proxy_destroy = unsafe { __library.get(b"pw_proxy_destroy\0") }.map(|sym| *sym)?;
+		let pw_proxy_ref = unsafe { __library.get(b"pw_proxy_ref\0") }.map(|sym| *sym)?;
+		let pw_proxy_unref = unsafe { __library.get(b"pw_proxy_unref\0") }.map(|sym| *sym)?;
 		let pw_proxy_get_id = unsafe { __library.get(b"pw_proxy_get_id\0") }.map(|sym| *sym)?;
 		let pw_proxy_get_type = unsafe { __library.get(b"pw_proxy_get_type\0") }.map(|sym| *sym)?;
 		let pw_main_loop_new = unsafe { __library.get(b"pw_main_loop_new\0") }.map(|sym| *sym)?;
@@ -910,6 +1124,7 @@ impl Symbols {
 		let pw_stream_add_listener = unsafe { __library.get(b"pw_stream_add_listener\0") }.map(|sym| *sym)?;
 		let pw_stream_get_state = unsafe { __library.get(b"pw_stream_get_state\0") }.map(|sym| *sym)?;
 		let pw_stream_get_name = unsafe { __library.get(b"pw_stream_get_name\0") }.map(|sym| *sym)?;
+		let pw_stream_get_core = unsafe { __library.get(b"pw_stream_get_core\0") }.map(|sym| *sym)?;
 		let pw_stream_get_properties = unsafe { __library.get(b"pw_stream_get_properties\0") }.map(|sym| *sym)?;
 		let pw_stream_connect = unsafe { __library.get(b"pw_stream_connect\0") }.map(|sym| *sym)?;
 		let pw_stream_get_node_id = unsafe { __library.get(b"pw_stream_get_node_id\0") }.map(|sym| *sym)?;
@@ -937,14 +1152,18 @@ impl Symbols {
 			pw_context_connect,
 			pw_context_connect_fd,
 			pw_core_disconnect,
+			pw_core_get_context,
 			pw_loop_new,
 			pw_loop_destroy,
 			pw_context_new,
 			pw_context_destroy,
 			pw_context_get_properties,
 			pw_context_update_properties,
+			pw_context_get_main_loop,
 			pw_proxy_add_listener,
 			pw_proxy_destroy,
+			pw_proxy_ref,
+			pw_proxy_unref,
 			pw_proxy_get_id,
 			pw_proxy_get_type,
 			pw_main_loop_new,
@@ -957,6 +1176,7 @@ impl Symbols {
 			pw_stream_add_listener,
 			pw_stream_get_state,
 			pw_stream_get_name,
+			pw_stream_get_core,
 			pw_stream_get_properties,
 			pw_stream_connect,
 			pw_stream_get_node_id,
@@ -1022,6 +1242,9 @@ impl Symbols {
 	pub unsafe fn pw_core_disconnect(&self, core: *mut pw_core) -> ::std::os::raw::c_int {
 		unsafe { (self.pw_core_disconnect)(core) }
 	}
+	pub unsafe fn pw_core_get_context(&self, core: *mut pw_core) -> *mut pw_context {
+		unsafe { (self.pw_core_get_context)(core) }
+	}
 	pub unsafe fn pw_loop_new(&self, props: *const spa_dict) -> *mut pw_loop {
 		unsafe { (self.pw_loop_new)(props) }
 	}
@@ -1049,6 +1272,9 @@ impl Symbols {
 	) -> ::std::os::raw::c_int {
 		unsafe { (self.pw_context_update_properties)(context, dict) }
 	}
+	pub unsafe fn pw_context_get_main_loop(&self, context: *mut pw_context) -> *mut pw_loop {
+		unsafe { (self.pw_context_get_main_loop)(context) }
+	}
 	pub unsafe fn pw_proxy_add_listener(
 		&self,
 		proxy: *mut pw_proxy,
@@ -1060,6 +1286,12 @@ impl Symbols {
 	}
 	pub unsafe fn pw_proxy_destroy(&self, proxy: *mut pw_proxy) {
 		unsafe { (self.pw_proxy_destroy)(proxy) }
+	}
+	pub unsafe fn pw_proxy_ref(&self, proxy: *mut pw_proxy) {
+		unsafe { (self.pw_proxy_ref)(proxy) }
+	}
+	pub unsafe fn pw_proxy_unref(&self, proxy: *mut pw_proxy) {
+		unsafe { (self.pw_proxy_unref)(proxy) }
 	}
 	pub unsafe fn pw_proxy_get_id(&self, proxy: *mut pw_proxy) -> u32 {
 		unsafe { (self.pw_proxy_get_id)(proxy) }
@@ -1111,6 +1343,9 @@ impl Symbols {
 	}
 	pub unsafe fn pw_stream_get_name(&self, stream: *mut pw_stream) -> *const ::std::os::raw::c_char {
 		unsafe { (self.pw_stream_get_name)(stream) }
+	}
+	pub unsafe fn pw_stream_get_core(&self, stream: *mut pw_stream) -> *mut pw_core {
+		unsafe { (self.pw_stream_get_core)(stream) }
 	}
 	pub unsafe fn pw_stream_get_properties(&self, stream: *mut pw_stream) -> *const pw_properties {
 		unsafe { (self.pw_stream_get_properties)(stream) }

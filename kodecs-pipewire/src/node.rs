@@ -11,13 +11,14 @@
 
 use bitflags::bitflags;
 use libc::c_void;
-use std::pin::Pin;
-use std::{ffi::CStr, ptr};
+use std::{borrow::Cow, ptr};
 use std::{fmt, mem};
+
+use crate::listener::{Registration, dispatch};
 
 use crate::spa::{pod::Pod, spa_interface_call_method};
 use crate::{
-	proxy::{Listener, Proxy, ProxyT},
+	proxy::{Listener, Proxy},
 	types::ObjectType,
 };
 
@@ -28,6 +29,7 @@ pub struct Node {
 }
 
 impl Node {
+	/// Build callbacks for this thread. Keep the registered listener alive to receive events.
 	#[must_use = "Use the builder to register event callbacks"]
 	pub fn add_listener_local(&self) -> NodeListenerLocalBuilder<'_> {
 		NodeListenerLocalBuilder {
@@ -50,7 +52,8 @@ impl Node {
 				crate::sys::pw_node_methods,
 				subscribe_params,
 				ids.as_ptr() as *mut _,
-				ids.len().try_into().unwrap()
+				// Clamping never matters: `u32::MAX` ids would fill 16 GiB.
+				u32::try_from(ids.len()).unwrap_or(u32::MAX)
 			);
 		}
 	}
@@ -106,32 +109,13 @@ impl Node {
 	}
 }
 
-impl ProxyT for Node {
-	fn type_() -> ObjectType {
-		ObjectType::Node
-	}
-
-	fn upcast(self) -> Proxy {
-		self.proxy
-	}
-
-	fn upcast_ref(&self) -> &Proxy {
-		&self.proxy
-	}
-
-	unsafe fn from_proxy_unchecked(proxy: Proxy) -> Self
-	where
-		Self: Sized,
-	{
-		Self { proxy }
-	}
-}
+crate::proxy::impl_proxy_wrapper!(Node, ObjectType::Node);
 
 #[derive(Default)]
 struct ListenerLocalCallbacks {
-	#[allow(clippy::type_complexity, reason = "boxed callback signatures")]
+	#[expect(clippy::type_complexity, reason = "boxed callback signatures")]
 	info: Option<Box<dyn Fn(&NodeInfoRef)>>,
-	#[allow(clippy::type_complexity, reason = "boxed callback signatures")]
+	#[expect(clippy::type_complexity, reason = "boxed callback signatures")]
 	param: Option<Box<dyn Fn(i32, crate::spa::param::ParamType, u32, u32, Option<&Pod>)>>,
 }
 
@@ -159,60 +143,64 @@ pub struct NodeListenerLocalBuilder<'a> {
 	cbs: ListenerLocalCallbacks,
 }
 
+/// Node information borrowed for the duration of an info callback.
 #[repr(transparent)]
 pub struct NodeInfoRef(crate::sys::pw_node_info);
 
 impl NodeInfoRef {
+	/// Borrow the underlying C structure.
 	pub fn as_raw(&self) -> &crate::sys::pw_node_info {
 		&self.0
 	}
 
+	/// Return a non-owning pointer valid only for this borrow.
 	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_node_info {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 
+	/// Global ID of this node.
 	pub fn id(&self) -> u32 {
 		self.0.id
 	}
 
+	/// Maximum number of input ports.
 	pub fn max_input_ports(&self) -> u32 {
 		self.0.max_input_ports
 	}
 
+	/// Maximum number of output ports.
 	pub fn max_output_ports(&self) -> u32 {
 		self.0.max_output_ports
 	}
 
+	/// Fields updated by this event.
 	pub fn change_mask(&self) -> NodeChangeMask {
 		NodeChangeMask::from_bits_retain(self.0.change_mask)
 	}
 
+	/// Current number of input ports.
 	pub fn n_input_ports(&self) -> u32 {
 		self.0.n_input_ports
 	}
 
+	/// Current number of output ports.
 	pub fn n_output_ports(&self) -> u32 {
 		self.0.n_output_ports
 	}
 
+	/// Current processing state and any daemon error message.
 	pub fn state(&self) -> NodeState<'_> {
-		let raw_state = self.0.state;
-		match raw_state {
-			crate::sys::PW_NODE_STATE_ERROR => {
-				let error = unsafe {
-					let error = self.0.error;
-					CStr::from_ptr(error).to_str().unwrap()
-				};
-				NodeState::Error(error)
-			}
+		match self.0.state {
+			crate::sys::PW_NODE_STATE_ERROR => NodeState::Error(unsafe { crate::lossy(self.0.error) }),
 			crate::sys::PW_NODE_STATE_CREATING => NodeState::Creating,
 			crate::sys::PW_NODE_STATE_SUSPENDED => NodeState::Suspended,
 			crate::sys::PW_NODE_STATE_IDLE => NodeState::Idle,
 			crate::sys::PW_NODE_STATE_RUNNING => NodeState::Running,
-			_ => panic!("Invalid node state: {raw_state}"),
+			raw => NodeState::Unknown(raw),
 		}
 	}
 
+	/// Node properties, if supplied in this event.
 	pub fn props(&self) -> Option<&crate::spa::utils::dict::DictRef> {
 		let props_ptr: *mut crate::spa::utils::dict::DictRef = self.0.props.cast();
 		ptr::NonNull::new(props_ptr).map(|ptr| unsafe { ptr.as_ref() })
@@ -226,7 +214,7 @@ impl NodeInfoRef {
 			if params_ptr.is_null() {
 				&[]
 			} else {
-				std::slice::from_raw_parts(params_ptr as *const _, self.0.n_params.try_into().unwrap())
+				std::slice::from_raw_parts(params_ptr as *const _, self.0.n_params as usize)
 			}
 		}
 	}
@@ -249,47 +237,51 @@ impl fmt::Debug for NodeInfoRef {
 }
 
 bitflags! {
+	/// Fields updated in a node info event.
 	#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 	pub struct NodeChangeMask: u64 {
+		/// Input port count changed.
 		const INPUT_PORTS = crate::sys::PW_NODE_CHANGE_MASK_INPUT_PORTS as u64;
+		/// Output port count changed.
 		const OUTPUT_PORTS = crate::sys::PW_NODE_CHANGE_MASK_OUTPUT_PORTS as u64;
+		/// Processing state changed.
 		const STATE = crate::sys::PW_NODE_CHANGE_MASK_STATE as u64;
+		/// Node properties changed.
 		const PROPS = crate::sys::PW_NODE_CHANGE_MASK_PROPS as u64;
+		/// Parameter information changed.
 		const PARAMS = crate::sys::PW_NODE_CHANGE_MASK_PARAMS as u64;
 	}
 }
 
+/// A node's lifecycle state.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum NodeState<'a> {
-	Error(&'a str),
+	/// Processing failed, with the daemon message converted lossily to UTF-8.
+	Error(Cow<'a, str>),
+	/// The node is being initialized.
 	Creating,
+	/// The node has released its resources.
 	Suspended,
+	/// The node is ready but not processing.
 	Idle,
+	/// The node is processing data.
 	Running,
+	/// A state this crate doesn't name, carrying the daemon's raw value.
+	Unknown(i32),
 }
 
 /// An owned listener for node events.
 ///
 /// This is created by [`NodeListenerLocalBuilder`] and will receive events as long as it is alive.
 /// When this gets dropped, the listener gets unregistered and no events will be received by it.
+/// It may outlive its proxy, and a callback may drop it.
 #[must_use = "Listeners unregister themselves when dropped. Keep the listener alive in order to receive events."]
 pub struct NodeListener {
-	// Need to stay allocated while the listener is registered
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	events: Pin<Box<crate::sys::pw_node_events>>,
-	listener: Pin<Box<crate::spa::sys::spa_hook>>,
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	data: Box<ListenerLocalCallbacks>,
+	_registration: Registration<crate::sys::pw_node_events, ListenerLocalCallbacks>,
 }
 
 impl Listener for NodeListener {}
-
-impl Drop for NodeListener {
-	fn drop(&mut self) {
-		// SAFETY: the hook was linked on this thread when registered, and Drop runs once.
-		unsafe { crate::spa::utils::hook::remove(&mut *self.listener) };
-	}
-}
 
 impl<'a> NodeListenerLocalBuilder<'a> {
 	/// Set the node `info` event callback of the listener.
@@ -352,10 +344,16 @@ impl<'a> NodeListenerLocalBuilder<'a> {
 	pub fn register(self) -> NodeListener {
 		unsafe extern "C" fn node_events_info(data: *mut c_void, info: *const crate::sys::pw_node_info) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				let info = ptr::NonNull::new(info as *mut crate::sys::pw_node_info).expect("info is NULL");
+				// libpipewire never emits a NULL info, so skipping one costs nothing.
+				let Some(info) = ptr::NonNull::new(info.cast_mut()) else {
+					return;
+				};
 				let info = info.cast::<NodeInfoRef>().as_ref();
-				callbacks.info.as_ref().unwrap()(info);
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.info {
+						cb(info)
+					}
+				});
 			}
 		}
 
@@ -368,8 +366,6 @@ impl<'a> NodeListenerLocalBuilder<'a> {
 			param: *const crate::spa::sys::spa_pod,
 		) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-
 				let id = crate::spa::param::ParamType::from_raw(id);
 				let param = if !param.is_null() {
 					Some(Pod::from_raw(param))
@@ -377,12 +373,16 @@ impl<'a> NodeListenerLocalBuilder<'a> {
 					None
 				};
 
-				callbacks.param.as_ref().unwrap()(seq, id, index, next, param);
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.param {
+						cb(seq, id, index, next, param)
+					}
+				});
 			}
 		}
 
 		let e = unsafe {
-			let mut e: Pin<Box<crate::sys::pw_node_events>> = Box::pin(mem::zeroed());
+			let mut e: crate::sys::pw_node_events = mem::zeroed();
 			e.version = crate::sys::PW_VERSION_NODE_EVENTS;
 
 			if self.cbs.info.is_some() {
@@ -395,29 +395,40 @@ impl<'a> NodeListenerLocalBuilder<'a> {
 			e
 		};
 
-		let (listener, data) = unsafe {
-			let node = &self.node.proxy.as_ptr();
-
-			let data = Box::into_raw(Box::new(self.cbs));
-			let mut listener: Pin<Box<crate::spa::sys::spa_hook>> = Box::pin(mem::zeroed());
-			let listener_ptr: *mut crate::spa::sys::spa_hook = listener.as_mut().get_unchecked_mut();
-
-			spa_interface_call_method!(
-				node,
-				crate::sys::pw_node_methods,
-				add_listener,
-				listener_ptr.cast(),
-				e.as_ref().get_ref(),
-				data as *mut _
-			);
-
-			(listener, Box::from_raw(data))
+		let proxy = self.node.proxy.as_ptr();
+		// SAFETY: the proxy dispatches `e` with the callbacks' pointer on this thread.
+		let registration = unsafe {
+			Registration::new(e, self.cbs, ptr::NonNull::new(proxy), |hook, events, data| {
+				spa_interface_call_method!(
+					proxy,
+					crate::sys::pw_node_methods,
+					add_listener,
+					hook.cast(),
+					events,
+					data
+				);
+			})
 		};
 
 		NodeListener {
-			events: e,
-			listener,
-			data,
+			_registration: registration,
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A daemon newer than this crate can send a state it has no name for.
+	#[test]
+	fn unknown_state_is_not_a_panic() {
+		// SAFETY: `pw_node_info` is plain C data; all-zero is a valid empty value.
+		let mut raw: crate::sys::pw_node_info = unsafe { std::mem::zeroed() };
+		raw.state = 42;
+		// SAFETY: `NodeInfoRef` is `repr(transparent)` over `pw_node_info`.
+		let info = unsafe { &*std::ptr::addr_of!(raw).cast::<NodeInfoRef>() };
+		assert!(matches!(info.state(), NodeState::Unknown(42)));
+		assert!(format!("{info:?}").contains("Unknown(42)"));
 	}
 }

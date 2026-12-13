@@ -7,6 +7,23 @@ use super::Properties;
 
 /// Smart pointer providing unique ownership of a PipeWire [properties](super) object.
 ///
+/// It edits its properties itself, never through a `&mut Properties`, so swapping two boxes'
+/// contents swaps whole allocations:
+///
+/// ```compile_fail,E0596
+/// # use kodecs_pipewire::properties::PropertiesBox;
+/// fn swap(a: &mut PropertiesBox, b: &mut PropertiesBox) {
+///     std::mem::swap(&mut **a, &mut **b);
+/// }
+/// ```
+///
+/// ```
+/// # use kodecs_pipewire::properties::PropertiesBox;
+/// fn swap(a: &mut PropertiesBox, b: &mut PropertiesBox) {
+///     std::mem::swap(a, b);
+/// }
+/// ```
+///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 ///
 /// # Examples
@@ -39,8 +56,7 @@ impl PropertiesBox {
 			items: ptr::null(),
 		};
 		unsafe {
-			let raw = std::ptr::NonNull::new(crate::loaded().pw_properties_new_dict(&empty))
-				.expect("Newly created pw_properties should not be null");
+			let raw = crate::allocated(crate::loaded().pw_properties_new_dict(&empty));
 
 			Self::from_raw(raw)
 		}
@@ -69,6 +85,36 @@ impl PropertiesBox {
 	// TODO: `fn from_string` that calls `crate::sys::pw_properties_new_string`
 	// TODO: bindings for pw_properties_update_keys, pw_properties_update, pw_properties_add, pw_properties_add_keys
 
+	/// Set `key` to `value`, failing with [`Error::InteriorNul`](crate::Error::InteriorNul)
+	/// when either holds a NUL byte.
+	pub fn insert<K, V>(&mut self, key: K, value: V) -> Result<(), crate::Error>
+	where
+		K: Into<Vec<u8>>,
+		V: Into<Vec<u8>>,
+	{
+		let k = std::ffi::CString::new(key)?;
+		let v = std::ffi::CString::new(value)?;
+		unsafe { crate::loaded().pw_properties_set(self.as_raw_ptr(), k.as_ptr(), v.as_ptr()) };
+		Ok(())
+	}
+
+	/// Remove a property. Missing keys and keys containing NUL have no effect.
+	pub fn remove<T>(&mut self, key: T)
+	where
+		T: Into<Vec<u8>>,
+	{
+		// No key holds a NUL byte, so there is nothing to remove.
+		let Ok(key) = std::ffi::CString::new(key) else {
+			return;
+		};
+		unsafe { crate::loaded().pw_properties_set(self.as_raw_ptr(), key.as_ptr(), std::ptr::null()) };
+	}
+
+	/// Remove all properties.
+	pub fn clear(&mut self) {
+		unsafe { crate::loaded().pw_properties_clear(self.as_raw_ptr()) }
+	}
+
 	/// Create a new `Properties` from a given dictionary.
 	///
 	/// All the keys and values from `dict` are copied.
@@ -76,7 +122,7 @@ impl PropertiesBox {
 		let ptr = dict.as_raw();
 		unsafe {
 			let copy = crate::loaded().pw_properties_new_dict(ptr);
-			Self::from_raw(ptr::NonNull::new(copy).expect("pw_properties_new_dict() returned NULL"))
+			Self::from_raw(crate::allocated(copy))
 		}
 	}
 }
@@ -101,12 +147,6 @@ impl std::ops::Deref for PropertiesBox {
 	}
 }
 
-impl std::ops::DerefMut for PropertiesBox {
-	fn deref_mut(&mut self) -> &mut Self::Target {
-		unsafe { self.ptr.cast().as_mut() }
-	}
-}
-
 impl Default for PropertiesBox {
 	fn default() -> Self {
 		Self::new()
@@ -117,24 +157,11 @@ impl Clone for PropertiesBox {
 	fn clone(&self) -> Self {
 		unsafe {
 			let ptr = crate::loaded().pw_properties_copy(self.as_raw_ptr());
-			let ptr = ptr::NonNull::new_unchecked(ptr);
+			// libpipewire returns NULL when the copy cannot allocate.
+			let ptr = crate::allocated(ptr);
 
 			Self { ptr }
 		}
-	}
-}
-
-impl<K, V> FromIterator<(K, V)> for PropertiesBox
-where
-	K: Into<Vec<u8>>,
-	V: Into<Vec<u8>>,
-{
-	fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
-		let mut props = Self::new();
-
-		props.extend(iter);
-
-		props
 	}
 }
 
@@ -155,6 +182,9 @@ impl fmt::Debug for PropertiesBox {
 /// A macro for creating a new `Properties` struct with predefined key-value pairs.
 ///
 /// The macro accepts a list of `Key => Value` pairs, separated by commas.
+///
+/// # Panics
+/// When a key or value holds a NUL byte; use [`PropertiesBox::insert`] for strings that may.
 ///
 /// # Examples:
 /// Create a `Properties` struct from literals.
@@ -184,7 +214,7 @@ macro_rules! __properties__ {
     {$($k:expr => $v:expr),+ $(,)?} => {{
         let mut properties = $crate::properties::PropertiesBox::new();
         $(
-            properties.insert($k, $v);
+            properties.insert($k, $v).expect("properties! key or value holds a NUL byte");
         )*
         properties
     }};

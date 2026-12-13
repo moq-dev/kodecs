@@ -10,6 +10,8 @@ thread_local! {
 	static USAGE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
+/// A global allocator that forwards to [`System`] and tracks the live and peak bytes of
+/// threads measuring a receive path.
 pub struct Counting;
 
 // All memory operations still use System. Const TLS keeps accounting from
@@ -43,7 +45,7 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 /// Run `run`, returning the peak heap it held on this thread. Not reentrant.
-pub fn measure<T>(run: impl FnOnce() -> T) -> (T, usize) {
+pub(crate) fn measure<T>(run: impl FnOnce() -> T) -> (T, usize) {
 	USAGE.with(|usage| usage.set(Some((0, 0))));
 	let result = run();
 	let (_, peak) = USAGE.with(|usage| usage.replace(None).unwrap());
@@ -64,13 +66,13 @@ fn sessions_discard_dense_script_data_without_materializing_values() {
 				..MessagePayload::new()
 			};
 			let packet = ChunkSerializer::new().serialize(&payload, false, false).unwrap();
-			let (mut server, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+			let (server, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 			let (_, peak) = measure(|| server.handle_input(&packet.bytes, Duration::ZERO).unwrap());
 			assert!(
 				peak <= 4 * length,
 				"listener allocated {peak} bytes for {length} input bytes"
 			);
-			let mut client = ClientSession::new(ClientSessionConfig::new());
+			let client = ClientSession::new(ClientSessionConfig::new());
 			let (_, peak) = measure(|| client.handle_input(&packet.bytes, Duration::ZERO).unwrap());
 			assert!(
 				peak <= 4 * length,

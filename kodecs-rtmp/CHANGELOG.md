@@ -7,6 +7,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Handshake::with_seed` derives the handshake's random packet bytes from a seed, so tests,
+  fuzz targets, and simulations replay the same packets.
+- `peer_bandwidth()` on both sessions reports the peer's Set Peer Bandwidth limit in effect,
+  which a transport can honor against the acknowledgement events.
+
+### Changed
+
+- **Breaking:** a playing client that receives `NetStream.Play.Complete` on its stream
+  deletes the stream, returns to `Connected`, and raises the new
+  `ClientSessionEvent::PlaybackFinished`, where it raised `UnhandleableOnStatusCode` and kept
+  playing. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** a client whose `createStream` the server refuses, as a server allowing one
+  stream per connection does for a second, raises `PublishRequestRejected` or
+  `PlaybackRequestRejected` and stays `Connected`, where `handle_input` failed with the
+  removed `ClientSessionError::CreateStreamFailed`.
+- **Breaking:** a server whose client closes or deletes the stream before the application
+  answers its `publish` or `play` moves to `Completed` and raises `PublishStreamFinished` or
+  `PlayStreamFinished`, where it answered `_error` and kept the request open for the
+  application to accept. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** a connected client refuses a second `request_publishing` or
+  `request_playback` with the new `ClientSessionError::StreamAlreadyRequested` while the first
+  awaits its `createStream` answer, whose arrival would otherwise orphan the second.
+- A client that stops playing or publishing keeps its session when the server's `onStatus`,
+  script data, or media for that stream arrives afterwards: it drops them silently, where it
+  used to fail with `SessionInInvalidState` or raise `UnhandleableOnStatusCode` or
+  `UnhandleableAmf0Data`. Messages on a stream it never created still fail.
+- **Breaking:** after `get_next_message` returns an error, `ChunkDeserializer` refuses all later input with
+  `ChunkDeserializationError::Poisoned` instead of silently restarting mid-stream.
+  `ChunkDeserializationError` and `ChunkSerializationError` are `#[non_exhaustive]`, and
+  `ChunkSerializationError::MessageTooLong::size` is a `usize`. See [MIGRATE.md](MIGRATE.md).
+- `ChunkDeserializer` grows a message's buffer as its chunks arrive instead of reserving
+  the peer-declared length up front, and hands out a single-chunk message without copying it.
+  `ChunkSerializer` preallocates its output.
+- `ChunkSerializer` sends a message's continuation chunks as type 3 even when its first
+  chunk is forced uncompressed.
+- A server sends `StreamBegin` on message stream 0, and before `NetStream.Play.Reset` when
+  accepting playback. Its `_error` status objects carry `level: "error"`. It refuses a
+  connect with an empty `app`, and closes a stream on `closeStream` by the message stream
+  it arrives on rather than its arguments.
+- A client returns to `Connected`, deleting the stream, with `PublishRequestRejected` or
+  `PlaybackRequestRejected` when the server refuses a request with a transaction-0 `_error`
+  or an error-level `onStatus` on the requested stream, and ignores a repeated
+  `NetStream.Play.Start`. Transaction and stream IDs that are not exact integers
+  match no request.
+- Both sessions answer Set Peer Bandwidth with a Window Acknowledgement Size when the limit
+  changes the window, per RTMP 5.4.5, and a client keeps such a window when the connect
+  result arrives instead of announcing its configured one. A zero acknowledgement window no
+  longer acknowledges every read.
+- Enhanced RTMP FourCC advertisements longer than 64 entries are ignored, capability masks
+  must be exact integers (so infinity no longer sets every bit), and the keys of an object
+  `fourCcList` are no longer read as FourCCs.
+- AMF0 decodes any nonzero boolean byte as `true` (AMF0 2.3).
+- `ChunkDeserializer` accepts extended timestamp deltas below the 24-bit marker.
+
+### Removed
+
+- **Breaking:** `ChunkDeserializationError::InvalidExtendedTimestamp`; such deltas now
+  decode.
+
+## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.3.0...kodecs-rtmp-v0.3.1) - 2026-12-13
+
+### Fixed
+
+- *(kodecs-rtmp)* tolerate undecodable RTMP data messages ([#236](https://github.com/moq-dev/kodecs/pull/236))
+
+### Changed
+
+- `ServerSession` raises type-18 data messages on the publishing stream as `DataReceived` with
+  the payload as received, no longer validated as AMF0, so script data with markers the decoder
+  cannot parse (such as Date or LongString) no longer ends the session. `DataReceived` keeps its
+  signature but no longer carries type-15 data: every type-15 payload raises
+  `UnhandleableAmf0Data`, because an AMF0 decode cannot tell it from AMF3.
+- `ClientSession` raises `UnhandleableAmf0Data` for a type-15 or type-18 data message that does
+  not decode as AMF0, instead of ending the session. Undecodable commands (types 17 and 20)
+  still end either session ([#193](https://github.com/moq-dev/kodecs/issues/193)).
+
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.2.3...kodecs-rtmp-v0.3.0) - 2026-12-07
+
+### Other
+
+- [**breaking**] move state machines to typestate and deduplicate shared patterns ([#199](https://github.com/moq-dev/kodecs/pull/199))
+
+### Changed
+
+- **Breaking:** `Handshake`, `ClientSession`, and `ServerSession` take a state type parameter, and
+  calls that change the state consume the value. `process_bytes` returns `HandshakeStep`, and
+  `handle_input` returns the session as `ClientSessionAny` or `ServerSessionAny`. Calls made in
+  the wrong state no longer compile. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** a server answers requests with `accept_connect` / `reject_connect`,
+  `accept_publish` / `reject_publish`, and `accept_play` / `reject_play` in place of
+  `accept_request` and `reject_request`, and the request events lose `request_id`. Playback
+  calls drop their `stream_id` argument.
+
+### Removed
+
+- **Breaking:** `HandshakeProcessResult`, the `ClientState` enum (now a marker trait),
+  `HandshakeError::{HandshakeAlreadyCompleted, UnknownPacket1Format}`,
+  `ClientSessionError::{CantConnectWhileAlreadyConnected, NoKnownActiveStreamIdWhenRequired}`,
+  and `ServerSessionError::{InvalidRequestId, ActionAttemptedOnInactiveStream}`.
+
+## [0.2.3](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.2.2...kodecs-rtmp-v0.2.3) - 2026-12-06
+
+### Other
+
+- Fix the Nightly's reference import, swole version clash, and Kani memory ([#154](https://github.com/moq-dev/kodecs/pull/154))
+- Cut dead code and port-bringup tests from kodecs-opus and kodecs-rtmp ([#157](https://github.com/moq-dev/kodecs/pull/157))
+
 ## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.2.1...kodecs-rtmp-v0.2.2) - 2026-12-05
 
 ### Fixed

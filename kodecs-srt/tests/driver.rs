@@ -2,18 +2,19 @@
 //! stream id, and a payload crosses the connection they open. Every packet goes through
 //! [`Packet::serialize`] and [`Packet::parse`], as it would across a socket.
 
-use std::{collections::VecDeque, net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 use kodecs_srt::{
 	Instant,
-	caller::{Connect, ConnectionResult},
+	caller::{ConclusionStep, Connect, InductionStep},
 	connection::{Connection, DuplexConnection},
 	listener::{AccessControlResponse, Action, Input, MultiplexListener, NextInputContext},
 	options::SocketOptions,
 	packet::Packet,
 	settings::ConnInitSettings,
 };
+use rand::{SeedableRng, rngs::StdRng};
 
 const CALLER: ([u8; 4], u16) = ([127, 0, 0, 1], 5000);
 const LISTENER: ([u8; 4], u16) = ([127, 0, 0, 1], 6000);
@@ -80,34 +81,45 @@ fn pump(now: Instant, from: &mut DuplexConnection, from_addr: SocketAddr, to: &m
 fn a_caller_sends_a_listener_a_payload() {
 	let mut now = Instant::ZERO;
 	let settings = || ConnInitSettings::try_from(SocketOptions::default()).unwrap();
-	let mut listener = MultiplexListener::new(now, LISTENER.into(), settings());
+	let mut rng = StdRng::seed_from_u64(0);
+	let mut listener = MultiplexListener::new(now, LISTENER.into(), settings(), &mut rng);
 	let local = SocketAddr::from(CALLER).ip();
-	let mut connect = Connect::new(LISTENER.into(), local, settings(), Some("live".parse().unwrap()));
+	let (mut caller_ind, induction) = Connect::new(
+		LISTENER.into(),
+		local,
+		settings(),
+		Some("live".parse().unwrap()),
+		&mut rng,
+	)
+	.start();
 
-	let mut to_listener = VecDeque::new();
-	let mut result = connect.handle_tick(now);
-	let (mut called, mut accepted) = (None, None);
-	for _ in 0..10 {
-		match result {
-			ConnectionResult::SendPacket((packet, _)) => to_listener.push_back(wire(&packet)),
-			ConnectionResult::Connected(packet, connection) => {
-				to_listener.extend(packet.map(|(packet, _)| wire(&packet)));
+	// Induction phase: send induction until the listener answers with HSv5.
+	let (replies, opened) = listen(&mut listener, now, [wire(&induction.0)]);
+	assert!(opened.is_none());
+	let mut conclusion = None;
+	for reply in replies {
+		match caller_ind.handle_packet(Ok((reply, LISTENER.into())), now) {
+			InductionStep::Concluding(next, (packet, _)) => {
+				conclusion = Some((next, packet));
+				break;
+			}
+			InductionStep::Pending(next) => caller_ind = next,
+			step => panic!("unexpected {step:?}"),
+		}
+	}
+	let (mut caller_conc, packet) = conclusion.expect("the caller advanced to conclusion");
+
+	// Conclusion phase: send conclusion until both sides open.
+	let (replies, accepted) = listen(&mut listener, now, [wire(&packet)]);
+	let mut called = None;
+	for reply in replies {
+		match caller_conc.handle_packet(Ok((reply, LISTENER.into())), now) {
+			ConclusionStep::Connected(connection) => {
 				called = Some(connection);
+				break;
 			}
-			ConnectionResult::NoAction => {}
-			result => panic!("unexpected {result:?}"),
-		}
-		let (replies, opened) = listen(&mut listener, now, to_listener.drain(..));
-		accepted = accepted.or(opened);
-		if called.is_some() && accepted.is_some() {
-			break;
-		}
-		result = ConnectionResult::NoAction;
-		for reply in replies {
-			let next = connect.handle_packet(Ok((reply, LISTENER.into())), now);
-			if !matches!(next, ConnectionResult::NoAction) {
-				result = next;
-			}
+			ConclusionStep::Pending(next) => caller_conc = next,
+			step => panic!("unexpected {step:?}"),
 		}
 	}
 	let called = called.expect("the caller connected");

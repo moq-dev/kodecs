@@ -168,6 +168,11 @@ impl Encoder {
 		Ok(encoder)
 	}
 
+	/// The range coder's state after the last frame, as `OPUS_GET_FINAL_RANGE` reports it.
+	pub(crate) fn final_range(&self) -> u32 {
+		self.rng
+	}
+
 	/// Forget all history.
 	pub(crate) fn reset(&mut self) {
 		self.analysis = None;
@@ -425,11 +430,6 @@ impl Encoder {
 				tone_freq,
 				toneishness,
 			},
-		);
-		#[cfg(feature = "ent-dump")]
-		eprintln!(
-			"prefilter: pitch_index={}, gain1={:1.6}, qg={}",
-			pf.pitch, pf.gain, pf.qg
 		);
 		let pitch_change = (pf.gain > 0.4 || self.prefilter.gain > 0.4)
 			&& self.analysis.as_ref().is_none_or(|a| f64::from(a.tonality) > 0.3)
@@ -1030,6 +1030,7 @@ fn compute_mdcts(
 		(1, SHORT_MDCT_SIZE << lm, MAX_LM - lm)
 	};
 	let frame = blocks * n;
+	let mut scratch: mdct::Scratch = [Default::default(); MAX_FRAME / 2];
 	for ch in 0..cc {
 		for b in 0..blocks {
 			mdct::forward(
@@ -1037,6 +1038,7 @@ fn compute_mdcts(
 				&mut freq[b + ch * frame..],
 				shift,
 				blocks,
+				&mut scratch,
 			);
 		}
 	}

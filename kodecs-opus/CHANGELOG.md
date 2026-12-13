@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.8...kodecs-opus-v0.1.9) - 2026-12-13
+
+### Other
+
+- Enable clippy::allow_attributes workspace-wide ([#204](https://github.com/moq-dev/kodecs/pull/204))
+
+## [0.1.8](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.7...kodecs-opus-v0.1.8) - 2026-12-12
+
+### Other
+
+- Stop multi-frame packets from latching kodecs-opus to mono ([#181](https://github.com/moq-dev/kodecs/pull/181))
+
+## [0.1.7](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.6...kodecs-opus-v0.1.7) - 2026-12-07
+
+### Other
+
+- *(kodecs-opus)* close most of the bit-exact encode gap to SIMD libopus ([#192](https://github.com/moq-dev/kodecs/pull/192))
+
+## [0.1.6](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.5...kodecs-opus-v0.1.6) - 2026-12-06
+
+### Other
+
+- Cut dead code and port-bringup tests from kodecs-opus and kodecs-rtmp ([#157](https://github.com/moq-dev/kodecs/pull/157))
+
 ## [0.1.5](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.4...kodecs-opus-v0.1.5) - 2026-12-05
 
 ### Other

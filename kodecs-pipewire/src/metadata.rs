@@ -5,14 +5,14 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::{
 	ffi::{CStr, c_void},
-	mem,
-	pin::Pin,
-	ptr,
+	mem, ptr,
 };
+
+use crate::listener::{Registration, dispatch};
 
 use crate::spa::spa_interface_call_method;
 use crate::{
-	proxy::{Listener, Proxy, ProxyT},
+	proxy::{Listener, Proxy},
 	types::ObjectType,
 };
 
@@ -22,28 +22,10 @@ pub struct Metadata {
 	proxy: Proxy,
 }
 
-impl ProxyT for Metadata {
-	fn type_() -> ObjectType {
-		ObjectType::Metadata
-	}
-
-	fn upcast(self) -> Proxy {
-		self.proxy
-	}
-
-	fn upcast_ref(&self) -> &Proxy {
-		&self.proxy
-	}
-
-	unsafe fn from_proxy_unchecked(proxy: Proxy) -> Self
-	where
-		Self: Sized,
-	{
-		Self { proxy }
-	}
-}
+crate::proxy::impl_proxy_wrapper!(Metadata, ObjectType::Metadata);
 
 impl Metadata {
+	/// Build callbacks for this thread. Keep the registered listener alive to receive events.
 	#[must_use = "Use the builder to register event callbacks"]
 	pub fn add_listener_local(&self) -> MetadataListenerLocalBuilder<'_> {
 		MetadataListenerLocalBuilder {
@@ -52,23 +34,32 @@ impl Metadata {
 		}
 	}
 
-	/// Set a metadata property.
+	/// Request a property update, or remove the key with `value = None`.
+	/// Does not wait for the server or report the method status.
 	///
 	/// # Permissions
 	/// Requires [`W`](crate::permissions::PermissionFlags::W) and
 	/// [`X`](crate::permissions::PermissionFlags::X) on the metadata.
 	/// Also requires [`M`](crate::permissions::PermissionFlags::M) on the `subject` global.
-	pub fn set_property(&self, subject: u32, key: &str, type_: Option<&str>, value: Option<&str>) {
-		// Keep CStrings allocated here in order for pointers to remain valid.
-		let key = CString::new(key).expect("Invalid byte in metadata key");
-		let type_ = type_.map(|t| CString::new(t).expect("Invalid byte in metadata type"));
-		let value = value.map(|v| CString::new(v).expect("Invalid byte in metadata value"));
-		let key_cstr = key.as_c_str();
-
-		Metadata::set_property_cstr(self, subject, key_cstr, type_.as_deref(), value.as_deref())
+	///
+	/// # Errors
+	/// Returns `InteriorNul` if any argument contains a NUL byte.
+	pub fn set_property(
+		&self,
+		subject: u32,
+		key: &str,
+		type_: Option<&str>,
+		value: Option<&str>,
+	) -> Result<(), crate::Error> {
+		let key = CString::new(key)?;
+		let type_ = type_.map(CString::new).transpose()?;
+		let value = value.map(CString::new).transpose()?;
+		self.set_property_cstr(subject, &key, type_.as_deref(), value.as_deref());
+		Ok(())
 	}
 
-	/// Set a metadata property.
+	/// Request a property update, or remove the key with `value = None`.
+	/// Does not wait for the server or report the method status.
 	///
 	/// # Permissions
 	/// Requires [`W`](crate::permissions::PermissionFlags::W) and
@@ -104,6 +95,7 @@ impl Metadata {
 ///
 /// This is created by [`MetadataListenerLocalBuilder`] and will receive events as long as it is alive.
 /// When this gets dropped, the listener gets unregistered and no events will be received by it.
+/// It may outlive its proxy, and a callback may drop it.
 ///
 /// # Examples
 /// ```
@@ -119,26 +111,14 @@ impl Metadata {
 /// ```
 #[must_use = "Listeners unregister themselves when dropped. Keep the listener alive in order to receive events."]
 pub struct MetadataListener {
-	// Need to stay allocated while the listener is registered
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	events: Pin<Box<crate::sys::pw_metadata_events>>,
-	listener: Pin<Box<crate::spa::sys::spa_hook>>,
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	data: Box<ListenerLocalCallbacks>,
+	_registration: Registration<crate::sys::pw_metadata_events, ListenerLocalCallbacks>,
 }
 
 impl Listener for MetadataListener {}
 
-impl Drop for MetadataListener {
-	fn drop(&mut self) {
-		// SAFETY: the hook was linked on this thread when registered, and Drop runs once.
-		unsafe { crate::spa::utils::hook::remove(&mut *self.listener) };
-	}
-}
-
 #[derive(Default)]
 struct ListenerLocalCallbacks {
-	#[allow(clippy::type_complexity, reason = "boxed callback signatures")]
+	#[expect(clippy::type_complexity, reason = "boxed callback signatures")]
 	property: Option<Box<dyn Fn(u32, Option<&str>, Option<&str>, Option<&str>) -> i32>>,
 }
 
@@ -203,7 +183,6 @@ impl<'meta> MetadataListenerLocalBuilder<'meta> {
 			value: *const c_char,
 		) -> i32 {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
 				let key = if !key.is_null() {
 					Some(CStr::from_ptr(key).to_string_lossy())
 				} else {
@@ -219,12 +198,16 @@ impl<'meta> MetadataListenerLocalBuilder<'meta> {
 				} else {
 					None
 				};
-				callbacks.property.as_ref().unwrap()(subject, key.as_deref(), type_.as_deref(), value.as_deref())
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					cbs.property
+						.as_ref()
+						.map_or(0, |cb| cb(subject, key.as_deref(), type_.as_deref(), value.as_deref()))
+				})
 			}
 		}
 
 		let e = unsafe {
-			let mut e: Pin<Box<crate::sys::pw_metadata_events>> = Box::pin(mem::zeroed());
+			let mut e: crate::sys::pw_metadata_events = mem::zeroed();
 			e.version = crate::sys::PW_VERSION_METADATA_EVENTS;
 
 			if self.cbs.property.is_some() {
@@ -234,29 +217,23 @@ impl<'meta> MetadataListenerLocalBuilder<'meta> {
 			e
 		};
 
-		let (listener, data) = unsafe {
-			let metadata = &self.metadata.proxy.as_ptr();
-
-			let data = Box::into_raw(Box::new(self.cbs));
-			let mut listener: Pin<Box<crate::spa::sys::spa_hook>> = Box::pin(mem::zeroed());
-			let listener_ptr: *mut crate::spa::sys::spa_hook = listener.as_mut().get_unchecked_mut();
-
-			spa_interface_call_method!(
-				metadata,
-				crate::sys::pw_metadata_methods,
-				add_listener,
-				listener_ptr.cast(),
-				e.as_ref().get_ref(),
-				data as *mut _
-			);
-
-			(listener, Box::from_raw(data))
+		let proxy = self.metadata.proxy.as_ptr();
+		// SAFETY: the proxy dispatches `e` with the callbacks' pointer on this thread.
+		let registration = unsafe {
+			Registration::new(e, self.cbs, ptr::NonNull::new(proxy), |hook, events, data| {
+				spa_interface_call_method!(
+					proxy,
+					crate::sys::pw_metadata_methods,
+					add_listener,
+					hook.cast(),
+					events,
+					data
+				);
+			})
 		};
 
 		MetadataListener {
-			events: e,
-			listener,
-			data,
+			_registration: registration,
 		}
 	}
 }

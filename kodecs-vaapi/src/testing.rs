@@ -4,7 +4,6 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
 
 use crate::{Codec, Display, ImageMut, Surface, UsageHint, VAImage, VAImageFormat};
 
@@ -21,9 +20,24 @@ pub fn device() -> PathBuf {
 }
 
 /// Opens [`device`].
-pub fn display() -> Arc<Display> {
+pub fn display() -> Display {
 	let device = device();
 	Display::open_drm_display(&device).unwrap_or_else(|err| panic!("open {}: {err}", device.display()))
+}
+
+/// An H.264 configuration at 30 fps with the full QP range, the color a decoder assumes, and no node named.
+pub fn encode_config(width: u32, height: u32, bitrate: u32, gop: u32) -> crate::encode::Config {
+	crate::encode::Config {
+		codec: Codec::H264,
+		width,
+		height,
+		framerate: 30,
+		bitrate,
+		gop: std::num::NonZeroU32::new(gop).expect("a nonzero GOP"),
+		qp: crate::encode::DEFAULT_MIN_QP..=crate::encode::MAX_QP,
+		device: None,
+		color: crate::Color::infer(height),
+	}
 }
 
 /// A diagonal gradient with a block moving across it, so a stale or
@@ -83,7 +97,7 @@ pub fn ffmpeg_decode(codec: Codec, stream: &[u8]) -> Vec<u8> {
 }
 
 /// Returns a driver surface of `fourcc` on `display` whose pixels are unspecified.
-pub fn blank_surface(display: &Arc<Display>, fourcc: u32, rt_format: u32, (width, height): (u32, u32)) -> Surface<()> {
+pub fn blank_surface(display: &Display, fourcc: u32, rt_format: u32, (width, height): (u32, u32)) -> Surface<()> {
 	display
 		.create_surfaces(
 			rt_format,
@@ -110,7 +124,7 @@ pub fn image_format(display: &Display, fourcc: u32) -> VAImageFormat {
 
 /// Returns a driver surface of `fourcc` on `display`, every pixel written by `fill` through an image.
 pub fn surface_with(
-	display: &Arc<Display>,
+	display: &Display,
 	fourcc: u32,
 	rt_format: u32,
 	size: (u32, u32),

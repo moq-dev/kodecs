@@ -11,9 +11,12 @@ use super::Core;
 ///
 /// For shared ownership, see [`CoreRc`](super::CoreRc).
 ///
+/// Dropped inside a callback, it disconnects at the next loop iteration, when `iterate` or
+/// `run` returns, or when another owner drops.
+///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]
-pub struct CoreBox<'c> {
+pub(crate) struct CoreBox<'c> {
 	ptr: std::ptr::NonNull<crate::sys::pw_core>,
 	context: PhantomData<&'c Context>,
 }
@@ -29,15 +32,11 @@ impl<'c> CoreBox<'c> {
 	///
 	/// The lifetime of the returned box is unbounded. The caller is responsible to make sure
 	/// that the context used with this core outlives the core.
-	pub unsafe fn from_raw(raw: std::ptr::NonNull<crate::sys::pw_core>) -> CoreBox<'c> {
+	pub(crate) unsafe fn from_raw(raw: std::ptr::NonNull<crate::sys::pw_core>) -> CoreBox<'c> {
 		Self {
 			ptr: raw,
 			context: PhantomData,
 		}
-	}
-
-	pub fn into_raw(self) -> std::ptr::NonNull<crate::sys::pw_core> {
-		std::mem::ManuallyDrop::new(self).ptr
 	}
 }
 
@@ -57,8 +56,10 @@ impl<'c> AsRef<Core> for CoreBox<'c> {
 
 impl<'c> std::ops::Drop for CoreBox<'c> {
 	fn drop(&mut self) {
-		unsafe {
-			crate::loaded().pw_core_disconnect(self.as_raw_ptr());
-		}
+		let ptr = self.ptr;
+		// SAFETY: this box owned the core, and `destroy` runs outside every callback.
+		crate::teardown::destroy(move || unsafe {
+			crate::loaded().pw_core_disconnect(ptr.as_ptr());
+		});
 	}
 }

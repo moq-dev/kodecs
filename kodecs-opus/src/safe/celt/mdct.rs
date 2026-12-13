@@ -9,11 +9,15 @@ use super::tables::{FFT_STATES, MDCT_TWIDDLES, WINDOW};
 /// The longest MDCT, whose halvings the shorter block sizes are.
 const MAX_N: usize = 1920;
 
+/// The FFT buffer of the longest MDCT, which [`forward`] and [`backward`] overwrite every
+/// element of that they read, so one serves every call.
+pub(super) type Scratch = [Cpx; MAX_N / 4];
+
 /// Inverse-transform the `(1920 >> shift) / 2` coefficients `input[0], input[stride], ...` into
 /// `out`, mirroring the overlap for TDAC against the old `out[..OVERLAP / 2]`.
 ///
 /// Writes `out[..OVERLAP / 2 + n / 4 * 2]`, as libopus's `clt_mdct_backward` does.
-pub(super) fn backward(input: &[f32], stride: usize, out: &mut [f32], shift: usize) {
+pub(super) fn backward(input: &[f32], stride: usize, out: &mut [f32], shift: usize, scratch: &mut Scratch) {
 	let mut n = MAX_N;
 	let mut trig = &MDCT_TWIDDLES[..];
 	for _ in 0..shift {
@@ -25,8 +29,8 @@ pub(super) fn backward(input: &[f32], stride: usize, out: &mut [f32], shift: usi
 	let state = &FFT_STATES[shift];
 
 	// Pre-rotate, storing in bit-reversed order with real and imaginary swapped, since this
-	// runs a forward FFT where an inverse one belongs.
-	let mut scratch = [Cpx::default(); MAX_N / 4];
+	// runs a forward FFT where an inverse one belongs. The bit reversal is a permutation of
+	// `..n4`, so this overwrites every element the FFT reads.
 	for i in 0..n4 {
 		let rev = state.bitrev[i] as usize;
 		let x1 = input[2 * stride * i];
@@ -74,7 +78,7 @@ pub(super) fn backward(input: &[f32], stride: usize, out: &mut [f32], shift: usi
 /// Window and transform the `(1920 >> shift) / 2 + OVERLAP` samples of `input` into
 /// `(1920 >> shift) / 2` coefficients at `out[0], out[stride], ...`, scaled by `4 / N`, as
 /// libopus's `clt_mdct_forward` does.
-pub(super) fn forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize) {
+pub(super) fn forward(input: &[f32], out: &mut [f32], shift: usize, stride: usize, scratch: &mut Scratch) {
 	let mut n = MAX_N;
 	let mut trig = &MDCT_TWIDDLES[..];
 	for _ in 0..shift {
@@ -85,8 +89,8 @@ pub(super) fn forward(input: &[f32], out: &mut [f32], shift: usize, stride: usiz
 	let n4 = n >> 2;
 	let state = &FFT_STATES[shift];
 
-	// Consider the input as four blocks [a, b, c, d]: window, shuffle, and fold them.
-	let mut folded = [0.0f32; MAX_N / 2];
+	// Consider the input as four blocks [a, b, c, d]: window, shuffle, and fold them, then
+	// pre-rotate and scale, in bit-reversed order for the FFT.
 	let edge = OVERLAP.div_ceil(4);
 	for i in 0..n4 {
 		let x1 = OVERLAP / 2 + 2 * i;
@@ -111,15 +115,7 @@ pub(super) fn forward(input: &[f32], out: &mut [f32], shift: usize, stride: usiz
 				input[x1] * w2 + input[x2 + n2] * w1,
 			)
 		};
-		folded[2 * i] = re;
-		folded[2 * i + 1] = im;
-	}
-
-	// Pre-rotate and scale, in bit-reversed order for the FFT.
-	let mut scratch = [Cpx::default(); MAX_N / 4];
-	for i in 0..n4 {
 		let (t0, t1) = (trig[i], trig[n4 + i]);
-		let (re, im) = (folded[2 * i], folded[2 * i + 1]);
 		let yr = re * t0 - im * t1;
 		let yi = im * t0 + re * t1;
 		scratch[state.bitrev[i] as usize] = Cpx {

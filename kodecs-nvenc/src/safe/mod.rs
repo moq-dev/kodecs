@@ -4,6 +4,8 @@ mod api;
 mod buffer;
 
 mod encoder;
+#[cfg(test)]
+mod mock;
 mod result;
 mod session;
 
@@ -11,4 +13,4 @@ pub use crate::loader::LoadError;
 pub use buffer::{Bitstream, BitstreamLock, Buffer, BufferLock, EncoderInput, MappedResource, RegisteredResource};
 pub use encoder::{Encoder, EncoderInitParams};
 pub use result::{EncodeError, ErrorKind};
-pub use session::{EncodePictureParams, Rejected, Session, Submission};
+pub use session::{Active, EncodePictureParams, Ended, Rejected, Session, SessionState, Submission};

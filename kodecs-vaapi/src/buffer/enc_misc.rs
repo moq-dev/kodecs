@@ -62,11 +62,14 @@ impl EncMiscParameterFrameRate {
 	}
 }
 
-#[derive(Default)]
-pub struct RcFlags(bindings::_VAEncMiscParameterRateControl__bindgen_ty_1);
-
-impl RcFlags {
-	pub fn new(
+va_bitfield_wrapper! {
+	#[derive(Default)]
+	pub struct RcFlags(
+		_VAEncMiscParameterRateControl__bindgen_ty_1,
+		bits: _VAEncMiscParameterRateControl__bindgen_ty_1__bindgen_ty_1,
+		trailing: Default::default()
+	);
+	fields: [
 		reset: u32,
 		disable_frame_skip: u32,
 		disable_bit_stuffing: u32,
@@ -76,27 +79,7 @@ impl RcFlags {
 		enable_parallel_brc: u32,
 		enable_dynamic_scaling: u32,
 		frame_tolerance_mode: u32,
-	) -> Self {
-		let _bitfield_1 = bindings::_VAEncMiscParameterRateControl__bindgen_ty_1__bindgen_ty_1::new_bitfield_1(
-			reset,
-			disable_frame_skip,
-			disable_bit_stuffing,
-			mb_rate_control,
-			temporal_id,
-			cfs_i_frames,
-			enable_parallel_brc,
-			enable_dynamic_scaling,
-			frame_tolerance_mode,
-			Default::default(),
-		);
-
-		Self(bindings::_VAEncMiscParameterRateControl__bindgen_ty_1 {
-			bits: bindings::_VAEncMiscParameterRateControl__bindgen_ty_1__bindgen_ty_1 {
-				_bitfield_align_1: Default::default(),
-				_bitfield_1,
-			},
-		})
-	}
+	]
 }
 
 #[derive(Default)]

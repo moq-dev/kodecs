@@ -7,35 +7,28 @@
 
 use bitflags::bitflags;
 use libc::{c_char, c_void};
-use std::{
-	ffi::{CStr, CString},
-	fmt, mem,
-	pin::Pin,
-	ptr,
-};
+use std::{borrow::Cow, fmt, mem, ptr};
 
+use crate::Error;
+use crate::listener::{Registration, dispatch};
 use crate::spa::{
 	spa_interface_call_method,
 	utils::result::{AsyncSeq, SpaResult},
 };
-use crate::{
-	Error,
-	proxy::{Proxy, ProxyT},
-	registry::RegistryBox,
-};
 
 mod box_;
-pub use box_::*;
+pub(crate) use box_::*;
 mod rc;
 pub use rc::*;
 
+/// Object ID for the core itself, used for connection-wide requests.
 pub const PW_ID_CORE: u32 = crate::sys::PW_ID_CORE;
 
 /// Transparent wrapper around a [core](self).
 ///
 /// This does not own the underlying object and is usually seen behind a `&` reference.
 ///
-/// For owning wrappers, see [`CoreBox`] and [`CoreRc`].
+/// For the owning wrapper, see [`CoreRc`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire
 /// objects](crate#smart-pointers-to-pipewire-objects).
@@ -43,14 +36,17 @@ pub const PW_ID_CORE: u32 = crate::sys::PW_ID_CORE;
 pub struct Core(crate::sys::pw_core);
 
 impl Core {
+	/// Borrow the underlying C structure.
 	pub fn as_raw(&self) -> &crate::sys::pw_core {
 		&self.0
 	}
 
+	/// Return a non-owning pointer valid only for this borrow.
 	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_core {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 
+	/// Build callbacks for this thread. Keep the registered listener alive to receive events.
 	#[must_use = "Use the builder to register event callbacks"]
 	pub fn add_listener_local(&self) -> ListenerLocalBuilder<'_> {
 		ListenerLocalBuilder {
@@ -59,23 +55,9 @@ impl Core {
 		}
 	}
 
-	pub fn get_registry(&self) -> Result<RegistryBox<'_>, Error> {
-		unsafe {
-			let registry = spa_interface_call_method!(
-				self.as_raw_ptr(),
-				crate::sys::pw_core_methods,
-				get_registry,
-				crate::sys::PW_VERSION_REGISTRY,
-				0
-			);
-			let registry = ptr::NonNull::new(registry).ok_or(Error::CreationFailed)?;
-			Ok(RegistryBox::from_raw(registry))
-		}
-	}
-
-	/// Do server roundtrip.
+	/// Request a server round trip without waiting, returning a SPA error if submission fails.
 	///
-	/// Ask the server to emit the [`done`](ListenerLocalBuilder::done) event with `seq`.
+	/// Ask the server to emit the [`done`](ListenerLocalBuilder::done) event. Match it against the returned sequence.
 	///
 	/// Since methods are handled in-order and events are delivered in-order, this can be used as a barrier
 	/// to ensure all previous methods and the resulting events have been handled.
@@ -87,69 +69,14 @@ impl Core {
 		let res = SpaResult::from_c(res).into_async_result()?;
 		Ok(res)
 	}
-
-	/// Create a new object on the PipeWire server from a factory.
-	///
-	/// You will need specify what type you are expecting to be constructed by either using type inference or the
-	/// turbofish syntax.
-	///
-	/// # Parameters
-	/// - `factory_name` the name of the factory to use
-	/// - `properties` extra properties that the new object will have
-	///
-	/// # Panics
-	/// If `factory_name` contains a null byte.
-	///
-	/// # Returns
-	/// One of:
-	/// - `Ok(P)` on success, where `P` is the newly created object
-	/// - `Err(Error::CreationFailed)` if the object could not be created
-	/// - `Err(Error::WrongProxyType)` if the created type does not match the type `P` that the user is trying to create
-	///
-	/// `P` names the proxy type, such as a [`ProxyT`] for `link-factory`'s links.
-	pub fn create_object<P: ProxyT>(
-		&self,
-		factory_name: &str,
-		properties: &impl AsRef<crate::spa::utils::dict::DictRef>,
-	) -> Result<P, Error> {
-		let factory_name = CString::new(factory_name).expect("Null byte in factory_name parameter");
-		let factory_name_cstr = factory_name.as_c_str();
-		self.create_object_cstr(factory_name_cstr, properties)
-	}
-
-	pub fn create_object_cstr<P: ProxyT>(
-		&self,
-		factory_name: &CStr,
-		properties: &impl AsRef<crate::spa::utils::dict::DictRef>,
-	) -> Result<P, Error> {
-		let type_ = P::type_();
-		let type_str = CString::new(type_.to_string()).expect("Null byte in string representation of type_ parameter");
-
-		let res = unsafe {
-			spa_interface_call_method!(
-				self.as_raw_ptr(),
-				crate::sys::pw_core_methods,
-				create_object,
-				factory_name.as_ptr(),
-				type_str.as_ptr(),
-				type_.client_version(),
-				properties.as_ref().as_raw_ptr(),
-				0
-			)
-		};
-
-		let ptr = ptr::NonNull::new(res.cast()).ok_or(Error::CreationFailed)?;
-
-		Proxy::new(ptr).downcast().map_err(|(_, e)| e)
-	}
 }
 
 #[derive(Default)]
 struct ListenerLocalCallbacks {
-	#[allow(clippy::type_complexity, reason = "boxed callback signatures")]
+	#[expect(clippy::type_complexity, reason = "boxed callback signatures")]
 	info: Option<Box<dyn Fn(&Info)>>,
 	done: Option<Box<dyn Fn(u32, AsyncSeq)>>,
-	#[allow(clippy::type_complexity, reason = "boxed callback signatures")]
+	#[expect(clippy::type_complexity, reason = "boxed callback signatures")]
 	error: Option<Box<dyn Fn(u32, i32, i32, &str)>>, // TODO: return a proper Error enum?
 	                                                 // TODO: ping, remove_id, bound_id, add_mem, remove_mem
 }
@@ -182,26 +109,16 @@ pub struct ListenerLocalBuilder<'a> {
 ///
 /// This is created by [`core::ListenerLocalBuilder`][ListenerLocalBuilder] and will receive events as long as it is alive.
 /// When this gets dropped, the listener gets unregistered and no events will be received by it.
+/// It may outlive its core, and a callback may drop it.
 #[must_use = "Listeners unregister themselves when dropped. Keep the listener alive in order to receive events."]
 pub struct Listener {
-	// Need to stay allocated while the listener is registered
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	events: Pin<Box<crate::sys::pw_core_events>>,
-	listener: Pin<Box<crate::spa::sys::spa_hook>>,
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	data: Box<ListenerLocalCallbacks>,
+	_registration: Registration<crate::sys::pw_core_events, ListenerLocalCallbacks>,
 }
 
 impl Listener {
+	/// Stop receiving events by dropping this registration.
 	pub fn unregister(self) {
 		// Consuming the listener will call drop()
-	}
-}
-
-impl Drop for Listener {
-	fn drop(&mut self) {
-		// SAFETY: the hook was linked on this thread when registered, and Drop runs once.
-		unsafe { crate::spa::utils::hook::remove(&mut *self.listener) };
 	}
 }
 
@@ -294,30 +211,42 @@ impl<'a> ListenerLocalBuilder<'a> {
 	pub fn register(self) -> Listener {
 		unsafe extern "C" fn core_events_info(data: *mut c_void, info: *const crate::sys::pw_core_info) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				let info = Info::new(ptr::NonNull::new(info as *mut _).expect("info is NULL"));
-				callbacks.info.as_ref().unwrap()(&info);
+				// libpipewire never emits a NULL info, so skipping one costs nothing.
+				let Some(info) = ptr::NonNull::new(info.cast_mut()) else {
+					return;
+				};
+				let info = Info::new(info);
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.info {
+						cb(&info)
+					}
+				});
 			}
 		}
 
 		unsafe extern "C" fn core_events_done(data: *mut c_void, id: u32, seq: i32) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				callbacks.done.as_ref().unwrap()(id, AsyncSeq::from_raw(seq));
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.done {
+						cb(id, AsyncSeq::from_raw(seq))
+					}
+				})
 			}
 		}
 
 		unsafe extern "C" fn core_events_error(data: *mut c_void, id: u32, seq: i32, res: i32, message: *const c_char) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				// The daemon sends this text, so it need not be UTF-8.
-				let message = CStr::from_ptr(message).to_string_lossy();
-				callbacks.error.as_ref().unwrap()(id, seq, res, &message);
+				let message = crate::lossy(message);
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.error {
+						cb(id, seq, res, &message)
+					}
+				})
 			}
 		}
 
 		let e = unsafe {
-			let mut e: Pin<Box<crate::sys::pw_core_events>> = Box::pin(mem::zeroed());
+			let mut e: crate::sys::pw_core_events = mem::zeroed();
 			e.version = crate::sys::PW_VERSION_CORE_EVENTS;
 
 			if self.cbs.info.is_some() {
@@ -333,35 +262,30 @@ impl<'a> ListenerLocalBuilder<'a> {
 			e
 		};
 
-		let (listener, data) = unsafe {
-			let ptr = self.core.as_raw_ptr();
-			let data = Box::into_raw(Box::new(self.cbs));
-			let mut listener: Pin<Box<crate::spa::sys::spa_hook>> = Box::pin(mem::zeroed());
-			// Have to cast from pw-sys namespaced type to the equivalent spa-sys type
-			// as bindgen does not allow us to generate bindings dependings of another
-			// sys crate, see https://github.com/rust-lang/rust-bindgen/issues/1929
-			let listener_ptr: *mut crate::spa::sys::spa_hook = listener.as_mut().get_unchecked_mut();
-
-			spa_interface_call_method!(
-				ptr,
-				crate::sys::pw_core_methods,
-				add_listener,
-				listener_ptr.cast(),
-				e.as_ref().get_ref(),
-				data as *mut _
-			);
-
-			(listener, Box::from_raw(data))
+		let ptr = self.core.as_raw_ptr();
+		// SAFETY: a core begins with its proxy, which dispatches `e` with the callbacks' pointer
+		// on this thread. The proxy reference keeps the core's memory until the hook unlinks.
+		let registration = unsafe {
+			Registration::new(e, self.cbs, ptr::NonNull::new(ptr.cast()), |hook, events, data| {
+				spa_interface_call_method!(
+					ptr,
+					crate::sys::pw_core_methods,
+					add_listener,
+					hook.cast(),
+					events,
+					data
+				);
+			})
 		};
 
 		Listener {
-			events: e,
-			listener,
-			data,
+			_registration: registration,
 		}
 	}
 }
 
+/// Core information borrowed for the duration of an info callback.
+/// Text replaces invalid UTF-8 and maps null pointers to empty strings.
 pub struct Info {
 	ptr: ptr::NonNull<crate::sys::pw_core_info>,
 }
@@ -371,35 +295,43 @@ impl Info {
 		Self { ptr: info }
 	}
 
+	/// Core object ID.
 	pub fn id(&self) -> u32 {
 		unsafe { self.ptr.as_ref().id }
 	}
 
+	/// Cookie identifying this server instance.
 	pub fn cookie(&self) -> u32 {
 		unsafe { self.ptr.as_ref().cookie }
 	}
 
-	pub fn user_name(&self) -> &str {
-		unsafe { CStr::from_ptr(self.ptr.as_ref().user_name).to_str().unwrap() }
+	/// User running the server.
+	pub fn user_name(&self) -> Cow<'_, str> {
+		unsafe { crate::lossy(self.ptr.as_ref().user_name) }
 	}
 
-	pub fn host_name(&self) -> &str {
-		unsafe { CStr::from_ptr(self.ptr.as_ref().host_name).to_str().unwrap() }
+	/// Host running the server.
+	pub fn host_name(&self) -> Cow<'_, str> {
+		unsafe { crate::lossy(self.ptr.as_ref().host_name) }
 	}
 
-	pub fn version(&self) -> &str {
-		unsafe { CStr::from_ptr(self.ptr.as_ref().version).to_str().unwrap() }
+	/// Server version string.
+	pub fn version(&self) -> Cow<'_, str> {
+		unsafe { crate::lossy(self.ptr.as_ref().version) }
 	}
 
-	pub fn name(&self) -> &str {
-		unsafe { CStr::from_ptr(self.ptr.as_ref().name).to_str().unwrap() }
+	/// Name of the remote core.
+	pub fn name(&self) -> Cow<'_, str> {
+		unsafe { crate::lossy(self.ptr.as_ref().name) }
 	}
 
+	/// Fields updated by this event.
 	pub fn change_mask(&self) -> ChangeMask {
 		let mask = unsafe { self.ptr.as_ref().change_mask };
 		ChangeMask::from_bits_retain(mask)
 	}
 
+	/// Server properties, if supplied in this event.
 	pub fn props(&self) -> Option<&crate::spa::utils::dict::DictRef> {
 		let props_ptr: *mut crate::spa::utils::dict::DictRef = unsafe { self.ptr.as_ref().props.cast() };
 
@@ -423,8 +355,10 @@ impl fmt::Debug for Info {
 }
 
 bitflags! {
+	/// Fields updated in a core info event.
 	#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 	pub struct ChangeMask: u64 {
+		/// Core properties changed.
 		const PROPS = crate::sys::PW_CORE_CHANGE_MASK_PROPS as u64;
 	}
 }

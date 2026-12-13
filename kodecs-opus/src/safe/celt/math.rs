@@ -39,7 +39,7 @@ pub(in crate::safe) fn exp2(x: f32) -> f32 {
 	const A3: f32 = 5.582_631_8e-2;
 	const A4: f32 = 8.989_34e-3;
 	const A5: f32 = 1.877_576_7e-3;
-	let integer = f64::from(x).floor() as i32;
+	let integer = floor_int(x);
 	if integer < -50 {
 		return 0.0;
 	}
@@ -51,7 +51,7 @@ pub(in crate::safe) fn exp2(x: f32) -> f32 {
 
 /// libopus's `FLOAT_APPROX` base-2 logarithm: the exponent plus a degree-4 polynomial on the
 /// mantissa, normalized into one of eight subranges.
-#[allow(clippy::excessive_precision, reason = "libopus's coefficients, verbatim")]
+#[expect(clippy::excessive_precision, reason = "libopus's coefficients, verbatim")]
 pub(super) fn log2(x: f32) -> f32 {
 	const X_NORM: [f32; 8] = [
 		1.000000000000000000000000000,
@@ -88,7 +88,7 @@ pub(super) fn log2(x: f32) -> f32 {
 }
 
 /// `atan(x) * 2/pi` for `x` in [0, 1], a degree-15 odd polynomial.
-#[allow(clippy::excessive_precision, reason = "libopus's coefficients, verbatim")]
+#[expect(clippy::excessive_precision, reason = "libopus's coefficients, verbatim")]
 fn atan_norm(x: f32) -> f32 {
 	const TWO_OVER_PI: f32 = std::f32::consts::FRAC_2_PI;
 	const A03: f32 = -3.3331659436225891113281250000e-01;
@@ -115,10 +115,7 @@ pub(super) fn atan2p_norm(y: f32, x: f32) -> f32 {
 	}
 }
 
-/// `floor(x)` as C evaluates it on a float: in double precision, then truncated to an int.
-pub(super) fn floor_int(x: f32) -> i32 {
-	f64::from(x).floor() as i32
-}
+pub(super) use crate::safe::math::floor_int;
 
 /// Multiply two Q15 values with rounding, as the bit-exact `FRAC_MUL16`.
 fn frac_mul16(a: i32, b: i32) -> i32 {

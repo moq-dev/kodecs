@@ -1,27 +1,18 @@
 /*!
 
-This module contains structs for the serialization and deserialization of RTMP chunks, as described
-in section 5.3 of the [official RTMP specification](https://web.archive.org/web/20210226234346/https://www.adobe.com/content/dam/acom/en/devnet/rtmp/pdf/rtmp_specification_1.0.pdf).
+RTMP chunk encoding and decoding, as described in section 5.3 of the
+[RTMP specification](https://web.archive.org/web/20210226234346/https://www.adobe.com/content/dam/acom/en/devnet/rtmp/pdf/rtmp_specification_1.0.pdf).
 
-The RTMP chunk format is complicated, and heavily relies on information from previously sent and
-received chunks.  Due to this it is important that every inbound RTMP chunk is deserialized in the
-order it was received, and every outbound RTMP chunk is sent in the order it was received.  It
-also means that a new `ChunkSerializer` or `ChunkDeserializer` cannot be introduced mid-stream, as
-chances are it will cause errors (either locally or on the connected peer).
+Compressed headers refer to earlier chunks. Keep one [`ChunkDeserializer`] and one
+[`ChunkSerializer`] per connection so each direction retains its own header history.
 
-Inbound bytes that are part of RTMP chunks are deserialized into `MessagePayload`s.  These are data
-structures that contain information about the RTMP message that the chunk contained, such as
-timestamp, type id, the message stream id, etc...
+Feed incoming bytes in wire order to [`ChunkDeserializer::get_next_message`].
+After each [`MessagePayload`](crate::messages::MessagePayload), call it again with
+an empty slice until it returns `Ok(None)`. Apply a peer's `SetChunkSize` with
+[`ChunkDeserializer::set_max_chunk_size`] before reading the next message.
 
-Outbound RTMP message payloads are serialized into outbound `Packet`s.  These are a thin wrapper
-around the bytes representing the RTMP chunk that was created, but also creates information on if
-the packet is allowed to be dropped or not.  Video and Audio data can usually be marked as able
-to be dropped in case bandwidth limitations are encountered between the client and the server.  Any
-packet that is *not* marked as being able to be dropped should not be dropped, as that is a pretty
-sure way to cause deserialization errors with the peer.
-
-Inbound and outbound binary data relies on the [bytes crate](https://crates.io/crates/bytes) to
-provide input and output buffers with minimal allocations.
+Send outbound [`Packet`]s in serialization order. Under backpressure you may skip
+a whole packet marked [`Packet::can_be_dropped`] before writing any of its bytes.
 
 ## Examples
 
@@ -58,31 +49,4 @@ pub use self::serialization_errors::ChunkSerializationError;
 pub use self::serializer::{ChunkSerializer, Packet};
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::messages::MessagePayload;
-	use crate::time::RtmpTimestamp;
-	use bytes::Bytes;
-
-	/// Compressed headers carry wrapping deltas, so decreasing timestamps survive too.
-	#[test]
-	fn can_deserialize_messages_serialized_by_chunk_serializer_struct() {
-		for timestamps in [[55, 65, 75], [65, 55, 45]] {
-			let mut serializer = ChunkSerializer::new();
-			let mut deserializer = ChunkDeserializer::new();
-			for (timestamp, data) in timestamps
-				.into_iter()
-				.zip([&[1, 2, 3, 4, 5, 6][..], &[8, 9, 10], &[1, 2, 3]])
-			{
-				let input = MessagePayload {
-					timestamp: RtmpTimestamp::new(timestamp),
-					message_stream_id: 1,
-					type_id: 15,
-					data: Bytes::copy_from_slice(data),
-				};
-				let packet = serializer.serialize(&input, false, false).unwrap();
-				assert_eq!(deserializer.get_next_message(&packet.bytes).unwrap(), Some(input));
-			}
-		}
-	}
-}
+mod test;

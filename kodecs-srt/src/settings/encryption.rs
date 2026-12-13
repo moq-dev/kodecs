@@ -4,6 +4,7 @@ pub(crate) use crate::{
 	options::{KeySize, MediaDirection, Passphrase},
 	packet::KeyingMaterialMessage,
 	protocol::encryption::stream::{KeyMaterialError, StreamEncryptionKeys},
+	rng::Rng,
 };
 
 /// A connection's passphrase, and the key size it generates keys at when it sends them first.
@@ -17,14 +18,17 @@ pub(crate) use crate::{
 /// is valid. A different address or caller identity falls outside that guard. Reuse reveals the XOR of overlapping plaintexts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KeySettings {
+	/// Local direction of encrypted media.
 	pub direction: MediaDirection,
+	/// AES key length for the caller. A listener follows the caller's choice.
 	pub key_size: KeySize,
+	/// Shared secret used to protect the media keys.
 	pub passphrase: Passphrase,
 }
 
 // https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-00#section-6
 // https://github.com/Haivision/srt/blob/master/docs/features/encryption.md
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct KeyMaterialRefreshSettings {
 	period: usize,
 	pre_announcement_period: usize,
@@ -76,21 +80,30 @@ impl KeyMaterialRefreshSettings {
 	}
 }
 
-/// An encrypted connection's keys and key refresh schedule.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// An encrypted connection's keys and key refresh schedule, owned by the one direction that
+/// sends or receives media. Only model checks copy it: a copy's generator draws the same
+/// refresh keys as the original's, so two live copies must never both send.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct CipherSettings {
 	pub(crate) direction: MediaDirection,
 	pub(crate) key_refresh: KeyMaterialRefreshSettings,
 	pub(crate) stream_keys: StreamEncryptionKeys,
+	/// Draws the keys of later refreshes.
+	pub(crate) rng: Rng,
 }
 
 impl CipherSettings {
 	/// New random keys, for the side that sends them first.
-	pub(crate) fn new_random(key_settings: &KeySettings, km_refresh: &KeyMaterialRefreshSettings) -> Self {
+	pub(crate) fn new_random(
+		key_settings: &KeySettings,
+		km_refresh: &KeyMaterialRefreshSettings,
+		rng: &mut Rng,
+	) -> Self {
 		Self {
 			direction: key_settings.direction,
 			key_refresh: km_refresh.clone(),
-			stream_keys: StreamEncryptionKeys::new_random(&key_settings.passphrase, key_settings.key_size),
+			stream_keys: StreamEncryptionKeys::new_random(&key_settings.passphrase, key_settings.key_size, rng),
+			rng: rng.fork(),
 		}
 	}
 
@@ -99,15 +112,31 @@ impl CipherSettings {
 		settings: &KeySettings,
 		km_refresh: &KeyMaterialRefreshSettings,
 		key_material: &KeyingMaterialMessage,
+		rng: &mut Rng,
 	) -> Result<Self, KeyMaterialError> {
 		Ok(Self {
 			direction: settings.direction,
 			stream_keys: StreamEncryptionKeys::unwrap_from(&settings.passphrase, key_material)?,
 			key_refresh: km_refresh.clone(),
+			rng: rng.fork(),
 		})
 	}
 
 	pub(crate) fn wrap_keying_material(&self) -> Option<KeyingMaterialMessage> {
 		self.stream_keys.wrap()
+	}
+
+	/// The peer's copy of these keys, as it unwraps them from the key material.
+	#[cfg(test)]
+	pub(crate) fn peer(&self, key_settings: &KeySettings) -> Self {
+		Self {
+			direction: match key_settings.direction {
+				MediaDirection::Send => MediaDirection::Receive,
+				MediaDirection::Receive => MediaDirection::Send,
+			},
+			key_refresh: self.key_refresh.clone(),
+			stream_keys: self.stream_keys.peer(&key_settings.passphrase),
+			rng: crate::rng::test_rng(),
+		}
 	}
 }

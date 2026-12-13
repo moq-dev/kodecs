@@ -60,7 +60,7 @@ macro_rules! modular_num_impls {
             }
         }
 
-        #[allow(clippy::suspicious_arithmetic_impl, reason = "addition modulo MAX")]
+        #[expect(clippy::suspicious_arithmetic_impl, reason = "addition modulo MAX")]
         impl ::std::ops::Add<$type> for $x {
             type Output = Self;
 
@@ -78,6 +78,8 @@ macro_rules! modular_num_impls {
             type Output = Self;
 
             fn sub(self, other: $type) -> Self {
+                // Only the offset modulo MAX moves the number, however large it is.
+                let other = other % $x::MAX;
                 if self.0 < other {
                     // wrap
                     $x($x::MAX - (other - self.0))
@@ -189,6 +191,15 @@ mod tests {
 		assert_eq!(SeqNumber(5) - SeqNumber(1), 4);
 		assert_eq!(SeqNumber(2) - SeqNumber(SeqNumber::MAX - 1), 3);
 		assert_eq!(SeqNumber(5) - SeqNumber(5), 0);
+	}
+
+	/// An offset past the modulus wraps rather than underflowing.
+	#[test]
+	fn sub_wraps_large_offsets() {
+		assert_eq!(SeqNumber(3) - SeqNumber::MAX, SeqNumber(3));
+		assert_eq!(SeqNumber(3) - (SeqNumber::MAX + 5), SeqNumber(SeqNumber::MAX - 2));
+		assert_eq!(SeqNumber(3) - u32::MAX, SeqNumber(4));
+		assert_eq!(SeqNumber(3) + u32::MAX, SeqNumber(2));
 	}
 
 	#[test]

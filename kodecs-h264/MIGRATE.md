@@ -1,5 +1,37 @@
 # Migrating kodecs-h264
 
+## kodecs-h264 0.4 -> 0.5
+
+Replace `encoder.encode(frame, out)?` with `encoder.encode(frame, key, out)?`.
+The first frame always starts with the SPS, PPS and an IDR picture. Pass
+`false` for P pictures after it and `true` to start another sequence. To keep
+every picture intra, pass `true` on every call. Each such picture is now an IDR.
+
+`encode::Config`'s `qp` is now `rate`, an `encode::Rate`. Replace `config.qp = qp` with
+`config.rate = Rate::Quantizer(qp)`; `Config::new` still starts at QP 26. To hold a bitrate
+instead, set `Rate::Variable { bitrate }` or `Rate::Constant { bitrate }`, in bits per second.
+The rate is fixed for the encoder's life: make a new `Encoder` to change it. A bitrate can raise
+the stream's level, and `Encoder::new` fails with `Level` on one past every level's `MaxBR`.
+
+## kodecs-h264 0.3 -> 0.4
+
+`Decoder` takes each NAL unit through a `Decoding` handle that `Decoder::unit(tag)` returns,
+which borrows the decoder until the unit ends, so units can't interleave. `Decoder::decode` is
+gone:
+
+- Replace `decoder.decode(nal, tag)?` with `decoder.unit(tag).finish_with(nal)?`.
+- To decode a unit as its bytes arrive, call `unit.push(piece)?` for each piece, take the
+  pictures ready so far with `unit.next_picture()`, then call `unit.finish()?`. Dropping the
+  handle also ends the unit, but discards the error `finish` would return.
+- `Picture::tag` is the tag of the unit holding the picture's first slice.
+
+Pictures come out sooner. A picture is ready at its last macroblock, before its unit ends. A
+stream whose VUI declares `max_num_reorder_frames`, or that uses picture order count type 2,
+has its pictures output once more wait than it reorders, rather than when the buffer fills.
+So a picture can come out before a later `push` or `finish` reports damage after its last
+macroblock, and a stream that reorders more than it declares fails with `Error::Order` instead
+of being output in order.
+
 ## kodecs-h264 0.2 -> 0.3
 
 The parsers take everything 0.1's parser did, so MPEG-TS import and other remuxers can read

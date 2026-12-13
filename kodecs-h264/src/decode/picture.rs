@@ -97,19 +97,20 @@ impl Format {
 #[derive(Debug, Clone)]
 pub struct Picture {
 	/// Y, Cb, and Cr, padded.
-	pub(super) planes: [Plane; 3],
+	pub(crate) planes: [Plane; 3],
 	/// Luma samples cropped from the left, right, top, and bottom.
 	pub(super) crop: [usize; 4],
 	/// The tag of the first NAL unit of its access unit.
-	pub(super) tag: u64,
+	pub(crate) tag: u64,
 	/// Its macroblocks' motion, for direct prediction in later B pictures.
-	pub(super) motion: Motion,
+	pub(crate) motion: Motion,
 }
 
 /// The motion of each macroblock of a picture: what the deblocking filter compares, and what
 /// direct prediction in a later B picture reads from it as the co-located picture (8.4.1.2.1).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verifier::external_derive(Debug))]
 #[derive(Debug)]
 pub struct Motion {
 	/// Whether each macroblock is intra predicted.
@@ -170,7 +171,8 @@ impl Motion {
 #[derive(Debug, Clone, Copy)]
 pub struct PlaneRef<'a> {
 	/// The rows, `stride` bytes apart, from the first cropped sample; the last row ends after
-	/// its `width` samples.
+	/// its `width` samples. The bytes between one row's last sample and the next row's first
+	/// are unspecified.
 	pub data: &'a [u8],
 	/// Bytes from one row to the next.
 	pub stride: usize,
@@ -184,7 +186,7 @@ impl Picture {
 	/// A picture of `format`, tagged `tag`.
 	#[cfg_attr(verus_keep_ghost, verus_verify)]
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires format.wf(),))]
-	pub(super) fn new(format: &Format, tag: u64) -> Self {
+	pub(crate) fn new(format: &Format, tag: u64) -> Self {
 		proof! {
 			assert(16 * MAX_MBS == MAX_DIM);
 		}
@@ -234,8 +236,9 @@ impl Picture {
 		self.planes[0].height - self.crop[2] - self.crop[3]
 	}
 
-	/// The tag [`Decoder::decode`](super::Decoder::decode) was given with the first NAL unit of
-	/// the picture's access unit.
+	/// The tag [`Decoder::unit`](super::Decoder::unit) was given with the NAL unit of the
+	/// picture's first slice, or for an [`Encoder`](crate::Encoder)'s reconstruction, the
+	/// frame's index from 0.
 	pub fn tag(&self) -> u64 {
 		self.tag
 	}
@@ -263,7 +266,7 @@ impl Picture {
 
 	/// Pads every plane by replicating its edges, once the picture is decoded and deblocked, so
 	/// later pictures can predict from it.
-	pub(super) fn extend(&mut self) {
+	pub(crate) fn extend(&mut self) {
 		for plane in &mut self.planes {
 			plane.extend();
 		}

@@ -1,10 +1,12 @@
 //! Networking-agnostic RTMP: the handshake, the chunk/message codec, AMF0, and the
 //! high-level [`sessions::ServerSession`]/[`sessions::ClientSession`] state machines.
 //! Feed them the bytes read from a socket and write back the bytes they return. The
-//! server session hands back audio, video, and AMF0 script data payloads on the
-//! publishing stream unparsed; read script data with [`amf0::Values::decode`]. The
-//! client session hands back played audio and video unparsed, applies `onMetaData` as
-//! [`sessions::StreamMetadata`], and reports other script data without its bytes.
+//! server session hands back audio, video, and type-18 script data payloads on the
+//! publishing stream unparsed and unvalidated, and reports type-15 data without its
+//! bytes; read script data with [`amf0::Values::decode`]. The client session hands back
+//! played audio and video unparsed, applies `onMetaData` as
+//! [`sessions::StreamMetadata`], and reports other or undecodable script data without
+//! its bytes.
 //! Pass each session the monotonic time elapsed since its creation. It uses
 //! this duration to timestamp control messages, commands, and metadata in
 //! milliseconds modulo 2^32. The server setup packets and the client's Set
@@ -43,7 +45,9 @@
 //! Advisory Database (both crate names), and RustSec advisory database had no
 //! published advisories for rml_rtmp or rml_amf0 on that date. Upstream has had
 //! no commits since the checked head.
+#![warn(missing_docs)]
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+#![warn(unreachable_pub, unnameable_types)]
 
 pub mod amf0;
 
@@ -61,7 +65,9 @@ pub mod time;
 fn sessions_stay_send_sync_and_unwind_safe() {
 	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
 	check::<sessions::ServerSession>();
+	check::<sessions::ServerSessionAny>();
 	check::<sessions::ClientSession>();
+	check::<sessions::ClientSessionAny>();
 	check::<sessions::ServerSessionConfig>();
 	check::<sessions::ClientSessionConfig>();
 }

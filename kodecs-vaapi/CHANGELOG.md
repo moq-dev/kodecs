@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `OpenDrmDisplayError::LibvaUnavailable` carries a `LoadError` naming the file or symbol the loader could not find, rather than a `&'static str`. A libva missing any symbol the crate calls now fails to load instead of panicking on the first call to it. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** `Surface` no longer implements `AsMut` for its memory descriptor, which let safe code replace or close a DMA-BUF's descriptors while the surface still read them.
+
+### Fixed
+
+- A render node whose `vaInitialize` fails no longer leaks libva's display context, so probing every node no longer leaks one per node that is not VA-API's.
+- Decoder surfaces are allocated with the export usage hint, since decoded pictures leave as DMA-BUFs.
+- Stacked Borrows violations in DMA-BUF import, the video processor's pipeline parameters, and buffer creation, a coded buffer that could be mapped twice or read after its unmap, sizes and lengths that wrapped when cast for libva, a panic formatting a non-UTF-8 libva error, and an encoder left without its input surface after a panic mid-frame.
+
+## [0.4.2](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.4.1...kodecs-vaapi-v0.4.2) - 2026-12-13
+
+### Other
+
+- Enable clippy::allow_attributes workspace-wide ([#204](https://github.com/moq-dev/kodecs/pull/204))
+
+## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.4.0...kodecs-vaapi-v0.4.1) - 2026-12-07
+
+### Other
+
+- move state machines to typestate and deduplicate shared patterns ([#199](https://github.com/moq-dev/kodecs/pull/199))
+
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.3.4...kodecs-vaapi-v0.4.0) - 2026-12-07
+
+### Added
+
+- *(kodecs-vaapi)* [**breaking**] named encode::Config, typed export errors, cloneable Display ([#184](https://github.com/moq-dev/kodecs/pull/184))
+
+### Changed
+
+- **Breaking:** `encode::Config` is a plain struct again: `#[non_exhaustive]` and the positional `Config::new` are gone, so build it as a struct literal naming every field, like `decode::Config`. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** `Display` is a cheap-clone handle. `Display::open_drm_display` and `Display::open` return `Display` rather than `Arc<Display>`, and `Display::create_surfaces`, `Surface::display`, `vpp::Processor::with_display`, `vpp::Processor::display`, `DmaBuf::import`, and `encode::probe` take or return `Display` or `&Display`, and `Display::ptr_eq` replaces `Arc::ptr_eq`.
+- **Breaking:** `decode::Decoder::decode_exported` returns `DecodeExportedError`, telling an access unit that did not decode (`Decode`) from pictures that decoded but would not export (`Export`), and `flush_exported` returns `ExportError` (`Sync`, `ExportPrime`, `UnexpectedFourcc`). On an export failure the batch stays queued, less a picture whose `Sync` reports it failed to decode, so the next `decode` or `flush` downloads it instead of dropping it.
+
+## [0.3.4](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.3.3...kodecs-vaapi-v0.3.4) - 2026-12-06
+
+### Other
+
+- *(kodecs-vaapi)* delete unused upstream copies and the crate-wide allow ([#171](https://github.com/moq-dev/kodecs/pull/171))
+
 ## [0.3.3](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.3.2...kodecs-vaapi-v0.3.3) - 2026-12-05
 
 ### Other
@@ -76,7 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Encoder::new` refuses a frame outside the driver's size limits with an error naming the limit, instead of the driver's opaque one, and its device auto-pick skips a node whose limits exclude the frame.
 - Parses and writes H.264 with kodecs-h264 0.2, which is MIT OR Apache-2.0. The encoder's headers are unchanged byte for byte, except that a frame too wide or tall for a level's side limit (A.3.1) now picks a higher level, such as 5 instead of 4 for 4352x240. H.264 `Encoder::new` now fails on a frame larger than level 6.2 allows. The H.264 decoder drops its interlaced (field) reference handling: interlaced streams were already refused, and now fail at their SPS, as do streams outside progressive 8-bit 4:2:0 up to High profile and streams beyond their level's limits. A malformed NAL unit fails the access unit instead of silently ending it.
 
-## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.1.0...kodecs-vaapi-v0.2.0) - 2026-12-03
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/8c81ab5976005d17ef78b751a359ccc937b7a54a...kodecs-vaapi-v0.2.0) - 2026-12-03
 
 ### Added
 

@@ -47,8 +47,8 @@ pub(crate) fn nal_units(stream: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
 }
 
 /// The largest SVC, MVC, or 3D-AVC unit kodecs-h264's decoder skips: its private
-/// `MAX_NAL_BYTES`, level 6.2's MaxCPB at cpbBrNalFactor 1200 (Table A-1, A.3.1).
-const MAX_EXTENSION_BYTES: usize = 800_000 * 1200 / 8;
+/// `MAX_NAL_BYTES`, level 6.2's MaxCPB at High profile's cpbBrNalFactor (Table A-1, A.3.1).
+pub(crate) const MAX_EXTENSION_BYTES: usize = 800_000 * 1500 / 8;
 
 /// Splits `stream` into access units.
 ///

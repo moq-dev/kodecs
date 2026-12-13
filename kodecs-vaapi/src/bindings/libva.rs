@@ -171,6 +171,8 @@ pub const VA_STATUS_SUCCESS: u32 = 0;
 pub const VA_STATUS_ERROR_OPERATION_FAILED: u32 = 1;
 pub const VA_STATUS_ERROR_INVALID_BUFFER: u32 = 7;
 pub const VA_STATUS_ERROR_INVALID_IMAGE: u32 = 8;
+pub const VA_STATUS_ERROR_INVALID_PARAMETER: u32 = 18;
+pub const VA_STATUS_ERROR_DECODING_ERROR: u32 = 23;
 #[doc = "< YUV 4:2:0 8-bit."]
 pub const VA_RT_FORMAT_YUV420: u32 = 1;
 #[doc = "< YUV 4:2:2 8-bit."]
@@ -10042,207 +10044,143 @@ pub struct _VADRMPRIMESurfaceDescriptor__bindgen_ty_2 {
 pub type VADRMPRIMESurfaceDescriptor = _VADRMPRIMESurfaceDescriptor;
 pub struct Va {
 	__library: ::libloading::Library,
-	pub vaErrorStr:
-		Result<unsafe extern "C" fn(error_status: VAStatus) -> *const ::std::os::raw::c_char, ::libloading::Error>,
-	pub vaInitialize: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			major_version: *mut ::std::os::raw::c_int,
-			minor_version: *mut ::std::os::raw::c_int,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaTerminate: Result<unsafe extern "C" fn(dpy: VADisplay) -> VAStatus, ::libloading::Error>,
-	pub vaQueryVendorString:
-		Result<unsafe extern "C" fn(dpy: VADisplay) -> *const ::std::os::raw::c_char, ::libloading::Error>,
-	pub vaMaxNumProfiles: Result<unsafe extern "C" fn(dpy: VADisplay) -> ::std::os::raw::c_int, ::libloading::Error>,
-	pub vaMaxNumEntrypoints: Result<unsafe extern "C" fn(dpy: VADisplay) -> ::std::os::raw::c_int, ::libloading::Error>,
-	pub vaQueryConfigProfiles: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			profile_list: *mut VAProfile::Type,
-			num_profiles: *mut ::std::os::raw::c_int,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaQueryConfigEntrypoints: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			profile: VAProfile::Type,
-			entrypoint_list: *mut VAEntrypoint::Type,
-			num_entrypoints: *mut ::std::os::raw::c_int,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaGetConfigAttributes: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			profile: VAProfile::Type,
-			entrypoint: VAEntrypoint::Type,
-			attrib_list: *mut VAConfigAttrib,
-			num_attribs: ::std::os::raw::c_int,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaCreateConfig: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			profile: VAProfile::Type,
-			entrypoint: VAEntrypoint::Type,
-			attrib_list: *mut VAConfigAttrib,
-			num_attribs: ::std::os::raw::c_int,
-			config_id: *mut VAConfigID,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaDestroyConfig:
-		Result<unsafe extern "C" fn(dpy: VADisplay, config_id: VAConfigID) -> VAStatus, ::libloading::Error>,
-	pub vaQuerySurfaceAttributes: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			config: VAConfigID,
-			attrib_list: *mut VASurfaceAttrib,
-			num_attribs: *mut ::std::os::raw::c_uint,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaCreateSurfaces: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			format: ::std::os::raw::c_uint,
-			width: ::std::os::raw::c_uint,
-			height: ::std::os::raw::c_uint,
-			surfaces: *mut VASurfaceID,
-			num_surfaces: ::std::os::raw::c_uint,
-			attrib_list: *mut VASurfaceAttrib,
-			num_attribs: ::std::os::raw::c_uint,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaDestroySurfaces: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			surfaces: *mut VASurfaceID,
-			num_surfaces: ::std::os::raw::c_int,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaCreateContext: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			config_id: VAConfigID,
-			picture_width: ::std::os::raw::c_int,
-			picture_height: ::std::os::raw::c_int,
-			flag: ::std::os::raw::c_int,
-			render_targets: *mut VASurfaceID,
-			num_render_targets: ::std::os::raw::c_int,
-			context: *mut VAContextID,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaDestroyContext:
-		Result<unsafe extern "C" fn(dpy: VADisplay, context: VAContextID) -> VAStatus, ::libloading::Error>,
-	pub vaCreateBuffer: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			context: VAContextID,
-			type_: VABufferType::Type,
-			size: ::std::os::raw::c_uint,
-			num_elements: ::std::os::raw::c_uint,
-			data: *mut ::std::os::raw::c_void,
-			buf_id: *mut VABufferID,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaMapBuffer: Result<
+	pub vaErrorStr: unsafe extern "C" fn(error_status: VAStatus) -> *const ::std::os::raw::c_char,
+	pub vaInitialize: unsafe extern "C" fn(
+		dpy: VADisplay,
+		major_version: *mut ::std::os::raw::c_int,
+		minor_version: *mut ::std::os::raw::c_int,
+	) -> VAStatus,
+	pub vaTerminate: unsafe extern "C" fn(dpy: VADisplay) -> VAStatus,
+	pub vaQueryVendorString: unsafe extern "C" fn(dpy: VADisplay) -> *const ::std::os::raw::c_char,
+	pub vaMaxNumProfiles: unsafe extern "C" fn(dpy: VADisplay) -> ::std::os::raw::c_int,
+	pub vaMaxNumEntrypoints: unsafe extern "C" fn(dpy: VADisplay) -> ::std::os::raw::c_int,
+	pub vaQueryConfigProfiles: unsafe extern "C" fn(
+		dpy: VADisplay,
+		profile_list: *mut VAProfile::Type,
+		num_profiles: *mut ::std::os::raw::c_int,
+	) -> VAStatus,
+	pub vaQueryConfigEntrypoints: unsafe extern "C" fn(
+		dpy: VADisplay,
+		profile: VAProfile::Type,
+		entrypoint_list: *mut VAEntrypoint::Type,
+		num_entrypoints: *mut ::std::os::raw::c_int,
+	) -> VAStatus,
+	pub vaGetConfigAttributes: unsafe extern "C" fn(
+		dpy: VADisplay,
+		profile: VAProfile::Type,
+		entrypoint: VAEntrypoint::Type,
+		attrib_list: *mut VAConfigAttrib,
+		num_attribs: ::std::os::raw::c_int,
+	) -> VAStatus,
+	pub vaCreateConfig: unsafe extern "C" fn(
+		dpy: VADisplay,
+		profile: VAProfile::Type,
+		entrypoint: VAEntrypoint::Type,
+		attrib_list: *mut VAConfigAttrib,
+		num_attribs: ::std::os::raw::c_int,
+		config_id: *mut VAConfigID,
+	) -> VAStatus,
+	pub vaDestroyConfig: unsafe extern "C" fn(dpy: VADisplay, config_id: VAConfigID) -> VAStatus,
+	pub vaQuerySurfaceAttributes: unsafe extern "C" fn(
+		dpy: VADisplay,
+		config: VAConfigID,
+		attrib_list: *mut VASurfaceAttrib,
+		num_attribs: *mut ::std::os::raw::c_uint,
+	) -> VAStatus,
+	pub vaCreateSurfaces: unsafe extern "C" fn(
+		dpy: VADisplay,
+		format: ::std::os::raw::c_uint,
+		width: ::std::os::raw::c_uint,
+		height: ::std::os::raw::c_uint,
+		surfaces: *mut VASurfaceID,
+		num_surfaces: ::std::os::raw::c_uint,
+		attrib_list: *mut VASurfaceAttrib,
+		num_attribs: ::std::os::raw::c_uint,
+	) -> VAStatus,
+	pub vaDestroySurfaces: unsafe extern "C" fn(
+		dpy: VADisplay,
+		surfaces: *mut VASurfaceID,
+		num_surfaces: ::std::os::raw::c_int,
+	) -> VAStatus,
+	pub vaCreateContext: unsafe extern "C" fn(
+		dpy: VADisplay,
+		config_id: VAConfigID,
+		picture_width: ::std::os::raw::c_int,
+		picture_height: ::std::os::raw::c_int,
+		flag: ::std::os::raw::c_int,
+		render_targets: *mut VASurfaceID,
+		num_render_targets: ::std::os::raw::c_int,
+		context: *mut VAContextID,
+	) -> VAStatus,
+	pub vaDestroyContext: unsafe extern "C" fn(dpy: VADisplay, context: VAContextID) -> VAStatus,
+	pub vaCreateBuffer: unsafe extern "C" fn(
+		dpy: VADisplay,
+		context: VAContextID,
+		type_: VABufferType::Type,
+		size: ::std::os::raw::c_uint,
+		num_elements: ::std::os::raw::c_uint,
+		data: *mut ::std::os::raw::c_void,
+		buf_id: *mut VABufferID,
+	) -> VAStatus,
+	pub vaMapBuffer:
 		unsafe extern "C" fn(dpy: VADisplay, buf_id: VABufferID, pbuf: *mut *mut ::std::os::raw::c_void) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaUnmapBuffer:
-		Result<unsafe extern "C" fn(dpy: VADisplay, buf_id: VABufferID) -> VAStatus, ::libloading::Error>,
-	pub vaDestroyBuffer:
-		Result<unsafe extern "C" fn(dpy: VADisplay, buffer_id: VABufferID) -> VAStatus, ::libloading::Error>,
-	pub vaExportSurfaceHandle: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			surface_id: VASurfaceID,
-			mem_type: u32,
-			flags: u32,
-			descriptor: *mut ::std::os::raw::c_void,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaBeginPicture: Result<
+	pub vaUnmapBuffer: unsafe extern "C" fn(dpy: VADisplay, buf_id: VABufferID) -> VAStatus,
+	pub vaDestroyBuffer: unsafe extern "C" fn(dpy: VADisplay, buffer_id: VABufferID) -> VAStatus,
+	pub vaExportSurfaceHandle: unsafe extern "C" fn(
+		dpy: VADisplay,
+		surface_id: VASurfaceID,
+		mem_type: u32,
+		flags: u32,
+		descriptor: *mut ::std::os::raw::c_void,
+	) -> VAStatus,
+	pub vaBeginPicture:
 		unsafe extern "C" fn(dpy: VADisplay, context: VAContextID, render_target: VASurfaceID) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaRenderPicture: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			context: VAContextID,
-			buffers: *mut VABufferID,
-			num_buffers: ::std::os::raw::c_int,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaEndPicture:
-		Result<unsafe extern "C" fn(dpy: VADisplay, context: VAContextID) -> VAStatus, ::libloading::Error>,
-	pub vaSyncSurface:
-		Result<unsafe extern "C" fn(dpy: VADisplay, render_target: VASurfaceID) -> VAStatus, ::libloading::Error>,
-	pub vaMaxNumImageFormats:
-		Result<unsafe extern "C" fn(dpy: VADisplay) -> ::std::os::raw::c_int, ::libloading::Error>,
-	pub vaQueryImageFormats: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			format_list: *mut VAImageFormat,
-			num_formats: *mut ::std::os::raw::c_int,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaCreateImage: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			format: *mut VAImageFormat,
-			width: ::std::os::raw::c_int,
-			height: ::std::os::raw::c_int,
-			image: *mut VAImage,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaDestroyImage: Result<unsafe extern "C" fn(dpy: VADisplay, image: VAImageID) -> VAStatus, ::libloading::Error>,
-	pub vaGetImage: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			surface: VASurfaceID,
-			x: ::std::os::raw::c_int,
-			y: ::std::os::raw::c_int,
-			width: ::std::os::raw::c_uint,
-			height: ::std::os::raw::c_uint,
-			image: VAImageID,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaPutImage: Result<
-		unsafe extern "C" fn(
-			dpy: VADisplay,
-			surface: VASurfaceID,
-			image: VAImageID,
-			src_x: ::std::os::raw::c_int,
-			src_y: ::std::os::raw::c_int,
-			src_width: ::std::os::raw::c_uint,
-			src_height: ::std::os::raw::c_uint,
-			dest_x: ::std::os::raw::c_int,
-			dest_y: ::std::os::raw::c_int,
-			dest_width: ::std::os::raw::c_uint,
-			dest_height: ::std::os::raw::c_uint,
-		) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaDeriveImage: Result<
-		unsafe extern "C" fn(dpy: VADisplay, surface: VASurfaceID, image: *mut VAImage) -> VAStatus,
-		::libloading::Error,
-	>,
-	pub vaGetDisplayDRM: Result<unsafe extern "C" fn(fd: ::std::os::raw::c_int) -> VADisplay, ::libloading::Error>,
+	pub vaRenderPicture: unsafe extern "C" fn(
+		dpy: VADisplay,
+		context: VAContextID,
+		buffers: *mut VABufferID,
+		num_buffers: ::std::os::raw::c_int,
+	) -> VAStatus,
+	pub vaEndPicture: unsafe extern "C" fn(dpy: VADisplay, context: VAContextID) -> VAStatus,
+	pub vaSyncSurface: unsafe extern "C" fn(dpy: VADisplay, render_target: VASurfaceID) -> VAStatus,
+	pub vaMaxNumImageFormats: unsafe extern "C" fn(dpy: VADisplay) -> ::std::os::raw::c_int,
+	pub vaQueryImageFormats: unsafe extern "C" fn(
+		dpy: VADisplay,
+		format_list: *mut VAImageFormat,
+		num_formats: *mut ::std::os::raw::c_int,
+	) -> VAStatus,
+	pub vaCreateImage: unsafe extern "C" fn(
+		dpy: VADisplay,
+		format: *mut VAImageFormat,
+		width: ::std::os::raw::c_int,
+		height: ::std::os::raw::c_int,
+		image: *mut VAImage,
+	) -> VAStatus,
+	pub vaDestroyImage: unsafe extern "C" fn(dpy: VADisplay, image: VAImageID) -> VAStatus,
+	pub vaGetImage: unsafe extern "C" fn(
+		dpy: VADisplay,
+		surface: VASurfaceID,
+		x: ::std::os::raw::c_int,
+		y: ::std::os::raw::c_int,
+		width: ::std::os::raw::c_uint,
+		height: ::std::os::raw::c_uint,
+		image: VAImageID,
+	) -> VAStatus,
+	pub vaPutImage: unsafe extern "C" fn(
+		dpy: VADisplay,
+		surface: VASurfaceID,
+		image: VAImageID,
+		src_x: ::std::os::raw::c_int,
+		src_y: ::std::os::raw::c_int,
+		src_width: ::std::os::raw::c_uint,
+		src_height: ::std::os::raw::c_uint,
+		dest_x: ::std::os::raw::c_int,
+		dest_y: ::std::os::raw::c_int,
+		dest_width: ::std::os::raw::c_uint,
+		dest_height: ::std::os::raw::c_uint,
+	) -> VAStatus,
+	pub vaDeriveImage: unsafe extern "C" fn(dpy: VADisplay, surface: VASurfaceID, image: *mut VAImage) -> VAStatus,
+	pub vaGetDisplayDRM: unsafe extern "C" fn(fd: ::std::os::raw::c_int) -> VADisplay,
 }
 impl Va {
 	pub unsafe fn new<P>(path: P) -> Result<Self, ::libloading::Error>
@@ -10257,39 +10195,39 @@ impl Va {
 		L: Into<::libloading::Library>,
 	{
 		let __library = library.into();
-		let vaErrorStr = __library.get(b"vaErrorStr\0").map(|sym| *sym);
-		let vaInitialize = __library.get(b"vaInitialize\0").map(|sym| *sym);
-		let vaTerminate = __library.get(b"vaTerminate\0").map(|sym| *sym);
-		let vaQueryVendorString = __library.get(b"vaQueryVendorString\0").map(|sym| *sym);
-		let vaMaxNumProfiles = __library.get(b"vaMaxNumProfiles\0").map(|sym| *sym);
-		let vaMaxNumEntrypoints = __library.get(b"vaMaxNumEntrypoints\0").map(|sym| *sym);
-		let vaQueryConfigProfiles = __library.get(b"vaQueryConfigProfiles\0").map(|sym| *sym);
-		let vaQueryConfigEntrypoints = __library.get(b"vaQueryConfigEntrypoints\0").map(|sym| *sym);
-		let vaGetConfigAttributes = __library.get(b"vaGetConfigAttributes\0").map(|sym| *sym);
-		let vaCreateConfig = __library.get(b"vaCreateConfig\0").map(|sym| *sym);
-		let vaDestroyConfig = __library.get(b"vaDestroyConfig\0").map(|sym| *sym);
-		let vaQuerySurfaceAttributes = __library.get(b"vaQuerySurfaceAttributes\0").map(|sym| *sym);
-		let vaCreateSurfaces = __library.get(b"vaCreateSurfaces\0").map(|sym| *sym);
-		let vaDestroySurfaces = __library.get(b"vaDestroySurfaces\0").map(|sym| *sym);
-		let vaCreateContext = __library.get(b"vaCreateContext\0").map(|sym| *sym);
-		let vaDestroyContext = __library.get(b"vaDestroyContext\0").map(|sym| *sym);
-		let vaCreateBuffer = __library.get(b"vaCreateBuffer\0").map(|sym| *sym);
-		let vaMapBuffer = __library.get(b"vaMapBuffer\0").map(|sym| *sym);
-		let vaUnmapBuffer = __library.get(b"vaUnmapBuffer\0").map(|sym| *sym);
-		let vaDestroyBuffer = __library.get(b"vaDestroyBuffer\0").map(|sym| *sym);
-		let vaExportSurfaceHandle = __library.get(b"vaExportSurfaceHandle\0").map(|sym| *sym);
-		let vaBeginPicture = __library.get(b"vaBeginPicture\0").map(|sym| *sym);
-		let vaRenderPicture = __library.get(b"vaRenderPicture\0").map(|sym| *sym);
-		let vaEndPicture = __library.get(b"vaEndPicture\0").map(|sym| *sym);
-		let vaSyncSurface = __library.get(b"vaSyncSurface\0").map(|sym| *sym);
-		let vaMaxNumImageFormats = __library.get(b"vaMaxNumImageFormats\0").map(|sym| *sym);
-		let vaQueryImageFormats = __library.get(b"vaQueryImageFormats\0").map(|sym| *sym);
-		let vaCreateImage = __library.get(b"vaCreateImage\0").map(|sym| *sym);
-		let vaDestroyImage = __library.get(b"vaDestroyImage\0").map(|sym| *sym);
-		let vaGetImage = __library.get(b"vaGetImage\0").map(|sym| *sym);
-		let vaPutImage = __library.get(b"vaPutImage\0").map(|sym| *sym);
-		let vaDeriveImage = __library.get(b"vaDeriveImage\0").map(|sym| *sym);
-		let vaGetDisplayDRM = __library.get(b"vaGetDisplayDRM\0").map(|sym| *sym);
+		let vaErrorStr = __library.get(b"vaErrorStr\0").map(|sym| *sym)?;
+		let vaInitialize = __library.get(b"vaInitialize\0").map(|sym| *sym)?;
+		let vaTerminate = __library.get(b"vaTerminate\0").map(|sym| *sym)?;
+		let vaQueryVendorString = __library.get(b"vaQueryVendorString\0").map(|sym| *sym)?;
+		let vaMaxNumProfiles = __library.get(b"vaMaxNumProfiles\0").map(|sym| *sym)?;
+		let vaMaxNumEntrypoints = __library.get(b"vaMaxNumEntrypoints\0").map(|sym| *sym)?;
+		let vaQueryConfigProfiles = __library.get(b"vaQueryConfigProfiles\0").map(|sym| *sym)?;
+		let vaQueryConfigEntrypoints = __library.get(b"vaQueryConfigEntrypoints\0").map(|sym| *sym)?;
+		let vaGetConfigAttributes = __library.get(b"vaGetConfigAttributes\0").map(|sym| *sym)?;
+		let vaCreateConfig = __library.get(b"vaCreateConfig\0").map(|sym| *sym)?;
+		let vaDestroyConfig = __library.get(b"vaDestroyConfig\0").map(|sym| *sym)?;
+		let vaQuerySurfaceAttributes = __library.get(b"vaQuerySurfaceAttributes\0").map(|sym| *sym)?;
+		let vaCreateSurfaces = __library.get(b"vaCreateSurfaces\0").map(|sym| *sym)?;
+		let vaDestroySurfaces = __library.get(b"vaDestroySurfaces\0").map(|sym| *sym)?;
+		let vaCreateContext = __library.get(b"vaCreateContext\0").map(|sym| *sym)?;
+		let vaDestroyContext = __library.get(b"vaDestroyContext\0").map(|sym| *sym)?;
+		let vaCreateBuffer = __library.get(b"vaCreateBuffer\0").map(|sym| *sym)?;
+		let vaMapBuffer = __library.get(b"vaMapBuffer\0").map(|sym| *sym)?;
+		let vaUnmapBuffer = __library.get(b"vaUnmapBuffer\0").map(|sym| *sym)?;
+		let vaDestroyBuffer = __library.get(b"vaDestroyBuffer\0").map(|sym| *sym)?;
+		let vaExportSurfaceHandle = __library.get(b"vaExportSurfaceHandle\0").map(|sym| *sym)?;
+		let vaBeginPicture = __library.get(b"vaBeginPicture\0").map(|sym| *sym)?;
+		let vaRenderPicture = __library.get(b"vaRenderPicture\0").map(|sym| *sym)?;
+		let vaEndPicture = __library.get(b"vaEndPicture\0").map(|sym| *sym)?;
+		let vaSyncSurface = __library.get(b"vaSyncSurface\0").map(|sym| *sym)?;
+		let vaMaxNumImageFormats = __library.get(b"vaMaxNumImageFormats\0").map(|sym| *sym)?;
+		let vaQueryImageFormats = __library.get(b"vaQueryImageFormats\0").map(|sym| *sym)?;
+		let vaCreateImage = __library.get(b"vaCreateImage\0").map(|sym| *sym)?;
+		let vaDestroyImage = __library.get(b"vaDestroyImage\0").map(|sym| *sym)?;
+		let vaGetImage = __library.get(b"vaGetImage\0").map(|sym| *sym)?;
+		let vaPutImage = __library.get(b"vaPutImage\0").map(|sym| *sym)?;
+		let vaDeriveImage = __library.get(b"vaDeriveImage\0").map(|sym| *sym)?;
+		let vaGetDisplayDRM = __library.get(b"vaGetDisplayDRM\0").map(|sym| *sym)?;
 		Ok(Va {
 			__library,
 			vaErrorStr,
@@ -10329,7 +10267,7 @@ impl Va {
 	}
 	#[doc = " Returns a short english description of error_status"]
 	pub unsafe fn vaErrorStr(&self, error_status: VAStatus) -> *const ::std::os::raw::c_char {
-		(self.vaErrorStr.as_ref().expect("Expected function, got error."))(error_status)
+		(self.vaErrorStr)(error_status)
 	}
 	#[doc = " Initialize the library"]
 	pub unsafe fn vaInitialize(
@@ -10338,29 +10276,23 @@ impl Va {
 		major_version: *mut ::std::os::raw::c_int,
 		minor_version: *mut ::std::os::raw::c_int,
 	) -> VAStatus {
-		(self.vaInitialize.as_ref().expect("Expected function, got error."))(dpy, major_version, minor_version)
+		(self.vaInitialize)(dpy, major_version, minor_version)
 	}
 	#[doc = " After this call, all library internal resources will be cleaned up"]
 	pub unsafe fn vaTerminate(&self, dpy: VADisplay) -> VAStatus {
-		(self.vaTerminate.as_ref().expect("Expected function, got error."))(dpy)
+		(self.vaTerminate)(dpy)
 	}
 	#[doc = " vaQueryVendorString returns a pointer to a zero-terminated string\n describing some aspects of the VA implemenation on a specific\n hardware accelerator. The format of the returned string is vendor\n specific and at the discretion of the implementer.\n e.g. for the Intel GMA500 implementation, an example would be:\n \"Intel GMA500 - 2.0.0.32L.0005\""]
 	pub unsafe fn vaQueryVendorString(&self, dpy: VADisplay) -> *const ::std::os::raw::c_char {
-		(self
-			.vaQueryVendorString
-			.as_ref()
-			.expect("Expected function, got error."))(dpy)
+		(self.vaQueryVendorString)(dpy)
 	}
 	#[doc = " Get maximum number of profiles supported by the implementation"]
 	pub unsafe fn vaMaxNumProfiles(&self, dpy: VADisplay) -> ::std::os::raw::c_int {
-		(self.vaMaxNumProfiles.as_ref().expect("Expected function, got error."))(dpy)
+		(self.vaMaxNumProfiles)(dpy)
 	}
 	#[doc = " Get maximum number of entrypoints supported by the implementation"]
 	pub unsafe fn vaMaxNumEntrypoints(&self, dpy: VADisplay) -> ::std::os::raw::c_int {
-		(self
-			.vaMaxNumEntrypoints
-			.as_ref()
-			.expect("Expected function, got error."))(dpy)
+		(self.vaMaxNumEntrypoints)(dpy)
 	}
 	#[doc = " Query supported profiles\n The caller must provide a \"profile_list\" array that can hold at\n least vaMaxNumProfile() entries. The actual number of profiles\n returned in \"profile_list\" is returned in \"num_profile\"."]
 	pub unsafe fn vaQueryConfigProfiles(
@@ -10369,10 +10301,7 @@ impl Va {
 		profile_list: *mut VAProfile::Type,
 		num_profiles: *mut ::std::os::raw::c_int,
 	) -> VAStatus {
-		(self
-			.vaQueryConfigProfiles
-			.as_ref()
-			.expect("Expected function, got error."))(dpy, profile_list, num_profiles)
+		(self.vaQueryConfigProfiles)(dpy, profile_list, num_profiles)
 	}
 	#[doc = " Query supported entrypoints for a given profile\n The caller must provide an \"entrypoint_list\" array that can hold at\n least vaMaxNumEntrypoints() entries. The actual number of entrypoints\n returned in \"entrypoint_list\" is returned in \"num_entrypoints\"."]
 	pub unsafe fn vaQueryConfigEntrypoints(
@@ -10382,10 +10311,7 @@ impl Va {
 		entrypoint_list: *mut VAEntrypoint::Type,
 		num_entrypoints: *mut ::std::os::raw::c_int,
 	) -> VAStatus {
-		(self
-			.vaQueryConfigEntrypoints
-			.as_ref()
-			.expect("Expected function, got error."))(dpy, profile, entrypoint_list, num_entrypoints)
+		(self.vaQueryConfigEntrypoints)(dpy, profile, entrypoint_list, num_entrypoints)
 	}
 	#[doc = " Get attributes for a given profile/entrypoint pair\n The caller must provide an \"attrib_list\" with all attributes to be\n retrieved.  Upon return, the attributes in \"attrib_list\" have been\n updated with their value.  Unknown attributes or attributes that are\n not supported for the given profile/entrypoint pair will have their\n value set to VA_ATTRIB_NOT_SUPPORTED"]
 	pub unsafe fn vaGetConfigAttributes(
@@ -10396,10 +10322,7 @@ impl Va {
 		attrib_list: *mut VAConfigAttrib,
 		num_attribs: ::std::os::raw::c_int,
 	) -> VAStatus {
-		(self
-			.vaGetConfigAttributes
-			.as_ref()
-			.expect("Expected function, got error."))(dpy, profile, entrypoint, attrib_list, num_attribs)
+		(self.vaGetConfigAttributes)(dpy, profile, entrypoint, attrib_list, num_attribs)
 	}
 	#[doc = " Create a configuration for the video decode/encode/processing pipeline\n it passes in the attribute list that specifies the attributes it cares\n about, with the rest taking default values."]
 	pub unsafe fn vaCreateConfig(
@@ -10411,18 +10334,11 @@ impl Va {
 		num_attribs: ::std::os::raw::c_int,
 		config_id: *mut VAConfigID,
 	) -> VAStatus {
-		(self.vaCreateConfig.as_ref().expect("Expected function, got error."))(
-			dpy,
-			profile,
-			entrypoint,
-			attrib_list,
-			num_attribs,
-			config_id,
-		)
+		(self.vaCreateConfig)(dpy, profile, entrypoint, attrib_list, num_attribs, config_id)
 	}
 	#[doc = " Free resources associdated with a given config"]
 	pub unsafe fn vaDestroyConfig(&self, dpy: VADisplay, config_id: VAConfigID) -> VAStatus {
-		(self.vaDestroyConfig.as_ref().expect("Expected function, got error."))(dpy, config_id)
+		(self.vaDestroyConfig)(dpy, config_id)
 	}
 	#[doc = " \\brief Queries surface attributes for the supplied config.\n\n This function queries for all supported attributes for the\n supplied VA \\c config. In particular, if the underlying hardware\n supports the creation of VA surfaces in various formats, then\n this function will enumerate all pixel formats that are supported.\n\n The \\c attrib_list array is allocated by the user and \\c\n num_attribs shall be initialized to the number of allocated\n elements in that array. Upon successful return, the actual number\n of attributes will be overwritten into \\c num_attribs. Otherwise,\n \\c VA_STATUS_ERROR_MAX_NUM_EXCEEDED is returned and \\c num_attribs\n is adjusted to the number of elements that would be returned if\n enough space was available.\n\n Note: it is perfectly valid to pass NULL to the \\c attrib_list\n argument when vaQuerySurfaceAttributes() is used to determine the\n actual number of elements that need to be allocated.\n\n @param[in] dpy               the VA display\n @param[in] config            the config identifying a codec or a video\n     processing pipeline\n @param[out] attrib_list      the output array of #VASurfaceAttrib elements\n @param[in,out] num_attribs   the number of elements allocated on\n      input, the number of elements actually filled in output"]
 	pub unsafe fn vaQuerySurfaceAttributes(
@@ -10432,10 +10348,7 @@ impl Va {
 		attrib_list: *mut VASurfaceAttrib,
 		num_attribs: *mut ::std::os::raw::c_uint,
 	) -> VAStatus {
-		(self
-			.vaQuerySurfaceAttributes
-			.as_ref()
-			.expect("Expected function, got error."))(dpy, config, attrib_list, num_attribs)
+		(self.vaQuerySurfaceAttributes)(dpy, config, attrib_list, num_attribs)
 	}
 	#[doc = " \\brief Creates an array of surfaces\n\n Creates an array of surfaces. The optional list of attributes shall\n be constructed based on what the underlying hardware could expose\n through vaQuerySurfaceAttributes().\n\n @param[in] dpy               the VA display\n @param[in] format            the desired surface format. See \\c VA_RT_FORMAT_*\n @param[in] width             the surface width\n @param[in] height            the surface height\n @param[out] surfaces         the array of newly created surfaces\n @param[in] num_surfaces      the number of surfaces to create\n @param[in] attrib_list       the list of (optional) attributes, or \\c NULL\n @param[in] num_attribs       the number of attributes supplied in\n     \\c attrib_list, or zero"]
 	pub unsafe fn vaCreateSurfaces(
@@ -10449,7 +10362,7 @@ impl Va {
 		attrib_list: *mut VASurfaceAttrib,
 		num_attribs: ::std::os::raw::c_uint,
 	) -> VAStatus {
-		(self.vaCreateSurfaces.as_ref().expect("Expected function, got error."))(
+		(self.vaCreateSurfaces)(
 			dpy,
 			format,
 			width,
@@ -10467,7 +10380,7 @@ impl Va {
 		surfaces: *mut VASurfaceID,
 		num_surfaces: ::std::os::raw::c_int,
 	) -> VAStatus {
-		(self.vaDestroySurfaces.as_ref().expect("Expected function, got error."))(dpy, surfaces, num_surfaces)
+		(self.vaDestroySurfaces)(dpy, surfaces, num_surfaces)
 	}
 	#[doc = " vaCreateContext - Create a context\n  dpy: display\n  config_id: configuration for the context\n  picture_width: coded picture width\n  picture_height: coded picture height\n  flag: any combination of the following:\n    VA_PROGRESSIVE (only progressive frame pictures in the sequence when set)\n  render_targets: a hint for render targets (surfaces) tied to the context\n  num_render_targets: number of render targets in the above array\n  context: created context id upon return"]
 	pub unsafe fn vaCreateContext(
@@ -10481,7 +10394,7 @@ impl Va {
 		num_render_targets: ::std::os::raw::c_int,
 		context: *mut VAContextID,
 	) -> VAStatus {
-		(self.vaCreateContext.as_ref().expect("Expected function, got error."))(
+		(self.vaCreateContext)(
 			dpy,
 			config_id,
 			picture_width,
@@ -10494,7 +10407,7 @@ impl Va {
 	}
 	#[doc = " vaDestroyContext - Destroy a context\n  dpy: display\n  context: context to be destroyed"]
 	pub unsafe fn vaDestroyContext(&self, dpy: VADisplay, context: VAContextID) -> VAStatus {
-		(self.vaDestroyContext.as_ref().expect("Expected function, got error."))(dpy, context)
+		(self.vaDestroyContext)(dpy, context)
 	}
 	#[doc = " Creates a buffer for \"num_elements\" elements of \"size\" bytes and\n initalize with \"data\".\n if \"data\" is null, then the contents of the buffer data store\n are undefined.\n Basically there are two ways to get buffer data to the server side. One is\n to call vaCreateBuffer() with a non-null \"data\", which results the data being\n copied to the data store on the server side.  A different method that\n eliminates this copy is to pass null as \"data\" when calling vaCreateBuffer(),\n and then use vaMapBuffer() to map the data store from the server side to the\n client address space for access.\n The user must call vaDestroyBuffer() to destroy a buffer.\n  Note: image buffers are created by the library, not the client. Please see\n        vaCreateImage on how image buffers are managed."]
 	pub unsafe fn vaCreateBuffer(
@@ -10507,15 +10420,7 @@ impl Va {
 		data: *mut ::std::os::raw::c_void,
 		buf_id: *mut VABufferID,
 	) -> VAStatus {
-		(self.vaCreateBuffer.as_ref().expect("Expected function, got error."))(
-			dpy,
-			context,
-			type_,
-			size,
-			num_elements,
-			data,
-			buf_id,
-		)
+		(self.vaCreateBuffer)(dpy, context, type_, size, num_elements, data, buf_id)
 	}
 	#[doc = " Map data store of the buffer into the client's address space\n vaCreateBuffer() needs to be called with \"data\" set to NULL before\n calling vaMapBuffer()\n\n if buffer type is VAEncCodedBufferType, pbuf points to link-list of\n VACodedBufferSegment, and the list is terminated if \"next\" is NULL"]
 	pub unsafe fn vaMapBuffer(
@@ -10524,15 +10429,15 @@ impl Va {
 		buf_id: VABufferID,
 		pbuf: *mut *mut ::std::os::raw::c_void,
 	) -> VAStatus {
-		(self.vaMapBuffer.as_ref().expect("Expected function, got error."))(dpy, buf_id, pbuf)
+		(self.vaMapBuffer)(dpy, buf_id, pbuf)
 	}
 	#[doc = " After client making changes to a mapped data store, it needs to\n \"Unmap\" it to let the server know that the data is ready to be\n consumed by the server"]
 	pub unsafe fn vaUnmapBuffer(&self, dpy: VADisplay, buf_id: VABufferID) -> VAStatus {
-		(self.vaUnmapBuffer.as_ref().expect("Expected function, got error."))(dpy, buf_id)
+		(self.vaUnmapBuffer)(dpy, buf_id)
 	}
 	#[doc = " After this call, the buffer is deleted and this buffer_id is no longer valid\n\n A buffer can be re-used and sent to the server by another Begin/Render/End\n sequence if vaDestroyBuffer() is not called with this buffer.\n\n Note re-using a shared buffer (e.g. a slice data buffer) between the host and the\n hardware accelerator can result in performance dropping."]
 	pub unsafe fn vaDestroyBuffer(&self, dpy: VADisplay, buffer_id: VABufferID) -> VAStatus {
-		(self.vaDestroyBuffer.as_ref().expect("Expected function, got error."))(dpy, buffer_id)
+		(self.vaDestroyBuffer)(dpy, buffer_id)
 	}
 	#[doc = " \\brief Export a handle to a surface for use with an external API\n\n The exported handles are owned by the caller, and the caller is\n responsible for freeing them when no longer needed (e.g. by closing\n DRM PRIME file descriptors).\n\n This does not perform any synchronisation.  If the contents of the\n surface will be read, vaSyncSurface() must be called before doing so.\n If the contents of the surface are written, then all operations must\n be completed externally before using the surface again by via VA-API\n functions.\n\n @param[in] dpy          VA display.\n @param[in] surface_id   Surface to export.\n @param[in] mem_type     Memory type to export to.\n @param[in] flags        Combination of flags to apply\n   (VA_EXPORT_SURFACE_*).\n @param[out] descriptor  Pointer to the descriptor structure to fill\n   with the handle details.  The type of this structure depends on\n   the value of mem_type.\n\n @return Status code:\n - VA_STATUS_SUCCESS:    Success.\n - VA_STATUS_ERROR_INVALID_DISPLAY:  The display is not valid.\n - VA_STATUS_ERROR_UNIMPLEMENTED:  The driver does not implement\n     this interface.\n - VA_STATUS_ERROR_INVALID_SURFACE:  The surface is not valid, or\n     the surface is not exportable in the specified way.\n - VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE:  The driver does not\n     support exporting surfaces to the specified memory type."]
 	pub unsafe fn vaExportSurfaceHandle(
@@ -10543,14 +10448,11 @@ impl Va {
 		flags: u32,
 		descriptor: *mut ::std::os::raw::c_void,
 	) -> VAStatus {
-		(self
-			.vaExportSurfaceHandle
-			.as_ref()
-			.expect("Expected function, got error."))(dpy, surface_id, mem_type, flags, descriptor)
+		(self.vaExportSurfaceHandle)(dpy, surface_id, mem_type, flags, descriptor)
 	}
 	#[doc = " Get ready for a video pipeline\n - decode a picture to a target surface\n - encode a picture from a target surface\n - process a picture to a target surface"]
 	pub unsafe fn vaBeginPicture(&self, dpy: VADisplay, context: VAContextID, render_target: VASurfaceID) -> VAStatus {
-		(self.vaBeginPicture.as_ref().expect("Expected function, got error."))(dpy, context, render_target)
+		(self.vaBeginPicture)(dpy, context, render_target)
 	}
 	#[doc = " Send video decode, encode or processing buffers to the server."]
 	pub unsafe fn vaRenderPicture(
@@ -10560,22 +10462,19 @@ impl Va {
 		buffers: *mut VABufferID,
 		num_buffers: ::std::os::raw::c_int,
 	) -> VAStatus {
-		(self.vaRenderPicture.as_ref().expect("Expected function, got error."))(dpy, context, buffers, num_buffers)
+		(self.vaRenderPicture)(dpy, context, buffers, num_buffers)
 	}
 	#[doc = " Make the end of rendering for a picture.\n The server should start processing all pending operations for this\n surface. This call is non-blocking. The client can start another\n Begin/Render/End sequence on a different render target.\n if VAContextID used in this function previously successfully passed\n vaMFAddContext call, real processing will be started during vaMFSubmit"]
 	pub unsafe fn vaEndPicture(&self, dpy: VADisplay, context: VAContextID) -> VAStatus {
-		(self.vaEndPicture.as_ref().expect("Expected function, got error."))(dpy, context)
+		(self.vaEndPicture)(dpy, context)
 	}
 	#[doc = " This function blocks until all pending operations on the render target\n have been completed.  Upon return it is safe to use the render target for a\n different picture."]
 	pub unsafe fn vaSyncSurface(&self, dpy: VADisplay, render_target: VASurfaceID) -> VAStatus {
-		(self.vaSyncSurface.as_ref().expect("Expected function, got error."))(dpy, render_target)
+		(self.vaSyncSurface)(dpy, render_target)
 	}
 	#[doc = " Get maximum number of image formats supported by the implementation"]
 	pub unsafe fn vaMaxNumImageFormats(&self, dpy: VADisplay) -> ::std::os::raw::c_int {
-		(self
-			.vaMaxNumImageFormats
-			.as_ref()
-			.expect("Expected function, got error."))(dpy)
+		(self.vaMaxNumImageFormats)(dpy)
 	}
 	#[doc = " Query supported image formats\n The caller must provide a \"format_list\" array that can hold at\n least vaMaxNumImageFormats() entries. The actual number of formats\n returned in \"format_list\" is returned in \"num_formats\"."]
 	pub unsafe fn vaQueryImageFormats(
@@ -10584,10 +10483,7 @@ impl Va {
 		format_list: *mut VAImageFormat,
 		num_formats: *mut ::std::os::raw::c_int,
 	) -> VAStatus {
-		(self
-			.vaQueryImageFormats
-			.as_ref()
-			.expect("Expected function, got error."))(dpy, format_list, num_formats)
+		(self.vaQueryImageFormats)(dpy, format_list, num_formats)
 	}
 	#[doc = " Create a VAImage structure\n The width and height fields returned in the VAImage structure may get\n enlarged for some YUV formats. Upon return from this function,\n image->buf has been created and proper storage allocated by the library.\n The client can access the image through the Map/Unmap calls."]
 	pub unsafe fn vaCreateImage(
@@ -10598,11 +10494,11 @@ impl Va {
 		height: ::std::os::raw::c_int,
 		image: *mut VAImage,
 	) -> VAStatus {
-		(self.vaCreateImage.as_ref().expect("Expected function, got error."))(dpy, format, width, height, image)
+		(self.vaCreateImage)(dpy, format, width, height, image)
 	}
 	#[doc = " Should call DestroyImage before destroying the surface it is bound to"]
 	pub unsafe fn vaDestroyImage(&self, dpy: VADisplay, image: VAImageID) -> VAStatus {
-		(self.vaDestroyImage.as_ref().expect("Expected function, got error."))(dpy, image)
+		(self.vaDestroyImage)(dpy, image)
 	}
 	#[doc = " Retrive surface data into a VAImage\n Image must be in a format supported by the implementation"]
 	pub unsafe fn vaGetImage(
@@ -10615,7 +10511,7 @@ impl Va {
 		height: ::std::os::raw::c_uint,
 		image: VAImageID,
 	) -> VAStatus {
-		(self.vaGetImage.as_ref().expect("Expected function, got error."))(dpy, surface, x, y, width, height, image)
+		(self.vaGetImage)(dpy, surface, x, y, width, height, image)
 	}
 	#[doc = " Copy data from a VAImage to a surface\n Image must be in a format supported by the implementation\n Returns a VA_STATUS_ERROR_SURFACE_BUSY if the surface\n shouldn't be rendered into when this is called"]
 	pub unsafe fn vaPutImage(
@@ -10632,7 +10528,7 @@ impl Va {
 		dest_width: ::std::os::raw::c_uint,
 		dest_height: ::std::os::raw::c_uint,
 	) -> VAStatus {
-		(self.vaPutImage.as_ref().expect("Expected function, got error."))(
+		(self.vaPutImage)(
 			dpy,
 			surface,
 			image,
@@ -10648,10 +10544,1348 @@ impl Va {
 	}
 	#[doc = " Derive an VAImage from an existing surface.\n This interface will derive a VAImage and corresponding image buffer from\n an existing VA Surface. The image buffer can then be mapped/unmapped for\n direct CPU access. This operation is only possible on implementations with\n direct rendering capabilities and internal surface formats that can be\n represented with a VAImage. When the operation is not possible this interface\n will return VA_STATUS_ERROR_OPERATION_FAILED. Clients should then fall back\n to using vaCreateImage + vaPutImage to accomplish the same task in an\n indirect manner.\n\n Implementations should only return success when the resulting image buffer\n would be useable with vaMap/Unmap.\n\n When directly accessing a surface special care must be taken to insure\n proper synchronization with the graphics hardware. Clients should call\n vaQuerySurfaceStatus to insure that a surface is not the target of concurrent\n rendering or currently being displayed by an overlay.\n\n Additionally nothing about the contents of a surface should be assumed\n following a vaPutSurface. Implementations are free to modify the surface for\n scaling or subpicture blending within a call to vaPutImage.\n\n Calls to vaPutImage or vaGetImage using the same surface from which the image\n has been derived will return VA_STATUS_ERROR_SURFACE_BUSY. vaPutImage or\n vaGetImage with other surfaces is supported.\n\n An image created with vaDeriveImage should be freed with vaDestroyImage. The\n image and image buffer structures will be destroyed; however, the underlying\n surface will remain unchanged until freed with vaDestroySurfaces."]
 	pub unsafe fn vaDeriveImage(&self, dpy: VADisplay, surface: VASurfaceID, image: *mut VAImage) -> VAStatus {
-		(self.vaDeriveImage.as_ref().expect("Expected function, got error."))(dpy, surface, image)
+		(self.vaDeriveImage)(dpy, surface, image)
 	}
 	#[doc = " \\brief Returns a VA display derived from the specified DRM connection.\n\n This function returns a (possibly cached) VA display from the\n specified DRM connection @fd.\n\n @param[in]   fd      the DRM connection descriptor\n @return the VA display"]
 	pub unsafe fn vaGetDisplayDRM(&self, fd: ::std::os::raw::c_int) -> VADisplay {
-		(self.vaGetDisplayDRM.as_ref().expect("Expected function, got error."))(fd)
+		(self.vaGetDisplayDRM)(fd)
 	}
 }
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VARectangle"][::std::mem::size_of::<_VARectangle>() - 8usize];
+	["Alignment of _VARectangle"][::std::mem::align_of::<_VARectangle>() - 2usize];
+	["Offset of field: _VARectangle::x"][::std::mem::offset_of!(_VARectangle, x) - 0usize];
+	["Offset of field: _VARectangle::y"][::std::mem::offset_of!(_VARectangle, y) - 2usize];
+	["Offset of field: _VARectangle::width"][::std::mem::offset_of!(_VARectangle, width) - 4usize];
+	["Offset of field: _VARectangle::height"][::std::mem::offset_of!(_VARectangle, height) - 6usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAConfigAttrib"][::std::mem::size_of::<_VAConfigAttrib>() - 8usize];
+	["Alignment of _VAConfigAttrib"][::std::mem::align_of::<_VAConfigAttrib>() - 4usize];
+	["Offset of field: _VAConfigAttrib::type_"][::std::mem::offset_of!(_VAConfigAttrib, type_) - 0usize];
+	["Offset of field: _VAConfigAttrib::value"][::std::mem::offset_of!(_VAConfigAttrib, value) - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAGenericValue__bindgen_ty_1"][::std::mem::size_of::<_VAGenericValue__bindgen_ty_1>() - 8usize];
+	["Alignment of _VAGenericValue__bindgen_ty_1"][::std::mem::align_of::<_VAGenericValue__bindgen_ty_1>() - 8usize];
+	["Offset of field: _VAGenericValue__bindgen_ty_1::i"]
+		[::std::mem::offset_of!(_VAGenericValue__bindgen_ty_1, i) - 0usize];
+	["Offset of field: _VAGenericValue__bindgen_ty_1::f"]
+		[::std::mem::offset_of!(_VAGenericValue__bindgen_ty_1, f) - 0usize];
+	["Offset of field: _VAGenericValue__bindgen_ty_1::p"]
+		[::std::mem::offset_of!(_VAGenericValue__bindgen_ty_1, p) - 0usize];
+	["Offset of field: _VAGenericValue__bindgen_ty_1::fn_"]
+		[::std::mem::offset_of!(_VAGenericValue__bindgen_ty_1, fn_) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAGenericValue"][::std::mem::size_of::<_VAGenericValue>() - 16usize];
+	["Alignment of _VAGenericValue"][::std::mem::align_of::<_VAGenericValue>() - 8usize];
+	["Offset of field: _VAGenericValue::type_"][::std::mem::offset_of!(_VAGenericValue, type_) - 0usize];
+	["Offset of field: _VAGenericValue::value"][::std::mem::offset_of!(_VAGenericValue, value) - 8usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VASurfaceAttrib"][::std::mem::size_of::<_VASurfaceAttrib>() - 24usize];
+	["Alignment of _VASurfaceAttrib"][::std::mem::align_of::<_VASurfaceAttrib>() - 8usize];
+	["Offset of field: _VASurfaceAttrib::type_"][::std::mem::offset_of!(_VASurfaceAttrib, type_) - 0usize];
+	["Offset of field: _VASurfaceAttrib::flags"][::std::mem::offset_of!(_VASurfaceAttrib, flags) - 4usize];
+	["Offset of field: _VASurfaceAttrib::value"][::std::mem::offset_of!(_VASurfaceAttrib, value) - 8usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VASurfaceAttribExternalBuffers"][::std::mem::size_of::<_VASurfaceAttribExternalBuffers>() - 80usize];
+	["Alignment of _VASurfaceAttribExternalBuffers"]
+		[::std::mem::align_of::<_VASurfaceAttribExternalBuffers>() - 8usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::pixel_format"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, pixel_format) - 0usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::width"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, width) - 4usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::height"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, height) - 8usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::data_size"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, data_size) - 12usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::num_planes"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, num_planes) - 16usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::pitches"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, pitches) - 20usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::offsets"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, offsets) - 36usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::buffers"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, buffers) - 56usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::num_buffers"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, num_buffers) - 64usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::flags"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, flags) - 68usize];
+	["Offset of field: _VASurfaceAttribExternalBuffers::private_data"]
+		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, private_data) - 72usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncPackedHeaderParameterBuffer"][::std::mem::size_of::<_VAEncPackedHeaderParameterBuffer>() - 28usize];
+	["Alignment of _VAEncPackedHeaderParameterBuffer"]
+		[::std::mem::align_of::<_VAEncPackedHeaderParameterBuffer>() - 4usize];
+	["Offset of field: _VAEncPackedHeaderParameterBuffer::type_"]
+		[::std::mem::offset_of!(_VAEncPackedHeaderParameterBuffer, type_) - 0usize];
+	["Offset of field: _VAEncPackedHeaderParameterBuffer::bit_length"]
+		[::std::mem::offset_of!(_VAEncPackedHeaderParameterBuffer, bit_length) - 4usize];
+	["Offset of field: _VAEncPackedHeaderParameterBuffer::has_emulation_bytes"]
+		[::std::mem::offset_of!(_VAEncPackedHeaderParameterBuffer, has_emulation_bytes) - 8usize];
+	["Offset of field: _VAEncPackedHeaderParameterBuffer::va_reserved"]
+		[::std::mem::offset_of!(_VAEncPackedHeaderParameterBuffer, va_reserved) - 12usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncMiscParameterBuffer"][::std::mem::size_of::<_VAEncMiscParameterBuffer>() - 4usize];
+	["Alignment of _VAEncMiscParameterBuffer"][::std::mem::align_of::<_VAEncMiscParameterBuffer>() - 4usize];
+	["Offset of field: _VAEncMiscParameterBuffer::type_"]
+		[::std::mem::offset_of!(_VAEncMiscParameterBuffer, type_) - 0usize];
+	["Offset of field: _VAEncMiscParameterBuffer::data"]
+		[::std::mem::offset_of!(_VAEncMiscParameterBuffer, data) - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncMiscParameterRateControl__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncMiscParameterRateControl__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncMiscParameterRateControl__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncMiscParameterRateControl__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncMiscParameterRateControl__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncMiscParameterRateControl__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncMiscParameterRateControl__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncMiscParameterRateControl__bindgen_ty_1>() - 4usize];
+	["Offset of field: _VAEncMiscParameterRateControl__bindgen_ty_1::bits"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl__bindgen_ty_1, bits) - 0usize];
+	["Offset of field: _VAEncMiscParameterRateControl__bindgen_ty_1::value"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl__bindgen_ty_1, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncMiscParameterRateControl"][::std::mem::size_of::<_VAEncMiscParameterRateControl>() - 60usize];
+	["Alignment of _VAEncMiscParameterRateControl"][::std::mem::align_of::<_VAEncMiscParameterRateControl>() - 4usize];
+	["Offset of field: _VAEncMiscParameterRateControl::bits_per_second"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, bits_per_second) - 0usize];
+	["Offset of field: _VAEncMiscParameterRateControl::target_percentage"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, target_percentage) - 4usize];
+	["Offset of field: _VAEncMiscParameterRateControl::window_size"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, window_size) - 8usize];
+	["Offset of field: _VAEncMiscParameterRateControl::initial_qp"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, initial_qp) - 12usize];
+	["Offset of field: _VAEncMiscParameterRateControl::min_qp"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, min_qp) - 16usize];
+	["Offset of field: _VAEncMiscParameterRateControl::basic_unit_size"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, basic_unit_size) - 20usize];
+	["Offset of field: _VAEncMiscParameterRateControl::rc_flags"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, rc_flags) - 24usize];
+	["Offset of field: _VAEncMiscParameterRateControl::ICQ_quality_factor"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, ICQ_quality_factor) - 28usize];
+	["Offset of field: _VAEncMiscParameterRateControl::max_qp"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, max_qp) - 32usize];
+	["Offset of field: _VAEncMiscParameterRateControl::quality_factor"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, quality_factor) - 36usize];
+	["Offset of field: _VAEncMiscParameterRateControl::target_frame_size"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, target_frame_size) - 40usize];
+	["Offset of field: _VAEncMiscParameterRateControl::va_reserved"]
+		[::std::mem::offset_of!(_VAEncMiscParameterRateControl, va_reserved) - 44usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncMiscParameterFrameRate__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncMiscParameterFrameRate__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncMiscParameterFrameRate__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncMiscParameterFrameRate__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncMiscParameterFrameRate__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncMiscParameterFrameRate__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncMiscParameterFrameRate__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncMiscParameterFrameRate__bindgen_ty_1>() - 4usize];
+	["Offset of field: _VAEncMiscParameterFrameRate__bindgen_ty_1::bits"]
+		[::std::mem::offset_of!(_VAEncMiscParameterFrameRate__bindgen_ty_1, bits) - 0usize];
+	["Offset of field: _VAEncMiscParameterFrameRate__bindgen_ty_1::value"]
+		[::std::mem::offset_of!(_VAEncMiscParameterFrameRate__bindgen_ty_1, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncMiscParameterFrameRate"][::std::mem::size_of::<_VAEncMiscParameterFrameRate>() - 24usize];
+	["Alignment of _VAEncMiscParameterFrameRate"][::std::mem::align_of::<_VAEncMiscParameterFrameRate>() - 4usize];
+	["Offset of field: _VAEncMiscParameterFrameRate::framerate"]
+		[::std::mem::offset_of!(_VAEncMiscParameterFrameRate, framerate) - 0usize];
+	["Offset of field: _VAEncMiscParameterFrameRate::framerate_flags"]
+		[::std::mem::offset_of!(_VAEncMiscParameterFrameRate, framerate_flags) - 4usize];
+	["Offset of field: _VAEncMiscParameterFrameRate::va_reserved"]
+		[::std::mem::offset_of!(_VAEncMiscParameterFrameRate, va_reserved) - 8usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncMiscParameterHRD"][::std::mem::size_of::<_VAEncMiscParameterHRD>() - 24usize];
+	["Alignment of _VAEncMiscParameterHRD"][::std::mem::align_of::<_VAEncMiscParameterHRD>() - 4usize];
+	["Offset of field: _VAEncMiscParameterHRD::initial_buffer_fullness"]
+		[::std::mem::offset_of!(_VAEncMiscParameterHRD, initial_buffer_fullness) - 0usize];
+	["Offset of field: _VAEncMiscParameterHRD::buffer_size"]
+		[::std::mem::offset_of!(_VAEncMiscParameterHRD, buffer_size) - 4usize];
+	["Offset of field: _VAEncMiscParameterHRD::va_reserved"]
+		[::std::mem::offset_of!(_VAEncMiscParameterHRD, va_reserved) - 8usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureH264"][::std::mem::size_of::<_VAPictureH264>() - 36usize];
+	["Alignment of _VAPictureH264"][::std::mem::align_of::<_VAPictureH264>() - 4usize];
+	["Offset of field: _VAPictureH264::picture_id"][::std::mem::offset_of!(_VAPictureH264, picture_id) - 0usize];
+	["Offset of field: _VAPictureH264::frame_idx"][::std::mem::offset_of!(_VAPictureH264, frame_idx) - 4usize];
+	["Offset of field: _VAPictureH264::flags"][::std::mem::offset_of!(_VAPictureH264, flags) - 8usize];
+	["Offset of field: _VAPictureH264::TopFieldOrderCnt"]
+		[::std::mem::offset_of!(_VAPictureH264, TopFieldOrderCnt) - 12usize];
+	["Offset of field: _VAPictureH264::BottomFieldOrderCnt"]
+		[::std::mem::offset_of!(_VAPictureH264, BottomFieldOrderCnt) - 16usize];
+	["Offset of field: _VAPictureH264::va_reserved"][::std::mem::offset_of!(_VAPictureH264, va_reserved) - 20usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureParameterBufferH264__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAPictureParameterBufferH264__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAPictureParameterBufferH264__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAPictureParameterBufferH264__bindgen_ty_1>() - 4usize];
+	["Offset of field: _VAPictureParameterBufferH264__bindgen_ty_1::bits"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264__bindgen_ty_1, bits) - 0usize];
+	["Offset of field: _VAPictureParameterBufferH264__bindgen_ty_1::value"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264__bindgen_ty_1, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureParameterBufferH264__bindgen_ty_2__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAPictureParameterBufferH264__bindgen_ty_2__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAPictureParameterBufferH264__bindgen_ty_2__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAPictureParameterBufferH264__bindgen_ty_2__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureParameterBufferH264__bindgen_ty_2"]
+		[::std::mem::size_of::<_VAPictureParameterBufferH264__bindgen_ty_2>() - 4usize];
+	["Alignment of _VAPictureParameterBufferH264__bindgen_ty_2"]
+		[::std::mem::align_of::<_VAPictureParameterBufferH264__bindgen_ty_2>() - 4usize];
+	["Offset of field: _VAPictureParameterBufferH264__bindgen_ty_2::bits"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264__bindgen_ty_2, bits) - 0usize];
+	["Offset of field: _VAPictureParameterBufferH264__bindgen_ty_2::value"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264__bindgen_ty_2, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureParameterBufferH264"][::std::mem::size_of::<_VAPictureParameterBufferH264>() - 672usize];
+	["Alignment of _VAPictureParameterBufferH264"][::std::mem::align_of::<_VAPictureParameterBufferH264>() - 4usize];
+	["Offset of field: _VAPictureParameterBufferH264::CurrPic"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, CurrPic) - 0usize];
+	["Offset of field: _VAPictureParameterBufferH264::ReferenceFrames"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, ReferenceFrames) - 36usize];
+	["Offset of field: _VAPictureParameterBufferH264::picture_width_in_mbs_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, picture_width_in_mbs_minus1) - 612usize];
+	["Offset of field: _VAPictureParameterBufferH264::picture_height_in_mbs_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, picture_height_in_mbs_minus1) - 614usize];
+	["Offset of field: _VAPictureParameterBufferH264::bit_depth_luma_minus8"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, bit_depth_luma_minus8) - 616usize];
+	["Offset of field: _VAPictureParameterBufferH264::bit_depth_chroma_minus8"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, bit_depth_chroma_minus8) - 617usize];
+	["Offset of field: _VAPictureParameterBufferH264::num_ref_frames"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, num_ref_frames) - 618usize];
+	["Offset of field: _VAPictureParameterBufferH264::seq_fields"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, seq_fields) - 620usize];
+	["Offset of field: _VAPictureParameterBufferH264::num_slice_groups_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, num_slice_groups_minus1) - 624usize];
+	["Offset of field: _VAPictureParameterBufferH264::slice_group_map_type"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, slice_group_map_type) - 625usize];
+	["Offset of field: _VAPictureParameterBufferH264::slice_group_change_rate_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, slice_group_change_rate_minus1) - 626usize];
+	["Offset of field: _VAPictureParameterBufferH264::pic_init_qp_minus26"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, pic_init_qp_minus26) - 628usize];
+	["Offset of field: _VAPictureParameterBufferH264::pic_init_qs_minus26"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, pic_init_qs_minus26) - 629usize];
+	["Offset of field: _VAPictureParameterBufferH264::chroma_qp_index_offset"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, chroma_qp_index_offset) - 630usize];
+	["Offset of field: _VAPictureParameterBufferH264::second_chroma_qp_index_offset"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, second_chroma_qp_index_offset) - 631usize];
+	["Offset of field: _VAPictureParameterBufferH264::pic_fields"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, pic_fields) - 632usize];
+	["Offset of field: _VAPictureParameterBufferH264::frame_num"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, frame_num) - 636usize];
+	["Offset of field: _VAPictureParameterBufferH264::va_reserved"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferH264, va_reserved) - 640usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAIQMatrixBufferH264"][::std::mem::size_of::<_VAIQMatrixBufferH264>() - 240usize];
+	["Alignment of _VAIQMatrixBufferH264"][::std::mem::align_of::<_VAIQMatrixBufferH264>() - 4usize];
+	["Offset of field: _VAIQMatrixBufferH264::ScalingList4x4"]
+		[::std::mem::offset_of!(_VAIQMatrixBufferH264, ScalingList4x4) - 0usize];
+	["Offset of field: _VAIQMatrixBufferH264::ScalingList8x8"]
+		[::std::mem::offset_of!(_VAIQMatrixBufferH264, ScalingList8x8) - 96usize];
+	["Offset of field: _VAIQMatrixBufferH264::va_reserved"]
+		[::std::mem::offset_of!(_VAIQMatrixBufferH264, va_reserved) - 224usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VASliceParameterBufferH264"][::std::mem::size_of::<_VASliceParameterBufferH264>() - 3128usize];
+	["Alignment of _VASliceParameterBufferH264"][::std::mem::align_of::<_VASliceParameterBufferH264>() - 4usize];
+	["Offset of field: _VASliceParameterBufferH264::slice_data_size"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, slice_data_size) - 0usize];
+	["Offset of field: _VASliceParameterBufferH264::slice_data_offset"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, slice_data_offset) - 4usize];
+	["Offset of field: _VASliceParameterBufferH264::slice_data_flag"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, slice_data_flag) - 8usize];
+	["Offset of field: _VASliceParameterBufferH264::slice_data_bit_offset"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, slice_data_bit_offset) - 12usize];
+	["Offset of field: _VASliceParameterBufferH264::first_mb_in_slice"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, first_mb_in_slice) - 14usize];
+	["Offset of field: _VASliceParameterBufferH264::slice_type"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, slice_type) - 16usize];
+	["Offset of field: _VASliceParameterBufferH264::direct_spatial_mv_pred_flag"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, direct_spatial_mv_pred_flag) - 17usize];
+	["Offset of field: _VASliceParameterBufferH264::num_ref_idx_l0_active_minus1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, num_ref_idx_l0_active_minus1) - 18usize];
+	["Offset of field: _VASliceParameterBufferH264::num_ref_idx_l1_active_minus1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, num_ref_idx_l1_active_minus1) - 19usize];
+	["Offset of field: _VASliceParameterBufferH264::cabac_init_idc"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, cabac_init_idc) - 20usize];
+	["Offset of field: _VASliceParameterBufferH264::slice_qp_delta"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, slice_qp_delta) - 21usize];
+	["Offset of field: _VASliceParameterBufferH264::disable_deblocking_filter_idc"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, disable_deblocking_filter_idc) - 22usize];
+	["Offset of field: _VASliceParameterBufferH264::slice_alpha_c0_offset_div2"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, slice_alpha_c0_offset_div2) - 23usize];
+	["Offset of field: _VASliceParameterBufferH264::slice_beta_offset_div2"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, slice_beta_offset_div2) - 24usize];
+	["Offset of field: _VASliceParameterBufferH264::RefPicList0"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, RefPicList0) - 28usize];
+	["Offset of field: _VASliceParameterBufferH264::RefPicList1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, RefPicList1) - 1180usize];
+	["Offset of field: _VASliceParameterBufferH264::luma_log2_weight_denom"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, luma_log2_weight_denom) - 2332usize];
+	["Offset of field: _VASliceParameterBufferH264::chroma_log2_weight_denom"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, chroma_log2_weight_denom) - 2333usize];
+	["Offset of field: _VASliceParameterBufferH264::luma_weight_l0_flag"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, luma_weight_l0_flag) - 2334usize];
+	["Offset of field: _VASliceParameterBufferH264::luma_weight_l0"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, luma_weight_l0) - 2336usize];
+	["Offset of field: _VASliceParameterBufferH264::luma_offset_l0"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, luma_offset_l0) - 2400usize];
+	["Offset of field: _VASliceParameterBufferH264::chroma_weight_l0_flag"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, chroma_weight_l0_flag) - 2464usize];
+	["Offset of field: _VASliceParameterBufferH264::chroma_weight_l0"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, chroma_weight_l0) - 2466usize];
+	["Offset of field: _VASliceParameterBufferH264::chroma_offset_l0"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, chroma_offset_l0) - 2594usize];
+	["Offset of field: _VASliceParameterBufferH264::luma_weight_l1_flag"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, luma_weight_l1_flag) - 2722usize];
+	["Offset of field: _VASliceParameterBufferH264::luma_weight_l1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, luma_weight_l1) - 2724usize];
+	["Offset of field: _VASliceParameterBufferH264::luma_offset_l1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, luma_offset_l1) - 2788usize];
+	["Offset of field: _VASliceParameterBufferH264::chroma_weight_l1_flag"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, chroma_weight_l1_flag) - 2852usize];
+	["Offset of field: _VASliceParameterBufferH264::chroma_weight_l1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, chroma_weight_l1) - 2854usize];
+	["Offset of field: _VASliceParameterBufferH264::chroma_offset_l1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, chroma_offset_l1) - 2982usize];
+	["Offset of field: _VASliceParameterBufferH264::va_reserved"]
+		[::std::mem::offset_of!(_VASliceParameterBufferH264, va_reserved) - 3112usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VACodedBufferSegment"][::std::mem::size_of::<_VACodedBufferSegment>() - 48usize];
+	["Alignment of _VACodedBufferSegment"][::std::mem::align_of::<_VACodedBufferSegment>() - 8usize];
+	["Offset of field: _VACodedBufferSegment::size"][::std::mem::offset_of!(_VACodedBufferSegment, size) - 0usize];
+	["Offset of field: _VACodedBufferSegment::bit_offset"]
+		[::std::mem::offset_of!(_VACodedBufferSegment, bit_offset) - 4usize];
+	["Offset of field: _VACodedBufferSegment::status"][::std::mem::offset_of!(_VACodedBufferSegment, status) - 8usize];
+	["Offset of field: _VACodedBufferSegment::reserved"]
+		[::std::mem::offset_of!(_VACodedBufferSegment, reserved) - 12usize];
+	["Offset of field: _VACodedBufferSegment::buf"][::std::mem::offset_of!(_VACodedBufferSegment, buf) - 16usize];
+	["Offset of field: _VACodedBufferSegment::next"][::std::mem::offset_of!(_VACodedBufferSegment, next) - 24usize];
+	["Offset of field: _VACodedBufferSegment::va_reserved"]
+		[::std::mem::offset_of!(_VACodedBufferSegment, va_reserved) - 32usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAImageFormat"][::std::mem::size_of::<_VAImageFormat>() - 48usize];
+	["Alignment of _VAImageFormat"][::std::mem::align_of::<_VAImageFormat>() - 4usize];
+	["Offset of field: _VAImageFormat::fourcc"][::std::mem::offset_of!(_VAImageFormat, fourcc) - 0usize];
+	["Offset of field: _VAImageFormat::byte_order"][::std::mem::offset_of!(_VAImageFormat, byte_order) - 4usize];
+	["Offset of field: _VAImageFormat::bits_per_pixel"]
+		[::std::mem::offset_of!(_VAImageFormat, bits_per_pixel) - 8usize];
+	["Offset of field: _VAImageFormat::depth"][::std::mem::offset_of!(_VAImageFormat, depth) - 12usize];
+	["Offset of field: _VAImageFormat::red_mask"][::std::mem::offset_of!(_VAImageFormat, red_mask) - 16usize];
+	["Offset of field: _VAImageFormat::green_mask"][::std::mem::offset_of!(_VAImageFormat, green_mask) - 20usize];
+	["Offset of field: _VAImageFormat::blue_mask"][::std::mem::offset_of!(_VAImageFormat, blue_mask) - 24usize];
+	["Offset of field: _VAImageFormat::alpha_mask"][::std::mem::offset_of!(_VAImageFormat, alpha_mask) - 28usize];
+	["Offset of field: _VAImageFormat::va_reserved"][::std::mem::offset_of!(_VAImageFormat, va_reserved) - 32usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAImage"][::std::mem::size_of::<_VAImage>() - 120usize];
+	["Alignment of _VAImage"][::std::mem::align_of::<_VAImage>() - 4usize];
+	["Offset of field: _VAImage::image_id"][::std::mem::offset_of!(_VAImage, image_id) - 0usize];
+	["Offset of field: _VAImage::format"][::std::mem::offset_of!(_VAImage, format) - 4usize];
+	["Offset of field: _VAImage::buf"][::std::mem::offset_of!(_VAImage, buf) - 52usize];
+	["Offset of field: _VAImage::width"][::std::mem::offset_of!(_VAImage, width) - 56usize];
+	["Offset of field: _VAImage::height"][::std::mem::offset_of!(_VAImage, height) - 58usize];
+	["Offset of field: _VAImage::data_size"][::std::mem::offset_of!(_VAImage, data_size) - 60usize];
+	["Offset of field: _VAImage::num_planes"][::std::mem::offset_of!(_VAImage, num_planes) - 64usize];
+	["Offset of field: _VAImage::pitches"][::std::mem::offset_of!(_VAImage, pitches) - 68usize];
+	["Offset of field: _VAImage::offsets"][::std::mem::offset_of!(_VAImage, offsets) - 80usize];
+	["Offset of field: _VAImage::num_palette_entries"][::std::mem::offset_of!(_VAImage, num_palette_entries) - 92usize];
+	["Offset of field: _VAImage::entry_bytes"][::std::mem::offset_of!(_VAImage, entry_bytes) - 96usize];
+	["Offset of field: _VAImage::component_order"][::std::mem::offset_of!(_VAImage, component_order) - 100usize];
+	["Offset of field: _VAImage::va_reserved"][::std::mem::offset_of!(_VAImage, va_reserved) - 104usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureHEVC"][::std::mem::size_of::<_VAPictureHEVC>() - 28usize];
+	["Alignment of _VAPictureHEVC"][::std::mem::align_of::<_VAPictureHEVC>() - 4usize];
+	["Offset of field: _VAPictureHEVC::picture_id"][::std::mem::offset_of!(_VAPictureHEVC, picture_id) - 0usize];
+	["Offset of field: _VAPictureHEVC::pic_order_cnt"][::std::mem::offset_of!(_VAPictureHEVC, pic_order_cnt) - 4usize];
+	["Offset of field: _VAPictureHEVC::flags"][::std::mem::offset_of!(_VAPictureHEVC, flags) - 8usize];
+	["Offset of field: _VAPictureHEVC::va_reserved"][::std::mem::offset_of!(_VAPictureHEVC, va_reserved) - 12usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureParameterBufferHEVC__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAPictureParameterBufferHEVC__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAPictureParameterBufferHEVC__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAPictureParameterBufferHEVC__bindgen_ty_1>() - 4usize];
+	["Offset of field: _VAPictureParameterBufferHEVC__bindgen_ty_1::bits"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC__bindgen_ty_1, bits) - 0usize];
+	["Offset of field: _VAPictureParameterBufferHEVC__bindgen_ty_1::value"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC__bindgen_ty_1, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureParameterBufferHEVC__bindgen_ty_2"]
+		[::std::mem::size_of::<_VAPictureParameterBufferHEVC__bindgen_ty_2>() - 4usize];
+	["Alignment of _VAPictureParameterBufferHEVC__bindgen_ty_2"]
+		[::std::mem::align_of::<_VAPictureParameterBufferHEVC__bindgen_ty_2>() - 4usize];
+	["Offset of field: _VAPictureParameterBufferHEVC__bindgen_ty_2::bits"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC__bindgen_ty_2, bits) - 0usize];
+	["Offset of field: _VAPictureParameterBufferHEVC__bindgen_ty_2::value"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC__bindgen_ty_2, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAPictureParameterBufferHEVC"][::std::mem::size_of::<_VAPictureParameterBufferHEVC>() - 604usize];
+	["Alignment of _VAPictureParameterBufferHEVC"][::std::mem::align_of::<_VAPictureParameterBufferHEVC>() - 4usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::CurrPic"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, CurrPic) - 0usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::ReferenceFrames"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, ReferenceFrames) - 28usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::pic_width_in_luma_samples"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, pic_width_in_luma_samples) - 448usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::pic_height_in_luma_samples"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, pic_height_in_luma_samples) - 450usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::pic_fields"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, pic_fields) - 452usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::sps_max_dec_pic_buffering_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, sps_max_dec_pic_buffering_minus1) - 456usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::bit_depth_luma_minus8"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, bit_depth_luma_minus8) - 457usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::bit_depth_chroma_minus8"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, bit_depth_chroma_minus8) - 458usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::pcm_sample_bit_depth_luma_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, pcm_sample_bit_depth_luma_minus1) - 459usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::pcm_sample_bit_depth_chroma_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, pcm_sample_bit_depth_chroma_minus1) - 460usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::log2_min_luma_coding_block_size_minus3"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, log2_min_luma_coding_block_size_minus3) - 461usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::log2_diff_max_min_luma_coding_block_size"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, log2_diff_max_min_luma_coding_block_size) - 462usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::log2_min_transform_block_size_minus2"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, log2_min_transform_block_size_minus2) - 463usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::log2_diff_max_min_transform_block_size"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, log2_diff_max_min_transform_block_size) - 464usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::log2_min_pcm_luma_coding_block_size_minus3"][::std::mem::offset_of!(
+		_VAPictureParameterBufferHEVC,
+		log2_min_pcm_luma_coding_block_size_minus3
+	) - 465usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::log2_diff_max_min_pcm_luma_coding_block_size"][::std::mem::offset_of!(
+		_VAPictureParameterBufferHEVC,
+		log2_diff_max_min_pcm_luma_coding_block_size
+	) - 466usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::max_transform_hierarchy_depth_intra"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, max_transform_hierarchy_depth_intra) - 467usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::max_transform_hierarchy_depth_inter"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, max_transform_hierarchy_depth_inter) - 468usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::init_qp_minus26"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, init_qp_minus26) - 469usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::diff_cu_qp_delta_depth"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, diff_cu_qp_delta_depth) - 470usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::pps_cb_qp_offset"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, pps_cb_qp_offset) - 471usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::pps_cr_qp_offset"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, pps_cr_qp_offset) - 472usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::log2_parallel_merge_level_minus2"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, log2_parallel_merge_level_minus2) - 473usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::num_tile_columns_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, num_tile_columns_minus1) - 474usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::num_tile_rows_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, num_tile_rows_minus1) - 475usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::column_width_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, column_width_minus1) - 476usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::row_height_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, row_height_minus1) - 514usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::slice_parsing_fields"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, slice_parsing_fields) - 556usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::log2_max_pic_order_cnt_lsb_minus4"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, log2_max_pic_order_cnt_lsb_minus4) - 560usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::num_short_term_ref_pic_sets"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, num_short_term_ref_pic_sets) - 561usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::num_long_term_ref_pic_sps"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, num_long_term_ref_pic_sps) - 562usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::num_ref_idx_l0_default_active_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, num_ref_idx_l0_default_active_minus1) - 563usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::num_ref_idx_l1_default_active_minus1"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, num_ref_idx_l1_default_active_minus1) - 564usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::pps_beta_offset_div2"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, pps_beta_offset_div2) - 565usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::pps_tc_offset_div2"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, pps_tc_offset_div2) - 566usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::num_extra_slice_header_bits"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, num_extra_slice_header_bits) - 567usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::st_rps_bits"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, st_rps_bits) - 568usize];
+	["Offset of field: _VAPictureParameterBufferHEVC::va_reserved"]
+		[::std::mem::offset_of!(_VAPictureParameterBufferHEVC, va_reserved) - 572usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VASliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::size_of::<_VASliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+	["Alignment of _VASliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::align_of::<_VASliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VASliceParameterBufferHEVC__bindgen_ty_1"]
+		[::std::mem::size_of::<_VASliceParameterBufferHEVC__bindgen_ty_1>() - 4usize];
+	["Alignment of _VASliceParameterBufferHEVC__bindgen_ty_1"]
+		[::std::mem::align_of::<_VASliceParameterBufferHEVC__bindgen_ty_1>() - 4usize];
+	["Offset of field: _VASliceParameterBufferHEVC__bindgen_ty_1::value"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC__bindgen_ty_1, value) - 0usize];
+	["Offset of field: _VASliceParameterBufferHEVC__bindgen_ty_1::fields"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC__bindgen_ty_1, fields) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VASliceParameterBufferHEVC"][::std::mem::size_of::<_VASliceParameterBufferHEVC>() - 264usize];
+	["Alignment of _VASliceParameterBufferHEVC"][::std::mem::align_of::<_VASliceParameterBufferHEVC>() - 4usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_data_size"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_data_size) - 0usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_data_offset"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_data_offset) - 4usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_data_flag"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_data_flag) - 8usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_data_byte_offset"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_data_byte_offset) - 12usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_segment_address"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_segment_address) - 16usize];
+	["Offset of field: _VASliceParameterBufferHEVC::RefPicList"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, RefPicList) - 20usize];
+	["Offset of field: _VASliceParameterBufferHEVC::LongSliceFlags"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, LongSliceFlags) - 52usize];
+	["Offset of field: _VASliceParameterBufferHEVC::collocated_ref_idx"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, collocated_ref_idx) - 56usize];
+	["Offset of field: _VASliceParameterBufferHEVC::num_ref_idx_l0_active_minus1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, num_ref_idx_l0_active_minus1) - 57usize];
+	["Offset of field: _VASliceParameterBufferHEVC::num_ref_idx_l1_active_minus1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, num_ref_idx_l1_active_minus1) - 58usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_qp_delta"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_qp_delta) - 59usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_cb_qp_offset"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_cb_qp_offset) - 60usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_cr_qp_offset"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_cr_qp_offset) - 61usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_beta_offset_div2"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_beta_offset_div2) - 62usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_tc_offset_div2"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_tc_offset_div2) - 63usize];
+	["Offset of field: _VASliceParameterBufferHEVC::luma_log2_weight_denom"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, luma_log2_weight_denom) - 64usize];
+	["Offset of field: _VASliceParameterBufferHEVC::delta_chroma_log2_weight_denom"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, delta_chroma_log2_weight_denom) - 65usize];
+	["Offset of field: _VASliceParameterBufferHEVC::delta_luma_weight_l0"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, delta_luma_weight_l0) - 66usize];
+	["Offset of field: _VASliceParameterBufferHEVC::luma_offset_l0"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, luma_offset_l0) - 81usize];
+	["Offset of field: _VASliceParameterBufferHEVC::delta_chroma_weight_l0"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, delta_chroma_weight_l0) - 96usize];
+	["Offset of field: _VASliceParameterBufferHEVC::ChromaOffsetL0"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, ChromaOffsetL0) - 126usize];
+	["Offset of field: _VASliceParameterBufferHEVC::delta_luma_weight_l1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, delta_luma_weight_l1) - 156usize];
+	["Offset of field: _VASliceParameterBufferHEVC::luma_offset_l1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, luma_offset_l1) - 171usize];
+	["Offset of field: _VASliceParameterBufferHEVC::delta_chroma_weight_l1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, delta_chroma_weight_l1) - 186usize];
+	["Offset of field: _VASliceParameterBufferHEVC::ChromaOffsetL1"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, ChromaOffsetL1) - 216usize];
+	["Offset of field: _VASliceParameterBufferHEVC::five_minus_max_num_merge_cand"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, five_minus_max_num_merge_cand) - 246usize];
+	["Offset of field: _VASliceParameterBufferHEVC::num_entry_point_offsets"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, num_entry_point_offsets) - 248usize];
+	["Offset of field: _VASliceParameterBufferHEVC::entry_offset_to_subset_array"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, entry_offset_to_subset_array) - 250usize];
+	["Offset of field: _VASliceParameterBufferHEVC::slice_data_num_emu_prevn_bytes"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, slice_data_num_emu_prevn_bytes) - 252usize];
+	["Offset of field: _VASliceParameterBufferHEVC::va_reserved"]
+		[::std::mem::offset_of!(_VASliceParameterBufferHEVC, va_reserved) - 256usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAIQMatrixBufferHEVC"][::std::mem::size_of::<_VAIQMatrixBufferHEVC>() - 1016usize];
+	["Alignment of _VAIQMatrixBufferHEVC"][::std::mem::align_of::<_VAIQMatrixBufferHEVC>() - 4usize];
+	["Offset of field: _VAIQMatrixBufferHEVC::ScalingList4x4"]
+		[::std::mem::offset_of!(_VAIQMatrixBufferHEVC, ScalingList4x4) - 0usize];
+	["Offset of field: _VAIQMatrixBufferHEVC::ScalingList8x8"]
+		[::std::mem::offset_of!(_VAIQMatrixBufferHEVC, ScalingList8x8) - 96usize];
+	["Offset of field: _VAIQMatrixBufferHEVC::ScalingList16x16"]
+		[::std::mem::offset_of!(_VAIQMatrixBufferHEVC, ScalingList16x16) - 480usize];
+	["Offset of field: _VAIQMatrixBufferHEVC::ScalingList32x32"]
+		[::std::mem::offset_of!(_VAIQMatrixBufferHEVC, ScalingList32x32) - 864usize];
+	["Offset of field: _VAIQMatrixBufferHEVC::ScalingListDC16x16"]
+		[::std::mem::offset_of!(_VAIQMatrixBufferHEVC, ScalingListDC16x16) - 992usize];
+	["Offset of field: _VAIQMatrixBufferHEVC::ScalingListDC32x32"]
+		[::std::mem::offset_of!(_VAIQMatrixBufferHEVC, ScalingListDC32x32) - 998usize];
+	["Offset of field: _VAIQMatrixBufferHEVC::va_reserved"]
+		[::std::mem::offset_of!(_VAIQMatrixBufferHEVC, va_reserved) - 1000usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of VAConfigAttribValEncHEVCFeatures__bindgen_ty_1"]
+		[::std::mem::size_of::<VAConfigAttribValEncHEVCFeatures__bindgen_ty_1>() - 4usize];
+	["Alignment of VAConfigAttribValEncHEVCFeatures__bindgen_ty_1"]
+		[::std::mem::align_of::<VAConfigAttribValEncHEVCFeatures__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of VAConfigAttribValEncHEVCFeatures"][::std::mem::size_of::<VAConfigAttribValEncHEVCFeatures>() - 4usize];
+	["Alignment of VAConfigAttribValEncHEVCFeatures"]
+		[::std::mem::align_of::<VAConfigAttribValEncHEVCFeatures>() - 4usize];
+	["Offset of field: VAConfigAttribValEncHEVCFeatures::bits"]
+		[::std::mem::offset_of!(VAConfigAttribValEncHEVCFeatures, bits) - 0usize];
+	["Offset of field: VAConfigAttribValEncHEVCFeatures::value"]
+		[::std::mem::offset_of!(VAConfigAttribValEncHEVCFeatures, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of VAConfigAttribValEncHEVCBlockSizes__bindgen_ty_1"]
+		[::std::mem::size_of::<VAConfigAttribValEncHEVCBlockSizes__bindgen_ty_1>() - 4usize];
+	["Alignment of VAConfigAttribValEncHEVCBlockSizes__bindgen_ty_1"]
+		[::std::mem::align_of::<VAConfigAttribValEncHEVCBlockSizes__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of VAConfigAttribValEncHEVCBlockSizes"]
+		[::std::mem::size_of::<VAConfigAttribValEncHEVCBlockSizes>() - 4usize];
+	["Alignment of VAConfigAttribValEncHEVCBlockSizes"]
+		[::std::mem::align_of::<VAConfigAttribValEncHEVCBlockSizes>() - 4usize];
+	["Offset of field: VAConfigAttribValEncHEVCBlockSizes::bits"]
+		[::std::mem::offset_of!(VAConfigAttribValEncHEVCBlockSizes, bits) - 0usize];
+	["Offset of field: VAConfigAttribValEncHEVCBlockSizes::value"]
+		[::std::mem::offset_of!(VAConfigAttribValEncHEVCBlockSizes, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncSequenceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferHEVC__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncSequenceParameterBufferHEVC__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_1>() - 4usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC__bindgen_ty_1::bits"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC__bindgen_ty_1, bits) - 0usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC__bindgen_ty_1::value"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC__bindgen_ty_1, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncSequenceParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferHEVC__bindgen_ty_2"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_2>() - 4usize];
+	["Alignment of _VAEncSequenceParameterBufferHEVC__bindgen_ty_2"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_2>() - 4usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC__bindgen_ty_2::bits"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC__bindgen_ty_2, bits) - 0usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC__bindgen_ty_2::value"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC__bindgen_ty_2, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferHEVC__bindgen_ty_3__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_3__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncSequenceParameterBufferHEVC__bindgen_ty_3__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_3__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferHEVC__bindgen_ty_3"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_3>() - 4usize];
+	["Alignment of _VAEncSequenceParameterBufferHEVC__bindgen_ty_3"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferHEVC__bindgen_ty_3>() - 4usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC__bindgen_ty_3::bits"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC__bindgen_ty_3, bits) - 0usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC__bindgen_ty_3::value"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC__bindgen_ty_3, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferHEVC"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferHEVC>() - 116usize];
+	["Alignment of _VAEncSequenceParameterBufferHEVC"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferHEVC>() - 4usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::general_profile_idc"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, general_profile_idc) - 0usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::general_level_idc"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, general_level_idc) - 1usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::general_tier_flag"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, general_tier_flag) - 2usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::intra_period"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, intra_period) - 4usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::intra_idr_period"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, intra_idr_period) - 8usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::ip_period"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, ip_period) - 12usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::bits_per_second"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, bits_per_second) - 16usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::pic_width_in_luma_samples"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, pic_width_in_luma_samples) - 20usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::pic_height_in_luma_samples"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, pic_height_in_luma_samples) - 22usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::seq_fields"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, seq_fields) - 24usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::log2_min_luma_coding_block_size_minus3"][::std::mem::offset_of!(
+		_VAEncSequenceParameterBufferHEVC,
+		log2_min_luma_coding_block_size_minus3
+	) - 28usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::log2_diff_max_min_luma_coding_block_size"][::std::mem::offset_of!(
+		_VAEncSequenceParameterBufferHEVC,
+		log2_diff_max_min_luma_coding_block_size
+	) - 29usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::log2_min_transform_block_size_minus2"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, log2_min_transform_block_size_minus2) - 30usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::log2_diff_max_min_transform_block_size"][::std::mem::offset_of!(
+		_VAEncSequenceParameterBufferHEVC,
+		log2_diff_max_min_transform_block_size
+	) - 31usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::max_transform_hierarchy_depth_inter"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, max_transform_hierarchy_depth_inter) - 32usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::max_transform_hierarchy_depth_intra"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, max_transform_hierarchy_depth_intra) - 33usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::pcm_sample_bit_depth_luma_minus1"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, pcm_sample_bit_depth_luma_minus1) - 36usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::pcm_sample_bit_depth_chroma_minus1"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, pcm_sample_bit_depth_chroma_minus1) - 40usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::log2_min_pcm_luma_coding_block_size_minus3"][::std::mem::offset_of!(
+		_VAEncSequenceParameterBufferHEVC,
+		log2_min_pcm_luma_coding_block_size_minus3
+	) - 44usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::log2_max_pcm_luma_coding_block_size_minus3"][::std::mem::offset_of!(
+		_VAEncSequenceParameterBufferHEVC,
+		log2_max_pcm_luma_coding_block_size_minus3
+	) - 48usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::vui_parameters_present_flag"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, vui_parameters_present_flag) - 52usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::vui_fields"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, vui_fields) - 56usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::aspect_ratio_idc"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, aspect_ratio_idc) - 60usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::sar_width"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, sar_width) - 64usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::sar_height"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, sar_height) - 68usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::vui_num_units_in_tick"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, vui_num_units_in_tick) - 72usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::vui_time_scale"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, vui_time_scale) - 76usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::min_spatial_segmentation_idc"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, min_spatial_segmentation_idc) - 80usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::max_bytes_per_pic_denom"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, max_bytes_per_pic_denom) - 82usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::max_bits_per_min_cu_denom"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, max_bits_per_min_cu_denom) - 83usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::scc_fields"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, scc_fields) - 84usize];
+	["Offset of field: _VAEncSequenceParameterBufferHEVC::va_reserved"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferHEVC, va_reserved) - 88usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncPictureParameterBufferHEVC__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncPictureParameterBufferHEVC__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncPictureParameterBufferHEVC__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncPictureParameterBufferHEVC__bindgen_ty_1>() - 4usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC__bindgen_ty_1::bits"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC__bindgen_ty_1, bits) - 0usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC__bindgen_ty_1::value"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC__bindgen_ty_1, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1>() - 2usize];
+	["Alignment of _VAEncPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1>() - 2usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncPictureParameterBufferHEVC__bindgen_ty_2"]
+		[::std::mem::size_of::<_VAEncPictureParameterBufferHEVC__bindgen_ty_2>() - 2usize];
+	["Alignment of _VAEncPictureParameterBufferHEVC__bindgen_ty_2"]
+		[::std::mem::align_of::<_VAEncPictureParameterBufferHEVC__bindgen_ty_2>() - 2usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC__bindgen_ty_2::bits"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC__bindgen_ty_2, bits) - 0usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC__bindgen_ty_2::value"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC__bindgen_ty_2, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncPictureParameterBufferHEVC"][::std::mem::size_of::<_VAEncPictureParameterBufferHEVC>() - 576usize];
+	["Alignment of _VAEncPictureParameterBufferHEVC"]
+		[::std::mem::align_of::<_VAEncPictureParameterBufferHEVC>() - 4usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::decoded_curr_pic"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, decoded_curr_pic) - 0usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::reference_frames"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, reference_frames) - 28usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::coded_buf"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, coded_buf) - 448usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::collocated_ref_pic_index"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, collocated_ref_pic_index) - 452usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::last_picture"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, last_picture) - 453usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::pic_init_qp"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, pic_init_qp) - 454usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::diff_cu_qp_delta_depth"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, diff_cu_qp_delta_depth) - 455usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::pps_cb_qp_offset"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, pps_cb_qp_offset) - 456usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::pps_cr_qp_offset"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, pps_cr_qp_offset) - 457usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::num_tile_columns_minus1"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, num_tile_columns_minus1) - 458usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::num_tile_rows_minus1"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, num_tile_rows_minus1) - 459usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::column_width_minus1"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, column_width_minus1) - 460usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::row_height_minus1"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, row_height_minus1) - 479usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::log2_parallel_merge_level_minus2"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, log2_parallel_merge_level_minus2) - 500usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::ctu_max_bitsize_allowed"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, ctu_max_bitsize_allowed) - 501usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::num_ref_idx_l0_default_active_minus1"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, num_ref_idx_l0_default_active_minus1) - 502usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::num_ref_idx_l1_default_active_minus1"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, num_ref_idx_l1_default_active_minus1) - 503usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::slice_pic_parameter_set_id"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, slice_pic_parameter_set_id) - 504usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::nal_unit_type"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, nal_unit_type) - 505usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::pic_fields"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, pic_fields) - 508usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::hierarchical_level_plus1"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, hierarchical_level_plus1) - 512usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::va_byte_reserved"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, va_byte_reserved) - 513usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::scc_fields"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, scc_fields) - 514usize];
+	["Offset of field: _VAEncPictureParameterBufferHEVC::va_reserved"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferHEVC, va_reserved) - 516usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncSliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncSliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncSliceParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSliceParameterBufferHEVC__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncSliceParameterBufferHEVC__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncSliceParameterBufferHEVC__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncSliceParameterBufferHEVC__bindgen_ty_1>() - 4usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC__bindgen_ty_1::bits"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC__bindgen_ty_1, bits) - 0usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC__bindgen_ty_1::value"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC__bindgen_ty_1, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSliceParameterBufferHEVC"][::std::mem::size_of::<_VAEncSliceParameterBufferHEVC>() - 1076usize];
+	["Alignment of _VAEncSliceParameterBufferHEVC"][::std::mem::align_of::<_VAEncSliceParameterBufferHEVC>() - 4usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::slice_segment_address"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, slice_segment_address) - 0usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::num_ctu_in_slice"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, num_ctu_in_slice) - 4usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::slice_type"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, slice_type) - 8usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::slice_pic_parameter_set_id"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, slice_pic_parameter_set_id) - 9usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::num_ref_idx_l0_active_minus1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, num_ref_idx_l0_active_minus1) - 10usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::num_ref_idx_l1_active_minus1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, num_ref_idx_l1_active_minus1) - 11usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::ref_pic_list0"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, ref_pic_list0) - 12usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::ref_pic_list1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, ref_pic_list1) - 432usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::luma_log2_weight_denom"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, luma_log2_weight_denom) - 852usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::delta_chroma_log2_weight_denom"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, delta_chroma_log2_weight_denom) - 853usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::delta_luma_weight_l0"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, delta_luma_weight_l0) - 854usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::luma_offset_l0"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, luma_offset_l0) - 869usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::delta_chroma_weight_l0"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, delta_chroma_weight_l0) - 884usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::chroma_offset_l0"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, chroma_offset_l0) - 914usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::delta_luma_weight_l1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, delta_luma_weight_l1) - 944usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::luma_offset_l1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, luma_offset_l1) - 959usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::delta_chroma_weight_l1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, delta_chroma_weight_l1) - 974usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::chroma_offset_l1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, chroma_offset_l1) - 1004usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::max_num_merge_cand"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, max_num_merge_cand) - 1034usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::slice_qp_delta"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, slice_qp_delta) - 1035usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::slice_cb_qp_offset"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, slice_cb_qp_offset) - 1036usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::slice_cr_qp_offset"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, slice_cr_qp_offset) - 1037usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::slice_beta_offset_div2"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, slice_beta_offset_div2) - 1038usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::slice_tc_offset_div2"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, slice_tc_offset_div2) - 1039usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::slice_fields"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, slice_fields) - 1040usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::pred_weight_table_bit_offset"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, pred_weight_table_bit_offset) - 1044usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::pred_weight_table_bit_length"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, pred_weight_table_bit_length) - 1048usize];
+	["Offset of field: _VAEncSliceParameterBufferHEVC::va_reserved"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferHEVC, va_reserved) - 1052usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferH264__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferH264__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncSequenceParameterBufferH264__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferH264__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferH264__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferH264__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncSequenceParameterBufferH264__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferH264__bindgen_ty_1>() - 4usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264__bindgen_ty_1::bits"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264__bindgen_ty_1, bits) - 0usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264__bindgen_ty_1::value"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264__bindgen_ty_1, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferH264__bindgen_ty_2__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferH264__bindgen_ty_2__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncSequenceParameterBufferH264__bindgen_ty_2__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferH264__bindgen_ty_2__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferH264__bindgen_ty_2"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferH264__bindgen_ty_2>() - 4usize];
+	["Alignment of _VAEncSequenceParameterBufferH264__bindgen_ty_2"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferH264__bindgen_ty_2>() - 4usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264__bindgen_ty_2::bits"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264__bindgen_ty_2, bits) - 0usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264__bindgen_ty_2::value"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264__bindgen_ty_2, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSequenceParameterBufferH264"]
+		[::std::mem::size_of::<_VAEncSequenceParameterBufferH264>() - 1132usize];
+	["Alignment of _VAEncSequenceParameterBufferH264"]
+		[::std::mem::align_of::<_VAEncSequenceParameterBufferH264>() - 4usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::seq_parameter_set_id"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, seq_parameter_set_id) - 0usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::level_idc"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, level_idc) - 1usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::intra_period"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, intra_period) - 4usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::intra_idr_period"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, intra_idr_period) - 8usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::ip_period"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, ip_period) - 12usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::bits_per_second"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, bits_per_second) - 16usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::max_num_ref_frames"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, max_num_ref_frames) - 20usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::picture_width_in_mbs"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, picture_width_in_mbs) - 24usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::picture_height_in_mbs"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, picture_height_in_mbs) - 26usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::seq_fields"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, seq_fields) - 28usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::bit_depth_luma_minus8"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, bit_depth_luma_minus8) - 32usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::bit_depth_chroma_minus8"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, bit_depth_chroma_minus8) - 33usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::num_ref_frames_in_pic_order_cnt_cycle"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, num_ref_frames_in_pic_order_cnt_cycle) - 34usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::offset_for_non_ref_pic"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, offset_for_non_ref_pic) - 36usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::offset_for_top_to_bottom_field"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, offset_for_top_to_bottom_field) - 40usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::offset_for_ref_frame"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, offset_for_ref_frame) - 44usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::frame_cropping_flag"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, frame_cropping_flag) - 1068usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::frame_crop_left_offset"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, frame_crop_left_offset) - 1072usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::frame_crop_right_offset"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, frame_crop_right_offset) - 1076usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::frame_crop_top_offset"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, frame_crop_top_offset) - 1080usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::frame_crop_bottom_offset"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, frame_crop_bottom_offset) - 1084usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::vui_parameters_present_flag"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, vui_parameters_present_flag) - 1088usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::vui_fields"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, vui_fields) - 1092usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::aspect_ratio_idc"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, aspect_ratio_idc) - 1096usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::sar_width"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, sar_width) - 1100usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::sar_height"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, sar_height) - 1104usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::num_units_in_tick"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, num_units_in_tick) - 1108usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::time_scale"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, time_scale) - 1112usize];
+	["Offset of field: _VAEncSequenceParameterBufferH264::va_reserved"]
+		[::std::mem::offset_of!(_VAEncSequenceParameterBufferH264, va_reserved) - 1116usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncPictureParameterBufferH264__bindgen_ty_1__bindgen_ty_1>() - 4usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncPictureParameterBufferH264__bindgen_ty_1"]
+		[::std::mem::size_of::<_VAEncPictureParameterBufferH264__bindgen_ty_1>() - 4usize];
+	["Alignment of _VAEncPictureParameterBufferH264__bindgen_ty_1"]
+		[::std::mem::align_of::<_VAEncPictureParameterBufferH264__bindgen_ty_1>() - 4usize];
+	["Offset of field: _VAEncPictureParameterBufferH264__bindgen_ty_1::bits"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264__bindgen_ty_1, bits) - 0usize];
+	["Offset of field: _VAEncPictureParameterBufferH264__bindgen_ty_1::value"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264__bindgen_ty_1, value) - 0usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncPictureParameterBufferH264"][::std::mem::size_of::<_VAEncPictureParameterBufferH264>() - 648usize];
+	["Alignment of _VAEncPictureParameterBufferH264"]
+		[::std::mem::align_of::<_VAEncPictureParameterBufferH264>() - 4usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::CurrPic"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, CurrPic) - 0usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::ReferenceFrames"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, ReferenceFrames) - 36usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::coded_buf"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, coded_buf) - 612usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::pic_parameter_set_id"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, pic_parameter_set_id) - 616usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::seq_parameter_set_id"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, seq_parameter_set_id) - 617usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::last_picture"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, last_picture) - 618usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::frame_num"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, frame_num) - 620usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::pic_init_qp"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, pic_init_qp) - 622usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::num_ref_idx_l0_active_minus1"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, num_ref_idx_l0_active_minus1) - 623usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::num_ref_idx_l1_active_minus1"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, num_ref_idx_l1_active_minus1) - 624usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::chroma_qp_index_offset"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, chroma_qp_index_offset) - 625usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::second_chroma_qp_index_offset"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, second_chroma_qp_index_offset) - 626usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::pic_fields"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, pic_fields) - 628usize];
+	["Offset of field: _VAEncPictureParameterBufferH264::va_reserved"]
+		[::std::mem::offset_of!(_VAEncPictureParameterBufferH264, va_reserved) - 632usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAEncSliceParameterBufferH264"][::std::mem::size_of::<_VAEncSliceParameterBufferH264>() - 3140usize];
+	["Alignment of _VAEncSliceParameterBufferH264"][::std::mem::align_of::<_VAEncSliceParameterBufferH264>() - 4usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::macroblock_address"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, macroblock_address) - 0usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::num_macroblocks"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, num_macroblocks) - 4usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::macroblock_info"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, macroblock_info) - 8usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::slice_type"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, slice_type) - 12usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::pic_parameter_set_id"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, pic_parameter_set_id) - 13usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::idr_pic_id"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, idr_pic_id) - 14usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::pic_order_cnt_lsb"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, pic_order_cnt_lsb) - 16usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::delta_pic_order_cnt_bottom"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, delta_pic_order_cnt_bottom) - 20usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::delta_pic_order_cnt"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, delta_pic_order_cnt) - 24usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::direct_spatial_mv_pred_flag"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, direct_spatial_mv_pred_flag) - 32usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::num_ref_idx_active_override_flag"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, num_ref_idx_active_override_flag) - 33usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::num_ref_idx_l0_active_minus1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, num_ref_idx_l0_active_minus1) - 34usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::num_ref_idx_l1_active_minus1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, num_ref_idx_l1_active_minus1) - 35usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::RefPicList0"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, RefPicList0) - 36usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::RefPicList1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, RefPicList1) - 1188usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::luma_log2_weight_denom"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, luma_log2_weight_denom) - 2340usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::chroma_log2_weight_denom"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, chroma_log2_weight_denom) - 2341usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::luma_weight_l0_flag"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, luma_weight_l0_flag) - 2342usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::luma_weight_l0"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, luma_weight_l0) - 2344usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::luma_offset_l0"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, luma_offset_l0) - 2408usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::chroma_weight_l0_flag"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, chroma_weight_l0_flag) - 2472usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::chroma_weight_l0"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, chroma_weight_l0) - 2474usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::chroma_offset_l0"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, chroma_offset_l0) - 2602usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::luma_weight_l1_flag"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, luma_weight_l1_flag) - 2730usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::luma_weight_l1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, luma_weight_l1) - 2732usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::luma_offset_l1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, luma_offset_l1) - 2796usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::chroma_weight_l1_flag"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, chroma_weight_l1_flag) - 2860usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::chroma_weight_l1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, chroma_weight_l1) - 2862usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::chroma_offset_l1"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, chroma_offset_l1) - 2990usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::cabac_init_idc"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, cabac_init_idc) - 3118usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::slice_qp_delta"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, slice_qp_delta) - 3119usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::disable_deblocking_filter_idc"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, disable_deblocking_filter_idc) - 3120usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::slice_alpha_c0_offset_div2"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, slice_alpha_c0_offset_div2) - 3121usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::slice_beta_offset_div2"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, slice_beta_offset_div2) - 3122usize];
+	["Offset of field: _VAEncSliceParameterBufferH264::va_reserved"]
+		[::std::mem::offset_of!(_VAEncSliceParameterBufferH264, va_reserved) - 3124usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VABlendState"][::std::mem::size_of::<_VABlendState>() - 16usize];
+	["Alignment of _VABlendState"][::std::mem::align_of::<_VABlendState>() - 4usize];
+	["Offset of field: _VABlendState::flags"][::std::mem::offset_of!(_VABlendState, flags) - 0usize];
+	["Offset of field: _VABlendState::global_alpha"][::std::mem::offset_of!(_VABlendState, global_alpha) - 4usize];
+	["Offset of field: _VABlendState::min_luma"][::std::mem::offset_of!(_VABlendState, min_luma) - 8usize];
+	["Offset of field: _VABlendState::max_luma"][::std::mem::offset_of!(_VABlendState, max_luma) - 12usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAProcColorProperties"][::std::mem::size_of::<_VAProcColorProperties>() - 8usize];
+	["Alignment of _VAProcColorProperties"][::std::mem::align_of::<_VAProcColorProperties>() - 1usize];
+	["Offset of field: _VAProcColorProperties::chroma_sample_location"]
+		[::std::mem::offset_of!(_VAProcColorProperties, chroma_sample_location) - 0usize];
+	["Offset of field: _VAProcColorProperties::color_range"]
+		[::std::mem::offset_of!(_VAProcColorProperties, color_range) - 1usize];
+	["Offset of field: _VAProcColorProperties::colour_primaries"]
+		[::std::mem::offset_of!(_VAProcColorProperties, colour_primaries) - 2usize];
+	["Offset of field: _VAProcColorProperties::transfer_characteristics"]
+		[::std::mem::offset_of!(_VAProcColorProperties, transfer_characteristics) - 3usize];
+	["Offset of field: _VAProcColorProperties::matrix_coefficients"]
+		[::std::mem::offset_of!(_VAProcColorProperties, matrix_coefficients) - 4usize];
+	["Offset of field: _VAProcColorProperties::reserved"]
+		[::std::mem::offset_of!(_VAProcColorProperties, reserved) - 5usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAHdrMetaData"][::std::mem::size_of::<_VAHdrMetaData>() - 40usize];
+	["Alignment of _VAHdrMetaData"][::std::mem::align_of::<_VAHdrMetaData>() - 8usize];
+	["Offset of field: _VAHdrMetaData::metadata_type"][::std::mem::offset_of!(_VAHdrMetaData, metadata_type) - 0usize];
+	["Offset of field: _VAHdrMetaData::metadata"][::std::mem::offset_of!(_VAHdrMetaData, metadata) - 8usize];
+	["Offset of field: _VAHdrMetaData::metadata_size"][::std::mem::offset_of!(_VAHdrMetaData, metadata_size) - 16usize];
+	["Offset of field: _VAHdrMetaData::reserved"][::std::mem::offset_of!(_VAHdrMetaData, reserved) - 20usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VAProcPipelineParameterBuffer"][::std::mem::size_of::<_VAProcPipelineParameterBuffer>() - 224usize];
+	["Alignment of _VAProcPipelineParameterBuffer"][::std::mem::align_of::<_VAProcPipelineParameterBuffer>() - 8usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::surface"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, surface) - 0usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::surface_region"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, surface_region) - 8usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::surface_color_standard"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, surface_color_standard) - 16usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::output_region"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, output_region) - 24usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::output_background_color"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, output_background_color) - 32usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::output_color_standard"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, output_color_standard) - 36usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::pipeline_flags"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, pipeline_flags) - 40usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::filter_flags"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, filter_flags) - 44usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::filters"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, filters) - 48usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::num_filters"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, num_filters) - 56usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::forward_references"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, forward_references) - 64usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::num_forward_references"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, num_forward_references) - 72usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::backward_references"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, backward_references) - 80usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::num_backward_references"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, num_backward_references) - 88usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::rotation_state"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, rotation_state) - 92usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::blend_state"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, blend_state) - 96usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::mirror_state"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, mirror_state) - 104usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::additional_outputs"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, additional_outputs) - 112usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::num_additional_outputs"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, num_additional_outputs) - 120usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::input_surface_flag"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, input_surface_flag) - 124usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::output_surface_flag"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, output_surface_flag) - 128usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::input_color_properties"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, input_color_properties) - 132usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::output_color_properties"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, output_color_properties) - 140usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::processing_mode"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, processing_mode) - 148usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::output_hdr_metadata"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, output_hdr_metadata) - 152usize];
+	["Offset of field: _VAProcPipelineParameterBuffer::va_reserved"]
+		[::std::mem::offset_of!(_VAProcPipelineParameterBuffer, va_reserved) - 160usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VADRMPRIMESurfaceDescriptor__bindgen_ty_1"]
+		[::std::mem::size_of::<_VADRMPRIMESurfaceDescriptor__bindgen_ty_1>() - 16usize];
+	["Alignment of _VADRMPRIMESurfaceDescriptor__bindgen_ty_1"]
+		[::std::mem::align_of::<_VADRMPRIMESurfaceDescriptor__bindgen_ty_1>() - 8usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor__bindgen_ty_1::fd"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor__bindgen_ty_1, fd) - 0usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor__bindgen_ty_1::size"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor__bindgen_ty_1, size) - 4usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor__bindgen_ty_1::drm_format_modifier"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor__bindgen_ty_1, drm_format_modifier) - 8usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VADRMPRIMESurfaceDescriptor__bindgen_ty_2"]
+		[::std::mem::size_of::<_VADRMPRIMESurfaceDescriptor__bindgen_ty_2>() - 56usize];
+	["Alignment of _VADRMPRIMESurfaceDescriptor__bindgen_ty_2"]
+		[::std::mem::align_of::<_VADRMPRIMESurfaceDescriptor__bindgen_ty_2>() - 4usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor__bindgen_ty_2::drm_format"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor__bindgen_ty_2, drm_format) - 0usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor__bindgen_ty_2::num_planes"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor__bindgen_ty_2, num_planes) - 4usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor__bindgen_ty_2::object_index"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor__bindgen_ty_2, object_index) - 8usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor__bindgen_ty_2::offset"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor__bindgen_ty_2, offset) - 24usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor__bindgen_ty_2::pitch"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor__bindgen_ty_2, pitch) - 40usize];
+};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of _VADRMPRIMESurfaceDescriptor"][::std::mem::size_of::<_VADRMPRIMESurfaceDescriptor>() - 312usize];
+	["Alignment of _VADRMPRIMESurfaceDescriptor"][::std::mem::align_of::<_VADRMPRIMESurfaceDescriptor>() - 8usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor::fourcc"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor, fourcc) - 0usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor::width"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor, width) - 4usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor::height"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor, height) - 8usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor::num_objects"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor, num_objects) - 12usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor::objects"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor, objects) - 16usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor::num_layers"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor, num_layers) - 80usize];
+	["Offset of field: _VADRMPRIMESurfaceDescriptor::layers"]
+		[::std::mem::offset_of!(_VADRMPRIMESurfaceDescriptor, layers) - 84usize];
+};

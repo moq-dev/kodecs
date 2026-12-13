@@ -37,7 +37,6 @@ use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use anyhow::Context as _;
 
@@ -63,10 +62,10 @@ use kodecs_h264::{
 
 mod h265;
 
-/// The default quantizer floor, the start of [`Config::qp`].
+/// The recommended quantizer floor, the start of [`Config::qp`].
 ///
-/// This is the default, not the finest floor [`Encoder::new`] accepts, which
-/// is 0. The floor is the quality: the rate controller holds the stream to
+/// This is a recommendation, not the finest floor [`Encoder::new`] accepts,
+/// which is 0. The floor is the quality: the rate controller holds the stream to
 /// [`Config::bitrate`], and a calm scene the floor already codes cleanly spends
 /// less instead of buying a finer quantizer than anyone can see. 24 is the
 /// coarsest that kept a 720p30 talking head at VMAF 95, the usual mark for
@@ -75,8 +74,8 @@ mod h265;
 /// 95.4 at 1.5). It also keeps an IDR on easy content from taking a large share
 /// of the rate.
 pub const DEFAULT_MIN_QP: u8 = 24;
-/// The coarsest quantizer H.264 and H.265 define, the default ceiling and the
-/// end of [`Config::qp`].
+/// The coarsest quantizer H.264 and H.265 define, the recommended ceiling and
+/// the end of [`Config::qp`].
 ///
 /// iHD and radeonsi both honor the ceiling, so a lower one sets a smallest
 /// picture, and a stream asked for less overshoots its rate several times
@@ -97,14 +96,35 @@ const LIMIT: u32 = 2048;
 
 /// Encoder configuration. Dimensions must be even (4:2:0 chroma).
 ///
-/// Build one with [`Config::new`] and set the public fields after it.
+/// Build it as a struct literal naming every field:
+///
+/// ```no_run
+/// use std::num::NonZeroU32;
+///
+/// use kodecs_vaapi::encode::{Config, DEFAULT_MIN_QP, MAX_QP};
+/// use kodecs_vaapi::{Codec, Color};
+///
+/// let config = Config {
+///     codec: Codec::H264,
+///     width: 1280,
+///     height: 720,
+///     framerate: 30,
+///     bitrate: 2_000_000,
+///     gop: NonZeroU32::new(60).unwrap(),
+///     qp: DEFAULT_MIN_QP..=MAX_QP,
+///     device: None,
+///     color: Color::infer(720),
+/// };
+/// ```
 #[derive(Clone, Debug)]
-#[non_exhaustive]
 pub struct Config {
-	/// The format to encode, H.264 unless set. Main profile either way.
+	/// The format to encode, Main profile either way.
 	pub codec: Codec,
+	/// Visible frame width in pixels.
 	pub width: u32,
+	/// Visible frame height in pixels.
 	pub height: u32,
+	/// Frames per second used for timing and rate control.
 	pub framerate: u32,
 	/// The bitrate in bits per second the stream is held to. A calm scene
 	/// spends less; see [`RateControl`]. A picture [`qp`](Self::qp)'s ceiling
@@ -113,41 +133,24 @@ pub struct Config {
 	/// Keyframe interval in frames.
 	pub gop: NonZeroU32,
 	/// The quantizers the rate controller may pick between, from the finest to
-	/// the coarsest, [`DEFAULT_MIN_QP`] to [`MAX_QP`] unless set. A picture the
-	/// bitrate cannot code at the ceiling spends past the bitrate instead.
+	/// the coarsest. [`DEFAULT_MIN_QP`]`..=`[`MAX_QP`] leaves the ceiling to
+	/// the bitrate. A picture the bitrate cannot code at the ceiling spends past
+	/// the bitrate instead.
 	///
 	/// [`Encoder::new`] refuses a range past [`MAX_QP`], an empty one, and a
 	/// ceiling of 0, which libva reads as no ceiling at all.
 	pub qp: RangeInclusive<u8>,
 	/// DRM render node to open (e.g. `/dev/dri/renderD128`).
 	///
-	/// `None`, the default, opens the first node whose driver can encode
+	/// `None` opens the first node whose driver can encode
 	/// [`codec`](Self::codec) at this frame size, and [`Encoder::config`] then
 	/// names the node it picked.
 	pub device: Option<PathBuf>,
 	/// Color space written into the SPS, and the target of a conversion from RGB.
 	///
-	/// Defaults to [`Color::infer`] for the height, which is what a decoder
-	/// assumes for an unlabelled stream.
+	/// [`Color::infer`] for the height is what a decoder assumes for an
+	/// unlabelled stream.
 	pub color: Color,
-}
-
-impl Config {
-	/// Returns an H.264 configuration with the default [`qp`](Self::qp) range,
-	/// the first render node that encodes it, and [`Color::infer`] for the height.
-	pub fn new(width: u32, height: u32, framerate: u32, bitrate: u32, gop: NonZeroU32) -> Self {
-		Self {
-			codec: Codec::H264,
-			width,
-			height,
-			framerate,
-			bitrate,
-			gop,
-			qp: DEFAULT_MIN_QP..=MAX_QP,
-			device: None,
-			color: Color::infer(height),
-		}
-	}
 }
 
 /// The rate control mode that holds a stream to [`Config::bitrate`], picked at
@@ -280,7 +283,7 @@ pub struct Encoder {
 	coded: EncCodedBuffer,
 	context: Rc<Context>,
 	_va_config: VaConfig,
-	display: Arc<Display>,
+	display: Display,
 }
 
 impl Encoder {
@@ -398,7 +401,7 @@ impl Encoder {
 			.map_err(|e| anyhow::anyhow!("create VA context: {e:?}"))?;
 
 		let coded = context
-			.create_enc_coded(coded_size(size))
+			.create_enc_coded(coded_size(size)?)
 			.map_err(|e| anyhow::anyhow!("create coded buffer: {e:?}"))?;
 
 		let input = make_surface(&display, (config.width, config.height))?;
@@ -454,11 +457,11 @@ impl Encoder {
 		let format = self
 			.nv12
 			.ok_or_else(|| anyhow::anyhow!("driver has no NV12 image format"))?;
-		let mut input = self.input.take().expect("input surface present");
-		let result = upload_nv12(format, &mut input, self.config.width, self.config.height, nv12)
-			.and_then(|()| self.encode_surface(&input, keyframe));
-		self.input = Some(input);
-		result
+		let mut lent = self.lend_input();
+		let Lent { encoder, input } = &mut lent;
+		let input = input.as_mut().expect("input surface present");
+		upload_nv12(format, input, encoder.config.width, encoder.config.height, nv12)
+			.and_then(|()| encoder.encode_surface(input, keyframe))
 	}
 
 	/// Encodes one frame held in a DMA-BUF, returning Annex-B like
@@ -513,13 +516,13 @@ impl Encoder {
 			false => Some(buffer.color.unwrap_or(color)),
 		};
 		let source = buffer.import(&self.display, Some(UsageHint::USAGE_HINT_VPP_READ))?;
-		let input = self.input.take().expect("input surface present");
-		let result = self
+		let mut lent = self.lend_input();
+		let Lent { encoder, input } = &mut lent;
+		let input = input.as_ref().expect("input surface present");
+		encoder
 			.processor()
-			.and_then(|processor| processor.blit(&source, &input, input_color, Some(color)))
-			.and_then(|()| self.encode_surface(&input, keyframe));
-		self.input = Some(input);
-		result
+			.and_then(|processor| processor.blit(&source, input, input_color, Some(color)))
+			.and_then(|()| encoder.encode_surface(input, keyframe))
 	}
 
 	/// Changes [`Config::bitrate`], in bits per second, from the next frame on.
@@ -556,10 +559,19 @@ impl Encoder {
 		&self.config
 	}
 
+	/// Lends out the input surface for one frame, which comes back when the loan drops, so a
+	/// panic in the frame leaves the encoder whole.
+	fn lend_input(&mut self) -> Lent<'_> {
+		Lent {
+			input: self.input.take(),
+			encoder: self,
+		}
+	}
+
 	/// Returns the video processor, opening it on first use.
 	fn processor(&mut self) -> anyhow::Result<&Processor> {
 		if self.processor.is_none() {
-			self.processor = Some(Processor::with_display(Arc::clone(&self.display))?);
+			self.processor = Some(Processor::with_display(self.display.clone())?);
 		}
 		Ok(self.processor.as_ref().expect("opened above"))
 	}
@@ -664,9 +676,21 @@ impl Encoder {
 			.map_err(|e| anyhow::anyhow!("create VA buffer: {e:?}"))
 	}
 
-	fn read_coded(&self) -> anyhow::Result<Vec<u8>> {
-		let mapped = MappedCodedBuffer::new(&self.coded).map_err(|e| anyhow::anyhow!("map coded buffer: {e:?}"))?;
+	fn read_coded(&mut self) -> anyhow::Result<Vec<u8>> {
+		let mapped = MappedCodedBuffer::new(&mut self.coded).map_err(|e| anyhow::anyhow!("map coded buffer: {e:?}"))?;
 		concat_coded(mapped.iter().map(|segment| (segment.status, segment.buf)))
+	}
+}
+
+/// An [`Encoder`] with its input surface lent out, put back on drop.
+struct Lent<'a> {
+	encoder: &'a mut Encoder,
+	input: Option<Surface<()>>,
+}
+
+impl Drop for Lent<'_> {
+	fn drop(&mut self) {
+		self.encoder.input = self.input.take();
 	}
 }
 
@@ -692,9 +716,13 @@ fn concat_coded<'a>(segments: impl IntoIterator<Item = (u32, &'a [u8])>) -> anyh
 /// to the surface alignment, so compare a frame with [`Limits::check`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
+	/// Smallest coded width in pixels.
 	pub min_width: Option<u32>,
+	/// Smallest coded height in pixels.
 	pub min_height: Option<u32>,
+	/// Largest coded width in pixels.
 	pub max_width: Option<u32>,
+	/// Largest coded height in pixels.
 	pub max_height: Option<u32>,
 	/// The multiple, across and down, a frame is rounded up to when it is coded.
 	round: (u32, u32),
@@ -736,7 +764,7 @@ impl Limits {
 /// profile encode entrypoint for `codec`, refuses an encode config for it, or
 /// cannot be asked, and for H.265 when it requires a coding tool this encoder
 /// does not write.
-pub fn probe(display: &Arc<Display>, codec: Codec) -> anyhow::Result<Limits> {
+pub fn probe(display: &Display, codec: Codec) -> anyhow::Result<Limits> {
 	let entrypoint = encode_entrypoint(display, codec)?;
 	let attrs = vec![VAConfigAttrib {
 		type_: VAConfigAttribType::VAConfigAttribRTFormat,
@@ -867,12 +895,16 @@ fn hrd_size(bitrate: u32, framerate: u32) -> u32 {
 /// that runs out of buffer can return the truncated picture as if whole, as
 /// radeonsi does. A 4K noise keyframe at QP 8 codes to about 15 MB, inside
 /// this 25 MB.
-fn coded_size(size: (u32, u32)) -> usize {
-	let (width, height) = (
-		size.0.next_multiple_of(16) as usize,
-		size.1.next_multiple_of(16) as usize,
-	);
-	3 * width * height + (1 << 16)
+///
+/// # Errors
+///
+/// Fails when the size does not fit a `usize`.
+fn coded_size(size: (u32, u32)) -> anyhow::Result<usize> {
+	let macroblocks = |n: u32| n.checked_next_multiple_of(16).and_then(|n| usize::try_from(n).ok());
+	macroblocks(size.0)
+		.zip(macroblocks(size.1))
+		.and_then(|(width, height)| width.checked_mul(height)?.checked_mul(3)?.checked_add(1 << 16))
+		.ok_or_else(|| anyhow::anyhow!("no coded buffer holds a {}x{} picture", size.0, size.1))
 }
 
 /// Returns whether the VA fourcc `fourcc` is packed RGB, which has no YUV matrix of its own.
@@ -884,7 +916,7 @@ fn is_rgb(fourcc: u32) -> bool {
 }
 
 /// Allocate one NV12 encode surface.
-fn make_surface(display: &Arc<Display>, (width, height): (u32, u32)) -> anyhow::Result<Surface<()>> {
+fn make_surface(display: &Display, (width, height): (u32, u32)) -> anyhow::Result<Surface<()>> {
 	let mut surfaces = display
 		.create_surfaces::<()>(
 			VA_RT_FORMAT_YUV420,
@@ -1283,6 +1315,9 @@ fn packed_header(kind: EncPackedHeaderType, data: &[u8], bits: usize) -> [Buffer
 }
 
 #[cfg(test)]
+mod test;
+
+#[cfg(test)]
 mod tests {
 	use std::path::PathBuf;
 	use std::process::Command;
@@ -1300,7 +1335,7 @@ mod tests {
 	fn config(codec: Codec) -> Config {
 		Config {
 			codec,
-			..Config::new(WIDTH, HEIGHT, 30, 2_000_000, NonZeroU32::new(30).unwrap())
+			..crate::testing::encode_config(WIDTH, HEIGHT, 2_000_000, 30)
 		}
 	}
 
@@ -1390,7 +1425,7 @@ mod tests {
 	}
 
 	/// Returns an NV12 surface holding `nv12_frame`, exported as a DMA-BUF.
-	fn nv12_dmabuf(display: &Arc<Display>, (width, height): (u32, u32), step: u32) -> DmaBuf {
+	fn nv12_dmabuf(display: &Display, (width, height): (u32, u32), step: u32) -> DmaBuf {
 		let mut surface = blank_surface(display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (width, height));
 		let format = image_format(display, VA_FOURCC_NV12);
 		upload_nv12(format, &mut surface, width, height, &nv12_frame(width, height, step)).expect("upload");
@@ -1489,7 +1524,7 @@ mod tests {
 			let mut encoder = encoder(Config {
 				codec,
 				qp: 1..=8,
-				..Config::new(width, height, 30, 2_000_000, NonZeroU32::new(30).unwrap())
+				..crate::testing::encode_config(width, height, 2_000_000, 30)
 			});
 			let unit = encoder.encode_nv12(&noise, true).expect("encode");
 			// Past the 1.5 MB the buffer used to be, so this checks the sizing.
@@ -1671,7 +1706,7 @@ mod tests {
 				let config = Config {
 					codec,
 					qp,
-					..Config::new(SIZE.0, SIZE.1, 30, 1_400_000, NonZeroU32::new(30).unwrap())
+					..crate::testing::encode_config(SIZE.0, SIZE.1, 1_400_000, 30)
 				};
 				coded_sizes(config, 31, |_| text.clone())[30]
 			};
@@ -1709,7 +1744,7 @@ mod tests {
 				let config = Config {
 					codec,
 					qp,
-					..Config::new(SIZE.0, SIZE.1, 30, 8_000_000, NonZeroU32::new(300).unwrap())
+					..crate::testing::encode_config(SIZE.0, SIZE.1, 8_000_000, 300)
 				};
 				let sizes = coded_sizes(config, 90, calm);
 				sizes[30..].iter().sum::<usize>() / 60

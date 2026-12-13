@@ -4,7 +4,7 @@
 //!
 //! The analysis runs on a 24 kHz downmix in 20 ms frames with 10 ms of lookahead, keeping a
 //! ring of per-frame results that the encoder reads back frame by frame.
-#![allow(
+#![expect(
 	clippy::excessive_precision,
 	reason = "float literals are kept exactly as libopus prints them"
 )]
@@ -841,22 +841,6 @@ impl Tonality {
 		self.prev_bandwidth = bandwidth;
 		info.noisiness = frame_noisiness;
 		info.valid = true;
-
-		#[cfg(feature = "ent-dump")]
-		eprintln!(
-			"tonality_analysis: \
-    tonality=0x{:x} tonality_slope=0x{:x} noisiness=0x{:x} activity=0x{:x} music_prob=0x{:x} \
-    music_prob_min=0x{:x} music_prob_max=0x{:x} activity_probability=0x{:x} max_pitch_ratio=0x{:x}",
-			info.tonality.to_bits(),
-			info.tonality_slope.to_bits(),
-			info.noisiness.to_bits(),
-			info.activity.to_bits(),
-			info.music_prob.to_bits(),
-			info.music_prob_min.to_bits(),
-			info.music_prob_max.to_bits(),
-			info.activity_probability.to_bits(),
-			info.max_pitch_ratio.to_bits()
-		);
 	}
 }
 

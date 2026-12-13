@@ -8,30 +8,40 @@
 use libc::{c_char, c_void};
 use std::fmt;
 use std::mem;
-use std::pin::Pin;
-use std::{ffi::CStr, ptr};
+use std::ptr;
 
-use crate::{Error, types::ObjectType};
+use crate::listener::{Registration, dispatch};
+use crate::{Error, core::CoreRc, types::ObjectType};
 
 /// A proxy to a remote object.
 ///
 /// Acts as a client side proxy to an object existing in a remote pipewire instance.
 /// The proxy is responsible for converting interface functions invoked by the client to PipeWire messages.
 /// Events will call the callbacks registered in listeners.
+///
+/// It holds its core, whose connection its methods send through, so only
+/// [`RegistryRc::bind`](crate::registry::RegistryRc::bind) and
+/// [`CoreRc::create_object`] make proxies.
 pub struct Proxy {
 	ptr: ptr::NonNull<crate::sys::pw_proxy>,
+	// Dropped after `Drop` queues or runs the proxy's destroy, which then runs before the core's:
+	// disconnecting a core strands its proxies.
+	_core: CoreRc,
 }
 
 // Wrapper around a proxy pointer
 impl Proxy {
-	pub(crate) fn new(ptr: ptr::NonNull<crate::sys::pw_proxy>) -> Self {
-		Proxy { ptr }
+	/// # Safety
+	/// `ptr` must be a live proxy `core` made, owned by nothing else.
+	pub(crate) unsafe fn new(ptr: ptr::NonNull<crate::sys::pw_proxy>, core: CoreRc) -> Self {
+		Proxy { ptr, _core: core }
 	}
 
 	pub(crate) fn as_ptr(&self) -> *mut crate::sys::pw_proxy {
 		self.ptr.as_ptr()
 	}
 
+	/// Build callbacks for this thread. Keep the registered listener alive to receive events.
 	#[must_use = "Use the builder to register event callbacks"]
 	pub fn add_listener_local(&self) -> ProxyListenerLocalBuilder<'_> {
 		ProxyListenerLocalBuilder {
@@ -40,21 +50,17 @@ impl Proxy {
 		}
 	}
 
+	/// Local proxy ID on this connection, distinct from the global ID.
 	pub fn id(&self) -> u32 {
 		unsafe { crate::loaded().pw_proxy_get_id(self.as_ptr()) }
 	}
 
-	/// Get the type of the proxy as well as it's version.
+	/// Get the type of the proxy as well as its version.
 	pub fn get_type(&self) -> (ObjectType, u32) {
 		unsafe {
 			let mut version = 0;
 			let proxy_type = crate::loaded().pw_proxy_get_type(self.as_ptr(), &mut version);
-			let proxy_type = CStr::from_ptr(proxy_type);
-
-			(
-				ObjectType::from_str(proxy_type.to_str().expect("invalid proxy type")),
-				version,
-			)
+			(ObjectType::from_str(&crate::lossy(proxy_type)), version)
 		}
 	}
 
@@ -74,9 +80,10 @@ impl Proxy {
 
 impl Drop for Proxy {
 	fn drop(&mut self) {
-		unsafe {
-			crate::loaded().pw_proxy_destroy(self.as_ptr());
-		}
+		let ptr = self.ptr;
+		// SAFETY: this proxy owned `ptr`, and `destroy` runs outside every callback, before the
+		// core's own destroy, which drops after it and queues behind it.
+		crate::teardown::destroy(move || unsafe { crate::loaded().pw_proxy_destroy(ptr.as_ptr()) });
 	}
 }
 
@@ -92,21 +99,50 @@ impl fmt::Debug for Proxy {
 	}
 }
 
-// Trait implemented by high level proxy wrappers
+macro_rules! impl_proxy_wrapper {
+	($ty:ty, $object_type:expr) => {
+		impl crate::proxy::ProxyT for $ty {
+			fn type_() -> crate::types::ObjectType {
+				$object_type
+			}
+
+			fn upcast(self) -> crate::proxy::Proxy {
+				self.proxy
+			}
+
+			fn upcast_ref(&self) -> &crate::proxy::Proxy {
+				&self.proxy
+			}
+
+			unsafe fn from_proxy_unchecked(proxy: crate::proxy::Proxy) -> Self
+			where
+				Self: Sized,
+			{
+				Self { proxy }
+			}
+		}
+	};
+}
+pub(crate) use impl_proxy_wrapper;
+
+/// A typed wrapper around a PipeWire proxy.
 pub trait ProxyT {
 	// Add Sized restriction on those methods so it can be used as a
 	// trait object, see E0038
+	/// Interface this wrapper represents.
 	fn type_() -> ObjectType
 	where
 		Self: Sized;
 
+	/// Consume the wrapper and return its proxy, keeping the connection alive.
 	fn upcast(self) -> Proxy;
+	/// Borrow the underlying proxy.
 	fn upcast_ref(&self) -> &Proxy;
 
 	/// Downcast the provided proxy to `Self` without checking that the type matches.
 	///
 	/// This function should not be used by applications.
-	/// If you really do need a way to downcast a proxy to it's type, please open an issue.
+	/// If you really do need a way to downcast a proxy to its type, please open an issue.
 	///
 	/// # Safety
 	/// It must be manually ensured that the provided proxy is actually a proxy representing the created type. \
@@ -116,38 +152,28 @@ pub trait ProxyT {
 		Self: Sized;
 }
 
-// Trait implemented by listener on high level proxy wrappers.
+/// An event registration for a typed proxy.
 pub trait Listener {}
 
 /// An owned listener for proxy events.
 ///
 /// This is created by [`ProxyListenerLocalBuilder`] and will receive events as long as it is alive.
 /// When this gets dropped, the listener gets unregistered and no events will be received by it.
+/// It may outlive its proxy, and a callback may drop it.
 #[must_use = "Listeners unregister themselves when dropped. Keep the listener alive in order to receive events."]
 pub struct ProxyListener {
-	// Need to stay allocated while the listener is registered
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	events: Pin<Box<crate::sys::pw_proxy_events>>,
-	listener: Pin<Box<crate::spa::sys::spa_hook>>,
-	#[allow(dead_code, reason = "PipeWire holds a pointer to it")]
-	data: Box<ListenerLocalCallbacks>,
+	_registration: Registration<crate::sys::pw_proxy_events, ListenerLocalCallbacks>,
 }
 
 impl Listener for ProxyListener {}
 
-impl Drop for ProxyListener {
-	fn drop(&mut self) {
-		// SAFETY: the hook was linked on this thread when registered, and Drop runs once.
-		unsafe { crate::spa::utils::hook::remove(&mut *self.listener) };
-	}
-}
 #[derive(Default)]
 struct ListenerLocalCallbacks {
 	destroy: Option<Box<dyn Fn()>>,
 	bound: Option<Box<dyn Fn(u32)>>,
 	removed: Option<Box<dyn Fn()>>,
 	done: Option<Box<dyn Fn(i32)>>,
-	#[allow(clippy::type_complexity, reason = "boxed callback signatures")]
+	#[expect(clippy::type_complexity, reason = "boxed callback signatures")]
 	error: Option<Box<dyn Fn(i32, i32, &str)>>, // TODO: return a proper Error enum?
 }
 
@@ -301,43 +327,57 @@ impl<'a> ProxyListenerLocalBuilder<'a> {
 	pub fn register(self) -> ProxyListener {
 		unsafe extern "C" fn proxy_destroy(data: *mut c_void) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				callbacks.destroy.as_ref().unwrap()();
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.destroy {
+						cb()
+					}
+				})
 			}
 		}
 
 		unsafe extern "C" fn proxy_bound(data: *mut c_void, global_id: u32) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				callbacks.bound.as_ref().unwrap()(global_id);
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.bound {
+						cb(global_id)
+					}
+				})
 			}
 		}
 
 		unsafe extern "C" fn proxy_removed(data: *mut c_void) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				callbacks.removed.as_ref().unwrap()();
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.removed {
+						cb()
+					}
+				})
 			}
 		}
 
 		unsafe extern "C" fn proxy_done(data: *mut c_void, seq: i32) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				callbacks.done.as_ref().unwrap()(seq);
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.done {
+						cb(seq)
+					}
+				})
 			}
 		}
 
 		unsafe extern "C" fn proxy_error(data: *mut c_void, seq: i32, res: i32, message: *const c_char) {
 			unsafe {
-				let callbacks = (data as *mut ListenerLocalCallbacks).as_ref().unwrap();
-				// The daemon sends this text, so it need not be UTF-8.
-				let message = CStr::from_ptr(message).to_string_lossy();
-				callbacks.error.as_ref().unwrap()(seq, res, &message);
+				let message = crate::lossy(message);
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.error {
+						cb(seq, res, &message)
+					}
+				})
 			}
 		}
 
 		let e = unsafe {
-			let mut e: Pin<Box<crate::sys::pw_proxy_events>> = Box::pin(mem::zeroed());
+			let mut e: crate::sys::pw_proxy_events = mem::zeroed();
 			e.version = crate::sys::PW_VERSION_PROXY_EVENTS;
 
 			if self.cbs.destroy.is_some() {
@@ -363,23 +403,15 @@ impl<'a> ProxyListenerLocalBuilder<'a> {
 			e
 		};
 
-		let (listener, data) = unsafe {
-			let proxy = &self.proxy.as_ptr();
-
-			let data = Box::into_raw(Box::new(self.cbs));
-			let mut listener: Pin<Box<crate::spa::sys::spa_hook>> = Box::pin(mem::zeroed());
-			let listener_ptr: *mut crate::spa::sys::spa_hook = listener.as_mut().get_unchecked_mut();
-			let funcs: *const crate::sys::pw_proxy_events = e.as_ref().get_ref();
-
-			crate::loaded().pw_proxy_add_listener(proxy.cast(), listener_ptr.cast(), funcs.cast(), data as *mut _);
-
-			(listener, Box::from_raw(data))
+		let proxy = self.proxy.ptr;
+		// SAFETY: the proxy dispatches `e` with the callbacks' pointer on this thread.
+		let registration = unsafe {
+			Registration::new(e, self.cbs, Some(proxy), |hook, events, data| {
+				crate::loaded().pw_proxy_add_listener(proxy.as_ptr(), hook, events, data)
+			})
 		};
-
 		ProxyListener {
-			events: e,
-			listener,
-			data,
+			_registration: registration,
 		}
 	}
 }

@@ -1,9 +1,9 @@
 // Copyright The pipewire-rs Contributors.
 // SPDX-License-Identifier: MIT
 
-use std::{marker::PhantomData, ops::Deref, ptr};
+use std::{marker::PhantomData, ops::Deref};
 
-use crate::{Error, loop_::Loop, properties::PropertiesBox};
+use crate::loop_::Loop;
 
 use super::Context;
 
@@ -11,24 +11,17 @@ use super::Context;
 ///
 /// For shared ownership, see [`ContextRc`](super::ContextRc).
 ///
+/// Dropped inside a callback, it destroys the context at the next loop iteration, when
+/// `iterate` or `run` returns, or when another owner drops.
+///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug)]
-pub struct ContextBox<'l> {
+pub(crate) struct ContextBox<'l> {
 	ptr: std::ptr::NonNull<crate::sys::pw_context>,
 	loop_: PhantomData<&'l Loop>,
 }
 
 impl<'l> ContextBox<'l> {
-	pub fn new(loop_: &'l Loop, properties: Option<PropertiesBox>) -> Result<ContextBox<'l>, Error> {
-		unsafe {
-			let props = properties.map_or(ptr::null(), |props| props.into_raw()).cast_mut();
-			let raw = ptr::NonNull::new(crate::loaded().pw_context_new((*loop_).as_raw_ptr(), props, 0))
-				.ok_or(Error::CreationFailed)?;
-
-			Ok(Self::from_raw(raw))
-		}
-	}
-
 	/// Create a `ContextBox` by taking ownership of a raw `pw_context`.
 	///
 	/// # Safety
@@ -39,15 +32,11 @@ impl<'l> ContextBox<'l> {
 	///
 	/// The lifetime of the returned box is unbounded. The caller is responsible to make sure
 	/// that the loop used with this context outlives the context.
-	pub unsafe fn from_raw(raw: std::ptr::NonNull<crate::sys::pw_context>) -> ContextBox<'l> {
+	pub(crate) unsafe fn from_raw(raw: std::ptr::NonNull<crate::sys::pw_context>) -> ContextBox<'l> {
 		Self {
 			ptr: raw,
 			loop_: PhantomData,
 		}
-	}
-
-	pub fn into_raw(self) -> std::ptr::NonNull<crate::sys::pw_context> {
-		std::mem::ManuallyDrop::new(self).ptr
 	}
 }
 
@@ -67,8 +56,10 @@ impl<'l> AsRef<Context> for ContextBox<'l> {
 
 impl<'l> std::ops::Drop for ContextBox<'l> {
 	fn drop(&mut self) {
-		unsafe {
-			crate::loaded().pw_context_destroy(self.as_raw_ptr());
-		}
+		let ptr = self.ptr;
+		// SAFETY: this box owned the context, and `destroy` runs outside every callback.
+		crate::teardown::destroy(move || unsafe {
+			crate::loaded().pw_context_destroy(ptr.as_ptr());
+		});
 	}
 }
