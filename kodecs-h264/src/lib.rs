@@ -49,6 +49,8 @@ pub mod encode;
 #[cfg(all(any(test, fuzzing), feature = "decode"))]
 #[doc(hidden)]
 pub mod fuzz;
+#[cfg(feature = "internals")]
+pub mod internals;
 mod syntax;
 
 #[cfg(feature = "decode")]
