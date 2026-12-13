@@ -119,6 +119,11 @@ fn busy() -> Error {
 	crate::spa::utils::result::Error::new(libc::EBUSY).into()
 }
 
+/// `E2BIG`, for more params than libpipewire's `u32` count holds.
+fn too_many() -> Error {
+	crate::spa::utils::result::Error::new(libc::E2BIG).into()
+}
+
 /// `ENOTCONN`, for a call that needs the node `connect` creates.
 fn not_connected() -> Error {
 	crate::spa::utils::result::Error::new(libc::ENOTCONN).into()
@@ -280,7 +285,7 @@ impl Stream {
 	pub fn add_local_listener_with_user_data<D: 'static>(&self, user_data: D) -> ListenerLocalBuilder<'_, D> {
 		ListenerLocalBuilder {
 			stream: self,
-			callbacks: ListenerLocalCallbacks::with_user_data(user_data, self.as_raw_ptr()),
+			callbacks: ListenerLocalCallbacks::with_user_data(user_data, ptr::NonNull::from(&self.0)),
 		}
 	}
 
@@ -331,7 +336,7 @@ impl Stream {
 				id.unwrap_or(crate::constants::ID_ANY),
 				flags.bits(),
 				raw.as_mut_ptr(),
-				raw.len().try_into().unwrap(),
+				u32::try_from(raw.len()).map_err(|_| too_many())?,
 			)
 		};
 
@@ -387,9 +392,8 @@ impl Stream {
 	pub fn update_params(&self, params: &mut [&crate::spa::pod::Pod]) -> Result<(), Error> {
 		assert_none_dequeued("update stream params");
 		let mut raw = raw_pods(params);
-		let r = unsafe {
-			crate::loaded().pw_stream_update_params(self.as_raw_ptr(), raw.as_mut_ptr(), raw.len().try_into().unwrap())
-		};
+		let len = u32::try_from(raw.len()).map_err(|_| too_many())?;
+		let r = unsafe { crate::loaded().pw_stream_update_params(self.as_raw_ptr(), raw.as_mut_ptr(), len) };
 
 		SpaResult::from_c(r).into_sync_result()?;
 		Ok(())
@@ -551,6 +555,8 @@ impl Stream {
 	pub fn properties(&self) -> PropertiesBox {
 		unsafe {
 			let props = crate::loaded().pw_stream_get_properties(self.as_raw_ptr());
+			// libpipewire returns the stream's own properties, which live as long as it.
+			#[expect(clippy::expect_used, reason = "libpipewire invariant, not daemon input")]
 			let props = ptr::NonNull::new(props.cast_mut()).expect("stream properties is NULL");
 			props.cast::<crate::properties::Properties>().as_ref().to_owned()
 		}
@@ -642,7 +648,7 @@ struct ListenerLocalCallbacks<D> {
 }
 
 impl<D> ListenerLocalCallbacks<D> {
-	fn with_user_data(user_data: D, stream: *mut crate::sys::pw_stream) -> Self {
+	fn with_user_data(user_data: D, stream: ptr::NonNull<crate::sys::pw_stream>) -> Self {
 		ListenerLocalCallbacks {
 			process: None,
 			drained: None,
@@ -653,7 +659,7 @@ impl<D> ListenerLocalCallbacks<D> {
 			remove_buffer: None,
 			state_changed: None,
 			user_data,
-			stream: ptr::NonNull::new(stream).expect("stream is NULL"),
+			stream,
 			owner: std::thread::current().id(),
 		}
 	}
@@ -674,7 +680,9 @@ impl<D> ListenerLocalCallbacks<D> {
 				call(data, |state: &ListenerLocalCallbacks<D>| {
 					let old = StreamState::from_raw(old, error);
 					let new = StreamState::from_raw(new, error);
-					state.state_changed.as_ref().unwrap()(state.stream(), &state.user_data, old, new)
+					if let Some(cb) = &state.state_changed {
+						cb(state.stream(), &state.user_data, old, new)
+					}
 				})
 			}
 		}
@@ -686,7 +694,9 @@ impl<D> ListenerLocalCallbacks<D> {
 		) {
 			unsafe {
 				call(data, |state: &ListenerLocalCallbacks<D>| {
-					state.control_info.as_ref().unwrap()(state.stream(), &state.user_data, id, control)
+					if let Some(cb) = &state.control_info {
+						cb(state.stream(), &state.user_data, id, control)
+					}
 				})
 			}
 		}
@@ -699,7 +709,9 @@ impl<D> ListenerLocalCallbacks<D> {
 		) {
 			unsafe {
 				call(data, |state: &ListenerLocalCallbacks<D>| {
-					state.io_changed.as_ref().unwrap()(state.stream(), &state.user_data, id, area, size)
+					if let Some(cb) = &state.io_changed {
+						cb(state.stream(), &state.user_data, id, area, size)
+					}
 				})
 			}
 		}
@@ -712,7 +724,9 @@ impl<D> ListenerLocalCallbacks<D> {
 			unsafe {
 				call(data, |state: &ListenerLocalCallbacks<D>| {
 					let param = (!param.is_null()).then(|| crate::spa::pod::Pod::from_raw(param));
-					state.param_changed.as_ref().unwrap()(state.stream(), &state.user_data, id, param)
+					if let Some(cb) = &state.param_changed {
+						cb(state.stream(), &state.user_data, id, param)
+					}
 				})
 			}
 		}
@@ -720,7 +734,9 @@ impl<D> ListenerLocalCallbacks<D> {
 		unsafe extern "C" fn on_add_buffer<D>(data: *mut os::raw::c_void, buffer: *mut crate::sys::pw_buffer) {
 			unsafe {
 				call(data, |state: &ListenerLocalCallbacks<D>| {
-					state.add_buffer.as_ref().unwrap()(state.stream(), &state.user_data, buffer)
+					if let Some(cb) = &state.add_buffer {
+						cb(state.stream(), &state.user_data, buffer)
+					}
 				})
 			}
 		}
@@ -728,7 +744,9 @@ impl<D> ListenerLocalCallbacks<D> {
 		unsafe extern "C" fn on_remove_buffer<D>(data: *mut os::raw::c_void, buffer: *mut crate::sys::pw_buffer) {
 			unsafe {
 				call(data, |state: &ListenerLocalCallbacks<D>| {
-					state.remove_buffer.as_ref().unwrap()(state.stream(), &state.user_data, buffer)
+					if let Some(cb) = &state.remove_buffer {
+						cb(state.stream(), &state.user_data, buffer)
+					}
 				})
 			}
 		}
@@ -737,7 +755,9 @@ impl<D> ListenerLocalCallbacks<D> {
 			unsafe {
 				call(data, |state: &ListenerLocalCallbacks<D>| {
 					let process = Process { stream: state.stream() };
-					state.process.as_ref().unwrap()(&process, &state.user_data)
+					if let Some(cb) = &state.process {
+						cb(&process, &state.user_data)
+					}
 				})
 			}
 		}
@@ -745,7 +765,9 @@ impl<D> ListenerLocalCallbacks<D> {
 		unsafe extern "C" fn on_drained<D>(data: *mut os::raw::c_void) {
 			unsafe {
 				call(data, |state: &ListenerLocalCallbacks<D>| {
-					state.drained.as_ref().unwrap()(state.stream(), &state.user_data)
+					if let Some(cb) = &state.drained {
+						cb(state.stream(), &state.user_data)
+					}
 				})
 			}
 		}
