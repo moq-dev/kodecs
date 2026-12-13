@@ -57,6 +57,8 @@ impl StreamState for Streaming {}
 
 fn streamoff(handle: &Handle, buf_type: Type) -> io::Result<()> {
 	let mut typ = buf_type as u32;
+	// SAFETY: the fd is open while `handle` lives, and STREAMOFF reads one
+	// buffer type.
 	unsafe {
 		v4l2::ioctl(
 			handle.fd(),
@@ -66,9 +68,17 @@ fn streamoff(handle: &Handle, buf_type: Type) -> io::Result<()> {
 	}
 }
 
-/// Stream of mapped buffers.
+/// A queue of memory-mapped buffers that the driver fills with frames.
 ///
-/// An arena instance is used internally for buffer handling.
+/// The stream holds its own [`Handle`], so it may outlive the [`Device`] it was
+/// opened on. It owns its buffers: dropping it in either state stops the queue
+/// if streaming, unmaps every buffer, and asks the driver to free them.
+///
+/// Keep at most one stream per queue. A second
+/// [`with_buffers`](Stream::with_buffers) on the same queue fails (`EBUSY`) while
+/// the first streams or from another open of the node, but otherwise replaces
+/// the first stream's buffers: the first then reads stale memory and, when
+/// dropped, frees the second's buffers.
 ///
 /// ```compile_fail,E0599
 /// # use kodecs_v4l::io::mmap::{Stopped, Stream};
@@ -109,6 +119,8 @@ impl<S: StreamState> Stream<S> {
 			..super::buffer_desc(self.inner.buf_type)
 		};
 
+		// SAFETY: the fd is open while `inner` lives, and QBUF reads and writes
+		// one single-planar `v4l2_buffer`, which holds no pointers to pass.
 		unsafe {
 			v4l2::ioctl(
 				self.inner.handle.fd(),
@@ -122,7 +134,11 @@ impl<S: StreamState> Stream<S> {
 }
 
 impl Stream<Stopped> {
-	/// Allocates memory-mapped capture buffers on the device.
+	/// Asks the driver for `buf_count` buffers of `buf_type` and maps each one.
+	///
+	/// The driver may grant more or fewer than `buf_count`; none at all fails
+	/// with [`io::ErrorKind::InvalidInput`]. `buf_type` must be a single-planar
+	/// [`Type`]: a multi-planar one fails, as no plane array is passed.
 	pub fn with_buffers(dev: &Device, buf_type: Type, buf_count: u32) -> io::Result<Self> {
 		let mut arena = Arena::new(dev.handle(), buf_type);
 		if arena.allocate(buf_count)? == 0 {
@@ -154,6 +170,8 @@ impl Stream<Stopped> {
 			.try_for_each(|index| self.queue(index))
 			.and_then(|()| {
 				let mut typ = self.inner.buf_type as u32;
+				// SAFETY: the fd is open while `inner` lives, and STREAMON reads
+				// one buffer type.
 				unsafe {
 					v4l2::ioctl(
 						self.inner.handle.fd(),
@@ -194,7 +212,21 @@ impl Stream<Streaming> {
 		Ok(Stream { state: Stopped, inner })
 	}
 
-	/// Dequeues the next frame, queueing back the previously held buffer first.
+	/// Waits for the next frame, first handing the previous frame's buffer
+	/// back to the driver.
+	///
+	/// The returned slice is the whole mapped buffer; its first
+	/// [`bytesused`](Metadata::bytesused) bytes hold the frame. It borrows the
+	/// stream, so it lives only until the next call, when the driver may
+	/// overwrite it: copy out what you keep.
+	///
+	/// The wait lasts as long as [`set_timeout`](Stream::set_timeout) allows,
+	/// forever by default; one that runs out fails with
+	/// [`io::ErrorKind::TimedOut`] and can be retried.
+	///
+	/// An [`io::ErrorKind::InvalidData`] error means the driver dequeued a
+	/// buffer index it never granted; that buffer leaves rotation, so restart
+	/// the stream.
 	pub fn next_frame(&mut self) -> io::Result<(&[u8], &Metadata)> {
 		if let Some(index) = self.state.held {
 			// After a timed-out dequeue the driver already holds every buffer, and
@@ -209,6 +241,7 @@ impl Stream<Streaming> {
 			return Err(io::Error::new(io::ErrorKind::TimedOut, "VIDIOC_DQBUF"));
 		}
 
+		// SAFETY: as for QBUF, and DQBUF writes the dequeued buffer's fields back.
 		unsafe {
 			v4l2::ioctl(
 				self.inner.handle.fd(),
@@ -216,10 +249,12 @@ impl Stream<Streaming> {
 				&mut v4l2_buf as *mut _ as *mut std::os::raw::c_void,
 			)?;
 		}
-		let index = v4l2_buf.index as usize;
-		self.state.held = Some(index);
+		let inner = &mut *self.inner;
+		// Checked before holding it, so a bad index is never queued back.
+		let buf = inner.arena.get(v4l2_buf.index)?;
+		self.state.held = Some(v4l2_buf.index as usize);
 
-		self.inner.metadata = Metadata {
+		inner.metadata = Metadata {
 			bytesused: v4l2_buf.bytesused,
 			flags: v4l2_buf.flags.into(),
 			field: v4l2_buf.field,
@@ -230,7 +265,7 @@ impl Stream<Streaming> {
 			sequence: v4l2_buf.sequence,
 		};
 
-		Ok((self.inner.arena.get(index), &self.inner.metadata))
+		Ok((buf, &inner.metadata))
 	}
 }
 

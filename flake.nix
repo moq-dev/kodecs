@@ -1,9 +1,8 @@
 {
   description = "kodecs - reusable media crates";
 
-  # moq-dev/moq's binary cache, which already holds this shell's toolchain.
-  # --accept-flake-config opts into it for one command; `fallback` builds
-  # whatever the cache has expired instead of failing the substitution.
+  # Opt into moq-dev/moq's binary cache with --accept-flake-config.
+  # `fallback` allows local builds if a cached path expires.
   # nix.kixel.quest serves the toolchains the quest input pins, and quest.toml
   # requires it (`quest check`).
   nixConfig = {
@@ -98,6 +97,8 @@
               pkgs.cargo-sort
               pkgs.cargo-semver-checks
               pkgs.curl
+              # `just test` reads cargo's JSON messages to find the kodecs-h264 rlib it checks.
+              pkgs.jq
               pkgs.release-plz
             ]
             # kodecs-pipewire's tests start a private `pipewire` daemon.
