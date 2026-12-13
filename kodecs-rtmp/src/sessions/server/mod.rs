@@ -143,10 +143,6 @@ impl<S: ServerState> ServerSession<S> {
 		&self.connection.deserializer
 	}
 
-	/// Sends a ping request to the client.
-	///
-	/// `elapsed` is monotonic time since session creation (`Duration::ZERO` at creation)
-	/// and must never decrease between calls.
 	/// The peer's Set Peer Bandwidth limit in effect (RTMP 5.4.5): how many bytes we may have
 	/// sent it unacknowledged. The session does not hold sends back; a transport that honors
 	/// the limit compares it with the acknowledgement events.
@@ -154,6 +150,10 @@ impl<S: ServerState> ServerSession<S> {
 		self.connection.peer_bandwidth()
 	}
 
+	/// Sends a ping request to the client.
+	///
+	/// `elapsed` is monotonic time since session creation (`Duration::ZERO` at creation)
+	/// and must never decrease between calls.
 	pub fn send_ping_request(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), ServerSessionError> {
 		Ok(self.connection.ping(elapsed)?)
 	}
@@ -584,7 +584,6 @@ impl ServerSessionAny {
 		}
 	}
 
-	/// Sends a ping request to the client in any session state.
 	/// The peer's Set Peer Bandwidth limit in effect (RTMP 5.4.5): how many bytes we may have
 	/// sent it unacknowledged. The session does not hold sends back; a transport that honors
 	/// the limit compares it with the acknowledgement events.
@@ -602,6 +601,7 @@ impl ServerSessionAny {
 		}
 	}
 
+	/// Sends a ping request to the client in any session state.
 	pub fn send_ping_request(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), ServerSessionError> {
 		Ok(self.connection_mut().ping(elapsed)?)
 	}
