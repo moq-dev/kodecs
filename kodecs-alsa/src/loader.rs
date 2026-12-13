@@ -50,7 +50,10 @@ fn load_with<'a>(slot: &'a OnceLock<Selection>, path: &OsStr) -> Result<&'a Symb
 	let selection = select(slot, path);
 	if selection.path != path {
 		return Err(LoadError {
-			reason: format!("already selected {:?}, cannot load {path:?}", selection.path),
+			reason: format!(
+				"the process already selected {:?}, so {path:?} was not loaded",
+				selection.path
+			),
 		});
 	}
 	selection.table.as_ref().map_err(Clone::clone)
@@ -75,8 +78,14 @@ pub fn load() -> Result<(), LoadError> {
 ///
 /// The process loads one library and caches the first selection, a failed one included.
 /// Call this before any other function, [`load`] included: a later call with a different path
-/// fails instead of silently keeping the earlier library.
-pub fn load_from(path: impl AsRef<OsStr>) -> Result<(), LoadError> {
+/// fails instead of silently keeping the earlier library, so a failed `load()` probe is
+/// not followed by a `load_from` fallback.
+///
+/// # Safety
+///
+/// `path` must be a trusted, ABI-compatible libasound: loading runs its initializers, and the
+/// safe PCM functions call its symbols by name without checking their signatures.
+pub unsafe fn load_from(path: impl AsRef<OsStr>) -> Result<(), LoadError> {
 	load_with(&SELECTION, path.as_ref()).map(|_| ())
 }
 

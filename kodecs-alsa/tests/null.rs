@@ -14,7 +14,8 @@ fn null_pcm() {
 		Duration::new(now.tv_sec.try_into().unwrap(), now.tv_nsec.try_into().unwrap())
 	}
 	let path = std::env::var_os("KODECS_LIBASOUND").expect("Linux tests require KODECS_LIBASOUND");
-	kodecs_alsa::load_from(path).unwrap();
+	// SAFETY: the dev shell's `KODECS_LIBASOUND` is the alsa-lib this crate's bindings target.
+	unsafe { kodecs_alsa::load_from(path) }.unwrap();
 	for direction in [Direction::Playback, Direction::Capture] {
 		let mut pcm = PCM::open(c"null", direction, false).unwrap();
 		let hw = HwParams::any(&pcm).unwrap();
