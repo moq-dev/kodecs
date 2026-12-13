@@ -15,7 +15,7 @@ error instead of waiting for the next call to return them. Ignoring the error,
 or propagating it with `?`, drops them. This includes the pictures an export
 failure left queued for the next `Decoder::decode` when that call fails.
 `DecodeError` displays as "decode the access unit" with `DecodeError::error` as
-its source, so print it with `{:#}` to see why.
+its source; print it with `{:#}`, before or after `?`, to see why.
 
 ```rust,no_run
 # fn run(decoder: &mut kodecs_vaapi::decode::Decoder, unit: &[u8]) {

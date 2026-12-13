@@ -49,8 +49,11 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 	let failed = decoder.decode(&unit, 0).expect_err("a truncated SPS decodes");
 	let timestamps: Vec<_> = failed.frames.iter().map(|frame| frame.timestamp).collect();
 	assert_eq!(timestamps, [0]);
-	// Through `?`, the cause stays reachable in the chain.
+	let alternate = format!("{failed:#}");
+	assert!(alternate.starts_with("decode the access unit: "), "{alternate}");
+	// Through `?`, the cause stays reachable in the chain and prints once.
 	let error = anyhow::Error::from(failed);
+	assert_eq!(format!("{error:#}"), alternate);
 	assert_eq!(error.to_string(), "decode the access unit");
 	assert!(error.chain().count() > 1, "the cause is missing from {error:#}");
 

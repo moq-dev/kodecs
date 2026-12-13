@@ -197,7 +197,12 @@ impl<F> DecodeError<F> {
 
 impl<F> std::fmt::Display for DecodeError<F> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("decode the access unit")
+		f.write_str("decode the access unit")?;
+		// anyhow prints each source without the flag, so this never repeats in its chain.
+		if f.alternate() {
+			write!(f, ": {:#}", self.error)?;
+		}
+		Ok(())
 	}
 }
 
