@@ -205,7 +205,7 @@ miri:
 	# The mocked display opens /dev/null, which isolation refuses.
 	MIRIFLAGS=-Zmiri-disable-isolation miri -p kodecs-vaapi
 	# These keep an allocation the driver may still read alive by leaking it, and assert they do.
-	# Only they run without leak checks.
+	# Only they run without leak checks; a renamed one then fails the first run's.
 	leaky=(
 		safe::buffer::test::a_forgotten_mapping_retains_the_owner
 		safe::buffer::test::a_mapping_never_unmapped_refuses_the_next
@@ -215,11 +215,6 @@ miri:
 		safe::session::test::failed_wait_abandons_without_waiting_again
 		safe::session::test::held_mapping_outlives_its_registration
 	)
-	listed=$(miri -p kodecs-nvenc --lib -q -- --list --exact "${leaky[@]}" | grep -c ': test$' || true)
-	if [[ $listed -ne ${#leaky[@]} ]]; then
-		echo "just miri: found $listed of the ${#leaky[@]} leaky kodecs-nvenc tests; update the list" >&2
-		exit 1
-	fi
 	miri -p kodecs-nvenc -- --exact "${leaky[@]/#/--skip=}"
 	MIRIFLAGS=-Zmiri-ignore-leaks miri -p kodecs-nvenc --lib -- --exact "${leaky[@]}"
 
@@ -251,36 +246,53 @@ sanitize:
 	# One thread, as in `just v4l2`.
 	sanitize -p kodecs-v4l --lib -- --ignored --test-threads=1 vivid::
 
-# Check every crate release-plz publishes against its last release on crates.io, failing on a
-# breaking change no `!` commit since then announces. The Nightly runs it.
+# Check every crate release-plz publishes against its last release on crates.io, by its default
+# features (the others, such as kodecs-h264's `internals`, carry no semver promise). A breaking
+# change fails it unless a breaking commit (`!` or a `BREAKING CHANGE` footer) since that release
+# announces one, when it only warns. The Nightly runs it.
 semver:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	# release-plz has not published these yet, so they have no baseline.
 	unreleased=$(awk '/^\[\[package\]\]/ { name = "" } /^name = / { gsub(/"/, "", $3); name = $3 }
 		/^release = false/ { print name }' .release-plz.toml)
-	packages=()
+	# Assigned apart from the loop, so a failure stops the recipe.
+	crates=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[]
+		| select(.publish != [])
+		| "\(.name) \(.version) \(.manifest_path | sub("/Cargo.toml$"; "") | ltrimstr("'"$PWD"'/"))"')
+	strict=()
+	announced=()
 	while read -r name version dir; do
 		if grep -qxF "$name" <<< "$unreleased"; then
 			continue
 		fi
 		tag=$name-v$version
-		git rev-parse --quiet --verify "$tag^{commit}" > /dev/null ||
-			{ echo "just semver: no tag $tag for $name's released version; fetch tags" >&2; exit 1; }
-		# A conventional commit marked `!` makes release-plz bump the version a breaking change needs.
-		if git log --format=%s "$tag..HEAD" -- "$dir" | grep -qE '^[a-z]+(\([^)]*\))?!:'; then
-			echo "just semver: skipped $name, whose commits since $tag include a breaking (!) one" >&2
-			continue
+		# A version published by hand, as a crate's first is, has no tag to scan from.
+		if ! git rev-parse --quiet --verify "$tag^{commit}" > /dev/null; then
+			echo "just semver: no tag $tag, so any breaking change in $name fails" >&2
+			strict+=(--package "$name")
+		elif [[ -n $(git log -1 -E --format=%h --grep='^[a-z]+(\([^)]*\))?!:' --grep='^BREAKING[ -]CHANGE:' \
+			"$tag..HEAD" -- "$dir") ]]; then
+			announced+=(--package "$name")
+		else
+			strict+=(--package "$name")
 		fi
-		packages+=(--package "$name")
-	done < <(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[]
-		| select(.publish != [])
-		| "\(.name) \(.version) \(.manifest_path | sub("/Cargo.toml$"; "") | ltrimstr("'"$PWD"'/"))"')
-	if [[ ${#packages[@]} -eq 0 ]]; then
-		echo "just semver: every released crate has a breaking (!) commit since its release" >&2
-		exit 0
+	done <<< "$crates"
+	check() { cargo semver-checks check-release --default-features "$@"; }
+	if [[ ${#announced[@]} -gt 0 ]]; then
+		# cargo-semver-checks exits 100 on a breaking change, and otherwise on an error.
+		status=0
+		check "${announced[@]}" || status=$?
+		if [[ $status -eq 100 ]]; then
+			message="just semver: breaking changes above, in crates a breaking commit since their release announces"
+			[[ -n ${GITHUB_ACTIONS:-} ]] && echo "::warning::$message" || echo "$message" >&2
+		elif [[ $status -ne 0 ]]; then
+			exit "$status"
+		fi
 	fi
-	cargo semver-checks check-release "${packages[@]}"
+	if [[ ${#strict[@]} -gt 0 ]]; then
+		check "${strict[@]}"
+	fi
 
 # Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux.
 nvidia:

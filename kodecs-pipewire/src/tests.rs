@@ -179,6 +179,12 @@ fn setup() -> (Daemon, MainLoopRc, ContextRc) {
 	(daemon, mainloop, context)
 }
 
+/// A main loop that lives for the process. `lsan.supp` names this function, so keep its name.
+#[inline(never)]
+fn leak_main_loop(mainloop: &MainLoopRc) -> &'static MainLoopRc {
+	Box::leak(Box::new(mainloop.clone()))
+}
+
 fn serialize(object: Object) -> Vec<u8> {
 	PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
 		.unwrap()
@@ -855,7 +861,7 @@ fn callbacks_drop_their_own_listener() {
 	roundtrip(&mainloop, &core);
 
 	// A leaked loop lets the timer own its source.
-	let leaked: &'static MainLoopRc = Box::leak(Box::new(mainloop.clone()));
+	let leaked = leak_main_loop(&mainloop);
 	let timer_slot = Rc::new(RefCell::new(None));
 	let timer = leaked.loop_().add_timer({
 		let (slot, survived, canary) = (Rc::downgrade(&timer_slot), survived.clone(), Canary);

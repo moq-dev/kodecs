@@ -110,8 +110,9 @@ jobs:
       contents: read
       id-token: write
     steps:
-      # The release tags are the baselines, and a scheduled run on main may come out an mbx cache
-      # writer, which needs Git history to seed a new Cargo.lock's task manifest.
+      # The release tags bound the scan for breaking commits (crates.io holds the baselines), and a
+      # scheduled run on main may come out an mbx cache writer, which needs Git history to seed a new
+      # Cargo.lock's task manifest.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
