@@ -10,8 +10,8 @@ use crate::{
 	safe::mock,
 	sys::nvEncodeAPI::{NVENCSTATUS, NV_ENC_INPUT_RESOURCE_TYPE},
 	sys::nvEncodeAPI::{
-		NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_CONFIG, NV_ENC_PRESET_P1_GUID,
-		NV_ENC_PRESET_P7_GUID, NV_ENC_TUNING_INFO,
+		NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_CONFIG, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P7_GUID,
+		NV_ENC_TUNING_INFO,
 	},
 	EncoderInitParams,
 };
@@ -442,7 +442,11 @@ fn start_session_refuses_held_frames() {
 	let encoder = encoder();
 	let codec = NV_ENC_CODEC_H264_GUID;
 	let preset = encoder
-		.get_preset_config(codec, NV_ENC_PRESET_P7_GUID, NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_HIGH_QUALITY)
+		.get_preset_config(
+			codec,
+			NV_ENC_PRESET_P7_GUID,
+			NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_HIGH_QUALITY,
+		)
 		.unwrap()
 		.presetCfg;
 	assert!(
