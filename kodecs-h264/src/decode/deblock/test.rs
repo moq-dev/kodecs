@@ -13,23 +13,19 @@ fn uniform_strengths() {
 		mbs.transform_8x8[0] = transform;
 		for coded in 0..=u16::MAX {
 			mbs.coded[0] = coded;
-			let bs = strengths(&motion, &mbs, 0, [false; 2]);
+			let [vertical, horizontal] = strengths(&motion, &mbs, 0, [false; 2]);
 			let q = Block::new(&motion, &mbs, 0);
-			for edge in 1..4 {
-				if transform && edge != 2 {
-					assert_eq!([bs[0][edge], bs[1][edge]], [[0; 4]; 2]);
-					continue;
-				}
-				for k in 0..4 {
-					let x = 4 * k + edge;
-					let y = 4 * edge + k;
-					assert_eq!(bs[0][edge][k], q.strength(x - 1, &q, x), "vertical, coded {coded:#06x}");
-					assert_eq!(
-						bs[1][edge][k],
-						q.strength(y - 4, &q, y),
-						"horizontal, coded {coded:#06x}"
-					);
-				}
+			for block in 0..16 {
+				let (x, y) = (block % 4, block / 4);
+				let expected = |edge, distance| {
+					if edge == 0 || (transform && edge != 2) {
+						0
+					} else {
+						q.strength(block - distance, &q, block)
+					}
+				};
+				assert_eq!(vertical[x][y], expected(x, 1), "vertical, coded {coded:#06x}");
+				assert_eq!(horizontal[y][x], expected(y, 4), "horizontal, coded {coded:#06x}");
 			}
 		}
 	}
