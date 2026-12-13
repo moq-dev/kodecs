@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.2.8...kodecs-h265-v0.3.0) - 2026-12-13
+
+### Added
+
+- *(kodecs-h265)* [**breaking**] bound parsing with byte budgets and level limits, and take kodecs-h264's syntax alone ([#255](https://github.com/moq-dev/kodecs/pull/255))
+
+### Other
+
+- *(test)* run the workspace's tests concurrently with swole test ([#281](https://github.com/moq-dev/kodecs/pull/281))
+
 ## [0.2.8](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.2.7...kodecs-h265-v0.2.8) - 2026-12-13
 
 ### Other

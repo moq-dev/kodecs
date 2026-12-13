@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.4.2...kodecs-vaapi-v0.5.0) - 2026-12-13
+
+### Added
+
+- expand nightly fuzz targets across codecs, protocols, and FFI parsers ([#286](https://github.com/moq-dev/kodecs/pull/286))
+- *(kodecs-h265)* [**breaking**] bound parsing with byte budgets and level limits, and take kodecs-h264's syntax alone ([#255](https://github.com/moq-dev/kodecs/pull/255))
+
+### Fixed
+
+- *(kodecs-vaapi)* [**breaking**] soundness, leaks, and an offline VaApi mock ([#254](https://github.com/moq-dev/kodecs/pull/254))
+
 ### Changed
 
 - **Breaking:** `OpenDrmDisplayError::LibvaUnavailable` carries a `LoadError` naming the file or symbol the loader could not find, rather than a `&'static str`. A libva missing any symbol the crate calls now fails to load instead of panicking on the first call to it. See [MIGRATE.md](MIGRATE.md).

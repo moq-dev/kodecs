@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.4.1...kodecs-srt-v0.5.0) - 2026-12-13
+
+### Added
+
+- expand nightly fuzz targets across codecs, protocols, and FFI parsers ([#286](https://github.com/moq-dev/kodecs/pull/286))
+- *(kodecs-srt)* [**breaking**] report why the listener rejected a caller ([#270](https://github.com/moq-dev/kodecs/pull/270))
+
+### Fixed
+
+- *(kodecs-srt)* [**breaking**] close listener DoS, schedule armed timers only, fix ACK/KM/clock bugs, and inject the RNG ([#251](https://github.com/moq-dev/kodecs/pull/251))
+
+### Other
+
+- *(kodecs-rtmp, kodecs-srt)* live FFmpeg/libsrt interop, stateful SRT simulation, RTMP benches ([#284](https://github.com/moq-dev/kodecs/pull/284))
+- *(kodecs-srt)* model-check key rotation, shutdown, and ARQ with kla ([#278](https://github.com/moq-dev/kodecs/pull/278))
+
 ### Changed
 
 - **Breaking:** `MultiplexListener::new` and `Connect::new` take an RNG

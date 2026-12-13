@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.3.1...kodecs-rtmp-v0.4.0) - 2026-12-13
+
+### Added
+
+- expand nightly fuzz targets across codecs, protocols, and FFI parsers ([#286](https://github.com/moq-dev/kodecs/pull/286))
+
+### Fixed
+
+- *(kodecs-rtmp)* [**breaking**] bound hostile input, fix wire-protocol bugs, and add property tests ([#253](https://github.com/moq-dev/kodecs/pull/253))
+
+### Other
+
+- *(kodecs-rtmp, kodecs-srt)* live FFmpeg/libsrt interop, stateful SRT simulation, RTMP benches ([#284](https://github.com/moq-dev/kodecs/pull/284))
+- *(kodecs-rtmp)* document every public export ([#280](https://github.com/moq-dev/kodecs/pull/280))
+
 ### Added
 
 - `Handshake::with_seed` derives the handshake's random packet bytes from a seed, so tests,
