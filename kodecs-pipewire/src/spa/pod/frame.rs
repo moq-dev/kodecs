@@ -146,23 +146,30 @@ pub(super) fn split(mut input: &[u8]) -> Result<(u32, &[u8], &[u8])> {
 ///     const SIZE: usize = 0;
 /// }
 /// ```
-pub trait CanonicalFixedSizedPod: Copy + sealed::Codec {
+///
+/// Its element codec stays internal, even behind a generic bound:
+///
+/// ```compile_fail
+/// fn encode<T: kodecs_pipewire::spa::pod::CanonicalFixedSizedPod>(value: T, out: &mut Vec<u8>) {
+///     value.encode(out);
+/// }
+/// ```
+pub trait CanonicalFixedSizedPod: Copy + Sealed {
 	/// SPA type ID shared by the elements.
 	const TYPE: u32;
 	/// Encoded bytes per element, excluding headers and padding.
 	const SIZE: usize;
 }
 
-pub(super) mod sealed {
-	use std::io::Result;
+/// Unnameable outside the crate, so outside types cannot implement [`CanonicalFixedSizedPod`].
+pub trait Sealed {}
 
-	/// Element body codec, kept unreachable outside the crate so callers cannot implement or call it.
-	pub trait Codec: Sized {
-		/// Append one element body without a header or padding.
-		fn encode(self, out: &mut Vec<u8>);
-		/// Decode one element body, returning an error for invalid input.
-		fn decode(input: &[u8]) -> Result<Self>;
-	}
+/// Element body codec, kept off [`CanonicalFixedSizedPod`] so generic callers cannot reach it.
+pub(super) trait Codec: Sized {
+	/// Append one element body without a header or padding.
+	fn encode(self, out: &mut Vec<u8>);
+	/// Decode one element body, returning an error for invalid input.
+	fn decode(input: &[u8]) -> Result<Self>;
 }
 
 macro_rules! scalar {
@@ -171,7 +178,8 @@ macro_rules! scalar {
 			const TYPE: u32 = sys::$kind;
 			const SIZE: usize = size_of::<$raw>();
 		}
-		impl sealed::Codec for $ty {
+		impl Sealed for $ty {}
+		impl Codec for $ty {
 			fn encode(self, out: &mut Vec<u8>) {
 				let raw: $raw = ($pack)(self);
 				out.extend(raw.to_ne_bytes());
@@ -196,7 +204,8 @@ macro_rules! pair {
 			const TYPE: u32 = sys::$kind;
 			const SIZE: usize = 8;
 		}
-		impl sealed::Codec for $ty {
+		impl Sealed for $ty {}
+		impl Codec for $ty {
 			fn encode(self, out: &mut Vec<u8>) {
 				out.extend(self.$a.to_ne_bytes());
 				out.extend(self.$b.to_ne_bytes());
