@@ -21,10 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deadline acts on it.
 - A statistics report `check_timers` finds due waits for `should_update_statistics`.
 - A NAK carries at most a segment's payload of losses, and only those it carries back off.
-- A listener holds at most two callers per address within a SYN cookie's lifetime, and
-  its cookies are HMAC-SHA1 under a random key.
-- A key refresh installs only the next rotation; a stale or replayed one is acknowledged
-  but changes nothing. Keys, key-encrypting keys, and passphrases are zeroized on drop.
+- A listener remembers at most two callers per address, forgetting the oldest retired
+  one for a new caller, and its cookies are HMAC-SHA1 under a random key.
+- A key refresh that would put back a replaced key is acknowledged but changes nothing.
+  Keys, key-encrypting keys, and passphrases are zeroized on drop.
+- Retransmission timeouts are capped at the peer idle timeout, and the initial RTT at
+  100 ms.
 - An ACK with a negative RTT is refused with `PacketParseError::NegativeRtt`.
 
 ### Added
@@ -33,8 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A local drain closes once the application took the media, without waiting for an ACK2
-  the peer can no longer send; a receiver that never sent a Full ACK isn't flushed.
+- A connection closes once the application took the media, without waiting for an ACK2
+  the peer stops sending after a SHUTDOWN.
+- A late packet drops on time behind a full flow window.
 - Time, timer, rate, and sequence-number arithmetic saturates instead of overflowing or
   dividing by zero on a peer's values.
 
