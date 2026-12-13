@@ -39,13 +39,6 @@ jobs:
             accept-flake-config = true
             max-jobs = auto
 
-      # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
-      # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
-      # dev shell's shellHook puts the shim back ahead of its own Cargo.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
-        with:
-          auth: oidc
-
       # kodecs-v4l's vivid tests stream from the kernel's virtual camera, a module load
       # no merge queue runner should make. Azure kernels from 7.0 ship vivid in
       # the base modules package and have no linux-modules-extra; older ones
@@ -60,6 +53,14 @@ jobs:
           sudo udevadm settle
           # The runner user is not in the video group.
           sudo chmod a+rw /dev/video*
+
+      # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
+      # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
+      # dev shell's shellHook puts the shim back ahead of its own Cargo. It comes after the
+      # steps that only fetch, so they never see the key.
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
+        with:
+          auth: oidc
 
       - name: Test
         run: exec nix develop --command just v4l2
@@ -88,15 +89,6 @@ jobs:
             accept-flake-config = true
             max-jobs = auto
 
-      # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
-      # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
-      # dev shell's shellHook puts the shim back ahead of its own Cargo.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
-        # ci-public-async moves main's runs to a self-hosted runner, which exports its own remote.
-        if: runner.environment != 'self-hosted'
-        with:
-          auth: oidc
-
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked. The
       # bench job saves the Linux entry, as only it knows the baseline's inputs.
@@ -107,6 +99,16 @@ jobs:
           restore-keys: |
             inputs-v2-${{ runner.os }}-
             inputs-${{ runner.os }}-
+
+      # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
+      # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
+      # dev shell's shellHook puts the shim back ahead of its own Cargo. It comes after the
+      # steps that only fetch, so they never see the key.
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
+        # Once ci-public-async moves main's runs to a self-hosted runner, it exports its own remote.
+        if: runner.environment != 'self-hosted'
+        with:
+          auth: oidc
 
       # kodecs-h264-reference binds OpenH264 and libavcodec, so the merge queue only
       # lints it; this is where a change that breaks its tests shows up.
@@ -146,8 +148,8 @@ jobs:
           if [[ -z $base ]]; then
             echo "No preceding scheduled Nightly. This run measures the current tree."
           elif ! git cat-file -e "$base^{commit}"; then
-            echo "::error::The baseline $base is not in main's history."
-            exit 1
+            # A full fetch, as a shallow one would leave a writer's checkout shallow.
+            git fetch --no-tags origin "$base"
           fi
           # One swole CLI runs both trees, and it refuses a harness from another release, so
           # the first run after a swole bump measures the current tree alone.
@@ -163,13 +165,6 @@ jobs:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = auto
-
-      # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
-      # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
-      # dev shell's shellHook puts the shim back ahead of its own Cargo.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
-        with:
-          auth: oidc
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
@@ -218,6 +213,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.inputs.outputs.key }}
         run: bash .github/inputs-cache.sh cleanup "$KEY"
+
+      # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
+      # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
+      # dev shell's shellHook puts the shim back ahead of its own Cargo. It comes after the
+      # steps that only fetch, so they never see the key.
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
+        with:
+          auth: oidc
 
       - name: Benchmark both trees on this runner
         shell: bash
