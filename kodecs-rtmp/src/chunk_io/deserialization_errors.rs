@@ -1,7 +1,10 @@
 use thiserror::Error;
 
-/// An error deserializing RTMP chunks. Each one ends the connection: the deserializer refuses
-/// later input with [`ChunkDeserializationError::Poisoned`].
+/// An error deserializing RTMP chunks. Each one [`ChunkDeserializer::get_next_message`]
+/// returns ends the connection: the deserializer refuses later input with
+/// [`ChunkDeserializationError::Poisoned`].
+///
+/// [`ChunkDeserializer::get_next_message`]: super::ChunkDeserializer::get_next_message
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ChunkDeserializationError {

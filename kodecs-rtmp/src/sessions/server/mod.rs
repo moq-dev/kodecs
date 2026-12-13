@@ -147,6 +147,13 @@ impl<S: ServerState> ServerSession<S> {
 	///
 	/// `elapsed` is monotonic time since session creation (`Duration::ZERO` at creation)
 	/// and must never decrease between calls.
+	/// The peer's Set Peer Bandwidth limit in effect (RTMP 5.4.5): how many bytes we may have
+	/// sent it unacknowledged. The session does not hold sends back; a transport that honors
+	/// the limit compares it with the acknowledgement events.
+	pub fn peer_bandwidth(&self) -> Option<u32> {
+		self.connection.peer_bandwidth()
+	}
+
 	pub fn send_ping_request(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), ServerSessionError> {
 		Ok(self.connection.ping(elapsed)?)
 	}
@@ -578,6 +585,23 @@ impl ServerSessionAny {
 	}
 
 	/// Sends a ping request to the client in any session state.
+	/// The peer's Set Peer Bandwidth limit in effect (RTMP 5.4.5): how many bytes we may have
+	/// sent it unacknowledged. The session does not hold sends back; a transport that honors
+	/// the limit compares it with the acknowledgement events.
+	pub fn peer_bandwidth(&self) -> Option<u32> {
+		match self {
+			Self::Started(s) => s.peer_bandwidth(),
+			Self::ConnectRequested(s) => s.peer_bandwidth(),
+			Self::Connected(s) => s.peer_bandwidth(),
+			Self::StreamCreated(s) => s.peer_bandwidth(),
+			Self::PublishRequested(s) => s.peer_bandwidth(),
+			Self::PlayRequested(s) => s.peer_bandwidth(),
+			Self::Publishing(s) => s.peer_bandwidth(),
+			Self::Playing(s) => s.peer_bandwidth(),
+			Self::Completed(s) => s.peer_bandwidth(),
+		}
+	}
+
 	pub fn send_ping_request(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), ServerSessionError> {
 		Ok(self.connection_mut().ping(elapsed)?)
 	}

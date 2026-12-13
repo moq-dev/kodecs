@@ -128,6 +128,16 @@ impl Connection {
 		self.window_acknowledgement(window, timestamp, false).map(Some)
 	}
 
+	/// The window we last announced to the peer, if any.
+	pub(super) fn announced_window(&self) -> Option<u32> {
+		self.window_ack_size_sent
+	}
+
+	/// The peer's bandwidth limit in effect: how many bytes we may send it unacknowledged.
+	pub(super) fn peer_bandwidth(&self) -> Option<u32> {
+		self.peer_bandwidth.as_ref().map(|(size, _)| *size)
+	}
+
 	pub(super) fn ping(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), CodecError> {
 		let timestamp = RtmpTimestamp::from_elapsed(elapsed);
 		let message = RtmpMessage::UserControl(UserControlEvent::PingRequest(timestamp));

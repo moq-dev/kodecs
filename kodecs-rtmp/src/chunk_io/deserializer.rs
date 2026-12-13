@@ -106,6 +106,10 @@ impl ChunkDeserializer {
 	/// returned.  Since it is important not to keep sending it the same bytes over and over again
 	/// an empty slice must be passed in for subsequent calls.
 	///
+	/// A message that arrived in one chunk shares the deserializer's input buffer rather than
+	/// being copied, so holding its payload keeps that whole buffer allocated. Copy a payload
+	/// that outlives the next few reads, such as one cached for late joiners.
+	///
 	/// ## Examples
 	///
 	/// ```

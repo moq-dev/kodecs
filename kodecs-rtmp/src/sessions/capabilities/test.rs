@@ -79,6 +79,8 @@ fn advertisements_beyond_the_entry_bound_are_ignored() {
 					.collect(),
 			),
 			Amf0Value::Utf8String(names(count).join(",")),
+			// Runs of separators delimit one entry, not several.
+			Amf0Value::Utf8String(names(count).join(", ")),
 		];
 		for form in forms {
 			let support = with_value(form.clone(), parse_fourcc_list);

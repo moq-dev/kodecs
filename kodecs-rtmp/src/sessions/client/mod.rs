@@ -142,6 +142,13 @@ impl<S: ClientState> ClientSession<S> {
 	///
 	/// `elapsed` is monotonic time since session creation (`Duration::ZERO` at creation)
 	/// and must never decrease between calls.
+	/// The peer's Set Peer Bandwidth limit in effect (RTMP 5.4.5): how many bytes we may have
+	/// sent it unacknowledged. The session does not hold sends back; a transport that honors
+	/// the limit compares it with the acknowledgement events.
+	pub fn peer_bandwidth(&self) -> Option<u32> {
+		self.connection.peer_bandwidth()
+	}
+
 	pub fn send_ping_request(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), ClientSessionError> {
 		Ok(self.connection.ping(elapsed)?)
 	}
@@ -287,7 +294,7 @@ impl ClientSession<Connected> {
 fn delete_stream<S: ClientState>(
 	mut session: ClientSession<S>,
 	stream_id: u32,
-	elapsed: Duration,
+	timestamp: RtmpTimestamp,
 ) -> Result<(ClientSession<Connected>, Packet), ClientSessionError> {
 	let message = RtmpMessage::Amf0Command {
 		command_name: "deleteStream".to_string(),
@@ -296,7 +303,7 @@ fn delete_stream<S: ClientState>(
 		additional_arguments: vec![Amf0Value::Number(stream_id as f64)],
 	};
 
-	let packet = session.send(message, RtmpTimestamp::from_elapsed(elapsed), stream_id, false, false)?;
+	let packet = session.send(message, timestamp, stream_id, false, false)?;
 	Ok((session.transition(Connected::new()), packet))
 }
 
@@ -309,7 +316,7 @@ impl ClientSession<PlayRequested> {
 	/// Tells the server we no longer want to play video from the stream and returns to [`Connected`].
 	pub fn stop_playback(self, elapsed: Duration) -> Result<(ClientSession<Connected>, Packet), ClientSessionError> {
 		let stream_id = self.state.stream_id;
-		delete_stream(self, stream_id, elapsed)
+		delete_stream(self, stream_id, RtmpTimestamp::from_elapsed(elapsed))
 	}
 }
 
@@ -322,7 +329,7 @@ impl ClientSession<Playing> {
 	/// Tells the server we no longer want to play video from the stream and returns to [`Connected`].
 	pub fn stop_playback(self, elapsed: Duration) -> Result<(ClientSession<Connected>, Packet), ClientSessionError> {
 		let stream_id = self.state.stream_id;
-		delete_stream(self, stream_id, elapsed)
+		delete_stream(self, stream_id, RtmpTimestamp::from_elapsed(elapsed))
 	}
 }
 
@@ -335,7 +342,7 @@ impl ClientSession<PublishRequested> {
 	/// Tells the server we no longer want to publish to the stream and returns to [`Connected`].
 	pub fn stop_publishing(self, elapsed: Duration) -> Result<(ClientSession<Connected>, Packet), ClientSessionError> {
 		let stream_id = self.state.stream_id;
-		delete_stream(self, stream_id, elapsed)
+		delete_stream(self, stream_id, RtmpTimestamp::from_elapsed(elapsed))
 	}
 }
 
@@ -348,7 +355,7 @@ impl ClientSession<Publishing> {
 	/// Tells the server we no longer want to publish to the stream and returns to [`Connected`].
 	pub fn stop_publishing(self, elapsed: Duration) -> Result<(ClientSession<Connected>, Packet), ClientSessionError> {
 		let stream_id = self.state.stream_id;
-		delete_stream(self, stream_id, elapsed)
+		delete_stream(self, stream_id, RtmpTimestamp::from_elapsed(elapsed))
 	}
 
 	/// Sends encoder metadata to the server to forward to all players.
@@ -453,6 +460,20 @@ impl ClientSessionAny {
 	}
 
 	/// Sends a ping request to the server in any session state.
+	/// The peer's Set Peer Bandwidth limit in effect (RTMP 5.4.5): how many bytes we may have
+	/// sent it unacknowledged. The session does not hold sends back; a transport that honors
+	/// the limit compares it with the acknowledgement events.
+	pub fn peer_bandwidth(&self) -> Option<u32> {
+		match self {
+			Self::Disconnected(s) => s.peer_bandwidth(),
+			Self::Connected(s) => s.peer_bandwidth(),
+			Self::PlayRequested(s) => s.peer_bandwidth(),
+			Self::Playing(s) => s.peer_bandwidth(),
+			Self::PublishRequested(s) => s.peer_bandwidth(),
+			Self::Publishing(s) => s.peer_bandwidth(),
+		}
+	}
+
 	pub fn send_ping_request(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), ClientSessionError> {
 		Ok(self.connection_mut().ping(elapsed)?)
 	}
@@ -585,8 +606,13 @@ impl ClientSessionAny {
 				"_result" => {
 					self.handle_amf0_command_success_result(transaction_id, object, arguments, outbound_timestamp)
 				}
-				"_error" => self.handle_amf0_command_failed_result(transaction_id, arguments),
-				"onStatus" => self.handle_on_status_command(arguments),
+				"_error" => self.handle_amf0_command_failed_result(
+					transaction_id,
+					arguments,
+					message_stream_id,
+					outbound_timestamp,
+				),
+				"onStatus" => self.handle_on_status_command(arguments, message_stream_id, outbound_timestamp),
 				_ => Ok((
 					self,
 					vec![ClientSessionResult::RaisedEvent(
@@ -600,7 +626,13 @@ impl ClientSessionAny {
 		}
 	}
 
-	fn handle_amf0_command_failed_result(self, transaction_id: f64, additional_args: Values<'_>) -> ClientStepResult {
+	fn handle_amf0_command_failed_result(
+		self,
+		transaction_id: f64,
+		additional_args: Values<'_>,
+		message_stream_id: u32,
+		outbound_timestamp: RtmpTimestamp,
+	) -> ClientStepResult {
 		let (code, description) = status_code_and_description(additional_args);
 		let tx = exact_u32(transaction_id);
 		let (session, event) = match self {
@@ -617,18 +649,14 @@ impl ClientSessionAny {
 				return Err(ClientSessionError::CreateStreamFailed);
 			}
 			// `publish` and `play` carry transaction 0 and have no outstanding transaction,
-			// so their `_error` is matched by the request we're waiting on.
-			Self::PublishRequested(s) => {
-				return Ok(rejected(
-					s,
-					ClientSessionEvent::PublishRequestRejected { code, description },
-				));
+			// so their `_error` is matched by the stream we're waiting on.
+			Self::PublishRequested(s) if tx == Some(0) && message_stream_id == s.state.stream_id => {
+				let event = ClientSessionEvent::PublishRequestRejected { code, description };
+				return rejected(s.state.stream_id, s, event, outbound_timestamp);
 			}
-			Self::PlayRequested(s) => {
-				return Ok(rejected(
-					s,
-					ClientSessionEvent::PlaybackRequestRejected { code, description },
-				));
+			Self::PlayRequested(s) if tx == Some(0) && message_stream_id == s.state.stream_id => {
+				let event = ClientSessionEvent::PlaybackRequestRejected { code, description };
+				return rejected(s.state.stream_id, s, event, outbound_timestamp);
 			}
 			other => (
 				other,
@@ -667,9 +695,15 @@ impl ClientSessionAny {
 						(parse_caps_ex(properties), video, audio)
 					});
 
-				let packet =
-					s.connection
-						.window_acknowledgement(s.config.window_ack_size, outbound_timestamp, false)?;
+				// A window already announced for the server's bandwidth limit stands.
+				let window_packet = match s.connection.announced_window() {
+					Some(_) => None,
+					None => Some(s.connection.window_acknowledgement(
+						s.config.window_ack_size,
+						outbound_timestamp,
+						false,
+					)?),
+				};
 				let event = ClientSessionEvent::ConnectionRequestAccepted {
 					caps_ex,
 					video_fourccs,
@@ -682,14 +716,15 @@ impl ClientSessionAny {
 					.set_max_chunk_size(s.config.chunk_size, RtmpTimestamp::new(0))
 					.map_err(CodecError::from)?;
 
-				Ok((
-					Self::Connected(s.transition(Connected::new())),
-					vec![
-						ClientSessionResult::OutboundResponse(packet),
+				let results = window_packet
+					.map(ClientSessionResult::OutboundResponse)
+					.into_iter()
+					.chain([
 						ClientSessionResult::RaisedEvent(event),
 						ClientSessionResult::OutboundResponse(chunk_size_packet),
-					],
-				))
+					])
+					.collect();
+				Ok((Self::Connected(s.transition(Connected::new())), results))
 			}
 
 			Self::Connected(mut s) => {
@@ -764,7 +799,12 @@ impl ClientSessionAny {
 		}
 	}
 
-	fn handle_on_status_command(self, mut arguments: Values<'_>) -> ClientStepResult {
+	fn handle_on_status_command(
+		self,
+		mut arguments: Values<'_>,
+		message_stream_id: u32,
+		outbound_timestamp: RtmpTimestamp,
+	) -> ClientStepResult {
 		let Some(Value::Object(properties)) = arguments.next() else {
 			return Err(ClientSessionError::InvalidOnStatusArguments);
 		};
@@ -778,20 +818,20 @@ impl ClientSessionAny {
 		// An error level wins over any code, a start code included.
 		match (code, error, self) {
 			// Servers may refuse a publish or play with an error status instead of `_error`.
-			(code, true, Self::PublishRequested(s)) => Ok(rejected(
-				s,
-				ClientSessionEvent::PublishRequestRejected {
+			(code, true, Self::PublishRequested(s)) if message_stream_id == s.state.stream_id => {
+				let event = ClientSessionEvent::PublishRequestRejected {
 					code: code.to_owned(),
 					description: status_field(properties, "description"),
-				},
-			)),
-			(code, true, Self::PlayRequested(s)) => Ok(rejected(
-				s,
-				ClientSessionEvent::PlaybackRequestRejected {
+				};
+				rejected(s.state.stream_id, s, event, outbound_timestamp)
+			}
+			(code, true, Self::PlayRequested(s)) if message_stream_id == s.state.stream_id => {
+				let event = ClientSessionEvent::PlaybackRequestRejected {
 					code: code.to_owned(),
 					description: status_field(properties, "description"),
-				},
-			)),
+				};
+				rejected(s.state.stream_id, s, event, outbound_timestamp)
+			}
 			("NetStream.Play.Start", false, Self::PlayRequested(s)) => {
 				let stream_id = s.state.stream_id;
 				Ok((
@@ -831,16 +871,22 @@ impl ClientSessionAny {
 	}
 }
 
-/// The server refused a pending publish or play request, which returns the session to
-/// [`Connected`] so it can request again.
+/// The server refused the pending publish or play request on `stream_id`. Deleting that
+/// stream returns the session to [`Connected`] so it can request again.
 fn rejected<S: ClientState>(
+	stream_id: u32,
 	session: ClientSession<S>,
 	event: ClientSessionEvent,
-) -> (ClientSessionAny, Vec<ClientSessionResult>) {
-	(
-		ClientSessionAny::Connected(session.transition(Connected::new())),
-		vec![ClientSessionResult::RaisedEvent(event)],
-	)
+	outbound_timestamp: RtmpTimestamp,
+) -> ClientStepResult {
+	let (session, packet) = delete_stream(session, stream_id, outbound_timestamp)?;
+	Ok((
+		ClientSessionAny::Connected(session),
+		vec![
+			ClientSessionResult::RaisedEvent(event),
+			ClientSessionResult::OutboundResponse(packet),
+		],
+	))
 }
 
 /// The `code` and `description` of the status object an `_error` carries, empty when absent.

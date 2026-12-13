@@ -114,8 +114,8 @@ impl ChunkSerializer {
 
 		let max_chunk_size = self.max_chunk_size as usize;
 		let continuations = message.data.len().saturating_sub(1) / max_chunk_size;
-		let mut bytes =
-			Vec::with_capacity(message.data.len() + MAX_HEADER_LENGTH + continuations * MAX_CONTINUATION_HEADER_LENGTH);
+		let capacity = message.data.len() + MAX_HEADER_LENGTH + continuations * MAX_CONTINUATION_HEADER_LENGTH;
+		let mut bytes = Vec::with_capacity(capacity);
 
 		let csid = get_csid_for_message_type(message.type_id);
 		let mut chunks = message.data.chunks(max_chunk_size);
@@ -132,7 +132,7 @@ impl ChunkSerializer {
 			}
 			bytes.extend_from_slice(chunk);
 		}
-		debug_assert!(bytes.len() <= bytes.capacity(), "the preallocation fits every header");
+		debug_assert_eq!(bytes.capacity(), capacity, "the preallocation fit every header");
 		self.previous_headers[usize::from(csid - FIRST_CSID)] = Some(header);
 
 		Ok(Packet { bytes, can_be_dropped })

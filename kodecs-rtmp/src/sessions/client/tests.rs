@@ -579,7 +579,20 @@ fn a_refused_stream_request_returns_to_connected() {
 					("description", Amf0Value::Utf8String("refused".into())),
 				])],
 			};
-			let (session, _, events) = send(message, 0, stream_id, session, &mut serializer, &mut deserializer);
+			let (session, responses, events) = send(message, 0, stream_id, session, &mut serializer, &mut deserializer);
+			let [(delete_payload, delete)] = &responses[..] else {
+				panic!("{command_name}: expected deleteStream, got {responses:?}");
+			};
+			assert_eq!(delete_payload.message_stream_id, stream_id);
+			assert_eq!(
+				*delete,
+				RtmpMessage::Amf0Command {
+					command_name: "deleteStream".into(),
+					transaction_id: 0.0,
+					command_object: Amf0Value::Null,
+					additional_arguments: vec![Amf0Value::Number(stream_id.into())],
+				}
+			);
 			let (code, description) = ("NetStream.Failed".to_owned(), "refused".to_owned());
 			let expected = if publish {
 				ClientSessionEvent::PublishRequestRejected { code, description }
@@ -593,6 +606,88 @@ fn a_refused_stream_request_returns_to_connected() {
 			perform_successful_play_request(session, &mut serializer, &mut deserializer);
 		}
 	}
+}
+
+/// A rejection cancels a pending request only when it answers it: an `_error` with transaction
+/// 0 or an error-level `onStatus`, on the requested stream.
+#[test]
+fn unrelated_rejections_leave_the_request_pending() {
+	for (command_name, transaction_id, on_other_stream) in [
+		("_error", 3.0, false),
+		("_error", 0.5, false),
+		("_error", f64::NAN, false),
+		("_error", 0.0, true),
+		("onStatus", 0.0, true),
+	] {
+		let mut deserializer = ChunkDeserializer::new();
+		let mut serializer = ChunkSerializer::new();
+		let session = ClientSession::new(ClientSessionConfig::new());
+		let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+		let session = request_play(session, &mut serializer, &mut deserializer);
+		let stream_id = session.stream_id() + u32::from(on_other_stream);
+		let message = RtmpMessage::Amf0Command {
+			command_name: command_name.into(),
+			transaction_id,
+			command_object: Amf0Value::Null,
+			additional_arguments: vec![object([
+				("level", Amf0Value::Utf8String("error".into())),
+				("code", Amf0Value::Utf8String("NetStream.Failed".into())),
+			])],
+		};
+		let (session, responses, _) = send(
+			message,
+			0,
+			stream_id,
+			session.into(),
+			&mut serializer,
+			&mut deserializer,
+		);
+		assert!(responses.is_empty(), "{command_name} {transaction_id}: {responses:?}");
+		let ClientSessionAny::PlayRequested(session) = session else {
+			panic!("{command_name} {transaction_id} on stream {stream_id}: left PlayRequested for {session:?}");
+		};
+		let message = on_status("NetStream.Play.Start");
+		let (session, _, _) = send(
+			message,
+			0,
+			session.stream_id(),
+			session.into(),
+			&mut serializer,
+			&mut deserializer,
+		);
+		assert!(matches!(session, ClientSessionAny::Playing(_)));
+	}
+}
+
+/// A window the client announced for a bandwidth limit that arrived before the connect result
+/// stands, rather than being replaced by the configured window.
+#[test]
+fn connecting_keeps_a_window_announced_for_a_bandwidth_limit() {
+	use crate::messages::PeerBandwidthLimitType::Hard;
+	let mut deserializer = ChunkDeserializer::new();
+	let mut serializer = ChunkSerializer::new();
+	let mut session = ClientSession::new(ClientSessionConfig::new());
+	let request = session.request_connection("test".into(), Duration::ZERO).unwrap();
+	consume_results(&mut deserializer, vec![request]);
+	let limit = RtmpMessage::SetPeerBandwidth {
+		size: 1_000_000,
+		limit_type: Hard,
+	};
+	let (session, responses, _) = send(limit, 0, 0, session.into(), &mut serializer, &mut deserializer);
+	assert_eq!(
+		responses.into_iter().map(|(_, message)| message).collect::<Vec<_>>(),
+		[RtmpMessage::WindowAcknowledgement { size: 1_000_000 }]
+	);
+	assert_eq!(session.peer_bandwidth(), Some(1_000_000));
+	let response = connect_response("_result", "status", "NetConnection.Connect.Success");
+	let (session, responses, _) = send(response, 0, 0, session, &mut serializer, &mut deserializer);
+	assert!(matches!(session, ClientSessionAny::Connected(_)));
+	assert!(
+		!responses
+			.iter()
+			.any(|(_, message)| matches!(message, RtmpMessage::WindowAcknowledgement { .. })),
+		"{responses:?}"
+	);
 }
 
 /// A transaction or stream ID must be an exact integer; `as u32` would match 1.5 to 1.
@@ -679,16 +774,17 @@ fn set_peer_bandwidth_announces_changed_windows() {
 	// Connecting announced the configured window.
 	let configured = ClientSessionConfig::new().window_ack_size;
 	let mut session: ClientSessionAny = perform_successful_connect(session, &mut serializer, &mut deserializer).into();
-	for (size, limit_type, announced) in [
-		(1000, Dynamic, None),
-		(configured, Soft, None),
-		(1000, Hard, Some(1000)),
-		(1000, Hard, None),
-		(5000, Soft, None),
-		(500, Soft, Some(500)),
-		(800, Dynamic, None),
-		(900, Hard, Some(900)),
-		(700, Dynamic, Some(700)),
+	// Each limit, the window it announces, and the limit in effect after it.
+	for (size, limit_type, announced, limit) in [
+		(1000, Dynamic, None, None),
+		(configured, Soft, None, Some(configured)),
+		(1000, Hard, Some(1000), Some(1000)),
+		(1000, Hard, None, Some(1000)),
+		(5000, Soft, None, Some(1000)),
+		(500, Soft, Some(500), Some(500)),
+		(800, Dynamic, None, Some(500)),
+		(900, Hard, Some(900), Some(900)),
+		(700, Dynamic, Some(700), Some(700)),
 	] {
 		let message = RtmpMessage::SetPeerBandwidth {
 			size,
@@ -711,6 +807,7 @@ fn set_peer_bandwidth_announces_changed_windows() {
 			.into_iter()
 			.collect();
 		assert_eq!(responses, expected, "{size} {limit_type:?}");
+		assert_eq!(session.peer_bandwidth(), limit, "{size} {limit_type:?}");
 	}
 }
 

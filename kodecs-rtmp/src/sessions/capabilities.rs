@@ -59,7 +59,9 @@ pub(super) fn parse_fourcc_list(value: Value<'_>) -> FourCcSupport {
 			}
 		}
 		Value::Utf8String(s) => {
-			let parts = s.split(|c: char| c == ',' || c == ';' || c.is_whitespace());
+			let parts = s
+				.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+				.filter(|part| !part.is_empty());
 			if parts.clone().count() <= MAX_FOURCC_ENTRIES {
 				for part in parts {
 					add_fourcc(&mut support, part);
