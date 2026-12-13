@@ -89,7 +89,8 @@ fetch-bench base="": fetch-decoders
 		git show "$1:inputs.txt" | grep -v '^source-' | just fetch -
 	fi
 
-# Lint, format-check, and compile every crate. kodecs-h264-reference compiles on Linux alone, in the
+# Lint, format-check, and compile every crate; elsewhere than Windows, `just test` lints the test,
+# bench, and example targets in its own build. kodecs-h264-reference compiles on Linux alone, in the
 # flake's .#reference-build shell, which skips OpenH264; `just reference` runs it. Each part is a
 # quest.toml task, which `just ci` skips when its inputs match a pass this host recorded.
 check: quest-check lint clippy clippy-reference
@@ -170,7 +171,7 @@ test: fetch-tests
 			sandboxed+=(--exclude "$package")
 		done
 		# Every target, linted with warnings denied in the same build: naming them runs the
-		# harness = false benches once each, to check they still run, and the examples.
+		# harness = false benches once each, to check they still run, and builds the examples.
 		targets=(--lib --bins --tests --benches --examples --all-features --locked)
 		swole test -- "${sandboxed[@]}" "${targets[@]}"
 		swole test --no-sandbox --real-time --timeout 5m -- "${host[@]/#/--package=}" "${targets[@]}"
