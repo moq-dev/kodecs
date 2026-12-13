@@ -101,7 +101,6 @@ struct Outcome {
 	/// The least room the receive buffer had after any step, in packets. It never ACKs with
 	/// none, so its ACKs alone can't show it filled.
 	min_buffer_available: usize,
-	sender: SocketStatistics,
 	receiver: SocketStatistics,
 }
 
@@ -287,23 +286,23 @@ fn run(mut scenario: Scenario) -> Outcome {
 			while let Some((packet, _)) = connection.next_packet(now) {
 				let packet = wire(&packet);
 				let mut copies = vec![packet.clone()];
-				if let Packet::Control(ControlPacket {
-					control_type: ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(km)),
-					..
-				}) = &packet
+				if let Packet::Control(
+					control @ ControlPacket {
+						control_type: ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(km)),
+						..
+					},
+				) = &packet && announced.last() != Some(km)
 				{
-					if announced.last() != Some(km) {
-						if scenario.replay_old_keys
-							&& let (Some(stale), Packet::Control(control)) = (announced.last(), &packet)
-						{
-							replays += 1;
-							copies.push(Packet::Control(ControlPacket {
-								control_type: ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(stale.clone())),
-								..control.clone()
-							}));
-						}
-						announced.push(km.clone());
+					if scenario.replay_old_keys
+						&& let Some(stale) = announced.last()
+					{
+						replays += 1;
+						copies.push(Packet::Control(ControlPacket {
+							control_type: ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(stale.clone())),
+							..control.clone()
+						}));
 					}
+					announced.push(km.clone());
 				}
 				for copy in copies {
 					for at in scenario.link.transmit(&mut rng, t) {
@@ -384,7 +383,6 @@ fn run(mut scenario: Scenario) -> Outcome {
 		rotations: announced.len().saturating_sub(1) as u32,
 		replays,
 		min_buffer_available,
-		sender: s,
 		receiver: r,
 	}
 }
