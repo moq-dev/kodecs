@@ -371,6 +371,9 @@ pub fn encode(data: &[u8]) {
 	let mut theirs_pcm = ours_pcm.clone();
 	// Where synthetic input continues from, in samples per channel.
 	let mut at = usize::from(start) * config.sample_rate as usize / 50;
+	// Four seconds of audio an input at most, so a long one stays well inside libFuzzer's
+	// per-input timeout; the seeds encode under three.
+	let end = at + 4 * config.sample_rate as usize;
 	let mut op = 0;
 	while let Some(byte) = input.byte() {
 		let (ours, theirs) = (ours.as_mut(), &mut theirs);
@@ -398,6 +401,9 @@ pub fn encode(data: &[u8]) {
 			}
 			_ => {
 				let frame = FRAMES[usize::from(byte >> 3) % FRAMES.len()] * unit;
+				if at + frame > end {
+					return;
+				}
 				if !fill(&mut pcm, &mut input, &config, rate, at, frame) {
 					return;
 				}
@@ -525,7 +531,13 @@ pub fn seeds() -> Vec<(&'static str, String, Vec<u8>)> {
 	for (selector, name) in [(6, "8-mono"), (7, "8-stereo")] {
 		let (_, duration, packets) = window(celt);
 		let packets: Vec<Vec<u8>> = packets
-			.map(|packet| [self_delimited(packet).repeat(7), packet.clone()].concat())
+			.map(|packet| {
+				[
+					self_delimited(packet).repeat(usize::from(mapping(selector).streams) - 1),
+					packet.clone(),
+				]
+				.concat()
+			})
 			.collect();
 		let data = decode_seed(selector, duration, packets.iter().map(Vec::as_slice));
 		seeds.push(("opus_decode", name.to_string(), data));

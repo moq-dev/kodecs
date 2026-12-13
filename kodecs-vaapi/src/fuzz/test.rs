@@ -4,6 +4,17 @@ use super::*;
 /// reach the DPB and the driver rather than the parser's refusals.
 #[test]
 fn seeds_decode_every_picture() {
+	// The published crate is built outside the workspace, with no sibling test data to read.
+	let workspace =
+		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+			.join("..");
+	if !workspace
+		.join("kodecs-h264/tests/data")
+		.try_exists()
+		.expect("could not check the test data")
+	{
+		return;
+	}
 	let seeds = seeds();
 	assert_eq!(seeds.len(), STREAMS.len() * MODES.len());
 	for (seed, &(target, path, pictures)) in seeds.chunks(MODES.len()).zip(STREAMS) {

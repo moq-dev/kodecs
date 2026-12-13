@@ -181,7 +181,12 @@ impl ConnectionRun {
 			connection,
 			encrypted,
 			adapt: flags & ADAPT != 0,
-			burst: *burst,
+			// One that receives encrypted media aborts on media to send, so it sends none.
+			burst: if encrypted == Some(MediaDirection::Receive) {
+				0
+			} else {
+				*burst
+			},
 			now,
 		};
 		Some((run, input))

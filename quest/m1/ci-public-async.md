@@ -3,7 +3,8 @@
 ## Goal
 
 The eligible trusted async x86_64 Linux jobs in `.github/workflows/nightly.yml`
-(`reference`) and `.github/workflows/fuzz.yml` (`fuzz` `kernels` target) run on
+(`reference`) and `.github/workflows/fuzz.yml` (`fuzz`'s x86_64 targets: `kernels`,
+`opus_decode`, and `opus_encode`) run on
 `azure-ci`'s self-hosted `[self-hosted, public-async]` runners on upstream
 `main`, while falling back to GitHub's hosted Ubuntu runners on non-`main`
 branches (fork runs remain skipped by each job's existing repository guard).
@@ -37,7 +38,7 @@ and `moq-dev/kodecs/.github/workflows/fuzz.yml@refs/heads/main`.
     ```
   - In `.github/workflows/fuzz.yml` (`fuzz`):
     ```yaml
-    runs-on: ${{ matrix.target == 'kernels' && (github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04') || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ contains(fromJSON('["kernels", "opus_decode", "opus_encode"]'), matrix.target) && (github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04') || 'ubuntu-24.04-arm' }}
     ```
 - **Nix setup**: guard `cachix/install-nix-action` with
   `if: runner.environment != 'self-hosted'` in `nightly.yml` (`reference`) and
@@ -62,7 +63,8 @@ and `moq-dev/kodecs/.github/workflows/fuzz.yml@refs/heads/main`.
     and writes `/dev/video*`, which the `mq-async` container does not grant.
   - `nightly.yml` `bench`: timing/benchmark measurement job.
   - `nightly.yml` `windows`: Windows leg.
-  - `fuzz.yml` non-`kernels` targets: ARM (`ubuntu-24.04-arm`).
+  - `fuzz.yml` targets other than the x86_64 ones (`kernels`, `opus_decode`,
+    `opus_encode`): ARM (`ubuntu-24.04-arm`).
 - **Verification**:
   - Run `actionlint` and `nix develop --command just ci`, and test the hosted
     branch fallback with `workflow_dispatch` on the PR branch before landing.

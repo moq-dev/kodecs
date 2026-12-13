@@ -22,7 +22,8 @@ nix develop --command just fuzz opus_encode
 `just fuzz` runs `just fetch` first, for the C libopus sources the harness builds.
 Extra arguments pass through to libFuzzer, so `just fuzz opus_decode -- -max_total_time=300`
 bounds a run, and `just fuzz --minimize opus_decode` shrinks the corpus instead. The Fuzz
-workflow runs each nightly for five minutes.
+workflow runs `opus_decode` nightly for five minutes and `opus_encode`, at about 20 inputs a second,
+for 25, both on x86_64 so kodecs-opus's AVX2 kernels run.
 
 ## How it fits together
 
