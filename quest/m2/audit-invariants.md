@@ -25,7 +25,8 @@ of [main](https://github.com/moq-dev/kodecs/commit/5c783a5c9315f9b8d6be13c1e8294
 - Feed one RTMP reader the writer's packets in order. The dropped-video test
   skips a packet before a chunk size change, then crosses timestamp wrap with
   an empty body. Check the independent writer in `rtmp_chunk` too. SRT's
-  bounded `kla` models cover key rotation, shutdown and retransmission.
+  bounded `klaw` models cover key rotation, shutdown, retransmission, listener
+  handshakes and an end-to-end connection.
   Compare the seeded loss simulations with `just interop` against FFmpeg and
   libsrt. At this baseline the live tests drop a single media datagram from
   external senders. [Broader loss recovery](https://github.com/moq-dev/kodecs/pull/291)
