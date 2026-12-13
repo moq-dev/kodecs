@@ -7,7 +7,7 @@ use kodecs_opus_harness::{Diff, Implementation, Version, vectors};
 #[test]
 fn rfc8251() {
 	// Our own directory, so concurrent runs of this test never share a decode's file.
-	let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("vectors-{}", std::process::id()));
+	let scratch = std::env::temp_dir().join(format!("vectors-{}", std::process::id()));
 	std::fs::create_dir(&scratch).unwrap();
 	let scratch = scratch.as_path();
 	// opus_compare takes seconds a vector, so each vector runs on its own thread.
