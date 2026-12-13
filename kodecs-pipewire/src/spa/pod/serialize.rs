@@ -1,4 +1,6 @@
-use super::{CanonicalFixedSizedPod as Fixed, ChoiceValue, Value, ValueArray, frame::invalid};
+use super::{
+	CanonicalFixedSizedPod as Fixed, ChoiceValue, Value, ValueArray, frame::invalid, frame::sealed::Codec as _,
+};
 use crate::spa::{
 	sys,
 	utils::{Choice, ChoiceEnum},

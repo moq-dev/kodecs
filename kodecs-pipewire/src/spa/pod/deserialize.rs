@@ -1,5 +1,6 @@
 use super::{
 	CanonicalFixedSizedPod as Fixed, ChoiceValue, Object, PodObject, Property, Value, ValueArray,
+	frame::sealed::Codec as _,
 	frame::{invalid, split, word},
 };
 use crate::spa::{

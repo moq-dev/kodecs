@@ -135,15 +135,34 @@ pub(super) fn split(mut input: &[u8]) -> Result<(u32, &[u8], &[u8])> {
 }
 
 /// Fixed-width values that SPA can place in an array or choice.
-pub trait CanonicalFixedSizedPod: Copy {
+///
+/// Sealed: only this crate's scalar and pair types implement it.
+///
+/// ```compile_fail
+/// #[derive(Clone, Copy)]
+/// struct Outside;
+/// impl kodecs_pipewire::spa::pod::CanonicalFixedSizedPod for Outside {
+///     const TYPE: u32 = 0;
+///     const SIZE: usize = 0;
+/// }
+/// ```
+pub trait CanonicalFixedSizedPod: Copy + sealed::Codec {
 	/// SPA type ID shared by the elements.
 	const TYPE: u32;
 	/// Encoded bytes per element, excluding headers and padding.
 	const SIZE: usize;
-	/// Append one element body without a header or padding.
-	fn encode(self, out: &mut Vec<u8>);
-	/// Decode one element body, returning an error for invalid input.
-	fn decode(input: &[u8]) -> Result<Self>;
+}
+
+pub(super) mod sealed {
+	use std::io::Result;
+
+	/// Element body codec, kept unreachable outside the crate so callers cannot implement or call it.
+	pub trait Codec: Sized {
+		/// Append one element body without a header or padding.
+		fn encode(self, out: &mut Vec<u8>);
+		/// Decode one element body, returning an error for invalid input.
+		fn decode(input: &[u8]) -> Result<Self>;
+	}
 }
 
 macro_rules! scalar {
@@ -151,6 +170,8 @@ macro_rules! scalar {
 		impl CanonicalFixedSizedPod for $ty {
 			const TYPE: u32 = sys::$kind;
 			const SIZE: usize = size_of::<$raw>();
+		}
+		impl sealed::Codec for $ty {
 			fn encode(self, out: &mut Vec<u8>) {
 				let raw: $raw = ($pack)(self);
 				out.extend(raw.to_ne_bytes());
@@ -174,6 +195,8 @@ macro_rules! pair {
 		impl CanonicalFixedSizedPod for $ty {
 			const TYPE: u32 = sys::$kind;
 			const SIZE: usize = 8;
+		}
+		impl sealed::Codec for $ty {
 			fn encode(self, out: &mut Vec<u8>) {
 				out.extend(self.$a.to_ne_bytes());
 				out.extend(self.$b.to_ne_bytes());
