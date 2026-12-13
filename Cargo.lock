@@ -716,6 +716,8 @@ dependencies = [
 name = "kodecs-opus"
 version = "0.1.9"
 dependencies = [
+ "kodecs-opus",
+ "swole",
  "thiserror",
 ]
 
@@ -727,6 +729,7 @@ dependencies = [
  "kodecs-opus",
  "libloading 0.9.1",
  "swole",
+ "tempfile",
 ]
 
 [[package]]

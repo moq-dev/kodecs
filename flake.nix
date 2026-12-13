@@ -106,6 +106,8 @@
               pkgs.curl
               # `just test` reads cargo's JSON messages to find the kodecs-h264 rlib it checks.
               pkgs.jq
+              # `just test` runs the tests with `swole test`, and `just bench` times the benches.
+              swole.packages.${system}.default
               pkgs.release-plz
             ]
             # kodecs-pipewire's tests start a private `pipewire` daemon.
@@ -271,11 +273,17 @@
         };
 
         devShells.default = dev-shell [ ];
+        # `just interop`'s live peers: FFmpeg for RTMP and SRT, and libsrt's srt-live-transmit.
+        # ffmpeg-headless is the build kodecs-h264-reference binds, so it comes from cache.nixos.org.
+        devShells.interop = dev-shell [
+          pkgs.ffmpeg-headless
+          pkgs.srt
+        ];
         # `just check`'s compile-only shell for kodecs-h264-reference, without OpenH264.
         devShells.reference-build = reference-build-shell [ ];
         devShells.reference = reference-shell [ ];
         # The nightly benches every member, kodecs-h264-reference's OpenH264 and FFmpeg included.
-        devShells.bench = reference-shell [ swole.packages.${system}.default ];
+        devShells.bench = reference-shell [ ];
       }
     );
 }

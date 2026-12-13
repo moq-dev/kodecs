@@ -32,6 +32,7 @@ nix develop --command just vaapi  # kodecs-vaapi's tests on each Intel and AMD G
 nix develop --command just miri   # the FFI crates' offline tests under Miri, on Linux
 nix develop --command just sanitize  # the FFI crates' live tests under ASan and LSan
 nix develop --command just semver # every released crate against crates.io
+nix develop --command just interop  # kodecs-rtmp and kodecs-srt against FFmpeg and libsrt's srt-live-transmit over loopback
 ```
 
 `just v4l2` and `just sanitize` need Linux with the `vivid` module loaded (`sudo modprobe vivid`) and read-write access to its `/dev/video*` nodes; without them the V4L2 tests fail.
