@@ -899,6 +899,7 @@ fn unconnected_stream_has_no_node() {
 		stream.set_error(-libc::EIO, "kodecs\0error"),
 		Err(Error::InteriorNul)
 	));
+	assert_eq!(errno(stream.set_error(libc::EIO, "positive")), Some(libc::EINVAL));
 	let unconnected = |stream: &StreamRc| {
 		assert!(!stream.is_driving());
 		assert_eq!(errno(stream.trigger_process()), Some(libc::ENOTCONN));

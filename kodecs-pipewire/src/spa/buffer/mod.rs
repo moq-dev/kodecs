@@ -201,7 +201,8 @@ impl Buffer {
 		Some(unsafe { std::slice::from_raw_parts_mut(data.data.cast(), data.maxsize as usize) })
 	}
 
-	/// Mutably borrow the chunk of plane `index`, which says where its valid bytes lie.
+	/// Mutably borrow the chunk of plane `index`, which says where its valid bytes lie, or
+	/// `None` when the plane has no chunk.
 	pub fn chunk_mut(&mut self, index: usize) -> Option<&mut Chunk> {
 		let chunk = self.datas().get(index)?.0.chunk;
 		// SAFETY: `from_raw` makes a non-null chunk exclusively borrowed while `self` is.

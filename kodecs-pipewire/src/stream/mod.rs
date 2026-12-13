@@ -459,28 +459,35 @@ impl Stream {
 		Ok(())
 	}
 
-	/// Set the stream in error state
+	/// Put the stream in its error state with a negative errno `res`, such as `-libc::EIO`.
 	///
-	/// # Panics
-	/// Will panic if `error` contains a 0 byte, or while this thread borrows a dequeued [`Buffer`].
-	///
-	pub fn set_error(&self, res: i32, error: &str) -> Result<(), Error> {
-		let error = CString::new(error)?;
-		self.set_error_cstr(res, &error);
-		Ok(())
-	}
-
-	/// Set the stream in error state with CStr
+	/// # Errors
+	/// [`Error::InteriorNul`] when `error` holds a NUL byte, and `EINVAL` when `res` is not
+	/// negative, which libpipewire would ignore.
 	///
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
+	pub fn set_error(&self, res: i32, error: &str) -> Result<(), Error> {
+		self.set_error_cstr(res, &CString::new(error)?)
+	}
+
+	/// Put the stream in its error state with a negative errno `res` and a C string message.
 	///
-	pub fn set_error_cstr(&self, res: i32, error: &CStr) {
+	/// # Errors
+	/// `EINVAL` when `res` is not negative, which libpipewire would ignore.
+	///
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`].
+	pub fn set_error_cstr(&self, res: i32, error: &CStr) -> Result<(), Error> {
 		assert_none_dequeued("set a stream error");
+		if res >= 0 {
+			return Err(crate::spa::utils::result::Error::new(libc::EINVAL).into());
+		}
 		unsafe {
 			// The message is a printf format; route it through `%s` so `%` stays literal.
 			(crate::loaded().pw_stream_set_error)(self.as_raw_ptr(), res, c"%s".as_ptr(), error.as_ptr());
 		}
+		Ok(())
 	}
 
 	/// Flush the stream. When  `drain` is `true`, the `drained` callback will

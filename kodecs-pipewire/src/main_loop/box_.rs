@@ -30,7 +30,8 @@ impl MainLoopBox {
 			let api = crate::loader::api()?;
 			let ptr = ptr::NonNull::new(api.pw_main_loop_new(props)).ok_or(Error::CreationFailed)?;
 
-			Self::from_raw(ptr).inspect_err(|_| api.pw_main_loop_destroy(ptr.as_ptr()))
+			// Leaked on failure: destroying a main loop without a loop dereferences NULL.
+			Self::from_raw(ptr)
 		}
 	}
 

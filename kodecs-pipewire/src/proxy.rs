@@ -24,7 +24,8 @@ use crate::{Error, core::CoreRc, types::ObjectType};
 /// [`CoreRc::create_object`] make proxies.
 pub struct Proxy {
 	ptr: ptr::NonNull<crate::sys::pw_proxy>,
-	// Dropped after `Drop` destroys the proxy: disconnecting a core strands its proxies.
+	// Dropped after `Drop` queues or runs the proxy's destroy, which then runs before the core's:
+	// disconnecting a core strands its proxies.
 	_core: CoreRc,
 }
 
