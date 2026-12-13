@@ -672,7 +672,7 @@ fn weight2(w: usize, data: &mut [u8], stride: usize, a: &[u8; 256], b: &[u8; 256
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::encode::tests::Rng;
+	use crate::encode::test::Rng;
 
 	/// Chroma read straight from a padded plane matches [`chroma`]'s clipping, for every block size and vectors inside, across, and past the padding.
 	#[test]

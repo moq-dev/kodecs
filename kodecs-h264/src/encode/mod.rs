@@ -364,4 +364,4 @@ fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32)) -> Result<Level, Erro
 }
 
 #[cfg(test)]
-mod test;
+pub(crate) mod test;
