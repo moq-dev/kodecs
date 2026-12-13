@@ -53,6 +53,14 @@ impl Message {
 }
 
 impl Wire {
+	/// Shrinks the chunks this peer sends to one byte, returning the `SetChunkSize` announcing it.
+	pub fn shrink_chunks(&mut self) -> Vec<u8> {
+		self.serializer
+			.set_max_chunk_size(1, RtmpTimestamp::new(0))
+			.expect("one byte is a valid chunk size")
+			.bytes
+	}
+
 	/// Encodes `message` on message stream `stream_id`.
 	pub fn encode(&mut self, message: RtmpMessage, stream_id: u32) -> Vec<u8> {
 		let payload = message

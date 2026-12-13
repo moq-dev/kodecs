@@ -34,6 +34,8 @@ enum Event {
 	ZeroWindow,
 	/// The client announces a one-byte acknowledgement window, so every read is due one.
 	TinyWindow,
+	/// The client shrinks its chunks to one byte, so each later message spans many chunks.
+	SmallChunks,
 	/// The server application accepts the connect, publish, or play it was asked for.
 	Accept,
 	/// The server application rejects the connect, publish, or play it was asked for.
@@ -42,7 +44,7 @@ enum Event {
 	Finish,
 }
 
-const EVENTS: [Event; 13] = [
+const EVENTS: [Event; 14] = [
 	Event::Connect,
 	Event::CreateStream,
 	Event::Publish,
@@ -53,6 +55,7 @@ const EVENTS: [Event; 13] = [
 	Event::Media,
 	Event::ZeroWindow,
 	Event::TinyWindow,
+	Event::SmallChunks,
 	Event::Accept,
 	Event::Reject,
 	Event::Finish,
@@ -90,6 +93,11 @@ impl Seen {
 
 	fn step(&mut self, event: &Event, elapsed: Duration) -> Result<(), Disabled> {
 		let session = self.session.take().ok_or(Disabled)?;
+		if *event == Event::SmallChunks {
+			let bytes = self.wire.shrink_chunks();
+			self.read(event, f64::from(self.transaction), session, &bytes, elapsed);
+			return Ok(());
+		}
 		let transaction = f64::from(self.transaction);
 		let (message, stream_id) = match event {
 			Event::Connect => {
@@ -115,6 +123,7 @@ impl Seen {
 				self.session = Some(self.answer(event, session, elapsed)?);
 				return Ok(());
 			}
+			Event::SmallChunks => unreachable!("handled above"),
 		};
 		if matches!(event, Event::Connect | Event::CreateStream) {
 			self.transaction += 1;
@@ -123,8 +132,14 @@ impl Seen {
 			self.window = Some(size);
 		}
 		let bytes = self.wire.encode(message, stream_id);
+		self.read(event, transaction, session, &bytes, elapsed);
+		Ok(())
+	}
+
+	/// Hands the client's `bytes` to the server in one read.
+	fn read(&mut self, event: &Event, transaction: f64, session: ServerSessionAny, bytes: &[u8], elapsed: Duration) {
 		let before = state(&session);
-		match session.handle_input(&bytes, elapsed) {
+		match session.handle_input(bytes, elapsed) {
 			Ok((session, results)) => {
 				let (sent, raised) = self.sent(results);
 				self.check_read(event, transaction, before, &session, &sent, &raised);
@@ -132,7 +147,6 @@ impl Seen {
 			}
 			Err(error) => self.ended = Some(error),
 		}
-		Ok(())
 	}
 
 	/// An application answer, which only a pending request or playback allows.
@@ -362,7 +376,8 @@ const PLAYING: &[Event] = &[
 /// Every four events after each start, and witnesses of each request's outcomes.
 #[test]
 fn server_survives_any_client() {
-	for start in [&[][..], CONNECTED, STREAM_CREATED, PUBLISHING, PLAYING] {
+	// STREAM_CREATED and the fresh start are checked below, with their witnesses.
+	for start in [CONNECTED, PUBLISHING, PLAYING] {
 		klaw::history(Server { start }, 4)
 			.check()
 			.unwrap_or_else(|error| panic!("after {start:?}: {error:?}"));

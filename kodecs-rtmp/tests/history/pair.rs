@@ -67,7 +67,7 @@ struct Seen {
 	to_client: Vec<u8>,
 	ended: Option<Ended>,
 	connect_sent: bool,
-	/// The client stopped a stream before the server answered its request.
+	/// The client stopped its latest stream before the server answered its request.
 	withdrew: bool,
 	/// The server finished playback.
 	finished: bool,
@@ -144,7 +144,7 @@ impl Seen {
 
 	fn client_failed(&mut self, error: ClientSessionError) {
 		self.ended = Some(match error {
-			ClientSessionError::CreateStreamFailed => Ended::SecondStreamRefused,
+			ClientSessionError::CreateStreamFailed if self.publishes + self.plays > 1 => Ended::SecondStreamRefused,
 			_ => Ended::Unexpected,
 		});
 	}
@@ -180,6 +180,7 @@ impl Seen {
 			}
 			(Event::Publish, ClientSessionAny::Connected(mut s)) => {
 				self.publishes += 1;
+				self.withdrew = false;
 				let result = s
 					.request_publishing("key".into(), PublishMode::Live, elapsed)
 					.expect("createStream encodes");
@@ -188,6 +189,7 @@ impl Seen {
 			}
 			(Event::Play, ClientSessionAny::Connected(mut s)) => {
 				self.plays += 1;
+				self.withdrew = false;
 				let result = s.request_playback("key".into(), elapsed).expect("createStream encodes");
 				self.client_results([result]);
 				Some(s.into())
@@ -329,11 +331,6 @@ impl History for Pair {
 	fn invariant(&self, seen: &Seen) -> Result<(), &'static str> {
 		use ClientSessionAny as C;
 		use ServerSessionAny as S;
-		match seen.ended {
-			Some(Ended::Unexpected) => return Err("HonestPairNeverErrors"),
-			Some(Ended::SecondStreamRefused) => return Ok(()),
-			None => {}
-		}
 		if seen.media_up_received > seen.media_up_sent || seen.media_down_received > seen.media_down_sent {
 			return Err("MediaNeverInvented");
 		}
@@ -341,6 +338,11 @@ impl History for Pair {
 			|| seen.publish_accepted + seen.publish_rejected > seen.publishes
 		{
 			return Err("OneAnswerPerRequest");
+		}
+		match seen.ended {
+			Some(Ended::Unexpected) => return Err("HonestPairNeverErrors"),
+			Some(Ended::SecondStreamRefused) => return Ok(()),
+			None => {}
 		}
 		if !seen.quiescent() {
 			return Ok(());

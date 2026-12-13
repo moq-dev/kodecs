@@ -46,9 +46,11 @@ enum Event {
 	ZeroWindow,
 	/// The server announces a one-byte acknowledgement window, so every read is due one.
 	TinyWindow,
+	/// The server shrinks its chunks to one byte, so each later message spans many chunks.
+	SmallChunks,
 }
 
-const EVENTS: [Event; 15] = [
+const EVENTS: [Event; 16] = [
 	Event::Connect,
 	Event::Publish,
 	Event::Play,
@@ -64,6 +66,7 @@ const EVENTS: [Event; 15] = [
 	Event::Media,
 	Event::ZeroWindow,
 	Event::TinyWindow,
+	Event::SmallChunks,
 ];
 
 /// What a replay saw, and the first rule a step broke.
@@ -98,6 +101,11 @@ impl Seen {
 
 	fn step(&mut self, event: &Event, elapsed: Duration) -> Result<(), Disabled> {
 		let session = self.session.take().ok_or(Disabled)?;
+		if *event == Event::SmallChunks {
+			let bytes = self.wire.shrink_chunks();
+			self.read(event, session, &bytes, elapsed);
+			return Ok(());
+		}
 		let message = match event {
 			Event::ConnectResult => command(
 				"_result",
@@ -139,6 +147,7 @@ impl Seen {
 				self.session = Some(self.call(event, session, elapsed)?);
 				return Ok(());
 			}
+			Event::SmallChunks => unreachable!("handled above"),
 		};
 		if let RtmpMessage::WindowAcknowledgement { size } = message {
 			self.window = Some(size);
@@ -149,15 +158,20 @@ impl Seen {
 			_ => 0,
 		};
 		let bytes = self.wire.encode(message, stream_id);
+		self.read(event, session, &bytes, elapsed);
+		Ok(())
+	}
+
+	/// Hands the server's `bytes` to the client in one read.
+	fn read(&mut self, event: &Event, session: ClientSessionAny, bytes: &[u8], elapsed: Duration) {
 		let before = state(&session);
-		match session.handle_input(&bytes, elapsed) {
+		match session.handle_input(bytes, elapsed) {
 			Ok((session, results)) => {
 				self.check_read(event, before, &session, results);
 				self.session = Some(session);
 			}
 			Err(error) => self.ended = Some(error),
 		}
-		Ok(())
 	}
 
 	/// An application call, which only the matching state allows.
@@ -336,13 +350,9 @@ impl History for Client {
 		}
 		match &seen.ended {
 			// A misbehaving server may end the connection only with a protocol error.
-			None
-			| Some(
-				ClientSessionError::SessionInInvalidState { .. }
-				| ClientSessionError::CreateStreamFailed
-				| ClientSessionError::CreateStreamResponseHadNoStreamNumber
-				| ClientSessionError::InvalidOnStatusArguments,
-			) => Ok(()),
+			None | Some(ClientSessionError::SessionInInvalidState { .. } | ClientSessionError::CreateStreamFailed) => {
+				Ok(())
+			}
 			Some(_) => Err("ValidBytesDecode"),
 		}
 	}
@@ -367,7 +377,8 @@ const PLAY_REQUESTED: &[Event] = &[Event::Connect, Event::ConnectResult, Event::
 /// Every four events after each start, and witnesses of each request's outcomes.
 #[test]
 fn client_survives_any_server() {
-	for start in [&[][..], CONNECTED, PUBLISH_REQUESTED, PLAY_REQUESTED] {
+	// CONNECTED is checked below, with its witnesses.
+	for start in [&[][..], PUBLISH_REQUESTED, PLAY_REQUESTED] {
 		klaw::history(Client { start }, 4)
 			.check()
 			.unwrap_or_else(|error| panic!("after {start:?}: {error:?}"));
