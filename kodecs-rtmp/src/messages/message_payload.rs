@@ -31,7 +31,8 @@ impl fmt::Debug for MessagePayload {
 
 /// AMF0 fields borrowed from the assembled message.
 pub enum Amf0Message<'a> {
-	/// An AMF0 or AMF3 command (type 20 or 17), such as `connect` or `publish`.
+	/// An AMF0 command (type 20, or type 17 carrying AMF0 behind a zero byte), such as
+	/// `connect` or `publish`.
 	Command {
 		/// The command name.
 		name: &'a str,
