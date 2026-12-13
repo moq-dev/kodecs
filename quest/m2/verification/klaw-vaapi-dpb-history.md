@@ -7,13 +7,12 @@ real H.264 and H.265 `Dpb<u8>` state machines using `klaw::history` inside
 `just test` / `just ci` on Linux (without GPU hardware), catching buffer-limit,
 bumping, POC-ordering, and surface-handle leaks without refactoring H.265's
 `Rc<RefCell<PictureData>>`. Non-goals: re-proving `kodecs-h264`'s Verus-verified
-DPB or modeling libva FFI calls (covered by the offline `VaApi` mock in
-[kodecs-vaapi-soundness-and-mock](/quest/m1/kodecs-vaapi-soundness-and-mock.md)).
+DPB or modeling libva FFI calls (covered by the offline `VaApi` mock in `kodecs-vaapi/src/mock.rs`).
 
 ## Plan
 
 Settled (2026-12-11, `/quest-plan`; updated 2026-12-12, `/quest-plan` — `kixel-ai/kla`
-renamed to `kixel-ai/klaw` and published `klaw 0.4.1` with `klaw::history`,
+renamed to `kixel-ai/klaw`, whose `0.4.1` release shipped `klaw::history`,
 clearing the upstream wait):
 
 - ✅ Use bounded `klaw::history` on `kodecs-vaapi`'s H.264 and H.265 `Dpb<u8>`
@@ -26,7 +25,7 @@ clearing the upstream wait):
 
 Implementation:
 
-- Add `klaw = "0.4.1"` under
+- Add the latest `klaw` (`0.5.0` at planning) under
   `[target.'cfg(target_os = "linux")'.dev-dependencies]` in
   `kodecs-vaapi/Cargo.toml` (so non-Linux builds keep `kodecs-vaapi` as a
   zero-dep stub), and ensure `klaw.opt-level = 3` is set in root `Cargo.toml`
@@ -59,7 +58,3 @@ Implementation:
 ## Hosts
 
 - linux - `kodecs-vaapi` is Linux-only (`#![cfg(target_os = "linux")]`)
-
-## Related
-
-- [VA-API soundness and mock](/quest/m1/kodecs-vaapi-soundness-and-mock.md) - moves `kodecs-vaapi`'s Linux-only dependencies under target cfg and adds the offline `VaApi` mock

@@ -32,7 +32,7 @@ use std::{
 	io::{BufRead, BufReader},
 	os::unix::{net::UnixStream, process::CommandExt},
 	panic::AssertUnwindSafe,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
 	rc::Rc,
 	sync::{
@@ -84,7 +84,8 @@ impl Daemon {
 		// An aborted run can leave a directory behind for a later process with the same PID,
 		// so skip names that exist; `create_dir` still claims each one exclusively.
 		let dir = loop {
-			let dir = std::env::temp_dir().join(format!(
+			// Not `temp_dir()`: a deep `TMPDIR` pushes the daemon's sockets past the `sun_path` limit.
+			let dir = Path::new("/tmp").join(format!(
 				"kodecs-pipewire-{}-{}",
 				std::process::id(),
 				NEXT.fetch_add(1, Ordering::Relaxed)
@@ -95,6 +96,13 @@ impl Daemon {
 				Err(error) => panic!("create {}: {error}", dir.display()),
 			}
 		};
+		// The longest socket the daemon binds; `sun_path` holds 108 bytes including the NUL.
+		let longest = dir.join("pipewire-0-manager");
+		assert!(
+			longest.as_os_str().len() < 108,
+			"{} overflows sun_path",
+			longest.display()
+		);
 		std::fs::write(dir.join("pipewire.conf"), CONFIG).unwrap();
 		let mut command = Command::new("pipewire");
 		command
@@ -147,7 +155,7 @@ impl Drop for Daemon {
 }
 
 /// A main loop that quits with a failure once [`DEADLINE`] passes.
-fn run(mainloop: &MainLoopRc) {
+pub(crate) fn run(mainloop: &MainLoopRc) {
 	let expired = Rc::new(Cell::new(false));
 	let timer = mainloop.loop_().add_timer({
 		let mainloop = mainloop.downgrade();
@@ -171,6 +179,12 @@ fn setup() -> (Daemon, MainLoopRc, ContextRc) {
 	(daemon, mainloop, context)
 }
 
+/// A main loop that lives for the process. `lsan.supp` names this function, so keep its name.
+#[inline(never)]
+fn leak_main_loop(mainloop: &MainLoopRc) -> &'static MainLoopRc {
+	Box::leak(Box::new(mainloop.clone()))
+}
+
 fn serialize(object: Object) -> Vec<u8> {
 	PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
 		.unwrap()
@@ -179,6 +193,7 @@ fn serialize(object: Object) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn registry_and_default_metadata() {
 	let (daemon, mainloop, context) = setup();
 	// cpal's path: name the socket in the connection properties.
@@ -220,12 +235,14 @@ fn registry_and_default_metadata() {
 						}
 					})
 					.register();
-				metadata.set_property(
-					0,
-					"default.audio.sink",
-					Some("Spa:String:JSON"),
-					Some(r#"{"name":"kodecs"}"#),
-				);
+				metadata
+					.set_property(
+						0,
+						"default.audio.sink",
+						Some("Spa:String:JSON"),
+						Some(r#"{"name":"kodecs"}"#),
+					)
+					.unwrap();
 				*bound.borrow_mut() = Some((metadata, listener));
 			}
 		})
@@ -303,6 +320,7 @@ fn buffers() -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn video_stream_negotiates_and_flows() {
 	let (daemon, mainloop, context) = setup();
 	// moq-video's path: hand over an already connected socket, as the portal does.
@@ -401,7 +419,7 @@ fn video_stream_negotiates_and_flows() {
 					));
 					// Destroying the stream would have unmapped the buffer.
 					let data = &buffer.datas()[0];
-					let size = data.chunk().size() as usize;
+					let size = data.chunk().expect("chunk").size() as usize;
 					let bytes = &data.data().expect("mapped buffer")[..size];
 					received.set(Some((size, bytes[0], bytes.iter().all(|&b| b == bytes[0]))));
 					let writable = buffer.data_mut(0).is_some();
@@ -587,6 +605,88 @@ fn metadata(registry: &RegistryRc, id: u32) -> Metadata {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn proxy_and_registry_drop_in_their_own_callbacks() {
+	let (daemon, mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let registry = core.get_registry_rc().unwrap();
+	let id = default_metadata(&mainloop, &core, &registry);
+
+	// A metadata event drops its own proxy, whose destroy event must wait for the callback.
+	let owner = Rc::new(RefCell::new(Some(metadata(&registry, id))));
+	let events = Rc::new(RefCell::new(Vec::new()));
+	let _destroyed = owner
+		.borrow()
+		.as_ref()
+		.unwrap()
+		.upcast_ref()
+		.add_listener_local()
+		.destroy({
+			let events = events.clone();
+			move || events.borrow_mut().push("destroyed")
+		})
+		.register();
+	let _property = owner
+		.borrow()
+		.as_ref()
+		.unwrap()
+		.add_listener_local()
+		.property({
+			let (owner, events, mainloop) = (owner.clone(), events.clone(), mainloop.downgrade());
+			move |_, key, _, _| {
+				if key == Some("kodecs.dropped") {
+					drop(owner.borrow_mut().take());
+					events.borrow_mut().push("returned");
+					mainloop.upgrade().unwrap().quit();
+				}
+				0
+			}
+		})
+		.register();
+	let other = metadata(&registry, id);
+	other.set_property(0, "kodecs.dropped", None, Some("1")).unwrap();
+	run(&mainloop);
+	assert_eq!(*events.borrow(), ["returned", "destroyed"]);
+
+	// A registry event drops the last owner of its registry, likewise.
+	drop(registry);
+	let owner = Rc::new(RefCell::new(Some(core.get_registry_rc().unwrap())));
+	let events = Rc::new(RefCell::new(Vec::new()));
+	let registry = owner.borrow().clone().unwrap();
+	// A registry is a proxy, but no public handle exposes its destroy event; this borrowed
+	// view never destroys it, and leaks only a core reference.
+	// SAFETY: the registry is a live proxy `core` made.
+	let view = std::mem::ManuallyDrop::new(unsafe {
+		Proxy::new(
+			std::ptr::NonNull::new(registry.as_raw_ptr().cast()).unwrap(),
+			core.clone(),
+		)
+	});
+	let _destroyed = view
+		.add_listener_local()
+		.destroy({
+			let events = events.clone();
+			move || events.borrow_mut().push("destroyed")
+		})
+		.register();
+	let _global = registry
+		.add_listener_local()
+		.global({
+			let (owner, events) = (owner.clone(), events.clone());
+			move |_| {
+				if owner.borrow_mut().take().is_some() {
+					events.borrow_mut().push("returned");
+				}
+			}
+		})
+		.register();
+	drop(registry);
+	roundtrip(&mainloop, &core);
+	assert_eq!(*events.borrow(), ["returned", "destroyed"]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn listener_outlives_its_proxy() {
 	let (daemon, mainloop, context) = setup();
 	let core = connect(&daemon, &context);
@@ -617,12 +717,13 @@ fn listener_outlives_its_proxy() {
 		})
 		.register();
 	drop(stale);
-	second.set_property(0, "kodecs.outlives", None, Some("1"));
+	second.set_property(0, "kodecs.outlives", None, Some("1")).unwrap();
 	run(&mainloop);
 	assert_eq!(changes.get(), 1);
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn proxy_keeps_its_core_connected() {
 	let (daemon, mainloop, context) = setup();
 	let id = {
@@ -652,7 +753,11 @@ fn proxy_keeps_its_core_connected() {
 			}
 		})
 		.register();
-	metadata.set_property(0, "kodecs.connected", None, Some("1"));
+	assert!(matches!(
+		metadata.set_property(0, "kodecs\0connected", None, Some("1")),
+		Err(Error::InteriorNul)
+	));
+	metadata.set_property(0, "kodecs.connected", None, Some("1")).unwrap();
 	run(&mainloop);
 	assert_eq!(changes.get(), 1);
 	drop(metadata);
@@ -682,6 +787,7 @@ fn drop_self<T>(slot: &RefCell<Option<T>>) -> bool {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn callbacks_drop_their_own_listener() {
 	let (daemon, mainloop, context) = setup();
 	let core = connect(&daemon, &context);
@@ -755,7 +861,7 @@ fn callbacks_drop_their_own_listener() {
 	roundtrip(&mainloop, &core);
 
 	// A leaked loop lets the timer own its source.
-	let leaked: &'static MainLoopRc = Box::leak(Box::new(mainloop.clone()));
+	let leaked = leak_main_loop(&mainloop);
 	let timer_slot = Rc::new(RefCell::new(None));
 	let timer = leaked.loop_().add_timer({
 		let (slot, survived, canary) = (Rc::downgrade(&timer_slot), survived.clone(), Canary);
@@ -783,6 +889,7 @@ fn callbacks_drop_their_own_listener() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn stream_listener_outlives_its_stream() {
 	let (daemon, _mainloop, context) = setup();
 	let core = connect(&daemon, &context);
@@ -795,10 +902,26 @@ fn stream_listener_outlives_its_stream() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn unconnected_stream_has_no_node() {
 	let (daemon, _mainloop, context) = setup();
 	let core = connect(&daemon, &context);
-	let stream = StreamRc::new(core, "kodecs-unconnected", properties! { *keys::MEDIA_TYPE => "Video" }).unwrap();
+	let video = properties! { *keys::MEDIA_TYPE => "Video" };
+	assert!(matches!(
+		StreamRc::new(core.clone(), "kodecs\0unconnected", video.clone()),
+		Err(Error::InteriorNul)
+	));
+	assert!(matches!(
+		core.create_object::<Link>("link\0factory", &video),
+		Err(Error::InteriorNul)
+	));
+	let stream = StreamRc::new(core, "kodecs-unconnected", video).unwrap();
+	// Shared owners can put the stream in error, but not with a message C cannot hold.
+	assert!(matches!(
+		stream.set_error(-libc::EIO, "kodecs\0error"),
+		Err(Error::InteriorNul)
+	));
+	assert_eq!(errno(stream.set_error(libc::EIO, "positive")), Some(libc::EINVAL));
 	let unconnected = |stream: &StreamRc| {
 		assert!(!stream.is_driving());
 		assert_eq!(errno(stream.trigger_process()), Some(libc::ENOTCONN));
@@ -855,6 +978,7 @@ node.rules = [
 "#;
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn node_rules_data_loop_is_refused() {
 	let (daemon, mainloop, _) = setup();
 	std::fs::write(daemon.dir.join("kodecs-client.conf"), NODE_RULES).unwrap();
@@ -900,6 +1024,7 @@ fn node_rules_data_loop_is_refused() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn properties_are_snapshots() {
 	let (daemon, _mainloop, context) = setup();
 	// Each value is long enough that a freed copy loses its first bytes to the allocator.
@@ -932,6 +1057,7 @@ fn properties_are_snapshots() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn owners_dropped_in_callbacks() {
 	let (daemon, mainloop, context) = setup();
 
@@ -997,6 +1123,7 @@ fn owners_dropped_in_callbacks() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn disconnect_during_connect_is_refused() {
 	let (daemon, _mainloop, context) = setup();
 	let core = connect(&daemon, &context);

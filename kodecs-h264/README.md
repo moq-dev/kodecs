@@ -3,7 +3,7 @@
 H.264 bitstream syntax for Rust: NAL units, sequence parameter sets with their
 VUI and HRD, picture parameter sets, and slice headers, both parsed and written,
 a decoder for streams up to High profile, and an encoder of Constrained
-Baseline I frames.
+Baseline I and P frames.
 The parsers take frames and fields (PAFF and MBAFF), 4:0:0 to 4:4:4, and bit
 depths up to 14. `Sps::check_decoder_scope` tells a decoder whether a sequence
 is progressive 8-bit 4:2:0 within its level.
@@ -34,14 +34,20 @@ is progressive 8-bit 4:2:0 within its level.
   concealed, except that a picture goes out at its last macroblock, before the
   bytes after it are checked: damage there is reported after the picture, by the
   unit's later `push` or `finish`.
-- `Encoder` writes Constrained Baseline streams of I frames at the fixed QP its
-  `encode::Config` sets: CAVLC, each macroblock's 16x16 or 4x4 intra prediction
-  chosen by SATD, `I_PCM` where a macroblock's residual would take more bits
-  than one may, and the deblocking filter on. `encode` appends each 8-bit 4:2:0
-  frame's access unit, and `reconstruction` is the picture a decoder outputs for
-  it, which the decoder's own prediction, inverse transforms, and deblocking
-  build. Every stream decodes to it bit for bit in this decoder, FFmpeg, and
-  OpenH264. P frames and rate control come next.
+- `Encoder::encode(frame, key, out)` appends an 8-bit 4:2:0 frame as Annex B at
+  the `encode::Rate` in `encode::Config`: a fixed QP, or a target bitrate held on
+  average (`Variable`) or also within a one-second buffer (`Constant`), WebCodecs'
+  `bitrateMode`s. Each frame's QP follows its predicted bits, so no frame is
+  dropped. The first frame and each frame with `key`
+  set start with the SPS, PPS and an IDR picture. Every other picture is a P
+  picture predicted from the previous reconstruction. The encoder tries skip,
+  16x16 motion compensation to quarter-pixel precision, and 16x16 and 4x4 intra
+  prediction. It writes CAVLC, using `I_PCM` for macroblocks that overflow.
+  `reconstruction()` returns the deblocked picture. Tests compare it bit for
+  bit with this decoder, FFmpeg, and OpenH264.
+
+`Decoder` and `Encoder` sit behind the default `decode` and `encode` features;
+`default-features = false` leaves the syntax alone, as `kodecs-h265` takes it.
 
 The parsers refuse malformed input, frames larger than their level allows, slice
 groups, data partitions B and C, and the SVC and MVC extensions with an `Error`.
@@ -52,6 +58,9 @@ contract; conformance streams and fuzzing check CABAC. The
 [fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
 check that every SPS, PPS, and slice header that parses writes back to the same
 values, and that a stream decodes the same pushed in random pieces as whole.
+The conformance streams decode bit for bit with every motion compensation kernel
+set the CPU runs, which the `internals` feature names for this repository's
+tests and per-kernel benchmarks, outside any semver promise.
 [Migration notes](MIGRATE.md) cover each breaking release.
 
 Licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).

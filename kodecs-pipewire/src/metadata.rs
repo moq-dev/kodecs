@@ -25,6 +25,7 @@ pub struct Metadata {
 crate::proxy::impl_proxy_wrapper!(Metadata, ObjectType::Metadata);
 
 impl Metadata {
+	/// Build callbacks for this thread. Keep the registered listener alive to receive events.
 	#[must_use = "Use the builder to register event callbacks"]
 	pub fn add_listener_local(&self) -> MetadataListenerLocalBuilder<'_> {
 		MetadataListenerLocalBuilder {
@@ -33,23 +34,32 @@ impl Metadata {
 		}
 	}
 
-	/// Set a metadata property.
+	/// Request a property update, or remove the key with `value = None`.
+	/// Does not wait for the server or report the method status.
 	///
 	/// # Permissions
 	/// Requires [`W`](crate::permissions::PermissionFlags::W) and
 	/// [`X`](crate::permissions::PermissionFlags::X) on the metadata.
 	/// Also requires [`M`](crate::permissions::PermissionFlags::M) on the `subject` global.
-	pub fn set_property(&self, subject: u32, key: &str, type_: Option<&str>, value: Option<&str>) {
-		// Keep CStrings allocated here in order for pointers to remain valid.
-		let key = CString::new(key).expect("Invalid byte in metadata key");
-		let type_ = type_.map(|t| CString::new(t).expect("Invalid byte in metadata type"));
-		let value = value.map(|v| CString::new(v).expect("Invalid byte in metadata value"));
-		let key_cstr = key.as_c_str();
-
-		Metadata::set_property_cstr(self, subject, key_cstr, type_.as_deref(), value.as_deref())
+	///
+	/// # Errors
+	/// Returns `InteriorNul` if any argument contains a NUL byte.
+	pub fn set_property(
+		&self,
+		subject: u32,
+		key: &str,
+		type_: Option<&str>,
+		value: Option<&str>,
+	) -> Result<(), crate::Error> {
+		let key = CString::new(key)?;
+		let type_ = type_.map(CString::new).transpose()?;
+		let value = value.map(CString::new).transpose()?;
+		self.set_property_cstr(subject, &key, type_.as_deref(), value.as_deref());
+		Ok(())
 	}
 
-	/// Set a metadata property.
+	/// Request a property update, or remove the key with `value = None`.
+	/// Does not wait for the server or report the method status.
 	///
 	/// # Permissions
 	/// Requires [`W`](crate::permissions::PermissionFlags::W) and
@@ -189,7 +199,9 @@ impl<'meta> MetadataListenerLocalBuilder<'meta> {
 					None
 				};
 				dispatch(data, |cbs: &ListenerLocalCallbacks| {
-					cbs.property.as_ref().unwrap()(subject, key.as_deref(), type_.as_deref(), value.as_deref())
+					cbs.property
+						.as_ref()
+						.map_or(0, |cb| cb(subject, key.as_deref(), type_.as_deref(), value.as_deref()))
 				})
 			}
 		}

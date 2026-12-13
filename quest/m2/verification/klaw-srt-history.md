@@ -6,14 +6,15 @@ Exhaustively check bounded event sequences on real production
 `MultiplexListener`, `Connect`, and `DuplexConnection` instances in `kodecs-srt`
 using `klaw::history` inside `just test` / `just ci`, catching handshake,
 SYN-cookie, retirement, and end-to-end connection edge cases without forcing
-`HashMap`, `RandomState`, `ArrivalSpeed`, or `SocketStatistics` into
-`Clone + Eq + Hash`. Non-goals: proving multi-cycle liveness here (covered by
-[klaw-srt-graph](/quest/m2/verification/klaw-srt-graph.md)).
+`HashMap`, `RandomState`, or `SocketStatistics` into `Clone + Eq + Hash`.
+Non-goals: proving liveness here (the graph models in
+`kodecs-srt/src/connection/status/model.rs`, `protocol/encryption/model.rs`, and
+`protocol/sender/model.rs` cover key rotation, shutdown, and ARQ).
 
 ## Plan
 
 Settled (2026-12-11, `/quest-plan`; updated 2026-12-12, `/quest-plan` — `kixel-ai/kla`
-renamed to `kixel-ai/klaw` and published `klaw 0.4.1` with `klaw::history`,
+renamed to `kixel-ai/klaw`, whose `0.4.1` release shipped `klaw::history`,
 clearing the upstream wait):
 
 - ✅ Use bounded `klaw::history` for end-to-end `MultiplexListener`/`Connect` and
@@ -26,13 +27,13 @@ clearing the upstream wait):
 
 Implementation:
 
-- Ensure `klaw = "0.4.1"` (which ships `klaw::history`) is wired in
-  `kodecs-srt/Cargo.toml` `[dev-dependencies]` and `klaw.opt-level = 3` is set
-  in root `Cargo.toml` `[profile.dev.package]`.
+- Replace `kla = "0.4.0"` in `kodecs-srt/Cargo.toml` `[dev-dependencies]` with
+  the latest `klaw` (`0.5.0` at planning), port the three existing graph models
+  to it, and rename root `Cargo.toml`'s `kla.opt-level = 3` to
+  `klaw.opt-level = 3`.
 - **Listener and caller handshake history model (`listener/mod.rs`, `listener/session.rs`, `pending_connection/connect.rs`)**:
-  - Replay fresh `MultiplexListener` (with deterministic RNG/cookie key from
-    [kodecs-srt-dos-and-correctness](/quest/m1/kodecs-srt-dos-and-correctness.md))
-    and 1 to 2 `Connect` callers across bounded sequences (depth 4 to 6) of
+  - Replay fresh `MultiplexListener` (seeded through its injected RNG, which also
+    keys its cookies) and 1 to 2 `Connect` callers across bounded sequences (depth 4 to 6) of
     induction/conclusion delivery, loss, duplication, reordering, SYN-cookie
     bucket ticks, caller restart/replacement from the same address, and async
     `AccessControlResponse` (`Accepted`, `Rejected`, `Dropped`).
@@ -48,8 +49,3 @@ Implementation:
   - Assert send/receive buffer bounds, no panics, and clean teardown invariants,
     confirming each check fails on a temporarily broken variant during
     development.
-
-## Required
-
-- [Fix kodecs-srt DoS and correctness](/quest/m1/kodecs-srt-dos-and-correctness.md) - supplies deterministic RNG injection and listener `retired` bounds
-- [Model-check kodecs-srt key rotation, shutdown, and ARQ with klaw](/quest/m2/verification/klaw-srt-graph.md) - wires `klaw` dev-dependency and `klaw.opt-level = 3` for `kodecs-srt`

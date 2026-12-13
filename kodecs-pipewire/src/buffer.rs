@@ -50,7 +50,7 @@ impl Buffer<'_> {
 		writable: bool,
 	) -> Option<Buffer<'_>> {
 		let buf = NonNull::new(buf)?;
-		DEQUEUED.set(DEQUEUED.get() + 1);
+		DEQUEUED.set(DEQUEUED.get().saturating_add(1));
 		Some(Buffer { buf, stream, writable })
 	}
 
@@ -74,7 +74,8 @@ impl Buffer<'_> {
 		unsafe { &*buffer.cast::<crate::spa::buffer::Buffer>() }.datas()
 	}
 
-	/// Mutably borrow the mapped bytes of writable plane `index`, `None` on an input stream.
+	/// Mutably borrow the mapped bytes of writable plane `index`.
+	/// Returns `None` on input or for a missing, unmapped or read-only plane.
 	///
 	/// Planes can share memory, such as NV12's two planes in one `MemFd`, so only one is
 	/// borrowed at a time:
@@ -105,11 +106,12 @@ impl Buffer<'_> {
 	}
 
 	/// Mutably borrow the chunk of plane `index`, which says where its valid bytes lie, `None` on
-	/// an input stream.
+	/// an input stream or when the plane has no chunk.
 	pub fn chunk_mut(&mut self, index: usize) -> Option<&mut Chunk> {
 		self.spa()?.chunk_mut(index)
 	}
 
+	/// Suggested playback amount for this cycle, in frames for audio. Zero means no suggestion.
 	pub fn requested(&self) -> u64 {
 		unsafe { self.buf.as_ref().requested }
 	}
@@ -120,6 +122,6 @@ impl Drop for Buffer<'_> {
 		unsafe {
 			self.stream.queue_raw_buffer(self.buf.as_ptr());
 		}
-		DEQUEUED.set(DEQUEUED.get() - 1);
+		DEQUEUED.set(DEQUEUED.get().saturating_sub(1));
 	}
 }

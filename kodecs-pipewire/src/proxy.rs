@@ -24,7 +24,8 @@ use crate::{Error, core::CoreRc, types::ObjectType};
 /// [`CoreRc::create_object`] make proxies.
 pub struct Proxy {
 	ptr: ptr::NonNull<crate::sys::pw_proxy>,
-	// Dropped after `Drop` destroys the proxy: disconnecting a core strands its proxies.
+	// Dropped after `Drop` queues or runs the proxy's destroy, which then runs before the core's:
+	// disconnecting a core strands its proxies.
 	_core: CoreRc,
 }
 
@@ -40,6 +41,7 @@ impl Proxy {
 		self.ptr.as_ptr()
 	}
 
+	/// Build callbacks for this thread. Keep the registered listener alive to receive events.
 	#[must_use = "Use the builder to register event callbacks"]
 	pub fn add_listener_local(&self) -> ProxyListenerLocalBuilder<'_> {
 		ProxyListenerLocalBuilder {
@@ -48,11 +50,12 @@ impl Proxy {
 		}
 	}
 
+	/// Local proxy ID on this connection, distinct from the global ID.
 	pub fn id(&self) -> u32 {
 		unsafe { crate::loaded().pw_proxy_get_id(self.as_ptr()) }
 	}
 
-	/// Get the type of the proxy as well as it's version.
+	/// Get the type of the proxy as well as its version.
 	pub fn get_type(&self) -> (ObjectType, u32) {
 		unsafe {
 			let mut version = 0;
@@ -77,9 +80,10 @@ impl Proxy {
 
 impl Drop for Proxy {
 	fn drop(&mut self) {
-		unsafe {
-			crate::loaded().pw_proxy_destroy(self.as_ptr());
-		}
+		let ptr = self.ptr;
+		// SAFETY: this proxy owned `ptr`, and `destroy` runs outside every callback, before the
+		// core's own destroy, which drops after it and queues behind it.
+		crate::teardown::destroy(move || unsafe { crate::loaded().pw_proxy_destroy(ptr.as_ptr()) });
 	}
 }
 
@@ -121,21 +125,24 @@ macro_rules! impl_proxy_wrapper {
 }
 pub(crate) use impl_proxy_wrapper;
 
-// Trait implemented by high level proxy wrappers
+/// A typed wrapper around a PipeWire proxy.
 pub trait ProxyT {
 	// Add Sized restriction on those methods so it can be used as a
 	// trait object, see E0038
+	/// Interface this wrapper represents.
 	fn type_() -> ObjectType
 	where
 		Self: Sized;
 
+	/// Consume the wrapper and return its proxy, keeping the connection alive.
 	fn upcast(self) -> Proxy;
+	/// Borrow the underlying proxy.
 	fn upcast_ref(&self) -> &Proxy;
 
 	/// Downcast the provided proxy to `Self` without checking that the type matches.
 	///
 	/// This function should not be used by applications.
-	/// If you really do need a way to downcast a proxy to it's type, please open an issue.
+	/// If you really do need a way to downcast a proxy to its type, please open an issue.
 	///
 	/// # Safety
 	/// It must be manually ensured that the provided proxy is actually a proxy representing the created type. \
@@ -145,7 +152,7 @@ pub trait ProxyT {
 		Self: Sized;
 }
 
-// Trait implemented by listener on high level proxy wrappers.
+/// An event registration for a typed proxy.
 pub trait Listener {}
 
 /// An owned listener for proxy events.
@@ -319,30 +326,52 @@ impl<'a> ProxyListenerLocalBuilder<'a> {
 	/// Subscribe to events and register any provided callbacks.
 	pub fn register(self) -> ProxyListener {
 		unsafe extern "C" fn proxy_destroy(data: *mut c_void) {
-			unsafe { dispatch(data, |cbs: &ListenerLocalCallbacks| cbs.destroy.as_ref().unwrap()()) }
+			unsafe {
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.destroy {
+						cb()
+					}
+				})
+			}
 		}
 
 		unsafe extern "C" fn proxy_bound(data: *mut c_void, global_id: u32) {
 			unsafe {
 				dispatch(data, |cbs: &ListenerLocalCallbacks| {
-					cbs.bound.as_ref().unwrap()(global_id)
+					if let Some(cb) = &cbs.bound {
+						cb(global_id)
+					}
 				})
 			}
 		}
 
 		unsafe extern "C" fn proxy_removed(data: *mut c_void) {
-			unsafe { dispatch(data, |cbs: &ListenerLocalCallbacks| cbs.removed.as_ref().unwrap()()) }
+			unsafe {
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.removed {
+						cb()
+					}
+				})
+			}
 		}
 
 		unsafe extern "C" fn proxy_done(data: *mut c_void, seq: i32) {
-			unsafe { dispatch(data, |cbs: &ListenerLocalCallbacks| cbs.done.as_ref().unwrap()(seq)) }
+			unsafe {
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.done {
+						cb(seq)
+					}
+				})
+			}
 		}
 
 		unsafe extern "C" fn proxy_error(data: *mut c_void, seq: i32, res: i32, message: *const c_char) {
 			unsafe {
 				let message = crate::lossy(message);
 				dispatch(data, |cbs: &ListenerLocalCallbacks| {
-					cbs.error.as_ref().unwrap()(seq, res, &message)
+					if let Some(cb) = &cbs.error {
+						cb(seq, res, &message)
+					}
 				})
 			}
 		}

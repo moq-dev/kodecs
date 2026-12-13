@@ -28,10 +28,12 @@ pub use rc::*;
 pub struct Context(crate::sys::pw_context);
 
 impl Context {
+	/// Borrow the underlying C structure.
 	pub fn as_raw(&self) -> &crate::sys::pw_context {
 		&self.0
 	}
 
+	/// Return a non-owning pointer valid only for this borrow.
 	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_context {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
@@ -40,11 +42,14 @@ impl Context {
 	pub fn properties(&self) -> PropertiesBox {
 		unsafe {
 			let props = crate::loaded().pw_context_get_properties(self.as_raw_ptr());
+			// libpipewire returns the context's own properties, which live as long as it.
+			#[expect(clippy::expect_used, reason = "libpipewire invariant, not daemon input")]
 			let props = ptr::NonNull::new(props.cast_mut()).expect("context properties is NULL");
 			props.cast::<Properties>().as_ref().to_owned()
 		}
 	}
 
+	/// Merge properties into the local context. PipeWire’s return status is discarded.
 	pub fn update_properties(&self, properties: &crate::spa::utils::dict::DictRef) {
 		unsafe {
 			crate::loaded().pw_context_update_properties(self.as_raw_ptr(), properties.as_raw_ptr());

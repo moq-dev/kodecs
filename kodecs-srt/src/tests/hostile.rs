@@ -15,7 +15,7 @@ use crate::{
 	packet::{
 		ControlPacket, ControlTypes, KeyingMaterialMessage, Packet, SeqNumber, SocketId, SrtControlPacket, TimeStamp,
 	},
-	settings::{CipherSettings, ConnInitSettings},
+	settings::{CipherSettings, ConnInitSettings, MediaDirection},
 };
 
 /// A datagram: arbitrary bytes, or a control header of a chosen type before arbitrary bytes.
@@ -91,7 +91,10 @@ fn peer() -> SocketAddr {
 
 /// A connection that sent data, encrypted or not.
 fn connection(encrypted: bool) -> DuplexConnection {
-	DuplexConnection::new(open_connection(encrypted, SeqNumber::new_truncate(1000)))
+	DuplexConnection::new(open_connection(
+		encrypted.then_some(MediaDirection::Send),
+		SeqNumber::new_truncate(1000),
+	))
 }
 
 proptest! {
@@ -134,7 +137,7 @@ proptest! {
 			let Ok(km) = KeyingMaterialMessage::parse(&mut &bytes[..]) else {
 				continue;
 			};
-			let _ = CipherSettings::new(&key_settings(), &Default::default(), &km);
+			let _ = CipherSettings::new(&key_settings(), &Default::default(), &km, &mut crate::rng::test_rng());
 			for packet in [SrtControlPacket::KeyRefreshRequest(Box::new(km.clone())), SrtControlPacket::KeyRefreshResponse(Box::new(km))] {
 				let packet = Packet::Control(ControlPacket {
 					timestamp: TimeStamp::from_micros(0),
@@ -158,7 +161,7 @@ proptest! {
 			key_settings: passphrase.then(key_settings),
 			..ConnInitSettings::default()
 		};
-		let mut listener = MultiplexListener::new(start(), "127.0.0.1:9001".parse().unwrap(), settings);
+		let mut listener = MultiplexListener::new(start(), "127.0.0.1:9001".parse().unwrap(), settings, &mut crate::fuzz::seeded());
 		let mut now = start();
 		for (datagram, port, gap) in datagrams {
 			now = now.saturating_add(Duration::from_micros(gap));

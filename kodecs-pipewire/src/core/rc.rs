@@ -55,41 +55,45 @@ impl CoreRc {
 
 	/// Create a new object on the PipeWire server from a factory.
 	///
-	/// You will need specify what type you are expecting to be constructed by either using type inference or the
+	/// You will need to specify what type you are expecting to be constructed by either using type inference or the
 	/// turbofish syntax.
 	///
 	/// # Parameters
 	/// - `factory_name` the name of the factory to use
 	/// - `properties` extra properties that the new object will have
 	///
-	/// # Panics
-	/// If `factory_name` contains a null byte.
-	///
 	/// # Returns
 	/// One of:
 	/// - `Ok(P)` on success, where `P` is the newly created object
+	/// - `Err(Error::InteriorNul)` if `factory_name` or `P`'s type name holds a NUL byte
 	/// - `Err(Error::CreationFailed)` if the object could not be created
 	/// - `Err(Error::WrongProxyType)` if the created type does not match the type `P` that the user is trying to create
 	///
 	/// `P` names the proxy type, such as a [`ProxyT`] for `link-factory`'s links. The proxy holds
-	/// this core, so it stays connected while the proxy lives.
+	/// this core, so it stays connected while the proxy lives. The request does not wait for a server reply.
+	///
+	/// # Panics
+	/// Panics if a custom `P` supplies an unknown interface with no client version.
 	pub fn create_object<P: ProxyT>(
 		&self,
 		factory_name: &str,
 		properties: &impl AsRef<crate::spa::utils::dict::DictRef>,
 	) -> Result<P, Error> {
-		let factory_name = CString::new(factory_name).expect("Null byte in factory_name parameter");
-		let factory_name_cstr = factory_name.as_c_str();
-		self.create_object_cstr(factory_name_cstr, properties)
+		self.create_object_cstr(&CString::new(factory_name)?, properties)
 	}
 
+	/// Like [`create_object`](Self::create_object) with a C factory name. Returns a proxy without
+	/// waiting for the server, or an error for an invalid interface name, failed creation or type mismatch.
+	///
+	/// # Panics
+	/// Panics if a custom `P` supplies an unknown interface with no client version.
 	pub fn create_object_cstr<P: ProxyT>(
 		&self,
 		factory_name: &CStr,
 		properties: &impl AsRef<crate::spa::utils::dict::DictRef>,
 	) -> Result<P, Error> {
 		let type_ = P::type_();
-		let type_str = CString::new(type_.to_string()).expect("Null byte in string representation of type_ parameter");
+		let type_str = CString::new(type_.to_string())?;
 
 		let res = unsafe {
 			spa_interface_call_method!(
@@ -110,11 +114,14 @@ impl CoreRc {
 		unsafe { Proxy::new(ptr, self.clone()) }.downcast().map_err(|(_, e)| e)
 	}
 
+	/// Make a weak reference that does not keep the object alive.
 	pub fn downgrade(&self) -> CoreWeak {
 		let weak = Rc::downgrade(&self.inner);
 		CoreWeak { weak }
 	}
 
+	/// Request the registry, retaining this core. Returns `CreationFailed` if no proxy is created.
+	/// Register a listener before driving the loop to receive the initial globals.
 	pub fn get_registry_rc(&self) -> Result<RegistryRc, Error> {
 		unsafe {
 			let registry = spa_interface_call_method!(
@@ -152,6 +159,7 @@ pub struct CoreWeak {
 }
 
 impl CoreWeak {
+	/// Acquire a strong reference, or return `None` if the last owner has dropped.
 	pub fn upgrade(&self) -> Option<CoreRc> {
 		self.weak.upgrade().map(|inner| CoreRc { inner })
 	}

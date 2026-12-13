@@ -7,14 +7,13 @@ Exhaustively check bounded protocol sequences on real `ClientSessionAny` and
 `just test` / `just ci`, catching wire-level client/server desynchronization and
 adversarial peer command-ordering bugs without refactoring `HashMap` or `f64`
 transaction IDs to satisfy `Eq + Hash`. Non-goals: modeling AMF0 or chunk codec
-parsing (covered by `proptest` and fuzzing in
-[kodecs-rtmp-dos-and-protocol](/quest/m1/kodecs-rtmp-dos-and-protocol.md) and
-[fuzz-expansion](/quest/m2/verification/fuzz-expansion.md)).
+parsing (covered by `kodecs-rtmp`'s `proptest` suites and its `amf0`,
+`rtmp_chunk`, and `rtmp_handshake` fuzz targets).
 
 ## Plan
 
 Settled (2026-12-11, `/quest-plan`; updated 2026-12-12, `/quest-plan` — `kixel-ai/kla`
-renamed to `kixel-ai/klaw` and published `klaw 0.4.1` with `klaw::history`,
+renamed to `kixel-ai/klaw`, whose `0.4.1` release shipped `klaw::history`,
 clearing the upstream wait):
 
 - ✅ Use bounded `klaw::history` for `kodecs-rtmp` sessions instead
@@ -26,7 +25,7 @@ clearing the upstream wait):
 
 Implementation:
 
-- Add `klaw = "0.4.1"` to `kodecs-rtmp/Cargo.toml`
+- Add the latest `klaw` (`0.5.0` at planning) to `kodecs-rtmp/Cargo.toml`
   `[dev-dependencies]`, and ensure `klaw.opt-level = 3` is set in root
   `Cargo.toml` `[profile.dev.package]`.
 - **Client and server session composition model (`sessions/client/mod.rs`, `sessions/server/mod.rs`, `sessions/connection.rs`)**:
@@ -43,7 +42,3 @@ Implementation:
   - Add `.find(...)` witnesses reaching `Publishing`, `Playing`, rejected
     connect/publish, and `_error` recovery, and confirm invariants fail on a
     temporarily broken variant during development.
-
-## Required
-
-- [Fix kodecs-rtmp DoS and protocol bugs](/quest/m1/kodecs-rtmp-dos-and-protocol.md) - fixes known `ClientSession` `_error` recovery, `WindowAcknowledgement`, and stream-lifecycle bugs first

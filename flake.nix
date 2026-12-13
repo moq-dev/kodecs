@@ -3,10 +3,16 @@
 
   # Opt into moq-dev/moq's binary cache with --accept-flake-config.
   # `fallback` allows local builds if a cached path expires.
+  # nix.kixel.quest serves the toolchains the quest input pins, and quest.toml
+  # requires it (`quest check`).
   nixConfig = {
-    extra-substituters = [ "https://nix.moq.dev" ];
+    extra-substituters = [
+      "https://nix.moq.dev"
+      "https://nix.kixel.quest"
+    ];
     extra-trusted-public-keys = [
       "nix.moq.dev-1:BZ0DtCypDFv1ESX3hxuB42yc0vitSA1YHojSmVwB5bk="
+      "nix.kixel.quest-2:VxG5pPqlpBKsAoH+pudaBvTehL5DRBbkMtblKZnK8qY="
     ];
     fallback = true;
   };
@@ -80,6 +86,13 @@
           mesonBuildType = "release";
         };
 
+        # Tests load these absolute paths: the shell sets no LD_LIBRARY_PATH and
+        # NixOS runners have no /usr/lib for a soname lookup.
+        ffi-env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          KODECS_LIBASOUND = "${pkgs.lib.getLib pkgs.alsa-lib}/lib/libasound.so.2";
+          KODECS_LIBPIPEWIRE = "${pkgs.lib.getLib pkgs.pipewire}/lib/libpipewire-0.3.so.0";
+        };
+
         dev-shell =
           extraPackages:
           pkgs.mkShell {
@@ -93,18 +106,15 @@
               pkgs.curl
               # `just test` reads cargo's JSON messages to find the kodecs-h264 rlib it checks.
               pkgs.jq
+              # `just test` runs the tests with `swole test`, and `just bench` times the benches.
+              swole.packages.${system}.default
               pkgs.release-plz
             ]
             # kodecs-pipewire's tests start a private `pipewire` daemon.
             ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.pipewire
             ++ extraPackages;
 
-            # Tests load these absolute paths: the shell sets no LD_LIBRARY_PATH and
-            # NixOS runners have no /usr/lib for a soname lookup.
-            env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-              KODECS_LIBASOUND = "${pkgs.lib.getLib pkgs.alsa-lib}/lib/libasound.so.2";
-              KODECS_LIBPIPEWIRE = "${pkgs.lib.getLib pkgs.pipewire}/lib/libpipewire-0.3.so.0";
-            };
+            env = ffi-env;
 
             # The pinned toolchain goes on PATH ahead of the Cargo shim `mbx setup`
             # installs, so put the shim back in front: a bare `cargo` here then
@@ -118,6 +128,18 @@
 
               # Skills invoke quest directly, so keep it ahead of host installs.
               export PATH="${quest-cli}/bin:$PATH"
+
+              # Names the checkout this shell was entered for, so `quest test` runs quest.toml's
+              # tasks here instead of entering the shell again; quest checks the shells match first.
+              QUEST_DEV_SHELL=$PWD
+              while [ ! -f "$QUEST_DEV_SHELL/flake.nix" ] && [ "$QUEST_DEV_SHELL" != / ]; do
+                QUEST_DEV_SHELL=$(dirname "$QUEST_DEV_SHELL")
+              done
+              if [ -f "$QUEST_DEV_SHELL/flake.nix" ]; then
+                export QUEST_DEV_SHELL
+              else
+                unset QUEST_DEV_SHELL
+              fi
             '';
           };
 
@@ -159,6 +181,26 @@
             pkgs.rust-bin.nightly."2026-11-22".minimal
             pkgs.cargo-fuzz
           ];
+        };
+
+        # `just miri` and `just sanitize`, on the fuzz shell's nightly so the three share one
+        # toolchain. Miri builds its own sysroot from rust-src, as -Zbuild-std does to instrument std.
+        # The live tests load the dev shell's libraries and start its PipeWire daemon.
+        devShells.nightly = pkgs.mkShell {
+          packages = [
+            (pkgs.rust-bin.nightly."2026-11-22".minimal.override {
+              extensions = [
+                "miri"
+                "rust-src"
+              ];
+            })
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.pipewire
+            # The llvm-symbolizer sanitizer reports name their frames with.
+            pkgs.llvm
+          ];
+          env = ffi-env;
         };
 
         # `just verify`'s Verus, on its own pinned toolchain (nix/verus.nix), so the
@@ -231,11 +273,17 @@
         };
 
         devShells.default = dev-shell [ ];
+        # `just interop`'s live peers: FFmpeg for RTMP and SRT, and libsrt's srt-live-transmit.
+        # ffmpeg-headless is the build kodecs-h264-reference binds, so it comes from cache.nixos.org.
+        devShells.interop = dev-shell [
+          pkgs.ffmpeg-headless
+          pkgs.srt
+        ];
         # `just check`'s compile-only shell for kodecs-h264-reference, without OpenH264.
         devShells.reference-build = reference-build-shell [ ];
         devShells.reference = reference-shell [ ];
         # The nightly benches every member, kodecs-h264-reference's OpenH264 and FFmpeg included.
-        devShells.bench = reference-shell [ swole.packages.${system}.default ];
+        devShells.bench = reference-shell [ ];
       }
     );
 }

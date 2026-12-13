@@ -24,20 +24,21 @@ pub use rc::*;
 pub struct MainLoop(crate::sys::pw_main_loop);
 
 impl MainLoop {
+	/// Borrow the underlying C structure.
 	pub fn as_raw(&self) -> &crate::sys::pw_main_loop {
 		&self.0
 	}
 
+	/// Return a non-owning pointer valid only for this borrow.
 	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_main_loop {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 
+	/// Borrow the event loop to register sources or drive a single iteration.
 	pub fn loop_(&self) -> &Loop {
-		unsafe {
-			let pw_loop = crate::loaded().pw_main_loop_get_loop(self.as_raw_ptr());
-			// FIXME: Make sure pw_loop is not null
-			&*(pw_loop.cast::<Loop>())
-		}
+		// SAFETY: every `MainLoop` borrows from a box whose construction checked the loop is
+		// non-null, and a main loop's loop lives as long as it does.
+		unsafe { &*crate::loaded().pw_main_loop_get_loop(self.as_raw_ptr()).cast::<Loop>() }
 	}
 
 	/// Run the loop until [`quit`](Self::quit).
@@ -53,6 +54,7 @@ impl MainLoop {
 		crate::teardown::drain();
 	}
 
+	/// Request that [`run`](Self::run) return after control passes back to the loop.
 	pub fn quit(&self) {
 		unsafe {
 			crate::loaded().pw_main_loop_quit(self.as_raw_ptr());

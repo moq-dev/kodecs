@@ -1,4 +1,4 @@
-use super::{CanonicalFixedSizedPod as Fixed, ChoiceValue, Value, ValueArray, frame::invalid};
+use super::{CanonicalFixedSizedPod as Fixed, ChoiceValue, Value, ValueArray, frame::Codec, frame::invalid};
 use crate::spa::{
 	sys,
 	utils::{Choice, ChoiceEnum},
@@ -7,6 +7,9 @@ use std::io::{Result, Write};
 /// Writes native-endian, eight-byte padded SPA frames.
 pub struct PodSerializer;
 impl PodSerializer {
+	/// Write one padded frame, returning the writer and byte count including padding.
+	/// May block on the writer. Propagates write errors and returns `InvalidData` for
+	/// strings containing NUL, nested objects or lengths that cannot be encoded.
 	pub fn serialize<W: Write>(mut writer: W, value: &Value) -> Result<(W, u64)> {
 		let mut bytes = Vec::new();
 		frame(&mut bytes, value)?;
@@ -17,14 +20,14 @@ impl PodSerializer {
 fn word(out: &mut Vec<u8>, value: u32) {
 	out.extend(value.to_ne_bytes());
 }
-fn array<T: Fixed>(out: &mut Vec<u8>, values: &[T]) {
+fn array<T: Fixed + Codec>(out: &mut Vec<u8>, values: &[T]) {
 	word(out, T::SIZE as u32);
 	word(out, T::TYPE);
 	for value in values {
 		value.encode(out);
 	}
 }
-fn choice<T: Fixed>(out: &mut Vec<u8>, choice: &Choice<T>) {
+fn choice<T: Fixed + Codec>(out: &mut Vec<u8>, choice: &Choice<T>) {
 	use ChoiceEnum::*;
 	let kind = match choice.1 {
 		None(_) => sys::SPA_CHOICE_None,
@@ -161,9 +164,12 @@ fn frame(out: &mut Vec<u8>, value: &Value) -> Result<()> {
 			sys::SPA_TYPE_Choice
 		}
 	};
-	let len = u32::try_from(out.len() - start - 8).map_err(|_| invalid())?;
-	out[start..start + 4].copy_from_slice(&len.to_ne_bytes());
-	out[start + 4..start + 8].copy_from_slice(&kind.to_ne_bytes());
+	// `out` holds `start` bytes, then this frame's header, then its body.
+	let (_, frame) = out.split_at_mut_checked(start).ok_or_else(invalid)?;
+	let (header, body) = frame.split_first_chunk_mut::<8>().ok_or_else(invalid)?;
+	let len = u32::try_from(body.len()).map_err(|_| invalid())?;
+	header[..4].copy_from_slice(&len.to_ne_bytes());
+	header[4..].copy_from_slice(&kind.to_ne_bytes());
 	out.resize(out.len().checked_next_multiple_of(8).ok_or_else(invalid)?, 0);
 	Ok(())
 }

@@ -4,7 +4,7 @@ use crate::Instant;
 
 use crate::packet::{FullAckSeqNumber, SeqNumber, TimeSpan};
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct AckHistoryEntry {
 	/// the highest packet sequence number received that this ACK packet ACKs + 1
 	data_sequence_number: SeqNumber,
@@ -14,7 +14,7 @@ struct AckHistoryEntry {
 	sampled: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) struct AckHistoryWindow {
 	tsbpd_latency: Duration,
 	last_ack_dsn: SeqNumber,
@@ -39,10 +39,6 @@ impl AckHistoryWindow {
 			return 0;
 		}
 		lrsn - self.largest_ack2_dsn
-	}
-
-	pub(super) fn is_finished(&self, lrsn: SeqNumber) -> bool {
-		self.buffer.is_empty() || lrsn >= self.largest_ack2_dsn
 	}
 
 	pub(super) fn reset(&mut self, lrsn: SeqNumber) {

@@ -9,11 +9,16 @@
 //! datagrams they return. Use [`Instant::from_elapsed`] with the time elapsed since a
 //! fixed monotonic origin shared by the listener, its connections, and their timers.
 //!
+//! All state machine calls return without waiting. Start with
+//! [`listener::MultiplexListener::handle_input`] for a shared listener socket or
+//! [`caller::Connect::start`] for an outgoing call. Once the handshake succeeds, drive
+//! [`connection::DuplexConnection::handle_input`] for each connection.
+//!
 //! # Fork
 //!
 //! Modified from [`srt-protocol`](https://crates.io/crates/srt-protocol) 0.4.4
-//! ([srt-rs](https://github.com/russelltg/srt-rs) at
-//! [`d4c08ac4`](https://github.com/russelltg/srt-rs/commit/d4c08ac471), still its latest
+//! ([srt-rs](https://github.com/rosalyntg/srt-rs) at
+//! [`d4c08ac4`](https://github.com/rosalyntg/srt-rs/commit/d4c08ac471), still its latest
 //! commit on 2026-12-04, with no published advisories), Apache-2.0, by Russell Greene
 //! and the srt-rs contributors; see LICENSE. It was forked for moq-dev/moq's `moq-srt`
 //! and changed as follows:
@@ -38,6 +43,9 @@
 //!   packets instead of 32, and logs through `tracing`, with a peer's malformed or
 //!   unsolicited packets at debug and counted in [`statistics::SocketStatistics`].
 
+#![warn(missing_docs)]
+// Time and randomness come only from the driver. See clippy.toml.
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 // The public API is what a driver names; everything else stays crate-private.
 #![warn(unreachable_pub, unnameable_types)]
 
@@ -58,6 +66,7 @@ pub mod options;
 /// The datagram a driver parses and serializes.
 pub mod packet;
 mod protocol;
+mod rng;
 /// Validated options for the listener and caller.
 pub mod settings;
 /// Connection and listener statistics.

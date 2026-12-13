@@ -10,6 +10,8 @@ thread_local! {
 	static USAGE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
+/// A global allocator that forwards to [`System`] and tracks the live and peak bytes of
+/// threads measuring a receive path.
 pub struct Counting;
 
 // All memory operations still use System. Const TLS keeps accounting from
@@ -43,7 +45,7 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 /// Run `run`, returning the peak heap it held on this thread. Not reentrant.
-pub fn measure<T>(run: impl FnOnce() -> T) -> (T, usize) {
+pub(crate) fn measure<T>(run: impl FnOnce() -> T) -> (T, usize) {
 	USAGE.with(|usage| usage.set(Some((0, 0))));
 	let result = run();
 	let (_, peak) = USAGE.with(|usage| usage.replace(None).unwrap());

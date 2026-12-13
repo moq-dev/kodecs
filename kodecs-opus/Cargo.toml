@@ -13,15 +13,22 @@ keywords = ["opus", "audio", "codec"]
 categories = ["multimedia::audio", "multimedia::encoding"]
 
 [features]
-# Prints the encoder's range coder calls, tonality analysis, and prefilter state, for finding
-# where an encode diverges from C libopus.
-ent-dump = ["dep:hex"]
-# Reserved for manifests that still enable the previous decoder staging feature.
-unstable = []
+# Names the codec's kernels, for this repository's benchmarks: the `internals` module, which no
+# semver promise covers. Off by default.
+internals = []
 
 [dependencies]
-hex = { version = "0.4.3", optional = true }
 thiserror = "2"
+
+[dev-dependencies]
+# Itself with `internals`, which the kernel benchmarks read, so `swole` builds them unasked.
+kodecs-opus = { path = ".", features = ["internals"] }
+# Exactly the release flake.nix pins for the swole CLI, which refuses any other harness.
+swole = "=0.1.1"
+
+[[bench]]
+name = "kernels"
+harness = false
 
 [lints]
 workspace = true

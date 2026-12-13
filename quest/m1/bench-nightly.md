@@ -1,16 +1,16 @@
-# [M] Fail Nightly on verified benchmark regressions
+# [S] Fail Nightly on verified benchmark regressions
 
 ## Goal
 
-The Nightly benchmark job upgrades to `swole 0.2.0` (CLI and workspace crates
-together), finishes the full paired benchmark suite within its 60-minute hosted
-runner budget, and fails when `swole`'s schema v3 report records a `slower`
-verdict against the previous scheduled tree, listing affected benchmarks and
-their head/base timing ratios and 95% intervals in the job summary. Non-goals:
-gating `encode-bench`, moving `bench` onto self-hosted runners, switching
-Nightly to `swole sim`, or relaxing exact `swole` crate pins (tracked
-separately in [moq-dev/kodecs#258](https://github.com/moq-dev/kodecs/issues/258)
-once the release after `0.2.0` ships wire protocol versioning).
+The Nightly benchmark job finishes the full paired benchmark suite within its
+60-minute hosted runner budget on `swole 0.2`, and fails when `swole`'s schema
+v3 report records a `slower` verdict against the previous scheduled tree,
+listing affected benchmarks and their head/base timing ratios and 95% intervals
+in the job summary. Non-goals: gating `encode-bench`, moving `bench` onto
+self-hosted runners, switching Nightly to `swole sim`, or the `swole` bump
+itself and relaxing its exact crate pins (both owned by
+[swole-0-2](/quest/m1/swole-0-2.md); see also
+[moq-dev/kodecs#258](https://github.com/moq-dev/kodecs/issues/258)).
 
 ## Plan
 
@@ -31,7 +31,7 @@ plan in [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177)):
   (rejected: switching Nightly to deterministic `swole sim` instruction counts;
   dropping Nightly benchmarks).
 
-Context from upstream `kixel-ai/swole` `swole-v0.2.0` (`59ad9a2`):
+Context from upstream `kixel-ai/swole` `0.2.0`:
 
 - `swole 0.2.0` removed `--shard` and deleted the 8×/1× A/A noise calibration
   pass and per-suite Bonferroni split ([kixel-ai/swole#324](https://github.com/kixel-ai/swole/pull/324))
@@ -41,27 +41,19 @@ Context from upstream `kixel-ai/swole` `swole-v0.2.0` (`59ad9a2`):
 - `bench --report` is now `schema_version == 3`, dropping `change.cutoff` and
   per-benchmark `noise`; every paired change carries `change.verdict` (`slower`
   when `lower > 1.02`, `faster` when `upper < 0.98`, else `unchanged`).
-- Wire protocol versioning ([kixel-ai/swole#342](https://github.com/kixel-ai/swole/pull/342))
-  landed 7 commits after `swole-v0.2.0`, so keep exact `=0.2.0` crate pins
-  locked to `swole-v0.2.0` in `flake.nix` until the next `swole` release
-  (leaving [moq-dev/kodecs#258](https://github.com/moq-dev/kodecs/issues/258)
-  open).
 
-Implementation:
+Implementation, on top of [swole-0-2](/quest/m1/swole-0-2.md)'s bump (which
+moves the flake's CLI and every bench crate's exact `swole` pin to 0.2 and makes
+the Nightly report step read schema v3):
 
-- Bump `flake.nix` / `flake.lock`'s `swole` CLI pin to `swole-v0.2.0`
-  (`59ad9a247c05bc5c10a766123898c0309d977a58`) and update all workspace `swole`
-  crate pins (`kodecs-h264-reference`, `kodecs-opus-harness`, `kodecs-rtmp`,
-  plus `kodecs-h264` if [moq-dev/kodecs#265](https://github.com/moq-dev/kodecs/pull/265)
-  has landed) to `=0.2.0` together.
-- Update `.github/workflows/nightly.yml`'s report reader to require
+- Make `.github/workflows/nightly.yml`'s report step require
   `schema_version == 3`, `mode == "bench"`, and nonempty `benchmarks`, read
   `change.verdict`, summarize every `slower` regression (with `value`, `lower`,
   and `upper`) in `$GITHUB_STEP_SUMMARY`, and fail the job when any paired
   benchmark has `verdict == "slower"` or a malformed paired record.
 - Discover the full active benchmark list dynamically via `swole list` (do not
-  hardcode case counts, which grow as new benches like `#265` land). Time a
-  full paired hosted run on `swole 0.2.0`:
+  hardcode case counts, which grow as new benches land). Time a full paired
+  hosted run on `swole 0.2`:
   - If one hosted runner finishes comfortably inside the 60-minute budget, keep
     a single job.
   - If it still approaches or exceeds 60 minutes, distribute the dynamic
@@ -74,3 +66,7 @@ Implementation:
     the summary;
   - complete coverage accounting against `swole list`, plus `actionlint` and
     `nix develop --command just ci`.
+
+## Required
+
+- [swole-0-2](/quest/m1/swole-0-2.md) - bumps the `swole` CLI and crates to 0.2, whose schema v3 report and `--benchmarks` this builds on

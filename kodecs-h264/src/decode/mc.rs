@@ -18,7 +18,7 @@ pub const PAD: usize = 32;
 #[cfg_attr(not(verus_keep_ghost), expect(dead_code, reason = "only the proofs read it"))]
 pub const MAX_DIM: usize = 16880;
 
-/// Which kernel set a [`Kernels`] table holds.
+/// Which motion compensation kernels a `Kernels` table, and so a decoder, runs.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Set {
@@ -47,6 +47,7 @@ pub type Average16 = unsafe fn(*mut u8, usize, *const u8, *const u8, usize);
 // through `filter` and `blend`, whose contracts they state.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verifier::external_derive(Debug))]
 #[derive(Debug)]
 pub struct Kernels {
 	#[cfg_attr(
@@ -602,7 +603,7 @@ fn clamp_i64(i: i64, len: usize) -> usize {
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
-fn blend(kernels: &Kernels, dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: usize) {
+pub fn blend(kernels: &Kernels, dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: usize) {
 	kernels.blend(dst, dst_stride, a, b, w, h)
 }
 

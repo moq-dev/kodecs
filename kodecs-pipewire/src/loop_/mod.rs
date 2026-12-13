@@ -17,6 +17,31 @@ mod box_;
 pub(crate) use box_::*;
 mod rc;
 pub use rc::*;
+#[cfg(test)]
+mod test;
+
+/// Unwrap a source libpipewire created, aborting with its errno when it returned NULL.
+///
+/// NULL means libpipewire ran out of memory or fds, or could not poll the fd. Its failure path
+/// (`spa/plugins/support/loop.c` `error_exit_free`, through 1.6.11 and upstream master) frees the
+/// source while it is still linked into the loop's source list, so the loop is corrupt: returning
+/// an error, or a panic that unwinds, would let safe code reach a use-after-free on that loop.
+fn source_or_abort(source: *mut crate::spa::sys::spa_source) -> ptr::NonNull<crate::spa::sys::spa_source> {
+	let Some(ptr) = ptr::NonNull::new(source) else {
+		let err = std::io::Error::last_os_error();
+		// Nothing here may unwind past `abort`: `eprintln!` panics when stderr fails, and formatting
+		// an OS error panics when `strerror_r` does, so write fallibly and catch any panic.
+		let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			use std::io::Write as _;
+			let _ = writeln!(
+				std::io::stderr(),
+				"kodecs-pipewire: PipeWire could not create a loop source: {err}"
+			);
+		}));
+		std::process::abort();
+	};
+	ptr
+}
 
 /// Transparent wrapper around a [loop](self).
 ///
@@ -29,10 +54,28 @@ pub use rc::*;
 pub struct Loop(crate::sys::pw_loop);
 
 impl Loop {
+	/// Borrow the underlying C structure.
 	pub fn as_raw(&self) -> &crate::sys::pw_loop {
 		&self.0
 	}
 
+	/// The loop's `spa_loop_control` interface.
+	fn control(&self) -> crate::spa::sys::spa_interface {
+		// `pw_loop_new` fails rather than return a loop without its interfaces.
+		#[expect(clippy::expect_used, reason = "libpipewire invariant, not daemon input")]
+		unsafe { self.0.control.as_ref() }
+			.expect("pw_loop has no control")
+			.iface
+	}
+
+	/// The loop's `spa_loop_utils` interface.
+	fn utils(&self) -> crate::spa::sys::spa_interface {
+		// `pw_loop_new` fails rather than return a loop without its interfaces.
+		#[expect(clippy::expect_used, reason = "libpipewire invariant, not daemon input")]
+		unsafe { self.0.utils.as_ref() }.expect("pw_loop has no utils").iface
+	}
+
+	/// Return a non-owning pointer valid only for this borrow.
 	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_loop {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
@@ -40,7 +83,7 @@ impl Loop {
 	/// Get the file descriptor backing this loop.
 	pub fn fd(&self) -> BorrowedFd<'_> {
 		unsafe {
-			let mut iface = self.as_raw().control.as_ref().unwrap().iface;
+			let mut iface = self.control();
 
 			let raw_fd = spa_interface_call_method!(
 				&mut iface as *mut crate::spa::sys::spa_interface,
@@ -62,7 +105,7 @@ impl Loop {
 	/// Each call of `enter` must be paired with a call of `leave`.
 	pub unsafe fn enter(&self) {
 		unsafe {
-			let mut iface = self.as_raw().control.as_ref().unwrap().iface;
+			let mut iface = self.control();
 
 			spa_interface_call_method!(
 				&mut iface as *mut crate::spa::sys::spa_interface,
@@ -81,7 +124,7 @@ impl Loop {
 	/// Each call of `leave` must be paired with a call of `enter`.
 	pub unsafe fn leave(&self) {
 		unsafe {
-			let mut iface = self.as_raw().control.as_ref().unwrap().iface;
+			let mut iface = self.control();
 
 			spa_interface_call_method!(
 				&mut iface as *mut crate::spa::sys::spa_interface,
@@ -97,13 +140,14 @@ impl Loop {
 	///
 	/// This function will block
 	/// up to the provided timeout and then dispatch the fds with activity.
-	/// The number of dispatched fds is returned.
+	/// Returns the number of dispatched descriptors or a negative error code.
 	///
 	/// This will automatically call [`Self::enter()`] on the loop before iterating, and [`Self::leave()`] afterwards.
 	///
+	/// A timeout past `c_int::MAX` milliseconds (about 24 days) waits that long.
+	///
 	/// # Panics
-	/// This function will panic if the provided timeout as milliseconds does not fit inside a
-	/// `c_int` integer, or while this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer).
+	/// While this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer), which events could unmap.
 	pub fn iterate(&self, timeout: Timeout) -> i32 {
 		struct LeaveGuard<'a>(&'a Loop);
 
@@ -137,9 +181,10 @@ impl Loop {
 	pub unsafe fn iterate_unguarded(&self, timeout: Timeout) -> i32 {
 		crate::buffer::assert_none_dequeued("run a loop");
 		unsafe {
-			let mut iface = self.as_raw().control.as_ref().unwrap().iface;
+			let mut iface = self.control();
 
-			let timeout: c_int = c_int::try_from(timeout).expect("Provided timeout does not fit in a c_int");
+			// Past `c_int::MAX` milliseconds (about 24 days), wait that long instead.
+			let timeout = c_int::try_from(timeout).unwrap_or(c_int::MAX);
 
 			spa_interface_call_method!(
 				&mut iface as *mut crate::spa::sys::spa_interface,
@@ -176,6 +221,9 @@ impl Loop {
 	///     std::mem::forget(loop_.add_io(file, IoFlags::IN, |_| ()));
 	/// }
 	/// ```
+	///
+	/// # Aborts
+	/// Aborts the process if PipeWire cannot create the source, such as at `RLIMIT_NOFILE`.
 	#[must_use]
 	pub fn add_io<I, F>(&self, io: I, event_mask: IoFlags, callback: F) -> IoSource<'_, I>
 	where
@@ -194,7 +242,7 @@ impl Loop {
 		let data: Rc<IoSourceData<I>> = Rc::new((io, Box::new(callback)));
 
 		let (source, data) = unsafe {
-			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
+			let mut iface = self.utils();
 
 			let source = spa_interface_call_method!(
 				&mut iface as *mut crate::spa::sys::spa_interface,
@@ -211,7 +259,7 @@ impl Loop {
 			(source, data)
 		};
 
-		let ptr = ptr::NonNull::new(source).expect("source is NULL");
+		let ptr = source_or_abort(source);
 
 		IoSource {
 			ptr,
@@ -227,14 +275,12 @@ impl Loop {
 		wrap: impl FnOnce(ptr::NonNull<crate::spa::sys::spa_source>, &'a Self, Rc<F>) -> S,
 	) -> S {
 		let data = Rc::new(callback);
-		let source = unsafe {
-			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
-			register(
-				&mut iface as *mut crate::spa::sys::spa_interface,
-				Rc::as_ptr(&data).cast_mut().cast(),
-			)
-		};
-		let ptr = ptr::NonNull::new(source).expect("source is NULL");
+		let mut iface = self.utils();
+		let source = register(
+			&mut iface as *mut crate::spa::sys::spa_interface,
+			Rc::as_ptr(&data).cast_mut().cast(),
+		);
+		let ptr = source_or_abort(source);
 		wrap(ptr, self, data)
 	}
 
@@ -242,6 +288,9 @@ impl Loop {
 	///
 	/// This can be enabled and disabled as needed with the `enabled` parameter,
 	/// and also with the `enable` method on the returned source.
+	///
+	/// # Aborts
+	/// Aborts the process if PipeWire cannot create the source, such as at `RLIMIT_NOFILE`.
 	#[must_use]
 	pub fn add_idle<F>(&self, enabled: bool, callback: F) -> IdleSource<'_>
 	where
@@ -270,6 +319,9 @@ impl Loop {
 	/// Register a new event with a callback that is called when the event happens.
 	///
 	/// The returned [`EventSource`] can be used to trigger the event.
+	///
+	/// # Aborts
+	/// Aborts the process if PipeWire cannot create the source, such as at `RLIMIT_NOFILE`.
 	#[must_use]
 	pub fn add_event<F>(&self, callback: F) -> EventSource<'_>
 	where
@@ -300,6 +352,9 @@ impl Loop {
 	/// The timer will start out inactive, and the returned [`TimerSource`] can be used to arm the timer, or disarm it again.
 	///
 	/// The callback will be provided with the number of timer expirations since the callback was last called.
+	///
+	/// # Aborts
+	/// Aborts the process if PipeWire cannot create the source, such as at `RLIMIT_NOFILE`.
 	#[must_use]
 	pub fn add_timer<F>(&self, callback: F) -> TimerSource<'_>
 	where
@@ -335,7 +390,7 @@ impl Loop {
 		Self: Sized,
 	{
 		unsafe {
-			let mut iface = self.as_raw().utils.as_ref().unwrap().iface;
+			let mut iface = self.utils();
 
 			spa_interface_call_method!(
 				&mut iface as *mut crate::spa::sys::spa_interface,
@@ -350,8 +405,11 @@ impl Loop {
 /// Timeout for [`Loop::iterate()`]
 #[derive(Debug, Clone)]
 pub enum Timeout {
+	/// Poll ready sources without waiting.
 	None,
+	/// Wait until an event or error wakes the loop.
 	Infinite,
+	/// Wait up to this duration, truncated to whole milliseconds and capped by the loop at `i32::MAX` ms.
 	Finite(Duration),
 }
 
@@ -369,6 +427,7 @@ impl TryFrom<Timeout> for c_int {
 	}
 }
 
+/// A registered event source with a borrowed SPA handle.
 pub trait IsSource {
 	/// Return a valid pointer to a raw `spa_source`.
 	fn as_ptr(&self) -> *mut crate::spa::sys::spa_source;
@@ -421,7 +480,7 @@ impl<'l> IdleSource<'l> {
 	/// Set the source as enabled or disabled, allowing or preventing the callback from being called.
 	pub fn enable(&self, enable: bool) {
 		unsafe {
-			let mut iface = self.loop_.as_raw().utils.as_ref().unwrap().iface;
+			let mut iface = self.loop_.utils();
 
 			spa_interface_call_method!(
 				&mut iface as *mut crate::spa::sys::spa_interface,
@@ -470,7 +529,7 @@ impl<'l> EventSource<'l> {
 	/// to make the loop call the callback at the next possible occasion.
 	pub fn signal(&self) -> SpaResult {
 		let res = unsafe {
-			let mut iface = self.loop_.as_raw().utils.as_ref().unwrap().iface;
+			let mut iface = self.loop_.utils();
 
 			spa_interface_call_method!(
 				&mut iface as *mut crate::spa::sys::spa_interface,
@@ -507,36 +566,21 @@ impl<'l> TimerSource<'l> {
 	/// Arm or disarm the timer.
 	///
 	/// The timer will be called the next time after the provided `value` duration.
-	/// After that, the timer will be repeatedly called again at the the specified `interval`.
+	/// After that, the timer will be repeatedly called again at the specified `interval`.
 	///
 	/// If `interval` is `None` or zero, the timer will only be called once. \
 	/// If `value` is `None` or zero, the timer will be disabled.
 	///
-	/// # Panics
-	/// The provided durations seconds must fit in an i64. Otherwise, this function will panic.
+	/// Durations past [`libc::time_t::MAX`] seconds saturate to it.
 	pub fn update_timer(&self, value: Option<Duration>, interval: Option<Duration>) -> SpaResult {
 		fn duration_to_timespec(duration: Duration) -> crate::spa::sys::timespec {
 			// Some 32-bit systems e.g. musl add padding fields for 64-bit time compatibility
 			let mut timespec = unsafe { std::mem::MaybeUninit::<crate::spa::sys::timespec>::zeroed().assume_init() };
 
-			timespec.tv_sec = duration.as_secs().try_into().expect("Duration too long");
+			timespec.tv_sec = duration.as_secs().try_into().unwrap_or(libc::time_t::MAX);
 
-			#[cfg_attr(
-				any(
-					target_pointer_width = "64",
-					all(target_arch = "x86_64", target_pointer_width = "32")
-				),
-				expect(
-					clippy::unnecessary_fallible_conversions,
-					reason = "`tv_nsec` is 64-bit here (x32 included) but 32-bit on other 32-bit targets"
-				)
-			)]
-			{
-				timespec.tv_nsec = duration
-					.subsec_nanos()
-					.try_into()
-					.expect("Nanoseconds should fit into timespec");
-			}
+			// Below one billion, so it fits `tv_nsec` on every target.
+			timespec.tv_nsec = duration.subsec_nanos() as _;
 
 			timespec
 		}
@@ -545,7 +589,7 @@ impl<'l> TimerSource<'l> {
 		let interval = duration_to_timespec(interval.unwrap_or_default());
 
 		let res = unsafe {
-			let mut iface = self.loop_.as_raw().utils.as_ref().unwrap().iface;
+			let mut iface = self.loop_.utils();
 
 			spa_interface_call_method!(
 				&mut iface as *mut crate::spa::sys::spa_interface,

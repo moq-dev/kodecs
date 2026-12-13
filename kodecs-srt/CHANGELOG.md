@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `MultiplexListener::new` and `Connect::new` take an RNG
+  (`&mut impl CryptoRng`), which seeds every socket id, starting sequence number, SYN
+  cookie key, and encryption key, so a seeded driver replays a session exactly. See
+  [MIGRATE.md](MIGRATE.md).
+- **Breaking:** a sender buffer below 46592 bytes fails validation with
+  `OptionsError::SendBufferMin`.
+- **Breaking:** `listener::Action::RejectConnection` is
+  `(SessionId, RejectReason, (Packet, SocketAddr))`: it carries why the caller was refused
+  (such as `UNSECURE` or `BADSECRET`), and the refusal is no longer an `Option`. See
+  [MIGRATE.md](MIGRATE.md).
+- `DuplexConnection::next_timer` wakes only for a deadline that is armed: a NAK only while
+  a packet is missing, a retransmission timeout, a shutdown or drain deadline, a keepalive,
+  or a statistics report. A quiet connection no longer wakes every 20 ms, and polling at a
+  deadline acts on it.
+- A statistics report `check_timers` finds due waits for `should_update_statistics`.
+- A NAK carries at most a segment's payload of losses, and only those it carries back off.
+- A listener remembers at most two callers per address. A third caller from the same
+  address is refused until the oldest retired caller's cookie expires (at most two
+  minutes), and cookies are HMAC-SHA1 under a random key.
+- A key refresh that would put back a replaced key is acknowledged but changes nothing.
+  A replaced key is zeroized at rotation, leaving only its SHA-1 digest for that check.
+  Keys, key-encrypting keys, and passphrases are zeroized on drop.
+- Retransmission timeouts are capped at the peer idle timeout, and the initial RTT at
+  100 ms.
+- An ACK with a negative RTT is refused with `PacketParseError::NegativeRtt`.
+
+### Added
+
+- `MultiplexListener::next_timer`, when the listener next needs `Input::Timer`.
+- `DataPacket`, `PacketLocation`, `MediaDirection`, and `PacketCount` implement `Hash`.
+
+### Fixed
+
+- The caller's conclusion and the listener's response carry this side's own timestamp
+  instead of echoing the peer's, so libsrt anchors its playout at the right time rather than
+  treating every packet as already late and dropping each loss before its retransmission.
+  The listener stamps its response when access control answers, so a slow verdict doesn't
+  delay libsrt's playout.
+- A retransmission timeout follows the RTT measured since the packet was sent, not the
+  handshake's 100 ms guess, so a packet whose NAK was lost is resent within the latency. A
+  higher RTT reported after sending, such as libsrt's unmeasured guess, never postpones it.
+- The receiver's first RTT sample replaces the handshake's guess, as libsrt's does, so a
+  lost retransmission is NAKed again within the latency.
+- A connection closes once the application took the media, without waiting for an ACK2
+  the peer stops sending after a SHUTDOWN.
+- A late packet drops on time behind a full flow window.
+- Time, timer, rate, and sequence-number arithmetic saturates instead of overflowing or
+  dividing by zero on a peer's values.
+
 ## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.4.0...kodecs-srt-v0.4.1) - 2026-12-13
 
 ### Other
@@ -64,7 +115,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Check every fork's upstream, and fold the vendor syncs into one quest ([#140](https://github.com/moq-dev/kodecs/pull/140))
 
-## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.1.0...kodecs-srt-v0.2.0) - 2026-12-03
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/3989c2e78dca80298b5e1df195196b6b8320c5f9...kodecs-srt-v0.2.0) - 2026-12-03
 
 ### Added
 

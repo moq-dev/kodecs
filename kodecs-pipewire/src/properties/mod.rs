@@ -5,7 +5,7 @@
 //!
 //! This module contains wrappers for [`pw_properties`](crate::sys::pw_properties) and related items.
 
-use std::{ffi::CString, fmt, ptr};
+use std::{ffi::CString, fmt};
 
 mod box_;
 pub use box_::*;
@@ -23,6 +23,7 @@ pub use box_::*;
 pub struct Properties(crate::sys::pw_properties);
 
 impl Properties {
+	/// Borrow the underlying C structure.
 	pub fn as_raw(&self) -> &crate::sys::pw_properties {
 		&self.0
 	}
@@ -37,21 +38,25 @@ impl Properties {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 
+	/// Borrow the key-value pairs as an SPA dictionary.
 	pub fn dict(&self) -> &crate::spa::utils::dict::DictRef {
 		unsafe { &*(&self.0.dict as *const crate::spa::sys::spa_dict as *const crate::spa::utils::dict::DictRef) }
 	}
 
 	// TODO: Impl as trait?
+	/// Copy all entries into a separately owned dictionary.
 	pub fn to_owned(&self) -> PropertiesBox {
 		unsafe {
 			let ptr = crate::loaded().pw_properties_copy(self.as_raw_ptr());
 			// libpipewire returns NULL when the copy cannot allocate.
-			PropertiesBox::from_raw(ptr::NonNull::new(ptr).expect("pw_properties_copy returned NULL"))
+			PropertiesBox::from_raw(crate::allocated(ptr))
 		}
 	}
 
+	/// Borrow a UTF-8 value, or return `None` for a missing key, a key containing NUL or invalid UTF-8 in the value.
 	pub fn get(&self, key: &str) -> Option<&str> {
-		let key = CString::new(key).expect("key contains null byte");
+		// No key holds a NUL byte.
+		let key = CString::new(key).ok()?;
 
 		let res = unsafe { crate::loaded().pw_properties_get(self.as_raw_ptr().cast_const(), key.as_ptr()) };
 
@@ -84,14 +89,19 @@ mod tests {
 	use super::*;
 
 	#[test]
+	#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 	fn edit_and_copy() {
 		crate::loader::load_test();
 		let mut props = properties! { "K0" => "V0" };
 		assert_eq!(props.dict().iter().collect::<Vec<_>>(), [("K0", "V0")]);
 
 		let copy = props.clone();
-		props.insert("K1", "V1");
+		props.insert("K1", "V1").unwrap();
+		assert!(matches!(props.insert("K\0", "V"), Err(crate::Error::InteriorNul)));
+		assert!(matches!(props.insert("K", "V\0"), Err(crate::Error::InteriorNul)));
 		props.remove("K0");
+		props.remove("K1\0");
+		assert_eq!(props.get("K1\0"), None);
 		assert_eq!(props.dict().get("K0"), None);
 		assert_eq!(props.dict().get("K1"), Some("V1"));
 		assert_eq!(copy.dict().iter().collect::<Vec<_>>(), [("K0", "V0")]);
