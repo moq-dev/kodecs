@@ -29,7 +29,16 @@ Implementation:
   `decode/mc/tests.rs`, `decode/deblock/test.rs`) and encoder test imports
   (`encode/transform.rs`, `encode/cavlc/test.rs`, `encode/test.rs`) to use the
   shared `Rng`.
+- Decide whether `internals.rs`'s own non-test xorshift `Rng` (used by the
+  kernel benchmarks) shares this definition or stays separate.
 - Verify `nix develop --command just ci` passes.
+
+## Waiting
+
+- Maintainer: The `m0` placement was settled so this move would unblock https://github.com/moq-dev/kodecs/pull/252 and https://github.com/moq-dev/kodecs/pull/255, which have since landed; and while `kodecs-h264`'s self dev-dependency turns on `encode` in every test build, no check can see whether decoder tests still need `encode`. How should this quest proceed?
+  - Fold it into the feature-matrix check (Recommended) - delete this quest and do the move in [the decode-only lint quest](/quest/m1/kodecs-h264-feature-matrix-check.md), whose lint (once the self dev-dependency goes) is what makes the decoupling observable
+  - Move it to `m2` as cleanup - keep it standalone without a guard
+  - Keep it in `m0` - as settled, though `quest/README.md` reserves `m0` for broken landing, CI, or publishing work
 
 ## Related
 

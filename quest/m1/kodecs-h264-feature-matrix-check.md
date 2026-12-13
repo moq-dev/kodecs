@@ -39,8 +39,8 @@ Implementation (once the wait below is settled):
 ## Waiting
 
 - Maintainer: The settled `--all-targets` decode-only lint can't exclude `encode` from test builds, because `kodecs-h264`'s self dev-dependency turns on `internals` and so `encode`. What should the check cover?
-  - Lint the decode-only library (Recommended) - drop `--all-targets`, catching decoder library code that reaches into `encode` for one cheap clippy pass; leaves test-only coupling to the shared-`Rng` quest
-  - Make `internals` not need `encode` - keep `--all-targets` effective by moving the CAVLC writer `internals` reads out of `encode`; larger change touching the kernel benchmarks
+  - Drop the self dev-dependency (Recommended) - move `kodecs-h264/benches/kernels.rs` and its `swole` dev-dependency into `kodecs-h264-harness`, which already enables `internals`, so the settled `--all-targets` decode-only lint sees decoder tests without `encode` and the shared-`Rng` move becomes checkable
+  - Lint the decode-only library only - drop `--all-targets` for one cheap clippy pass catching decoder library code that reaches into `encode`; test-only coupling stays invisible
   - Drop this quest - rely on `--no-default-features` and `--all-features` alone
 
 ## Related

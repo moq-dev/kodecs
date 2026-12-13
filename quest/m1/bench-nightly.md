@@ -7,19 +7,16 @@ The Nightly benchmark job finishes the full paired benchmark suite within its
 v3 report records a `slower` verdict against the previous scheduled tree,
 listing affected benchmarks and their head/base timing ratios and 95% intervals
 in the job summary. Non-goals: gating `encode-bench`, moving `bench` onto
-self-hosted runners, switching Nightly to `swole sim`, or the `swole` bump
-itself and relaxing its exact crate pins (both owned by
-[swole-0-2](/quest/m1/swole-0-2.md); see also
-[moq-dev/kodecs#258](https://github.com/moq-dev/kodecs/issues/258)).
+self-hosted runners, switching Nightly to `swole sim`, the `swole` bump itself
+(owned by [swole-0-2](/quest/m1/swole-0-2.md)), or relaxing its exact crate
+pins ([moq-dev/kodecs#258](https://github.com/moq-dev/kodecs/issues/258)).
 
 ## Plan
 
 Settled (2026-12-06, maintainer on [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177#issuecomment-7462563180)):
 
-- ✅ Keep the full active benchmark suite (all decoder, Opus, and RTMP cases,
-  plus any new workspace benchmarks added on `main` except `encode-bench`) and
-  verify a full paired hosted run fits within the job budget rather than
-  pruning to RTMP first.
+- ✅ Keep all 187 benchmark cases and verify a full paired hosted run fits
+  within the job budget rather than pruning to RTMP first.
 
 Settled (2026-12-12, `/quest-plan`, superseding the stale `--shard` / `0.1.1`
 plan in [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177)):
@@ -29,7 +26,8 @@ plan in [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177)):
   single-runner runtime without the deleted A/A calibration pass before adding
   dynamic `--benchmarks` matrix sharding if the suite still exceeds 60 minutes
   (rejected: switching Nightly to deterministic `swole sim` instruction counts;
-  dropping Nightly benchmarks).
+  dropping Nightly benchmarks). The suite is every active workspace benchmark
+  except `encode-bench`, including ones added since the 187 were counted.
 
 Context from upstream `kixel-ai/swole` `0.2.0`:
 
