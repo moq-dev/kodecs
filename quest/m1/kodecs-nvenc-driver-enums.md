@@ -14,17 +14,15 @@ value they do not list, which is undefined behavior to read.
 ## Plan
 
 - Extend the `--newtype-enum` selection in
-  `kodecs-nvenc/src/sys/linux_sys/bindgen.sh` per the decision below, apply
+  `kodecs-nvenc/src/sys/linux_sys/bindgen.sh` to every NVENC enum, apply
   only the semantic delta to the vendored `nvEncodeAPI.rs` as #257 did, and
   update `safe` call sites, MIGRATE.md, and the CHANGELOG.
 - Test with a scripted driver (`safe/mock.rs`) that returns an unlisted
   picture type and preset value.
 
-## Waiting
-
-- Maintainer: Which NVENC enums should become integer newtypes?
-  - Every NVENC enum (Recommended) - one rule, nothing left to audit when the SDK or the driver adds fields, at the cost of `use`-importable variants for every enum
-  - Only enums in structs the driver writes - keeps importable variants for input-only enums, but each SDK bump needs an audit of which structs the driver fills
+Decided 2026-12-13 (maintainer, /quest-run): ✅ make every NVENC enum an integer
+newtype (rejected: only enums in structs the driver writes), because one rule
+leaves nothing to audit on each SDK bump.
 
 ## Hosts
 
