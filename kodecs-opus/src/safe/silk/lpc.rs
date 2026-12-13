@@ -69,9 +69,6 @@ fn inverse_pred_gain_qa(a: &mut [i32]) -> i32 {
 
 /// Filter `input` by the prediction error filter `b_q12` into `out`, zeroing the first
 /// `b_q12.len()` outputs.
-///
-/// Inlined, as the delayed-decision quantizer's kernel calls it.
-#[inline(always)]
 pub(super) fn analysis_filter(out: &mut [i16], input: &[i16], b_q12: &[i16]) {
 	let order = b_q12.len();
 	debug_assert!(order >= 6 && order.is_multiple_of(2) && order <= input.len());
