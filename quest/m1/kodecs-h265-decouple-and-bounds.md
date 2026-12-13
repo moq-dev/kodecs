@@ -58,7 +58,3 @@ Implementation:
 - Update `kodecs-h265` unit tests and `fuzz/fuzz_targets/h265.rs`, and add
   regression tests for oversized NALs, over-level SPSes, and long extension
   padding.
-
-## Related
-
-- [Extract kodecs-mpegts](/quest/m1/kodecs-mpegts/extract.md) - depends on workspace `kodecs-h265` and publishes `0.1.0` against published `kodecs-h265`
