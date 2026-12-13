@@ -30,7 +30,7 @@ pub(crate) fn nsq_del_dec() -> Run {
 	Box::new(move || {
 		let mut indices = indices;
 		quantize(&config, &control, &mut indices, &mut nsq, &mut pulses, &x[..NSQ]);
-		pulses.iter().map(|&p| p as u64).sum()
+		pulses.iter().map(|&p| i64::from(p)).sum::<i64>() as u64
 	})
 }
 
@@ -41,6 +41,6 @@ pub(crate) fn resample() -> Run {
 	let mut resampler = Resampler::new(48_000, 16_000, true);
 	Box::new(move || {
 		resampler.process(&mut out, &input);
-		out.iter().map(|&s| s as u64).sum()
+		out.iter().map(|&s| i64::from(s)).sum::<i64>() as u64
 	})
 }
