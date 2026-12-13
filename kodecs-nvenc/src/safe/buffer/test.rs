@@ -146,7 +146,7 @@ fn write_rows_stays_within_the_locked_picture() {
 	let mut buffer = session.create_input_buffer().unwrap();
 	{
 		let mut lock = buffer.lock().unwrap();
-		assert_eq!((lock.pitch(), lock.size()), (6, 18));
+		assert_eq!((lock.pitch(), lock.len), (6, 18));
 		lock.write_rows(0, 6, &[1; 8], 4, 2).unwrap();
 		lock.write_rows(12, 6, &[2; 6], 6, 1).unwrap();
 		lock.write_rows(0, 6, &[], 4, 0).unwrap();

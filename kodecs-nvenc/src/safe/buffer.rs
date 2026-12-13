@@ -380,13 +380,6 @@ impl BufferLock<'_> {
 		self.pitch
 	}
 
-	/// The bytes the locked picture occupies: every plane at [`pitch`](Self::pitch),
-	/// with planar 4:2:0 chroma rows at half the pitch, rounded up.
-	#[must_use]
-	pub fn size(&self) -> usize {
-		self.len
-	}
-
 	/// Copy `rows` rows of `row_bytes` bytes each from tightly-packed `src` into
 	/// the buffer, starting at byte offset `dst_offset` and placing successive
 	/// rows `dst_stride` bytes apart. This is the pitched write needed for planar
@@ -396,7 +389,8 @@ impl BufferLock<'_> {
 	///
 	/// Returns [`ErrorKind::InvalidParam`] without writing anything when `src`
 	/// holds fewer than `rows * row_bytes` bytes or the last row would end past
-	/// [`size`](Self::size).
+	/// the locked picture: every plane at [`pitch`](Self::pitch), with planar
+	/// 4:2:0 chroma rows at half the pitch, rounded up.
 	pub fn write_rows(
 		&mut self,
 		dst_offset: usize,

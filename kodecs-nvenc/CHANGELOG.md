@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   more input, and the session keeps its buffers until end of stream instead of failing
   `Submission::finish` and abandoning them. See [MIGRATE.md](MIGRATE.md).
 - **Breaking:** `BufferLock::write_rows` is safe: it bounds-checks the write against the locked
-  picture, now reported by `BufferLock::size`, and returns an error instead of writing out of bounds.
+  picture and returns an error instead of writing out of bounds.
 - **Breaking:** `sys::nvEncodeAPI::NVENCSTATUS` is an integer newtype, so a status code newer than
   the headers is no longer undefined behavior.
 

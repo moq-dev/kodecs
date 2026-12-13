@@ -18,7 +18,7 @@ let Some(submission) = session.encode_picture(input, output, params)? else {
 
 `BufferLock::write_rows` is safe and returns `Result<(), EncodeError>`. Drop the
 `unsafe` block and handle `ErrorKind::InvalidParam`, which it returns, writing
-nothing, when the rows would end past `BufferLock::size` or `src` is shorter
+nothing, when the rows would end past the locked picture or `src` is shorter
 than `rows * row_bytes`.
 
 `sys::nvEncodeAPI::NVENCSTATUS` is a newtype over `u32` with an associated
