@@ -812,8 +812,7 @@ impl Decoder {
 	}
 }
 
-/// Decode each band's time-frequency resolution change.
-/// `buf`, which in debug builds is first filled with NaN so that reading an element the frame
+/// Return `buf`, which in debug builds is first filled with NaN so that reading an element the frame
 /// never wrote poisons the output and fails the bit-exactness tests.
 fn poisoned<const N: usize>(buf: &mut [f32; N]) -> &mut [f32; N] {
 	if cfg!(debug_assertions) {
@@ -822,6 +821,7 @@ fn poisoned<const N: usize>(buf: &mut [f32; N]) -> &mut [f32; N] {
 	buf
 }
 
+/// Decode each band's time-frequency resolution change.
 fn tf_decode(start: usize, end: usize, transient: bool, lm: usize, dec: &mut range::Decoder) -> [i32; BANDS] {
 	let mut tf_res = [0; BANDS];
 	let mut budget = dec.len() as u32 * 8;
