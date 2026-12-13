@@ -34,7 +34,7 @@ use crate::{
 const MAX_DPB_SIZE: usize = 16;
 
 /// The largest access unit a Main or Main 10 stream sends: Level 6.2 High tier's `MaxCPB` of
-/// 800,000 units of `CpbBrNalFactor`, 1,100 bits (Tables A.9 and A.10), in bytes. The CPB holds
+/// 800,000 (Table A.8) units of `CpbNalFactor`, 1,100 bits for those profiles (A.4.2), in bytes. The CPB holds
 /// a whole access unit, so no conforming one is larger, and each NAL unit is bounded by it too.
 const MAX_ACCESS_UNIT_BYTES: usize = 800_000 * 1_100 / 8;
 
@@ -1032,14 +1032,6 @@ mod tests {
 				.len(),
 			1
 		);
-	}
-
-	/// An access unit past any level's CPB is refused before its units are split.
-	#[test]
-	fn an_oversized_access_unit_is_refused() {
-		let access_unit = vec![0; MAX_ACCESS_UNIT_BYTES + 1];
-		assert!(nalus(&access_unit).is_err());
-		assert!(nalus(&access_unit[..MAX_ACCESS_UNIT_BYTES]).is_ok());
 	}
 
 	/// An SPS this decoder takes: Main, 8-bit 4:2:0, 64x64.

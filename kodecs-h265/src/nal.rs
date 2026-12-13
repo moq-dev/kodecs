@@ -253,8 +253,10 @@ impl<'a> Nalu<'a> {
 
 	/// Finds the next Annex B NAL unit at or after the cursor and moves the cursor past it.
 	/// An empty unit or one whose header is invalid is skipped, so an error means the stream
-	/// holds no more. A unit longer than `max_bytes` is [`Error::Budget`], which moves the
-	/// cursor to the end, scanning no more than `max_bytes` plus a start code to find that.
+	/// holds no more. The budget counts every byte from the cursor to the next three-byte
+	/// start code but the start code itself: any bytes before it, the unit, and its trailing
+	/// zeros, including the zero that opens a four-byte start code. Past `max_bytes` that is
+	/// [`Error::Budget`], which moves the cursor to the end, having scanned no further.
 	pub fn next(cursor: &mut Cursor<&'a [u8]>, max_bytes: usize) -> Result<Self> {
 		let stream: &'a [u8] = cursor.get_ref();
 		let pos = usize::try_from(cursor.position()).map_err(|_| Error::NoStartCode)?;

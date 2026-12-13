@@ -86,26 +86,26 @@ impl ShortTermRefPicSet {
 			// fixed arrays or is refused before overrunning them.
 			let max_pics = usize::from(max_pics);
 			// (7-61): S1 of the reference reversed, deltaRps itself, then its S0.
-			let mut negative = 0;
+			let mut num_negative = 0;
 			for (poc, used) in (s1_ref.clone().rev().chain(own.clone()).chain(s0_ref.clone()))
 				.filter(|&(d_poc, _)| d_poc < 0)
 				.filter_map(used)
 			{
-				ensure(negative < max_pics, "NumNegativePics")?;
-				(st.delta_poc_s0[negative], st.used_by_curr_pic_s0[negative]) = (poc, used);
-				negative += 1;
+				ensure(num_negative < max_pics, "NumNegativePics")?;
+				(st.delta_poc_s0[num_negative], st.used_by_curr_pic_s0[num_negative]) = (poc, used);
+				num_negative += 1;
 			}
 			// (7-62): S0 of the reference reversed, deltaRps itself, then its S1.
-			let mut positive = 0;
+			let mut num_positive = 0;
 			for (poc, used) in (s0_ref.rev().chain(own).chain(s1_ref))
 				.filter(|&(d_poc, _)| d_poc > 0)
 				.filter_map(used)
 			{
-				ensure(negative + positive < max_pics, "NumPositivePics")?;
-				(st.delta_poc_s1[positive], st.used_by_curr_pic_s1[positive]) = (poc, used);
-				positive += 1;
+				ensure(num_negative + num_positive < max_pics, "NumPositivePics")?;
+				(st.delta_poc_s1[num_positive], st.used_by_curr_pic_s1[num_positive]) = (poc, used);
+				num_positive += 1;
 			}
-			(st.num_negative_pics, st.num_positive_pics) = (negative as u8, positive as u8);
+			(st.num_negative_pics, st.num_positive_pics) = (num_negative as u8, num_positive as u8);
 		} else {
 			st.num_negative_pics = r.read_ue_max(u32::from(max_pics))?;
 			st.num_positive_pics = r.read_ue_max(u32::from(max_pics - st.num_negative_pics))?;

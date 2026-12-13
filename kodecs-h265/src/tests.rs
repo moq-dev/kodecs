@@ -490,8 +490,8 @@ fn empty_conformance_window_is_refused() {
 	}
 }
 
-/// A picture larger than its level's `MaxLumaPs`, or wider or taller than `Sqrt(MaxLumaPs * 8)`,
-/// is refused (A.4.1), at Level 6.2's limits when the level is unknown.
+/// A picture larger than its level's `MaxLumaPs` is refused (A.4.1), at Level 6.2's limit when
+/// Table A.8 lacks the level, and at none for Level 8.5.
 #[test]
 fn over_level_pictures_are_refused() {
 	let sps = |level: u64, width: u32, height: u32| {
@@ -501,15 +501,16 @@ fn over_level_pictures_are_refused() {
 		head[10] = Ue(height);
 		Sps::parse(&synthetic(&[&head, BLOCKS, &[U(1, 0)], END]), MAX_BYTES)
 	};
-	// Level 3.1: MaxLumaPs 983,040, and 2,804 on a side.
+	// Level 3.1: MaxLumaPs 983,040.
 	assert!(sps(93, 1280, 768).is_ok());
 	assert_eq!(sps(93, 1280, 776), Err(Error::Level));
-	assert!(sps(93, 2800, 8).is_ok());
-	assert_eq!(sps(93, 2808, 8), Err(Error::Level));
-	assert_eq!(sps(93, 8, 2808), Err(Error::Level));
-	// An unknown level takes Level 6.2's.
-	assert!(sps(255, 8192, 4320).is_ok());
-	assert_eq!(sps(255, 8192, 4360), Err(Error::Level));
+	// Sides are left to decoders, as kodecs-h264 leaves them.
+	assert!(sps(93, 4096, 128).is_ok());
+	// A level Table A.8 lacks takes Level 6.2's.
+	assert!(sps(240, 8192, 4320).is_ok());
+	assert_eq!(sps(240, 8192, 4360), Err(Error::Level));
+	// Level 8.5 has no limit.
+	assert!(sps(255, 8192, 8192).is_ok());
 }
 
 /// With nonzero `sps_extension_4bits`, the extension data runs to the stop bit, which must be

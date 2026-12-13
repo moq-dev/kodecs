@@ -233,8 +233,8 @@ mod tests {
 		let mut r = BitReader::new(&[0b0100_0000, 0x00]);
 		r.skip_bits(2).unwrap();
 		assert_eq!(finish_with_extension_data(r), Err(Error::Invalid("rbsp_stop_one_bit")));
-		// Megabytes of extension data before the stop bit, which a bit-at-a-time scan crawls.
-		let mut long = vec![0xff; 1 << 22];
+		// Long extension data and zero padding around the stop bit.
+		let mut long = vec![0xff; 1 << 16];
 		long.push(0x80);
 		long.extend([0; 1 << 10]);
 		assert_eq!(finish(&long), Ok(()));

@@ -13,8 +13,8 @@ parameter sets with their VUI and HRD, and slice segment headers, parsed.
 - `Nalu::next` splits an Annex B stream, skipping units whose header is invalid.
 
 Each parse of a NAL unit takes a byte budget, refusing a larger NAL unit with
-`Error::Budget` before reading it, and an SPS whose picture is larger than its
-level allows is `Error::Level`.
+`Error::Budget` before reading it, and an SPS whose picture holds more samples
+than its level allows is `Error::Level`.
 
 The parser reports malformed syntax as an `Error`, never a panic. It reads the
 base layer: NAL units of a higher layer, and the multilayer and 3D extensions
