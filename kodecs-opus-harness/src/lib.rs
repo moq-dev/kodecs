@@ -1,4 +1,5 @@
-//! Checks Opus implementations against C libopus, bit for bit.
+//! Checks Opus implementations against C libopus, bit for bit or within SIMD's rounding, by
+//! each one's [`Oracle`].
 //!
 //! Every implementation sits behind the same [`Decode`] and [`Encode`] traits, built from an
 //! [`Implementation`]: kodecs-opus or C libopus itself. [`stream`] encodes the streams
