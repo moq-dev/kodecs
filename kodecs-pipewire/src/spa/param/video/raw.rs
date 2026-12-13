@@ -443,7 +443,8 @@ impl VideoInfoRaw {
 		self.0.color_primaries
 	}
 
-	/// Apply negotiated video properties, retaining omitted fields and rebuilding modifier flags.
+	/// Apply negotiated video properties. Clears all flags and restores only the modifier
+	/// flags indicated by the POD. Other omitted fields keep their previous values.
 	/// Returns `EINVAL` without modifying `self` for a non-format object, invalid framing
 	/// or an undecodable video property. Check the media type separately.
 	pub fn parse(&mut self, format: &crate::spa::pod::Pod) -> Result<SpaSuccess, Error> {

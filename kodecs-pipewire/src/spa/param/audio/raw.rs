@@ -94,9 +94,12 @@ impl AudioInfoRaw {
 	}
 
 	/// Apply negotiated audio properties, retaining omitted format, rate and channel count.
-	/// Positions reset unless there is one ID per channel. Returns `EINVAL` without
-	/// modifying `self` for invalid framing, undecodable audio properties, negative
-	/// rates or channel counts, or more than [`MAX_CHANNELS`](super::MAX_CHANNELS) channels.
+	/// Clears all flags if there is one position ID per channel. Otherwise resets the
+	/// positions and replaces all flags with `UNPOSITIONED`.
+	///
+	/// Returns `EINVAL` without modifying `self` for a non-format object, invalid framing,
+	/// undecodable audio properties, negative rates or channel counts, or more than
+	/// [`MAX_CHANNELS`](super::MAX_CHANNELS) channels.
 	pub fn parse(&mut self, format: &crate::spa::pod::Pod) -> Result<SpaSuccess, Error> {
 		crate::spa::param::format_utils::audio(format, self)
 	}

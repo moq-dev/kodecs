@@ -141,8 +141,10 @@ pub trait CanonicalFixedSizedPod: Copy {
 	/// Encoded bytes per element, excluding headers and padding.
 	const SIZE: usize;
 	/// Append one element body without a header or padding.
+	#[doc(hidden)]
 	fn encode(self, out: &mut Vec<u8>);
 	/// Decode one element body, returning an error for invalid input.
+	#[doc(hidden)]
 	fn decode(input: &[u8]) -> Result<Self>;
 }
 

@@ -32,6 +32,7 @@ bitflags! {
 	#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 	pub struct ChoiceFlags: u32 {
 		/// Placeholder bit with no defined SPA meaning. Leave it unset.
+		#[doc(hidden)]
 		const _FAKE = 1;
 	}
 }
