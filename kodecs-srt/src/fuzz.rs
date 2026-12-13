@@ -388,7 +388,7 @@ struct CallerRun {
 	settings: ConnInitSettings,
 	local_sockid: SocketId,
 	init_seq_num: SeqNumber,
-	/// The handshake it last sent, which it retransmits until answered.
+	/// The handshake it last sent, which it retransmits until answered (a conclusion re-stamped).
 	handshake: Packet,
 	/// When it first sent `handshake`.
 	handshake_at: Instant,
