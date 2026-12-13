@@ -235,3 +235,27 @@ fn a_missed_refresh_is_repaired_by_the_next_key_alone() {
 	assert_eq!(receiver.refresh(&missed), Ok(()), "a replay is still answered");
 	assert_eq!(receiver.wrap(), sender.wrap(), "but puts back no replaced key");
 }
+
+/// A refresh zeroizes the key it replaces: the replay check remembers only a digest, which
+/// holds none of the key's bytes, and still refuses that key coming back.
+#[test]
+fn a_replaced_key_is_remembered_only_by_its_digest() {
+	let pass = passphrase("password123");
+	let mut sender = StreamEncryptionKeys::new_random(&pass, KeySize::AES128, &mut test_rng());
+	let mut receiver = sender.peer(&pass);
+	let first = receiver.wrap().unwrap();
+	let replaced = receiver.odd_key.as_ref().unwrap().key().clone();
+
+	let km = sender.commission_next_key(DataEncryption::Even, &mut test_rng()).unwrap();
+	assert_eq!(receiver.refresh(&km), Ok(()));
+	assert_eq!(receiver.retired.len(), 1);
+	for retired in &receiver.retired {
+		let retained = retired.as_ref();
+		assert!(
+			!retained.windows(4).any(|w| replaced.as_bytes().windows(4).any(|k| k == w)),
+			"the retired record holds part of the replaced key"
+		);
+	}
+	assert_eq!(receiver.refresh(&first), Ok(()));
+	assert_eq!(receiver.wrap(), sender.wrap(), "the replaced key stays out");
+}

@@ -21,9 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deadline acts on it.
 - A statistics report `check_timers` finds due waits for `should_update_statistics`.
 - A NAK carries at most a segment's payload of losses, and only those it carries back off.
-- A listener remembers at most two callers per address, forgetting the oldest retired
-  one for a new caller, and its cookies are HMAC-SHA1 under a random key.
+- A listener remembers at most two callers per address. A third caller from the same
+  address is refused until the oldest retired caller's cookie expires (at most two
+  minutes), and cookies are HMAC-SHA1 under a random key.
 - A key refresh that would put back a replaced key is acknowledged but changes nothing.
+  A replaced key is zeroized at rotation, leaving only its SHA-1 digest for that check.
   Keys, key-encrypting keys, and passphrases are zeroized on drop.
 - Retransmission timeouts are capped at the peer idle timeout, and the initial RTT at
   100 ms.

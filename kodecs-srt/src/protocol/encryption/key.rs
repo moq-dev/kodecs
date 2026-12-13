@@ -6,7 +6,7 @@ use std::fmt::{self, Debug, Formatter};
 use aes::{Aes128, Aes192, Aes256};
 use aes_kw::AesKw;
 use cipher::{InnerIvInit, KeyInit, StreamCipher};
-use sha1::Sha1;
+use sha1::{Digest, Sha1};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
@@ -125,6 +125,11 @@ impl EncryptionKey {
 		}
 	}
 
+	/// A one-way digest that recognizes this key without keeping it.
+	pub(crate) fn digest(&self) -> KeyDigest {
+		KeyDigest(Sha1::digest(self.as_bytes()).into())
+	}
+
 	pub(crate) fn as_bytes(&self) -> &[u8] {
 		use EncryptionKey::*;
 		match self {
@@ -142,6 +147,18 @@ impl Drop for EncryptionKey {
 			EncryptionKey::Bytes24(key) => key.zeroize(),
 			EncryptionKey::Bytes32(key) => key.zeroize(),
 		}
+	}
+}
+
+/// The SHA-1 digest of an [`EncryptionKey`], which stands in for a key that must be recognized
+/// after it is zeroized.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct KeyDigest([u8; 20]);
+
+#[cfg(test)]
+impl AsRef<[u8]> for KeyDigest {
+	fn as_ref(&self) -> &[u8] {
+		&self.0
 	}
 }
 
@@ -171,10 +188,6 @@ impl StreamKey {
 
 	pub(crate) fn key(&self) -> &EncryptionKey {
 		&self.key
-	}
-
-	pub(crate) fn into_key(self) -> EncryptionKey {
-		self.key
 	}
 
 	/// Applies the AES-CTR keystream at `iv` to `data`, which encrypts and decrypts alike.

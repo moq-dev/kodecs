@@ -39,8 +39,9 @@ pub(crate) struct StreamEncryptionKeys {
 	kek: KeyEncryptionKey,
 	even_key: Option<StreamKey>,
 	odd_key: Option<StreamKey>,
-	/// The keys refreshes replaced, newest last, which no later key material may put back.
-	retired: VecDeque<EncryptionKey>,
+	/// Digests of the keys refreshes replaced, newest last, which no later key material may
+	/// put back. The keys themselves are zeroized as they are replaced.
+	retired: VecDeque<KeyDigest>,
 }
 
 /// How many replaced keys a receiver remembers: key material replayed from further back gets
@@ -126,7 +127,7 @@ impl StreamEncryptionKeys {
 		if [&even, &odd]
 			.into_iter()
 			.flatten()
-			.any(|key| self.retired.contains(key))
+			.any(|key| self.retired.contains(&key.digest()))
 		{
 			return Ok(());
 		}
@@ -139,7 +140,7 @@ impl StreamEncryptionKeys {
 				if self.retired.len() == RETIRED_KEYS {
 					self.retired.pop_front();
 				}
-				self.retired.push_back(replaced.into_key());
+				self.retired.push_back(replaced.key().digest());
 			}
 		}
 		Ok(())
