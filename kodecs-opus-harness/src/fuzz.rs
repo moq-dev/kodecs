@@ -365,7 +365,11 @@ pub fn encode(data: &[u8]) {
 		bitrate: bitrate(bitrate_byte),
 	};
 	// Packets are compared byte for byte, which only an exact tier's encodes promise.
-	assert_eq!(IMPLEMENTATION.oracle(), Oracle::Exact, "{IMPLEMENTATION} encodes inexactly");
+	assert_eq!(
+		IMPLEMENTATION.oracle(),
+		Oracle::Exact,
+		"{IMPLEMENTATION} encodes inexactly"
+	);
 	let library = Implementation::Libopus(Version::V1_6_1).libopus().unwrap();
 	let (mut ours, mut theirs): (Box<dyn Encode>, libopus::Encoder) =
 		match (IMPLEMENTATION.encoder(&config), library.encoder(&config)) {
