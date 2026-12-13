@@ -1,5 +1,6 @@
 use super::{
 	CanonicalFixedSizedPod as Fixed, ChoiceValue, Object, PodObject, Property, Value, ValueArray,
+	frame::Codec,
 	frame::{invalid, split, word},
 };
 use crate::spa::{
@@ -10,6 +11,8 @@ use std::io::Result;
 /// Reads a streaming POD frame and returns the unused bytes.
 pub struct PodDeserializer;
 impl PodDeserializer {
+	/// Decode the first padded frame, returning the remaining bytes and the owned value.
+	/// Returns `InvalidData` for truncated or unsupported frames and malformed value bodies.
 	pub fn deserialize_any_from(input: &[u8]) -> Result<(&[u8], Value)> {
 		let (kind, body, rest) = split(input)?;
 		Ok((
@@ -41,26 +44,22 @@ fn object(body: &[u8]) -> Result<Object> {
 		properties,
 	})
 }
-fn choice<T: Fixed>(kind: u32, flags: u32, values: &[T]) -> Result<Choice<T>> {
+fn choice<T: Fixed + Codec>(kind: u32, flags: u32, values: &[T]) -> Result<Choice<T>> {
 	let (&default, rest) = values.split_first().ok_or_else(invalid)?;
-	let c = match kind {
-		sys::SPA_CHOICE_None => ChoiceEnum::None(default),
-		sys::SPA_CHOICE_Range if rest.len() >= 2 => ChoiceEnum::Range {
+	let c = match (kind, rest) {
+		(sys::SPA_CHOICE_None, _) => ChoiceEnum::None(default),
+		(sys::SPA_CHOICE_Range, &[min, max, ..]) => ChoiceEnum::Range { default, min, max },
+		(sys::SPA_CHOICE_Step, &[min, max, step, ..]) => ChoiceEnum::Step {
 			default,
-			min: rest[0],
-			max: rest[1],
+			min,
+			max,
+			step,
 		},
-		sys::SPA_CHOICE_Step if rest.len() >= 3 => ChoiceEnum::Step {
-			default,
-			min: rest[0],
-			max: rest[1],
-			step: rest[2],
-		},
-		sys::SPA_CHOICE_Enum => ChoiceEnum::Enum {
+		(sys::SPA_CHOICE_Enum, _) => ChoiceEnum::Enum {
 			default,
 			alternatives: rest.to_vec(),
 		},
-		sys::SPA_CHOICE_Flags => ChoiceEnum::Flags {
+		(sys::SPA_CHOICE_Flags, _) => ChoiceEnum::Flags {
 			default,
 			flags: rest.to_vec(),
 		},

@@ -68,7 +68,7 @@ vars=(
     VA_RT_FORMAT_YUV420 VA_RT_FORMAT_YUV420_10 VA_RT_FORMAT_YUV422 VA_SLICE_DATA_FLAG_ALL
     VA_SOURCE_RANGE_FULL VA_SOURCE_RANGE_REDUCED VA_STATUS_ERROR_DECODING_ERROR
     VA_STATUS_ERROR_INVALID_BUFFER
-    VA_STATUS_ERROR_INVALID_IMAGE VA_STATUS_ERROR_OPERATION_FAILED VA_STATUS_SUCCESS
+    VA_STATUS_ERROR_INVALID_IMAGE VA_STATUS_ERROR_INVALID_PARAMETER VA_STATUS_ERROR_OPERATION_FAILED VA_STATUS_SUCCESS
     VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 VA_SURFACE_ATTRIB_MEM_TYPE_USER_PTR
     VA_SURFACE_ATTRIB_MEM_TYPE_V4L2 VA_SURFACE_ATTRIB_MEM_TYPE_VA VA_SURFACE_ATTRIB_SETTABLE
     VA_SURFACE_ATTRIB_USAGE_HINT_DECODER VA_SURFACE_ATTRIB_USAGE_HINT_DISPLAY
@@ -78,15 +78,16 @@ vars=(
 join() { local IFS='|'; echo "$*"; }
 
 # `--dynamic-loading` emits a `Va` struct of function pointers that libloading
-# resolves at runtime, rather than link-time externs, so libva is dlopen'd. A
-# symbol a system libva older than these headers lacks errors only when called,
-# not when the library loads. Freestanding, so the host's C library cannot
-# change the output.
+# resolves at runtime, rather than link-time externs, so libva is dlopen'd.
+# `--dynamic-link-require-all` resolves every symbol at load, so a system libva
+# older than these headers fails to load rather than panicking on the first
+# call to a symbol it lacks. Freestanding, so the host's C library cannot change
+# the output.
 generate() {
     bindgen libva-wrapper.h \
         --rust-target 1.85 \
         --rust-edition 2021 \
-        --no-layout-tests \
+        "${@:3}" \
         --with-derive-default \
         --with-derive-eq \
         --constified-enum-module 'VA.*' \
@@ -94,11 +95,24 @@ generate() {
         --allowlist-type "$(join "${types[@]}")" \
         --allowlist-var "$(join "${vars[@]}")" \
         --dynamic-loading Va \
+        --dynamic-link-require-all \
         --output "$2" \
         -- -I"$libva" -I"$work" -ffreestanding --target="$1"
 }
-generate x86_64-unknown-linux-gnu "$work/wide.rs"
-generate i686-unknown-linux-gnu "$work/narrow.rs"
+# Layout assertions come from the wide pass alone, split out before the merge
+# and appended after it behind the x86_64 Linux test gate, so the two passes
+# still differ only in padding. The gate replaces bindgen's outer allow, which
+# the workspace lints reject; bindings.rs allows those clippy lints.
+generate x86_64-unknown-linux-gnu "$work/full.rs"
+generate i686-unknown-linux-gnu "$work/narrow.rs" --no-layout-tests
+assertion='#[allow(clippy::unnecessary_operation, clippy::identity_op)]'
+awk -v start="$assertion" '$0 == start { skip = 1 } !skip { print } skip && $0 == "};" { skip = 0 }' \
+    "$work/full.rs" >"$work/wide.rs"
+awk -v start="$assertion" -v gate='#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]' \
+    '$0 == start { skip = 1; print gate; next } skip { print } skip && $0 == "};" { skip = 0 }' \
+    "$work/full.rs" >"$work/layout.rs"
+# Bindgen emits one per struct; none means its output changed shape.
+grep -q '^const _: () = {$' "$work/layout.rs"
 
 # Only the reserved padding may differ; anything else needs a look before it is
 # papered over with a cfg.
@@ -117,3 +131,4 @@ diff --unchanged-line-format='%L' \
 # `Library::new` no longer accepts.
 grep -qF 'P: AsRef<::std::ffi::OsStr>,' "$work/merged.rs"
 sed 's/P: AsRef<::std::ffi::OsStr>,$/P: ::libloading::AsFilename,/' "$work/merged.rs" >src/bindings/libva.rs
+cat "$work/layout.rs" >>src/bindings/libva.rs

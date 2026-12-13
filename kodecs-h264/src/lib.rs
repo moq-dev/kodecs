@@ -21,7 +21,8 @@
 //! base layer of an SVC or MVC stream, skipping the extensions' NAL units as the spec has a
 //! decoder without them do.
 //!
-//! The [`Encoder`] writes Constrained Baseline streams at a fixed QP. The first frame and
+//! The [`Encoder`] writes Constrained Baseline streams at a fixed QP or a target bitrate,
+//! variable or constant, as [`encode::Rate`] picks. The first frame and
 //! requested key frames are IDR pictures. Each P picture predicts from the preceding
 //! [`Encoder::reconstruction`], built with the decoder's prediction, transforms and deblocking.
 //!
@@ -86,7 +87,12 @@ mod tests {
 	#[test]
 	fn fixtures_parse() {
 		for name in FIXTURES {
-			let data = std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+			let data = std::fs::read(
+				std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+					.join("tests/data")
+					.join(name),
+			)
+			.unwrap();
 			let mut parser = Parser::new(1 << 20);
 			let mut stream = &data[..];
 			let mut slices = 0;

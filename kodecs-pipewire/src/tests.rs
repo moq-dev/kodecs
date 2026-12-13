@@ -32,7 +32,7 @@ use std::{
 	io::{BufRead, BufReader},
 	os::unix::{net::UnixStream, process::CommandExt},
 	panic::AssertUnwindSafe,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
 	rc::Rc,
 	sync::{
@@ -84,7 +84,8 @@ impl Daemon {
 		// An aborted run can leave a directory behind for a later process with the same PID,
 		// so skip names that exist; `create_dir` still claims each one exclusively.
 		let dir = loop {
-			let dir = std::env::temp_dir().join(format!(
+			// Not `temp_dir()`: a deep `TMPDIR` pushes the daemon's sockets past the `sun_path` limit.
+			let dir = Path::new("/tmp").join(format!(
 				"kodecs-pipewire-{}-{}",
 				std::process::id(),
 				NEXT.fetch_add(1, Ordering::Relaxed)
@@ -95,6 +96,13 @@ impl Daemon {
 				Err(error) => panic!("create {}: {error}", dir.display()),
 			}
 		};
+		// The longest socket the daemon binds; `sun_path` holds 108 bytes including the NUL.
+		let longest = dir.join("pipewire-0-manager");
+		assert!(
+			longest.as_os_str().len() < 108,
+			"{} overflows sun_path",
+			longest.display()
+		);
 		std::fs::write(dir.join("pipewire.conf"), CONFIG).unwrap();
 		let mut command = Command::new("pipewire");
 		command
@@ -171,6 +179,12 @@ fn setup() -> (Daemon, MainLoopRc, ContextRc) {
 	(daemon, mainloop, context)
 }
 
+/// A main loop that lives for the process. `lsan.supp` names this function, so keep its name.
+#[inline(never)]
+fn leak_main_loop(mainloop: &MainLoopRc) -> &'static MainLoopRc {
+	Box::leak(Box::new(mainloop.clone()))
+}
+
 fn serialize(object: Object) -> Vec<u8> {
 	PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
 		.unwrap()
@@ -179,6 +193,7 @@ fn serialize(object: Object) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn registry_and_default_metadata() {
 	let (daemon, mainloop, context) = setup();
 	// cpal's path: name the socket in the connection properties.
@@ -305,6 +320,7 @@ fn buffers() -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn video_stream_negotiates_and_flows() {
 	let (daemon, mainloop, context) = setup();
 	// moq-video's path: hand over an already connected socket, as the portal does.
@@ -589,6 +605,7 @@ fn metadata(registry: &RegistryRc, id: u32) -> Metadata {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn proxy_and_registry_drop_in_their_own_callbacks() {
 	let (daemon, mainloop, context) = setup();
 	let core = connect(&daemon, &context);
@@ -669,6 +686,7 @@ fn proxy_and_registry_drop_in_their_own_callbacks() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn listener_outlives_its_proxy() {
 	let (daemon, mainloop, context) = setup();
 	let core = connect(&daemon, &context);
@@ -705,6 +723,7 @@ fn listener_outlives_its_proxy() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn proxy_keeps_its_core_connected() {
 	let (daemon, mainloop, context) = setup();
 	let id = {
@@ -768,6 +787,7 @@ fn drop_self<T>(slot: &RefCell<Option<T>>) -> bool {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn callbacks_drop_their_own_listener() {
 	let (daemon, mainloop, context) = setup();
 	let core = connect(&daemon, &context);
@@ -841,7 +861,7 @@ fn callbacks_drop_their_own_listener() {
 	roundtrip(&mainloop, &core);
 
 	// A leaked loop lets the timer own its source.
-	let leaked: &'static MainLoopRc = Box::leak(Box::new(mainloop.clone()));
+	let leaked = leak_main_loop(&mainloop);
 	let timer_slot = Rc::new(RefCell::new(None));
 	let timer = leaked.loop_().add_timer({
 		let (slot, survived, canary) = (Rc::downgrade(&timer_slot), survived.clone(), Canary);
@@ -869,6 +889,7 @@ fn callbacks_drop_their_own_listener() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn stream_listener_outlives_its_stream() {
 	let (daemon, _mainloop, context) = setup();
 	let core = connect(&daemon, &context);
@@ -881,6 +902,7 @@ fn stream_listener_outlives_its_stream() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn unconnected_stream_has_no_node() {
 	let (daemon, _mainloop, context) = setup();
 	let core = connect(&daemon, &context);
@@ -956,6 +978,7 @@ node.rules = [
 "#;
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn node_rules_data_loop_is_refused() {
 	let (daemon, mainloop, _) = setup();
 	std::fs::write(daemon.dir.join("kodecs-client.conf"), NODE_RULES).unwrap();
@@ -1001,6 +1024,7 @@ fn node_rules_data_loop_is_refused() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn properties_are_snapshots() {
 	let (daemon, _mainloop, context) = setup();
 	// Each value is long enough that a freed copy loses its first bytes to the allocator.
@@ -1033,6 +1057,7 @@ fn properties_are_snapshots() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn owners_dropped_in_callbacks() {
 	let (daemon, mainloop, context) = setup();
 
@@ -1098,6 +1123,7 @@ fn owners_dropped_in_callbacks() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
 fn disconnect_during_connect_is_refused() {
 	let (daemon, _mainloop, context) = setup();
 	let core = connect(&daemon, &context);

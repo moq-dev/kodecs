@@ -12,7 +12,8 @@
 //! [`encode`] checks that each decoder decodes their streams to the encoder's reconstruction, and
 //! [`metrics`] measures their quality and BD-rate. The reference decoders (OpenH264 and FFmpeg),
 //! the reference encoders (x264 and OpenH264), VMAF, the differential fuzz body, and the
-//! benchmarks live in `kodecs-h264-reference`, outside the merge queue's build.
+//! benchmarks live in `kodecs-h264-reference`. The Linux merge queue lints that crate and
+//! the Nightly runs its tests.
 
 pub mod clip;
 pub mod conformance;
@@ -35,7 +36,7 @@ pub use split::{AccessUnit, AccessUnits, access_units};
 fn fixture(name: &str) -> Vec<u8> {
 	std::fs::read(format!(
 		"{}/../kodecs-h264/tests/data/{name}",
-		env!("CARGO_MANIFEST_DIR")
+		std::env::var("CARGO_MANIFEST_DIR").unwrap()
 	))
 	.unwrap()
 }

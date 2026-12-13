@@ -13,6 +13,10 @@ Settled (2026-12-10, `/quest-plan` backlog audit):
 - ✅ Move from `m1` to `m2` because this waits on `moq-dev/moq`'s
   `quest/m4/rust-1-100.md` (rejected: keeping in `m1`).
 
+The root `rust-overlay` input already provides Rust 1.100.1, which the
+[Verus upgrade](https://github.com/moq-dev/kodecs/pull/295) needed; update it
+again only if the target toolchain is newer.
+
 Rust 1.100 fixes an ARMv7 floating-point baseline regression and changes Cargo's
 intermediate artifact layout. Verify the cache restores artifacts across the two
 repos after the synchronized bump. Compare Cargo's

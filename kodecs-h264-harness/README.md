@@ -7,27 +7,31 @@ encoders against their own reconstruction, for kodecs-h264. Unpublished.
   (Baseline, Main, and High; progressive, 8-bit, 4:2:0, one slice group). Each one's archive
   is an `h264-<stream>` entry in [`inputs.txt`](../inputs.txt), which `just fetch` downloads
   from the ITU once (1.6 GB) into the shared input cache; a bare `cargo test` fails until it has.
+- [`order.txt`](order.txt) lists each stream's output order as FFmpeg outputs it: every
+  picture's access unit, counted from 0 in decoding order. kodecs-h264-reference's `order`
+  example writes it, and its `ffmpeg` conformance test checks it.
 - `conformance::Archive::check` decodes a stream through any `Decoder` and fails on the first
-  picture that differs from the stream's reference output, or on a wrong picture count.
-- `tests/conformance.rs`, part of `just test`, decodes every stream kodecs-h264 supports bit for
-  bit against its reference output and expects `Unsupported` from the rest. It also checks that
-  the comparison catches a changed sample and a missing picture.
+  picture that differs from the stream's reference output or whose id differs from
+  `order.txt`'s, or on a wrong picture count.
+- `tests/conformance.rs`, part of `just test`, checks that every stream stays `in_scope` and
+  that kodecs-h264 decodes it bit for bit against its reference output. It also checks that
+  the comparison catches a changed sample, a missing picture, zeroed ids, and two swapped ids.
 
 ## Clips
 
 `clip::bitstream` reads any stream the benchmarks decode: a conformance stream, or one of the
 real camera and screen captures `clip::captures` lists, which say more about live 720p and 1080p
 decoding than the conformance streams' QCIF and CIF. Each capture is a bare Annex B stream
-without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.txt), which only
-`just bench` and `just reference` fetch.
+without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.txt).
+`just bench` and `just reference` fetch these clips automatically.
 
 - The raw sources, `source-camera`, `source-screen`, and `source-slides`, are 60 frames each at
   1080p and 720p as y4m: frames 6500 to 6559 of "Tears of Steel", (CC) Blender Foundation |
   mango.blender.org, under CC BY 3.0, and screen captures of an editor and of slide changes
   recorded for them, under CC0 1.0. The encoders read all three; the decoder clips below come
   from the camera and screen sources.
-  [`clips/sources.sh`](clips/sources.sh) made them, and only an explicit `just fetch` downloads
-  them.
+  [`clips/sources.sh`](clips/sources.sh) made them. `just reference` and `just compression`
+  fetch them automatically. Run `just fetch` before benchmarking encoders with `just bench`.
 - [`clips/encode.sh`](clips/encode.sh) encodes each as live streams at Baseline 720p, Baseline
   1080p with many slices, Main 720p, and High 1080p with B-frames, with x264 (which re-encodes
   byte for byte from the `.#clips` shell's pinned x264 on x86-64 Linux, though not on aarch64
@@ -38,8 +42,8 @@ without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.tx
 
 Every decoder sits behind the `Decoder` trait, fed one access unit at a time, split from the
 stream by `access_units` as 7.4.1.2.3 and 7.4.1.2.4 say. `kodecs::Kodecs` puts kodecs-h264's
-own decoder behind it, and `tests/conformance.rs` checks that it matches every stream that
-keeps to its tools (`in_scope`) and refuses every other with `Unsupported`.
+own decoder behind it, and `tests/conformance.rs` checks that it matches every conformance
+stream, each of which keeps to its tools (`in_scope`).
 
 OpenH264 and FFmpeg, the reference decoders, live in
 [`kodecs-h264-reference`](../kodecs-h264-reference), which the merge queue only lints, never testing.
@@ -56,7 +60,8 @@ as its bytes become final. The last chunk includes the reconstruction when avail
   key request. Both modes disable B frames and lookahead. `encode::Rate` selects a fixed QP
   or a target bitrate with a one-frame rate buffer where available.
 - `kodecs::Encoder` puts kodecs-h264's encoder behind the trait, I and P pictures at a fixed QP on
-  one thread, with its reconstruction.
+  one thread, with its reconstruction. It refuses a bitrate, since kodecs-h264's rate buffer is
+  a second long, not one frame.
 - `metrics::quality` measures PSNR (Y, Cb, Cr weighted 6:1:1) and luma SSIM against the source,
   and `metrics::bd_rate` the Bjøntegaard delta rate between two curves, interpolating each with a
   monotone piecewise cubic over its efficient points.

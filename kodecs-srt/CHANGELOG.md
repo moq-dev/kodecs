@@ -38,9 +38,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `MultiplexListener::next_timer`, when the listener next needs `Input::Timer`.
+- `DataPacket`, `PacketLocation`, `MediaDirection`, and `PacketCount` implement `Hash`.
 
 ### Fixed
 
+- The caller's conclusion and the listener's response carry this side's own timestamp
+  instead of echoing the peer's, so libsrt anchors its playout at the right time rather than
+  treating every packet as already late and dropping each loss before its retransmission.
+  The listener stamps its response when access control answers, so a slow verdict doesn't
+  delay libsrt's playout.
+- A retransmission timeout follows the RTT measured since the packet was sent, not the
+  handshake's 100 ms guess, so a packet whose NAK was lost is resent within the latency. A
+  higher RTT reported after sending, such as libsrt's unmeasured guess, never postpones it.
+- The receiver's first RTT sample replaces the handshake's guess, as libsrt's does, so a
+  lost retransmission is NAKed again within the latency.
 - A connection closes once the application took the media, without waiting for an ACK2
   the peer stops sending after a SHUTDOWN.
 - A late packet drops on time behind a full flow window.
@@ -104,7 +115,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Check every fork's upstream, and fold the vendor syncs into one quest ([#140](https://github.com/moq-dev/kodecs/pull/140))
 
-## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.1.0...kodecs-srt-v0.2.0) - 2026-12-03
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/3989c2e78dca80298b5e1df195196b6b8320c5f9...kodecs-srt-v0.2.0) - 2026-12-03
 
 ### Added
 

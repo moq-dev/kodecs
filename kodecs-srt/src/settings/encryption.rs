@@ -18,14 +18,17 @@ pub(crate) use crate::{
 /// is valid. A different address or caller identity falls outside that guard. Reuse reveals the XOR of overlapping plaintexts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KeySettings {
+	/// Local direction of encrypted media.
 	pub direction: MediaDirection,
+	/// AES key length for the caller. A listener follows the caller's choice.
 	pub key_size: KeySize,
+	/// Shared secret used to protect the media keys.
 	pub passphrase: Passphrase,
 }
 
 // https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-00#section-6
 // https://github.com/Haivision/srt/blob/master/docs/features/encryption.md
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct KeyMaterialRefreshSettings {
 	period: usize,
 	pre_announcement_period: usize,
@@ -78,8 +81,9 @@ impl KeyMaterialRefreshSettings {
 }
 
 /// An encrypted connection's keys and key refresh schedule, owned by the one direction that
-/// sends or receives media, so neither its keys nor their expanded ciphers are ever copied.
-#[derive(Debug, Eq, PartialEq)]
+/// sends or receives media. Only model checks copy it: a copy's generator draws the same
+/// refresh keys as the original's, so two live copies must never both send.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct CipherSettings {
 	pub(crate) direction: MediaDirection,
 	pub(crate) key_refresh: KeyMaterialRefreshSettings,

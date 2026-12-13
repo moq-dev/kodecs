@@ -56,8 +56,7 @@ impl PropertiesBox {
 			items: ptr::null(),
 		};
 		unsafe {
-			let raw = std::ptr::NonNull::new(crate::loaded().pw_properties_new_dict(&empty))
-				.expect("Newly created pw_properties should not be null");
+			let raw = crate::allocated(crate::loaded().pw_properties_new_dict(&empty));
 
 			Self::from_raw(raw)
 		}
@@ -99,6 +98,7 @@ impl PropertiesBox {
 		Ok(())
 	}
 
+	/// Remove a property. Missing keys and keys containing NUL have no effect.
 	pub fn remove<T>(&mut self, key: T)
 	where
 		T: Into<Vec<u8>>,
@@ -110,6 +110,7 @@ impl PropertiesBox {
 		unsafe { crate::loaded().pw_properties_set(self.as_raw_ptr(), key.as_ptr(), std::ptr::null()) };
 	}
 
+	/// Remove all properties.
 	pub fn clear(&mut self) {
 		unsafe { crate::loaded().pw_properties_clear(self.as_raw_ptr()) }
 	}
@@ -121,7 +122,7 @@ impl PropertiesBox {
 		let ptr = dict.as_raw();
 		unsafe {
 			let copy = crate::loaded().pw_properties_new_dict(ptr);
-			Self::from_raw(ptr::NonNull::new(copy).expect("pw_properties_new_dict() returned NULL"))
+			Self::from_raw(crate::allocated(copy))
 		}
 	}
 }
@@ -157,7 +158,7 @@ impl Clone for PropertiesBox {
 		unsafe {
 			let ptr = crate::loaded().pw_properties_copy(self.as_raw_ptr());
 			// libpipewire returns NULL when the copy cannot allocate.
-			let ptr = ptr::NonNull::new(ptr).expect("pw_properties_copy returned NULL");
+			let ptr = crate::allocated(ptr);
 
 			Self { ptr }
 		}

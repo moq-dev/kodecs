@@ -90,11 +90,18 @@ fetch-bench base="": fetch-decoders
 	fi
 
 # Lint, format-check, and compile every crate. kodecs-h264-reference compiles on Linux alone, in the
-# flake's .#reference-build shell, which skips OpenH264; `just reference` runs it.
-check: fetch-builds
+# flake's .#reference-build shell, which skips OpenH264; `just reference` runs it. Each part is a
+# quest.toml task, which `just ci` skips when its inputs match a pass this host recorded.
+check: quest-check lint clippy clippy-reference
+
+[private]
+quest-check:
+	quest check
+
+[private]
+lint:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	quest check
 	# Doc examples compile, and run unless they need hardware (`no_run`); an ignored one drifts unseen.
 	# grep exits 1 on no match; 0 is a match and 2 an error, and both fail.
 	found=0
@@ -103,34 +110,73 @@ check: fetch-builds
 		echo 'use no_run, not ignore, for a doc example that cannot run here' >&2
 		exit 1
 	fi
+	# Nightly fuzzes only what fuzz.yml's matrix names, so a target missing from it never runs.
+	for shim in kodecs-*/fuzz/fuzz_targets/*.rs; do
+		target=$(basename "$shim" .rs)
+		if ! grep -qxE "[[:space:]]+- $target" .github/workflows/fuzz.yml; then
+			echo "fuzz target $target ($shim) is missing from .github/workflows/fuzz.yml's matrix" >&2
+			exit 1
+		fi
+	done
+	cargo fmt --all --check
+	cargo shear
+	cargo sort --workspace --check
+
+[private]
+clippy: fetch-builds
 	# No --workspace: the default members leave out kodecs-h264-reference.
 	cargo clippy --all-targets --all-features --locked -- -D warnings
 	# kodecs-h264's syntax alone, as kodecs-h265 takes it, which the workspace's feature
 	# unification would otherwise hide.
 	cargo clippy -p kodecs-h264 -p kodecs-h265 --no-default-features --locked -- -D warnings
-	# Its tests and benches, so a kodecs-h264 API change that breaks them fails here, not in the
-	# Nightly. Windows has no Nix for the C libraries it binds, and the Linux merge queue covers it.
+	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
+
+# Its tests and benches, so a kodecs-h264 API change that breaks them fails here, not in the
+# Nightly. Windows has no Nix for the C libraries it binds, and the Linux merge queue covers it.
+[private]
+clippy-reference: fetch-builds
+	#!/usr/bin/env bash
+	set -euo pipefail
 	if [ "$(uname -s)" = Linux ]; then
 		nix develop .#reference-build --command \
 			cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
 	else
 		echo "just check: skipped kodecs-h264-reference, as it needs Nix's FFmpeg, x264, and libvmaf on Linux" >&2
 	fi
-	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
-	cargo fmt --all --check
-	cargo shear
-	cargo sort --workspace --check
 
 # Run every crate's tests, doctests included, but kodecs-h264-reference's (`just reference`).
+# Elsewhere than Windows, swole runs each test binary's tests in parallel batches, sandboxed on
+# Linux with a deterministic clock (`swole test --help`).
 test: fetch-tests
 	#!/usr/bin/env bash
 	set -euo pipefail
-	cargo test --all-targets --all-features --locked
+	# swole test is Unix-only, and the Windows Nightly runs this recipe through Git Bash.
+	if command -v cygpath > /dev/null; then
+		cargo test --all-targets --all-features --locked
+	else
+		# Packages Linux's sandbox cannot run, on the host's clock, files, and environment: kodecs-alsa
+		# reads KODECS_LIBASOUND, which the sandbox clears, and its null PCM probes /dev for cards;
+		# kodecs-pipewire's daemon arms real timers and reaches journald; kodecs-v4l reads
+		# /proc/self/maps, which Landlock denies; and the harnesses read the inputs `just fetch`
+		# caches outside the workspace, some tests for seconds, hence the longer bound.
+		host=(kodecs-alsa kodecs-pipewire kodecs-v4l kodecs-h264-harness kodecs-opus-harness)
+		sandboxed=(--workspace --exclude kodecs-h264-reference)
+		for package in "${host[@]}"; do
+			sandboxed+=(--exclude "$package")
+		done
+		# `just check` lints every target, which swole's fused clippy build would only repeat.
+		swole test --no-clippy -- "${sandboxed[@]}" --all-features --locked
+		swole test --no-clippy --no-sandbox --real-time --timeout 5m -- "${host[@]/#/--package=}" \
+			--all-features --locked
+		# swole skips benches and examples: run each harness = false bench once to check it still
+		# runs, and build the examples. `--benches` would also rerun every library's unit tests.
+		cargo test --bench '*' --examples --all-features --locked
+	fi
 	cargo test --doc --all-features --locked
 	# An unmangled global symbol in kodecs-h264, such as a `global_asm!` `.globl`, collides when a
 	# binary links two of its major versions. Here, not in `check`: only a build emits the rlib.
 	if [ "$(uname -s)" = Linux ]; then
-		rlib=$(cargo test --all-targets --all-features --locked --no-run --message-format=json 2> /dev/null |
+		rlib=$(cargo test --bench kernels --all-features --locked --no-run --message-format=json 2> /dev/null |
 			jq -r 'select(.reason == "compiler-artifact" and .target.name == "kodecs_h264" and (.target.kind | index("lib")))
 				| .filenames[] | select(endswith(".rlib"))')
 		# Exactly one path: none, or a multi-line value, names no file.
@@ -149,9 +195,9 @@ test: fetch-tests
 # Lint and test kodecs-h264-reference, which loads OpenH264 and links libavcodec, x264, and
 # libvmaf, so the merge queue only compiles it and leaves its tests to this recipe and the
 # nightly: it checks both decoders against the conformance streams, cross-checks them on the
-# benchmark clips, replays the differential fuzz target's corpus, and checks every reference
-# encoder's streams on the raw sources against its reconstruction, in the flake's .#reference
-# shell, which alone builds OpenH264.
+# benchmark clips, replays the differential and h265_differential fuzz targets' corpora, and
+# checks every reference encoder's streams on the raw sources against its reconstruction, in the
+# flake's .#reference shell, which alone builds OpenH264.
 reference: fetch
 	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
 	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
@@ -176,37 +222,125 @@ v4l2:
 	[ "$(uname -s)" = Linux ] || { echo "just v4l2 needs Linux" >&2; exit 1; }
 	cargo test -p kodecs-v4l --lib --locked -- --ignored --test-threads=1 vivid::
 
+# Interpret the FFI crates' offline tests under Miri, in the flake's .#nightly shell, to catch the
+# undefined behavior in their unsafe code that a native run misses. Tests that dlopen a library or
+# spawn a process are `cfg_attr(miri, ignore)`. The Nightly runs it.
+miri:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# The crates are empty elsewhere, so the tests would pass by running none.
+	[ "$(uname -s)" = Linux ] || { echo "just miri needs Linux" >&2; exit 1; }
+	miri() { nix develop .#nightly --command cargo miri test --locked "$@"; }
+	miri -p kodecs-alsa
+	# The fuzz regression replay reads its inputs from disk, which isolation refuses.
+	MIRIFLAGS=-Zmiri-disable-isolation miri -p kodecs-pipewire
+	# The mocked display opens /dev/null, which isolation refuses.
+	MIRIFLAGS=-Zmiri-disable-isolation miri -p kodecs-vaapi
+	# These keep an allocation the driver may still read alive by leaking it, and assert they do.
+	# Only they run without leak checks; a renamed one then fails the first run's.
+	leaky=(
+		safe::buffer::test::a_forgotten_mapping_retains_the_owner
+		safe::buffer::test::a_mapping_never_unmapped_refuses_the_next
+		safe::buffer::test::an_abandoned_mapping_retains_the_owner
+		safe::buffer::test::failed_unmap_retains_the_owner
+		safe::buffer::test::failed_unregister_on_drop_retains_the_owner
+		safe::session::test::failed_wait_abandons_without_waiting_again
+		safe::session::test::held_mapping_outlives_its_registration
+	)
+	miri -p kodecs-nvenc -- --exact "${leaky[@]/#/--skip=}"
+	MIRIFLAGS=-Zmiri-ignore-leaks miri -p kodecs-nvenc --lib -- --exact "${leaky[@]}"
+
+# Run the FFI crates' live tests under AddressSanitizer and LeakSanitizer, in the flake's .#nightly
+# shell: kodecs-pipewire's against a private PipeWire daemon, kodecs-alsa's against libasound's
+# `null` PCM, and kodecs-v4l's against the kernel's vivid camera (`sudo modprobe vivid` first;
+# without one they fail). Only the Rust side is instrumented, so ASan catches the crates' own bad
+# accesses, callbacks C makes included, and bad frees of C memory, but not a bad access made
+# entirely inside the C libraries; LSan catches leaks on either side. The Nightly runs it.
+sanitize:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# The crates are empty elsewhere, so the tests would pass by running none.
+	[ "$(uname -s)" = Linux ] || { echo "just sanitize needs Linux" >&2; exit 1; }
+	# PipeWire unloads its plugins by default, taking the globals that still reach their
+	# allocations with them, so LSan reports those allocations as leaks.
+	export PIPEWIRE_DLCLOSE=false
+	export LSAN_OPTIONS="suppressions=$PWD/lsan.supp:print_suppressions=0"
+	sanitize() {
+		# --target keeps the instrumentation off build scripts and proc-macros, and -Zbuild-std
+		# instruments std too.
+		nix develop .#nightly --command bash -c '
+			host=$(rustc -vV | sed -n "s/^host: //p")
+			export RUSTFLAGS=-Zsanitizer=address RUSTDOCFLAGS=-Zsanitizer=address
+			exec cargo test -Zbuild-std --target "$host" --target-dir "${CARGO_TARGET_DIR:-target}/sanitize" \
+				--locked "$@"' sanitize "$@"
+	}
+	sanitize -p kodecs-pipewire -p kodecs-alsa --lib --tests
+	# One thread, as in `just v4l2`.
+	sanitize -p kodecs-v4l --lib -- --ignored --test-threads=1 vivid::
+
+# Check every crate release-plz publishes against its last release on crates.io, by its default
+# features (the others, such as kodecs-h264's `internals`, carry no semver promise). A breaking
+# change fails it unless a breaking commit (`!` or a `BREAKING CHANGE` footer) since that release
+# announces one, when it only warns. The Nightly runs it.
+semver:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# release-plz has not published these yet, so they have no baseline.
+	unreleased=$(awk '/^\[\[package\]\]/ { name = "" } /^name = / { gsub(/"/, "", $3); name = $3 }
+		/^release = false/ { print name }' .release-plz.toml)
+	# Assigned apart from the loop, so a failure stops the recipe.
+	crates=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[]
+		| select(.publish != [])
+		| "\(.name) \(.version) \(.manifest_path | sub("/Cargo.toml$"; "") | ltrimstr("'"$PWD"'/"))"')
+	strict=()
+	announced=()
+	while read -r name version dir; do
+		if grep -qxF "$name" <<< "$unreleased"; then
+			continue
+		fi
+		tag=$name-v$version
+		# A version published by hand, as a crate's first is, has no tag to scan from.
+		if ! git rev-parse --quiet --verify "$tag^{commit}" > /dev/null; then
+			echo "just semver: no tag $tag, so any breaking change in $name fails" >&2
+			strict+=(--package "$name")
+		elif [[ -n $(git log -1 -E --format=%h --grep='^[a-z]+(\([^)]*\))?!:' --grep='^BREAKING[ -]CHANGE:' \
+			"$tag..HEAD" -- "$dir") ]]; then
+			announced+=(--package "$name")
+		else
+			strict+=(--package "$name")
+		fi
+	done <<< "$crates"
+	check() { cargo semver-checks check-release --default-features "$@"; }
+	if [[ ${#announced[@]} -gt 0 ]]; then
+		# cargo-semver-checks exits 100 on a breaking change, and otherwise on an error.
+		status=0
+		check "${announced[@]}" || status=$?
+		if [[ $status -eq 100 ]]; then
+			message="just semver: breaking changes above, in crates a breaking commit since their release announces"
+			[[ -n ${GITHUB_ACTIONS:-} ]] && echo "::warning::$message" || echo "$message" >&2
+		elif [[ $status -ne 0 ]]; then
+			exit "$status"
+		fi
+	fi
+	if [[ ${#strict[@]} -gt 0 ]]; then
+		check "${strict[@]}"
+	fi
+
+# Run the ignored live interop tests of kodecs-rtmp and kodecs-srt against FFmpeg and libsrt's
+# srt-live-transmit over loopback, in the `.#interop` shell that has both. One thread: each test
+# runs its peers one at a time on host time.
+interop:
+	nix develop .#interop --command cargo test -p kodecs-rtmp -p kodecs-srt --test interop --locked -- --ignored --test-threads=1
+
 # Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux.
 nvidia:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	[[ "$(uname -s)" == Linux ]] || { echo "just nvidia needs Linux" >&2; exit 1; }
-	if [[ -e /dev/dxg ]]; then
-		# WSL2, NixOS-WSL included, exposes the GPU through /dev/dxg and mounts its driver
-		# libraries here, not in /run/opengl-driver. Its libcuda reaches the GPU through
-		# libdxcore, and the driver ships no PTX JIT compiler.
-		host_driver_dir=/usr/lib/wsl/lib
-		extra_libraries=(libdxcore.so)
-	else
-		if [[ -e /etc/NIXOS ]]; then
-			host_driver_dir=/run/opengl-driver/lib
-		else
-			host_driver_dir=/usr/lib/x86_64-linux-gnu
-		fi
-		# CUDA loads the PTX JIT compiler at runtime.
-		extra_libraries=(libnvidia-ptxjitcompiler.so.1)
-	fi
-
 	# Adding the whole host directory can shadow the dev shell's libc.
 	driver_dir=$(mktemp -d)
 	trap 'rm -rf -- "$driver_dir"' EXIT
-	for library in libcuda.so.1 libnvidia-encode.so.1 libnvcuvid.so.1 "${extra_libraries[@]}"; do
-		if [[ ! -f "$host_driver_dir/$library" ]]; then
-			echo "just nvidia: missing NVIDIA driver library $host_driver_dir/$library" >&2
-			exit 1
-		fi
-		ln -s "$host_driver_dir/$library" "$driver_dir/$library"
-	done
+	kodecs-nvenc/link-driver.sh "$driver_dir" libcuda.so.1 libnvidia-encode.so.1 libnvcuvid.so.1
 	LD_LIBRARY_PATH="$driver_dir" cargo test -p kodecs-nvenc --locked -- --ignored
 
 # Run the ignored kodecs-vaapi tests on each Intel and AMD render node in turn, with the
@@ -281,8 +415,18 @@ verify:
 	nix develop .#verus --command cargo verus verify --locked --manifest-path kodecs-h264/verify/Cargo.toml \
 		--target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
-# The gate the merge queue runs (queue-build.yml); run it before pushing.
-ci: check test verify
+# The gate the merge queue runs (queue-build.yml); run it before pushing. Elsewhere than Windows it
+# runs quest.toml's gate tasks at once, each skipped when its inputs match a pass this host
+# recorded (`quest test --help`); `--no-cache` runs them all. Windows ignores the arguments.
+[positional-arguments]
+ci *args:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# Git Bash on Windows has no Nix for the tasks' shells, so it runs the recipes in turn.
+	if command -v cygpath > /dev/null; then
+		exec just check test verify
+	fi
+	exec quest test --tier gate --all "$@"
 
 # Fix what the checks can fix themselves.
 fix: fetch-builds
@@ -300,7 +444,8 @@ release:
 
 # Fuzz a target of any <crate>/fuzz/ by name: `just fuzz amf0 -- -max_total_time=300`.
 # `just fuzz --minimize amf0` shrinks its corpus. The .#fuzz shell supplies nightly Rust
-# and cargo-fuzz (install both on Windows). `just test` replays regressions on stable.
+# and cargo-fuzz (install both on Windows). `just test` replays regressions on stable, and
+# `just reference` those of kodecs-h264-reference's FFmpeg-backed targets.
 [positional-arguments]
 fuzz *args: fetch-builds
 	#!/usr/bin/env bash
@@ -352,7 +497,7 @@ fuzz *args: fetch-builds
 		export RUSTUP_TOOLCHAIN=nightly
 		fuzz_command=(cargo fuzz)
 	elif [[ $crate == kodecs-h264-reference ]]; then
-		# Its differential target loads OpenH264 and binds libavcodec, from the .#reference shell.
+		# Its targets load OpenH264 and bind libavcodec, from the .#reference shell.
 		fuzz_command=(nix develop .#reference --command "${fuzz_command[@]}")
 	fi
 	# Fat LTO drops sanitizer-coverage globals ASan references; keep symbols for reports.

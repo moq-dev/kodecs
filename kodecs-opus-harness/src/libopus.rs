@@ -16,12 +16,15 @@ const OPUS_AUTO: c_int = -1000;
 const OPUS_SIGNAL_VOICE: c_int = 3001;
 const OPUS_SIGNAL_MUSIC: c_int = 3002;
 const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
+const OPUS_GET_BITRATE_REQUEST: c_int = 4003;
 const OPUS_SET_DTX_REQUEST: c_int = 4016;
 const OPUS_SET_FORCE_CHANNELS_REQUEST: c_int = 4022;
 const OPUS_SET_SIGNAL_REQUEST: c_int = 4024;
+const OPUS_GET_LOOKAHEAD_REQUEST: c_int = 4027;
 const OPUS_RESET_STATE: c_int = 4028;
 const OPUS_GET_FINAL_RANGE_REQUEST: c_int = 4031;
 const OPUS_SET_GAIN_REQUEST: c_int = 4034;
+const OPUS_GET_IN_DTX_REQUEST: c_int = 4049;
 
 type Create = unsafe extern "C" fn(i32, c_int, c_int, *mut c_int) -> *mut c_void;
 type Ctl = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
@@ -128,13 +131,12 @@ impl Library {
 		check(err)?;
 		assert!(!inner.is_null(), "libopus returned no decoder and no error");
 		// Owned from here, so an error below frees it.
-		let decoder = Decoder {
+		let mut decoder = Decoder {
 			library: self,
 			inner,
 			channels: config.mapping.table.len(),
 		};
-		// SAFETY: `inner` is live and OPUS_SET_GAIN takes one int.
-		check(unsafe { (self.decoder_ctl)(inner, OPUS_SET_GAIN_REQUEST, c_int::from(config.gain)) })?;
+		decoder.set_gain(config.gain)?;
 		Ok(decoder)
 	}
 
@@ -145,12 +147,6 @@ impl Library {
 		let application = match config.application {
 			Application::Voip => OPUS_APPLICATION_VOIP,
 			Application::Audio => OPUS_APPLICATION_AUDIO,
-			_ => return Err(Error::Unimplemented),
-		};
-		let signal = match config.signal {
-			Signal::Auto => OPUS_AUTO,
-			Signal::Voice => OPUS_SIGNAL_VOICE,
-			Signal::Music => OPUS_SIGNAL_MUSIC,
 			_ => return Err(Error::Unimplemented),
 		};
 		let mut err = 0;
@@ -192,8 +188,8 @@ impl Library {
 		};
 		let bitrate = i32::try_from(config.bitrate).map_err(|_| Error::BadArg)?;
 		encoder.ctl(OPUS_SET_BITRATE_REQUEST, bitrate)?;
-		encoder.ctl(OPUS_SET_SIGNAL_REQUEST, signal)?;
-		encoder.ctl(OPUS_SET_DTX_REQUEST, config.dtx.into())?;
+		encoder.set_signal(config.signal)?;
+		encoder.set_dtx(config.dtx)?;
 		Ok(encoder)
 	}
 }
@@ -249,6 +245,12 @@ impl Decode for Decoder {
 		Ok(())
 	}
 
+	fn set_gain(&mut self, gain: i16) -> Result<(), Error> {
+		// SAFETY: `inner` is live and OPUS_SET_GAIN takes one int.
+		check(unsafe { (self.library.decoder_ctl)(self.inner, OPUS_SET_GAIN_REQUEST, c_int::from(gain)) })?;
+		Ok(())
+	}
+
 	fn final_range(&self) -> Result<u32, Error> {
 		let mut range = 0u32;
 		// SAFETY: `inner` is live and OPUS_GET_FINAL_RANGE writes one `opus_uint32` through the
@@ -284,14 +286,26 @@ impl Encoder {
 		self.ctl(OPUS_SET_FORCE_CHANNELS_REQUEST, OPUS_AUTO)
 	}
 
-	fn ctl(&mut self, request: c_int, value: c_int) -> Result<(), Error> {
-		let ctl = match self.surround {
+	/// The ctl entry point for this kind of encoder.
+	fn ctl_fn(&self) -> Ctl {
+		match self.surround {
 			None => self.library.encoder_ctl,
 			Some(_) => self.library.surround_ctl,
-		};
+		}
+	}
+
+	fn ctl(&mut self, request: c_int, value: c_int) -> Result<(), Error> {
 		// SAFETY: `inner` is live and each setter request takes one int.
-		check(unsafe { ctl(self.inner, request, value) })?;
+		check(unsafe { self.ctl_fn()(self.inner, request, value) })?;
 		Ok(())
+	}
+
+	/// Read an int getter `request`.
+	fn get(&self, request: c_int) -> Result<c_int, Error> {
+		let mut value: c_int = 0;
+		// SAFETY: `inner` is live and each getter request writes one int through the pointer.
+		check(unsafe { self.ctl_fn()(self.inner, request, &raw mut value) })?;
+		Ok(value)
 	}
 }
 
@@ -313,12 +327,8 @@ impl Encode for Encoder {
 	}
 
 	fn reset(&mut self) -> Result<(), Error> {
-		let ctl = match self.surround {
-			None => self.library.encoder_ctl,
-			Some(_) => self.library.surround_ctl,
-		};
 		// SAFETY: `inner` is live and OPUS_RESET_STATE takes no arguments.
-		check(unsafe { ctl(self.inner, OPUS_RESET_STATE) })?;
+		check(unsafe { self.ctl_fn()(self.inner, OPUS_RESET_STATE) })?;
 		Ok(())
 	}
 
@@ -329,15 +339,37 @@ impl Encode for Encoder {
 		)
 	}
 
-	fn final_range(&self) -> Result<u32, Error> {
-		let ctl = match self.surround {
-			None => self.library.encoder_ctl,
-			Some(_) => self.library.surround_ctl,
+	fn set_signal(&mut self, signal: Signal) -> Result<(), Error> {
+		let signal = match signal {
+			Signal::Auto => OPUS_AUTO,
+			Signal::Voice => OPUS_SIGNAL_VOICE,
+			Signal::Music => OPUS_SIGNAL_MUSIC,
+			_ => return Err(Error::Unimplemented),
 		};
+		self.ctl(OPUS_SET_SIGNAL_REQUEST, signal)
+	}
+
+	fn set_dtx(&mut self, dtx: bool) -> Result<(), Error> {
+		self.ctl(OPUS_SET_DTX_REQUEST, dtx.into())
+	}
+
+	fn bitrate(&self) -> Result<u32, Error> {
+		u32::try_from(self.get(OPUS_GET_BITRATE_REQUEST)?).map_err(|_| Error::Internal)
+	}
+
+	fn in_dtx(&self) -> Result<bool, Error> {
+		Ok(self.get(OPUS_GET_IN_DTX_REQUEST)? != 0)
+	}
+
+	fn lookahead(&self) -> Result<usize, Error> {
+		usize::try_from(self.get(OPUS_GET_LOOKAHEAD_REQUEST)?).map_err(|_| Error::Internal)
+	}
+
+	fn final_range(&self) -> Result<u32, Error> {
 		let mut range = 0u32;
 		// SAFETY: `inner` is live and OPUS_GET_FINAL_RANGE writes one `opus_uint32` through the
 		// pointer, to `range`.
-		check(unsafe { ctl(self.inner, OPUS_GET_FINAL_RANGE_REQUEST, &raw mut range) })?;
+		check(unsafe { self.ctl_fn()(self.inner, OPUS_GET_FINAL_RANGE_REQUEST, &raw mut range) })?;
 		Ok(range)
 	}
 }

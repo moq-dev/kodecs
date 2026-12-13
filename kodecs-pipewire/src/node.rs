@@ -29,6 +29,7 @@ pub struct Node {
 }
 
 impl Node {
+	/// Build callbacks for this thread. Keep the registered listener alive to receive events.
 	#[must_use = "Use the builder to register event callbacks"]
 	pub fn add_listener_local(&self) -> NodeListenerLocalBuilder<'_> {
 		NodeListenerLocalBuilder {
@@ -51,7 +52,8 @@ impl Node {
 				crate::sys::pw_node_methods,
 				subscribe_params,
 				ids.as_ptr() as *mut _,
-				ids.len().try_into().unwrap()
+				// Clamping never matters: `u32::MAX` ids would fill 16 GiB.
+				u32::try_from(ids.len()).unwrap_or(u32::MAX)
 			);
 		}
 	}
@@ -141,42 +143,52 @@ pub struct NodeListenerLocalBuilder<'a> {
 	cbs: ListenerLocalCallbacks,
 }
 
+/// Node information borrowed for the duration of an info callback.
 #[repr(transparent)]
 pub struct NodeInfoRef(crate::sys::pw_node_info);
 
 impl NodeInfoRef {
+	/// Borrow the underlying C structure.
 	pub fn as_raw(&self) -> &crate::sys::pw_node_info {
 		&self.0
 	}
 
+	/// Return a non-owning pointer valid only for this borrow.
 	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_node_info {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 
+	/// Global ID of this node.
 	pub fn id(&self) -> u32 {
 		self.0.id
 	}
 
+	/// Maximum number of input ports.
 	pub fn max_input_ports(&self) -> u32 {
 		self.0.max_input_ports
 	}
 
+	/// Maximum number of output ports.
 	pub fn max_output_ports(&self) -> u32 {
 		self.0.max_output_ports
 	}
 
+	/// Fields updated by this event.
 	pub fn change_mask(&self) -> NodeChangeMask {
 		NodeChangeMask::from_bits_retain(self.0.change_mask)
 	}
 
+	/// Current number of input ports.
 	pub fn n_input_ports(&self) -> u32 {
 		self.0.n_input_ports
 	}
 
+	/// Current number of output ports.
 	pub fn n_output_ports(&self) -> u32 {
 		self.0.n_output_ports
 	}
 
+	/// Current processing state and any daemon error message.
 	pub fn state(&self) -> NodeState<'_> {
 		match self.0.state {
 			crate::sys::PW_NODE_STATE_ERROR => NodeState::Error(unsafe { crate::lossy(self.0.error) }),
@@ -188,6 +200,7 @@ impl NodeInfoRef {
 		}
 	}
 
+	/// Node properties, if supplied in this event.
 	pub fn props(&self) -> Option<&crate::spa::utils::dict::DictRef> {
 		let props_ptr: *mut crate::spa::utils::dict::DictRef = self.0.props.cast();
 		ptr::NonNull::new(props_ptr).map(|ptr| unsafe { ptr.as_ref() })
@@ -201,7 +214,7 @@ impl NodeInfoRef {
 			if params_ptr.is_null() {
 				&[]
 			} else {
-				std::slice::from_raw_parts(params_ptr as *const _, self.0.n_params.try_into().unwrap())
+				std::slice::from_raw_parts(params_ptr as *const _, self.0.n_params as usize)
 			}
 		}
 	}
@@ -224,12 +237,18 @@ impl fmt::Debug for NodeInfoRef {
 }
 
 bitflags! {
+	/// Fields updated in a node info event.
 	#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 	pub struct NodeChangeMask: u64 {
+		/// Input port count changed.
 		const INPUT_PORTS = crate::sys::PW_NODE_CHANGE_MASK_INPUT_PORTS as u64;
+		/// Output port count changed.
 		const OUTPUT_PORTS = crate::sys::PW_NODE_CHANGE_MASK_OUTPUT_PORTS as u64;
+		/// Processing state changed.
 		const STATE = crate::sys::PW_NODE_CHANGE_MASK_STATE as u64;
+		/// Node properties changed.
 		const PROPS = crate::sys::PW_NODE_CHANGE_MASK_PROPS as u64;
+		/// Parameter information changed.
 		const PARAMS = crate::sys::PW_NODE_CHANGE_MASK_PARAMS as u64;
 	}
 }
@@ -238,10 +257,15 @@ bitflags! {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum NodeState<'a> {
+	/// Processing failed, with the daemon message converted lossily to UTF-8.
 	Error(Cow<'a, str>),
+	/// The node is being initialized.
 	Creating,
+	/// The node has released its resources.
 	Suspended,
+	/// The node is ready but not processing.
 	Idle,
+	/// The node is processing data.
 	Running,
 	/// A state this crate doesn't name, carrying the daemon's raw value.
 	Unknown(i32),
@@ -320,9 +344,16 @@ impl<'a> NodeListenerLocalBuilder<'a> {
 	pub fn register(self) -> NodeListener {
 		unsafe extern "C" fn node_events_info(data: *mut c_void, info: *const crate::sys::pw_node_info) {
 			unsafe {
-				let info = ptr::NonNull::new(info as *mut crate::sys::pw_node_info).expect("info is NULL");
+				// libpipewire never emits a NULL info, so skipping one costs nothing.
+				let Some(info) = ptr::NonNull::new(info.cast_mut()) else {
+					return;
+				};
 				let info = info.cast::<NodeInfoRef>().as_ref();
-				dispatch(data, |cbs: &ListenerLocalCallbacks| cbs.info.as_ref().unwrap()(info));
+				dispatch(data, |cbs: &ListenerLocalCallbacks| {
+					if let Some(cb) = &cbs.info {
+						cb(info)
+					}
+				});
 			}
 		}
 
@@ -343,7 +374,9 @@ impl<'a> NodeListenerLocalBuilder<'a> {
 				};
 
 				dispatch(data, |cbs: &ListenerLocalCallbacks| {
-					cbs.param.as_ref().unwrap()(seq, id, index, next, param)
+					if let Some(cb) = &cbs.param {
+						cb(seq, id, index, next, param)
+					}
 				});
 			}
 		}
