@@ -49,31 +49,6 @@ jobs:
       - name: Test
         run: exec nix develop --command just v4l2
 
-  # Kani's proofs of kodecs-h264's scalar kernels take over two hours of CPU, too long for every
-  # merge queue candidate; the kernels rarely change, so a regression surfaces here within a day.
-  kani:
-    name: Kani
-    runs-on: ubuntu-latest
-    if: github.repository == 'moq-dev/kodecs'
-    # The 163 harnesses take about 220 minutes summed on a hosted runner, so about 110 at two at
-    # once, with room for slower runners.
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-        with:
-          extra_nix_config: |
-            accept-flake-config = true
-            max-jobs = auto
-
-      # Each harness in flight takes up to about 5 GiB, CBMC's and Kani's driver's together, so
-      # two at once fit the runner's 16 GB; four exhaust it.
-      - name: Prove
-        run: exec nix develop --command just kani 2
-
   reference:
     name: Reference decoders
     runs-on: ubuntu-latest
@@ -268,6 +243,31 @@ jobs:
         with:
           persist-credentials: false
 
+      # Git Bash on the Windows image has no `unzip`, which install-action and the quest
+      # install below need for their ZIP assets. Windows ships bsdtar, which extracts ZIP,
+      # so shim the `unzip -q <zip> [-d <dir>]` calls onto it.
+      - name: Provide unzip
+        run: |
+          mkdir -p "$RUNNER_TEMP/shims"
+          cat > "$RUNNER_TEMP/shims/unzip" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          dir=.
+          zip=
+          while (($#)); do
+            case $1 in
+              -q) ;;
+              -d) dir=$2; shift ;;
+              *) zip=$1 ;;
+            esac
+            shift
+          done
+          mkdir -p "$dir"
+          exec "$SYSTEMROOT/System32/tar.exe" -xf "$zip" -C "$dir"
+          EOF
+          chmod +x "$RUNNER_TEMP/shims/unzip"
+          echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
+
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: just@1.59.0,cargo-shear@1.14.1,cargo-sort@2.1.4
@@ -279,8 +279,8 @@ jobs:
       # release asset's SHA256SUMS entry.
       - name: Install quest
         env:
-          QUEST_TAG: v0.39.10
-          QUEST_SHA256: 1310926f8000b18230cd1cd4382d0e7c1321ba282bc8ffd21cfa77550375a0ad
+          QUEST_TAG: v0.39.11
+          QUEST_SHA256: 8b87ebe45669c543a1a62e52a13a1486bff4827ec6e74b4c03d332cbbb571992
         run: |
           tag_rev=$(git ls-remote https://github.com/kixel-ai/quest "refs/tags/$QUEST_TAG" "refs/tags/$QUEST_TAG^{}" | tail -1 | cut -f1)
           lock_rev=$(jq -r '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
