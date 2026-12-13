@@ -175,14 +175,14 @@ impl Peer {
 				}
 				Action::ReleaseData((_, payload)) => {
 					// Every send writes eight copies of its ordinal, so anything else was assembled
-						// from the wrong bytes.
-						let [ordinal, rest @ ..] = &payload[..] else {
-							return Err("MessageIntact");
-						};
-						if rest.len() != 7 || rest.iter().any(|byte| byte != ordinal) {
-							return Err("MessageIntact");
-						}
-						self.released.push(*ordinal);
+					// from the wrong bytes.
+					let [ordinal, rest @ ..] = &payload[..] else {
+						return Err("MessageIntact");
+					};
+					if rest.len() != 7 || rest.iter().any(|byte| byte != ordinal) {
+						return Err("MessageIntact");
+					}
+					self.released.push(*ordinal);
 					Input::DataReleased
 				}
 				Action::UpdateStatistics(_) => Input::StatisticsUpdated,
