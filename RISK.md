@@ -44,5 +44,9 @@ and leave shipped behavior and review, CI, and release controls intact.
 - `**/AGENTS.override.md` - takes precedence over `AGENTS.md` in Codex
 - `**/CLAUDE.md` - sets instructions Claude Code follows in each directory
 - `**/CLAUDE.local.md` - supplies local instructions Claude Code can load
+- `**/GEMINI.md` - sets instructions Antigravity follows in each directory
 - `**/.claude/` - holds instructions and skills that Claude Code can load
-- `**/.agents/` - holds instructions and skills that Codex can load
+- `**/.agents/` - holds instructions and skills that Codex and Antigravity can load
+- `**/.agent/` - holds workspace instructions and skills that Antigravity can load
+- `**/_agents/` - holds workspace instructions and skills that Antigravity can load
+- `**/_agent/` - holds workspace instructions and skills that Antigravity can load

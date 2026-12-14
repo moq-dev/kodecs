@@ -6,29 +6,34 @@ Audit repository agent instructions and skill stubs against recent session evide
 
 ## Plan
 
-Baselines from the first run (2026-12-01, cutoff `d796e03`, the repository's whole life: PRs 1-28 from 2026-11-29):
+Baselines from the second run (2026-12-13, cutoff `a698f90`, PRs 29-328 since `d796e03`):
 
-- Hosts read: nixos, desktop, fedora, mini, kixtop. `quest messages` dropped other repositories' entries (unnamed directories in parentheses): nixos 16 (4), desktop 67 (48), fedora 26 (7), mini 12 (1), kixtop 15 (5). 103 transcripts had a kodecs working directory, about half of them `quest review` seats. Each host also has a `~/work/k264` checkout, whose origin redirects here: run `quest messages` there too (desktop had 7 entries).
-- Sizes: `AGENTS.md` 1,318 bytes and 13 lines after this run (Claude Code's target is under 200 lines; Codex reads 32 KiB). Ten vendored quest skills in each of `.claude/skills/` and `.agents/skills/`, descriptions 118-228 characters each and 1,649 in total. The longest is far under Claude Code's 1,536 per skill and the Agent Skills spec's 1,024, and the total far under Codex's 8,000-character list fallback.
-- Loading: Claude Code 2.1.277 and later reads `AGENTS.md` itself when no `CLAUDE.md` sits at or above the working directory; the hosts ran 2.1.322-2.1.332 and none has one above its checkouts, so kodecs needs no `CLAUDE.md`. Codex 0.172.0 loaded `AGENTS.md` in 27 of 30 sessions.
-- Guidance read 2026-11-30: every link in `quest guide prompting`, plus the Opus 5.5, Sonnet 5.5, and Fable 5.2 prompting pages and OpenAI's GPT-6.2 guide.
+- Hosts read: azure-arm, azure-x64, desktop, fedora, kixtop, mini, nixos, windows, wsl. `quest messages --since 2026-12-01` dropped other repositories' entries (unnamed directories in parentheses): azure-arm 9 (0), azure-x64 5 (0), desktop 22 (3), fedora 21 (2), kixtop 12 (1), mini 15 (0), nixos 13 (0), windows 18 (2), wsl 10 (0). 537 `moq-dev/kodecs` entries (401 answers, 136 messages). `~/work/k264` had 0 entries on all five hosts where it still exists (`desktop`, `fedora`, `kixtop`, `mini`, `nixos`), so future runs can skip it. Local transcripts with a kodecs working directory: 1,127 Claude Code and 912 Codex (2,039 total); ClickHouse `v_sessions` recorded 2,199 sessions (1,328 Claude Code, 825 Codex, 44 Antigravity, 2 Grok).
+- Sizes: `AGENTS.md` 1,743 bytes and 20 lines with this run's proposed edits (down from 1,973 bytes / 20 lines; Claude Code's target is under 200 lines; Codex's `project_doc_max_bytes` defaults to 32 KiB). Twelve vendored quest skills in each of `.claude/skills/` and `.agents/skills/` (PR #325 bumps quest to v0.39.14, adding `quest-back` for 13), descriptions 111-185 characters each and 1,713 in total — far under Claude Code's 1,536 per skill, the Agent Skills spec's 1,024, and Codex's 8,000-character list fallback.
+- Loading: Claude Code 2.1.332-2.1.346 (no `CLAUDE.md` at or above checkouts on any host; loads `AGENTS.md` natively). Codex 0.167.1-0.177.4 loaded `AGENTS.md` in 855 of 912 kodecs transcripts (100% on `wsl`, `kixtop`, `azure-arm`, `windows`, `azure-x64`; sampled misses on `fedora`/`nixos`/`desktop` were usage-limit-aborted review sessions that errored before sending user instructions). Antigravity 1.5.27 (on all eight non-Windows hosts; 44 kodecs sessions) loads `AGENTS.md` and `.agents/skills/*/SKILL.md` natively, and also discovers `GEMINI.md` and `.agent/`/`_agents/`/`_agent/`.
+- Guidance read 2026-12-13: `quest guide prompting`, Claude Code memory/skills docs, OpenAI Codex `AGENTS.md`/`project_doc_max_bytes`/skills docs, Agent Skills spec (`agentskills.io`), and Antigravity's `agy-customizations` guide.
+- Prior check-first items resolved: zero post-Dec-2 sessions improvised a fuzz toolchain after PR #57 landed `just fuzz` in `.#fuzz` (all fuzzing used `just fuzz`); zero kodecs sessions ran inside a `moq-dev/moq` worktree's `.tmp/` after Dec 2.
 
-The maintainer kept all four of this run's `AGENTS.md` edits: the shorter Commands section, the deleted release rule, "GPU tests", and the `kio` exception.
+Proposed edits in [moq-dev/kodecs#333](https://github.com/moq-dev/kodecs/pull/333) (pending maintainer approval):
+
+- Add `kixel-ai/klaw` to `AGENTS.md`'s `# Upstreams & Downstreams` (now a dev-dependency in `kodecs-rtmp`, `kodecs-srt`, and `kodecs-vaapi`).
+- Consolidate `AGENTS.md`'s 581-byte `#[ignore]` hardware/V4L2/interop bullet into one shorter rule that avoids recipe-name drift and cues agents changing FFI, hardware, H.264, or interop code to run the matching hardware or Nightly recipe from `just --list`.
+- Add Antigravity's auto-loaded instruction paths (`**/GEMINI.md`, `**/.agent/`, `**/_agents/`, `**/_agent/`) to `RISK.md`'s `## High` list and note Antigravity on `**/.agents/`.
 
 Kept rules and why:
 
-- `nix develop --command just ci` before pushing: every pushing session ran it. The prefix stays for CI and harnesses without the dotfiles dev-shell hook.
-- No MoQ crate or concept: no violation; it is the repository's boundary.
-- The cross-repo `[patch.crates-io]` rule: the step happens in moq-dev/moq, but agents developing here need it.
-- GPU and vivid tests: followed every time it applied.
+- `nix develop --command just ci` before pushing: pushing sessions ran it overwhelmingly (`wsl` 97/97, `fedora` 60/63, `kixtop` 14/14, `nixos` 16/17).
+- Windows `just` / Linux-only merge queue gate: prevents Windows agents from assuming a local `just ci` covers Linux-only checks (Verus, reference crate, Linux FFI).
+- No MoQ crate or concept (with `kio` exception): actively caught two MoQ leaks during `kodecs-mpegts` extraction (PRs #221 and #249).
+- Cross-repo `[patch.crates-io]` rule: needed whenever work spans `kodecs` and `moq-dev/moq`.
+- `#[ignore = "requires ..."]` fail-on-missing-prerequisite rule: keeps hardware, `vivid`, and loopback-interop tests from silently passing without their environment.
+- `# Upstreams & Downstreams`: used by `/quest-plan` and `/quest-import` per `quest guide` Creation.
 - The `quest context` line: quest vendors it.
-- No crate-naming rule: `README.md` and moq-dev/moq's kodecs epic name the crates still to move.
-- No trusted-publisher rule: adding a crate's trusted publisher is a one-time step (https://github.com/moq-dev/kodecs/pull/22#issuecomment-7320840372).
 
 Check first:
 
-- Whether agents use `just fuzz` from the dev shell without setting up a toolchain by hand.
-- Whether agents still review kodecs from clones under a moq-dev/moq worktree's `.tmp/`, where moq's `AGENTS.md` loads too.
+- Whether agents changing FFI (`kodecs-pipewire`, `kodecs-alsa`, `kodecs-v4l`, `kodecs-vaapi`, `kodecs-nvenc`), H.264, or interop code run `just miri`, `just sanitize`, `just reference`, and `just interop` locally, and whether Nightly `Sanitizers`/`Miri`/`Windows` breakages drop to zero.
+- Whether PR #325 (`quest` v0.39.14) landed cleanly and all 13 vendored skill descriptions remain within budget.
 
 No `Required` on m1: m1 also holds kodecs-h264's decoder, which would hold this audit for months.
 
@@ -38,4 +43,4 @@ No `Required` on m1: m1 also holds kodecs-h264's decoder, which would hold this 
 
 ## Scheduled
 
-- 2026-12-08 - one week after the last run
+- 2026-12-20 - one week after the last run
