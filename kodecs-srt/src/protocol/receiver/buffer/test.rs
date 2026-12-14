@@ -811,3 +811,41 @@ fn an_empty_buffer_resynchronizes_past_its_capacity() {
 	));
 	assert_eq!(buf.permanent_drops(), 0);
 }
+
+#[test]
+fn resync_skips_partial_message_without_delaying_the_next() {
+	let start = Instant::ZERO;
+	for fragments in [
+		&[PacketLocation::MIDDLE, PacketLocation::LAST][..],
+		&[PacketLocation::LAST],
+	] {
+		let mut buf = ReceiveBuffer::new(start, Duration::ZERO, true, SeqNumber(5), PacketCount(10));
+		let mut seq_number = SeqNumber(25);
+		for &message_loc in fragments {
+			buf.push_packet(
+				start,
+				DataPacket {
+					seq_number,
+					message_loc,
+					..basic_pack()
+				},
+			)
+			.unwrap();
+			seq_number += 1;
+		}
+		buf.push_packet(
+			start,
+			DataPacket {
+				seq_number,
+				message_number: MsgNumber(1),
+				..basic_pack()
+			},
+		)
+		.unwrap();
+
+		assert_eq!(buf.next_message_release_time(), Some(start));
+		assert_eq!(buf.pop_next_message(start), Ok(Some((start, basic_pack().payload))));
+		assert_eq!(buf.permanent_drops(), 20 + fragments.len() as u64);
+		buf.assert_bounded();
+	}
+}
