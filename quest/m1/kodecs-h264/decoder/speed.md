@@ -77,7 +77,9 @@ keeps output bit-exact and every proof passing, and reports its effect.
      outside `mc.rs`: do not add new raw-pointer `unsafe` kernel call contracts
      outside `mc.rs`; value-level `#[target_feature]` intrinsics operating on
      arrays/slices (like `deblock.rs`'s existing byte transpose) are allowed
-     when checked against their scalar twin and the `kernels` fuzz target.
+     when tests force each variant and compare it bit for bit with its scalar
+     twin. Keep the `kernels` fuzz target for the luma motion compensation
+     filters and blend in `mc::Kernels`.
      Preserve every `crate::decode` contract `kodecs-h264/src/encode` imports
      (notably `tables` for CAVLC, `deblock`, `mc`, `state::Mbs`, and
      `transform`). Keep using the per-kernel benches and the whole and
