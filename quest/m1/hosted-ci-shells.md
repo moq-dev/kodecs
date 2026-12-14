@@ -8,13 +8,12 @@ Non-goals: removing `swole` from `devShells.default` or `devShells.bench`, or ch
 
 ## Plan
 
-The 2026-12-14 cost audit moved `swole` out of `flake.nix`'s shared `dev-shell` helper (keeping it only on `devShells.default` and `devShells.bench`), added `devShells.release` for `release.yml`, and filed [kixel-ai/swole#381](https://github.com/kixel-ai/swole/issues/381) to publish `cargo-swole` to `nix.kixel.quest`. Even once `cargo-swole` is cached, hosted Nightly and Fuzz jobs should not download or build shells they do not use:
+The 2026-12-14 cost audit moved `swole` out of `flake.nix`'s shared `dev-shell` helper (keeping it only on `devShells.default` and `devShells.bench`), added `devShells.release` (stable toolchain, `cc`, `just`, `release-plz`, `cargo-semver-checks`) for `release.yml`, and filed [kixel-ai/swole#381](https://github.com/kixel-ai/swole/issues/381) to publish `cargo-swole` to `nix.kixel.quest`. The `miri`, `sanitize`, `interop`, `reference`, and `fuzz` recipes already enter their own shell with `nix develop .#<shell> --command`, so hosted jobs only need `just` to start them:
 
-- Add `pkgs.just` (and `pkgs.curl` where needed for `just fetch`) to `devShells.nightly` and `devShells.fuzz` in `flake.nix`, and expose a `devShells.ci` (`dev-shell [ ]`, without `swole`) for jobs that need the stable Rust toolchain and `just` (`v4l2`, `semver`) plus `bench`'s `Fetch inputs` step (or a minimal fetch command with `just` + `curl`).
-- Update `.github/workflows/nightly.yml` so `v4l2`, `semver`, and `bench`'s `Fetch inputs` step enter `.#ci`, `miri` and `sanitize` enter `.#nightly`, `interop` enters `.#interop`, and `reference` enters `.#reference`. Keep `bench`'s benchmark step on `.#bench`.
-- Update `.github/workflows/fuzz.yml` so non-reference targets enter `.#fuzz` and `kodecs-h264-reference` targets (`differential`, `h265_differential`) enter a shell combining `.#reference` and `.#fuzz` (without `swole`).
-- Update `justfile`'s `miri`, `sanitize`, `interop`, `reference`, and `fuzz` recipes to run directly when already inside their target shell (keeping `nix develop .#<shell> --command ...` when invoked from `devShells.default` locally).
-- Move `just fuzz`'s `fetch-builds` call inside the recipe body so only `kodecs-opus-harness` targets (`opus_decode`, `opus_encode`) fetch `libopus-1.6.1` and `opus-testvectors`.
+- Add `devShells.just = pkgs.mkShellNoCC { packages = [ pkgs.just pkgs.curl ]; }` to `flake.nix` (`curl` for `just fetch`).
+- In `.github/workflows/nightly.yml`, run `miri`, `sanitize`, `interop`, `reference`, and `bench`'s `Fetch inputs` step through `nix develop .#just --command just ...`, and `v4l2` and `semver` (stable toolchain only; `kodecs-v4l` is pure Rust) through `.#release`. Keep `bench`'s benchmark step on its current shell.
+- In `.github/workflows/fuzz.yml`, run both steps through `.#just`.
+- Move `just fuzz`'s `fetch-builds` dependency into the recipe body so only `kodecs-opus-harness` targets (`opus_decode`, `opus_encode`) fetch `libopus-1.6.1` and `opus-testvectors`.
 - Validate with `actionlint`, `nix develop --command just ci`, and a branch `workflow_dispatch` confirming hosted `fuzz.yml` and `nightly.yml` logs build zero `cargo-swole` derivations and non-Opus fuzz jobs download zero Opus inputs.
 
 ## Related

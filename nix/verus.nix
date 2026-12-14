@@ -52,7 +52,7 @@ pkgs.stdenv.mkDerivation {
       # Leaving it unset in Cargo's environment invalidates vstd on every `cargo verus verify`.
       makeWrapper $out/libexec/verus/$bin $out/bin/$bin \
         --set VERUS_USE_RUSTUP 0 \
-        --set VERUS_Z3_PATH $out/libexec/verus/z3 \
+        --set-default VERUS_Z3_PATH $out/libexec/verus/z3 \
         --prefix PATH : ${toolchain}/bin
     done
     runHook postInstall

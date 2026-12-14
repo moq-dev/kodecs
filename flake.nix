@@ -273,11 +273,13 @@
 
         # `just release` (release.yml), keeping mkShell's C toolchain (`cc`) for rustc linking
         # while omitting `swole` and dev-only tools so every main push avoids building `swole`.
+        # release-plz silently skips its API compatibility check without cargo-semver-checks.
         devShells.release = pkgs.mkShell {
           packages = [
             rust-toolchain
             pkgs.just
             pkgs.release-plz
+            pkgs.cargo-semver-checks
           ];
         };
 
