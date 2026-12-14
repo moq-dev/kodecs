@@ -293,8 +293,15 @@ impl DuplexConnection {
 		// payload length + (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT)
 		match &p {
 			Packet::Data(d) => {
+				let wire_size = u64::try_from(d.wire_size()).unwrap();
 				self.stats.tx_data += 1;
-				self.stats.tx_bytes += u64::try_from(d.wire_size()).unwrap();
+				self.stats.tx_bytes += wire_size;
+				if d.retransmitted {
+					self.stats.tx_retransmit_data += 1;
+					self.stats.tx_retransmit_bytes += wire_size;
+				} else {
+					self.stats.tx_unique_data += 1;
+				}
 			}
 			Packet::Control(c) => match c.control_type {
 				ControlTypes::Ack(ref a) => {

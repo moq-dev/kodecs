@@ -218,6 +218,11 @@ impl SendBuffer {
 		self.credit_limit = Some(ack_number + credit);
 	}
 
+	/// The peer's round trip as the latest accepted ACK carried it.
+	pub(super) fn rtt(&self) -> &Rtt {
+		&self.rtt
+	}
+
 	pub(super) fn update_largest_acked_seq_number(
 		&mut self,
 		ack_number: SeqNumber,

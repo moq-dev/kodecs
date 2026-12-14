@@ -155,6 +155,9 @@ impl<'a> SenderContext<'a> {
 		{
 			return;
 		}
+		if ack.rtt().is_some() {
+			self.stats.tx_average_rtt = Some(self.sender.send_buffer.rtt().mean_as_duration());
+		}
 		if let Some(stats) = ack.statistics() {
 			self.sender
 				.send_buffer
@@ -217,17 +220,9 @@ impl<'a> SenderContext<'a> {
 					if d.encryption != DataEncryption::None {
 						self.stats.tx_encrypted_data += 1;
 					}
-					self.stats.tx_unique_data += 1;
 					self.output.send_data(now, d);
 				}
-				RetransmitNak(d) => {
-					self.stats.tx_retransmit_data += 1;
-					self.output.send_data(now, d);
-				}
-				RetransmitRto(d) => {
-					self.stats.tx_retransmit_data += 1;
-					self.output.send_data(now, d);
-				}
+				RetransmitNak(d) | RetransmitRto(d) => self.output.send_data(now, d),
 				Drop(range, bytes) => {
 					self.stats.tx_dropped_data += u64::from(range.end - range.start);
 					self.stats.tx_dropped_bytes += bytes.0;

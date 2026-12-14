@@ -197,6 +197,7 @@ impl<'a> ReceiverContext<'a> {
 		self.stats.rx_ack2 += 1;
 		let rtt = self.receiver.arq.handle_ack2_packet(now, seq_num);
 		if let Some(rtt) = rtt {
+			self.stats.rx_average_rtt = Some(rtt.mean_as_duration());
 			self.timers.update_rtt(rtt);
 		} else {
 			self.stats.rx_ack2_errors += 1;
