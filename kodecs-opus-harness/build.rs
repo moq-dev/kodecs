@@ -24,6 +24,9 @@ fn main() {
 	let inputs = Inputs::read(&inputs_path);
 
 	let out = PathBuf::from(env("OUT_DIR"));
+	// Keep the checkout out of test binaries so swole can replay them across worktrees.
+	// Cargo puts OUT_DIR at <profile>/build/<package>-<hash>/out.
+	let profile = out.ancestors().nth(3).unwrap();
 	let target = Target::new();
 
 	// Configure's defaults from 1.5 on.
@@ -41,7 +44,10 @@ fn main() {
 	}
 	for (name, var, simd) in builds {
 		let library = target.libopus(&src, &out.join(name), name, "1.6.1", &extra, simd);
-		println!("cargo:rustc-env={var}={}", library.display());
+		println!(
+			"cargo:rustc-env={var}={}",
+			library.strip_prefix(profile).unwrap().display()
+		);
 	}
 
 	// opus_compare is a program of its own; configure builds it with the library's flags.
@@ -52,12 +58,15 @@ fn main() {
 		&out.join("opus-compare"),
 		&manifest,
 	);
-	println!("cargo:rustc-env=OPUS_COMPARE={}", compare.display());
+	println!(
+		"cargo:rustc-env=OPUS_COMPARE={}",
+		compare.strip_prefix(profile).unwrap().display()
+	);
 
 	// Read only when a test runs, so a build needs the vectors no sooner.
 	println!(
-		"cargo:rustc-env=OPUS_TESTVECTORS={}",
-		inputs.dir("opus-testvectors").display()
+		"cargo:rustc-env=OPUS_TESTVECTORS_SHA256={}",
+		inputs.sha256("opus-testvectors")
 	);
 }
 
@@ -92,19 +101,18 @@ impl Inputs {
 		}
 	}
 
-	/// Where `just fetch` unpacks input `name`, whether or not it has.
-	fn dir(&self, name: &str) -> PathBuf {
+	fn sha256(&self, name: &str) -> &str {
 		let (_, sha256) = self
 			.entries
 			.iter()
 			.find(|(entry, _)| entry == name)
 			.unwrap_or_else(|| panic!("inputs.txt lists no {name}"));
-		self.cache.join(sha256)
+		sha256
 	}
 
 	/// Input `name`'s unpacked directory, which must exist.
 	fn unpacked(&self, name: &str) -> PathBuf {
-		let dir = self.dir(name);
+		let dir = self.cache.join(self.sha256(name));
 		assert!(
 			dir.is_dir(),
 			"{name} is missing from {}: run `just fetch`",

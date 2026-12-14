@@ -6,9 +6,21 @@
 //! others in one process.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use crate::{Application, Decode, DecoderConfig, Encode, EncoderConfig, Error, Mapping, Signal, Version};
+
+/// Resolve a build script output from a test, bench, example or standalone binary.
+pub(crate) fn artifact(relative: &str) -> PathBuf {
+	let exe = std::env::current_exe().expect("locating the harness executable");
+	let dir = exe.parent().unwrap();
+	let profile = match dir.file_name().and_then(|name| name.to_str()) {
+		Some("deps" | "examples") => dir.parent().unwrap(),
+		_ => dir,
+	};
+	profile.join(relative)
+}
 
 const OPUS_APPLICATION_VOIP: c_int = 2048;
 const OPUS_APPLICATION_AUDIO: c_int = 2049;
@@ -76,15 +88,21 @@ impl Library {
 			(Version::V1_6_1, Build::Simd) => (&V1_6_1_SIMD, env!("LIBOPUS_1_6_1_SIMD")),
 		};
 		cell.get_or_init(|| {
+			let path = artifact(path);
 			// SAFETY: libopus's initializers only set up its own static tables.
-			let library =
-				unsafe { libloading::Library::new(path) }.unwrap_or_else(|err| panic!("loading {path}: {err}"));
+			let library = unsafe { libloading::Library::new(&path) }
+				.unwrap_or_else(|err| panic!("loading {}: {err}", path.display()));
 			// SAFETY: opus_get_version_string takes nothing and returns a static C string.
 			let reported = unsafe {
 				let get: unsafe extern "C" fn() -> *const c_char = symbol(&library, "opus_get_version_string");
 				CStr::from_ptr(get()).to_string_lossy().into_owned()
 			};
-			assert_eq!(reported, format!("libopus {version}"), "{path} is another release");
+			assert_eq!(
+				reported,
+				format!("libopus {version}"),
+				"{} is another release",
+				path.display()
+			);
 			Self::bind(library)
 		})
 	}

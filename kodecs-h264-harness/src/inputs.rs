@@ -36,9 +36,16 @@ pub(crate) fn find(name: &str) -> Result<Input> {
 }
 
 impl Input {
-	/// Where `just fetch` keeps it: `<cache>/<sha256>`, under `${XDG_CACHE_HOME:-~/.cache}/kodecs`,
-	/// as the justfile computes it.
+	/// Prefer the workspace copy staged by `just fetch-tests` for the sandbox.
 	pub fn dir(&self) -> Result<PathBuf> {
+		if self.name.starts_with("h264-")
+			&& let Some(dir) = std::env::var_os("CARGO_MANIFEST_DIR")
+		{
+			let staged = PathBuf::from(dir).join("../.inputs").join(self.sha256);
+			if staged.is_dir() {
+				return Ok(staged);
+			}
+		}
 		let cache = match std::env::var_os("XDG_CACHE_HOME") {
 			Some(dir) if !dir.is_empty() => PathBuf::from(dir),
 			_ => std::env::home_dir()
