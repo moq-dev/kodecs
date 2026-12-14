@@ -11,13 +11,21 @@ keeps output bit-exact and every proof passing, and reports its effect.
 
 - No fixed bar (maintainer, 2026-11-28): ffmpeg is the number to beat, and
   OpenH264 is the comparison for what kodecs-h264 replaces.
+- Decided 2026-12-14 (maintainer, `/quest-run`, pre-start advice): ✅ reorder
+  the next steps around current profiles (deblocking setup, per-macroblock
+  clearing, and Baseline CAVLC linear lookup before further hand-written SIMD),
+  prefer safe SIMD where possible respecting the Verus freeze outside `mc.rs`
+  and existing encoder/proof contracts, and drop AVX-512 and SVE2 from scope,
+  superseding the 2026-11-28 `Kernels` line's AVX-512 and SVE2 targets in
+  [kodecs-h264/README.md](/quest/m1/kodecs-h264/README.md) (rejected: keeping
+  the earlier kernel-first order and AVX-512/SVE2 targets). Preserve bit-exact
+  comparisons, separately landed measured steps, and the end goal.
 - Where the incumbents leave room, to check against profiles before relying on
   it: OpenH264's decoder kernels are mostly SSE2 and SSSE3 with little AVX2 and
-  no AVX-512, and its NEON is basic; ffmpeg's H.264 kernels are mostly SSE2-era
-  too. Recommended order: AVX2 and NEON for motion compensation, inverse
-  transforms, and deblocking first, then AVX-512 where a host has it, then
-  SVE2. Vectorize independent lines or planes. Keep adjacent edges ordered
-  because a strong edge can change q2, the next edge's p1.
+  its NEON is basic; ffmpeg's H.264 kernels are mostly SSE2-era too. Focus
+  SIMD on AVX2/SSE2 (x86_64) and NEON (arm64). Vectorize independent lines or
+  planes; keep adjacent edges ordered because a strong edge can change q2, the
+  next edge's p1.
 - Where [moq-dev/kodecs#202](https://github.com/moq-dev/kodecs/pull/202) left it
   (Apple M4, one core, swole wall time per 60-frame clip): kodecs-h264 runs 1.3
   (CAWP1_TOSHIBA_E, 132 ms against 99) to 2.3 (x264 Baseline 720p, 136 ms against
@@ -53,22 +61,39 @@ keeps output bit-exact and every proof passing, and reports its effect.
   7.6%. Profile again before choosing the next step. Keep using the scalar
   line filter as an independent check. The kernel sets select luma motion
   compensation only, so any new SIMD variant needs its own forced comparison.
-- Next, measure byte-wise NEON and AVX2 deblocking against the vectorized
-  Rust, then chroma motion compensation, CABAC residual decoding and the
-  4x4 inverse transform. Keep using the per-kernel benches and the whole
-  and packetized clip benches. Compare every enabled set bit for bit.
+- Profile-driven order next, landing each measured step separately and
+  re-profiling before moving on:
+  1. Deblocking row/edge setup (8.7% of simulated cycles on x86_64 Main 720p).
+  2. Per-macroblock state and memory clearing (8.1%).
+  3. CAVLC linear VLC lookup (`cavlc::vlc`) on Baseline clips (verify its
+     Baseline profile share first, since the numbers above are from Main
+     720p/CABAC). Updating the proof obligations of already-verified functions
+     in `kodecs-h264/src/decode/cavlc.rs` stays within the Verus freeze; keep
+     `just verify` passing.
+  4. Hot kernels: prefer safe SIMD / vectorized Rust where possible, measuring
+     byte-wise NEON or AVX2 against portable Rust for deblocking, chroma motion
+     compensation (7.6%), CABAC residual decoding, and the 4x4 inverse
+     transform. Respect the [Verus freeze](/quest/m1/kodecs-h264/README.md)
+     outside `mc.rs`: do not add new raw-pointer `unsafe` kernel call contracts
+     outside `mc.rs`; value-level `#[target_feature]` intrinsics operating on
+     arrays/slices (like `deblock.rs`'s existing byte transpose) are allowed
+     when tests force each variant and compare it bit for bit with its scalar
+     twin. Keep the `kernels` fuzz target for the luma motion compensation
+     filters and blend in `mc::Kernels`.
+     Preserve every `crate::decode` contract `kodecs-h264/src/encode` imports
+     (notably `tables` for CAVLC, `deblock`, `mc`, `state::Mbs`, and
+     `transform`). Keep using the per-kernel benches and the whole and
+     packetized clip benches, and compare every enabled set bit for bit.
 - Beyond kernels: CABAC residual decoding for high-bitrate streams, fewer
   branches in macroblock-type dispatch, and prefetching reference blocks a
   macroblock ahead. Check the profile before changing the pipeline for
   lookahead. Motion vectors become available just before prediction and
   partial input must still retry at most one macroblock.
-- Find an AVX-512 host with `every-host` before that step; the planning host
-  has none.
 - Recommended: no frame threading (see the [epic](/quest/m1/kodecs-h264/decoder/README.md)).
   Slice threading only if real live streams carry multiple slices, which
   low-latency encoders often do.
 
 ## Hosts
 
-- linux - x86_64 kernels (AVX2, AVX-512)
+- linux - x86_64 kernels (AVX2)
 - macos - arm64 kernels (NEON)

@@ -10,6 +10,9 @@
 //!
 //! 1.6.1 is also built as plain `./configure` builds it, with SIMD intrinsics, runtime CPU
 //! detection, and the compiler's own contraction, so the benchmarks time libopus as it ships.
+//! Where that contraction fuses scalar code too, 1.6.1 is built a third time with it but
+//! without SIMD, so the SIMD build's encodes compare against a reference that rounds as it does
+//! outside its kernels.
 //!
 //! Shared libraries, loaded at runtime, let every build's identical symbols share one process.
 
@@ -33,14 +36,19 @@ fn main() {
 		("DISABLE_DEBUG_FLOAT", "1"),
 	];
 	let src = inputs.unpacked("libopus-1.6.1");
-	let mut builds = vec![("opus-1.6.1", "LIBOPUS_1_6_1", false)];
+	let mut builds = vec![("opus-1.6.1", "LIBOPUS_1_6_1", Flavor::Scalar)];
 	println!("cargo::rustc-check-cfg=cfg(libopus_simd)");
+	println!("cargo::rustc-check-cfg=cfg(libopus_contracted)");
 	if target.has_simd() {
-		builds.push(("opus-1.6.1-simd", "LIBOPUS_1_6_1_SIMD", true));
+		builds.push(("opus-1.6.1-simd", "LIBOPUS_1_6_1_SIMD", Flavor::Simd));
 		println!("cargo::rustc-cfg=libopus_simd");
+		if target.contracts_scalar() {
+			builds.push(("opus-1.6.1-contracted", "LIBOPUS_1_6_1_CONTRACTED", Flavor::Contracted));
+			println!("cargo::rustc-cfg=libopus_contracted");
+		}
 	}
-	for (name, var, simd) in builds {
-		let library = target.libopus(&src, &out.join(name), name, "1.6.1", &extra, simd);
+	for (name, var, flavor) in builds {
+		let library = target.libopus(&src, &out.join(name), name, "1.6.1", &extra, flavor);
 		println!("cargo:rustc-env={var}={}", library.display());
 	}
 
@@ -128,6 +136,17 @@ fn cache_dir() -> PathBuf {
 	base.join("kodecs")
 }
 
+/// How a libopus build rounds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flavor {
+	/// Without SIMD or floating-point contraction, as kodecs-opus's scalar port runs.
+	Scalar,
+	/// Without SIMD, contracting as the compiler does by default, as [`Flavor::Simd`] does.
+	Contracted,
+	/// With SIMD, as `./configure` builds it by default.
+	Simd,
+}
+
 /// Sources compiled with flags of their own: make variables, then the flags for GCC and Clang,
 /// then those for MSVC.
 type Group = (
@@ -189,8 +208,7 @@ impl Target {
 	}
 
 	/// Build release `version`'s tarball, unpacked at `src`, into shared library `name` under
-	/// `out`, with `extra` defines on top of those every release takes, and with SIMD as
-	/// configure enables it by default when `simd`.
+	/// `out`, with `extra` defines on top of those every release takes, as `flavor`.
 	fn libopus(
 		&self,
 		src: &Path,
@@ -198,10 +216,10 @@ impl Target {
 		name: &str,
 		version: &str,
 		extra: &[(&str, &str)],
-		simd: bool,
+		flavor: Flavor,
 	) -> PathBuf {
 		let obj = out.join("obj");
-		let mut build = self.build(&obj, !simd);
+		let mut build = self.build(&obj, flavor == Flavor::Scalar);
 		// The SIMD sources include headers by paths relative to the top directory, and the
 		// AArch64 ones `silk/fixed`'s, as the Makefile's include path allows.
 		build.include(src);
@@ -229,7 +247,11 @@ impl Target {
 		for (name, value) in extra {
 			build.define(name, *value);
 		}
-		let groups = if simd { self.simd(&mut build) } else { &[] };
+		let groups = if flavor == Flavor::Simd {
+			self.simd(&mut build)
+		} else {
+			&[]
+		};
 		let base = build.clone();
 		// The float build's sources, as the release's Makefile.am lists them without SIMD.
 		for (file, var) in [
@@ -296,6 +318,14 @@ impl Target {
 			"aarch64" => self.linux || self.apple || self.msvc,
 			_ => false,
 		}
+	}
+
+	/// Whether the compiler's default contraction fuses scalar float code, which only a baseline
+	/// instruction set with fused multiply-add allows: AArch64's under GCC or Clang. MSVC
+	/// contracts nothing under `/fp:precise`, and x86-64 has FMA only in the AVX2 kernels, which
+	/// are SIMD.
+	fn contracts_scalar(&self) -> bool {
+		self.arch == "aarch64" && !self.msvc
 	}
 
 	/// Defines what `./configure` enables by default for the target's SIMD, returning the

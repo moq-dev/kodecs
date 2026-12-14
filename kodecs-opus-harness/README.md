@@ -26,7 +26,11 @@ libopus 1.6.1 by each one's `Oracle`, a tier of two:
 
 `tests/decode.rs`, `tests/vectors.rs`, and `tests/encode.rs` run on `Implementation::CHECKED`,
 including C libopus with SIMD where available. That build reaches at least 132 dB decoding,
-20 dB concealing, and 32 dB comparing its decoded encodes against the reference's. The other
+20 dB concealing, and 27 dB comparing its decoded encodes against the reference's. On AArch64
+under GCC or Clang, which fuse scalar multiply-adds too, its SILK and hybrid encodes instead compare
+against `libopus-1.6.1-contracted`, which they match exactly: against the reference, contraction
+alone moves SILK's discrete decisions, leaving decodes 3 to 8 dB apart, as far as white noise
+60 dB below the input moves them. The other
 suites check errors, controls, latches, and random packets on the exact tiers alone.
 
 A kernel that rounds differently moves `kodecs-opus` from `EXACT` to `Close`, where these
@@ -100,7 +104,10 @@ scalar port runs, and without floating-point contraction, which Rust never does.
 1.6.1 a second time as plain `./configure` does, with SIMD intrinsics (x86-64's SSE4.1 and
 AVX2 chosen at runtime, AArch64's NEON) and the compiler's own contraction, on x86-64 and on
 AArch64 Linux, Apple platforms, and Windows with MSVC; other targets build and check only the
-scalar library. The harness loads each shared library at runtime, so every build shares one
+scalar library. On AArch64 with GCC or Clang, whose default contraction fuses scalar code too
+(x86-64's baseline has no fused multiply-add, and MSVC contracts nothing), it builds 1.6.1 a
+third time without SIMD but with that contraction, `libopus-1.6.1-contracted`, which the
+benchmarks skip. The harness loads each shared library at runtime, so every build shares one
 process.
 
 The tarballs and RFC 8251's vectors are pinned by SHA-256 in [`/inputs.txt`](../inputs.txt).

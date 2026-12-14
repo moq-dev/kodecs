@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.4.2...kodecs-vaapi-v0.5.0) - 2026-12-14
+
+### Added
+
+- expand nightly fuzz targets across codecs, protocols, and FFI parsers ([#286](https://github.com/moq-dev/kodecs/pull/286))
+- *(kodecs-h265)* [**breaking**] bound parsing with byte budgets and level limits, and take kodecs-h264's syntax alone ([#255](https://github.com/moq-dev/kodecs/pull/255))
+
+### Fixed
+
+- *(kodecs-vaapi)* [**breaking**] return the pictures due with a failed access unit ([#320](https://github.com/moq-dev/kodecs/pull/320))
+- *(kodecs-vaapi)* [**breaking**] soundness, leaks, and an offline VaApi mock ([#254](https://github.com/moq-dev/kodecs/pull/254))
+
+### Other
+
+- Model-check kodecs-vaapi H.264 and H.265 DPBs with klaw::history ([#310](https://github.com/moq-dev/kodecs/pull/310))
+- *(kodecs-vaapi)* pass the DRM PRIME 2 descriptor straight to libva ([#306](https://github.com/moq-dev/kodecs/pull/306))
+- audit crate guides, downstream use and rustdoc coverage ([#289](https://github.com/moq-dev/kodecs/pull/289))
+- add Nightly Miri, ASan/LSan, semver checks, and bindgen layout assertions ([#288](https://github.com/moq-dev/kodecs/pull/288))
+
 ### Changed
 
 - **Breaking:** `OpenDrmDisplayError::LibvaUnavailable` carries a `LoadError` naming the file or symbol the loader could not find, rather than a `&'static str`. A libva missing any symbol the crate calls now fails to load instead of panicking on the first call to it. See [MIGRATE.md](MIGRATE.md).

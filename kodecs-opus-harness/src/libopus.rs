@@ -2,7 +2,8 @@
 //!
 //! The build script compiles each release into a shared library without SIMD or runtime CPU
 //! detection, matching kodecs-opus's scalar port, and again with them, as it ships, for the
-//! benchmarks. Loading at runtime, each into its own namespace, lets every build run beside the
+//! benchmarks. Where the compiler's default contraction fuses scalar code, it builds one more
+//! without SIMD but with that contraction, the reference for the SIMD build's encodes. Loading at runtime, each into its own namespace, lets every build run beside the
 //! others in one process.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -39,6 +40,10 @@ pub enum Build {
 	/// As `./configure` builds it by default, with SIMD and runtime CPU detection.
 	#[cfg(libopus_simd)]
 	Simd,
+	/// Without SIMD, contracting floating-point as [`Build::Simd`] does, where that fuses
+	/// scalar code.
+	#[cfg(libopus_contracted)]
+	Contracted,
 }
 
 /// One C libopus build's entry points.
@@ -70,10 +75,14 @@ impl Library {
 		static V1_6_1: OnceLock<Library> = OnceLock::new();
 		#[cfg(libopus_simd)]
 		static V1_6_1_SIMD: OnceLock<Library> = OnceLock::new();
+		#[cfg(libopus_contracted)]
+		static V1_6_1_CONTRACTED: OnceLock<Library> = OnceLock::new();
 		let (cell, path) = match (version, build) {
 			(Version::V1_6_1, Build::Scalar) => (&V1_6_1, env!("LIBOPUS_1_6_1")),
 			#[cfg(libopus_simd)]
 			(Version::V1_6_1, Build::Simd) => (&V1_6_1_SIMD, env!("LIBOPUS_1_6_1_SIMD")),
+			#[cfg(libopus_contracted)]
+			(Version::V1_6_1, Build::Contracted) => (&V1_6_1_CONTRACTED, env!("LIBOPUS_1_6_1_CONTRACTED")),
 		};
 		cell.get_or_init(|| {
 			// SAFETY: libopus's initializers only set up its own static tables.

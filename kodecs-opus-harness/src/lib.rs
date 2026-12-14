@@ -130,6 +130,13 @@ pub enum Implementation {
 	/// script knows.
 	#[cfg(libopus_simd)]
 	LibopusSimd(Version),
+	/// C libopus without SIMD, contracting floating-point as the compiler does by default and
+	/// as [`Self::LibopusSimd`] does outside its kernels, which only differs from
+	/// [`Self::Libopus`] where the baseline instruction set fuses multiply-adds: AArch64 under
+	/// GCC or Clang. There SILK's discrete analysis decisions amplify the fused rounding, so
+	/// [`Self::LibopusSimd`]'s SILK and hybrid encodes are compared against this build's.
+	#[cfg(libopus_contracted)]
+	LibopusContracted(Version),
 }
 
 impl Implementation {
@@ -140,6 +147,8 @@ impl Implementation {
 		Self::Libopus(Version::V1_6_1),
 		#[cfg(libopus_simd)]
 		Self::LibopusSimd(Version::V1_6_1),
+		#[cfg(libopus_contracted)]
+		Self::LibopusContracted(Version::V1_6_1),
 	];
 
 	/// The kodecs-opus tiers that match C libopus without SIMD bit for bit, which every
@@ -149,7 +158,8 @@ impl Implementation {
 
 	/// Every implementation the stream and vector suites check against C libopus without SIMD,
 	/// each by its [`Oracle`]: both kodecs-opus tiers, and C libopus with SIMD, whose rounding
-	/// shows the [`Oracle::Close`] bounds hold for real SIMD.
+	/// shows the [`Oracle::Close`] bounds hold for real SIMD (its encodes against the baselines
+	/// [`Oracle::MIN_ENCODE_SNR`] names).
 	pub const CHECKED: &[Self] = &[
 		Self::KodecsOpus,
 		Self::KodecsOpusScalar,
@@ -173,6 +183,8 @@ impl Implementation {
 			Self::Libopus(version) => Some(libopus::Library::load(version, libopus::Build::Scalar)),
 			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => Some(libopus::Library::load(version, libopus::Build::Simd)),
+			#[cfg(libopus_contracted)]
+			Self::LibopusContracted(version) => Some(libopus::Library::load(version, libopus::Build::Contracted)),
 		}
 	}
 
@@ -215,6 +227,8 @@ impl fmt::Display for Implementation {
 			Self::Libopus(version) => write!(f, "libopus-{version}"),
 			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => write!(f, "libopus-{version}-simd"),
+			#[cfg(libopus_contracted)]
+			Self::LibopusContracted(version) => write!(f, "libopus-{version}-contracted"),
 		}
 	}
 }
@@ -302,8 +316,12 @@ pub enum Oracle {
 	/// The bounds sit below what C libopus's own SIMD build reaches against its scalar one
 	/// (`Implementation::LibopusSimd`, which the suites check alongside): above 132 dB
 	/// decoding streams and 141 dB decoding RFC 8251's vectors, 20 dB concealing, whose pitch
-	/// search makes discrete choices from rounded correlations, and above 32 dB between the
-	/// decodes of its encodes, whose rate and mode decisions diverge in the same way.
+	/// search makes discrete choices from rounded correlations, and above 27 dB between the
+	/// decodes of its encodes, whose rate and mode decisions diverge in the same way. On
+	/// AArch64 under GCC or Clang its SILK and hybrid encodes compare against
+	/// `Implementation::LibopusContracted` instead, which they match exactly, since there the
+	/// compiler's fused multiply-adds move SILK's decisions as far as a degraded encode would;
+	/// there no real SIMD calibrates the SILK and hybrid encode bound.
 	Close,
 }
 
@@ -312,7 +330,9 @@ impl Oracle {
 	pub const MIN_SNR: f64 = 120.0;
 	/// The least SNR, in dB, of a close decode that concealed lost packets.
 	pub const MIN_CONCEALED_SNR: f64 = 15.0;
-	/// The least SNR, in dB, between the decodes of a close encode and the reference's.
+	/// The least SNR, in dB, between the decodes of a close encode and each baseline's: the
+	/// reference's, or for `Implementation::LibopusSimd`'s SILK and hybrid encodes,
+	/// `Implementation::LibopusContracted`'s where it is built.
 	pub const MIN_ENCODE_SNR: f64 = 25.0;
 	/// The most a close encode's size may stray from the reference's, as a fraction.
 	pub const MAX_SIZE_RATIO: f64 = 0.01;

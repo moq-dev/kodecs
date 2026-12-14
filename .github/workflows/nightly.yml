@@ -1,8 +1,6 @@
 name: Nightly
 
-# Tests and benchmarks that need a runner to themselves, plus the Windows
-# build the merge queue does not cover. Nothing waits on this workflow, so it
-# uses GitHub's hosted runners (kodecs is public).
+# Reference decoders use public-async on upstream main. All other jobs stay hosted.
 on:
   schedule:
     - cron: "0 7 * * *"
@@ -171,7 +169,7 @@ jobs:
 
   reference:
     name: Reference decoders
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-latest' }}
     if: github.repository == 'moq-dev/kodecs'
     timeout-minutes: 60
     # id-token: write is for setup-mbx.
@@ -179,8 +177,6 @@ jobs:
       contents: read
       id-token: write
     steps:
-      # A scheduled run on main may come out an mbx cache writer, which needs Git history to
-      # seed a new Cargo.lock's task manifest.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -188,6 +184,7 @@ jobs:
           filter: blob:none
 
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        if: runner.environment != 'self-hosted'
         with:
           extra_nix_config: |
             accept-flake-config = true
@@ -204,15 +201,47 @@ jobs:
             inputs-v2-${{ runner.os }}-
             inputs-${{ runner.os }}-
 
-      # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
-      # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
-      # dev shell's shellHook puts the shim back ahead of its own Cargo. It comes after the
-      # steps that only fetch, so they never see the key.
       - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
-        # Once ci-public-async moves main's runs to a self-hosted runner, it exports its own remote.
         if: runner.environment != 'self-hosted'
         with:
           auth: oidc
+
+      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+        if: runner.environment == 'self-hosted'
+        id: mbx
+        with:
+          backend: remote
+
+      # Discard workspace outputs across mbx upgrades. The guest manages shared cache eviction.
+      - name: Prepare the cache
+        if: runner.environment == 'self-hosted'
+        env:
+          VERSION: ${{ steps.mbx.outputs.mbx-version }}
+        run: |
+          : "${VERSION:?the mbx action reported no version}"
+          stamp="$HOME/.cache/mbx-versions$RUNNER_WORKSPACE"
+          if [ "$(cat "$stamp" 2>/dev/null)" != "$VERSION" ]; then
+            mbx clean --under "$RUNNER_WORKSPACE"
+            mkdir -p "${stamp%/*}"
+            printf '%s\n' "$VERSION" > "$stamp"
+          fi
+          auto=$(env -i HOME="$HOME" PATH="$PATH" mbx settings get gc.auto)
+          if [ "$auto" != "false" ]; then
+            echo "::error::the runner's global mbx config must set gc.auto = false, but it reads '$auto'"
+            exit 1
+          fi
+
+      # The shim is the only thing routing Cargo through mbx; flake.nix puts it
+      # in front of the dev shell's toolchain once `mbx setup` installs it.
+      - name: Cargo shim
+        if: runner.environment == 'self-hosted'
+        run: |
+          mbx setup --yes
+          shim=$(mbx setup --status 2>/dev/null | sed -n '1s/.*: //p' || true)
+          if [ ! -e "$shim" ]; then
+            echo "::error::mbx setup installed no Cargo shim: $(mbx setup --status 2>&1)"
+            exit 1
+          fi
 
       # kodecs-h264-reference binds OpenH264 and libavcodec, so the merge queue only
       # lints it; this is where a change that breaks its tests shows up.
@@ -412,7 +441,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/shims/unzip"
           echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
 
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: just@1.59.0,cargo-shear@1.14.1,cargo-sort@2.1.5
 
@@ -423,8 +452,8 @@ jobs:
       # release asset's SHA256SUMS entry.
       - name: Install quest
         env:
-          QUEST_TAG: v0.39.12
-          QUEST_SHA256: 711ec9fee2f031293d896fc40d2c50ac1d302422e41cdd4a64ed5f05fe9d087d
+          QUEST_TAG: v0.39.14
+          QUEST_SHA256: 8ebaf5f332debfe470240ef335fe6e1b865b9dba20fbf02d41cacf02a07f9dc9
         run: |
           tag_rev=$(git ls-remote https://github.com/kixel-ai/quest "refs/tags/$QUEST_TAG" "refs/tags/$QUEST_TAG^{}" | tail -1 | cut -f1)
           lock_rev=$(jq -r '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
