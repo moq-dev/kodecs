@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.2.2...kodecs-alsa-v0.2.3) - 2026-12-14
+
+### Other
+
+- *(kodecs-alsa)* document every public export ([#296](https://github.com/moq-dev/kodecs/pull/296))
+- audit crate guides, downstream use and rustdoc coverage ([#289](https://github.com/moq-dev/kodecs/pull/289))
+- add Nightly Miri, ASan/LSan, semver checks, and bindgen layout assertions ([#288](https://github.com/moq-dev/kodecs/pull/288))
+
 ## [0.2.2](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.2.1...kodecs-alsa-v0.2.2) - 2026-12-13
 
 ### Other

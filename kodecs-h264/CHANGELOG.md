@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.4.2...kodecs-h264-v0.5.0) - 2026-12-14
+
+### Added
+
+- *(kodecs-h264)* [**breaking**] rate control to a target bitrate ([#275](https://github.com/moq-dev/kodecs/pull/275))
+- *(kodecs-h265)* [**breaking**] bound parsing with byte budgets and level limits, and take kodecs-h264's syntax alone ([#255](https://github.com/moq-dev/kodecs/pull/255))
+- *(kodecs-h264)* [**breaking**] encode P frames between requested key frames ([#252](https://github.com/moq-dev/kodecs/pull/252))
+
+### Other
+
+- *(kodecs-h264)* lint the decoder without the encoder ([#317](https://github.com/moq-dev/kodecs/pull/317))
+- bump swole to 0.2 for fused test lints and parallel bench checks ([#316](https://github.com/moq-dev/kodecs/pull/316))
+- *(h264)* share chroma deblocking setup and simplify edge filters ([#303](https://github.com/moq-dev/kodecs/pull/303))
+- *(kodecs-h264)* simplify kernel dispatch and refresh the code audit ([#302](https://github.com/moq-dev/kodecs/pull/302))
+- Upgrade the H.264 proof toolchain for derived trait checks ([#295](https://github.com/moq-dev/kodecs/pull/295))
+- *(test)* run the workspace's tests concurrently with swole test ([#281](https://github.com/moq-dev/kodecs/pull/281))
+- *(h264)* precompute deblocking limits and write vertical chroma pairs directly ([#287](https://github.com/moq-dev/kodecs/pull/287))
+- *(h264)* vectorize strong deblocking and batch coded-block checks ([#276](https://github.com/moq-dev/kodecs/pull/276))
+- *(kodecs-h264)* check every kernel set on the conformance streams, add per-kernel benchmarks ([#265](https://github.com/moq-dev/kodecs/pull/265))
+
 ## [0.4.2](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.4.1...kodecs-h264-v0.4.2) - 2026-12-13
 
 ### Fixed

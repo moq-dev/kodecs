@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.9...kodecs-opus-v0.2.0) - 2026-12-14
+
+### Added
+
+- *(kodecs-opus)* two-tier SIMD oracle, kernel microbenches, and encoder scratch fixes ([#285](https://github.com/moq-dev/kodecs/pull/285))
+- *(kodecs-opus)* [**breaking**] fix edge-case panics and energy latch, drop dead features, check final_range ([#250](https://github.com/moq-dev/kodecs/pull/250))
+
+### Other
+
+- Close kodecs-opus's downsampled hybrid decode gap ([#335](https://github.com/moq-dev/kodecs/pull/335))
+- bump swole to 0.2 for fused test lints and parallel bench checks ([#316](https://github.com/moq-dev/kodecs/pull/316))
+- *(kodecs-opus)* stop zeroing per-frame decode buffers ([#271](https://github.com/moq-dev/kodecs/pull/271))
+- *(kodecs-opus)* stop decode zeroing and allocating per packet ([#268](https://github.com/moq-dev/kodecs/pull/268))
+
 ## [0.1.9](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.8...kodecs-opus-v0.1.9) - 2026-12-13
 
 ### Other

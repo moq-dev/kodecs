@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.4.1...kodecs-nvenc-v0.5.0) - 2026-12-14
+
+### Fixed
+
+- *(kodecs-nvenc)* [**breaking**] make every NVENC enum an integer newtype ([#273](https://github.com/moq-dev/kodecs/pull/273))
+- *(kodecs-nvenc)* [**breaking**] close NVENC soundness, held-buffer, and retune drift bugs ([#257](https://github.com/moq-dev/kodecs/pull/257))
+
+### Other
+
+- *(kodecs-h264)* simplify kernel dispatch and refresh the code audit ([#302](https://github.com/moq-dev/kodecs/pull/302))
+- audit crate guides, downstream use and rustdoc coverage ([#289](https://github.com/moq-dev/kodecs/pull/289))
+- add Nightly Miri, ASan/LSan, semver checks, and bindgen layout assertions ([#288](https://github.com/moq-dev/kodecs/pull/288))
+- Run the H.264 harness's NVENC clips encode on WSL2 ([#283](https://github.com/moq-dev/kodecs/pull/283))
+
 ### Changed
 
 - **Breaking:** `Session::encode_picture` returns `Ok(None)` when the driver holds a picture for
