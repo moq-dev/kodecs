@@ -24,7 +24,7 @@ use crate::{
 	Instant,
 	caller::{ConclusionStep, ConclusionWait, Connect, InductionStep, InductionWait},
 	connection::{Connection, ConnectionSettings, DuplexConnection},
-	listener::{AccessControlResponse, Action, Input, MultiplexListener, NextInputContext},
+	listener::{AccessControlResponse, Action, Input, MultiplexListener, NextInputContext, SessionId},
 	options::{MAX_LATENCY, PacketCount, PacketSize},
 	packet::{
 		Acknowledgement, CompressedLossList, ControlPacket, ControlTypes, DataEncryption, DataPacket, MsgNumber,
@@ -231,62 +231,61 @@ pub fn listener(data: &[u8]) -> bool {
 	let encrypted = settings.key_settings.as_ref().map(|keys| keys.direction);
 	let mut now = start();
 	let mut listener = MultiplexListener::new(now, server(), settings, &mut seeded());
-	let mut peers: HashMap<SocketAddr, Peer> = HashMap::new();
+	let mut driver = Driver::default();
 	let mut opened = false;
 	for record in records(input) {
 		now = now.saturating_add(record.gap);
 		let from = SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(record.port) % PEERS));
 		let mut datagram = record.bytes.to_vec();
 		if flags & ADAPT != 0
-			&& let Some(peer) = peers.get(&from)
+			&& let Some(peer) = driver.peers.get(&from)
 		{
 			adapt(&mut datagram, peer.socket, peer.cookie);
 		}
 		if let Ok(packet) = Packet::parse(&mut &datagram[..], false) {
 			handle(
 				&mut listener,
-				&mut peers,
+				&mut driver,
 				now,
 				Input::Packet(Ok((packet, from))),
 				&mut Vec::new(),
 			);
 		}
-		handle(&mut listener, &mut peers, now, Input::Timer, &mut Vec::new());
-		for peer in peers.values_mut() {
-			if let Some(connection) = &mut peer.connection {
-				opened = true;
-				drive(connection, now, encrypted);
-			}
-		}
+		handle(&mut listener, &mut driver, now, Input::Timer, &mut Vec::new());
+		// Idle routes expire without a DropConnection action.
+		driver.connections.retain(|_, connection| {
+			opened = true;
+			drive(connection, now, encrypted);
+			connection.is_open()
+		});
 		listener.assert_bounded(now);
 	}
 	opened
 }
 
-/// What a listener told one peer address, and the connection it opened there.
+#[derive(Default)]
+struct Driver {
+	peers: HashMap<SocketAddr, Peer>,
+	connections: HashMap<SessionId, DuplexConnection>,
+}
+
+/// What the most recent caller at an address learned from the listener.
 #[derive(Default)]
 struct Peer {
 	cookie: Option<[u8; 4]>,
 	socket: Option<SocketId>,
-	connection: Option<DuplexConnection>,
 }
 
 /// Hand `input` to the listener and carry out every action it asks for, as a driver would,
 /// adding every packet it sends to `sent`.
-fn handle(
-	listener: &mut MultiplexListener,
-	peers: &mut HashMap<SocketAddr, Peer>,
-	now: Instant,
-	input: Input,
-	sent: &mut Vec<Packet>,
-) {
+fn handle(listener: &mut MultiplexListener, driver: &mut Driver, now: Instant, input: Input, sent: &mut Vec<Packet>) {
 	let mut input = input;
 	loop {
 		let action = listener.handle_input(now, input);
 		let next = NextInputContext::for_action(&action);
 		let result = match action {
 			Action::SendPacket((packet, to)) => {
-				let peer = peers.entry(to).or_default();
+				let peer = driver.peers.entry(to).or_default();
 				let bytes = wire(&packet);
 				// What a caller learns from the listener's handshake responses.
 				if bytes.len() >= 48 && bytes[..2] == [0x80, 0] {
@@ -319,29 +318,24 @@ fn handle(
 			}
 			Action::OpenConnection(session, opening) => {
 				let (packet, connection) = *opening;
-				let peer = peers.entry(session.0).or_default();
+				let peer = driver.peers.entry(session.0).or_default();
 				if let Some((packet, _)) = packet {
 					wire(&packet);
 					sent.push(packet);
 				}
 				peer.socket = Some(connection.settings.local_sockid);
-				peer.connection = Some(DuplexConnection::new(connection));
+				driver.connections.insert(session, DuplexConnection::new(connection));
 				Ok(())
 			}
-			Action::DelegatePacket(session, packet) => match peers.get_mut(&session.0) {
-				Some(Peer {
-					connection: Some(connection),
-					..
-				}) => {
+			Action::DelegatePacket(session, packet) => match driver.connections.get_mut(&session) {
+				Some(connection) => {
 					connection.handle_packet_input(now, Ok(packet));
 					Ok(())
 				}
-				_ => Err(()),
+				None => Err(()),
 			},
 			Action::DropConnection(session) => {
-				if let Some(peer) = peers.get_mut(&session.0) {
-					peer.connection = None;
-				}
+				driver.connections.remove(&session);
 				Ok(())
 			}
 			Action::UpdateStatistics(_) => Ok(()),
@@ -956,7 +950,7 @@ fn caller_session(flags: u8, encrypted: Option<MediaDirection>) -> Vec<u8> {
 	let mut data = vec![flags];
 	let (mut run, induction) = CallerRun::new(flags);
 	let mut listener = MultiplexListener::new(run.now, server(), init_settings(encrypted), &mut seeded());
-	let mut peers = HashMap::new();
+	let mut driver = Driver::default();
 	let mut to_listener = vec![induction];
 	for _ in 0..100 {
 		let now = run.now.saturating_add(TICK);
@@ -964,18 +958,14 @@ fn caller_session(flags: u8, encrypted: Option<MediaDirection>) -> Vec<u8> {
 		for packet in mem::take(&mut to_listener) {
 			handle(
 				&mut listener,
-				&mut peers,
+				&mut driver,
 				now,
 				Input::Packet(Ok((packet, peer()))),
 				&mut sent,
 			);
 		}
-		handle(&mut listener, &mut peers, now, Input::Timer, &mut sent);
-		if let Some(Peer {
-			connection: Some(connection),
-			..
-		}) = peers.get_mut(&peer())
-		{
+		handle(&mut listener, &mut driver, now, Input::Timer, &mut sent);
+		for connection in driver.connections.values_mut() {
 			if encrypted == Some(MediaDirection::Send) {
 				connection.handle_data_input(now, Some((now, PEER_PAYLOAD)));
 			}

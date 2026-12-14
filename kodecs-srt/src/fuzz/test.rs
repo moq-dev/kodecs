@@ -115,3 +115,61 @@ fn regressions() {
 		}
 	}
 }
+
+#[test]
+fn restart_keeps_both_connections() {
+	let now = start();
+	let mut listener = MultiplexListener::new(now, server(), ConnInitSettings::default(), &mut seeded());
+	let mut driver = Driver::default();
+	let mut send = |driver: &mut Driver, packet| {
+		handle(
+			&mut listener,
+			driver,
+			now,
+			Input::Packet(Ok((packet, peer()))),
+			&mut Vec::new(),
+		);
+	};
+	// Replay the plain induction and conclusion with two different caller socket IDs.
+	let sockets = [1u32, 2].map(|caller| {
+		for record in records(CAPTURES[0].1).filter(|r| r.port == 0).take(2) {
+			let mut bytes = record.bytes.to_vec();
+			bytes[40..44].copy_from_slice(&caller.to_be_bytes());
+			adapt(&mut bytes, None, driver.peers.get(&peer()).and_then(|p| p.cookie));
+			send(&mut driver, Packet::parse(&mut &bytes[..], false).unwrap());
+		}
+		driver.peers[&peer()].socket.unwrap()
+	});
+	assert_ne!(sockets[0], sockets[1]);
+	for dest_sockid in sockets {
+		let packet = Packet::Control(ControlPacket {
+			timestamp: TimeStamp::from_micros(0),
+			dest_sockid,
+			control_type: ControlTypes::KeepAlive,
+		});
+		send(&mut driver, packet);
+	}
+	assert_eq!(driver.connections.len(), 2);
+	for connection in driver.connections.values() {
+		assert_eq!(connection.statistics().rx_all_packets, 1);
+	}
+
+	// A failed delivery tells the listener to drop just the first session.
+	let (&first, _) = driver
+		.connections
+		.iter()
+		.find(|(_, c)| c.settings().local_sockid == sockets[0])
+		.unwrap();
+	handle(
+		&mut listener,
+		&mut driver,
+		now,
+		Input::Failure(crate::listener::ResultOf::DelegatePacket(first)),
+		&mut Vec::new(),
+	);
+	assert_eq!(driver.connections.len(), 1);
+	assert_eq!(
+		driver.connections.values().next().unwrap().settings().local_sockid,
+		sockets[1]
+	);
+}
