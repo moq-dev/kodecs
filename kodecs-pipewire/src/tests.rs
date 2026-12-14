@@ -106,11 +106,12 @@ impl Daemon {
 		std::fs::write(dir.join("pipewire.conf"), CONFIG).unwrap();
 		let mut command = Command::new("pipewire");
 		command
-			// Keep the host's runtime directory, configuration, and session bus out.
+			// Keep the host's runtime directory, configuration, journal, and session bus out.
 			.env("XDG_RUNTIME_DIR", &dir)
 			.env("PIPEWIRE_RUNTIME_DIR", &dir)
 			.env("PIPEWIRE_CONFIG_DIR", &dir)
 			.env("XDG_CONFIG_HOME", &dir)
+			.env("PIPEWIRE_LOG_SYSTEMD", "false")
 			.env_remove("DBUS_SESSION_BUS_ADDRESS")
 			.stdin(Stdio::null())
 			.stdout(Stdio::piped())
