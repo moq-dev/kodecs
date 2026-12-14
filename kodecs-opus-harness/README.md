@@ -26,8 +26,8 @@ libopus 1.6.1 by each one's `Oracle`, a tier of two:
 
 `tests/decode.rs`, `tests/vectors.rs`, and `tests/encode.rs` run on `Implementation::CHECKED`,
 including C libopus with SIMD where available. That build reaches at least 132 dB decoding,
-20 dB concealing, and 27 dB comparing its decoded encodes against the reference's. On AArch64,
-where the compiler fuses scalar multiply-adds too, its SILK and hybrid encodes instead compare
+20 dB concealing, and 27 dB comparing its decoded encodes against the reference's. On AArch64
+under GCC or Clang, which fuse scalar multiply-adds too, its SILK and hybrid encodes instead compare
 against `libopus-1.6.1-contracted`, which they match exactly: against the reference, contraction
 alone moves SILK's discrete decisions, leaving decodes 3 to 8 dB apart, as far as white noise
 60 dB below the input moves them. The other
