@@ -60,6 +60,7 @@
 
         rust-toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
         quest-cli = quest.packages.${system}.default;
+        swole-cli = swole.packages.${system}.default;
 
         # OpenH264, which kodecs-h264-reference loads as a reference decoder, built so the bench
         # holds kodecs-h264 to its SIMD kernels (NASM and AVX2 on x86, NEON on aarch64), at the
@@ -106,8 +107,6 @@
               pkgs.curl
               # `just test` reads cargo's JSON messages to find the kodecs-h264 rlib it checks.
               pkgs.jq
-              # `just test` runs the tests with `swole test`, and `just bench` times the benches.
-              swole.packages.${system}.default
               pkgs.release-plz
             ]
             # kodecs-pipewire's tests start a private `pipewire` daemon.
@@ -272,7 +271,18 @@
           };
         };
 
-        devShells.default = dev-shell [ ];
+        # `just release` (release.yml), keeping mkShell's C toolchain (`cc`) for rustc linking
+        # while omitting `swole` and dev-only tools so every main push avoids building `swole`.
+        devShells.release = pkgs.mkShell {
+          packages = [
+            rust-toolchain
+            pkgs.just
+            pkgs.release-plz
+          ];
+        };
+
+        # `just test` runs tests with `swole test`, and `just bench` times benches with `swole bench`.
+        devShells.default = dev-shell [ swole-cli ];
         # `just interop`'s live peers: FFmpeg for RTMP and SRT, and libsrt's srt-live-transmit.
         # ffmpeg-headless is the build kodecs-h264-reference binds, so it comes from cache.nixos.org.
         devShells.interop = dev-shell [
@@ -283,7 +293,7 @@
         devShells.reference-build = reference-build-shell [ ];
         devShells.reference = reference-shell [ ];
         # The nightly benches every member, kodecs-h264-reference's OpenH264 and FFmpeg included.
-        devShells.bench = reference-shell [ ];
+        devShells.bench = reference-shell [ swole-cli ];
       }
     );
 }
