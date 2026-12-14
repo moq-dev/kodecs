@@ -48,9 +48,11 @@ read-only fixture root to `swole test` while it bridges to `vango test`.
     hits.
   - `kodecs-h264-harness`: resolve `h264-*` inputs in
     `kodecs-h264-harness/src/inputs.rs` from the staged workspace directory
-    (using runtime `CARGO_MANIFEST_DIR`) while keeping `clip-*` and `source-*`
-    reads working against the shared cache for `just reference`, `just bench`,
-    and `just compression`. Keep Windows paths working under `cargo test`.
+    (using runtime `CARGO_MANIFEST_DIR`) while keeping `clip-*`, `source-*`, and
+    unstaged `just reference` (`fetch`) reads working against the shared cache
+    (or staging `h264-*` in `just fetch` as well) for `just reference`,
+    `just bench`, and `just compression`. Keep Windows paths working under
+    `cargo test`.
 - **Move both harnesses into the sandboxed `swole test` pass**:
   - Remove `kodecs-h264-harness` and `kodecs-opus-harness` from `host=(...)` in
     `justfile`'s `test` recipe.

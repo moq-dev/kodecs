@@ -2,11 +2,11 @@
 
 ## Goal
 
-`kodecs-h264-reference`, `kodecs-opus-harness`, and `kodecs-rtmp` declare a
-plain caret `swole` dev-dependency on a release carrying wire protocol
-versioning (`SWOLE_PROTOCOL`) instead of exact `=0.2.0` pins, matching
-`flake.nix`'s pinned `swole` CLI and letting compatible releases pair without
-lockstep version bumps.
+All five benchmark crates (`kodecs-h264-harness`, `kodecs-h264-reference`,
+`kodecs-opus`, `kodecs-opus-harness`, and `kodecs-rtmp`) declare a plain caret
+`swole` dev-dependency on a release carrying wire protocol versioning
+(`SWOLE_PROTOCOL`) instead of exact `=0.2.0` pins, matching `flake.nix`'s pinned
+`swole` CLI and letting compatible releases pair without lockstep version bumps.
 
 ## Plan
 
@@ -18,10 +18,12 @@ bumped the exact pins to `=0.2.0`).
   [kixel-ai/swole#342](https://github.com/kixel-ai/swole/pull/342) and bump
   `flake.lock`.
 - Change `swole = "=0.2.0"` to a plain caret requirement (`swole = "<release>"`)
-  in `kodecs-h264-reference/Cargo.toml`, `kodecs-opus-harness/Cargo.toml`, and
-  `kodecs-rtmp/Cargo.toml`, update `Cargo.lock`, and rewrite the comments in
-  those three manifests and `flake.nix` that explain exact version lockstep
-  (note `kodecs` has no Cargo Dependabot grouping to update).
+  in all five manifests (`kodecs-h264-harness/Cargo.toml`,
+  `kodecs-h264-reference/Cargo.toml`, `kodecs-opus/Cargo.toml`,
+  `kodecs-opus-harness/Cargo.toml`, and `kodecs-rtmp/Cargo.toml`), update
+  `Cargo.lock`, and rewrite the comments in those five manifests and `flake.nix`
+  that explain exact version lockstep (note `kodecs` has no Cargo Dependabot
+  grouping to update).
 - Check `.github/workflows/nightly.yml`'s baseline-skip step: keep skipping
   paired comparison when the baseline predates `SWOLE_PROTOCOL` (e.g. `0.2.0`),
   and update its comment to describe wire protocol compatibility rather than
