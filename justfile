@@ -164,10 +164,10 @@ test: fetch-tests
 	else
 		# Packages Linux's sandbox cannot run, on the host's clock, files, and environment: kodecs-alsa
 		# reads KODECS_LIBASOUND, which the sandbox clears, and its null PCM probes /dev for cards;
-		# kodecs-pipewire's daemon arms real timers and reaches journald; kodecs-v4l reads
-		# /proc/self/maps, which Landlock denies; and the harnesses read the inputs `just fetch`
-		# caches outside the workspace, some tests for seconds, hence the longer bound.
-		host=(kodecs-alsa kodecs-pipewire kodecs-v4l kodecs-h264-harness kodecs-opus-harness)
+		# kodecs-pipewire reads KODECS_LIBPIPEWIRE, spawns a real-time daemon, and creates its
+		# socket directory under /tmp; and the harnesses read the inputs `just fetch` caches outside
+		# the workspace, some tests for seconds, hence the longer bound.
+		host=(kodecs-alsa kodecs-pipewire kodecs-h264-harness kodecs-opus-harness)
 		sandboxed=(--workspace --exclude kodecs-h264-reference)
 		for package in "${host[@]}"; do
 			sandboxed+=(--exclude "$package")
