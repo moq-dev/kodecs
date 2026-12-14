@@ -22,7 +22,8 @@ Three workspace members are for testing and benchmarking only. [`kodecs-h264-har
 [`kodecs-h264-reference`](kodecs-h264-reference) supplies OpenH264, FFmpeg and x264 for comparisons.
 [`kodecs-opus-harness`](kodecs-opus-harness) checks the Rust port against C libopus.
 
-Run inside the Nix dev shell so local tooling matches the merge queue:
+Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on the host and put `quest` on `PATH` before entering the Nix dev shell.
+Run the following commands from the checkout to use the same tools as the merge queue.
 
 ```bash
 nix develop --command just check  # lint, format, and compile checks (outside Windows, just test lints the test targets)
