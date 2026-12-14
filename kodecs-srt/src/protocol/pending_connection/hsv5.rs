@@ -3,6 +3,7 @@
 use std::{
 	cmp::{max, min},
 	net::SocketAddr,
+	sync::Mutex,
 	time::Duration,
 };
 
@@ -187,7 +188,8 @@ pub(super) struct StartedInitiator {
 	cipher: Option<CipherSettings>,
 	settings: ConnInitSettings,
 	streamid: Option<String>,
-	initiate_time: Instant,
+	socket_start_time: Instant,
+	last_sent: Mutex<Instant>,
 }
 
 pub(super) fn start_hsv5_initiation(
@@ -227,12 +229,20 @@ pub(super) fn start_hsv5_initiation(
 			cipher,
 			settings,
 			streamid,
-			initiate_time: now,
+			socket_start_time: now,
+			last_sent: Mutex::new(now),
 		},
 	)
 }
 
 impl StartedInitiator {
+	/// Restart the RTT sample while keeping the caller's clock anchored at the first send.
+	pub(super) fn retransmit(&self, now: Instant) -> Duration {
+		let mut sent = self.last_sent.lock().unwrap();
+		*sent = (*sent).max(now);
+		now - self.socket_start_time
+	}
+
 	/// Whether the listener's response keys the connection as this side asked: it echoes the
 	/// key material sent, or carries none when none was.
 	pub(super) fn accepts_key_material(&self, response: &HandshakeVsInfo) -> bool {
@@ -277,8 +287,8 @@ impl StartedInitiator {
 		}
 		let settings = ConnectionSettings {
 			remote: from,
-			rtt: now - self.initiate_time,
-			socket_start_time: self.initiate_time,
+			rtt: now - self.last_sent.into_inner().unwrap(),
+			socket_start_time: self.socket_start_time,
 			init_seq_num: response.init_seq_num,
 			remote_sockid: response.socket_id,
 			stream_id: self.streamid,

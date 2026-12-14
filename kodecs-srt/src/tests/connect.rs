@@ -202,8 +202,9 @@ fn precise_ts0() {
 		start,
 	);
 
-	// The caller times its induction round trip.
-	assert_eq!(a.settings().rtt, rtt2 * 2);
+	// The reply at 2 s identifies no particular attempt. It arrives before the tick at
+	// 2 s, so the caller samples from its last conclusion at 1.9 s.
+	assert_eq!(a.settings().rtt, CONN_TICK_TIME);
 	assert_eq!(a.settings().socket_start_time, start.saturating_add(rtt2 * 2));
 	// The listener answered the induction without keeping state, so it starts from libsrt's
 	// initial 100ms RTT, half of it before the conclusion arrived; each receiver re-anchors
