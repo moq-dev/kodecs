@@ -121,7 +121,10 @@ fn baselines(spec: &Spec, implementation: Implementation, expected: &Stream) -> 
 /// That is the reference, except for C libopus's SIMD SILK and hybrid encodes where
 /// [`Implementation::LibopusContracted`] exists: their fused multiply-adds move SILK's discrete
 /// analysis decisions, and so the decoded waveform, as far as a degraded encode would.
-#[cfg_attr(not(libopus_contracted), expect(unused_variables, reason = "only contraction picks another"))]
+#[cfg_attr(
+	not(libopus_contracted),
+	expect(unused_variables, reason = "only contraction picks another")
+)]
 fn scalar(spec: &Spec, implementation: Implementation) -> Implementation {
 	#[cfg(libopus_contracted)]
 	if implementation == Implementation::LibopusSimd(Version::V1_6_1)
