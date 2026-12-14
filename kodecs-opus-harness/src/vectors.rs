@@ -4,7 +4,7 @@
 //! `just fetch` unpacks the vectors, and the build script builds C libopus 1.6.1's
 //! `opus_compare`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::{Decode, DecoderConfig, Error, Implementation, MAX_FRAME, Mapping};
@@ -12,8 +12,23 @@ use crate::{Decode, DecoderConfig, Error, Implementation, MAX_FRAME, Mapping};
 /// The vectors, `testvector01` through `testvector12`.
 pub const COUNT: usize = 12;
 
-/// Where `just fetch` unpacks the vectors.
-const VECTORS: &str = env!("OPUS_TESTVECTORS");
+/// Standalone runs after `just fetch` may have only the shared cache.
+fn vectors() -> PathBuf {
+	let sha256 = env!("OPUS_TESTVECTORS_SHA256");
+	if let Some(dir) = std::env::var_os("CARGO_MANIFEST_DIR") {
+		let staged = PathBuf::from(dir).join("../.inputs").join(sha256);
+		if staged.is_dir() {
+			return staged;
+		}
+	}
+	let cache = match std::env::var_os("XDG_CACHE_HOME") {
+		Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+		_ => std::env::home_dir()
+			.expect("no home directory for the input cache")
+			.join(".cache"),
+	};
+	cache.join("kodecs").join(sha256)
+}
 
 /// One packet of a vector.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +44,7 @@ pub struct Packet {
 /// The `.bit` format is `opus_demo`'s: each packet is a big-endian length and the encoder's
 /// final range, then the packet itself.
 pub fn packets(number: usize) -> Vec<Packet> {
-	let path = Path::new(VECTORS).join(format!("testvector{number:02}.bit"));
+	let path = vectors().join(format!("testvector{number:02}.bit"));
 	let bytes =
 		std::fs::read(&path).unwrap_or_else(|err| panic!("reading {}: {err}; run `just fetch`", path.display()));
 	let mut rest = bytes.as_slice();
@@ -140,8 +155,8 @@ pub fn compare(number: usize, channels: u8, pcm: &[i16], scratch: &Path, best: b
 	};
 	let suffixes = if channels == 1 { ["m", ""] } else { ["", "m"] };
 	for suffix in suffixes {
-		let reference = Path::new(VECTORS).join(format!("testvector{number:02}{suffix}.dec"));
-		let mut command = Command::new(env!("OPUS_COMPARE"));
+		let reference = vectors().join(format!("testvector{number:02}{suffix}.dec"));
+		let mut command = Command::new(crate::libopus::artifact(env!("OPUS_COMPARE")));
 		if channels == 2 {
 			command.arg("-s");
 		}

@@ -9,7 +9,7 @@ default:
 # Download and unpack the hash-pinned inputs inputs.txt (or the manifest given, `-` for stdin)
 # lists into the shared cache, eight at a time, skipping any already there. Builds and tests read them offline, and fail without them.
 [positional-arguments]
-fetch manifest="inputs.txt":
+fetch manifest="inputs.txt" stage="":
 	#!/usr/bin/env bash
 	set -euo pipefail
 	# build.rs's cache_dir() computes the same path; on Windows it reads USERPROFILE.
@@ -52,6 +52,26 @@ fetch manifest="inputs.txt":
 		[[ -z $name || $name == \#* || -d $cache/$sha256 ]] || echo "$name $sha256 $url"
 	done <<< "$manifest" | xargs -r -n 3 -P 8 bash -c 'fetch "$@"' fetch
 
+	# Publish complete trees inside the workspace so swole can track each file the tests read.
+	if [[ $2 == stage ]]; then
+		mkdir -p .inputs
+		tmp=$(mktemp -d .inputs/.stage.XXXXXX)
+		trap 'rm -rf "$tmp"' EXIT
+		declare -A keep
+		while read -r name sha256 url; do
+			[[ $name == h264-* || $name == opus-testvectors ]] || continue
+			keep[$sha256]=1
+			[[ -d .inputs/$sha256 ]] && continue
+			cp -al "$cache/$sha256" "$tmp/" 2>/dev/null || cp -a "$cache/$sha256" "$tmp/"
+			mv -T "$tmp/$sha256" ".inputs/$sha256" 2>/dev/null || [[ -d .inputs/$sha256 ]]
+		done <<< "$manifest"
+		for dir in .inputs/*; do
+			sha256=${dir##*/}
+			[[ $sha256 =~ ^[0-9a-f]{64}$ && ! ${keep[$sha256]+set} ]] || continue
+			rm -rf "$dir"
+		done
+	fi
+
 # Fetch every input but the H.264 conformance archives (1.6 GB from a slow server), which only
 # kodecs-h264-harness's tests and kodecs-h264-reference read, the benchmark clips, which only
 # its benches and tests read, and the clips' raw sources; not builds or fuzz targets.
@@ -61,13 +81,13 @@ fetch-builds:
 	set -euo pipefail
 	grep -v -e '^h264-' -e '^clip-' -e '^source-' inputs.txt | just fetch -
 
-# Fetch every input but the benchmark clips, which only kodecs-h264-reference reads, and their
+# Stage conformance vectors for sandboxed tests. Skip the benchmark clips and their
 # raw sources.
 [private]
 fetch-tests:
 	#!/usr/bin/env bash
 	set -euo pipefail
-	grep -v -e '^clip-' -e '^source-' inputs.txt | just fetch -
+	grep -v -e '^clip-' -e '^source-' inputs.txt | just fetch - stage
 
 # Fetch every input but the clips' raw sources (500 MB of y4m), which only
 # kodecs-h264-harness/clips/encode.sh and kodecs-h264-reference's encoders read; `just fetch` gets
@@ -165,9 +185,8 @@ test: fetch-tests
 		# Packages Linux's sandbox cannot run, on the host's clock, files, and environment: kodecs-alsa
 		# reads KODECS_LIBASOUND, which the sandbox clears, and its null PCM probes /dev for cards;
 		# kodecs-pipewire reads KODECS_LIBPIPEWIRE, spawns a real-time daemon, and creates its
-		# socket directory under /tmp; and the harnesses read the inputs `just fetch` caches outside
-		# the workspace, some tests for seconds, hence the longer bound.
-		host=(kodecs-alsa kodecs-pipewire kodecs-h264-harness kodecs-opus-harness)
+		# socket directory under /tmp.
+		host=(kodecs-alsa kodecs-pipewire)
 		sandboxed=(--workspace --exclude kodecs-h264-reference)
 		for package in "${host[@]}"; do
 			sandboxed+=(--exclude "$package")
