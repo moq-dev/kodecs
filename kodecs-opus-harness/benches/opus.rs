@@ -63,6 +63,11 @@ fn cases(streams: &[&str], variant: Variant, encode: bool) -> Vec<Case> {
 			{
 				continue;
 			}
+			// Contracting without SIMD is how no one ships libopus; it is only a reference.
+			#[cfg(libopus_contracted)]
+			if matches!(implementation, Implementation::LibopusContracted(_)) {
+				continue;
+			}
 			cases.push(Case {
 				implementation,
 				spec,

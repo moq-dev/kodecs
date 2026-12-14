@@ -309,6 +309,12 @@ impl Spec {
 	/// A surround stream only C libopus encodes, since moq-audio has no multistream encoder;
 	/// any other implementation returns [`Error::Unimplemented`] for it.
 	pub fn encode(&self, implementation: Implementation) -> Result<Stream, Error> {
+		self.encode_pcm(implementation, &self.pcm())
+	}
+
+	/// The stream `implementation` encodes from interleaved `pcm` in place of [`Self::pcm`],
+	/// as [`Self::encode`] does.
+	pub fn encode_pcm(&self, implementation: Implementation, pcm: &[f32]) -> Result<Stream, Error> {
 		let channels = usize::from(self.encoder.channels);
 		let (mut encoder, mapping): (Box<dyn crate::Encode>, _) = match (implementation.libopus(), channels) {
 			(Some(library), 3..) => {
@@ -324,7 +330,7 @@ impl Spec {
 		};
 		let mut packet = vec![0u8; 1275 * 6 * channels];
 		let (mut packets, mut final_ranges) = (Vec::new(), Vec::new());
-		for frame in self.pcm().chunks_exact(self.frame * channels) {
+		for frame in pcm.chunks_exact(self.frame * channels) {
 			let len = encoder.encode(frame, &mut packet)?;
 			packets.push(packet[..len].to_vec());
 			final_ranges.push(encoder.final_range()?);

@@ -130,6 +130,13 @@ pub enum Implementation {
 	/// script knows.
 	#[cfg(libopus_simd)]
 	LibopusSimd(Version),
+	/// C libopus without SIMD, contracting floating-point as the compiler does by default and
+	/// as [`Self::LibopusSimd`] does outside its kernels, which only differs from
+	/// [`Self::Libopus`] where the baseline instruction set fuses multiply-adds: AArch64 under
+	/// GCC or Clang. There SILK's discrete analysis decisions amplify the fused rounding, so
+	/// [`Self::LibopusSimd`]'s SILK and hybrid encodes are compared against this build's.
+	#[cfg(libopus_contracted)]
+	LibopusContracted(Version),
 }
 
 impl Implementation {
@@ -140,6 +147,8 @@ impl Implementation {
 		Self::Libopus(Version::V1_6_1),
 		#[cfg(libopus_simd)]
 		Self::LibopusSimd(Version::V1_6_1),
+		#[cfg(libopus_contracted)]
+		Self::LibopusContracted(Version::V1_6_1),
 	];
 
 	/// The kodecs-opus tiers that match C libopus without SIMD bit for bit, which every
@@ -173,6 +182,8 @@ impl Implementation {
 			Self::Libopus(version) => Some(libopus::Library::load(version, libopus::Build::Scalar)),
 			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => Some(libopus::Library::load(version, libopus::Build::Simd)),
+			#[cfg(libopus_contracted)]
+			Self::LibopusContracted(version) => Some(libopus::Library::load(version, libopus::Build::Contracted)),
 		}
 	}
 
@@ -215,6 +226,8 @@ impl fmt::Display for Implementation {
 			Self::Libopus(version) => write!(f, "libopus-{version}"),
 			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => write!(f, "libopus-{version}-simd"),
+			#[cfg(libopus_contracted)]
+			Self::LibopusContracted(version) => write!(f, "libopus-{version}-contracted"),
 		}
 	}
 }
@@ -302,8 +315,11 @@ pub enum Oracle {
 	/// The bounds sit below what C libopus's own SIMD build reaches against its scalar one
 	/// (`Implementation::LibopusSimd`, which the suites check alongside): above 132 dB
 	/// decoding streams and 141 dB decoding RFC 8251's vectors, 20 dB concealing, whose pitch
-	/// search makes discrete choices from rounded correlations, and above 32 dB between the
-	/// decodes of its encodes, whose rate and mode decisions diverge in the same way.
+	/// search makes discrete choices from rounded correlations, and above 27 dB between the
+	/// decodes of its encodes, whose rate and mode decisions diverge in the same way. On
+	/// AArch64 its SILK and hybrid encodes compare against `Implementation::LibopusContracted`
+	/// instead, which they match exactly, since there the compiler's fused multiply-adds move
+	/// SILK's decisions as far as a degraded encode would.
 	Close,
 }
 
