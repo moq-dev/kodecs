@@ -48,8 +48,11 @@ pkgs.stdenv.mkDerivation {
     mkdir -p $out/libexec/verus $out/bin
     cp -r . $out/libexec/verus
     for bin in verus cargo-verus; do
+      # Verus records its resolved z3 path in Cargo depinfo (`# env-dep:VERUS_Z3_PATH=...`).
+      # Leaving it unset in Cargo's environment invalidates vstd on every `cargo verus verify`.
       makeWrapper $out/libexec/verus/$bin $out/bin/$bin \
         --set VERUS_USE_RUSTUP 0 \
+        --set-default VERUS_Z3_PATH $out/libexec/verus/z3 \
         --prefix PATH : ${toolchain}/bin
     done
     runHook postInstall

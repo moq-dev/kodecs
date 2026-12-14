@@ -62,6 +62,6 @@ jobs:
             max-jobs = auto
 
       - name: Release
-        run: nix develop --command just release
+        run: nix develop .#release --command just release
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
