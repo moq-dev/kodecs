@@ -780,20 +780,33 @@ impl Decoder {
 		for ch in 0..cc {
 			let x = &self.decode_mem[ch][DECODE_BUFFER_SIZE - n..DECODE_BUFFER_SIZE];
 			let mut m = self.preemph_mem[ch];
-			let mut out = pcm[ch..].iter_mut().step_by(cc);
+			let out = pcm[ch..].iter_mut().step_by(cc);
 			if downsample > 1 {
-				for (j, &x) in x.iter().enumerate() {
-					let tmp = x + 1e-30 + m;
-					m = coef0 * tmp;
-					if j % downsample == 0 {
-						let y = out.next().expect("pcm holds the frame");
-						*y = if accum {
-							*y + (1.0 / CELT_SIG_SCALE) * tmp
-						} else {
-							(1.0 / CELT_SIG_SCALE) * tmp
-						};
+				// Each group contributes its first sample, but every sample advances the filter.
+				fn decimate<'a, const D: usize>(
+					x: &[f32],
+					out: impl Iterator<Item = &'a mut f32>,
+					mut m: f32,
+					accum: bool,
+				) -> f32 {
+					for (group, y) in x.as_chunks::<D>().0.iter().zip(out) {
+						let tmp = group[0] + 1e-30 + m;
+						m = PREEMPH * tmp;
+						let sample = (1.0 / CELT_SIG_SCALE) * tmp;
+						*y = if accum { *y + sample } else { sample };
+						for &x in &group[1..] {
+							m = PREEMPH * (x + 1e-30 + m);
+						}
 					}
+					m
 				}
+				m = match downsample {
+					2 => decimate::<2>(x, out, m, accum),
+					3 => decimate::<3>(x, out, m, accum),
+					4 => decimate::<4>(x, out, m, accum),
+					6 => decimate::<6>(x, out, m, accum),
+					_ => unreachable!("unsupported CELT rate"),
+				};
 			} else if accum {
 				for (&x, y) in x.iter().zip(out) {
 					let tmp = x + m + 1e-30;
