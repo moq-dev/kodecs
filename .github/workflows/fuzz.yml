@@ -1,8 +1,8 @@
 name: Fuzz
 
 # Nightly coverage-guided fuzzing of every <crate>/fuzz/ target, resuming from the
-# previous night's minimized corpus. Nothing waits on it, so it runs on GitHub's
-# runners; failure inputs upload as artifacts, and a fixed one is committed under
+# previous night's minimized corpus. Only x86_64 targets on upstream main use public-async.
+# Failure inputs upload as artifacts, and a fixed one is committed under
 # <crate>/fuzz/regressions/ so `just test` replays it, or `just reference` for
 # kodecs-h264-reference's FFmpeg-backed targets.
 on:
@@ -19,7 +19,7 @@ jobs:
     if: github.repository == 'moq-dev/kodecs'
     # kernels compares the x86_64 SIMD kernels with their scalar twins, and kodecs-opus takes its
     # AVX2 kernels only on x86_64, so those targets need it.
-    runs-on: ${{ contains(fromJSON('["kernels", "opus_decode", "opus_encode"]'), matrix.target) && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ contains(fromJSON('["kernels", "opus_decode", "opus_encode"]'), matrix.target) && (github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04') || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -52,6 +52,7 @@ jobs:
       # Nix ignores the flake's nixConfig, which names the nix.moq.dev cache,
       # unless told to accept it.
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        if: runner.environment != 'self-hosted'
         with:
           extra_nix_config: |
             accept-flake-config = true
