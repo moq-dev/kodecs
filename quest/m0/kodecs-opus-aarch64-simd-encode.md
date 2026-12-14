@@ -22,18 +22,20 @@ SNR (`silk-nb` 8.2 dB, `silk-wb` 6.8 dB, `silk-wb-stereo` 5.7 dB,
 2.8 dB, `hybrid-fb-stereo` 4.6 dB, `hybrid-dtx` 2.8 dB), while all CELT specs
 pass.
 
-- **Rule out a `build.rs` mismatch first**: reproduce on `aarch64` and compare
-  `kodecs-opus-harness/build.rs`'s `aarch64` SIMD defines/sources/flags against
-  a plain `./configure` build of libopus 1.6.1 on the same host (checking FMA
-  contraction, `OPUS_ARM_MAY_HAVE_DOTPROD`, and `SILK_SOURCES_ARM_NEON_INTR` /
-  `SILK_SOURCES_FLOAT` interaction). If `build.rs` diverges from `./configure`,
-  fix `build.rs` and confirm `packets_match_libopus` passes.
-- **If upstream C libopus NEON genuinely shifts SILK phase/pitch**: confirm
-  that a plain `./configure` build of libopus 1.6.1 exhibits the same low
-  waveform SNR against scalar C libopus while passing `opus_compare`
-  perceptually. Then fix `kodecs-opus-harness`'s `Oracle::Close` encode check
-  (for example gating SILK/hybrid close encodes with `opus_compare` or a
-  phase-tolerant metric rather than raw waveform SNR) with a mutation check
-  showing degraded encodes still fail.
-- Verify `nix develop --command just ci` passes on both `aarch64` Linux and
-  `x86_64` Linux.
+[The ARM investigation](https://github.com/moq-dev/kodecs/pull/331) isolated
+floating-point contraction. Plain libopus 1.6.1 `./configure` matched the
+harness SIMD packet bytes for all 15 specs. Both builds enable DOTPROD
+dispatch and compile the float and NEON SILK sources together. Upstream
+`opus_compare` rejected all nine SILK/hybrid comparisons against the
+non-contracting scalar reference, so its verdict cannot replace waveform SNR.
+
+- With `./configure --disable-asm --disable-rtcd --disable-intrinsics` and
+  default contraction, all nine still matched the SIMD packet bytes.
+- With `CFLAGS="-O2 -ffp-contract=off" ./configure` and SIMD enabled, all
+  nine decoded exactly like the scalar reference. CELT reached at least
+  48.8 dB. Changing the harness SIMD flags would also change the benchmark
+  that measures libopus as shipped.
+
+Keep the exact tier intact, mutation-test the chosen close encode check
+against degraded audio, and run `nix develop --command just ci` on both
+`aarch64` and `x86_64` Linux.
