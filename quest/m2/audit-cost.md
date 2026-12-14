@@ -25,9 +25,10 @@ Baselines from the third run (tree [522bf22](https://github.com/moq-dev/kodecs/c
 
 Check first:
 
-- Use recorded history (`gh api --paginate "repos/moq-dev/kodecs/actions/workflows/queue.yml/runs?created=YYYY-MM-DD..YYYY-MM-DD"` and job logs) to verify `just verify` stays near ~1-2 s unchanged (and ~5-8 s on proof edits) after the `VERUS_Z3_PATH` fix, and that `Release / Plz` drops from 108.5 s avg to ~25-35 s on `.#release`.
+- Query `gh api --paginate "repos/moq-dev/kodecs/actions/workflows/queue.yml/runs?created=YYYY-MM-DD..YYYY-MM-DD"` and check the job logs for `just verify` after the `VERUS_Z3_PATH` fix. Compare unchanged runs (1–2 s) and proof edits (5–8 s) separately.
+- Query `gh api --paginate "repos/moq-dev/kodecs/actions/workflows/release.yml/runs?created=YYYY-MM-DD..YYYY-MM-DD"` and use the `Plz` job timings to check whether `.#release` reduces the average from 108.5 s to 25–35 s.
 - Re-measure warm `just test` on `azure-x64` after [kixel-ai/swole#378](https://github.com/kixel-ai/swole/issues/378) and [stage-conformance-vectors](/quest/m1/stage-conformance-vectors.md) land, and check whether `[unoptimized + debuginfo]` in `swole 0.2` (starting on `#102`) adds avoidable link/test time compared to `debug = false`.
-- Measure `Nightly` (`Reference decoders`, paired `Rust benchmarks`, and `setup-mbx` cache hit rate and B2 S3 remote failures on subsequent scheduled runs) and `Fuzz` after [ci-public-async](/quest/m1/ci-public-async.md) and [hosted-ci-shells](/quest/m1/hosted-ci-shells.md) land.
+- Measure `Nightly` (`Reference decoders`, paired `Rust benchmarks`, and `setup-mbx` cache hit rate and B2 S3 remote failures on subsequent scheduled runs) and `Fuzz` after [hosted-ci-shells](/quest/m1/hosted-ci-shells.md) lands. Separate hosted runs from [the jobs moved to Azure](https://github.com/moq-dev/kodecs/pull/334).
 - Check Nix cache hit rates for `verus`, `1.100.1`, and `cargo-swole` after [nix-cache-publish](/quest/m0/nix-cache-publish.md) and [kixel-ai/swole#381](https://github.com/kixel-ai/swole/issues/381) land, and re-check `rust-toolchain.toml` vs `nix/verus.nix` pin alignment.
 
 Rejected:

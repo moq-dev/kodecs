@@ -4,7 +4,7 @@
 
 Hosted Linux jobs in `.github/workflows/nightly.yml` (`v4l2`, `miri`, `sanitize`, `semver`, `interop`, `reference`, and `bench`'s `Fetch inputs` step) and `.github/workflows/fuzz.yml` (all 19 targets) enter only the Nix shell they need instead of `devShells.default`, so they stop pulling in `swole` (65–78 derivations, 1.5–2.8 min per job — roughly 52 min/night across Nightly and Fuzz on 2026-12-13) and dev-only tools just to run `just`. Non-Opus fuzz targets (17 of 19) stop fetching `libopus-1.6.1` and `opus-testvectors` on every run.
 
-Jobs [ci-public-async](/quest/m1/ci-public-async.md) moves to self-hosted runners (`reference` and the x86_64 fuzz targets) share those runners' Nix store, so the savings figure above shrinks by their share once it lands.
+On upstream main, [the reference and x86_64 fuzz jobs](https://github.com/moq-dev/kodecs/pull/334) now share the Azure runners' Nix store. Exclude their share from the hosted savings estimate.
 
 Non-goals: removing `swole` from `devShells.default` or `devShells.bench`, or changing `just test` / `just bench` locally.
 
@@ -20,6 +20,5 @@ The 2026-12-14 cost audit moved `swole` out of `flake.nix`'s shared `dev-shell` 
 
 ## Related
 
-- [Run async x86 Linux CI jobs on self-hosted public-async runners](/quest/m1/ci-public-async.md) - edits `nightly.yml` and `fuzz.yml` for x86_64 `public-async` placement
 - [Publish kodecs's dev shells to nix.moq.dev](/quest/m0/nix-cache-publish.md) - caches the shells themselves on `nix.moq.dev`
 - [Cache the Nightly's Miri and Sanitizers builds](/quest/m2/nightly-shell-cache.md) - wires mbx and `nix.moq.dev` caching for `.#nightly`
