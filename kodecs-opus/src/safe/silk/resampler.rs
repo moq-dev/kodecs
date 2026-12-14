@@ -333,8 +333,10 @@ impl DownFir<'_> {
 				let res_q6 = match order {
 					DOWN_ORDER_FIR0 => {
 						let phase = smulwb(index_q16 & 0xffff, self.fracs as i32) as usize;
-						let near = &fir_coefs[DOWN_ORDER_FIR0 / 2 * phase..];
-						let far = &fir_coefs[DOWN_ORDER_FIR0 / 2 * (self.fracs - 1 - phase)..];
+						let x = &x[..DOWN_ORDER_FIR0];
+						let phases = fir_coefs.as_chunks::<{ DOWN_ORDER_FIR0 / 2 }>().0;
+						let near = &phases[phase];
+						let far = &phases[self.fracs - 1 - phase];
 						let mut res = smulwb(x[0], near[0].into());
 						for j in 1..9 {
 							res = smlawb(res, x[j], near[j].into());
@@ -345,13 +347,9 @@ impl DownFir<'_> {
 						res
 					}
 					// The 1:2, 1:3, 1:4, and 1:6 filters are symmetric.
-					_ => {
-						let mut res = smulwb(x[0] + x[order - 1], fir_coefs[0].into());
-						for j in 1..order / 2 {
-							res = smlawb(res, x[j] + x[order - 1 - j], fir_coefs[j].into());
-						}
-						res
-					}
+					DOWN_ORDER_FIR1 => symmetric::<DOWN_ORDER_FIR1>(x, fir_coefs),
+					DOWN_ORDER_FIR2 => symmetric::<DOWN_ORDER_FIR2>(x, fir_coefs),
+					_ => unreachable!("unknown FIR order"),
 				};
 				out[written] = sat16(rshift_round(res_q6, 6));
 				written += 1;
@@ -366,6 +364,17 @@ impl DownFir<'_> {
 		}
 		fir[..order].copy_from_slice(&buf[count..count + order]);
 	}
+}
+
+/// Fix the tap count so the compiler can unroll the symmetric pairs and check both slices once.
+fn symmetric<const ORDER: usize>(x: &[i32], coefs: &[i16]) -> i32 {
+	let x = &x[..ORDER];
+	let coefs = &coefs[..ORDER / 2];
+	let mut res = 0;
+	for j in 0..ORDER / 2 {
+		res = smlawb(res, x[j] + x[ORDER - 1 - j], coefs[j].into());
+	}
+	res
 }
 
 /// A second-order AR filter, writing Q8.

@@ -94,7 +94,7 @@ fn decode_cases() -> Vec<Case> {
 	let mut all = cases(STREAMS, Variant::Clean, false);
 	all.extend(cases(&["surround-5.1"], Variant::Clean, false));
 	all.extend(cases(&["silk-wb", "hybrid-fb", "celt-fb-stereo"], Variant::Loss, false));
-	for rate in [8_000, 16_000, 24_000] {
+	for rate in [8_000, 12_000, 16_000, 24_000] {
 		all.extend(cases(&["hybrid-fb", "celt-fb-stereo"], Variant::Rate(rate), false));
 	}
 	all
