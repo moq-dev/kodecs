@@ -86,7 +86,7 @@ just fuzz opus_encode                                        # kodecs-opus's enc
 
 The benchmarks are swole `#[bench]` targets, one case per implementation and stream, each a
 whole stream per call: every mode, mono and stereo, DTX, `Signal::Auto`, and 2.5 to 60 ms
-frames, decoded clean, through burst losses, and resampled to 8, 16, and 24 kHz; `swole sim`
+frames, decoded clean, through burst losses, and resampled to 8, 12, 16, and 24 kHz; `swole sim`
 counts their instructions. `libopus-1.6.1` is the scalar reference kodecs-opus matches;
 `libopus-1.6.1-simd` is the same release as it ships, the bar for kodecs-opus's speed. Each of
 kodecs-opus's kernels alone, on the baseline and with AVX2 where it dispatches, is
