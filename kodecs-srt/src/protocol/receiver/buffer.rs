@@ -228,7 +228,7 @@ impl ReceiveBuffer {
 
 	pub(super) fn push_packet(&mut self, now: Instant, data: DataPacket) -> Result<DataPacketAction, DataPacketError> {
 		use std::cmp::Ordering::*;
-		let offset = data.seq_number - self.seqno0;
+		let mut offset = data.seq_number - self.seqno0;
 		if offset >= SeqNumber::MAX_DIFF {
 			return Err(DataPacketError::PacketTooLate {
 				seq_number: data.seq_number,
@@ -236,46 +236,48 @@ impl ReceiveBuffer {
 			});
 		}
 		if u64::from(offset) >= self.max_buffer_size.0 {
-			if self.buffer.is_empty() && self.too_late_packet_drop {
-				// The sender dropped what the full buffer refused as too late without announcing
-				// it, as libsrt's does, so resume at its next packet and count the gap as dropped.
-				self.permanent_drops += u64::from(offset);
-				self.seqno0 = data.seq_number;
-				self.lrsn = data.seq_number;
-				self.append_data(data);
-				return Ok(DataPacketAction::Received {
-					lrsn: self.lrsn,
-					recovered: false,
-				});
-			}
 			if self.buffer_available() == 0 {
 				return Err(DataPacketError::BufferFull {
 					seq_number: data.seq_number,
 					buffer_size: self.buffer.len(),
 				});
 			}
-			return Err(DataPacketError::PacketTooEarly {
-				seq_number: data.seq_number,
-				buffer_available: self.buffer_available(),
-				buffer_required: offset as usize + 1 - self.buffer.len(),
-			});
+			if !self.buffer.is_empty() || !self.too_late_packet_drop {
+				return Err(DataPacketError::PacketTooEarly {
+					seq_number: data.seq_number,
+					buffer_available: self.buffer_available(),
+					buffer_required: offset as usize + 1 - self.buffer.len(),
+				});
+			}
+			// The sender can drop a gap without announcing it. A message that started
+			// in that gap can never be completed, even if its tail arrives in order.
+			self.permanent_drops += u64::from(offset);
+			self.seqno0 = data.seq_number;
+			self.lrsn = data.seq_number;
+			self.discarding_fragments = true;
+			offset = 0;
 		}
-		match (offset as usize).cmp(&self.buffer.len()) {
+		let offset = offset as usize;
+		let action = match offset.cmp(&self.buffer.len()) {
 			Equal => {
 				self.append_data(data);
-				Ok(DataPacketAction::Received {
+				DataPacketAction::Received {
 					lrsn: self.lrsn,
 					recovered: false,
-				})
+				}
 			}
 			Greater => {
 				let lost = self.next_packet_dsn()..data.seq_number;
 				self.append_lost_packets(now, &lost);
 				self.append_data(data);
-				Ok(DataPacketAction::ReceivedWithLoss(lost.into()))
+				DataPacketAction::ReceivedWithLoss(lost.into())
 			}
-			Less => self.recover_data(data, offset as usize),
+			Less => self.recover_data(data, offset)?,
+		};
+		if self.discarding_fragments {
+			self.discard_abandoned_prefix();
 		}
+		Ok(action)
 	}
 
 	pub(super) fn pop_next_message(&mut self, now: Instant) -> Result<Option<(Instant, Bytes)>, MessageError> {
@@ -416,8 +418,7 @@ impl ReceiveBuffer {
 		count
 	}
 
-	// A missing fragment explicitly abandoned by the sender makes the surrounding
-	// message undeliverable, even when automatic late drop is disabled.
+	// A skipped gap or an explicit drop makes the surrounding message undeliverable.
 	fn discard_abandoned_prefix(&mut self) {
 		loop {
 			let mut count = 0;
