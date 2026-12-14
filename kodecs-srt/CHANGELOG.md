@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.4.1...kodecs-srt-v0.5.0) - 2026-12-14
+
+### Added
+
+- expand nightly fuzz targets across codecs, protocols, and FFI parsers ([#286](https://github.com/moq-dev/kodecs/pull/286))
+- *(kodecs-srt)* [**breaking**] report why the listener rejected a caller ([#270](https://github.com/moq-dev/kodecs/pull/270))
+
+### Fixed
+
+- *(kodecs-srt)* key listener sessions by caller so a late conclusion can't orphan a newer one ([#323](https://github.com/moq-dev/kodecs/pull/323))
+- *(kodecs-srt)* [**breaking**] stamp a retransmitted conclusion with the time it is resent ([#318](https://github.com/moq-dev/kodecs/pull/318))
+- *(kodecs-srt)* recover 5% loss against libsrt and turn interop loss on ([#291](https://github.com/moq-dev/kodecs/pull/291))
+- *(kodecs-srt)* [**breaking**] close listener DoS, schedule armed timers only, fix ACK/KM/clock bugs, and inject the RNG ([#251](https://github.com/moq-dev/kodecs/pull/251))
+
+### Other
+
+- Key the kodecs-srt fuzz listener driver's connections by session ([#336](https://github.com/moq-dev/kodecs/pull/336))
+- Skip a partial message when a kodecs-srt receiver resynchronizes onto it ([#330](https://github.com/moq-dev/kodecs/pull/330))
+- Remove six SRT errors the driver cannot receive ([#321](https://github.com/moq-dev/kodecs/pull/321))
+- Check the full released payload in the SRT history model ([#324](https://github.com/moq-dev/kodecs/pull/324))
+- Keep a kodecs-srt receiver open after the sender drops past its full buffer ([#319](https://github.com/moq-dev/kodecs/pull/319))
+- *(kodecs-srt)* model-check listener handshakes and connections with klaw::history ([#309](https://github.com/moq-dev/kodecs/pull/309))
+- Document the kodecs-srt public API ([#299](https://github.com/moq-dev/kodecs/pull/299))
+- audit crate guides, downstream use and rustdoc coverage ([#289](https://github.com/moq-dev/kodecs/pull/289))
+- *(kodecs-rtmp, kodecs-srt)* live FFmpeg/libsrt interop, stateful SRT simulation, RTMP benches ([#284](https://github.com/moq-dev/kodecs/pull/284))
+- *(kodecs-srt)* model-check key rotation, shutdown, and ARQ with kla ([#278](https://github.com/moq-dev/kodecs/pull/278))
+
 ### Changed
 
 - **Breaking:** `MultiplexListener::new` and `Connect::new` take an RNG

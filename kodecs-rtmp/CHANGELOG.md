@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.3.1...kodecs-rtmp-v0.4.0) - 2026-12-14
+
+### Added
+
+- expand nightly fuzz targets across codecs, protocols, and FFI parsers ([#286](https://github.com/moq-dev/kodecs/pull/286))
+
+### Fixed
+
+- *(kodecs-rtmp)* finish playback on onPlayStatus completion ([#322](https://github.com/moq-dev/kodecs/pull/322))
+- *(kodecs-rtmp)* [**breaking**] close the client/server lifecycle gaps ([#315](https://github.com/moq-dev/kodecs/pull/315))
+- *(kodecs-rtmp)* keep a client session alive after stopping a stream ([#293](https://github.com/moq-dev/kodecs/pull/293))
+- *(kodecs-rtmp)* [**breaking**] bound hostile input, fix wire-protocol bugs, and add property tests ([#253](https://github.com/moq-dev/kodecs/pull/253))
+
+### Other
+
+- bump swole to 0.2 for fused test lints and parallel bench checks ([#316](https://github.com/moq-dev/kodecs/pull/316))
+- Model-check kodecs-rtmp sessions with klaw::history ([#308](https://github.com/moq-dev/kodecs/pull/308))
+- audit media invariants and check RTMP drops and Opus sample counts ([#298](https://github.com/moq-dev/kodecs/pull/298))
+- audit crate guides, downstream use and rustdoc coverage ([#289](https://github.com/moq-dev/kodecs/pull/289))
+- *(kodecs-rtmp, kodecs-srt)* live FFmpeg/libsrt interop, stateful SRT simulation, RTMP benches ([#284](https://github.com/moq-dev/kodecs/pull/284))
+- *(kodecs-rtmp)* document every public export ([#280](https://github.com/moq-dev/kodecs/pull/280))
+
 ### Added
 
 - `Handshake::with_seed` derives the handshake's random packet bytes from a seed, so tests,
