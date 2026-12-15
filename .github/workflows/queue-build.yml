@@ -45,11 +45,14 @@ jobs:
     # GitHub's workflow restriction matches this called workflow, not its
     # caller, so it admits only this repository's merge groups and protected
     # candidate branch itself: a caller run for any other event, branch, or
-    # repository gets no runner.
+    # repository gets no runner. The repository's `Queue candidate` ruleset
+    # (enforced by dotfiles' repo-settings) restricts creating, updating, and
+    # deleting `refs/heads/quest-queue/main/candidate` to `moq-bot` and admins.
     if: >-
       github.repository == 'moq-dev/kodecs' &&
       (github.event_name == 'merge_group' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate'))
+      (github.event_name == 'push' && !github.event.deleted &&
+      github.ref == 'refs/heads/quest-queue/main/candidate'))
     # Labels alone, as moq's queue names its runners: with `group: public` the
     # job never reached the group's idle runners.
     runs-on: [self-hosted, public]
@@ -59,29 +62,18 @@ jobs:
     steps:
       # Actions expressions ignore case while Git ref names and branch rulesets
       # are case-sensitive, so verify the exact caller and ref in bash before
-      # checking out untrusted code.
+      # checking out untrusted code. `:` cannot appear in GitHub event names or
+      # Git ref names.
       - name: Verify queue ref
-        env:
-          WORKFLOW: ${{ github.workflow }}
         run: |
-          if [[ "$WORKFLOW" != 'Queue' ]]; then
-            echo "::error::queue-build.yml requires caller workflow Queue, got '$WORKFLOW'." >&2
-            exit 1
-          fi
-          if [[ "$GITHUB_EVENT_NAME" == 'merge_group' ]]; then
-            if [[ "$GITHUB_REF" != refs/heads/gh-readonly-queue/main/* ]]; then
-              echo "::error::queue-build.yml requires main's merge queue, got '$GITHUB_REF'." >&2
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_WORKFLOW" in
+            merge_group:refs/heads/gh-readonly-queue/main/*:Queue) ;;
+            push:refs/heads/quest-queue/main/candidate:Queue) ;;
+            *)
+              echo "::error::queue-build.yml requires Queue on main's merge queue or refs/heads/quest-queue/main/candidate, got event='$GITHUB_EVENT_NAME' ref='$GITHUB_REF' workflow='$GITHUB_WORKFLOW'." >&2
               exit 1
-            fi
-          elif [[ "$GITHUB_EVENT_NAME" == 'push' ]]; then
-            if [[ "$GITHUB_REF" != 'refs/heads/quest-queue/main/candidate' ]]; then
-              echo "::error::Expected exact candidate ref refs/heads/quest-queue/main/candidate, got '$GITHUB_REF'." >&2
-              exit 1
-            fi
-          else
-            echo "::error::Unsupported event '$GITHUB_EVENT_NAME'." >&2
-            exit 1
-          fi
+              ;;
+          esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
