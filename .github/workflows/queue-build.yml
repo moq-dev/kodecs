@@ -1,14 +1,14 @@
 name: Queue build
 
-# The queue build of a merge group or Kixel Quest candidate, on moq-dev's
-# self-hosted `public` runners. queue.yml calls main for builds, and maintainers
-# can dispatch a canary on main to verify a runner's host. The `public` runner
-# group admits only this workflow and other allowlisted workflows at
-# refs/heads/main (dotfiles' nixos/modules/ci-public-workflows.nix), so no other
-# workflow can reach the runners, an approved fork run's included, and a PR's
-# edit to this file runs only after it lands. main's copy runs against every
-# candidate's tree, so it uses no local action: a PR that moved or deleted one
-# could not land.
+# The queue build of a Kixel Quest candidate on `quest-queue/main/candidate`,
+# on moq-dev's self-hosted `public` runners. queue.yml calls `main` for builds,
+# and maintainers can dispatch a canary on `main` to verify a runner's host.
+# The `public` runner group admits only this workflow and other allowlisted
+# workflows at refs/heads/main (dotfiles' nixos/modules/ci-public-workflows.nix),
+# so no other workflow can reach the runners, an approved fork run's included,
+# and a PR's edit to this file runs only after it lands. `main`'s copy runs
+# against every candidate's tree, so it uses no local action: a PR that moved
+# or deleted one could not land.
 on:
   workflow_call:
   workflow_dispatch:
@@ -43,16 +43,15 @@ jobs:
   build:
     name: CI
     # GitHub's workflow restriction matches this called workflow, not its
-    # caller, so it admits only this repository's merge groups and protected
-    # candidate branch itself: a caller run for any other event, branch, or
-    # repository gets no runner. The repository's `Queue candidate` ruleset
-    # (enforced by dotfiles' repo-settings) restricts creating, updating, and
-    # deleting `refs/heads/quest-queue/main/candidate` to `moq-bot` and admins.
+    # caller, so it admits only this repository's protected candidate branch
+    # itself: a caller run for any other event, branch, or repository gets no
+    # runner. The repository's `Queue candidate` ruleset (enforced by dotfiles'
+    # repo-settings) restricts creating, updating, and deleting
+    # `refs/heads/quest-queue/main/candidate` to `moq-bot` and admins.
     if: >-
       github.repository == 'moq-dev/kodecs' &&
-      (github.event_name == 'merge_group' ||
-      (github.event_name == 'push' && !github.event.deleted &&
-      github.ref == 'refs/heads/quest-queue/main/candidate'))
+      github.event_name == 'push' && !github.event.deleted &&
+      github.ref == 'refs/heads/quest-queue/main/candidate'
     # Labels alone, as moq's queue names its runners: with `group: public` the
     # job never reached the group's idle runners.
     runs-on: [self-hosted, public]
@@ -67,10 +66,9 @@ jobs:
       - name: Verify queue ref
         run: |
           case "$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_WORKFLOW" in
-            merge_group:refs/heads/gh-readonly-queue/main/*:Queue) ;;
             push:refs/heads/quest-queue/main/candidate:Queue) ;;
             *)
-              echo "::error::queue-build.yml requires Queue on main's merge queue or refs/heads/quest-queue/main/candidate, got event='$GITHUB_EVENT_NAME' ref='$GITHUB_REF' workflow='$GITHUB_WORKFLOW'." >&2
+              echo "::error::queue-build.yml requires Queue on refs/heads/quest-queue/main/candidate, got event='$GITHUB_EVENT_NAME' ref='$GITHUB_REF' workflow='$GITHUB_WORKFLOW'." >&2
               exit 1
               ;;
           esac
