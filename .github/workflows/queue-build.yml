@@ -1,13 +1,14 @@
 name: Queue build
 
-# The merge queue's build of a group, on moq-dev's self-hosted `public`
-# runners. queue.yml calls main for builds, and maintainers can dispatch a
-# canary on main to verify a runner's host. The `public` runner group admits
-# only this workflow and moq-dev/moq's at refs/heads/main (dotfiles'
-# nixos/modules/ci-runner-list.nix), so no other workflow can reach the
-# runners, an approved fork run's included, and a PR's edit to this file runs
-# only after it lands. main's copy runs against every group's tree, so it uses
-# no local action: a PR that moved or deleted one could not land.
+# The queue build of a merge group or Kixel Quest candidate, on moq-dev's
+# self-hosted `public` runners. queue.yml calls main for builds, and maintainers
+# can dispatch a canary on main to verify a runner's host. The `public` runner
+# group admits only this workflow and other allowlisted workflows at
+# refs/heads/main (dotfiles' nixos/modules/ci-public-workflows.nix), so no other
+# workflow can reach the runners, an approved fork run's included, and a PR's
+# edit to this file runs only after it lands. main's copy runs against every
+# candidate's tree, so it uses no local action: a PR that moved or deleted one
+# could not land.
 on:
   workflow_call:
   workflow_dispatch:
@@ -42,16 +43,46 @@ jobs:
   build:
     name: CI
     # GitHub's workflow restriction matches this called workflow, not its
-    # caller, so it admits only this repository's merge groups itself: a
-    # caller run for any other event or repository gets no runner.
-    if: github.repository == 'moq-dev/kodecs' && github.event_name == 'merge_group'
+    # caller, so it admits only this repository's merge groups and protected
+    # candidate branch itself: a caller run for any other event, branch, or
+    # repository gets no runner.
+    if: >-
+      github.repository == 'moq-dev/kodecs' &&
+      (github.event_name == 'merge_group' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate'))
     # Labels alone, as moq's queue names its runners: with `group: public` the
     # job never reached the group's idle runners.
     runs-on: [self-hosted, public]
     # Backstop a hang below the queue's 90-minute response window, so the
-    # failed build drops the group before it expires.
+    # failed build drops the candidate before it expires.
     timeout-minutes: 60
     steps:
+      # Actions expressions ignore case while Git ref names and branch rulesets
+      # are case-sensitive, so verify the exact caller and ref in bash before
+      # checking out untrusted code.
+      - name: Verify queue ref
+        env:
+          WORKFLOW: ${{ github.workflow }}
+        run: |
+          if [[ "$WORKFLOW" != 'Queue' ]]; then
+            echo "::error::queue-build.yml requires caller workflow Queue, got '$WORKFLOW'." >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == 'merge_group' ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/gh-readonly-queue/main/* ]]; then
+              echo "::error::queue-build.yml requires main's merge queue, got '$GITHUB_REF'." >&2
+              exit 1
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == 'push' ]]; then
+            if [[ "$GITHUB_REF" != 'refs/heads/quest-queue/main/candidate' ]]; then
+              echo "::error::Expected exact candidate ref refs/heads/quest-queue/main/candidate, got '$GITHUB_REF'." >&2
+              exit 1
+            fi
+          else
+            echo "::error::Unsupported event '$GITHUB_EVENT_NAME'." >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -100,7 +131,7 @@ jobs:
             exit 1
           fi
 
-      - name: Check and test the merge group
+      - name: Check and test the queue candidate
         # exec makes just the step's own process, so a cancel or timeout
         # signals it directly.
         run: exec nix develop --command just ci
