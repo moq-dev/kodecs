@@ -44,7 +44,7 @@ jobs:
       # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
       # dev shell's shellHook puts the shim back ahead of its own Cargo. It comes after the
       # steps that only fetch, so they never see the key.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # v0.39.20
         with:
           auth: oidc
 
@@ -124,7 +124,7 @@ jobs:
             max-jobs = auto
 
       # Kixel Quest's shared mbx cache, as in the V4L2 job.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # v0.39.20
         with:
           auth: oidc
 
@@ -158,7 +158,7 @@ jobs:
       # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
       # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
       # dev shell's shellHook puts the shim back ahead of its own Cargo.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # v0.39.20
         with:
           auth: oidc
 
@@ -201,7 +201,7 @@ jobs:
             inputs-v2-${{ runner.os }}-
             inputs-${{ runner.os }}-
 
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # v0.39.20
         if: runner.environment != 'self-hosted'
         with:
           auth: oidc
@@ -351,7 +351,7 @@ jobs:
       # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
       # dev shell's shellHook puts the shim back ahead of its own Cargo. It comes after the
       # steps that only fetch, so they never see the key.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # v0.39.20
         with:
           auth: oidc
 
@@ -508,7 +508,7 @@ jobs:
         run: bash .github/inputs-cache.sh cleanup "$KEY"
 
       # Kixel Quest's shared mbx cache, as on the Linux jobs.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@5cdea3ba73435dfb88a6cbab10e19c82443719ca # v0.39.9
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # v0.39.20
         with:
           auth: oidc
 
