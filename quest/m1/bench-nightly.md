@@ -61,3 +61,28 @@ summarizes every non-`unchanged` verdict with `value`, `lower`, and `upper`:
     the summary;
   - complete coverage accounting against `swole list`, plus `actionlint` and
     `nix develop --command just ci`.
+
+Measured (2026-12-13, `swole 0.2.0`, one hosted runner, paired against `f53e137`):
+the suite is 409 cases, and an A/A run timed out at 60 minutes after 264 of
+them ([run 49141790314](https://github.com/moq-dev/kodecs/actions/runs/49141790314)),
+so the matrix sharding branch applies. The same A/A run gave three `slower`
+verdicts on identical sources
+([kixel-ai/swole#370](https://github.com/kixel-ai/swole/issues/370)).
+
+Settled (2026-12-14, maintainer on [moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177#issuecomment-7705269040)):
+
+- ✅ Shard the Nightly benchmark matrix now, and keep the report step
+  report-only until kixel-ai/swole#370 is fixed (rejected: failing only past a
+  wider local cutoff, which would miss real 2–5% regressions; closing the
+  quest). `bench-plan` lists the benchmarks with `swole list` and deals them
+  round-robin into shards of at most 64, each `bench` shard pairs both trees on
+  its own runner with `--benchmarks`, and `bench-report` merges the shard
+  reports and fails on any benchmark no shard timed. What remains is failing
+  the report step on `slower` once A/A runs give no `slower` verdicts.
+
+## Waiting
+
+- kixel-ai/swole: [kixel-ai/swole#370](https://github.com/kixel-ai/swole/issues/370)
+  gives `slower` verdicts on identical sources in an A/A paired run. Check it is
+  closed in a release kodecs pins, then rerun an A/A Nightly with no `slower`
+  verdicts before failing on them.
