@@ -507,3 +507,110 @@ fn rate_control() {
 		}
 	}
 }
+
+/// Each phase has one second to settle and one second to measure on the same noise sequence.
+#[test]
+fn retunes_in_place() {
+	use crate::{Parser, Unit};
+	let frames = clip("noise", 64, 64, 60);
+	let high = NonZeroU32::new(600_000).unwrap();
+	let low = NonZeroU32::new(300_000).unwrap();
+	let variable = |bitrate| Rate::Variable { bitrate };
+	let constant = |bitrate| Rate::Constant { bitrate };
+	let mut config = Config::new(64, 64, (30, 1));
+	config.rate = variable(high);
+	let mut encoder = Encoder::new(config).unwrap();
+	let mut decoder = Decoder::new();
+	let mut parser = Parser::new(usize::MAX);
+	let mut n = 0u32;
+	for rate in [
+		variable(high),
+		variable(low),
+		variable(high),
+		constant(high),
+		constant(low),
+		constant(high),
+		Rate::Quantizer(0),
+		Rate::Quantizer(51),
+		variable(high),
+	] {
+		encoder.set_rate(rate).unwrap();
+		assert_eq!(encoder.config().rate, rate);
+		let mut bits = 0usize;
+		for (i, frame) in frames.iter().enumerate() {
+			let mut au = Vec::new();
+			encoder.encode(frame.planes(), false, &mut au).unwrap();
+			if i >= 30 {
+				bits += 8 * au.len();
+			}
+			let mut rest = au.as_slice();
+			if n == 0 {
+				assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Sps(_))));
+				assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Pps(_))));
+			}
+			let Some(Unit::Slice { nal, header, .. }) = parser.next(&mut rest).unwrap() else {
+				panic!("expected a slice");
+			};
+			assert!(rest.is_empty());
+			assert_eq!(header.frame_num, n % 16);
+			if n > 0 {
+				assert_eq!(nal.type_, NaluType::Slice);
+				assert_eq!(header.slice_type, SliceType::P);
+			}
+			if let Rate::Quantizer(qp) = rate {
+				assert_eq!(header.slice_qp, i32::from(qp));
+			}
+			let mut rest = au.as_slice();
+			while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+				decoder.unit(n.into()).finish_with(nal).unwrap();
+			}
+			let got = decoder.next_picture().unwrap();
+			let want = encoder.reconstruction();
+			assert!(samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))));
+			n += 1;
+		}
+		if let Rate::Variable { bitrate } | Rate::Constant { bitrate } = rate {
+			// One QP step changes the model's predicted rate by about 6%.
+			let target = bitrate.get() as usize;
+			assert!(
+				bits.abs_diff(target) <= target * 10 / 100,
+				"{rate:?} produced {bits} bits/s"
+			);
+		}
+	}
+}
+
+#[test]
+fn rejects_invalid_retunes_atomically() {
+	let mut encoder = Encoder::new(Config::new(64, 64, (30, 1))).unwrap();
+	let mut baseline = Encoder::new(*encoder.config()).unwrap();
+	let constant = |bits| Rate::Constant {
+		bitrate: NonZeroU32::new(bits).unwrap(),
+	};
+	for enc in [&mut encoder, &mut baseline] {
+		enc.set_rate(constant(64_000)).unwrap();
+	}
+	for frame in clip("noise", 64, 64, 4) {
+		assert_eq!(encoder.set_rate(Rate::Quantizer(52)), Err(Error::Range));
+		assert_eq!(encoder.set_rate(constant(64_001)), Err(Error::Level));
+		assert_eq!(encoder.config(), baseline.config());
+		let encode = |enc: &mut Encoder| {
+			let mut au = Vec::new();
+			enc.encode(frame.planes(), false, &mut au).unwrap();
+			au
+		};
+		assert_eq!(encode(&mut encoder), encode(&mut baseline));
+	}
+}
+
+/// Half a second of debt stays half a second when switching buffer policy and target together.
+#[test]
+fn retunes_buffer() {
+	let mut control = Control::new(NonZeroU32::new(100_000).unwrap(), false, (10, 1), 1, [100_000.0; 2]);
+	control.commit(true, 100, 26, 60_000);
+	control.set(NonZeroU32::new(10_000).unwrap(), true);
+	assert!(control.fits(false, 5_000));
+	assert!(!control.fits(false, 5_001));
+	control.set(NonZeroU32::new(100_000).unwrap(), false);
+	assert!(control.fits(false, 100_000));
+}
