@@ -286,7 +286,27 @@ impl DuplexConnection {
 
 	/// Dequeue and count one outgoing datagram and destination, or return `None` if the queue is empty.
 	pub fn next_packet(&mut self, now: Instant) -> Option<(Packet, SocketAddr)> {
-		let p = self.output.pop_packet()?;
+		self.next_packet_with(now, |_| true)
+	}
+
+	/// [`next_packet`](Self::next_packet), first offering each retransmission to `retransmit`.
+	///
+	/// A retransmission it refuses is never sent and counts nowhere, as if the network lost it,
+	/// so the peer's next NAK or the retransmission timeout offers it again until it is too late
+	/// to deliver. A driver that budgets what it sends, such as a rate cap, charges each repair
+	/// here or refuses it, so a peer reporting losses can't make it send more than the budget.
+	pub fn next_packet_with(
+		&mut self,
+		now: Instant,
+		mut retransmit: impl FnMut(&DataPacket) -> bool,
+	) -> Option<(Packet, SocketAddr)> {
+		let p = loop {
+			let p = self.output.pop_packet()?;
+			match &p {
+				Packet::Data(d) if d.retransmitted && !retransmit(d) => self.debug(now, "refused", &p),
+				_ => break p,
+			}
+		};
 		self.stats.tx_all_packets += 1;
 		self.stats.tx_all_bytes += u64::try_from(p.wire_size()).unwrap();
 

@@ -408,6 +408,45 @@ fn queued_retransmissions_are_not_counted_yet() {
 	assert_eq!(stats.tx_retransmit_bytes, stats.tx_bytes / 4);
 }
 
+/// A retransmission the driver refuses is never sent or counted, and the peer's next NAK
+/// offers it again.
+#[test]
+fn a_refused_retransmission_is_offered_again() {
+	let (mut connection, mut now) = send_payloads(3);
+	let nak = || {
+		Control(ControlPacket {
+			timestamp: TimeStamp::MIN,
+			dest_sockid: SocketId(2),
+			control_type: Nak((SeqNumber(3)..SeqNumber(4)).into()),
+		})
+	};
+	let before = connection.statistics().clone();
+	connection.handle_input(now, Input::Packet(Ok((nak(), remote_addr()))));
+	now = now.saturating_add(3 * SND);
+	connection.check_timers(now);
+	let mut offered = Vec::new();
+	assert_eq!(
+		connection.next_packet_with(now, |d| {
+			offered.push(d.seq_number);
+			false
+		}),
+		None
+	);
+	assert_eq!(offered, [SeqNumber(3)]);
+	let stats = connection.statistics();
+	assert_eq!(stats.tx_all_packets, before.tx_all_packets);
+	assert_eq!(stats.tx_retransmit_data, 0);
+
+	connection.handle_input(now, Input::Packet(Ok((nak(), remote_addr()))));
+	now = now.saturating_add(3 * SND);
+	connection.check_timers(now);
+	assert_matches!(
+		connection.next_packet_with(now, |_| true),
+		Some((Data(DataPacket { seq_number: SeqNumber(3), retransmitted: true, .. }), _))
+	);
+	assert_eq!(connection.statistics().tx_retransmit_data, 1);
+}
+
 /// A driver with no room for released data isn't woken by a message waiting for that room.
 #[test]
 fn a_full_driver_sleeps_through_a_waiting_message() {
