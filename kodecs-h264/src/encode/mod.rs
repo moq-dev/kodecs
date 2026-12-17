@@ -56,6 +56,32 @@ impl Config {
 			rate: Rate::default(),
 		}
 	}
+
+	/// The lowest level [`Encoder::new`] selects for this configuration, without allocating an
+	/// encoder.
+	///
+	/// Fails with [`Error::Range`] on a QP over 51, an odd or zero size, a zero frame rate, or a
+	/// frame rate numerator whose double overflows `u32`, and with [`Error::Level`] on a size,
+	/// frame rate, or bitrate past every level.
+	pub fn level(&self) -> Result<Level, Error> {
+		let (num, den) = self.fps;
+		if num == 0
+			|| den == 0
+			|| num.checked_mul(2).is_none()
+			|| self.width == 0
+			|| self.height == 0
+			|| !self.width.is_multiple_of(2)
+			|| !self.height.is_multiple_of(2)
+		{
+			return Err(Error::Range);
+		}
+		let bitrate = match self.rate {
+			Rate::Quantizer(qp) if qp <= 51 => None,
+			Rate::Quantizer(_) => return Err(Error::Range),
+			Rate::Variable { bitrate } | Rate::Constant { bitrate } => Some(bitrate),
+		};
+		level(self.width.div_ceil(16), self.height.div_ceil(16), self.fps, bitrate)
+	}
 }
 
 /// How an [`Encoder`] picks each picture's QP.
@@ -90,19 +116,11 @@ pub struct Encoder {
 }
 
 impl Encoder {
-	/// An encoder for `config`, failing with `Range` on a QP over 51, an odd or zero size, or a
-	/// zero frame rate, and with `Level` on a size, frame rate, or bitrate past every level.
+	/// An encoder for `config`, failing with the same [`Error`] as [`Config::level`].
 	pub fn new(config: Config) -> Result<Self, Error> {
+		let level = config.level()?;
 		let (num, den) = config.fps;
-		if num == 0 || den == 0 || config.width == 0 || config.height == 0 {
-			return Err(Error::Range);
-		}
 		let (width_mbs, height_mbs) = (config.width.div_ceil(16), config.height.div_ceil(16));
-		let bitrate = match config.rate {
-			Rate::Variable { bitrate } | Rate::Constant { bitrate } => Some(bitrate),
-			Rate::Quantizer(_) => None,
-		};
-		let level = level(width_mbs, height_mbs, config.fps, bitrate)?;
 		// The level bounds the macroblocks.
 		let macroblocks = width_mbs * height_mbs;
 		let control = |bitrate, constant| {
@@ -110,8 +128,7 @@ impl Encoder {
 			Spend::Rate(Control::new(bitrate, constant, config.fps, macroblocks, caps))
 		};
 		let spend = match config.rate {
-			Rate::Quantizer(qp) if qp <= 51 => Spend::Fixed(qp),
-			Rate::Quantizer(_) => return Err(Error::Range),
+			Rate::Quantizer(qp) => Spend::Fixed(qp),
 			Rate::Variable { bitrate } => control(bitrate, false),
 			Rate::Constant { bitrate } => control(bitrate, true),
 		};
