@@ -442,7 +442,14 @@ fn a_refused_retransmission_is_offered_again() {
 	connection.check_timers(now);
 	assert_matches!(
 		connection.next_packet_with(now, |_| true),
-		Some((Data(DataPacket { seq_number: SeqNumber(3), retransmitted: true, .. }), _))
+		Some((
+			Data(DataPacket {
+				seq_number: SeqNumber(3),
+				retransmitted: true,
+				..
+			}),
+			_
+		))
 	);
 	assert_eq!(connection.statistics().tx_retransmit_data, 1);
 }
