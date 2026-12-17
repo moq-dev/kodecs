@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.5.0...kodecs-srt-v0.5.1) - 2026-12-17
+
+### Added
+
+- *(kodecs-srt)* report smoothed RTT and retransmitted bytes ([#225](https://github.com/moq-dev/kodecs/pull/225))
+
 ## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.4.1...kodecs-srt-v0.5.0) - 2026-12-14
 
 ### Added

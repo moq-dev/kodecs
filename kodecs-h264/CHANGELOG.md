@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.5.0...kodecs-h264-v0.5.1) - 2026-12-17
+
+### Added
+
+- *(kodecs-h264)* retune encoder rate in place ([#364](https://github.com/moq-dev/kodecs/pull/364))
+- *(kodecs-h264)* expose Config::level for allocation-free encoder validation ([#360](https://github.com/moq-dev/kodecs/pull/360))
+
 ## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.4.2...kodecs-h264-v0.5.0) - 2026-12-14
 
 ### Added

@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-vaapi"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "BSD-3-Clause"
 rust-version.workspace = true
@@ -25,7 +25,7 @@ fuzz = []
 [target.'cfg(target_os = "linux")'.dependencies]
 anyhow = "1"
 bitflags = "2"
-kodecs-h264 = { path = "../kodecs-h264", version = "0.5.0" }
+kodecs-h264 = { path = "../kodecs-h264", version = "0.5.1" }
 kodecs-h265 = { path = "../kodecs-h265", version = "0.3" }
 # dlopen libva at runtime: the bindings' `Va` struct is built on libloading.
 libloading = "0.9"
