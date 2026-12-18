@@ -10,8 +10,12 @@ every picture intra, pass `true` on every call. Each such picture is now an IDR.
 `encode::Config`'s `qp` is now `rate`, an `encode::Rate`. Replace `config.qp = qp` with
 `config.rate = Rate::Quantizer(qp)`; `Config::new` still starts at QP 26. To hold a bitrate
 instead, set `Rate::Variable { bitrate }` or `Rate::Constant { bitrate }`, in bits per second.
-The rate is fixed for the encoder's life: make a new `Encoder` to change it. A bitrate can raise
-the stream's level, and `Encoder::new` fails with `Level` on one past every level's `MaxBR`.
+In 0.5.0, changing the rate requires a new encoder. In later 0.5.x releases, call
+`encoder.set_rate(rate)?` to change the bitrate, mode, or QP without forcing an IDR.
+Choose the highest planned bitrate at construction so the SPS level covers it. Retuning
+above that level's `MaxBR` returns `Error::Level`, even before the first frame.
+`encoder.config().level()` reports the minimum for the current rate, which can be lower
+than the stream's fixed level.
 
 ## kodecs-h264 0.3 -> 0.4
 

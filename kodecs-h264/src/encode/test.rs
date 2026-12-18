@@ -171,17 +171,33 @@ fn pcm_codes_what_overflows() {
 
 #[test]
 fn refuses_bad_configs() {
-	let config = |width, height, fps, qp| {
+	let check = |width, height, fps, rate, expected| {
 		let mut config = Config::new(width, height, fps);
-		config.rate = Rate::Quantizer(qp);
-		Encoder::new(config).err()
+		config.rate = rate;
+		assert_eq!(config.level(), Err(expected));
+		assert_eq!(Encoder::new(config).err(), Some(expected));
 	};
-	assert_eq!(config(64, 64, (30, 1), 52), Some(Error::Range));
-	assert_eq!(config(64, 64, (0, 1), 26), Some(Error::Range));
-	assert_eq!(config(0, 64, (30, 1), 26), Some(Error::Range));
-	assert!(config(63, 64, (30, 1), 26).is_some());
-	assert_eq!(config(1 << 16, 16, (30, 1), 26), Some(Error::Level));
-	assert_eq!(config(u32::MAX - 1, u32::MAX - 1, (30, 1), 26), Some(Error::Level));
+	check(64, 64, (30, 1), Rate::Quantizer(52), Error::Range);
+	check(64, 64, (0, 1), Rate::Quantizer(26), Error::Range);
+	check(64, 64, (30, 0), Rate::Quantizer(26), Error::Range);
+	check(64, 64, (1 << 31, 1 << 31), Rate::Quantizer(26), Error::Range);
+	check(64, 64, (u32::MAX, 1), Rate::Quantizer(26), Error::Range);
+	check(0, 64, (30, 1), Rate::Quantizer(26), Error::Range);
+	check(64, 0, (30, 1), Rate::Quantizer(26), Error::Range);
+	check(63, 64, (30, 1), Rate::Quantizer(26), Error::Range);
+	check(64, 63, (30, 1), Rate::Quantizer(26), Error::Range);
+	check(1 << 16, 16, (30, 1), Rate::Quantizer(26), Error::Level);
+	check(u32::MAX - 1, u32::MAX - 1, (30, 1), Rate::Quantizer(26), Error::Level);
+	check(1280, 720, (301, 1), Rate::Quantizer(26), Error::Level);
+	check(
+		1280,
+		720,
+		(30, 1),
+		Rate::Constant {
+			bitrate: NonZeroU32::new(800_000_001).unwrap(),
+		},
+		Error::Level,
+	);
 	let mut encoder = Encoder::new(Config::new(32, 32, (30, 1))).unwrap();
 	let small = Frame::new(16, 16, 0, &mut Rng::new(1));
 	assert_eq!(
@@ -194,30 +210,52 @@ fn refuses_bad_configs() {
 	assert_eq!(encoder.encode(wide, false, &mut Vec::new()), Err(Error::Range));
 }
 
-/// Levels follow the frame size and rate.
+/// Levels follow the frame size, rate, bitrate, and worst-case NAL bounds, and `Config::level`
+/// agrees with `Encoder::new`.
 #[test]
 fn picks_levels() {
-	assert_eq!(level(4, 4, (30, 1), None), Ok(Level::L1));
-	assert_eq!(level(80, 45, (30, 1), None), Ok(Level::L3_2));
-	assert_eq!(level(80, 45, (60, 1), None), Ok(Level::L3_2));
-	assert_eq!(level(120, 68, (30, 1), None), Ok(Level::L4_1));
-	assert_eq!(level(120, 68, (60, 1), None), Ok(Level::L4_2));
+	let check = |width, height, fps, rate, expected| {
+		let mut config = Config::new(width, height, fps);
+		config.rate = rate;
+		assert_eq!(config.level(), Ok(expected));
+		assert_eq!(Encoder::new(config).unwrap().sps.level, expected);
+	};
+	check(64, 64, (30, 1), Rate::Quantizer(26), Level::L1);
+	// Worst-case NAL size bumps 43+ macroblocks past level 1's 26,250-byte MaxCPB even when frame
+	// size (<= 99) and macroblock rate (<= 1,485) fit level 1.
+	check(112, 96, (15, 1), Rate::Quantizer(26), Level::L1);
+	check(176, 144, (15, 1), Rate::Quantizer(26), Level::L1_1);
+	// Non-multiple-of-16 even dimensions round up to macroblocks.
+	check(114, 96, (15, 1), Rate::Quantizer(26), Level::L1_1);
+	// 1280x720@30 fits level 3.1 by MaxFS and MaxMBPS, but worst-case NAL size requires level 3.2.
+	check(1280, 720, (30, 1), Rate::Quantizer(26), Level::L3_2);
+	check(1280, 720, (60, 1), Rate::Quantizer(26), Level::L3_2);
+	check(1920, 1080, (30, 1), Rate::Quantizer(26), Level::L4_1);
+	check(1920, 1080, (60, 1), Rate::Quantizer(26), Level::L4_2);
 	// Past 172 frames a second, A.3.1's fR allows only level 6 and up.
-	assert_eq!(level(80, 45, (172, 1), None), Ok(Level::L5_1));
-	assert_eq!(level(80, 45, (240, 1), None), Ok(Level::L6));
-	assert_eq!(level(80, 45, (301, 1), None), Err(Error::Level));
+	check(1280, 720, (172, 1), Rate::Quantizer(26), Level::L5_1);
+	check(1280, 720, (240, 1), Rate::Quantizer(26), Level::L6);
+	assert_eq!(Config::new(1280, 720, (301, 1)).level(), Err(Error::Level));
 	// A bitrate past MaxBR, and its one-second buffer past MaxCPB, raise the level.
-	let bitrate = |bits| NonZeroU32::new(bits);
-	assert_eq!(level(4, 4, (30, 1), bitrate(64_000)), Ok(Level::L1));
-	assert_eq!(level(4, 4, (30, 1), bitrate(64_001)), Ok(Level::L1_1));
-	assert_eq!(level(80, 45, (30, 1), bitrate(20_000_000)), Ok(Level::L3_2));
-	assert_eq!(level(80, 45, (30, 1), bitrate(20_000_001)), Ok(Level::L4_1));
-	assert_eq!(level(80, 45, (30, 1), bitrate(800_000_000)), Ok(Level::L6_2));
-	assert_eq!(level(80, 45, (30, 1), bitrate(800_000_001)), Err(Error::Level));
+	let variable = |bits| Rate::Variable {
+		bitrate: NonZeroU32::new(bits).unwrap(),
+	};
+	let constant = |bits| Rate::Constant {
+		bitrate: NonZeroU32::new(bits).unwrap(),
+	};
+	check(64, 64, (30, 1), variable(64_000), Level::L1);
+	check(64, 64, (30, 1), variable(64_001), Level::L1_1);
+	check(64, 64, (30, 1), constant(64_001), Level::L1_1);
+	check(1280, 720, (30, 1), variable(20_000_000), Level::L3_2);
+	check(1280, 720, (30, 1), variable(20_000_001), Level::L4_1);
+	check(1280, 720, (30, 1), constant(800_000_000), Level::L6_2);
 	let mut config = Config::new(1280, 720, (30, 1));
+	config.rate = constant(800_000_001);
+	assert_eq!(config.level(), Err(Error::Level));
 	config.rate = Rate::Constant {
 		bitrate: NonZeroU32::MAX,
 	};
+	assert_eq!(config.level(), Err(Error::Level));
 	assert_eq!(Encoder::new(config).err(), Some(Error::Level));
 }
 
@@ -468,4 +506,111 @@ fn rate_control() {
 			);
 		}
 	}
+}
+
+/// Each phase has one second to settle and one second to measure on the same noise sequence.
+#[test]
+fn retunes_in_place() {
+	use crate::{Parser, Unit};
+	let frames = clip("noise", 64, 64, 60);
+	let high = NonZeroU32::new(600_000).unwrap();
+	let low = NonZeroU32::new(300_000).unwrap();
+	let variable = |bitrate| Rate::Variable { bitrate };
+	let constant = |bitrate| Rate::Constant { bitrate };
+	let mut config = Config::new(64, 64, (30, 1));
+	config.rate = variable(high);
+	let mut encoder = Encoder::new(config).unwrap();
+	let mut decoder = Decoder::new();
+	let mut parser = Parser::new(usize::MAX);
+	let mut n = 0u32;
+	for rate in [
+		variable(high),
+		variable(low),
+		variable(high),
+		constant(high),
+		constant(low),
+		constant(high),
+		Rate::Quantizer(0),
+		Rate::Quantizer(51),
+		variable(high),
+	] {
+		encoder.set_rate(rate).unwrap();
+		assert_eq!(encoder.config().rate, rate);
+		let mut bits = 0usize;
+		for (i, frame) in frames.iter().enumerate() {
+			let mut au = Vec::new();
+			encoder.encode(frame.planes(), false, &mut au).unwrap();
+			if i >= 30 {
+				bits += 8 * au.len();
+			}
+			let mut rest = au.as_slice();
+			if n == 0 {
+				assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Sps(_))));
+				assert!(matches!(parser.next(&mut rest).unwrap(), Some(Unit::Pps(_))));
+			}
+			let Some(Unit::Slice { nal, header, .. }) = parser.next(&mut rest).unwrap() else {
+				panic!("expected a slice");
+			};
+			assert!(rest.is_empty());
+			assert_eq!(header.frame_num, n % 16);
+			if n > 0 {
+				assert_eq!(nal.type_, NaluType::Slice);
+				assert_eq!(header.slice_type, SliceType::P);
+			}
+			if let Rate::Quantizer(qp) = rate {
+				assert_eq!(header.slice_qp, i32::from(qp));
+			}
+			let mut rest = au.as_slice();
+			while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+				decoder.unit(n.into()).finish_with(nal).unwrap();
+			}
+			let got = decoder.next_picture().unwrap();
+			let want = encoder.reconstruction();
+			assert!(samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))));
+			n += 1;
+		}
+		if let Rate::Variable { bitrate } | Rate::Constant { bitrate } = rate {
+			// One QP step changes the model's predicted rate by about 6%.
+			let target = bitrate.get() as usize;
+			assert!(
+				bits.abs_diff(target) <= target * 10 / 100,
+				"{rate:?} produced {bits} bits/s"
+			);
+		}
+	}
+}
+
+#[test]
+fn rejects_invalid_retunes_atomically() {
+	let mut encoder = Encoder::new(Config::new(64, 64, (30, 1))).unwrap();
+	let mut baseline = Encoder::new(*encoder.config()).unwrap();
+	let constant = |bits| Rate::Constant {
+		bitrate: NonZeroU32::new(bits).unwrap(),
+	};
+	for enc in [&mut encoder, &mut baseline] {
+		enc.set_rate(constant(64_000)).unwrap();
+	}
+	for frame in clip("noise", 64, 64, 4) {
+		assert_eq!(encoder.set_rate(Rate::Quantizer(52)), Err(Error::Range));
+		assert_eq!(encoder.set_rate(constant(64_001)), Err(Error::Level));
+		assert_eq!(encoder.config(), baseline.config());
+		let encode = |enc: &mut Encoder| {
+			let mut au = Vec::new();
+			enc.encode(frame.planes(), false, &mut au).unwrap();
+			au
+		};
+		assert_eq!(encode(&mut encoder), encode(&mut baseline));
+	}
+}
+
+/// Half a second of debt stays half a second when switching buffer policy and target together.
+#[test]
+fn retunes_buffer() {
+	let mut control = Control::new(NonZeroU32::new(100_000).unwrap(), false, (10, 1), 1, [100_000.0; 2]);
+	control.commit(true, 100, 26, 60_000);
+	control.set(NonZeroU32::new(10_000).unwrap(), true);
+	assert!(control.fits(false, 5_000));
+	assert!(!control.fits(false, 5_001));
+	control.set(NonZeroU32::new(100_000).unwrap(), false);
+	assert!(control.fits(false, 100_000));
 }

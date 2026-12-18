@@ -38,7 +38,8 @@ is progressive 8-bit 4:2:0 within its level.
   the `encode::Rate` in `encode::Config`: a fixed QP, or a target bitrate held on
   average (`Variable`) or also within a one-second buffer (`Constant`), WebCodecs'
   `bitrateMode`s. Each frame's QP follows its predicted bits, so no frame is
-  dropped. The first frame and each frame with `key`
+  dropped. `Encoder::set_rate` retunes the rate in place, within the SPS level's
+  `MaxBR`. The first frame and each frame with `key`
   set start with the SPS, PPS and an IDR picture. Every other picture is a P
   picture predicted from the previous reconstruction. The encoder tries skip,
   16x16 motion compensation to quarter-pixel precision, and 16x16 and 4x4 intra

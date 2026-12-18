@@ -56,6 +56,32 @@ impl Config {
 			rate: Rate::default(),
 		}
 	}
+
+	/// The lowest level [`Encoder::new`] selects for this configuration, without allocating an
+	/// encoder.
+	///
+	/// Fails with [`Error::Range`] on a QP over 51, an odd or zero size, a zero frame rate, or a
+	/// frame rate numerator whose double overflows `u32`, and with [`Error::Level`] on a size,
+	/// frame rate, or bitrate past every level.
+	pub fn level(&self) -> Result<Level, Error> {
+		let (num, den) = self.fps;
+		if num == 0
+			|| den == 0
+			|| num.checked_mul(2).is_none()
+			|| self.width == 0
+			|| self.height == 0
+			|| !self.width.is_multiple_of(2)
+			|| !self.height.is_multiple_of(2)
+		{
+			return Err(Error::Range);
+		}
+		let bitrate = match self.rate {
+			Rate::Quantizer(qp) if qp <= 51 => None,
+			Rate::Quantizer(_) => return Err(Error::Range),
+			Rate::Variable { bitrate } | Rate::Constant { bitrate } => Some(bitrate),
+		};
+		level(self.width.div_ceil(16), self.height.div_ceil(16), self.fps, bitrate)
+	}
 }
 
 /// How an [`Encoder`] picks each picture's QP.
@@ -90,19 +116,11 @@ pub struct Encoder {
 }
 
 impl Encoder {
-	/// An encoder for `config`, failing with `Range` on a QP over 51, an odd or zero size, or a
-	/// zero frame rate, and with `Level` on a size, frame rate, or bitrate past every level.
+	/// An encoder for `config`, failing with the same [`Error`] as [`Config::level`].
 	pub fn new(config: Config) -> Result<Self, Error> {
+		let level = config.level()?;
 		let (num, den) = config.fps;
-		if num == 0 || den == 0 || config.width == 0 || config.height == 0 {
-			return Err(Error::Range);
-		}
 		let (width_mbs, height_mbs) = (config.width.div_ceil(16), config.height.div_ceil(16));
-		let bitrate = match config.rate {
-			Rate::Variable { bitrate } | Rate::Constant { bitrate } => Some(bitrate),
-			Rate::Quantizer(_) => None,
-		};
-		let level = level(width_mbs, height_mbs, config.fps, bitrate)?;
 		// The level bounds the macroblocks.
 		let macroblocks = width_mbs * height_mbs;
 		let control = |bitrate, constant| {
@@ -110,8 +128,7 @@ impl Encoder {
 			Spend::Rate(Control::new(bitrate, constant, config.fps, macroblocks, caps))
 		};
 		let spend = match config.rate {
-			Rate::Quantizer(qp) if qp <= 51 => Spend::Fixed(qp),
-			Rate::Quantizer(_) => return Err(Error::Range),
+			Rate::Quantizer(qp) => Spend::Fixed(qp),
 			Rate::Variable { bitrate } => control(bitrate, false),
 			Rate::Constant { bitrate } => control(bitrate, true),
 		};
@@ -147,7 +164,7 @@ impl Encoder {
 				}),
 			})
 			.build()?;
-		// A fixed QP codes no slice_qp_delta; a varying one is coded from the middle.
+		// Start at the configured QP or the midpoint. Retunes code deltas from this same PPS.
 		let init_qp = match spend {
 			Spend::Fixed(qp) => qp,
 			Spend::Rate(_) => 26,
@@ -179,9 +196,41 @@ impl Encoder {
 		})
 	}
 
-	/// The configuration the encoder was made with.
+	/// The active configuration. After [retuning](Self::set_rate), [its minimum level](Config::level)
+	/// may be lower than the stream's original SPS level.
 	pub fn config(&self) -> &Config {
 		&self.config
+	}
+
+	/// Applies a new rate to the next picture without changing the parameter sets or requesting an IDR.
+	///
+	/// A QP above 51 returns [`Error::Range`]. A bitrate above the original SPS level's
+	/// `MaxBR` returns [`Error::Level`]. Either error leaves the encoder unchanged.
+	pub fn set_rate(&mut self, rate: Rate) -> Result<(), Error> {
+		if rate == self.config.rate {
+			return Ok(());
+		}
+		match rate {
+			Rate::Quantizer(qp) if qp > 51 => return Err(Error::Range),
+			Rate::Quantizer(qp) => self.spend = Spend::Fixed(qp),
+			Rate::Variable { bitrate } | Rate::Constant { bitrate } => {
+				let (_, _, _, max_br, _) = limits(self.sps.level);
+				if u64::from(bitrate.get()) > 1000 * max_br {
+					return Err(Error::Level);
+				}
+				let constant = matches!(rate, Rate::Constant { .. });
+				match &mut self.spend {
+					Spend::Rate(control) => control.set(bitrate, constant),
+					Spend::Fixed(_) => {
+						let mbs = self.sps.width_mbs * self.sps.height_mbs;
+						let caps = au_bits(self.sps.level, self.config.fps, mbs);
+						self.spend = Spend::Rate(Control::new(bitrate, constant, self.config.fps, mbs, caps));
+					}
+				}
+			}
+		}
+		self.config.rate = rate;
+		Ok(())
 	}
 
 	/// Encodes `frame`'s Y, Cb, and Cr planes, appending its access unit, as Annex B NAL units,
@@ -434,14 +483,19 @@ fn level(width_mbs: u32, height_mbs: u32, fps: (u32, u32), bitrate: Option<NonZe
 	Err(Error::Level)
 }
 
+/// Table A-1 entry for a level selected by the encoder.
+fn limits(level: Level) -> (Level, u64, u64, u64, u64) {
+	LEVELS
+		.into_iter()
+		.find(|row| row.0 == level)
+		.expect("encoder level from LEVELS")
+}
+
 /// The most bits `level` lets the first access unit and each later one take, for pictures of
 /// `macroblocks` at `fps`: `384 * Max(PicSizeInMbs, fR * MaxMBPS) / MinCR` bytes, and
 /// `384 * MaxMBPS * (tr(n) - tr(n - 1)) / MinCR` (A.3.1).
 fn au_bits(level: Level, fps: (u32, u32), macroblocks: u32) -> [f64; 2] {
-	let (_, max_mbps, max_fps, _, min_cr) = LEVELS
-		.into_iter()
-		.find(|row| row.0 == level)
-		.unwrap_or(LEVELS[LEVELS.len() - 1]);
+	let (_, max_mbps, max_fps, _, min_cr) = limits(level);
 	let (max_mbps, max_fps, min_cr) = (max_mbps as f64, max_fps as f64, min_cr as f64);
 	let first = f64::from(macroblocks).max(max_mbps / max_fps);
 	let later = max_mbps * f64::from(fps.1) / f64::from(fps.0);

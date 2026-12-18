@@ -3,7 +3,7 @@
 use std::num::NonZeroU32;
 
 /// How an [`Encoder`](super::Encoder) spends bits, in the modes WebCodecs'
-/// `VideoEncoderConfig.bitrateMode` names. It is fixed for the encoder's life.
+/// `VideoEncoderConfig.bitrateMode` names. Change it with [`Encoder::set_rate`](super::Encoder::set_rate).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Rate {
@@ -128,6 +128,16 @@ impl Control {
 			least: f64::from(macroblocks),
 			caps,
 		}
+	}
+
+	/// Keep the learned models and the fraction of a second owed at the new rate.
+	pub fn set(&mut self, bitrate: NonZeroU32, constant: bool) {
+		let buffer = f64::from(bitrate.get());
+		let ratio = buffer / self.buffer;
+		self.frame *= ratio;
+		self.fill = (self.fill * ratio).min(buffer);
+		self.buffer = buffer;
+		self.constant = constant;
 	}
 
 	/// The QP for a picture of `complexity`.
