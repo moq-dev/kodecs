@@ -26,8 +26,6 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # The quest CLI, which also serves the quest guide and skills the stubs in
-    # .claude/skills call. Bump the rev to upgrade them.
     quest = {
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
@@ -99,7 +97,6 @@
           pkgs.mkShell {
             packages = [
               rust-toolchain
-              quest-cli
               pkgs.just
               pkgs.cargo-shear
               pkgs.cargo-sort
@@ -124,9 +121,6 @@
               if [ -x "$shim" ]; then
                 export PATH="$(dirname "$shim"):$PATH"
               fi
-
-              # Skills invoke quest directly, so keep it ahead of host installs.
-              export PATH="${quest-cli}/bin:$PATH"
 
               # Names the checkout this shell was entered for, so `quest test` runs quest.toml's
               # tasks here instead of entering the shell again; quest checks the shells match first.

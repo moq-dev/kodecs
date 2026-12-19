@@ -452,8 +452,8 @@ jobs:
       # release asset's SHA256SUMS entry.
       - name: Install quest
         env:
-          QUEST_TAG: v0.39.19
-          QUEST_SHA256: c6cb62db562a861a2efbbc55d86c530d8c0fd27560c42bf990e2cc5ee743d92b
+          QUEST_TAG: v0.39.22
+          QUEST_SHA256: 419cb0914026ab61bea38650ec74fccff253779ff0e99a3c74ec43251ca70380
         run: |
           tag_rev=$(git ls-remote https://github.com/kixel-ai/quest "refs/tags/$QUEST_TAG" "refs/tags/$QUEST_TAG^{}" | tail -1 | cut -f1)
           lock_rev=$(jq -r '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
