@@ -10,6 +10,7 @@ use crate::{
 	connection::{DuplexConnection, Input},
 	listener::{self, AccessControlResponse, MultiplexListener},
 	packet::*,
+	protocol::pending_connection::ConnectionReject,
 	protocol::pending_connection::connect::{
 		ConclusionStep, ConclusionWait, Configured, Connect, InductionStep, InductionWait,
 	},
@@ -50,14 +51,14 @@ impl ConnectEntity {
 		remote_sa: SocketAddr,
 		conn: &mut NetworkSimulator,
 		sim: &mut RandomLossSimulation,
-	) {
+	) -> Result<(), ConnectionReject> {
 		match std::mem::replace(self, ConnectEntity::Done(None)) {
 			ConnectEntity::PendingL(mut l, key_settings) => {
 				// Accept whatever asks, and hand the connection over once it opens.
 				let mut input = listener::Input::Packet(Ok((packet, remote_sa)));
 				let opened = loop {
 					input = match l.handle_input(now, input) {
-						listener::Action::SendPacket(pack) => {
+						listener::Action::SendPacket(pack) | listener::Action::RejectConnection(_, _, pack) => {
 							conn.send_lossy(sim, now, pack);
 							break None;
 						}
@@ -96,7 +97,7 @@ impl ConnectEntity {
 					ConclusionStep::Connected(c) => {
 						*self = ConnectEntity::Done(Some(DuplexConnection::new(c)));
 					}
-					ConclusionStep::Rejected(r) => panic!("Reject? {r:?}"),
+					ConclusionStep::Rejected(r) => return Err(r),
 					ConclusionStep::Pending(c) | ConclusionStep::NotHandled(c, _) => {
 						*self = ConnectEntity::PendingC(CallerPhase::Conclusion(c), nct);
 					}
@@ -112,6 +113,7 @@ impl ConnectEntity {
 			}
 			ConnectEntity::Done(None) => unreachable!("ConnectEntity is drained"),
 		}
+		Ok(())
 	}
 
 	fn handle_tick(&mut self, now: Instant, sim: &mut RandomLossSimulation, conn: &mut NetworkSimulator) {
@@ -200,7 +202,8 @@ fn precise_ts0() {
 			sim,
 		},
 		start,
-	);
+	)
+	.unwrap();
 
 	// The caller times its induction round trip.
 	assert_eq!(a.settings().rtt, rtt2 * 2);
@@ -260,7 +263,7 @@ fn do_lossy_connect(seed: u64) {
 		None,
 	);
 
-	complete(Conn { a: c, b: l, conn, sim }, start);
+	complete(Conn { a: c, b: l, conn, sim }, start).unwrap();
 }
 
 fn key_settings(key_size: KeySize) -> KeySettings {
@@ -271,10 +274,10 @@ fn key_settings(key_size: KeySize) -> KeySettings {
 	}
 }
 
-/// A caller with a passphrase connects to a listener that accepts it with the same one, at
-/// the caller's key size, and data crosses encrypted and arrives decrypted.
-#[test]
-fn encrypted_connect() {
+fn encrypted_handshake(
+	size: KeySize,
+	minimum: KeySize,
+) -> Result<(DuplexConnection, DuplexConnection), ConnectionReject> {
 	let c_sa: SocketAddr = ([127, 0, 0, 1], 2222).into();
 	let l_sa: SocketAddr = ([127, 0, 0, 1], 2224).into();
 	let start = Instant::ZERO;
@@ -284,7 +287,7 @@ fn encrypted_connect() {
 			l_sa,
 			c_sa.ip(),
 			ConnInitSettings {
-				key_settings: Some(key_settings(KeySize::AES192)),
+				key_settings: Some(key_settings(size)),
 				..ConnInitSettings::default()
 			},
 		),
@@ -301,7 +304,7 @@ fn encrypted_connect() {
 		),
 		Some(KeySettings {
 			direction: MediaDirection::Receive,
-			..key_settings(KeySize::AES256)
+			..key_settings(minimum)
 		}),
 	);
 	let sim = RandomLossSimulation {
@@ -309,7 +312,7 @@ fn encrypted_connect() {
 		delay_dist: Normal::new(0.02, 0.0).unwrap(),
 		drop_dist: Bernoulli::new(0.).unwrap(),
 	};
-	let (mut caller, mut listener) = complete(
+	complete(
 		Conn {
 			a: c,
 			b: l,
@@ -317,8 +320,41 @@ fn encrypted_connect() {
 			sim,
 		},
 		start,
-	);
+	)
+}
 
+#[test]
+fn listener_key_size_policy() {
+	use KeySize::*;
+	for (minimum, acceptable) in [
+		(Unspecified, &[AES128, AES192, AES256][..]),
+		(AES128, &[AES128, AES192, AES256][..]),
+		(AES192, &[AES192, AES256][..]),
+		(AES256, &[AES256][..]),
+	] {
+		for size in [AES128, AES192, AES256] {
+			let result = encrypted_handshake(size, minimum);
+			if acceptable.contains(&size) {
+				let (_, listener) = result.unwrap();
+				assert_eq!(listener.stream_keys().unwrap().key_size(), size);
+			} else {
+				assert!(matches!(
+					result,
+					Err(ConnectionReject::Rejected(RejectReason::Core(
+						CoreRejectReason::Unsecure
+					)))
+				));
+			}
+		}
+	}
+}
+
+/// An accepted caller keeps its chosen key size and data crosses encrypted.
+#[test]
+fn encrypted_connect() {
+	let start = Instant::ZERO;
+	let (mut caller, mut listener) = encrypted_handshake(KeySize::AES192, KeySize::AES128).unwrap();
+	let c_sa = listener.settings().remote;
 	let caller_keys = caller.stream_keys().expect("the caller encrypts");
 	let listener_keys = listener.stream_keys().expect("the listener encrypts");
 	assert_eq!(caller_keys, listener_keys);
@@ -361,7 +397,7 @@ fn encrypted_connect() {
 	assert_eq!(received, Some(payload));
 }
 
-fn complete(mut conn: Conn, start: Instant) -> (DuplexConnection, DuplexConnection) {
+fn complete(mut conn: Conn, start: Instant) -> Result<(DuplexConnection, DuplexConnection), ConnectionReject> {
 	const TIME_LIMIT: Duration = Duration::from_secs(20);
 
 	let mut current_time = start;
@@ -378,7 +414,7 @@ fn complete(mut conn: Conn, start: Instant) -> (DuplexConnection, DuplexConnecti
 			) {
 				(time, Input::Packet(Ok((packet, sa)))) => {
 					debug!("b->a {:?}", packet);
-					conn.a.handle_packet(packet, time, sa, &mut conn.conn, &mut conn.sim)
+					conn.a.handle_packet(packet, time, sa, &mut conn.conn, &mut conn.sim)?
 				}
 				(time, Input::Timer) => break time,
 				_ => unreachable!(),
@@ -393,7 +429,7 @@ fn complete(mut conn: Conn, start: Instant) -> (DuplexConnection, DuplexConnecti
 			) {
 				(time, Input::Packet(Ok((packet, sa)))) => {
 					debug!("a->b {:?}", packet);
-					conn.b.handle_packet(packet, time, sa, &mut conn.conn, &mut conn.sim)
+					conn.b.handle_packet(packet, time, sa, &mut conn.conn, &mut conn.sim)?
 				}
 				(time, Input::Timer) => break time,
 				_ => unreachable!(),
@@ -404,7 +440,7 @@ fn complete(mut conn: Conn, start: Instant) -> (DuplexConnection, DuplexConnecti
 		conn.b.handle_tick(current_time, &mut conn.sim, &mut conn.conn);
 
 		if let (ConnectEntity::Done(a), ConnectEntity::Done(b)) = (&mut conn.a, &mut conn.b) {
-			return (a.take().unwrap(), b.take().unwrap());
+			return Ok((a.take().unwrap(), b.take().unwrap()));
 		}
 
 		let next_time = min(sender_time, recvr_time);

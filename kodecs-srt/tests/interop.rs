@@ -721,6 +721,26 @@ fn listener_refuses_a_stream_id_and_libsrt_reports_why() {
 	assert!(stderr.contains("PREDEFINED:403"), "no refusal reported: {stderr}");
 }
 
+/// A libsrt caller with a valid passphrase must still meet our listener's minimum.
+#[test]
+#[ignore = "requires srt-live-transmit"]
+fn listener_requires_its_minimum_key_size() {
+	let mut socket = Socket::bind(Family::V4, 0.0, 0);
+	let _peer = Peer::live_transmit(
+		"file://con",
+		&format!(
+			"srt://127.0.0.1:{}?mode=caller&streamid={PUBLISH}{}",
+			socket.port(),
+			Cipher::Aes(KeySize::AES128).query()
+		),
+	);
+	let options = Cipher::Aes(KeySize::AES256).options(MediaDirection::Receive);
+	assert_eq!(
+		listen(&mut socket, options).expect_err("admitted"),
+		RejectReason::Core(CoreRejectReason::Unsecure)
+	);
+}
+
 /// libsrt's listener refuses our caller with a wrong passphrase as `BADSECRET`, and with none
 /// as `UNSECURE`.
 #[test]

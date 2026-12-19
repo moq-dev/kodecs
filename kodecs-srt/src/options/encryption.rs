@@ -22,8 +22,8 @@ pub enum MediaDirection {
 pub struct Encryption {
 	/// Local media direction when a passphrase is set.
 	pub direction: MediaDirection,
-	/// AES key size the caller generates. The default is AES-128. The listener uses
-	/// the key size in the caller's key material.
+	/// AES key size to generate as a caller or minimum size to accept as a listener.
+	/// [`KeySize::Unspecified`] generates AES-128 or accepts any supported size.
 	pub key_size: KeySize,
 	/// Shared passphrase (10–79 bytes), or `None` to disable encryption.
 	pub passphrase: Option<Passphrase>,
@@ -116,10 +116,10 @@ impl Debug for Passphrase {
 }
 
 // https://github.com/Haivision/srt/blob/master/docs/API/API-socket-options.md#srto_pbkeylen
-/// AES key length. Conversion accepts 0, 16, 24 or 32 bytes.
+/// AES key length for callers and minimum accepted length for listeners. Conversion accepts 0, 16, 24 or 32 bytes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub enum KeySize {
-	/// Use the default caller key size or follow the caller as a listener.
+	/// Generate AES-128 as a caller or accept any supported size as a listener.
 	#[default]
 	Unspecified,
 	/// Use a 16-byte key.
