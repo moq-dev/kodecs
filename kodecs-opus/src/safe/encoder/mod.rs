@@ -182,6 +182,8 @@ pub struct Encoder {
 	celt: celt::Encoder,
 	/// The input's last 10 ms, interleaved.
 	delay_buffer: Box<[f32; MAX_ENCODER_BUFFER * 2]>,
+	/// Each frame overwrites the active prefix with delay history and filtered input.
+	pcm_buf: Box<[f32; MAX_FRAME_BUF]>,
 	state: State,
 }
 
@@ -222,6 +224,7 @@ impl Encoder {
 			silk: silk::Encoder::new()?,
 			celt,
 			delay_buffer: super::heap_array(|| 0.0)?,
+			pcm_buf: super::heap_array(|| 0.0)?,
 			state: State::new(channels),
 		})
 	}
@@ -825,8 +828,7 @@ impl Encoder {
 		}
 		let mut enc = range::Encoder::new(&mut data[1..]);
 
-		let mut pcm_buf = [0.0f32; MAX_FRAME_BUF];
-		let pcm_buf = &mut pcm_buf[..(total_buffer + frame_size) * channels];
+		let pcm_buf = &mut self.pcm_buf[..(total_buffer + frame_size) * channels];
 		let start = (encoder_buffer - total_buffer) * channels;
 		pcm_buf[..total_buffer * channels].copy_from_slice(&self.delay_buffer[start..start + total_buffer * channels]);
 
