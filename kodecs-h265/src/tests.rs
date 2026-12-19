@@ -167,11 +167,16 @@ fn vectors_parse() {
 	for nal in vectors::SPSES {
 		let sps = Sps::parse(nal, MAX_BYTES).unwrap();
 		let head = Sps::parse_without_vui(nal, MAX_BYTES).unwrap();
+		assert_eq!(head.profile_tier_level, sps.profile_tier_level);
 		assert_eq!(head.seq_parameter_set_id, sps.seq_parameter_set_id);
 		assert_eq!(head.visible_rectangle(), sps.visible_rectangle());
 		assert!(!head.vui_parameters_present_flag);
 	}
-	Vps::parse(vectors::VPS, MAX_BYTES).unwrap();
+	let vps = Vps::parse(vectors::VPS, MAX_BYTES).unwrap();
+	assert_eq!(
+		vps.profile_tier_level.general.constraint_indicator_flags,
+		[0x90, 0, 0, 0, 0, 0]
+	);
 
 	let mut parser = Parser::new(MAX_BYTES);
 	parser.parse_vps(&Nalu::new(vectors::VPS, MAX_BYTES).unwrap()).unwrap();
@@ -229,6 +234,26 @@ fn vectors_read_their_fields() {
 	assert!(inter.short_term_ref_pic_set[1].inter_ref_pic_set_prediction_flag);
 }
 
+#[test]
+fn constraint_indicator_flags() {
+	// The NAL carries an emulation prevention byte between the four trailing zeros.
+	let profile = Sps::parse(vectors::SPS_SCALING_LIST, MAX_BYTES)
+		.unwrap()
+		.profile_tier_level
+		.general;
+	assert_eq!(profile.constraint_indicator_flags, [0x9d, 0x08, 0, 0, 0, 0]);
+	assert!(profile.max_422chroma_constraint_flag);
+	assert!(profile.lower_bit_rate_constraint_flag);
+
+	let mut nal = vectors::SPS.to_vec();
+	nal[16] |= 1; // general_inbld_flag immediately before general_level_idc.
+	for parse in [Sps::parse, Sps::parse_without_vui] {
+		let profile = parse(&nal, MAX_BYTES).unwrap().profile_tier_level.general;
+		assert_eq!(profile.constraint_indicator_flags, [0x90, 0, 0, 0, 0, 1]);
+		assert!(profile.inbld_flag);
+	}
+}
+
 /// A sub-layer that signals both its profile and its level carries `sub_layer_level_idc` once
 /// (7.3.3), and the sub-layers' ordering, which the SPS signals only for the highest, is
 /// inferred for those below.
@@ -242,6 +267,7 @@ fn sub_layers() {
 		assert_eq!(ptl.general, base.profile_tier_level.general);
 		assert!(ptl.sub_layer_profile_present_flag[0]);
 		assert_eq!(ptl.sub_layer[0].profile_idc, 1);
+		assert_eq!(ptl.sub_layer[0].constraint_indicator_flags, [0x90, 0, 0, 0, 0, 0]);
 		assert_eq!((sps.width(), sps.height()), (base.width(), base.height()));
 		assert!(
 			sps.max_dec_pic_buffering_minus1[..3]
