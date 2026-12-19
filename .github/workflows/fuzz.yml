@@ -69,10 +69,10 @@ jobs:
       - name: Fuzz
         # A low per-input timeout, so unbounded work an input causes is a finding. opus_encode runs
         # two encoders and two decoders per frame, about 20 inputs a second, so it gets longer.
-        run: nix develop --command just fuzz ${{ matrix.target }} -- -max_total_time=${{ matrix.target == 'opus_encode' && 1500 || 300 }} -timeout=10
+        run: nix develop .#ci --command just fuzz ${{ matrix.target }} -- -max_total_time=${{ matrix.target == 'opus_encode' && 1500 || 300 }} -timeout=10
 
       - name: Minimize corpus
-        run: nix develop --command just fuzz --minimize ${{ matrix.target }}
+        run: nix develop .#ci --command just fuzz --minimize ${{ matrix.target }}
 
       - name: Save corpus
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
