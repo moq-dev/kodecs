@@ -61,13 +61,17 @@ keeps output bit-exact and every proof passing, and reports its effect.
   7.6%. Profile again before choosing the next step. Keep using the scalar
   line filter as an independent check. The kernel sets select luma motion
   compensation only, so any new SIMD variant needs its own forced comparison.
+- [CAVLC lookahead](https://github.com/moq-dev/kodecs/pull/374) took 10.7%
+  of Callgrind instructions on x86_64 x264 camera Baseline 720p, compared
+  with 2.1% for the VLC scan. Reading a three-byte window cut whole-clip
+  instructions by 9.5% and the CAVLC kernel's by 19.9%. Native timings on
+  the shared host were noisy. Re-profile before changing the lookup tables.
 - Profile-driven order next, landing each measured step separately and
   re-profiling before moving on:
   1. Deblocking row/edge setup (8.7% of simulated cycles on x86_64 Main 720p).
   2. Per-macroblock state and memory clearing (8.1%).
-  3. CAVLC linear VLC lookup (`cavlc::vlc`) on Baseline clips (verify its
-     Baseline profile share first, since the numbers above are from Main
-     720p/CABAC). Updating the proof obligations of already-verified functions
+  3. CAVLC linear VLC lookup (`cavlc::vlc`) on Baseline clips if the remaining
+     scan cost warrants a table. Updating the proof obligations of already-verified functions
      in `kodecs-h264/src/decode/cavlc.rs` stays within the Verus freeze; keep
      `just verify` passing.
   4. Hot kernels: prefer safe SIMD / vectorized Rust where possible, measuring
