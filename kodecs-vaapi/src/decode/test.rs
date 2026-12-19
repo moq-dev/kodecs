@@ -44,7 +44,7 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 
 	let (display, mock) = Mock::open(State::default());
 	probe(&display, Codec::H265).expect("the fake decodes H.265");
-	let mut decoder = Decoder::from_display(display, Codec::H265);
+	let mut decoder = Decoder::from_display(display, Codec::H265).unwrap();
 
 	let failed = decoder.decode(&unit, 0).expect_err("a truncated SPS decodes");
 	let timestamps: Vec<_> = failed.frames.iter().map(|frame| frame.timestamp).collect();
@@ -68,4 +68,23 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 	assert!(decoder.flush().expect("the fake downloads").is_empty());
 	drop(decoder);
 	assert!(mock.state().terminated(), "the display outlived the decoder");
+}
+
+#[test]
+fn av1_decode_is_refused_before_opening_a_device() {
+	use crate::{
+		mock::{Mock, State},
+		Codec,
+	};
+	let (display, _mock) = Mock::open(State::default());
+	let probe = super::probe(&display, Codec::Av1).unwrap_err();
+	let open = super::Decoder::new(super::Config {
+		codec: Codec::Av1,
+		device: Some("/dev/null".into()),
+	})
+	.err()
+	.expect("AV1 is encode-only");
+	for error in [probe, open] {
+		assert!(error.to_string().contains("AV1 decoding is not supported"), "{error:#}");
+	}
 }

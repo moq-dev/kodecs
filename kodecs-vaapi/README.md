@@ -6,7 +6,7 @@
 > it. The encoder and the decoder have both been checked against ffmpeg's
 > software codecs on Intel hardware (see below).
 
-A small, self-contained **VA-API H.264 / H.265 hardware codec** for Linux (Intel / AMD),
+A small, self-contained **VA-API H.264 / H.265 codec and AV1 encoder** for Linux (Intel / AMD),
 derived from
 [discord/cros-libva @ discord-0.0.13](https://github.com/discord/cros-libva/tree/discord-0.0.13)
 and
@@ -20,6 +20,11 @@ when upgrading from [`moq-vaapi`](https://github.com/moq-dev/vaapi).
 
 ## What it does
 
+- **AV1 Main profile encode** produces 8-bit 4:2:0 OBUs, with a sequence
+  header at each keyframe and one reference for low-delay inter frames.
+  The single tile supports up to 4096 × 2304. Use `encode::probe` and
+  `Limits::check` to check the visible size against the driver's alignment
+  (64 × 16 on the Radeon 890M). AV1 decoding is unsupported.
 - **H.264 and H.265 encode** over VA-API: an Annex-B elementary stream out
   (packed parameter sets, low-latency IPPP, the color space labelled in the VUI).
   The encoder uses VBR with equal target and peak rates on Intel iHD when

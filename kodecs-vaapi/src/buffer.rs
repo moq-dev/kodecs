@@ -38,11 +38,13 @@ macro_rules! va_bitfield_wrapper {
 	};
 }
 
+mod av1;
 mod enc_misc;
 mod h264;
 mod hevc;
 mod proc_pipeline;
 
+pub use av1::*;
 pub use enc_misc::*;
 pub use h264::*;
 pub use hevc::*;
@@ -90,10 +92,13 @@ impl Buffer {
 			BufferType::SliceData(data) => (data.as_mut_ptr().cast(), data.len(), 1),
 			BufferType::EncSequenceParameter(EncSequenceParameter::H264(wrapper)) => one(wrapper.inner_mut()),
 			BufferType::EncSequenceParameter(EncSequenceParameter::Hevc(wrapper)) => one(wrapper.inner_mut()),
+			BufferType::EncSequenceParameter(EncSequenceParameter::Av1(wrapper)) => one(wrapper.0.as_mut()),
 			BufferType::EncPictureParameter(EncPictureParameter::H264(wrapper)) => one(wrapper.inner_mut()),
 			BufferType::EncPictureParameter(EncPictureParameter::Hevc(wrapper)) => one(wrapper.inner_mut()),
+			BufferType::EncPictureParameter(EncPictureParameter::Av1(wrapper)) => one(wrapper.0.as_mut()),
 			BufferType::EncSliceParameter(EncSliceParameter::H264(wrapper)) => one(wrapper.inner_mut()),
 			BufferType::EncSliceParameter(EncSliceParameter::Hevc(wrapper)) => one(wrapper.inner_mut()),
+			BufferType::EncSliceParameter(EncSliceParameter::Av1(wrapper)) => one(wrapper.0.as_mut()),
 			BufferType::EncCodedBuffer(size) => (std::ptr::null_mut(), *size, 1),
 			BufferType::EncMiscParameter(EncMiscParameter::FrameRate(wrapper)) => one(wrapper.inner_mut()),
 			BufferType::EncMiscParameter(EncMiscParameter::RateControl(wrapper)) => one(wrapper.inner_mut()),
@@ -233,6 +238,8 @@ pub enum IQMatrix {
 
 /// Abstraction over the `EncSequenceParameter` types we support.
 pub enum EncSequenceParameter {
+	/// AV1 EncSequenceParameterBufferAV1.
+	Av1(av1::EncSequenceParameterBufferAV1),
 	/// Abstraction over `VAEncSequenceParameterBufferH264`
 	H264(h264::EncSequenceParameterBufferH264),
 	/// Abstraction over `VAEncSequenceParameterBufferHEVC`
@@ -241,6 +248,8 @@ pub enum EncSequenceParameter {
 
 /// Abstraction over the `EncPictureParameter` types we support.
 pub enum EncPictureParameter {
+	/// AV1 EncPictureParameterBufferAV1.
+	Av1(av1::EncPictureParameterBufferAV1),
 	/// Abstraction over `VAEncPictureParameterBufferH264`
 	H264(h264::EncPictureParameterBufferH264),
 	/// Abstraction over `VAEncPictureParameterBufferHEVC`
@@ -249,6 +258,8 @@ pub enum EncPictureParameter {
 
 /// Abstraction over the `EncSliceParameter` types we support.
 pub enum EncSliceParameter {
+	/// AV1 EncTileGroupBufferAV1.
+	Av1(av1::EncTileGroupBufferAV1),
 	/// Abstraction over `VAEncSliceParameterBufferH264`
 	H264(h264::EncSliceParameterBufferH264),
 	/// Abstraction over `VAEncSliceParameterBufferHEVC`
@@ -355,6 +366,8 @@ pub enum EncMiscParameter {
 /// Abstraction over the `VAEncPackedHeaderType` enum values we support.
 #[repr(u32)]
 pub enum EncPackedHeaderType {
+	/// A complete raw header, such as an AV1 temporal delimiter.
+	RawData = bindings::VAEncPackedHeaderType::VAEncPackedHeaderRawData,
 	/// Sequence header
 	Sequence = bindings::VAEncPackedHeaderType::VAEncPackedHeaderSequence,
 	/// Picture header

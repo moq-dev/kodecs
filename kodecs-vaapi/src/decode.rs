@@ -379,6 +379,7 @@ impl Decoder {
 	/// codec. A named node is never swapped for another.
 	pub fn new(config: Config) -> anyhow::Result<Self> {
 		let codec = config.codec;
+		check_codec(codec)?;
 		let (device, display) = match config.device {
 			Some(device) => {
 				let display =
@@ -391,16 +392,17 @@ impl Decoder {
 		};
 
 		tracing::info!("opened VA-API {codec:?} decoder on {device:?}");
-		Ok(Self::from_display(display, codec))
+		Self::from_display(display, codec)
 	}
 
 	/// Decodes `codec` on `display`, whose driver [`probe`] has passed.
-	pub(crate) fn from_display(display: Display, codec: Codec) -> Self {
+	pub(crate) fn from_display(display: Display, codec: Codec) -> anyhow::Result<Self> {
 		let inner = match codec {
 			Codec::H264 => Inner::H264(H264::new(display)),
 			Codec::H265 => Inner::H265(h265::Decoder::new(display)),
+			Codec::Av1 => bail!("AV1 decoding is not supported"),
 		};
-		Self { inner }
+		Ok(Self { inner })
 	}
 
 	/// Decodes one Annex-B access unit, returning the pictures that came due, in
@@ -1439,6 +1441,7 @@ fn copy_plane(
 /// Baseline, Main, or High profile (H.264) or for the Main profile (H.265),
 /// or when it cannot be asked.
 pub fn probe(display: &Display, codec: Codec) -> anyhow::Result<()> {
+	check_codec(codec)?;
 	let profiles = display
 		.query_config_profiles()
 		.map_err(|e| anyhow!("query VA profiles: {e:?}"))?;
@@ -1453,6 +1456,7 @@ pub fn probe(display: &Display, codec: Codec) -> anyhow::Result<()> {
 					| VAProfile::VAProfileH264High
 			),
 			Codec::H265 => *profile == VAProfile::VAProfileHEVCMain,
+			Codec::Av1 => false,
 		})
 		.any(|profile| {
 			display
@@ -1464,6 +1468,11 @@ pub fn probe(display: &Display, codec: Codec) -> anyhow::Result<()> {
 		bail!("driver exposes no {codec:?} decode entrypoint");
 	}
 
+	Ok(())
+}
+
+fn check_codec(codec: Codec) -> anyhow::Result<()> {
+	anyhow::ensure!(codec != Codec::Av1, "AV1 decoding is not supported");
 	Ok(())
 }
 
@@ -3028,6 +3037,7 @@ mod tests {
 				"-f",
 				"h264",
 			]),
+			Codec::Av1 => return None,
 			Codec::H265 => {
 				// x265's defaults are open GOPs, so the second keyframe is a CRA
 				// picture with leading pictures that refer across it.
@@ -3063,6 +3073,7 @@ mod tests {
 			// H.264 and first_slice_segment_in_pic_flag for H.265: either way, set
 			// on the first slice of a picture.
 			let (is_slice, starts_picture, starts_unit) = match codec {
+				Codec::Av1 => unreachable!("Annex B only"),
 				Codec::H264 => {
 					let nal_type = nal[0] & 0x1f;
 					let is_slice = (1..=5).contains(&nal_type);

@@ -25,7 +25,7 @@ pub fn display() -> Display {
 	Display::open_drm_display(&device).unwrap_or_else(|err| panic!("open {}: {err}", device.display()))
 }
 
-/// An H.264 configuration at 30 fps with the full QP range, the color a decoder assumes, and no node named.
+/// An H.264 configuration at 30 fps with the default QP range, the color a decoder assumes, and no node named.
 pub fn encode_config(width: u32, height: u32, bitrate: u32, gop: u32) -> crate::encode::Config {
 	crate::encode::Config {
 		codec: Codec::H264,
@@ -34,7 +34,7 @@ pub fn encode_config(width: u32, height: u32, bitrate: u32, gop: u32) -> crate::
 		framerate: 30,
 		bitrate,
 		gop: std::num::NonZeroU32::new(gop).expect("a nonzero GOP"),
-		qp: crate::encode::DEFAULT_MIN_QP..=crate::encode::MAX_QP,
+		qp: None,
 		device: None,
 		color: crate::Color::infer(height),
 	}
@@ -70,11 +70,12 @@ pub fn temp_path(codec: Codec) -> PathBuf {
 	let extension = match codec {
 		Codec::H264 => "264",
 		Codec::H265 => "265",
+		Codec::Av1 => "obu",
 	};
 	std::env::temp_dir().join(format!("kodecs-vaapi-{}-{index}.{extension}", std::process::id()))
 }
 
-/// Decodes an Annex-B stream with ffmpeg's software decoder into packed NV12
+/// Decodes an elementary stream with ffmpeg's software decoder into packed NV12
 /// pictures, one after another.
 pub fn ffmpeg_decode(codec: Codec, stream: &[u8]) -> Vec<u8> {
 	// ffmpeg reads the elementary stream from a file rather than a pipe, so

@@ -42,6 +42,8 @@ functions=(
     vaQueryVendorString vaRenderPicture vaSyncSurface vaTerminate vaUnmapBuffer
 )
 types=(
+    VAEncSequenceParameterBufferAV1 VAEncPictureParameterBufferAV1 VAEncTileGroupBufferAV1
+    VAConfigAttribValEncAV1 VAConfigAttribValEncAV1Ext1 VAConfigAttribValEncAV1Ext2
     VABufferID VABufferType VACodedBufferSegment VAConfigAttrib VAConfigAttribType
     VAConfigAttribValEncHEVCBlockSizes VAConfigAttribValEncHEVCFeatures VAConfigID VAContextID
     VADRMPRIMESurfaceDescriptor VADisplay VAEncMiscParameterBuffer VAEncMiscParameterFrameRate
@@ -57,6 +59,7 @@ types=(
     VASurfaceAttribType VASurfaceID
 )
 vars=(
+    VA_ENC_PACKED_HEADER_RAW_DATA
     VA_ATTRIB_NOT_SUPPORTED VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK VA_ENC_PACKED_HEADER_PICTURE
     VA_ENC_PACKED_HEADER_SEQUENCE VA_ENC_PACKED_HEADER_SLICE VA_EXPORT_SURFACE_COMPOSED_LAYERS
     VA_EXPORT_SURFACE_READ_ONLY VA_FOURCC_ARGB VA_FOURCC_BGRA VA_FOURCC_BGRX VA_FOURCC_I420

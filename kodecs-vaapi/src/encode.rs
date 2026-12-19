@@ -5,7 +5,7 @@
 // Adapted from discord/cros-codecs (encoder/stateless/h264/vaapi.rs), itself
 // BSD-3-Clause / Copyright The ChromiumOS Authors. See LICENSE.cros-codecs.
 
-//! Thin VA-API H.264 and H.265 encoder built on the vendored libva binding.
+//! Thin VA-API H.264, H.265 and AV1 encoder built on the vendored libva binding.
 //!
 //! For H.264 it writes the SPS, PPS, and slice headers with kodecs-h264, and
 //! drives libva directly for surface upload +
@@ -13,6 +13,12 @@
 //! encoder framework. The per-frame VA buffer population is ported from
 //! cros-codecs's `encoder/stateless/h264/vaapi.rs`. H.265 writes its own
 //! parameter sets and slice headers (see `h265.rs`).
+//!
+//! AV1 emits low-overhead OBUs, with a temporal delimiter per picture and a
+//! sequence header on each keyframe. H.264 and H.265 use Annex B.
+//! AV1 uses one tile up to 4096 × 2304. The visible size must meet the
+//! driver's alignment because AV1 has no conformance window for cropping.
+//! Use [`Limits::check`] to check the size before opening the encoder.
 //!
 //! Low-latency only: IPPP (no B-frames), one reference frame, matching the
 //! VideoToolbox / Media Foundation / NVENC backends in moq-video.
@@ -26,7 +32,7 @@
 //!   the GPU.
 //! - [`Encoder::encode_nv12`] uploads CPU pixels.
 //!
-//! Checked on Intel Meteor Lake and Arrow Lake with the iHD driver, and on an
+//! H.264 and H.265 checked on Intel Meteor Lake and Arrow Lake with the iHD driver, and on an
 //! AMD RX 9070 with radeonsi, by decoding with ffmpeg's software decoder: CPU
 //! and DMA-BUF input come back above 35 dB luma PSNR, and BGRX converts to
 //! BT.601 and BT.709 with every channel within 6 code values of the reference.
@@ -60,9 +66,11 @@ use kodecs_h264::{
 	SliceHeaderBuilder, SliceType, Sps, SpsBuilder, Timing, VideoSignal, Vui,
 };
 
+mod av1;
+mod bits;
 mod h265;
 
-/// The recommended quantizer floor, the start of [`Config::qp`].
+/// The recommended H.264 and H.265 quantizer floor for [`Config::qp`].
 ///
 /// This is a recommendation, not the finest floor [`Encoder::new`] accepts,
 /// which is 0. The floor is the quality: the rate controller holds the stream to
@@ -101,7 +109,7 @@ const LIMIT: u32 = 2048;
 /// ```no_run
 /// use std::num::NonZeroU32;
 ///
-/// use kodecs_vaapi::encode::{Config, DEFAULT_MIN_QP, MAX_QP};
+/// use kodecs_vaapi::encode::Config;
 /// use kodecs_vaapi::{Codec, Color};
 ///
 /// let config = Config {
@@ -111,14 +119,14 @@ const LIMIT: u32 = 2048;
 ///     framerate: 30,
 ///     bitrate: 2_000_000,
 ///     gop: NonZeroU32::new(60).unwrap(),
-///     qp: DEFAULT_MIN_QP..=MAX_QP,
+///     qp: None,
 ///     device: None,
 ///     color: Color::infer(720),
 /// };
 /// ```
 #[derive(Clone, Debug)]
 pub struct Config {
-	/// The format to encode, Main profile either way.
+	/// The format to encode, Main profile.
 	pub codec: Codec,
 	/// Visible frame width in pixels.
 	pub width: u32,
@@ -132,21 +140,19 @@ pub struct Config {
 	pub bitrate: u32,
 	/// Keyframe interval in frames.
 	pub gop: NonZeroU32,
-	/// The quantizers the rate controller may pick between, from the finest to
-	/// the coarsest. [`DEFAULT_MIN_QP`]`..=`[`MAX_QP`] leaves the ceiling to
-	/// the bitrate. A picture the bitrate cannot code at the ceiling spends past
-	/// the bitrate instead.
-	///
-	/// [`Encoder::new`] refuses a range past [`MAX_QP`], an empty one, and a
-	/// ceiling of 0, which libva reads as no ceiling at all.
-	pub qp: RangeInclusive<u8>,
+	/// Inclusive quantizer bounds. `None` selects `24..=51` for H.264/H.265
+	/// or `1..=255` for AV1 qindices. A higher floor spends fewer bits on
+	/// calm scenes. A low ceiling can push busy scenes past the bitrate.
+	/// The range must be nonempty and the ceiling nonzero and at most 51
+	/// for H.264/H.265 or 255 for AV1.
+	pub qp: Option<RangeInclusive<u8>>,
 	/// DRM render node to open (e.g. `/dev/dri/renderD128`).
 	///
 	/// `None` opens the first node whose driver can encode
 	/// [`codec`](Self::codec) at this frame size, and [`Encoder::config`] then
 	/// names the node it picked.
 	pub device: Option<PathBuf>,
-	/// Color space written into the SPS, and the target of a conversion from RGB.
+	/// Color space written into the sequence header, and the target of a conversion from RGB.
 	///
 	/// [`Color::infer`] for the height is what a decoder assumes for an
 	/// unlabelled stream.
@@ -240,6 +246,7 @@ struct PictureInfo<'a> {
 /// The bitstream syntax of the stream being encoded.
 #[expect(clippy::large_enum_variant, reason = "one per encoder, built once and never moved")]
 enum Syntax {
+	Av1(av1::Stream),
 	H264 {
 		sps: Sps,
 		pps: Pps,
@@ -253,9 +260,26 @@ enum Syntax {
 	},
 }
 
-/// A VA-API H.264 or H.265 encoder. Built once, fed NV12 frames, emits an Annex-B stream.
+/// The effective quantizer bounds. A ceiling of zero would turn off libva's limit.
+fn quantizers(codec: Codec, requested: Option<&RangeInclusive<u8>>) -> anyhow::Result<(u8, u8)> {
+	let (floor, max) = match codec {
+		Codec::H264 | Codec::H265 => (DEFAULT_MIN_QP, MAX_QP),
+		Codec::Av1 => (1, u8::MAX),
+	};
+	let Some(range) = requested else {
+		return Ok((floor, max));
+	};
+	anyhow::ensure!(
+		!range.is_empty() && (1..=max).contains(range.end()),
+		"a QP range of {range:?}, which needs a floor at or below a ceiling of 1 to {max}"
+	);
+	Ok((*range.start(), *range.end()))
+}
+
+/// A low-latency VA-API encoder producing Annex B (H.264/H.265) or AV1 OBUs.
 pub struct Encoder {
 	config: Config,
+	qp: (u8, u8),
 	syntax: Syntax,
 
 	// Source surface (reused; NV12 re-uploaded per frame) and a 2-deep
@@ -292,7 +316,7 @@ impl Encoder {
 	/// # Errors
 	///
 	/// Fails when the frame size is zero or odd or outside the driver's [`Limits`], when [`Config::qp`] is empty,
-	/// reaches past [`MAX_QP`] or ends at 0, when libva cannot be loaded, when the named node cannot be opened
+	/// exceeds its codec’s bounds or ends at 0, when libva cannot be loaded, when the named node cannot be opened
 	/// or does not encode the codec (a named node is never swapped for
 	/// another), when no node encodes it, and when the driver refuses the
 	/// session or, for H.265, requires a coding tool this encoder does not write
@@ -303,14 +327,7 @@ impl Encoder {
 		if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
 			anyhow::bail!("a {width}x{height} frame, which 4:2:0 chroma needs nonzero and even");
 		}
-		// libva reads a zero ceiling as unset, so 0..=0 would lift the ceiling.
-		// `is_empty` also refuses an exhausted range, whose bounds are unspecified.
-		if config.qp.is_empty() || !(1..=MAX_QP).contains(config.qp.end()) {
-			anyhow::bail!(
-				"a QP range of {:?}, which needs a floor at or below a ceiling of 1 to {MAX_QP}",
-				config.qp
-			);
-		}
+		let qp = quantizers(config.codec, config.qp.as_ref())?;
 		let codec = config.codec;
 		let (device, display) = match config.device.take() {
 			Some(device) => {
@@ -351,6 +368,7 @@ impl Encoder {
 		// them. radeonsi needs them for H.264: it takes the slice's NAL header
 		// from the packed one, and drops the packed parameter sets without one.
 		let wanted = match codec {
+			Codec::Av1 => av1::PACKED,
 			Codec::H264 => VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE,
 			Codec::H265 => VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_SLICE,
 		};
@@ -379,6 +397,7 @@ impl Encoder {
 		limits(&display, codec, entrypoint, &mut va_config)?.check(width, height)?;
 
 		let syntax = match codec {
+			Codec::Av1 => Syntax::Av1(av1::Stream::new(&display, entrypoint, &mut va_config, &config)?),
 			Codec::H264 => {
 				let (sps, pps) = build_sps_pps(&config)?;
 				Syntax::H264 { sps, pps, packed }
@@ -394,6 +413,7 @@ impl Encoder {
 		let size = match &syntax {
 			Syntax::H264 { .. } => (config.width, config.height),
 			Syntax::H265 { stream, .. } => stream.coded(),
+			Syntax::Av1(stream) => stream.coded,
 		};
 
 		let context = display
@@ -425,6 +445,7 @@ impl Encoder {
 		config.device = Some(device);
 		Ok(Self {
 			config,
+			qp,
 			syntax,
 			input: Some(input),
 			nv12,
@@ -442,8 +463,8 @@ impl Encoder {
 		})
 	}
 
-	/// Encodes one tightly-packed NV12 frame, returning Annex-B (with the
-	/// parameter sets inline on each IDR). `keyframe` forces an IDR.
+	/// Encodes one tightly-packed NV12 frame, returning Annex B or AV1 OBUs.
+	/// Every keyframe carries sequence headers. `keyframe` forces one.
 	///
 	/// # Errors
 	///
@@ -464,7 +485,7 @@ impl Encoder {
 			.and_then(|()| encoder.encode_surface(input, keyframe))
 	}
 
-	/// Encodes one frame held in a DMA-BUF, returning Annex-B like
+	/// Encodes one frame held in a DMA-BUF, returning the same format as
 	/// [`encode_nv12`](Self::encode_nv12).
 	///
 	/// An NV12 buffer at the encoder's size, which the encoder reads without
@@ -501,6 +522,7 @@ impl Encoder {
 		let unpadded = match &self.syntax {
 			Syntax::H264 { .. } => size.0.is_multiple_of(16) && size.1.is_multiple_of(16),
 			Syntax::H265 { stream, .. } => stream.coded() == size,
+			Syntax::Av1(stream) => stream.coded == size,
 		};
 		let in_place = fourcc == VA_FOURCC_NV12
 			&& (buffer.width, buffer.height) == size
@@ -610,6 +632,7 @@ impl Encoder {
 		let buffers = match &self.syntax {
 			Syntax::H264 { sps, pps, packed } => h264_buffers(sps, pps, &info, *packed)?,
 			Syntax::H265 { stream, packed } => stream.buffers(&self.config, &info, *packed),
+			Syntax::Av1(stream) => stream.buffers(&self.config, &info, self.qp),
 		};
 
 		let mut picture = Picture::new(Rc::clone(&self.context), source);
@@ -623,7 +646,7 @@ impl Encoder {
 		let bits_per_second = self.config.bitrate;
 		// libva reads a zero bound as unset. `new` refuses a ceiling of 0, and a
 		// floor of 0 is no floor either way.
-		let (min_qp, max_qp) = (*self.config.qp.start(), *self.config.qp.end());
+		let (min_qp, max_qp) = self.qp;
 		let rc = EncMiscParameterRateControl::new(
 			bits_per_second,
 			100,                    // target_percentage: VBR's target is its peak
@@ -726,6 +749,8 @@ pub struct Limits {
 	pub max_height: Option<u32>,
 	/// The multiple, across and down, a frame is rounded up to when it is coded.
 	round: (u32, u32),
+	// AV1 has no conformance window to crop a driver-rounded output.
+	visible_alignment: (u32, u32),
 }
 
 impl Limits {
@@ -735,6 +760,11 @@ impl Limits {
 	///
 	/// Fails naming the bound that the frame, at the size it is coded at, breaks.
 	pub fn check(&self, width: u32, height: u32) -> anyhow::Result<()> {
+		let (x, y) = self.visible_alignment;
+		anyhow::ensure!(
+			width.is_multiple_of(x) && height.is_multiple_of(y),
+			"AV1 needs a visible size aligned to {x}x{y} on this driver, got {width}x{height}"
+		);
 		let round = |size: u32, to: u32| size.checked_next_multiple_of(to).unwrap_or(u32::MAX);
 		let coded = (round(width, self.round.0), round(height, self.round.1));
 		let at = match coded == (width, height) {
@@ -762,10 +792,13 @@ impl Limits {
 ///
 /// Fails when the driver offers neither the full nor the low-power Main
 /// profile encode entrypoint for `codec`, refuses an encode config for it, or
-/// cannot be asked, and for H.265 when it requires a coding tool this encoder
+/// cannot be asked, and for H.265 or AV1 when it requires a coding tool this encoder
 /// does not write.
 pub fn probe(display: &Display, codec: Codec) -> anyhow::Result<Limits> {
 	let entrypoint = encode_entrypoint(display, codec)?;
+	if codec == Codec::Av1 {
+		av1::Tools::query(display, entrypoint)?;
+	}
 	let attrs = vec![VAConfigAttrib {
 		type_: VAConfigAttribType::VAConfigAttribRTFormat,
 		value: VA_RT_FORMAT_YUV420,
@@ -798,9 +831,22 @@ fn limits(
 		bound(VASurfaceAttribType::VASurfaceAttribMaxWidth)?,
 		bound(VASurfaceAttribType::VASurfaceAttribMaxHeight)?,
 	);
-	let round = match codec {
-		Codec::H264 => (1, 1),
-		Codec::H265 => h265::round(display, entrypoint, va_config)?,
+	// AV1 section 6.8.14 limits one tile to 4096 pixels across and 4096 × 2304 pixels.
+	let (max_width, max_height) = if codec == Codec::Av1 {
+		(
+			Some(max_width.unwrap_or(4096).min(4096)),
+			Some(max_height.unwrap_or(2304).min(2304)),
+		)
+	} else {
+		(max_width, max_height)
+	};
+	let (round, visible_alignment) = match codec {
+		Codec::H264 => ((1, 1), (1, 1)),
+		Codec::H265 => (h265::round(display, entrypoint, va_config)?, (1, 1)),
+		Codec::Av1 => {
+			let align = alignment(va_config);
+			(av1::round(align), align)
+		}
 	};
 	Ok(Limits {
 		min_width,
@@ -808,7 +854,25 @@ fn limits(
 		max_width,
 		max_height,
 		round,
+		visible_alignment,
 	})
+}
+
+/// Returns the surface alignment the driver encodes at, in samples across and down: 1 where it names none.
+///
+/// radeonsi encodes a picture rounded up to it (64 by 16) and rewrites the SPS
+/// at that size, keeping our conformance window, so a coded size short of it
+/// would decode with the wrong crop.
+fn alignment(va_config: &mut VaConfig) -> (u32, u32) {
+	let named = va_config
+		.query_surface_attributes_by_type(VASurfaceAttribType::VASurfaceAttribAlignmentSize)
+		.ok()
+		.and_then(|values| values.into_iter().next());
+	match named {
+		// VASurfaceAttribAlignmentStruct: log2 width in bits 0-3, log2 height in bits 4-7.
+		Some(GenericValue::Integer(value)) => (1 << (value & 0xf), 1 << ((value >> 4) & 0xf)),
+		_ => (1, 1),
+	}
 }
 
 /// Returns the VA profile `codec` is encoded in.
@@ -816,6 +880,7 @@ fn profile(codec: Codec) -> VAProfile::Type {
 	match codec {
 		Codec::H264 => VAProfile::VAProfileH264Main,
 		Codec::H265 => h265::PROFILE,
+		Codec::Av1 => VAProfile::VAProfileAV1Profile0,
 	}
 }
 
@@ -1307,7 +1372,7 @@ fn build_enc_slice_param(
 	)))
 }
 
-/// Returns the packed-header parameter and data buffers for the first `bits` of `data`, a NAL unit that carries its own emulation prevention.
+/// Returns the parameter and data buffers for a complete packed header, including any emulation prevention.
 fn packed_header(kind: EncPackedHeaderType, data: &[u8], bits: usize) -> [BufferType; 2] {
 	let param = BufferType::EncPackedHeaderParameter(EncPackedHeaderParameter::new(kind, bits as u32, true));
 	let payload = BufferType::EncPackedHeaderData(data.to_vec());
@@ -1353,6 +1418,7 @@ mod tests {
 		match codec {
 			Codec::H264 => (5, &[7, 8]),
 			Codec::H265 => (19, &[32, 33, 34]),
+			Codec::Av1 => unreachable!("Annex B only"),
 		}
 	}
 
@@ -1416,6 +1482,7 @@ mod tests {
 				types.push(match codec {
 					Codec::H264 => unit[i + 3] & 0x1f,
 					Codec::H265 => (unit[i + 3] >> 1) & 0x3f,
+					Codec::Av1 => unreachable!("Annex B only"),
 				});
 				i += 3;
 			}
@@ -1523,7 +1590,7 @@ mod tests {
 		for codec in CODECS {
 			let mut encoder = encoder(Config {
 				codec,
-				qp: 1..=8,
+				qp: Some(1..=8),
 				..crate::testing::encode_config(width, height, 2_000_000, 30)
 			});
 			let unit = encoder.encode_nv12(&noise, true).expect("encode");
@@ -1540,8 +1607,18 @@ mod tests {
 	#[test]
 	#[ignore = "requires a VA-API render node and FFmpeg"]
 	fn the_stream_is_labelled_with_its_color_space() {
-		for codec in CODECS {
-			for (color, expected) in [(Color::BT601, "tv,smpte170m"), (Color::BT709, "tv,bt709")] {
+		for codec in codecs_with_av1() {
+			for (color, expected) in [
+				(Color::BT601, "tv,smpte170m"),
+				(Color::BT709, "tv,bt709"),
+				(
+					Color {
+						full_range: true,
+						..Color::BT709
+					},
+					"pc,bt709",
+				),
+			] {
 				let mut encoder = encoder(Config { color, ..config(codec) });
 				let unit = encoder
 					.encode_nv12(&nv12_frame(WIDTH, HEIGHT, 0), true)
@@ -1584,6 +1661,7 @@ mod tests {
 			max_width: Some(4096),
 			max_height: Some(2304),
 			round: (64, 16),
+			visible_alignment: (1, 1),
 		};
 		for (width, height) in [(384, 2), (322, 2304), (4096, 128)] {
 			limits.check(width, height).expect("inside every bound");
@@ -1598,12 +1676,20 @@ mod tests {
 			assert!(err.to_string().contains(named), "{width}x{height}: {err:#}");
 		}
 
+		let av1 = Limits {
+			visible_alignment: (64, 16),
+			..limits
+		};
+		av1.check(640, 480).unwrap();
+		av1.check(852, 478).expect_err("driver would change the visible size");
+
 		let unknown = Limits {
 			min_width: None,
 			min_height: None,
 			max_width: None,
 			max_height: None,
 			round: (1, 1),
+			visible_alignment: (1, 1),
 		};
 		unknown.check(2, 2).expect("no bound to break");
 		unknown.check(u32::MAX, u32::MAX).expect("no bound to break");
@@ -1666,7 +1752,7 @@ mod tests {
 	fn an_invalid_qp_range_is_refused() {
 		for qp in [30..=52, RangeInclusive::new(34, 30), 0..=0] {
 			let err = Encoder::new(Config {
-				qp: qp.clone(),
+				qp: Some(qp.clone()),
 				..config(Codec::H264)
 			})
 			.err()
@@ -1705,7 +1791,7 @@ mod tests {
 			let second_idr = |qp: RangeInclusive<u8>| {
 				let config = Config {
 					codec,
-					qp,
+					qp: Some(qp),
 					..crate::testing::encode_config(SIZE.0, SIZE.1, 1_400_000, 30)
 				};
 				coded_sizes(config, 31, |_| text.clone())[30]
@@ -1743,7 +1829,7 @@ mod tests {
 			let mean = |qp: RangeInclusive<u8>| {
 				let config = Config {
 					codec,
-					qp,
+					qp: Some(qp),
 					..crate::testing::encode_config(SIZE.0, SIZE.1, 8_000_000, 300)
 				};
 				let sizes = coded_sizes(config, 90, calm);
@@ -1857,7 +1943,11 @@ mod tests {
 	#[test]
 	#[ignore = "requires a VA-API render node and FFmpeg"]
 	fn a_buffer_short_of_whole_coding_blocks_is_blitted() {
-		for (codec, (width, height)) in [(Codec::H264, (1920, 1080)), (Codec::H265, (1920, 1076))] {
+		let cases = [(Codec::H264, (1920, 1080)), (Codec::H265, (1920, 1076))];
+		for (codec, (width, height)) in cases
+			.into_iter()
+			.chain(av1_available().then_some((Codec::Av1, (640, 480))))
+		{
 			let mut encoder = encoder(Config {
 				width,
 				height,
@@ -1882,7 +1972,7 @@ mod tests {
 	#[test]
 	#[ignore = "requires a VA-API render node and FFmpeg"]
 	fn a_yuv_dmabuf_in_another_space_is_converted() {
-		for codec in CODECS {
+		for codec in codecs_with_av1() {
 			let mut encoder = encoder(Config {
 				color: Color::BT601,
 				..config(codec)
@@ -1936,23 +2026,32 @@ mod tests {
 	#[test]
 	#[ignore = "requires a VA-API render node and FFmpeg"]
 	fn an_nv12_dmabuf_encodes_in_place() {
-		for codec in CODECS {
-			let mut encoder = encoder(config(codec));
+		for codec in codecs_with_av1() {
+			let height = if codec == Codec::Av1 {
+				HEIGHT.next_multiple_of(64)
+			} else {
+				HEIGHT
+			};
+			let mut encoder = encoder(Config {
+				height,
+				..config(codec)
+			});
 			let display = crate::testing::display();
 			let mut stream = Vec::new();
 			for step in 0..5 {
-				let buffer = nv12_dmabuf(&display, (WIDTH, HEIGHT), step);
+				let buffer = nv12_dmabuf(&display, (WIDTH, height), step);
 				stream.extend(encoder.encode_dmabuf(buffer, false).expect("encode the DMA-BUF"));
 			}
+			assert!(encoder.processor.is_none(), "in-place input bypasses VPP");
 			let decoded = ffmpeg_decode(codec, &stream);
-			let len = nv12_frame(WIDTH, HEIGHT, 0).len();
+			let len = nv12_frame(WIDTH, height, 0).len();
 			assert_eq!(decoded.len(), 5 * len, "{codec:?}");
 			for step in 0..5 {
 				let psnr = luma_psnr(
-					&nv12_frame(WIDTH, HEIGHT, step),
+					&nv12_frame(WIDTH, height, step),
 					&decoded[step as usize * len..],
 					WIDTH,
-					HEIGHT,
+					height,
 				);
 				assert!(psnr > 35.0, "{codec:?} picture {step} decoded at {psnr:.1} dB");
 			}
@@ -1963,7 +2062,7 @@ mod tests {
 	#[test]
 	#[ignore = "requires a VA-API render node and FFmpeg"]
 	fn a_dmabuf_at_another_size_is_scaled() {
-		for codec in CODECS {
+		for codec in codecs_with_av1() {
 			let mut encoder = encoder(config(codec));
 			let display = crate::testing::display();
 			let mut stream = Vec::new();
@@ -1997,10 +2096,7 @@ mod tests {
 	fn an_rgb_dmabuf_is_converted_to_the_configured_space() {
 		// Four flat quadrants, so the check reads colors rather than edges.
 		const QUADRANTS: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
-		for (codec, color) in CODECS
-			.into_iter()
-			.flat_map(|codec| [(codec, Color::BT601), (codec, Color::BT709)])
-		{
+		for (codec, color) in codecs_with_av1().flat_map(|codec| [(codec, Color::BT601), (codec, Color::BT709)]) {
 			let mut encoder = encoder(Config { color, ..config(codec) });
 			let display = crate::testing::display();
 			let surface = surface_with(
@@ -2098,12 +2194,12 @@ mod tests {
 	#[test]
 	#[ignore = "requires a VA-API render node"]
 	fn a_bitrate_change_takes_effect_without_a_keyframe() {
-		for codec in CODECS {
+		for codec in codecs_with_av1() {
 			let mut encoder = encoder(Config {
 				gop: NonZeroU32::new(1_000).unwrap(),
 				..config(codec)
 			});
-			let (idr_type, _) = idr_types(codec);
+
 			// A zone plate whose phase moves every picture: detail motion
 			// compensation cannot predict, so 2 Mbps is spent, yet the drivers
 			// can code it at 250 kbps when the quantizer may go high enough.
@@ -2128,7 +2224,10 @@ mod tests {
 						let unit = encoder.encode_nv12(&frame(step), false).expect("encode");
 						if step > 0 {
 							assert!(
-								!nal_types(codec, &unit).contains(&idr_type),
+								match codec {
+									Codec::Av1 => unit.starts_with(&[0x12, 0, 0x1a]),
+									_ => !nal_types(codec, &unit).contains(&idr_types(codec).0),
+								},
 								"{codec:?} picture {step} is an IDR"
 							);
 						}
@@ -2160,6 +2259,70 @@ mod tests {
 				low * 3 < high,
 				"{codec:?}: the rate did not drop: {high} -> {low} bytes per picture"
 			);
+		}
+	}
+
+	fn codecs_with_av1() -> impl Iterator<Item = Codec> {
+		CODECS.into_iter().chain(av1_available().then_some(Codec::Av1))
+	}
+
+	/// A driver with no AV1 encode entrypoint must refuse it at both public entry points.
+	fn av1_available() -> bool {
+		let display = crate::testing::display();
+		if display
+			.query_config_entrypoints(VAProfile::VAProfileAV1Profile0)
+			.is_ok_and(|entries| {
+				entries.iter().any(|&v| {
+					matches!(
+						v,
+						VAEntrypoint::VAEntrypointEncSlice | VAEntrypoint::VAEntrypointEncSliceLP
+					)
+				})
+			}) {
+			probe(&display, Codec::Av1).expect("AV1 encode profile");
+			return true;
+		}
+		assert!(probe(&display, Codec::Av1).is_err());
+		assert!(Encoder::new(Config {
+			device: Some(crate::testing::device()),
+			..config(Codec::Av1)
+		})
+		.is_err());
+		false
+	}
+
+	#[test]
+	#[ignore = "requires a VA-API render node and FFmpeg"]
+	fn av1_late_joiner() {
+		if !av1_available() {
+			return;
+		}
+		for (width, height) in [(640, 512), (640, 480)] {
+			let mut encoder = encoder(Config {
+				width,
+				height,
+				gop: NonZeroU32::new(4).unwrap(),
+				..config(Codec::Av1)
+			});
+			let mut stream = Vec::new();
+			for step in 0..8 {
+				let frame = nv12_frame(width, height, step);
+				let unit = encoder.encode_nv12(&frame, false).expect("encode AV1");
+				assert_eq!(&unit[..2], &[0x12, 0], "temporal delimiter");
+				assert_eq!(unit[2] >> 3, if step % 4 == 0 { 1 } else { 3 }, "OBU after delimiter");
+				if step == 4 {
+					stream.clear();
+				}
+				stream.extend(unit);
+			}
+			let decoded = ffmpeg_decode(Codec::Av1, &stream);
+			let size = (width * height * 3 / 2) as usize;
+			assert_eq!(decoded.len(), 4 * size);
+			for (step, actual) in decoded.chunks_exact(size).enumerate() {
+				let expected = nv12_frame(width, height, step as u32 + 4);
+				let psnr = luma_psnr(&expected, actual, width, height);
+				assert!(psnr > 35., "frame {step} decoded at {psnr} dB");
+			}
 		}
 	}
 }
