@@ -60,8 +60,7 @@ mode selection) for existing fixtures and production behavior.
     `kodecs-opus/src/safe/encoder/mod.rs`: pass `16` from `Encoder::encode` and
     keep `24` (`LSB_DEPTH`) from `Encoder::encode_float`.
   - Store a lazily allocated `Vec<f32>` conversion scratch buffer on `Encoder`
-    so float-only callers pay zero extra memory or stack space (staying aligned
-    with `/quest/m1/kodecs-opus-heap-buffers.md`), resizing on `Encoder::encode`
+    so float-only callers allocate no conversion buffer. Resize it on `Encoder::encode`
     to convert interleaved `i16` samples by `f32::from(s) * (1.0 / 32768.0)` as
     libopus's `opus_encode` does.
 - **Bit-for-bit differential verification (`kodecs-opus-harness`)**:
