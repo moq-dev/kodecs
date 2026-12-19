@@ -49,6 +49,8 @@ enum Event {
 	CloseSocket,
 	/// The peer idle timer expires.
 	PeerIdle,
+	/// A fatal error closes the connection immediately.
+	Abort,
 	/// The peer's media arrives.
 	Receive,
 	/// The sender gets everything it holds acknowledged, its packets queued for the driver.
@@ -150,6 +152,7 @@ impl Machine for Shutdown {
 		use Event::*;
 		let now = self.now;
 		match event {
+			Abort if self.status.is_open() => self.status.close(),
 			CloseData if self.takes_input() && !self.data_closed => {
 				self.data_closed = true;
 				self.status.on_data_stream_closed(now);
@@ -205,6 +208,9 @@ impl Machine for Shutdown {
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
+		if self.status.close_cause().is_some() != (self.closing() || self.status.is_closed()) {
+			return Err("CauseExactlyWhileClosingOrClosed");
+		}
 		if self.peer_idle && self.status.sender != SenderStatus::Closed {
 			return Err("PeerIdleClosesSender");
 		}
@@ -229,6 +235,7 @@ impl Explore for Shutdown {
 			ShutdownPacket,
 			CloseSocket,
 			PeerIdle,
+			Abort,
 			Receive,
 			Flush,
 			Drain,
@@ -240,11 +247,20 @@ impl Explore for Shutdown {
 
 	fn transition(&self, event: &Event, next: &Self, _: &[()]) -> Result<(), &'static str> {
 		use Event::*;
-		if matches!(event, CloseData | ShutdownPacket | CloseSocket | PeerIdle)
-			&& !next.closing()
-			&& !next.status.is_closed()
-		{
-			return Err("CloseInputIgnored");
+		let cause = match event {
+			CloseData => Some(Close::Local),
+			ShutdownPacket => Some(Close::Shutdown),
+			CloseSocket => Some(Close::Socket),
+			PeerIdle => Some(Close::PeerIdle),
+			Abort => Some(Close::Aborted),
+			_ => None,
+		};
+		if next.status.close_cause() != self.status.close_cause().or(cause) {
+			return Err("FirstCloseCauseWins");
+		}
+		// An abort bypasses both drains.
+		if matches!(event, Abort) {
+			return next.status.is_closed().then_some(()).ok_or("AbortCloses");
 		}
 		if self.status.is_closed() || next.status.is_open() {
 			return Ok(());
@@ -357,17 +373,28 @@ fn shutdown_reaches_each_close() {
 	};
 	// The sender drains its media, then closes the link.
 	assert!(witness(|m| m.status.is_closed()
+		&& m.status.close_cause() == Some(Close::Local)
+		&& m.status.receiver != ReceiverStatus::Closed
 		&& m.receiver_deadline.is_none()
 		&& m.send_flushed));
 	// The sender's drain deadline passes with media still unacknowledged.
 	assert!(witness(|m| m.status.is_closed()
+		&& m.status.receiver != ReceiverStatus::Closed
 		&& m.receiver_deadline.is_none()
 		&& !m.send_flushed));
 	// The receiver releases what it holds after the peer's SHUTDOWN.
 	assert!(witness(|m| m.status.is_closed()
+		&& m.status.close_cause() == Some(Close::Shutdown)
+		&& m.status.sender != SenderStatus::Closed
 		&& !m.socket_closed
 		&& !m.peer_idle
 		&& m.receiver_deadline.is_some()));
 	// The receiver's drain deadline passes with media still held, after the peer went idle.
-	assert!(witness(|m| m.status.is_closed() && m.peer_idle && !m.receive_drained));
+	assert!(witness(|m| m.status.is_closed()
+		&& m.status.close_cause() == Some(Close::PeerIdle)
+		&& m.receiver_deadline.is_some_and(|deadline| m.now >= deadline)
+		&& !m.receive_drained));
+	assert!(witness(|m| m.status.close_cause() == Some(Close::Socket)));
+	assert!(witness(|m| m.status.close_cause() == Some(Close::Aborted)));
+	assert!(witness(|m| m.peer_idle && m.status.close_cause() == Some(Close::Local)));
 }
