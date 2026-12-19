@@ -13,6 +13,8 @@ const SILK_BANDS: usize = 17;
 pub(super) struct Stream {
 	pub(super) channels: usize,
 	pub(super) gain: f32,
+	/// Soft clipping follows the coded stream, before channel mapping.
+	pub(super) clip_memory: [f32; 2],
 	rate: usize,
 	celt: celt::Decoder,
 	silk: silk::Decoder,
@@ -33,6 +35,7 @@ impl Stream {
 		Ok(Self {
 			channels,
 			gain: 1.0,
+			clip_memory: [0.0; 2],
 			rate,
 			celt,
 			silk: silk::Decoder::new(),
@@ -52,6 +55,7 @@ impl Stream {
 	}
 
 	pub(super) fn reset(&mut self) {
+		self.clip_memory = [0.0; 2];
 		self.celt.reset();
 		self.silk.reset();
 		self.frame_size = self.rate / 400;

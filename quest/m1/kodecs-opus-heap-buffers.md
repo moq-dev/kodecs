@@ -79,7 +79,3 @@ frames alone).
 ## Closes
 
 - [#340](https://github.com/moq-dev/kodecs/issues/340)
-
-## Related
-
-- [Add 16-bit PCM Decoder::decode and Encoder::encode to kodecs-opus](/quest/m2/kodecs-opus-i16-api.md) - adds lazy `i16` conversion scratch buffer on `Encoder`

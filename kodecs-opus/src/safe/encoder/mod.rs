@@ -167,6 +167,8 @@ impl State {
 
 /// A mono or stereo Opus encoder.
 pub struct Encoder {
+	/// Conversion storage allocated only for signed 16-bit input.
+	input: Vec<f32>,
 	application: Application,
 	channels: usize,
 	/// The input rate in Hz.
@@ -199,6 +201,7 @@ impl Encoder {
 		let mut celt = celt::Encoder::new(rate, channels)?;
 		celt.set_complexity(COMPLEXITY as usize);
 		Ok(Self {
+			input: Vec::new(),
 			application,
 			channels,
 			fs,
@@ -293,10 +296,30 @@ impl Encoder {
 	/// The frame is `pcm.len()` divided by the channel count, and must be 2.5, 5,
 	/// 10, 20, 40, 60, 80, 100, or 120 ms long. A packet never exceeds 1275 bytes per frame.
 	pub fn encode_float(&mut self, pcm: &[f32], packet: &mut [u8]) -> Result<usize, Error> {
-		if !pcm.len().is_multiple_of(self.channels) {
+		let frame_size = self.frame_size(pcm.len())?;
+		self.encode_native(pcm, frame_size, packet, LSB_DEPTH)
+	}
+
+	/// Encode one interleaved signed 16-bit PCM frame, returning the packet length.
+	///
+	/// Frame durations follow [`Self::encode_float`]. The first call and longer
+	/// frames may grow the conversion buffer, which is reused across resets.
+	pub fn encode(&mut self, pcm: &[i16], packet: &mut [u8]) -> Result<usize, Error> {
+		let frame_size = self.frame_size(pcm.len())?;
+		self.input.clear();
+		self.input.try_reserve_exact(pcm.len()).map_err(|_| Error::AllocFail)?;
+		let mut input = std::mem::take(&mut self.input);
+		input.extend(pcm.iter().map(|&sample| f32::from(sample) * (1.0 / 32768.0)));
+		let result = self.encode_native(&input, frame_size, packet, 16);
+		self.input = input;
+		result
+	}
+
+	fn frame_size(&self, samples: usize) -> Result<usize, Error> {
+		if !samples.is_multiple_of(self.channels) {
 			return Err(Error::BadArg);
 		}
-		let frame_size = pcm.len() / self.channels;
+		let frame_size = samples / self.channels;
 		// Every rate divides by 400, so these are exact, and nothing multiplies the caller's length.
 		let fs = self.fs as usize;
 		let valid = [1, 2, 4, 8, 16, 24, 32, 40, 48]
@@ -305,7 +328,7 @@ impl Encoder {
 		if !valid {
 			return Err(Error::BadArg);
 		}
-		self.encode_native(pcm, frame_size, packet)
+		Ok(frame_size)
 	}
 
 	/// `delay_compensation`: 4 ms, 2.5 for SILK's look-ahead and 1.5 for its resamplers
@@ -333,7 +356,13 @@ impl Encoder {
 	}
 
 	/// `opus_encode_native`.
-	fn encode_native(&mut self, pcm: &[f32], frame_size: usize, data: &mut [u8]) -> Result<usize, Error> {
+	fn encode_native(
+		&mut self,
+		pcm: &[f32],
+		frame_size: usize,
+		data: &mut [u8],
+		lsb_depth: u32,
+	) -> Result<usize, Error> {
 		let out_data_bytes = data.len();
 		let max_data_bytes = out_data_bytes.min(MAX_PACKET * 6);
 		let fs = self.fs;
@@ -347,14 +376,14 @@ impl Encoder {
 			return Err(Error::BufferTooSmall);
 		}
 
-		let mut is_silence = is_digital_silence(pcm, LSB_DEPTH);
+		let mut is_silence = is_digital_silence(pcm, lsb_depth);
 		let mut analysis_info = Info::default();
 		let mut analysis_read_bak = None;
 		if COMPLEXITY >= 7 && (16000..=48000).contains(&fs) {
 			analysis_read_bak = Some(self.analysis.read_position());
 			analysis_info = self
 				.analysis
-				.run(pcm, frame_size, frame_size, 0, -2, channels, fs, LSB_DEPTH as i32);
+				.run(pcm, frame_size, frame_size, 0, -2, channels, fs, lsb_depth as i32);
 		} else if self.analysis.initialized() {
 			self.analysis.reset();
 		}
@@ -635,7 +664,7 @@ impl Encoder {
 			self.state.bandwidth = self.state.bandwidth.min(detected);
 		}
 		self.silk_mode.lbrr_coded = false;
-		self.celt.set_lsb_depth(LSB_DEPTH);
+		self.celt.set_lsb_depth(lsb_depth);
 
 		// CELT has no medium band.
 		if self.state.mode == Mode::Celt && self.state.bandwidth == Bandwidth::Medium {
@@ -702,7 +731,7 @@ impl Encoder {
 					analysis_info = self.analysis.get_info(enc_frame_size);
 				}
 				let frame_pcm = &pcm[i * channels * enc_frame_size..(i + 1) * channels * enc_frame_size];
-				is_silence = is_digital_silence(frame_pcm, LSB_DEPTH);
+				is_silence = is_digital_silence(frame_pcm, lsb_depth);
 
 				// libopus offers a frame more room than its 1276 bytes when the packet has it,
 				// which only lets a frame that busts its budget write further before it is

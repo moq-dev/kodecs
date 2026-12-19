@@ -44,6 +44,20 @@ fn allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
 
 const RATE: u32 = 48_000;
 
+#[test]
+fn integer_input_reuses_its_buffer() {
+	let mut encoder = Encoder::new(RATE, 2, Application::Audio).unwrap();
+	let pcm = vec![1; 5760 * 2];
+	let mut packet = [0; 1275 * 6];
+	encoder.encode(&pcm, &mut packet).unwrap();
+	encoder.reset().unwrap();
+	for frame in [&pcm[..960 * 2], &pcm[..]] {
+		let (result, count) = allocations(|| encoder.encode(frame, &mut packet));
+		result.unwrap();
+		assert_eq!(count, 0);
+	}
+}
+
 /// `ms` of a chord in `channels` interleaved channels, starting at sample `offset`.
 fn tone(channels: usize, ms: usize, offset: usize) -> Vec<f32> {
 	let samples = RATE as usize * ms / 1000;
@@ -130,6 +144,17 @@ fn decoding_allocates_nothing() {
 		let mono = encode(1, signal, bitrate / 2, ms, 3);
 		packets.extend(stereo.iter().zip(&mono).map(|(stereo, mono)| surround(stereo, mono)));
 	}
+
+	let mut integers = vec![0i16; 5760 * 3];
+	let mut decoder = Decoder::new(RATE, &mapping).unwrap();
+	for packet in &packets {
+		let (samples, count) = allocations(|| decoder.decode(packet, &mut integers));
+		samples.unwrap();
+		assert_eq!(count, 0, "a {}-byte i16 packet allocated", packet.len());
+	}
+	let (samples, count) = allocations(|| decoder.decode(&[], &mut integers));
+	assert_eq!(samples.unwrap(), 5760);
+	assert_eq!(count, 0, "i16 concealment allocated");
 
 	let mut pcm = vec![0.0; 5760 * 3];
 	let mut decoder = Decoder::new(RATE, &mapping).unwrap();
