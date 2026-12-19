@@ -344,6 +344,11 @@ impl DuplexConnection {
 		}
 	}
 
+	fn sender_playout(&self) -> Option<Instant> {
+		self.status.sender_deadline()?;
+		self.sender.playout_deadline(self.settings.send_tsbpd_latency)
+	}
+
 	/// When the connection next needs a turn: the earliest deadline it schedules, each from the
 	/// state that arms it, so a quiet connection sleeps until something is due. A driver with no
 	/// room for released data passes `releasing: false`, so a message waiting for that room
@@ -374,6 +379,7 @@ impl DuplexConnection {
 			next_message,
 			self.status.next_check(
 				now,
+				self.sender_playout(),
 				self.sender.is_flushed(),
 				self.receiver.is_drained(),
 				self.output.is_empty(),
@@ -461,6 +467,7 @@ impl DuplexConnection {
 		}
 		if self.status.check_sender_shutdown(
 			now,
+			self.sender_playout(),
 			self.sender.is_flushed(),
 			self.receiver.is_drained(),
 			self.output.is_empty(),

@@ -65,19 +65,34 @@ impl ConnectionStatus {
 		}
 	}
 
+	/// Only a graceful local close waits for peer playout. The flush timeout remains absolute.
+	fn shutdown_at(&self, now: Instant, timeout: Instant, playout: Option<Instant>, flushed: bool) -> Instant {
+		if !flushed {
+			return timeout;
+		}
+		if matches!(self.receiver, ReceiverStatus::Open(_)) {
+			return playout.unwrap_or(now).min(timeout).max(now);
+		}
+		now
+	}
+
 	/// When [`check_sender_shutdown`](Self::check_sender_shutdown) or
 	/// [`check_receive_close_timeout`](Self::check_receive_close_timeout) next changes anything,
 	/// given what each waits for.
 	pub(crate) fn next_check(
 		&self,
 		now: Instant,
+		playout: Option<Instant>,
 		send_buffer_flushed: bool,
 		receive_buffer_drained: bool,
 		output_empty: bool,
 	) -> Option<Instant> {
 		let sender = match self.sender {
-			SenderStatus::Shutdown(_) | SenderStatus::Drain(_) if send_buffer_flushed && output_empty => Some(now),
-			SenderStatus::Shutdown(deadline) | SenderStatus::Drain(deadline) => Some(deadline),
+			SenderStatus::Shutdown(timeout) => {
+				Some(self.shutdown_at(now, timeout, playout, send_buffer_flushed && output_empty))
+			}
+			SenderStatus::Drain(_) if send_buffer_flushed && output_empty => Some(now),
+			SenderStatus::Drain(deadline) => Some(deadline),
 			SenderStatus::Closed
 				if matches!(self.connection, LinkStatus::Open) && receive_buffer_drained && output_empty =>
 			{
@@ -143,12 +158,15 @@ impl ConnectionStatus {
 	pub(crate) fn check_sender_shutdown(
 		&mut self,
 		now: Instant,
+		playout: Option<Instant>,
 		send_buffer_flushed: bool,
 		receive_buffer_drained: bool,
 		output_empty: bool,
 	) -> bool {
 		let result = match self.sender {
-			SenderStatus::Shutdown(timeout) if send_buffer_flushed && output_empty || now >= timeout => {
+			SenderStatus::Shutdown(timeout)
+				if now >= self.shutdown_at(now, timeout, playout, send_buffer_flushed && output_empty) =>
+			{
 				info!("sender Shutdown -> Drain");
 				self.sender = SenderStatus::Drain(timeout);
 				true

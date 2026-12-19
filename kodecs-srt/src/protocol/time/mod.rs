@@ -8,7 +8,10 @@ pub(crate) use timer::*;
 
 use std::{cmp::max, time::Duration};
 
-use crate::Instant;
+use crate::{Instant, packet::TimeSpan};
+
+/// Receiver clock drift tolerated when synchronizing playout, also allowed for at sender close.
+pub(crate) const DRIFT_DEVIATION_TOLERANCE: TimeSpan = TimeSpan::from_millis(5);
 
 //   The recommended granularity of their periods is microseconds. The
 //   system time is queried after each time bounded UDP receiving (there

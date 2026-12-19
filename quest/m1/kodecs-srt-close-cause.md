@@ -73,7 +73,3 @@ carrying the additive API.
 ## Closes
 
 - [#354](https://github.com/moq-dev/kodecs/issues/354)
-
-## Related
-
-- [Hold kodecs-srt's outgoing SHUTDOWN until peer TSBPD plays out the tail](/quest/m1/kodecs-srt-sender-playout-hold.md) - also updates `ConnectionStatus` and `status/model.rs`
