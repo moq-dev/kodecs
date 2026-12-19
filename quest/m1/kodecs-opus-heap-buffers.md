@@ -1,4 +1,4 @@
-# [M] Verify whole-codec Opus throughput after moving buffers to the heap
+# [M] Move kodecs-opus's large internal buffers to heap-initialized storage
 
 ## Goal
 

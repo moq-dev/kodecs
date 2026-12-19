@@ -84,4 +84,4 @@ mode selection) for existing fixtures and production behavior.
 
 ## Related
 
-- [Verify whole-codec Opus throughput after moving buffers to the heap](/quest/m1/kodecs-opus-heap-buffers.md) - coordinates `Encoder` stack/heap layout with the lazy `i16` conversion scratch buffer
+- [Move kodecs-opus's large internal buffers to heap-initialized storage](/quest/m1/kodecs-opus-heap-buffers.md) - coordinates `Encoder` stack/heap layout with the lazy `i16` conversion scratch buffer
