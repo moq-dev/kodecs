@@ -120,12 +120,13 @@ impl Info {
 }
 
 /// libopus's `TonalityAnalysisState`.
+#[derive(Default)]
 pub(crate) struct Tonality {
 	rate: i32,
-	angle: [f32; 240],
-	d_angle: [f32; 240],
-	d2_angle: [f32; 240],
-	inmem: [f32; ANALYSIS_BUF_SIZE],
+	angle: Box<[f32]>,
+	d_angle: Box<[f32]>,
+	d2_angle: Box<[f32]>,
+	inmem: Box<[f32]>,
 	/// Usable samples in `inmem`.
 	mem_fill: usize,
 	prev_band_tonality: [f32; NB_TBANDS],
@@ -151,7 +152,7 @@ pub(crate) struct Tonality {
 	initialized: bool,
 	rnn_state: [f32; MAX_NEURONS],
 	downmix_state: [f32; 3],
-	info: [Info; DETECT_SIZE as usize],
+	info: Box<[Info]>,
 }
 
 /// Where [`Tonality::get_info`] reads next, which the encoder rewinds to read a multi-frame
@@ -164,44 +165,36 @@ pub(crate) struct ReadPosition {
 
 impl Tonality {
 	/// `tonality_analysis_init` for input at `rate` Hz.
-	pub fn new(rate: i32) -> Self {
-		Self {
+	pub fn new(rate: i32) -> Result<Self, crate::safe::Error> {
+		use crate::safe::heap_array;
+		Ok(Self {
 			rate,
-			angle: [0.0; 240],
-			d_angle: [0.0; 240],
-			d2_angle: [0.0; 240],
-			inmem: [0.0; ANALYSIS_BUF_SIZE],
-			mem_fill: 0,
-			prev_band_tonality: [0.0; NB_TBANDS],
-			prev_tonality: 0.0,
-			prev_bandwidth: 0,
-			e: [[0.0; NB_TBANDS]; NB_FRAMES],
-			log_e: [[0.0; NB_TBANDS]; NB_FRAMES],
-			low_e: [0.0; NB_TBANDS],
-			high_e: [0.0; NB_TBANDS],
-			mean_e: [0.0; NB_TBANDS + 1],
-			mem: [0.0; 32],
-			cmean: [0.0; 8],
-			std: [0.0; 9],
-			e_tracker: 0.0,
-			low_e_count: 0.0,
-			e_count: 0,
-			count: 0,
-			analysis_offset: 0,
-			write_pos: 0,
-			read_pos: 0,
-			read_subframe: 0,
-			hp_ener_accum: 0.0,
-			initialized: false,
-			rnn_state: [0.0; MAX_NEURONS],
-			downmix_state: [0.0; 3],
-			info: [Info::default(); DETECT_SIZE as usize],
-		}
+			angle: heap_array::<_, 240>(|| 0.0)?,
+			d_angle: heap_array::<_, 240>(|| 0.0)?,
+			d2_angle: heap_array::<_, 240>(|| 0.0)?,
+			inmem: heap_array::<_, ANALYSIS_BUF_SIZE>(|| 0.0)?,
+			info: heap_array::<_, { DETECT_SIZE as usize }>(Info::default)?,
+			..Self::default()
+		})
 	}
 
 	/// `tonality_analysis_reset`: forget everything, as at a discontinuity.
 	pub fn reset(&mut self) {
-		*self = Self::new(self.rate);
+		use std::mem::take;
+		self.angle.fill(0.0);
+		self.d_angle.fill(0.0);
+		self.d2_angle.fill(0.0);
+		self.inmem.fill(0.0);
+		self.info.fill(Info::default());
+		*self = Self {
+			rate: self.rate,
+			angle: take(&mut self.angle),
+			d_angle: take(&mut self.d_angle),
+			d2_angle: take(&mut self.d2_angle),
+			inmem: take(&mut self.inmem),
+			info: take(&mut self.info),
+			..Self::default()
+		};
 	}
 
 	/// Whether any analysis ran since the last reset.

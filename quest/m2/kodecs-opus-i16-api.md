@@ -81,7 +81,3 @@ mode selection) for existing fixtures and production behavior.
 ## Closes
 
 - [#346](https://github.com/moq-dev/kodecs/issues/346)
-
-## Related
-
-- [Move kodecs-opus's large internal buffers to heap-initialized storage](/quest/m1/kodecs-opus-heap-buffers.md) - coordinates `Encoder` stack/heap layout with the lazy `i16` conversion scratch buffer
