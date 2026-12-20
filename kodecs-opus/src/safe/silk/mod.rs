@@ -80,7 +80,7 @@ struct Stereo {
 /// A SILK decoder for up to two channels.
 #[derive(Clone, Debug)]
 pub(crate) struct Decoder {
-	channels: [Channel; 2],
+	channels: Box<[Channel; 2]>,
 	stereo: Stereo,
 	api_channels: usize,
 	internal_channels: usize,
@@ -89,19 +89,19 @@ pub(crate) struct Decoder {
 
 impl Decoder {
 	/// A decoder that has decoded nothing yet.
-	pub fn new() -> Self {
-		Self {
-			channels: [Channel::new(), Channel::new()],
+	pub fn new() -> Result<Self, Error> {
+		Ok(Self {
+			channels: super::heap_array(Channel::new)?,
 			stereo: Stereo::default(),
 			api_channels: 0,
 			internal_channels: 0,
 			prev_decode_only_middle: false,
-		}
+		})
 	}
 
 	/// Forget all history, keeping the channel counts.
 	pub fn reset(&mut self) {
-		self.channels = [Channel::new(), Channel::new()];
+		self.channels.fill_with(Channel::new);
 		self.stereo = Stereo::default();
 		self.prev_decode_only_middle = false;
 	}

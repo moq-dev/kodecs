@@ -109,7 +109,7 @@ struct StereoWidth {
 	max_follower: f32,
 }
 
-/// Everything a reset clears: `OpusEncoder` from `stream_channels` on.
+/// The scalar state a reset clears, starting at `OpusEncoder`'s `stream_channels`.
 #[derive(Clone, Debug)]
 struct State {
 	stream_channels: usize,
@@ -134,8 +134,6 @@ struct State {
 	nonfinal_frame: bool,
 	/// The last frame's range coder state, or 0 when it coded nothing for the decoder to check.
 	final_range: u32,
-	/// The input's last 10 ms, interleaved.
-	delay_buffer: [f32; MAX_ENCODER_BUFFER * 2],
 }
 
 impl State {
@@ -160,7 +158,6 @@ impl State {
 			peak_signal_energy: 0.0,
 			nonfinal_frame: false,
 			final_range: 0,
-			delay_buffer: [0.0; MAX_ENCODER_BUFFER * 2],
 		}
 	}
 }
@@ -183,6 +180,10 @@ pub struct Encoder {
 	analysis: Tonality,
 	silk: silk::Encoder,
 	celt: celt::Encoder,
+	/// The input's last 10 ms, interleaved.
+	delay_buffer: Box<[f32; MAX_ENCODER_BUFFER * 2]>,
+	/// Each frame overwrites the active prefix with delay history and filtered input.
+	pcm_buf: Box<[f32; MAX_FRAME_BUF]>,
 	state: State,
 }
 
@@ -219,9 +220,11 @@ impl Encoder {
 				complexity: COMPLEXITY,
 				..silk::Control::default()
 			},
-			analysis: Tonality::new(fs),
-			silk: silk::Encoder::new(channels),
+			analysis: Tonality::new(fs)?,
+			silk: silk::Encoder::new()?,
 			celt,
+			delay_buffer: super::heap_array(|| 0.0)?,
+			pcm_buf: super::heap_array(|| 0.0)?,
 			state: State::new(channels),
 		})
 	}
@@ -283,7 +286,8 @@ impl Encoder {
 	pub fn reset(&mut self) -> Result<(), Error> {
 		self.analysis.reset();
 		self.celt.reset();
-		self.silk = silk::Encoder::new(self.channels);
+		self.silk.reset();
+		self.delay_buffer.fill(0.0);
 		self.state = State::new(self.channels);
 		Ok(())
 	}
@@ -552,7 +556,7 @@ impl Encoder {
 
 		let mut prefill = Prefill::None;
 		if self.state.mode != Mode::Celt && self.state.prev_mode == Some(Mode::Celt) {
-			self.silk = silk::Encoder::new(channels);
+			self.silk.reset();
 			prefill = Prefill::Reset;
 		}
 
@@ -824,11 +828,9 @@ impl Encoder {
 		}
 		let mut enc = range::Encoder::new(&mut data[1..]);
 
-		let mut pcm_buf = [0.0f32; MAX_FRAME_BUF];
-		let pcm_buf = &mut pcm_buf[..(total_buffer + frame_size) * channels];
+		let pcm_buf = &mut self.pcm_buf[..(total_buffer + frame_size) * channels];
 		let start = (encoder_buffer - total_buffer) * channels;
-		pcm_buf[..total_buffer * channels]
-			.copy_from_slice(&self.state.delay_buffer[start..start + total_buffer * channels]);
+		pcm_buf[..total_buffer * channels].copy_from_slice(&self.delay_buffer[start..start + total_buffer * channels]);
 
 		let hp_freq_smth1 = if self.state.mode == Mode::Celt {
 			lin2log(VARIABLE_HP_MIN_CUTOFF_HZ) << 8
@@ -928,13 +930,13 @@ impl Encoder {
 				// redundant CELT frame mixes in. Only the part after the ramp is used later.
 				let prefill_offset = channels * (encoder_buffer - total_buffer - fs as usize / 400);
 				let quarter = fs as usize / 400;
-				let faded = &mut self.state.delay_buffer[prefill_offset..prefill_offset + quarter * channels];
+				let faded = &mut self.delay_buffer[prefill_offset..prefill_offset + quarter * channels];
 				gain_fade(faded, 0.0, 1.0, quarter, channels, fs);
-				self.state.delay_buffer[..prefill_offset].fill(0.0);
+				self.delay_buffer[..prefill_offset].fill(0.0);
 				self.silk
 					.encode(
 						&mut self.silk_mode,
-						&self.state.delay_buffer[..encoder_buffer * channels],
+						&self.delay_buffer[..encoder_buffer * channels],
 						None,
 						prefill,
 						activity != Some(false),
@@ -1002,10 +1004,10 @@ impl Encoder {
 		let tmp_prefill = &mut tmp_prefill[..channels * quarter];
 		if self.state.mode != Mode::Silk && self.state.prev_mode.is_some_and(|prev| prev != self.state.mode) {
 			let start = (encoder_buffer - total_buffer - quarter) * channels;
-			tmp_prefill.copy_from_slice(&self.state.delay_buffer[start..start + channels * quarter]);
+			tmp_prefill.copy_from_slice(&self.delay_buffer[start..start + channels * quarter]);
 		}
 
-		let delay = &mut self.state.delay_buffer[..encoder_buffer * channels];
+		let delay = &mut self.delay_buffer[..encoder_buffer * channels];
 		if encoder_buffer > frame_size + total_buffer {
 			let keep = channels * (encoder_buffer - frame_size - total_buffer);
 			delay.copy_within(channels * frame_size..channels * frame_size + keep, 0);

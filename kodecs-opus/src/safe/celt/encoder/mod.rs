@@ -99,7 +99,7 @@ pub(crate) struct Encoder {
 	/// The last overlap of each channel's pre-emphasized input.
 	in_mem: [[f32; OVERLAP]; 2],
 	/// Each channel's input before the prefilter, for its pitch search and history.
-	prefilter_mem: [[f32; MAX_PERIOD]; 2],
+	prefilter_mem: Box<[[f32; MAX_PERIOD]; 2]>,
 	old_band_e: [f32; 2 * BANDS],
 	old_log_e: [f32; 2 * BANDS],
 	old_log_e2: [f32; 2 * BANDS],
@@ -158,7 +158,7 @@ impl Encoder {
 			intensity: 0,
 			spec_avg: 0.0,
 			in_mem: [[0.0; OVERLAP]; 2],
-			prefilter_mem: [[0.0; MAX_PERIOD]; 2],
+			prefilter_mem: crate::safe::heap_array(|| [0.0; MAX_PERIOD])?,
 			old_band_e: [0.0; 2 * BANDS],
 			old_log_e: [0.0; 2 * BANDS],
 			old_log_e2: [0.0; 2 * BANDS],
@@ -198,7 +198,7 @@ impl Encoder {
 		self.intensity = 0;
 		self.spec_avg = 0.0;
 		self.in_mem = [[0.0; OVERLAP]; 2];
-		self.prefilter_mem = [[0.0; MAX_PERIOD]; 2];
+		self.prefilter_mem.fill([0.0; MAX_PERIOD]);
 		self.old_band_e = [0.0; 2 * BANDS];
 		self.old_log_e = [-28.0; 2 * BANDS];
 		self.old_log_e2 = [-28.0; 2 * BANDS];
