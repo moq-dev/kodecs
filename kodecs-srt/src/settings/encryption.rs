@@ -7,7 +7,7 @@ pub(crate) use crate::{
 	rng::Rng,
 };
 
-/// A connection's passphrase, and the key size it generates keys at when it sends them first.
+/// A connection's passphrase, media direction and AES key size policy.
 ///
 /// As in libsrt, an encrypted listener that sends uses the caller's key material and
 /// starting sequence number. Stock libsrt advertises both TSBPD directions. If a peer
@@ -20,7 +20,8 @@ pub(crate) use crate::{
 pub struct KeySettings {
 	/// Local direction of encrypted media.
 	pub direction: MediaDirection,
-	/// AES key length for the caller. A listener follows the caller's choice.
+	/// AES key length to generate as a caller or minimum length to accept as a listener.
+	/// [`KeySize::Unspecified`] generates AES-128 or accepts any supported length.
 	pub key_size: KeySize,
 	/// Shared secret used to protect the media keys.
 	pub passphrase: Passphrase,
@@ -107,7 +108,7 @@ impl CipherSettings {
 		}
 	}
 
-	/// The keys a peer sent, at whatever size it chose, as libsrt's responder takes them.
+	/// The caller's keys, subject to the listener's minimum key length.
 	pub(crate) fn new(
 		settings: &KeySettings,
 		km_refresh: &KeyMaterialRefreshSettings,
@@ -116,7 +117,7 @@ impl CipherSettings {
 	) -> Result<Self, KeyMaterialError> {
 		Ok(Self {
 			direction: settings.direction,
-			stream_keys: StreamEncryptionKeys::unwrap_from(&settings.passphrase, key_material)?,
+			stream_keys: StreamEncryptionKeys::unwrap_from(&settings.passphrase, settings.key_size, key_material)?,
 			key_refresh: km_refresh.clone(),
 			rng: rng.fork(),
 		})

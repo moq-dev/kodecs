@@ -714,14 +714,37 @@ pub(super) mod test {
 		);
 	}
 
-	/// The listener keys at the caller's size whatever its own, as libsrt's responder does, and
-	/// echoes the key material back.
+	/// The key material determines the negotiated size even if the header disagrees.
+	#[test]
+	fn enforces_the_listener_minimum() {
+		use KeySize::*;
+		let km = key_material("passphrase1", AES128);
+		let shake = HandshakeControlInfo {
+			info: HandshakeVsInfo::V5(HsV5Info {
+				key_size: AES256,
+				ext_km: Some(SrtControlPacket::KeyRefreshRequest(Box::new(km))),
+				..v5(test_conclusion())
+			}),
+			..test_conclusion()
+		};
+		for pass in ["passphrase1", "passphrase2"] {
+			assert_matches!(
+				conclude(shake.clone(), Some(key_settings(pass, AES256))),
+				AccessControlOutcome::Reject(
+					_,
+					ConnectionReject::Rejecting(RejectReason::Core(CoreRejectReason::Unsecure))
+				)
+			);
+		}
+	}
+
+	/// An unspecified minimum accepts the caller's key size and echoes the key material.
 	#[test]
 	fn accepts_the_callers_key_size() {
 		let km = key_material("passphrase1", KeySize::AES128);
 		let resp = conclude_with_keys(
 			Some(SrtControlPacket::KeyRefreshRequest(Box::new(km.clone()))),
-			Some(key_settings("passphrase1", KeySize::AES256)),
+			Some(key_settings("passphrase1", KeySize::Unspecified)),
 		);
 		let AccessControlOutcome::Connected((Packet::Control(response), _), connection) = resp else {
 			panic!("expected a connection, got {resp:?}");

@@ -109,8 +109,8 @@ pub(super) fn gen_access_control_response(
 		return GenHsv5Result::Reject(ConnectionReject::Rejecting(CoreRejectReason::Rogue.into()));
 	};
 
-	// Keys come only with a passphrase, and are taken at the size the caller sent them, as
-	// libsrt's responder does whatever its own `SRTO_PBKEYLEN`.
+	// The listener checks its minimum against the keys in the request. The advertised
+	// size in the handshake header need not match them.
 	let (cipher, ext_km) = match (&settings.key_settings, &incoming.ext_km) {
 		(None, None) => (None, None),
 		(Some(ks), Some(SrtControlPacket::KeyRefreshRequest(km))) => {
@@ -120,6 +120,9 @@ pub(super) fn gen_access_control_response(
 			match CipherSettings::new(ks, &settings.key_refresh, km, rng) {
 				// libsrt's response echoes the request.
 				Ok(cipher) => (Some(cipher), Some(SrtControlPacket::KeyRefreshResponse(km.clone()))),
+				Err(KeyMaterialError::KeyTooShort) => {
+					return GenHsv5Result::Reject(ConnectionReject::Rejecting(CoreRejectReason::Unsecure.into()));
+				}
 				Err(_) => {
 					return GenHsv5Result::Reject(ConnectionReject::Rejecting(CoreRejectReason::BadSecret.into()));
 				}
