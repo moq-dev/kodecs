@@ -194,6 +194,15 @@
             pkgs.llvm
           ];
           env = ffi-env;
+          # The pinned toolchain goes on PATH ahead of the Cargo shim `mbx setup`
+          # installs, so put the shim back in front for cached nightly builds.
+          shellHook = ''
+            status=$(mbx setup --status 2>/dev/null || true)
+            shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')
+            if [ -x "$shim" ]; then
+              export PATH="$(dirname "$shim"):$PATH"
+            fi
+          '';
         };
 
         # `just verify`'s Verus, on its own pinned toolchain (nix/verus.nix), so the

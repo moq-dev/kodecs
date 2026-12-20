@@ -52,16 +52,24 @@ jobs:
         run: exec nix develop .#ci --command just v4l2
 
   # Undefined behavior in the FFI crates' unsafe code, interpreted under Miri, which nightly Rust
-  # alone has; its shell takes no mbx cache, so this job sets none up.
+  # alone has.
   miri:
     name: Miri
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
     timeout-minutes: 60
+    # id-token: write is for setup-mbx.
+    permissions:
+      contents: read
+      id-token: write
     steps:
+      # A scheduled run on main may come out an mbx cache writer, which needs Git history to
+      # seed a new Cargo.lock's task manifest.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
 
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
@@ -69,20 +77,35 @@ jobs:
             accept-flake-config = true
             max-jobs = auto
 
+      # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
+      # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
+      # dev shell's shellHook puts the shim back ahead of its own Cargo.
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # v0.39.20
+        with:
+          auth: oidc
+
       - name: Test
         run: exec nix develop .#just --command just miri
 
   # The FFI crates' live tests under AddressSanitizer and LeakSanitizer, against PipeWire, ALSA's
-  # null PCM, and vivid. Nightly Rust's shell takes no mbx cache, as for Miri.
+  # null PCM, and vivid.
   sanitize:
     name: Sanitizers
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
     timeout-minutes: 60
+    # id-token: write is for setup-mbx.
+    permissions:
+      contents: read
+      id-token: write
     steps:
+      # A scheduled run on main may come out an mbx cache writer, which needs Git history to
+      # seed a new Cargo.lock's task manifest.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
 
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
@@ -92,6 +115,13 @@ jobs:
 
       - name: Load the vivid virtual camera
         run: .github/load-vivid.sh
+
+      # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
+      # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
+      # dev shell's shellHook puts the shim back ahead of its own Cargo.
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # v0.39.20
+        with:
+          auth: oidc
 
       - name: Test
         run: exec nix develop .#just --command just sanitize

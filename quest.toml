@@ -4,8 +4,8 @@
 # `inputs` name every file a recipe reads; a pinned input it fetches is covered by inputs.txt.
 
 [repo]
-# The cache workflow publishes the Linux shells that queue jobs and developers use.
-cache = ["devShells.default", "devShells.reference-build", "devShells.verus"]
+# The cache workflow publishes the Linux shells that queue jobs, Nightly jobs, and developers use.
+cache = ["devShells.default", "devShells.reference-build", "devShells.verus", "devShells.nightly"]
 # Every test runs a recipe.
 invalidate_all = ["justfile"]
 # The Nix the flake imports; flake.nix and flake.lock count already.

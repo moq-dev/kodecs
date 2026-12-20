@@ -10,7 +10,7 @@ night as they do today.
 
 ## Plan
 
-Do as the Nightly's other Linux jobs (V4L2, Semver, Interop) do:
+The workflow and shells now match the Nightly's other Linux jobs (V4L2, Semver, Interop):
 
 - Give `miri` and `sanitize` `id-token: write`, a full-history checkout
   (`fetch-depth: 0`, `filter: blob:none`) for an mbx cache writer, and the same
@@ -21,9 +21,10 @@ Do as the Nightly's other Linux jobs (V4L2, Semver, Interop) do:
   `just miri`'s and `just sanitize`'s `cargo` reach the cache.
 - Add `devShells.nightly` to `[repo].cache` in `quest.toml` so the Nix cache
   workflow publishes the nightly toolchain join to nix.kixel.quest.
-- Measure a second scheduled run against the current one (job time and
-  `mbx stats` hits). If mbx cannot cache `cargo miri` or `-Zbuild-std` builds,
-  file the gap on mbx's repository and keep only what hits.
+- After this lands, measure a second scheduled run against the current one (job time and
+  `mbx stats` hits), including the `.#nightly` publication from `nix-cache.yml` on `main`.
+  If mbx cannot cache `cargo miri` or `-Zbuild-std` builds, file the gap on mbx's repository
+  and keep only what hits.
 
 ## Related
 
