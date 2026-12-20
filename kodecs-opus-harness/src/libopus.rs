@@ -52,10 +52,12 @@ pub struct Library {
 	_library: libloading::Library,
 	decoder_create: unsafe extern "C" fn(i32, c_int, c_int, c_int, *const u8, *mut c_int) -> *mut c_void,
 	decode_float: unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut f32, c_int, c_int) -> c_int,
+	decode_i16: unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut i16, c_int, c_int) -> c_int,
 	decoder_ctl: Ctl,
 	decoder_destroy: Destroy,
 	encoder_create: Create,
 	encode_float: EncodeFloat,
+	encode_i16: unsafe extern "C" fn(*mut c_void, *const i16, c_int, *mut u8, i32) -> i32,
 	encoder_ctl: Ctl,
 	encoder_destroy: Destroy,
 	surround_create:
@@ -106,10 +108,12 @@ impl Library {
 			Self {
 				decoder_create: symbol(&library, "opus_multistream_decoder_create"),
 				decode_float: symbol(&library, "opus_multistream_decode_float"),
+				decode_i16: symbol(&library, "opus_multistream_decode"),
 				decoder_ctl: symbol(&library, "opus_multistream_decoder_ctl"),
 				decoder_destroy: symbol(&library, "opus_multistream_decoder_destroy"),
 				encoder_create: symbol(&library, "opus_encoder_create"),
 				encode_float: symbol(&library, "opus_encode_float"),
+				encode_i16: symbol(&library, "opus_encode"),
 				encoder_ctl: symbol(&library, "opus_encoder_ctl"),
 				encoder_destroy: symbol(&library, "opus_encoder_destroy"),
 				surround_create: symbol(&library, "opus_multistream_surround_encoder_create"),
@@ -236,6 +240,16 @@ pub struct Decoder {
 }
 
 impl Decode for Decoder {
+	fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
+		let frame = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
+		// SAFETY: the decoder is live, and the lengths bound reads to packet and
+		// writes to at most frame * channels interleaved samples.
+		let samples =
+			unsafe { (self.library.decode_i16)(self.inner, packet.as_ptr(), len, pcm.as_mut_ptr(), frame, 0) };
+		Ok(check(samples)? as usize)
+	}
+
 	fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
 		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
 		let frame_size = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
@@ -319,6 +333,18 @@ impl Encoder {
 }
 
 impl Encode for Encoder {
+	fn encode_i16(&mut self, pcm: &[i16], packet: &mut [u8]) -> Result<usize, Error> {
+		if self.surround.is_some() || !pcm.len().is_multiple_of(self.channels) {
+			return Err(Error::BadArg);
+		}
+		let frame = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
+		let max = i32::try_from(packet.len()).unwrap_or(i32::MAX);
+		// SAFETY: this is a live single-stream encoder with frame * channels
+		// input samples and room for max bytes of output.
+		let len = unsafe { (self.library.encode_i16)(self.inner, pcm.as_ptr(), frame, packet.as_mut_ptr(), max) };
+		Ok(check(len)? as usize)
+	}
+
 	fn encode(&mut self, pcm: &[f32], packet: &mut [u8]) -> Result<usize, Error> {
 		if !pcm.len().is_multiple_of(self.channels) {
 			return Err(Error::BadArg);

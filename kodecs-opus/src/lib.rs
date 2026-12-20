@@ -1,7 +1,7 @@
 //! Opus in safe Rust, ported from scalar libopus 1.6.1.
 //!
 //! [`Decoder`] supports mono, stereo, and multistream [`Mapping`]s, and [`Encoder`] mono and
-//! stereo. The [`packet`] module reads packet framing.
+//! stereo. Both accept interleaved `f32` or signed `i16` PCM. The [`packet`] module reads packet framing.
 //!
 //! Every codec module forbids `unsafe` code. The one exception runs some of that safe code
 //! compiled for the CPU's SIMD, such as AVX2, where the target's baseline lacks it.

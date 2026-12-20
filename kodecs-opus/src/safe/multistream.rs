@@ -2,9 +2,9 @@
 //! Copyright (c) 2011 Xiph.Org Foundation and Gregory Maxwell.
 
 use super::Error;
-use super::celt;
 use super::decoder::Stream;
 use super::packet::{Packet, SampleRate};
+use super::{celt, math, soft_clip};
 
 /// How a multistream packet's Opus streams map to output channels (RFC 7845 §5.1.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +34,33 @@ impl Mapping {
 			}),
 			_ => Err(Error::BadArg),
 		}
+	}
+}
+
+/// Conversion runs after decoding the whole stream, before channel mapping.
+/// Only received packets advance or clear soft clipping. A loss leaves it alone.
+trait Sample: Default {
+	fn received(pcm: &mut [f32], memory: &mut [f32]);
+	fn convert(sample: f32) -> Self;
+}
+
+impl Sample for f32 {
+	fn received(_: &mut [f32], memory: &mut [f32]) {
+		memory.fill(0.0);
+	}
+
+	fn convert(sample: f32) -> Self {
+		sample
+	}
+}
+
+impl Sample for i16 {
+	fn received(pcm: &mut [f32], memory: &mut [f32]) {
+		soft_clip::apply(pcm, memory);
+	}
+
+	fn convert(sample: f32) -> Self {
+		math::float2int((sample * 32768.0).clamp(-32768.0, 32767.0)) as i16
 	}
 }
 
@@ -103,6 +130,18 @@ impl Decoder {
 	/// gap takes several calls, each advancing by the count returned. Otherwise
 	/// `pcm` must hold the whole packet, up to 120 ms.
 	pub fn decode_float(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
+		self.decode_packet(packet, pcm)
+	}
+
+	/// Decode to interleaved signed 16-bit PCM, returning samples per channel.
+	///
+	/// Packet loss and buffer sizes follow [`Self::decode_float`]. Soft clipping
+	/// carries across received packets until a reset or a received float decode.
+	pub fn decode(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+		self.decode_packet(packet, pcm)
+	}
+
+	fn decode_packet<T: Sample>(&mut self, packet: &[u8], pcm: &mut [T]) -> Result<usize, Error> {
 		let channels = self.table.len();
 		let capacity = pcm.len() / channels;
 		i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
@@ -149,11 +188,11 @@ impl Decoder {
 	}
 
 	/// Decode each stream's packet, or conceal it when `None`, into its channels of `pcm`.
-	fn decode_streams<'a>(
+	fn decode_streams<'a, T: Sample>(
 		&mut self,
 		packets: impl Iterator<Item = Result<Option<Packet<'a>>, Error>>,
 		samples: usize,
-		pcm: &mut [f32],
+		pcm: &mut [T],
 	) -> Result<usize, Error> {
 		let channels = self.table.len();
 		let pcm = &mut pcm[..samples * channels];
@@ -161,7 +200,11 @@ impl Decoder {
 		for (stream, packet) in self.streams.iter_mut().zip(packets) {
 			let end = first + stream.channels;
 			let scratch = &mut self.scratch[..samples * stream.channels];
-			stream.decode(packet?.as_ref(), scratch)?;
+			let packet = packet?;
+			stream.decode(packet.as_ref(), scratch)?;
+			if packet.is_some() {
+				T::received(scratch, &mut stream.clip_memory[..stream.channels]);
+			}
 			for (channel, &source) in self.table.iter().enumerate() {
 				let source = usize::from(source);
 				if (first..end).contains(&source) {
@@ -170,7 +213,7 @@ impl Decoder {
 						.chunks_exact_mut(channels)
 						.zip(scratch.chunks_exact(stream.channels))
 					{
-						out[channel] = input[source];
+						out[channel] = T::convert(input[source]);
 					}
 				}
 			}
@@ -179,7 +222,7 @@ impl Decoder {
 		for (channel, &source) in self.table.iter().enumerate() {
 			if source == 255 {
 				for out in pcm.chunks_exact_mut(channels) {
-					out[channel] = 0.0;
+					out[channel] = T::default();
 				}
 			}
 		}
