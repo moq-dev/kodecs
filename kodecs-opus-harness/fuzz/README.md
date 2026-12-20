@@ -3,13 +3,15 @@
 Coverage-guided differential fuzzing of kodecs-opus against C libopus 1.6.1, the release it
 ports. Two targets:
 
-- `opus_decode`: hostile packets, losses, resets, and gain changes decode through both; any
-  difference in a result, a sample's bits, or a final range is a finding. Packets come from
-  the network, so the decoder is the side that faces hostile input.
-- `opus_encode`: synthetic or raw PCM at every rate, mono and stereo, at every frame duration
-  and invalid ones, into buffers large and tiny, with bitrate, signal, DTX, and reset changes
-  mid-stream, encodes through both; any difference in a result, a packet byte, a final range,
-  or a getter is a finding, as is a packet the decoders fail on or decode differently.
+- `opus_decode`: hostile packets, losses, resets, and gain changes decode through both
+  (interleaving float and signed 16-bit PCM); any difference in a result, a sample's bits,
+  or a final range is a finding. Packets come from the network, so the decoder is the side
+  that faces hostile input.
+- `opus_encode`: synthetic or raw PCM (both float and signed 16-bit) at every rate, mono
+  and stereo, at every frame duration and invalid ones, into buffers large and tiny, with
+  bitrate, signal, DTX, and reset changes mid-stream, encodes through both; any difference in
+  a result, a packet byte, a final range, or a getter is a finding, as is a packet the
+  decoders fail on or decode differently.
 
 kodecs-opus runs as the CPU allows, so on x86-64 both targets reach its AVX2 kernels, which
 match the scalar C build bit for bit.

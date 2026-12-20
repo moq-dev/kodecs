@@ -59,6 +59,9 @@ pub const ADAPT: u8 = 2;
 /// Bit 2 of a connection's or caller's flags byte: with [`ENCRYPTED`], it receives the media
 /// while its peer sends it and rotates the keys, where otherwise it does both itself.
 pub const RECEIVE: u8 = 4;
+/// Bit 3 of a connection's or caller's flags byte: refuse odd-numbered retransmissions via
+/// [`DuplexConnection::next_packet_with`], exercising budget-gated repairs under hostile NAKs.
+pub const REFUSE_RETRANSMITS: u8 = 8;
 /// The top bit of a caller's record port: its driver's retransmit timer fires before the
 /// datagram arrives.
 pub const RETRANSMIT: u8 = 0x80;
@@ -154,6 +157,7 @@ struct ConnectionRun {
 	/// The direction it carries media in, if encrypted.
 	encrypted: Option<MediaDirection>,
 	adapt: bool,
+	refuse_retransmits: bool,
 	/// How many payloads it submits before each record.
 	burst: u8,
 	now: Instant,
@@ -181,6 +185,7 @@ impl ConnectionRun {
 			connection,
 			encrypted,
 			adapt: flags & ADAPT != 0,
+			refuse_retransmits: flags & REFUSE_RETRANSMITS != 0,
 			// One that receives encrypted media aborts on media to send, so it sends none.
 			burst: if encrypted == Some(MediaDirection::Receive) {
 				0
@@ -211,7 +216,7 @@ impl ConnectionRun {
 			};
 			self.connection.handle_packet_input(now, Ok((packet, from)));
 		}
-		drive(&mut self.connection, now, self.encrypted)
+		drive(&mut self.connection, now, self.encrypted, self.refuse_retransmits)
 	}
 }
 
@@ -255,7 +260,7 @@ pub fn listener(data: &[u8]) -> bool {
 		// Idle routes expire without a DropConnection action.
 		driver.connections.retain(|_, connection| {
 			opened = true;
-			drive(connection, now, encrypted);
+			drive(connection, now, encrypted, false);
 			connection.is_open()
 		});
 		listener.assert_bounded(now);
@@ -506,6 +511,7 @@ impl CallerRun {
 							connection: DuplexConnection::new(connection),
 							encrypted,
 							adapt: self.flags & ADAPT != 0,
+							refuse_retransmits: self.flags & REFUSE_RETRANSMITS != 0,
 							// One that receives encrypted media aborts on media to send.
 							burst: u8::from(encrypted != Some(MediaDirection::Receive)),
 							now,
@@ -587,12 +593,21 @@ impl CallerRun {
 
 /// Run a connection's timers, send everything it has, release what it holds, and check its
 /// buffers, and that it sends media only as `encrypted` allows. Returns what it sent.
-fn drive(connection: &mut DuplexConnection, now: Instant, encrypted: Option<MediaDirection>) -> Vec<Packet> {
+fn drive(
+	connection: &mut DuplexConnection,
+	now: Instant,
+	encrypted: Option<MediaDirection>,
+	refuse_retransmits: bool,
+) -> Vec<Packet> {
 	connection.check_timers(now);
 	let mut sent = Vec::new();
-	while let Some((packet, _)) = connection.next_packet(now) {
+	while let Some((packet, _)) = connection.next_packet_with(now, |d| !refuse_retransmits || d.seq_number.0 & 1 == 0) {
 		wire(&packet);
 		if let Packet::Data(data) = &packet {
+			assert!(
+				!(refuse_retransmits && data.retransmitted && data.seq_number.0 & 1 != 0),
+				"sent a refused retransmission: {packet:?}"
+			);
 			match encrypted {
 				Some(MediaDirection::Receive) => panic!("a receiving connection sent media: {packet:?}"),
 				Some(MediaDirection::Send) => assert_ne!(data.encryption, DataEncryption::None, "sent plaintext media"),
@@ -862,23 +877,27 @@ pub fn seeds() -> Vec<Seed> {
 	};
 
 	// The sender: a loss straddling the wrap, an acknowledgement inside it, and one past what
-	// was sent.
-	let mut sender = vec![ADAPT];
-	sender.extend_from_slice(&isn.as_raw().to_be_bytes());
-	sender.push(1);
-	for control_type in [
-		ControlTypes::Nak(lost(5..15)),
-		ControlTypes::Ack(Acknowledgement::Lite(isn + 12)),
-		ControlTypes::Nak(lost(14..30)),
-		drop(8..=12),
-		ControlTypes::Ack(Acknowledgement::Lite(isn + 40)),
-	] {
-		encode(&mut sender, 0, tick, &serialize(&control(control_type)));
+	// was sent, both with every retransmission allowed and with odd ones refused.
+	for flags in [ADAPT, ADAPT | REFUSE_RETRANSMITS] {
+		let mut sender = vec![flags];
+		sender.extend_from_slice(&isn.as_raw().to_be_bytes());
+		sender.push(1);
+		// Let the initial burst pace onto the wire so the first NAK hits packets in flight.
+		encode(&mut sender, 0, Duration::from_millis(20), &[]);
+		for control_type in [
+			ControlTypes::Nak(lost(5..15)),
+			ControlTypes::Ack(Acknowledgement::Lite(isn + 12)),
+			ControlTypes::Nak(lost(14..30)),
+			drop(8..=12),
+			ControlTypes::Ack(Acknowledgement::Lite(isn + 40)),
+		] {
+			encode(&mut sender, 0, tick, &serialize(&control(control_type)));
+		}
+		seeds.push(Seed {
+			target: "srt_connection",
+			data: sender,
+		});
 	}
-	seeds.push(Seed {
-		target: "srt_connection",
-		data: sender,
-	});
 
 	// The receiver: data across the wrap with a gap, then a drop request for the gap.
 	let mut receiver = vec![ADAPT];
@@ -938,7 +957,7 @@ fn connection_session(flags: u8, burst: u8) -> Vec<u8> {
 		for packet in mem::take(&mut to_peer) {
 			peer.handle_packet_input(now, Ok((packet, server())));
 		}
-		let sent = drive(&mut peer, now, encrypted);
+		let sent = drive(&mut peer, now, encrypted, false);
 		to_peer = exchange(&mut data, &sent, |record| run.step(record));
 	}
 	data
@@ -969,7 +988,7 @@ fn caller_session(flags: u8, encrypted: Option<MediaDirection>) -> Vec<u8> {
 			if encrypted == Some(MediaDirection::Send) {
 				connection.handle_data_input(now, Some((now, PEER_PAYLOAD)));
 			}
-			sent.extend(drive(connection, now, encrypted));
+			sent.extend(drive(connection, now, encrypted, false));
 		}
 		to_listener = exchange(&mut data, &sent, |record| run.step(record));
 	}

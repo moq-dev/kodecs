@@ -123,7 +123,8 @@ fn room_byte(samples: usize, sample_rate: u32) -> u8 {
 /// disagree on a result or final range, or on output by kodecs-opus's oracle.
 ///
 /// The first byte picks the layout and the second the output rate (low 3 bits) and starting
-/// gain (high 4). Each record after them starts with an op byte, by its value mod 8:
+/// gain (high 4). Each record after them starts with an op byte, by its value mod 8 (with bit 3
+/// selecting signed 16-bit PCM instead of float on loss and packet ops):
 ///
 /// - 0: reset.
 /// - 1: set the gain to the next two bytes, a little-endian `i16`.
@@ -152,6 +153,8 @@ pub fn decode(data: &[u8]) {
 	// Room for 240 ms, so a decode can ask for more than the 120 ms either writes.
 	let mut ours_pcm = vec![0.0; 2 * MAX_FRAME * channels];
 	let mut theirs_pcm = ours_pcm.clone();
+	let mut ours_i16 = vec![0i16; 2 * MAX_FRAME * channels];
+	let mut theirs_i16 = ours_i16.clone();
 	let mut last = None;
 	let mut index = 0;
 	while let Some(op) = input.byte() {
@@ -176,8 +179,18 @@ pub fn decode(data: &[u8]) {
 					};
 					(input.bytes(len.into()), room(room_byte, rate, MAX_FRAME))
 				};
-				let ours_result = ours.decode(packet, &mut ours_pcm[..room * channels]);
-				let theirs_result = theirs.decode(packet, &mut theirs_pcm[..room * channels]);
+				let integer = op & 8 != 0;
+				let (ours_result, theirs_result) = if integer {
+					(
+						ours.decode_i16(packet, &mut ours_i16[..room * channels]),
+						theirs.decode_i16(packet, &mut theirs_i16[..room * channels]),
+					)
+				} else {
+					(
+						ours.decode(packet, &mut ours_pcm[..room * channels]),
+						theirs.decode(packet, &mut theirs_pcm[..room * channels]),
+					)
+				};
 				assert_eq!(ours_result, theirs_result, "packet {index} decoded differently");
 				if let Ok(samples) = ours_result {
 					assert_eq!(
@@ -186,14 +199,27 @@ pub fn decode(data: &[u8]) {
 						"packet {index}'s final range differs"
 					);
 					let len = samples * channels;
-					let (ours_pcm, theirs_pcm) = (&ours_pcm[..len], &theirs_pcm[..len]);
-					if exact {
-						let diff = Diff::new(theirs_pcm, ours_pcm);
-						assert!(diff.exact(), "packet {index}'s output differs: {diff}");
+					if integer {
+						let (ours_pcm, theirs_pcm) = (&ours_i16[..len], &theirs_i16[..len]);
+						if exact {
+							assert_eq!(ours_pcm, theirs_pcm, "packet {index}'s i16 output differs");
+						} else {
+							for (&t, &o) in theirs_pcm.iter().zip(ours_pcm) {
+								let (t, o) = (f64::from(t) / 32768.0, f64::from(o) / 32768.0);
+								signal += t.powi(2);
+								noise += (t - o).powi(2);
+							}
+						}
 					} else {
-						for (&t, &o) in theirs_pcm.iter().zip(ours_pcm) {
-							signal += f64::from(t).powi(2);
-							noise += (f64::from(t) - f64::from(o)).powi(2);
+						let (ours_pcm, theirs_pcm) = (&ours_pcm[..len], &theirs_pcm[..len]);
+						if exact {
+							let diff = Diff::new(theirs_pcm, ours_pcm);
+							assert!(diff.exact(), "packet {index}'s output differs: {diff}");
+						} else {
+							for (&t, &o) in theirs_pcm.iter().zip(ours_pcm) {
+								signal += f64::from(t).powi(2);
+								noise += (f64::from(t) - f64::from(o)).powi(2);
+							}
 						}
 					}
 					if !packet.is_empty() {
@@ -319,6 +345,54 @@ fn fill(pcm: &mut Vec<f32>, input: &mut Input, config: &EncoderConfig, rate: usi
 	true
 }
 
+/// Fill `pcm` with signed 16-bit PCM matching [`fill`]'s source byte: synthetic sources quantized
+/// to `i16` or raw little-endian `i16` samples, scaled by the high 4 bits.
+fn fill_i16(
+	pcm: &mut Vec<i16>,
+	input: &mut Input,
+	config: &EncoderConfig,
+	rate: usize,
+	at: usize,
+	frame: usize,
+) -> bool {
+	let Some(source) = input.byte() else {
+		return false;
+	};
+	let channels = usize::from(config.channels);
+	pcm.clear();
+	match usize::from(source & 15) {
+		index @ 0..8 => {
+			let stream = synthetic(config, rate, index);
+			let len = stream.len() / channels;
+			let start = at % (len - frame);
+			pcm.extend(
+				stream[start * channels..(start + frame) * channels]
+					.iter()
+					.map(|&s| (s * 32768.0).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16),
+			);
+		}
+		_ => {
+			let Some(count) = input.byte() else {
+				return false;
+			};
+			let raw = input.bytes(2 * (usize::from(count) + 1));
+			let samples = raw.as_chunks().0.iter().map(|&pair| i16::from_le_bytes(pair));
+			pcm.extend(samples.cycle().take(frame * channels));
+			pcm.resize(frame * channels, 0);
+		}
+	}
+	match source >> 4 {
+		8 => pcm.iter_mut().for_each(|x| *x >>= 10),
+		9 => pcm.iter_mut().for_each(|x| *x >>= 14),
+		10 => pcm.iter_mut().for_each(|x| *x = x.saturating_mul(8)),
+		12 => pcm.fill(0),
+		13 => pcm.fill(i16::MIN),
+		14 => pcm.fill(i16::MAX),
+		_ => {}
+	}
+	true
+}
+
 /// Call `f` on both encoders, and panic if they return different results.
 fn both<T: PartialEq + Debug>(
 	ours: &mut dyn Encode,
@@ -344,9 +418,10 @@ fn both<T: PartialEq + Debug>(
 /// - 1: set the signal the next byte picks.
 /// - 2: set DTX to bit 3.
 /// - 3: reset.
-/// - 4 to 7: encode a frame whose duration bits 3 on pick from `FRAMES`, from the input a
-///   source byte picks (`fill`), into as many bytes as the next byte gives: by its low 2
-///   bits, 1 to 4 for 0, 5 to 68 for 1, else 7656.
+/// - 4, 5, 7: encode a float frame whose duration bits 3 on pick from `FRAMES`, from the input a
+///   source byte picks (`fill`), into as many bytes as the next byte gives: by its low 2 bits,
+///   1 to 4 for 0, 5 to 68 for 1, else 7656.
+/// - 6: encode a signed 16-bit PCM frame the same way (`fill_i16`) and decode it through `decode_i16`.
 ///
 /// libopus 1.6.1 forces mono for good after a delayed stereo to mono switch, a divergence
 /// kodecs-opus keeps (`tests/encode_mono_latch.rs`), so it is undone before each encode.
@@ -390,9 +465,12 @@ pub fn encode(data: &[u8]) {
 	let channels = usize::from(config.channels);
 	let unit = config.sample_rate as usize / 400;
 	let mut pcm = Vec::new();
+	let mut pcm_i16 = Vec::new();
 	let (mut ours_packet, mut theirs_packet) = (vec![0; MAX_PACKET], vec![0; MAX_PACKET]);
 	let mut ours_pcm = vec![0.0; MAX_FRAME * channels];
 	let mut theirs_pcm = ours_pcm.clone();
+	let mut ours_i16 = vec![0i16; MAX_FRAME * channels];
+	let mut theirs_i16 = ours_i16.clone();
 	// Where synthetic input continues from, in samples per channel.
 	let mut at = usize::from(start) * config.sample_rate as usize / 50;
 	// Four seconds of audio an input at most, so a long one stays well inside libFuzzer's
@@ -423,12 +501,18 @@ pub fn encode(data: &[u8]) {
 			3 => {
 				both(ours, theirs, "reset", op, |encoder| encoder.reset());
 			}
-			_ => {
+			kind => {
+				let integer = kind == 6;
 				let frame = FRAMES[usize::from(byte >> 3) % FRAMES.len()] * unit;
 				if at + frame > end {
 					return;
 				}
-				if !fill(&mut pcm, &mut input, &config, rate, at, frame) {
+				let filled = if integer {
+					fill_i16(&mut pcm_i16, &mut input, &config, rate, at, frame)
+				} else {
+					fill(&mut pcm, &mut input, &config, rate, at, frame)
+				};
+				if !filled {
 					return;
 				}
 				let Some(room) = input.byte() else {
@@ -441,8 +525,17 @@ pub fn encode(data: &[u8]) {
 				};
 				at += frame;
 				theirs.unforce_channels().unwrap();
-				let expected = theirs.encode(&pcm, &mut theirs_packet[..room]);
-				let actual = ours.encode(&pcm, &mut ours_packet[..room]);
+				let (expected, actual) = if integer {
+					(
+						theirs.encode_i16(&pcm_i16, &mut theirs_packet[..room]),
+						ours.encode_i16(&pcm_i16, &mut ours_packet[..room]),
+					)
+				} else {
+					(
+						theirs.encode(&pcm, &mut theirs_packet[..room]),
+						ours.encode(&pcm, &mut ours_packet[..room]),
+					)
+				};
 				assert_eq!(
 					actual, expected,
 					"op {op}: encoding {frame} samples into {room} bytes differs"
@@ -452,18 +545,33 @@ pub fn encode(data: &[u8]) {
 					assert_eq!(&ours_packet[..len], packet, "op {op}: packets differ");
 					both(ours, theirs, "final_range", op, |encoder| encoder.final_range());
 
-					let decoded = theirs_decoder.decode(packet, &mut theirs_pcm);
-					assert_eq!(decoded, Ok(frame), "op {op}: C libopus decodes its packet wrong");
-					assert_eq!(
-						ours_decoder.decode(packet, &mut ours_pcm),
-						decoded,
-						"op {op}: decoding the packet differs"
-					);
-					let differs = ours_pcm[..frame * channels]
-						.iter()
-						.zip(&theirs_pcm[..frame * channels])
-						.position(|(a, b)| a.to_bits() != b.to_bits());
-					assert_eq!(differs, None, "op {op}: the packet's decoded output differs");
+					if integer {
+						let decoded = theirs_decoder.decode_i16(packet, &mut theirs_i16);
+						assert_eq!(decoded, Ok(frame), "op {op}: C libopus decodes its i16 packet wrong");
+						assert_eq!(
+							ours_decoder.decode_i16(packet, &mut ours_i16),
+							decoded,
+							"op {op}: decoding the i16 packet differs"
+						);
+						assert_eq!(
+							&ours_i16[..frame * channels],
+							&theirs_i16[..frame * channels],
+							"op {op}: the packet's i16 decoded output differs"
+						);
+					} else {
+						let decoded = theirs_decoder.decode(packet, &mut theirs_pcm);
+						assert_eq!(decoded, Ok(frame), "op {op}: C libopus decodes its packet wrong");
+						assert_eq!(
+							ours_decoder.decode(packet, &mut ours_pcm),
+							decoded,
+							"op {op}: decoding the packet differs"
+						);
+						let differs = ours_pcm[..frame * channels]
+							.iter()
+							.zip(&theirs_pcm[..frame * channels])
+							.position(|(a, b)| a.to_bits() != b.to_bits());
+						assert_eq!(differs, None, "op {op}: the packet's decoded output differs");
+					}
 					assert_eq!(
 						ours_decoder.final_range(),
 						theirs.final_range(),
@@ -486,10 +594,12 @@ fn decode_seed<'a>(selector: u8, duration: usize, packets: impl Iterator<Item = 
 	// 48 kHz, no gain.
 	let mut data = vec![selector, 0];
 	for (index, packet) in packets.enumerate() {
+		// Interleave signed 16-bit and float decodes, including around the gain change and reset.
+		let integer = u8::from(index % 3 == 1 || (32..40).contains(&index)) << 3;
 		match index {
 			// Concealed for the packet's duration.
-			0 => data.extend_from_slice(&[2, room_byte(duration, 48_000)]),
-			_ if index % 9 == 4 => data.extend_from_slice(&[2, 0]),
+			0 => data.extend_from_slice(&[2 | integer, room_byte(duration, 48_000)]),
+			_ if index % 9 == 4 => data.extend_from_slice(&[2 | integer, 0]),
 			_ => {
 				match index {
 					24 => data.push(0),
@@ -499,7 +609,7 @@ fn decode_seed<'a>(selector: u8, duration: usize, packets: impl Iterator<Item = 
 				}
 				// Room for 2.5 ms, too little for all but the shortest packets.
 				let room = if index == 16 { 1 } else { 0 };
-				data.extend_from_slice(&[3, room]);
+				data.extend_from_slice(&[3 | integer, room]);
 				data.extend_from_slice(&u16::try_from(packet.len()).unwrap().to_le_bytes());
 				data.extend_from_slice(packet);
 			}
@@ -595,9 +705,10 @@ pub fn seeds() -> Vec<(&'static str, String, Vec<u8>)> {
 				36 => data.push(3),
 				_ => {}
 			}
-			// Frame 20 at a thousandth of the level.
+			// Frame 20 at a thousandth of the level; interleave signed 16-bit and float encodes.
 			let edit = if index == 20 { 8 << 4 } else { 0 };
-			data.extend_from_slice(&[4 | frame << 3, source | edit, 2]);
+			let kind = if index % 4 == 1 || index == 20 { 6 } else { 4 };
+			data.extend_from_slice(&[kind | frame << 3, source | edit, 2]);
 		}
 		seeds.push(("opus_encode", spec.name.to_string(), data));
 	}

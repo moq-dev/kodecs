@@ -226,3 +226,119 @@ fn quiet_pcm_uses_sixteen_bits_then_float_restores_twenty_four() {
 	}
 	assert!(different_modes, "the float depth should select hybrid instead of SILK");
 }
+
+#[test]
+fn hostile_packets_and_extreme_gains_match_libopus() {
+	let mut rng = 0x517c_c1b7_2722_0a95u64;
+	let mut next = move || {
+		rng ^= rng << 13;
+		rng ^= rng >> 7;
+		rng ^= rng << 17;
+		rng
+	};
+	for gain in [0, i16::MAX, i16::MIN] {
+		let config = DecoderConfig {
+			sample_rate: 48_000,
+			mapping: Mapping::family0(2).unwrap(),
+			gain,
+		};
+		let mut c = reference().decoder(&config).unwrap();
+		let mut ours = decoders(&config);
+		let mut expected = vec![0i16; MAX_FRAME * 2];
+		let mut actual = expected.clone();
+		let mut last = 960;
+		for index in 0..400 {
+			let roll = next();
+			let packet: Vec<u8> = if roll.is_multiple_of(8) {
+				Vec::new()
+			} else {
+				let toc = (roll >> 8) as u8;
+				let len = (roll >> 24) as usize % 120;
+				std::iter::once(toc).chain((0..len).map(|_| next() as u8)).collect()
+			};
+			let room = match roll % 16 {
+				0 => 0,
+				1 => 119,
+				2 => 120,
+				_ if packet.is_empty() => last,
+				_ => MAX_FRAME,
+			};
+			let want = c.decode_i16(&packet, &mut expected[..room * 2]);
+			if let Ok(samples) = want
+				&& !packet.is_empty()
+			{
+				last = samples;
+			}
+			for (tier, decoder) in &mut ours {
+				let got = decoder.decode_i16(&packet, &mut actual[..room * 2]);
+				assert_eq!(got, want, "{tier} gain {gain} packet {index}");
+				if let Ok(samples) = want {
+					assert_eq!(
+						decoder.final_range().unwrap(),
+						c.final_range().unwrap(),
+						"{tier} gain {gain} packet {index}"
+					);
+					assert_eq!(
+						&actual[..samples * 2],
+						&expected[..samples * 2],
+						"{tier} gain {gain} packet {index}"
+					);
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn integer_encode_edges_and_dtx_match_libopus() {
+	let config = EncoderConfig {
+		application: Application::Audio,
+		signal: Signal::Auto,
+		dtx: true,
+		bitrate: 32_000,
+		channels: 2,
+		..voice()
+	};
+	let mut c = reference().encoder(&config).unwrap();
+	let mut ours = encoders(&config);
+	let mut expected = [0; 1275 * 6];
+	let mut actual = expected;
+
+	// Invalid frame lengths and tiny packet buffers fail identically.
+	for bad_len in [0, 1, 239, 360 * 2, 5761 * 2] {
+		let input = vec![0i16; bad_len];
+		let want = c.encode_i16(&input, &mut expected);
+		for (tier, encoder) in &mut ours {
+			assert_eq!(encoder.encode_i16(&input, &mut actual), want, "{tier} len {bad_len}");
+		}
+	}
+	let loud: Vec<i16> = (0..960 * 2)
+		.map(|n| if n % 17 < 8 { i16::MAX } else { i16::MIN })
+		.collect();
+	for room in [0, 1, 2, 4, 16] {
+		let want = c.encode_i16(&loud, &mut expected[..room]);
+		for (tier, encoder) in &mut ours {
+			assert_eq!(
+				encoder.encode_i16(&loud, &mut actual[..room]),
+				want,
+				"{tier} room {room}"
+			);
+		}
+	}
+
+	// Active extremes followed by silence trigger DTX identically.
+	let silence = vec![0i16; 960 * 2];
+	let mut saw_dtx = false;
+	for i in 0..40 {
+		let input = if i < 6 { &loud } else { &silence };
+		let size = c.encode_i16(input, &mut expected).unwrap();
+		saw_dtx |= c.in_dtx().unwrap();
+		for (tier, encoder) in &mut ours {
+			let len = encoder.encode_i16(input, &mut actual).unwrap();
+			assert_eq!(&actual[..len], &expected[..size], "{tier} frame {i}");
+			assert_eq!(encoder.final_range().unwrap(), c.final_range().unwrap(), "{tier}");
+			assert_eq!(encoder.in_dtx().unwrap(), c.in_dtx().unwrap(), "{tier}");
+		}
+	}
+	assert!(saw_dtx, "silence must enter DTX");
+}
