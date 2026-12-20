@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.2.0...kodecs-opus-v0.2.1) - 2026-12-20
+
+### Added
+
+- *(kodecs-opus)* encode and decode signed 16-bit PCM ([#410](https://github.com/moq-dev/kodecs/pull/410))
+
+### Fixed
+
+- *(kodecs-opus)* match libopus activity after NaN in multiframe packets ([#401](https://github.com/moq-dev/kodecs/pull/401))
+- *(kodecs-opus)* fit codec setup and processing on a 512 KiB worker stack ([#383](https://github.com/moq-dev/kodecs/pull/383))
+
 ## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.1.9...kodecs-opus-v0.2.0) - 2026-12-14
 
 ### Added

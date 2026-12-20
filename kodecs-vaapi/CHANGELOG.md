@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.5.1...kodecs-vaapi-v0.6.0) - 2026-12-20
+
+### Added
+
+- *(kodecs-vaapi)* [**breaking**] add low-latency AV1 hardware encoding ([#412](https://github.com/moq-dev/kodecs/pull/412))
+
+### Other
+
+- adapt RTMP, SRT and VA-API history models to Klaw 0.6 ([#406](https://github.com/moq-dev/kodecs/pull/406))
+- Bound kodecs-vaapi's Intel iHD H.264 VBR burst rate on still-to-busy transitions ([#378](https://github.com/moq-dev/kodecs/pull/378))
+
 ## [0.5.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.5.0...kodecs-vaapi-v0.5.1) - 2026-12-17
 
 ### Other

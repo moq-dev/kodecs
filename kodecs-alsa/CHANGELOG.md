@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.2.3...kodecs-alsa-v0.2.4) - 2026-12-20
+
+### Other
+
+- Gate kodecs-alsa crate-level rustdoc on Linux ([#380](https://github.com/moq-dev/kodecs/pull/380))
+
 ## [0.2.3](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.2.2...kodecs-alsa-v0.2.3) - 2026-12-14
 
 ### Other

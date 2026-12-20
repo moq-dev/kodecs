@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.5.1...kodecs-h264-v0.5.2) - 2026-12-20
+
+### Added
+
+- *(kodecs-h264)* signal input range and colour in the encoder SPS ([#408](https://github.com/moq-dev/kodecs/pull/408))
+
+### Other
+
+- refresh the weekly crate and rustdoc audit ([#404](https://github.com/moq-dev/kodecs/pull/404))
+- *(kodecs-h264)* read CAVLC lookahead in a three-byte window ([#387](https://github.com/moq-dev/kodecs/pull/387))
+
 ## [0.5.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.5.0...kodecs-h264-v0.5.1) - 2026-12-17
 
 ### Added

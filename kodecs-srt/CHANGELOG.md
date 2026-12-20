@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.5.1...kodecs-srt-v0.6.0) - 2026-12-20
+
+### Added
+
+- *(kodecs-srt)* let a driver refuse retransmissions it has no budget for ([#355](https://github.com/moq-dev/kodecs/pull/355))
+- *(kodecs-srt)* report the first cause of connection shutdown ([#384](https://github.com/moq-dev/kodecs/pull/384))
+
+### Fixed
+
+- *(kodecs-srt)* retry a lost early repair within the playout window ([#409](https://github.com/moq-dev/kodecs/pull/409))
+- *(kodecs-srt)* let the peer play buffered media before shutdown ([#388](https://github.com/moq-dev/kodecs/pull/388))
+- *(kodecs-srt)* [**breaking**] enforce the minimum AES key size on listeners ([#386](https://github.com/moq-dev/kodecs/pull/386))
+
+### Other
+
+- adapt RTMP, SRT and VA-API history models to Klaw 0.6 ([#406](https://github.com/moq-dev/kodecs/pull/406))
+
 ## [0.5.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.5.0...kodecs-srt-v0.5.1) - 2026-12-17
 
 ### Added

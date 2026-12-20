@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.3.1...kodecs-h265-v0.4.0) - 2026-12-20
+
+### Added
+
+- *(kodecs-h265)* [**breaking**] expose raw profile constraint bytes ([#382](https://github.com/moq-dev/kodecs/pull/382))
+
 ## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.3.0...kodecs-h265-v0.3.1) - 2026-12-17
 
 ### Other

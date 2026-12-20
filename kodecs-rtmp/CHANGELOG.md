@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.4.0...kodecs-rtmp-v0.4.1) - 2026-12-20
+
+### Other
+
+- adapt RTMP, SRT and VA-API history models to Klaw 0.6 ([#406](https://github.com/moq-dev/kodecs/pull/406))
+
 ## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.3.1...kodecs-rtmp-v0.4.0) - 2026-12-14
 
 ### Added
