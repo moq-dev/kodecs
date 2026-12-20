@@ -489,6 +489,10 @@ impl Tonality {
 			return;
 		}
 
+		// Check the heap slice lengths once so the phase loop can vectorize.
+		let angle_history = &mut self.angle[..N2];
+		let d_angle_history = &mut self.d_angle[..N2];
+		let d2_angle_history = &mut self.d2_angle[..N2];
 		let mut tonality = [0.0f32; 240];
 		let mut noisiness = [0.0f32; 240];
 		let mut tonality2 = [0.0f32; 240];
@@ -499,8 +503,8 @@ impl Tonality {
 			let x2i = out[N - i].r - out[i].r;
 
 			let angle = half_over_pi * fast_atan2f(x1i, x1r);
-			let d_angle = angle - self.angle[i];
-			let d2_angle = d_angle - self.d_angle[i];
+			let d_angle = angle - angle_history[i];
+			let d2_angle = d_angle - d_angle_history[i];
 
 			let angle2 = half_over_pi * fast_atan2f(x2i, x2r);
 			let d_angle2 = angle2 - angle;
@@ -516,15 +520,15 @@ impl Tonality {
 			mod2 *= mod2;
 			mod2 *= mod2;
 
-			let avg_mod = 0.25 * (self.d2_angle[i] + mod1 + 2.0 * mod2);
+			let avg_mod = 0.25 * (d2_angle_history[i] + mod1 + 2.0 * mod2);
 			// This adds 2 frames of delay to the detection.
 			tonality[i] = 1.0 / (1.0 + 40.0 * 16.0 * pi4 * avg_mod) - 0.015;
 			// No delay, but less reliable.
 			tonality2[i] = 1.0 / (1.0 + 40.0 * 16.0 * pi4 * mod2) - 0.015;
 
-			self.angle[i] = angle2;
-			self.d_angle[i] = d_angle2;
-			self.d2_angle[i] = mod2;
+			angle_history[i] = angle2;
+			d_angle_history[i] = d_angle2;
+			d2_angle_history[i] = mod2;
 		}
 		for i in 2..N2 - 1 {
 			let tt = min(tonality2[i], max(tonality2[i - 1], tonality2[i + 1]));
