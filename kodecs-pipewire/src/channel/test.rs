@@ -127,13 +127,20 @@ fn detached_receiver_keeps_messages() {
 #[cfg_attr(miri, ignore = "spawns a process and calls setrlimit, which Miri cannot run")]
 fn creation_fails_with_errno_at_fd_limit() {
 	if std::env::var_os(CHILD).is_some() {
-		let limit = libc::rlimit {
+		let mut saved = libc::rlimit {
 			rlim_cur: 0,
 			rlim_max: 0,
 		};
+		// SAFETY: getrlimit writes one live rlimit.
+		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut saved) }, 0);
+		let limited = libc::rlimit { rlim_cur: 0, ..saved };
 		// SAFETY: setrlimit reads one live rlimit.
-		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
-		let Err(Error::SpaError(error)) = channel::<u8>() else {
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limited) }, 0);
+		let result = channel::<u8>();
+		// LeakSanitizer needs to open /proc at exit, even when the assertion fails.
+		// SAFETY: setrlimit reads one live rlimit.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const saved) }, 0);
+		let Err(Error::SpaError(error)) = result else {
 			panic!("channel creation did not fail with an errno");
 		};
 		assert_eq!(error.raw_os_error(), libc::EMFILE);
