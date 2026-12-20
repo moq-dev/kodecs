@@ -773,3 +773,32 @@ fn startup_retry_observes_the_feedback_delay() {
 		assert_eq!(buffer.next_rto().unwrap().0, at((feedback + timeout + 650) * MILLIS));
 	}
 }
+
+#[test]
+fn startup_retry_requires_a_nak_and_an_unmeasured_peer() {
+	for (handshake, report, nak, timeout) in [(1, 100, true, 100), (1, 90, true, 300), (100, 100, false, 330)] {
+		let settings = ConnectionSettings {
+			rtt: handshake * MILLIS,
+			send_tsbpd_latency: 200 * MILLIS,
+			..new_settings()
+		};
+		let mut buffer = SendBuffer::new(&settings, None);
+		buffer.push_data(test_data_packet(0, false)).unwrap();
+		buffer.send_next_packet(Instant::ZERO).unwrap();
+		buffer
+			.update_largest_acked_seq_number(
+				SeqNumber(0),
+				FullAckSeqNumber::new(1),
+				Some(Rtt::initial(report * MILLIS)),
+			)
+			.unwrap();
+		let now = at(10 * MILLIS);
+		if nak {
+			assert_eq!(buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count(), 1);
+			buffer.send_next_lost_packet(now).unwrap();
+		} else {
+			buffer.retry_tail(now, at(150 * MILLIS)).unwrap();
+		}
+		assert_eq!(buffer.next_rto().unwrap().0, at((10 + timeout) * MILLIS));
+	}
+}

@@ -47,7 +47,7 @@ pub(super) struct SendBuffer {
 	rtt: Rtt,
 	/// The longest retransmission timeout, whatever RTT the peer reports.
 	max_rto: Duration,
-	/// Half the peer's playout window until its ACKs move off the initial RTT estimate.
+	/// Half the peer's playout window until an ACK supplies a measured RTT.
 	startup_retry: Option<Duration>,
 	/// Each sent packet's transmit count, last transmission, and ordinal: the
 	/// [`SendBufferEntry::sent`]s. A packet's retransmission deadline follows from these and the
@@ -264,7 +264,7 @@ impl SendBuffer {
 
 		if let Some(rtt) = rtt {
 			// The first full ACK can still carry libsrt's initial 100 ms / 50 ms guess.
-			if rtt != self.rtt {
+			if rtt != Rtt::initial(Duration::from_millis(100)) {
 				self.startup_retry = None;
 			}
 			self.rtt = rtt;
@@ -360,7 +360,7 @@ impl SendBuffer {
 			Ok(km) => km,
 			Err(_) => return Some(SenderAction::Close),
 		};
-		let packet = self.send_packet(now, index).expect("entry is buffered");
+		let packet = self.send_packet(now, index, None).expect("entry is buffered");
 		self.next_send += 1;
 		Some(SenderAction::Send(packet, announcement))
 	}
@@ -368,7 +368,7 @@ impl SendBuffer {
 	fn send_next_lost_packet(&mut self, now: Instant) -> Option<DataPacket> {
 		let ordinal = self.pop_lost_list()?;
 		let index = self.index_of(ordinal).expect("lost packets are buffered");
-		self.send_packet(now, index)
+		self.send_packet(now, index, self.startup_retry)
 	}
 
 	fn send_next_rto_packet(&mut self, now: Instant) -> Option<DataPacket> {
@@ -376,7 +376,7 @@ impl SendBuffer {
 		let index = self
 			.index_of(ordinal)
 			.expect("retransmission timers are for buffered packets");
-		self.send_packet(now, index)
+		self.send_packet(now, index, None)
 	}
 
 	/// The buffer index of the packet at `ordinal`, if it is buffered.
@@ -387,7 +387,7 @@ impl SendBuffer {
 
 	// All packets that are sent go through this function
 	// It records transmit count and arms the per entry RTO timer
-	fn send_packet(&mut self, now: Instant, index: usize) -> Option<DataPacket> {
+	fn send_packet(&mut self, now: Instant, index: usize, nak_limit: Option<Duration>) -> Option<DataPacket> {
 		let count = self.buffer.get(index)?.transmit_count.saturating_add(1);
 		// A NAK can arrive quickly even while the initial timeout exceeds playout.
 		// If the repair is lost too, libsrt may not NAK again in time. Arm one
@@ -395,7 +395,7 @@ impl SendBuffer {
 		// fits in the other half of the window. Later retries keep their backoff.
 		let mut timeout = self.retransmission_timeout(count);
 		if count == 2
-			&& let Some(limit) = self.startup_retry
+			&& let Some(limit) = nak_limit
 			&& let Some(first) = self.buffer[index].sent
 			&& now.saturating_duration_since(first.at).saturating_add(2 * Timers::SYN) < limit
 		{
@@ -466,7 +466,7 @@ impl SendBuffer {
 
 	fn retry_tail(&mut self, now: Instant, deadline: Instant) -> Option<DataPacket> {
 		let index = self.tail_retry(deadline)?;
-		self.send_packet(now, index)
+		self.send_packet(now, index, None)
 	}
 
 	fn flow_window_exceeded(&self) -> bool {
