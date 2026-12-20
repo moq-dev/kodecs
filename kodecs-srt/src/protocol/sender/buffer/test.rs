@@ -733,3 +733,101 @@ fn late_packets_drop_behind_a_full_window() {
 		Some(Drop(SeqNumber(0)..SeqNumber(2), wire(2)))
 	);
 }
+
+/// Only the first NAK repair can shorten its timer using the packet's
+/// turnaround. A subsequent retransmission backs off on the original RTT.
+#[test]
+fn startup_retry_observes_the_feedback_delay() {
+	for (feedback, timeout) in [(1, 33), (10, 60), (60, 210), (99, 327), (100, 330), (120, 330)] {
+		let settings = ConnectionSettings {
+			rtt: 100 * MILLIS,
+			..new_settings()
+		};
+		let mut buffer = SendBuffer::new(&settings, None);
+		buffer.push_data(test_data_packet(0, false)).unwrap();
+		assert_eq!(buffer.next_snd_actions(Instant::ZERO, 1, None).count(), 1);
+		assert_eq!(buffer.next_rto().unwrap().0, at(320 * MILLIS));
+		buffer
+			.update_largest_acked_seq_number(SeqNumber(0), FullAckSeqNumber::new(1), Some(Rtt::initial(settings.rtt)))
+			.unwrap();
+		assert_eq!(buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count(), 1);
+		let now = at(feedback * MILLIS);
+		assert_eq!(buffer.next_snd_actions(now, 1, None).count(), 1);
+		let due = at((feedback + timeout) * MILLIS);
+		assert_eq!(buffer.next_rto().unwrap().0, due);
+		assert!(
+			buffer
+				.send_next_rto_packet(at((feedback + timeout - 1) * MILLIS))
+				.is_none()
+		);
+		assert!(buffer.send_next_rto_packet(due).is_some());
+		assert_eq!(buffer.next_rto().unwrap().0, at((feedback + timeout + 650) * MILLIS));
+	}
+}
+
+#[test]
+fn first_nak_repair_bounds_unmeasured_and_measured_rto() {
+	// A fast NAK wins over both the 100 ms libsrt startup guess and a non-100 ms guess.
+	for handshake in [1, 100] {
+		let settings = ConnectionSettings {
+			rtt: handshake * MILLIS,
+			..new_settings()
+		};
+		let mut buffer = SendBuffer::new(&settings, None);
+		buffer.push_data(test_data_packet(0, false)).unwrap();
+		buffer.send_next_packet(Instant::ZERO).unwrap();
+		buffer
+			.update_largest_acked_seq_number(SeqNumber(0), FullAckSeqNumber::new(1), Some(Rtt::initial(90 * MILLIS)))
+			.unwrap();
+		buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
+		buffer.send_next_lost_packet(at(10 * MILLIS)).unwrap();
+		assert_eq!(buffer.next_rto().unwrap().0, at(70 * MILLIS));
+	}
+
+	// A measured low-variance RTT remains the tighter bound than a slower NAK turnaround.
+	let mut buffer = SendBuffer::new(&new_settings(), None);
+	buffer.push_data(test_data_packet(0, false)).unwrap();
+	buffer.send_next_packet(Instant::ZERO).unwrap();
+	let measured = Rtt::new(TimeSpan::from_micros(1_000), TimeSpan::from_micros(500)).unwrap();
+	buffer
+		.update_largest_acked_seq_number(SeqNumber(0), FullAckSeqNumber::new(1), Some(measured))
+		.unwrap();
+	buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
+	buffer.send_next_lost_packet(at(100 * MILLIS)).unwrap();
+	assert_eq!(buffer.next_rto().unwrap().0, at(133 * MILLIS));
+
+	// Feedback above 100 ms is not clamped to the startup estimate.
+	let settings = ConnectionSettings {
+		rtt: 400 * MILLIS,
+		..new_settings()
+	};
+	let mut buffer = SendBuffer::new(&settings, None);
+	buffer.push_data(test_data_packet(0, false)).unwrap();
+	buffer.send_next_packet(Instant::ZERO).unwrap();
+	let measured = Rtt::new(TimeSpan::from_millis(400), TimeSpan::from_millis(20)).unwrap();
+	buffer
+		.update_largest_acked_seq_number(SeqNumber(0), FullAckSeqNumber::new(1), Some(measured))
+		.unwrap();
+	buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
+	buffer.send_next_lost_packet(at(400 * MILLIS)).unwrap();
+	assert_eq!(buffer.next_rto().unwrap().0, at(910 * MILLIS));
+}
+
+#[test]
+fn non_nak_and_later_repairs_keep_normal_backoff() {
+	let settings = ConnectionSettings {
+		rtt: 100 * MILLIS,
+		..new_settings()
+	};
+	let mut buffer = SendBuffer::new(&settings, None);
+	buffer.push_data(test_data_packet(0, false)).unwrap();
+	buffer.send_next_packet(Instant::ZERO).unwrap();
+	// An RTO retransmission does not use the NAK turnaround shortcut.
+	assert!(buffer.send_next_rto_packet(at(319 * MILLIS)).is_none());
+	assert!(buffer.send_next_rto_packet(at(320 * MILLIS)).is_some());
+	assert_eq!(buffer.next_rto().unwrap().0, at(650 * MILLIS));
+	// A third transmission backs off normally even when it follows a NAK.
+	buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
+	buffer.send_next_lost_packet(at(340 * MILLIS)).unwrap();
+	assert_eq!(buffer.next_rto().unwrap().0, at(990 * MILLIS));
+}

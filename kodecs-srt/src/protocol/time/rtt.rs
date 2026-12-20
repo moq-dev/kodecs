@@ -35,6 +35,11 @@ impl Rtt {
 		}
 	}
 
+	/// An estimate from one non-negative sample, without the handshake clamp.
+	pub(crate) fn from_sample(rtt: Duration) -> Self {
+		Self::sampled(TimeSpan::saturating_from(rtt))
+	}
+
 	/// Folds in a sample, ignoring a negative one.
 	pub(crate) fn update(&mut self, rtt: TimeSpan) {
 		if rtt < TimeSpan::ZERO {

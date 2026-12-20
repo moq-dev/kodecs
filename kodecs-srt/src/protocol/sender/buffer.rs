@@ -49,14 +49,14 @@ pub(super) struct SendBuffer {
 	max_rto: Duration,
 	/// Each sent packet's transmit count, last transmission, and ordinal: the
 	/// [`SendBufferEntry::sent`]s. A packet's retransmission deadline follows from these and the
-	/// RTT at the time it is checked, unless the one it was armed with is earlier: a packet sent
-	/// on the handshake's initial estimate would otherwise wait out that estimate however fast
-	/// the link proves to be, past the peer's latency. Within one transmit count the deadline
-	/// orders by the last transmission, so the earliest is among each count's first.
+	/// RTT at the time it is checked, unless the one it was armed with is earlier. A first NAK
+	/// repair's armed deadline may be shortened by its NAK turnaround. Within one transmit count
+	/// the deadline orders by the last transmission, so the earliest is among each count's first.
 	rto_queue: BTreeSet<(u32, Instant, u64)>,
-	/// Each sent packet's deadline on the RTT when it was last sent, and its ordinal: a packet is
-	/// resent by the earlier of this and its deadline on the current RTT, so a higher RTT
-	/// reported after it was sent, such as a peer's unmeasured guess, never postpones it.
+	/// Each sent packet's deadline on the RTT when it was last sent, and its ordinal. A packet is
+	/// resent by the earlier of this and its deadline on the current RTT, so a higher RTT reported
+	/// after it was sent never postpones it. A first NAK repair may shorten this armed deadline by
+	/// its NAK turnaround.
 	armed_queue: BTreeSet<(Instant, u64)>,
 }
 
@@ -75,7 +75,7 @@ struct SendBufferEntry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct Sent {
 	at: Instant,
-	/// The retransmission deadline on the RTT at the time.
+	/// The retransmission deadline on the RTT at the time, possibly shortened by a first NAK repair.
 	armed: Instant,
 }
 
@@ -158,10 +158,13 @@ impl SendBuffer {
 	/// and each retransmission backs off by another multiple. The peer reports the RTT, so
 	/// however long it claims, a lost packet is resent before the peer could have gone idle.
 	fn retransmission_timeout(&self, count: u32) -> Duration {
-		let base = self
-			.rtt
+		self.rto_for(self.rtt, count)
+	}
+
+	fn rto_for(&self, rtt: Rtt, count: u32) -> Duration {
+		let base = rtt
 			.mean_as_duration()
-			.saturating_add(self.rtt.variance_as_duration().saturating_mul(4))
+			.saturating_add(rtt.variance_as_duration().saturating_mul(4))
 			.saturating_add(2 * Timers::SYN);
 		let rto = match count {
 			0 | 1 => base,
@@ -353,7 +356,7 @@ impl SendBuffer {
 			Ok(km) => km,
 			Err(_) => return Some(SenderAction::Close),
 		};
-		let packet = self.send_packet(now, index).expect("entry is buffered");
+		let packet = self.send_packet(now, index, false).expect("entry is buffered");
 		self.next_send += 1;
 		Some(SenderAction::Send(packet, announcement))
 	}
@@ -361,7 +364,7 @@ impl SendBuffer {
 	fn send_next_lost_packet(&mut self, now: Instant) -> Option<DataPacket> {
 		let ordinal = self.pop_lost_list()?;
 		let index = self.index_of(ordinal).expect("lost packets are buffered");
-		self.send_packet(now, index)
+		self.send_packet(now, index, true)
 	}
 
 	fn send_next_rto_packet(&mut self, now: Instant) -> Option<DataPacket> {
@@ -369,7 +372,7 @@ impl SendBuffer {
 		let index = self
 			.index_of(ordinal)
 			.expect("retransmission timers are for buffered packets");
-		self.send_packet(now, index)
+		self.send_packet(now, index, false)
 	}
 
 	/// The buffer index of the packet at `ordinal`, if it is buffered.
@@ -380,9 +383,20 @@ impl SendBuffer {
 
 	// All packets that are sent go through this function
 	// It records transmit count and arms the per entry RTO timer
-	fn send_packet(&mut self, now: Instant, index: usize) -> Option<DataPacket> {
+	fn send_packet(&mut self, now: Instant, index: usize, nak_repair: bool) -> Option<DataPacket> {
 		let count = self.buffer.get(index)?.transmit_count.saturating_add(1);
-		let armed = now.saturating_add(self.retransmission_timeout(count));
+		// A NAK may be the only feedback before playout if this repair is
+		// also lost. Use its turnaround to shorten this timer only, without
+		// changing the RTT for other packets or later retransmissions.
+		let mut timeout = self.retransmission_timeout(count);
+		if nak_repair
+			&& count == 2
+			&& let Some(first) = self.buffer[index].sent
+		{
+			let feedback = now.saturating_duration_since(first.at);
+			timeout = timeout.min(self.rto_for(Rtt::from_sample(feedback), count));
+		}
+		let armed = now.saturating_add(timeout);
 		let entry = self.buffer.get_mut(index)?;
 		if let Some(previous) = entry.sent.replace(Sent { at: now, armed }) {
 			self.rto_queue
@@ -477,7 +491,7 @@ impl SendBuffer {
 
 	fn retry_tail(&mut self, now: Instant, deadline: Instant) -> Option<DataPacket> {
 		let index = self.tail_retry(deadline)?;
-		self.send_packet(now, index)
+		self.send_packet(now, index, false)
 	}
 
 	fn flow_window_exceeded(&self) -> bool {
