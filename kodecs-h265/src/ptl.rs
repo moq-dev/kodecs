@@ -141,6 +141,8 @@ pub struct ProfileInfo {
 	pub profile_idc: u8,
 	/// `general_profile_compatibility_flag[j]`.
 	pub profile_compatibility_flag: [bool; 32],
+	/// All 48 constraint bits in bitstream order, including reserved bits.
+	pub constraint_indicator_flags: [u8; 6],
 	/// `general_progressive_source_flag`.
 	pub progressive_source_flag: bool,
 	/// `general_interlaced_source_flag`.
@@ -196,41 +198,31 @@ impl ProfileInfo {
 		for flag in &mut info.profile_compatibility_flag {
 			*flag = r.read_bit()?;
 		}
-		info.progressive_source_flag = r.read_bit()?;
-		info.interlaced_source_flag = r.read_bit()?;
-		info.non_packed_constraint_flag = r.read_bit()?;
-		info.frame_only_constraint_flag = r.read_bit()?;
+		for byte in &mut info.constraint_indicator_flags {
+			*byte = r.read_bits(8)?;
+		}
+		let [first, second, _, _, _, last] = info.constraint_indicator_flags;
+		info.progressive_source_flag = first & 0x80 != 0;
+		info.interlaced_source_flag = first & 0x40 != 0;
+		info.non_packed_constraint_flag = first & 0x20 != 0;
+		info.frame_only_constraint_flag = first & 0x10 != 0;
 
-		// 43 bits whose meaning depends on the profile.
+		// Only interpret bits defined by this profile, retaining all reserved bits above.
 		if info.is(&[4, 5, 6, 7, 8, 9, 10, 11]) {
-			info.max_12bit_constraint_flag = r.read_bit()?;
-			info.max_10bit_constraint_flag = r.read_bit()?;
-			info.max_8bit_constraint_flag = r.read_bit()?;
-			info.max_422chroma_constraint_flag = r.read_bit()?;
-			info.max_420chroma_constraint_flag = r.read_bit()?;
-			info.max_monochrome_constraint_flag = r.read_bit()?;
-			info.intra_constraint_flag = r.read_bit()?;
-			info.one_picture_only_constraint_flag = r.read_bit()?;
-			info.lower_bit_rate_constraint_flag = r.read_bit()?;
-			if info.is(&[5, 9, 10, 11]) {
-				info.max_14bit_constraint_flag = r.read_bit()?;
-				r.skip_bits(33)?;
-			} else {
-				r.skip_bits(34)?;
-			}
+			info.max_12bit_constraint_flag = first & 0x08 != 0;
+			info.max_10bit_constraint_flag = first & 0x04 != 0;
+			info.max_8bit_constraint_flag = first & 0x02 != 0;
+			info.max_422chroma_constraint_flag = first & 0x01 != 0;
+			info.max_420chroma_constraint_flag = second & 0x80 != 0;
+			info.max_monochrome_constraint_flag = second & 0x40 != 0;
+			info.intra_constraint_flag = second & 0x20 != 0;
+			info.one_picture_only_constraint_flag = second & 0x10 != 0;
+			info.lower_bit_rate_constraint_flag = second & 0x08 != 0;
+			info.max_14bit_constraint_flag = info.is(&[5, 9, 10, 11]) && second & 0x04 != 0;
 		} else if info.is(&[2]) {
-			r.skip_bits(7)?;
-			info.one_picture_only_constraint_flag = r.read_bit()?;
-			r.skip_bits(35)?;
-		} else {
-			r.skip_bits(43)?;
+			info.one_picture_only_constraint_flag = second & 0x10 != 0;
 		}
-
-		if info.is(&[1, 2, 3, 4, 5, 9, 11]) {
-			info.inbld_flag = r.read_bit()?;
-		} else {
-			r.skip_bits(1)?;
-		}
+		info.inbld_flag = info.is(&[1, 2, 3, 4, 5, 9, 11]) && last & 1 != 0;
 		Ok(info)
 	}
 }
