@@ -66,17 +66,26 @@ keeps output bit-exact and every proof passing, and reports its effect.
   with 2.1% for the VLC scan. Reading a three-byte window cut whole-clip
   instructions by 9.5% and the CAVLC kernel's by 19.9%. Native timings on
   the shared host were noisy. Re-profile before changing the lookup tables.
+- [Sharing motion comparisons across uniform deblocking edges](https://github.com/moq-dev/kodecs/pull/413)
+  cut x86_64 simulated cycles on x264 camera Baseline and Main 720p by
+  0.7–1.6%, whole and packetized. On Main, row setup fell from 8.8% to
+  7.5%. Memory clearing now leads at 8.2% whole and 9.3% packetized,
+  followed on whole clips by luma edge filtering and chroma motion
+  compensation at 7.9% and 7.8%. On ARM64 Linux, whole-clip time fell by
+  2.2% on camera Baseline, 1.6% on camera Main and 5.5% on screen Main.
+  Camera High 1080p was inconclusive. Keep checking B pictures: skipped
+  blocks can derive different vectors but often end up uniform.
 - Profile-driven order next, landing each measured step separately and
   re-profiling before moving on:
-  1. Deblocking row/edge setup (8.7% of simulated cycles on x86_64 Main 720p).
-  2. Per-macroblock state and memory clearing (8.1%).
-  3. CAVLC linear VLC lookup (`cavlc::vlc`) on Baseline clips if the remaining
+  1. Per-macroblock state and memory clearing. Profile both packetized and
+     whole input, including the cost of retrying incomplete macroblocks.
+  2. CAVLC linear VLC lookup (`cavlc::vlc`) on Baseline clips if the remaining
      scan cost warrants a table. Updating the proof obligations of already-verified functions
      in `kodecs-h264/src/decode/cavlc.rs` stays within the Verus freeze; keep
      `just verify` passing.
-  4. Hot kernels: prefer safe SIMD / vectorized Rust where possible, measuring
+  3. Hot kernels: prefer safe SIMD / vectorized Rust where possible, measuring
      byte-wise NEON or AVX2 against portable Rust for deblocking, chroma motion
-     compensation (7.6%), CABAC residual decoding, and the 4x4 inverse
+     compensation, CABAC residual decoding, and the 4x4 inverse
      transform. Respect the [Verus freeze](/quest/m1/kodecs-h264/README.md)
      outside `mc.rs`: do not add new raw-pointer `unsafe` kernel call contracts
      outside `mc.rs`; value-level `#[target_feature]` intrinsics operating on

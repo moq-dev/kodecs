@@ -544,6 +544,13 @@ impl Slice<'_> {
 				};
 			}
 		}
+		// P_Skip predicts the whole block. B_Skip and direct can derive different
+		// motion per block, but often end up uniform too.
+		mbs.uniform[addr] = kind == Kind::Inter16x16
+			|| (kind == Kind::Skip && self.kind == SliceType::P)
+			|| (!kind.intra()
+				&& pic.mv[addr].iter().all(|mv| *mv == [mv[0]; 16])
+				&& pic.refs[addr].iter().all(|r| *r == [r[0]; 4]));
 	}
 
 	/// Decodes a skipped macroblock: `P_Skip` (8.4.1.1) or `B_Skip` (8.4.1.2).

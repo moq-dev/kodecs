@@ -25,6 +25,8 @@ pub struct Mbs {
 	pub total: Vec<[u8; 24]>,
 	/// The luma 4x4 blocks, by raster bit, holding coefficients, for the deblocking filter.
 	pub coded: Vec<u16>,
+	/// Inter prediction with a single motion across the macroblock, for deblocking.
+	pub uniform: Vec<bool>,
 	/// Intra mode at each 4x4 position in raster order, including when shared by an 8x8 block.
 	pub modes: Vec<[u8; 16]>,
 	/// `coded_block_pattern`, with `I_PCM` counted as every block coded and a skipped
@@ -59,6 +61,7 @@ impl Mbs {
 		fill(&mut self.qp, n, 0);
 		fill(&mut self.total, n, [0; 24]);
 		fill(&mut self.coded, n, 0);
+		fill(&mut self.uniform, n, false);
 		fill(&mut self.modes, n, [2; 16]);
 		fill(&mut self.cbp, n, 0);
 		fill(&mut self.chroma_mode, n, 0);

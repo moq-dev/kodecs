@@ -5,27 +5,37 @@ use crate::rng::Rng;
 #[test]
 fn uniform_strengths() {
 	let mut motion = Motion::new();
-	motion.reset(1);
-	motion.refs[0][0] = [1; 4];
+	motion.reset(4);
+	motion.refs.fill([[1; 4], [0; 4]]);
+	// Motion alone gives bS 1 on the left and 0 on top.
+	motion.mv[2][0] = [[4, 0]; 16];
 	let mut mbs = Mbs::default();
-	mbs.reset(1, 1);
+	mbs.reset(2, 2);
+	mbs.uniform.fill(true);
 	for transform in [false, true] {
-		mbs.transform_8x8[0] = transform;
+		mbs.transform_8x8[3] = transform;
 		for coded in 0..=u16::MAX {
-			mbs.coded[0] = coded;
-			let [vertical, horizontal] = strengths(&motion, &mbs, 0, [false; 2]);
-			let q = Block::new(&motion, &mbs, 0);
+			// Vary both sides of each outer edge independently.
+			mbs.coded[1] = coded.rotate_left(8);
+			mbs.coded[2] = coded.rotate_left(2);
+			mbs.coded[3] = coded;
+			let [vertical, horizontal] = strengths(&motion, &mbs, 3, [true; 2]);
+			let q = Block::new(&motion, &mbs, 3);
+			let left = Block::new(&motion, &mbs, 2);
+			let top = Block::new(&motion, &mbs, 1);
 			for block in 0..16 {
 				let (x, y) = (block % 4, block / 4);
-				let expected = |edge, distance| {
-					if edge == 0 || (transform && edge != 2) {
+				let expected = |edge, distance, neighbour: &Block<'_>| {
+					if edge == 0 {
+						neighbour.strength(block + 3 * distance, &q, block)
+					} else if transform && edge != 2 {
 						0
 					} else {
 						q.strength(block - distance, &q, block)
 					}
 				};
-				assert_eq!(vertical[x][y], expected(x, 1), "vertical, coded {coded:#06x}");
-				assert_eq!(horizontal[y][x], expected(y, 4), "horizontal, coded {coded:#06x}");
+				assert_eq!(vertical[x][y], expected(x, 1, &left), "vertical, coded {coded:#06x}");
+				assert_eq!(horizontal[y][x], expected(y, 4, &top), "horizontal, coded {coded:#06x}");
 			}
 		}
 	}

@@ -453,6 +453,7 @@ impl Coder<'_> {
 		}
 		let mbs = &mut *self.mbs;
 		mbs.i_nxn[addr] = mb.kind == Kind::INxN;
+		mbs.uniform[addr] = mv.is_some();
 		mbs.qp[addr] = if mb.kind == Kind::Pcm { 0 } else { self.qp as i8 };
 		mbs.total[addr] = mb.total;
 		mbs.coded[addr] = (0..16).fold(0, |coded, blk| coded | u16::from(mb.total[blk] > 0) << blk);

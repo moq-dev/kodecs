@@ -25,6 +25,9 @@ fn macroblock(planes: &mut [Plane; 3], motion: &Motion, mbs: &Mbs, slices: &[Sli
 	let top = row > 0 && (params.disable != 2 || mbs.slice[addr - mbs.width] == mbs.slice[addr]);
 
 	let bs = strengths(motion, mbs, addr, [left, top]);
+	if bs == [[[0; 4]; 4]; 2] {
+		return;
+	}
 
 	let qp = i32::from(mbs.qp[addr]);
 	let qp_left = if left { i32::from(mbs.qp[addr - 1]) } else { 0 };
@@ -95,9 +98,7 @@ fn strengths(motion: &Motion, mbs: &Mbs, addr: usize, outer: [bool; 2]) -> [[[u8
 		return bs;
 	}
 	let q = Block::new(motion, mbs, addr);
-	// A macroblock predicted whole, as most are, moves alike on every inner edge.
-	let uniform =
-		q.mv.iter().all(|mv| mv.iter().all(|v| *v == mv[0])) && q.refs.iter().all(|r| r.iter().all(|v| *v == r[0]));
+	let uniform = mbs.uniform[addr];
 	for (dir, edges) in bs.iter_mut().enumerate() {
 		if outer[dir] {
 			let paddr = neighbours[dir];
@@ -105,12 +106,16 @@ fn strengths(motion: &Motion, mbs: &Mbs, addr: usize, outer: [bool; 2]) -> [[[u8
 				[4; 4]
 			} else {
 				let p = Block::new(motion, mbs, paddr);
-				// The q block on the edge, and the p block across it: the left macroblock's
-				// right column, or the top's bottom row.
-				core::array::from_fn(|k| {
-					let (qb, pb) = if dir == 0 { (4 * k, 4 * k + 3) } else { (k, k + 12) };
-					p.strength(pb, &q, qb)
-				})
+				// Align the left neighbour's right column or the top one's bottom row
+				// with q. Only the four bits on this edge are read.
+				let (offset, stride) = if dir == 0 { (3, 4) } else { (12, 1) };
+				if uniform && mbs.uniform[paddr] {
+					let bs = p.motion_strength(0, &q, 0);
+					let coded = (p.coded >> offset) | q.coded;
+					core::array::from_fn(|k| if coded & (1 << (k * stride)) != 0 { 2 } else { bs })
+				} else {
+					core::array::from_fn(|k| p.strength(k * stride + offset, &q, k * stride))
+				}
 			};
 		}
 		if uniform && q.coded == 0 {
@@ -157,6 +162,11 @@ impl<'a> Block<'a> {
 		if (self.coded >> p) & 1 != 0 || (q.coded >> qb) & 1 != 0 {
 			return 2;
 		}
+		self.motion_strength(p, q, qb)
+	}
+
+	#[inline(always)]
+	fn motion_strength(&self, p: usize, q: &Block<'_>, qb: usize) -> u8 {
 		let motion = |b: &Block<'_>, blk: usize| {
 			let b8 = part8(blk);
 			([b.refs[0][b8], b.refs[1][b8]], b.mv[0][blk], b.mv[1][blk])
