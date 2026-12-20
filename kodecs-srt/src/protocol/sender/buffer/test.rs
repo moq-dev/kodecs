@@ -733,3 +733,43 @@ fn late_packets_drop_behind_a_full_window() {
 		Some(Drop(SeqNumber(0)..SeqNumber(2), wire(2)))
 	);
 }
+
+/// A lost first retry can still arrive in time on a short path. Do not spend
+/// another packet when the feedback already used too much of the window.
+#[test]
+fn startup_retry_observes_the_feedback_delay() {
+	for (late_drop, latency, feedback, timeout) in [
+		(true, 200, 10, 100),
+		(true, 200, 79, 100),
+		(true, 200, 80, 330),
+		(true, 200, 100, 330),
+		(false, 200, 10, 330),
+		(true, 0, 10, 330),
+	] {
+		let settings = ConnectionSettings {
+			rtt: 100 * MILLIS,
+			send_tsbpd_latency: latency * MILLIS,
+			peer_too_late_packet_drop: late_drop,
+			..new_settings()
+		};
+		let mut buffer = SendBuffer::new(&settings, None);
+		buffer.push_data(test_data_packet(0, false)).unwrap();
+		assert_eq!(buffer.next_snd_actions(Instant::ZERO, 1, None).count(), 1);
+		assert_eq!(buffer.next_rto().unwrap().0, at(320 * MILLIS));
+		buffer
+			.update_largest_acked_seq_number(SeqNumber(0), FullAckSeqNumber::new(1), Some(Rtt::initial(settings.rtt)))
+			.unwrap();
+		assert_eq!(buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count(), 1);
+		let now = at(feedback * MILLIS);
+		assert_eq!(buffer.next_snd_actions(now, 1, None).count(), 1);
+		let due = at((feedback + timeout) * MILLIS);
+		assert_eq!(buffer.next_rto().unwrap().0, due);
+		assert!(
+			buffer
+				.send_next_rto_packet(at((feedback + timeout - 1) * MILLIS))
+				.is_none()
+		);
+		assert!(buffer.send_next_rto_packet(due).is_some());
+		assert_eq!(buffer.next_rto().unwrap().0, at((feedback + timeout + 650) * MILLIS));
+	}
+}

@@ -47,6 +47,8 @@ pub(super) struct SendBuffer {
 	rtt: Rtt,
 	/// The longest retransmission timeout, whatever RTT the peer reports.
 	max_rto: Duration,
+	/// Half the peer's playout window until its ACKs move off the initial RTT estimate.
+	startup_retry: Option<Duration>,
 	/// Each sent packet's transmit count, last transmission, and ordinal: the
 	/// [`SendBufferEntry::sent`]s. A packet's retransmission deadline follows from these and the
 	/// RTT at the time it is checked, unless the one it was armed with is earlier: a packet sent
@@ -103,6 +105,9 @@ impl SendBuffer {
 			}),
 			rtt: Rtt::initial(settings.rtt),
 			max_rto: settings.peer_idle_timeout,
+			startup_retry: settings
+				.peer_too_late_packet_drop
+				.then_some(settings.send_tsbpd_latency / 2),
 			rto_queue: Default::default(),
 			armed_queue: Default::default(),
 		}
@@ -258,6 +263,10 @@ impl SendBuffer {
 		}
 
 		if let Some(rtt) = rtt {
+			// The first full ACK can still carry libsrt's initial 100 ms / 50 ms guess.
+			if rtt != self.rtt {
+				self.startup_retry = None;
+			}
 			self.rtt = rtt;
 		}
 
@@ -380,7 +389,19 @@ impl SendBuffer {
 	// It records transmit count and arms the per entry RTO timer
 	fn send_packet(&mut self, now: Instant, index: usize) -> Option<DataPacket> {
 		let count = self.buffer.get(index)?.transmit_count.saturating_add(1);
-		let armed = now.saturating_add(self.retransmission_timeout(count));
+		// A NAK can arrive quickly even while the initial timeout exceeds playout.
+		// If the repair is lost too, libsrt may not NAK again in time. Arm one
+		// earlier retry only when the feedback delay plus the usual two SYNs
+		// fits in the other half of the window. Later retries keep their backoff.
+		let mut timeout = self.retransmission_timeout(count);
+		if count == 2
+			&& let Some(limit) = self.startup_retry
+			&& let Some(first) = self.buffer[index].sent
+			&& now.saturating_duration_since(first.at).saturating_add(2 * Timers::SYN) < limit
+		{
+			timeout = timeout.min(limit);
+		}
+		let armed = now.saturating_add(timeout);
 		let entry = self.buffer.get_mut(index)?;
 		if let Some(previous) = entry.sent.replace(Sent { at: now, armed }) {
 			self.rto_queue
