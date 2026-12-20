@@ -19,17 +19,11 @@ Do as the Nightly's other Linux jobs (V4L2, Semver, Interop) do:
 - Give `devShells.nightly` in `flake.nix` the default shell's shellHook lines
   that put `mbx setup`'s Cargo shim back ahead of the pinned toolchain, so
   `just miri`'s and `just sanitize`'s `cargo` reach the cache.
-- Add `nightly` to the shells the
-  [nix.kixel.quest publish](/quest/m0/nix-cache-publish.md) pushes, or to its
-  `Cache` workflow once that lands, so the nightly toolchain join is
-  substituted rather than rebuilt.
+- Add `devShells.nightly` to `[repo].cache` in `quest.toml` so the Nix cache
+  workflow publishes the nightly toolchain join to nix.kixel.quest.
 - Measure a second scheduled run against the current one (job time and
   `mbx stats` hits). If mbx cannot cache `cargo miri` or `-Zbuild-std` builds,
   file the gap on mbx's repository and keep only what hits.
-
-## Required
-
-- [Publish kodecs's dev shells to nix.kixel.quest](/quest/m0/nix-cache-publish.md) - the publish path `.#nightly` joins
 
 ## Related
 
