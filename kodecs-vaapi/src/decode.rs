@@ -34,8 +34,8 @@
 //! [`Decoder::flush`] is what releases the tail at the end of a stream.
 //!
 //! Progressive 8-bit 4:2:0 only: a sequence that is interlaced, deeper than 8
-//! bits, or not 4:2:0 is rejected rather than decoded wrongly. That covers every
-//! stream this crate's encoder, WebRTC, or a browser's `VideoEncoder` produces.
+//! bits, or not 4:2:0 is rejected rather than decoded wrongly. This covers
+//! the H.264 and H.265 streams this crate encodes. AV1 is encode-only.
 //! H.265 is the Main profile, with Main 10 and Main Still Picture streams that
 //! hold 8-bit samples decoded the same way. Left and top cropping are rejected;
 //! right and bottom cropping are supported.

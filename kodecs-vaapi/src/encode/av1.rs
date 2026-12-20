@@ -100,9 +100,69 @@ pub(super) fn round((w, h): (u32, u32)) -> (u32, u32) {
 	(w.max(SB), h.max(SB))
 }
 
+#[derive(Clone, Copy)]
+struct Level {
+	index: u8,
+	high: bool,
+	max_bitrate: u32,
+}
+
+/// AV1 Annex A.3. Every picture is shown once, so the stricter display
+/// rate also bounds the decode rate. Prefer Main tier for interoperability.
+fn level(width: u32, height: u32, fps: u32, bitrate: u32) -> Option<Level> {
+	// One tile and one temporal layer. Tile dimensions are in 8-pixel
+	// units (two 4x4 mode-info blocks), excluding superblock padding.
+	if !(16..=4096).contains(&width) || !(16..=2304).contains(&height) {
+		return None;
+	}
+	let fps = u64::from(fps.max(1));
+	let tile = u64::from(width.next_multiple_of(8)) * u64::from(height.next_multiple_of(8));
+	if tile * fps > 588_251_136 {
+		return None;
+	}
+	let area = u64::from(width) * u64::from(height);
+	// Index, MaxPicSize, MaxHSize, MaxVSize, MaxDisplayRate, Main and High kbps.
+	// Levels 5.3 and 6.3 increase only MaxDecodeRate over 5.2 and 6.2.
+	let levels = [
+		(0, 147_456, 2048, 1152, 4_423_680, 1_500, 0),
+		(1, 278_784, 2816, 1584, 8_363_520, 3_000, 0),
+		(4, 665_856, 4352, 2448, 19_975_680, 6_000, 0),
+		(5, 1_065_024, 5504, 3096, 31_950_720, 10_000, 0),
+		(8, 2_359_296, 6144, 3456, 70_778_880, 12_000, 30_000),
+		(9, 2_359_296, 6144, 3456, 141_557_760, 20_000, 50_000),
+		(12, 8_912_896, 8192, 4352, 267_386_880, 30_000, 100_000),
+		(13, 8_912_896, 8192, 4352, 534_773_760, 40_000, 160_000),
+		(14, 8_912_896, 8192, 4352, 1_069_547_520, 60_000, 240_000),
+		(16, 35_651_584, 16384, 8704, 1_069_547_520, 60_000, 240_000),
+		(17, 35_651_584, 16384, 8704, 2_139_095_040, 100_000, 480_000),
+		(18, 35_651_584, 16384, 8704, 4_278_190_080, 160_000, 800_000),
+	];
+	for high in [false, true] {
+		for (index, pixels, w, h, rate, main_kbps, high_kbps) in levels {
+			let max_bitrate = 1000 * if high { high_kbps } else { main_kbps };
+			let header_rate = if index < 8 { 150 } else { 300 };
+			if area <= pixels
+				&& width <= w
+				&& height <= h
+				&& area * fps <= rate
+				&& fps <= header_rate
+				&& bitrate <= max_bitrate
+			{
+				return Some(Level {
+					index,
+					high,
+					max_bitrate,
+				});
+			}
+		}
+	}
+	None
+}
+
 pub(super) struct Stream {
 	pub(super) coded: (u32, u32),
 	tools: Tools,
+	level: Level,
 	sequence: Vec<u8>,
 }
 
@@ -114,21 +174,35 @@ impl Stream {
 		config: &Config,
 	) -> anyhow::Result<Self> {
 		let tools = Tools::query(display, entrypoint)?;
+		let level = level(config.width, config.height, config.framerate, config.bitrate).ok_or_else(|| {
+			anyhow!(
+				"{}x{} at {} fps and {} bps exceeds the supported single-tile AV1 levels",
+				config.width,
+				config.height,
+				config.framerate,
+				config.bitrate
+			)
+		})?;
 		let (x, y) = round(alignment(va_config));
 		let coded = (config.width.next_multiple_of(x), config.height.next_multiple_of(y));
 		Ok(Self {
 			coded,
 			tools,
-			sequence: sequence_header(config),
+			level,
+			sequence: sequence_header(config, level),
 		})
+	}
+
+	pub(super) fn max_bitrate(&self) -> u32 {
+		self.level.max_bitrate
 	}
 
 	pub(super) fn buffers(&self, config: &Config, info: &PictureInfo<'_>, qp: (u8, u8)) -> Vec<BufferType> {
 		let mut buffers = Vec::new();
 		if info.idr {
 			let mut seq = va::VAEncSequenceParameterBufferAV1 {
-				seq_level_idx: 31,
-				seq_tier: 1,
+				seq_level_idx: self.level.index,
+				seq_tier: u8::from(self.level.high),
 				intra_period: config.gop.get(),
 				ip_period: 1,
 				bits_per_second: info.bitrate,
@@ -220,11 +294,13 @@ fn obu(kind: u8, size_bytes: u32, mut bits: Rbsp) -> Vec<u8> {
 	out
 }
 
-fn sequence_header(config: &Config) -> Vec<u8> {
+fn sequence_header(config: &Config, level: Level) -> Vec<u8> {
 	let mut w = Rbsp::default();
 	w.bits(24, 0); // profile 0, one operating point, no timing or decoder model
-	w.bits(5, 31); // maximum parameters level
-	w.flag(true); // high tier
+	w.bits(5, level.index.into());
+	if level.index > 7 {
+		w.flag(level.high);
+	}
 	let width = config.width.ilog2() + 1;
 	let height = config.height.ilog2() + 1;
 	w.bits(4, width - 1);
@@ -303,6 +379,41 @@ fn frame_header(pic: &mut va::VAEncPictureParameterBufferAV1, key: bool, tools: 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn av1_level_covers_size_rate_and_bitrate() {
+		let index = |w, h, fps, bps| level(w, h, fps, bps).map(|l| (l.index, l.high));
+		assert_eq!(index(426, 240, 30, 1_500_000), Some((0, false)));
+		assert_eq!(index(640, 360, 30, 2_000_000), Some((1, false)));
+		assert_eq!(index(640, 480, 30, 2_000_000), Some((4, false)));
+		assert_eq!(index(1280, 720, 30, 6_000_000), Some((5, false)));
+		assert_eq!(index(1920, 1080, 30, 12_000_000), Some((8, false)));
+		assert_eq!(index(1920, 1080, 30, 12_000_001), Some((9, false)));
+		assert_eq!(index(1920, 1080, 60, 4_000_000), Some((9, false)));
+		assert_eq!(index(3840, 2160, 60, 40_000_000), Some((13, false)));
+		assert_eq!(index(3840, 2160, 60, 160_000_001), Some((14, true)));
+		assert_eq!(index(4096, 32, 30, 1_000_000), Some((4, false)));
+		assert_eq!(index(320, 240, 151, 1_000_000), Some((8, false)));
+		assert_eq!(index(320, 240, 301, 1_000_000), None);
+		assert_eq!(index(3840, 2160, 120, 40_000_000), None);
+		assert_eq!(index(640, 480, 30, 800_000_001), None);
+	}
+
+	#[test]
+	fn sequence_signals_tier_only_from_level_four() {
+		let config = crate::testing::encode_config(640, 480, 2_000_000, 30);
+		// After the five-bit level, the next bit is either tier or the
+		// high bit of frame_width_bits_minus_1 (9 for 640 pixels).
+		for (bps, byte) in [
+			(2_000_000, 0b0010_0100),
+			(12_000_000, 0b0100_0010),
+			(180_000_000, 0b0111_0110),
+		] {
+			let level = level(config.width, config.height, config.framerate, bps).unwrap();
+			let header = sequence_header(&config, level);
+			assert_eq!(header[5], byte);
+		}
+	}
 
 	#[test]
 	fn required_capabilities() {

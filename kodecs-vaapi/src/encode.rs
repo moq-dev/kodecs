@@ -25,7 +25,8 @@
 //!
 //! Three ways in, cheapest first:
 //! - [`Encoder::encode_dmabuf`] with an NV12 DMA-BUF at the encoder's size
-//!   encodes the producer's memory in place.
+//!   encodes the producer's memory in place when the color matches and
+//!   no padding is needed (whole 64×64 superblocks for AV1).
 //! - [`Encoder::encode_dmabuf`] with any other importable DMA-BUF (packed RGB
 //!   from a screen capture, YUYV from a camera, NV12 at another size) converts
 //!   and scales it into the encoder's own surface with the video processor, on
@@ -319,9 +320,10 @@ impl Encoder {
 	/// exceeds its codec’s bounds or ends at 0, when libva cannot be loaded, when the named node cannot be opened
 	/// or does not encode the codec (a named node is never swapped for
 	/// another), when no node encodes it, and when the driver refuses the
-	/// session or, for H.265, requires a coding tool this encoder does not write
-	/// or takes no packed sequence header. H.264 also fails on a frame larger than
-	/// the highest level (6.2) allows.
+	/// session. H.265 and AV1 require compatible coding tools and packed
+	/// headers. The picture size and rate must fit a supported level. For
+	/// AV1 the target bitrate must fit too, and the single tile is limited to
+	/// 588,251,136 luma samples per second (AV1 Annex A.3).
 	pub fn new(mut config: Config) -> anyhow::Result<Self> {
 		let (width, height) = (config.width, config.height);
 		if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
@@ -489,8 +491,8 @@ impl Encoder {
 	/// [`encode_nv12`](Self::encode_nv12).
 	///
 	/// An NV12 buffer at the encoder's size, which the encoder reads without
-	/// padding (whole macroblocks for H.264; for H.265, whole minimum coding
-	/// blocks at the driver's surface alignment), and whose
+	/// padding (whole H.264 macroblocks, H.265 minimum coding blocks or
+	/// AV1 64×64 superblocks, with the driver's required alignment), and whose
 	/// [`color`](DmaBuf::color) is the stream's or unknown, is imported and
 	/// encoded in place. Any other mapped format or size goes through the video processor into the encoder's own surface
 	/// first: scaled to the encoder's size and converted to [`Config::color`].
@@ -554,15 +556,23 @@ impl Encoder {
 	/// driver to reset its rate controller. It then converges over its window,
 	/// [`RATE_CONTROL_WINDOW_MS`].
 	///
-	/// The level in the SPS is not revisited, so a rate far above the one the
-	/// stream opened with can exceed what that level allows.
+	/// The signaled level stays fixed. H.264 and H.265 can exceed the rate
+	/// their SPS allows. For AV1, reopen the encoder to go beyond the
+	/// bitrate limit of the original level and tier.
 	///
 	/// # Errors
 	///
-	/// Fails for a bitrate of zero, in which case the old rate stays.
+	/// Fails for zero or a bitrate above the AV1 level limit, keeping the old rate.
 	pub fn set_bitrate(&mut self, bitrate: u32) -> anyhow::Result<()> {
 		if bitrate == 0 {
 			anyhow::bail!("a bitrate of zero");
+		}
+		if let Syntax::Av1(stream) = &self.syntax {
+			let max = stream.max_bitrate();
+			anyhow::ensure!(
+				bitrate <= max,
+				"reopen the AV1 encoder to exceed the signaled limit of {max} bps"
+			);
 		}
 		if bitrate != self.config.bitrate {
 			self.reset_rate_control = true;
@@ -733,10 +743,10 @@ fn concat_coded<'a>(segments: impl IntoIterator<Item = (u32, &'a [u8])>) -> anyh
 
 /// The frame sizes a driver encodes a codec at, as [`probe`] reports them.
 ///
-/// Each bound is `None` where the driver names none, which leaves it unknown
-/// rather than zero. The driver holds the size the frame is coded at to them,
-/// which for H.265 is the frame rounded up to whole minimum coding blocks and
-/// to the surface alignment, so compare a frame with [`Limits::check`].
+/// A missing bound is unknown. Use [`Limits::check`] to account for surface
+/// alignment and rounding to whole H.265 minimum coding blocks or AV1
+/// 64×64 superblocks. AV1 also requires visible dimensions aligned as the
+/// driver specifies and limits a single tile to 4096×2304.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
 	/// Smallest coded width in pixels.
@@ -1422,19 +1432,12 @@ mod tests {
 		}
 	}
 
-	/// Asks ffprobe for the stream's `color_range,color_space`.
-	fn ffprobe_color(codec: Codec, stream: &[u8]) -> Option<String> {
+	/// Asks ffprobe for the stream properties in `entries`.
+	fn ffprobe(codec: Codec, stream: &[u8], entries: &str) -> Option<String> {
 		let path = temp_path(codec);
 		std::fs::write(&path, stream).expect("write the elementary stream");
 		let output = Command::new("ffprobe")
-			.args([
-				"-v",
-				"error",
-				"-show_entries",
-				"stream=color_range,color_space",
-				"-of",
-				"csv=p=0",
-			])
+			.args(["-v", "error", "-show_entries", entries, "-of", "csv=p=0"])
 			.arg(&path)
 			.output()
 			.ok();
@@ -1623,7 +1626,7 @@ mod tests {
 				let unit = encoder
 					.encode_nv12(&nv12_frame(WIDTH, HEIGHT, 0), true)
 					.expect("encode");
-				let found = ffprobe_color(codec, &unit).expect("run the FFmpeg tools");
+				let found = ffprobe(codec, &unit, "stream=color_range,color_space").expect("run the FFmpeg tools");
 				assert_eq!(found, expected, "{codec:?}");
 			}
 		}
@@ -2249,6 +2252,11 @@ mod tests {
 
 			let high = average(&mut encoder, 0);
 			within(high, 2_000_000);
+			if codec == Codec::Av1 {
+				// 640×480 at 30 fps selects Main tier level 3.0.
+				assert!(encoder.set_bitrate(6_000_001).is_err());
+				assert_eq!(encoder.config().bitrate, 2_000_000);
+			}
 			encoder.set_bitrate(250_000).expect("set the bitrate");
 			assert_eq!(encoder.config().bitrate, 250_000);
 			assert!(encoder.set_bitrate(0).is_err(), "a zero bitrate is refused");
@@ -2297,10 +2305,11 @@ mod tests {
 		if !av1_available() {
 			return;
 		}
-		for (width, height) in [(640, 512), (640, 480)] {
+		for (width, height, bitrate, level) in [(640, 512, 12_000_000, "8"), (640, 480, 2_000_000, "4")] {
 			let mut encoder = encoder(Config {
 				width,
 				height,
+				bitrate,
 				gop: NonZeroU32::new(4).unwrap(),
 				..config(Codec::Av1)
 			});
@@ -2315,6 +2324,7 @@ mod tests {
 				}
 				stream.extend(unit);
 			}
+			assert_eq!(ffprobe(Codec::Av1, &stream, "stream=level").unwrap(), level);
 			let decoded = ffmpeg_decode(Codec::Av1, &stream);
 			let size = (width * height * 3 / 2) as usize;
 			assert_eq!(decoded.len(), 4 * size);
