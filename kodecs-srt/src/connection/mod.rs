@@ -353,6 +353,15 @@ impl DuplexConnection {
 		}
 	}
 
+	fn sender_playout(&self) -> Option<Instant> {
+		self.status.sender_deadline()?;
+		self.sender.playout_deadline(
+			self.settings
+				.send_tsbpd_latency
+				.saturating_add(self.handshake.response_delay()),
+		)
+	}
+
 	/// When the connection next needs a turn: the earliest deadline it schedules, each from the
 	/// state that arms it, so a quiet connection sleeps until something is due. A driver with no
 	/// room for released data passes `releasing: false`, so a message waiting for that room
@@ -383,6 +392,7 @@ impl DuplexConnection {
 			next_message,
 			self.status.next_check(
 				now,
+				self.sender_playout(),
 				self.sender.is_flushed(),
 				self.receiver.is_drained(),
 				self.output.is_empty(),
@@ -427,6 +437,7 @@ impl DuplexConnection {
 	/// Run the timers due at `now` and return [`next_timer`](Self::next_timer) for a driver with
 	/// room for released data; one without room asks `next_timer(now, false)` instead.
 	pub fn check_timers(&mut self, now: Instant) -> Instant {
+		self.handshake.on_driver_turn(now);
 		if !self.is_open() {
 			return now;
 		}
@@ -470,6 +481,7 @@ impl DuplexConnection {
 		}
 		if self.status.check_sender_shutdown(
 			now,
+			self.sender_playout(),
 			self.sender.is_flushed(),
 			self.receiver.is_drained(),
 			self.output.is_empty(),
@@ -486,6 +498,7 @@ impl DuplexConnection {
 	/// receive-only connection aborts it. Closed connections and local drains ignore new input.
 	/// A full send buffer evicts data and counts the loss in [`SocketStatistics::tx_dropped_data`].
 	pub fn handle_data_input(&mut self, now: Instant, data: Option<(Instant, Bytes)>) {
+		self.handshake.on_driver_turn(now);
 		if !self.is_open() || self.status.local_drain_deadline().is_some() {
 			return;
 		}
@@ -504,6 +517,7 @@ impl DuplexConnection {
 	/// Process a datagram without waiting. Malformed packets count as parse errors and a socket
 	/// error starts draining the receiver. A packet arriving after the idle deadline cannot revive the peer.
 	pub fn handle_packet_input(&mut self, now: Instant, packet: ReceivePacketResult) {
+		self.handshake.on_driver_turn(now);
 		if !self.is_open() || self.status.local_drain_deadline().is_some() {
 			return;
 		}
@@ -556,7 +570,8 @@ impl DuplexConnection {
 			control_type: ControlTypes::Handshake(request),
 			..
 		}) = &packet
-			&& let Handshake::Listener(ControlTypes::Handshake(response)) = &self.handshake
+			&& let Handshake::Listener(control, _) = &self.handshake
+			&& let ControlTypes::Handshake(response) = control.as_ref()
 			&& request.shake_type == ShakeType::Conclusion
 			&& request.socket_id == self.settings.remote_sockid
 			&& request.init_seq_num == self.settings.init_seq_num
@@ -608,8 +623,8 @@ impl DuplexConnection {
 
 	/// A listener repeats its response to a peer's handshake on an open connection.
 	fn handle_handshake_packet(&mut self, now: Instant) {
-		if let Handshake::Listener(control) = &self.handshake {
-			self.output.send_control(now, control.clone());
+		if let Handshake::Listener(control, _) = &self.handshake {
+			self.output.send_control(now, control.as_ref().clone());
 		}
 	}
 

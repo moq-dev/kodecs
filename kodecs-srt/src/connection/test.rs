@@ -592,6 +592,135 @@ fn a_retransmission_timeout_wakes_the_driver() {
 	);
 }
 
+/// Flush all packets with a full ACK that updates the RTT while closing.
+fn acknowledged_tail(mut config: Connection, start: Instant, origins: &[Instant]) -> (DuplexConnection, Instant) {
+	config.settings.peer_too_late_packet_drop = false;
+	let mut c = DuplexConnection::new(config);
+	for &origin in origins {
+		c.handle_data_input(start, Some((origin, Bytes::from_static(b"tail"))));
+	}
+	c.handle_data_input(start, None);
+	let mut sent = start;
+	for _ in origins {
+		sent = sent.saturating_add(SND);
+		assert_matches!(c.handle_input(sent, Input::Timer), SendPacket((Data(_), _)));
+	}
+	let ack = full_ack(origins.len() as u32, 40 * MILLIS, FullAckSeqNumber::INITIAL);
+	assert_matches!(
+		c.handle_input(sent, Input::Packet(Ok((ack, remote_addr())))),
+		SendPacket((
+			Control(ControlPacket {
+				control_type: Ack2(_),
+				..
+			}),
+			_
+		))
+	);
+	(c, sent)
+}
+
+#[test]
+fn encrypted_listener_allows_for_response_preparation() {
+	let verdict = Instant::from_elapsed(3 * TSBPD);
+	let mut config = new_connection(verdict);
+	config.cipher = crate::fuzz::open_connection(Some(MediaDirection::Send), config.settings.init_seq_num).cipher;
+	config.handshake = super::Handshake::Listener(
+		Box::new(KeepAlive),
+		crate::protocol::handshake::ResponseDelay::Preparing(verdict),
+	);
+	let sent = verdict.saturating_add(30 * MILLIS);
+	// The peer anchors our verdict timestamp at receipt, before adding the normal margin.
+	assert_shutdown_at(
+		config,
+		sent,
+		&[sent],
+		sent.saturating_add(TSBPD + 30 * MILLIS + 25 * MILLIS),
+	);
+}
+
+fn assert_shutdown_at(config: Connection, start: Instant, origins: &[Instant], expected: Instant) {
+	let (mut c, mut now) = acknowledged_tail(config, start, origins);
+	loop {
+		match c.handle_input(now, Input::Timer) {
+			WaitForData(wait) => {
+				assert!(!wait.is_zero(), "spun at {now:?}");
+				now = now.saturating_add(wait);
+				assert!(now <= expected);
+			}
+			SendPacket((
+				Control(ControlPacket {
+					control_type: KeepAlive,
+					..
+				}),
+				_,
+			)) => {}
+			SendPacket((
+				Control(ControlPacket {
+					control_type: Shutdown, ..
+				}),
+				_,
+			)) => break,
+			action => panic!("{action:?} before shutdown"),
+		}
+	}
+	assert_eq!(now, expected, "origins {origins:?}");
+}
+
+#[test]
+fn shutdown_waits_for_playout_but_never_past_drain() {
+	let start = Instant::from_elapsed(3 * TSBPD);
+	// A fresh packet needs the negotiated latency, half the updated RTT and 5 ms of clock drift.
+	let playout = start.saturating_add(TSBPD + 25 * MILLIS);
+	let future = start.saturating_add(10 * TSBPD);
+	for (origins, expected) in [
+		(&[start][..], playout),
+		// An older final message must not cut short the preceding packet's playout.
+		(&[start, Instant::ZERO], playout),
+		(&[Instant::ZERO, start], playout),
+		(&[future], start.saturating_add(2 * TSBPD)),
+		(&[future, start], start.saturating_add(2 * TSBPD)),
+		(&[Instant::ZERO], start.saturating_add(SND)),
+	] {
+		assert_shutdown_at(new_connection(start), start, origins, expected);
+	}
+}
+
+#[test]
+fn shutdown_without_media_is_immediate() {
+	let now = Instant::ZERO;
+	let mut c = DuplexConnection::new(new_connection(now));
+	assert_matches!(
+		c.handle_input(now, Input::Data(None)),
+		SendPacket((
+			Control(ControlPacket {
+				control_type: Shutdown,
+				..
+			}),
+			_
+		))
+	);
+}
+
+#[test]
+fn peer_close_preempts_the_playout_hold() {
+	let start = Instant::ZERO;
+	for idle in [false, true] {
+		let (mut c, now) = acknowledged_tail(new_connection(start), start, &[start]);
+		assert_matches!(c.handle_input(now, Input::Timer), WaitForData(_));
+		if idle {
+			c.on_peer_idle_timeout(now);
+		} else {
+			let shutdown = Control(ControlPacket {
+				timestamp: TimeStamp::MIN,
+				dest_sockid: local_sockid(),
+				control_type: Shutdown,
+			});
+			c.handle_packet_input(now, Ok((shutdown, remote_addr())));
+		}
+		assert!(c.should_close(now));
+	}
+}
+
 /// A closing sender whose last packet is never acknowledged shuts down at its drain deadline,
 /// and polling at that exact instant does it, waking for nothing in between but its own timers.
 #[test]

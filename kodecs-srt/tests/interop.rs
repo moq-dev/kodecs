@@ -311,13 +311,21 @@ fn listen(socket: &mut Socket, options: SocketOptions) -> Result<Connection, Rej
 /// the retransmissions had time to finish (the peers show no progress until they exit) and run
 /// the connection until it closes.
 fn transfer(socket: &mut Socket, connection: Connection, messages: &[Bytes]) {
+	transfer_with_linger(socket, connection, messages, 5 * LATENCY);
+}
+
+fn transfer_with_linger(socket: &mut Socket, connection: Connection, messages: &[Bytes], linger: Duration) {
 	let mut connection = DuplexConnection::new(connection);
 	let mut queued = 0;
 	let mut ended = false;
 	let pace = Duration::from_millis(1);
 	let first = socket.now();
 	let due = |index: usize| first.saturating_add(pace * index as u32);
-	let end = due(messages.len()).saturating_add(5 * LATENCY);
+	let end = if linger.is_zero() {
+		first
+	} else {
+		due(messages.len()).saturating_add(linger)
+	};
 	let mut input = ConnectionInput::Timer;
 	loop {
 		assert!(!socket.timed_out(), "the transfer never finished");
@@ -520,6 +528,40 @@ fn matrix() -> impl Iterator<Item = (Family, Cipher, u64)> {
 
 /// The share of datagrams each socket drops each way.
 const LOSS: f64 = 0.05;
+
+/// End input with the last packet, without waiting for retransmissions or peer playout.
+/// Lossless loopback isolates the receiver's TSBPD queue from loss recovery.
+#[test]
+#[ignore = "requires srt-live-transmit"]
+fn libsrt_plays_the_tail_on_immediate_close() {
+	let messages = messages();
+	let expected = concat(&messages);
+	for cipher in [Cipher::Clear, Cipher::Aes(KeySize::AES256)] {
+		let mut socket = Socket::bind(Family::V4, 0.0, 0);
+		let port = free_port(Family::V4);
+		let peer = Peer::live_transmit(
+			&format!("srt://127.0.0.1:{port}?mode=listener&latency=200{}", cipher.query()),
+			"file://con",
+		);
+		let remote = SocketAddr::new(Family::V4.loopback(), port);
+		let connection = call(&mut socket, remote, cipher.options(MediaDirection::Send), None).unwrap();
+		transfer_with_linger(&mut socket, connection, &messages, Duration::ZERO);
+		assert_same(&peer.wait().stdout, &expected, &format!("caller {cipher:?}"));
+
+		let mut socket = Socket::bind(Family::V4, 0.0, 0);
+		let peer = Peer::live_transmit(
+			&format!(
+				"srt://127.0.0.1:{}?mode=caller&latency=200&streamid={PLAY}{}",
+				socket.port(),
+				cipher.query()
+			),
+			"file://con",
+		);
+		let connection = listen(&mut socket, cipher.options(MediaDirection::Send)).unwrap();
+		transfer_with_linger(&mut socket, connection, &messages, Duration::ZERO);
+		assert_same(&peer.wait().stdout, &expected, &format!("listener {cipher:?}"));
+	}
+}
 
 /// Our caller sends to `srt-live-transmit` listening, which writes what it receives to stdout.
 #[test]

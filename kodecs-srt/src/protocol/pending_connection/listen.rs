@@ -5,7 +5,10 @@ use crate::Instant;
 use crate::{
 	connection::Connection,
 	packet::*,
-	protocol::{handshake::Handshake, time::TimeBase},
+	protocol::{
+		handshake::{Handshake, ResponseDelay},
+		time::TimeBase,
+	},
 	rng::Rng,
 	settings::*,
 };
@@ -293,13 +296,17 @@ impl Listen<AccessControlWait> {
 					}),
 				};
 
-				// finish the connection
+				let delay = if cipher.is_some() {
+					ResponseDelay::Preparing(now)
+				} else {
+					ResponseDelay::Bound(std::time::Duration::ZERO)
+				};
 				AccessControlOutcome::Connected(
 					(resp_handshake.clone().into(), conclusion.from),
 					Connection {
 						settings,
 						cipher,
-						handshake: Handshake::Listener(resp_handshake.control_type),
+						handshake: Handshake::Listener(Box::new(resp_handshake.control_type), delay),
 					},
 				)
 			}
@@ -440,14 +447,17 @@ pub(super) mod test {
 		assert_matches!(
 			conclude(test_conclusion(), None),
 			AccessControlOutcome::Connected(
-				_,
-				Connection {
-					handshake: Handshake::Listener(ControlTypes::Handshake(HandshakeControlInfo {
-						info: HandshakeVsInfo::V5(HsV5Info { ext_hs: Some(_), .. }),
+				(
+					Packet::Control(ControlPacket {
+						control_type: ControlTypes::Handshake(HandshakeControlInfo {
+							info: HandshakeVsInfo::V5(HsV5Info { ext_hs: Some(_), .. }),
+							..
+						}),
 						..
-					})),
-					..
-				},
+					}),
+					_
+				),
+				_
 			)
 		);
 	}
