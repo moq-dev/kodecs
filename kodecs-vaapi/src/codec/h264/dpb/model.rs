@@ -280,7 +280,7 @@ impl History for Model {
 	type Event = Event;
 	type Observation = Observation;
 
-	fn events(&self, history: &[Event], out: &mut Vec<Event>) {
+	fn events(&self, history: &[Event], _: &Self::Observation, out: &mut Vec<Event>) {
 		out.extend(
 			self.idrs
 				.iter()

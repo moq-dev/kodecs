@@ -630,9 +630,9 @@ dependencies = [
 
 [[package]]
 name = "klaw"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e94cbddb6ddb1c713984a99bcfd9964bcc0bf445dff04a03cd956d700132421"
+checksum = "3fafea5c51de2045cbad74726a14f5511391f256517118bdfaedcc7c92d80c14"
 dependencies = [
  "hashbrown",
  "siphasher",
