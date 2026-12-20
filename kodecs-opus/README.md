@@ -38,12 +38,13 @@ choose their channels again, as libopus 1.3.1 did and
 measuring stereo width, which can change its mode choice.
 
 And 1.6.1 folds each active frame's mean energy into a decaying peak that detects activity for
-DTX and SILK's voice activity, so one frame whose energy is not finite (infinite samples, or
+DTX and SILK's voice activity, so one frame whose energy is infinite (infinite samples, or
 finite ones whose squares overflow, such as `f32::MAX`) leaves the peak infinite, and every
 later frame that analysis does not already call active counts as inactive until a reset: quiet
 input then goes to DTX for good. kodecs-opus leaves such frames out of the peak. Streams match
-1.6.1's until a non-finite frame and may differ after it, except CELT-only streams without
-DTX, where the peak decides nothing.
+1.6.1's until a frame of infinite energy and may differ after it, except CELT-only streams
+without DTX, where the peak decides nothing. Both encoders keep a NaN peak until the next
+update replaces it.
 
 ## Upstream
 

@@ -60,7 +60,7 @@ suites keep checking it, while `kodecs-opus-scalar` stays exact.
   unlike kodecs-opus, 1.6.1 latches stereo to mono for good after a multi-frame packet starts
   the delayed switch, so a stereo stream whose bitrate drops and recovers matches 1.6.1 until
   the recovery, then codes stereo where 1.6.1 stays mono.
-- `tests/encode_energy_latch.rs`: the other: one frame of non-finite energy (infinite samples,
+- `tests/encode_energy_latch.rs`: the other: one frame of infinite energy (infinite samples,
   or `f32::MAX`) latches 1.6.1's activity detection to inactive until a reset, so quiet input
   goes to DTX for good, where kodecs-opus keeps its DTX pattern. Such frames still match 1.6.1
   in CELT-only streams without DTX, and negative zero and subnormal input match in every mode.

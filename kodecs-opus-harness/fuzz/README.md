@@ -34,7 +34,7 @@ settings (encode), then op records. `just fuzz` regenerates `seeds/` from `fuzz:
 before each run: the harness's reference streams and their settings, framed as each target
 reads them.
 
-The encoder never feeds non-finite frame energy, nor lets 1.6.1 latch mono, the two
+The encoder never feeds infinite frame energy, nor lets 1.6.1 latch mono, the two
 divergences from 1.6.1 kodecs-opus keeps on purpose (`tests/encode_energy_latch.rs` and
 `tests/encode_mono_latch.rs`).
 
