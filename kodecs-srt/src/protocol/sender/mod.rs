@@ -29,7 +29,7 @@ use encapsulate::Encapsulation;
 #[derive(Debug)]
 pub(crate) struct Sender {
 	time_base: TimeBase,
-	last_origin: Option<Instant>,
+	latest_origin: Option<Instant>,
 	encapsulation: Encapsulation,
 	send_buffer: SendBuffer,
 	congestion_control: SenderCongestionControl,
@@ -39,7 +39,7 @@ impl Sender {
 	pub(crate) fn new(settings: &ConnectionSettings, cipher: Option<CipherSettings>) -> Self {
 		Self {
 			time_base: TimeBase::new(settings.socket_start_time),
-			last_origin: None,
+			latest_origin: None,
 			encapsulation: Encapsulation::new(settings),
 			send_buffer: SendBuffer::new(settings, cipher),
 			congestion_control: SenderCongestionControl::new(settings.bandwidth.clone()),
@@ -53,7 +53,7 @@ impl Sender {
 	/// An ACK means delivery, but libsrt discards media still awaiting playout on SHUTDOWN.
 	/// Allow for one-way delay and the receiver's clock tolerance.
 	pub(crate) fn playout_deadline(&self, latency: Duration) -> Option<Instant> {
-		let origin = self.last_origin?;
+		let origin = self.latest_origin?;
 		let margin = self.send_buffer.rtt().mean_as_duration() / 2 + DRIFT_DEVIATION_TOLERANCE.as_duration();
 		Some(origin.saturating_add(latency).saturating_add(margin))
 	}
@@ -120,8 +120,9 @@ impl<'a> SenderContext<'a> {
 
 	pub(crate) fn handle_data(&mut self, now: Instant, item: (Instant, Bytes)) {
 		let (time, data) = item;
-		// Keep the original instant before converting it to the wrapping wire timestamp.
-		self.sender.last_origin = Some(time);
+		// Source times can arrive out of order. Compare them before wire timestamp wrapping
+		// so a stale message cannot shorten the hold for media already at the peer.
+		self.sender.latest_origin = self.sender.latest_origin.max(Some(time));
 		let (mut packets, mut bytes) = (0, 0);
 		let ts = self.sender.time_base.timestamp_from(time);
 		for packet in self.sender.encapsulation.encapsulate(ts, data) {

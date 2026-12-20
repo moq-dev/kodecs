@@ -559,16 +559,21 @@ fn a_retransmission_timeout_wakes_the_driver() {
 	);
 }
 
-/// Flush one packet with a full ACK that updates the RTT while closing.
-fn acknowledged_tail(start: Instant, origin: Instant) -> (DuplexConnection, Instant) {
+/// Flush all packets with a full ACK that updates the RTT while closing.
+fn acknowledged_tail(start: Instant, origins: &[Instant]) -> (DuplexConnection, Instant) {
 	let mut config = new_connection(start);
 	config.settings.peer_too_late_packet_drop = false;
 	let mut c = DuplexConnection::new(config);
-	c.handle_data_input(start, Some((origin, Bytes::from_static(b"tail"))));
+	for &origin in origins {
+		c.handle_data_input(start, Some((origin, Bytes::from_static(b"tail"))));
+	}
 	c.handle_data_input(start, None);
-	let sent = start.saturating_add(SND);
-	assert_matches!(c.handle_input(sent, Input::Timer), SendPacket((Data(_), _)));
-	let ack = full_ack(1, 40 * MILLIS, FullAckSeqNumber::INITIAL);
+	let mut sent = start;
+	for _ in origins {
+		sent = sent.saturating_add(SND);
+		assert_matches!(c.handle_input(sent, Input::Timer), SendPacket((Data(_), _)));
+	}
+	let ack = full_ack(origins.len() as u32, 40 * MILLIS, FullAckSeqNumber::INITIAL);
 	assert_matches!(
 		c.handle_input(sent, Input::Packet(Ok((ack, remote_addr())))),
 		SendPacket((
@@ -586,12 +591,18 @@ fn acknowledged_tail(start: Instant, origin: Instant) -> (DuplexConnection, Inst
 fn shutdown_waits_for_playout_but_never_past_drain() {
 	let start = Instant::from_elapsed(3 * TSBPD);
 	// A fresh packet needs the negotiated latency, half the updated RTT and 5 ms of clock drift.
-	for (origin, expected) in [
-		(start, start.saturating_add(TSBPD + 25 * MILLIS)),
-		(start.saturating_add(10 * TSBPD), start.saturating_add(2 * TSBPD)),
-		(Instant::ZERO, start.saturating_add(SND)),
+	let playout = start.saturating_add(TSBPD + 25 * MILLIS);
+	let future = start.saturating_add(10 * TSBPD);
+	for (origins, expected) in [
+		(&[start][..], playout),
+		// An older final message must not cut short the preceding packet's playout.
+		(&[start, Instant::ZERO], playout),
+		(&[Instant::ZERO, start], playout),
+		(&[future], start.saturating_add(2 * TSBPD)),
+		(&[future, start], start.saturating_add(2 * TSBPD)),
+		(&[Instant::ZERO], start.saturating_add(SND)),
 	] {
-		let (mut c, mut now) = acknowledged_tail(start, origin);
+		let (mut c, mut now) = acknowledged_tail(start, origins);
 		loop {
 			match c.handle_input(now, Input::Timer) {
 				WaitForData(wait) => {
@@ -615,7 +626,7 @@ fn shutdown_waits_for_playout_but_never_past_drain() {
 				action => panic!("{action:?} before shutdown"),
 			}
 		}
-		assert_eq!(now, expected);
+		assert_eq!(now, expected, "origins {origins:?}");
 	}
 }
 
@@ -639,7 +650,7 @@ fn shutdown_without_media_is_immediate() {
 fn peer_close_preempts_the_playout_hold() {
 	let start = Instant::ZERO;
 	for idle in [false, true] {
-		let (mut c, now) = acknowledged_tail(start, start);
+		let (mut c, now) = acknowledged_tail(start, &[start]);
 		assert_matches!(c.handle_input(now, Input::Timer), WaitForData(_));
 		if idle {
 			c.on_peer_idle_timeout(now);

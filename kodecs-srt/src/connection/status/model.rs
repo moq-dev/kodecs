@@ -25,7 +25,7 @@ struct Shutdown {
 	socket_closed: bool,
 	peer_idle: bool,
 	send_flushed: bool,
-	/// Last media playout including the margin, absent until the first send.
+	/// Latest media playout including the margin, absent until the first send.
 	playout: Option<Instant>,
 	receive_drained: bool,
 	output_empty: bool,
@@ -167,7 +167,7 @@ impl Machine for Shutdown {
 			}
 			Send(delay) if self.takes_input() && !self.data_closed && self.send_flushed => {
 				self.send_flushed = false;
-				self.playout = Some(now.saturating_add(delay));
+				self.playout = self.playout.max(Some(now.saturating_add(delay)));
 			}
 			ShutdownPacket if self.takes_input() && !self.socket_closed => {
 				self.status.handle_shutdown_packet(now, SOCKET)
