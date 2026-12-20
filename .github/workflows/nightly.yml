@@ -372,20 +372,28 @@ jobs:
       - name: Report benchmark changes
         shell: bash
         run: |
-          # Added and removed benchmarks have only one side and no change. swole's verdict flags
-          # only an interval wholly past 2% either way.
+          # Added and removed benchmarks have no change. In schema 4 a paired
+          # ratio can be diagnostic only, even when its interval excludes 1.
           changes=$(jq -r '
-            if .schema_version != 3 or .mode != "bench" or (.benchmarks | length) == 0 then
-              error("expected a nonempty swole bench report (schema 3)")
-            else .benchmarks | to_entries[] end
+            .schema_version as $schema
+            | if ($schema | IN(3, 4) | not) or .mode != "bench" or (.benchmarks | type != "object" or length == 0) then
+                error("expected a nonempty swole bench report (schema 3 or 4)")
+              else .benchmarks | to_entries[] end
             | select(.value.base and .value.head)
             | .value.change as $change
-            | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number"))
-                or ($change.verdict | IN("unchanged", "slower", "faster") | not) then
+            | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number")) then
                 error("invalid change for \(.key)")
-              else . end
-            | select($change.verdict != "unchanged")
-            | "- `\(.key)` · \($change.verdict) · \($change.value)× [\($change.lower), \($change.upper)]"
+              elif $change.verdict == "unchanged" then empty
+              elif ($change.verdict | IN("slower", "faster")) then
+                "- `\(.key)` · \($change.verdict) · \($change.value)× [\($change.lower), \($change.upper)]"
+              elif $schema == 4 and $change.verdict == "unresolved" then
+                [.value.windows.base.window, .value.windows.head.window] as $windows
+                | if $change.reason == "mixed_window" and ($windows | sort) == ["call", "sample"] then
+                    "- `\(.key)` · unresolved · mixed timing windows (\($windows | join(" → ")))"
+                  elif $change.reason == "short_per_call_window" and $windows == ["call", "call"] then
+                    "- `\(.key)` · unresolved · per-call timing too close to clock resolution"
+                  else error("invalid unresolved change for \(.key)") end
+              else error("invalid verdict for \(.key)") end
           ' "$RUNNER_TEMP/bench.json")
           if [[ -n $changes ]]; then
             printf 'Benchmark changes (head/base, 95%% interval)\n\n%s\n' "$changes" |
