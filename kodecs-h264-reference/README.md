@@ -19,8 +19,9 @@ lints it in the `.#reference-build` shell, which leaves out OpenH264. Nightly ru
   kodecs-h264 decodes, both decode it, and kodecs-h264's pictures differ; on any stream it
   still fails on a kodecs-h264 panic. Its body is `fuzz::differential`; `tests/differential.rs`
   replays its checked-in corpus.
-- `h265_differential` compares parameter sets and slice segment headers parsed by kodecs-h265
-  and FFmpeg. `tests/h265_differential.rs` replays its corpus.
+- `h265_differential` compares selected picture properties that kodecs-h265 and FFmpeg
+  derive from parameter sets and independent slice segment headers.
+  `tests/h265_differential.rs` replays its corpus.
 - `tests/clips.rs` checks that every benchmark capture is in kodecs-h264's scope and that
   kodecs-h264 produces the same pictures in the same order as FFmpeg. It also compares
   OpenH264 with FFmpeg and checks the exact list of captures OpenH264 decodes incorrectly.
