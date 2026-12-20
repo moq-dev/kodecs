@@ -480,7 +480,12 @@ fuzz *args:
 
 	if [[ "$action" == run && -f $crate/examples/fuzz-seeds.rs ]]; then
 		# Regenerate the seeds, so the corpus follows the code rather than a stale run.
-		cargo run --locked -q -p "$crate" --features fuzz --example fuzz-seeds -- "$dir"/seeds
+		# On Unix, run under .#fuzz so callers like fuzz.yml need only .#just, not stable .#ci.
+		if command -v cygpath > /dev/null; then
+			cargo run --locked -q -p "$crate" --features fuzz --example fuzz-seeds -- "$dir"/seeds
+		else
+			nix develop .#fuzz --command cargo run --locked -q -p "$crate" --features fuzz --example fuzz-seeds -- "$dir"/seeds
+		fi
 	fi
 	mkdir -p "$dir"/corpus/"$target"
 

@@ -3,6 +3,17 @@ name: nix-cache
 on:
   push:
     branches: [main]
+    paths:
+      - flake.nix
+      - flake.lock
+      - nix/**
+      - rust-toolchain.toml
+      - quest.toml
+      - .github/workflows/nix-cache.yml
+  schedule:
+    # Refresh reused paths weekly (well inside nix.kixel.quest's 30-day CI expiry after the
+    # 7-day refresh threshold) without running two Nix jobs on every Rust or quest push to main.
+    - cron: "0 6 * * 1"
   workflow_dispatch:
 
 concurrency:

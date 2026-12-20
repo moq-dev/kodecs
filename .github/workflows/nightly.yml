@@ -223,7 +223,10 @@ jobs:
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked. The
       # bench job saves the Linux entry, as only it knows the baseline's inputs.
+      # Self-hosted runners persist ~/.cache/kodecs locally and run under a different workspace
+      # depth than hosted runners, so restoring the hosted relative tar path fails on them.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/kodecs
           key: inputs-v2-${{ runner.os }}-
@@ -236,7 +239,7 @@ jobs:
         with:
           auth: oidc
 
-      - uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1.7.5
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         if: runner.environment == 'self-hosted'
         id: mbx
         with:
@@ -396,7 +399,7 @@ jobs:
           fi
           # Default features keep Opus entropy tracing out of the timed encodes, and
           # kodecs-h264-reference's encode bench, behind encode-bench, out of the run.
-          exec nix develop --command just bench "${base[@]}" --report "$RUNNER_TEMP/bench.json" \
+          exec nix develop .#just --command just bench "${base[@]}" --report "$RUNNER_TEMP/bench.json" \
             -- --workspace --benches --locked
 
       - name: Report benchmark changes
