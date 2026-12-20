@@ -16,7 +16,8 @@
 //!
 //! AV1 emits low-overhead OBUs, with a temporal delimiter per picture and a
 //! sequence header on each keyframe. H.264 and H.265 use Annex B.
-//! AV1 uses one tile up to 4096 × 2304. The visible size must meet the
+//! AV1 uses one tile at most 4096 pixels wide and 4096 × 2304 pixels in
+//! area, counted in whole superblocks. The visible size must meet the
 //! driver's alignment because AV1 has no conformance window for cropping.
 //! Use [`Limits::check`] to check the size before opening the encoder.
 //!
@@ -142,8 +143,9 @@ pub struct Config {
 	/// Keyframe interval in frames.
 	pub gop: NonZeroU32,
 	/// Inclusive quantizer bounds. `None` selects `24..=51` for H.264/H.265
-	/// or `1..=255` for AV1 qindices. A higher floor spends fewer bits on
-	/// calm scenes. A low ceiling can push busy scenes past the bitrate.
+	/// or `1..=255` for AV1 qindices. AV1 has no calibrated floor for calm
+	/// scenes yet. Set a higher floor to spend fewer bits on them. A low
+	/// ceiling can push busy scenes past the bitrate.
 	/// The range must be nonempty and the ceiling nonzero and at most 51
 	/// for H.264/H.265 or 255 for AV1.
 	pub qp: Option<RangeInclusive<u8>>,
@@ -556,23 +558,16 @@ impl Encoder {
 	/// driver to reset its rate controller. It then converges over its window,
 	/// [`RATE_CONTROL_WINDOW_MS`].
 	///
-	/// The signaled level stays fixed. H.264 and H.265 can exceed the rate
-	/// their SPS allows. For AV1, reopen the encoder to go beyond the
-	/// bitrate limit of the original level and tier.
+	/// For every codec the signaled level stays fixed. Raising the bitrate
+	/// in place can exceed that level's limit. If strict level conformance
+	/// is required, stay within the original limit or reopen the encoder.
 	///
 	/// # Errors
 	///
-	/// Fails for zero or a bitrate above the AV1 level limit, keeping the old rate.
+	/// Fails for a bitrate of zero, keeping the old rate.
 	pub fn set_bitrate(&mut self, bitrate: u32) -> anyhow::Result<()> {
 		if bitrate == 0 {
 			anyhow::bail!("a bitrate of zero");
-		}
-		if let Syntax::Av1(stream) = &self.syntax {
-			let max = stream.max_bitrate();
-			anyhow::ensure!(
-				bitrate <= max,
-				"reopen the AV1 encoder to exceed the signaled limit of {max} bps"
-			);
 		}
 		if bitrate != self.config.bitrate {
 			self.reset_rate_control = true;
@@ -746,7 +741,8 @@ fn concat_coded<'a>(segments: impl IntoIterator<Item = (u32, &'a [u8])>) -> anyh
 /// A missing bound is unknown. Use [`Limits::check`] to account for surface
 /// alignment and rounding to whole H.265 minimum coding blocks or AV1
 /// 64×64 superblocks. AV1 also requires visible dimensions aligned as the
-/// driver specifies and limits a single tile to 4096×2304.
+/// driver specifies. One AV1 tile has a maximum width of 4096 pixels and
+/// a maximum area of 4096 × 2304 pixels, including superblock padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
 	/// Smallest coded width in pixels.
@@ -759,11 +755,22 @@ pub struct Limits {
 	pub max_height: Option<u32>,
 	/// The multiple, across and down, a frame is rounded up to when it is coded.
 	round: (u32, u32),
+	/// Largest coded area in pixels for a single tile, if limited.
+	max_area: Option<u64>,
 	// AV1 has no conformance window to crop a driver-rounded output.
 	visible_alignment: (u32, u32),
 }
 
 impl Limits {
+	/// The driver's required visible width and height multiples in pixels.
+	///
+	/// AV1 cannot crop padded output. For codecs with cropping, or when
+	/// the driver names no alignment, this returns `(1, 1)`. The 4:2:0
+	/// encoder still requires both dimensions to be even.
+	pub fn visible_alignment(&self) -> (u32, u32) {
+		self.visible_alignment
+	}
+
 	/// Checks that the driver encodes a `width` by `height` frame.
 	///
 	/// # Errors
@@ -791,6 +798,12 @@ impl Limits {
 			if let Some(max) = max.filter(|&max| size > max) {
 				anyhow::bail!("a {width}x{height} frame{at} is over the driver's maximum encode {axis} of {max}");
 			}
+		}
+		if let Some(max) = self
+			.max_area
+			.filter(|&max| u64::from(coded.0) * u64::from(coded.1) > max)
+		{
+			anyhow::bail!("a {width}x{height} frame{at} exceeds the AV1 single-tile area of {max} pixels");
 		}
 		Ok(())
 	}
@@ -841,14 +854,13 @@ fn limits(
 		bound(VASurfaceAttribType::VASurfaceAttribMaxWidth)?,
 		bound(VASurfaceAttribType::VASurfaceAttribMaxHeight)?,
 	);
-	// AV1 section 6.8.14 limits one tile to 4096 pixels across and 4096 × 2304 pixels.
-	let (max_width, max_height) = if codec == Codec::Av1 {
+	let (max_width, max_area) = if codec == Codec::Av1 {
 		(
-			Some(max_width.unwrap_or(4096).min(4096)),
-			Some(max_height.unwrap_or(2304).min(2304)),
+			Some(max_width.unwrap_or(av1::MAX_TILE_WIDTH).min(av1::MAX_TILE_WIDTH)),
+			Some(av1::MAX_TILE_AREA),
 		)
 	} else {
-		(max_width, max_height)
+		(max_width, None)
 	};
 	let (round, visible_alignment) = match codec {
 		Codec::H264 => ((1, 1), (1, 1)),
@@ -863,6 +875,7 @@ fn limits(
 		min_height,
 		max_width,
 		max_height,
+		max_area,
 		round,
 		visible_alignment,
 	})
@@ -1663,6 +1676,7 @@ mod tests {
 			min_height: None,
 			max_width: Some(4096),
 			max_height: Some(2304),
+			max_area: None,
 			round: (64, 16),
 			visible_alignment: (1, 1),
 		};
@@ -1679,18 +1693,34 @@ mod tests {
 			assert!(err.to_string().contains(named), "{width}x{height}: {err:#}");
 		}
 
+		assert_eq!(limits.visible_alignment(), (1, 1));
 		let av1 = Limits {
-			visible_alignment: (64, 16),
+			max_area: Some(av1::MAX_TILE_AREA),
+			max_height: Some(4096),
+			round: (64, 64),
 			..limits
 		};
-		av1.check(640, 480).unwrap();
-		av1.check(852, 478).expect_err("driver would change the visible size");
+		for (w, h) in [(1440, 2560), (2176, 3840), (4096, 2304)] {
+			av1.check(w, h).expect("fits one tile");
+		}
+		av1.check(4096, 2368).expect_err("one superblock row too many");
+		av1.check(4034, 2306).expect_err("only the visible area fits");
+		let aligned = Limits {
+			visible_alignment: (64, 16),
+			..av1
+		};
+		assert_eq!(aligned.visible_alignment(), (64, 16));
+		aligned.check(640, 480).unwrap();
+		aligned
+			.check(852, 478)
+			.expect_err("driver would change the visible size");
 
 		let unknown = Limits {
 			min_width: None,
 			min_height: None,
 			max_width: None,
 			max_height: None,
+			max_area: None,
 			round: (1, 1),
 			visible_alignment: (1, 1),
 		};
@@ -2252,17 +2282,21 @@ mod tests {
 
 			let high = average(&mut encoder, 0);
 			within(high, 2_000_000);
-			if codec == Codec::Av1 {
-				// 640×480 at 30 fps selects Main tier level 3.0.
-				assert!(encoder.set_bitrate(6_000_001).is_err());
-				assert_eq!(encoder.config().bitrate, 2_000_000);
-			}
 			encoder.set_bitrate(250_000).expect("set the bitrate");
 			assert_eq!(encoder.config().bitrate, 250_000);
 			assert!(encoder.set_bitrate(0).is_err(), "a zero bitrate is refused");
 			let low = average(&mut encoder, 60);
 			eprintln!("{codec:?} mean picture at 2 Mbps: {high} bytes, at 250 kbps: {low} bytes");
 			within(low, 250_000);
+			if codec == Codec::Av1 {
+				// Level 3.0 covers up to 6 Mbps. The next frame is still an
+				// inter picture when the caller goes beyond that limit.
+				encoder.set_bitrate(6_000_001).expect("raise in place");
+				assert_eq!(encoder.config().bitrate, 6_000_001);
+				let raised = average(&mut encoder, 120);
+				assert!(raised > high, "rate did not rise: {high} -> {raised}");
+				within(raised, 6_000_001);
+			}
 			assert!(
 				low * 3 < high,
 				"{codec:?}: the rate did not drop: {high} -> {low} bytes per picture"
@@ -2301,6 +2335,38 @@ mod tests {
 
 	#[test]
 	#[ignore = "requires a VA-API render node and FFmpeg"]
+	fn av1_portrait_respects_driver_limits() {
+		if !av1_available() {
+			return;
+		}
+		let limits = probe(&crate::testing::display(), Codec::Av1).unwrap();
+		let (x, y) = limits.visible_alignment();
+		for (w, h) in [(1440u32, 2560u32), (2160, 3840)] {
+			let (width, height) = (w.next_multiple_of(x), h.next_multiple_of(y));
+			let config = Config {
+				width,
+				height,
+				bitrate: 20_000_000,
+				device: Some(crate::testing::device()),
+				..config(Codec::Av1)
+			};
+			if limits.check(width, height).is_err() {
+				assert!(Encoder::new(config).is_err(), "driver size limits must hold");
+				continue;
+			}
+			let mut encoder = encoder(config);
+			let frame = nv12_frame(width, height, 0);
+			let unit = encoder.encode_nv12(&frame, false).expect("encode AV1 portrait");
+			let decoded = ffmpeg_decode(Codec::Av1, &unit);
+			assert_eq!(decoded.len(), frame.len());
+			let psnr = luma_psnr(&frame, &decoded, width, height);
+			eprintln!("AV1 {width}x{height}: {psnr:.1} dB");
+			assert!(psnr > 35., "portrait frame decoded at {psnr} dB");
+		}
+	}
+
+	#[test]
+	#[ignore = "requires a VA-API render node and FFmpeg"]
 	fn av1_late_joiner() {
 		if !av1_available() {
 			return;
@@ -2315,6 +2381,11 @@ mod tests {
 			});
 			let mut stream = Vec::new();
 			for step in 0..8 {
+				if step == 2 && bitrate == 2_000_000 {
+					// The next sequence header must retain the original level,
+					// even after crossing its bitrate limit.
+					encoder.set_bitrate(6_000_001).unwrap();
+				}
 				let frame = nv12_frame(width, height, step);
 				let unit = encoder.encode_nv12(&frame, false).expect("encode AV1");
 				assert_eq!(&unit[..2], &[0x12, 0], "temporal delimiter");

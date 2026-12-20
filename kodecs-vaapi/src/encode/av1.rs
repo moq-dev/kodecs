@@ -16,6 +16,9 @@ use crate::{
 pub(super) const PACKED: u32 =
 	VA_ENC_PACKED_HEADER_RAW_DATA | VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE;
 const SB: u32 = 64;
+// AV1 tile_info() limits width and area independently in whole superblocks.
+pub(super) const MAX_TILE_WIDTH: u32 = 4096;
+pub(super) const MAX_TILE_AREA: u64 = 4096 * 2304;
 const DELIMITER: [u8; 2] = [0x12, 0];
 
 pub(super) struct Tools {
@@ -104,17 +107,21 @@ pub(super) fn round((w, h): (u32, u32)) -> (u32, u32) {
 struct Level {
 	index: u8,
 	high: bool,
-	max_bitrate: u32,
 }
 
 /// AV1 Annex A.3. Every picture is shown once, so the stricter display
 /// rate also bounds the decode rate. Prefer Main tier for interoperability.
 fn level(width: u32, height: u32, fps: u32, bitrate: u32) -> Option<Level> {
-	// One tile and one temporal layer. Tile dimensions are in 8-pixel
-	// units (two 4x4 mode-info blocks), excluding superblock padding.
-	if !(16..=4096).contains(&width) || !(16..=2304).contains(&height) {
+	// One uniform tile must fit in whole 64×64 superblocks. The largest
+	// defined level permits 8704 visible rows.
+	if !(16..=MAX_TILE_WIDTH).contains(&width)
+		|| !(16..=8704).contains(&height)
+		|| u64::from(width.next_multiple_of(SB)) * u64::from(height.next_multiple_of(SB)) > MAX_TILE_AREA
+	{
 		return None;
 	}
+	// Annex A.3 counts tile throughput in 8-pixel units (pairs of
+	// mode-info blocks), excluding superblock padding.
 	let fps = u64::from(fps.max(1));
 	let tile = u64::from(width.next_multiple_of(8)) * u64::from(height.next_multiple_of(8));
 	if tile * fps > 588_251_136 {
@@ -148,11 +155,7 @@ fn level(width: u32, height: u32, fps: u32, bitrate: u32) -> Option<Level> {
 				&& fps <= header_rate
 				&& bitrate <= max_bitrate
 			{
-				return Some(Level {
-					index,
-					high,
-					max_bitrate,
-				});
+				return Some(Level { index, high });
 			}
 		}
 	}
@@ -191,10 +194,6 @@ impl Stream {
 			level,
 			sequence: sequence_header(config, level),
 		})
-	}
-
-	pub(super) fn max_bitrate(&self) -> u32 {
-		self.level.max_bitrate
 	}
 
 	pub(super) fn buffers(&self, config: &Config, info: &PictureInfo<'_>, qp: (u8, u8)) -> Vec<BufferType> {
@@ -393,6 +392,14 @@ mod tests {
 		assert_eq!(index(3840, 2160, 60, 40_000_000), Some((13, false)));
 		assert_eq!(index(3840, 2160, 60, 160_000_001), Some((14, true)));
 		assert_eq!(index(4096, 32, 30, 1_000_000), Some((4, false)));
+		assert_eq!(index(1440, 2560, 30, 8_000_000), Some((12, false)));
+		assert_eq!(index(2176, 3840, 30, 20_000_000), Some((12, false)));
+		assert_eq!(index(4096, 2304, 60, 40_000_000), Some((16, false)));
+		assert_eq!(index(4096, 2368, 30, 8_000_000), None);
+		assert_eq!(index(4098, 128, 30, 8_000_000), None);
+		assert_eq!(index(256, 8706, 30, 8_000_000), None);
+		// The visible area fits but the 64×64 superblocks do not.
+		assert_eq!(index(4034, 2306, 30, 8_000_000), None);
 		assert_eq!(index(320, 240, 151, 1_000_000), Some((8, false)));
 		assert_eq!(index(320, 240, 301, 1_000_000), None);
 		assert_eq!(index(3840, 2160, 120, 40_000_000), None);

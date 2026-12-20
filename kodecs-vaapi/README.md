@@ -22,9 +22,13 @@ when upgrading from [`moq-vaapi`](https://github.com/moq-dev/vaapi).
 
 - **AV1 Main profile encode** produces 8-bit 4:2:0 OBUs, with a sequence
   header at each keyframe and one reference for low-delay inter frames.
-  The single tile supports up to 4096 × 2304. Use `encode::probe` and
-  `Limits::check` to check the visible size against the driver's alignment
-  (64 × 16 on the Radeon 890M). AV1 decoding is unsupported.
+  A single tile can be up to 4096 pixels wide and cover 4096 × 2304 pixels
+  in area, including superblock padding. Portrait frames can exceed 2304
+  rows. Use `encode::probe`, `Limits::visible_alignment` and `Limits::check`
+  to check the driver’s requirements (64 × 16 on the Radeon 890M).
+  The initial level and tier stay fixed across bitrate changes. To stay
+  within the signaled level, respect its bitrate limit or reopen the encoder.
+  AV1 decoding is unsupported.
 - **H.264 and H.265 encode** over VA-API: an Annex-B elementary stream out
   (packed parameter sets, low-latency IPPP, the color space labelled in the VUI).
   The encoder uses VBR with equal target and peak rates on Intel iHD when
