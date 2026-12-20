@@ -5,7 +5,7 @@ edition = "2021"
 license = "BSD-3-Clause"
 rust-version.workspace = true
 
-description = "VA-API H.264 and H.265 hardware encode and decode, forked from discord/cros-libva and discord/cros-codecs, with libva loaded at runtime"
+description = "VA-API H.264 and H.265 hardware encode and decode plus AV1 encode, forked from discord/cros-libva and discord/cros-codecs, with libva loaded at runtime"
 authors = ["The ChromiumOS Authors", "Discord", "Luke Curley <kixelated@gmail.com>"]
 repository.workspace = true
 readme = "README.md"

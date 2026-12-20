@@ -12,6 +12,24 @@ fn a_size_past_usize_or_u32_is_refused() {
 	coded_size((u32::MAX - 15, u32::MAX - 15)).expect_err("three times the area overflows usize");
 }
 
+#[test]
+fn quantizer_bounds_follow_the_codec() {
+	use super::{quantizers, Codec};
+	for codec in [Codec::H264, Codec::H265] {
+		assert_eq!(quantizers(codec, None).unwrap(), (24, 51));
+		assert!(quantizers(codec, Some(&(0..=52))).is_err());
+	}
+	assert_eq!(quantizers(Codec::Av1, None).unwrap(), (32, 255));
+	assert_eq!(quantizers(Codec::Av1, Some(&(0..=255))).unwrap(), (0, 255));
+	for codec in [Codec::H264, Codec::H265, Codec::Av1] {
+		assert_eq!(quantizers(codec, Some(&(1..=1))).unwrap(), (1, 1));
+		assert!(quantizers(codec, Some(&(0..=0))).is_err());
+		let mut empty = 5..=5;
+		empty.next();
+		assert!(quantizers(codec, Some(&empty)).is_err());
+	}
+}
+
 /// A still scene turns to fresh noise halfway through a three-second clip.
 /// A ten-second GOP keeps periodic IDRs out of the rate measurement.
 #[test]

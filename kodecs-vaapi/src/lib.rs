@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! VA-API H.264 and H.265 encode and decode, with libva loaded at runtime.
+//! VA-API H.264 and H.265 encode and decode plus AV1 encode, with libva loaded at runtime.
 //!
 //! [`encode::Encoder`] and [`decode::Decoder`] each open their own [`Display`], and
 //! [`vpp::Processor`] imports, scales, and converts [`dmabuf::DmaBuf`]s on the GPU.

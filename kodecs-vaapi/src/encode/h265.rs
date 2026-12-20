@@ -19,14 +19,14 @@
 
 use anyhow::{anyhow, bail};
 
-use super::{Config, Reference};
+use super::{alignment, bits::Rbsp, Config, Reference};
 use crate::{
 	bindings, BufferType, Config as VaConfig, Display, EncCodedBuffer, EncPackedHeaderType, EncPictureParameter,
 	EncPictureParameterBufferHEVC, EncSequenceParameter, EncSequenceParameterBufferHEVC, EncSliceParameter,
-	EncSliceParameterBufferHEVC, GenericValue, HEVCEncPicFields, HEVCEncSeqFields, HevcEncPicSccFields,
-	HevcEncSeqSccFields, HevcEncSliceFields, PictureHEVC, VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile,
-	VASurfaceAttribType, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE,
-	VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE, VA_PREDICTION_DIRECTION_BI_NOT_EMPTY,
+	EncSliceParameterBufferHEVC, HEVCEncPicFields, HEVCEncSeqFields, HevcEncPicSccFields, HevcEncSeqSccFields,
+	HevcEncSliceFields, PictureHEVC, VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile,
+	VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE, VA_INVALID_ID,
+	VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE, VA_PREDICTION_DIRECTION_BI_NOT_EMPTY,
 };
 
 /// NAL unit types, H.265 Table 7-1.
@@ -682,23 +682,6 @@ pub(super) fn round(
 	Ok(Tools::query(display, entrypoint)?.round(alignment(va_config)))
 }
 
-/// Returns the surface alignment the driver encodes at, in samples across and down: 1 where it names none.
-///
-/// radeonsi encodes a picture rounded up to it (64 by 16) and rewrites the SPS
-/// at that size, keeping our conformance window, so a coded size short of it
-/// would decode with the wrong crop.
-fn alignment(va_config: &mut VaConfig) -> (u32, u32) {
-	let named = va_config
-		.query_surface_attributes_by_type(VASurfaceAttribType::VASurfaceAttribAlignmentSize)
-		.ok()
-		.and_then(|values| values.into_iter().next());
-	match named {
-		// VASurfaceAttribAlignmentStruct: log2 width in bits 0-3, log2 height in bits 4-7.
-		Some(GenericValue::Integer(value)) => (1 << (value & 0xf), 1 << ((value >> 4) & 0xf)),
-		_ => (1, 1),
-	}
-}
-
 /// Writes the timing a VPS and a VUI share: one tick per frame, and an order count step per picture.
 fn timing(w: &mut Rbsp, framerate: u32) {
 	w.bits(32, 1); // num_units_in_tick
@@ -752,71 +735,6 @@ fn nal(kind: u8, rbsp: &[u8]) -> Vec<u8> {
 		zeros = if byte == 0 { zeros + 1 } else { 0 };
 	}
 	out
-}
-
-/// A raw byte sequence payload, written a field at a time.
-#[derive(Default)]
-struct Rbsp {
-	bytes: Vec<u8>,
-	/// The partial byte, its bits filled from the top.
-	current: u8,
-	/// How many bits of `current` are filled.
-	filled: u32,
-}
-
-impl Rbsp {
-	/// Writes the low `count` bits of `value`, most significant first.
-	fn bits(&mut self, count: u32, value: u32) {
-		debug_assert!(
-			count <= 32 && (count == 32 || value >> count == 0),
-			"{value} in {count} bits"
-		);
-		for bit in (0..count).rev() {
-			self.flag(value >> bit & 1 == 1);
-		}
-	}
-
-	fn flag(&mut self, bit: bool) {
-		self.current |= (bit as u8) << (7 - self.filled);
-		self.filled += 1;
-		if self.filled == 8 {
-			self.bytes.push(self.current);
-			self.current = 0;
-			self.filled = 0;
-		}
-	}
-
-	/// Writes `value` as an unsigned Exp-Golomb code, H.265 9.2.
-	fn ue(&mut self, value: u32) {
-		let coded = u64::from(value) + 1;
-		let length = 64 - coded.leading_zeros();
-		self.bits(length - 1, 0);
-		for bit in (0..length).rev() {
-			self.flag(coded >> bit & 1 == 1);
-		}
-	}
-
-	/// Writes `value` as a signed Exp-Golomb code, H.265 9.2.2.
-	fn se(&mut self, value: i32) {
-		let mapped = match value > 0 {
-			true => 2 * value.unsigned_abs() - 1,
-			false => 2 * value.unsigned_abs(),
-		};
-		self.ue(mapped);
-	}
-
-	/// Writes `rbsp_trailing_bits`: a one, then zeros to the byte boundary.
-	fn trailing(&mut self) {
-		self.flag(true);
-		while self.filled != 0 {
-			self.flag(false);
-		}
-	}
-
-	fn finish(self) -> Vec<u8> {
-		debug_assert_eq!(self.filled, 0, "an RBSP ends on a byte boundary");
-		self.bytes
-	}
 }
 
 #[cfg(test)]

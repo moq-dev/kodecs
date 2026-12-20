@@ -106,7 +106,7 @@ fn run(codec: Codec, data: &[u8]) -> Option<usize> {
 		..Default::default()
 	});
 	probe(&display, codec).expect("the fake decodes both codecs");
-	let mut decoder = Decoder::from_display(display, codec);
+	let mut decoder = Decoder::from_display(display, codec).ok()?;
 	let mut sink = Sink {
 		mode,
 		held: VecDeque::new(),
@@ -280,7 +280,7 @@ fn units(codec: Codec, split: Split, stream: &[u8]) -> Vec<&[u8]> {
 fn classify(codec: Codec, nalu: &[u8]) -> (bool, bool) {
 	let bit = |at: usize| nalu.get(at).is_some_and(|byte| byte & 0x80 != 0);
 	match (codec, nalu.first()) {
-		(_, None) => (false, false),
+		(_, None) | (Codec::Av1, _) => (false, false),
 		// A slice's first_mb_in_slice is 0, coded as a lone 1 bit, only in a picture's first slice.
 		(Codec::H264, Some(header)) => ((1..=5).contains(&(header & 0x1f)), bit(1)),
 		// first_slice_segment_in_pic_flag leads an H.265 slice after its two-byte header.

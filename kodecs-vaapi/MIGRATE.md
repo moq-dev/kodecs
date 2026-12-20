@@ -1,5 +1,15 @@
 # Migrating kodecs-vaapi
 
+## kodecs-vaapi 0.5 -> 0.6
+
+`Codec` is now non-exhaustive. Add a wildcard arm to matches and handle
+`Codec::Av1` for encoding. AV1 output uses low-overhead OBUs. The decoder
+still accepts only H.264 and H.265.
+
+Set `encode::Config::qp` to `None` to use the codec default or wrap an
+existing explicit range in `Some(range)`. H.264 and H.265 keep the
+`24..=51` default. AV1 uses qindices on a 0 to 255 scale, with a `32..=255` default calibrated to VMAF 95 on radeonsi. Intel iHD is unverified at 32, so callers may override it with `Some(...)`.
+
 ## kodecs-vaapi 0.4 -> 0.5
 
 `OpenDrmDisplayError::LibvaUnavailable` holds a `kodecs_vaapi::LoadError`

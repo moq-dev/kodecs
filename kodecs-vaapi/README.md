@@ -6,7 +6,7 @@
 > it. The encoder and the decoder have both been checked against ffmpeg's
 > software codecs on Intel hardware (see below).
 
-A small, self-contained **VA-API H.264 / H.265 hardware codec** for Linux (Intel / AMD),
+A small, self-contained **VA-API H.264 / H.265 codec and AV1 encoder** for Linux (Intel / AMD),
 derived from
 [discord/cros-libva @ discord-0.0.13](https://github.com/discord/cros-libva/tree/discord-0.0.13)
 and
@@ -20,6 +20,15 @@ when upgrading from [`moq-vaapi`](https://github.com/moq-dev/vaapi).
 
 ## What it does
 
+- **AV1 Main profile encode** produces 8-bit 4:2:0 OBUs, with a sequence
+  header at each keyframe and one reference for low-delay inter frames.
+  A single tile can be up to 4096 pixels wide and cover 4096 × 2304 pixels
+  in area, including superblock padding. Portrait frames can exceed 2304
+  rows. Use `encode::probe`, `Limits::visible_alignment` and `Limits::check`
+  to check the driver’s requirements (64 × 16 on the Radeon 890M).
+  The initial level and tier stay fixed across bitrate changes. To stay
+  within the signaled level, respect its bitrate limit or reopen the encoder.
+  AV1 decoding is unsupported.
 - **H.264 and H.265 encode** over VA-API: an Annex-B elementary stream out
   (packed parameter sets, low-latency IPPP, the color space labelled in the VUI).
   The encoder uses VBR with the configured bitrate as its peak on Intel iHD when
@@ -41,6 +50,11 @@ when upgrading from [`moq-vaapi`](https://github.com/moq-dev/vaapi).
   Arrow Lake (iHD 26.3.5) and AMD Radeon RX 9070 (radeonsi, Mesa 26.2.5),
   where the test checks that the settled rate stays at most 25% above target
   before and after a change from 2 Mbps to 250 kbps.
+  AV1 hardware tests on desktop pass 39/39 on the AMD Radeon RX 9070
+  (`radeonsi`, `/dev/dri/renderD129`) with the default qindex range `32..=255`.
+  Intel Arrow Lake (`iHD`, `/dev/dri/renderD128`) passes 38/39, with all AV1
+  tests passing; the one failure is the pre-existing H.265 low-QP test tracked
+  in [#379](https://github.com/moq-dev/kodecs/issues/379).
 - **DMA-BUF import and video post-processing.** `dmabuf` wraps a DRM PRIME
   buffer as a surface without copying it; `vpp` blits one surface into another
   through `VAEntrypointVideoProc`, scaling, converting, and re-tiling on the
