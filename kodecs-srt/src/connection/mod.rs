@@ -103,7 +103,7 @@ pub struct ConnectionSettings {
 /// even while shutting down. Keep driving until [`Action::Close`].
 ///
 /// Alternatively, feed packets and data directly and run [`Self::check_timers`].
-/// Drain [`Self::next_packet`] and stop if [`Self::is_open`] is false. Otherwise, call
+/// Drain [`Self::next_packet`] or [`Self::next_packet_with`] and stop if [`Self::is_open`] is false. Otherwise, call
 /// [`Self::update_statistics`] if [`Self::should_update_statistics`] returns true and
 /// drain [`Self::next_data`] before scheduling [`Self::next_timer`].
 #[derive(Debug)]
@@ -295,7 +295,48 @@ impl DuplexConnection {
 
 	/// Dequeue and count one outgoing datagram and destination, or return `None` if the queue is empty.
 	pub fn next_packet(&mut self, now: Instant) -> Option<(Packet, SocketAddr)> {
-		let p = self.output.pop_packet()?;
+		self.next_packet_with(now, |_| true)
+	}
+
+	/// [`next_packet`](Self::next_packet), first offering each retransmission to `retransmit`.
+	///
+	/// A retransmission it refuses is never sent and counts nowhere, as if the network lost it,
+	/// so the peer's next NAK or the retransmission timeout offers it again until it is too late
+	/// to deliver. A driver that budgets what it sends, such as a rate cap, charges each repair
+	/// here or refuses it, so a peer reporting losses can't make it send more than the budget.
+	pub fn next_packet_with(
+		&mut self,
+		now: Instant,
+		mut retransmit: impl FnMut(&DataPacket) -> bool,
+	) -> Option<(Packet, SocketAddr)> {
+		let mut refused = false;
+		let p = loop {
+			let Some(p) = self.output.pop_packet() else {
+				if refused {
+					self.output.ensure_alive(now);
+					if !self.output.is_empty() {
+						continue;
+					}
+				}
+				return None;
+			};
+			match &p {
+				Packet::Data(d) if d.retransmitted && !retransmit(d) => {
+					refused = true;
+					self.sender.refuse_retransmission(d, now);
+					self.debug(now, "refused", &p);
+					// Reuse exactly the slot this repair spent. Unused slots expire here.
+					if self.is_open() && self.status.local_drain_deadline().is_none() {
+						self.pace(now, 1);
+					}
+				}
+				Packet::Data(d) if d.retransmitted => {
+					self.output.sent_retransmission(now);
+					break p;
+				}
+				_ => break p,
+			}
+		};
 		self.stats.tx_all_packets += 1;
 		self.stats.tx_all_bytes += u64::try_from(p.wire_size()).unwrap();
 
@@ -383,7 +424,7 @@ impl DuplexConnection {
 		let deadlines = [
 			Some(self.timers.next_peer_idle()),
 			Some(self.timers.next_statistics()),
-			Some(self.output.next_keepalive()),
+			(!self.output.has_retransmission()).then(|| self.output.next_keepalive()),
 			self.receiver.has_loss().then(|| self.timers.next_nak()),
 			(self.receiver.arq.unacked_packet_count() > 0).then(|| self.timers.next_full_ack()),
 			self.timers.next_snd(busy),
@@ -434,6 +475,14 @@ impl DuplexConnection {
 		&self.stats
 	}
 
+	fn pace(&mut self, now: Instant, slots: u32) {
+		self.sender().on_snd_event(now, slots);
+		// Idle immediately so work queued before the next poll cannot bank credit.
+		if !self.sender.has_packets_to_send(now, self.status.sender_deadline()) {
+			self.timers.check_snd(now, false);
+		}
+	}
+
 	/// Run the timers due at `now` and return [`next_timer`](Self::next_timer) for a driver with
 	/// room for released data; one without room asks `next_timer(now, false)` instead.
 	pub fn check_timers(&mut self, now: Instant) -> Instant {
@@ -462,14 +511,9 @@ impl DuplexConnection {
 		}
 		let busy = self.sender.has_packets_to_send(now, self.status.sender_deadline());
 		if let Some(elapsed_periods) = self.timers.check_snd(now, busy) {
-			self.sender().on_snd_event(now, elapsed_periods);
+			self.pace(now, elapsed_periods);
 			if !self.is_open() {
 				return now;
-			}
-			// Sending all it had idles the pacer now, so work queued before the next poll waits
-			// out the period instead of finding credit for it.
-			if !self.sender.has_packets_to_send(now, self.status.sender_deadline()) {
-				self.timers.check_snd(now, false);
 			}
 		}
 
@@ -489,7 +533,9 @@ impl DuplexConnection {
 			self.output.send_control(now, ControlTypes::Shutdown);
 		}
 
-		self.output.ensure_alive(now);
+		if !self.output.has_retransmission() {
+			self.output.ensure_alive(now);
+		}
 
 		self.next_timer(now, true)
 	}

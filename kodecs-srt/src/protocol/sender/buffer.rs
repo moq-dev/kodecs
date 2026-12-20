@@ -69,6 +69,7 @@ struct SendBufferEntry {
 	transmit_count: u32,
 	/// When it was last sent, once it has been.
 	sent: Option<Sent>,
+	refused_tail: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -125,6 +126,7 @@ impl SendBuffer {
 			packet,
 			transmit_count: 0,
 			sent: None,
+			refused_tail: false,
 		});
 
 		result
@@ -388,6 +390,7 @@ impl SendBuffer {
 			self.armed_queue.remove(&(previous.armed, entry.ordinal));
 		}
 		entry.transmit_count = count;
+		entry.refused_tail = false;
 		self.rto_queue.insert((count, now, entry.ordinal));
 		self.armed_queue.insert((armed, entry.ordinal));
 
@@ -397,6 +400,32 @@ impl SendBuffer {
 		entry.packet.retransmitted = true;
 
 		Some(packet)
+	}
+
+	/// Undo the latest retransmission attempt so a refused repair keeps its retry state.
+	pub(super) fn refuse_retransmission(&mut self, seq: SeqNumber, now: Instant) {
+		let Some(front) = self.front_packet() else {
+			return;
+		};
+		let index = (seq - front) as usize;
+		if index >= self.buffer.len() {
+			return;
+		}
+		let last = self.buffer.len() - 1 == index;
+		let Some(current) = self.buffer[index].sent else { return };
+		let count = self.buffer[index].transmit_count;
+		let ordinal = self.buffer[index].ordinal;
+		self.rto_queue.remove(&(count, current.at, ordinal));
+		self.armed_queue.remove(&(current.armed, ordinal));
+		let count = count.saturating_sub(1);
+		let armed = now.saturating_add(self.retransmission_timeout(count));
+		let sent = Sent { at: now, armed };
+		let entry = &mut self.buffer[index];
+		entry.transmit_count = count;
+		entry.sent = Some(sent);
+		entry.refused_tail = last;
+		self.rto_queue.insert((count, sent.at, ordinal));
+		self.armed_queue.insert((sent.armed, ordinal));
 	}
 
 	/// Drop the packets too late to deliver, with their wire bytes.
@@ -437,7 +466,10 @@ impl SendBuffer {
 	/// the peer can't NAK it, so it is resent once, early. It stays buffered until acknowledged
 	/// or dropped.
 	fn tail_retry(&self, deadline: Instant) -> Option<usize> {
-		let tail = self.buffer.back().filter(|entry| entry.transmit_count == 1)?;
+		let tail = self
+			.buffer
+			.back()
+			.filter(|entry| entry.transmit_count == 1 && !entry.refused_tail)?;
 		let sent = tail.sent?;
 		let rto = sent.armed.min(sent.at.saturating_add(self.retransmission_timeout(1)));
 		(rto > deadline).then_some(self.buffer.len() - 1)

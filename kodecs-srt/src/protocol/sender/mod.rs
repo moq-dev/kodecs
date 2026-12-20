@@ -70,6 +70,10 @@ impl Sender {
 		self.send_buffer.next_deadline(now)
 	}
 
+	pub(crate) fn refuse_retransmission(&mut self, packet: &DataPacket, now: Instant) {
+		self.send_buffer.refuse_retransmission(packet.seq_number, now);
+	}
+
 	pub(crate) fn tx_buffered_time(&self) -> Duration {
 		self.send_buffer.duration()
 	}

@@ -138,7 +138,8 @@ impl DataPacket {
 		into.put(&self.payload[..]);
 	}
 
-	pub(crate) fn wire_size(&self) -> usize {
+	/// Return the IPv4 UDP datagram size of this packet.
+	pub fn wire_size(&self) -> usize {
 		// 20 bytes IPv4 + 8 bytes of UDP + 16 bytes SRT header.
 		Self::HEADER_SIZE + self.payload.len()
 	}

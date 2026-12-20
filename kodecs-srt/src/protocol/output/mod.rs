@@ -45,8 +45,20 @@ impl Output {
 	}
 
 	pub(crate) fn send_data(&mut self, now: Instant, data: DataPacket) {
-		self.keepalive.reset(now);
+		if !data.retransmitted {
+			self.keepalive.reset(now);
+		}
 		self.packets.push_back(Packet::Data(data));
+	}
+
+	pub(crate) fn has_retransmission(&self) -> bool {
+		self.packets
+			.iter()
+			.any(|packet| matches!(packet, Packet::Data(data) if data.retransmitted))
+	}
+
+	pub(crate) fn sent_retransmission(&mut self, now: Instant) {
+		self.keepalive.reset(now);
 	}
 
 	/// When an idle link next sends a keepalive.

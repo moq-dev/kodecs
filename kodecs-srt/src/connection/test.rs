@@ -441,6 +441,140 @@ fn queued_retransmissions_are_not_counted_yet() {
 	assert_eq!(stats.tx_retransmit_bytes, stats.tx_bytes / 4);
 }
 
+/// A retransmission the driver refuses is never sent or counted, and the peer's next NAK
+/// offers it again.
+#[test]
+fn a_refused_retransmission_is_offered_again() {
+	let (mut connection, mut now) = send_payloads(3);
+	let nak = || {
+		Control(ControlPacket {
+			timestamp: TimeStamp::MIN,
+			dest_sockid: SocketId(2),
+			control_type: Nak((SeqNumber(3)..SeqNumber(4)).into()),
+		})
+	};
+	let before = connection.statistics().clone();
+	connection.handle_input(now, Input::Packet(Ok((nak(), remote_addr()))));
+	now = now.saturating_add(3 * SND);
+	connection.check_timers(now);
+	let mut offered = Vec::new();
+	assert_eq!(
+		connection.next_packet_with(now, |d| {
+			offered.push(d.seq_number);
+			false
+		}),
+		None
+	);
+	assert_eq!(offered, [SeqNumber(3)]);
+	let stats = connection.statistics();
+	assert_eq!(stats.tx_all_packets, before.tx_all_packets);
+	assert_eq!(stats.tx_retransmit_data, 0);
+	connection.assert_bounded();
+
+	connection.handle_data_input(now, Some((now, Bytes::from_static(b"new payload"))));
+	now = now.saturating_add(SND);
+	connection.check_timers(now);
+	assert_matches!(
+		connection.next_packet_with(now, |_| false),
+		Some((
+			Data(DataPacket {
+				retransmitted: false,
+				..
+			}),
+			_
+		))
+	);
+
+	connection.handle_input(now, Input::Packet(Ok((nak(), remote_addr()))));
+	now = now.saturating_add(3 * SND);
+	connection.check_timers(now);
+	assert_matches!(
+		connection.next_packet_with(now, |_| true),
+		Some((
+			Data(DataPacket {
+				seq_number: SeqNumber(3),
+				retransmitted: true,
+				..
+			}),
+			_
+		))
+	);
+	assert_eq!(connection.statistics().tx_retransmit_data, 1);
+}
+
+#[test]
+fn refused_repairs_leave_the_current_slots_for_media() {
+	let (mut c, now) = send_payloads(6);
+	let nak = Control(ControlPacket {
+		timestamp: TimeStamp::MIN,
+		dest_sockid: local_sockid(),
+		control_type: Nak((SeqNumber(2)..SeqNumber(8)).into()),
+	});
+	c.handle_input(now, Input::Packet(Ok((nak, remote_addr()))));
+	for _ in 0..3 {
+		c.handle_data_input(now, Some((now, Bytes::new())));
+	}
+
+	let now = now.saturating_add(3 * SND);
+	c.check_timers(now);
+	let mut refused = 0;
+	let sent = std::iter::from_fn(|| {
+		c.next_packet_with(now, |_| {
+			refused += 1;
+			false
+		})
+	})
+	.count();
+	assert_eq!(sent, 3, "only the three elapsed slots can send media");
+	assert_eq!(refused, 6);
+	assert_eq!(c.statistics().tx_unique_data, 9);
+
+	let now = now.saturating_add(5 * SND);
+	for _ in 0..3 {
+		c.handle_data_input(now, Some((now, Bytes::new())));
+	}
+	c.check_timers(now);
+	assert_eq!(
+		std::iter::from_fn(|| c.next_packet(now)).count(),
+		1,
+		"idle earns no credit"
+	);
+}
+
+/// Refusing a retransmission leaves the keepalive deadline unchanged.
+#[test]
+fn a_refused_retransmission_does_not_delay_keepalive() {
+	let (mut connection, mut now) = send_payloads(1);
+	connection.handle_input(
+		now,
+		Input::Packet(Ok((
+			Control(ControlPacket {
+				timestamp: TimeStamp::MIN,
+				dest_sockid: SocketId(2),
+				control_type: Nak((SeqNumber(2)..SeqNumber(3)).into()),
+			}),
+			remote_addr(),
+		))),
+	);
+	now = now.saturating_add(3 * SND);
+	connection.check_timers(now);
+	assert_eq!(connection.next_packet_with(now, |_| false), None);
+
+	let keepalive_deadline = now.saturating_add(Duration::from_secs(1));
+	assert!(connection.check_timers(keepalive_deadline) > keepalive_deadline);
+	assert_matches!(
+		connection.next_packet_with(keepalive_deadline, |_| false),
+		Some((
+			Control(ControlPacket {
+				control_type: KeepAlive,
+				..
+			}),
+			_
+		))
+	);
+	assert_eq!(connection.next_packet_with(keepalive_deadline, |_| false), None);
+}
+
 /// A driver with no room for released data isn't woken by a message waiting for that room.
 #[test]
 fn a_full_driver_sleeps_through_a_waiting_message() {
