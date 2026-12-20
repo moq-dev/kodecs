@@ -387,11 +387,10 @@ impl Encoder {
 		}
 
 		if (!analysis_info.valid || analysis_info.activity_probability > DTX_ACTIVITY_THRESHOLD) && !is_silence {
-			// Unlike libopus 1.6.1, a non-finite energy (infinite samples, or finite ones whose squares
-			// overflow) never reaches the peak, where it would mark every later frame inactive until reset.
+			// Infinity would hold the peak until reset. As in libopus, a NaN peak affects
+			// activity across this packet's frames, then max replaces it on the next update.
 			let energy = compute_frame_energy(pcm);
-
-			if energy.is_finite() {
+			if !energy.is_infinite() {
 				self.state.peak_signal_energy = max(0.999 * self.state.peak_signal_energy, energy);
 			}
 		}

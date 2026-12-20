@@ -1,18 +1,18 @@
-//! kodecs-opus's departure from C libopus 1.6.1 for non-finite frame energy, and the inputs
+//! kodecs-opus's departure from C libopus 1.6.1 for infinite frame energy, and the inputs
 //! around it that still match 1.6.1 bit for bit.
 //!
 //! 1.6.1 folds each active frame's mean energy into a decaying peak that later frames' energy
-//! is compared against to detect activity. A frame whose energy is not finite, from infinite
+//! is compared against to detect activity. A frame whose energy is infinite, from infinite
 //! samples or from finite ones whose squares overflow, leaves that peak infinite, so every frame
 //! after it that analysis does not already call active counts as inactive until a reset.
-//! kodecs-opus leaves such a frame out of the peak. (A NaN sample makes a frame read as digital
-//! silence, which never reaches the peak in either.)
+//! kodecs-opus leaves such a frame out of the peak. Both encoders replace a NaN peak
+//! on the next update.
 
 use kodecs_opus_harness::stream::{Mode, SPECS, Spec};
 use kodecs_opus_harness::{Implementation, Version};
 
-/// Samples whose frame energy is not finite.
-const NON_FINITE: [f32; 3] = [f32::INFINITY, f32::NEG_INFINITY, f32::MAX];
+/// Samples whose frame energy is infinite.
+const INFINITE_ENERGY: [f32; 3] = [f32::INFINITY, f32::NEG_INFINITY, f32::MAX];
 
 /// The packets `implementation` encodes from `spec`'s input after `edit` changes each frame,
 /// given its index, with each packet's final range.
@@ -41,16 +41,16 @@ fn dtx(packets: &[(Vec<u8>, u32)]) -> String {
 }
 
 /// Quiet speech, which analysis never calls active, so only the energy peak decides activity.
-/// After one non-finite frame, 1.6.1 goes to DTX for good, where kodecs-opus keeps the DTX
+/// After one frame of infinite energy, 1.6.1 goes to DTX for good, where kodecs-opus keeps the DTX
 /// pattern it has without that frame, on both tiers: the frame itself may move a DTX run's edge
 /// by a packet, but no more.
 #[test]
-fn non_finite_energy_does_not_latch_dtx() {
+fn infinite_energy_does_not_latch_dtx() {
 	let mut failures = Vec::new();
 	for spec in SPECS.iter().filter(|spec| spec.encoder.dtx) {
 		let quiet = |_: usize, input: &mut [f32]| input.iter_mut().for_each(|x| *x *= 1e-3);
 		let clean = dtx(&encode(spec, Implementation::Libopus(Version::V1_6_1), quiet));
-		for bad in NON_FINITE {
+		for bad in INFINITE_ENERGY {
 			for at in [0, 50] {
 				let edit = |index: usize, input: &mut [f32]| {
 					quiet(index, input);
@@ -77,16 +77,16 @@ fn non_finite_energy_does_not_latch_dtx() {
 	assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The energy peak decides nothing in CELT-only streams without DTX, so frames of non-finite
+/// The energy peak decides nothing in CELT-only streams without DTX, so frames of infinite
 /// energy there encode as 1.6.1's do.
 #[test]
-fn non_finite_frames_match_libopus_in_celt() {
+fn infinite_energy_matches_libopus_in_celt() {
 	let mut failures = Vec::new();
 	let specs = SPECS
 		.iter()
 		.filter(|spec| spec.mode == Mode::Celt && !spec.encoder.dtx && spec.encoder.channels <= 2);
 	for spec in specs {
-		for bad in NON_FINITE {
+		for bad in INFINITE_ENERGY {
 			let edit = |index: usize, input: &mut [f32]| {
 				if index % 20 == 5 {
 					input.fill(bad);
