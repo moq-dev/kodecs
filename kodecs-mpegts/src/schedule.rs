@@ -1964,7 +1964,7 @@ impl<T> Schedule<T> {
 		}
 
 		let clock = self.clock;
-		let (mut take, admitted) = self.admit(index, usize::MAX);
+		let (mut take, admitted) = self.admit(index);
 		// A placed PES is due only once released, which may come after its due slot. A unit
 		// forced out takes the tables ahead of it that hold it back along.
 		let mut forced: Vec<bool> = self
@@ -2268,20 +2268,11 @@ impl<T> Schedule<T> {
 		self.supersede(&revised);
 	}
 
-	/// Whether unit `i`'s next packet, on SI `pid`, must wait for a section another unit has
-	/// part-way on it, so the two never interleave.
-	#[expect(
-		clippy::indexing_slicing,
-		reason = "the PID was selected from the active SI table map"
-	)]
-	fn si_held(&self, i: usize, pid: u16) -> bool {
+	/// Wait for a section already in progress on this SI PID unless this unit is continuing it.
+	fn si_held(&self, unit: &Unit<T>, pid: u16) -> bool {
 		self.si.range((pid, 0)..=(pid, u8::MAX)).next().is_some()
-			&& !self.units[i].open_on(pid)
-			&& self
-				.units
-				.iter()
-				.enumerate()
-				.any(|(j, unit)| j != i && unit.open_on(pid))
+			&& !unit.open_on(pid)
+			&& self.units.iter().any(|other| other.open_on(pid))
 	}
 
 	/// Plan the packets and null positions together, against the actual transport clock.
@@ -2413,7 +2404,7 @@ impl<T> Schedule<T> {
 				}
 				// A copy of tables the receiver still holds in Bsys adds nothing: it is done where
 				// it stands, so copies of one version go out at least a Bsys drain apart.
-				if unit.sent == 0 && self.covered(i, now) && !held_back(&self.units, i) {
+				if unit.sent == 0 && self.covered(unit, now) && !held_back(&self.units, i) {
 					let unit = &mut self.units[i];
 					unit.packets.clear();
 					unit.runs.clear();
@@ -2464,7 +2455,7 @@ impl<T> Schedule<T> {
 					(crate::PACKET_SIZE as u128 * 8 * 1_000_000_000).div_ceil(u128::from(buffer.rate))
 				});
 				let tb = self.transport_buffer(pid);
-				if (tb == 0 && held_back(&self.units, i)) || self.si_held(i, pid) {
+				if (tb == 0 && held_back(&self.units, i)) || self.si_held(unit, pid) {
 					passed.push(Reverse((by, lane)));
 					continue;
 				}
@@ -2681,14 +2672,8 @@ impl<T> Schedule<T> {
 		Ok(out)
 	}
 
-	/// Whether unit `i` copies the tables a copy still in Bsys at `now` holds, changing no clock
-	/// or rate, so it may add nothing.
-	#[expect(
-		clippy::indexing_slicing,
-		reason = "the candidate indices come from the current unit queue"
-	)]
-	fn covered(&self, i: usize, now: i128) -> bool {
-		let unit = &self.units[i];
+	/// Whether the receiver still holds these tables in Bsys at `now` with the same clock and rate.
+	fn covered(&self, unit: &Unit<T>, now: i128) -> bool {
 		let changes = unit
 			.tables
 			.as_ref()
@@ -2740,7 +2725,7 @@ impl<T> Schedule<T> {
 		}
 	}
 
-	/// How many of each unit's packets slot `index` carries, at most `budget` in all.
+	/// How many of each unit's packets slot `index` carries.
 	///
 	/// Earliest deadline first across PIDs. A PID whose unit stops short (its buffers full,
 	/// or not yet released) takes nothing more this slot, so each keeps its own order; a copy
@@ -2751,7 +2736,7 @@ impl<T> Schedule<T> {
 		clippy::indexing_slicing,
 		reason = "admission consumes whole packets from the current unit and bounds removals by the bytes held"
 	)]
-	fn admit(&mut self, index: u128, mut budget: usize) -> (Vec<usize>, Vec<usize>) {
+	fn admit(&mut self, index: u128) -> (Vec<usize>, Vec<usize>) {
 		// Unpadded layout has no exact packet clock until the slot is assembled, so it
 		// retains units until their decode instant is behind the opening grid point.
 		let mut occupancy: FxHashMap<u16, usize> = FxHashMap::default();
@@ -2776,9 +2761,6 @@ impl<T> Schedule<T> {
 		let mut holding = self.holding(|i| self.units[i].remaining());
 		for i in order {
 			let unit = &self.units[i];
-			if budget == 0 {
-				break;
-			}
 			if stopped.contains(&unit.pid) || (parted && unit.is_tables()) {
 				continue;
 			}
@@ -2786,10 +2768,10 @@ impl<T> Schedule<T> {
 			let mut n = 0;
 			let held = holding.get(&unit.pid).is_some_and(|&seq| seq < unit.seq);
 			if !held && self.release(unit) <= index {
-				while n < unit.remaining() && budget > 0 {
+				while n < unit.remaining() {
 					let pid = unit.pid_at(unit.sent + n);
 					// As padded, tables wait for any others already on their way.
-					if (self.transport_buffer(pid) == 0 && held_back(&self.units, i)) || self.si_held(i, pid) {
+					if (self.transport_buffer(pid) == 0 && held_back(&self.units, i)) || self.si_held(unit, pid) {
 						break;
 					}
 					let cap = self
@@ -2810,7 +2792,6 @@ impl<T> Schedule<T> {
 						*held += PAYLOAD;
 					}
 					*count += 1;
-					budget -= 1;
 					n += 1;
 				}
 			}
