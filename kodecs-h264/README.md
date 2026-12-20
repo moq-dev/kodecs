@@ -38,7 +38,10 @@ is progressive 8-bit 4:2:0 within its level.
   the `encode::Rate` in `encode::Config`: a fixed QP, or a target bitrate held on
   average (`Variable`) or also within a one-second buffer (`Constant`), WebCodecs'
   `bitrateMode`s. Each frame's QP follows its predicted bits, so no frame is
-  dropped. `Encoder::set_rate` retunes the rate in place, within the SPS level's
+  dropped. Set `Config::video_signal` to label the input range, primaries,
+  transfer characteristics and matrix in each SPS. This leaves the samples
+  unchanged. By default the encoder omits video signal information.
+  `Encoder::set_rate` retunes the rate in place, within the SPS level's
   `MaxBR`. The first frame and each frame with `key`
   set start with the SPS, PPS and an IDR picture. Every other picture is a P
   picture predicted from the previous reconstruction. The encoder tries skip,

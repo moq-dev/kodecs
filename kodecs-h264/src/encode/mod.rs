@@ -18,7 +18,7 @@ use crate::decode::state::{Mbs, SliceParams};
 use crate::syntax::write::{BitWriter, nal, slice_bits};
 use crate::syntax::{
 	Error, Level, Limits, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Profile, Restriction, SliceHeaderBuilder,
-	SliceType, Sps, SpsBuilder, Timing, Vui,
+	SliceType, Sps, SpsBuilder, Timing, VideoSignal, Vui,
 };
 
 use macroblock::{Coder, Source};
@@ -44,6 +44,22 @@ pub struct Config {
 	pub fps: (u32, u32),
 	/// How the encoder spends bits.
 	pub rate: Rate,
+	/// Signal the input samples' range and optional colour description in every SPS.
+	/// This labels the samples without converting them. The default, `None`, omits
+	/// video signal information. Use video format 5 for an unspecified source format.
+	///
+	/// ```
+	/// use kodecs_h264::{Colour, VideoSignal, encode::Config};
+	///
+	/// // Keep limited-range BT.709 when scaling down to SD.
+	/// let mut config = Config::new(640, 360, (30, 1));
+	/// config.video_signal = Some(VideoSignal {
+	///     video_format: 5,
+	///     full_range: false,
+	///     colour: Some(Colour { primaries: 1, transfer: 1, matrix: 1 }),
+	/// });
+	/// ```
+	pub video_signal: Option<VideoSignal>,
 }
 
 impl Config {
@@ -54,18 +70,20 @@ impl Config {
 			height,
 			fps,
 			rate: Rate::default(),
+			video_signal: None,
 		}
 	}
 
 	/// The lowest level [`Encoder::new`] selects for this configuration, without allocating an
 	/// encoder.
 	///
-	/// Fails with [`Error::Range`] on a QP over 51, an odd or zero size, a zero frame rate, or a
-	/// frame rate numerator whose double overflows `u32`, and with [`Error::Level`] on a size,
-	/// frame rate, or bitrate past every level.
+	/// Fails with [`Error::Range`] on a QP over 51, a video format over 5, an odd or zero size,
+	/// a zero frame rate, or a frame rate numerator whose double overflows `u32`. Returns
+	/// [`Error::Level`] on a size, frame rate, or bitrate past every level.
 	pub fn level(&self) -> Result<Level, Error> {
 		let (num, den) = self.fps;
-		if num == 0
+		if self.video_signal.is_some_and(|signal| signal.video_format > 5)
+			|| num == 0
 			|| den == 0
 			|| num.checked_mul(2).is_none()
 			|| self.width == 0
@@ -141,7 +159,7 @@ impl Encoder {
 			.vui(Vui {
 				aspect_ratio: None,
 				overscan_appropriate: None,
-				video_signal: None,
+				video_signal: config.video_signal,
 				chroma_loc: None,
 				timing: Some(Timing {
 					num_units_in_tick: den,

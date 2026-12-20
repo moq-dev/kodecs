@@ -170,6 +170,62 @@ fn pcm_codes_what_overflows() {
 }
 
 #[test]
+fn video_signal_in_each_sps() {
+	let frame = Frame::new(32, 32, 0, &mut Rng::new(1));
+	let config = Config::new(32, 32, (30, 1));
+	assert_eq!(config.video_signal, None);
+	for video_signal in [
+		None,
+		Some(VideoSignal {
+			video_format: 5,
+			full_range: false,
+			colour: Some(crate::Colour {
+				primaries: 1,
+				transfer: 1,
+				matrix: 1,
+			}),
+		}),
+		Some(VideoSignal {
+			video_format: 0,
+			full_range: true,
+			colour: Some(crate::Colour {
+				primaries: 9,
+				transfer: 16,
+				matrix: 10,
+			}),
+		}),
+		Some(VideoSignal {
+			video_format: 5,
+			full_range: true,
+			colour: None,
+		}),
+	] {
+		let mut encoder = Encoder::new(Config { video_signal, ..config }).unwrap();
+		for key in [false, true] {
+			let mut out = Vec::new();
+			encoder.encode(frame.planes(), key, &mut out).unwrap();
+			let nal = crate::split_annex_b(&mut out.as_slice(), out.len()).unwrap().unwrap();
+			let sps = Sps::parse(nal, out.len()).unwrap();
+			assert_eq!(sps.vui.unwrap().video_signal, video_signal);
+		}
+	}
+}
+
+#[test]
+fn refuses_reserved_video_formats() {
+	let mut config = Config::new(32, 32, (30, 1));
+	for video_format in [6, 7, 8, 255] {
+		config.video_signal = Some(VideoSignal {
+			video_format,
+			full_range: false,
+			colour: None,
+		});
+		assert_eq!(config.level(), Err(Error::Range));
+		assert_eq!(Encoder::new(config).err(), Some(Error::Range));
+	}
+}
+
+#[test]
 fn refuses_bad_configs() {
 	let check = |width, height, fps, rate, expected| {
 		let mut config = Config::new(width, height, fps);
