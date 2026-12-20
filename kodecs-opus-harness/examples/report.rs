@@ -1,4 +1,4 @@
-//! Prints how every implementation compares to the C libopus release it ports, as Markdown:
+//! Prints a Markdown comparison of kodecs-opus and C libopus 1.6.1 covering
 //! decodes of moq-audio's streams under each loss pattern, RFC 8251's vectors under
 //! `opus_compare`, and encodes of the same input.
 //!
