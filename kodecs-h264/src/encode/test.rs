@@ -170,6 +170,62 @@ fn pcm_codes_what_overflows() {
 }
 
 #[test]
+fn video_signal_in_each_sps() {
+	let frame = Frame::new(32, 32, 0, &mut Rng::new(1));
+	let config = Config::new(32, 32, (30, 1));
+	assert_eq!(config.video_signal, None);
+	for signal in [
+		None,
+		Some(Signal::LIMITED_BT709),
+		Some(Signal {
+			full_range: true,
+			colour: Some(ColourDescription {
+				primaries: ColourPrimaries::Bt2020,
+				transfer: TransferCharacteristics::Smpte2084,
+				matrix: MatrixCoefficients::Bt2020Cl,
+			}),
+		}),
+		Some(Signal::FULL_RANGE),
+	] {
+		let mut encoder = Encoder::new(Config {
+			video_signal: signal,
+			..config
+		})
+		.unwrap();
+		let mut out = Vec::new();
+		encoder.encode(frame.planes(), true, &mut out).unwrap();
+		let nal = crate::split_annex_b(&mut out.as_slice(), out.len()).unwrap().unwrap();
+		let parsed = Sps::parse(nal, out.len()).unwrap().vui.unwrap().video_signal;
+		assert_eq!(parsed, signal.map(Into::into));
+		if let Some(signal) = signal {
+			assert_eq!(parsed.unwrap().video_format, 5);
+			assert_eq!(parsed.unwrap().full_range, signal.full_range);
+		}
+	}
+}
+
+#[test]
+fn rejects_reserved_colour_codes() {
+	for code in [0, 3, 13, 255] {
+		assert!(ColourPrimaries::try_from(code).is_err());
+	}
+	for code in [0, 3, 19, 255] {
+		assert!(TransferCharacteristics::try_from(code).is_err());
+	}
+	for code in [0, 3, 15, 255] {
+		assert!(MatrixCoefficients::try_from(code).is_err());
+	}
+	assert!(
+		ColourDescription::try_from(crate::Colour {
+			primaries: 1,
+			transfer: 1,
+			matrix: 0
+		})
+		.is_err()
+	);
+}
+
+#[test]
 fn refuses_bad_configs() {
 	let check = |width, height, fps, rate, expected| {
 		let mut config = Config::new(width, height, fps);

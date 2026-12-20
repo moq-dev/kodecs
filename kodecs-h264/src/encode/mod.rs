@@ -1,10 +1,12 @@
 //! Constrained Baseline at a fixed QP or a target bitrate, with one reference picture and CAVLC.
 
 pub(crate) mod cavlc;
+mod colour;
 mod macroblock;
 mod rate;
 mod transform;
 
+pub use colour::{ColourDescription, ColourPrimaries, MatrixCoefficients, Signal, TransferCharacteristics};
 pub use rate::Rate;
 
 use std::num::NonZeroU32;
@@ -44,6 +46,16 @@ pub struct Config {
 	pub fps: (u32, u32),
 	/// How the encoder spends bits.
 	pub rate: Rate,
+	/// Signal the input samples' range and optional colour description in every SPS.
+	/// This labels the samples without converting them. The default, `None`, omits
+	/// video signal information.
+	///
+	/// ```
+	/// use kodecs_h264::encode::{Config, Signal};
+	/// let mut config = Config::new(640, 360, (30, 1));
+	/// config.video_signal = Some(Signal::LIMITED_BT709);
+	/// ```
+	pub video_signal: Option<Signal>,
 }
 
 impl Config {
@@ -54,6 +66,7 @@ impl Config {
 			height,
 			fps,
 			rate: Rate::default(),
+			video_signal: None,
 		}
 	}
 
@@ -61,8 +74,8 @@ impl Config {
 	/// encoder.
 	///
 	/// Fails with [`Error::Range`] on a QP over 51, an odd or zero size, a zero frame rate, or a
-	/// frame rate numerator whose double overflows `u32`, and with [`Error::Level`] on a size,
-	/// frame rate, or bitrate past every level.
+	/// frame rate numerator whose double overflows `u32`. Returns [`Error::Level`] on a size, frame
+	/// rate, or bitrate past every level.
 	pub fn level(&self) -> Result<Level, Error> {
 		let (num, den) = self.fps;
 		if num == 0
@@ -141,7 +154,7 @@ impl Encoder {
 			.vui(Vui {
 				aspect_ratio: None,
 				overscan_appropriate: None,
-				video_signal: None,
+				video_signal: config.video_signal.map(Into::into),
 				chroma_loc: None,
 				timing: Some(Timing {
 					num_units_in_tick: den,
