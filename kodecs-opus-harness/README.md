@@ -82,7 +82,7 @@ the tests need no recorded audio.
 ## The rest
 
 ```bash
-cargo run --release -p kodecs-opus-harness --example report  # every implementation against its C release
+cargo run --release -p kodecs-opus-harness --example report  # kodecs-opus against C libopus 1.6.1
 cargo bench -p kodecs-opus-harness --bench opus              # swole benchmarks, decode and encode
 just fuzz opus_decode                                        # kodecs-opus's decoder against C 1.6.1
 just fuzz opus_encode                                        # kodecs-opus's encoder against C 1.6.1
@@ -110,7 +110,7 @@ third time without SIMD but with that contraction, `libopus-1.6.1-contracted`, w
 benchmarks skip. The harness loads each shared library at runtime, so every build shares one
 process.
 
-The tarballs and RFC 8251's vectors are pinned by SHA-256 in [`/inputs.txt`](../inputs.txt).
+The libopus tarball and RFC 8251's vectors are pinned by SHA-256 in [`/inputs.txt`](../inputs.txt).
 `just fetch` unpacks them into
 `${XDG_CACHE_HOME:-~/.cache}/kodecs` (`just check`, `just test`, and `just fuzz` fetch the inputs they need first); run it before a bare `cargo` command. Without them the
 build or the tests fail.

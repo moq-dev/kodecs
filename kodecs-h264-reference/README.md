@@ -5,11 +5,13 @@ libavcodec as reference H.264 decoders for kodecs-h264, behind
 [`kodecs-h264-harness`](../kodecs-h264-harness)'s `Decoder` trait, and x264 and OpenH264 as
 reference encoders behind its `Encoder` trait, with libvmaf to score them. x264 and libvmaf are
 nixpkgs' builds, bound with bindgen and linked from the `.#reference` shell.
-Unpublished, and outside the workspace's default members, so `just ci` only compiles it, on Linux
-in the `.#reference-build` shell, which leaves out OpenH264; `just reference` lints and tests this
-crate, and the nightly runs it.
+FFmpeg also supplies the reference HEVC parser for kodecs-h265.
 
-- `tests/conformance.rs` checks both against every conformance stream, each with the exact
+This unpublished crate sits outside the workspace's default members. On Linux, `just ci`
+lints it in the `.#reference-build` shell, which leaves out OpenH264. Nightly runs
+`just reference` to lint and test it with OpenH264.
+
+- `tests/conformance.rs` checks both H.264 reference decoders against every conformance stream, each with the exact
   list of streams it fails, so one that starts passing fails the test too. Its `ffmpeg` test
   checks kodecs-h264-harness's `order.txt`, which `examples/order.rs` writes.
 - `fuzz/`'s `differential` target feeds the same bytes to kodecs-h264's decoder and to
@@ -17,9 +19,12 @@ crate, and the nightly runs it.
   kodecs-h264 decodes, both decode it, and kodecs-h264's pictures differ; on any stream it
   still fails on a kodecs-h264 panic. Its body is `fuzz::differential`; `tests/differential.rs`
   replays its checked-in corpus.
-- `tests/clips.rs` checks that every real-world capture the benches decode is in kodecs-h264's
-  scope and decodes in FFmpeg, and checks OpenH264 against FFmpeg on each, with the exact list
-  of captures OpenH264 decodes wrong.
+- `h265_differential` compares selected picture properties that kodecs-h265 and FFmpeg
+  derive from parameter sets and independent slice segment headers.
+  `tests/h265_differential.rs` replays its corpus.
+- `tests/clips.rs` checks that every benchmark capture is in kodecs-h264's scope and that
+  kodecs-h264 produces the same pictures in the same order as FFmpeg. It also compares
+  OpenH264 with FFmpeg and checks the exact list of captures OpenH264 decodes incorrectly.
 - `benches/decode.rs` times each decoder over the same streams, a few conformance streams and
   every capture, with
   [swole](https://github.com/kixel-ai/swole), recording each picture's latency from its last

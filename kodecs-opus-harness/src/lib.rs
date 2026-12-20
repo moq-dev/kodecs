@@ -7,7 +7,7 @@
 //! or resets to each decoder so their output compares sample for sample.
 //!
 //! C libopus loads at runtime from the shared libraries the build script compiles (see
-//! [`libopus`]), so several releases can share one process.
+//! [`libopus`]), so several builds of libopus 1.6.1 can share one process.
 
 pub mod libopus;
 pub mod stream;

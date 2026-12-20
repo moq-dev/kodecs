@@ -19,7 +19,7 @@ Media crates for Rust that work independently of [MoQ](https://github.com/moq-de
 ## Development
 
 Three workspace members are for testing and benchmarking only. [`kodecs-h264-harness`](kodecs-h264-harness) checks H.264 conformance and encoder reconstructions, and benchmarks kodecs-h264's decoder kernels.
-[`kodecs-h264-reference`](kodecs-h264-reference) supplies OpenH264, FFmpeg and x264 for comparisons.
+[`kodecs-h264-reference`](kodecs-h264-reference) compares H.264 codecs with OpenH264, FFmpeg and x264, scores video quality with libvmaf, and checks H.265 parsing against FFmpeg.
 [`kodecs-opus-harness`](kodecs-opus-harness) checks the Rust port against C libopus.
 
 Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on the host and put `quest` on `PATH` before entering the Nix dev shell.
@@ -31,7 +31,7 @@ nix develop --command just test   # tests, and lints of test, bench, and example
 nix develop --command just verify # Verus proofs, Linux only
 nix develop --command just ci     # all of the above: what the merge queue runs, skipping checks whose inputs are unchanged (quest.toml)
 nix develop --command just fix    # fix what the checks can
-nix develop --command just reference  # OpenH264 and FFmpeg (kodecs-h264-reference), which just ci only compiles, on Linux
+nix develop --command just reference  # test kodecs-h264-reference on Linux, where just ci only lints it
 nix develop --command just nvidia # kodecs-nvenc's NVENC and NVDEC tests on Linux
 nix develop --command just v4l2   # kodecs-v4l's tests against the vivid virtual camera
 nix develop --command just vaapi  # kodecs-vaapi's tests on each Intel and AMD GPU

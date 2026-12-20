@@ -6,18 +6,21 @@ Audit repository documentation, crate lists, and downstream adoption claims agai
 
 ## Plan
 
-The [2026-12-13 audit](https://github.com/moq-dev/kodecs/pull/289) checked
-[af9dcdd](https://github.com/moq-dev/kodecs/commit/af9dcdd06533e2cba3082649d46ea9652825a5f2).
+The [2026-12-20 audit](https://github.com/moq-dev/kodecs/pull/397) checked
+[27410bbf](https://github.com/moq-dev/kodecs/commit/27410bbf213e5e8dac4d4484f3ee2411792581e2).
 
 - Nine libraries were on crates.io. MPEG-TS and PipeWire awaited first publication.
   Both H.264 test crates and the Opus harness set `publish = false`.
-- [MoQ's workspace](https://github.com/moq-dev/moq/blob/faef780af6135209e22dd928a7c66a0dda17139b/Cargo.toml)
+- [MoQ's workspace](https://github.com/moq-dev/moq/blob/1d829b0c98cf7caaad05355f006fa03daab9ae35/Cargo.toml)
   used eight directly. Audio used Opus, video used H.264, H.265, NVENC, V4L2
   and VA-API, the muxer used both video parsers, and the bridges used RTMP and SRT.
-- After the fixes, rustdoc reported 824 missing docs on handwritten APIs
-  (ALSA 126, PipeWire 452, SRT 246), down from 878. Count separately the 29
-  hand-transcribed NVENC version constants in `sys/version.rs` and the 6,766
-  bindgen warnings (NVENC 2,503, PipeWire 1,365, V4L2 2,886, VA-API 12).
+- The 824 missing docs on handwritten APIs from the previous audit are now
+  covered in [ALSA](https://github.com/moq-dev/kodecs/pull/296),
+  [PipeWire](https://github.com/moq-dev/kodecs/pull/297) and
+  [SRT](https://github.com/moq-dev/kodecs/pull/299). On Linux, the only remaining
+  `missing_docs` warnings came from 29 hand-transcribed NVENC version constants
+  in `sys/version.rs` and 6,766 bindgen items (NVENC 2,503, PipeWire 1,365,
+  V4L2 2,886, VA-API 12).
 
 Check the root crate list against the workspace manifest and crates.io API.
 Verify downstream adoption claims against the downstream manifests or published
@@ -48,4 +51,4 @@ Settled (2026-12-10, `/quest-plan` backlog audit):
 
 ## Scheduled
 
-- 2026-12-20 - one week after the last run
+- 2026-12-27 - one week after the last run
