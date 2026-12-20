@@ -154,7 +154,7 @@ pub struct Mb {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Mb {
 	/// An empty skipped macroblock.
-	pub fn new() -> Self {
+	pub const fn new() -> Self {
 		Self {
 			kind: Kind::Skip,
 			pred: [L0; 4],
@@ -174,6 +174,20 @@ impl Mb {
 			dc_coded: 0,
 			pcm: [0; 384],
 		}
+	}
+
+	/// Restores inferred syntax before parsing into a reused macroblock.
+	///
+	/// Both parsers overwrite the payload selected by the kind, prediction lists and
+	/// coded block pattern. Uncoded blocks can retain old coefficients, so reconstruction
+	/// must check the counts before reading 4x4 levels, even when DC is present.
+	pub fn reset(&mut self) {
+		self.pred = [L0; 4];
+		self.transform_8x8 = false;
+		self.ref_idx = [[0; 4]; 2];
+		self.qp_delta = 0;
+		self.total = [0; 24];
+		self.dc_coded = 0;
 	}
 
 	/// Whether an inter macroblock signals `transform_size_8x8_flag` after its CBP (7.3.5).
@@ -350,7 +364,7 @@ pub fn sub_partitions(sub: u8) -> usize {
 		final(r).wf(),
 ))]
 pub fn parse(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> {
-	*mb = Mb::new();
+	mb.reset();
 	let mut mb_type = r.read_ue_max(if ctx.b {
 		48
 	} else if ctx.p {

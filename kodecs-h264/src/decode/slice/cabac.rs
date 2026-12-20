@@ -10,7 +10,7 @@ impl Slice<'_> {
 	/// Parses `macroblock_layer()` of a macroblock that isn't skipped into `mb`, leaving the
 	/// motion syntax's contexts for its neighbours in `mvd_ctx` and `ref_ctx`.
 	pub(super) fn parse_cabac(&mut self, e: &mut Engine, around: &Around, mb: &mut Mb) -> Result<(), Error> {
-		*mb = Mb::new();
+		mb.reset();
 		self.mvd_ctx = [[[0; 2]; 16]; 2];
 		self.ref_ctx = [0; 2];
 		let mbs = &*self.mbs;

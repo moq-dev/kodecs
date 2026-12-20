@@ -75,15 +75,22 @@ keeps output bit-exact and every proof passing, and reports its effect.
   2.2% on camera Baseline, 1.6% on camera Main and 5.5% on screen Main.
   Camera High 1080p was inconclusive. Keep checking B pictures: skipped
   blocks can derive different vectors but often end up uniform.
+- [Reusing macroblock payloads](https://github.com/moq-dev/kodecs/pull/418)
+  cut x86_64 simulated cycles by 10.1–10.8% on x264 camera Baseline and
+  Main 720p, whole and packetized. Both parsers reset inferred syntax and
+  counts only. For DC-only blocks, reconstruction must ignore old AC levels.
+  Incomplete macroblocks accounted for just 551 extra CAVLC parses and
+  573 extra CABAC parses per 216,000 macroblocks at 1200 bytes per packet.
+  On whole Baseline, `cavlc::vlc` now takes 4.85% of simulated cycles. On
+  whole Main, deblocking including inlined filters takes 22.8%, inter block
+  prediction 8.9% and the 4x4 inverse transform and add 6.4%.
 - Profile-driven order next, landing each measured step separately and
   re-profiling before moving on:
-  1. Per-macroblock state and memory clearing. Profile both packetized and
-     whole input, including the cost of retrying incomplete macroblocks.
-  2. CAVLC linear VLC lookup (`cavlc::vlc`) on Baseline clips if the remaining
+  1. CAVLC linear VLC lookup (`cavlc::vlc`) on Baseline clips if the remaining
      scan cost warrants a table. Updating the proof obligations of already-verified functions
      in `kodecs-h264/src/decode/cavlc.rs` stays within the Verus freeze; keep
      `just verify` passing.
-  3. Hot kernels: prefer safe SIMD / vectorized Rust where possible, measuring
+  2. Hot kernels: prefer safe SIMD / vectorized Rust where possible, measuring
      byte-wise NEON or AVX2 against portable Rust for deblocking, chroma motion
      compensation, CABAC residual decoding, and the 4x4 inverse
      transform. Respect the [Verus freeze](/quest/m1/kodecs-h264/README.md)

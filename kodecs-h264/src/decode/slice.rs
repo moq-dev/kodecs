@@ -583,7 +583,8 @@ impl Slice<'_> {
 		self.mvd_ctx = [[[0; 2]; 16]; 2];
 		self.ref_ctx = [0; 2];
 		self.last_qp_delta = 0;
-		self.store(addr, &Mb::new(), self.qp, &motion);
+		const SKIP: Mb = Mb::new();
+		self.store(addr, &SKIP, self.qp, &motion);
 		Ok(())
 	}
 
@@ -713,11 +714,10 @@ impl Slice<'_> {
 		transform::luma_dc(&mb.dc, self.qp, weights[0], &mut dc)?;
 		for blk in 0..16 {
 			let at = raster(blk);
-			if dc[at] == 0 && mb.total[at] == 0 {
+			let ac = (mb.total[at] != 0).then_some(&mb.luma[blk]);
+			let Some(d) = scale_residual(dc[at], ac, self.qp, weights)? else {
 				continue;
-			}
-			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 1, self.qp, Some(dc[at]), weights, &mut d)?;
+			};
 			add(&mut self.pic.planes[0], x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
 		}
 		Ok(())
@@ -749,11 +749,10 @@ impl Slice<'_> {
 			let weights = self.scaling.list4(mb.kind.intra(), c + 1);
 			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc, weights[0])?;
 			for (blk, dc) in dc.into_iter().enumerate() {
-				if dc == 0 && mb.total[16 + 4 * c + blk] == 0 {
+				let ac = (mb.total[16 + 4 * c + blk] != 0).then_some(&mb.chroma_ac[c][blk]);
+				let Some(d) = scale_residual(dc, ac, qpc, weights)? else {
 					continue;
-				}
-				let mut d = [0; 16];
-				transform::scale(&mb.chroma_ac[c][blk], 1, qpc, Some(dc), weights, &mut d)?;
+				};
 				add(
 					&mut self.pic.planes[1 + c],
 					x0 / 2 + 4 * (blk % 2),
@@ -820,6 +819,19 @@ pub fn mv_range(level: Level) -> [(i32, i32); 2] {
 		Level::L6 | Level::L6_1 | Level::L6_2 => [(-32768, 32767); 2],
 		_ => [(-8192, 8191), (-2048, 2047)],
 	}
+}
+
+/// Combines a separately scaled DC coefficient with the block's AC levels, if coded.
+fn scale_residual(dc: i32, ac: Option<&[i32; 16]>, qp: i32, weights: &[u8; 16]) -> Result<Option<[i32; 16]>, Error> {
+	let mut d = [0; 16];
+	if let Some(levels) = ac {
+		transform::scale(levels, 1, qp, Some(dc), weights, &mut d)?;
+	} else if dc != 0 {
+		d[0] = dc;
+	} else {
+		return Ok(None);
+	}
+	Ok(Some(d))
 }
 
 /// Adds a scaled 4x4 block's inverse transform to the prediction at (`x`, `y`) of `plane`.
