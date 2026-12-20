@@ -125,5 +125,4 @@ Semver & downstream context:
 
 ## Related
 
-- [Bound kodecs-vaapi's Intel iHD H.264 VBR burst rate on still-to-busy transitions](/quest/m1/kodecs-vaapi-ihd-h264-vbr-burst.md) - also updates `bindgen.sh`, `bindings/libva.rs`, `buffer.rs`, and `encode.rs`
 - [Every fork has its upstream's fixes, and peers have been surveyed](/quest/m2/upstream-sync.md) - tracks Chromium's `media/gpu/vaapi` AV1 encoder as a reference peer

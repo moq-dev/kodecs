@@ -159,15 +159,17 @@ pub struct Config {
 /// Either way the bitrate is the ceiling the driver's rate controller aims to
 /// hold the stream under, through the [`HRD_FRAMES`] buffer, and the quantizer
 /// floor is its quality, so a calm scene falls below the bitrate. It is a
-/// target, not a guarantee: a busy second can still overshoot it by a few
-/// percent (iHD's H.264 peaked at 4.36 Mbit/s in one second under 4 Mbit/s). Neither driver's
+/// target, not a guarantee. When a still picture turned to noise at 640×360
+/// and 30 fps, iHD H.264 peaked at 2.45 Mbit/s over one second with a
+/// 2 Mbit/s limit. Neither driver's
 /// `VA_RC_QVBR` gets there: on iHD it held a high-motion clip to 59% of the
 /// bitrate whatever the quality factor, and on radeonsi it scored 93.3 VMAF at
 /// the full bitrate where CBR and the floor scored 95.4 at 43% of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RateControl {
-	/// `VA_RC_VBR` with the bitrate as both target and peak, for iHD, whose CBR
-	/// ignores the floor and spends the bitrate on a still picture.
+	/// `VA_RC_VBR` for iHD, whose CBR ignores the floor on still pictures.
+	/// The configured bitrate is the peak. H.265 targets the full rate and
+	/// H.264 targets 90% to leave room for a burst when motion resumes.
 	Variable,
 	/// `VA_RC_CBR` without filler, for every other driver. radeonsi honors the
 	/// floor and the HRD here, where its VBR let a high-motion second run half
@@ -624,9 +626,14 @@ impl Encoder {
 		// libva reads a zero bound as unset. `new` refuses a ceiling of 0, and a
 		// floor of 0 is no floor either way.
 		let (min_qp, max_qp) = (*self.config.qp.start(), *self.config.qp.end());
+		// iHD's MaxFrameSize shrinks IDRs but leaves the H.264 burst unchanged.
+		let target_percentage = match (self.rate_control, self.config.codec) {
+			(RateControl::Variable, Codec::H264) => 90,
+			_ => 100,
+		};
 		let rc = EncMiscParameterRateControl::new(
 			bits_per_second,
-			100,                    // target_percentage: VBR's target is its peak
+			target_percentage,
 			RATE_CONTROL_WINDOW_MS, // window_size (ms)
 			// libva reads an initial QP of 0, 0..=1's midpoint, as unset too.
 			u32::from(min_qp.midpoint(max_qp).max(1)),
