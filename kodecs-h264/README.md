@@ -59,6 +59,8 @@ contract; conformance streams and fuzzing check CABAC. The
 [fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
 check that every SPS, PPS, and slice header that parses writes back to the same
 values, and that a stream decodes the same pushed in random pieces as whole.
+The `kernels` target compares motion compensation kernels with their scalar
+counterparts, using guard pages to catch out-of-bounds accesses.
 The conformance streams decode bit for bit with every motion compensation kernel
 set the CPU runs, which the `internals` feature names for this repository's
 tests and per-kernel benchmarks, outside any semver promise.
