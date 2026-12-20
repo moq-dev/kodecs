@@ -16,4 +16,4 @@ Settled (2026-12-10, `/quest-plan` backlog audit):
 
 ## Required
 
-- [Publish kodecs's dev shells to nix.moq.dev](/quest/m0/nix-cache-publish.md) - finishes the active Nix binary cache rollout first
+- [Publish kodecs's dev shells to nix.kixel.quest](/quest/m0/nix-cache-publish.md) - finishes the active Nix binary cache rollout first

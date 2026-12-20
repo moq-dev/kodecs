@@ -26,6 +26,10 @@ Settled (2026-12-07, `/quest-import` of
 
 Verify with the workflow succeeding and `curl <cache>/<hash>.narinfo` returning 200 for the join, Verus, and the 1.100.1 components after a push, followed by a queue run that builds no derivation.
 
+## Waiting
+
+- Maintainer (action): after this PR lands, confirm the `nix-cache` workflow succeeds on both Linux runners, verify the published join, Verus, and Rust 1.100.1 narinfos return HTTP 200 from `https://nix.kixel.quest`, then run the merge queue and confirm it builds no derivation.
+
 ## Closes
 
 - [#212](https://github.com/moq-dev/kodecs/issues/212)

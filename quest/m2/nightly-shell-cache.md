@@ -5,7 +5,7 @@
 The Nightly's Miri and Sanitizers jobs, added in
 [moq-dev/kodecs#288](https://github.com/moq-dev/kodecs/pull/288), reuse
 compiled work from Kixel Quest's shared mbx cache and substitute the flake's
-`.#nightly` shell from nix.moq.dev, instead of building both from scratch every
+`.#nightly` shell from nix.kixel.quest, instead of building both from scratch every
 night as they do today.
 
 ## Plan
@@ -20,7 +20,7 @@ Do as the Nightly's other Linux jobs (V4L2, Semver, Interop) do:
   that put `mbx setup`'s Cargo shim back ahead of the pinned toolchain, so
   `just miri`'s and `just sanitize`'s `cargo` reach the cache.
 - Add `nightly` to the shells the
-  [nix.moq.dev publish](/quest/m0/nix-cache-publish.md) pushes, or to its
+  [nix.kixel.quest publish](/quest/m0/nix-cache-publish.md) pushes, or to its
   `Cache` workflow once that lands, so the nightly toolchain join is
   substituted rather than rebuilt.
 - Measure a second scheduled run against the current one (job time and
@@ -29,7 +29,7 @@ Do as the Nightly's other Linux jobs (V4L2, Semver, Interop) do:
 
 ## Required
 
-- [Publish kodecs's dev shells to nix.moq.dev](/quest/m0/nix-cache-publish.md) - the publish path `.#nightly` joins
+- [Publish kodecs's dev shells to nix.kixel.quest](/quest/m0/nix-cache-publish.md) - the publish path `.#nightly` joins
 
 ## Related
 
