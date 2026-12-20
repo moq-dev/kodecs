@@ -332,7 +332,7 @@ impl History for Handshakes {
 	type Event = Event;
 	type Observation = Run;
 
-	fn events(&self, _: &[Event], out: &mut Vec<Event>) {
+	fn events(&self, _: &[Event], _: &Self::Observation, out: &mut Vec<Event>) {
 		out.extend((0..CALLERS).map(Event::Induce));
 		out.extend((0..CALLERS).map(Event::Conclude));
 		for k in 0..REQUESTS {

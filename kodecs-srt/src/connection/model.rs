@@ -302,7 +302,7 @@ impl History for Link {
 	type Event = Event;
 	type Observation = Run;
 
-	fn events(&self, _: &[Event], out: &mut Vec<Event>) {
+	fn events(&self, _: &[Event], _: &Self::Observation, out: &mut Vec<Event>) {
 		out.push(Event::Send);
 		for side in [Side::Caller, Side::Listener] {
 			out.extend([

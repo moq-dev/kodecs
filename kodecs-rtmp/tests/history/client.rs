@@ -330,7 +330,7 @@ impl History for Client {
 	type Event = Event;
 	type Observation = Seen;
 
-	fn events(&self, _: &[Event], out: &mut Vec<Event>) {
+	fn events(&self, _: &[Event], _: &Self::Observation, out: &mut Vec<Event>) {
 		out.extend(EVENTS);
 	}
 

@@ -233,7 +233,7 @@ impl History for Model {
 	type Event = Event;
 	type Observation = Observation;
 
-	fn events(&self, history: &[Event], out: &mut Vec<Event>) {
+	fn events(&self, history: &[Event], _: &Self::Observation, out: &mut Vec<Event>) {
 		out.extend([false, true].map(|discard| Event::Irap { discard }));
 		// A stream starts, and starts over after a drain, at an IRAP picture.
 		if history.last().is_none_or(|event| *event == Event::Drain) {
