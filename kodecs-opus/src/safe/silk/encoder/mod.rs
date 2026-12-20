@@ -384,13 +384,24 @@ pub(crate) struct Encoder {
 	time_since_switch_allowed_ms: i32,
 	allow_bandwidth_switch: bool,
 	prev_decode_only_middle: bool,
-	channels: [Channel; 2],
+	channels: Vec<Channel>,
 }
 
 impl Encoder {
-	/// `silk_InitEncoder`: an encoder for `channels` input channels, 1 or 2.
-	pub fn new(channels: usize) -> Self {
-		assert!((1..=2).contains(&channels), "SILK codes one or two channels");
+	/// `silk_InitEncoder`: an encoder for one or two input channels.
+	pub fn new() -> Result<Self, Error> {
+		let mut channels = Vec::new();
+		channels.try_reserve_exact(2).map_err(|_| Error::AllocFail)?;
+		Ok(Self::init(channels))
+	}
+
+	pub fn reset(&mut self) {
+		*self = Self::init(std::mem::take(&mut self.channels));
+	}
+
+	fn init(mut channels: Vec<Channel>) -> Self {
+		channels.clear();
+		channels.resize_with(2, Channel::new);
 		Self {
 			stereo: stereo::State::default(),
 			n_bits_used_lbrr: 0,
@@ -401,7 +412,7 @@ impl Encoder {
 			time_since_switch_allowed_ms: 0,
 			allow_bandwidth_switch: false,
 			prev_decode_only_middle: false,
-			channels: [Channel::new(), Channel::new()],
+			channels,
 		}
 	}
 
@@ -530,7 +541,7 @@ impl Encoder {
 		let mut n_bytes_out = 0;
 		loop {
 			let mut curr_n_bits_used_lbrr = 0;
-			let [ch0, ch1] = &mut self.channels;
+			let [ch0, ch1] = self.channels.first_chunk_mut::<2>().unwrap();
 			let n_samples_to_buffer = (ch0.config.frame_length - ch0.input_buf_ix).min(n_samples_to_buffer_max);
 			let n_samples_from_input = n_samples_to_buffer * ch0.api_fs_hz as usize / (ch0.config.fs_khz * 1000);
 			let buf = &mut buf[..n_samples_from_input];
@@ -588,7 +599,7 @@ impl Encoder {
 			debug_assert_eq!(ch0.input_buf_ix, ch0.config.frame_length);
 			debug_assert!(internal == 1 || ch1.input_buf_ix == ch1.config.frame_length);
 
-			let channels = &mut self.channels;
+			let channels = self.channels.first_chunk_mut::<2>().unwrap();
 			let n_frames_per_packet = channels[0].config.n_frames_per_packet;
 			if let (0, Some(range)) = (channels[0].n_frames_encoded, range.as_deref_mut()) {
 				// Reserve the start of the payload for the VAD and LBRR flags.

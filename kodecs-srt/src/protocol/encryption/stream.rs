@@ -20,6 +20,8 @@ pub(crate) enum KeyMaterialError {
 	UnsupportedCipher(CipherType),
 	/// The salt or a key has the wrong length.
 	Malformed,
+	/// The peer's keys are shorter than the listener permits.
+	KeyTooShort,
 	/// The keys fail the wrap's integrity check: a different passphrase.
 	BadSecret,
 	/// A key refresh with a different salt or key size, which would need the passphrase key
@@ -93,12 +95,16 @@ impl StreamEncryptionKeys {
 		self.wrap()
 	}
 
-	/// Unwraps the keys in `key_material`, at whatever size they have.
+	/// Unwraps the caller's keys only if they meet the listener's minimum.
 	pub(crate) fn unwrap_from(
 		passphrase: &Passphrase,
+		min_key_size: KeySize,
 		key_material: &KeyingMaterialMessage,
 	) -> Result<Self, KeyMaterialError> {
 		let (salt, key_size) = Self::check(key_material)?;
+		if key_size.as_raw() < min_key_size.as_raw() {
+			return Err(KeyMaterialError::KeyTooShort);
+		}
 		let kek = KeyEncryptionKey::new(passphrase, key_size, &salt);
 		let (even_key, odd_key) = Self::unwrap_keys(&kek, key_material)?;
 		Ok(StreamEncryptionKeys {
@@ -242,7 +248,7 @@ impl StreamEncryptionKeys {
 	/// The copy of these keys the peer unwraps from their key material.
 	#[cfg(test)]
 	pub(crate) fn peer(&self, passphrase: &Passphrase) -> Self {
-		Self::unwrap_from(passphrase, &self.wrap().unwrap()).unwrap()
+		Self::unwrap_from(passphrase, KeySize::Unspecified, &self.wrap().unwrap()).unwrap()
 	}
 }
 

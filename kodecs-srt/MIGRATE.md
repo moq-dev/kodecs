@@ -1,5 +1,12 @@
 # Migrating kodecs-srt
 
+## kodecs-srt 0.5 -> 0.6
+
+Encrypted listeners now treat `KeySettings.key_size` and `options::Encryption.key_size`
+as the minimum AES key length. Shorter keys are refused with `CoreRejectReason::Unsecure`
+(1011). If you previously set a size but want to keep accepting any supported key length,
+use `KeySize::Unspecified` on the listener. Callers still default to AES-128.
+
 ## kodecs-srt 0.4 -> 0.5
 
 - Pass an RNG as the last argument of `MultiplexListener::new` and `Connect::new`:

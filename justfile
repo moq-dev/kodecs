@@ -453,7 +453,7 @@ release:
 # and cargo-fuzz (install both on Windows). `just test` replays regressions on stable, and
 # `just reference` those of kodecs-h264-reference's FFmpeg-backed targets.
 [positional-arguments]
-fuzz *args: fetch-builds
+fuzz *args:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	action=run
@@ -473,6 +473,10 @@ fuzz *args: fetch-builds
 	fi
 	crate=$(basename "$(dirname "$(dirname "$(dirname "${shims[0]}")")")")
 	dir=$crate/fuzz
+
+	if [[ $crate == kodecs-opus-harness ]]; then
+		just fetch-builds
+	fi
 
 	if [[ "$action" == run && -f $crate/examples/fuzz-seeds.rs ]]; then
 		# Regenerate the seeds, so the corpus follows the code rather than a stale run.

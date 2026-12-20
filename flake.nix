@@ -277,6 +277,15 @@
           ];
         };
 
+        # Hosted jobs that only fetch inputs or enter a recipe's own shell.
+        devShells.just = pkgs.mkShellNoCC {
+          packages = [
+            pkgs.just
+            pkgs.curl
+          ];
+        };
+        # Jobs that run Cargo directly need the toolchain and mbx hook, but no benchmark runner.
+        devShells.ci = dev-shell [ ];
         # `just test` runs tests with `swole test`, and `just bench` times benches with `swole bench`.
         devShells.default = dev-shell [ swole-cli ];
         # `just interop`'s live peers: FFmpeg for RTMP and SRT, and libsrt's srt-live-transmit.

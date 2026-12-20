@@ -315,7 +315,7 @@ pub enum CoreRejectReason {
 	RdvCookie = 1009,
 	/// The passphrase did not unlock the media keys.
 	BadSecret = 1010,
-	/// Encryption was required or unexpected.
+	/// Encryption was required or unexpected, or the key was shorter than the listener's minimum.
 	Unsecure = 1011,
 	/// The endpoints disagree on message versus stream delivery.
 	MessageApi = 1012,
@@ -1250,7 +1250,7 @@ impl Display for CoreRejectReason {
 			}
 			CoreRejectReason::RdvCookie => write!(f, "rendezvous cookie collision"),
 			CoreRejectReason::BadSecret => write!(f, "wrong password"),
-			CoreRejectReason::Unsecure => write!(f, "password required or unexpected"),
+			CoreRejectReason::Unsecure => write!(f, "password required or unexpected, or key too short"),
 			CoreRejectReason::MessageApi => write!(f, "streamapi/messageapi collision"),
 			CoreRejectReason::Congestion => write!(f, "incompatible congestion-controller type"),
 			CoreRejectReason::Filter => write!(f, "incompatible packet filter"),

@@ -49,7 +49,7 @@ jobs:
           auth: oidc
 
       - name: Test
-        run: exec nix develop --command just v4l2
+        run: exec nix develop .#ci --command just v4l2
 
   # Undefined behavior in the FFI crates' unsafe code, interpreted under Miri, which nightly Rust
   # alone has; its shell takes no mbx cache, so this job sets none up.
@@ -70,7 +70,7 @@ jobs:
             max-jobs = auto
 
       - name: Test
-        run: exec nix develop --command just miri
+        run: exec nix develop .#just --command just miri
 
   # The FFI crates' live tests under AddressSanitizer and LeakSanitizer, against PipeWire, ALSA's
   # null PCM, and vivid. Nightly Rust's shell takes no mbx cache, as for Miri.
@@ -94,7 +94,7 @@ jobs:
         run: .github/load-vivid.sh
 
       - name: Test
-        run: exec nix develop --command just sanitize
+        run: exec nix develop .#just --command just sanitize
 
   # Breaking API changes since each crate's last release, failing on any no breaking commit
   # announces, which release-plz would otherwise ship in a release PR's version bump alone.
@@ -129,7 +129,7 @@ jobs:
           auth: oidc
 
       - name: Check
-        run: exec nix develop --command just semver
+        run: exec nix develop .#ci --command just semver
 
   interop:
     name: RTMP and SRT interop
@@ -165,7 +165,7 @@ jobs:
       # Live peers (FFmpeg, srt-live-transmit) on loopback, IPv6 included, which no merge
       # queue runner should spawn.
       - name: Test
-        run: exec nix develop --command just interop
+        run: exec nix develop .#just --command just interop
 
   reference:
     name: Reference decoders
@@ -246,7 +246,7 @@ jobs:
       # kodecs-h264-reference binds OpenH264 and libavcodec, so the merge queue only
       # lints it; this is where a change that breaks its tests shows up.
       - name: Test
-        run: exec nix develop --command just reference
+        run: exec nix develop .#just --command just reference
 
   bench:
     name: Rust benchmarks
@@ -323,7 +323,7 @@ jobs:
         shell: bash
         env:
           BENCH_BASE: ${{ steps.baseline.outputs.sha }}
-        run: exec nix develop --command just fetch-bench "$BENCH_BASE"
+        run: exec nix develop .#just --command just fetch-bench "$BENCH_BASE"
 
       # A rerun keeps its original baseline, so only a first attempt saves or cleans up, and an
       # older run cannot replace a newer entry.

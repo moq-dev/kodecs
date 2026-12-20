@@ -1,3 +1,4 @@
+//! Encoder and decoder state must fit a 512 KiB worker stack and reuse its buffers.
 //! Decoding allocates nothing after the decoder is built: not on the first packet, not on a
 //! longer packet after a shorter one, and not when concealing a loss.
 
@@ -153,4 +154,54 @@ fn decoding_allocates_nothing() {
 		assert_eq!(samples.unwrap(), 5760);
 		assert_eq!(count, 0, "a stereo packet allocated");
 	}
+}
+
+fn round_trip(channels: u8) -> Result<Vec<u8>, kodecs_opus::Error> {
+	let mut encoder = Encoder::new(RATE, channels, Application::Audio)?;
+	let mut decoder = Decoder::new(RATE, &Mapping::family0(channels)?)?;
+	let mut pcm = tone(channels.into(), 20, 0);
+	let mut packet = vec![0; 1275];
+	let len = encoder.encode_float(&pcm, &mut packet)?;
+	packet.truncate(len);
+	assert_eq!(decoder.decode_float(&packet, &mut pcm)?, 960);
+	Ok(packet)
+}
+
+#[test]
+fn small_worker_stack() {
+	std::thread::Builder::new()
+		.stack_size(512 * 1024)
+		.spawn(|| {
+			let mono = round_trip(1).unwrap();
+			let stereo = round_trip(2).unwrap();
+			let mapping = Mapping {
+				streams: 2,
+				coupled: 1,
+				table: vec![0, 1, 2],
+			};
+			let mut decoder = Decoder::new(RATE, &mapping).unwrap();
+			let mut pcm = vec![0.0; 960 * 3];
+			assert_eq!(decoder.decode_float(&surround(&stereo, &mono), &mut pcm).unwrap(), 960);
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
+
+#[test]
+fn encoding_reuses_buffers() {
+	let mut encoder = Encoder::new(RATE, 2, Application::Audio).unwrap();
+	let mut packet = [0; 1275];
+	let pcm = tone(2, 20, 0);
+	for rate in [128_000, 12_000, 64_000] {
+		encoder.set_bitrate(rate).unwrap();
+		for _ in 0..3 {
+			let (result, count) = allocations(|| encoder.encode_float(&pcm, &mut packet));
+			result.unwrap();
+			assert_eq!(count, 0);
+		}
+	}
+	let (result, count) = allocations(|| encoder.reset());
+	result.unwrap();
+	assert_eq!(count, 0);
 }

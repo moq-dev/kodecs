@@ -9,7 +9,7 @@ use stats::OnlineStats;
 
 use crate::{
 	packet::{TimeSpan, TimeStamp},
-	protocol::time::TimeBase,
+	protocol::time::{DRIFT_DEVIATION_TOLERANCE, TimeBase},
 };
 
 #[derive(Clone, Debug)]
@@ -59,13 +59,12 @@ pub(crate) struct ClockAdjustment {
 
 impl SynchronizedRemoteClock {
 	const MAX_SAMPLES: usize = 1_000;
-	const DRIFT_DEVIATION_TOLERANCE: TimeSpan = TimeSpan::from_millis(5);
 
 	pub(super) fn new(now: Instant) -> Self {
 		Self {
 			// Not in the reference implementation, which is susceptible to invalid clock
 			// adjustments during periods of acute network latency.
-			drift_deviation_tolerance: Self::DRIFT_DEVIATION_TOLERANCE,
+			drift_deviation_tolerance: DRIFT_DEVIATION_TOLERANCE,
 			time_base: TimeBase::new(now),
 			last_monotonic_instant: None,
 			stats: None,

@@ -8,8 +8,12 @@ use rand::CryptoRng;
 use tracing::info;
 
 use crate::{
-	connection::Connection, options::StreamId, packet::*, protocol::handshake::Handshake, rng::Rng,
-	settings::ConnInitSettings,
+	connection::Connection,
+	options::StreamId,
+	packet::*,
+	protocol::handshake::Handshake,
+	rng::Rng,
+	settings::{CipherSettings, ConnInitSettings},
 };
 
 use super::{
@@ -44,6 +48,7 @@ impl ConnectState for Configured {}
 /// Waiting for the listener's induction response; retains the induction packet for retransmission.
 #[derive(Debug)]
 pub struct InductionWait {
+	cipher: Option<CipherSettings>,
 	packet: Packet,
 }
 
@@ -149,7 +154,7 @@ impl Connect<Configured> {
 	}
 
 	/// Build the initial induction packet and advance to [`InductionWait`].
-	pub fn start(self) -> (Connect<InductionWait>, (Packet, SocketAddr)) {
+	pub fn start(mut self) -> (Connect<InductionWait>, (Packet, SocketAddr)) {
 		let packet = Packet::Control(ControlPacket {
 			dest_sockid: SocketId(0),
 			timestamp: TimeStamp::from_micros(0), // TODO: this is not zero in the reference implementation
@@ -165,7 +170,17 @@ impl Connect<Configured> {
 			}),
 		});
 		let remote = self.remote;
-		let next = self.transition(InductionWait { packet: packet.clone() });
+		// Derive keys before the driver samples the conclusion timestamp. Otherwise
+		// libsrt adds the derivation time to every media playout deadline.
+		let cipher = self
+			.init_settings
+			.key_settings
+			.as_ref()
+			.map(|ks| CipherSettings::new_random(ks, &self.init_settings.key_refresh, &mut self.rng));
+		let next = self.transition(InductionWait {
+			cipher,
+			packet: packet.clone(),
+		});
 		(next, (packet, remote))
 	}
 }
@@ -188,7 +203,7 @@ impl Connect<InductionWait> {
 							self.init_settings.clone(),
 							self.streamid.as_deref().cloned(),
 							now,
-							&mut self.rng,
+							self.state.cipher.take(),
 						);
 						let syn_cookie = info.syn_cookie;
 						let init_seq_num = self.starting_send_seqnum;

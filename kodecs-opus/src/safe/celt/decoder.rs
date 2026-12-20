@@ -59,20 +59,20 @@ pub(crate) struct Decoder {
 	prefilter_and_fold: bool,
 	preemph_mem: [f32; 2],
 	/// Each channel's output history, then the MDCT overlap.
-	decode_mem: [[f32; BUFFER]; 2],
+	decode_mem: Box<[[f32; BUFFER]; 2]>,
 	old_band_e: [f32; 2 * BANDS],
 	old_log_e: [f32; 2 * BANDS],
 	old_log_e2: [f32; 2 * BANDS],
 	background_log_e: [f32; 2 * BANDS],
 	lpc: [[f32; LPC_ORDER]; 2],
 	/// The inverse MDCT's FFT buffer, which holds nothing between calls.
-	mdct_scratch: mdct::Scratch,
+	mdct_scratch: Box<mdct::Scratch>,
 	/// The frame's normalized spectrum, channel after channel; holds nothing between calls,
 	/// and each frame writes the bins of the bands synthesis reads.
-	spectrum: [f32; 2 * MAX_FRAME],
+	spectrum: Box<[f32; 2 * MAX_FRAME]>,
 	/// Synthesis's denormalized spectra, which `bands::denormalise` writes whole up to the
 	/// frame size before the IMDCT reads them; hold nothing between calls.
-	freq: [[f32; MAX_FRAME]; 2],
+	freq: Box<[[f32; MAX_FRAME]; 2]>,
 }
 
 /// What a frame decode reads.
@@ -113,15 +113,15 @@ impl Decoder {
 			postfilter_old: comb::Filter::default(),
 			prefilter_and_fold: false,
 			preemph_mem: [0.0; 2],
-			decode_mem: [[0.0; BUFFER]; 2],
+			decode_mem: crate::safe::heap_array(|| [0.0; BUFFER])?,
 			old_band_e: [0.0; 2 * BANDS],
 			old_log_e: [0.0; 2 * BANDS],
 			old_log_e2: [0.0; 2 * BANDS],
 			background_log_e: [0.0; 2 * BANDS],
 			lpc: [[0.0; LPC_ORDER]; 2],
-			mdct_scratch: [Default::default(); _],
-			spectrum: [0.0; 2 * MAX_FRAME],
-			freq: [[0.0; MAX_FRAME]; 2],
+			mdct_scratch: crate::safe::heap_array(Default::default)?,
+			spectrum: crate::safe::heap_array(|| 0.0)?,
+			freq: crate::safe::heap_array(|| [0.0; MAX_FRAME])?,
 		};
 		decoder.reset();
 		Ok(decoder)
@@ -144,7 +144,7 @@ impl Decoder {
 		self.postfilter_old = comb::Filter::default();
 		self.prefilter_and_fold = false;
 		self.preemph_mem = [0.0; 2];
-		self.decode_mem = [[0.0; BUFFER]; 2];
+		self.decode_mem.fill([0.0; BUFFER]);
 		self.old_band_e = [0.0; 2 * BANDS];
 		self.old_log_e = [-28.0; 2 * BANDS];
 		self.old_log_e2 = [-28.0; 2 * BANDS];
@@ -375,7 +375,7 @@ impl Decoder {
 		);
 		if anti_collapse_on {
 			bands::anti_collapse(
-				&mut self.spectrum,
+				&mut self.spectrum[..],
 				&collapse_masks,
 				lm,
 				c,
@@ -486,12 +486,13 @@ impl Decoder {
 		};
 		let Self {
 			spectrum,
-			freq: [freq, freq2],
+			freq,
 			mdct_scratch: scratch,
 			decode_mem,
 			old_band_e,
 			..
 		} = self;
+		let [freq, freq2] = freq.as_mut();
 		let mut imdct = |freq: &[f32], out: &mut [f32; BUFFER]| {
 			for b in 0..blocks {
 				mdct::backward(&freq[b..], blocks, &mut out[out_start + nb * b..], shift, scratch);
