@@ -31,7 +31,7 @@ under GCC or Clang, which fuse scalar multiply-adds too, its SILK and hybrid enc
 against `libopus-1.6.1-contracted`, which they match exactly: against the reference, contraction
 alone moves SILK's discrete decisions, leaving decodes 3 to 8 dB apart, as far as white noise
 60 dB below the input moves them. The other
-suites check errors, controls, latches, and random packets on the exact tiers alone.
+suites check signed PCM, errors, controls, latches, and random packets on the exact tiers alone.
 
 A kernel that rounds differently moves `kodecs-opus` from `EXACT` to `Close`, where these
 suites keep checking it, while `kodecs-opus-scalar` stays exact.
@@ -67,6 +67,9 @@ suites keep checking it, while `kodecs-opus-scalar` stays exact.
 - `tests/encode_random.rs`: random rates, channels, frame durations, bitrates, tunings, packet
   buffers, gains, and resets encode into the same packets as C libopus 1.6.1, or fail alike,
   with 1.6.1's mono latch undone before each packet.
+- `tests/i16.rs` checks both exact Rust tiers against scalar C libopus 1.6.1 for signed
+  16-bit PCM. It covers RFC 8251 vectors, channel mapping, clipping across loss and reset,
+  every supported encoder rate and duration, and switching between integer and float PCM.
 - `tests/vectors.rs`: every checked implementation passes RFC 8251's test vectors under
   `opus_compare`, mono and stereo, decodes them as C libopus 1.6.1 does by its oracle, and matches the final range each `.bit`
   file records for every packet, as `opus_demo` checks.

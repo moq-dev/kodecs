@@ -30,6 +30,9 @@ pub trait Decode {
 	/// An empty `packet` was lost, and conceals as many samples as `pcm` holds.
 	fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error>;
 
+	/// Decode like [`Self::decode`], with soft-clipped signed 16-bit output.
+	fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error>;
+
 	/// Forget all history, keeping the gain.
 	fn reset(&mut self) -> Result<(), Error>;
 
@@ -45,6 +48,9 @@ pub trait Decode {
 pub trait Encode {
 	/// Encode one frame of interleaved `pcm` into `packet`, returning its length.
 	fn encode(&mut self, pcm: &[f32], packet: &mut [u8]) -> Result<usize, Error>;
+
+	/// Encode a single stream like [`Self::encode`], with signed 16-bit input.
+	fn encode_i16(&mut self, pcm: &[i16], packet: &mut [u8]) -> Result<usize, Error>;
 
 	/// Forget all history, keeping every setting.
 	fn reset(&mut self) -> Result<(), Error>;
@@ -152,8 +158,8 @@ impl Implementation {
 	];
 
 	/// The kodecs-opus tiers that match C libopus without SIMD bit for bit, which every
-	/// differential suite checks: both, until a SIMD kernel rounds differently (such as one
-	/// that fuses multiply-adds) and moves [`Self::KodecsOpus`] to [`Oracle::Close`].
+	/// differential suite checks, including signed PCM. Both stay exact until a SIMD
+	/// kernel rounds differently and moves [`Self::KodecsOpus`] to [`Oracle::Close`].
 	pub const EXACT: &[Self] = &[Self::KodecsOpus, Self::KodecsOpusScalar];
 
 	/// Every implementation the stream and vector suites check against C libopus without SIMD,
@@ -248,6 +254,10 @@ impl Decode for KodecsDecoder {
 		tier(self.scalar, || self.inner.decode_float(packet, pcm))
 	}
 
+	fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+		tier(self.scalar, || self.inner.decode(packet, pcm))
+	}
+
 	fn reset(&mut self) -> Result<(), Error> {
 		tier(self.scalar, || self.inner.reset())
 	}
@@ -269,6 +279,10 @@ struct KodecsEncoder {
 impl Encode for KodecsEncoder {
 	fn encode(&mut self, pcm: &[f32], packet: &mut [u8]) -> Result<usize, Error> {
 		tier(self.scalar, || self.inner.encode_float(pcm, packet))
+	}
+
+	fn encode_i16(&mut self, pcm: &[i16], packet: &mut [u8]) -> Result<usize, Error> {
+		tier(self.scalar, || self.inner.encode(pcm, packet))
 	}
 
 	fn reset(&mut self) -> Result<(), Error> {

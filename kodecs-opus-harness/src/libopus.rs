@@ -239,9 +239,8 @@ pub struct Decoder {
 	channels: usize,
 }
 
-impl Decoder {
-	/// Decode through the reference's soft-clipped signed 16-bit API.
-	pub fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
+impl Decode for Decoder {
+	fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
 		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
 		let frame = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
 		// SAFETY: the decoder is live, and the lengths bound reads to packet and
@@ -250,9 +249,7 @@ impl Decoder {
 			unsafe { (self.library.decode_i16)(self.inner, packet.as_ptr(), len, pcm.as_mut_ptr(), frame, 0) };
 		Ok(check(samples)? as usize)
 	}
-}
 
-impl Decode for Decoder {
 	fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
 		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
 		let frame_size = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
@@ -302,19 +299,6 @@ pub struct Encoder {
 }
 
 impl Encoder {
-	/// Encode a single stream through the reference's signed 16-bit API.
-	pub fn encode_i16(&mut self, pcm: &[i16], packet: &mut [u8]) -> Result<usize, Error> {
-		if self.surround.is_some() || !pcm.len().is_multiple_of(self.channels) {
-			return Err(Error::BadArg);
-		}
-		let frame = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
-		let max = i32::try_from(packet.len()).unwrap_or(i32::MAX);
-		// SAFETY: this is a live single-stream encoder with frame * channels
-		// input samples and room for max bytes of output.
-		let len = unsafe { (self.library.encode_i16)(self.inner, pcm.as_ptr(), frame, packet.as_mut_ptr(), max) };
-		Ok(check(len)? as usize)
-	}
-
 	/// The mapping a surround encoder's packets decode with, or `None` for a single stream.
 	pub fn surround(&self) -> Option<&Mapping> {
 		self.surround.as_ref()
@@ -349,6 +333,18 @@ impl Encoder {
 }
 
 impl Encode for Encoder {
+	fn encode_i16(&mut self, pcm: &[i16], packet: &mut [u8]) -> Result<usize, Error> {
+		if self.surround.is_some() || !pcm.len().is_multiple_of(self.channels) {
+			return Err(Error::BadArg);
+		}
+		let frame = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
+		let max = i32::try_from(packet.len()).unwrap_or(i32::MAX);
+		// SAFETY: this is a live single-stream encoder with frame * channels
+		// input samples and room for max bytes of output.
+		let len = unsafe { (self.library.encode_i16)(self.inner, pcm.as_ptr(), frame, packet.as_mut_ptr(), max) };
+		Ok(check(len)? as usize)
+	}
+
 	fn encode(&mut self, pcm: &[f32], packet: &mut [u8]) -> Result<usize, Error> {
 		if !pcm.len().is_multiple_of(self.channels) {
 			return Err(Error::BadArg);
