@@ -734,22 +734,13 @@ fn late_packets_drop_behind_a_full_window() {
 	);
 }
 
-/// A lost first retry can still arrive in time on a short path. Do not spend
-/// another packet when the feedback already used too much of the window.
+/// Only the first NAK repair can shorten its timer using the packet's
+/// turnaround. A subsequent retransmission backs off on the original RTT.
 #[test]
 fn startup_retry_observes_the_feedback_delay() {
-	for (late_drop, latency, feedback, timeout) in [
-		(true, 200, 10, 100),
-		(true, 200, 79, 100),
-		(true, 200, 80, 330),
-		(true, 200, 100, 330),
-		(false, 200, 10, 330),
-		(true, 0, 10, 330),
-	] {
+	for (feedback, timeout) in [(1, 33), (10, 60), (60, 210), (99, 327), (100, 330), (120, 330)] {
 		let settings = ConnectionSettings {
 			rtt: 100 * MILLIS,
-			send_tsbpd_latency: latency * MILLIS,
-			peer_too_late_packet_drop: late_drop,
 			..new_settings()
 		};
 		let mut buffer = SendBuffer::new(&settings, None);
@@ -776,7 +767,12 @@ fn startup_retry_observes_the_feedback_delay() {
 
 #[test]
 fn startup_retry_requires_a_nak_and_an_unmeasured_peer() {
-	for (handshake, report, nak, timeout) in [(1, 100, true, 100), (1, 90, true, 300), (100, 100, false, 330)] {
+	for (handshake, report, nak, timeout) in [
+		(1, 100, true, 60),
+		(1, 90, true, 300),
+		(100, 100, false, 330),
+		(1, 0, true, 33),
+	] {
 		let settings = ConnectionSettings {
 			rtt: handshake * MILLIS,
 			send_tsbpd_latency: 200 * MILLIS,
@@ -785,13 +781,15 @@ fn startup_retry_requires_a_nak_and_an_unmeasured_peer() {
 		let mut buffer = SendBuffer::new(&settings, None);
 		buffer.push_data(test_data_packet(0, false)).unwrap();
 		buffer.send_next_packet(Instant::ZERO).unwrap();
-		buffer
-			.update_largest_acked_seq_number(
-				SeqNumber(0),
-				FullAckSeqNumber::new(1),
-				Some(Rtt::initial(report * MILLIS)),
-			)
-			.unwrap();
+		if report != 0 {
+			buffer
+				.update_largest_acked_seq_number(
+					SeqNumber(0),
+					FullAckSeqNumber::new(1),
+					Some(Rtt::initial(report * MILLIS)),
+				)
+				.unwrap();
+		}
 		let now = at(10 * MILLIS);
 		if nak {
 			assert_eq!(buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count(), 1);
