@@ -5,7 +5,10 @@ use crate::Instant;
 use crate::{
 	connection::Connection,
 	packet::*,
-	protocol::{handshake::Handshake, time::TimeBase},
+	protocol::{
+		handshake::{Handshake, ResponseDelay},
+		time::TimeBase,
+	},
 	rng::Rng,
 	settings::*,
 };
@@ -293,13 +296,17 @@ impl Listen<AccessControlWait> {
 					}),
 				};
 
-				// finish the connection
+				let delay = if cipher.is_some() {
+					ResponseDelay::Preparing(now)
+				} else {
+					ResponseDelay::Bound(std::time::Duration::ZERO)
+				};
 				AccessControlOutcome::Connected(
 					(resp_handshake.clone().into(), conclusion.from),
 					Connection {
 						settings,
 						cipher,
-						handshake: Handshake::Listener(resp_handshake.control_type),
+						handshake: Handshake::Listener(Box::new(resp_handshake.control_type), delay),
 					},
 				)
 			}
@@ -440,14 +447,17 @@ pub(super) mod test {
 		assert_matches!(
 			conclude(test_conclusion(), None),
 			AccessControlOutcome::Connected(
-				_,
-				Connection {
-					handshake: Handshake::Listener(ControlTypes::Handshake(HandshakeControlInfo {
-						info: HandshakeVsInfo::V5(HsV5Info { ext_hs: Some(_), .. }),
+				(
+					Packet::Control(ControlPacket {
+						control_type: ControlTypes::Handshake(HandshakeControlInfo {
+							info: HandshakeVsInfo::V5(HsV5Info { ext_hs: Some(_), .. }),
+							..
+						}),
 						..
-					})),
-					..
-				},
+					}),
+					_
+				),
+				_
 			)
 		);
 	}
@@ -714,14 +724,37 @@ pub(super) mod test {
 		);
 	}
 
-	/// The listener keys at the caller's size whatever its own, as libsrt's responder does, and
-	/// echoes the key material back.
+	/// The key material determines the negotiated size even if the header disagrees.
+	#[test]
+	fn enforces_the_listener_minimum() {
+		use KeySize::*;
+		let km = key_material("passphrase1", AES128);
+		let shake = HandshakeControlInfo {
+			info: HandshakeVsInfo::V5(HsV5Info {
+				key_size: AES256,
+				ext_km: Some(SrtControlPacket::KeyRefreshRequest(Box::new(km))),
+				..v5(test_conclusion())
+			}),
+			..test_conclusion()
+		};
+		for pass in ["passphrase1", "passphrase2"] {
+			assert_matches!(
+				conclude(shake.clone(), Some(key_settings(pass, AES256))),
+				AccessControlOutcome::Reject(
+					_,
+					ConnectionReject::Rejecting(RejectReason::Core(CoreRejectReason::Unsecure))
+				)
+			);
+		}
+	}
+
+	/// An unspecified minimum accepts the caller's key size and echoes the key material.
 	#[test]
 	fn accepts_the_callers_key_size() {
 		let km = key_material("passphrase1", KeySize::AES128);
 		let resp = conclude_with_keys(
 			Some(SrtControlPacket::KeyRefreshRequest(Box::new(km.clone()))),
-			Some(key_settings("passphrase1", KeySize::AES256)),
+			Some(key_settings("passphrase1", KeySize::Unspecified)),
 		);
 		let AccessControlOutcome::Connected((Packet::Control(response), _), connection) = resp else {
 			panic!("expected a connection, got {resp:?}");

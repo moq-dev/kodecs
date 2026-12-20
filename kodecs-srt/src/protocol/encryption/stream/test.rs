@@ -49,9 +49,14 @@ fn bad_password() {
 		wrapped_keys: b"31ea\x11\xe8\xb0P\xfe\x99\x9f\xd5h\xc2b\xfb\x1a3\xcc\xc8\x9cNw\xca"[..].into(),
 	};
 
-	let res = StreamEncryptionKeys::unwrap_from(&passphrase("badpassword"), &key_material);
+	let res = StreamEncryptionKeys::unwrap_from(&passphrase("badpassword"), KeySize::Unspecified, &key_material);
 
 	assert_matches!(res, Err(KeyMaterialError::BadSecret));
+	// A short key is refused before the passphrase is tried.
+	assert_eq!(
+		StreamEncryptionKeys::unwrap_from(&passphrase("badpassword"), KeySize::AES192, &key_material),
+		Err(KeyMaterialError::KeyTooShort)
+	);
 }
 
 #[test]
@@ -68,7 +73,8 @@ fn wrap_key2() {
 		wrapped_keys: b"U\x06\xe9\xfd\xdfd\xf1'nr\xf4\xe9f\x81#(\xb7\xb5D\x19{\x9b\xcdx".to_vec(),
 	};
 
-	let unwrapped = StreamEncryptionKeys::unwrap_from(&passphrase("password123"), &keying_material).unwrap();
+	let unwrapped =
+		StreamEncryptionKeys::unwrap_from(&passphrase("password123"), KeySize::AES128, &keying_material).unwrap();
 	assert_eq!(unwrapped.key_size(), KeySize::AES128);
 	assert_eq!(unwrapped.wrap(), Some(keying_material));
 }
@@ -82,7 +88,10 @@ fn unwrap_checks_the_key_material() {
 		let keys = StreamEncryptionKeys::new_random(&pass, size, &mut test_rng());
 		let km = keys.wrap().unwrap();
 		assert_eq!(km.key_len(), size.as_usize());
-		assert_eq!(StreamEncryptionKeys::unwrap_from(&pass, &km), Ok(keys));
+		assert_eq!(
+			StreamEncryptionKeys::unwrap_from(&pass, KeySize::Unspecified, &km),
+			Ok(keys)
+		);
 	}
 
 	let km = StreamEncryptionKeys::new_random(&pass, KeySize::AES128, &mut test_rng())
@@ -94,7 +103,7 @@ fn unwrap_checks_the_key_material() {
 		..km.clone()
 	};
 	assert_eq!(
-		StreamEncryptionKeys::unwrap_from(&pass, &one_flag),
+		StreamEncryptionKeys::unwrap_from(&pass, KeySize::Unspecified, &one_flag),
 		Err(KeyMaterialError::BadSecret)
 	);
 
@@ -114,7 +123,7 @@ fn unwrap_checks_the_key_material() {
 	];
 	for km in malformed {
 		assert_eq!(
-			StreamEncryptionKeys::unwrap_from(&pass, &km),
+			StreamEncryptionKeys::unwrap_from(&pass, KeySize::Unspecified, &km),
 			Err(KeyMaterialError::Malformed)
 		);
 	}
@@ -124,7 +133,7 @@ fn unwrap_checks_the_key_material() {
 		..km
 	};
 	assert_eq!(
-		StreamEncryptionKeys::unwrap_from(&pass, &gcm),
+		StreamEncryptionKeys::unwrap_from(&pass, KeySize::Unspecified, &gcm),
 		Err(KeyMaterialError::UnsupportedCipher(CipherType::Cbc))
 	);
 }

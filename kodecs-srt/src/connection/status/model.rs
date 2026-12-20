@@ -25,6 +25,8 @@ struct Shutdown {
 	socket_closed: bool,
 	peer_idle: bool,
 	send_flushed: bool,
+	/// Latest media playout including the margin, absent until the first send.
+	playout: Option<Instant>,
 	receive_drained: bool,
 	output_empty: bool,
 	/// Whether our SHUTDOWN waits in the output queue.
@@ -41,18 +43,20 @@ struct Shutdown {
 enum Event {
 	/// The application ends its data stream.
 	CloseData,
-	/// The application sends media.
-	Send,
+	/// The application sends media with a given playout delay.
+	Send(Duration),
 	/// The peer's SHUTDOWN arrives.
 	ShutdownPacket,
 	/// The socket fails.
 	CloseSocket,
 	/// The peer idle timer expires.
 	PeerIdle,
+	/// A fatal error closes the connection immediately.
+	Abort,
 	/// The peer's media arrives.
 	Receive,
 	/// The sender gets everything it holds acknowledged, its packets queued for the driver.
-	Flush,
+	Flush(Duration),
 	/// The receiver releases or drops everything it holds.
 	Drain,
 	/// The driver sends every queued packet.
@@ -73,6 +77,7 @@ impl Shutdown {
 			socket_closed: false,
 			peer_idle: false,
 			send_flushed: true,
+			playout: None,
 			receive_drained: true,
 			output_empty: true,
 			shutdown_queued: false,
@@ -96,8 +101,13 @@ impl Shutdown {
 		if let Some(deadline) = self.status.local_drain_deadline() {
 			return Some(if self.receive_drained { self.now } else { deadline });
 		}
-		self.status
-			.next_check(self.now, self.send_flushed, self.receive_drained, self.output_empty)
+		self.status.next_check(
+			self.now,
+			self.playout,
+			self.send_flushed,
+			self.receive_drained,
+			self.output_empty,
+		)
 	}
 
 	/// The status's part of `Connection::check_timers`.
@@ -112,10 +122,13 @@ impl Shutdown {
 		}
 		self.status
 			.check_receive_close_timeout(self.now, self.receive_drained, SOCKET);
-		if self
-			.status
-			.check_sender_shutdown(self.now, self.send_flushed, self.receive_drained, self.output_empty)
-		{
+		if self.status.check_sender_shutdown(
+			self.now,
+			self.playout,
+			self.send_flushed,
+			self.receive_drained,
+			self.output_empty,
+		) {
 			self.output_empty = false;
 			self.shutdown_queued = true;
 		}
@@ -150,11 +163,15 @@ impl Machine for Shutdown {
 		use Event::*;
 		let now = self.now;
 		match event {
+			Abort if self.status.is_open() => self.status.close(),
 			CloseData if self.takes_input() && !self.data_closed => {
 				self.data_closed = true;
 				self.status.on_data_stream_closed(now);
 			}
-			Send if self.takes_input() && !self.data_closed && self.send_flushed => self.send_flushed = false,
+			Send(delay) if self.takes_input() && !self.data_closed && self.send_flushed => {
+				self.send_flushed = false;
+				self.playout = self.playout.max(Some(now.saturating_add(delay)));
+			}
 			ShutdownPacket if self.takes_input() && !self.socket_closed => {
 				self.status.handle_shutdown_packet(now, SOCKET)
 			}
@@ -179,7 +196,11 @@ impl Machine for Shutdown {
 				self.receive_drained = false;
 				self.output_empty = false;
 			}
-			Flush if self.status.is_open() && !self.send_flushed => {
+			Flush(margin) if self.status.is_open() && !self.send_flushed => {
+				// A full ACK can change the RTT margin during drain.
+				if self.data_closed {
+					self.playout = self.playout.map(|at| at.saturating_add(margin));
+				}
 				self.send_flushed = true;
 				self.output_empty = false;
 			}
@@ -205,8 +226,18 @@ impl Machine for Shutdown {
 	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
+		if self.status.close_cause().is_some() != (self.closing() || self.status.is_closed()) {
+			return Err("CauseExactlyWhileClosingOrClosed");
+		}
 		if self.peer_idle && self.status.sender != SenderStatus::Closed {
 			return Err("PeerIdleClosesSender");
+		}
+		if self.shutdown_queued
+			&& self.receiver_deadline.is_none()
+			&& self.sender_deadline.is_some_and(|timeout| self.now < timeout)
+			&& self.playout.is_some_and(|playout| self.now < playout)
+		{
+			return Err("ShutdownBeforePlayout");
 		}
 		// A driver that wakes at once to find nothing to do spins.
 		if self.wake().is_some_and(|wake| wake <= self.now) {
@@ -225,12 +256,15 @@ impl Explore for Shutdown {
 		use Event::*;
 		out.extend([
 			CloseData,
-			Send,
+			Send(Duration::from_secs(1)),
+			Send(Duration::from_secs(3)),
 			ShutdownPacket,
 			CloseSocket,
 			PeerIdle,
+			Abort,
 			Receive,
-			Flush,
+			Flush(Duration::ZERO),
+			Flush(Duration::from_secs(1)),
 			Drain,
 			Transmit,
 			Advance,
@@ -240,11 +274,20 @@ impl Explore for Shutdown {
 
 	fn transition(&self, event: &Event, next: &Self, _: &[()]) -> Result<(), &'static str> {
 		use Event::*;
-		if matches!(event, CloseData | ShutdownPacket | CloseSocket | PeerIdle)
-			&& !next.closing()
-			&& !next.status.is_closed()
-		{
-			return Err("CloseInputIgnored");
+		let cause = match event {
+			CloseData => Some(Close::Local),
+			ShutdownPacket => Some(Close::Shutdown),
+			CloseSocket => Some(Close::Socket),
+			PeerIdle => Some(Close::PeerIdle),
+			Abort => Some(Close::Aborted),
+			_ => None,
+		};
+		if next.status.close_cause() != self.status.close_cause().or(cause) {
+			return Err("FirstCloseCauseWins");
+		}
+		// An abort bypasses both drains.
+		if matches!(event, Abort) {
+			return next.status.is_closed().then_some(()).ok_or("AbortCloses");
 		}
 		if self.status.is_closed() || next.status.is_open() {
 			return Ok(());
@@ -294,8 +337,8 @@ impl Fair for Shutdown {
 
 	fn fairness(&self, event: &Event) -> Option<Class> {
 		match event {
-			Event::Flush | Event::Drain if self.stalls => None,
-			Event::Flush => Some(Class::Flush),
+			Event::Flush(_) | Event::Drain if self.stalls => None,
+			Event::Flush(_) => Some(Class::Flush),
 			Event::Drain => Some(Class::Drain),
 			Event::Transmit => Some(Class::Transmit),
 			Event::Wake => Some(Class::Wake),
@@ -355,19 +398,44 @@ fn shutdown_reaches_each_close() {
 			.unwrap()
 			.is_some()
 	};
+	// A flushed sender can wait for playout either side of its hard deadline.
+	for capped in [false, true] {
+		assert!(
+			klaw::checker(Shutdown::new(false))
+				.max_states(MAX_STATES)
+				.find(|m, _| m.send_flushed
+					&& m.output_empty
+					&& m.receiver_deadline.is_none()
+					&& matches!(m.status.sender, SenderStatus::Shutdown(timeout)
+					if m.playout.is_some_and(|at| m.now < at && (at > timeout) == capped)))
+				.unwrap()
+				.is_some()
+		);
+	}
 	// The sender drains its media, then closes the link.
 	assert!(witness(|m| m.status.is_closed()
+		&& m.status.close_cause() == Some(Close::Local)
+		&& m.status.receiver != ReceiverStatus::Closed
 		&& m.receiver_deadline.is_none()
 		&& m.send_flushed));
 	// The sender's drain deadline passes with media still unacknowledged.
 	assert!(witness(|m| m.status.is_closed()
+		&& m.status.receiver != ReceiverStatus::Closed
 		&& m.receiver_deadline.is_none()
 		&& !m.send_flushed));
 	// The receiver releases what it holds after the peer's SHUTDOWN.
 	assert!(witness(|m| m.status.is_closed()
+		&& m.status.close_cause() == Some(Close::Shutdown)
+		&& m.status.sender != SenderStatus::Closed
 		&& !m.socket_closed
 		&& !m.peer_idle
 		&& m.receiver_deadline.is_some()));
 	// The receiver's drain deadline passes with media still held, after the peer went idle.
-	assert!(witness(|m| m.status.is_closed() && m.peer_idle && !m.receive_drained));
+	assert!(witness(|m| m.status.is_closed()
+		&& m.status.close_cause() == Some(Close::PeerIdle)
+		&& m.receiver_deadline.is_some_and(|deadline| m.now >= deadline)
+		&& !m.receive_drained));
+	assert!(witness(|m| m.status.close_cause() == Some(Close::Socket)));
+	assert!(witness(|m| m.status.close_cause() == Some(Close::Aborted)));
+	assert!(witness(|m| m.peer_idle && m.status.close_cause() == Some(Close::Local)));
 }

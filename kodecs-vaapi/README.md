@@ -22,8 +22,9 @@ when upgrading from [`moq-vaapi`](https://github.com/moq-dev/vaapi).
 
 - **H.264 and H.265 encode** over VA-API: an Annex-B elementary stream out
   (packed parameter sets, low-latency IPPP, the color space labelled in the VUI).
-  The encoder uses VBR with equal target and peak rates on Intel iHD when
-  available, and CBR otherwise. The bitrate can change between frames. H.265 is Main
+  The encoder uses VBR with the configured bitrate as its peak on Intel iHD when
+  available. H.264 targets 90% of that peak and H.265 targets 100%. Other drivers
+  use CBR. The bitrate can change between frames. H.265 is Main
   profile with its VPS, SPS, PPS, and slice headers written here, its coding
   tools following what the driver reports, and its coded size following the
   driver's surface alignment, so the crop holds on radeonsi, which rewrites the

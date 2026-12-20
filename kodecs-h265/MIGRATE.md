@@ -1,5 +1,12 @@
 # Migrating kodecs-h265
 
+## kodecs-h265 0.3 -> 0.4
+
+`ProfileInfo` now exposes `constraint_indicator_flags: [u8; 6]` in bitstream order,
+including reserved bits. Add this field to struct literals and exhaustive patterns.
+Use `[0; 6]` for an unconstrained default profile. The parser fills both the bytes
+and the existing individual flags. Changing one after parsing does not update the other.
+
 ## kodecs-h265 0.2 -> 0.3
 
 Every parse of a NAL unit takes a byte budget, refusing a larger unit with `Error::Budget`

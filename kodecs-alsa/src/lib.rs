@@ -1,48 +1,56 @@
-//! Linux ALSA PCM streams and device enumeration.
-//!
-//! libasound is loaded at runtime: call [`load`] to probe for it, or the unsafe [`load_from`]
-//! to pick a path first. Open a stream with [`PCM::open`], negotiate it with
-//! [`pcm::HwParams`] and [`pcm::SwParams`], then transfer samples through [`PCM::io_checked`].
-//! Enumerate devices with [`card::Iter`], [`ctl::DeviceIter`] and [`device_name::HintIter`].
-//!
-//! Play silence, recovering from underruns:
-//!
-//! ```no_run
-//! use kodecs_alsa::pcm::{Access, Format, HwParams};
-//! use kodecs_alsa::{Direction, PCM, ValueOr};
-//!
-//! # fn main() -> kodecs_alsa::Result<()> {
-//! kodecs_alsa::load()?;
-//! let mut pcm = PCM::open(c"default", Direction::Playback, false)?;
-//! let hw = HwParams::any(&pcm)?;
-//! hw.set_access(Access::RWInterleaved)?;
-//! hw.set_format(Format::s16())?;
-//! hw.set_channels(2)?;
-//! let rate = hw.set_rate_near(48_000, ValueOr::Nearest)?;
-//! pcm.hw_params(&hw)?;
-//! drop(hw);
-//!
-//! // Ten milliseconds of stereo frames at a time, for one second.
-//! let silence = vec![0_i16; 2 * (rate as usize / 100)];
-//! for _ in 0..100 {
-//!     let mut pending = &silence[..];
-//!     while !pending.is_empty() {
-//!         let io = pcm.io_checked::<i16>()?;
-//!         match io.writei(pending) {
-//!             // A signal or underrun can cut a write short; retry the rest.
-//!             Ok(frames) => pending = &pending[2 * frames..],
-//!             Err(err) => {
-//!                 // `io` borrows the stream mutably, so release it before recovering.
-//!                 drop(io);
-//!                 pcm.try_recover(err, false)?;
-//!             }
-//!         }
-//!     }
-//! }
-//! pcm.drain()?;
-//! # Ok(())
-//! # }
-//! ```
+#![cfg_attr(
+	not(target_os = "linux"),
+	doc = "Linux ALSA PCM streams and device enumeration, available only on Linux."
+)]
+#![cfg_attr(
+	target_os = "linux",
+	doc = r#"Linux ALSA PCM streams and device enumeration.
+
+libasound is loaded at runtime: call [`load`] to probe for it, or the unsafe [`load_from`]
+to pick a path first. Open a stream with [`PCM::open`], negotiate it with
+[`pcm::HwParams`] and [`pcm::SwParams`], then transfer samples through [`PCM::io_checked`].
+Enumerate devices with [`card::Iter`], [`ctl::DeviceIter`] and [`device_name::HintIter`].
+
+Play silence, recovering from underruns:
+
+```no_run
+use kodecs_alsa::pcm::{Access, Format, HwParams};
+use kodecs_alsa::{Direction, PCM, ValueOr};
+
+# fn main() -> kodecs_alsa::Result<()> {
+kodecs_alsa::load()?;
+let mut pcm = PCM::open(c"default", Direction::Playback, false)?;
+let hw = HwParams::any(&pcm)?;
+hw.set_access(Access::RWInterleaved)?;
+hw.set_format(Format::s16())?;
+hw.set_channels(2)?;
+let rate = hw.set_rate_near(48_000, ValueOr::Nearest)?;
+pcm.hw_params(&hw)?;
+drop(hw);
+
+// Ten milliseconds of stereo frames at a time, for one second.
+let silence = vec![0_i16; 2 * (rate as usize / 100)];
+for _ in 0..100 {
+    let mut pending = &silence[..];
+    while !pending.is_empty() {
+        let io = pcm.io_checked::<i16>()?;
+        match io.writei(pending) {
+            // A signal or underrun can cut a write short; retry the rest.
+            Ok(frames) => pending = &pending[2 * frames..],
+            Err(err) => {
+                // `io` borrows the stream mutably, so release it before recovering.
+                drop(io);
+                pcm.try_recover(err, false)?;
+            }
+        }
+    }
+}
+pcm.drain()?;
+# Ok(())
+# }
+```
+"#
+)]
 #![cfg(target_os = "linux")]
 #![warn(missing_docs)]
 

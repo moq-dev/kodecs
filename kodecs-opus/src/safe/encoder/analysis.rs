@@ -120,12 +120,13 @@ impl Info {
 }
 
 /// libopus's `TonalityAnalysisState`.
+#[derive(Default)]
 pub(crate) struct Tonality {
 	rate: i32,
-	angle: [f32; 240],
-	d_angle: [f32; 240],
-	d2_angle: [f32; 240],
-	inmem: [f32; ANALYSIS_BUF_SIZE],
+	angle: Box<[f32]>,
+	d_angle: Box<[f32]>,
+	d2_angle: Box<[f32]>,
+	inmem: Box<[f32]>,
 	/// Usable samples in `inmem`.
 	mem_fill: usize,
 	prev_band_tonality: [f32; NB_TBANDS],
@@ -151,7 +152,7 @@ pub(crate) struct Tonality {
 	initialized: bool,
 	rnn_state: [f32; MAX_NEURONS],
 	downmix_state: [f32; 3],
-	info: [Info; DETECT_SIZE as usize],
+	info: Box<[Info]>,
 }
 
 /// Where [`Tonality::get_info`] reads next, which the encoder rewinds to read a multi-frame
@@ -164,44 +165,36 @@ pub(crate) struct ReadPosition {
 
 impl Tonality {
 	/// `tonality_analysis_init` for input at `rate` Hz.
-	pub fn new(rate: i32) -> Self {
-		Self {
+	pub fn new(rate: i32) -> Result<Self, crate::safe::Error> {
+		use crate::safe::heap_array;
+		Ok(Self {
 			rate,
-			angle: [0.0; 240],
-			d_angle: [0.0; 240],
-			d2_angle: [0.0; 240],
-			inmem: [0.0; ANALYSIS_BUF_SIZE],
-			mem_fill: 0,
-			prev_band_tonality: [0.0; NB_TBANDS],
-			prev_tonality: 0.0,
-			prev_bandwidth: 0,
-			e: [[0.0; NB_TBANDS]; NB_FRAMES],
-			log_e: [[0.0; NB_TBANDS]; NB_FRAMES],
-			low_e: [0.0; NB_TBANDS],
-			high_e: [0.0; NB_TBANDS],
-			mean_e: [0.0; NB_TBANDS + 1],
-			mem: [0.0; 32],
-			cmean: [0.0; 8],
-			std: [0.0; 9],
-			e_tracker: 0.0,
-			low_e_count: 0.0,
-			e_count: 0,
-			count: 0,
-			analysis_offset: 0,
-			write_pos: 0,
-			read_pos: 0,
-			read_subframe: 0,
-			hp_ener_accum: 0.0,
-			initialized: false,
-			rnn_state: [0.0; MAX_NEURONS],
-			downmix_state: [0.0; 3],
-			info: [Info::default(); DETECT_SIZE as usize],
-		}
+			angle: heap_array::<_, 240>(|| 0.0)?,
+			d_angle: heap_array::<_, 240>(|| 0.0)?,
+			d2_angle: heap_array::<_, 240>(|| 0.0)?,
+			inmem: heap_array::<_, ANALYSIS_BUF_SIZE>(|| 0.0)?,
+			info: heap_array::<_, { DETECT_SIZE as usize }>(Info::default)?,
+			..Self::default()
+		})
 	}
 
 	/// `tonality_analysis_reset`: forget everything, as at a discontinuity.
 	pub fn reset(&mut self) {
-		*self = Self::new(self.rate);
+		use std::mem::take;
+		self.angle.fill(0.0);
+		self.d_angle.fill(0.0);
+		self.d2_angle.fill(0.0);
+		self.inmem.fill(0.0);
+		self.info.fill(Info::default());
+		*self = Self {
+			rate: self.rate,
+			angle: take(&mut self.angle),
+			d_angle: take(&mut self.d_angle),
+			d2_angle: take(&mut self.d2_angle),
+			inmem: take(&mut self.inmem),
+			info: take(&mut self.info),
+			..Self::default()
+		};
 	}
 
 	/// Whether any analysis ran since the last reset.
@@ -496,6 +489,10 @@ impl Tonality {
 			return;
 		}
 
+		// Check the heap slice lengths once so the phase loop can vectorize.
+		let angle_history = &mut self.angle[..N2];
+		let d_angle_history = &mut self.d_angle[..N2];
+		let d2_angle_history = &mut self.d2_angle[..N2];
 		let mut tonality = [0.0f32; 240];
 		let mut noisiness = [0.0f32; 240];
 		let mut tonality2 = [0.0f32; 240];
@@ -506,8 +503,8 @@ impl Tonality {
 			let x2i = out[N - i].r - out[i].r;
 
 			let angle = half_over_pi * fast_atan2f(x1i, x1r);
-			let d_angle = angle - self.angle[i];
-			let d2_angle = d_angle - self.d_angle[i];
+			let d_angle = angle - angle_history[i];
+			let d2_angle = d_angle - d_angle_history[i];
 
 			let angle2 = half_over_pi * fast_atan2f(x2i, x2r);
 			let d_angle2 = angle2 - angle;
@@ -523,15 +520,15 @@ impl Tonality {
 			mod2 *= mod2;
 			mod2 *= mod2;
 
-			let avg_mod = 0.25 * (self.d2_angle[i] + mod1 + 2.0 * mod2);
+			let avg_mod = 0.25 * (d2_angle_history[i] + mod1 + 2.0 * mod2);
 			// This adds 2 frames of delay to the detection.
 			tonality[i] = 1.0 / (1.0 + 40.0 * 16.0 * pi4 * avg_mod) - 0.015;
 			// No delay, but less reliable.
 			tonality2[i] = 1.0 / (1.0 + 40.0 * 16.0 * pi4 * mod2) - 0.015;
 
-			self.angle[i] = angle2;
-			self.d_angle[i] = d_angle2;
-			self.d2_angle[i] = mod2;
+			angle_history[i] = angle2;
+			d_angle_history[i] = d_angle2;
+			d2_angle_history[i] = mod2;
 		}
 		for i in 2..N2 - 1 {
 			let tt = min(tonality2[i], max(tonality2[i - 1], tonality2[i + 1]));

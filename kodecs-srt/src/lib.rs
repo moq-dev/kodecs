@@ -27,9 +27,10 @@
 //!   control.
 //! - refuses key material it can't use with libsrt's reason, where upstream panicked: keys
 //!   for a listener without a passphrase, none for one with, or a response in place of a
-//!   request. A listener keys at the caller's size, as libsrt's responder does, and a key
-//!   refresh must keep the connection's salt and size, so it never derives the passphrase
-//!   key again. Keys are wrapped with RustCrypto's `aes-kw` instead of a port of OpenSSL's.
+//!   request. A listener accepts the caller's key size only if it meets the listener's
+//!   configured minimum. A key refresh must keep the connection's salt and key size, so it
+//!   never derives the passphrase key again. Keys are wrapped with RustCrypto's `aes-kw`
+//!   instead of a port of OpenSSL's.
 //! - parses every field as hostile: no panics on short, unknown, or contradictory input,
 //!   and work bounded by the buffers rather than by what a peer names. Unknown control
 //!   types, extensions, and post-handshake SRT control packets are errors or ignored;

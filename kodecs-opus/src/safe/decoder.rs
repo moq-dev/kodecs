@@ -38,7 +38,7 @@ impl Stream {
 			clip_memory: [0.0; 2],
 			rate,
 			celt,
-			silk: silk::Decoder::new(),
+			silk: silk::Decoder::new()?,
 			silk_control: silk::Control {
 				api_channels: channels,
 				api_rate: rate as i32,

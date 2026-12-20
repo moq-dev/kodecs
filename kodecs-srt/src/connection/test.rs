@@ -1,6 +1,6 @@
 use assert_matches::assert_matches;
 
-use Action::*;
+use Action::{ReleaseData, SendPacket, WaitForData};
 use ControlTypes::*;
 use Packet::*;
 
@@ -220,6 +220,7 @@ fn idle_ends_network_input_while_local_playout_drains() {
 		let idle = now.saturating_add(config.settings.peer_idle_timeout);
 		let mut c = DuplexConnection::new(config);
 		c.handle_packet_input(now, Ok(media(SeqNumber(0), b"final")));
+		assert_eq!(c.close_cause(), None);
 		if shutdown {
 			c.handle_packet_input(
 				now,
@@ -233,7 +234,10 @@ fn idle_ends_network_input_while_local_playout_drains() {
 				)),
 			);
 		}
+		assert_eq!(c.close_cause(), shutdown.then_some(Close::Shutdown));
 		c.check_timers(idle);
+		let cause = if shutdown { Close::Shutdown } else { Close::PeerIdle };
+		assert_eq!(c.close_cause(), Some(cause));
 		c.handle_packet_input(idle, Ok(media(SeqNumber(1), b"expired")));
 		assert_eq!(c.statistics().rx_unique_data, 1);
 		let release = now.saturating_add(latency);
@@ -241,7 +245,36 @@ fn idle_ends_network_input_while_local_playout_drains() {
 		assert!(c.next_data(idle).is_none());
 		assert_eq!(c.next_data(release).unwrap().1, &b"final"[..]);
 		assert!(c.should_close(release));
+		assert_eq!(c.close_cause(), Some(cause));
 	}
+}
+
+#[test]
+fn local_close_survives_peer_idle_during_flush() {
+	let now = Instant::ZERO;
+	let mut c = DuplexConnection::new(new_connection(now));
+	c.handle_data_input(now, Some((now, Bytes::from_static(b"pending"))));
+	c.handle_input(now, Input::Data(None));
+	assert!(c.is_open());
+	assert_eq!(c.close_cause(), Some(Close::Local));
+	let idle = now.saturating_add(c.settings().peer_idle_timeout);
+	c.check_timers(idle);
+	assert!(c.should_close(idle));
+	assert_eq!(c.close_cause(), Some(Close::Local));
+}
+
+#[test]
+fn socket_error_and_abort_have_distinct_causes() {
+	let now = Instant::ZERO;
+	let mut c = DuplexConnection::new(new_connection(now));
+	let error = ReceivePacketError::Io(io::ErrorKind::ConnectionReset.into());
+	assert_eq!(c.handle_input(now, Input::Packet(Err(error))), Action::Close);
+	assert_eq!(c.close_cause(), Some(Close::Socket));
+
+	let mut c = DuplexConnection::new(new_connection(now));
+	c.abort(now);
+	assert!(!c.is_open());
+	assert_eq!(c.close_cause(), Some(Close::Aborted));
 }
 
 #[test]
@@ -315,7 +348,7 @@ fn input_data_close() {
 			_
 		))
 	);
-	assert_eq!(connection.handle_input(now, Input::Timer), Close);
+	assert_eq!(connection.handle_input(now, Input::Timer), Action::Close);
 }
 
 /// Opens a sender and sends `count` empty payloads, numbered from 2.
@@ -559,6 +592,135 @@ fn a_retransmission_timeout_wakes_the_driver() {
 	);
 }
 
+/// Flush all packets with a full ACK that updates the RTT while closing.
+fn acknowledged_tail(mut config: Connection, start: Instant, origins: &[Instant]) -> (DuplexConnection, Instant) {
+	config.settings.peer_too_late_packet_drop = false;
+	let mut c = DuplexConnection::new(config);
+	for &origin in origins {
+		c.handle_data_input(start, Some((origin, Bytes::from_static(b"tail"))));
+	}
+	c.handle_data_input(start, None);
+	let mut sent = start;
+	for _ in origins {
+		sent = sent.saturating_add(SND);
+		assert_matches!(c.handle_input(sent, Input::Timer), SendPacket((Data(_), _)));
+	}
+	let ack = full_ack(origins.len() as u32, 40 * MILLIS, FullAckSeqNumber::INITIAL);
+	assert_matches!(
+		c.handle_input(sent, Input::Packet(Ok((ack, remote_addr())))),
+		SendPacket((
+			Control(ControlPacket {
+				control_type: Ack2(_),
+				..
+			}),
+			_
+		))
+	);
+	(c, sent)
+}
+
+#[test]
+fn encrypted_listener_allows_for_response_preparation() {
+	let verdict = Instant::from_elapsed(3 * TSBPD);
+	let mut config = new_connection(verdict);
+	config.cipher = crate::fuzz::open_connection(Some(MediaDirection::Send), config.settings.init_seq_num).cipher;
+	config.handshake = super::Handshake::Listener(
+		Box::new(KeepAlive),
+		crate::protocol::handshake::ResponseDelay::Preparing(verdict),
+	);
+	let sent = verdict.saturating_add(30 * MILLIS);
+	// The peer anchors our verdict timestamp at receipt, before adding the normal margin.
+	assert_shutdown_at(
+		config,
+		sent,
+		&[sent],
+		sent.saturating_add(TSBPD + 30 * MILLIS + 25 * MILLIS),
+	);
+}
+
+fn assert_shutdown_at(config: Connection, start: Instant, origins: &[Instant], expected: Instant) {
+	let (mut c, mut now) = acknowledged_tail(config, start, origins);
+	loop {
+		match c.handle_input(now, Input::Timer) {
+			WaitForData(wait) => {
+				assert!(!wait.is_zero(), "spun at {now:?}");
+				now = now.saturating_add(wait);
+				assert!(now <= expected);
+			}
+			SendPacket((
+				Control(ControlPacket {
+					control_type: KeepAlive,
+					..
+				}),
+				_,
+			)) => {}
+			SendPacket((
+				Control(ControlPacket {
+					control_type: Shutdown, ..
+				}),
+				_,
+			)) => break,
+			action => panic!("{action:?} before shutdown"),
+		}
+	}
+	assert_eq!(now, expected, "origins {origins:?}");
+}
+
+#[test]
+fn shutdown_waits_for_playout_but_never_past_drain() {
+	let start = Instant::from_elapsed(3 * TSBPD);
+	// A fresh packet needs the negotiated latency, half the updated RTT and 5 ms of clock drift.
+	let playout = start.saturating_add(TSBPD + 25 * MILLIS);
+	let future = start.saturating_add(10 * TSBPD);
+	for (origins, expected) in [
+		(&[start][..], playout),
+		// An older final message must not cut short the preceding packet's playout.
+		(&[start, Instant::ZERO], playout),
+		(&[Instant::ZERO, start], playout),
+		(&[future], start.saturating_add(2 * TSBPD)),
+		(&[future, start], start.saturating_add(2 * TSBPD)),
+		(&[Instant::ZERO], start.saturating_add(SND)),
+	] {
+		assert_shutdown_at(new_connection(start), start, origins, expected);
+	}
+}
+
+#[test]
+fn shutdown_without_media_is_immediate() {
+	let now = Instant::ZERO;
+	let mut c = DuplexConnection::new(new_connection(now));
+	assert_matches!(
+		c.handle_input(now, Input::Data(None)),
+		SendPacket((
+			Control(ControlPacket {
+				control_type: Shutdown,
+				..
+			}),
+			_
+		))
+	);
+}
+
+#[test]
+fn peer_close_preempts_the_playout_hold() {
+	let start = Instant::ZERO;
+	for idle in [false, true] {
+		let (mut c, now) = acknowledged_tail(new_connection(start), start, &[start]);
+		assert_matches!(c.handle_input(now, Input::Timer), WaitForData(_));
+		if idle {
+			c.on_peer_idle_timeout(now);
+		} else {
+			let shutdown = Control(ControlPacket {
+				timestamp: TimeStamp::MIN,
+				dest_sockid: local_sockid(),
+				control_type: Shutdown,
+			});
+			c.handle_packet_input(now, Ok((shutdown, remote_addr())));
+		}
+		assert!(c.should_close(now));
+	}
+}
+
 /// A closing sender whose last packet is never acknowledged shuts down at its drain deadline,
 /// and polling at that exact instant does it, waking for nothing in between but its own timers.
 #[test]
@@ -593,7 +755,7 @@ fn shutdown_fires_at_its_deadline() {
 	assert_eq!(now, deadline);
 	// Retransmission timeouts back off and a keepalive goes out each second.
 	assert!(wakes < 20, "woke {wakes} times");
-	assert_eq!(c.handle_input(now, Input::Timer), Close);
+	assert_eq!(c.handle_input(now, Input::Timer), Action::Close);
 }
 
 /// A driver that only calls `check_timers` sleeps between deadlines on a quiet link, and
@@ -666,7 +828,7 @@ fn closing_after_receiving_awaits_no_ack2() {
 	let mut released = false;
 	loop {
 		match c.handle_input(now, input) {
-			Close => break,
+			Action::Close => break,
 			ReleaseData(_) => {
 				released = true;
 				input = Input::DataReleased;
