@@ -6,6 +6,22 @@ use tracing::info;
 
 use crate::settings::SocketId;
 
+/// The first event that started closing a connection. Later events never replace it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[non_exhaustive]
+pub enum Close {
+	/// The peer sent a SHUTDOWN packet.
+	Shutdown,
+	/// The peer idle timeout expired.
+	PeerIdle,
+	/// The application ended its outgoing data stream.
+	Local,
+	/// The driver reported a socket I/O error.
+	Socket,
+	/// A local abort or fatal protocol error stopped the connection.
+	Aborted,
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 enum LinkStatus {
 	Open,
@@ -30,6 +46,7 @@ enum ReceiverStatus {
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) struct ConnectionStatus {
+	cause: Option<Close>,
 	connection: LinkStatus,
 	sender: SenderStatus,
 	receiver: ReceiverStatus,
@@ -43,6 +60,7 @@ impl ConnectionStatus {
 
 	pub(super) fn with_timeouts(flush_timeout: Duration, receive_timeout: Duration) -> Self {
 		Self {
+			cause: None,
 			connection: LinkStatus::Open,
 			receiver: ReceiverStatus::Open(receive_timeout),
 			sender: SenderStatus::Open(flush_timeout),
@@ -51,6 +69,10 @@ impl ConnectionStatus {
 
 	pub(crate) fn is_open(&self) -> bool {
 		!self.is_closed()
+	}
+
+	pub(super) fn close_cause(&self) -> Option<Close> {
+		self.cause
 	}
 
 	pub(crate) fn is_closed(&self) -> bool {
@@ -95,21 +117,27 @@ impl ConnectionStatus {
 
 	pub(crate) fn on_data_stream_closed(&mut self, now: Instant) {
 		if let SenderStatus::Open(timeout) = self.sender {
+			self.cause.get_or_insert(Close::Local);
 			info!("data stream closed, sender is in shutdown");
 			self.sender = SenderStatus::Shutdown(now.saturating_add(timeout));
 		}
 	}
 
 	pub(crate) fn on_socket_closed(&mut self, now: Instant) {
+		self.drain_receiver(now, Close::Socket);
+	}
+
+	fn drain_receiver(&mut self, now: Instant, cause: Close) {
 		if let ReceiverStatus::Open(timeout) = self.receiver {
-			info!("socket closed, receiver is draining");
+			self.cause.get_or_insert(cause);
+			info!(?cause, "receiver is draining");
 			self.receiver = ReceiverStatus::Drain(now.saturating_add(timeout));
 		}
 	}
 
 	/// Stop network I/O while media already owned by the receiver drains.
 	pub(crate) fn peer_idle(&mut self, now: Instant) {
-		self.on_socket_closed(now);
+		self.drain_receiver(now, Close::PeerIdle);
 		self.sender = SenderStatus::Closed;
 		self.connection = match self.receiver {
 			ReceiverStatus::Open(_) => LinkStatus::Open,
@@ -126,6 +154,7 @@ impl ConnectionStatus {
 	}
 
 	pub(crate) fn close(&mut self) {
+		self.cause.get_or_insert(Close::Aborted);
 		self.connection = LinkStatus::Closed;
 		self.sender = SenderStatus::Closed;
 		self.receiver = ReceiverStatus::Closed;
@@ -133,6 +162,7 @@ impl ConnectionStatus {
 
 	pub(crate) fn handle_shutdown_packet(&mut self, now: Instant, log_sockid: SocketId) {
 		if let ReceiverStatus::Open(timeout) = self.receiver {
+			self.cause.get_or_insert(Close::Shutdown);
 			info!(socket_id = ?log_sockid, ?timeout, "received shutdown packet, draining");
 			self.receiver = ReceiverStatus::Drain(now.saturating_add(timeout));
 		}

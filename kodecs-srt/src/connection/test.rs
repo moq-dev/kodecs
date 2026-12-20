@@ -1,6 +1,6 @@
 use assert_matches::assert_matches;
 
-use Action::*;
+use Action::{ReleaseData, SendPacket, WaitForData};
 use ControlTypes::*;
 use Packet::*;
 
@@ -220,6 +220,7 @@ fn idle_ends_network_input_while_local_playout_drains() {
 		let idle = now.saturating_add(config.settings.peer_idle_timeout);
 		let mut c = DuplexConnection::new(config);
 		c.handle_packet_input(now, Ok(media(SeqNumber(0), b"final")));
+		assert_eq!(c.close_cause(), None);
 		if shutdown {
 			c.handle_packet_input(
 				now,
@@ -233,7 +234,10 @@ fn idle_ends_network_input_while_local_playout_drains() {
 				)),
 			);
 		}
+		assert_eq!(c.close_cause(), shutdown.then_some(Close::Shutdown));
 		c.check_timers(idle);
+		let cause = if shutdown { Close::Shutdown } else { Close::PeerIdle };
+		assert_eq!(c.close_cause(), Some(cause));
 		c.handle_packet_input(idle, Ok(media(SeqNumber(1), b"expired")));
 		assert_eq!(c.statistics().rx_unique_data, 1);
 		let release = now.saturating_add(latency);
@@ -241,7 +245,36 @@ fn idle_ends_network_input_while_local_playout_drains() {
 		assert!(c.next_data(idle).is_none());
 		assert_eq!(c.next_data(release).unwrap().1, &b"final"[..]);
 		assert!(c.should_close(release));
+		assert_eq!(c.close_cause(), Some(cause));
 	}
+}
+
+#[test]
+fn local_close_survives_peer_idle_during_flush() {
+	let now = Instant::ZERO;
+	let mut c = DuplexConnection::new(new_connection(now));
+	c.handle_data_input(now, Some((now, Bytes::from_static(b"pending"))));
+	c.handle_input(now, Input::Data(None));
+	assert!(c.is_open());
+	assert_eq!(c.close_cause(), Some(Close::Local));
+	let idle = now.saturating_add(c.settings().peer_idle_timeout);
+	c.check_timers(idle);
+	assert!(c.should_close(idle));
+	assert_eq!(c.close_cause(), Some(Close::Local));
+}
+
+#[test]
+fn socket_error_and_abort_have_distinct_causes() {
+	let now = Instant::ZERO;
+	let mut c = DuplexConnection::new(new_connection(now));
+	let error = ReceivePacketError::Io(io::ErrorKind::ConnectionReset.into());
+	assert_eq!(c.handle_input(now, Input::Packet(Err(error))), Action::Close);
+	assert_eq!(c.close_cause(), Some(Close::Socket));
+
+	let mut c = DuplexConnection::new(new_connection(now));
+	c.abort(now);
+	assert!(!c.is_open());
+	assert_eq!(c.close_cause(), Some(Close::Aborted));
 }
 
 #[test]
@@ -315,7 +348,7 @@ fn input_data_close() {
 			_
 		))
 	);
-	assert_eq!(connection.handle_input(now, Input::Timer), Close);
+	assert_eq!(connection.handle_input(now, Input::Timer), Action::Close);
 }
 
 /// Opens a sender and sends `count` empty payloads, numbered from 2.
@@ -593,7 +626,7 @@ fn shutdown_fires_at_its_deadline() {
 	assert_eq!(now, deadline);
 	// Retransmission timeouts back off and a keepalive goes out each second.
 	assert!(wakes < 20, "woke {wakes} times");
-	assert_eq!(c.handle_input(now, Input::Timer), Close);
+	assert_eq!(c.handle_input(now, Input::Timer), Action::Close);
 }
 
 /// A driver that only calls `check_timers` sleeps between deadlines on a quiet link, and
@@ -666,7 +699,7 @@ fn closing_after_receiving_awaits_no_ack2() {
 	let mut released = false;
 	loop {
 		match c.handle_input(now, input) {
-			Close => break,
+			Action::Close => break,
 			ReleaseData(_) => {
 				released = true;
 				input = Input::DataReleased;

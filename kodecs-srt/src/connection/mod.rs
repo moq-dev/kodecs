@@ -1,5 +1,6 @@
 mod status;
-pub(crate) use status::*;
+pub use status::Close;
+pub(crate) use status::ConnectionStatus;
 
 use std::{
 	convert::TryFrom,
@@ -248,6 +249,14 @@ impl DuplexConnection {
 	/// Whether the protocol is still active, including while draining. Queued packets may outlive it.
 	pub fn is_open(&self) -> bool {
 		self.status.is_open()
+	}
+
+	/// The first event that started closing the connection, or `None` before shutdown begins.
+	///
+	/// The cause stays the same while draining and after close. For example, a peer
+	/// idle timeout during a local shutdown leaves the cause as [`Close::Local`].
+	pub fn close_cause(&self) -> Option<Close> {
+		self.status.close_cause()
 	}
 
 	/// Return the parameters used to initialize this connection.

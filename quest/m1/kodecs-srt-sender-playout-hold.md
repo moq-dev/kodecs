@@ -77,7 +77,3 @@ whereas `kodecs-srt`'s own receiver drains on `SHUTDOWN`).
 ## Closes
 
 - [#357](https://github.com/moq-dev/kodecs/issues/357)
-
-## Related
-
-- [Report why a kodecs-srt connection closed](/quest/m1/kodecs-srt-close-cause.md) - also updates `ConnectionStatus` and `status/model.rs`
