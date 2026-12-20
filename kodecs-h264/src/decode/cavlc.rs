@@ -34,34 +34,79 @@ impl Block {
 	}
 }
 
+#[cfg(test)]
+mod test;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy)]
+struct Table {
+	codes: &'static [(u8, u8)],
+	first: [u8; 256],
+}
+
+/// Start at the first code compatible with the next byte. Short codes own every
+/// suffix of their prefix. Longer codes can share a byte, so fill backwards.
+const fn indexed<const ROWS: usize, const N: usize>(rows: &'static [[(u8, u8); N]; ROWS]) -> [Table; ROWS] {
+	assert!(N <= u8::MAX as usize);
+	let mut tables = [Table {
+		codes: &[],
+		first: [N as u8; 256],
+	}; ROWS];
+	let mut row = 0;
+	while row < ROWS {
+		tables[row].codes = &rows[row];
+		let mut i = N;
+		while i > 0 {
+			i -= 1;
+			let (code, len) = rows[row][i];
+			if len == 0 {
+				continue;
+			}
+			let start = (code as usize) << (16 - len);
+			let end = start + (1 << (16 - len));
+			let mut byte = start >> 8;
+			while byte <= (end - 1) >> 8 {
+				tables[row].first[byte] = i as u8;
+				byte += 1;
+			}
+		}
+		row += 1;
+	}
+	tables
+}
+
 // The tables, opaque to the proofs beyond their sizes.
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus_spec(t => requires class < 5, ensures t.len() == 68,))]
-fn coeff_token(class: usize) -> &'static [(u8, u8)] {
-	&COEFF_TOKEN[class]
+#[cfg_attr(verus_keep_ghost, verus_spec(t => requires class < 5, ensures t.codes.len() == 68,))]
+fn coeff_token(class: usize) -> &'static Table {
+	static TABLES: [Table; 5] = indexed(&COEFF_TOKEN);
+	&TABLES[class]
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus_spec(t => requires 1 <= total < 16, ensures t.len() == 16,))]
-fn total_zeros(total: usize) -> &'static [(u8, u8)] {
-	&TOTAL_ZEROS[total]
+#[cfg_attr(verus_keep_ghost, verus_spec(t => requires 1 <= total < 16, ensures t.codes.len() == 16,))]
+fn total_zeros(total: usize) -> &'static Table {
+	static TABLES: [Table; 16] = indexed(&TOTAL_ZEROS);
+	&TABLES[total]
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus_spec(t => requires 1 <= total < 4, ensures t.len() == 4,))]
-fn total_zeros_dc(total: usize) -> &'static [(u8, u8)] {
-	&TOTAL_ZEROS_DC[total]
+#[cfg_attr(verus_keep_ghost, verus_spec(t => requires 1 <= total < 4, ensures t.codes.len() == 4,))]
+fn total_zeros_dc(total: usize) -> &'static Table {
+	static TABLES: [Table; 4] = indexed(&TOTAL_ZEROS_DC);
+	&TABLES[total]
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus_spec(t => requires 1 <= zeros_left < 8, ensures t.len() == 15,))]
-fn run_before(zeros_left: usize) -> &'static [(u8, u8)] {
-	&RUN_BEFORE[zeros_left]
+#[cfg_attr(verus_keep_ghost, verus_spec(t => requires 1 <= zeros_left < 8, ensures t.codes.len() == 15,))]
+fn run_before(zeros_left: usize) -> &'static Table {
+	static TABLES: [Table; 8] = indexed(&RUN_BEFORE);
+	&TABLES[zeros_left]
 }
 
 /// Reads the code of `table` the next bits hold, returning its index: each entry is a (code,
@@ -72,19 +117,19 @@ fn run_before(zeros_left: usize) -> &'static [(u8, u8)] {
 		old(r).wf(),
 	ensures
 		final(r).wf(),
-		res matches Ok(i) ==> i < table.len(),
+		res matches Ok(i) ==> i < table.codes.len(),
 ))]
-fn vlc(r: &mut BitReader, table: &[(u8, u8)]) -> Result<usize, Error> {
+fn vlc(r: &mut BitReader, table: &Table) -> Result<usize, Error> {
 	let bits = r.peek_bits(16);
-	let mut i = 0;
+	let byte = (bits >> 8) as u8;
+	let mut i = table.first[byte as usize] as usize;
 	#[cfg_attr(verus_keep_ghost, verus_spec(
 		invariant
 			r.wf(),
-			i <= table.len(),
-		decreases table.len() - i,
+		decreases table.codes.len() - i,
 	))]
-	while i < table.len() {
-		let (code, len) = table[i];
+	while i < table.codes.len() {
+		let (code, len) = table.codes[i];
 		if 0 < len && len <= 16 && bits >> (16 - len as u32) == code as u32 {
 			r.skip_bits(len as usize)?;
 			return Ok(i);

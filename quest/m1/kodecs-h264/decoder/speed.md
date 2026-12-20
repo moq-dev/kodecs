@@ -86,10 +86,13 @@ keeps output bit-exact and every proof passing, and reports its effect.
   prediction 8.9% and the 4x4 inverse transform and add 6.4%.
 - Profile-driven order next, landing each measured step separately and
   re-profiling before moving on:
-  1. CAVLC linear VLC lookup (`cavlc::vlc`) on Baseline clips if the remaining
-     scan cost warrants a table. Updating the proof obligations of already-verified functions
-     in `kodecs-h264/src/decode/cavlc.rs` stays within the Verus freeze; keep
-     `just verify` passing.
+  1. ✅ [Indexing CAVLC codes by their first byte](https://github.com/moq-dev/kodecs/pull/423)
+     cut simulated cycles on x86_64 x264 Baseline 720p by 2.0% on camera and
+     5.9–6.1% on screen, whole and packetized. On whole clips, `cavlc::vlc`
+     fell from 4.85% to 2.89% of cycles on camera and from 10.93% to 4.95% on
+     screen. In five alternating pairs, median screen decode time fell 8.1%
+     whole and 9.0% packetized. Camera timings were noisy. Deblocking including
+     inlined filters now takes 25.9% on whole camera Baseline.
   2. Hot kernels: prefer safe SIMD / vectorized Rust where possible, measuring
      byte-wise NEON or AVX2 against portable Rust for deblocking, chroma motion
      compensation, CABAC residual decoding, and the 4x4 inverse
