@@ -152,8 +152,8 @@
             ++ extraPackages
           );
 
-        # The above plus the OpenH264 kodecs-h264-reference loads at runtime, kept out of every
-        # other shell so only the jobs that run the crate build OpenH264, which no binary cache holds.
+        # Only jobs that run kodecs-h264-reference need OpenH264 at runtime.
+        # Keep it out of the compile-only shell even when the Linux cache has it.
         reference-shell =
           extraPackages:
           (reference-build-shell extraPackages).overrideAttrs (old: {
