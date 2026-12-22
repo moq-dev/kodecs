@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.6.0...kodecs-srt-v0.6.1) - 2026-12-22
+
+### Fixed
+
+- *(kodecs-srt)* expire callers from a deadline queue and answer only for losses a peer can miss ([#434](https://github.com/moq-dev/kodecs/pull/434))
+
+### Other
+
+- audit media invariants and extend Opus i16 and SRT repair fuzzing ([#416](https://github.com/moq-dev/kodecs/pull/416))
+
 ## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.5.1...kodecs-srt-v0.6.0) - 2026-12-20
 
 ### Added

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.4.1...kodecs-rtmp-v0.4.2) - 2026-12-22
+
+### Fixed
+
+- *(kodecs-rtmp)* keep the session on an unknown User Control event ([#429](https://github.com/moq-dev/kodecs/pull/429))
+
 ## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.4.0...kodecs-rtmp-v0.4.1) - 2026-12-20
 
 ### Other

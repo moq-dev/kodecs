@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.5.2...kodecs-h264-v0.5.3) - 2026-12-22
+
+### Other
+
+- *(h264)* index CAVLC codes by their first eight bits ([#423](https://github.com/moq-dev/kodecs/pull/423))
+- *(h264)* reuse macroblock payloads in CAVLC and CABAC ([#418](https://github.com/moq-dev/kodecs/pull/418))
+- *(h264)* share motion comparisons across uniform deblocking edges ([#413](https://github.com/moq-dev/kodecs/pull/413))
+
 ## [0.5.2](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.5.1...kodecs-h264-v0.5.2) - 2026-12-20
 
 ### Added
