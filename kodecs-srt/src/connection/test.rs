@@ -244,6 +244,36 @@ fn idle_ends_network_input_while_local_playout_drains() {
 	}
 }
 
+/// A peer that went silent can't fill its losses, so they don't hold the drain open.
+#[test]
+fn a_silent_peer_leaves_only_deliverable_media_to_drain() {
+	let now = Instant::ZERO;
+	let latency = Duration::from_secs(8);
+	for late_drop in [false, true] {
+		let mut config = new_connection(now);
+		config.settings.recv_tsbpd_latency = latency;
+		config.settings.too_late_packet_drop = late_drop;
+		let idle = now.saturating_add(config.settings.peer_idle_timeout);
+		let mut c = DuplexConnection::new(config);
+		c.handle_packet_input(now, Ok(media(SeqNumber(0), b"whole")));
+		// Packet 1 is lost, and packet 2 starts a message that never ends.
+		let (Data(mut unfinished), from) = media(SeqNumber(2), b"unfinished") else {
+			unreachable!()
+		};
+		unfinished.message_loc = PacketLocation::FIRST;
+		unfinished.timestamp = TimeStamp::MIN + latency * 100;
+		c.handle_packet_input(now, Ok((Data(unfinished), from)));
+
+		c.check_timers(idle);
+		assert_eq!(c.statistics().rx_dropped_data, 2);
+		let release = now.saturating_add(latency);
+		assert_eq!(c.next_timer(idle, true), release);
+		assert_eq!(c.next_data(release).unwrap().1, &b"whole"[..]);
+		assert!(c.next_data(release).is_none());
+		assert!(c.should_close(release));
+	}
+}
+
 #[test]
 fn input_data_close() {
 	let start = Instant::ZERO;

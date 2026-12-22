@@ -31,7 +31,8 @@
 //!   refresh must keep the connection's salt and size, so it never derives the passphrase
 //!   key again. Keys are wrapped with RustCrypto's `aes-kw` instead of a port of OpenSSL's.
 //! - parses every field as hostile: no panics on short, unknown, or contradictory input,
-//!   and work bounded by the buffers rather than by what a peer names. Unknown control
+//!   work bounded by the buffers rather than by what a peer names, and a receive buffer that
+//!   holds what arrived rather than what its sequence numbers span. Unknown control
 //!   types, extensions, and post-handshake SRT control packets are errors or ignored;
 //!   NAK and drop-request ranges cost at most the buffer, whatever their span or order.
 //! - answers inductions statelessly with keyed SYN cookies and expires silent sessions,

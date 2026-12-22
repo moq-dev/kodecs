@@ -259,7 +259,7 @@ fn push_packet_multi_packet_message_ready() {
 		Ok(Some((start, b"helloyasnas"[..].into())))
 	);
 
-	assert_eq!(buf.buffer.len(), 0);
+	assert!(buf.is_drained());
 }
 
 #[test]
@@ -847,5 +847,164 @@ fn resync_skips_partial_message_without_delaying_the_next() {
 		assert_eq!(buf.pop_next_message(start), Ok(Some((start, basic_pack().payload))));
 		assert_eq!(buf.permanent_drops(), 20 + fragments.len() as u64);
 		buf.assert_bounded();
+	}
+}
+
+/// The window a peer's sequence numbers span costs nothing until packets fill it.
+#[test]
+fn memory_follows_what_arrived() {
+	let start = Instant::ZERO;
+	let mut buf = ReceiveBuffer::new(start, Duration::from_secs(1), true, SeqNumber(0), PacketCount(8192));
+	assert_eq!(buf.received.capacity(), 0);
+	let far = DataPacket {
+		seq_number: SeqNumber(8000),
+		..basic_pack()
+	};
+	buf.push_packet(start, far).unwrap();
+	assert_eq!(buf.buffer_available(), 8192 - 8001);
+	assert_eq!((buf.received.len(), buf.lost.len()), (1, 1));
+	assert!(buf.received.capacity() < 16);
+}
+
+/// Once nothing more can arrive, only what is still deliverable waits for its time.
+#[test]
+fn finishing_keeps_only_deliverable_messages() {
+	use PacketLocation as Loc;
+	let start = Instant::ZERO;
+	let release = Duration::from_secs(1);
+	let run = |late_drop: bool, packets: &[(u32, Loc)]| {
+		let mut buf = ReceiveBuffer::new(start, release, late_drop, SeqNumber(0), PacketCount(64));
+		for &(seq, message_loc) in packets {
+			let data = DataPacket {
+				seq_number: SeqNumber(seq),
+				message_loc,
+				payload: Bytes::from(vec![seq as u8]),
+				..basic_pack()
+			};
+			buf.push_packet(start, data).unwrap();
+		}
+		buf.finish();
+		buf.assert_bounded();
+		assert!(!buf.has_loss());
+		assert_eq!(buf.pop_next_message(start), Ok(None));
+		let mut messages = Vec::new();
+		while let Some((_, message)) = buf.pop_next_message(start.saturating_add(release)).unwrap() {
+			messages.push(message.to_vec());
+		}
+		assert!(buf.is_drained(), "{buf:?}");
+		(messages, buf.permanent_drops())
+	};
+
+	// 1 and 2 are lost, and 4 is a message whose end never came.
+	let packets = [(0, Loc::ONLY), (3, Loc::ONLY), (4, Loc::FIRST)];
+	assert_eq!(run(true, &packets), (vec![vec![0], vec![3]], 3));
+	// Playout may not skip a loss without late drop, so 3 can't be delivered either.
+	assert_eq!(run(false, &packets), (vec![vec![0]], 4));
+
+	// 2 is lost out of the message from 1 to 3.
+	let packets = [(0, Loc::ONLY), (1, Loc::FIRST), (3, Loc::LAST), (4, Loc::ONLY)];
+	assert_eq!(run(true, &packets), (vec![vec![0], vec![4]], 3));
+	assert_eq!(run(false, &packets), (vec![vec![0]], 4));
+
+	// Nothing can be delivered.
+	assert_eq!(run(true, &[(5, Loc::FIRST)]), (vec![], 6));
+	assert_eq!(run(false, &[(5, Loc::ONLY)]), (vec![], 6));
+}
+
+mod slots {
+	use proptest::prelude::*;
+
+	use super::*;
+
+	#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+	enum Slot {
+		Lost,
+		Received,
+		Dropped,
+	}
+
+	#[derive(Clone, Debug)]
+	enum Op {
+		Push(u32),
+		Drop(i32, u32),
+	}
+
+	const WINDOW: u32 = 24;
+
+	fn op() -> impl Strategy<Value = Op> {
+		prop_oneof![
+			3 => (0..WINDOW + 4).prop_map(Op::Push),
+			1 => (-3..WINDOW as i32, 0..10u32).prop_map(|(from, len)| Op::Drop(from, len)),
+		]
+	}
+
+	proptest! {
+		/// The buffer agrees with one slot per sequence number on what is missing, whatever
+		/// arrives or is dropped in whatever order, and across the wrap.
+		#[test]
+		fn runs_match_one_slot_per_packet(
+			wrap in 0..WINDOW,
+			ops in prop::collection::vec(op(), 0..60),
+		) {
+			let now = Instant::ZERO;
+			let base = SeqNumber(SeqNumber::MAX - 1) - wrap;
+			let mut buf = ReceiveBuffer::new(now, Duration::from_secs(1), true, base, PacketCount(WINDOW.into()));
+			// The slots from `base`, and how many at the front are gone.
+			let mut slots: Vec<Slot> = Vec::new();
+			let mut gone = 0;
+			for op in ops {
+				match op {
+					Op::Push(offset) => {
+						let index = gone + offset as usize;
+						let data = DataPacket { seq_number: base + index as u32, ..basic_pack() };
+						let result = buf.push_packet(now, data);
+						if offset >= WINDOW && (slots.len() > gone) {
+							prop_assert!(result.is_err());
+						} else if index >= slots.len() {
+							prop_assert!(result.is_ok());
+							// An empty buffer resumes at a packet past its window.
+							if offset >= WINDOW {
+								gone = index;
+							}
+							slots.resize(index, Slot::Lost);
+							slots.push(Slot::Received);
+						} else {
+							// Only a packet still missing is taken.
+							prop_assert_eq!(result.is_ok(), slots[index] == Slot::Lost);
+							if result.is_ok() {
+								slots[index] = Slot::Received;
+							}
+						}
+					}
+					Op::Drop(from, len) => {
+						let from = gone as i64 + i64::from(from);
+						let first = if from < 0 { base - (-from) as u32 } else { base + from as u32 };
+						let mut count = 0;
+						for index in from.max(gone as i64)..(from + i64::from(len)).min(slots.len() as i64) {
+							let slot = &mut slots[index as usize];
+							if *slot == Slot::Lost {
+								*slot = Slot::Dropped;
+								count += 1;
+							}
+						}
+						prop_assert_eq!(buf.drop_packets(first..first + len), count);
+						if count > 0 {
+							gone += slots[gone..].iter().take_while(|slot| **slot == Slot::Dropped).count();
+						}
+					}
+				}
+				buf.assert_bounded();
+				let missing: Vec<_> = (gone..slots.len())
+					.filter(|index| slots[*index] == Slot::Lost)
+					.map(|index| base + index as u32)
+					.collect();
+				let first = missing.first().copied().unwrap_or(base + slots.len() as u32);
+				prop_assert_eq!(buf.next_ack_dsn(), first);
+				prop_assert_eq!(buf.buffer_available(), WINDOW as usize - (slots.len() - gone));
+				let later = now.saturating_add(Duration::from_secs(1));
+				let reported = buf.clone().prepare_loss_list(later, TimeSpan::from_millis(1), usize::MAX);
+				prop_assert_eq!(reported, (!missing.is_empty()).then(|| missing.iter().collect()));
+			}
+		}
 	}
 }

@@ -337,7 +337,7 @@ impl DuplexConnection {
 					return Some(data);
 				}
 				Err(error) => {
-					self.warn(now, "output", &error);
+					self.debug(now, "output", &error);
 				}
 				_ => return None,
 			}
@@ -532,6 +532,7 @@ impl DuplexConnection {
 	/// Stop network traffic and let the receiver drain buffered messages after peer silence.
 	pub fn on_peer_idle_timeout(&mut self, now: Instant) {
 		self.output.shutdown(now);
+		self.receiver().on_peer_gone();
 		self.status.peer_idle(now);
 	}
 
