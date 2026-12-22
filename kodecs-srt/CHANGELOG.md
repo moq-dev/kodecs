@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.5.1...kodecs-srt-v0.5.2) - 2026-12-21
+
+### Fixed
+
+- *(kodecs-srt)* expire callers from a deadline queue instead of scanning every one after each datagram
+- *(kodecs-srt)* answer a NAK only for packets the peer can still miss
+
 ## [0.5.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.5.0...kodecs-srt-v0.5.1) - 2026-12-17
 
 ### Added
