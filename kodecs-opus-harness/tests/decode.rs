@@ -58,25 +58,34 @@ fn output_configs(stream: &Stream) -> Vec<DecoderConfig> {
 
 #[test]
 fn streams_match_libopus() {
+	// Decoding every stream takes tens of seconds on one core, so each runs on its own thread.
+	let failures: Vec<String> = std::thread::scope(|scope| {
+		let streams: Vec<_> = SPECS
+			.iter()
+			.map(|spec| scope.spawn(|| check(spec.reference())))
+			.collect();
+		streams.into_iter().flat_map(|stream| stream.join().unwrap()).collect()
+	});
+	assert!(failures.is_empty(), "decodes differ:\n{}", failures.join("\n"));
+}
+
+fn check(stream: &Stream) -> Vec<String> {
 	let mut failures = Vec::new();
-	for spec in SPECS {
-		let stream = spec.reference();
-		check_stream(stream);
-		check_final_ranges(stream, &mut failures);
-		for config in output_configs(stream) {
-			for pattern in Pattern::ALL {
-				compare(stream, &config, pattern, &mut failures);
-			}
-		}
-		compare(stream, &stream.decoder(-300), Pattern::Clean, &mut failures);
-		// Output gain scales concealment and survives a reset, up to the extremes an OpusHead holds.
-		for gain in [300, i16::MIN, i16::MAX] {
-			for pattern in [Pattern::Single, Pattern::Reset] {
-				compare(stream, &stream.decoder(gain), pattern, &mut failures);
-			}
+	check_stream(stream);
+	check_final_ranges(stream, &mut failures);
+	for config in output_configs(stream) {
+		for pattern in Pattern::ALL {
+			compare(stream, &config, pattern, &mut failures);
 		}
 	}
-	assert!(failures.is_empty(), "decodes differ:\n{}", failures.join("\n"));
+	compare(stream, &stream.decoder(-300), Pattern::Clean, &mut failures);
+	// Output gain scales concealment and survives a reset, up to the extremes an OpusHead holds.
+	for gain in [300, i16::MIN, i16::MAX] {
+		for pattern in [Pattern::Single, Pattern::Reset] {
+			compare(stream, &stream.decoder(gain), pattern, &mut failures);
+		}
+	}
+	failures
 }
 
 /// Each decoder's final range after each packet matches the encoder's, as `opus_demo` checks.
