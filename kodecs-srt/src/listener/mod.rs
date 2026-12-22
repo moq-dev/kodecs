@@ -2,7 +2,12 @@ mod input;
 mod session;
 mod statistics;
 
-use std::{collections::HashMap, fmt::Debug, mem, net::SocketAddr, time::Duration};
+use std::{
+	collections::{BTreeSet, HashMap},
+	fmt::Debug,
+	net::SocketAddr,
+	time::Duration,
+};
 
 use hmac::{Hmac, KeyInit, Mac};
 use rand::CryptoRng;
@@ -61,11 +66,40 @@ pub struct MultiplexListener {
 	rng: Rng,
 	/// The HMAC key SYN cookies are minted with, random per listener.
 	cookie_key: Zeroizing<[u8; 20]>,
-	/// The callers at each address, at most [`CALLERS_PER_ADDRESS`], none of them twice.
-	callers: HashMap<SocketAddr, Vec<Slot>>,
+	/// The callers at each address holding any.
+	callers: HashMap<SocketAddr, Address>,
+	/// Each address in `callers` once, at its [`Address::wake`].
+	deadlines: BTreeSet<(Instant, SocketAddr)>,
 	next_generation: u64,
 	stats: ListenerStatistics,
 	stats_timer: Timer,
+}
+
+/// The callers at one address, and when the listener next checks them.
+#[derive(Debug)]
+struct Address {
+	/// At most [`CALLERS_PER_ADDRESS`], none of them twice.
+	slots: Vec<Slot>,
+	/// When its entry in [`MultiplexListener::deadlines`] comes due: no later than any slot's
+	/// deadline. A live session's deadline moves with every packet, so the entry stays put until
+	/// it comes due, and only then moves to the earliest deadline left.
+	wake: Instant,
+}
+
+impl Address {
+	/// Bring `from`'s entry in `deadlines` in line with its slots at `now`, removing it with the
+	/// last one.
+	fn arm(&mut self, from: SocketAddr, now: Instant, idle: Duration, deadlines: &mut BTreeSet<(Instant, SocketAddr)>) {
+		let next = self.slots.iter().map(|slot| slot.deadline(idle)).min();
+		if next.is_some_and(|next| self.wake <= next && now < self.wake) {
+			return;
+		}
+		deadlines.remove(&(self.wake, from));
+		if let Some(next) = next {
+			deadlines.insert((next, from));
+			self.wake = next;
+		}
+	}
 }
 
 /// A caller's handshake identity: its socket id and initial sequence number.
@@ -90,6 +124,16 @@ impl Slot {
 		match self {
 			Self::Live(session) => session.caller,
 			Self::Retired(caller, _) => *caller,
+		}
+	}
+
+	/// When a session's peer has been silent for `idle`, or a retired caller's cookies expire.
+	fn deadline(&self, idle: Duration) -> Instant {
+		#[cfg(test)]
+		test::VISITS.set(test::VISITS.get() + 1);
+		match self {
+			Self::Live(session) => session.last_seen.saturating_add(idle),
+			Self::Retired(_, until) => *until,
 		}
 	}
 }
@@ -124,6 +168,7 @@ impl MultiplexListener {
 			cookie_key: Zeroizing::new(rng.random()),
 			rng,
 			callers: Default::default(),
+			deadlines: Default::default(),
 			next_generation: 0,
 			stats: Default::default(),
 			stats_timer: Timer::new(now, Duration::from_secs(1)),
@@ -155,7 +200,8 @@ impl MultiplexListener {
 		let from = packet.1;
 		self.expire(from, now);
 		if let Some(session) = self.route(from, &packet.0) {
-			session.last_seen = now;
+			// Never back, whatever the driver's clock does, so a deadline only moves later.
+			session.last_seen = session.last_seen.max(now);
 			return session.state.handle_packet(now, session.id, packet);
 		}
 
@@ -197,7 +243,7 @@ impl MultiplexListener {
 				// one only if it fits beside them. Forgetting a retired caller early instead would
 				// let a late copy of its conclusion open its session again under the same keys, so
 				// a caller restarting again from the same port waits for the oldest cookie to expire.
-				let slots = self.callers.get(&from).map_or(&[][..], Vec::as_slice);
+				let slots = self.callers.get(&from).map_or(&[][..], |address| &address.slots);
 				if slots.iter().any(|slot| slot.caller() == caller) || slots.len() >= CALLERS_PER_ADDRESS {
 					self.stats.rx_unsolicited += 1;
 					return Action::WaitForInput;
@@ -243,7 +289,18 @@ impl MultiplexListener {
 					last_seen: now,
 				};
 				let action = session.state.handle_packet(now, session_id, (packet, from));
-				self.callers.entry(from).or_default().push(Slot::Live(session));
+				let idle = self.settings.peer_idle_timeout;
+				let slot = Slot::Live(session);
+				let address = self.callers.entry(from).or_insert_with(|| {
+					let wake = slot.deadline(idle);
+					self.deadlines.insert((wake, from));
+					Address {
+						slots: Vec::new(),
+						wake,
+					}
+				});
+				address.slots.push(slot);
+				address.arm(from, now, idle, &mut self.deadlines);
 				action
 			}
 			_ => {
@@ -260,7 +317,8 @@ impl MultiplexListener {
 	/// however many callers each names.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn assert_bounded(&self, now: Instant) {
-		for (from, slots) in &self.callers {
+		self.assert_armed();
+		for (from, Address { slots, .. }) in &self.callers {
 			assert!(
 				(1..=CALLERS_PER_ADDRESS).contains(&slots.len()),
 				"{from} remembers {} callers",
@@ -294,18 +352,40 @@ impl MultiplexListener {
 		}
 	}
 
-	/// When the listener next needs [`Input::Timer`]: a session's peer goes idle, a retired
-	/// caller's cookies expire, or statistics are due.
+	/// Panics unless every remembered address has exactly one deadline, no later than any of its
+	/// callers', and no other address has one.
+	#[cfg(any(test, feature = "fuzz"))]
+	fn assert_armed(&self) {
+		assert_eq!(
+			self.deadlines.len(),
+			self.callers.len(),
+			"a deadline for each address held"
+		);
+		for (from, address) in &self.callers {
+			assert!(
+				self.deadlines.contains(&(address.wake, *from)),
+				"{from} has no deadline at {:?}",
+				address.wake
+			);
+			for slot in &address.slots {
+				let deadline = slot.deadline(self.settings.peer_idle_timeout);
+				assert!(
+					address.wake <= deadline,
+					"{from} is checked at {:?}, after {deadline:?}",
+					address.wake
+				);
+			}
+		}
+	}
+
+	/// When the listener next needs [`Input::Timer`]: a session's peer may have gone idle, a
+	/// retired caller's cookies expire, or statistics are due. A session heard from since its
+	/// deadline was set wakes the driver once at the old one, which moves it.
 	pub fn next_timer(&self, now: Instant) -> Instant {
-		let idle = self.settings.peer_idle_timeout;
-		self.callers
-			.values()
-			.flatten()
-			.map(|slot| match slot {
-				Slot::Live(session) => session.last_seen.saturating_add(idle),
-				Slot::Retired(_, until) => *until,
-			})
-			.fold(self.stats_timer.next_instant(), Instant::min)
+		let stats = self.stats_timer.next_instant();
+		self.deadlines
+			.first()
+			.map_or(stats, |(wake, _)| stats.min(*wake))
 			.max(now)
 	}
 
@@ -347,20 +427,21 @@ impl MultiplexListener {
 			Some(hs) => (hs.socket_id, hs.init_seq_num) == session.caller && hs.syn_cookie == session.cookie,
 			None => packet.dest_sockid() == session.local_sockid,
 		};
-		self.callers.get_mut(&from)?.iter_mut().find_map(|slot| match slot {
-			Slot::Live(session) if belongs(session) => Some(session),
-			_ => None,
-		})
+		self.callers
+			.get_mut(&from)?
+			.slots
+			.iter_mut()
+			.find_map(|slot| match slot {
+				Slot::Live(session) if belongs(session) => Some(session),
+				_ => None,
+			})
 	}
 
 	/// End `from`'s sessions whose peers have been silent for the idle timeout, and forget its
 	/// retired callers whose cookies have expired.
 	fn expire(&mut self, from: SocketAddr, now: Instant) {
-		let timeout = self.settings.peer_idle_timeout;
-		self.settle(from, now, |slot| match slot {
-			Slot::Live(session) => now.saturating_duration_since(session.last_seen) >= timeout,
-			Slot::Retired(_, until) => now >= *until,
-		});
+		let idle = self.settings.peer_idle_timeout;
+		self.settle(from, now, |slot| slot.deadline(idle) <= now);
 	}
 
 	/// End `from`'s session `id`.
@@ -376,20 +457,23 @@ impl MultiplexListener {
 	/// remembered while its cookie is accepted only if the listener answered it: one that never
 	/// opened can start over with the same conclusion, since nothing was sent under its keys.
 	fn settle(&mut self, from: SocketAddr, now: Instant, ends: impl Fn(&Slot) -> bool) {
-		let Some(slots) = self.callers.get_mut(&from) else {
+		let Some(address) = self.callers.get_mut(&from) else {
 			return;
 		};
-		*slots = mem::take(slots)
-			.into_iter()
-			.filter_map(|slot| match slot {
-				slot if !ends(&slot) => Some(slot),
+		address.slots.retain_mut(|slot| {
+			if !ends(slot) {
+				return true;
+			}
+			match slot {
 				Slot::Live(session) if session.state.retires() && now < session.cookie_expiry => {
-					Some(Slot::Retired(session.caller, session.cookie_expiry))
+					*slot = Slot::Retired(session.caller, session.cookie_expiry);
+					true
 				}
-				_ => None,
-			})
-			.collect();
-		if slots.is_empty() {
+				_ => false,
+			}
+		});
+		address.arm(from, now, self.settings.peer_idle_timeout, &mut self.deadlines);
+		if address.slots.is_empty() {
 			self.callers.remove(&from);
 		}
 	}
@@ -413,10 +497,14 @@ impl MultiplexListener {
 
 	fn session(&mut self, id: SessionId, now: Instant) -> Option<&mut Session> {
 		self.expire(id.0, now);
-		self.callers.get_mut(&id.0)?.iter_mut().find_map(|slot| match slot {
-			Slot::Live(session) if session.id == id => Some(session),
-			_ => None,
-		})
+		self.callers
+			.get_mut(&id.0)?
+			.slots
+			.iter_mut()
+			.find_map(|slot| match slot {
+				Slot::Live(session) if session.id == id => Some(session),
+				_ => None,
+			})
 	}
 
 	fn handle_access_control_response(
@@ -440,8 +528,10 @@ impl MultiplexListener {
 	fn handle_timer(&mut self, now: Instant) -> Action<'_> {
 		// A peer silent this long is gone, whatever state its session is in; an open
 		// connection closes itself on the same timeout.
-		let addresses: Vec<_> = self.callers.keys().copied().collect();
-		for from in addresses {
+		while self.deadlines.first().is_some_and(|(wake, _)| *wake <= now)
+			&& let Some((_, from)) = self.deadlines.pop_first()
+		{
+			// Arms the address again, past `now`, if it still holds a caller.
 			self.expire(from, now);
 		}
 

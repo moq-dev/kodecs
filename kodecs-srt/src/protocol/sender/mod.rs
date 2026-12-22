@@ -191,7 +191,8 @@ impl<'a> SenderContext<'a> {
 		for (loss, range) in self.sender.send_buffer.add_to_loss_list(nak) {
 			use Loss::*;
 			match loss {
-				// A range of packets never sent isn't a loss: the peer's report is bogus.
+				// A range of packets never sent, or already acknowledged, isn't a loss: the peer's
+				// report is bogus or stale.
 				Ignored => {}
 				Added => {
 					self.stats.tx_loss_data += u64::from(range.end - range.start);

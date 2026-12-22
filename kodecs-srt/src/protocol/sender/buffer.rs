@@ -35,6 +35,9 @@ pub(super) struct SendBuffer {
 	max_buffer_size: usize,
 	buffer_len_bytes: usize, // Invariant: buffer_len_bytes = sum of wire sizes of buffer
 	next_send: SeqNumber,
+	/// The first sequence number the peer hasn't acknowledged. It trails the buffer's front once
+	/// packets are dropped, and the peer can still miss only those between the two.
+	acked: SeqNumber,
 	next_full_ack: FullAckSeqNumber,
 	// 1) Sender's Loss List: The sender's loss list is used to store the
 	//    sequence numbers of the lost packets fed back by the receiver
@@ -91,6 +94,7 @@ impl SendBuffer {
 			buffer: VecDeque::new(),
 			buffer_len_bytes: 0,
 			next_send: settings.init_seq_num,
+			acked: settings.init_seq_num,
 			next_full_ack: FullAckSeqNumber::INITIAL,
 			lost_list: BTreeSet::new(),
 			flow_window_size: settings.max_flow_size.0 as usize,
@@ -235,6 +239,11 @@ impl SendBuffer {
 		rtt: Option<Rtt>,
 	) -> Result<(), AckError> {
 		use AckError::*;
+		// An ACK short of the front still tells which dropped packets the peer has given up on.
+		let front = self.front_packet().unwrap_or(self.next_send);
+		if ack_number - self.acked <= front - self.acked {
+			self.acked = ack_number;
+		}
 		let first = match self.front_packet() {
 			Some(first) => first,
 			None if full_ack.is_some() && ack_number == self.next_send => self.next_send,
@@ -270,6 +279,7 @@ impl SendBuffer {
 		for _ in 0..ack_number - first {
 			self.pop_front();
 		}
+		self.acked = ack_number;
 
 		Ok(())
 	}
@@ -278,7 +288,9 @@ impl SendBuffer {
 	/// range it names.
 	///
 	/// Works range by range, so a peer naming a huge range costs no more than one the size of
-	/// the send buffer.
+	/// the send buffer. Each dropped range is answered with a drop request, which pacing doesn't
+	/// cover, so only packets the peer can still miss count as dropped, not those it acknowledged
+	/// or that precede the stream.
 	pub(super) fn add_to_loss_list(
 		&mut self,
 		nak: CompressedLossList,
@@ -286,13 +298,16 @@ impl SendBuffer {
 		use Loss::*;
 		// Modular sequence numbers only order transitively within half the space, and a peer's
 		// range can span that. So place everything by its offset from `base`, half the space
-		// before `next_send`: [base, front) was acknowledged or dropped, [front, next_send) is
-		// buffered, and the half from `next_send` on was never sent.
+		// before `next_send`: [base, acked) was acknowledged or precedes the stream, [acked, front)
+		// was dropped, [front, next_send) is buffered, and the half from `next_send` on was never
+		// sent.
 		const HALF: u64 = SeqNumber::MAX_DIFF as u64;
 		let window = u64::from(self.front_packet().map_or(0, |front| self.next_send - front));
+		let unacked = u64::from(self.next_send - self.acked).min(HALF);
 		let base = self.next_send - SeqNumber::MAX_DIFF;
 		let segments = [
-			(Dropped, 0, HALF - window),
+			(Ignored, 0, HALF - unacked),
+			(Dropped, HALF - unacked, HALF - window),
 			(Added, HALF - window, HALF),
 			(Ignored, HALF, 2 * HALF),
 		];
@@ -540,6 +555,11 @@ impl SendBuffer {
 			self.buffer.len() <= self.max_buffer_size,
 			"{} packets buffered",
 			self.buffer.len()
+		);
+		assert!(
+			self.next_send - self.acked >= self.front_packet().map_or(0, |front| self.next_send - front),
+			"the peer acknowledged {}, which is still buffered",
+			self.acked
 		);
 		let mut bytes = 0;
 		for (index, entry) in self.buffer.iter().enumerate() {

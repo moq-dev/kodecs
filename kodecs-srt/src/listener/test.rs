@@ -1,4 +1,5 @@
 use assert_matches::assert_matches;
+use proptest::{prelude::*, sample::Index};
 use std::{
 	net::{IpAddr, Ipv4Addr},
 	time::Duration,
@@ -8,6 +9,11 @@ use crate::options::{KeySize, PacketCount, PacketSize, SrtVersion};
 use crate::settings::{CipherSettings, KeySettings, MediaDirection};
 
 use super::*;
+
+thread_local! {
+	/// How many callers' deadlines this thread's listeners looked at.
+	pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn conn_addr() -> SocketAddr {
 	SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8765)
@@ -65,13 +71,13 @@ fn test_conclusion(syn_cookie: i32) -> HandshakeControlInfo {
 
 /// How many sessions the listener holds.
 fn live(listener: &MultiplexListener) -> usize {
-	let slots = listener.callers.values().flatten();
+	let slots = listener.callers.values().flat_map(|address| &address.slots);
 	slots.filter(|slot| matches!(slot, Slot::Live(_))).count()
 }
 
 /// When each caller the listener retired stops being remembered.
 fn retired(listener: &MultiplexListener) -> Vec<Instant> {
-	let slots = listener.callers.values().flatten();
+	let slots = listener.callers.values().flat_map(|address| &address.slots);
 	slots
 		.filter_map(|slot| match slot {
 			Slot::Retired(_, until) => Some(*until),
@@ -355,6 +361,7 @@ fn a_restarted_caller_can_connect_before_the_previous_route_expires() {
 		})
 	};
 	let sockets: Vec<_> = listener.callers[&conn_addr()]
+		.slots
 		.iter()
 		.map(|slot| match slot {
 			Slot::Live(session) => (session.id, session.local_sockid),
@@ -632,4 +639,283 @@ fn next_timer_wakes_for_each_expiry() {
 		listener.handle_input(now, Input::Timer);
 	}
 	assert_eq!(now, until);
+}
+
+/// Dial from port `port` as `caller` and return its access request's session, if it gets one,
+/// with the conclusion that opened it.
+fn dial(listener: &mut MultiplexListener, now: Instant, port: u16, caller: Caller) -> (Option<SessionId>, Packet) {
+	let from = SocketAddr::new(conn_addr().ip(), port);
+	let shake = |shake| HandshakeControlInfo {
+		socket_id: caller.0,
+		init_seq_num: caller.1,
+		..shake
+	};
+	let induction = Input::Packet(Ok((build_hs_pack(shake(test_induction())), from)));
+	let Action::SendPacket((response, _)) = listener.handle_input(now, induction) else {
+		panic!("an induction is answered")
+	};
+	let Some(ControlTypes::Handshake(response)) = response.control().map(|control| &control.control_type) else {
+		panic!("with a handshake")
+	};
+	let conclusion = build_hs_pack(shake(test_conclusion(response.syn_cookie)));
+	let id = match listener.handle_input(now, Input::Packet(Ok((conclusion.clone(), from)))) {
+		Action::RequestAccess(id, _) => Some(id),
+		_ => None,
+	};
+	(id, conclusion)
+}
+
+fn verdict(listener: &mut MultiplexListener, now: Instant, id: SessionId, response: AccessControlResponse) {
+	let action = listener.handle_input(now, Input::AccessResponse(Some((id, response))));
+	if !matches!(action, Action::WaitForInput) {
+		let done = NextInputContext::for_action(&action).input_from(Ok::<(), ()>(()));
+		listener.handle_input(now, done);
+	}
+}
+
+/// How many callers' deadlines `work` looks at.
+fn visits(work: impl FnOnce()) -> usize {
+	let before = VISITS.get();
+	work();
+	VISITS.get() - before
+}
+
+/// A datagram, choosing the next wake, and a wake with nothing due cost the same however many
+/// callers are remembered, and remembering one costs a fixed amount until it is forgotten.
+#[test]
+fn work_does_not_grow_with_remembered_callers() {
+	let refused = || AccessControlResponse::Rejected(RejectReason::User(100));
+	let mut costs = Vec::new();
+	for count in [100, 3000] {
+		let mut listener = listener();
+		let mut now = start();
+		let (Some(open), conclusion) = dial(&mut listener, now, 1, (SocketId(1), SeqNumber(1))) else {
+			panic!("connection")
+		};
+		verdict(&mut listener, now, open, AccessControlResponse::Accepted(None));
+
+		// Each caller sends an induction and a conclusion, is refused, idles out, and is forgotten.
+		let mut events = 0;
+		let total = visits(|| {
+			for n in 0..count {
+				now = now.saturating_add(Duration::from_millis(1));
+				let (id, _) = dial(&mut listener, now, 1000 + n, (SocketId(2), SeqNumber(2)));
+				verdict(&mut listener, now, id.expect("a new caller"), refused());
+				if listener.next_timer(now) == now {
+					listener.handle_input(now, Input::Timer);
+				}
+				assert!(listener.next_timer(now) > now);
+			}
+			events += 8 * usize::from(count);
+		});
+		assert_eq!(live(&listener), 1 + usize::from(count));
+
+		let packet = Input::Packet(Ok((conclusion, open.0)));
+		let datagram = visits(|| assert_matches!(listener.handle_input(now, packet), Action::DelegatePacket(..)));
+		let next = visits(|| assert!(listener.next_timer(now) > now));
+		let wake = visits(|| {
+			listener.handle_input(now, Input::Timer);
+		});
+		costs.push((datagram, next, wake));
+
+		let expiry = visits(|| {
+			while !listener.callers.is_empty() {
+				let next = listener.next_timer(now);
+				assert!(next > now, "woke at {now:?} with nothing due");
+				now = next;
+				listener.handle_input(now, Input::Timer);
+			}
+		});
+		let bound = 2 * CALLERS_PER_ADDRESS * events;
+		assert!(total + expiry <= bound, "{total} + {expiry} visits for {count} callers");
+	}
+	assert_eq!(costs[0], costs[1], "for a datagram, the next wake, and a wake");
+}
+
+/// One caller as the listener remembers it.
+#[derive(Clone, Debug, PartialEq)]
+struct Remembered {
+	caller: Caller,
+	/// When a live session's peer was last heard from, and whether it retires once it ends.
+	live: Option<(Instant, bool)>,
+	/// When its cookies expire.
+	until: Instant,
+}
+
+type Everyone = std::collections::BTreeMap<SocketAddr, Vec<Remembered>>;
+
+fn remembered(listener: &MultiplexListener) -> Everyone {
+	let remember = |slot: &Slot| Remembered {
+		caller: slot.caller(),
+		live: match slot {
+			Slot::Live(session) => Some((session.last_seen, session.state.retires())),
+			Slot::Retired(..) => None,
+		},
+		until: match slot {
+			Slot::Live(session) => session.cookie_expiry,
+			Slot::Retired(_, until) => *until,
+		},
+	};
+	let callers = listener.callers.iter();
+	callers
+		.map(|(from, address)| (*from, address.slots.iter().map(remember).collect()))
+		.collect()
+}
+
+/// Who is left of `everyone` at `now`, by checking every caller.
+fn scan(mut everyone: Everyone, now: Instant, idle: Duration) -> Everyone {
+	everyone.retain(|_, callers| {
+		callers.retain_mut(|caller| {
+			if let Some((_, retires)) = caller.live.filter(|(seen, _)| now - *seen >= idle) {
+				caller.live = None;
+				return retires && now < caller.until;
+			}
+			caller.live.is_some() || now < caller.until
+		});
+		!callers.is_empty()
+	});
+	everyone
+}
+
+/// The earliest deadline among `everyone`, by checking every caller.
+fn earliest(everyone: &Everyone, idle: Duration) -> Option<Instant> {
+	let callers = everyone.values().flatten();
+	callers
+		.map(|caller| caller.live.map_or(caller.until, |(seen, _)| seen.saturating_add(idle)))
+		.min()
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+	/// Shake hands from an address as one of its callers.
+	Dial(u16, u32),
+	/// Send an earlier conclusion again, which counts as a packet to the session it opened.
+	Conclude(Index),
+	Accept(Index),
+	Refuse(Index),
+	/// The driver fails to ask about a session, or drops its connection: either ends it early.
+	Fail(Index),
+	Drop(Index),
+	/// Time passes with the driver waking for each timer.
+	Wait(Duration),
+	/// Time passes with the driver busy: no timer runs until something else asks for one.
+	Stall(Duration),
+	Wake,
+}
+
+fn op() -> impl Strategy<Value = Op> {
+	let time = || {
+		prop_oneof![
+			(0..2_000u64).prop_map(Duration::from_millis),
+			(0..130u64).prop_map(Duration::from_secs),
+		]
+	};
+	prop_oneof![
+		4 => (0..6u16, 0..3u32).prop_map(|(port, caller)| Op::Dial(port, caller)),
+		4 => any::<Index>().prop_map(Op::Conclude),
+		2 => any::<Index>().prop_map(Op::Accept),
+		2 => any::<Index>().prop_map(Op::Refuse),
+		1 => any::<Index>().prop_map(Op::Fail),
+		1 => any::<Index>().prop_map(Op::Drop),
+		2 => time().prop_map(Op::Wait),
+		1 => time().prop_map(Op::Stall),
+		1 => Just(Op::Wake),
+	]
+}
+
+proptest! {
+	#![proptest_config(ProptestConfig::with_cases(128))]
+
+	/// Whatever happens to callers, each wake expires exactly those a scan of every caller
+	/// would, the driver is never told to wake after the first of them is due, nor again at
+	/// once after a wake, and any other input leaves the callers at other addresses alone.
+	#[test]
+	fn wakes_expire_whom_a_full_scan_would(
+		// Shorter and longer than a cookie lives.
+		idle in prop_oneof![Just(5), Just(90), Just(300)].prop_map(Duration::from_secs),
+		ops in proptest::collection::vec(op(), 1..60),
+	) {
+		let settings = ConnInitSettings { peer_idle_timeout: idle, ..ConnInitSettings::default() };
+		let mut listener = MultiplexListener { settings, ..listener() };
+		let mut now = start();
+		let mut sessions = Vec::new();
+		let mut conclusions = Vec::new();
+		let wake = |listener: &mut MultiplexListener, now| {
+			let expected = scan(remembered(listener), now, idle);
+			listener.handle_input(now, Input::Timer);
+			prop_assert_eq!(remembered(listener), expected);
+			prop_assert!(listener.next_timer(now) > now, "woke at {:?} with nothing due", now);
+			listener.assert_bounded(now);
+			Ok(())
+		};
+		for op in ops {
+			let before = remembered(&listener);
+			let pick = |index: Index| (!sessions.is_empty()).then(|| *index.get(&sessions));
+			let mut touched = None;
+			let mut ends = false;
+			match op {
+				Op::Dial(port, caller) => {
+					let (id, conclusion) = dial(&mut listener, now, port, (SocketId(caller), SeqNumber(caller)));
+					let from = SocketAddr::new(conn_addr().ip(), port);
+					sessions.extend(id);
+					conclusions.push((conclusion, from));
+					touched = Some(from);
+				}
+				Op::Conclude(index) if !conclusions.is_empty() => {
+					let (conclusion, from) = index.get(&conclusions).clone();
+					let action = listener.handle_input(now, Input::Packet(Ok((conclusion, from))));
+					if let Action::RequestAccess(id, _) = action {
+						sessions.push(id);
+					}
+					touched = Some(from);
+				}
+				Op::Accept(index) => if let Some(id) = pick(index) {
+					verdict(&mut listener, now, id, AccessControlResponse::Accepted(None));
+					touched = Some(id.0);
+				},
+				Op::Refuse(index) => if let Some(id) = pick(index) {
+					verdict(&mut listener, now, id, AccessControlResponse::Rejected(RejectReason::User(100)));
+					touched = Some(id.0);
+				},
+				Op::Fail(index) => if let Some(id) = pick(index) {
+					listener.handle_input(now, Input::Failure(ResultOf::RequestAccess(id)));
+					(touched, ends) = (Some(id.0), true);
+				},
+				Op::Drop(index) => if let Some(id) = pick(index) {
+					listener.handle_input(now, Input::Success(ResultOf::DropConnection(id)));
+					(touched, ends) = (Some(id.0), true);
+				},
+				Op::Conclude(_) => {}
+				Op::Wait(time) => {
+					let until = now.saturating_add(time);
+					while listener.next_timer(now) <= until {
+						now = listener.next_timer(now);
+						wake(&mut listener, now)?;
+					}
+					now = until;
+				}
+				Op::Stall(time) => now = now.saturating_add(time),
+				Op::Wake => wake(&mut listener, now)?,
+			}
+			listener.assert_armed();
+			let after = remembered(&listener);
+			if let Some(due) = earliest(&after, idle) {
+				prop_assert!(listener.next_timer(now) <= due.max(now), "sleeps past {:?}", due);
+			}
+			if let Some(touched) = touched {
+				let elsewhere = |everyone: &Everyone| {
+					let mut everyone = everyone.clone();
+					everyone.remove(&touched);
+					everyone
+				};
+				prop_assert_eq!(elsewhere(&after), elsewhere(&before));
+				// Nobody at the address it touches expires early either.
+				let callers = |everyone: &Everyone| -> Vec<Caller> {
+					everyone.get(&touched).into_iter().flatten().map(|c| c.caller).collect()
+				};
+				let left = callers(&scan(before, now, idle));
+				prop_assert!(ends || callers(&after).starts_with(&left), "{:?} lost one of {:?}", touched, left);
+			}
+		}
+	}
 }

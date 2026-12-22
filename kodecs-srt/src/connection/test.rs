@@ -949,6 +949,89 @@ fn a_nak_fits_the_negotiated_segment() {
 	assert_eq!(reported, 1456 / 4, "one full NAK this period");
 }
 
+/// Every packet a NAK names that the sender dropped is answered at once, so a receiver that waits
+/// for its losses releases what is behind them. Once it acknowledges them, or where nothing was
+/// ever sent, the same NAK gets no answer: a peer can't draw drop requests for packets it can't
+/// miss.
+#[test]
+fn drop_requests_answer_only_packets_the_peer_can_miss() {
+	const LOST: u32 = 1456 / 4;
+	let mut now = Instant::ZERO;
+	let mut sender = DuplexConnection::new(new_connection(now));
+	let mut config = new_connection(now);
+	config.settings.too_late_packet_drop = false;
+	let mut receiver = DuplexConnection::new(config);
+
+	// Every other packet is lost however often it is sent, and the sender hears nothing back.
+	let mut unsent = 2 * LOST;
+	while sender.statistics().tx_dropped_data < u64::from(2 * LOST) {
+		now = now.saturating_add(Duration::from_millis(1));
+		if unsent > 0 {
+			sender.handle_data_input(now, Some((now, Bytes::from_static(b"payload"))));
+			unsent -= 1;
+		}
+		sender.check_timers(now);
+		while let Some((packet, _)) = sender.next_packet(now) {
+			if matches!(&packet, Data(data) if data.seq_number % 2 == 1) {
+				receiver.handle_packet_input(now, Ok((packet, remote_addr())));
+			}
+		}
+	}
+	while receiver.next_packet(now).is_some() {}
+	assert_eq!(receiver.statistics().rx_unique_data, u64::from(LOST));
+
+	let drop_requests = |connection: &mut DuplexConnection, now, nak: &CompressedLossList| {
+		let nak = ControlPacket {
+			timestamp: TimeStamp::from_micros(0),
+			dest_sockid: SocketId(2),
+			control_type: Nak(nak.clone()),
+		};
+		connection.handle_packet_input(now, Ok((nak.into(), remote_addr())));
+		std::iter::from_fn(|| connection.next_packet(now))
+			.filter(|(packet, _)| {
+				packet
+					.control()
+					.is_some_and(|c| matches!(c.control_type, DropRequest { .. }))
+			})
+			.map(|(packet, _)| packet)
+			.collect::<Vec<_>>()
+	};
+	let mut naks = Vec::new();
+	while receiver.statistics().rx_dropped_data < u64::from(LOST) {
+		assert!(naks.len() < 10, "the losses aren't answered");
+		now = now.saturating_add(Duration::from_millis(10));
+		receiver.check_timers(now);
+		while let Some((packet, _)) = receiver.next_packet(now) {
+			let Some(Nak(nak)) = packet.control().map(|control| &control.control_type) else {
+				sender.handle_packet_input(now, Ok((packet, remote_addr())));
+				continue;
+			};
+			let answers = drop_requests(&mut sender, now, nak);
+			assert_eq!(answers.len(), nak.iter_ranges().count(), "one for each loss");
+			for answer in answers {
+				receiver.handle_packet_input(now, Ok((answer, remote_addr())));
+			}
+			naks.push(nak.clone());
+		}
+	}
+	let released = std::iter::from_fn(|| receiver.next_data(now)).count();
+	assert_eq!(released, LOST as usize, "every packet received is released");
+
+	// The receiver acknowledges past its losses, and the sender drops nothing more.
+	for _ in 0..10 {
+		now = now.saturating_add(Duration::from_millis(10));
+		receiver.check_timers(now);
+		while let Some((packet, _)) = receiver.next_packet(now) {
+			sender.handle_packet_input(now, Ok((packet, remote_addr())));
+		}
+	}
+	let mut silent = DuplexConnection::new(new_connection(now));
+	for nak in &naks {
+		assert_eq!(drop_requests(&mut sender, now, nak), [], "acknowledged");
+		assert_eq!(drop_requests(&mut silent, now, nak), [], "never sent");
+	}
+}
+
 /// A connection that received media and then ends its own stream closes once the application
 /// takes that media: the peer stops on our SHUTDOWN, so no ACK2 for it ever comes.
 #[test]
