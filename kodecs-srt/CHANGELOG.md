@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.6.1...kodecs-srt-v0.6.2) - 2026-12-22
+
+### Fixed
+
+- *(kodecs-srt)* bound the refused callers a listener remembers ([#441](https://github.com/moq-dev/kodecs/pull/441))
+
 ## [0.6.1](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.6.0...kodecs-srt-v0.6.1) - 2026-12-22
 
 ### Fixed
