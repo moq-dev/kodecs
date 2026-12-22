@@ -273,7 +273,10 @@ impl SendBuffer {
 	/// range it names.
 	///
 	/// Works range by range, so a peer naming a huge range costs no more than one the size of
-	/// the send buffer.
+	/// the send buffer. Each dropped range is answered with a drop request, which pacing doesn't
+	/// cover, so only the oldest ones within the NAK's
+	/// [budget](CompressedLossList::drop_request_budget) are returned. The peer drops those from
+	/// its next report, which gets the ones left out answered.
 	pub(super) fn add_to_loss_list(
 		&mut self,
 		nak: CompressedLossList,
@@ -292,6 +295,7 @@ impl SendBuffer {
 			(Ignored, HALF, 2 * HALF),
 		];
 
+		let mut drop_requests = nak.drop_request_budget();
 		let mut pieces = Vec::new();
 		for (start, last) in nak.iter_ranges() {
 			let lo = u64::from(start - base);
@@ -330,7 +334,14 @@ impl SendBuffer {
 				}
 			}
 		}
-		losses.into_iter()
+		losses.into_iter().filter(move |(loss, _)| {
+			if *loss != Dropped {
+				return true;
+			}
+			let within = drop_requests > 0;
+			drop_requests = drop_requests.saturating_sub(1);
+			within
+		})
 	}
 
 	pub(super) fn next_snd_actions(

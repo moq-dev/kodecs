@@ -653,6 +653,65 @@ fn a_nak_fits_the_negotiated_segment() {
 	assert_eq!(reported, 1456 / 4, "one full NAK this period");
 }
 
+/// A NAK is answered with no more bytes of drop requests than it took, the oldest losses first,
+/// and the peer's later NAKs get the rest answered, without giving up a packet it received.
+#[test]
+fn drop_requests_stay_within_the_nak_and_later_naks_get_the_rest() {
+	const LOST: u32 = 1456 / 4;
+	let mut now = Instant::ZERO;
+	let mut sender = DuplexConnection::new(new_connection(now));
+	let mut config = new_connection(now);
+	config.settings.too_late_packet_drop = false;
+	let mut receiver = DuplexConnection::new(config);
+
+	// Every other packet is lost however often it is sent, and the sender hears nothing back.
+	let mut unsent = 2 * LOST;
+	while sender.statistics().tx_dropped_data < u64::from(2 * LOST) {
+		now = now.saturating_add(Duration::from_millis(1));
+		if unsent > 0 {
+			sender.handle_data_input(now, Some((now, Bytes::from_static(b"payload"))));
+			unsent -= 1;
+		}
+		sender.check_timers(now);
+		while let Some((packet, _)) = sender.next_packet(now) {
+			if matches!(&packet, Data(data) if data.seq_number % 2 == 1) {
+				receiver.handle_packet_input(now, Ok((packet, remote_addr())));
+			}
+		}
+	}
+	while receiver.next_packet(now).is_some() {}
+	assert_eq!(receiver.statistics().rx_unique_data, u64::from(LOST));
+
+	let mut answers = Vec::new();
+	while receiver.statistics().rx_dropped_data < u64::from(LOST) {
+		assert!(answers.len() < 100, "{answers:?} drop requests don't converge");
+		now = now.saturating_add(Duration::from_millis(10));
+		receiver.check_timers(now);
+		while let Some((packet, _)) = receiver.next_packet(now) {
+			let nak = matches!(&packet, Control(control) if matches!(control.control_type, Nak(_)));
+			let size = packet.wire_size();
+			sender.handle_packet_input(now, Ok((packet, remote_addr())));
+			let (mut requests, mut bytes) = (0, 0);
+			while let Some((packet, _)) = sender.next_packet(now) {
+				if matches!(&packet, Control(control) if matches!(control.control_type, DropRequest { .. })) {
+					requests += 1;
+					bytes += packet.wire_size();
+				}
+				receiver.handle_packet_input(now, Ok((packet, remote_addr())));
+			}
+			if nak {
+				assert!(requests == 1 || bytes <= size, "{bytes} bytes answer {size}");
+				answers.push(requests);
+			}
+		}
+	}
+	assert_eq!(answers.iter().sum::<u32>(), LOST, "one per loss: {answers:?}");
+	assert_eq!(answers[0], (44 + 1456) / (44 + 8), "a full NAK's worth");
+	receiver.check_timers(now);
+	let released = std::iter::from_fn(|| receiver.next_data(now)).count();
+	assert_eq!(released, LOST as usize, "every packet received is released");
+}
+
 /// A connection that received media and then ends its own stream closes once the application
 /// takes that media: the peer stops on our SHUTDOWN, so no ACK2 for it ever comes.
 #[test]

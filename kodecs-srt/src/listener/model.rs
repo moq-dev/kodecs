@@ -144,7 +144,7 @@ impl Run {
 			.callers
 			.get(&CALLER)
 			.into_iter()
-			.flatten()
+			.flat_map(|address| &address.slots)
 			.filter_map(|slot| match slot {
 				Slot::Live(session) => Some(session),
 				Slot::Retired(..) => None,
