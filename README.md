@@ -10,7 +10,7 @@ Media crates for Rust that work independently of [MoQ](https://github.com/moq-de
 | [`kodecs-mpegts`](kodecs-mpegts) | Sans-io MPEG transport stream parsing, packetization, scheduling and clock recovery | Pending first release |
 | [`kodecs-nvenc`](kodecs-nvenc) | NVENC and NVDEC, loaded from the NVIDIA driver at runtime on Linux | [crates.io](https://crates.io/crates/kodecs-nvenc) |
 | [`kodecs-opus`](kodecs-opus) | Opus decoding and encoding in safe Rust from libopus 1.6.1 | [crates.io](https://crates.io/crates/kodecs-opus) |
-| [`kodecs-pipewire`](kodecs-pipewire) | PipeWire streaming, registry, and SPA types, loaded at runtime on Linux | Pending first release |
+| [`kodecs-pipewire`](kodecs-pipewire) | PipeWire streaming, registry, and SPA types, loaded at runtime on Linux | [crates.io](https://crates.io/crates/kodecs-pipewire) |
 | [`kodecs-rtmp`](kodecs-rtmp) | RTMP handshake, chunk codec, AMF0, and session state machines | [crates.io](https://crates.io/crates/kodecs-rtmp) |
 | [`kodecs-srt`](kodecs-srt) | Sans-io SRT in live mode: handshakes, retransmission, TSBPD, and statistics | [crates.io](https://crates.io/crates/kodecs-srt) |
 | [`kodecs-v4l`](kodecs-v4l) | Video4Linux 2 bindings | [crates.io](https://crates.io/crates/kodecs-v4l) |
