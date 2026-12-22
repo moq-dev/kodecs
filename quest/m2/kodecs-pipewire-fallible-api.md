@@ -2,23 +2,24 @@
 
 ## Goal
 
-`Loop::add_io`, `add_idle`, `add_event`, and `add_timer` (and
-`channel::Receiver::attach`, which wraps `add_io`) abort the process with the
-errno when libpipewire returns no source, as at `RLIMIT_NOFILE` (EMFILE),
-`max_user_watches`, or for an fd it cannot poll.
+`Loop::add_io` and `add_timer` (and `channel::Receiver::attach`, which wraps
+`add_io`) abort the process with the errno when libpipewire returns no source, as at
+`RLIMIT_NOFILE` (EMFILE), at `max_user_watches`, or for a descriptor already in the
+loop (EEXIST). A regular file does not: libpipewire polls it as an idle source when
+`epoll_ctl` answers `EPERM`.
 [moq-dev/kodecs#301](https://github.com/moq-dev/kodecs/pull/301) chose abort
 because libpipewire's failure path frees the source while it is still linked
 into the loop (`spa/plugins/support/loop.c` `get_source`, then
 `error_exit_free: free(source)`, through 1.6.11 and upstream master), so
 returning an error lets safe code reach a use-after-free on that loop.
 
-Once a libpipewire release unlinks the source before freeing it, make the five
+Once a libpipewire release unlinks the source before freeing it, make the three
 return `Result<_, Error>` carrying the errno (`Error::SpaError`, or
 `Error::CreationFailed` if errno is unset), require that release at load time
 so older ones fail `kodecs_pipewire::load()` rather than corrupt a loop, and
 replace `source_or_abort` and its subprocess test with a real-failure test
-(`add_io` on fd -1 returns `EBADF` and the loop stays usable). This breaks the
-public API, so it lands with a `!` title.
+(`add_io` on a descriptor already in the loop returns `EEXIST`, and the loop
+stays usable). This breaks the public API, so it lands with a `!` title.
 
 ## Plan
 
@@ -27,3 +28,7 @@ Decided 2026-12-13 (maintainer, /quest-run): ✅ file the libpipewire use-after-
 ## Waiting
 
 - pipewire/pipewire: a libpipewire release that unlinks a failed source before freeing it, checked by reading `error_exit_free` in that release's `spa/plugins/support/loop.c`.
+
+## Related
+
+- [Loop](/quest/m1/kodecs-pipewire/loop.md) - deletes `add_idle` and `add_event`, which abort the same way until then
