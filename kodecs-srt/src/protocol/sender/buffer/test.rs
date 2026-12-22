@@ -405,7 +405,7 @@ fn nak() {
 	assert_eq!(
 		loss,
 		vec![
-			(Dropped, SeqNumber(0)..SeqNumber(1)),
+			(Ignored, SeqNumber(0)..SeqNumber(1)),
 			(Added, SeqNumber(1)..SeqNumber(3)),
 			(Ignored, SeqNumber(3)..SeqNumber(4)),
 		]
@@ -417,6 +417,67 @@ fn nak() {
 		.add_to_loss_list([SeqNumber(1), SeqNumber(2)].iter().collect())
 		.collect::<Vec<_>>();
 	assert_eq!(loss, vec![(Added, SeqNumber(1)..SeqNumber(3)),]);
+}
+
+/// Only packets dropped since the peer's last ACK count as dropped, wherever that ACK falls and
+/// whether or not anything is left in the buffer.
+#[test]
+fn only_unacknowledged_packets_count_as_dropped() {
+	use Loss::*;
+	let everything = || CompressedLossList::from(SeqNumber(SeqNumber::MAX - 5)..SeqNumber(8));
+	let start = SeqNumber(SeqNumber::MAX - 5);
+	let mut buffer = SendBuffer::new(&new_settings(), None);
+	let losses = |buffer: &mut SendBuffer| buffer.add_to_loss_list(everything()).collect::<Vec<_>>();
+	// Nothing was sent, so nothing was dropped.
+	assert_eq!(losses(&mut buffer), [(Ignored, start..SeqNumber(8))]);
+
+	for n in 0..6 {
+		buffer.push_data(test_data_packet(n, false)).unwrap();
+	}
+	let _ = buffer.next_snd_actions(Instant::ZERO, 6, None).count();
+	for _ in 0..4 {
+		buffer.pop_front();
+	}
+	assert_eq!(
+		losses(&mut buffer),
+		[
+			(Ignored, start..SeqNumber(0)),
+			(Dropped, SeqNumber(0)..SeqNumber(4)),
+			(Added, SeqNumber(4)..SeqNumber(6)),
+			(Ignored, SeqNumber(6)..SeqNumber(8)),
+		]
+	);
+
+	// This ACK is short of the front, so it is refused, but the peer is past packets 0 and 1.
+	assert!(
+		buffer
+			.update_largest_acked_seq_number(SeqNumber(2), None, None)
+			.is_err()
+	);
+	// An older one changes nothing.
+	assert!(
+		buffer
+			.update_largest_acked_seq_number(SeqNumber(1), None, None)
+			.is_err()
+	);
+	// Nor does one for packets never sent.
+	assert!(
+		buffer
+			.update_largest_acked_seq_number(SeqNumber(7), None, None)
+			.is_err()
+	);
+	assert_eq!(losses(&mut buffer)[1], (Dropped, SeqNumber(2)..SeqNumber(4)));
+
+	buffer.pop_front();
+	buffer.pop_front();
+	assert_eq!(
+		losses(&mut buffer)[1],
+		(Dropped, SeqNumber(2)..SeqNumber(6)),
+		"buffer empty"
+	);
+	let _ = buffer.update_largest_acked_seq_number(SeqNumber(6), None, None);
+	assert_eq!(losses(&mut buffer), [(Ignored, start..SeqNumber(8))]);
+	buffer.assert_bounded();
 }
 
 #[test]
@@ -467,7 +528,7 @@ fn loss_ranges_spanning_half_the_space() {
 			.add_to_loss_list(CompressedLossList::from(start..start + half))
 			.collect::<Vec<_>>(),
 		vec![
-			(Dropped, SeqNumber(half + 5)..start + half),
+			(Ignored, SeqNumber(half + 5)..start + half),
 			(Ignored, start..SeqNumber(half + 5))
 		]
 	);

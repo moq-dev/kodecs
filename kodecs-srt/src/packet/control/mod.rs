@@ -59,8 +59,6 @@ pub struct ControlPacket {
 
 impl ControlPacket {
 	pub(crate) const HEADER_SIZE: usize = super::Packet::HEADER_SIZE.0 as usize;
-	/// The wire size of a drop request, which carries its range's two sequence numbers.
-	const DROP_REQUEST_SIZE: usize = Self::HEADER_SIZE + 2 * size_of::<u32>();
 }
 
 /// The different kind of control packets
@@ -955,13 +953,6 @@ impl CompressedLossList {
 
 	pub(crate) fn iter_compressed(&self) -> impl Iterator<Item = u32> + '_ {
 		self.0.iter().copied()
-	}
-
-	/// The most drop requests a NAK carrying this list is answered with: as many as take no more
-	/// bytes on the wire than the NAK itself, and always one.
-	pub(crate) fn drop_request_budget(&self) -> usize {
-		let nak = ControlPacket::HEADER_SIZE + self.0.len() * size_of::<u32>();
-		(nak / ControlPacket::DROP_REQUEST_SIZE).max(1)
 	}
 
 	/// The losses as inclusive `(first, last)` ranges, without expanding them.
