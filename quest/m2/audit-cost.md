@@ -37,6 +37,12 @@ Rejected:
 - A release shell without the C toolchain (`mkShellNoCC`): rustc links through `cc`. (`devShells.release` keeps `pkgs.mkShell`'s C toolchain while dropping `swole` and dev-only tools.)
 - Excluding kodecs-nvenc's vendored headers from its package: they hold the package's only copy of NVIDIA's license notice, which covers the bindings generated from them.
 
+Settled (2026-12-21, `/quest-plan` audit):
+
+- ✅ Run monthly, set in `## Scheduled` by each run (rejected: weekly). The run due
+  on 2026-12-21 schedules the next for 2027-01-21. The
+  [crate deep read](/quest/m2/audit-crate.md) runs weekly instead.
+
 ## Role
 
 - advice

@@ -39,10 +39,15 @@ Check first:
 
 No `Required` on m1: m1 also holds kodecs-h264's decoder, which would hold this audit for months.
 
+Settled (2026-12-21, `/quest-plan` audit):
+
+- ✅ Run monthly, set in `## Scheduled` by each run (rejected: weekly). The
+  [crate deep read](/quest/m2/audit-crate.md) runs weekly instead.
+
 ## Role
 
 - advice
 
 ## Scheduled
 
-- 2026-12-27 - one week after the last run
+- 2027-01-20 - one month after the last run

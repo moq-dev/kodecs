@@ -49,6 +49,11 @@ Settled (2026-12-10, `/quest-plan` backlog audit):
 - ✅ Run by schedule without gating on all of `m1` (rejected: keeping the `m1`
   milestone gate, which holds this audit behind multi-month decoder work).
 
+Settled (2026-12-21, `/quest-plan` audit):
+
+- ✅ Run monthly, set in `## Scheduled` by each run (rejected: weekly). The
+  [crate deep read](/quest/m2/audit-crate.md) runs weekly instead.
+
 ### Test coverage
 
 Fetch the inputs with `just fetch` and measure once on Linux in `.#reference`
@@ -101,4 +106,4 @@ before filing a follow-up.
 
 ## Scheduled
 
-- 2026-12-27 - one week after the last run
+- 2027-01-20 - one month after the last run

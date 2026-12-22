@@ -27,7 +27,9 @@ manifest still works at the library MSRV. Verify a consumer can resolve and
 build each crate on kodecs's declared `rust-version` (currently Rust 1.91 in
 workspace `Cargo.toml`; any MSRV increase, such as matching `moq-dev/moq`'s
 `quest/0.22.x/rust-1-96-msrv.md`, is a separate kodecs decision and must not be
-silently assumed during this build-toolchain bump).
+silently assumed during this build-toolchain bump). In passing, correct the root
+`Cargo.toml` comment calling 1.91 the floor moq-dev/moq's crates promise. Theirs is
+now 1.96, so kodecs's is lower.
 
 ## Waiting
 

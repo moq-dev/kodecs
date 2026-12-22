@@ -9,6 +9,17 @@ keeps output bit-exact and every proof passing, and reports its effect.
 
 ## Plan
 
+- Decided 2026-12-21 (maintainer, `/quest-plan` audit): ✅ this runs after the
+  [encoder](/quest/m1/kodecs-h264/encoder/README.md), so it moved from `m1` to `m2`
+  (rejected: keeping it first).
+- A profile over seven clips on 2026-12-21 (x86_64): deblocking 20%, chroma motion
+  compensation 7%, all CABAC residual about 7%, the 4x4 inverse transform and add
+  5%, picture store 4%. About 40% of deblocking is pixel arithmetic and under 20%
+  is boundary strength, so do CABAC residual after the pixel kernels. The next
+  structural step is moving the filter from i16 to u8 lanes, so 16 luma lines, or
+  Cb and Cr together, fit one vector (not prototyped).
+- Skip the picture pool and per-picture resets. Fixing both saved 0.13% of
+  instructions and no measurable time.
 - No fixed bar (maintainer, 2026-11-28): ffmpeg is the number to beat, and
   OpenH264 is the comparison for what kodecs-h264 replaces.
 - Decided 2026-12-14 (maintainer, `/quest-run`, pre-start advice): ✅ reorder

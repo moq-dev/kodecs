@@ -70,6 +70,11 @@ Settled (2026-12-10, `/quest-plan` backlog audit):
 
 - ✅ Move from `m3` to `m2` alongside the other recurring audits (rejected: leaving in `m3`).
 
+Settled (2026-12-21, `/quest-plan` audit):
+
+- ✅ Run monthly, set in `## Scheduled` by each run (rejected: weekly). The
+  [crate deep read](/quest/m2/audit-crate.md) runs weekly instead.
+
 ## Role
 
 - advice
@@ -80,4 +85,4 @@ Settled (2026-12-10, `/quest-plan` backlog audit):
 
 ## Scheduled
 
-- 2026-12-27 - one week after the previous run
+- 2027-01-20 - one month after the previous run

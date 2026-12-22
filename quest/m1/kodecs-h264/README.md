@@ -186,7 +186,7 @@ Decided 2026-12-10 (maintainer, `/quest-plan` scope audit), superseding the
 benchmark decisions above and the earlier 2026-12-10 `#231` benchmark line:
 
 - ✅ Scope: keep H.264 bitstream syntax, the High-profile decoder, and decoder
-  speed optimizations ([decoder/speed.md](/quest/m1/kodecs-h264/decoder/speed.md));
+  speed optimizations ([decoder/speed.md](/quest/m2/kodecs-h264-decoder-speed.md));
   drop the software encoder (rejected: syntax-only; freezing the decoder
   without speed work; keeping the real-time or offline encoder). The
   encoder half is reversed below.
@@ -209,6 +209,16 @@ latency only, leaving the encoder's speed and quality ungated
 real-time roadmap's sub-frame output, intra refresh, screen-content tools,
 multithreading, High profile encoding, and offline compression stay dropped.
 
+Decided 2026-12-21 (maintainer, `/quest-plan` audit), superseding the 2026-12-12
+line's drop of multithreading: ✅ the encoder may split macroblock rows across
+threads, with the same bytes at any thread count and one thread by default
+(rejected: slice threads; kernels only). Speed now matters more than when that line
+was written, because moq-video made this its default software encoder. The
+[encoder](/quest/m1/kodecs-h264/encoder/README.md) comes before further
+[decoder speed work](/quest/m2/kodecs-h264-decoder-speed.md). Frame threading stays
+out for both.
+
 The spike proved the approach. The harness (`kodecs-h264-harness`, with
 OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.
-What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md) (m1). Verus stays frozen on the existing verified surface.
+What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md)'s loss recovery and
+configuration, and [the encoder](/quest/m1/kodecs-h264/encoder/README.md)'s speed. Verus stays frozen on the existing verified surface.

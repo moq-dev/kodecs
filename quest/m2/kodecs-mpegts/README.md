@@ -4,8 +4,8 @@
 
 Consolidate `kodecs-mpegts`'s internal clocks, continuity, multiplex TR 101 290,
 Annex-B scanning, and `Schedule` table repetition into single-owner
-abstractions, verify the crate with `proptest` state-machine models and
-`cargo-fuzz` targets with regression replay, and consolidate ported unit tests.
+abstractions, verified by `proptest` state-machine models written first, and
+consolidate ported unit tests.
 
 ## Plan
 

@@ -10,6 +10,12 @@ memory/allocation caps with the `fuzz` feature, `examples/fuzz-seeds.rs`,
 
 ## Plan
 
+Decided 2026-12-21 (maintainer, `/quest-plan` audit), superseding the plan to fuzz
+after consolidation: ✅ fuzz before 0.1.0 publishes (rejected: after
+[consolidation](/quest/m2/kodecs-mpegts/consolidate.md)). The entry points take
+bytes or simple calls, and a throwaway harness needed nothing from consolidation
+and found a scheduler panic within 45 seeds.
+
 Imported 2026-12-07 from [#220](https://github.com/moq-dev/kodecs/issues/220)
 (the pure-TS half of `moq-dev/moq`'s `quest/m3/ts-verify/fuzz.md` from
 [moq-dev/moq#11127](https://github.com/moq-dev/moq/pull/11127)).
@@ -30,14 +36,13 @@ Match `kodecs-srt` and `kodecs-rtmp`'s fuzzing setup so `just fuzz` and
   workspace-wide and would otherwise collide with `stream`, `split`, `session`,
   or `differential`) covering demux, PSI/SI, PES/verbatim/SCTE-35, `mux_rate`,
   `step`, `video`/`video_timing`, and `Schedule`/packet writing under linear
-  memory/allocation caps.
+  memory/allocation caps. Assert that work stays linear in the input too, by
+  counting it: the Nightly only flags an input that runs for 10 seconds.
+- Assert the same output whether input arrives whole or in random chunks, and that
+  `Schedule` conserves every payload byte.
 - Add regression tests replaying `kodecs-mpegts/fuzz/regressions/` under
   `just test` (and therefore `just ci`), and register the new target names in
   `.github/workflows/fuzz.yml`.
-
-## Required
-
-- [Consolidate kodecs-mpegts](/quest/m2/kodecs-mpegts/consolidate.md) - waits for `0.1.0` publication and the unified post-consolidation `Demux`/`Schedule`/module surfaces
 
 ## Related
 

@@ -45,10 +45,15 @@ Settled (2026-12-10, `/quest-plan` backlog audit):
 - ✅ Run by schedule without gating on all of `m1` (rejected: keeping the `m1`
   milestone gate).
 
+Settled (2026-12-21, `/quest-plan` audit):
+
+- ✅ Run monthly, set in `## Scheduled` by each run (rejected: weekly). The
+  [crate deep read](/quest/m2/audit-crate.md) runs weekly instead.
+
 ## Role
 
 - advice
 
 ## Scheduled
 
-- 2026-12-27 - one week after the last run
+- 2027-01-20 - one month after the last run

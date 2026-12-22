@@ -2,4 +2,7 @@
 
 ## Goal
 
-Next priority work: crate fixes, CI speedups, first publishes and extractions (such as `kodecs-mpegts`), and `kodecs-h264`'s decoder and Constrained Baseline encoder. Recurring audits and upstream syncs live in `m2`.
+Fix the bugs users can see, make the Nightly a signal people can trust, and
+put the H.264 encoder and a publishable `kodecs-mpegts` ahead of further decoder
+tuning. Not planned: new codecs, frame threading, or proving more of the code with
+Verus.
