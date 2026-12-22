@@ -3,7 +3,7 @@ mod session;
 mod statistics;
 
 use std::{
-	collections::{BTreeSet, HashMap},
+	collections::{BTreeSet, HashMap, VecDeque},
 	fmt::Debug,
 	net::SocketAddr,
 	time::Duration,
@@ -39,12 +39,20 @@ const COOKIE_BUCKET: Duration = Duration::from_secs(60);
 /// waits for a session to end and its caller's cookies to expire, at most two cookie buckets.
 const CALLERS_PER_ADDRESS: usize = 2;
 
+/// The refused callers a listener remembers: as many as one IPv4 address can hold at once, at
+/// every port it can send from.
+const REFUSALS: usize = u16::MAX as usize * CALLERS_PER_ADDRESS;
+
 /// Accepts many SRT callers on one socket, demultiplexing them by remote address and caller.
 ///
 /// Inductions are answered statelessly with a keyed SYN cookie, so a session exists only for
 /// a caller that proved it receives at its address by echoing the cookie in its conclusion.
 /// Every session is dropped once its peer has been silent for the peer idle timeout, so the
 /// session table is bounded by the callers that answer, not by the packets anyone sends.
+/// A caller the driver accepts is remembered until its cookie expires, and one waiting for an
+/// answer until it gets one or goes silent, so the driver bounds both by whom it refuses. Only
+/// the most recent refused callers are remembered, about 130,000: an older one that concludes
+/// again is asked about again.
 ///
 /// Each caller at an address gets its own session, as in libsrt: a conclusion reaches the
 /// session its caller's socket id and initial sequence number opened, and every other packet
@@ -70,6 +78,11 @@ pub struct MultiplexListener {
 	callers: HashMap<SocketAddr, Address>,
 	/// Each address in `callers` once, at its [`Address::wake`].
 	deadlines: BTreeSet<(Instant, SocketAddr)>,
+	/// The last sessions refused, oldest first, whether or not `callers` still remembers them:
+	/// it remembers no refused caller but these.
+	refused: VecDeque<SessionId>,
+	/// The most `refused` holds: [`REFUSALS`], but in tests.
+	max_refused: usize,
 	next_generation: u64,
 	stats: ListenerStatistics,
 	stats_timer: Timer,
@@ -107,24 +120,50 @@ type Caller = (SocketId, SeqNumber);
 
 /// What the listener remembers of one caller at an address.
 #[derive(Debug)]
-#[expect(
-	clippy::large_enum_variant,
-	reason = "at most two per address, each retired one for at most two cookie buckets, so boxing buys nothing"
-)]
 enum Slot {
-	/// Its session, until its peer goes silent or its connection drops.
-	Live(Session),
+	/// Its session, until its peer goes silent, its connection drops, or newer refusals push a
+	/// refused one out. Boxed, since most of the callers in a flood are retired ones.
+	Live(Box<Session>),
 	/// An ended session's caller the listener answered, until its cookie expires, so a late
 	/// copy of its conclusion can't open the session again.
-	Retired(Caller, Instant),
+	Retired {
+		/// The generation of its session's [`SessionId`].
+		generation: u64,
+		caller: Caller,
+		until: Instant,
+	},
 }
 
 impl Slot {
 	fn caller(&self) -> Caller {
 		match self {
 			Self::Live(session) => session.caller,
-			Self::Retired(caller, _) => *caller,
+			Self::Retired { caller, .. } => *caller,
 		}
+	}
+
+	fn generation(&self) -> u64 {
+		match self {
+			Self::Live(session) => session.id.1,
+			Self::Retired { generation, .. } => *generation,
+		}
+	}
+
+	/// End its session, returning whether the caller is still remembered: only while its cookie
+	/// is accepted, and only if the listener answered it. One that never opened can start over
+	/// with the same conclusion, since nothing was sent under its keys.
+	fn end(&mut self, now: Instant) -> bool {
+		if let Self::Live(session) = self {
+			if !session.state.retires() {
+				return false;
+			}
+			*self = Self::Retired {
+				generation: session.id.1,
+				caller: session.caller,
+				until: session.cookie_expiry,
+			};
+		}
+		matches!(self, Self::Retired { until, .. } if now < *until)
 	}
 
 	/// When a session's peer has been silent for `idle`, or a retired caller's cookies expire.
@@ -133,7 +172,7 @@ impl Slot {
 		test::VISITS.set(test::VISITS.get() + 1);
 		match self {
 			Self::Live(session) => session.last_seen.saturating_add(idle),
-			Self::Retired(_, until) => *until,
+			Self::Retired { until, .. } => *until,
 		}
 	}
 }
@@ -169,6 +208,8 @@ impl MultiplexListener {
 			rng,
 			callers: Default::default(),
 			deadlines: Default::default(),
+			refused: Default::default(),
+			max_refused: REFUSALS,
 			next_generation: 0,
 			stats: Default::default(),
 			stats_timer: Timer::new(now, Duration::from_secs(1)),
@@ -202,7 +243,7 @@ impl MultiplexListener {
 		if let Some(session) = self.route(from, &packet.0) {
 			// Never back, whatever the driver's clock does, so a deadline only moves later.
 			session.last_seen = session.last_seen.max(now);
-			return session.state.handle_packet(now, session.id, packet);
+			return session.state.handle_packet(session.id, packet);
 		}
 
 		// Outside a session, only a handshake means anything: an induction is answered
@@ -253,54 +294,45 @@ impl MultiplexListener {
 					COOKIE_BUCKET.saturating_mul(u32::try_from(minted.saturating_add(2)).unwrap_or(u32::MAX)),
 				);
 
-				// The conclusion repeats what the induction carried, so its response can be
-				// rebuilt for a caller that retransmits its induction.
-				let induction = HandshakeControlInfo {
-					shake_type: ShakeType::Induction,
-					info: HandshakeVsInfo::V5(HsV5Info::default()),
-					..shake.clone()
-				};
 				let local_sockid = self.rng.random();
-				let listen = Listen::concluding(
-					self.settings.clone(),
-					local_sockid,
-					self.rng.fork(),
-					from,
-					cookie,
-					induction_response(&self.settings, local_sockid, timestamp, induction, cookie),
-				);
+				let listen = Listen::concluding(self.settings.clone(), local_sockid, self.rng.fork(), from, cookie);
 				let packet = Packet::Control(ControlPacket {
 					timestamp,
 					dest_sockid,
 					control_type: ControlTypes::Handshake(shake),
 				});
 				let session_id = SessionId(from, self.next_generation);
+				let Some((state, action)) = SessionState::conclude(listen, now, session_id, (packet, from)) else {
+					self.stats.rx_unsolicited += 1;
+					return Action::WaitForInput;
+				};
 				self.next_generation = self
 					.next_generation
 					.checked_add(1)
 					.expect("session generations exhausted");
-				let mut session = Session {
+				let idle = self.settings.peer_idle_timeout;
+				let slot = Slot::Live(Box::new(Session {
 					local_sockid,
 					caller,
 					cookie,
 					cookie_expiry,
 					id: session_id,
-					state: SessionState::ConclusionWait(listen),
+					state,
 					last_seen: now,
-				};
-				let action = session.state.handle_packet(now, session_id, (packet, from));
-				let idle = self.settings.peer_idle_timeout;
-				let slot = Slot::Live(session);
+				}));
 				let address = self.callers.entry(from).or_insert_with(|| {
 					let wake = slot.deadline(idle);
 					self.deadlines.insert((wake, from));
 					Address {
-						slots: Vec::new(),
+						slots: Vec::with_capacity(CALLERS_PER_ADDRESS),
 						wake,
 					}
 				});
 				address.slots.push(slot);
 				address.arm(from, now, idle, &mut self.deadlines);
+				if matches!(action, Action::RejectConnection(..)) {
+					self.remember_refusal(session_id, now);
+				}
 				action
 			}
 			_ => {
@@ -313,11 +345,14 @@ impl MultiplexListener {
 	/// Panics if the listener, just after a timer, keeps a session whose peer has been silent for
 	/// its idle timeout, or remembers an ended caller whose cookies have expired, or one past the
 	/// expiry of any cookie it could replay, or a caller twice, or more callers at an address
-	/// than [`CALLERS_PER_ADDRESS`]. Those bound this memory by the addresses that answer,
-	/// however many callers each names.
+	/// than [`CALLERS_PER_ADDRESS`], or a refused caller that isn't one of the last
+	/// `max_refused`. Those bound this memory by the callers the driver accepts or leaves
+	/// waiting, however many conclude.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn assert_bounded(&self, now: Instant) {
 		self.assert_armed();
+		assert!(self.refused.len() <= self.max_refused, "remembers too many refusals");
+		let refused: std::collections::HashSet<_> = self.refused.iter().collect();
 		for (from, Address { slots, .. }) in &self.callers {
 			assert!(
 				(1..=CALLERS_PER_ADDRESS).contains(&slots.len()),
@@ -333,13 +368,17 @@ impl MultiplexListener {
 				let until = match slot {
 					Slot::Live(session) => {
 						assert!(
+							!matches!(session.state, SessionState::Rejecting(..)) || refused.contains(&session.id),
+							"{from}'s refusal is never forgotten"
+						);
+						assert!(
 							session.last_seen <= now && now - session.last_seen < self.settings.peer_idle_timeout,
 							"{from}'s session outlived its idle timeout, last seen at {:?}",
 							session.last_seen
 						);
 						session.cookie_expiry
 					}
-					Slot::Retired(_, until) => {
+					Slot::Retired { until, .. } => {
 						assert!(now < *until, "a retired caller outlived its cookies at {until:?}");
 						*until
 					}
@@ -432,7 +471,7 @@ impl MultiplexListener {
 			.slots
 			.iter_mut()
 			.find_map(|slot| match slot {
-				Slot::Live(session) if belongs(session) => Some(session),
+				Slot::Live(session) if belongs(session) => Some(&mut **session),
 				_ => None,
 			})
 	}
@@ -441,37 +480,32 @@ impl MultiplexListener {
 	/// retired callers whose cookies have expired.
 	fn expire(&mut self, from: SocketAddr, now: Instant) {
 		let idle = self.settings.peer_idle_timeout;
-		self.settle(from, now, |slot| slot.deadline(idle) <= now);
+		self.retain(from, now, |slot| now < slot.deadline(idle) || slot.end(now));
 	}
 
 	/// End `from`'s session `id`.
 	fn remove_session(&mut self, id: SessionId, now: Instant) {
-		self.settle(
-			id.0,
-			now,
-			|slot| matches!(slot, Slot::Live(session) if session.id == id),
-		);
+		self.retain(id.0, now, |slot| slot.generation() != id.1 || slot.end(now));
 	}
 
-	/// Retire or forget each of `from`'s callers that `ends`. An ended session's caller is
-	/// remembered while its cookie is accepted only if the listener answered it: one that never
-	/// opened can start over with the same conclusion, since nothing was sent under its keys.
-	fn settle(&mut self, from: SocketAddr, now: Instant, ends: impl Fn(&Slot) -> bool) {
+	/// Remember that `id`'s caller was refused, forgetting the oldest refusal past the limit. That
+	/// turns nobody away: nothing was sent under a refused caller's keys, so one that concludes
+	/// again is only asked about again.
+	fn remember_refusal(&mut self, id: SessionId, now: Instant) {
+		self.refused.push_back(id);
+		if self.refused.len() > self.max_refused
+			&& let Some(oldest) = self.refused.pop_front()
+		{
+			self.retain(oldest.0, now, |slot| slot.generation() != oldest.1);
+		}
+	}
+
+	/// Keep each of `from`'s callers that `keep` does.
+	fn retain(&mut self, from: SocketAddr, now: Instant, keep: impl FnMut(&mut Slot) -> bool) {
 		let Some(address) = self.callers.get_mut(&from) else {
 			return;
 		};
-		address.slots.retain_mut(|slot| {
-			if !ends(slot) {
-				return true;
-			}
-			match slot {
-				Slot::Live(session) if session.state.retires() && now < session.cookie_expiry => {
-					*slot = Slot::Retired(session.caller, session.cookie_expiry);
-					true
-				}
-				_ => false,
-			}
-		});
+		address.slots.retain_mut(keep);
 		address.arm(from, now, self.settings.peer_idle_timeout, &mut self.deadlines);
 		if address.slots.is_empty() {
 			self.callers.remove(&from);
@@ -502,7 +536,7 @@ impl MultiplexListener {
 			.slots
 			.iter_mut()
 			.find_map(|slot| match slot {
-				Slot::Live(session) if session.id == id => Some(session),
+				Slot::Live(session) if session.id == id => Some(&mut **session),
 				_ => None,
 			})
 	}
@@ -515,9 +549,12 @@ impl MultiplexListener {
 	) -> Action<'_> {
 		match self.session(session_id, now) {
 			Some(session) => {
+				let asked = session.state.is_pending();
 				let mut action = session.state.handle_access_control_response(now, session_id, response);
-				if let Action::OpenConnection(_, opened) = &mut action {
-					opened.1.settings.peer_last_seen = session.last_seen;
+				match &mut action {
+					Action::OpenConnection(_, opened) => opened.1.settings.peer_last_seen = session.last_seen,
+					Action::RejectConnection(..) if asked => self.remember_refusal(session_id, now),
+					_ => {}
 				}
 				action
 			}
@@ -552,7 +589,7 @@ impl MultiplexListener {
 				self.stats.cx_inbound += 1;
 			}
 			// The session stays, answering a retried conclusion with the same refusal, until
-			// its caller goes silent.
+			// its caller goes silent or newer refusals push it out.
 			RejectConnection(_) => {
 				self.stats.cx_rejected += 1;
 			}

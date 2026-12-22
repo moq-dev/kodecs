@@ -80,7 +80,7 @@ fn retired(listener: &MultiplexListener) -> Vec<Instant> {
 	let slots = listener.callers.values().flat_map(|address| &address.slots);
 	slots
 		.filter_map(|slot| match slot {
-			Slot::Retired(_, until) => Some(*until),
+			Slot::Retired { until, .. } => Some(*until),
 			Slot::Live(_) => None,
 		})
 		.collect()
@@ -365,7 +365,7 @@ fn a_restarted_caller_can_connect_before_the_previous_route_expires() {
 		.iter()
 		.map(|slot| match slot {
 			Slot::Live(session) => (session.id, session.local_sockid),
-			Slot::Retired(..) => panic!("both sessions are open"),
+			Slot::Retired { .. } => panic!("both sessions are open"),
 		})
 		.collect();
 	assert_eq!(sockets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [old, new]);
@@ -430,6 +430,93 @@ fn refused_callers_from_one_address_stay_bounded() {
 	}
 	assert_eq!(admitted, CALLERS_PER_ADDRESS);
 	assert_eq!(live(&listener), CALLERS_PER_ADDRESS);
+}
+
+/// However many callers are refused, the listener remembers the last `max_refused` and nobody
+/// else goes without: callers waiting, opened, or retired since stay, and one whose refusal is
+/// forgotten is asked about again.
+#[test]
+fn refusals_are_forgotten_oldest_first() {
+	const LIMIT: usize = 4;
+	let refuse = || AccessControlResponse::Rejected(RejectReason::User(100));
+	let mut listener = MultiplexListener {
+		max_refused: LIMIT,
+		..listener()
+	};
+	let mut now = start();
+	let caller = (SocketId(2), SeqNumber(2));
+
+	let (Some(retired), _) = dial(&mut listener, now, 1, caller) else {
+		panic!("connection")
+	};
+	verdict(&mut listener, now, retired, AccessControlResponse::Accepted(None));
+	now = now.saturating_add(listener.settings.peer_idle_timeout);
+	listener.handle_input(now, Input::Timer);
+	let (Some(open), _) = dial(&mut listener, now, 2, caller) else {
+		panic!("connection")
+	};
+	verdict(&mut listener, now, open, AccessControlResponse::Accepted(None));
+	let (Some(waiting), _) = dial(&mut listener, now, 3, caller) else {
+		panic!("connection")
+	};
+	let keep = remembered(&listener);
+	assert_eq!(keep.len(), 3);
+
+	let mut conclusions = Vec::new();
+	for port in 1000..1100 {
+		// Every third caller is refused before the driver is asked about it.
+		let unsupported = (port % 3 == 0).then_some(Unsupported::Filter);
+		let (id, conclusion) = dial_as(&mut listener, now, port, caller, unsupported);
+		assert_eq!(id.is_none(), unsupported.is_some());
+		if let Some(id) = id {
+			verdict(&mut listener, now, id, refuse());
+		}
+		conclusions.push((conclusion, SocketAddr::new(conn_addr().ip(), port)));
+		listener.assert_bounded(now);
+	}
+	let mut everyone = remembered(&listener);
+	everyone.retain(|from, _| !keep.contains_key(from));
+	let last: Vec<_> = conclusions[100 - LIMIT..].iter().map(|(_, from)| *from).collect();
+	assert_eq!(everyone.into_keys().collect::<Vec<_>>(), last);
+	for (from, callers) in &keep {
+		assert_eq!(remembered(&listener).get(from), Some(callers));
+	}
+
+	// The newest is refused again unasked. The oldest is asked about, and may be let in.
+	let newest = Input::Packet(Ok(conclusions[99].clone()));
+	assert_matches!(listener.handle_input(now, newest), Action::RejectConnection(..));
+	let Action::RequestAccess(id, _) = listener.handle_input(now, Input::Packet(Ok(conclusions[0].clone()))) else {
+		panic!("asked again")
+	};
+	let opened = listener.handle_input(
+		now,
+		Input::AccessResponse(Some((id, AccessControlResponse::Accepted(None)))),
+	);
+	assert_matches!(opened, Action::OpenConnection(..));
+	verdict(&mut listener, now, waiting, AccessControlResponse::Accepted(None));
+	assert_eq!(listener.stats.cx_opened, 3);
+}
+
+/// A conclusion from before version 5 echoing a valid cookie opens no session: the driver would
+/// never be asked about one, so nothing could refuse it.
+#[test]
+fn an_older_version_keeps_no_state() {
+	let mut listener = listener();
+	let cookie = induce(&mut listener, start());
+	let conclusion = HandshakeControlInfo {
+		info: HandshakeVsInfo::V4(SocketType::Datagram),
+		..test_conclusion(cookie)
+	};
+	assert_eq!(
+		packet(&mut listener, start(), build_hs_pack(conclusion)),
+		Action::WaitForInput
+	);
+	assert!(listener.callers.is_empty());
+	assert_eq!(listener.stats.rx_unsolicited, 1);
+
+	// The same caller can still conclude with the version it was offered.
+	let conclusion = build_hs_pack(test_conclusion(cookie));
+	assert_matches!(packet(&mut listener, start(), conclusion), Action::RequestAccess(..));
 }
 
 /// A restart's cookie doesn't depend on the session it replaces, so it still opens a session
@@ -644,6 +731,17 @@ fn next_timer_wakes_for_each_expiry() {
 /// Dial from port `port` as `caller` and return its access request's session, if it gets one,
 /// with the conclusion that opened it.
 fn dial(listener: &mut MultiplexListener, now: Instant, port: u16, caller: Caller) -> (Option<SessionId>, Packet) {
+	dial_as(listener, now, port, caller, None)
+}
+
+/// [`dial`], asking for a feature the listener can't serve if `unsupported`.
+fn dial_as(
+	listener: &mut MultiplexListener,
+	now: Instant,
+	port: u16,
+	caller: Caller,
+	unsupported: Option<Unsupported>,
+) -> (Option<SessionId>, Packet) {
 	let from = SocketAddr::new(conn_addr().ip(), port);
 	let shake = |shake| HandshakeControlInfo {
 		socket_id: caller.0,
@@ -657,7 +755,11 @@ fn dial(listener: &mut MultiplexListener, now: Instant, port: u16, caller: Calle
 	let Some(ControlTypes::Handshake(response)) = response.control().map(|control| &control.control_type) else {
 		panic!("with a handshake")
 	};
-	let conclusion = build_hs_pack(shake(test_conclusion(response.syn_cookie)));
+	let mut conclusion = shake(test_conclusion(response.syn_cookie));
+	if let HandshakeVsInfo::V5(info) = &mut conclusion.info {
+		info.unsupported = unsupported;
+	}
+	let conclusion = build_hs_pack(conclusion);
 	let id = match listener.handle_input(now, Input::Packet(Ok((conclusion.clone(), from)))) {
 		Action::RequestAccess(id, _) => Some(id),
 		_ => None,
@@ -735,6 +837,7 @@ fn work_does_not_grow_with_remembered_callers() {
 /// One caller as the listener remembers it.
 #[derive(Clone, Debug, PartialEq)]
 struct Remembered {
+	generation: u64,
 	caller: Caller,
 	/// When a live session's peer was last heard from, and whether it retires once it ends.
 	live: Option<(Instant, bool)>,
@@ -746,14 +849,15 @@ type Everyone = std::collections::BTreeMap<SocketAddr, Vec<Remembered>>;
 
 fn remembered(listener: &MultiplexListener) -> Everyone {
 	let remember = |slot: &Slot| Remembered {
+		generation: slot.generation(),
 		caller: slot.caller(),
 		live: match slot {
 			Slot::Live(session) => Some((session.last_seen, session.state.retires())),
-			Slot::Retired(..) => None,
+			Slot::Retired { .. } => None,
 		},
 		until: match slot {
 			Slot::Live(session) => session.cookie_expiry,
-			Slot::Retired(_, until) => *until,
+			Slot::Retired { until, .. } => *until,
 		},
 	};
 	let callers = listener.callers.iter();
@@ -828,17 +932,21 @@ proptest! {
 
 	/// Whatever happens to callers, each wake expires exactly those a scan of every caller
 	/// would, the driver is never told to wake after the first of them is due, nor again at
-	/// once after a wake, and any other input leaves the callers at other addresses alone.
+	/// once after a wake, and any other input leaves the callers at other addresses alone, but
+	/// for forgetting exactly the refused ones older than the last `max_refused`.
 	#[test]
 	fn wakes_expire_whom_a_full_scan_would(
 		// Shorter and longer than a cookie lives.
 		idle in prop_oneof![Just(5), Just(90), Just(300)].prop_map(Duration::from_secs),
+		// Rarely, sometimes, and never past it.
+		max_refused in prop_oneof![Just(0), Just(1), Just(4), Just(REFUSALS)],
 		ops in proptest::collection::vec(op(), 1..60),
 	) {
 		let settings = ConnInitSettings { peer_idle_timeout: idle, ..ConnInitSettings::default() };
-		let mut listener = MultiplexListener { settings, ..listener() };
+		let mut listener = MultiplexListener { settings, max_refused, ..listener() };
 		let mut now = start();
 		let mut sessions = Vec::new();
+		let mut refusals = Vec::new();
 		let mut conclusions = Vec::new();
 		let wake = |listener: &mut MultiplexListener, now| {
 			let expected = scan(remembered(listener), now, idle);
@@ -874,6 +982,9 @@ proptest! {
 					touched = Some(id.0);
 				},
 				Op::Refuse(index) => if let Some(id) = pick(index) {
+					if listener.session(id, now).is_some_and(|session| session.state.is_pending()) {
+						refusals.push(id);
+					}
 					verdict(&mut listener, now, id, AccessControlResponse::Rejected(RejectReason::User(100)));
 					touched = Some(id.0);
 				},
@@ -899,6 +1010,16 @@ proptest! {
 			}
 			listener.assert_armed();
 			let after = remembered(&listener);
+			let forgotten = &refusals[..refusals.len().saturating_sub(max_refused)];
+			let forget = |mut everyone: Everyone| {
+				everyone.retain(|from, callers| {
+					callers.retain(|caller| !forgotten.contains(&SessionId(*from, caller.generation)));
+					!callers.is_empty()
+				});
+				everyone
+			};
+			prop_assert_eq!(&after, &forget(after.clone()), "remembers a refusal past the limit");
+			let before = forget(before);
 			if let Some(due) = earliest(&after, idle) {
 				prop_assert!(listener.next_timer(now) <= due.max(now), "sleeps past {:?}", due);
 			}

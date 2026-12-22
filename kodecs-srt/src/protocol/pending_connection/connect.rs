@@ -500,8 +500,7 @@ mod test {
 			}),
 		});
 		let sent = Instant::from_elapsed(Duration::from_secs(2));
-		let InductionStep::Concluding(c, (conclusion, _)) =
-			c.handle_packet(Ok((induction.clone(), test_remote())), sent)
+		let InductionStep::Concluding(c, (conclusion, _)) = c.handle_packet(Ok((induction, test_remote())), sent)
 		else {
 			panic!("expected conclusion transition");
 		};
@@ -513,14 +512,7 @@ mod test {
 			}
 		};
 
-		let listener = Listen::concluding(
-			ConnInitSettings::default(),
-			SocketId(5678),
-			test_rng(),
-			caller,
-			5554,
-			induction,
-		);
+		let listener = Listen::concluding(ConnInitSettings::default(), SocketId(5678), test_rng(), caller, 5554);
 		let ListenPacketOutcome::RequestAccess(listener, _) =
 			listener.handle_packet(arrived, (conclusion.clone(), caller))
 		else {

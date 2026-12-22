@@ -146,8 +146,8 @@ impl Run {
 			.into_iter()
 			.flat_map(|address| &address.slots)
 			.filter_map(|slot| match slot {
-				Slot::Live(session) => Some(session),
-				Slot::Retired(..) => None,
+				Slot::Live(session) => Some(&**session),
+				Slot::Retired { .. } => None,
 			})
 	}
 
