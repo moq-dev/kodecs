@@ -60,29 +60,182 @@ fn crc_matches_mpeg2() {
 	assert!(!crc_ok(&pat[..3]));
 }
 
+/// Fold in one section, as a packet holding it alone does.
+fn push(pat: &mut PatAssembler, section: &[u8]) -> Option<PatUpdate> {
+	pat.push([section])
+}
+
 #[test]
 fn pat_waits_for_every_section() {
 	let mut pat = PatAssembler::default();
 	let first = section(0, 7, 3, 0, 1, &[0x00, 0x01, 0xe1, 0x00]);
 	let second = section(0, 7, 3, 1, 1, &[0x00, 0x02, 0xe2, 0x00]);
-	assert_eq!(pat.section(&first), None);
-	let whole = pat.section(&second).expect("both sections are in");
+	assert_eq!(push(&mut pat, &first), None);
+	let Some(PatUpdate::Changed(whole)) = push(&mut pat, &second) else {
+		panic!("both sections are in");
+	};
 	assert_eq!(whole.transport_stream_id, 7);
 	let numbers: Vec<_> = whole.programs.iter().map(|entry| entry.program_number).collect();
 	assert_eq!(numbers, [1, 2]);
 	// A repetition of either section repeats the whole table.
-	assert_eq!(pat.section(&first), Some(whole));
+	assert_eq!(push(&mut pat, &first), Some(PatUpdate::Repeated));
 
 	// A new version starts over rather than mixing with the old one's sections.
 	let next = section(0, 7, 4, 0, 1, &[0x00, 0x03, 0xe3, 0x00]);
-	assert_eq!(pat.section(&next), None);
+	assert_eq!(push(&mut pat, &next), None);
 }
 
 #[test]
 fn pat_skips_a_table_not_yet_in_force() {
 	let mut next = section(0, 1, 0, 0, 0, &[0x00, 0x01, 0xe1, 0x00]);
 	next[5] &= !0x01;
-	assert_eq!(PatAssembler::default().section(&next), None);
+	let crc = CRC.checksum(&next[..12]);
+	next[12..].copy_from_slice(&crc.to_be_bytes());
+	assert_eq!(push(&mut PatAssembler::default(), &next), None);
+}
+
+/// ISO/IEC 13818-1 2.4.4.4 caps a PAT's section_length at 1021, which 253 entries fill exactly.
+#[test]
+fn pat_refuses_a_section_past_the_length_limit() {
+	let entries = |count| section(0, 1, 0, 0, 0, &[0x00, 0x01, 0xe1, 0x00].repeat(count));
+	let longest = entries(253);
+	assert_eq!(longest.len(), 1024);
+	assert!(matches!(
+		push(&mut PatAssembler::default(), &longest),
+		Some(PatUpdate::Changed(_))
+	));
+	assert_eq!(push(&mut PatAssembler::default(), &entries(254)), None);
+}
+
+/// Sections that differ under one version are never joined: the table starts over at the new one.
+#[test]
+fn pat_starts_over_at_a_section_that_differs() {
+	let mut pat = PatAssembler::default();
+	let part = |number, program| section(0, 1, 0, number, 1, &[0x00, program, 0xe1, 0x00]);
+	push(&mut pat, &part(0, 1));
+	assert!(matches!(push(&mut pat, &part(1, 2)), Some(PatUpdate::Changed(_))));
+	assert_eq!(push(&mut pat, &part(1, 3)), None);
+	let Some(PatUpdate::Changed(whole)) = push(&mut pat, &part(0, 1)) else {
+		panic!("both sections are in");
+	};
+	let numbers: Vec<_> = whole.programs.iter().map(|entry| entry.program_number).collect();
+	assert_eq!(numbers, [1, 3]);
+}
+
+/// The assembler before clones shared their sections: it returned the whole table again for every
+/// section of a complete one.
+#[derive(Default)]
+struct Rebuilding {
+	table: Option<(u8, u16, u8)>,
+	sections: BTreeMap<u8, Vec<Association>>,
+}
+
+impl Rebuilding {
+	fn section(&mut self, section: &[u8]) -> Option<Pat> {
+		let header = Header::parse(section)?;
+		if !header.current || header.number > header.last {
+			return None;
+		}
+		let programs = header
+			.body
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.map(|entry| Association {
+				program_number: u16::from_be_bytes([entry[0], entry[1]]),
+				pmt_pid: pid([entry[2], entry[3]]),
+			})
+			.collect();
+		let table = (header.version, header.extension, header.last);
+		if self.table != Some(table) {
+			self.table = Some(table);
+			self.sections.clear();
+		}
+		self.sections.insert(header.number, programs);
+		(self.sections.len() > usize::from(header.last)).then(|| Pat {
+			transport_stream_id: header.extension,
+			programs: self.sections.values().flatten().copied().collect(),
+		})
+	}
+}
+
+/// A deterministic generator (SplitMix64), so a failing seed replays.
+struct Random(u64);
+
+impl Random {
+	fn below(&mut self, limit: usize) -> usize {
+		self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+		let mut z = self.0;
+		z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+		z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+		((z ^ (z >> 31)) % limit as u64) as usize
+	}
+}
+
+/// Tables of one to four sections, revised under a new version or transport_stream_id, their
+/// sections lost, repeated and reordered, and packed several to a packet: each packet reports the
+/// table [`Rebuilding`] does, and calls it repeated only when it is the last one reported.
+#[test]
+fn pat_reports_what_rebuilding_every_repetition_did() {
+	let (mut changes, mut repeats) = (0, 0);
+	for seed in 0..500 {
+		let mut random = Random(seed);
+		let (mut pat, mut old) = (PatAssembler::default(), Rebuilding::default());
+		let mut reported = None;
+		let (mut version, mut stream) = (0, 1);
+		for _ in 0..12 {
+			match random.below(4) {
+				0 => stream += 1,
+				_ => version = (version + 1) % 32,
+			}
+			let last = random.below(4) as u8;
+			let table: Vec<_> = (0..=last)
+				.map(|number| {
+					let body: Vec<u8> = (0..random.below(4))
+						.flat_map(|_| [0, random.below(6) as u8, 0xe0, 0x20 + random.below(4) as u8])
+						.collect();
+					section(PAT_TABLE_ID, stream, version, number, last, &body)
+				})
+				.collect();
+			let mut sent = Vec::new();
+			for _ in 0..random.below(5) {
+				let mut cycle = table.clone();
+				for at in (1..cycle.len()).rev() {
+					cycle.swap(at, random.below(at + 1));
+				}
+				for section in cycle {
+					// Lost, sent once, or sent twice.
+					sent.extend(std::iter::repeat_n(section, [0, 1, 1, 1, 2][random.below(5)]));
+				}
+			}
+			while !sent.is_empty() {
+				let packet: Vec<_> = sent.drain(..(1 + random.below(3)).min(sent.len())).collect();
+				let expected = packet
+					.iter()
+					.fold(None, |whole, section| old.section(section).or(whole));
+				let peeked = pat.clone().push(packet.iter().map(Vec::as_slice));
+				let update = pat.push(packet.iter().map(Vec::as_slice));
+				assert_eq!(peeked, update, "seed {seed}");
+				let table = match update {
+					Some(PatUpdate::Changed(table)) => {
+						changes += 1;
+						reported = Some(table.clone());
+						Some(table)
+					}
+					Some(PatUpdate::Repeated) => {
+						repeats += 1;
+						reported.clone()
+					}
+					None => None,
+				};
+				assert_eq!(table, expected, "seed {seed}");
+			}
+		}
+	}
+	assert!(
+		changes > 1_000 && repeats > 1_000,
+		"{changes} changes, {repeats} repeats"
+	);
 }
 
 #[test]

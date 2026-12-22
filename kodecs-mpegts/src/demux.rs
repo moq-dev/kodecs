@@ -75,8 +75,8 @@ pub struct Packet<'a> {
 	pub count: u64,
 	/// What it means for the bytes already accumulated on its PID.
 	pub continuation: Continuation,
-	/// The whole PAT this packet completed.
-	pub pat: Option<psi::Pat>,
+	/// The whole PAT this packet completed, or that it repeated one.
+	pub pat: Option<psi::PatUpdate>,
 	/// The SI sections this packet completed.
 	pub sections: &'a [Bytes],
 	/// The latest PCR on each PID, through this packet.
@@ -210,9 +210,16 @@ impl Demux {
 		Some((self.position + found as u64, pkt))
 	}
 
-	/// Continue reading the PAT from the routing cursor without consuming input.
+	/// Continue reading the PAT from the routing cursor without consuming input or copying the
+	/// table collected.
 	pub fn pat_reader(&self) -> PatReader {
 		self.pat.clone()
+	}
+
+	/// Return the last PAT as a change again when it next comes round whole, for a caller that
+	/// refused it and so does not follow it.
+	pub fn refuse_pat(&mut self) {
+		self.pat.forget();
 	}
 
 	/// The input pushed but not yet framed, what [`next`](Self::next) would read on, split where

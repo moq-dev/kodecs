@@ -76,3 +76,48 @@ fn pcrs_locate_across_the_pcr_wrap() {
 		Some(first.ticks + 1_000)
 	);
 }
+
+/// A table refused is a change again once all of it comes round, not at its first section.
+#[test]
+fn a_refused_pat_reads_as_a_change_again() {
+	use crate::{Demux, psi, section_packets};
+	let mut ts = Vec::new();
+	for number in 0..2 {
+		let mut section = vec![
+			psi::PAT_TABLE_ID,
+			0xb0,
+			13,
+			0,
+			1,
+			0xc1,
+			number,
+			1,
+			0,
+			number + 1,
+			0xe1,
+			0,
+		];
+		section.extend(psi::CRC.checksum(&section).to_be_bytes());
+		section_packets(&mut ts, 0, &section, false).unwrap();
+	}
+	let mut cc = 0;
+	let mut demux = Demux::default();
+	let mut cycle = |demux: &mut Demux| {
+		for packet in ts.as_chunks_mut::<{ crate::PACKET_SIZE }>().0 {
+			packet[3] = packet[3] & 0xf0 | cc;
+			cc = (cc + 1) & 0x0f;
+		}
+		demux.push(&ts, std::time::Instant::now().into());
+		std::iter::from_fn(|| demux.next().map(|packet| packet.pat)).collect::<Vec<_>>()
+	};
+	let first = cycle(&mut demux);
+	assert!(
+		matches!(first[..], [None, Some(psi::PatUpdate::Changed(_))]),
+		"{first:?}"
+	);
+	let repeated = [Some(psi::PatUpdate::Repeated), Some(psi::PatUpdate::Repeated)];
+	assert_eq!(cycle(&mut demux), repeated);
+	demux.refuse_pat();
+	assert_eq!(cycle(&mut demux), first);
+	assert_eq!(cycle(&mut demux), repeated);
+}

@@ -7,6 +7,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::Pid;
 
@@ -75,13 +76,21 @@ fn encode_descriptors(out: &mut Vec<u8>, descriptors: &[Descriptor]) -> Result<(
 )]
 fn finish_section(mut section: Vec<u8>) -> Result<bytes::Bytes> {
 	let length = section.len() - 3 + 4;
-	ensure_supported!(length <= 1021, "PAT/PMT section exceeds 1021 bytes");
+	ensure_supported!(
+		length <= SECTION_LENGTH_MAX,
+		"PAT/PMT section exceeds {SECTION_LENGTH_MAX} bytes"
+	);
 	section[1] |= (length >> 8) as u8;
 	section[2] = length as u8;
 	let crc = CRC.checksum(&section);
 	section.extend_from_slice(&crc.to_be_bytes());
 	Ok(section.into())
 }
+
+/// The bytes before those section_length counts.
+const SECTION_HEADER: usize = 3;
+/// The longest section_length of a PAT or PMT section (ISO/IEC 13818-1 2.4.4.4 and 2.4.4.9).
+const SECTION_LENGTH_MAX: usize = 1021;
 
 /// The table_id of a PAT section.
 pub const PAT_TABLE_ID: u8 = 0x00;
@@ -152,23 +161,86 @@ pub struct Pat {
 	pub programs: Vec<Association>,
 }
 
+/// What the PAT sections one packet completed say of the table they belong to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PatUpdate {
+	/// Every section is in, and at least one arrived since the last update.
+	Changed(Pat),
+	/// Sections of the table already reported came round again, unchanged.
+	Repeated,
+}
+
+/// The sections of one PAT version collected so far.
+#[derive(Clone)]
+struct Sections {
+	version: u8,
+	transport_stream_id: u16,
+	last: u8,
+	/// By section_number, each shared with every clone.
+	entries: BTreeMap<u8, Arc<[Association]>>,
+}
+
+impl Sections {
+	fn complete(&self) -> bool {
+		self.entries.len() > usize::from(self.last)
+	}
+
+	fn table(&self) -> Pat {
+		Pat {
+			transport_stream_id: self.transport_stream_id,
+			programs: self
+				.entries
+				.values()
+				.flat_map(|entries| entries.iter().copied())
+				.collect(),
+		}
+	}
+}
+
 /// Collects PAT sections until every section of one version has arrived.
 ///
 /// A PAT that needs more than one section is complete only once all of them are in, so a
 /// program is never missed for having been listed in a section still on its way.
+///
+/// Clones share the sections collected, so one is cheap however large the table is.
 #[derive(Clone, Default)]
 pub struct PatAssembler {
-	/// The version, transport_stream_id, and last_section_number being collected.
-	table: Option<(u8, u16, u8)>,
-	sections: BTreeMap<u8, Vec<Association>>,
+	sections: Option<Arc<Sections>>,
 }
 
 impl PatAssembler {
-	/// Fold in one CRC-protected PAT section, returning the whole table once it is complete.
+	/// Fold in the CRC-protected PAT sections one packet completed, reporting the last whole
+	/// table among them. `None` while sections are missing.
 	///
-	/// Every repetition of a complete table returns it again, as the PAT repeats on the wire.
+	/// The table is built at most once, and only when it changed. A revision arrives under
+	/// another version, so a section that differs from the one held under its number starts the
+	/// table over: each table built has had every section sent for it.
+	pub fn push<'a>(&mut self, sections: impl IntoIterator<Item = &'a [u8]>) -> Option<PatUpdate> {
+		let mut whole = None;
+		let mut changed = false;
+		for section in sections {
+			let Some(new) = self.section(section) else {
+				continue;
+			};
+			if let Some(sections) = self.sections.as_ref().filter(|sections| sections.complete()) {
+				changed |= new;
+				whole = Some(sections.clone());
+			}
+		}
+		let whole = whole?;
+		Some(match changed {
+			true => PatUpdate::Changed(whole.table()),
+			false => PatUpdate::Repeated,
+		})
+	}
+
+	/// Collect one section, returning whether it was new, or `None` for one the table in force
+	/// has no use for.
 	#[expect(clippy::indexing_slicing, reason = "Header::parse requires a whole section")]
-	pub fn section(&mut self, section: &[u8]) -> Option<Pat> {
+	fn section(&mut self, section: &[u8]) -> Option<bool> {
+		if section.len() > SECTION_HEADER + SECTION_LENGTH_MAX {
+			return None;
+		}
 		let header = Header::parse(section)?;
 		if section[0] != PAT_TABLE_ID || !header.current || header.number > header.last {
 			return None;
@@ -176,27 +248,32 @@ impl PatAssembler {
 		let (entries, []) = header.body.as_chunks::<4>() else {
 			return None;
 		};
-		let programs = entries
-			.iter()
-			.map(|entry| Association {
-				program_number: u16::from_be_bytes([entry[0], entry[1]]),
-				pmt_pid: pid([entry[2], entry[3]]),
-			})
-			.collect();
+		let entries = entries.iter().map(|entry| Association {
+			program_number: u16::from_be_bytes([entry[0], entry[1]]),
+			pmt_pid: pid([entry[2], entry[3]]),
+		});
 
-		let table = (header.version, header.extension, header.last);
-		if self.table != Some(table) {
-			self.table = Some(table);
-			self.sections.clear();
+		if let Some(sections) = self.sections.as_mut().filter(|sections| {
+			(sections.version, sections.transport_stream_id, sections.last)
+				== (header.version, header.extension, header.last)
+		}) {
+			match sections.entries.get(&header.number) {
+				Some(held) if held.iter().copied().eq(entries.clone()) => return Some(false),
+				Some(_) => {}
+				None => {
+					// Another clone still holding these sections costs a copy of at most 256 pointers.
+					Arc::make_mut(sections).entries.insert(header.number, entries.collect());
+					return Some(true);
+				}
+			}
 		}
-		self.sections.insert(header.number, programs);
-		if self.sections.len() <= usize::from(header.last) {
-			return None;
-		}
-		Some(Pat {
+		self.sections = Some(Arc::new(Sections {
+			version: header.version,
 			transport_stream_id: header.extension,
-			programs: self.sections.values().flatten().copied().collect(),
-		})
+			last: header.last,
+			entries: BTreeMap::from([(header.number, entries.collect())]),
+		}));
+		Some(true)
 	}
 }
 

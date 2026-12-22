@@ -26,7 +26,7 @@ use super::demux::Demux;
 use super::error::Result;
 use super::health::{Continuation, Continuity, Delta, PTS_LIMIT};
 use super::mux_rate::PCR_WRAP;
-use super::psi::{self, Pat, PesStart, Pmt};
+use super::psi::{self, Pat, PatUpdate, PesStart, Pmt};
 use crate::PCR_HZ;
 use crate::{
 	Framer, Listing, PatReader, Payload, STAGING_BYTES_MAX, SectionReassembler, adaptation_valid,
@@ -400,9 +400,11 @@ impl Steps {
 			return Verdict::Route;
 		};
 		let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
-		// The PAT never routes, so every later call peeks it again and repeats the restart.
+		// The PAT never routes, so every later call peeks it again and repeats the restart. The
+		// routes already follow a repeated table, and a packet held was judged before it was.
 		if pid == Pid::PAT
-			&& let Some(pat) = demux.pat_reader().push(pkt, &mut 0)
+			&& self.ahead.is_none()
+			&& let Some(PatUpdate::Changed(pat)) = demux.pat_reader().push(pkt, &mut 0)
 			&& let Association::Restart(step) = routes.association(&pat)
 		{
 			return Verdict::Restart(step);
@@ -557,7 +559,8 @@ impl Ahead {
 			let end = at + crate::PACKET_SIZE as u64;
 			let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
 			if pid == Pid::PAT
-				&& let Some(pat) = self.pat.get_or_insert_with(|| demux.pat_reader()).push(pkt, &mut 0)
+				&& let Some(PatUpdate::Changed(pat)) =
+					self.pat.get_or_insert_with(|| demux.pat_reader()).push(pkt, &mut 0)
 			{
 				match routes.association(&pat) {
 					Association::Restart(_) | Association::Invalid => {

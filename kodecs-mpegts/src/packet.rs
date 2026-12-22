@@ -266,7 +266,7 @@ impl Framer {
 }
 
 /// Reads whole PATs off PID 0: reassembles its sections, drops any whose CRC fails, and
-/// collects the rest until every section of a version is in.
+/// collects the rest until every section of a version is in. A clone shares what is collected.
 #[derive(Clone, Default)]
 pub struct PatReader {
 	sections: SectionReassembler,
@@ -275,23 +275,27 @@ pub struct PatReader {
 
 impl PatReader {
 	/// Consume one packet on PID 0, counting each section dropped for a bad CRC into
-	/// `crc_error`. Returns the whole PAT if this packet completed one.
-	pub fn push(&mut self, pkt: &[u8; crate::PACKET_SIZE], crc_error: &mut u64) -> Option<psi::Pat> {
+	/// `crc_error`. Returns whether the whole PAT this packet completed, if any, changed.
+	pub fn push(&mut self, pkt: &[u8; crate::PACKET_SIZE], crc_error: &mut u64) -> Option<psi::PatUpdate> {
 		let mut sections = Vec::new();
 		self.sections.push(pkt, &mut sections);
-		let mut pat = None;
-		for section in sections {
+		sections.retain(|section| {
 			if section.first() != Some(&psi::PAT_TABLE_ID) {
-				continue;
+				return false;
 			}
-			if !psi::crc_ok(&section) {
+			let good = psi::crc_ok(section);
+			if !good {
 				*crc_error = crc_error.saturating_add(1);
 				tracing::warn!(pid = Pid::PAT, "dropped a PSI section with a bad CRC");
-				continue;
 			}
-			pat = self.table.section(&section).or(pat);
-		}
-		pat
+			good
+		});
+		self.table.push(sections.iter().map(Vec::as_slice))
+	}
+
+	/// Forget the table collected, so it reads as a change once every section comes round again.
+	pub fn forget(&mut self) {
+		self.table = psi::PatAssembler::default();
 	}
 }
 
