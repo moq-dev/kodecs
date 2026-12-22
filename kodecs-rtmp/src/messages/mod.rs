@@ -71,8 +71,7 @@ pub enum UserControlEvent {
 /// An enumeration of all types of RTMP messages that are supported
 #[derive(PartialEq, Debug, Clone)]
 pub enum RtmpMessage {
-	/// This type of message is used when an RTMP message is encountered with a type id that
-	/// we do not know about
+	/// A message whose type ID, or whose User Control event, this crate does not know
 	Unknown {
 		/// The message type ID.
 		type_id: u8,

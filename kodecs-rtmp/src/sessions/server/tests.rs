@@ -717,6 +717,27 @@ fn type_15_data_is_never_raised_as_data_and_keeps_the_session() {
 }
 
 #[test]
+fn an_unknown_user_control_event_is_unhandled_and_keeps_the_session() {
+	let (mut deserializer, mut serializer, session) = common_basic_setup();
+	let session = perform_connection(TEST_APP_NAME, session, &mut serializer, &mut deserializer);
+	let (session, stream_id) = create_active_stream(session, &mut serializer, &mut deserializer);
+	let session: ServerSessionAny = start_publishing(stream_id, session, &mut serializer, &mut deserializer).into();
+	let payload = MessagePayload {
+		timestamp: RtmpTimestamp::new(0),
+		type_id: 4,
+		message_stream_id: 0,
+		data: Bytes::from_static(&[0, 26, 0, 0, 0, 0]),
+	};
+	let packet = serializer.serialize(&payload, false, false).unwrap();
+	let (session, results) = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
+	assert!(
+		matches!(&results[..], [ServerSessionResult::UnhandleableMessageReceived(received)] if received.data == payload.data),
+		"{results:?}"
+	);
+	assert_receives_audio(session, stream_id, 1, &mut serializer, &mut deserializer);
+}
+
+#[test]
 fn a_command_the_decoder_cannot_parse_still_ends_the_session() {
 	for type_id in [17, 20] {
 		let (mut deserializer, mut serializer, session) = common_basic_setup();

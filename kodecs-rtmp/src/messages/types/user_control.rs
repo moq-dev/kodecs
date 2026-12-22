@@ -47,7 +47,14 @@ pub(crate) fn deserialize(data: Bytes) -> Result<RtmpMessage, MessageDeserializa
 		7 => UserControlEvent::PingResponse(RtmpTimestamp::new(cursor.read_u32::<BigEndian>()?)),
 		31 => UserControlEvent::BufferEmpty(cursor.read_u32::<BigEndian>()?),
 		32 => UserControlEvent::BufferReady(cursor.read_u32::<BigEndian>()?),
-		_ => return Err(MessageDeserializationError::InvalidMessageFormat),
+		// Servers send events this enum doesn't list, such as 26, FMS's SWF verification request. An
+		// unknown message type doesn't end the session, so neither does an unknown event.
+		_ => {
+			return Ok(RtmpMessage::Unknown {
+				type_id: 4,
+				data: cursor.into_inner(),
+			});
+		}
 	};
 	Ok(RtmpMessage::UserControl(event))
 }
@@ -118,15 +125,18 @@ mod tests {
 	}
 
 	#[test]
-	fn rejects_unknown_event_id() {
-		let payload = MessagePayload {
-			type_id: 4,
-			data: Bytes::from_static(&[0, 5, 0, 0, 0, 0]),
-			..MessagePayload::new()
-		};
-		assert!(matches!(
-			payload.to_rtmp_message(),
-			Err(MessageDeserializationError::InvalidMessageFormat)
-		));
+	fn unknown_events_keep_their_bytes() {
+		for event_id in [5_u16, 26, 27, 33, u16::MAX] {
+			let data = Bytes::from([event_id.to_be_bytes().as_slice(), &[1, 2, 3, 4]].concat());
+			let payload = MessagePayload {
+				type_id: 4,
+				data: data.clone(),
+				..MessagePayload::new()
+			};
+			assert_eq!(
+				payload.to_rtmp_message().unwrap(),
+				RtmpMessage::Unknown { type_id: 4, data }
+			);
+		}
 	}
 }

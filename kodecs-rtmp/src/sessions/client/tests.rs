@@ -354,6 +354,30 @@ fn script_data_the_decoder_cannot_parse_is_reported_and_keeps_the_session() {
 }
 
 #[test]
+fn an_unknown_user_control_event_is_unhandled_and_keeps_the_client_session() {
+	let mut deserializer = ChunkDeserializer::new();
+	let mut serializer = ChunkSerializer::new();
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let session = perform_successful_play_request(session, &mut serializer, &mut deserializer);
+	let stream_id = session.stream_id();
+	let payload = MessagePayload {
+		timestamp: RtmpTimestamp::new(0),
+		type_id: 4,
+		message_stream_id: 0,
+		data: Bytes::from_static(&[0, 26, 0, 0, 0, 0]),
+	};
+	let packet = serializer.serialize(&payload, false, false).unwrap();
+	let session: ClientSessionAny = session.into();
+	let (session, results) = session.handle_input(&packet.bytes[..], Duration::ZERO).unwrap();
+	assert!(
+		matches!(&results[..], [ClientSessionResult::UnhandleableMessageReceived(received)] if received.data == payload.data),
+		"{results:?}"
+	);
+	assert_receives_media(stream_id, session, &mut serializer, &mut deserializer);
+}
+
+#[test]
 fn a_command_the_decoder_cannot_parse_still_ends_the_client_session() {
 	for type_id in [17, 20] {
 		let mut deserializer = ChunkDeserializer::new();
