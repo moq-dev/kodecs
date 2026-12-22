@@ -232,7 +232,12 @@ impl AutomaticRepeatRequestAlgorithm {
 	/// Whether every received message was released or dropped. Only this matters once the
 	/// network is gone.
 	pub(crate) fn is_drained(&self) -> bool {
-		self.receive_buffer.is_empty()
+		self.receive_buffer.is_drained()
+	}
+
+	/// Drop what only another packet could complete, once none can arrive.
+	pub(crate) fn finish(&mut self) {
+		self.receive_buffer.finish();
 	}
 
 	/// Whether a packet is missing, which the NAK timer reports.

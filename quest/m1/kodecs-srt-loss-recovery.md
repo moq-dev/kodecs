@@ -27,7 +27,7 @@ unacknowledged packet:
 | 100 ms | 1% | 55% | 0.9% |
 | 100 ms | 10% | 162% | 11.4% |
 
-**The receiver backs off its loss reports.** `LostPacket::k` in
+**The receiver backs off its loss reports.** `Loss::k` in
 `protocol/receiver/buffer.rs` makes repeats wait 2, 3, then 4 round trips, so a
 packet gets about two chances. libsrt repeats its whole loss list about twice per
 round trip. Undelivered packets with a sender that resends only on a loss
@@ -61,8 +61,7 @@ Do not split them. The needless resends hide the slow reports today: at 50 ms an
 from 10 to 76, and both together gave 9.
 
 In passing: `Output::has_retransmission` scans its whole queue on each call, so
-keep a count, and let the receive buffer grow on demand instead of allocating
-every slot at connect (about 700 KB a connection, by estimate).
+keep a count.
 
 Run `just interop` against libsrt in both directions, and the klaw ARQ models.
 Issue [#390](https://github.com/moq-dev/kodecs/issues/390) may be a separate

@@ -132,7 +132,7 @@ impl<'a> ReceiverContext<'a> {
 		if data.retransmitted {
 			self.stats.rx_retransmit_data += 1;
 		}
-		// Each buffer slot is sized for a negotiated payload, so a larger one never gets one.
+		// The buffer counts packets of at most a negotiated payload, so it takes none larger.
 		if data.payload.len() > self.receiver.max_payload_size {
 			self.stats.rx_rejected_data += 1;
 			self.stats.rx_rejected_bytes += bytes;
@@ -233,6 +233,12 @@ impl<'a> ReceiverContext<'a> {
 				ControlTypes::Srt(SrtControlPacket::KeyRefreshResponse(Box::new(response))),
 			);
 		}
+	}
+
+	/// The peer is gone, so its losses can never be filled.
+	pub(crate) fn on_peer_gone(&mut self) {
+		self.receiver.arq.finish();
+		self.stats.record_receiver_drops(self.receiver.arq.permanent_drops());
 	}
 
 	pub(crate) fn on_close_timeout(&mut self) {

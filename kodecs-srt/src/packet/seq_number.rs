@@ -11,9 +11,4 @@ impl SeqNumber {
 		*self += 1;
 		next
 	}
-
-	/// How far `self` is past `other`, or 0 if it comes before, across the wrap.
-	pub(crate) fn saturating_sub(self, other: Self) -> usize {
-		if self > other { (self - other) as usize } else { 0 }
-	}
 }
