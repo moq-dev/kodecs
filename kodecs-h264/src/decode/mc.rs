@@ -28,6 +28,10 @@ pub const MAX_DIM: usize = 16880;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Set {
 	/// The scalar twins alone, written from the spec's equations.
+	#[cfg_attr(
+		not(any(test, fuzzing, feature = "internals")),
+		expect(dead_code, reason = "only tests, fuzzing, and benchmarks choose them")
+	)]
 	Scalar,
 	/// Portable Rust the compiler vectorizes, for every width.
 	Portable,
@@ -40,17 +44,15 @@ pub enum Set {
 	Asm,
 }
 
-/// A 16-wide luma filter: `(dst, dst_stride, src, src_stride, h)`, with `src` at the block's
-/// top-left integer sample G, under the memory contract [`kernels`] states.
-pub type Filter16 = unsafe fn(*mut u8, usize, *const u8, usize, usize);
+/// A luma kernel of one width, filter, and [`Write`]: `(dst, dst_stride, src, src_stride, h)`, with
+/// `src` at the block's top-left integer sample G, under the memory contract [`kernels`] states.
+pub type Luma = unsafe fn(*mut u8, usize, *const u8, usize, usize);
 
-/// `dst = (a + b + 1) >> 1` over `h` rows of 16: `(dst, dst_stride, a, b, h)`, with `a` and `b`
-/// 16 apart.
-pub type Average16 = unsafe fn(*mut u8, usize, *const u8, *const u8, usize);
+/// A set's luma kernels, by width (4, 8, or 16), [`Filter`], and [`Write`].
+pub type Table = [[[Luma; 2]; 4]; 3];
 
-/// The kernels this CPU runs, chosen once: a table of function pointers, each with a portable
-/// twin the safe wrappers run where the entry is empty or the block is narrower than 16: `set`'s
-/// own, or [`Set::Baseline`]'s for the AVX2 sets.
+/// The kernels this CPU runs, chosen once. The AVX2 sets run [`Set::Baseline`]'s where a block is
+/// narrower than 16.
 // Opaque to Verus, which has no function pointer types: the proofs reach the kernels only
 // through `filter` and `blend`, whose contracts they state.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -59,10 +61,7 @@ pub type Average16 = unsafe fn(*mut u8, usize, *const u8, *const u8, usize);
 #[derive(Debug)]
 pub struct Kernels {
 	set: Set,
-	h16: Option<Filter16>,
-	v16: Option<Filter16>,
-	hv16: Option<Filter16>,
-	avg16: Option<Average16>,
+	luma: Table,
 }
 
 /// Which samples a kernel computes (Table 8-12's G, b, h, and j).
@@ -77,6 +76,30 @@ pub enum Filter {
 	V,
 	/// The center half samples j.
 	Hv,
+}
+
+/// What a kernel does with the samples it computes.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Write {
+	/// Stores them.
+	Put,
+	/// Averages them, rounding up, with those already there.
+	Average,
+}
+
+/// A luma block of the current picture, in samples.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy)]
+pub struct Block {
+	/// Its left edge.
+	pub x: usize,
+	/// Its top edge.
+	pub y: usize,
+	/// Its width: 4, 8, or 16.
+	pub w: usize,
+	/// Its height: 4, 8, or 16.
+	pub h: usize,
 }
 
 /// A reference picture's plane, padded by [`PAD`] samples of its replicated edges.
@@ -107,6 +130,16 @@ pub open spec fn contract(dst_len: nat, dst_stride: nat, src_len: nat, origin: n
 	&&& (h - 1) * dst_stride + w <= dst_len
 }
 
+impl Block {
+	/// What every [`Block`] of a picture is.
+	pub open spec fn wf(&self) -> bool {
+		&&& self.w == 4 || self.w == 8 || self.w == 16
+		&&& self.h == 4 || self.h == 8 || self.h == 16
+		&&& self.x <= MAX_DIM
+		&&& self.y <= MAX_DIM
+	}
+}
+
 impl Plane {
 	/// The layout every [`Plane`] keeps.
 	pub open spec fn wf(&self) -> bool {
@@ -119,8 +152,11 @@ impl Plane {
 
 } // verus!
 
-/// Runs one kernel over a block: the only call into the `unsafe` kernels, whose memory
-/// contract its precondition states.
+/// Runs one kernel over a block, whose memory contract its precondition states: with [`blend`], the
+/// only calls into the `unsafe` kernels.
+///
+/// # Safety
+/// The precondition, which Verus proves [`apply`] meets and nothing here checks.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -129,13 +165,15 @@ impl Plane {
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
+#[inline(always)]
 #[expect(
 	clippy::too_many_arguments,
 	reason = "the kernels' memory contract, spelled out for the proof"
 )]
-pub fn filter(
+unsafe fn filter(
 	kernels: &Kernels,
 	kind: Filter,
+	write: Write,
 	dst: &mut [u8],
 	dst_stride: usize,
 	src: &[u8],
@@ -144,7 +182,21 @@ pub fn filter(
 	w: usize,
 	h: usize,
 ) {
-	kernels.filter(kind, dst, dst_stride, src, origin, src_stride, w, h)
+	debug_assert!(within(
+		dst.len(),
+		dst_stride,
+		src.len(),
+		origin,
+		src_stride,
+		[w, h],
+		[w + 5, h + 5]
+	));
+	// The block's G, two rows and two columns into the footprint. From the whole slice, not
+	// `src[g..]`: the kernels read rows and columns before G.
+	let g = origin + 2 * src_stride + 2;
+	// SAFETY: the precondition is the kernels' memory contract and puts `g` inside `src`, and
+	// `Kernels::new` fills the table only with kernels this CPU runs.
+	unsafe { kernels.kernel(kind, write, w)(dst.as_mut_ptr(), dst_stride, src.as_ptr().add(g), src_stride, h) }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -303,23 +355,8 @@ const SCRATCH_STRIDE: usize = 22;
 
 /// Predicts a `w` by `h` luma block at (`x`, `y`) in the current picture, displaced by the
 /// quarter-sample motion vector (`mvx`, `mvy`), into `dst` with rows `dst_stride` apart.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(
-	requires
-		plane.wf(),
-		w == 4 || w == 8 || w == 16,
-		h == 4 || h == 8 || h == 16,
-		x <= MAX_DIM,
-		y <= MAX_DIM,
-		dst_stride >= w,
-		(h - 1) * dst_stride + w <= old(dst).len(),
-	ensures
-		final(dst).len() == old(dst).len(),
-))]
-#[expect(
-	clippy::too_many_arguments,
-	reason = "the kernels' memory contract, spelled out for the proof"
-)]
+#[cfg(feature = "encode")]
+#[expect(clippy::too_many_arguments, reason = "a block's geometry and motion")]
 pub fn predict(
 	kernels: &Kernels,
 	dst: &mut [u8],
@@ -332,18 +369,57 @@ pub fn predict(
 	mvx: i32,
 	mvy: i32,
 ) {
-	let (dx, fx) = split(mvx);
-	let (dy, fy) = split(mvy);
+	interpolate(
+		kernels,
+		Write::Put,
+		dst,
+		dst_stride,
+		plane,
+		Block { x, y, w, h },
+		[mvx, mvy],
+	);
+}
+
+/// Predicts the luma of `block`, displaced by the quarter-sample motion vector `mv`, into `dst` with
+/// rows `dst_stride` apart. Returns whether everything it read lay within `plane`'s padding.
+///
+/// # Panics
+///
+/// When `dst` or `plane` is too short for the block, which Verus proves none of its callers' is, but
+/// it never sees this one's.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+	requires
+		plane.wf(),
+		block.wf(),
+		dst_stride >= block.w,
+		(block.h - 1) * dst_stride + block.w <= old(dst).len(),
+	ensures
+		final(dst).len() == old(dst).len(),
+))]
+#[inline(always)]
+pub fn interpolate(
+	kernels: &Kernels,
+	write: Write,
+	dst: &mut [u8],
+	dst_stride: usize,
+	plane: &Plane,
+	block: Block,
+	mv: [i32; 2],
+) -> bool {
+	let Block { x, y, w, h } = block;
+	let (dx, fx) = split(mv[0]);
+	let (dy, fy) = split(mv[1]);
 	// The footprint's top-left, two samples above and left of the block.
 	let x0 = x as i64 + dx - 2;
 	let y0 = y as i64 + dy - 2;
-	let steps = plan(fx, fy);
+	let plan = plan(fx, fy);
 	let pad = PAD as i64;
-	if x0 >= -pad
+	let inside = x0 >= -pad
 		&& y0 >= -pad
 		&& x0 + w as i64 + 6 <= plane.width as i64 + pad
-		&& y0 + h as i64 + 6 <= plane.height as i64 + pad
-	{
+		&& y0 + h as i64 + 6 <= plane.height as i64 + pad;
+	if inside {
 		let ox = (x0 + pad) as usize;
 		let oy = (y0 + pad) as usize;
 		proof! {
@@ -357,6 +433,7 @@ pub fn predict(
 		}
 		apply(
 			kernels,
+			write,
 			dst,
 			dst_stride,
 			plane.data.as_slice(),
@@ -364,20 +441,53 @@ pub fn predict(
 			plane.stride,
 			w,
 			h,
-			steps,
+			plan,
 		);
 	} else {
-		let mut scratch = [0u8; SCRATCH_STRIDE * SCRATCH_STRIDE];
-		emulate(&mut scratch, plane, x0, y0, w + 6, h + 6);
-		proof! {
-			assert((h + 5) * SCRATCH_STRIDE + w + 6 <= SCRATCH_STRIDE * SCRATCH_STRIDE) by (nonlinear_arith)
-				requires
-					h <= 16,
-					w <= 16,
-			;
-		}
-		apply(kernels, dst, dst_stride, &scratch, 0, SCRATCH_STRIDE, w, h, steps);
+		outside(kernels, write, dst, dst_stride, plane, x0, y0, w, h, plan);
 	}
+	inside
+}
+
+/// Runs a plan's kernels over the footprint at (`x0`, `y0`), which leaves `plane`'s padding.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+	requires
+		plane.wf(),
+		-0x4000_0000 <= x0 <= 0x4000_0000,
+		-0x4000_0000 <= y0 <= 0x4000_0000,
+		w == 4 || w == 8 || w == 16,
+		h == 4 || h == 8 || h == 16,
+		dst_stride >= w,
+		(h - 1) * dst_stride + w <= old(dst).len(),
+		plan.wf(),
+	ensures
+		final(dst).len() == old(dst).len(),
+))]
+#[cold]
+#[expect(clippy::too_many_arguments, reason = "a block's geometry")]
+fn outside(
+	kernels: &Kernels,
+	write: Write,
+	dst: &mut [u8],
+	dst_stride: usize,
+	plane: &Plane,
+	x0: i64,
+	y0: i64,
+	w: usize,
+	h: usize,
+	plan: Plan,
+) {
+	let mut scratch = [0u8; SCRATCH_STRIDE * SCRATCH_STRIDE];
+	emulate(&mut scratch, plane, x0, y0, w + 6, h + 6);
+	proof! {
+		assert((h + 5) * SCRATCH_STRIDE + w + 6 <= SCRATCH_STRIDE * SCRATCH_STRIDE) by (nonlinear_arith)
+			requires
+				h <= 16,
+				w <= 16,
+		;
+	}
+	apply(kernels, write, dst, dst_stride, &scratch, 0, SCRATCH_STRIDE, w, h, plan);
 }
 
 /// Splits a quarter-sample vector component into its integer part, floored, and its fraction.
@@ -393,38 +503,76 @@ fn split(v: i32) -> (i64, u8) {
 	(biased / 4 - 0x2000_0000, (biased % 4) as u8)
 }
 
-/// One kernel's output: which, from the footprint shifted by (`dx`, `dy`).
-type Step = (Filter, usize, usize);
+/// The kernels a fractional position needs (8-10 to 8-21, Table 8-12): one, or two whose outputs
+/// average.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy)]
+struct Plan {
+	first: Filter,
+	/// How far right and down of the block the first filters.
+	dx: usize,
+	dy: usize,
+	second: Option<Filter>,
+	/// How far right of the block the second filters.
+	dx2: usize,
+}
 
-/// The kernels a fractional position needs: one, or two whose outputs average (8-10 to 8-21,
-/// Table 8-12).
+#[cfg(verus_keep_ghost)]
+verus! {
+
+impl Plan {
+	/// Both kernels stay within the footprint one wider and taller than theirs.
+	pub closed spec fn wf(&self) -> bool {
+		self.dx <= 1 && self.dy <= 1 && self.dx2 <= 1
+	}
+}
+
+} // verus!
+
+/// Each fractional position's kernels, by `4 * fy + fx`. A table, as positions branch unpredictably.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const PLANS: [(Filter, Option<Filter>); 16] = [
+	(Filter::Copy, None),
+	(Filter::Copy, Some(Filter::H)),
+	(Filter::H, None),
+	(Filter::Copy, Some(Filter::H)),
+	(Filter::Copy, Some(Filter::V)),
+	(Filter::H, Some(Filter::V)),
+	(Filter::H, Some(Filter::Hv)),
+	(Filter::H, Some(Filter::V)),
+	(Filter::V, None),
+	(Filter::V, Some(Filter::Hv)),
+	(Filter::Hv, None),
+	(Filter::V, Some(Filter::Hv)),
+	(Filter::Copy, Some(Filter::V)),
+	(Filter::H, Some(Filter::V)),
+	(Filter::H, Some(Filter::Hv)),
+	(Filter::H, Some(Filter::V)),
+];
+
+/// The plan for a displacement of `fx` and `fy` quarter samples.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
 	requires
 		fx < 4,
 		fy < 4,
 	ensures
-		r.0.1 <= 1 && r.0.2 <= 1,
-		r.1 matches Some(s) ==> s.1 <= 1 && s.2 <= 1,
+		r.wf(),
 ))]
-pub(super) fn plan(fx: u8, fy: u8) -> (Step, Option<Step>) {
-	match (fx, fy) {
-		(0, 0) => ((Filter::Copy, 0, 0), None),
-		(2, 0) => ((Filter::H, 0, 0), None),
-		(0, 2) => ((Filter::V, 0, 0), None),
-		(2, 2) => ((Filter::Hv, 0, 0), None),
-		(1, 0) => ((Filter::Copy, 0, 0), Some((Filter::H, 0, 0))),
-		(3, 0) => ((Filter::Copy, 1, 0), Some((Filter::H, 0, 0))),
-		(0, 1) => ((Filter::Copy, 0, 0), Some((Filter::V, 0, 0))),
-		(0, 3) => ((Filter::Copy, 0, 1), Some((Filter::V, 0, 0))),
-		(2, 1) => ((Filter::H, 0, 0), Some((Filter::Hv, 0, 0))),
-		(2, 3) => ((Filter::H, 0, 1), Some((Filter::Hv, 0, 0))),
-		(1, 2) => ((Filter::V, 0, 0), Some((Filter::Hv, 0, 0))),
-		(3, 2) => ((Filter::V, 1, 0), Some((Filter::Hv, 0, 0))),
-		(1, 1) => ((Filter::H, 0, 0), Some((Filter::V, 0, 0))),
-		(3, 1) => ((Filter::H, 0, 0), Some((Filter::V, 1, 0))),
-		(1, 3) => ((Filter::H, 0, 1), Some((Filter::V, 0, 0))),
-		_ => ((Filter::H, 0, 1), Some((Filter::V, 1, 0))),
+#[inline(always)]
+fn plan(fx: u8, fy: u8) -> Plan {
+	let (first, second) = PLANS[(4 * fy + fx) as usize];
+	// Three quarters lie nearer the next sample. Off both axes and both half samples, the first kernel
+	// takes the nearer row and the second the nearer column; elsewhere the first takes either.
+	let near_x = if fx == 3 { 1 } else { 0 };
+	let near_y = if fy == 3 { 1 } else { 0 };
+	let diagonal = fx % 2 == 1 && fy % 2 == 1;
+	Plan {
+		first,
+		dx: if diagonal { 0 } else { near_x },
+		dy: near_y,
+		second,
+		dx2: if diagonal { near_x } else { 0 },
 	}
 }
 
@@ -437,17 +585,18 @@ pub(super) fn plan(fx: u8, fy: u8) -> (Step, Option<Step>) {
 		dst_stride >= w,
 		(h - 1) * dst_stride + w <= old(dst).len(),
 		origin + (h + 5) * stride + w + 6 <= src.len(),
-		steps.0.1 <= 1 && steps.0.2 <= 1,
-		steps.1 matches Some(s) ==> s.1 <= 1 && s.2 <= 1,
+		plan.wf(),
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
+#[inline(always)]
 #[expect(
 	clippy::too_many_arguments,
 	reason = "the kernels' memory contract, spelled out for the proof"
 )]
-pub(super) fn apply(
+fn apply(
 	kernels: &Kernels,
+	write: Write,
 	dst: &mut [u8],
 	dst_stride: usize,
 	src: &[u8],
@@ -455,9 +604,16 @@ pub(super) fn apply(
 	stride: usize,
 	w: usize,
 	h: usize,
-	steps: (Step, Option<Step>),
+	plan: Plan,
 ) {
-	let ((kind, dx, dy), second) = steps;
+	check(dst.len(), dst_stride, src.len(), origin, stride, w, h);
+	let Plan {
+		first,
+		dx,
+		dy,
+		second,
+		dx2,
+	} = plan;
 	proof! {
 		assert(origin + dy * stride + dx + (h + 4) * stride + w + 5 <= src.len()) by (nonlinear_arith)
 			requires
@@ -465,51 +621,90 @@ pub(super) fn apply(
 				dy <= 1,
 				origin + (h + 5) * stride + w + 6 <= src.len(),
 		;
+		assert(origin + dx2 + (h + 4) * stride + w + 5 <= src.len()) by (nonlinear_arith)
+			requires
+				dx2 <= 1,
+				origin + (h + 5) * stride + w + 6 <= src.len(),
+		;
 	}
-	match second {
-		None => filter(
-			kernels,
-			kind,
-			dst,
-			dst_stride,
-			src,
-			origin + dy * stride + dx,
-			stride,
-			w,
-			h,
-		),
-		Some((kind2, dx2, dy2)) => {
-			let mut a = [0u8; 256];
-			let mut b = [0u8; 256];
+	let at = origin + dy * stride + dx;
+	let Some(second) = second else {
+		// SAFETY: `check` covers the whole footprint, and Verus proves this step is within it.
+		unsafe { filter(kernels, first, write, dst, dst_stride, src, at, stride, w, h) };
+		return;
+	};
+	let at2 = origin + dx2;
+	match write {
+		// The second kernel averages with the first's samples where they lie.
+		Write::Put => {
+			// SAFETY: `check` covers the whole footprint, and Verus proves both steps are within it.
+			unsafe {
+				filter(kernels, first, Write::Put, dst, dst_stride, src, at, stride, w, h);
+				filter(kernels, second, Write::Average, dst, dst_stride, src, at2, stride, w, h);
+			}
+		}
+		// Averages round, so the two steps' comes before the one with `dst`.
+		Write::Average => {
+			let mut both = [0u8; 256];
 			proof! {
 				assert((h - 1) * 16 + w <= 256) by (nonlinear_arith)
 					requires
 						h <= 16,
 						w <= 16,
 				;
-				assert(origin + dy2 * stride + dx2 + (h + 4) * stride + w + 5 <= src.len())
-					by (nonlinear_arith)
-					requires
-						dx2 <= 1,
-						dy2 <= 1,
-						origin + (h + 5) * stride + w + 6 <= src.len(),
-				;
 			}
-			filter(kernels, kind, &mut a, 16, src, origin + dy * stride + dx, stride, w, h);
-			filter(
-				kernels,
-				kind2,
-				&mut b,
-				16,
-				src,
-				origin + dy2 * stride + dx2,
-				stride,
-				w,
-				h,
-			);
-			blend(kernels, dst, dst_stride, &a, &b, w, h);
+			// SAFETY: as above, with `h` rows of 16 in `both`.
+			unsafe {
+				filter(kernels, first, Write::Put, &mut both, 16, src, at, stride, w, h);
+				filter(kernels, second, Write::Average, &mut both, 16, src, at2, stride, w, h);
+				blend(kernels, dst, dst_stride, &both, w, h);
+			}
 		}
 	}
+}
+
+/// Panics where a block's samples or its footprint are not all there. Verus proves every call it sees
+/// meets [`interpolate`]'s precondition, but Rust erases that, so this one check a block guards the
+/// callers it never saw.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+	requires
+		w == 4 || w == 8 || w == 16,
+		1 <= h <= 16,
+		dst_stride >= w,
+		(h - 1) * dst_stride + w <= dst_len,
+		origin + (h + 5) * stride + w + 6 <= src_len,
+))]
+#[inline(always)]
+fn check(dst_len: usize, dst_stride: usize, src_len: usize, origin: usize, stride: usize, w: usize, h: usize) {
+	assert!(
+		within(dst_len, dst_stride, src_len, origin, stride, [w, h], [w + 6, h + 6]),
+		"a block outside its planes"
+	);
+}
+
+/// Whether `h` rows of `w` fit in `dst_len` samples, and a footprint of `fh` rows of `fw` from `origin`
+/// in `src_len`, for a block the kernels take.
+#[inline(always)]
+fn within(
+	dst_len: usize,
+	dst_stride: usize,
+	src_len: usize,
+	origin: usize,
+	src_stride: usize,
+	[w, h]: [usize; 2],
+	[fw, fh]: [usize; 2],
+) -> bool {
+	// Up to 22 rows of these, past an offset inside a slice, are far from overflowing.
+	let strides = (dst_stride as u64 | src_stride as u64) >> 32 == 0;
+	matches!(w, 4 | 8 | 16)
+		&& (1..=16).contains(&h)
+		&& strides
+		&& dst_stride >= w
+		&& (h as u64 - 1) * dst_stride as u64 + w as u64 <= dst_len as u64
+		&& origin <= src_len
+		&& origin as u64 + (fh as u64 - 1) * src_stride as u64 + fw as u64 <= src_len as u64
 }
 
 /// Copies the `w` by `h` footprint at (`x0`, `y0`), which may lie anywhere, into `scratch`
@@ -590,26 +785,33 @@ fn clamp_i64(i: i64, len: usize) -> usize {
 	}
 }
 
-/// `dst = (a + b + 1) >> 1` over a block, with `a` and `b` 16 apart: [`average`], or its SIMD
-/// twin for 16-wide blocks.
+/// Averages a block, rounding up, with `b`'s, whose rows are 16 apart.
+///
+/// # Safety
+/// The precondition, which Verus proves [`apply`] meets and nothing here checks.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verifier::external_body)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
 	requires
+		w == 4 || w == 8 || w == 16,
 		1 <= h <= 16,
-		w <= 16,
 		dst_stride >= w,
 		(h - 1) * dst_stride + w <= old(dst).len(),
-		a.len() == 256,
 		b.len() == 256,
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
-pub fn blend(kernels: &Kernels, dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: usize) {
-	kernels.blend(dst, dst_stride, a, b, w, h)
+#[inline(always)]
+unsafe fn blend(kernels: &Kernels, dst: &mut [u8], dst_stride: usize, b: &[u8], w: usize, h: usize) {
+	debug_assert!(within(dst.len(), dst_stride, b.len(), 0, 16, [w, h], [w, h]));
+	// SAFETY: the precondition covers `h` rows of `w` in `dst` and `b`, all that copying's kernels
+	// touch, and `Kernels::new` fills the table only with kernels this CPU runs.
+	unsafe {
+		kernels.kernel(Filter::Copy, Write::Average, w)(dst.as_mut_ptr(), dst_stride, b.as_ptr(), 16, h);
+	}
 }
 
-/// `dst = (a + b + 1) >> 1` over a block, with `a` and `b` 16 apart.
+/// `dst = (dst + b + 1) >> 1` over a block, with `b`'s rows 16 apart.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
 	requires
@@ -617,12 +819,11 @@ pub fn blend(kernels: &Kernels, dst: &mut [u8], dst_stride: usize, a: &[u8], b: 
 		w <= 16,
 		dst_stride >= w,
 		(h - 1) * dst_stride + w <= old(dst).len(),
-		a.len() == 256,
 		b.len() == 256,
 	ensures
 		final(dst).len() == old(dst).len(),
 ))]
-fn average(dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: usize) {
+fn average(dst: &mut [u8], dst_stride: usize, b: &[u8], w: usize, h: usize) {
 	let mut y: usize = 0;
 	#[cfg_attr(verus_keep_ghost, verus_spec(
 		invariant
@@ -631,7 +832,6 @@ fn average(dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: u
 			dst_stride >= w,
 			(h - 1) * dst_stride + w <= dst.len(),
 			dst.len() == old(dst).len(),
-			a.len() == 256,
 			b.len() == 256,
 			y <= h,
 		decreases h - y,
@@ -645,7 +845,6 @@ fn average(dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: u
 				dst_stride >= w,
 				(h - 1) * dst_stride + w <= dst.len(),
 				dst.len() == old(dst).len(),
-				a.len() == 256,
 				b.len() == 256,
 				y < h,
 				x <= w,
@@ -665,8 +864,8 @@ fn average(dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: u
 						x < 16,
 				;
 			}
-			let i = y * 16 + x;
-			dst[y * dst_stride + x] = ((a[i] as u16 + b[i] as u16 + 1) >> 1) as u8;
+			let i = y * dst_stride + x;
+			dst[i] = ((dst[i] as u16 + b[y * 16 + x] as u16 + 1) >> 1) as u8;
 			x += 1;
 		}
 		y += 1;
@@ -676,38 +875,27 @@ fn average(dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: u
 impl Kernels {
 	/// The table of set `set`, when this CPU runs it.
 	pub fn new(set: Set) -> Option<Self> {
-		let base = Self {
-			set,
-			h16: None,
-			v16: None,
-			hv16: None,
-			avg16: None,
-		};
-		match set {
-			Set::Scalar | Set::Portable => Some(base),
+		let luma = match set {
+			Set::Scalar => kernels::scalar::LUMA,
+			Set::Portable => kernels::portable::LUMA,
 			#[cfg(any(
 				all(target_arch = "aarch64", target_feature = "neon"),
 				all(target_arch = "x86_64", target_feature = "sse2")
 			))]
-			Set::Baseline => Some(base),
+			Set::Baseline => simd::LUMA,
 			#[cfg(target_arch = "x86_64")]
-			Set::Intrinsics if std::is_x86_feature_detected!("avx2") => Some(Self {
-				h16: Some(kernels::intrinsics::h16),
-				v16: Some(kernels::intrinsics::v16),
-				hv16: Some(kernels::intrinsics::hv16),
-				avg16: Some(kernels::intrinsics::avg16),
-				..base
-			}),
+			Set::Intrinsics if std::is_x86_feature_detected!("avx2") => {
+				let [w4, w8, _] = simd::LUMA;
+				[w4, w8, kernels::intrinsics::LUMA16]
+			}
 			#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-			Set::Asm if std::is_x86_feature_detected!("avx2") => Some(Self {
-				h16: Some(kernels::asm::h16),
-				v16: Some(kernels::asm::v16),
-				hv16: Some(kernels::asm::hv16),
-				avg16: Some(kernels::intrinsics::avg16),
-				..base
-			}),
-			_ => None,
-		}
+			Set::Asm if std::is_x86_feature_detected!("avx2") => {
+				let [w4, w8, _] = simd::LUMA;
+				[w4, w8, kernels::asm::LUMA16]
+			}
+			_ => return None,
+		};
+		Some(Self { set, luma })
 	}
 
 	/// The fastest kernels this CPU runs: one choice at startup, never a fallback per call.
@@ -718,11 +906,19 @@ impl Kernels {
 			.expect("the portable kernels run everywhere")
 	}
 
+	/// The luma kernel for blocks `w` wide: 4, 8, or 16.
+	#[inline(always)]
+	fn kernel(&self, kind: Filter, write: Write, w: usize) -> Luma {
+		self.luma[w / 8][kind as usize][write as usize]
+	}
+
 	/// Chroma's samples (8-266) over `h` rows of `w`, 2, 4, or 8, of Cb and of Cr: each from `at` in its
 	/// half of `src`, displaced by eighths of a sample, into its half of `dst`.
+	#[inline(always)]
 	#[expect(clippy::too_many_arguments, reason = "a block's geometry")]
 	pub fn chroma(
 		&self,
+		write: Write,
 		dst: [&mut [u8]; 2],
 		dst_stride: usize,
 		src: [&[u8]; 2],
@@ -737,9 +933,9 @@ impl Kernels {
 			// SAFETY: `Kernels::new` makes these sets only where this CPU has AVX2.
 			unsafe {
 				match w {
-					8 => chroma::<8>(dst, dst_stride, src, at, src_stride, h, fraction),
-					4 => chroma::<4>(dst, dst_stride, src, at, src_stride, h, fraction),
-					2 => chroma::<2>(dst, dst_stride, src, at, src_stride, h, fraction),
+					8 => chroma::<8>(write, dst, dst_stride, src, at, src_stride, h, fraction),
+					4 => chroma::<4>(write, dst, dst_stride, src, at, src_stride, h, fraction),
+					2 => chroma::<2>(write, dst, dst_stride, src, at, src_stride, h, fraction),
 					w => unreachable!("no {w}-wide chroma block"),
 				}
 			}
@@ -750,103 +946,50 @@ impl Kernels {
 			_ => kernels::portable::chroma,
 		};
 		for (dst, src) in dst.into_iter().zip(src) {
-			plane(dst, dst_stride, src, at, src_stride, [w, h], fraction);
+			plane(write, dst, dst_stride, src, at, src_stride, [w, h], fraction);
 		}
 	}
 
-	/// [`blend`]'s body, outside Verus. Verus proves every call in this crate meets `blend`'s
-	/// precondition, but Rust erases it, so the check guards callers Verus never saw.
-	fn blend(&self, dst: &mut [u8], dst_stride: usize, a: &[u8], b: &[u8], w: usize, h: usize) {
-		assert!(
-			(1..=16).contains(&h) && w <= 16 && dst_stride >= w && fits(dst.len(), dst_stride, w, h),
-			"blend outside its contract"
-		);
-		assert!(a.len() >= 16 * h && b.len() >= 16 * h, "blend outside its contract");
-		if let (16, Some(avg16)) = (w, self.avg16) {
-			// SAFETY: the checks above cover `h` rows of 16 in `dst`, `a`, and `b`, and
-			// `Kernels::new` fills the entry only when this CPU runs it.
-			unsafe { avg16(dst.as_mut_ptr(), dst_stride, a.as_ptr(), b.as_ptr(), h) };
-			return;
-		}
-		if self.set == Set::Scalar {
-			average(dst, dst_stride, a, b, w, h);
-		} else {
-			kernels::portable::average(dst, dst_stride, a, b, w, h);
-		}
-	}
-
-	/// [`filter`]'s body, outside Verus. Verus proves every call in this crate meets
-	/// [`contract`], but Rust erases it, so the check guards callers Verus never saw.
+	/// Runs one luma kernel over a block, as [`filter`] does, but checking its contract.
+	#[cfg(any(test, fuzzing, feature = "internals"))]
 	#[expect(clippy::too_many_arguments, reason = "the kernels' contract, spelled out")]
-	fn filter(
+	pub fn filter(
 		&self,
 		kind: Filter,
+		write: Write,
 		dst: &mut [u8],
 		dst_stride: usize,
 		src: &[u8],
 		origin: usize,
 		src_stride: usize,
-		w: usize,
-		h: usize,
+		[w, h]: [usize; 2],
 	) {
-		// origin + (h + 4) * src_stride + w + 5 <= src.len()
-		let footprint = (h + 4)
-			.checked_mul(src_stride)
-			.and_then(|rows| rows.checked_add(origin))
-			.and_then(|last| last.checked_add(w + 5))
-			.is_some_and(|end| end <= src.len());
 		assert!(
-			matches!(w, 4 | 8 | 16)
-				&& (1..=16).contains(&h)
-				&& dst_stride >= w
-				&& fits(dst.len(), dst_stride, w, h)
-				&& footprint,
+			within(
+				dst.len(),
+				dst_stride,
+				src.len(),
+				origin,
+				src_stride,
+				[w, h],
+				[w + 5, h + 5]
+			),
 			"filter outside the kernels' contract"
 		);
-		// The block's G, two rows and two columns into the footprint.
-		let g = origin + 2 * src_stride + 2;
-		let simd = match kind {
-			Filter::Copy => None,
-			Filter::H => self.h16,
-			Filter::V => self.v16,
-			Filter::Hv => self.hv16,
-		};
-		if let (16, Some(kernel)) = (w, simd) {
-			// From the whole slice, not `src[g..]`: the kernels read rows and columns before G.
-			// SAFETY: `g` is inside `src`, by the check above, which is also the kernels' memory
-			// contract; `Kernels::new` fills the entry only when this CPU runs it.
-			unsafe { kernel(dst.as_mut_ptr(), dst_stride, src.as_ptr().add(g), src_stride, h) };
-			return;
-		}
-		#[cfg(any(
-			all(target_arch = "aarch64", target_feature = "neon"),
-			all(target_arch = "x86_64", target_feature = "sse2")
-		))]
-		if kind != Filter::Copy && !matches!(self.set, Set::Scalar | Set::Portable) {
-			// SAFETY: the target has the feature, by the `cfg`.
-			unsafe { simd::filter(kind, dst, dst_stride, src, g, src_stride, w, h) };
-			return;
-		}
-		let f = match (kind, self.set) {
-			(Filter::Copy, Set::Scalar) => kernels::scalar::copy,
-			(Filter::H, Set::Scalar) => kernels::scalar::h,
-			(Filter::V, Set::Scalar) => kernels::scalar::v,
-			(Filter::Hv, Set::Scalar) => kernels::scalar::hv,
-			(Filter::Copy, _) => kernels::portable::copy,
-			(Filter::H, _) => kernels::portable::h,
-			(Filter::V, _) => kernels::portable::v,
-			(Filter::Hv, _) => kernels::portable::hv,
-		};
-		f(dst, dst_stride, src, g, src_stride, w, h);
+		// SAFETY: checked above.
+		unsafe { filter(self, kind, write, dst, dst_stride, src, origin, src_stride, w, h) }
 	}
-}
 
-/// `(h - 1) * stride + w <= len`, without overflowing.
-fn fits(len: usize, stride: usize, w: usize, h: usize) -> bool {
-	h.checked_sub(1)
-		.and_then(|rows| rows.checked_mul(stride))
-		.and_then(|start| start.checked_add(w))
-		.is_some_and(|end| end <= len)
+	/// Averages a block as [`blend`] does, but checking its contract.
+	#[cfg(any(test, fuzzing, feature = "internals"))]
+	pub fn blend(&self, dst: &mut [u8], dst_stride: usize, b: &[u8], [w, h]: [usize; 2]) {
+		assert!(
+			within(dst.len(), dst_stride, b.len(), 0, 16, [w, h], [w, h]),
+			"blend outside its contract"
+		);
+		// SAFETY: checked above.
+		unsafe { blend(self, dst, dst_stride, b, w, h) }
+	}
 }
 
 #[cfg(test)]

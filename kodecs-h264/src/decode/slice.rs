@@ -276,6 +276,12 @@ impl Motion {
 	}
 }
 
+/// Whether every one of `values` is the same.
+fn same<T: Copy + PartialEq, const N: usize>(values: &[T; N]) -> bool {
+	// Without stopping early, so the compiler vectorizes it.
+	values.iter().fold(true, |same, v| same & (*v == values[0]))
+}
+
 /// `luma4x4BlkIdx` of the 4x4 block at (`x`, `y`) (6.4.13.1).
 pub(super) fn blk_index(x: usize, y: usize) -> usize {
 	8 * (y / 2) + 4 * (x / 2) + 2 * (y % 2) + (x % 2)
@@ -308,6 +314,7 @@ impl Slice<'_> {
 	pub fn decode(&mut self, rbsp: &[u8], complete: bool, cursor: &mut Cursor) -> Result<Progress, Error> {
 		self.qp = cursor.qp;
 		self.last_qp_delta = cursor.last_qp_delta;
+		self.settle_weighting();
 		let result = match &mut cursor.entropy {
 			Entropy::Cavlc(cavlc) => self.decode_cavlc(rbsp, complete, &mut cursor.addr, cavlc),
 			Entropy::Cabac(cabac) => self.decode_cabac(rbsp, complete, &mut cursor.addr, cabac),
@@ -502,11 +509,11 @@ impl Slice<'_> {
 		mbs.qp[addr] = if kind == Kind::Pcm { 0 } else { qp as i8 };
 		mbs.total[addr] = mb.total;
 		let mut coded = 0u16;
-		for (row, counts) in mb.total[..16].as_chunks::<4>().0.iter().enumerate() {
+		for (half, counts) in mb.total[..16].as_chunks::<8>().0.iter().enumerate() {
 			// No count passes 16, so a nonzero one, and nothing else, carries into its byte's top bit.
-			// The product gathers those four bits at the top.
-			let some = (u32::from_le_bytes(*counts) + 0x7f7f_7f7f) & 0x8080_8080;
-			coded |= ((some >> 7).wrapping_mul(0x1020_4080) >> 28) as u16 * (1 << (4 * row));
+			// The product gathers those eight bits at the top.
+			let some = (u64::from_le_bytes(*counts) + 0x7f7f_7f7f_7f7f_7f7f) & 0x8080_8080_8080_8080;
+			coded |= ((some >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u16 * (1 << (8 * half));
 		}
 		if mb.transform_8x8 {
 			// Any nonzero coefficient in an 8x8 transform contributes to bS on all its edges.
@@ -555,7 +562,7 @@ impl Slice<'_> {
 		// motion per block, but often end up uniform too.
 		mbs.uniform[addr] = kind == Kind::Inter16x16
 			|| (kind == Kind::Skip && self.kind == SliceType::P)
-			|| (!kind.intra() && motion.mv.iter().all(|mv| *mv == [mv[0]; 16]) && refs.iter().all(|r| *r == [r[0]; 4]));
+			|| (!kind.intra() && motion.mv.iter().all(same) && refs.iter().all(same));
 	}
 
 	/// Decodes a skipped macroblock: `P_Skip` (8.4.1.1) or `B_Skip` (8.4.1.2).
@@ -564,21 +571,15 @@ impl Slice<'_> {
 		let mut motion = Motion::new();
 		if self.kind == SliceType::B {
 			let mut spatial = None;
-			for b8 in 0..4 {
-				self.direct(&around, &mut motion, b8, &mut spatial)?;
-			}
+			self.direct(&around, &mut motion, 0..4, &mut spatial)?;
 			self.predict_direct(addr, &motion, [true; 4])?;
 		} else {
-			let a = self.motion_at(&around, &motion, 0, -1, 0, 0);
-			let b = self.motion_at(&around, &motion, 0, 0, -1, 0);
-			let zero = match (a, b) {
-				(None, _) | (_, None) => true,
-				(Some(a), Some(b)) => (a.0 == 0 && a.1 == [0, 0]) || (b.0 == 0 && b.1 == [0, 0]),
-			};
-			let mv = if zero {
+			let near @ [a, b, _] = self.near(&around, &motion, 0, 0, 0, 4);
+			let still = Some((0, [0, 0]));
+			let mv = if a.is_none() || b.is_none() || a == still || b == still {
 				[0, 0]
 			} else {
-				self.mvp(&around, &motion, 0, 0, 0, 4, 0, Shape::Other)
+				inter::predictor(near, 0, Shape::Other)
 			};
 			motion.mv[0] = [mv; 16];
 			motion.ref_idx[0] = [0; 4];

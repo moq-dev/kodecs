@@ -9,8 +9,8 @@ use crate::decode::cabac::{Cat, Engine};
 use crate::decode::cavlc::{self, Block};
 use crate::decode::deblock::Edge;
 use crate::decode::intra::{self, Edges};
-use crate::decode::mc::{self, Kernels, PAD, Plane};
 pub use crate::decode::mc::{Filter, Set};
+use crate::decode::mc::{Kernels, PAD, Plane, Write};
 use crate::decode::transform;
 use crate::encode::cavlc as write_cavlc;
 use crate::syntax::BitReader;
@@ -105,10 +105,6 @@ impl Kernel {
 				all.push(Kernel::Average { set, width });
 			}
 			all.extend([8, 4, 2].map(|width| Kernel::Chroma { set, width }));
-			// Chroma bi-prediction's 2-wide blocks.
-			if matches!(set, Set::Scalar | Set::Portable) {
-				all.push(Kernel::Average { set, width: 2 });
-			}
 		}
 		all.extend([4, 8].map(|size| Kernel::Transform { size }));
 		for chroma in [false, true] {
@@ -339,16 +335,15 @@ impl Workload {
 				for block in grid(16) {
 					// The footprint's top-left, two rows above and two columns left of the block.
 					let origin = at(block) - 2 * stride - 2;
-					mc::filter(
-						&self.kernels,
+					self.kernels.filter(
 						filter,
+						Write::Put,
 						&mut self.scratch,
 						16,
 						&self.input.data,
 						origin,
 						stride,
-						width,
-						width,
+						[width, width],
 					);
 					sum += u64::from(self.scratch[0]);
 				}
@@ -357,9 +352,10 @@ impl Workload {
 			Kernel::Average { width, .. } => {
 				let mut sum = 0;
 				for block in grid(16) {
-					let a = &self.input.data[at(block)..][..256];
-					mc::blend(&self.kernels, &mut self.scratch, 16, a, &self.bytes, width, width);
-					sum += u64::from(self.scratch[0]);
+					// `reset` undoes it in place.
+					let dst = &mut self.plane.data[at(block)..];
+					self.kernels.blend(dst, stride, &self.bytes, [width, width]);
+					sum += u64::from(dst[0]);
 				}
 				sum
 			}
@@ -372,7 +368,7 @@ impl Workload {
 					let fraction = [(i % 8) as u8, (i / 8) as u8];
 					let dst = [&mut *cb, &mut *cr];
 					self.kernels
-						.chroma(dst, 16, src, at(block), stride, [width, width], fraction);
+						.chroma(Write::Put, dst, 16, src, at(block), stride, [width, width], fraction);
 					sum += u64::from(cb[0]) + u64::from(cr[0]);
 				}
 				sum

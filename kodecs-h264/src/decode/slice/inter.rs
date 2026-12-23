@@ -1,11 +1,13 @@
 //! Inter prediction: motion vectors from their predictors and differences (8.4.1), direct
 //! prediction (8.4.1.2), and the weighted samples of one or two references (8.4.2).
 
-use super::{Around, Motion, Shape, Slice, Weighting, blk_index, part8};
+use super::{Around, Motion, Shape, Slice, Weighting, blk_index, part8, same};
 use crate::decode::macroblock::{Kind, Mb, sub_partitions};
-use crate::decode::mc::{self, PAD, Plane};
+use crate::decode::mc::{self, Block, PAD, Plane, Write};
+use crate::decode::picture::{self, Picture};
 use crate::decode::refs::Ref;
-use crate::syntax::{Error, Weight};
+use crate::syntax::{Error, Weight, WeightTable};
+use std::ops::Range;
 
 /// Runs `$f::<w>`, so each row is a fixed-length loop the compiler vectorizes.
 macro_rules! by_width {
@@ -29,6 +31,70 @@ pub(super) struct Spatial {
 	mv: [[i16; 2]; 2],
 }
 
+/// A neighbouring block's reference index and motion vector, unless it is unavailable.
+type Near = Option<(i8, [i16; 2])>;
+
+/// The macroblock of the first list 1 picture, `col`, at the address of the current one.
+struct Colocated<'a> {
+	col: &'a Ref,
+	intra: bool,
+	mv: &'a [[[i16; 2]; 16]; 2],
+	ref_idx: &'a [[i8; 4]; 2],
+	refs: &'a [[u64; 4]; 2],
+}
+
+/// The list `l` motion of the 4x4 block at (`x`, `y`) of macroblock `n`, if there is one. An intra
+/// macroblock is stored as predicting from neither list.
+fn stored(pic: &picture::Motion, l: usize, n: Option<usize>, x: usize, y: usize) -> Near {
+	n.map(|n| (pic.ref_idx[n][l][part8(x, y)], pic.mv[n][l][x + 4 * y]))
+}
+
+/// The 4x4 blocks of 8x8 block `b8`, in raster order.
+fn corners(b8: usize) -> [usize; 4] {
+	let first = 2 * (b8 % 2) + 8 * (b8 / 2 % 2);
+	[first, first + 1, first + 4, first + 5]
+}
+
+/// The one of [`corners`] in the macroblock's own corner, whose co-located block all four use under
+/// `direct_8x8_inference_flag` (8.4.1.2.1).
+fn outer(b8: usize) -> usize {
+	3 * (b8 % 2) + 12 * (b8 / 2 % 2)
+}
+
+/// The motion vector predictor of a partition with reference index `r` from its neighbours A, B, and C
+/// (8.4.1.3).
+#[inline(always)]
+pub(super) fn predictor([a, b, c]: [Near; 3], r: i8, shape: Shape) -> [i16; 2] {
+	let directional = match shape {
+		Shape::Wide(0) => b,
+		Shape::Wide(_) | Shape::Tall(0) => a,
+		Shape::Tall(_) => c,
+		Shape::Other => None,
+	};
+	if let Some((nr, mv)) = directional
+		&& nr == r
+	{
+		return mv;
+	}
+	// With neither B nor C available, A stands in for both (8.4.1.3.1).
+	if b.is_none() && c.is_none() {
+		return a.map_or([0, 0], |a| a.1);
+	}
+	let unavailable = (-1, [0, 0]);
+	let (ra, a) = a.unwrap_or(unavailable);
+	let (rb, b) = b.unwrap_or(unavailable);
+	let (rc, c) = c.unwrap_or(unavailable);
+	match (ra == r, rb == r, rc == r) {
+		(true, false, false) => a,
+		(false, true, false) => b,
+		(false, false, true) => c,
+		_ => {
+			let median = |i: usize| a[i].max(b[i]).min(a[i].min(b[i]).max(c[i]));
+			[median(0), median(1)]
+		}
+	}
+}
+
 /// One component's weights (8.4.2.3): `logWD`, and `w` and `o` by list.
 #[derive(Debug, Clone, Copy)]
 struct Weights {
@@ -43,15 +109,10 @@ impl Weights {
 	fn identity(&self, l: usize) -> bool {
 		self.w[l] == 1 << self.log_wd && self.o[l] == 0
 	}
-
-	/// Whether both lists' weights reduce 8-220 to the default average, 8-221.
-	fn average(&self) -> bool {
-		self.identity(0) && self.identity(1)
-	}
 }
 
 /// `MinPositive` (8-140).
-fn min_positive(x: i32, y: i32) -> i32 {
+fn min_positive(x: i8, y: i8) -> i8 {
 	if x >= 0 && y >= 0 { x.min(y) } else { x.max(y) }
 }
 
@@ -64,6 +125,16 @@ fn dist_scale(cur: i32, poc0: i32, poc1: i32) -> i32 {
 	((tb * tx + 32) >> 6).clamp(-1024, 1023)
 }
 
+/// The weights a reference without explicit ones gets (7.4.3.2).
+fn inferred(table: &WeightTable) -> Weight {
+	Weight {
+		luma_weight: 1 << table.luma_log2_denom,
+		luma_offset: 0,
+		chroma_weight: [1 << table.chroma_log2_denom; 2],
+		chroma_offset: [0; 2],
+	}
+}
+
 impl<'a> Slice<'a> {
 	/// An inter macroblock: each partition's motion vectors and prediction, then the luma
 	/// residual (8.4), leaving its motion in `motion`.
@@ -74,9 +145,7 @@ impl<'a> Slice<'a> {
 		let mvd = |i: usize, s: usize| [mb.mvd[0][i][s], mb.mvd[1][i][s]];
 		match mb.kind {
 			Kind::Direct => {
-				for b8 in 0..4 {
-					self.direct(around, motion, b8, &mut spatial)?;
-				}
+				self.direct(around, motion, 0..4, &mut spatial)?;
 				self.predict_direct(addr, motion, [true; 4])?;
 			}
 			Kind::Inter16x16 => {
@@ -105,7 +174,7 @@ impl<'a> Slice<'a> {
 			_ => {
 				for i in 0..4 {
 					if mb.pred[i] == 0 {
-						self.direct(around, motion, i, &mut spatial)?;
+						self.direct(around, motion, i..i + 1, &mut spatial)?;
 						let mut blocks = [false; 4];
 						blocks[i] = true;
 						self.predict_direct(addr, motion, blocks)?;
@@ -149,126 +218,73 @@ impl<'a> Slice<'a> {
 				continue;
 			}
 			let r = refs[l] as i8;
-			let mvp = self.mvp(around, motion, l, x, y, w, r.into(), shape);
+			let mvp = predictor(self.near(around, motion, l, x, y, w), r, shape);
 			let v = self.check_mv([i32::from(mvp[0]) + mvd[l][0], i32::from(mvp[1]) + mvd[l][1]])?;
 			ref_idx[l] = r;
 			mv[l] = v;
-			for by in y..y + h {
-				for bx in x..x + w {
-					motion.mv[l][bx + 4 * by] = v;
+			// Lengths the compiler knows: a partition is too small for general fills.
+			for row in &mut motion.mv[l].as_chunks_mut::<4>().0[y..y + h] {
+				match w {
+					4 => *row = [v; 4],
+					2 => row[x..x + 2].copy_from_slice(&[v; 2]),
+					_ => row[x] = v,
 				}
 			}
-			for by in (y..y + h).step_by(2) {
-				for bx in (x..x + w).step_by(2) {
-					motion.ref_idx[l][part8(bx, by)] = r;
+			for row in &mut motion.ref_idx[l].as_chunks_mut::<2>().0[y / 2..(y + h).div_ceil(2)] {
+				match w {
+					4 => *row = [r; 2],
+					_ => row[x / 2] = r,
 				}
 			}
 		}
 		self.predict(around.addr, x, y, w, h, ref_idx, mv)
 	}
 
-	/// The list `l` motion of the 4x4 block at (`x`, `y`) relative to the current macroblock,
-	/// which may lie in a neighbour (6.4.11.7): `None` when unavailable, a reference index of -1
-	/// with a zero vector when intra or not predicting from the list. `start` is the current
-	/// partition's first `luma4x4BlkIdx`, before which the current macroblock's blocks are
-	/// decoded.
-	pub(super) fn motion_at(
-		&self,
-		around: &Around,
-		motion: &Motion,
-		l: usize,
-		x: isize,
-		y: isize,
-		start: usize,
-	) -> Option<(i32, [i16; 2])> {
-		let (n, bx, by) = match (x < 0, y < 0, x >= 4) {
-			(true, true, _) => (around.d?, 3, 3),
-			(true, false, _) => (around.a?, 3, y as usize),
-			(false, true, false) => (around.b?, x as usize, 3),
-			(false, true, true) => (around.c?, 0, 3),
-			(false, false, true) => return None,
-			(false, false, false) => {
-				let (x, y) = (x as usize, y as usize);
-				if blk_index(x, y) >= start {
-					return None;
-				}
-				return Some((motion.ref_idx[l][part8(x, y)].into(), motion.mv[l][x + 4 * y]));
-			}
-		};
+	/// The list `l` motion of the partition `w` 4x4 blocks wide at (`x`, `y`)'s neighbours A, B, and C, or
+	/// D where C is unavailable (6.4.11.7, 8.4.1.3.2): `None` when unavailable, a reference index of -1
+	/// with a zero vector when intra or not predicting from the list. `motion` holds the current
+	/// macroblock's earlier partitions.
+	#[inline(always)]
+	pub(super) fn near(&self, around: &Around, motion: &Motion, l: usize, x: usize, y: usize, w: usize) -> [Near; 3] {
 		let pic = &self.pic.motion;
-		if pic.intra[n] {
-			return Some((-1, [0, 0]));
-		}
-		Some((pic.ref_idx[n][l][part8(bx, by)].into(), pic.mv[n][l][bx + 4 * by]))
-	}
-
-	/// The list `l` motion vector predictor of the partition `w` 4x4 blocks wide at (`x`, `y`)
-	/// with reference index `r` (8.4.1.3).
-	#[expect(clippy::too_many_arguments, reason = "a partition's list, geometry, and reference")]
-	pub(super) fn mvp(
-		&self,
-		around: &Around,
-		motion: &Motion,
-		l: usize,
-		x: usize,
-		y: usize,
-		w: usize,
-		r: i32,
-		shape: Shape,
-	) -> [i16; 2] {
-		let start = blk_index(x, y);
-		let (xi, yi) = (x as isize, y as isize);
-		let a = self.motion_at(around, motion, l, xi - 1, yi, start);
-		let b = self.motion_at(around, motion, l, xi, yi - 1, start);
-		let c = self
-			.motion_at(around, motion, l, xi + w as isize, yi - 1, start)
-			.or_else(|| self.motion_at(around, motion, l, xi - 1, yi - 1, start));
-		let unavailable = (-1, [0, 0]);
-		let (ra, rb, rc) = (
-			a.unwrap_or(unavailable),
-			b.unwrap_or(unavailable),
-			c.unwrap_or(unavailable),
-		);
-		let directional = match shape {
-			Shape::Wide(0) => Some(rb),
-			Shape::Wide(_) | Shape::Tall(0) => Some(ra),
-			Shape::Tall(_) => Some(rc),
-			Shape::Other => None,
+		let within = |x: usize, y: usize| Some((motion.ref_idx[l][part8(x, y)], motion.mv[l][x + 4 * y]));
+		let a = match x {
+			0 => stored(pic, l, around.a, 3, y),
+			_ => within(x - 1, y),
 		};
-		if let Some((nr, mv)) = directional
-			&& nr == r
-		{
-			return mv;
-		}
-		// With neither B nor C available, A stands in for both (8.4.1.3.1).
-		let (rb, rc) = if b.is_none() && c.is_none() && a.is_some() {
-			(ra, ra)
-		} else {
-			(rb, rc)
+		let b = match y {
+			0 => stored(pic, l, around.b, x, 3),
+			_ => within(x, y - 1),
 		};
-		let matches = [ra, rb, rc].iter().filter(|n| n.0 == r).count();
-		if matches == 1 {
-			return [ra, rb, rc].into_iter().find(|n| n.0 == r).map_or([0, 0], |n| n.1);
-		}
-		let median = |i: usize| {
-			let (p, q, s) = (ra.1[i], rb.1[i], rc.1[i]);
-			p.max(q).min(p.min(q).max(s))
+		let c = match (x + w < 4, y) {
+			(true, 0) => stored(pic, l, around.b, x + w, 3),
+			(false, 0) => stored(pic, l, around.c, 0, 3),
+			// A later partition is not decoded yet.
+			(true, _) if blk_index(x + w, y - 1) < blk_index(x, y) => within(x + w, y - 1),
+			_ => None,
 		};
-		[median(0), median(1)]
+		if c.is_some() {
+			return [a, b, c];
+		}
+		let d = match (x, y) {
+			(0, 0) => stored(pic, l, around.d, 3, 3),
+			(0, _) => stored(pic, l, around.a, 3, y - 1),
+			(_, 0) => stored(pic, l, around.b, x - 1, 3),
+			_ => within(x - 1, y - 1),
+		};
+		[a, b, d]
 	}
 
 	/// Spatial direct prediction's reference indices and predictors, the same for every block
 	/// of the macroblock (8.4.1.2.2).
-	fn spatial(&self, around: &Around) -> Spatial {
-		let empty = Motion::new();
-		let mut ref_idx = [-1i8; 2];
-		for (l, out) in ref_idx.iter_mut().enumerate() {
-			let at = |x, y| self.motion_at(around, &empty, l, x, y, 0).map_or(-1, |n| n.0);
-			let c = self
-				.motion_at(around, &empty, l, 4, -1, 0)
-				.or_else(|| self.motion_at(around, &empty, l, -1, -1, 0))
-				.map_or(-1, |n| n.0);
-			*out = min_positive(at(-1, 0), min_positive(at(0, -1), c)) as i8;
+	fn spatial(&self, around: &Around, motion: &Motion) -> Spatial {
+		let mut near = [[None; 3]; 2];
+		let mut ref_idx = [-1; 2];
+		for l in 0..2 {
+			near[l] = self.near(around, motion, l, 0, 0, 4);
+			for (r, _) in near[l].into_iter().flatten() {
+				ref_idx[l] = min_positive(ref_idx[l], r);
+			}
 		}
 		let mut mv = [[0; 2]; 2];
 		if ref_idx == [-1, -1] {
@@ -276,85 +292,112 @@ impl<'a> Slice<'a> {
 		} else {
 			for l in 0..2 {
 				if ref_idx[l] >= 0 {
-					mv[l] = self.mvp(around, &empty, l, 0, 0, 4, ref_idx[l].into(), Shape::Other);
+					mv[l] = predictor(near[l], ref_idx[l], Shape::Other);
 				}
 			}
 		}
 		Spatial { ref_idx, mv }
 	}
 
-	/// The motion of 8x8 block `b8` of a direct macroblock or sub-macroblock (8.4.1.2), into
+	/// The motion of the 8x8 blocks `blocks` of a direct macroblock or sub-macroblock (8.4.1.2), into
 	/// `motion`; `spatial` caches spatial direct prediction's per-macroblock part.
 	pub(super) fn direct(
 		&self,
 		around: &Around,
 		motion: &mut Motion,
-		b8: usize,
+		blocks: Range<usize>,
 		spatial: &mut Option<Spatial>,
 	) -> Result<(), Error> {
 		let col = self.refs[1].first().and_then(Option::as_ref).ok_or(Error::Reference)?;
 		let cm = &col.pic.motion;
 		let addr = around.addr;
-		let intra = *cm.intra.get(addr).ok_or(Error::Reference)?;
-		if self.direct_spatial && spatial.is_none() {
-			*spatial = Some(self.spatial(around));
-		}
-		let (bx, by) = (2 * (b8 % 2), 2 * (b8 / 2));
-		let corners = [bx + 4 * by, bx + 1 + 4 * by, bx + 4 * (by + 1), bx + 1 + 4 * (by + 1)];
-		// Under direct_8x8_inference_flag the co-located block of all four is the one in the
-		// macroblock's corner (8.4.1.2.1), so they share one motion.
-		if self.direct_8x8 {
-			let (ref_idx, mv) =
-				self.direct_block(col, intra, addr, b8, 3 * (b8 % 2) + 12 * (b8 / 2), spatial.as_ref())?;
-			for l in 0..2 {
-				motion.ref_idx[l][b8] = ref_idx[l];
-				for at in corners {
-					motion.mv[l][at] = mv[l];
-				}
-			}
+		let colocated = Colocated {
+			col,
+			intra: *cm.intra.get(addr).ok_or(Error::Reference)?,
+			mv: &cm.mv[addr],
+			ref_idx: &cm.ref_idx[addr],
+			refs: &cm.refs[addr],
+		};
+		if self.direct_spatial {
+			let spatial = *spatial.get_or_insert_with(|| self.spatial(around, motion));
+			self.direct_spatial(&colocated, motion, blocks, spatial);
 			return Ok(());
 		}
-		for at in corners {
-			let (ref_idx, mv) = self.direct_block(col, intra, addr, b8, at, spatial.as_ref())?;
-			for l in 0..2 {
-				motion.ref_idx[l][b8] = ref_idx[l];
-				motion.mv[l][at] = mv[l];
+		for b8 in blocks {
+			// Under direct_8x8_inference_flag all four blocks share one motion.
+			if self.direct_8x8 {
+				let mv = self.direct_temporal(&colocated, motion, b8, outer(b8))?;
+				for at in corners(b8) {
+					[motion.mv[0][at], motion.mv[1][at]] = mv;
+				}
+				continue;
+			}
+			for at in corners(b8) {
+				let mv = self.direct_temporal(&colocated, motion, b8, at)?;
+				[motion.mv[0][at], motion.mv[1][at]] = mv;
 			}
 		}
 		Ok(())
 	}
 
-	/// The reference indices and motion vectors of a direct 4x4 block (8.4.1.2) whose co-located one
-	/// is `at`, in 8x8 block `b8`, of macroblock `addr` of `col`, which is `intra` or not. A list left
-	/// unused has a zero vector.
+	/// [`direct`](Self::direct) from `spatial`, which every block shares unless the co-located one is
+	/// still (8.4.1.2.2).
 	#[inline(always)]
-	fn direct_block(
-		&self,
-		col: &Ref,
-		intra: bool,
-		addr: usize,
-		b8: usize,
-		at: usize,
-		spatial: Option<&Spatial>,
-	) -> Result<([i8; 2], [[i16; 2]; 2]), Error> {
-		let refs = self.refs;
-		let cm = &col.pic.motion;
-		let (mv_col, ref_col, pic_col) = if intra {
-			([0, 0], -1, 0)
-		} else {
-			let l = if cm.ref_idx[addr][0][b8] >= 0 { 0 } else { 1 };
-			(cm.mv[addr][l][at], cm.ref_idx[addr][l][b8], cm.refs[addr][l][b8])
-		};
-		if let Some(s) = spatial {
-			let col_zero = !col.long_term && ref_col == 0 && mv_col.iter().all(|v| (-1..=1).contains(v));
-			let mut mv = s.mv;
-			for (mv, &r) in mv.iter_mut().zip(&s.ref_idx) {
-				if r == 0 && col_zero {
-					*mv = [0, 0];
+	fn direct_spatial(&self, colocated: &Colocated, motion: &mut Motion, blocks: Range<usize>, spatial: Spatial) {
+		let Spatial { ref_idx, mv } = spatial;
+		for l in 0..2 {
+			if blocks == (0..4) {
+				motion.ref_idx[l] = [ref_idx[l]; 4];
+				motion.mv[l] = [mv[l]; 16];
+				continue;
+			}
+			for b8 in blocks.clone() {
+				motion.ref_idx[l][b8] = ref_idx[l];
+				for at in corners(b8) {
+					motion.mv[l][at] = mv[l];
 				}
 			}
-			return Ok((s.ref_idx, mv));
 		}
+		// A still block (colZeroFlag) stops only a vector of reference index 0 that moves, so most
+		// macroblocks need no look at theirs.
+		let stops = [0, 1].map(|l| ref_idx[l] == 0 && mv[l] != [0, 0]);
+		if stops == [false; 2] || colocated.intra || colocated.col.long_term {
+			return;
+		}
+		for b8 in blocks {
+			let l = usize::from(colocated.ref_idx[0][b8] < 0);
+			if colocated.ref_idx[l][b8] != 0 {
+				continue;
+			}
+			for at in corners(b8) {
+				let from = if self.direct_8x8 { outer(b8) } else { at };
+				if colocated.mv[l][from].iter().all(|v| (-1..=1).contains(v)) {
+					for (mv, _) in motion.mv.iter_mut().zip(stops).filter(|(_, stops)| *stops) {
+						mv[at] = [0, 0];
+					}
+				}
+			}
+		}
+	}
+
+	/// The motion vectors of a direct 4x4 block whose co-located one is `at`, in 8x8 block `b8`, and
+	/// `b8`'s reference indices into `motion` (8.4.1.2.3).
+	#[inline(always)]
+	fn direct_temporal(
+		&self,
+		colocated: &Colocated,
+		motion: &mut Motion,
+		b8: usize,
+		at: usize,
+	) -> Result<[[i16; 2]; 2], Error> {
+		let refs = self.refs;
+		let col = colocated.col;
+		let (mv_col, ref_col, pic_col) = if colocated.intra {
+			([0, 0], -1, 0)
+		} else {
+			let l = usize::from(colocated.ref_idx[0][b8] < 0);
+			(colocated.mv[l][at], colocated.ref_idx[l][b8], colocated.refs[l][b8])
+		};
 		// The lowest index of list 0 naming the picture the co-located block predicted from
 		// (8.4.1.2.3).
 		let r0 = if ref_col < 0 {
@@ -374,7 +417,9 @@ impl<'a> Slice<'a> {
 			let mv0 = mv_col.map(|v| (scale * v + 128) >> 8);
 			[mv0, [mv0[0] - mv_col[0], mv0[1] - mv_col[1]]]
 		};
-		Ok(([r0 as i8, 0], [self.check_mv(mv[0])?, self.check_mv(mv[1])?]))
+		motion.ref_idx[0][b8] = r0 as i8;
+		motion.ref_idx[1][b8] = 0;
+		Ok([self.check_mv(mv[0])?, self.check_mv(mv[1])?])
 	}
 
 	/// Predicts the direct 8x8 blocks of `blocks` from their motion: whole, under
@@ -382,10 +427,7 @@ impl<'a> Slice<'a> {
 	pub(super) fn predict_direct(&mut self, addr: usize, motion: &Motion, blocks: [bool; 4]) -> Result<(), Error> {
 		// One motion throughout, as spatial direct prediction mostly gives, predicts as one
 		// block: interpolation works sample by sample, whatever the block's size.
-		if blocks == [true; 4]
-			&& motion.ref_idx.iter().all(|r| r.iter().all(|&i| i == r[0]))
-			&& motion.mv.iter().all(|mv| mv.iter().all(|&v| v == mv[0]))
-		{
+		if blocks == [true; 4] && motion.ref_idx.iter().all(same) && motion.mv.iter().all(same) {
 			let ref_idx = [motion.ref_idx[0][0], motion.ref_idx[1][0]];
 			return self.predict(addr, 0, 0, 4, 4, ref_idx, [motion.mv[0][0], motion.mv[1][0]]);
 		}
@@ -405,14 +447,21 @@ impl<'a> Slice<'a> {
 		Ok(())
 	}
 
-	/// The reference list `l`'s entry `r`, which must hold a picture.
-	fn reference(&self, l: usize, r: i8) -> Result<&'a Ref, Error> {
-		let list: &'a [Option<Ref>] = self.refs[l];
-		list.get(r as usize).and_then(Option::as_ref).ok_or(Error::Reference)
+	/// Predicts by default when every explicit weight is the inferred one, as encoders often send.
+	pub(super) fn settle_weighting(&mut self) {
+		if let Weighting::Explicit(table) = self.weighting {
+			let inferred = inferred(table);
+			// At the finest denominator two inferred weights sum past what a block may use.
+			let finest = table.luma_log2_denom.max(table.chroma_log2_denom) == 7;
+			if !finest && table.l0.iter().chain(&table.l1).all(|w| *w == inferred) {
+				self.weighting = Weighting::Default;
+			}
+		}
 	}
 
 	/// The weights of a block predicting from list entries `ref_idx` (8.4.2.3) for luma, Cb,
 	/// and Cr, or `None` for the default: an average, or a copy.
+	#[inline(never)]
 	fn weights(&self, ref_idx: [i8; 2], refs: [Option<&Ref>; 2]) -> Result<Option<[Weights; 3]>, Error> {
 		match self.weighting {
 			Weighting::Default => Ok(None),
@@ -448,14 +497,9 @@ impl<'a> Slice<'a> {
 				let (e0, e1) = (entry(0)?, entry(1)?);
 				// Most references carry the inferred weights, which predict as the default does. At the
 				// finest denominator two of them sum past the limit below.
-				let (luma, chroma) = (1 << table.luma_log2_denom, 1 << table.chroma_log2_denom);
-				let inferred = Weight {
-					luma_weight: luma,
-					luma_offset: 0,
-					chroma_weight: [chroma; 2],
-					chroma_offset: [0; 2],
-				};
-				let finest = e0.is_some() && e1.is_some() && luma.max(chroma) == 128;
+				let inferred = inferred(table);
+				let finest = table.luma_log2_denom.max(table.chroma_log2_denom) == 7;
+				let finest = finest && e0.is_some() && e1.is_some();
 				if !finest && [e0, e1].into_iter().flatten().all(|e| *e == inferred) {
 					return Ok(None);
 				}
@@ -505,75 +549,137 @@ impl<'a> Slice<'a> {
 		ref_idx: [i8; 2],
 		mv: [[i16; 2]; 2],
 	) -> Result<(), Error> {
+		// An unused list's index is past any list's end.
+		let refs = [0, 1].map(|l| self.refs[l].get(ref_idx[l] as usize).and_then(Option::as_ref));
+		if (0..2).any(|l| refs[l].is_none() && ref_idx[l] >= 0) {
+			return Err(Error::Reference);
+		}
 		let mv = mv.map(|mv| mv.map(i32::from));
-		let refs = [
-			(ref_idx[0] >= 0).then(|| self.reference(0, ref_idx[0])).transpose()?,
-			(ref_idx[1] >= 0).then(|| self.reference(1, ref_idx[1])).transpose()?,
-		];
-		let weights = self.weights(ref_idx, refs)?;
 		let (x0, y0) = self.origin(addr);
-		let (lx, ly) = (x0 + 4 * x, y0 + 4 * y);
-		let (pw, ph) = (4 * w, 4 * h);
-		let (cx, cy, half) = (lx / 2, ly / 2, [pw / 2, ph / 2]);
-		// Predicts from list `l` alone into `dst`, Y, Cb, and Cr with rows `strides` apart.
-		let kernels = self.kernels;
-		let from = |l: usize, r: &Ref, [y, cb, cr]: [&mut [u8]; 3], strides: [usize; 2]| {
-			let ([src, src_cb, src_cr], mv) = (&r.pic.planes, mv[l]);
-			mc::predict(kernels, y, strides[0], src, lx, ly, pw, ph, mv[0], mv[1]);
-			chroma_planes(kernels, [cb, cr], strides[1], [src_cb, src_cr], [cx, cy], half, mv);
+		let block = Block {
+			x: x0 + 4 * x,
+			y: y0 + 4 * y,
+			w: 4 * w,
+			h: 4 * h,
 		};
-		// The first prediction goes straight into the picture, and what follows works on it there.
-		let [y, cb, cr] = &mut self.pic.planes;
-		let strides = [y.stride, cb.stride];
-		let (at, at_chroma) = ((ly + PAD) * strides[0] + lx + PAD, (cy + PAD) * strides[1] + cx + PAD);
-		let mut dst = [&mut y.data[at..], &mut cb.data[at_chroma..], &mut cr.data[at_chroma..]];
-		let blocks = [(strides[0], [pw, ph]), (strides[1], half), (strides[1], half)];
+		if !matches!(self.weighting, Weighting::Default)
+			&& let Some(weights) = self.weights(ref_idx, refs)?
+		{
+			return self.predict_weighted(block, refs, mv, &weights);
+		}
+		let (mut dst, strides) = samples(self.pic, block);
 		match refs {
-			[Some(r), None] | [None, Some(r)] => {
-				let l = usize::from(refs[0].is_none());
-				from(l, r, dst.each_mut().map(|dst| &mut **dst), strides);
-				let Some(weights) = weights else { return Ok(()) };
-				for ((dst, wt), (stride, [w, h])) in dst.into_iter().zip(weights).zip(blocks) {
-					if !wt.identity(l) {
-						by_width!(weight1, w, dst, stride, h, wt, l);
-					}
-				}
-			}
+			[Some(r), None] => compensate(self.kernels, Write::Put, &mut dst, strides, &r.pic, block, mv[0]),
+			[None, Some(r)] => compensate(self.kernels, Write::Put, &mut dst, strides, &r.pic, block, mv[1]),
 			[Some(r0), Some(r1)] => {
-				from(0, r0, dst.each_mut().map(|dst| &mut **dst), strides);
-				let mut other = ([0; 256], [[0; 128]; 2]);
-				let (y, [cb, cr]) = &mut other;
-				from(1, r1, [y, cb, cr], [16; 2]);
-				let other = [&other.0[..], &other.1[0], &other.1[1]];
-				for (c, ((dst, other), (stride, [w, h]))) in dst.into_iter().zip(other).zip(blocks).enumerate() {
-					match weights.map(|w| w[c]).filter(|wt| !wt.average()) {
-						None => by_width!(average, w, dst, stride, other, h),
-						Some(wt) => by_width!(weight2, w, dst, stride, other, h, wt),
-					}
-				}
+				compensate(self.kernels, Write::Put, &mut dst, strides, &r0.pic, block, mv[0]);
+				compensate(self.kernels, Write::Average, &mut dst, strides, &r1.pic, block, mv[1]);
 			}
 			[None, None] => return Err(Error::Reference),
 		}
 		Ok(())
 	}
+
+	/// Predicts `block` from `refs`, displaced by `mv`, by `weights` for luma, Cb, and Cr (8.4.2.3.2).
+	#[inline(never)]
+	fn predict_weighted(
+		&mut self,
+		block: Block,
+		refs: [Option<&Ref>; 2],
+		mv: [[i32; 2]; 2],
+		weights: &[Weights; 3],
+	) -> Result<(), Error> {
+		let l = usize::from(refs[0].is_none());
+		let first = refs[l].ok_or(Error::Reference)?;
+		// The first prediction goes straight into the picture, and what follows works on it there.
+		let (mut dst, strides) = samples(self.pic, block);
+		compensate(self.kernels, Write::Put, &mut dst, strides, &first.pic, block, mv[l]);
+		let half = (strides[1], [block.w / 2, block.h / 2]);
+		let sizes = [(strides[0], [block.w, block.h]), half, half];
+		let Some(second) = refs[1].filter(|_| l == 0) else {
+			for ((dst, &wt), (stride, [w, h])) in dst.into_iter().zip(weights).zip(sizes) {
+				if !wt.identity(l) {
+					by_width!(weight1, w, dst, stride, h, wt, l);
+				}
+			}
+			return Ok(());
+		};
+		let mut other = ([0; 256], [[0; 128]; 2]);
+		let (y, [cb, cr]) = &mut other;
+		compensate(
+			self.kernels,
+			Write::Put,
+			&mut [y, cb, cr],
+			[16; 2],
+			&second.pic,
+			block,
+			mv[1],
+		);
+		let other = [&other.0[..], &other.1[0], &other.1[1]];
+		for (((dst, other), &wt), (stride, [w, h])) in dst.into_iter().zip(other).zip(weights).zip(sizes) {
+			by_width!(weight2, w, dst, stride, other, h, wt);
+		}
+		Ok(())
+	}
 }
 
-/// Where in `src`'s samples the footprint of a `w` by `h` chroma block at (`x`, `y`) displaced by the
-/// luma vector `mv` starts, and the eighths of a sample past it, unless it leaves the padding, which
-/// replicates the edges as [`chroma`]'s clipping does.
+/// `pic`'s samples from `block`'s corner on, in Y, Cb, and Cr, and the strides of luma's rows and
+/// chroma's.
 #[inline(always)]
-fn footprint(src: &Plane, [x, y]: [usize; 2], [w, h]: [usize; 2], mv: [i32; 2]) -> Option<(usize, [u8; 2])> {
+fn samples(pic: &mut Picture, block: Block) -> ([&mut [u8]; 3], [usize; 2]) {
+	let [y, cb, cr] = &mut pic.planes;
+	let strides = [y.stride, cb.stride];
+	let at = (block.y + PAD) * strides[0] + block.x + PAD;
+	let at_chroma = (block.y / 2 + PAD) * strides[1] + block.x / 2 + PAD;
+	let dst = [&mut y.data[at..], &mut cb.data[at_chroma..], &mut cr.data[at_chroma..]];
+	(dst, strides)
+}
+
+/// Predicts `block`, displaced by the luma vector `mv`, from `pic` into `dst`: Y, Cb, and Cr, with rows
+/// `strides` apart.
+fn compensate(
+	kernels: &mc::Kernels,
+	write: Write,
+	[y, cb, cr]: &mut [&mut [u8]; 3],
+	strides: [usize; 2],
+	pic: &Picture,
+	block: Block,
+	mv: [i32; 2],
+) {
+	let [src, src_cb, src_cr] = &pic.planes;
+	let luma_inside = mc::interpolate(kernels, write, y, strides[0], src, block, mv);
+	let (at, size) = ([block.x / 2, block.y / 2], [block.w / 2, block.h / 2]);
+	if luma_inside {
+		// Chroma has the same padding in half the picture, so its footprint is inside too.
+		debug_assert!(inside(src_cb, at, size, mv));
+		let at = place(src_cb, at, mv);
+		let src = [&src_cb.data[..], &src_cr.data[..]];
+		kernels.chroma(write, [cb, cr], strides[1], src, at, src_cb.stride, size, eighths(mv));
+	} else {
+		chroma_planes(kernels, write, [cb, cr], strides[1], [src_cb, src_cr], at, size, mv);
+	}
+}
+
+/// Where in `src`'s samples the chroma block at (`x`, `y`) starts, displaced by the whole samples of the
+/// luma vector `mv`, with its footprint inside the padding.
+#[inline(always)]
+fn place(src: &Plane, [x, y]: [usize; 2], mv: [i32; 2]) -> usize {
+	let from = |at: usize, v: i32| (at + PAD).wrapping_add_signed((v >> 3) as isize);
+	from(y, mv[1]) * src.stride + from(x, mv[0])
+}
+
+/// The eighths of a chroma sample past [`place`]'s.
+fn eighths(mv: [i32; 2]) -> [u8; 2] {
+	mv.map(|v| (v & 7) as u8)
+}
+
+/// Whether the footprint of a `w` by `h` chroma block at (`x`, `y`) displaced by the luma vector `mv`
+/// stays inside `src`'s padding, which replicates the edges as [`chroma`]'s clipping does.
+fn inside(src: &Plane, [x, y]: [usize; 2], [w, h]: [usize; 2], mv: [i32; 2]) -> bool {
 	let (ix, iy) = (x as i64 + i64::from(mv[0] >> 3), y as i64 + i64::from(mv[1] >> 3));
 	let pad = PAD as i64;
 	// The footprint is one sample wider and taller than the block.
-	let inside = ix >= -pad
-		&& iy >= -pad
-		&& ix + (w as i64) < src.width as i64 + pad
-		&& iy + (h as i64) < src.height as i64 + pad;
-	inside.then(|| {
-		let at = (iy + pad) as usize * src.stride + (ix + pad) as usize;
-		(at, mv.map(|v| (v & 7) as u8))
-	})
+	ix >= -pad && iy >= -pad && ix + (w as i64) < src.width as i64 + pad && iy + (h as i64) < src.height as i64 + pad
 }
 
 /// [`chroma`] from a reference picture's padded plane: straight from its samples where the block's
@@ -590,17 +696,20 @@ pub(crate) fn chroma_padded(
 	h: usize,
 	mv: [i32; 2],
 ) {
-	match footprint(src, [x, y], [w, h], mv) {
-		Some((at, fraction)) => {
-			mc::kernels::portable::chroma(dst, stride, &src.data, at, src.stride, [w, h], fraction);
-		}
-		None => chroma(dst, stride, src, x, y, w, h, mv),
+	if inside(src, [x, y], [w, h], mv) {
+		let at = place(src, [x, y], mv);
+		mc::kernels::portable::chroma(Write::Put, dst, stride, &src.data, at, src.stride, [w, h], eighths(mv));
+	} else {
+		chroma(Write::Put, dst, stride, src, x, y, w, h, mv);
 	}
 }
 
 /// [`chroma_padded`] for Cb and Cr at once, by `kernels`.
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "a block's geometry and motion")]
 fn chroma_planes(
 	kernels: &mc::Kernels,
+	write: Write,
 	[cb_dst, cr_dst]: [&mut [u8]; 2],
 	stride: usize,
 	[cb, cr]: [&Plane; 2],
@@ -609,15 +718,21 @@ fn chroma_planes(
 	mv: [i32; 2],
 ) {
 	// A picture's chroma planes have one layout.
-	match footprint(cb, [x, y], [w, h], mv) {
-		Some((at, fraction)) => {
-			let (dst, src) = ([cb_dst, cr_dst], [&cb.data[..], &cr.data[..]]);
-			kernels.chroma(dst, stride, src, at, cb.stride, [w, h], fraction);
-		}
-		None => {
-			chroma(cb_dst, stride, cb, x, y, w, h, mv);
-			chroma(cr_dst, stride, cr, x, y, w, h, mv);
-		}
+	if inside(cb, [x, y], [w, h], mv) {
+		let (dst, src) = ([cb_dst, cr_dst], [&cb.data[..], &cr.data[..]]);
+		kernels.chroma(
+			write,
+			dst,
+			stride,
+			src,
+			place(cb, [x, y], mv),
+			cb.stride,
+			[w, h],
+			eighths(mv),
+		);
+	} else {
+		chroma(write, cb_dst, stride, cb, x, y, w, h, mv);
+		chroma(write, cr_dst, stride, cr, x, y, w, h, mv);
 	}
 }
 
@@ -625,7 +740,17 @@ fn chroma_planes(
 /// `src`, displaced by the luma vector `mv`, in eighth chroma samples, into `dst` with rows
 /// `stride` apart.
 #[expect(clippy::too_many_arguments, reason = "a block's geometry and motion")]
-pub(crate) fn chroma(dst: &mut [u8], stride: usize, src: &Plane, x: usize, y: usize, w: usize, h: usize, mv: [i32; 2]) {
+fn chroma(
+	write: Write,
+	dst: &mut [u8],
+	stride: usize,
+	src: &Plane,
+	x: usize,
+	y: usize,
+	w: usize,
+	h: usize,
+	mv: [i32; 2],
+) {
 	let (fx, fy) = (mv[0] & 7, mv[1] & 7);
 	let (ix, iy) = (x as i32 + (mv[0] >> 3), y as i32 + (mv[1] >> 3));
 	let (maxx, maxy) = (src.width as i32 - 1, src.height as i32 - 1);
@@ -640,24 +765,13 @@ pub(crate) fn chroma(dst: &mut [u8], stride: usize, src: &Plane, x: usize, y: us
 				+ fx * (8 - fy) * sample(sx + 1, sy)
 				+ (8 - fx) * fy * sample(sx, sy + 1)
 				+ fx * fy * sample(sx + 1, sy + 1);
-			dst[by * stride + bx] = ((v + 32) >> 6) as u8;
+			let v = ((v + 32) >> 6) as u8;
+			let dst = &mut dst[by * stride + bx];
+			*dst = match write {
+				Write::Put => v,
+				Write::Average => ((u16::from(*dst) + u16::from(v) + 1) >> 1) as u8,
+			};
 		}
-	}
-}
-
-/// Replaces `h` rows of `W` samples from `data[0]`, `stride` apart, by `f` of each and of the one
-/// at its place in `other`, rows 16 apart.
-#[inline(always)]
-fn combine<const W: usize>(data: &mut [u8], stride: usize, other: &[u8], h: usize, f: impl Fn(u8, u8) -> u8) {
-	for y in 0..h {
-		let row: &mut [u8; W] = (&mut data[y * stride..y * stride + W]).try_into().expect("W samples");
-		let other: &[u8; W] = other[16 * y..16 * y + W].try_into().expect("W samples");
-		// Every sample is read before any is written, which is what lets the compiler vectorize.
-		let mut out = [0; W];
-		for x in 0..W {
-			out[x] = f(row[x], other[x]);
-		}
-		*row = out;
 	}
 }
 
@@ -692,17 +806,17 @@ fn weight2<const W: usize>(data: &mut [u8], stride: usize, other: &[u8], h: usiz
 		unsafe { mc::simd::weighted::<W>(data, stride, other, h, [w0, w1], wt.log_wd, offset) };
 		return;
 	}
-	combine::<W>(data, stride, other, h, |p, q| {
-		let sum = (i16::from(p) * w0 + i16::from(q) * w1) >> wt.log_wd;
-		(((sum + 1) >> 1) + offset).clamp(0, 255) as u8
-	});
-}
-
-/// Two lists' default average (8-221), as [`weight2`] takes them.
-fn average<const W: usize>(data: &mut [u8], stride: usize, other: &[u8], h: usize) {
-	combine::<W>(data, stride, other, h, |p, q| {
-		((u16::from(p) + u16::from(q) + 1) >> 1) as u8
-	});
+	for y in 0..h {
+		let row: &mut [u8; W] = (&mut data[y * stride..y * stride + W]).try_into().expect("W samples");
+		let other: &[u8; W] = other[16 * y..16 * y + W].try_into().expect("W samples");
+		// Every sample is read before any is written, which is what lets the compiler vectorize.
+		let mut out = [0; W];
+		for x in 0..W {
+			let sum = (i16::from(row[x]) * w0 + i16::from(other[x]) * w1) >> wt.log_wd;
+			out[x] = (((sum + 1) >> 1) + offset).clamp(0, 255) as u8;
+		}
+		*row = out;
+	}
 }
 
 #[cfg(test)]
@@ -738,21 +852,37 @@ mod tests {
 			let mv = [0; 2].map(|_| rng.below(2 * reach as u64) as i32 - reach);
 			let mut want = [[0u8; 64]; 2];
 			for (want, plane) in want.iter_mut().zip(&planes) {
-				chroma(want, 8, plane, x, y, w, h, mv);
+				chroma(Write::Put, want, 8, plane, x, y, w, h, mv);
 				let mut got = [0u8; 64];
 				chroma_padded(&mut got, 8, plane, x, y, w, h, mv);
 				assert_eq!(got, *want, "{w}x{h} at ({x}, {y}), mv {mv:?}");
 			}
+			// Averaged with what was there, `before`.
+			let before = [[(); 64]; 2].map(|v| v.map(|()| rng.next() as u8));
+			let mut average = before;
+			for (average, plane) in average.iter_mut().zip(&planes) {
+				chroma(Write::Average, average, 8, plane, x, y, w, h, mv);
+			}
+			for i in 0..64 {
+				let predicted = i % 8 < w && i / 8 < h;
+				for c in 0..2 {
+					let (p, q) = (u16::from(before[c][i]), u16::from(want[c][i]));
+					let mean = if predicted { (p + q).div_ceil(2) } else { p };
+					assert_eq!(u16::from(average[c][i]), mean);
+				}
+			}
 			for kernels in &kernels {
-				let mut got = [[0u8; 64]; 2];
-				let dst = got.each_mut().map(|got| &mut got[..]);
-				chroma_planes(kernels, dst, 8, planes.each_ref(), [x, y], [w, h], mv);
-				assert_eq!(got, want, "{kernels:?}, {w}x{h} at ({x}, {y}), mv {mv:?}");
+				for (write, before, want) in [(Write::Put, [[0; 64]; 2], want), (Write::Average, before, average)] {
+					let mut got = before;
+					let dst = got.each_mut().map(|got| &mut got[..]);
+					chroma_planes(kernels, write, dst, 8, planes.each_ref(), [x, y], [w, h], mv);
+					assert_eq!(got, want, "{kernels:?}, {write:?}, {w}x{h} at ({x}, {y}), mv {mv:?}");
+				}
 			}
 		}
 	}
 
-	/// Weighted samples match 8-218 to 8-221 worked in 32 bits, for every weight a slice may carry: the
+	/// Weighted samples match 8-218 to 8-220 worked in 32 bits, for every weight a slice may carry: the
 	/// extremes against each other at every sample, and the rest at random.
 	#[test]
 	fn weighted_samples_match_the_equations() {
@@ -802,13 +932,6 @@ mod tests {
 				assert_eq!(got[..8], want[..8], "{wt:?}, {samples:?}");
 				assert_eq!(got[8..], samples[0][8..], "8 samples");
 			}
-			let mut got = samples[0];
-			average::<16>(&mut got, 16, &samples[1], 1);
-			assert_eq!(
-				got,
-				std::array::from_fn(|i| ((p[i] + q[i] + 1) >> 1) as u8),
-				"{samples:?}"
-			);
 		}
 	}
 }

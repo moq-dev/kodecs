@@ -2,7 +2,7 @@
 //! buffers exactly as long as the memory contract allows, flush against memory the caller makes
 //! fault, so any read or write a byte outside the contract crashes.
 
-use super::{Filter, Kernels, Set, filter};
+use super::{Filter, Kernels, Set, Write};
 
 /// Where the SIMD kernels' buffers live. The fuzz target backs it with guard pages, which catch
 /// the assembly's accesses too, where AddressSanitizer sees only compiled code.
@@ -33,14 +33,14 @@ fn sets() -> Vec<Kernels> {
 		.collect()
 }
 
-/// Runs one filter, or the average, on fuzzed samples, geometry, and strides, and checks that
+/// Runs one filter, storing and averaging, on fuzzed samples, geometry, and strides, and checks that
 /// each set writes exactly what the scalar twin does, leaving the bytes between rows alone, with
 /// every buffer flush against faulting memory at its start and then its end.
 ///
-/// The first byte picks the filter or the average (its value mod 4) and the width (16, 8, or 4,
+/// The first byte picks the filter (its value mod 4) and the width (16, 8, or 4,
 /// by its value / 4 mod 3), the second the height, the next two pad each stride past its minimum,
 /// the fifth fills `dst` beforehand, and the rest are the samples, repeated.
-pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 3]) {
+pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 2]) {
 	let sets = sets();
 	let [op, h, src_pad, dst_pad, fill, samples @ ..] = data else {
 		return;
@@ -54,46 +54,41 @@ pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 3]) {
 	// The last row needs only its `w` bytes.
 	let blank = vec![*fill; (h - 1) * dst_stride + w];
 	let scalar = Kernels::new(Set::Scalar).expect("the scalar kernels run everywhere");
-	let [dst_memory, a_memory, b_memory] = memory;
+	let [dst_memory, src_memory] = memory;
 
-	// Copying is left out: every set copies whole rows in safe Rust. The assembly set's average is the intrinsic one.
-	let kind = match op % 4 {
-		0 => Filter::H,
-		1 => Filter::V,
-		2 => Filter::Hv,
-		_ => {
-			// `h` rows of 16, packed: the average's whole contract.
-			let (a, b) = (take(16 * h), take(16 * h));
-			let mut want = blank.clone();
-			scalar.blend(&mut want, dst_stride, &a, &b, w, h);
-			for set in &sets {
-				for at_start in [true, false] {
-					let a = a_memory.place(&a, at_start);
-					let b = b_memory.place(&b, at_start);
-					let got = dst_memory.place(&blank, at_start);
-					set.blend(got, dst_stride, a, b, w, h);
-					assert_eq!(got, &want[..], "{:?} average, {w}x{h}", set.set);
-				}
-			}
-			return;
-		}
-	};
+	let kind = [Filter::H, Filter::V, Filter::Hv, Filter::Copy][usize::from(op % 4)];
 	// The footprint is the whole of `src`: `h + 5` rows of `w + 5`, the last ending the slice.
 	let src_stride = w + 5 + usize::from(src_pad % 32);
 	let src = take((h + 4) * src_stride + w + 5);
-	let mut want = blank.clone();
-	filter(&scalar, kind, &mut want, dst_stride, &src, 0, src_stride, w, h);
-	for set in &sets {
-		for at_start in [true, false] {
-			let src = a_memory.place(&src, at_start);
-			let got = dst_memory.place(&blank, at_start);
-			filter(set, kind, got, dst_stride, src, 0, src_stride, w, h);
-			assert_eq!(
-				got,
-				&want[..],
-				"{:?} {kind:?}, {w}x{h}, src stride {src_stride}",
-				set.set
-			);
+	if kind == Filter::Copy {
+		// The average of two predictions copies from the block alone.
+		let b = &take(16 * (h - 1) + w);
+		let mut want = blank.clone();
+		scalar.blend(&mut want, dst_stride, b, [w, h]);
+		for set in &sets {
+			for at_start in [true, false] {
+				let b = src_memory.place(b, at_start);
+				let got = dst_memory.place(&blank, at_start);
+				set.blend(got, dst_stride, b, [w, h]);
+				assert_eq!(got, &want[..], "{:?} blend, {w}x{h}", set.set);
+			}
+		}
+	}
+	for write in [Write::Put, Write::Average] {
+		let mut want = blank.clone();
+		scalar.filter(kind, write, &mut want, dst_stride, &src, 0, src_stride, [w, h]);
+		for set in &sets {
+			for at_start in [true, false] {
+				let src = src_memory.place(&src, at_start);
+				let got = dst_memory.place(&blank, at_start);
+				set.filter(kind, write, got, dst_stride, src, 0, src_stride, [w, h]);
+				assert_eq!(
+					got,
+					&want[..],
+					"{:?} {kind:?}, {write:?}, {w}x{h}, src stride {src_stride}",
+					set.set
+				);
+			}
 		}
 	}
 }
@@ -103,7 +98,7 @@ mod tests {
 	use super::Exact;
 
 	fn run(data: &[u8]) {
-		super::kernels(data, &mut [Exact(Vec::new()), Exact(Vec::new()), Exact(Vec::new())]);
+		super::kernels(data, &mut [Exact(Vec::new()), Exact(Vec::new())]);
 	}
 
 	/// Replays the inputs committed under `fuzz/regressions/kernels/`, and every kernel at every

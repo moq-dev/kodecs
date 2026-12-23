@@ -8,7 +8,11 @@ use neon::*;
 #[cfg(target_arch = "x86_64")]
 use sse2::*;
 
-use super::Filter;
+use super::Table;
+use super::kernels::{COPY, H, HV, V, pixels, table};
+
+/// The set's luma kernels.
+pub const LUMA: Table = table!(luma);
 
 /// The `W` samples from `at`, the first in the low byte.
 #[inline(always)]
@@ -19,9 +23,14 @@ fn load<const W: usize>(src: &[u8], at: usize) -> u64 {
 	u64::from_le_bytes(bytes)
 }
 
-/// Writes the first `W` of `samples` from `at`.
-#[inline(always)]
-fn store<const W: usize>(dst: &mut [u8], at: usize, samples: u64) {
+/// Writes the first `W` of `samples` from `at`, averaged with those there if `AVERAGE`.
+#[inline]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+fn store<const W: usize, const AVERAGE: bool>(dst: &mut [u8], at: usize, mut samples: u64) {
+	if AVERAGE {
+		samples = average(samples, load::<W>(dst, at));
+	}
 	let row: &mut [u8; W] = (&mut dst[at..at + W]).try_into().expect("W samples");
 	row.copy_from_slice(&samples.to_le_bytes()[..W]);
 }
@@ -45,38 +54,46 @@ fn across<const W: usize>(src: &[u8], at: usize) -> Lanes {
 	taps([p(0), p(1), p(2), p(3), p(4), p(5)])
 }
 
-/// Half sample filter `kind` over `h` rows of `w`, with `src[g]` the block's top-left integer sample
-/// G: a strip of 4 or 8 lanes, or for a 16-wide block two of 8.
-#[expect(clippy::too_many_arguments, reason = "the kernels' contract, spelled out")]
+/// A luma kernel `W` wide: a strip of 4 or 8 lanes, or for a 16-wide block two of 8.
+///
+/// # Safety
+/// [`kernels`](super::kernels)' memory contract.
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
-pub fn filter(
-	kind: Filter,
-	dst: &mut [u8],
+unsafe fn luma<const W: usize, const FILTER: usize, const AVERAGE: bool>(
+	dst: *mut u8,
 	dst_stride: usize,
-	src: &[u8],
-	g: usize,
+	src: *const u8,
 	src_stride: usize,
-	w: usize,
 	h: usize,
 ) {
-	match w {
-		16 => {
-			strip::<8>(kind, dst, dst_stride, src, g, src_stride, h);
-			strip::<8>(kind, &mut dst[8..], dst_stride, src, g + 8, src_stride, h);
-		}
-		8 => strip::<8>(kind, dst, dst_stride, src, g, src_stride, h),
-		4 => strip::<4>(kind, dst, dst_stride, src, g, src_stride, h),
-		w => unreachable!("no {w}-wide luma block"),
+	if FILTER == COPY {
+		// SAFETY: the contract covers more.
+		unsafe { pixels::<W, AVERAGE>(dst, dst_stride, src, src_stride, h) };
+		return;
+	}
+	let g = 2 * src_stride + 2;
+	// SAFETY: the contract covers both, the footprint starting `g` before G, and nothing else borrows
+	// `dst`.
+	let (dst, src) = unsafe {
+		(
+			core::slice::from_raw_parts_mut(dst, (h - 1) * dst_stride + W),
+			core::slice::from_raw_parts(src.sub(g), (h + 4) * src_stride + W + 5),
+		)
+	};
+	if W == 16 {
+		strip::<8, FILTER, AVERAGE>(dst, dst_stride, src, g, src_stride, h);
+		strip::<8, FILTER, AVERAGE>(&mut dst[8..], dst_stride, src, g + 8, src_stride, h);
+	} else {
+		strip::<W, FILTER, AVERAGE>(dst, dst_stride, src, g, src_stride, h);
 	}
 }
 
-/// [`filter`] for a strip `W` wide.
+/// A half sample filter over `h` rows of `W` lanes, with `src[g]` the top-left integer sample G.
 #[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
-fn strip<const W: usize>(
-	kind: Filter,
+fn strip<const W: usize, const FILTER: usize, const AVERAGE: bool>(
 	dst: &mut [u8],
 	dst_stride: usize,
 	src: &[u8],
@@ -85,27 +102,26 @@ fn strip<const W: usize>(
 	h: usize,
 ) {
 	let rows = 0..h;
-	match kind {
-		Filter::Copy => unreachable!("copying needs no lanes"),
+	match FILTER {
 		// b (8-4, 8-6).
-		Filter::H => {
+		H => {
 			for y in rows {
 				let b1 = across::<W>(src, g + y * src_stride - 2);
-				store::<W>(dst, y * dst_stride, samples::<5>(b1));
+				store::<W, AVERAGE>(dst, y * dst_stride, samples::<5>(b1));
 			}
 		}
 		// h (8-5, 8-7).
-		Filter::V => {
+		V => {
 			let row = |r: usize| widen(load::<W>(src, g + r * src_stride - 2 * src_stride));
 			let mut p = [row(0), row(1), row(2), row(3), row(4), row(5)];
 			for y in rows {
 				p[5] = row(y + 5);
-				store::<W>(dst, y * dst_stride, samples::<5>(taps(p)));
+				store::<W, AVERAGE>(dst, y * dst_stride, samples::<5>(taps(p)));
 				p = [p[1], p[2], p[3], p[4], p[5], p[5]];
 			}
 		}
 		// j, from the unrounded b1 (8-8, 8-9).
-		Filter::Hv => {
+		HV => {
 			let row = |r: usize| across::<W>(src, g + r * src_stride - 2 * src_stride - 2);
 			let mut p = [row(0), row(1), row(2), row(3), row(4), row(5)];
 			for y in rows {
@@ -115,10 +131,11 @@ fn strip<const W: usize>(
 				// floors once. `a`, `b`, and `c` are within -5100..=21420, so only the saturating sum
 				// can pass 16 bits, and the sample then clips either way.
 				let inner = add_saturating(sub(shr::<2>(sub(a, b)), b), c);
-				store::<W>(dst, y * dst_stride, samples::<6>(add(shr::<2>(inner), c)));
+				store::<W, AVERAGE>(dst, y * dst_stride, samples::<6>(add(shr::<2>(inner), c)));
 				p = [p[1], p[2], p[3], p[4], p[5], p[5]];
 			}
 		}
+		_ => unreachable!("copying needs no lanes"),
 	}
 }
 
@@ -141,7 +158,7 @@ pub fn weighted<const W: usize>(
 	for y in 0..h {
 		let (p, q) = (widen(load::<W>(data, y * stride)), widen(load::<W>(other, 16 * y)));
 		let sum = shift.apply(add(mul(p, w0), mul(q, w1)));
-		store::<W>(data, y * stride, clip(add(shr::<1>(add(sum, one)), offset)));
+		store::<W, false>(data, y * stride, clip(add(shr::<1>(add(sum, one)), offset)));
 	}
 }
 
@@ -214,6 +231,13 @@ mod sse2 {
 	#[target_feature(enable = "sse2")]
 	pub fn clip(v: Lanes) -> u64 {
 		_mm_cvtsi128_si64(_mm_packus_epi16(v, v)) as u64
+	}
+
+	/// The averages of eight samples each, rounded up.
+	#[inline]
+	#[target_feature(enable = "sse2")]
+	pub fn average(a: u64, b: u64) -> u64 {
+		_mm_cvtsi128_si64(_mm_avg_epu8(_mm_cvtsi64_si128(a as i64), _mm_cvtsi64_si128(b as i64))) as u64
 	}
 
 	/// An arithmetic shift right.
@@ -303,6 +327,13 @@ mod neon {
 	#[target_feature(enable = "neon")]
 	pub fn clip(v: Lanes) -> u64 {
 		vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovun_s16(v)))
+	}
+
+	/// The averages of eight samples each, rounded up.
+	#[inline]
+	#[target_feature(enable = "neon")]
+	pub fn average(a: u64, b: u64) -> u64 {
+		vget_lane_u64::<0>(vreinterpret_u64_u8(vrhadd_u8(vcreate_u8(a), vcreate_u8(b))))
 	}
 
 	/// An arithmetic shift right.

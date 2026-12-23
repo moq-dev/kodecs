@@ -168,14 +168,26 @@ keeps output bit-exact and every proof passing, and reports its effect.
        Allowing BMI2 there saves about 3% of them.
      - Building everything for x86-64-v3 saves about 7%, so a wider baseline
        alone doesn't close the gap.
-  6. The next step is what surrounds each inter prediction, not its kernels:
-     `Slice::predict`, `mc::predict`, `apply`, `filter`, `blend`, and chroma's
-     dispatch take 9.6% of cycles on camera Main and 11.5% on camera High 1080p,
-     about 730 instructions a block to ffmpeg's 180. The contract is checked in
-     Verus and again at each kernel. Check it once a block, choose the kernels by
-     position from a table, and blend straight into the picture. After that come
-     deblocking's row setup and strengths (8.5–10.6%). At 20 and 40 Mb/s CABAC
-     residuals take 41–53%.
+  6. ✅ [What surrounds each inter prediction](https://github.com/moq-dev/kodecs/pull/502)
+     cut x86_64 simulated cycles by 2.9–20.9% over eleven clips, most on screen
+     High 1080p. Over seven pairs on arm64 (Neoverse V3), median time fell
+     2.2–20.7%. There kodecs-h264 now beats ffmpeg on camera Main too, and
+     trails by 1.07 on camera High 1080p, 1.13 on camera Baseline, and 1.16 on
+     screen High 1080p. x86_64 was too busy for native times.
+     - The kernels' contract is checked once a block, over the whole footprint,
+       and Verus proves each step stays within it. The second prediction
+       averages into the picture. Overhead fell from about 760 instructions a
+       block to 360, to ffmpeg's 180.
+     - Deriving vectors cost as much as predicting from them: 760 instructions a
+       partition, now about 440, by looking at each neighbour once.
+     - Time portable kernels on arm64 before trusting x86_64's counts. Making
+       averaging a run-time flag kept the compiler from vectorizing portable
+       chroma, 3.8 times slower at 8 wide. AVX2's own chroma kernel hid that,
+       and arm64 ran up to 11% slower until it became a const parameter.
+  7. The next step is deblocking's row setup and boundary strengths, 10.3% of
+     cycles on camera Main and 9.6% on camera High 1080p. Then `Slice::store`,
+     3–5%, mostly bounds checks on each of its vectors. At 20 and 40 Mb/s CABAC
+     residuals still lead.
 - For any further kernel, prefer safe SIMD or vectorized Rust. Respect the
   [Verus freeze](/quest/m1/kodecs-h264/README.md) outside `mc.rs`: do not add
   new raw-pointer `unsafe` kernel call contracts outside `mc.rs`; value-level

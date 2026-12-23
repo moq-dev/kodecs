@@ -97,7 +97,7 @@ impl Drop for Guarded {
 
 thread_local! {
 	/// Kept across runs, which libFuzzer makes on this one thread, so the pages are mapped once.
-	static MEMORY: RefCell<[Guarded; 3]> = const { RefCell::new([Guarded::new(), Guarded::new(), Guarded::new()]) };
+	static MEMORY: RefCell<[Guarded; 2]> = const { RefCell::new([Guarded::new(), Guarded::new()]) };
 }
 
 fuzz_target!(|data: &[u8]| MEMORY.with_borrow_mut(|memory| kernels(data, memory)));
