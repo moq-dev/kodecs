@@ -177,7 +177,7 @@ impl Stream {
 		config: &Config,
 	) -> anyhow::Result<Self> {
 		let tools = Tools::query(display, entrypoint)?;
-		let level = level(config.width, config.height, config.framerate, config.bitrate).ok_or_else(|| {
+		let level = level(config.width, config.height, config.framerate, config.bitrate.get()).ok_or_else(|| {
 			anyhow!(
 				"{}x{} at {} fps and {} bps exceeds the supported single-tile AV1 levels",
 				config.width,

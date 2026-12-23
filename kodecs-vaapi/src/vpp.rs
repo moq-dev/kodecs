@@ -36,7 +36,7 @@ use crate::decode::ExportedFrame;
 use crate::dmabuf::DmaBuf;
 use crate::pool::SurfacePool;
 use crate::{
-	bindings, BufferType, Color, Config as VaConfig, Context, Display, Picture, ProcColorProperties,
+	bindings, BufferType, Color, Config as VaConfig, Context, Display, Error, Picture, ProcColorProperties,
 	ProcPipelineParameterBuffer, Surface, SurfaceMemoryDescriptor, UsageHint, VAConfigAttrib, VAConfigAttribType,
 	VAEntrypoint, VAProfile,
 };
@@ -52,12 +52,26 @@ const MATRIX_UNSPECIFIED: u8 = 2;
 ///
 /// Fails when the driver has no `VAEntrypointVideoProc`, or cannot be asked.
 pub fn probe(display: &Display) -> anyhow::Result<()> {
-	let entrypoints = display
-		.query_config_entrypoints(VAProfile::VAProfileNone)
-		.map_err(|e| anyhow::anyhow!("query video processing entrypoints: {e:?}"))?;
-	match entrypoints.contains(&VAEntrypoint::VAEntrypointVideoProc) {
+	Ok(check(display)?)
+}
+
+/// Does [`probe`], refusing a driver without the entrypoint and failing on one that cannot be asked.
+fn check(display: &Display) -> Result<(), Error> {
+	let offered = match display.query_config_entrypoints(VAProfile::VAProfileNone) {
+		Ok(entrypoints) => entrypoints.contains(&VAEntrypoint::VAEntrypointVideoProc),
+		// How iHD says that a profile has no entrypoints at all.
+		Err(e) if e.va_status() as u32 == bindings::VA_STATUS_ERROR_UNSUPPORTED_PROFILE => false,
+		Err(e) => {
+			return Err(Error::Failed(anyhow::anyhow!(
+				"query video processing entrypoints: {e:?}"
+			)))
+		}
+	};
+	match offered {
 		true => Ok(()),
-		false => anyhow::bail!("the driver has no video post-processing entrypoint"),
+		false => Err(Error::Refused(anyhow::anyhow!(
+			"the driver has no video post-processing entrypoint"
+		))),
 	}
 }
 
@@ -88,7 +102,7 @@ impl Processor {
 		let device = device.as_ref();
 		let display =
 			Display::open_drm_display(device).map_err(|e| anyhow::anyhow!("open DRM display {device:?}: {e}"))?;
-		Self::with_display(display)
+		Ok(Self::with_display(display)?)
 	}
 
 	/// Opens the first device whose driver can post-process, if any.
@@ -99,7 +113,7 @@ impl Processor {
 	pub fn open() -> anyhow::Result<Self> {
 		let (_, display) =
 			crate::display::open_first(probe).map_err(|e| e.context("find a render node that post-processes video"))?;
-		Self::with_display(display)
+		Ok(Self::with_display(display)?)
 	}
 
 	/// Configures an already open display for video post-processing.
@@ -108,12 +122,10 @@ impl Processor {
 	///
 	/// # Errors
 	///
-	/// Fails when the device has no `VAEntrypointVideoProc`, which is how a
-	/// caller finds out before the first frame rather than during it.
-	pub(crate) fn with_display(display: Display) -> anyhow::Result<Self> {
-		// Asking for the attribute is the probe: a device without the VPP
-		// entrypoint fails here instead of at vaCreateConfig, with an error that
-		// says which entrypoint was missing.
+	/// [`Error::Refused`] when the device has no `VAEntrypointVideoProc`, and
+	/// [`Error::Failed`] when it has one that does not open.
+	pub(crate) fn with_display(display: Display) -> Result<Self, Error> {
+		check(&display)?;
 		let mut attrs = [VAConfigAttrib {
 			type_: VAConfigAttribType::VAConfigAttribRTFormat,
 			value: 0,
@@ -124,7 +136,7 @@ impl Processor {
 				VAEntrypoint::VAEntrypointVideoProc,
 				&mut attrs,
 			)
-			.map_err(|e| anyhow::anyhow!("query VPP config attributes: {e:?}"))?;
+			.map_err(|e| Error::Failed(anyhow::anyhow!("query VPP config attributes: {e:?}")))?;
 
 		let config = display
 			.create_config(
@@ -132,7 +144,7 @@ impl Processor {
 				VAProfile::VAProfileNone,
 				VAEntrypoint::VAEntrypointVideoProc,
 			)
-			.map_err(|e| anyhow::anyhow!("create VPP config: {e:?}"))?;
+			.map_err(|e| Error::Failed(anyhow::anyhow!("create VPP config: {e:?}")))?;
 
 		// Mesa's VA frontend serves every Gallium driver, radeonsi included.
 		let colors = match display.query_vendor_string() {
@@ -188,13 +200,32 @@ impl Processor {
 		D: SurfaceMemoryDescriptor,
 		E: SurfaceMemoryDescriptor,
 	{
+		Ok(self.convert(input, output, input_color, output_color)?)
+	}
+
+	/// Does [`blit`](Self::blit), telling an input the driver refuses from a blit that failed.
+	pub(crate) fn convert<D, E>(
+		&self,
+		input: &Surface<D>,
+		output: &Surface<E>,
+		input_color: Option<Color>,
+		output_color: Option<Color>,
+	) -> Result<(), Error>
+	where
+		D: SurfaceMemoryDescriptor,
+		E: SurfaceMemoryDescriptor,
+	{
 		// A surface id means something only on the display that made it, and
 		// the driver would read another display's id as one of its own.
 		if !input.display().ptr_eq(&self.display) || !output.display().ptr_eq(&self.display) {
-			anyhow::bail!("a VPP blit between surfaces of another display");
+			return Err(Error::Failed(anyhow::anyhow!(
+				"a VPP blit between surfaces of another display"
+			)));
 		}
 		let size = output.size();
-		let context = self.destination(size, |destination| Rc::clone(&destination.context))?;
+		let context = self
+			.destination(size, |destination| Rc::clone(&destination.context))
+			.map_err(Error::Failed)?;
 		let parameters = pipeline(input.id(), self.colors, input_color, output_color);
 		let result = run_blit(&context, output, parameters);
 		if result.is_err() {
@@ -219,18 +250,23 @@ impl Processor {
 	///
 	/// # Errors
 	///
-	/// Fails when the destination cannot be allocated or exported, and as
-	/// [`blit`](Self::blit) does.
+	/// [`Error::Refused`] when the driver refuses to convert or scale `input`.
+	/// [`Error::Failed`] when the destination cannot be allocated or exported,
+	/// when `input` belongs to another display, and when the blit does not finish.
+	/// An error from [`import`](Self::import) is a refusal too.
 	pub fn resize<D: SurfaceMemoryDescriptor>(
 		&self,
 		input: &Surface<D>,
 		size: (u32, u32),
 		input_color: Option<Color>,
 		output_color: Option<Color>,
-	) -> anyhow::Result<ExportedFrame> {
-		let output = self.destination(size, |destination| destination.outputs.alloc())??;
-		self.blit(input, output.get(), input_color, output_color)?;
-		Ok(ExportedFrame::export(Arc::new(output), 0, size)?)
+	) -> Result<ExportedFrame, Error> {
+		let output = self
+			.destination(size, |destination| destination.outputs.alloc())
+			.flatten()
+			.map_err(Error::Failed)?;
+		self.convert(input, output.get(), input_color, output_color)?;
+		ExportedFrame::export(Arc::new(output), 0, size).map_err(|e| Error::Failed(e.into()))
 	}
 
 	/// Runs `use_destination` on what is kept for `size`, building it on first use in place of the
@@ -284,26 +320,29 @@ impl Destination {
 }
 
 /// Runs one blit on `context` and waits for it to finish.
+///
+/// Drivers read the input and what is asked of it in `vaRenderPicture` (Mesa)
+/// or `vaEndPicture` (iHD), so those two refusing is a refusal of the input.
 fn run_blit<E: SurfaceMemoryDescriptor>(
 	context: &Rc<Context>,
 	output: &Surface<E>,
 	parameters: ProcPipelineParameterBuffer,
-) -> anyhow::Result<()> {
+) -> Result<(), Error> {
 	let buffer = context
 		.create_buffer(BufferType::ProcPipelineParameter(parameters))
-		.map_err(|e| anyhow::anyhow!("create VPP pipeline buffer: {e:?}"))?;
+		.map_err(|e| Error::Failed(anyhow::anyhow!("create VPP pipeline buffer: {e:?}")))?;
 
 	let mut picture = Picture::new(Rc::clone(context), output);
 	picture.add_buffer(buffer);
 	picture
 		.begin()
-		.map_err(|e| anyhow::anyhow!("vaBeginPicture: {e:?}"))?
+		.map_err(|e| Error::Failed(anyhow::anyhow!("vaBeginPicture: {e:?}")))?
 		.render()
-		.map_err(|e| anyhow::anyhow!("vaRenderPicture: {e:?}"))?
+		.map_err(|e| Error::Refused(anyhow::anyhow!("vaRenderPicture: {e:?}")))?
 		.end()
-		.map_err(|e| anyhow::anyhow!("vaEndPicture: {e:?}"))?
+		.map_err(|e| Error::Refused(anyhow::anyhow!("vaEndPicture: {e:?}")))?
 		.sync()
-		.map_err(|(e, _)| anyhow::anyhow!("vaSyncSurface: {e:?}"))?;
+		.map_err(|(e, _)| Error::Failed(anyhow::anyhow!("vaSyncSurface: {e:?}")))?;
 	Ok(())
 }
 

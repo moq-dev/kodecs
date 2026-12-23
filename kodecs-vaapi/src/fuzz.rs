@@ -105,7 +105,7 @@ fn run(codec: Codec, data: &[u8]) -> Option<usize> {
 		fail_derive: mode.output == Output::Copy,
 		..Default::default()
 	});
-	probe(&display, codec).expect("the fake decodes both codecs");
+	probe(&display, codec, None).expect("the fake decodes both codecs");
 	let mut decoder = Decoder::from_display(display, codec).ok()?;
 	let mut sink = Sink {
 		mode,

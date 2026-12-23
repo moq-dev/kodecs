@@ -154,6 +154,38 @@ fn a_refused_size_evicts_nothing() {
 	assert_eq!(mock.state().live_contexts(), MAX_SIZES);
 }
 
+/// A resize the driver will not take is told from one that broke, so a caller gives up on the
+/// format only for the first.
+#[test]
+fn a_refused_resize_is_told_from_a_failed_one() {
+	let process = vec![VAEntrypoint::VAEntrypointVideoProc];
+	let (display, mock) = Mock::open(State::default());
+	let processor = Processor::with_display(display).expect("the fake processes video");
+	let source = nv12_surface(&processor, (64, 64));
+	let resize = || processor.resize(&source, (32, 32), None, None);
+
+	mock.state().refuse_pictures = process.clone();
+	assert!(matches!(resize(), Err(Error::Refused(_))));
+	mock.state().refuse_pictures.clear();
+
+	mock.state().fail_sync = process;
+	assert!(matches!(resize(), Err(Error::Failed(_))));
+	mock.state().fail_sync.clear();
+
+	let (other, _mock) = Mock::open(State::default());
+	let other = Processor::with_display(other).expect("the fake processes video");
+	assert!(matches!(
+		other.resize(&source, (32, 32), None, None),
+		Err(Error::Failed(_))
+	));
+	drop(resize().expect("the processor outlives both"));
+	mock.state().surfaces_left = Some(0);
+	assert!(matches!(
+		processor.resize(&source, (48, 48), None, None),
+		Err(Error::Failed(_))
+	));
+}
+
 /// An NV12 surface on the fake driver, holding a picture.
 fn nv12_surface(processor: &Processor, size: (u32, u32)) -> Surface<()> {
 	surface_with(

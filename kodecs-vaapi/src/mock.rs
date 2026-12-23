@@ -18,9 +18,10 @@ use crate::bindings::{
 	VADRMPRIMESurfaceDescriptor, VADisplay, VAEntrypoint, VAImage, VAImageFormat, VAImageID,
 	VAPictureParameterBufferH264, VAPictureParameterBufferHEVC, VAProcPipelineParameterBuffer, VAProfile,
 	VASliceParameterBufferH264, VASliceParameterBufferHEVC, VAStatus, VASurfaceAttrib, VASurfaceAttribType,
-	VASurfaceID, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_HEVC_INVALID, VA_RT_FORMAT_YUV420,
-	VA_STATUS_ERROR_DECODING_ERROR, VA_STATUS_ERROR_OPERATION_FAILED, VA_STATUS_SUCCESS,
-	VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+	VASurfaceID, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_SEQUENCE,
+	VA_ENC_PACKED_HEADER_SLICE, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_HEVC_INVALID,
+	VA_RC_CBR, VA_RT_FORMAT_YUV420, VA_STATUS_ERROR_DECODING_ERROR, VA_STATUS_ERROR_OPERATION_FAILED,
+	VA_STATUS_ERROR_UNSUPPORTED_PROFILE, VA_STATUS_SUCCESS, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
 };
 use crate::codec::Codec;
 use crate::Display;
@@ -81,6 +82,12 @@ pub(crate) struct State {
 	pub(crate) surfaces_left: Option<usize>,
 	/// Whether `vaCreateBuffer` fails.
 	pub(crate) fail_buffers: bool,
+	/// Whether `vaQueryConfigEntrypoints` fails.
+	pub(crate) fail_entrypoints: bool,
+	/// Whether `vaCreateConfig` fails.
+	pub(crate) fail_configs: bool,
+	/// Whether the driver has no `VAEntrypointVideoProc`.
+	pub(crate) lacks_vpp: bool,
 	/// Whether `vaCreateContext` fails.
 	pub(crate) fail_contexts: bool,
 	/// Surfaces that fail to sync, as a picture that did not decode does.
@@ -91,6 +98,14 @@ pub(crate) struct State {
 	pub(crate) fail_derive: bool,
 	/// Surfaces the caller still holds an export of, which no picture may be decoded into.
 	pub(crate) held: Vec<VASurfaceID>,
+	/// Whether importing a DMA-BUF fails.
+	pub(crate) refuse_imports: bool,
+	/// Entrypoints whose contexts fail `vaEndPicture`.
+	pub(crate) refuse_pictures: Vec<VAEntrypoint::Type>,
+	/// Entrypoints whose contexts fail `vaSyncSurface` on the picture they ended last.
+	pub(crate) fail_sync: Vec<VAEntrypoint::Type>,
+	/// Profiles the driver does not offer.
+	pub(crate) missing: Vec<VAProfile::Type>,
 	/// The segments `vaMapBuffer` hands back, in order.
 	pub(crate) coded: Vec<Segment>,
 	/// The calls the fake saw, in order.
@@ -118,8 +133,8 @@ pub(crate) struct Own {
 /// The objects a display has made and not destroyed, by ID.
 #[derive(Default)]
 struct Live {
-	/// Each config's profile.
-	configs: HashMap<VAConfigID, VAProfile::Type>,
+	/// Each config's profile and entrypoint.
+	configs: HashMap<VAConfigID, (VAProfile::Type, VAEntrypoint::Type)>,
 	contexts: HashMap<VAContextID, ContextState>,
 	surfaces: HashMap<VASurfaceID, SurfaceState>,
 	buffers: HashMap<VABufferID, BufferState>,
@@ -128,6 +143,7 @@ struct Live {
 
 struct ContextState {
 	config: VAConfigID,
+	entrypoint: VAEntrypoint::Type,
 	/// What the config decodes, when it is a decoder whose parameters the fake reads.
 	codec: Option<Codec>,
 	/// The coded picture size it was made for.
@@ -149,6 +165,8 @@ struct SurfaceState {
 	written: bool,
 	/// Whether a picture ended into it since the last `vaSyncSurface`.
 	pending: bool,
+	/// The entrypoint of the last picture ended on it.
+	ended: Option<VAEntrypoint::Type>,
 }
 
 struct BufferState {
@@ -261,24 +279,29 @@ impl State {
 		}
 	}
 
-	/// Checks the picture `context` just ended, as a driver would read it, and marks its target written.
-	fn end(&mut self, context: VAContextID) {
+	/// Checks the picture `context` just ended, as a driver would read it, and marks its target
+	/// written unless it encodes one. Returns whether the driver takes it.
+	fn end(&mut self, context: VAContextID) -> bool {
 		let Some(state) = self.own.live.contexts.get_mut(&context) else {
 			ensure!(false, "vaEndPicture on context {context}, which is not live");
-			return;
+			return false;
 		};
 		let Some(InFlight { target, rendered }) = state.picture.take() else {
 			ensure!(false, "vaEndPicture on context {context} with no picture begun");
-			return;
+			return false;
 		};
-		let (codec, size) = (state.codec, state.size);
+		let (codec, size, entrypoint) = (state.codec, state.size, state.entrypoint);
+		if self.refuse_pictures.contains(&entrypoint) {
+			return false;
+		}
 
 		if let Some(surface) = self.own.live.surfaces.get_mut(&target) {
 			surface.written = true;
 			surface.pending = true;
+			surface.ended = Some(entrypoint);
 		}
 		if codec.is_none() {
-			return;
+			return true;
 		}
 		let buffers = &self.own.live.buffers;
 		let contents: Vec<Contents> = rendered
@@ -301,7 +324,7 @@ impl State {
 			.collect();
 		let [picture] = pictures[..] else {
 			ensure!(false, "a picture rendered {} picture parameter buffers", pictures.len());
-			return;
+			return true;
 		};
 		ensure!(!slices.is_empty(), "a picture rendered no slices");
 		ensure!(
@@ -406,6 +429,7 @@ impl State {
 				_ => ensure!(false, "slice data where its parameters belong"),
 			}
 		}
+		true
 	}
 }
 
@@ -565,15 +589,18 @@ impl VaApi for Mock {
 		&self,
 		dpy: VADisplay,
 		profile: VAProfile::Type,
-		_entrypoint: VAEntrypoint::Type,
+		entrypoint: VAEntrypoint::Type,
 		_attrib_list: *mut VAConfigAttrib,
 		_num_attribs: c_int,
 		config_id: *mut VAConfigID,
 	) -> VAStatus {
 		let mut state = self.check(dpy);
+		if state.fail_configs || (state.lacks_vpp && entrypoint == VAEntrypoint::VAEntrypointVideoProc) {
+			return status(true);
+		}
 		let id = state.id();
 		state.calls.push(Call::CreateConfig(id));
-		state.own.live.configs.insert(id, profile);
+		state.own.live.configs.insert(id, (profile, entrypoint));
 		// Safe because libva's contract makes `config_id` writable.
 		unsafe { config_id.write(id) };
 		status(false)
@@ -626,6 +653,9 @@ impl VaApi for Mock {
 				// PRIME 2 descriptor, which libva's contract keeps readable during the call.
 				let descriptor = unsafe { attrib.value.value.p.cast::<VADRMPRIMESurfaceDescriptor>().read() };
 				state.imports.push(descriptor);
+				if state.refuse_imports {
+					return status(true);
+				}
 			}
 		}
 		match &mut state.surfaces_left {
@@ -639,8 +669,10 @@ impl VaApi for Mock {
 			id,
 			SurfaceState {
 				size: (width, height),
-				written: false,
+				// An import holds its producer's picture.
+				written: memory_type.is_some(),
 				pending: false,
+				ended: None,
 			},
 		);
 		// Safe because libva's contract makes `num_surfaces` IDs at `surfaces` writable.
@@ -682,14 +714,13 @@ impl VaApi for Mock {
 		if state.fail_contexts {
 			return status(true);
 		}
-		let profile = state.own.live.configs.get(&config_id).copied();
-		ensure!(
-			profile.is_some(),
-			"vaCreateContext on config {config_id}, which is not live"
-		);
+		let Some(&(profile, entrypoint)) = state.own.live.configs.get(&config_id) else {
+			ensure!(false, "vaCreateContext on config {config_id}, which is not live");
+			return status(true);
+		};
 		let codec = PROFILES
 			.iter()
-			.find(|&&(known, _)| Some(known) == profile)
+			.find(|&&(known, _)| known == profile && entrypoint == VAEntrypoint::VAEntrypointVLD)
 			.map(|&(_, codec)| codec);
 		let id = state.id();
 		state.calls.push(Call::CreateContext(id));
@@ -697,6 +728,7 @@ impl VaApi for Mock {
 			id,
 			ContextState {
 				config: config_id,
+				entrypoint,
 				codec,
 				size: (picture_width as u32, picture_height as u32),
 				picture: None,
@@ -853,7 +885,7 @@ impl VaApi for Mock {
 
 	unsafe fn vaMaxNumEntrypoints(&self, dpy: VADisplay) -> c_int {
 		drop(self.check(dpy));
-		1
+		2
 	}
 
 	unsafe fn vaQueryConfigProfiles(
@@ -862,13 +894,14 @@ impl VaApi for Mock {
 		profile_list: *mut VAProfile::Type,
 		num_profiles: *mut c_int,
 	) -> VAStatus {
-		drop(self.check(dpy));
-		for (index, (profile, _)) in PROFILES.iter().enumerate() {
+		let state = self.check(dpy);
+		let offered = || PROFILES.iter().filter(|(profile, _)| !state.missing.contains(profile));
+		for (index, (profile, _)) in offered().enumerate() {
 			// Safe because libva's contract makes `vaMaxNumProfiles` entries at `profile_list` writable.
 			unsafe { profile_list.add(index).write(*profile) };
 		}
 		// Safe because libva's contract makes `num_profiles` writable.
-		unsafe { num_profiles.write(PROFILES.len() as c_int) };
+		unsafe { num_profiles.write(offered().count() as c_int) };
 		status(false)
 	}
 
@@ -879,14 +912,28 @@ impl VaApi for Mock {
 		entrypoint_list: *mut VAEntrypoint::Type,
 		num_entrypoints: *mut c_int,
 	) -> VAStatus {
-		drop(self.check(dpy));
+		let state = self.check(dpy);
+		if state.fail_entrypoints {
+			return status(true);
+		}
 		let decodes = PROFILES.iter().any(|&(known, _)| known == profile);
-		if decodes {
-			// Safe because libva's contract makes `vaMaxNumEntrypoints` entries, one, writable.
-			unsafe { entrypoint_list.write(VAEntrypoint::VAEntrypointVLD) };
+		let encodes = profile == VAProfile::VAProfileH264Main;
+		let processes = profile == VAProfile::VAProfileNone && !state.lacks_vpp;
+		if !decodes && !processes {
+			// What iHD answers for a profile with no entrypoints.
+			return VA_STATUS_ERROR_UNSUPPORTED_PROFILE as VAStatus;
+		}
+		let offered = [
+			decodes.then_some(VAEntrypoint::VAEntrypointVLD),
+			encodes.then_some(VAEntrypoint::VAEntrypointEncSlice),
+			processes.then_some(VAEntrypoint::VAEntrypointVideoProc),
+		];
+		for (index, entrypoint) in offered.iter().flatten().enumerate() {
+			// Safe because libva's contract makes `vaMaxNumEntrypoints` entries, two, writable.
+			unsafe { entrypoint_list.add(index).write(*entrypoint) };
 		}
 		// Safe because libva's contract makes `num_entrypoints` writable.
-		unsafe { num_entrypoints.write(c_int::from(decodes)) };
+		unsafe { num_entrypoints.write(offered.iter().flatten().count() as c_int) };
 		status(false)
 	}
 
@@ -898,7 +945,7 @@ impl VaApi for Mock {
 		);
 		let target = state
 			.surface(render_target, "vaBeginPicture")
-			.map(|surface| (surface.size, surface.pending));
+			.map(|surface| (surface.size, surface.pending, surface.written));
 		let Some(state) = state.own.live.contexts.get_mut(&context) else {
 			ensure!(false, "vaBeginPicture on context {context}, which is not live");
 			return status(true);
@@ -907,14 +954,20 @@ impl VaApi for Mock {
 			state.picture.is_none(),
 			"vaBeginPicture on context {context} with a picture already begun"
 		);
-		if let Some((size, pending)) = target {
+		let encodes = state.entrypoint == VAEntrypoint::VAEntrypointEncSlice;
+		if let Some((size, pending, written)) = target {
 			ensure!(
 				size == state.size,
 				"a {size:?} surface is decoded into on a {:?} context",
 				state.size
 			);
+			// An encoder reads its target, and the driver orders that after the upload.
 			ensure!(
-				!pending,
+				!encodes || written,
+				"surface {render_target} is encoded, which holds no picture"
+			);
+			ensure!(
+				encodes || !pending,
 				"a picture is decoded into surface {render_target} before the last one into it synced"
 			);
 		}
@@ -961,8 +1014,7 @@ impl VaApi for Mock {
 	}
 
 	unsafe fn vaEndPicture(&self, dpy: VADisplay, context: VAContextID) -> VAStatus {
-		self.check(dpy).end(context);
-		status(false)
+		status(!self.check(dpy).end(context))
 	}
 
 	unsafe fn vaSyncSurface(&self, dpy: VADisplay, render_target: VASurfaceID) -> VAStatus {
@@ -970,13 +1022,12 @@ impl VaApi for Mock {
 		if state.undecodable.contains(&render_target) {
 			return VA_STATUS_ERROR_DECODING_ERROR as VAStatus;
 		}
-		match state.surface(render_target, "vaSyncSurface") {
-			Some(surface) => {
-				surface.pending = false;
-				status(false)
-			}
-			None => status(true),
-		}
+		let Some(surface) = state.surface(render_target, "vaSyncSurface") else {
+			return status(true);
+		};
+		surface.pending = false;
+		let ended = surface.ended;
+		status(ended.is_some_and(|entrypoint| state.fail_sync.contains(&entrypoint)))
 	}
 
 	unsafe fn vaExportSurfaceHandle(
@@ -1149,33 +1200,42 @@ impl VaApi for Mock {
 		&self,
 		dpy: VADisplay,
 		_profile: VAProfile::Type,
-		_entrypoint: VAEntrypoint::Type,
+		entrypoint: VAEntrypoint::Type,
 		attrib_list: *mut VAConfigAttrib,
 		num_attribs: c_int,
 	) -> VAStatus {
-		drop(self.check(dpy));
+		if self.check(dpy).lacks_vpp && entrypoint == VAEntrypoint::VAEntrypointVideoProc {
+			return status(true);
+		}
 		ensure!(num_attribs == 1, "the crate asks for attributes one at a time");
 		// Safe because libva's contract makes `num_attribs` attributes at `attrib_list` writable.
 		let attrib = unsafe { &mut *attrib_list };
-		ensure!(
-			attrib.type_ == VAConfigAttribType::VAConfigAttribRTFormat,
-			"a query for attribute {}, which the fake does not answer",
-			attrib.type_
-		);
-		attrib.value = VA_RT_FORMAT_YUV420;
+		attrib.value = match attrib.type_ {
+			VAConfigAttribType::VAConfigAttribRTFormat => VA_RT_FORMAT_YUV420,
+			VAConfigAttribType::VAConfigAttribRateControl => VA_RC_CBR,
+			VAConfigAttribType::VAConfigAttribEncPackedHeaders => {
+				VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE
+			}
+			other => {
+				ensure!(false, "a query for attribute {other}, which the fake does not answer");
+				VA_ATTRIB_NOT_SUPPORTED
+			}
+		};
 		status(false)
 	}
 
-	// The call below is not faked yet; a test reaching it fails loudly.
-
 	unsafe fn vaQuerySurfaceAttributes(
 		&self,
-		_dpy: VADisplay,
-		_config: VAConfigID,
+		dpy: VADisplay,
+		config: VAConfigID,
 		_attrib_list: *mut VASurfaceAttrib,
-		_num_attribs: *mut c_uint,
+		num_attribs: *mut c_uint,
 	) -> VAStatus {
-		unimplemented!("vaQuerySurfaceAttributes")
+		let live = self.check(dpy).own.live.configs.contains_key(&config);
+		ensure!(live, "vaQuerySurfaceAttributes on config {config}, which is not live");
+		// The fake names no limits. Safe because libva's contract makes `num_attribs` writable.
+		unsafe { num_attribs.write(0) };
+		status(false)
 	}
 }
 

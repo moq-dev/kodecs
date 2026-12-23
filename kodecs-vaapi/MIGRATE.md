@@ -32,6 +32,33 @@ An access unit with no Annex-B start code, such as length-prefixed input, is a
 
 `encode::Encoder::new` refuses a `framerate` above 65535.
 
+`encode::Config::bitrate` and `Encoder::set_bitrate` take a `NonZeroU32`, and
+`set_bitrate` no longer returns a `Result`.
+
+`Encoder::encode_nv12` and `Encoder::encode_dmabuf` return an `encode::Encoded`:
+the bytes are its `data`, and `keyframe` replaces scanning them for one.
+
+`Encoder::encode_dmabuf` and `vpp::Processor::resize` fail with
+`kodecs_vaapi::Error` instead of `anyhow::Error`, which `?` still converts to.
+Only `Error::Refused` is about the buffer's format, modifier, and layout: pass
+the frame another way, and expect the same of the next like it.
+
+```rust,no_run
+# use kodecs_vaapi::{dmabuf::DmaBuf, encode::{Encoded, Encoder}, Error};
+# fn encode(encoder: &mut Encoder, buffer: DmaBuf, nv12: &[u8]) -> anyhow::Result<Encoded> {
+let encoded = match encoder.encode_dmabuf(buffer, false) {
+    Err(Error::Refused(_)) => encoder.encode_nv12(nv12, false)?,
+    encoded => encoded?,
+};
+# Ok(encoded)
+# }
+```
+
+`decode::probe` takes an optional H.264 `profile_idc` or H.265
+`general_profile_idc`. Pass `None` for the old check, or the stream's to learn
+whether the driver decodes that profile. High 10, High 4:2:2, and Main 10 fail,
+since `Decoder` takes only 8-bit 4:2:0.
+
 `Image` is private; read a picture back with `ExportedFrame::download`.
 `Processor::with_display` is gone: open a processor with `Processor::new`, and
 create the surfaces it blits on `Processor::display`. `Processor::retile` is gone

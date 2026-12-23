@@ -118,6 +118,27 @@ fn describe(status: VAStatus, va: Option<&bindings::Va>) -> std::borrow::Cow<'st
 
 impl std::error::Error for VaError {}
 
+/// Why a picture did not make it through the encoder or the video processor.
+///
+/// The variant says which step failed, not which status the driver gave: Mesa
+/// answers an import it cannot address with the status it uses when it is out
+/// of memory.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+	/// The device does not take the input as it is: the DMA-BUF does not
+	/// import, or it needs a conversion the video processor lacks or refuses.
+	///
+	/// Expect the same of every input with this format, modifier, and layout, and
+	/// pass the pixels another way. Nothing was encoded, so the same frame can go
+	/// through [`Encoder::encode_nv12`](encode::Encoder::encode_nv12) instead.
+	#[error(transparent)]
+	Refused(anyhow::Error),
+	/// The work itself failed, which says nothing about the input's format.
+	#[error(transparent)]
+	Failed(anyhow::Error),
+}
+
 /// Checks a VA return value and returns a `VaError` if it is not `VA_STATUS_SUCCESS`.
 ///
 /// This can be used on the return value of any VA function returning `VAStatus` in order to

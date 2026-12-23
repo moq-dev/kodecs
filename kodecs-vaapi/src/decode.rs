@@ -426,10 +426,10 @@ impl Decoder {
 			Some(device) => {
 				let display =
 					Display::open_drm_display(&device).map_err(|e| anyhow!("open DRM display {device:?}: {e:?}"))?;
-				probe(&display, codec)?;
+				probe(&display, codec, None)?;
 				(device, display)
 			}
-			None => crate::display::open_first(|display| probe(display, codec))
+			None => crate::display::open_first(|display| probe(display, codec, None))
 				.map_err(|e| e.context(format!("find a render node that decodes {codec:?}")))?,
 		};
 
@@ -1503,31 +1503,47 @@ fn copy_plane(
 	Ok(())
 }
 
-/// Checks that `display`'s driver can decode `codec`, which is what [`Decoder::new`] needs of a render node.
+/// Checks that `display`'s driver can decode `codec`, or streams of `profile` alone when one is named.
+///
+/// `profile` is the H.264 `profile_idc` or H.265 `general_profile_idc`, as the
+/// parameter sets and codec strings such as `avc1.640028` carry it. Without one
+/// this is what [`Decoder::new`] needs of a render node, which a stream in a
+/// profile the driver lacks still fails on at its first picture.
+///
+/// High 10, High 4:2:2, and Main 10 fail: [`Decoder`] takes only their 8-bit
+/// 4:2:0 streams, which the number does not tell from the rest. For a stream
+/// known to be one, ask about High, 100, or Main, 1, which it decodes as.
 ///
 /// # Errors
 ///
-/// Fails unless the driver offers `VAEntrypointVLD` for a Constrained
-/// Baseline, Main, or High profile (H.264) or for the Main profile (H.265),
-/// or when it cannot be asked.
-pub fn probe(display: &Display, codec: Codec) -> anyhow::Result<()> {
+/// Fails unless the driver offers `VAEntrypointVLD` for `profile`, or without
+/// one for a Constrained Baseline, Main, or High profile (H.264) or for the Main
+/// profile (H.265). Fails for a profile [`Decoder`] does not decode on any driver, and
+/// when the driver cannot be asked.
+pub fn probe(display: &Display, codec: Codec, profile: Option<u8>) -> anyhow::Result<()> {
 	check_codec(codec)?;
+	let accepted = match (codec, profile) {
+		(Codec::H264, None) => vec![
+			VAProfile::VAProfileH264ConstrainedBaseline,
+			VAProfile::VAProfileH264Main,
+			VAProfile::VAProfileH264High,
+		],
+		(Codec::H264, Some(idc)) => match Profile::new(idc) {
+			profile @ (Profile::High10 | Profile::High422P) => bail!("{profile:?} allows more than 8-bit 4:2:0"),
+			profile => vec![va_profile(profile)?],
+		},
+		// Main and Main Still Picture, which are 8-bit 4:2:0 alone.
+		(Codec::H265, None | Some(1 | 3)) => vec![VAProfile::VAProfileHEVCMain],
+		(Codec::H265, Some(idc)) => bail!("unsupported H.265 general_profile_idc {idc}"),
+		(Codec::Av1, _) => vec![],
+	};
 	let profiles = display
 		.query_config_profiles()
 		.map_err(|e| anyhow!("query VA profiles: {e:?}"))?;
 
 	let supported = profiles
 		.into_iter()
-		.filter(|profile| match codec {
-			Codec::H264 => matches!(
-				*profile,
-				VAProfile::VAProfileH264ConstrainedBaseline
-					| VAProfile::VAProfileH264Main
-					| VAProfile::VAProfileH264High
-			),
-			Codec::H265 => *profile == VAProfile::VAProfileHEVCMain,
-			Codec::Av1 => false,
-		})
+		.filter(|profile| accepted.contains(profile))
 		.any(|profile| {
 			display
 				.query_config_entrypoints(profile)
@@ -1535,7 +1551,10 @@ pub fn probe(display: &Display, codec: Codec) -> anyhow::Result<()> {
 		});
 
 	if !supported {
-		bail!("driver exposes no {codec:?} decode entrypoint");
+		match profile {
+			Some(profile) => bail!("driver exposes no {codec:?} decode entrypoint for profile {profile}"),
+			None => bail!("driver exposes no {codec:?} decode entrypoint"),
+		}
 	}
 
 	Ok(())
@@ -2277,7 +2296,8 @@ mod tests {
 		for step in 0..8 {
 			let unit = encoder
 				.encode_nv12(&nv12_frame(width, height, step), step == 0)
-				.expect("encode a picture");
+				.expect("encode a picture")
+				.data;
 			exported.extend(decoder.decode_exported(&unit, step as u64).expect("decode a picture"));
 		}
 		exported.extend(decoder.flush_exported().expect("flush the decoder"));
@@ -2373,6 +2393,7 @@ mod tests {
 				encoder
 					.encode_nv12(&nv12_frame(width, height, step), step == 0)
 					.expect("encode a picture")
+					.data
 			})
 			.collect();
 
@@ -2498,6 +2519,7 @@ mod tests {
 						encoder
 							.encode_nv12(&nv12_frame(width, height, step as u32), step == 0)
 							.expect("encode a picture")
+							.data
 					})
 					.collect::<Vec<_>>();
 				streams.push(("VA-API", Codec::H264, units));
@@ -2614,7 +2636,8 @@ mod tests {
 		for step in 0..PICTURES {
 			let unit = encoder
 				.encode_nv12(&nv12_frame(width, height, step), step == 0)
-				.expect("encode a picture");
+				.expect("encode a picture")
+				.data;
 			let exported = exporting
 				.decode_exported(&unit, step as u64)
 				.expect("decode to a descriptor");
@@ -2652,7 +2675,8 @@ mod tests {
 		let mut decode = |decoder: &mut Decoder| {
 			let unit = encoder
 				.encode_nv12(&nv12_frame(width, height, step), step == 0)
-				.expect("encode a picture");
+				.expect("encode a picture")
+				.data;
 			step += 1;
 			decoder.decode_exported(&unit, step as u64).expect("decode a picture")
 		};
@@ -2719,7 +2743,8 @@ mod tests {
 		for step in 0..8 {
 			let unit = encoder
 				.encode_nv12(&nv12_frame(width, height, step), step == 0)
-				.expect("encode a picture");
+				.expect("encode a picture")
+				.data;
 			exported.extend(
 				exporting
 					.decode_exported(&unit, step as u64)

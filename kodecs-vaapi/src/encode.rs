@@ -55,7 +55,7 @@ use crate::{
 	BufferType, Color, Config as VaConfig, Context, Display, EncCodedBuffer, EncMiscParameter,
 	EncMiscParameterFrameRate, EncMiscParameterHRD, EncMiscParameterRateControl, EncPackedHeaderParameter,
 	EncPackedHeaderType, EncPictureParameter, EncPictureParameterBufferH264, EncSequenceParameter,
-	EncSequenceParameterBufferH264, EncSliceParameter, EncSliceParameterBufferH264, GenericValue,
+	EncSequenceParameterBufferH264, EncSliceParameter, EncSliceParameterBufferH264, Error, GenericValue,
 	H264EncFrameCropOffsets, H264EncPicFields, H264EncSeqFields, H264VuiFields, ImageMut, MappedCodedBuffer, Picture,
 	PictureH264, RcFlags, Surface, SurfaceMemoryDescriptor, UsageHint, VAConfigAttrib, VAConfigAttribType,
 	VAEntrypoint, VAImageFormat, VAProfile, VASurfaceAttribType, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE,
@@ -118,7 +118,7 @@ const LIMIT: u32 = 2048;
 ///     width: 1280,
 ///     height: 720,
 ///     framerate: 30,
-///     bitrate: 2_000_000,
+///     bitrate: NonZeroU32::new(2_000_000).unwrap(),
 ///     gop: NonZeroU32::new(60).unwrap(),
 ///     qp: None,
 ///     device: None,
@@ -138,7 +138,7 @@ pub struct Config {
 	/// The bitrate in bits per second the stream is held to. A calm scene
 	/// spends less; see [`RateControl`]. A picture [`qp`](Self::qp)'s ceiling
 	/// cannot code within it spends past it.
-	pub bitrate: u32,
+	pub bitrate: NonZeroU32,
 	/// Keyframe interval in frames.
 	pub gop: NonZeroU32,
 	/// Inclusive quantizer bounds. `None` selects `24..=51` for H.264/H.265
@@ -160,6 +160,17 @@ pub struct Config {
 	/// [`Color::infer`] for the height is what a decoder assumes for an
 	/// unlabelled stream.
 	pub color: Color,
+}
+
+/// One encoded picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Encoded {
+	/// The access unit in Annex B (H.264/H.265), or the temporal unit's OBUs (AV1).
+	pub data: Vec<u8>,
+	/// Whether this is an IDR or AV1 key frame, which opens with the sequence
+	/// headers and needs no earlier picture to decode.
+	pub keyframe: bool,
 }
 
 /// The rate control mode that holds a stream to [`Config::bitrate`], picked at
@@ -354,6 +365,13 @@ impl Encoder {
 				.map_err(|e| e.context(format!("find a render node that encodes {codec:?} at {width}x{height}")))?,
 		};
 
+		config.device = Some(device);
+		Self::from_display(config, qp, display)
+	}
+
+	/// Sets up a session on `display`, for a `config` that [`new`](Self::new) checked and whose quantizer bounds are `qp`.
+	fn from_display(config: Config, qp: (u8, u8), display: Display) -> anyhow::Result<Self> {
+		let codec = config.codec;
 		let entrypoint = encode_entrypoint(&display, codec)?;
 		let rate_control = RateControl::pick(
 			&display.query_vendor_string().unwrap_or_default(),
@@ -409,7 +427,7 @@ impl Encoder {
 		let mut va_config = display
 			.create_config(attrs, profile(codec), entrypoint)
 			.map_err(|e| anyhow::anyhow!("create VA config: {e:?}"))?;
-		limits(&display, codec, entrypoint, &mut va_config)?.check(width, height)?;
+		limits(&display, codec, entrypoint, &mut va_config)?.check(config.width, config.height)?;
 
 		let syntax = match codec {
 			Codec::Av1 => Syntax::Av1(av1::Stream::new(&display, entrypoint, &mut va_config, &config)?),
@@ -449,7 +467,7 @@ impl Encoder {
 
 		tracing::info!(
 			"opened VA-API {codec:?} encoder on {:?}: {}x{} @ {}fps, {} bps, {:?} rate control, low power: {}",
-			device,
+			config.device,
 			config.width,
 			config.height,
 			config.framerate,
@@ -457,7 +475,6 @@ impl Encoder {
 			rate_control,
 			entrypoint == VAEntrypoint::VAEntrypointEncSliceLP,
 		);
-		config.device = Some(device);
 		Ok(Self {
 			config,
 			qp,
@@ -478,7 +495,7 @@ impl Encoder {
 		})
 	}
 
-	/// Encodes one tightly-packed NV12 frame, returning Annex B or AV1 OBUs.
+	/// Encodes one tightly-packed NV12 frame.
 	/// Every keyframe carries sequence headers. `keyframe` forces one.
 	///
 	/// # Errors
@@ -488,8 +505,9 @@ impl Encoder {
 	/// A picture the driver reports overflowing the coded buffer fails too,
 	/// rather than return a truncated one. The frame is dropped: after a
 	/// dropped P picture the next call predicts from the picture before it, and
-	/// after a dropped IDR the next call is an IDR.
-	pub fn encode_nv12(&mut self, nv12: &[u8], keyframe: bool) -> anyhow::Result<Vec<u8>> {
+	/// after a dropped IDR, forced ones included, the next call is an IDR.
+	pub fn encode_nv12(&mut self, nv12: &[u8], keyframe: bool) -> anyhow::Result<Encoded> {
+		self.request(keyframe);
 		let format = self
 			.nv12
 			.ok_or_else(|| anyhow::anyhow!("driver has no NV12 image format"))?;
@@ -497,11 +515,11 @@ impl Encoder {
 		let Lent { encoder, input } = &mut lent;
 		let input = input.as_mut().expect("input surface present");
 		upload_nv12(format, input, encoder.config.width, encoder.config.height, nv12)
-			.and_then(|()| encoder.encode_surface(input, keyframe))
+			.and_then(|()| encoder.encode_surface(input))
 	}
 
-	/// Encodes one frame held in a DMA-BUF, returning the same format as
-	/// [`encode_nv12`](Self::encode_nv12).
+	/// Encodes one frame held in a DMA-BUF, as [`encode_nv12`](Self::encode_nv12)
+	/// does one in memory.
 	///
 	/// An NV12 buffer at the encoder's size, which the encoder reads without
 	/// padding (whole H.264 macroblocks, H.265 minimum coding blocks or
@@ -522,16 +540,19 @@ impl Encoder {
 	///
 	/// # Errors
 	///
-	/// Fails when the driver refuses to import the buffer (an unsupported
-	/// modifier or layout), when the device has no video processor and the
-	/// buffer needs one, and when the encode itself fails, as
-	/// [`encode_nv12`](Self::encode_nv12) does on an overflow. The encoder stays
-	/// usable after a refused import, so a caller can fall back to
+	/// [`Error::Refused`] when the driver refuses to import the buffer (an
+	/// unsupported modifier or layout), and when the buffer needs the video
+	/// processor and the device has none or it refuses the conversion. No picture
+	/// was coded, so a caller can fall back to
 	/// [`encode_nv12`](Self::encode_nv12) for the same frame.
-	pub fn encode_dmabuf(&mut self, buffer: DmaBuf, keyframe: bool) -> anyhow::Result<Vec<u8>> {
-		let fourcc = buffer
-			.fourcc()
-			.ok_or_else(|| anyhow::anyhow!("no VA-API format for DRM format {:#010x}", buffer.drm_format))?;
+	///
+	/// [`Error::Failed`] when the device's video processor does not open, the
+	/// conversion does not finish, or the encode itself fails, which drops the
+	/// frame as [`encode_nv12`](Self::encode_nv12) does.
+	pub fn encode_dmabuf(&mut self, buffer: DmaBuf, keyframe: bool) -> Result<Encoded, Error> {
+		self.request(keyframe);
+		// The import refuses a format with no VA-API name.
+		let fourcc = buffer.fourcc();
 		let color = self.config.color;
 		let size = (self.config.width, self.config.height);
 		let unpadded = match &self.syntax {
@@ -539,27 +560,29 @@ impl Encoder {
 			Syntax::H265 { stream, .. } => stream.coded() == size,
 			Syntax::Av1(stream) => stream.coded == size,
 		};
-		let in_place = fourcc == VA_FOURCC_NV12
+		let in_place = fourcc == Some(VA_FOURCC_NV12)
 			&& (buffer.width, buffer.height) == size
 			&& unpadded
 			&& buffer.color.is_none_or(|own| own == color);
 		if in_place {
-			let source = buffer.import(&self.display, Some(UsageHint::USAGE_HINT_ENCODER))?;
-			return self.encode_surface(&source, keyframe);
+			let source = buffer
+				.import(&self.display, Some(UsageHint::USAGE_HINT_ENCODER))
+				.map_err(Error::Refused)?;
+			return self.encode_surface(&source).map_err(Error::Failed);
 		}
 
-		let input_color = match is_rgb(fourcc) {
+		let input_color = match fourcc.is_some_and(is_rgb) {
 			true => None,
 			false => Some(buffer.color.unwrap_or(color)),
 		};
-		let source = buffer.import(&self.display, Some(UsageHint::USAGE_HINT_VPP_READ))?;
+		let source = buffer
+			.import(&self.display, Some(UsageHint::USAGE_HINT_VPP_READ))
+			.map_err(Error::Refused)?;
 		let mut lent = self.lend_input();
 		let Lent { encoder, input } = &mut lent;
 		let input = input.as_ref().expect("input surface present");
-		encoder
-			.processor()
-			.and_then(|processor| processor.blit(&source, input, input_color, Some(color)))
-			.and_then(|()| encoder.encode_surface(input, keyframe))
+		encoder.processor()?.convert(&source, input, input_color, Some(color))?;
+		encoder.encode_surface(input).map_err(Error::Failed)
 	}
 
 	/// Changes [`Config::bitrate`], in bits per second, from the next frame on.
@@ -572,19 +595,11 @@ impl Encoder {
 	/// For every codec the signaled level stays fixed. Raising the bitrate
 	/// in place can exceed that level's limit. If strict level conformance
 	/// is required, stay within the original limit or reopen the encoder.
-	///
-	/// # Errors
-	///
-	/// Fails for a bitrate of zero, keeping the old rate.
-	pub fn set_bitrate(&mut self, bitrate: u32) -> anyhow::Result<()> {
-		if bitrate == 0 {
-			anyhow::bail!("a bitrate of zero");
-		}
+	pub fn set_bitrate(&mut self, bitrate: NonZeroU32) {
 		if bitrate != self.config.bitrate {
 			self.reset_rate_control = true;
 		}
 		self.config.bitrate = bitrate;
-		Ok(())
 	}
 
 	/// Returns how the bitrate is spent, picked at open from what the driver offers.
@@ -607,20 +622,23 @@ impl Encoder {
 	}
 
 	/// Returns the video processor, opening it on first use.
-	fn processor(&mut self) -> anyhow::Result<&Processor> {
+	fn processor(&mut self) -> Result<&Processor, Error> {
 		if self.processor.is_none() {
 			self.processor = Some(Processor::with_display(self.display.clone())?);
 		}
 		Ok(self.processor.as_ref().expect("opened above"))
 	}
 
+	/// Makes the next picture coded an IDR when `keyframe`, however many attempts fail before it.
+	fn request(&mut self, keyframe: bool) {
+		if keyframe {
+			self.counter = 0;
+		}
+	}
+
 	/// Encodes the picture in `source`, which must be NV12 at the encoder's size.
-	fn encode_surface<D: SurfaceMemoryDescriptor>(
-		&mut self,
-		source: &Surface<D>,
-		keyframe: bool,
-	) -> anyhow::Result<Vec<u8>> {
-		let is_idr = keyframe || self.counter.is_multiple_of(self.config.gop.get());
+	fn encode_surface<D: SurfaceMemoryDescriptor>(&mut self, source: &Surface<D>) -> anyhow::Result<Encoded> {
+		let is_idr = self.counter.is_multiple_of(self.config.gop.get());
 		if is_idr {
 			// An IDR restarts the picture count and drops the reference.
 			self.counter = 0;
@@ -643,7 +661,7 @@ impl Encoder {
 			recon: self.recon[recon_idx].id(),
 			reference,
 			coded: &self.coded,
-			bitrate: self.config.bitrate,
+			bitrate: self.config.bitrate.get(),
 		};
 		let buffers = match &self.syntax {
 			Syntax::H264 { sps, pps, packed } => h264_buffers(sps, pps, &info, *packed)?,
@@ -659,7 +677,7 @@ impl Encoder {
 			picture.add_buffer(self.create(buffer)?);
 		}
 
-		let bits_per_second = self.config.bitrate;
+		let bits_per_second = self.config.bitrate.get();
 		// libva reads a zero bound as unset. `new` refuses a ceiling of 0, and a
 		// floor of 0 is no floor either way.
 		let (min_qp, max_qp) = self.qp;
@@ -705,13 +723,13 @@ impl Encoder {
 			.map_err(|(e, _)| anyhow::anyhow!("picture sync: {e:?}"))?;
 
 		// The reconstructed surface syncs implicitly; read the coded bitstream.
-		let bitstream = self.read_coded()?;
+		let data = self.read_coded()?;
 
 		self.reference = Some((recon_idx, self.counter));
 		self.counter += 1;
 		self.idrs = self.idrs.wrapping_add(u32::from(is_idr));
 		self.reset_rate_control = false;
-		Ok(bitstream)
+		Ok(Encoded { data, keyframe: is_idr })
 	}
 
 	fn create(&self, buffer: BufferType) -> anyhow::Result<crate::Buffer> {
@@ -1570,7 +1588,7 @@ mod tests {
 				let mut frames = Vec::new();
 				for step in 0..10 {
 					let frame = nv12_frame(width, height, step);
-					stream.extend(encoder.encode_nv12(&frame, false).expect("encode"));
+					stream.extend(encoder.encode_nv12(&frame, false).expect("encode").data);
 					frames.push(frame);
 				}
 				let decoded = ffmpeg_decode(codec, &stream);
@@ -1626,7 +1644,7 @@ mod tests {
 				qp: Some(1..=8),
 				..crate::testing::encode_config(width, height, 2_000_000, 30)
 			});
-			let unit = encoder.encode_nv12(&noise, true).expect("encode");
+			let unit = encoder.encode_nv12(&noise, true).expect("encode").data;
 			// Past the 1.5 MB the buffer used to be, so this checks the sizing.
 			assert!(unit.len() > 2_000_000, "{codec:?}: only {} bytes", unit.len());
 			let decoded = ffmpeg_decode(codec, &unit);
@@ -1655,7 +1673,8 @@ mod tests {
 				let mut encoder = encoder(Config { color, ..config(codec) });
 				let unit = encoder
 					.encode_nv12(&nv12_frame(WIDTH, HEIGHT, 0), true)
-					.expect("encode");
+					.expect("encode")
+					.data;
 				let found = ffprobe(codec, &unit, "stream=color_range,color_space").expect("run the FFmpeg tools");
 				assert_eq!(found, expected, "{codec:?}");
 			}
@@ -1775,7 +1794,7 @@ mod tests {
 			let mut encoder = Encoder::new(named(over)).unwrap_or_else(|e| panic!("{codec:?} {over} wide: {e:#}"));
 			let frame = encoder.encode_nv12(&nv12_frame(over, HEIGHT, 0), true);
 			assert!(
-				!frame.expect("encode").is_empty(),
+				!frame.expect("encode").data.is_empty(),
 				"{codec:?} {over} wide coded nothing"
 			);
 		}
@@ -1815,7 +1834,7 @@ mod tests {
 	fn coded_sizes(config: Config, frames: u32, picture: impl Fn(u32) -> Vec<u8>) -> Vec<usize> {
 		let mut encoder = encoder(config);
 		(0..frames)
-			.map(|step| encoder.encode_nv12(&picture(step), false).expect("encode").len())
+			.map(|step| encoder.encode_nv12(&picture(step), false).expect("encode").data.len())
 			.collect()
 	}
 
@@ -1935,8 +1954,9 @@ mod tests {
 				let unit = encoder
 					.encode_nv12(&nv12_frame(WIDTH, HEIGHT, step), false)
 					.expect("encode");
-				let types = nal_types(codec, &unit);
+				let types = nal_types(codec, &unit.data);
 				let idr = types.contains(&idr_type);
+				assert_eq!(unit.keyframe, idr, "{codec:?} frame {step} has NAL types {types:?}");
 				assert_eq!(idr, step % 10 == 0, "{codec:?} frame {step} has NAL types {types:?}");
 				if idr {
 					assert!(
@@ -1951,8 +1971,8 @@ mod tests {
 					.encode_nv12(&nv12_frame(WIDTH, HEIGHT, step), step == 0)
 					.expect("encode");
 				assert_eq!(
-					nal_types(codec, &unit).contains(&idr_type),
-					step % 10 == 0,
+					(unit.keyframe, nal_types(codec, &unit.data).contains(&idr_type)),
+					(step % 10 == 0, step % 10 == 0),
 					"{codec:?} frame {step} after the forced keyframe"
 				);
 			}
@@ -1971,16 +1991,19 @@ mod tests {
 			drm_format: u32::from_le_bytes(*b"ZZZZ"),
 			..nv12_dmabuf(&display, (WIDTH, HEIGHT), 0)
 		};
-		assert!(encoder.encode_dmabuf(unmapped, true).is_err());
+		let refused = encoder.encode_dmabuf(unmapped, true);
+		assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
 		let unknown_modifier = DmaBuf {
 			modifier: 0x00ff_ffff_ffff_fffe,
 			..nv12_dmabuf(&display, (WIDTH, HEIGHT), 0)
 		};
-		assert!(encoder.encode_dmabuf(unknown_modifier, true).is_err());
+		let refused = encoder.encode_dmabuf(unknown_modifier, true);
+		assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
 
 		let unit = encoder
 			.encode_nv12(&nv12_frame(WIDTH, HEIGHT, 0), true)
-			.expect("the CPU path still encodes");
+			.expect("the CPU path still encodes")
+			.data;
 		let decoded = ffmpeg_decode(Codec::H264, &unit);
 		let psnr = luma_psnr(&nv12_frame(WIDTH, HEIGHT, 0), &decoded, WIDTH, HEIGHT);
 		assert!(psnr > 35.0, "decoded at {psnr:.1} dB");
@@ -2001,14 +2024,15 @@ mod tests {
 			let mut encoder = encoder(Config {
 				width,
 				height,
-				bitrate: 4_000_000,
+				bitrate: NonZeroU32::new(4_000_000).unwrap(),
 				color: Color::infer(height),
 				..config(codec)
 			});
 			let display = crate::testing::display();
 			let unit = encoder
 				.encode_dmabuf(nv12_dmabuf(&display, (width, height), 0), true)
-				.expect("encode the DMA-BUF");
+				.expect("encode the DMA-BUF")
+				.data;
 			let decoded = ffmpeg_decode(codec, &unit);
 			let frame = nv12_frame(width, height, 0);
 			assert_eq!(decoded.len(), frame.len(), "{codec:?} decoded at another size");
@@ -2052,7 +2076,7 @@ mod tests {
 				color: Some(Color::BT709),
 				..DmaBuf::from_prime(surface.export_prime().expect("export")).expect("one object")
 			};
-			let unit = encoder.encode_dmabuf(buffer, true).expect("encode");
+			let unit = encoder.encode_dmabuf(buffer, true).expect("encode").data;
 			let decoded = ffmpeg_decode(codec, &unit);
 
 			let (w, h) = (WIDTH as usize, HEIGHT as usize);
@@ -2090,7 +2114,7 @@ mod tests {
 			let mut stream = Vec::new();
 			for step in 0..5 {
 				let buffer = nv12_dmabuf(&display, (WIDTH, height), step);
-				stream.extend(encoder.encode_dmabuf(buffer, false).expect("encode the DMA-BUF"));
+				stream.extend(encoder.encode_dmabuf(buffer, false).expect("encode the DMA-BUF").data);
 			}
 			assert!(encoder.processor.is_none(), "in-place input bypasses VPP");
 			let decoded = ffmpeg_decode(codec, &stream);
@@ -2118,7 +2142,7 @@ mod tests {
 			let mut stream = Vec::new();
 			for step in 0..3 {
 				let buffer = nv12_dmabuf(&display, (WIDTH * 2, HEIGHT * 2), step);
-				stream.extend(encoder.encode_dmabuf(buffer, false).expect("encode the DMA-BUF"));
+				stream.extend(encoder.encode_dmabuf(buffer, false).expect("encode the DMA-BUF").data);
 			}
 			let decoded = ffmpeg_decode(codec, &stream);
 			let len = nv12_frame(WIDTH, HEIGHT, 0).len();
@@ -2170,7 +2194,10 @@ mod tests {
 			let exported = surface.export_prime().expect("export");
 			let buffer = DmaBuf::from_prime(exported).expect("one object");
 			assert_eq!(buffer.drm_format, crate::dmabuf::drm::XRGB8888);
-			let unit = encoder.encode_dmabuf(buffer, false).expect("encode the RGB DMA-BUF");
+			let unit = encoder
+				.encode_dmabuf(buffer, false)
+				.expect("encode the RGB DMA-BUF")
+				.data;
 			let decoded = ffmpeg_decode(codec, &unit);
 
 			let (w, h) = (WIDTH as usize, HEIGHT as usize);
@@ -2290,6 +2317,8 @@ mod tests {
 				let sizes: Vec<usize> = (from..from + 60)
 					.map(|step| {
 						let unit = encoder.encode_nv12(&frame(step), false).expect("encode");
+						assert_eq!(unit.keyframe, step == 0, "{codec:?} picture {step}");
+						let unit = unit.data;
 						if step > 0 {
 							assert!(
 								match codec {
@@ -2317,17 +2346,16 @@ mod tests {
 
 			let high = average(&mut encoder, 0);
 			within(high, 2_000_000);
-			encoder.set_bitrate(250_000).expect("set the bitrate");
-			assert_eq!(encoder.config().bitrate, 250_000);
-			assert!(encoder.set_bitrate(0).is_err(), "a zero bitrate is refused");
+			encoder.set_bitrate(NonZeroU32::new(250_000).unwrap());
+			assert_eq!(encoder.config().bitrate.get(), 250_000);
 			let low = average(&mut encoder, 60);
 			eprintln!("{codec:?} mean picture at 2 Mbps: {high} bytes, at 250 kbps: {low} bytes");
 			within(low, 250_000);
 			if codec == Codec::Av1 {
 				// Level 3.0 covers up to 6 Mbps. The next frame is still an
 				// inter picture when the caller goes beyond that limit.
-				encoder.set_bitrate(6_000_001).expect("raise in place");
-				assert_eq!(encoder.config().bitrate, 6_000_001);
+				encoder.set_bitrate(NonZeroU32::new(6_000_001).unwrap());
+				assert_eq!(encoder.config().bitrate.get(), 6_000_001);
 				let raised = average(&mut encoder, 120);
 				assert!(raised > high, "rate did not rise: {high} -> {raised}");
 				within(raised, 6_000_001);
@@ -2381,7 +2409,7 @@ mod tests {
 			let config = Config {
 				width,
 				height,
-				bitrate: 20_000_000,
+				bitrate: NonZeroU32::new(20_000_000).unwrap(),
 				device: Some(crate::testing::device()),
 				..config(Codec::Av1)
 			};
@@ -2391,7 +2419,7 @@ mod tests {
 			}
 			let mut encoder = encoder(config);
 			let frame = nv12_frame(width, height, 0);
-			let unit = encoder.encode_nv12(&frame, false).expect("encode AV1 portrait");
+			let unit = encoder.encode_nv12(&frame, false).expect("encode AV1 portrait").data;
 			let decoded = ffmpeg_decode(Codec::Av1, &unit);
 			assert_eq!(decoded.len(), frame.len());
 			let psnr = luma_psnr(&frame, &decoded, width, height);
@@ -2410,7 +2438,7 @@ mod tests {
 			let mut encoder = encoder(Config {
 				width,
 				height,
-				bitrate,
+				bitrate: NonZeroU32::new(bitrate).unwrap(),
 				gop: NonZeroU32::new(4).unwrap(),
 				..config(Codec::Av1)
 			});
@@ -2419,10 +2447,12 @@ mod tests {
 				if step == 2 && bitrate == 2_000_000 {
 					// The next sequence header must retain the original level,
 					// even after crossing its bitrate limit.
-					encoder.set_bitrate(6_000_001).unwrap();
+					encoder.set_bitrate(NonZeroU32::new(6_000_001).unwrap());
 				}
 				let frame = nv12_frame(width, height, step);
 				let unit = encoder.encode_nv12(&frame, false).expect("encode AV1");
+				assert_eq!(unit.keyframe, step % 4 == 0, "frame {step}");
+				let unit = unit.data;
 				assert_eq!(&unit[..2], &[0x12, 0], "temporal delimiter");
 				assert_eq!(unit[2] >> 3, if step % 4 == 0 { 1 } else { 3 }, "OBU after delimiter");
 				if step == 4 {

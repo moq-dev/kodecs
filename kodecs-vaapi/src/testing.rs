@@ -32,7 +32,7 @@ pub fn encode_config(width: u32, height: u32, bitrate: u32, gop: u32) -> crate::
 		width,
 		height,
 		framerate: 30,
-		bitrate,
+		bitrate: std::num::NonZeroU32::new(bitrate).expect("a nonzero bitrate"),
 		gop: std::num::NonZeroU32::new(gop).expect("a nonzero GOP"),
 		qp: None,
 		device: None,

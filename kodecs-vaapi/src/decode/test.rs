@@ -43,7 +43,7 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 	unit.extend_from_slice(&[0, 0, 1, 0x4a, 0x01, 0, 0, 1, 0x42, 0x01, 0xff, 0xff, 0xff]);
 
 	let (display, mock) = Mock::open(State::default());
-	probe(&display, Codec::H265).expect("the fake decodes H.265");
+	probe(&display, Codec::H265, None).expect("the fake decodes H.265");
 	let mut decoder = Decoder::from_display(display, Codec::H265).unwrap();
 
 	let failed = decoder.decode(&unit, 0).expect_err("a truncated SPS decodes");
@@ -70,6 +70,51 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 	assert!(mock.state().terminated(), "the display outlived the decoder");
 }
 
+/// A named profile asks for the VA profile its streams open, and only for that one.
+#[test]
+fn a_probe_answers_for_one_profile() {
+	use super::probe;
+	use crate::mock::{Mock, State};
+	use crate::{Codec, VAProfile};
+
+	let every = [
+		VAProfile::VAProfileH264ConstrainedBaseline,
+		VAProfile::VAProfileH264Main,
+		VAProfile::VAProfileH264High,
+		VAProfile::VAProfileHEVCMain,
+	];
+	let cases = [
+		(Codec::H264, &[66][..], VAProfile::VAProfileH264ConstrainedBaseline),
+		(Codec::H264, &[77, 88], VAProfile::VAProfileH264Main),
+		(Codec::H264, &[100], VAProfile::VAProfileH264High),
+		(Codec::H265, &[1, 3], VAProfile::VAProfileHEVCMain),
+	];
+	for (codec, profiles, wanted) in cases {
+		let (alone, _mock) = Mock::open(State {
+			missing: every.into_iter().filter(|&other| other != wanted).collect(),
+			..State::default()
+		});
+		let (without, _mock) = Mock::open(State {
+			missing: vec![wanted],
+			..State::default()
+		});
+		probe(&alone, codec, None).expect("one profile is enough to open the codec");
+		for &profile in profiles {
+			probe(&alone, codec, Some(profile)).unwrap_or_else(|e| panic!("{codec:?} {profile}: {e:#}"));
+			let missing = probe(&without, codec, Some(profile)).expect_err("the driver lacks it");
+			assert!(missing.to_string().contains(&profile.to_string()), "{missing:#}");
+		}
+	}
+
+	let (display, _mock) = Mock::open(State::default());
+	for (codec, profiles) in [(Codec::H264, [0, 110, 122, 244]), (Codec::H265, [0, 2, 4, 9])] {
+		for profile in profiles {
+			let refused = probe(&display, codec, Some(profile));
+			assert!(refused.is_err(), "{codec:?} {profile} is not 8-bit 4:2:0 alone");
+		}
+	}
+}
+
 #[test]
 fn av1_decode_is_refused_before_opening_a_device() {
 	use crate::{
@@ -77,7 +122,7 @@ fn av1_decode_is_refused_before_opening_a_device() {
 		Codec,
 	};
 	let (display, _mock) = Mock::open(State::default());
-	let probe = super::probe(&display, Codec::Av1).unwrap_err();
+	let probe = super::probe(&display, Codec::Av1, None).unwrap_err();
 	let open = super::Decoder::new(super::Config {
 		codec: Codec::Av1,
 		device: Some("/dev/null".into()),
