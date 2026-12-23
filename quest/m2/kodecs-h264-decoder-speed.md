@@ -113,11 +113,27 @@ keeps output bit-exact and every proof passing, and reports its effect.
      - Read the disassembly as well as the counts: `chunks_exact` divides, and
        arrays of lines spilled to the stack stall when reloaded, which
        simulated cycles do not show.
-  3. CABAC residual decoding (`Engine::residual` and `levels`), 24% of cycles on
-     whole x264 screen Main 720p, where they now lead.
-  4. Deblocking's row setup and boundary strengths (`deblock::row`), which now
-     lead at 9.1% on whole camera Main and 10.4% on whole camera Baseline.
-     Then `pred4x4`, whose cycles exceed its instructions by half.
+  3. ✅ [CABAC residual decoding](https://github.com/moq-dev/kodecs/pull/491) cut
+     x86_64 simulated cycles by 7.2–7.5% on x264 screen Main 720p, 2.7–3.0% on
+     x264 camera Main 720p, 9.9% on CAWP1_TOSHIBA_E, and 11.2% and 12.5% on
+     scratch x264 camera clips of 20 Mb/s Main 720p and 40 Mb/s High 1080p. Over
+     nine pairs on arm64 (Neoverse V3), median time fell 4.2–9.8% on the two
+     Main clips and 14.5–18.8% on the 20 and 40 Mb/s ones. On x86_64 (Xeon
+     6973P), ffmpeg is still 1.5 to 1.6 times faster on the Main clips and 1.3
+     to 1.4 at high bitrates.
+     - At high bitrates CABAC residuals took 39–44% of cycles, and still take
+       32–37%. Profile those streams too: the harness's clips stop at 5 Mb/s.
+     - The engine's registers stay in a local copy for a whole block, and one
+       table load gives a bin's ranges and next contexts. An out-of-line call
+       borrowing that copy puts it back in memory.
+     - Check that the compiler keeps a sign as a select: simulated cycles do not
+       show the mispredicted branch it made.
+     - A branchless significance map took 26% more instructions in residual
+       decoding for no clear win in time.
+  4. Deblocking's row setup and boundary strengths (`deblock::row`), which lead
+     on whole camera Main and Baseline. Then `pred4x4`, whose cycles exceed its
+     instructions by half, and `transform::scale`, 10% of cycles at 20 Mb/s,
+     which visits all 16 coefficients though CABAC knows which are nonzero.
 - For any further kernel, prefer safe SIMD or vectorized Rust. Respect the
   [Verus freeze](/quest/m1/kodecs-h264/README.md) outside `mc.rs`: do not add
   new raw-pointer `unsafe` kernel call contracts outside `mc.rs`; value-level

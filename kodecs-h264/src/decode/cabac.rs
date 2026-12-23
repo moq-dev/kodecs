@@ -12,23 +12,6 @@ use crate::syntax::Error;
 const TRANSFORM_8X8: usize = CABAC_INIT.len();
 const CONTEXTS: usize = TRANSFORM_8X8 + CABAC_INIT_8X8.len();
 
-/// Each context state `pStateIdx << 1 | valMPS` after an MPS, then after an LPS (9.3.3.2.1.1).
-const TRANSITIONS: [[u8; 2]; 128] = transitions();
-
-const fn transitions() -> [[u8; 2]; 128] {
-	let mut out = [[0u8; 2]; 128];
-	let mut s = 0;
-	while s < 128 {
-		let (state, mps) = (s >> 1, s & 1);
-		out[s][0] = (TRANS_MPS[state] << 1) | mps as u8;
-		// An LPS in state 0 swaps which symbol is most probable.
-		let flip = if state == 0 { 1 } else { 0 };
-		out[s][1] = (TRANS_LPS[state] << 1) | (mps ^ flip) as u8;
-		s += 1;
-	}
-	out
-}
-
 /// `ctxBlockCat` (Table 9-32): which kind of residual block a coefficient belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cat {
@@ -63,27 +46,207 @@ const LEVEL_OFFSET: [usize; 5] = [0, 10, 20, 30, 39];
 
 /// The largest coefficient magnitude an 8-bit stream may code: levels lie within
 /// `-2^(7 + BitDepth)..2^(7 + BitDepth)` (7.4.5.3.3).
-const MAX_LEVEL: u32 = 1 << 15;
+const MAX_LEVEL: i32 = 1 << 15;
+
+/// Where `codIRange` and `codIOffset` sit in an [`Arith`]'s words: their 9 bits lead.
+const ALIGN: u32 = 55;
+
+/// The bit of a stored context above its state, which the last bin it decoded leaves there.
+const BIN: u8 = 0x80;
+
+/// What a bin needs of its context's state `pStateIdx << 1 | valMPS`, in one word:
+///
+/// - bits 0 to 7, the context after an LPS, and bits 8 to 15, after an MPS (9.3.3.2.1.1), each
+///   with the bin decoded as [`BIN`];
+/// - bits 31 to 62, `rangeTabLPS` (Table 9-33): shifting the word left by `8 * qCodIRangeIdx`
+///   puts that range at [`ALIGN`].
+const STATES: [u64; 128] = states();
+
+const fn states() -> [u64; 128] {
+	let mut out = [0; 128];
+	let mut s = 0;
+	while s < 128 {
+		let (state, mps) = (s >> 1, s as u8 & 1);
+		// An LPS in state 0 swaps which symbol is most probable.
+		let flip = if state == 0 { 1 } else { 0 };
+		let after_mps = TRANS_MPS[state] << 1 | mps | (mps * BIN);
+		let after_lps = TRANS_LPS[state] << 1 | (mps ^ flip) | ((mps ^ 1) * BIN);
+		let ranges = u32::from_be_bytes(RANGE_LPS[state]);
+		out[s] = (ranges as u64) << (ALIGN - 24) | (after_mps as u64) << 8 | after_lps as u64;
+		s += 1;
+	}
+	out
+}
+
+/// The arithmetic decoding engine's registers over a slice's data, a value of their own so a
+/// loop over many bins can keep them out of memory.
+#[derive(Clone, Copy)]
+struct Arith<'a> {
+	/// The slice's RBSP, or as much of it as has arrived.
+	data: &'a [u8],
+	/// The byte of the data after the last one `bits` counts; past the data's end, zeros load.
+	pos: usize,
+	/// `codIOffset` at [`ALIGN`], then the stream's next bits.
+	value: u64,
+	/// How many of the bits below `codIOffset` count as loaded. Any past those are the stream's
+	/// too, or zero, so loading them again changes nothing.
+	bits: u32,
+	/// `codIRange` at [`ALIGN`], so its top bit is set between bins.
+	range: u64,
+}
+
+impl<'a> Arith<'a> {
+	/// (Re)starts the engine at byte `at` (9.3.1.2): `codIRange` 510 and `codIOffset` the next
+	/// 9 bits, which may not be 510 or 511.
+	fn start(data: &'a [u8], at: usize) -> Result<Self, Error> {
+		let engine = Self::at(data, 8 * at + 9, peek(data, at) >> ALIGN, 510);
+		if engine.value >= engine.range {
+			return Err(Error::Range);
+		}
+		Ok(engine)
+	}
+
+	/// The engine having consumed `consumed` bits of `data`, with `codIOffset` `offset` and
+	/// `codIRange` `range`.
+	fn at(data: &'a [u8], consumed: usize, offset: u64, range: u64) -> Self {
+		let skip = (consumed % 8) as u32;
+		Self {
+			data,
+			pos: consumed / 8 + 6,
+			value: offset << ALIGN | (peek(data, consumed / 8) << skip) >> (64 - ALIGN),
+			bits: 48 - skip,
+			range: range << ALIGN,
+		}
+	}
+
+	/// The stream bits consumed, counting `codIOffset`'s.
+	fn consumed(&self) -> usize {
+		self.pos * 8 - self.bits as usize
+	}
+
+	/// Tops up the stream bits below `codIOffset` to at least 48.
+	#[inline]
+	fn refill(&mut self) {
+		self.value |= peek(self.data, self.pos) >> (64 - ALIGN + self.bits);
+		let bytes = (ALIGN - self.bits) / 8;
+		self.pos += bytes as usize;
+		self.bits += 8 * bytes;
+	}
+
+	/// `DecodeDecision` (9.3.3.2.1) with the context whose state is `ctx`.
+	#[inline(always)]
+	fn decision(&mut self, ctx: &mut u8) -> bool {
+		// A renormalisation shifts in at most 6 bits, after an LPS of range 6.
+		if self.bits < 8 {
+			self.refill();
+		}
+		let state = STATES[usize::from(*ctx & !BIN)];
+		// Bits 7 and 6 of codIRange, times 8.
+		let q = (self.range >> (ALIGN + 3)) & 0x18;
+		let lps = (state << q) & (0xff << ALIGN);
+		let mps = self.range - lps;
+		// Whether a bin is the LPS is the data itself, which a branch predictor can't learn.
+		let (rest, is_mps) = self.value.overflowing_sub(mps);
+		let value = select_unpredictable(is_mps, self.value, rest);
+		let range = select_unpredictable(is_mps, mps, lps);
+		*ctx = select_unpredictable(is_mps, state >> 8, state) as u8;
+		let shift = range.leading_zeros();
+		self.range = range << shift;
+		self.value = value << shift;
+		self.bits -= shift;
+		*ctx & BIN != 0
+	}
+
+	/// `DecodeBypass` (9.3.3.2.3).
+	#[inline(always)]
+	fn bypass(&mut self) -> bool {
+		self.sign(1) < 0
+	}
+
+	/// `abs`, negated if a bypass bin is 1. A sign is a coin toss, which a branch would mispredict
+	/// every other time.
+	#[inline(always)]
+	fn sign(&mut self, abs: i32) -> i32 {
+		if self.bits < 8 {
+			self.refill();
+		}
+		// Doubling codIOffset would overflow the word, so halve codIRange first.
+		let half = self.range >> 1;
+		let (rest, zero) = self.value.overflowing_sub(half);
+		self.value = select_unpredictable(zero, self.value, rest) << 1;
+		self.bits -= 1;
+		select_unpredictable(zero, abs, -abs)
+	}
+
+	/// `DecodeTerminate` (9.3.3.2.4): after a 1, the last bit `codIOffset` took is the last the
+	/// engine reads.
+	fn terminate(&mut self) -> bool {
+		if self.bits < 8 {
+			self.refill();
+		}
+		self.range -= 2 << ALIGN;
+		if self.value >= self.range {
+			return true;
+		}
+		let shift = self.range.leading_zeros();
+		self.range <<= shift;
+		self.value <<= shift;
+		self.bits -= shift;
+		false
+	}
+
+	/// The k-th order Exp-Golomb suffix of a UEGk code, in bypass bins, refusing one past 2^16.
+	fn exp_golomb(&mut self, mut k: u32) -> Result<u32, Error> {
+		let mut value = 0u32;
+		while self.bypass() {
+			value += 1 << k;
+			k += 1;
+			if k > 16 {
+				return Err(Error::Range);
+			}
+		}
+		while k > 0 {
+			k -= 1;
+			value += u32::from(self.bypass()) << k;
+		}
+		Ok(value)
+	}
+}
+
+/// The 8 bytes of `data` from `pos`, zeros past its end.
+#[inline(always)]
+fn peek(data: &[u8], pos: usize) -> u64 {
+	match data.get(pos..).and_then(|rest| rest.first_chunk()) {
+		Some(bytes) => u64::from_be_bytes(*bytes),
+		None => peek_end(data, pos),
+	}
+}
+
+/// [`peek`] where fewer than 8 bytes remain.
+#[cold]
+fn peek_end(data: &[u8], pos: usize) -> u64 {
+	let rest = data.get(pos..).unwrap_or(&[]);
+	let mut bytes = [0; 8];
+	bytes[..rest.len()].copy_from_slice(rest);
+	u64::from_be_bytes(bytes)
+}
 
 /// The arithmetic decoder over one slice's data, with its context variables.
 pub struct Engine<'a> {
-	/// The slice's RBSP, or as much of it as has arrived.
-	data: &'a [u8],
-	s: State,
+	arith: Arith<'a>,
+	/// Each context's `pStateIdx << 1 | valMPS`, under its last bin as [`BIN`].
+	ctx: [u8; CONTEXTS],
 }
 
-/// What an [`Engine`] keeps between pieces of its slice's data: everything but the data.
+/// What an [`Engine`] keeps between pieces of its slice's data: everything but the data, and the
+/// bits loaded past those it consumed.
 #[derive(Clone)]
 pub struct State {
-	/// The next byte of the data to load; past its end, zeros load.
-	pos: usize,
-	/// `codIOffset` in the bits above the low `bits`, which hold the stream's next bits.
-	value: u64,
-	/// How many stream bits `value` holds beyond `codIOffset`.
-	bits: u32,
+	consumed: usize,
+	/// `codIOffset`.
+	offset: u64,
 	/// `codIRange`.
-	range: u32,
-	/// Each context's `pStateIdx << 1 | valMPS`.
+	range: u64,
 	ctx: [u8; CONTEXTS],
 }
 
@@ -104,84 +267,40 @@ impl<'a> Engine<'a> {
 				(((pre - 64) << 1) | 1) as u8
 			};
 		}
-		let mut engine = Self {
-			data,
-			s: State {
-				pos: at,
-				value: 0,
-				bits: 0,
-				range: 510,
-				ctx,
-			},
-		};
-		engine.start(at)?;
-		Ok(engine)
+		Ok(Self {
+			arith: Arith::start(data, at)?,
+			ctx,
+		})
 	}
 
-	/// Resumes an engine over `data`, which holds at least the bits `state` consumed.
-	///
-	/// The stream bits `state` had loaded past its data's end were zeros, so they load again
-	/// from `data`: what it decodes from here on depends only on the bits it consumes.
+	/// Resumes an engine over `data`, which holds at least the bits `state` consumed: what it
+	/// decodes from here on depends only on `data`, not on how much of it had arrived before.
 	pub fn resume(data: &'a [u8], state: State) -> Self {
-		let mut engine = Self { data, s: state };
-		let at = engine.consumed();
-		let offset = engine.s.value >> engine.s.bits;
-		engine.s.pos = at / 8;
-		let skip = (at % 8) as u32;
-		let byte = u64::from(engine.byte()) & (0xff >> skip);
-		engine.s.value = (offset << (8 - skip)) | byte;
-		engine.s.bits = 8 - skip;
-		engine.refill();
-		engine
+		Self {
+			arith: Arith::at(data, state.consumed, state.offset, state.range),
+			ctx: state.ctx,
+		}
 	}
 
 	/// What to [`resume`](Self::resume) from.
 	pub fn save(&self) -> State {
-		self.s.clone()
-	}
-
-	/// (Re)starts the engine at byte `at` (9.3.1.2): `codIRange` 510 and `codIOffset` the next
-	/// 9 bits, which may not be 510 or 511.
-	fn start(&mut self, at: usize) -> Result<(), Error> {
-		self.s.pos = at;
-		self.s.value = 0;
-		self.s.range = 510;
-		// Eight bytes hold the 9 bits of codIOffset and 55 more.
-		for _ in 0..8 {
-			self.s.value = (self.s.value << 8) | u64::from(self.byte());
-		}
-		self.s.bits = 55;
-		if self.s.value >> self.s.bits >= 510 {
-			return Err(Error::Range);
-		}
-		Ok(())
-	}
-
-	/// The next byte, or zero past the data.
-	fn byte(&mut self) -> u8 {
-		let byte = self.data.get(self.s.pos).copied().unwrap_or(0);
-		self.s.pos += 1;
-		byte
-	}
-
-	/// Tops up the stream bits below `codIOffset`, keeping all 64 bits in use.
-	#[inline]
-	fn refill(&mut self) {
-		while self.s.bits <= 47 {
-			self.s.value = (self.s.value << 8) | u64::from(self.byte());
-			self.s.bits += 8;
+		State {
+			consumed: self.arith.consumed(),
+			offset: self.arith.value >> ALIGN,
+			range: self.arith.range >> ALIGN,
+			ctx: self.ctx,
 		}
 	}
 
 	/// The stream bits consumed, counting `codIOffset`'s.
 	pub fn consumed(&self) -> usize {
-		self.s.pos * 8 - self.s.bits as usize
+		self.arith.consumed()
 	}
 
 	/// Fails once the engine has read past the slice's data, which it fills with zeros, so a
 	/// truncated slice stops at the macroblock that ran out instead of at its end.
 	pub fn check_eof(&self) -> Result<(), Error> {
-		if self.consumed() > self.data.len() * 8 {
+		if self.consumed() > self.arith.data.len() * 8 {
 			return Err(Error::Eof);
 		}
 		Ok(())
@@ -190,54 +309,18 @@ impl<'a> Engine<'a> {
 	/// `DecodeDecision` (9.3.3.2.1) with context `i`.
 	#[inline]
 	pub fn decision(&mut self, i: usize) -> bool {
-		// A renormalisation shifts in at most 6 bits, after an LPS of range 6.
-		if self.s.bits < 8 {
-			self.refill();
-		}
-		let s = self.s.ctx[i] as usize;
-		let lps = u32::from(RANGE_LPS[s >> 1][((self.s.range >> 6) & 3) as usize]);
-		let mps = self.s.range - lps;
-		let scaled = u64::from(mps) << self.s.bits;
-		// Whether a bin is the LPS is the data itself, which a branch predictor can't learn.
-		let is_lps = self.s.value >= scaled;
-		self.s.value = select_unpredictable(is_lps, self.s.value.wrapping_sub(scaled), self.s.value);
-		let range = select_unpredictable(is_lps, lps, mps);
-		self.s.ctx[i] = TRANSITIONS[s][usize::from(is_lps)];
-		let shift = range.leading_zeros() - 23;
-		self.s.range = range << shift;
-		self.s.bits -= shift;
-		(s & 1 != 0) ^ is_lps
+		self.arith.decision(&mut self.ctx[i])
 	}
 
 	/// `DecodeBypass` (9.3.3.2.3).
 	#[inline]
 	pub fn bypass(&mut self) -> bool {
-		if self.s.bits < 8 {
-			self.refill();
-		}
-		self.s.bits -= 1;
-		let scaled = u64::from(self.s.range) << self.s.bits;
-		let one = self.s.value >= scaled;
-		self.s.value = select_unpredictable(one, self.s.value.wrapping_sub(scaled), self.s.value);
-		one
+		self.arith.bypass()
 	}
 
-	/// `DecodeTerminate` (9.3.3.2.4): after a 1, the last bit `codIOffset` took is the last the
-	/// engine reads.
+	/// `DecodeTerminate` (9.3.3.2.4).
 	pub fn terminate(&mut self) -> bool {
-		if self.s.bits < 8 {
-			self.refill();
-		}
-		self.s.range -= 2;
-		let scaled = u64::from(self.s.range) << self.s.bits;
-		if self.s.value >= scaled {
-			return true;
-		}
-		if self.s.range < 256 {
-			self.s.range <<= 1;
-			self.s.bits -= 1;
-		}
-		false
+		self.arith.terminate()
 	}
 
 	/// Reads an `I_PCM` macroblock's samples after its `mb_type` terminated the engine: the
@@ -247,14 +330,15 @@ impl<'a> Engine<'a> {
 		let at = self.consumed();
 		let start = at.div_ceil(8);
 		if !at.is_multiple_of(8) {
-			let byte = self.data.get(at / 8).copied().ok_or(Error::Eof)?;
+			let byte = self.arith.data.get(at / 8).copied().ok_or(Error::Eof)?;
 			if byte & (0xff >> (at % 8)) != 0 {
 				return Err(Error::Range);
 			}
 		}
-		let bytes = self.data.get(start..start + 384).ok_or(Error::Eof)?;
+		let bytes = self.arith.data.get(start..start + 384).ok_or(Error::Eof)?;
 		samples.copy_from_slice(bytes);
-		self.start(start + 384)
+		self.arith = Arith::start(self.arith.data, start + 384)?;
+		Ok(())
 	}
 
 	/// Checks that `end_of_slice_flag`'s terminating bin read the RBSP's stop bit, or a bit
@@ -264,8 +348,9 @@ impl<'a> Engine<'a> {
 	/// arithmetic coder to a byte boundary, ending on the stop bit up to 7 bits later, which
 	/// FFmpeg and other decoders read past.
 	pub fn finish(&self) -> Result<(), Error> {
-		let last = self.data.iter().rposition(|&b| b != 0).ok_or(Error::NoStopBit)?;
-		let stop = last * 8 + 7 - self.data[last].trailing_zeros() as usize;
+		let data = self.arith.data;
+		let last = data.iter().rposition(|&b| b != 0).ok_or(Error::NoStopBit)?;
+		let stop = last * 8 + 7 - data[last].trailing_zeros() as usize;
 		// codIOffset alone takes 9 bits.
 		let consumed = self.consumed();
 		if consumed > stop + 1 || stop / 8 != (consumed - 1) / 8 {
@@ -411,30 +496,13 @@ impl<'a> Engine<'a> {
 		}
 		let mut abs = prefix;
 		if prefix == 9 {
-			abs += self.exp_golomb(3)?;
+			abs += self.arith.exp_golomb(3)?;
 		}
 		let v = if self.bypass() { -(abs as i32) } else { abs as i32 };
 		if !(MVD_MIN..=MVD_MAX).contains(&v) {
 			return Err(Error::Range);
 		}
 		Ok(v)
-	}
-
-	/// The k-th order Exp-Golomb suffix of a UEGk code, in bypass bins, refusing one past 2^16.
-	fn exp_golomb(&mut self, mut k: u32) -> Result<u32, Error> {
-		let mut value = 0u32;
-		while self.bypass() {
-			value += 1 << k;
-			k += 1;
-			if k > 16 {
-				return Err(Error::Range);
-			}
-		}
-		while k > 0 {
-			k -= 1;
-			value += u32::from(self.bypass()) << k;
-		}
-		Ok(value)
 	}
 
 	/// `mb_qp_delta` with first-bin increment `inc`: the U binarization of Table 9-3's mapping,
@@ -503,94 +571,114 @@ impl<'a> Engine<'a> {
 		if !self.decision(85 + CBF_OFFSET[c] + inc) {
 			return Ok(0);
 		}
-		let max = cat.max();
 		let (sig, last) = (105 + MAP_OFFSET[c], 166 + MAP_OFFSET[c]);
-		let positions = self.significance(max, |i| (sig + i, last + i));
-		self.levels(positions, 227 + LEVEL_OFFSET[c], cat == Cat::ChromaDc, coeff)
+		// A copy of the engine keeps its registers out of memory from bin to bin.
+		let mut arith = self.arith;
+		let mut found = Positions::<16>::new();
+		let (low, high) = self.ctx.split_at_mut(last);
+		let end = cat.max() - 1;
+		let contexts = low[sig..sig + end].iter_mut().zip(&mut high[..end]);
+		let ended = contexts.enumerate().any(|(i, (significant, last))| {
+			arith.decision(significant) && {
+				found.push(i);
+				arith.decision(last)
+			}
+		});
+		if !ended {
+			found.push(end);
+		}
+		self.arith = arith;
+		self.levels(&found, 227 + LEVEL_OFFSET[c], cat == Cat::ChromaDc, coeff)
 	}
 
 	/// Luma 8x8 residual, whose `coded_block_flag` is inferred to be 1 in 4:2:0 (7.3.5.3.3).
 	pub fn residual8x8(&mut self, coeff: &mut [i32; 64]) -> Result<(), Error> {
-		let positions = self.significance(64, |i| {
-			(TRANSFORM_8X8 + 3 + SIGNIFICANT_8X8[i], TRANSFORM_8X8 + 18 + LAST_8X8[i])
-		});
-		self.levels(positions, TRANSFORM_8X8 + 27, false, coeff)?;
+		let mut arith = self.arith;
+		let mut found = Positions::<64>::new();
+		let contexts: &mut [u8; 32] = self.ctx[TRANSFORM_8X8 + 3..]
+			.first_chunk_mut()
+			.expect("the 8x8 contexts");
+		let ended = SIGNIFICANT_8X8
+			.iter()
+			.zip(&LAST_8X8)
+			.enumerate()
+			.any(|(i, (&sig, &last))| {
+				arith.decision(&mut contexts[sig & 15]) && {
+					found.push(i);
+					arith.decision(&mut contexts[15 + (last & 15)])
+				}
+			});
+		if !ended {
+			found.push(63);
+		}
+		self.arith = arith;
+		self.levels(&found, TRANSFORM_8X8 + 27, false, coeff)?;
 		Ok(())
 	}
 
-	/// Bits marking the significant scan positions (9.3.3.1.3).
-	fn significance(&mut self, size: usize, contexts: impl Fn(usize) -> (usize, usize)) -> u64 {
-		let mut positions = 0;
-		for i in 0..size - 1 {
-			let (sig, last) = contexts(i);
-			if self.decision(sig) {
-				positions |= 1 << i;
-				if self.decision(last) {
-					return positions;
-				}
-			}
-		}
-		positions | (1 << (size - 1))
-	}
-
-	/// Reads the levels in reverse scan order (9.3.3.1.3).
-	fn levels(&mut self, mut positions: u64, base: usize, chroma_dc: bool, coeff: &mut [i32]) -> Result<u8, Error> {
-		let (mut eq1, mut gt1) = (0usize, 0usize);
-		while positions != 0 {
-			let pos = 63 - positions.leading_zeros() as usize;
-			positions ^= 1 << pos;
-			let first = base + if gt1 != 0 { 0 } else { (1 + eq1).min(4) };
+	/// Reads the levels at the significant positions in reverse scan order (9.3.3.1.3), returning
+	/// how many.
+	#[inline(always)]
+	fn levels<const N: usize>(
+		&mut self,
+		found: &Positions<N>,
+		base: usize,
+		chroma_dc: bool,
+		coeff: &mut [i32; N],
+	) -> Result<u8, Error> {
+		let ctx: &mut [u8; 10] = self.ctx[base..].first_chunk_mut().expect("ten level contexts");
+		let mut arith = self.arith;
+		// The context of a level's first bin, 0 once one was over 1, and of the rest of its bins,
+		// which for chroma DC stop one short, before chroma AC's.
+		let (mut first, mut rest) = (1usize, 5usize);
+		let limit = 9 - usize::from(chroma_dc);
+		for &at in found.at[..found.count].iter().rev() {
 			let mut abs = 1u32;
-			if self.decision(first) {
-				// Chroma DC's contexts stop one short, before chroma AC's (9.3.3.1.3).
-				let ctx = base + 5 + gt1.min(4 - usize::from(chroma_dc));
-				let mut prefix = 1;
-				while prefix < 14 && self.decision(ctx) {
-					prefix += 1;
+			if arith.decision(&mut ctx[first]) {
+				abs = 2;
+				while abs < 15 && arith.decision(&mut ctx[rest]) {
+					abs += 1;
 				}
-				abs += prefix;
-				if prefix == 14 {
-					abs += self.exp_golomb(0)?;
+				if abs == 15 {
+					// A call on a copy: one on `arith` itself would pin it to memory for the whole loop.
+					let mut suffix = arith;
+					abs += suffix.exp_golomb(0)?;
+					arith = suffix;
 				}
-				if abs > MAX_LEVEL {
-					return Err(Error::Range);
-				}
-				gt1 += 1;
-			} else {
-				eq1 += 1;
+				first = 0;
+				rest = (rest + 1).min(limit);
+			} else if first != 0 {
+				first = (first + 1).min(4);
 			}
-			let negative = self.bypass();
-			if !negative && abs == MAX_LEVEL {
+			let level = arith.sign(abs as i32);
+			if !(-MAX_LEVEL..MAX_LEVEL).contains(&level) {
 				return Err(Error::Range);
 			}
-			coeff[pos] = if negative { -(abs as i32) } else { abs as i32 };
+			coeff[usize::from(at) % N] = level;
 		}
-		Ok((eq1 + gt1) as u8)
+		self.arith = arith;
+		Ok(found.count as u8)
+	}
+}
+
+/// The significant positions of a block of `N` coefficients, a power of two, in scan order.
+struct Positions<const N: usize> {
+	at: [u8; N],
+	count: usize,
+}
+
+impl<const N: usize> Positions<N> {
+	fn new() -> Self {
+		Self { at: [0; N], count: 0 }
+	}
+
+	#[inline(always)]
+	fn push(&mut self, position: usize) {
+		// Each position comes once, so the remainder only spares a bounds check.
+		self.at[self.count % N] = position as u8;
+		self.count += 1;
 	}
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// A stream of 0xff bytes is no valid start, as codIOffset would be 511.
-	#[test]
-	fn start_refuses_full_offset() {
-		assert!(Engine::new(&[0xff; 4], 0, 0, 26, false).is_err());
-		assert!(Engine::new(&[0x00; 4], 0, 0, 26, false).is_ok());
-	}
-
-	/// The engine fails once it has read a bit past the data, though it reads on in zeros.
-	#[test]
-	fn check_eof() {
-		// codIOffset takes 9 of the 16 bits.
-		let mut engine = Engine::new(&[0; 2], 0, 0, 26, false).unwrap();
-		for _ in 0..7 {
-			assert_eq!(engine.check_eof(), Ok(()));
-			engine.bypass();
-		}
-		assert_eq!(engine.check_eof(), Ok(()));
-		engine.bypass();
-		assert_eq!(engine.check_eof(), Err(Error::Eof));
-	}
-}
+mod test;

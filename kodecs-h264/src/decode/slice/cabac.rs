@@ -322,9 +322,8 @@ impl Slice<'_> {
 				} else {
 					around.b.map_or(missing, |n| usize::from(mbs.total[n][12 + x] > 0))
 				};
-				block = [0; 16];
-				mb.total[at] = e.residual(cat, left + 2 * top, &mut block)?;
-				mb.luma[blk] = block;
+				mb.luma[blk] = [0; 16];
+				mb.total[at] = e.residual(cat, left + 2 * top, &mut mb.luma[blk])?;
 			}
 		}
 
@@ -361,9 +360,8 @@ impl Slice<'_> {
 						.b
 						.map_or(missing, |n| usize::from(mbs.total[n][base + 2 + x] > 0))
 				};
-				block = [0; 16];
-				mb.total[base + blk] = e.residual(Cat::ChromaAc, left + 2 * top, &mut block)?;
-				mb.chroma_ac[c][blk] = block;
+				mb.chroma_ac[c][blk] = [0; 16];
+				mb.total[base + blk] = e.residual(Cat::ChromaAc, left + 2 * top, &mut mb.chroma_ac[c][blk])?;
 			}
 		}
 		Ok(())
