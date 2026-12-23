@@ -1,18 +1,12 @@
-use std::os::unix::{io::RawFd, prelude::*, process::ExitStatusExt};
-use std::process::Command;
+use std::{
+	os::unix::{net::UnixStream, process::ExitStatusExt},
+	process::Command,
+	rc::Rc,
+};
 
-use super::LoopRc;
-use crate::spa::support::system::IoFlags;
+use crate::{main_loop::MainLoopRc, spa::support::system::IoFlags};
 
 const CHILD: &str = "KODECS_PIPEWIRE_SOURCE_ABORT_CHILD";
-
-struct BadFd;
-
-impl AsRawFd for BadFd {
-	fn as_raw_fd(&self) -> RawFd {
-		-1
-	}
-}
 
 /// A source libpipewire cannot create aborts the process with its errno instead of returning
 /// into a loop libpipewire left corrupt.
@@ -22,8 +16,11 @@ fn failed_source_aborts_with_errno() {
 	if std::env::var_os(CHILD).is_some() {
 		crate::loader::load_test();
 		crate::init();
-		let loop_ = LoopRc::new(None).unwrap();
-		let _source = loop_.add_io(BadFd, IoFlags::IN, |_| ());
+		let mainloop = MainLoopRc::new(None).unwrap();
+		// epoll refuses a descriptor it already polls.
+		let io = Rc::new(UnixStream::pair().unwrap().0);
+		let _first = mainloop.loop_().add_io(io.clone(), IoFlags::IN, |_| ());
+		let _second = mainloop.loop_().add_io(io, IoFlags::IN, |_| ());
 		// Reaching here means the failure was not caught; exit cleanly so the parent fails.
 		std::process::exit(0);
 	}
@@ -36,7 +33,7 @@ fn failed_source_aborts_with_errno() {
 	let stderr = String::from_utf8_lossy(&output.stderr);
 	assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
 	assert!(
-		stderr.contains(&std::io::Error::from_raw_os_error(libc::EBADF).to_string()),
+		stderr.contains(&std::io::Error::from_raw_os_error(libc::EEXIST).to_string()),
 		"{stderr}"
 	);
 }

@@ -93,9 +93,7 @@ impl<T: 'static> Receiver<T> {
 	where
 		F: Fn(T) + 'static,
 	{
-		let channel = self.channel.clone();
-		// The receiver the source drops before keeps the eventfd open.
-		let iosource = loop_.add_io(self.channel.wakeup.as_raw_fd(), IoFlags::IN, move |_| {
+		let iosource = loop_.add_io(self.channel.clone(), IoFlags::IN, move |channel| {
 			// Reset the wakeup before draining, so a send racing the drain signals again.
 			channel.reset();
 			let messages = std::mem::take(&mut channel.lock().queue);
@@ -128,8 +126,7 @@ pub struct AttachedReceiver<'l, T>
 where
 	T: 'static,
 {
-	// Dropped before the receiver, whose channel owns the fd the source polls.
-	_source: IoSource<'l, RawFd>,
+	_source: IoSource<'l, Arc<Channel<T>>>,
 	receiver: Receiver<T>,
 }
 
@@ -192,6 +189,12 @@ struct State<T> {
 	queue: VecDeque<T>,
 	/// Set once the [`Receiver`] drops, so senders stop queueing messages nobody delivers.
 	closed: bool,
+}
+
+impl<T> AsFd for Channel<T> {
+	fn as_fd(&self) -> BorrowedFd<'_> {
+		self.wakeup.as_fd()
+	}
 }
 
 impl<T> Channel<T> {

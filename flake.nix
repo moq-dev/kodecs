@@ -37,6 +37,9 @@
       url = "github:kixel-ai/swole/59ad9a247c05bc5c10a766123898c0309d977a58";
       inputs.flake-utils.follows = "flake-utils";
     };
+    # NixOS 24.05 for its libpipewire 1.0, the oldest still in long-term distributions such as
+    # Ubuntu 24.04. Only the .#pipewire-1_0 shell fetches it.
+    nixpkgs-24_05.url = "github:NixOS/nixpkgs/nixos-24.05";
   };
 
   outputs =
@@ -46,6 +49,7 @@
       rust-overlay,
       quest,
       swole,
+      nixpkgs-24_05,
       ...
     }:
     flake-utils.lib.eachDefaultSystem (
@@ -204,6 +208,15 @@
             fi
           '';
         };
+
+        # `just pipewire-1_0`: the dev shell, with kodecs-pipewire's tests loading libpipewire 1.0.
+        devShells.pipewire-1_0 = (dev-shell [ ]).overrideAttrs (old: {
+          env = old.env // {
+            KODECS_LIBPIPEWIRE = "${
+              pkgs.lib.getLib nixpkgs-24_05.legacyPackages.${system}.pipewire
+            }/lib/libpipewire-0.3.so.0";
+          };
+        });
 
         # `just verify`'s Verus, on its own pinned toolchain (nix/verus.nix), so the
         # default shell never fetches it. Verus releases only for Linux; elsewhere the

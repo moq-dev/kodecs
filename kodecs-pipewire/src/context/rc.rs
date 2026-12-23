@@ -23,7 +23,7 @@ struct ContextRcInner {
 	// Store the loop here, so that the loop is not dropped before the context,
 	// which may lead to undefined behaviour. Rusts drop order of struct fields
 	// (from top to bottom) ensures that this is always destroyed _after_ the context.
-	_loop: Box<dyn AsRef<Loop>>,
+	loop_: Box<dyn AsRef<Loop>>,
 }
 
 impl fmt::Debug for ContextRcInner {
@@ -57,12 +57,17 @@ impl ContextRc {
 			let context: ContextBox<'static> = ContextBox::from_raw(raw);
 
 			Ok(ContextRc {
-				inner: Rc::new(ContextRcInner { context, _loop: loop_ }),
+				inner: Rc::new(ContextRcInner { context, loop_ }),
 			})
 		}
 	}
 
 	// TODO: from_raw()
+
+	/// The loop this context runs on.
+	pub(crate) fn loop_(&self) -> &Loop {
+		(*self.inner.loop_).as_ref()
+	}
 
 	/// Make a weak reference that does not keep the object alive.
 	pub fn downgrade(&self) -> ContextWeak {

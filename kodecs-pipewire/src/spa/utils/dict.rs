@@ -28,8 +28,8 @@ impl DictRef {
 
 	/// An iterator over all key-value pairs as `(&CStr, &CStr)` tuples.
 	///
-	/// Use [`iter`](Self::iter) to iterate over all valid utf-8 pairs as (&str, &str) tuples instead.
-	pub fn iter_cstr(&self) -> CIter<'_> {
+	/// Unlike [`iter`](Self::iter), it yields pairs that are not valid UTF-8.
+	fn iter_cstr(&self) -> CIter<'_> {
 		CIter {
 			items: self.items(),
 			_phantom: PhantomData,
@@ -85,9 +85,6 @@ impl DictRef {
 	/// Get the value associated with the provided key.
 	///
 	/// If the dict does not contain the key or the value is NULL or non-utf8, `None` is returned.
-	/// Use [`iter_cstr`] if you need a non-utf8 key or value.
-	///
-	/// [`iter_cstr`]: #method.iter_cstr
 	pub fn get(&self, key: &str) -> Option<&str> {
 		self.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
 	}
@@ -155,7 +152,7 @@ impl<'a> Iterator for Present<'a> {
 
 /// Iterator on a dictionary's keys and values exposed as [`CStr`].
 #[derive(Clone)]
-pub struct CIter<'a> {
+struct CIter<'a> {
 	items: &'a [crate::spa::sys::spa_dict_item],
 	_phantom: PhantomData<&'a str>,
 }

@@ -12,12 +12,7 @@ use crate::{
 	loop_::{IsLoopRc, Loop},
 };
 
-use super::{MainLoop, MainLoopBox};
-
-#[derive(Debug)]
-struct MainLoopRcInner {
-	main_loop: MainLoopBox,
-}
+use super::MainLoop;
 
 /// Reference counting smart pointer providing shared ownership of a PipeWire [main loop](super).
 ///
@@ -26,18 +21,18 @@ struct MainLoopRcInner {
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Debug, Clone)]
 pub struct MainLoopRc {
-	inner: Rc<MainLoopRcInner>,
+	inner: Rc<MainLoop>,
 }
 
 impl MainLoopRc {
-	/// Initialize PipeWire and create the loop without running it.
+	/// Initialize PipeWire and create a loop this thread owns, without running it.
 	/// Returns [`Error::Load`] if the library is unavailable or [`Error::CreationFailed`]
 	/// if PipeWire cannot construct the loop.
 	pub fn new(properties: Option<&crate::spa::utils::dict::DictRef>) -> Result<Self, Error> {
-		let main_loop = MainLoopBox::new(properties)?;
+		let main_loop = MainLoop::new(properties)?;
 
 		Ok(Self {
-			inner: Rc::new(MainLoopRcInner { main_loop }),
+			inner: Rc::new(main_loop),
 		})
 	}
 
@@ -47,11 +42,12 @@ impl MainLoopRc {
 	/// The provided pointer must point to a valid, well aligned [`pw_main_loop`](`crate::sys::pw_main_loop`).
 	///
 	/// The raw loop should not be manually destroyed or moved, as the new [`MainLoopRc`] takes ownership of it.
+	/// This thread enters the loop until the last [`MainLoopRc`] drops, so no other thread may.
 	/// It stays the caller's when this fails with [`Error::CreationFailed`] because it has no loop.
 	pub unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_main_loop>) -> Result<Self, Error> {
-		let main_loop = unsafe { MainLoopBox::from_raw(ptr) }?;
+		let main_loop = unsafe { MainLoop::from_raw(ptr) }?;
 		Ok(Self {
-			inner: Rc::new(MainLoopRcInner { main_loop }),
+			inner: Rc::new(main_loop),
 		})
 	}
 
@@ -70,7 +66,7 @@ impl std::ops::Deref for MainLoopRc {
 	type Target = MainLoop;
 
 	fn deref(&self) -> &Self::Target {
-		self.inner.main_loop.deref()
+		&self.inner
 	}
 }
 
@@ -90,7 +86,7 @@ impl std::convert::AsRef<Loop> for MainLoopRc {
 ///
 /// The main loop can be accessed by calling [`upgrade`](Self::upgrade).
 pub struct MainLoopWeak {
-	weak: Weak<MainLoopRcInner>,
+	weak: Weak<MainLoop>,
 }
 
 impl MainLoopWeak {

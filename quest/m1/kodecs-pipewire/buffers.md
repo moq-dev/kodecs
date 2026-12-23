@@ -32,7 +32,3 @@ title.
 ## Hosts
 
 - linux
-
-## Related
-
-- [Loop](/quest/m1/kodecs-pipewire/loop.md) - which thread requeues a lease

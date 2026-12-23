@@ -8,8 +8,9 @@
 A trimmed fork of [`pipewire-rs`](https://gitlab.freedesktop.org/pipewire/pipewire-rs) 0.10
 that needs no PipeWire headers, `pkg-config`, or C compiler to build and links no
 PipeWire library. Call [`load`] at setup to open `libpipewire-0.3.so.0`; once it succeeds,
-the API follows upstream's, minus its `thread_loop` module, lifetime-bound `*Box` owners
-(apart from `PropertiesBox`), and `PropertiesBox`'s `FromIterator` and `Extend`, with lossy
+the API follows upstream's, minus its `thread_loop` and `constants` modules, `LoopRc`, idle and
+event sources, `deinit`, `*_cstr` variants, lifetime-bound `*Box` owners (apart from
+`PropertiesBox`), and `PropertiesBox`'s `FromIterator` and `Extend`, with lossy
 `Cow<str>` daemon strings in `core::Info` and `node::NodeState::Error`, and with
 [`Error::InteriorNul`] or `None` in place of upstream's panics on NUL bytes in strings and
 NULL chunks, and with saturated loop timeouts and timer durations, skipped NULL info events,
@@ -41,13 +42,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+A main loop belongs to the thread that created it until it drops, so every callback runs there,
+even one PipeWire's data thread asks for while the loop is not running.
+
 Objects are not [`Send`]; drive a [`main_loop::MainLoop`] on its own thread and talk to
 it through a [`channel`].
 
 ## Callbacks and blocking
 
-[`main_loop::MainLoop::run`] blocks until quit. Use [`loop_::Loop::iterate`] for a bounded
-wait. Requests such as [`core::Core::sync`] return before the reply. Keep driving the
+[`main_loop::MainLoop::run`] blocks until quit, returning at once if the quit came first. Use
+[`loop_::Loop::iterate`] for a bounded wait, or [`core::CoreRc::roundtrip`] to wait for the
+daemon to answer. Requests such as [`core::Core::sync`] return before the reply. Keep driving the
 loop to receive events, including errors reported later by the server.
 
 Keep the listener returned by `register`. Dropping it stops future callbacks, even if
@@ -79,7 +84,6 @@ properties dictionary.
 
 pub mod buffer;
 pub mod channel;
-pub mod constants;
 pub mod context;
 pub mod core;
 #[cfg(any(test, feature = "fuzz"))]
@@ -159,20 +163,6 @@ static INITIALIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub fn init() {
 	if let Ok(api) = loader::api() {
 		INITIALIZED.get_or_init(|| unsafe { api.pw_init(std::ptr::null_mut(), std::ptr::null_mut()) });
-	}
-}
-
-/// Deinitialize PipeWire, a no-op unless [`init`] initialized it.
-///
-/// First destroys what owners dropped inside callbacks left for the next loop iteration.
-///
-/// # Safety
-/// Call at most once per process, outside every callback, once no PipeWire threads run and
-/// every PipeWire handle is dropped.
-pub unsafe fn deinit() {
-	teardown::drain();
-	if INITIALIZED.get().is_some() {
-		unsafe { loaded().pw_deinit() }
 	}
 }
 

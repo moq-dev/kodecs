@@ -19,6 +19,16 @@ pub enum Error {
 	UnsupportedFlags,
 	/// A string argument contains a NUL byte, which C strings cannot hold.
 	InteriorNul,
+	/// The daemon did not answer in time.
+	Timeout,
+	/// The daemon reported an error on the core, such as a lost connection.
+	#[non_exhaustive]
+	Core {
+		/// The daemon's result code, normally a negative errno.
+		res: i32,
+		/// The daemon's description of the error.
+		message: String,
+	},
 }
 
 impl std::error::Error for Error {
@@ -31,6 +41,8 @@ impl std::error::Error for Error {
 			Self::SpaError(error) => Some(error),
 			Self::UnsupportedFlags => None,
 			Self::InteriorNul => None,
+			Self::Timeout => None,
+			Self::Core { .. } => None,
 		}
 	}
 }
@@ -46,6 +58,8 @@ impl std::fmt::Display for Error {
 			Self::SpaError(_) => f.write_str("PipeWire or system call failed"),
 			Self::UnsupportedFlags => f.write_str("Unsupported stream flags"),
 			Self::InteriorNul => f.write_str("String contains a NUL byte"),
+			Self::Timeout => f.write_str("PipeWire did not answer in time"),
+			Self::Core { res, message } => write!(f, "PipeWire reported an error: {message} ({res})"),
 		}
 	}
 }

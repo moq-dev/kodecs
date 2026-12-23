@@ -998,8 +998,6 @@ pub(crate) struct Symbols {
 	) -> *mut pw_core,
 	pub pw_core_disconnect: unsafe extern "C" fn(core: *mut pw_core) -> ::std::os::raw::c_int,
 	pub pw_core_get_context: unsafe extern "C" fn(core: *mut pw_core) -> *mut pw_context,
-	pub pw_loop_new: unsafe extern "C" fn(props: *const spa_dict) -> *mut pw_loop,
-	pub pw_loop_destroy: unsafe extern "C" fn(loop_: *mut pw_loop),
 	pub pw_context_new: unsafe extern "C" fn(
 		main_loop: *mut pw_loop,
 		props: *mut pw_properties,
@@ -1025,8 +1023,6 @@ pub(crate) struct Symbols {
 	pub pw_main_loop_new: unsafe extern "C" fn(props: *const spa_dict) -> *mut pw_main_loop,
 	pub pw_main_loop_get_loop: unsafe extern "C" fn(loop_: *mut pw_main_loop) -> *mut pw_loop,
 	pub pw_main_loop_destroy: unsafe extern "C" fn(loop_: *mut pw_main_loop),
-	pub pw_main_loop_run: unsafe extern "C" fn(loop_: *mut pw_main_loop) -> ::std::os::raw::c_int,
-	pub pw_main_loop_quit: unsafe extern "C" fn(loop_: *mut pw_main_loop) -> ::std::os::raw::c_int,
 	pub pw_stream_new: unsafe extern "C" fn(
 		core: *mut pw_core,
 		name: *const ::std::os::raw::c_char,
@@ -1082,7 +1078,6 @@ pub(crate) struct Symbols {
 	pub pw_stream_is_driving: unsafe extern "C" fn(stream: *mut pw_stream) -> bool,
 	pub pw_stream_trigger_process: unsafe extern "C" fn(stream: *mut pw_stream) -> ::std::os::raw::c_int,
 	pub pw_init: unsafe extern "C" fn(argc: *mut ::std::os::raw::c_int, argv: *mut *mut *mut ::std::os::raw::c_char),
-	pub pw_deinit: unsafe extern "C" fn(),
 }
 impl Symbols {
 	pub(crate) unsafe fn from_library<L>(library: L) -> Result<Self, ::libloading::Error>
@@ -1100,8 +1095,6 @@ impl Symbols {
 		let pw_context_connect_fd = unsafe { __library.get(b"pw_context_connect_fd\0") }.map(|sym| *sym)?;
 		let pw_core_disconnect = unsafe { __library.get(b"pw_core_disconnect\0") }.map(|sym| *sym)?;
 		let pw_core_get_context = unsafe { __library.get(b"pw_core_get_context\0") }.map(|sym| *sym)?;
-		let pw_loop_new = unsafe { __library.get(b"pw_loop_new\0") }.map(|sym| *sym)?;
-		let pw_loop_destroy = unsafe { __library.get(b"pw_loop_destroy\0") }.map(|sym| *sym)?;
 		let pw_context_new = unsafe { __library.get(b"pw_context_new\0") }.map(|sym| *sym)?;
 		let pw_context_destroy = unsafe { __library.get(b"pw_context_destroy\0") }.map(|sym| *sym)?;
 		let pw_context_get_properties = unsafe { __library.get(b"pw_context_get_properties\0") }.map(|sym| *sym)?;
@@ -1117,8 +1110,6 @@ impl Symbols {
 		let pw_main_loop_new = unsafe { __library.get(b"pw_main_loop_new\0") }.map(|sym| *sym)?;
 		let pw_main_loop_get_loop = unsafe { __library.get(b"pw_main_loop_get_loop\0") }.map(|sym| *sym)?;
 		let pw_main_loop_destroy = unsafe { __library.get(b"pw_main_loop_destroy\0") }.map(|sym| *sym)?;
-		let pw_main_loop_run = unsafe { __library.get(b"pw_main_loop_run\0") }.map(|sym| *sym)?;
-		let pw_main_loop_quit = unsafe { __library.get(b"pw_main_loop_quit\0") }.map(|sym| *sym)?;
 		let pw_stream_new = unsafe { __library.get(b"pw_stream_new\0") }.map(|sym| *sym)?;
 		let pw_stream_destroy = unsafe { __library.get(b"pw_stream_destroy\0") }.map(|sym| *sym)?;
 		let pw_stream_add_listener = unsafe { __library.get(b"pw_stream_add_listener\0") }.map(|sym| *sym)?;
@@ -1140,7 +1131,6 @@ impl Symbols {
 		let pw_stream_is_driving = unsafe { __library.get(b"pw_stream_is_driving\0") }.map(|sym| *sym)?;
 		let pw_stream_trigger_process = unsafe { __library.get(b"pw_stream_trigger_process\0") }.map(|sym| *sym)?;
 		let pw_init = unsafe { __library.get(b"pw_init\0") }.map(|sym| *sym)?;
-		let pw_deinit = unsafe { __library.get(b"pw_deinit\0") }.map(|sym| *sym)?;
 		Ok(Symbols {
 			__library,
 			pw_properties_new_dict,
@@ -1153,8 +1143,6 @@ impl Symbols {
 			pw_context_connect_fd,
 			pw_core_disconnect,
 			pw_core_get_context,
-			pw_loop_new,
-			pw_loop_destroy,
 			pw_context_new,
 			pw_context_destroy,
 			pw_context_get_properties,
@@ -1169,8 +1157,6 @@ impl Symbols {
 			pw_main_loop_new,
 			pw_main_loop_get_loop,
 			pw_main_loop_destroy,
-			pw_main_loop_run,
-			pw_main_loop_quit,
 			pw_stream_new,
 			pw_stream_destroy,
 			pw_stream_add_listener,
@@ -1192,7 +1178,6 @@ impl Symbols {
 			pw_stream_is_driving,
 			pw_stream_trigger_process,
 			pw_init,
-			pw_deinit,
 		})
 	}
 	pub unsafe fn pw_properties_new_dict(&self, dict: *const spa_dict) -> *mut pw_properties {
@@ -1244,12 +1229,6 @@ impl Symbols {
 	}
 	pub unsafe fn pw_core_get_context(&self, core: *mut pw_core) -> *mut pw_context {
 		unsafe { (self.pw_core_get_context)(core) }
-	}
-	pub unsafe fn pw_loop_new(&self, props: *const spa_dict) -> *mut pw_loop {
-		unsafe { (self.pw_loop_new)(props) }
-	}
-	pub unsafe fn pw_loop_destroy(&self, loop_: *mut pw_loop) {
-		unsafe { (self.pw_loop_destroy)(loop_) }
 	}
 	pub unsafe fn pw_context_new(
 		&self,
@@ -1307,12 +1286,6 @@ impl Symbols {
 	}
 	pub unsafe fn pw_main_loop_destroy(&self, loop_: *mut pw_main_loop) {
 		unsafe { (self.pw_main_loop_destroy)(loop_) }
-	}
-	pub unsafe fn pw_main_loop_run(&self, loop_: *mut pw_main_loop) -> ::std::os::raw::c_int {
-		unsafe { (self.pw_main_loop_run)(loop_) }
-	}
-	pub unsafe fn pw_main_loop_quit(&self, loop_: *mut pw_main_loop) -> ::std::os::raw::c_int {
-		unsafe { (self.pw_main_loop_quit)(loop_) }
 	}
 	pub unsafe fn pw_stream_new(
 		&self,
@@ -1407,8 +1380,5 @@ impl Symbols {
 	}
 	pub unsafe fn pw_init(&self, argc: *mut ::std::os::raw::c_int, argv: *mut *mut *mut ::std::os::raw::c_char) {
 		unsafe { (self.pw_init)(argc, argv) }
-	}
-	pub unsafe fn pw_deinit(&self) {
-		unsafe { (self.pw_deinit)() }
 	}
 }

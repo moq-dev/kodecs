@@ -2,21 +2,24 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-	ffi::{CStr, CString},
+	cell::RefCell,
+	ffi::CString,
 	ops::Deref,
 	ptr,
 	rc::{Rc, Weak},
+	time::{Duration, Instant},
 };
 
 use crate::spa::spa_interface_call_method;
 
 use crate::{
 	Error,
+	loop_::Timeout,
 	proxy::{Proxy, ProxyT},
 	registry::RegistryRc,
 };
 
-use super::{Core, CoreBox};
+use super::{Core, CoreBox, PW_ID_CORE};
 
 #[derive(Debug)]
 struct CoreRcInner {
@@ -24,7 +27,7 @@ struct CoreRcInner {
 	// Store the context here, so that the context is not dropped before the core,
 	// which may lead to undefined behaviour. Rusts drop order of struct fields
 	// (from top to bottom) ensures that this is always destroyed _after_ the core.
-	_context: crate::context::ContextRc,
+	context: crate::context::ContextRc,
 }
 
 /// Reference counting smart pointer providing shared ownership of a PipeWire [core](super).
@@ -46,10 +49,7 @@ impl CoreRc {
 		let core = unsafe { CoreBox::from_raw(ptr) };
 
 		Self {
-			inner: Rc::new(CoreRcInner {
-				core,
-				_context: context,
-			}),
+			inner: Rc::new(CoreRcInner { core, context }),
 		}
 	}
 
@@ -79,19 +79,7 @@ impl CoreRc {
 		factory_name: &str,
 		properties: &impl AsRef<crate::spa::utils::dict::DictRef>,
 	) -> Result<P, Error> {
-		self.create_object_cstr(&CString::new(factory_name)?, properties)
-	}
-
-	/// Like [`create_object`](Self::create_object) with a C factory name. Returns a proxy without
-	/// waiting for the server, or an error for an invalid interface name, failed creation or type mismatch.
-	///
-	/// # Panics
-	/// Panics if a custom `P` supplies an unknown interface with no client version.
-	pub fn create_object_cstr<P: ProxyT>(
-		&self,
-		factory_name: &CStr,
-		properties: &impl AsRef<crate::spa::utils::dict::DictRef>,
-	) -> Result<P, Error> {
+		let factory_name = CString::new(factory_name)?;
 		let type_ = P::type_();
 		let type_str = CString::new(type_.to_string())?;
 
@@ -112,6 +100,65 @@ impl CoreRc {
 
 		// SAFETY: this core made the new proxy, which nothing else owns.
 		unsafe { Proxy::new(ptr, self.clone()) }.downcast().map_err(|(_, e)| e)
+	}
+
+	/// Run the loop until the daemon has answered every request sent on this core before this one.
+	///
+	/// Other callbacks run meanwhile. A [`quit`](crate::main_loop::MainLoop::quit) one of them
+	/// makes does not end the wait, but ends the next
+	/// [`run`](crate::main_loop::MainLoop::run) or the one this was called inside.
+	///
+	/// # Errors
+	/// - [`Error::Core`] if the daemon reports an error on the core first
+	/// - [`Error::Timeout`] if it does not answer within `timeout`
+	/// - [`Error::SpaError`] if the request cannot be sent or the loop cannot be polled
+	///
+	/// # Panics
+	/// While this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer), which events could unmap.
+	pub fn roundtrip(&self, timeout: Duration) -> Result<(), Error> {
+		crate::buffer::assert_none_dequeued("run a loop");
+		let start = Instant::now();
+		let outcome = Rc::new(RefCell::new(None));
+		let pending = self.sync(0)?;
+		let _listener = self
+			.add_listener_local()
+			.done({
+				let outcome = outcome.clone();
+				move |id, seq| {
+					if id == PW_ID_CORE && seq == pending {
+						outcome.borrow_mut().get_or_insert(Ok(()));
+					}
+				}
+			})
+			.error({
+				let outcome = outcome.clone();
+				move |id, _, res, message| {
+					if id == PW_ID_CORE {
+						outcome.borrow_mut().get_or_insert_with(|| {
+							Err(Error::Core {
+								res,
+								message: message.to_owned(),
+							})
+						});
+					}
+				}
+			})
+			.register();
+		loop {
+			let left = timeout.saturating_sub(start.elapsed());
+			let wait = match left.is_zero() {
+				true => Timeout::None,
+				// The loop truncates to whole milliseconds, so a shorter wait would spin.
+				false => Timeout::Finite(left.max(Duration::from_millis(1))),
+			};
+			self.inner.context.loop_().iterate(wait)?;
+			if let Some(outcome) = outcome.take() {
+				return outcome;
+			}
+			if left.is_zero() {
+				return Err(Error::Timeout);
+			}
+		}
 	}
 
 	/// Make a weak reference that does not keep the object alive.

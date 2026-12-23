@@ -54,29 +54,18 @@ impl Metadata {
 		let key = CString::new(key)?;
 		let type_ = type_.map(CString::new).transpose()?;
 		let value = value.map(CString::new).transpose()?;
-		self.set_property_cstr(subject, &key, type_.as_deref(), value.as_deref());
-		Ok(())
-	}
-
-	/// Request a property update, or remove the key with `value = None`.
-	/// Does not wait for the server or report the method status.
-	///
-	/// # Permissions
-	/// Requires [`W`](crate::permissions::PermissionFlags::W) and
-	/// [`X`](crate::permissions::PermissionFlags::X) on the metadata.
-	/// Also requires [`M`](crate::permissions::PermissionFlags::M) on the `subject` global.
-	pub fn set_property_cstr(&self, subject: u32, key: &CStr, type_: Option<&CStr>, value: Option<&CStr>) {
 		unsafe {
 			crate::spa::spa_interface_call_method!(
 				self.proxy.as_ptr(),
 				crate::sys::pw_metadata_methods,
 				set_property,
 				subject,
-				key.as_ptr() as *const _,
-				type_.map_or_else(ptr::null, CStr::as_ptr) as *const _,
-				value.map_or_else(ptr::null, CStr::as_ptr) as *const _
+				key.as_ptr(),
+				type_.as_deref().map_or_else(ptr::null, CStr::as_ptr),
+				value.as_deref().map_or_else(ptr::null, CStr::as_ptr)
 			);
 		}
+		Ok(())
 	}
 
 	/// Clear all metadata.

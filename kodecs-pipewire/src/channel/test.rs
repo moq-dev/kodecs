@@ -69,13 +69,13 @@ fn spurious_wakeup_delivers_nothing() {
 		.add_io(duplicate, IoFlags::IN, move |_| channel.reset());
 	for _ in 0..2 {
 		attached.receiver.channel.signal();
-		assert_eq!(mainloop.loop_().iterate(Timeout::None), 2);
+		assert_eq!(mainloop.loop_().iterate(Timeout::None).unwrap(), 2);
 	}
 	assert!(received.borrow().is_empty());
 	drop(resetter);
 
 	tx.send(7).unwrap();
-	assert_eq!(mainloop.loop_().iterate(Timeout::None), 1);
+	assert_eq!(mainloop.loop_().iterate(Timeout::None).unwrap(), 1);
 	assert_eq!(*received.borrow(), [7]);
 }
 
@@ -113,9 +113,9 @@ fn detached_receiver_keeps_messages() {
 	let rx = attach(rx).deattach();
 	tx.send(1).unwrap();
 	tx.send(2).unwrap();
-	assert_eq!(mainloop.loop_().iterate(Timeout::None), 0);
+	assert_eq!(mainloop.loop_().iterate(Timeout::None).unwrap(), 0);
 	let attached = attach(rx);
-	assert_eq!(mainloop.loop_().iterate(Timeout::None), 1);
+	assert_eq!(mainloop.loop_().iterate(Timeout::None).unwrap(), 1);
 	assert_eq!(*received.borrow(), [1, 2]);
 	drop(attached);
 	assert_eq!(tx.send(3), Err(3));

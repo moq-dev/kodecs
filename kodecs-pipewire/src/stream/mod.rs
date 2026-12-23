@@ -13,7 +13,7 @@ use bitflags::bitflags;
 use std::{
 	cell::{Cell, RefCell},
 	collections::HashMap,
-	ffi::{CStr, CString},
+	ffi::CString,
 	fmt::Debug,
 	mem, os, ptr,
 };
@@ -345,7 +345,7 @@ impl Stream {
 			crate::loaded().pw_stream_connect(
 				self.as_raw_ptr(),
 				direction.as_raw(),
-				id.unwrap_or(crate::constants::ID_ANY),
+				id.unwrap_or(crate::sys::PW_ID_ANY),
 				flags.bits(),
 				raw.as_mut_ptr(),
 				len,
@@ -484,17 +484,7 @@ impl Stream {
 	/// # Panics
 	/// While this thread borrows a dequeued [`Buffer`].
 	pub fn set_error(&self, res: i32, error: &str) -> Result<(), Error> {
-		self.set_error_cstr(res, &CString::new(error)?)
-	}
-
-	/// Put the stream in its error state with a negative errno `res` and a C string message.
-	///
-	/// # Errors
-	/// `EINVAL` when `res` is not negative, which libpipewire would ignore.
-	///
-	/// # Panics
-	/// While this thread borrows a dequeued [`Buffer`].
-	pub fn set_error_cstr(&self, res: i32, error: &CStr) -> Result<(), Error> {
+		let error = CString::new(error)?;
 		assert_none_dequeued("set a stream error");
 		if res >= 0 {
 			return Err(crate::spa::utils::result::Error::new(libc::EINVAL).into());

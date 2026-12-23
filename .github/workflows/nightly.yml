@@ -126,6 +126,11 @@ jobs:
       - name: Test
         run: exec nix develop .#just --command just sanitize
 
+      # Here because this job already has the crate's daemon and cache.
+      - name: Test libpipewire 1.0
+        if: ${{ !cancelled() }}
+        run: exec nix develop .#just --command just pipewire-1_0
+
   # Breaking API changes since each crate's last release, failing on any no breaking commit
   # announces, which release-plz would otherwise ship in a release PR's version bump alone.
   semver:

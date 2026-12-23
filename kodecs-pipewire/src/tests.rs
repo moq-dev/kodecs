@@ -30,7 +30,10 @@ use crate::{
 use std::{
 	cell::{Cell, OnceCell, RefCell},
 	io::{BufRead, BufReader},
-	os::unix::{net::UnixStream, process::CommandExt},
+	os::{
+		fd::AsRawFd,
+		unix::{net::UnixStream, process::CommandExt},
+	},
 	panic::AssertUnwindSafe,
 	path::{Path, PathBuf},
 	process::{Child, Command, Stdio},
@@ -39,7 +42,7 @@ use std::{
 		atomic::{AtomicUsize, Ordering},
 		mpsc,
 	},
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 /// A daemon with only the modules a client needs, no hardware, and no D-Bus.
@@ -413,7 +416,7 @@ fn video_stream_negotiates_and_flows() {
 					*refused.borrow_mut() = Some((
 						panics(&|| drop(stream.disconnect())),
 						panics(&|| {
-							mainloop.loop_().iterate(Timeout::None);
+							let _ = mainloop.loop_().iterate(Timeout::None);
 						}),
 						panics(&|| drop(owner.borrow_mut().take())),
 						stream.name(),
@@ -550,6 +553,11 @@ fn errno(result: Result<(), Error>) -> Option<i32> {
 	}
 }
 
+/// Whether each node picks its own loop, as of libpipewire 1.1.
+fn node_loops() -> bool {
+	crate::loader::stream_get_data_loop().is_some()
+}
+
 /// Connect to the private daemon by its socket path.
 fn connect(daemon: &Daemon, context: &ContextRc) -> CoreRc {
 	let socket = daemon.socket();
@@ -558,25 +566,8 @@ fn connect(daemon: &Daemon, context: &ContextRc) -> CoreRc {
 		.unwrap()
 }
 
-/// Run `mainloop` until the daemon has answered every request sent on `core` before this.
-fn roundtrip(mainloop: &MainLoopRc, core: &CoreRc) {
-	let pending = core.sync(0).unwrap();
-	let _listener = core
-		.add_listener_local()
-		.done({
-			let mainloop = mainloop.downgrade();
-			move |id, seq| {
-				if id == PW_ID_CORE && seq == pending {
-					mainloop.upgrade().unwrap().quit();
-				}
-			}
-		})
-		.register();
-	run(mainloop);
-}
-
 /// The global id of the daemon's `default` metadata.
-fn default_metadata(mainloop: &MainLoopRc, core: &CoreRc, registry: &RegistryRc) -> u32 {
+fn default_metadata(core: &CoreRc, registry: &RegistryRc) -> u32 {
 	let id = Rc::new(Cell::new(None));
 	let _listener = registry
 		.add_listener_local()
@@ -589,7 +580,7 @@ fn default_metadata(mainloop: &MainLoopRc, core: &CoreRc, registry: &RegistryRc)
 			}
 		})
 		.register();
-	roundtrip(mainloop, core);
+	core.roundtrip(DEADLINE).unwrap();
 	id.get().expect("the daemon has default metadata")
 }
 
@@ -611,7 +602,7 @@ fn proxy_and_registry_drop_in_their_own_callbacks() {
 	let (daemon, mainloop, context) = setup();
 	let core = connect(&daemon, &context);
 	let registry = core.get_registry_rc().unwrap();
-	let id = default_metadata(&mainloop, &core, &registry);
+	let id = default_metadata(&core, &registry);
 
 	// A metadata event drops its own proxy, whose destroy event must wait for the callback.
 	let owner = Rc::new(RefCell::new(Some(metadata(&registry, id))));
@@ -682,7 +673,7 @@ fn proxy_and_registry_drop_in_their_own_callbacks() {
 		})
 		.register();
 	drop(registry);
-	roundtrip(&mainloop, &core);
+	core.roundtrip(DEADLINE).unwrap();
 	assert_eq!(*events.borrow(), ["returned", "destroyed"]);
 }
 
@@ -692,13 +683,13 @@ fn listener_outlives_its_proxy() {
 	let (daemon, mainloop, context) = setup();
 	let core = connect(&daemon, &context);
 	let registry = core.get_registry_rc().unwrap();
-	let id = default_metadata(&mainloop, &core, &registry);
+	let id = default_metadata(&core, &registry);
 
 	let first = metadata(&registry, id);
 	let stale = first.add_listener_local().property(|_, _, _, _| 0).register();
 	drop(first);
 	// The daemon confirms the destroy, which frees the proxy unless the listener holds it.
-	roundtrip(&mainloop, &core);
+	core.roundtrip(DEADLINE).unwrap();
 
 	// A freed proxy's memory goes to the next proxy of its size, whose listener list the
 	// stale listener would then unlink itself from, dropping this listener with it.
@@ -730,7 +721,7 @@ fn proxy_keeps_its_core_connected() {
 	let id = {
 		let core = connect(&daemon, &context);
 		let registry = core.get_registry_rc().unwrap();
-		default_metadata(&mainloop, &core, &registry)
+		default_metadata(&core, &registry)
 	};
 	let (metadata, listener) = {
 		let core = connect(&daemon, &context);
@@ -859,7 +850,7 @@ fn callbacks_drop_their_own_listener() {
 		)
 		.unwrap();
 
-	roundtrip(&mainloop, &core);
+	core.roundtrip(DEADLINE).unwrap();
 
 	// A leaked loop lets the timer own its source.
 	let leaked = leak_main_loop(&mainloop);
@@ -943,7 +934,8 @@ fn unconnected_stream_has_no_node() {
 	stream
 		.connect(Direction::Input, None, StreamFlags::DRIVER, &mut [])
 		.unwrap();
-	assert!(stream.is_driving());
+	// Before 1.1 a stream drives only once its node runs.
+	assert_eq!(stream.is_driving(), node_loops());
 	// libpipewire 0.3 would build a second node over the first.
 	assert_eq!(
 		errno(stream.connect(Direction::Input, None, StreamFlags::DRIVER, &mut [])),
@@ -960,11 +952,13 @@ fn unconnected_stream_has_no_node() {
 		properties! { *keys::MEDIA_TYPE => "Video", "node.loop.class" => "data.rt" },
 	)
 	.unwrap();
-	assert_eq!(
-		errno(realtime.connect(Direction::Input, None, StreamFlags::empty(), &mut [])),
-		Some(libc::ENOTSUP)
-	);
-	unconnected(&realtime);
+	let result = realtime.connect(Direction::Input, None, StreamFlags::empty(), &mut []);
+	if node_loops() {
+		assert_eq!(errno(result), Some(libc::ENOTSUP));
+		unconnected(&realtime);
+	} else {
+		result.unwrap();
+	}
 }
 
 /// Client configuration that puts one stream's node on a data loop, through `node.rules`,
@@ -1013,8 +1007,8 @@ fn node_rules_data_loop_is_refused() {
 	main.disconnect().unwrap();
 
 	let (rules, result) = stream("kodecs-node-rules");
-	assert_eq!(rules.properties().get("node.loop.class"), Some("main"));
-	if crate::loader::stream_get_data_loop().is_some() {
+	if node_loops() {
+		assert_eq!(rules.properties().get("node.loop.class"), Some("main"));
 		assert_eq!(errno(result), Some(libc::ENOTSUP));
 		assert!(!rules.is_driving());
 		assert_eq!(errno(rules.flush(false)), Some(libc::ENOTCONN));
@@ -1054,7 +1048,9 @@ fn properties_are_snapshots() {
 		.connect(Direction::Input, None, StreamFlags::empty(), &mut [])
 		.unwrap();
 	assert_eq!(value, OLD);
-	assert_eq!(stream.properties().get("node.async"), Some("true"));
+	// Before 1.1 connecting leaves it alone.
+	let connected = if node_loops() { "true" } else { OLD };
+	assert_eq!(stream.properties().get("node.async"), Some(connected));
 }
 
 #[test]
@@ -1147,7 +1143,137 @@ fn disconnect_during_connect_is_refused() {
 		.connect(Direction::Input, None, StreamFlags::DRIVER, &mut [])
 		.unwrap();
 	assert_eq!(*refused.borrow(), [Some(libc::EBUSY)]);
-	assert!(stream.is_driving());
+	// Before 1.1 a stream drives only once its node runs.
+	assert_eq!(stream.is_driving(), node_loops());
 	stream.disconnect().unwrap();
 	assert!(!stream.is_driving());
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn roundtrip_leaves_a_quit_for_run() {
+	let (daemon, mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let answered = Rc::new(Cell::new(0));
+	let _listener = core
+		.add_listener_local()
+		.done({
+			let (answered, mainloop) = (answered.clone(), mainloop.downgrade());
+			move |_, _| {
+				answered.set(answered.get() + 1);
+				mainloop.upgrade().unwrap().quit();
+			}
+		})
+		.register();
+	core.sync(0).unwrap();
+	core.roundtrip(DEADLINE).unwrap();
+	assert_eq!(answered.get(), 2);
+	run(&mainloop);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn roundtrip_reports_a_stuck_or_lost_daemon() {
+	let (daemon, _mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	core.roundtrip(DEADLINE).unwrap();
+
+	let signal = |signal| {
+		// SAFETY: signals only the daemon this test spawned and has not reaped.
+		assert_eq!(unsafe { libc::kill(daemon.child.id() as libc::pid_t, signal) }, 0);
+	};
+	signal(libc::SIGSTOP);
+	let timeout = Duration::from_millis(20);
+	let start = Instant::now();
+	assert!(matches!(core.roundtrip(timeout), Err(Error::Timeout)));
+	assert!(start.elapsed() >= timeout);
+	signal(libc::SIGCONT);
+	core.roundtrip(DEADLINE).unwrap();
+
+	drop(daemon);
+	let lost = core.roundtrip(DEADLINE).unwrap_err();
+	assert!(
+		matches!(lost, Error::Core { res, .. } if res == -libc::EPIPE),
+		"{lost:?}"
+	);
+}
+
+/// On libpipewire 1.0 a stream's node runs on a data thread, which asks the main loop to call
+/// `process`. This thread waits for each request outside the loop, when that data thread would
+/// call it itself if nobody owned the loop. Later releases run the node on the main loop.
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn process_waits_for_the_owner_thread() {
+	const FRAMES: usize = 50;
+	let (daemon, mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let video = properties! { *keys::MEDIA_TYPE => "Video" };
+	let source = StreamRc::new(core.clone(), "kodecs-source", video.clone()).unwrap();
+	let sink = StreamRc::new(core.clone(), "kodecs-sink", video).unwrap();
+	let owner = std::thread::current().id();
+	let received = Rc::new(Cell::new(0));
+	let _source = source
+		.add_local_listener::<()>()
+		.process(move |stream, _| {
+			// `trigger_process` can call this directly.
+			assert_eq!(std::thread::current().id(), owner);
+			if let Some(mut buffer) = stream.dequeue_buffer() {
+				*buffer.chunk_mut(0).unwrap().size_mut() = FRAME;
+			}
+		})
+		.register()
+		.unwrap();
+	let _sink = sink
+		.add_local_listener::<()>()
+		.process({
+			let received = received.clone();
+			move |stream, _| {
+				assert_eq!(std::thread::current().id(), owner);
+				if stream.dequeue_buffer().is_some() {
+					received.set(received.get() + 1);
+				}
+			}
+		})
+		.register()
+		.unwrap();
+	let format = video_format(VideoFormat::BGRx, Value::Rectangle(SIZE));
+	for (stream, direction, flags) in [
+		(&source, Direction::Output, StreamFlags::DRIVER),
+		(&sink, Direction::Input, StreamFlags::empty()),
+	] {
+		stream
+			.connect(
+				direction,
+				None,
+				flags | StreamFlags::MAP_BUFFERS,
+				&mut [Pod::from_bytes(&format).unwrap()],
+			)
+			.unwrap();
+	}
+
+	let start = Instant::now();
+	let mut link = None;
+	while received.get() < FRAMES {
+		let left = DEADLINE.checked_sub(start.elapsed()).expect("timed out");
+		let ready = |stream: &StreamRc| matches!(stream.state(), StreamState::Paused | StreamState::Streaming);
+		if link.is_none() && ready(&source) && ready(&sink) {
+			let properties = properties! {
+				"link.output.node" => source.node_id().to_string(),
+				"link.input.node" => sink.node_id().to_string(),
+			};
+			link = Some(core.create_object::<Link>("link-factory", &properties).unwrap());
+		}
+		if source.state() == StreamState::Streaming {
+			source.trigger_process().unwrap();
+		}
+		// Wait outside the loop, as an application does between iterations.
+		let mut poll = libc::pollfd {
+			fd: mainloop.loop_().fd().as_raw_fd(),
+			events: libc::POLLIN,
+			revents: 0,
+		};
+		// SAFETY: polls one live pollfd.
+		unsafe { libc::poll(&raw mut poll, 1, left.as_millis() as libc::c_int) };
+		mainloop.loop_().iterate(Timeout::None).unwrap();
+	}
 }

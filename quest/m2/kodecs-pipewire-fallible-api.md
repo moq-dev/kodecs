@@ -28,7 +28,3 @@ Decided 2026-12-13 (maintainer, /quest-run): ✅ file the libpipewire use-after-
 ## Waiting
 
 - pipewire/pipewire: a libpipewire release that unlinks a failed source before freeing it, checked by reading `error_exit_free` in that release's `spa/plugins/support/loop.c`.
-
-## Related
-
-- [Loop](/quest/m1/kodecs-pipewire/loop.md) - deletes `add_idle` and `add_event`, which abort the same way until then

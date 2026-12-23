@@ -74,7 +74,7 @@ impl Node {
 	// FIXME: Add filter parameter
 	// FIXME: Return result?
 	pub fn enum_params(&self, seq: i32, id: Option<crate::spa::param::ParamType>, start: u32, num: u32) {
-		let id = id.map(|id| id.as_raw()).unwrap_or(crate::constants::ID_ANY);
+		let id = id.map(|id| id.as_raw()).unwrap_or(crate::sys::PW_ID_ANY);
 
 		unsafe {
 			spa_interface_call_method!(

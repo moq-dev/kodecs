@@ -304,6 +304,11 @@ sanitize:
 	# One thread, as in `just v4l2`.
 	sanitize -p kodecs-v4l --lib -- --ignored --test-threads=1 vivid::
 
+# Run kodecs-pipewire's live tests against libpipewire 1.0, whose loops call back differently, from
+# the flake's .#pipewire-1_0 shell. The Nightly runs it.
+pipewire-1_0:
+	nix develop .#pipewire-1_0 --command cargo test -p kodecs-pipewire --lib --locked
+
 # Check every crate release-plz publishes against its last release on crates.io, by its default
 # features (the others, such as kodecs-h264's `internals`, carry no semver promise). A breaking
 # change fails it unless a breaking commit (`!` or a `BREAKING CHANGE` footer) since that release
