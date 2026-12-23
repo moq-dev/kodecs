@@ -3,7 +3,8 @@
 //! clock, bit 2 puts the clock on the video PID, bit 3 repeats SI and bit 4 runs the clock
 //! continuously.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::usage::{Cap, measure, worked};
@@ -59,14 +60,18 @@ struct Model {
 	/// Items waiting for a unit to attach to.
 	pending: Vec<u32>,
 	items: u32,
-	/// Every table section stated so far.
-	stated: HashSet<Vec<u8>>,
+	/// The program tables as last stated.
+	psi: Arc<Psi>,
+	/// Every table section stated so far, and which statement it was.
+	stated: HashMap<Vec<u8>, u32>,
+	/// The latest statement of each table to go out, by PID and table ID.
+	latest: HashMap<(Pid, u8), u32>,
 	/// The section open on each table PID.
 	sections: BTreeMap<Pid, (SectionReassembler, bool)>,
 	multiplex: Multiplex,
 	counters: HashMap<Pid, u8>,
 	last: Option<(u128, u64)>,
-	version: u8,
+	version: u32,
 	slots: u64,
 	budget: u64,
 }
@@ -79,7 +84,6 @@ impl Model {
 				.set_rate(Some(Self::rate(rate)))
 				.expect("a rate with room for media");
 		}
-		schedule.set_tables(build::PMT);
 		schedule.set_clock(match flags & ON_VIDEO {
 			0 => CLOCK,
 			_ => build::VIDEO,
@@ -95,9 +99,6 @@ impl Model {
 				.set_buffer(pid, Self::buffer(buffer))
 				.expect("a buffer that drains");
 		}
-		for (pid, _) in [SDT, EIT] {
-			schedule.set_buffer(pid, Buffer::SYSTEM).expect("a buffer that drains");
-		}
 		if flags & OPENING != 0 {
 			schedule.open();
 		}
@@ -110,7 +111,9 @@ impl Model {
 			attached: HashMap::new(),
 			pending: Vec::new(),
 			items: 0,
-			stated: HashSet::new(),
+			psi: Arc::new(Psi::new(NULL_PACKET.to_vec(), CLOCK).expect("a whole packet")),
+			stated: HashMap::new(),
+			latest: HashMap::new(),
 			sections: BTreeMap::new(),
 			multiplex: Multiplex::default(),
 			counters: HashMap::new(),
@@ -149,7 +152,7 @@ impl Model {
 
 	/// Packets of `section` on `pid`, which the output must carry whole.
 	fn section(&mut self, pid: Pid, section: &[u8]) -> Vec<u8> {
-		self.stated.insert(section.to_vec());
+		self.stated.insert(section.to_vec(), self.version);
 		let mut packets = Vec::new();
 		section_packets(&mut packets, pid, section, false).expect("a complete section");
 		packets
@@ -157,7 +160,7 @@ impl Model {
 
 	/// State the program tables, `size` changing how many packets they take.
 	fn tables(&mut self, size: u8) {
-		let version = VersionNumber::from_u8(self.version & 31).expect("five bits");
+		let version = VersionNumber::from_u8((self.version % 32) as u8).expect("five bits");
 		self.version += 1;
 		let pat = Pat {
 			transport_stream_id: 1,
@@ -186,22 +189,34 @@ impl Model {
 		let pat = encode_pat(&pat, version).expect("one program fits");
 		let pmt = encode_pmt(&pmt, version).expect("200 streams fit");
 		let packets = [self.section(Pid::PAT, &pat), self.section(build::PMT, &pmt)].concat();
-		self.schedule.set_psi(Psi::new(packets, clock)).expect("whole packets");
+		self.psi = Arc::new(Psi::new(packets, clock).expect("whole packets"));
 	}
 
-	/// State the SI tables, `size` changing how many packets they take.
+	/// State the SI tables from now on, `size` changing how many packets they take. The last goes out
+	/// once a version.
 	fn si(&mut self, size: u8) {
-		let version = self.version & 31;
+		let version = (self.version % 32) as u8;
 		self.version += 1;
 		for (key, section, period) in [
-			(SDT, build::sdt(version, &[1]), 1_000),
-			(EIT, build::eit(0x4e, version, usize::from(size) * 8), 1_000),
-			(EIT_SCHEDULE, build::eit(0x50, version, 500), 5_000),
+			(SDT, build::sdt(version, &[1]), Some(1_000)),
+			(EIT, build::eit(0x4e, version, usize::from(size) * 8), Some(1_000)),
+			(EIT_SCHEDULE, build::eit(0x50, version, 500), None),
 		] {
 			let packets = self.section(key.0, &section);
-			let si = Si::new(packets, Duration::from_millis(period));
-			self.schedule.set_si(key, si).expect("whole packets");
+			let si = match period {
+				Some(period) => Si::new(packets, Duration::from_millis(period)),
+				None => Si::once(packets),
+			};
+			self.schedule.set_si(key, si, self.now).expect("whole packets");
 		}
+	}
+
+	/// State the SDT alone from now on.
+	fn sdt(&mut self) {
+		let section = build::sdt((self.version % 32) as u8, &[1]);
+		self.version += 1;
+		let si = Si::new(self.section(SDT.0, &section), Duration::from_secs(1));
+		self.schedule.set_si(SDT, si, self.now).expect("whole packets");
 	}
 
 	/// Queue `unit`, whose payload is `body` on `pid`.
@@ -249,11 +264,6 @@ impl Model {
 		unit.keyframe = lead & 0x80 != 0;
 		let data = vec![self.items as u8; len];
 		let mut packets = Vec::new();
-		// A copy of the SI leads some units, as the media carry it.
-		if self.flags & SI != 0 && lead & 3 == 3 {
-			let sdt = build::sdt(self.version.wrapping_sub(1) & 31, &[1]);
-			packets = self.section(SDT.0, &sdt);
-		}
 		pes_packets(&mut packets, &unit, &data, false).expect("a payload one PES holds");
 		let body = Self::payload(&packets, pid);
 		let mut unit = Unit::new(pid, Timing { by, decode }, packets).with_keyframe(lead & 0x80 != 0);
@@ -300,7 +310,7 @@ impl Model {
 		let clock = slot.clock.unwrap_or(CLOCK);
 		let time = self.schedule.on_wire(slot.pcr);
 		let media = slot.packets.len() / PACKET_SIZE;
-		let (mut wire, completions) = slot.layout(&adaptation_packet(clock, Some(time)), build::PMT, &NULL_PACKET);
+		let (mut wire, completions) = slot.layout(&adaptation_packet(clock, Some(time)), &NULL_PACKET);
 		let packets = wire.as_chunks_mut::<PACKET_SIZE>().0;
 		assert_eq!(
 			packets.len(),
@@ -332,10 +342,15 @@ impl Model {
 						let mut read = Vec::new();
 						reader.push(packet, self.multiplex.packet(packet), &mut read);
 						*open = read.is_empty();
-						assert!(
-							read.iter().all(|section| self.stated.contains(section)),
-							"an unstated table"
-						);
+						for section in read {
+							let stated = *self.stated.get(&section).expect("a table as stated");
+							// Its version numbers come round after 32.
+							if self.version < 32 {
+								let latest = self.latest.entry((pid, section[0])).or_default();
+								assert!(stated >= *latest, "an old table on {pid} follows a new one");
+								*latest = stated;
+							}
+						}
 					}
 				}
 			}
@@ -425,19 +440,31 @@ fn run(input: &[u8]) -> bool {
 				if a & 1 != 0 {
 					model.tables(b);
 				}
-				model.schedule.lead(Tables {
-					rate: padded.then(|| Model::rate(b)),
-					added: if a & 2 != 0 { vec![ADDED] } else { Vec::new() },
-				});
+				let mut tables = Tables::new(model.psi.clone(), padded.then(|| Model::rate(b)));
+				if a & 2 != 0 {
+					tables.added.push(ADDED);
+				}
+				model.schedule.lead(tables);
 				model.media(build::VIDEO, usize::from(a) * 8, b, 1);
 			}
 			8 if flags & SI != 0 => model.si(b),
+			// SI alone, for longer than a gap is backfilled.
+			15 if flags & SI != 0 && a & 1 != 0 => {
+				for _ in 0..b {
+					model.now += Duration::from_millis(25);
+					model.sdt();
+				}
+				model.budget += SLOTS + u64::from(b);
+			}
 			9 => model.schedule.raise_rate(Model::rate(b)).expect("a rate with room"),
 			10 => model
 				.schedule
 				.set_buffer(build::VIDEO, Model::buffer(b))
 				.expect("a buffer that drains"),
-			11 => model.schedule.clock_only().expect("tables are set"),
+			11 => {
+				let psi = model.psi.clone();
+				model.schedule.clock_only(psi).expect("tables on PIDs of their own");
+			}
 			12 => {
 				model.finish();
 				model.schedule.set_ended(false);

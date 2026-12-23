@@ -50,5 +50,9 @@ required-features = ["fuzz"]
 name = "read"
 harness = false
 
+[[bench]]
+name = "write"
+harness = false
+
 [lints]
 workspace = true

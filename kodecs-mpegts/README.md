@@ -61,6 +61,13 @@ next unit. [`schedule::Slot::layout`] returns each batch at the packet count
 through which its bytes have gone out, including clock and padding packets.
 Assign continuity counters with [`write::number`] in that final wire order.
 
+The schedule alone repeats tables. Call [`schedule::Schedule::lead`] with a shared
+[`schedule::Psi`] ahead of the unit that needs a new version of the program tables
+or tunes a receiver in, and [`schedule::Schedule::set_si`] when a version of an SI
+table takes over. While media goes out, the PAT and PMT in force go out every
+100 ms and each SI table at its period. [`schedule::Slot::tables`] names the
+version a slot puts in force.
+
 A schedule counts time from [`schedule::Schedule::origin`] before the media's zero, so
 frames decoding up to [`schedule::LEAD`] before it still go out in time. Add the
 origin to every media time queued, and convert each slot's PCR back with

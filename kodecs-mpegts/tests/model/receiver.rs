@@ -53,18 +53,25 @@ pub fn transport(name: &str, sent: &[Sent], rx: u64, size: usize) -> Vec<Passes>
 /// Pass system packets on into Bsys, 1,536 bytes emptying at Rsys, a function of the multiplex
 /// rate in force (`rates`, each from a time on).
 pub fn system(sent: &[Sent], passes: &[Passes], rates: &[(f64, u64)]) {
-	let rsys = |at: f64| {
-		let after = rates.partition_point(|&(from, _)| from <= at).max(1);
-		(rates[after - 1].1 as f64 / 500.0).max(80_000.0)
+	// The bits a busy Bsys passes on between two times, each rate counting for as long as it held.
+	let drained = |from: f64, to: f64| -> f64 {
+		let ends = rates.iter().skip(1).map(|&(from, _)| from).chain([f64::MAX]);
+		let spans = rates.iter().enumerate().zip(ends);
+		spans
+			.map(|((at, &(begins, rate)), ends)| {
+				let begins = if at == 0 { f64::MIN } else { begins };
+				(to.min(ends) - from.max(begins)).max(0.0) * (rate as f64 / 500.0).max(80_000.0)
+			})
+			.sum()
 	};
 	let (mut held, mut last) = (0.0f64, f64::MIN);
-	// Step through each packet's bytes, so a change of rate part-way counts to a byte or two.
+	// Step through each packet's bytes, as Bsys may empty part-way.
 	const STEPS: usize = 188;
 	for (sent, &(from, to)) in sent.iter().zip(passes) {
 		for step in 1..=STEPS {
 			let at = from + (to - from) * step as f64 / STEPS as f64;
 			if last > f64::MIN {
-				held = (held - (at - last) * rsys(last) / 8.0).max(0.0);
+				held = (held - drained(last, at) / 8.0).max(0.0);
 			}
 			held += 188.0 / STEPS as f64;
 			last = at;

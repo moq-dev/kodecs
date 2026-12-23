@@ -2,6 +2,7 @@
 //! keep every buffer of the T-STD, every byte, the clock, the counters and the table cadence.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use kodecs_mpegts::Pid;
@@ -102,6 +103,9 @@ struct Program {
 	changes: Vec<(u8, Change)>,
 	/// A silence of this many milliseconds, half way.
 	gap_ms: Option<u64>,
+	/// Whether the units are pushed in the order they decode, so one released sooner may follow, or
+	/// in the order they are released.
+	decode_order: bool,
 }
 
 impl Program {
@@ -131,6 +135,8 @@ struct Push {
 	at: Duration,
 	/// The first slot it may go out in.
 	release: u128,
+	/// The first slot it or any unit after it may go out in.
+	known: u128,
 }
 
 const fn ms(ms: u64) -> Duration {
@@ -192,6 +198,7 @@ fn pushes(program: &Program, origin: Duration, buffers: &BTreeMap<u16, Buffer>) 
 			frames,
 			keyframe,
 			at,
+			known: 0,
 			release: slot(placed.unwrap_or(by)).saturating_sub(match placed {
 				Some(_) => 0,
 				None => ahead(Some(buffer), window),
@@ -263,7 +270,16 @@ fn pushes(program: &Program, origin: Duration, buffers: &BTreeMap<u16, Buffer>) 
 			push(pid, at, audio.placed, frames, false, &body);
 		}
 	}
-	out.sort_by_key(|push| (push.release, push.timing.by));
+	out.sort_by_key(|push| match program.decode_order {
+		true => (0, push.timing.decode),
+		false => (push.release, push.timing.by),
+	});
+	// What is still to come settles the slots before the soonest any of it may go out.
+	let mut known = u128::MAX;
+	for push in out.iter_mut().rev() {
+		known = known.min(push.release);
+		push.known = known;
+	}
 	out
 }
 
@@ -353,6 +369,8 @@ struct Run {
 	pushed: Vec<Push>,
 	/// Where in each PID's payload each unit completed.
 	completed: HashMap<usize, (usize, usize)>,
+	/// When each version of the SDT takes over.
+	sdt: HashMap<u8, Duration>,
 	error: Option<Error>,
 }
 
@@ -377,7 +395,7 @@ impl Driver {
 			};
 			let wire = self.schedule.on_wire(slot.pcr);
 			let clock = slot.clock.expect("the first tables name the clock");
-			let (bytes, completions) = slot.layout(&adaptation_packet(clock, Some(wire)), pid(PMT), &NULL_PACKET);
+			let (bytes, completions) = slot.layout(&adaptation_packet(clock, Some(wire)), &NULL_PACKET);
 			let mut packets = packets(&bytes).to_vec();
 			number(&mut packets, &mut self.counters);
 			for (through, units) in completions {
@@ -419,6 +437,7 @@ fn run(program: &Program) -> Run {
 			laid: Vec::new(),
 			pushed: Vec::new(),
 			completed: HashMap::new(),
+			sdt: HashMap::new(),
 			error: None,
 		},
 	};
@@ -430,7 +449,6 @@ fn run(program: &Program) -> Run {
 		.map(|percent| (needed(&pushes) * percent / 100 + 300_000).max(2 * PACKET));
 	let schedule = &mut driver.schedule;
 	schedule.set_rate(base).unwrap();
-	schedule.set_tables(pid(PMT));
 	for (&on, &buffer) in &buffers {
 		schedule.set_buffer(pid(on), buffer).unwrap();
 	}
@@ -462,8 +480,9 @@ fn run(program: &Program) -> Run {
 	};
 	let mut rate = base;
 	let mut sdt = program.sdt;
+	let mut sdt_revised = sdt.is_some();
 	let mut led: Option<Duration> = None;
-	let mut led_sdt: Option<Duration> = None;
+	let mut psi = None;
 	let mut changes = program.changes.clone();
 	changes.sort_by_key(|&(at, _)| at);
 	let mut changes = changes.into_iter().peekable();
@@ -471,7 +490,7 @@ fn run(program: &Program) -> Run {
 	let mut added: Vec<Pid> = stated.pmt.streams.iter().map(|es| es.pid).collect();
 
 	for (id, push) in pushes.into_iter().enumerate() {
-		if !driver.lay(Some(push.release)) {
+		if !driver.lay(Some(push.known)) {
 			return driver.run;
 		}
 		let schedule = &mut driver.schedule;
@@ -509,7 +528,7 @@ fn run(program: &Program) -> Run {
 					if let Some((size, _)) = &mut sdt {
 						*size = bytes;
 						stated.sdt += 1;
-						led_sdt = None;
+						sdt_revised = true;
 					}
 				}
 			}
@@ -521,36 +540,26 @@ fn run(program: &Program) -> Run {
 		}
 		if revised {
 			stated.version += u8::from(id > 0);
-			let clock = stated.pmt.pcr_pid.unwrap();
-			schedule.set_psi(Psi::new(stated.packets(), clock)).unwrap();
+			psi = Some(Arc::new(
+				Psi::new(stated.packets(), stated.pmt.pcr_pid.unwrap()).unwrap(),
+			));
 		}
 		if revised || led.is_none_or(|led| push.at >= led + ms(program.tables_ms)) {
-			let mut tables = Tables::default();
-			tables.rate = rate;
+			let mut tables = Tables::new(psi.clone().unwrap(), rate);
 			tables.added = std::mem::take(&mut added);
 			schedule.lead(tables);
 			led = Some(push.at);
 			revised = false;
 		}
-		let mut packets = Vec::new();
-		// Copies on lanes of their own may pass one another, an old version after the new, so one
-		// stream leads them all.
-		if let Some((bytes, limit)) = sdt
-			&& push.pid == VIDEO
-			&& led_sdt.is_none_or(|led| push.at >= led + ms(limit / 2))
-		{
-			let copy = sdt_packets(bytes, stated.sdt);
-			schedule
-				.set_si((pid(SDT), 0x42), Si::new(copy.clone(), ms(limit / 2)))
-				.unwrap();
-			packets = copy;
-			led_sdt = Some(push.at);
+		if let Some((bytes, limit)) = sdt.filter(|_| std::mem::take(&mut sdt_revised)) {
+			let si = Si::new(sdt_packets(bytes, stated.sdt), ms(limit / 2));
+			schedule.set_si((pid(SDT), 0x42), si, push.timing.decode).unwrap();
+			driver.run.sdt.insert(stated.sdt, push.timing.decode);
 		}
-		packets.extend(&push.packets);
 		schedule.complete(id);
 		let unit = match push.placed {
-			Some(at) => Unit::placed(pid(push.pid), at, push.timing.decode, packets),
-			None => Unit::new(pid(push.pid), push.timing, packets),
+			Some(at) => Unit::placed(pid(push.pid), at, push.timing.decode, push.packets.clone()),
+			None => Unit::new(pid(push.pid), push.timing, push.packets.clone()),
 		};
 		let unit = unit.with_keyframe(push.keyframe).with_frames(push.frames.clone());
 		schedule.push(unit).unwrap();
@@ -772,6 +781,13 @@ fn check_tables(program: &Program, run: &Run) {
 							"SDT version {version} follows {sdt:?}"
 						);
 						sdt = Some(version);
+						let zero = run.laid[0].pcr as f64 / PCR_HZ as f64;
+						let from = run.sdt[&version].as_secs_f64() - zero;
+						// A slot opens up to a packet ahead of its boundary, two at the least rate.
+						assert!(
+							at + PCR_INTERVAL.as_secs_f64() / 2.0 >= from,
+							"SDT version {version} goes out at {at:.3}, ahead of {from:.3}"
+						);
 					}
 					_ => {}
 				}
@@ -973,9 +989,19 @@ fn program() -> impl Strategy<Value = Program> {
 		150..500u64,
 		prop::option::of((1..700usize, 400..2_000u64)),
 		prop::collection::vec((1..100u8, change()), 0..4),
+		any::<bool>(),
 	)
 		.prop_map(
-			|((start_ms, length_ms, window_ms, rate, gap_ms), video, audio, clock, tables_ms, sdt, changes)| Program {
+			|(
+				(start_ms, length_ms, window_ms, rate, gap_ms),
+				video,
+				audio,
+				clock,
+				tables_ms,
+				sdt,
+				changes,
+				decode_order,
+			)| Program {
 				start_ms,
 				length_ms,
 				window_ms,
@@ -987,6 +1013,7 @@ fn program() -> impl Strategy<Value = Program> {
 				sdt,
 				changes,
 				gap_ms,
+				decode_order,
 			},
 		)
 }
@@ -1011,6 +1038,7 @@ fn pictures(length_ms: u64, window_ms: u64, bits: u64, rate: Option<u64>) -> Pro
 		sdt: None,
 		changes: Vec::new(),
 		gap_ms: None,
+		decode_order: false,
 	}
 }
 
@@ -1138,6 +1166,107 @@ fn tables_due_sooner_hurry_those_before_them() {
 		}],
 		tables_ms: 167,
 		..program
+	});
+}
+
+/// Growing the tables keeps the ones in force coming round until the new ones go out, though a clock
+/// on the PMT's PID leaves Bsys little room for either.
+/// https://github.com/moq-dev/kodecs/issues/521
+#[test]
+fn growing_tables_keep_coming_round() {
+	check(&Program {
+		video: Video {
+			fps: 50,
+			buffer_ms: 390,
+			sizes: vec![13, 4, 18, 2, 6, 15, 6],
+			..pictures(0, 500, 2_728_114, None).video
+		},
+		clock: Clock::Pmt,
+		changes: vec![(12, Change::Grow(517)), (67, Change::Grow(1))],
+		..pictures(2_090, 375, 2_728_114, Some(85))
+	});
+}
+
+/// The multiplex rate rises and falls between system packets, and Rsys with it.
+#[test]
+fn tables_grow_as_the_rate_moves() {
+	check(&Program {
+		video: Video {
+			fps: 24,
+			..pictures(0, 0, 13_732_675, None).video
+		},
+		tables_ms: 209,
+		changes: vec![
+			(73, Change::Clock(Clock::Audio)),
+			(69, Change::Rate(252)),
+			(13, Change::Grow(525)),
+		],
+		..pictures(1_028, 0, 13_732_675, Some(162))
+	});
+}
+
+/// The grid's own copy goes out in time for one led behind it.
+#[test]
+fn a_repeat_holds_up_no_tables_led() {
+	let program = pictures(1_350, 0, 2_146_108, Some(130));
+	check(&Program {
+		video: Video {
+			sizes: vec![11, 1, 1, 1, 1, 3, 12, 6, 1],
+			..program.video.clone()
+		},
+		audio: vec![Audio {
+			samples: 1_024,
+			bytes: 32,
+			pack: 1,
+			placed: None,
+			reach_ms: 15,
+			joins: false,
+		}],
+		tables_ms: 214,
+		..program
+	});
+}
+
+/// Tables a copy sent sooner covers still count from where they were led, ahead of the stream they add.
+#[test]
+fn covered_tables_lead_the_stream_they_add() {
+	let audio = |placed, reach_ms, joins| Audio {
+		samples: 960,
+		bytes: 32,
+		pack: 1,
+		placed,
+		reach_ms,
+		joins,
+	};
+	let program = pictures(500, 25, 500_000, None);
+	check(&Program {
+		video: Video {
+			fps: 24,
+			..program.video.clone()
+		},
+		audio: vec![audio(Some(217), 25, false), audio(None, 15, true)],
+		..program
+	});
+}
+
+/// More versions at once than Bsys passes ahead of a placed unit, which misses no deadline.
+#[test]
+fn tables_ahead_of_a_placed_unit_miss_no_deadline() {
+	let audio = |placed| Audio {
+		samples: 960,
+		bytes: 32,
+		pack: 1,
+		placed,
+		reach_ms: 15,
+		joins: true,
+	};
+	check(&Program {
+		audio: vec![audio(None), audio(None), audio(Some(201))],
+		clock: Clock::Audio,
+		tables_ms: 161,
+		changes: vec![(27, Change::Rate(140)), (17, Change::Clock(Clock::Video))],
+		decode_order: true,
+		..pictures(1_200, 0, 500_000, Some(130))
 	});
 }
 
