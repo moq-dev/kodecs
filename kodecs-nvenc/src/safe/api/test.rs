@@ -36,6 +36,7 @@ fn complete_function_list() -> NV_ENCODE_API_FUNCTION_LIST {
 		nvEncInitializeEncoder,
 		nvEncReconfigureEncoder,
 		nvEncDestroyEncoder,
+		nvEncGetEncodeCaps,
 		nvEncGetEncodePresetConfigEx,
 		nvEncCreateInputBuffer,
 		nvEncDestroyInputBuffer,

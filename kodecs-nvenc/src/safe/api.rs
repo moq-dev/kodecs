@@ -1,12 +1,12 @@
 //! Fallible loading for the private NVENC function table.
 
-use core::ffi::c_void;
+use core::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 
 use super::result::StatusExt;
 use crate::sys::nvEncodeAPI::{
 	GUID, NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, NVENCSTATUS, NV_ENCODE_API_FUNCTION_LIST,
-	NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_INPUT_BUFFER,
+	NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_CAPS_PARAM, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_INPUT_BUFFER,
 	NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_PTR, NV_ENC_LOCK_BITSTREAM, NV_ENC_LOCK_INPUT_BUFFER,
 	NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OUTPUT_PTR, NV_ENC_PIC_PARAMS,
 	NV_ENC_PRESET_CONFIG, NV_ENC_RECONFIGURE_PARAMS, NV_ENC_REGISTERED_PTR, NV_ENC_REGISTER_RESOURCE,
@@ -20,6 +20,7 @@ const CANDIDATES: &[&str] = &["libnvidia-encode.so.1", "libnvidia-encode.so"];
 const CANDIDATES: &[&str] = &[];
 
 // `NVENCSTATUS` is an integer newtype, so every status the driver returns is valid.
+type GetEncodeCaps = unsafe extern "C" fn(*mut c_void, GUID, *mut NV_ENC_CAPS_PARAM, *mut c_int) -> NVENCSTATUS;
 type GetEncodePresetConfigEx =
 	unsafe extern "C" fn(*mut c_void, GUID, GUID, NV_ENC_TUNING_INFO, *mut NV_ENC_PRESET_CONFIG) -> NVENCSTATUS;
 type InitializeEncoder = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_INITIALIZE_PARAMS) -> NVENCSTATUS;
@@ -74,6 +75,8 @@ pub(crate) struct EncodeAPI {
 	pub reconfigure_encoder: ReconfigureEncoder,
 	#[doc(alias = "NvEncDestroyEncoder")]
 	pub destroy_encoder: DestroyEncoder,
+	#[doc(alias = "NvEncGetEncodeCaps")]
+	pub get_encode_caps: GetEncodeCaps,
 	#[doc(alias = "NvEncGetEncodePresetConfigEx")]
 	pub get_encode_preset_config_ex: GetEncodePresetConfigEx,
 	#[doc(alias = "NvEncCreateInputBuffer")]
@@ -154,6 +157,7 @@ impl EncodeAPI {
 			reconfigure_encoder: required!(nvEncReconfigureEncoder),
 			destroy_encoder: required!(nvEncDestroyEncoder),
 
+			get_encode_caps: required!(nvEncGetEncodeCaps),
 			get_encode_preset_config_ex: required!(nvEncGetEncodePresetConfigEx),
 			create_input_buffer: required!(nvEncCreateInputBuffer),
 			destroy_input_buffer: required!(nvEncDestroyInputBuffer),

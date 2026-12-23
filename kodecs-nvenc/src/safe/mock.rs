@@ -1,15 +1,23 @@
 //! A scripted NVENC function table, so the safe wrapper's driver calls can be
 //! tested without an NVIDIA driver.
 
-use std::{cell::RefCell, collections::VecDeque, ffi::c_void, ptr::NonNull, rc::Rc, sync::Arc};
+use std::{
+	cell::RefCell,
+	collections::VecDeque,
+	ffi::{c_int, c_void},
+	ptr::NonNull,
+	rc::Rc,
+	sync::Arc,
+};
 
 use super::{api::EncodeAPI, encoder::Encoder};
 use crate::sys::nvEncodeAPI::{
-	GUID, NVENCSTATUS, NV_ENC_BUFFER_FORMAT, NV_ENC_CONFIG, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_INPUT_BUFFER,
-	NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_PTR, NV_ENC_LOCK_BITSTREAM, NV_ENC_LOCK_INPUT_BUFFER,
-	NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OUTPUT_PTR, NV_ENC_PARAMS_RC_MODE,
-	NV_ENC_PIC_FLAGS, NV_ENC_PIC_PARAMS, NV_ENC_PIC_TYPE, NV_ENC_PRESET_CONFIG, NV_ENC_RC_PARAMS,
-	NV_ENC_RECONFIGURE_PARAMS, NV_ENC_REGISTERED_PTR, NV_ENC_REGISTER_RESOURCE, NV_ENC_TUNING_INFO,
+	GUID, NVENCSTATUS, NV_ENC_BUFFER_FORMAT, NV_ENC_CAPS, NV_ENC_CAPS_PARAM, NV_ENC_CONFIG,
+	NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_INPUT_BUFFER, NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_PTR,
+	NV_ENC_LOCK_BITSTREAM, NV_ENC_LOCK_INPUT_BUFFER, NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
+	NV_ENC_OUTPUT_PTR, NV_ENC_PARAMS_RC_MODE, NV_ENC_PIC_FLAGS, NV_ENC_PIC_PARAMS, NV_ENC_PIC_TYPE,
+	NV_ENC_PRESET_CONFIG, NV_ENC_RC_PARAMS, NV_ENC_RECONFIGURE_PARAMS, NV_ENC_REGISTERED_PTR, NV_ENC_REGISTER_RESOURCE,
+	NV_ENC_TUNING_INFO,
 };
 use crate::{EncoderInitParams, Session};
 
@@ -30,6 +38,10 @@ pub(crate) struct Driver {
 	pub(crate) registered: Vec<(u64, u32, u32, u32)>,
 	/// The picture type an output lock reports.
 	pub(crate) picture_type: NV_ENC_PIC_TYPE,
+	/// The status and value a capability query returns.
+	pub(crate) caps: (NVENCSTATUS, c_int),
+	/// The struct version, codec, and capability of each capability query.
+	pub(crate) queried: Vec<(u32, GUID, NV_ENC_CAPS)>,
 	/// The rate control mode a preset query reports.
 	pub(crate) preset_rc_mode: NV_ENC_PARAMS_RC_MODE,
 }
@@ -44,6 +56,8 @@ impl Default for Driver {
 			reconfigured: Vec::new(),
 			registered: Vec::new(),
 			picture_type: NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P,
+			caps: (NVENCSTATUS::NV_ENC_SUCCESS, 0),
+			queried: Vec::new(),
 			preset_rc_mode: NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CONSTQP,
 		}
 	}
@@ -85,6 +99,24 @@ unsafe extern "C" fn reconfigure(_: *mut c_void, params: *mut NV_ENC_RECONFIGURE
 
 unsafe extern "C" fn destroy_encoder(_: *mut c_void) -> NVENCSTATUS {
 	call("destroy_encoder")
+}
+
+unsafe extern "C" fn caps(
+	_: *mut c_void,
+	codec: GUID,
+	params: *mut NV_ENC_CAPS_PARAM,
+	value: *mut c_int,
+) -> NVENCSTATUS {
+	// SAFETY: the wrapper passes valid params.
+	let params = unsafe { *params };
+	let (status, answer) = driver(|driver| {
+		driver.queried.push((params.version, codec, params.capsToQuery));
+		driver.caps
+	});
+	// SAFETY: the wrapper passes a valid value.
+	unsafe { *value = answer };
+	call("caps");
+	status
 }
 
 unsafe extern "C" fn preset(
@@ -189,6 +221,7 @@ static API: EncodeAPI = EncodeAPI {
 	initialize_encoder: initialize,
 	reconfigure_encoder: reconfigure,
 	destroy_encoder,
+	get_encode_caps: caps,
 	get_encode_preset_config_ex: preset,
 	create_input_buffer: create_input,
 	destroy_input_buffer: destroy_input,

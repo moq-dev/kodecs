@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `decode::Pool` keeps idle hardware decoders for the next stream to reuse.
 - `cuda::Buffer`, NV12 memory on the GPU, with `Session::register_buffer` to encode from it without a
   copy, and `cuda::open`, which returns an error without the CUDA driver instead of panicking.
+- `Encoder::caps` queries what the driver supports for a codec before a session starts, such as its
+  smallest picture.
 - `cuvid::Api::reconfigure_decoder`, for `cuvidReconfigureDecoder`.
 
 ### Changed

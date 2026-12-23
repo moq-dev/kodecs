@@ -15,9 +15,10 @@ use super::{
 	session::Session,
 };
 use crate::sys::nvEncodeAPI::{
-	GUID, NVENCAPI_VERSION, NV_ENC_BUFFER_FORMAT, NV_ENC_CONFIG, NV_ENC_CONFIG_VER, NV_ENC_DEVICE_TYPE,
-	NV_ENC_INITIALIZE_PARAMS, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
-	NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PRESET_CONFIG, NV_ENC_PRESET_CONFIG_VER, NV_ENC_TUNING_INFO,
+	GUID, NVENCAPI_VERSION, NV_ENC_BUFFER_FORMAT, NV_ENC_CAPS, NV_ENC_CAPS_PARAM, NV_ENC_CAPS_PARAM_VER, NV_ENC_CONFIG,
+	NV_ENC_CONFIG_VER, NV_ENC_DEVICE_TYPE, NV_ENC_INITIALIZE_PARAMS, NV_ENC_INITIALIZE_PARAMS_VER,
+	NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PRESET_CONFIG,
+	NV_ENC_PRESET_CONFIG_VER, NV_ENC_TUNING_INFO,
 };
 
 /// Entrypoint for the Encoder API.
@@ -112,6 +113,39 @@ impl Encoder {
 			context: cuda_ctx.cu_ctx(),
 			_device: cuda_ctx,
 		})
+	}
+
+	/// Query what the driver supports for a codec, such as its smallest picture.
+	///
+	/// The meaning of the value depends on `cap`: a size, a count, a bit mask, or 0 or 1.
+	///
+	/// See [NVIDIA docs](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#querying-encoder-capabilities).
+	///
+	/// # Errors
+	///
+	/// Could error if the GPU does not encode `codec` or the driver does not know `cap`.
+	///
+	/// # Examples
+	///
+	/// ```no_run
+	/// # use kodecs_nvenc::{
+	/// #     cuda,
+	/// #     sys::nvEncodeAPI::{NV_ENC_CAPS, NV_ENC_CODEC_H264_GUID},
+	/// #     Encoder,
+	/// # };
+	/// let encoder = Encoder::initialize_with_cuda(cuda::open(0).unwrap()).unwrap();
+	/// let min_width = encoder.caps(NV_ENC_CODEC_H264_GUID, NV_ENC_CAPS::NV_ENC_CAPS_WIDTH_MIN).unwrap();
+	/// ```
+	pub fn caps(&self, codec: GUID, cap: NV_ENC_CAPS) -> Result<i32, EncodeError> {
+		let mut param = NV_ENC_CAPS_PARAM {
+			version: NV_ENC_CAPS_PARAM_VER,
+			capsToQuery: cap,
+			..Default::default()
+		};
+		let mut value = 0;
+		// SAFETY: the session is open until drop, and the driver uses both pointers only during the call.
+		unsafe { (self.api.get_encode_caps)(self.ptr, codec, &mut param, &mut value) }.result(self)?;
+		Ok(value)
 	}
 
 	/// Get the preset config struct from the given codec GUID, preset GUID,
@@ -361,92 +395,4 @@ impl EncoderInitParams {
 }
 
 #[cfg(test)]
-mod tests {
-	use std::cell::RefCell;
-
-	use super::*;
-	use crate::safe::result::ErrorKind;
-
-	fn handle() -> *mut c_void {
-		ptr::NonNull::<u8>::dangling().as_ptr().cast()
-	}
-
-	fn fail(kind: ErrorKind) -> Result<(), EncodeError> {
-		Err(EncodeError::new(kind, None))
-	}
-
-	#[test]
-	fn failed_open_destroys_the_partial_session() {
-		let destroyed = RefCell::new(Vec::new());
-		let error = open_session(
-			|encoder| {
-				*encoder = handle();
-				fail(ErrorKind::InvalidVersion)
-			},
-			|encoder| {
-				destroyed.borrow_mut().push(encoder);
-				Ok(())
-			},
-		)
-		.expect_err("open failed");
-		assert_eq!(error.kind(), ErrorKind::InvalidVersion);
-		assert!(error.cleanup().is_none());
-		assert_eq!(*destroyed.borrow(), [handle()]);
-	}
-
-	#[test]
-	fn failed_destroy_keeps_the_open_error() {
-		let error = open_session(
-			|encoder| {
-				*encoder = handle();
-				fail(ErrorKind::NoEncodeDevice)
-			},
-			|_| fail(ErrorKind::InvalidPtr),
-		)
-		.expect_err("open failed");
-		assert_eq!(error.kind(), ErrorKind::NoEncodeDevice);
-		assert_eq!(error.cleanup().map(EncodeError::kind), Some(ErrorKind::InvalidPtr));
-	}
-
-	#[test]
-	fn failed_open_without_a_handle_destroys_nothing() {
-		let error = open_session(|_| fail(ErrorKind::OutOfMemory), |_| panic!("destroyed a null session"))
-			.expect_err("open failed");
-		assert_eq!(error.kind(), ErrorKind::OutOfMemory);
-	}
-
-	#[test]
-	fn lookahead_and_b_frames_hold_output() {
-		let mut config = NV_ENC_CONFIG::default();
-		assert_eq!(held_output_reason(&config), None);
-
-		config.frameIntervalP = 1;
-		assert_eq!(held_output_reason(&config), None);
-
-		config.rcParams.set_enableLookahead(1);
-		assert!(held_output_reason(&config).is_some());
-		config.rcParams.set_enableLookahead(0);
-
-		config.rcParams.set_enableExtLookahead(1);
-		assert!(held_output_reason(&config).is_some());
-		config.rcParams.set_enableExtLookahead(0);
-
-		config.frameIntervalP = 2;
-		assert!(held_output_reason(&config).is_some());
-		config.frameIntervalP = 0;
-		assert_eq!(held_output_reason(&config), None);
-	}
-
-	#[test]
-	fn successful_open_destroys_nothing() {
-		let encoder = open_session(
-			|encoder| {
-				*encoder = handle();
-				Ok(())
-			},
-			|_| panic!("destroyed a live session"),
-		)
-		.unwrap();
-		assert_eq!(encoder, handle());
-	}
-}
+mod test;
