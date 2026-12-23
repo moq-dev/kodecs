@@ -315,9 +315,10 @@ jobs:
             # A full fetch, as a shallow one would leave a writer's checkout shallow.
             git fetch --no-tags origin "$base"
           fi
-          # One swole CLI runs both trees, and it refuses a harness from another release, so
-          # the first run after a swole bump measures the current tree alone.
-          swole() { git show "$1:Cargo.lock" | awk '$0 == "name = \"swole\"" { getline; print $3 }'; }
+          # One swole CLI runs both trees, and it refuses a harness that speaks another wire
+          # protocol. Only a breaking release raises the protocol, so the first run after one
+          # measures the current tree alone.
+          swole() { git show "$1:Cargo.lock" | awk -F '[".]' '$0 == "name = \"swole\"" { getline; print $2 "." $3 }'; }
           if [[ -n $base && $(swole "$base") != $(swole HEAD) ]]; then
             echo "::notice::The baseline $base has swole $(swole "$base") and this tree $(swole HEAD), so this run measures the current tree alone."
             base=
@@ -483,8 +484,8 @@ jobs:
           if-no-files-found: error
 
   # Reports even when a shard failed, then fails on any benchmark no shard timed. It lists every
-  # verdict but fails on none until identical trees stop reading as slower
-  # (https://github.com/kixel-ai/swole/issues/370).
+  # verdict but fails on none, as identical trees can still read as slower
+  # (https://github.com/kixel-ai/swole/issues/434).
   bench-report:
     name: Report Rust benchmarks
     needs: [bench-plan, bench]
@@ -507,13 +508,13 @@ jobs:
         run: |
           shopt -s nullglob
           reports=("$RUNNER_TEMP"/reports/*/bench.json)
-          # Added and removed benchmarks have no change. In schema 4 a paired ratio can be
-          # diagnostic only, even when its interval excludes 1.
+          # Added and removed benchmarks have no change. An unresolved ratio is diagnostic
+          # only, even when its interval excludes 1.
           jq -nr --arg base "$BENCH_BASE" --argjson matrix "$MATRIX" '
             [inputs] as $reports
-            | if any($reports[]; (.schema_version | IN(3, 4) | not) or .mode != "bench"
+            | if any($reports[]; .schema_version != 4 or .mode != "bench"
                 or (.benchmarks | type != "object" or length == 0) or (.base // "") != $base) then
-                error("expected nonempty swole bench reports (schema 3 or 4) against the planned base")
+                error("expected nonempty swole bench reports (schema 4) against the planned base")
               else . end
             | ([$matrix.include[].benchmarks[]] | sort) as $listed
             | ([$reports[].benchmarks | keys[]] | sort) as $timed
@@ -522,8 +523,7 @@ jobs:
             | if ($timed | length) != ($timed | unique | length) then error("a benchmark was timed twice")
               elif ($extra | length) > 0 then error("timed unlisted benchmarks: \($extra)")
               else . end
-            | [$reports[] | .schema_version as $schema
-              | .benchmarks | to_entries[]
+            | [$reports[].benchmarks | to_entries[]
               | select(.value.base and .value.head)
               | .value.change as $change
               | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number")) then
@@ -531,7 +531,7 @@ jobs:
                 elif $change.verdict == "unchanged" then empty
                 elif ($change.verdict | IN("slower", "faster")) then
                   "- `\(.key)` · \($change.verdict) · \($change.value)× [\($change.lower), \($change.upper)]"
-                elif $schema == 4 and $change.verdict == "unresolved" then
+                elif $change.verdict == "unresolved" then
                   [.value.windows.base.window, .value.windows.head.window] as $windows
                   | if $change.reason == "mixed_window" and ($windows | sort) == ["call", "sample"] then
                       "- `\(.key)` · unresolved · mixed timing windows (\($windows | join(" → ")))"

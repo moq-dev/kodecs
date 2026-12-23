@@ -30,11 +30,10 @@
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
     };
-    # Pin the CLI to the 0.2.0 release commit. Update it with the bench crates' exact swole
-    # requirement, so they speak the same protocol; the exact requirement keeps release-plz's
-    # lockfile update from moving the harness alone. Swole keeps its own nixpkgs for Valgrind.
+    # The CLI's release. It runs any harness speaking its wire protocol, so the bench crates take
+    # a caret requirement and only a release that raises the protocol must move with them.
     swole = {
-      url = "github:kixel-ai/swole/59ad9a247c05bc5c10a766123898c0309d977a58";
+      url = "github:kixel-ai/swole/cargo-swole-v0.3.0";
       inputs.flake-utils.follows = "flake-utils";
     };
     # NixOS 24.05 for its libpipewire 1.0, the oldest still in long-term distributions such as

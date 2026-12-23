@@ -23,8 +23,8 @@ thiserror = "2"
 [dev-dependencies]
 # Itself with `internals`, which the kernel benchmarks read, so `swole` builds them unasked.
 kodecs-opus = { path = ".", features = ["internals"] }
-# Exactly the release flake.nix pins for the swole CLI, which refuses any other harness.
-swole = "=0.2.0"
+# Must speak the wire protocol of the swole CLI flake.nix pins.
+swole = "0.3.0"
 
 [[bench]]
 name = "kernels"

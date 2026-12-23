@@ -71,7 +71,3 @@ read-only fixture root to `swole test` while it bridges to `vango test`.
 ## Closes
 
 - [#312](https://github.com/moq-dev/kodecs/issues/312)
-
-## Related
-
-- [Move to the next swole release](/quest/m1/swole-release.md) - 0.2.0 cannot replay the sandboxed pass across runs, so the saving shows only after it

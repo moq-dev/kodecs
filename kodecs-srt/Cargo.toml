@@ -50,8 +50,8 @@ klaw = "0.6.0"
 pretty_assertions = "1.3.0"
 proptest = "1.0.0"
 rand_distr = "0.6.0"
-# Exactly the release flake.nix pins for the swole CLI, which refuses any other harness.
-swole = "=0.2.0"
+# Must speak the wire protocol of the swole CLI flake.nix pins.
+swole = "0.3.0"
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.

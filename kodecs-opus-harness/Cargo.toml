@@ -21,8 +21,8 @@ libloading = "0.9.1"
 cc = "1.12.0"
 
 [dev-dependencies]
-# Exactly the release flake.nix pins for the swole CLI, which refuses any other harness.
-swole = "=0.2.0"
+# Must speak the wire protocol of the swole CLI flake.nix pins.
+swole = "0.3.0"
 tempfile = "3.27.0"
 
 [[example]]
