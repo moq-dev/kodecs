@@ -55,14 +55,14 @@ impl FrameIntervalEnum {
 		unsafe {
 			#[expect(non_upper_case_globals, reason = "the arms match bindgen's C constant names")]
 			match desc.type_ {
-				v4l2_frmivaltypes_V4L2_FRMIVAL_TYPE_DISCRETE => Ok(FrameIntervalEnum::Discrete(Fraction::from(
+				v4l2_frmivaltypes_V4L2_FRMIVAL_TYPE_DISCRETE => Ok(FrameIntervalEnum::Discrete(Fraction::from_raw(
 					desc.__bindgen_anon_1.discrete,
 				))),
 				v4l2_frmivaltypes_V4L2_FRMIVAL_TYPE_CONTINUOUS | v4l2_frmivaltypes_V4L2_FRMIVAL_TYPE_STEPWISE => Ok({
 					FrameIntervalEnum::Stepwise(Stepwise {
-						min: Fraction::from(desc.__bindgen_anon_1.stepwise.min),
-						max: Fraction::from(desc.__bindgen_anon_1.stepwise.max),
-						step: Fraction::from(desc.__bindgen_anon_1.stepwise.step),
+						min: Fraction::from_raw(desc.__bindgen_anon_1.stepwise.min),
+						max: Fraction::from_raw(desc.__bindgen_anon_1.stepwise.max),
+						step: Fraction::from_raw(desc.__bindgen_anon_1.stepwise.step),
 					})
 				}),
 				typ => Err(io::Error::new(

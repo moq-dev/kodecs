@@ -26,20 +26,18 @@ impl fmt::Display for Fraction {
 	}
 }
 
-impl From<v4l2_fract> for Fraction {
-	fn from(frac: v4l2_fract) -> Self {
+impl Fraction {
+	pub(crate) fn from_raw(frac: v4l2_fract) -> Self {
 		Self {
 			numerator: frac.numerator,
 			denominator: frac.denominator,
 		}
 	}
-}
 
-impl From<Fraction> for v4l2_fract {
-	fn from(fraction: Fraction) -> Self {
-		Self {
-			numerator: fraction.numerator,
-			denominator: fraction.denominator,
+	pub(crate) fn to_raw(self) -> v4l2_fract {
+		v4l2_fract {
+			numerator: self.numerator,
+			denominator: self.denominator,
 		}
 	}
 }

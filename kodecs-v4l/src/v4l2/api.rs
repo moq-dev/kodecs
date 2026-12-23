@@ -20,23 +20,6 @@ use crate::v4l2::vidioc;
 ///   `V4L2_MEMORY_USERPTR` buffer it queues, must stay allocated and free of
 ///   conflicting Rust access until the driver releases it, by a dequeue or
 ///   `VIDIOC_STREAMOFF`.
-///
-/// # Example
-///
-/// ```no_run
-/// use std::mem;
-/// use std::os::fd::AsRawFd;
-///
-/// use kodecs_v4l::sys::*;
-/// use kodecs_v4l::v4l2;
-///
-/// let node = std::fs::OpenOptions::new().read(true).write(true).open("/dev/video0")?;
-/// // SAFETY: `v4l2_capability` is integers, valid as zeros.
-/// let mut caps: v4l2_capability = unsafe { mem::zeroed() };
-/// // SAFETY: `node` is an open V4L2 node, and QUERYCAP writes one `v4l2_capability`.
-/// unsafe { v4l2::ioctl(node.as_raw_fd(), v4l2::vidioc::VIDIOC_QUERYCAP, (&raw mut caps).cast())? };
-/// # Ok::<(), std::io::Error>(())
-/// ```
 pub unsafe fn ioctl(
 	fd: std::os::raw::c_int,
 	request: vidioc::_IOC_TYPE,
@@ -60,34 +43,32 @@ pub unsafe fn ioctl(
 	}
 }
 
-/// Calls `mmap(2)`, which maps a buffer into this process at the cookie
-/// `VIDIOC_QUERYBUF` reports as its offset. Errors carry errno.
+/// Maps the `length` bytes of a buffer at `offset`, the cookie `VIDIOC_QUERYBUF`
+/// reports, into this process for reading and writing (`mmap(2)`). Errors carry
+/// errno.
 ///
-/// # Safety
-///
-/// - With `MAP_FIXED` in `flags`, the range at `start` must be the caller's
-///   to replace, as the new mapping discards what was there. Otherwise
-///   `start` is only a hint, and null lets the kernel pick.
-/// - The caller owns the returned mapping of `length` bytes until it calls
-///   [`munmap`], and must not touch it afterward. While the buffer is queued
-///   with the driver, the device may write it at any time, so Rust code may
-///   hold no reference to it then.
-pub unsafe fn mmap(
-	start: *mut std::os::raw::c_void,
-	length: usize,
-	prot: std::os::raw::c_int,
-	flags: std::os::raw::c_int,
-	fd: std::os::raw::c_int,
-	offset: libc::off_t,
-) -> io::Result<*mut std::os::raw::c_void> {
+/// The caller owns the mapping until it calls [`munmap`]. While the buffer is
+/// queued with the driver, the device may write it at any time, so Rust code may
+/// hold no reference to it then.
+pub fn mmap(fd: std::os::raw::c_int, length: usize, offset: libc::off_t) -> io::Result<*mut std::os::raw::c_void> {
 	#[cfg(test)]
 	if let Some(ptr) = mock::mmap(length, offset) {
 		return Ok(ptr);
 	}
 
-	// SAFETY: the caller upholds this function's contract.
-	let ret = unsafe { libc::mmap(start, length, prot, flags, fd, offset) };
-	if ret as usize == usize::MAX {
+	// SAFETY: a null start without `MAP_FIXED` asks for a fresh address, so this
+	// replaces no memory, and a bad `fd` only fails.
+	let ret = unsafe {
+		libc::mmap(
+			std::ptr::null_mut(),
+			length,
+			libc::PROT_READ | libc::PROT_WRITE,
+			libc::MAP_SHARED,
+			fd,
+			offset,
+		)
+	};
+	if ret == libc::MAP_FAILED {
 		Err(io::Error::last_os_error())
 	} else {
 		Ok(ret)

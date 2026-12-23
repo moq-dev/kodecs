@@ -1,4 +1,6 @@
 #![warn(missing_docs)]
+// Keeps the private kernel structs out of the public API.
+#![warn(unnameable_types)]
 // The crate is empty off Linux, so its docs, whose links and example need the
 // API, apply only there.
 #![cfg_attr(not(target_os = "linux"), doc = "Video4Linux 2 bindings, available only on Linux.")]
@@ -32,32 +34,22 @@ println!("Frame size: {}, seq: {}, timestamp: {}", frame.len(), meta.sequence, m
 
 # Ownership
 
-A [`Device`] and every stream opened on it share one
-[`Handle`](device::Handle), so the device node stays open until the last of
-them drops, and a stream may outlive its `Device`. A
-[`Stream`](io::mmap::Stream) owns its memory-mapped buffers and lends each
-captured frame until the next [`next_frame`](io::mmap::Stream::next_frame)
-call; see each for the details.
+A [`Device`] and every stream and codec opened on it share one file
+descriptor, so the device node stays open until the last of them drops, and a
+stream may outlive its `Device`. A [`Stream`](io::mmap::Stream) owns its
+memory-mapped buffers and lends each captured frame until the next
+[`next_frame`](io::mmap::Stream::next_frame) call; see each for the details.
 
 # Hardware codecs
 
 [`m2m`] drives a memory-to-memory encoder or decoder. No hardware codec has been
 verified yet, only the kernel's virtual one.
-
-# Raw access
-
-For ioctls the safe API lacks, [`sys`] holds the
-kernel's structs and [`v4l2`] the unsafe calls and request codes. Pass them
-[`Handle::fd`](device::Handle::fd); each call's `# Safety` section states what
-the caller must uphold.
 "#
 )]
 #![cfg(target_os = "linux")]
 
-pub mod sys;
-
-/// Raw V4L2 calls and ioctl request codes, for what the safe API leaves out.
-pub mod v4l2;
+mod sys;
+mod v4l2;
 
 /// The flags and metadata of a dequeued buffer.
 pub mod buffer;
@@ -67,7 +59,7 @@ pub mod capability;
 pub mod context;
 /// Driver settings, such as a codec's bitrate.
 pub mod control;
-/// Opening a device node, listing what it supports, and the file descriptor it shares with its streams.
+/// Opening a device node, and what it supports.
 pub mod device;
 mod enumerate;
 /// Pixel formats: the negotiated format, its four-character code, and format descriptions.

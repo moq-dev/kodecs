@@ -196,7 +196,7 @@ fn a_buffer_the_driver_does_not_hold_is_refused() {
 #[test]
 fn a_queued_buffer_is_out_of_reach() {
 	let codec = Codec::new();
-	let handle = codec.device().handle();
+	let handle = codec.device().handle;
 	let mut arena = Arena::new(&handle, Type::OutputMplane, BUFFERS).unwrap();
 	arena.queue(0, &[1], Timestamp::default()).unwrap();
 	assert!(arena.plane(0, 0).is_none());

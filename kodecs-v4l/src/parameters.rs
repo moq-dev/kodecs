@@ -91,22 +91,20 @@ impl fmt::Display for Parameters {
 	}
 }
 
-impl From<v4l2_captureparm> for Parameters {
-	fn from(params: v4l2_captureparm) -> Self {
+impl Parameters {
+	pub(crate) fn from_raw(params: v4l2_captureparm) -> Self {
 		Self {
 			capabilities: Capabilities::from(params.capability),
 			modes: Modes::from(params.capturemode),
-			interval: Fraction::from(params.timeperframe),
+			interval: Fraction::from_raw(params.timeperframe),
 		}
 	}
-}
 
-impl From<Parameters> for v4l2_captureparm {
-	fn from(parameters: Parameters) -> Self {
-		Self {
-			capability: parameters.capabilities.into(),
-			capturemode: parameters.modes.into(),
-			timeperframe: parameters.interval.into(),
+	pub(crate) fn to_raw(self) -> v4l2_captureparm {
+		v4l2_captureparm {
+			capability: self.capabilities.into(),
+			capturemode: self.modes.into(),
+			timeperframe: self.interval.to_raw(),
 			// SAFETY: `v4l2_captureparm` is integers, valid as zeros.
 			..unsafe { mem::zeroed() }
 		}

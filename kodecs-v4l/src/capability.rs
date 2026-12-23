@@ -111,8 +111,8 @@ pub struct Capabilities {
 	pub capabilities: Flags,
 }
 
-impl From<v4l2_capability> for Capabilities {
-	fn from(cap: v4l2_capability) -> Self {
+impl Capabilities {
+	pub(crate) fn from_raw(cap: v4l2_capability) -> Self {
 		Self {
 			driver: crate::c_string(&cap.driver),
 			card: crate::c_string(&cap.card),

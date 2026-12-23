@@ -51,8 +51,8 @@ impl fmt::Display for Format {
 	}
 }
 
-impl From<v4l2_pix_format> for Format {
-	fn from(fmt: v4l2_pix_format) -> Self {
+impl Format {
+	pub(crate) fn from_raw(fmt: v4l2_pix_format) -> Self {
 		Self {
 			width: fmt.width,
 			height: fmt.height,
@@ -61,16 +61,14 @@ impl From<v4l2_pix_format> for Format {
 			size: fmt.sizeimage,
 		}
 	}
-}
 
-impl From<Format> for v4l2_pix_format {
-	fn from(format: Format) -> Self {
-		Self {
-			width: format.width,
-			height: format.height,
-			pixelformat: format.fourcc.into(),
-			bytesperline: format.stride,
-			sizeimage: format.size,
+	pub(crate) fn to_raw(self) -> v4l2_pix_format {
+		v4l2_pix_format {
+			width: self.width,
+			height: self.height,
+			pixelformat: self.fourcc.into(),
+			bytesperline: self.stride,
+			sizeimage: self.size,
 			// SAFETY: `v4l2_pix_format` is integers, valid as zeros.
 			..unsafe { mem::zeroed() }
 		}

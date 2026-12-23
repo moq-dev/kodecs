@@ -185,7 +185,7 @@ impl State {
 					size: IMAGE_LEN,
 					..Format::new(50, 40, FourCC::new(b"YUYV"))
 				}
-				.into();
+				.to_raw();
 			}
 			vidioc::VIDIOC_ENUM_FMT => {
 				// SAFETY: as for REQBUFS.

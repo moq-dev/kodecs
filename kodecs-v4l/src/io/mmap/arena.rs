@@ -200,17 +200,7 @@ impl Arena {
 		let len = plane.length as usize;
 		// SAFETY: a queue of `V4L2_MEMORY_MMAP` buffers fills in `mem_offset`.
 		let offset = mmap_offset(unsafe { plane.m.mem_offset })?;
-		// SAFETY: a null `start` asks for a fresh address, so this replaces no memory.
-		let ptr = unsafe {
-			v4l2::mmap(
-				std::ptr::null_mut(),
-				len,
-				libc::PROT_READ | libc::PROT_WRITE,
-				libc::MAP_SHARED,
-				self.handle().fd(),
-				offset,
-			)?
-		};
+		let ptr = v4l2::mmap(self.handle().fd(), len, offset)?;
 		let ptr = NonNull::new(ptr.cast()).ok_or_else(|| io::Error::other("mmap returned null"))?;
 		// SAFETY: a fresh MAP_SHARED read/write mapping of `len` bytes, which
 		// nothing else knows of.
@@ -274,7 +264,7 @@ impl Arena {
 		buf.queued = false;
 		Ok(Dequeued {
 			index: desc.index,
-			metadata: Metadata::from(&desc),
+			metadata: Metadata::from_raw(&desc),
 			// `bytesused` counts the header that `data_offset` skips.
 			payload: planes.map(|plane| plane.data_offset.min(plane.bytesused)..plane.bytesused),
 		})

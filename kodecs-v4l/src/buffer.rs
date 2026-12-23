@@ -102,9 +102,6 @@ impl fmt::Display for Flags {
 pub struct Metadata {
 	/// Buffer flags
 	pub flags: Flags,
-	/// Field order of the image (`v4l2_field`), such as `V4L2_FIELD_NONE` for
-	/// progressive frames
-	pub field: u32,
 	/// When the frame was captured, with [`Flags::TIMESTAMP_MASK`] saying against
 	/// which clock, or the timestamp its input buffer was queued with
 	pub timestamp: Timestamp,
@@ -112,11 +109,10 @@ pub struct Metadata {
 	pub sequence: u32,
 }
 
-impl From<&v4l2_buffer> for Metadata {
-	fn from(buffer: &v4l2_buffer) -> Self {
+impl Metadata {
+	pub(crate) fn from_raw(buffer: &v4l2_buffer) -> Self {
 		Self {
 			flags: buffer.flags.into(),
-			field: buffer.field,
 			timestamp: Timestamp {
 				sec: buffer.timestamp.tv_sec,
 				usec: buffer.timestamp.tv_usec as libc::time_t,

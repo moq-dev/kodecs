@@ -860,7 +860,7 @@ mod vivid {
 			caps.contains(capture).then_some(())
 		});
 		let codec = Codec {
-			handle: device.handle(),
+			handle: device.handle.clone(),
 		};
 		for (fourcc, header) in [(b"NM16", [HEADER, 0]), (b"NM61", [0, HEADER])] {
 			let request = Request::new(320, 180, FourCC::new(fourcc));

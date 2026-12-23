@@ -7,7 +7,7 @@ use super::*;
 fn devices_close_on_exec() {
 	// Opening touches no V4L2 ioctl, so any node stands in for a camera.
 	let device = Device::with_path("/dev/null").expect("open /dev/null");
-	let flags = unsafe { libc::fcntl(device.handle().fd(), libc::F_GETFD) };
+	let flags = unsafe { libc::fcntl(device.handle.fd(), libc::F_GETFD) };
 	assert!(flags >= 0, "F_GETFD: {}", io::Error::last_os_error());
 	assert_ne!(flags & libc::FD_CLOEXEC, 0);
 }

@@ -1,9 +1,9 @@
 # kodecs-v4l
 
-Safe Rust bindings for the Linux kernel's Video4Linux 2 API. They originally
-shipped as `moq-v4l` for camera capture and memory-to-memory hardware codecs
-in `moq-video`. See the [migration guide](MIGRATE.md) when upgrading from
-`moq-v4l`.
+Safe Rust bindings for the Linux kernel's Video4Linux 2 API, with no raw ioctl
+layer to call. They originally shipped as `moq-v4l` for camera capture and
+memory-to-memory hardware codecs in `moq-video`. See the
+[migration guide](MIGRATE.md) when upgrading.
 
 This is a fork of [`v4l`](https://github.com/raymanfx/libv4l-rs) (MIT,
 Copyright Christopher N. Hesse). The `videodev2.h` bindings
@@ -43,9 +43,10 @@ The tests run on the kernel's virtual codec, `vicodec`, which cannot exercise:
 
 The bindings are arch-independent: integer types are fixed-width, and
 `timeval` / `timespec` come from `libc`. Their layout assertions hold the
-x86_64 Linux ABI, so they compile only in that target's tests. Regenerate them
-from Linux 6.12's UAPI headers with `bindgen-cli` and libclang by running
-[`src/sys/bindgen.sh`](src/sys/bindgen.sh), which says how to build the headers.
+x86_64 Linux ABI, so they compile only in that target's tests. They are private,
+and hold only what the crate uses. To add to them, extend the lists in
+[`src/sys/bindgen.sh`](src/sys/bindgen.sh) and run it with `bindgen-cli`, libclang,
+and Linux 6.12's UAPI headers, which it says how to build.
 
 ## Upstream
 

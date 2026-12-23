@@ -20,9 +20,8 @@ use crate::v4l2;
 
 /// An open V4L2 device node.
 ///
-/// It shares its file descriptor with each stream opened on it through a
-/// [`Handle`], so dropping the device closes the node only once every such
-/// stream has dropped too.
+/// It shares its file descriptor with each stream and codec opened on it, so the
+/// node closes only once all of them have dropped too.
 pub struct Device {
 	pub(crate) handle: Arc<Handle>,
 }
@@ -47,12 +46,6 @@ impl Device {
 		})
 	}
 
-	/// Returns a shared reference to the open file descriptor, for raw
-	/// [`v4l2`] calls.
-	pub fn handle(&self) -> Arc<Handle> {
-		self.handle.clone()
-	}
-
 	/// Queries the node's driver, name, and capabilities (`VIDIOC_QUERYCAP`).
 	pub fn query_caps(&self) -> io::Result<Capabilities> {
 		// SAFETY: all-zero is a valid `v4l2_capability`, the fd is open while
@@ -65,7 +58,7 @@ impl Device {
 				&mut v4l2_caps as *mut _ as *mut std::os::raw::c_void,
 			)?;
 
-			Ok(Capabilities::from(v4l2_caps))
+			Ok(Capabilities::from_raw(v4l2_caps))
 		}
 	}
 
@@ -77,7 +70,7 @@ impl Device {
 			let mut fmt: v4l2_format = mem::zeroed();
 			fmt.type_ = buffer::Type::Capture as u32;
 			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_G_FMT, (&raw mut fmt).cast())?;
-			Ok(fmt.fmt.pix.into())
+			Ok(Format::from_raw(fmt.fmt.pix))
 		}
 	}
 
@@ -93,9 +86,9 @@ impl Device {
 		unsafe {
 			let mut fmt: v4l2_format = mem::zeroed();
 			fmt.type_ = buffer::Type::Capture as u32;
-			fmt.fmt.pix = (*format).into();
+			fmt.fmt.pix = format.to_raw();
 			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_S_FMT, (&raw mut fmt).cast())?;
-			Ok(fmt.fmt.pix.into())
+			Ok(Format::from_raw(fmt.fmt.pix))
 		}
 	}
 
@@ -108,7 +101,7 @@ impl Device {
 			let mut parm: v4l2_streamparm = mem::zeroed();
 			parm.type_ = buffer::Type::Capture as u32;
 			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_G_PARM, (&raw mut parm).cast())?;
-			Ok(parm.parm.capture.into())
+			Ok(Parameters::from_raw(parm.parm.capture))
 		}
 	}
 
@@ -120,7 +113,7 @@ impl Device {
 		unsafe {
 			let mut parm: v4l2_streamparm = mem::zeroed();
 			parm.type_ = buffer::Type::Capture as u32;
-			parm.parm.capture = (*params).into();
+			parm.parm.capture = params.to_raw();
 			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_S_PARM, (&raw mut parm).cast())?;
 		}
 		self.params()
@@ -269,7 +262,7 @@ impl Device {
 /// streams.
 ///
 /// Dropping the last reference closes the node.
-pub struct Handle {
+pub(crate) struct Handle {
 	fd: OwnedFd,
 	/// One bit per [`buffer::Type`] whose queue a stream holds, since a second
 	/// stream's `VIDIOC_REQBUFS` would silently replace the first's buffers.
@@ -301,13 +294,8 @@ impl Handle {
 		})
 	}
 
-	/// Returns the raw file descriptor, open while this handle lives.
-	///
-	/// The handle owns it: never close it, and stop using it once the handle
-	/// drops. Raw calls that change state a stream relies on, such as
-	/// `VIDIOC_STREAMOFF` or `VIDIOC_REQBUFS`, break that stream: its later
-	/// calls fail or read stale buffers.
-	pub fn fd(&self) -> std::os::raw::c_int {
+	/// The raw file descriptor, open while this handle lives.
+	pub(crate) fn fd(&self) -> std::os::raw::c_int {
 		self.fd.as_raw_fd()
 	}
 

@@ -8,7 +8,7 @@ fn query(capabilities: u32, device_caps: u32) -> Flags {
 		device_caps,
 		..unsafe { mem::zeroed() }
 	};
-	Capabilities::from(cap).capabilities
+	Capabilities::from_raw(cap).capabilities
 }
 
 #[test]

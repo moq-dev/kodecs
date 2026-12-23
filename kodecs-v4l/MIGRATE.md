@@ -4,15 +4,35 @@ How to update your code for each breaking change, newest first.
 
 ## kodecs-v4l 0.3 -> 0.4
 
-`Device` lists what a camera supports, so no caller needs an enumeration ioctl.
+The raw bindings are private: every ioctl goes through the safe API.
+
+- The `sys` and `v4l2` modules, `device::Handle`, and `Device::handle()` are gone.
+  Replace each raw call:
+
+  | Raw call | Safe replacement |
+  | --- | --- |
+  | `v4l2::open` | `Device::with_path` |
+  | `VIDIOC_ENUM_FMT` on a camera | `Device::formats()` |
+  | `VIDIOC_ENUM_FRAMESIZES` | `Device::frame_sizes(fourcc)` |
+  | `VIDIOC_ENUM_FRAMEINTERVALS` | `Device::frame_intervals(fourcc, width, height)` |
+  | `VIDIOC_{QUERYCTRL, G_CTRL, S_CTRL}` | `Device::{has_control, control, set_control}` with a constant from `control` |
+  | `Handle::poll` on a camera | `Stream::next_frame`, with the timeout given to `Stream::new` |
+  | `VIDIOC_ENUM_FMT` on a codec | `m2m::formats(&device, queue)` |
+  | Formats, buffers, events, and commands on a codec | `m2m::{Encoder, Decoder}` and the queues they open |
+
+  For an ioctl with no replacement, open the node with `std::fs::OpenOptions` and
+  use your own bindings.
+- This crate's types no longer convert to or from the kernel's structs, as in
+  `Format::from(v4l2_pix_format)` or `FrameSizeEnum::try_from(v4l2_frmsizeenum)`.
+- `Metadata::field` is gone, as `sys` held the constants that named its values.
+
+`Device` lists what a camera supports.
 
 - `Capture::enum_formats` is gone. `Device::formats()` returns a lazy iterator of
   `io::Result<Description>`: collect it into an `io::Result<Vec<_>>` for the old
   result, or stop at the first format you want.
-- `Device::frame_sizes(fourcc)` and `Device::frame_intervals(fourcc, width, height)`
-  replace raw `VIDIOC_ENUM_FRAMESIZES` and `VIDIOC_ENUM_FRAMEINTERVALS` calls.
-- `FrameSizeEnum::try_from`, `FrameIntervalEnum::try_from`, and
-  `Description::from` no longer convert the kernel's structs; use the listings.
+- `Memory`, `buffer::Type`, and `Description::typ` are gone, as a `Device` lists and
+  captures only video.
 
 ```rust
 for size in dev.frame_sizes(FourCC::new(b"MJPG")) {
@@ -33,10 +53,6 @@ A `Stream` only captures, and starts when it opens.
 - `Device::{format, set_format, params, set_params}` are inherent: drop the
   `video::Capture` import. `video::capture::{Parameters, Modes}` moved to
   `parameters`, and the `video` module is gone.
-- `Handle::poll` and `v4l2::open` are gone. Use `libc::poll` and
-  `std::fs::OpenOptions` for raw access.
-- `Memory`, `buffer::Type`, and `Description::typ` are gone. For raw ioctls, use
-  `sys::v4l2_memory_V4L2_MEMORY_MMAP` and `sys::v4l2_buf_type_*`.
 - `io::mmap::stream` is private; import `io::mmap::Stream`.
 
 ```rust
@@ -50,8 +66,8 @@ let mut stream = Stream::new(&dev, buffers, Some(Duration::from_secs(1)))?;
 let (frame, meta) = stream.next_frame()?;
 ```
 
-New, and replacing raw ioctls: `m2m` drives hardware codecs, and
-`Device::{control, set_control, has_control}` take the controls in `control`.
+New: `m2m` drives hardware codecs, `Device::{control, set_control, has_control}` take
+the settings in `control`, and `Timestamp` converts to and from `Duration`.
 
 ## kodecs-v4l 0.2 -> 0.3
 

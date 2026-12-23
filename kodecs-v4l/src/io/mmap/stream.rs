@@ -9,9 +9,9 @@ use crate::io::mmap::arena::Arena;
 
 /// A capture queue whose memory-mapped buffers the driver fills with frames.
 ///
-/// The stream holds its own [`Handle`](crate::device::Handle), so it may outlive the [`Device`] it was
-/// opened on. It owns its buffers: dropping it stops capture, unmaps every
-/// buffer, and asks the driver to free them.
+/// The stream may outlive the [`Device`] it was opened on. It owns its buffers:
+/// dropping it stops capture, unmaps every buffer, and asks the driver to free
+/// them.
 ///
 /// A [`Device`] holds at most one stream: a second [`new`](Stream::new) fails
 /// until the first drops.

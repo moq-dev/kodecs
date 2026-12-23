@@ -229,12 +229,12 @@ impl Encoder {
 		// SAFETY: `v4l2_streamparm` is integers, valid as zeros.
 		let mut parm: v4l2_streamparm = unsafe { mem::zeroed() };
 		parm.type_ = Queue::Output.buf_type() as u32;
-		parm.parm.output.timeperframe = interval.into();
+		parm.parm.output.timeperframe = interval.to_raw();
 		// SAFETY: the fd is open while `self` lives, and S_PARM reads and writes one
 		// `v4l2_streamparm`, whose `output` an output type uses.
 		unsafe {
 			self.codec.ioctl(vidioc::VIDIOC_S_PARM, &mut parm)?;
-			Ok(parm.parm.output.timeperframe.into())
+			Ok(Fraction::from_raw(parm.parm.output.timeperframe))
 		}
 	}
 
@@ -425,7 +425,7 @@ impl Codec {
 			));
 		}
 		Ok(Self {
-			handle: device.handle(),
+			handle: device.handle.clone(),
 		})
 	}
 

@@ -4,9 +4,8 @@
 //! file serves every Linux target. Its layout assertions hold x86_64 Linux's
 //! ABI, so they compile only in that target's tests.
 #![allow(clippy::all, reason = "bindgen output")]
-#![expect(missing_docs, reason = "bindgen output; `videodev2.h` documents each item")]
+#![expect(dead_code, reason = "bindgen emits whole structs, unions, and enums")]
 #![expect(non_camel_case_types, reason = "bindgen output")]
-#![expect(non_snake_case, reason = "bindgen output")]
 #![expect(non_upper_case_globals, reason = "bindgen output")]
 
 include!("videodev2.rs");

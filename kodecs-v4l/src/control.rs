@@ -35,6 +35,7 @@ impl<T: sealed::Raw> Value for T {}
 
 pub(crate) mod sealed {
 	/// How a value crosses the ioctl, as the kernel's 32-bit integer.
+	#[expect(unnameable_types, reason = "only this crate's types implement it")]
 	pub trait Raw: Sized {
 		fn into_raw(self) -> i32;
 
