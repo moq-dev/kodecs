@@ -18,8 +18,8 @@ The [2026-12-20 audit](https://github.com/moq-dev/kodecs/pull/398) checked
 - Run workspace Clippy on all targets and features in `.#reference-build`
   with `--cap-lints warn -W unreachable-pub -W unnameable-types`. Use those
   flags in `RUSTDOCFLAGS` for `cargo doc --workspace --no-deps --all-features`.
-  Set `RUSTFLAGS="--cap-lints warn"` too, since rustdoc builds dependencies
-  with rustc and removing the Opus AVX2 exception exposes `deny(unsafe_code)`.
+  Set `RUSTFLAGS="--cap-lints warn"` too, since rustdoc builds dependencies with
+  rustc.
 - Recheck the three handwritten Linux `dead_code` warnings against their
   users. ALSA's macro generates `AudioTstampType::from_c_int` although only
   four of five enums need the reverse conversion. SRT listener tests match
@@ -32,10 +32,9 @@ The [2026-12-20 audit](https://github.com/moq-dev/kodecs/pull/398) checked
   [H.264 encoder and decoder](https://github.com/moq-dev/moq/pull/12637).
   Check H.264's re-exported syntax separately from its optional codecs.
 - Keep the safe Opus port's libopus 1.6.1 operation order for bit-exactness.
-  Check that only feature detection selects AVX2. Keep NVENC's `ResourceApi`
-  and `CompletionDriver` test seams and the `same_session` check that rejects
-  foreign buffers before they reach the driver. RTMP deliberately skips
-  packet 2 verification for Flash compatibility.
+  Keep NVENC's `ResourceApi` and `CompletionDriver` test seams and the
+  `same_session` check that rejects foreign buffers before they reach the
+  driver. RTMP deliberately skips packet 2 verification for Flash compatibility.
 - MPEG-TS still had 89 lint exceptions, 24 in `schedule.rs`.
   This audit removed two by passing the borrowed unit to the SI and table
   checks. Unpadded admission also dropped its unused packet budget.

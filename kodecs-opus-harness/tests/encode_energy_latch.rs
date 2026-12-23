@@ -42,7 +42,7 @@ fn dtx(packets: &[(Vec<u8>, u32)]) -> String {
 
 /// Quiet speech, which analysis never calls active, so only the energy peak decides activity.
 /// After one frame of infinite energy, 1.6.1 goes to DTX for good, where kodecs-opus keeps the DTX
-/// pattern it has without that frame, on both tiers: the frame itself may move a DTX run's edge
+/// pattern it has without that frame: the frame itself may move a DTX run's edge
 /// by a packet, but no more.
 #[test]
 fn infinite_energy_does_not_latch_dtx() {
@@ -64,12 +64,10 @@ fn infinite_energy_does_not_latch_dtx() {
 				if reference.matches('#').count() * 2 > clean.matches('#').count() {
 					failures.push(format!("{label}: C libopus 1.6.1 no longer latches\n{reference}"));
 				}
-				for &implementation in Implementation::EXACT {
-					let ours = dtx(&encode(spec, implementation, edit));
-					let moved = ours.chars().zip(clean.chars()).filter(|(a, b)| a != b).count();
-					if moved > 4 {
-						failures.push(format!("{label}: {implementation} latched\n{clean}\n{ours}"));
-					}
+				let ours = dtx(&encode(spec, Implementation::KodecsOpus, edit));
+				let moved = ours.chars().zip(clean.chars()).filter(|(a, b)| a != b).count();
+				if moved > 4 {
+					failures.push(format!("{label}: kodecs-opus latched\n{clean}\n{ours}"));
 				}
 			}
 		}
@@ -93,11 +91,9 @@ fn infinite_energy_matches_libopus_in_celt() {
 				}
 			};
 			let expected = encode(spec, Implementation::Libopus(Version::V1_6_1), edit);
-			for &implementation in Implementation::EXACT {
-				let actual = encode(spec, implementation, edit);
-				if let Some(index) = (0..expected.len()).find(|&i| expected[i] != actual[i]) {
-					failures.push(format!("{spec} with {bad}: {implementation} packet {index} differs"));
-				}
+			let actual = encode(spec, Implementation::KodecsOpus, edit);
+			if let Some(index) = (0..expected.len()).find(|&i| expected[i] != actual[i]) {
+				failures.push(format!("{spec} with {bad}: packet {index} differs"));
 			}
 		}
 	}
@@ -118,11 +114,9 @@ fn negative_zero_and_subnormals_match_libopus() {
 			_ => {}
 		};
 		let expected = encode(spec, Implementation::Libopus(Version::V1_6_1), edit);
-		for &implementation in Implementation::EXACT {
-			let actual = encode(spec, implementation, edit);
-			if let Some(index) = (0..expected.len()).find(|&i| expected[i] != actual[i]) {
-				failures.push(format!("{spec}: {implementation} packet {index} differs"));
-			}
+		let actual = encode(spec, Implementation::KodecsOpus, edit);
+		if let Some(index) = (0..expected.len()).find(|&i| expected[i] != actual[i]) {
+			failures.push(format!("{spec}: packet {index} differs"));
 		}
 	}
 	assert!(failures.is_empty(), "encodes differ:\n{}", failures.join("\n"));

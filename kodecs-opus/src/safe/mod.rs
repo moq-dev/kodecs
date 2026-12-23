@@ -1,5 +1,4 @@
 //! Scalar, non-ML Opus core, ported from libopus 1.6.1.
-#![forbid(unsafe_code)]
 
 mod celt;
 mod config;

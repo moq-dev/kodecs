@@ -22,7 +22,7 @@ of [main](https://github.com/moq-dev/kodecs/commit/174b45eeee24f6e74310c3de8fafa
   against scalar Rust with guard pages around the buffers. `just reference`
   replays FFmpeg and OpenH264 conformance, benchmark captures, H.264/H.265
   differential corpora and encoder reconstruction checks.
-- Compare both Rust Opus tiers bit for bit with pinned scalar C libopus 1.6.1
+- Compare Rust Opus bit for bit with pinned scalar C libopus 1.6.1
   for both float and signed 16-bit PCM (`soft_clip`, channel mapping, hostile
   packets, extreme gains and DTX). The harness also checks C SIMD with
   `Oracle::Close` (including the AArch64 contracted baseline). `opus_decode` and
@@ -57,10 +57,9 @@ of [main](https://github.com/moq-dev/kodecs/commit/174b45eeee24f6e74310c3de8fafa
   queue ownership and PipeWire's fd-limit path under LSan.
 - Check `just miri` for offline ALSA, PipeWire, VA-API and NVENC coverage (plus
   the seven intentional retention leaks run separately with `-Zmiri-ignore-leaks`).
-  Opus's one unsafe call dispatches to AVX2 after feature detection and runs
-  outside Miri. Compare all 19 targets in `.github/workflows/fuzz.yml` with
-  their regression replay tests (`kodecs-mpegts` proptest and fuzz targets are
-  tracked under `/quest/m2/kodecs-mpegts/`).
+  Compare all 19 targets in `.github/workflows/fuzz.yml` with their
+  regression replay tests (`kodecs-mpegts` proptest and fuzz targets are tracked
+  under `/quest/m2/kodecs-mpegts/`).
 - These libraries keep stream state in memory. Recheck if a crate gains a
   persistent store. Use the 2026-12-20 [code audit](/quest/m2/audit-code.md#test-coverage)
   (78.8% workspace line coverage across all 14 crates, 1,037 passed / 63 ignored)

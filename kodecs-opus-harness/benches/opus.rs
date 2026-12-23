@@ -57,10 +57,8 @@ fn cases(streams: &[&str], variant: Variant, encode: bool) -> Vec<Case> {
 	let mut cases = Vec::new();
 	for spec in SPECS.iter().filter(|spec| streams.contains(&spec.name)) {
 		for &implementation in Implementation::ALL {
-			// The scalar tier is checked, not timed; and only C libopus encodes surround.
-			if implementation == Implementation::KodecsOpusScalar
-				|| (encode && spec.encoder.channels > 2 && implementation == Implementation::KodecsOpus)
-			{
+			// Only C libopus encodes surround.
+			if encode && spec.encoder.channels > 2 && implementation == Implementation::KodecsOpus {
 				continue;
 			}
 			// Contracting without SIMD is how no one ships libopus; it is only a reference.

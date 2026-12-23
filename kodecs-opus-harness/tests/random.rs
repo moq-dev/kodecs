@@ -2,26 +2,21 @@
 
 use kodecs_opus_harness::{Decode, DecoderConfig, Diff, Implementation, Mapping, Version};
 
-/// C libopus's decoder, and each kodecs-opus tier's.
-type Decoders = (Box<dyn Decode>, Vec<(Implementation, Box<dyn Decode>)>);
-
-fn decoders(sample_rate: u32, channels: u8) -> Decoders {
+/// C libopus's decoder, and kodecs-opus's.
+fn decoders(sample_rate: u32, channels: u8) -> (Box<dyn Decode>, Box<dyn Decode>) {
 	let config = DecoderConfig {
 		sample_rate,
 		mapping: Mapping::family0(channels).unwrap(),
 		gain: 0,
 	};
 	let reference = Implementation::Libopus(Version::V1_6_1).decoder(&config).unwrap();
-	let ours = Implementation::EXACT
-		.iter()
-		.map(|&implementation| (implementation, implementation.decoder(&config).unwrap()))
-		.collect();
+	let ours = Implementation::KodecsOpus.decoder(&config).unwrap();
 	(reference, ours)
 }
 
 /// Random packets switch among modes and exercise codewords no encoder writes, such as invalid integers,
-/// truncated frames, and extreme energies, with occasional losses between them. Both kodecs-opus
-/// tiers decode them with C's output and final range, or fail alike.
+/// truncated frames, and extreme energies, with occasional losses between them. kodecs-opus
+/// decodes them with C's output and final range, or fails alike.
 #[test]
 fn random_packets_match_libopus() {
 	let mut rng = 0x2545_f491_4f6c_dd1du64;
@@ -69,25 +64,19 @@ fn random_packets_match_libopus() {
 				{
 					last = samples;
 				}
-				let mut diverged = false;
-				for (implementation, decoder) in &mut ours {
-					let actual = decoder.decode(&packet, &mut actual_pcm[..room * channels]);
-					let same = match (expected, actual) {
-						(Ok(e), Ok(a)) => {
-							e == a
-								&& Diff::new(&expected_pcm[..e * channels], &actual_pcm[..a * channels]).exact()
-								&& reference.final_range() == decoder.final_range()
-						}
-						(e, a) => e == a,
-					};
-					if !same {
-						failures.push(format!(
-							"{sample_rate} Hz {channels}ch {implementation} packet {index} ({packet:02x?}): {expected:?} vs {actual:?}"
-						));
-						diverged = true;
+				let actual = ours.decode(&packet, &mut actual_pcm[..room * channels]);
+				let same = match (expected, actual) {
+					(Ok(e), Ok(a)) => {
+						e == a
+							&& Diff::new(&expected_pcm[..e * channels], &actual_pcm[..a * channels]).exact()
+							&& reference.final_range() == ours.final_range()
 					}
-				}
-				if diverged {
+					(e, a) => e == a,
+				};
+				if !same {
+					failures.push(format!(
+						"{sample_rate} Hz {channels}ch packet {index} ({packet:02x?}): {expected:?} vs {actual:?}"
+					));
 					break;
 				}
 			}
@@ -120,15 +109,13 @@ fn overrunning_redundancy_matches_libopus() {
 	let mut failures = Vec::new();
 	let mut pcm = vec![0.0f32; kodecs_opus_harness::MAX_FRAME];
 	for (index, packet) in packets.iter().enumerate() {
-		let (mut reference, ours) = decoders(48_000, 1);
+		let (mut reference, mut ours) = decoders(48_000, 1);
 		reference.decode(packet, &mut pcm).unwrap();
 		let expected = reference.final_range().unwrap();
-		for (implementation, mut decoder) in ours {
-			decoder.decode(packet, &mut pcm).unwrap();
-			let actual = decoder.final_range().unwrap();
-			if actual != expected {
-				failures.push(format!("packet {index} {implementation}: {actual:#x} vs {expected:#x}"));
-			}
+		ours.decode(packet, &mut pcm).unwrap();
+		let actual = ours.final_range().unwrap();
+		if actual != expected {
+			failures.push(format!("packet {index}: {actual:#x} vs {expected:#x}"));
 		}
 	}
 	assert!(failures.is_empty(), "final ranges differ:\n{}", failures.join("\n"));

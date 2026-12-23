@@ -7,7 +7,7 @@ use super::pitch::pitch_xcorr;
 use super::tables::{FFT_STATES, WINDOW};
 use super::vq::pvq_search;
 use super::{COMBFILTER_MINPERIOD, MAX_PERIOD, OVERLAP};
-use crate::kernels::noise;
+use crate::safe::math::noise;
 
 /// A kernel's call, owning its input and output.
 pub(crate) type Run = Box<dyn FnMut() -> u64>;

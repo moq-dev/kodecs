@@ -12,7 +12,6 @@ use super::super::tables::{LTP_SCALES_Q14, QUANTIZATION_OFFSETS_Q10};
 use super::super::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, MAX_SUB_FRAME_LENGTH};
 use super::dsp::float2int;
 use super::{Config, FrameControl, MAX_DEL_DEC_STATES, MAX_SHAPE_LPC_ORDER};
-use crate::kernels::Isa;
 
 /// `NSQ_LPC_BUF_LENGTH`.
 const LPC_BUF_LENGTH: usize = MAX_LPC_ORDER;
@@ -36,8 +35,6 @@ pub(super) struct State {
 	pub rand_seed: i32,
 	pub prev_gain_q16: i32,
 	pub rewhite_flag: bool,
-	/// What the delayed-decision quantizer runs with.
-	pub isa: Isa,
 }
 
 impl State {
@@ -56,7 +53,6 @@ impl State {
 			rand_seed: 0,
 			prev_gain_q16: 0,
 			rewhite_flag: false,
-			isa: Isa::detect(),
 		}
 	}
 }
@@ -321,7 +317,7 @@ pub(super) fn quantize(
 	}
 
 	if config.n_states_delayed_decision > 1 || config.warping_q16 > 0 {
-		nsq.isa.run(del_dec_kernel(config, nsq, indices, &x16, pulses, &params));
+		quantize_del_dec(config, nsq, indices, &x16, pulses, &params);
 	} else {
 		quantize_plain(config, nsq, indices, &x16, pulses, &params);
 	}
@@ -477,24 +473,10 @@ fn noise_shape_quantizer(
 	nsq.s_lpc_q14.copy_within(length..length + LPC_BUF_LENGTH, 0);
 }
 
-/// [`quantize_del_dec`] as a kernel for [`Isa::run`].
-fn del_dec_kernel<'a>(
-	config: &'a Config,
-	nsq: &'a mut State,
-	indices: &'a mut Indices,
-	x16: &'a [i16; MAX_FRAME_LENGTH],
-	pulses: &'a mut [i8; MAX_FRAME_LENGTH],
-	params: &'a Params,
-) -> impl FnOnce() + 'a {
-	#[inline(always)]
-	move || quantize_del_dec(config, nsq, indices, x16, pulses, params)
-}
-
 /// `silk_NSQ_del_dec_c`: quantize the frame `x16`, keeping `config.n_states_delayed_decision`
 /// candidate paths and deciding each sample up to `DECISION_DELAY` samples later.
 ///
-/// A kernel: it and what it calls inline into [`Isa::run`], which vectorizes them across paths.
-#[inline(always)]
+/// What it calls inlines, so LLVM vectorizes across paths.
 fn quantize_del_dec(
 	config: &Config,
 	nsq: &mut State,
@@ -1013,8 +995,8 @@ fn feedback_loop(diff_q14: i32, data1: &mut [i32], coef: &[i16]) -> i32 {
 	out << 1
 }
 
-/// Plausible quantizer inputs, for the tests and the kernel benchmark.
-#[cfg(any(test, feature = "internals"))]
+/// Plausible quantizer inputs, for the kernel benchmark.
+#[cfg(feature = "internals")]
 pub(super) mod fixture {
 	use super::super::super::channel::{Indices, SignalType};
 	use super::super::super::{LTP_ORDER, Rate};
@@ -1141,88 +1123,6 @@ pub(super) mod fixture {
 			let y = pulse + rng.float(-300.0, 300.0) + 1.6 * state[0] - 0.8 * state[1];
 			state = [y, state[0]];
 			*x = y.clamp(-30000.0, 30000.0);
-		}
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use super::super::super::channel::SignalType;
-	use super::super::super::{MAX_FRAME_LENGTH, MAX_NB_SUBFR, Rate};
-	use super::fixture::{Rng, config, frame, input, state};
-	use super::{State, quantize};
-	use crate::kernels::Isa;
-
-	/// The delayed-decision quantizer's kernel, run with the CPU's SIMD, quantizes exactly as its
-	/// scalar twin does, on plausible input and on input far beyond the quantization step. On a
-	/// CPU without SIMD that kernels use, both run the twin.
-	#[test]
-	fn kernel_matches_scalar() {
-		let mut rng = Rng(0x5eed);
-		for rate in [Rate::Khz8, Rate::Khz12, Rate::Khz16] {
-			for (nb_subfr, n_states, warping, shaping_order) in [
-				(MAX_NB_SUBFR, 2, false, 16),
-				(MAX_NB_SUBFR, 4, false, 24),
-				(2, 4, true, 24),
-				(MAX_NB_SUBFR, 1, true, 16),
-				(MAX_NB_SUBFR, 3, true, 20),
-			] {
-				let config = config(rate, nb_subfr, n_states, warping, shaping_order);
-				let mut scalar = state();
-				scalar.isa = Isa::BASELINE;
-				let mut kernel = state();
-				kernel.isa = Isa::detect();
-				for frame_ix in 0..16 {
-					let signal_type = match rng.int(0, 3) {
-						0 => SignalType::Inactive,
-						1 => SignalType::Unvoiced,
-						_ => SignalType::Voiced,
-					};
-					let (mut control, indices) = frame(&mut rng, &config, signal_type);
-					let mut x = [0f32; MAX_FRAME_LENGTH];
-					if frame_ix % 4 == 3 {
-						control.gains = [1.0 / 64.0; MAX_NB_SUBFR];
-						for (n, x) in x.iter_mut().enumerate() {
-							*x = if (n / 7) % 2 == 0 { 30000.0 } else { -30000.0 };
-						}
-					} else {
-						input(&mut rng, &mut x[..config.frame_length], control.pitch_l[0]);
-					}
-					let x = &x[..config.frame_length];
-
-					let (mut scalar_indices, mut kernel_indices) = (indices, indices);
-					let mut scalar_pulses = [0i8; MAX_FRAME_LENGTH];
-					let mut kernel_pulses = [0i8; MAX_FRAME_LENGTH];
-					quantize(
-						&config,
-						&control,
-						&mut scalar_indices,
-						&mut scalar,
-						&mut scalar_pulses,
-						x,
-					);
-					quantize(
-						&config,
-						&control,
-						&mut kernel_indices,
-						&mut kernel,
-						&mut kernel_pulses,
-						x,
-					);
-
-					let context = format!("{rate:?}, {nb_subfr} subframes, {n_states} states, frame {frame_ix}");
-					assert_eq!(scalar_pulses, kernel_pulses, "{context}");
-					assert_eq!(scalar_indices.seed, kernel_indices.seed, "{context}");
-					assert_eq!(
-						scalar,
-						State {
-							isa: scalar.isa,
-							..kernel.clone()
-						},
-						"{context}"
-					);
-				}
-			}
 		}
 	}
 }

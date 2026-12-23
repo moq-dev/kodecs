@@ -4,7 +4,6 @@
 
 use super::lpc;
 use super::math;
-use crate::kernels::Isa;
 
 /// Accumulate four correlations of `x[..len]` against `y` at lags 0 to 3, in libopus's
 /// unrolled order.
@@ -86,31 +85,23 @@ pub(super) fn inner_prod(x: &[f32], y: &[f32]) -> f32 {
 	xy
 }
 
-/// Correlate `x` against `y` at lags `0..xcorr.len()`.
+/// Correlate `x` against `y` at lags `0..xcorr.len()`: eight at a time, then four, then one.
 ///
 /// Each lag sums its products in order from the first, as libopus's kernel does, so computing
-/// several lags at once, as the wider build vectorizes, changes no result.
+/// several lags at once changes no result.
 pub(in crate::safe) fn pitch_xcorr(x: &[f32], y: &[f32], xcorr: &mut [f32]) {
-	Isa::detect().run(pitch_xcorr_lags(x, y, xcorr));
-}
-
-/// [`pitch_xcorr`]'s kernel: eight lags at a time, then four, then one.
-fn pitch_xcorr_lags<'a>(x: &'a [f32], y: &'a [f32], xcorr: &'a mut [f32]) -> impl FnOnce() + 'a {
-	#[inline(always)]
-	move || {
-		let (eights, rest) = xcorr.as_chunks_mut::<8>();
-		for (block, out) in eights.iter_mut().enumerate() {
-			*out = lags(x, &y[block * 8..]);
-		}
-		let first = eights.len() * 8;
-		let (fours, rest) = rest.as_chunks_mut::<4>();
-		for (block, out) in fours.iter_mut().enumerate() {
-			*out = lags(x, &y[first + block * 4..]);
-		}
-		let first = first + fours.len() * 4;
-		for (i, out) in rest.iter_mut().enumerate() {
-			*out = inner_prod(x, &y[first + i..first + i + x.len()]);
-		}
+	let (eights, rest) = xcorr.as_chunks_mut::<8>();
+	for (block, out) in eights.iter_mut().enumerate() {
+		*out = lags(x, &y[block * 8..]);
+	}
+	let first = eights.len() * 8;
+	let (fours, rest) = rest.as_chunks_mut::<4>();
+	for (block, out) in fours.iter_mut().enumerate() {
+		*out = lags(x, &y[first + block * 4..]);
+	}
+	let first = first + fours.len() * 4;
+	for (i, out) in rest.iter_mut().enumerate() {
+		*out = inner_prod(x, &y[first + i..first + i + x.len()]);
 	}
 }
 
@@ -166,26 +157,23 @@ fn find_best_pitch(xcorr: &[f32], y: &[f32], len: usize) -> [usize; 2] {
 /// Five-tap FIR filter in place, `x[i] + num[0] * x[i - 1] + ... + num[4] * x[i - 5]` over
 /// the input, which starts from silence.
 ///
-/// A kernel: each output reads only the inputs before it, so filtering from the end leaves them
+/// Each output reads only the inputs before it, so filtering from the end leaves them
 /// in place and lets outputs vectorize, each summed in the order of libopus's.
-fn fir5<'a>(x: &'a mut [f32], num: &'a [f32; 5]) -> impl FnOnce() + 'a {
-	#[inline(always)]
-	move || {
-		let filter = |input: f32, mem: [f32; 5]| {
-			let mut sum = input;
-			for (&n, &m) in num.iter().zip(&mem) {
-				sum += n * m;
-			}
-			sum
-		};
-		for i in (5..x.len()).rev() {
-			x[i] = filter(x[i], [x[i - 1], x[i - 2], x[i - 3], x[i - 4], x[i - 5]]);
+fn fir5(x: &mut [f32], num: &[f32; 5]) {
+	let filter = |input: f32, mem: [f32; 5]| {
+		let mut sum = input;
+		for (&n, &m) in num.iter().zip(&mem) {
+			sum += n * m;
 		}
-		// The silence before the input still adds its zero terms, which can flip a zero's sign.
-		for i in (0..x.len().min(5)).rev() {
-			let mem = std::array::from_fn(|k| if k < i { x[i - 1 - k] } else { 0.0 });
-			x[i] = filter(x[i], mem);
-		}
+		sum
+	};
+	for i in (5..x.len()).rev() {
+		x[i] = filter(x[i], [x[i - 1], x[i - 2], x[i - 3], x[i - 4], x[i - 5]]);
+	}
+	// The silence before the input still adds its zero terms, which can flip a zero's sign.
+	for i in (0..x.len().min(5)).rev() {
+		let mem = std::array::from_fn(|k| if k < i { x[i - 1 - k] } else { 0.0 });
+		x[i] = filter(x[i], mem);
 	}
 }
 
@@ -229,7 +217,7 @@ pub(super) fn pitch_downsample(x: &[&[f32]], x_lp: &mut [f32]) {
 		lpc[3] + c1 * lpc[2],
 		c1 * lpc[3],
 	];
-	Isa::detect().run(fir5(x_lp, &lpc2));
+	fir5(x_lp, &lpc2);
 }
 
 /// The pitch period, in samples of `x_lp`'s rate times two, at which `y` best matches `x_lp`,
@@ -333,7 +321,7 @@ pub(super) fn remove_doubling(
 		count += 2;
 	}
 	let mut corrs = [0.0f32; 2 + 2 * SECOND_CHECK.len()];
-	Isa::detect().run(correlate_delays(x, base, n, &delays[..count], &mut corrs[..count]));
+	correlate_delays(x, base, n, &delays[..count], &mut corrs[..count]);
 	let xx = corrs[0];
 	let xy = corrs[1];
 	let mut yy_lookup = [0.0f32; super::MAX_PERIOD / 2 + 1];
@@ -385,7 +373,7 @@ pub(super) fn remove_doubling(
 	};
 
 	let mut xcorr = [0.0f32; 3];
-	Isa::detect().run(correlate_delays(x, base, n, &[t - 1, t, t + 1], &mut xcorr));
+	correlate_delays(x, base, n, &[t - 1, t, t + 1], &mut xcorr);
 	let offset = if xcorr[2] - xcorr[0] > 0.7 * (xcorr[1] - xcorr[0]) {
 		1
 	} else if xcorr[0] - xcorr[2] > 0.7 * (xcorr[1] - xcorr[2]) {
@@ -403,107 +391,26 @@ pub(super) fn remove_doubling(
 /// Correlate the `n` samples of `x` from `base` with themselves delayed by each of `delays`,
 /// into `out`.
 ///
-/// A kernel: it correlates eight delays at once, each summed in order from the first sample as
+/// Correlates eight delays at once, each summed in order from the first sample as
 /// [`inner_prod`] does, so batching them changes no result.
-fn correlate_delays<'a>(
-	x: &'a [f32],
-	base: usize,
-	n: usize,
-	delays: &'a [usize],
-	out: &'a mut [f32],
-) -> impl FnOnce() + 'a {
-	#[inline(always)]
-	move || {
-		const LANES: usize = 8;
-		let frame = &x[base..base + n];
-		for (delays, out) in delays.chunks(LANES).zip(out.chunks_mut(LANES)) {
-			// Spare lanes repeat the first delay, and their sums go unused.
-			let lanes: [&[f32]; LANES] = std::array::from_fn(|lane| {
-				let delay = delays.get(lane).copied().unwrap_or(delays[0]);
-				&x[base - delay..base - delay + n]
-			});
-			let mut sum = [0.0f32; LANES];
-			for (j, &f) in frame.iter().enumerate() {
-				for (sum, lane) in sum.iter_mut().zip(&lanes) {
-					*sum += f * lane[j];
-				}
+fn correlate_delays(x: &[f32], base: usize, n: usize, delays: &[usize], out: &mut [f32]) {
+	const LANES: usize = 8;
+	let frame = &x[base..base + n];
+	for (delays, out) in delays.chunks(LANES).zip(out.chunks_mut(LANES)) {
+		// Spare lanes repeat the first delay, and their sums go unused.
+		let lanes: [&[f32]; LANES] = std::array::from_fn(|lane| {
+			let delay = delays.get(lane).copied().unwrap_or(delays[0]);
+			&x[base - delay..base - delay + n]
+		});
+		let mut sum = [0.0f32; LANES];
+		for (j, &f) in frame.iter().enumerate() {
+			for (sum, lane) in sum.iter_mut().zip(&lanes) {
+				*sum += f * lane[j];
 			}
-			out.copy_from_slice(&sum[..out.len()]);
 		}
+		out.copy_from_slice(&sum[..out.len()]);
 	}
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::kernels::noise;
-
-	/// The pitch correlation's kernel, run with the CPU's SIMD, correlates bit for bit as its
-	/// scalar twin does, at lag counts that leave each block size a remainder. On a CPU without
-	/// SIMD that kernels use, both run the twin.
-	#[test]
-	fn xcorr_kernel_matches_scalar() {
-		for (len, lags) in [(1, 1), (7, 3), (24, 13), (240, 97), (480, 256)] {
-			let x = noise(len, len as u32);
-			let y = noise(len + lags, lags as u32);
-			let run = |isa: Isa| {
-				let mut xcorr = vec![0.0f32; lags];
-				isa.run(pitch_xcorr_lags(&x, &y, &mut xcorr));
-				xcorr.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-			};
-			assert_eq!(run(Isa::BASELINE), run(Isa::detect()), "len {len} lags {lags}");
-		}
-	}
-
-	/// The FIR kernel filters as libopus's loop does, carrying the last inputs forward, bit for
-	/// bit and with either instruction set, zeros' signs included.
-	#[test]
-	fn fir5_matches_reference() {
-		let num = [0.7, -0.3, 0.2, -0.1, 0.05];
-		for len in [0, 1, 4, 5, 6, 13, 992] {
-			let mut x = noise(len, len as u32 + 1);
-			// Negative zeros, which a skipped zero term would turn positive.
-			for v in x.iter_mut().step_by(7) {
-				*v = -0.0;
-			}
-			let mut expected = x.clone();
-			let mut mem = [0.0f32; 5];
-			for v in &mut expected {
-				let mut sum = *v;
-				for (&n, &m) in num.iter().zip(&mem) {
-					sum += n * m;
-				}
-				mem.copy_within(..4, 1);
-				mem[0] = *v;
-				*v = sum;
-			}
-			let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-			for isa in [Isa::BASELINE, Isa::detect()] {
-				let mut got = x.clone();
-				isa.run(fir5(&mut got, &num));
-				assert_eq!(bits(&got), bits(&expected), "len {len} {isa:?}");
-			}
-		}
-	}
-
-	/// Batched delays correlate bit for bit as one inner product each does, with either
-	/// instruction set, at counts that leave spare lanes.
-	#[test]
-	fn correlate_delays_matches_inner_prod() {
-		let (base, n) = (512, 480);
-		let x = noise(base + n, 3);
-		for count in [1, 3, 8, 9, 30] {
-			let delays: Vec<usize> = (0..count).map(|i| (i * 37 + 5) % base).collect();
-			let expected: Vec<u32> = delays
-				.iter()
-				.map(|&d| inner_prod(&x[base..base + n], &x[base - d..]).to_bits())
-				.collect();
-			for isa in [Isa::BASELINE, Isa::detect()] {
-				let mut out = vec![0.0f32; count];
-				isa.run(correlate_delays(&x, base, n, &delays, &mut out));
-				let got: Vec<u32> = out.iter().map(|v| v.to_bits()).collect();
-				assert_eq!(got, expected, "count {count} {isa:?}");
-			}
-		}
-	}
-}
+mod test;

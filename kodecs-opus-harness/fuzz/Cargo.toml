@@ -1,6 +1,6 @@
 # The libFuzzer harnesses that diff kodecs-opus's decoder (`opus_decode`) and encoder
 # (`opus_encode`) against C libopus 1.6.1. `just fuzz <target>` drives one, after fetching the
-# C library's sources, and fuzz.yml runs each nightly on x86_64, so the AVX2 kernels run.
+# C library's sources, and fuzz.yml runs each nightly.
 #
 # The target body lives in kodecs-opus-harness's `fuzz` module, not here, so the crate's own
 # tests replay the regressions on stable.

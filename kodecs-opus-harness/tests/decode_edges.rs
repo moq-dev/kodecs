@@ -7,10 +7,10 @@ use std::fmt::Debug;
 use kodecs_opus_harness::stream::SPECS;
 use kodecs_opus_harness::{Decode, DecoderConfig, Diff, Error, Implementation, MAX_FRAME, Mapping, Version};
 
-/// C libopus's decoder, and each kodecs-opus tier's.
+/// C libopus's decoder, and kodecs-opus's.
 struct Decoders {
 	reference: Box<dyn Decode>,
-	ours: Vec<(Implementation, Box<dyn Decode>)>,
+	ours: Box<dyn Decode>,
 	channels: usize,
 }
 
@@ -18,17 +18,14 @@ impl Decoders {
 	fn new(config: &DecoderConfig) -> Self {
 		Self {
 			reference: Implementation::Libopus(Version::V1_6_1).decoder(config).unwrap(),
-			ours: Implementation::EXACT
-				.iter()
-				.map(|&implementation| (implementation, implementation.decoder(config).unwrap()))
-				.collect(),
+			ours: Implementation::KodecsOpus.decoder(config).unwrap(),
 			channels: config.mapping.table.len(),
 		}
 	}
 
-	/// Decode `packet` with room for `room` samples per channel in every decoder, recording each
-	/// kodecs-opus tier whose result, output, or final range differs from C's. Returns whether C
-	/// decoded it when all agree, or `None`.
+	/// Decode `packet` with room for `room` samples per channel in both decoders, recording a
+	/// result, output, or final range that differs. Returns whether they decoded it when they
+	/// agree, or `None`.
 	fn decode(&mut self, label: &str, packet: &[u8], room: usize, failures: &mut Vec<String>) -> Option<bool> {
 		let channels = self.channels;
 		let run = |decoder: &mut dyn Decode| {
@@ -38,25 +35,22 @@ impl Decoders {
 			Ok::<_, Error>((pcm, decoder.final_range()?))
 		};
 		let expected = run(self.reference.as_mut());
-		let mut same = true;
-		for (implementation, decoder) in &mut self.ours {
-			let actual = run(decoder.as_mut());
-			let matches = match (&expected, &actual) {
-				(Ok((e, e_range)), Ok((a, a_range))) => Diff::new(e, a).exact() && e_range == a_range,
-				(e, a) => e.as_ref().err() == a.as_ref().err(),
-			};
-			if !matches {
-				failures.push(format!(
-					"{label} {implementation} ({} bytes {:02x?}): {} vs {}",
-					packet.len(),
-					&packet[..packet.len().min(16)],
-					summary(&expected),
-					summary(&actual)
-				));
-				same = false;
-			}
+		let actual = run(self.ours.as_mut());
+		let matches = match (&expected, &actual) {
+			(Ok((e, e_range)), Ok((a, a_range))) => Diff::new(e, a).exact() && e_range == a_range,
+			(e, a) => e.as_ref().err() == a.as_ref().err(),
+		};
+		if !matches {
+			failures.push(format!(
+				"{label} ({} bytes {:02x?}): {} vs {}",
+				packet.len(),
+				&packet[..packet.len().min(16)],
+				summary(&expected),
+				summary(&actual)
+			));
+			return None;
 		}
-		same.then_some(expected.is_ok())
+		Some(expected.is_ok())
 	}
 }
 
@@ -81,7 +75,7 @@ fn mapping(streams: u8, coupled: u8, table: Vec<u8>) -> Mapping {
 	}
 }
 
-/// Invalid rates, mappings, buffers, and packets fail on both kodecs-opus tiers as on C, and
+/// Invalid rates, mappings, buffers, and packets fail on kodecs-opus as on C, and
 /// the valid ones among them decode alike.
 #[test]
 fn invalid_decoder_arguments_match_libopus() {
@@ -109,15 +103,13 @@ fn invalid_decoder_arguments_match_libopus() {
 				gain: 0,
 			};
 			let expected = Implementation::Libopus(Version::V1_6_1).decoder(&config).map(drop);
-			for &implementation in Implementation::EXACT {
-				let actual = implementation.decoder(&config).map(drop);
-				compare(
-					&format!("create {sample_rate} Hz {mapping:?} {implementation}"),
-					&expected,
-					&actual,
-					&mut failures,
-				);
-			}
+			let actual = Implementation::KodecsOpus.decoder(&config).map(drop);
+			compare(
+				&format!("create {sample_rate} Hz {mapping:?}"),
+				&expected,
+				&actual,
+				&mut failures,
+			);
 		}
 	}
 

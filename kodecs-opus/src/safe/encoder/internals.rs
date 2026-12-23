@@ -2,7 +2,7 @@
 
 use super::mlp::gemm_accum;
 use super::mlp_data::LAYER1;
-use crate::kernels::noise;
+use crate::safe::math::noise;
 
 /// Multiply-adds in one gate of the tonality analysis's GRU, its largest products.
 pub(crate) const GEMM: usize = LAYER1.neurons * LAYER1.inputs;

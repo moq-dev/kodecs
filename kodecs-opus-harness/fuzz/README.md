@@ -13,9 +13,6 @@ ports. Two targets:
   a result, a packet byte, a final range, or a getter is a finding, as is a packet the
   decoders fail on or decode differently.
 
-kodecs-opus runs as the CPU allows, so on x86-64 both targets reach its AVX2 kernels, which
-match the scalar C build bit for bit.
-
 ```bash
 nix develop --command just fuzz opus_decode
 nix develop --command just fuzz opus_encode
@@ -25,7 +22,7 @@ nix develop --command just fuzz opus_encode
 Extra arguments pass through to libFuzzer, so `just fuzz opus_decode -- -max_total_time=300`
 bounds a run, and `just fuzz --minimize opus_decode` shrinks the corpus instead. The Fuzz
 workflow runs `opus_decode` nightly for five minutes and `opus_encode`, at about 20 inputs a second,
-for 25, both on x86_64 so kodecs-opus's AVX2 kernels run.
+for 25.
 
 ## How it fits together
 

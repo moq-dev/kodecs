@@ -32,6 +32,18 @@ pub(crate) fn floor_int(value: f32) -> i32 {
 	}
 }
 
+/// A deterministic pseudo-random sequence in [-1, 1), for kernels' tests and benchmarks.
+#[cfg(any(test, feature = "internals"))]
+pub(crate) fn noise(len: usize, seed: u32) -> Vec<f32> {
+	let mut state = seed;
+	(0..len)
+		.map(|_| {
+			state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+			(state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+		})
+		.collect()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -67,7 +79,7 @@ mod tests {
 				values.extend([value, -value, value.next_up(), value.next_down()]);
 			}
 		}
-		values.extend(crate::kernels::noise(100_000, 7).iter().map(|x| x * 1e6));
+		values.extend(noise(100_000, 7).iter().map(|x| x * 1e6));
 		values
 	}
 

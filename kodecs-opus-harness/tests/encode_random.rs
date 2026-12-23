@@ -4,7 +4,7 @@ use kodecs_opus_harness::stream::{Mode, Source, Spec};
 use kodecs_opus_harness::{Application, Encode, EncoderConfig, Implementation, Signal, Version};
 
 /// Random rates, frame sizes, bitrates, tunings, packet buffers, gains, and resets encode into
-/// the same packets with the same final ranges on both kodecs-opus tiers, or fail alike. They
+/// the same packets with the same final ranges on kodecs-opus, or fail alike. They
 /// reach what moq-audio's settings rarely do: mode and bandwidth switches with their redundant
 /// frames, every frame duration, packets too small for a frame, and silent, clipping, and
 /// non-finite input.
@@ -47,10 +47,7 @@ fn random_settings_match_libopus() {
 			.unwrap()
 			.encoder(&config)
 			.unwrap();
-		let mut ours: Vec<_> = Implementation::EXACT
-			.iter()
-			.map(|&implementation| (implementation, implementation.encoder(&config).unwrap()))
-			.collect();
+		let mut ours = Implementation::KodecsOpus.encoder(&config).unwrap();
 
 		let channels = usize::from(channels);
 		for (index, input) in spec.pcm().chunks_exact(frame * channels).enumerate() {
@@ -65,9 +62,7 @@ fn random_settings_match_libopus() {
 			}
 			if roll >> 8 & 31 == 0 {
 				reference.reset().unwrap();
-				for (_, encoder) in &mut ours {
-					encoder.reset().unwrap();
-				}
+				ours.reset().unwrap();
 			}
 			// Mostly room for anything, sometimes too little for a frame.
 			let room = match roll >> 16 & 15 {
@@ -82,23 +77,17 @@ fn random_settings_match_libopus() {
 			// which this never feeds.
 			reference.unforce_channels().unwrap();
 			let e = reference.encode(&input, &mut expected);
-			let mut diverged = false;
-			for (implementation, encoder) in &mut ours {
-				let a = encoder.encode(&input, &mut actual);
-				let same = match (e, a) {
-					(Ok(e), Ok(a)) => expected[..e] == actual[..a] && reference.final_range() == encoder.final_range(),
-					(e, a) => e == a,
-				};
-				if !same {
-					failures.push(format!(
-						"{label} {implementation}: packet {index} with {room} bytes: {e:?} {:02x?} vs {a:?} {:02x?}",
-						&expected[..e.unwrap_or(0).min(16)],
-						&actual[..a.unwrap_or(0).min(16)],
-					));
-					diverged = true;
-				}
-			}
-			if diverged {
+			let a = ours.encode(&input, &mut actual);
+			let same = match (e, a) {
+				(Ok(e), Ok(a)) => expected[..e] == actual[..a] && reference.final_range() == ours.final_range(),
+				(e, a) => e == a,
+			};
+			if !same {
+				failures.push(format!(
+					"{label}: packet {index} with {room} bytes: {e:?} {:02x?} vs {a:?} {:02x?}",
+					&expected[..e.unwrap_or(0).min(16)],
+					&actual[..a.unwrap_or(0).min(16)],
+				));
 				break;
 			}
 		}

@@ -5,7 +5,7 @@ use super::super::resampler::Resampler;
 use super::super::{MAX_FRAME_LENGTH, MAX_NB_SUBFR, Rate};
 use super::nsq::fixture::{Rng, config, frame, input, state};
 use super::nsq::quantize;
-use crate::kernels::noise;
+use crate::safe::math::noise;
 
 /// A kernel's call, owning its input and output.
 pub(crate) type Run = Box<dyn FnMut() -> u64>;
@@ -24,7 +24,6 @@ pub(crate) fn nsq_del_dec() -> Run {
 	let (control, indices) = frame(&mut rng, &config, SignalType::Voiced);
 	let mut x = [0f32; MAX_FRAME_LENGTH];
 	input(&mut rng, &mut x[..NSQ], control.pitch_l[0]);
-	// Made here, so the quantizer keeps the instruction set this runs on.
 	let mut nsq = state();
 	let mut pulses = [0i8; MAX_FRAME_LENGTH];
 	Box::new(move || {

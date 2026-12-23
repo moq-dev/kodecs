@@ -6,27 +6,21 @@ encodes mono and stereo. The `packet` helpers read frame sizes and duration with
 decoding. It builds without a C toolchain, as when cross-compiling
 [moq-audio](https://crates.io/crates/moq-audio)'s language bindings.
 
-Every codec module forbids `unsafe`. The hottest loops (SILK's delayed-decision quantizer and
-LPC analysis filter, and the pitch correlation and PVQ search) are written so LLVM can
-vectorize them, and on x86-64 CPUs with AVX2 the same safe code runs a second time compiled
-for AVX2, which takes the crate's one `unsafe` call. Integer arithmetic and Rust's unfused,
-unreordered floating point give the same result at any width, so both builds match scalar
-libopus bit for bit. `scalar` runs a closure with the AVX2 builds off on its thread.
+The crate forbids `unsafe`. The hottest loops (SILK's delayed-decision quantizer and LPC
+analysis filter, and the pitch correlation and PVQ search) are written so LLVM can vectorize
+them for the target's baseline instruction set. Integer arithmetic and Rust's unfused,
+unreordered floating point give the same result at any width, so every platform matches scalar
+libopus bit for bit.
 
 The port covers libopus's non-ML core: the 1.5 and 1.6 neural features (DRED, Deep PLC,
 OSCE, and bandwidth extension) stay out. The encoder runs at libopus's default complexity
 with variable bitrate, as `Encoder`'s settings expose.
 
-[`kodecs-opus-harness`](../kodecs-opus-harness) checks decoding and encoding against scalar
-C libopus 1.6.1, including RFC 8251's vectors, packet loss, and differential fuzzing, in two
-tiers. The scalar tier (`scalar`) is checked bit for bit, as is the AVX2 tier while its kernels
-compute what the scalar ones do. A SIMD kernel that fuses multiply-adds or reorders sums moves
-the AVX2 tier to the harness's close checks instead: exact final ranges, decodes within 120 dB
-SNR of C's (15 dB where packets were concealed), and encodes C decodes, at its bitrate and
-close to its output, bounds C libopus's own SIMD build meets with margin.
+[`kodecs-opus-harness`](../kodecs-opus-harness) checks decoding and encoding bit for bit against
+scalar C libopus 1.6.1, including RFC 8251's vectors, packet loss, and differential fuzzing.
 
 The `internals` feature, which no semver promise covers, names each kernel with fixed input for
-the `kernels` swole benchmark, on the baseline and with AVX2 where it dispatches.
+the `kernels` swole benchmark.
 
 The encoder departs from 1.6.1 in two places, both worth proposing upstream. When a stereo
 packet coding several frames (over 20 ms in hybrid, over 60 ms in SILK) starts the delayed

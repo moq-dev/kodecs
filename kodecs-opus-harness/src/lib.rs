@@ -124,11 +124,8 @@ impl fmt::Display for Version {
 /// An Opus implementation under test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Implementation {
-	/// Safe Rust libopus 1.6.1, with SIMD kernels where the CPU has them.
+	/// Safe Rust libopus 1.6.1.
 	KodecsOpus,
-	/// kodecs-opus with every kernel on the target's baseline instruction set
-	/// ([`kodecs_opus::scalar`]), the tier that matches C libopus without SIMD by construction.
-	KodecsOpusScalar,
 	/// C libopus itself, without SIMD, which kodecs-opus matches bit for bit.
 	Libopus(Version),
 	/// C libopus with SIMD and runtime CPU detection, as it ships, whose float kernels round
@@ -149,7 +146,6 @@ impl Implementation {
 	/// Every implementation, references included.
 	pub const ALL: &[Self] = &[
 		Self::KodecsOpus,
-		Self::KodecsOpusScalar,
 		Self::Libopus(Version::V1_6_1),
 		#[cfg(libopus_simd)]
 		Self::LibopusSimd(Version::V1_6_1),
@@ -157,35 +153,30 @@ impl Implementation {
 		Self::LibopusContracted(Version::V1_6_1),
 	];
 
-	/// The kodecs-opus tiers that match C libopus without SIMD bit for bit, which every
-	/// differential suite checks, including signed PCM. Both stay exact until a SIMD
-	/// kernel rounds differently and moves [`Self::KodecsOpus`] to [`Oracle::Close`].
-	pub const EXACT: &[Self] = &[Self::KodecsOpus, Self::KodecsOpusScalar];
-
 	/// Every implementation the stream and vector suites check against C libopus without SIMD,
-	/// each by its [`Oracle`]: both kodecs-opus tiers, and C libopus with SIMD, whose rounding
-	/// shows the [`Oracle::Close`] bounds hold for real SIMD (its encodes against the baselines
-	/// [`Oracle::MIN_ENCODE_SNR`] names).
+	/// each by its [`Oracle`]: kodecs-opus, and C libopus with SIMD, whose encodes compare
+	/// against the baselines [`Oracle::MIN_ENCODE_SNR`] names.
 	pub const CHECKED: &[Self] = &[
 		Self::KodecsOpus,
-		Self::KodecsOpusScalar,
 		#[cfg(libopus_simd)]
 		Self::LibopusSimd(Version::V1_6_1),
 	];
 
 	/// How closely this implementation matches C libopus without SIMD.
 	pub fn oracle(self) -> Oracle {
-		if matches!(self, Self::Libopus(_)) || Self::EXACT.contains(&self) {
-			Oracle::Exact
-		} else {
-			Oracle::Close
+		match self {
+			Self::KodecsOpus | Self::Libopus(_) => Oracle::Exact,
+			#[cfg(libopus_simd)]
+			Self::LibopusSimd(_) => Oracle::Close,
+			#[cfg(libopus_contracted)]
+			Self::LibopusContracted(_) => Oracle::Close,
 		}
 	}
 
 	/// The C library this implementation is, if it is one.
 	pub fn libopus(self) -> Option<&'static libopus::Library> {
 		match self {
-			Self::KodecsOpus | Self::KodecsOpusScalar => None,
+			Self::KodecsOpus => None,
 			Self::Libopus(version) => Some(libopus::Library::load(version, libopus::Build::Scalar)),
 			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => Some(libopus::Library::load(version, libopus::Build::Simd)),
@@ -199,13 +190,9 @@ impl Implementation {
 		if let Some(library) = self.libopus() {
 			return Ok(Box::new(library.decoder(config)?));
 		}
-		let scalar = self == Self::KodecsOpusScalar;
-		let inner = tier(scalar, || {
-			let mut decoder = kodecs_opus::Decoder::new(config.sample_rate, &config.mapping)?;
-			decoder.set_gain(config.gain)?;
-			Ok(decoder)
-		})?;
-		Ok(Box::new(KodecsDecoder { inner, scalar }))
+		let mut decoder = kodecs_opus::Decoder::new(config.sample_rate, &config.mapping)?;
+		decoder.set_gain(config.gain)?;
+		Ok(Box::new(KodecsDecoder(decoder)))
 	}
 
 	/// An encoder for `config`.
@@ -213,15 +200,11 @@ impl Implementation {
 		if let Some(library) = self.libopus() {
 			return Ok(Box::new(library.encoder(config)?));
 		}
-		let scalar = self == Self::KodecsOpusScalar;
-		let inner = tier(scalar, || {
-			let mut encoder = kodecs_opus::Encoder::new(config.sample_rate, config.channels, config.application)?;
-			encoder.set_bitrate(config.bitrate)?;
-			encoder.set_signal(config.signal)?;
-			encoder.set_dtx(config.dtx)?;
-			Ok(encoder)
-		})?;
-		Ok(Box::new(KodecsEncoder { inner, scalar }))
+		let mut encoder = kodecs_opus::Encoder::new(config.sample_rate, config.channels, config.application)?;
+		encoder.set_bitrate(config.bitrate)?;
+		encoder.set_signal(config.signal)?;
+		encoder.set_dtx(config.dtx)?;
+		Ok(Box::new(KodecsEncoder(encoder)))
 	}
 }
 
@@ -229,7 +212,6 @@ impl fmt::Display for Implementation {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		match self {
 			Self::KodecsOpus => f.write_str("kodecs-opus"),
-			Self::KodecsOpusScalar => f.write_str("kodecs-opus-scalar"),
 			Self::Libopus(version) => write!(f, "libopus-{version}"),
 			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => write!(f, "libopus-{version}-simd"),
@@ -239,82 +221,71 @@ impl fmt::Display for Implementation {
 	}
 }
 
-/// Run `f` on the scalar tier when `scalar`, else as the CPU allows.
-fn tier<R>(scalar: bool, f: impl FnOnce() -> R) -> R {
-	if scalar { kodecs_opus::scalar(f) } else { f() }
-}
-
-struct KodecsDecoder {
-	inner: kodecs_opus::Decoder,
-	scalar: bool,
-}
+struct KodecsDecoder(kodecs_opus::Decoder);
 
 impl Decode for KodecsDecoder {
 	fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
-		tier(self.scalar, || self.inner.decode_float(packet, pcm))
+		self.0.decode_float(packet, pcm)
 	}
 
 	fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
-		tier(self.scalar, || self.inner.decode(packet, pcm))
+		self.0.decode(packet, pcm)
 	}
 
 	fn reset(&mut self) -> Result<(), Error> {
-		tier(self.scalar, || self.inner.reset())
+		self.0.reset()
 	}
 
 	fn set_gain(&mut self, gain: i16) -> Result<(), Error> {
-		self.inner.set_gain(gain)
+		self.0.set_gain(gain)
 	}
 
 	fn final_range(&self) -> Result<u32, Error> {
-		Ok(self.inner.final_range())
+		Ok(self.0.final_range())
 	}
 }
 
-struct KodecsEncoder {
-	inner: kodecs_opus::Encoder,
-	scalar: bool,
-}
+struct KodecsEncoder(kodecs_opus::Encoder);
 
 impl Encode for KodecsEncoder {
 	fn encode(&mut self, pcm: &[f32], packet: &mut [u8]) -> Result<usize, Error> {
-		tier(self.scalar, || self.inner.encode_float(pcm, packet))
+		self.0.encode_float(pcm, packet)
 	}
 
 	fn encode_i16(&mut self, pcm: &[i16], packet: &mut [u8]) -> Result<usize, Error> {
-		tier(self.scalar, || self.inner.encode(pcm, packet))
+		self.0.encode(pcm, packet)
 	}
 
 	fn reset(&mut self) -> Result<(), Error> {
-		tier(self.scalar, || self.inner.reset())
+		self.0.reset()
 	}
 
 	fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
-		self.inner.set_bitrate(bitrate)
+		self.0.set_bitrate(bitrate)
 	}
 
 	fn set_signal(&mut self, signal: Signal) -> Result<(), Error> {
-		self.inner.set_signal(signal)
+		self.0.set_signal(signal)
 	}
 
 	fn set_dtx(&mut self, dtx: bool) -> Result<(), Error> {
-		self.inner.set_dtx(dtx)
+		self.0.set_dtx(dtx)
 	}
 
 	fn bitrate(&self) -> Result<u32, Error> {
-		self.inner.bitrate()
+		self.0.bitrate()
 	}
 
 	fn in_dtx(&self) -> Result<bool, Error> {
-		self.inner.in_dtx()
+		self.0.in_dtx()
 	}
 
 	fn lookahead(&self) -> Result<usize, Error> {
-		self.inner.lookahead()
+		self.0.lookahead()
 	}
 
 	fn final_range(&self) -> Result<u32, Error> {
-		Ok(self.inner.final_range())
+		Ok(self.0.final_range())
 	}
 }
 

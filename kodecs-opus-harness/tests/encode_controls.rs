@@ -9,10 +9,10 @@ use kodecs_opus_harness::{
 	decode, libopus,
 };
 
-/// C libopus's encoder, and each kodecs-opus tier's.
+/// C libopus's encoder, and kodecs-opus's.
 struct Encoders {
 	reference: libopus::Encoder,
-	ours: Vec<(Implementation, Box<dyn Encode>)>,
+	ours: Box<dyn Encode>,
 	channels: usize,
 }
 
@@ -24,37 +24,31 @@ impl Encoders {
 				.unwrap()
 				.encoder(config)
 				.unwrap(),
-			ours: Implementation::EXACT
-				.iter()
-				.map(|&implementation| (implementation, implementation.encoder(config).unwrap()))
-				.collect(),
+			ours: Implementation::KodecsOpus.encoder(config).unwrap(),
 			channels: config.channels.into(),
 		}
 	}
 
-	/// Apply `f` to every encoder, returning C's result when both kodecs-opus tiers return the
-	/// same, else recording each that differs.
-	fn each<T: PartialEq + Debug>(
+	/// Apply `f` to both encoders, returning their result when it is the same, else recording
+	/// the difference.
+	fn both<T: PartialEq + Debug>(
 		&mut self,
 		label: &str,
 		failures: &mut Vec<String>,
 		mut f: impl FnMut(&mut dyn Encode) -> T,
 	) -> Option<T> {
 		let expected = f(&mut self.reference);
-		let mut same = true;
-		for (implementation, encoder) in &mut self.ours {
-			let actual = f(encoder.as_mut());
-			if actual != expected {
-				failures.push(format!("{label} {implementation}: {expected:02x?} vs {actual:02x?}"));
-				same = false;
-			}
+		let actual = f(self.ours.as_mut());
+		if actual != expected {
+			failures.push(format!("{label}: {expected:02x?} vs {actual:02x?}"));
+			return None;
 		}
-		same.then_some(expected)
+		Some(expected)
 	}
 
 	/// The getters (`OPUS_GET_BITRATE`, `OPUS_GET_IN_DTX`, `OPUS_GET_LOOKAHEAD`).
 	fn getters(&mut self, label: &str, failures: &mut Vec<String>) -> bool {
-		self.each(label, failures, |encoder| {
+		self.both(label, failures, |encoder| {
 			(encoder.bitrate(), encoder.in_dtx(), encoder.lookahead())
 		})
 		.is_some()
@@ -78,7 +72,7 @@ impl Encoders {
 		for (index, input) in pcm.chunks_exact(frame * self.channels).enumerate() {
 			let at = format!("{label} packet {index}");
 			if self
-				.each(&format!("{at} change"), failures, |encoder| change(index, encoder))
+				.both(&format!("{at} change"), failures, |encoder| change(index, encoder))
 				.is_none()
 			{
 				break;
@@ -87,7 +81,7 @@ impl Encoders {
 			// divergence kodecs-opus keeps (tests/encode_mono_latch.rs); undo it so every packet
 			// still compares.
 			self.reference.unforce_channels().unwrap();
-			let coded = self.each(&at, failures, |encoder| {
+			let coded = self.both(&at, failures, |encoder| {
 				let mut packet = vec![0; 1275 * 3];
 				let len = encoder.encode(input, &mut packet)?;
 				packet.truncate(len);
@@ -95,8 +89,8 @@ impl Encoders {
 			});
 			let Some(coded) = coded else { break };
 			let Ok((packet, _)) = coded else {
-				// Every input here is valid, so an error all share is still a failure.
-				failures.push(format!("{at}: every encoder failed: {coded:?}"));
+				// Every input here is valid, so an error both share is still a failure.
+				failures.push(format!("{at}: both encoders failed: {coded:?}"));
 				break;
 			};
 			if !self.getters(&at, failures) {
@@ -142,7 +136,7 @@ fn configs() -> [EncoderConfig; 6] {
 }
 
 /// Bitrate, signal, and DTX changes every few packets, invalid bitrates among them, code the
-/// same packets with the same getters on both kodecs-opus tiers as on C, and fail alike.
+/// same packets with the same getters on kodecs-opus as on C, and fail alike.
 #[test]
 fn mid_stream_changes_match_libopus() {
 	let mut next = rng(0x5851_f42d_4c95_7f2d);
@@ -159,7 +153,7 @@ fn mid_stream_changes_match_libopus() {
 			};
 			let mut encoders = Encoders::new(&config);
 			let label = format!("{config:?} {source:?}");
-			// One roll per packet, shared so every encoder makes the same change.
+			// One roll per packet, shared so both encoders make the same change.
 			let rolls: Vec<u64> = (0..spec.seconds * 50).map(|_| next()).collect();
 			encoders.run(&label, spec.frame, &spec.pcm(), &mut failures, |index, encoder| {
 				let roll = rolls[index];
@@ -180,7 +174,7 @@ fn mid_stream_changes_match_libopus() {
 }
 
 /// Pure tones (which tonality analysis detects), impulses, noise, a DC offset, and hard-panned
-/// and phase-inverted stereo code the same packets on both kodecs-opus tiers as on C, with DTX
+/// and phase-inverted stereo code the same packets on kodecs-opus as on C, with DTX
 /// on and off, and those packets decode alike, clean and lossy.
 #[test]
 fn synthetic_signals_match_libopus() {
@@ -211,13 +205,11 @@ fn synthetic_signals_match_libopus() {
 				for pattern in [Pattern::Clean, Pattern::Single] {
 					let mut reference = Implementation::Libopus(Version::V1_6_1).decoder(&decoder).unwrap();
 					let expected = decode(reference.as_mut(), &decoder, &packets, pattern).unwrap();
-					for &implementation in Implementation::EXACT {
-						let mut ours = implementation.decoder(&decoder).unwrap();
-						let actual = decode(ours.as_mut(), &decoder, &packets, pattern).unwrap();
-						let diff = Diff::new(&expected, &actual);
-						if !diff.exact() {
-							failures.push(format!("{label} {implementation} decode {pattern}: {diff}"));
-						}
+					let mut ours = Implementation::KodecsOpus.decoder(&decoder).unwrap();
+					let actual = decode(ours.as_mut(), &decoder, &packets, pattern).unwrap();
+					let diff = Diff::new(&expected, &actual);
+					if !diff.exact() {
+						failures.push(format!("{label} decode {pattern}: {diff}"));
 					}
 				}
 			}
@@ -226,8 +218,8 @@ fn synthetic_signals_match_libopus() {
 	assert!(failures.is_empty(), "codecs differ:\n{}", failures.join("\n"));
 }
 
-/// Invalid rates, channel counts, bitrates, frame sizes, and packet buffers fail on both
-/// kodecs-opus tiers as on C, and the valid ones among them succeed alike.
+/// Invalid rates, channel counts, bitrates, frame sizes, and packet buffers fail on
+/// kodecs-opus as on C, and the valid ones among them succeed alike.
 #[test]
 fn invalid_encoder_arguments_match_libopus() {
 	let mut failures = Vec::new();
@@ -237,13 +229,9 @@ fn invalid_encoder_arguments_match_libopus() {
 		for channels in 0..=2 {
 			let config = config(sample_rate, channels, Application::Voip, Signal::Auto, 32_000);
 			let expected = created(&config, Implementation::Libopus(Version::V1_6_1));
-			for &implementation in Implementation::EXACT {
-				let actual = created(&config, implementation);
-				if actual != expected {
-					failures.push(format!(
-						"create {config:?} {implementation}: {expected:?} vs {actual:?}"
-					));
-				}
+			let actual = created(&config, Implementation::KodecsOpus);
+			if actual != expected {
+				failures.push(format!("create {config:?}: {expected:?} vs {actual:?}"));
 			}
 		}
 	}
@@ -260,7 +248,7 @@ fn invalid_encoder_arguments_match_libopus() {
 		u32::MAX,
 	] {
 		let mut encoders = Encoders::new(&config(48_000, 2, Application::Audio, Signal::Auto, 32_000));
-		encoders.each(&format!("bitrate {bitrate}"), &mut failures, |encoder| {
+		encoders.both(&format!("bitrate {bitrate}"), &mut failures, |encoder| {
 			(encoder.set_bitrate(bitrate), encoder.bitrate())
 		});
 	}
@@ -281,7 +269,7 @@ fn invalid_encoder_arguments_match_libopus() {
 	] {
 		for room in [0, 1, 2, 3, 10, 1275 * 6] {
 			let input = &pcm[..frame * 2];
-			encoders.each(
+			encoders.both(
 				&format!("encode {frame} samples into {room} bytes"),
 				&mut failures,
 				|encoder| {

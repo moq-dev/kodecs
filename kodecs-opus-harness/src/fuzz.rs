@@ -1,24 +1,19 @@
 //! The fuzz target bodies, enabled by the `fuzz` feature, and their seeds.
 //!
 //! Each target drives kodecs-opus and C libopus 1.6.1, the release it ports, through the same
-//! calls and asserts the two agree on every result and final range, on decoded output by
-//! kodecs-opus's oracle (every sample's bits while it is exact), and on every packet byte.
-//! kodecs-opus runs as the CPU allows, so on x86-64 the fuzzer reaches its AVX2 kernels. The
-//! bodies live here rather than in
-//! `fuzz/fuzz_targets/` so `just test` replays the committed regressions on stable. See
-//! `fuzz/README.md` for the workflow, and [`decode`] and [`encode`] for their input formats.
+//! calls and asserts the two agree on every result, final range, sample's bits, and packet
+//! byte. The bodies live here rather than in `fuzz/fuzz_targets/` so `just test` replays the
+//! committed regressions on stable. See `fuzz/README.md` for the workflow, and [`decode`] and
+//! [`encode`] for their input formats.
 
 use std::fmt::Debug;
 use std::sync::OnceLock;
 
 use crate::stream::{Mode, SPECS, Source, Spec};
 use crate::{
-	Application, DecoderConfig, Diff, Encode, EncoderConfig, Implementation, MAX_FRAME, Mapping, Oracle, Signal,
-	Version, libopus,
+	Application, DecoderConfig, Diff, Encode, EncoderConfig, Implementation, MAX_FRAME, Mapping, Signal, Version,
+	libopus,
 };
-
-/// The tier the targets drive: the one that ships.
-const IMPLEMENTATION: Implementation = Implementation::KodecsOpus;
 
 /// One fuzz target body.
 pub type Target = fn(&[u8]);
@@ -120,7 +115,7 @@ fn room_byte(samples: usize, sample_rate: u32) -> u8 {
 }
 
 /// Decode what `data` asks through kodecs-opus and C libopus 1.6.1, and panic if they
-/// disagree on a result or final range, or on output by kodecs-opus's oracle.
+/// disagree on a result, a final range, or a sample's bits.
 ///
 /// The first byte picks the layout and the second the output rate (low 3 bits) and starting
 /// gain (high 4). Each record after them starts with an op byte, by its value mod 8 (with bit 3
@@ -144,11 +139,7 @@ pub fn decode(data: &[u8]) {
 	};
 	let rate = config.sample_rate;
 	let channels = config.mapping.table.len();
-	let mut ours = IMPLEMENTATION.decoder(&config).unwrap();
-	let exact = IMPLEMENTATION.oracle() == Oracle::Exact;
-	// A close tier's rounding compounds over packets, so its output is checked as a whole, by
-	// running energies that keep memory flat however many packets the input holds.
-	let (mut signal, mut noise) = (0.0f64, 0.0f64);
+	let mut ours = Implementation::KodecsOpus.decoder(&config).unwrap();
 	let mut theirs = Implementation::Libopus(Version::V1_6_1).decoder(&config).unwrap();
 	// Room for 240 ms, so a decode can ask for more than the 120 ms either writes.
 	let mut ours_pcm = vec![0.0; 2 * MAX_FRAME * channels];
@@ -200,27 +191,14 @@ pub fn decode(data: &[u8]) {
 					);
 					let len = samples * channels;
 					if integer {
-						let (ours_pcm, theirs_pcm) = (&ours_i16[..len], &theirs_i16[..len]);
-						if exact {
-							assert_eq!(ours_pcm, theirs_pcm, "packet {index}'s i16 output differs");
-						} else {
-							for (&t, &o) in theirs_pcm.iter().zip(ours_pcm) {
-								let (t, o) = (f64::from(t) / 32768.0, f64::from(o) / 32768.0);
-								signal += t.powi(2);
-								noise += (t - o).powi(2);
-							}
-						}
+						assert_eq!(
+							&ours_i16[..len],
+							&theirs_i16[..len],
+							"packet {index}'s i16 output differs"
+						);
 					} else {
-						let (ours_pcm, theirs_pcm) = (&ours_pcm[..len], &theirs_pcm[..len]);
-						if exact {
-							let diff = Diff::new(theirs_pcm, ours_pcm);
-							assert!(diff.exact(), "packet {index}'s output differs: {diff}");
-						} else {
-							for (&t, &o) in theirs_pcm.iter().zip(ours_pcm) {
-								signal += f64::from(t).powi(2);
-								noise += (f64::from(t) - f64::from(o)).powi(2);
-							}
-						}
+						let diff = Diff::new(&theirs_pcm[..len], &ours_pcm[..len]);
+						assert!(diff.exact(), "packet {index}'s output differs: {diff}");
 					}
 					if !packet.is_empty() {
 						last = Some(samples);
@@ -229,10 +207,6 @@ pub fn decode(data: &[u8]) {
 				index += 1;
 			}
 		}
-	}
-	if noise > 0.0 {
-		let snr = 10.0 * (signal / noise).log10();
-		assert!(snr >= Oracle::MIN_CONCEALED_SNR, "output strays: SNR {snr:.1} dB");
 	}
 }
 
@@ -439,15 +413,9 @@ pub fn encode(data: &[u8]) {
 		dtx: setup >> 5 & 1 == 1,
 		bitrate: bitrate(bitrate_byte),
 	};
-	// Packets are compared byte for byte, which only an exact tier's encodes promise.
-	assert_eq!(
-		IMPLEMENTATION.oracle(),
-		Oracle::Exact,
-		"{IMPLEMENTATION} encodes inexactly"
-	);
 	let library = Implementation::Libopus(Version::V1_6_1).libopus().unwrap();
 	let (mut ours, mut theirs): (Box<dyn Encode>, libopus::Encoder) =
-		match (IMPLEMENTATION.encoder(&config), library.encoder(&config)) {
+		match (Implementation::KodecsOpus.encoder(&config), library.encoder(&config)) {
 			(Ok(ours), Ok(theirs)) => (ours, theirs),
 			(ours, theirs) => {
 				assert_eq!(ours.err(), theirs.err(), "creating {config:?} differs");
@@ -459,7 +427,7 @@ pub fn encode(data: &[u8]) {
 		mapping: Mapping::family0(config.channels).unwrap(),
 		gain: 0,
 	};
-	let mut ours_decoder = IMPLEMENTATION.decoder(&decoder).unwrap();
+	let mut ours_decoder = Implementation::KodecsOpus.decoder(&decoder).unwrap();
 	let mut theirs_decoder = Implementation::Libopus(Version::V1_6_1).decoder(&decoder).unwrap();
 
 	let channels = usize::from(config.channels);

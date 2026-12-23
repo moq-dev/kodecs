@@ -17,9 +17,8 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     if: github.repository == 'moq-dev/kodecs'
-    # kernels compares the x86_64 SIMD kernels with their scalar twins, and kodecs-opus takes its
-    # AVX2 kernels only on x86_64, so those targets need it.
-    runs-on: ${{ contains(fromJSON('["kernels", "opus_decode", "opus_encode"]'), matrix.target) && (github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04') || 'ubuntu-24.04-arm' }}
+    # kernels compares the x86_64 SIMD kernels with their scalar twins, so it needs that.
+    runs-on: ${{ matrix.target == 'kernels' && (github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-24.04') || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
