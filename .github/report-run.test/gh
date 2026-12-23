@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Stands in for `gh` in test.sh: run-ID.json and jobs-ID.json answer reads, and $STATE holds the
+# repository's issues, as the API lists them.
+set -euo pipefail
+here=$(dirname "$0")
+repo=repos/moq-dev/kodecs
+
+update() {
+	jq "$@" "$STATE" > "$STATE.new"
+	mv "$STATE.new" "$STATE"
+}
+
+if [[ "$1 $2" == "label create" ]]; then
+	touch "$STATE.label"
+	exit 0
+fi
+[[ $1 == api ]]
+shift
+
+method=GET path='' title='' body='' labels='[]' state=''
+while [[ $# -gt 0 ]]; do
+	case $1 in
+	-X) method=$2 && shift ;;
+	-f)
+		[[ $method != GET ]] || method=POST
+		case $2 in
+		title=*) title=${2#*=} ;;
+		body=*) body=${2#*=} ;;
+		state=*) state=${2#*=} ;;
+		state_reason=completed) ;;
+		"labels[]="*) labels=$(jq -n --arg label "${2#*=}" '[$label]') ;;
+		*) echo "fake gh: unexpected field $2" >&2 && exit 1 ;;
+		esac
+		shift
+		;;
+	--paginate | --silent) ;;
+	*) path=$1 ;;
+	esac
+	shift
+done
+
+case "$method $path" in
+"GET $repo/actions/runs/"*"/jobs?per_page=100")
+	id=${path#"$repo/actions/runs/"}
+	cat "$here/jobs-${id%%/*}.json"
+	;;
+"GET $repo/actions/runs/"*)
+	cat "$here/run-${path##*/}.json"
+	;;
+"GET $repo/issues?state=open&labels=ci-failure&per_page=100")
+	jq 'map(select(.state == "open" and (.labels | index("ci-failure"))))' "$STATE"
+	;;
+"POST $repo/issues")
+	[[ -e $STATE.label ]] || { echo "fake gh: the label does not exist" >&2 && exit 1; }
+	update --arg title "$title" --arg body "$body" --argjson labels "$labels" \
+		'. + [{number: (length + 1), title: $title, state: "open", labels: $labels, body: $body, comments: []}]'
+	;;
+"POST $repo/issues/"*"/comments")
+	number=${path#"$repo/issues/"}
+	update --argjson number "${number%/comments}" --arg body "$body" \
+		'map(if .number == $number then .comments += [$body] else . end)'
+	;;
+"PATCH $repo/issues/"*)
+	update --argjson number "${path##*/}" --arg state "$state" \
+		'map(if .number == $number then .state = $state else . end)'
+	;;
+*)
+	echo "fake gh: unexpected $method $path" >&2
+	exit 1
+	;;
+esac

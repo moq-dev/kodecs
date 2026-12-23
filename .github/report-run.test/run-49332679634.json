@@ -1,0 +1,9 @@
+{
+  "id": 49332679634,
+  "name": "Nightly",
+  "event": "workflow_dispatch",
+  "head_branch": "main",
+  "conclusion": "failure",
+  "run_number": 26,
+  "html_url": "https://github.com/moq-dev/kodecs/actions/runs/49332679634"
+}

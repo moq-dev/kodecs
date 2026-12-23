@@ -19,8 +19,8 @@ that, since the runner's allowlist names it. Follow moq-dev/moq's NVIDIA workflo
 for the shell and cache setup.
 
 Check that the job fails when the driver is missing rather than passing with
-nothing run, and add it to the watch list in
-[scheduled failure issues](/quest/m0/scheduled-failure-issues.md) if that has landed.
+nothing run, and add it to the watch list in `.github/workflows/report.yml`, which `just lint`
+enforces.
 
 ## Waiting
 

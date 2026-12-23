@@ -119,6 +119,26 @@ lint:
 			exit 1
 		fi
 	done
+	# Nobody sees a scheduled run fail unless report.yml watches it, by its `name:`. A watched name no
+	# workflow has, as after a rename, matches nothing.
+	names=$(sed -n 's/^name: //p' .github/workflows/*.yml)
+	watched=$(sed -n 's/^      - \([^ :]*\)$/\1/p' .github/workflows/report.yml)
+	for workflow in $(grep -lE '^[^#]*\bschedule:' .github/workflows/*.yml); do
+		if ! grep -qxF "$(sed -n 's/^name: //p' "$workflow")" <<< "$watched"; then
+			echo "$workflow has a schedule but is missing from .github/workflows/report.yml's workflows" >&2
+			exit 1
+		fi
+	done
+	while read -r name; do
+		if ! grep -qxF "$name" <<< "$names"; then
+			echo ".github/workflows/report.yml watches $name, which no workflow is named" >&2
+			exit 1
+		fi
+	done <<< "$watched"
+	# The workflow runs only on Linux, and Windows' native jq ends lines with CRLF.
+	if ! command -v cygpath > /dev/null; then
+		.github/report-run.test/test.sh
+	fi
 	cargo fmt --all --check
 	cargo shear
 	cargo sort --workspace --check

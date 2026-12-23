@@ -1,0 +1,50 @@
+name: Report
+
+# Keeps one open issue per scheduled or publishing workflow that is failing on main, which nobody
+# would otherwise see, and closes it when that workflow next passes (.github/report-run.sh).
+on:
+  # Runs main's copy of this workflow and script. It reads the finished run's metadata through the
+  # API and never checks out, downloads, or runs anything from that run.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    # Each workflow's `name:`. `just lint` fails when one with a schedule is missing.
+    workflows:
+      - Fuzz
+      - Nightly
+      - Release
+      - nix-cache
+    types: [completed]
+  # Replay a finished run: `gh workflow run report.yml -f run-id=ID`.
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: ID of the finished workflow run to report
+        required: true
+
+permissions: {}
+
+# Two runs at once could each open the issue. `queue: max` keeps every waiting run, where the
+# default would drop all but the newest.
+concurrency:
+  group: report
+  queue: max
+
+jobs:
+  report:
+    name: Issue
+    runs-on: ubuntu-latest
+    if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main'
+    timeout-minutes: 10
+    # Checking out this public repository needs no `contents` permission.
+    permissions:
+      actions: read # read the run and its jobs
+      issues: write # open, comment on, and close the issue
+    steps:
+      # github.sha, which for workflow_run is main's tip, not the finished run's commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - run: .github/report-run.sh "$RUN_ID"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run-id }}

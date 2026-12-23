@@ -1,0 +1,9 @@
+{
+  "id": 50490222576,
+  "name": "Nightly",
+  "event": "schedule",
+  "head_branch": "main",
+  "conclusion": "failure",
+  "run_number": 32,
+  "html_url": "https://github.com/moq-dev/kodecs/actions/runs/50490222576"
+}
