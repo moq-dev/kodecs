@@ -30,7 +30,3 @@ title.
 ## Hosts
 
 - linux
-
-## Related
-
-- [Damaged frames](/quest/m1/kodecs-v4l-damaged-frames.md) - fixes `next_frame` first

@@ -67,6 +67,11 @@ pub unsafe fn ioctl(
 	request: vidioc::_IOC_TYPE,
 	argp: *mut std::os::raw::c_void,
 ) -> io::Result<()> {
+	#[cfg(test)]
+	if let Some(result) = mock::call(request, argp) {
+		return result;
+	}
+
 	// SAFETY: the caller upholds this function's contract.
 	// `request` is libc's `Ioctl` type, which the C prototype
 	// widens correctly; variadic `syscall` would pass a 32-bit `fd` (and, on
@@ -124,6 +129,9 @@ pub unsafe fn munmap(start: *mut std::os::raw::c_void, length: usize) -> io::Res
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+pub(crate) mod mock;
 
 #[cfg(test)]
 mod tests {

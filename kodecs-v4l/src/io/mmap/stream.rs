@@ -1,7 +1,7 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{io, sync::Arc};
 
-use crate::buffer::{Metadata, Type};
+use crate::buffer::{Flags, Metadata, Type};
 use crate::device::{Device, Handle};
 use crate::io::mmap::arena::Arena;
 use crate::sys::*;
@@ -33,7 +33,7 @@ pub struct Streaming {
 	buf_type: Type,
 	/// Index of the buffer userspace currently holds from the previous dequeue,
 	/// which the next [`Stream::next_frame`] queues back first. `None` before the first
-	/// dequeue or after a timed-out dequeue.
+	/// dequeue or after a wait that dequeued nothing.
 	held: Option<usize>,
 }
 
@@ -102,6 +102,8 @@ struct StreamInner {
 	buf_type: Type,
 	metadata: Metadata,
 	timeout: Option<i32>,
+	/// Frames skipped because the driver flagged them [`Flags::ERROR`].
+	damaged: u64,
 }
 
 impl<S: StreamState> Stream<S> {
@@ -109,6 +111,16 @@ impl<S: StreamState> Stream<S> {
 	/// saturating at `poll`'s longest wait.
 	pub fn set_timeout(&mut self, duration: Duration) {
 		self.inner.timeout = Some(i32::try_from(duration.as_millis()).unwrap_or(i32::MAX));
+	}
+
+	/// Returns how many damaged frames this stream has skipped since it was
+	/// created, restarts included.
+	///
+	/// [`Stream<Streaming>::next_frame`](Stream::next_frame) never returns a frame
+	/// the driver flagged with [`Flags::ERROR`]; a count that climbs points at the
+	/// camera's connection, such as a USB link losing packets.
+	pub fn damaged_frames(&self) -> u64 {
+		self.inner.damaged
 	}
 
 	fn queue(&mut self, index: usize) -> io::Result<()> {
@@ -156,6 +168,7 @@ impl Stream<Stopped> {
 				buf_type,
 				metadata: Metadata::default(),
 				timeout: None,
+				damaged: 0,
 			}),
 		})
 	}
@@ -220,6 +233,11 @@ impl Stream<Streaming> {
 	/// stream, so it lives only until the next call, when the driver may
 	/// overwrite it: copy out what you keep.
 	///
+	/// A frame the driver flagged as damaged ([`Flags::ERROR`]), such as one torn
+	/// by a lost USB packet, is skipped and counted in
+	/// [`damaged_frames`](Stream::damaged_frames), and the wait goes on for the
+	/// next within the same timeout.
+	///
 	/// The wait lasts as long as [`set_timeout`](Stream::set_timeout) allows,
 	/// forever by default; one that runs out fails with
 	/// [`io::ErrorKind::TimedOut`] and can be retried.
@@ -228,32 +246,49 @@ impl Stream<Streaming> {
 	/// buffer index it never granted; that buffer leaves rotation, so restart
 	/// the stream.
 	pub fn next_frame(&mut self) -> io::Result<(&[u8], &Metadata)> {
-		if let Some(index) = self.state.held {
-			// After a timed-out dequeue the driver already holds every buffer, and
-			// queueing one twice fails with EINVAL.
-			self.queue(index)?;
-			self.state.held = None;
-		}
+		let deadline = self
+			.inner
+			.timeout
+			.map(|ms| Instant::now() + Duration::from_millis(ms.unsigned_abs().into()));
+		let mut wait = self.inner.timeout.unwrap_or(-1);
 
-		let mut v4l2_buf = super::buffer_desc(self.inner.buf_type);
+		let v4l2_buf = loop {
+			if let Some(index) = self.state.held {
+				// After a timed-out dequeue the driver already holds every buffer, and
+				// queueing one twice fails with EINVAL.
+				self.queue(index)?;
+				self.state.held = None;
+			}
 
-		if self.inner.handle.poll(libc::POLLIN, self.inner.timeout.unwrap_or(-1))? == 0 {
-			return Err(io::Error::new(io::ErrorKind::TimedOut, "VIDIOC_DQBUF"));
-		}
+			if self.inner.handle.poll(libc::POLLIN, wait)? == 0 {
+				return Err(io::Error::new(io::ErrorKind::TimedOut, "VIDIOC_DQBUF"));
+			}
 
-		// SAFETY: as for QBUF, and DQBUF writes the dequeued buffer's fields back.
-		unsafe {
-			v4l2::ioctl(
-				self.inner.handle.fd(),
-				v4l2::vidioc::VIDIOC_DQBUF,
-				&mut v4l2_buf as *mut _ as *mut std::os::raw::c_void,
-			)?;
-		}
+			let mut v4l2_buf = super::buffer_desc(self.inner.buf_type);
+			// SAFETY: as for QBUF, and DQBUF writes the dequeued buffer's fields back.
+			unsafe {
+				v4l2::ioctl(
+					self.inner.handle.fd(),
+					v4l2::vidioc::VIDIOC_DQBUF,
+					&mut v4l2_buf as *mut _ as *mut std::os::raw::c_void,
+				)?;
+			}
+			// Checked before holding it, so a bad index is never queued back.
+			self.inner.arena.get(v4l2_buf.index)?;
+			self.state.held = Some(v4l2_buf.index as usize);
+
+			if !Flags::from(v4l2_buf.flags).contains(Flags::ERROR) {
+				break v4l2_buf;
+			}
+			self.inner.damaged += 1;
+			if let Some(deadline) = deadline {
+				wait = poll_timeout(deadline.saturating_duration_since(Instant::now()))
+					.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "only damaged frames arrived"))?;
+			}
+		};
+
 		let inner = &mut *self.inner;
-		// Checked before holding it, so a bad index is never queued back.
 		let buf = inner.arena.get(v4l2_buf.index)?;
-		self.state.held = Some(v4l2_buf.index as usize);
-
 		inner.metadata = Metadata {
 			bytesused: v4l2_buf.bytesused,
 			flags: v4l2_buf.flags.into(),
@@ -267,6 +302,15 @@ impl Stream<Streaming> {
 
 		Ok((buf, &inner.metadata))
 	}
+}
+
+/// Converts what is left of a wait to `poll`'s milliseconds, or `None` once it
+/// has run out. Rounds up, so the last partial millisecond sleeps rather than spins.
+fn poll_timeout(left: Duration) -> Option<i32> {
+	if left.is_zero() {
+		return None;
+	}
+	Some(i32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX))
 }
 
 #[cfg(test)]
