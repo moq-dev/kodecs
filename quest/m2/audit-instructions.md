@@ -37,7 +37,7 @@ Check first:
 - Whether future `flake.lock` Quest bumps keep `.claude/skills/` and `.agents/skills/` in sync via `quest init` (avoiding drift like PRs #351 and #345 left on `quest-advice/SKILL.md`), and whether all 13 vendored skill descriptions remain within budget.
 - Whether any workflow or non-host-Quest runner hits `quest: command not found` after PR #345 removed `quest` from `devShells.default` (caught in PR #415 review on 2026-12-20).
 
-No `Required` on m1: m1 also holds kodecs-h264's decoder, which would hold this audit for months.
+No `Required` on m1, whose Nightly runner quests would hold this audit for months.
 
 Settled (2026-12-21, `/quest-plan` audit):
 

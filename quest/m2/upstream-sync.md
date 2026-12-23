@@ -45,7 +45,7 @@ Each run, for every row below:
 | kodecs-alsa | [diwic/alsa-rs](https://github.com/diwic/alsa-rs) | `kodecs-alsa/README.md` | cpal's ALSA host |
 | kodecs-pipewire | [pipewire-rs](https://gitlab.freedesktop.org/pipewire/pipewire-rs) | `kodecs-pipewire/README.md` | PipeWire's C examples, OBS's PipeWire capture |
 | kodecs-opus | [xiph/opus](https://github.com/xiph/opus) releases | `kodecs-opus/README.md` | other Rust Opus implementations on crates.io |
-| kodecs-h264 | none: written here | none | OpenH264 and edge264, and FFmpeg as a decoder benchmark only, per the [clean-room rule](/quest/m2/kodecs-h264/README.md) |
+| kodecs-h264 | none: written here | none | OpenH264 and edge264, and FFmpeg as a decoder benchmark only, per the [clean-room rule](/AGENTS.md#kodecs-h264) |
 
 kodecs-opus is checked bit for bit against a libopus release, so it moves only
 when libopus tags a release: plan the port of a new release's core changes with

@@ -381,7 +381,8 @@ mod neon {
 		}
 	}
 
-	/// [`chroma`], averaged with the samples in `dst` if `AVERAGE`.
+	/// [`chroma`], averaged with the samples in `dst` if `AVERAGE`. The order its products are summed in
+	/// matters: equivalent sources ran up to 60% slower, so run the `kernels` bench after any edit.
 	#[target_feature(enable = "neon")]
 	fn bilinear<const W: usize, const AVERAGE: bool>(
 		[cb_dst, cr_dst]: [&mut [u8]; 2],

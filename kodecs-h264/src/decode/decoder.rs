@@ -492,7 +492,8 @@ impl Decoder {
 		self.shown.as_deref()
 	}
 
-	/// Keeps a picture's buffer for reuse once nothing else holds it.
+	/// Keeps a picture's buffer for reuse if nothing else holds it. Also reusing those still held here,
+	/// as references, saved no decode time: https://github.com/moq-dev/kodecs/pull/524.
 	fn recycle(&mut self, pic: Arc<Picture>) {
 		if let Ok(pic) = Arc::try_unwrap(pic) {
 			// Two spare buffers cover the picture being decoded and the one shown.
