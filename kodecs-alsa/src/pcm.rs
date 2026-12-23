@@ -220,8 +220,10 @@ impl PCM {
 	/// Frames ready to read or write, without syncing the hardware position first.
 	///
 	/// Cheap enough for a transfer loop, but only as fresh as the last sync, such as after a
-	/// [`PCM::wait`] wakeup. Fails with `EPIPE` after an xrun.
+	/// [`PCM::wait`] wakeup. Fails with `EPIPE` after an xrun, and `EBADFD` until
+	/// [`PCM::hw_params`] installs a configuration.
 	pub fn avail_update(&self) -> Result<Frames> {
+		self.check_installed()?;
 		acheck!(snd_pcm_avail_update(self.0))
 	}
 	/// Frames ready to read or write, after syncing the hardware position.
@@ -287,6 +289,15 @@ impl PCM {
 		acheck!(snd_pcm_get_params(self.0, &mut buffer_size, &mut period_size)).map(|_| (buffer_size, period_size))
 	}
 
+	/// Fail with `EBADFD` until [`PCM::hw_params`] installs a configuration.
+	///
+	/// For `snd_pcm_avail_update` and `snd_pcm_poll_descriptors_revents`, which do not check: the
+	/// rate plugin then divides by a zero period size. The other calls check it themselves, or
+	/// return before dividing.
+	fn check_installed(&self) -> Result<()> {
+		self.get_params().map(|_| ())
+	}
+
 	/// Describe the stream's card, device and subdevice.
 	pub fn info(&self) -> Result<Info> {
 		Info::new().and_then(|info| acheck!(snd_pcm_info(self.0, info.0)).map(|_| info))
@@ -317,7 +328,13 @@ impl poll::Descriptors for PCM {
 		};
 		from_code("snd_pcm_poll_descriptors", z).map(|_| z as usize)
 	}
+	/// Fails with `EBADFD` until [`PCM::hw_params`] installs a configuration.
 	fn revents(&self, p: &mut [pollfd]) -> Result<poll::Flags> {
+		// Plugins assert on the count, or read a descriptor without checking it.
+		if p.len() != self.count()? {
+			return Err(Error::invalid("poll descriptors"));
+		}
+		self.check_installed()?;
 		let mut r = 0;
 		let z = unsafe {
 			crate::loaded().snd_pcm_poll_descriptors_revents(

@@ -39,6 +39,8 @@ pub trait Descriptors {
 	fn fill(&self, fds: &mut [pollfd]) -> Result<usize>;
 	/// Translate the `revents` of descriptors that [`poll`] returned into the handle's readiness.
 	///
+	/// Pass all [`Descriptors::count`] descriptors; any other number fails with `EINVAL`.
+	///
 	/// The result keeps unknown bits. Hardware plugins also set `POLLRDNORM` and `POLLWRNORM`, so
 	/// test bits with `contains` instead of comparing for equality.
 	fn revents(&self, fds: &mut [pollfd]) -> Result<Flags>;
