@@ -9,6 +9,8 @@
 //! A clock break restarts measurement but keeps the rate until the next window
 //! confirms, replaces, or clears it.
 
+use crate::work::work;
+
 /// The PCR clock, in Hz.
 const PCR_HZ: u64 = 27_000_000;
 /// Bits per transport packet.
@@ -134,6 +136,7 @@ impl Meter {
 	/// changed.
 	pub fn pcr(&mut self, pcr: u64, packets: u64) -> bool {
 		let pcr = pcr % PCR_WRAP;
+		work(self.window.len().saturating_add(1));
 		let last_mark = std::mem::replace(&mut self.mark, packets);
 		if packets <= last_mark {
 			self.discontinuity();

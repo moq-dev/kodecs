@@ -7,6 +7,7 @@ use std::time::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::Pid;
+use crate::work::work;
 use crate::write::PCR_INTERVAL;
 
 /// Why the schedule cannot lay a unit onto the grid: the multiplex needs more than the export
@@ -904,6 +905,7 @@ impl<T> Queued<T> {
 		if self.frames.is_empty() {
 			return self.timing.decode;
 		}
+		work(index);
 		let before: usize = self
 			.packets
 			.as_chunks::<{ crate::packet::PACKET_SIZE }>()
@@ -1005,6 +1007,7 @@ fn held_back<T>(units: &VecDeque<Queued<T>>, i: usize) -> bool {
 	if units[i].runs.iter().any(|run| run.sent(units[i].sent) > 0) {
 		return false;
 	}
+	work(units.len());
 	units.iter().enumerate().any(|(j, unit)| {
 		let mut pending = unit
 			.runs
@@ -1092,6 +1095,7 @@ pub(crate) fn pcr_field(ticks: u64) -> [u8; 6] {
 fn with_pcr(packets: &[u8], ticks: u64) -> Option<Vec<u8>> {
 	let packets = packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
 	let first = packets.first()?;
+	work(packets.len());
 	let mut body = Vec::with_capacity(packets.len() * PAYLOAD);
 	let mut flags = Vec::with_capacity(packets.len());
 	for (index, packet) in packets.iter().enumerate() {
@@ -2225,6 +2229,7 @@ impl<T> Schedule<T> {
 		if known.is_some_and(|known| index >= known) {
 			return Ok(None);
 		}
+		work(self.units.len());
 		// The first tables finish in the first slot unless their buffers hold them back, and a
 		// placed unit beside them there would go out ahead of its clock.
 		if self.opening && self.next.is_none() {
@@ -2263,15 +2268,35 @@ impl<T> Schedule<T> {
 			.iter()
 			.map(|unit| unit.due <= index && self.release(unit) <= index)
 			.collect();
-		for j in (0..self.units.len()).rev() {
-			if !forced[j] {
-				continue;
+		// It takes those queued ahead of it on its PID along too, or waits for one not yet released.
+		let mut waiting = FxHashSet::default();
+		for (unit, forced) in self.units.iter().zip(&mut forced).filter(|(unit, _)| unit.is_media()) {
+			if self.release(unit) > index {
+				waiting.insert(unit.pid);
 			}
-			let pid = self.units[j].pid;
-			for (unit, forced) in self.units.iter().zip(forced.iter_mut()).take(j) {
-				if unit.tables.as_ref().is_some_and(|program| program.holds.contains(&pid)) {
-					*forced = true;
-				}
+			*forced &= !waiting.contains(&unit.pid);
+		}
+		let mut leaving = FxHashSet::default();
+		for (unit, forced) in self
+			.units
+			.iter()
+			.zip(&mut forced)
+			.rev()
+			.filter(|(unit, _)| unit.is_media())
+		{
+			if *forced {
+				leaving.insert(unit.pid);
+			}
+			*forced |= leaving.contains(&unit.pid);
+		}
+		let mut behind = FxHashSet::default();
+		for (unit, forced) in self.units.iter().zip(&mut forced).rev() {
+			*forced |= unit
+				.tables
+				.as_ref()
+				.is_some_and(|program| program.holds.iter().any(|pid| behind.contains(pid)));
+			if *forced {
+				behind.insert(unit.pid);
 			}
 		}
 		// A copy of the tables forced out goes whole, so every other copy on its way finishes
@@ -2283,16 +2308,15 @@ impl<T> Schedule<T> {
 		}
 		// A unit forced out takes its sections whole, so a grid copy of SI on their PID that it
 		// would interrupt goes whole first.
-		for i in 0..self.units.len() {
-			let unit = &self.units[i];
-			if let Some((pid, _)) = unit.si
-				&& !forced[i]
-				&& (unit.sent > 0 || take[i] > 0)
-				&& (0..self.units.len()).any(|j| {
-					let other = &self.units[j];
-					j != i && forced[j] && other.packets_on(other.sent..other.count(), pid) > 0
-				}) {
-				forced[i] = true;
+		let copying = |i: usize| self.units[i].si.is_some() && (self.units[i].sent > 0 || take[i] > 0);
+		if (0..self.units.len()).any(|i| copying(i) && !forced[i]) {
+			let mut leaving = FxHashSet::default();
+			for (unit, _) in self.units.iter().zip(&forced).filter(|(_, forced)| **forced) {
+				work(unit.remaining());
+				leaving.extend((unit.sent..unit.count()).map(|packet| unit.pid_at(packet)));
+			}
+			for (i, forced) in forced.iter_mut().enumerate() {
+				*forced |= copying(i) && self.units[i].si.is_some_and(|(pid, _)| leaving.contains(&pid));
 			}
 		}
 		for ((unit, take), forced) in self.units.iter_mut().zip(take.iter_mut()).zip(forced) {
@@ -2683,6 +2707,7 @@ impl<T> Schedule<T> {
 			// out at once, which spares the slot a clock packet; the other PIDs wait a position.
 			let mut passed = Vec::new();
 			while let Some(Reverse((by, lane))) = ready.pop() {
+				work(1);
 				let (i, unit) = front(&self.units, &lanes, lane).ok_or(Error::Packets)?;
 				// First tables that finish past the first slot hold back what was released beside
 				// them.
@@ -3048,7 +3073,22 @@ impl<T> Schedule<T> {
 		// A grid copy of an SI table goes first in its slot, so it takes its PID first: a section
 		// admitted ahead of it would go out inside it.
 		let mut order: Vec<usize> = (0..self.units.len()).collect();
-		order.sort_by_key(|&i| (self.units[i].si.is_none(), self.units[i].due));
+		// A unit due before one queued ahead of it on its PID lends that one its deadline, so the
+		// PID still goes out in the order it was pushed.
+		let mut dues: Vec<u128> = self.units.iter().map(|unit| unit.due).collect();
+		let mut soonest: FxHashMap<Pid, u128> = FxHashMap::default();
+		for (unit, due) in self
+			.units
+			.iter()
+			.zip(&mut dues)
+			.rev()
+			.filter(|(unit, _)| unit.is_media())
+		{
+			let first = soonest.entry(unit.pid).or_insert(*due);
+			*first = (*first).min(*due);
+			*due = *first;
+		}
+		order.sort_by_key(|&i| (self.units[i].si.is_none(), dues[i]));
 		let mut take = vec![0; self.units.len()];
 		let mut carried: FxHashMap<Pid, usize> = FxHashMap::default();
 		let mut stopped: Vec<Pid> = Vec::new();

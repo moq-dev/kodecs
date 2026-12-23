@@ -13,6 +13,7 @@ use crate::Pid;
 
 use super::error::{Context, Result, ensure, ensure_supported, unsupported};
 use crate::descriptor::Descriptor;
+use crate::work::work;
 
 /// The checksum closing every long-form section.
 pub(crate) const CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_MPEG_2);
@@ -188,6 +189,7 @@ impl Sections {
 	}
 
 	fn table(&self) -> Pat {
+		work(self.entries.values().map(|entries| entries.len()).sum());
 		Pat {
 			transport_stream_id: self.transport_stream_id,
 			programs: self
@@ -250,6 +252,7 @@ impl PatAssembler {
 		let (entries, []) = header.body.as_chunks::<4>() else {
 			return None;
 		};
+		work(entries.len());
 		let entries = entries.iter().map(|entry| Association {
 			program_number: u16::from_be_bytes([entry[0], entry[1]]),
 			pmt_pid: pid([entry[2], entry[3]]),
@@ -334,6 +337,7 @@ impl Pmt {
 		// A PID the loop lists again takes the later entry, in the earlier one's place.
 		let mut index = HashMap::new();
 		while !rest.is_empty() {
+			work(1);
 			if rest.len() < 5 {
 				return None;
 			}
@@ -369,6 +373,7 @@ impl Pmt {
 fn descriptors(mut data: &[u8]) -> Option<Vec<Descriptor>> {
 	let mut out = Vec::new();
 	while !data.is_empty() {
+		work(1);
 		let [tag, len, ..] = *data else {
 			return None;
 		};

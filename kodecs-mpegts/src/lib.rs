@@ -17,6 +17,8 @@ pub mod damage;
 pub mod demux;
 pub mod descriptor;
 mod error;
+#[cfg(feature = "fuzz")]
+pub mod fuzz;
 pub mod health;
 pub mod mux_rate;
 pub mod packet;
@@ -27,6 +29,7 @@ pub mod schedule;
 pub mod si;
 pub mod step;
 pub mod video;
+mod work;
 pub mod write;
 
 pub use error::{Error, Result};

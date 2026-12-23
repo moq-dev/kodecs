@@ -7,6 +7,7 @@ use crate::{
 	health::{Continuation, Continuity},
 	psi,
 	psi::Pmt,
+	work::work,
 };
 use std::collections::HashMap;
 
@@ -249,6 +250,7 @@ impl Framer {
 	pub fn next(&mut self, buf: &[u8], off: &mut usize) -> Option<usize> {
 		while buf.len().saturating_sub(*off) >= crate::packet::PACKET_SIZE {
 			if self.synced && buf[*off] == 0x47 {
+				work(1);
 				let at = *off;
 				*off += crate::packet::PACKET_SIZE;
 				return Some(at);
@@ -261,9 +263,11 @@ impl Framer {
 			loop {
 				let Some(rel) = memchr::memchr(0x47, &buf[*off..]) else {
 					// No sync byte left: the buffer is junk, drop it.
+					work(buf.len() - *off);
 					*off = buf.len();
 					break;
 				};
+				work(rel + 1);
 				*off += rel;
 				match buf.get(*off + crate::packet::PACKET_SIZE) {
 					// Next packet also starts with a sync byte: lock onto this candidate.
@@ -513,6 +517,7 @@ impl SectionReassembler {
 			if self.acc.len() < full {
 				return;
 			}
+			work(self.acc.len());
 			out.push((self.span.take(), self.acc.drain(..full).collect()));
 			self.span = source.and_then(|(_, placement)| placement.span(end - self.acc.len() as u64));
 		}
@@ -541,6 +546,7 @@ impl Framer {
 	pub fn probe(scratch: &mut Vec<u8>, eof: bool) -> Result<bool> {
 		let syncs = |k: usize, size: usize, run: usize| (0..run).all(|i| scratch.get(k + i * size) == Some(&0x47));
 		let checkable = (scratch.len() + 1).saturating_sub(SYNC_WINDOW);
+		work(checkable + if eof { scratch.len() } else { 0 });
 
 		let mut found = (0..checkable).find_map(|k| {
 			PACKET_SIZES

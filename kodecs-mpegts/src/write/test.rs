@@ -170,6 +170,15 @@ fn splice_lead_follows_clock_adjustment_and_preserves_bad_crc() {
 }
 
 #[test]
+fn a_splice_command_running_into_the_crc_has_no_lead() {
+	// A time_signal declaring 5 bytes with room for 2 ahead of the CRC.
+	let mut section = vec![0xfc, 0x30, 17, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xf0, 5, 6, 0xfe, 0];
+	section.extend_from_slice(&psi::CRC.checksum(&section).to_be_bytes());
+	assert!(psi::crc_ok(&section));
+	assert_eq!(splice_lead(&section, 0), None);
+}
+
+#[test]
 fn an_adaptation_packet_without_a_pcr_sets_no_flag() {
 	use crate::packet::{adaptation_valid, pcr};
 	let bare = adaptation_packet(Pid(0x1234), None);

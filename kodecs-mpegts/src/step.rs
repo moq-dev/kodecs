@@ -31,6 +31,7 @@ use crate::packet::{
 	Framer, Listing, PatReader, Payload, SectionReassembler, adaptation_valid, discontinuity_indicator, payload, pcr,
 };
 use crate::pes::STAGING_BYTES_MAX;
+use crate::work::work;
 
 /// A forward step beyond this is another timeline: ffmpeg's `dts_delta_threshold`.
 pub(crate) const LEAP: Duration = Duration::from_secs(10);
@@ -485,6 +486,8 @@ impl Steps {
 			});
 			Some(stepped?)
 		};
+		work(self.pids.len());
+		work(self.headers.0.len());
 		// A PID that kept TR 101 290's PTS cadence up to here is expected to step too.
 		let mut pids: HashSet<Pid> = self
 			.pids

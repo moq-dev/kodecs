@@ -290,6 +290,24 @@ fn tiny_pes_fragments_release_spent_stamp_metadata() {
 }
 
 #[test]
+fn a_fragment_ending_a_start_code_keeps_the_stamp_for_the_next_picture() {
+	let staging = Arc::default();
+	let mut assembly = Assembly::new(Codec::Avc);
+	let mut units = Vec::new();
+	// The first picture belongs to the PES its start code begins in.
+	assembly.push(pending(&staging, &[0, 0], Some(90_000))).unwrap();
+	drain(&mut assembly, false, &mut units);
+	let mut pes = pending(&staging, &[1], Some(180_000));
+	assembly.push(pes.split().unwrap()).unwrap();
+	drain(&mut assembly, false, &mut units);
+	pes.push(&[0x65, 0x80, 0xab, 0, 0, 1, 0x65, 0x80, 0xcd]).unwrap();
+	assembly.push(pes.split().unwrap()).unwrap();
+	drain(&mut assembly, true, &mut units);
+	let stamps: Vec<_> = units.iter().map(|unit| unit.pts).collect();
+	assert_eq!(stamps, [90_000, 180_000].map(|pts| Some(Timestamp::Ticks(pts))));
+}
+
+#[test]
 fn a_pes_opening_mid_nal_is_acquired_at_its_first_start_code() {
 	// The orphan bytes end in a partial start code the next PES completes, at a join and
 	// after a break alike.

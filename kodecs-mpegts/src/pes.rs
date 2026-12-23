@@ -342,7 +342,7 @@ impl Sections {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 impl Staging {
 	/// Bytes and units currently charged across all PIDs.
 	pub(crate) fn usage(&self) -> (usize, usize) {

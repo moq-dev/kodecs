@@ -1,6 +1,7 @@
 //! Program-specific and service information.
 use crate::Pid;
 use crate::psi::CRC;
+use crate::work::work;
 use bytes::Bytes;
 use std::time::Duration;
 /// Standalone service information packet identifiers.
@@ -121,6 +122,7 @@ pub fn split_sections(payload: &Bytes) -> Vec<Bytes> {
 	let mut out = Vec::new();
 	let mut off = 0;
 	while payload.len() >= off + 3 {
+		work(1);
 		let len = 3 + ((((payload[off + 1] & 0x0f) as usize) << 8) | payload[off + 2] as usize);
 		if payload.len() < off + len {
 			break;
@@ -146,6 +148,7 @@ pub fn sdt_service<'a>(sections: impl IntoIterator<Item = &'a Bytes>, service: u
 		let end = section.len().saturating_sub(4);
 		let mut off = 11;
 		while off + 5 <= end {
+			work(1);
 			let len = 5 + ((usize::from(section[off + 3] & 0x0f) << 8) | usize::from(section[off + 4]));
 			if off + len > end {
 				break;

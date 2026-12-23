@@ -271,7 +271,9 @@ pub fn splice_lead(section: &[u8], place: u64) -> Option<Duration> {
 	let adjustment =
 		(u64::from(section[4] & 1) << 32) | u64::from(u32::from_be_bytes(section.get(5..9)?.try_into().ok()?));
 	let len = (usize::from(*section.get(11)? & 0x0f) << 8) | usize::from(*section.get(12)?);
-	let command = section.get(14..14 + len)?;
+	// The CRC_32 is no part of the command, however far it declares it runs.
+	let body = section.get(..section.len().checked_sub(4)?)?;
+	let command = body.get(14..14 + len)?;
 	let unwrap = |pts| unwrap_pts((pts + adjustment) & TS_TIMESTAMP_MASK, place);
 	let ticks = match *section.get(13)? {
 		0x06 => unwrap(specified(command)?), // time_signal

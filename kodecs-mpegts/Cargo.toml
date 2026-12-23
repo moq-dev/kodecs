@@ -11,6 +11,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Exposes the fuzz target bodies and seeds to the `fuzz/` harness through the `fuzz`
+# module. Off by default.
+fuzz = []
+
 [dependencies]
 bitstream-io = "4.10"
 bytes = "1"
@@ -24,6 +29,19 @@ tracing = "0.1"
 
 [dev-dependencies]
 tracing-test = "0.2"
+
+# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# `--all-targets` build skips it rather than failing to find the module.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["fuzz"]
+
+# Replays the fuzz targets, which `just test` builds with every feature.
+[[test]]
+name = "fuzz"
+path = "tests/fuzz.rs"
+required-features = ["fuzz"]
 
 [lints]
 workspace = true

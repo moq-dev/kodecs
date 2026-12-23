@@ -12,6 +12,7 @@ use crate::Error;
 use crate::clock::{PCR_OFFSET, Sample, TICKS_PER_MICRO, locate, splice};
 use crate::packet::{PatReader, SectionReassembler, adaptation_valid, discontinuity_indicator, pcr};
 use crate::pes::STAGING_BYTES_MAX;
+use crate::work::work;
 use std::time::Duration;
 
 /// A contiguous sequence of aligned packets from a single read, with what its caller attached.
@@ -189,6 +190,7 @@ impl<T> Clock<T> {
 	/// Queue an aligned read. Drain available runs with [`Self::next`] before the next read.
 	pub fn push(&mut self, frame: Input<T>) -> crate::Result<()> {
 		let (packets, rest) = frame.payload.as_chunks::<{ crate::packet::PACKET_SIZE }>();
+		work(packets.len());
 		if packets.is_empty() || !rest.is_empty() || packets.iter().any(|packet| packet[0] != 0x47) {
 			return Err(Error::InvalidObject);
 		}
@@ -256,6 +258,7 @@ impl<T> Clock<T> {
 				self.gap()?;
 			}
 			while input.cursor < input.payload.len() {
+				work(1);
 				let to = input.cursor + crate::packet::PACKET_SIZE;
 				let packet = input
 					.payload
@@ -440,6 +443,7 @@ impl<T> Clock<T> {
 			return Ok(());
 		};
 		while let Some((at, _)) = self.pending.front() {
+			work(1);
 			if interpolating && !immediate && (self.samples.len() < 2 || *at > last.at - PCR_OFFSET) {
 				break;
 			}

@@ -17,5 +17,5 @@ manual `0.1.0` publish plus crates.io trusted-publisher setup, matching
 `kodecs-pipewire`.
 
 The extraction has landed, as have the fixes MoQ made since and the public API's
-trim. Before `0.1.0`, fuzz the crate. Property tests, consolidation, and unit-test
-pruning follow in [m2/kodecs-mpegts](/quest/m2/kodecs-mpegts/README.md).
+trim and the fuzz targets. Property tests, consolidation, and unit-test pruning
+follow in [m2/kodecs-mpegts](/quest/m2/kodecs-mpegts/README.md).

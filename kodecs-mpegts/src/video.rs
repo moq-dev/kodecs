@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 
 use crate::error::Context;
 use crate::pes::{Pes, Retained};
+use crate::work::work;
 use bytes::{Buf, Bytes, BytesMut};
 pub use timing::Clock;
 pub use timing::Timestamp;
@@ -48,7 +49,9 @@ fn after_start_code(b: &[u8]) -> Result<Option<usize>> {
 	reason = "the preceding byte is read only for a positive match offset"
 )]
 fn find_start_code(b: &[u8]) -> Option<(usize, usize)> {
-	let core = memchr::memmem::find(b, &[0, 0, 1])?;
+	let found = memchr::memmem::find(b, &[0, 0, 1]);
+	work(found.unwrap_or(b.len()));
+	let core = found?;
 	if core > 0 && b[core - 1] == 0 {
 		Some((core - 1, 4))
 	} else {
@@ -355,6 +358,7 @@ impl Assembly {
 					.spans
 					.iter_mut()
 					.find(|span| {
+						work(1);
 						if skip < span.len {
 							true
 						} else {
@@ -376,12 +380,14 @@ impl Assembly {
 					self.searched = self.tail.len().saturating_sub(3).max(start);
 					// Only the possible split prefix can start another AU. Earlier
 					// PES stamps are spent; retain byte coverage without one entry
-					// per fragment of an arbitrarily large NAL.
+					// per fragment of an arbitrarily large NAL. The last PES may still
+					// continue, and its stamp belongs to the first AU it begins.
 					let mut scanned = 0;
-					while self
-						.spans
-						.front()
-						.is_some_and(|span| scanned + span.len <= self.searched)
+					while self.spans.len() > 1
+						&& self
+							.spans
+							.front()
+							.is_some_and(|span| scanned + span.len <= self.searched)
 					{
 						scanned += self
 							.spans

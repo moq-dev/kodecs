@@ -29,6 +29,14 @@ jobs:
           - h265
           - h265_differential
           - kernels
+          - mpegts_demux
+          - mpegts_mux_rate
+          - mpegts_pes
+          - mpegts_psi
+          - mpegts_release_clock
+          - mpegts_schedule
+          - mpegts_step
+          - mpegts_video
           - opus_decode
           - opus_encode
           - rtmp_chunk

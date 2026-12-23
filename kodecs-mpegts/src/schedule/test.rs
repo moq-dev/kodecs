@@ -2371,6 +2371,37 @@ fn unpadded_units_go_out_by_their_decode_time() {
 	assert_eq!(sent, [(40, 50, 0), (41, 4, 0), (42, 0, 0), (43, 0, 0), (44, 0, 0)]);
 }
 
+#[test]
+fn unpadded_units_on_a_pid_keep_their_order() {
+	let marked = |mark: u8, count| {
+		let mut packets = unit(1, count);
+		for packet in packets.as_chunks_mut::<{ crate::packet::PACKET_SIZE }>().0 {
+			packet[4] = mark;
+		}
+		packets
+	};
+	let mut schedule = Schedule::<()>::new(ms(500));
+	// Slow enough to spread each unit over several slots.
+	let buffer = Buffer::new(8_000_000).with_decoder(1_000_000, REACH);
+	schedule.set_buffer(Pid(1), buffer).unwrap();
+	// The second is due first, and the third is due while the first is part-way.
+	for (mark, by) in [(0, 400), (1, 300), (2, 320)] {
+		schedule.push(Unit::new(Pid(1), timing(by), marked(mark, 300))).unwrap();
+	}
+	let mut marks = Vec::new();
+	while let Some(slot) = schedule.next(None).unwrap() {
+		let packets = slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+		marks.extend(
+			packets
+				.iter()
+				.filter(|packet| pid(*packet) == Pid(1))
+				.map(|packet| packet[4]),
+		);
+	}
+	assert_eq!(marks.len(), 900);
+	assert!(marks.is_sorted(), "a unit went out ahead of one pushed before it");
+}
+
 /// A slot of a 25 Mb/s CBR feed whose video takes 86 % of it still keeps the video within
 /// its 512-byte transport buffer, which drains at Rx (moq-dev/moq#5142).
 #[test]
