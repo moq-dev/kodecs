@@ -14,7 +14,8 @@ pub(super) fn invalid() -> Error {
 pub struct Pod([u8]);
 
 impl Pod {
-	/// Borrow the first complete frame at an eight-byte-aligned address.
+	/// Borrow the first complete frame, or `None` without one or if `bytes` is not eight-byte
+	/// aligned, which a `Vec<u8>` is only by chance. [`PodBuf`] always is.
 	pub fn from_bytes(bytes: &[u8]) -> Option<&Self> {
 		let (_, _, rest) = split(bytes).ok()?;
 		if bytes.as_ptr().align_offset(8) != 0 {
@@ -56,6 +57,68 @@ impl Pod {
 			return Err(invalid());
 		}
 		PodObject::parse(body)
+	}
+}
+
+impl ToOwned for Pod {
+	type Owned = PodBuf;
+	fn to_owned(&self) -> PodBuf {
+		PodBuf::copy(&self.0)
+	}
+}
+
+/// An owned SPA frame, aligned as C requires wherever the allocator put it.
+///
+/// It dereferences to the [`Pod`] that calls such as [`Stream::connect`](crate::stream::Stream::connect) take.
+#[derive(Clone)]
+pub struct PodBuf {
+	/// A whole padded frame.
+	words: Vec<Word>,
+}
+
+/// Eight bytes at the alignment a frame needs, which a `u64` lacks on 32-bit x86.
+#[derive(Clone, Copy)]
+#[repr(C, align(8))]
+struct Word([u8; 8]);
+
+impl PodBuf {
+	/// Serialize a value, returning `InvalidData` for strings containing NUL, nested objects, or
+	/// lengths that cannot be encoded.
+	pub fn new(value: &Value) -> Result<Self> {
+		let mut bytes = Vec::new();
+		super::serialize::frame(&mut bytes, value)?;
+		Ok(Self::copy(&bytes))
+	}
+
+	/// Copy the first complete frame of `bytes`, at any alignment, or `None` without one.
+	pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		let (_, _, rest) = split(bytes).ok()?;
+		Some(Self::copy(bytes.get(..bytes.len().checked_sub(rest.len())?)?))
+	}
+
+	/// Copy a whole frame, which its padding makes a multiple of eight bytes.
+	fn copy(frame: &[u8]) -> Self {
+		let (words, _) = frame.as_chunks();
+		Self {
+			words: words.iter().copied().map(Word).collect(),
+		}
+	}
+}
+
+impl std::ops::Deref for PodBuf {
+	type Target = Pod;
+	fn deref(&self) -> &Pod {
+		let len = size_of_val(self.words.as_slice());
+		// SAFETY: the words are initialized for their own size, and bytes need no alignment.
+		let bytes = unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), len) };
+		// SAFETY: Pod is transparent over the whole eight-byte-aligned frame.
+		unsafe { &*(bytes as *const [u8] as *const Pod) }
+	}
+}
+
+impl std::borrow::Borrow<Pod> for PodBuf {
+	fn borrow(&self) -> &Pod {
+		self
 	}
 }
 

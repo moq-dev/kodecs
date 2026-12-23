@@ -12,7 +12,9 @@ PipeWire library. Call [`load`] at setup to open `libpipewire-0.3.so.0`, or the 
 the API follows upstream's, minus its `constants`, `device`, `factory`, `module`, `port`, and
 `thread_loop` modules, `LoopRc`, idle and event sources, `deinit`, `*_cstr` variants, owned
 `*Info` copies of borrowed `*InfoRef`s, lifetime-bound `*Box` owners (apart from `PropertiesBox`), and `PropertiesBox`'s `FromIterator` and `Extend`, with lossy
-`Cow<str>` daemon strings in `core::Info`, `node::NodeState::Error`, and `link::LinkState::Error`, and with
+`Cow<str>` daemon strings in `core::Info`, `node::NodeState::Error`, and `link::LinkState::Error`, with the aligned
+[`spa::pod::PodBuf`] in place of `PodSerializer`, with a [`spa::buffer::Data::fd`] that borrows the
+descriptor of a kind that carries one, and with
 [`Error::InteriorNul`] or `None` in place of upstream's panics on NUL bytes in strings and
 NULL chunks, and with saturated loop timeouts and timer durations, skipped NULL info events,
 and `EINVAL` for over `u32::MAX` stream params or client permissions and for audio channels
@@ -23,7 +25,8 @@ Unlike upstream, safe code cannot cause a use-after-free, data race, or null der
 listeners may outlive their objects and drop themselves from their callbacks, a stream,
 core, context, loop, proxy, or registry dropped in a callback is destroyed after it, stream callbacks are
 `Fn` over shared user data, `disconnect` refuses to run inside `connect`, buffers dequeue
-only inside the `process` callback and lend one writable plane at a time, proxies hold
+only inside the `process` callback, lend one writable plane at a time, and leave it only as a
+[`buffer::Lease`] on their descriptors, proxies hold
 their core, property getters return copies, and streams refuse PipeWire's `RT_PROCESS` flag.
 
 ```no_run

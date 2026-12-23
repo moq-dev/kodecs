@@ -738,6 +738,7 @@ name = "kodecs-pipewire"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "klaw",
  "libc",
  "libloading 0.9.1",
 ]

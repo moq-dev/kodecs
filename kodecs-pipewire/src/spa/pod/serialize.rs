@@ -3,20 +3,7 @@ use crate::spa::{
 	sys,
 	utils::{Choice, ChoiceEnum},
 };
-use std::io::{Result, Write};
-/// Writes native-endian, eight-byte padded SPA frames.
-pub struct PodSerializer;
-impl PodSerializer {
-	/// Write one padded frame, returning the writer and byte count including padding.
-	/// May block on the writer. Propagates write errors and returns `InvalidData` for
-	/// strings containing NUL, nested objects or lengths that cannot be encoded.
-	pub fn serialize<W: Write>(mut writer: W, value: &Value) -> Result<(W, u64)> {
-		let mut bytes = Vec::new();
-		frame(&mut bytes, value)?;
-		writer.write_all(&bytes)?;
-		Ok((writer, bytes.len() as u64))
-	}
-}
+use std::io::Result;
 fn word(out: &mut Vec<u8>, value: u32) {
 	out.extend(value.to_ne_bytes());
 }
@@ -69,7 +56,8 @@ fn choice<T: Fixed + Codec>(out: &mut Vec<u8>, choice: &Choice<T>) {
 		}
 	}
 }
-fn frame(out: &mut Vec<u8>, value: &Value) -> Result<()> {
+/// Append one native-endian frame, padded to eight bytes.
+pub(super) fn frame(out: &mut Vec<u8>, value: &Value) -> Result<()> {
 	let start = out.len();
 	out.extend([0; 8]);
 	let kind = match value {

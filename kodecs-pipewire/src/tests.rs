@@ -23,7 +23,7 @@ use crate::{
 			format_utils,
 			video::{VideoFormat, VideoInfoRaw},
 		},
-		pod::{self, Object, Pod, Property, Value, serialize::PodSerializer},
+		pod::{self, Object, PodBuf, Property, Value},
 		utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Rectangle, SpaTypes, dict::DictRef},
 	},
 	stream::{ListenerLocalBuilder, StreamFlags, StreamListener, StreamRc, StreamState},
@@ -76,9 +76,9 @@ context.exec = [
 "#;
 
 /// Bounds a test that would otherwise wait forever on a broken daemon.
-const DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 
-struct Daemon {
+pub(crate) struct Daemon {
 	child: Child,
 	dir: PathBuf,
 }
@@ -176,7 +176,7 @@ pub(crate) fn run(mainloop: &MainLoopRc) {
 	assert!(!expired.get(), "timed out");
 }
 
-fn setup() -> (Daemon, MainLoopRc, ContextRc) {
+pub(crate) fn setup() -> (Daemon, MainLoopRc, ContextRc) {
 	crate::loader::load_test();
 	crate::init();
 	let daemon = Daemon::start();
@@ -191,11 +191,8 @@ fn leak_main_loop(mainloop: &MainLoopRc) -> &'static MainLoopRc {
 	Box::leak(Box::new(mainloop.clone()))
 }
 
-fn serialize(object: Object) -> Vec<u8> {
-	PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object))
-		.unwrap()
-		.0
-		.into_inner()
+fn serialize(object: Object) -> PodBuf {
+	PodBuf::new(&Value::Object(object)).unwrap()
 }
 
 #[test]
@@ -267,11 +264,11 @@ fn registry_and_default_metadata() {
 	);
 }
 
-const SIZE: Rectangle = Rectangle { width: 64, height: 48 };
-const STRIDE: u32 = SIZE.width * 4;
-const FRAME: u32 = STRIDE * SIZE.height;
+pub(crate) const SIZE: Rectangle = Rectangle { width: 64, height: 48 };
+pub(crate) const STRIDE: u32 = SIZE.width * 4;
+pub(crate) const FRAME: u32 = STRIDE * SIZE.height;
 
-fn video_format(format: VideoFormat, size: Value) -> Vec<u8> {
+pub(crate) fn video_format(format: VideoFormat, size: Value) -> PodBuf {
 	serialize(pod::object!(
 		SpaTypes::ObjectParamFormat,
 		ParamType::EnumFormat,
@@ -283,7 +280,7 @@ fn video_format(format: VideoFormat, size: Value) -> Vec<u8> {
 	))
 }
 
-fn buffers() -> Vec<u8> {
+fn buffers() -> PodBuf {
 	let data = (1 << spa::buffer::DataType::MemFd.as_raw()) | (1 << spa::buffer::DataType::MemPtr.as_raw());
 	serialize(Object {
 		type_: SpaTypes::ObjectParamBuffers.as_raw(),
@@ -337,7 +334,7 @@ fn video_stream_negotiates_and_flows() {
 				assert_eq!((info.format(), info.size()), (VideoFormat::BGRx, SIZE), "{role}");
 				let buffers = buffers();
 				stream
-					.update_params(&mut [Pod::from_bytes(&buffers).unwrap()])
+					.update_params(&mut [&buffers])
 					.unwrap_or_else(|e| panic!("{role}: {e}"));
 			})
 			.state_changed(move |_, _, _, new| {
@@ -442,14 +439,14 @@ fn video_stream_negotiates_and_flows() {
 			Direction::Output,
 			None,
 			StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS,
-			&mut [Pod::from_bytes(&fixed).unwrap()],
+			&mut [&fixed],
 		)
 		.unwrap();
 	sink.connect(
 		Direction::Input,
 		None,
 		StreamFlags::MAP_BUFFERS,
-		&mut sink_offers.each_ref().map(|offer| Pod::from_bytes(offer).unwrap()),
+		&mut sink_offers.each_ref().map(|offer| &**offer),
 	)
 	.unwrap();
 
@@ -555,7 +552,7 @@ fn video_stream_negotiates_and_flows() {
 }
 
 /// The errno a stream call failed with, `None` if it succeeded.
-fn errno(result: Result<(), Error>) -> Option<i32> {
+pub(crate) fn errno(result: Result<(), Error>) -> Option<i32> {
 	match result {
 		Ok(()) => None,
 		Err(Error::SpaError(error)) => Some(error.raw_os_error()),
@@ -569,7 +566,7 @@ fn node_loops() -> bool {
 }
 
 /// Connect to the private daemon by its socket path.
-fn connect(daemon: &Daemon, context: &ContextRc) -> CoreRc {
+pub(crate) fn connect(daemon: &Daemon, context: &ContextRc) -> CoreRc {
 	let socket = daemon.socket();
 	context
 		.connect_rc(Some(properties! { *keys::REMOTE_NAME => socket.to_str().unwrap() }))
@@ -1039,12 +1036,7 @@ fn callbacks_drop_their_own_listener() {
 	// Connecting enters the connecting state from inside this call.
 	let video = video_format(VideoFormat::BGRx, Value::Rectangle(SIZE));
 	stream
-		.connect(
-			Direction::Input,
-			None,
-			StreamFlags::empty(),
-			&mut [Pod::from_bytes(&video).unwrap()],
-		)
+		.connect(Direction::Input, None, StreamFlags::empty(), &mut [&video])
 		.unwrap();
 
 	core.roundtrip(DEADLINE).unwrap();
@@ -1189,12 +1181,7 @@ fn node_rules_data_loop_is_refused() {
 	let stream = |name| {
 		let properties = properties! { *keys::MEDIA_TYPE => "Video", *keys::NODE_NAME => name };
 		let stream = StreamRc::new(core.clone(), name, properties).unwrap();
-		let result = stream.connect(
-			Direction::Input,
-			None,
-			StreamFlags::empty(),
-			&mut [Pod::from_bytes(&format).unwrap()],
-		);
+		let result = stream.connect(Direction::Input, None, StreamFlags::empty(), &mut [&format]);
 		(stream, result)
 	};
 
@@ -1439,12 +1426,7 @@ fn process_waits_for_the_owner_thread() {
 		(&sink, Direction::Input, StreamFlags::empty()),
 	] {
 		stream
-			.connect(
-				direction,
-				None,
-				flags | StreamFlags::MAP_BUFFERS,
-				&mut [Pod::from_bytes(&format).unwrap()],
-			)
+			.connect(direction, None, flags | StreamFlags::MAP_BUFFERS, &mut [&format])
 			.unwrap();
 	}
 

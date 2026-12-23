@@ -5,18 +5,12 @@
 //!
 //! This module contains wrappers for [`pw_stream`](crate::sys::pw_stream) and related itmes.
 
-use crate::buffer::{Buffer, assert_none_dequeued};
+use crate::buffer::{Buffer, Pool, assert_none_dequeued};
 use crate::listener::{Registration, dispatch};
 use crate::spa::utils::result::SpaResult;
 use crate::{error::Error, properties::PropertiesBox};
 use bitflags::bitflags;
-use std::{
-	cell::{Cell, RefCell},
-	collections::HashMap,
-	ffi::CString,
-	fmt::Debug,
-	mem, os, ptr,
-};
+use std::{cell::Cell, ffi::CString, fmt::Debug, mem, os, ptr};
 
 /// How far a stream's `connect` got, which libpipewire does not expose.
 #[derive(Clone, Copy, PartialEq)]
@@ -30,62 +24,19 @@ enum Node {
 	Destroying,
 }
 
-thread_local! {
-	// Streams that are connecting, connected, or being destroyed. Streams are !Send, so each
-	// lives on one thread's map.
-	static NODES: RefCell<HashMap<*mut crate::sys::pw_stream, Node>> = RefCell::default();
-	// The innermost of the streams whose own callbacks are running on this thread, linked
-	// through the `Calling` guards. A const cell has no destructor, so thread exit leaves it.
-	static CALLING: Cell<*const Calling> = const { Cell::new(ptr::null()) };
-}
+/// Counts one of a stream's callbacks as running until dropped.
+struct Calling<'a>(&'a Cell<usize>);
 
-fn node(stream: *mut crate::sys::pw_stream) -> Option<Node> {
-	// A thread-local owner dropping during thread exit can find the map gone, with nothing in it.
-	NODES
-		.try_with(|nodes| nodes.borrow().get(&stream).copied())
-		.ok()
-		.flatten()
-}
-
-fn set_node(stream: *mut crate::sys::pw_stream, node: Option<Node>) {
-	let _ = NODES.try_with(|nodes| match node {
-		Some(node) => nodes.borrow_mut().insert(stream, node),
-		None => nodes.borrow_mut().remove(&stream),
-	});
-}
-
-/// Mark a stream as being destroyed, so its events cannot connect it again, until [`forget_node`].
-pub(crate) fn destroying(stream: *mut crate::sys::pw_stream) {
-	set_node(stream, Some(Node::Destroying));
-}
-
-/// Forget a stream's node, before `disconnect` frees it or after `destroy` has.
-pub(crate) fn forget_node(stream: *mut crate::sys::pw_stream) {
-	set_node(stream, None);
-}
-
-/// Whether one of this stream's own callbacks is running on this thread.
-fn calling(stream: *mut crate::sys::pw_stream) -> bool {
-	let mut next = CALLING.get();
-	// SAFETY: every linked guard is alive, since each unlinks itself when dropped, innermost first.
-	while let Some(guard) = unsafe { next.as_ref() } {
-		if guard.stream == stream {
-			return true;
-		}
-		next = guard.outer;
+impl<'a> Calling<'a> {
+	fn enter(depth: &'a Cell<usize>) -> Self {
+		depth.set(depth.get().saturating_add(1));
+		Self(depth)
 	}
-	false
 }
 
-/// Marks one of a stream's callbacks running until dropped, which guards drop innermost first.
-struct Calling {
-	stream: *mut crate::sys::pw_stream,
-	outer: *const Calling,
-}
-
-impl Drop for Calling {
+impl Drop for Calling<'_> {
 	fn drop(&mut self) {
-		CALLING.set(self.outer);
+		self.0.set(self.0.get().saturating_sub(1));
 	}
 }
 
@@ -105,12 +56,9 @@ unsafe fn call<D, R>(data: *mut os::raw::c_void, f: impl FnOnce(&ListenerLocalCa
 		eprintln!("kodecs-pipewire: a stream callback ran off its thread; refuse non-main node loops");
 		std::process::abort();
 	}
-	let calling = Calling {
-		stream: stream.as_ptr(),
-		outer: CALLING.get(),
-	};
-	// Linked at its final address: it stays in this frame until it drops and unlinks.
-	CALLING.set(&calling);
+	// SAFETY: events stop when the stream is destroyed, which waits for this callback to return.
+	let _calling = Calling::enter(unsafe { &stream.as_ref().calling });
+	// SAFETY: as the caller promises.
 	unsafe { dispatch(data, f) }
 }
 
@@ -244,26 +192,36 @@ impl Debug for Time {
 	}
 }
 
-/// Transparent wrapper around a [stream](self).
-///
-/// This does not own the underlying object and is usually seen behind a `&` reference.
+/// A [stream](self), without owning it, usually seen behind a `&` reference.
 ///
 /// For the owning wrapper that can construct streams, see [`StreamRc`].
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire
 /// objects](crate#smart-pointers-to-pipewire-objects).
-#[repr(transparent)]
-pub struct Stream(crate::sys::pw_stream);
+pub struct Stream {
+	ptr: ptr::NonNull<crate::sys::pw_stream>,
+	// `None` until connected, and once disconnected.
+	node: Cell<Option<Node>>,
+	// How many of this stream's own callbacks are running.
+	calling: Cell<usize>,
+	pool: Pool,
+}
 
 impl Stream {
 	/// Borrow the underlying C structure.
 	pub fn as_raw(&self) -> &crate::sys::pw_stream {
-		&self.0
+		// SAFETY: a stream is reachable only until it is destroyed.
+		unsafe { self.ptr.as_ref() }
 	}
 
 	/// Return a non-owning pointer valid only for this borrow.
 	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_stream {
-		ptr::addr_of!(self.0).cast_mut()
+		self.ptr.as_ptr()
+	}
+
+	/// The leases out on this stream's buffers.
+	pub(crate) fn pool(&self) -> &Pool {
+		&self.pool
 	}
 
 	/// Add a local listener builder
@@ -294,7 +252,7 @@ impl Stream {
 	pub fn add_local_listener_with_user_data<D: 'static>(&self, user_data: D) -> ListenerLocalBuilder<'_, D> {
 		ListenerLocalBuilder {
 			stream: self,
-			callbacks: ListenerLocalCallbacks::with_user_data(user_data, ptr::NonNull::from(&self.0)),
+			callbacks: ListenerLocalCallbacks::with_user_data(user_data, ptr::NonNull::from(self)),
 		}
 	}
 
@@ -333,14 +291,14 @@ impl Stream {
 			return Err(Error::UnsupportedFlags);
 		}
 		// libpipewire 0.3 builds a second node over a connected stream's first.
-		if node(self.as_raw_ptr()).is_some() {
+		if self.node.get().is_some() {
 			return Err(busy());
 		}
 		let mut raw = raw_pods(params);
 		let len = u32::try_from(raw.len()).map_err(|_| too_many())?;
 		// libpipewire emits events while it builds the node, and a callback disconnecting
 		// then would free the node it goes on to use.
-		set_node(self.as_raw_ptr(), Some(Node::Connecting));
+		self.node.set(Some(Node::Connecting));
 		let r = unsafe {
 			crate::loaded().pw_stream_connect(
 				self.as_raw_ptr(),
@@ -354,16 +312,16 @@ impl Stream {
 
 		let r = SpaResult::from_c(r).into_sync_result();
 		if let Err(error) = r {
-			forget_node(self.as_raw_ptr());
+			self.node.set(None);
 			return Err(error.into());
 		}
 		let output = direction == crate::spa::utils::Direction::Output;
-		set_node(self.as_raw_ptr(), Some(Node::Created { output }));
+		self.node.set(Some(Node::Created { output }));
 		// Only the built node knows its loop, since `node.rules` changes the node's properties and
 		// not the stream's. It cannot run before the loop dispatches the daemon's replies, so
 		// disconnecting now is in time.
 		if !self.on_main_loop() {
-			forget_node(self.as_raw_ptr());
+			self.node.set(None);
 			unsafe { crate::loaded().pw_stream_disconnect(self.as_raw_ptr()) };
 			return Err(unsupported_loop());
 		}
@@ -387,7 +345,7 @@ impl Stream {
 
 	/// Fail with `ENOTCONN` unless `connect` created the node.
 	fn require_node(&self) -> Result<(), Error> {
-		match node(self.as_raw_ptr()) {
+		match self.node.get() {
 			Some(Node::Created { .. }) => Ok(()),
 			_ => Err(not_connected()),
 		}
@@ -465,10 +423,10 @@ impl Stream {
 	/// While this thread borrows a dequeued [`Buffer`], which disconnecting would unmap.
 	pub fn disconnect(&self) -> Result<(), Error> {
 		assert_none_dequeued("disconnect a stream");
-		if matches!(node(self.as_raw_ptr()), Some(Node::Connecting | Node::Destroying)) || calling(self.as_raw_ptr()) {
+		if matches!(self.node.get(), Some(Node::Connecting | Node::Destroying)) || self.calling.get() > 0 {
 			return Err(busy());
 		}
-		forget_node(self.as_raw_ptr());
+		self.node.set(None);
 		let r = unsafe { crate::loaded().pw_stream_disconnect(self.as_raw_ptr()) };
 
 		SpaResult::from_c(r).into_sync_result()?;
@@ -645,13 +603,13 @@ struct ListenerLocalCallbacks<D> {
 	drained: Option<Box<DrainedCB<D>>>,
 	user_data: D,
 	// Events stop when the stream is destroyed, so this is live whenever a callback runs.
-	stream: ptr::NonNull<crate::sys::pw_stream>,
+	stream: ptr::NonNull<Stream>,
 	// The thread that registered the callbacks, the only one they may run on.
 	owner: std::thread::ThreadId,
 }
 
 impl<D> ListenerLocalCallbacks<D> {
-	fn with_user_data(user_data: D, stream: ptr::NonNull<crate::sys::pw_stream>) -> Self {
+	fn with_user_data(user_data: D, stream: ptr::NonNull<Stream>) -> Self {
 		ListenerLocalCallbacks {
 			process: None,
 			drained: None,
@@ -669,7 +627,7 @@ impl<D> ListenerLocalCallbacks<D> {
 
 	fn stream(&self) -> &Stream {
 		// SAFETY: see `stream`.
-		unsafe { self.stream.cast().as_ref() }
+		unsafe { self.stream.as_ref() }
 	}
 
 	fn events(&self) -> crate::sys::pw_stream_events {
@@ -759,7 +717,7 @@ impl<D> ListenerLocalCallbacks<D> {
 				call(data, |state: &ListenerLocalCallbacks<D>| {
 					let process = Process { stream: state.stream() };
 					if let Some(cb) = &state.process {
-						cb(&process, &state.user_data)
+						crate::buffer::scope(|| cb(&process, &state.user_data))
 					}
 				})
 			}
@@ -809,8 +767,8 @@ impl<D> ListenerLocalCallbacks<D> {
 /// The stream inside its [`process`](ListenerLocalBuilder::process) callback, the only place
 /// a [`Buffer`] can be dequeued.
 ///
-/// It dereferences to the [`Stream`]. A buffer cannot leave the callback, since PipeWire unmaps
-/// buffers whenever the loop runs on:
+/// It dereferences to the [`Stream`]. A buffer cannot leave the callback, except as a
+/// [`Lease`](crate::buffer::Lease), since PipeWire unmaps buffers whenever the loop runs on:
 ///
 /// ```compile_fail,E0521
 /// # use kodecs_pipewire::{buffer::Buffer, stream::Stream};
@@ -844,11 +802,13 @@ impl Process<'_> {
 	/// Read capture data or fill playback data and set its chunk size in bytes.
 	/// Dropping the buffer queues it back to the stream.
 	///
+	/// [`Buffer::lease`] keeps it past the callback instead.
+	///
 	/// While any dequeued buffer is borrowed, this thread cannot disconnect or mutate a stream,
 	/// or run a loop, any of which could unmap it; those calls panic instead.
 	pub fn dequeue_buffer(&self) -> Option<Buffer<'_>> {
 		// libpipewire 0.3 maps an input stream's planes read-only, whatever their flags say.
-		let writable = node(self.stream.as_raw_ptr()) == Some(Node::Created { output: true });
+		let writable = self.stream.node.get() == Some(Node::Created { output: true });
 		// SAFETY: the buffer is dequeued from this stream and borrows it only inside this callback.
 		unsafe { Buffer::from_raw(self.stream.dequeue_raw_buffer(), self.stream, writable) }
 	}
@@ -1094,7 +1054,8 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 	/// This event is emitted when a buffer can be queued (for playback streams) or dequeued (for capture streams).
 	///
 	/// Runs on the main loop. Use [`Process::dequeue_buffer`] here and finish with the
-	/// buffer before returning. Blocking here delays the next cycle.
+	/// buffer before returning, or [`lease`](Buffer::lease) it to keep its descriptors. Blocking
+	/// here delays the next cycle.
 	///
 	/// # Callback parameters
 	/// `stream`: The stream  

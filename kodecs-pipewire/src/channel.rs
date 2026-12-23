@@ -94,17 +94,20 @@ impl<T: 'static> Receiver<T> {
 		F: Fn(T) + 'static,
 	{
 		let iosource = loop_.add_io(self.channel.clone(), IoFlags::IN, move |channel| {
-			// Reset the wakeup before draining, so a send racing the drain signals again.
-			channel.reset();
-			let messages = std::mem::take(&mut channel.lock().queue);
 			// Unlocked, so the callback may send on this channel.
-			messages.into_iter().for_each(&callback);
+			channel.drain().into_iter().for_each(&callback);
 		});
 
 		AttachedReceiver {
 			_source: iosource,
 			receiver: self,
 		}
+	}
+
+	/// Take what a loop would deliver next, for tests without one.
+	#[cfg(test)]
+	pub(crate) fn drain(&self) -> VecDeque<T> {
+		self.channel.drain()
 	}
 }
 
@@ -201,6 +204,13 @@ impl<T> Channel<T> {
 	fn lock(&self) -> std::sync::MutexGuard<'_, State<T>> {
 		// No code panics while holding the lock, but a poisoned queue is still consistent.
 		self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	/// Take every queued message.
+	fn drain(&self) -> VecDeque<T> {
+		// Reset the wakeup first, so a send racing this signals again.
+		self.reset();
+		std::mem::take(&mut self.lock().queue)
 	}
 
 	/// Make the eventfd readable.

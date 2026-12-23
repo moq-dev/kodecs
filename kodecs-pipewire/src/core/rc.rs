@@ -14,7 +14,7 @@ use crate::spa::spa_interface_call_method;
 
 use crate::{
 	Error,
-	loop_::Timeout,
+	loop_::{Loop, Timeout},
 	proxy::{Proxy, ProxyT},
 	registry::RegistryRc,
 };
@@ -151,7 +151,7 @@ impl CoreRc {
 				// The loop truncates to whole milliseconds, so a shorter wait would spin.
 				false => Timeout::Finite(left.max(Duration::from_millis(1))),
 			};
-			self.inner.context.loop_().iterate(wait)?;
+			self.loop_().iterate(wait)?;
 			if let Some(outcome) = outcome.take() {
 				return outcome;
 			}
@@ -159,6 +159,11 @@ impl CoreRc {
 				return Err(Error::Timeout);
 			}
 		}
+	}
+
+	/// The loop this core runs on.
+	pub(crate) fn loop_(&self) -> &Loop {
+		self.inner.context.loop_()
 	}
 
 	/// Make a weak reference that does not keep the object alive.

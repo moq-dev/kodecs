@@ -3,7 +3,7 @@
 //! `spa_pod` decodes a stream of SPA POD frames, as PipeWire hands a client format and buffer
 //! parameters, through both decoders: the owned [`PodDeserializer`] and the borrowed [`Pod`] view
 //! the format parsers read. It checks that every decoded value round-trips through
-//! [`PodSerializer`], that both decoders agree, that decoding ignores the input's alignment, and
+//! [`PodBuf`], that both decoders agree, that decoding ignores the input's alignment, and
 //! that heap use stays linear in the input.
 //!
 //! The body lives here rather than in `fuzz/fuzz_targets/` so the tests replay it on stable, and
@@ -21,8 +21,8 @@ use crate::spa::{
 		video::{VideoFormat, VideoInfoRaw},
 	},
 	pod::{
-		ChoiceValue, Object, Pod, PodProp, Property, PropertyFlags, Value, ValueArray, deserialize::PodDeserializer,
-		serialize::PodSerializer,
+		ChoiceValue, Object, Pod, PodBuf, PodProp, Property, PropertyFlags, Value, ValueArray,
+		deserialize::PodDeserializer,
 	},
 	sys,
 	utils::{Choice, ChoiceEnum, ChoiceFlags, Fd, Fraction, Id, Rectangle, SpaTypes},
@@ -206,9 +206,8 @@ fn fixed_default(value: &Value) -> Option<Value> {
 ///
 /// Comparing encodings rather than values keeps NaN payloads comparable.
 fn encode(value: &Value) -> Vec<u8> {
-	let (bytes, written) = PodSerializer::serialize(Vec::new(), value).expect("a decoded value did not serialize");
-	assert_eq!(written, bytes.len() as u64, "the serializer miscounted");
-	bytes
+	let pod = PodBuf::new(value).expect("a decoded value did not serialize");
+	pod.as_bytes().to_vec()
 }
 
 thread_local! {

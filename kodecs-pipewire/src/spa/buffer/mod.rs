@@ -3,7 +3,11 @@
 
 pub mod meta;
 
-use std::{fmt::Debug, os::fd::RawFd};
+use crate::spa::utils::Region;
+use std::{
+	fmt::Debug,
+	os::fd::{BorrowedFd, RawFd},
+};
 
 /// Backing storage for a buffer plane.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -21,6 +25,8 @@ impl DataType {
 	pub const DmaBuf: Self = Self(crate::spa::sys::SPA_DATA_DmaBuf);
 	/// Memory is identified with an id
 	pub const MemId: Self = Self(crate::spa::sys::SPA_DATA_MemId);
+	/// Fd to a DRM synchronization object
+	pub const SyncObj: Self = Self(crate::spa::sys::SPA_DATA_SyncObj);
 
 	/// Wrap a storage type ID, preserving unknown values.
 	pub fn from_raw(raw: crate::spa::sys::spa_data_type) -> Self {
@@ -43,6 +49,7 @@ impl std::fmt::Debug for DataType {
 				Self::MemFd => "MemFd",
 				Self::DmaBuf => "DmaBuf",
 				Self::MemId => "MemId",
+				Self::SyncObj => "SyncObj",
 				_ => "Unknown",
 			}
 		);
@@ -60,6 +67,8 @@ bitflags::bitflags! {
 		const WRITABLE = 1<<1;
 		/// Data pointer can be changed
 		const DYNAMIC = 1<<2;
+		/// Data can be mapped from its descriptor
+		const MAPPABLE = 1<<3;
 		/// Both readable and writable.
 		const READWRITE = Self::READABLE.bits() | Self::WRITABLE.bits();
 	}
@@ -85,11 +94,24 @@ impl Data {
 		DataFlags::from_bits_retain(self.0.flags)
 	}
 
-	/// Raw descriptor field. Only meaningful for descriptor-backed storage. Do not close it.
-	pub fn fd(&self) -> RawFd {
-		// We don't have a reliable way of checking if the fd is invalid or uninitialized, so we just return it as a RawFd.
-		// The client side will need to use unsafe if they want to manipulate the file descriptor.
-		self.0.fd as RawFd
+	/// The plane's descriptor, or `None` for a kind that carries none.
+	pub fn fd(&self) -> Option<BorrowedFd<'_>> {
+		if !matches!(self.type_(), DataType::MemFd | DataType::DmaBuf | DataType::SyncObj) {
+			return None;
+		}
+		let fd = RawFd::try_from(self.0.fd).ok().filter(|&fd| fd >= 0)?;
+		// SAFETY: a plane of these kinds holds an open descriptor for as long as its buffer lives.
+		Some(unsafe { BorrowedFd::borrow_raw(fd) })
+	}
+
+	/// Where the plane starts within its descriptor, in bytes.
+	pub fn map_offset(&self) -> u32 {
+		self.0.mapoffset
+	}
+
+	/// The plane's capacity in bytes.
+	pub fn max_size(&self) -> u32 {
+		self.0.maxsize
 	}
 
 	/// Borrow the entire plane mapping, or `None` if unmapped or unreadable.
@@ -130,6 +152,7 @@ bitflags::bitflags! {
 }
 
 /// The valid region of a plane. Check offsets and lengths against the mapping before slicing.
+#[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Chunk(crate::spa::sys::spa_chunk);
 
@@ -197,6 +220,7 @@ impl Buffer {
 	/// The buffer and its plane, chunk, mapping, and metadata allocations must
 	/// be valid for their advertised lengths and exclusively borrowed for the returned lifetime,
 	/// and no chunk may overlap a mapping.
+	/// A nonnegative descriptor in a plane whose kind carries one must stay open as long.
 	/// Mappings and metadata exposed as slices must be initialized. Writable planes must be
 	/// exclusively writable for the duration of the borrow.
 	pub unsafe fn from_raw<'a>(raw: *mut crate::spa::sys::spa_buffer) -> &'a mut Self {
@@ -248,6 +272,13 @@ impl Buffer {
 			return None;
 		}
 		Some(unsafe { std::slice::from_raw_parts(meta.data.cast(), meta.size as usize) })
+	}
+
+	/// The visible region of a video frame, or `None` when the producer set none.
+	pub fn crop(&self) -> Option<Region> {
+		// An unused region has a zero dimension, which `video_damage` ends at.
+		let bytes = self.metadata(crate::spa::sys::SPA_META_VideoCrop)?;
+		meta::video_damage(bytes).next().map(|crop| crop.region)
 	}
 }
 

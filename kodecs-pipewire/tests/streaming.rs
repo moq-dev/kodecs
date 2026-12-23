@@ -9,14 +9,11 @@ use kodecs_pipewire::spa::{
 		format_utils,
 		video::{VideoFlags, VideoFormat, VideoInfoRaw},
 	},
-	pod::{
-		self, ChoiceValue, Object, Pod, Property, PropertyFlags, Value, deserialize::PodDeserializer,
-		serialize::PodSerializer,
-	},
+	pod::{self, ChoiceValue, Object, Pod, PodBuf, Property, PropertyFlags, Value, deserialize::PodDeserializer},
 	sys,
 	utils::{Choice, ChoiceEnum, ChoiceFlags, Id, Rectangle, SpaTypes},
 };
-use std::{io::Cursor, mem::offset_of};
+use std::mem::offset_of;
 
 const _: () = {
 	let ptr = size_of::<usize>();
@@ -30,37 +27,8 @@ const _: () = {
 	assert!(offset_of!(sys::spa_video_info_raw, color_primaries) == 80);
 	assert!(size_of::<sys::spa_video_info_raw>() == 84usize.next_multiple_of(align_of::<u64>()));
 };
-/// Bytes at the eight-byte alignment `Pod::from_bytes` requires, which a `Vec<u8>` has only by
-/// the allocator's chance (Miri's allocator varies it).
-struct Aligned {
-	words: Vec<u64>,
-	len: usize,
-}
-impl Aligned {
-	fn new(bytes: &[u8]) -> Self {
-		let mut words = vec![0; bytes.len().div_ceil(8)];
-		for (word, chunk) in words.iter_mut().zip(bytes.chunks(8)) {
-			let mut padded = [0; 8];
-			padded[..chunk.len()].copy_from_slice(chunk);
-			*word = u64::from_ne_bytes(padded);
-		}
-		Self {
-			words,
-			len: bytes.len(),
-		}
-	}
-}
-impl std::ops::Deref for Aligned {
-	type Target = [u8];
-	fn deref(&self) -> &[u8] {
-		// SAFETY: the words hold at least `len` initialized bytes, and u8 has no alignment.
-		unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast(), self.len) }
-	}
-}
 fn encode(value: &Value) -> Vec<u8> {
-	let (writer, count) = PodSerializer::serialize(Cursor::new(Vec::new()), value).unwrap();
-	assert_eq!(count as usize, writer.get_ref().len());
-	writer.into_inner()
+	PodBuf::new(value).unwrap().as_bytes().to_vec()
 }
 #[test]
 fn capture_format_offer() {
@@ -103,8 +71,9 @@ fn capture_format_offer() {
 	let (rest, decoded) = PodDeserializer::deserialize_any_from(&bytes).unwrap();
 	assert!(rest.is_empty());
 	assert_eq!(decoded, value);
-	let aligned = Aligned::new(&bytes);
-	let pod = Pod::from_bytes(&aligned).unwrap();
+	let owned = PodBuf::new(&value).unwrap();
+	let pod = Pod::from_bytes(owned.as_bytes()).unwrap();
+	assert_eq!(pod.as_bytes(), bytes);
 	assert_eq!(
 		format_utils::parse_format(pod).unwrap(),
 		(MediaType::Video, MediaSubtype::Raw)
@@ -146,7 +115,7 @@ fn audio_positions() {
 		reference.into_iter().flat_map(u32::to_ne_bytes).collect::<Vec<_>>()
 	);
 	let mut parsed = AudioInfoRaw::new();
-	parsed.parse(Pod::from_bytes(&Aligned::new(&bytes)).unwrap()).unwrap();
+	parsed.parse(&PodBuf::from_bytes(&bytes).unwrap()).unwrap();
 	assert_eq!(parsed, info);
 	assert_eq!(PodDeserializer::deserialize_any_from(&bytes).unwrap().1, value);
 
@@ -156,7 +125,7 @@ fn audio_positions() {
 	filtered.splice(36..36, [32, sys::SPA_TYPE_Choice, sys::SPA_CHOICE_None, 0]);
 	let bytes: Vec<_> = filtered.into_iter().flat_map(u32::to_ne_bytes).collect();
 	let mut parsed = AudioInfoRaw::new();
-	parsed.parse(Pod::from_bytes(&Aligned::new(&bytes)).unwrap()).unwrap();
+	parsed.parse(&PodBuf::from_bytes(&bytes).unwrap()).unwrap();
 	assert_eq!(parsed, info);
 }
 #[test]
@@ -168,6 +137,13 @@ fn frame_padding_and_array_bounds() {
 		let mut pair = bytes.clone();
 		pair.extend(&bytes);
 		assert_eq!(PodDeserializer::deserialize_any_from(&pair).unwrap().0, bytes);
+		// An owned frame is the first one, whatever the alignment it came from.
+		pair.insert(0, 0);
+		let owned = PodBuf::from_bytes(&pair[1..]).unwrap();
+		assert_eq!(owned.as_bytes(), bytes);
+		assert_eq!((*owned).to_owned().as_bytes(), bytes);
+		assert!(Pod::from_bytes(owned.as_bytes()).is_some());
+		assert!(PodBuf::from_bytes(&bytes[..bytes.len() - 1]).is_none());
 	}
 	let mut bytes = encode(&Value::Choice(ChoiceValue::Id(Choice(
 		ChoiceFlags::empty(),

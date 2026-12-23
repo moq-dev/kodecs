@@ -2,12 +2,11 @@
 /// Decode native-endian SPA frames.
 pub mod deserialize;
 mod frame;
-/// Encode native-endian SPA frames.
-pub mod serialize;
+mod serialize;
 use crate::spa::utils::{Choice, Fd, Fraction, Id, Rectangle};
 pub use PropertyFlags as PodPropFlags;
 use bitflags::bitflags;
-pub use frame::{CanonicalFixedSizedPod, Pod, PodObject, PodProp};
+pub use frame::{CanonicalFixedSizedPod, Pod, PodBuf, PodObject, PodProp};
 /// A typed pod value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {

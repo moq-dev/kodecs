@@ -1,10 +1,10 @@
 // Copyright The pipewire-rs Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::core::Core;
-use std::{marker::PhantomData, ptr};
+use crate::{buffer::Pool, core::Core};
+use std::{cell::Cell, marker::PhantomData, ptr, rc::Rc};
 
-use super::Stream;
+use super::{Node, Stream};
 
 /// Smart pointer providing unique ownership of a PipeWire [stream](super).
 ///
@@ -16,7 +16,8 @@ use super::Stream;
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 pub(crate) struct StreamBox<'c> {
-	ptr: ptr::NonNull<crate::sys::pw_stream>,
+	// At a stable address, which its listeners' callbacks point to until it is destroyed.
+	stream: Rc<Stream>,
 	core: PhantomData<&'c Core>,
 }
 
@@ -31,9 +32,14 @@ impl<'c> StreamBox<'c> {
 	///
 	/// The lifetime of the returned box is unbounded. The caller is responsible to make sure
 	/// that the `core` used with this stream outlives the stream.
-	pub(crate) unsafe fn from_raw(raw: ptr::NonNull<crate::sys::pw_stream>) -> StreamBox<'c> {
+	pub(crate) unsafe fn from_raw(raw: ptr::NonNull<crate::sys::pw_stream>, pool: Pool) -> StreamBox<'c> {
 		Self {
-			ptr: raw,
+			stream: Rc::new(Stream {
+				ptr: raw,
+				node: Cell::new(None),
+				calling: Cell::new(0),
+				pool,
+			}),
 			core: PhantomData,
 		}
 	}
@@ -43,7 +49,7 @@ impl<'c> std::ops::Deref for StreamBox<'c> {
 	type Target = Stream;
 
 	fn deref(&self) -> &Self::Target {
-		unsafe { self.ptr.cast().as_ref() }
+		&self.stream
 	}
 }
 
@@ -61,13 +67,12 @@ impl<'c> std::fmt::Debug for StreamBox<'c> {
 impl<'c> std::ops::Drop for StreamBox<'c> {
 	fn drop(&mut self) {
 		// A dequeued buffer exists only inside a `process` callback, so this destroy waits for it.
-		let ptr = self.ptr;
+		let stream = self.stream.clone();
 		crate::teardown::destroy(move || {
 			// Destroying disconnects and emits events, whose callbacks must not reconnect.
-			super::destroying(ptr.as_ptr());
+			stream.node.set(Some(Node::Destroying));
 			// SAFETY: this box owned the stream, and no callback is running.
-			unsafe { crate::loaded().pw_stream_destroy(ptr.as_ptr()) }
-			super::forget_node(ptr.as_ptr());
+			unsafe { crate::loaded().pw_stream_destroy(stream.as_raw_ptr()) }
 		});
 	}
 }
