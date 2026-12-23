@@ -12,7 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - *(kodecs-nvenc)* [**breaking**] encode a picture with one safe call ([#488](https://github.com/moq-dev/kodecs/pull/488))
-- *(kodecs-nvenc)* query an encoder capability before starting a session ([#486](https://github.com/moq-dev/kodecs/pull/486))
 - *(kodecs-nvenc)* [**breaking**] decode H.264, H.265, and AV1 on NVDEC ([#472](https://github.com/moq-dev/kodecs/pull/472))
 
 ### Fixed
