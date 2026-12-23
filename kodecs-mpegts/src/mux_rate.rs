@@ -3,11 +3,10 @@
 //! A constant-rate multiplexer paces its packets on the PCR clock, so the packets
 //! between two PCRs over the ticks between them is the rate of the whole
 //! multiplex, stuffing included. [`Meter`] takes every PCR on the clock PID, with
-//! the input's packet count at it, and decides when that rate is worth recording: a full window
-//! whose samples agree on one value publishes it, and a window that no longer
-//! agrees clears it, so a VBR source (whose samples never agree) records nothing
-//! and a rate change lands once rather than as churn. A clock break restarts the window but
-//! keeps the rate: a constant-rate multiplex keeps its rate across one, and the next window
+//! the input's packet count at it. A window publishes a rate only if its samples agree
+//! and bursts or dips outside the sample pace do not recur: frame-paced VBR can have
+//! identical sample averages despite bursts and dips between PCRs.
+//! A clock break restarts measurement but keeps the rate until the next window
 //! confirms, replaces, or clears it.
 
 /// The PCR clock, in Hz.
@@ -27,13 +26,14 @@ pub const WAIT: std::time::Duration = std::time::Duration::from_nanos(WINDOW * 1
 /// granularity, is a few percent of one 25 ms interval but well inside the
 /// tolerance over half a second.
 const SAMPLE: u64 = WINDOW / 4;
+/// A hardware clock may round each PCR to the nearest half millisecond.
+const PCR_ROUNDING: u64 = PCR_HZ / 2_000;
 /// A PCR interval longer than this is a gap or a wrap gone wrong, not a sample:
 /// TR 101 290 already flags anything over 100 ms.
 pub const MAX_INTERVAL: u64 = PCR_HZ;
 /// How far one sample may sit from a rate and still agree with it, in thousandths.
 /// A hardware multiplexer's rate wanders more than a percent between half-second
-/// samples while its whole-window average holds far tighter; a VBR source is off by
-/// multiples.
+/// samples while its whole-window average holds far tighter.
 const AGREEMENT: u64 = 20;
 /// How far a stable window must fall before the published rate follows it, in
 /// thousandths, so packet loss does not keep lowering the estimate.
@@ -44,6 +44,9 @@ const DRIFT: u64 = 10;
 struct Interval {
 	packets: u64,
 	ticks: u64,
+	/// Bounds on the rate that can carry every PCR interval in this sample.
+	floor: u64,
+	ceil: Option<u64>,
 }
 
 #[expect(
@@ -54,6 +57,8 @@ impl Interval {
 	fn add(&mut self, other: Interval) {
 		self.packets += other.packets;
 		self.ticks += other.ticks;
+		self.floor = self.floor.max(other.floor);
+		self.ceil = self.ceil.into_iter().chain(other.ceil).min();
 	}
 
 	fn rate(&self) -> u64 {
@@ -61,7 +66,16 @@ impl Interval {
 	}
 
 	fn agrees(&self, rate: u64) -> bool {
-		u128::from(self.rate().abs_diff(rate)) * 1000 <= u128::from(rate) * u128::from(AGREEMENT)
+		// Hardware muxes drift between samples. Judge every interval against the
+		// pace of its own sample, then check that pace against the window.
+		let sample = self.rate();
+		let within = |off: u64, rate: u64| u128::from(off) * 1000 <= u128::from(rate) * u128::from(AGREEMENT);
+		within(self.floor.saturating_sub(sample), sample) && within(sample.abs_diff(rate), rate)
+	}
+
+	/// Whether an interval carried fewer packets than the sample's pace.
+	fn dips(&self) -> bool {
+		self.ceil.is_some_and(|ceil| self.rate() > ceil)
 	}
 }
 
@@ -137,7 +151,19 @@ impl Meter {
 			self.last = Some(pcr);
 			return false;
 		}
-		self.sample.add(Interval { packets, ticks });
+		// Frame-paced VBR can average the same packet count every half second.
+		// A constant rate must also fit the bursts between PCRs, allowing for
+		// a PAT/PMT pair before the PCR or packet and hardware clock rounding.
+		let floor = rate(packets.saturating_sub(2), ticks).min(rate(packets.saturating_sub(1), ticks + PCR_ROUNDING));
+		// Tables add packets, never remove them. Only rounding can explain
+		// a dip. An interval within the clock resolution gives no upper bound.
+		let ceil = (ticks > PCR_ROUNDING).then(|| rate(packets.saturating_add(1), ticks - PCR_ROUNDING));
+		self.sample.add(Interval {
+			packets,
+			ticks,
+			floor,
+			ceil,
+		});
 		if self.sample.ticks < SAMPLE && self.sample.ticks + self.window.iter().map(|s| s.ticks).sum::<u64>() < WINDOW {
 			return false;
 		}
@@ -165,7 +191,12 @@ impl Meter {
 		window.iter().for_each(|s| whole.add(*s));
 		let packet = (PACKET_BITS * PCR_HZ).div_ceil(whole.ticks);
 		let rate = whole.rate();
-		let stable = window.iter().all(|s| s.agrees(rate));
+		// A hardware clock can wander enough for an isolated burst to need
+		// the drift allowance. Recurring bursts rule out a constant pace.
+		let bursts = window.iter().filter(|s| s.floor > s.rate()).count();
+		// So can an isolated dip, which is what a lost datagram leaves.
+		let dips = window.iter().filter(|s| s.dips()).count();
+		let stable = bursts <= 1 && dips <= 1 && window.iter().all(|s| s.agrees(rate));
 		match self.published {
 			None if stable => {
 				self.published = Some(rate);
@@ -189,7 +220,7 @@ impl Meter {
 			// glitch in a source that is otherwise the same; one holding none is a
 			// source that stopped being constant-rate.
 			Some(published) => {
-				let gone = !window.iter().any(|s| s.agrees(published));
+				let gone = bursts > 1 || !window.iter().any(|s| !s.dips() && s.agrees(published));
 				if gone {
 					self.published = None;
 				}

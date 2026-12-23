@@ -44,10 +44,15 @@ impl Retained {
 			if add == 0 {
 				return true;
 			}
-			used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-				used.checked_add(add).filter(|&sum| sum <= max)
-			})
-			.is_ok()
+			// `fetch_update` is deprecated in Rust 1.99, and its replacement needs 1.95.
+			let mut held = used.load(Ordering::Relaxed);
+			while let Some(sum) = held.checked_add(add).filter(|&sum| sum <= max) {
+				match used.compare_exchange_weak(held, sum, Ordering::Relaxed, Ordering::Relaxed) {
+					Ok(_) => return true,
+					Err(now) => held = now,
+				}
+			}
+			false
 		};
 		ensure!(
 			reserve(&self.staging.bytes, bytes, STAGING_BYTES_MAX),

@@ -1085,8 +1085,8 @@ fn placed_first_byte_accounts_for_the_section_pointer() {
 		schedule.set_rate(Some(1_600_000)).unwrap();
 		let mut packet = unit(7, 1);
 		packet[1] |= 0x40;
-		// A packet starts at 69 ms on this rate's lattice; each byte takes 5 us.
-		let place = 69_000_000 + (4 + prefix as u128) * 5_000;
+		// A packet starts 69 ms past the media's zero on this rate's lattice; each byte takes 5 us.
+		let place = schedule.origin.as_nanos() + 69_000_000 + (4 + prefix as u128) * 5_000;
 		schedule
 			.push_placed(7, (place, place), prefix, packet, true, Vec::new())
 			.unwrap();
@@ -2181,7 +2181,7 @@ fn the_pcr_is_its_byte_position_at_the_rate() {
 		assert!(u128::from(slot.pcr).abs_diff(expected) <= 1, "slot {}", slot.index);
 		assert_eq!(
 			u128::from(slot.pcr),
-			Pace::new(rate).pcr(slot.index),
+			Pace::new(rate, schedule.origin).pcr(slot.index),
 			"slot {}",
 			slot.index
 		);
@@ -2233,10 +2233,11 @@ fn a_rate_change_keeps_each_pcr_on_its_byte() {
 				"slot {}: PCR {pcr} after {packets} packets at {rate} b/s from {before}, not {expected}",
 				slot.index
 			);
-			// The first slot at a new rate trails its boundary by less than a packet at the old one.
+			// The first slot at a new rate trails its boundary by less than a packet at the old one,
+			// and its PCR by at most a tick more, rounding down.
 			let packet = BITS * SYSTEM_CLOCK / u128::from(rate.min(pace.rate)) + 1;
 			assert!(
-				grid_pcr(slot.index) - pcr < packet,
+				grid_pcr(slot.index) - pcr <= packet,
 				"slot {} strays a packet off the grid",
 				slot.index
 			);
@@ -2322,10 +2323,10 @@ fn a_cleared_schedule_counts_its_rate_from_slot_zero() {
 	}
 	let mut laid = 0;
 	while let Some(slot) = schedule.next(None).unwrap() {
-		assert_eq!(slot.pace, Some(Pace::new(rate)), "slot {}", slot.index);
+		assert_eq!(slot.pace, Some(Pace::new(rate, schedule.origin)), "slot {}", slot.index);
 		assert_eq!(
 			u128::from(slot.pcr),
-			Pace::new(rate).pcr(slot.index),
+			Pace::new(rate, schedule.origin).pcr(slot.index),
 			"slot {}",
 			slot.index
 		);
@@ -2612,7 +2613,7 @@ fn the_pcr_rides_the_clock_pid_when_it_can() {
 		match slot.clocked {
 			true => {
 				assert_eq!(pid(first), 1, "slot {}", slot.index);
-				assert_eq!(pcr_of(first), Some(slot.pcr), "slot {}", slot.index);
+				assert_eq!(pcr_of(first), Some(schedule.on_wire(slot.pcr)), "slot {}", slot.index);
 			}
 			false => assert_eq!(first, &clock[..], "slot {} opens with a clock packet", slot.index),
 		}
@@ -2662,7 +2663,7 @@ fn the_pcr_rides_the_only_packet_of_a_one_packet_slot() {
 	while let Some(mut slot) = schedule.next(None).unwrap() {
 		let laid = slot.layout(packet(&clock), 100, packet(&null)).0;
 		if slot.clocked {
-			assert_eq!(pcr_of(&laid), Some(slot.pcr), "slot {}", slot.index);
+			assert_eq!(pcr_of(&laid), Some(schedule.on_wire(slot.pcr)), "slot {}", slot.index);
 			carried.push(laid.len() / crate::PACKET_SIZE);
 		}
 	}
@@ -2940,4 +2941,275 @@ fn skipping_an_empty_live_grid_flags_only_the_resumed_slot() {
 
 fn packet_start(pcr: u64, rate: f64) -> f64 {
 	pcr as f64 / SYSTEM_CLOCK as f64 - crate::PCR_OFFSET as f64 * 8.0 / rate
+}
+
+/// A unit decoding as early as [`LEAD`] before the media's zero goes out ahead of it by the
+/// whole window, on a PCR that wraps below zero as its DTS does.
+#[test]
+fn a_unit_decoding_before_the_media_zero_goes_out_in_time() {
+	for window in [0, 500, 1_975] {
+		let window = Duration::from_millis(window);
+		let mut schedule = Schedule::<()>::new(window);
+		schedule.set_rate(Some(RATE)).unwrap();
+		schedule.set_buffer(1, Buffer { reach: window, ..VIDEO }).unwrap();
+		let decode = (schedule.origin() - LEAD).as_nanos();
+		schedule
+			.push(1, Timing { by: decode, decode }, unit(1, 1), true)
+			.unwrap();
+		let slot = schedule.next(None).unwrap().unwrap();
+		assert_eq!(slot.packets.len(), crate::PACKET_SIZE);
+		assert_eq!(slot.index, super::slot(decode) - super::slot(window.as_nanos()));
+		let wrap = PCR_WRAP as i128;
+		let sent = i128::from(schedule.on_wire(slot.pcr)) - wrap;
+		let dts = -(LEAD.as_nanos() as i128) * 27 / 1_000;
+		let ahead = (window + PCR_INTERVAL).as_nanos() as i128 * 27 / 1_000;
+		let packet = (BITS * SYSTEM_CLOCK).div_ceil(u128::from(RATE)) as i128;
+		assert!((dts - sent - ahead).abs() < packet, "sent {sent} for {dts}");
+	}
+}
+
+/// The window moves the origin, but not the wire from the media's zero on, whatever the packet phase.
+#[test]
+fn the_origin_leaves_the_wire_alone() {
+	for rate in [Some(RATE), Some(5_000_017), Some(38_810_700), None] {
+		let laid = |window: Duration| {
+			let mut schedule = Schedule::<()>::new(window);
+			schedule.set_rate(rate).unwrap();
+			schedule
+				.set_buffer(
+					1,
+					Buffer {
+						reach: Duration::from_millis(100),
+						..VIDEO
+					},
+				)
+				.unwrap();
+			let origin = schedule.origin().as_nanos();
+			for at in 0..40 {
+				let at = origin + ms(1_000 + 33 * at);
+				schedule
+					.push(1, Timing { by: at, decode: at }, unit(1, 9), true)
+					.unwrap();
+			}
+			let mut slots = Vec::new();
+			while let Some(slot) = schedule.next(None).unwrap() {
+				let index = slot.index - super::slot(origin);
+				slots.push((
+					index,
+					schedule.on_wire(slot.pcr),
+					slot.packets,
+					slot.positions,
+					slot.nulls,
+				));
+			}
+			(origin, slots)
+		};
+		let (near, far) = (laid(Duration::from_millis(500)), laid(Duration::from_secs(7)));
+		assert_ne!(near.0, far.0);
+		assert_eq!(near.1, far.1, "rate {rate:?}");
+	}
+}
+
+/// A window past what a slot can count still has an origin, whose times the queue refuses.
+#[test]
+fn an_endless_window_has_an_origin() {
+	let mut schedule = Schedule::<()>::new(Duration::MAX);
+	schedule.set_rate(Some(MAX_MUX_RATE)).unwrap();
+	assert_eq!(schedule.origin(), Duration::from_secs(u64::MAX));
+	let _ = schedule.on_wire(u64::MAX);
+}
+
+/// Tables queued at a slower rate cannot restore it once the multiplex is raised, while they
+/// still end padding, and a raise never lowers, starts padding or takes an invalid rate.
+#[test]
+fn queued_tables_cannot_undo_a_raised_rate() {
+	for queued in [true, false] {
+		let mut schedule = Schedule::<()>::new(Duration::ZERO);
+		schedule.set_tables(100);
+		set_psi(&mut schedule);
+		schedule.set_rate(Some(RATE)).unwrap();
+		schedule.lead(Tables {
+			rate: Some(RATE),
+			added: vec![1],
+		});
+		if !queued {
+			schedule.raise_rate(2 * RATE).unwrap();
+		}
+		schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+		if queued {
+			schedule.raise_rate(2 * RATE).unwrap();
+		}
+		schedule.raise_rate(RATE).unwrap();
+		assert!(matches!(schedule.raise_rate(PACKET), Err(Error::MuxRate(PACKET))));
+		assert_eq!(schedule.rate(), Some(2 * RATE));
+		let mut tables = 0;
+		while let Some(slot) = schedule.next(None).unwrap() {
+			tables += slot.tables;
+			assert_eq!(
+				slot.pace.unwrap().rate(),
+				2 * RATE,
+				"queued {queued}, slot {}",
+				slot.index
+			);
+		}
+		assert!(tables > 0);
+		assert_eq!(schedule.rate(), Some(2 * RATE));
+
+		schedule.lead(Tables {
+			rate: None,
+			added: Vec::new(),
+		});
+		schedule.push(1, timing(2_000), unit(1, 1), true).unwrap();
+		schedule.raise_rate(3 * RATE).unwrap();
+		drain(&mut schedule);
+		assert_eq!(schedule.rate(), None, "tables that end the padding still do");
+		schedule.raise_rate(3 * RATE).unwrap();
+		assert_eq!(schedule.rate(), None);
+	}
+}
+
+/// A program with no streams left announces it from the next slot, over as many as a slow
+/// multiplex takes, with no unit to lead.
+#[test]
+fn a_program_without_streams_announces_its_tables() {
+	for rate in [None, Some(2 * PACKET), Some(RATE)] {
+		let mut schedule = Schedule::<()>::new(Duration::ZERO);
+		schedule.set_tables(100);
+		schedule.clock_only().unwrap();
+		assert!(schedule.is_empty(), "no clock runs yet");
+		schedule.set_rate(rate).unwrap();
+		schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+		drain(&mut schedule);
+		assert!(matches!(schedule.clock_only(), Err(Error::Unset)));
+		set_psi(&mut schedule);
+		schedule.clock_only().unwrap();
+		let next = schedule.next.unwrap();
+		let slots = drain(&mut schedule);
+		assert_eq!(slots[0].0, next, "rate {rate:?}");
+		let sent = |pid| slots.iter().filter_map(|(_, pids, _)| pids.get(&pid)).sum::<usize>();
+		assert_eq!((sent(0), sent(100)), (1, 1), "rate {rate:?}");
+		assert_eq!(schedule.rate(), rate);
+		assert!(!schedule.revising);
+	}
+}
+
+/// [`Schedule::tables_slot`] is where the tables leading a unit then begin: as far ahead as the
+/// buffer reaches, from the last deadline where that is sooner, but not across a silence.
+#[test]
+fn tables_begin_in_the_slot_predicted() {
+	for (by, buffer) in [
+		(1_100, Some(VIDEO)),
+		(1_100, None),
+		(1_500, None),
+		(1_500, Some(VIDEO)),
+		(5_000, None),
+		(5_000, Some(VIDEO)),
+	] {
+		let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
+		schedule.set_tables(100);
+		set_psi(&mut schedule);
+		schedule.set_rate(Some(RATE)).unwrap();
+		if let Some(buffer) = buffer {
+			schedule.set_buffer(1, buffer).unwrap();
+		}
+		schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+		while schedule.queued() {
+			schedule.next(None).unwrap();
+		}
+		let predicted = schedule.tables_slot(ms(by), buffer.as_ref());
+		schedule.lead(Tables {
+			rate: Some(RATE),
+			added: Vec::new(),
+		});
+		schedule.push(1, timing(by), unit(1, 1), true).unwrap();
+		let begun = loop {
+			let slot = schedule.next(None).unwrap().unwrap();
+			if slot.begun > 0 {
+				break slot.index;
+			}
+		};
+		assert_eq!(begun, predicted, "due at {by} ms, buffer {buffer:?}");
+	}
+}
+
+/// The error that fails a slot part-way comes back from every later call, until the schedule is
+/// cleared for another timeline.
+#[test]
+fn an_error_ends_the_timeline_until_cleared() {
+	let mut schedule = Schedule::<()>::new(Duration::ZERO);
+	schedule.set_rate(Some(4 * PACKET)).unwrap();
+	schedule.push(1, timing(1_010), unit(1, 30), true).unwrap();
+	// It finishes in the slot that fails, which leaves it queued with nothing to send.
+	schedule
+		.push_placed(2, (ms(1_000), ms(1_001)), 0, unit(2, 1), true, Vec::new())
+		.unwrap();
+	let error = loop {
+		match schedule.next(None) {
+			Ok(slot) => assert!(slot.is_some(), "the unit cannot be on time"),
+			Err(error) => break error,
+		}
+	};
+	assert!(matches!(error, Error::Rate { pid: 1, .. }));
+	assert!(schedule.units.iter().any(|unit| unit.remaining() == 0));
+	schedule.push(1, timing(2_000), unit(1, 1), true).unwrap();
+	for known in [None, Some(0), Some(u128::MAX)] {
+		assert_eq!(schedule.next(known).err().unwrap().to_string(), error.to_string());
+	}
+	schedule.clear();
+	schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+	assert!(!drain(&mut schedule).is_empty());
+}
+
+/// A transport buffer of one packet never empties enough for another once its times round to
+/// nanoseconds, so it is refused, as is a rate past nanosecond resolution. One byte more flows.
+#[test]
+fn a_transport_buffer_holds_more_than_a_packet() {
+	for rate in [1_000_000, 2_000_000, 100_000_007] {
+		let mut schedule = Schedule::<()>::new(Duration::ZERO);
+		schedule.set_rate(Some(RATE)).unwrap();
+		let buffer = |transport| Buffer {
+			rate,
+			transport,
+			..VIDEO
+		};
+		assert!(matches!(
+			schedule.set_buffer(1, buffer(crate::PACKET_SIZE)),
+			Err(Error::Buffer(1))
+		));
+		schedule.set_buffer(1, buffer(crate::PACKET_SIZE + 1)).unwrap();
+		schedule
+			.push_placed(1, (ms(50), ms(1_000)), 0, unit(1, 3), true, Vec::new())
+			.unwrap();
+		let sent: usize = drain(&mut schedule)
+			.iter()
+			.filter_map(|(_, pids, _)| pids.get(&1))
+			.sum();
+		assert_eq!(sent, 3, "Rx {rate}");
+	}
+	let endless = Buffer {
+		rate: u64::MAX,
+		..VIDEO
+	};
+	assert!(Schedule::<()>::new(Duration::ZERO).set_buffer(1, endless).is_err());
+}
+
+/// Announcing a program without streams leaves the rate that tables already queued bring.
+#[test]
+fn announcing_no_streams_keeps_a_queued_rate() {
+	for queued in [Some(2 * RATE), None] {
+		let mut schedule = Schedule::<()>::new(Duration::ZERO);
+		schedule.set_tables(100);
+		schedule.set_rate(Some(RATE)).unwrap();
+		schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+		drain(&mut schedule);
+		set_psi(&mut schedule);
+		schedule.lead(Tables {
+			rate: queued,
+			added: Vec::new(),
+		});
+		schedule.push(1, timing(1_200), unit(1, 1), true).unwrap();
+		schedule.clock_only().unwrap();
+		drain(&mut schedule);
+		assert_eq!(schedule.rate(), queued);
+	}
 }

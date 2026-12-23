@@ -11,8 +11,8 @@ or copies of its internals.
 Decided 2026-12-21 (maintainer, `/quest-plan` audit):
 
 - ✅ Port, trim, and fuzz, then publish 0.1.0 (rejected: publishing now and
-  breaking in 0.2.0). Waiting costs moq-dev/moq nothing, since the
-  [missing fixes](/quest/m1/kodecs-mpegts/port-fixes.md) already block its adoption.
+  breaking in 0.2.0). Waiting cost moq-dev/moq nothing, since missing
+  fixes blocked its adoption too.
 
 From the 2026-12-21 audit:
 
@@ -32,7 +32,3 @@ From the 2026-12-21 audit:
 Check each removal against `rs/moq-mux/src/container/ts` on moq-dev/moq's `main`,
 and build its adapters against this branch with an untracked patch before
 finishing. That build is the test of the API.
-
-## Related
-
-- [Port MoQ's fixes](/quest/m1/kodecs-mpegts/port-fixes.md) - touches the same modules

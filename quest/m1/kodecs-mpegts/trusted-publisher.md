@@ -32,7 +32,6 @@ trusted publisher, delete that `.release-plz.toml` entry and update `README.md`'
 
 ## Required
 
-- [Port MoQ's fixes](/quest/m1/kodecs-mpegts/port-fixes.md) - moq-dev/moq cannot adopt a release without them
 - [Trim the public API](/quest/m1/kodecs-mpegts/api.md) - removals after 0.1.0 are breaking
 - [Fuzz the crate](/quest/m1/kodecs-mpegts/fuzz.md) - it parses untrusted input
 

@@ -296,3 +296,34 @@ fn probe_preserves_split_sync_and_rejects_other_packet_sizes() {
 		}
 	}
 }
+
+/// A program map rides PIDs 1 to 8190: 0 is the PAT and 8191 null packets.
+#[test]
+fn select_refuses_a_program_map_on_a_reserved_pid() {
+	let pat = |pid| psi::Pat {
+		transport_stream_id: 1,
+		programs: vec![
+			psi::Association {
+				program_number: 0,
+				pmt_pid: Pid::new(0).unwrap(),
+			},
+			psi::Association {
+				program_number: 7,
+				pmt_pid: Pid::new(pid).unwrap(),
+			},
+		],
+	};
+	for program in [None, Some(7)] {
+		for pid in [0, 0x1fff] {
+			let err = select(program, &pat(pid)).unwrap_err();
+			assert!(
+				matches!(&err, Error::Malformed(msg) if msg.contains(&pid.to_string())),
+				"{err}"
+			);
+		}
+		for pid in [1, 0x1ffe] {
+			let (entry, alone) = select(program, &pat(pid)).unwrap().unwrap();
+			assert_eq!((entry.program_number, entry.pmt_pid.as_u16(), alone), (7, pid, true));
+		}
+	}
+}

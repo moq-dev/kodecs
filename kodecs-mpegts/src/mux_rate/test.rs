@@ -159,3 +159,44 @@ fn survives_the_pcr_wrap() {
 	let changes = feed(&mut meter, std::iter::repeat_n(CBR, PER_WINDOW));
 	assert_eq!(changes, vec![Some(2_499_999)]);
 }
+
+/// One PCR per IDR at 60 fps. All four half-second samples agree exactly,
+/// even with recurring bursts at different rates or a small frame every sixth IDR.
+#[test]
+fn all_intra_vbr_does_not_lock_to_the_average() {
+	for cadence in [
+		[11, 11, 11, 11, 11, 14],
+		[25, 25, 25, 25, 25, 28],
+		[87, 89, 89, 90, 90, 95],
+		[6, 12, 12, 12, 12, 12],
+		[10, 11, 11, 12, 12, 13],
+	] {
+		let intervals = cadence
+			.into_iter()
+			.cycle()
+			.take(120)
+			.map(|packets| (packets, PCR_HZ / 60));
+		let mut meter = Meter::default();
+		assert!(feed(&mut meter, intervals).is_empty(), "{cadence:?}");
+	}
+}
+
+/// 10 Mb/s with a PCR every 25 ms: one lost seven-packet datagram in a window is a dip its
+/// other samples outvote, whether or not a rate is published yet.
+#[test]
+fn a_lost_datagram_keeps_a_constant_rate() {
+	const PCR: (u64, u64) = (166, PCR_HZ / 40);
+	let window = |lost: &[usize]| -> Vec<(u64, u64)> {
+		(0..80)
+			.map(|at| (PCR.0 - 7 * u64::from(lost.contains(&at)), PCR.1))
+			.collect()
+	};
+	let mut meter = Meter::default();
+	assert_eq!(
+		feed(&mut meter, window(&[30])),
+		vec![Some(rate(166 * 80 - 7, WINDOW))],
+		"published from the window that lost it"
+	);
+	assert_eq!(feed(&mut meter, window(&[])), vec![Some(rate(166 * 80, WINDOW))]);
+	assert!(feed(&mut meter, window(&[3, 30, 50])).is_empty(), "held");
+}

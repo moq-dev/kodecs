@@ -1,6 +1,7 @@
 //! MPEG transport packets, adaptation fields and section assembly.
 use crate::{
 	Descriptor, Error, Placement, Result, Span,
+	error::ensure,
 	health::{Continuation, Continuity},
 	psi,
 	psi::Pmt,
@@ -111,7 +112,8 @@ impl StreamType {
 	}
 }
 /// The entry `pat` lists for `program`, or for its only program when none is selected, and
-/// whether it is the only one. `None` while an unselected PAT lists no program.
+/// whether it is the only one. `None` while an unselected PAT lists no program. An entry whose PMT
+/// PID is outside 1 to 8190 is an error.
 pub fn select(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Association, bool)>> {
 	// program_number 0 is the network PID association, not a program.
 	let programs: Vec<_> = pat.programs.iter().filter(|entry| entry.program_number != 0).collect();
@@ -132,6 +134,9 @@ pub fn select(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Assoc
 			_ => return Err(Error::MultiplePrograms { programs: numbers() }),
 		},
 	};
+	// PIDs 0 and 8191 are the PAT and null packets (ISO/IEC 13818-1 table 2-3).
+	let pid = entry.pmt_pid.as_u16();
+	ensure!((1..0x1fff).contains(&pid), "invalid PMT PID {pid}");
 	Ok(Some((**entry, programs.len() == 1)))
 }
 

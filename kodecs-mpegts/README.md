@@ -47,3 +47,8 @@ is needed. Otherwise call [`Schedule::complete`] for each item carried by the
 next unit. [`schedule::Slot::layout`] returns each batch at the packet count
 through which its bytes have gone out, including clock and padding packets.
 Assign continuity counters with [`number`] in that final wire order.
+
+A schedule counts time from [`Schedule::origin`] before the media's zero, so
+frames decoding up to [`schedule::LEAD`] before it still go out in time. Add the
+origin to every media time queued, and convert each slot's PCR back with
+[`Schedule::on_wire`] before writing the clock packet.

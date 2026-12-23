@@ -165,9 +165,24 @@ pub fn ahead(buffer: Option<&Buffer>, window: u128) -> u128 {
 /// One slot in system clock ticks.
 const SLOT_TICKS: u128 = PCR_INTERVAL.as_nanos() * SYSTEM_CLOCK / 1_000_000_000;
 
-/// The PCR, in system clock ticks, that opens slot `index`: one slot behind its boundary,
-/// so the slot's bytes are timed up to that boundary. It backs off through the 33-bit wrap
-/// rather than saturating, since the wire field is a circular clock.
+/// The most a unit may decode before the media's zero, as a group's leading frames do at a
+/// timeline's start.
+pub const LEAD: Duration = Duration::from_secs(2);
+
+/// How far the timeline of a schedule sending up to `window` ahead runs ahead of the media's
+/// ([`Schedule::origin`]): past [`LEAD`] by the window and the slot a PCR opens behind its
+/// boundary, so a unit decoding that early still goes out as far ahead as the window lets it.
+/// Whole seconds, so every timescale counts it exactly and slots and the table repeat periods
+/// they open keep their place on the media's timeline.
+fn origin(window: Duration) -> Duration {
+	const _: () = assert!(1_000_000_000_u128.is_multiple_of(TABLE_REPEAT.as_nanos()));
+	let lead = LEAD.saturating_add(window).saturating_add(PCR_INTERVAL);
+	Duration::from_secs(lead.as_secs().saturating_add(u64::from(lead.subsec_nanos() > 0)))
+}
+
+/// The PCR, in system clock ticks on the schedule's timeline, that opens slot `index`: one slot
+/// behind its boundary, so the slot's bytes are timed up to that boundary. It backs off through
+/// the 33-bit wrap rather than saturating, since the wire field is a circular clock.
 #[expect(
 	clippy::arithmetic_side_effects,
 	reason = "the slot is reduced to one PCR period before scaling"
@@ -195,7 +210,8 @@ pub struct Pace {
 	rate: u64,
 	/// The first slot laid at the rate.
 	from: u128,
-	/// When that slot's first byte goes out, in nanoseconds on the media timeline.
+	/// When that slot's first byte goes out, in nanoseconds on the schedule's timeline times the
+	/// rate, so a count from the media's zero starts on its exact packet phase.
 	at: u128,
 }
 
@@ -208,9 +224,15 @@ impl Pace {
 	pub fn rate(&self) -> u64 {
 		self.rate
 	}
-	/// `rate` counted from the start of the timeline.
-	fn new(rate: u64) -> Self {
-		Self { rate, from: 0, at: 0 }
+	/// `rate` counted from the start of a timeline `origin` ahead of the media's
+	/// ([`Schedule::origin`]), its packets falling where a count from the media's zero puts them,
+	/// so the output from the media's zero on is the same whatever the origin.
+	fn new(rate: u64, origin: Duration) -> Self {
+		Self {
+			rate,
+			from: 0,
+			at: origin.as_nanos() * u128::from(rate) % (BITS * 1_000_000_000),
+		}
 	}
 
 	/// `rate` taking over from this one at slot `from`, its first byte where this one's last ends.
@@ -218,7 +240,7 @@ impl Pace {
 		Self {
 			rate,
 			from,
-			at: self.opens(from),
+			at: self.opens(from) * u128::from(rate),
 		}
 	}
 
@@ -226,19 +248,24 @@ impl Pace {
 	fn before(&self, index: u128) -> u128 {
 		match index.checked_sub(self.from) {
 			None | Some(0) => 0,
-			Some(_) => (index * PCR_INTERVAL.as_nanos() - self.at) * u128::from(self.rate) / (BITS * 1_000_000_000),
+			Some(_) => {
+				(index * PCR_INTERVAL.as_nanos() * u128::from(self.rate)).saturating_sub(self.at)
+					/ (BITS * 1_000_000_000)
+			}
 		}
 	}
 
 	/// When the rate's `packet`th packet from [`Self::from`] starts, in nanoseconds.
 	fn time(&self, packet: u128) -> u128 {
-		self.at + packet * BITS * 1_000_000_000 / u128::from(self.rate)
+		(self.at + packet * BITS * 1_000_000_000) / u128::from(self.rate)
 	}
 
 	/// The first of the rate's packets from [`Self::from`] that starts at or after `time`, in
 	/// nanoseconds: the inverse of [`Self::time`].
 	fn packet_at(&self, time: u128) -> u128 {
-		(time.saturating_sub(self.at) * u128::from(self.rate)).div_ceil(BITS * 1_000_000_000)
+		(time * u128::from(self.rate))
+			.saturating_sub(self.at)
+			.div_ceil(BITS * 1_000_000_000)
 	}
 
 	/// When slot `index`'s first byte goes out, before backing off one slot like its PCR.
@@ -252,7 +279,7 @@ impl Pace {
 	pub fn hold(&self, index: u128) -> u128 {
 		let packet = (BITS * 1_000_000_000).div_ceil(u128::from(self.rate));
 		match index == self.from {
-			true => packet.max((self.from * PCR_INTERVAL.as_nanos()).saturating_sub(self.at)),
+			true => packet.max((self.from * PCR_INTERVAL.as_nanos()).saturating_sub(self.at / u128::from(self.rate))),
 			false => packet,
 		}
 	}
@@ -263,7 +290,7 @@ impl Pace {
 		let rate = u128::from(self.rate);
 		// The system clock is 27 ticks a microsecond.
 		let bits = self.before(index) * BITS + u128::from(crate::PCR_OFFSET) * 8;
-		let nanos = self.at * rate + bits * 1_000_000_000;
+		let nanos = self.at + bits * 1_000_000_000;
 		let at = (nanos / 1_000 * 27 + nanos % 1_000 * 27 / 1_000) / rate;
 		(at % PCR_WRAP + PCR_WRAP - SLOT_TICKS) % PCR_WRAP
 	}
@@ -313,6 +340,17 @@ impl Buffer {
 			.map_or(transport, |leak| transport.max(through(PAYLOAD, leak)))
 	}
 
+	/// How long the transport buffer takes to pass one packet on at Rx, in nanoseconds.
+	fn passes(&self) -> u128 {
+		(BITS * 1_000_000_000).div_ceil(u128::from(self.rate))
+	}
+
+	/// How long a full transport buffer takes to drain at Rx, in nanoseconds. Rounded down where
+	/// [`Self::passes`] rounds up, so a packet fits an empty one only where this is no less.
+	fn capacity(&self) -> u128 {
+		self.transport as u128 * 8 * 1_000_000_000 / u128::from(self.rate)
+	}
+
 	/// The media packets slot `index` may carry on the PID unpadded: what its transport buffer
 	/// passes on at Rx, less the slot's `clock` packet when it rides the PID, and for video no
 	/// more payload than MB passes on at Rbx. Both count from the start of the timeline, so
@@ -342,7 +380,8 @@ fn system_rate(rate: u64) -> u128 {
 	(u128::from(rate) / 500).max(80_000)
 }
 
-/// The last transport arrival and the decoder removal, in nanoseconds.
+/// The last transport arrival and the decoder removal, in nanoseconds on the schedule's timeline
+/// ([`Schedule::origin`]).
 #[derive(Clone, Copy)]
 pub struct Timing {
 	/// When the last packet must enter the transport buffer.
@@ -788,6 +827,12 @@ impl Run {
 	}
 }
 
+/// The unit at the head of `lane`, and where it is queued.
+fn front<'a, T>(units: &'a VecDeque<Unit<T>>, lanes: &[VecDeque<usize>], lane: usize) -> Option<(usize, &'a Unit<T>)> {
+	let i = *lanes.get(lane)?.front()?;
+	Some((i, units.get(i)?))
+}
+
 /// Whether unit `i`'s next table packet must wait. One unit's tables go out at a time, so a
 /// section spanning packets reassembles, and none overtakes a different table muxed ahead of
 /// it on a PID it also carries, so a changed version follows the one it replaces. A copy of
@@ -959,7 +1004,8 @@ pub struct Slot<T = ()> {
 	pub pace: Option<Pace>,
 	/// The first PCR after skipped schedule slots declares a clock jump.
 	pub discontinuity: bool,
-	/// The PCR that opens the slot, in system clock ticks.
+	/// The PCR that opens the slot, in system clock ticks on the schedule's timeline, which the
+	/// wire carries [`Schedule::on_wire`].
 	pub pcr: u64,
 	/// The media packets, in the order they were muxed.
 	pub packets: Vec<u8>,
@@ -990,7 +1036,8 @@ pub struct Slot<T = ()> {
 pub type Completions<T> = VecDeque<(usize, Vec<T>)>;
 
 impl<T> Slot<T> {
-	/// The whole slot, opening with its `clock` packet unless it is [`Self::clocked`]. Padded
+	/// The whole slot, opening with its `clock` packet, which carries [`Self::pcr`]
+	/// [`Schedule::on_wire`], unless it is [`Self::clocked`]. Padded
 	/// slots use the exact positions planned against receiver buffers. Unpadded slots use
 	/// smooth weighted round-robin: each PID (the clock packet counted on its own) and the null
 	/// packets take positions in proportion to their count, as evenly as they can, every PID
@@ -1150,6 +1197,8 @@ pub struct Schedule<T = ()> {
 	units: VecDeque<Unit<T>>,
 	/// Slots before its due slot a unit may go out at most: the export's delay.
 	window: u128,
+	/// How far its timeline runs ahead of the media's ([`origin`]).
+	origin: Duration,
 	/// The multiplex rate and where its packets count from.
 	pace: Option<Pace>,
 	/// Full padded slots at the current rate since one last had a spare null position: how
@@ -1159,6 +1208,8 @@ pub struct Schedule<T = ()> {
 	next: Option<u128>,
 	/// A sink explicitly skipped slots since the last output PCR.
 	skipped: bool,
+	/// The error laying out a slot returned, which left that slot part-way.
+	failed: Option<Error>,
 	/// The latest due slot pushed: the clock runs at least that far.
 	horizon: Option<u128>,
 	/// The due slot of the last unit pushed.
@@ -1226,10 +1277,12 @@ impl<T> Schedule<T> {
 		Self {
 			units: VecDeque::new(),
 			window: slot(window.as_nanos()),
+			origin: origin(window),
 			pace: None,
 			busy_slots: 0,
 			next: None,
 			skipped: false,
+			failed: None,
 			horizon: None,
 			last: None,
 			buffers: FxHashMap::default(),
@@ -1313,13 +1366,32 @@ impl<T> Schedule<T> {
 		self.busy_slots = 0;
 		self.pace = rate.map(|rate| match (self.pace, self.next) {
 			(Some(pace), Some(next)) => pace.then(rate, next),
-			_ => Pace::new(rate),
+			_ => Pace::new(rate, self.origin),
 		});
 	}
 
-	/// Hold the packets on `pid` to `buffer`.
+	/// Pad to at least `rate` from the next slot on, and keep every copy of the tables still to
+	/// go out from putting a slower rate back in force. Unlike a rate the tables carry
+	/// ([`Self::lead`]), a raise only adds room, so it waits for no boundary. Unpadded output and
+	/// tables that end the padding stay as they are.
+	pub fn raise_rate(&mut self, rate: u64) -> Result<()> {
+		check_rate(Some(rate))?;
+		if self.rate().is_some_and(|current| current < rate) {
+			self.apply_rate(Some(rate));
+		}
+		let queued = self.units.iter_mut().filter_map(|unit| unit.tables.as_mut());
+		for carried in queued
+			.map(|program| &mut program.rate)
+			.chain(self.lead.as_mut().map(|tables| &mut tables.rate))
+		{
+			*carried = carried.map(|carried| carried.max(rate));
+		}
+		Ok(())
+	}
+
+	/// Hold the packets on `pid` to `buffer`, whose transport buffer must hold more than one packet.
 	pub fn set_buffer(&mut self, pid: u16, buffer: Buffer) -> Result<()> {
-		if buffer.rate == 0 || buffer.leak == Some(0) || buffer.transport < crate::PACKET_SIZE {
+		if buffer.rate == 0 || buffer.leak == Some(0) || buffer.capacity() <= buffer.passes() {
 			return Err(Error::Buffer(pid));
 		}
 		let before = self.transport_buffer(pid);
@@ -1515,6 +1587,28 @@ impl<T> Schedule<T> {
 		self.lead = Some(tables);
 	}
 
+	/// Announce a program with no streams left on the running clock. There is no media
+	/// deadline for this copy, so even a low-rate output can take several slots to send it.
+	/// Before the first slot there is no clock to carry it, and nothing is queued.
+	#[expect(
+		clippy::arithmetic_side_effects,
+		reason = "the next slot is at most one past the last on the Duration timeline"
+	)]
+	pub fn clock_only(&mut self) -> Result<()> {
+		let Some(next) = self.next else {
+			return Ok(());
+		};
+		let clock = self.psi.as_ref().ok_or(Error::Unset)?.clock;
+		let by = next * PCR_INTERVAL.as_nanos();
+		// It follows the tables already queued, so it carries the rate they leave in force.
+		let queued = self.units.iter().rev().find_map(|unit| unit.tables.as_ref());
+		let tables = Tables {
+			rate: queued.map_or(self.rate(), |program| program.rate),
+			added: Vec::new(),
+		};
+		self.queue_tables(clock, Timing { by, decode: by }, tables, true)
+	}
+
 	/// Queue an access unit of one frame.
 	pub fn push(&mut self, pid: u16, timing: Timing, packets: Vec<u8>, keyframe: bool) -> Result<()> {
 		self.push_frames(pid, timing, packets, keyframe, Vec::new())
@@ -1535,7 +1629,7 @@ impl<T> Schedule<T> {
 		self.queue(pid, timing, None, packets, keyframe, frames)
 	}
 
-	/// Queue a PES or section placed at `place` nanoseconds on the media timeline:
+	/// Queue a PES or section placed at `place` nanoseconds on the schedule's timeline:
 	/// its first byte goes out then, never earlier, with its TS header and `prefix` payload
 	/// bytes (the section pointer field) just before it. It
 	/// decodes at `decode`, or each of `frames` at its own time, as [`Self::push_frames`]
@@ -1556,6 +1650,29 @@ impl<T> Schedule<T> {
 			decode,
 		};
 		self.queue(pid, timing, Some((place, prefix)), packets, keyframe, frames)
+	}
+
+	/// Queue `tables` ahead of the unit on `pid` that `lead` times.
+	fn queue_tables(&mut self, pid: u16, lead: Timing, tables: Tables, late: bool) -> Result<()> {
+		let pmt = self.pmt.ok_or(Error::Unset)?;
+		let clock = self.psi.as_ref().ok_or(Error::Unset)?.clock;
+		// Later tables wait too, so each version follows the one before it.
+		let mut holds = tables.added;
+		holds.extend([pid, pmt]);
+		let program = Program {
+			clock,
+			rate: tables.rate,
+			holds,
+			leads: pid,
+			laid: self.stated,
+			flags: false,
+		};
+		// The unit they lead keeps its own start.
+		let last = self.last;
+		self.enqueue(pmt, lead, Vec::new(), Some(program)).late |= late;
+		self.last = last;
+		self.retable();
+		Ok(())
 	}
 
 	#[expect(
@@ -1628,32 +1745,17 @@ impl<T> Schedule<T> {
 			}
 		}
 		// Validate the entire unit before committing the leading tables or delivery data.
-		if let Some(tables) = &mut self.lead {
-			let pmt = self.pmt.ok_or(Error::Unset)?;
-			let clock = self.psi.as_ref().ok_or(Error::Unset)?.clock;
-			// Later tables wait too, so each version follows the one before it.
-			let mut holds = std::mem::take(&mut tables.added);
-			holds.extend([pid, pmt]);
-			let program = Program {
-				clock,
-				rate: tables.rate,
-				holds,
-				leads: pid,
-				laid: self.stated,
-				flags: false,
-			};
-			self.lead = None;
+		if self.lead.is_some() && (self.pmt.is_none() || self.psi.is_none()) {
+			return Err(Error::Unset);
+		}
+		if let Some(tables) = self.lead.take() {
 			// They go out ahead of the first byte of a placed unit, which a decode time well past
 			// its placement would otherwise let them hold the lane until, past later tables' due.
 			let lead = Timing {
 				by: place.map_or(timing.by, |(place, _)| place.min(timing.by)),
 				..timing
 			};
-			// The unit they lead keeps its own start.
-			let last = self.last;
-			self.enqueue(pmt, lead, Vec::new(), Some(program));
-			self.last = last;
-			self.retable();
+			self.queue_tables(pid, lead, tables, false)?;
 		}
 		let completions = std::mem::take(&mut self.completions);
 		if packets.is_empty() {
@@ -1681,11 +1783,7 @@ impl<T> Schedule<T> {
 	)]
 	fn enqueue(&mut self, pid: u16, timing: Timing, packets: Vec<u8>, tables: Option<Program>) -> &mut Unit<T> {
 		let due = slot(timing.by);
-		// A long silence cannot let resumed media precede its own send-ahead.
-		let start = self
-			.last
-			.filter(|last| due.saturating_sub(*last) <= BACKFILL)
-			.map_or(due, |last| (last + 1).min(due));
+		let start = self.start(due);
 		self.last = Some(due);
 		let runs = self.runs(&packets);
 		let seq = self.seq;
@@ -1715,10 +1813,10 @@ impl<T> Schedule<T> {
 	/// The PIDs the program tables still to go out hold back, each with the first of them that
 	/// does: a unit on one, pushed after those tables, waits for them. `left` is how many
 	/// packets each unit has still to send.
-	fn holding(&self, left: impl Fn(usize) -> usize) -> FxHashMap<u16, u64> {
+	fn holding(&self, left: impl Fn(usize, &Unit<T>) -> usize) -> FxHashMap<u16, u64> {
 		let mut held = FxHashMap::default();
 		for (i, unit) in self.units.iter().enumerate() {
-			let Some(program) = unit.tables.as_ref().filter(|_| left(i) > 0) else {
+			let Some(program) = unit.tables.as_ref().filter(|_| left(i, unit) > 0) else {
 				continue;
 			};
 			for &pid in &program.holds {
@@ -1784,8 +1882,9 @@ impl<T> Schedule<T> {
 		})
 	}
 
-	/// Drop everything queued and start the grid afresh.
+	/// Drop everything queued and start the grid afresh, past any error [`Self::advance`] returned.
 	pub fn clear(&mut self) {
+		self.failed = None;
 		self.units.clear();
 		self.completions.clear();
 		self.decoding.clear();
@@ -1795,7 +1894,7 @@ impl<T> Schedule<T> {
 		self.next = None;
 		self.skipped = false;
 		// A new timeline counts its rate from slot zero, as one set before any slot went out.
-		self.pace = self.pace.map(|pace| Pace::new(pace.rate));
+		self.pace = self.pace.map(|pace| Pace::new(pace.rate, self.origin));
 		self.busy_slots = 0;
 		self.horizon = None;
 		self.last = None;
@@ -1886,6 +1985,22 @@ impl<T> Schedule<T> {
 		Some((index, index + 1))
 	}
 
+	/// The earliest slot for tables leading the next unit, including the backfill
+	/// from the previous deadline that [`Self::advance`] allows.
+	pub fn tables_slot(&self, by: u128, buffer: Option<&Buffer>) -> u128 {
+		let due = slot(by);
+		let release = due.saturating_sub(ahead(buffer, self.window)).min(self.start(due));
+		release.max(self.next.unwrap_or_default())
+	}
+
+	/// The first slot of the backfill before a unit due in slot `due`.
+	fn start(&self, due: u128) -> u128 {
+		// A long silence cannot let resumed media precede its own send-ahead.
+		self.last
+			.filter(|last| due.saturating_sub(*last) <= BACKFILL)
+			.map_or(due, |last| last.saturating_add(1).min(due))
+	}
+
 	/// Current padding bitrate in bits per second, absent for variable-rate output.
 	pub fn rate(&self) -> Option<u64> {
 		self.pace.map(|pace| pace.rate)
@@ -1894,6 +2009,24 @@ impl<T> Schedule<T> {
 	/// The rate the next slot is laid at, and where its packets count from.
 	pub fn pace(&self) -> Option<Pace> {
 		self.pace
+	}
+
+	/// How far its timeline runs ahead of the media's: add it to every media time given here, so
+	/// a unit decoding up to [`LEAD`] before the media's zero still has an unsigned time to go
+	/// out ahead of.
+	pub fn origin(&self) -> Duration {
+		self.origin
+	}
+
+	/// The PCR on the wire for `ticks` on its timeline ([`Slot::pcr`]): [`Self::origin`] back on
+	/// the media's, through the 33-bit wrap below its zero as a DTS there goes.
+	#[expect(
+		clippy::arithmetic_side_effects,
+		reason = "both terms are reduced to one PCR period, and whole u64 seconds in ticks fit u128"
+	)]
+	pub fn on_wire(&self, ticks: u64) -> u64 {
+		let origin = u128::from(self.origin.as_secs()) * SYSTEM_CLOCK % PCR_WRAP;
+		((u128::from(ticks) % PCR_WRAP + PCR_WRAP - origin) % PCR_WRAP) as u64
 	}
 
 	/// Skip slots in an empty grid after its sink fell behind.
@@ -1916,12 +2049,24 @@ impl<T> Schedule<T> {
 	/// `known` is the first slot a unit still to be pushed could go out in,
 	/// which settles every slot before it; `None` means nothing more is coming, so every
 	/// queued unit goes out and the clock runs on to the last decode time.
+	///
+	/// An error ends the timeline: every later call returns it again until [`Self::clear`].
+	pub fn advance(&mut self, known: Option<u128>, continuous: bool) -> Result<Option<Slot<T>>> {
+		if let Some(err) = &self.failed {
+			return Err(err.clone());
+		}
+		let slot = self.lay(known, continuous);
+		self.failed = slot.as_ref().err().cloned();
+		slot
+	}
+
+	/// Lay out the next slot for [`Self::advance`], whose error leaves it part-way.
 	#[expect(
 		clippy::arithmetic_side_effects,
 		clippy::indexing_slicing,
 		reason = "lanes index the same queue until the end of the slot and each admission consumes at most the remaining packets"
 	)]
-	pub fn advance(&mut self, known: Option<u128>, continuous: bool) -> Result<Option<Slot<T>>> {
+	fn lay(&mut self, known: Option<u128>, continuous: bool) -> Result<Option<Slot<T>>> {
 		if known.is_none() && self.is_empty() {
 			return Ok(None);
 		}
@@ -2279,8 +2424,7 @@ impl<T> Schedule<T> {
 	/// Decoder removal and the delivery deadline stay exact even between PCR grid points.
 	#[expect(
 		clippy::arithmetic_side_effects,
-		clippy::indexing_slicing,
-		reason = "the checked rate bounds slot size, lanes index a fixed unit queue and removals debit only previously admitted bytes"
+		reason = "the checked rate bounds slot size and removals debit only previously admitted bytes"
 	)]
 	fn padded(&mut self, index: u128, pace: Pace) -> Result<Slot<T>> {
 		let rate = pace.rate;
@@ -2303,8 +2447,8 @@ impl<T> Schedule<T> {
 			begun: 0,
 			completions: Vec::new(),
 		};
-		let clock = self.clock.filter(|pid| self.buffers.contains_key(pid));
-		let mut holding = self.holding(|i| self.units[i].remaining());
+		let clock = self.clock.and_then(|pid| Some((pid, *self.buffers.get(&pid)?)));
+		let mut holding = self.holding(|_, unit| unit.remaining());
 		// A new multiplex rate changes Rsys from this slot on, and Bsys keeps the bytes it holds.
 		let rsys = system_rate(rate);
 		if let Some((empty, before)) = self.system
@@ -2327,11 +2471,7 @@ impl<T> Schedule<T> {
 		let floor_room = (BSYS * 8 * 1_000_000_000 / floor) as i128;
 		// The transport buffer every slot's PCR rides and how long it holds the packet carrying
 		// it, which each later slot's PCR may add to a busy stretch without the chance to wait.
-		let clock_buffer = clock.map(|pid| {
-			let rate = u128::from(self.buffers[&pid].rate);
-			let duration = (crate::PACKET_SIZE as u128 * 8 * 1_000_000_000).div_ceil(rate) as i128;
-			(self.transport_buffer(pid), duration)
-		});
+		let clock_buffer = clock.map(|(pid, buffer)| (self.transport_buffer(pid), buffer.passes() as i128));
 		// One head per PID preserves decode order without walking all future units at every
 		// transport position. Removal events keep occupancy work proportional to units.
 		let mut lanes: Vec<VecDeque<usize>> = Vec::new();
@@ -2348,7 +2488,7 @@ impl<T> Schedule<T> {
 				lanes.push(VecDeque::new());
 				lanes.len() - 1
 			});
-			lanes[lane].push_back(i);
+			lanes.get_mut(lane).ok_or(Error::Packets)?.push_back(i);
 			if unit.last_decode() as i128 > time(0) {
 				*occupancy.entry(unit.pid).or_default() += unit.held;
 				for (decode, bytes) in unit.frames().filter(|&(decode, _)| decode as i128 > time(0)) {
@@ -2362,7 +2502,7 @@ impl<T> Schedule<T> {
 			.iter()
 			.enumerate()
 			.filter_map(|(lane, units)| {
-				let unit = &self.units[*units.front()?];
+				let unit = self.units.get(*units.front()?)?;
 				(self.release(unit) <= index).then_some(Reverse((unit.by_at(unit.sent), lane)))
 			})
 			.collect();
@@ -2373,12 +2513,15 @@ impl<T> Schedule<T> {
 			// even when padding jumps straight past the remaining positions.
 			let now = time(position.min(count));
 			while let Some((_, pid, unit, held)) = removals.next_if(|event| event.0 as i128 <= now) {
-				let held = unit.map_or(held, |i| {
-					let unit = &mut self.units[i];
-					let take = held.min(unit.held);
-					unit.held -= take;
-					take
-				});
+				let held = match unit {
+					Some(i) => {
+						let unit = self.units.get_mut(i).ok_or(Error::Packets)?;
+						let take = held.min(unit.held);
+						unit.held -= take;
+						take
+					}
+					None => held,
+				};
 				*occupancy.entry(pid).or_default() -= held;
 			}
 			if position >= count {
@@ -2386,7 +2529,7 @@ impl<T> Schedule<T> {
 			}
 			while waiting.peek().is_some_and(|Reverse((at, _))| *at <= now) {
 				let Reverse((_, lane)) = waiting.pop().ok_or(Error::Packets)?;
-				let unit = &self.units[*lanes[lane].front().ok_or(Error::Packets)?];
+				let unit = front(&self.units, &lanes, lane).ok_or(Error::Packets)?.1;
 				ready.push(Reverse((unit.by_at(unit.sent), lane)));
 			}
 			let mut emitted = false;
@@ -2394,8 +2537,7 @@ impl<T> Schedule<T> {
 			// out at once, which spares the slot a clock packet; the other PIDs wait a position.
 			let mut passed = Vec::new();
 			while let Some(Reverse((by, lane))) = ready.pop() {
-				let i = *lanes[lane].front().ok_or(Error::Packets)?;
-				let unit = &self.units[i];
+				let (i, unit) = front(&self.units, &lanes, lane).ok_or(Error::Packets)?;
 				// First tables that finish past the first slot hold back what was released beside
 				// them.
 				if holding.get(&unit.pid).is_some_and(|&seq| seq < unit.seq) || self.release(unit) > index {
@@ -2405,28 +2547,29 @@ impl<T> Schedule<T> {
 				// A copy of tables the receiver still holds in Bsys adds nothing: it is done where
 				// it stands, so copies of one version go out at least a Bsys drain apart.
 				if unit.sent == 0 && self.covered(unit, now) && !held_back(&self.units, i) {
-					let unit = &mut self.units[i];
+					let unit = self.units.get_mut(i).ok_or(Error::Packets)?;
 					unit.packets.clear();
 					unit.runs.clear();
 					out.begun += usize::from(unit.tables.is_some());
-					lanes[lane].pop_front();
+					lanes.get_mut(lane).ok_or(Error::Packets)?.pop_front();
 					if self.enforce(i, index) {
 						out.tables += 1;
-						holding = self.holding(|i| self.units[i].remaining());
+						holding = self.holding(|_, unit| unit.remaining());
 					}
-					if let Some(&i) = lanes[lane].front()
-						&& self.release(&self.units[i]) <= index
+					if let Some((_, unit)) = front(&self.units, &lanes, lane)
+						&& self.release(unit) <= index
 					{
-						ready.push(Reverse((self.units[i].by_at(self.units[i].sent), lane)));
+						ready.push(Reverse((unit.by_at(unit.sent), lane)));
 					}
 					// What it held back may go at this position.
 					ready.extend(passed.drain(..));
 					continue;
 				}
-				let rest = &unit.packets[unit.sent * crate::PACKET_SIZE..];
+				let rest = unit.packets.get(unit.sent * crate::PACKET_SIZE..).unwrap_or_default();
+				let next: &crate::TsPacket = rest.first_chunk().ok_or(Error::Packets)?;
 				let opening = match position {
-					0 => match clock.filter(|&clock| self::pid(rest) == clock) {
-						Some(_) => with_pcr(rest, out.pcr),
+					0 => match clock.filter(|&(clock, _)| self::pid(next) == clock) {
+						Some(_) => with_pcr(rest, self.on_wire(out.pcr)),
 						None => None,
 					},
 					_ => None,
@@ -2435,8 +2578,10 @@ impl<T> Schedule<T> {
 					passed.push(Reverse((by, lane)));
 					continue;
 				}
-				let packet = opening.as_deref().unwrap_or(rest);
-				let packet = &packet[..crate::PACKET_SIZE];
+				let packet = match &opening {
+					Some(rest) => rest.first_chunk().ok_or(Error::Packets)?,
+					None => next,
+				};
 				let pid = self::pid(packet);
 				// The first PES or section byte waits, with its TS header and pointer just before it.
 				if let Some((place, prefix)) = unit.place
@@ -2451,9 +2596,7 @@ impl<T> Schedule<T> {
 					}
 				}
 				let buffer = self.buffers.get(&pid);
-				let duration = buffer.map_or(0, |buffer| {
-					(crate::PACKET_SIZE as u128 * 8 * 1_000_000_000).div_ceil(u128::from(buffer.rate))
-				});
+				let duration = buffer.map_or(0, Buffer::passes);
 				let tb = self.transport_buffer(pid);
 				if (tb == 0 && held_back(&self.units, i)) || self.si_held(unit, pid) {
 					passed.push(Reverse((by, lane)));
@@ -2466,7 +2609,7 @@ impl<T> Schedule<T> {
 				let since = if empty { now } else { since };
 				let drained = last.max(now) + duration as i128;
 				if let Some(buffer) = buffer {
-					let capacity = buffer.transport as u128 * 8 * 1_000_000_000 / u128::from(buffer.rate);
+					let capacity = buffer.capacity();
 					if drained - now > capacity as i128 {
 						let ready = drained - capacity as i128;
 						waiting.push(Reverse((ready, lane)));
@@ -2578,18 +2721,22 @@ impl<T> Schedule<T> {
 				out.packets.extend_from_slice(packet);
 				// A packet carrying the PCR takes the clock packet's position, any other a null's.
 				if let Some(rest) = opening {
-					let unit = &mut self.units[i];
-					unit.packets.truncate(unit.sent * crate::PACKET_SIZE);
-					unit.packets.extend_from_slice(&rest);
+					let unit = self.units.get_mut(i).ok_or(Error::Packets)?;
+					let mut packets = std::mem::take(&mut unit.packets);
+					packets.truncate(unit.sent * crate::PACKET_SIZE);
+					packets.extend_from_slice(&rest);
 					// The rest is all on this PID, so only a clock on a table PID rewrites a table.
-					if tb == 0 {
-						self.units[i].runs = self.runs(&self.units[i].packets);
+					let runs = (tb == 0).then(|| self.runs(&packets));
+					let unit = self.units.get_mut(i).ok_or(Error::Packets)?;
+					unit.packets = packets;
+					if let Some(runs) = runs {
+						unit.runs = runs;
 					}
 					out.clocked = true;
 				} else {
 					out.nulls -= 1;
 				}
-				let unit = &mut self.units[i];
+				let unit = self.units.get_mut(i).ok_or(Error::Packets)?;
 				if unit.sent == 0 {
 					out.keyframe |= unit.keyframe;
 					out.begun += usize::from(unit.tables.is_some());
@@ -2615,17 +2762,16 @@ impl<T> Schedule<T> {
 					{
 						self.held = Some((version, empty));
 					}
-					lanes[lane].pop_front();
+					lanes.get_mut(lane).ok_or(Error::Packets)?.pop_front();
 					if self.enforce(i, index) {
 						out.tables += 1;
-						holding = self.holding(|i| self.units[i].remaining());
+						holding = self.holding(|_, unit| unit.remaining());
 					}
 				}
-				if let Some(&i) = lanes[lane].front() {
-					let unit = &self.units[i];
-					if self.release(unit) <= index {
-						ready.push(Reverse((unit.by_at(unit.sent), lane)));
-					}
+				if let Some((_, unit)) = front(&self.units, &lanes, lane)
+					&& self.release(unit) <= index
+				{
+					ready.push(Reverse((unit.by_at(unit.sent), lane)));
 				}
 				emitted = true;
 				break;
@@ -2758,7 +2904,7 @@ impl<T> Schedule<T> {
 		let mut stopped: Vec<u16> = Vec::new();
 		let mut parted = false;
 		let mut admitted = Vec::new();
-		let mut holding = self.holding(|i| self.units[i].remaining());
+		let mut holding = self.holding(|_, unit| unit.remaining());
 		for i in order {
 			let unit = &self.units[i];
 			if stopped.contains(&unit.pid) || (parted && unit.is_tables()) {
@@ -2803,7 +2949,7 @@ impl<T> Schedule<T> {
 				parted |= n > 0 && unit.is_tables();
 			} else if unit.tables.is_some() {
 				take[i] = n;
-				holding = self.holding(|j| self.units[j].remaining() - take[j]);
+				holding = self.holding(|j, unit| unit.remaining() - take[j]);
 			}
 			take[i] = n;
 		}

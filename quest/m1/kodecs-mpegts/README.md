@@ -16,6 +16,6 @@ extraction (landing with `release = false` in `.release-plz.toml`) and the
 manual `0.1.0` publish plus crates.io trusted-publisher setup, matching
 `kodecs-pipewire`.
 
-The extraction has landed. Before `0.1.0`, port the fixes MoQ made since, trim the
-public API, and fuzz the crate. Property tests, consolidation, and unit-test
+The extraction has landed, as have the fixes MoQ made since. Before `0.1.0`, trim the
+public API and fuzz the crate. Property tests, consolidation, and unit-test
 pruning follow in [m2/kodecs-mpegts](/quest/m2/kodecs-mpegts/README.md).

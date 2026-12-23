@@ -129,3 +129,58 @@ fn adaptation_only_repeats_the_counter_without_advancing_it() {
 	mux.packet(&clock);
 	assert_eq!(mux.errors().totals().continuity_count_error, 1);
 }
+
+/// A snapshot of some PIDs hands each of them over as the whole checker would, and holds
+/// nothing of the rest.
+#[test]
+fn a_snapshot_hands_over_its_pids_as_the_whole_does() {
+	const AUDIO: u16 = 0x102;
+	const PMT: u16 = 0x100;
+	let start = std::time::Instant::now();
+	let read = |health: &mut super::Health, feed: &mut Feed, ms: u64| {
+		feed.pcr(ms * MS, false);
+		health.packet(
+			(&*feed.last_packet()).try_into().unwrap(),
+			super::Continuation::Contiguous,
+			at(ms, start + std::time::Duration::from_millis(ms)),
+		);
+		health.flush();
+	};
+	let (mut from, mut feed) = (super::Health::default(), Feed::default());
+	from.pcr_pid(Some(VIDEO));
+	from.pmt_pids(&[PMT], None);
+	for ms in (0..=1_000).step_by(50) {
+		if ms == 500 {
+			from.pts(VIDEO, from.now());
+			from.pts(AUDIO, from.now());
+		}
+		read(&mut from, &mut feed, ms);
+	}
+	assert!(from.errors.pids.contains_key(&PMT), "the PMT lapsed");
+	let some = from.on(&[VIDEO]);
+	assert!(some.pts.contains_key(&VIDEO) && !some.pts.contains_key(&AUDIO));
+	assert!(some.pmt.is_empty() && !some.errors.pids.contains_key(&PMT));
+	assert_eq!(some.errors.totals().pat_error, from.errors.totals().pat_error);
+
+	let all = from.on(&[VIDEO, PMT]);
+	assert_eq!(all.errors.pids.get(&PMT), from.errors.pids.get(&PMT));
+	for pid in [crate::Pid::PAT, VIDEO, PMT] {
+		// A program that starts on the PID now, and counts one more interval if it takes the last one over.
+		let handed = |from: Option<&super::Health>| {
+			let (mut to, mut feed) = (super::Health::default(), Feed::default());
+			to.pcr_pid(Some(VIDEO));
+			read(&mut to, &mut feed, 1_000);
+			to.pat = super::Timer::default();
+			to.pmt_pids(&[PMT], None);
+			if let Some(from) = from {
+				from.hand_over(pid, &mut to, true);
+			}
+			for ms in (1_050..=1_550).step_by(50) {
+				read(&mut to, &mut feed, ms);
+			}
+			to.errors
+		};
+		assert_ne!(handed(Some(&from)), handed(None), "PID {pid:#x}");
+		assert_eq!(handed(Some(&all)), handed(Some(&from)), "PID {pid:#x}");
+	}
+}
