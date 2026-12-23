@@ -43,9 +43,13 @@ impl Output {
 	}
 
 	pub(crate) fn shutdown(&mut self, now: Instant) {
+		self.clear();
+		self.send_control(now, ControlTypes::Shutdown);
+	}
+
+	pub(crate) fn clear(&mut self) {
 		self.packets.clear();
 		self.retransmissions = 0;
-		self.send_control(now, ControlTypes::Shutdown);
 	}
 
 	pub(crate) fn send_data(&mut self, now: Instant, data: DataPacket) {
@@ -74,6 +78,11 @@ impl Output {
 		if self.keepalive.check_expired(now).is_some() {
 			self.send_control(now, ControlTypes::KeepAlive)
 		}
+	}
+
+	/// The packet [`Self::pop_packet`] takes next.
+	pub(crate) fn next_packet(&self) -> Option<&Packet> {
+		self.packets.front()
 	}
 
 	pub(crate) fn pop_packet(&mut self) -> Option<Packet> {

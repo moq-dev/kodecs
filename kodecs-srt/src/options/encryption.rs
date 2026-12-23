@@ -45,10 +45,10 @@ pub struct KeyMaterialRefresh {
 
 impl Default for KeyMaterialRefresh {
 	fn default() -> Self {
+		let libsrt = crate::settings::KeyMaterialRefreshSettings::default();
 		Self {
-			// libsrt's SRTO_KMREFRESHRATE and SRTO_KMPREANNOUNCE defaults.
-			period: PacketCount(1u64 << 24),
-			pre_announcement_period: PacketCount(1u64 << 12),
+			period: PacketCount(libsrt.period() as u64),
+			pre_announcement_period: PacketCount(libsrt.pre_announcement_period() as u64),
 		}
 	}
 }

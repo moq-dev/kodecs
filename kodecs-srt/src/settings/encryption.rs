@@ -37,9 +37,10 @@ pub(crate) struct KeyMaterialRefreshSettings {
 
 impl Default for KeyMaterialRefreshSettings {
 	fn default() -> Self {
+		// libsrt's SRTO_KMREFRESHRATE and SRTO_KMPREANNOUNCE defaults.
 		Self {
-			pre_announcement_period: 4_000,
-			period: 1 << 25,
+			period: 1 << 24,
+			pre_announcement_period: 1 << 12,
 		}
 	}
 }

@@ -153,6 +153,17 @@ pub enum Input {
 	Timer,
 }
 
+/// What to do with a queued packet [`DuplexConnection::offer_packets`] offers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Offer {
+	Take,
+	/// Never send this retransmission, which the peer's next NAK or a timeout offers again. Any
+	/// other packet is taken.
+	Refuse,
+	/// Leave it queued, and offer nothing after it.
+	Leave,
+}
+
 /// Media as logs show it: its time and length, never its bytes.
 struct Media<'a>(&'a (Instant, Bytes));
 
@@ -285,12 +296,19 @@ impl DuplexConnection {
 
 	/// Refresh elapsed time and buffer measurements in [`Self::statistics`] at `now`.
 	pub fn update_statistics(&mut self, now: Instant) {
-		self.stats.elapsed_time = now - self.settings.socket_start_time;
-		self.stats.tx_buffered_time = self.sender.tx_buffered_time();
-		self.stats.tx_buffered_data = self.sender.tx_buffered_packets();
-		self.stats.tx_buffered_bytes = self.sender.tx_buffered_bytes();
+		self.stats = self.snapshot(now);
+	}
 
-		self.stats.rx_acknowledged_time = self.receiver.rx_acknowledged_time();
+	/// The counters so far, with the elapsed time and buffers measured at `now`.
+	pub(crate) fn snapshot(&self, now: Instant) -> SocketStatistics {
+		SocketStatistics {
+			elapsed_time: now - self.settings.socket_start_time,
+			tx_buffered_time: self.sender.tx_buffered_time(),
+			tx_buffered_data: self.sender.tx_buffered_packets(),
+			tx_buffered_bytes: self.sender.tx_buffered_bytes(),
+			rx_acknowledged_time: self.receiver.rx_acknowledged_time(),
+			..self.stats.clone()
+		}
 	}
 
 	/// Dequeue and count one outgoing datagram and destination, or return `None` if the queue is empty.
@@ -309,9 +327,19 @@ impl DuplexConnection {
 		now: Instant,
 		mut retransmit: impl FnMut(&DataPacket) -> bool,
 	) -> Option<(Packet, SocketAddr)> {
+		let packet = self.offer_packets(now, |packet| match packet {
+			Packet::Data(d) if d.retransmitted && !retransmit(d) => Offer::Refuse,
+			_ => Offer::Take,
+		})?;
+		Some((packet, self.settings.remote))
+	}
+
+	/// Offer queued packets to `offer` in turn until it takes one, which is dequeued and counted.
+	/// Returns `None` once the queue is empty or `offer` leaves a packet in it.
+	pub(crate) fn offer_packets(&mut self, now: Instant, mut offer: impl FnMut(&Packet) -> Offer) -> Option<Packet> {
 		let mut refused = false;
 		let p = loop {
-			let Some(p) = self.output.pop_packet() else {
+			let Some(p) = self.output.next_packet() else {
 				if refused {
 					self.output.ensure_alive(now);
 					if !self.output.is_empty() {
@@ -320,8 +348,13 @@ impl DuplexConnection {
 				}
 				return None;
 			};
+			let offer = offer(p);
+			if offer == Offer::Leave {
+				return None;
+			}
+			let p = self.output.pop_packet()?;
 			match &p {
-				Packet::Data(d) if d.retransmitted && !retransmit(d) => {
+				Packet::Data(d) if d.retransmitted && offer == Offer::Refuse => {
 					refused = true;
 					self.sender.refuse_retransmission(d, now);
 					self.debug(now, "refused", &p);
@@ -370,7 +403,22 @@ impl DuplexConnection {
 			},
 		}
 		self.debug(now, "send", &p);
-		Some((p, self.settings.remote))
+		Some(p)
+	}
+
+	/// Whether packets wait for [`Self::next_packet`].
+	pub(crate) fn has_output(&self) -> bool {
+		!self.output.is_empty()
+	}
+
+	/// Whether the handshake keyed this side to receive only, so sending media aborts it.
+	pub(crate) fn is_receive_only(&self) -> bool {
+		self.encrypted == Some(MediaDirection::Receive)
+	}
+
+	/// When the oldest message held is due for release, or for skipping what never arrived.
+	pub(crate) fn next_release(&self) -> Option<Instant> {
+		self.receiver.arq.next_message_release_time()
 	}
 
 	/// Take a complete message due at `now` and its source time, skipping lost data. Returns `None` if none is ready.
@@ -486,9 +534,15 @@ impl DuplexConnection {
 	/// Run the timers due at `now` and return [`next_timer`](Self::next_timer) for a driver with
 	/// room for released data; one without room asks `next_timer(now, false)` instead.
 	pub fn check_timers(&mut self, now: Instant) -> Instant {
+		self.run_timers(now);
+		self.next_timer(now, true)
+	}
+
+	/// Run the timers due at `now`.
+	pub(crate) fn run_timers(&mut self, now: Instant) {
 		self.handshake.on_driver_turn(now);
 		if !self.is_open() {
-			return now;
+			return;
 		}
 		if self.timers.peer_idle_expired(now) && self.status.local_drain_deadline().is_none() {
 			self.on_peer_idle_timeout(now);
@@ -500,7 +554,7 @@ impl DuplexConnection {
 			{
 				self.receiver().on_close_timeout();
 			}
-			return self.next_timer(now, true);
+			return;
 		}
 		self.check_statistics(now);
 		if self.timers.check_full_ack(now).is_some() {
@@ -513,7 +567,7 @@ impl DuplexConnection {
 		if let Some(elapsed_periods) = self.timers.check_snd(now, busy) {
 			self.pace(now, elapsed_periods);
 			if !self.is_open() {
-				return now;
+				return;
 			}
 		}
 
@@ -536,8 +590,6 @@ impl DuplexConnection {
 		if !self.output.has_retransmission() {
 			self.output.ensure_alive(now);
 		}
-
-		self.next_timer(now, true)
 	}
 
 	/// Queue timestamped media or signal end of input with `None`. Sending on an encrypted
@@ -593,9 +645,25 @@ impl DuplexConnection {
 		self.status.on_socket_closed(now);
 	}
 
-	fn abort(&mut self, now: Instant) {
-		self.output.shutdown(now);
+	/// Close at once, telling the peer unless the network is already gone. Does nothing once closed.
+	pub(crate) fn abort(&mut self, now: Instant) {
+		if !self.is_open() {
+			return;
+		}
+		if self.status.local_drain_deadline().is_none() {
+			self.output.shutdown(now);
+		}
 		self.status.close();
+	}
+
+	/// Stop network traffic without another packet, dropping any queued, and let the receiver
+	/// drain what arrived.
+	pub(crate) fn disconnect(&mut self, now: Instant) {
+		self.output.clear();
+		if self.is_open() && self.status.local_drain_deadline().is_none() {
+			self.receiver().on_peer_gone();
+			self.status.disconnect(now);
+		}
 	}
 
 	/// Stop network traffic and let the receiver drain buffered messages after peer silence.

@@ -780,6 +780,7 @@ dependencies = [
  "rand",
  "rand_distr",
  "sha1",
+ "swole",
  "thiserror",
  "tracing",
  "zeroize",

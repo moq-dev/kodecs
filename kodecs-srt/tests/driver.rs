@@ -6,7 +6,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 use kodecs_srt::{
-	Instant,
+	Config, Dial, Event, Instant, Reason, Received,
 	caller::{ConclusionStep, Connect, InductionStep},
 	connection::{Connection, DuplexConnection},
 	listener::{AccessControlResponse, Action, Input, MultiplexListener, NextInputContext},
@@ -75,6 +75,68 @@ fn pump(now: Instant, from: &mut DuplexConnection, from_addr: SocketAddr, to: &m
 	while let Some((packet, _)) = from.next_packet(now) {
 		to.handle_packet_input(now, Ok((wire(&packet), from_addr)));
 	}
+}
+
+/// A [`kodecs_srt::Connection`] does the same in one type, and closes.
+#[test]
+fn a_connection_sends_a_listener_a_payload() {
+	let mut now = Instant::ZERO;
+	let mut rng = StdRng::seed_from_u64(0);
+	let settings = ConnInitSettings::try_from(SocketOptions::default()).unwrap();
+	let mut listener = MultiplexListener::new(now, LISTENER.into(), settings, &mut rng);
+	let dial = Dial {
+		remote: LISTENER.into(),
+		local: None,
+		stream_id: Some("live".parse().unwrap()),
+		encryption: None,
+	};
+	let mut caller = kodecs_srt::Connection::dial(now, dial, &Config::default(), &mut rng);
+	let mut receiver: Option<DuplexConnection> = None;
+	let (mut buf, mut events, mut received) = (Vec::new(), Vec::new(), Vec::new());
+	while let Some(at) = caller.poll_timeout() {
+		assert!(now < Instant::from_elapsed(Duration::from_secs(10)), "it never closed");
+		now = now.saturating_add(STEP).min(at.max(now));
+		caller.handle_timeout(now);
+		while let Some(transmit) = caller.poll_transmit(now, u64::MAX, 1, &mut buf) {
+			assert_eq!(transmit.remote, LISTENER.into());
+			let packet = Packet::parse(&mut &buf[..], false).unwrap();
+			let mut replies = Vec::new();
+			match &mut receiver {
+				Some(receiver) => receiver.handle_packet_input(now, Ok((packet, CALLER.into()))),
+				None => {
+					let (sent, opened) = listen(&mut listener, now, [packet]);
+					replies = sent;
+					receiver = opened.map(DuplexConnection::new);
+				}
+			}
+			for reply in replies {
+				buf.clear();
+				reply.serialize(&mut buf);
+				caller.handle(now, Received::new(LISTENER.into(), None, &buf[..]));
+			}
+		}
+		if let Some(receiver) = &mut receiver {
+			receiver.check_timers(now);
+			while let Some((packet, _)) = receiver.next_packet(now) {
+				buf.clear();
+				packet.serialize(&mut buf);
+				caller.handle(now, Received::new(LISTENER.into(), None, &buf[..]));
+			}
+			received.extend(std::iter::from_fn(|| receiver.next_data(now)).map(|(_, payload)| payload));
+		}
+		while let Some(event) = caller.poll_event() {
+			if matches!(event, Event::Connected(_)) {
+				caller.send(now, now, Bytes::from_static(b"hello")).unwrap();
+				caller.close(now);
+			}
+			events.push(event);
+		}
+	}
+	assert!(matches!(
+		events[..],
+		[Event::Connected(_), Event::Closed(Reason::Local)]
+	));
+	assert_eq!(received, [Bytes::from_static(b"hello")]);
 }
 
 #[test]

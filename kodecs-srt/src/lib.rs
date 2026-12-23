@@ -3,16 +3,17 @@
 //! latency, AES-CTR encryption under a passphrase, ACK/NAK retransmission, too-late packet
 //! drop, and statistics.
 //!
-//! Nothing here touches a socket or a clock. Feed [`listener::MultiplexListener`],
-//! [`caller::Connect`], and [`connection::DuplexConnection`]
-//! the datagrams you receive and the current [`Instant`], and send the
-//! datagrams they return. Use [`Instant::from_elapsed`] with the time elapsed since a
-//! fixed monotonic origin shared by the listener, its connections, and their timers.
+//! Nothing here touches a socket or a clock. Feed the state machines the datagrams you
+//! receive and the current [`Instant`], and send the datagrams they return. Use
+//! [`Instant::from_elapsed`] with the time elapsed since a fixed monotonic origin shared by
+//! a listener, its connections, and their timers. Every call returns without waiting.
 //!
-//! All state machine calls return without waiting. Start with
-//! [`listener::MultiplexListener::handle_input`] for a shared listener socket or
-//! [`caller::Connect::start`] for an outgoing call. Once the handshake succeeds, drive
-//! [`connection::DuplexConnection::handle_input`] for each connection.
+//! To call a listener, drive a [`Connection`], which shows a whole driver.
+//!
+//! To accept callers, start with [`listener::MultiplexListener::handle_input`] and drive
+//! [`connection::DuplexConnection::handle_input`] for each connection it opens. The next
+//! breaking release replaces those two, [`caller`], [`options`], and [`settings`] with
+//! [`Connection`] and a listener that hands them out.
 //!
 //! # Fork
 //!
@@ -53,6 +54,14 @@
 
 mod instant;
 pub use instant::Instant;
+
+mod conn;
+pub use conn::{Config, ConfigError, Connection, Dial, Event, Negotiated, Reason, Received, SendError, Transmit};
+pub use options::{KeySize, MediaDirection, OptionsError, Passphrase, StreamId, StreamIdError};
+pub use packet::control::Unsupported;
+pub use protocol::pending_connection::HandshakeError;
+#[doc(inline)]
+pub use settings::KeySettings as Encryption;
 
 /// Stream id access-control syntax and the reasons a handshake is refused.
 pub mod access;

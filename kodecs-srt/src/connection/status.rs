@@ -150,9 +150,18 @@ impl ConnectionStatus {
 		}
 	}
 
-	/// Stop network I/O while media already owned by the receiver drains.
 	pub(crate) fn peer_idle(&mut self, now: Instant) {
-		self.drain_receiver(now, Close::PeerIdle);
+		self.drain_locally(now, Close::PeerIdle);
+	}
+
+	/// The driver's socket is gone.
+	pub(crate) fn disconnect(&mut self, now: Instant) {
+		self.drain_locally(now, Close::Socket);
+	}
+
+	/// Stop network I/O while media already owned by the receiver drains.
+	fn drain_locally(&mut self, now: Instant, cause: Close) {
+		self.drain_receiver(now, cause);
 		self.sender = SenderStatus::Closed;
 		self.connection = match self.receiver {
 			ReceiverStatus::Open(_) => LinkStatus::Open,
@@ -204,6 +213,8 @@ impl ConnectionStatus {
 			SenderStatus::Drain(timeout) if send_buffer_flushed && output_empty || now >= timeout => {
 				info!("sender Drain -> Closed");
 				self.sender = SenderStatus::Closed;
+				// The peer may miss our SHUTDOWN and send on, so the receiver has a deadline too.
+				self.drain_receiver(now, Close::Local);
 				false
 			}
 			_ => false,

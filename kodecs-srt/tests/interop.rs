@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kodecs_srt::{
-	Instant,
+	Config, Dial, Encryption, Event, Instant, Reason, Received,
 	access::{CoreRejectReason, RejectReason, ServerRejectReason},
 	caller::{ConclusionStep, Connect, ConnectionReject, InductionStep},
 	connection::{Action as ConnectionAction, Connection, DuplexConnection, Input as ConnectionInput},
@@ -185,8 +185,24 @@ impl Socket {
 		self.udp.send_to(&bytes, to).unwrap();
 	}
 
-	/// The next datagram within `wait`, if one arrives and survives the loss.
+	fn send_datagram(&mut self, datagram: &[u8], to: SocketAddr) {
+		if !self.rng.random_bool(self.loss) {
+			self.udp.send_to(datagram, to).unwrap();
+		}
+	}
+
+	/// The packet in the next datagram within `wait`, if one arrives and survives the loss.
 	fn recv(&mut self, wait: Duration) -> Option<(Packet, SocketAddr)> {
+		let (datagram, from) = self.recv_datagram(wait)?;
+		Some((self.parse(&datagram), from))
+	}
+
+	fn parse(&self, datagram: &[u8]) -> Packet {
+		Packet::parse(&mut &datagram[..], matches!(self.family, Family::V6)).expect("libsrt sends valid SRT")
+	}
+
+	/// The next datagram within `wait`, if one arrives and survives the loss.
+	fn recv_datagram(&mut self, wait: Duration) -> Option<(Bytes, SocketAddr)> {
 		self.udp
 			.set_read_timeout(Some(wait.clamp(Duration::from_micros(100), Duration::from_millis(100))))
 			.unwrap();
@@ -201,16 +217,15 @@ impl Socket {
 		if self.rng.random_bool(self.loss) {
 			return None;
 		}
-		let packet =
-			Packet::parse(&mut &buffer[..length], matches!(self.family, Family::V6)).expect("libsrt sends valid SRT");
-		if let Packet::Data(_) = packet {
+		let datagram = Bytes::copy_from_slice(&buffer[..length]);
+		if let Packet::Data(_) = self.parse(&datagram) {
 			self.data += 1;
 			if self.drop_data == Some(self.data - 1) {
 				self.dropped = true;
 				return None;
 			}
 		}
-		Some((packet, from))
+		Some((datagram, from))
 	}
 }
 
@@ -806,6 +821,182 @@ fn a_libsrt_listener_refuses_bad_keys() {
 		let remote = SocketAddr::new(Family::V4.loopback(), port);
 		let reject = call(&mut socket, remote, options, None).expect_err("connected");
 		assert_eq!(reject, ConnectionReject::Rejected(RejectReason::Core(expected)));
+	}
+}
+
+/// Dial `remote` with a [`kodecs_srt::Connection`].
+fn dial(
+	socket: &Socket,
+	remote: SocketAddr,
+	passphrase: Option<&str>,
+	cipher: Cipher,
+	direction: MediaDirection,
+) -> kodecs_srt::Connection {
+	let options = cipher.options(direction);
+	let dial = Dial {
+		remote,
+		local: None,
+		stream_id: None,
+		encryption: passphrase.map(|passphrase| Encryption {
+			direction,
+			key_size: options.encryption.key_size,
+			passphrase: passphrase.to_string().try_into().unwrap(),
+		}),
+	};
+	let config = Config::default()
+		.with_latency(LATENCY)
+		.and_then(|config| config.with_peer_latency(LATENCY))
+		.unwrap();
+	kodecs_srt::Connection::dial(socket.now(), dial, &config, &mut StdRng::seed_from_u64(1))
+}
+
+/// Run a dialed connection until it ends, and return why. `turn` gets the connection and what it
+/// released since the last turn, and returns when it next has something to do.
+fn drive(
+	socket: &mut Socket,
+	connection: &mut kodecs_srt::Connection,
+	mut turn: impl FnMut(Instant, &mut kodecs_srt::Connection, Vec<Bytes>) -> Option<Instant>,
+) -> Reason {
+	let mut buf = Vec::new();
+	let mut connected = false;
+	loop {
+		assert!(!socket.timed_out(), "the connection never ended");
+		let now = socket.now();
+		connection.handle_timeout(now);
+		let released = std::iter::from_fn(|| connection.poll_recv(now))
+			.map(|(_, payload)| payload)
+			.collect();
+		let next = connected.then(|| turn(now, connection, released)).flatten();
+		while let Some(transmit) = connection.poll_transmit(now, u64::MAX, 8, &mut buf) {
+			for datagram in buf.chunks(transmit.segment_size.unwrap_or(buf.len())) {
+				socket.send_datagram(datagram, transmit.remote);
+			}
+		}
+		while let Some(event) = connection.poll_event() {
+			match event {
+				Event::Connected(_) => connected = true,
+				Event::Closed(reason) => return reason,
+				event => panic!("unexpected {event:?}"),
+			}
+		}
+		let wake = connection.poll_timeout().into_iter().chain(next).min();
+		let wait = wake.map_or(TIMEOUT, |wake| wake.max(now) - now);
+		if let Some((datagram, from)) = socket.recv_datagram(wait) {
+			connection.handle(socket.now(), Received::new(from, None, datagram));
+		}
+	}
+}
+
+/// A dialed connection sends to `srt-live-transmit` listening.
+#[test]
+#[ignore = "requires srt-live-transmit"]
+fn a_dialed_connection_sends_to_libsrt() {
+	let messages = messages();
+	let expected = concat(&messages);
+	for (family, cipher, seed) in matrix() {
+		let port = free_port(family);
+		let peer = Peer::live_transmit(
+			&format!(
+				"srt://{}?mode=listener&latency=200{}",
+				family.url_host(port),
+				cipher.query()
+			),
+			"file://con",
+		);
+		let mut socket = Socket::bind(family, LOSS, seed);
+		let remote = SocketAddr::new(family.loopback(), port);
+		let passphrase = cipher.key_bytes().map(|_| PASSPHRASE);
+		let mut connection = dial(&socket, remote, passphrase, cipher, MediaDirection::Send);
+		let mut left = messages.iter();
+		let mut due = None;
+		let reason = drive(&mut socket, &mut connection, |now, connection, released| {
+			assert!(released.is_empty(), "the peer sent media");
+			// A millisecond apart, then time for the last repairs.
+			let at = due.unwrap_or(now);
+			if at > now {
+				return due;
+			}
+			due = Some(match left.next() {
+				Some(message) => {
+					connection.send(now, now, message.clone()).unwrap();
+					at.saturating_add(match left.len() {
+						0 => 5 * LATENCY,
+						_ => Duration::from_millis(1),
+					})
+				}
+				None => {
+					connection.close(now);
+					return None;
+				}
+			});
+			due
+		});
+		assert_eq!(reason, Reason::Local, "{family:?} {cipher:?}");
+		assert_same(&peer.wait().stdout, &expected, &format!("{family:?} {cipher:?}"));
+	}
+}
+
+/// A dialed connection receives from `srt-live-transmit` listening, which rotates its keys.
+#[test]
+#[ignore = "requires srt-live-transmit"]
+fn a_dialed_connection_receives_from_libsrt() {
+	let messages = messages();
+	let expected = concat(&messages);
+	for (family, cipher, seed) in matrix() {
+		let port = free_port(family);
+		let mut peer = Peer::live_transmit(
+			"file://con",
+			&format!(
+				"srt://{}?mode=listener&latency=200{}",
+				family.url_host(port),
+				cipher.query()
+			),
+		);
+		let mut socket = Socket::bind(family, LOSS, seed).drop_data(DROPPED);
+		let remote = SocketAddr::new(family.loopback(), port);
+		let passphrase = cipher.key_bytes().map(|_| PASSPHRASE);
+		let mut connection = dial(&socket, remote, passphrase, cipher, MediaDirection::Receive);
+		let mut received = Vec::new();
+		// libsrt's listener discards what it reads before a caller connects.
+		let mut input = Some(padded(&expected));
+		let reason = drive(&mut socket, &mut connection, |now, connection, released| {
+			if input.is_some() && peer.logged(CONNECTED) {
+				peer.feed(input.take().unwrap());
+			}
+			received.extend(released.into_iter().flatten());
+			if received.len() >= expected.len() {
+				peer.close_stdin();
+				connection.close(now);
+			}
+			None
+		});
+		assert_eq!(reason, Reason::Local, "{family:?} {cipher:?}");
+		assert!(socket.dropped, "the peer sent too little for the drop");
+		let prefix = received.get(..expected.len()).unwrap_or(&received);
+		assert_same(prefix, &expected, &format!("{family:?} {cipher:?}"));
+		peer.wait();
+	}
+}
+
+/// libsrt's refusal of a dialed connection says why.
+#[test]
+#[ignore = "requires srt-live-transmit"]
+fn a_dialed_connection_reports_a_libsrt_refusal() {
+	for (passphrase, expected) in [
+		(Some("not the passphrase"), CoreRejectReason::BadSecret),
+		(None, CoreRejectReason::Unsecure),
+	] {
+		let cipher = Cipher::Aes(KeySize::AES128);
+		let port = free_port(Family::V4);
+		let _peer = Peer::live_transmit(
+			&format!("srt://127.0.0.1:{port}?mode=listener{}", cipher.query()),
+			"file://con",
+		);
+		let mut socket = Socket::bind(Family::V4, 0.0, 0);
+		let remote = SocketAddr::new(Family::V4.loopback(), port);
+		let mut connection = dial(&socket, remote, passphrase, cipher, MediaDirection::Send);
+		let reason = drive(&mut socket, &mut connection, |_, _, _| None);
+		assert_eq!(reason, Reason::Refused(RejectReason::Core(expected)));
 	}
 }
 

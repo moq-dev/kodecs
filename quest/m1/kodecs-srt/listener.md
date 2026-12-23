@@ -5,7 +5,7 @@
 `kodecs_srt::Listener` turns datagrams into callers to accept and packets for open
 connections, and answers handshakes itself. A driver reports nothing back to it, so
 forgetting a step cannot leave a connection deaf. It lands beside
-`MultiplexListener` without breaking it.
+`MultiplexListener` without breaking it, and hands out the `Connection` that `dial` returns.
 
 ## Plan
 
@@ -44,10 +44,6 @@ listener.poll_transmit(..); listener.handle_timeout(now); listener.poll_timeout(
 Keep the stateless cookies, the refusal of file mode and rendezvous before access
 control, and the limits on remembered refusals. Run the klaw listener model, the
 hostile-input fuzz target, and `just interop` against the new type.
-
-## Required
-
-- [Connection](/quest/m1/kodecs-srt/connection.md) - the type `accept` returns, and `Received`
 
 ## Closes
 

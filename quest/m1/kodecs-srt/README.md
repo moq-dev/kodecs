@@ -25,15 +25,23 @@ Decided 2026-12-22 (maintainer, `/quest-plan`):
   moq-dev/moq's `kuic`, since moq-srt gives each outgoing call its own socket;
   patching the current API).
 - ✅ Options shrink to what a driver needs (rejected: only what moq-srt sets; all
-  of them, flattened). See [Connection](/quest/m1/kodecs-srt/connection.md).
+  of them, flattened).
 
-The children add the new API beside the old one, so each lands without a break and
-fixes to shared code keep reaching both. Once they land, build moq-srt on the new
-API with an untracked patch, fix what does not fit, then delete the old API here in
-one `!` release. That makes one migration for moq-srt instead of several.
+`Connection` landed as the caller's side. The children add the rest beside the old API,
+so each lands without a break and fixes to shared code keep reaching both. Once they
+land, build moq-srt on the new API with an untracked patch, fix what does not fit, then
+delete the old API here in one `!` release. That makes one migration for moq-srt instead
+of several.
 
 - Move the tests, fuzz targets, klaw models, `examples/`, and `tests/interop.rs` to
   the new API. `connection/test.rs` and `listener/test.rs` hold most call sites.
+- `conn/parity.rs` compares the two APIs, so it goes with the old one, as do the old half
+  of `benches/connection.rs` and the `DuplexConnection` layer that only drivers of the old
+  API use. `Config` has no key refresh interval, so give the tests of our own rotation a
+  crate-private way to set one.
+- `settings::KeySettings` becomes `Encryption`, `OptionsError` shrinks to what building a
+  `Passphrase` or `KeySize` can return, and `Connection`'s `aborted` flag moves into the
+  close cause.
 - Delete a test only when the new types make its mistake impossible to write, and
   list those in the PR.
 - Keep `Instant`, `access`, and `statistics`' types public. Time and randomness

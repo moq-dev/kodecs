@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 8ae7a36e4f1af4dc50e23460ba645d3e130d32b14773539532ac878c5df1b8b5 # shrinks to session = Session { seed: 3326081153664443748, encryption: None, refuse: false, loss: 0.3, delay: 34ms, latency: 0ns, idle_timeout: 5s, max_datagrams: 1, ops: [(14.566ms, Read(false)), (10.434ms, Send { length: 1316, count: 1 }), (0ns, Send { length: 1316, count: 1 }), (852ms, Send { length: 1316, count: 3 }), (0ns, PeerSend { length: 3949, count: 13 }), (3ms, PeerSend { length: 1316, count: 6 }), (0ns, PeerSend { length: 5265, count: 2 })] }

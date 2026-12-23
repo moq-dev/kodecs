@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-	ConclusionError, ConnectError, ConnectionReject,
+	ConnectError, ConnectionReject, HandshakeError,
 	hsv5::{MIN_PACKET_SIZE, StartedInitiator, segment_size, start_hsv5_initiation},
 };
 
@@ -269,39 +269,56 @@ impl Connect<ConclusionWait> {
 	pub fn handle_packet(self, packet: ReceivePacketResult, now: Instant) -> ConclusionStep {
 		use ReceivePacketError::*;
 		match packet {
-			Ok((packet, _)) if packet.dest_sockid() != self.local_sockid => ConclusionStep::Pending(self),
-			Ok((Packet::Control(control), from)) => match control.control_type {
+			Ok((packet, from)) => self
+				.conclude(packet, from, now)
+				.unwrap_or_else(|error| ConclusionStep::Failure(error.into_io())),
+			Err(Io(error)) if error.kind() == ErrorKind::ConnectionReset => {
+				info!("ConnectionReset received, listener may not have opened the port yet...");
+				ConclusionStep::Pending(self)
+			}
+			Err(Io(error)) => ConclusionStep::Failure(error),
+			Err(Parse(e)) => ConclusionStep::NotHandled(self, ConnectError::ParseFailed(e)),
+		}
+	}
+
+	/// Process a packet from `from`, failing if the listener's answer leaves this caller unable
+	/// to connect.
+	pub(crate) fn conclude(
+		self,
+		packet: Packet,
+		from: SocketAddr,
+		now: Instant,
+	) -> Result<ConclusionStep, HandshakeError> {
+		if packet.dest_sockid() != self.local_sockid {
+			return Ok(ConclusionStep::Pending(self));
+		}
+		Ok(match packet {
+			Packet::Control(control) => match control.control_type {
 				ControlTypes::Handshake(shake) => {
 					// libsrt can rebuild a reply to a retry with a zero cookie.
 					if (shake.syn_cookie != 0 && shake.syn_cookie != self.state.syn_cookie)
 						|| shake.init_seq_num != self.state.init_seq_num
 					{
-						return ConclusionStep::Pending(self);
+						return Ok(ConclusionStep::Pending(self));
 					}
 					match (shake.shake_type, shake.info.version(), from) {
 						(ShakeType::Conclusion, 5, from) if from == self.remote => {
 							if self.init_settings.max_flow_size.min(shake.max_flow_size).0 == 0 {
-								return ConclusionStep::Failure(io::Error::new(
-									ErrorKind::ConnectionRefused,
-									"listener negotiated a zero flight window",
-								));
+								return Err(HandshakeError::FlowWindow);
 							}
 							// A listener that answers with what this crate can't speak never will.
-							let refused = match &shake.info {
+							match &shake.info {
 								HandshakeVsInfo::V5(HsV5Info {
 									unsupported: Some(unsupported),
 									..
-								}) => Some(ConclusionError::Unsupported(*unsupported)),
+								}) => return Err(HandshakeError::Unsupported(*unsupported)),
 								_ if segment_size(&self.init_settings, shake.max_segment_size) < MIN_PACKET_SIZE => {
-									Some(ConclusionError::PacketSizeTooSmall(shake.max_segment_size))
+									return Err(HandshakeError::PacketSize(shake.max_segment_size.0));
 								}
 								_ if !self.state.initiator.accepts_key_material(&shake.info) => {
-									Some(ConclusionError::Unsecure)
+									return Err(HandshakeError::Encryption);
 								}
-								_ => None,
-							};
-							if let Some(refused) = refused {
-								return ConclusionStep::Failure(io::Error::new(ErrorKind::ConnectionRefused, refused));
+								_ => {}
 							}
 
 							let Self {
@@ -324,14 +341,11 @@ impl Connect<ConclusionWait> {
 							let (settings, cipher) =
 								match initiator.finish_hsv5_initiation(&shake, from, local_sockid, now) {
 									Ok(s) => s,
-									Err((_, e @ ConnectError::IncompatibleMediaDirection)) => {
-										return ConclusionStep::Failure(io::Error::new(
-											ErrorKind::ConnectionRefused,
-											e,
-										));
+									Err((_, ConnectError::IncompatibleMediaDirection)) => {
+										return Err(HandshakeError::Direction);
 									}
 									Err((initiator, rr)) => {
-										return ConclusionStep::NotHandled(
+										return Ok(ConclusionStep::NotHandled(
 											Connect {
 												remote,
 												local_addr,
@@ -349,7 +363,7 @@ impl Connect<ConclusionWait> {
 												},
 											},
 											rr,
-										);
+										));
 									}
 								};
 
@@ -379,14 +393,8 @@ impl Connect<ConclusionWait> {
 				}
 				_ => ConclusionStep::NotHandled(self, HandshakeExpected),
 			},
-			Ok((Packet::Data(data), _)) => ConclusionStep::NotHandled(self, ControlExpected(data)),
-			Err(Io(error)) if error.kind() == ErrorKind::ConnectionReset => {
-				info!("ConnectionReset received, listener may not have opened the port yet...");
-				ConclusionStep::Pending(self)
-			}
-			Err(Io(error)) => ConclusionStep::Failure(error),
-			Err(Parse(e)) => ConclusionStep::NotHandled(self, ConnectError::ParseFailed(e)),
-		}
+			Packet::Data(data) => ConclusionStep::NotHandled(self, ControlExpected(data)),
+		})
 	}
 }
 

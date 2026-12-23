@@ -2,7 +2,7 @@ pub(crate) mod connect;
 mod hsv5;
 pub(crate) mod listen;
 
-use std::{error::Error, fmt, net::SocketAddr};
+use std::{error::Error, fmt, io, net::SocketAddr};
 
 use crate::{
 	options::{PacketSize, StreamId},
@@ -62,6 +62,42 @@ impl fmt::Display for ConclusionError {
 }
 
 impl Error for ConclusionError {}
+
+/// Why a listener's answer leaves a caller unable to connect.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum HandshakeError {
+	/// It asked for a feature this crate does not implement.
+	#[error("listener asked for unsupported {0:?}")]
+	Unsupported(Unsupported),
+	/// It negotiated packets of this many bytes, too few to carry data.
+	#[error("listener negotiated a packet size of {0} bytes")]
+	PacketSize(u64),
+	/// It left no room for a packet in flight.
+	#[error("listener negotiated a zero flight window")]
+	FlowWindow,
+	/// It did not key the connection as asked: no key material for a passphrase, or some
+	/// without one.
+	#[error("listener did not match the encryption asked for")]
+	Encryption,
+	/// It cannot carry encrypted media in the direction asked for.
+	#[error("listener cannot carry the encrypted media direction asked for")]
+	Direction,
+}
+
+impl HandshakeError {
+	/// The error [`connect::ConclusionStep::Failure`] reports it as.
+	fn into_io(self) -> io::Error {
+		let refused = |error: Box<dyn Error + Send + Sync>| io::Error::new(io::ErrorKind::ConnectionRefused, error);
+		match self {
+			Self::Unsupported(feature) => refused(ConclusionError::Unsupported(feature).into()),
+			Self::PacketSize(size) => refused(ConclusionError::PacketSizeTooSmall(PacketSize(size)).into()),
+			Self::FlowWindow => refused("listener negotiated a zero flight window".into()),
+			Self::Encryption => refused(ConclusionError::Unsecure.into()),
+			Self::Direction => refused(ConnectError::IncompatibleMediaDirection.into()),
+		}
+	}
+}
 
 /// Caller information for the driver's access check.
 #[derive(Debug, Eq, PartialEq)]

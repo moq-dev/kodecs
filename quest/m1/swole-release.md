@@ -2,9 +2,9 @@
 
 ## Goal
 
-The flake's `swole` CLI and the five benchmark crates (`kodecs-h264-harness`,
-`kodecs-h264-reference`, `kodecs-opus`, `kodecs-opus-harness`, and `kodecs-rtmp`)
-use the first `swole` release after 0.2.0. The crates declare a plain caret
+The flake's `swole` CLI and the six benchmark crates (`kodecs-h264-harness`,
+`kodecs-h264-reference`, `kodecs-opus`, `kodecs-opus-harness`, `kodecs-rtmp`, and
+`kodecs-srt`) use the first `swole` release after 0.2.0. The crates declare a plain caret
 requirement instead of `=0.2.0`, and Nightly reads the new report format.
 
 ## Plan
@@ -17,7 +17,7 @@ things merged in `swole` since 0.2.0 on 2026-12-12: cached test replay for
 makes the exact pins unnecessary.
 
 - Update `flake.nix`'s `swole` input to the release and bump `flake.lock`.
-- Change `swole = "=0.2.0"` to a caret requirement in the five manifests, update
+- Change `swole = "=0.2.0"` to a caret requirement in the six manifests, update
   `Cargo.lock`, and rewrite the comments there and in `flake.nix` that explain exact
   lockstep.
 - `.github/workflows/nightly.yml`'s `bench-report` job already accepts report
