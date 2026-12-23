@@ -167,3 +167,52 @@ fn chroma_offsets() {
 		}
 	}
 }
+
+/// An uncoded block can still need filtering against a coded neighbour. Exercise every
+/// quarter of either outer edge alone, and the all-zero case, against the scalar filter.
+#[test]
+fn sparse_outer_strengths() {
+	let mut motion = Motion::new();
+	motion.reset(4);
+	let mut mbs = Mbs::default();
+	mbs.reset(2, 2);
+	mbs.uniform.fill(true);
+	mbs.qp.fill(32);
+	let params = SliceParams {
+		disable: 0,
+		alpha_offset: 0,
+		beta_offset: 0,
+		chroma_qp_offset: [0; 2],
+	};
+	let line = [100, 100, 100, 100, 104, 104, 104, 104];
+	for horizontal in [false, true] {
+		for mask in 0u16..16 {
+			mbs.coded.fill(0);
+			for k in 0..4 {
+				let (addr, bit) = if horizontal { (1, 12 + k) } else { (2, 3 + 4 * k) };
+				mbs.coded[addr] |= ((mask >> k) & 1) << bit;
+			}
+			let mut planes = [Plane::new(32, 32), Plane::new(16, 16), Plane::new(16, 16)];
+			let mut expected = planes.clone();
+			for (i, (input, output)) in planes.iter_mut().zip(&mut expected).enumerate() {
+				let n = input.width / 2;
+				let stride = input.stride;
+				let (along, across) = if horizontal { (1, stride) } else { (stride, 1) };
+				let qp = if i == 0 { 32 } else { chroma_qp(32) as usize };
+				for j in 0..n {
+					let strength = 2 * ((mask >> (j * 4 / n)) & 1) as u8;
+					let filtered = filter_line(line, strength, qp, qp, i != 0).unwrap_or(line);
+					for k in 0..8 {
+						let at = (PAD + n) * (stride + 1) + j * along + k * across - 4 * across;
+						input.data[at] = line[k];
+						output.data[at] = filtered[k];
+					}
+				}
+			}
+			macroblock(&mut planes, &motion, &mbs, &[params], 3);
+			for (got, want) in planes.iter().zip(&expected) {
+				assert!(got.data == want.data, "horizontal={horizontal}, mask={mask}");
+			}
+		}
+	}
+}
