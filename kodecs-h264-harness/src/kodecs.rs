@@ -1,6 +1,8 @@
 //! kodecs-h264's own decoder behind [`Decoder`], and its encoder behind
 //! [`Encoder`](crate::Encoder).
 
+use std::num::NonZeroUsize;
+
 use kodecs_h264::{PlaneRef, split_annex_b};
 
 use crate::encode::{Chunk, Rate, Settings};
@@ -173,7 +175,7 @@ fn picture(picture: &kodecs_h264::Picture) -> Picture<'_> {
 	}
 }
 
-/// kodecs-h264's encoder, on one thread, at a fixed QP, with its reconstruction.
+/// kodecs-h264's encoder with its reconstruction.
 pub struct Encoder {
 	encoder: kodecs_h264::Encoder,
 	intra: bool,
@@ -183,19 +185,19 @@ pub struct Encoder {
 }
 
 impl Encoder {
-	/// Opens an encoder for `settings`, which must ask for a fixed QP on one thread.
+	/// Opens an encoder for `settings`, which must ask for a fixed QP.
 	pub fn new(settings: &Settings) -> Result<Self> {
 		let Rate::Qp(qp) = settings.rate else {
 			return Err(Error::Unsupported(
 				"a bitrate with a one-frame buffer, where kodecs-h264's is a second long".into(),
 			));
 		};
-		if settings.threads != 1 {
-			return Err(Error::Unsupported("kodecs-h264 encodes on one thread".into()));
-		}
+		let threads =
+			NonZeroUsize::new(settings.threads).ok_or_else(|| Error::Unsupported("no thread to encode on".into()))?;
 		let size = |value: usize| u32::try_from(value).map_err(|_| Error::Unsupported(format!("{value} pixels")));
 		let mut config = kodecs_h264::encode::Config::new(size(settings.width)?, size(settings.height)?, settings.fps);
 		config.rate = kodecs_h264::encode::Rate::Quantizer(qp);
+		config.threads = threads;
 		Ok(Self {
 			intra: settings.intra,
 			..Self::with_config(config)?
@@ -425,12 +427,16 @@ mod tests {
 		encode::compare(&want, &encode::decode(&encoded, &mut Kodecs::new()).unwrap()).unwrap();
 		assert!(crate::in_scope(&encoded.stream));
 
+		let mut threaded = Encoder::new(&Settings { threads: 2, ..settings }).unwrap();
+		let threaded = encode::encode(&mut threaded, frames.iter().map(|f| (f, false))).unwrap();
+		assert!(threaded.stream == encoded.stream);
+
 		for settings in [
 			Settings {
 				rate: Rate::Bitrate(1_000_000),
 				..settings
 			},
-			Settings { threads: 2, ..settings },
+			Settings { threads: 0, ..settings },
 		] {
 			assert!(
 				matches!(Encoder::new(&settings), Err(Error::Unsupported(_))),

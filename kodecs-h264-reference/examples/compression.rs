@@ -4,8 +4,9 @@
 //! `just compression [mode] [source]` prints only the mode named as the tables are (`live`,
 //! `live-qp`, or `intra`) and the sources whose names start with `source`, such as `camera`.
 //!
-//! `just compression speed [source]` instead prints how long kodecs-h264 takes a picture at live
-//! bitrates, on one thread, with the quality it reaches.
+//! `just compression speed [source] [threads]` instead prints how long kodecs-h264 takes a picture
+//! at live bitrates, with the quality it reaches, on one thread or each of the comma-separated
+//! counts given, such as `1,2,4,8`.
 //!
 //! Live streams use each source's bitrate ladder. The fixed-QP tables compare streams with P
 //! pictures and streams with every picture intra. FFmpeg decodes each stream for scoring.
@@ -15,7 +16,7 @@
 //! compression they report.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use kodecs_h264::encode::{Config, Rate};
@@ -77,14 +78,15 @@ fn curve(codec: Codec, mode: Mode, source: &Source, threads: Threads) -> Curve {
 /// each time, so whatever a slower pass adds is the host's.
 const PASSES: usize = 3;
 
-/// Prints kodecs-h264's time a picture on `source` at a variable bitrate, with a second IDR
-/// picture halfway, and the bitrate and PSNR it reaches.
-fn speed(source: &Source, bitrate: u32) {
+/// Prints kodecs-h264's time a picture on `source` at a variable bitrate and on `threads` threads,
+/// with a second IDR picture halfway, and the bitrate and PSNR it reaches.
+fn speed(source: &Source, bitrate: u32, threads: NonZeroUsize) {
 	let frame = &source.frames[0];
 	let mut config = Config::new(frame.width as u32, frame.height as u32, source.fps);
 	config.rate = Rate::Variable {
 		bitrate: NonZeroU32::new(bitrate).expect("a positive bitrate"),
 	};
+	config.threads = threads;
 	let key = source.frames.len() / 2;
 	let mut fastest = vec![Duration::MAX; source.frames.len()];
 	let mut stream = Vec::new();
@@ -115,7 +117,7 @@ fn speed(source: &Source, bitrate: u32) {
 	let mut hash = DefaultHasher::new();
 	stream.hash(&mut hash);
 	println!(
-		"{:<20} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>8.0} {:>8.2}   {:016x}",
+		"{:<20} {threads:>7} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>8.0} {:>8.2}   {:016x}",
 		format!("{}/{}k", source.name, bitrate / 1000),
 		p.iter().sum::<f64>() / p.len() as f64,
 		p[p.len() / 2],
@@ -128,14 +130,12 @@ fn speed(source: &Source, bitrate: u32) {
 }
 
 /// [`speed`] on every one of `sources`, at two bitrates a live call or stream picks for its size.
-fn speeds(sources: &[String]) {
-	println!(
-		"speed: kodecs-h264's ms a picture on one thread at a variable bitrate, each picture's fastest of {PASSES} passes"
-	);
+fn speeds(sources: &[String], threads: &[NonZeroUsize]) {
+	println!("speed: kodecs-h264's ms a picture at a variable bitrate, each picture's fastest of {PASSES} passes");
 	println!();
 	println!(
-		"{:<20} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}   stream",
-		"source/bitrate", "P mean", "P mid", "P max", "IDR", "kbit/s", "PSNR"
+		"{:<20} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}   stream",
+		"source/bitrate", "threads", "P mean", "P mid", "P max", "IDR", "kbit/s", "PSNR"
 	);
 	for name in sources {
 		let source = Source::open(name).unwrap_or_else(|err| panic!("reading {name}: {err}"));
@@ -145,7 +145,9 @@ fn speeds(sources: &[String]) {
 			[1_500_000, 3_000_000]
 		};
 		for bitrate in bitrates {
-			speed(&source, bitrate);
+			for &threads in threads {
+				speed(&source, bitrate, threads);
+			}
 		}
 	}
 	println!();
@@ -153,15 +155,25 @@ fn speeds(sources: &[String]) {
 
 fn main() {
 	let mut args = std::env::args().skip(1);
-	let (only_mode, only_source) = (args.next(), args.next());
-	assert!(args.next().is_none(), "usage: compression [mode] [source]");
+	let (only_mode, only_source, threads) = (args.next(), args.next(), args.next());
+	let timing = only_mode.as_deref() == Some("speed");
+	assert!(
+		args.next().is_none() && (timing || threads.is_none()),
+		"usage: compression [mode] [source], or compression speed [source] [threads]"
+	);
 	let sources: Vec<_> = source::sources()
 		.into_iter()
 		.filter(|name| only_source.as_ref().is_none_or(|only| name.starts_with(only.as_str())))
 		.collect();
 	assert!(!sources.is_empty(), "no sources match {only_source:?}");
-	if only_mode.as_deref() == Some("speed") {
-		speeds(&sources);
+	if timing {
+		let threads: Vec<_> = threads
+			.as_deref()
+			.unwrap_or("1")
+			.split(',')
+			.map(|count| count.parse().expect("a number of threads"))
+			.collect();
+		speeds(&sources, &threads);
 		return;
 	}
 	let modes: Vec<_> = [Mode::Live, Mode::LiveQp, Mode::Intra]

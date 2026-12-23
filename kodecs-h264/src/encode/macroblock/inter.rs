@@ -1,9 +1,9 @@
 //! One list 0 reference and one 16x16 partition per inter macroblock.
 
-use super::{Around, Coder, at, ue_bits};
+use super::{Around, Coded, Coder, at, ue_bits};
 use crate::decode::macroblock::{Kind, MVD_MAX, MVD_MIN, Mb};
 use crate::decode::mc::{self, PAD};
-use crate::decode::picture::{Motion, Picture};
+use crate::decode::picture::Picture;
 use crate::decode::slice::inter::chroma_padded;
 use crate::encode::kernels::Block;
 use crate::syntax::Error;
@@ -18,12 +18,9 @@ pub(super) struct Predictors {
 
 impl Predictors {
 	/// 8.4.1.3 for a single reference. Each neighbour has just one vector.
-	pub fn new(motion: &Motion, around: &Around) -> Self {
+	pub fn new(around: &Around<'_, Coded>) -> Self {
 		let neighbours = [around.a, around.b, around.c.or(around.d)];
-		let vectors = neighbours.map(|n| {
-			n.filter(|&n| !motion.intra[n])
-				.map(|n| motion.mv[n][0][0].map(i32::from))
-		});
+		let vectors = neighbours.map(|n| n.and_then(|n| n.mv).map(|mv| mv.map(i32::from)));
 		let spatial = vectors.map(Option::unwrap_or_default);
 		let mvp = match vectors {
 			[Some(v), None, None] | [None, Some(v), None] | [None, None, Some(v)] => v,
@@ -79,17 +76,16 @@ fn descend(best: &mut (u32, Mv), step: i32, steps: usize, mut cost: impl FnMut(M
 }
 
 impl Coder<'_> {
-	fn predict_luma(&mut self, addr: usize, reference: &Picture, mv: Mv) {
-		let (x, y) = self.origin(addr);
-		let dst = &mut self.pic.planes[0];
-		let start = at(dst, x, y);
+	fn predict_luma(&mut self, x: usize, reference: &Picture, mv: Mv) {
+		let dst = &mut self.planes[0];
+		let start = at(dst, x, 0);
 		mc::predict(
 			self.mc,
 			&mut dst.data[start..],
 			dst.stride,
 			&reference.planes[0],
 			x,
-			y,
+			16 * self.y,
 			16,
 			16,
 			mv[0],
@@ -97,17 +93,16 @@ impl Coder<'_> {
 		);
 	}
 
-	fn predict_chroma(&mut self, addr: usize, reference: &Picture, mv: Mv) {
-		let (x, y) = self.origin(addr);
+	fn predict_chroma(&mut self, x: usize, reference: &Picture, mv: Mv) {
 		for c in 1..3 {
-			let dst = &mut self.pic.planes[c];
-			let start = at(dst, x / 2, y / 2);
+			let dst = &mut self.planes[c];
+			let start = at(dst, x / 2, 0);
 			chroma_padded(
 				&mut dst.data[start..],
 				dst.stride,
 				&reference.planes[c],
 				x / 2,
-				y / 2,
+				8 * self.y,
 				8,
 				8,
 				mv,
@@ -115,31 +110,31 @@ impl Coder<'_> {
 		}
 	}
 
-	/// Stop at the first row of luma blocks with a nonzero level. When all three planes quantize
-	/// to zero the prediction already in the picture is the reconstruction.
-	pub(super) fn probe_skip(&mut self, addr: usize, reference: &Picture, mv: Mv) -> bool {
-		self.predict_luma(addr, reference, mv);
-		let (x, y) = self.origin(addr);
-		if (0..4).any(|row| self.quantize_luma(x, y, row, &self.luma).coded != 0) {
+	/// Whether the macroblock at `x` with the vector `mv` has no residual. Stop at the first row of luma blocks with a nonzero level. When all three planes quantize
+	/// to zero the prediction already in the row is the reconstruction.
+	pub(super) fn probe_skip(&mut self, x: usize, reference: &Picture, mv: Mv) -> bool {
+		self.predict_luma(x, reference, mv);
+		if (0..4).any(|row| self.quantize_luma(x, row, &self.luma).coded != 0) {
 			return false;
 		}
-		self.predict_chroma(addr, reference, mv);
+		self.predict_chroma(x, reference, mv);
 		let mut mb = Mb::new();
-		self.quant_chroma(addr, &mut mb);
+		self.quant_chroma(x / 2, &mut mb);
 		mb.cbp == 0
 	}
 
 	/// Search in quarter-sample units. The predictors, rounded to whole samples, lead a small
 	/// diamond by SAD straight from the reference. Then its best competes by SATD with the
 	/// unrounded predictor, before half and quarter-sample refinement.
-	pub(super) fn search<'a>(&mut self, addr: usize, reference: &'a Picture, predictors: Predictors) -> Candidate<'a> {
-		let (x, y) = self.origin(addr);
+	pub(super) fn search<'a>(&mut self, x: usize, reference: &'a Picture, predictors: Predictors) -> Candidate<'a> {
+		let y = 16 * self.y;
 		let Predictors {
 			mvp,
 			spatial: [a, b, c],
 			..
 		} = predictors;
-		let temporal = reference.motion.mv[addr][0][0].map(i32::from);
+		let plane = &reference.planes[0];
+		let temporal = reference.motion.mv[y / 16 * (plane.width / 16) + x / 16][0][0].map(i32::from);
 		let range = [8192, self.max_vmv];
 		let lambda = self.lambda;
 		// The cost of `mv`'s bits, or `None` where the level or `mvd` can't code it.
@@ -150,7 +145,6 @@ impl Coder<'_> {
 			coded.then(|| lambda * (ue_bits(2 * mv[0].abs_diff(mvp[0])) + ue_bits(2 * mv[1].abs_diff(mvp[1]))))
 		};
 
-		let plane = &reference.planes[0];
 		let src = self.src.block(0, x, y);
 		let kernels = self.kernels;
 		// The whole-sample vectors whose block stays within the reference's padding, past which
@@ -185,8 +179,8 @@ impl Coder<'_> {
 		let whole = best.1;
 		let mut satd = |mv: Mv| {
 			let bits = bits(mv)?;
-			self.predict_luma(addr, reference, mv);
-			Some(self.satd16(x, y) + bits)
+			self.predict_luma(x, reference, mv);
+			Some(self.satd16(x) + bits)
 		};
 		best = (u32::MAX, [0, 0]);
 		keep(&mut best, whole, satd(whole));
@@ -205,21 +199,20 @@ impl Coder<'_> {
 	}
 
 	/// Rebuild the winning prediction after trying intra modes, then code its residual.
-	pub(super) fn inter(&mut self, addr: usize, candidate: &Candidate<'_>) -> Result<Mb, Error> {
+	pub(super) fn inter(&mut self, x0: usize, candidate: &Candidate<'_>) -> Result<Mb, Error> {
 		let Candidate { reference, mv, mvp, .. } = *candidate;
-		self.predict_luma(addr, reference, mv);
-		self.predict_chroma(addr, reference, mv);
-		let (x0, y0) = self.origin(addr);
+		self.predict_luma(x0, reference, mv);
+		self.predict_chroma(x0, reference, mv);
 		let mut mb = Mb::new();
 		mb.kind = Kind::Inter16x16;
 		mb.mvd[0][0][0] = [mv[0] - mvp[0], mv[1] - mvp[1]];
 		for row in 0..4 {
-			let levels = self.quantize_luma(x0, y0, row, &self.luma);
+			let levels = self.quantize_luma(x0, row, &self.luma);
 			for b in 0..4 {
-				self.luma4x4(&mut mb, 4 * row + b, &levels, b, x0 + 4 * b, y0 + 4 * row)?;
+				self.luma4x4(&mut mb, 4 * row + b, &levels, b, x0 + 4 * b, 4 * row)?;
 			}
 		}
-		self.chroma_residual(addr, &mut mb)?;
+		self.chroma_residual(x0 / 2, &mut mb)?;
 		Ok(mb)
 	}
 }

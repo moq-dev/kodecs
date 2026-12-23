@@ -263,13 +263,13 @@ fn check_keys(frames: &[source::Frame], encoder: &mut dyn Encoder, qp: u8) -> En
 }
 
 /// kodecs-h264's bitrate modes on the camera and screen sources at the live bitrate
-/// [`settings`] picks, with a key frame requested halfway: each stream, its slices' QPs varying,
+/// [`settings`] picks, on four threads, with a key frame requested halfway: each stream, its slices' QPs varying,
 /// decodes in all three decoders to the reconstruction. Prints each mode's achieved bitrate
 /// against its target, and its PSNR, with `--nocapture`, for a reader to judge, since no
 /// threshold fits every source.
 #[test]
 fn kodecs_rate() {
-	use std::num::NonZeroU32;
+	use std::num::{NonZeroU32, NonZeroUsize};
 
 	use kodecs_h264::encode::{Config, Rate as KodecsRate};
 
@@ -288,6 +288,7 @@ fn kodecs_rate() {
 		] {
 			let mut config = Config::new(width as u32, height as u32, source.fps);
 			config.rate = rate;
+			config.threads = NonZeroUsize::new(4).unwrap();
 			let mut encoder = kodecs::Encoder::with_config(config).unwrap();
 			let key = source.frames.len() / 2;
 			let encoded = encode::encode(

@@ -54,6 +54,61 @@ impl Frame {
 	}
 }
 
+/// An encoder on one thread, and others on 2, 3, and 8, which must do exactly what it does.
+struct Encoders {
+	one: Encoder,
+	more: [Encoder; 3],
+}
+
+impl Encoders {
+	fn new(config: Config) -> Result<Self, Error> {
+		let with = |threads| {
+			Encoder::new(Config {
+				threads: NonZeroUsize::new(threads).unwrap(),
+				..config
+			})
+		};
+		Ok(Self {
+			one: with(1)?,
+			more: [with(2)?, with(3)?, with(8)?],
+		})
+	}
+
+	fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<(), Error> {
+		let start = out.len();
+		let result = self.one.encode(frame, key, out);
+		for encoder in &mut self.more {
+			let mut stream = Vec::new();
+			assert_eq!(encoder.encode(frame, key, &mut stream), result);
+			let size = (frame[0].width, frame[0].height);
+			let threads = encoder.config.threads;
+			assert!(stream == out[start..], "{size:?} on {threads} threads: another stream");
+			let [want, got] = [&self.one, encoder].map(Encoder::reconstruction);
+			assert!(
+				samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))),
+				"{size:?} on {threads} threads: another reconstruction"
+			);
+		}
+		result
+	}
+
+	fn set_rate(&mut self, rate: Rate) -> Result<(), Error> {
+		let result = self.one.set_rate(rate);
+		for encoder in &mut self.more {
+			assert_eq!(encoder.set_rate(rate), result);
+		}
+		result
+	}
+
+	fn config(&self) -> &Config {
+		self.one.config()
+	}
+
+	fn reconstruction(&self) -> &Picture {
+		self.one.reconstruction()
+	}
+}
+
 /// Each plane's cropped samples, row by row.
 fn samples(planes: [PlaneRef<'_>; 3]) -> Vec<u8> {
 	let mut out = Vec::new();
@@ -81,7 +136,7 @@ fn psnr(want: &[u8], got: &[u8]) -> f64 {
 fn round_trip(width: usize, height: usize, qp: u8, frames: usize) -> (Vec<u8>, f64) {
 	let mut config = Config::new(width as u32, height as u32, (30, 1));
 	config.rate = Rate::Quantizer(qp);
-	let mut encoder = Encoder::new(config).unwrap();
+	let mut encoder = Encoders::new(config).unwrap();
 	let mut rng = Rng::new(width as u64 * 1000 + height as u64 + u64::from(qp));
 	let mut stream = Vec::new();
 	let mut want = Vec::new();
@@ -120,7 +175,8 @@ fn round_trip(width: usize, height: usize, qp: u8, frames: usize) -> (Vec<u8>, f
 	(stream, worst)
 }
 
-/// Every QP and a range of sizes, cropped ones included, decode to the reconstruction, and
+/// Every QP and a range of sizes, cropped ones and ones with fewer rows or columns than threads
+/// included, decode to the reconstruction, and
 /// quality falls as QP rises.
 #[test]
 fn decodes_to_the_reconstruction() {
@@ -140,7 +196,16 @@ fn decodes_to_the_reconstruction() {
 			assert!(quality > 35.0, "QP {qp}: {quality:.2} dB");
 		}
 	}
-	for (width, height) in [(16, 16), (2, 2), (18, 34), (100, 66), (176, 144)] {
+	for (width, height) in [
+		(16, 16),
+		(2, 2),
+		(18, 34),
+		(100, 66),
+		(176, 144),
+		(256, 16),
+		(32, 160),
+		(256, 144),
+	] {
 		round_trip(width, height, 28, 2);
 	}
 }
@@ -150,7 +215,7 @@ fn decodes_to_the_reconstruction() {
 fn pcm_codes_what_overflows() {
 	let mut config = Config::new(32, 32, (30, 1));
 	config.rate = Rate::Quantizer(0);
-	let mut encoder = Encoder::new(config).unwrap();
+	let mut encoder = Encoders::new(config).unwrap();
 	let mut rng = Rng::new(9);
 	let planes: [Vec<u8>; 3] = std::array::from_fn(|i| {
 		(0..if i == 0 { 1024 } else { 256 })
@@ -167,6 +232,44 @@ fn pcm_codes_what_overflows() {
 	encoder.encode(frame, false, &mut out).unwrap();
 	let recon = encoder.reconstruction();
 	assert_eq!(samples(std::array::from_fn(|i| recon.plane(i))), samples(frame));
+}
+
+/// Noise among still macroblocks at QP 0: `I_PCM` in P pictures, after skip runs that cross rows,
+/// decodes to the reconstruction.
+#[test]
+fn pcm_after_skips() {
+	let (width, height) = (144, 128);
+	let mut config = Config::new(width as u32, height as u32, (30, 1));
+	config.rate = Rate::Quantizer(0);
+	let mut encoder = Encoders::new(config).unwrap();
+	let mut decoder = Decoder::new();
+	let mut rng = Rng::new(3);
+	let mut frame = Frame::new(width, height, 0, &mut rng);
+	for plane in &mut frame.planes {
+		plane.fill(128);
+	}
+	for n in 0..24 {
+		// The first frame, all still, starts the sequence.
+		let noisy: Vec<_> = (0..n.min(4)).map(|_| rng.below(9 * 8) as usize).collect();
+		for (i, plane) in frame.planes.iter_mut().enumerate() {
+			let size = if i == 0 { 16 } else { 8 };
+			for &mb in &noisy {
+				for row in 0..size {
+					let start = (mb / 9 * size + row) * 9 * size + mb % 9 * size;
+					plane[start..start + size].fill_with(|| rng.next() as u8);
+				}
+			}
+		}
+		let mut au = Vec::new();
+		encoder.encode(frame.planes(), false, &mut au).unwrap();
+		let mut rest = au.as_slice();
+		while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+			decoder.unit(n).finish_with(nal).unwrap();
+		}
+		let got = decoder.next_picture().unwrap();
+		let got = samples(std::array::from_fn(|i| got.plane(i)));
+		assert!(got == samples(frame.planes()), "frame {n} is not lossless");
+	}
 }
 
 #[test]
@@ -254,7 +357,7 @@ fn refuses_bad_configs() {
 		},
 		Error::Level,
 	);
-	let mut encoder = Encoder::new(Config::new(32, 32, (30, 1))).unwrap();
+	let mut encoder = Encoders::new(Config::new(32, 32, (30, 1))).unwrap();
 	let small = Frame::new(16, 16, 0, &mut Rng::new(1));
 	assert_eq!(
 		encoder.encode(small.planes(), false, &mut Vec::new()),
@@ -325,7 +428,7 @@ fn requested_keys_and_predictions() {
 		let (width, height) = (2 + 2 * rng.below(32) as usize, 2 + 2 * rng.below(24) as usize);
 		let mut config = Config::new(width as u32, height as u32, (30, 1));
 		config.rate = Rate::Quantizer(rng.below(52) as u8);
-		let mut encoder = Encoder::new(config).unwrap();
+		let mut encoder = Encoders::new(config).unwrap();
 		let mut parser = Parser::new(usize::MAX);
 		let mut decoder = Decoder::new();
 		let mut frame = Frame::new(width, height, 0, &mut rng);
@@ -406,7 +509,7 @@ fn requested_keys_and_predictions() {
 #[test]
 fn skip_and_pan() {
 	use crate::{BitReader, Parser, Unit, split_annex_b, unescape};
-	let mut encoder = Encoder::new(Config::new(32, 16, (30, 1))).unwrap();
+	let mut encoder = Encoders::new(Config::new(32, 16, (30, 1))).unwrap();
 	let mut frame = Frame::new(32, 16, 0, &mut Rng::new(0));
 	for plane in &mut frame.planes {
 		plane.fill(128);
@@ -484,84 +587,100 @@ fn clip(kind: &str, width: usize, height: usize, frames: usize) -> Vec<Frame> {
 		.collect()
 }
 
-/// Both bitrate modes over still, panning, noise, and cut clips, with a key frame requested midway:
+/// Both bitrate modes over the `kind` of [`clip`], with a key frame requested midway:
 /// every picture decodes to the reconstruction, a higher bitrate codes at lower QPs, and the
 /// constant mode's one-second buffer, replayed here from the stream alone, overflows only at
 /// QP 51.
-#[test]
-fn rate_control() {
+fn rate_control(kind: &str) {
 	use crate::{Parser, Unit};
 	let (width, height, frames) = (160, 96, 60);
-	for kind in ["still", "pan", "noise", "cut"] {
-		let clip = clip(kind, width, height, frames);
-		// At one frame a second, each frame's budget is all the room the buffer has left, so a
-		// frame the model underestimates overflows unless it is coded again.
-		for (constant, fps) in [(false, 30), (true, 30), (true, 1)] {
-			let (mut first, mut last) = (None, i32::MAX);
-			for bitrate in [100_000, 400_000, 1_600_000] {
-				let bitrate = NonZeroU32::new(bitrate).unwrap();
-				let mut config = Config::new(width as u32, height as u32, (fps, 1));
-				config.rate = if constant {
-					Rate::Constant { bitrate }
-				} else {
-					Rate::Variable { bitrate }
-				};
-				let mut encoder = Encoder::new(config).unwrap();
-				let mut parser = Parser::new(usize::MAX);
-				let mut decoder = Decoder::new();
-				let (buffer, drain) = (f64::from(bitrate.get()), f64::from(bitrate.get()) / f64::from(fps));
-				let mut fill = 0.0;
-				let mut qps = 0;
-				for (n, frame) in clip.iter().enumerate() {
-					let mut au = Vec::new();
-					encoder.encode(frame.planes(), n == frames / 2, &mut au).unwrap();
-					let bits = 8 * au.len();
-					let mut rest = au.as_slice();
-					let mut qp = None;
-					while let Some(unit) = parser.next(&mut rest).unwrap() {
-						if let Unit::Slice { header, .. } = unit {
-							qp = Some(header.slice_qp);
-						}
+	let clip = clip(kind, width, height, frames);
+	// At one frame a second, each frame's budget is all the room the buffer has left, so a
+	// frame the model underestimates overflows unless it is coded again.
+	for (constant, fps) in [(false, 30), (true, 30), (true, 1)] {
+		let (mut first, mut last) = (None, i32::MAX);
+		for bitrate in [100_000, 400_000, 1_600_000] {
+			let bitrate = NonZeroU32::new(bitrate).unwrap();
+			let mut config = Config::new(width as u32, height as u32, (fps, 1));
+			config.rate = if constant {
+				Rate::Constant { bitrate }
+			} else {
+				Rate::Variable { bitrate }
+			};
+			let mut encoder = Encoders::new(config).unwrap();
+			let mut parser = Parser::new(usize::MAX);
+			let mut decoder = Decoder::new();
+			let (buffer, drain) = (f64::from(bitrate.get()), f64::from(bitrate.get()) / f64::from(fps));
+			let mut fill = 0.0;
+			let mut qps = 0;
+			for (n, frame) in clip.iter().enumerate() {
+				let mut au = Vec::new();
+				encoder.encode(frame.planes(), n == frames / 2, &mut au).unwrap();
+				let bits = 8 * au.len();
+				let mut rest = au.as_slice();
+				let mut qp = None;
+				while let Some(unit) = parser.next(&mut rest).unwrap() {
+					if let Unit::Slice { header, .. } = unit {
+						qp = Some(header.slice_qp);
 					}
-					let qp = qp.unwrap();
-					if constant {
-						assert!(
-							fill + bits as f64 <= buffer || qp == 51,
-							"{kind} at {bitrate}: frame {n} overflows the buffer at QP {qp}"
-						);
-					}
-					// The encoder forgives what a picture at QP 51 adds past the buffer.
-					let next = (fill + bits as f64 - drain).max(0.0);
-					fill = if qp == 51 { next.min(fill.max(buffer)) } else { next };
-					qps += qp;
-
-					let mut rest = au.as_slice();
-					while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
-						decoder.unit(n as u64).finish_with(nal).unwrap();
-					}
-					let got = decoder.next_picture().unwrap();
-					let want = encoder.reconstruction();
+				}
+				let qp = qp.unwrap();
+				if constant {
 					assert!(
-						samples(std::array::from_fn(|i| got.plane(i)))
-							== samples(std::array::from_fn(|i| want.plane(i))),
-						"{kind} at {bitrate}: frame {n} differs from the reconstruction"
+						fill + bits as f64 <= buffer || qp == 51,
+						"{kind} at {bitrate}: frame {n} overflows the buffer at QP {qp}"
 					);
 				}
-				// A higher rate never raises the QPs, and every clip needs more bits than the lowest
-				// rate gives at QP 0, so the highest lowers them.
+				// The encoder forgives what a picture at QP 51 adds past the buffer.
+				let next = (fill + bits as f64 - drain).max(0.0);
+				fill = if qp == 51 { next.min(fill.max(buffer)) } else { next };
+				qps += qp;
+
+				let mut rest = au.as_slice();
+				while let Some(nal) = crate::split_annex_b(&mut rest, au.len()).unwrap() {
+					decoder.unit(n as u64).finish_with(nal).unwrap();
+				}
+				let got = decoder.next_picture().unwrap();
+				let want = encoder.reconstruction();
 				assert!(
-					qps <= last,
-					"{kind} at {bitrate}: QPs summing {qps} where a lower rate's summed {last}"
+					samples(std::array::from_fn(|i| got.plane(i))) == samples(std::array::from_fn(|i| want.plane(i))),
+					"{kind} at {bitrate}: frame {n} differs from the reconstruction"
 				);
-				first.get_or_insert(qps);
-				last = qps;
 			}
+			// A higher rate never raises the QPs, and every clip needs more bits than the lowest
+			// rate gives at QP 0, so the highest lowers them.
 			assert!(
-				Some(last) < first,
-				"{kind}: the highest rate's QPs are no lower than the lowest's"
+				qps <= last,
+				"{kind} at {bitrate}: QPs summing {qps} where a lower rate's summed {last}"
 			);
+			first.get_or_insert(qps);
+			last = qps;
 		}
+		assert!(
+			Some(last) < first,
+			"{kind}: the highest rate's QPs are no lower than the lowest's"
+		);
 	}
+}
+
+#[test]
+fn rate_control_still() {
+	rate_control("still");
+}
+
+#[test]
+fn rate_control_pan() {
+	rate_control("pan");
+}
+
+#[test]
+fn rate_control_noise() {
+	rate_control("noise");
+}
+
+#[test]
+fn rate_control_cut() {
+	rate_control("cut");
 }
 
 /// Each phase has one second to settle and one second to measure on the same noise sequence.
@@ -575,7 +694,7 @@ fn retunes_in_place() {
 	let constant = |bitrate| Rate::Constant { bitrate };
 	let mut config = Config::new(64, 64, (30, 1));
 	config.rate = variable(high);
-	let mut encoder = Encoder::new(config).unwrap();
+	let mut encoder = Encoders::new(config).unwrap();
 	let mut decoder = Decoder::new();
 	let mut parser = Parser::new(usize::MAX);
 	let mut n = 0u32;
@@ -638,8 +757,8 @@ fn retunes_in_place() {
 
 #[test]
 fn rejects_invalid_retunes_atomically() {
-	let mut encoder = Encoder::new(Config::new(64, 64, (30, 1))).unwrap();
-	let mut baseline = Encoder::new(*encoder.config()).unwrap();
+	let mut encoder = Encoders::new(Config::new(64, 64, (30, 1))).unwrap();
+	let mut baseline = Encoders::new(*encoder.config()).unwrap();
 	let constant = |bits| Rate::Constant {
 		bitrate: NonZeroU32::new(bits).unwrap(),
 	};
@@ -650,7 +769,7 @@ fn rejects_invalid_retunes_atomically() {
 		assert_eq!(encoder.set_rate(Rate::Quantizer(52)), Err(Error::Range));
 		assert_eq!(encoder.set_rate(constant(64_001)), Err(Error::Level));
 		assert_eq!(encoder.config(), baseline.config());
-		let encode = |enc: &mut Encoder| {
+		let encode = |enc: &mut Encoders| {
 			let mut au = Vec::new();
 			enc.encode(frame.planes(), false, &mut au).unwrap();
 			au

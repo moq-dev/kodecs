@@ -25,6 +25,7 @@
 //! variable or constant, as [`encode::Rate`] picks. The first frame and
 //! requested key frames are IDR pictures. Each P picture predicts from the preceding
 //! [`Encoder::reconstruction`], built with the decoder's prediction, transforms and deblocking.
+//! [`encode::Config::threads`] codes the same stream sooner on more threads.
 //!
 //! The decoder and encoder sit behind the default `decode` and `encode` features; without them
 //! the crate is the syntax alone.

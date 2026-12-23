@@ -6,17 +6,20 @@ mod intra;
 mod kernels;
 mod macroblock;
 mod rate;
+mod rows;
+mod slice;
 mod transform;
 
 pub use colour::{ColourDescription, ColourPrimaries, MatrixCoefficients, Signal, TransferCharacteristics};
 pub use rate::Rate;
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::ops::ControlFlow;
 
 use crate::PlaneRef;
 use crate::decode::deblock;
-use crate::decode::macroblock::{Context, Kind};
-use crate::decode::mc;
+use crate::decode::macroblock::Context;
+use crate::decode::mc::{self, PAD, Plane};
 use crate::decode::picture::{Format, Picture};
 use crate::decode::state::{Mbs, SliceParams};
 use crate::decode::tables::chroma_qp;
@@ -29,6 +32,7 @@ use crate::syntax::{
 use kernels::{Kernels, Quant};
 use macroblock::{Coder, Source};
 use rate::Control;
+use slice::RowBits;
 
 /// The most bits a macroblock's `macroblock_layer()` may take in 8-bit 4:2:0, `128 + RawMbBits`
 /// (A.3.1); one that would take more is coded as `I_PCM`, which takes fewer.
@@ -60,6 +64,12 @@ pub struct Config {
 	/// config.video_signal = Some(Signal::LIMITED_BT709);
 	/// ```
 	pub video_signal: Option<Signal>,
+	/// The threads each [`Encoder::encode`] call works on, its own among them. Any number codes
+	/// the same stream, more of them in less time. The default is 1, which starts none.
+	///
+	/// More than a picture's rows of macroblocks, or half its columns, find no work and aren't
+	/// started, so [`available_parallelism`](std::thread::available_parallelism) is safe to pass.
+	pub threads: NonZeroUsize,
 }
 
 impl Config {
@@ -71,6 +81,7 @@ impl Config {
 			fps,
 			rate: Rate::default(),
 			video_signal: None,
+			threads: NonZeroUsize::MIN,
 		}
 	}
 
@@ -130,6 +141,15 @@ pub struct Encoder {
 	idr_pic_id: u32,
 	mbs: Mbs,
 	frames: u64,
+	/// What each thread codes a row with.
+	workers: Vec<Worker>,
+}
+
+/// What a thread codes a row of macroblocks into.
+struct Worker {
+	/// The row's Y, Cb, and Cr, before the deblocking filter.
+	planes: [Plane; 3],
+	bits: RowBits,
 	/// The macroblock being written, until it is known to fit.
 	mb: BitWriter,
 }
@@ -190,6 +210,15 @@ impl Encoder {
 		};
 		let pps = PpsBuilder::new(&sps).pic_init_qp(init_qp.into()).build()?;
 		let format = Format::new(&sps)?;
+		let width = 16 * width_mbs as usize;
+		let threads = rows::most(width_mbs as usize, height_mbs as usize).min(config.threads.get());
+		let workers = std::iter::repeat_with(|| Worker {
+			planes: [(width, 16), (width / 2, 8), (width / 2, 8)].map(|(width, height)| Plane::new(width, height)),
+			bits: RowBits::default(),
+			mb: BitWriter::default(),
+		})
+		.take(threads)
+		.collect();
 		Ok(Self {
 			config,
 			spend,
@@ -212,7 +241,7 @@ impl Encoder {
 			src: Source::default(),
 			mbs: Mbs::default(),
 			frames: 0,
-			mb: BitWriter::default(),
+			workers,
 		})
 	}
 
@@ -265,7 +294,13 @@ impl Encoder {
 			Spend::Fixed(qp) => (*qp, Vec::new()),
 			Spend::Rate(control) => {
 				let reference = (!idr).then_some(&self.reference);
-				let complexity = macroblock::complexity(self.kernels, &self.src, reference, width_mbs, height_mbs);
+				let complexity = macroblock::complexity(
+					self.kernels,
+					&self.src,
+					reference,
+					(width_mbs, height_mbs),
+					self.workers.len(),
+				);
 				let total = *complexity.last().expect("a row of macroblocks");
 				(control.qp(idr, total), complexity)
 			}
@@ -317,7 +352,7 @@ impl Encoder {
 		idr: bool,
 		frame_num: u32,
 		qp: u8,
-		over: impl Fn(usize, usize) -> bool,
+		over: impl Fn(usize, usize) -> bool + Sync,
 		out: &mut Vec<u8>,
 	) -> Result<Option<(usize, usize)>, Error> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
@@ -335,95 +370,83 @@ impl Encoder {
 		let slice = slice.build(header)?;
 		let mut w = slice_bits(&slice, header, &self.sps, &self.pps)?;
 
-		let total = width_mbs * height_mbs;
 		self.mbs.reset(width_mbs, height_mbs);
 		self.pic.tag = self.frames;
-		self.pic.motion.reset(total);
+		self.pic.motion.reset(width_mbs * height_mbs);
 		let params = [SliceParams {
 			disable: 0,
 			alpha_offset: 0,
 			beta_offset: 0,
 			chroma_qp_offset: [self.pps.chroma_qp_index_offset, self.pps.second_chroma_qp_index_offset],
 		}];
-		let mut coder = Coder {
-			src: &self.src,
-			pic: &mut self.pic,
-			mbs: &mut self.mbs,
-			qp: qp.into(),
-			lambda: ((f64::from(qp) - 12.0) / 6.0).exp2().round().max(1.0) as u32,
-			luma: Quant::new(qp.into(), true),
-			luma_ac: Quant::new(qp.into(), false),
-			chroma_ac: Quant::new(chroma_qp(qp.into()), false),
-			kernels: self.kernels,
-			mc: &self.mc,
-			max_vmv: self.max_vmv,
+		let ctx = Context {
+			p: !idr,
+			b: false,
+			transform_8x8: self.pps.transform_8x8_mode,
+			direct_8x8: self.sps.direct_8x8_inference,
+			extended_levels: false,
+			refs: [slice.num_ref_idx_l0_active, 0],
+			left: [-1; 8],
+			top: [-1; 8],
 		};
 		let mut skipped = 0;
-		for addr in 0..total {
-			let (x, y) = (addr % width_mbs, addr / width_mbs);
-			let (left, top) = coder
-				.mbs
-				.neighbour_totals((x > 0).then(|| addr - 1), (y > 0).then(|| addr - width_mbs));
-			let ctx = Context {
-				p: !idr,
-				b: false,
-				transform_8x8: self.pps.transform_8x8_mode,
-				direct_8x8: self.sps.direct_8x8_inference,
-				extended_levels: false,
-				refs: [slice.num_ref_idx_l0_active, 0],
-				left,
-				top,
-			};
-			self.mb.clear();
-			let coded = coder
-				.code(addr, (!idr).then_some(&self.reference))
-				.and_then(|(mb, mv)| {
-					if mb.kind != Kind::Skip {
-						cavlc::write(&mut self.mb, &ctx, &mb)?;
-						if self.mb.len() > MAX_MB_BITS {
-							return Err(Error::Range);
-						}
+		let stopped = rows::run(
+			&mut self.workers,
+			width_mbs,
+			height_mbs,
+			|worker, row| {
+				let mut coder = Coder {
+					src: &self.src,
+					reference: (!idr).then_some(&self.reference),
+					y: row.y,
+					planes: &mut worker.planes,
+					qp: qp.into(),
+					lambda: ((f64::from(qp) - 12.0) / 6.0).exp2().round().max(1.0) as u32,
+					luma: Quant::new(qp.into(), true),
+					luma_ac: Quant::new(qp.into(), false),
+					chroma_ac: Quant::new(chroma_qp(qp.into()), false),
+					kernels: self.kernels,
+					mc: &self.mc,
+					max_vmv: self.max_vmv,
+				};
+				worker.bits.clear();
+				for mx in 0..width_mbs {
+					let around = row.around()?;
+					let coded = coder.write(mx, &around, &ctx, &mut worker.mb, &mut worker.bits);
+					match coded {
+						Ok(coded) => row.push(coded),
+						Err(err) => return Some(Err(err)),
 					}
-					Ok((mb, mv))
-				});
-			let (mb, mv) = match coded {
-				Ok(coded) => coded,
-				Err(Error::Range) => (coder.pcm(addr), None),
-				Err(err) => return Err(err),
-			};
-			if mb.kind == Kind::Skip {
-				skipped += 1;
-			} else {
-				if ctx.p {
-					w.ue(std::mem::take(&mut skipped))?;
 				}
-				if mb.kind == Kind::Pcm {
-					// PCM samples align to the slice's bytes, after mb_skip_run.
-					cavlc::write(&mut w, &ctx, &mb)?;
-				} else {
-					w.append(&self.mb);
+				Some(Ok(()))
+			},
+			|worker, row, coded| {
+				if let Err(err) = coded.and_then(|()| worker.bits.append(&ctx, &mut skipped, &mut w)) {
+					return ControlFlow::Break(Err(err));
 				}
-			}
-			coder.store(addr, &mb, mv);
-			if x + 1 == width_mbs && over(y + 1, w.len()) {
-				return Ok(Some((y + 1, w.len())));
-			}
-			// A row is filtered once the row below, which predicts from its unfiltered samples,
-			// is reconstructed.
-			if x + 1 == width_mbs && y > 0 {
-				deblock::row(&mut coder.pic.planes, &coder.pic.motion, coder.mbs, &params, y - 1);
-			}
+				let rows = row.y + 1;
+				if over(rows, w.len()) {
+					return ControlFlow::Break(Ok((rows, w.len())));
+				}
+				for (addr, coded) in (row.y * width_mbs..).zip(row.done()) {
+					coded.store(addr, self.pic.tag, &mut self.pic.motion, &mut self.mbs);
+				}
+				for (plane, coded) in self.pic.planes.iter_mut().zip(&worker.planes) {
+					let samples = coded.height * coded.stride;
+					plane.data[(PAD + row.y * coded.height) * plane.stride..][..samples]
+						.copy_from_slice(&coded.data[PAD * coded.stride..][..samples]);
+				}
+				// The row below predicts from its own copy of this one's unfiltered samples.
+				deblock::row(&mut self.pic.planes, &self.pic.motion, &self.mbs, &params, row.y);
+				ControlFlow::Continue(())
+			},
+		);
+		if let ControlFlow::Break(stopped) = stopped {
+			return stopped.map(Some);
 		}
 		if skipped > 0 {
 			w.ue(skipped)?;
 		}
-		deblock::row(
-			&mut self.pic.planes,
-			&self.pic.motion,
-			&self.mbs,
-			&params,
-			height_mbs - 1,
-		);
 
 		if idr {
 			self.sps.write(3, out)?;

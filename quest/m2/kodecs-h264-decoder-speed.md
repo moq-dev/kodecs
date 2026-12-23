@@ -10,7 +10,7 @@ keeps output bit-exact and every proof passing, and reports its effect.
 ## Plan
 
 - Decided 2026-12-21 (maintainer, `/quest-plan` audit): ✅ this runs after the
-  [encoder](/quest/m1/kodecs-h264/encoder/README.md), so it moved from `m1` to `m2`
+  encoder, so it moved from `m1` to `m2`
   (rejected: keeping it first).
 - Skip the picture pool and per-picture resets. Fixing both saved 0.13% of
   instructions and no measurable time.

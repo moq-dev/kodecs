@@ -8,8 +8,7 @@ each published on crates.io under its own version line.
 ## Plan
 
 m0 holds urgent work: broken landing, CI, or publishing, and fixes that cannot wait.
-m1 holds the next work: bugs that reach users, a Nightly people can trust, the H.264
-[encoder](/quest/m1/kodecs-h264/encoder/README.md), publishing
+m1 holds the next work: bugs that reach users, a Nightly people can trust, publishing
 [kodecs-mpegts](/quest/m1/kodecs-mpegts/README.md), and new APIs for
 [SRT](/quest/m1/kodecs-srt/README.md) and
 [PipeWire](/quest/m1/kodecs-pipewire/README.md) that are hard to misuse.

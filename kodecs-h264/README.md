@@ -50,7 +50,11 @@ is progressive 8-bit 4:2:0 within its level.
   16x16 motion compensation to quarter-pixel precision, and 16x16 and 4x4 intra
   prediction. It writes CAVLC, using `I_PCM` for macroblocks that overflow.
   `reconstruction()` returns the deblocked picture. Tests compare it bit for
-  bit with this decoder, FFmpeg, and OpenH264.
+  bit with this decoder, FFmpeg, and OpenH264. `Config::threads`, 1 by default,
+  codes rows of macroblocks at once on that many threads, started by each call
+  and gone when it returns: the same bytes in less time. On a 64-core Arm server,
+  1080p camera video encoded 1.9 times as fast on 2 threads, 3.4 on 4, and
+  5.8 on 8.
 
 `Decoder` and `Encoder` sit behind the default `decode` and `encode` features;
 `default-features = false` leaves the syntax alone, as `kodecs-h265` takes it.

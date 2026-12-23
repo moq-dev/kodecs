@@ -214,11 +214,12 @@ line's drop of multithreading: ✅ the encoder may split macroblock rows across
 threads, with the same bytes at any thread count and one thread by default
 (rejected: slice threads; kernels only). Speed now matters more than when that line
 was written, because moq-video made this its default software encoder. The
-[encoder](/quest/m1/kodecs-h264/encoder/README.md) comes before further
+encoder comes before further
 [decoder speed work](/quest/m2/kodecs-h264-decoder-speed.md). Frame threading stays
 out for both.
 
 The spike proved the approach. The harness (`kodecs-h264-harness`, with
 OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.
+The encoder keeps up with 1080p30 on two threads.
 What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md)'s loss recovery and
-configuration, and [the encoder](/quest/m1/kodecs-h264/encoder/README.md)'s speed. Verus stays frozen on the existing verified surface.
+configuration. Verus stays frozen on the existing verified surface.
