@@ -1,6 +1,6 @@
 //! Builds C libopus 1.6.1 as a shared library, and its `opus_compare`, from the
-//! source tarballs `just fetch` unpacks (see `/inputs.txt`), and points the crate at them and
-//! at RFC 8251's test vectors.
+//! source tarballs `just fetch` unpacks (see `/inputs.txt`), and points the crate at the program
+//! and at RFC 8251's test vectors.
 //!
 //! Each library is built as kodecs-opus's scalar port runs, without SIMD or runtime CPU
 //! detection, and without floating-point contraction, which Rust never does, so scalar float
@@ -27,9 +27,6 @@ fn main() {
 	let inputs = Inputs::read(&inputs_path);
 
 	let out = PathBuf::from(env("OUT_DIR"));
-	// Keep the checkout out of test binaries so swole can replay them across worktrees.
-	// Cargo puts OUT_DIR at <profile>/build/<package>-<hash>/out.
-	let profile = out.ancestors().nth(3).unwrap();
 	let target = Target::new();
 
 	// Configure's defaults from 1.5 on.
@@ -39,23 +36,23 @@ fn main() {
 		("DISABLE_DEBUG_FLOAT", "1"),
 	];
 	let src = inputs.unpacked("libopus-1.6.1");
-	let mut builds = vec![("opus-1.6.1", "LIBOPUS_1_6_1", Flavor::Scalar)];
+	let mut builds = vec![("opus-1.6.1", Flavor::Scalar)];
 	println!("cargo::rustc-check-cfg=cfg(libopus_simd)");
 	println!("cargo::rustc-check-cfg=cfg(libopus_contracted)");
 	if target.has_simd() {
-		builds.push(("opus-1.6.1-simd", "LIBOPUS_1_6_1_SIMD", Flavor::Simd));
+		builds.push(("opus-1.6.1-simd", Flavor::Simd));
 		println!("cargo::rustc-cfg=libopus_simd");
 		if target.contracts_scalar() {
-			builds.push(("opus-1.6.1-contracted", "LIBOPUS_1_6_1_CONTRACTED", Flavor::Contracted));
+			builds.push(("opus-1.6.1-contracted", Flavor::Contracted));
 			println!("cargo::rustc-cfg=libopus_contracted");
 		}
 	}
-	for (name, var, flavor) in builds {
-		let library = target.libopus(&src, &out.join(name), name, "1.6.1", &extra, flavor);
-		println!(
-			"cargo:rustc-env={var}={}",
-			library.strip_prefix(profile).unwrap().display()
-		);
+	for (name, flavor) in builds {
+		let dir = out.join(name);
+		target.libopus(&src, &dir, name, "1.6.1", &extra, flavor);
+		// Nothing links it: Cargo puts the directory on the loader's search path of what it runs, and
+		// swole keeps it there for the copies `swole bench` and `swole sim` launch from elsewhere.
+		println!("cargo:rustc-link-search=native={}", dir.display());
 	}
 
 	// opus_compare is a program of its own; configure builds it with the library's flags.
@@ -66,6 +63,9 @@ fn main() {
 		&out.join("opus-compare"),
 		&manifest,
 	);
+	// Keep the checkout out of test binaries so swole can replay them across worktrees.
+	// Cargo puts OUT_DIR at <profile>/build/<package>-<hash>/out.
+	let profile = out.ancestors().nth(3).unwrap();
 	println!(
 		"cargo:rustc-env=OPUS_COMPARE={}",
 		compare.strip_prefix(profile).unwrap().display()
@@ -217,15 +217,7 @@ impl Target {
 
 	/// Build release `version`'s tarball, unpacked at `src`, into shared library `name` under
 	/// `out`, with `extra` defines on top of those every release takes, as `flavor`.
-	fn libopus(
-		&self,
-		src: &Path,
-		out: &Path,
-		name: &str,
-		version: &str,
-		extra: &[(&str, &str)],
-		flavor: Flavor,
-	) -> PathBuf {
+	fn libopus(&self, src: &Path, out: &Path, name: &str, version: &str, extra: &[(&str, &str)], flavor: Flavor) {
 		let obj = out.join("obj");
 		let mut build = self.build(&obj, flavor == Flavor::Scalar);
 		// The SIMD sources include headers by paths relative to the top directory, and the
@@ -324,7 +316,6 @@ impl Target {
 			}
 		}
 		run(link);
-		library
 	}
 
 	/// Whether [`Self::simd`] knows configure's SIMD defaults for this target: x86-64 detects its

@@ -30,6 +30,18 @@ fn vectors() -> PathBuf {
 	cache.join("kodecs").join(sha256)
 }
 
+/// The `opus_compare` the build script made, found from a test or example where Cargo built it.
+fn opus_compare() -> PathBuf {
+	let exe = std::env::current_exe().expect("locating the harness executable");
+	let dir = exe.parent().unwrap();
+	let profile = if dir.ends_with("deps") || dir.ends_with("examples") {
+		dir.parent().unwrap()
+	} else {
+		dir
+	};
+	profile.join(env!("OPUS_COMPARE"))
+}
+
 /// One packet of a vector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Packet {
@@ -156,7 +168,7 @@ pub fn compare(number: usize, channels: u8, pcm: &[i16], scratch: &Path, best: b
 	let suffixes = if channels == 1 { ["m", ""] } else { ["", "m"] };
 	for suffix in suffixes {
 		let reference = vectors().join(format!("testvector{number:02}{suffix}.dec"));
-		let mut command = Command::new(crate::libopus::artifact(env!("OPUS_COMPARE")));
+		let mut command = Command::new(opus_compare());
 		if channels == 2 {
 			command.arg("-s");
 		}

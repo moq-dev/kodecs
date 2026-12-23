@@ -3,25 +3,15 @@
 //! The build script compiles each release into a shared library without SIMD or runtime CPU
 //! detection, matching kodecs-opus's scalar port, and again with them, as it ships, for the
 //! benchmarks. Where the compiler's default contraction fuses scalar code, it builds one more
-//! without SIMD but with that contraction, the reference for the SIMD build's encodes. Loading at runtime, each into its own namespace, lets every build run beside the
-//! others in one process.
+//! without SIMD but with that contraction, the reference for the SIMD build's encodes. Loading at
+//! runtime, each into its own namespace, lets every build run beside the others in one process.
+//! Cargo and swole put their directories on the loader's search path, so a binary started without
+//! either finds none of them.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use crate::{Application, Decode, DecoderConfig, Encode, EncoderConfig, Error, Mapping, Signal, Version};
-
-/// Resolve a build script output from a test, bench, example or standalone binary.
-pub(crate) fn artifact(relative: &str) -> PathBuf {
-	let exe = std::env::current_exe().expect("locating the harness executable");
-	let dir = exe.parent().unwrap();
-	let profile = match dir.file_name().and_then(|name| name.to_str()) {
-		Some("deps" | "examples") => dir.parent().unwrap(),
-		_ => dir,
-	};
-	profile.join(relative)
-}
 
 const OPUS_APPLICATION_VOIP: c_int = 2048;
 const OPUS_APPLICATION_AUDIO: c_int = 2049;
@@ -80,7 +70,15 @@ pub struct Library {
 }
 
 impl Library {
-	/// Release `version` as `build`, loaded on first use.
+	/// Release `version` as `build`, loaded on first use, wherever the executable is: rustdoc runs
+	/// this example from a directory of its own, as `swole bench` and `swole sim` run the benches.
+	///
+	/// ```
+	/// use kodecs_opus_harness::Version;
+	/// use kodecs_opus_harness::libopus::{Build, Library};
+	///
+	/// Library::load(Version::V1_6_1, Build::Scalar);
+	/// ```
 	///
 	/// # Panics
 	///
@@ -91,29 +89,25 @@ impl Library {
 		static V1_6_1_SIMD: OnceLock<Library> = OnceLock::new();
 		#[cfg(libopus_contracted)]
 		static V1_6_1_CONTRACTED: OnceLock<Library> = OnceLock::new();
-		let (cell, path) = match (version, build) {
-			(Version::V1_6_1, Build::Scalar) => (&V1_6_1, env!("LIBOPUS_1_6_1")),
+		let (cell, suffix) = match (version, build) {
+			(Version::V1_6_1, Build::Scalar) => (&V1_6_1, ""),
 			#[cfg(libopus_simd)]
-			(Version::V1_6_1, Build::Simd) => (&V1_6_1_SIMD, env!("LIBOPUS_1_6_1_SIMD")),
+			(Version::V1_6_1, Build::Simd) => (&V1_6_1_SIMD, "-simd"),
 			#[cfg(libopus_contracted)]
-			(Version::V1_6_1, Build::Contracted) => (&V1_6_1_CONTRACTED, env!("LIBOPUS_1_6_1_CONTRACTED")),
+			(Version::V1_6_1, Build::Contracted) => (&V1_6_1_CONTRACTED, "-contracted"),
 		};
 		cell.get_or_init(|| {
-			let path = artifact(path);
+			let name = libloading::library_filename(format!("opus-{version}{suffix}"));
+			let name = name.display();
 			// SAFETY: libopus's initializers only set up its own static tables.
-			let library = unsafe { libloading::Library::new(&path) }
-				.unwrap_or_else(|err| panic!("loading {}: {err}", path.display()));
+			let library = unsafe { libloading::Library::new(name.to_string()) }
+				.unwrap_or_else(|err| panic!("loading {name}, which needs Cargo's or swole's library path: {err}"));
 			// SAFETY: opus_get_version_string takes nothing and returns a static C string.
 			let reported = unsafe {
 				let get: unsafe extern "C" fn() -> *const c_char = symbol(&library, "opus_get_version_string");
 				CStr::from_ptr(get()).to_string_lossy().into_owned()
 			};
-			assert_eq!(
-				reported,
-				format!("libopus {version}"),
-				"{} is another release",
-				path.display()
-			);
+			assert_eq!(reported, format!("libopus {version}"), "{name} is another release");
 			Self::bind(library)
 		})
 	}
