@@ -9,6 +9,7 @@ use bytes::Bytes;
 use proptest::prelude::*;
 
 use crate::{
+	Config, Listener, ListenerEvent, Received,
 	connection::DuplexConnection,
 	fuzz::{key_settings, open_connection, start},
 	listener::{AccessControlResponse, Action, Input, MultiplexListener},
@@ -150,7 +151,7 @@ proptest! {
 		}
 	}
 
-	/// The listener takes any packets from any of a few addresses, accepting what asks, with or
+	/// Both listeners take any packets from any of a few addresses, accepting what asks, with or
 	/// without a passphrase.
 	#[test]
 	fn a_listener_never_panics(
@@ -162,9 +163,16 @@ proptest! {
 			..ConnInitSettings::default()
 		};
 		let mut listener = MultiplexListener::new(start(), "127.0.0.1:9001".parse().unwrap(), settings, &mut crate::fuzz::seeded());
+		let mut accepting = Listener::new(start(), &Config::default(), &mut crate::fuzz::seeded());
 		let mut now = start();
 		for (datagram, port, gap) in datagrams {
 			now = now.saturating_add(Duration::from_micros(gap));
+			let received = Received::new(([127, 0, 0, 1], 9000 + port).into(), None, &datagram[..]);
+			if let Some(ListenerEvent::Incoming(incoming)) = accepting.handle(now, received) {
+				let _ = accepting.accept(now, incoming, passphrase.then(key_settings));
+			}
+			accepting.handle_timeout(now);
+			while accepting.poll_transmit(&mut Vec::new()).is_some() {}
 			let Ok(packet) = Packet::parse(&mut &datagram[..], false) else {
 				continue;
 			};

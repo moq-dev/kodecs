@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kodecs_srt::{
-	Config, Dial, Encryption, Event, Instant, Reason, Received,
+	AcceptError, Config, ConnectionId, Dial, Encryption, Event, Instant, Listener, ListenerEvent, Reason, Received,
 	access::{CoreRejectReason, RejectReason, ServerRejectReason},
 	caller::{ConclusionStep, Connect, ConnectionReject, InductionStep},
 	connection::{Action as ConnectionAction, Connection, DuplexConnection, Input as ConnectionInput},
@@ -824,6 +824,23 @@ fn a_libsrt_listener_refuses_bad_keys() {
 	}
 }
 
+/// What each side of a [`kodecs_srt::Connection`] asks for.
+fn config() -> Config {
+	Config::default()
+		.with_latency(LATENCY)
+		.and_then(|config| config.with_peer_latency(LATENCY))
+		.unwrap()
+}
+
+/// `cipher` under `passphrase` for media in `direction`, or plaintext without one.
+fn encryption(passphrase: Option<&str>, cipher: Cipher, direction: MediaDirection) -> Option<Encryption> {
+	passphrase.map(|passphrase| Encryption {
+		direction,
+		key_size: cipher.options(direction).encryption.key_size,
+		passphrase: passphrase.to_string().try_into().unwrap(),
+	})
+}
+
 /// Dial `remote` with a [`kodecs_srt::Connection`].
 fn dial(
 	socket: &Socket,
@@ -832,29 +849,69 @@ fn dial(
 	cipher: Cipher,
 	direction: MediaDirection,
 ) -> kodecs_srt::Connection {
-	let options = cipher.options(direction);
 	let dial = Dial {
 		remote,
 		local: None,
 		stream_id: None,
-		encryption: passphrase.map(|passphrase| Encryption {
-			direction,
-			key_size: options.encryption.key_size,
-			passphrase: passphrase.to_string().try_into().unwrap(),
-		}),
+		encryption: encryption(passphrase, cipher, direction),
 	};
-	let config = Config::default()
-		.with_latency(LATENCY)
-		.and_then(|config| config.with_peer_latency(LATENCY))
-		.unwrap();
-	kodecs_srt::Connection::dial(socket.now(), dial, &config, &mut StdRng::seed_from_u64(1))
+	kodecs_srt::Connection::dial(socket.now(), dial, &config(), &mut StdRng::seed_from_u64(1))
 }
 
-/// Run a dialed connection until it ends, and return why. `turn` gets the connection and what it
-/// released since the last turn, and returns when it next has something to do.
+/// The [`Listener`] an accepted connection's datagrams come through, and its id there.
+type Accepted = (Listener, ConnectionId);
+
+/// Listen with a [`Listener`] until one caller connects, admitting only [`PUBLISH`] and [`PLAY`], or
+/// return the reason it was refused.
+fn accept(
+	socket: &mut Socket,
+	cipher: Cipher,
+	direction: MediaDirection,
+) -> Result<(Accepted, kodecs_srt::Connection), RejectReason> {
+	let mut listener = Listener::new(socket.now(), &config(), &mut StdRng::seed_from_u64(2));
+	loop {
+		assert!(!socket.timed_out(), "no caller connected");
+		let received = socket.recv_datagram(Duration::from_millis(100));
+		let now = socket.now();
+		listener.handle_timeout(now);
+		let event = received.and_then(|(datagram, from)| listener.handle(now, Received::new(from, None, datagram)));
+		let mut refused = None;
+		if let Some(ListenerEvent::Incoming(incoming)) = event {
+			assert_eq!(incoming.key_size().map(KeySize::as_raw), cipher.key_bytes());
+			if !matches!(incoming.stream_id(), Some(PUBLISH | PLAY)) {
+				let reason = ServerRejectReason::Forbidden.into();
+				listener.reject(incoming, reason);
+				refused = Some(reason);
+			} else {
+				let passphrase = cipher.key_bytes().map(|_| PASSPHRASE);
+				match listener.accept(now, incoming, encryption(passphrase, cipher, direction)) {
+					Ok((id, connection)) => return Ok(((listener, id), connection)),
+					Err(AcceptError::Refused(reason)) => refused = Some(reason),
+					Err(error) => panic!("{error}"),
+				}
+			}
+		}
+		answer(socket, &mut listener);
+		if let Some(reason) = refused {
+			return Err(reason);
+		}
+	}
+}
+
+/// Send what `listener` answers its callers.
+fn answer(socket: &mut Socket, listener: &mut Listener) {
+	let mut buf = Vec::new();
+	while let Some(transmit) = listener.poll_transmit(&mut buf) {
+		socket.send_datagram(&buf, transmit.remote);
+	}
+}
+
+/// Run a connection, dialed or `accepted`, until it ends, and return why. `turn` gets the connection
+/// and what it released since the last turn, and returns when it next has something to do.
 fn drive(
 	socket: &mut Socket,
 	connection: &mut kodecs_srt::Connection,
+	mut accepted: Option<Accepted>,
 	mut turn: impl FnMut(Instant, &mut kodecs_srt::Connection, Vec<Bytes>) -> Option<Instant>,
 ) -> Reason {
 	let mut buf = Vec::new();
@@ -881,10 +938,84 @@ fn drive(
 		}
 		let wake = connection.poll_timeout().into_iter().chain(next).min();
 		let wait = wake.map_or(TIMEOUT, |wake| wake.max(now) - now);
-		if let Some((datagram, from)) = socket.recv_datagram(wait) {
-			connection.handle(socket.now(), Received::new(from, None, datagram));
+		let Some((datagram, from)) = socket.recv_datagram(wait) else {
+			continue;
+		};
+		let received = Received::new(from, None, datagram);
+		let Some((listener, id)) = &mut accepted else {
+			connection.handle(socket.now(), received);
+			continue;
+		};
+		if let Some(ListenerEvent::Connection(to, received)) = listener.handle(socket.now(), received) {
+			assert_eq!(to, *id);
+			connection.handle(socket.now(), received);
 		}
+		// A copy of an induction can still arrive.
+		answer(socket, listener);
 	}
+}
+
+/// Send `messages` a millisecond apart, then close once there was time for the last repairs.
+fn send_all(
+	socket: &mut Socket,
+	connection: &mut kodecs_srt::Connection,
+	accepted: Option<Accepted>,
+	messages: &[Bytes],
+) {
+	let mut left = messages.iter();
+	let mut due = None;
+	let reason = drive(socket, connection, accepted, |now, connection, released| {
+		assert!(released.is_empty(), "the peer sent media");
+		let at = due.unwrap_or(now);
+		if at > now {
+			return due;
+		}
+		due = Some(match left.next() {
+			Some(message) => {
+				connection.send(now, now, message.clone()).unwrap();
+				at.saturating_add(match left.len() {
+					0 => 5 * LATENCY,
+					_ => Duration::from_millis(1),
+				})
+			}
+			None => {
+				connection.close(now);
+				return None;
+			}
+		});
+		due
+	});
+	assert_eq!(reason, Reason::Local);
+}
+
+/// Feed `expected` to `peer` once it connects, and receive it all before closing.
+fn receive_all(
+	socket: &mut Socket,
+	connection: &mut kodecs_srt::Connection,
+	accepted: Option<Accepted>,
+	mut peer: Peer,
+	expected: &[u8],
+	case: &str,
+) {
+	let mut received = Vec::new();
+	// libsrt discards what it reads before it connects.
+	let mut input = Some(padded(expected));
+	let reason = drive(socket, connection, accepted, |now, connection, released| {
+		if input.is_some() && peer.logged(CONNECTED) {
+			peer.feed(input.take().unwrap());
+		}
+		received.extend(released.into_iter().flatten());
+		if received.len() >= expected.len() {
+			peer.close_stdin();
+			connection.close(now);
+		}
+		None
+	});
+	assert_eq!(reason, Reason::Local, "{case}");
+	assert!(socket.dropped, "the peer sent too little for the drop");
+	let prefix = received.get(..expected.len()).unwrap_or(&received);
+	assert_same(prefix, expected, case);
+	peer.wait();
 }
 
 /// A dialed connection sends to `srt-live-transmit` listening.
@@ -907,31 +1038,7 @@ fn a_dialed_connection_sends_to_libsrt() {
 		let remote = SocketAddr::new(family.loopback(), port);
 		let passphrase = cipher.key_bytes().map(|_| PASSPHRASE);
 		let mut connection = dial(&socket, remote, passphrase, cipher, MediaDirection::Send);
-		let mut left = messages.iter();
-		let mut due = None;
-		let reason = drive(&mut socket, &mut connection, |now, connection, released| {
-			assert!(released.is_empty(), "the peer sent media");
-			// A millisecond apart, then time for the last repairs.
-			let at = due.unwrap_or(now);
-			if at > now {
-				return due;
-			}
-			due = Some(match left.next() {
-				Some(message) => {
-					connection.send(now, now, message.clone()).unwrap();
-					at.saturating_add(match left.len() {
-						0 => 5 * LATENCY,
-						_ => Duration::from_millis(1),
-					})
-				}
-				None => {
-					connection.close(now);
-					return None;
-				}
-			});
-			due
-		});
-		assert_eq!(reason, Reason::Local, "{family:?} {cipher:?}");
+		send_all(&mut socket, &mut connection, None, &messages);
 		assert_same(&peer.wait().stdout, &expected, &format!("{family:?} {cipher:?}"));
 	}
 }
@@ -940,11 +1047,10 @@ fn a_dialed_connection_sends_to_libsrt() {
 #[test]
 #[ignore = "requires srt-live-transmit"]
 fn a_dialed_connection_receives_from_libsrt() {
-	let messages = messages();
-	let expected = concat(&messages);
+	let expected = concat(&messages());
 	for (family, cipher, seed) in matrix() {
 		let port = free_port(family);
-		let mut peer = Peer::live_transmit(
+		let peer = Peer::live_transmit(
 			"file://con",
 			&format!(
 				"srt://{}?mode=listener&latency=200{}",
@@ -956,25 +1062,96 @@ fn a_dialed_connection_receives_from_libsrt() {
 		let remote = SocketAddr::new(family.loopback(), port);
 		let passphrase = cipher.key_bytes().map(|_| PASSPHRASE);
 		let mut connection = dial(&socket, remote, passphrase, cipher, MediaDirection::Receive);
-		let mut received = Vec::new();
-		// libsrt's listener discards what it reads before a caller connects.
-		let mut input = Some(padded(&expected));
-		let reason = drive(&mut socket, &mut connection, |now, connection, released| {
-			if input.is_some() && peer.logged(CONNECTED) {
-				peer.feed(input.take().unwrap());
-			}
-			received.extend(released.into_iter().flatten());
-			if received.len() >= expected.len() {
-				peer.close_stdin();
-				connection.close(now);
-			}
-			None
-		});
-		assert_eq!(reason, Reason::Local, "{family:?} {cipher:?}");
-		assert!(socket.dropped, "the peer sent too little for the drop");
-		let prefix = received.get(..expected.len()).unwrap_or(&received);
-		assert_same(prefix, &expected, &format!("{family:?} {cipher:?}"));
-		peer.wait();
+		let case = format!("{family:?} {cipher:?}");
+		receive_all(&mut socket, &mut connection, None, peer, &expected, &case);
+	}
+}
+
+/// A connection a [`Listener`] accepted sends to `srt-live-transmit` calling.
+#[test]
+#[ignore = "requires srt-live-transmit"]
+fn an_accepted_connection_sends_to_libsrt() {
+	let messages = messages();
+	let expected = concat(&messages);
+	for (family, cipher, seed) in matrix() {
+		let mut socket = Socket::bind(family, LOSS, seed);
+		let peer = Peer::live_transmit(
+			&format!(
+				"srt://{}?mode=caller&latency=200&streamid={PLAY}{}",
+				family.url_host(socket.port()),
+				cipher.query()
+			),
+			"file://con",
+		);
+		let case = format!("{family:?} {cipher:?}");
+		let (accepted, mut connection) =
+			accept(&mut socket, cipher, MediaDirection::Send).unwrap_or_else(|reason| panic!("{case}: {reason}"));
+		send_all(&mut socket, &mut connection, Some(accepted), &messages);
+		assert_same(&peer.wait().stdout, &expected, &case);
+	}
+}
+
+/// A connection a [`Listener`] accepted receives from `srt-live-transmit` calling, which rotates its
+/// keys.
+#[test]
+#[ignore = "requires srt-live-transmit"]
+fn an_accepted_connection_receives_from_libsrt() {
+	let expected = concat(&messages());
+	for (family, cipher, seed) in matrix() {
+		let mut socket = Socket::bind(family, LOSS, seed).drop_data(DROPPED);
+		let peer = Peer::live_transmit(
+			"file://con",
+			&format!(
+				"srt://{}?mode=caller&latency=200&streamid={PUBLISH}{}",
+				family.url_host(socket.port()),
+				cipher.query()
+			),
+		);
+		let case = format!("{family:?} {cipher:?}");
+		let (accepted, mut connection) =
+			accept(&mut socket, cipher, MediaDirection::Receive).unwrap_or_else(|reason| panic!("{case}: {reason}"));
+		receive_all(&mut socket, &mut connection, Some(accepted), peer, &expected, &case);
+	}
+}
+
+/// libsrt's caller reports why a [`Listener`] refused it.
+#[test]
+#[ignore = "requires srt-live-transmit"]
+fn a_libsrt_caller_reports_a_listener_refusal() {
+	let mut socket = Socket::bind(Family::V4, 0.0, 0);
+	let url = format!(
+		"srt://127.0.0.1:{}?mode=caller&streamid=#!::r=other,m=publish",
+		socket.port()
+	);
+	let peer = Peer::spawn("srt-live-transmit", &["-a:no", "file://con", &url]);
+	let refused = accept(&mut socket, Cipher::Clear, MediaDirection::Receive);
+	assert_eq!(refused.err(), Some(ServerRejectReason::Forbidden.into()));
+	let stderr = String::from_utf8_lossy(&peer.wait().stderr).into_owned();
+	assert!(stderr.contains("PREDEFINED:403"), "no refusal reported: {stderr}");
+}
+
+/// Aborting a connection a [`Listener`] just accepted refuses libsrt's caller at once, rather than
+/// leave it to wait out its 3 s timeout or think it connected.
+#[test]
+#[ignore = "requires srt-live-transmit"]
+fn a_libsrt_caller_reports_an_accepted_connection_aborted_at_once() {
+	for cipher in [Cipher::Clear, Cipher::Aes(KeySize::AES128)] {
+		let mut socket = Socket::bind(Family::V4, 0.0, 0);
+		let url = format!(
+			"srt://127.0.0.1:{}?mode=caller&streamid={PUBLISH}{}",
+			socket.port(),
+			cipher.query()
+		);
+		let peer = Peer::spawn("srt-live-transmit", &["-a:no", "file://con", &url]);
+		let (accepted, mut connection) = accept(&mut socket, cipher, MediaDirection::Receive).unwrap();
+		connection.abort(socket.now());
+		let reason = drive(&mut socket, &mut connection, Some(accepted), |_, _, _| None);
+		assert_eq!(reason, Reason::Aborted);
+		let stderr = String::from_utf8_lossy(&peer.wait().stderr).into_owned();
+		assert!(
+			stderr.contains("ERROR:CLOSE"),
+			"{cipher:?}: no refusal reported: {stderr}"
+		);
 	}
 }
 
@@ -995,7 +1172,7 @@ fn a_dialed_connection_reports_a_libsrt_refusal() {
 		let mut socket = Socket::bind(Family::V4, 0.0, 0);
 		let remote = SocketAddr::new(Family::V4.loopback(), port);
 		let mut connection = dial(&socket, remote, passphrase, cipher, MediaDirection::Send);
-		let reason = drive(&mut socket, &mut connection, |_, _, _| None);
+		let reason = drive(&mut socket, &mut connection, None, |_, _, _| None);
 		assert_eq!(reason, Reason::Refused(RejectReason::Core(expected)));
 	}
 }

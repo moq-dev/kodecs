@@ -1,4 +1,4 @@
-//! Replays every bounded order of calls on a real [`Connection`] with a real listener: sending,
+//! Replays every bounded order of calls on a real [`Connection`], dialed or accepted, with a real peer: sending,
 //! closing, aborting, and disconnecting, each as often as it likes, between datagrams, sends, and
 //! ticks. Whatever the order, it reports one end, its first cause, after everything else.
 
@@ -11,7 +11,7 @@ use super::{
 	parity::{CALLER, LISTENER, Peer, serialize},
 	*,
 };
-use crate::settings::ConnInitSettings;
+use crate::{listener::accept::Listener, settings::ConnInitSettings};
 
 /// Coarser than the latency, so a tick can release what arrived a tick before.
 const TICK: Duration = Duration::from_millis(70);
@@ -35,9 +35,15 @@ enum Call {
 	Tick,
 }
 
-/// The model, and whether histories start from an open connection or a call being made.
-struct Calls {
-	open: bool,
+/// Where histories start.
+#[derive(Clone, Copy, Debug)]
+enum Calls {
+	/// A call the connection is making.
+	Dialing,
+	/// One the listener answered.
+	Dialed,
+	/// One a [`Listener`] accepted, whose response has yet to be sent.
+	Accepted,
 }
 
 struct Run {
@@ -54,12 +60,14 @@ struct Run {
 	/// The first thing to end the connection.
 	reason: Option<Reason>,
 	aborted: bool,
+	/// Whether the abort came before the caller's response left.
+	refuses: bool,
 	disconnected: bool,
 	broken: Option<&'static str>,
 }
 
 impl Run {
-	fn new() -> Self {
+	fn new(accepted: bool) -> Self {
 		let now = Instant::from_elapsed(Duration::from_secs(1));
 		let dial = Dial {
 			remote: LISTENER.into(),
@@ -76,16 +84,27 @@ impl Run {
 			recv_latency: LATENCY,
 			..ConnInitSettings::default()
 		};
+		let rng = &mut StdRng::seed_from_u64(2);
+		let (peer, connection) = if accepted {
+			let mut listener = Listener::new(now, &config, &mut StdRng::seed_from_u64(1));
+			Peer::calling(now, settings, &mut listener, rng)
+		} else {
+			(
+				Peer::new(now, settings, false, rng),
+				Connection::dial(now, dial, &config, &mut StdRng::seed_from_u64(1)),
+			)
+		};
 		Self {
 			now,
-			connection: Connection::dial(now, dial, &config, &mut StdRng::seed_from_u64(1)),
-			peer: Peer::new(now, settings, false, &mut StdRng::seed_from_u64(2)),
+			connection,
+			peer,
 			flight: Vec::new(),
 			arrived: HashSet::new(),
 			released: 0,
 			events: Vec::new(),
 			reason: None,
 			aborted: false,
+			refuses: false,
 			disconnected: false,
 			broken: None,
 		}
@@ -119,6 +138,7 @@ impl Run {
 				self.reason.get_or_insert(Reason::Local);
 			}
 			Call::Abort => {
+				self.refuses |= self.peer.waits();
 				self.connection.abort(now);
 				self.reason.get_or_insert(Reason::Aborted);
 				self.aborted = true;
@@ -152,7 +172,7 @@ impl Run {
 							self.reason.get_or_insert(Reason::Shutdown);
 						}
 					}
-					let received = Received::new(LISTENER.into(), None, &datagram[..]);
+					let received = Received::new(self.connection.remote, None, &datagram[..]);
 					self.connection.handle(now, received);
 				}
 			}
@@ -239,8 +259,12 @@ impl History for Calls {
 	}
 
 	fn replay(&self, history: &[Call]) -> Result<Run, Disabled> {
-		let mut run = Run::new();
-		if self.open {
+		let mut run = Run::new(matches!(self, Self::Accepted));
+		if let Self::Accepted = self {
+			run.turn(&mut Vec::new());
+			assert!(matches!(run.events[..], [Event::Connected(_)]));
+		}
+		if let Self::Dialed = self {
 			for call in [Call::Transmit, Call::Arrive, Call::Transmit, Call::Arrive] {
 				run.call(call)?;
 			}
@@ -285,6 +309,13 @@ impl History for Settled {
 		if run.reason.is_some() && !run.over() {
 			return Err("ClosingCloses");
 		}
+		// Unless the socket was lost before the refusal left.
+		if run.over() && !run.disconnected && run.refuses != run.peer.refused() {
+			return Err("AbortRefusesAWaitingCaller");
+		}
+		if run.refuses && run.peer.connection.is_some() {
+			return Err("RefusedNeverConnects");
+		}
 		// Only an abort drops what arrived.
 		if run.over() && run.released != run.arrived.len() && !run.aborted {
 			return Err("ReleasesWhatArrived");
@@ -293,26 +324,42 @@ impl History for Settled {
 	}
 }
 
+fn check(start: Calls, depth: usize) {
+	let covered = klaw::history(Settled(start), depth)
+		.cover("local", |_, run| run.over() && run.reason == Some(Reason::Local))
+		.cover("aborted", |_, run| run.over() && run.reason == Some(Reason::Aborted))
+		.cover("socket", |_, run| run.over() && run.reason == Some(Reason::Socket))
+		.check()
+		.unwrap();
+	assert!(covered.stats.distinct > 1_000, "{:?}", covered.stats);
+}
+
 #[test]
-fn calls_in_any_order() {
-	for (open, depth) in [(true, 5), (false, 6)] {
-		let covered = klaw::history(Settled(Calls { open }), depth)
-			.cover("local", |_, run| run.over() && run.reason == Some(Reason::Local))
-			.cover("aborted", |_, run| run.over() && run.reason == Some(Reason::Aborted))
-			.cover("socket", |_, run| run.over() && run.reason == Some(Reason::Socket))
-			.check()
-			.unwrap_or_else(|error| panic!("open {open}: {error}"));
-		assert!(covered.stats.distinct > 1_000, "{:?}", covered.stats);
-	}
+fn calls_in_any_order_once_dialed() {
+	check(Calls::Dialed, 5);
+}
+
+#[test]
+fn calls_in_any_order_while_dialing() {
+	check(Calls::Dialing, 6);
+}
+
+#[test]
+fn calls_in_any_order_once_accepted() {
+	check(Calls::Accepted, 5);
 }
 
 #[test]
 fn calls_reach_what_they_check() {
 	let find = |goal: fn(&Run) -> bool| {
-		klaw::history(Settled(Calls { open: true }), 5)
+		klaw::history(Settled(Calls::Dialed), 5)
 			.find(|_, run| goal(run))
 			.unwrap();
 	};
+	// An abort still refuses a caller once a close began.
+	klaw::history(Settled(Calls::Accepted), 2)
+		.find(|_, run| run.peer.refused() && run.reason == Some(Reason::Local))
+		.unwrap();
 	find(|run| run.over() && run.reason == Some(Reason::Shutdown));
 	// Media that arrived before the socket was lost is still released.
 	find(|run| run.over() && run.reason == Some(Reason::Socket) && run.released > 0);

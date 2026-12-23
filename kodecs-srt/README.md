@@ -5,6 +5,7 @@ Pass datagrams from your UDP socket and the time since a fixed monotonic origin
 to the state machines. Use `Instant::from_elapsed` with that same origin for the
 listener, connections and timers. Send the datagrams they return.
 To call a listener, drive a `Connection`: it dials, carries media, and closes.
+To accept callers, drive a `Listener`, which hands out a `Connection` for each.
 The [migration guide](MIGRATE.md) covers API changes for drivers.
 
 A fork of [srt-protocol](https://crates.io/crates/srt-protocol) 0.4.4 from [srt-rs](https://github.com/rosalyntg/srt-rs), with rendezvous and file mode deleted.

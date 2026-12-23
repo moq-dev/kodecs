@@ -15,6 +15,7 @@ use crate::Instant;
 use bytes::Bytes;
 
 use crate::{
+	access::CoreRejectReason,
 	options::*,
 	packet::*,
 	protocol::{
@@ -337,6 +338,9 @@ impl DuplexConnection {
 	/// Offer queued packets to `offer` in turn until it takes one, which is dequeued and counted.
 	/// Returns `None` once the queue is empty or `offer` leaves a packet in it.
 	pub(crate) fn offer_packets(&mut self, now: Instant, mut offer: impl FnMut(&Packet) -> Offer) -> Option<Packet> {
+		if let Some(response) = self.handshake.take_unsent() {
+			self.output.send_control_first(now, response);
+		}
 		let mut refused = false;
 		let p = loop {
 			let Some(p) = self.output.next_packet() else {
@@ -408,7 +412,7 @@ impl DuplexConnection {
 
 	/// Whether packets wait for [`Self::next_packet`].
 	pub(crate) fn has_output(&self) -> bool {
-		!self.output.is_empty()
+		!self.output.is_empty() || self.handshake.is_unsent()
 	}
 
 	/// Whether the handshake keyed this side to receive only, so sending media aborts it.
@@ -646,11 +650,17 @@ impl DuplexConnection {
 	}
 
 	/// Close at once, telling the peer unless the network is already gone. Does nothing once closed.
+	///
+	/// A caller whose response has yet to leave is refused instead: a SHUTDOWN means nothing to it
+	/// before that, and after it, it would think it connected.
 	pub(crate) fn abort(&mut self, now: Instant) {
 		if !self.is_open() {
 			return;
 		}
-		if self.status.local_drain_deadline().is_none() {
+		if let Some(rejection) = self.handshake.take_rejection(CoreRejectReason::Close.into()) {
+			self.output.clear();
+			self.output.send_control(now, rejection);
+		} else if self.status.local_drain_deadline().is_none() {
 			self.output.shutdown(now);
 		}
 		self.status.close();
@@ -660,6 +670,7 @@ impl DuplexConnection {
 	/// drain what arrived.
 	pub(crate) fn disconnect(&mut self, now: Instant) {
 		self.output.clear();
+		self.handshake.take_unsent();
 		if self.is_open() && self.status.local_drain_deadline().is_none() {
 			self.receiver().on_peer_gone();
 			self.status.disconnect(now);
@@ -693,7 +704,10 @@ impl DuplexConnection {
 			&& request.syn_cookie == response.syn_cookie
 		{
 			self.timers.peer_received(now);
-			self.output.send_control(now, ControlTypes::Handshake(response.clone()));
+			// One still to be sent answers this too.
+			if !self.handshake.is_unsent() {
+				self.output.send_control(now, ControlTypes::Handshake(response.clone()));
+			}
 			return;
 		}
 

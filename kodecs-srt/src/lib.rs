@@ -8,12 +8,12 @@
 //! [`Instant::from_elapsed`] with the time elapsed since a fixed monotonic origin shared by
 //! a listener, its connections, and their timers. Every call returns without waiting.
 //!
-//! To call a listener, drive a [`Connection`], which shows a whole driver.
+//! To call a listener, drive a [`Connection`]. To accept callers, drive a [`Listener`], which hands
+//! out a [`Connection`] for each. Both show a whole driver.
 //!
-//! To accept callers, start with [`listener::MultiplexListener::handle_input`] and drive
-//! [`connection::DuplexConnection::handle_input`] for each connection it opens. The next
-//! breaking release replaces those two, [`caller`], [`options`], and [`settings`] with
-//! [`Connection`] and a listener that hands them out.
+//! The next breaking release deletes the API those two replace: [`caller`],
+//! [`listener::MultiplexListener`], [`connection::DuplexConnection`], [`packet`], [`options`], and
+//! [`settings`].
 //!
 //! # Fork
 //!
@@ -57,6 +57,7 @@ pub use instant::Instant;
 
 mod conn;
 pub use conn::{Config, ConfigError, Connection, Dial, Event, Negotiated, Reason, Received, SendError, Transmit};
+pub use listener::accept::{AcceptError, ConnectionId, Incoming, Listener, ListenerEvent};
 pub use options::{KeySize, MediaDirection, OptionsError, Passphrase, StreamId, StreamIdError};
 pub use packet::control::Unsupported;
 pub use protocol::pending_connection::HandshakeError;

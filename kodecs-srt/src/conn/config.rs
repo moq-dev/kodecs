@@ -86,7 +86,8 @@ impl Config {
 		})
 	}
 
-	/// How long the peer can stay silent before the connection gives up on it. Defaults to 5 s.
+	/// How long the peer can stay silent before the connection gives up on it, and how long a
+	/// [`Listener`](crate::Listener) holds a caller nobody answers. Defaults to 5 s.
 	pub fn with_idle_timeout(self, idle_timeout: Duration) -> Result<Self, ConfigError> {
 		if idle_timeout.is_zero() {
 			return Err(ConfigError::IdleTimeout);

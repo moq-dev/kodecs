@@ -35,11 +35,22 @@ impl Output {
 
 	pub(crate) fn send_control(&mut self, now: Instant, control: ControlTypes) {
 		self.keepalive.reset(now);
-		self.packets.push_back(Packet::Control(ControlPacket {
+		let packet = self.stamp(now, control);
+		self.packets.push_back(packet);
+	}
+
+	/// Send `control` ahead of whatever is queued.
+	pub(crate) fn send_control_first(&mut self, now: Instant, control: ControlTypes) {
+		let packet = self.stamp(now, control);
+		self.packets.push_front(packet);
+	}
+
+	fn stamp(&self, now: Instant, control: ControlTypes) -> Packet {
+		Packet::Control(ControlPacket {
 			timestamp: self.time_base.timestamp_from(now),
 			dest_sockid: self.remote_sockid,
 			control_type: control,
-		}));
+		})
 	}
 
 	pub(crate) fn shutdown(&mut self, now: Instant) {

@@ -88,16 +88,10 @@ fn make_rejection(
 	timestamp: TimeStamp,
 	r: ConnectionReject,
 ) -> ((Packet, SocketAddr), ConnectionReject) {
-	let mut shake = HandshakeControlInfo {
-		shake_type: ShakeType::Rejection(r.reason()),
+	let shake = HandshakeControlInfo {
 		socket_id: local_sockid,
-		..response_to.clone()
+		..response_to.clone().into_rejection(r.reason())
 	};
-	// A refusal carries no extensions, as libsrt's doesn't, so one the listener remembers holds
-	// nothing of a size the caller chose.
-	if let HandshakeVsInfo::V5(info) = &mut shake.info {
-		*info = HsV5Info::default();
-	}
 	let packet = ControlPacket {
 		timestamp,
 		dest_sockid: response_to.socket_id,
@@ -230,6 +224,21 @@ impl Listen<ConclusionWait> {
 }
 
 impl Listen<AccessControlWait> {
+	/// When the conclusion arrived.
+	pub(crate) fn arrived(&self) -> Instant {
+		self.state.arrived
+	}
+
+	/// The size of the keys the caller sent, if it sent any.
+	pub(crate) fn key_size(&self) -> Option<KeySize> {
+		let Some(SrtControlPacket::KeyRefreshRequest(keys)) = &self.state.info.ext_km else {
+			return None;
+		};
+		u16::try_from(keys.key_len())
+			.ok()
+			.and_then(|length| KeySize::try_from(length).ok())
+	}
+
 	/// The connection's clock starts when the conclusion arrived, and its response is stamped
 	/// `now`, at the verdict: libsrt anchors the listener's clock at the response's arrival, so
 	/// a stamp from before a slow verdict would delay its playout by the wait.

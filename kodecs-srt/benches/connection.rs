@@ -1,17 +1,24 @@
 //! What a driver pays for one connection: sending and receiving a live stream, repairing loss, and
-//! waking with nothing to do. Each runs over both a [`Connection`] and the [`DuplexConnection`] it
-//! replaces, in virtual time.
+//! waking with nothing to do, and for a listener to find whose datagram it has. Each runs over both a
+//! [`Connection`] or [`Listener`] and the [`DuplexConnection`] or [`MultiplexListener`] it replaces, in
+//! virtual time.
 //!
 //! A session runs once against a real peer over a simulated network, recording what one end was
 //! given and when. The benchmark replays that to a fresh end, so only its own work is measured.
 //!
 //! Run with `cargo bench -p kodecs-srt --bench connection`.
 
-use std::{collections::VecDeque, fmt, hint::black_box, net::IpAddr, time::Duration};
+use std::{
+	collections::VecDeque,
+	fmt,
+	hint::black_box,
+	net::{IpAddr, SocketAddr},
+	time::Duration,
+};
 
 use bytes::Bytes;
 use kodecs_srt::{
-	Config, Connection, Dial, Encryption, Event, Instant, Received,
+	Config, Connection, Dial, Encryption, Event, Instant, Listener, ListenerEvent, Received,
 	caller::{ConclusionStep, Connect, InductionStep},
 	connection::DuplexConnection,
 	listener::{AccessControlResponse, Action, Input, MultiplexListener, NextInputContext},
@@ -458,6 +465,131 @@ fn in_flight(case: InFlight) -> (End, Instant) {
 #[bench(args = windows(), setup = in_flight, items = |_| 1)]
 fn srt_idle_turn((end, now): &mut (End, Instant)) -> Instant {
 	end.turn(*now, None, LISTENER, |_| {})
+}
+
+/// The callers a listener holds connections to, named `<api>/callers_<count>`.
+#[derive(Clone, Copy)]
+struct Callers {
+	api: Api,
+	count: u16,
+}
+
+impl fmt::Display for Callers {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		let api = if self.api == Api::Old { "old" } else { "new" };
+		write!(f, "{api}/callers_{}", self.count)
+	}
+}
+
+fn crowds() -> Vec<Callers> {
+	let mut cases = Vec::new();
+	for api in [Api::Old, Api::New] {
+		for count in [1, 1_024] {
+			cases.push(Callers { api, count });
+		}
+	}
+	cases
+}
+
+enum Hub {
+	Old(MultiplexListener),
+	New(Listener),
+}
+
+impl Hub {
+	/// Take a caller's datagram, accepting every caller, and return whether it is for a connection.
+	/// `reply` gets the datagram that answers it, if one does.
+	fn take(&mut self, now: Instant, from: SocketAddr, mut datagram: Bytes, reply: &mut Vec<u8>) -> bool {
+		match self {
+			Hub::Old(listener) => {
+				let mut input = Input::Packet(Ok((Packet::parse(&mut datagram, false).unwrap(), from)));
+				let mut routed = false;
+				loop {
+					let action = listener.handle_input(now, input);
+					let next = NextInputContext::for_action(&action);
+					match action {
+						Action::SendPacket((packet, _)) => packet.serialize(reply),
+						Action::RequestAccess(id, _) => {
+							input = Input::AccessResponse(Some((id, AccessControlResponse::Accepted(None))));
+							continue;
+						}
+						Action::OpenConnection(_, opened) => opened.0.expect("a response").0.serialize(reply),
+						Action::DelegatePacket(id, packet) => {
+							black_box((id, packet));
+							routed = true;
+						}
+						Action::WaitForInput => return routed,
+						action => panic!("unexpected {action:?}"),
+					}
+					input = next.input_from(Ok::<_, ()>(()));
+				}
+			}
+			Hub::New(listener) => match listener.handle(now, Received::new(from, None, datagram)) {
+				Some(ListenerEvent::Incoming(incoming)) => {
+					let (_, mut connection) = listener.accept(now, incoming, None).unwrap();
+					let _ = connection.poll_transmit(now, 0, 1, reply).expect("a response");
+					false
+				}
+				Some(event) => {
+					black_box(event);
+					true
+				}
+				None => {
+					let _ = listener.poll_transmit(reply).expect("an answer");
+					false
+				}
+			},
+		}
+	}
+}
+
+/// A listener with `case.count` open connections, and [`MEASURED`] media datagrams from their callers
+/// in turn.
+fn crowd(case: Callers) -> (Hub, Vec<(SocketAddr, Bytes)>, Instant) {
+	let mut rng = StdRng::seed_from_u64(1);
+	let now = Instant::ZERO;
+	let mut hub = match case.api {
+		Api::Old => {
+			let settings = ConnInitSettings::try_from(SocketOptions::default()).unwrap();
+			Hub::Old(MultiplexListener::new(now, LISTENER.into(), settings, &mut rng))
+		}
+		Api::New => Hub::New(Listener::new(now, &Config::default(), &mut rng)),
+	};
+	let later = now.saturating_add(Duration::from_millis(10));
+	let mut media = Vec::new();
+	for port in 0..case.count {
+		let from = SocketAddr::from((CALLER.0, port + 1));
+		let dial = Dial {
+			remote: LISTENER.into(),
+			local: None,
+			stream_id: None,
+			encryption: None,
+		};
+		let mut caller = Connection::dial(now, dial, &Config::default(), &mut rng);
+		let mut buf = Vec::new();
+		while !matches!(caller.poll_event(), Some(Event::Connected(_))) {
+			let _ = caller.poll_transmit(now, 0, 1, &mut buf).expect("a handshake packet");
+			let mut reply = Vec::new();
+			assert!(!hub.take(now, from, Bytes::copy_from_slice(&buf), &mut reply));
+			caller.handle(now, Received::new(LISTENER.into(), None, &reply[..]));
+		}
+		caller.send(now, now, Bytes::from_static(&[7; PAYLOAD])).unwrap();
+		caller.handle_timeout(later);
+		let _ = caller.poll_transmit(later, 0, 1, &mut buf).expect("media");
+		assert_eq!(buf[0] & 0x80, 0, "media");
+		media.push((from, Bytes::from(buf)));
+	}
+	let media = media.iter().cycle().take(MEASURED as usize).cloned().collect();
+	(hub, media, later)
+}
+
+/// Finding the connection each caller's media is for.
+#[bench(args = crowds(), setup = crowd, items = |_| MEASURED)]
+fn srt_route((hub, media, now): &mut (Hub, Vec<(SocketAddr, Bytes)>, Instant)) {
+	let mut reply = Vec::new();
+	for (from, datagram) in media {
+		assert!(hub.take(*now, *from, datagram.clone(), &mut reply));
+	}
 }
 
 fn main() {

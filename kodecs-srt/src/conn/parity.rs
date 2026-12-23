@@ -14,7 +14,11 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use super::{Connection, *};
 use crate::{
-	listener::{self, AccessControlResponse, MultiplexListener, NextInputContext},
+	access::CoreRejectReason,
+	listener::{
+		self, AccessControlResponse, MultiplexListener, NextInputContext,
+		accept::{Listener, ListenerEvent},
+	},
 	options::{KeySize, MediaDirection},
 	protocol::pending_connection::connect::{ConclusionStep, ConclusionWait, Connect, InductionStep, InductionWait},
 	settings::{ConnInitSettings, KeyMaterialRefreshSettings, KeySettings},
@@ -262,11 +266,15 @@ impl Dialed {
 	}
 }
 
-/// The listener's end of the session.
+/// The other end of the session: the listener's, or the caller's that [`calling`](Self::calling) is.
 pub(super) struct Peer {
 	listener: MultiplexListener,
+	/// Where the end under test sends from.
+	remote: SocketAddr,
+	calling: Option<Connect<ConclusionWait>>,
 	refuse: bool,
 	pub(super) connection: Option<DuplexConnection>,
+	/// Whether it ended its stream, or was refused.
 	closed: bool,
 }
 
@@ -274,16 +282,71 @@ impl Peer {
 	pub(super) fn new(now: Instant, settings: ConnInitSettings, refuse: bool, rng: &mut StdRng) -> Self {
 		Self {
 			listener: MultiplexListener::new(now, LISTENER.into(), settings, rng),
+			remote: CALLER.into(),
+			calling: None,
 			refuse,
 			connection: None,
 			closed: false,
 		}
 	}
 
+	/// A caller waiting for its conclusion's response, and the connection `listener` accepted it with.
+	pub(super) fn calling(
+		now: Instant,
+		settings: ConnInitSettings,
+		listener: &mut Listener,
+		rng: &mut StdRng,
+	) -> (Self, Connection) {
+		let connect = Connect::new(LISTENER.into(), CALLER.0.into(), settings.clone(), None, rng);
+		let (connect, (induction, _)) = connect.start();
+		let receive = |packet| Received::new(CALLER.into(), None, &serialize(&packet)[..]);
+		assert!(listener.handle(now, receive(induction)).is_none());
+		let mut buf = Vec::new();
+		let _ = listener.poll_transmit(&mut buf).expect("an induction is answered");
+		let answer = Packet::parse(&mut &buf[..], false).unwrap();
+		let InductionStep::Concluding(connect, (conclusion, _)) =
+			connect.handle_packet(Ok((answer, LISTENER.into())), now)
+		else {
+			panic!("the induction concludes");
+		};
+		let Some(ListenerEvent::Incoming(incoming)) = listener.handle(now, receive(conclusion)) else {
+			panic!("the caller asks");
+		};
+		let (_, connection) = listener.accept(now, incoming, None).unwrap();
+		let peer = Self {
+			remote: LISTENER.into(),
+			calling: Some(connect),
+			..Self::new(now, settings, false, rng)
+		};
+		(peer, connection)
+	}
+
+	/// Whether a caller has yet to hear whether it is connected.
+	pub(super) fn waits(&self) -> bool {
+		self.calling.is_some()
+	}
+
+	/// Whether a caller was refused.
+	pub(super) fn refused(&self) -> bool {
+		self.closed && self.connection.is_none()
+	}
+
 	pub(super) fn handle(&mut self, now: Instant, datagram: &[u8], out: &mut Vec<Packet>) {
 		let packet = Packet::parse(&mut &datagram[..], false).expect("the caller sends valid SRT");
 		if let Some(connection) = &mut self.connection {
-			connection.handle_packet_input(now, Ok((packet, CALLER.into())));
+			connection.handle_packet_input(now, Ok((packet, self.remote)));
+			return;
+		}
+		assert!(!self.closed, "a refused caller hears nothing more");
+		if let Some(connect) = self.calling.take() {
+			match connect.handle_packet(Ok((packet, self.remote)), now) {
+				ConclusionStep::Connected(connection) => self.connection = Some(DuplexConnection::new(connection)),
+				ConclusionStep::Rejected(reject) => {
+					assert_eq!(reject.reason(), CoreRejectReason::Close.into());
+					self.closed = true;
+				}
+				step => panic!("the first datagram answers the caller, not {step:?}"),
+			}
 			return;
 		}
 		let mut input = listener::Input::Packet(Ok((packet, CALLER.into())));

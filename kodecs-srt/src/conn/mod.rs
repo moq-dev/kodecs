@@ -15,7 +15,7 @@ use rand::CryptoRng;
 use crate::{
 	Instant,
 	access::RejectReason,
-	connection::{Close, ConnectionSettings, DuplexConnection, Offer},
+	connection::{Close, Connection as Opened, ConnectionSettings, DuplexConnection, Offer},
 	packet::{Packet, PacketParseError, ReceivePacketError},
 	protocol::pending_connection::HandshakeError,
 	statistics::SocketStatistics,
@@ -26,7 +26,8 @@ use dial::{Dialing, Step};
 /// The most bytes one UDP send carries over IPv4, however many datagrams share it.
 const MAX_TRANSMIT: usize = 65_507;
 
-/// One SRT connection, from its handshake to its close.
+/// One SRT connection, from its handshake to its close: a call [`dial`](Self::dial) makes, or one a
+/// [`Listener`](crate::Listener) accepts.
 ///
 /// It touches no socket or clock. After every call that takes input, send what
 /// [`poll_transmit`](Self::poll_transmit) returns and take what [`poll_recv`](Self::poll_recv)
@@ -110,9 +111,9 @@ enum State {
 /// connection takes it.
 #[derive(Debug)]
 pub struct Received {
-	remote: SocketAddr,
-	local: Option<IpAddr>,
-	packet: Result<Packet, PacketParseError>,
+	pub(crate) remote: SocketAddr,
+	pub(crate) local: Option<IpAddr>,
+	pub(crate) packet: Result<Packet, PacketParseError>,
 }
 
 impl Received {
@@ -251,6 +252,21 @@ impl Connection {
 			now,
 			offered: now,
 			connected: None,
+			closed: false,
+			aborted: false,
+		}
+	}
+
+	/// The listener's end of the call `opened` answers, which first sends the response from `local`.
+	pub(crate) fn accepted(now: Instant, local: Option<IpAddr>, mut opened: Opened) -> Self {
+		opened.handshake.defer_response();
+		Self {
+			remote: opened.settings.remote,
+			local,
+			connected: Some(Negotiated::new(&opened.settings)),
+			state: State::Open(Box::new(DuplexConnection::new(opened))),
+			now,
+			offered: now,
 			closed: false,
 			aborted: false,
 		}
@@ -453,6 +469,10 @@ impl Connection {
 
 	/// Stop now: tell the peer at once, and drop whatever either side has not delivered. Does
 	/// nothing once over.
+	///
+	/// A caller a [`Listener`](crate::Listener) accepted that has yet to be sent its response is
+	/// refused with [`CoreRejectReason::Close`](crate::access::CoreRejectReason::Close) instead, so
+	/// it never connects. That is sent once, so a caller that misses it waits out its own timeout.
 	pub fn abort(&mut self, now: Instant) {
 		let now = self.advance(now);
 		match &mut self.state {
@@ -481,6 +501,14 @@ impl Connection {
 		match &self.state {
 			State::Open(connection) => connection.snapshot(self.now.max(now)),
 			State::Dialing(_) | State::Ended(_) => SocketStatistics::default(),
+		}
+	}
+
+	/// Panics if the send or receive buffer escapes its own capacity or ordering.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		if let State::Open(connection) = &self.state {
+			connection.assert_bounded();
 		}
 	}
 

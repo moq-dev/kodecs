@@ -27,18 +27,22 @@ Decided 2026-12-22 (maintainer, `/quest-plan`):
 - ✅ Options shrink to what a driver needs (rejected: only what moq-srt sets; all
   of them, flattened).
 
-`Connection` landed as the caller's side. The children add the rest beside the old API,
-so each lands without a break and fixes to shared code keep reaching both. Once they
-land, build moq-srt on the new API with an untracked patch, fix what does not fit, then
-delete the old API here in one `!` release. That makes one migration for moq-srt instead
-of several.
+`Connection` and `Listener` landed beside the old API, sharing its code, so fixes reach
+both. Build moq-srt on them with an untracked patch, fix what does not fit, then delete
+the old API here in one `!` release. That makes one migration for moq-srt instead of
+several.
 
 - Move the tests, fuzz targets, klaw models, `examples/`, and `tests/interop.rs` to
   the new API. `connection/test.rs` and `listener/test.rs` hold most call sites.
-- `conn/parity.rs` compares the two APIs, so it goes with the old one, as do the old half
-  of `benches/connection.rs` and the `DuplexConnection` layer that only drivers of the old
-  API use. `Config` has no key refresh interval, so give the tests of our own rotation a
-  crate-private way to set one.
+- `conn/parity.rs` and `listener/accept/parity.rs` compare the two APIs, so they go with
+  the old one, as do the old halves of `benches/connection.rs`, `listener/model.rs`, and the
+  `srt_listener` fuzz target, and the `DuplexConnection` layer that only drivers of the old
+  API use. `conn/model.rs` and `conn/test.rs` use the `Peer` in `conn/parity.rs`, so it moves
+  to them.
+- `Listener` drives `MultiplexListener` underneath: fold the two together, which leaves
+  `Action`, `Input`, the statistics timer, and `ResponseDelay::Preparing` without a use.
+- `Config` has no key refresh interval, so give the tests of our own rotation a crate-private
+  way to set one.
 - `settings::KeySettings` becomes `Encryption`, `OptionsError` shrinks to what building a
   `Passphrase` or `KeySize` can return, and `Connection`'s `aborted` flag moves into the
   close cause.

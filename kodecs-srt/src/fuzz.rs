@@ -6,8 +6,8 @@
 //!
 //! - `srt_packet`: [`Packet::parse`], and a parsed packet reparses unchanged once serialized.
 //! - `srt_connection`: an open [`DuplexConnection`] that sends or receives media.
-//! - `srt_listener`: a [`MultiplexListener`] that accepts every stream, with the connections it
-//!   opens.
+//! - `srt_listener`: a [`MultiplexListener`] that accepts every stream, or a [`Listener`] whose
+//!   driver answers each caller as the input says, with the connections it opens.
 //! - `srt_caller`: a caller's [`Connect`] dialing a listener, with the connection it opens.
 //!
 //! The bodies live here rather than in `fuzz/fuzz_targets/` so the tests below replay them on
@@ -21,7 +21,8 @@ use std::{collections::HashMap, io::ErrorKind, mem, net::SocketAddr, ops::RangeI
 use bytes::Bytes;
 
 use crate::{
-	Instant,
+	AcceptError, Config, ConnectionId, Event, Instant, Listener, ListenerEvent, Received,
+	access::ServerRejectReason,
 	caller::{ConclusionStep, ConclusionWait, Connect, InductionStep, InductionWait},
 	connection::{Connection, ConnectionSettings, DuplexConnection},
 	listener::{AccessControlResponse, Action, Input, MultiplexListener, NextInputContext, SessionId},
@@ -62,6 +63,10 @@ pub const RECEIVE: u8 = 4;
 /// Bit 3 of a connection's or caller's flags byte: refuse odd-numbered retransmissions via
 /// [`DuplexConnection::next_packet_with`], exercising budget-gated repairs under hostile NAKs.
 pub const REFUSE_RETRANSMITS: u8 = 8;
+/// Bit 2 of a listener's flags byte: drive a [`Listener`] rather than the [`MultiplexListener`] it
+/// replaces. A record's port byte, past its address, then picks how the driver answers a caller it
+/// asks for: accept, reject, ignore, or drop.
+pub const ACCEPT: u8 = 4;
 /// The top bit of a caller's record port: its driver's retransmit timer fires before the
 /// datagram arrives.
 pub const RETRANSMIT: u8 = 0x80;
@@ -223,12 +228,15 @@ impl ConnectionRun {
 /// A peer's datagrams to a listener, from one of [`PEERS`] addresses, accepting every stream and
 /// handing what it delegates to the connections it opens.
 ///
-/// A flags byte ([`ENCRYPTED`] gives the listener a passphrase, [`ADAPT`]), then `records`.
-/// Returns whether it opened a connection.
+/// A flags byte ([`ENCRYPTED`] gives the listener a passphrase, [`ADAPT`], [`ACCEPT`]), then
+/// `records`. Returns whether it opened a connection.
 pub fn listener(data: &[u8]) -> bool {
 	let Some((&flags, input)) = data.split_first() else {
 		return false;
 	};
+	if flags & ACCEPT != 0 {
+		return accept(flags, input);
+	}
 	let settings = ConnInitSettings {
 		key_settings: (flags & ENCRYPTED != 0).then(key_settings),
 		..ConnInitSettings::default()
@@ -268,6 +276,71 @@ pub fn listener(data: &[u8]) -> bool {
 	opened
 }
 
+/// [`listener`] over a [`Listener`].
+fn accept(flags: u8, input: &[u8]) -> bool {
+	let mut now = start();
+	let mut listener = Listener::new(now, &Config::default(), &mut seeded());
+	let mut peers: HashMap<SocketAddr, Peer> = HashMap::new();
+	let mut connections: HashMap<ConnectionId, crate::Connection> = HashMap::new();
+	let mut opened = false;
+	let mut sent = Vec::new();
+	let check = |sent: &[u8]| wire(&Packet::parse(&mut &sent[..], false).expect("sent a packet that does not parse"));
+	for record in records(input) {
+		now = now.saturating_add(record.gap);
+		let from = SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(record.port) % PEERS));
+		let mut datagram = record.bytes.to_vec();
+		if flags & ADAPT != 0
+			&& let Some(peer) = peers.get(&from)
+		{
+			adapt(&mut datagram, peer.socket, peer.cookie);
+		}
+		match listener.handle(now, Received::new(from, None, &datagram[..])) {
+			Some(ListenerEvent::Incoming(incoming)) => {
+				assert_eq!(incoming.remote(), from);
+				match u16::from(record.port) / PEERS % 4 {
+					0 => match listener.accept(now, incoming, (flags & ENCRYPTED != 0).then(key_settings)) {
+						Ok((id, connection)) => {
+							opened = true;
+							assert!(connections.insert(id, connection).is_none(), "{id:?} opened twice");
+						}
+						Err(AcceptError::Refused(_)) => {}
+						Err(error) => panic!("{error}"),
+					},
+					1 => listener.reject(incoming, ServerRejectReason::Forbidden.into()),
+					2 => listener.ignore(incoming),
+					_ => drop(incoming),
+				}
+			}
+			Some(ListenerEvent::Connection(id, received)) => {
+				let connection = connections.get_mut(&id).expect("a packet for a removed connection");
+				connection.handle(now, received);
+			}
+			None => {}
+		}
+		listener.handle_timeout(now);
+		while let Some(transmit) = listener.poll_transmit(&mut sent) {
+			assert_eq!(transmit.remote, from, "answered someone else");
+			peers.entry(from).or_default().learn(&check(&sent));
+		}
+		connections.retain(|id, connection| {
+			connection.handle_timeout(now);
+			while let Some(transmit) = connection.poll_transmit(now, u64::MAX, 1, &mut sent) {
+				peers.entry(transmit.remote).or_default().learn(&check(&sent));
+			}
+			while connection.poll_recv(now).is_some() {}
+			connection.assert_bounded();
+			let closed = std::iter::from_fn(|| connection.poll_event()).any(|event| matches!(event, Event::Closed(_)));
+			if closed {
+				listener.remove(*id);
+			}
+			!closed
+		});
+		listener.inner.assert_bounded(now);
+		assert!(listener.poll_timeout().is_none_or(|at| at > now), "it spins");
+	}
+	opened
+}
+
 #[derive(Default)]
 struct Driver {
 	peers: HashMap<SocketAddr, Peer>,
@@ -281,6 +354,19 @@ struct Peer {
 	socket: Option<SocketId>,
 }
 
+impl Peer {
+	/// Take what a caller learns from the listener's handshake responses.
+	fn learn(&mut self, bytes: &[u8]) {
+		if bytes.len() >= 48 && bytes[..2] == [0x80, 0] {
+			match bytes[36..40] {
+				[0, 0, 0, 1] => self.cookie = Some(bytes[44..48].try_into().unwrap()),
+				[0xff, 0xff, 0xff, 0xff] => self.socket = Some(socket_id(&bytes[40..44])),
+				_ => {}
+			}
+		}
+	}
+}
+
 /// Hand `input` to the listener and carry out every action it asks for, as a driver would,
 /// adding every packet it sends to `sent`.
 fn handle(listener: &mut MultiplexListener, driver: &mut Driver, now: Instant, input: Input, sent: &mut Vec<Packet>) {
@@ -290,16 +376,7 @@ fn handle(listener: &mut MultiplexListener, driver: &mut Driver, now: Instant, i
 		let next = NextInputContext::for_action(&action);
 		let result = match action {
 			Action::SendPacket((packet, to)) => {
-				let peer = driver.peers.entry(to).or_default();
-				let bytes = wire(&packet);
-				// What a caller learns from the listener's handshake responses.
-				if bytes.len() >= 48 && bytes[..2] == [0x80, 0] {
-					match bytes[36..40] {
-						[0, 0, 0, 1] => peer.cookie = Some(bytes[44..48].try_into().unwrap()),
-						[0xff, 0xff, 0xff, 0xff] => peer.socket = Some(socket_id(&bytes[40..44])),
-						_ => {}
-					}
-				}
+				driver.peers.entry(to).or_default().learn(&wire(&packet));
 				sent.push(packet);
 				Ok(())
 			}
@@ -823,10 +900,14 @@ pub fn seeds() -> Vec<Seed> {
 			});
 		}
 
-		for (port, target) in [(0, "srt_listener"), (1, "srt_caller")] {
+		for (port, target, flags) in [
+			(0, "srt_listener", flags | ADAPT),
+			(0, "srt_listener", flags | ADAPT | ACCEPT),
+			(1, "srt_caller", flags | ADAPT),
+		] {
 			seeds.push(Seed {
 				target,
-				data: capture_side(flags | ADAPT, capture, port),
+				data: capture_side(flags, capture, port),
 			});
 		}
 

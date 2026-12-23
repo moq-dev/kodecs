@@ -1381,6 +1381,18 @@ impl Display for ServerRejectReason {
 }
 
 impl HandshakeControlInfo {
+	/// The refusal, for `reason`, that answers in place of this response or to this request.
+	///
+	/// It carries no extensions, as libsrt's doesn't, so it holds no keys and nothing of a size the
+	/// caller chose.
+	pub(crate) fn into_rejection(mut self, reason: RejectReason) -> Self {
+		self.shake_type = ShakeType::Rejection(reason);
+		if let HandshakeVsInfo::V5(info) = &mut self.info {
+			*info = HsV5Info::default();
+		}
+		self
+	}
+
 	fn serialized_size(&self) -> usize {
 		// Eight words of version, flags, and the like, then the 16-byte peer address.
 		const FIXED: usize = 8 * 4 + 16;

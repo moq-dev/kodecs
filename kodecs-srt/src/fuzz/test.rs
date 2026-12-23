@@ -101,7 +101,7 @@ fn regressions() {
 	let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
 		.join("fuzz/regressions");
 
-	for (name, target) in TARGETS {
+	for &(name, target) in TARGETS {
 		let dir = root.join(name);
 		// Skip only a missing directory, so an unreadable one fails instead of passing empty.
 		if !dir.try_exists().expect("could not check the regression directory") {
@@ -110,8 +110,12 @@ fn regressions() {
 		let entries = std::fs::read_dir(&dir).expect("could not read the regression directory");
 		for entry in entries {
 			let path = entry.expect("could not read the regression directory").path();
-			let data = std::fs::read(&path).expect("could not read a regression input");
+			let mut data = std::fs::read(&path).expect("could not read a regression input");
 			target(&data);
+			if name == "srt_listener" {
+				data[0] ^= ACCEPT;
+				target(&data);
+			}
 		}
 	}
 }

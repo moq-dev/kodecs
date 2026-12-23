@@ -1,3 +1,4 @@
+pub(crate) mod accept;
 mod input;
 mod session;
 mod statistics;
@@ -50,9 +51,9 @@ const REFUSALS: usize = u16::MAX as usize * CALLERS_PER_ADDRESS;
 /// Every session is dropped once its peer has been silent for the peer idle timeout, so the
 /// session table is bounded by the callers that answer, not by the packets anyone sends.
 /// A caller the driver accepts is remembered until its cookie expires, and one waiting for an
-/// answer until it gets one or goes silent, so the driver bounds both by whom it refuses. Only
-/// the most recent refused callers are remembered, about 130,000: an older one that concludes
-/// again is asked about again.
+/// answer until it gets one or the peer idle timeout passes, after which it is asked about again,
+/// so the driver bounds both by whom it refuses. Only the most recent refused callers are
+/// remembered, about 130,000: an older one that concludes again is asked about again.
 ///
 /// Each caller at an address gets its own session, as in libsrt: a conclusion reaches the
 /// session its caller's socket id and initial sequence number opened, and every other packet
@@ -66,7 +67,8 @@ const REFUSALS: usize = u16::MAX as usize * CALLERS_PER_ADDRESS;
 #[derive(Debug)]
 pub struct MultiplexListener {
 	start_time: Instant,
-	local_address: SocketAddr,
+	/// For the log, if the driver says.
+	local_address: Option<SocketAddr>,
 	settings: ConnInitSettings,
 	/// The socket id induction responses carry.
 	socket_id: SocketId,
@@ -166,12 +168,16 @@ impl Slot {
 		matches!(self, Self::Retired { until, .. } if now < *until)
 	}
 
-	/// When a session's peer has been silent for `idle`, or a retired caller's cookies expire.
+	/// When a session's peer has been silent for `idle`, or has waited that long for an answer however
+	/// often it asks, or a retired caller's cookies expire.
 	fn deadline(&self, idle: Duration) -> Instant {
 		#[cfg(test)]
 		test::VISITS.set(test::VISITS.get() + 1);
 		match self {
-			Self::Live(session) => session.last_seen.saturating_add(idle),
+			Self::Live(session) => {
+				let since = session.state.waiting_since().unwrap_or(session.last_seen);
+				since.saturating_add(idle)
+			}
 			Self::Retired { until, .. } => *until,
 		}
 	}
@@ -195,6 +201,15 @@ impl MultiplexListener {
 	pub fn new(
 		now: Instant,
 		local_address: SocketAddr,
+		settings: ConnInitSettings,
+		rng: &mut (impl CryptoRng + ?Sized),
+	) -> Self {
+		Self::with_address(now, Some(local_address), settings, rng)
+	}
+
+	fn with_address(
+		now: Instant,
+		local_address: Option<SocketAddr>,
 		settings: ConnInitSettings,
 		rng: &mut (impl CryptoRng + ?Sized),
 	) -> Self {
@@ -236,7 +251,7 @@ impl MultiplexListener {
 		}
 	}
 
-	fn handle_packet(&mut self, now: Instant, packet: (Packet, SocketAddr)) -> Action<'_> {
+	fn handle_packet(&mut self, now: Instant, packet: (Packet, SocketAddr)) -> Action<'static> {
 		self.stats.rx_packets += 1;
 		let from = packet.1;
 		self.expire(from, now);
@@ -372,7 +387,7 @@ impl MultiplexListener {
 							"{from}'s refusal is never forgotten"
 						);
 						assert!(
-							session.last_seen <= now && now - session.last_seen < self.settings.peer_idle_timeout,
+							session.last_seen <= now && now < slot.deadline(self.settings.peer_idle_timeout),
 							"{from}'s session outlived its idle timeout, last seen at {:?}",
 							session.last_seen
 						);
@@ -422,10 +437,12 @@ impl MultiplexListener {
 	/// deadline was set wakes the driver once at the old one, which moves it.
 	pub fn next_timer(&self, now: Instant) -> Instant {
 		let stats = self.stats_timer.next_instant();
-		self.deadlines
-			.first()
-			.map_or(stats, |(wake, _)| stats.min(*wake))
-			.max(now)
+		self.next_deadline().map_or(stats, |wake| stats.min(wake)).max(now)
+	}
+
+	/// When the listener next checks on a caller it remembers.
+	fn next_deadline(&self) -> Option<Instant> {
+		self.deadlines.first().map(|(wake, _)| *wake)
 	}
 
 	/// The cookie bucket `now` falls in.
@@ -546,7 +563,7 @@ impl MultiplexListener {
 		now: Instant,
 		session_id: SessionId,
 		response: AccessControlResponse,
-	) -> Action<'_> {
+	) -> Action<'static> {
 		match self.session(session_id, now) {
 			Some(session) => {
 				let asked = session.state.is_pending();
@@ -562,16 +579,19 @@ impl MultiplexListener {
 		}
 	}
 
-	fn handle_timer(&mut self, now: Instant) -> Action<'_> {
-		// A peer silent this long is gone, whatever state its session is in; an open
-		// connection closes itself on the same timeout.
-		while self.deadlines.first().is_some_and(|(wake, _)| *wake <= now)
+	/// End every session whose peer is gone: one silent this long is, whatever state its session is
+	/// in. An open connection closes itself on the same timeout.
+	fn expire_due(&mut self, now: Instant) {
+		while self.next_deadline().is_some_and(|wake| wake <= now)
 			&& let Some((_, from)) = self.deadlines.pop_first()
 		{
 			// Arms the address again, past `now`, if it still holds a caller.
 			self.expire(from, now);
 		}
+	}
 
+	fn handle_timer(&mut self, now: Instant) -> Action<'_> {
+		self.expire_due(now);
 		if self.stats_timer.check_expired(now).is_some() {
 			Action::UpdateStatistics(&self.stats)
 		} else {
@@ -641,7 +661,7 @@ impl MultiplexListener {
 	fn debug(&self, now: Instant, tag: &str, detail: &impl Debug) {
 		tracing::debug!(
 			elapsed = ?TimeSpan::from_interval(self.start_time, now),
-			local = %self.local_address,
+			local = self.local_address.map(tracing::field::display),
 			reason = tag,
 			"{detail:?}"
 		);
@@ -650,7 +670,7 @@ impl MultiplexListener {
 	fn warn(&self, now: Instant, tag: &str, detail: &impl Debug) {
 		tracing::warn!(
 			elapsed = ?TimeSpan::from_interval(self.start_time, now),
-			local = %self.local_address,
+			local = self.local_address.map(tracing::field::display),
 			reason = tag,
 			"{detail:?}"
 		);

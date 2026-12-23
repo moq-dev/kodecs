@@ -852,7 +852,10 @@ fn remembered(listener: &MultiplexListener) -> Everyone {
 		generation: slot.generation(),
 		caller: slot.caller(),
 		live: match slot {
-			Slot::Live(session) => Some((session.last_seen, session.state.retires())),
+			Slot::Live(session) => {
+				let since = session.state.waiting_since().unwrap_or(session.last_seen);
+				Some((since, session.state.retires()))
+			}
 			Slot::Retired { .. } => None,
 		},
 		until: match slot {

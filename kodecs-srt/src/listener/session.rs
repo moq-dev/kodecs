@@ -47,6 +47,14 @@ impl SessionState {
 		}
 	}
 
+	/// When the caller began waiting for an answer, if it still does.
+	pub(super) fn waiting_since(&self) -> Option<Instant> {
+		match self {
+			Self::AccessControlWait(listen) => Some(listen.arrived()),
+			_ => None,
+		}
+	}
+
 	pub(super) fn is_pending(&self) -> bool {
 		matches!(self, Self::AccessControlWait(_))
 	}
