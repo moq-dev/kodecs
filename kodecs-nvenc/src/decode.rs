@@ -32,6 +32,12 @@ pub use pool::Pool;
 use caps::Coded;
 use state::{Failure, State};
 
+/// Widen to C's `unsigned long`, which is 64 bits on Linux and 32 on Windows, where clippy rejects
+/// `into` as a conversion to the same type.
+fn ulong(value: u32) -> c_ulong {
+	value as c_ulong
+}
+
 /// A failed decode.
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
@@ -245,7 +251,7 @@ impl Decoder {
 		// moves any but a presentation time onto another picture.
 		let mut packet = CUVIDSOURCEDATAPACKET {
 			// Without it the parser waits for the next access unit to know this one ended.
-			flags: CUvideopacketflags::CUVID_PKT_ENDOFPICTURE.0.into(),
+			flags: ulong(CUvideopacketflags::CUVID_PKT_ENDOFPICTURE.0),
 			payload_size,
 			payload: access_unit.as_ptr(),
 			timestamp: 0,
@@ -267,7 +273,7 @@ impl Decoder {
 	/// [`Error::Ended`] when the decoder cannot take new input.
 	pub fn flush(&mut self) -> Result<(), Error> {
 		let mut packet = CUVIDSOURCEDATAPACKET {
-			flags: CUvideopacketflags::CUVID_PKT_ENDOFSTREAM.0.into(),
+			flags: ulong(CUvideopacketflags::CUVID_PKT_ENDOFSTREAM.0),
 			payload_size: 0,
 			payload: ptr::null(),
 			timestamp: 0,

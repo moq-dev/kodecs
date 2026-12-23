@@ -3,7 +3,7 @@
 use core::ffi::{c_int, c_short, c_uint, c_ulong};
 use std::{ptr, sync::Arc};
 
-use super::{Codec, Error};
+use super::{ulong, Codec, Error};
 use crate::{
 	cuda::{self, check, Buffers, Device, Size, Stream},
 	cuvid,
@@ -139,19 +139,19 @@ impl Hardware {
 		let Geometry { coded, crop, target } = geometry;
 		let output = geometry.output();
 		let mut info = CUVIDDECODECREATEINFO {
-			ulWidth: coded.width.into(),
-			ulHeight: coded.height.into(),
+			ulWidth: ulong(coded.width),
+			ulHeight: ulong(coded.height),
 			ulNumDecodeSurfaces: surfaces as c_ulong,
 			CodecType: mode.codec.raw(),
 			ChromaFormat: cudaVideoChromaFormat::cudaVideoChromaFormat_420,
-			ulCreationFlags: cudaVideoCreateFlags::cudaVideoCreate_PreferCUVID.0.into(),
+			ulCreationFlags: ulong(cudaVideoCreateFlags::cudaVideoCreate_PreferCUVID.0),
 			bitDepthMinus8: 0,
-			ulMaxWidth: max.width.into(),
-			ulMaxHeight: max.height.into(),
+			ulMaxWidth: ulong(max.width),
+			ulMaxHeight: ulong(max.height),
 			OutputFormat: cudaVideoSurfaceFormat::cudaVideoSurfaceFormat_NV12,
 			DeinterlaceMode: mode.deinterlace,
-			ulTargetWidth: output.width.into(),
-			ulTargetHeight: output.height.into(),
+			ulTargetWidth: ulong(output.width),
+			ulTargetHeight: ulong(output.height),
 			// Each picture is unmapped before the next is mapped, so a second surface leaves the
 			// hardware one to write meanwhile.
 			ulNumOutputSurfaces: 2,

@@ -8,6 +8,7 @@ use std::{
 	sync::Arc,
 };
 
+use super::ulong;
 use crate::{
 	cuda::{lock, mock::Mock, Size},
 	cuvid::{Api, Status},
@@ -190,7 +191,7 @@ unsafe extern "C" fn parse_video_data(parser: CUvideoparser, packet: *mut CUVIDS
 			let payload = std::slice::from_raw_parts(packet.payload, packet.payload_size as usize);
 			std::hint::black_box(payload.to_vec());
 		}
-		packet.flags & u64::from(CUvideopacketflags::CUVID_PKT_ENDOFSTREAM.0) != 0
+		packet.flags & ulong(CUvideopacketflags::CUVID_PKT_ENDOFSTREAM.0) != 0
 	};
 	let (status, params, events) = driver(|driver| {
 		let status = driver.call(if end { "end" } else { "parse" });
@@ -302,6 +303,7 @@ unsafe extern "C" fn create_decoder(decoder: *mut CUvideodecoder, info: *mut CUV
 				*decoder = std::ptr::without_provenance_mut(handle);
 			}
 			let info = driver.created.last().unwrap();
+			#[cfg_attr(windows, expect(clippy::unnecessary_cast, reason = "`c_ulong` is `u32` on Windows"))]
 			let target = Size::new(info.ulTargetWidth as u32, info.ulTargetHeight as u32);
 			let object = Object {
 				target,
