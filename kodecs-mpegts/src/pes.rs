@@ -1,5 +1,5 @@
 //! Shared program budget and packetized elementary stream assembly.
-use crate::clock::{Placement, Span};
+use crate::clock::{ProgramClock, Span};
 use crate::error::{bail, ensure};
 use crate::health::Continuation;
 use crate::packet::SectionReassembler;
@@ -313,12 +313,12 @@ impl Sections {
 			retained: Retained::new(staging),
 		}
 	}
-	/// Pending section's placement, for bracketing a partial section.
+	/// The pending section's placement, to [place](Span::place) with the program's others.
 	pub fn span(&mut self) -> Option<&mut Span> {
 		self.reader.span.as_mut()
 	}
 	/// Consume the packet at input offset `at`, judged `continuation`, transferring reservations
-	/// into all the sections it completes.
+	/// into all the sections it completes. `clock` places them, for a program with one.
 	#[expect(
 		clippy::arithmetic_side_effects,
 		reason = "a single packet can complete at most one carried section and 184 new bytes"
@@ -328,10 +328,10 @@ impl Sections {
 		pkt: &[u8; 188],
 		continuation: Continuation,
 		at: u64,
-		placement: &Placement,
+		clock: Option<&ProgramClock>,
 	) -> Result<Vec<Section>> {
 		let mut out = Vec::new();
-		self.reader.push_at(pkt, continuation, Some((at, placement)), &mut out);
+		self.reader.push_at(pkt, continuation, Some((at, clock)), &mut out);
 		let partial = self.reader.acc.len();
 		let bytes = out.iter().map(|(_, data)| data.len()).sum::<usize>() + partial;
 		if let Err(error) = self.retained.resize(bytes, out.len() + usize::from(partial != 0)) {

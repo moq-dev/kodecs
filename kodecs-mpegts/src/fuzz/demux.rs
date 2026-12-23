@@ -9,15 +9,11 @@ use std::time::Instant;
 
 use super::usage::{Cap, measure};
 use super::{CAPTURES, Trace, build, chunks};
-use crate::clock::{Placement, splice};
 use crate::demux::{Demux, Unclaimed};
-use crate::health::{At, Continuation, Health};
-use crate::packet::{
-	Framer, Listing, PACKET_SIZE, Payload, SectionReassembler, StreamType, TsPacket, adaptation_valid,
-	discontinuity_indicator, payload, select,
-};
+use crate::health::Continuation;
+use crate::packet::{Framer, Listing, PACKET_SIZE, Payload, StreamType, TsPacket, adaptation_valid, payload, select};
 use crate::pes::{Carriage, Header, Pes, STAGING_BYTES_MAX, STAGING_UNITS_MAX, Sections, Staging};
-use crate::psi::{PMT_TABLE_ID, Pat, PatUpdate, Pmt, crc_ok};
+use crate::psi::{Pat, PatUpdate, Pmt};
 use crate::video::{Assembly, Codec};
 use crate::{Error, Pid};
 
@@ -30,41 +26,30 @@ const STREAMED: u8 = 4;
 pub(super) struct Program {
 	pub(super) number: Option<u16>,
 	pub(super) identity: Option<(u16, u16)>,
-	pub(super) pmt: Option<(Pid, SectionReassembler)>,
+	pub(super) pmt_pid: Option<Pid>,
 	pub(super) pcr_pid: Option<Pid>,
 	pub(super) listed: HashMap<Pid, Listing>,
 }
 
 impl Program {
-	/// Follow `pat`, returning whether the program moved to another PMT PID.
-	pub(super) fn pat(&mut self, pat: &Pat) -> bool {
+	/// Follow `pat`.
+	pub(super) fn pat(&mut self, pat: &Pat) {
 		let entry = match select(self.number, pat) {
 			Ok(Some((entry, _))) => entry,
 			Err(Error::MultiplePrograms { programs }) => match select(Some(programs[0]), pat) {
 				Ok(Some((entry, _))) => entry,
-				_ => return false,
+				_ => return,
 			},
-			_ => return false,
+			_ => return,
 		};
 		self.number = Some(entry.program_number);
 		self.identity = Some((pat.transport_stream_id, entry.program_number));
-		if self.pmt.as_ref().is_some_and(|(pid, _)| *pid == entry.pmt_pid) {
-			return false;
-		}
-		self.pmt = Some((entry.pmt_pid, SectionReassembler::default()));
-		true
+		self.pmt_pid = Some(entry.pmt_pid);
 	}
 
-	/// The PMT `pkt`, judged `continuation`, completed, if it is on the program's PMT PID.
-	pub(super) fn table(&mut self, pid: Pid, pkt: &TsPacket, continuation: Continuation) -> Option<Pmt> {
-		let (_, reader) = self.pmt.as_mut().filter(|(pmt, _)| *pmt == pid)?;
-		let mut sections = Vec::new();
-		reader.push(pkt, continuation, &mut sections);
-		sections
-			.iter()
-			.filter(|section| section[0] == PMT_TABLE_ID && crc_ok(section))
-			.filter_map(|section| Pmt::parse(section))
-			.rfind(|pmt| pmt.matches(self.number))
+	/// The program's PMT `packet` completed, if any.
+	pub(super) fn table<'a>(&self, packet: &crate::demux::Packet<'a>) -> Option<&'a Pmt> {
+		(packet.pmts.iter()).rfind(|pmt| self.pmt_pid == Some(packet.pid) && pmt.matches(self.number))
 	}
 }
 
@@ -144,10 +129,10 @@ enum Stream {
 struct Import {
 	flags: u8,
 	program: Program,
-	placement: Placement,
 	staging: Arc<Staging>,
 	streams: HashMap<Pid, Stream>,
-	health: Health,
+	/// Streams that started a PES with a PTS, for the demux to time.
+	presented: Vec<Pid>,
 	unclaimed: Unclaimed,
 	trace: Trace,
 }
@@ -178,8 +163,6 @@ impl Import {
 		}
 		let mut pids: Vec<_> = self.program.listed.keys().copied().collect();
 		pids.sort_unstable();
-		self.health.pcr_pid(pmt.pcr_pid);
-		self.health.pmt_streams(&pids);
 		self.trace.event((pids, pmt));
 	}
 
@@ -224,44 +207,26 @@ impl Import {
 			self.trace.bytes(section);
 			self.trace.event(crate::si::identity(section));
 		}
-		let carried = packet.pcrs.get(&pid).filter(|pcr| pcr.count == packet.count);
-		self.trace.event(carried.map(|pcr| (pcr.at, pcr.raw)));
-		self.health.packet(
-			pkt,
-			packet.continuation,
-			At {
-				count: packet.count,
-				arrival: packet.arrival,
-			},
-		);
+		self.trace.event(packet.pcr.map(|pcr| (pcr.at, pcr.raw)));
+		self.trace.event(packet.pmts);
 
-		if let Some(PatUpdate::Changed(pat)) = &packet.pat
-			&& self.program.pat(pat)
-		{
-			let pmt: Vec<_> = self.program.pmt.iter().map(|(pid, _)| *pid).collect();
-			self.health.pmt_pids(&pmt, self.health.now());
+		if let Some(PatUpdate::Changed(pat)) = &packet.pat {
+			self.program.pat(pat);
 		}
-		if let Some(pmt) = self.program.table(pid, pkt, packet.continuation) {
-			self.revise(&pmt);
+		if let Some(pmt) = self.program.table(packet) {
+			self.revise(pmt);
 		}
+		let clock = self.program.pcr_pid.and_then(|pid| packet.clock(pid));
 		if self.program.pcr_pid == Some(pid)
-			&& let Some(pcr) = carried
+			&& let Some(clock) = clock
 		{
-			let step = |last: crate::clock::Sample| {
-				(pcr.raw + crate::mux_rate::PCR_WRAP - last.ticks % crate::mux_rate::PCR_WRAP)
-					% crate::mux_rate::PCR_WRAP
-			};
-			if let Some(last) = self.placement.last()
-				&& splice(step(last), discontinuity_indicator(pkt))
-			{
-				self.placement.reset();
-			}
-			let sample = self.placement.pcr(pcr.raw, pcr.at);
+			self.trace
+				.event((clock.elapsed(), clock.at(packet.count), clock.rate()));
 			for stream in self.streams.values_mut() {
 				if let Stream::Sections(sections) = stream
 					&& let Some(span) = sections.span()
 				{
-					span.bracket(self.placement.generation(), sample);
+					span.place(clock);
 				}
 			}
 		}
@@ -270,13 +235,13 @@ impl Import {
 		match self.streams.get_mut(&pid) {
 			None => {
 				let claimed = self.program.pcr_pid == Some(pid)
-					|| self.program.pmt.as_ref().is_some_and(|(pmt, _)| *pmt == pid)
+					|| self.program.pmt_pid == Some(pid)
 					|| Unclaimed::fixed(pid, self.flags & SI != 0);
 				if !claimed {
 					self.unclaimed.packet(pid);
 				}
 			}
-			Some(Stream::Sections(sections)) => match sections.push(pkt, packet.continuation, at, &self.placement) {
+			Some(Stream::Sections(sections)) => match sections.push(pkt, packet.continuation, at, clock) {
 				Ok(sections) => {
 					for section in sections {
 						assert!(crate::si::is_complete_section(section.data()));
@@ -287,12 +252,13 @@ impl Import {
 				Err(err) => self.trace.event(err),
 			},
 			Some(Stream::Pes(route)) => {
-				let span = self.placement.span(at);
+				let span = clock.and_then(|clock| clock.span(at));
 				for pes in route
 					.packet(pkt, packet.continuation, &self.staging, span, whole)
 					.into_iter()
 					.flatten()
 				{
+					self.presented.extend(pes.pts.map(|_| pid));
 					Self::pes(&mut self.trace, pid, pes);
 				}
 			}
@@ -305,6 +271,7 @@ impl Import {
 					.into_iter()
 					.flatten()
 				{
+					self.presented.extend(pes.pts.map(|_| pid));
 					Self::video(&mut self.trace, assembly, *codec, Some(pes), false);
 				}
 				if self.flags & STREAMED != 0
@@ -337,9 +304,8 @@ impl Import {
 			}
 		}
 		assert_eq!(self.staging.usage(), (0, 0), "staging outlives what it was charged for");
-		self.health.flush();
-		self.trace.event((demux.errors(), demux.pat_crc_error()));
-		self.trace.event((self.health.errors(), self.unclaimed.dropped()));
+		self.trace.event((demux.errors(), demux.crc_errors()));
+		self.trace.event(self.unclaimed.dropped());
 		self.trace.finish()
 	}
 }
@@ -350,10 +316,9 @@ fn import(flags: u8, split: u8, data: &[u8]) -> ((u64, u64), u64) {
 	let mut import = Import {
 		flags,
 		program: Program::default(),
-		placement: Placement::default(),
 		staging: Arc::default(),
 		streams: HashMap::new(),
-		health: Health::default(),
+		presented: Vec::new(),
 		unclaimed: Unclaimed::default(),
 		trace: Trace::default(),
 	};
@@ -369,6 +334,9 @@ fn import(flags: u8, split: u8, data: &[u8]) -> ((u64, u64), u64) {
 			end = at + PACKET_SIZE;
 			packets += 1;
 			import.packet(&packet);
+			for pid in import.presented.drain(..) {
+				demux.pts(pid);
+			}
 		}
 		demux.drain();
 		assert!(demux.held() <= PACKET_SIZE, "a drained demux holds {}", demux.held());

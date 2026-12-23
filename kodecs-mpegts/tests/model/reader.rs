@@ -8,19 +8,18 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use kodecs_mpegts::Pid;
-use kodecs_mpegts::clock::{Liveness, PCR_OFFSET, Placement, PtsUnwrap, Span};
+use kodecs_mpegts::clock::{PCR_OFFSET, PtsUnwrap, Span};
 use kodecs_mpegts::demux::Demux;
 use kodecs_mpegts::descriptor::Descriptor;
 use kodecs_mpegts::health::{Continuation, Totals};
-use kodecs_mpegts::mux_rate::Meter;
-use kodecs_mpegts::packet::{Listing, SectionReassembler, StreamType, TsPacket, VersionNumber, select};
+use kodecs_mpegts::packet::{Listing, StreamType, TsPacket, VersionNumber, select};
 use kodecs_mpegts::pes::{Header, Staging};
 use kodecs_mpegts::psi::{Association, Es, Pat, PatUpdate, Pmt, crc_ok, encode_pat, encode_pmt};
 use kodecs_mpegts::step::{Routes, Step, Steps, Verdict};
 use kodecs_mpegts::write::NULL_PACKET;
 use proptest::prelude::*;
 
-use crate::wire::{PCR_HZ, PCR_WRAP, payload, pcr, pid, section, starts};
+use crate::wire::{PCR_HZ, PCR_WRAP, payload, pid, section, starts};
 
 const CLOCK: u16 = 0x1ff;
 const SDT: u16 = 0x11;
@@ -403,10 +402,11 @@ enum Read {
 	Packet(Continuation),
 	Pcr {
 		line: Line,
-		/// The clock where this PCR sits.
-		ticks: u64,
-		/// The program's running time.
-		now: Option<u64>,
+		/// The clock where this PCR sits, once a second one says how fast it runs.
+		ticks: Option<u64>,
+		/// The program's running time, and how many times its clock has changed PID.
+		now: u64,
+		moves: u64,
 	},
 	Decode {
 		on: Pid,
@@ -431,12 +431,11 @@ enum Read {
 struct Program {
 	demux: Demux,
 	steps: Steps,
-	pmt: Option<(Pid, SectionReassembler)>,
+	pmt_pid: Option<Pid>,
 	listed: HashMap<Pid, Listing>,
 	clock: Option<Pid>,
-	liveness: Liveness,
-	placement: Placement,
-	meter: Meter,
+	rate: Option<u64>,
+	moves: u64,
 	/// The PES headers begun, and where.
 	headers: HashMap<Pid, (u64, Header)>,
 	/// Each route's timestamps, and which route on its PID it is.
@@ -454,6 +453,8 @@ struct Reader {
 	/// The input offset this identity starts at, and the bytes pushed so far.
 	base: u64,
 	pushed: u64,
+	/// When it all arrives: the source's own clock is what is read.
+	now: Instant,
 	/// What was read, by the input offset it was read at.
 	reads: Vec<(u64, Read)>,
 	holding: bool,
@@ -464,12 +465,11 @@ impl Program {
 		Self {
 			demux: Demux::new(true),
 			steps: Steps::default(),
-			pmt: None,
+			pmt_pid: None,
 			listed: HashMap::new(),
 			clock: None,
-			liveness: Liveness::default(),
-			placement: Placement::default(),
-			meter: Meter::default(),
+			rate: None,
+			moves: 0,
 			headers: HashMap::new(),
 			routes: HashMap::new(),
 			routed: 0,
@@ -478,19 +478,20 @@ impl Program {
 		}
 	}
 
-	/// End the timebase. Returns the PES it placed or could not.
+	/// The program leaves its clock. Returns the PES it placed or could not.
 	fn settle(&mut self) -> Vec<(u64, Span)> {
-		for (_, span) in &mut self.spans {
-			span.settle(&self.placement);
+		if let Some(clock) = self.clock.and_then(|pid| self.demux.clock(pid)) {
+			for (_, span) in &mut self.spans {
+				span.settle(clock);
+			}
 		}
-		self.placement.reset();
 		std::mem::take(&mut self.spans)
 	}
 
 	/// Follow a PMT.
 	fn describe(&mut self, pmt: &Pmt) -> Vec<(u64, Span)> {
 		let listed = Listing::table(pmt);
-		self.steps.revise(&self.listed, &listed, pmt.pcr_pid);
+		self.steps.revise(&self.listed, &listed);
 		let old = std::mem::replace(&mut self.listed, listed);
 		for (pid, listing) in &old {
 			if self.listed.get(pid) != Some(listing) {
@@ -502,10 +503,10 @@ impl Program {
 		if self.clock == pmt.pcr_pid {
 			return Vec::new();
 		}
+		let spans = self.settle();
 		self.clock = pmt.pcr_pid;
-		self.liveness.discontinuity();
-		self.meter.discontinuity();
-		self.settle()
+		self.moves += 1;
+		spans
 	}
 }
 
@@ -525,7 +526,7 @@ impl Reader {
 
 	fn push(&mut self, chunk: &[u8]) {
 		self.pushed += chunk.len() as u64;
-		self.program.demux.push(chunk, Instant::now().into());
+		self.program.demux.push(chunk, self.now.into());
 		self.route();
 	}
 
@@ -537,8 +538,7 @@ impl Reader {
 			let timed = |pid: Pid| listed.contains_key(&pid);
 			let mut routes = Routes::new(listed, &timed);
 			routes.pcr_pid = program.clock;
-			routes.now = program.liveness.now();
-			routes.pmt = program.pmt.as_ref();
+			routes.pmt_pid = program.pmt_pid;
 			match program.steps.judge(&program.demux, &routes) {
 				Verdict::Route => {}
 				Verdict::Hold => {
@@ -576,14 +576,14 @@ impl Reader {
 		let Some(packet) = program.demux.next() else {
 			return false;
 		};
-		let (at, on, count, continuation) = (packet.offset, packet.pid, packet.count, packet.continuation);
+		let (at, on, continuation) = (packet.offset, packet.pid, packet.continuation);
 		let pkt = *packet.pkt;
+		let pcr = packet.pcr.map(|pcr| pcr.at);
+		let pmts = packet.pmts.to_vec();
 		let sections = packet.sections.to_vec();
 		if let Some(PatUpdate::Changed(pat)) = packet.pat {
 			let (entry, _) = select(None, &pat).unwrap().expect("the PAT lists a program");
-			if program.pmt.as_ref().is_none_or(|(pid, _)| *pid != entry.pmt_pid) {
-				program.pmt = Some((entry.pmt_pid, SectionReassembler::default()));
-			}
+			program.pmt_pid = Some(entry.pmt_pid);
 		}
 		self.read(at, Read::Packet(continuation));
 		for section in sections {
@@ -593,42 +593,49 @@ impl Reader {
 			return true;
 		}
 		if self.program.clock == Some(on) {
-			self.clock(at, count, &pkt);
+			self.clock(at, on, pcr);
 		}
 		self.payload(at, on, continuation, &pkt);
-		self.describe(at, on, continuation, &pkt);
+		for pmt in pmts {
+			let spans = self.program.describe(&pmt);
+			self.place(spans);
+			self.read(at, Read::Table(pmt));
+		}
 		true
 	}
 
-	fn clock(&mut self, at: u64, count: u64, pkt: &TsPacket) {
+	/// A packet on the program's clock, with where its PCR sits if it carries one.
+	fn clock(&mut self, at: u64, on: Pid, pcr: Option<u64>) {
 		let program = &mut self.program;
-		if kodecs_mpegts::packet::discontinuity_indicator(pkt) {
-			program.liveness.discontinuity();
-			program.meter.discontinuity();
-			let spans = program.settle();
-			self.place(spans);
-		}
-		let Some(raw) = pcr(pkt) else {
+		let Some(clock) = program.demux.clock(on) else {
 			return;
 		};
-		if self.program.placement.rewinds(raw) {
-			let spans = self.program.settle();
-			self.place(spans);
-		}
-		let program = &mut self.program;
-		let sample = program.placement.pcr(raw, at + PCR_OFFSET);
-		let generation = program.placement.generation();
 		for (_, span) in &mut program.spans {
-			span.bracket(generation, sample);
+			span.place(clock);
 		}
-		program.liveness.pcr(raw);
-		let rate = program.meter.pcr(raw, count).then(|| program.meter.published());
-		let (now, spans) = (program.liveness.now(), std::mem::take(&mut program.spans));
+		let line = (self.identity, clock.generation());
+		let (now, rate) = (clock.elapsed(), clock.rate());
+		// A byte past the PCR starts from it, and one interval on lies on the line through both.
+		let ticks = pcr.and_then(|pcr| {
+			let mut span = clock.span(pcr)?;
+			span.settle(clock);
+			span.ticks()
+		});
+		let changed = std::mem::replace(&mut program.rate, rate) != rate;
+		let (spans, moves) = (std::mem::take(&mut program.spans), program.moves);
 		self.place(spans);
-		let line = (self.identity, generation);
-		let ticks = sample.ticks;
-		self.read(at, Read::Pcr { line, ticks, now });
-		if let Some(rate) = rate {
+		if pcr.is_some() {
+			self.read(
+				at,
+				Read::Pcr {
+					line,
+					ticks,
+					now,
+					moves,
+				},
+			);
+		}
+		if changed {
 			self.read(at, Read::Rate(rate));
 		}
 	}
@@ -644,7 +651,7 @@ impl Reader {
 		}
 		if starts(pkt) {
 			let byte = at + (pkt.len() - body.len()) as u64;
-			let span = program.placement.span(byte);
+			let span = program.clock.and_then(|pid| program.demux.clock(pid)?.span(byte));
 			program.spans.extend(span.map(|span| (byte, span)));
 			program
 				.headers
@@ -666,22 +673,6 @@ impl Reader {
 		});
 		let (line, ticks) = ((self.identity, *route), pts.unwrap(raw));
 		self.read(at, Read::Decode { on, line, from, ticks });
-	}
-
-	fn describe(&mut self, at: u64, on: Pid, continuation: Continuation, pkt: &TsPacket) {
-		let program = &mut self.program;
-		let Some((_, reader)) = program.pmt.as_mut().filter(|(pid, _)| *pid == on) else {
-			return;
-		};
-		let mut sections = Vec::new();
-		reader.push(pkt, continuation, &mut sections);
-		for section in sections {
-			assert!(crc_ok(&section), "a PMT was joined across a loss");
-			let pmt = Pmt::parse(&section).expect("a PMT");
-			let spans = self.program.describe(&pmt);
-			self.place(spans);
-			self.read(at, Read::Table(pmt));
-		}
 	}
 
 	/// This identity's input ended.
@@ -711,6 +702,7 @@ fn read(sent: &[Sent], bytes: &[u8], chunks: &[usize], hold: u64) -> Vec<(u64, R
 		identity: 0,
 		base: 0,
 		pushed: 0,
+		now: Instant::now(),
 		reads: Vec::new(),
 		holding: false,
 	};
@@ -773,22 +765,28 @@ fn check(source: &Source) {
 	let truth = |at: u64| &sent[at as usize / 188];
 	let (mut clocks, mut running, mut decodes) = (HashMap::new(), HashMap::new(), HashMap::new());
 	let mut placed: HashMap<Line, Vec<(u64, u64)>> = HashMap::new();
+	let mut reached = HashMap::new();
 	let mut restarts = Vec::new();
 	let (mut sections, mut errors) = (0, 0);
 	for (at, read) in &whole {
 		match read {
-			Read::Pcr { line, ticks, now } => {
+			Read::Pcr {
+				line,
+				ticks,
+				now,
+				moves,
+			} => {
 				let sent = truth(*at);
 				let clock = sent.pcr.expect("a PCR");
-				follows(&mut clocks, *line, sent.era, (*ticks).into(), clock);
-				follows(
-					&mut running,
-					*line,
-					sent.era,
-					now.expect("a running clock").into(),
-					clock,
-				);
-				placed.entry(*line).or_default().push((*at + PCR_OFFSET, *ticks));
+				// A second or more away from a PID is timed by its packets, so only what a program reads
+				// between moves is exact. It never runs back, whichever PID it reads.
+				let before = reached.insert(line.0, *now).unwrap_or(0);
+				assert!(*now >= before, "ran back from {before} to {now}");
+				follows(&mut running, (*line, *moves), sent.era, (*now).into(), clock);
+				if let Some(ticks) = *ticks {
+					follows(&mut clocks, *line, sent.era, ticks.into(), clock);
+					placed.entry(*line).or_default().push((*at + PCR_OFFSET, ticks));
+				}
 			}
 			Read::Decode { on, line, from, ticks } => {
 				let sent = truth(*from);

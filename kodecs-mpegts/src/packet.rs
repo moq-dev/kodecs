@@ -1,5 +1,5 @@
 //! MPEG transport packets, adaptation fields and section assembly.
-use crate::clock::{Placement, Span};
+use crate::clock::{ProgramClock, Span};
 use crate::descriptor::Descriptor;
 use crate::{Error, Result, error::ensure, health::Continuation, psi, psi::Pmt, work::work};
 use std::collections::HashMap;
@@ -302,19 +302,7 @@ impl PatReader {
 		continuation: Continuation,
 		crc_error: &mut u64,
 	) -> Option<psi::PatUpdate> {
-		let mut sections = Vec::new();
-		self.sections.push(pkt, continuation, &mut sections);
-		sections.retain(|section| {
-			if section.first() != Some(&psi::PAT_TABLE_ID) {
-				return false;
-			}
-			let good = psi::crc_ok(section);
-			if !good {
-				*crc_error = crc_error.saturating_add(1);
-				tracing::warn!(pid = Pid::PAT.as_u16(), "dropped a PSI section with a bad CRC");
-			}
-			good
-		});
+		let sections = self.sections.tables(pkt, continuation, psi::PAT_TABLE_ID, crc_error);
 		self.table.push(sections.iter().map(Vec::as_slice))
 	}
 
@@ -326,6 +314,25 @@ impl PatReader {
 	/// Drop a section still partial, keeping the table collected.
 	pub(crate) fn restart(&mut self) {
 		self.sections = SectionReassembler::default();
+	}
+}
+
+/// Reads the PMTs off one PID, of every program on it, dropping any section whose CRC fails.
+#[derive(Clone, Default)]
+pub(crate) struct PmtReader(SectionReassembler);
+
+impl PmtReader {
+	/// Consume one packet on the PID judged `continuation`, counting each section dropped for a bad
+	/// CRC into `crc_error`. Returns the PMTs it completed.
+	pub fn push(
+		&mut self,
+		pkt: &[u8; crate::packet::PACKET_SIZE],
+		continuation: Continuation,
+		crc_error: &mut u64,
+	) -> Vec<Pmt> {
+		(self.0.tables(pkt, continuation, psi::PMT_TABLE_ID, crc_error).iter())
+			.filter_map(|section| Pmt::parse(section))
+			.collect()
 	}
 }
 
@@ -424,11 +431,31 @@ impl SectionReassembler {
 		out.extend(completed.into_iter().map(|(_, section)| section));
 	}
 
+	/// The sections of `table_id` one packet completed, counting those whose CRC fails into
+	/// `crc_error` instead. Other tables may share the PID.
+	fn tables(
+		&mut self,
+		pkt: &[u8; crate::packet::PACKET_SIZE],
+		continuation: Continuation,
+		table_id: u8,
+		crc_error: &mut u64,
+	) -> Vec<Vec<u8>> {
+		let mut sections = Vec::new();
+		self.push(pkt, continuation, &mut sections);
+		sections.retain(|section| {
+			let ours = section.first() == Some(&table_id);
+			let good = ours && psi::crc_ok(section);
+			*crc_error = crc_error.saturating_add(u64::from(ours && !good));
+			good
+		});
+		sections
+	}
+
 	pub(crate) fn push_at(
 		&mut self,
 		pkt: &[u8; 188],
 		continuation: Continuation,
-		source: Option<(u64, &Placement)>,
+		source: Option<(u64, Option<&ProgramClock>)>,
 		out: &mut Vec<(Option<Span>, Vec<u8>)>,
 	) {
 		match continuation {
@@ -460,6 +487,7 @@ impl SectionReassembler {
 		let end = source.map_or(crate::packet::PACKET_SIZE as u64, |(at, _)| {
 			at.saturating_add(crate::packet::PACKET_SIZE as u64)
 		});
+		let clock = source.and_then(|(_, clock)| clock);
 		if pusi {
 			// pointer_field: payload[1..1+ptr] is the tail of the section already in
 			// progress; a fresh section starts at 1+ptr.
@@ -476,14 +504,14 @@ impl SectionReassembler {
 				// progress (stream just joined, or a reset dropped the partial) these
 				// bytes are an orphaned fragment, so skip straight to the pointer_field.
 				self.acc.extend_from_slice(&payload[1..1 + ptr]);
-				self.drain(out, source, end - (payload.len() - 1 - ptr) as u64);
+				self.drain(out, clock, end - (payload.len() - 1 - ptr) as u64);
 			}
 			// The pointer_field is a hard section boundary: drop any leftover partial
 			// and start the section it points to.
 			self.acc.clear();
 			self.acc.extend_from_slice(&payload[1 + ptr..]);
-			self.span = source.and_then(|(_, placement)| placement.span(end - self.acc.len() as u64));
-			self.drain(out, source, end);
+			self.span = clock.and_then(|clock| clock.span(end - self.acc.len() as u64));
+			self.drain(out, clock, end);
 		} else if !self.acc.is_empty() {
 			// Continuation of the section in progress. A non-PUSI packet with nothing
 			// in progress is unaligned (no pointer_field to resync on), so it is
@@ -491,7 +519,7 @@ impl SectionReassembler {
 			// discontinuity, or corrupt pointer dropped the partial, rather than
 			// resuming on stray bytes that merely look like a section.
 			self.acc.extend_from_slice(payload);
-			self.drain(out, source, end);
+			self.drain(out, clock, end);
 		}
 	}
 
@@ -500,7 +528,7 @@ impl SectionReassembler {
 	/// across TS packets, so a short buffer waits for more bytes rather than being
 	/// dropped. Every complete section is carried verbatim (SCTE-35 and any other
 	/// private-section table on the PID); only 0xff stuffing is dropped.
-	fn drain(&mut self, out: &mut Vec<(Option<Span>, Vec<u8>)>, source: Option<(u64, &Placement)>, end: u64) {
+	fn drain(&mut self, out: &mut Vec<(Option<Span>, Vec<u8>)>, clock: Option<&ProgramClock>, end: u64) {
 		loop {
 			match self.acc.first() {
 				None => return,
@@ -528,7 +556,7 @@ impl SectionReassembler {
 			}
 			work(self.acc.len());
 			out.push((self.span.take(), self.acc.drain(..full).collect()));
-			self.span = source.and_then(|(_, placement)| placement.span(end - self.acc.len() as u64));
+			self.span = clock.and_then(|clock| clock.span(end - self.acc.len() as u64));
 		}
 	}
 }

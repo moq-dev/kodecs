@@ -8,10 +8,10 @@ use std::time::Instant;
 use super::error::unsupported;
 use super::health::Multiplex;
 use super::mux_rate::PCR_WRAP;
-use super::psi::{self, Pmt};
+use super::psi;
 use crate::Error;
-use crate::clock::{PCR_OFFSET, Sample, TICKS_PER_MICRO, locate, splice};
-use crate::packet::{PatReader, SectionReassembler, adaptation_valid, discontinuity_indicator, pcr};
+use crate::clock::{PCR_OFFSET, Sample, TICKS_PER_MICRO, locate, splice, step};
+use crate::packet::{PatReader, PmtReader, adaptation_valid, discontinuity_indicator, pcr};
 use crate::pes::STAGING_BYTES_MAX;
 use crate::work::work;
 use std::time::Duration;
@@ -58,7 +58,7 @@ pub struct Clock<T = ()> {
 	/// The continuity of the table PIDs, which alone need any.
 	continuity: Multiplex,
 	pat: PatReader,
-	pmt: SectionReassembler,
+	pmt: PmtReader,
 	association: Option<psi::Association>,
 	pmt_pcr_pid: Option<Pid>,
 	// A read may start after its PAT and PMT. Keep its opening packets until the next PMT
@@ -88,7 +88,7 @@ impl<T> Default for Clock<T> {
 			program: None,
 			continuity: Multiplex::default(),
 			pat: PatReader::default(),
-			pmt: SectionReassembler::default(),
+			pmt: PmtReader::default(),
 			association: None,
 			pmt_pcr_pid: None,
 			probed: 0,
@@ -181,7 +181,7 @@ impl<T> Clock<T> {
 			self.program = program;
 			self.continuity = Multiplex::default();
 			self.pat = PatReader::default();
-			self.pmt = SectionReassembler::default();
+			self.pmt = PmtReader::default();
 			self.association = None;
 			self.pmt_pcr_pid = None;
 		}
@@ -398,7 +398,7 @@ impl<T> Clock<T> {
 		let flagged = std::mem::take(&mut self.pending_break);
 		let mut ticks = raw;
 		if let Some((last_pid, last_raw, last)) = self.last {
-			let step = (raw + PCR_WRAP - last_raw) % PCR_WRAP;
+			let step = step(last_raw, raw);
 			let flagged = flagged && !(self.samples.len() == 1 && last_raw == raw);
 			if last_pid != pid || splice(step, flagged) {
 				self.drain(false, false)?;
@@ -493,22 +493,16 @@ impl<T> Clock<T> {
 				});
 				if association != self.association {
 					self.association = association;
-					self.pmt = SectionReassembler::default();
+					self.pmt = PmtReader::default();
 					self.pmt_pcr_pid = None;
 				}
 			}
 		} else if let Some(program) = &self.association
 			&& pid == program.pmt_pid
 		{
-			let mut sections = Vec::new();
 			let continuation = self.continuity.packet(packet);
-			self.pmt.push(packet, continuation, &mut sections);
-			for section in sections {
-				if section.first() == Some(&psi::PMT_TABLE_ID)
-					&& psi::crc_ok(&section)
-					&& let Some(pmt) = Pmt::parse(&section)
-					&& pmt.program_number == program.program_number
-				{
+			for pmt in self.pmt.push(packet, continuation, &mut 0) {
+				if pmt.program_number == program.program_number {
 					self.pmt_pcr_pid = pmt.pcr_pid;
 				}
 			}

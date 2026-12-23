@@ -8,7 +8,7 @@ use super::demux::Route;
 use super::usage::{Cap, measure};
 use super::{Input, build};
 use crate::Pid;
-use crate::clock::Placement;
+use crate::clock::{Pcr, ProgramClock};
 use crate::demux::Demux;
 use crate::descriptor::{opus_es_payload, opus_packets};
 use crate::health::Multiplex;
@@ -44,14 +44,14 @@ fn assemble(packets: &mut [u8], whole: bool) -> Vec<Pes> {
 	// A lone packet is no grid to lock onto.
 	demux.push(&NULL_PACKET, now.into());
 	let (staging, mut route) = (Arc::<Staging>::default(), Route::default());
-	let mut placement = Placement::default();
-	placement.pcr(0, 0);
+	let mut clock = ProgramClock::default();
+	clock.pcr(Pcr::new(0, 0, 0, std::time::Instant::now()));
 	let mut out = Vec::new();
 	while let Some(packet) = demux.next() {
 		if packet.pid == Pid::NULL {
 			continue;
 		}
-		let span = placement.span(packet.offset);
+		let span = clock.span(packet.offset);
 		out.extend(
 			route
 				.packet(packet.pkt, packet.continuation, &staging, span, whole)
@@ -192,13 +192,18 @@ fn section(flags: u8, bytes: &[u8], offset: i128) -> bool {
 	let staging = Arc::<Staging>::default();
 	let mut sections = Sections::new(staging.clone());
 	let mut multiplex = Multiplex::default();
-	let mut placement = Placement::default();
-	placement.pcr(0, 0);
+	let mut clock = ProgramClock::default();
+	clock.pcr(Pcr::new(0, 0, 0, std::time::Instant::now()));
 	let mut read = Vec::new();
 	for (at, packet) in packets.as_chunks::<PACKET_SIZE>().0.iter().enumerate() {
 		read.extend(
 			sections
-				.push(packet, multiplex.packet(packet), (at * PACKET_SIZE) as u64, &placement)
+				.push(
+					packet,
+					multiplex.packet(packet),
+					(at * PACKET_SIZE) as u64,
+					Some(&clock),
+				)
 				.expect("one section fits the budget"),
 		);
 	}

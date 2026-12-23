@@ -1,26 +1,240 @@
-use crate::packet::Pid;
-use std::time::Duration;
-#[test]
-fn liveness_steps_over_a_corrupt_pcr_and_the_wrap() {
-	const MS: u64 = 27_000;
-	let mut liveness = super::Liveness::default();
-	liveness.register(Pid(0x100));
-	let mut pcr = super::super::mux_rate::PCR_WRAP - 100 * MS;
-	for _ in 0..10 {
-		liveness.pcr(pcr);
-		pcr = (pcr + 40 * MS) % super::super::mux_rate::PCR_WRAP;
+use super::{Liveness, Pcr, ProgramClock, Span};
+use crate::mux_rate::PCR_WRAP;
+use crate::packet::{PACKET_SIZE, Pid};
+use std::time::{Duration, Instant};
+
+const MS: u64 = 27_000;
+/// Packets between two PCRs.
+const APART: u64 = 100;
+
+/// A clock fed a PCR every [`APART`] packets.
+struct Feed {
+	clock: ProgramClock,
+	count: u64,
+	start: Instant,
+}
+
+impl Feed {
+	fn new() -> Self {
+		Self {
+			clock: ProgramClock::default(),
+			count: 0,
+			start: Instant::now(),
+		}
 	}
-	assert_eq!(liveness.stream(Pid(0x100)), (0, Some(Duration::from_millis(360))));
 
-	// A PCR hours ahead, then the clock carrying on where it was: neither step counts.
-	liveness.pcr(pcr + 23_861_000 * MS);
-	liveness.pcr(pcr);
-	assert_eq!(liveness.stream(Pid(0x100)).1, Some(Duration::from_millis(360)));
+	/// The input offset of the packet `count`.
+	fn offset(&self) -> u64 {
+		self.count * PACKET_SIZE as u64
+	}
 
-	liveness.pcr(pcr + 40 * MS);
-	liveness.delivered(Pid(0x100), 3);
-	liveness.pcr(pcr + 80 * MS);
-	assert_eq!(liveness.stream(Pid(0x100)), (3, Some(Duration::from_millis(40))));
+	fn pcr(&mut self, raw: u64) {
+		self.clock
+			.pcr(Pcr::new(raw % PCR_WRAP, self.offset(), self.count, self.start));
+		self.count += APART;
+	}
+
+	/// `n` PCRs 40 ms apart from `raw`. Returns the one to come next.
+	fn run(&mut self, raw: u64, n: u64) -> u64 {
+		for i in 0..n {
+			self.pcr(raw + i * 40 * MS);
+		}
+		raw + n * 40 * MS
+	}
+
+	/// A PES in the packet after the last PCR.
+	fn span(&self) -> Span {
+		let offset = self.offset() - (APART - 1) * PACKET_SIZE as u64;
+		self.clock.span(offset).unwrap()
+	}
+
+	fn elapsed(&self) -> u64 {
+		self.clock.elapsed() / MS
+	}
+}
+
+/// The reading takes valid steps alone at their word, through the wrap, and the packets of the
+/// rest at the pace measured.
+#[test]
+fn a_clock_runs_through_the_wrap_and_a_corrupt_pcr() {
+	let mut feed = Feed::new();
+	let next = feed.run(PCR_WRAP - 100 * MS, 30);
+	assert_eq!(feed.elapsed(), 1_160);
+	// A PCR hours ahead, then the clock carrying on where it was.
+	feed.pcr(next + 23_861_000 * MS);
+	feed.pcr(next);
+	assert_eq!(feed.elapsed(), 1_240);
+	feed.pcr(next + 40 * MS);
+	assert_eq!(feed.elapsed(), 1_280);
+}
+
+/// A flagged break ends the pace too, once the interval across it is charged.
+#[test]
+fn a_clock_measures_a_pace_of_its_own_past_a_break() {
+	let mut feed = Feed::new();
+	feed.run(0, 30);
+	feed.clock.discontinuity();
+	feed.pcr(77);
+	assert_eq!(feed.elapsed(), 1_200);
+	assert_eq!(
+		feed.clock.at(feed.count + 1_000_000),
+		feed.clock.elapsed(),
+		"no pace yet"
+	);
+}
+
+/// An interval a loss emptied says nothing of how long the packets after it take.
+#[test]
+fn a_loss_does_not_run_a_clock_ahead() {
+	let mut feed = Feed::new();
+	feed.pcr(0);
+	feed.count = 1;
+	feed.run(40 * MS, 50);
+	assert_eq!(feed.elapsed(), 2_000);
+}
+
+/// An open interval is charged once it outlasts any valid one, and stays charged when a small
+/// step closes it. The same value sent again leaves it open.
+#[test]
+fn a_silent_or_frozen_clock_runs_on_the_packets() {
+	for frozen in [false, true] {
+		let mut feed = Feed::new();
+		let next = feed.run(0, 30);
+		let before = feed.clock.elapsed();
+		assert_eq!(
+			feed.clock.at(feed.count + APART),
+			before,
+			"still within a valid interval"
+		);
+		for _ in 0..100 {
+			match frozen {
+				true => feed.pcr(next - 40 * MS),
+				false => feed.count += APART,
+			}
+			assert_eq!(feed.clock.elapsed(), before);
+		}
+		// 101 intervals of 40 ms, less the second a PCR may yet close.
+		let open = feed.clock.at(feed.count);
+		assert_eq!((open - before) / MS, 101 * 40 - 1_000);
+		feed.pcr(next);
+		assert_eq!(feed.clock.elapsed(), open);
+	}
+	// A clock written in coarser steps than its PCRs come runs no faster for it.
+	let mut feed = Feed::new();
+	for i in 0..50 {
+		feed.pcr(i / 2 * 80 * MS);
+	}
+	assert_eq!(feed.elapsed(), 24 * 80);
+}
+
+/// A program that takes its clock from another PID reads on there: on one of its own past the
+/// break, and on one already running without going back or counting twice.
+#[test]
+fn a_moved_clock_never_runs_back() {
+	let mut from = Feed::new();
+	let next = from.run(0, 30);
+	let mut to = Feed {
+		clock: from.clock.moved(Pid(7)),
+		..from
+	};
+	assert_eq!(to.clock.generation() >> 48, 7);
+	assert!(
+		to.clock.span(to.offset()).is_none(),
+		"nothing timed on its own PCRs yet"
+	);
+	let next = to.run(next, 30);
+	assert_eq!(to.elapsed(), 2_360);
+
+	let mut slow = Feed::new();
+	slow.run(0, 3);
+	slow.clock.catch_up(&to.clock, to.count - APART + 5);
+	assert_eq!(slow.elapsed(), 2_360);
+	slow.count = to.count;
+	slow.pcr(next);
+	assert_eq!(slow.elapsed(), 2_400, "only the packets since the other's last");
+	slow.pcr(next + 40 * MS);
+	assert_eq!(slow.elapsed(), 2_440);
+
+	// One that kept running takes what was brought as part of the interval open.
+	let (mut ahead, mut behind) = (Feed::new(), Feed::new());
+	ahead.run(0, 6);
+	let next = behind.run(0, 3);
+	behind.clock.catch_up(&ahead.clock, behind.count);
+	assert_eq!(behind.elapsed(), 200);
+	behind.run(next, 2);
+	assert_eq!(behind.elapsed(), 240);
+}
+
+/// A byte is placed between the PCRs either side of it, across the wrap too.
+#[test]
+fn a_span_is_placed_between_its_pcrs() {
+	let mut feed = Feed::new();
+	feed.pcr(PCR_WRAP - 1_000);
+	let mut span = feed.span();
+	span.place(&feed.clock);
+	assert_eq!(span.ticks(), None);
+	feed.pcr(1_000);
+	span.place(&feed.clock);
+	// The header's ten bytes before the PCR's put it that much earlier.
+	let ticks = PCR_WRAP - 1_000 + 2_000 * (PACKET_SIZE as u64 - 10) / (APART * PACKET_SIZE as u64);
+	assert_eq!(span.ticks(), Some(ticks));
+}
+
+/// One no PCR follows takes the pace of the last two, and only on the timebase it started in,
+/// however that ended.
+#[test]
+fn a_span_is_settled_where_its_timebase_ends() {
+	type End = fn(&mut Feed);
+	let ends: [End; 4] = [
+		|feed| feed.clock.discontinuity(),
+		// Back, and ahead by more than elapsed time can be.
+		|feed| feed.pcr(1),
+		|feed| feed.pcr(20_000 * MS),
+		|_| {},
+	];
+	for end in ends {
+		let mut feed = Feed::new();
+		feed.run(100 * MS, 2);
+		let mut span = feed.span();
+		end(&mut feed);
+		match span.generation() == feed.clock.generation() {
+			true => span.settle(&feed.clock),
+			false => span.place(&feed.clock),
+		}
+		let ticks = 140 * MS + 40 * MS * (PACKET_SIZE as u64 - 10) / (APART * PACKET_SIZE as u64);
+		assert_eq!(span.ticks(), Some(ticks));
+	}
+	// A lone PCR says nothing of how fast it runs.
+	let mut feed = Feed::new();
+	feed.pcr(0);
+	let mut span = feed.span();
+	feed.clock.discontinuity();
+	span.place(&feed.clock);
+	assert_eq!(span.ticks(), None);
+	// Nor does another PID's clock.
+	let other = ProgramClock::new(Pid(9), 0, None);
+	span.settle(&other);
+	assert_eq!(span.ticks(), None);
+}
+
+#[test]
+fn a_stream_is_quiet_from_when_it_last_delivered() {
+	let mut liveness = Liveness::default();
+	let on = Pid(0x100);
+	liveness.register(on, Some(0));
+	assert_eq!(
+		liveness.stream(on, Some(360 * MS)),
+		(0, Some(Duration::from_millis(360)))
+	);
+	liveness.delivered(on, 3, Some(400 * MS));
+	assert_eq!(
+		liveness.stream(on, Some(440 * MS)),
+		(3, Some(Duration::from_millis(40)))
+	);
+	liveness.retire(on);
+	assert_eq!(liveness.stream(on, Some(440 * MS)), (3, None));
+	liveness.register(on, Some(500 * MS));
+	assert_eq!(liveness.stream(on, Some(500 * MS)), (3, Some(Duration::ZERO)));
 }
 
 /// A PTS read before the broadcast clock's zero leaves the unwrap history as it was, so the

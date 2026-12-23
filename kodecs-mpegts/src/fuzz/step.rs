@@ -1,18 +1,17 @@
-//! `mpegts_step`: `flags split stream...`. Flag bit 0 reads the program clock as elapsed time.
-//! `split` cuts the stream into the chunks it arrives in.
+//! `mpegts_step`: `flags split stream...`. Flag bit 0 leaves the program without a clock. `split` cuts
+//! the stream into the chunks it arrives in.
 
 use std::time::Instant;
 
 use super::demux::Program;
 use super::usage::{Cap, measure};
 use super::{CAPTURES, Trace, build, chunks};
-use crate::clock::Liveness;
 use crate::demux::Demux;
 use crate::packet::Listing;
 use crate::psi::PatUpdate;
 use crate::step::{Routes, Steps, Verdict};
 
-const CLOCKED: u8 = 1;
+const CLOCKLESS: u8 = 1;
 
 const CAP: Cap = Cap {
 	peak: (1 << 16, 64),
@@ -23,7 +22,7 @@ const CAP: Cap = Cap {
 /// Judge and route `data` in the chunks `split` cuts, starting over at every restart.
 fn judge(flags: u8, split: u8, data: &[u8]) -> ((u64, u64), u64) {
 	let mut demux = Demux::default();
-	let (mut steps, mut program, mut clock) = (Steps::default(), Program::default(), Liveness::default());
+	let (mut steps, mut program) = (Steps::default(), Program::default());
 	let mut trace = Trace::default();
 	let now = Instant::now();
 	let (mut packets, mut restarted) = (0u64, None);
@@ -43,10 +42,9 @@ fn judge(flags: u8, split: u8, data: &[u8]) -> ((u64, u64), u64) {
 					.is_some_and(|listing: &Listing| !listing.sections)
 			};
 			let mut routes = Routes::new(&program.listed, &sections);
-			routes.pcr_pid = program.pcr_pid;
-			routes.now = clock.now().filter(|_| flags & CLOCKED != 0);
+			routes.pcr_pid = program.pcr_pid.filter(|_| flags & CLOCKLESS == 0);
 			routes.identity = program.identity;
-			routes.pmt = program.pmt.as_ref();
+			routes.pmt_pid = program.pmt_pid;
 			routes.program = program.number;
 			match steps.judge(&demux, &routes) {
 				Verdict::Hold => break,
@@ -58,7 +56,7 @@ fn judge(flags: u8, split: u8, data: &[u8]) -> ((u64, u64), u64) {
 					);
 					restarted = Some(packets);
 					trace.event((packets, step));
-					(steps, program, clock) = (Steps::default(), Program::default(), Liveness::default());
+					(steps, program) = (Steps::default(), Program::default());
 					continue;
 				}
 				Verdict::Route => {}
@@ -67,17 +65,12 @@ fn judge(flags: u8, split: u8, data: &[u8]) -> ((u64, u64), u64) {
 				break;
 			};
 			packets += 1;
-			if program.pcr_pid == Some(packet.pid)
-				&& let Some(pcr) = packet.pcrs.get(&packet.pid).filter(|pcr| pcr.count == packet.count)
-			{
-				clock.pcr(pcr.raw);
-			}
 			if let Some(PatUpdate::Changed(pat)) = &packet.pat {
 				program.pat(pat);
 			}
-			if let Some(pmt) = program.table(packet.pid, packet.pkt, packet.continuation) {
-				let new = Listing::table(&pmt);
-				steps.revise(&program.listed, &new, pmt.pcr_pid);
+			if let Some(pmt) = program.table(&packet) {
+				let new = Listing::table(pmt);
+				steps.revise(&program.listed, &new);
 				program.listed = new;
 				program.pcr_pid = pmt.pcr_pid;
 			}

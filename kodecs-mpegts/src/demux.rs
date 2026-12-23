@@ -1,19 +1,22 @@
 //! The packet layer of a TS import, run once however many programs read the input.
 
+mod programs;
 mod unclaimed;
 
 pub use unclaimed::Unclaimed;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::Pid;
 use bytes::Bytes;
+use rustc_hash::FxHashMap;
 
-use super::health::{Continuation, Errors, Lookahead, Multiplex};
-use super::psi;
-use crate::clock::PCR_OFFSET;
-use crate::packet::{Framer, PatReader, SectionReassembler, adaptation_valid, pcr};
+use super::health::{At, Continuation, Errors, Lookahead, Multiplex};
+use super::psi::{PatUpdate, Pmt};
+use crate::clock::{Pcr, ProgramClock};
+use crate::packet::{Framer, PatReader, PmtReader, SectionReassembler};
 use crate::si::SI_PIDS;
+use programs::Programs;
 
 /// Receive and optional sender wall time of a chunk of transport bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +42,8 @@ impl From<std::time::Instant> for Arrival {
 }
 
 /// Frames the input into packets and reads what every program shares: sync, each PID's
-/// continuity, the latest PCR on each PID, the PAT, and the standalone SI sections.
+/// continuity and clock, the PAT and every PMT, the standalone SI sections, and the TR 101 290
+/// checks on them.
 #[derive(Default)]
 pub struct Demux {
 	/// Whole-packet accumulator; a trailing partial packet waits for the next call.
@@ -57,11 +61,9 @@ pub struct Demux {
 	arrivals: VecDeque<(u64, Arrival)>,
 	health: Multiplex,
 	pat: PatReader,
-	/// PAT sections dropped for a bad CRC.
-	pat_crc_error: u64,
-	/// The latest PCR on each PID, so a program whose PMT names its clock starts from the PCR
-	/// already seen. The 13-bit PID namespace bounds it.
-	pcrs: HashMap<Pid, Pcr>,
+	programs: Programs,
+	/// The PMTs the current packet completed.
+	pmts: Vec<Pmt>,
 	/// Reassemblers for the standalone SI PIDs, when anything reads them.
 	si: Option<HashMap<Pid, SectionReassembler>>,
 	/// The SI sections the current packet completed.
@@ -86,12 +88,23 @@ pub struct Packet<'a> {
 	pub count: u64,
 	/// What it means for the bytes already accumulated on its PID.
 	pub continuation: Continuation,
+	/// The PCR it carries, already on its PID's [`clock`](Self::clock). `None` on a retransmission,
+	/// and on a packet whose adaptation field cannot be trusted.
+	pub pcr: Option<Pcr>,
 	/// The whole PAT this packet completed, or that it repeated one.
-	pub pat: Option<psi::PatUpdate>,
+	pub pat: Option<PatUpdate>,
+	/// The PMTs this packet completed on a PID the PAT names, of every program on it.
+	pub pmts: &'a [Pmt],
 	/// The SI sections this packet completed.
 	pub sections: &'a [Bytes],
-	/// The latest PCR on each PID, through this packet.
-	pub pcrs: &'a HashMap<Pid, Pcr>,
+	clocks: &'a FxHashMap<Pid, ProgramClock>,
+}
+
+impl<'a> Packet<'a> {
+	/// [`Demux::clock`], through this packet.
+	pub fn clock(&self, pid: Pid) -> Option<&'a ProgramClock> {
+		self.clocks.get(&pid)
+	}
 }
 
 /// Where a caller reads packets ahead of routing, with their continuity from there.
@@ -118,22 +131,6 @@ pub(crate) struct Ahead<'a> {
 	pub continuation: Continuation,
 }
 
-/// A PID's latest PCR.
-#[derive(Clone, Copy)]
-#[non_exhaustive]
-pub struct Pcr {
-	/// Position of the PCR's reference byte.
-	pub at: u64,
-	/// The raw 42-bit PCR in 27 MHz ticks, wrapped; [`Placement::pcr`](crate::clock::Placement::pcr) unwraps it.
-	pub raw: u64,
-	/// Arrival of the chunk that completed the PCR packet.
-	pub arrival: std::time::Instant,
-	/// [`Packet::count`] of the packet carrying it.
-	pub count: u64,
-	/// The send time of the packet carrying it.
-	pub sent: Option<std::time::SystemTime>,
-}
-
 #[expect(
 	clippy::arithmetic_side_effects,
 	clippy::indexing_slicing,
@@ -146,6 +143,13 @@ impl Demux {
 			si: si.then(HashMap::new),
 			..Default::default()
 		}
+	}
+
+	/// Start every clock from `rate`, measured on this multiplex before, which stands until a window
+	/// of its PCRs confirms, replaces or clears it.
+	pub fn with_rate(mut self, rate: Option<u64>) -> Self {
+		self.programs.rate = rate;
+		self
 	}
 
 	/// Append input, with its original receive and send times; [`next`](Self::next) frames it.
@@ -164,6 +168,7 @@ impl Demux {
 		reason = "the packet borrows the demux scratch buffer"
 	)]
 	pub fn next(&mut self) -> Option<Packet<'_>> {
+		self.programs.accept(self.health.errors_mut());
 		let at = self.framer.next(&self.scratch, &mut self.off)?;
 		self.health.routed(&self.scratch, at);
 		self.packets += 1;
@@ -179,30 +184,28 @@ impl Demux {
 		}
 		let &(_, Arrival { arrival, sent }) = self.arrivals.front()?;
 
-		// A retransmission repeats a clock sample rather than taking a new one, and a packet the
-		// demodulator flagged corrupt has an adaptation field as untrustworthy as its payload.
-		if continuation != Continuation::Duplicate
-			&& pid != Pid::NULL
-			&& pkt[1] & 0x80 == 0
-			&& adaptation_valid(pkt)
-			&& let Some(raw) = pcr(pkt)
-		{
-			self.pcrs.insert(
-				pid,
-				Pcr {
-					at: offset + PCR_OFFSET,
-					raw,
-					count: self.packets,
-					arrival,
-					sent,
-				},
-			);
-		}
+		let errors = self.health.errors_mut();
+		self.programs.advance(At {
+			count: self.packets,
+			arrival,
+		});
+		let pcr = self.programs.pcr(
+			pkt,
+			continuation,
+			|| Pcr {
+				sent,
+				..Pcr::new(0, offset, self.packets, arrival)
+			},
+			errors,
+		);
 
 		let mut pat = None;
 		self.sections.clear();
+		self.pmts.clear();
 		if pid == Pid::PAT {
-			pat = self.pat.push(pkt, continuation, &mut self.pat_crc_error);
+			pat = self.programs.pat(&mut self.pat, pkt, continuation, errors);
+		} else if self.programs.table(pid) {
+			self.pmts = self.programs.pmts(pkt, continuation, errors);
 		} else if let Some(si) = &mut self.si
 			&& SI_PIDS.contains(&pid)
 		{
@@ -219,10 +222,25 @@ impl Demux {
 			offset,
 			count: self.packets,
 			continuation,
+			pcr,
 			pat,
+			pmts: &self.pmts,
 			sections: &self.sections,
-			pcrs: &self.pcrs,
+			clocks: self.programs.clocks(),
 		})
+	}
+
+	/// The clock of `pid`, once it has carried a PCR or a PMT has named it, as of the last packet
+	/// framed. A clock a PMT moves to a PID that had none carries on from the one before.
+	pub fn clock(&self, pid: Pid) -> Option<&ProgramClock> {
+		self.programs.clocks().get(&pid)
+	}
+
+	/// The last packet framed starts a PES with a PTS on `pid`, a stream with a cadence to hold,
+	/// which `PTS_error` grades from here until the stream [restarts](Self::restart) or no PMT lists
+	/// it. Leave out streams that only speak now and then, such as subtitles.
+	pub fn pts(&mut self, pid: Pid) {
+		self.programs.pts(pid, self.health.errors_mut());
 	}
 
 	/// The packet [`next`](Self::next) returns next, not yet routed, and a cursor to read ahead
@@ -278,9 +296,16 @@ impl Demux {
 		self.pat.clone()
 	}
 
+	/// [`pat_reader`](Self::pat_reader) for the PMT PID `pid`, with the section it has begun.
+	pub(crate) fn pmt_reader(&self, pid: Pid) -> PmtReader {
+		self.programs.reader(pid)
+	}
+
 	/// Return the last PAT as a change again when it next comes round whole, for a caller that
-	/// refused it and so does not follow it.
+	/// refused it and so does not follow it. Called before the next packet is read, it keeps the
+	/// programs in force, their PMTs and their checks.
 	pub fn refuse_pat(&mut self) {
+		self.programs.refuse();
 		self.pat.forget();
 	}
 
@@ -299,8 +324,12 @@ impl Demux {
 		chunks
 	}
 
-	/// Drop the framed input, keeping a trailing partial packet for the next push.
+	/// Drop the framed input, keeping what is left for the next push. Once every whole packet is
+	/// read, the checks are graded through the last chunk's arrival.
 	pub fn drain(&mut self) {
+		if self.front().is_none() {
+			self.programs.settle();
+		}
 		self.health.drained(&self.scratch, self.off);
 		self.scratch.drain(..self.off);
 		self.position += self.off as u64;
@@ -316,6 +345,7 @@ impl Demux {
 		// At EOF a partial packet is discarded. A whole packet still waiting to route
 		// belongs to the replacement identity, which grades its own input.
 		if self.front().is_none() {
+			self.programs.settle();
 			self.health.drained(&self.scratch, self.scratch.len());
 		}
 		self.off = 0;
@@ -327,6 +357,7 @@ impl Demux {
 	/// on it too, as the tables and SI read here do.
 	pub fn restart(&mut self, pid: Pid) {
 		self.health.restart(pid);
+		self.programs.restart(pid, self.health.errors_mut());
 		if pid == Pid::PAT {
 			self.pat.restart();
 		}
@@ -335,14 +366,16 @@ impl Demux {
 		}
 	}
 
-	/// The TR 101 290 counts read off packets alone.
-	pub fn errors(&self) -> &Errors {
-		self.health.errors()
+	/// The TR 101 290 counts, each PID's once however many programs read it.
+	pub fn errors(&self) -> Errors {
+		let mut errors = self.health.errors().clone();
+		self.programs.report(&mut errors);
+		errors
 	}
 
-	/// PAT sections dropped for a bad CRC.
-	pub fn pat_crc_error(&self) -> u64 {
-		self.pat_crc_error
+	/// PAT and PMT sections dropped for a bad CRC, on each PID that had one.
+	pub fn crc_errors(&self) -> &BTreeMap<Pid, u64> {
+		self.programs.crc_errors()
 	}
 
 	/// Input held for the next push: at most a partial packet once drained.

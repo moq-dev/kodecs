@@ -18,9 +18,8 @@ fn judge(ts: &[u8], timed: &[u16]) -> Option<Step> {
 	let routes = Routes {
 		pcr_pid: Some(Pid(CLOCK)),
 		timed: &timed,
-		now: None,
 		identity: None,
-		pmt: None,
+		pmt_pid: None,
 		program: None,
 		listed: &HashMap::new(),
 	};

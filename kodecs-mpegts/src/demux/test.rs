@@ -38,44 +38,11 @@ fn restart_preserves_completion_times_and_cached_pcr() {
 	}
 	let packet = replay.next().unwrap();
 	assert_eq!((packet.arrival, packet.sent), (t.arrival, t.sent));
-	let second = replay.next().unwrap();
-	assert_eq!(second.sent, None);
-	let cached = second.pcrs[&Pid(42)];
+	assert_eq!(replay.next().unwrap().sent, None);
+	let cached = replay.clock(Pid(42)).unwrap().last().unwrap();
 	assert_eq!(
 		(cached.arrival, cached.sent, cached.raw),
 		(t.arrival, t.sent, 27_000_001)
-	);
-}
-
-/// Raw PCRs from `Demux::pcrs` locate bytes across the 33-bit wrap once `Placement` unwraps them.
-#[test]
-fn pcrs_locate_across_the_pcr_wrap() {
-	use crate::clock::{PCR_OFFSET, Placement, locate};
-	use crate::demux::Demux;
-	use crate::mux_rate::PCR_WRAP;
-	use crate::packet::PACKET_SIZE;
-	use crate::write::{NULL_PACKET, adaptation_packet};
-	use std::collections::VecDeque;
-	let now = std::time::Instant::now();
-	let mut demux = Demux::default();
-	let mut placement = Placement::default();
-	let mut samples = VecDeque::new();
-	for raw in [PCR_WRAP - 1_000, 1_000] {
-		demux.push(&adaptation_packet(Pid(42), Some(raw)), now.into());
-		demux.push(&NULL_PACKET, now.into());
-		let pcr = demux.next().unwrap().pcrs[&Pid(42)];
-		assert_eq!(pcr.raw, raw);
-		samples.push_back(placement.pcr(pcr.raw, pcr.at));
-		assert!(demux.next().is_some());
-	}
-	// The second PCR sits two packets after the first and 2,000 ticks later across the wrap,
-	// so the byte between them is exactly 1,000 ticks past the first.
-	let first = samples[0];
-	assert_eq!(samples[1].at - first.at, 2 * PACKET_SIZE as u64);
-	assert_eq!(first.at, PCR_OFFSET);
-	assert_eq!(
-		locate(first.at + PACKET_SIZE as u64, &samples),
-		Some(first.ticks + 1_000)
 	);
 }
 
@@ -187,11 +154,11 @@ proptest::proptest! {
 					}
 					assert!(demux.peek(&mut cursor).is_none());
 					assert_eq!(front, verdicts[at]);
-					return (verdicts, demux.errors().clone());
+					return (verdicts, demux.errors());
 				}
 				verdicts.push(demux.next().unwrap().continuation);
 			}
-			(verdicts, demux.errors().clone())
+			(verdicts, demux.errors())
 		};
 		let (whole, errors) = routed(count);
 		for ahead in 0..count {
@@ -235,7 +202,7 @@ fn a_restart_drops_the_section_begun() {
 				demux.restart(pid);
 			}
 			let sections = demux.next().unwrap().sections.len();
-			(sections, demux.pat_crc_error())
+			(sections, demux.crc_errors().values().sum::<u64>())
 		};
 		let spliced = if pid == Pid::PAT { (0, 1) } else { (1, 0) };
 		assert_eq!((read(false), read(true)), (spliced, (0, 0)), "PID {pid}");

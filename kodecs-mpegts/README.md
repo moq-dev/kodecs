@@ -26,10 +26,11 @@ let bytes = [adaptation_packet(clock, Some(27_000_000)), NULL_PACKET].concat();
 for chunk in bytes.chunks(100) {
     demux.push(chunk, Instant::now().into());
     while let Some(packet) = demux.next() {
-        assert_eq!(packet.pcrs[&clock].raw, 27_000_000);
+        assert!([clock, Pid::NULL].contains(&packet.pid));
     }
     demux.drain();
 }
+assert_eq!(demux.clock(clock).and_then(|clock| clock.last()).map(|pcr| pcr.raw), Some(27_000_000));
 demux.finish();
 # Ok::<(), kodecs_mpegts::Error>(())
 ```
@@ -38,6 +39,11 @@ The demultiplexer keeps each PID's continuity counter, and nothing else does. Gi
 [`packet::SectionReassembler`] or [`pes::Sections`] every packet on its PID with that packet's
 [`demux::Packet::continuation`], which drops a partial section when the chain breaks. Drop a partial PES yourself.
 Where no `Demux` reads the packets, [`health::Multiplex`] judges them.
+
+It also keeps the clock of each PID with a PCR, reads the PMT of every program and counts the
+TR 101 290 errors. Take the program's [`clock::ProgramClock`] from [`demux::Packet::clock`]: it places
+a PES in time, says how long the program has run and measures the multiplex rate. Report each PTS with
+[`demux::Demux::pts`] and read the counts from [`demux::Demux::errors`].
 
 Use one shared [`pes::Staging`] budget per program for [`pes::Header`],
 [`pes::Pes`] and [`pes::Sections`]. A [`video::Assembly`] takes ownership of PES reservations.

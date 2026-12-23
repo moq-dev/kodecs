@@ -23,13 +23,11 @@ use crate::Pid;
 
 use super::demux::{self, Cursor, Demux};
 use super::error::Result;
-use super::health::{Continuation, Delta, PTS_LIMIT};
+use super::health::{Continuation, PTS_LIMIT};
 use super::mux_rate::PCR_WRAP;
-use super::psi::{self, Pat, PatUpdate, PesStart, Pmt};
-use crate::clock::PCR_HZ;
-use crate::packet::{
-	Listing, PatReader, Payload, SectionReassembler, adaptation_valid, discontinuity_indicator, payload, pcr,
-};
+use super::psi::{Pat, PatUpdate, PesStart, Pmt};
+use crate::clock::{Delta, PCR_HZ, ProgramClock};
+use crate::packet::{Listing, PatReader, Payload, PmtReader, adaptation_valid, discontinuity_indicator, payload, pcr};
 use crate::pes::STAGING_BYTES_MAX;
 use crate::work::work;
 
@@ -85,16 +83,14 @@ impl std::fmt::Display for Step {
 /// What the import routes: which packets carry the clocks being watched.
 #[non_exhaustive]
 pub struct Routes<'a> {
-	/// The PID the PMT names for the program clock.
+	/// The PID the PMT names for the program clock, which the [`Demux`] keeps.
 	pub pcr_pid: Option<Pid>,
 	/// Whether a PID routes to an elementary stream whose PES are timestamped.
 	pub timed: &'a dyn Fn(Pid) -> bool,
-	/// The program clock: PCR ticks summed since the first, in 27 MHz ticks.
-	pub now: Option<u64>,
 	/// The transport stream and program being read.
 	pub identity: Option<(u16, u16)>,
-	/// Current PMT PID and partially reassembled table.
-	pub pmt: Option<&'a (Pid, SectionReassembler)>,
+	/// The PID the PAT names for the program's PMT.
+	pub pmt_pid: Option<Pid>,
 	/// Program number selected from the PAT.
 	pub program: Option<u16>,
 	/// Current elementary stream listings by PID.
@@ -116,12 +112,16 @@ impl<'a> Routes<'a> {
 		Self {
 			pcr_pid: None,
 			timed,
-			now: None,
 			identity: None,
-			pmt: None,
+			pmt_pid: None,
 			program: None,
 			listed,
 		}
+	}
+
+	/// The reading of the program's clock.
+	fn now(&self, demux: &Demux) -> Option<u64> {
+		demux.clock(self.pcr_pid?).map(ProgramClock::elapsed)
 	}
 }
 
@@ -162,7 +162,7 @@ pub enum Verdict {
 /// Watches the program clock and each timed PID, holding the input while a step is judged.
 #[derive(Default)]
 pub struct Steps {
-	/// The last PCR routed for this program.
+	/// The last PCR routed for this program, whichever PID its PMT named then.
 	last_pcr: Option<u64>,
 	/// Each timed PID's last DTS, or PTS without one, as routed.
 	pids: HashMap<Pid, Seen>,
@@ -388,7 +388,8 @@ struct Ahead {
 	cursor: Cursor,
 	/// PAT sections completed while reading ahead, including across input chunks.
 	pat: Option<PatReader>,
-	pmt: Option<(Pid, SectionReassembler)>,
+	/// The PMT PID in force there, with what it has begun.
+	pmt: Option<(Pid, PmtReader)>,
 	/// Current listings and their PIDs at the trigger, after a revision during lookahead.
 	remap: Option<Remap>,
 	clock_pid: Option<Pid>,
@@ -415,11 +416,14 @@ impl Steps {
 		}
 		let marks = Marks::read(&packet, routes.pcr_pid, (routes.timed)(pid), &self.headers);
 
+		if routes.pcr_pid.is_none() {
+			self.last_pcr = None;
+		}
 		if self.ahead.is_none() && at >= self.cleared {
-			self.ahead = self.trigger(at, pid, &marks, routes, cursor);
+			self.ahead = self.trigger(at, pid, &marks, routes, demux, cursor);
 		}
 		let Some(ahead) = &mut self.ahead else {
-			self.observe(pid, marks, routes);
+			self.observe(pid, marks, routes.now(demux));
 			return Verdict::Route;
 		};
 		if let Some(step) = ahead.confirmed {
@@ -433,7 +437,7 @@ impl Steps {
 			Some(Err(cleared)) => {
 				self.cleared = cleared;
 				self.ahead = None;
-				self.observe(pid, marks, routes);
+				self.observe(pid, marks, routes.now(demux));
 				Verdict::Route
 			}
 			None => Verdict::Hold,
@@ -452,7 +456,7 @@ impl Steps {
 	}
 
 	/// Carry comparable timestamps across a PMT revision. A new PID starts its own header.
-	pub fn revise(&mut self, old: &HashMap<Pid, Listing>, new: &HashMap<Pid, Listing>, clock: Option<Pid>) {
+	pub fn revise(&mut self, old: &HashMap<Pid, Listing>, new: &HashMap<Pid, Listing>) {
 		if old != new {
 			let previous = std::mem::take(&mut self.pids);
 			self.pids = matching(old, new)
@@ -463,15 +467,20 @@ impl Steps {
 				.0
 				.retain(|pid, _| old.get(pid).is_some_and(|entry| new.get(pid) == Some(entry)));
 		}
-		if clock.is_none() {
-			self.last_pcr = None;
-		}
 	}
 
 	/// Start judging a step at the packet at `at` if it shows one, with the clocks expected to
 	/// step with it. `cursor` is locked onto that packet, so the scan reads it again from `at`
 	/// rather than from the junk a resync skipped before it.
-	fn trigger(&self, at: u64, pid: Pid, marks: &Marks, routes: &Routes, cursor: Cursor) -> Option<Ahead> {
+	fn trigger(
+		&self,
+		at: u64,
+		pid: Pid,
+		marks: &Marks,
+		routes: &Routes,
+		demux: &Demux,
+		cursor: Cursor,
+	) -> Option<Ahead> {
 		let last_pcr = self.last_pcr;
 		let stepped = if marks.flagged {
 			None
@@ -500,7 +509,7 @@ impl Steps {
 			.iter()
 			.filter(|(pid, seen)| {
 				(routes.timed)(**pid)
-					&& match (seen.at, routes.now) {
+					&& match (seen.at, routes.now(demux)) {
 						(_, None) => true,
 						(Some(at), Some(now)) => now.saturating_sub(at) <= PTS_LIMIT,
 						(None, Some(_)) => false,
@@ -522,7 +531,7 @@ impl Steps {
 			since: None,
 			cursor,
 			pat: None,
-			pmt: routes.pmt.cloned(),
+			pmt: routes.pmt_pid.map(|pid| (pid, demux.pmt_reader(pid))),
 			remap: None,
 			clock_pid: routes.pcr_pid,
 			confirmed: None,
@@ -530,12 +539,12 @@ impl Steps {
 	}
 
 	/// Record the readings of a packet routed.
-	fn observe(&mut self, pid: Pid, marks: Marks, routes: &Routes) {
+	fn observe(&mut self, pid: Pid, marks: Marks, now: Option<u64>) {
 		if let Some(value) = marks.pcr {
 			self.last_pcr = Some(value);
 		}
 		if let Some(ticks) = marks.pes {
-			self.pids.insert(pid, Seen { ticks, at: routes.now });
+			self.pids.insert(pid, Seen { ticks, at: now });
 		}
 		self.headers.apply(pid, marks.begun);
 	}
@@ -576,7 +585,7 @@ impl Ahead {
 						return Some(Err(at));
 					}
 					Association::Follow(pmt_pid) if self.pmt.as_ref().is_none_or(|(pid, _)| *pid != pmt_pid) => {
-						self.pmt = Some((pmt_pid, SectionReassembler::default()));
+						self.pmt = Some((pmt_pid, PmtReader::default()));
 					}
 					Association::Unchanged | Association::Follow(_) => {}
 				}
@@ -641,14 +650,8 @@ impl Ahead {
 			if let Some((pmt_pid, reader)) = &mut self.pmt
 				&& *pmt_pid == pid
 			{
-				let mut sections = Vec::new();
-				reader.push(pkt, packet.continuation, &mut sections);
-				for section in sections {
-					if section.first() == Some(&psi::PMT_TABLE_ID)
-						&& psi::crc_ok(&section)
-						&& let Some(pmt) = Pmt::parse(&section)
-						&& pmt.matches(routes.program)
-					{
+				for pmt in reader.push(pkt, packet.continuation, &mut 0) {
+					if pmt.matches(routes.program) {
 						if pmt.pcr_pid.is_none() && self.pcr {
 							// The outstanding PCR vote can no longer arrive.
 							return Some(Err(end));

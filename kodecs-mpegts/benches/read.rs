@@ -9,10 +9,11 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use kodecs_mpegts::Pid;
-use kodecs_mpegts::clock::Liveness;
-use kodecs_mpegts::demux::Demux;
-use kodecs_mpegts::packet::{Listing, SectionReassembler};
-use kodecs_mpegts::psi::{PatUpdate, Pmt, crc_ok};
+use kodecs_mpegts::clock::{Liveness, ProgramClock, Span};
+use kodecs_mpegts::demux::{Demux, Packet};
+use kodecs_mpegts::health::Continuation;
+use kodecs_mpegts::packet::Listing;
+use kodecs_mpegts::psi::PatUpdate;
 use kodecs_mpegts::release_clock;
 use kodecs_mpegts::step::{Routes, Steps, Verdict};
 use swole::bench;
@@ -60,22 +61,60 @@ fn demux((stream, now): &mut (Vec<u8>, Instant)) -> usize {
 struct Program {
 	steps: Steps,
 	identity: Option<(u16, u16)>,
-	pmt: Option<(Pid, SectionReassembler)>,
+	pmt_pid: Option<Pid>,
 	pcr_pid: Option<Pid>,
 	listed: HashMap<Pid, Listing>,
 	liveness: Liveness,
+	/// The PES starts not yet placed.
+	spans: Vec<Span>,
+	placed: usize,
+}
+
+impl Program {
+	/// Place each PES between the PCRs either side of it, and time its stream.
+	fn time(&mut self, packet: &Packet) -> bool {
+		let Some(clock) = self.pcr_pid.and_then(|pid| packet.clock(pid)) else {
+			return false;
+		};
+		if self.pcr_pid == Some(packet.pid) {
+			for span in &mut self.spans {
+				span.place(clock);
+			}
+			let before = self.spans.len();
+			self.spans.retain(|span| span.ticks().is_none());
+			self.placed += before - self.spans.len();
+		}
+		let starts = packet.pkt[1] & 0x40 != 0
+			&& packet.continuation != Continuation::Duplicate
+			&& self.listed.get(&packet.pid).is_some_and(|listing| !listing.sections);
+		if starts {
+			self.spans.extend(clock.span(packet.offset));
+			self.liveness.delivered(packet.pid, 1, Some(clock.elapsed()));
+		}
+		starts
+	}
 }
 
 /// Counts the restarts.
 #[bench(args = [Loops(1), Loops(4)], setup = stream, items = packets)]
 fn follow((stream, now): &mut (Vec<u8>, Instant)) -> usize {
+	read::<false>(stream, *now)
+}
+
+/// [`follow`], and time every PES on the program clock and by TR 101 290. Counts the PES placed.
+#[bench(args = [Loops(1), Loops(4)], setup = stream, items = packets)]
+fn import((stream, now): &mut (Vec<u8>, Instant)) -> usize {
+	read::<true>(stream, *now)
+}
+
+fn read<const TIMED: bool>(stream: &[u8], now: Instant) -> usize {
 	let mut demux = Demux::new(true);
 	let mut program = Program::default();
-	let mut restarts = 0;
+	let (mut restarts, mut placed) = (0, 0);
 	let mut datagrams = stream.chunks(DATAGRAM);
 	loop {
 		match datagrams.next() {
-			Some(datagram) => demux.push(datagram, (*now).into()),
+			Some(datagram) => demux.push(datagram, now.into()),
 			// Packets held at the end route once nothing more can come.
 			None if program.steps.settle() => {}
 			None => break,
@@ -85,15 +124,21 @@ fn follow((stream, now): &mut (Vec<u8>, Instant)) -> usize {
 			let timed = |pid: Pid| listed.get(&pid).is_some_and(|listing| !listing.sections);
 			let mut routes = Routes::new(listed, &timed);
 			routes.pcr_pid = program.pcr_pid;
-			routes.now = program.liveness.now();
 			routes.identity = program.identity;
-			routes.pmt = program.pmt.as_ref();
+			routes.pmt_pid = program.pmt_pid;
 			routes.program = program.identity.map(|(_, number)| number);
 			match program.steps.judge(&demux, &routes) {
 				Verdict::Hold => break,
 				Verdict::Restart(_) => {
 					restarts += 1;
+					placed += program.placed;
 					program = Program::default();
+					// A new identity reads what is left, as from another source.
+					let rest = demux.remainder();
+					demux = Demux::new(true);
+					for (bytes, arrival) in rest {
+						demux.push(&bytes, arrival);
+					}
 					continue;
 				}
 				_ => {}
@@ -103,30 +148,31 @@ fn follow((stream, now): &mut (Vec<u8>, Instant)) -> usize {
 				&& let Some(entry) = pat.programs.iter().find(|entry| entry.program_number != 0)
 			{
 				program.identity = Some((pat.transport_stream_id, entry.program_number));
-				program.pmt = Some((entry.pmt_pid, SectionReassembler::default()));
+				program.pmt_pid = Some(entry.pmt_pid);
 			}
-			if let Some((_, reader)) = program.pmt.as_mut().filter(|(pid, _)| *pid == packet.pid) {
-				let mut sections = Vec::new();
-				reader.push(packet.pkt, packet.continuation, &mut sections);
-				for pmt in sections
-					.iter()
-					.filter(|pmt| crc_ok(pmt))
-					.filter_map(|pmt| Pmt::parse(pmt))
-				{
-					let listed = Listing::table(&pmt);
-					program.steps.revise(&program.listed, &listed, pmt.pcr_pid);
-					(program.listed, program.pcr_pid) = (listed, pmt.pcr_pid);
+			for pmt in packet.pmts {
+				let listed = Listing::table(pmt);
+				program.steps.revise(&program.listed, &listed);
+				if TIMED {
+					for &pid in listed.keys() {
+						program
+							.liveness
+							.register(pid, packet.clock(packet.pid).map(ProgramClock::elapsed));
+					}
 				}
+				(program.listed, program.pcr_pid) = (listed, pmt.pcr_pid);
 			}
-			if let Some(pcr) = program.pcr_pid.and_then(|pid| packet.pcrs.get(&pid))
-				&& pcr.count == packet.count
-			{
-				program.liveness.pcr(pcr.raw);
+			let pid = packet.pid;
+			if TIMED && program.time(&packet) {
+				demux.pts(pid);
 			}
 		}
 		demux.drain();
 	}
-	restarts
+	match TIMED {
+		true => placed + program.placed + demux.errors().pids().len(),
+		false => restarts,
+	}
 }
 
 #[bench(args = [Loops(1), Loops(4)], setup = stream, items = packets)]

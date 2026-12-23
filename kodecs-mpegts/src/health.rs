@@ -1,13 +1,13 @@
 //! The ETSI TR 101 290 checks for transport streams.
 //!
 //! Counters only, at the fixed limits of TR 101 290 V1.4.1: nothing here decides what is
-//! published, and nothing is configured. The parser grades every packet through
-//! [`Multiplex::packet`] once, however many programs read it, and the clock and whatever joins
-//! sections or PES take its continuity verdict, so they cannot disagree with the counter about
-//! which packets broke a chain. Each program times its own tables, PCR and PTS in [`Health`].
+//! published, and nothing is configured. A [`Demux`](crate::demux::Demux) grades every packet once,
+//! however many programs read it, and [`Demux::errors`](crate::demux::Demux::errors) is the only
+//! count. The clock and whatever joins sections or PES take its continuity verdict, so they cannot
+//! disagree with the counter about which packets broke a chain.
 //!
-//! Intervals run on each program's health `Clock`, which grades the encoder's insertion: its
-//! PCR summed step by step, which the 33-bit wrap, a signalled reset or one corrupt value
+//! Intervals run on one health clock for the multiplex, which grades the encoder's insertion: a
+//! program's PCR summed step by step, which the 33-bit wrap, a signalled reset or one corrupt value
 //! cannot jump, carried between PCRs by each packet's place in the multiplex at the rate the
 //! PCR measured. A stalled or absent PCR therefore cannot hide missing tables or PTS while the
 //! multiplex runs on, however the input is batched. Where no constant rate is measured, the
@@ -15,17 +15,17 @@
 //! stopped input advances nothing until it resumes, when the PCR's own step counts an encoder
 //! outage, and neither EOF nor a timer adds time.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::Pid;
 use rustc_hash::FxHashMap;
 use std::time::Instant;
 
-use super::mux_rate::{Meter, PACKET_BITS, PCR_WRAP};
-use super::psi::PMT_TABLE_ID;
-use crate::packet::{Payload, discontinuity_indicator, payload, pcr};
+use super::mux_rate::{MAX_INTERVAL, PACKET_BITS};
+use super::psi::{PAT_TABLE_ID, PMT_TABLE_ID};
+use crate::clock::{PCR_HZ, Step};
+use crate::packet::{Payload, discontinuity_indicator, payload};
 
-const PCR_HZ: u64 = 27_000_000;
 /// `PAT_error_2` and `PMT_error_2`: each table recurs at least every 0.5 s.
 const TABLE_LIMIT: u64 = PCR_HZ / 2;
 /// `PCR_repetition_error` and `PCR_discontinuity_indicator_error`: 100 ms. The 40 ms limit
@@ -39,27 +39,13 @@ const SYNC_LOST: u8 = 2;
 const SYNC_ACQUIRED: u8 = 5;
 const SYNC_BYTE: u8 = 0x47;
 
-/// What one checker counted, kept per PID so programs reading the same PID can be merged
-/// without counting a packet twice.
+/// What was counted, the per-PID checks by PID.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Errors {
 	ts_sync_loss: u64,
 	sync_byte_error: u64,
 	pat_error: u64,
 	pids: BTreeMap<Pid, PidErrors>,
-}
-
-/// The checks a program times on a PID by the way it reads it, which programs reading the PID
-/// the same way count alike.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-pub enum Checks {
-	/// The PTS cadence of an elementary stream it carries, and the PAT's interval on PID 0.
-	Stream,
-	/// The PCR checks on the PID it takes its clock from.
-	Clock,
-	/// The PMT interval on the PID it reads its PMT from.
-	Table,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,67 +67,6 @@ pub struct PidErrors {
 }
 
 impl Errors {
-	/// Fold in another checker's count of the same input. Programs sharing a PAT, PMT or PCR PID
-	/// time the same packets, so each check takes the larger count rather than the sum.
-	pub fn max(&mut self, other: &Self) {
-		self.combine(other, u64::max);
-	}
-
-	/// Set each count to `f` of it and `other`'s, check by check and PID by PID.
-	pub fn combine(&mut self, other: &Self, f: impl Fn(u64, u64) -> u64) {
-		self.ts_sync_loss = f(self.ts_sync_loss, other.ts_sync_loss);
-		self.sync_byte_error = f(self.sync_byte_error, other.sync_byte_error);
-		self.pat_error = f(self.pat_error, other.pat_error);
-		for (pid, theirs) in &other.pids {
-			let ours = self.pids.entry(*pid).or_default();
-			ours.continuity_count_error = f(ours.continuity_count_error, theirs.continuity_count_error);
-			ours.transport_error = f(ours.transport_error, theirs.transport_error);
-			ours.pmt_error = f(ours.pmt_error, theirs.pmt_error);
-			ours.pcr_repetition_error = f(ours.pcr_repetition_error, theirs.pcr_repetition_error);
-			ours.pcr_discontinuity_indicator_error = f(
-				ours.pcr_discontinuity_indicator_error,
-				theirs.pcr_discontinuity_indicator_error,
-			);
-			ours.pts_error = f(ours.pts_error, theirs.pts_error);
-		}
-	}
-
-	/// These counts, with only `pids`' own of the per-PID ones.
-	fn on(&self, pids: &[Pid]) -> Self {
-		Self {
-			pids: pids
-				.iter()
-				.filter_map(|pid| Some((*pid, *self.pids.get(pid)?)))
-				.collect(),
-			..*self
-		}
-	}
-
-	/// The `checks` counted on `pid` alone.
-	pub fn only(&self, pid: Pid, checks: Checks) -> Self {
-		let all = self.pids.get(&pid).copied().unwrap_or_default();
-		let mut errors = PidErrors::default();
-		let mut pat_error = 0;
-		match checks {
-			Checks::Stream => {
-				errors.pts_error = all.pts_error;
-				if pid == Pid::PAT {
-					pat_error = self.pat_error;
-				}
-			}
-			Checks::Clock => {
-				errors.pcr_repetition_error = all.pcr_repetition_error;
-				errors.pcr_discontinuity_indicator_error = all.pcr_discontinuity_indicator_error;
-			}
-			Checks::Table => errors.pmt_error = all.pmt_error,
-		}
-		Self {
-			pat_error,
-			pids: BTreeMap::from([(pid, errors)]),
-			..Default::default()
-		}
-	}
-
 	/// All per-PID counters, including table and clock PIDs.
 	pub fn pids(&self) -> &BTreeMap<Pid, PidErrors> {
 		&self.pids
@@ -162,19 +87,23 @@ impl Errors {
 			pts_error: sum(|pid| pid.pts_error),
 		}
 	}
-	/// Count `count` more `PMT_error_2` intervals on `pid`.
-	pub fn pmt_error(&mut self, pid: Pid, count: u64) {
-		let errors = self.pid(pid);
-		errors.pmt_error = errors.pmt_error.saturating_add(count);
-	}
 
 	fn pid(&mut self, pid: Pid) -> &mut PidErrors {
 		self.pids.entry(pid).or_default()
 	}
+
+	/// Add `count` to one of `pid`'s checks, leaving a PID with nothing to count out.
+	fn count(&mut self, pid: Pid, count: u64, check: impl Fn(&mut PidErrors) -> &mut u64) {
+		if count > 0 {
+			let check = check(self.pid(pid));
+			*check = check.saturating_add(count);
+		}
+	}
 }
 
 /// The TR 101 290 checks that read packets alone: sync and per-PID continuity. One per input,
-/// however many programs read it.
+/// however many programs read it. A [`Demux`](crate::demux::Demux) keeps one; use it directly only
+/// where no `Demux` reads the packets.
 #[derive(Default)]
 pub struct Multiplex {
 	errors: Errors,
@@ -187,6 +116,11 @@ impl Multiplex {
 	/// Accumulated transport errors.
 	pub fn errors(&self) -> &Errors {
 		&self.errors
+	}
+
+	/// Where the checks timed on the same input count too.
+	pub(crate) fn errors_mut(&mut self) -> &mut Errors {
+		&mut self.errors
 	}
 
 	/// The framer found a packet at `at` in `buf`. Checks every sync byte position up to it.
@@ -278,378 +212,281 @@ impl Lookahead {
 
 /// Where a packet sits in the input, for the health clock.
 #[derive(Clone, Copy, Debug)]
-pub struct At {
+pub(crate) struct At {
 	/// Packets framed through it, every PID and null stuffing included.
 	pub count: u64,
 	/// When the input chunk that completed it arrived.
 	pub arrival: Instant,
 }
 
-/// Where a program's health clock next reaches an interval's limit: an input packet count on
-/// a measured multiplex, an arrival otherwise.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Due {
-	count: Option<u64>,
-	arrival: Option<Instant>,
-	immediate: bool,
-}
-
-impl Due {
-	/// Grade both clocks immediately after a handover may have moved a limit earlier.
-	pub const NOW: Self = Self {
-		count: None,
-		arrival: None,
-		immediate: true,
-	};
-
-	/// Whether to advance the packet clock before routing this packet.
-	pub fn packet(self, count: u64) -> bool {
-		self.immediate || self.count.is_some_and(|due| count >= due)
-	}
-
-	/// Whether to settle the arrival clock after routing a whole chunk.
-	pub fn arrived(self, arrival: Instant) -> bool {
-		self.immediate || self.arrival.is_some_and(|due| arrival >= due)
-	}
-
-	/// The earlier of each.
-	pub fn min(self, other: Self) -> Self {
-		fn min<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
-			match (a, b) {
-				(Some(a), Some(b)) => Some(a.min(b)),
-				(a, b) => a.or(b),
-			}
-		}
-		Self {
-			count: min(self.count, other.count),
-			arrival: min(self.arrival, other.arrival),
-			immediate: self.immediate || other.immediate,
-		}
-	}
-}
-
-/// Table, PCR and PTS intervals on a program's health clock.
-#[derive(Clone, Default)]
-pub struct Health {
-	errors: Errors,
-	pcr_pid: Option<Pid>,
-	/// The last PCR value on the PCR PID, forgotten across a signalled discontinuity.
-	pcr: Option<u64>,
+/// The table, PCR and PTS intervals of a multiplex, on its health clock.
+///
+/// An interval that ran out is counted when its timer restarts or the counts are read, whichever
+/// comes first, so a packet costs nothing for those it does not touch.
+#[derive(Default)]
+pub(crate) struct Intervals {
 	clock: Clock,
-	/// Last advancing PCR, or when its PID was declared, on the health clock.
-	progress: Option<i64>,
-	/// Missing PCR counts once until its value advances or a flagged PCR resets it.
-	missing: bool,
-	/// The health clock reading at which the next interval can expire.
-	due: Option<i64>,
 	pat: Timer,
-	/// The PMT PIDs the PAT names for the imported program.
-	pmt: HashMap<Pid, Timer>,
+	/// The PMT PIDs the PAT names.
+	pmt: FxHashMap<Pid, Timer>,
+	/// The PIDs the PMTs name for a clock.
+	pcr: BTreeMap<Pid, Progress>,
 	/// The elementary streams with a PTS cadence, from their first PTS.
-	pts: HashMap<Pid, Timer>,
+	pts: FxHashMap<Pid, Timer>,
+}
+
+/// How the PCR on one clock PID advances.
+struct Progress {
+	/// The health clock at the last advancing PCR, or when the PID was named.
+	last: u64,
+	/// A missing PCR counts once until its value advances or a flagged PCR resets it.
+	missing: bool,
+	/// Whether a PCR arrived since the PID was named, for the next to be graded against.
+	started: bool,
+	/// How far its PCR ran, in ticks, from its first after the PCR numbered [`Clock::beats`] of the
+	/// one followed.
+	ran: (u64, u64),
+}
+
+impl Progress {
+	/// Whether an outage not yet counted has run past `limit` by `now`.
+	fn lapsed(&self, now: u64, limit: u64) -> bool {
+		!self.missing && now.saturating_sub(self.last) > limit
+	}
 }
 
 #[expect(
 	clippy::arithmetic_side_effects,
-	reason = "27 MHz interval arithmetic fits i64 for millennia and counters advance at most once per packet or expired interval"
+	reason = "counters advance at most once per packet or expired interval"
 )]
-impl Health {
-	/// When the packet just read occurred on the health clock, in 27 MHz ticks since the first
-	/// packet read, or `None` before one. Without a measured rate that is its own arrival, which
-	/// the clock itself reaches only once its chunk has been read whole.
-	pub fn now(&self) -> Option<u64> {
-		self.clock.at(self.clock.read?)
-	}
-
-	/// Where this clock next reaches a limit, for a caller that advances it without routing
-	/// it a packet.
-	pub fn due(&self) -> Due {
-		self.due.map_or_else(Due::default, |due| self.clock.due(due))
-	}
-
-	/// Accumulated program errors.
-	pub fn errors(&self) -> &Errors {
-		&self.errors
-	}
-
-	/// This checker as it stands, with only `pids`' counts and timers, for a later
-	/// [`hand_over`](Self::hand_over) of one of them. It costs those PIDs, not the program.
-	pub fn on(&self, pids: &[Pid]) -> Self {
-		let timers =
-			|timers: &HashMap<Pid, Timer>| pids.iter().filter_map(|pid| Some((*pid, *timers.get(pid)?))).collect();
-		Self {
-			errors: self.errors.on(pids),
-			pcr_pid: self.pcr_pid,
-			pcr: self.pcr,
-			clock: self.clock.clone(),
-			progress: self.progress,
-			missing: self.missing,
-			due: self.due,
-			pat: self.pat,
-			pmt: timers(&self.pmt),
-			pts: timers(&self.pts),
-		}
-	}
-
-	/// The input reached the packet at `at`, whether this program reads it or not. A later
-	/// chunk starting means the earlier one was read whole, so it is graded at its arrival.
+impl Intervals {
+	/// The input reached the packet at `at`. A later chunk starting means the earlier one was read
+	/// whole, so it is graded at its arrival.
 	pub fn advance(&mut self, at: At) {
 		if let Some(read) = self.clock.read
 			&& at.arrival > read.arrival
 		{
-			self.settle(read.arrival);
+			self.settle();
 		}
-		self.clock.advance(at);
-		self.check();
+		self.clock.anchor.get_or_insert((0, at));
+		self.clock.read = Some(at);
 	}
 
-	/// The input arrived through `arrival` with every packet in it read. Only a multiplex
-	/// without a measured rate advances by arrival, and only here, once a chunk has been read
-	/// whole: a chunk's own PCR, tables and PTS answer for its delivery delay first.
-	pub fn settle(&mut self, arrival: Instant) {
-		self.clock.settle(arrival);
-		self.check();
-	}
-
-	/// Settle at the arrival of the last packet read.
-	pub fn flush(&mut self) {
+	/// Every packet the last chunk completed is read. Only a multiplex without a measured rate
+	/// advances by arrival, and only here, once a chunk has been read whole: a chunk's own PCR,
+	/// tables and PTS answer for its delivery delay first.
+	pub fn settle(&mut self) {
 		if let Some(read) = self.clock.read {
-			self.settle(read.arrival);
+			self.clock.settled = self.clock.settled.max(Some(read.arrival));
 		}
 	}
 
-	fn check(&mut self) {
-		if let Some(now) = self.clock.now
-			&& self.due.is_none_or(|due| ticks(now) >= due)
-		{
-			self.tick();
-		}
-	}
-
-	/// Time one packet the [`Multiplex`] graded as `continuation`, read at `at`. A corrupt
-	/// packet or a duplicate feeds no table or PCR check.
-	pub fn packet(&mut self, pkt: &[u8; crate::packet::PACKET_SIZE], continuation: Continuation, at: At) {
-		self.advance(at);
+	/// Time the table a packet on the PAT's PID or one the PAT names carries. A corrupt packet or a
+	/// duplicate feeds no check.
+	pub fn table(
+		&mut self,
+		pid: Pid,
+		pkt: &[u8; crate::packet::PACKET_SIZE],
+		continuation: Continuation,
+		errors: &mut Errors,
+	) {
 		if matches!(continuation, Continuation::Corrupt | Continuation::Duplicate) {
 			return;
 		}
-		let pid = Pid::of(pkt);
-		let scrambled = pkt[3] & 0xc0 != 0;
-		let now = self.now();
-		if pid == Pid::PAT {
-			if scrambled {
-				self.errors.pat_error += 1;
-			} else {
-				match section_start(pkt) {
-					Some(0x00) => self.pat.reset(now),
-					Some(_) => self.errors.pat_error += 1,
-					None => {}
-				}
-			}
-		} else if let Some(timer) = self.pmt.get_mut(&pid) {
-			match PmtPacket::of(pkt, continuation) {
-				PmtPacket::Scrambled => self.errors.pid(pid).pmt_error += 1,
-				PmtPacket::Section => timer.reset(now),
-				PmtPacket::Other => {}
-			}
-		}
-		if self.pcr_pid == Some(pid) && self.pcr(pid, pkt, at.count) {
-			self.tick();
+		let timer = match pid {
+			Pid::PAT => &mut self.pat,
+			_ => match self.pmt.get_mut(&pid) {
+				Some(timer) => timer,
+				None => return,
+			},
+		};
+		let count = match section_start(pkt) {
+			_ if pkt[3] & 0xc0 != 0 => 1,
+			Some(PAT_TABLE_ID) if pid == Pid::PAT => timer.restart(&self.clock, TABLE_LIMIT),
+			// Nothing but a PAT belongs on PID 0, while other tables may share a PMT's PID.
+			Some(_) if pid == Pid::PAT => 1,
+			Some(PMT_TABLE_ID) => timer.restart(&self.clock, TABLE_LIMIT),
+			_ => 0,
+		};
+		match pid {
+			Pid::PAT => errors.pat_error += count,
+			_ => errors.count(pid, count, |pid| &mut pid.pmt_error),
 		}
 	}
 
-	/// `PCR_repetition_error` and `PCR_discontinuity_indicator_error` on consecutive PCR values,
-	/// and the PCR progression the health clock follows. Returns whether the clock moved.
+	/// `PCR_repetition_error` and `PCR_discontinuity_indicator_error` on a PCR of `pid` that moved
+	/// its clock by `step`, and the progression the health clock follows. `rate` is what the
+	/// multiplex measures on that clock.
 	///
 	/// On values alone a run of missing PCRs and an unsignalled jump are the same difference,
 	/// so one forward difference over 100 ms counts under both. A backward one counts only as
 	/// a discontinuity. The interval across a packet that sets `discontinuity_indicator` is
-	/// dropped from both (ISO/IEC 13818-1 2.4.3.4), and the wrap is modular. A missing-PCR
-	/// outage [`tick`](Self::tick) already counted is not counted again when the PCR returns.
-	fn pcr(&mut self, pid: Pid, pkt: &[u8; crate::packet::PACKET_SIZE], count: u64) -> bool {
-		let value = pcr(pkt);
-		if discontinuity_indicator(pkt) {
-			// A new time base voids the measured rate whether or not this packet carries its
-			// first PCR. Progress waits for that PCR, so a flag alone cannot hide its absence.
-			self.clock.meter.discontinuity();
-			self.pcr = value;
-			let Some(value) = value else {
-				return false;
-			};
-			self.clock.meter.pcr(value, count);
-			self.restart_progress();
-			return true;
-		}
-		let Some(value) = value else {
-			return false;
+	/// dropped from both (ISO/IEC 13818-1 2.4.3.4), and the wrap is modular. An outage already
+	/// counted is not counted again when the PCR returns.
+	pub fn pcr(&mut self, pid: Pid, step: Step, rate: Option<u64>, errors: &mut Errors) {
+		let (graded, limit) = (self.clock.graded(), self.silence());
+		// A clock that never ran, or stopped, leaves the reading to one that runs.
+		let idle = (self.clock.pid.and_then(|pid| self.pcr.get(&pid)))
+			.is_none_or(|clock| !clock.started || clock.missing || clock.lapsed(graded, limit));
+		let Some(progress) = self.pcr.get_mut(&pid) else {
+			return;
 		};
-		let Some(last) = self.pcr.replace(value) else {
-			self.clock.meter.pcr(value, count);
-			self.restart_progress();
-			return true;
-		};
-		if value == last {
-			// A frozen value is no progress, and no sample for the rate the clock runs on.
-			return false;
+		if progress.lapsed(graded, limit) {
+			errors.pid(pid).pcr_repetition_error += 1;
+			progress.missing = true;
 		}
-		self.clock.meter.pcr(value, count);
-		let errors = self.errors.pid(pid);
-		let step = match Delta::between(last, value, PCR_WRAP) {
-			Delta::Forward(step) => {
+		let step = match std::mem::replace(&mut progress.started, true) {
+			true => step,
+			false => Step::Start,
+		};
+		// Nothing else may tell that the clock followed stopped, on input read faster than it was
+		// sent. The step its last PCR fell in says nothing.
+		if progress.ran.0 != self.clock.beats {
+			progress.ran = (self.clock.beats, 0);
+		} else if let Step::Forward(step) = step
+			&& step <= MAX_INTERVAL
+		{
+			progress.ran.1 += step;
+		}
+		let idle = idle || progress.ran.1 > PCR_LIMIT;
+		let forward = match step {
+			// A frozen value is no progress.
+			Step::Frozen => return,
+			Step::Start => None,
+			Step::Forward(step) => {
 				if step > PCR_LIMIT {
-					errors.pcr_repetition_error += u64::from(!self.missing);
+					let errors = errors.pid(pid);
+					errors.pcr_repetition_error += u64::from(!progress.missing);
 					errors.pcr_discontinuity_indicator_error += 1;
 				}
-				Some(step).filter(|&step| step <= super::mux_rate::MAX_INTERVAL)
+				Some(step).filter(|&step| step <= MAX_INTERVAL)
 			}
-			Delta::Back(_) => {
-				errors.pcr_discontinuity_indicator_error += 1;
+			Step::Back => {
+				errors.pid(pid).pcr_discontinuity_indicator_error += 1;
 				None
 			}
 		};
-		match step {
-			Some(step) => {
-				self.clock.pcr(step, self.missing);
-				self.progress = self.clock.anchor.map(|(now, _)| ticks(now));
-				self.missing = false;
-			}
-			None => self.restart_progress(),
+		let outage = std::mem::take(&mut progress.missing);
+		if idle {
+			self.clock.pid = Some(pid);
 		}
-		true
-	}
-
-	/// The PCR restarted: reanchor the clock where it reads, with nothing missing.
-	fn restart_progress(&mut self) {
-		self.clock.pcr(0, true);
-		self.progress = self.now().map(ticks);
-		self.missing = false;
-	}
-
-	/// Count every table and PTS overdue, and a missing PCR once per outage.
-	fn tick(&mut self) {
-		let Some(now) = self.clock.now else { return };
-		let mut next = None;
-		let mut due = |last: i64, limit: u64| {
-			let at = last.saturating_add(ticks(limit)).saturating_add(1);
-			next = Some(next.map_or(at, |next: i64| next.min(at)));
+		progress.last = match self.clock.pid == Some(pid) {
+			true => self.clock.pcr(pid, forward, outage, rate),
+			false => self.clock.now(),
 		};
-		if let Some(pid) = self.pcr_pid {
-			let progress = self.progress.get_or_insert(ticks(now));
-			if ticks(now) - *progress > ticks(PCR_LIMIT) && !self.missing {
-				self.errors.pid(pid).pcr_repetition_error += 1;
-				self.missing = true;
-			}
-			if !self.missing {
-				due(*progress, PCR_LIMIT);
-			}
-		}
-		let (late, last) = self.pat.expired(now, TABLE_LIMIT);
-		self.errors.pat_error += late;
-		due(last, TABLE_LIMIT);
-		for (pid, timer) in &mut self.pmt {
-			let (late, last) = timer.expired(now, TABLE_LIMIT);
-			if late > 0 {
-				self.errors.pids.entry(*pid).or_default().pmt_error += late;
-			}
-			due(last, TABLE_LIMIT);
-		}
-		for (pid, timer) in &mut self.pts {
-			let (late, last) = timer.expired(now, PTS_LIMIT);
-			if late > 0 {
-				self.errors.pids.entry(*pid).or_default().pts_error += late;
-			}
-			due(last, PTS_LIMIT);
-		}
-		self.due = next;
 	}
 
-	/// The PMT PIDs the latest PAT names for the imported program. A PID it no longer names is
-	/// no longer graded; a new one is overdue 0.5 s from now.
-	pub fn pmt_pids(&mut self, pids: &[Pid], now: Option<u64>) {
-		self.pmt.retain(|pid, _| pids.contains(pid));
-		for &pid in pids {
-			self.pmt.entry(pid).or_insert(Timer::at(now));
+	/// The PAT names `pid` for a PMT, first overdue 0.5 s from now.
+	pub fn name_table(&mut self, pid: Pid) {
+		let last = self.clock.now();
+		self.pmt.entry(pid).or_insert(Timer { last });
+	}
+
+	/// No program's PMT is on `pid` any more.
+	pub fn drop_table(&mut self, pid: Pid, errors: &mut Errors) {
+		if let Some(timer) = self.pmt.remove(&pid) {
+			let late = timer.late(self.clock.graded(), TABLE_LIMIT);
+			errors.count(pid, late, |pid| &mut pid.pmt_error);
 		}
 	}
 
-	/// The PMT named the PID that carries the program clock.
-	pub fn pcr_pid(&mut self, pid: Option<Pid>) {
-		if self.pcr_pid != pid {
-			self.pcr_pid = pid;
-			self.pcr = None;
-			// Another PID's PCR paces the multiplex too, but its samples start afresh.
-			self.clock.meter.discontinuity();
-			self.progress = self.now().map(ticks);
-			self.missing = false;
-			self.tick();
+	/// How long a PCR may be missing before its silence counts.
+	///
+	/// With several clocks, the reading may stand still between two PCRs of another, up to the limit
+	/// apart themselves, so one is late for certain only past twice that. One that comes late is
+	/// graded on its value all the same.
+	fn silence(&self) -> u64 {
+		match self.pcr.len() {
+			0 | 1 => PCR_LIMIT,
+			_ => 2 * PCR_LIMIT,
 		}
+	}
+
+	/// A PMT names `pid` for its program's clock.
+	pub fn name_clock(&mut self, pid: Pid, errors: &mut Errors) {
+		// Count what ran out while there was one clock, and a tighter limit.
+		let (graded, limit) = (self.clock.graded(), self.silence());
+		if self.pcr.len() == 1
+			&& let Some((&pid, progress)) = self.pcr.iter_mut().next()
+			&& progress.lapsed(graded, limit)
+		{
+			errors.count(pid, 1, |pid| &mut pid.pcr_repetition_error);
+			progress.missing = true;
+		}
+		let last = self.clock.now();
+		self.pcr.entry(pid).or_insert(Progress {
+			last,
+			missing: false,
+			started: false,
+			ran: (self.clock.beats, 0),
+		});
+	}
+
+	/// No PMT names `pid` for a clock any more. Another clock takes over the reading at its next PCR.
+	pub fn drop_clock(&mut self, pid: Pid, errors: &mut Errors) {
+		let limit = self.silence();
+		if let Some(progress) = self.pcr.remove(&pid) {
+			let late = u64::from(progress.lapsed(self.clock.graded(), limit));
+			errors.count(pid, late, |pid| &mut pid.pcr_repetition_error);
+		}
+	}
+
+	/// The PID whose clock the reading follows.
+	pub fn reference(&self) -> Option<Pid> {
+		self.clock.pid
 	}
 
 	/// An elementary stream with a PTS cadence started a PES that carries one.
-	pub fn pts(&mut self, pid: Pid, now: Option<u64>) {
-		self.pts.entry(pid).or_default().reset(now);
+	pub fn pts(&mut self, pid: Pid, errors: &mut Errors) {
+		let last = self.clock.now();
+		let timer = self.pts.entry(pid).or_insert(Timer { last });
+		let late = timer.restart(&self.clock, PTS_LIMIT);
+		errors.count(pid, late, |pid| &mut pid.pts_error);
 	}
 
-	/// The elementary PIDs the latest PMT lists. A PID it no longer lists has no PTS cadence
-	/// left to grade.
-	pub fn pmt_streams(&mut self, pids: &[Pid]) {
-		self.pts.retain(|pid, _| pids.contains(pid));
+	/// `pid` ended or changed route: stop grading its PTS until it has one.
+	pub fn drop_pts(&mut self, pid: Pid, errors: &mut Errors) {
+		if let Some(timer) = self.pts.remove(&pid) {
+			let late = timer.late(self.clock.graded(), PTS_LIMIT);
+			errors.count(pid, late, |pid| &mut pid.pts_error);
+		}
 	}
 
-	/// `pid` changed route: stop grading its PTS until it has one.
-	pub fn restart(&mut self, pid: Pid) {
-		self.pts.remove(&pid);
-	}
-
-	/// Carry what this checker has timed on `pid` over to `to`, which reads the same packets and
-	/// counts `pid` from here on, where `to` has not timed it yet: the PAT's interval on PID 0,
-	/// the PMT's on a PMT PID `to` reads, the PTS cadence when `to` grades one there, and a PCR
-	/// outage on a clock both take. So an interval running across the handover counts once,
-	/// from where it began, even from before `to`'s clock started. Both clocks are read at the
-	/// same point of the input, the later packet either has read, since either program may
-	/// have last read an unrelated packet. Nothing carries over before both run.
-	pub fn hand_over(&self, pid: Pid, to: &mut Self, pts: bool) {
-		let (Some(read), Some(theirs)) = (self.clock.read, to.clock.read) else {
-			return;
-		};
-		let at = if read.count >= theirs.count { read } else { theirs };
-		let (Some(now), Some(then)) = (self.clock.at(at), to.clock.at(at)) else {
-			return;
-		};
-		let carry = |timer: &Timer, theirs: &mut Timer| {
-			if theirs.last.is_none() {
-				theirs.last = timer.last.map(|last| last + ticks(then) - ticks(now));
-			}
-		};
-		if pid == Pid::PAT {
-			carry(&self.pat, &mut to.pat);
+	/// Count what has run out since each timer last restarted into `errors`, a copy.
+	pub fn report(&self, errors: &mut Errors) {
+		let graded = self.clock.graded();
+		errors.pat_error += self.pat.late(graded, TABLE_LIMIT);
+		for (&pid, timer) in &self.pmt {
+			errors.count(pid, timer.late(graded, TABLE_LIMIT), |pid| &mut pid.pmt_error);
 		}
-		if let (Some(timer), Some(theirs)) = (self.pmt.get(&pid), to.pmt.get_mut(&pid)) {
-			carry(timer, theirs);
+		for (&pid, progress) in &self.pcr {
+			let late = u64::from(progress.lapsed(graded, self.silence()));
+			errors.count(pid, late, |pid| &mut pid.pcr_repetition_error);
 		}
-		if pts && let Some(timer) = self.pts.get(&pid) {
-			carry(timer, to.pts.entry(pid).or_default());
+		for (&pid, timer) in &self.pts {
+			errors.count(pid, timer.late(graded, PTS_LIMIT), |pid| &mut pid.pts_error);
 		}
-		if self.pcr_pid == Some(pid) && to.pcr_pid == Some(pid) {
-			to.progress = self.progress.map(|last| last + ticks(then) - ticks(now));
-			to.missing = self.missing;
-		}
-		to.tick();
 	}
 }
 
-/// A program's health clock: its PCR progression, carried between PCRs by the multiplex.
+/// The multiplex's health clock: the PCR progression of one program, carried between PCRs by the
+/// multiplex.
 ///
-/// On a multiplex whose rate the program's PCR has measured as constant, each packet past the
+/// On a multiplex whose rate the PCR has measured as constant, each packet past the
 /// last PCR adds its time at that rate, which speaks for the encoder's insertion however the
 /// input was batched or delayed on its way. Without a measured rate, before the first window
 /// completes, on VBR input, or after the PCR breaks, the clock advances by arrival instead,
 /// only when a chunk has been read whole: ingestion, upstream delays included. The reading
 /// never runs back, and a PCR that catches up adds nothing twice.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Clock {
-	/// The reading, in 27 MHz ticks since the first packet read.
-	now: Option<u64>,
+	/// The PID it follows, and the one its anchor is a PCR of.
+	pid: Option<Pid>,
+	anchored: Option<Pid>,
+	/// How many PCRs it has followed.
+	beats: u64,
+	/// What it read when the anchor last moved, in 27 MHz ticks since the first packet read.
+	floor: u64,
 	/// The reading at the last PCR, or the first packet or a reset, and where that sat in the
 	/// input.
 	anchor: Option<(u64, At)>,
@@ -657,8 +494,8 @@ struct Clock {
 	read: Option<At>,
 	/// The latest arrival read whole.
 	settled: Option<Instant>,
-	/// The multiplex rate, measured on advancing PCR values.
-	meter: Meter,
+	/// The multiplex rate measured through the anchor.
+	rate: Option<u64>,
 }
 
 #[expect(
@@ -666,141 +503,48 @@ struct Clock {
 	reason = "u128 covers u64 packet and clock deltas scaled to ticks, nanoseconds or bits at a positive measured rate"
 )]
 impl Clock {
-	/// The anchor extrapolated to the packet at `count`, read whole through `arrival`.
-	fn reading(&self, count: u64, arrival: Option<Instant>) -> Option<u64> {
-		let (ticks, from) = self.anchor?;
-		let elapsed = match self.meter.published() {
+	/// The reading at the latest packet, its chunk read whole through `arrival`.
+	fn reading(&self, arrival: Option<Instant>) -> u64 {
+		let (Some((ticks, from)), Some(read)) = (self.anchor, self.read) else {
+			return self.floor;
+		};
+		let elapsed = match self.rate {
 			Some(rate) => {
-				let packets = count.saturating_sub(from.count);
+				let packets = read.count.saturating_sub(from.count);
 				(u128::from(packets) * u128::from(PACKET_BITS) * u128::from(PCR_HZ) / u128::from(rate)) as u64
 			}
 			None => arrival.map_or(0, |arrival| {
 				(arrival.duration_since(from.arrival).as_nanos() * u128::from(PCR_HZ) / 1_000_000_000) as u64
 			}),
 		};
-		Some(ticks.saturating_add(elapsed))
+		self.floor.max(ticks.saturating_add(elapsed))
 	}
 
-	/// When the packet at `at` occurred: the reading there, as if its chunk had been read whole.
-	fn at(&self, at: At) -> Option<u64> {
-		let reading = self.reading(at.count, Some(at.arrival))?;
-		Some(self.now.unwrap_or(0).max(reading))
+	/// Through when the input is graded.
+	fn graded(&self) -> u64 {
+		self.reading(self.settled)
 	}
 
-	fn update(&mut self) {
-		if let Some(read) = self.read
-			&& let Some(reading) = self.reading(read.count, self.settled)
-		{
-			self.now = Some(self.now.unwrap_or(0).max(reading));
-		}
+	/// When the latest packet occurred, as if its chunk had been read whole. Never before
+	/// [`graded`](Self::graded), whatever order the arrivals come in.
+	fn now(&self) -> u64 {
+		self.reading(self.settled.max(self.read.map(|read| read.arrival)))
 	}
 
-	fn advance(&mut self, at: At) {
-		self.anchor.get_or_insert((0, at));
-		self.read = Some(at);
-		self.update();
-	}
-
-	fn settle(&mut self, arrival: Instant) {
-		if self.settled.is_some_and(|settled| arrival <= settled) {
-			return;
-		}
-		self.settled = Some(arrival);
-		self.update();
-	}
-
-	/// The PCR at the packet just read advanced by `step` ticks, or `reset` the timeline.
-	fn pcr(&mut self, step: u64, reset: bool) {
-		let Some(at) = self.read else { return };
-		let source = self.anchor.map_or(0, |(ticks, _)| ticks) + step;
-		let now = self.now.unwrap_or(0).max(source);
-		self.now = Some(now);
+	/// The PCR at the packet just read, on `pid`, advanced by `step` ticks, or restarted. Returns
+	/// the reading there.
+	fn pcr(&mut self, pid: Pid, step: Option<u64>, outage: bool, rate: Option<u64>) -> u64 {
+		self.beats += 1;
+		let extends = self.anchored.replace(pid) == Some(pid);
+		let step = step.filter(|_| extends);
+		let source = self.anchor.map_or(0, |(ticks, _)| ticks) + step.unwrap_or(0);
+		self.floor = self.graded().max(source);
 		// Ordinary jitter must not accumulate into extra PCR time. Only a counted outage or
 		// a clock reset restarts the PCR timeline at the reading.
-		self.anchor = Some((if reset { now } else { source }, at));
-	}
-
-	/// Where the reading reaches `deadline`.
-	fn due(&self, deadline: i64) -> Due {
-		let Some((ticks, from)) = self.anchor else {
-			return Due::default();
-		};
-		let ahead = u128::try_from(deadline.saturating_sub(self::ticks(ticks))).unwrap_or(0);
-		match self.meter.published() {
-			Some(rate) => {
-				let packets = (ahead * u128::from(rate)).div_ceil(u128::from(PACKET_BITS) * u128::from(PCR_HZ));
-				Due {
-					immediate: false,
-					count: u64::try_from(packets)
-						.ok()
-						.and_then(|packets| from.count.checked_add(packets)),
-					arrival: None,
-				}
-			}
-			None => {
-				let nanos = (ahead * 1_000_000_000).div_ceil(u128::from(PCR_HZ));
-				Due {
-					immediate: false,
-					count: None,
-					arrival: u64::try_from(nanos)
-						.ok()
-						.and_then(|nanos| from.arrival.checked_add(std::time::Duration::from_nanos(nanos))),
-				}
-			}
-		}
-	}
-}
-
-/// The step between two readings of a clock that wraps: forward by up to half the range,
-/// otherwise back, so a wrap reads as the small forward step it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Delta {
-	/// Ahead by this many ticks.
-	Forward(u64),
-	/// Behind by this many ticks.
-	Back(u64),
-}
-
-impl Delta {
-	/// From `last` to `value`, both below `wrap`.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "both supported clock periods fit 42 bits and are nonzero"
-	)]
-	pub fn between(last: u64, value: u64, wrap: u64) -> Self {
-		let step = (value % wrap + wrap - last % wrap) % wrap;
-		if step <= wrap / 2 {
-			Self::Forward(step)
-		} else {
-			Self::Back(wrap - step)
-		}
-	}
-}
-
-/// What a packet on a PMT PID means for its `PMT_error_2` timer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PmtPacket {
-	/// It starts a PMT section, whatever its CRC, so the timer restarts.
-	Section,
-	/// It is scrambled, itself a `PMT_error_2`.
-	Scrambled,
-	/// Neither, as one continuing a section, or one the [`Multiplex`] graded corrupt or a
-	/// duplicate.
-	Other,
-}
-
-impl PmtPacket {
-	/// Classify a packet on the PMT PID for the repetition timer.
-	pub fn of(pkt: &[u8; crate::packet::PACKET_SIZE], continuation: Continuation) -> Self {
-		if matches!(continuation, Continuation::Corrupt | Continuation::Duplicate) {
-			Self::Other
-		} else if pkt[3] & 0xc0 != 0 {
-			Self::Scrambled
-		} else if section_start(pkt) == Some(PMT_TABLE_ID) {
-			Self::Section
-		} else {
-			Self::Other
-		}
+		let reading = if outage || step.is_none() { self.floor } else { source };
+		self.anchor = self.read.map(|read| (reading, read));
+		self.rate = rate;
+		reading
 	}
 }
 
@@ -816,46 +560,26 @@ fn section_start(pkt: &[u8; crate::packet::PACKET_SIZE]) -> Option<u8> {
 	payload.get(1 + pointer).copied().filter(|&table_id| table_id != 0xff)
 }
 
-/// How long since a table or a PTS last occurred, on the program clock.
+/// When a table or a PTS last occurred, on the health clock.
 #[derive(Clone, Copy, Default)]
 struct Timer {
-	/// `None` until the clock starts. Signed, since one [handed over](Health::hand_over) from
-	/// an earlier clock may predate this one's start.
-	last: Option<i64>,
+	last: u64,
 }
 
 impl Timer {
-	fn at(now: Option<u64>) -> Self {
-		Self { last: now.map(ticks) }
+	/// How many times `limit` ran out since by `now`, so an outage counts once per limit it lasts
+	/// rather than once in all.
+	#[expect(clippy::arithmetic_side_effects, reason = "limit is a positive TR 101 290 interval")]
+	fn late(&self, now: u64, limit: u64) -> u64 {
+		now.saturating_sub(self.last).saturating_sub(1) / limit
 	}
 
-	fn reset(&mut self, now: Option<u64>) {
-		if now.is_some() {
-			*self = Self::at(now);
-		}
+	/// It occurred at the packet just read. Returns how many times `limit` ran out before.
+	fn restart(&mut self, clock: &Clock, limit: u64) -> u64 {
+		let late = self.late(clock.graded(), limit);
+		self.last = clock.now();
+		late
 	}
-
-	/// How many times `limit` ran out since the last occurrence, restarting the wait at each,
-	/// so an outage counts once per limit it lasts rather than once in all.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "limit is a positive TR 101 290 interval and the elapsed whole intervals never exceed now"
-	)]
-	fn expired(&mut self, now: u64, limit: u64) -> (u64, i64) {
-		let last = self.last.get_or_insert(ticks(now));
-		let late = u64::try_from(ticks(now).saturating_sub(*last)).unwrap_or(0);
-		if late <= limit {
-			return (0, *last);
-		}
-		let count = (late - 1) / limit;
-		*last += ticks(count * limit);
-		(count, *last)
-	}
-}
-
-/// A program clock reading as a signed tick count, which 27 MHz keeps in range for millennia.
-fn ticks(now: u64) -> i64 {
-	i64::try_from(now).unwrap_or(i64::MAX)
 }
 
 /// `TS_sync_loss` and `Sync_byte_error`, on a grid of its own.
@@ -1089,13 +813,14 @@ pub struct Totals {
 	/// tells a loss of 15 from a duplicate, so the count is a floor.
 	pub continuity_count_error: u64,
 	/// 1.5 `PMT_error_2`: each 0.5 s of health clock without a PMT section on a PMT PID the
-	/// PAT names for the imported program, and each scrambled packet on one.
+	/// PAT names, and each scrambled packet on one.
 	pub pmt_error: u64,
 	/// 2.1 `Transport_error`: packets with `transport_error_indicator` set, on any PID. Such a
 	/// packet counts nothing else.
 	pub transport_error: u64,
 	/// 2.3a `PCR_repetition_error`: consecutive PCR values more than 100 ms apart, or no
-	/// advancing PCR for over 100 ms of health clock, counted once until the PCR advances.
+	/// advancing PCR for over 100 ms of health clock (200 ms where several programs have clocks,
+	/// which time each other only that finely), counted once until the PCR advances.
 	/// The health clock follows the PCR and, across a stall, the packets the multiplex carries
 	/// at the constant rate the PCR measured, so it grades the encoder's insertion however the
 	/// input is batched. Without a measured rate it falls back to arrival, read once per input

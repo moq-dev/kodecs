@@ -14,13 +14,13 @@ fn section_retention_budget_counts_units_and_rolls_back_failed_reservations() {
 
 #[test]
 fn one_budget_follows_sections_split_pes_and_emitted_pictures() {
-	use crate::clock::Placement;
+	use crate::clock::{Pcr, ProgramClock};
 	use crate::pes::{Carriage, Header, Pes, STAGING_UNITS_MAX, Sections, Staging};
 	use crate::video::{Assembly, Codec};
 	use std::sync::Arc;
 	let budget = Arc::<Staging>::default();
-	let mut placement = Placement::default();
-	placement.pcr(27, 10);
+	let mut clock = ProgramClock::default();
+	clock.pcr(Pcr::new(27, 0, 1, std::time::Instant::now()));
 	let mut sections = Sections::new(budget.clone());
 	let mut bytes = Vec::new();
 	crate::write::section_packets(&mut bytes, Pid(17), &[0x80, 0x30, 0], false).unwrap();
@@ -29,7 +29,7 @@ fn one_budget_follows_sections_split_pes_and_emitted_pictures() {
 			bytes.as_slice().try_into().unwrap(),
 			crate::health::Continuation::Contiguous,
 			188,
-			&placement,
+			Some(&clock),
 		)
 		.unwrap();
 	assert_eq!(budget.usage(), (3, 1));
@@ -50,15 +50,7 @@ fn one_budget_follows_sections_split_pes_and_emitted_pictures() {
 	assert_eq!(budget.usage(), (3 + unit.data.len(), 2));
 	let mut occupied = super::Retained::new(budget.clone());
 	occupied.grow(0, STAGING_UNITS_MAX - 2).unwrap();
-	assert!(
-		Pes::start(
-			budget.clone(),
-			&start,
-			None,
-			Carriage::Whole(placement.span(376).unwrap())
-		)
-		.is_err()
-	);
+	assert!(Pes::start(budget.clone(), &start, None, Carriage::Whole(clock.span(376).unwrap())).is_err());
 	// The PES carrying a clock anchor must be able to release the waiting queue.
 	let anchor = Pes::start(budget.clone(), &start, Some(90_000), Carriage::Payload).unwrap();
 	drop((anchor, occupied, unit, first));
