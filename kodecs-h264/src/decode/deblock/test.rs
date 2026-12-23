@@ -1,46 +1,6 @@
 use super::*;
 use crate::rng::Rng;
 
-/// Every pattern of coded luma blocks with one motion, compared with the per-block rule.
-#[test]
-fn uniform_strengths() {
-	let mut motion = Motion::new();
-	motion.reset(4);
-	motion.refs.fill([[1; 4], [0; 4]]);
-	// Motion alone gives bS 1 on the left and 0 on top.
-	motion.mv[2][0] = [[4, 0]; 16];
-	let mut mbs = Mbs::default();
-	mbs.reset(2, 2);
-	mbs.uniform.fill(true);
-	for transform in [false, true] {
-		mbs.transform_8x8[3] = transform;
-		for coded in 0..=u16::MAX {
-			// Vary both sides of each outer edge independently.
-			mbs.coded[1] = coded.rotate_left(8);
-			mbs.coded[2] = coded.rotate_left(2);
-			mbs.coded[3] = coded;
-			let [vertical, horizontal] = strengths(&motion, &mbs, 3, [true; 2]);
-			let q = Block::new(&motion, &mbs, 3);
-			let left = Block::new(&motion, &mbs, 2);
-			let top = Block::new(&motion, &mbs, 1);
-			for block in 0..16 {
-				let (x, y) = (block % 4, block / 4);
-				let expected = |edge, distance, neighbour: &Block<'_>| {
-					if edge == 0 {
-						neighbour.strength(block + 3 * distance, &q, block)
-					} else if transform && edge != 2 {
-						0
-					} else {
-						q.strength(block - distance, &q, block)
-					}
-				};
-				assert_eq!(vertical[x][y], expected(x, 1, &left), "vertical, coded {coded:#06x}");
-				assert_eq!(horizontal[y][x], expected(y, 4, &top), "horizontal, coded {coded:#06x}");
-			}
-		}
-	}
-}
-
 /// At indexA 16, all weak strengths have tC0 = 0. Only bS 0 leaves the
 /// boundary alone. The other quarters still get a nonzero tC on both planes.
 #[test]
@@ -228,6 +188,66 @@ fn sparse_outer_strengths() {
 			for (got, want) in planes.iter().zip(&expected) {
 				assert!(got.data == want.data, "horizontal={horizontal}, mask={mask}");
 			}
+		}
+	}
+}
+
+/// A macroblock whose neighbours have other QPs matches the scalar filter run over each line of each
+/// edge in order, where some edges' QPs leave them unfiltered.
+#[test]
+fn edges_take_their_qp() {
+	let mut rng = Rng::new(9);
+	for _ in 0..5_000 {
+		let mut motion = Motion::new();
+		motion.reset(4);
+		motion.intra[3] = rng.below(4) == 0;
+		let mut mbs = Mbs::default();
+		mbs.reset(2, 2);
+		for addr in 1..4 {
+			mbs.qp[addr] = rng.below(52) as i8;
+			mbs.coded[addr] = rng.next() as u16;
+		}
+		mbs.transform_8x8[3] = rng.below(2) == 0;
+		let mut offset = || 2 * rng.below(13) as i32 - 12;
+		let params = SliceParams {
+			disable: 0,
+			alpha_offset: offset(),
+			beta_offset: offset(),
+			chroma_qp_offset: [offset(), offset()],
+		};
+		let mut planes = [Plane::new(32, 32), Plane::new(16, 16), Plane::new(16, 16)];
+		for sample in planes.iter_mut().flat_map(|plane| &mut plane.data) {
+			*sample = 128 + rng.below(8) as u8;
+		}
+		let mut want = planes.clone();
+		let strengths = strength::strengths(&motion, &mbs, 3, [true; 2]);
+		for (p, plane) in want.iter_mut().enumerate() {
+			let (n, stride) = (plane.width / 2, plane.stride);
+			let qp = |addr: usize| match p {
+				0 => mbs.qp[addr].into(),
+				_ => chroma_qp((i32::from(mbs.qp[addr]) + params.chroma_qp_offset[p - 1]).clamp(0, 51)),
+			};
+			for edge in (0..8).filter(|edge| p == 0 || edge % 2 == 0) {
+				let (dir, i) = (edge / 4, edge % 4);
+				let qp = (qp(if i == 0 { [2, 1][dir] } else { 3 }) + qp(3) + 1) >> 1;
+				let index = |offset: i32| (qp + offset).clamp(0, 51) as usize;
+				let (across, along) = if dir == 0 { (1, stride) } else { (stride, 1) };
+				let bs = strengths.edge(edge);
+				for k in 0..n {
+					let at = (PAD + n) * (stride + 1) + i * n / 4 * across + k * along - 4 * across;
+					let line = core::array::from_fn(|j| plane.data[at + j * across]);
+					let (a, b) = (index(params.alpha_offset), index(params.beta_offset));
+					if let Some(line) = filter_line(line, bs[4 * k / n], a, b, p != 0) {
+						for (j, sample) in line.into_iter().enumerate() {
+							plane.data[at + j * across] = sample;
+						}
+					}
+				}
+			}
+		}
+		macroblock(&mut planes, &motion, &mbs, &[params], 3);
+		for (p, (got, want)) in planes.iter().zip(&want).enumerate() {
+			assert!(got.data == want.data, "plane {p}, {params:?}, QPs {:?}", mbs.qp);
 		}
 	}
 }

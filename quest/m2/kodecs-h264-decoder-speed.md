@@ -130,10 +130,30 @@ keeps output bit-exact and every proof passing, and reports its effect.
        show the mispredicted branch it made.
      - A branchless significance map took 26% more instructions in residual
        decoding for no clear win in time.
-  4. Deblocking's row setup and boundary strengths (`deblock::row`), which lead
-     on whole camera Main and Baseline. Then `pred4x4`, whose cycles exceed its
-     instructions by half, and `transform::scale`, 10% of cycles at 20 Mb/s,
-     which visits all 16 coefficients though CABAC knows which are nonzero.
+  4. ✅ [Boundary strengths, stored motion, Intra 4x4 and 8x8, and coefficient
+     scaling](https://github.com/moq-dev/kodecs/pull/499) cut x86_64 simulated
+     cycles by 4.2–12.6% over eleven clips. Over nine pairs on arm64
+     (Neoverse V3), median time fell 4.4–12.7%, and over seven on x86_64
+     (Xeon 6973P) 9–17%. ffmpeg is still 1.3 to 1.6 times faster on x86_64's
+     harness clips and up to 1.1 at high bitrates. On arm64 kodecs-h264 passes it
+     at 20 and 40 Mb/s and on screen Main, and trails by 1.2 to 1.4 on camera
+     Main, Baseline, and High 1080p.
+     - Each took per-block or per-sample branches out: boundary strengths are
+       bit masks of a whole macroblock, an Intra row is a window of its
+       filtered neighbours, and scaling visits all 16 coefficients in lanes.
+       Mispredicted branches fell by 17–33%, which time shows more than
+       simulated cycles do.
+     - Writing coefficients one at a time and then loading four stalled, another
+       cost simulated cycles do not show.
+     - Vectors stay 16-bit from the motion predictor to the stored picture, and
+       an unused list's are zero, which boundary strengths rely on.
+  5. Profile again first. On camera Main and Baseline the leaders are now chroma
+     motion compensation (7.5–8.6%), luma deblocking (6.7–8.0%), CABAC residuals
+     (7.6%), and `Slice::decode` (6.1%), none far ahead. For deblocking, try
+     transposing a macroblock once for its four vertical edges, not once an
+     edge. At 20 and 40 Mb/s CABAC residuals take 31–37%. On High 1080p, direct
+     prediction (5.9%), and clearing and copying memory (4.7% and 3.5%), follow
+     chroma motion compensation (8.7%).
 - For any further kernel, prefer safe SIMD or vectorized Rust. Respect the
   [Verus freeze](/quest/m1/kodecs-h264/README.md) outside `mc.rs`: do not add
   new raw-pointer `unsafe` kernel call contracts outside `mc.rs`; value-level

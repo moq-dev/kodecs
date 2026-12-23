@@ -61,16 +61,26 @@ fn at(plane: &Plane, x: isize, y: isize) -> usize {
 /// Predicts the 4x4 luma block at (`x`, `y`) with `Intra4x4PredMode` `mode` (8.3.1.2), failing
 /// when the mode needs samples `edges` lacks.
 pub fn pred4x4(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
-	pred_nxn::<4>(plane, x, y, mode, edges)
+	pred_nxn::<4, 16>(plane, x, y, mode, edges)
 }
 
 /// Predicts the 8x8 luma block at (`x`, `y`) with `Intra8x8PredMode` `mode` (8.3.2.2).
 pub fn pred8x8(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
-	pred_nxn::<8>(plane, x, y, mode, edges)
+	pred_nxn::<8, 32>(plane, x, y, mode, edges)
 }
 
 /// Intra 4x4 and 8x8 use the same directional predictions, with filtered references for 8x8.
-fn pred_nxn<const N: usize>(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
+///
+/// Every directional mode reads samples a fixed step apart along the neighbours, so with those in
+/// one line, from the bottom of the left edge around the corner to the end of the top one, a mode's
+/// rows are windows of that line's averages of two or three. `L` lanes hold them all.
+fn pred_nxn<const N: usize, const L: usize>(
+	plane: &mut Plane,
+	x: usize,
+	y: usize,
+	mode: u8,
+	edges: Edges,
+) -> Result<(), Error> {
 	let needs = match mode {
 		0 | 3 | 7 => edges.top,
 		1 | 8 => edges.left,
@@ -81,117 +91,154 @@ fn pred_nxn<const N: usize>(plane: &mut Plane, x: usize, y: usize, mode: u8, edg
 		return Err(Error::Range);
 	}
 
-	let (x, y) = (x as isize, y as isize);
-	let mut top = [0i32; 16];
-	let mut left = [0i32; 8];
-	if edges.top {
-		let n = if edges.top_right { 2 * N } else { N };
-		for (i, sample) in top[..n].iter_mut().enumerate() {
-			*sample = plane.data[at(plane, x + i as isize, y - 1)].into();
-		}
-		let last = top[n - 1];
-		top[n..2 * N].fill(last);
-	}
-	if edges.left {
-		for (i, sample) in left[..N].iter_mut().enumerate() {
-			*sample = plane.data[at(plane, x - 1, y + i as isize)].into();
-		}
-	}
-	let mut corner = if edges.top_left {
-		i32::from(plane.data[at(plane, x - 1, y - 1)])
-	} else {
-		0
-	};
-
+	let stride = plane.stride;
+	let start = at(plane, x as isize, y as isize);
+	// The padding holds every neighbour, available or not.
+	let mut line = Line::<N, L>::new(
+		&plane.data[start - stride - 1..][..2 * N + 1],
+		std::array::from_fn(|j| plane.data[start + j * stride - 1]),
+		edges.top_right,
+	);
 	if N == 8 {
-		// Each filter reads the original references. An unavailable endpoint repeats the
-		// adjacent sample on its edge (8.3.2.2.1).
-		let top0 = top[0];
-		let left0 = left[0];
-		if edges.top {
-			filter_refs(&mut top, if edges.top_left { corner } else { top0 });
-		}
-		if edges.left {
-			filter_refs(&mut left, if edges.top_left { corner } else { left0 });
-		}
-		if edges.top_left {
-			corner = filter3(
-				if edges.top { top0 } else { corner },
-				corner,
-				if edges.left { left0 } else { corner },
-			);
-		}
+		line.filter(edges);
 	}
 
-	let n = N as i32;
-	let t = |i: i32| if i < 0 { corner } else { top[i.min(2 * n - 1) as usize] };
-	let l = |i: i32| if i < 0 { corner } else { left[i.min(n - 1) as usize] };
-	let dc = if mode == 2 {
-		match (edges.top, edges.left) {
-			(true, true) => (top[..N].iter().sum::<i32>() + left[..N].iter().sum::<i32>() + n) / (2 * n),
-			(true, false) => (top[..N].iter().sum::<i32>() + n / 2) / n,
-			(false, true) => (left[..N].iter().sum::<i32>() + n / 2) / n,
-			(false, false) => 128,
-		}
-	} else {
-		0
+	let mut set = |py: usize, row: &[u8]| {
+		plane.data[start + py * stride..][..N].copy_from_slice(&row[..N]);
 	};
-	for py in 0..n {
-		let row = at(plane, x, y + py as isize);
-		for px in 0..n {
-			let sample = match mode {
-				0 => t(px),
-				1 => l(py),
-				2 => dc,
-				3 => filter3(t(px + py), t(px + py + 1), t(px + py + 2)),
-				4 if px > py => filter3(t(px - py - 2), t(px - py - 1), t(px - py)),
-				4 if px < py => filter3(l(py - px - 2), l(py - px - 1), l(py - px)),
-				4 => filter3(t(0), corner, l(0)),
-				5 => down(px, py, t, l),
-				6 => down(py, px, l, t),
-				7 => along(px, py, t),
-				_ => along(py, px, l),
+	match mode {
+		0 => (0..N).for_each(|py| set(py, line.top())),
+		1 => (0..N).for_each(|py| set(py, &[line.left(py); N])),
+		2 => {
+			let (n, shift) = (N as u32, N.trailing_zeros());
+			let top: u32 = line.top()[..N].iter().map(|&s| u32::from(s)).sum();
+			let left: u32 = (0..N).map(|j| u32::from(line.left(j))).sum();
+			let dc = match (edges.top, edges.left) {
+				(true, true) => (top + left + n) >> (shift + 1),
+				(true, false) => (top + n / 2) >> shift,
+				(false, true) => (left + n / 2) >> shift,
+				(false, false) => 128,
 			};
-			plane.data[row + px as usize] = sample as u8;
+			(0..N).for_each(|py| set(py, &[dc as u8; N]));
+		}
+		_ => {
+			let (two, three) = line.averages();
+			// The corner's place in `three`, whose window centres on it, and in `two`, which
+			// averages it with the first sample of the top edge.
+			let c = N;
+			match mode {
+				// Diagonal down-left, then down-right.
+				3 => (0..N).for_each(|py| set(py, &three[c + 2 + py..])),
+				4 => (0..N).for_each(|py| set(py, &three[c - py..])),
+				5 => {
+					// Each pair of rows moves right by a sample, uncovering the left edge's every second.
+					let (mut even, mut odd) = ([0; L], [0; L]);
+					let first = N / 2 - 1;
+					for i in 0..first {
+						even[first - 1 - i] = three[c - 1 - 2 * i];
+						odd[first - 1 - i] = three[c - 2 - 2 * i];
+					}
+					even[first..first + N].copy_from_slice(&two[c + 1..][..N]);
+					odd[first..first + N].copy_from_slice(&three[c..][..N]);
+					for py in 0..N {
+						set(py, &if py % 2 == 0 { &even } else { &odd }[first - py / 2..]);
+					}
+				}
+				6 => {
+					let mut row = [0; L];
+					for i in 0..N {
+						row[2 * i] = two[i + 1];
+						row[2 * i + 1] = three[i + 1];
+					}
+					row[2 * N..3 * N - 2].copy_from_slice(&three[c + 1..][..N - 2]);
+					(0..N).for_each(|py| set(py, &row[2 * (N - 1 - py)..]));
+				}
+				7 => {
+					for py in 0..N {
+						let row = if py % 2 == 0 { &two[c + 2..] } else { &three[c + 2..] };
+						set(py, &row[py / 2..]);
+					}
+				}
+				_ => {
+					let mut row = [line.left(N - 1); L];
+					for i in 0..N - 1 {
+						row[2 * i] = two[c - 1 - i];
+						row[2 * i + 1] = three[c - 2 - i];
+					}
+					(0..N).for_each(|py| set(py, &row[2 * py..]));
+				}
+			}
 		}
 	}
 	Ok(())
 }
 
+/// A block's neighbours in one line, from the bottom of its left edge, around the corner, to the end
+/// of its top one, each end repeated once.
+struct Line<const N: usize, const L: usize>([u8; 34]);
+
+impl<const N: usize, const L: usize> Line<N, L> {
+	/// The corner's place, right after the left edge's first sample and before the top's.
+	const CORNER: usize = N + 1;
+	/// The place of the top edge's last sample.
+	const LAST: usize = 3 * N + 1;
+
+	/// `above` starts at the corner, and without `top_right` only the block's own columns count.
+	fn new(above: &[u8], left: [u8; N], top_right: bool) -> Self {
+		let mut line = [0; 34];
+		for (j, &sample) in left.iter().enumerate() {
+			line[N - j] = sample;
+		}
+		line[0] = left[N - 1];
+		line[Self::CORNER..=Self::LAST].copy_from_slice(&above[..2 * N + 1]);
+		if !top_right {
+			line[Self::CORNER + N + 1..=Self::LAST].fill(above[N]);
+		}
+		line[Self::LAST + 1] = line[Self::LAST];
+		Self(line)
+	}
+
+	/// The top edge, then the samples right of it.
+	fn top(&self) -> &[u8] {
+		&self.0[Self::CORNER + 1..]
+	}
+
+	/// The left edge's sample `j`, from the top.
+	fn left(&self, j: usize) -> u8 {
+		self.0[N - j]
+	}
+
+	/// Filters the references of an 8x8 block (8.3.2.2.1). An unavailable corner repeats the first
+	/// sample of each edge beside it. Only modes that need both edges read the corner's own sum.
+	fn filter(&mut self, edges: Edges) {
+		let line = self.0;
+		let (_, three) = self.averages();
+		self.0[1..=L].copy_from_slice(&three);
+		let corner = Self::CORNER;
+		if !edges.top_left {
+			self.0[corner - 1] = filter3(line[corner - 1], line[corner - 1], line[corner - 2]);
+			self.0[corner + 1] = filter3(line[corner + 1], line[corner + 1], line[corner + 2]);
+		}
+		self.0[0] = self.0[1];
+		self.0[Self::LAST + 1] = self.0[Self::LAST];
+	}
+
+	/// The rounded averages of each sample and the next, and of each three, weighted [1, 2, 1].
+	fn averages(&self) -> ([u8; L], [u8; L]) {
+		let from = |i: usize| -> &[u8; L] { self.0[i..].first_chunk().expect("L is at most 32") };
+		let (a, b, c) = (from(0), from(1), from(2));
+		let (mut two, mut three) = ([0; L], [0; L]);
+		for i in 0..L {
+			two[i] = ((u16::from(a[i]) + u16::from(b[i]) + 1) >> 1) as u8;
+			three[i] = filter3(a[i], b[i], c[i]);
+		}
+		(two, three)
+	}
+}
+
 /// A [1, 2, 1] filter, rounded.
-fn filter3(a: i32, b: i32, c: i32) -> i32 {
-	(a + 2 * b + c + 2) >> 2
-}
-
-/// Filters one edge in place, retaining its last unfiltered sample while advancing.
-fn filter_refs(edge: &mut [i32], mut prev: i32) {
-	for i in 0..edge.len() {
-		let cur = edge[i];
-		edge[i] = filter3(prev, cur, edge.get(i + 1).copied().unwrap_or(cur));
-		prev = cur;
-	}
-}
-
-/// Vertical-right, or horizontal-down with the coordinates and edges transposed.
-fn down(x: i32, y: i32, top: impl Fn(i32) -> i32, left: impl Fn(i32) -> i32) -> i32 {
-	let z = 2 * x - y;
-	let i = x - (y >> 1);
-	match z {
-		0.. if z % 2 == 0 => (top(i - 1) + top(i) + 1) >> 1,
-		0.. => filter3(top(i - 2), top(i - 1), top(i)),
-		-1 => filter3(left(0), top(-1), top(0)),
-		_ => filter3(left(-z - 1), left(-z - 2), left(-z - 3)),
-	}
-}
-
-/// Vertical-left, or horizontal-up with the coordinates and edges transposed.
-fn along(x: i32, y: i32, edge: impl Fn(i32) -> i32) -> i32 {
-	let i = x + (y >> 1);
-	if y % 2 == 0 {
-		(edge(i) + edge(i + 1) + 1) >> 1
-	} else {
-		filter3(edge(i), edge(i + 1), edge(i + 2))
-	}
+fn filter3(a: u8, b: u8, c: u8) -> u8 {
+	((u16::from(a) + 2 * u16::from(b) + u16::from(c) + 2) >> 2) as u8
 }
 
 /// Predicts an `N` by `N` block (16 for luma, 8 for chroma) at (`x`, `y`) with a DC,
@@ -298,3 +345,6 @@ pub fn pred_chroma(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

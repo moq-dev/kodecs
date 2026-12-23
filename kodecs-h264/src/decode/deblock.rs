@@ -4,6 +4,9 @@ use super::mc::{PAD, Plane};
 use super::picture::Motion;
 use super::state::{Mbs, SliceParams};
 use super::tables::{ALPHA, BETA, TC0, chroma_qp};
+use strength::Strengths;
+
+mod strength;
 
 /// Filters macroblock row `row` of the picture, once every macroblock it and the row below it
 /// predict from is reconstructed.
@@ -24,36 +27,55 @@ fn macroblock(planes: &mut [Plane; 3], motion: &Motion, mbs: &Mbs, slices: &[Sli
 	let left = col > 0 && (params.disable != 2 || mbs.slice[addr - 1] == mbs.slice[addr]);
 	let top = row > 0 && (params.disable != 2 || mbs.slice[addr - mbs.width] == mbs.slice[addr]);
 
-	let bs = strengths(motion, mbs, addr, [left, top]);
-	if bs == [[[0; 4]; 4]; 2] {
+	let strengths = strength::strengths(motion, mbs, addr, [left, top]);
+	let edges = strengths.edges();
+	if edges == 0 {
 		return;
 	}
 
+	// The mean QP across the left, top, and inner edges.
 	let qp = i32::from(mbs.qp[addr]);
-	let qp_left = if left { i32::from(mbs.qp[addr - 1]) } else { 0 };
-	let qp_top = if top { i32::from(mbs.qp[addr - mbs.width]) } else { 0 };
+	let across = |on: bool, distance: usize| if on { i32::from(mbs.qp[addr - distance]) } else { qp };
+	let qps = [across(left, 1), across(top, mbs.width), qp];
 	let [luma, cb, cr] = planes;
-	let qps = [qp, qp_left, qp_top];
-	for_edges::<16>(luma.stride, [col, row], &bs, qps, params, |edge, origin, horizontal| {
-		edge.luma(&mut luma.data, origin, luma.stride, horizontal);
-	});
+	for_edges::<16>(
+		luma.stride,
+		[col, row],
+		strengths,
+		edges,
+		qps,
+		params,
+		|edge, origin, horizontal| {
+			edge.luma(&mut luma.data, origin, luma.stride, horizontal);
+		},
+	);
 
 	// Cb and Cr share bS and, unless the PPS gives them different QP offsets, all the filter
-	// parameters. One call filters both in that case.
+	// parameters. One call filters both in that case. Their edges are luma's 0 and 2.
+	let edges = edges & 0x0101_0101;
 	let qpc = |offset: i32| qps.map(|qp| chroma_qp((qp + offset).clamp(0, 51)));
 	let [offset_cb, offset_cr] = params.chroma_qp_offset;
 	let stride = cb.stride;
 	if offset_cb == offset_cr {
 		let qps = qpc(offset_cb);
-		for_edges::<8>(stride, [col, row], &bs, qps, params, |edge, origin, horizontal| {
-			edge.chroma::<16, 2>([&mut cb.data, &mut cr.data], origin, stride, horizontal);
-		});
+		for_edges::<8>(
+			stride,
+			[col, row],
+			strengths,
+			edges,
+			qps,
+			params,
+			|edge, origin, horizontal| {
+				edge.chroma::<16, 2>([&mut cb.data, &mut cr.data], origin, stride, horizontal);
+			},
+		);
 	} else {
 		for (plane, offset) in [(cb, offset_cb), (cr, offset_cr)] {
 			for_edges::<8>(
 				stride,
 				[col, row],
-				&bs,
+				strengths,
+				edges,
 				qpc(offset),
 				params,
 				|edge, origin, horizontal| {
@@ -64,172 +86,39 @@ fn macroblock(planes: &mut [Plane; 3], motion: &Motion, mbs: &Mbs, slices: &[Sli
 	}
 }
 
-/// Calls `filter` with each edge to filter in order (8.7.2), where its first q0 sample is in a plane
-/// with `N` samples a macroblock and rows `stride` apart, and whether it is horizontal.
+/// Calls `filter` with each of `edges` to filter in order (8.7.2), where its first q0 sample is in a
+/// plane with `N` samples a macroblock and rows `stride` apart, and whether it is horizontal. `qps`
+/// are those of the macroblocks left and above, then its own.
 #[inline(always)]
 fn for_edges<const N: usize>(
 	stride: usize,
 	[col, row]: [usize; 2],
-	bs: &[[[u8; 4]; 4]; 2],
-	[qp, left, top]: [i32; 3],
+	strengths: Strengths,
+	mut edges: u32,
+	qps: [i32; 3],
 	params: &SliceParams,
 	mut filter: impl FnMut(&Edge, usize, bool),
 ) {
 	let start = (row * N + PAD) * stride + col * N + PAD;
-	for (dir, edges) in bs.iter().enumerate() {
-		let neighbour = if dir == 0 { left } else { top };
-		// Chroma edges 0 and 1 share bS with luma edges 0 and 2.
-		for (i, &strengths) in edges.iter().step_by(16 / N).enumerate() {
-			if strengths == [0; 4] {
-				continue;
-			}
-			let qp_av = if i == 0 { (qp + neighbour + 1) >> 1 } else { qp };
-			let index_a = (qp_av + params.alpha_offset).clamp(0, 51) as usize;
-			let index_b = (qp_av + params.beta_offset).clamp(0, 51) as usize;
-			if ALPHA[index_a] == 0 || BETA[index_b] == 0 {
-				continue;
-			}
-			let origin = start + 4 * i * if dir == 0 { 1 } else { stride };
-			filter(&Edge::new(strengths, index_a, index_b), origin, dir == 1);
+	let indices = qps.map(|qp| {
+		let qp = (qp + qps[2] + 1) >> 1;
+		let index = |offset: i32| (qp + offset).clamp(0, 51) as usize;
+		(index(params.alpha_offset), index(params.beta_offset))
+	});
+	// No sample passes a threshold of 0.
+	for ((a, b), mask) in indices.into_iter().zip([0x0000_0001, 0x0001_0000, 0x1110_1110]) {
+		if ALPHA[a] == 0 || BETA[b] == 0 {
+			edges &= !mask;
 		}
 	}
-}
-
-/// bS of every luma edge of macroblock `addr`, by [vertical, horizontal][edge][4x4 block
-/// along it], with the left and top macroblock edges filtered where `outer` says (8.7.2.1).
-fn strengths(motion: &Motion, mbs: &Mbs, addr: usize, outer: [bool; 2]) -> [[[u8; 4]; 4]; 2] {
-	let mut bs = [[[0u8; 4]; 4]; 2];
-	// With an 8x8 transform, only luma edges 0 and 2 are filtered (8.7).
-	let step = if mbs.transform_8x8[addr] { 2 } else { 1 };
-	let neighbours = [addr.wrapping_sub(1), addr.wrapping_sub(mbs.width)];
-	if motion.intra[addr] {
-		for (dir, edges) in bs.iter_mut().enumerate() {
-			if outer[dir] {
-				edges[0] = [4; 4];
-			}
-			for edge in (step..4).step_by(step) {
-				edges[edge] = [3; 4];
-			}
-		}
-		return bs;
+	while edges != 0 {
+		let edge = edges.trailing_zeros() as usize / 4;
+		edges &= edges - 1;
+		let (dir, i) = (edge / 4, edge % 4);
+		let (index_a, index_b) = indices[if i == 0 { dir } else { 2 }];
+		let origin = start + i * N / 4 * if dir == 0 { 1 } else { stride };
+		filter(&Edge::new(strengths.edge(edge), index_a, index_b), origin, dir == 1);
 	}
-	let q = Block::new(motion, mbs, addr);
-	let uniform = mbs.uniform[addr];
-	for (dir, edges) in bs.iter_mut().enumerate() {
-		if outer[dir] {
-			let paddr = neighbours[dir];
-			edges[0] = if motion.intra[paddr] {
-				[4; 4]
-			} else {
-				let p = Block::new(motion, mbs, paddr);
-				// Align the left neighbour's right column or the top one's bottom row
-				// with q. Only the four bits on this edge are read.
-				let (offset, stride) = if dir == 0 { (3, 4) } else { (12, 1) };
-				if uniform && mbs.uniform[paddr] {
-					let bs = p.motion_strength(0, &q, 0);
-					let coded = (p.coded >> offset) | q.coded;
-					core::array::from_fn(|k| if coded & (1 << (k * stride)) != 0 { 2 } else { bs })
-				} else {
-					core::array::from_fn(|k| p.strength(k * stride + offset, &q, k * stride))
-				}
-			};
-		}
-		if uniform && q.coded == 0 {
-			continue;
-		}
-		// Shift each p block's coded bit onto its q neighbour. Bits crossing a row
-		// boundary land on an outer edge, which the inner loop never reads.
-		let distance = if dir == 0 { 1 } else { 4 };
-		let coded = q.coded | (q.coded << distance);
-		for edge in (step..4).step_by(step) {
-			edges[edge] = core::array::from_fn(|k| {
-				let qb = if dir == 0 { edge + 4 * k } else { k + 4 * edge };
-				if uniform {
-					2 * ((coded >> qb) as u8 & 1)
-				} else {
-					q.strength(qb - distance, &q, qb)
-				}
-			});
-		}
-	}
-	bs
-}
-
-/// An inter macroblock's motion and coded blocks, as bS compares them.
-struct Block<'a> {
-	coded: u16,
-	refs: &'a [[u64; 4]; 2],
-	mv: &'a [[[i16; 2]; 16]; 2],
-}
-
-impl<'a> Block<'a> {
-	fn new(motion: &'a Motion, mbs: &Mbs, addr: usize) -> Self {
-		Self {
-			coded: mbs.coded[addr],
-			refs: &motion.refs[addr],
-			mv: &motion.mv[addr],
-		}
-	}
-
-	/// The boundary strength between this macroblock's 4x4 block `p` and `q`'s block `qb`,
-	/// both raster indices, neither macroblock intra.
-	#[inline(always)]
-	fn strength(&self, p: usize, q: &Block<'_>, qb: usize) -> u8 {
-		if (self.coded >> p) & 1 != 0 || (q.coded >> qb) & 1 != 0 {
-			return 2;
-		}
-		self.motion_strength(p, q, qb)
-	}
-
-	#[inline(always)]
-	fn motion_strength(&self, p: usize, q: &Block<'_>, qb: usize) -> u8 {
-		let motion = |b: &Block<'_>, blk: usize| {
-			let b8 = part8(blk);
-			([b.refs[0][b8], b.refs[1][b8]], b.mv[0][blk], b.mv[1][blk])
-		};
-		let (pm, qm) = (motion(self, p), motion(q, qb));
-		// Most neighbours move alike, which `differs` would find the long way.
-		u8::from(pm != qm && differs(pm, qm))
-	}
-}
-
-/// Whether two blocks' motion, each the pictures it predicts from by list (0 for none) and
-/// its list 0 and list 1 vectors, differs enough for a boundary strength of 1: other pictures,
-/// another count of vectors, or vectors for the same picture 4 quarter samples apart (8.7.2.1).
-/// The pictures are compared whatever list or index names them.
-fn differs((pr, p0, p1): ([u64; 2], [i16; 2], [i16; 2]), (qr, q0, q1): ([u64; 2], [i16; 2], [i16; 2])) -> bool {
-	let far = |a: [i16; 2], b: [i16; 2]| {
-		(i32::from(a[0]) - i32::from(b[0])).abs() >= 4 || (i32::from(a[1]) - i32::from(b[1])).abs() >= 4
-	};
-	let count = |r: [u64; 2]| usize::from(r[0] != 0) + usize::from(r[1] != 0);
-	if count(pr) != count(qr) {
-		return true;
-	}
-	if count(pr) == 1 {
-		let (pref, pmv) = if pr[0] != 0 { (pr[0], p0) } else { (pr[1], p1) };
-		let (qref, qmv) = if qr[0] != 0 { (qr[0], q0) } else { (qr[1], q1) };
-		return pref != qref || far(pmv, qmv);
-	}
-	let straight = pr == qr;
-	let crossed = pr[0] == qr[1] && pr[1] == qr[0];
-	if !straight && !crossed {
-		return true;
-	}
-	if pr[0] != pr[1] {
-		// Two pictures: compare the vectors for each.
-		return if straight {
-			far(p0, q0) || far(p1, q1)
-		} else {
-			far(p0, q1) || far(p1, q0)
-		};
-	}
-	// Both vectors of each block for one picture: either pairing may match.
-	(far(p0, q0) || far(p1, q1)) && (far(p0, q1) || far(p1, q0))
-}
-
-/// The 8x8 block holding raster 4x4 block `blk`.
-fn part8(blk: usize) -> usize {
-	(blk % 4) / 2 + 2 * (blk / 8)
 }
 
 /// One edge's filter inputs (8.7.2.2), with each bS repeated over its quarter of the lines.

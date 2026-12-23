@@ -10,7 +10,7 @@ fn out_of_range() {
 	assert_eq!(scale(&levels, 0, 51, None, &[255; 16], &mut [0; 16]), Err(Error::Range));
 	assert_eq!(luma_dc(&levels, 51, 255, &mut [0; 16]), Err(Error::Range));
 	assert_eq!(chroma_dc(&[1 << 15; 4], 39, 255), Err(Error::Range));
-	assert_eq!(scale8x8(&[levels; 4], 51, &[255; 64]), Err(Error::Range));
+	assert_eq!(Factors8x8::new(&[255; 64], 51).scale(&[levels; 4]), Err(Error::Range));
 	// At qP 0, DC scales by 10: 3276 is the largest level within 16 bits.
 	levels[0] = 3276;
 	scale(&levels, 0, 0, None, &[16; 16], &mut [0; 16]).unwrap();
@@ -45,5 +45,115 @@ fn lanes_match_scalar() {
 	for _ in 0..20_000 {
 		check(&mut rng, add4x4, scalar::add4x4);
 		check(&mut rng, add8x8, scalar::add8x8);
+	}
+}
+
+/// Scaling in lanes matches 8.5.12.1 and 8.5.13.1 a coefficient at a time, for flat and other
+/// lists, every QP, and levels small to past 16 bits, whose results some lists keep within them.
+#[test]
+fn scale_matches_equations() {
+	/// The coefficients in raster order, or `None` where one is outside 16 bits.
+	fn expected<const N: usize>(
+		levels: [i32; N],
+		weights: [u8; N],
+		factor: impl Fn(usize) -> i32,
+		at: impl Fn(usize) -> usize,
+		shift: i32,
+	) -> Option<[i32; N]> {
+		let mut d = [0; N];
+		for i in 0..N {
+			let product = i64::from(levels[i]) * i64::from(weights[i]) * i64::from(factor(at(i)));
+			let scaled = match shift {
+				0.. => product << shift,
+				_ => (product + (1 << (-shift - 1))) >> -shift,
+			};
+			d[at(i)] = i16::try_from(scaled).ok()?.into();
+		}
+		Some(d)
+	}
+	let mut rng = Rng::new(8);
+	let (mut fits, mut wide) = (0, 0);
+	for i in 0..100_000 {
+		let (qp, bits, sparse) = (i % 52, 1 + rng.below(18) as u32, rng.below(4));
+		let mut level = || match rng.below(4) {
+			n if n < sparse => 0,
+			_ => rng.next() as i32 >> (32 - bits),
+		};
+		let mut levels: [[i32; 16]; 4] = std::array::from_fn(|_| std::array::from_fn(|_| level()));
+		let flat = rng.below(2) == 0;
+		let mut weight = || {
+			if flat {
+				16
+			} else {
+				1 + (rng.next() as u8 >> (i % 8)).min(254)
+			}
+		};
+		let list4: [u8; 16] = std::array::from_fn(|_| weight());
+		let list8: [u8; 64] = std::array::from_fn(|_| weight());
+		let rem = (qp % 6) as usize;
+
+		let norm = |at: usize| NORM_ADJUST[rem][NORM_CLASS[at] as usize];
+		let want4 = |levels| expected(levels, list4, norm, |i| ZIGZAG[i].into(), qp / 6 - 4);
+		let factors = Factors4x4::new(&list4, qp);
+		let got = factors.scale(&levels[0], None);
+		assert_eq!(got.ok(), want4(levels[0]), "QP {qp}, {levels:?}, {list4:?}");
+		// With the DC apart, the levels sit a scan position earlier, and the last is ignored.
+		let dc = i32::from(rng.next() as i16);
+		let mut shifted = levels[0];
+		shifted.rotate_right(1);
+		shifted[0] = 0;
+		let want = want4(shifted).map(|mut d| {
+			d[0] = dc;
+			d
+		});
+		assert_eq!(
+			factors.scale(&levels[0], Some(dc)).ok(),
+			want,
+			"QP {qp}, {levels:?}, {list4:?}"
+		);
+
+		let norm = |at: usize| NORM_ADJUST_8X8[rem][NORM_CLASS_8X8[at / 8 % 4][at % 4]];
+		if rng.below(2) == 0 {
+			// Few levels, so more blocks fit.
+			levels[1..].fill([0; 16]);
+		}
+		let interleaved = std::array::from_fn(|i| levels[i % 4][i / 4]);
+		let want = expected(interleaved, list8, norm, |i| ZIGZAG_8X8[i], qp / 6 - 6);
+		assert_eq!(
+			Factors8x8::new(&list8, qp).scale(&levels).ok(),
+			want,
+			"QP {qp}, {levels:?}, {list8:?}"
+		);
+		fits += u32::from(want.is_some());
+		wide += u32::from(want.is_some() && levels.as_flattened().iter().any(|l| l.abs() >= 8192));
+	}
+	assert!(
+		fits > 10_000 && wide > 100,
+		"{fits} fit, {wide} of them with wide levels"
+	);
+	// The largest products, which no lane may wrap back into range.
+	for (qp, weight) in (0..52).flat_map(|qp| (1..=255).map(move |weight| (qp, weight))) {
+		for level in [-32769, -32768, -16384, 16384, 32767, 32768] {
+			let mut levels = [0; 16];
+			levels[usize::from(weight) % 16] = level;
+			let norm = |at: usize| NORM_ADJUST[(qp % 6) as usize][NORM_CLASS[at] as usize];
+			let want = expected(levels, [weight; 16], norm, |i| ZIGZAG[i].into(), qp / 6 - 4);
+			let got = Factors4x4::new(&[weight; 16], qp).scale(&levels, None);
+			assert_eq!(got.ok(), want, "QP {qp}, weight {weight}, level {level}");
+		}
+	}
+}
+
+/// A DC alone adds what the whole transform does with it.
+#[test]
+fn dc_matches_transform() {
+	for dc in i32::from(i16::MIN)..=i16::MAX.into() {
+		let mut d = [0; 16];
+		d[0] = dc;
+		let mut want: [u8; 16] = std::array::from_fn(|i| 17 * i as u8);
+		let mut got = want;
+		add4x4(&d, &mut want, 4);
+		add_dc4x4(dc, &mut got, 4);
+		assert_eq!(got, want, "DC {dc}");
 	}
 }

@@ -12,7 +12,7 @@ use crate::syntax::Error;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Spatial {
 	ref_idx: [i8; 2],
-	mv: [[i32; 2]; 2],
+	mv: [[i16; 2]; 2],
 	zero: bool,
 }
 
@@ -130,15 +130,14 @@ impl<'a> Slice<'a> {
 		shape: Shape,
 	) -> Result<(), Error> {
 		let mut ref_idx = [-1i8; 2];
-		let mut mv = [[0i32; 2]; 2];
+		let mut mv = [[0i16; 2]; 2];
 		for l in 0..2 {
 			if pred & (1 << l) == 0 {
 				continue;
 			}
 			let r = refs[l] as i8;
 			let mvp = self.mvp(around, motion, l, x, y, w, r.into(), shape);
-			let v = [mvp[0] + mvd[l][0], mvp[1] + mvd[l][1]];
-			self.check_mv(v)?;
+			let v = self.check_mv([i32::from(mvp[0]) + mvd[l][0], i32::from(mvp[1]) + mvd[l][1]])?;
 			ref_idx[l] = r;
 			mv[l] = v;
 			for by in y..y + h {
@@ -168,7 +167,7 @@ impl<'a> Slice<'a> {
 		x: isize,
 		y: isize,
 		start: usize,
-	) -> Option<(i32, [i32; 2])> {
+	) -> Option<(i32, [i16; 2])> {
 		let (n, bx, by) = match (x < 0, y < 0, x >= 4) {
 			(true, true, _) => (around.d?, 3, 3),
 			(true, false, _) => (around.a?, 3, y as usize),
@@ -187,8 +186,7 @@ impl<'a> Slice<'a> {
 		if pic.intra[n] {
 			return Some((-1, [0, 0]));
 		}
-		let mv = pic.mv[n][l][bx + 4 * by];
-		Some((pic.ref_idx[n][l][part8(bx, by)].into(), [mv[0].into(), mv[1].into()]))
+		Some((pic.ref_idx[n][l][part8(bx, by)].into(), pic.mv[n][l][bx + 4 * by]))
 	}
 
 	/// The list `l` motion vector predictor of the partition `w` 4x4 blocks wide at (`x`, `y`)
@@ -204,7 +202,7 @@ impl<'a> Slice<'a> {
 		w: usize,
 		r: i32,
 		shape: Shape,
-	) -> [i32; 2] {
+	) -> [i16; 2] {
 		let start = blk_index(x, y);
 		let (xi, yi) = (x as isize, y as isize);
 		let a = self.motion_at(around, motion, l, xi - 1, yi, start);
@@ -304,16 +302,11 @@ impl<'a> Slice<'a> {
 				([0, 0], -1, 0)
 			} else {
 				let l = if cm.ref_idx[addr][0][c8] >= 0 { 0 } else { 1 };
-				let mv = cm.mv[addr][l][cb];
-				(
-					[i32::from(mv[0]), i32::from(mv[1])],
-					cm.ref_idx[addr][l][c8],
-					cm.refs[addr][l][c8],
-				)
+				(cm.mv[addr][l][cb], cm.ref_idx[addr][l][c8], cm.refs[addr][l][c8])
 			};
 			let (ref_idx, mv) = match spatial {
 				Some(s) => {
-					let col_zero = !col.long_term && ref_col == 0 && mv_col[0].abs() <= 1 && mv_col[1].abs() <= 1;
+					let col_zero = !col.long_term && ref_col == 0 && mv_col.iter().all(|v| (-1..=1).contains(v));
 					let mut mv = [[0; 2]; 2];
 					for (l, mv) in mv.iter_mut().enumerate() {
 						if s.ref_idx[l] >= 0 && !s.zero && !(s.ref_idx[l] == 0 && col_zero) {
@@ -334,6 +327,7 @@ impl<'a> Slice<'a> {
 							.ok_or(Error::Reference)?
 					};
 					let pic0 = refs[0].get(r0).and_then(Option::as_ref).ok_or(Error::Reference)?;
+					let mv_col = mv_col.map(i32::from);
 					let mv = if pic0.long_term || col.poc == pic0.poc {
 						[mv_col, [0, 0]]
 					} else {
@@ -341,9 +335,7 @@ impl<'a> Slice<'a> {
 						let mv0 = mv_col.map(|v| (scale * v + 128) >> 8);
 						[mv0, [mv0[0] - mv_col[0], mv0[1] - mv_col[1]]]
 					};
-					self.check_mv(mv[0])?;
-					self.check_mv(mv[1])?;
-					([r0 as i8, 0], mv)
+					([r0 as i8, 0], [self.check_mv(mv[0])?, self.check_mv(mv[1])?])
 				}
 			};
 			for l in 0..2 {
@@ -464,8 +456,9 @@ impl<'a> Slice<'a> {
 		w: usize,
 		h: usize,
 		ref_idx: [i8; 2],
-		mv: [[i32; 2]; 2],
+		mv: [[i16; 2]; 2],
 	) -> Result<(), Error> {
+		let mv = mv.map(|mv| mv.map(i32::from));
 		let refs = [
 			(ref_idx[0] >= 0).then(|| self.reference(0, ref_idx[0])).transpose()?,
 			(ref_idx[1] >= 0).then(|| self.reference(1, ref_idx[1])).transpose()?,

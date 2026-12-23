@@ -11,7 +11,7 @@ use super::picture::Picture;
 use super::refs::Ref;
 use super::state::Mbs;
 use super::tables::chroma_qp;
-use super::transform::{self, Scaling};
+use super::transform::{self, Factors4x4, Factors8x8, Scaling};
 use crate::syntax::{BitReader, Error, Level, SliceType, WeightTable};
 
 /// How inter predictions are weighted (8.4.2.3).
@@ -263,7 +263,7 @@ struct Around {
 /// each 8x8 block's reference index by list, -1 where unused.
 #[derive(Debug, Clone, Copy)]
 struct Motion {
-	mv: [[[i32; 2]; 16]; 2],
+	mv: [[[i16; 2]; 16]; 2],
 	ref_idx: [[i8; 4]; 2],
 }
 
@@ -287,14 +287,15 @@ fn part8(x: usize, y: usize) -> usize {
 }
 
 impl Slice<'_> {
-	/// Fails a motion vector outside the level's range.
-	fn check_mv(&self, mv: [i32; 2]) -> Result<(), Error> {
+	/// Narrows a motion vector, failing one outside the level's range.
+	fn check_mv(&self, mv: [i32; 2]) -> Result<[i16; 2], Error> {
 		for (v, (min, max)) in mv.into_iter().zip(self.mv_range) {
 			if v < min || v > max {
 				return Err(Error::Range);
 			}
 		}
-		Ok(())
+		// Every level's range is within 16 bits.
+		Ok(mv.map(|v| v as i16))
 	}
 
 	/// Decodes the macroblocks the slice data so far completes, from where `cursor` stands.
@@ -527,30 +528,31 @@ impl Slice<'_> {
 
 		let pic = &mut self.pic.motion;
 		pic.intra[addr] = kind.intra();
-		for l in 0..2 {
-			for (out, mv) in pic.mv[addr][l].iter_mut().zip(motion.mv[l]) {
-				*out = [mv[0] as i16, mv[1] as i16];
-			}
-			pic.ref_idx[addr][l] = motion.ref_idx[l];
-			for b8 in 0..4 {
-				let r = motion.ref_idx[l][b8];
-				pic.refs[addr][l][b8] = if r < 0 {
-					0
-				} else {
-					self.refs[l]
-						.get(r as usize)
-						.and_then(Option::as_ref)
-						.map_or(0, |r| r.id)
-				};
-			}
+		pic.mv[addr] = motion.mv;
+		pic.ref_idx[addr] = motion.ref_idx;
+		let refs = &mut pic.refs[addr];
+		for (l, (refs, ref_idx)) in refs.iter_mut().zip(motion.ref_idx).enumerate() {
+			let id = |r: i8| {
+				if r < 0 {
+					return 0;
+				}
+				self.refs[l]
+					.get(r as usize)
+					.and_then(Option::as_ref)
+					.map_or(0, |r| r.id)
+			};
+			// One index throughout is the most common.
+			*refs = if ref_idx == [ref_idx[0]; 4] {
+				[id(ref_idx[0]); 4]
+			} else {
+				ref_idx.map(id)
+			};
 		}
 		// P_Skip predicts the whole block. B_Skip and direct can derive different
 		// motion per block, but often end up uniform too.
 		mbs.uniform[addr] = kind == Kind::Inter16x16
 			|| (kind == Kind::Skip && self.kind == SliceType::P)
-			|| (!kind.intra()
-				&& pic.mv[addr].iter().all(|mv| *mv == [mv[0]; 16])
-				&& pic.refs[addr].iter().all(|r| *r == [r[0]; 4]));
+			|| (!kind.intra() && motion.mv.iter().all(|mv| *mv == [mv[0]; 16]) && refs.iter().all(|r| *r == [r[0]; 4]));
 	}
 
 	/// Decodes a skipped macroblock: `P_Skip` (8.4.1.1) or `B_Skip` (8.4.1.2).
@@ -575,7 +577,6 @@ impl Slice<'_> {
 			} else {
 				self.mvp(&around, &motion, 0, 0, 0, 4, 0, Shape::Other)
 			};
-			self.check_mv(mv)?;
 			motion.mv[0] = [mv; 16];
 			motion.ref_idx[0] = [0; 4];
 			self.predict(addr, 0, 0, 4, 4, [0, -1], [mv, [0, 0]])?;
@@ -643,6 +644,7 @@ impl Slice<'_> {
 		let step = if mb.transform_8x8 { 2 } else { 1 };
 		let group = step * step;
 		let neighbours = [around.a, around.b, around.c, around.d].map(|n| self.intra_ok(n));
+		let factors = Factors4x4::new(self.scaling.list4(true, 0), self.qp);
 		for blk in 0..16 / group {
 			let at = raster(blk * group);
 			let (x, y) = (at % 4, at / 4);
@@ -676,10 +678,7 @@ impl Slice<'_> {
 			} else {
 				intra::pred4x4(&mut self.pic.planes[0], x, y, mode, edges)?;
 				if mb.total[at] > 0 {
-					let mut d = [0; 16];
-					let weights = self.scaling.list4(true, 0);
-					transform::scale(&mb.luma[blk], 0, self.qp, None, weights, &mut d)?;
-					add(&mut self.pic.planes[0], x, y, &d);
+					add(&mut self.pic.planes[0], x, y, &factors.scale(&mb.luma[blk], None)?);
 				}
 			}
 		}
@@ -712,13 +711,12 @@ impl Slice<'_> {
 		let mut dc = [0; 16];
 		let weights = self.scaling.list4(true, 0);
 		transform::luma_dc(&mb.dc, self.qp, weights[0], &mut dc)?;
+		let factors = Factors4x4::new(weights, self.qp);
 		for blk in 0..16 {
 			let at = raster(blk);
 			let ac = (mb.total[at] != 0).then_some(&mb.luma[blk]);
-			let Some(d) = scale_residual(dc[at], ac, self.qp, weights)? else {
-				continue;
-			};
-			add(&mut self.pic.planes[0], x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
+			let (x, y) = (x0 + 4 * (at % 4), y0 + 4 * (at / 4));
+			add_apart(&mut self.pic.planes[0], x, y, &factors, dc[at], ac)?;
 		}
 		Ok(())
 	}
@@ -748,17 +746,11 @@ impl Slice<'_> {
 			let qpc = chroma_qp((self.qp + self.chroma_qp_offset[c]).clamp(0, 51));
 			let weights = self.scaling.list4(mb.kind.intra(), c + 1);
 			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc, weights[0])?;
+			let factors = Factors4x4::new(weights, qpc);
 			for (blk, dc) in dc.into_iter().enumerate() {
 				let ac = (mb.total[16 + 4 * c + blk] != 0).then_some(&mb.chroma_ac[c][blk]);
-				let Some(d) = scale_residual(dc, ac, qpc, weights)? else {
-					continue;
-				};
-				add(
-					&mut self.pic.planes[1 + c],
-					x0 / 2 + 4 * (blk % 2),
-					y0 / 2 + 4 * (blk / 2),
-					&d,
-				);
+				let (x, y) = (x0 / 2 + 4 * (blk % 2), y0 / 2 + 4 * (blk / 2));
+				add_apart(&mut self.pic.planes[1 + c], x, y, &factors, dc, ac)?;
 			}
 		}
 		Ok(())
@@ -766,6 +758,9 @@ impl Slice<'_> {
 
 	/// The luma residual of an inter macroblock.
 	fn inter_residual(&mut self, addr: usize, mb: &Mb) -> Result<(), Error> {
+		if mb.cbp & 15 == 0 {
+			return Ok(());
+		}
 		let (x0, y0) = self.origin(addr);
 		if mb.transform_8x8 {
 			for blk in 0..4 {
@@ -773,14 +768,13 @@ impl Slice<'_> {
 			}
 			return Ok(());
 		}
-		let weights = self.scaling.list4(false, 0);
+		let factors = Factors4x4::new(self.scaling.list4(false, 0), self.qp);
 		for blk in 0..16 {
 			let at = raster(blk);
 			if mb.total[at] == 0 {
 				continue;
 			}
-			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 0, self.qp, None, weights, &mut d)?;
+			let d = factors.scale(&mb.luma[blk], None)?;
 			add(&mut self.pic.planes[0], x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
 		}
 		Ok(())
@@ -790,7 +784,7 @@ impl Slice<'_> {
 	fn luma_residual8x8(&mut self, mb: &Mb, blk: usize, x: usize, y: usize) -> Result<(), Error> {
 		if mb.cbp & (1 << blk) != 0 {
 			let weights = self.scaling.list8(mb.kind.intra());
-			let d = transform::scale8x8(&mb.luma.as_chunks::<4>().0[blk], self.qp, weights)?;
+			let d = Factors8x8::new(weights, self.qp).scale(&mb.luma.as_chunks::<4>().0[blk])?;
 			let plane = &mut self.pic.planes[0];
 			let at = (y + PAD) * plane.stride + x + PAD;
 			transform::add8x8(&d, &mut plane.data[at..], plane.stride);
@@ -821,17 +815,24 @@ pub fn mv_range(level: Level) -> [(i32, i32); 2] {
 	}
 }
 
-/// Combines a separately scaled DC coefficient with the block's AC levels, if coded.
-fn scale_residual(dc: i32, ac: Option<&[i32; 16]>, qp: i32, weights: &[u8; 16]) -> Result<Option<[i32; 16]>, Error> {
-	let mut d = [0; 16];
+/// Adds the residual of a 4x4 block whose DC coefficient `dc` was coded and scaled apart, with its AC
+/// levels, if coded, to the prediction at (`x`, `y`) of `plane`.
+fn add_apart(
+	plane: &mut Plane,
+	x: usize,
+	y: usize,
+	factors: &Factors4x4,
+	dc: i32,
+	ac: Option<&[i32; 16]>,
+) -> Result<(), Error> {
 	if let Some(levels) = ac {
-		transform::scale(levels, 1, qp, Some(dc), weights, &mut d)?;
+		add(plane, x, y, &factors.scale(levels, Some(dc))?);
 	} else if dc != 0 {
-		d[0] = dc;
-	} else {
-		return Ok(None);
+		let stride = plane.stride;
+		let at = (y + PAD) * stride + x + PAD;
+		transform::add_dc4x4(dc, &mut plane.data[at..], stride);
 	}
-	Ok(Some(d))
+	Ok(())
 }
 
 /// Adds a scaled 4x4 block's inverse transform to the prediction at (`x`, `y`) of `plane`.

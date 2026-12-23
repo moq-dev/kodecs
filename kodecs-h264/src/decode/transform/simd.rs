@@ -10,9 +10,40 @@ use neon::*;
 #[cfg(target_arch = "x86_64")]
 use sse2::*;
 
+use super::Factors;
+
 /// Half of the final division by 64, on the DC alone. No pass halves it, so it reaches every sample
 /// whole and rounds each one.
 const DC_ROUND: [i32; 4] = [32, 0, 0, 0];
+
+/// [`Factors::apply`](super::Factors::apply) in lanes, or `None` where a level or a result is outside
+/// 16 bits, as only damaged or extreme input has. From a 16-bit level, a result stays under
+/// 32768 * 255 * 29 * 16, short of 2^32 by far more than 2^16, so none wraps to look like it fits.
+#[inline]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+pub fn scale<const ROWS: usize>(
+	level: impl Fn(usize) -> i32,
+	factors: &Factors<ROWS>,
+	dc: i32,
+) -> Option<[[i32; 4]; ROWS]> {
+	let shift = Shift::new(factors.shift);
+	let bias = load(&[1 << 15; 4]);
+	let mut biased = load(&[0; 4]);
+	let mut d = [[0; 4]; ROWS];
+	for (y, d) in d.iter_mut().enumerate() {
+		let row = load(&[level(4 * y), level(4 * y + 1), level(4 * y + 2), level(4 * y + 3)]);
+		let scaled = shift.apply(mul(row, load(&factors.rows[y])));
+		// Biased, what fits 16 bits sets none above them.
+		biased = or(biased, or(add(row, bias), add(scaled, bias)));
+		*d = store(if y == 0 {
+			add(scaled, load(&[dc, 0, 0, 0]))
+		} else {
+			scaled
+		});
+	}
+	under::<16>(biased).then_some(d)
+}
 
 /// One pass of the 4x4 transform (8-338 to 8-345) over each lane.
 #[inline]
@@ -128,6 +159,61 @@ mod sse2 {
 
 	#[inline]
 	#[target_feature(enable = "sse2")]
+	pub fn store(v: Lanes) -> [i32; 4] {
+		// SAFETY: both are 16 bytes of plain integers.
+		unsafe { core::mem::transmute(v) }
+	}
+
+	/// The products of `a`, within 16 bits, and `b`, from 0 to 32767.
+	#[inline]
+	#[target_feature(enable = "sse2")]
+	pub fn mul(a: Lanes, b: Lanes) -> Lanes {
+		// The high halves' products are 0, as `b`'s are.
+		_mm_madd_epi16(a, b)
+	}
+
+	#[inline]
+	#[target_feature(enable = "sse2")]
+	pub fn or(a: Lanes, b: Lanes) -> Lanes {
+		_mm_or_si128(a, b)
+	}
+
+	/// Whether every lane is unsigned and under 2 to the `N`.
+	#[inline]
+	#[target_feature(enable = "sse2")]
+	pub fn under<const N: i32>(v: Lanes) -> bool {
+		_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_srli_epi32::<N>(v), _mm_setzero_si128())) == 0xffff
+	}
+
+	/// A shift left, or rounding, right.
+	pub struct Shift {
+		left: Lanes,
+		round: Lanes,
+		right: Lanes,
+	}
+
+	impl Shift {
+		/// Left by `bits`, or right by their negation.
+		#[inline]
+		#[target_feature(enable = "sse2")]
+		pub fn new(bits: i32) -> Self {
+			let right = (-bits).max(0);
+			Self {
+				left: _mm_cvtsi32_si128(bits.max(0)),
+				round: _mm_set1_epi32((1 << right) >> 1),
+				right: _mm_cvtsi32_si128(right),
+			}
+		}
+
+		#[inline]
+		#[target_feature(enable = "sse2")]
+		pub fn apply(&self, v: Lanes) -> Lanes {
+			_mm_sra_epi32(_mm_add_epi32(_mm_sll_epi32(v, self.left), self.round), self.right)
+		}
+	}
+
+	#[inline]
+	#[target_feature(enable = "sse2")]
 	pub fn add(a: Lanes, b: Lanes) -> Lanes {
 		_mm_add_epi32(a, b)
 	}
@@ -181,6 +267,50 @@ mod neon {
 	pub fn load(v: &[i32; 4]) -> Lanes {
 		let pair = |lo: i32, hi: i32| vcreate_s32(u64::from(lo as u32) | u64::from(hi as u32) << 32);
 		vcombine_s32(pair(v[0], v[1]), pair(v[2], v[3]))
+	}
+
+	#[inline]
+	#[target_feature(enable = "neon")]
+	pub fn store(v: Lanes) -> [i32; 4] {
+		// SAFETY: both are 16 bytes of plain integers.
+		unsafe { core::mem::transmute(v) }
+	}
+
+	#[inline]
+	#[target_feature(enable = "neon")]
+	pub fn mul(a: Lanes, b: Lanes) -> Lanes {
+		vmulq_s32(a, b)
+	}
+
+	#[inline]
+	#[target_feature(enable = "neon")]
+	pub fn or(a: Lanes, b: Lanes) -> Lanes {
+		vorrq_s32(a, b)
+	}
+
+	/// Whether every lane is unsigned and under 2 to the `N`.
+	#[inline]
+	#[target_feature(enable = "neon")]
+	pub fn under<const N: i32>(v: Lanes) -> bool {
+		vmaxvq_u32(vreinterpretq_u32_s32(v)) >> N == 0
+	}
+
+	/// A shift left, or rounding, right.
+	pub struct Shift(Lanes);
+
+	impl Shift {
+		/// Left by `bits`, or right by their negation.
+		#[inline]
+		#[target_feature(enable = "neon")]
+		pub fn new(bits: i32) -> Self {
+			Self(vdupq_n_s32(bits))
+		}
+
+		#[inline]
+		#[target_feature(enable = "neon")]
+		pub fn apply(&self, v: Lanes) -> Lanes {
+			vrshlq_s32(v, self.0)
+		}
 	}
 
 	#[inline]

@@ -115,7 +115,8 @@ pub struct Picture {
 pub struct Motion {
 	/// Whether each macroblock is intra predicted.
 	pub intra: Vec<bool>,
-	/// The list 0 and list 1 motion vector of each 4x4 block, in raster order.
+	/// The list 0 and list 1 motion vector of each 4x4 block, in raster order, zero where an inter
+	/// block doesn't use the list, as the deblocking filter relies on.
 	pub mv: Vec<[[[i16; 2]; 16]; 2]>,
 	/// `refIdxL0` and `refIdxL1` of each 8x8 block, -1 where the block doesn't use the list.
 	pub ref_idx: Vec<[[i8; 4]; 2]>,

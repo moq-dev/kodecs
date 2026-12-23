@@ -39,8 +39,115 @@ fn scaled(product: i64, shift: i32) -> Result<i32, Error> {
 	})
 }
 
-/// Scales a 4x4 block's coefficients, given in scan order from scan position `first`, into
-/// raster order (8.5.6, 8.5.12.1). `dc` replaces coefficient 0 when coded apart.
+/// What a block of `ROWS` by 4 coefficients scales by, for every block of a macroblock that shares
+/// its list and QP.
+pub struct Factors<const ROWS: usize> {
+	/// Each coefficient's weight times its normalization, in raster order, within 15 bits.
+	rows: [[i32; 4]; ROWS],
+	/// The bits the products then shift left by, or rounding, right by when negative.
+	shift: i32,
+}
+
+/// A 4x4 block's.
+pub type Factors4x4 = Factors<4>;
+/// An 8x8 block's, two rows of 4 to each of its own.
+pub type Factors8x8 = Factors<16>;
+
+impl<const ROWS: usize> Factors<ROWS> {
+	/// `weights` are in the scan order `scan` inverts.
+	#[inline(always)]
+	fn with<const N: usize>(weights: &[u8; N], scan: &[usize; N], norm: &[[i32; 4]; ROWS], shift: i32) -> Self {
+		let rows = if *weights == [16; N] {
+			norm.map(|row| row.map(|norm| 16 * norm))
+		} else {
+			std::array::from_fn(|y| std::array::from_fn(|x| i32::from(weights[scan[4 * y + x]]) * norm[y][x]))
+		};
+		Self { rows, shift }
+	}
+
+	/// Scales the levels `level` gives by raster position into raster order, with `dc`, scaled
+	/// apart, added to the first.
+	#[inline(always)]
+	fn apply(&self, level: impl Fn(usize) -> i32, dc: i32) -> Result<[[i32; 4]; ROWS], Error> {
+		#[cfg(any(
+			all(target_arch = "aarch64", target_feature = "neon"),
+			all(target_arch = "x86_64", target_feature = "sse2")
+		))]
+		// SAFETY: the target has the feature, by the `cfg`.
+		if let Some(d) = unsafe { simd::scale(&level, self, dc) } {
+			return Ok(d);
+		}
+		self.apply_each(level, dc)
+	}
+
+	/// [`apply`](Self::apply) a coefficient at a time, for a target without vectors or a block whose
+	/// levels are too large for their lanes.
+	#[inline(never)]
+	fn apply_each(&self, level: impl Fn(usize) -> i32, dc: i32) -> Result<[[i32; 4]; ROWS], Error> {
+		let mut d = self.rows;
+		for (at, d) in d.as_flattened_mut().iter_mut().enumerate() {
+			*d = scaled(i64::from(level(at)) * i64::from(*d), self.shift)?;
+		}
+		d[0][0] += dc;
+		Ok(d)
+	}
+}
+
+/// The scan position of each raster position of a 4x4 block.
+const SCAN: [usize; 16] = {
+	let mut scan = [0; 16];
+	let mut i = 0;
+	while i < 16 {
+		scan[ZIGZAG[i] as usize] = i;
+		i += 1;
+	}
+	scan
+};
+
+/// [`NORM_ADJUST`] by QP remainder and raster position.
+const NORM_4X4: [[[i32; 4]; 4]; 6] = {
+	let mut norm = [[[0; 4]; 4]; 6];
+	let mut i = 0;
+	while i < 6 * 16 {
+		norm[i / 16][i / 4 % 4][i % 4] = NORM_ADJUST[i / 16][NORM_CLASS[i % 16] as usize];
+		i += 1;
+	}
+	norm
+};
+
+impl Factors4x4 {
+	/// The factors of 4x4 blocks at `qp` with `weights`, in scan order (8.5.9, 8.5.12.1).
+	pub fn new(weights: &[u8; 16], qp: i32) -> Self {
+		Self::with(weights, &SCAN, &NORM_4X4[(qp % 6) as usize], qp / 6 - 4)
+	}
+
+	/// Scales a block's levels, given in scan order, into raster order (8.5.6, 8.5.12.1). With `dc`,
+	/// the DC coefficient coded and scaled apart, they start from scan position 1.
+	pub fn scale(&self, levels: &[i32; 16], dc: Option<i32>) -> Result<[i32; 16], Error> {
+		let d = match dc {
+			None => self.apply(|at| levels[SCAN[at]], 0),
+			Some(dc) => self.apply(|at| if at == 0 { 0 } else { levels[SCAN[at] - 1] }, dc),
+		};
+		Ok(*d?.as_flattened().first_chunk().expect("16 coefficients"))
+	}
+}
+
+impl Factors8x8 {
+	/// The factors of luma 8x8 blocks at `qp` with `weights`, in scan order (8.5.9, 8.5.13.1).
+	pub fn new(weights: &[u8; 64], qp: i32) -> Self {
+		Self::with(weights, &SCAN_8X8, &NORM_8X8[(qp % 6) as usize], qp / 6 - 6)
+	}
+
+	/// Scales a block's four interleaved lists of levels into raster order (8.5.7, 8.5.13.1).
+	pub fn scale(&self, levels: &[[i32; 16]; 4]) -> Result<[i32; 64], Error> {
+		let d = self.apply(|at| levels[SCAN_8X8[at] % 4][SCAN_8X8[at] / 4], 0)?;
+		Ok(*d.as_flattened().first_chunk().expect("64 coefficients"))
+	}
+}
+
+/// Scales one 4x4 block as [`Factors4x4::scale`] does, for the encoder: `first` is the scan position
+/// `levels` start from, 1 where `dc` was coded apart.
+#[cfg(any(test, feature = "encode"))]
 pub fn scale(
 	levels: &[i32; 16],
 	first: usize,
@@ -49,21 +156,19 @@ pub fn scale(
 	weights: &[u8; 16],
 	out: &mut [i32; 16],
 ) -> Result<(), Error> {
-	*out = [0; 16];
-	let norm = &NORM_ADJUST[(qp % 6) as usize];
-	for (i, &level) in levels[..16 - first].iter().enumerate() {
-		if level == 0 {
-			continue;
-		}
-		let scan = i + first;
-		let at = ZIGZAG[scan] as usize;
-		let factor = i32::from(weights[scan]) * norm[NORM_CLASS[at] as usize];
-		out[at] = scaled(i64::from(level) * i64::from(factor), qp / 6 - 4)?;
-	}
-	if let Some(dc) = dc {
-		out[0] = dc;
-	}
+	debug_assert_eq!(first, usize::from(dc.is_some()));
+	*out = Factors4x4::new(weights, qp).scale(levels, dc)?;
 	Ok(())
+}
+
+/// Adds a residual of `dc` alone to the prediction in `dst`, as [`add4x4`] does.
+pub fn add_dc4x4(dc: i32, dst: &mut [u8], stride: usize) {
+	let residual = (dc + 32) >> 6;
+	let (up, down) = (residual.clamp(0, 255) as u8, (-residual).clamp(0, 255) as u8);
+	for y in 0..4 {
+		let row: &mut [u8; 4] = dst[y * stride..].first_chunk_mut().expect("4 samples");
+		*row = row.map(|sample| sample.saturating_add(up).saturating_sub(down));
+	}
 }
 
 /// The 4x4 inverse transform (8.5.12.2), adding the residual to the prediction in `dst`, 4
@@ -157,20 +262,27 @@ const NORM_ADJUST_8X8: [[i32; 6]; 6] = [
 ];
 const NORM_CLASS_8X8: [[usize; 4]; 4] = [[0, 3, 4, 3], [3, 1, 5, 1], [4, 5, 2, 5], [3, 1, 5, 1]];
 
-/// Scales the four interleaved coefficient lists for an 8x8 transform (8.5.7, 8.5.13.1).
-pub fn scale8x8(levels: &[[i32; 16]; 4], qp: i32, weights: &[u8; 64]) -> Result<[i32; 64], Error> {
-	let mut out = [0; 64];
-	let norm = &NORM_ADJUST_8X8[(qp % 6) as usize];
-	for (i, at) in ZIGZAG_8X8.into_iter().enumerate() {
-		let level = levels[i % 4][i / 4];
-		if level != 0 {
-			let class = NORM_CLASS_8X8[at / 8 % 4][at % 4];
-			let factor = i32::from(weights[i]) * norm[class];
-			out[at] = scaled(i64::from(level) * i64::from(factor), qp / 6 - 6)?;
-		}
+/// The scan position of each raster position of an 8x8 block.
+const SCAN_8X8: [usize; 64] = {
+	let mut scan = [0; 64];
+	let mut i = 0;
+	while i < 64 {
+		scan[ZIGZAG_8X8[i]] = i;
+		i += 1;
 	}
-	Ok(out)
-}
+	scan
+};
+
+/// [`NORM_ADJUST_8X8`] by QP remainder and raster position, in fours.
+const NORM_8X8: [[[i32; 4]; 16]; 6] = {
+	let mut norm = [[[0; 4]; 16]; 6];
+	let mut i = 0;
+	while i < 6 * 64 {
+		norm[i / 64][i / 4 % 16][i % 4] = NORM_ADJUST_8X8[i / 64][NORM_CLASS_8X8[i / 8 % 4][i % 4]];
+		i += 1;
+	}
+	norm
+};
 
 /// The 8x8 inverse transform (8.5.13.2), adding the residual to the prediction in `dst`, 8
 /// samples of each of 8 rows `stride` apart, clipped to 8 bits.
