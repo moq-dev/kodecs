@@ -15,7 +15,7 @@
 use crate::spa::{
 	param::{
 		ParamType,
-		audio::{AudioFormat, AudioInfoRaw},
+		audio::{AudioChannel, AudioFormat, AudioInfoRaw},
 		format::{FormatProperties as F, MediaSubtype, MediaType},
 		format_utils,
 		video::{VideoFormat, VideoInfoRaw},
@@ -24,7 +24,6 @@ use crate::spa::{
 		ChoiceValue, Object, Pod, PodBuf, PodProp, Property, PropertyFlags, Value, ValueArray,
 		deserialize::PodDeserializer,
 	},
-	sys,
 	utils::{Choice, ChoiceEnum, ChoiceFlags, Fd, Fraction, Id, Rectangle, SpaTypes},
 };
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -292,7 +291,7 @@ fn values() -> Vec<Value> {
 	let mut leaves = vec![
 		Value::None,
 		Value::Bool(true),
-		Value::Id(Id(sys::SPA_VIDEO_FORMAT_BGRx)),
+		Value::Id(Id(VideoFormat::BGRx.as_raw())),
 		Value::Int(-7),
 		Value::Long(i64::MIN),
 		Value::Float(f32::NAN),
@@ -308,7 +307,7 @@ fn values() -> Vec<Value> {
 	}
 	let arrays = [
 		ValueArray::Bool(vec![true, false, true]),
-		ValueArray::Id(vec![Id(sys::SPA_AUDIO_CHANNEL_FL), Id(sys::SPA_AUDIO_CHANNEL_FR)]),
+		ValueArray::Id(vec![Id(AudioChannel::FL.as_raw()), Id(AudioChannel::FR.as_raw())]),
 		ValueArray::Int(vec![]),
 		ValueArray::Int(vec![1, 2, 3]),
 		ValueArray::Long(vec![0, 0x0100_0000_0000_0002]),
@@ -351,12 +350,12 @@ fn values() -> Vec<Value> {
 			},
 		)),
 		ChoiceValue::Double(Choice(flags, ChoiceEnum::None(0.5))),
-		ChoiceValue::Id(Choice(flags, ChoiceEnum::None(Id(sys::SPA_VIDEO_FORMAT_RGBA)))),
+		ChoiceValue::Id(Choice(flags, ChoiceEnum::None(Id(VideoFormat::RGBA.as_raw())))),
 		ChoiceValue::Id(Choice(
 			flags,
 			ChoiceEnum::Enum {
-				default: Id(sys::SPA_VIDEO_FORMAT_BGRx),
-				alternatives: vec![Id(sys::SPA_VIDEO_FORMAT_RGBA)],
+				default: Id(VideoFormat::BGRx.as_raw()),
+				alternatives: vec![Id(VideoFormat::RGBA.as_raw())],
 			},
 		)),
 		ChoiceValue::Rectangle(Choice(
@@ -432,7 +431,7 @@ fn values() -> Vec<Value> {
 	audio.set_rate(48000);
 	audio.set_channels(2).expect("within the channel limit");
 	let mut positions = audio.position();
-	positions[..2].copy_from_slice(&[sys::SPA_AUDIO_CHANNEL_FL, sys::SPA_AUDIO_CHANNEL_FR]);
+	positions[..2].copy_from_slice(&[AudioChannel::FL, AudioChannel::FR]);
 	audio.set_position(positions);
 	let audio = Value::Object(Object {
 		type_: SpaTypes::ObjectParamFormat.as_raw(),

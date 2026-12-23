@@ -3,7 +3,7 @@
 
 //! Properties are used to pass around arbitrary key/value pairs.
 //!
-//! This module contains wrappers for [`pw_properties`](crate::sys::pw_properties) and related items.
+//! This module contains wrappers for [`pw_properties`](https://docs.pipewire.org/group__pw__properties.html) and related items.
 
 use std::{ffi::CString, fmt};
 
@@ -23,18 +23,13 @@ pub use box_::*;
 pub struct Properties(crate::sys::pw_properties);
 
 impl Properties {
-	/// Borrow the underlying C structure.
-	pub fn as_raw(&self) -> &crate::sys::pw_properties {
-		&self.0
-	}
-
 	/// Obtain a pointer to the underlying `pw_properties` struct.
 	///
 	/// The pointer is only valid for the lifetime of the [`Properties`] struct the pointer was obtained from,
 	/// and must not be dereferenced after it is dropped.
 	///
 	/// Ownership of the `pw_properties` struct is not transferred to the caller and must not be manually freed.
-	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_properties {
+	pub(crate) fn as_raw_ptr(&self) -> *mut crate::sys::pw_properties {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 

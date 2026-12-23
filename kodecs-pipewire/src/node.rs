@@ -7,7 +7,7 @@
 //! For receiving and consuming or producting and sending data from/to PipeWire, see
 //! [streams](crate::stream).
 //!
-//! This module contains wrappers for [`pw_node`](crate::sys::pw_node) and related items.
+//! This module contains wrappers for [`pw_node`](https://docs.pipewire.org/group__pw__node.html) and related items.
 
 use bitflags::bitflags;
 use libc::c_void;
@@ -16,9 +16,10 @@ use std::{fmt, mem};
 
 use crate::listener::{Registration, dispatch};
 
-use crate::spa::{pod::Pod, spa_interface_call_method};
+use crate::spa::{pod::Pod, spa_interface_call_method, utils::result::Error as SpaError};
 use crate::{
-	proxy::{Listener, Proxy},
+	Error,
+	proxy::{Listener, Proxy, sent},
 	types::ObjectType,
 };
 
@@ -28,6 +29,8 @@ pub struct Node {
 	proxy: Proxy,
 }
 
+/// The methods return once the request is sent. The server reports a refusal, such as a missing
+/// permission, through [`ProxyListenerLocalBuilder::error`](crate::proxy::ProxyListenerLocalBuilder::error).
 impl Node {
 	/// Build callbacks for this thread. Keep the registered listener alive to receive events.
 	#[must_use = "Use the builder to register event callbacks"]
@@ -44,18 +47,23 @@ impl Node {
 	///
 	/// # Permissions
 	/// Requires [`X`](crate::permissions::PermissionFlags::X) permissions on the node.
-	// FIXME: Return result?
-	pub fn subscribe_params(&self, ids: &[crate::spa::param::ParamType]) {
-		unsafe {
+	///
+	/// # Errors
+	/// Returns [`Error::SpaError`] if the request cannot be sent, with `EINVAL` for over
+	/// `u32::MAX` ids.
+	pub fn subscribe_params(&self, ids: &[crate::spa::param::ParamType]) -> Result<(), Error> {
+		let len = u32::try_from(ids.len()).map_err(|_| SpaError::new(libc::EINVAL))?;
+		// SAFETY: this holds a live node proxy, and `ParamType` is `repr(transparent)` over the C
+		// enum, `len` of which outlive the call.
+		sent(unsafe {
 			spa_interface_call_method!(
 				self.proxy.as_ptr(),
 				crate::sys::pw_node_methods,
 				subscribe_params,
 				ids.as_ptr() as *mut _,
-				// Clamping never matters: `u32::MAX` ids would fill 16 GiB.
-				u32::try_from(ids.len()).unwrap_or(u32::MAX)
-			);
-		}
+				len
+			)
+		})
 	}
 
 	/// Enumerate node parameters
@@ -71,12 +79,21 @@ impl Node {
 	/// `id`: the parameter id to enum, or [`None`] to allow any id \
 	/// `start`: the start index or 0 for the first param \
 	/// `num`: the maximum number of params to retrieve ([`u32::MAX`] may be used to retrieve all params)
+	///
+	/// # Errors
+	/// Returns [`Error::SpaError`] if the request cannot be sent.
 	// FIXME: Add filter parameter
-	// FIXME: Return result?
-	pub fn enum_params(&self, seq: i32, id: Option<crate::spa::param::ParamType>, start: u32, num: u32) {
+	pub fn enum_params(
+		&self,
+		seq: i32,
+		id: Option<crate::spa::param::ParamType>,
+		start: u32,
+		num: u32,
+	) -> Result<(), Error> {
 		let id = id.map(|id| id.as_raw()).unwrap_or(crate::sys::PW_ID_ANY);
 
-		unsafe {
+		// SAFETY: this holds a live node proxy, and a NULL filter allows every param.
+		sent(unsafe {
 			spa_interface_call_method!(
 				self.proxy.as_ptr(),
 				crate::sys::pw_node_methods,
@@ -86,8 +103,8 @@ impl Node {
 				start,
 				num,
 				std::ptr::null()
-			);
-		}
+			)
+		})
 	}
 
 	/// Set a parameter on the node.
@@ -95,8 +112,12 @@ impl Node {
 	/// # Permissions
 	/// Requires [`W`](crate::permissions::PermissionFlags::W) and
 	/// [`X`](crate::permissions::PermissionFlags::X) permissions on the node.
-	pub fn set_param(&self, id: crate::spa::param::ParamType, flags: u32, param: &Pod) {
-		unsafe {
+	///
+	/// # Errors
+	/// Returns [`Error::SpaError`] if the request cannot be sent.
+	pub fn set_param(&self, id: crate::spa::param::ParamType, flags: u32, param: &Pod) -> Result<(), Error> {
+		// SAFETY: this holds a live node proxy, and `param` outlives the call.
+		sent(unsafe {
 			spa_interface_call_method!(
 				self.proxy.as_ptr(),
 				crate::sys::pw_node_methods,
@@ -104,8 +125,8 @@ impl Node {
 				id.as_raw(),
 				flags,
 				param.as_raw_ptr()
-			);
-		}
+			)
+		})
 	}
 }
 
@@ -148,16 +169,6 @@ pub struct NodeListenerLocalBuilder<'a> {
 pub struct NodeInfoRef(crate::sys::pw_node_info);
 
 impl NodeInfoRef {
-	/// Borrow the underlying C structure.
-	pub fn as_raw(&self) -> &crate::sys::pw_node_info {
-		&self.0
-	}
-
-	/// Return a non-owning pointer valid only for this borrow.
-	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_node_info {
-		std::ptr::addr_of!(self.0).cast_mut()
-	}
-
 	/// Global ID of this node.
 	pub fn id(&self) -> u32 {
 		self.0.id

@@ -3,7 +3,7 @@
 
 //! The core singleton object used in communication with a PipeWire instance.
 //!
-//! This module contains wrappers for [`pw_core`](crate::sys::pw_core) and related items.
+//! This module contains wrappers for [`pw_core`](https://docs.pipewire.org/group__pw__core.html) and related items.
 
 use bitflags::bitflags;
 use libc::{c_char, c_void};
@@ -36,13 +36,8 @@ pub const PW_ID_CORE: u32 = crate::sys::PW_ID_CORE;
 pub struct Core(crate::sys::pw_core);
 
 impl Core {
-	/// Borrow the underlying C structure.
-	pub fn as_raw(&self) -> &crate::sys::pw_core {
-		&self.0
-	}
-
 	/// Return a non-owning pointer valid only for this borrow.
-	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_core {
+	pub(crate) fn as_raw_ptr(&self) -> *mut crate::sys::pw_core {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 

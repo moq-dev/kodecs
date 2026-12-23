@@ -13,7 +13,7 @@ pub mod video;
 /// Different parameter types that can be queried
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct ParamType(pub crate::spa::sys::spa_param_type);
+pub struct ParamType(pub u32);
 
 #[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
 impl ParamType {
@@ -53,12 +53,68 @@ impl ParamType {
 	pub const ProcessLatency: Self = Self(crate::spa::sys::SPA_PARAM_ProcessLatency);
 
 	/// Obtain a [`ParamType`] from a raw `spa_param_type` variant.
-	pub fn from_raw(raw: crate::spa::sys::spa_param_type) -> Self {
+	pub fn from_raw(raw: u32) -> Self {
 		Self(raw)
 	}
 
-	/// Get the raw [`crate::spa::sys::spa_param_type`] representing this `ParamType`.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_param_type {
+	/// Get the raw `spa_param_type` representing this `ParamType`.
+	pub fn as_raw(&self) -> u32 {
+		self.0
+	}
+}
+
+/// Key identifying a property in a [`Buffers`](ParamType::Buffers) object.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ParamBuffers(pub u32);
+
+#[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
+impl ParamBuffers {
+	/// number of buffers (Int)
+	pub const Buffers: Self = Self(crate::spa::sys::SPA_PARAM_BUFFERS_buffers);
+	/// number of data planes per buffer (Int)
+	pub const Blocks: Self = Self(crate::spa::sys::SPA_PARAM_BUFFERS_blocks);
+	/// size of a data plane in bytes (Int)
+	pub const Size: Self = Self(crate::spa::sys::SPA_PARAM_BUFFERS_size);
+	/// stride of a data plane in bytes (Int)
+	pub const Stride: Self = Self(crate::spa::sys::SPA_PARAM_BUFFERS_stride);
+	/// alignment of a data plane in bytes (Int)
+	pub const Align: Self = Self(crate::spa::sys::SPA_PARAM_BUFFERS_align);
+	/// storage the planes may use, a bit `1 << id` per [`DataType`](crate::spa::buffer::DataType) (Int)
+	pub const DataType: Self = Self(crate::spa::sys::SPA_PARAM_BUFFERS_dataType);
+	/// required metadata, a bit `1 << id` per [`MetaType`](crate::spa::meta::MetaType) (Int)
+	pub const MetaType: Self = Self(crate::spa::sys::SPA_PARAM_BUFFERS_metaType);
+
+	/// Obtain a [`ParamBuffers`] from a raw `spa_param_buffers` variant.
+	pub fn from_raw(raw: u32) -> Self {
+		Self(raw)
+	}
+
+	/// Get the raw `spa_param_buffers` representing this `ParamBuffers`.
+	pub fn as_raw(&self) -> u32 {
+		self.0
+	}
+}
+
+/// Key identifying a property in a [`Meta`](ParamType::Meta) object.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ParamMeta(pub u32);
+
+#[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
+impl ParamMeta {
+	/// kind of metadata (Id enum [`MetaType`](crate::spa::meta::MetaType))
+	pub const Type: Self = Self(crate::spa::sys::SPA_PARAM_META_type);
+	/// size of the metadata in bytes (Int)
+	pub const Size: Self = Self(crate::spa::sys::SPA_PARAM_META_size);
+	/// features the metadata supports (Int)
+	pub const Features: Self = Self(crate::spa::sys::SPA_PARAM_META_features);
+
+	/// Obtain a [`ParamMeta`] from a raw `spa_param_meta` variant.
+	pub fn from_raw(raw: u32) -> Self {
+		Self(raw)
+	}
+
+	/// Get the raw `spa_param_meta` representing this `ParamMeta`.
+	pub fn as_raw(&self) -> u32 {
 		self.0
 	}
 }

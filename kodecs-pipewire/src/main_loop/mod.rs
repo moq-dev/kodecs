@@ -3,7 +3,7 @@
 
 //! Wrapper that runs a [loop](crate::loop_) in the current thread.
 //!
-//! This module contains wrappers for [`pw_main_loop`](crate::sys::pw_main_loop) and related items.
+//! This module contains wrappers for [`pw_main_loop`](https://docs.pipewire.org/group__pw__main__loop.html) and related items.
 
 use std::{cell::Cell, ptr};
 
@@ -36,23 +36,14 @@ impl MainLoop {
 	fn new(properties: Option<&crate::spa::utils::dict::DictRef>) -> Result<Self, Error> {
 		crate::init();
 
-		unsafe {
-			let props = properties.map_or(ptr::null(), |props| props.as_raw()).cast_mut();
-
-			let api = crate::loader::api()?;
-			let ptr = ptr::NonNull::new(api.pw_main_loop_new(props)).ok_or(Error::CreationFailed)?;
-
-			// Leaked on failure: destroying a main loop without a loop dereferences NULL.
-			Self::from_raw(ptr)
-		}
-	}
-
-	/// # Safety
-	/// As [`MainLoopRc::from_raw`].
-	unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_main_loop>) -> Result<Self, Error> {
-		// SAFETY: the caller passes a live main loop.
-		let loop_ = unsafe { crate::loaded().pw_main_loop_get_loop(ptr.as_ptr()) };
+		let props = properties.map_or(ptr::null(), |props| props.as_raw_ptr().cast_const());
+		let api = crate::loader::api()?;
+		// SAFETY: `props` is NULL or a live dictionary, which the call copies.
+		let ptr = ptr::NonNull::new(unsafe { api.pw_main_loop_new(props) }).ok_or(Error::CreationFailed)?;
+		// SAFETY: the main loop is live.
+		let loop_ = unsafe { api.pw_main_loop_get_loop(ptr.as_ptr()) };
 		if loop_.is_null() {
+			// Leaked: destroying a main loop without a loop dereferences NULL.
 			return Err(Error::CreationFailed);
 		}
 		// SAFETY: the loop is live and unowned by other threads, and `Drop` unhooks and leaves it
@@ -68,14 +59,8 @@ impl MainLoop {
 		})
 	}
 
-	/// Borrow the underlying C structure.
-	pub fn as_raw(&self) -> &crate::sys::pw_main_loop {
-		// SAFETY: this owns the main loop.
-		unsafe { self.ptr.as_ref() }
-	}
-
 	/// Return a non-owning pointer valid only for this borrow.
-	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_main_loop {
+	pub(crate) fn as_raw_ptr(&self) -> *mut crate::sys::pw_main_loop {
 		self.ptr.as_ptr()
 	}
 

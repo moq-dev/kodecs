@@ -4,6 +4,7 @@
 pub mod meta;
 
 use crate::spa::utils::Region;
+use meta::MetaType;
 use std::{
 	fmt::Debug,
 	os::fd::{BorrowedFd, RawFd},
@@ -29,12 +30,12 @@ impl DataType {
 	pub const SyncObj: Self = Self(crate::spa::sys::SPA_DATA_SyncObj);
 
 	/// Wrap a storage type ID, preserving unknown values.
-	pub fn from_raw(raw: crate::spa::sys::spa_data_type) -> Self {
+	pub fn from_raw(raw: u32) -> Self {
 		Self(raw)
 	}
 
 	/// Return the SPA storage type ID.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_data_type {
+	pub fn as_raw(&self) -> u32 {
 		self.0
 	}
 }
@@ -79,11 +80,6 @@ bitflags::bitflags! {
 pub struct Data(crate::spa::sys::spa_data);
 
 impl Data {
-	/// Borrow the plane descriptor without taking ownership of its memory or descriptor.
-	pub fn as_raw(&self) -> &crate::spa::sys::spa_data {
-		&self.0
-	}
-
 	/// How this plane is backed.
 	pub fn type_(&self) -> DataType {
 		DataType::from_raw(self.0.type_)
@@ -148,6 +144,8 @@ bitflags::bitflags! {
 	pub struct ChunkFlags: i32 {
 		/// Chunk data is corrupted in some way
 		const CORRUPTED = 1<<0;
+		/// Chunk data is neutral for its media type, such as silence
+		const EMPTY = 1<<1;
 	}
 }
 
@@ -157,11 +155,6 @@ bitflags::bitflags! {
 pub struct Chunk(crate::spa::sys::spa_chunk);
 
 impl Chunk {
-	/// Borrow the underlying chunk descriptor.
-	pub fn as_raw(&self) -> &crate::spa::sys::spa_chunk {
-		&self.0
-	}
-
 	/// Number of valid bytes.
 	pub fn size(&self) -> u32 {
 		self.0.size
@@ -211,7 +204,7 @@ impl Debug for Chunk {
 
 /// The SPA buffer owned by a dequeued PipeWire buffer.
 #[repr(transparent)]
-pub struct Buffer(crate::spa::sys::spa_buffer);
+pub(crate) struct Buffer(crate::spa::sys::spa_buffer);
 
 impl Buffer {
 	/// Borrow an existing SPA buffer exclusively without taking ownership.
@@ -223,7 +216,7 @@ impl Buffer {
 	/// A nonnegative descriptor in a plane whose kind carries one must stay open as long.
 	/// Mappings and metadata exposed as slices must be initialized. Writable planes must be
 	/// exclusively writable for the duration of the borrow.
-	pub unsafe fn from_raw<'a>(raw: *mut crate::spa::sys::spa_buffer) -> &'a mut Self {
+	pub(crate) unsafe fn from_raw<'a>(raw: *mut crate::spa::sys::spa_buffer) -> &'a mut Self {
 		unsafe { &mut *raw.cast() }
 	}
 
@@ -258,13 +251,13 @@ impl Buffer {
 		unsafe { chunk.cast::<Chunk>().as_mut() }
 	}
 
-	/// The payload of the first metadata record with the requested SPA type.
-	pub fn metadata(&self, kind: u32) -> Option<&[u8]> {
+	/// The payload of the first metadata record of this kind.
+	pub fn metadata(&self, kind: MetaType) -> Option<&[u8]> {
 		if self.0.n_metas == 0 || self.0.metas.is_null() {
 			return None;
 		}
 		let records = unsafe { std::slice::from_raw_parts(self.0.metas, self.0.n_metas as usize) };
-		let meta = records.iter().find(|m| m.type_ == kind)?;
+		let meta = records.iter().find(|m| m.type_ == kind.as_raw())?;
 		if meta.size == 0 {
 			return Some(&[]);
 		}
@@ -277,7 +270,7 @@ impl Buffer {
 	/// The visible region of a video frame, or `None` when the producer set none.
 	pub fn crop(&self) -> Option<Region> {
 		// An unused region has a zero dimension, which `video_damage` ends at.
-		let bytes = self.metadata(crate::spa::sys::SPA_META_VideoCrop)?;
+		let bytes = self.metadata(MetaType::VideoCrop)?;
 		meta::video_damage(bytes).next().map(|crop| crop.region)
 	}
 }
@@ -338,6 +331,6 @@ mod tests {
 		raw.n_metas = 3;
 		// SAFETY: `raw` outlives the borrow, and its count points at no records.
 		let buffer = unsafe { Buffer::from_raw(&mut raw) };
-		assert_eq!(buffer.metadata(0), None);
+		assert_eq!(buffer.metadata(MetaType::Invalid), None);
 	}
 }

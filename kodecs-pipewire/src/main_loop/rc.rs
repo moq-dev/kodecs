@@ -3,7 +3,6 @@
 
 use std::{
 	ops::Deref,
-	ptr,
 	rc::{Rc, Weak},
 };
 
@@ -31,21 +30,6 @@ impl MainLoopRc {
 	pub fn new(properties: Option<&crate::spa::utils::dict::DictRef>) -> Result<Self, Error> {
 		let main_loop = MainLoop::new(properties)?;
 
-		Ok(Self {
-			inner: Rc::new(main_loop),
-		})
-	}
-
-	/// Create a new main loop from a raw [`pw_main_loop`](`crate::sys::pw_main_loop`), taking ownership of it.
-	///
-	/// # Safety
-	/// The provided pointer must point to a valid, well aligned [`pw_main_loop`](`crate::sys::pw_main_loop`).
-	///
-	/// The raw loop should not be manually destroyed or moved, as the new [`MainLoopRc`] takes ownership of it.
-	/// This thread enters the loop until the last [`MainLoopRc`] drops, so no other thread may.
-	/// It stays the caller's when this fails with [`Error::CreationFailed`] because it has no loop.
-	pub unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_main_loop>) -> Result<Self, Error> {
-		let main_loop = unsafe { MainLoop::from_raw(ptr) }?;
 		Ok(Self {
 			inner: Rc::new(main_loop),
 		})

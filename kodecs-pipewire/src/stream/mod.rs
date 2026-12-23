@@ -3,7 +3,7 @@
 
 //! Streams are higher-level objects providing a convenient way to send and receive data streams to/from PipeWire.
 //!
-//! This module contains wrappers for [`pw_stream`](crate::sys::pw_stream) and related itmes.
+//! This module contains wrappers for [`pw_stream`](https://docs.pipewire.org/group__pw__stream.html) and related items.
 
 use crate::buffer::{Buffer, Pool, assert_none_dequeued};
 use crate::listener::{Registration, dispatch};
@@ -128,11 +128,6 @@ impl Clone for Time {
 }
 
 impl Time {
-	/// Borrow the underlying C structure.
-	pub fn as_raw(&self) -> &crate::sys::pw_time {
-		&self.0
-	}
-
 	/// The monotonic timestamp (in nanoseconds) of this report.
 	pub fn now(&self) -> i64 {
 		self.0.now
@@ -208,14 +203,8 @@ pub struct Stream {
 }
 
 impl Stream {
-	/// Borrow the underlying C structure.
-	pub fn as_raw(&self) -> &crate::sys::pw_stream {
-		// SAFETY: a stream is reachable only until it is destroyed.
-		unsafe { self.ptr.as_ref() }
-	}
-
 	/// Return a non-owning pointer valid only for this borrow.
-	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_stream {
+	pub(crate) fn as_raw_ptr(&self) -> *mut crate::sys::pw_stream {
 		self.ptr.as_ptr()
 	}
 
@@ -393,7 +382,7 @@ impl Stream {
 	/// should be returned to the stream once processing is complete. Its data stays
 	/// mapped only until the stream disconnects, renegotiates, or is destroyed, which
 	/// can happen whenever the loop iterates.
-	pub unsafe fn dequeue_raw_buffer(&self) -> *mut crate::sys::pw_buffer {
+	pub(crate) unsafe fn dequeue_raw_buffer(&self) -> *mut crate::sys::pw_buffer {
 		unsafe { crate::loaded().pw_stream_dequeue_buffer(self.as_raw_ptr()) }
 	}
 
@@ -407,7 +396,7 @@ impl Stream {
 	///
 	/// The buffer pointer should be one obtained from this stream instance by
 	/// a call to [Self::dequeue_raw_buffer()].
-	pub unsafe fn queue_raw_buffer(&self, buffer: *mut crate::sys::pw_buffer) {
+	pub(crate) unsafe fn queue_raw_buffer(&self, buffer: *mut crate::sys::pw_buffer) {
 		unsafe {
 			crate::loaded().pw_stream_queue_buffer(self.as_raw_ptr(), buffer);
 		}
@@ -1165,7 +1154,7 @@ bitflags! {
 	/// let _ = kodecs_pipewire::stream::StreamFlags::DRIVER;
 	/// ```
 	#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-	pub struct StreamFlags: crate::sys::pw_stream_flags {
+	pub struct StreamFlags: u32 {
 		/// Ask the session manager to connect a suitable peer.
 		const AUTOCONNECT = crate::sys::PW_STREAM_FLAG_AUTOCONNECT;
 		/// Start inactive until [`Stream::set_active`] enables processing.

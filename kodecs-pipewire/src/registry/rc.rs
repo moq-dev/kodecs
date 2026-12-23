@@ -42,7 +42,7 @@ impl RegistryRc {
 	///
 	/// The raw registry must not be manually destroyed or moved, as the new [`RegistryRc`] takes
 	/// ownership of it.
-	pub unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_registry>, core: crate::core::CoreRc) -> Self {
+	pub(crate) unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_registry>, core: crate::core::CoreRc) -> Self {
 		let registry = unsafe { RegistryBox::from_raw(ptr) };
 
 		Self {

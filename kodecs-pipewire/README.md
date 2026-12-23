@@ -11,7 +11,20 @@ Forked from pipewire-rs 0.10.1
 Last checked on 2026-12-04 through `main` at
 [`8f8e2212`](https://gitlab.freedesktop.org/pipewire/pipewire-rs/-/commit/8f8e22120d),
 with no published advisories for `pipewire` or `libspa`. The three later commits
-wrap `pw_stream_get_nsec`, add video color enums, and fix a build-time
+wrap `pw_stream_get_nsec`, add video color enums (taken here), and fix a build-time
 `type-info.c` check. None is a fix to the forked code.
+
+These parts no longer follow upstream, so read its changes to them and apply any fix by hand:
+
+- **Raw bindings**: private, with no `as_raw`, `from_raw`, or raw buffer access to a C object. The
+  numeric IDs that `VideoFormat` and the like wrap still convert.
+- **Callbacks and teardown** (`listener.rs`, `teardown.rs`): one registration type, and objects
+  dropped in a callback are destroyed after it.
+- **Main loop and channel** (`loop_`, `main_loop`, `channel.rs`): the creating thread owns the loop
+  until it drops, and the channel is an eventfd.
+- **Stream buffers** (`stream`, `buffer`, `spa/buffer`): dequeued only in `process`, and kept past it
+  only as a `Lease`.
+- **PODs** (`spa/pod`, `spa/param/format_utils.rs`): written in Rust over byte slices.
+- **Loading** (`loader.rs`): `libpipewire` is opened at runtime.
 
 Only regenerating the checked-in FFI definitions requires PipeWire development headers and bindgen. Run `bindgen.sh` with the include directory holding `spa-0.2` and `pipewire-0.3`.

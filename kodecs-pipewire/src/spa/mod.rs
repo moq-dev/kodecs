@@ -5,20 +5,23 @@ pub use buffer::meta;
 pub mod param;
 pub mod pod;
 pub mod support;
+#[cfg(test)]
+mod test;
 pub mod utils;
 
-/// C ABI declarations generated from the PipeWire SPA headers.
+// C ABI declarations generated from the PipeWire SPA headers.
 #[expect(clippy::allow_attributes, reason = "bindgen output")]
 #[allow(
+	dead_code,
 	missing_docs,
 	non_upper_case_globals,
 	non_camel_case_types,
 	non_snake_case,
 	clippy::unnecessary_operation,
 	clippy::identity_op,
-	reason = "names from the C headers, and layout assertions"
+	reason = "names and unused items, some re-exported, from the C headers, and layout assertions"
 )]
-pub mod sys;
+pub(crate) mod sys;
 
 /// Invoke a required version-zero method on a live SPA interface.
 /// Pass `version = n` before the method name for an optional versioned method.
@@ -26,10 +29,9 @@ pub mod sys;
 /// # Safety
 /// The interface, method table type, callback arguments, and calling thread
 /// must satisfy the method's ABI contract.
-#[macro_export]
 macro_rules! spa_interface_call_method {
     ($interface:expr, $methods:ty, $method:ident $(, $arg:expr)* $(,)?) => {{
-        $crate::spa_interface_call_method!($interface, $methods, version = 0, $method $(, $arg)*)
+        $crate::spa::spa_interface_call_method!($interface, $methods, version = 0, $method $(, $arg)*)
             .expect("missing SPA interface method")
     }};
     ($interface:expr, $methods:ty, version = $version:expr, $method:ident $(, $arg:expr)* $(,)?) => {{
@@ -44,4 +46,4 @@ macro_rules! spa_interface_call_method {
         }
     }};
 }
-pub use crate::spa_interface_call_method;
+pub(crate) use spa_interface_call_method;

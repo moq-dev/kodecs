@@ -5,7 +5,7 @@
 //!
 //! For a wrapper that continuously runs a loop in the current thread, see [`main_loop`](crate::main_loop).
 //!
-//! This module contains wrappers for [`pw_loop`](crate::sys::pw_loop) and related items.
+//! This module contains wrappers for [`pw_loop`](https://docs.pipewire.org/group__pw__loop.html) and related items.
 
 use std::{convert::TryInto, os::unix::prelude::*, ptr, rc::Rc, time::Duration};
 
@@ -59,11 +59,6 @@ fn source_or_abort(source: *mut crate::spa::sys::spa_source) -> ptr::NonNull<cra
 pub struct Loop(crate::sys::pw_loop);
 
 impl Loop {
-	/// Borrow the underlying C structure.
-	pub fn as_raw(&self) -> &crate::sys::pw_loop {
-		&self.0
-	}
-
 	/// The loop's `spa_loop_control` interface.
 	fn control(&self) -> crate::spa::sys::spa_interface {
 		// `pw_loop_new` fails rather than return a loop without its interfaces.
@@ -81,7 +76,7 @@ impl Loop {
 	}
 
 	/// Return a non-owning pointer valid only for this borrow.
-	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_loop {
+	pub(crate) fn as_raw_ptr(&self) -> *mut crate::sys::pw_loop {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 
@@ -334,7 +329,7 @@ impl TryFrom<Timeout> for c_int {
 }
 
 /// A registered event source with a borrowed SPA handle.
-pub trait IsSource {
+trait IsSource {
 	/// Return a valid pointer to a raw `spa_source`.
 	fn as_ptr(&self) -> *mut crate::spa::sys::spa_source;
 }

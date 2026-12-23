@@ -15,12 +15,12 @@ impl Direction {
 	pub const Output: Self = Self(crate::spa::sys::SPA_DIRECTION_OUTPUT);
 
 	/// Wrap a direction ID, preserving unknown values.
-	pub fn from_raw(raw: crate::spa::sys::spa_direction) -> Self {
+	pub fn from_raw(raw: u32) -> Self {
 		Self(raw)
 	}
 
 	/// Return the SPA direction ID.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_direction {
+	pub fn as_raw(&self) -> u32 {
 		self.0
 	}
 

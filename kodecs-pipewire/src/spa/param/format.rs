@@ -7,7 +7,7 @@ use std::ops::Range;
 
 /// Different media types
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub struct MediaType(pub crate::spa::sys::spa_media_type);
+pub struct MediaType(pub u32);
 
 #[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
 impl MediaType {
@@ -27,19 +27,19 @@ impl MediaType {
 	pub const Application: Self = Self(crate::spa::sys::SPA_MEDIA_TYPE_application);
 
 	/// Obtain a [`MediaType`] from a raw `spa_media_type` variant.
-	pub fn from_raw(raw: crate::spa::sys::spa_media_type) -> Self {
+	pub fn from_raw(raw: u32) -> Self {
 		Self(raw)
 	}
 
-	/// Get the raw [`crate::spa::sys::spa_media_type`] representing this `MediaType`.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_media_type {
+	/// Get the raw `spa_media_type` representing this `MediaType`.
+	pub fn as_raw(&self) -> u32 {
 		self.0
 	}
 }
 
 /// Different media sub-types
 #[derive(Debug, PartialEq, PartialOrd, Eq, Clone, Copy)]
-pub struct MediaSubtype(pub crate::spa::sys::spa_media_subtype);
+pub struct MediaSubtype(pub u32);
 
 #[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
 impl MediaSubtype {
@@ -166,19 +166,19 @@ impl MediaSubtype {
 	}
 
 	/// Obtain a [`MediaSubtype`] from a raw `spa_media_subtype` variant.
-	pub fn from_raw(raw: crate::spa::sys::spa_media_subtype) -> Self {
+	pub fn from_raw(raw: u32) -> Self {
 		Self(raw)
 	}
 
-	/// Get the raw [`crate::spa::sys::spa_media_subtype`] representing this `MediaSubtype`.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_media_subtype {
+	/// Get the raw `spa_media_subtype` representing this `MediaSubtype`.
+	pub fn as_raw(&self) -> u32 {
 		self.0
 	}
 }
 
 /// Key identifying a property in an SPA format object.
 #[derive(Debug, PartialEq, PartialOrd, Eq, Clone, Copy)]
-pub struct FormatProperties(pub crate::spa::sys::spa_format);
+pub struct FormatProperties(pub u32);
 
 #[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
 impl FormatProperties {
@@ -300,12 +300,12 @@ impl FormatProperties {
 	}
 
 	/// Obtain a [`FormatProperties`] from a raw `spa_format` variant.
-	pub fn from_raw(raw: crate::spa::sys::spa_format) -> Self {
+	pub fn from_raw(raw: u32) -> Self {
 		Self(raw)
 	}
 
-	/// Get the raw [`crate::spa::sys::spa_format`] representing this `FormatProperties`.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_format {
+	/// Get the raw `spa_format` representing this `FormatProperties`.
+	pub fn as_raw(&self) -> u32 {
 		self.0
 	}
 }

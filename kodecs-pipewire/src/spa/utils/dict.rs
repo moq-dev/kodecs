@@ -4,8 +4,6 @@
 //! Dictionary types and traits.
 
 use bitflags::bitflags;
-// re-exported as used in the static_dict! macro implementation
-pub use crate::spa::sys::spa_dict_item;
 use std::{ffi::CStr, fmt, marker::PhantomData};
 
 /// Borrowed SPA dictionary of C string keys and values.
@@ -13,17 +11,12 @@ use std::{ffi::CStr, fmt, marker::PhantomData};
 pub struct DictRef(crate::spa::sys::spa_dict);
 
 impl DictRef {
-	/// Returns a reference to the raw [`crate::spa::sys::spa_dict`] this struct represents.
-	pub fn as_raw(&self) -> &crate::spa::sys::spa_dict {
-		&self.0
-	}
-
-	/// Returns the pointer to the raw [`crate::spa::sys::spa_dict`] this struct represents.
+	/// Returns the pointer to the raw `spa_dict` this struct represents.
 	///
 	/// # Safety
 	/// The returned pointer must not be used after the [`DictRef`] reference this method is called on becomes invalid.
-	pub fn as_raw_ptr(&self) -> *mut crate::spa::sys::spa_dict {
-		self.as_raw() as *const _ as *mut _
+	pub(crate) fn as_raw_ptr(&self) -> *mut crate::spa::sys::spa_dict {
+		std::ptr::from_ref(&self.0).cast_mut()
 	}
 
 	/// An iterator over all key-value pairs as `(&CStr, &CStr)` tuples.
@@ -232,7 +225,7 @@ mod tests {
 
 	#[test]
 	fn null_value() {
-		let items = [spa_dict_item {
+		let items = [crate::spa::sys::spa_dict_item {
 			key: c"media.class".as_ptr(),
 			value: std::ptr::null(),
 		}];

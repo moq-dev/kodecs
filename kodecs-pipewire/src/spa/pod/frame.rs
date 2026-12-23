@@ -30,7 +30,7 @@ impl Pod {
 	/// # Safety
 	/// The eight-byte-aligned pointer must address the entire padded frame,
 	/// initialized and immutable for the returned lifetime.
-	pub unsafe fn from_raw<'a>(ptr: *const sys::spa_pod) -> &'a Self {
+	pub(crate) unsafe fn from_raw<'a>(ptr: *const sys::spa_pod) -> &'a Self {
 		let size = unsafe { (*ptr).size } as usize;
 		// Only a 32-bit target can overflow, where no frame that large fits in memory.
 		#[expect(clippy::expect_used, reason = "the safety contract rules it out")]
@@ -46,7 +46,7 @@ impl Pod {
 		&self.0
 	}
 	/// Return the borrowed frame address for C calls. Do not mutate or free it.
-	pub fn as_raw_ptr(&self) -> *mut sys::spa_pod {
+	pub(crate) fn as_raw_ptr(&self) -> *mut sys::spa_pod {
 		self.0.as_ptr().cast_mut().cast()
 	}
 	/// Read the object header and property frames without decoding their values.

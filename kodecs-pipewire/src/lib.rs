@@ -18,8 +18,10 @@ descriptor of a kind that carries one, and with
 [`Error::InteriorNul`] or `None` in place of upstream's panics on NUL bytes in strings and
 NULL chunks, and with saturated loop timeouts and timer durations, skipped NULL info events,
 and `EINVAL` for over `u32::MAX` stream params or client permissions and for audio channels
-over the limit in place of its other panics, and with `client::Client` methods returning
-whether their request was sent. Loading needs libpipewire 0.3.50 or newer.
+over the limit in place of its other panics, with no access to the C bindings or pointers,
+with typed channel positions, metadata kinds, and `Buffers` and `Meta` keys in place of raw
+constants, and with `client::Client`, `node::Node`, and
+`metadata::Metadata` methods returning whether their request was sent. Loading needs libpipewire 0.3.50 or newer.
 
 Unlike upstream, safe code cannot cause a use-after-free, data race, or null dereference:
 listeners may outlive their objects and drop themselves from their callbacks, a stream,
@@ -132,17 +134,17 @@ pub use error::Error;
 pub(crate) use loader::loaded;
 pub use loader::{LoadError, load, load_from};
 
-/// C ABI declarations generated from the PipeWire client headers.
+// C ABI declarations generated from the PipeWire client headers.
 #[expect(clippy::allow_attributes, reason = "bindgen output")]
 #[allow(
-	missing_docs,
+	dead_code,
 	non_upper_case_globals,
 	non_camel_case_types,
 	non_snake_case,
 	clippy::all,
-	reason = "names and table from the C headers"
+	reason = "names, table, and unused items from the C headers"
 )]
-pub mod sys;
+mod sys;
 
 /// Daemon text as UTF-8, replacing invalid bytes and mapping NULL to `""`.
 ///

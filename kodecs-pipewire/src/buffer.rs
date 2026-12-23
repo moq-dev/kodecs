@@ -3,7 +3,7 @@
 use super::stream::Stream;
 
 use crate::Error;
-use crate::spa::buffer::{Chunk, Data};
+use crate::spa::buffer::{Chunk, Data, meta::MetaType};
 use crate::spa::utils::Region;
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
@@ -94,9 +94,9 @@ impl Buffer<'_> {
 		self.spa().map_or(&[], crate::spa::buffer::Buffer::datas)
 	}
 
-	/// The payload of the first metadata record of SPA type `kind`, which the stream asks for with
+	/// The payload of the first metadata record of this `kind`, which the stream asks for with
 	/// a [`Meta`](crate::spa::param::ParamType::Meta) param. [`spa::meta`](crate::spa::meta) reads it.
-	pub fn metadata(&self, kind: u32) -> Option<&[u8]> {
+	pub fn metadata(&self, kind: MetaType) -> Option<&[u8]> {
 		self.spa()?.metadata(kind)
 	}
 

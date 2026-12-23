@@ -13,7 +13,7 @@ pub const MAX_CHANNELS: usize = crate::spa::sys::SPA_AUDIO_MAX_CHANNELS as usize
 /// within each frame. Planar formats store each channel in a separate plane.
 #[repr(transparent)]
 #[derive(Debug, PartialEq, PartialOrd, Eq, Clone, Copy)]
-pub struct AudioFormat(pub crate::spa::sys::spa_audio_format);
+pub struct AudioFormat(pub u32);
 
 #[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
 impl AudioFormat {
@@ -178,14 +178,108 @@ impl AudioFormat {
 	}
 
 	/// Obtain an [`AudioFormat`] from a raw `spa_audio_format` variant.
-	pub fn from_raw(raw: crate::spa::sys::spa_audio_format) -> Self {
+	pub fn from_raw(raw: u32) -> Self {
 		Self(raw)
 	}
 
-	/// Get the raw [`crate::spa::sys::spa_audio_format`] representing this `AudioFormat`.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_audio_format {
+	/// Get the raw `spa_audio_format` representing this `AudioFormat`.
+	pub fn as_raw(&self) -> u32 {
 		self.0
 	}
 }
 
-pub use crate::spa::sys::spa_audio_channel as AudioChannel;
+/// The speaker position of an audio channel.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct AudioChannel(pub u32);
+
+#[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
+impl AudioChannel {
+	/// Unspecified position.
+	pub const Unknown: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_UNKNOWN);
+	/// Not available.
+	pub const NA: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_NA);
+	/// Mono stream.
+	pub const Mono: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_MONO);
+	/// Front left.
+	pub const FL: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_FL);
+	/// Front right.
+	pub const FR: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_FR);
+	/// Front center.
+	pub const FC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_FC);
+	/// Low-frequency effects.
+	pub const LFE: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_LFE);
+	/// Side left.
+	pub const SL: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_SL);
+	/// Side right.
+	pub const SR: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_SR);
+	/// Front left of center.
+	pub const FLC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_FLC);
+	/// Front right of center.
+	pub const FRC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_FRC);
+	/// Rear center.
+	pub const RC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_RC);
+	/// Rear left.
+	pub const RL: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_RL);
+	/// Rear right.
+	pub const RR: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_RR);
+	/// Top center.
+	pub const TC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TC);
+	/// Top front left.
+	pub const TFL: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TFL);
+	/// Top front center.
+	pub const TFC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TFC);
+	/// Top front right.
+	pub const TFR: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TFR);
+	/// Top rear left.
+	pub const TRL: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TRL);
+	/// Top rear center.
+	pub const TRC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TRC);
+	/// Top rear right.
+	pub const TRR: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TRR);
+	/// Rear left of center.
+	pub const RLC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_RLC);
+	/// Rear right of center.
+	pub const RRC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_RRC);
+	/// Front left wide.
+	pub const FLW: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_FLW);
+	/// Front right wide.
+	pub const FRW: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_FRW);
+	/// Second low-frequency effects.
+	pub const LFE2: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_LFE2);
+	/// Front left high.
+	pub const FLH: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_FLH);
+	/// Front center high.
+	pub const FCH: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_FCH);
+	/// Front right high.
+	pub const FRH: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_FRH);
+	/// Top front left of center.
+	pub const TFLC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TFLC);
+	/// Top front right of center.
+	pub const TFRC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TFRC);
+	/// Top side left.
+	pub const TSL: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TSL);
+	/// Top side right.
+	pub const TSR: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_TSR);
+	/// Left low-frequency effects.
+	pub const LLFE: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_LLFE);
+	/// Right low-frequency effects.
+	pub const RLFE: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_RLFE);
+	/// Bottom center.
+	pub const BC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_BC);
+	/// Bottom left of center.
+	pub const BLC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_BLC);
+	/// Bottom right of center.
+	pub const BRC: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_BRC);
+	/// First auxiliary channel. The rest follow it in order, through 4095 past it.
+	pub const AUX0: Self = Self(crate::spa::sys::SPA_AUDIO_CHANNEL_AUX0);
+
+	/// Obtain an [`AudioChannel`] from a raw `spa_audio_channel` variant.
+	pub fn from_raw(raw: u32) -> Self {
+		Self(raw)
+	}
+
+	/// Get the raw `spa_audio_channel` representing this `AudioChannel`.
+	pub fn as_raw(&self) -> u32 {
+		self.0
+	}
+}

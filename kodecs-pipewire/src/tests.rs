@@ -529,7 +529,7 @@ fn video_stream_negotiates_and_flows() {
 						}
 					})
 					.register();
-				node.enum_params(0, Some(ParamType::EnumFormat), 0, u32::MAX);
+				node.enum_params(0, Some(ParamType::EnumFormat), 0, u32::MAX).unwrap();
 				*linked.borrow_mut() = Some((link, link_listener, node, listener));
 			}
 			if source.state() == StreamState::Streaming {
@@ -761,6 +761,88 @@ fn proxy_keeps_its_core_connected() {
 	assert_eq!(changes.get(), 1);
 	drop(metadata);
 	drop(listener);
+}
+
+/// Node and metadata requests that cannot be sent return the errno, as a client's do.
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn unsent_requests_fail() {
+	use crate::sys::{pw_metadata_methods, pw_node_methods};
+	use std::ffi::{c_char, c_int, c_void};
+
+	unsafe extern "C" fn subscribe(_: *mut c_void, _: *mut u32, _: u32) -> c_int {
+		-1
+	}
+	unsafe extern "C" fn enumerate(
+		_: *mut c_void,
+		_: c_int,
+		_: u32,
+		_: u32,
+		_: u32,
+		_: *const spa::sys::spa_pod,
+	) -> c_int {
+		-2
+	}
+	unsafe extern "C" fn set_param(_: *mut c_void, _: u32, _: u32, _: *const spa::sys::spa_pod) -> c_int {
+		-3
+	}
+	unsafe extern "C" fn set(_: *mut c_void, _: u32, _: *const c_char, _: *const c_char, _: *const c_char) -> c_int {
+		-4
+	}
+	unsafe extern "C" fn clear(_: *mut c_void) -> c_int {
+		-5
+	}
+	static NODE: pw_node_methods = pw_node_methods {
+		version: 0,
+		add_listener: None,
+		subscribe_params: Some(subscribe),
+		enum_params: Some(enumerate),
+		set_param: Some(set_param),
+		send_command: None,
+	};
+	static METADATA: pw_metadata_methods = pw_metadata_methods {
+		version: 0,
+		add_listener: None,
+		set_property: Some(set),
+		clear: Some(clear),
+	};
+
+	let (daemon, _mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let registry = core.get_registry_rc().unwrap();
+	let id = default_metadata(&core, &registry);
+	let metadata = metadata(&registry, id);
+	// The daemon refuses to bind metadata as a node, but only once the loop runs.
+	let node: Node = registry
+		.bind(&GlobalObject {
+			id,
+			permissions: PermissionFlags::empty(),
+			type_: ObjectType::Node,
+			version: 0,
+			props: None::<&DictRef>,
+		})
+		.unwrap();
+	let param = PodBuf::new(&Value::Int(1)).unwrap();
+	let requests = || {
+		[
+			node.subscribe_params(&[ParamType::EnumFormat]),
+			node.enum_params(0, None, 0, u32::MAX),
+			node.set_param(ParamType::Props, 0, &param),
+			metadata.set_property(0, "kodecs.unsent", None, Some("1")),
+			metadata.clear(),
+		]
+		.map(errno)
+	};
+	assert_eq!(requests(), [None; 5]);
+
+	// libpipewire fails a request only when it cannot grow its send buffer, so stand in for it.
+	let replace = |proxy: &Proxy, funcs: *const c_void| {
+		// SAFETY: a proxy starts with its interface, which only this thread uses.
+		unsafe { (*proxy.as_ptr().cast::<spa::sys::spa_interface>()).cb.funcs = funcs };
+	};
+	replace(node.upcast_ref(), (&raw const NODE).cast());
+	replace(metadata.upcast_ref(), (&raw const METADATA).cast());
+	assert_eq!(requests(), [Some(1), Some(2), Some(3), Some(4), Some(5)]);
 }
 
 /// A second connection watches and manages the first through its client object.

@@ -22,9 +22,6 @@ bindgen --no-prepend-enum-name --no-doc-comments --clang-macro-fallback \
 sed -i '/^\s*pub unsafe fn new</,/^\s*}$/d' src/sys.rs
 # Opaque PipeWire objects are thread-affine, so keep them !Send and !Sync.
 sed -i 's/^\t_unused: \[u8; 0\],$/\t_unused: [u8; 0],\n\t_marker: ::core::marker::PhantomData<(*mut u8, ::core::marker::PhantomPinned)>,/' src/sys.rs
-# Keep libloading out of the public API; only the crate's loader uses the table.
-sed -i -e 's/^pub struct Symbols /pub(crate) struct Symbols /' \
-  -e 's/^\(\s*\)pub unsafe fn from_library</\1pub(crate) unsafe fn from_library</' src/sys.rs
 # The layout assertions hold the x86_64 Linux ABI the merge queue tests on, so gate them there, in
 # place of an outer allow the workspace lints reject; the module allows those clippy lints.
 sed -i 's/^#\[allow(clippy::unnecessary_operation, clippy::identity_op)\]$/#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]/' \

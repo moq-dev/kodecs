@@ -5,7 +5,7 @@
 //!
 //! It can be used to connect to another PipeWire instance (the main daemon, for example) and interact with it.
 //!
-//! This module contains wrappers for [`pw_context`](crate::sys::pw_context) and related items.
+//! This module contains wrappers for [`pw_context`](https://docs.pipewire.org/group__pw__context.html) and related items.
 
 use std::ptr;
 
@@ -28,13 +28,8 @@ pub use rc::*;
 pub struct Context(crate::sys::pw_context);
 
 impl Context {
-	/// Borrow the underlying C structure.
-	pub fn as_raw(&self) -> &crate::sys::pw_context {
-		&self.0
-	}
-
 	/// Return a non-owning pointer valid only for this borrow.
-	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_context {
+	pub(crate) fn as_raw_ptr(&self) -> *mut crate::sys::pw_context {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 

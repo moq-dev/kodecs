@@ -3,14 +3,16 @@ mod direction;
 pub use direction::Direction;
 pub mod dict;
 pub mod result;
+/// A ratio of two integers, such as frames per second.
 pub use crate::spa::sys::spa_fraction as Fraction;
-pub use crate::spa::sys::spa_hook_list as HookList;
+/// A position in pixels.
 pub use crate::spa::sys::spa_point as Point;
+/// Dimensions in pixels.
 pub use crate::spa::sys::spa_rectangle as Rectangle;
+/// A rectangle at a position.
 pub use crate::spa::sys::spa_region as Region;
 use bitflags::bitflags;
 pub use result::SpaResult as Result;
-use std::os::raw::c_uint;
 
 use crate::spa::pod::CanonicalFixedSizedPod;
 
@@ -76,7 +78,7 @@ pub enum ChoiceEnum<T: CanonicalFixedSizedPod> {
 
 /// SPA type ID for a POD, interface pointer, command, event or object.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct SpaTypes(pub c_uint);
+pub struct SpaTypes(pub u32);
 
 #[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
 impl SpaTypes {
@@ -175,19 +177,19 @@ impl SpaTypes {
 	/// Start of the other vendor type range.
 	pub const VendorOther: Self = Self(crate::spa::sys::SPA_TYPE_VENDOR_Other);
 
-	/// Obtain a [`SpaTypes`] from a raw `c_uint` variant.
-	pub fn from_raw(raw: c_uint) -> Self {
+	/// Obtain a [`SpaTypes`] from a raw SPA type ID.
+	pub fn from_raw(raw: u32) -> Self {
 		Self(raw)
 	}
 
-	/// Get the raw [`c_uint`] representing this `SpaTypes`.
-	pub fn as_raw(&self) -> c_uint {
+	/// Get the raw SPA type ID representing this `SpaTypes`.
+	pub fn as_raw(&self) -> u32 {
 		self.0
 	}
 }
 
 /// Low-level listener hook management.
-pub mod hook {
+pub(crate) mod hook {
 	use crate::spa::sys::spa_hook;
 	/// Unlink a listener and notify the owner at its registered address.
 	///

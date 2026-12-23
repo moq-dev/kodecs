@@ -3,5 +3,3 @@
 
 mod raw;
 pub use raw::*;
-
-pub use crate::spa::sys::spa_video_info as VideoInfo;

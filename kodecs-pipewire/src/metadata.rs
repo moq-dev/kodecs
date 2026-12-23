@@ -12,7 +12,8 @@ use crate::listener::{Registration, dispatch};
 
 use crate::spa::spa_interface_call_method;
 use crate::{
-	proxy::{Listener, Proxy},
+	Error,
+	proxy::{Listener, Proxy, sent},
 	types::ObjectType,
 };
 
@@ -24,6 +25,8 @@ pub struct Metadata {
 
 crate::proxy::impl_proxy_wrapper!(Metadata, ObjectType::Metadata);
 
+/// The methods return once the request is sent. The server reports a refusal, such as a missing
+/// permission, through [`ProxyListenerLocalBuilder::error`](crate::proxy::ProxyListenerLocalBuilder::error).
 impl Metadata {
 	/// Build callbacks for this thread. Keep the registered listener alive to receive events.
 	#[must_use = "Use the builder to register event callbacks"]
@@ -35,7 +38,6 @@ impl Metadata {
 	}
 
 	/// Request a property update, or remove the key with `value = None`.
-	/// Does not wait for the server or report the method status.
 	///
 	/// # Permissions
 	/// Requires [`W`](crate::permissions::PermissionFlags::W) and
@@ -43,19 +45,15 @@ impl Metadata {
 	/// Also requires [`M`](crate::permissions::PermissionFlags::M) on the `subject` global.
 	///
 	/// # Errors
-	/// Returns `InteriorNul` if any argument contains a NUL byte.
-	pub fn set_property(
-		&self,
-		subject: u32,
-		key: &str,
-		type_: Option<&str>,
-		value: Option<&str>,
-	) -> Result<(), crate::Error> {
+	/// Returns [`Error::InteriorNul`] if any argument contains a NUL byte and [`Error::SpaError`]
+	/// if the request cannot be sent.
+	pub fn set_property(&self, subject: u32, key: &str, type_: Option<&str>, value: Option<&str>) -> Result<(), Error> {
 		let key = CString::new(key)?;
 		let type_ = type_.map(CString::new).transpose()?;
 		let value = value.map(CString::new).transpose()?;
-		unsafe {
-			crate::spa::spa_interface_call_method!(
+		// SAFETY: this holds a live metadata proxy, and the strings outlive the call.
+		sent(unsafe {
+			spa_interface_call_method!(
 				self.proxy.as_ptr(),
 				crate::sys::pw_metadata_methods,
 				set_property,
@@ -63,9 +61,8 @@ impl Metadata {
 				key.as_ptr(),
 				type_.as_deref().map_or_else(ptr::null, CStr::as_ptr),
 				value.as_deref().map_or_else(ptr::null, CStr::as_ptr)
-			);
-		}
-		Ok(())
+			)
+		})
 	}
 
 	/// Clear all metadata.
@@ -73,10 +70,12 @@ impl Metadata {
 	/// # Permissions
 	/// Requires [`W`](crate::permissions::PermissionFlags::W) and
 	/// [`X`](crate::permissions::PermissionFlags::X) on the metadata.
-	pub fn clear(&self) {
-		unsafe {
-			crate::spa::spa_interface_call_method!(self.proxy.as_ptr(), crate::sys::pw_metadata_methods, clear,);
-		}
+	///
+	/// # Errors
+	/// Returns [`Error::SpaError`] if the request cannot be sent.
+	pub fn clear(&self) -> Result<(), Error> {
+		// SAFETY: this holds a live metadata proxy.
+		sent(unsafe { spa_interface_call_method!(self.proxy.as_ptr(), crate::sys::pw_metadata_methods, clear) })
 	}
 }
 

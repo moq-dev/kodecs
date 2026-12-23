@@ -18,7 +18,7 @@
 //! configure a pipewire session before handing it to another application. You can, for example, hide certain existing
 //! or new objects or limit the access permissions on an object.
 //!
-//! This module contains wrappers for [`pw_registry`](crate::sys::pw_registry) and related items.
+//! This module contains wrappers for [`pw_registry`](https://docs.pipewire.org/group__pw__registry.html) and related items.
 
 use libc::{c_char, c_void};
 
@@ -44,13 +44,8 @@ pub use rc::*;
 pub struct Registry(crate::sys::pw_registry);
 
 impl Registry {
-	/// Borrow the underlying C structure.
-	pub fn as_raw(&self) -> &crate::sys::pw_registry {
-		&self.0
-	}
-
 	/// Return a non-owning pointer valid only for this borrow.
-	pub fn as_raw_ptr(&self) -> *mut crate::sys::pw_registry {
+	pub(crate) fn as_raw_ptr(&self) -> *mut crate::sys::pw_registry {
 		std::ptr::addr_of!(self.0).cast_mut()
 	}
 

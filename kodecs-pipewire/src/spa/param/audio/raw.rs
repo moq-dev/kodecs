@@ -1,7 +1,7 @@
 // Copyright The pipewire-rs Contributors.
 // SPDX-License-Identifier: MIT
 
-use crate::spa::param::audio::AudioFormat;
+use crate::spa::param::audio::{AudioChannel, AudioFormat, MAX_CHANNELS};
 use crate::spa::pod::{Property, Value, ValueArray};
 use crate::spa::utils::{
 	self,
@@ -17,7 +17,7 @@ bitflags::bitflags! {
 	}
 }
 
-/// Rust representation of [`crate::spa::sys::spa_audio_info_raw`].
+/// Rust representation of `spa_audio_info_raw`.
 #[repr(transparent)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct AudioInfoRaw(crate::spa::sys::spa_audio_info_raw);
@@ -81,19 +81,20 @@ impl AudioInfoRaw {
 		self.0.channels
 	}
 
-	/// Replace the SPA channel IDs in sample order. A zero first ID sets `UNPOSITIONED`, otherwise it is cleared.
-	pub fn set_position(&mut self, position: [u32; crate::spa::sys::SPA_AUDIO_MAX_CHANNELS as usize]) {
-		self.0.position = position;
-		if position[0] == 0 {
+	/// Replace the channel positions in sample order. An `Unknown` first one sets `UNPOSITIONED`,
+	/// otherwise it is cleared.
+	pub fn set_position(&mut self, position: [AudioChannel; MAX_CHANNELS]) {
+		self.0.position = position.map(|channel| channel.as_raw());
+		if position[0] == AudioChannel::Unknown {
 			self.0.flags |= AudioInfoRawFlags::UNPOSITIONED.bits();
 		} else {
 			self.0.flags &= AudioInfoRawFlags::UNPOSITIONED.complement().bits();
 		};
 	}
 
-	/// SPA channel IDs in sample order. Only the first [`channels`](Self::channels) entries apply.
-	pub fn position(&self) -> [u32; crate::spa::sys::SPA_AUDIO_MAX_CHANNELS as usize] {
-		self.0.position
+	/// Channel positions in sample order. Only the first [`channels`](Self::channels) entries apply.
+	pub fn position(&self) -> [AudioChannel; MAX_CHANNELS] {
+		self.0.position.map(AudioChannel::from_raw)
 	}
 
 	/// Apply negotiated audio properties, retaining omitted format, rate and channel count.
@@ -111,13 +112,13 @@ impl AudioInfoRaw {
 	///
 	/// # Panics
 	/// Panics if the channel count exceeds the position array length.
-	pub fn from_raw(raw: crate::spa::sys::spa_audio_info_raw) -> Self {
+	pub(crate) fn from_raw(raw: crate::spa::sys::spa_audio_info_raw) -> Self {
 		assert!(raw.channels as usize <= raw.position.len());
 		Self(raw)
 	}
 
-	/// Get the raw [`crate::spa::sys::spa_audio_info_raw`] representing this `AudioInfoRaw`.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_audio_info_raw {
+	/// Get the raw `spa_audio_info_raw` representing this `AudioInfoRaw`.
+	pub(crate) fn as_raw(&self) -> crate::spa::sys::spa_audio_info_raw {
 		self.0
 	}
 }
@@ -165,7 +166,7 @@ impl From<AudioInfoRaw> for Vec<Property> {
 					.position()
 					.into_iter()
 					.take(value.channels() as usize)
-					.map(utils::Id)
+					.map(|channel| utils::Id(channel.as_raw()))
 					.collect();
 				props.push(Property::new(
 					crate::spa::sys::SPA_FORMAT_AUDIO_position,

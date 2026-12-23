@@ -9,7 +9,7 @@ use crate::spa::utils::{
 /// SPA pixel layout. Components are 8 bits unless specified. A is alpha and x is padding.
 /// Plane order describes the image, which may share one mapping across multiple planes.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct VideoFormat(pub crate::spa::sys::spa_video_format);
+pub struct VideoFormat(pub u32);
 
 #[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
 impl VideoFormat {
@@ -198,12 +198,12 @@ impl VideoFormat {
 	pub const DSP_F32: Self = Self(crate::spa::sys::SPA_VIDEO_FORMAT_DSP_F32);
 
 	/// Obtain a [`VideoFormat`] from a raw `spa_video_format` variant.
-	pub fn from_raw(raw: crate::spa::sys::spa_video_format) -> Self {
+	pub fn from_raw(raw: u32) -> Self {
 		Self(raw)
 	}
 
-	/// Get the raw [`crate::spa::sys::spa_video_format`] representing this `VideoFormat`.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_video_format {
+	/// Get the raw `spa_video_format` representing this `VideoFormat`.
+	pub fn as_raw(&self) -> u32 {
 		self.0
 	}
 }
@@ -228,7 +228,7 @@ bitflags::bitflags! {
 
 /// How fields are arranged within video frames.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct VideoInterlaceMode(pub crate::spa::sys::spa_video_interlace_mode);
+pub struct VideoInterlaceMode(pub u32);
 
 #[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
 impl VideoInterlaceMode {
@@ -245,17 +245,169 @@ impl VideoInterlaceMode {
 	pub const Fields: Self = Self(crate::spa::sys::SPA_VIDEO_INTERLACE_MODE_FIELDS);
 
 	/// Obtain a [`VideoInterlaceMode`] from a raw `spa_video_interlace_mode` variant.
-	pub fn from_raw(raw: crate::spa::sys::spa_video_interlace_mode) -> Self {
+	pub fn from_raw(raw: u32) -> Self {
 		Self(raw)
 	}
 
-	/// Get the raw [`crate::spa::sys::spa_video_interlace_mode`] representing this `VideoInterlaceMode`.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_video_interlace_mode {
+	/// Get the raw `spa_video_interlace_mode` representing this `VideoInterlaceMode`.
+	pub fn as_raw(&self) -> u32 {
 		self.0
 	}
 }
 
-/// Rust representation of [`crate::spa::sys::spa_video_info_raw`].
+/// The range of values color components use.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct VideoColorRange(pub u32);
+
+#[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
+impl VideoColorRange {
+	/// Unspecified range.
+	pub const Unknown: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_RANGE_UNKNOWN);
+	/// Full range, 0 to 255 for 8-bit components.
+	pub const Full: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_RANGE_0_255);
+	/// Limited range, 16 to 235 for 8-bit components, or 240 for chroma.
+	pub const Limited: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_RANGE_16_235);
+
+	/// Obtain a [`VideoColorRange`] from a raw `spa_video_color_range` variant.
+	pub fn from_raw(raw: u32) -> Self {
+		Self(raw)
+	}
+
+	/// Get the raw `spa_video_color_range` representing this `VideoColorRange`.
+	pub fn as_raw(&self) -> u32 {
+		self.0
+	}
+}
+
+/// The matrix converting between RGB and Y'CbCr.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct VideoColorMatrix(pub u32);
+
+#[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
+impl VideoColorMatrix {
+	/// Unspecified matrix.
+	pub const Unknown: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_MATRIX_UNKNOWN);
+	/// Identity, for RGB.
+	pub const RGB: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_MATRIX_RGB);
+	/// FCC, close to BT.601.
+	pub const FCC: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_MATRIX_FCC);
+	/// ITU-R BT.709.
+	pub const BT709: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_MATRIX_BT709);
+	/// ITU-R BT.601.
+	pub const BT601: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_MATRIX_BT601);
+	/// SMPTE 240M.
+	pub const SMPTE240M: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_MATRIX_SMPTE240M);
+	/// ITU-R BT.2020.
+	pub const BT2020: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_MATRIX_BT2020);
+
+	/// Obtain a [`VideoColorMatrix`] from a raw `spa_video_color_matrix` variant.
+	pub fn from_raw(raw: u32) -> Self {
+		Self(raw)
+	}
+
+	/// Get the raw `spa_video_color_matrix` representing this `VideoColorMatrix`.
+	pub fn as_raw(&self) -> u32 {
+		self.0
+	}
+}
+
+/// The function between linear light and encoded component values.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct VideoTransferFunction(pub u32);
+
+#[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
+impl VideoTransferFunction {
+	/// Unspecified function.
+	pub const Unknown: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_UNKNOWN);
+	/// Linear, gamma 1.0.
+	pub const Gamma10: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_GAMMA10);
+	/// Gamma 1.8.
+	pub const Gamma18: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_GAMMA18);
+	/// Gamma 2.0.
+	pub const Gamma20: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_GAMMA20);
+	/// Gamma 2.2.
+	pub const Gamma22: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_GAMMA22);
+	/// ITU-R BT.709.
+	pub const BT709: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_BT709);
+	/// SMPTE 240M.
+	pub const SMPTE240M: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_SMPTE240M);
+	/// sRGB.
+	pub const SRGB: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_SRGB);
+	/// Gamma 2.8.
+	pub const Gamma28: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_GAMMA28);
+	/// Logarithmic, 100:1 range.
+	pub const Log100: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_LOG100);
+	/// Logarithmic, 316.22777:1 range.
+	pub const Log316: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_LOG316);
+	/// ITU-R BT.2020 for 12-bit components.
+	pub const BT2020_12: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_BT2020_12);
+	/// Adobe RGB.
+	pub const AdobeRGB: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_ADOBERGB);
+	/// ITU-R BT.2020 for 10-bit components.
+	pub const BT2020_10: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_BT2020_10);
+	/// SMPTE ST 2084, perceptual quantization (PQ).
+	pub const SMPTE2084: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_SMPTE2084);
+	/// ARIB STD-B67, hybrid log-gamma (HLG).
+	pub const ARIB_STD_B67: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_ARIB_STD_B67);
+	/// ITU-R BT.601.
+	pub const BT601: Self = Self(crate::spa::sys::SPA_VIDEO_TRANSFER_BT601);
+
+	/// Obtain a [`VideoTransferFunction`] from a raw `spa_video_transfer_function` variant.
+	pub fn from_raw(raw: u32) -> Self {
+		Self(raw)
+	}
+
+	/// Get the raw `spa_video_transfer_function` representing this `VideoTransferFunction`.
+	pub fn as_raw(&self) -> u32 {
+		self.0
+	}
+}
+
+/// The chromaticities of the color primaries.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct VideoColorPrimaries(pub u32);
+
+#[expect(non_upper_case_globals, reason = "pipewire-rs API names")]
+impl VideoColorPrimaries {
+	/// Unspecified primaries.
+	pub const Unknown: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_UNKNOWN);
+	/// ITU-R BT.709, shared by sRGB.
+	pub const BT709: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_BT709);
+	/// ITU-R BT.470 System M.
+	pub const BT470M: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_BT470M);
+	/// ITU-R BT.470 System B/G.
+	pub const BT470BG: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_BT470BG);
+	/// SMPTE 170M, for NTSC.
+	pub const SMPTE170M: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_SMPTE170M);
+	/// SMPTE 240M.
+	pub const SMPTE240M: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_SMPTE240M);
+	/// Generic film.
+	pub const Film: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_FILM);
+	/// ITU-R BT.2020.
+	pub const BT2020: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_BT2020);
+	/// Adobe RGB.
+	pub const AdobeRGB: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_ADOBERGB);
+	/// SMPTE ST 428, CIE XYZ.
+	pub const SMPTEST428: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_SMPTEST428);
+	/// SMPTE RP 431, DCI-P3.
+	pub const SMPTERP431: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_SMPTERP431);
+	/// SMPTE EG 432, Display P3.
+	pub const SMPTEEG432: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_SMPTEEG432);
+	/// EBU Tech. 3213.
+	pub const EBU3213: Self = Self(crate::spa::sys::SPA_VIDEO_COLOR_PRIMARIES_EBU3213);
+
+	/// Obtain a [`VideoColorPrimaries`] from a raw `spa_video_color_primaries` variant.
+	pub fn from_raw(raw: u32) -> Self {
+		Self(raw)
+	}
+
+	/// Get the raw `spa_video_color_primaries` representing this `VideoColorPrimaries`.
+	pub fn as_raw(&self) -> u32 {
+		self.0
+	}
+}
+
+/// Rust representation of `spa_video_info_raw`.
 #[repr(transparent)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct VideoInfoRaw(crate::spa::sys::spa_video_info_raw);
@@ -403,44 +555,44 @@ impl VideoInfoRaw {
 		self.0.chroma_site
 	}
 
-	/// Set the SPA component range (full or limited).
-	pub fn set_color_range(&mut self, color_range: u32) {
-		self.0.color_range = color_range;
+	/// Set the component range.
+	pub fn set_color_range(&mut self, color_range: VideoColorRange) {
+		self.0.color_range = color_range.as_raw();
 	}
 
-	/// SPA component range (full or limited).
-	pub fn color_range(self) -> u32 {
-		self.0.color_range
+	/// Component range.
+	pub fn color_range(self) -> VideoColorRange {
+		VideoColorRange::from_raw(self.0.color_range)
 	}
 
-	/// Set the SPA color conversion matrix ID.
-	pub fn set_color_matrix(&mut self, color_matrix: u32) {
-		self.0.color_matrix = color_matrix;
+	/// Set the color conversion matrix.
+	pub fn set_color_matrix(&mut self, color_matrix: VideoColorMatrix) {
+		self.0.color_matrix = color_matrix.as_raw();
 	}
 
-	/// SPA color conversion matrix ID.
-	pub fn color_matrix(self) -> u32 {
-		self.0.color_matrix
+	/// Color conversion matrix.
+	pub fn color_matrix(self) -> VideoColorMatrix {
+		VideoColorMatrix::from_raw(self.0.color_matrix)
 	}
 
-	/// Set the SPA transfer function ID.
-	pub fn set_transfer_function(&mut self, transfer_function: u32) {
-		self.0.transfer_function = transfer_function;
+	/// Set the transfer function.
+	pub fn set_transfer_function(&mut self, transfer_function: VideoTransferFunction) {
+		self.0.transfer_function = transfer_function.as_raw();
 	}
 
-	/// SPA transfer function ID.
-	pub fn transfer_function(self) -> u32 {
-		self.0.transfer_function
+	/// Transfer function.
+	pub fn transfer_function(self) -> VideoTransferFunction {
+		VideoTransferFunction::from_raw(self.0.transfer_function)
 	}
 
-	/// Set the SPA color primaries ID.
-	pub fn set_color_primaries(&mut self, color_primaries: u32) {
-		self.0.color_primaries = color_primaries;
+	/// Set the color primaries.
+	pub fn set_color_primaries(&mut self, color_primaries: VideoColorPrimaries) {
+		self.0.color_primaries = color_primaries.as_raw();
 	}
 
-	/// SPA color primaries ID.
-	pub fn color_primaries(self) -> u32 {
-		self.0.color_primaries
+	/// Color primaries.
+	pub fn color_primaries(self) -> VideoColorPrimaries {
+		VideoColorPrimaries::from_raw(self.0.color_primaries)
 	}
 
 	/// Apply negotiated video properties. Clears all flags and restores only the modifier
@@ -453,12 +605,12 @@ impl VideoInfoRaw {
 	}
 
 	/// Obtain a [`VideoInfoRaw`] from a raw `spa_video_info_raw` variant.
-	pub fn from_raw(raw: crate::spa::sys::spa_video_info_raw) -> Self {
+	pub(crate) fn from_raw(raw: crate::spa::sys::spa_video_info_raw) -> Self {
 		Self(raw)
 	}
 
-	/// Get the raw [`crate::spa::sys::spa_video_info_raw`] representing this `VideoInfoRaw`.
-	pub fn as_raw(&self) -> crate::spa::sys::spa_video_info_raw {
+	/// Get the raw `spa_video_info_raw` representing this `VideoInfoRaw`.
+	pub(crate) fn as_raw(&self) -> crate::spa::sys::spa_video_info_raw {
 		self.0
 	}
 }

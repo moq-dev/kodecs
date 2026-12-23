@@ -1133,7 +1133,7 @@ const _: () = {
 		[::std::mem::offset_of!(pw_metadata_methods, set_property) - 16usize];
 	["Offset of field: pw_metadata_methods::clear"][::std::mem::offset_of!(pw_metadata_methods, clear) - 24usize];
 };
-pub(crate) struct Symbols {
+pub struct Symbols {
 	__library: ::libloading::Library,
 	pub pw_properties_new_dict: unsafe extern "C" fn(dict: *const spa_dict) -> *mut pw_properties,
 	pub pw_properties_copy: unsafe extern "C" fn(properties: *const pw_properties) -> *mut pw_properties,
@@ -1243,7 +1243,7 @@ pub(crate) struct Symbols {
 	pub pw_init: unsafe extern "C" fn(argc: *mut ::std::os::raw::c_int, argv: *mut *mut *mut ::std::os::raw::c_char),
 }
 impl Symbols {
-	pub(crate) unsafe fn from_library<L>(library: L) -> Result<Self, ::libloading::Error>
+	pub unsafe fn from_library<L>(library: L) -> Result<Self, ::libloading::Error>
 	where
 		L: Into<::libloading::Library>,
 	{

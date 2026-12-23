@@ -14,13 +14,10 @@ use crate::{
 	Error,
 	listener::{Registration, dispatch},
 	permissions::Permission,
-	proxy::{Listener, Proxy},
+	proxy::{Listener, Proxy, sent},
 	spa::{
 		spa_interface_call_method,
-		utils::{
-			dict::DictRef,
-			result::{Error as SpaError, SpaResult},
-		},
+		utils::{dict::DictRef, result::Error as SpaError},
 	},
 	types::ObjectType,
 };
@@ -146,12 +143,6 @@ impl Client {
 			)
 		})
 	}
-}
-
-/// Whether a client method's request was sent.
-fn sent(res: i32) -> Result<(), Error> {
-	SpaResult::from_c(res).into_result()?;
-	Ok(())
 }
 
 #[derive(Default)]

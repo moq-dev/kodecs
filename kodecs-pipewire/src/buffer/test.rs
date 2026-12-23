@@ -23,10 +23,12 @@ use crate::{
 	properties::properties,
 	spa::{
 		self,
-		buffer::{DataFlags, DataType},
-		param::{ParamType, video::VideoFormat},
+		buffer::{
+			DataFlags, DataType,
+			meta::{MetaType, MetaVideoCrop},
+		},
+		param::{ParamBuffers, ParamMeta, ParamType, video::VideoFormat},
 		pod::{Object, PodBuf, Property, Value},
-		sys,
 		utils::{Direction, Id, Point, Rectangle, Region, SpaTypes},
 	},
 	stream::{StreamFlags, StreamListener, StreamRc, StreamState},
@@ -138,21 +140,18 @@ fn params(kind: DataType, size: u32) -> [PodBuf; 2] {
 			SpaTypes::ObjectParamBuffers,
 			ParamType::Buffers,
 			vec![
-				Property::new(sys::SPA_PARAM_BUFFERS_buffers, Value::Int(BUFFERS as i32)),
-				Property::new(sys::SPA_PARAM_BUFFERS_blocks, Value::Int(1)),
-				Property::new(sys::SPA_PARAM_BUFFERS_size, Value::Int(size as i32)),
-				Property::new(sys::SPA_PARAM_BUFFERS_dataType, Value::Int(1 << kind.as_raw())),
+				Property::new(ParamBuffers::Buffers.as_raw(), Value::Int(BUFFERS as i32)),
+				Property::new(ParamBuffers::Blocks.as_raw(), Value::Int(1)),
+				Property::new(ParamBuffers::Size.as_raw(), Value::Int(size as i32)),
+				Property::new(ParamBuffers::DataType.as_raw(), Value::Int(1 << kind.as_raw())),
 			],
 		),
 		object(
 			SpaTypes::ObjectParamMeta,
 			ParamType::Meta,
 			vec![
-				Property::new(sys::SPA_PARAM_META_type, Value::Id(Id(sys::SPA_META_VideoCrop))),
-				Property::new(
-					sys::SPA_PARAM_META_size,
-					Value::Int(size_of::<sys::spa_meta_region>() as i32),
-				),
+				Property::new(ParamMeta::Type.as_raw(), Value::Id(Id(MetaType::VideoCrop.as_raw()))),
+				Property::new(ParamMeta::Size.as_raw(), Value::Int(size_of::<MetaVideoCrop>() as i32)),
 			],
 		),
 	]
@@ -257,11 +256,9 @@ impl Rig {
 						let metas = std::slice::from_raw_parts((*spa).metas, (*spa).n_metas as usize);
 						let crop = metas
 							.iter()
-							.find(|meta| meta.type_ == sys::SPA_META_VideoCrop)
+							.find(|meta| meta.type_ == MetaType::VideoCrop.as_raw())
 							.expect("a crop");
-						crop.data
-							.cast::<sys::spa_meta_region>()
-							.write(sys::spa_meta_region { region: CROP });
+						crop.data.cast::<MetaVideoCrop>().write(MetaVideoCrop { region: CROP });
 					}
 					memory.borrow_mut().insert(buffer, allocated);
 				}
@@ -312,10 +309,10 @@ impl Rig {
 					};
 					assert_eq!(buffer.crop(), Some(CROP));
 					assert_eq!(
-						buffer.metadata(sys::SPA_META_VideoCrop).map(<[u8]>::len),
-						Some(size_of::<sys::spa_meta_region>())
+						buffer.metadata(MetaType::VideoCrop).map(<[u8]>::len),
+						Some(size_of::<MetaVideoCrop>())
 					);
-					assert!(buffer.metadata(sys::SPA_META_Cursor).is_none());
+					assert!(buffer.metadata(MetaType::Cursor).is_none());
 					let [data] = buffer.datas() else {
 						panic!("{:?}", buffer.datas());
 					};

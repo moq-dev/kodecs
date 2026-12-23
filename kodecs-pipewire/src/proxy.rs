@@ -3,7 +3,7 @@
 
 //! Proxy are client side representations of resources that live on a remote PipeWire instance.
 //!
-//! This module contains wrappers for [`pw_proxy`](crate::sys::pw_proxy) and related items.
+//! This module contains wrappers for [`pw_proxy`](https://docs.pipewire.org/group__pw__proxy.html) and related items.
 
 use libc::{c_char, c_void};
 use std::fmt;
@@ -11,7 +11,7 @@ use std::mem;
 use std::ptr;
 
 use crate::listener::{Registration, dispatch};
-use crate::{Error, core::CoreRc, types::ObjectType};
+use crate::{Error, core::CoreRc, spa::utils::result::SpaResult, types::ObjectType};
 
 /// A proxy to a remote object.
 ///
@@ -97,6 +97,12 @@ impl fmt::Debug for Proxy {
 			.field("version", &version)
 			.finish()
 	}
+}
+
+/// Whether a proxy method's request was sent.
+pub(crate) fn sent(res: i32) -> Result<(), Error> {
+	SpaResult::from_c(res).into_result()?;
+	Ok(())
 }
 
 macro_rules! impl_proxy_wrapper {

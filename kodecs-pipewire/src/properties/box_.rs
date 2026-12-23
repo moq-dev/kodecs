@@ -68,7 +68,7 @@ impl PropertiesBox {
 	/// - The provided pointer must point to a valid, well-aligned `pw_properties` struct.
 	/// - After this call, the returned `PropertiesBox` struct will assume ownership of the data pointed to,
 	///   so that data must not be freed elsewhere.
-	pub unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_properties>) -> Self {
+	pub(crate) unsafe fn from_raw(ptr: ptr::NonNull<crate::sys::pw_properties>) -> Self {
 		Self { ptr }
 	}
 
@@ -76,7 +76,7 @@ impl PropertiesBox {
 	///
 	/// After this function, the caller is responsible for `pw_properties` struct,
 	/// and should make sure it is freed when it is no longer needed.
-	pub fn into_raw(self) -> *mut crate::sys::pw_properties {
+	pub(crate) fn into_raw(self) -> *mut crate::sys::pw_properties {
 		let this = ManuallyDrop::new(self);
 
 		this.ptr.as_ptr()
@@ -119,7 +119,7 @@ impl PropertiesBox {
 	///
 	/// All the keys and values from `dict` are copied.
 	pub fn from_dict(dict: &crate::spa::utils::dict::DictRef) -> Self {
-		let ptr = dict.as_raw();
+		let ptr = dict.as_raw_ptr();
 		unsafe {
 			let copy = crate::loaded().pw_properties_new_dict(ptr);
 			Self::from_raw(crate::allocated(copy))
