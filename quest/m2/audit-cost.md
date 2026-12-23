@@ -49,11 +49,11 @@ Check first:
   `fuzz.yml` and `nix-cache.yml` from the cutoff above. For [the benchmark
   work](https://github.com/moq-dev/kodecs/pull/177), compare elapsed time,
   total runner time and coverage of the discovered suite on the same revision.
-- Compare Nix substitution and mbx object reuse separately in the
-  [Nightly cache check](/quest/m2/nightly-shell-cache.md). The [first run
-  after #421](https://github.com/moq-dev/kodecs/actions/runs/50848889206),
-  outside this window, downloaded the nightly toolchain for both Miri and
-  Sanitizers. Neither reported an object hit or miss.
+- Compare Nix substitution and mbx object reuse separately in Nightly. Since
+  [#421](https://github.com/moq-dev/kodecs/pull/421), Miri and Sanitizers both
+  substitute the nightly toolchain, and Sanitizers' [second scheduled
+  run](https://github.com/moq-dev/kodecs/actions/runs/51087196735) hit 55 of 55
+  mbx lookups. Miri runs without mbx, as `cargo miri` ignores `RUSTC_WRAPPER`.
 - Separate shell setup from Cargo time in `just verify` and release-plz time
   in Plz before changing either cache. The release mean still exceeds the
   previous 25–35 s estimate. Recheck [Rust pin alignment](/quest/m2/rust-toolchain.md).

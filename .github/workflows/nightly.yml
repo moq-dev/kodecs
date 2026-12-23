@@ -58,18 +58,10 @@ jobs:
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
     timeout-minutes: 60
-    # id-token: write is for setup-mbx.
-    permissions:
-      contents: read
-      id-token: write
     steps:
-      # A scheduled run on main may come out an mbx cache writer, which needs Git history to
-      # seed a new Cargo.lock's task manifest.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-          filter: blob:none
 
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
@@ -77,13 +69,7 @@ jobs:
             accept-flake-config = true
             max-jobs = auto
 
-      # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
-      # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
-      # dev shell's shellHook puts the shim back ahead of its own Cargo.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
-        with:
-          auth: oidc
-
+      # No setup-mbx: `cargo miri` ignores RUSTC_WRAPPER, so mbx would cache none of its builds.
       - name: Test
         run: exec nix develop .#just --command just miri
 

@@ -30,7 +30,6 @@ Fixes applied in [moq-dev/kodecs#422](https://github.com/moq-dev/kodecs/pull/422
 
 In-flight work recorded (not modified here):
 
-- [Cache the Nightly's Miri and Sanitizers builds](/quest/m2/nightly-shell-cache.md) ([moq-dev/kodecs#421](https://github.com/moq-dev/kodecs/pull/421)): adding `setup-mbx` OIDC caching to Nightly `miri`/`sanitize`, the `mbx` Cargo shim hook to `devShells.nightly`, and `devShells.nightly` to `[repo].cache`.
 - Finish the paired benchmarks every night ([moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177)) and [moq-dev/kodecs#419](https://github.com/moq-dev/kodecs/issues/419): fitting the 415-case paired Nightly benchmark suite inside the 60-minute budget and letting `swole sim` run on H.264 decode benchmarks.
 - [Stage conformance vectors inside the workspace](/quest/m1/stage-conformance-vectors.md) ([moq-dev/kodecs#337](https://github.com/moq-dev/kodecs/pull/337)) and [moq-dev/kodecs#365](https://github.com/moq-dev/kodecs/issues/365): bumping `swole` past 0.2.0 (picking up closed [kixel-ai/swole#378](https://github.com/kixel-ai/swole/issues/378) and [kixel-ai/swole#381](https://github.com/kixel-ai/swole/issues/381)) and sandboxing harness tests.
 - [Align kodecs with MoQ's Rust 1.100 build toolchain](/quest/m2/rust-toolchain.md): waiting on `moq-dev/moq` to align `rust-toolchain.toml` (1.98.1) with `nix/verus.nix` (1.100.1).
@@ -46,7 +45,7 @@ Check first:
 - Confirm `Fuzz` hosted ARM64 jobs substitute only `.#just` + `.#fuzz` (dropping `.#ci`'s 310 paths, saving ~15–20 s/job), and confirm `opus_encode` passes on `main` after PR #401.
 - Confirm `Nightly / Windows` `just test` hits `mbx` after the `50628842081` seeding run and drops below 11.7 min.
 - Confirm `nix-cache.yml` skips non-flake pushes and refreshes reused paths cleanly on the Monday `06:00 UTC` schedule.
-- After PR #421 lands, check `mbx` cache hit rates for Nightly `miri`/`sanitize` to decide whether hosted `fuzz.yml` jobs can also use `setup-mbx` for their ~26–41 s cold builds, and track [moq-dev/kodecs#424](https://github.com/moq-dev/kodecs/issues/424) for `devShells.fuzz` and `devShells.reference`.
+- Decide whether hosted `fuzz.yml` jobs can also use `setup-mbx` for their ~26–41 s cold builds: after PR #421, Nightly `sanitize` hit 55 of 55 `mbx` lookups on the same nightly toolchain (`51087196735`), while `miri` cannot use `mbx`, as `cargo miri` ignores `RUSTC_WRAPPER`. Track [moq-dev/kodecs#424](https://github.com/moq-dev/kodecs/issues/424) for `devShells.fuzz` and `devShells.reference`.
 - Re-check `Nightly / Rust benchmarks` timeout status against PR #177 and issue #419.
 
 Settled (2026-12-21, `/quest-plan` audit):
