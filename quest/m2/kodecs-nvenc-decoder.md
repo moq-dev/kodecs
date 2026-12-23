@@ -45,5 +45,4 @@ would then land here.
 ## Related
 
 - [Encoder](/quest/m2/kodecs-nvenc-encoder.md) - shares the CUDA buffer type, which whichever lands first adds
-- [NVDEC enums](/quest/m2/kodecs-nvenc-cuvid-enums.md) - makes the structs this reads safe
 - [Nightly NVIDIA tests](/quest/m1/nightly-nvidia.md) - runs its hardware tests

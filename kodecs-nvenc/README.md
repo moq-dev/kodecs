@@ -29,9 +29,8 @@ registration refuses to map again and retains the allocation because the
 driver may still refer to it. A failed unregister also retains the allocation.
 
 The `sys` bindings are generated with bindgen from the vendored headers
-(`src/sys/headers/`): `src/sys/linux_sys/bindgen.sh` regenerates the NVENC
-bindings, and the [upstream repo](https://github.com/ViliamVadocz/nvidia-video-codec-sdk)
-holds the scripts for the NVDEC ones.
+(`src/sys/headers/`) by `src/sys/linux_sys/bindgen.sh`, which downloads the
+CUDA header the NVDEC ones include.
 
 ## Upstream
 

@@ -2,6 +2,19 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-nvenc 0.5 -> 0.6
+
+Every enum in `sys::cuviddec` and `sys::nvcuvid`, such as `cudaVideoCodec`,
+`cudaVideoChromaFormat`, and `CUvideopacketflags`, is an integer newtype with an
+associated constant per value, not a Rust enum. Paths such as
+`cudaVideoCodec::cudaVideoCodec_H264` still work, but `use` cannot import the
+constants. Replace `value as c_ulong` with `c_ulong::from(value.0)`, and add a
+wildcard arm to exhaustive matches.
+
+```rust
+flags: c_ulong::from(CUvideopacketflags::CUVID_PKT_ENDOFSTREAM.0),
+```
+
 ## kodecs-nvenc 0.4 -> 0.5
 
 `Session::encode_picture` returns `Result<Option<Submission<I>>, Rejected<I>>`.

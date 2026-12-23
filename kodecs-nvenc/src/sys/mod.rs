@@ -1,12 +1,12 @@
 //! Auto-generated bindings to NVIDIA Video Codec SDK.
 //!
 //! The bindings were generated from the vendored headers with
-//! [bindgen](https://github.com/rust-lang/rust-bindgen):
-//! `linux_sys/bindgen.sh` regenerates the NVENC ones, and the upstream
-//! `nvidia-video-codec-sdk` repo holds the scripts for the NVDEC ones.
+//! [bindgen](https://github.com/rust-lang/rust-bindgen);
+//! `linux_sys/bindgen.sh` regenerates them.
 //!
-//! Every NVENC enum, such as [`NVENCSTATUS`](nvEncodeAPI::NVENCSTATUS), is an
-//! integer newtype, so a value newer than these headers is still valid.
+//! Every enum, such as [`NVENCSTATUS`](nvEncodeAPI::NVENCSTATUS) or
+//! [`cudaVideoCodec`](cuviddec::cudaVideoCodec), is an integer newtype, so a
+//! value newer than these headers is still valid.
 
 mod guid;
 mod version;
@@ -21,3 +21,6 @@ mod version;
 #[rustfmt::skip]
 mod linux_sys;
 pub use linux_sys::*;
+
+#[cfg(test)]
+mod test;

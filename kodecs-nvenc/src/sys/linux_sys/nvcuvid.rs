@@ -55,6 +55,12 @@ pub type CUVIDPARSERPARAMS = _CUVIDPARSERPARAMS;
 pub struct __BindgenBitfieldUnit<Storage> {
     storage: Storage,
 }
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct cudaVideoState(pub ::core::ffi::c_int);
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct cudaAudioCodec(pub ::core::ffi::c_uint);
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
 pub struct _HEVCTIMECODESET {
@@ -176,6 +182,9 @@ pub struct CUAUDIOFORMAT {
     pub reserved1: ::core::ffi::c_uint,
     pub reserved2: ::core::ffi::c_uint,
 }
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct CUvideopacketflags(pub ::core::ffi::c_uint);
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
 pub struct _CUVIDSOURCEDATAPACKET {
@@ -196,6 +205,9 @@ pub struct _CUVIDSOURCEPARAMS {
     pub pfnAudioDataHandler: PFNVIDSOURCECALLBACK,
     pub pvReserved2: [*mut ::core::ffi::c_void; 8usize],
 }
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct CUvideosourceformat_flags(pub ::core::ffi::c_uint);
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
 pub struct _CUVIDPARSERDISPINFO {
@@ -1538,37 +1550,6 @@ fn bindgen_test_layout__CUVIDPARSERPARAMS() {
         )
     );
 }
-#[repr(i32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum cudaVideoState {
-    cudaVideoState_Error = -1,
-    cudaVideoState_Stopped = 0,
-    cudaVideoState_Started = 1,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum cudaAudioCodec {
-    cudaAudioCodec_MPEG1 = 0,
-    cudaAudioCodec_MPEG2 = 1,
-    cudaAudioCodec_MP3 = 2,
-    cudaAudioCodec_AC3 = 3,
-    cudaAudioCodec_LPCM = 4,
-    cudaAudioCodec_AAC = 5,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum CUvideopacketflags {
-    CUVID_PKT_ENDOFSTREAM = 1,
-    CUVID_PKT_TIMESTAMP = 2,
-    CUVID_PKT_DISCONTINUITY = 4,
-    CUVID_PKT_ENDOFPICTURE = 8,
-    CUVID_PKT_NOTIFY_EOS = 16,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum CUvideosourceformat_flags {
-    CUVID_FMT_EXTFORMATINFO = 256,
-}
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union CUVIDOPERATINGPOINTINFO__bindgen_ty_1 {
@@ -1658,6 +1639,33 @@ where
             self.set_bit(index + bit_offset, val_bit_is_set);
         }
     }
+}
+impl cudaVideoState {
+    pub const cudaVideoState_Error: cudaVideoState = cudaVideoState(-1);
+}
+impl cudaVideoState {
+    pub const cudaVideoState_Stopped: cudaVideoState = cudaVideoState(0);
+}
+impl cudaVideoState {
+    pub const cudaVideoState_Started: cudaVideoState = cudaVideoState(1);
+}
+impl cudaAudioCodec {
+    pub const cudaAudioCodec_MPEG1: cudaAudioCodec = cudaAudioCodec(0);
+}
+impl cudaAudioCodec {
+    pub const cudaAudioCodec_MPEG2: cudaAudioCodec = cudaAudioCodec(1);
+}
+impl cudaAudioCodec {
+    pub const cudaAudioCodec_MP3: cudaAudioCodec = cudaAudioCodec(2);
+}
+impl cudaAudioCodec {
+    pub const cudaAudioCodec_AC3: cudaAudioCodec = cudaAudioCodec(3);
+}
+impl cudaAudioCodec {
+    pub const cudaAudioCodec_LPCM: cudaAudioCodec = cudaAudioCodec(4);
+}
+impl cudaAudioCodec {
+    pub const cudaAudioCodec_AAC: cudaAudioCodec = cudaAudioCodec(5);
 }
 impl CUVIDEOFORMAT__bindgen_ty_4 {
     #[inline]
@@ -1794,6 +1802,21 @@ impl Default for CUAUDIOFORMAT {
         }
     }
 }
+impl CUvideopacketflags {
+    pub const CUVID_PKT_ENDOFSTREAM: CUvideopacketflags = CUvideopacketflags(1);
+}
+impl CUvideopacketflags {
+    pub const CUVID_PKT_TIMESTAMP: CUvideopacketflags = CUvideopacketflags(2);
+}
+impl CUvideopacketflags {
+    pub const CUVID_PKT_DISCONTINUITY: CUvideopacketflags = CUvideopacketflags(4);
+}
+impl CUvideopacketflags {
+    pub const CUVID_PKT_ENDOFPICTURE: CUvideopacketflags = CUvideopacketflags(8);
+}
+impl CUvideopacketflags {
+    pub const CUVID_PKT_NOTIFY_EOS: CUvideopacketflags = CUvideopacketflags(16);
+}
 impl Default for _CUVIDSOURCEDATAPACKET {
     fn default() -> Self {
         let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
@@ -1855,6 +1878,9 @@ impl _CUVIDSOURCEPARAMS {
         });
         __bindgen_bitfield_unit
     }
+}
+impl CUvideosourceformat_flags {
+    pub const CUVID_FMT_EXTFORMATINFO: CUvideosourceformat_flags = CUvideosourceformat_flags(256);
 }
 impl Default for _CUVIDPARSERPARAMS {
     fn default() -> Self {

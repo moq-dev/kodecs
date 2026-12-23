@@ -31,6 +31,24 @@ pub struct __BindgenBitfieldUnit<Storage> {
 pub struct _CUcontextlock_st {
     _unused: [u8; 0],
 }
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct cudaVideoCodec_enum(pub ::core::ffi::c_uint);
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct cudaVideoSurfaceFormat_enum(pub ::core::ffi::c_uint);
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct cudaVideoDeinterlaceMode_enum(pub ::core::ffi::c_uint);
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct cudaVideoChromaFormat_enum(pub ::core::ffi::c_uint);
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct cudaVideoCreateFlags_enum(pub ::core::ffi::c_uint);
+#[repr(transparent)]
+#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
+pub struct cuvidDecodeStatus_enum(pub ::core::ffi::c_uint);
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
 pub struct _CUVIDDECODECAPS {
@@ -5983,68 +6001,6 @@ fn bindgen_test_layout__CUVIDRECONFIGUREDECODERINFO() {
         )
     );
 }
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum cudaVideoCodec_enum {
-    cudaVideoCodec_MPEG1 = 0,
-    cudaVideoCodec_MPEG2 = 1,
-    cudaVideoCodec_MPEG4 = 2,
-    cudaVideoCodec_VC1 = 3,
-    cudaVideoCodec_H264 = 4,
-    cudaVideoCodec_JPEG = 5,
-    cudaVideoCodec_H264_SVC = 6,
-    cudaVideoCodec_H264_MVC = 7,
-    cudaVideoCodec_HEVC = 8,
-    cudaVideoCodec_VP8 = 9,
-    cudaVideoCodec_VP9 = 10,
-    cudaVideoCodec_AV1 = 11,
-    cudaVideoCodec_NumCodecs = 12,
-    cudaVideoCodec_YUV420 = 1230591318,
-    cudaVideoCodec_YV12 = 1498820914,
-    cudaVideoCodec_NV12 = 1314271538,
-    cudaVideoCodec_YUYV = 1498765654,
-    cudaVideoCodec_UYVY = 1431918169,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum cudaVideoSurfaceFormat_enum {
-    cudaVideoSurfaceFormat_NV12 = 0,
-    cudaVideoSurfaceFormat_P016 = 1,
-    cudaVideoSurfaceFormat_YUV444 = 2,
-    cudaVideoSurfaceFormat_YUV444_16Bit = 3,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum cudaVideoDeinterlaceMode_enum {
-    cudaVideoDeinterlaceMode_Weave = 0,
-    cudaVideoDeinterlaceMode_Bob = 1,
-    cudaVideoDeinterlaceMode_Adaptive = 2,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum cudaVideoChromaFormat_enum {
-    cudaVideoChromaFormat_Monochrome = 0,
-    cudaVideoChromaFormat_420 = 1,
-    cudaVideoChromaFormat_422 = 2,
-    cudaVideoChromaFormat_444 = 3,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum cudaVideoCreateFlags_enum {
-    cudaVideoCreate_Default = 0,
-    cudaVideoCreate_PreferCUDA = 1,
-    cudaVideoCreate_PreferDXVA = 2,
-    cudaVideoCreate_PreferCUVID = 4,
-}
-#[repr(u32)]
-#[derive(Debug, Copy, Clone, Hash, PartialOrd, Ord, PartialEq, Eq)]
-pub enum cuvidDecodeStatus_enum {
-    cuvidDecodeStatus_Invalid = 0,
-    cuvidDecodeStatus_InProgress = 1,
-    cuvidDecodeStatus_Success = 2,
-    cuvidDecodeStatus_Error = 8,
-    cuvidDecodeStatus_Error_Concealed = 9,
-}
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union _CUVIDH264PICPARAMS__bindgen_ty_1 {
@@ -6154,6 +6110,128 @@ where
             self.set_bit(index + bit_offset, val_bit_is_set);
         }
     }
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_MPEG1: cudaVideoCodec_enum = cudaVideoCodec_enum(0);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_MPEG2: cudaVideoCodec_enum = cudaVideoCodec_enum(1);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_MPEG4: cudaVideoCodec_enum = cudaVideoCodec_enum(2);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_VC1: cudaVideoCodec_enum = cudaVideoCodec_enum(3);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_H264: cudaVideoCodec_enum = cudaVideoCodec_enum(4);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_JPEG: cudaVideoCodec_enum = cudaVideoCodec_enum(5);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_H264_SVC: cudaVideoCodec_enum = cudaVideoCodec_enum(6);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_H264_MVC: cudaVideoCodec_enum = cudaVideoCodec_enum(7);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_HEVC: cudaVideoCodec_enum = cudaVideoCodec_enum(8);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_VP8: cudaVideoCodec_enum = cudaVideoCodec_enum(9);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_VP9: cudaVideoCodec_enum = cudaVideoCodec_enum(10);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_AV1: cudaVideoCodec_enum = cudaVideoCodec_enum(11);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_NumCodecs: cudaVideoCodec_enum = cudaVideoCodec_enum(12);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_YUV420: cudaVideoCodec_enum = cudaVideoCodec_enum(1230591318);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_YV12: cudaVideoCodec_enum = cudaVideoCodec_enum(1498820914);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_NV12: cudaVideoCodec_enum = cudaVideoCodec_enum(1314271538);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_YUYV: cudaVideoCodec_enum = cudaVideoCodec_enum(1498765654);
+}
+impl cudaVideoCodec_enum {
+    pub const cudaVideoCodec_UYVY: cudaVideoCodec_enum = cudaVideoCodec_enum(1431918169);
+}
+impl cudaVideoSurfaceFormat_enum {
+    pub const cudaVideoSurfaceFormat_NV12: cudaVideoSurfaceFormat_enum =
+        cudaVideoSurfaceFormat_enum(0);
+}
+impl cudaVideoSurfaceFormat_enum {
+    pub const cudaVideoSurfaceFormat_P016: cudaVideoSurfaceFormat_enum =
+        cudaVideoSurfaceFormat_enum(1);
+}
+impl cudaVideoSurfaceFormat_enum {
+    pub const cudaVideoSurfaceFormat_YUV444: cudaVideoSurfaceFormat_enum =
+        cudaVideoSurfaceFormat_enum(2);
+}
+impl cudaVideoSurfaceFormat_enum {
+    pub const cudaVideoSurfaceFormat_YUV444_16Bit: cudaVideoSurfaceFormat_enum =
+        cudaVideoSurfaceFormat_enum(3);
+}
+impl cudaVideoDeinterlaceMode_enum {
+    pub const cudaVideoDeinterlaceMode_Weave: cudaVideoDeinterlaceMode_enum =
+        cudaVideoDeinterlaceMode_enum(0);
+}
+impl cudaVideoDeinterlaceMode_enum {
+    pub const cudaVideoDeinterlaceMode_Bob: cudaVideoDeinterlaceMode_enum =
+        cudaVideoDeinterlaceMode_enum(1);
+}
+impl cudaVideoDeinterlaceMode_enum {
+    pub const cudaVideoDeinterlaceMode_Adaptive: cudaVideoDeinterlaceMode_enum =
+        cudaVideoDeinterlaceMode_enum(2);
+}
+impl cudaVideoChromaFormat_enum {
+    pub const cudaVideoChromaFormat_Monochrome: cudaVideoChromaFormat_enum =
+        cudaVideoChromaFormat_enum(0);
+}
+impl cudaVideoChromaFormat_enum {
+    pub const cudaVideoChromaFormat_420: cudaVideoChromaFormat_enum = cudaVideoChromaFormat_enum(1);
+}
+impl cudaVideoChromaFormat_enum {
+    pub const cudaVideoChromaFormat_422: cudaVideoChromaFormat_enum = cudaVideoChromaFormat_enum(2);
+}
+impl cudaVideoChromaFormat_enum {
+    pub const cudaVideoChromaFormat_444: cudaVideoChromaFormat_enum = cudaVideoChromaFormat_enum(3);
+}
+impl cudaVideoCreateFlags_enum {
+    pub const cudaVideoCreate_Default: cudaVideoCreateFlags_enum = cudaVideoCreateFlags_enum(0);
+}
+impl cudaVideoCreateFlags_enum {
+    pub const cudaVideoCreate_PreferCUDA: cudaVideoCreateFlags_enum = cudaVideoCreateFlags_enum(1);
+}
+impl cudaVideoCreateFlags_enum {
+    pub const cudaVideoCreate_PreferDXVA: cudaVideoCreateFlags_enum = cudaVideoCreateFlags_enum(2);
+}
+impl cudaVideoCreateFlags_enum {
+    pub const cudaVideoCreate_PreferCUVID: cudaVideoCreateFlags_enum = cudaVideoCreateFlags_enum(4);
+}
+impl cuvidDecodeStatus_enum {
+    pub const cuvidDecodeStatus_Invalid: cuvidDecodeStatus_enum = cuvidDecodeStatus_enum(0);
+}
+impl cuvidDecodeStatus_enum {
+    pub const cuvidDecodeStatus_InProgress: cuvidDecodeStatus_enum = cuvidDecodeStatus_enum(1);
+}
+impl cuvidDecodeStatus_enum {
+    pub const cuvidDecodeStatus_Success: cuvidDecodeStatus_enum = cuvidDecodeStatus_enum(2);
+}
+impl cuvidDecodeStatus_enum {
+    pub const cuvidDecodeStatus_Error: cuvidDecodeStatus_enum = cuvidDecodeStatus_enum(8);
+}
+impl cuvidDecodeStatus_enum {
+    pub const cuvidDecodeStatus_Error_Concealed: cuvidDecodeStatus_enum = cuvidDecodeStatus_enum(9);
 }
 impl Default for _CUVIDDECODECAPS {
     fn default() -> Self {

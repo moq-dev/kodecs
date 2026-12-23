@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** every `sys::cuviddec` and `sys::nvcuvid` enum, such as `cudaVideoCodec`, is an
+  integer newtype, so a value newer than the headers, such as the codec in a `CUVIDEOFORMAT` the
+  parser fills, is no longer undefined behavior. See [MIGRATE.md](MIGRATE.md).
+
 ## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.4.1...kodecs-nvenc-v0.5.0) - 2026-12-14
 
 ### Fixed
