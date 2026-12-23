@@ -665,8 +665,7 @@ fn retunes_buffer() {
 	let mut control = Control::new(NonZeroU32::new(100_000).unwrap(), false, (10, 1), 1, [100_000.0; 2]);
 	control.commit(true, 100, 26, 60_000);
 	control.set(NonZeroU32::new(10_000).unwrap(), true);
-	assert!(control.fits(false, 5_000));
-	assert!(!control.fits(false, 5_001));
+	assert_eq!(control.room(false), 5_000.0);
 	control.set(NonZeroU32::new(100_000).unwrap(), false);
-	assert!(control.fits(false, 100_000));
+	assert_eq!(control.room(false), 100_000.0);
 }

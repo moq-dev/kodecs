@@ -4,6 +4,9 @@
 //! `just compression [mode] [source]` prints only the mode named as the tables are (`live`,
 //! `live-qp`, or `intra`) and the sources whose names start with `source`, such as `camera`.
 //!
+//! `just compression speed [source]` instead prints how long kodecs-h264 takes a picture at live
+//! bitrates, on one thread, with the quality it reaches.
+//!
 //! Live streams use each source's bitrate ladder. The fixed-QP tables compare streams with P
 //! pictures and streams with every picture intra. FFmpeg decodes each stream for scoring.
 //! A negative BD-rate spends fewer bits than the anchor for the same quality.
@@ -11,9 +14,14 @@
 //! deterministic per build; x264's sliced threads run on every core, whose slices cost the
 //! compression they report.
 
-use kodecs_h264_harness::encode;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroU32;
+use std::time::{Duration, Instant};
+
+use kodecs_h264::encode::{Config, Rate};
 use kodecs_h264_harness::metrics::{self, Point};
-use kodecs_h264_harness::source::{self, Source};
+use kodecs_h264_harness::source::{self, Frame, Source};
+use kodecs_h264_harness::{Encoder, encode, kodecs};
 use kodecs_h264_reference::lineup::{self, ANCHOR, Codec, Mode, Threads};
 use kodecs_h264_reference::{ffmpeg::Ffmpeg, vmaf};
 
@@ -65,6 +73,84 @@ fn curve(codec: Codec, mode: Mode, source: &Source, threads: Threads) -> Curve {
 	}
 }
 
+/// Times a picture's encode over this many passes and keeps its fastest: the stream is the same
+/// each time, so whatever a slower pass adds is the host's.
+const PASSES: usize = 3;
+
+/// Prints kodecs-h264's time a picture on `source` at a variable bitrate, with a second IDR
+/// picture halfway, and the bitrate and PSNR it reaches.
+fn speed(source: &Source, bitrate: u32) {
+	let frame = &source.frames[0];
+	let mut config = Config::new(frame.width as u32, frame.height as u32, source.fps);
+	config.rate = Rate::Variable {
+		bitrate: NonZeroU32::new(bitrate).expect("a positive bitrate"),
+	};
+	let key = source.frames.len() / 2;
+	let mut fastest = vec![Duration::MAX; source.frames.len()];
+	let mut stream = Vec::new();
+	let mut decoded = Vec::new();
+	for _ in 0..PASSES {
+		let mut encoder = kodecs::Encoder::with_config(config).expect("encoder opens");
+		stream.clear();
+		decoded.clear();
+		for (id, (frame, fastest)) in source.frames.iter().zip(&mut fastest).enumerate() {
+			let picture = frame.picture(id as u64);
+			let start = Instant::now();
+			encoder.send(&picture, id == key).expect("encodes");
+			*fastest = start.elapsed().min(*fastest);
+			let chunk = encoder.receive().expect("encodes").expect("an access unit a frame");
+			stream.extend_from_slice(chunk.data);
+			decoded.push(Frame::copy(&chunk.reconstruction.expect("a reconstruction")));
+		}
+	}
+	let ms = |time: Duration| 1000.0 * time.as_secs_f64();
+	let idr = ms(fastest[0] + fastest[key]) / 2.0;
+	let mut p: Vec<_> = (1..fastest.len())
+		.filter(|&id| id != key)
+		.map(|id| ms(fastest[id]))
+		.collect();
+	p.sort_by(f64::total_cmp);
+	let seconds = source.frames.len() as f64 * f64::from(source.fps.1) / f64::from(source.fps.0);
+	// Tells whether two builds wrote the same stream.
+	let mut hash = DefaultHasher::new();
+	stream.hash(&mut hash);
+	println!(
+		"{:<20} {:>7.1} {:>7.1} {:>7.1} {:>7.1} {:>8.0} {:>8.2}   {:016x}",
+		format!("{}/{}k", source.name, bitrate / 1000),
+		p.iter().sum::<f64>() / p.len() as f64,
+		p[p.len() / 2],
+		p[p.len() - 1],
+		idr,
+		8.0 * stream.len() as f64 / seconds / 1000.0,
+		metrics::quality(&source.frames, &decoded).psnr,
+		hash.finish(),
+	);
+}
+
+/// [`speed`] on every one of `sources`, at two bitrates a live call or stream picks for its size.
+fn speeds(sources: &[String]) {
+	println!(
+		"speed: kodecs-h264's ms a picture on one thread at a variable bitrate, each picture's fastest of {PASSES} passes"
+	);
+	println!();
+	println!(
+		"{:<20} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}   stream",
+		"source/bitrate", "P mean", "P mid", "P max", "IDR", "kbit/s", "PSNR"
+	);
+	for name in sources {
+		let source = Source::open(name).unwrap_or_else(|err| panic!("reading {name}: {err}"));
+		let bitrates = if source.frames[0].height > 720 {
+			[3_000_000, 6_000_000]
+		} else {
+			[1_500_000, 3_000_000]
+		};
+		for bitrate in bitrates {
+			speed(&source, bitrate);
+		}
+	}
+	println!();
+}
+
 fn main() {
 	let mut args = std::env::args().skip(1);
 	let (only_mode, only_source) = (args.next(), args.next());
@@ -74,6 +160,10 @@ fn main() {
 		.filter(|name| only_source.as_ref().is_none_or(|only| name.starts_with(only.as_str())))
 		.collect();
 	assert!(!sources.is_empty(), "no sources match {only_source:?}");
+	if only_mode.as_deref() == Some("speed") {
+		speeds(&sources);
+		return;
+	}
 	let modes: Vec<_> = [Mode::Live, Mode::LiveQp, Mode::Intra]
 		.into_iter()
 		.filter(|mode| only_mode.as_ref().is_none_or(|only| *only == mode.to_string()))

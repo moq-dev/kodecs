@@ -6,14 +6,16 @@ mod inter;
 
 use crate::decode::intra::{self, Edges};
 use crate::decode::macroblock::{Kind, Mb, raster};
-use crate::decode::mc::{Kernels, PAD, Plane};
+use crate::decode::mc::{self, PAD, Plane};
 use crate::decode::picture::Picture;
 use crate::decode::state::Mbs;
 use crate::decode::tables::chroma_qp;
 use crate::decode::transform::{self, FLAT_4X4};
 use crate::syntax::Error;
 
-use super::transform::{forward4x4, quant_chroma_dc, quant_luma_dc, quant4x4, satd4x4};
+use super::intra::Predictions;
+use super::kernels::{Block, Kernels, Levels, Quant};
+use super::transform::{quant_chroma_dc, quant_luma_dc};
 
 /// A frame's samples, padded to whole macroblocks by repeating the last column and row.
 #[derive(Debug, Default)]
@@ -25,9 +27,12 @@ pub struct Source {
 }
 
 impl Source {
-	/// The sample at (`x`, `y`) of plane `index` and the samples right of it.
-	fn row(&self, index: usize, x: usize, y: usize) -> &[u8] {
-		&self.planes[index][y * self.strides[index] + x..]
+	/// The block at (`x`, `y`) of plane `index`.
+	fn block(&self, index: usize, x: usize, y: usize) -> Block<'_> {
+		Block {
+			data: &self.planes[index][y * self.strides[index] + x..],
+			stride: self.strides[index],
+		}
 	}
 }
 
@@ -36,43 +41,49 @@ fn at(plane: &Plane, x: usize, y: usize) -> usize {
 	(y + PAD) * plane.stride + x + PAD
 }
 
-/// SATD of the `w` by `h` block at (`x`, `y`) of plane `index`, the picture's prediction against
-/// the source.
-fn satd(src: &Source, plane: &Plane, index: usize, x: usize, y: usize, w: usize, h: usize) -> u32 {
-	let mut sum = 0;
-	for by in (0..h).step_by(4) {
-		for bx in (0..w).step_by(4) {
-			sum += satd4x4(
-				src.row(index, x + bx, y + by),
-				src.strides[index],
-				&plane.data[at(plane, x + bx, y + by)..],
-				plane.stride,
-			);
-		}
+/// The block at (`x`, `y`) of a picture plane.
+fn block(plane: &Plane, x: usize, y: usize) -> Block<'_> {
+	Block {
+		data: &plane.data[at(plane, x, y)..],
+		stride: plane.stride,
 	}
-	sum
 }
 
 /// A frame's luma complexity, the SATD rate control predicts its bits from. Each macroblock
-/// takes the least of its [`SAMPLED`] blocks' SATD against their means, a cheap stand-in for
+/// takes the least of its diagonal 4x4 blocks' SATD against their means, a cheap stand-in for
 /// intra prediction, and, with `reference`, its SATD against the reference at the best of a
 /// whole-sample search: zero motion and the left and upper macroblocks' vectors, refined a sample
-/// at a time while that helps.
-pub fn complexity(src: &Source, reference: Option<&Picture>, width_mbs: usize, height_mbs: usize) -> u64 {
+/// at a time while that helps. The diagonal is a quarter of its blocks: rate control learns how
+/// this estimate scales to bits, so it needn't count every one.
+///
+/// Returns the sum so far after each row of macroblocks, the last the frame's.
+pub fn complexity(
+	kernels: Kernels,
+	src: &Source,
+	reference: Option<&Picture>,
+	width_mbs: usize,
+	height_mbs: usize,
+) -> Vec<u64> {
+	let mut sums = Vec::with_capacity(height_mbs);
 	let mut vectors = vec![[0i32; 2]; width_mbs];
 	let mut sum = 0;
 	for addr in 0..width_mbs * height_mbs {
 		let (mx, my) = (addr % width_mbs, addr / width_mbs);
-		let (x0, y0) = (16 * mx, 16 * my);
-		let mut intra = 0;
-		for d in SAMPLED {
-			let (x, y) = (x0 + d, y0 + d);
-			let mean = (0..4)
-				.map(|j| src.row(0, x, y + j)[..4].iter().map(|&s| u32::from(s)).sum::<u32>())
-				.sum::<u32>();
-			let flat = [((mean + 8) / 16) as u8; 16];
-			intra += satd4x4(src.row(0, x, y), src.strides[0], &flat, 4);
+		if mx == 0 && my > 0 {
+			sums.push(sum);
 		}
+		let (x0, y0) = (16 * mx, 16 * my);
+		let samples = src.block(0, x0, y0).diagonal();
+		let mut flat = [0; 16];
+		for (b, flat) in flat.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+			let sum: u32 = samples
+				.iter()
+				.flat_map(|row| &row[4 * b..4 * b + 4])
+				.map(|&s| u32::from(s))
+				.sum();
+			*flat = [((sum + 8) / 16) as u8; 4];
+		}
+		let intra: u32 = kernels.satd(&samples, &[flat; 4]).iter().sum();
 		let Some(reference) = reference else {
 			sum += u64::from(intra);
 			continue;
@@ -86,17 +97,11 @@ pub fn complexity(src: &Source, reference: Option<&Picture>, width_mbs: usize, h
 		];
 		let cost = |mv: [i32; 2]| {
 			let start = (y0 as i32 + mv[1] + pad) as usize * plane.stride + (x0 as i32 + mv[0] + pad) as usize;
-			SAMPLED
-				.into_iter()
-				.map(|d| {
-					satd4x4(
-						src.row(0, x0 + d, y0 + d),
-						src.strides[0],
-						&plane.data[start + d * plane.stride + d..],
-						plane.stride,
-					)
-				})
-				.sum::<u32>()
+			let block = Block {
+				data: &plane.data[start..],
+				stride: plane.stride,
+			};
+			kernels.satd(&samples, &block.diagonal()).iter().sum::<u32>()
 		};
 		let within = |mv: &[i32; 2]| range[0].contains(&mv[0]) && range[1].contains(&mv[1]);
 		let left = if mx > 0 { vectors[mx - 1] } else { [0, 0] };
@@ -120,35 +125,21 @@ pub fn complexity(src: &Source, reference: Option<&Picture>, width_mbs: usize, h
 		vectors[mx] = best.1;
 		sum += u64::from(intra.min(best.0));
 	}
-	sum
+	sums.push(sum);
+	sums
 }
 
 /// The most single-sample steps [`complexity`]'s search takes from its best candidate.
 const SEARCH_STEPS: usize = 4;
 
-/// The offsets of the 4x4 blocks on a macroblock's diagonal, a quarter of its blocks, which
-/// [`complexity`] samples: rate control learns how its estimate scales to bits, so it needn't
-/// count every block.
-const SAMPLED: [usize; 4] = [0, 4, 8, 12];
-
-/// The forward transform of the 4x4 residual at (`x`, `y`) of plane `index`: the source less
-/// the prediction in the picture.
-fn residual(src: &Source, plane: &Plane, index: usize, x: usize, y: usize) -> [i32; 16] {
-	let mut r = [0i32; 16];
-	for j in 0..4 {
-		let s = src.row(index, x, y + j);
-		let p = &plane.data[at(plane, x, y + j)..];
-		for i in 0..4 {
-			r[4 * j + i] = i32::from(s[i]) - i32::from(p[i]);
-		}
-	}
-	forward4x4(&r)
-}
-
-/// Adds a scaled 4x4 block's inverse transform to the prediction at (`x`, `y`) of `plane`.
-fn add(plane: &mut Plane, x: usize, y: usize, d: &[i32; 16]) {
+/// Scales a 4x4 block's `levels`, from scan position 1 where the DC coefficient `dc` was coded
+/// apart, and adds their inverse transform to the prediction at (`x`, `y`) of `plane`.
+fn add(plane: &mut Plane, x: usize, y: usize, levels: &[i32; 16], qp: i32, dc: Option<i32>) -> Result<(), Error> {
+	let mut d = [0; 16];
+	transform::scale(levels, usize::from(dc.is_some()), qp, dc, &FLAT_4X4, &mut d)?;
 	let (stride, start) = (plane.stride, at(plane, x, y));
-	transform::add4x4(d, &mut plane.data[start..], stride);
+	transform::add4x4(&d, &mut plane.data[start..], stride);
+	Ok(())
 }
 
 /// `ue(v)`'s length for `value`.
@@ -168,8 +159,14 @@ pub struct Coder<'a> {
 	pub qp: i32,
 	/// The weight of a bit against a unit of SATD.
 	pub lambda: u32,
+	/// `QPY`'s quantization of whole luma blocks, and of Intra 16x16's, whose DC is coded apart.
+	pub luma: Quant,
+	pub luma_ac: Quant,
+	/// `QPC`'s quantization of chroma blocks, whose DC is coded apart.
+	pub chroma_ac: Quant,
+	pub kernels: Kernels,
 	/// The decoder's interpolation kernels.
-	pub kernels: &'a Kernels,
+	pub mc: &'a mc::Kernels,
 	/// Vertical motion limit in quarter samples.
 	pub max_vmv: i32,
 }
@@ -201,6 +198,22 @@ impl Coder<'_> {
 		(16 * (addr % self.mbs.width), 16 * (addr / self.mbs.width))
 	}
 
+	/// The SATD of the luma prediction in the picture of the macroblock at (`x`, `y`).
+	fn satd16(&self, x: usize, y: usize) -> u32 {
+		self.kernels
+			.satd16(self.src.block(0, x, y), block(&self.pic.planes[0], x, y))
+	}
+
+	/// Row `row` of 4x4 blocks of the macroblock at (`x`, `y`), quantized from the luma
+	/// prediction in the picture.
+	fn quantize_luma(&self, x: usize, y: usize, row: usize, quant: &Quant) -> Levels {
+		self.kernels.quantize(
+			&self.src.block(0, x, y).strip(4 * row),
+			&block(&self.pic.planes[0], x, y).strip(4 * row),
+			quant,
+		)
+	}
+
 	/// Chooses macroblock `addr`'s prediction, codes its residual, and reconstructs it, failing
 	/// with `Range` where a coefficient leaves the range the decoder scales, which `I_PCM` codes
 	/// instead.
@@ -225,14 +238,23 @@ impl Coder<'_> {
 		let mut best16 = (u32::MAX, 0);
 		for mode in 0..4 {
 			if intra::pred16x16(&mut self.pic.planes[0], x0, y0, mode, edges).is_ok() {
-				let cost = satd(self.src, &self.pic.planes[0], 0, x0, y0, 16, 16);
+				let cost = self.satd16(x0, y0);
 				best16 = best16.min((cost, mode));
 			}
 		}
 		let limit = inter
 			.as_ref()
 			.map_or(best16.0, |candidate| candidate.cost.min(best16.0));
-		let mut mb = match self.intra4x4(addr, &around, limit)? {
+		// 4x4 modes rarely save a third of 16x16's cost, so past that inter's lead stands.
+		let settled = inter
+			.as_ref()
+			.is_some_and(|candidate| candidate.cost + candidate.cost / 2 < best16.0);
+		let intra4x4 = if settled {
+			None
+		} else {
+			self.intra4x4(addr, &around, limit)?
+		};
+		let mut mb = match intra4x4 {
 			Some(mb) => mb,
 			None => {
 				if let Some(candidate) = inter
@@ -275,12 +297,16 @@ impl Coder<'_> {
 			let edges = Edges::block(blk, 1, neighbours);
 			let (x, y) = (x0 + 4 * bx, y0 + 4 * by);
 			let plane = &mut self.pic.planes[0];
+			let predictions = Predictions::new(plane, x, y, edges);
+			let samples = self.src.block(0, x, y).repeated();
 			let mut best = (u32::MAX, 2);
-			for mode in 0..9 {
-				if intra::pred4x4(plane, x, y, mode, edges).is_ok() {
-					let bits = if mode == predicted { 1 } else { 4 };
-					let c = satd(self.src, plane, 0, x, y, 4, 4) + bits * self.lambda;
-					best = best.min((c, mode));
+			for (i, strip) in predictions.strips().iter().enumerate() {
+				for (j, satd) in self.kernels.satd(&samples, strip).into_iter().enumerate() {
+					let mode = (4 * i + j) as u8;
+					if predictions.allowed >> mode & 1 != 0 {
+						let bits = if mode == predicted { 1 } else { 4 };
+						best = best.min((satd + bits * self.lambda, mode));
+					}
 				}
 			}
 			let mode = best.1;
@@ -294,24 +320,28 @@ impl Coder<'_> {
 				_ if mode < predicted => mode as i8,
 				_ => mode as i8 - 1,
 			};
-			intra::pred4x4(plane, x, y, mode, edges)?;
-			self.luma4x4(&mut mb, blk, x, y)?;
+			let start = self::at(plane, x, y);
+			for row in 0..4 {
+				let start = start + row * plane.stride;
+				plane.data[start..start + 4].copy_from_slice(predictions.row(mode.into(), row));
+			}
+			let strip = &predictions.strips()[usize::from(mode) / 4];
+			let levels = self.kernels.quantize(&samples, strip, &self.luma);
+			self.luma4x4(&mut mb, at, &levels, usize::from(mode) % 4, x, y)?;
 		}
 		self.mbs.modes[addr] = modes;
 		Ok(Some(mb))
 	}
 
-	/// I_NxN and P_L0_16x16 both code each luma block with its own DC coefficient.
-	fn luma4x4(&mut self, mb: &mut Mb, blk: usize, x: usize, y: usize) -> Result<(), Error> {
-		let plane = &mut self.pic.planes[0];
-		let at = raster(blk);
-		let w = residual(self.src, plane, 0, x, y);
-		mb.total[at] = quant4x4(&w, self.qp, 0, &mut mb.luma[blk]);
+	/// Codes the 4x4 luma block at (`x`, `y`), `at` in the macroblock's raster order, whose levels
+	/// are block `b` of `levels`, DC included, as I_NxN and P_L0_16x16 both do.
+	fn luma4x4(&mut self, mb: &mut Mb, at: usize, levels: &Levels, b: usize, x: usize, y: usize) -> Result<(), Error> {
+		// `raster` is its own inverse.
+		let blk = raster(at);
+		mb.total[at] = levels.scan(b, 0, &mut mb.luma[blk]);
 		if mb.total[at] > 0 {
 			mb.cbp |= 1 << (blk / 4);
-			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 0, self.qp, None, &FLAT_4X4, &mut d)?;
-			add(plane, x, y, &d);
+			add(&mut self.pic.planes[0], x, y, &mb.luma[blk], self.qp, None)?;
 		}
 		Ok(())
 	}
@@ -321,28 +351,27 @@ impl Coder<'_> {
 		let (x0, y0) = self.origin(addr);
 		let mut mb = Mb::new();
 		mb.kind = Kind::I16x16(mode);
-		let plane = &mut self.pic.planes[0];
-		intra::pred16x16(plane, x0, y0, mode, edges)?;
+		intra::pred16x16(&mut self.pic.planes[0], x0, y0, mode, edges)?;
 		let mut dc = [0; 16];
-		for blk in 0..16 {
-			let at = raster(blk);
-			let w = residual(self.src, plane, 0, x0 + 4 * (at % 4), y0 + 4 * (at / 4));
-			dc[at] = w[0];
-			mb.total[at] = quant4x4(&w, self.qp, 1, &mut mb.luma[blk]);
+		for row in 0..4 {
+			let levels = self.quantize_luma(x0, y0, row, &self.luma_ac);
+			dc[4 * row..4 * row + 4].copy_from_slice(&levels.dc);
+			for b in 0..4 {
+				let at = 4 * row + b;
+				mb.total[at] = levels.scan(b, 1, &mut mb.luma[raster(at)]);
+			}
 		}
 		if mb.total[..16].iter().any(|&t| t > 0) {
 			mb.cbp = 15;
 		}
 		quant_luma_dc(&dc, self.qp, &mut mb.dc);
 		transform::luma_dc(&mb.dc, self.qp, FLAT_4X4[0], &mut dc)?;
-		for blk in 0..16 {
-			let at = raster(blk);
-			if dc[at] == 0 && mb.total[at] == 0 {
+		for (at, dc) in dc.into_iter().enumerate() {
+			if dc == 0 && mb.total[at] == 0 {
 				continue;
 			}
-			let mut d = [0; 16];
-			transform::scale(&mb.luma[blk], 1, self.qp, Some(dc[at]), &FLAT_4X4, &mut d)?;
-			add(plane, x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
+			let (x, y) = (x0 + 4 * (at % 4), y0 + 4 * (at / 4));
+			add(&mut self.pic.planes[0], x, y, &mb.luma[raster(at)], self.qp, Some(dc))?;
 		}
 		Ok(mb)
 	}
@@ -360,7 +389,8 @@ impl Coder<'_> {
 					cost = u32::MAX;
 					break;
 				}
-				cost += satd(self.src, &self.pic.planes[c], c, x0, y0, 8, 8);
+				let (src, pred) = (self.src.block(c, x0, y0), block(&self.pic.planes[c], x0, y0));
+				cost += self.kernels.satd(&src.quarters(), &pred.quarters()).iter().sum::<u32>();
 			}
 			best = best.min((cost, mode));
 		}
@@ -378,18 +408,18 @@ impl Coder<'_> {
 		let qpc = chroma_qp(self.qp);
 		let mut chroma = 0;
 		for c in 0..2 {
-			let plane = &self.pic.planes[1 + c];
-			let mut dc = [0; 4];
-			for (blk, dc) in dc.iter_mut().enumerate() {
-				let w = residual(self.src, plane, 1 + c, x0 + 4 * (blk % 2), y0 + 4 * (blk / 2));
-				*dc = w[0];
-				let total = quant4x4(&w, qpc, 1, &mut mb.chroma_ac[c][blk]);
-				mb.total[16 + 4 * c + blk] = total;
-				if total > 0 {
-					chroma = 2;
-				}
+			let levels = self.kernels.quantize(
+				&self.src.block(1 + c, x0, y0).quarters(),
+				&block(&self.pic.planes[1 + c], x0, y0).quarters(),
+				&self.chroma_ac,
+			);
+			for b in 0..4 {
+				mb.total[16 + 4 * c + b] = levels.scan(b, 1, &mut mb.chroma_ac[c][b]);
 			}
-			if quant_chroma_dc(&dc, qpc, &mut mb.chroma_dc[c]) > 0 {
+			if levels.coded != 0 {
+				chroma = 2;
+			}
+			if quant_chroma_dc(&levels.dc, qpc, &mut mb.chroma_dc[c]) > 0 {
 				chroma = chroma.max(1);
 			}
 		}
@@ -411,9 +441,8 @@ impl Coder<'_> {
 				if dc == 0 && mb.total[16 + 4 * c + blk] == 0 {
 					continue;
 				}
-				let mut d = [0; 16];
-				transform::scale(&mb.chroma_ac[c][blk], 1, qpc, Some(dc), &FLAT_4X4, &mut d)?;
-				add(plane, x0 + 4 * (blk % 2), y0 + 4 * (blk / 2), &d);
+				let (x, y) = (x0 + 4 * (blk % 2), y0 + 4 * (blk / 2));
+				add(plane, x, y, &mb.chroma_ac[c][blk], qpc, Some(dc))?;
 			}
 		}
 		Ok(())
@@ -430,7 +459,7 @@ impl Coder<'_> {
 			let (x, y) = if index == 0 { (x0, y0) } else { (x0 / 2, y0 / 2) };
 			let plane = &mut self.pic.planes[index];
 			for row in 0..size {
-				let samples = &self.src.row(index, x, y + row)[..size];
+				let samples = &self.src.block(index, x, y + row).data[..size];
 				mb.pcm[n..n + size].copy_from_slice(samples);
 				let start = at(plane, x, y + row);
 				plane.data[start..start + size].copy_from_slice(samples);

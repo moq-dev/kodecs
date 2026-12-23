@@ -194,11 +194,10 @@ fn along(x: i32, y: i32, edge: impl Fn(i32) -> i32) -> i32 {
 	}
 }
 
-/// Predicts a `size` by `size` block (16 for luma, 8 for chroma) at (`x`, `y`) with a DC,
+/// Predicts an `N` by `N` block (16 for luma, 8 for chroma) at (`x`, `y`) with a DC,
 /// horizontal, vertical, or plane mode, as `Intra16x16PredMode` numbers them (8.3.3); chroma
 /// DC goes through [`pred_chroma`].
-fn pred_square(plane: &mut Plane, x: usize, y: usize, size: usize, mode: u8, edges: Edges) -> Result<(), Error> {
-	let (xi, yi) = (x as isize, y as isize);
+fn pred_square<const N: usize>(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
 	let needs = match mode {
 		0 => edges.top,
 		1 => edges.left,
@@ -208,78 +207,65 @@ fn pred_square(plane: &mut Plane, x: usize, y: usize, size: usize, mode: u8, edg
 	if !needs {
 		return Err(Error::Range);
 	}
-	let t = |i: isize| -> i32 { plane.data[at(plane, xi + i, yi - 1)].into() };
-	let l = |j: isize| -> i32 { plane.data[at(plane, xi - 1, yi + j)].into() };
-	let n = size as isize;
-	let mut pred = [0u8; 256];
+	let stride = plane.stride;
+	let start = at(plane, x as isize, y as isize);
+	let top: [u8; N] = plane.data[start - stride..][..N].try_into().expect("N samples");
+	let left: [u8; N] = std::array::from_fn(|j| plane.data[start + j * stride - 1]);
+	let corner = plane.data[start - stride - 1];
+	let mut set = |py: usize, row: [u8; N]| {
+		plane.data[start + py * stride..][..N].copy_from_slice(&row);
+	};
 	match mode {
-		0 => {
-			for py in 0..size {
-				for px in 0..size {
-					pred[py * size + px] = t(px as isize) as u8;
-				}
-			}
-		}
-		1 => {
-			for py in 0..size {
-				let v = l(py as isize) as u8;
-				pred[py * size..py * size + size].fill(v);
-			}
-		}
+		0 => (0..N).for_each(|py| set(py, top)),
+		1 => (0..N).for_each(|py| set(py, [left[py]; N])),
 		2 => {
-			let shift = size.trailing_zeros();
-			let top: i32 = (0..n).map(t).sum();
-			let left: i32 = (0..n).map(l).sum();
+			let (n, shift) = (N as u32, N.trailing_zeros());
+			let sum = |edge: [u8; N]| edge.iter().map(|&s| u32::from(s)).sum::<u32>();
 			let v = match (edges.top, edges.left) {
-				(true, true) => (top + left + size as i32) >> (shift + 1),
-				(false, true) => (left + (size as i32 >> 1)) >> shift,
-				(true, false) => (top + (size as i32 >> 1)) >> shift,
+				(true, true) => (sum(top) + sum(left) + n) >> (shift + 1),
+				(false, true) => (sum(left) + n / 2) >> shift,
+				(true, false) => (sum(top) + n / 2) >> shift,
 				(false, false) => 128,
 			};
-			pred[..size * size].fill(v as u8);
+			(0..N).for_each(|py| set(py, [v as u8; N]));
 		}
 		_ => {
 			// Plane (8-138 to 8-145): H and V from the edges' gradients about their centres.
-			let half = n / 2;
-			let (mut h, mut v) = (0i32, 0i32);
-			for k in 0..half {
-				h += (k as i32 + 1) * (t(half + k) - t(half - 2 - k));
-				v += (k as i32 + 1) * (l(half + k) - l(half - 2 - k));
-			}
-			let a = 16 * (l(n - 1) + t(n - 1));
-			let (b, c) = if size == 16 {
-				((5 * h + 32) >> 6, (5 * v + 32) >> 6)
-			} else {
-				((34 * h + 32) >> 6, (34 * v + 32) >> 6)
+			let gradient = |edge: &[u8; N]| -> i32 {
+				let sample = |i: usize| i32::from(if i == 0 { corner } else { edge[i - 1] });
+				(1..=N / 2)
+					.map(|k| k as i32 * (sample(N / 2 + k) - sample(N / 2 - k)))
+					.sum()
 			};
-			let centre = half as i32 - 1;
-			for py in 0..size {
-				for px in 0..size {
-					let s = (a + b * (px as i32 - centre) + c * (py as i32 - centre) + 16) >> 5;
-					pred[py * size + px] = s.clamp(0, 255) as u8;
-				}
+			let scale = if N == 16 { 5 } else { 34 };
+			let b = (scale * gradient(&top) + 32) >> 6;
+			let c = (scale * gradient(&left) + 32) >> 6;
+			let centre = N as i32 / 2 - 1;
+			let a = 16 * (i32::from(left[N - 1]) + i32::from(top[N - 1])) + 16 - (b + c) * centre;
+			for py in 0..N {
+				let from = a + c * py as i32;
+				set(
+					py,
+					std::array::from_fn(|px| ((from + b * px as i32) >> 5).clamp(0, 255) as u8),
+				);
 			}
 		}
-	}
-	for py in 0..size {
-		let row = at(plane, xi, yi + py as isize);
-		plane.data[row..row + size].copy_from_slice(&pred[py * size..py * size + size]);
 	}
 	Ok(())
 }
 
 /// Predicts the 16x16 luma block at (`x`, `y`) with `Intra16x16PredMode` `mode` (8.3.3).
 pub fn pred16x16(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
-	pred_square(plane, x, y, 16, mode, edges)
+	pred_square::<16>(plane, x, y, mode, edges)
 }
 
 /// Predicts the 8x8 chroma block at (`x`, `y`) with `intra_chroma_pred_mode` `mode` (8.3.4).
 pub fn pred_chroma(plane: &mut Plane, x: usize, y: usize, mode: u8, edges: Edges) -> Result<(), Error> {
 	match mode {
 		// Horizontal, vertical, and plane are 16x16's 1, 0, and 3.
-		1 => pred_square(plane, x, y, 8, 1, edges),
-		2 => pred_square(plane, x, y, 8, 0, edges),
-		3 => pred_square(plane, x, y, 8, 3, edges),
+		1 => pred_square::<8>(plane, x, y, 1, edges),
+		2 => pred_square::<8>(plane, x, y, 0, edges),
+		3 => pred_square::<8>(plane, x, y, 3, edges),
 		_ => {
 			let (xi, yi) = (x as isize, y as isize);
 			let t = |i: isize| -> i32 { plane.data[at(plane, xi + i, yi - 1)].into() };

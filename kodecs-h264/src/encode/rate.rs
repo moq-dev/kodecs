@@ -166,18 +166,13 @@ impl Control {
 	/// it is constant, else the whole window, so not even a variable bitrate's first frame,
 	/// which no model has seen yet, spends more than a second; and never more than the level's
 	/// [`caps`](Self::caps).
-	fn room(&self, idr: bool) -> f64 {
+	pub fn room(&self, idr: bool) -> f64 {
 		let room = if self.constant {
 			self.buffer - self.fill
 		} else {
 			self.buffer
 		};
 		room.min(self.caps[usize::from(!idr)])
-	}
-
-	/// Whether an access unit of `bits` fits in the [`room`](Self::room) left.
-	pub fn fits(&self, idr: bool, bits: usize) -> bool {
-		bits as f64 <= self.room(idr)
 	}
 
 	/// A higher QP for an access unit that took `bits` at `qp`, below 51, and didn't fit: the

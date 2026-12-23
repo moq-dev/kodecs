@@ -198,6 +198,14 @@ impl Encoder {
 		config.rate = kodecs_h264::encode::Rate::Quantizer(qp);
 		Ok(Self {
 			intra: settings.intra,
+			..Self::with_config(config)?
+		})
+	}
+
+	/// Opens an encoder for `config`, which may hold a bitrate over the encoder's own buffer.
+	pub fn with_config(config: kodecs_h264::encode::Config) -> Result<Self> {
+		Ok(Self {
+			intra: false,
 			encoder: kodecs_h264::Encoder::new(config).map_err(|err| Error::Encoder(Box::new(err)))?,
 			ready: None,
 			out: Vec::new(),

@@ -53,3 +53,5 @@ lints it in the `.#reference-build` shell, which leaves out OpenH264. Nightly ru
   VMAF, on every source in all three modes. `just compression live-qp camera` selects the
   fixed-QP P curves for the camera sources. It is deterministic per build, and
   swole would redo its encodes in every pass, so it stays out of the benches.
+  `just compression speed` instead prints kodecs-h264's own time a picture, bitrate, and PSNR at
+  live bitrates.

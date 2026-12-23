@@ -2,6 +2,8 @@
 
 pub(crate) mod cavlc;
 mod colour;
+mod intra;
+mod kernels;
 mod macroblock;
 mod rate;
 mod transform;
@@ -14,15 +16,17 @@ use std::num::NonZeroU32;
 use crate::PlaneRef;
 use crate::decode::deblock;
 use crate::decode::macroblock::{Context, Kind};
-use crate::decode::mc::Kernels;
+use crate::decode::mc;
 use crate::decode::picture::{Format, Picture};
 use crate::decode::state::{Mbs, SliceParams};
+use crate::decode::tables::chroma_qp;
 use crate::syntax::write::{BitWriter, nal, slice_bits};
 use crate::syntax::{
 	Error, Level, Limits, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Profile, Restriction, SliceHeaderBuilder,
 	SliceType, Sps, SpsBuilder, Timing, Vui,
 };
 
+use kernels::{Kernels, Quant};
 use macroblock::{Coder, Source};
 use rate::Control;
 
@@ -119,6 +123,8 @@ pub struct Encoder {
 	/// The last successfully coded picture, deblocked and extended for motion compensation.
 	reference: Picture,
 	kernels: Kernels,
+	/// The decoder's interpolation kernels.
+	mc: mc::Kernels,
 	max_vmv: i32,
 	frame_num: u32,
 	idr_pic_id: u32,
@@ -190,6 +196,7 @@ impl Encoder {
 			pic: Picture::new(&format, 0),
 			reference: Picture::new(&format, 0),
 			kernels: Kernels::detect(),
+			mc: mc::Kernels::detect(),
 			// MaxVmvR in quarter samples (Table A-1).
 			max_vmv: 4 * match level {
 				Level::L1 | Level::L1B => 64,
@@ -255,24 +262,38 @@ impl Encoder {
 		let idr = self.frames == 0 || key;
 		let frame_num = if idr { 0 } else { self.frame_num };
 		let (mut qp, complexity) = match &self.spend {
-			Spend::Fixed(qp) => (*qp, 0),
+			Spend::Fixed(qp) => (*qp, Vec::new()),
 			Spend::Rate(control) => {
 				let reference = (!idr).then_some(&self.reference);
-				let complexity = macroblock::complexity(&self.src, reference, width_mbs, height_mbs);
-				(control.qp(idr, complexity), complexity)
+				let complexity = macroblock::complexity(self.kernels, &self.src, reference, width_mbs, height_mbs);
+				let total = *complexity.last().expect("a row of macroblocks");
+				(control.qp(idr, total), complexity)
 			}
 		};
 		let start = out.len();
 		let mut first = true;
 		loop {
-			self.picture(idr, frame_num, qp, out)?;
+			// QP rises on each retry, so this ends by QP 51.
+			let limit = match &self.spend {
+				Spend::Rate(control) if qp < 51 => control.room(idr),
+				_ => f64::INFINITY,
+			};
+			// The first rows can cost far more than their complexity says, so an overrun stops the
+			// picture only once half the complexity is coded, putting its bits at most twice too high.
+			let over = |rows: usize, bits: usize| {
+				bits as f64 > limit && 2 * complexity[rows - 1] >= complexity[complexity.len() - 1]
+			};
+			let rows = self.picture(idr, frame_num, qp, over, out)?;
 			let Spend::Rate(control) = &mut self.spend else {
 				break;
 			};
-			let bits = 8 * (out.len() - start);
-			// QP rises on each retry, so this ends by QP 51.
-			if qp == 51 || control.fits(idr, bits) {
-				control.commit(idr, complexity, qp, bits);
+			let mut bits = 8 * (out.len() - start);
+			if let Some((rows, coded)) = rows {
+				// What the picture would have taken, were its bits spread as its complexity is.
+				let share = complexity[rows - 1].max(1) as f64 / complexity[complexity.len() - 1].max(1) as f64;
+				bits = (coded as f64 / share) as usize;
+			} else if bits as f64 <= limit {
+				control.commit(idr, complexity[complexity.len() - 1], qp, bits);
 				break;
 			}
 			qp = control.retry(idr, qp, bits, std::mem::take(&mut first));
@@ -288,8 +309,17 @@ impl Encoder {
 		Ok(())
 	}
 
-	/// Codes the loaded frame at `qp` into the picture, appending its access unit to `out`.
-	fn picture(&mut self, idr: bool, frame_num: u32, qp: u8, out: &mut Vec<u8>) -> Result<(), Error> {
+	/// Codes the loaded frame at `qp` into the picture, appending its access unit to `out`. Stops
+	/// after the first row of macroblocks where `over`, given the rows coded and their bits, is true,
+	/// writing nothing and returning both.
+	fn picture(
+		&mut self,
+		idr: bool,
+		frame_num: u32,
+		qp: u8,
+		over: impl Fn(usize, usize) -> bool,
+		out: &mut Vec<u8>,
+	) -> Result<Option<(usize, usize)>, Error> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);
 		let header = NaluHeader {
 			ref_idc: 3,
@@ -321,7 +351,11 @@ impl Encoder {
 			mbs: &mut self.mbs,
 			qp: qp.into(),
 			lambda: ((f64::from(qp) - 12.0) / 6.0).exp2().round().max(1.0) as u32,
-			kernels: &self.kernels,
+			luma: Quant::new(qp.into(), true),
+			luma_ac: Quant::new(qp.into(), false),
+			chroma_ac: Quant::new(chroma_qp(qp.into()), false),
+			kernels: self.kernels,
+			mc: &self.mc,
 			max_vmv: self.max_vmv,
 		};
 		let mut skipped = 0;
@@ -371,6 +405,9 @@ impl Encoder {
 				}
 			}
 			coder.store(addr, &mb, mv);
+			if x + 1 == width_mbs && over(y + 1, w.len()) {
+				return Ok(Some((y + 1, w.len())));
+			}
 			// A row is filtered once the row below, which predicts from its unfiltered samples,
 			// is reconstructed.
 			if x + 1 == width_mbs && y > 0 {
@@ -392,7 +429,8 @@ impl Encoder {
 			self.sps.write(3, out)?;
 			self.pps.write(3, out)?;
 		}
-		nal(header, &w.trailing(), out)
+		nal(header, &w.trailing(), out)?;
+		Ok(None)
 	}
 
 	/// Copies `frame` into the source, padded to whole macroblocks.

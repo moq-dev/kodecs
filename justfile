@@ -232,7 +232,8 @@ reference: fetch
 # Print each encoder's BD-rate against x264 `medium`, by PSNR, SSIM, and VMAF, on every raw source,
 # live at a bitrate and at fixed QPs, and every picture intra, which swole would recompute in each
 # of its passes as `just bench` setup. `just compression live-qp camera` prints one mode on the
-# sources whose names start with `camera`.
+# sources whose names start with `camera`, and `just compression speed` how long kodecs-h264 takes
+# a picture at live bitrates.
 [positional-arguments]
 compression *args: fetch
 	nix develop .#reference --command cargo run --release --locked -p kodecs-h264-reference --example compression -- "$@"

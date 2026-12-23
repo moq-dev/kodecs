@@ -271,7 +271,6 @@ fn check_keys(frames: &[source::Frame], encoder: &mut dyn Encoder, qp: u8) -> En
 fn kodecs_rate() {
 	use std::num::NonZeroU32;
 
-	use kodecs_h264::PlaneRef;
 	use kodecs_h264::encode::{Config, Rate as KodecsRate};
 
 	for source in sources() {
@@ -289,41 +288,13 @@ fn kodecs_rate() {
 		] {
 			let mut config = Config::new(width as u32, height as u32, source.fps);
 			config.rate = rate;
-			let mut encoder = kodecs_h264::Encoder::new(config).unwrap();
-			let mut encoded = Encoded {
-				reconstruction: Some(Vec::with_capacity(source.frames.len())),
-				..Default::default()
-			};
-			for (n, frame) in source.frames.iter().enumerate() {
-				let picture = frame.picture(n as u64);
-				let planes = std::array::from_fn(|index| {
-					let (width, height) = picture.size(index);
-					PlaneRef {
-						data: picture.planes[index].data,
-						stride: picture.planes[index].stride,
-						width,
-						height,
-					}
-				});
-				let start = encoded.stream.len();
-				encoder
-					.encode(planes, n == source.frames.len() / 2, &mut encoded.stream)
-					.unwrap();
-				encoded.units.push(start..encoded.stream.len());
-				let recon = encoder.reconstruction();
-				let mut data = Vec::with_capacity(frame.data.len());
-				for index in 0..3 {
-					let plane = recon.plane(index);
-					for row in 0..plane.height {
-						data.extend_from_slice(&plane.data[row * plane.stride..][..plane.width]);
-					}
-				}
-				encoded
-					.reconstruction
-					.as_mut()
-					.unwrap()
-					.push(source::Frame { width, height, data });
-			}
+			let mut encoder = kodecs::Encoder::with_config(config).unwrap();
+			let key = source.frames.len() / 2;
+			let encoded = encode::encode(
+				&mut encoder,
+				source.frames.iter().enumerate().map(|(n, f)| (f, n == key)),
+			)
+			.unwrap();
 			check_encoded(source, &encoded).unwrap();
 			let (fps_num, fps_den) = source.fps;
 			let seconds = source.frames.len() as f64 * f64::from(fps_den) / f64::from(fps_num);

@@ -32,12 +32,10 @@ before finishing the rest:
 - Intra prediction reads unfiltered samples, so deblocking stays far enough
   behind reconstruction.
 - A rate-control retry recodes the whole picture on the same threads.
+  An attempt stops after the first row past half the complexity that overruns the room
+  left, in row order, so the join decides where.
 
 Test 1, 2, 3, and 8 threads against each other byte for byte, across the
 encoder's existing property and fuzz inputs, including widths and heights below
 the thread count. Run the row handoff under ThreadSanitizer, or model it with
 klaw. Report the 720p and 1080p speed-up at 2, 4, and 8 threads on an idle host.
-
-## Related
-
-- [Encoder kernels](/quest/m1/kodecs-h264/encoder/kernels.md) - independent, and edits the same macroblock loop
