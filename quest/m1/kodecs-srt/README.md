@@ -40,8 +40,3 @@ one `!` release. That makes one migration for moq-srt instead of several.
   still come from the driver.
 - Rewrite `MIGRATE.md`'s newest section as an old-to-new table, and the crate docs
   and `README.md` around the new driver loop.
-
-## Related
-
-- [Clock drift](/quest/m1/kodecs-srt-drift.md) - changes the shared code under both
-  APIs, in either order

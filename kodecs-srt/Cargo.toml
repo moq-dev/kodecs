@@ -36,7 +36,6 @@ hmac = "0.13.0"
 pbkdf2 = "0.13.0"
 rand = "0.10.1"
 sha1 = "0.11.0"
-streaming-stats = "0.2.3"
 thiserror = "2"
 tracing = "0.1"
 # Zeroes keys, passphrases, and their scratch buffers once dropped.

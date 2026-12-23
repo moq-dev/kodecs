@@ -10,7 +10,7 @@ use std::{cmp::max, time::Duration};
 
 use crate::{Instant, packet::TimeSpan};
 
-/// Receiver clock drift tolerated when synchronizing playout, also allowed for at sender close.
+/// How far a receiver's estimate of our clock may be off, allowed for at sender close.
 pub(crate) const DRIFT_DEVIATION_TOLERANCE: TimeSpan = TimeSpan::from_millis(5);
 
 //   The recommended granularity of their periods is microseconds. The
