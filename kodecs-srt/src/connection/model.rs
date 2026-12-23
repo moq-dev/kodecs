@@ -1,389 +1,366 @@
-//! Replays every bounded history of a real caller and listener [`DuplexConnection`] pair,
-//! opened by a real encrypted handshake: media sent, datagrams in each direction delivered,
-//! lost, duplicated, or reordered, coarse timer ticks, and either side ending its stream.
+//! Replays every bounded order of calls on a real [`Connection`], dialed or accepted, with a real peer: sending,
+//! closing, aborting, and disconnecting, each as often as it likes, between datagrams, sends, and
+//! ticks. Whatever the order, it reports one end, its first cause, after everything else.
 
-use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::collections::HashSet;
 
 use klaw::{Disabled, History};
 use rand::{SeedableRng, rngs::StdRng};
 
+use super::*;
 use crate::{
-	listener::{self, AccessControlResponse, MultiplexListener, NextInputContext},
-	options::{KeySize, PacketCount},
-	protocol::pending_connection::connect::{ConclusionStep, Connect, InductionStep},
-	settings::{ConnInitSettings, KeyMaterialRefreshSettings, KeySettings},
+	Listener,
+	tests::peer::{CALLER, LISTENER, Peer},
 };
 
-use super::*;
-
-const CALLER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8765);
-const LISTENER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 2000);
-const LATENCY: Duration = Duration::from_millis(20);
 /// Coarser than the latency, so a tick can release what arrived a tick before.
-const TICK: Duration = Duration::from_millis(25);
-/// Every history this long, about 70,000 of them, takes half a second unoptimized; the
-/// longest witness takes six events.
-const DEPTH: usize = 7;
+const TICK: Duration = Duration::from_millis(70);
+const LATENCY: Duration = Duration::from_millis(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
-	Caller,
-	Listener,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Event {
-	/// The caller's application sends the next message.
+enum Call {
 	Send,
-	/// That side's application ends its data stream.
-	Close(Side),
-	/// The oldest datagram that side sent arrives.
-	Deliver(Side),
-	/// The oldest datagram that side sent arrives, and a copy stays in flight.
-	Duplicate(Side),
-	/// The oldest datagram that side sent is lost.
-	Lose(Side),
-	/// The two oldest datagrams that side sent swap places.
-	Swap(Side),
-	/// [`TICK`] passes and both sides' timers run.
+	Close,
+	Abort,
+	Disconnect,
+	/// The listener's application sends a payload.
+	PeerSend,
+	/// It ends its stream.
+	PeerClose,
+	/// Everything the caller has to send is sent, and arrives.
+	Transmit,
+	/// Everything the listener sent arrives.
+	Arrive,
+	/// [`TICK`] passes, each side waking when it asked to.
 	Tick,
 }
 
-/// What both handshakes produced, from which each replay opens its own pair.
-struct Opened {
-	caller: (ConnectionSettings, Option<CipherSettings>, Handshake),
-	listener: (ConnectionSettings, Option<CipherSettings>, Handshake),
+/// Where histories start.
+#[derive(Clone, Copy, Debug)]
+enum Calls {
+	/// A call the connection is making.
+	Dialing,
+	/// One the listener answered.
+	Dialed,
+	/// One a [`Listener`] accepted, whose response has yet to be sent.
+	Accepted,
 }
 
-/// The settings both sides start from: tiny buffers, and keys refreshed every two packets.
-fn settings(direction: MediaDirection) -> ConnInitSettings {
-	ConnInitSettings {
-		send_latency: LATENCY,
-		recv_latency: LATENCY,
-		send_buffer_size: PacketCount(2),
-		recv_buffer_size: PacketCount(4),
-		key_settings: Some(KeySettings {
-			direction,
-			key_size: KeySize::AES128,
-			passphrase: "model passphrase".to_string().try_into().unwrap(),
-		}),
-		key_refresh: KeyMaterialRefreshSettings::new(2, 1).unwrap(),
-		..ConnInitSettings::default()
-	}
-}
-
-/// Run a real caller's handshake against a real listener over a lossless network.
-fn handshake() -> Opened {
-	let mut listener = MultiplexListener::new(
-		Instant::ZERO,
-		LISTENER,
-		settings(MediaDirection::Receive),
-		&mut StdRng::seed_from_u64(1),
-	);
-	let connect = Connect::new(
-		LISTENER,
-		CALLER.ip(),
-		settings(MediaDirection::Send),
-		None,
-		&mut StdRng::seed_from_u64(2),
-	);
-	let now = Instant::ZERO;
-	// Feed the listener a datagram and return its reply and the connection it opened.
-	let mut listen = |packet: Packet| {
-		let mut input = listener::Input::Packet(Ok((packet, CALLER)));
-		let (mut reply, mut opened) = (None, None);
-		loop {
-			let action = listener.handle_input(now, input);
-			let next = NextInputContext::for_action(&action);
-			match action {
-				listener::Action::SendPacket((packet, _)) => reply = Some(packet),
-				listener::Action::RequestAccess(id, _) => {
-					input = listener::Input::AccessResponse(Some((id, AccessControlResponse::Accepted(None))));
-					continue;
-				}
-				listener::Action::OpenConnection(_, open) => {
-					let (packet, connection) = *open;
-					reply = packet.map(|(packet, _)| packet);
-					opened = Some(connection);
-				}
-				listener::Action::WaitForInput => return (reply.expect("the listener answers"), opened),
-				action => panic!("unexpected {action:?}"),
-			}
-			input = next.input_from(Ok::<(), ()>(()));
-		}
-	};
-	let (connect, (induction, _)) = connect.start();
-	let (answer, _) = listen(induction);
-	let InductionStep::Concluding(connect, (conclusion, _)) = connect.handle_packet(Ok((answer, LISTENER)), now) else {
-		panic!("the induction concludes");
-	};
-	let (answer, listener) = listen(conclusion);
-	let ConclusionStep::Connected(caller) = connect.handle_packet(Ok((answer, LISTENER)), now) else {
-		panic!("the caller connects");
-	};
-	let listener = listener.expect("the listener opens");
-	let parts = |c: Connection| (c.settings, c.cipher, c.handshake);
-	Opened {
-		caller: parts(caller),
-		listener: parts(listener),
-	}
-}
-
-/// One side, as a driver runs it.
-struct Peer {
-	connection: DuplexConnection,
-	/// Datagrams it sent, oldest first, not yet arrived or lost.
-	flight: VecDeque<Packet>,
-	/// Whether its driver got [`Action::Close`].
-	closed: bool,
-	data_closed: bool,
-	/// The messages it released, in order.
-	released: Vec<u8>,
-}
-
-impl Peer {
-	fn new((settings, cipher, handshake): &(ConnectionSettings, Option<CipherSettings>, Handshake)) -> Self {
-		Self {
-			connection: DuplexConnection::new(Connection {
-				settings: settings.clone(),
-				cipher: cipher.clone(),
-				handshake: handshake.clone(),
-			}),
-			flight: VecDeque::new(),
-			closed: false,
-			data_closed: false,
-			released: Vec::new(),
-		}
-	}
-
-	/// Run the connection from `input` until it waits or closes, as a driver whose every
-	/// action succeeds. Returns the rule it broke.
-	fn drive(&mut self, now: Instant, mut input: Input) -> Result<(), &'static str> {
-		if self.closed {
-			// A closed connection stays closed, however its driver prods it.
-			return match self.connection.handle_input(now, input) {
-				Action::Close => Ok(()),
-				_ => Err("CloseIsFinal"),
-			};
-		}
-		loop {
-			input = match self.connection.handle_input(now, input) {
-				Action::SendPacket((packet, _)) => {
-					self.flight.push_back(packet);
-					Input::PacketSent
-				}
-				Action::ReleaseData((_, payload)) => {
-					// Every send writes eight copies of its ordinal, so anything else was assembled
-					// from the wrong bytes.
-					let [ordinal, rest @ ..] = &payload[..] else {
-						return Err("MessageIntact");
-					};
-					if rest.len() != 7 || rest.iter().any(|byte| byte != ordinal) {
-						return Err("MessageIntact");
-					}
-					self.released.push(*ordinal);
-					Input::DataReleased
-				}
-				Action::UpdateStatistics(_) => Input::StatisticsUpdated,
-				Action::WaitForData(_) => return Ok(()),
-				Action::Close => {
-					self.closed = true;
-					return Ok(());
-				}
-			};
-		}
-	}
-}
-
-/// A replayed history.
 struct Run {
 	now: Instant,
-	caller: Peer,
-	listener: Peer,
-	/// The messages the caller's application sent.
-	sent: u8,
-	/// The media the listener received, by sequence number.
-	arrived: Vec<SeqNumber>,
-	/// Media lost before any copy of it arrived, by sequence number.
-	lost: Vec<SeqNumber>,
-	/// Whether the caller retransmitted lost media to the listener.
-	repaired: bool,
-	/// Whether the listener's answer to a key refresh reached the caller.
-	refresh_answered: bool,
-	/// The first rule a step broke.
+	connection: Connection,
+	peer: Peer,
+	/// Datagrams on their way to the caller.
+	flight: Vec<Vec<u8>>,
+	/// The sequence numbers of the listener's payloads that reached the caller, and how many it
+	/// released.
+	arrived: HashSet<[u8; 4]>,
+	released: usize,
+	events: Vec<Event>,
+	/// The first thing to end the connection.
+	reason: Option<Reason>,
+	aborted: bool,
+	/// Whether the abort came before the caller's response left.
+	refuses: bool,
+	disconnected: bool,
 	broken: Option<&'static str>,
 }
 
 impl Run {
-	fn peer(&mut self, side: Side) -> &mut Peer {
-		match side {
-			Side::Caller => &mut self.caller,
-			Side::Listener => &mut self.listener,
+	fn new(accepted: bool) -> Self {
+		let now = Instant::from_elapsed(Duration::from_secs(1));
+		let dial = Dial {
+			remote: LISTENER.into(),
+			local: Some(CALLER.0.into()),
+			stream_id: None,
+			encryption: None,
+		};
+		let config = Config::default()
+			.with_latency(LATENCY)
+			.and_then(|config| config.with_peer_latency(LATENCY))
+			.unwrap();
+		let rng = &mut StdRng::seed_from_u64(2);
+		let (peer, connection) = if accepted {
+			let mut listener = Listener::new(now, &config, &mut StdRng::seed_from_u64(1));
+			Peer::calling(now, &config, &mut listener, rng)
+		} else {
+			(
+				Peer::listening(now, &config, rng),
+				Connection::dial(now, dial, &config, &mut StdRng::seed_from_u64(1)),
+			)
+		};
+		Self {
+			now,
+			connection,
+			peer,
+			flight: Vec::new(),
+			arrived: HashSet::new(),
+			released: 0,
+			events: Vec::new(),
+			reason: None,
+			aborted: false,
+			refuses: false,
+			disconnected: false,
+			broken: None,
 		}
 	}
 
-	fn step(&mut self, event: Event) -> Result<Result<(), &'static str>, Disabled> {
-		let now = self.now;
-		Ok(match event {
-			Event::Send if !self.caller.data_closed && !self.caller.closed => {
-				let message = Bytes::copy_from_slice(&[self.sent; 8]);
-				self.sent += 1;
-				self.caller.drive(now, Input::Data(Some((now, message))))
-			}
-			Event::Close(side) if !self.peer(side).data_closed && !self.peer(side).closed => {
-				let peer = self.peer(side);
-				peer.data_closed = true;
-				peer.drive(now, Input::Data(None))
-			}
-			Event::Deliver(from) | Event::Duplicate(from) | Event::Lose(from) if !self.peer(from).flight.is_empty() => {
-				let flight = &mut self.peer(from).flight;
-				let packet = match event {
-					Event::Duplicate(_) => flight[0].clone(),
-					_ => flight.pop_front().expect("in flight"),
-				};
-				if let Packet::Data(data) = &packet {
-					match event {
-						Event::Lose(_) if !self.arrived.contains(&data.seq_number) => self.lost.push(data.seq_number),
-						Event::Lose(_) => {}
-						_ => {
-							self.repaired |= self.lost.contains(&data.seq_number);
-							self.arrived.push(data.seq_number);
-						}
-					}
-				}
-				if let Event::Lose(_) = event {
-					return Ok(Ok(()));
-				}
-				self.refresh_answered |= matches!(
-					packet.control().map(|c| &c.control_type),
-					Some(ControlTypes::Srt(SrtControlPacket::KeyRefreshResponse(_)))
-				);
-				let (to, source) = match from {
-					Side::Caller => (Side::Listener, CALLER),
-					Side::Listener => (Side::Caller, LISTENER),
-				};
-				self.peer(to).drive(now, Input::Packet(Ok((packet, source))))
-			}
-			Event::Swap(side) if self.peer(side).flight.len() >= 2 => {
-				self.peer(side).flight.swap(0, 1);
-				Ok(())
-			}
-			Event::Tick => {
-				self.now = now.saturating_add(TICK);
-				let now = self.now;
-				self.caller
-					.drive(now, Input::Timer)
-					.and(self.listener.drive(now, Input::Timer))
-			}
-			_ => return Err(Disabled),
-		})
+	fn over(&self) -> bool {
+		matches!(self.events.last(), Some(Event::Closed(_)))
 	}
 
-	/// Apply `event`, recording a broken rule or a panic.
-	fn apply(&mut self, event: Event) -> Result<(), Disabled> {
-		let stepped = catch_unwind(AssertUnwindSafe(|| self.step(event)));
-		let rule = match stepped {
-			Ok(stepped) => stepped?.err(),
-			Err(_) => Some("NoPanic"),
-		};
-		if let Some(rule) = rule {
+	fn check(&mut self, holds: bool, rule: &'static str) {
+		if !holds {
 			self.broken.get_or_insert(rule);
 		}
+	}
+
+	fn call(&mut self, call: Call) -> Result<(), Disabled> {
+		let now = self.now;
+		let mut out = Vec::new();
+		match call {
+			Call::Send => {
+				let sent = self.connection.send(now, now, Bytes::from_static(b"media"));
+				let expected = match self.reason {
+					Some(_) => Err(SendError::Closed),
+					None if self.events.is_empty() => Err(SendError::Connecting),
+					None => Ok(()),
+				};
+				self.check(sent == expected, "SendSaysWhy");
+			}
+			Call::Close => {
+				self.connection.close(now);
+				self.reason.get_or_insert(Reason::Local);
+			}
+			Call::Abort => {
+				self.refuses |= self.peer.waits();
+				self.connection.abort(now);
+				self.reason.get_or_insert(Reason::Aborted);
+				self.aborted = true;
+			}
+			Call::Disconnect => {
+				self.connection.disconnect(now);
+				self.reason.get_or_insert(Reason::Socket);
+				self.disconnected = true;
+			}
+			Call::PeerSend | Call::PeerClose => {
+				let connection = self.peer.connected().ok_or(Disabled)?;
+				if call == Call::PeerClose {
+					connection.close(now);
+				} else {
+					// It may have closed.
+					let _ = connection.send(now, now, Bytes::from_static(b"reply"));
+				}
+			}
+			Call::Transmit => {
+				if !self.transmit(&mut out) {
+					return Err(Disabled);
+				}
+			}
+			Call::Arrive => {
+				if self.flight.is_empty() {
+					return Err(Disabled);
+				}
+				for datagram in std::mem::take(&mut self.flight) {
+					// What arrives while the connection takes input is released, unless aborted.
+					let header = *datagram.first_chunk::<4>().expect("a header");
+					if !self.over() && !self.disconnected {
+						if header[0] & 0x80 == 0 {
+							self.arrived.insert(header);
+						} else if header[..2] == [0x80, 5] {
+							self.reason.get_or_insert(Reason::Shutdown);
+						}
+					}
+					let received = Received::new(self.connection.remote, None, &datagram[..]);
+					self.connection.handle(now, received);
+				}
+			}
+			Call::Tick => {
+				let end = now.saturating_add(TICK);
+				let mut wakes = 0;
+				while let Some(wake) = self.connection.poll_timeout().filter(|wake| *wake < end) {
+					wakes += 1;
+					if wakes > 100 {
+						self.check(false, "NoSpin");
+						break;
+					}
+					self.now = wake;
+					self.transmit(&mut out);
+					self.turn(&mut out);
+				}
+				self.now = end;
+			}
+		}
+		self.turn(&mut out);
 		Ok(())
 	}
-}
 
-struct Link {
-	opened: Opened,
-}
-
-impl History for Link {
-	type Event = Event;
-	type Observation = Run;
-
-	fn events(&self, _: &[Event], _: &Self::Observation, out: &mut Vec<Event>) {
-		out.push(Event::Send);
-		for side in [Side::Caller, Side::Listener] {
-			out.extend([
-				Event::Close(side),
-				Event::Deliver(side),
-				Event::Duplicate(side),
-				Event::Lose(side),
-				Event::Swap(side),
-			]);
+	/// Send the listener everything the caller has to send, and return whether that was anything.
+	fn transmit(&mut self, out: &mut Vec<Vec<u8>>) -> bool {
+		let mut buf = Vec::new();
+		let mut sent = false;
+		while self.connection.poll_transmit(self.now, u64::MAX, 1, &mut buf).is_some() {
+			sent = true;
+			self.peer.handle(self.now, &buf, out);
 		}
-		out.push(Event::Tick);
+		self.check(!(sent && self.disconnected), "SilentOnceDisconnected");
+		let over = self.over();
+		self.check(!(sent && over), "ClosedComesLast");
+		sent
 	}
 
-	fn replay(&self, history: &[Event]) -> Result<Run, Disabled> {
-		let mut run = Run {
-			now: Instant::ZERO,
-			caller: Peer::new(&self.opened.caller),
-			listener: Peer::new(&self.opened.listener),
-			sent: 0,
-			arrived: Vec::new(),
-			lost: Vec::new(),
-			repaired: false,
-			refresh_answered: false,
-			broken: None,
-		};
-		for event in history {
-			// Once a rule breaks, the rest of the history only extends a reported failure.
-			if run.broken.is_some() {
-				break;
+	/// Run both sides' timers and take everything but datagrams from the caller.
+	fn turn(&mut self, out: &mut Vec<Vec<u8>>) {
+		self.connection.handle_timeout(self.now);
+		self.peer.drive(self.now, out);
+		self.flight.append(out);
+		while self.connection.poll_recv(self.now).is_some() {
+			self.released += 1;
+			let over = self.over();
+			self.check(!over, "ClosedComesLast");
+		}
+		while let Some(event) = self.connection.poll_event() {
+			let first = self.events.is_empty();
+			let over = self.over();
+			self.check(!over, "ClosedOnce");
+			self.check(first || !matches!(event, Event::Connected(_)), "ConnectedFirst");
+			if let Event::Closed(reason) = event {
+				self.check(self.reason == Some(reason), "FirstCauseWins");
 			}
-			run.apply(*event)?;
+			self.events.push(event);
+		}
+		let waits = self.connection.poll_timeout().is_some();
+		let over = self.over();
+		self.check(waits != over, "WakesUntilClosed");
+	}
+
+	/// Let everything happen until nothing is left to.
+	fn settle(&mut self) {
+		for _ in 0..400 {
+			while self.call(Call::Transmit).is_ok() | self.call(Call::Arrive).is_ok() {}
+			if self.over() {
+				return;
+			}
+			let _ = self.call(Call::Tick);
+		}
+	}
+}
+
+impl History for Calls {
+	type Event = Call;
+	type Observation = Run;
+
+	fn events(&self, _: &[Call], _: &Run, out: &mut Vec<Call>) {
+		use Call::*;
+		out.extend([
+			Send, Close, Abort, Disconnect, PeerSend, PeerClose, Transmit, Arrive, Tick,
+		]);
+	}
+
+	fn replay(&self, history: &[Call]) -> Result<Run, Disabled> {
+		let mut run = Run::new(matches!(self, Self::Accepted));
+		if let Self::Accepted = self {
+			run.turn(&mut Vec::new());
+			assert!(matches!(run.events[..], [Event::Connected(_)]));
+		}
+		if let Self::Dialed = self {
+			for call in [Call::Transmit, Call::Arrive, Call::Transmit, Call::Arrive] {
+				run.call(call)?;
+			}
+			// The listener's first keepalive sets the caller's idea of its clock.
+			run.now = run.now.saturating_add(Duration::from_secs(1));
+			run.turn(&mut Vec::new());
+			run.call(Call::Arrive)?;
+			assert!(matches!(run.events[..], [Event::Connected(_)]));
+		}
+		for call in history {
+			run.call(*call)?;
 		}
 		Ok(run)
 	}
 
 	fn invariant(&self, run: &Run) -> Result<(), &'static str> {
-		if let Some(rule) = run.broken {
-			return Err(rule);
-		}
-		// klaw checks every accepted prefix, so this sees the buffers after each event.
-		let bounded = catch_unwind(AssertUnwindSafe(|| {
-			run.caller.connection.assert_bounded();
-			run.listener.connection.assert_bounded();
-		}));
-		if bounded.is_err() {
-			return Err("Bounded");
-		}
-		// What the listener releases is what the caller sent, each message once and in order.
-		if !run.listener.released.windows(2).all(|pair| pair[0] < pair[1])
-			|| run.listener.released.last().is_some_and(|last| *last >= run.sent)
-		{
-			return Err("ReleasesInOrder");
-		}
-		// Media is encrypted in the caller's direction only.
-		if !run.caller.released.is_empty() {
-			return Err("CallerReleasesNothing");
-		}
-		Ok(())
-	}
-
-	fn quiet(&self, _: &Run) -> Result<(), &'static str> {
-		// Time can always pass.
-		Err("TickAlwaysEnabled")
+		run.broken.map_or(Ok(()), Err)
 	}
 }
 
-/// Every bounded history keeps both buffers bounded, panics nowhere, releases the caller's
-/// messages once each and in order, and leaves a closed connection closed.
-#[test]
-fn link() {
-	let link = Link { opened: handshake() };
-	let initial_keys = Peer::new(&link.opened.caller).connection.stream_keys().cloned();
-	let coverage = klaw::history(link, DEPTH)
-		.cover("released", |_, run| !run.listener.released.is_empty())
-		.cover("repaired", |_, run| run.repaired)
-		.cover("refreshed", |_, run| {
-			run.caller.connection.stream_keys().cloned() != initial_keys
-		})
-		.cover("refresh answered", |_, run| run.refresh_answered)
-		.cover("closed", |_, run| run.caller.closed && run.listener.closed)
+/// A history's end, once everything in flight and queued has settled.
+struct Settled(Calls);
+
+impl History for Settled {
+	type Event = Call;
+	type Observation = Run;
+
+	fn events(&self, history: &[Call], run: &Run, out: &mut Vec<Call>) {
+		self.0.events(history, run, out);
+	}
+
+	fn replay(&self, history: &[Call]) -> Result<Run, Disabled> {
+		let mut run = self.0.replay(history)?;
+		if run.reason.is_some() {
+			run.settle();
+		}
+		Ok(run)
+	}
+
+	fn invariant(&self, run: &Run) -> Result<(), &'static str> {
+		self.0.invariant(run)?;
+		if run.reason.is_some() && !run.over() {
+			return Err("ClosingCloses");
+		}
+		// Unless the socket was lost before the refusal left.
+		if run.over() && !run.disconnected && run.refuses != run.peer.refused() {
+			return Err("AbortRefusesAWaitingCaller");
+		}
+		if run.refuses && run.peer.has_connected() {
+			return Err("RefusedNeverConnects");
+		}
+		// Only an abort drops what arrived.
+		if run.over() && run.released != run.arrived.len() && !run.aborted {
+			return Err("ReleasesWhatArrived");
+		}
+		Ok(())
+	}
+}
+
+fn check(start: Calls, depth: usize) {
+	let covered = klaw::history(Settled(start), depth)
+		.cover("local", |_, run| run.over() && run.reason == Some(Reason::Local))
+		.cover("aborted", |_, run| run.over() && run.reason == Some(Reason::Aborted))
+		.cover("socket", |_, run| run.over() && run.reason == Some(Reason::Socket))
 		.check()
 		.unwrap();
-	assert!(coverage.stats.distinct > 50_000, "{:?}", coverage.stats);
+	assert!(covered.stats.distinct > 1_000, "{:?}", covered.stats);
+}
+
+#[test]
+fn calls_in_any_order_once_dialed() {
+	check(Calls::Dialed, 5);
+}
+
+#[test]
+fn calls_in_any_order_while_dialing() {
+	check(Calls::Dialing, 6);
+}
+
+#[test]
+fn calls_in_any_order_once_accepted() {
+	check(Calls::Accepted, 5);
+}
+
+#[test]
+fn calls_reach_what_they_check() {
+	let find = |goal: fn(&Run) -> bool| {
+		klaw::history(Settled(Calls::Dialed), 5)
+			.find(|_, run| goal(run))
+			.unwrap();
+	};
+	// An abort still refuses a caller once a close began.
+	klaw::history(Settled(Calls::Accepted), 2)
+		.find(|_, run| run.peer.refused() && run.reason == Some(Reason::Local))
+		.unwrap();
+	find(|run| run.over() && run.reason == Some(Reason::Shutdown));
+	// Media that arrived before the socket was lost is still released.
+	find(|run| run.over() && run.reason == Some(Reason::Socket) && run.released > 0);
+	find(|run| run.over() && run.reason == Some(Reason::Local) && run.disconnected && run.released > 0);
 }

@@ -1,30 +1,16 @@
 //! What a driver pays for one connection: sending and receiving a live stream, repairing loss, and
-//! waking with nothing to do, and for a listener to find whose datagram it has. Each runs over both a
-//! [`Connection`] or [`Listener`] and the [`DuplexConnection`] or [`MultiplexListener`] it replaces, in
-//! virtual time.
+//! waking with nothing to do, and for a listener to find whose datagram it has, in virtual time.
 //!
 //! A session runs once against a real peer over a simulated network, recording what one end was
 //! given and when. The benchmark replays that to a fresh end, so only its own work is measured.
 //!
 //! Run with `cargo bench -p kodecs-srt --bench connection`.
 
-use std::{
-	collections::VecDeque,
-	fmt,
-	hint::black_box,
-	net::{IpAddr, SocketAddr},
-	time::Duration,
-};
+use std::{collections::VecDeque, fmt, hint::black_box, net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 use kodecs_srt::{
-	Config, Connection, Dial, Encryption, Event, Instant, Listener, ListenerEvent, Received,
-	caller::{ConclusionStep, Connect, InductionStep},
-	connection::DuplexConnection,
-	listener::{AccessControlResponse, Action, Input, MultiplexListener, NextInputContext},
-	options::{KeySize, MediaDirection, SocketOptions},
-	packet::Packet,
-	settings::ConnInitSettings,
+	Config, Connection, Dial, Encryption, Event, Instant, KeySize, Listener, ListenerEvent, MediaDirection, Received,
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use swole::bench;
@@ -40,17 +26,9 @@ const LATENCY: Duration = Duration::from_millis(200);
 const MEASURED: u32 = 240;
 const WARM_UP: u32 = 120;
 
-/// The two APIs over the same protocol.
-#[derive(Clone, Copy, PartialEq)]
-enum Api {
-	Old,
-	New,
-}
-
-/// One session, named `<api>/<cipher>/<payloads a turn>/loss_<percent>`.
+/// One session, named `<cipher>/<payloads a turn>/loss_<percent>`.
 #[derive(Clone, Copy)]
 struct Case {
-	api: Api,
 	encrypted: bool,
 	/// How many payloads the application sends at a time.
 	burst: u32,
@@ -59,49 +37,35 @@ struct Case {
 
 impl fmt::Display for Case {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		let api = if self.api == Api::Old { "old" } else { "new" };
 		let cipher = if self.encrypted { "aes_128" } else { "plain" };
-		write!(f, "{api}/{cipher}/{}/loss_{}", self.burst, self.loss)
+		write!(f, "{cipher}/{}/loss_{}", self.burst, self.loss)
 	}
 }
 
 fn streams() -> Vec<Case> {
-	let mut cases = Vec::new();
-	for api in [Api::Old, Api::New] {
-		for encrypted in [false, true] {
-			for burst in [1, 8] {
-				cases.push(Case {
-					api,
-					encrypted,
-					burst,
-					loss: 0,
-				});
-			}
-		}
-	}
-	cases
+	let bursts = |encrypted| {
+		[1, 8].map(|burst| Case {
+			encrypted,
+			burst,
+			loss: 0,
+		})
+	};
+	[false, true].into_iter().flat_map(bursts).collect()
 }
 
 fn losses() -> Vec<Case> {
-	let mut cases = Vec::new();
-	for api in [Api::Old, Api::New] {
-		for loss in [1, 5] {
-			cases.push(Case {
-				api,
-				encrypted: false,
-				burst: 1,
-				loss,
-			});
-		}
-	}
-	cases
+	let case = |loss| Case {
+		encrypted: false,
+		burst: 1,
+		loss,
+	};
+	[1, 5].map(case).to_vec()
 }
 
 /// One end of a connection as its driver runs it, with the buffer it sends from.
-#[expect(clippy::large_enum_variant, reason = "one per session")]
-enum End {
-	Old(DuplexConnection, Vec<u8>),
-	New(Connection, Vec<u8>),
+struct End {
+	connection: Connection,
+	buf: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -120,56 +84,29 @@ impl End {
 		remote: ([u8; 4], u16),
 		mut sent: impl FnMut(&[u8]),
 	) -> Instant {
-		match self {
-			End::Old(connection, buf) => {
-				match given {
-					Some(Given::Datagram(mut datagram)) => {
-						let packet = Packet::parse(&mut datagram, false).unwrap();
-						connection.handle_packet_input(now, Ok((packet, remote.into())));
-					}
-					Some(Given::Payloads(payloads)) => {
-						for payload in payloads {
-							connection.handle_data_input(now, Some((now, payload)));
-						}
-					}
-					None => {}
-				}
-				connection.check_timers(now);
-				while let Some((packet, _)) = connection.next_packet_with(now, |_| true) {
-					buf.clear();
-					packet.serialize(buf);
-					sent(buf);
-				}
-				while let Some(released) = connection.next_data(now) {
-					black_box(released);
-				}
-				connection.next_timer(now, true)
+		let Self { connection, buf } = self;
+		match given {
+			Some(Given::Datagram(datagram)) => {
+				connection.handle(now, Received::new(remote.into(), None, datagram));
 			}
-			End::New(connection, buf) => {
-				match given {
-					Some(Given::Datagram(datagram)) => {
-						connection.handle(now, Received::new(remote.into(), None, datagram));
-					}
-					Some(Given::Payloads(payloads)) => {
-						for payload in payloads {
-							connection.send(now, now, payload).unwrap();
-						}
-					}
-					None => {}
+			Some(Given::Payloads(payloads)) => {
+				for payload in payloads {
+					connection.send(now, now, payload).unwrap();
 				}
-				connection.handle_timeout(now);
-				while let Some(transmit) = connection.poll_transmit(now, u64::MAX, 8, buf) {
-					for datagram in buf.chunks(transmit.segment_size.unwrap_or(buf.len())) {
-						sent(datagram);
-					}
-				}
-				while let Some(released) = connection.poll_recv(now) {
-					black_box(released);
-				}
-				assert_eq!(connection.poll_event(), None);
-				connection.poll_timeout().expect("open")
+			}
+			None => {}
+		}
+		connection.handle_timeout(now);
+		while let Some(transmit) = connection.poll_transmit(now, u64::MAX, 8, buf) {
+			for datagram in buf.chunks(transmit.segment_size.unwrap_or(buf.len())) {
+				sent(datagram);
 			}
 		}
+		while let Some(released) = connection.poll_recv(now) {
+			black_box(released);
+		}
+		assert_eq!(connection.poll_event(), None);
+		connection.poll_timeout().expect("open")
 	}
 }
 
@@ -186,94 +123,44 @@ fn open(case: Case, sends: bool, latency: Duration) -> (End, End, Instant) {
 			passphrase: "a benchmark passphrase".to_string().try_into().unwrap(),
 		})
 	};
-	let settings = |sends| {
-		let mut options = SocketOptions::default();
-		options.sender.peer_latency = latency;
-		options.receiver.latency = latency;
-		if let Some(encryption) = encryption(sends) {
-			options.encryption.direction = encryption.direction;
-			options.encryption.key_size = encryption.key_size;
-			options.encryption.passphrase = Some(encryption.passphrase);
-		}
-		ConnInitSettings::try_from(options).unwrap()
-	};
-	let mut now = Instant::ZERO;
-	let mut hop = || {
-		now = now.saturating_add(ONE_WAY);
-		now
-	};
+	let config = Config::default()
+		.with_latency(latency)
+		.and_then(|config| config.with_peer_latency(latency))
+		.unwrap();
 	let mut rng = StdRng::seed_from_u64(1);
-	let mut listener = MultiplexListener::new(Instant::ZERO, LISTENER.into(), settings(!sends), &mut rng);
+	let mut now = Instant::ZERO;
+	let mut listener = Listener::new(now, &config, &mut rng);
+	let dial = Dial {
+		remote: LISTENER.into(),
+		local: Some(CALLER.0.into()),
+		stream_id: None,
+		encryption: encryption(sends),
+	};
+	let mut call = Connection::dial(now, dial, &config, &mut rng);
 	let mut peer = None;
-	let mut listen = |now, packet| {
-		let mut input = Input::Packet(Ok((packet, CALLER.into())));
-		let mut reply = None;
-		loop {
-			let action = listener.handle_input(now, input);
-			let next = NextInputContext::for_action(&action);
-			match action {
-				Action::SendPacket((packet, _)) => reply = Some(packet),
-				Action::RequestAccess(id, _) => {
-					input = Input::AccessResponse(Some((id, AccessControlResponse::Accepted(None))));
-					continue;
-				}
-				Action::OpenConnection(_, opened) => {
-					let (packet, connection) = *opened;
-					reply = packet.map(|(packet, _)| packet);
-					peer = Some(End::Old(DuplexConnection::new(connection), Vec::new()));
-				}
-				Action::WaitForInput => return reply.expect("an answer"),
-				action => panic!("unexpected {action:?}"),
-			}
-			input = next.input_from(Ok::<_, ()>(()));
+	let mut buf = Vec::new();
+	while !matches!(call.poll_event(), Some(Event::Connected(_))) {
+		let _ = call.poll_transmit(now, 0, 1, &mut buf).expect("a handshake packet");
+		now = now.saturating_add(ONE_WAY);
+		if let Some(event) = listener.handle(now, Received::new(CALLER.into(), None, &buf[..])) {
+			let ListenerEvent::Incoming(incoming) = event else {
+				panic!("unexpected {event:?}");
+			};
+			let (_, mut accepted) = listener.accept(now, incoming, encryption(!sends)).unwrap();
+			assert!(matches!(accepted.poll_event(), Some(Event::Connected(_))));
+			let _ = accepted.poll_transmit(now, 0, 1, &mut buf).expect("a response");
+			peer = Some(accepted);
+		} else {
+			let _ = listener.poll_transmit(&mut buf).expect("an answer");
 		}
+		now = now.saturating_add(ONE_WAY);
+		call.handle(now, Received::new(LISTENER.into(), None, &buf[..]));
+	}
+	let end = |connection| End {
+		connection,
+		buf: Vec::new(),
 	};
-	let end = match case.api {
-		Api::Old => {
-			let local = IpAddr::from(CALLER.0);
-			let (connect, (packet, _)) = Connect::new(LISTENER.into(), local, settings(sends), None, &mut rng).start();
-			let reply = listen(hop(), packet);
-			let InductionStep::Concluding(connect, (packet, _)) =
-				connect.handle_packet(Ok((reply, LISTENER.into())), hop())
-			else {
-				panic!("the induction concludes");
-			};
-			let reply = listen(hop(), packet);
-			let ConclusionStep::Connected(connection) = connect.handle_packet(Ok((reply, LISTENER.into())), hop())
-			else {
-				panic!("the call connects");
-			};
-			End::Old(DuplexConnection::new(connection), Vec::new())
-		}
-		Api::New => {
-			let dial = Dial {
-				remote: LISTENER.into(),
-				local: Some(CALLER.0.into()),
-				stream_id: None,
-				encryption: encryption(sends),
-			};
-			let config = Config::default()
-				.with_latency(latency)
-				.and_then(|config| config.with_peer_latency(latency))
-				.unwrap();
-			let mut connection = Connection::dial(Instant::ZERO, dial, &config, &mut rng);
-			let mut buf = Vec::new();
-			let mut at = Instant::ZERO;
-			while !matches!(connection.poll_event(), Some(Event::Connected(_))) {
-				let _ = connection
-					.poll_transmit(at, 0, 1, &mut buf)
-					.expect("a handshake packet");
-				let reply = listen(hop(), Packet::parse(&mut &buf[..], false).unwrap());
-				buf.clear();
-				reply.serialize(&mut buf);
-				at = hop();
-				connection.handle(at, Received::new(LISTENER.into(), None, &buf[..]));
-			}
-			End::New(connection, buf)
-		}
-	};
-	let now = now;
-	(end, peer.expect("the listener opened"), now)
+	(end(call), end(peer.expect("the listener opened")), now)
 }
 
 /// The first of `queue` if it comes at `now`.
@@ -411,33 +298,24 @@ fn srt_receive_lossy(mut session: Session) -> (usize, Session) {
 	(session.run(), session)
 }
 
-/// Packets sent and not yet acknowledged, named `<api>/in_flight_<count>`.
+/// Packets sent and not yet acknowledged, named `in_flight_<count>`.
 #[derive(Clone, Copy)]
 struct InFlight {
-	api: Api,
 	count: usize,
 }
 
 impl fmt::Display for InFlight {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		let api = if self.api == Api::Old { "old" } else { "new" };
-		write!(f, "{api}/in_flight_{}", self.count)
+		write!(f, "in_flight_{}", self.count)
 	}
 }
 
 fn windows() -> Vec<InFlight> {
-	let mut cases = Vec::new();
-	for api in [Api::Old, Api::New] {
-		for count in [16, 256, 4_096] {
-			cases.push(InFlight { api, count });
-		}
-	}
-	cases
+	[16, 256, 4_096].map(|count| InFlight { count }).to_vec()
 }
 
 fn in_flight(case: InFlight) -> (End, Instant) {
 	let session = Case {
-		api: case.api,
 		encrypted: false,
 		burst: 1,
 		loss: 0,
@@ -467,94 +345,48 @@ fn srt_idle_turn((end, now): &mut (End, Instant)) -> Instant {
 	end.turn(*now, None, LISTENER, |_| {})
 }
 
-/// The callers a listener holds connections to, named `<api>/callers_<count>`.
+/// The callers a listener holds connections to, named `callers_<count>`.
 #[derive(Clone, Copy)]
 struct Callers {
-	api: Api,
 	count: u16,
 }
 
 impl fmt::Display for Callers {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		let api = if self.api == Api::Old { "old" } else { "new" };
-		write!(f, "{api}/callers_{}", self.count)
+		write!(f, "callers_{}", self.count)
 	}
 }
 
 fn crowds() -> Vec<Callers> {
-	let mut cases = Vec::new();
-	for api in [Api::Old, Api::New] {
-		for count in [1, 1_024] {
-			cases.push(Callers { api, count });
+	[1, 1_024].map(|count| Callers { count }).to_vec()
+}
+
+/// Pass a caller's datagram to `listener`, accepting every caller, and return whether it is for a
+/// connection. `reply` gets the datagram that answers it, if one does.
+fn take(listener: &mut Listener, now: Instant, from: SocketAddr, datagram: Bytes, reply: &mut Vec<u8>) -> bool {
+	match listener.handle(now, Received::new(from, None, datagram)) {
+		Some(ListenerEvent::Incoming(incoming)) => {
+			let (_, mut connection) = listener.accept(now, incoming, None).unwrap();
+			let _ = connection.poll_transmit(now, 0, 1, reply).expect("a response");
+			false
 		}
-	}
-	cases
-}
-
-enum Hub {
-	Old(MultiplexListener),
-	New(Listener),
-}
-
-impl Hub {
-	/// Take a caller's datagram, accepting every caller, and return whether it is for a connection.
-	/// `reply` gets the datagram that answers it, if one does.
-	fn take(&mut self, now: Instant, from: SocketAddr, mut datagram: Bytes, reply: &mut Vec<u8>) -> bool {
-		match self {
-			Hub::Old(listener) => {
-				let mut input = Input::Packet(Ok((Packet::parse(&mut datagram, false).unwrap(), from)));
-				let mut routed = false;
-				loop {
-					let action = listener.handle_input(now, input);
-					let next = NextInputContext::for_action(&action);
-					match action {
-						Action::SendPacket((packet, _)) => packet.serialize(reply),
-						Action::RequestAccess(id, _) => {
-							input = Input::AccessResponse(Some((id, AccessControlResponse::Accepted(None))));
-							continue;
-						}
-						Action::OpenConnection(_, opened) => opened.0.expect("a response").0.serialize(reply),
-						Action::DelegatePacket(id, packet) => {
-							black_box((id, packet));
-							routed = true;
-						}
-						Action::WaitForInput => return routed,
-						action => panic!("unexpected {action:?}"),
-					}
-					input = next.input_from(Ok::<_, ()>(()));
-				}
-			}
-			Hub::New(listener) => match listener.handle(now, Received::new(from, None, datagram)) {
-				Some(ListenerEvent::Incoming(incoming)) => {
-					let (_, mut connection) = listener.accept(now, incoming, None).unwrap();
-					let _ = connection.poll_transmit(now, 0, 1, reply).expect("a response");
-					false
-				}
-				Some(event) => {
-					black_box(event);
-					true
-				}
-				None => {
-					let _ = listener.poll_transmit(reply).expect("an answer");
-					false
-				}
-			},
+		Some(event) => {
+			black_box(event);
+			true
+		}
+		None => {
+			let _ = listener.poll_transmit(reply).expect("an answer");
+			false
 		}
 	}
 }
 
 /// A listener with `case.count` open connections, and [`MEASURED`] media datagrams from their callers
 /// in turn.
-fn crowd(case: Callers) -> (Hub, Vec<(SocketAddr, Bytes)>, Instant) {
+fn crowd(case: Callers) -> (Listener, Vec<(SocketAddr, Bytes)>, Instant) {
 	let mut rng = StdRng::seed_from_u64(1);
 	let now = Instant::ZERO;
-	let mut hub = match case.api {
-		Api::Old => {
-			let settings = ConnInitSettings::try_from(SocketOptions::default()).unwrap();
-			Hub::Old(MultiplexListener::new(now, LISTENER.into(), settings, &mut rng))
-		}
-		Api::New => Hub::New(Listener::new(now, &Config::default(), &mut rng)),
-	};
+	let mut listener = Listener::new(now, &Config::default(), &mut rng);
 	let later = now.saturating_add(Duration::from_millis(10));
 	let mut media = Vec::new();
 	for port in 0..case.count {
@@ -570,7 +402,13 @@ fn crowd(case: Callers) -> (Hub, Vec<(SocketAddr, Bytes)>, Instant) {
 		while !matches!(caller.poll_event(), Some(Event::Connected(_))) {
 			let _ = caller.poll_transmit(now, 0, 1, &mut buf).expect("a handshake packet");
 			let mut reply = Vec::new();
-			assert!(!hub.take(now, from, Bytes::copy_from_slice(&buf), &mut reply));
+			assert!(!take(
+				&mut listener,
+				now,
+				from,
+				Bytes::copy_from_slice(&buf),
+				&mut reply
+			));
 			caller.handle(now, Received::new(LISTENER.into(), None, &reply[..]));
 		}
 		caller.send(now, now, Bytes::from_static(&[7; PAYLOAD])).unwrap();
@@ -580,15 +418,15 @@ fn crowd(case: Callers) -> (Hub, Vec<(SocketAddr, Bytes)>, Instant) {
 		media.push((from, Bytes::from(buf)));
 	}
 	let media = media.iter().cycle().take(MEASURED as usize).cloned().collect();
-	(hub, media, later)
+	(listener, media, later)
 }
 
 /// Finding the connection each caller's media is for.
 #[bench(args = crowds(), setup = crowd, items = |_| MEASURED)]
-fn srt_route((hub, media, now): &mut (Hub, Vec<(SocketAddr, Bytes)>, Instant)) {
+fn srt_route((listener, media, now): &mut (Listener, Vec<(SocketAddr, Bytes)>, Instant)) {
 	let mut reply = Vec::new();
 	for (from, datagram) in media {
-		assert!(hub.take(*now, *from, datagram.clone(), &mut reply));
+		assert!(take(listener, *now, *from, datagram.clone(), &mut reply));
 	}
 }
 

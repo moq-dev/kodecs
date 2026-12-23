@@ -2,69 +2,47 @@ pub(crate) mod connect;
 mod hsv5;
 pub(crate) mod listen;
 
-use std::{error::Error, fmt, io, net::SocketAddr};
+use std::net::SocketAddr;
 
-use crate::{
-	options::{PacketSize, StreamId},
-	packet::*,
-	settings::KeySettings,
-};
+use crate::packet::*;
 
-/// Why a packet could not advance the handshake. A step returning the handshake state
-/// lets the caller keep waiting for a valid response.
-#[non_exhaustive]
-#[derive(Debug)]
-pub enum ConnectError {
+/// Why a packet could not advance the handshake, which waits on for a valid one.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConnectError {
 	/// The peer cannot support the configured encrypted media direction.
+	#[error("peer cannot carry the configured encrypted media direction")]
 	IncompatibleMediaDirection,
 	/// Data arrived while waiting for handshake control traffic.
+	#[error("Expected Control packet, found {0:?}")]
 	ControlExpected(DataPacket),
 	/// A control packet other than a handshake arrived.
+	#[error("expected a handshake packet")]
 	HandshakeExpected,
 	/// A handshake other than the induction response arrived.
+	#[error("expected an induction handshake")]
 	InductionExpected,
 	/// Expected peer address followed by the actual source.
+	#[error("Expected packets from different host, expected: {0} found: {1}")]
 	UnexpectedHost(SocketAddr, SocketAddr),
 	/// A handshake other than a conclusion arrived.
+	#[error("expected a conclusion handshake")]
 	ConclusionExpected,
 	/// Unsupported handshake version received from the peer.
+	#[error("Unsupported protocol version, expected: v5 found v{0}")]
 	UnsupportedProtocolVersion(u32),
 	/// Expected SYN cookie followed by the received cookie.
+	#[error("Received invalid cookie, expected {0}, got {1}")]
 	InvalidHandshakeCookie(i32, i32),
 	/// The caller received a handshake request extension instead of a response.
+	#[error("Initiator got handshake flags, but expected response, not request")]
 	ExpectedHsResp,
 	/// The required handshake extension was missing.
+	#[error("Responder expected handshake flags, but got none")]
 	ExpectedExtFlags,
-	/// The incoming handshake packet could not be decoded.
-	ParseFailed(PacketParseError),
 }
-
-/// Why a listener's conclusion leaves the caller unable to connect.
-#[derive(Debug)]
-pub enum ConclusionError {
-	/// It asked for a feature this crate does not implement.
-	Unsupported(Unsupported),
-	/// It negotiated a packet size too small to carry data.
-	PacketSizeTooSmall(PacketSize),
-	/// It did not key the connection as asked: no key material for a passphrase, or some
-	/// without one.
-	Unsecure,
-}
-
-impl fmt::Display for ConclusionError {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		match self {
-			ConclusionError::Unsupported(feature) => write!(f, "listener asked for unsupported {feature:?}"),
-			ConclusionError::PacketSizeTooSmall(size) => write!(f, "listener negotiated a packet size of {size:?}"),
-			ConclusionError::Unsecure => write!(f, "listener did not match the encryption asked for"),
-		}
-	}
-}
-
-impl Error for ConclusionError {}
 
 /// Why a listener's answer leaves a caller unable to connect.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HandshakeError {
 	/// It asked for a feature this crate does not implement.
@@ -84,99 +62,3 @@ pub enum HandshakeError {
 	#[error("listener cannot carry the encrypted media direction asked for")]
 	Direction,
 }
-
-impl HandshakeError {
-	/// The error [`connect::ConclusionStep::Failure`] reports it as.
-	fn into_io(self) -> io::Error {
-		let refused = |error: Box<dyn Error + Send + Sync>| io::Error::new(io::ErrorKind::ConnectionRefused, error);
-		match self {
-			Self::Unsupported(feature) => refused(ConclusionError::Unsupported(feature).into()),
-			Self::PacketSize(size) => refused(ConclusionError::PacketSizeTooSmall(PacketSize(size)).into()),
-			Self::FlowWindow => refused("listener negotiated a zero flight window".into()),
-			Self::Encryption => refused(ConclusionError::Unsecure.into()),
-			Self::Direction => refused(ConnectError::IncompatibleMediaDirection.into()),
-		}
-	}
-}
-
-/// Caller information for the driver's access check.
-#[derive(Debug, Eq, PartialEq)]
-pub struct AccessControlRequest {
-	/// Socket ID allocated by the listener.
-	pub local_socket_id: SocketId,
-	/// Caller's source address and port.
-	pub remote: SocketAddr,
-	/// Socket ID chosen by the caller.
-	pub remote_socket_id: SocketId,
-	/// Optional caller-supplied stream identifier, before application access checks.
-	pub stream_id: Option<StreamId>,
-}
-
-/// Driver decision for a pending listener handshake.
-#[derive(Debug, Eq, PartialEq)]
-pub enum AccessControlResponse {
-	/// Accept, encrypting with this connection's own passphrase if given, or else the
-	/// listener's.
-	Accepted(Option<KeySettings>),
-	/// Refuse the caller with the specified reason.
-	Rejected(RejectReason),
-	/// The access check was abandoned. Send a generic peer refusal.
-	Dropped,
-}
-
-/// Handshake refusal distinguished by which endpoint issued it.
-#[derive(Debug, Eq, PartialEq)]
-pub enum ConnectionReject {
-	/// local rejected remote
-	Rejecting(RejectReason),
-
-	/// remote rejected local
-	Rejected(RejectReason),
-}
-
-impl fmt::Display for ConnectError {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		use ConnectError::*;
-		match self {
-			IncompatibleMediaDirection => write!(f, "peer cannot carry the configured encrypted media direction"),
-			ControlExpected(pack) => write!(f, "Expected Control packet, found {pack:?}"),
-			HandshakeExpected => write!(f, "expected a handshake packet"),
-			InductionExpected => write!(f, "expected an induction handshake"),
-			UnexpectedHost(host, got) => {
-				write!(f, "Expected packets from different host, expected: {host} found: {got}")
-			}
-			ConclusionExpected => write!(f, "expected a conclusion handshake"),
-			UnsupportedProtocolVersion(got) => {
-				write!(f, "Unsupported protocol version, expected: v5 found v{got}")
-			}
-			InvalidHandshakeCookie(expected, got) => {
-				write!(f, "Received invalid cookie, expected {expected}, got {got}")
-			}
-			ExpectedHsResp => write!(f, "Initiator got handshake flags, but expected response, not request"),
-			ExpectedExtFlags => write!(f, "Responder expected handshake flags, but got none"),
-			ParseFailed(e) => write!(f, "Failed to parse packet: {e}"),
-		}
-	}
-}
-
-impl Error for ConnectError {}
-
-impl fmt::Display for ConnectionReject {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		use ConnectionReject::*;
-		match self {
-			Rejecting(rr) => write!(f, "Local server rejected remote: {rr}"),
-			Rejected(rr) => write!(f, "Remote rejected connection: {rr}"),
-		}
-	}
-}
-
-impl ConnectionReject {
-	pub(crate) fn reason(&self) -> RejectReason {
-		match self {
-			ConnectionReject::Rejecting(r) | ConnectionReject::Rejected(r) => *r,
-		}
-	}
-}
-
-impl Error for ConnectionReject {}

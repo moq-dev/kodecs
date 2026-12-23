@@ -1,5 +1,5 @@
 //! Model-checks [`ConnectionStatus`] across every interleaving of the events that close a
-//! connection, driven as `Connection::check_timers` and `Connection::next_timer` drive it. The
+//! connection, driven as `Engine::run_timers` and `Engine::next_timer` drive it. The
 //! application may close, abort, and disconnect at any time, as often as it likes.
 
 use klaw::{Disabled, Explore, Fair, Machine, Property};
@@ -22,8 +22,6 @@ struct Shutdown {
 	now: Instant,
 	/// Whether the data stream closed: the application sends no more.
 	data_closed: bool,
-	/// Whether the socket closed: no more packets arrive.
-	socket_closed: bool,
 	/// Whether the driver said its socket is gone: nothing may be sent again.
 	disconnected: bool,
 	peer_idle: bool,
@@ -50,12 +48,10 @@ enum Event {
 	Send(Duration),
 	/// The peer's SHUTDOWN arrives.
 	ShutdownPacket,
-	/// The socket fails.
-	CloseSocket,
 	/// The peer idle timer expires.
 	PeerIdle,
-	/// The application or a fatal error closes the connection immediately.
-	Abort,
+	/// The application aborts the connection, or the peer breaks the protocol.
+	Abort(Reason),
 	/// The driver's socket is gone.
 	Disconnect,
 	/// The peer's media arrives.
@@ -76,10 +72,9 @@ impl Shutdown {
 	fn new(stalls: bool) -> Self {
 		Self {
 			stalls,
-			status: ConnectionStatus::with_timeouts(FLUSH, RECEIVE),
+			status: ConnectionStatus::new(FLUSH, RECEIVE),
 			now: Instant::ZERO,
 			data_closed: false,
-			socket_closed: false,
 			disconnected: false,
 			peer_idle: false,
 			send_flushed: true,
@@ -93,13 +88,13 @@ impl Shutdown {
 		}
 	}
 
-	/// Whether the network still feeds the connection, as `Connection::handle_packet_input`
-	/// and `handle_data_input` take it.
+	/// Whether the network still feeds the connection, as `Engine::takes_input`
+	/// decides.
 	fn takes_input(&self) -> bool {
 		self.status.is_open() && self.status.local_drain_deadline().is_none()
 	}
 
-	/// The status's part of `Connection::next_timer`.
+	/// The status's part of `Engine::next_timer`.
 	fn wake(&self) -> Option<Instant> {
 		if self.status.is_closed() {
 			return None;
@@ -116,7 +111,7 @@ impl Shutdown {
 		)
 	}
 
-	/// The status's part of `Connection::check_timers`.
+	/// The status's part of `Engine::run_timers`.
 	fn poll(&mut self) {
 		if self.status.is_closed() {
 			return;
@@ -161,13 +156,13 @@ impl Machine for Shutdown {
 		use Event::*;
 		let now = self.now;
 		match event {
-			Abort => {
+			Abort(reason) => {
 				if self.takes_input() {
 					self.output_empty = false;
 					self.shutdown_queued = true;
 				}
 				if self.status.is_open() {
-					self.status.close();
+					self.status.close(reason);
 				}
 			}
 			Disconnect => {
@@ -187,13 +182,7 @@ impl Machine for Shutdown {
 				self.send_flushed = false;
 				self.playout = self.playout.max(Some(now.saturating_add(delay)));
 			}
-			ShutdownPacket if self.takes_input() && !self.socket_closed => {
-				self.status.handle_shutdown_packet(now, SOCKET)
-			}
-			CloseSocket if self.takes_input() && !self.socket_closed => {
-				self.socket_closed = true;
-				self.status.on_socket_closed(now);
-			}
+			ShutdownPacket if self.takes_input() => self.status.handle_shutdown_packet(now, SOCKET),
 			PeerIdle if self.takes_input() && !self.peer_idle => {
 				self.peer_idle = true;
 				// `Output::shutdown` replaces the queue with a SHUTDOWN.
@@ -202,12 +191,7 @@ impl Machine for Shutdown {
 				self.status.peer_idle(now);
 			}
 			// Each packet may queue an ACK or NAK.
-			Receive
-				if self.takes_input()
-					&& !self.socket_closed
-					&& !self.shutdown_sent
-					&& (self.receive_drained || self.output_empty) =>
-			{
+			Receive if self.takes_input() && !self.shutdown_sent && (self.receive_drained || self.output_empty) => {
 				self.receive_drained = false;
 				self.output_empty = false;
 			}
@@ -279,9 +263,9 @@ impl Explore for Shutdown {
 			Send(Duration::from_secs(1)),
 			Send(Duration::from_secs(3)),
 			ShutdownPacket,
-			CloseSocket,
 			PeerIdle,
-			Abort,
+			Abort(Reason::Aborted),
+			Abort(Reason::Protocol),
 			Disconnect,
 			Receive,
 			Flush(Duration::ZERO),
@@ -296,11 +280,11 @@ impl Explore for Shutdown {
 	fn transition(&self, event: &Event, next: &Self, _: &[()]) -> Result<(), &'static str> {
 		use Event::*;
 		let cause = match event {
-			CloseData => Some(Close::Local),
-			ShutdownPacket => Some(Close::Shutdown),
-			CloseSocket | Disconnect => Some(Close::Socket),
-			PeerIdle => Some(Close::PeerIdle),
-			Abort => Some(Close::Aborted),
+			CloseData => Some(Reason::Local),
+			ShutdownPacket => Some(Reason::Shutdown),
+			Disconnect => Some(Reason::Socket),
+			PeerIdle => Some(Reason::PeerIdle),
+			Abort(reason) => Some(*reason),
 			_ => None,
 		};
 		if next.status.close_cause() != self.status.close_cause().or(cause) {
@@ -310,7 +294,7 @@ impl Explore for Shutdown {
 			return Err("ClosedStaysClosed");
 		}
 		// An abort bypasses both drains.
-		if matches!(event, Abort) {
+		if matches!(event, Abort(_)) {
 			return next.status.is_closed().then_some(()).ok_or("AbortCloses");
 		}
 		// Unless the peer is gone, the sender stops only once it flushed or its deadline passed.
@@ -408,7 +392,7 @@ fn shutdown_reaches_each_close() {
 	}
 	// The sender drains its media, then closes the link.
 	assert!(witness(|m| m.status.is_closed()
-		&& m.status.close_cause() == Some(Close::Local)
+		&& m.status.close_cause() == Some(Reason::Local)
 		&& m.receiver_deadline.is_some()
 		&& m.sender_deadline.is_some_and(|deadline| m.now < deadline)
 		&& m.send_flushed));
@@ -421,7 +405,7 @@ fn shutdown_reaches_each_close() {
 		&& !m.send_flushed));
 	// The receiver's drain deadline passes after ours, with a peer that sends on.
 	assert!(witness(|m| m.status.is_closed()
-		&& m.status.close_cause() == Some(Close::Local)
+		&& m.status.close_cause() == Some(Reason::Local)
 		&& m.shutdown_sent
 		&& !m.peer_idle
 		&& !m.disconnected
@@ -429,26 +413,26 @@ fn shutdown_reaches_each_close() {
 		&& !m.receive_drained));
 	// The receiver releases what it holds after the peer's SHUTDOWN.
 	assert!(witness(|m| m.status.is_closed()
-		&& m.status.close_cause() == Some(Close::Shutdown)
+		&& m.status.close_cause() == Some(Reason::Shutdown)
 		&& m.status.sender != SenderStatus::Closed
-		&& !m.socket_closed
 		&& !m.peer_idle
 		&& m.receiver_deadline.is_some()));
 	// The receiver's drain deadline passes with media still held, after the peer went idle.
 	assert!(witness(|m| m.status.is_closed()
-		&& m.status.close_cause() == Some(Close::PeerIdle)
+		&& m.status.close_cause() == Some(Reason::PeerIdle)
 		&& m.receiver_deadline.is_some_and(|deadline| m.now >= deadline)
 		&& !m.receive_drained));
-	assert!(witness(|m| m.status.close_cause() == Some(Close::Socket)));
-	assert!(witness(|m| m.status.close_cause() == Some(Close::Aborted)));
+	assert!(witness(|m| m.status.close_cause() == Some(Reason::Socket)));
+	assert!(witness(|m| m.status.close_cause() == Some(Reason::Aborted)));
+	assert!(witness(|m| m.status.close_cause() == Some(Reason::Protocol)));
 	// A lost socket still leaves time to release what arrived, whatever else began closing.
 	assert!(witness(|m| m.disconnected && m.status.is_open() && !m.receive_drained));
 	assert!(witness(|m| m.disconnected
 		&& m.status.is_closed()
-		&& m.status.close_cause() == Some(Close::Local)));
+		&& m.status.close_cause() == Some(Reason::Local)));
 	// An abort's SHUTDOWN outlasts the connection, until it is sent or the socket is lost.
 	assert!(witness(|m| m.status.is_closed()
 		&& m.shutdown_queued
 		&& !m.output_empty));
-	assert!(witness(|m| m.peer_idle && m.status.close_cause() == Some(Close::Local)));
+	assert!(witness(|m| m.peer_idle && m.status.close_cause() == Some(Reason::Local)));
 }

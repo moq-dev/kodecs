@@ -46,7 +46,7 @@ use loss_compression::compress_loss_list;
 /// ```
 /// (from <https://tools.ietf.org/html/draft-gg-udt-03#page-5>)
 #[derive(Clone, PartialEq, Eq)]
-pub struct ControlPacket {
+pub(crate) struct ControlPacket {
 	/// The timestamp, relative to the socket start time (wrapping every 2^32 microseconds)
 	pub(crate) timestamp: TimeStamp,
 
@@ -140,7 +140,7 @@ pub(crate) struct HsV5Info {
 }
 
 /// An SRT feature a peer's handshake can ask for that this crate does not implement.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Unsupported {
 	/// A congestion controller other than `live`.
 	Congestion,
@@ -292,7 +292,7 @@ pub(crate) enum ShakeType {
 }
 
 /// Transport-level handshake refusal codes in the 1000–1999 range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CoreRejectReason {
 	/// A system operation failed.
@@ -331,7 +331,7 @@ pub enum CoreRejectReason {
 
 /// Application refusal codes in the 2000–2999 range.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ServerRejectReason {
 	/// The service gave no specific reason.
 	Fallback = 2000,
@@ -378,7 +378,7 @@ pub enum ServerRejectReason {
 }
 
 /// Handshake refusal code. Conversion rejects values below 1,000.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RejectReason {
 	/// Recognized transport refusal.
 	Core(CoreRejectReason),

@@ -4,23 +4,7 @@ use crate::Instant;
 
 use tracing::info;
 
-use crate::settings::SocketId;
-
-/// The first event that started closing a connection. Later events never replace it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-#[non_exhaustive]
-pub enum Close {
-	/// The peer sent a SHUTDOWN packet.
-	Shutdown,
-	/// The peer idle timeout expired.
-	PeerIdle,
-	/// The application ended its outgoing data stream.
-	Local,
-	/// The driver reported a socket I/O error.
-	Socket,
-	/// A local abort or fatal protocol error stopped the connection.
-	Aborted,
-}
+use crate::{Reason, packet::SocketId};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 enum LinkStatus {
@@ -46,19 +30,15 @@ enum ReceiverStatus {
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) struct ConnectionStatus {
-	cause: Option<Close>,
+	/// The first event that started closing the connection. Later ones never replace it.
+	cause: Option<Reason>,
 	connection: LinkStatus,
 	sender: SenderStatus,
 	receiver: ReceiverStatus,
 }
 
 impl ConnectionStatus {
-	#[cfg(test)]
-	pub(crate) fn new(flush_timeout: Duration) -> Self {
-		Self::with_timeouts(flush_timeout, flush_timeout)
-	}
-
-	pub(super) fn with_timeouts(flush_timeout: Duration, receive_timeout: Duration) -> Self {
+	pub(super) fn new(flush_timeout: Duration, receive_timeout: Duration) -> Self {
 		Self {
 			cause: None,
 			connection: LinkStatus::Open,
@@ -71,7 +51,7 @@ impl ConnectionStatus {
 		!self.is_closed()
 	}
 
-	pub(super) fn close_cause(&self) -> Option<Close> {
+	pub(super) fn close_cause(&self) -> Option<Reason> {
 		self.cause
 	}
 
@@ -132,17 +112,13 @@ impl ConnectionStatus {
 
 	pub(crate) fn on_data_stream_closed(&mut self, now: Instant) {
 		if let SenderStatus::Open(timeout) = self.sender {
-			self.cause.get_or_insert(Close::Local);
+			self.cause.get_or_insert(Reason::Local);
 			info!("data stream closed, sender is in shutdown");
 			self.sender = SenderStatus::Shutdown(now.saturating_add(timeout));
 		}
 	}
 
-	pub(crate) fn on_socket_closed(&mut self, now: Instant) {
-		self.drain_receiver(now, Close::Socket);
-	}
-
-	fn drain_receiver(&mut self, now: Instant, cause: Close) {
+	fn drain_receiver(&mut self, now: Instant, cause: Reason) {
 		if let ReceiverStatus::Open(timeout) = self.receiver {
 			self.cause.get_or_insert(cause);
 			info!(?cause, "receiver is draining");
@@ -151,16 +127,16 @@ impl ConnectionStatus {
 	}
 
 	pub(crate) fn peer_idle(&mut self, now: Instant) {
-		self.drain_locally(now, Close::PeerIdle);
+		self.drain_locally(now, Reason::PeerIdle);
 	}
 
 	/// The driver's socket is gone.
 	pub(crate) fn disconnect(&mut self, now: Instant) {
-		self.drain_locally(now, Close::Socket);
+		self.drain_locally(now, Reason::Socket);
 	}
 
 	/// Stop network I/O while media already owned by the receiver drains.
-	fn drain_locally(&mut self, now: Instant, cause: Close) {
+	fn drain_locally(&mut self, now: Instant, cause: Reason) {
 		self.drain_receiver(now, cause);
 		self.sender = SenderStatus::Closed;
 		self.connection = match self.receiver {
@@ -177,8 +153,9 @@ impl ConnectionStatus {
 		}
 	}
 
-	pub(crate) fn close(&mut self) {
-		self.cause.get_or_insert(Close::Aborted);
+	/// Close at once for `reason`, draining neither side.
+	pub(crate) fn close(&mut self, reason: Reason) {
+		self.cause.get_or_insert(reason);
 		self.connection = LinkStatus::Closed;
 		self.sender = SenderStatus::Closed;
 		self.receiver = ReceiverStatus::Closed;
@@ -186,7 +163,7 @@ impl ConnectionStatus {
 
 	pub(crate) fn handle_shutdown_packet(&mut self, now: Instant, log_sockid: SocketId) {
 		if let ReceiverStatus::Open(timeout) = self.receiver {
-			self.cause.get_or_insert(Close::Shutdown);
+			self.cause.get_or_insert(Reason::Shutdown);
 			info!(socket_id = ?log_sockid, ?timeout, "received shutdown packet, draining");
 			self.receiver = ReceiverStatus::Drain(now.saturating_add(timeout));
 		}
@@ -214,7 +191,7 @@ impl ConnectionStatus {
 				info!("sender Drain -> Closed");
 				self.sender = SenderStatus::Closed;
 				// The peer may miss our SHUTDOWN and send on, so the receiver has a deadline too.
-				self.drain_receiver(now, Close::Local);
+				self.drain_receiver(now, Reason::Local);
 				false
 			}
 			_ => false,
@@ -258,23 +235,3 @@ impl ConnectionStatus {
 
 #[cfg(test)]
 mod model;
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn open_close() {
-		let timeout = Duration::from_secs(10);
-		let mut status = ConnectionStatus::new(timeout);
-
-		assert!(status.is_open());
-		assert!(!status.is_closed());
-
-		let now = Instant::ZERO;
-		status.on_socket_closed(now);
-
-		assert!(status.is_open());
-		assert!(!status.is_closed());
-	}
-}

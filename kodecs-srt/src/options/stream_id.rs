@@ -10,7 +10,7 @@ use std::{
 
 // SRTO_STREAMID
 /// Caller-supplied UTF-8 stream name, limited to 512 bytes. The listener receives it
-/// in [`crate::listener::AccessControlRequest`] and may parse it as a
+/// from [`crate::Incoming::stream_id`] and may parse it as a
 /// [`crate::access::AccessControlList`].
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct StreamId(String);

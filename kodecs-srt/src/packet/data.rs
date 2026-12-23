@@ -22,7 +22,7 @@ use super::{MsgNumber, PacketParseError, SeqNumber, SocketId, TimeStamp};
 /// ```
 /// (from <https://tools.ietf.org/html/draft-gg-udt-03>)
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct DataPacket {
+pub(crate) struct DataPacket {
 	/// The sequence number is packet based, so if packet n has
 	/// sequence number `i`, the next would have `i + 1`
 
@@ -69,7 +69,7 @@ bitflags! {
 	/// FIRST means it's the beginning of a longer message
 	/// 0 means it's the middle of a longer message
 	#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-	pub struct PacketLocation: u8 {
+	pub(crate) struct PacketLocation: u8 {
 		const MIDDLE   = 0b0000_0000;
 		const FIRST    = 0b1000_0000;
 		const LAST     = 0b0100_0000;
@@ -139,7 +139,7 @@ impl DataPacket {
 	}
 
 	/// Return the IPv4 UDP datagram size of this packet.
-	pub fn wire_size(&self) -> usize {
+	pub(crate) fn wire_size(&self) -> usize {
 		// 20 bytes IPv4 + 8 bytes of UDP + 16 bytes SRT header.
 		Self::HEADER_SIZE + self.payload.len()
 	}

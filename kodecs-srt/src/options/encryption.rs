@@ -15,63 +15,24 @@ pub enum MediaDirection {
 	Receive,
 }
 
-// https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-00#section-6
-// https://github.com/Haivision/srt/blob/master/docs/features/encryption.md
-/// Optional passphrase encryption for one media direction.
-#[derive(Clone, Default, Debug, Eq, PartialEq)]
-pub struct Encryption {
-	/// Local media direction when a passphrase is set.
-	pub direction: MediaDirection,
-	/// AES key size to generate as a caller or minimum size to accept as a listener.
-	/// [`KeySize::Unspecified`] generates AES-128 or accepts any supported size.
-	pub key_size: KeySize,
-	/// Shared passphrase (10–79 bytes), or `None` to disable encryption.
-	pub passphrase: Option<Passphrase>,
-
-	/// Packet intervals for changing and announcing stream keys.
-	pub km_refresh: KeyMaterialRefresh,
-}
-
-/// Stream key rotation schedule, measured in packets.
+/// A connection's passphrase, media direction, and AES key size policy.
+///
+/// As in libsrt, an encrypted listener that sends uses the caller's key material and
+/// starting sequence number. Stock libsrt advertises both TSBPD directions. If a peer
+/// sends against the configured direction, the connection closes on receipt, but packets
+/// already sent in both directions can share an AES-CTR keystream. The same exposure
+/// exists across sessions whenever the caller's key material and sequence numbers overlap.
+/// Retirement protects the same caller identity at the same address while its cookie
+/// is valid. A different address or caller identity falls outside that guard. Reuse reveals the XOR of overlapping plaintexts.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct KeyMaterialRefresh {
-	/// Packets per stream key, below 2³¹. Defaults to 16,777,216 packets.
-	pub period: PacketCount,
-
-	/// How many packets before rotation to announce the next key. Must be positive and
-	/// at most half the refresh period. Defaults to 4,096 packets.
-	pub pre_announcement_period: PacketCount,
-}
-
-impl Default for KeyMaterialRefresh {
-	fn default() -> Self {
-		let libsrt = crate::settings::KeyMaterialRefreshSettings::default();
-		Self {
-			period: PacketCount(libsrt.period() as u64),
-			pre_announcement_period: PacketCount(libsrt.pre_announcement_period() as u64),
-		}
-	}
-}
-
-impl Validation for Encryption {
-	type Error = OptionsError;
-
-	fn is_valid(&self) -> Result<(), Self::Error> {
-		let period: u64 = self.km_refresh.period.into();
-		let pre_announcement_period: u64 = self.km_refresh.pre_announcement_period.into();
-
-		if period >= u64::from(crate::packet::SeqNumber::MAX)
-			|| pre_announcement_period == 0
-			|| pre_announcement_period > period / 2
-		{
-			Err(OptionsError::KeyMaterialRefresh(
-				PacketCount(period),
-				PacketCount(pre_announcement_period),
-			))
-		} else {
-			Ok(())
-		}
-	}
+pub struct Encryption {
+	/// Local direction of encrypted media.
+	pub direction: MediaDirection,
+	/// AES key length to generate as a caller or minimum length to accept as a listener.
+	/// [`KeySize::Unspecified`] generates AES-128 or accepts any supported length.
+	pub key_size: KeySize,
+	/// Shared secret used to protect the media keys.
+	pub passphrase: Passphrase,
 }
 
 // https://github.com/Haivision/srt/blob/master/docs/API/API-socket-options.md#srto_passphrase
@@ -170,24 +131,4 @@ impl TryFrom<u16> for KeySize {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn formatting() {
-		assert_eq!(
-			format!("{:?}", Passphrase::try_from("1234567890".to_string()).unwrap()),
-			"Passphrase"
-		);
-	}
-
-	#[test]
-	fn try_from() {
-		use OptionsError::*;
-		assert_eq!(Passphrase::try_from("123456789".to_string()), Err(PassphraseLength(9)));
-		assert_eq!(
-			Passphrase::try_from(String::from_utf8_lossy(&[b'X'; 80]).to_string()),
-			Err(PassphraseLength(80))
-		);
-	}
-}
+mod test;

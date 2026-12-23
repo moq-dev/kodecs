@@ -20,7 +20,7 @@ proptest! {
 		prop_assume!((rtt_mean + 4 * rtt_variance) / 2 > ms(20));
 
 		let start = Instant::ZERO;
-		let mut timers = Timers::new(start, ms(10_000), ms(5_000), &Rtt::default());
+		let mut timers = Timers::new(start, ms(5_000), &Rtt::default());
 
 		timers.update_rtt(&rtt);
 
@@ -46,7 +46,7 @@ proptest! {
 		prop_assume!((rtt_mean + 4 * rtt_variance) / 2 <= ms(20));
 
 		let start = Instant::ZERO;
-		let mut timers = Timers::new(start, ms(10_000), ms(5_000), &Rtt::default());
+		let mut timers = Timers::new(start, ms(5_000), &Rtt::default());
 
 		timers.update_rtt(&rtt);
 
@@ -62,7 +62,7 @@ proptest! {
 fn timers() {
 	let ms = TimeSpan::from_millis;
 	let start = Instant::ZERO;
-	let mut timers = Timers::new(start, Duration::MAX, Duration::from_millis(5_000), &Rtt::default());
+	let mut timers = Timers::new(start, Duration::from_millis(5_000), &Rtt::default());
 
 	// ACK every SYN, NAK no more often than 20ms.
 	assert_eq!(timers.next_full_ack(), start + ms(10));
@@ -87,7 +87,7 @@ fn the_handshake_rtt_sets_the_nak_period() {
 	let rtt = Rtt::initial(Duration::from_millis(100));
 	// A handshake slowed by retries or access control seeds no longer an estimate.
 	assert_eq!(Rtt::initial(Duration::from_secs(2)), rtt);
-	let timers = Timers::new(Instant::ZERO, Duration::MAX, Duration::from_secs(5), &rtt);
+	let timers = Timers::new(Instant::ZERO, Duration::from_secs(5), &rtt);
 	// (100 + 4 * 50) / 2
 	assert_eq!(timers.next_nak(), Instant::from_elapsed(Duration::from_millis(150)));
 }
@@ -97,7 +97,7 @@ fn the_handshake_rtt_sets_the_nak_period() {
 #[test]
 fn an_idle_sender_earns_no_credit() {
 	let ms = Duration::from_millis;
-	let mut timers = Timers::new(Instant::ZERO, Duration::MAX, ms(5_000), &Rtt::default());
+	let mut timers = Timers::new(Instant::ZERO, ms(5_000), &Rtt::default());
 	timers.update_snd_period(ms(1));
 	let busy = Instant::from_elapsed(ms(1_000));
 	assert_eq!(timers.check_snd(Instant::from_elapsed(ms(1)), false), None);

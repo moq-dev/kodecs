@@ -4,6 +4,8 @@ mod connect;
 mod hostile;
 mod lossy_deterministic;
 mod not_enough_latency;
+pub(crate) mod peer;
+mod session;
 mod simulator;
 mod stateful;
 mod timestamp_rollover;

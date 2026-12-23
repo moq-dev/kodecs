@@ -5,7 +5,7 @@ use std::fmt;
 
 /// A newtype wrapper for strongly-typed SocketIDs
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
-pub struct SocketId(pub u32);
+pub(crate) struct SocketId(pub(crate) u32);
 
 /// Never zero, which a handshake reserves for a peer that doesn't know the socket yet.
 impl Distribution<SocketId> for StandardUniform {

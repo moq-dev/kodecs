@@ -4,31 +4,25 @@
 //! (see [`wire`]), the counters account for every packet, and each message is released at most
 //! once, in order, intact, or else counted as dropped.
 
-use std::{
-	cmp::{Ordering, Reverse},
-	collections::BinaryHeap,
-	net::SocketAddr,
-	ops::RangeInclusive,
-	time::Duration,
-};
+use std::{ops::RangeInclusive, time::Duration};
 
 use bytes::Bytes;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rand_distr::Normal;
 
-use super::simulator::{Link, wire};
+use super::{
+	peer::transmit,
+	simulator::{Link, Network, RECEIVER, SENDER, To, open, settings, wire},
+};
 use crate::{
-	Instant,
-	connection::{Connection, ConnectionSettings, DuplexConnection},
-	options::{KeySize, PacketCount, PacketSize},
+	Encryption, Event, Instant, Received,
+	connection::ConnectionSettings,
+	options::{KeySize, MediaDirection, PacketCount},
 	packet::{ControlPacket, ControlTypes, KeyingMaterialMessage, Packet, SeqNumber, SocketId, SrtControlPacket},
-	protocol::handshake::Handshake,
-	settings::{CipherSettings, KeyMaterialRefreshSettings, KeySettings, MediaDirection},
+	settings::{CipherSettings, KeyMaterialRefreshSettings},
 	statistics::SocketStatistics,
 };
 
-const SENDER: ([u8; 4], u16) = ([127, 0, 0, 1], 2000);
-const RECEIVER: ([u8; 4], u16) = ([127, 0, 0, 1], 2001);
 /// The payload a packet carries at most, as libsrt's live mode defaults to.
 const PAYLOAD: usize = 1316;
 
@@ -110,34 +104,6 @@ struct Outcome {
 	receiver: SocketStatistics,
 }
 
-/// A datagram in flight, ordered by arrival and then by when it was sent.
-struct Flight {
-	at: Instant,
-	order: u64,
-	to_receiver: bool,
-	packet: Packet,
-}
-
-impl PartialEq for Flight {
-	fn eq(&self, other: &Self) -> bool {
-		(self.at, self.order) == (other.at, other.order)
-	}
-}
-
-impl Eq for Flight {}
-
-impl PartialOrd for Flight {
-	fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-		Some(self.cmp(other))
-	}
-}
-
-impl Ord for Flight {
-	fn cmp(&self, other: &Self) -> Ordering {
-		(self.at, self.order).cmp(&(other.at, other.order))
-	}
-}
-
 /// Message `index` at `length` bytes: its index, then its index's low byte repeated.
 fn payload(index: u32, length: usize) -> Bytes {
 	let mut bytes = index.to_be_bytes().to_vec();
@@ -145,45 +111,15 @@ fn payload(index: u32, length: usize) -> Bytes {
 	bytes.into()
 }
 
-fn settings(
-	scenario: &Scenario,
-	start: Instant,
-	remote: SocketAddr,
-	local: SocketId,
-	peer: SocketId,
-) -> ConnectionSettings {
-	ConnectionSettings {
-		remote,
-		remote_sockid: peer,
-		local_sockid: local,
-		peer_last_seen: start,
-		peer_too_late_packet_drop: true,
-		socket_start_time: start,
-		rtt: scenario.rtt,
-		init_seq_num: scenario.init_seq,
-		max_payload_size: PacketSize(PAYLOAD as u64),
-		max_recv_payload_size: PacketSize(1456),
-		max_flow_size: PacketCount(8192),
-		send_tsbpd_latency: scenario.latency,
-		recv_tsbpd_latency: scenario.latency,
-		stream_id: None,
-		bandwidth: Default::default(),
-		recv_buffer_size: scenario.recv_buffer,
-		send_buffer_size: PacketCount(8192),
-		statistics_interval: Duration::from_secs(1),
-		peer_idle_timeout: Duration::from_secs(5),
-		too_late_packet_drop: true,
-	}
-}
-
-fn run(mut scenario: Scenario) -> Outcome {
+fn run(scenario: Scenario) -> Outcome {
 	let mut rng = StdRng::seed_from_u64(scenario.seed);
+	let mut network = Network::new(scenario.link, scenario.seed);
 	let start = Instant::ZERO;
 	let (sender_id, receiver_id) = (SocketId(1), SocketId(2));
 
 	let (send_cipher, receive_cipher) = match scenario.refresh {
 		Some((period, pre_announcement)) => {
-			let keys = KeySettings {
+			let keys = Encryption {
 				direction: MediaDirection::Send,
 				key_size: KeySize::AES256,
 				passphrase: "a stateful passphrase".to_string().try_into().unwrap(),
@@ -195,16 +131,17 @@ fn run(mut scenario: Scenario) -> Outcome {
 		}
 		None => (None, None),
 	};
-	let mut sender = DuplexConnection::new(Connection {
-		settings: settings(&scenario, start, RECEIVER.into(), sender_id, receiver_id),
-		cipher: send_cipher,
-		handshake: Handshake::Connector,
-	});
-	let mut receiver = DuplexConnection::new(Connection {
-		settings: settings(&scenario, start, SENDER.into(), receiver_id, sender_id),
-		cipher: receive_cipher,
-		handshake: Handshake::Connector,
-	});
+	let settings = |remote, local, peer| ConnectionSettings {
+		rtt: scenario.rtt,
+		init_seq_num: scenario.init_seq,
+		send_tsbpd_latency: scenario.latency,
+		recv_tsbpd_latency: scenario.latency,
+		recv_buffer_size: scenario.recv_buffer,
+		..settings(start, remote, local, peer)
+	};
+	let mut sender = open(settings(RECEIVER.into(), sender_id, receiver_id), send_cipher);
+	let mut receiver = open(settings(SENDER.into(), receiver_id, sender_id), receive_cipher);
+	let mut over = [false; 2];
 
 	// The receiver's clock, from the shared true time, and back for the wakes it asks for.
 	let rate = 1.0 + f64::from(scenario.drift_ppm) * 1e-6;
@@ -222,8 +159,6 @@ fn run(mut scenario: Scenario) -> Outcome {
 			.is_some_and(|(from, to)| t >= first.saturating_add(from) && t < first.saturating_add(to))
 	};
 
-	let mut flights = BinaryHeap::<Reverse<Flight>>::new();
-	let mut order = 0u64;
 	let mut delivered_to_receiver = 0u64;
 	// Packets of each message, by index, so the drops can be checked against them.
 	let mut packets_of = Vec::with_capacity(scenario.messages as usize);
@@ -244,33 +179,35 @@ fn run(mut scenario: Scenario) -> Outcome {
 		steps += 1;
 		assert!(steps < 5_000_000, "no end by {t:?}");
 
-		while flights.peek().is_some_and(|Reverse(flight)| flight.at <= t) {
-			let Reverse(flight) = flights.pop().unwrap();
-			if flight.to_receiver {
-				// A closed receiver takes nothing, such as an ACK2 to an ACK that crossed the Shutdown.
-				delivered_to_receiver += u64::from(receiver.is_open());
-				receiver.handle_packet_input(local(t), Ok((flight.packet, SENDER.into())));
-			} else {
-				sender.handle_packet_input(t, Ok((flight.packet, RECEIVER.into())));
+		while let Some((to, datagram)) = network.receive(t) {
+			match to {
+				To::Receiver => {
+					// A closed receiver takes nothing, such as an ACK2 to an ACK that crossed the Shutdown.
+					delivered_to_receiver += u64::from(receiver.engine().is_open());
+					receiver.handle(local(t), Received::new(SENDER.into(), None, &datagram[..]));
+				}
+				To::Sender => sender.handle(t, Received::new(RECEIVER.into(), None, &datagram[..])),
 			}
 		}
 
 		while queued < scenario.messages && message_at(queued) <= t {
 			let length = rng.random_range(scenario.lengths.clone());
 			packets_of.push(length.max(4).div_ceil(PAYLOAD) as u64);
-			sender.handle_data_input(t, Some((message_at(queued), payload(queued, length))));
+			sender.send(t, message_at(queued), payload(queued, length)).unwrap();
 			queued += 1;
 		}
 		// Closing drops whatever has not left by the linger deadline, uncounted, so the stream
 		// ends only once everything was released or had ample time to be.
 		if queued == scenario.messages && !closed_data && (next_release == scenario.messages || t >= close_at) {
-			sender.handle_data_input(t, None);
+			sender.close(t);
 			closed_data = true;
 		}
 
+		sender.handle_timeout(t);
+		receiver.handle_timeout(local(t));
 		let stall = stalled(t);
 		if !stall {
-			while let Some((_, data)) = receiver.next_data(local(t)) {
+			while let Some((_, data)) = receiver.poll_recv(local(t)) {
 				let index = u32::from_be_bytes(data[..4].try_into().unwrap());
 				assert!(index >= next_release, "message {index} released after {next_release}");
 				assert_eq!(data, payload(index, data.len()), "message {index} changed");
@@ -283,17 +220,14 @@ fn run(mut scenario: Scenario) -> Outcome {
 			}
 		}
 
-		let sender_wake = sender.check_timers(t);
-		let mut receiver_wake = receiver.check_timers(local(t));
-		if stall {
-			receiver_wake = receiver.next_timer(local(t), false);
-		}
-
-		for (from_sender, connection) in [(true, &mut sender), (false, &mut receiver)] {
-			let now = if from_sender { t } else { local(t) };
-			while let Some((packet, _)) = connection.next_packet(now) {
-				let packet = wire(&packet);
-				let mut copies = vec![packet.clone()];
+		for (index, (connection, to)) in [(&mut sender, To::Receiver), (&mut receiver, To::Sender)]
+			.into_iter()
+			.enumerate()
+		{
+			let now = if to == To::Receiver { t } else { local(t) };
+			while let Some(datagram) = transmit(connection, now) {
+				let packet = wire(&datagram);
+				let mut copies = vec![datagram];
 				if let Packet::Control(
 					control @ ControlPacket {
 						control_type: ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(km)),
@@ -305,32 +239,27 @@ fn run(mut scenario: Scenario) -> Outcome {
 						&& let Some(stale) = announced.last()
 					{
 						replays += 1;
-						copies.push(Packet::Control(ControlPacket {
+						let mut replay = Vec::new();
+						Packet::Control(ControlPacket {
 							control_type: ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(stale.clone())),
 							..control.clone()
-						}));
+						})
+						.serialize(&mut replay);
+						copies.push(replay);
 					}
 					announced.push(km.clone());
 				}
 				for copy in copies {
-					let arrivals = scenario.link.transmit(&mut rng, t);
-					lost_in_flight += u64::from(arrivals.is_empty() && matches!(copy, Packet::Data(_)));
-					for at in arrivals {
-						order += 1;
-						flights.push(Reverse(Flight {
-							at,
-							order,
-							to_receiver: from_sender,
-							packet: copy.clone(),
-						}));
-					}
+					let arrives = network.send(t, to, &copy);
+					lost_in_flight += u64::from(!arrives && matches!(packet, Packet::Data(_)));
 				}
 			}
+			over[index] |= matches!(connection.poll_event(), Some(Event::Closed(_)));
 			connection.assert_bounded();
 		}
 
-		min_buffer_available = min_buffer_available.min(receiver.receive_buffer_available());
-		let (s, r) = (sender.statistics(), receiver.statistics());
+		min_buffer_available = min_buffer_available.min(receiver.engine().receive_buffer_available());
+		let (s, r) = (sender.stats(t), receiver.stats(local(t)));
 		assert_eq!(
 			r.rx_all_packets, delivered_to_receiver,
 			"the receiver miscounted arrivals"
@@ -346,17 +275,12 @@ fn run(mut scenario: Scenario) -> Outcome {
 		);
 		assert_eq!(r.rx_decrypt_errors, 0, "a packet failed to decrypt");
 
-		if !sender.is_open() && !receiver.is_open() {
+		if over == [true; 2] {
 			break;
 		}
-		let mut wakes = vec![sender_wake, true_time(receiver_wake)];
-		if !sender.is_open() {
-			wakes[0] = Instant::from_elapsed(Duration::MAX);
-		}
-		if !receiver.is_open() {
-			wakes[1] = Instant::from_elapsed(Duration::MAX);
-		}
-		wakes.extend(flights.peek().map(|Reverse(flight)| flight.at));
+		let mut wakes = Vec::from_iter(sender.poll_timeout());
+		wakes.extend(receiver.poll_timeout().map(true_time));
+		wakes.extend(network.next_arrival());
 		if queued < scenario.messages {
 			wakes.push(message_at(queued));
 		} else if !closed_data {
@@ -380,7 +304,7 @@ fn run(mut scenario: Scenario) -> Outcome {
 		lost += 1;
 		lost_packets += packets_of[skipped as usize];
 	}
-	let r = receiver.statistics().clone();
+	let r = receiver.stats(local(t));
 	// The receiver counts every gap it skips, whichever side gave up on it.
 	assert!(
 		lost_packets <= r.rx_dropped_data,
@@ -394,7 +318,7 @@ fn run(mut scenario: Scenario) -> Outcome {
 		replays,
 		min_buffer_available,
 		lost_in_flight,
-		sender: sender.statistics().clone(),
+		sender: sender.stats(t),
 		receiver: r,
 	}
 }

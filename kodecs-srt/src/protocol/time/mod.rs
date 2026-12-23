@@ -38,23 +38,18 @@ pub(crate) struct Timers {
 	nak: Timer,
 
 	peer_idle: Timer,
-
-	statistics: Timer,
 }
 
 impl Timers {
 	pub(crate) const SYN: Duration = Duration::from_millis(10);
 
-	pub(crate) fn new(now: Instant, statistics_interval: Duration, peer_idle_timeout: Duration, rtt: &Rtt) -> Self {
+	pub(crate) fn new(now: Instant, peer_idle_timeout: Duration, rtt: &Rtt) -> Self {
 		Self {
 			snd: Timer::new(now, Duration::from_millis(1)),
 			snd_idle: true,
 			full_ack: Timer::new(now, Self::SYN),
 			nak: Timer::new(now, Self::nak_period(rtt)),
 			peer_idle: Timer::new(now, peer_idle_timeout),
-			// this isn't in the spec, but it's in the reference implementation
-			// https://github.com/Haivision/srt/blob/1d7b391905d7e344d80b86b39ac5c90fda8764a9/srtcore/core.cpp#L10610-L10614
-			statistics: Timer::new(now, statistics_interval),
 		}
 	}
 
@@ -73,10 +68,6 @@ impl Timers {
 
 	pub(crate) fn next_peer_idle(&self) -> Instant {
 		self.peer_idle.next_instant()
-	}
-
-	pub(crate) fn next_statistics(&self) -> Instant {
-		self.statistics.next_instant()
 	}
 
 	/// The send periods elapsed for a `busy` sender. An idle sender earns no credit: one that
@@ -104,10 +95,6 @@ impl Timers {
 
 	pub(crate) fn peer_idle_expired(&self, now: Instant) -> bool {
 		now >= self.peer_idle.next_instant()
-	}
-
-	pub(crate) fn check_statistics(&mut self, now: Instant) -> Option<u32> {
-		self.statistics.check_expired(now)
 	}
 
 	pub(crate) fn update_snd_period(&mut self, period: Duration) {

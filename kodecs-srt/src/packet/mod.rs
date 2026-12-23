@@ -16,16 +16,10 @@ pub(crate) use msg_number::*;
 pub(crate) use seq_number::*;
 pub(crate) use time::*;
 
-pub use control::ControlPacket;
-pub use data::DataPacket;
-pub use error::*;
-pub use socket_id::*;
+pub(crate) use error::*;
+pub(crate) use socket_id::*;
 
-use std::{
-	fmt::{self, Debug, Formatter},
-	io,
-	net::SocketAddr,
-};
+use std::fmt::{self, Debug, Formatter};
 
 use bytes::{Buf, BufMut};
 
@@ -33,7 +27,7 @@ use super::options::PacketSize;
 
 /// One SRT packet carried in a UDP datagram.
 #[derive(Clone, PartialEq, Eq)]
-pub enum Packet {
+pub(crate) enum Packet {
 	/// A media message or one fragment of it.
 	Data(DataPacket),
 	/// Handshake, feedback or other transport control traffic.
@@ -49,7 +43,7 @@ impl Packet {
 		PacketSize(Self::IPV4_HEADER_SIZE + Self::UDP_HEADER_SIZE + Self::SRT_HEADER_SIZE);
 
 	/// Read the destination socket ID from the SRT header.
-	pub fn dest_sockid(&self) -> SocketId {
+	pub(crate) fn dest_sockid(&self) -> SocketId {
 		match *self {
 			Packet::Data(DataPacket { dest_sockid, .. }) | Packet::Control(ControlPacket { dest_sockid, .. }) => {
 				dest_sockid
@@ -73,7 +67,7 @@ impl Packet {
 	///
 	/// Returns [`PacketParseError`] for truncated, malformed or unsupported fields.
 	/// The buffer may advance even on error. Discard the rest of that datagram.
-	pub fn parse<T: Buf>(buf: &mut T, is_ipv6: bool) -> Result<Packet, PacketParseError> {
+	pub(crate) fn parse<T: Buf>(buf: &mut T, is_ipv6: bool) -> Result<Packet, PacketParseError> {
 		// Buffer must be at least 16 bytes,
 		// the length of a header packet
 		if buf.remaining() < 16 {
@@ -97,7 +91,7 @@ impl Packet {
 	///
 	/// # Panics
 	/// A fixed-size destination can panic if it lacks space for the packet.
-	pub fn serialize<T: BufMut>(&self, into: &mut T) {
+	pub(crate) fn serialize<T: BufMut>(&self, into: &mut T) {
 		match *self {
 			Packet::Control(ref control) => {
 				control.serialize(into);
@@ -129,62 +123,3 @@ impl Debug for Packet {
 		}
 	}
 }
-
-/// Why a driver could not supply a received packet.
-#[derive(Debug)]
-pub enum ReceivePacketError {
-	/// The datagram arrived but failed SRT decoding.
-	Parse(PacketParseError),
-	/// The socket failed to receive a datagram.
-	Io(io::Error),
-}
-
-impl From<io::Error> for ReceivePacketError {
-	fn from(error: io::Error) -> Self {
-		ReceivePacketError::Io(error)
-	}
-}
-
-impl From<PacketParseError> for ReceivePacketError {
-	fn from(error: PacketParseError) -> Self {
-		ReceivePacketError::Parse(error)
-	}
-}
-
-impl fmt::Display for ReceivePacketError {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		use ReceivePacketError::*;
-		match self {
-			Parse(e) => <PacketParseError as fmt::Display>::fmt(e, f),
-			Io(e) => <io::Error as fmt::Display>::fmt(e, f),
-		}
-	}
-}
-
-impl std::error::Error for ReceivePacketError {
-	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		use ReceivePacketError::*;
-		match self {
-			Parse(e) => Some(e),
-			Io(e) => Some(e),
-		}
-	}
-}
-
-// NOTE: Eq, PartialEq are only here to accommodate structural comparison in tests without losing
-//  the ability to surface network errors for logging purposes, improve on this as needed, but don't
-//  remove.
-impl Eq for ReceivePacketError {}
-impl PartialEq for ReceivePacketError {
-	fn eq(&self, other: &Self) -> bool {
-		use ReceivePacketError::*;
-		match (self, other) {
-			(Parse(s), Parse(o)) => s.eq(o),
-			(Io(s), Io(o)) => s.kind().eq(&o.kind()) && s.raw_os_error().eq(&o.raw_os_error()),
-			_ => false,
-		}
-	}
-}
-
-/// One decoded UDP payload and source address, or the receive or parsing error.
-pub type ReceivePacketResult = Result<(Packet, SocketAddr), ReceivePacketError>;

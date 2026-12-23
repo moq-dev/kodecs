@@ -387,7 +387,7 @@ semver:
 # srt-live-transmit over loopback, in the `.#interop` shell that has both. One thread: each test
 # runs its peers one at a time on host time.
 interop:
-	nix develop .#interop --command cargo test -p kodecs-rtmp -p kodecs-srt --test interop --locked -- --ignored --test-threads=1
+	nix develop .#interop --command cargo test -p kodecs-rtmp -p kodecs-srt --features kodecs-srt/fuzz --test interop --locked -- --ignored --test-threads=1
 
 # Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux, among them NVDEC's
 # decode of every ITU H.264 stream in scope.

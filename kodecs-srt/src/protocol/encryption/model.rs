@@ -5,8 +5,8 @@ use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 use super::*;
 use crate::{
-	options::{KeySize, MediaDirection, Passphrase},
-	settings::{KeyMaterialRefreshSettings, KeySettings},
+	options::{self, KeySize, MediaDirection, Passphrase},
+	settings::KeyMaterialRefreshSettings,
 };
 
 /// Packets each key encrypts, and how many before the switch the next key is announced.
@@ -102,16 +102,16 @@ fn plaintext(ordinal: u64) -> [u8; 16] {
 
 impl KeyRotation {
 	fn new(budget: Budget) -> Self {
-		let key_settings = KeySettings {
+		let encryption = options::Encryption {
 			direction: MediaDirection::Send,
 			key_size: KeySize::AES128,
 			passphrase: Passphrase::try_from("model passphrase".to_string()).unwrap(),
 		};
 		let refresh = KeyMaterialRefreshSettings::new(PERIOD, PRE_ANNOUNCE).unwrap();
-		let cipher = CipherSettings::new_random(&key_settings, &refresh, &mut crate::rng::test_rng());
+		let cipher = CipherSettings::new_random(&encryption, &refresh, &mut crate::rng::test_rng());
 		Self {
 			budget,
-			receiver: Decryption::new(Some(cipher.peer(&key_settings))),
+			receiver: Decryption::new(Some(cipher.peer(&encryption))),
 			sender: Encryption::new(Some(cipher)),
 			ordinal: 0,
 			expired: false,

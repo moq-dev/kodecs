@@ -1,12 +1,11 @@
-pub(crate) mod accept;
-mod input;
 mod session;
 mod statistics;
 
+pub use statistics::ListenerStatistics;
+
 use std::{
 	collections::{BTreeSet, HashMap, VecDeque},
-	fmt::Debug,
-	net::SocketAddr,
+	net::{IpAddr, SocketAddr},
 	time::Duration,
 };
 
@@ -15,22 +14,18 @@ use rand::CryptoRng;
 use sha1::Sha1;
 use zeroize::Zeroizing;
 
-use crate::Instant;
-
 use crate::{
+	Instant,
+	access::RejectReason,
+	connection::{Config, Connection, Received, Transmit},
+	options::{Encryption, KeySize, StreamId},
 	packet::*,
-	protocol::{
-		pending_connection::listen::{Listen, induction_response},
-		time::Timer,
-	},
+	protocol::pending_connection::listen::{AccessControlWait, Listen, ListenPacketOutcome, induction_response},
 	rng::Rng,
 	settings::ConnInitSettings,
 };
 
-use session::*;
-
-pub use input::*;
-pub use statistics::*;
+use session::{Address, Caller, Session, Slot, State};
 
 /// How long a SYN cookie stays valid: the bucket it was minted in and the next one.
 const COOKIE_BUCKET: Duration = Duration::from_secs(60);
@@ -44,31 +39,91 @@ const CALLERS_PER_ADDRESS: usize = 2;
 /// every port it can send from.
 const REFUSALS: usize = u16::MAX as usize * CALLERS_PER_ADDRESS;
 
-/// Accepts many SRT callers on one socket, demultiplexing them by remote address and caller.
+/// The answers a [`Listener`] holds for [`Listener::poll_transmit`]: one for each datagram a single
+/// `recvmmsg` returns, at most Linux's `UIO_MAXIOV`. A driver that takes them after each batch never
+/// fills it.
+const REPLIES: usize = 1_024;
+
+/// Answers the callers of one socket, and hands out a [`Connection`] for each one accepted.
 ///
-/// Inductions are answered statelessly with a keyed SYN cookie, so a session exists only for
-/// a caller that proved it receives at its address by echoing the cookie in its conclusion.
-/// Every session is dropped once its peer has been silent for the peer idle timeout, so the
-/// session table is bounded by the callers that answer, not by the packets anyone sends.
-/// A caller the driver accepts is remembered until its cookie expires, and one waiting for an
-/// answer until it gets one or the peer idle timeout passes, after which it is asked about again,
-/// so the driver bounds both by whom it refuses. Only the most recent refused callers are
-/// remembered, about 130,000: an older one that concludes again is asked about again.
+/// It touches no socket or clock. Give every datagram to [`handle`](Self::handle), which returns a
+/// caller to answer or a packet for a connection already open. After every call that takes input,
+/// send what [`poll_transmit`](Self::poll_transmit) returns until `None`. Then wait for a datagram or
+/// for [`poll_timeout`](Self::poll_timeout), which goes to [`handle_timeout`](Self::handle_timeout).
 ///
-/// Each caller at an address gets its own session, as in libsrt: a conclusion reaches the
-/// session its caller's socket id and initial sequence number opened, and every other packet
-/// the session whose socket id it is addressed to. A caller restarting from the same address
-/// gets a session beside the earlier one, so the driver may hold two connections for an
-/// address, and the earlier one closes on its own idle timeout once its caller is gone. A late
-/// conclusion from a caller that restarted before the listener answered it opens a session
-/// of its own the same way, leaving the newer caller's session alone. An address holds at most
-/// two callers, live or retired, so a conclusion that would need more is ignored until a
-/// session ends and its caller's cookies expire.
+/// ```no_run
+/// # fn serve() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::{collections::HashMap, net::UdpSocket, time::Duration};
+///
+/// use kodecs_srt::{Config, Event, Instant, Listener, ListenerEvent, Received};
+///
+/// let socket = UdpSocket::bind("0.0.0.0:9000")?;
+/// let start = std::time::Instant::now();
+/// let now = || Instant::from_elapsed(start.elapsed());
+/// let mut listener = Listener::new(now(), &Config::default(), &mut rand::rng());
+/// let mut conns = HashMap::new();
+/// let (mut outgoing, mut incoming) = (Vec::new(), [0; 1500]);
+/// loop {
+///     while let Some(transmit) = listener.poll_transmit(&mut outgoing) {
+///         let _ = socket.send_to(&outgoing, transmit.remote);
+///     }
+///     let mut wake = listener.poll_timeout();
+///     conns.retain(|id, conn: &mut kodecs_srt::Connection| {
+///         conn.handle_timeout(now());
+///         while let Some(transmit) = conn.poll_transmit(now(), u64::MAX, 1, &mut outgoing) {
+///             let _ = socket.send_to(&outgoing, transmit.remote);
+///         }
+///         while let Some((_sent, payload)) = conn.poll_recv(now()) {
+///             println!("{} bytes", payload.len());
+///         }
+///         while let Some(event) = conn.poll_event() {
+///             if let Event::Closed(_) = event {
+///                 listener.remove(*id);
+///                 return false;
+///             }
+///         }
+///         wake = wake.into_iter().chain(conn.poll_timeout()).min();
+///         true
+///     });
+///
+///     let wait = wake.map(|at| at.max(now()) - now());
+///     socket.set_read_timeout(wait.map(|wait| wait.max(Duration::from_micros(1))))?;
+///     if let Ok((length, remote)) = socket.recv_from(&mut incoming) {
+///         match listener.handle(now(), Received::new(remote, None, &incoming[..length])) {
+///             Some(ListenerEvent::Incoming(caller)) if caller.stream_id() == Some("live") => {
+///                 match listener.accept(now(), caller, None) {
+///                     Ok((id, conn)) => _ = conns.insert(id, conn),
+///                     // One caller's mistake, such as asking for encryption: serve the rest.
+///                     Err(error) => eprintln!("{error}"),
+///                 }
+///             }
+///             Some(ListenerEvent::Incoming(caller)) => {
+///                 listener.reject(caller, kodecs_srt::access::ServerRejectReason::Forbidden.into());
+///             }
+///             Some(ListenerEvent::Connection(id, received)) => {
+///                 if let Some(conn) = conns.get_mut(&id) {
+///                     conn.handle(now(), received);
+///                 }
+///             }
+///             _ => {}
+///         }
+///     }
+///     listener.handle_timeout(now());
+/// }
+/// # }
+/// ```
+///
+/// A caller costs memory only once it proves it receives at its address, by echoing a cookie: while it
+/// waits for an answer, while its connection hears from it, and until that cookie expires, within two
+/// minutes.
+/// An address holds at most two callers, so one that restarts gets a second connection, and the
+/// first closes on its idle timeout.
+///
+/// Each call takes the time since the fixed origin of an [`Instant`], one origin for the listener and
+/// its connections. A clock that steps back stands still instead.
 #[derive(Debug)]
-pub struct MultiplexListener {
+pub struct Listener {
 	start_time: Instant,
-	/// For the log, if the driver says.
-	local_address: Option<SocketAddr>,
 	settings: ConnInitSettings,
 	/// The socket id induction responses carry.
 	socket_id: SocketId,
@@ -82,142 +137,99 @@ pub struct MultiplexListener {
 	deadlines: BTreeSet<(Instant, SocketAddr)>,
 	/// The last sessions refused, oldest first, whether or not `callers` still remembers them:
 	/// it remembers no refused caller but these.
-	refused: VecDeque<SessionId>,
+	refused: VecDeque<ConnectionId>,
 	/// The most `refused` holds: [`REFUSALS`], but in tests.
 	max_refused: usize,
 	next_generation: u64,
 	stats: ListenerStatistics,
-	stats_timer: Timer,
+	replies: VecDeque<Reply>,
+	/// The latest time any call gave.
+	now: Instant,
 }
 
-/// The callers at one address, and when the listener next checks them.
+/// The answer to a handshake, until it is sent.
 #[derive(Debug)]
-struct Address {
-	/// At most [`CALLERS_PER_ADDRESS`], none of them twice.
-	slots: Vec<Slot>,
-	/// When its entry in [`MultiplexListener::deadlines`] comes due: no later than any slot's
-	/// deadline. A live session's deadline moves with every packet, so the entry stays put until
-	/// it comes due, and only then moves to the earliest deadline left.
-	wake: Instant,
+struct Reply {
+	packet: Packet,
+	remote: SocketAddr,
+	local: Option<IpAddr>,
 }
 
-impl Address {
-	/// Bring `from`'s entry in `deadlines` in line with its slots at `now`, removing it with the
-	/// last one.
-	fn arm(&mut self, from: SocketAddr, now: Instant, idle: Duration, deadlines: &mut BTreeSet<(Instant, SocketAddr)>) {
-		let next = self.slots.iter().map(|slot| slot.deadline(idle)).min();
-		if next.is_some_and(|next| self.wake <= next && now < self.wake) {
-			return;
-		}
-		deadlines.remove(&(self.wake, from));
-		if let Some(next) = next {
-			deadlines.insert((next, from));
-			self.wake = next;
-		}
-	}
-}
-
-/// A caller's handshake identity: its socket id and initial sequence number.
-type Caller = (SocketId, SeqNumber);
-
-/// What the listener remembers of one caller at an address.
+/// Who a datagram [`Listener::handle`] took is for.
 #[derive(Debug)]
-enum Slot {
-	/// Its session, until its peer goes silent, its connection drops, or newer refusals push a
-	/// refused one out. Boxed, since most of the callers in a flood are retired ones.
-	Live(Box<Session>),
-	/// An ended session's caller the listener answered, until its cookie expires, so a late
-	/// copy of its conclusion can't open the session again.
-	Retired {
-		/// The generation of its session's [`SessionId`].
-		generation: u64,
-		caller: Caller,
-		until: Instant,
-	},
+#[non_exhaustive]
+pub enum ListenerEvent {
+	/// A new caller waits for an answer.
+	Incoming(Incoming),
+	/// Pass the datagram to this connection's [`Connection::handle`].
+	Connection(ConnectionId, Received),
 }
 
-impl Slot {
-	fn caller(&self) -> Caller {
-		match self {
-			Self::Live(session) => session.caller,
-			Self::Retired { caller, .. } => *caller,
-		}
-	}
-
-	fn generation(&self) -> u64 {
-		match self {
-			Self::Live(session) => session.id.1,
-			Self::Retired { generation, .. } => *generation,
-		}
-	}
-
-	/// End its session, returning whether the caller is still remembered: only while its cookie
-	/// is accepted, and only if the listener answered it. One that never opened can start over
-	/// with the same conclusion, since nothing was sent under its keys.
-	fn end(&mut self, now: Instant) -> bool {
-		if let Self::Live(session) = self {
-			if !session.state.retires() {
-				return false;
-			}
-			*self = Self::Retired {
-				generation: session.id.1,
-				caller: session.caller,
-				until: session.cookie_expiry,
-			};
-		}
-		matches!(self, Self::Retired { until, .. } if now < *until)
-	}
-
-	/// When a session's peer has been silent for `idle`, or has waited that long for an answer however
-	/// often it asks, or a retired caller's cookies expire.
-	fn deadline(&self, idle: Duration) -> Instant {
-		#[cfg(test)]
-		test::VISITS.set(test::VISITS.get() + 1);
-		match self {
-			Self::Live(session) => {
-				let since = session.state.waiting_since().unwrap_or(session.last_seen);
-				since.saturating_add(idle)
-			}
-			Self::Retired { until, .. } => *until,
-		}
-	}
+/// A connection a [`Listener`] accepted.
+///
+/// Its address alone does not identify it, since a caller can restart from the same one.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ConnectionId {
+	remote: SocketAddr,
+	/// Which of the listener's sessions it is, counting from the first.
+	generation: u64,
 }
 
+/// A caller waiting for [`Listener::accept`], [`Listener::reject`], or [`Listener::ignore`].
+///
+/// The listener hands out one for each caller, however often it repeats its handshake. It expires an
+/// [idle timeout](Config::with_idle_timeout) later, held or dropped, and a caller still asking then
+/// gets a new one.
 #[derive(Debug)]
-struct Session {
-	local_sockid: SocketId,
-	caller: Caller,
-	cookie: i32,
-	/// When the cookie this session was opened with stops being accepted.
-	cookie_expiry: Instant,
-	id: SessionId,
-	state: SessionState,
-	/// When the peer last sent a packet.
-	last_seen: Instant,
+#[must_use = "the caller waits until it is accepted, rejected, or ignored"]
+pub struct Incoming {
+	id: ConnectionId,
+	/// The local address its handshake reached.
+	local: Option<IpAddr>,
+	stream_id: Option<StreamId>,
+	key_size: Option<KeySize>,
 }
 
-impl MultiplexListener {
-	/// A listener drawing its socket ids, cookie key, and keys from `rng`.
-	pub fn new(
-		now: Instant,
-		local_address: SocketAddr,
-		settings: ConnInitSettings,
-		rng: &mut (impl CryptoRng + ?Sized),
-	) -> Self {
-		Self::with_address(now, Some(local_address), settings, rng)
+impl Incoming {
+	/// The caller's address, which it proved it receives at.
+	pub fn remote(&self) -> SocketAddr {
+		self.id.remote
 	}
 
-	fn with_address(
-		now: Instant,
-		local_address: Option<SocketAddr>,
-		settings: ConnInitSettings,
-		rng: &mut (impl CryptoRng + ?Sized),
-	) -> Self {
+	/// What the caller asks for, if it says, which can parse as an
+	/// [`AccessControlList`](crate::access::AccessControlList).
+	pub fn stream_id(&self) -> Option<&str> {
+		self.stream_id.as_deref().map(String::as_str)
+	}
+
+	/// The size of the keys the caller sent, or `None` if it asks for plaintext. Only
+	/// [`Listener::accept`] checks that they open with the passphrase.
+	pub fn key_size(&self) -> Option<KeySize> {
+		self.key_size
+	}
+}
+
+/// Why [`Listener::accept`] opened no connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AcceptError {
+	/// The caller waited longer than the idle timeout. If it still asks, it gets a new [`Incoming`].
+	#[error("the caller waited too long to be accepted")]
+	Expired,
+	/// The caller asked for what the listener can't give it, and was refused: usually encryption
+	/// that does not match.
+	#[error("the caller was refused: {0}")]
+	Refused(RejectReason),
+}
+
+impl Listener {
+	/// A listener whose connections all use `config`. `rng` seeds their identifiers and keys, and the
+	/// cookies callers echo.
+	pub fn new(now: Instant, config: &Config, rng: &mut (impl CryptoRng + ?Sized)) -> Self {
 		let mut rng = Rng::from_source(rng);
 		Self {
 			start_time: now,
-			local_address,
-			settings,
+			settings: config.settings(None),
 			socket_id: rng.random(),
 			cookie_key: Zeroizing::new(rng.random()),
 			rng,
@@ -227,217 +239,320 @@ impl MultiplexListener {
 			max_refused: REFUSALS,
 			next_generation: 0,
 			stats: Default::default(),
-			stats_timer: Timer::new(now, Duration::from_secs(1)),
+			replies: Default::default(),
+			now,
 		}
 	}
 
-	/// Consume one event without waiting. For each action except [`Action::WaitForInput`] and
-	/// [`Action::Close`], save [`NextInputContext::for_action`] and feed the result back via
-	/// [`NextInputContext::input_from`]. Process the returned action in turn.
-	///
-	/// On [`Action::WaitForInput`], wait for a datagram, an access decision or [`Self::next_timer`],
-	/// whichever comes first. Drive each installed connection and its timers independently.
-	pub fn handle_input(&mut self, now: Instant, input: Input) -> Action<'_> {
-		match input {
-			Input::Packet(Ok(packet)) => self.handle_packet(now, packet),
-			Input::Packet(Err(error)) => self.handle_packet_receive_error(now, error),
-			Input::AccessResponse(Some((session_id, response))) => {
-				self.handle_access_control_response(now, session_id, response)
+	/// Take a datagram from the socket, and return who it is for. `None` means the listener
+	/// answered it or dropped it, counted in [`stats`](Self::stats).
+	#[must_use]
+	pub fn handle(&mut self, now: Instant, received: Received) -> Option<ListenerEvent> {
+		let now = self.advance(now);
+		let Received { remote, local, packet } = received;
+		let packet = match packet {
+			Ok(packet) => packet,
+			Err(error) => {
+				// At debug, since anyone can send garbage and would otherwise fill the log.
+				tracing::debug!(%remote, %error, "ignored a malformed datagram");
+				self.stats.rx_parse_errors += 1;
+				return None;
 			}
-			Input::AccessResponse(None) => Action::Close,
-			Input::Timer => self.handle_timer(now),
-			Input::Success(result_of) => self.handle_success(now, result_of),
-			Input::Failure(result_of) => self.handle_failure(now, result_of),
-		}
-	}
-
-	fn handle_packet(&mut self, now: Instant, packet: (Packet, SocketAddr)) -> Action<'static> {
+		};
 		self.stats.rx_packets += 1;
-		let from = packet.1;
-		self.expire(from, now);
-		if let Some(session) = self.route(from, &packet.0) {
-			// Never back, whatever the driver's clock does, so a deadline only moves later.
-			session.last_seen = session.last_seen.max(now);
-			return session.state.handle_packet(session.id, packet);
+		self.expire(remote, now);
+		if let Some(session) = self.route(remote, &packet) {
+			session.last_seen = now;
+			match &session.state {
+				State::Waiting(_) => {}
+				State::Refused(refusal) => {
+					let refusal = refusal.as_ref().clone();
+					self.refuse(refusal, remote, local);
+				}
+				State::Open => {
+					let id = session.id;
+					self.stats.delegated_packets += 1;
+					let packet = Ok(packet);
+					return Some(ListenerEvent::Connection(id, Received { remote, local, packet }));
+				}
+			}
+			return None;
 		}
 
 		// Outside a session, only a handshake means anything: an induction is answered
 		// without keeping state, and a conclusion opens a session if it echoes a cookie.
-		let (packet, from) = packet;
 		let Packet::Control(ControlPacket {
 			timestamp,
 			dest_sockid,
 			control_type: ControlTypes::Handshake(shake),
 		}) = packet
 		else {
-			self.stats.rx_unsolicited += 1;
-			return Action::WaitForInput;
+			return self.unsolicited();
 		};
-
-		let caller = (shake.socket_id, shake.init_seq_num);
 		match shake.shake_type {
 			ShakeType::Induction
 				if dest_sockid == SocketId(0) && shake.info == HandshakeVsInfo::V4(SocketType::Datagram) =>
 			{
-				let cookie = self.cookie(from, self.bucket(now), caller);
-				Action::SendPacket((
-					induction_response(&self.settings, self.socket_id, timestamp, shake, cookie),
-					from,
-				))
+				let caller = (shake.socket_id, shake.init_seq_num);
+				let cookie = self.cookie(remote, self.bucket(now), caller);
+				let packet = induction_response(&self.settings, self.socket_id, timestamp, shake, cookie);
+				if self.reply(Reply { packet, remote, local }) {
+					self.stats.tx_packets += 1;
+				}
+				None
 			}
 			ShakeType::Conclusion => {
-				let bucket = self.bucket(now);
-				let Some(minted) = [bucket, bucket.saturating_sub(1)]
-					.into_iter()
-					.find(|bucket| self.cookie(from, *bucket, caller) == shake.syn_cookie)
-				else {
-					self.stats.rx_unsolicited += 1;
-					return Action::WaitForInput;
-				};
-				// A caller this address already holds, concluding again under another cookie or
-				// once its session ended, is a copy of a handshake already answered. Admit a new
-				// one only if it fits beside them. Forgetting a retired caller early instead would
-				// let a late copy of its conclusion open its session again under the same keys, so
-				// a caller restarting again from the same port waits for the oldest cookie to expire.
-				let slots = self.callers.get(&from).map_or(&[][..], |address| &address.slots);
-				if slots.iter().any(|slot| slot.caller() == caller) || slots.len() >= CALLERS_PER_ADDRESS {
-					self.stats.rx_unsolicited += 1;
-					return Action::WaitForInput;
-				}
-				let cookie = shake.syn_cookie;
-				let cookie_expiry = self.start_time.saturating_add(
-					COOKIE_BUCKET.saturating_mul(u32::try_from(minted.saturating_add(2)).unwrap_or(u32::MAX)),
-				);
-
-				let local_sockid = self.rng.random();
-				let listen = Listen::concluding(self.settings.clone(), local_sockid, self.rng.fork(), from, cookie);
-				let packet = Packet::Control(ControlPacket {
+				let conclusion = ControlPacket {
 					timestamp,
 					dest_sockid,
-					control_type: ControlTypes::Handshake(shake),
-				});
-				let session_id = SessionId(from, self.next_generation);
-				let Some((state, action)) = SessionState::conclude(listen, now, session_id, (packet, from)) else {
-					self.stats.rx_unsolicited += 1;
-					return Action::WaitForInput;
+					control_type: ControlTypes::Handshake(shake.clone()),
 				};
-				self.next_generation = self
-					.next_generation
-					.checked_add(1)
-					.expect("session generations exhausted");
-				let idle = self.settings.peer_idle_timeout;
-				let slot = Slot::Live(Box::new(Session {
-					local_sockid,
-					caller,
-					cookie,
-					cookie_expiry,
-					id: session_id,
-					state,
-					last_seen: now,
-				}));
-				let address = self.callers.entry(from).or_insert_with(|| {
-					let wake = slot.deadline(idle);
-					self.deadlines.insert((wake, from));
-					Address {
-						slots: Vec::with_capacity(CALLERS_PER_ADDRESS),
-						wake,
-					}
-				});
-				address.slots.push(slot);
-				address.arm(from, now, idle, &mut self.deadlines);
-				if matches!(action, Action::RejectConnection(..)) {
-					self.remember_refusal(session_id, now);
-				}
-				action
+				self.conclude(now, conclusion.into(), &shake, remote, local)
 			}
-			_ => {
-				self.stats.rx_unsolicited += 1;
-				Action::WaitForInput
+			_ => self.unsolicited(),
+		}
+	}
+
+	/// Open `incoming`'s connection, under `encryption` or in plaintext.
+	///
+	/// The connection sends the caller's handshake response before anything else, so route its
+	/// [address](Incoming::remote) and [`ConnectionId`] before polling it. [Aborting](Connection::abort)
+	/// it before then refuses the caller. Encryption that does not
+	/// match the caller's refuses the caller instead.
+	///
+	/// A passphrase costs about a millisecond here, to derive the key that protects the others.
+	pub fn accept(
+		&mut self,
+		now: Instant,
+		incoming: Incoming,
+		encryption: Option<Encryption>,
+	) -> Result<(ConnectionId, Connection), AcceptError> {
+		let now = self.advance(now);
+		let Incoming { id, local, .. } = incoming;
+		let (session, listen) = self.waiting(id, now).ok_or(AcceptError::Expired)?;
+		match listen.accept(encryption) {
+			Ok(mut opened) => {
+				opened.settings.peer_last_seen = session.last_seen;
+				self.stats.cx_opened += 1;
+				Ok((id, Connection::opened(now, local, opened)))
+			}
+			Err((refusal, reason)) => {
+				session.state = State::Refused(refusal.clone());
+				self.remember_refusal(id, now);
+				self.refuse(*refusal, id.remote, local);
+				Err(AcceptError::Refused(reason))
 			}
 		}
 	}
 
-	/// Panics if the listener, just after a timer, keeps a session whose peer has been silent for
-	/// its idle timeout, or remembers an ended caller whose cookies have expired, or one past the
-	/// expiry of any cookie it could replay, or a caller twice, or more callers at an address
-	/// than [`CALLERS_PER_ADDRESS`], or a refused caller that isn't one of the last
-	/// `max_refused`. Those bound this memory by the callers the driver accepts or leaves
-	/// waiting, however many conclude.
-	#[cfg(any(test, feature = "fuzz"))]
-	pub(crate) fn assert_bounded(&self, now: Instant) {
-		self.assert_armed();
-		assert!(self.refused.len() <= self.max_refused, "remembers too many refusals");
-		let refused: std::collections::HashSet<_> = self.refused.iter().collect();
-		for (from, Address { slots, .. }) in &self.callers {
-			assert!(
-				(1..=CALLERS_PER_ADDRESS).contains(&slots.len()),
-				"{from} remembers {} callers",
-				slots.len()
-			);
-			for (i, slot) in slots.iter().enumerate() {
-				assert!(
-					slots[..i].iter().all(|earlier| earlier.caller() != slot.caller()),
-					"{from} remembers {:?} twice",
-					slot.caller()
-				);
-				let until = match slot {
-					Slot::Live(session) => {
-						assert!(
-							!matches!(session.state, SessionState::Rejecting(..)) || refused.contains(&session.id),
-							"{from}'s refusal is never forgotten"
-						);
-						assert!(
-							session.last_seen <= now && now < slot.deadline(self.settings.peer_idle_timeout),
-							"{from}'s session outlived its idle timeout, last seen at {:?}",
-							session.last_seen
-						);
-						session.cookie_expiry
-					}
-					Slot::Retired { until, .. } => {
-						assert!(now < *until, "a retired caller outlived its cookies at {until:?}");
-						*until
-					}
+	/// Refuse `incoming` for `reason`, which the caller is told, again if it repeats its handshake.
+	pub fn reject(&mut self, incoming: Incoming, reason: RejectReason) {
+		let Incoming { id, local, .. } = incoming;
+		let Some((session, listen)) = self.waiting(id, self.now) else {
+			return;
+		};
+		let refusal = listen.reject(reason);
+		session.state = State::Refused(Box::new(refusal.clone()));
+		self.remember_refusal(id, self.now);
+		self.refuse(refusal, id.remote, local);
+	}
+
+	/// Forget `incoming` without an answer, such as when too many wait. Its next handshake asks again.
+	pub fn ignore(&mut self, incoming: Incoming) {
+		self.forget(incoming.id, self.now);
+	}
+
+	/// Forget a connection that is over. Later packets for it are dropped, and counted in
+	/// [`rx_unsolicited`](ListenerStatistics::rx_unsolicited).
+	pub fn remove(&mut self, id: ConnectionId) {
+		self.stats.cx_dropped += 1;
+		self.forget(id, self.now);
+	}
+
+	/// Replace `buf` with a datagram to send, or return `None` if there are none yet.
+	///
+	/// Up to 1,024 answers wait here. Any past that is lost, as the network might lose it, and its
+	/// caller asks again.
+	#[must_use]
+	pub fn poll_transmit(&mut self, buf: &mut Vec<u8>) -> Option<Transmit> {
+		buf.clear();
+		let Reply { packet, remote, local } = self.replies.pop_front()?;
+		packet.serialize(buf);
+		Some(Transmit {
+			remote,
+			local,
+			segment_size: None,
+			retransmitted: 0,
+		})
+	}
+
+	/// Forget the callers that went silent: call it when [`poll_timeout`](Self::poll_timeout) says, and
+	/// as often besides as is convenient.
+	pub fn handle_timeout(&mut self, now: Instant) {
+		let now = self.advance(now);
+		while self.next_deadline().is_some_and(|wake| wake <= now)
+			&& let Some((_, from)) = self.deadlines.pop_first()
+		{
+			// Arms the address again, past `now`, if it still holds a caller.
+			self.expire(from, now);
+		}
+	}
+
+	/// When to call [`handle_timeout`](Self::handle_timeout) if nothing happens sooner, or `None` while
+	/// no caller is remembered. It is due at once while a datagram waits to be sent.
+	#[must_use]
+	pub fn poll_timeout(&self) -> Option<Instant> {
+		if !self.replies.is_empty() {
+			return Some(self.now);
+		}
+		// A caller heard from since its deadline was set wakes the driver once at the old one, which
+		// moves it.
+		self.next_deadline().map(|at| at.max(self.now))
+	}
+
+	/// The counters so far.
+	///
+	/// They count the listener's own answers. A connection it accepted counts as
+	/// [opened](ListenerStatistics::cx_opened) and never as
+	/// [rejected](ListenerStatistics::cx_rejected), even if it is [aborted](Connection::abort) before
+	/// its response leaves, which refuses the caller.
+	pub fn stats(&self) -> ListenerStatistics {
+		self.stats.clone()
+	}
+
+	fn advance(&mut self, now: Instant) -> Instant {
+		self.now = self.now.max(now);
+		self.now
+	}
+
+	/// Count a packet that reached no session and can't start one.
+	fn unsolicited(&mut self) -> Option<ListenerEvent> {
+		self.stats.rx_unsolicited += 1;
+		None
+	}
+
+	/// Queue `reply`, unless too many wait. Returns whether it did.
+	fn reply(&mut self, reply: Reply) -> bool {
+		let room = self.replies.len() < REPLIES;
+		if room {
+			self.replies.push_back(reply);
+		}
+		room
+	}
+
+	fn refuse(&mut self, packet: Packet, remote: SocketAddr, local: Option<IpAddr>) {
+		if self.reply(Reply { packet, remote, local }) {
+			self.stats.cx_rejected += 1;
+		}
+	}
+
+	/// Open a session for the caller at `from` that sent `conclusion`, carrying `shake`, if it echoes a
+	/// cookie, and ask about it unless it wants what this crate can't serve.
+	fn conclude(
+		&mut self,
+		now: Instant,
+		conclusion: Packet,
+		shake: &HandshakeControlInfo,
+		from: SocketAddr,
+		local: Option<IpAddr>,
+	) -> Option<ListenerEvent> {
+		let caller = (shake.socket_id, shake.init_seq_num);
+		let bucket = self.bucket(now);
+		let Some(minted) = [bucket, bucket.saturating_sub(1)]
+			.into_iter()
+			.find(|bucket| self.cookie(from, *bucket, caller) == shake.syn_cookie)
+		else {
+			return self.unsolicited();
+		};
+		// A caller this address already holds, concluding again under another cookie or
+		// once its session ended, is a copy of a handshake already answered. Admit a new
+		// one only if it fits beside them. Forgetting a retired caller early instead would
+		// let a late copy of its conclusion open its session again under the same keys, so
+		// a caller restarting again from the same port waits for the oldest cookie to expire.
+		let slots = self.callers.get(&from).map_or(&[][..], |address| &address.slots);
+		if slots.iter().any(|slot| slot.caller() == caller) || slots.len() >= CALLERS_PER_ADDRESS {
+			return self.unsolicited();
+		}
+		let cookie = shake.syn_cookie;
+		let cookie_expiry = self
+			.start_time
+			.saturating_add(COOKIE_BUCKET.saturating_mul(u32::try_from(minted.saturating_add(2)).unwrap_or(u32::MAX)));
+
+		let local_sockid = self.rng.random();
+		let listen = Listen::concluding(self.settings.clone(), local_sockid, self.rng.fork(), from, cookie);
+		let id = ConnectionId {
+			remote: from,
+			generation: self.next_generation,
+		};
+		// Every session is one the application is asked about, or a caller already refused.
+		let (state, answer) = match listen.handle_packet(now, conclusion) {
+			ListenPacketOutcome::RequestAccess(listen, stream_id) => {
+				let key_size = listen.key_size();
+				let incoming = Incoming {
+					id,
+					local,
+					stream_id,
+					key_size,
 				};
-				assert!(
-					until <= now.saturating_add(2 * COOKIE_BUCKET),
-					"{from}'s caller is kept until {until:?}, past {now:?}'s cookies"
-				);
+				(State::Waiting(listen), Ok(incoming))
+			}
+			ListenPacketOutcome::Reject(refusal) => (State::Refused(Box::new(refusal.clone())), Err(refusal)),
+			ListenPacketOutcome::NotHandled(_) => return self.unsolicited(),
+		};
+		self.next_generation = self
+			.next_generation
+			.checked_add(1)
+			.expect("session generations exhausted");
+
+		let idle = self.settings.peer_idle_timeout;
+		let slot = Slot::Live(Box::new(Session {
+			local_sockid,
+			caller,
+			cookie,
+			cookie_expiry,
+			id,
+			state,
+			last_seen: now,
+		}));
+		let address = self.callers.entry(from).or_insert_with(|| {
+			let wake = slot.deadline(idle);
+			self.deadlines.insert((wake, from));
+			Address {
+				slots: Vec::with_capacity(CALLERS_PER_ADDRESS),
+				wake,
+			}
+		});
+		address.slots.push(slot);
+		address.arm(from, now, idle, &mut self.deadlines);
+
+		match answer {
+			Ok(incoming) => {
+				self.stats.cx_inbound += 1;
+				Some(ListenerEvent::Incoming(incoming))
+			}
+			Err(refusal) => {
+				self.remember_refusal(id, now);
+				self.refuse(refusal, from, local);
+				None
 			}
 		}
 	}
 
-	/// Panics unless every remembered address has exactly one deadline, no later than any of its
-	/// callers', and no other address has one.
-	#[cfg(any(test, feature = "fuzz"))]
-	fn assert_armed(&self) {
-		assert_eq!(
-			self.deadlines.len(),
-			self.callers.len(),
-			"a deadline for each address held"
-		);
-		for (from, address) in &self.callers {
-			assert!(
-				self.deadlines.contains(&(address.wake, *from)),
-				"{from} has no deadline at {:?}",
-				address.wake
-			);
-			for slot in &address.slots {
-				let deadline = slot.deadline(self.settings.peer_idle_timeout);
-				assert!(
-					address.wake <= deadline,
-					"{from} is checked at {:?}, after {deadline:?}",
-					address.wake
-				);
+	/// The session `id` and its handshake, if it still waits for an answer, which the caller gives it.
+	fn waiting(&mut self, id: ConnectionId, now: Instant) -> Option<(&mut Session, Listen<AccessControlWait>)> {
+		self.expire(id.remote, now);
+		let slots = &mut self.callers.get_mut(&id.remote)?.slots;
+		let session = slots.iter_mut().find_map(|slot| match slot {
+			Slot::Live(session) if session.id == id => Some(&mut **session),
+			_ => None,
+		})?;
+		match std::mem::replace(&mut session.state, State::Open) {
+			State::Waiting(listen) => Some((session, *listen)),
+			state => {
+				session.state = state;
+				None
 			}
 		}
-	}
-
-	/// When the listener next needs [`Input::Timer`]: a session's peer may have gone idle, a
-	/// retired caller's cookies expire, or statistics are due. A session heard from since its
-	/// deadline was set wakes the driver once at the old one, which moves it.
-	pub fn next_timer(&self, now: Instant) -> Instant {
-		let stats = self.stats_timer.next_instant();
-		self.next_deadline().map_or(stats, |wake| stats.min(wake)).max(now)
 	}
 
 	/// When the listener next checks on a caller it remembers.
@@ -501,19 +616,21 @@ impl MultiplexListener {
 	}
 
 	/// End `from`'s session `id`.
-	fn remove_session(&mut self, id: SessionId, now: Instant) {
-		self.retain(id.0, now, |slot| slot.generation() != id.1 || slot.end(now));
+	fn forget(&mut self, id: ConnectionId, now: Instant) {
+		self.retain(id.remote, now, |slot| {
+			slot.generation() != id.generation || slot.end(now)
+		});
 	}
 
 	/// Remember that `id`'s caller was refused, forgetting the oldest refusal past the limit. That
 	/// turns nobody away: nothing was sent under a refused caller's keys, so one that concludes
 	/// again is only asked about again.
-	fn remember_refusal(&mut self, id: SessionId, now: Instant) {
+	fn remember_refusal(&mut self, id: ConnectionId, now: Instant) {
 		self.refused.push_back(id);
 		if self.refused.len() > self.max_refused
 			&& let Some(oldest) = self.refused.pop_front()
 		{
-			self.retain(oldest.0, now, |slot| slot.generation() != oldest.1);
+			self.retain(oldest.remote, now, |slot| slot.generation() != oldest.generation);
 		}
 	}
 
@@ -529,151 +646,80 @@ impl MultiplexListener {
 		}
 	}
 
-	fn handle_packet_receive_error(&mut self, now: Instant, error: ReceivePacketError) -> Action<'_> {
-		use ReceivePacketError::*;
-		match error {
-			Parse(_) => {
-				// At debug, since anyone can send garbage and would otherwise fill the log.
-				self.debug(now, "packet", &error);
-				self.stats.rx_parse_errors += 1;
+	/// Panics if the listener, just after a timer, keeps a session whose peer has been silent for
+	/// its idle timeout, or remembers an ended caller whose cookies have expired, or one past the
+	/// expiry of any cookie it could replay, or a caller twice, or more callers at an address
+	/// than [`CALLERS_PER_ADDRESS`], or a refused caller that isn't one of the last
+	/// `max_refused`. Those bound this memory by the callers the driver accepts or leaves
+	/// waiting, however many conclude.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		let now = self.now;
+		self.assert_armed();
+		assert!(self.refused.len() <= self.max_refused, "remembers too many refusals");
+		let refused: std::collections::HashSet<_> = self.refused.iter().collect();
+		for (from, Address { slots, .. }) in &self.callers {
+			assert!(
+				(1..=CALLERS_PER_ADDRESS).contains(&slots.len()),
+				"{from} remembers {} callers",
+				slots.len()
+			);
+			for (i, slot) in slots.iter().enumerate() {
+				assert!(
+					slots[..i].iter().all(|earlier| earlier.caller() != slot.caller()),
+					"{from} remembers {:?} twice",
+					slot.caller()
+				);
+				let until = match slot {
+					Slot::Live(session) => {
+						assert!(
+							!matches!(session.state, State::Refused(_)) || refused.contains(&session.id),
+							"{from}'s refusal is never forgotten"
+						);
+						assert!(
+							session.last_seen <= now && now < slot.deadline(self.settings.peer_idle_timeout),
+							"{from}'s session outlived its idle timeout, last seen at {:?}",
+							session.last_seen
+						);
+						session.cookie_expiry
+					}
+					Slot::Retired { until, .. } => {
+						assert!(now < *until, "a retired caller outlived its cookies at {until:?}");
+						*until
+					}
+				};
+				assert!(
+					until <= now.saturating_add(2 * COOKIE_BUCKET),
+					"{from}'s caller is kept until {until:?}, past {now:?}'s cookies"
+				);
 			}
-			Io(_) => {
-				self.warn(now, "packet", &error);
-				self.stats.rx_io_errors += 1;
-			}
-		}
-
-		Action::WaitForInput
-	}
-
-	fn session(&mut self, id: SessionId, now: Instant) -> Option<&mut Session> {
-		self.expire(id.0, now);
-		self.callers
-			.get_mut(&id.0)?
-			.slots
-			.iter_mut()
-			.find_map(|slot| match slot {
-				Slot::Live(session) if session.id == id => Some(&mut **session),
-				_ => None,
-			})
-	}
-
-	fn handle_access_control_response(
-		&mut self,
-		now: Instant,
-		session_id: SessionId,
-		response: AccessControlResponse,
-	) -> Action<'static> {
-		match self.session(session_id, now) {
-			Some(session) => {
-				let asked = session.state.is_pending();
-				let mut action = session.state.handle_access_control_response(now, session_id, response);
-				match &mut action {
-					Action::OpenConnection(_, opened) => opened.1.settings.peer_last_seen = session.last_seen,
-					Action::RejectConnection(..) if asked => self.remember_refusal(session_id, now),
-					_ => {}
-				}
-				action
-			}
-			None => Action::WaitForInput,
-		}
-	}
-
-	/// End every session whose peer is gone: one silent this long is, whatever state its session is
-	/// in. An open connection closes itself on the same timeout.
-	fn expire_due(&mut self, now: Instant) {
-		while self.next_deadline().is_some_and(|wake| wake <= now)
-			&& let Some((_, from)) = self.deadlines.pop_first()
-		{
-			// Arms the address again, past `now`, if it still holds a caller.
-			self.expire(from, now);
 		}
 	}
 
-	fn handle_timer(&mut self, now: Instant) -> Action<'_> {
-		self.expire_due(now);
-		if self.stats_timer.check_expired(now).is_some() {
-			Action::UpdateStatistics(&self.stats)
-		} else {
-			Action::WaitForInput
-		}
-	}
-
-	fn handle_success(&mut self, now: Instant, result_of: ResultOf) -> Action<'_> {
-		use ResultOf::*;
-		match result_of {
-			SendPacket(_) => {
-				self.stats.tx_packets += 1;
-			}
-			RequestAccess(_) => {
-				self.stats.cx_inbound += 1;
-			}
-			// The session stays, answering a retried conclusion with the same refusal, until
-			// its caller goes silent or newer refusals push it out.
-			RejectConnection(_) => {
-				self.stats.cx_rejected += 1;
-			}
-			OpenConnection(id) => {
-				if let Some(session) = self.session(id, now)
-					&& matches!(session.state, SessionState::Opening)
-				{
-					session.state = SessionState::Open;
-					self.stats.cx_opened += 1;
-				}
-			}
-			DelegatePacket(_) => {
-				self.stats.delegated_packets += 1;
-			}
-			DropConnection(session_id) => {
-				self.stats.cx_dropped += 1;
-				self.remove_session(session_id, now);
-			}
-			UpdateStatistics => {}
-		}
-		Action::WaitForInput
-	}
-
-	fn handle_failure(&mut self, now: Instant, result_of: ResultOf) -> Action<'_> {
-		self.warn(now, "failure", &result_of);
-
-		use ResultOf::*;
-		match result_of {
-			RequestAccess(id) => {
-				if self.session(id, now).is_some_and(|s| s.state.is_pending()) {
-					self.remove_session(id, now);
-				}
-				Action::WaitForInput
-			}
-			OpenConnection(id) => {
-				if let Some(session) = self.session(id, now)
-					&& matches!(session.state, SessionState::Opening)
-				{
-					session.state = SessionState::Dropping;
-					return Action::DropConnection(id);
-				}
-				Action::WaitForInput
-			}
-			DelegatePacket(id) if self.session(id, now).is_some() => Action::DropConnection(id),
-			_ => Action::WaitForInput,
-		}
-	}
-
-	fn debug(&self, now: Instant, tag: &str, detail: &impl Debug) {
-		tracing::debug!(
-			elapsed = ?TimeSpan::from_interval(self.start_time, now),
-			local = self.local_address.map(tracing::field::display),
-			reason = tag,
-			"{detail:?}"
+	/// Panics unless every remembered address has exactly one deadline, no later than any of its
+	/// callers', and no other address has one.
+	#[cfg(any(test, feature = "fuzz"))]
+	fn assert_armed(&self) {
+		assert_eq!(
+			self.deadlines.len(),
+			self.callers.len(),
+			"a deadline for each address held"
 		);
-	}
-
-	fn warn(&self, now: Instant, tag: &str, detail: &impl Debug) {
-		tracing::warn!(
-			elapsed = ?TimeSpan::from_interval(self.start_time, now),
-			local = self.local_address.map(tracing::field::display),
-			reason = tag,
-			"{detail:?}"
-		);
+		for (from, address) in &self.callers {
+			assert!(
+				self.deadlines.contains(&(address.wake, *from)),
+				"{from} has no deadline at {:?}",
+				address.wake
+			);
+			for slot in &address.slots {
+				let deadline = slot.deadline(self.settings.peer_idle_timeout);
+				assert!(
+					address.wake <= deadline,
+					"{from} is checked at {:?}, after {deadline:?}",
+					address.wake
+				);
+			}
+		}
 	}
 }
 

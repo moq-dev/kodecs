@@ -40,7 +40,7 @@ fn connection_sessions_rotate_keys() {
 		}
 		let keys = keys(&media);
 		assert!(keys.len() > 4, "flags {flags:#x} sent media under {keys:?}");
-		let stats = run.connection.statistics();
+		let stats = run.connection.stats(run.now);
 		assert_eq!(stats.rx_decrypt_errors, 0, "flags {flags:#x}");
 		if flags & RECEIVE != 0 {
 			assert!(stats.rx_decrypted_data > 100, "flags {flags:#x}: {stats:?}");
@@ -54,18 +54,18 @@ fn connection_sessions_rotate_keys() {
 fn caller_sessions_connect() {
 	for (flags, listener) in CALLER_SESSIONS {
 		let data = caller_session(flags, listener);
-		let (mut run, _) = CallerRun::new(flags);
+		let (mut caller, _) = CallerRun::new(flags);
 		let mut media = Vec::new();
 		for record in records(&data[1..]) {
-			media.extend(run.step(&record));
+			media.extend(caller.step(&record));
 			media.extend(Packet::parse(&mut &record.bytes[..], false));
 		}
 		// A listener with a passphrase refuses a caller without one.
 		let refused = listener.is_some() && encryption(flags).is_none();
-		match &run.dial {
-			Dial::Ended if refused => {}
-			Dial::Connected(connected) if !refused => {
-				let stats = connected.connection.statistics();
+		match caller.phase {
+			Phase::Ended if refused => {}
+			Phase::Connected if !refused => {
+				let stats = caller.run.connection.stats(caller.run.now);
 				assert_eq!(stats.rx_decrypt_errors, 0, "flags {flags:#x}");
 				let keys = keys(&media);
 				match listener {
@@ -87,11 +87,11 @@ fn caller_sessions_connect() {
 fn caller_connects_to_libsrt() {
 	let (_, capture) = CAPTURES[0];
 	let data = capture_side(ADAPT, capture, 1);
-	let (mut run, _) = CallerRun::new(ADAPT);
+	let (mut caller, _) = CallerRun::new(ADAPT);
 	for record in records(&data[1..]) {
-		run.step(&record);
+		caller.step(&record);
 	}
-	assert!(matches!(run.dial, Dial::Connected(_)));
+	assert_eq!(caller.phase, Phase::Connected);
 }
 
 /// Replay the inputs committed under `fuzz/regressions/`, so a bug the fuzzer found stays
@@ -110,70 +110,55 @@ fn regressions() {
 		let entries = std::fs::read_dir(&dir).expect("could not read the regression directory");
 		for entry in entries {
 			let path = entry.expect("could not read the regression directory").path();
-			let mut data = std::fs::read(&path).expect("could not read a regression input");
+			let data = std::fs::read(&path).expect("could not read a regression input");
 			target(&data);
-			if name == "srt_listener" {
-				data[0] ^= ACCEPT;
-				target(&data);
-			}
 		}
 	}
 }
 
+/// A caller restarting from its address gets a connection beside its first, and removing that one
+/// leaves the second.
 #[test]
 fn restart_keeps_both_connections() {
 	let now = start();
-	let mut listener = MultiplexListener::new(now, server(), ConnInitSettings::default(), &mut seeded());
-	let mut driver = Driver::default();
-	let mut send = |driver: &mut Driver, packet| {
-		handle(
-			&mut listener,
-			driver,
-			now,
-			Input::Packet(Ok((packet, peer()))),
-			&mut Vec::new(),
-		);
-	};
+	let mut server = Server::new(None);
 	// Replay the plain induction and conclusion with two different caller socket IDs.
 	let sockets = [1u32, 2].map(|caller| {
 		for record in records(CAPTURES[0].1).filter(|r| r.port == 0).take(2) {
 			let mut bytes = record.bytes.to_vec();
 			bytes[40..44].copy_from_slice(&caller.to_be_bytes());
-			adapt(&mut bytes, None, driver.peers.get(&peer()).and_then(|p| p.cookie));
-			send(&mut driver, Packet::parse(&mut &bytes[..], false).unwrap());
+			adapt(&mut bytes, None, server.peers.get(&peer()).and_then(|p| p.cookie));
+			server.handle(now, peer(), &bytes, 0);
+			server.drive(now);
 		}
-		driver.peers[&peer()].socket.unwrap()
+		server.peers[&peer()].socket.unwrap()
 	});
 	assert_ne!(sockets[0], sockets[1]);
-	for dest_sockid in sockets {
-		let packet = Packet::Control(ControlPacket {
-			timestamp: TimeStamp::from_micros(0),
-			dest_sockid,
-			control_type: ControlTypes::KeepAlive,
-		});
-		send(&mut driver, packet);
-	}
-	assert_eq!(driver.connections.len(), 2);
-	for connection in driver.connections.values() {
-		assert_eq!(connection.statistics().rx_all_packets, 1);
-	}
+	let greet = |server: &mut Server| {
+		for dest_sockid in sockets {
+			let packet = Packet::Control(ControlPacket {
+				timestamp: TimeStamp::from_micros(0),
+				dest_sockid,
+				control_type: ControlTypes::KeepAlive,
+			});
+			server.handle(now, peer(), &serialize(&packet), 0);
+		}
+	};
+	greet(&mut server);
+	let heard = |server: &Server| {
+		sockets.map(|socket| {
+			let mut connections = server.connections.values();
+			let connection = connections.find(|c| c.engine().settings().local_sockid == socket);
+			connection.map(|connection| connection.stats(now).rx_all_packets)
+		})
+	};
+	assert_eq!(heard(&server), [Some(1), Some(1)]);
 
-	// A failed delivery tells the listener to drop just the first session.
-	let (&first, _) = driver
-		.connections
-		.iter()
-		.find(|(_, c)| c.settings().local_sockid == sockets[0])
-		.unwrap();
-	handle(
-		&mut listener,
-		&mut driver,
-		now,
-		Input::Failure(crate::listener::ResultOf::DelegatePacket(first)),
-		&mut Vec::new(),
-	);
-	assert_eq!(driver.connections.len(), 1);
-	assert_eq!(
-		driver.connections.values().next().unwrap().settings().local_sockid,
-		sockets[1]
-	);
+	let first = |connection: &Connection| connection.engine().settings().local_sockid == sockets[0];
+	let id = *server.connections.iter().find(|(_, c)| first(c)).unwrap().0;
+	server.connections.remove(&id);
+	server.listener.remove(id);
+	greet(&mut server);
+	assert_eq!(heard(&server), [None, Some(2)]);
+	assert_eq!(server.listener.stats().rx_unsolicited, 1);
 }

@@ -1,8 +1,8 @@
-use std::{cmp::max, time::Duration};
+use std::time::Duration;
 
 use crate::Instant;
 
-use crate::options::{ByteCount, DataRate, LiveBandwidthMode, PacketCount, PacketPeriod, PacketRate, Percent};
+use crate::options::{ByteCount, DataRate, PacketCount, PacketRate};
 
 #[derive(Debug, Default)]
 pub(super) struct RateEstimate {
@@ -71,24 +71,16 @@ impl InputRateEstimation {
 	}
 }
 
-#[derive(Debug)]
+/// Paces the sender at libsrt's default ceiling, one gigabit per second.
+#[derive(Debug, Default)]
 pub(super) struct SenderCongestionControl {
 	next: Option<Instant>,
 	estimation: InputRateEstimation,
-	bandwidth_mode: LiveBandwidthMode,
 }
 
 // https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-00#section-5.1.2
 impl SenderCongestionControl {
 	const GIGABIT: DataRate = DataRate(1_000_000_000 / 8);
-
-	pub(super) fn new(bandwidth_mode: LiveBandwidthMode) -> Self {
-		Self {
-			next: None,
-			estimation: InputRateEstimation::default(),
-			bandwidth_mode,
-		}
-	}
 
 	pub(super) fn on_input(&mut self, now: Instant, packets: PacketCount, bytes: ByteCount) -> Option<Duration> {
 		const PERIOD: Duration = Duration::from_millis(100);
@@ -109,7 +101,7 @@ impl SenderCongestionControl {
 				let data_rate = estimate.bytes.mean;
 				let packet_rate = estimate.packets.mean;
 
-				Some(self.calculate_snd_period(PacketRate(packet_rate), DataRate(data_rate)))
+				Some(Self::calculate_snd_period(PacketRate(packet_rate), DataRate(data_rate)))
 			}
 		};
 
@@ -118,22 +110,10 @@ impl SenderCongestionControl {
 		result
 	}
 
-	fn calculate_max_data_rate(&self, actual_data_rate: DataRate) -> DataRate {
-		use LiveBandwidthMode::*;
-		match self.bandwidth_mode {
-			Input { rate, overhead } => rate * (overhead + Percent(100)),
-			Max(max) => max,
-			Unlimited => Self::GIGABIT,
-			Estimated { overhead, expected } => max(expected, actual_data_rate) * (overhead + Percent(100)),
-		}
-	}
-
 	// from https://github.com/Haivision/srt/blob/580d8992c20ba4ff48d58b29fddf5fd5e7037f9d/srtcore/congctl.cpp#L166-L166
-	fn calculate_snd_period(&self, packet_rate: PacketRate, data_rate: DataRate) -> Duration {
-		let max_data_rate = self.calculate_max_data_rate(data_rate);
+	fn calculate_snd_period(packet_rate: PacketRate, data_rate: DataRate) -> Duration {
 		if packet_rate > PacketRate(0)
-			&& max_data_rate > DataRate(0)
-			&& let Some(period) = PacketPeriod::try_from(max_data_rate, data_rate / packet_rate)
+			&& let Some(period) = Self::GIGABIT.period(data_rate / packet_rate)
 		{
 			return period;
 		}
@@ -142,133 +122,4 @@ impl SenderCongestionControl {
 }
 
 #[cfg(test)]
-mod sender_congestion_control {
-	use super::*;
-
-	#[test]
-	fn data_rate_unlimited() {
-		let data_rate = LiveBandwidthMode::Unlimited;
-
-		let ms = Duration::from_millis;
-		let start = Instant::ZERO;
-		let mut control = SenderCongestionControl::new(data_rate);
-
-		// initialize statistics
-		control.on_input(start, PacketCount(0), ByteCount(0));
-
-		for n in 1..100 {
-			control.on_input(start.saturating_add(ms(n)), PacketCount(2), ByteCount(2_000));
-		}
-		let snd_period = control.on_input(start.saturating_add(ms(1001)), PacketCount(0), ByteCount(0));
-
-		assert_eq!(snd_period, Some(Duration::from_micros(8)));
-	}
-
-	#[test]
-	fn data_rate_fixed() {
-		let fixed_rate = 1_000_000;
-		let fixed_overhead = 100;
-		let data_rate = LiveBandwidthMode::Input {
-			rate: DataRate(fixed_rate),
-			overhead: Percent(fixed_overhead),
-		};
-		let expected_data_rate = (fixed_overhead + 100) * fixed_rate / 100;
-		let mean_packet_size = 100_000;
-
-		let micros = Duration::from_micros;
-		let start = Instant::ZERO;
-		let mut control = SenderCongestionControl::new(data_rate);
-
-		// initialize statistics
-		assert_eq!(control.on_input(start, PacketCount(0), ByteCount(0)), None);
-		assert_eq!(
-			control.on_input(start, PacketCount(1), ByteCount(mean_packet_size)),
-			None
-		);
-		let snd_period = control.on_input(start.saturating_add(micros(100_000)), PacketCount(0), ByteCount(0));
-
-		let expected_snd_period = mean_packet_size * 10 * 100_000 / expected_data_rate;
-
-		assert_eq!(snd_period, Some(micros(expected_snd_period)));
-	}
-
-	#[test]
-	fn data_rate_max() {
-		let max_data_rate = 10_000_000;
-		let data_rate = LiveBandwidthMode::Max(DataRate(max_data_rate));
-		let expected_data_rate = max_data_rate;
-		let mean_packet_size = 100_000;
-
-		let micros = Duration::from_micros;
-		let start = Instant::ZERO;
-		let mut control = SenderCongestionControl::new(data_rate);
-
-		// initialize statistics
-		assert_eq!(control.on_input(start, PacketCount(0), ByteCount(0)), None);
-		assert_eq!(
-			control.on_input(start, PacketCount(1), ByteCount(mean_packet_size)),
-			None
-		);
-		let snd_period = control.on_input(start.saturating_add(micros(100_000)), PacketCount(0), ByteCount(0));
-
-		let expected_snd_period = (mean_packet_size * 10 * 100_000) / expected_data_rate;
-
-		assert_eq!(snd_period, Some(micros(expected_snd_period)));
-	}
-
-	#[test]
-	fn data_rate_auto() {
-		let auto_overhead = 5;
-		let data_rate = LiveBandwidthMode::Estimated {
-			expected: DataRate(1_000_000),
-			overhead: Percent(auto_overhead),
-		};
-		let expected_data_rate = ((100 + auto_overhead) * 10 * 100_000) / 100;
-		let mean_packet_size = 100_000;
-
-		let micros = Duration::from_micros;
-		let start = Instant::ZERO;
-		let mut control = SenderCongestionControl::new(data_rate);
-
-		// initialize statistics
-		assert_eq!(control.on_input(start, PacketCount(0), ByteCount(0)), None);
-		assert_eq!(
-			control.on_input(start, PacketCount(1), ByteCount(mean_packet_size)),
-			None
-		);
-		let snd_period = control.on_input(start.saturating_add(micros(100_000)), PacketCount(0), ByteCount(0));
-
-		let expected_snd_period = mean_packet_size * 10 * 100_000 / expected_data_rate;
-
-		assert_eq!(snd_period, Some(micros(expected_snd_period)));
-	}
-
-	#[test]
-	fn data_rate_auto_floor() {
-		let auto_overhead = 5;
-		let data_rate = LiveBandwidthMode::Estimated {
-			expected: DataRate(1_000_000),
-			overhead: Percent(auto_overhead),
-		};
-		let expected_data_rate = ((100 + auto_overhead) * 10 * 100_000) / 100;
-		let mean_packet_size = 100_000;
-
-		let micros = Duration::from_micros;
-		let start = Instant::ZERO;
-		let mut control = SenderCongestionControl::new(data_rate);
-
-		// initialize statistics
-		assert_eq!(control.on_input(start, PacketCount(0), ByteCount(0)), None);
-		assert_eq!(
-			control.on_input(start, PacketCount(1), ByteCount(mean_packet_size)),
-			None
-		);
-
-		// if the actual data rate drops below the expected floor, don't increase the SND period
-		let snd_period = control.on_input(start.saturating_add(micros(500_000)), PacketCount(0), ByteCount(0));
-
-		let expected_snd_period = mean_packet_size * 10 * 100_000 / expected_data_rate;
-
-		assert_eq!(snd_period, Some(micros(expected_snd_period)));
-	}
-}
+mod test;

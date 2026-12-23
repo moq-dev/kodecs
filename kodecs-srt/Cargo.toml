@@ -60,6 +60,11 @@ name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["fuzz"]
 
+# Changes this side's keys every few hundred packets, which only the `fuzz` feature lets it ask for.
+[[test]]
+name = "interop"
+required-features = ["fuzz"]
+
 [[bench]]
 name = "connection"
 harness = false

@@ -1,7 +1,8 @@
 use super::*;
+use crate::options::{self, KeySize, Passphrase};
 
-fn key_settings() -> KeySettings {
-	KeySettings {
+fn encryption() -> options::Encryption {
+	options::Encryption {
 		direction: MediaDirection::Send,
 		key_size: KeySize::AES192,
 		passphrase: Passphrase::try_from("1234567890".to_string()).unwrap(),
@@ -9,7 +10,7 @@ fn key_settings() -> KeySettings {
 }
 
 fn new_settings() -> CipherSettings {
-	CipherSettings::new_random(&key_settings(), &Default::default(), &mut crate::rng::test_rng())
+	CipherSettings::new_random(&encryption(), &Default::default(), &mut crate::rng::test_rng())
 }
 
 fn data_packet(encryption: DataEncryption, payload: &str) -> DataPacket {
@@ -37,7 +38,7 @@ fn round_trip() {
 	let settings = new_settings();
 	let original_packet = data_packet(DataEncryption::None, "test round_trip");
 
-	let decryption = Decryption::new(Some(settings.peer(&key_settings())));
+	let decryption = Decryption::new(Some(settings.peer(&encryption())));
 	let mut encryption = Encryption::new(Some(settings));
 	let mut encrypted_packet = original_packet.clone();
 	let key_material = encryption
@@ -95,7 +96,7 @@ fn a_key_covers_less_than_one_sequence_space_including_unsent_packets() {
 #[test]
 fn payloads_are_encrypted_in_place_when_unshared() {
 	let settings = new_settings();
-	let decryption = Decryption::new(Some(settings.peer(&key_settings())));
+	let decryption = Decryption::new(Some(settings.peer(&encryption())));
 	let mut encryption = Encryption::new(Some(settings));
 
 	let mut packet = data_packet(DataEncryption::None, "unshared payload");

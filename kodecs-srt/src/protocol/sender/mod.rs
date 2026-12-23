@@ -11,6 +11,7 @@ use crate::Instant;
 use bytes::Bytes;
 
 use crate::{
+	Reason,
 	connection::{ConnectionSettings, ConnectionStatus},
 	options::*,
 	packet::*,
@@ -42,7 +43,7 @@ impl Sender {
 			latest_origin: None,
 			encapsulation: Encapsulation::new(settings),
 			send_buffer: SendBuffer::new(settings, cipher),
-			congestion_control: SenderCongestionControl::new(settings.bandwidth.clone()),
+			congestion_control: SenderCongestionControl::default(),
 		}
 	}
 
@@ -86,7 +87,7 @@ impl Sender {
 		u64::try_from(self.send_buffer.len_bytes()).unwrap()
 	}
 
-	#[cfg(test)]
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn stream_keys(&self) -> Option<&crate::protocol::encryption::stream::StreamEncryptionKeys> {
 		self.send_buffer.encryption.stream_keys()
 	}
@@ -225,7 +226,7 @@ impl<'a> SenderContext<'a> {
 			match action {
 				Close => {
 					self.output.shutdown(now);
-					self.status.close();
+					self.status.close(Reason::Protocol);
 					break;
 				}
 				Send(d, km) => {

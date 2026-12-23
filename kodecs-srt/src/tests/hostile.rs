@@ -8,15 +8,14 @@ use std::{net::SocketAddr, time::Duration};
 use bytes::Bytes;
 use proptest::prelude::*;
 
+use super::peer::transmit;
 use crate::{
-	Config, Listener, ListenerEvent, Received,
-	connection::DuplexConnection,
-	fuzz::{key_settings, open_connection, start},
-	listener::{AccessControlResponse, Action, Input, MultiplexListener},
+	Config, Connection, Listener, ListenerEvent, MediaDirection, Received,
+	fuzz::{keys, open_connection, seeded, start},
 	packet::{
 		ControlPacket, ControlTypes, KeyingMaterialMessage, Packet, SeqNumber, SocketId, SrtControlPacket, TimeStamp,
 	},
-	settings::{CipherSettings, ConnInitSettings, MediaDirection},
+	settings::CipherSettings,
 };
 
 /// A datagram: arbitrary bytes, or a control header of a chosen type before arbitrary bytes.
@@ -90,12 +89,10 @@ fn peer() -> SocketAddr {
 	([127, 0, 0, 1], 9000).into()
 }
 
-/// A connection that sent data, encrypted or not.
-fn connection(encrypted: bool) -> DuplexConnection {
-	DuplexConnection::new(open_connection(
-		encrypted.then_some(MediaDirection::Send),
-		SeqNumber::new_truncate(1000),
-	))
+/// A connection that can send data, encrypted or not.
+fn connection(encrypted: bool) -> Connection {
+	let opened = open_connection(encrypted.then_some(MediaDirection::Send), SeqNumber::new_truncate(1000));
+	Connection::opened(start(), None, opened)
 }
 
 proptest! {
@@ -106,7 +103,7 @@ proptest! {
 		let _ = Packet::parse(&mut &datagram[..], ipv6);
 	}
 
-	/// An open connection that sent data takes any packets at any spacing.
+	/// An open connection that sent data takes any datagrams at any spacing.
 	#[test]
 	fn a_connection_never_panics(
 		datagrams in proptest::collection::vec((datagram(), 0u64..300_000), 1..40),
@@ -115,16 +112,15 @@ proptest! {
 		let mut connection = connection(encrypted);
 		let mut now = start();
 		for i in 0..20u8 {
-			connection.handle_data_input(now, Some((now, Bytes::from(vec![i; 1316]))));
+			connection.send(now, now, Bytes::from(vec![i; 1316])).unwrap();
 		}
 		for (datagram, gap) in datagrams {
 			now = now.saturating_add(Duration::from_micros(gap));
-			if let Ok(packet) = Packet::parse(&mut &datagram[..], false) {
-				connection.handle_packet_input(now, Ok((packet, peer())));
-			}
-			connection.check_timers(now);
-			while connection.next_packet(now).is_some() {}
-			while connection.next_data(now).is_some() {}
+			connection.handle(now, Received::new(peer(), None, &datagram[..]));
+			connection.handle_timeout(now);
+			while transmit(&mut connection, now).is_some() {}
+			while connection.poll_recv(now).is_some() {}
+			while connection.poll_event().is_some() {}
 		}
 	}
 
@@ -138,52 +134,38 @@ proptest! {
 			let Ok(km) = KeyingMaterialMessage::parse(&mut &bytes[..]) else {
 				continue;
 			};
-			let _ = CipherSettings::new(&key_settings(), &Default::default(), &km, &mut crate::rng::test_rng());
+			let _ = CipherSettings::new(&keys(MediaDirection::Receive), &Default::default(), &km, &mut crate::rng::test_rng());
 			for packet in [SrtControlPacket::KeyRefreshRequest(Box::new(km.clone())), SrtControlPacket::KeyRefreshResponse(Box::new(km))] {
 				let packet = Packet::Control(ControlPacket {
 					timestamp: TimeStamp::from_micros(0),
 					dest_sockid: SocketId(2),
 					control_type: ControlTypes::Srt(packet),
 				});
-				connection.handle_packet_input(now, Ok((packet, peer())));
+				let mut datagram = Vec::new();
+				packet.serialize(&mut datagram);
+				connection.handle(now, Received::new(peer(), None, &datagram[..]));
 			}
-			while connection.next_packet(now).is_some() {}
+			while transmit(&mut connection, now).is_some() {}
 		}
 	}
 
-	/// Both listeners take any packets from any of a few addresses, accepting what asks, with or
+	/// A listener takes any datagrams from any of a few addresses, accepting what asks, with or
 	/// without a passphrase.
 	#[test]
 	fn a_listener_never_panics(
 		datagrams in proptest::collection::vec((datagram(), 0u16..4, 0u64..3_000_000), 1..40),
 		passphrase: bool,
 	) {
-		let settings = ConnInitSettings {
-			key_settings: passphrase.then(key_settings),
-			..ConnInitSettings::default()
-		};
-		let mut listener = MultiplexListener::new(start(), "127.0.0.1:9001".parse().unwrap(), settings, &mut crate::fuzz::seeded());
-		let mut accepting = Listener::new(start(), &Config::default(), &mut crate::fuzz::seeded());
+		let mut listener = Listener::new(start(), &Config::default(), &mut seeded());
 		let mut now = start();
 		for (datagram, port, gap) in datagrams {
 			now = now.saturating_add(Duration::from_micros(gap));
 			let received = Received::new(([127, 0, 0, 1], 9000 + port).into(), None, &datagram[..]);
-			if let Some(ListenerEvent::Incoming(incoming)) = accepting.handle(now, received) {
-				let _ = accepting.accept(now, incoming, passphrase.then(key_settings));
+			if let Some(ListenerEvent::Incoming(incoming)) = listener.handle(now, received) {
+				let _ = listener.accept(now, incoming, passphrase.then(|| keys(MediaDirection::Receive)));
 			}
-			accepting.handle_timeout(now);
-			while accepting.poll_transmit(&mut Vec::new()).is_some() {}
-			let Ok(packet) = Packet::parse(&mut &datagram[..], false) else {
-				continue;
-			};
-			let mut input = Input::Packet(Ok((packet, ([127, 0, 0, 1], 9000 + port).into())));
-			loop {
-				input = match listener.handle_input(now, input) {
-					Action::RequestAccess(id, _) => Input::AccessResponse(Some((id, AccessControlResponse::Accepted(None)))),
-					_ => break,
-				};
-			}
-			let _ = listener.handle_input(now, Input::Timer);
+			listener.handle_timeout(now);
+			while listener.poll_transmit(&mut Vec::new()).is_some() {}
 		}
 	}
 }

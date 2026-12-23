@@ -241,7 +241,7 @@ fn raw_handshake_srt() {
 				info: HandshakeVsInfo::V5(HsV5Info {
 					key_size: KeySize::Unspecified,
 					ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
-						version: SrtVersion::new(1, 3, 1),
+						version: SrtVersion::parse(0x01_03_01),
 						flags: SrtShakeFlags::TSBPDSND
 							| SrtShakeFlags::TSBPDRCV
 							| SrtShakeFlags::HAICRYPT
@@ -288,7 +288,7 @@ fn raw_handshake_sid() {
 					key_size: KeySize::Unspecified,
 					ext_km: None,
 					ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
-						version: SrtVersion::new(1, 4, 1),
+						version: SrtVersion::parse(0x01_04_01),
 						flags: SrtShakeFlags::TSBPDSND
 							| SrtShakeFlags::TSBPDRCV
 							| SrtShakeFlags::HAICRYPT
@@ -335,7 +335,7 @@ fn raw_handshake_crypto() {
 				info: HandshakeVsInfo::V5(HsV5Info {
 					key_size: KeySize::Unspecified,
 					ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
-						version: SrtVersion::new(1, 3, 1),
+						version: SrtVersion::parse(0x01_03_01),
 						flags: SrtShakeFlags::TSBPDSND
 							| SrtShakeFlags::TSBPDRCV
 							| SrtShakeFlags::HAICRYPT
@@ -422,7 +422,7 @@ fn test_unordered_hs_extensions() {
 			info: HandshakeVsInfo::V5(HsV5Info {
 				key_size: KeySize::AES256,
 				ext_hs: Some(SrtControlPacket::HandshakeRequest(SrtHandshake {
-					version: SrtVersion::new(1, 4, 2),
+					version: SrtVersion::parse(0x01_04_02),
 					flags: SrtShakeFlags::TSBPDSND
 						| SrtShakeFlags::TSBPDRCV
 						| SrtShakeFlags::HAICRYPT

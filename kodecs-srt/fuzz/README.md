@@ -36,9 +36,8 @@ units of 100µs (u16, big-endian), a length (u16, big-endian), and the datagram:
   refuses odd-numbered retransmissions), the initial sequence number (u32, big-endian), and
   how many payloads the connection submits before each record. A port other than 0 sends
   from a stranger's address.
-- `srt_listener`: flags (bit 0 gives the listener a passphrase, bit 1 adapts, bit 2 drives a
-  `Listener` instead of the `MultiplexListener` it replaces). The port's low two bits pick one of
-  four peer addresses, and with a `Listener`, the next two how its driver answers a new caller:
+- `srt_listener`: flags (bit 0 gives the listener a passphrase, bit 1 adapts). The port's low two
+  bits pick one of four peer addresses, and the next two how the driver answers a new caller:
   accept, reject, ignore, or drop.
 - `srt_caller`: flags (bit 0 gives the caller a passphrase, bit 1 adapts, bit 2 receives
   the media, bit 3 refuses odd-numbered retransmissions). A port of 0 is the listener it
@@ -62,11 +61,11 @@ number wrap.
 
 ## What the targets assert
 
-Nothing panics. After each record, a connection's send and receive buffers stay within
+Nothing panics, and nothing due is still due once done. After each record, a connection's send and receive buffers stay within
 their capacity, hold consecutive sequence numbers, and acknowledge and retransmit only
 packets they hold, and it sends media only under the keys of its direction. Once a timer
 fires, the listener keeps no session whose peer has gone idle, and remembers no ended caller
-whose cookies have expired nor more than two callers at an address. A `Listener` answers only
+whose cookies have expired nor more than two callers at an address. The listener answers only
 the address a datagram came from, and hands out packets only for connections not yet removed. A
 caller moves on only
 for the listener it dials and, whatever else arrives, retransmits its induction unchanged

@@ -1,22 +1,18 @@
-//! Replays every bounded history of a real [`MultiplexListener`] or [`Listener`] and the [`Connect`]
-//! callers dialing it from one address: inductions, conclusions delivered late, again, or never, a
-//! caller restarting with a new identity, SYN-cookie bucket ticks, the driver's access verdicts in
-//! any order, and the connections it removes.
+//! Replays every bounded history of a real [`Listener`] and the [`Connect`] callers dialing it from
+//! one address: inductions, conclusions delivered late, again, or never, a caller restarting with a
+//! new identity, SYN-cookie bucket ticks, the driver's verdicts in any order, and the connections it
+//! removes.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use klaw::{Disabled, History};
 use rand::{SeedableRng, rngs::StdRng};
 
+use super::*;
 use crate::protocol::pending_connection::connect::{
 	ConclusionStep, ConclusionWait, Connect, InductionStep, InductionWait,
 };
-
-use super::{
-	accept::{AcceptError, ConnectionId, Incoming, Listener, ListenerEvent},
-	*,
-};
-use crate::conn::{Config, Connection, Received};
+use crate::tests::peer::{parse, transmit};
 
 const LISTENER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 2000);
 const CALLER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8765);
@@ -33,8 +29,7 @@ const DEPTH: usize = 7;
 enum Verdict {
 	Accept,
 	Reject,
-	/// The driver drops the request: the old API refuses the caller, and the new one leaves it
-	/// waiting until it goes silent.
+	/// The driver drops the request, which leaves the caller waiting until it expires.
 	Drop,
 	/// The driver has no room for the caller, which can ask again.
 	Ignore,
@@ -75,29 +70,9 @@ struct Caller {
 	dial: Dial,
 }
 
-/// The API a driver runs the listener through.
-enum Api {
-	Old(MultiplexListener),
-	New {
-		listener: Listener,
-		/// The callers waiting for a verdict.
-		waiting: HashMap<SessionId, Incoming>,
-		connections: HashMap<ConnectionId, Connection>,
-	},
-}
-
-impl Api {
-	fn engine(&mut self) -> &mut MultiplexListener {
-		match self {
-			Self::Old(listener) => listener,
-			Self::New { listener, .. } => &mut listener.inner,
-		}
-	}
-}
-
 /// One access request.
 struct Request {
-	id: SessionId,
+	id: ConnectionId,
 	/// The caller it asks about.
 	caller: usize,
 	answered: bool,
@@ -108,7 +83,7 @@ struct Request {
 /// The connection the driver holds to a caller.
 #[derive(Clone, Copy)]
 struct Opened {
-	id: SessionId,
+	id: ConnectionId,
 	socket: SocketId,
 	/// The tick its caller was last heard in.
 	ticks: u32,
@@ -117,7 +92,9 @@ struct Opened {
 
 /// A replayed history: the listener, its callers, and what the driver saw.
 struct Run {
-	api: Api,
+	listener: Listener,
+	/// The callers waiting for a verdict.
+	unanswered: HashMap<ConnectionId, Incoming>,
 	now: Instant,
 	callers: Vec<Caller>,
 	/// Each conclusion a caller sent, which caller sent it, and when its cookie was minted.
@@ -128,7 +105,7 @@ struct Run {
 	ticks: u32,
 	/// Which callers the driver accepted.
 	accepted: [bool; CALLERS],
-	/// Which callers the driver rejected or dropped.
+	/// Which callers the driver rejected.
 	denied: [bool; CALLERS],
 	/// The connection the listener opened to each caller.
 	opened: [Option<Opened>; CALLERS],
@@ -148,23 +125,10 @@ struct Run {
 }
 
 impl Run {
-	fn new(old: bool) -> Self {
-		let rng = &mut StdRng::seed_from_u64(1);
+	fn new() -> Self {
 		Self {
-			api: if old {
-				Api::Old(MultiplexListener::new(
-					Instant::ZERO,
-					LISTENER,
-					ConnInitSettings::default(),
-					rng,
-				))
-			} else {
-				Api::New {
-					listener: Listener::new(Instant::ZERO, &Config::default(), rng),
-					waiting: HashMap::new(),
-					connections: HashMap::new(),
-				}
-			},
+			listener: Listener::new(Instant::ZERO, &Config::default(), &mut StdRng::seed_from_u64(1)),
+			unanswered: HashMap::new(),
 			now: Instant::ZERO,
 			callers: Vec::new(),
 			conclusions: Vec::new(),
@@ -202,11 +166,7 @@ impl Run {
 
 	/// The listener's sessions at [`CALLER`].
 	fn sessions(&self) -> impl Iterator<Item = &Session> {
-		let engine = match &self.api {
-			Api::Old(listener) => listener,
-			Api::New { listener, .. } => &listener.inner,
-		};
-		engine
+		self.listener
 			.callers
 			.get(&CALLER)
 			.into_iter()
@@ -218,11 +178,11 @@ impl Run {
 	}
 
 	/// The session each answered caller other than `sender` reaches, by the probe that does.
-	fn held(&mut self, sender: usize) -> Vec<(SessionId, Packet)> {
+	fn held(&mut self, sender: usize) -> Vec<(ConnectionId, Packet)> {
 		let probes: Vec<_> = self.probes.iter().filter(|(c, _)| *c != sender).cloned().collect();
 		probes
 			.into_iter()
-			.filter_map(|(_, probe)| Some((self.api.engine().route(CALLER, &probe)?.id, probe)))
+			.filter_map(|(_, probe)| Some((self.listener.route(CALLER, &probe)?.id, probe)))
 			.collect()
 	}
 
@@ -237,7 +197,7 @@ impl Run {
 					&mut StdRng::seed_from_u64(10 + c as u64),
 				);
 				let identity = (connect.local_sockid, connect.starting_send_seqnum);
-				let (connect, (induction, _)) = connect.start();
+				let (connect, induction) = connect.start();
 				self.callers.push(Caller {
 					identity,
 					induction: induction.clone(),
@@ -252,19 +212,18 @@ impl Run {
 				let late = (sender + 1..self.callers.len()).any(|newer| self.answered(newer));
 				let requests = self.requests.len();
 				// With nothing remembered at the address, only the cookie can refuse it.
-				let unknown = !self.api.engine().callers.contains_key(&CALLER);
+				let unknown = !self.listener.callers.contains_key(&CALLER);
 				self.deliver(conclusion);
 				let admitted = self.requests.len() > requests;
 				let now = self.now;
-				let engine = self.api.engine();
-				let age = engine.bucket(now) - engine.bucket(minted);
+				let age = self.listener.bucket(now) - self.listener.bucket(minted);
 				self.previous_bucket_admitted |= admitted && age == 1;
 				self.expired_cookie_ignored |= unknown && !admitted && age >= 2;
 				self.late_admitted |= late && admitted;
 				// Each caller has its own session, so a conclusion, however late and from whichever
 				// caller, leaves every other caller the listener answered reaching its own.
 				for (id, probe) in held {
-					if self.api.engine().route(CALLER, &probe).map(|s| s.id) != Some(id) {
+					if self.listener.route(CALLER, &probe).map(|s| s.id) != Some(id) {
 						self.break_rule("ConclusionDisplacesAnsweredCaller");
 					}
 				}
@@ -274,12 +233,12 @@ impl Run {
 				request.answered = true;
 				let (id, caller, lives) = (request.id, request.caller, request.ticks == self.ticks);
 				if lives {
-					self.waiting[caller] = verdict == Verdict::Drop && matches!(self.api, Api::New { .. });
+					self.waiting[caller] = verdict == Verdict::Drop;
 				}
 				match verdict {
 					Verdict::Accept => self.accepted[caller] = true,
-					Verdict::Reject | Verdict::Drop => self.denied[caller] = true,
-					Verdict::Ignore => {}
+					Verdict::Reject => self.denied[caller] = true,
+					Verdict::Drop | Verdict::Ignore => {}
 				}
 				self.answer_request(id, verdict, lives);
 			}
@@ -292,30 +251,16 @@ impl Run {
 				let open = self.opened[c].as_mut().ok_or(Disabled)?;
 				open.removed = true;
 				let id = open.id;
-				match &mut self.api {
-					Api::Old(_) => self.drive(Input::Failure(ResultOf::DelegatePacket(id))),
-					Api::New {
-						listener, connections, ..
-					} => {
-						connections.retain(|connection, _| connection.0 != id);
-						listener.remove(ConnectionId(id));
-					}
-				}
+				self.listener.remove(id);
 			}
 			Event::Tick => {
 				self.now = self.now.saturating_add(TICK);
 				self.ticks += 1;
 				self.waiting = [false; CALLERS];
 				let now = self.now;
-				match &mut self.api {
-					Api::Old(_) => self.drive(Input::Timer),
-					Api::New { listener, .. } => {
-						listener.handle_timeout(now);
-						assert!(listener.poll_timeout().is_none_or(|at| at > now), "it spins");
-					}
-				}
-				let listener = self.api.engine();
-				if catch_unwind(AssertUnwindSafe(|| listener.assert_bounded(now))).is_err() {
+				self.listener.handle_timeout(now);
+				assert!(self.listener.poll_timeout().is_none_or(|at| at > now), "it spins");
+				if catch_unwind(AssertUnwindSafe(|| self.listener.assert_bounded())).is_err() {
 					self.break_rule("Bounded");
 				}
 			}
@@ -324,90 +269,46 @@ impl Run {
 		Ok(())
 	}
 
-	/// Hand the listener a datagram from [`CALLER`].
+	/// Hand the listener a datagram from [`CALLER`], and its caller the answer.
 	fn deliver(&mut self, packet: Packet) {
-		let now = self.now;
-		let Api::New {
-			listener,
-			waiting,
-			connections,
-		} = &mut self.api
-		else {
-			return self.drive(Input::Packet(Ok((packet, CALLER))));
-		};
 		let mut bytes = Vec::new();
 		packet.serialize(&mut bytes);
-		match listener.handle(now, Received::new(CALLER, None, &bytes[..])) {
-			Some(ListenerEvent::Incoming(incoming)) => {
-				assert_eq!(incoming.remote(), CALLER);
-				let id = incoming.id;
-				waiting.insert(id, incoming);
-				let session = listener.inner.session(id, now).expect("it waits");
-				let caller = session.caller;
-				self.asked(id, self.caller(caller));
-			}
-			Some(ListenerEvent::Connection(id, received)) => {
-				if let Some(connection) = connections.get_mut(&id) {
-					connection.handle(now, received);
-				}
-			}
-			None => {}
+		let received = Received::new(CALLER, None, &bytes[..]);
+		if let Some(ListenerEvent::Incoming(incoming)) = self.listener.handle(self.now, received) {
+			assert_eq!(incoming.remote(), CALLER);
+			let id = incoming.id;
+			self.unanswered.insert(id, incoming);
+			let session = self.sessions().find(|session| session.id == id).expect("it waits");
+			self.asked(id, self.caller(session.caller));
 		}
-		self.answer_new();
+		self.send();
 	}
 
 	/// Pass the driver's `verdict` on, for a caller that `lives` or went silent since.
-	fn answer_request(&mut self, id: SessionId, verdict: Verdict, lives: bool) {
-		let now = self.now;
-		let Api::New {
-			listener,
-			waiting,
-			connections,
-		} = &mut self.api
-		else {
-			let response = match verdict {
-				Verdict::Accept => AccessControlResponse::Accepted(None),
-				Verdict::Reject => AccessControlResponse::Rejected(RejectReason::User(4000)),
-				Verdict::Drop => AccessControlResponse::Dropped,
-				Verdict::Ignore => return self.drive(Input::Failure(ResultOf::RequestAccess(id))),
-			};
-			return self.drive(Input::AccessResponse(Some((id, response))));
-		};
-		let incoming = waiting.remove(&id).expect("a token for each request");
+	fn answer_request(&mut self, id: ConnectionId, verdict: Verdict, lives: bool) {
+		let incoming = self.unanswered.remove(&id).expect("a token for each request");
 		match verdict {
-			Verdict::Accept => match listener.accept(now, incoming, None) {
-				Ok((id, mut connection)) => {
-					let mut bytes = Vec::new();
-					let sent = connection.poll_transmit(now, u64::MAX, 1, &mut bytes);
-					connections.insert(id, connection);
-					if !lives || sent.is_none() {
-						return self.break_rule("AcceptsAWaitingCaller");
-					}
-					let response = Packet::parse(&mut &bytes[..], false).expect("a valid packet");
-					self.opened(id.0, response);
-				}
+			Verdict::Accept => match self.listener.accept(self.now, incoming, None) {
+				Ok((_, mut connection)) if lives => match transmit(&mut connection, self.now) {
+					Some(response) => self.opened(id, parse(&response)),
+					None => self.break_rule("ResponseComesFirst"),
+				},
 				Err(AcceptError::Expired) if !lives => {}
-				Err(_) => self.break_rule("AcceptsAWaitingCaller"),
+				_ => self.break_rule("AcceptsAWaitingCaller"),
 			},
-			Verdict::Reject => listener.reject(incoming, RejectReason::User(4000)),
-			Verdict::Ignore => listener.ignore(incoming),
+			Verdict::Reject => self.listener.reject(incoming, RejectReason::User(4000)),
+			Verdict::Ignore => self.listener.ignore(incoming),
 			Verdict::Drop => drop(incoming),
 		}
-		self.answer_new();
+		self.send();
 	}
 
-	/// Send everything a [`Listener`] has to.
-	fn answer_new(&mut self) {
+	/// Send everything the listener has to.
+	fn send(&mut self) {
 		let mut bytes = Vec::new();
-		loop {
-			let Api::New { listener, .. } = &mut self.api else {
-				return;
-			};
-			let Some(transmit) = listener.poll_transmit(&mut bytes) else {
-				return;
-			};
+		while let Some(transmit) = self.listener.poll_transmit(&mut bytes) {
 			assert_eq!(transmit.remote, CALLER);
-			let packet = Packet::parse(&mut &bytes[..], false).expect("a valid packet");
+			let packet = parse(&bytes);
 			match handshake(&packet).shake_type {
 				ShakeType::Rejection(_) => self.refused(packet),
 				_ => self.answer(packet),
@@ -416,7 +317,7 @@ impl Run {
 	}
 
 	/// The listener asked the driver about `caller`.
-	fn asked(&mut self, id: SessionId, caller: usize) {
+	fn asked(&mut self, id: ConnectionId, caller: usize) {
 		if self.answered(caller) {
 			self.break_rule("AnsweredCallerAskedAgain");
 		}
@@ -447,7 +348,7 @@ impl Run {
 	}
 
 	/// The listener opened a connection whose first datagram is `response`.
-	fn opened(&mut self, id: SessionId, response: Packet) {
+	fn opened(&mut self, id: ConnectionId, response: Packet) {
 		let caller = self.addressee(&response);
 		let shake = handshake(&response);
 		if shake.shake_type != ShakeType::Conclusion {
@@ -475,10 +376,7 @@ impl Run {
 	/// Whether the driver's connections still hear their callers: each until it is removed or its
 	/// caller goes silent, and nothing after.
 	fn hears(&mut self) -> bool {
-		let (now, ticks) = (self.now, self.ticks);
-		let Api::New { listener, .. } = &mut self.api else {
-			return true;
-		};
+		let (now, ticks, listener) = (self.now, self.ticks, &mut self.listener);
 		self.opened.into_iter().flatten().all(|open| {
 			let mut bytes = Vec::new();
 			keepalive(open.socket).serialize(&mut bytes);
@@ -488,40 +386,9 @@ impl Run {
 			if open.removed || open.ticks < ticks {
 				heard.is_none() && dropped == 1
 			} else {
-				matches!(heard, Some(ListenerEvent::Connection(id, _)) if id.0 == open.id) && dropped == 0
+				matches!(heard, Some(ListenerEvent::Connection(id, _)) if id == open.id) && dropped == 0
 			}
 		})
-	}
-
-	/// Run a [`MultiplexListener`] from `input` until it waits, as a driver whose every action
-	/// succeeds.
-	fn drive(&mut self, mut input: Input) {
-		loop {
-			let action = self.api.engine().handle_input(self.now, input);
-			let next = NextInputContext::for_action(&action);
-			match action {
-				Action::SendPacket((packet, to)) => {
-					assert_eq!(to, CALLER);
-					self.answer(packet);
-				}
-				Action::RequestAccess(id, request) => {
-					let caller = self
-						.callers
-						.iter()
-						.position(|caller| caller.identity.0 == request.remote_socket_id)
-						.expect("only the model's callers conclude");
-					self.asked(id, caller);
-				}
-				Action::RejectConnection(_, _, (packet, _)) => self.refused(packet),
-				Action::OpenConnection(id, opened) => {
-					let (response, _) = opened.0.expect("a response");
-					self.opened(id, response);
-				}
-				Action::DelegatePacket(..) | Action::DropConnection(_) | Action::UpdateStatistics(_) => {}
-				Action::WaitForInput | Action::Close => return,
-			}
-			input = next.input_from(Ok::<(), ()>(()));
-		}
 	}
 
 	/// Hand the live caller the listener's datagram.
@@ -530,19 +397,20 @@ impl Run {
 		let now = self.now;
 		let caller = &mut self.callers[c];
 		caller.dial = match std::mem::replace(&mut caller.dial, Dial::Failed) {
-			Dial::Induction(connect) => match connect.handle_packet(Ok((packet, LISTENER)), now) {
-				InductionStep::Concluding(connect, (conclusion, _)) => {
+			Dial::Induction(connect) => match connect.handle_packet(packet, LISTENER, now) {
+				InductionStep::Concluding(connect, conclusion) => {
 					self.conclusions.push((c, conclusion, now));
 					Dial::Conclusion(connect)
 				}
 				InductionStep::Pending(connect) | InductionStep::NotHandled(connect, _) => Dial::Induction(connect),
-				InductionStep::Failure(_) => Dial::Failed,
 			},
-			Dial::Conclusion(connect) => match connect.handle_packet(Ok((packet, LISTENER)), now) {
-				ConclusionStep::Connected(_) => Dial::Open,
-				ConclusionStep::Rejected(_) => Dial::Rejected,
-				ConclusionStep::Pending(connect) | ConclusionStep::NotHandled(connect, _) => Dial::Conclusion(connect),
-				ConclusionStep::Failure(_) => Dial::Failed,
+			Dial::Conclusion(connect) => match connect.handle_packet(packet, LISTENER, now) {
+				Ok(ConclusionStep::Connected(_)) => Dial::Open,
+				Ok(ConclusionStep::Refused(_)) => Dial::Rejected,
+				Ok(ConclusionStep::Pending(connect) | ConclusionStep::NotHandled(connect, _)) => {
+					Dial::Conclusion(connect)
+				}
+				Err(_) => Dial::Failed,
 			},
 			done => done,
 		};
@@ -567,10 +435,7 @@ fn keepalive(dest_sockid: SocketId) -> Packet {
 	})
 }
 
-/// Histories of a [`MultiplexListener`] if `old`, or else a [`Listener`].
-struct Handshakes {
-	old: bool,
-}
+struct Handshakes;
 
 impl History for Handshakes {
 	type Event = Event;
@@ -589,7 +454,7 @@ impl History for Handshakes {
 	}
 
 	fn replay(&self, history: &[Event]) -> Result<Run, Disabled> {
-		let mut run = Run::new(self.old);
+		let mut run = Run::new();
 		for event in history {
 			// Once a rule breaks, the rest of the history only extends a reported failure.
 			if run.broken.is_some() {
@@ -635,8 +500,9 @@ impl History for Handshakes {
 /// Every bounded history keeps the listener's memory bounded, never asks twice about a waiting or
 /// answered caller, never lets a conclusion cut another answered caller off from its session, and only
 /// connects callers it accepted.
-fn check(old: bool) {
-	let coverage = klaw::history(Handshakes { old }, DEPTH)
+#[test]
+fn handshakes() {
+	let coverage = klaw::history(Handshakes, DEPTH)
 		.cover("open", |_, run| {
 			matches!(run.callers[..], [Caller { dial: Dial::Open, .. }])
 		})
@@ -671,14 +537,4 @@ fn check(old: bool) {
 		.check()
 		.unwrap();
 	assert!(coverage.stats.distinct > 30_000, "{:?}", coverage.stats);
-}
-
-#[test]
-fn handshakes() {
-	check(false);
-}
-
-#[test]
-fn handshakes_through_the_old_api() {
-	check(true);
 }

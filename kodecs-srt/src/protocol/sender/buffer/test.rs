@@ -31,11 +31,8 @@ fn new_settings() -> ConnectionSettings {
 		max_flow_size: PacketCount(8192),
 		send_tsbpd_latency: TSBPD,
 		recv_tsbpd_latency: TSBPD,
-		stream_id: None,
-		bandwidth: Default::default(),
 		recv_buffer_size: PacketCount(8196),
 		send_buffer_size: PacketCount(8196),
-		statistics_interval: Duration::from_secs(10),
 		peer_idle_timeout: Duration::from_secs(5),
 		too_late_packet_drop: true,
 	}
@@ -70,18 +67,18 @@ fn nak_retransmit_packet(n: u32) -> SenderAction {
 
 #[test]
 fn queued_plaintext_rotates_at_send_and_retains_retransmittable_keys() {
-	use crate::{protocol::encryption::Decryption, settings::*};
-	let key_settings = KeySettings {
+	use crate::{options::*, protocol::encryption::Decryption, settings::*};
+	let encryption = Encryption {
 		passphrase: Passphrase::try_from("window test".to_owned()).unwrap(),
 		key_size: KeySize::AES128,
 		direction: MediaDirection::Send,
 	};
 	let cipher = CipherSettings::new_random(
-		&key_settings,
+		&encryption,
 		&KeyMaterialRefreshSettings::new(4, 2).unwrap(),
 		&mut crate::rng::test_rng(),
 	);
-	let mut receiver = Decryption::new(Some(cipher.peer(&key_settings)));
+	let mut receiver = Decryption::new(Some(cipher.peer(&encryption)));
 	let mut buffer = SendBuffer::new(&new_settings(), Some(cipher));
 	let ts = Instant::ZERO;
 	let payload = Bytes::from_static(b"rotate while retained");

@@ -3,7 +3,7 @@ use std::{error::Error, fmt, str::Utf8Error};
 /// A datagram could not be decoded. Discard it and continue with the next datagram.
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
-pub enum PacketParseError {
+pub(crate) enum PacketParseError {
 	/// A required field extends past the end of the datagram.
 	NotEnoughData,
 	/// Unsupported UDT handshake version.

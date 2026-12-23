@@ -1,5 +1,92 @@
 # Migrating kodecs-srt
 
+## kodecs-srt 0.6 -> 0.7
+
+A driver now has one `Connection`, dialed or accepted, and one `Listener`. The API they replace is
+gone. 0.6.4 has both, so you can move there first. After that, 0.7 changes only the last three bullets
+under Options. Nothing on the wire changes.
+
+Drive each connection the same way. After any input, call `poll_transmit`, `poll_recv`, and
+`poll_event` until each returns `None`, then wait for a datagram or for `poll_timeout`, which goes to
+`handle_timeout`. The docs of `Connection` and `Listener` each show a whole driver.
+
+### Dialing
+
+| 0.6 | 0.7 |
+| --- | --- |
+| `caller::Connect::new`, `start`, `retransmit`, `handle_packet`, and your own retry timer and timeout | `Connection::dial(now, dial, &config, rng)`, which repeats itself every 100 ms and gives up after 3 s |
+| `ConclusionStep::Connected(connection)`, then `DuplexConnection::new(connection)` | `Event::Connected(negotiated)` from `poll_event`, on the same `Connection` |
+| `ConclusionStep::Rejected` | `Event::Closed(Reason::Refused(reason))` |
+| `ConnectError`, `ConclusionError`, `ConnectionReject` | `Event::Closed(Reason::Handshake(error))` |
+| Your own timeout | `Event::Closed(Reason::Timeout)` |
+
+Ignore a socket error while dialing, such as the `ConnectionReset` Windows reports for a port not
+open yet: the call repeats itself. Once connected, `disconnect` a connection whose socket failed.
+
+### Listening
+
+| 0.6 | 0.7 |
+| --- | --- |
+| `MultiplexListener::new(now, local, settings, rng)` | `Listener::new(now, &config, rng)`, with encryption chosen for each caller in `accept` |
+| `handle_input(now, Input::Packet(..))` | `handle(now, Received::new(remote, local, datagram))` |
+| `Action::SendPacket`, `Action::RejectConnection` | `poll_transmit` |
+| `Action::RequestAccess(id, request)` | `ListenerEvent::Incoming(incoming)` |
+| `Action::DelegatePacket(id, packet)` | `ListenerEvent::Connection(id, received)`, for that connection's `handle` |
+| `AccessControlResponse::Accepted(settings)` | `accept(now, incoming, encryption)`, which returns the `ConnectionId` and `Connection` |
+| `Action::OpenConnection`, whose response the driver sends | Nothing: the connection sends its own response first, and `abort` before that refuses the caller |
+| `AccessControlResponse::Rejected(reason)` | `reject(incoming, reason)` |
+| `Input::Failure(ResultOf::RequestAccess(id))` | `ignore(incoming)` |
+| `Input::Success(ResultOf::DropConnection(id))` | `remove(id)` |
+| `Input::Timer`, `next_timer` | `handle_timeout`, `poll_timeout` |
+| `Action::UpdateStatistics` | `stats()` |
+
+- Call `accept`, `reject`, or `ignore` whenever you have decided. Dropping an `Incoming` tells the
+  caller nothing, so `reject` one you give up on.
+- A caller waits for its answer for the idle timeout, 5 s by default. `accept` then returns
+  `AcceptError::Expired`, and a caller that still asks gets a new `Incoming`.
+- If you set one passphrase in the listener's options, now pass it to every `accept`. `None` used to
+  fall back to it, and now accepts plaintext callers and refuses the rest.
+- `accept` returns `AcceptError::Refused` for encryption that does not match the caller's.
+
+### Carrying media
+
+| 0.6 `DuplexConnection` | 0.7 `Connection` |
+| --- | --- |
+| `handle_input(now, Input::Data(Some((at, payload))))`, `handle_data_input` | `send(now, at, payload)`, which says why it takes nothing |
+| `Input::Data(None)` | `close(now)` |
+| `handle_packet_input(now, packet)` | `handle(now, Received::new(..))` |
+| `next_packet`, `next_packet_with`, `Packet::serialize` | `poll_transmit(now, budget, max_datagrams, &mut buf)`. `budget` caps the bytes of repairs, `u64::MAX` for no cap, and `Transmit::retransmitted` says how many it used. |
+| `next_data`, `Action::ReleaseData` | `poll_recv(now)` |
+| `check_timers`, `should_close`, `on_peer_idle_timeout` | `handle_timeout(now)` |
+| `next_timer`, `Action::WaitForData` | `poll_timeout()` |
+| `is_open`, `close_cause`, `Close` | `Event::Closed(reason)`, once and last |
+| `Close::Socket` | `disconnect(now)`, then `Reason::Socket` |
+| `settings()` | `Negotiated`, from `Event::Connected` |
+| `statistics`, `update_statistics`, `should_update_statistics` | `stats(now)`, whenever you want them |
+
+After `close`, the peer has twice its latency to take what was sent. What it sent us is dropped if it
+stays unread for twice our latency more, so keep calling `poll_recv` until `Event::Closed`.
+
+### Options
+
+| 0.6 | 0.7 |
+| --- | --- |
+| `SocketOptions`, `ConnInitSettings::try_from(options)` | `Config::default()` and its setters, each of which returns a `ConfigError` for a value it can't take |
+| `Receiver::latency`, `Sender::peer_latency` | `with_latency`, `with_peer_latency` |
+| `Session::peer_idle_timeout` | `with_idle_timeout` |
+| `Sender::max_payload_size` | `with_max_payload`, in bytes |
+| `Receiver::buffer_size`, `Sender::buffer_size` | `with_buffer`, in bytes for each direction |
+| `settings::KeySettings`, `options::Encryption` | `Encryption`, passed to `dial` or `accept`, or `None` for plaintext |
+| `options::*`, `caller::Unsupported` | The same names at the crate root |
+
+- These always use libsrt's defaults: the packet size, flow window, bandwidth limit, too-late packet
+  drop, and key refresh schedule.
+- `OptionsError` keeps only what `Passphrase` and `KeySize` return. It and `ListenerStatistics` are now
+  `#[non_exhaustive]`.
+- `ListenerStatistics::rx_io_errors` is gone. Count your socket's own errors.
+- The `caller`, `connection`, `listener`, `options`, `packet`, and `settings` modules are gone, and no
+  packet type replaces `Packet`: `Received` and `Transmit` carry bytes.
+
 ## kodecs-srt 0.5 -> 0.6
 
 Encrypted listeners now treat `KeySettings.key_size` and `options::Encryption.key_size`

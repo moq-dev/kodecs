@@ -5,14 +5,12 @@ use std::{
 
 use rand::CryptoRng;
 
-use super::{Config, Reason};
+use super::{Config, Opened, Reason};
 use crate::{
 	Instant,
-	connection::Connection as Opened,
-	options::StreamId,
+	options::{Encryption, StreamId},
 	packet::{Packet, SocketId},
 	protocol::pending_connection::connect::{ConclusionStep, ConclusionWait, Connect, InductionStep, InductionWait},
-	settings::KeySettings,
 };
 
 /// How often a caller repeats its handshake until it is answered, as libsrt's does.
@@ -32,7 +30,7 @@ pub struct Dial {
 	/// [`AccessControlList`](crate::access::AccessControlList).
 	pub stream_id: Option<StreamId>,
 	/// The passphrase and the one direction media flows in, or `None` for plaintext both ways.
-	pub encryption: Option<KeySettings>,
+	pub encryption: Option<Encryption>,
 }
 
 /// A call the listener has not answered yet.
@@ -68,7 +66,7 @@ impl Dialing {
 			SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
 			SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
 		});
-		let (induction, (packet, _)) =
+		let (induction, packet) =
 			Connect::new(remote, local, config.settings(dial.encryption), dial.stream_id, rng).start();
 		Self {
 			remote,
@@ -95,11 +93,10 @@ impl Dialing {
 			return Step::Ended(Reason::Timeout);
 		}
 		if now >= self.retry {
-			let (packet, _) = match &self.phase {
+			self.output = Some(match &self.phase {
 				Phase::Induction(connect) => connect.retransmit(),
 				Phase::Conclusion(connect) => connect.retransmit(now),
-			};
-			self.output = Some(packet);
+			});
 			self.retry = now.saturating_add(RETRY);
 		}
 		Step::Dialing(self)
@@ -113,8 +110,8 @@ impl Dialing {
 		let remote = self.remote;
 		let ignored = |error| tracing::debug!(%remote, %from, %error, "ignored a handshake packet");
 		let phase = match self.phase {
-			Phase::Induction(connect) => match connect.handle_packet(Ok((packet, from)), now) {
-				InductionStep::Concluding(connect, (packet, _)) => {
+			Phase::Induction(connect) => match connect.handle_packet(packet, from, now) {
+				InductionStep::Concluding(connect, packet) => {
 					return Step::Dialing(Self {
 						phase: Phase::Conclusion(connect),
 						output: Some(packet),
@@ -127,17 +124,15 @@ impl Dialing {
 					ignored(error);
 					Phase::Induction(connect)
 				}
-				InductionStep::Failure(_) => return Step::Ended(Reason::Socket),
 			},
-			Phase::Conclusion(connect) => match connect.conclude(packet, from, now) {
+			Phase::Conclusion(connect) => match connect.handle_packet(packet, from, now) {
 				Ok(ConclusionStep::Connected(opened)) => return Step::Opened(opened),
-				Ok(ConclusionStep::Rejected(reject)) => return Step::Ended(Reason::Refused(reject.reason())),
+				Ok(ConclusionStep::Refused(reason)) => return Step::Ended(Reason::Refused(reason)),
 				Ok(ConclusionStep::Pending(connect)) => Phase::Conclusion(connect),
 				Ok(ConclusionStep::NotHandled(connect, error)) => {
 					ignored(error);
 					Phase::Conclusion(connect)
 				}
-				Ok(ConclusionStep::Failure(_)) => return Step::Ended(Reason::Socket),
 				Err(error) => return Step::Ended(Reason::Handshake(error)),
 			},
 		};

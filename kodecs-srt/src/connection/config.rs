@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use crate::{
-	options::{LiveBandwidthMode, MAX_LATENCY, PacketCount, PacketSize},
+	options::{Encryption, MAX_LATENCY, PacketCount, PacketSize},
 	packet::Packet,
-	settings::{ConnInitSettings, KeySettings},
+	settings::{ConnInitSettings, KeyMaterialRefreshSettings},
 };
 
 /// The largest IP packet either side sends, headers included, as libsrt's `SRTO_MSS` defaults to.
@@ -34,6 +34,8 @@ pub struct Config {
 	idle_timeout: Duration,
 	max_payload: usize,
 	buffer: usize,
+	/// How often a side that sends changes its keys: libsrt's default, but in tests.
+	key_refresh: KeyMaterialRefreshSettings,
 }
 
 /// A value a [`Config`] can't take.
@@ -62,6 +64,7 @@ impl Default for Config {
 			idle_timeout: Duration::from_secs(5),
 			max_payload: 1_316,
 			buffer: 8_192 * MAX_PAYLOAD,
+			key_refresh: Default::default(),
 		}
 	}
 }
@@ -114,24 +117,28 @@ impl Config {
 		Ok(Self { buffer, ..self })
 	}
 
+	/// Change the keys media is sent under every `period` packets, announcing the next ones
+	/// `pre_announcement` packets ahead.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn with_key_refresh(self, period: usize, pre_announcement: usize) -> Self {
+		let key_refresh = KeyMaterialRefreshSettings::new(period, pre_announcement).expect("a valid schedule");
+		Self { key_refresh, ..self }
+	}
+
 	/// The handshake settings for one connection under `encryption`.
-	pub(crate) fn settings(&self, encryption: Option<KeySettings>) -> ConnInitSettings {
+	pub(crate) fn settings(&self, encryption: Option<Encryption>) -> ConnInitSettings {
 		let buffer = PacketCount((self.buffer / MAX_PAYLOAD) as u64);
 		ConnInitSettings {
 			send_latency: self.peer_latency,
 			recv_latency: self.latency,
 			peer_idle_timeout: self.idle_timeout,
-			bandwidth: LiveBandwidthMode::Unlimited,
-			// Read when asked for, so they never wake the driver.
-			statistics_interval: Duration::MAX,
-			too_late_packet_drop: true,
 			recv_buffer_size: buffer,
 			send_buffer_size: buffer,
 			max_segment_size: MSS,
 			max_payload_size: PacketSize(self.max_payload as u64),
 			max_flow_size: FLOW_WINDOW,
-			key_settings: encryption,
-			key_refresh: Default::default(),
+			encryption,
+			key_refresh: self.key_refresh.clone(),
 		}
 	}
 }

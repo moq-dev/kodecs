@@ -3,17 +3,15 @@
 //! latency, AES-CTR encryption under a passphrase, ACK/NAK retransmission, too-late packet
 //! drop, and statistics.
 //!
-//! Nothing here touches a socket or a clock. Feed the state machines the datagrams you
-//! receive and the current [`Instant`], and send the datagrams they return. Use
-//! [`Instant::from_elapsed`] with the time elapsed since a fixed monotonic origin shared by
-//! a listener, its connections, and their timers. Every call returns without waiting.
-//!
 //! To call a listener, drive a [`Connection`]. To accept callers, drive a [`Listener`], which hands
 //! out a [`Connection`] for each. Both show a whole driver.
 //!
-//! The next breaking release deletes the API those two replace: [`caller`],
-//! [`listener::MultiplexListener`], [`connection::DuplexConnection`], [`packet`], [`options`], and
-//! [`settings`].
+//! Nothing here touches a socket or a clock, and every call returns without waiting. After giving
+//! either one a datagram, a payload, or the time, send every datagram
+//! [`poll_transmit`](Connection::poll_transmit) returns, take what the other `poll_` methods hold,
+//! and sleep until the next datagram or [`poll_timeout`](Connection::poll_timeout). Build each
+//! [`Instant`] with [`Instant::from_elapsed`] from the time since one fixed monotonic origin, which
+//! a listener shares with its connections.
 //!
 //! # Fork
 //!
@@ -55,32 +53,24 @@
 mod instant;
 pub use instant::Instant;
 
-mod conn;
-pub use conn::{Config, ConfigError, Connection, Dial, Event, Negotiated, Reason, Received, SendError, Transmit};
-pub use listener::accept::{AcceptError, ConnectionId, Incoming, Listener, ListenerEvent};
-pub use options::{KeySize, MediaDirection, OptionsError, Passphrase, StreamId, StreamIdError};
+mod connection;
+mod listener;
+mod options;
+mod packet;
+mod protocol;
+mod rng;
+mod settings;
+
+pub use connection::{Config, ConfigError, Connection, Dial, Event, Negotiated, Reason, Received, SendError, Transmit};
+pub use listener::{AcceptError, ConnectionId, Incoming, Listener, ListenerEvent};
+pub use options::{Encryption, KeySize, MediaDirection, OptionsError, Passphrase, StreamId, StreamIdError};
 pub use packet::control::Unsupported;
 pub use protocol::pending_connection::HandshakeError;
-#[doc(inline)]
-pub use settings::KeySettings as Encryption;
 
 /// Stream id access-control syntax and the reasons a handshake is refused.
 pub mod access;
-pub mod caller;
-/// An open connection's state machine.
-pub mod connection;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
-/// The listener, which multiplexes handshakes and connections on one socket.
-pub mod listener;
-/// Socket options, as libsrt names them.
-pub mod options;
-/// The datagram a driver parses and serializes.
-pub mod packet;
-mod protocol;
-mod rng;
-/// Validated options for the listener and caller.
-pub mod settings;
 /// Connection and listener statistics.
 pub mod statistics;
 #[cfg(test)]

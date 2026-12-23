@@ -1,14 +1,15 @@
-//! Test support, enabled by the `fuzz` feature: the fuzz target bodies and their seeds.
+//! Test support, enabled by the `fuzz` feature: the fuzz target bodies and their seeds, and
+//! [`with_key_refresh`] for the interop tests.
 //!
 //! Each target takes a peer's datagrams, which `records` frames with the gap before each and
 //! the address it came from, and fails on a panic, on a buffer that escapes its own capacity or
 //! ordering, or on anything sent back that does not parse.
 //!
-//! - `srt_packet`: [`Packet::parse`], and a parsed packet reparses unchanged once serialized.
-//! - `srt_connection`: an open [`DuplexConnection`] that sends or receives media.
-//! - `srt_listener`: a [`MultiplexListener`] that accepts every stream, or a [`Listener`] whose
-//!   driver answers each caller as the input says, with the connections it opens.
-//! - `srt_caller`: a caller's [`Connect`] dialing a listener, with the connection it opens.
+//! - `srt_packet`: the datagram parser, and a parsed packet reparses unchanged once serialized.
+//! - `srt_connection`: an open [`Connection`] that sends or receives media.
+//! - `srt_listener`: a [`Listener`] whose driver answers each caller as the input says, with the
+//!   connections it opens.
+//! - `srt_caller`: a [`Connection`] dialing a listener.
 //!
 //! The bodies live here rather than in `fuzz/fuzz_targets/` so the tests below replay them on
 //! stable, and so they can reach crate-private state.
@@ -16,27 +17,32 @@
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for
 //! the workflow.
 
-use std::{collections::HashMap, io::ErrorKind, mem, net::SocketAddr, ops::RangeInclusive, time::Duration};
+use std::{collections::HashMap, mem, net::SocketAddr, ops::RangeInclusive, time::Duration};
 
 use bytes::Bytes;
 
 use crate::{
-	AcceptError, Config, ConnectionId, Event, Instant, Listener, ListenerEvent, Received,
+	AcceptError, Config, Connection, ConnectionId, Dial, Encryption, Event, Instant, KeySize, Listener, ListenerEvent,
+	MediaDirection, Passphrase, Reason, Received,
 	access::ServerRejectReason,
-	caller::{ConclusionStep, ConclusionWait, Connect, InductionStep, InductionWait},
-	connection::{Connection, ConnectionSettings, DuplexConnection},
-	listener::{AccessControlResponse, Action, Input, MultiplexListener, NextInputContext, SessionId},
+	connection::{ConnectionSettings, Opened},
 	options::{MAX_LATENCY, PacketCount, PacketSize},
 	packet::{
-		Acknowledgement, CompressedLossList, ControlPacket, ControlTypes, DataEncryption, DataPacket, MsgNumber,
-		Packet, PacketLocation, ReceivePacketError, SeqNumber, ShakeType, SocketId, TimeStamp,
+		Acknowledgement, CompressedLossList, ControlPacket, ControlTypes, DataEncryption, DataPacket,
+		HandshakeControlInfo, MsgNumber, Packet, PacketLocation, SeqNumber, ShakeType, SocketId, TimeStamp,
 	},
 	protocol::handshake::Handshake,
 	rng::Rng,
-	settings::{
-		CipherSettings, ConnInitSettings, KeyMaterialRefreshSettings, KeySettings, KeySize, MediaDirection, Passphrase,
-	},
+	settings::CipherSettings,
 };
+
+/// `config` with this side's keys changed every `period` packets, and announced `pre_announcement`
+/// packets ahead, so a short session changes them several times.
+///
+/// Panics unless the announcement fits in half of a period.
+pub fn with_key_refresh(config: Config, period: usize, pre_announcement: usize) -> Config {
+	config.with_key_refresh(period, pre_announcement)
+}
 
 /// One fuzz target body: it returns whether the input got past its framing, or for the
 /// listener, whether it opened a connection.
@@ -60,19 +66,17 @@ pub const ADAPT: u8 = 2;
 /// Bit 2 of a connection's or caller's flags byte: with [`ENCRYPTED`], it receives the media
 /// while its peer sends it and rotates the keys, where otherwise it does both itself.
 pub const RECEIVE: u8 = 4;
-/// Bit 3 of a connection's or caller's flags byte: refuse odd-numbered retransmissions via
-/// [`DuplexConnection::next_packet_with`], exercising budget-gated repairs under hostile NAKs.
-pub const REFUSE_RETRANSMITS: u8 = 8;
-/// Bit 2 of a listener's flags byte: drive a [`Listener`] rather than the [`MultiplexListener`] it
-/// replaces. A record's port byte, past its address, then picks how the driver answers a caller it
-/// asks for: accept, reject, ignore, or drop.
-pub const ACCEPT: u8 = 4;
-/// The top bit of a caller's record port: its driver's retransmit timer fires before the
-/// datagram arrives.
+/// Bit 3 of a connection's or caller's flags byte: pay for one repair of `PAYLOAD`'s length each
+/// turn, so hostile NAKs reach a sender that skips the rest.
+pub const BUDGET: u8 = 8;
+/// The top bit of a caller's record port: the datagram arrives only once the caller's next handshake
+/// retransmission, or its timeout, comes due.
 pub const RETRANSMIT: u8 = 0x80;
 
 /// The addresses a listener's peers send from, picked by a record's port byte.
 pub const PEERS: u16 = 4;
+/// The datagrams one [`Connection::poll_transmit`] may join.
+const MAX_DATAGRAMS: usize = 8;
 /// What a connection submits to send: small, since its content never matters here.
 const PAYLOAD: Bytes = Bytes::from_static(&[0x47; 188]);
 /// What the peer of a generated session submits each tick: smaller, so its seeds stay short.
@@ -158,11 +162,12 @@ pub fn connection(data: &[u8]) -> bool {
 
 /// An open connection a target hands records to.
 struct ConnectionRun {
-	connection: DuplexConnection,
+	connection: Connection,
 	/// The direction it carries media in, if encrypted.
 	encrypted: Option<MediaDirection>,
 	adapt: bool,
-	refuse_retransmits: bool,
+	/// The payload bytes it may send again each turn.
+	budget: u64,
 	/// How many payloads it submits before each record.
 	burst: u8,
 	now: Instant,
@@ -174,32 +179,36 @@ impl ConnectionRun {
 		let [flags, s0, s1, s2, s3, burst, input @ ..] = data else {
 			return None;
 		};
-		let encrypted = encryption(*flags);
-		let mut connection = DuplexConnection::new(open_connection(
-			encrypted,
-			SeqNumber::new_truncate(u32::from_be_bytes([*s0, *s1, *s2, *s3])),
-		));
-		let now = start();
-		// One that receives encrypted media aborts on media to send.
-		if encrypted != Some(MediaDirection::Receive) {
-			for _ in 0..20 {
-				connection.handle_data_input(now, Some((now, PAYLOAD)));
-			}
+		let init_seq_num = SeqNumber::new_truncate(u32::from_be_bytes([*s0, *s1, *s2, *s3]));
+		let opened = open_connection(encryption(*flags), init_seq_num);
+		let mut run = Self::new(*flags, Connection::opened(start(), None, opened), *burst);
+		for _ in 0..20 {
+			run.submit();
 		}
-		let run = Self {
-			connection,
-			encrypted,
-			adapt: flags & ADAPT != 0,
-			refuse_retransmits: flags & REFUSE_RETRANSMITS != 0,
-			// One that receives encrypted media aborts on media to send, so it sends none.
-			burst: if encrypted == Some(MediaDirection::Receive) {
-				0
-			} else {
-				*burst
-			},
-			now,
-		};
 		Some((run, input))
+	}
+
+	/// `connection` driven as `flags` say.
+	fn new(flags: u8, connection: Connection, burst: u8) -> Self {
+		Self {
+			connection,
+			encrypted: encryption(flags),
+			adapt: flags & ADAPT != 0,
+			budget: match flags & BUDGET {
+				0 => u64::MAX,
+				_ => PAYLOAD.len() as u64,
+			},
+			burst,
+			now: start(),
+		}
+	}
+
+	/// Submit a payload, which one that receives encrypted media refuses.
+	fn submit(&mut self) {
+		let sent = self.connection.send(self.now, self.now, PAYLOAD);
+		if self.encrypted == Some(MediaDirection::Receive) {
+			assert!(sent.is_err(), "a receiving connection took media to send");
+		}
 	}
 
 	/// Hand the connection one record, from its peer at port 0 or else a stranger, and return
@@ -208,143 +217,47 @@ impl ConnectionRun {
 		self.now = self.now.saturating_add(record.gap);
 		let now = self.now;
 		for _ in 0..self.burst {
-			self.connection.handle_data_input(now, Some((now, PAYLOAD)));
+			self.submit();
 		}
 		let mut datagram = record.bytes.to_vec();
+		let settings = self.connection.engine().settings();
 		if self.adapt {
-			adapt(&mut datagram, Some(self.connection.settings().local_sockid), None);
+			adapt(&mut datagram, Some(settings.local_sockid), None);
 		}
-		if let Ok(packet) = Packet::parse(&mut &datagram[..], false) {
-			let from = match record.port {
-				0 => self.connection.settings().remote,
-				port => stranger(port),
-			};
-			self.connection.handle_packet_input(now, Ok((packet, from)));
-		}
-		drive(&mut self.connection, now, self.encrypted, self.refuse_retransmits)
+		let from = match record.port {
+			0 => settings.remote,
+			port => stranger(port),
+		};
+		self.connection.handle(now, Received::new(from, None, &datagram[..]));
+		drive(&mut self.connection, now, self.encrypted, self.budget).0
 	}
 }
 
-/// A peer's datagrams to a listener, from one of [`PEERS`] addresses, accepting every stream and
-/// handing what it delegates to the connections it opens.
+/// A peer's datagrams to a listener, from one of [`PEERS`] addresses, whose driver hands what it is
+/// given to the connections it accepts.
 ///
-/// A flags byte ([`ENCRYPTED`] gives the listener a passphrase, [`ADAPT`], [`ACCEPT`]), then
-/// `records`. Returns whether it opened a connection.
+/// A flags byte ([`ENCRYPTED`] accepts callers under a passphrase, [`ADAPT`]), then `records`. A
+/// record's port byte, past its address, picks how the driver answers a caller it asks for: accept,
+/// reject, ignore, or drop. Returns whether it opened a connection.
 pub fn listener(data: &[u8]) -> bool {
 	let Some((&flags, input)) = data.split_first() else {
 		return false;
 	};
-	if flags & ACCEPT != 0 {
-		return accept(flags, input);
-	}
-	let settings = ConnInitSettings {
-		key_settings: (flags & ENCRYPTED != 0).then(key_settings),
-		..ConnInitSettings::default()
-	};
-	let encrypted = settings.key_settings.as_ref().map(|keys| keys.direction);
+	let mut server = Server::new(encryption(flags & ENCRYPTED));
 	let mut now = start();
-	let mut listener = MultiplexListener::new(now, server(), settings, &mut seeded());
-	let mut driver = Driver::default();
-	let mut opened = false;
 	for record in records(input) {
 		now = now.saturating_add(record.gap);
 		let from = SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(record.port) % PEERS));
 		let mut datagram = record.bytes.to_vec();
 		if flags & ADAPT != 0
-			&& let Some(peer) = driver.peers.get(&from)
+			&& let Some(peer) = server.peers.get(&from)
 		{
 			adapt(&mut datagram, peer.socket, peer.cookie);
 		}
-		if let Ok(packet) = Packet::parse(&mut &datagram[..], false) {
-			handle(
-				&mut listener,
-				&mut driver,
-				now,
-				Input::Packet(Ok((packet, from))),
-				&mut Vec::new(),
-			);
-		}
-		handle(&mut listener, &mut driver, now, Input::Timer, &mut Vec::new());
-		// Idle routes expire without a DropConnection action.
-		driver.connections.retain(|_, connection| {
-			opened = true;
-			drive(connection, now, encrypted, false);
-			connection.is_open()
-		});
-		listener.assert_bounded(now);
+		server.handle(now, from, &datagram, u16::from(record.port) / PEERS % 4);
+		server.drive(now);
 	}
-	opened
-}
-
-/// [`listener`] over a [`Listener`].
-fn accept(flags: u8, input: &[u8]) -> bool {
-	let mut now = start();
-	let mut listener = Listener::new(now, &Config::default(), &mut seeded());
-	let mut peers: HashMap<SocketAddr, Peer> = HashMap::new();
-	let mut connections: HashMap<ConnectionId, crate::Connection> = HashMap::new();
-	let mut opened = false;
-	let mut sent = Vec::new();
-	let check = |sent: &[u8]| wire(&Packet::parse(&mut &sent[..], false).expect("sent a packet that does not parse"));
-	for record in records(input) {
-		now = now.saturating_add(record.gap);
-		let from = SocketAddr::from(([127, 0, 0, 1], 9000 + u16::from(record.port) % PEERS));
-		let mut datagram = record.bytes.to_vec();
-		if flags & ADAPT != 0
-			&& let Some(peer) = peers.get(&from)
-		{
-			adapt(&mut datagram, peer.socket, peer.cookie);
-		}
-		match listener.handle(now, Received::new(from, None, &datagram[..])) {
-			Some(ListenerEvent::Incoming(incoming)) => {
-				assert_eq!(incoming.remote(), from);
-				match u16::from(record.port) / PEERS % 4 {
-					0 => match listener.accept(now, incoming, (flags & ENCRYPTED != 0).then(key_settings)) {
-						Ok((id, connection)) => {
-							opened = true;
-							assert!(connections.insert(id, connection).is_none(), "{id:?} opened twice");
-						}
-						Err(AcceptError::Refused(_)) => {}
-						Err(error) => panic!("{error}"),
-					},
-					1 => listener.reject(incoming, ServerRejectReason::Forbidden.into()),
-					2 => listener.ignore(incoming),
-					_ => drop(incoming),
-				}
-			}
-			Some(ListenerEvent::Connection(id, received)) => {
-				let connection = connections.get_mut(&id).expect("a packet for a removed connection");
-				connection.handle(now, received);
-			}
-			None => {}
-		}
-		listener.handle_timeout(now);
-		while let Some(transmit) = listener.poll_transmit(&mut sent) {
-			assert_eq!(transmit.remote, from, "answered someone else");
-			peers.entry(from).or_default().learn(&check(&sent));
-		}
-		connections.retain(|id, connection| {
-			connection.handle_timeout(now);
-			while let Some(transmit) = connection.poll_transmit(now, u64::MAX, 1, &mut sent) {
-				peers.entry(transmit.remote).or_default().learn(&check(&sent));
-			}
-			while connection.poll_recv(now).is_some() {}
-			connection.assert_bounded();
-			let closed = std::iter::from_fn(|| connection.poll_event()).any(|event| matches!(event, Event::Closed(_)));
-			if closed {
-				listener.remove(*id);
-			}
-			!closed
-		});
-		listener.inner.assert_bounded(now);
-		assert!(listener.poll_timeout().is_none_or(|at| at > now), "it spins");
-	}
-	opened
-}
-
-#[derive(Default)]
-struct Driver {
-	peers: HashMap<SocketAddr, Peer>,
-	connections: HashMap<SessionId, DuplexConnection>,
+	server.accepted > 0
 }
 
 /// What the most recent caller at an address learned from the listener.
@@ -367,139 +280,151 @@ impl Peer {
 	}
 }
 
-/// Hand `input` to the listener and carry out every action it asks for, as a driver would,
-/// adding every packet it sends to `sent`.
-fn handle(listener: &mut MultiplexListener, driver: &mut Driver, now: Instant, input: Input, sent: &mut Vec<Packet>) {
-	let mut input = input;
-	loop {
-		let action = listener.handle_input(now, input);
-		let next = NextInputContext::for_action(&action);
-		let result = match action {
-			Action::SendPacket((packet, to)) => {
-				driver.peers.entry(to).or_default().learn(&wire(&packet));
-				sent.push(packet);
-				Ok(())
-			}
-			Action::RequestAccess(session, _) => {
-				input = Input::AccessResponse(Some((session, AccessControlResponse::Accepted(None))));
-				continue;
-			}
-			Action::RejectConnection(_, reason, (packet, _)) => {
-				wire(&packet);
-				// The reason a driver reads is the one the caller is told.
-				let Packet::Control(ControlPacket {
-					control_type: ControlTypes::Handshake(shake),
-					..
-				}) = &packet
-				else {
-					panic!("refused with {packet:?}, not a handshake");
-				};
-				assert_eq!(shake.shake_type, ShakeType::Rejection(reason));
-				sent.push(packet);
-				Ok(())
-			}
-			Action::OpenConnection(session, opening) => {
-				let (packet, connection) = *opening;
-				let peer = driver.peers.entry(session.0).or_default();
-				if let Some((packet, _)) = packet {
-					wire(&packet);
-					sent.push(packet);
+/// A [`Listener`] and the connections its driver holds.
+struct Server {
+	listener: Listener,
+	/// The direction its connections carry media in, if encrypted.
+	encrypted: Option<MediaDirection>,
+	connections: HashMap<ConnectionId, Connection>,
+	peers: HashMap<SocketAddr, Peer>,
+	/// How many callers it accepted.
+	accepted: usize,
+}
+
+impl Server {
+	fn new(encrypted: Option<MediaDirection>) -> Self {
+		Self {
+			listener: Listener::new(start(), &config(), &mut seeded()),
+			encrypted,
+			connections: HashMap::new(),
+			peers: HashMap::new(),
+			accepted: 0,
+		}
+	}
+
+	/// Take a datagram `from` a peer, answering a caller it asks for by `answer`: accept, reject,
+	/// ignore, or else drop. Returns what the listener itself sends back.
+	fn handle(&mut self, now: Instant, from: SocketAddr, datagram: &[u8], answer: u16) -> Vec<Packet> {
+		match self.listener.handle(now, Received::new(from, None, datagram)) {
+			Some(ListenerEvent::Incoming(incoming)) => {
+				assert_eq!(incoming.remote(), from);
+				match answer {
+					0 => match self.listener.accept(now, incoming, self.encrypted.map(keys)) {
+						Ok((id, connection)) => {
+							self.accepted += 1;
+							assert!(self.connections.insert(id, connection).is_none(), "{id:?} opened twice");
+						}
+						Err(AcceptError::Refused(_)) => {}
+						Err(error) => panic!("{error}"),
+					},
+					1 => self.listener.reject(incoming, ServerRejectReason::Forbidden.into()),
+					2 => self.listener.ignore(incoming),
+					_ => drop(incoming),
 				}
-				peer.socket = Some(connection.settings.local_sockid);
-				driver.connections.insert(session, DuplexConnection::new(connection));
-				Ok(())
 			}
-			Action::DelegatePacket(session, packet) => match driver.connections.get_mut(&session) {
-				Some(connection) => {
-					connection.handle_packet_input(now, Ok(packet));
-					Ok(())
-				}
-				None => Err(()),
-			},
-			Action::DropConnection(session) => {
-				driver.connections.remove(&session);
-				Ok(())
+			Some(ListenerEvent::Connection(id, received)) => {
+				let connection = self.connections.get_mut(&id);
+				connection
+					.expect("a packet for a removed connection")
+					.handle(now, received);
 			}
-			Action::UpdateStatistics(_) => Ok(()),
-			Action::WaitForInput | Action::Close => return,
-		};
-		input = next.input_from(result);
+			None => {}
+		}
+		let mut sent = Vec::new();
+		let mut buf = Vec::new();
+		while let Some(transmit) = self.listener.poll_transmit(&mut buf) {
+			assert_eq!(transmit.remote, from, "answered someone else");
+			self.peers.entry(from).or_default().learn(&buf);
+			sent.push(wire(&buf));
+		}
+		sent
+	}
+
+	/// Run every timer, and return what the connections send.
+	fn drive(&mut self, now: Instant) -> Vec<Packet> {
+		let mut sent = Vec::new();
+		self.connections.retain(|id, connection| {
+			let (packets, open) = drive(connection, now, self.encrypted, u64::MAX);
+			for packet in &packets {
+				let peer = self.peers.entry(connection.engine().settings().remote).or_default();
+				peer.learn(&serialize(packet));
+			}
+			sent.extend(packets);
+			if !open {
+				self.listener.remove(*id);
+			}
+			open
+		});
+		self.listener.handle_timeout(now);
+		self.listener.assert_bounded();
+		assert!(self.listener.poll_timeout().is_none_or(|at| at > now), "it spins");
+		sent
 	}
 }
 
 /// A listener's datagrams to a caller dialing it, then to the connection it opens.
 ///
-/// A flags byte ([`ENCRYPTED`] gives the caller a passphrase, [`RECEIVE`], and [`ADAPT`], which
-/// also points a handshake at the caller's initial sequence number, as a listener's response
+/// A flags byte ([`ENCRYPTED`] gives the caller a passphrase, [`RECEIVE`], [`BUDGET`], and [`ADAPT`],
+/// which also points a handshake at the caller's initial sequence number, as a listener's response
 /// must), then `records`. A port byte is the listener at 0 or else a stranger, plus
 /// [`RETRANSMIT`]. Returns whether the caller got as far as its conclusion.
 pub fn caller(data: &[u8]) -> bool {
 	let Some((&flags, input)) = data.split_first() else {
 		return false;
 	};
-	let (mut run, _) = CallerRun::new(flags);
+	let (mut caller, _) = CallerRun::new(flags);
 	for record in records(input) {
-		run.step(&record);
+		caller.step(&record);
 	}
-	!matches!(run.dial, Dial::Induction(_))
+	caller.concluded
 }
 
-/// Where a caller's handshake stands.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "one per input, moved only as the handshake advances"
-)]
-enum Dial {
-	Induction(Connect<InductionWait>),
-	Conclusion(Connect<ConclusionWait>),
-	Connected(ConnectionRun),
-	/// Refused or failed, so its driver gave up.
+/// Where a call stands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+	Dialing,
+	Connected,
+	/// Refused, failed, or timed out.
 	Ended,
 }
 
 /// A caller a target hands records to.
 struct CallerRun {
-	dial: Dial,
-	flags: u8,
-	settings: ConnInitSettings,
+	run: ConnectionRun,
+	phase: Phase,
+	/// Whether it sent its conclusion.
+	concluded: bool,
 	local_sockid: SocketId,
 	init_seq_num: SeqNumber,
 	/// The handshake it last sent, which it retransmits until answered (a conclusion re-stamped).
 	handshake: Packet,
 	/// When it first sent `handshake`.
 	handshake_at: Instant,
-	/// When it sent its induction.
-	started: Instant,
-	now: Instant,
 }
 
 impl CallerRun {
 	/// A caller `flags` configure dialing [`server`], and the induction it sends first.
 	fn new(flags: u8) -> (Self, Packet) {
-		let settings = init_settings(encryption(flags));
-		let connect = Connect::new(
-			server(),
-			peer().ip(),
-			settings.clone(),
-			Some("live".parse().expect("a short stream id")),
-			&mut seeded(),
-		);
-		let (local_sockid, init_seq_num) = (connect.local_sockid, connect.starting_send_seqnum);
-		let (connect, (induction, to)) = connect.start();
-		assert_eq!(to, server());
-		wire(&induction);
-		let run = Self {
-			dial: Dial::Induction(connect),
-			flags,
-			settings,
-			local_sockid,
-			init_seq_num,
+		let dial = Dial {
+			remote: server(),
+			local: Some(peer().ip()),
+			stream_id: Some("live".parse().expect("a short stream id")),
+			encryption: encryption(flags).map(keys),
+		};
+		let mut connection = Connection::dial(start(), dial, &config(), &mut seeded());
+		let induction = transmit(&mut connection, start()).expect("it calls at once");
+		let shake = handshake(&induction).expect("with a handshake");
+		assert_eq!(shake.shake_type, ShakeType::Induction);
+		let caller = Self {
+			phase: Phase::Dialing,
+			concluded: false,
+			local_sockid: shake.socket_id,
+			init_seq_num: shake.init_seq_num,
 			handshake: induction.clone(),
 			handshake_at: start(),
-			started: start(),
-			now: start(),
+			run: ConnectionRun::new(flags, connection, 1),
 		};
-		(run, induction)
+		(caller, induction)
 	}
 
 	/// Hand the caller one record and return what it sent.
@@ -508,136 +433,96 @@ impl CallerRun {
 	/// changes what it retransmits, if its conclusion does not echo the listener's cookie, or if
 	/// it connects other than as configured.
 	fn step(&mut self, record: &Record) -> Vec<Packet> {
-		self.now = self.now.saturating_add(record.gap);
-		let now = self.now;
-		if let Dial::Connected(run) = &mut self.dial {
-			return run.step(record);
+		match self.phase {
+			Phase::Connected => return self.run.step(record),
+			Phase::Ended => return Vec::new(),
+			Phase::Dialing => {}
 		}
+		let mut now = self.run.now.saturating_add(record.gap);
+		if record.port & RETRANSMIT != 0 {
+			now = now.max(self.run.connection.poll_timeout().expect("a call has a deadline"));
+		}
+		self.run.now = now;
+		let connection = &mut self.run.connection;
+		connection.handle_timeout(now);
+		let mut sent = Vec::from_iter(transmit(connection, now));
+		if let Some(event) = connection.poll_event() {
+			assert_eq!(event, Event::Closed(Reason::Timeout));
+			self.phase = Phase::Ended;
+			return sent;
+		}
+		for packet in &sent {
+			let mut expected = self.handshake.clone();
+			if let Packet::Control(control) = &mut expected
+				&& self.concluded
+			{
+				control.timestamp = control.timestamp + (now - self.handshake_at);
+			}
+			assert!(*packet == expected, "retransmits {packet:?}, not {expected:?}");
+		}
+
 		let from = match record.port & !RETRANSMIT {
 			0 => server(),
 			port => stranger(port),
 		};
 		let mut datagram = record.bytes.to_vec();
-		if self.flags & ADAPT != 0 {
+		if self.run.adapt {
 			adapt_to_caller(&mut datagram, self.local_sockid, self.init_seq_num);
 		}
-		let packet = Packet::parse(&mut &datagram[..], false)
-			.map(|packet| (packet, from))
-			.map_err(ReceivePacketError::Parse);
-		let cookie = match &packet {
-			Ok((
-				Packet::Control(ControlPacket {
-					control_type: ControlTypes::Handshake(shake),
-					..
-				}),
-				_,
-			)) => Some(shake.syn_cookie),
-			_ => None,
-		};
-		let retransmit = record.port & RETRANSMIT != 0;
-		let mut sent = Vec::new();
-		self.dial = match mem::replace(&mut self.dial, Dial::Ended) {
-			Dial::Induction(connect) => {
-				if retransmit {
-					sent.push(self.retransmits(connect.retransmit(), Duration::ZERO));
+		let received = Received::new(from, None, &datagram[..]);
+		let answered = received.packet.as_ref().ok().and_then(handshake).cloned();
+		connection.handle(now, received);
+		if let Some(conclusion) = transmit(connection, now) {
+			assert_eq!(from, server(), "concluded with a stranger");
+			assert!(!self.concluded, "concluded twice");
+			let shake = handshake(&conclusion).expect("answers with a handshake");
+			assert_eq!(
+				(
+					shake.shake_type,
+					shake.socket_id,
+					shake.init_seq_num,
+					Some(shake.syn_cookie)
+				),
+				(
+					ShakeType::Conclusion,
+					self.local_sockid,
+					self.init_seq_num,
+					answered.map(|shake| shake.syn_cookie)
+				),
+				"its conclusion does not echo the induction response"
+			);
+			assert_eq!(conclusion.dest_sockid(), SocketId(0));
+			self.concluded = true;
+			self.handshake = conclusion.clone();
+			self.handshake_at = now;
+			sent.push(conclusion);
+		}
+		if let Some(event) = connection.poll_event() {
+			assert_eq!(from, server(), "a stranger ended the handshake: {event:?}");
+			assert!(self.concluded, "{event:?} before it concluded");
+			match event {
+				Event::Connected(_) => {
+					self.check();
+					self.phase = Phase::Connected;
 				}
-				match connect.handle_packet(packet, now) {
-					InductionStep::Concluding(connect, (conclusion, to)) => {
-						assert_eq!((from, to), (server(), server()), "concluded with a stranger");
-						let Packet::Control(ControlPacket {
-							dest_sockid: SocketId(0),
-							control_type: ControlTypes::Handshake(shake),
-							..
-						}) = &conclusion
-						else {
-							panic!("concluded with {conclusion:?}");
-						};
-						assert_eq!(
-							(
-								shake.shake_type,
-								shake.socket_id,
-								shake.init_seq_num,
-								Some(shake.syn_cookie)
-							),
-							(ShakeType::Conclusion, self.local_sockid, self.init_seq_num, cookie),
-							"its conclusion does not echo the induction response"
-						);
-						wire(&conclusion);
-						self.handshake = conclusion.clone();
-						self.handshake_at = now;
-						sent.push(conclusion);
-						Dial::Conclusion(connect)
-					}
-					InductionStep::Pending(connect) | InductionStep::NotHandled(connect, _) => {
-						self.retransmits(connect.retransmit(), Duration::ZERO);
-						Dial::Induction(connect)
-					}
-					InductionStep::Failure(error) => panic!("a datagram failed it as I/O: {error}"),
-				}
+				Event::Closed(Reason::Refused(_) | Reason::Handshake(_)) => self.phase = Phase::Ended,
+				Event::Closed(reason) => panic!("a datagram ended the call: {reason}"),
 			}
-			Dial::Conclusion(connect) => {
-				if retransmit {
-					sent.push(self.retransmits(connect.retransmit(now), now - self.handshake_at));
-				}
-				match connect.handle_packet(packet, now) {
-					ConclusionStep::Connected(connection) => {
-						assert_eq!(from, server(), "connected to a stranger");
-						self.check(&connection);
-						let encrypted = encryption(self.flags);
-						Dial::Connected(ConnectionRun {
-							connection: DuplexConnection::new(connection),
-							encrypted,
-							adapt: self.flags & ADAPT != 0,
-							refuse_retransmits: self.flags & REFUSE_RETRANSMITS != 0,
-							// One that receives encrypted media aborts on media to send.
-							burst: u8::from(encrypted != Some(MediaDirection::Receive)),
-							now,
-						})
-					}
-					ConclusionStep::Rejected(_) => {
-						assert_eq!(from, server(), "a stranger refused it");
-						Dial::Ended
-					}
-					ConclusionStep::Failure(error) => {
-						assert_eq!(from, server(), "a stranger failed it: {error}");
-						assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-						Dial::Ended
-					}
-					ConclusionStep::Pending(connect) | ConclusionStep::NotHandled(connect, _) => {
-						self.retransmits(connect.retransmit(now), now - self.handshake_at);
-						Dial::Conclusion(connect)
-					}
-				}
-			}
-			dial => dial,
-		};
+		}
 		sent
 	}
 
-	/// Panics unless `retransmit` repeats the last handshake to the listener, stamped `elapsed`
-	/// later; returns it.
-	fn retransmits(&self, (packet, to): (Packet, SocketAddr), elapsed: Duration) -> Packet {
-		let mut expected = self.handshake.clone();
-		if let Packet::Control(control) = &mut expected {
-			control.timestamp = control.timestamp + elapsed;
-		}
-		assert!(
-			packet == expected && to == server(),
-			"retransmits {packet:?} to {to}, not {expected:?}"
-		);
-		packet
-	}
-
-	/// Panics unless `connection` is what this caller asked for, whatever the listener answered:
+	/// Panics unless the connection is what this caller asked for, whatever the listener answered:
 	/// keyed in its direction, and with sizes and latencies within its own settings and the
 	/// wire's range.
-	fn check(&self, connection: &Connection) {
-		let (settings, ours) = (&connection.settings, &self.settings);
-		assert_eq!(
-			connection.cipher.as_ref().map(|cipher| cipher.direction),
-			encryption(self.flags),
-			"connected without the keys asked for"
-		);
+	fn check(&self) {
+		let engine = self.run.connection.engine();
+		let (settings, ours) = (engine.settings(), config().settings(None));
+		let direction = engine.stream_keys().map(|_| match engine.is_receive_only() {
+			true => MediaDirection::Receive,
+			false => MediaDirection::Send,
+		});
+		assert_eq!(direction, self.run.encrypted, "connected without the keys asked for");
 		assert_eq!((settings.remote, settings.local_sockid), (server(), self.local_sockid));
 		assert!(
 			PacketCount(1) <= settings.max_flow_size && settings.max_flow_size <= ours.max_flow_size,
@@ -659,52 +544,86 @@ impl CallerRun {
 		] {
 			assert!((own..=MAX_LATENCY).contains(&latency), "a latency of {latency:?}");
 		}
-		assert!(
-			self.started <= settings.socket_start_time && settings.socket_start_time <= self.now,
-			"started at {:?}",
-			settings.socket_start_time
-		);
-		assert_eq!(settings.peer_last_seen, self.now);
+		assert_eq!(settings.socket_start_time, self.handshake_at);
+		assert_eq!(settings.peer_last_seen, self.run.now);
 	}
 }
 
 /// Run a connection's timers, send everything it has, release what it holds, and check its
-/// buffers, and that it sends media only as `encrypted` allows. Returns what it sent.
+/// buffers, that it sends media only as `encrypted` allows, and that repairs stay within `budget`
+/// payload bytes. Returns what it sent and whether it is still open.
 fn drive(
-	connection: &mut DuplexConnection,
+	connection: &mut Connection,
 	now: Instant,
 	encrypted: Option<MediaDirection>,
-	refuse_retransmits: bool,
-) -> Vec<Packet> {
-	connection.check_timers(now);
+	mut budget: u64,
+) -> (Vec<Packet>, bool) {
 	let mut sent = Vec::new();
-	while let Some((packet, _)) = connection.next_packet_with(now, |d| !refuse_retransmits || d.seq_number.0 & 1 == 0) {
-		wire(&packet);
-		if let Packet::Data(data) = &packet {
-			assert!(
-				!(refuse_retransmits && data.retransmitted && data.seq_number.0 & 1 != 0),
-				"sent a refused retransmission: {packet:?}"
-			);
-			match encrypted {
-				Some(MediaDirection::Receive) => panic!("a receiving connection sent media: {packet:?}"),
-				Some(MediaDirection::Send) => assert_ne!(data.encryption, DataEncryption::None, "sent plaintext media"),
-				None => assert_eq!(data.encryption, DataEncryption::None, "encrypted without keys"),
+	let mut buf = Vec::new();
+	let mut open = true;
+	// One deadline can arm another as it passes, but no more than that.
+	for turn in 0.. {
+		assert!(turn < 4, "it spins");
+		connection.handle_timeout(now);
+		while let Some(transmit) = connection.poll_transmit(now, budget, MAX_DATAGRAMS, &mut buf) {
+			let datagrams = buf.chunks(transmit.segment_size.unwrap_or(buf.len()));
+			assert_eq!(datagrams.len() > 1, transmit.segment_size.is_some());
+			assert!(datagrams.len() <= MAX_DATAGRAMS, "joined {} datagrams", datagrams.len());
+			let mut repaired = 0;
+			for packet in datagrams.map(wire) {
+				if let Packet::Data(data) = &packet {
+					if data.retransmitted {
+						repaired += data.payload.len() as u64;
+					}
+					match encrypted {
+						Some(MediaDirection::Receive) => panic!("a receiving connection sent media: {packet:?}"),
+						Some(MediaDirection::Send) => {
+							assert_ne!(data.encryption, DataEncryption::None, "sent plaintext media")
+						}
+						None => assert_eq!(data.encryption, DataEncryption::None, "encrypted without keys"),
+					}
+				}
+				sent.push(packet);
 			}
+			assert_eq!(transmit.retransmitted, repaired);
+			budget = budget.checked_sub(repaired).expect("repairs past the budget");
 		}
-		sent.push(packet);
+		while connection.poll_recv(now).is_some() {}
+		connection.assert_bounded();
+		while let Some(event) = connection.poll_event() {
+			assert!(open, "{event:?} after it closed");
+			open = !matches!(event, Event::Closed(_));
+		}
+		if connection.poll_timeout().is_none_or(|at| at > now) {
+			break;
+		}
 	}
-	while connection.next_data(now).is_some() {}
-	connection.assert_bounded();
-	sent
+	(sent, open)
 }
 
-/// `packet` serialized, checking that it parses back unchanged, as a peer would read it.
-fn wire(packet: &Packet) -> Vec<u8> {
-	let mut bytes = Vec::new();
-	packet.serialize(&mut bytes);
-	let parsed = Packet::parse(&mut &bytes[..], false).expect("sent a packet that does not parse");
-	assert!(parsed == *packet, "sent {packet:?}, which parses as {parsed:?}");
-	bytes
+/// The one datagram `connection` has to send at `now`, if it has any.
+fn transmit(connection: &mut Connection, now: Instant) -> Option<Packet> {
+	let mut buf = Vec::new();
+	let sent = connection.poll_transmit(now, 0, 1, &mut buf)?;
+	assert_eq!(sent.remote, server());
+	Some(wire(&buf))
+}
+
+fn handshake(packet: &Packet) -> Option<&HandshakeControlInfo> {
+	match packet {
+		Packet::Control(ControlPacket {
+			control_type: ControlTypes::Handshake(shake),
+			..
+		}) => Some(shake),
+		_ => None,
+	}
+}
+
+/// The packet in `datagram`, one this crate sent, checking that it serializes back unchanged.
+fn wire(datagram: &[u8]) -> Packet {
+	let packet = Packet::parse(&mut &datagram[..], false).expect("sent a packet that does not parse");
+	assert_eq!(serialize(&packet), datagram, "sent something other than {packet:?}");
+	packet
 }
 
 /// Point `datagram` at the `socket` and `cookie` a peer would have learned: every datagram but
@@ -764,56 +683,42 @@ pub(crate) fn start() -> Instant {
 	Instant::from_elapsed(Duration::from_secs(60))
 }
 
-/// The passphrase a fuzzed listener or encrypted connection uses, and the seeds were captured with.
-pub(crate) fn key_settings() -> KeySettings {
-	KeySettings {
-		direction: MediaDirection::Send,
+/// The keys a fuzzed connection carries media in `direction` under. The seeds were captured with this
+/// passphrase.
+pub(crate) fn keys(direction: MediaDirection) -> Encryption {
+	Encryption {
+		direction,
 		key_size: KeySize::AES128,
 		passphrase: Passphrase::try_from("a passphrase".to_string()).unwrap(),
 	}
 }
 
-/// A key refresh every 16 packets, announced 4 ahead, so a short input reaches several where
-/// libsrt's default waits 2^24 packets.
-fn key_refresh() -> KeyMaterialRefreshSettings {
-	KeyMaterialRefreshSettings::new(16, 4).expect("a valid refresh schedule")
-}
-
-/// A fuzzed caller's or generated listener's settings: libsrt's defaults, with [`key_settings`]
-/// for `encrypted` media, refreshed on [`key_refresh`].
-fn init_settings(encrypted: Option<MediaDirection>) -> ConnInitSettings {
-	ConnInitSettings {
-		key_settings: encrypted.map(|direction| KeySettings {
-			direction,
-			..key_settings()
-		}),
-		key_refresh: key_refresh(),
-		..ConnInitSettings::default()
-	}
+/// libsrt's defaults, but for a key refresh every 16 packets, announced 4 ahead, so a short input
+/// reaches several where libsrt's own waits 2^24 packets.
+fn config() -> Config {
+	Config::default().with_key_refresh(16, 4)
 }
 
 /// The keys of a fuzzed connection carrying media in `direction`: a sender's drawn from
-/// [`seeded`], or a receiver's copy of them, refreshed on [`key_refresh`].
+/// [`seeded`], or a receiver's copy of them.
 fn cipher(direction: MediaDirection) -> CipherSettings {
-	let sender = CipherSettings::new_random(&key_settings(), &key_refresh(), &mut Rng::from_source(&mut seeded()));
+	let refresh = config().settings(None).key_refresh;
+	let rng = &mut Rng::from_source(&mut seeded());
+	let sender = CipherSettings::new_random(&keys(MediaDirection::Send), &refresh, rng);
 	match direction {
 		MediaDirection::Send => sender,
 		MediaDirection::Receive => {
-			let keys = sender.wrap_keying_material().expect("fresh keys wrap");
-			let settings = KeySettings {
-				direction,
-				..key_settings()
-			};
-			CipherSettings::new(&settings, &key_refresh(), &keys, &mut Rng::from_source(&mut seeded()))
-				.expect("a sender's own keys unwrap")
+			let material = sender.wrap_keying_material().expect("fresh keys wrap");
+			let rng = &mut Rng::from_source(&mut seeded());
+			CipherSettings::new(&keys(direction), &refresh, &material, rng).expect("a sender's own keys unwrap")
 		}
 	}
 }
 
 /// A connection with libsrt's defaults, as a listener at [`peer`] would open it, keyed for
 /// `encrypted` media.
-pub(crate) fn open_connection(encrypted: Option<MediaDirection>, init_seq_num: SeqNumber) -> Connection {
-	Connection {
+pub(crate) fn open_connection(encrypted: Option<MediaDirection>, init_seq_num: SeqNumber) -> Opened {
+	Opened {
 		settings: ConnectionSettings {
 			remote: peer(),
 			remote_sockid: SocketId(1),
@@ -828,11 +733,8 @@ pub(crate) fn open_connection(encrypted: Option<MediaDirection>, init_seq_num: S
 			max_flow_size: PacketCount(8192),
 			send_tsbpd_latency: Duration::from_millis(120),
 			recv_tsbpd_latency: Duration::from_millis(120),
-			stream_id: None,
-			bandwidth: Default::default(),
 			recv_buffer_size: PacketCount(8192),
 			send_buffer_size: PacketCount(8192),
-			statistics_interval: Duration::from_secs(1),
 			peer_idle_timeout: Duration::from_secs(5),
 			too_late_packet_drop: true,
 		},
@@ -900,11 +802,7 @@ pub fn seeds() -> Vec<Seed> {
 			});
 		}
 
-		for (port, target, flags) in [
-			(0, "srt_listener", flags | ADAPT),
-			(0, "srt_listener", flags | ADAPT | ACCEPT),
-			(1, "srt_caller", flags | ADAPT),
-		] {
+		for (port, target, flags) in [(0, "srt_listener", flags | ADAPT), (1, "srt_caller", flags | ADAPT)] {
 			seeds.push(Seed {
 				target,
 				data: capture_side(flags, capture, port),
@@ -958,8 +856,8 @@ pub fn seeds() -> Vec<Seed> {
 	};
 
 	// The sender: a loss straddling the wrap, an acknowledgement inside it, and one past what
-	// was sent, both with every retransmission allowed and with odd ones refused.
-	for flags in [ADAPT, ADAPT | REFUSE_RETRANSMITS] {
+	// was sent, both with every repair paid for and with one a turn.
+	for flags in [ADAPT, ADAPT | BUDGET] {
 		let mut sender = vec![flags];
 		sender.extend_from_slice(&isn.as_raw().to_be_bytes());
 		sender.push(1);
@@ -1020,7 +918,7 @@ fn connection_session(flags: u8, burst: u8) -> Vec<u8> {
 		MediaDirection::Receive => MediaDirection::Send,
 	});
 	let opened = open_connection(encrypted, isn);
-	let mut peer = DuplexConnection::new(Connection {
+	let opened = Opened {
 		settings: ConnectionSettings {
 			remote: server(),
 			remote_sockid: SocketId(2),
@@ -1028,17 +926,18 @@ fn connection_session(flags: u8, burst: u8) -> Vec<u8> {
 			..opened.settings
 		},
 		..opened
-	});
+	};
+	let mut peer = Connection::opened(start(), None, opened);
 	let mut to_peer = Vec::new();
 	for _ in 0..150 {
 		let now = run.now.saturating_add(TICK);
 		if encrypted == Some(MediaDirection::Send) {
-			peer.handle_data_input(now, Some((now, PEER_PAYLOAD)));
+			peer.send(now, now, PEER_PAYLOAD).expect("an open connection sends");
 		}
 		for packet in mem::take(&mut to_peer) {
-			peer.handle_packet_input(now, Ok((packet, server())));
+			peer.handle(now, Received::new(server(), None, &serialize(&packet)[..]));
 		}
-		let sent = drive(&mut peer, now, encrypted, false);
+		let (sent, _) = drive(&mut peer, now, encrypted, u64::MAX);
 		to_peer = exchange(&mut data, &sent, |record| run.step(record));
 	}
 	data
@@ -1048,30 +947,24 @@ fn connection_session(flags: u8, burst: u8) -> Vec<u8> {
 /// 100 ticks: the handshake, then the connection it opens, which sends media if keyed to.
 fn caller_session(flags: u8, encrypted: Option<MediaDirection>) -> Vec<u8> {
 	let mut data = vec![flags];
-	let (mut run, induction) = CallerRun::new(flags);
-	let mut listener = MultiplexListener::new(run.now, server(), init_settings(encrypted), &mut seeded());
-	let mut driver = Driver::default();
-	let mut to_listener = vec![induction];
+	let (mut caller, induction) = CallerRun::new(flags);
+	let mut server = Server::new(encrypted);
+	let mut to_server = vec![induction];
 	for _ in 0..100 {
-		let now = run.now.saturating_add(TICK);
+		let now = caller.run.now.saturating_add(TICK);
 		let mut sent = Vec::new();
-		for packet in mem::take(&mut to_listener) {
-			handle(
-				&mut listener,
-				&mut driver,
-				now,
-				Input::Packet(Ok((packet, peer()))),
-				&mut sent,
-			);
+		for packet in mem::take(&mut to_server) {
+			sent.extend(server.handle(now, peer(), &serialize(&packet), 0));
 		}
-		handle(&mut listener, &mut driver, now, Input::Timer, &mut sent);
-		for connection in driver.connections.values_mut() {
-			if encrypted == Some(MediaDirection::Send) {
-				connection.handle_data_input(now, Some((now, PEER_PAYLOAD)));
+		if encrypted == Some(MediaDirection::Send) {
+			for connection in server.connections.values_mut() {
+				connection
+					.send(now, now, PEER_PAYLOAD)
+					.expect("an open connection sends");
 			}
-			sent.extend(drive(connection, now, encrypted, false));
 		}
-		to_listener = exchange(&mut data, &sent, |record| run.step(record));
+		sent.extend(server.drive(now));
+		to_server = exchange(&mut data, &sent, |record| caller.step(record));
 	}
 	data
 }

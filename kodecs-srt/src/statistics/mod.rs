@@ -6,7 +6,7 @@ use std::time::Duration;
 ///
 /// Packet and byte counts accumulate over the connection. Wire sizes assume 20 bytes
 /// of IPv4, 8 bytes of UDP and 16 bytes of SRT headers, even on IPv6. The buffer
-/// fields describe the last statistics update.
+/// fields describe the moment they were read.
 #[derive(Debug, Eq, PartialEq, Default, Clone)]
 #[non_exhaustive]
 pub struct SocketStatistics {

@@ -54,7 +54,7 @@ impl Decryption {
 		}
 	}
 
-	#[cfg(test)]
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn stream_keys(&self) -> Option<&StreamEncryptionKeys> {
 		self.cipher.as_ref().map(|cipher| &cipher.stream_keys)
 	}
@@ -173,7 +173,7 @@ impl Encryption {
 		Ok(None)
 	}
 
-	#[cfg(test)]
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn stream_keys(&self) -> Option<&StreamEncryptionKeys> {
 		self.0.as_ref().map(|state| &state.cipher.stream_keys)
 	}

@@ -1,325 +1,150 @@
-use std::{cmp::min, net::SocketAddr, time::Duration};
+//! A call and the listener it reaches, over a simulated network.
 
-use crate::Instant;
+use std::time::Duration;
 
+use bytes::Bytes;
 use rand::{SeedableRng, rngs::StdRng};
-use rand_distr::{Bernoulli, Normal};
-use tracing::debug;
 
+use super::{
+	peer::{CALLER, LISTENER, parse, transmit},
+	simulator::*,
+};
 use crate::{
-	connection::{DuplexConnection, Input},
-	listener::{self, AccessControlResponse, MultiplexListener},
-	packet::*,
-	protocol::pending_connection::ConnectionReject,
-	protocol::pending_connection::connect::{
-		ConclusionStep, ConclusionWait, Configured, Connect, InductionStep, InductionWait,
-	},
-	settings::*,
+	Config, Connection, Dial, Encryption, Event, Instant, KeySize, Listener, ListenerEvent, MediaDirection, Reason,
+	Received,
+	access::CoreRejectReason,
+	packet::{DataEncryption, Packet},
 };
 
-use super::simulator::*;
-
-const CONN_TICK_TIME: Duration = Duration::from_millis(100);
-
-#[expect(clippy::large_enum_variant, reason = "a test")]
-enum CallerPhase {
-	Configured(Connect<Configured>),
-	Induction(Connect<InductionWait>),
-	Conclusion(Connect<ConclusionWait>),
+/// How a call ended up, once it connected or closed.
+struct Call {
+	now: Instant,
+	caller: Connection,
+	/// How it closed, unless it connected.
+	closed: Option<Reason>,
+	/// The listener's end, if it accepted the call.
+	accepted: Option<Connection>,
 }
 
-#[expect(clippy::large_enum_variant, reason = "a test")]
-enum ConnectEntity {
-	/// A listener, and the passphrase it accepts each caller with.
-	PendingL(MultiplexListener, Option<KeySettings>),
-	PendingC(CallerPhase, Instant),
-	Done(Option<DuplexConnection>),
-}
-
-struct Conn {
-	a: ConnectEntity,
-	b: ConnectEntity,
-	conn: NetworkSimulator,
-	sim: RandomLossSimulation,
-}
-
-impl ConnectEntity {
-	fn handle_packet(
-		&mut self,
-		packet: Packet,
-		now: Instant,
-		remote_sa: SocketAddr,
-		conn: &mut NetworkSimulator,
-		sim: &mut RandomLossSimulation,
-	) -> Result<(), ConnectionReject> {
-		match std::mem::replace(self, ConnectEntity::Done(None)) {
-			ConnectEntity::PendingL(mut l, key_settings) => {
-				// Accept whatever asks, and hand the connection over once it opens.
-				let mut input = listener::Input::Packet(Ok((packet, remote_sa)));
-				let opened = loop {
-					input = match l.handle_input(now, input) {
-						listener::Action::SendPacket(pack) | listener::Action::RejectConnection(_, _, pack) => {
-							conn.send_lossy(sim, now, pack);
-							break None;
-						}
-						listener::Action::RequestAccess(id, _) => listener::Input::AccessResponse(Some((
-							id,
-							AccessControlResponse::Accepted(key_settings.clone()),
-						))),
-						listener::Action::OpenConnection(_, opened) => break Some(*opened),
-						_ => break None,
-					};
-				};
-				if let Some((pack, c)) = opened {
-					if let Some(pack) = pack {
-						conn.send_lossy(sim, now, pack);
-					}
-					*self = ConnectEntity::Done(Some(DuplexConnection::new(c)));
-				} else {
-					*self = ConnectEntity::PendingL(l, key_settings);
-				}
+/// Call a listener that accepts any caller under `ours`, over `link`.
+fn call(config: &Config, theirs: Option<Encryption>, ours: Option<Encryption>, link: Link, seed: u64) -> Call {
+	let start = Instant::ZERO;
+	let dial = Dial {
+		remote: LISTENER.into(),
+		local: None,
+		stream_id: None,
+		encryption: theirs,
+	};
+	let mut caller = Connection::dial(start, dial, config, &mut StdRng::seed_from_u64(2));
+	let mut listener = Listener::new(start, &Config::default(), &mut StdRng::seed_from_u64(1));
+	let mut accepted: Option<Connection> = None;
+	let mut network = Network::new(link, seed);
+	let mut buf = Vec::new();
+	let mut now = start;
+	loop {
+		while let Some((to, datagram)) = network.receive(now) {
+			if to == To::Sender {
+				caller.handle(now, Received::new(LISTENER.into(), None, &datagram[..]));
+				continue;
 			}
-			ConnectEntity::PendingC(phase, nct) => match phase {
-				CallerPhase::Configured(c) => {
-					*self = ConnectEntity::PendingC(CallerPhase::Configured(c), nct);
+			match listener.handle(now, Received::new(CALLER.into(), None, &datagram[..])) {
+				Some(ListenerEvent::Incoming(incoming)) => {
+					accepted = listener.accept(now, incoming, ours.clone()).ok().map(|(_, c)| c);
 				}
-				CallerPhase::Induction(c) => match c.handle_packet(Ok((packet, remote_sa)), now) {
-					InductionStep::Concluding(next, pack) => {
-						conn.send_lossy(sim, now, pack);
-						*self = ConnectEntity::PendingC(CallerPhase::Conclusion(next), nct);
-					}
-					InductionStep::Pending(c) | InductionStep::NotHandled(c, _) => {
-						*self = ConnectEntity::PendingC(CallerPhase::Induction(c), nct);
-					}
-					InductionStep::Failure(err) => panic!("unexpected caller failure: {err}"),
+				Some(ListenerEvent::Connection(_, received)) => {
+					accepted.as_mut().expect("it opened").handle(now, received);
+				}
+				None => {}
+			}
+		}
+		caller.handle_timeout(now);
+		while let Some(datagram) = transmit(&mut caller, now) {
+			network.send(now, To::Receiver, &datagram);
+		}
+		while listener.poll_transmit(&mut buf).is_some() {
+			network.send(now, To::Sender, &buf);
+		}
+		while let Some(datagram) = accepted.as_mut().and_then(|connection| transmit(connection, now)) {
+			network.send(now, To::Sender, &datagram);
+		}
+		if let Some(event) = caller.poll_event() {
+			return Call {
+				now,
+				caller,
+				closed: match event {
+					Event::Closed(reason) => Some(reason),
+					Event::Connected(_) => None,
 				},
-				CallerPhase::Conclusion(c) => match c.handle_packet(Ok((packet, remote_sa)), now) {
-					ConclusionStep::Connected(c) => {
-						*self = ConnectEntity::Done(Some(DuplexConnection::new(c)));
-					}
-					ConclusionStep::Rejected(r) => return Err(r),
-					ConclusionStep::Pending(c) | ConclusionStep::NotHandled(c, _) => {
-						*self = ConnectEntity::PendingC(CallerPhase::Conclusion(c), nct);
-					}
-					ConclusionStep::Failure(err) => panic!("unexpected caller failure: {err}"),
-				},
-			},
-			ConnectEntity::Done(Some(mut c)) => {
-				c.handle_packet_input(now, Ok((packet, remote_sa)));
-				if let Some(pack) = c.next_packet(now) {
-					conn.send_lossy(sim, now, pack);
-				}
-				*self = ConnectEntity::Done(Some(c));
-			}
-			ConnectEntity::Done(None) => unreachable!("ConnectEntity is drained"),
+				accepted,
+			};
 		}
-		Ok(())
-	}
-
-	fn handle_tick(&mut self, now: Instant, sim: &mut RandomLossSimulation, conn: &mut NetworkSimulator) {
-		let ConnectEntity::PendingC(_, nct) = self else {
-			return;
-		};
-		if now < *nct {
-			return;
-		}
-		let next_tick = nct.saturating_add(CONN_TICK_TIME);
-		let ConnectEntity::PendingC(phase, _) = std::mem::replace(self, ConnectEntity::Done(None)) else {
-			unreachable!();
-		};
-		let (next_phase, pack) = match phase {
-			CallerPhase::Configured(c) => {
-				let (next, pack) = c.start();
-				(CallerPhase::Induction(next), pack)
-			}
-			CallerPhase::Induction(c) => {
-				let pack = c.retransmit();
-				(CallerPhase::Induction(c), pack)
-			}
-			CallerPhase::Conclusion(c) => {
-				let pack = c.retransmit(now);
-				(CallerPhase::Conclusion(c), pack)
-			}
-		};
-		conn.send_lossy(sim, now, pack);
-		*self = ConnectEntity::PendingC(next_phase, next_tick);
-	}
-
-	fn next_tick_time(&self) -> Option<Instant> {
-		match self {
-			ConnectEntity::Done(_) | ConnectEntity::PendingL(..) => None,
-			ConnectEntity::PendingC(_, ntt) => Some(*ntt),
-		}
+		let wakes = [caller.poll_timeout(), network.next_arrival()];
+		now = wakes.into_iter().flatten().min().expect("the call goes on");
 	}
 }
 
 #[test]
 fn precise_ts0() {
-	let r_sa = ([127, 0, 0, 1], 2222).into();
-	let s_sa: SocketAddr = ([127, 0, 0, 1], 2224).into();
-
 	let rtt2 = Duration::from_millis(500);
-
 	let start = Instant::ZERO;
-
-	let send = ConnectEntity::PendingC(
-		connect(
-			r_sa,
-			s_sa.ip(),
-			ConnInitSettings {
-				send_latency: Duration::from_millis(2000),
-				..ConnInitSettings::default()
-			},
-		),
-		start,
-	);
-
-	let recv = ConnectEntity::PendingL(
-		MultiplexListener::new(
-			start,
-			r_sa,
-			ConnInitSettings {
-				..ConnInitSettings::default()
-			},
-			&mut StdRng::seed_from_u64(1),
-		),
-		None,
-	);
-
-	let conn = NetworkSimulator::new(s_sa, r_sa);
-
-	let sim = RandomLossSimulation {
-		rng: StdRng::seed_from_u64(0),
-		delay_dist: Normal::new(rtt2.as_secs_f64(), 0.0).unwrap(),
-		drop_dist: Bernoulli::new(0.).unwrap(),
-	};
-
-	let (a, b) = complete(
-		Conn {
-			a: send,
-			b: recv,
-			conn,
-			sim,
-		},
-		start,
-	)
-	.unwrap();
+	let call = call(&Config::default(), None, None, Link::clean(rtt2), 0);
+	assert_eq!(call.closed, None);
 
 	// The caller times its induction round trip.
-	assert_eq!(a.settings().rtt, rtt2 * 2);
-	assert_eq!(a.settings().socket_start_time, start.saturating_add(rtt2 * 2));
+	let caller = call.caller.engine().settings();
+	assert_eq!(caller.rtt, rtt2 * 2);
+	assert_eq!(caller.socket_start_time, start.saturating_add(rtt2 * 2));
 	// The listener answered the induction without keeping state, so it starts from libsrt's
 	// initial 100ms RTT, half of it before the conclusion arrived; each receiver re-anchors
 	// its clock on the first packet it gets.
 	let handshake_rtt = Duration::from_millis(100);
-	assert_eq!(b.settings().rtt, handshake_rtt);
+	let accepted = call.accepted.expect("the listener accepted");
+	let listener = accepted.engine().settings();
+	assert_eq!(listener.rtt, handshake_rtt);
 	assert_eq!(
-		b.settings().socket_start_time,
+		listener.socket_start_time,
 		start.saturating_add(rtt2 * 3).saturating_sub(handshake_rtt / 2)
 	);
 }
 
+/// A call repeats what is lost for as long as it lasts, and past that says it timed out.
 #[test]
 fn lossy_connect() {
-	for seed in 0..100 {
-		do_lossy_connect(seed);
-	}
-}
-
-fn do_lossy_connect(seed: u64) {
-	let c_sa: SocketAddr = ([127, 0, 0, 1], 2222).into();
-	let l_sa: SocketAddr = ([127, 0, 0, 1], 2224).into();
-
-	let start = Instant::ZERO;
-
-	let conn = NetworkSimulator::new(c_sa, l_sa);
-
-	let sim = RandomLossSimulation {
-		rng: StdRng::seed_from_u64(seed),
-		delay_dist: Normal::new(0.02, 0.02).unwrap(),
-		drop_dist: Bernoulli::new(0.7).unwrap(),
+	let connected = |loss| {
+		let calls = (0..100).filter(|seed| {
+			let link = Link::lossy(Duration::from_millis(20), Duration::from_millis(20), loss);
+			let call = call(&Config::default(), None, None, link, *seed);
+			match call.closed {
+				None => assert!(call.accepted.is_some(), "only an accepted call connects"),
+				Some(reason) => {
+					assert_eq!(reason, Reason::Timeout);
+					assert_eq!(call.now, Instant::from_elapsed(Duration::from_secs(3)));
+				}
+			}
+			call.closed.is_none()
+		});
+		calls.count()
 	};
-
-	let c = ConnectEntity::PendingC(
-		connect(
-			l_sa,
-			c_sa.ip(),
-			ConnInitSettings {
-				..ConnInitSettings::default()
-			},
-		),
-		start,
-	);
-
-	let l = ConnectEntity::PendingL(
-		MultiplexListener::new(
-			start,
-			l_sa,
-			ConnInitSettings {
-				..ConnInitSettings::default()
-			},
-			&mut StdRng::seed_from_u64(1),
-		),
-		None,
-	);
-
-	complete(Conn { a: c, b: l, conn, sim }, start).unwrap();
+	// Each of the 30 tries in 3 s crosses the link twice, and the handshake needs two to.
+	assert_eq!(connected(0.4), 100);
+	assert!((1..100).contains(&connected(0.8)));
 }
 
-fn key_settings(key_size: KeySize) -> KeySettings {
-	KeySettings {
-		direction: MediaDirection::Send,
+fn encryption(direction: MediaDirection, key_size: KeySize) -> Option<Encryption> {
+	Some(Encryption {
+		direction,
 		key_size,
-		passphrase: Passphrase::try_from("a passphrase".to_string()).unwrap(),
-	}
+		passphrase: "a passphrase".to_string().try_into().unwrap(),
+	})
 }
 
-fn encrypted_handshake(
-	size: KeySize,
-	minimum: KeySize,
-) -> Result<(DuplexConnection, DuplexConnection), ConnectionReject> {
-	let c_sa: SocketAddr = ([127, 0, 0, 1], 2222).into();
-	let l_sa: SocketAddr = ([127, 0, 0, 1], 2224).into();
-	let start = Instant::ZERO;
-
-	let c = ConnectEntity::PendingC(
-		connect(
-			l_sa,
-			c_sa.ip(),
-			ConnInitSettings {
-				key_settings: Some(key_settings(size)),
-				..ConnInitSettings::default()
-			},
-		),
-		start,
-	);
-	let l = ConnectEntity::PendingL(
-		MultiplexListener::new(
-			start,
-			l_sa,
-			ConnInitSettings {
-				..ConnInitSettings::default()
-			},
-			&mut StdRng::seed_from_u64(1),
-		),
-		Some(KeySettings {
-			direction: MediaDirection::Receive,
-			..key_settings(minimum)
-		}),
-	);
-	let sim = RandomLossSimulation {
-		rng: StdRng::seed_from_u64(0),
-		delay_dist: Normal::new(0.02, 0.0).unwrap(),
-		drop_dist: Bernoulli::new(0.).unwrap(),
-	};
-	complete(
-		Conn {
-			a: c,
-			b: l,
-			conn: NetworkSimulator::new(c_sa, l_sa),
-			sim,
-		},
-		start,
+fn encrypted_call(size: KeySize, minimum: KeySize) -> Call {
+	call(
+		&Config::default(),
+		encryption(MediaDirection::Send, size),
+		encryption(MediaDirection::Receive, minimum),
+		Link::clean(Duration::from_millis(20)),
+		0,
 	)
 }
 
@@ -333,17 +158,12 @@ fn listener_key_size_policy() {
 		(AES256, &[AES256][..]),
 	] {
 		for size in [AES128, AES192, AES256] {
-			let result = encrypted_handshake(size, minimum);
+			let call = encrypted_call(size, minimum);
 			if acceptable.contains(&size) {
-				let (_, listener) = result.unwrap();
-				assert_eq!(listener.stream_keys().unwrap().key_size(), size);
+				let listener = call.accepted.unwrap();
+				assert_eq!(listener.engine().stream_keys().unwrap().key_size(), size);
 			} else {
-				assert!(matches!(
-					result,
-					Err(ConnectionReject::Rejected(RejectReason::Core(
-						CoreRejectReason::Unsecure
-					)))
-				));
+				assert_eq!(call.closed, Some(Reason::Refused(CoreRejectReason::Unsecure.into())));
 			}
 		}
 	}
@@ -352,106 +172,41 @@ fn listener_key_size_policy() {
 /// An accepted caller keeps its chosen key size and data crosses encrypted.
 #[test]
 fn encrypted_connect() {
-	let start = Instant::ZERO;
-	let (mut caller, mut listener) = encrypted_handshake(KeySize::AES192, KeySize::AES128).unwrap();
-	let c_sa = listener.settings().remote;
-	let caller_keys = caller.stream_keys().expect("the caller encrypts");
-	let listener_keys = listener.stream_keys().expect("the listener encrypts");
-	assert_eq!(caller_keys, listener_keys);
-	assert_eq!(listener_keys.key_size(), KeySize::AES192);
+	let Call {
+		mut now,
+		mut caller,
+		accepted,
+		..
+	} = encrypted_call(KeySize::AES192, KeySize::AES128);
+	let mut listener = accepted.unwrap();
+	assert!(matches!(listener.poll_event(), Some(Event::Connected(_))));
+	let caller_keys = caller.engine().stream_keys().expect("the caller encrypts");
+	assert_eq!(Some(caller_keys), listener.engine().stream_keys());
+	assert_eq!(caller_keys.key_size(), KeySize::AES192);
 
-	let mut now = start.saturating_add(Duration::from_secs(1));
-	let payload = bytes::Bytes::from_static(b"encrypted payload");
-	caller.handle_data_input(now, Some((now, payload.clone())));
-
-	let mut sent = Vec::new();
-	for _ in 0..10 {
-		caller.check_timers(now);
-		while let Some((packet, _)) = caller.next_packet(now) {
-			sent.push(packet);
-		}
-		now = now.saturating_add(Duration::from_millis(10));
-	}
-	let data = sent
-		.iter()
-		.find_map(|packet| match packet {
-			Packet::Data(data) => Some(data.clone()),
-			Packet::Control(_) => None,
-		})
-		.expect("a data packet");
-	assert_ne!(data.encryption, DataEncryption::None);
-	assert_ne!(data.payload, payload);
-
-	for packet in sent {
-		listener.handle_packet_input(now, Ok((packet, c_sa)));
-	}
-	let mut received = None;
-	for _ in 0..50 {
-		now = now.saturating_add(Duration::from_millis(100));
-		listener.check_timers(now);
-		if let Some((_, data)) = listener.next_data(now) {
-			received = Some(data);
-			break;
-		}
-	}
-	assert_eq!(received, Some(payload));
-}
-
-fn complete(mut conn: Conn, start: Instant) -> Result<(DuplexConnection, DuplexConnection), ConnectionReject> {
-	const TIME_LIMIT: Duration = Duration::from_secs(20);
-
-	let mut current_time = start;
-
-	loop {
-		assert!(current_time - start < TIME_LIMIT);
-
-		let sender_time = loop {
-			match conn.conn.sender.select_next_input(
-				current_time,
-				conn.a
-					.next_tick_time()
-					.unwrap_or(current_time.saturating_add(Duration::from_secs(1))),
-			) {
-				(time, Input::Packet(Ok((packet, sa)))) => {
-					debug!("b->a {:?}", packet);
-					conn.a.handle_packet(packet, time, sa, &mut conn.conn, &mut conn.sim)?
-				}
-				(time, Input::Timer) => break time,
-				_ => unreachable!(),
+	let payload = Bytes::from_static(b"encrypted payload");
+	caller.send(now, now, payload.clone()).unwrap();
+	let mut data = 0;
+	let received = loop {
+		caller.handle_timeout(now);
+		while let Some(datagram) = transmit(&mut caller, now) {
+			if let Packet::Data(sent) = parse(&datagram) {
+				data += 1;
+				assert_ne!(sent.encryption, DataEncryption::None);
+				assert_ne!(sent.payload, payload);
 			}
-		};
-		let recvr_time = loop {
-			match conn.conn.receiver.select_next_input(
-				current_time,
-				conn.b
-					.next_tick_time()
-					.unwrap_or(current_time.saturating_add(Duration::from_secs(1))),
-			) {
-				(time, Input::Packet(Ok((packet, sa)))) => {
-					debug!("a->b {:?}", packet);
-					conn.b.handle_packet(packet, time, sa, &mut conn.conn, &mut conn.sim)?
-				}
-				(time, Input::Timer) => break time,
-				_ => unreachable!(),
-			}
-		};
-
-		conn.a.handle_tick(current_time, &mut conn.sim, &mut conn.conn);
-		conn.b.handle_tick(current_time, &mut conn.sim, &mut conn.conn);
-
-		if let (ConnectEntity::Done(a), ConnectEntity::Done(b)) = (&mut conn.a, &mut conn.b) {
-			return Ok((a.take().unwrap(), b.take().unwrap()));
+			listener.handle(now, Received::new(CALLER.into(), None, &datagram[..]));
 		}
-
-		let next_time = min(sender_time, recvr_time);
-
-		current_time = next_time;
-	}
-}
-
-/// A caller starting at sequence number 0, so the test can predict what it sends.
-fn connect(remote: SocketAddr, local: std::net::IpAddr, settings: ConnInitSettings) -> CallerPhase {
-	let mut connect = Connect::new(remote, local, settings, None, &mut StdRng::seed_from_u64(2));
-	connect.starting_send_seqnum = SeqNumber::new_truncate(0);
-	CallerPhase::Configured(connect)
+		listener.handle_timeout(now);
+		if let Some((_, received)) = listener.poll_recv(now) {
+			break received;
+		}
+		now = [caller.poll_timeout(), listener.poll_timeout()]
+			.into_iter()
+			.flatten()
+			.min()
+			.unwrap();
+	};
+	assert_eq!(received, payload);
+	assert_ne!(data, 0);
 }

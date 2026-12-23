@@ -118,11 +118,8 @@ impl Arq {
 			max_flow_size: PacketCount(u64::from(budget.packets)),
 			send_tsbpd_latency: LATENCY,
 			recv_tsbpd_latency: LATENCY,
-			stream_id: None,
-			bandwidth: Default::default(),
 			recv_buffer_size: PacketCount(u64::from(budget.packets) + 1),
 			send_buffer_size: PacketCount(u64::from(budget.packets)),
-			statistics_interval: Duration::from_secs(10),
 			peer_idle_timeout: Duration::from_secs(5),
 			too_late_packet_drop: true,
 		};

@@ -8,8 +8,7 @@ each published on crates.io under its own version line.
 ## Plan
 
 m0 holds urgent work: broken landing, CI, or publishing, and fixes that cannot wait.
-m1 holds the next work: bugs that reach users, a Nightly people can trust, and a new
-API for [SRT](/quest/m1/kodecs-srt/README.md) that is hard to misuse.
+m1 holds the next work: bugs that reach users and a Nightly people can trust.
 m2 holds H.264 decoder speed, the same API work for the other forked crates, unsafe
 code moving here from MoQ, post-0.1.0 follow-ups, and recurring audits.
 Kodecs owns reusable crate changes and publishing; MoQ owns downstream adoption
