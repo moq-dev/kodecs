@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.6.1...kodecs-vaapi-v0.7.0) - 2026-12-23
+
+### Added
+
+- *(kodecs-vaapi)* [**breaking**] return what callers need from encode and probe ([#482](https://github.com/moq-dev/kodecs/pull/482))
+
+### Fixed
+
+- *(kodecs-vaapi)* [**breaking**] keep pictures valid and accounted for ([#475](https://github.com/moq-dev/kodecs/pull/475))
+- *(kodecs-vaapi)* pass the ITU H.264 streams on Intel and AMD ([#460](https://github.com/moq-dev/kodecs/pull/460))
+
 ## [0.6.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.6.0...kodecs-vaapi-v0.6.1) - 2026-12-22
 
 ### Other

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.4.2...kodecs-rtmp-v0.5.0) - 2026-12-23
+
+### Added
+
+- *(kodecs-rtmp)* add a client that hands off to a publisher or player ([#505](https://github.com/moq-dev/kodecs/pull/505))
+- *(kodecs-rtmp)* add a server that hands off to a publisher or player ([#470](https://github.com/moq-dev/kodecs/pull/470))
+- *(kodecs-rtmp)* [**breaking**] drop repeated names and rounding from session events ([#463](https://github.com/moq-dev/kodecs/pull/463))
+
+### Other
+
+- *(deps)* move to swole 0.3.0 ([#495](https://github.com/moq-dev/kodecs/pull/495))
+
 ## [0.4.2](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.4.1...kodecs-rtmp-v0.4.2) - 2026-12-22
 
 ### Fixed

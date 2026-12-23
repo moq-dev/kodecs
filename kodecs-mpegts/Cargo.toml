@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-mpegts"
-version = "0.1.0"
+version = "0.2.0"
 description = "Sans-io MPEG transport stream demultiplexing, packetization, T-STD scheduling and clock recovery"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 readme = "README.md"
@@ -20,8 +20,8 @@ fuzz = []
 bitstream-io = "4.10"
 bytes = "1"
 crc = "3"
-kodecs-h264 = { path = "../kodecs-h264", version = "0.5.3" }
-kodecs-h265 = { path = "../kodecs-h265", version = "0.4.1" }
+kodecs-h264 = { path = "../kodecs-h264", version = "0.6.0" }
+kodecs-h265 = { path = "../kodecs-h265", version = "0.4.2" }
 memchr = "2"
 rustc-hash = "2"
 thiserror = "2"

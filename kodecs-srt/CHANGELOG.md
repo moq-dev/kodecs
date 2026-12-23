@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.4](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.6.3...kodecs-srt-v0.6.4) - 2026-12-23
+
+### Added
+
+- *(kodecs-srt)* a Listener that hands out connections ([#487](https://github.com/moq-dev/kodecs/pull/487))
+- *(kodecs-srt)* one Connection from dial to close ([#473](https://github.com/moq-dev/kodecs/pull/473))
+
+### Fixed
+
+- *(kodecs-srt)* follow a drifting peer clock through jitter ([#461](https://github.com/moq-dev/kodecs/pull/461))
+- *(kodecs-srt)* recover from loss without resending what arrived ([#454](https://github.com/moq-dev/kodecs/pull/454))
+
+### Other
+
+- *(deps)* move to swole 0.3.0 ([#495](https://github.com/moq-dev/kodecs/pull/495))
+
 ## [0.6.3](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.6.2...kodecs-srt-v0.6.3) - 2026-12-22
 
 ### Fixed

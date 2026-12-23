@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.5.0...kodecs-nvenc-v0.6.0) - 2026-12-23
+
+### Added
+
+- *(kodecs-nvenc)* [**breaking**] encode a picture with one safe call ([#488](https://github.com/moq-dev/kodecs/pull/488))
+- *(kodecs-nvenc)* query an encoder capability before starting a session ([#486](https://github.com/moq-dev/kodecs/pull/486))
+- *(kodecs-nvenc)* [**breaking**] decode H.264, H.265, and AV1 on NVDEC ([#472](https://github.com/moq-dev/kodecs/pull/472))
+
+### Fixed
+
+- *(kodecs-nvenc)* compile on Windows ([#498](https://github.com/moq-dev/kodecs/pull/498))
+- *(kodecs-nvenc)* [**breaking**] make every NVDEC enum an integer newtype ([#464](https://github.com/moq-dev/kodecs/pull/464))
+
 ### Added
 
 - `decode::Decoder`, a safe NVDEC decoder for 8-bit 4:2:0 H.264, H.265, and AV1. It returns NV12

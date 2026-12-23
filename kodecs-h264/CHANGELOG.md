@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.5.3...kodecs-h264-v0.6.0) - 2026-12-23
+
+### Added
+
+- *(kodecs-h264)* configure the decoder's reorder depth and maximum level ([#480](https://github.com/moq-dev/kodecs/pull/480))
+- *(kodecs-h264)* encode macroblock rows on several threads ([#483](https://github.com/moq-dev/kodecs/pull/483))
+
+### Fixed
+
+- *(kodecs-h264)* recover from loss and join at recovery points ([#453](https://github.com/moq-dev/kodecs/pull/453))
+
+### Other
+
+- *(kodecs-h264)* decode 2-21% faster with one check a predicted block ([#502](https://github.com/moq-dev/kodecs/pull/502))
+- *(kodecs-h264)* decode 9-23% faster with vector interpolation and residuals ([#500](https://github.com/moq-dev/kodecs/pull/500))
+- *(kodecs-h264)* decode 4-17% faster with fewer branches ([#499](https://github.com/moq-dev/kodecs/pull/499))
+- *(kodecs-h264)* decode CABAC residuals 25% cheaper ([#491](https://github.com/moq-dev/kodecs/pull/491))
+- *(kodecs-h264)* decode 8-13% faster with vector pixel kernels ([#485](https://github.com/moq-dev/kodecs/pull/485))
+- *(kodecs-h264)* encode about five times faster ([#456](https://github.com/moq-dev/kodecs/pull/456))
+- *(h264)* cover isolated outer edges in macroblock deblocking ([#426](https://github.com/moq-dev/kodecs/pull/426))
+
 ## [0.5.3](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.5.2...kodecs-h264-v0.5.3) - 2026-12-22
 
 ### Other
