@@ -36,7 +36,7 @@ pub enum Set {
 	/// Portable Rust the compiler vectorizes, for every width.
 	Portable,
 	/// `core::arch` intrinsics of the vectors every target of its kind has, SSE2 or NEON, for every
-	/// width.
+	/// width, but [`Set::Portable`]'s chroma with SSE2.
 	Baseline,
 	/// `core::arch` AVX2 intrinsics.
 	Intrinsics,
@@ -927,19 +927,30 @@ impl Kernels {
 		[w, h]: [usize; 2],
 		fraction: [u8; 2],
 	) {
-		#[cfg(target_arch = "x86_64")]
-		if matches!(self.set, Set::Intrinsics | Set::Asm) {
+		#[cfg(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64"))]
+		{
+			#[cfg(target_arch = "x86_64")]
 			use kernels::intrinsics::chroma;
-			// SAFETY: `Kernels::new` makes these sets only where this CPU has AVX2.
-			unsafe {
-				match w {
-					8 => chroma::<8>(write, dst, dst_stride, src, at, src_stride, h, fraction),
-					4 => chroma::<4>(write, dst, dst_stride, src, at, src_stride, h, fraction),
-					2 => chroma::<2>(write, dst, dst_stride, src, at, src_stride, h, fraction),
-					w => unreachable!("no {w}-wide chroma block"),
+			#[cfg(target_arch = "aarch64")]
+			use simd::chroma;
+			let vectors = match self.set {
+				Set::Intrinsics | Set::Asm => true,
+				Set::Baseline => cfg!(target_arch = "aarch64"),
+				Set::Scalar | Set::Portable => false,
+			};
+			if vectors {
+				// SAFETY: every such aarch64 target has NEON, by the `cfg`, and `Kernels::new` makes the
+				// AVX2 sets only where this CPU has it.
+				unsafe {
+					match w {
+						8 => chroma::<8>(write, dst, dst_stride, src, at, src_stride, h, fraction),
+						4 => chroma::<4>(write, dst, dst_stride, src, at, src_stride, h, fraction),
+						2 => chroma::<2>(write, dst, dst_stride, src, at, src_stride, h, fraction),
+						w => unreachable!("no {w}-wide chroma block"),
+					}
 				}
+				return;
 			}
-			return;
 		}
 		let plane = match self.set {
 			Set::Scalar => kernels::scalar::chroma,

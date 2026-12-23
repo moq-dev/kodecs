@@ -1,7 +1,7 @@
 //! Luma 6-tap interpolation kernels (8.4.2.2.1), four ways: scalar Rust written
 //! from the spec's equations; portable Rust the compiler vectorizes for any target; `core::arch`
 //! AVX2 intrinsics; and AVX2 naked-function assembly. The SSE2 and NEON ones are in `simd`. Chroma's
-//! are the first three.
+//! are the first three, and NEON's.
 //!
 //! Every luma kernel has the same memory contract, which [`super::filter`] states and Verus proves
 //! each of this crate's calls through it meets: with `src` at the block's top-left integer

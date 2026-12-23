@@ -2,7 +2,12 @@
 //! or aarch64 target has. The compiler vectorizes the portable kernels' loops too, but reloads all six
 //! rows of taps for each row of output, and rebuilds a horizontal filter's overlapping loads from
 //! each other in long chains of shuffles.
+//!
+//! Chroma's kernel is NEON alone, as most of its gain is from multiplying bytes straight into 16-bit
+//! sums, which SSE2 cannot.
 
+#[cfg(target_arch = "aarch64")]
+pub use neon::chroma;
 #[cfg(target_arch = "aarch64")]
 use neon::*;
 #[cfg(target_arch = "x86_64")]
@@ -262,6 +267,8 @@ mod sse2 {
 mod neon {
 	use core::arch::aarch64::*;
 
+	use crate::decode::mc::Write;
+
 	pub type Lanes = int16x8_t;
 
 	/// The eight samples of `samples`, the first in its low byte.
@@ -351,5 +358,135 @@ mod neon {
 		pub fn apply(&self, v: Lanes) -> Lanes {
 			vshlq_s16(v, self.0)
 		}
+	}
+
+	/// 8-266 over `h` rows of `W` samples, 2, 4, or 8, of Cb and of Cr: each from `at` in its half of
+	/// `src`, displaced by `fx` and `fy` eighths of a sample, into its half of `dst`.
+	#[target_feature(enable = "neon")]
+	#[expect(clippy::too_many_arguments, reason = "a block's geometry")]
+	pub fn chroma<const W: usize>(
+		write: Write,
+		dst: [&mut [u8]; 2],
+		dst_stride: usize,
+		src: [&[u8]; 2],
+		at: usize,
+		src_stride: usize,
+		h: usize,
+		fraction: [u8; 2],
+	) {
+		// A const parameter, as the compiler does not reliably take a flag's branch out of the loops.
+		match write {
+			Write::Put => bilinear::<W, false>(dst, dst_stride, src, at, src_stride, h, fraction),
+			Write::Average => bilinear::<W, true>(dst, dst_stride, src, at, src_stride, h, fraction),
+		}
+	}
+
+	/// [`chroma`], averaged with the samples in `dst` if `AVERAGE`.
+	#[target_feature(enable = "neon")]
+	fn bilinear<const W: usize, const AVERAGE: bool>(
+		[cb_dst, cr_dst]: [&mut [u8]; 2],
+		dst_stride: usize,
+		[cb, cr]: [&[u8]; 2],
+		at: usize,
+		src_stride: usize,
+		h: usize,
+		[fx, fy]: [u8; 2],
+	) {
+		// Equal lengths let one bounds check serve both planes.
+		let len = cb.len().min(cr.len());
+		let (cb, cr) = (&cb[..len], &cr[..len]);
+		let len = cb_dst.len().min(cr_dst.len());
+		let (cb_dst, cr_dst) = (&mut cb_dst[..len], &mut cr_dst[..len]);
+		let mut put = |y: usize, mut samples: Planes| {
+			let to = y * dst_stride;
+			let (cb, cr) = (&mut cb_dst[to..to + W], &mut cr_dst[to..to + W]);
+			if AVERAGE {
+				let [cb, cr] = join::<W>(cb, cr);
+				samples = [vrhadd_u8(samples[0], cb), vrhadd_u8(samples[1], cr)];
+			}
+			split::<W>(samples, cb, cr);
+		};
+		// Row `y`'s samples, and those with the ones to their right.
+		let row = |y: usize| {
+			let from = at + y * src_stride;
+			join::<W>(&cb[from..from + W], &cr[from..from + W])
+		};
+		let pair = |y: usize| {
+			let from = at + y * src_stride;
+			let (cb, cr) = (&cb[from..from + W + 1], &cr[from..from + W + 1]);
+			[join::<W>(&cb[..W], &cr[..W]), join::<W>(&cb[1..], &cr[1..])]
+		};
+		// The weights are out of 8 along one axis, and out of 64 along both.
+		let between = |[a, b]: [Planes; 2], f: u8| {
+			let (near, far) = (vdup_n_u8(8 - f), vdup_n_u8(f));
+			let sum = |i: usize| vrshrn_n_u16::<3>(vmlal_u8(vmull_u8(a[i], near), b[i], far));
+			[sum(0), sum(1)]
+		};
+		match (fx, fy) {
+			(0, 0) => {
+				for y in 0..h {
+					put(y, row(y));
+				}
+			}
+			(_, 0) => {
+				for y in 0..h {
+					put(y, between(pair(y), fx));
+				}
+			}
+			(0, _) => {
+				let mut above = row(0);
+				for y in 0..h {
+					let below = row(y + 1);
+					put(y, between([above, below], fy));
+					above = below;
+				}
+			}
+			_ => {
+				let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
+				let [a, b, c, d] = weights.map(|w| vdup_n_u8(w));
+				let mut above = pair(0);
+				for y in 0..h {
+					let below = pair(y + 1);
+					let sum = |i: usize| {
+						let top = vmlal_u8(vmull_u8(above[0][i], a), above[1][i], b);
+						vrshrn_n_u16::<6>(vmlal_u8(vmlal_u8(top, below[0][i], c), below[1][i], d))
+					};
+					put(y, [sum(0), sum(1)]);
+					above = below;
+				}
+			}
+		}
+	}
+
+	/// A row's samples of Cb and of Cr: a vector each 8 wide, and halves of the first up to 4 wide,
+	/// where nothing reads the second.
+	type Planes = [uint8x8_t; 2];
+
+	/// `W` samples of each plane, 2, 4, or 8.
+	#[inline]
+	#[target_feature(enable = "neon")]
+	fn join<const W: usize>(cb: &[u8], cr: &[u8]) -> Planes {
+		let zero = vdup_n_u8(0);
+		if W == 8 {
+			return [cb, cr].map(|p| vcreate_u8(u64::from_le_bytes(p.try_into().expect("8 samples"))));
+		}
+		if W == 4 {
+			let [cb, cr] = [cb, cr].map(|p| u32::from_le_bytes(p.try_into().expect("4 samples")));
+			let v = vset_lane_u32::<1>(cr, vset_lane_u32::<0>(cb, vdup_n_u32(0)));
+			return [vreinterpret_u8_u32(v), zero];
+		}
+		let [cb, cr] = [cb, cr].map(|p| u16::from_le_bytes(p.try_into().expect("2 samples")));
+		let v = vset_lane_u16::<2>(cr, vset_lane_u16::<0>(cb, vdup_n_u16(0)));
+		[vreinterpret_u8_u16(v), zero]
+	}
+
+	/// Writes `W` samples of each plane, as [`join`] laid them out.
+	#[inline]
+	#[target_feature(enable = "neon")]
+	fn split<const W: usize>(samples: Planes, cb: &mut [u8], cr: &mut [u8]) {
+		let [a, b] = samples.map(|v| vget_lane_u64::<0>(vreinterpret_u64_u8(v)));
+		let b = if W == 8 { b } else { a >> 32 };
+		cb.copy_from_slice(&a.to_le_bytes()[..W]);
+		cr.copy_from_slice(&b.to_le_bytes()[..W]);
 	}
 }

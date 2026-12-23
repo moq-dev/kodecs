@@ -215,14 +215,23 @@ keeps output bit-exact and every proof passing, and reports its effect.
      - Compare with ffmpeg by hardware counters: Callgrind limited to one
        function misses some of its kernels, 385M instructions on camera Main
        against the counters' 430M.
-  9. The next step is chroma motion compensation on arm64, portable where
-     x86_64 has an AVX2 kernel. It takes 5.4% of time on camera Main and 7.8%
-     on High 1080p, and three times the instructions of ffmpeg's, about 3% of its
-     time. A NEON kernel in `mc.rs` might save 2–4%. Past it no function
-     stands out: on arm64 kodecs-h264 runs 1.2 to 1.3 times ffmpeg's
-     instructions with a quarter to a third fewer mispredicted branches, and
-     the rest of that gap is spread thinly over deblocking, prediction, and
-     parsing. Take native x86_64 times on a quiet host before more work there.
+  9. ✅ [Chroma motion compensation in NEON](https://github.com/moq-dev/kodecs/pull/519),
+     as AVX2 already had. Over seven pairs on arm64 (Neoverse V3), median time
+     fell 1.6–4.2% on six clips, 1.0% at 40 Mb/s, and not measurably at 20 Mb/s.
+     There kodecs-h264 now passes ffmpeg on camera High 1080p too, and trails
+     only on screen High 1080p, by 1.04, and camera Baseline, by 1.01. x86_64
+     runs the same code as before.
+     - Most of the gain is multiplying bytes straight into 16-bit sums, which
+       SSE2 cannot: 29% off the 8-wide kernel, against 10% for the same loop in
+       16-bit lanes, which is likely why step 5 gained nothing from 128-bit
+       lanes.
+     - Its speed hangs on the order the compiler sums the four products in:
+       equivalent sources ran up to 21% slower 8 wide and 60% slower 4 wide. Run
+       the `kernels` bench after touching it, tidying included.
+  10. Next, take native x86_64 times on a quiet host, which steps 6 to 8 lack,
+     and profile there before choosing more work. On arm64 no function stands
+     out: what is left of ffmpeg's lead is spread thinly over deblocking,
+     prediction, and parsing.
 - For any further kernel, prefer safe SIMD or vectorized Rust. Respect the
   [Verus freeze](/quest/m2/kodecs-h264/README.md) outside `mc.rs`: do not add
   new raw-pointer `unsafe` kernel call contracts outside `mc.rs`; value-level
