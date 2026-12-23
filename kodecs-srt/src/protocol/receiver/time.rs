@@ -14,8 +14,7 @@ use crate::{
 pub(super) struct SynchronizedRemoteClock {
 	time_base: TimeBase,
 	last_monotonic_instant: Option<Instant>,
-	/// The drift measured since a first sample set the clock.
-	window: Option<DriftWindow>,
+	window: DriftWindow,
 }
 
 /// How far a [`DriftWindow`] moved the clock.
@@ -66,25 +65,26 @@ impl DriftWindow {
 }
 
 impl SynchronizedRemoteClock {
-	pub(super) fn new(now: Instant) -> Self {
+	/// The clock the handshake read, which only drift moves from then on.
+	pub(super) fn new(time_base: TimeBase) -> Self {
 		Self {
-			time_base: TimeBase::new(now),
+			time_base,
 			last_monotonic_instant: None,
-			window: None,
+			window: DriftWindow::after(TimeSpan::ZERO),
 		}
 	}
 
-	pub(super) fn synchronize(&mut self, now: Instant, ts: TimeStamp) -> Option<ClockAdjustment> {
-		let drift = self.time_base.timestamp_from(now) - ts;
-		let Some(window) = &mut self.window else {
-			self.time_base.adjust(now, drift);
-			self.window = Some(DriftWindow::after(TimeSpan::ZERO));
-			return None;
-		};
-		let drift = window.add(drift);
-		// Even without a correction, this keeps the 32-bit timestamp epoch current.
-		self.time_base.adjust(now, drift.unwrap_or(TimeSpan::ZERO));
-		drift.filter(|drift| *drift != TimeSpan::ZERO).map(ClockAdjustment)
+	/// Sample the drift from a packet the peer stamped `ts` as it left, arriving at `now`.
+	pub(super) fn sample(&mut self, now: Instant, ts: TimeStamp) -> Option<ClockAdjustment> {
+		let drift = self.window.add(self.time_base.timestamp_from(now) - ts)?;
+		self.time_base.adjust(now, drift);
+		(drift != TimeSpan::ZERO).then_some(ClockAdjustment(drift))
+	}
+
+	/// Keep the epoch of the 32-bit timestamps current, which are read by their distance from it.
+	/// A peer can go longer than that without a packet that samples the drift.
+	pub(super) fn advance(&mut self, now: Instant) {
+		self.time_base.adjust(now, TimeSpan::ZERO);
 	}
 
 	pub(super) fn monotonic_instant_from(&mut self, ts: TimeStamp) -> Instant {

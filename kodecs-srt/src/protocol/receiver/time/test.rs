@@ -8,11 +8,10 @@ use super::*;
 const WINDOW: i32 = DriftWindow::SAMPLES as i32;
 
 #[test]
-fn synchronize_at_driver_origin() {
+fn a_peer_older_than_the_driver() {
 	let start = Instant::ZERO;
-	let mut clock = SynchronizedRemoteClock::new(start);
 	let peer_ts = TimeStamp::from_micros(100_000);
-	clock.synchronize(start, peer_ts);
+	let clock = SynchronizedRemoteClock::new(TimeBase::at(start, peer_ts));
 	assert_eq!(clock.instant_from(peer_ts), start);
 }
 
@@ -24,7 +23,7 @@ fn recurring_bursts_do_not_hide_drift() {
 	const BURST: i64 = 100_000;
 	for ppm in [-100, 100] {
 		let start = Instant::ZERO + TimeSpan::MAX;
-		let mut clock = SynchronizedRemoteClock::new(start);
+		let mut clock = SynchronizedRemoteClock::new(TimeBase::new(start));
 		// The average delay, give or take what drifts in three windows.
 		let margin = 3 * i64::from(WINDOW) * INTERVAL * 100 / 1_000_000 + 2;
 		let bounds = BURST / 10 - margin..=BURST / 10 + margin;
@@ -38,7 +37,7 @@ fn recurring_bursts_do_not_hide_drift() {
 			} else {
 				0
 			};
-			clock.synchronize(undelayed.saturating_add(Duration::from_micros(delay as u64)), ts);
+			clock.sample(undelayed.saturating_add(Duration::from_micros(delay as u64)), ts);
 
 			let error = i64::from(TimeSpan::from_interval(undelayed, clock.instant_from(ts)).as_micros());
 			if sample >= 3 * i64::from(WINDOW) {
@@ -55,17 +54,13 @@ fn recurring_bursts_do_not_hide_drift() {
 #[test]
 fn a_second_step_in_delay_is_not_drift() {
 	let start = Instant::ZERO + TimeSpan::MAX;
-	let mut clock = SynchronizedRemoteClock::new(start);
+	let mut clock = SynchronizedRemoteClock::new(TimeBase::new(start));
 	let first = TimeSpan::from_millis(50);
-	for sample in 0..=3 * WINDOW {
+	for sample in 1..=3 * WINDOW {
 		let elapsed = TimeSpan::from_micros(sample * 10_000);
 		let ts = TimeStamp::MIN + elapsed;
-		let step = match sample {
-			0 => TimeSpan::ZERO,
-			_ if sample <= 2 * WINDOW => first,
-			_ => first * 2,
-		};
-		clock.synchronize(start + elapsed + step, ts);
+		let step = if sample <= 2 * WINDOW { first } else { first * 2 };
+		clock.sample(start + elapsed + step, ts);
 		let expected = if sample < 2 * WINDOW { TimeSpan::ZERO } else { first };
 		assert_eq!(clock.instant_from(ts), start + elapsed + expected, "sample {sample}");
 	}
@@ -143,7 +138,10 @@ proptest! {
 	) {
 		let mut path = Path::new(jitter, limit, seed);
 		let start = Instant::ZERO + TimeSpan::MAX;
-		let mut clock = SynchronizedRemoteClock::new(start);
+		let mut clock = SynchronizedRemoteClock::new(TimeBase::at(
+			start.saturating_add(Duration::from_micros(path.next() as u64)),
+			TimeStamp::from_micros(start_ts),
+		));
 		let margin = 3 * i64::from(WINDOW) * interval * ppm.abs() / 1_000_000 + 2;
 		let bounds = -margin..=i64::from(limit) + margin;
 
@@ -151,7 +149,7 @@ proptest! {
 			let sent = sample * interval;
 			let ts = TimeStamp::from_micros(start_ts.wrapping_add(sent as u32));
 			let undelayed = start.saturating_add(Duration::from_micros((sent + sent * ppm / 1_000_000) as u64));
-			clock.synchronize(undelayed.saturating_add(Duration::from_micros(path.next() as u64)), ts);
+			clock.sample(undelayed.saturating_add(Duration::from_micros(path.next() as u64)), ts);
 
 			let error = i64::from(TimeSpan::from_interval(undelayed, clock.instant_from(ts)).as_micros());
 			prop_assert!(bounds.contains(&error), "{error} us off after {sample} samples, outside {bounds:?}");
@@ -169,14 +167,14 @@ proptest! {
 	) {
 		let mut path = Path::new(Jitter::Uniform, limit, seed);
 		let start = Instant::ZERO + TimeSpan::MAX;
-		let mut clock = SynchronizedRemoteClock::new(start);
+		let mut clock = SynchronizedRemoteClock::new(TimeBase::new(start + TimeSpan::from_micros(path.next() as i32)));
 		let limit = limit as i32;
 
 		for sample in 0..at + 3 * WINDOW {
 			let elapsed = TimeSpan::from_micros(sample * 10_000);
 			let ts = TimeStamp::MIN + elapsed;
 			let step = TimeSpan::from_micros(if sample < at { 0 } else { step });
-			clock.synchronize(start + elapsed + step + TimeSpan::from_micros(path.next() as i32), ts);
+			clock.sample(start + elapsed + step + TimeSpan::from_micros(path.next() as i32), ts);
 
 			let moved = TimeSpan::from_interval(start + elapsed, clock.instant_from(ts)).as_micros();
 			if sample < at + WINDOW - 1 {
@@ -195,16 +193,14 @@ proptest! {
 		let offset = TimeSpan::from_micros(offset / 2);
 		let start = Instant::ZERO + TimeSpan::MAX;
 		let start_ts = TimeStamp::from_micros(100_000_000);
-		let mut clock = SynchronizedRemoteClock::new(start);
-		prop_assert_eq!(clock.synchronize(start, start_ts), None);
-		prop_assert_eq!(clock.instant_from(start_ts), start, "the first sample sets the clock");
+		let mut clock = SynchronizedRemoteClock::new(TimeBase::at(start, start_ts));
 
 		for sample in 1..=4 * WINDOW {
 			let elapsed = TimeSpan::from_micros(sample);
 			let ts = start_ts + elapsed;
 			let now = start + elapsed + offset;
 			let corrected = sample == 2 * WINDOW && offset != TimeSpan::ZERO;
-			prop_assert_eq!(clock.synchronize(now, ts), corrected.then_some(ClockAdjustment(offset)));
+			prop_assert_eq!(clock.sample(now, ts), corrected.then_some(ClockAdjustment(offset)));
 			let expected = if sample < 2 * WINDOW { start + elapsed } else { now };
 			prop_assert_eq!(clock.instant_from(ts), expected, "sample {}", sample);
 		}
@@ -215,14 +211,13 @@ proptest! {
 		let offset = TimeSpan::from_micros(offset / 2);
 		let start = Instant::ZERO + TimeSpan::MAX;
 		let start_ts = TimeStamp::from_micros(100_000_000);
-		let mut clock = SynchronizedRemoteClock::new(start);
-		clock.synchronize(start, start_ts);
+		let mut clock = SynchronizedRemoteClock::new(TimeBase::at(start, start_ts));
 
 		let mut last = clock.monotonic_instant_from(start_ts);
 		for sample in 1..=2 * WINDOW + 1 {
 			let elapsed = TimeSpan::from_micros(sample);
 			let ts = start_ts + elapsed;
-			clock.synchronize(start + elapsed + offset, ts);
+			clock.sample(start + elapsed + offset, ts);
 
 			let instant = clock.monotonic_instant_from(ts);
 			prop_assert!(instant >= last);

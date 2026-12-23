@@ -16,7 +16,7 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use super::peer::LISTENER;
 use crate::{
 	AcceptError, Config, Connection, ConnectionId, Dial, Encryption, Event, Incoming, Instant, KeySize, Listener,
-	ListenerEvent, MediaDirection, Reason, Received, SendError, access::RejectReason,
+	ListenerEvent, MediaDirection, Reason, Received, SendError, access::RejectReason, packet::TimeSpan,
 };
 
 const HOST: [u8; 4] = [127, 0, 0, 2];
@@ -91,8 +91,8 @@ enum Op {
 struct Session {
 	seed: u64,
 	loss: f64,
-	/// Whether the network carries everything once and no driver stalls or ends a connection, so all
-	/// media arrives.
+	/// Whether the network loses and changes nothing and no driver stalls or ends a connection, so all
+	/// media arrives, and on time whatever the network repeats.
 	clean: bool,
 	/// Whether a replayed datagram has a byte changed. SRT can't tell, so media can then be wrong.
 	corrupt: bool,
@@ -172,8 +172,22 @@ fn session() -> impl Strategy<Value = Session> {
 				session.idle_timeout = Duration::from_secs(5);
 				// A new sender paces a packet a millisecond, and drops what a burst makes late.
 				session.latency = Duration::from_secs(5);
-				let harmless = |op: &Op| matches!(op, Op::Dial { .. } | Op::Answer(..) | Op::Send { .. });
+				let harmless = |op: &Op| {
+					matches!(
+						op,
+						Op::Dial { .. } | Op::Answer(..) | Op::Send { .. } | Op::Replay { .. }
+					)
+				};
 				session.ops.retain(|(_, op)| harmless(op));
+				// An ignored caller is forgotten, so an old copy of its conclusion can open its session, and
+				// sets the clock late.
+				for (_, op) in &mut session.ops {
+					if let Op::Dial { answer, .. } | Op::Answer(_, answer) = op
+						&& matches!(answer, Answer::Ignore)
+					{
+						*answer = Answer::Later;
+					}
+				}
 			}
 			session
 		})
@@ -235,9 +249,9 @@ impl End {
 		}
 
 		if run.reading[usize::from(self.caller)] {
-			while let Some((_, payload)) = self.connection.poll_recv(now) {
+			while let Some((at, payload)) = self.connection.poll_recv(now) {
 				assert_eq!(self.closed, None, "it released media after it closed");
-				self.receive(run, &payload);
+				self.receive(run, at, &payload);
 			}
 		}
 
@@ -269,8 +283,10 @@ impl End {
 		run.wake(wake);
 	}
 
-	/// Check that `payload` is a later one its peer sent, whole, and that it never arrived before.
-	fn receive(&mut self, run: &mut World, payload: &Bytes) {
+	/// Check that `payload` is a later one its peer sent, whole, and that it never arrived before. On a
+	/// clean network, check too that `at` is when the peer sent it, as this side sees its clock: the
+	/// link's delay after it did.
+	fn receive(&mut self, run: &mut World, at: Instant, payload: &Bytes) {
 		run.seen.received[usize::from(self.caller)] += 1;
 		if run.session.corrupt || payload.is_empty() {
 			return;
@@ -287,11 +303,16 @@ impl End {
 		);
 		assert!(self.last <= Some(repeated), "media out of order");
 		self.last = Some(repeated);
-		assert_eq!(
-			run.media.remove(&repeated),
-			Some(payload.len()),
-			"part of a payload, or one again"
-		);
+		let (length, sent) = run.media.remove(&repeated).expect("it arrived again");
+		assert_eq!(payload.len(), length, "part of a payload");
+		if run.session.clean {
+			let arrived = sent.saturating_add(run.session.delay);
+			// A timestamp counts whole microseconds.
+			let error = TimeSpan::from_interval(arrived, at).as_micros();
+			assert!(error.abs() <= 1, "sent at {sent:?}, but read as {at:?}");
+			let late = TimeSpan::from_interval(arrived.saturating_add(run.session.latency), run.now);
+			assert!(late.as_micros().abs() <= 1, "released {late:?} late");
+		}
 	}
 
 	fn send(&mut self, run: &mut World, words: usize) {
@@ -304,7 +325,7 @@ impl End {
 				assert!(self.connected && !self.ended && self.encryption != Some(MediaDirection::Receive));
 				// An empty one can't say whose it is.
 				if length > 0 {
-					run.media.insert(word, length);
+					run.media.insert(word, (length, run.now));
 				}
 			}
 			Err(SendError::Connecting) => assert!(!self.connected && !self.ended),
@@ -364,8 +385,8 @@ struct World {
 	/// Whether the listener's applications read, then whether the callers' do.
 	reading: [bool; 2],
 	budget: u64,
-	/// The length of each payload sent that has yet to arrive.
-	media: HashMap<u32, usize>,
+	/// The length of each payload sent that has yet to arrive, and when it was sent.
+	media: HashMap<u32, (usize, Instant)>,
 	payloads: u16,
 	/// When the first timer is due.
 	wake: Option<Instant>,
@@ -482,6 +503,8 @@ impl Run {
 			(None, true) => None,
 			(None, false) => Some(keys("the passphrase", MediaDirection::Receive)),
 		};
+		// What the driver gives, since a changed stream id can ask for less than the caller's keys do.
+		let direction = encryption.as_ref().map(|keys| keys.direction);
 		match self.listener.accept(now, incoming, encryption) {
 			Ok((id, connection)) => {
 				assert!(corrupt || matching, "it accepted the wrong encryption");

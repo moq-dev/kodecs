@@ -24,7 +24,13 @@ fn basic_pack() -> DataPacket {
 #[test]
 fn clear_refuses_what_it_held() {
 	let start = Instant::ZERO;
-	let mut buf = ReceiveBuffer::new(start, Duration::from_secs(2), true, SeqNumber(1), PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(
+		TimeBase::new(start),
+		Duration::from_secs(2),
+		true,
+		SeqNumber(1),
+		PacketCount(8192),
+	);
 	let packet = basic_pack();
 	assert!(buf.push_packet(start, packet.clone()).is_ok());
 	buf.clear();
@@ -39,7 +45,7 @@ fn not_ready_empty() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(3);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(8192));
 
 	assert_eq!(buf.next_ack_dsn(), init_seq_num);
 	assert_eq!(buf.next_message_release_time(), None);
@@ -52,7 +58,7 @@ fn multi_packet_message_lost_last_packet() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(0);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(8192));
 
 	assert_eq!(
 		buf.push_packet(
@@ -107,7 +113,7 @@ fn multi_packet_message_incomplete_transmission() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(5);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(8192));
 
 	assert_eq!(
 		buf.push_packet(
@@ -159,7 +165,7 @@ fn single_packet_message_ready() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(5);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(8192));
 
 	assert_eq!(
 		buf.push_packet(
@@ -205,7 +211,7 @@ fn push_packet_multi_packet_message_ready() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(5);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(8192));
 	assert_eq!(
 		buf.push_packet(
 			start,
@@ -269,7 +275,7 @@ fn prepare_loss_list() {
 	let init_seq_num = SeqNumber(5);
 	let mean_rtt = TimeSpan::from_micros(10_000);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(8192));
 
 	assert_eq!(buf.prepare_loss_list(start, mean_rtt, usize::MAX), None);
 
@@ -342,7 +348,7 @@ fn drop_too_late_packets() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(0);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(8192));
 
 	let now = start;
 	let _ = buf.push_packet(
@@ -392,7 +398,7 @@ fn not_dropping_too_late_packets() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(5);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, false, init_seq_num, PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, false, init_seq_num, PacketCount(8192));
 
 	let now = start;
 	let _ = buf.push_packet(
@@ -453,7 +459,7 @@ fn drop_message() {
 	let init_seq_num = SeqNumber(5);
 	let mean_rtt = TimeSpan::from_micros(10_000);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(8192));
 
 	let now = start;
 	assert_eq!(
@@ -485,8 +491,8 @@ fn playout_latency_for_media_sent_before_origin() {
 	let ms = Duration::from_millis;
 	let start = Instant::ZERO;
 	for first in [SeqNumber(1), SeqNumber(0)] {
-		let mut buf = ReceiveBuffer::new(start, ms(120), true, first, PacketCount(8));
-		buf.synchronize_clock(start, TimeStamp::from_micros(20_000));
+		let peer_clock = TimeBase::at(start, TimeStamp::from_micros(20_000));
+		let mut buf = ReceiveBuffer::new(peer_clock, ms(120), true, first, PacketCount(8));
 		buf.push_packet(start, basic_pack()).unwrap();
 		let release = start.saturating_add(ms(100));
 		let deadline = if first == SeqNumber(1) {
@@ -509,7 +515,13 @@ fn playout_latency_for_media_sent_before_origin() {
 #[test]
 fn late_drop_preserves_complete_message_after_gap() {
 	let start = Instant::ZERO;
-	let mut buf = ReceiveBuffer::new(start, Duration::from_secs(1), true, SeqNumber(0), PacketCount(8));
+	let mut buf = ReceiveBuffer::new(
+		TimeBase::new(start),
+		Duration::from_secs(1),
+		true,
+		SeqNumber(0),
+		PacketCount(8),
+	);
 	buf.push_packet(start, basic_pack()).unwrap();
 	let deadline = buf.next_message_release_time().unwrap();
 	assert!(buf.pop_next_message(deadline).is_err());
@@ -519,7 +531,13 @@ fn late_drop_preserves_complete_message_after_gap() {
 #[test]
 fn explicit_drop_releases_the_next_message_without_late_drop() {
 	let start = Instant::ZERO;
-	let mut buf = ReceiveBuffer::new(start, Duration::ZERO, false, SeqNumber(10), PacketCount(8));
+	let mut buf = ReceiveBuffer::new(
+		TimeBase::new(start),
+		Duration::ZERO,
+		false,
+		SeqNumber(10),
+		PacketCount(8),
+	);
 	buf.push_packet(
 		start,
 		DataPacket {
@@ -537,7 +555,13 @@ fn explicit_drop_releases_the_next_message_without_late_drop() {
 fn drop_packets_across_the_wrap() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(SeqNumber::MAX - 2);
-	let mut buf = ReceiveBuffer::new(start, Duration::from_secs(2), true, init_seq_num, PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(
+		TimeBase::new(start),
+		Duration::from_secs(2),
+		true,
+		init_seq_num,
+		PacketCount(8192),
+	);
 
 	// Lose the two before the wrap and the two after it.
 	assert_eq!(
@@ -566,7 +590,7 @@ fn buffer_sizing() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(5);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(10));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(10));
 
 	assert_eq!(buf.buffer_available(), 10);
 
@@ -675,7 +699,7 @@ fn rx_acknowledged_time() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(5);
 
-	let mut buf = ReceiveBuffer::new(start, tsbpd, true, init_seq_num, PacketCount(10));
+	let mut buf = ReceiveBuffer::new(TimeBase::new(start), tsbpd, true, init_seq_num, PacketCount(10));
 
 	let add_packet = |i, buf: &mut ReceiveBuffer| {
 		buf.push_packet(
@@ -741,7 +765,13 @@ fn rx_acknowledged_time() {
 fn a_nak_carries_whole_runs_within_its_capacity() {
 	let start = Instant::ZERO;
 	let mean_rtt = TimeSpan::from_millis(10);
-	let mut buf = ReceiveBuffer::new(start, Duration::from_secs(2), true, SeqNumber(0), PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(
+		TimeBase::new(start),
+		Duration::from_secs(2),
+		true,
+		SeqNumber(0),
+		PacketCount(8192),
+	);
 	// Losses: 1, 3..=5, 7, 9..=10.
 	for n in [0, 2, 6, 8, 11] {
 		let _ = buf.push_packet(
@@ -779,7 +809,13 @@ fn an_empty_buffer_resynchronizes_past_its_capacity() {
 		seq_number,
 		..basic_pack()
 	};
-	let mut buf = ReceiveBuffer::new(start, Duration::ZERO, true, SeqNumber(5), PacketCount(10));
+	let mut buf = ReceiveBuffer::new(
+		TimeBase::new(start),
+		Duration::ZERO,
+		true,
+		SeqNumber(5),
+		PacketCount(10),
+	);
 	assert_eq!(
 		buf.push_packet(start, at(SeqNumber(25))),
 		Ok(Received {
@@ -808,7 +844,13 @@ fn an_empty_buffer_resynchronizes_past_its_capacity() {
 		Err(PacketTooEarly { .. })
 	));
 
-	let mut buf = ReceiveBuffer::new(start, Duration::ZERO, false, SeqNumber(5), PacketCount(10));
+	let mut buf = ReceiveBuffer::new(
+		TimeBase::new(start),
+		Duration::ZERO,
+		false,
+		SeqNumber(5),
+		PacketCount(10),
+	);
 	assert!(matches!(
 		buf.push_packet(start, at(SeqNumber(25))),
 		Err(PacketTooEarly { .. })
@@ -823,7 +865,13 @@ fn resync_skips_partial_message_without_delaying_the_next() {
 		&[PacketLocation::MIDDLE, PacketLocation::LAST][..],
 		&[PacketLocation::LAST],
 	] {
-		let mut buf = ReceiveBuffer::new(start, Duration::ZERO, true, SeqNumber(5), PacketCount(10));
+		let mut buf = ReceiveBuffer::new(
+			TimeBase::new(start),
+			Duration::ZERO,
+			true,
+			SeqNumber(5),
+			PacketCount(10),
+		);
 		let mut seq_number = SeqNumber(25);
 		for &message_loc in fragments {
 			buf.push_packet(
@@ -858,7 +906,13 @@ fn resync_skips_partial_message_without_delaying_the_next() {
 #[test]
 fn memory_follows_what_arrived() {
 	let start = Instant::ZERO;
-	let mut buf = ReceiveBuffer::new(start, Duration::from_secs(1), true, SeqNumber(0), PacketCount(8192));
+	let mut buf = ReceiveBuffer::new(
+		TimeBase::new(start),
+		Duration::from_secs(1),
+		true,
+		SeqNumber(0),
+		PacketCount(8192),
+	);
 	assert_eq!(buf.received.capacity(), 0);
 	let far = DataPacket {
 		seq_number: SeqNumber(8000),
@@ -877,7 +931,7 @@ fn finishing_keeps_only_deliverable_messages() {
 	let start = Instant::ZERO;
 	let release = Duration::from_secs(1);
 	let run = |late_drop: bool, packets: &[(u32, Loc)]| {
-		let mut buf = ReceiveBuffer::new(start, release, late_drop, SeqNumber(0), PacketCount(64));
+		let mut buf = ReceiveBuffer::new(TimeBase::new(start), release, late_drop, SeqNumber(0), PacketCount(64));
 		for &(seq, message_loc) in packets {
 			let data = DataPacket {
 				seq_number: SeqNumber(seq),
@@ -952,7 +1006,7 @@ mod slots {
 		) {
 			let now = Instant::ZERO;
 			let base = SeqNumber(SeqNumber::MAX - 1) - wrap;
-			let mut buf = ReceiveBuffer::new(now, Duration::from_secs(1), true, base, PacketCount(WINDOW.into()));
+			let mut buf = ReceiveBuffer::new(TimeBase::new(now), Duration::from_secs(1), true, base, PacketCount(WINDOW.into()));
 			// The slots from `base`, and how many at the front are gone.
 			let mut slots: Vec<Slot> = Vec::new();
 			let mut gone = 0;
@@ -1010,5 +1064,30 @@ mod slots {
 				prop_assert_eq!(reported, (!missing.is_empty()).then(|| missing.iter().collect()));
 			}
 		}
+	}
+}
+
+/// Media after a silence longer than half the 32-bit timestamp's range is still on time, whatever the
+/// peer sent in between, such as only its ACKs.
+#[test]
+fn media_after_a_long_silence_is_on_time() {
+	let latency = Duration::from_millis(120);
+	let mut now = Instant::ZERO;
+	let mut timestamp = TimeStamp::MIN;
+	let clock = TimeBase::at(now, timestamp);
+	let mut buf = ReceiveBuffer::new(clock, latency, true, SeqNumber(0), PacketCount(8));
+	for (number, minutes) in [(0, 0), (1, 40), (2, 200)] {
+		let silence = Duration::from_secs(minutes * 60);
+		now = now.saturating_add(silence);
+		timestamp = timestamp + silence;
+		let data = DataPacket {
+			seq_number: SeqNumber(number),
+			timestamp,
+			..basic_pack()
+		};
+		buf.push_packet(now, data).unwrap();
+		let due = now.saturating_add(latency);
+		assert_eq!(buf.next_message_release_time(), Some(due));
+		assert!(matches!(buf.pop_next_message(due), Ok(Some((sent, _))) if sent == now));
 	}
 }

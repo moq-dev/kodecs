@@ -13,73 +13,151 @@ use crate::{
 	Config, Connection, Dial, Encryption, Event, Instant, KeySize, Listener, ListenerEvent, MediaDirection, Reason,
 	Received,
 	access::CoreRejectReason,
-	packet::{DataEncryption, Packet},
+	packet::{ControlPacket, ControlTypes, DataEncryption, Packet, ShakeType, TimeStamp},
 };
 
-/// How a call ended up, once it connected or closed.
+const DELAY: Duration = Duration::from_millis(34);
+
+/// A call to a listener that accepts anyone, up to now.
 struct Call {
 	now: Instant,
 	caller: Connection,
 	/// How it closed, unless it connected.
 	closed: Option<Reason>,
+	listener: Listener,
 	/// The listener's end, if it accepted the call.
 	accepted: Option<Connection>,
+	ours: Option<Encryption>,
+	network: Network,
+	/// Each datagram that arrived.
+	heard: Vec<(To, Vec<u8>)>,
 }
 
-/// Call a listener that accepts any caller under `ours`, over `link`.
+/// Call a listener that accepts any caller under `ours`, over `link`, until it connects or closes.
 fn call(config: &Config, theirs: Option<Encryption>, ours: Option<Encryption>, link: Link, seed: u64) -> Call {
-	let start = Instant::ZERO;
+	let now = Instant::ZERO;
 	let dial = Dial {
 		remote: LISTENER.into(),
 		local: None,
 		stream_id: None,
 		encryption: theirs,
 	};
-	let mut caller = Connection::dial(start, dial, config, &mut StdRng::seed_from_u64(2));
-	let mut listener = Listener::new(start, &Config::default(), &mut StdRng::seed_from_u64(1));
-	let mut accepted: Option<Connection> = None;
-	let mut network = Network::new(link, seed);
-	let mut buf = Vec::new();
-	let mut now = start;
+	let mut call = Call {
+		now,
+		caller: Connection::dial(now, dial, config, &mut StdRng::seed_from_u64(2)),
+		closed: None,
+		listener: Listener::new(now, &Config::default(), &mut StdRng::seed_from_u64(1)),
+		accepted: None,
+		ours,
+		network: Network::new(link, seed),
+		heard: Vec::new(),
+	};
 	loop {
-		while let Some((to, datagram)) = network.receive(now) {
-			if to == To::Sender {
-				caller.handle(now, Received::new(LISTENER.into(), None, &datagram[..]));
-				continue;
+		call.turn();
+		if let Some(event) = call.caller.poll_event() {
+			if let Event::Closed(reason) = event {
+				call.closed = Some(reason);
 			}
-			match listener.handle(now, Received::new(CALLER.into(), None, &datagram[..])) {
-				Some(ListenerEvent::Incoming(incoming)) => {
-					accepted = listener.accept(now, incoming, ours.clone()).ok().map(|(_, c)| c);
-				}
-				Some(ListenerEvent::Connection(_, received)) => {
-					accepted.as_mut().expect("it opened").handle(now, received);
-				}
-				None => {}
+			return call;
+		}
+		call.sleep();
+	}
+}
+
+impl Call {
+	fn deliver(&mut self, to: To, datagram: &[u8]) {
+		let now = self.now;
+		if to == To::Sender {
+			return self.caller.handle(now, Received::new(LISTENER.into(), None, datagram));
+		}
+		match self.listener.handle(now, Received::new(CALLER.into(), None, datagram)) {
+			Some(ListenerEvent::Incoming(incoming)) => {
+				let accepted = self.listener.accept(now, incoming, self.ours.clone());
+				self.accepted = accepted.ok().map(|(_, connection)| connection);
+			}
+			Some(ListenerEvent::Connection(_, received)) => {
+				self.accepted.as_mut().expect("it opened").handle(now, received);
+			}
+			None => {}
+		}
+	}
+
+	/// Take what arrived by now, run every timer, and send what there is.
+	fn turn(&mut self) {
+		let now = self.now;
+		while let Some((to, datagram)) = self.network.receive(now) {
+			self.deliver(to, &datagram);
+			self.heard.push((to, datagram));
+		}
+		let mut buf = Vec::new();
+		while self.listener.poll_transmit(&mut buf).is_some() {
+			self.network.send(now, To::Sender, &buf);
+		}
+		let ends = [
+			(Some(&mut self.caller), To::Receiver),
+			(self.accepted.as_mut(), To::Sender),
+		];
+		for (end, to) in ends {
+			let Some(end) = end else { continue };
+			end.handle_timeout(now);
+			while let Some(datagram) = transmit(end, now) {
+				self.network.send(now, to, &datagram);
 			}
 		}
-		caller.handle_timeout(now);
-		while let Some(datagram) = transmit(&mut caller, now) {
-			network.send(now, To::Receiver, &datagram);
+		if let Some(event) = self.accepted.as_mut().and_then(Connection::poll_event) {
+			assert!(matches!(event, Event::Connected(_)), "{event:?}");
 		}
-		while listener.poll_transmit(&mut buf).is_some() {
-			network.send(now, To::Sender, &buf);
+	}
+
+	/// The timestamps of the conclusions that arrived, in order.
+	fn listener_heard_conclusions(&self) -> Vec<TimeStamp> {
+		let conclusion = |(_, datagram): &(To, Vec<u8>)| match parse(datagram) {
+			Packet::Control(ControlPacket {
+				timestamp,
+				control_type: ControlTypes::Handshake(shake),
+				..
+			}) if shake.shake_type == ShakeType::Conclusion => Some(timestamp),
+			_ => None,
+		};
+		let to_listener = self.heard.iter().filter(|(to, _)| *to == To::Receiver);
+		to_listener.filter_map(conclusion).collect()
+	}
+
+	/// Check that media each end sends now over a clean link of [`DELAY`] comes out of the other a
+	/// latency after it arrives.
+	fn assert_clocks(&mut self, context: &impl std::fmt::Debug) {
+		let sent = self.now;
+		for end in [&mut self.caller, self.accepted.as_mut().unwrap()] {
+			end.send(sent, sent, Bytes::from_static(b"media")).unwrap();
 		}
-		while let Some(datagram) = accepted.as_mut().and_then(|connection| transmit(connection, now)) {
-			network.send(now, To::Sender, &datagram);
+		let arrived = sent.saturating_add(DELAY);
+		let due = arrived.saturating_add(Duration::from_millis(120));
+		let mut released = [None; 2];
+		while released.contains(&None) {
+			self.turn();
+			let ends = [&mut self.caller, self.accepted.as_mut().unwrap()];
+			for (end, released) in ends.into_iter().zip(&mut released) {
+				if let Some((at, _)) = end.poll_recv(self.now) {
+					*released = Some((at, self.now));
+				}
+			}
+			self.sleep();
 		}
-		if let Some(event) = caller.poll_event() {
-			return Call {
-				now,
-				caller,
-				closed: match event {
-					Event::Closed(reason) => Some(reason),
-					Event::Connected(_) => None,
-				},
-				accepted,
-			};
-		}
-		let wakes = [caller.poll_timeout(), network.next_arrival()];
-		now = wakes.into_iter().flatten().min().expect("the call goes on");
+		assert_eq!(
+			released,
+			[Some((arrived, due)); 2],
+			"at the caller, then the listener: {context:?}"
+		);
+	}
+
+	/// Wait until something is due.
+	fn sleep(&mut self) {
+		let wakes = [
+			self.caller.poll_timeout(),
+			self.accepted.as_ref().and_then(Connection::poll_timeout),
+			self.network.next_arrival(),
+		];
+		self.now = wakes.into_iter().flatten().min().expect("the call goes on");
 	}
 }
 
@@ -95,8 +173,8 @@ fn precise_ts0() {
 	assert_eq!(caller.rtt, rtt2 * 2);
 	assert_eq!(caller.socket_start_time, start.saturating_add(rtt2 * 2));
 	// The listener answered the induction without keeping state, so it starts from libsrt's
-	// initial 100ms RTT, half of it before the conclusion arrived; each receiver re-anchors
-	// its clock on the first packet it gets.
+	// initial 100ms RTT, half of it before the conclusion arrived. That is only its own clock: it
+	// reads the caller's from the conclusion.
 	let handshake_rtt = Duration::from_millis(100);
 	let accepted = call.accepted.expect("the listener accepted");
 	let listener = accepted.engine().settings();
@@ -105,6 +183,52 @@ fn precise_ts0() {
 		listener.socket_start_time,
 		start.saturating_add(rtt2 * 3).saturating_sub(handshake_rtt / 2)
 	);
+}
+
+/// A copy of any datagram the call has exchanged, such as an induction's answer that echoes our own
+/// timestamp, says nothing of the peer's clock however late it comes.
+#[test]
+fn a_late_copy_leaves_the_clock_alone() {
+	const LATE: Duration = Duration::from_millis(800);
+	let connect = || call(&Config::default(), None, None, Link::clean(DELAY), 0);
+
+	let heard = connect().heard;
+	assert_eq!(heard.len(), 4, "both halves of the handshake");
+	for (to, datagram) in heard {
+		let mut call = connect();
+		call.now = call.now.saturating_add(LATE);
+		call.deliver(to, &datagram);
+		call.turn();
+		// What that made either end answer arrives before any media.
+		call.now = call.now.saturating_add(DELAY);
+		call.turn();
+		call.assert_clocks(&parse(&datagram));
+	}
+}
+
+/// Whichever of its conclusions reaches the listener, and whichever answer reaches the caller, sets the
+/// clock right.
+#[test]
+fn a_repeated_handshake_sets_the_clock() {
+	let mut repeated = [0; 2];
+	for seed in 0..100 {
+		let mut call = call(
+			&Config::default(),
+			None,
+			None,
+			Link::lossy(DELAY, Duration::ZERO, 0.4),
+			seed,
+		);
+		if call.closed.is_some() {
+			continue;
+		}
+		let answered = call.listener_heard_conclusions();
+		repeated[0] += usize::from(answered[0] != TimeStamp::MIN);
+		repeated[1] += usize::from(answered.len() > 1);
+		call.network = Network::new(Link::clean(DELAY), seed);
+		call.assert_clocks(&seed);
+	}
+	assert!(repeated.iter().all(|count| *count > 0), "{repeated:?}");
 }
 
 /// A call repeats what is lost for as long as it lasts, and past that says it timed out.
@@ -179,7 +303,6 @@ fn encrypted_connect() {
 		..
 	} = encrypted_call(KeySize::AES192, KeySize::AES128);
 	let mut listener = accepted.unwrap();
-	assert!(matches!(listener.poll_event(), Some(Event::Connected(_))));
 	let caller_keys = caller.engine().stream_keys().expect("the caller encrypts");
 	assert_eq!(Some(caller_keys), listener.engine().stream_keys());
 	assert_eq!(caller_keys.key_size(), KeySize::AES192);

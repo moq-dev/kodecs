@@ -31,7 +31,7 @@ use crate::{
 		Acknowledgement, CompressedLossList, ControlPacket, ControlTypes, DataEncryption, DataPacket,
 		HandshakeControlInfo, MsgNumber, Packet, PacketLocation, SeqNumber, ShakeType, SocketId, TimeStamp,
 	},
-	protocol::handshake::Handshake,
+	protocol::{handshake::Handshake, time::TimeBase},
 	rng::Rng,
 	settings::CipherSettings,
 };
@@ -726,6 +726,7 @@ pub(crate) fn open_connection(encrypted: Option<MediaDirection>, init_seq_num: S
 			peer_last_seen: start(),
 			peer_too_late_packet_drop: true,
 			socket_start_time: start(),
+			peer_clock: TimeBase::new(start()),
 			rtt: Duration::from_millis(100),
 			init_seq_num,
 			max_payload_size: PacketSize(1316),

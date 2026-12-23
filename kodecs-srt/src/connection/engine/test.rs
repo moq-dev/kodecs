@@ -98,6 +98,7 @@ fn new_connection(now: Instant) -> Opened {
 			peer_last_seen: now,
 			peer_too_late_packet_drop: true,
 			socket_start_time: now,
+			peer_clock: TimeBase::new(now),
 			rtt: Duration::default(),
 			init_seq_num: SeqNumber::new_truncate(0),
 			max_payload_size: PacketSize(1316),
@@ -1072,4 +1073,96 @@ fn a_split_driver_keeps_pacing_after_idling() {
 	}
 	assert_eq!(sent(&mut c, frame), 1, "one period's worth");
 	assert_eq!(sent(&mut c, frame.saturating_add(SND)), 1);
+}
+
+/// Whether the clock moved, once `heard` takes two windows of samples that arrive 50 ms late, each given
+/// when it arrives and the peer's stamp.
+fn drifts(mut heard: impl FnMut(&mut Engine, Instant, TimeStamp)) -> bool {
+	let start = Instant::ZERO;
+	let mut c = Engine::new(new_connection(start));
+	for sample in 0..2_000 {
+		let sent = SND * sample;
+		let now = start.saturating_add(sent + Duration::from_millis(50));
+		heard(&mut c, now, TimeStamp::MIN + sent);
+		while c.next_packet(now).is_some() {}
+	}
+	assert!(c.is_open());
+	c.stats.rx_clock_adjustments > 0
+}
+
+/// Only an ACK2 that answers our ACK and a keepalive say how the peer's clock drifts. Any other packet
+/// can be a late copy, which says only when it was sent.
+#[test]
+fn only_a_keepalive_or_a_matched_ack2_samples_drift() {
+	let repeat = |control_type: ControlTypes| {
+		drifts(|c, now, timestamp| {
+			let control_type = control_type.clone();
+			let dest_sockid = local_sockid();
+			c.hear(
+				now,
+				Control(ControlPacket {
+					timestamp,
+					dest_sockid,
+					control_type,
+				}),
+			);
+		})
+	};
+	assert!(repeat(KeepAlive));
+
+	let induction = HandshakeControlInfo {
+		init_seq_num: SeqNumber(0),
+		max_segment_size: PacketSize(1500),
+		max_flow_size: PacketCount(8192),
+		shake_type: ShakeType::Induction,
+		socket_id: remote_sockid(),
+		syn_cookie: 0,
+		peer_addr: [127, 0, 0, 1].into(),
+		info: HandshakeVsInfo::V5(HsV5Info::default()),
+	};
+	let conclusion = HandshakeControlInfo {
+		shake_type: ShakeType::Conclusion,
+		..induction.clone()
+	};
+	for control_type in [
+		Handshake(induction),
+		Handshake(conclusion),
+		Ack2(FullAckSeqNumber::INITIAL),
+		Ack(Acknowledgement::Lite(SeqNumber(0))),
+		CongestionWarning,
+	] {
+		assert!(!repeat(control_type.clone()), "{control_type:?}");
+	}
+
+	// Each packet is acknowledged, and a copy of its ACK2 follows the ACK2.
+	let mut next = SeqNumber(0);
+	assert!(drifts(|c, now, timestamp| {
+		let mut packet = media(next, b"media");
+		next += 1;
+		if let Data(data) = &mut packet {
+			data.timestamp = timestamp;
+		}
+		c.hear(now, packet);
+		while c.next_data(now).is_some() {}
+		c.receiver().on_full_ack_event(now);
+		let ack = std::iter::from_fn(|| c.next_packet(now)).find_map(|packet| match packet {
+			Control(ControlPacket {
+				control_type: Ack(Acknowledgement::Full(_, _, ack)),
+				..
+			}) => Some(ack),
+			_ => None,
+		});
+		let ack2 = |control_type| {
+			Control(ControlPacket {
+				timestamp,
+				dest_sockid: local_sockid(),
+				control_type,
+			})
+		};
+		let ack = Ack2(ack.expect("new media is acknowledged"));
+		for _ in 0..2 {
+			let copy = ack2(ack.clone());
+			c.hear(now, copy);
+		}
+	}));
 }

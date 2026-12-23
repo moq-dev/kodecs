@@ -23,8 +23,13 @@ fn basic_pack() -> DataPacket {
 fn handle_data_packet_with_loss() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(5);
-	let mut arq =
-		AutomaticRepeatRequestAlgorithm::new(start, Duration::from_secs(2), true, init_seq_num, PacketCount(8192));
+	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+		TimeBase::new(start),
+		Duration::from_secs(2),
+		true,
+		init_seq_num,
+		PacketCount(8192),
+	);
 
 	assert_eq!(arq.on_full_ack_event(start), None);
 	assert_eq!(arq.on_nak_event(start), None);
@@ -74,8 +79,13 @@ fn handle_data_packet_with_loss() {
 fn ack_event() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(1);
-	let mut arq =
-		AutomaticRepeatRequestAlgorithm::new(start, Duration::from_secs(2), true, init_seq_num, PacketCount(8192));
+	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+		TimeBase::new(start),
+		Duration::from_secs(2),
+		true,
+		init_seq_num,
+		PacketCount(8192),
+	);
 
 	assert_eq!(
 		arq.handle_data_packet(
@@ -138,8 +148,13 @@ fn ack_event() {
 fn ack2_packet() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(1);
-	let mut arq =
-		AutomaticRepeatRequestAlgorithm::new(start, Duration::from_secs(2), true, init_seq_num, PacketCount(8192));
+	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+		TimeBase::new(start),
+		Duration::from_secs(2),
+		true,
+		init_seq_num,
+		PacketCount(8192),
+	);
 
 	let _ = arq.handle_data_packet(
 		start,
@@ -178,8 +193,13 @@ fn ack2_packet() {
 fn is_drained() {
 	let start = Instant::ZERO;
 	let init_seq_num = SeqNumber(1);
-	let mut arq =
-		AutomaticRepeatRequestAlgorithm::new(start, Duration::from_secs(1), true, init_seq_num, PacketCount(8192));
+	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+		TimeBase::new(start),
+		Duration::from_secs(1),
+		true,
+		init_seq_num,
+		PacketCount(8192),
+	);
 
 	let _ = arq.handle_data_packet(
 		start,
@@ -219,7 +239,13 @@ fn nak_event() {
 	let start = Instant::ZERO;
 	let tsbpd_latency = Duration::from_secs(2);
 	let init_seq_num = SeqNumber(5);
-	let mut arq = AutomaticRepeatRequestAlgorithm::new(start, tsbpd_latency, true, init_seq_num, PacketCount(8192));
+	let mut arq = AutomaticRepeatRequestAlgorithm::new(
+		TimeBase::new(start),
+		tsbpd_latency,
+		true,
+		init_seq_num,
+		PacketCount(8192),
+	);
 
 	let now = start;
 	let _ = arq.handle_data_packet(

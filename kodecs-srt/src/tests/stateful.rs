@@ -113,6 +113,7 @@ fn payload(index: u32, length: usize) -> Bytes {
 
 fn run(scenario: Scenario) -> Outcome {
 	let mut rng = StdRng::seed_from_u64(scenario.seed);
+	let delay = scenario.link.mean_delay();
 	let mut network = Network::new(scenario.link, scenario.seed);
 	let start = Instant::ZERO;
 	let (sender_id, receiver_id) = (SocketId(1), SocketId(2));
@@ -137,7 +138,7 @@ fn run(scenario: Scenario) -> Outcome {
 		send_tsbpd_latency: scenario.latency,
 		recv_tsbpd_latency: scenario.latency,
 		recv_buffer_size: scenario.recv_buffer,
-		..settings(start, remote, local, peer)
+		..settings(start, delay, remote, local, peer)
 	};
 	let mut sender = open(settings(RECEIVER.into(), sender_id, receiver_id), send_cipher);
 	let mut receiver = open(settings(SENDER.into(), receiver_id, sender_id), receive_cipher);

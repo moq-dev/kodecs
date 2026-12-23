@@ -12,7 +12,7 @@ use crate::{
 	connection::{ConnectionSettings, Opened},
 	options::{PacketCount, PacketSize},
 	packet::{Packet, SeqNumber, SocketId},
-	protocol::handshake::Handshake,
+	protocol::{handshake::Handshake, time::TimeBase},
 	settings::CipherSettings,
 };
 
@@ -74,6 +74,11 @@ impl Link {
 			duplicate: 0.0,
 			bad: false,
 		}
+	}
+
+	/// How long a packet takes, on average.
+	pub(super) fn mean_delay(&self) -> Duration {
+		Duration::from_secs_f64(self.delay.mean())
 	}
 
 	/// When each copy of a packet sent at `now` arrives: none if lost, two if duplicated.
@@ -150,9 +155,15 @@ impl Network {
 	}
 }
 
-/// What a plaintext connection to `remote` that opened at `start` settled on, and libsrt's
-/// defaults for the rest.
-pub(super) fn settings(start: Instant, remote: SocketAddr, local: SocketId, peer: SocketId) -> ConnectionSettings {
+/// What a plaintext connection to `remote` that opened at `start` settled on when a handshake takes
+/// `delay` to arrive, and libsrt's defaults for the rest.
+pub(super) fn settings(
+	start: Instant,
+	delay: Duration,
+	remote: SocketAddr,
+	local: SocketId,
+	peer: SocketId,
+) -> ConnectionSettings {
 	ConnectionSettings {
 		remote,
 		remote_sockid: peer,
@@ -160,6 +171,7 @@ pub(super) fn settings(start: Instant, remote: SocketAddr, local: SocketId, peer
 		peer_last_seen: start,
 		peer_too_late_packet_drop: true,
 		socket_start_time: start,
+		peer_clock: TimeBase::new(start.saturating_add(delay)),
 		rtt: Duration::ZERO,
 		init_seq_num: SeqNumber::new_truncate(91_234),
 		max_payload_size: PacketSize(1316),
@@ -201,10 +213,11 @@ pub(super) struct Simulation {
 
 impl Simulation {
 	pub(super) fn new(start: Instant, latency: Duration, recv_buffer_size: PacketCount, link: Link, seed: u64) -> Self {
+		let delay = link.mean_delay();
 		let settings = |remote, local, peer| ConnectionSettings {
 			send_tsbpd_latency: latency,
 			recv_tsbpd_latency: latency,
-			..settings(start, remote, local, peer)
+			..settings(start, delay, remote, local, peer)
 		};
 		let (sender, receiver) = (SocketId(1234), SocketId(5678));
 		Self {

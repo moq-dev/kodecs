@@ -8,7 +8,10 @@ use std::{
 
 use crate::Instant;
 
-use crate::{access::RejectReason, connection::ConnectionSettings, options::*, packet::*, rng::Rng, settings::*};
+use crate::{
+	access::RejectReason, connection::ConnectionSettings, options::*, packet::*, protocol::time::TimeBase, rng::Rng,
+	settings::*,
+};
 
 use super::ConnectError;
 
@@ -72,6 +75,7 @@ type Accepted = (HandshakeVsInfo, ConnectionSettings, Option<CipherSettings>);
 #[expect(clippy::too_many_arguments, reason = "the handshake's parts, once per connection")]
 pub(super) fn gen_access_control_response(
 	now: Instant,
+	timestamp: TimeStamp,
 	settings: &mut ConnInitSettings,
 	local_sockid: SocketId,
 	rng: &mut Rng,
@@ -147,6 +151,7 @@ pub(super) fn gen_access_control_response(
 			remote: from,
 			rtt: INITIAL_RTT,
 			socket_start_time: now.saturating_sub(INITIAL_RTT / 2), // initiate happened 0.5RTT ago
+			peer_clock: TimeBase::at(now, timestamp),
 			remote_sockid: with_hsv5.socket_id,
 			init_seq_num: with_hsv5.init_seq_num,
 			max_flow_size: min(settings.max_flow_size, with_hsv5.max_flow_size),
@@ -233,6 +238,7 @@ impl StartedInitiator {
 		from: SocketAddr,
 		local_sockid: SocketId,
 		now: Instant,
+		timestamp: TimeStamp,
 	) -> Result<(ConnectionSettings, Option<CipherSettings>), (Self, ConnectError)> {
 		let incoming = match &response.info {
 			HandshakeVsInfo::V5(hs) => hs,
@@ -258,6 +264,7 @@ impl StartedInitiator {
 			remote: from,
 			rtt: now - self.initiate_time,
 			socket_start_time: self.initiate_time,
+			peer_clock: TimeBase::at(now, timestamp),
 			init_seq_num: response.init_seq_num,
 			remote_sockid: response.socket_id,
 			max_flow_size: min(self.settings.max_flow_size, response.max_flow_size),

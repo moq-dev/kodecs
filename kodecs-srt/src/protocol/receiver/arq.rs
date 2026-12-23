@@ -16,7 +16,7 @@ use crate::{
 			history::AckHistoryWindow,
 			time::ClockAdjustment,
 		},
-		time::{Rtt, RttEstimate},
+		time::{Rtt, RttEstimate, TimeBase},
 	},
 };
 
@@ -174,14 +174,14 @@ pub(crate) struct AutomaticRepeatRequestAlgorithm {
 impl AutomaticRepeatRequestAlgorithm {
 	#[cfg(test)]
 	pub(crate) fn new(
-		socket_start_time: Instant,
+		peer_clock: TimeBase,
 		tsbpd_latency: Duration,
 		too_late_packet_drop: bool,
 		init_seq_num: SeqNumber,
 		buffer_size_packets: PacketCount,
 	) -> Self {
 		Self::with_link(
-			socket_start_time,
+			peer_clock,
 			tsbpd_latency,
 			too_late_packet_drop,
 			init_seq_num,
@@ -194,7 +194,7 @@ impl AutomaticRepeatRequestAlgorithm {
 	/// A receiver starting from the handshake's `rtt`, whose NAKs carry at most `nak_capacity`
 	/// loss list entries.
 	pub(crate) fn with_link(
-		socket_start_time: Instant,
+		peer_clock: TimeBase,
 		tsbpd_latency: Duration,
 		too_late_packet_drop: bool,
 		init_seq_num: SeqNumber,
@@ -206,7 +206,7 @@ impl AutomaticRepeatRequestAlgorithm {
 			link_capacity_estimate: LinkCapacityEstimate::new(),
 			arrival_speed: ArrivalSpeed::new(),
 			receive_buffer: ReceiveBuffer::new(
-				socket_start_time,
+				peer_clock,
 				tsbpd_latency,
 				too_late_packet_drop,
 				init_seq_num,
@@ -258,8 +258,8 @@ impl AutomaticRepeatRequestAlgorithm {
 		self.ack_history_window.reset(self.receive_buffer.next_ack_dsn());
 	}
 
-	pub(crate) fn synchronize_clock(&mut self, now: Instant, now_ts: TimeStamp) -> Option<ClockAdjustment> {
-		self.receive_buffer.synchronize_clock(now, now_ts)
+	pub(crate) fn sample_drift(&mut self, now: Instant, ts: TimeStamp) -> Option<ClockAdjustment> {
+		self.receive_buffer.sample_drift(now, ts)
 	}
 
 	pub(crate) fn on_full_ack_event(&mut self, now: Instant) -> Option<Acknowledgement> {

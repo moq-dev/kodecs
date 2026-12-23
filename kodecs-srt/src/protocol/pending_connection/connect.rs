@@ -244,6 +244,7 @@ impl Connect<ConclusionWait> {
 		Ok(match packet {
 			Packet::Control(control) => match control.control_type {
 				ControlTypes::Handshake(shake) => {
+					let ts = control.timestamp;
 					// libsrt can rebuild a reply to a retry with a zero cookie.
 					if (shake.syn_cookie != 0 && shake.syn_cookie != self.state.syn_cookie)
 						|| shake.init_seq_num != self.state.init_seq_num
@@ -288,7 +289,7 @@ impl Connect<ConclusionWait> {
 									},
 							} = self;
 							let (settings, cipher) =
-								match initiator.finish_hsv5_initiation(&shake, from, local_sockid, now) {
+								match initiator.finish_hsv5_initiation(&shake, from, local_sockid, now, ts) {
 									Ok(s) => s,
 									Err((_, ConnectError::IncompatibleMediaDirection)) => {
 										return Err(HandshakeError::Direction);

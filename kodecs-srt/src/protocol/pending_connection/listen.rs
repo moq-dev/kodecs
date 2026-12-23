@@ -203,9 +203,9 @@ impl Listen<AccessControlWait> {
 	/// Open the connection under `encryption`, or in plaintext. Fails if the caller asked for something
 	/// else, with the refusal to send it.
 	///
-	/// The connection's clock starts when the conclusion arrived. It sends the response itself, stamped as
-	/// it leaves: libsrt anchors the listener's clock at the response's arrival, so a stamp from before a
-	/// slow verdict would delay its playout by the wait.
+	/// The connection's clock starts when the conclusion arrived, and reads the caller's from its stamp.
+	/// It sends the response itself, stamped as it leaves: libsrt anchors the listener's clock at the
+	/// response's arrival, so a stamp from before a slow verdict would delay its playout by the wait.
 	pub(crate) fn accept(mut self, encryption: Option<Encryption>) -> Result<Opened, (Box<Packet>, RejectReason)> {
 		let AccessControlWait {
 			conclusion,
@@ -216,6 +216,7 @@ impl Listen<AccessControlWait> {
 		} = self.state;
 		let response = gen_access_control_response(
 			arrived,
+			timestamp,
 			&mut self.init_settings,
 			self.local_sockid,
 			&mut self.rng,

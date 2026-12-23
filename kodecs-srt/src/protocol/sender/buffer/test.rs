@@ -7,7 +7,10 @@ use crate::Instant;
 use assert_matches::assert_matches;
 use bytes::Bytes;
 
-use crate::options::{PacketCount, PacketSize};
+use crate::{
+	options::{PacketCount, PacketSize},
+	protocol::time::TimeBase,
+};
 
 const MILLIS: Duration = Duration::from_millis(1);
 const TSBPD: Duration = Duration::from_secs(2);
@@ -24,6 +27,7 @@ fn new_settings() -> ConnectionSettings {
 		peer_last_seen: Instant::ZERO,
 		peer_too_late_packet_drop: true,
 		socket_start_time: Instant::ZERO,
+		peer_clock: TimeBase::new(Instant::ZERO),
 		rtt: Duration::default(),
 		init_seq_num: SeqNumber::new_truncate(0),
 		max_payload_size: PacketSize(1316),

@@ -9,7 +9,7 @@ use crate::Instant;
 
 use bytes::{Bytes, BytesMut};
 
-use crate::{options::PacketCount, packet::*};
+use crate::{options::PacketCount, packet::*, protocol::time::TimeBase};
 
 use super::{
 	DataPacketAction, DataPacketError,
@@ -63,7 +63,7 @@ pub(super) struct ReceiveBuffer {
 
 impl ReceiveBuffer {
 	pub(super) fn new(
-		socket_start_time: Instant,
+		peer_clock: TimeBase,
 		tsbpd_latency: Duration,
 		too_late_packet_drop: bool,
 		init_seq_num: SeqNumber,
@@ -77,7 +77,7 @@ impl ReceiveBuffer {
 			permanent_drops: 0,
 			start: init_seq_num,
 			end: init_seq_num,
-			remote_clock: SynchronizedRemoteClock::new(socket_start_time),
+			remote_clock: SynchronizedRemoteClock::new(peer_clock),
 			received: VecDeque::new(),
 			lost: BTreeMap::new(),
 			max_buffer_size,
@@ -166,8 +166,8 @@ impl ReceiveBuffer {
 		self.discard_abandoned_prefix();
 	}
 
-	pub(super) fn synchronize_clock(&mut self, now: Instant, now_ts: TimeStamp) -> Option<ClockAdjustment> {
-		self.remote_clock.synchronize(now, now_ts)
+	pub(super) fn sample_drift(&mut self, now: Instant, ts: TimeStamp) -> Option<ClockAdjustment> {
+		self.remote_clock.sample(now, ts)
 	}
 
 	/// Buffer available, in packets
@@ -192,6 +192,7 @@ impl ReceiveBuffer {
 
 	pub(super) fn push_packet(&mut self, now: Instant, data: DataPacket) -> Result<DataPacketAction, DataPacketError> {
 		use std::cmp::Ordering::*;
+		self.remote_clock.advance(now);
 		let mut offset = data.seq_number - self.start;
 		if offset >= SeqNumber::MAX_DIFF {
 			return Err(DataPacketError::PacketTooLate {

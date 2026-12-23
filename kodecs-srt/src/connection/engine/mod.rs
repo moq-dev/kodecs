@@ -22,7 +22,7 @@ use crate::{
 		output::Output,
 		receiver::{Receiver, ReceiverContext},
 		sender::{Sender, SenderContext},
-		time::{Rtt, Timers},
+		time::{Rtt, TimeBase, Timers},
 	},
 	settings::CipherSettings,
 	statistics::SocketStatistics,
@@ -53,6 +53,9 @@ pub(crate) struct ConnectionSettings {
 	/// The time that this socket started at, used to develop timestamps
 	/// This is precisely the time that the Initiator sends the first packet (or an approximation if not the initiator, assuming symmetrical latency)
 	pub(crate) socket_start_time: Instant,
+
+	/// The peer's clock, as its conclusion read when it arrived.
+	pub(crate) peer_clock: TimeBase,
 
 	/// Initial round-trip time. The caller measures it during the handshake. The listener uses 100 ms.
 	pub(crate) rtt: Duration,
@@ -542,8 +545,6 @@ impl Engine {
 	}
 
 	fn handle_control_packet(&mut self, now: Instant, control: ControlPacket) {
-		self.receiver().synchronize_clock(now, control.timestamp);
-
 		use ControlTypes::*;
 		match control.control_type {
 			// sender-responsible packets
@@ -552,11 +553,11 @@ impl Engine {
 			Handshake(_) => self.handle_handshake_packet(now),
 			Nak(nak) => self.sender().handle_nak_packet(now, nak),
 			// receiver-responsible
-			Ack2(seq_num) => self.receiver().handle_ack2_packet(now, seq_num),
+			Ack2(seq_num) => self.receiver().handle_ack2_packet(now, control.timestamp, seq_num),
 			// both
 			Shutdown => self.status.handle_shutdown_packet(now, self.settings.local_sockid),
-			// neither--this exists just to keep the connection alive
-			KeepAlive => {}
+			// This keeps the connection alive, and our idea of the peer's clock current.
+			KeepAlive => self.receiver().sample_drift(now, control.timestamp),
 			// libsrt sends a delay warning only to its file congestion controller, and a peer
 			// error only when a file transfer fails, so live mode has nothing to do for either.
 			CongestionWarning | PeerError(_) => self.unsolicited(now, "ignored control", &control),

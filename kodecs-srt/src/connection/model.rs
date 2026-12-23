@@ -267,10 +267,6 @@ impl History for Calls {
 			for call in [Call::Transmit, Call::Arrive, Call::Transmit, Call::Arrive] {
 				run.call(call)?;
 			}
-			// The listener's first keepalive sets the caller's idea of its clock.
-			run.now = run.now.saturating_add(Duration::from_secs(1));
-			run.turn(&mut Vec::new());
-			run.call(Call::Arrive)?;
 			assert!(matches!(run.events[..], [Event::Connected(_)]));
 		}
 		for call in history {

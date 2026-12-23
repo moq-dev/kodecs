@@ -13,9 +13,14 @@ pub(crate) struct TimeBase {
 
 impl TimeBase {
 	pub(crate) fn new(start_time: Instant) -> Self {
+		Self::at(start_time, TimeStamp::MIN)
+	}
+
+	/// The clock that reads `ts` at `now`.
+	pub(crate) fn at(now: Instant, ts: TimeStamp) -> Self {
 		Self {
-			reference_time: start_time,
-			reference_ts: TimeStamp::MIN,
+			reference_time: now,
+			reference_ts: ts,
 		}
 	}
 

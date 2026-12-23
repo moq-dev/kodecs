@@ -65,7 +65,7 @@ impl Receiver {
 		let max_payload_size = usize::try_from(settings.max_recv_payload_size.0).unwrap_or(usize::MAX);
 		Self {
 			arq: AutomaticRepeatRequestAlgorithm::with_link(
-				settings.socket_start_time,
+				settings.peer_clock,
 				settings.recv_tsbpd_latency,
 				settings.too_late_packet_drop,
 				settings.init_seq_num,
@@ -116,8 +116,13 @@ impl<'a> ReceiverContext<'a> {
 		}
 	}
 
-	pub(crate) fn synchronize_clock(&mut self, now: Instant, ts: TimeStamp) {
-		if self.receiver.arq.synchronize_clock(now, ts).is_some() {
+	/// Follow the drift of the peer's clock, which stamped a packet arriving at `now` with `ts`.
+	///
+	/// As in libsrt, only an ACK2 that answers our ACK and a keepalive are samples: both are stamped as
+	/// they leave. The handshake set the clock, and a late copy of one, or an induction's answer that
+	/// echoes our own timestamp, says nothing of it.
+	pub(crate) fn sample_drift(&mut self, now: Instant, ts: TimeStamp) {
+		if self.receiver.arq.sample_drift(now, ts).is_some() {
 			self.stats.rx_clock_adjustments += 1;
 		}
 	}
@@ -193,12 +198,13 @@ impl<'a> ReceiverContext<'a> {
 		self.stats.record_receiver_drops(self.receiver.arq.permanent_drops());
 	}
 
-	pub(crate) fn handle_ack2_packet(&mut self, now: Instant, seq_num: FullAckSeqNumber) {
+	pub(crate) fn handle_ack2_packet(&mut self, now: Instant, ts: TimeStamp, seq_num: FullAckSeqNumber) {
 		self.stats.rx_ack2 += 1;
 		let rtt = self.receiver.arq.handle_ack2_packet(now, seq_num);
 		if let Some(rtt) = rtt {
 			self.stats.rx_average_rtt = Some(rtt.mean_as_duration());
 			self.timers.update_rtt(rtt);
+			self.sample_drift(now, ts);
 		} else {
 			self.stats.rx_ack2_errors += 1;
 		}

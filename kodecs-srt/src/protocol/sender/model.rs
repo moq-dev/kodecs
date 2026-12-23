@@ -111,6 +111,7 @@ impl Arq {
 			peer_last_seen: Instant::ZERO,
 			peer_too_late_packet_drop: true,
 			socket_start_time: Instant::ZERO,
+			peer_clock: TimeBase::new(Instant::ZERO),
 			rtt: TICK,
 			init_seq_num: SeqNumber::new_truncate(INIT_SEQ),
 			max_payload_size: PacketSize(1316),
