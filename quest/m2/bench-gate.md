@@ -26,5 +26,4 @@ arrives with the release bump.
 
 ## Required
 
-- [Finish the paired benchmarks every night](/quest/m1/bench-nightly.md) - adds the report job this fails
 - [Move to the next swole release](/quest/m1/swole-release.md) - fixes false verdicts on identical trees

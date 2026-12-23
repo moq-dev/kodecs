@@ -227,7 +227,7 @@ jobs:
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked. The
-      # bench job saves the Linux entry, as only it knows the baseline's inputs.
+      # bench-plan job saves the Linux entry, as only it knows the baseline's inputs.
       # Self-hosted runners persist ~/.cache/kodecs locally and run under a different workspace
       # depth than hosted runners, so restoring the hosted relative tar path fails on them.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -286,16 +286,23 @@ jobs:
       - name: Test
         run: exec nix develop .#just --command just reference
 
-  bench:
-    name: Rust benchmarks
+  # One runner takes about 85 minutes to time every benchmark on both trees, past the hosted
+  # 60-minute budget, so bench-plan lists them and bench times a share of each on its own runner,
+  # pairing both trees there, and bench-report merges the shares and checks every one was timed.
+  bench-plan:
+    name: Plan Rust benchmarks
     runs-on: ubuntu-latest
     if: github.repository == 'moq-dev/kodecs'
-    timeout-minutes: 60
+    timeout-minutes: 30
     # actions: write deletes superseded inputs cache entries; id-token: write is for setup-mbx.
     permissions:
       contents: read
       actions: write
       id-token: write
+    outputs:
+      base: ${{ steps.baseline.outputs.sha }}
+      inputs: ${{ steps.inputs.outputs.key }}
+      matrix: ${{ steps.list.outputs.matrix }}
     steps:
       # A scheduled run on main may come out an mbx cache writer, which needs Git history to
       # seed a new Cargo.lock's task manifest.
@@ -339,7 +346,8 @@ jobs:
 
       # The conformance archives come from the ITU at under 1 MB/s a connection; restore
       # whatever `just fetch` already downloaded, as it skips inputs already unpacked.
-      # The key covers what `just fetch-bench` fetches: all but the source- inputs.
+      # The key covers what `just fetch-bench` fetches: all but the source- inputs. Only this
+      # job saves it, on a first attempt; `just bench` fetches whatever a bench job's restore lacks.
       - name: Key the inputs cache
         id: inputs
         shell: bash
@@ -393,49 +401,168 @@ jobs:
         with:
           auth: oidc
 
+      # Lists this tree's benchmarks, so one added or removed since the baseline is timed or
+      # dropped as a whole run would. Every shard holds every bench file's cases in turn, which
+      # spreads the slow decodes, and a shard of at most 64 keeps each job inside its budget as
+      # the suite grows.
+      - name: Split benchmarks into shards
+        id: list
+        shell: bash
+        run: |
+          # Default features keep Opus entropy tracing out of the timed encodes, and
+          # kodecs-h264-reference's encode bench, behind encode-bench, out of the run.
+          nix develop .#bench --command swole list -- --workspace --benches --locked \
+            > "$RUNNER_TEMP/benchmarks.txt"
+          matrix=$(jq -Rnc '
+            [inputs] as $all
+            | if ($all | length) == 0 or any($all[]; test("::") | not) then
+                error("expected one benchmark name a line from swole list")
+              else . end
+            | (($all | length) + 63) / 64 | floor as $n
+            | {include: [range($n) as $i | {
+                shard: "\($i + 1) of \($n)",
+                benchmarks: [$all | to_entries[] | select(.key % $n == $i) | .value]
+              }]}
+          ' "$RUNNER_TEMP/benchmarks.txt")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "$(wc -l < "$RUNNER_TEMP/benchmarks.txt") benchmarks in $(jq '.include | length' <<< "$matrix") shards"
+
+  bench:
+    name: Rust benchmarks (${{ matrix.shard }})
+    needs: bench-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # id-token: write is for setup-mbx.
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.bench-plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Fetch the baseline
+        shell: bash
+        env:
+          BENCH_BASE: ${{ needs.bench-plan.outputs.base }}
+        run: |
+          if [[ -n $BENCH_BASE ]] && ! git cat-file -e "$BENCH_BASE^{commit}"; then
+            git fetch --no-tags origin "$BENCH_BASE"
+          fi
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+
+      - name: Restore inputs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kodecs
+          key: ${{ needs.bench-plan.outputs.inputs }}
+          restore-keys: |
+            inputs-v2-${{ runner.os }}-
+            inputs-${{ runner.os }}-
+
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # v0.39.20
+        with:
+          auth: oidc
+
       - name: Benchmark both trees on this runner
         shell: bash
         env:
-          BENCH_BASE: ${{ steps.baseline.outputs.sha }}
+          BENCH_BASE: ${{ needs.bench-plan.outputs.base }}
+          BENCHMARKS: ${{ toJSON(matrix.benchmarks) }}
         run: |
+          jq -r '.[]' <<< "$BENCHMARKS" > "$RUNNER_TEMP/benchmarks.txt"
           base=()
           if [[ -n $BENCH_BASE ]]; then
             base+=("$BENCH_BASE")
           fi
-          # Default features keep Opus entropy tracing out of the timed encodes, and
-          # kodecs-h264-reference's encode bench, behind encode-bench, out of the run.
-          exec nix develop .#just --command just bench "${base[@]}" --report "$RUNNER_TEMP/bench.json" \
+          # The same Cargo arguments bench-plan listed the benchmarks with.
+          exec nix develop .#just --command just bench "${base[@]}" \
+            --benchmarks "$RUNNER_TEMP/benchmarks.txt" --report "$RUNNER_TEMP/bench.json" \
             -- --workspace --benches --locked
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-report-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/bench.json
+          if-no-files-found: error
+
+  # Reports even when a shard failed, then fails on any benchmark no shard timed. It lists every
+  # verdict but fails on none until identical trees stop reading as slower
+  # (https://github.com/kixel-ai/swole/issues/370).
+  bench-report:
+    name: Report Rust benchmarks
+    needs: [bench-plan, bench]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && needs.bench-plan.result == 'success' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bench-report-*
+          path: ${{ runner.temp }}/reports
 
       - name: Report benchmark changes
         shell: bash
+        env:
+          BENCH_BASE: ${{ needs.bench-plan.outputs.base }}
+          MATRIX: ${{ needs.bench-plan.outputs.matrix }}
         run: |
-          # Added and removed benchmarks have no change. In schema 4 a paired
-          # ratio can be diagnostic only, even when its interval excludes 1.
-          changes=$(jq -r '
-            .schema_version as $schema
-            | if ($schema | IN(3, 4) | not) or .mode != "bench" or (.benchmarks | type != "object" or length == 0) then
-                error("expected a nonempty swole bench report (schema 3 or 4)")
-              else .benchmarks | to_entries[] end
-            | select(.value.base and .value.head)
-            | .value.change as $change
-            | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number")) then
-                error("invalid change for \(.key)")
-              elif $change.verdict == "unchanged" then empty
-              elif ($change.verdict | IN("slower", "faster")) then
-                "- `\(.key)` · \($change.verdict) · \($change.value)× [\($change.lower), \($change.upper)]"
-              elif $schema == 4 and $change.verdict == "unresolved" then
-                [.value.windows.base.window, .value.windows.head.window] as $windows
-                | if $change.reason == "mixed_window" and ($windows | sort) == ["call", "sample"] then
-                    "- `\(.key)` · unresolved · mixed timing windows (\($windows | join(" → ")))"
-                  elif $change.reason == "short_per_call_window" and $windows == ["call", "call"] then
-                    "- `\(.key)` · unresolved · per-call timing too close to clock resolution"
-                  else error("invalid unresolved change for \(.key)") end
-              else error("invalid verdict for \(.key)") end
-          ' "$RUNNER_TEMP/bench.json")
-          if [[ -n $changes ]]; then
-            printf 'Benchmark changes (head/base, 95%% interval)\n\n%s\n' "$changes" |
-              tee -a "$GITHUB_STEP_SUMMARY"
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/reports/*/bench.json)
+          # Added and removed benchmarks have no change. In schema 4 a paired ratio can be
+          # diagnostic only, even when its interval excludes 1.
+          jq -nr --arg base "$BENCH_BASE" --argjson matrix "$MATRIX" '
+            [inputs] as $reports
+            | if any($reports[]; (.schema_version | IN(3, 4) | not) or .mode != "bench"
+                or (.benchmarks | type != "object" or length == 0) or (.base // "") != $base) then
+                error("expected nonempty swole bench reports (schema 3 or 4) against the planned base")
+              else . end
+            | ([$matrix.include[].benchmarks[]] | sort) as $listed
+            | ([$reports[].benchmarks | keys[]] | sort) as $timed
+            | ($listed - $timed) as $missing
+            | ($timed - $listed) as $extra
+            | if ($timed | length) != ($timed | unique | length) then error("a benchmark was timed twice")
+              elif ($extra | length) > 0 then error("timed unlisted benchmarks: \($extra)")
+              else . end
+            | [$reports[] | .schema_version as $schema
+              | .benchmarks | to_entries[]
+              | select(.value.base and .value.head)
+              | .value.change as $change
+              | if $change.unit != "head/base" or ([$change.value, $change.lower, $change.upper] | any(type != "number")) then
+                  error("invalid change for \(.key)")
+                elif $change.verdict == "unchanged" then empty
+                elif ($change.verdict | IN("slower", "faster")) then
+                  "- `\(.key)` · \($change.verdict) · \($change.value)× [\($change.lower), \($change.upper)]"
+                elif $schema == 4 and $change.verdict == "unresolved" then
+                  [.value.windows.base.window, .value.windows.head.window] as $windows
+                  | if $change.reason == "mixed_window" and ($windows | sort) == ["call", "sample"] then
+                      "- `\(.key)` · unresolved · mixed timing windows (\($windows | join(" → ")))"
+                    elif $change.reason == "short_per_call_window" and $windows == ["call", "call"] then
+                      "- `\(.key)` · unresolved · per-call timing too close to clock resolution"
+                    else error("invalid unresolved change for \(.key)") end
+                else error("invalid verdict for \(.key)") end
+              ] as $changes
+            | (if ($changes | length) > 0 then
+                "Benchmark changes (head/base, 95% interval)\n", $changes[], ""
+              else empty end),
+              "Timed \($timed | length) of \($listed | length) benchmarks in \($reports | length) of \($matrix.include | length) shards.",
+              (if ($missing | length) > 0 then "\nNot timed:\n", ($missing[] | "- `\(.)`") else empty end)
+          ' "${reports[@]}" < /dev/null | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -q '^Not timed:$' "$GITHUB_STEP_SUMMARY"; then
+            echo "::error::Some benchmarks were not timed; see the summary."
+            exit 1
           fi
 
   # Native Windows (MSVC, no Nix) as a breakage signal; the merge queue gates

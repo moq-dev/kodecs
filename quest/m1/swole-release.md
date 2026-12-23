@@ -20,10 +20,9 @@ makes the exact pins unnecessary.
 - Change `swole = "=0.2.0"` to a caret requirement in the five manifests, update
   `Cargo.lock`, and rewrite the comments there and in `flake.nix` that explain exact
   lockstep.
-- In `.github/workflows/nightly.yml`, accept report `schema_version` 4 and its
-  `unresolved` verdict, with `change.reason` and per-row `windows`. If
-  [#177](https://github.com/moq-dev/kodecs/pull/177) has landed, its shard and report
-  jobs need the same change.
+- `.github/workflows/nightly.yml`'s `bench-report` job already accepts report
+  `schema_version` 4 and its `unresolved` verdict. Dispatch the workflow to check it
+  on a real report, and drop schema 3.
 - Keep skipping the paired comparison when the baseline speaks another protocol, and
   say so in its comment. The first `swole sim main` after the bump cannot compare
   either, because the base still speaks protocol 1.
@@ -42,5 +41,4 @@ makes the exact pins unnecessary.
 
 ## Related
 
-- [Finish the paired benchmarks every night](/quest/m1/bench-nightly.md) - edits the same Nightly job
 - [Audit dependencies](/quest/m2/audit-deps.md) - tracks `swole` releases
