@@ -49,7 +49,3 @@ match server.poll_request(now)? {
 Compare against the old session with a property test: the same client bytes give the
 same replies and messages, apart from the differences above. Report the receive
 benchmark for both.
-
-## Related
-
-- [Drop repeated names](/quest/m2/kodecs-rtmp-events.md) - the same fix for the current sessions, sooner

@@ -642,8 +642,6 @@ fn raises_publish_data_with_its_payload() {
 	assert_eq!(
 		events,
 		[ServerSessionEvent::DataReceived {
-			app_name: TEST_APP_NAME.into(),
-			stream_key: TEST_STREAM_KEY.into(),
 			data,
 			timestamp: RtmpTimestamp::new(0),
 		}]
@@ -677,15 +675,7 @@ fn publish_data_the_decoder_cannot_parse_is_raised_raw_and_keeps_the_session() {
 			&mut serializer,
 			&mut deserializer,
 		);
-		assert_eq!(
-			events,
-			[ServerSessionEvent::DataReceived {
-				app_name: TEST_APP_NAME.into(),
-				stream_key: TEST_STREAM_KEY.into(),
-				data,
-				timestamp,
-			}]
-		);
+		assert_eq!(events, [ServerSessionEvent::DataReceived { data, timestamp }]);
 		session = assert_receives_audio(next, stream_id, timestamp.value + 1, &mut serializer, &mut deserializer);
 	}
 }
@@ -798,8 +788,6 @@ fn assert_receives_audio(
 	assert_eq!(
 		events,
 		[ServerSessionEvent::AudioDataReceived {
-			app_name: TEST_APP_NAME.into(),
-			stream_key: TEST_STREAM_KEY.into(),
 			data,
 			timestamp: RtmpTimestamp::new(timestamp),
 		}]
@@ -815,7 +803,6 @@ fn can_receive_media_on_published_stream() {
 	let session = start_publishing(stream_id, session, &mut serializer, &mut deserializer);
 
 	let data = Bytes::from_static(&[1, 2, 3]);
-	let (app_name, stream_key) = (TEST_APP_NAME.to_owned(), TEST_STREAM_KEY.to_owned());
 	let timestamp = RtmpTimestamp::new(1234);
 	let message = RtmpMessage::AudioData { data: data.clone() };
 	let (session, _, events) = send(
@@ -829,23 +816,13 @@ fn can_receive_media_on_published_stream() {
 	assert_eq!(
 		events,
 		[ServerSessionEvent::AudioDataReceived {
-			app_name: app_name.clone(),
-			stream_key: stream_key.clone(),
 			data: data.clone(),
 			timestamp,
 		}]
 	);
 	let message = RtmpMessage::VideoData { data: data.clone() };
 	let (_, _, events) = send(message, 1234, stream_id, session, &mut serializer, &mut deserializer);
-	assert_eq!(
-		events,
-		[ServerSessionEvent::VideoDataReceived {
-			app_name,
-			stream_key,
-			data,
-			timestamp,
-		}]
-	);
+	assert_eq!(events, [ServerSessionEvent::VideoDataReceived { data, timestamp }]);
 }
 
 /// Closing a stream ends it whether or not the application has answered its request yet, so
@@ -1081,15 +1058,15 @@ fn can_send_metadata_to_playing_stream() {
 	let mut session = start_playing(stream_id, session, &mut serializer, &mut deserializer);
 
 	let metadata = StreamMetadata {
-		audio_bitrate_kbps: Some(100),
+		audio_bitrate_kbps: Some(100.5),
 		audio_channels: Some(101),
 		audio_codec_id: Some(7),
 		audio_is_stereo: Some(true),
 		audio_sample_rate: Some(103),
 		encoder: Some("104".to_string()),
-		video_bitrate_kbps: Some(105),
+		video_bitrate_kbps: Some(105.5),
 		video_codec_id: Some(10),
-		video_frame_rate: Some(107.0),
+		video_frame_rate: Some(29.97),
 		video_height: Some(108),
 		video_width: Some(109),
 	};
@@ -1100,10 +1077,10 @@ fn can_send_metadata_to_playing_stream() {
 		("width", Amf0Value::Number(109.0)),
 		("height", Amf0Value::Number(108.0)),
 		("videocodecid", Amf0Value::Number(10.0)),
-		("videodatarate", Amf0Value::Number(105.0)),
-		("framerate", Amf0Value::Number(107.0)),
+		("videodatarate", Amf0Value::Number(105.5)),
+		("framerate", Amf0Value::Number(29.97)),
 		("audiocodecid", Amf0Value::Number(7.0)),
-		("audiodatarate", Amf0Value::Number(100.0)),
+		("audiodatarate", Amf0Value::Number(100.5)),
 		("audiosamplerate", Amf0Value::Number(103.0)),
 		("audiochannels", Amf0Value::Number(101.0)),
 		("stereo", Amf0Value::Boolean(true)),

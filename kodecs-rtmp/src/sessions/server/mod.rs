@@ -676,25 +676,19 @@ impl ServerSessionAny {
 				)],
 			)),
 			CommonControl::Unhandled(RtmpMessage::AudioData { data }) => {
-				let results = self.media_event(payload.message_stream_id, |app_name, stream_key| {
-					ServerSessionEvent::AudioDataReceived {
-						app_name,
-						stream_key,
-						data,
-						timestamp: payload.timestamp,
-					}
-				});
+				let event = ServerSessionEvent::AudioDataReceived {
+					data,
+					timestamp: payload.timestamp,
+				};
+				let results = self.media_event(payload.message_stream_id, event);
 				Ok((self, results))
 			}
 			CommonControl::Unhandled(RtmpMessage::VideoData { data }) => {
-				let results = self.media_event(payload.message_stream_id, |app_name, stream_key| {
-					ServerSessionEvent::VideoDataReceived {
-						app_name,
-						stream_key,
-						data,
-						timestamp: payload.timestamp,
-					}
-				});
+				let event = ServerSessionEvent::VideoDataReceived {
+					data,
+					timestamp: payload.timestamp,
+				};
+				let results = self.media_event(payload.message_stream_id, event);
 				Ok((self, results))
 			}
 			CommonControl::Unhandled(_) => Ok((self, vec![ServerSessionResult::UnhandleableMessageReceived(payload)])),
@@ -1035,38 +1029,29 @@ impl ServerSessionAny {
 	/// Raise a data message on the publishing stream with its payload, so the caller can
 	/// carry or count it; anything else is raised without one.
 	fn handle_amf0_data(&self, payload: &MessagePayload) -> Vec<ServerSessionResult> {
-		let event = match self.publishing(payload.message_stream_id) {
-			Some((app_name, stream_key)) => ServerSessionEvent::DataReceived {
-				app_name,
-				stream_key,
+		let event = if self.is_publishing(payload.message_stream_id) {
+			ServerSessionEvent::DataReceived {
 				data: payload.data.clone(),
 				timestamp: payload.timestamp,
-			},
-			None => ServerSessionEvent::UnhandleableAmf0Data {},
+			}
+		} else {
+			ServerSessionEvent::UnhandleableAmf0Data {}
 		};
 		vec![ServerSessionResult::RaisedEvent(event)]
 	}
 
-	fn media_event(
-		&self,
-		stream_id: u32,
-		event: impl FnOnce(String, String) -> ServerSessionEvent,
-	) -> Vec<ServerSessionResult> {
-		match self.publishing(stream_id) {
-			Some((app, key)) => vec![ServerSessionResult::RaisedEvent(event(app, key))],
-			None => Vec::new(),
+	/// Raise audio or video on the publishing stream; anything else is dropped.
+	fn media_event(&self, stream_id: u32, event: ServerSessionEvent) -> Vec<ServerSessionResult> {
+		if self.is_publishing(stream_id) {
+			vec![ServerSessionResult::RaisedEvent(event)]
+		} else {
+			Vec::new()
 		}
 	}
 
-	/// The app and stream key `stream_id` is publishing, if it is the publishing stream.
-	fn publishing(&self, stream_id: u32) -> Option<(String, String)> {
-		if stream_id != 1 {
-			return None;
-		}
-		match self {
-			Self::Publishing(s) => Some((s.state.app_name.clone(), s.state.stream_key.clone())),
-			_ => None,
-		}
+	/// Whether `stream_id` is the publishing stream.
+	fn is_publishing(&self, stream_id: u32) -> bool {
+		stream_id == 1 && matches!(self, Self::Publishing(_))
 	}
 }
 

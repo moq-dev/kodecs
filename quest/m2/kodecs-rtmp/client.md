@@ -24,7 +24,3 @@ bytes into reads, and against the servers the existing interop tests use.
 ## Required
 
 - [Server](/quest/m2/kodecs-rtmp/server.md) - builds the shared `Io`
-
-## Related
-
-- [Exact metadata](/quest/m2/kodecs-rtmp-events.md) - makes `StreamMetadata` hold what the server sent

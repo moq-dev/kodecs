@@ -47,7 +47,8 @@ use std::collections::HashMap;
 /// Each field mirrors the `onMetaData` property named in its docs and is `None` when unset.
 /// [`StreamMetadata::apply_metadata_values`] skips a property of the wrong AMF0 type, and
 /// integer fields truncate the AMF0 number toward zero, saturating at the type's bounds and
-/// reading NaN as 0.
+/// reading NaN as 0. The `f64` rates hold the number exactly as sent, unvalidated, so they may
+/// be negative, infinite, or NaN.
 #[derive(Default, PartialEq, Debug, Clone)]
 pub struct StreamMetadata {
 	/// The video width in pixels (`width`).
@@ -57,13 +58,13 @@ pub struct StreamMetadata {
 	/// The FLV video codec ID (`videocodecid`), such as 7 for AVC.
 	pub video_codec_id: Option<u32>,
 	/// The video frame rate in frames per second (`framerate`).
-	pub video_frame_rate: Option<f32>,
+	pub video_frame_rate: Option<f64>,
 	/// The video bitrate in kilobits per second (`videodatarate`).
-	pub video_bitrate_kbps: Option<u32>,
+	pub video_bitrate_kbps: Option<f64>,
 	/// The FLV audio codec ID (`audiocodecid`), such as 10 for AAC.
 	pub audio_codec_id: Option<u32>,
 	/// The audio bitrate in kilobits per second (`audiodatarate`).
-	pub audio_bitrate_kbps: Option<u32>,
+	pub audio_bitrate_kbps: Option<f64>,
 	/// The audio sample rate in hertz (`audiosamplerate`).
 	pub audio_sample_rate: Option<u32>,
 	/// The audio channel count (`audiochannels`).
@@ -95,11 +96,11 @@ impl StreamMetadata {
 		}
 
 		if let Some(x) = self.video_frame_rate {
-			properties.insert("framerate".to_string(), Amf0Value::Number(x as f64));
+			properties.insert("framerate".to_string(), Amf0Value::Number(x));
 		}
 
 		if let Some(x) = self.video_bitrate_kbps {
-			properties.insert("videodatarate".to_string(), Amf0Value::Number(x as f64));
+			properties.insert("videodatarate".to_string(), Amf0Value::Number(x));
 		}
 
 		if let Some(x) = self.audio_codec_id {
@@ -107,7 +108,7 @@ impl StreamMetadata {
 		}
 
 		if let Some(x) = self.audio_bitrate_kbps {
-			properties.insert("audiodatarate".to_string(), Amf0Value::Number(x as f64));
+			properties.insert("audiodatarate".to_string(), Amf0Value::Number(x));
 		}
 
 		if let Some(x) = self.audio_sample_rate {
@@ -155,13 +156,13 @@ impl StreamMetadata {
 
 				"videodatarate" => {
 					if let Some(x) = value.get_number() {
-						self.video_bitrate_kbps = Some(x as u32)
+						self.video_bitrate_kbps = Some(x)
 					}
 				}
 
 				"framerate" => {
 					if let Some(x) = value.get_number() {
-						self.video_frame_rate = Some(x as f32)
+						self.video_frame_rate = Some(x)
 					}
 				}
 
@@ -173,7 +174,7 @@ impl StreamMetadata {
 
 				"audiodatarate" => {
 					if let Some(x) = value.get_number() {
-						self.audio_bitrate_kbps = Some(x as u32)
+						self.audio_bitrate_kbps = Some(x)
 					}
 				}
 

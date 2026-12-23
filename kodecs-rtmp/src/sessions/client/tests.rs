@@ -268,10 +268,10 @@ fn active_play_session_raises_events_when_stream_metadata_changes() {
 		("width", Amf0Value::Number(1920.0)),
 		("height", Amf0Value::Number(1080.0)),
 		("videocodecid", Amf0Value::Number(10.0)),
-		("videodatarate", Amf0Value::Number(1200.0)),
-		("framerate", Amf0Value::Number(30.0)),
+		("videodatarate", Amf0Value::Number(1200.5)),
+		("framerate", Amf0Value::Number(29.97)),
 		("audiocodecid", Amf0Value::Number(7.0)),
-		("audiodatarate", Amf0Value::Number(96.0)),
+		("audiodatarate", Amf0Value::Number(96.5)),
 		("audiosamplerate", Amf0Value::Number(48000.0)),
 		("audiosamplesize", Amf0Value::Number(16.0)),
 		("audiochannels", Amf0Value::Number(2.0)),
@@ -296,16 +296,49 @@ fn active_play_session_raises_events_when_stream_metadata_changes() {
 		video_width: Some(1920),
 		video_height: Some(1080),
 		video_codec_id: Some(10),
-		video_frame_rate: Some(30.0),
-		video_bitrate_kbps: Some(1200),
+		video_frame_rate: Some(29.97),
+		video_bitrate_kbps: Some(1200.5),
 		audio_codec_id: Some(7),
-		audio_bitrate_kbps: Some(96),
+		audio_bitrate_kbps: Some(96.5),
 		audio_sample_rate: Some(48000),
 		audio_channels: Some(2),
 		audio_is_stereo: Some(true),
 		encoder: Some("Test Encoder".into()),
 	};
 	assert_eq!(events, [ClientSessionEvent::StreamMetadataReceived { metadata }]);
+}
+
+/// The rates arrive bit for bit, however little sense they make.
+#[test]
+fn stream_metadata_rates_are_unvalidated() {
+	let mut deserializer = ChunkDeserializer::new();
+	let mut serializer = ChunkSerializer::new();
+	let session = ClientSession::new(ClientSessionConfig::new());
+	let session = perform_successful_connect(session, &mut serializer, &mut deserializer);
+	let session = perform_successful_play_request(session, &mut serializer, &mut deserializer);
+	let stream_id = session.stream_id();
+	let mut session = ClientSessionAny::from(session);
+
+	for rate in [128.5, 30000.0 / 1001.0, -1.0, f64::MAX, f64::INFINITY, f64::NAN] {
+		let properties = ["framerate", "videodatarate", "audiodatarate"];
+		let message = RtmpMessage::Amf0Data {
+			values: vec![
+				Amf0Value::Utf8String("onMetaData".into()),
+				Amf0Value::Object(properties.map(|key| (key.into(), Amf0Value::Number(rate))).into()),
+			],
+		};
+		let (next, _, events) = send(message, 0, stream_id, session, &mut serializer, &mut deserializer);
+		session = next;
+		let [ClientSessionEvent::StreamMetadataReceived { metadata }] = &events[..] else {
+			panic!("expected metadata, got {events:?}");
+		};
+		let rates = [
+			metadata.video_frame_rate,
+			metadata.video_bitrate_kbps,
+			metadata.audio_bitrate_kbps,
+		];
+		assert_eq!(rates.map(|x| x.map(f64::to_bits)), [Some(rate.to_bits()); 3], "{rate}");
+	}
 }
 
 #[test]

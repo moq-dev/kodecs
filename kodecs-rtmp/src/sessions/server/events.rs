@@ -70,10 +70,6 @@ pub enum ServerSessionEvent {
 	/// [`Values::decode`](crate::amf0::Values::decode). Type-15 data is never raised here; it
 	/// is reported as `UnhandleableAmf0Data`.
 	DataReceived {
-		/// The application name the connection was accepted for.
-		app_name: String,
-		/// The stream key being published.
-		stream_key: String,
 		/// The type-18 message payload exactly as received, not validated as AMF0.
 		data: Bytes,
 		/// The message timestamp.
@@ -82,10 +78,6 @@ pub enum ServerSessionEvent {
 
 	/// Audio data was received from the client
 	AudioDataReceived {
-		/// The application name the connection was accepted for.
-		app_name: String,
-		/// The stream key being published.
-		stream_key: String,
 		/// The FLV audio tag body, unparsed.
 		data: Bytes,
 		/// The message timestamp.
@@ -94,10 +86,6 @@ pub enum ServerSessionEvent {
 
 	/// Video data received from the client
 	VideoDataReceived {
-		/// The application name the connection was accepted for.
-		app_name: String,
-		/// The stream key being published.
-		stream_key: String,
 		/// The FLV video tag body, unparsed.
 		data: Bytes,
 		/// The message timestamp.

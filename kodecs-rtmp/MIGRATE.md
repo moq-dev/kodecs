@@ -1,5 +1,15 @@
 # Migrating kodecs-rtmp
 
+## kodecs-rtmp 0.4 -> 0.5
+
+- `ServerSessionEvent::{DataReceived, AudioDataReceived, VideoDataReceived}` no longer carry
+  `app_name` and `stream_key`. A session publishes one stream at a time: keep the names from
+  its `PublishStreamRequested`, or read `app_name()` and `stream_key()` on
+  `ServerSession<Publishing>`.
+- `StreamMetadata::{video_frame_rate, video_bitrate_kbps, audio_bitrate_kbps}` are
+  `Option<f64>` holding the number exactly as sent. Nothing rounds or clamps them now, so
+  reject the negative, infinite, or NaN rates you can't use.
+
 ## kodecs-rtmp 0.3 -> 0.4
 
 - `ChunkDeserializationError` and `ChunkSerializationError` are `#[non_exhaustive]`: add a
