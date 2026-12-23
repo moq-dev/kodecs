@@ -12,8 +12,10 @@ keeps output bit-exact and every proof passing, and reports its effect.
 - Decided 2026-12-21 (maintainer, `/quest-plan` audit): ✅ this runs after the
   encoder, so it moved from `m1` to `m2`
   (rejected: keeping it first).
-- Skip the picture pool and per-picture resets. Fixing both saved 0.13% of
-  instructions and no measurable time.
+- Decided 2026-12-23 (maintainer, `/quest-yolo`): ✅ stop arm64 speed work, where
+  kodecs-h264 passes ffmpeg on six of eight clips and trails by at most 1.04
+  (rejected: another step for the two clips behind). Native x86_64 was measured
+  before choosing more work: step 10 below.
 - No fixed bar (maintainer, 2026-11-28): ffmpeg is the number to beat, and
   OpenH264 is the comparison for what kodecs-h264 replaces.
 - Decided 2026-12-14 (maintainer, `/quest-run`, pre-start advice): ✅ reorder
@@ -43,8 +45,7 @@ keeps output bit-exact and every proof passing, and reports its effect.
   about 27% (half the per-edge filter, half bS and per-edge setup), CABAC 27%,
   motion compensation about 20% (the reference rows' loads lead, so prefetching
   is next there), transforms 7%; on CAWP1_TOSHIBA_E, CABAC's significance map
-  alone is 28%. On x86_64 (Ryzen 9950X, loaded) the gap is wider, 1.8 to 5.3
-  times.
+  alone is 28%.
 - [Deblocking](https://github.com/moq-dev/kodecs/pull/276) follows the
   [decision to land measured steps separately](https://github.com/moq-dev/kodecs/pull/202#issuecomment-7493928842).
   On x86_64, the edge filter and row setup took 19% and 9% of simulated
@@ -228,10 +229,45 @@ keeps output bit-exact and every proof passing, and reports its effect.
      - Its speed hangs on the order the compiler sums the four products in:
        equivalent sources ran up to 21% slower 8 wide and 60% slower 4 wide. Run
        the `kernels` bench after touching it, tidying included.
-  10. Next, take native x86_64 times on a quiet host, which steps 6 to 8 lack,
-     and profile there before choosing more work. On arm64 no function stands
-     out: what is left of ffmpeg's lead is spread thinly over deblocking,
-     prediction, and parsing.
+  10. ✅ [Native x86_64 times and a profile](https://github.com/moq-dev/kodecs/pull/523),
+     measured before choosing more work, on a Ryzen 9 9950X. Median of 8 to 24
+     alternating pairs, each the best of three decodes, counting only pairs where
+     the other hardware thread was quiet. A lead under 1 means kodecs-h264 is
+     faster:
+
+     | Clip | ffmpeg's lead, before step 6 | now | Time, steps 6 to 8 |
+     |---|---:|---:|---:|
+     | x264 screen High 1080p | 1.6 | 1.2 to 1.4 | −18% to −21% |
+     | x264 camera High 1080p | 1.39 | 1.18 | −14% |
+     | x264 camera Baseline 720p | 1.36 | 1.14 | −17% |
+     | x264 camera Main 720p | 1.21 | 1.01 | −16% |
+     | NVENC camera Main 720p | 1.17 | 1.00 | −15% |
+     | 40 Mb/s camera High 1080p | 1.01 | 0.94 | −7% |
+     | 20 Mb/s camera Main 720p | 1.00 | 0.93 | −8% |
+     | x264 screen Main 720p | 1.03 | 0.92 | −10% |
+
+     kodecs-h264 runs 1.2 to 1.4 times ffmpeg's instructions on every clip.
+     Mispredicted branches are fewer, but for 13% more on camera Baseline. The
+     three clips behind, by stage, where matching ffmpeg would save at most:
+
+     | Stage | Screen High | Camera High | Camera Baseline |
+     |---|---:|---:|---:|
+     | Allocating and clearing pictures | 12% | 5% | 1% |
+     | Residual parsing and transforms | 6% | 8% | 13% |
+     | Motion compensation | 8% | 0% | 1% |
+     | Intra prediction | 1% | 3% | 2% |
+
+     Deblocking is level or ahead, and syntax with motion vectors at most 3%
+     behind.
+     - Both High clips allocate 39 pictures to decode 60, against 2 on camera
+       Baseline and Main: `recycle` drops a buffer shown while it is still a
+       reference. Each new one costs page faults and cold memory, which
+       instruction counts miss. Nothing about it is specific to x86_64. An
+       earlier fix of the picture pool and per-picture resets saved 0.13% of
+       instructions and no measurable time, on clips not recorded here, so time
+       the High clips first.
+     - Transforms, with the code that calls them, take nearly 3 times ffmpeg's
+       instructions, and CAVLC and CABAC residuals about twice.
 - For any further kernel, prefer safe SIMD or vectorized Rust. Respect the
   [Verus freeze](/quest/m2/kodecs-h264/README.md) outside `mc.rs`: do not add
   new raw-pointer `unsafe` kernel call contracts outside `mc.rs`; value-level
@@ -255,4 +291,3 @@ keeps output bit-exact and every proof passing, and reports its effect.
 ## Hosts
 
 - linux - x86_64 kernels (AVX2)
-- macos - arm64 kernels (NEON)
