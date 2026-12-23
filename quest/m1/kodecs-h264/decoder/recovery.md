@@ -51,4 +51,3 @@ passing without extending the proven surface.
 ## Related
 
 - [Decoder configuration](/quest/m1/kodecs-h264/decoder/config.md) - edits the same decoder state
-- [VA-API conformance](/quest/m1/kodecs-vaapi-conformance.md) - has the matching `frame_num` gap bug

@@ -801,6 +801,7 @@ dependencies = [
  "bitflags",
  "klaw",
  "kodecs-h264",
+ "kodecs-h264-harness",
  "kodecs-h265",
  "libloading 0.9.1",
  "thiserror",

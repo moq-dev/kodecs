@@ -363,6 +363,8 @@ struct H264 {
 	sequence: Option<Sequence>,
 	/// Pictures bumped out of the DPB, in output order, awaiting download.
 	ready: Vec<Handle>,
+	/// Whether the driver is Mesa's for AMD, which [`declared_references`] works around.
+	radeonsi: bool,
 	/// Drop order: everything above borrows the display.
 	display: Display,
 }
@@ -509,9 +511,10 @@ impl Decoder {
 	/// tail sitting there. This releases that tail and empties the DPB, so a
 	/// second call returns nothing.
 	///
-	/// The parsed parameter sets survive, and nothing here waits for an IDR: a
-	/// stream picked up part way through decodes against an empty DPB, which
-	/// gives distorted pictures until its next IDR rather than an error.
+	/// Flush at the end of a stream, or just before an IDR. The parsed parameter
+	/// sets survive, but the references do not, so a picture before the next IDR
+	/// that needs one is an error or, where the driver takes it, comes out
+	/// distorted.
 	pub fn flush(&mut self) -> anyhow::Result<Vec<Frame>> {
 		self.reset();
 		self.take_frames()
@@ -580,6 +583,9 @@ impl H264 {
 			max_long_term_frame_idx_plus1: 0,
 			sequence: None,
 			ready: Vec::new(),
+			radeonsi: display
+				.query_vendor_string()
+				.is_ok_and(|vendor| vendor.contains("radeonsi")),
 			display,
 		}
 	}
@@ -726,7 +732,16 @@ impl H264 {
 		let handle = sequence.handle(timestamp)?;
 
 		let mut picture = Picture::new(Rc::clone(&context), handle.clone());
-		let pic_param = build_pic_param(&slice.header, &pic, handle.surface.id(), &self.dpb, &sps, &pps);
+		let references = declared_references(&sps, self.radeonsi);
+		let pic_param = build_pic_param(
+			&slice.header,
+			&pic,
+			handle.surface.id(),
+			&self.dpb,
+			&sps,
+			&pps,
+			references,
+		);
 		picture.add_buffer(create_buffer(&context, pic_param)?);
 		picture.add_buffer(create_buffer(&context, build_iq_matrix(&sps, &pps))?);
 
@@ -864,6 +879,9 @@ impl H264 {
 
 			unused = (unused + 1) % max_frame_num;
 		}
+		// The invented pictures are references, the last numbered just below this one (7.4.3). A
+		// non-reference picture leaves it there, so the next must not find the same gap again.
+		self.prev_ref_pic_info.frame_num = (frame_num + max_frame_num - 1) % max_frame_num;
 
 		Ok(())
 	}
@@ -1767,6 +1785,18 @@ fn build_iq_matrix(sps: &Sps, pps: &Pps) -> BufferType {
 	)))
 }
 
+/// The `num_ref_frames` the driver is told: the SPS's `max_num_ref_frames`, or one more on AMD
+/// for a stream that allows `frame_num` gaps.
+///
+/// With the SPS's own count, AMD GPUs stop writing pictures part way through MR4_TANDBERG_C and
+/// MR5_TANDBERG_C, reporting no error, until the next picture that needs no reference. Any larger
+/// count decodes them. Seen with Mesa 26.3.1 on a Radeon 610M and an RX 9070; Intel needs nothing.
+fn declared_references(sps: &Sps, radeonsi: bool) -> u8 {
+	let extra = u8::from(radeonsi && sps.gaps_in_frame_num_allowed);
+	// The most a DPB holds (A.3.1).
+	(sps.max_num_ref_frames + extra).min(16)
+}
+
 /// Ported from cros-codecs `build_pic_param` (BSD-3-Clause).
 fn build_pic_param(
 	hdr: &SliceHeader,
@@ -1775,6 +1805,7 @@ fn build_pic_param(
 	dpb: &Dpb<Handle>,
 	sps: &Sps,
 	pps: &Pps,
+	references: u8,
 ) -> BufferType {
 	let curr_pic = fill_va_h264_pic(pic, surface_id);
 
@@ -1829,7 +1860,7 @@ fn build_pic_param(
 		(sps.height_mbs - 1) as u16,
 		0, // bit_depth_luma_minus8
 		0, // bit_depth_chroma_minus8
-		sps.max_num_ref_frames,
+		references,
 		&seq_fields,
 		// FMO is not expressible in VA-API.
 		0,
@@ -1959,6 +1990,8 @@ fn next_nalu<'a>(stream: &mut &'a [u8], max_bytes: usize) -> anyhow::Result<Opti
 	}
 }
 
+#[cfg(test)]
+mod conformance;
 #[cfg(test)]
 mod test;
 

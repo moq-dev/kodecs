@@ -19,7 +19,3 @@ the runner.
 ## Waiting
 
 - kixel-ai/dotfiles: [add a VA-API runner class](https://github.com/kixel-ai/dotfiles/issues/1322). Clear when the issue is closed and `vainfo` works on both render nodes from the runner's user.
-
-## Related
-
-- [VA-API conformance](/quest/m1/kodecs-vaapi-conformance.md) - adds the largest suite this runs

@@ -88,3 +88,193 @@ fn av1_decode_is_refused_before_opening_a_device() {
 		assert!(error.to_string().contains("AV1 decoding is not supported"), "{error:#}");
 	}
 }
+
+/// A 64x64 stream whose third picture follows a `frame_num` gap without being a reference, and
+/// each picture's luma, which tells which picture it predicts from.
+///
+/// The first picture is I_PCM, and each later one copies one reference plus an offset:
+///
+/// | picture | `frame_num` | reference | predicts from |
+/// | --- | --- | --- | --- |
+/// | 0 | 0 | yes | |
+/// | 1 | 1 | yes | 0 |
+/// | 2 | 3 | no | 1 |
+/// | 3 | 3 | yes | 1 |
+/// | 4 | 4 | yes | 3 |
+fn gap_before_a_non_reference() -> [(Vec<u8>, u8); 5] {
+	use kodecs_h264::{
+		Level, Marking, Modification, NaluHeader, NaluType, PicOrderCnt, PpsBuilder, Profile, SliceHeader, SliceType,
+		SpsBuilder, Weight, WeightTable,
+	};
+
+	const MBS: usize = 16;
+	// Two references: inventing picture 2 a second time evicts picture 1.
+	let mut sps = SpsBuilder::new(Profile::Main, Level::L3)
+		.resolution(64, 64)
+		.max_num_ref_frames(2)
+		.pic_order_cnt(PicOrderCnt::Decode)
+		.build()
+		.unwrap();
+	sps.gaps_in_frame_num_allowed = true;
+	let mut pps = PpsBuilder::new(&sps).build().unwrap();
+	pps.weighted_pred = true;
+
+	// Slice data starts at the header's first padding bit.
+	let append = |unit: &mut Vec<u8>, padding: u8, bits: &str| {
+		let mut free = u32::from(padding);
+		for bit in bits.bytes() {
+			if free == 0 {
+				unit.push(0);
+				free = 8;
+			}
+			free -= 1;
+			*unit.last_mut().unwrap() |= (bit - b'0') << free;
+		}
+	};
+	let slice = |frame_num: u32, ref_idc: u8, predict: Option<(Option<u32>, i32)>| {
+		let mut unit = Vec::new();
+		let idr = predict.is_none();
+		let slice_type = if idr { SliceType::I } else { SliceType::P };
+		let header = SliceHeader {
+			header_bit_size: 0,
+			first_mb_in_slice: 0,
+			slice_type_raw: slice_type as u8,
+			slice_type,
+			pps_id: pps.id,
+			colour_plane_id: 0,
+			frame_num,
+			field_pic: false,
+			bottom_field: false,
+			idr_pic_id: idr.then_some(0),
+			pic_order_cnt_lsb: 0,
+			delta_pic_order_cnt_bottom: 0,
+			delta_pic_order_cnt: [0; 2],
+			redundant_pic_cnt: 0,
+			direct_spatial_mv_pred: false,
+			num_ref_idx_l0_active: u8::from(!idr),
+			num_ref_idx_l1_active: 0,
+			// abs_diff_pic_num_minus1, back from this picture's number.
+			modification_l0: predict.and_then(|(from, _)| from).map(|from| {
+				vec![Modification {
+					idc: 0,
+					value: frame_num - from - 1,
+				}]
+			}),
+			modification_l1: None,
+			weights: predict.map(|(_, luma_offset)| WeightTable {
+				luma_log2_denom: 0,
+				chroma_log2_denom: 0,
+				l0: vec![Weight {
+					luma_weight: 1,
+					luma_offset,
+					chroma_weight: [1; 2],
+					chroma_offset: [0; 2],
+				}],
+				l1: Vec::new(),
+			}),
+			marking: match (idr, ref_idc) {
+				(true, _) => Some(Marking::Idr(false, false)),
+				(false, 0) => None,
+				(false, _) => Some(Marking::Sliding),
+			},
+			cabac_init_idc: 0,
+			slice_qp: pps.pic_init_qp,
+			sp_for_switch: false,
+			slice_qs: 0,
+			disable_deblocking_filter_idc: 0,
+			slice_alpha_c0_offset_div2: 0,
+			slice_beta_offset_div2: 0,
+		};
+		let nal = NaluHeader {
+			ref_idc,
+			type_: if idr { NaluType::SliceIdr } else { NaluType::Slice },
+		};
+		if idr {
+			sps.write(3, &mut unit).unwrap();
+			pps.write(3, &mut unit).unwrap();
+		}
+		let padding = header.write(nal, &sps, &pps, &mut unit).unwrap();
+		if idr {
+			// Each macroblock's mb_type is ue(25), I_PCM, then zeros up to a whole byte.
+			append(&mut unit, padding, "000011010");
+			unit.extend([50; 256]);
+			unit.extend([128; 128]);
+			for _ in 1..MBS {
+				unit.extend([0x0d, 0]);
+				unit.extend([50; 256]);
+				unit.extend([128; 128]);
+			}
+			unit.push(0x80);
+		} else {
+			// An mb_skip_run of ue(16), every macroblock, then the stop bit.
+			append(&mut unit, padding, "0000100011");
+		}
+		unit
+	};
+	[
+		(slice(0, 3, None), 50),
+		(slice(1, 3, Some((None, 8))), 58),
+		(slice(3, 0, Some((Some(1), 16))), 74),
+		(slice(3, 3, Some((Some(1), 32))), 90),
+		(slice(4, 3, Some((None, 1))), 91),
+	]
+}
+
+/// Decodes [`gap_before_a_non_reference`], returning every picture.
+fn decode_gap(mut decoder: super::Decoder) -> Vec<super::Frame> {
+	let mut frames = Vec::new();
+	for (index, (unit, _)) in gap_before_a_non_reference().iter().enumerate() {
+		frames.extend(
+			decoder
+				.decode(unit, index as u64)
+				.unwrap_or_else(|err| panic!("picture {index}: {err:#}")),
+		);
+	}
+	frames.extend(decoder.flush().expect("flush the decoder"));
+	let timestamps: Vec<_> = frames.iter().map(|frame| frame.timestamp).collect();
+	assert_eq!(timestamps, [0, 1, 2, 3, 4]);
+	frames
+}
+
+/// A gap's missing frames are invented once, even when the picture after it is not a reference:
+/// inventing them again for the next picture would evict the one it predicts from.
+#[test]
+fn a_frame_num_gap_before_a_non_reference_is_filled_once() {
+	use crate::codec::Codec;
+	use crate::mock::{Mock, State};
+
+	// The stream is valid, and predicts from the pictures it is documented to.
+	let mut software = kodecs_h264::Decoder::new();
+	let mut lumas = Vec::new();
+	for (unit, _) in &gap_before_a_non_reference() {
+		let mut rest = &unit[..];
+		while let Some(nal) = kodecs_h264::split_annex_b(&mut rest, unit.len()).unwrap() {
+			if !nal.is_empty() {
+				software.unit(0).finish_with(nal).unwrap();
+			}
+		}
+		while let Some(picture) = software.next_picture() {
+			lumas.push(picture.plane(0).data[0]);
+		}
+	}
+	software.flush().unwrap();
+	while let Some(picture) = software.next_picture() {
+		lumas.push(picture.plane(0).data[0]);
+	}
+	assert_eq!(lumas, gap_before_a_non_reference().map(|(_, luma)| luma));
+
+	let (display, _mock) = Mock::open(State::default());
+	decode_gap(super::Decoder::from_display(display, Codec::H264).unwrap());
+}
+
+#[test]
+#[ignore = "requires a VA-API render node"]
+fn a_frame_num_gap_keeps_the_references_after_it() {
+	let mut config = super::Config::new();
+	config.device = Some(crate::testing::device());
+	let frames = decode_gap(super::Decoder::new(config).expect("open a VA-API H.264 decoder"));
+	for (frame, (_, luma)) in frames.iter().zip(gap_before_a_non_reference()) {
+		let (pixels, _) = frame.data.split_at((frame.width * frame.height) as usize);
+		assert!(pixels.iter().all(|&pixel| pixel == luma), "picture {}", frame.timestamp);
+	}
+}

@@ -75,6 +75,10 @@ when upgrading from [`moq-vaapi`](https://github.com/moq-dev/vaapi).
   and x265 with B-frames at 320x240 and cropped at 852x478, run bit-exact as a
   test wherever ffmpeg and a VA-API device are both present, and pass on Intel
   Arrow Lake (iHD 26.1.2) and AMD Radeon RX 9070 (radeonsi, Mesa 26.0.8).
+  `just vaapi` also decodes the 99 progressive 8-bit 4:2:0 ITU H.264
+  conformance streams: all but CVFC1_Sony_C, which crops its left and top
+  edges, are bit-exact on Intel Arrow Lake (iHD), AMD Radeon RX 9070 and Radeon
+  610M (radeonsi, Mesa 26.3.1).
 - **Checked-in bindings from pinned headers.** [`bindgen.sh`](./bindgen.sh)
   fetches the headers of the libva release it pins and generates
   [`src/bindings/libva.rs`](./src/bindings/libva.rs) from them, limited to the

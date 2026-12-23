@@ -371,8 +371,9 @@ nvidia:
 
 # Run the ignored kodecs-vaapi tests on each Intel and AMD render node in turn, with the
 # .#vaapi shell's libva, drivers, and FFmpeg. Fails if no such node exists, or if any
-# node lacks an encoder, decoder, or video processor the tests use.
-vaapi:
+# node lacks an encoder, decoder, or video processor the tests use. They include every H.264
+# conformance stream.
+vaapi: fetch-tests
 	#!/usr/bin/env bash
 	set -euo pipefail
 	[[ "$(uname -s)" == Linux ]] || { echo "just vaapi needs Linux" >&2; exit 1; }
