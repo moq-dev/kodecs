@@ -14,9 +14,8 @@ use crate::amf0::{Amf0Value, Value, Values};
 use crate::chunk_io::ChunkDeserializer;
 use crate::chunk_io::Packet;
 use crate::messages::{Amf0Message, MessagePayload, PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
-use crate::sessions::capabilities::{
-	FOURCC_CAN_DECODE, exact_u32, merge_fourcc_support, parse_caps_ex, parse_fourcc_info_map, parse_fourcc_list,
-};
+use crate::server::Connect;
+use crate::sessions::capabilities::exact_u32;
 use crate::sessions::{CodecError, StreamMetadata};
 use crate::time::RtmpTimestamp;
 use bytes::Bytes;
@@ -736,59 +735,25 @@ impl ServerSessionAny {
 			return Err(ServerSessionError::RepeatedConnect);
 		};
 
-		let Value::Object(properties) = command_object else {
-			return Err(ServerSessionError::NoAppNameForConnectionRequest);
-		};
-
-		let Some(Value::Utf8String(app)) = properties
-			.get("app")
-			.filter(|app| !matches!(app, Value::Utf8String("")))
-		else {
-			return Err(ServerSessionError::NoAppNameForConnectionRequest);
-		};
-		let app_name = app.to_string();
-
-		// The URL the client dialed, which is the only place plaintext RTMP carries
-		// the hostname; an embedder that routes by it reads it off the request.
-		let tc_url = match properties.get("tcUrl") {
-			Some(Value::Utf8String(url)) if !url.is_empty() => Some(url.to_owned()),
-			_ => None,
-		};
-
-		let object_encoding = match properties.get("objectEncoding") {
-			Some(Value::Number(number)) => number,
-			_ => 0.0,
-		};
-
-		let caps_ex = parse_caps_ex(properties);
-		let combined_fourccs = properties.get("fourCcList").map(parse_fourcc_list).unwrap_or_default();
-		let mut video_fourccs = combined_fourccs.clone();
-		let mut audio_fourccs = combined_fourccs;
-		if let Some(value) = properties.get("videoFourCcInfoMap") {
-			merge_fourcc_support(&mut video_fourccs, parse_fourcc_info_map(value, FOURCC_CAN_DECODE));
-		}
-		if let Some(value) = properties.get("audioFourCcInfoMap") {
-			merge_fourcc_support(&mut audio_fourccs, parse_fourcc_info_map(value, FOURCC_CAN_DECODE));
-		}
-
+		let connect = Connect::parse(command_object).ok_or(ServerSessionError::NoAppNameForConnectionRequest)?;
 		let connect_response_properties = s.state.connect_response_properties;
 		let next = ServerSession {
 			connection: s.connection,
 			fms_version: s.fms_version,
 			state: ConnectRequested {
 				connect_response_properties,
-				app_name: app_name.clone(),
+				app_name: connect.app.clone(),
 				transaction_id,
-				object_encoding,
+				object_encoding: connect.object_encoding,
 			},
 		};
 
 		let event = ServerSessionEvent::ConnectionRequested {
-			app_name,
-			tc_url,
-			caps_ex,
-			video_fourccs,
-			audio_fourccs,
+			app_name: connect.app,
+			tc_url: connect.tc_url,
+			caps_ex: connect.caps_ex,
+			video_fourccs: connect.video_fourccs,
+			audio_fourccs: connect.audio_fourccs,
 		};
 
 		Ok((
@@ -962,13 +927,7 @@ impl ServerSessionAny {
 					("NetStream.Publish.Failed", "Invalid publish arguments"),
 				);
 			};
-			let mode = if raw_mode.eq_ignore_ascii_case("live") {
-				PublishMode::Live
-			} else if raw_mode.eq_ignore_ascii_case("record") {
-				PublishMode::Record
-			} else if raw_mode.eq_ignore_ascii_case("append") {
-				PublishMode::Append
-			} else {
+			let Some(mode) = PublishMode::parse(raw_mode) else {
 				let mut s = s;
 				let properties =
 					create_status_object("error", "NetStream.Publish.Failed", "Invalid publish mode given");
@@ -1062,7 +1021,7 @@ fn create_error_response(
 	additional_arguments: Vec<Amf0Value>,
 	stream_id: u32,
 	outbound_timestamp: RtmpTimestamp,
-) -> Result<Packet, ServerSessionError> {
+) -> Result<Packet, CodecError> {
 	let message = RtmpMessage::Amf0Command {
 		command_name: "_error".to_string(),
 		transaction_id,
@@ -1070,17 +1029,17 @@ fn create_error_response(
 		additional_arguments,
 	};
 
-	Ok(connection.send(message, outbound_timestamp, stream_id, false, false)?)
+	connection.send(message, outbound_timestamp, stream_id, false, false)
 }
 
-fn create_error_packet(
+pub(crate) fn create_error_packet(
 	connection: &mut Connection,
 	code: &str,
 	description: &str,
 	transaction_id: f64,
 	stream_id: u32,
 	outbound_timestamp: RtmpTimestamp,
-) -> Result<Packet, ServerSessionError> {
+) -> Result<Packet, CodecError> {
 	let status_object = create_status_object("error", code, description);
 	create_error_response(
 		connection,
@@ -1092,7 +1051,7 @@ fn create_error_packet(
 	)
 }
 
-fn create_status_object(level: &str, code: &str, description: &str) -> HashMap<String, Amf0Value> {
+pub(crate) fn create_status_object(level: &str, code: &str, description: &str) -> HashMap<String, Amf0Value> {
 	let mut properties = HashMap::new();
 	properties.insert("level".to_string(), Amf0Value::Utf8String(level.to_string()));
 	properties.insert("code".to_string(), Amf0Value::Utf8String(code.to_string()));

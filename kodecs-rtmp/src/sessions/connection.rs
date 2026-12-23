@@ -31,14 +31,14 @@ pub enum CodecError {
 }
 
 #[derive(Default)]
-pub(super) struct Connection {
-	pub(super) serializer: ChunkSerializer,
-	pub(super) deserializer: ChunkDeserializer,
+pub(crate) struct Connection {
+	pub(crate) serializer: ChunkSerializer,
+	pub(crate) deserializer: ChunkDeserializer,
 	/// How many bytes the peer may send between our acknowledgements. A zero window would
 	/// acknowledge every read, so it disables acknowledgements like no window at all.
-	pub(super) peer_window_ack_size: Option<NonZeroU32>,
-	pub(super) bytes_received: u64,
-	pub(super) bytes_received_at_last_ack: u64,
+	pub(crate) peer_window_ack_size: Option<NonZeroU32>,
+	pub(crate) bytes_received: u64,
+	pub(crate) bytes_received_at_last_ack: u64,
 	/// The peer's bandwidth limit in effect, which a Soft or Dynamic limit refines.
 	peer_bandwidth: Option<(u32, PeerBandwidthLimitType)>,
 	/// The window we last announced, so a bandwidth limit announces only a change.
@@ -46,7 +46,7 @@ pub(super) struct Connection {
 }
 
 /// Result of handling protocol control messages shared by client and server sessions.
-pub(super) enum CommonControl {
+pub(crate) enum CommonControl {
 	Handled(Option<Packet>),
 	Acknowledgement { bytes_received: u32 },
 	PingResponse { timestamp: RtmpTimestamp },
@@ -54,7 +54,7 @@ pub(super) enum CommonControl {
 }
 
 impl Connection {
-	pub(super) fn send(
+	pub(crate) fn send(
 		&mut self,
 		message: RtmpMessage,
 		timestamp: RtmpTimestamp,
@@ -68,7 +68,7 @@ impl Connection {
 			.serialize(&payload, force_uncompressed, can_be_dropped)?)
 	}
 
-	pub(super) fn acknowledge(&mut self, timestamp: RtmpTimestamp) -> Result<Option<Packet>, CodecError> {
+	pub(crate) fn acknowledge(&mut self, timestamp: RtmpTimestamp) -> Result<Option<Packet>, CodecError> {
 		let received = self.bytes_received;
 		if self
 			.peer_window_ack_size
@@ -87,7 +87,7 @@ impl Connection {
 	}
 
 	/// Announces how many bytes we may send before the peer must acknowledge them.
-	pub(super) fn window_acknowledgement(
+	pub(crate) fn window_acknowledgement(
 		&mut self,
 		size: u32,
 		timestamp: RtmpTimestamp,
@@ -129,22 +129,22 @@ impl Connection {
 	}
 
 	/// The window we last announced to the peer, if any.
-	pub(super) fn announced_window(&self) -> Option<u32> {
+	pub(crate) fn announced_window(&self) -> Option<u32> {
 		self.window_ack_size_sent
 	}
 
 	/// The peer's bandwidth limit in effect: how many bytes we may send it unacknowledged.
-	pub(super) fn peer_bandwidth(&self) -> Option<u32> {
+	pub(crate) fn peer_bandwidth(&self) -> Option<u32> {
 		self.peer_bandwidth.as_ref().map(|(size, _)| *size)
 	}
 
-	pub(super) fn ping(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), CodecError> {
+	pub(crate) fn ping(&mut self, elapsed: Duration) -> Result<(Packet, RtmpTimestamp), CodecError> {
 		let timestamp = RtmpTimestamp::from_elapsed(elapsed);
 		let message = RtmpMessage::UserControl(UserControlEvent::PingRequest(timestamp));
 		Ok((self.send(message, timestamp, 0, false, false)?, timestamp))
 	}
 
-	pub(super) fn pong(&mut self, echo: RtmpTimestamp, timestamp: RtmpTimestamp) -> Result<Packet, CodecError> {
+	pub(crate) fn pong(&mut self, echo: RtmpTimestamp, timestamp: RtmpTimestamp) -> Result<Packet, CodecError> {
 		self.send(
 			RtmpMessage::UserControl(UserControlEvent::PingResponse(echo)),
 			timestamp,
@@ -155,7 +155,7 @@ impl Connection {
 	}
 
 	/// Handles control messages whose behavior is identical across client and server sessions.
-	pub(super) fn handle_common(
+	pub(crate) fn handle_common(
 		&mut self,
 		message: RtmpMessage,
 		outbound_timestamp: RtmpTimestamp,
@@ -193,7 +193,7 @@ impl Connection {
 
 /// Feeds `bytes` through `session`'s chunk deserializer, advancing `session` across any
 /// state transitions triggered by the decoded messages, then emits a window ack if due.
-pub(super) fn receive<S, R, E>(
+pub(crate) fn receive<S, R, E>(
 	mut session: S,
 	mut bytes: &[u8],
 	elapsed: Duration,
@@ -225,7 +225,7 @@ where
 }
 
 /// Builds an `onMetaData` AMF0 data message, optionally prefixed with `@setDataFrame` for publishers.
-pub(super) fn metadata_message(metadata: &StreamMetadata, with_set_data_frame: bool) -> RtmpMessage {
+pub(crate) fn metadata_message(metadata: &StreamMetadata, with_set_data_frame: bool) -> RtmpMessage {
 	let mut values = Vec::with_capacity(if with_set_data_frame { 3 } else { 2 });
 	if with_set_data_frame {
 		values.push(Amf0Value::Utf8String("@setDataFrame".to_string()));
@@ -236,7 +236,7 @@ pub(super) fn metadata_message(metadata: &StreamMetadata, with_set_data_frame: b
 }
 
 #[cfg(test)]
-pub(super) fn assert_window_ack_in_same_read(mut handle: impl FnMut(&[u8]) -> Option<Packet>) {
+pub(crate) fn assert_window_ack_in_same_read(mut handle: impl FnMut(&[u8]) -> Option<Packet>) {
 	let payload = RtmpMessage::WindowAcknowledgement { size: 1 }
 		.into_message_payload(RtmpTimestamp::new(0), 0)
 		.unwrap();

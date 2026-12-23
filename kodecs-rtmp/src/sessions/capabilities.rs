@@ -1,8 +1,8 @@
 use crate::amf0::{Properties, Value};
 use std::collections::HashMap;
 
-pub(super) const FOURCC_CAN_DECODE: u32 = 0x01;
-pub(super) const FOURCC_CAN_FORWARD: u32 = 0x04;
+pub(crate) const FOURCC_CAN_DECODE: u32 = 0x01;
+pub(crate) const FOURCC_CAN_FORWARD: u32 = 0x04;
 
 /// The most entries one FourCC advertisement may carry. Enhanced RTMP defines about a dozen
 /// codecs, so a longer one is malformed and is ignored like any other malformed value, which
@@ -19,21 +19,21 @@ pub struct FourCcSupport {
 }
 
 /// An AMF0 number that is exactly a `u32`, as identifiers and bitmasks must be.
-pub(super) fn exact_u32(number: f64) -> Option<u32> {
+pub(crate) fn exact_u32(number: f64) -> Option<u32> {
 	// NaN and infinities fail the round trip, as do fractions and out-of-range values,
 	// which `as` would otherwise truncate or saturate.
 	let value = number as u32;
 	(f64::from(value) == number).then_some(value)
 }
 
-pub(super) fn parse_caps_ex(properties: Properties<'_>) -> u32 {
+pub(crate) fn parse_caps_ex(properties: Properties<'_>) -> u32 {
 	match properties.get("capsEx") {
 		Some(Value::Number(number)) => exact_u32(number).unwrap_or(0),
 		_ => 0,
 	}
 }
 
-pub(super) fn parse_fourcc_list(value: Value<'_>) -> FourCcSupport {
+pub(crate) fn parse_fourcc_list(value: Value<'_>) -> FourCcSupport {
 	let mut support = FourCcSupport::default();
 	match value {
 		Value::StrictArray(values) if values.len() <= MAX_FOURCC_ENTRIES => {
@@ -75,7 +75,7 @@ pub(super) fn parse_fourcc_list(value: Value<'_>) -> FourCcSupport {
 	support
 }
 
-pub(super) fn parse_fourcc_info_map(value: Value<'_>, accepted: u32) -> FourCcSupport {
+pub(crate) fn parse_fourcc_info_map(value: Value<'_>, accepted: u32) -> FourCcSupport {
 	let mut support = FourCcSupport::default();
 	let Value::Object(properties) = value else {
 		return support;
@@ -109,7 +109,7 @@ fn add_fourcc(support: &mut FourCcSupport, name: &str) {
 	}
 }
 
-pub(super) fn merge_fourcc_support(target: &mut FourCcSupport, source: FourCcSupport) {
+pub(crate) fn merge_fourcc_support(target: &mut FourCcSupport, source: FourCcSupport) {
 	target.any |= source.any;
 	target.fourccs.extend(source.fourccs);
 	target.fourccs.sort_unstable();

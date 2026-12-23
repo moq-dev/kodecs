@@ -20,7 +20,3 @@ moq-rtmp's `dial.rs` is the consumer. It pushes to and pulls from other RTMP ser
 
 Test the client against this crate's server in both roles, over every split of the
 bytes into reads, and against the servers the existing interop tests use.
-
-## Required
-
-- [Server](/quest/m2/kodecs-rtmp/server.md) - builds the shared `Io`

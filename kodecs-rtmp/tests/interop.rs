@@ -1,4 +1,4 @@
-//! Live interop with FFmpeg over loopback TCP: a [`ServerSession`] receiving from `ffmpeg -f flv`
+//! Live interop with FFmpeg over loopback TCP: a [`Server`] and a [`ServerSession`] receiving from `ffmpeg -f flv`
 //! and serving `ffmpeg -i`, and a [`ClientSession`] publishing to and playing from
 //! `ffmpeg -listen 1`. They cover Enhanced RTMP (HEVC behind an `hvc1` FourCC), frames that span
 //! many chunks, timestamps past the 24-bit field that need the extended one, and rejections.
@@ -21,7 +21,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use kodecs_rtmp::Server;
 use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, HandshakeStep, PeerType};
+use kodecs_rtmp::server::{Config, Connect, Message, Request, Step};
 use kodecs_rtmp::sessions::{
 	ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode,
 	ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
@@ -547,6 +549,199 @@ fn ffmpeg_gives_up_when_the_server_refuses() {
 		let served = serve(accept(&listener), policy, &[]);
 		assert!(!peer.wait(), "ffmpeg succeeded though refused");
 		assert!(served.media.is_empty());
+	}
+}
+
+/// What a [`Server`] saw of one client.
+struct Hosted {
+	connect: Connect,
+	stream_key: String,
+	/// What a publisher sent, [`Message::End`] included.
+	messages: Vec<Message>,
+}
+
+impl Hosted {
+	fn media(&self) -> Vec<Tag> {
+		let tag = |message: &Message| {
+			let (kind, data, timestamp) = match message {
+				Message::Video { data, timestamp } => (FLV_VIDEO, data, timestamp),
+				Message::Audio { data, timestamp } => (FLV_AUDIO, data, timestamp),
+				_ => return None,
+			};
+			Some(Tag {
+				kind,
+				timestamp: timestamp.value,
+				data: data.clone(),
+			})
+		};
+		self.messages.iter().filter_map(tag).collect()
+	}
+}
+
+/// Writes what `io` holds.
+fn flush(io: &mut kodecs_rtmp::Io, stream: &mut TcpStream) {
+	let length = io.outgoing().len();
+	stream.write_all(io.outgoing()).unwrap();
+	io.sent(length);
+}
+
+/// Writes what `io` holds and reads once, returning whether the peer is still there.
+fn exchange(io: &mut kodecs_rtmp::Io, stream: &mut TcpStream) -> bool {
+	flush(io, stream);
+	match read(stream) {
+		Some(bytes) => {
+			io.read(&bytes).unwrap();
+			true
+		}
+		None => false,
+	}
+}
+
+/// Serve one connection with a [`Server`], playing `tags` to a player, or refusing it.
+fn host(mut stream: TcpStream, accept: bool, tags: &[Tag]) -> Hosted {
+	let start = Instant::now();
+	let mut server = Server::new(Config::default(), rand::random());
+	let request = loop {
+		server = match server.poll_request(start.elapsed()) {
+			Step::Pending(server) => server,
+			Step::Request(request) => break request,
+			Step::Failed { error, .. } => panic!("the connection failed: {error}"),
+		};
+		assert!(exchange(server.io(), &mut stream), "the client left before its request");
+	};
+	let mut hosted = Hosted {
+		connect: request.connect().clone(),
+		stream_key: request.stream_key().to_owned(),
+		messages: Vec::new(),
+	};
+	match request {
+		Request::Publish(publish) if accept => {
+			let mut publisher = publish.accept(start.elapsed()).unwrap();
+			loop {
+				while let Some(message) = publisher.poll_message(start.elapsed()).unwrap() {
+					let end = message == Message::End;
+					hosted.messages.push(message);
+					if end {
+						flush(publisher.io(), &mut stream);
+						finish(stream);
+						return hosted;
+					}
+				}
+				if !exchange(publisher.io(), &mut stream) {
+					return hosted;
+				}
+			}
+		}
+		Request::Play(play) if accept => {
+			let mut player = play.accept(start.elapsed()).unwrap();
+			for tag in tags {
+				let timestamp = RtmpTimestamp::new(tag.timestamp);
+				match tag.kind {
+					FLV_VIDEO => player.send_video(tag.data.clone(), timestamp),
+					_ => player.send_audio(tag.data.clone(), timestamp),
+				}
+				.unwrap();
+				flush(player.io(), &mut stream);
+			}
+			flush(&mut player.finish(start.elapsed()).unwrap(), &mut stream);
+		}
+		Request::Publish(publish) => {
+			let io = publish.reject("NetStream.Publish.Denied", "refused", start.elapsed());
+			flush(&mut io.unwrap(), &mut stream);
+		}
+		Request::Play(play) => {
+			let io = play.reject("NetStream.Play.StreamNotFound", "refused", start.elapsed());
+			flush(&mut io.unwrap(), &mut stream);
+		}
+	}
+	finish(stream);
+	hosted
+}
+
+/// A [`Server`] receives H.264 with extended timestamps, and Enhanced RTMP HEVC, as the file
+/// holds them, then the end of the publish.
+#[test]
+#[ignore = "requires ffmpeg"]
+fn a_server_hands_an_ffmpeg_publisher_to_a_publisher() {
+	let dir = scratch("hosts-publisher");
+	for (encoder, options) in [
+		("libx264", ["-output_ts_offset", "16800"]),
+		("libx265", ["-rtmp_enhanced_codecs", "hvc1"]),
+	] {
+		let source = source(&dir, encoder);
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("rtmp://127.0.0.1:{}/live/stream", listener.local_addr().unwrap().port());
+		let input = ["-i", path(&source), "-c", "copy"];
+		let publisher = Ffmpeg::spawn(&[&input[..], &options, &["-f", "flv", &url]].concat());
+		let hosted = host(accept(&listener), true, &[]);
+		assert!(publisher.wait(), "ffmpeg failed to publish");
+
+		assert_eq!((&hosted.connect.app[..], &hosted.stream_key[..]), ("live", "stream"));
+		let dialed = hosted.connect.tc_url.as_deref().expect("ffmpeg names the URL");
+		assert!(url.starts_with(dialed), "{dialed}");
+		assert!(
+			hosted
+				.messages
+				.iter()
+				.any(|message| matches!(message, Message::Data { .. })),
+			"no onMetaData"
+		);
+		assert_eq!(hosted.messages.last(), Some(&Message::End));
+		let (media, sent) = (hosted.media(), tags(&source));
+		if encoder == "libx265" {
+			assert!(hosted.connect.video_fourccs.fourccs.contains(b"hvc1"));
+			// FFmpeg rewrites the video header to name the codec by its FourCC.
+			assert_eq!(video(&media).len(), video(&sent).len());
+			assert!(video(&media).iter().all(|tag| &tag.data[1..5] == b"hvc1"));
+			continue;
+		}
+		assert_eq!(media.len(), sent.len(), "every frame arrived");
+		for (received, sent) in media.iter().zip(&sent) {
+			assert_eq!((received.kind, &received.data), (sent.kind, &sent.data));
+			// The codec configuration, packet type 0, stays at time zero.
+			assert!(received.data[1] == 0 || received.timestamp > EXTENDED);
+		}
+	}
+}
+
+/// A [`Server`] plays an FLV file's frames, with extended timestamps, to `ffmpeg -i`.
+#[test]
+#[ignore = "requires ffmpeg"]
+fn a_server_hands_an_ffmpeg_player_to_a_player() {
+	let dir = scratch("hosts-player");
+	let sent = extended(tags(&source(&dir, "libx264")));
+	let played = dir.join("played.flv");
+	let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+	let url = format!("rtmp://127.0.0.1:{}/live/stream", listener.local_addr().unwrap().port());
+	let player = Ffmpeg::spawn(&["-i", &url, "-c", "copy", "-f", "flv", path(&played)]);
+	let hosted = host(accept(&listener), true, &sent);
+	assert!(player.wait(), "ffmpeg failed to play");
+
+	assert_eq!(hosted.stream_key, "stream");
+	let received = tags(&played);
+	assert_eq!(video(&received).len(), video(&sent).len(), "every video frame played");
+	for (received, sent) in video(&received).iter().zip(video(&sent)) {
+		assert_eq!(received.data, sent.data);
+	}
+}
+
+/// FFmpeg gives up with an error when a [`Server`] refuses its publish or play.
+#[test]
+#[ignore = "requires ffmpeg"]
+fn ffmpeg_gives_up_when_its_request_is_rejected() {
+	let dir = scratch("rejections");
+	let source = source(&dir, "libx264");
+	for play in [false, true] {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("rtmp://127.0.0.1:{}/live/stream", listener.local_addr().unwrap().port());
+		let out = dir.join("out.flv");
+		let (from, to) = match play {
+			false => (path(&source), &url[..]),
+			true => (&url[..], path(&out)),
+		};
+		let peer = Ffmpeg::spawn(&["-i", from, "-c", "copy", "-f", "flv", to]);
+		host(accept(&listener), false, &[]);
+		assert!(!peer.wait(), "ffmpeg succeeded though refused");
 	}
 }
 

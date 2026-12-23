@@ -23,10 +23,10 @@ stop calls in the wrong state, but moq-rtmp's read loop needs one value, so it e
 them again in 358 lines (`rs/moq-rtmp/src/session.rs`).
 
 Decided 2026-12-22 (maintainer, `/quest-plan`): ✅ hand off by role (rejected: one
-session type per side with run-time state errors; keeping the typestates). See
-[Server](/quest/m2/kodecs-rtmp/server.md).
+session type per side with run-time state errors; keeping the typestates).
+`kodecs_rtmp::server` has the server's shape.
 
-The children add the new types beside the old. Once both land, build moq-rtmp on them
+The client adds its types beside the old. Once it lands, build moq-rtmp on them
 with an untracked patch, fix what does not fit, then delete the old ones here in one
 `!` release.
 

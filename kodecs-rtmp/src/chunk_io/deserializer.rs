@@ -163,11 +163,17 @@ impl ChunkDeserializer {
 		result
 	}
 
-	fn read_message(&mut self, bytes: &[u8]) -> Result<Option<MessagePayload>, ChunkDeserializationError> {
+	/// Buffers new bytes for later [`get_next_message`](Self::get_next_message) calls to decode.
+	pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), ChunkDeserializationError> {
 		if bytes.len() > MAX_INPUT_BYTES - self.buffer.len() {
 			return Err(ChunkDeserializationError::InputLimit);
 		}
 		self.buffer.extend_from_slice(bytes);
+		Ok(())
+	}
+
+	fn read_message(&mut self, bytes: &[u8]) -> Result<Option<MessagePayload>, ChunkDeserializationError> {
+		self.push(bytes)?;
 
 		loop {
 			let stage = mem::replace(&mut self.stage, ParseStage::Csid);

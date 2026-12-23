@@ -2,6 +2,7 @@ use super::chunk_header::{ChunkHeader, ChunkHeaderFormat};
 use crate::chunk_io::ChunkSerializationError;
 use crate::messages::{MessagePayload, RtmpMessage};
 use crate::time::RtmpTimestamp;
+use bytes::{BufMut, BytesMut};
 
 const INITIAL_MAX_CHUNK_SIZE: u32 = 128;
 const MAX_INITIAL_TIMESTAMP: u32 = 16777215;
@@ -94,43 +95,66 @@ impl ChunkSerializer {
 		force_uncompressed: bool,
 		can_be_dropped: bool,
 	) -> Result<Packet, ChunkSerializationError> {
-		if message.data.len() > MAX_MESSAGE_LENGTH {
-			return Err(ChunkSerializationError::MessageTooLong {
-				size: message.data.len(),
-			});
-		}
-
-		let max_chunk_size = self.max_chunk_size as usize;
-		let continuations = message.data.len().saturating_sub(1) / max_chunk_size;
-		let capacity = message.data.len() + MAX_HEADER_LENGTH + continuations * MAX_CONTINUATION_HEADER_LENGTH;
+		let capacity = self.serialized_bound(message)?;
 		let mut bytes = Vec::with_capacity(capacity);
+		self.write(&mut bytes, message, force_uncompressed, can_be_dropped);
+		debug_assert_eq!(bytes.capacity(), capacity, "the preallocation fit every header");
+		Ok(Packet { bytes, can_be_dropped })
+	}
 
+	/// Serializes a message the peer will receive onto the end of `out`, compressing its header
+	/// where it can. An error leaves `out` and the serializer untouched.
+	pub(crate) fn serialize_into(
+		&mut self,
+		out: &mut BytesMut,
+		message: &MessagePayload,
+	) -> Result<(), ChunkSerializationError> {
+		out.reserve(self.serialized_bound(message)?);
+		self.write(out, message, false, false);
+		Ok(())
+	}
+
+	/// The most bytes `message` can serialize to.
+	fn serialized_bound(&self, message: &MessagePayload) -> Result<usize, ChunkSerializationError> {
+		let size = message.data.len();
+		if size > MAX_MESSAGE_LENGTH {
+			return Err(ChunkSerializationError::MessageTooLong { size });
+		}
+		let continuations = size.saturating_sub(1) / self.max_chunk_size as usize;
+		Ok(size + MAX_HEADER_LENGTH + continuations * MAX_CONTINUATION_HEADER_LENGTH)
+	}
+
+	/// Appends all of `message`'s chunks to `bytes`.
+	fn write(
+		&mut self,
+		bytes: &mut impl BufMut,
+		message: &MessagePayload,
+		force_uncompressed: bool,
+		can_be_dropped: bool,
+	) {
 		let csid = get_csid_for_message_type(message.type_id);
-		let mut chunks = message.data.chunks(max_chunk_size);
+		let mut chunks = message.data.chunks(self.max_chunk_size as usize);
 		// Even a message with an empty body needs its first header.
 		let first = chunks.next().unwrap_or_default();
-		let header = self.write_first_header(&mut bytes, csid, force_uncompressed, message, can_be_dropped);
-		bytes.extend_from_slice(first);
+		let header = self.write_first_header(bytes, csid, force_uncompressed, message, can_be_dropped);
+		bytes.put_slice(first);
 		for chunk in chunks {
 			//  https://github.com/melpon/rfc/blob/master/rtmp.md#53124-type-3
 			//  Continued chunks use type 3 and repeat any extended timestamp.
-			bytes.push(((ChunkHeaderFormat::Empty as u8) << 6) | csid);
+			bytes.put_u8(((ChunkHeaderFormat::Empty as u8) << 6) | csid);
 			if header.timestamp_field >= MAX_INITIAL_TIMESTAMP {
-				bytes.extend_from_slice(&header.timestamp_field.to_be_bytes());
+				bytes.put_slice(&header.timestamp_field.to_be_bytes());
 			}
-			bytes.extend_from_slice(chunk);
+			bytes.put_slice(chunk);
 		}
-		debug_assert_eq!(bytes.capacity(), capacity, "the preallocation fit every header");
 		self.previous_headers[usize::from(csid - FIRST_CSID)] = Some(header);
-
-		Ok(Packet { bytes, can_be_dropped })
 	}
 
 	/// Writes the header of a message's first chunk, compressed against the previous message
 	/// on its chunk stream, and returns it for the continuations and the next message.
 	fn write_first_header(
 		&self,
-		bytes: &mut Vec<u8>,
+		bytes: &mut impl BufMut,
 		csid: u8,
 		force_uncompressed: bool,
 		message: &MessagePayload,
@@ -162,23 +186,23 @@ impl ChunkSerializer {
 		};
 
 		// Our outbound CSIDs (2 through 6) fit in a one-byte basic header.
-		bytes.push(((header_format as u8) << 6) | csid);
+		bytes.put_u8(((header_format as u8) << 6) | csid);
 		if header_format != ChunkHeaderFormat::Empty {
 			let timestamp = header.timestamp_field.min(MAX_INITIAL_TIMESTAMP);
-			bytes.extend_from_slice(&timestamp.to_be_bytes()[1..]);
+			bytes.put_slice(&timestamp.to_be_bytes()[1..]);
 		}
 		if matches!(
 			header_format,
 			ChunkHeaderFormat::Full | ChunkHeaderFormat::TimeDeltaWithoutMessageStreamId
 		) {
-			bytes.extend_from_slice(&header.message_length.to_be_bytes()[1..]);
-			bytes.push(header.message_type_id);
+			bytes.put_slice(&header.message_length.to_be_bytes()[1..]);
+			bytes.put_u8(header.message_type_id);
 		}
 		if header_format == ChunkHeaderFormat::Full {
-			bytes.extend_from_slice(&header.message_stream_id.to_le_bytes());
+			bytes.put_slice(&header.message_stream_id.to_le_bytes());
 		}
 		if header.timestamp_field >= MAX_INITIAL_TIMESTAMP {
-			bytes.extend_from_slice(&header.timestamp_field.to_be_bytes());
+			bytes.put_slice(&header.timestamp_field.to_be_bytes());
 		}
 		header
 	}

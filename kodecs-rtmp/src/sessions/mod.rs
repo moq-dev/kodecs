@@ -12,10 +12,10 @@ being managed (in any direction) each connection should have its own, distinct, 
 It is also expected that a session has been created *after* handshaking has been completed.
 */
 
-mod capabilities;
+pub(crate) mod capabilities;
 /// The client session, which connects to a server to publish or play a stream.
 pub mod client;
-mod connection;
+pub(crate) mod connection;
 /// The server session, which accepts a client's connection and its publish or play requests.
 pub mod server;
 

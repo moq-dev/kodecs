@@ -1,6 +1,10 @@
-//! Networking-agnostic RTMP: the handshake, the chunk/message codec, AMF0, and the
-//! high-level [`sessions::ServerSession`]/[`sessions::ClientSession`] state machines.
-//! Feed them the bytes read from a socket and write back the bytes they return. The
+//! Networking-agnostic RTMP: a [`Server`], the handshake, the chunk/message codec, AMF0, and
+//! the high-level [`sessions::ServerSession`]/[`sessions::ClientSession`] state machines.
+//!
+//! Serve with [`Server`]: it answers the handshake and hands each client's one publish or
+//! play to a role with only the calls that make sense there. [`server`] shows the loop.
+//!
+//! Feed the sessions the bytes read from a socket and write back the bytes they return. The
 //! server session hands back audio, video, and type-18 script data payloads on the
 //! publishing stream unparsed and unvalidated, and reports type-15 data without its
 //! bytes; read script data with [`amf0::Values::decode`]. The client session hands back
@@ -52,12 +56,20 @@
 pub mod amf0;
 
 pub mod chunk_io;
+mod error;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
 pub mod handshake;
+mod io;
 pub mod messages;
+pub mod server;
 pub mod sessions;
 pub mod time;
+
+pub use error::Error;
+pub use io::Io;
+pub use server::Server;
+pub use sessions::{FourCcSupport, PublishMode};
 
 /// Sessions move between threads and across `catch_unwind` in their callers.
 #[cfg(test)]
@@ -70,4 +82,9 @@ fn sessions_stay_send_sync_and_unwind_safe() {
 	check::<sessions::ClientSessionAny>();
 	check::<sessions::ServerSessionConfig>();
 	check::<sessions::ClientSessionConfig>();
+	check::<Server>();
+	check::<server::Request>();
+	check::<server::Publisher>();
+	check::<server::Player>();
+	check::<Io>();
 }

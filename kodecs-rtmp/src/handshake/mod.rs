@@ -237,6 +237,11 @@ impl Handshake<Initial> {
 		Self::from_rng(peer_type, Box::new(StdRng::seed_from_u64(seed)))
 	}
 
+	/// Creates a handshake whose random packet bytes derive from a whole generator seed.
+	pub(crate) fn from_seed(peer_type: PeerType, seed: [u8; 32]) -> Self {
+		Self::from_rng(peer_type, Box::new(StdRng::from_seed(seed)))
+	}
+
 	fn from_rng(peer_type: PeerType, rng: Box<StdRng>) -> Self {
 		Self {
 			peer_type,
