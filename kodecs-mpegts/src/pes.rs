@@ -1,6 +1,7 @@
 //! Shared program budget and packetized elementary stream assembly.
 use crate::clock::{Placement, Span};
 use crate::error::{bail, ensure};
+use crate::health::Continuation;
 use crate::packet::SectionReassembler;
 use crate::{Result, psi::PesStart};
 use std::sync::{
@@ -316,14 +317,21 @@ impl Sections {
 	pub fn span(&mut self) -> Option<&mut Span> {
 		self.reader.span.as_mut()
 	}
-	/// Consume a packet, transferring reservations into all the sections it completes.
+	/// Consume the packet at input offset `at`, judged `continuation`, transferring reservations
+	/// into all the sections it completes.
 	#[expect(
 		clippy::arithmetic_side_effects,
 		reason = "a single packet can complete at most one carried section and 184 new bytes"
 	)]
-	pub fn push(&mut self, pkt: &[u8; 188], at: u64, placement: &Placement) -> Result<Vec<Section>> {
+	pub fn push(
+		&mut self,
+		pkt: &[u8; 188],
+		continuation: Continuation,
+		at: u64,
+		placement: &Placement,
+	) -> Result<Vec<Section>> {
 		let mut out = Vec::new();
-		self.reader.push_at(pkt, Some((at, placement)), &mut out);
+		self.reader.push_at(pkt, continuation, Some((at, placement)), &mut out);
 		let partial = self.reader.acc.len();
 		let bytes = out.iter().map(|(_, data)| data.len()).sum::<usize>() + partial;
 		if let Err(error) = self.retained.resize(bytes, out.len() + usize::from(partial != 0)) {

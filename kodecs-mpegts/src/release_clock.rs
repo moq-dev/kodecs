@@ -6,6 +6,7 @@ use crate::Pid;
 use std::time::Instant;
 
 use super::error::unsupported;
+use super::health::Multiplex;
 use super::mux_rate::PCR_WRAP;
 use super::psi::{self, Pmt};
 use crate::Error;
@@ -54,6 +55,8 @@ impl<T> Input<T> {
 pub struct Clock<T = ()> {
 	declared: Option<Pid>,
 	program: Option<u16>,
+	/// The continuity of the table PIDs, which alone need any.
+	continuity: Multiplex,
 	pat: PatReader,
 	pmt: SectionReassembler,
 	association: Option<psi::Association>,
@@ -83,6 +86,7 @@ impl<T> Default for Clock<T> {
 		Self {
 			declared: None,
 			program: None,
+			continuity: Multiplex::default(),
 			pat: PatReader::default(),
 			pmt: SectionReassembler::default(),
 			association: None,
@@ -175,6 +179,7 @@ impl<T> Clock<T> {
 		if self.declared != pid || self.program != program {
 			self.declared = pid;
 			self.program = program;
+			self.continuity = Multiplex::default();
 			self.pat = PatReader::default();
 			self.pmt = SectionReassembler::default();
 			self.association = None;
@@ -481,7 +486,8 @@ impl<T> Clock<T> {
 			return;
 		}
 		if pid == Pid::PAT {
-			if let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(packet, &mut 0) {
+			let continuation = self.continuity.packet(packet);
+			if let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(packet, continuation, &mut 0) {
 				let association = pat.programs.into_iter().find(|program| {
 					program.program_number != 0 && self.program.is_none_or(|wanted| wanted == program.program_number)
 				});
@@ -495,7 +501,8 @@ impl<T> Clock<T> {
 			&& pid == program.pmt_pid
 		{
 			let mut sections = Vec::new();
-			self.pmt.push(packet, &mut sections);
+			let continuation = self.continuity.packet(packet);
+			self.pmt.push(packet, continuation, &mut sections);
 			for section in sections {
 				if section.first() == Some(&psi::PMT_TABLE_ID)
 					&& psi::crc_ok(&section)

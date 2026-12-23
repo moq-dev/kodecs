@@ -9,6 +9,7 @@ use super::usage::{Cap, measure};
 use super::{Input, build};
 use crate::Pid;
 use crate::descriptor::{Descriptor, dvb_dolby, opus_config, opus_descriptors, registered};
+use crate::health::Multiplex;
 use crate::packet::{Listing, PACKET_SIZE, PatReader, SectionReassembler, VersionNumber, select};
 use crate::psi::{Association, Es, Pat, PatUpdate, Pmt, crc_ok, encode_pat, encode_pmt};
 use crate::si::{Identity, identity, is_complete_section, long_form, sdt_service, si_interval, split_sections};
@@ -124,7 +125,7 @@ impl Collected {
 
 /// Send every section on PID 0, one after another, and read them back.
 fn packetized(sections: &[Bytes]) {
-	let mut counters = HashMap::<Pid, u8>::new();
+	let (mut counters, mut multiplex) = (HashMap::<Pid, u8>::new(), Multiplex::default());
 	let (mut reassembler, mut reader, mut model) = (
 		SectionReassembler::default(),
 		PatReader::default(),
@@ -138,9 +139,10 @@ fn packetized(sections: &[Bytes]) {
 		number(packets, &mut counters);
 		let (mut read, mut update) = (Vec::new(), None);
 		for packet in packets.iter() {
-			reassembler.push(packet, &mut read);
+			let continuation = multiplex.packet(packet);
+			reassembler.push(packet, continuation, &mut read);
 			assert!(update.is_none(), "a table before its section");
-			update = reader.push(packet, &mut bad);
+			update = reader.push(packet, continuation, &mut bad);
 		}
 		// 0xff is stuffing, and no section is longer than 4096 bytes.
 		let kept = section[0] != 0xff && section.len() <= 4096;

@@ -1,14 +1,7 @@
 //! MPEG transport packets, adaptation fields and section assembly.
 use crate::clock::{Placement, Span};
 use crate::descriptor::Descriptor;
-use crate::{
-	Error, Result,
-	error::ensure,
-	health::{Continuation, Continuity},
-	psi,
-	psi::Pmt,
-	work::work,
-};
+use crate::{Error, Result, error::ensure, health::Continuation, psi, psi::Pmt, work::work};
 use std::collections::HashMap;
 
 /// A 188-byte transport packet.
@@ -301,11 +294,16 @@ pub struct PatReader {
 }
 
 impl PatReader {
-	/// Consume one packet on PID 0, counting each section dropped for a bad CRC into
-	/// `crc_error`. Returns whether the whole PAT this packet completed, if any, changed.
-	pub fn push(&mut self, pkt: &[u8; crate::packet::PACKET_SIZE], crc_error: &mut u64) -> Option<psi::PatUpdate> {
+	/// Consume one packet on PID 0 judged `continuation`, counting each section dropped for a bad
+	/// CRC into `crc_error`. Returns whether the whole PAT this packet completed, if any, changed.
+	pub fn push(
+		&mut self,
+		pkt: &[u8; crate::packet::PACKET_SIZE],
+		continuation: Continuation,
+		crc_error: &mut u64,
+	) -> Option<psi::PatUpdate> {
 		let mut sections = Vec::new();
-		self.sections.push(pkt, &mut sections);
+		self.sections.push(pkt, continuation, &mut sections);
 		sections.retain(|section| {
 			if section.first() != Some(&psi::PAT_TABLE_ID) {
 				return false;
@@ -323,6 +321,11 @@ impl PatReader {
 	/// Forget the table collected, so it reads as a change once every section comes round again.
 	pub fn forget(&mut self) {
 		self.table = psi::PatAssembler::default();
+	}
+
+	/// Drop a section still partial, keeping the table collected.
+	pub(crate) fn restart(&mut self) {
+		self.sections = SectionReassembler::default();
 	}
 }
 
@@ -390,10 +393,11 @@ pub fn payload(pkt: &[u8; crate::packet::PACKET_SIZE]) -> Payload<'_> {
 /// Byte-level reassembler for MPEG-TS private sections on one PID.
 ///
 /// Private sections (SCTE-35 table_id 0xFC and others) are not PES. This handles
-/// pointer_field alignment, sections split across packets (including a 3-byte
-/// header split, where section_length is not yet known), continuity-counter
-/// gaps, and adaptation-field discontinuities. Deliberately minimal: just enough to
-/// recover whole sections verbatim.
+/// pointer_field alignment and sections split across packets (including a 3-byte
+/// header split, where section_length is not yet known). It keeps no continuity counter of its
+/// own, so every packet on the PID has to reach it with the verdict of the
+/// [`Multiplex`](crate::health::Multiplex) or [`Demux`](crate::demux::Demux) that reads the input.
+/// Deliberately minimal: just enough to recover whole sections verbatim.
 #[derive(Clone, Default)]
 pub struct SectionReassembler {
 	/// Bytes of the section currently being reassembled. Its 3-byte header (and
@@ -402,8 +406,8 @@ pub struct SectionReassembler {
 	pub(crate) acc: Vec<u8>,
 	/// Placement of the partial section's first byte, bracketed even while it assembles.
 	pub span: Option<Span>,
-	/// Shared with the PES path: a broken chain drops the partial either way.
-	continuity: Continuity,
+	/// Whether any packet has reached it, so a duplicate repeats one it read.
+	started: bool,
 }
 
 #[expect(
@@ -412,21 +416,25 @@ pub struct SectionReassembler {
 	reason = "payload is nonempty, pointer and section lengths are checked before slicing, and the cursor follows the buffered bytes"
 )]
 impl SectionReassembler {
-	/// Consume one 188-byte TS packet, appending every completed section to `out`.
-	pub fn push(&mut self, pkt: &[u8; 188], out: &mut Vec<Vec<u8>>) {
+	/// Consume one 188-byte TS packet judged `continuation`, appending every completed section
+	/// to `out`.
+	pub fn push(&mut self, pkt: &[u8; 188], continuation: Continuation, out: &mut Vec<Vec<u8>>) {
 		let mut completed = Vec::new();
-		self.push_at(pkt, None, &mut completed);
+		self.push_at(pkt, continuation, None, &mut completed);
 		out.extend(completed.into_iter().map(|(_, section)| section));
 	}
 
 	pub(crate) fn push_at(
 		&mut self,
 		pkt: &[u8; 188],
+		continuation: Continuation,
 		source: Option<(u64, &Placement)>,
 		out: &mut Vec<(Option<Span>, Vec<u8>)>,
 	) {
-		match self.continuity.observe(pkt) {
-			Continuation::Duplicate => return,
+		match continuation {
+			Continuation::Duplicate if self.started => return,
+			// The first packet since a reader began following the PID repeats one it never got.
+			Continuation::Duplicate => {}
 			// A packet flagged corrupt takes its own payload down with the partial: this is
 			// the one case where the packet itself must not be processed.
 			Continuation::Corrupt => {
@@ -436,6 +444,7 @@ impl SectionReassembler {
 			Continuation::Broken => self.acc.clear(),
 			Continuation::Contiguous => {}
 		}
+		self.started = true;
 
 		let pusi = pkt[1] & 0x40 != 0;
 		let payload = match payload(pkt) {

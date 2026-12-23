@@ -29,6 +29,8 @@ tracing = "0.1"
 
 [dev-dependencies]
 proptest = "1.12.0"
+# Must speak the wire protocol of the swole CLI flake.nix pins.
+swole = "0.3.0"
 tracing-test = "0.2"
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
@@ -43,6 +45,10 @@ required-features = ["fuzz"]
 name = "fuzz"
 path = "tests/fuzz.rs"
 required-features = ["fuzz"]
+
+[[bench]]
+name = "read"
+harness = false
 
 [lints]
 workspace = true

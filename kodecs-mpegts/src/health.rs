@@ -2,8 +2,8 @@
 //!
 //! Counters only, at the fixed limits of TR 101 290 V1.4.1: nothing here decides what is
 //! published, and nothing is configured. The parser grades every packet through
-//! [`Multiplex::packet`] once, however many programs read it, and the media PIDs and the clock
-//! route on its continuity verdict, so the counter and the PES reassembly cannot disagree about
+//! [`Multiplex::packet`] once, however many programs read it, and the clock and whatever joins
+//! sections or PES take its continuity verdict, so they cannot disagree with the counter about
 //! which packets broke a chain. Each program times its own tables, PCR and PTS in [`Health`].
 //!
 //! Intervals run on each program's health `Clock`, which grades the encoder's insertion: its
@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::Pid;
+use rustc_hash::FxHashMap;
 use std::time::Instant;
 
 use super::mux_rate::{Meter, PACKET_BITS, PCR_WRAP};
@@ -178,8 +179,8 @@ impl Errors {
 pub struct Multiplex {
 	errors: Errors,
 	sync: Sync,
-	/// Per PID, every PID but the null PID.
-	continuity: HashMap<Pid, Continuity>,
+	/// Per PID, every PID but the null PID. The 13-bit PID bounds what hostile input can collide.
+	continuity: FxHashMap<Pid, Continuity>,
 }
 
 impl Multiplex {
@@ -233,9 +234,45 @@ impl Multiplex {
 	}
 
 	/// `pid` changed route: forget the chain behind it, so the new route's first packet is not
-	/// judged against bytes it never accumulated.
+	/// judged against bytes it never accumulated. Drop whatever was accumulating on it too: the
+	/// next packet no longer says whether it follows on.
 	pub fn restart(&mut self, pid: Pid) {
 		self.continuity.remove(&pid);
+	}
+
+	/// What [`Self::packet`] would say of `pkt` were it next, counting and recording nothing.
+	pub(crate) fn peek(&self, pkt: &[u8; crate::packet::PACKET_SIZE]) -> Continuation {
+		match Pid::of(pkt) {
+			Pid::NULL => Continuation::Contiguous,
+			pid => match self.continuity.get(&pid) {
+				Some(continuity) => continuity.judge(pkt),
+				None => Continuity::default().judge(pkt),
+			},
+		}
+	}
+}
+
+/// Continuity read ahead of a [`Multiplex`], which stays as it is: each PID's chain is copied
+/// from it when its first packet is read.
+#[derive(Default)]
+pub(crate) struct Lookahead(FxHashMap<Pid, Continuity>);
+
+impl Lookahead {
+	/// Judge `pkt`, the next after those read so far.
+	pub fn packet(&mut self, from: &Multiplex, pkt: &[u8; crate::packet::PACKET_SIZE]) -> Continuation {
+		let pid = Pid::of(pkt);
+		if pid == Pid::NULL {
+			return Continuation::Contiguous;
+		}
+		self.0
+			.entry(pid)
+			.or_insert_with(|| from.continuity.get(&pid).cloned().unwrap_or_default())
+			.observe(pkt)
+	}
+
+	/// [`Multiplex::restart`], for what is read ahead alone.
+	pub fn restart(&mut self, pid: Pid) {
+		self.0.insert(pid, Continuity::default());
 	}
 }
 
@@ -908,12 +945,11 @@ impl Sync {
 /// Whether one PID's TS packets are still an unbroken chain, for whoever is accumulating
 /// bytes out of them.
 ///
-/// Both reassemblers on this PID need the same answer: a section and a PES are equally
-/// meaningless when spliced onto bytes that didn't follow them. Keeping one implementation
-/// keeps a subtle rule (which packets advance the counter, which retransmissions to ignore)
-/// from drifting into two, and `Continuity_count_error` reads the same verdict.
+/// A [`Multiplex`] keeps the only one per PID, and every reassembler on the PID takes its
+/// verdict: a section and a PES are equally meaningless when spliced onto bytes that didn't
+/// follow them, and `Continuity_count_error` counts the same breaks.
 #[derive(Clone, Default)]
-pub(crate) struct Continuity {
+struct Continuity {
 	/// Last continuity_counter, which advances only on packets carrying payload.
 	last_cc: Option<u8>,
 	/// Last payload packet, to identify ISO 13818-1 retransmissions.
@@ -969,61 +1005,66 @@ fn is_duplicate(last: &[u8; 188], pkt: &[u8; 188]) -> bool {
 }
 
 impl Continuity {
-	/// Classify one 188-byte packet, recording what the next call needs.
+	/// Classify one 188-byte packet and take it into the chain.
+	fn observe(&mut self, pkt: &[u8; 188]) -> Continuation {
+		let continuation = self.judge(pkt);
+		let (afc, cc) = ((pkt[3] >> 4) & 0x3, pkt[3] & 0x0f);
+		match continuation {
+			// Forgetting the counter keeps the next clean packet from also looking like a gap.
+			Continuation::Corrupt => {
+				self.last_cc = None;
+				self.last_pkt = None;
+			}
+			Continuation::Duplicate => self.repeats = self.repeats.saturating_add(1),
+			// Only payload packets advance the counter, so this is the one place it moves.
+			_ if afc & 0x1 != 0 => {
+				self.last_cc = Some(cc);
+				self.last_pkt = Some(*pkt);
+				self.repeats = 0;
+			}
+			Continuation::Broken => {
+				// On a gap, resynchronize here so the next payload does not count it again.
+				self.last_cc = (!discontinuity_indicator(pkt)).then_some(cc);
+				self.last_pkt = None;
+			}
+			// Adaptation-only packets repeat the current value.
+			Continuation::Contiguous if afc == 2 => self.last_cc = Some(cc),
+			Continuation::Contiguous => {}
+		}
+		continuation
+	}
+
+	/// Classify one 188-byte packet were it next, leaving the chain as it is.
 	#[expect(
 		clippy::arithmetic_side_effects,
 		reason = "the continuity counter is a four-bit field"
 	)]
-	pub(crate) fn observe(&mut self, pkt: &[u8; 188]) -> Continuation {
+	fn judge(&self, pkt: &[u8; 188]) -> Continuation {
 		// transport_error_indicator: the demodulator flagged this packet as corrupt, so its
-		// payload can't be trusted (and only a PAT or PMT has its CRC-32 checked). Forgetting the counter
-		// keeps the next clean packet from also looking like a gap.
+		// payload can't be trusted (and only a PAT or PMT has its CRC-32 checked).
 		if pkt[1] & 0x80 != 0 {
-			self.last_cc = None;
-			self.last_pkt = None;
 			return Continuation::Corrupt;
 		}
 
-		let afc = (pkt[3] >> 4) & 0x3;
-		let has_payload = afc & 0x1 != 0;
-		// Read the adaptation field before the no-payload case: a discontinuity can ride on
-		// an adaptation-only packet, and it counts just the same.
-		let discontinuity = discontinuity_indicator(pkt);
-
-		let cc = pkt[3] & 0x0f;
-		if !has_payload {
-			if discontinuity {
-				self.last_cc = None;
-				self.last_pkt = None;
-				return Continuation::Broken;
-			}
-			// Adaptation-only packets repeat the current value. On a gap,
-			// resynchronize here so the next payload does not count it again.
-			if afc == 2 && self.last_cc.replace(cc).is_some_and(|last| last != cc) {
-				self.last_pkt = None;
-				return Continuation::Broken;
-			}
-			return Continuation::Contiguous;
-		}
-
+		let (afc, cc) = ((pkt[3] >> 4) & 0x3, pkt[3] & 0x0f);
+		// The counter this packet carries if it follows on: a payload packet advances it, an
+		// adaptation-only one repeats it, and the reserved control carries neither.
+		let next = match afc {
+			0 => None,
+			2 => self.last_cc,
+			_ => self.last_cc.map(|last| (last + 1) & 0x0f),
+		};
 		// A retransmission repeats the counter, and so does a loss of exactly 15 packets.
 		// Only the bytes tell them apart, which is why the counter alone can't decide: taking
 		// every repeat for a duplicate would carry a partial straight across that loss and
 		// join it to unrelated bytes.
-		if self.last_pkt.as_ref().is_some_and(|last| is_duplicate(last, pkt)) {
-			self.repeats = self.repeats.saturating_add(1);
+		if afc & 0x1 != 0 && self.last_pkt.as_ref().is_some_and(|last| is_duplicate(last, pkt)) {
 			return Continuation::Duplicate;
 		}
-		self.last_pkt = Some(*pkt);
-		self.repeats = 0;
-
-		// Only payload packets advance the counter, so this is the one place it moves.
-		let cc_gap = matches!(self.last_cc, Some(last) if cc != (last + 1) & 0x0f);
-		self.last_cc = Some(cc);
-		if discontinuity || cc_gap {
-			Continuation::Broken
-		} else {
-			Continuation::Contiguous
+		// A discontinuity can ride on an adaptation-only packet, and it counts just the same.
+		match discontinuity_indicator(pkt) || next.is_some_and(|next| cc != next) {
+			true => Continuation::Broken,
+			false => Continuation::Contiguous,
 		}
 	}
 }

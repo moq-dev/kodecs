@@ -25,7 +25,12 @@ fn one_budget_follows_sections_split_pes_and_emitted_pictures() {
 	let mut bytes = Vec::new();
 	crate::write::section_packets(&mut bytes, Pid(17), &[0x80, 0x30, 0], false).unwrap();
 	let first = sections
-		.push(bytes.as_slice().try_into().unwrap(), 188, &placement)
+		.push(
+			bytes.as_slice().try_into().unwrap(),
+			crate::health::Continuation::Contiguous,
+			188,
+			&placement,
+		)
 		.unwrap();
 	assert_eq!(budget.usage(), (3, 1));
 	let mut header = Header::new(budget.clone(), None);

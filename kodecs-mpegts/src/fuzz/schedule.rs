@@ -9,6 +9,7 @@ use std::time::Duration;
 use super::usage::{Cap, measure, worked};
 use super::{Input, Rng, build};
 use crate::Pid;
+use crate::health::Multiplex;
 use crate::packet::{PACKET_SIZE, Payload, SectionReassembler, VersionNumber, payload, pcr};
 use crate::psi::{Association, Es, Pat, Pmt, encode_pat, encode_pmt};
 use crate::schedule::{Buffer, Error, Frame, PACKET, Psi, Schedule, Si, SiKey, Slot, Tables, Timing, Unit, slot};
@@ -62,6 +63,7 @@ struct Model {
 	stated: HashSet<Vec<u8>>,
 	/// The section open on each table PID.
 	sections: BTreeMap<Pid, (SectionReassembler, bool)>,
+	multiplex: Multiplex,
 	counters: HashMap<Pid, u8>,
 	last: Option<(u128, u64)>,
 	version: u8,
@@ -110,6 +112,7 @@ impl Model {
 			items: 0,
 			stated: HashSet::new(),
 			sections: BTreeMap::new(),
+			multiplex: Multiplex::default(),
 			counters: HashMap::new(),
 			last: None,
 			version: 0,
@@ -327,7 +330,7 @@ impl Model {
 						let (reader, open) = self.sections.entry(pid).or_default();
 						assert_ne!(packet[1] & 0x40 != 0, *open, "a section interrupted on {pid}");
 						let mut read = Vec::new();
-						reader.push(packet, &mut read);
+						reader.push(packet, self.multiplex.packet(packet), &mut read);
 						*open = read.is_empty();
 						assert!(
 							read.iter().all(|section| self.stated.contains(section)),

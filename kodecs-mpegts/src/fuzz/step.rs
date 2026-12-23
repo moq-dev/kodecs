@@ -75,7 +75,7 @@ fn judge(flags: u8, split: u8, data: &[u8]) -> ((u64, u64), u64) {
 			if let Some(PatUpdate::Changed(pat)) = &packet.pat {
 				program.pat(pat);
 			}
-			if let Some(pmt) = program.table(packet.pid, packet.pkt) {
+			if let Some(pmt) = program.table(packet.pid, packet.pkt, packet.continuation) {
 				let new = Listing::table(&pmt);
 				steps.revise(&program.listed, &new, pmt.pcr_pid);
 				program.listed = new;

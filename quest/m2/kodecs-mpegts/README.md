@@ -2,10 +2,10 @@
 
 ## Goal
 
-Consolidate `kodecs-mpegts`'s internal clocks, continuity, multiplex TR 101 290,
-Annex-B scanning, and `Schedule` table repetition into single-owner
-abstractions, verified by `proptest` state-machine models written first, and
-consolidate ported unit tests.
+Consolidate `kodecs-mpegts`'s internal clocks, multiplex TR 101 290, Annex-B
+scanning, and `Schedule` table repetition into single-owner abstractions,
+verified by `proptest` state-machine models written first, and consolidate
+ported unit tests.
 
 ## Plan
 

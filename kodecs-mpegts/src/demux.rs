@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use crate::Pid;
 use bytes::Bytes;
 
-use super::health::{Continuation, Errors, Multiplex};
+use super::health::{Continuation, Errors, Lookahead, Multiplex};
 use super::psi;
 use crate::clock::PCR_OFFSET;
 use crate::packet::{Framer, PatReader, SectionReassembler, adaptation_valid, pcr};
@@ -92,6 +92,30 @@ pub struct Packet<'a> {
 	pub sections: &'a [Bytes],
 	/// The latest PCR on each PID, through this packet.
 	pub pcrs: &'a HashMap<Pid, Pcr>,
+}
+
+/// Where a caller reads packets ahead of routing, with their continuity from there.
+pub(crate) struct Cursor {
+	/// The input offset of the next byte to read.
+	pub at: u64,
+	framer: Framer,
+	continuity: Lookahead,
+}
+
+impl Cursor {
+	/// `pid` changed route in what was read ahead, as [`Demux::restart`] says of one routed.
+	pub fn restart(&mut self, pid: Pid) {
+		self.continuity.restart(pid);
+	}
+}
+
+/// One packet read ahead of routing.
+pub(crate) struct Ahead<'a> {
+	pub pkt: &'a [u8; crate::packet::PACKET_SIZE],
+	/// The packet's offset in the input.
+	pub offset: u64,
+	/// What [`Packet::continuation`] will say of it.
+	pub continuation: Continuation,
 }
 
 /// A PID's latest PCR.
@@ -178,12 +202,12 @@ impl Demux {
 		let mut pat = None;
 		self.sections.clear();
 		if pid == Pid::PAT {
-			pat = self.pat.push(pkt, &mut self.pat_crc_error);
+			pat = self.pat.push(pkt, continuation, &mut self.pat_crc_error);
 		} else if let Some(si) = &mut self.si
 			&& SI_PIDS.contains(&pid)
 		{
 			let mut sections = Vec::new();
-			si.entry(pid).or_default().push(pkt, &mut sections);
+			si.entry(pid).or_default().push(pkt, continuation, &mut sections);
 			self.sections.extend(sections.into_iter().map(Bytes::from));
 		}
 
@@ -201,16 +225,42 @@ impl Demux {
 		})
 	}
 
-	/// Where [`next`](Self::next) frames from: the input offset of the first byte not yet framed,
-	/// and the framer's state there, for [`peek`](Self::peek) to read ahead from.
-	pub(crate) fn cursor(&self) -> (u64, Framer) {
-		(self.position + self.off as u64, self.framer)
+	/// The packet [`next`](Self::next) returns next, not yet routed, and a cursor to read ahead
+	/// from it, itself first.
+	pub(crate) fn front(&self) -> Option<(Ahead<'_>, Cursor)> {
+		let (mut at, mut framer) = (self.position + self.off as u64, self.framer);
+		let (offset, pkt) = self.frame(&mut at, &mut framer)?;
+		let cursor = Cursor {
+			at: offset,
+			framer,
+			continuity: Lookahead::default(),
+		};
+		let continuation = self.health.peek(pkt);
+		Some((
+			Ahead {
+				pkt,
+				offset,
+				continuation,
+			},
+			cursor,
+		))
 	}
 
-	/// Frame the next whole packet at or after input offset `*at` without routing it, advancing
-	/// `*at` and `framer` as [`next`](Self::next) would. `None` once only a partial packet
-	/// remains, with both left where more input resumes.
-	pub(crate) fn peek(&self, at: &mut u64, framer: &mut Framer) -> Option<(u64, &[u8; crate::packet::PACKET_SIZE])> {
+	/// The next packet at `cursor`, advancing it. `None` once only a partial packet remains,
+	/// with the cursor left where more input resumes. Nothing may route meanwhile: the chains the
+	/// cursor has yet to read are the ones as routed.
+	pub(crate) fn peek(&self, cursor: &mut Cursor) -> Option<Ahead<'_>> {
+		let (offset, pkt) = self.frame(&mut cursor.at, &mut cursor.framer)?;
+		Some(Ahead {
+			pkt,
+			offset,
+			continuation: cursor.continuity.packet(&self.health, pkt),
+		})
+	}
+
+	/// Frame the next whole packet at or after input offset `*at`, advancing `*at` and `framer`
+	/// as [`next`](Self::next) would.
+	fn frame(&self, at: &mut u64, framer: &mut Framer) -> Option<(u64, &[u8; crate::packet::PACKET_SIZE])> {
 		let mut off = usize::try_from(at.checked_sub(self.position)?).ok()?;
 		if off > self.scratch.len() {
 			return None;
@@ -265,8 +315,7 @@ impl Demux {
 	pub fn finish(&mut self) {
 		// At EOF a partial packet is discarded. A whole packet still waiting to route
 		// belongs to the replacement identity, which grades its own input.
-		let (mut cursor, mut framer) = self.cursor();
-		if self.peek(&mut cursor, &mut framer).is_none() {
+		if self.front().is_none() {
 			self.health.drained(&self.scratch, self.scratch.len());
 		}
 		self.off = 0;
@@ -274,9 +323,16 @@ impl Demux {
 		self.arrivals = VecDeque::new();
 	}
 
-	/// `pid` changed route: its next packet starts a fresh chain.
+	/// `pid` changed route: its next packet starts a fresh chain. Drop whatever was accumulating
+	/// on it too, as the tables and SI read here do.
 	pub fn restart(&mut self, pid: Pid) {
 		self.health.restart(pid);
+		if pid == Pid::PAT {
+			self.pat.restart();
+		}
+		if let Some(si) = &mut self.si {
+			si.remove(&pid);
+		}
 	}
 
 	/// The TR 101 290 counts read off packets alone.

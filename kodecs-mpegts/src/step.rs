@@ -21,14 +21,14 @@ use std::time::Duration;
 
 use crate::Pid;
 
-use super::demux::Demux;
+use super::demux::{self, Cursor, Demux};
 use super::error::Result;
-use super::health::{Continuation, Continuity, Delta, PTS_LIMIT};
+use super::health::{Continuation, Delta, PTS_LIMIT};
 use super::mux_rate::PCR_WRAP;
 use super::psi::{self, Pat, PatUpdate, PesStart, Pmt};
 use crate::clock::PCR_HZ;
 use crate::packet::{
-	Framer, Listing, PatReader, Payload, SectionReassembler, adaptation_valid, discontinuity_indicator, payload, pcr,
+	Listing, PatReader, Payload, SectionReassembler, adaptation_valid, discontinuity_indicator, payload, pcr,
 };
 use crate::pes::STAGING_BYTES_MAX;
 use crate::work::work;
@@ -230,17 +230,18 @@ struct Marks {
 	pcr: Option<u64>,
 	/// The DTS, or PTS without one, of a PES header this packet completes on a timed PID.
 	pes: Option<u64>,
-	/// Its timed PID's chain after it, or `None` when it leaves the chain as it was.
-	chain: Option<Chain>,
+	/// What it leaves of the header begun on its timed PID.
+	begun: Begun,
 }
 
 impl Marks {
-	fn read(pkt: &[u8; crate::packet::PACKET_SIZE], pcr_pid: Option<Pid>, timed: bool, headers: &Headers) -> Self {
+	fn read(packet: &demux::Ahead, pcr_pid: Option<Pid>, timed: bool, headers: &Headers) -> Self {
 		let mut marks = Self::default();
+		let pkt = packet.pkt;
 		let pid = Pid::of(pkt);
-		// A timed PID's chain follows every packet the import's does, the damaged ones too.
+		// A timed PID's header follows every packet the import's does, the damaged ones too.
 		if timed {
-			(marks.chain, marks.pes) = headers.read(pid, pkt);
+			(marks.begun, marks.pes) = headers.read(pid, pkt, packet.continuation);
 		}
 		// A packet the demodulator flagged corrupt, or whose adaptation field overruns itself,
 		// says nothing the import trusts.
@@ -255,75 +256,81 @@ impl Marks {
 	}
 }
 
-/// One timed PID's packets so far: whether they still chain, and the PES header begun on it.
-#[derive(Clone, Default)]
-struct Chain {
-	continuity: Continuity,
-	begun: Option<Vec<u8>>,
+/// What one packet leaves of the PES header begun on its PID.
+#[derive(Default)]
+enum Begun {
+	/// As it was.
+	#[default]
+	Kept,
+	/// None: it was completed, abandoned or lost.
+	Dropped,
+	/// These bytes, still short of the header's end.
+	Held(Vec<u8>),
 }
 
 /// The PES headers begun on each timed PID, so one split across packets still reads.
 ///
-/// Packets join under the import's continuity rules, so a retransmission or a loss cannot
+/// Packets join on the import's continuity verdicts, so a retransmission or a loss cannot
 /// splice a timestamp out of bytes the import never joins.
 #[derive(Clone, Default)]
-struct Headers(HashMap<Pid, Chain>);
+struct Headers(HashMap<Pid, Vec<u8>>);
 
 impl Headers {
-	/// What `pkt` does on `pid` without retaining it: the chain after it, `None` when unchanged,
-	/// and the DTS, or PTS without one, of a header it completes.
-	fn read(&self, pid: Pid, pkt: &[u8; crate::packet::PACKET_SIZE]) -> (Option<Chain>, Option<u64>) {
-		let mut chain = self.0.get(&pid).cloned().unwrap_or_default();
-		match chain.continuity.observe(pkt) {
+	/// What `pkt`, judged `continuation`, leaves of the header on `pid`, and the DTS, or PTS
+	/// without one, of a header it completes.
+	fn read(
+		&self,
+		pid: Pid,
+		pkt: &[u8; crate::packet::PACKET_SIZE],
+		continuation: Continuation,
+	) -> (Begun, Option<u64>) {
+		let begun = match continuation {
 			// The import ignores a retransmission entirely.
-			Continuation::Duplicate => return (None, None),
-			Continuation::Contiguous => {}
+			Continuation::Duplicate => return (Begun::Kept, None),
+			Continuation::Corrupt => return (Begun::Dropped, None),
 			// The bytes joined so far are lost, as the import's partial PES is.
-			Continuation::Broken => chain.begun = None,
-			Continuation::Corrupt => {
-				chain.begun = None;
-				return (Some(chain), None);
-			}
-		}
+			Continuation::Broken => None,
+			Continuation::Contiguous => self.0.get(&pid),
+		};
 		// The import ends on a malformed adaptation field and cannot read a scrambled payload.
 		if !adaptation_valid(pkt) || pkt[3] & 0xc0 != 0 {
-			chain.begun = None;
-			return (Some(chain), None);
+			return (Begun::Dropped, None);
 		}
 		let Payload::Bytes(payload) = payload(pkt) else {
-			return (Some(chain), None);
+			return match continuation {
+				Continuation::Broken => (Begun::Dropped, None),
+				_ => (Begun::Kept, None),
+			};
 		};
 		// A PES start abandons whatever header was begun before it, where the import ends.
-		let begun = chain.begun.take();
-		let header = if pkt[1] & 0x40 != 0 {
-			payload.to_vec()
-		} else if let Some(mut begun) = begun {
-			begun.extend_from_slice(payload);
-			begun
-		} else {
-			return (Some(chain), None);
+		let header = match begun {
+			_ if pkt[1] & 0x40 != 0 => payload.to_vec(),
+			Some(begun) => [begun, payload].concat(),
+			None => return (Begun::Dropped, None),
 		};
 		// The optional fields are at most 255 bytes, so a held header stays small.
-		let ticks = match PesStart::header_len(&header) {
-			Ok(len) if header.len() >= len => match PesStart::parse(&header) {
+		match PesStart::header_len(&header) {
+			Ok(len) if header.len() < len => (Begun::Held(header), None),
+			Ok(_) => match PesStart::parse(&header) {
 				Ok(PesStart {
 					pts: Some(pts), dts, ..
-				}) => Some(dts.unwrap_or(pts)),
-				_ => None,
+				}) => (Begun::Dropped, Some(dts.unwrap_or(pts))),
+				_ => (Begun::Dropped, None),
 			},
-			Ok(_) => {
-				chain.begun = Some(header);
-				None
-			}
-			Err(_) => None,
-		};
-		(Some(chain), ticks)
+			Err(_) => (Begun::Dropped, None),
+		}
 	}
 
-	/// Retain the chain a packet left on `pid`.
-	fn apply(&mut self, pid: Pid, chain: Option<Chain>) {
-		if let Some(chain) = chain {
-			self.0.insert(pid, chain);
+	/// Retain what a packet left on `pid`.
+	fn apply(&mut self, pid: Pid, begun: Begun) {
+		match begun {
+			Begun::Kept => {}
+			Begun::Dropped => {
+				self.0.remove(&pid);
+			}
+			Begun::Held(header) => {
+				self.0.insert(pid, header);
+			}
 		}
 	}
 }
@@ -377,9 +384,8 @@ struct Ahead {
 	back: Option<Duration>,
 	/// The first PCR read since, which times how long the silent streams are waited for.
 	since: Option<u64>,
-	/// The next input offset to read, never before `at`, and the framer's state there.
-	scan: u64,
-	framer: Framer,
+	/// Where to read on from, never before `at`.
+	cursor: Cursor,
 	/// PAT sections completed while reading ahead, including across input chunks.
 	pat: Option<PatReader>,
 	pmt: Option<(Pid, SectionReassembler)>,
@@ -393,24 +399,24 @@ struct Ahead {
 impl Steps {
 	/// Judge the next packet the import would route on `demux`.
 	pub fn judge(&mut self, demux: &Demux, routes: &Routes) -> Verdict {
-		let (mut cursor, mut framer) = demux.cursor();
-		let Some((at, pkt)) = demux.peek(&mut cursor, &mut framer) else {
+		let Some((packet, cursor)) = demux.front() else {
 			return Verdict::Route;
 		};
-		let pid = Pid::of(pkt);
+		let at = packet.offset;
+		let pid = Pid::of(packet.pkt);
 		// The PAT never routes, so every later call peeks it again and repeats the restart. The
 		// routes already follow a repeated table, and a packet held was judged before it was.
 		if pid == Pid::PAT
 			&& self.ahead.is_none()
-			&& let Some(PatUpdate::Changed(pat)) = demux.pat_reader().push(pkt, &mut 0)
+			&& let Some(PatUpdate::Changed(pat)) = demux.pat_reader().push(packet.pkt, packet.continuation, &mut 0)
 			&& let Association::Restart(step) = routes.association(&pat)
 		{
 			return Verdict::Restart(step);
 		}
-		let marks = Marks::read(pkt, routes.pcr_pid, (routes.timed)(pid), &self.headers);
+		let marks = Marks::read(&packet, routes.pcr_pid, (routes.timed)(pid), &self.headers);
 
 		if self.ahead.is_none() && at >= self.cleared {
-			self.ahead = self.trigger(at, pid, &marks, routes, framer);
+			self.ahead = self.trigger(at, pid, &marks, routes, cursor);
 		}
 		let Some(ahead) = &mut self.ahead else {
 			self.observe(pid, marks, routes);
@@ -445,7 +451,7 @@ impl Steps {
 		false
 	}
 
-	/// Carry comparable timestamps across a PMT revision. A new PID starts its own byte chain.
+	/// Carry comparable timestamps across a PMT revision. A new PID starts its own header.
 	pub fn revise(&mut self, old: &HashMap<Pid, Listing>, new: &HashMap<Pid, Listing>, clock: Option<Pid>) {
 		if old != new {
 			let previous = std::mem::take(&mut self.pids);
@@ -463,9 +469,9 @@ impl Steps {
 	}
 
 	/// Start judging a step at the packet at `at` if it shows one, with the clocks expected to
-	/// step with it. `framer` is locked onto that packet, so the scan reads it again from `at`
+	/// step with it. `cursor` is locked onto that packet, so the scan reads it again from `at`
 	/// rather than from the junk a resync skipped before it.
-	fn trigger(&self, at: u64, pid: Pid, marks: &Marks, routes: &Routes, framer: Framer) -> Option<Ahead> {
+	fn trigger(&self, at: u64, pid: Pid, marks: &Marks, routes: &Routes, cursor: Cursor) -> Option<Ahead> {
 		let last_pcr = self.last_pcr;
 		let stepped = if marks.flagged {
 			None
@@ -514,8 +520,7 @@ impl Steps {
 			headers: self.headers.clone(),
 			back: None,
 			since: None,
-			scan: at,
-			framer,
+			cursor,
 			pat: None,
 			pmt: routes.pmt.cloned(),
 			remap: None,
@@ -532,7 +537,7 @@ impl Steps {
 		if let Some(ticks) = marks.pes {
 			self.pids.insert(pid, Seen { ticks, at: routes.now });
 		}
-		self.headers.apply(pid, marks.chain);
+		self.headers.apply(pid, marks.begun);
 	}
 }
 
@@ -552,15 +557,18 @@ impl Ahead {
 	) -> Option<Result<Step, u64>> {
 		loop {
 			// Held no longer than the import stages bytes awaiting a timestamp.
-			if self.scan - self.at > STAGING_BYTES_MAX as u64 {
-				return Some(Err(self.scan));
+			if self.cursor.at - self.at > STAGING_BYTES_MAX as u64 {
+				return Some(Err(self.cursor.at));
 			}
-			let (at, pkt) = demux.peek(&mut self.scan, &mut self.framer)?;
+			let packet = demux.peek(&mut self.cursor)?;
+			let (at, pkt) = (packet.offset, packet.pkt);
 			let end = at + crate::packet::PACKET_SIZE as u64;
 			let pid = Pid::of(pkt);
 			if pid == Pid::PAT
 				&& let Some(PatUpdate::Changed(pat)) =
-					self.pat.get_or_insert_with(|| demux.pat_reader()).push(pkt, &mut 0)
+					self.pat
+						.get_or_insert_with(|| demux.pat_reader())
+						.push(pkt, packet.continuation, &mut 0)
 			{
 				match routes.association(&pat) {
 					Association::Restart(_) | Association::Invalid => {
@@ -577,7 +585,7 @@ impl Ahead {
 				Some(remap) => remap.origins.get(&pid).copied(),
 				None => Some(pid),
 			};
-			let marks = Marks::read(pkt, self.clock_pid, source.is_some_and(routes.timed), &self.headers);
+			let marks = Marks::read(&packet, self.clock_pid, source.is_some_and(routes.timed), &self.headers);
 
 			if self.pcr && marks.flagged {
 				// The break declares a forward splice. Only streams rewinding make it a restart.
@@ -627,14 +635,14 @@ impl Ahead {
 				}
 				self.back.get_or_insert(by);
 			}
-			self.headers.apply(pid, marks.chain);
+			self.headers.apply(pid, marks.begun);
 
 			// The adaptation field belongs to the old routes; this payload's PMT applies after it.
 			if let Some((pmt_pid, reader)) = &mut self.pmt
 				&& *pmt_pid == pid
 			{
 				let mut sections = Vec::new();
-				reader.push(pkt, &mut sections);
+				reader.push(pkt, packet.continuation, &mut sections);
 				for section in sections {
 					if section.first() == Some(&psi::PMT_TABLE_ID)
 						&& psi::crc_ok(&section)
@@ -671,6 +679,10 @@ impl Ahead {
 		let old = self.remap.as_ref().map_or(routes.listed, |remap| &remap.listed);
 		if *old == new {
 			return;
+		}
+		// The import restarts each route the revision ends.
+		for (pid, _) in old.iter().filter(|(pid, listing)| new.get(pid) != Some(listing)) {
+			self.cursor.restart(*pid);
 		}
 		let mut origins = matching(old, &new);
 		self.headers.0.retain(|pid, _| origins.get(pid) == Some(pid));

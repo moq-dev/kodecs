@@ -34,6 +34,11 @@ demux.finish();
 # Ok::<(), kodecs_mpegts::Error>(())
 ```
 
+The demultiplexer keeps each PID's continuity counter, and nothing else does. Give a
+[`packet::SectionReassembler`] or [`pes::Sections`] every packet on its PID with that packet's
+[`demux::Packet::continuation`], which drops a partial section when the chain breaks. Drop a partial PES yourself.
+Where no `Demux` reads the packets, [`health::Multiplex`] judges them.
+
 Use one shared [`pes::Staging`] budget per program for [`pes::Header`],
 [`pes::Pes`] and [`pes::Sections`]. A [`video::Assembly`] takes ownership of PES reservations.
 Time one access unit at a time with [`video::Clock`], supplying retained

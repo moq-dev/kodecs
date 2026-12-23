@@ -1,4 +1,5 @@
 use super::*;
+use crate::health::Multiplex;
 // libklvanc public-sample cue: table_id 0xFC, section_length 0x1b (27), 30 bytes total.
 const CUE: [u8; 30] = [
 	0xfc, 0x30, 0x1b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xf0, 0x0a, 0x05, 0x00, 0x00, 0x2b, 0xb4, 0x7f,
@@ -57,10 +58,11 @@ fn fake_section(table_id: u8, body_len: usize) -> Vec<u8> {
 }
 
 fn run(pkts: &[Vec<u8>]) -> Vec<Vec<u8>> {
-	let mut r = SectionReassembler::default();
+	let (mut multiplex, mut r) = (Multiplex::default(), SectionReassembler::default());
 	let mut out = Vec::new();
 	for p in pkts {
-		r.push(p.as_slice().try_into().unwrap(), &mut out);
+		let p = p.as_slice().try_into().unwrap();
+		r.push(p, multiplex.packet(p), &mut out);
 	}
 	out
 }
@@ -213,12 +215,12 @@ fn duplicate_with_refreshed_clock_is_skipped() {
 
 #[test]
 fn repeated_counter_after_fifteen_lost_packets_is_broken() {
-	let mut continuity = Continuity::default();
+	let mut multiplex = Multiplex::default();
 	let previous: [u8; 188] = packet(false, 5, 0, &[0x11; 184]).try_into().unwrap();
 	let after_loss: [u8; 188] = packet(false, 5, 0, &[0x22; 184]).try_into().unwrap();
 
-	assert!(matches!(continuity.observe(&previous), Continuation::Contiguous));
-	assert!(matches!(continuity.observe(&after_loss), Continuation::Broken));
+	assert!(matches!(multiplex.packet(&previous), Continuation::Contiguous));
+	assert!(matches!(multiplex.packet(&after_loss), Continuation::Broken));
 }
 
 #[test]
@@ -326,4 +328,20 @@ fn select_refuses_a_program_map_on_a_reserved_pid() {
 			assert_eq!((entry.program_number, entry.pmt_pid.as_u16(), alone), (7, pid, true));
 		}
 	}
+}
+
+#[test]
+fn a_reader_takes_a_duplicate_only_of_a_packet_it_never_got() {
+	// A cue sent three times, of which a reader that follows the PID late gets the last two.
+	let packet = packet(true, 0, 0, &CUE);
+	let packet = packet.as_slice().try_into().unwrap();
+	let (mut multiplex, mut late) = (Multiplex::default(), SectionReassembler::default());
+	multiplex.packet(packet);
+	let mut out = Vec::new();
+	for _ in 0..2 {
+		let continuation = multiplex.packet(packet);
+		assert_eq!(continuation, Continuation::Duplicate);
+		late.push(packet, continuation, &mut out);
+	}
+	assert_eq!(out, vec![CUE.to_vec()]);
 }

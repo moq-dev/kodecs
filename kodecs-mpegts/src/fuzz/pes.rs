@@ -11,6 +11,7 @@ use crate::Pid;
 use crate::clock::Placement;
 use crate::demux::Demux;
 use crate::descriptor::{opus_es_payload, opus_packets};
+use crate::health::Multiplex;
 use crate::packet::{PACKET_SIZE, random_access_indicator};
 use crate::pes::{Header, Pes, Sections, Staging};
 use crate::psi::{PesStart, crc_ok};
@@ -190,13 +191,14 @@ fn section(flags: u8, bytes: &[u8], offset: i128) -> bool {
 	);
 	let staging = Arc::<Staging>::default();
 	let mut sections = Sections::new(staging.clone());
+	let mut multiplex = Multiplex::default();
 	let mut placement = Placement::default();
 	placement.pcr(0, 0);
 	let mut read = Vec::new();
 	for (at, packet) in packets.as_chunks::<PACKET_SIZE>().0.iter().enumerate() {
 		read.extend(
 			sections
-				.push(packet, (at * PACKET_SIZE) as u64, &placement)
+				.push(packet, multiplex.packet(packet), (at * PACKET_SIZE) as u64, &placement)
 				.expect("one section fits the budget"),
 		);
 	}

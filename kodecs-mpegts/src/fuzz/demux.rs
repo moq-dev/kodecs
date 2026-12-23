@@ -55,11 +55,11 @@ impl Program {
 		true
 	}
 
-	/// The PMT `pkt` completed, if it is on the program's PMT PID.
-	pub(super) fn table(&mut self, pid: Pid, pkt: &TsPacket) -> Option<Pmt> {
+	/// The PMT `pkt`, judged `continuation`, completed, if it is on the program's PMT PID.
+	pub(super) fn table(&mut self, pid: Pid, pkt: &TsPacket, continuation: Continuation) -> Option<Pmt> {
 		let (_, reader) = self.pmt.as_mut().filter(|(pmt, _)| *pmt == pid)?;
 		let mut sections = Vec::new();
-		reader.push(pkt, &mut sections);
+		reader.push(pkt, continuation, &mut sections);
 		sections
 			.iter()
 			.filter(|section| section[0] == PMT_TABLE_ID && crc_ok(section))
@@ -241,7 +241,7 @@ impl Import {
 			let pmt: Vec<_> = self.program.pmt.iter().map(|(pid, _)| *pid).collect();
 			self.health.pmt_pids(&pmt, self.health.now());
 		}
-		if let Some(pmt) = self.program.table(pid, pkt) {
+		if let Some(pmt) = self.program.table(pid, pkt, packet.continuation) {
 			self.revise(&pmt);
 		}
 		if self.program.pcr_pid == Some(pid)
@@ -276,7 +276,7 @@ impl Import {
 					self.unclaimed.packet(pid);
 				}
 			}
-			Some(Stream::Sections(sections)) => match sections.push(pkt, at, &self.placement) {
+			Some(Stream::Sections(sections)) => match sections.push(pkt, packet.continuation, at, &self.placement) {
 				Ok(sections) => {
 					for section in sections {
 						assert!(crate::si::is_complete_section(section.data()));

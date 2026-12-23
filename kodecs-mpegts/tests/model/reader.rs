@@ -596,7 +596,7 @@ impl Reader {
 			self.clock(at, count, &pkt);
 		}
 		self.payload(at, on, continuation, &pkt);
-		self.describe(at, on, &pkt);
+		self.describe(at, on, continuation, &pkt);
 		true
 	}
 
@@ -668,13 +668,13 @@ impl Reader {
 		self.read(at, Read::Decode { on, line, from, ticks });
 	}
 
-	fn describe(&mut self, at: u64, on: Pid, pkt: &TsPacket) {
+	fn describe(&mut self, at: u64, on: Pid, continuation: Continuation, pkt: &TsPacket) {
 		let program = &mut self.program;
 		let Some((_, reader)) = program.pmt.as_mut().filter(|(pid, _)| *pid == on) else {
 			return;
 		};
 		let mut sections = Vec::new();
-		reader.push(pkt, &mut sections);
+		reader.push(pkt, continuation, &mut sections);
 		for section in sections {
 			assert!(crc_ok(&section), "a PMT was joined across a loss");
 			let pmt = Pmt::parse(&section).expect("a PMT");

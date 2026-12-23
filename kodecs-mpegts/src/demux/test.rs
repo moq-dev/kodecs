@@ -125,3 +125,119 @@ fn a_refused_pat_reads_as_a_change_again() {
 	assert_eq!(cycle(&mut demux), first);
 	assert_eq!(cycle(&mut demux), repeated);
 }
+
+/// A packet on one of a few PIDs, as a lossy, repeating or flagged input leaves it.
+fn packets() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+	use proptest::prelude::*;
+	// The PID, the counter's step, the adaptation control, the flags, and the fill.
+	let packet = (
+		0u16..3,
+		prop_oneof![6 => Just(1u8), 2 => Just(0), 1 => 2u8..16],
+		prop_oneof![6 => Just(1u8), 1 => Just(2), 1 => Just(3), 1 => Just(0)],
+		prop_oneof![8 => Just((false, false)), 1 => Just((true, false)), 1 => Just((false, true))],
+		0u8..2,
+	);
+	proptest::collection::vec(packet, 2..40).prop_map(|packets| {
+		let mut counters = [0u8; 3];
+		let mut out = Vec::new();
+		for (on, step, control, (corrupt, broken), fill) in packets {
+			let cc = &mut counters[usize::from(on)];
+			*cc = (*cc + step) & 0x0f;
+			let pid = [0x100, 0x101, Pid::NULL.as_u16()][usize::from(on)];
+			let mut pkt = [fill; 188];
+			pkt[..4].copy_from_slice(&[
+				0x47,
+				u8::from(corrupt) << 7 | (pid >> 8) as u8,
+				pid as u8,
+				control << 4 | *cc,
+			]);
+			if control & 2 != 0 {
+				pkt[4] = if control == 2 { 183 } else { 1 };
+				pkt[5] = u8::from(broken) << 7;
+			}
+			out.extend(pkt);
+		}
+		out
+	})
+}
+
+proptest::proptest! {
+	/// Whatever was routed, reading ahead gives each packet the verdict routing it will, across a
+	/// PID that changes route on the way, and counts nothing.
+	#[test]
+	fn reading_ahead_judges_as_routing_does(ts in packets(), restart in 0usize..40) {
+		use crate::demux::Demux;
+		let count = ts.len() / 188;
+		let routed = |ahead: usize| {
+			let mut demux = Demux::default();
+			demux.push(&ts, std::time::Instant::now().into());
+			let mut verdicts = Vec::new();
+			for at in 0..count {
+				if at == restart {
+					demux.restart(Pid(0x100));
+				}
+				if at == ahead {
+					let (front, mut cursor) = demux.front().unwrap();
+					let front = front.continuation;
+					for next in at..count {
+						if next == restart && next > at {
+							cursor.restart(Pid(0x100));
+						}
+						verdicts.push(demux.peek(&mut cursor).unwrap().continuation);
+					}
+					assert!(demux.peek(&mut cursor).is_none());
+					assert_eq!(front, verdicts[at]);
+					return (verdicts, demux.errors().clone());
+				}
+				verdicts.push(demux.next().unwrap().continuation);
+			}
+			(verdicts, demux.errors().clone())
+		};
+		let (whole, errors) = routed(count);
+		for ahead in 0..count {
+			let (verdicts, before) = routed(ahead);
+			proptest::prop_assert_eq!(&verdicts, &whole, "read ahead from {}", ahead);
+			proptest::prop_assert!(before.totals().continuity_count_error <= errors.totals().continuity_count_error);
+			if ahead == 0 {
+				proptest::prop_assert_eq!(before, super::Errors::default(), "reading ahead counted");
+			}
+		}
+	}
+}
+
+/// A PID that changes route takes the section partial on it along, since the next packet no
+/// longer says whether it follows on.
+#[test]
+fn a_restart_drops_the_section_begun() {
+	use crate::demux::Demux;
+	use crate::write::section_packets;
+	for pid in [Pid::PAT, Pid(0x11)] {
+		let table = |fill: u8| {
+			let mut section = vec![if pid == Pid::PAT { 0 } else { 0x42 }, 0xb0, 200, 0, 1, 0xc1, 0, 0];
+			section.resize(199, fill);
+			section.extend(crate::psi::CRC.checksum(&section).to_be_bytes());
+			let mut ts = Vec::new();
+			section_packets(&mut ts, pid, &section, false).unwrap();
+			assert_eq!(ts.len(), 2 * 188);
+			ts[188 + 3] |= 1;
+			ts
+		};
+		let (first, second) = (table(0), table(1));
+		let read = |restart: bool| {
+			let mut demux = Demux::new(true);
+			// The end of one section and, 16 packets later, the end of another: the counter agrees.
+			demux.push(
+				&[&first[..188], &second[188..]].concat(),
+				std::time::Instant::now().into(),
+			);
+			demux.next().unwrap();
+			if restart {
+				demux.restart(pid);
+			}
+			let sections = demux.next().unwrap().sections.len();
+			(sections, demux.pat_crc_error())
+		};
+		let spliced = if pid == Pid::PAT { (0, 1) } else { (1, 0) };
+		assert_eq!((read(false), read(true)), (spliced, (0, 0)), "PID {pid}");
+	}
+}

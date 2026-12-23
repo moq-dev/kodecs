@@ -699,6 +699,7 @@ dependencies = [
  "memchr",
  "proptest",
  "rustc-hash",
+ "swole",
  "thiserror",
  "tracing",
  "tracing-test",

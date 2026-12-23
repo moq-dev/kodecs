@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use kodecs_mpegts::Pid;
 use kodecs_mpegts::descriptor::Descriptor;
+use kodecs_mpegts::health::Multiplex;
 use kodecs_mpegts::packet::{SectionReassembler, StreamType, TsPacket, VersionNumber};
 use kodecs_mpegts::psi::{Association, Es, Pat, Pmt, encode_pat, encode_pmt};
 use kodecs_mpegts::schedule::{Buffer, Error, Frame, PACKET, Psi, Schedule, Si, Tables, Timing, Unit, ahead, slot};
@@ -721,6 +722,7 @@ fn check_tables(program: &Program, run: &Run) {
 	};
 	let mut last: HashMap<u16, f64> = HashMap::new();
 	let mut readers: HashMap<u16, SectionReassembler> = HashMap::new();
+	let mut multiplex = Multiplex::default();
 	let mut pmt: Option<(u8, Pmt)> = None;
 	let mut sdt = None;
 	let mut times = positions(run).map(|(at, _)| at);
@@ -749,7 +751,10 @@ fn check_tables(program: &Program, run: &Run) {
 				in_time(on, last.insert(on, at).unwrap_or(at), at);
 			}
 			let mut whole = Vec::new();
-			readers.entry(on).or_default().push(packet, &mut whole);
+			readers
+				.entry(on)
+				.or_default()
+				.push(packet, multiplex.packet(packet), &mut whole);
 			for section in whole {
 				let version = section[5] >> 1 & 31;
 				match on {
