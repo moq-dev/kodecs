@@ -9,42 +9,106 @@ type Vectors = [[i16; 2]; 16];
 /// The blocks along edge 0, by direction, in raster order.
 const OUTER: [u16; 2] = [0x1111, 0x000f];
 
+/// What the filter reads of a row of macroblocks. Each field is `width` long, which spares each
+/// macroblock their bounds checks.
+pub struct Row<'a> {
+	/// The index of each macroblock's slice.
+	pub slice: &'a [u32],
+	/// `QPY`.
+	pub qp: &'a [i8],
+	transform_8x8: &'a [bool],
+	intra: &'a [bool],
+	uniform: &'a [bool],
+	coded: &'a [u16],
+	mv: &'a [[Vectors; 2]],
+	refs: &'a [[[u64; 4]; 2]],
+}
+
+impl<'a> Row<'a> {
+	/// Row `row` of a picture.
+	#[inline(always)]
+	pub fn new(motion: &'a Motion, mbs: &'a Mbs, row: usize) -> Self {
+		let (start, width) = (row * mbs.width, mbs.width);
+		Self {
+			slice: &mbs.slice[start..][..width],
+			qp: &mbs.qp[start..][..width],
+			transform_8x8: &mbs.transform_8x8[start..][..width],
+			intra: &motion.intra[start..][..width],
+			uniform: &mbs.uniform[start..][..width],
+			coded: &mbs.coded[start..][..width],
+			mv: &motion.mv[start..][..width],
+			refs: &motion.refs[start..][..width],
+		}
+	}
+}
+
 /// bS of a macroblock's luma edges, by nibble the edge, the four vertical ones first, and by bit the
 /// 4x4 block along it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Strengths {
-	/// Bit 0 of each bS under 4.
-	low: u32,
-	/// Bit 1.
-	high: u32,
+	/// The blocks with a bS of 1, 2, and 3.
+	weak: [u32; 3],
 	/// The edges with a bS of 4 throughout, as the low bit of their nibbles.
-	strong: u32,
+	pub strong: u32,
 }
 
 impl Strengths {
 	/// The edges to filter, as the low bit of their nibbles.
+	#[inline(always)]
 	pub fn edges(self) -> u32 {
-		let any = self.low | self.high;
+		let any = self.weak[0] | self.weak[1] | self.weak[2];
 		let any = any | any >> 1;
 		(any | any >> 2) & 0x1111_1111 | self.strong
 	}
 
+	/// Those of the edges chroma has, luma's 0 and 2 in each direction.
+	#[inline(always)]
+	pub fn chroma(self) -> Self {
+		Self {
+			weak: self.weak.map(|mask| mask & 0x0f0f_0f0f),
+			strong: self.strong,
+		}
+	}
+
 	/// bS along edge `edge` of the eight.
+	#[cfg(test)]
 	pub fn edge(self, edge: usize) -> [u8; 4] {
-		let nibble = |mask: u32| mask >> (4 * edge) & 15;
-		if nibble(self.strong) != 0 {
+		if self.strong >> (4 * edge) & 1 != 0 {
 			return [4; 4];
 		}
-		// Each bit to its own byte.
-		let spread = |mask: u32| (nibble(mask) * 0x0020_4081) & 0x0101_0101;
-		(spread(self.low) + 2 * spread(self.high)).to_le_bytes()
+		self.limits(4 * edge, &[1, 2, 3].map(|bs| u32::from_ne_bytes([bs; 4])))
+	}
+
+	/// The byte of `by_strength`, for a bS of 1 to 3, along the edge whose nibble starts at bit `at`, or
+	/// 0 for a bS of 0. Each word holds its byte four times.
+	#[inline(always)]
+	pub fn limits(self, at: usize, by_strength: &[u32; 3]) -> [u8; 4] {
+		/// Each bit of a nibble as its own byte's mask.
+		const BYTES: [u32; 16] = {
+			let mut bytes = [0; 16];
+			let mut nibble = 0;
+			while nibble < 16 {
+				bytes[nibble] = u32::from_le_bytes([
+					((nibble & 1) as u8).wrapping_neg(),
+					((nibble >> 1 & 1) as u8).wrapping_neg(),
+					((nibble >> 2 & 1) as u8).wrapping_neg(),
+					((nibble >> 3 & 1) as u8).wrapping_neg(),
+				]);
+				nibble += 1;
+			}
+			bytes
+		};
+		let of = |i: usize| BYTES[(self.weak[i] >> at & 15) as usize] & by_strength[i];
+		(of(0) | of(1) | of(2)).to_le_bytes()
 	}
 }
 
-/// bS of macroblock `addr`'s luma edges, with its left and top ones filtered where `outer` says.
-pub fn strengths(motion: &Motion, mbs: &Mbs, addr: usize, outer: [bool; 2]) -> Strengths {
+/// bS of the luma edges of the macroblock in column `col` of the second of `rows`, with its left and
+/// top ones filtered where `outer` says.
+#[inline(always)]
+pub fn strengths([above, current]: [&Row; 2], col: usize, outer: [bool; 2]) -> Strengths {
 	// With an 8x8 transform, only luma edges 0 and 2 are filtered (8.7).
-	let mut filtered = if mbs.transform_8x8[addr] {
+	let mut filtered = if current.transform_8x8[col] {
 		[0x4444, 0x0f00]
 	} else {
 		[0xeeee, 0xfff0]
@@ -52,45 +116,48 @@ pub fn strengths(motion: &Motion, mbs: &Mbs, addr: usize, outer: [bool; 2]) -> S
 	// Vertical edges' blocks are a nibble apart.
 	let edges = |[vertical, horizontal]: [u16; 2]| u32::from(transpose(vertical)) | u32::from(horizontal) << 16;
 	let starts = |on: [bool; 2]| u32::from(on[0]) | u32::from(on[1]) << 16;
-	if motion.intra[addr] {
+	if current.intra[col] {
 		return Strengths {
-			low: edges(filtered),
-			high: edges(filtered),
+			weak: [0, 0, edges(filtered)],
 			strong: starts(outer),
 		};
 	}
-	// Without a neighbour to filter against, any macroblock will do, as its edge is masked out.
-	let neighbours = [
-		if outer[0] { addr - 1 } else { addr },
-		if outer[1] { addr - mbs.width } else { addr },
-	];
-	let strong = core::array::from_fn(|dir| outer[dir] && motion.intra[neighbours[dir]]);
+	// In the first column any macroblock will do, as its left edge is masked out.
+	let left = col.saturating_sub(1);
+	let intra = [current.intra[left], above.intra[col]];
 	for dir in 0..2 {
-		if outer[dir] && !strong[dir] {
+		if outer[dir] & !intra[dir] {
 			filtered[dir] |= OUTER[dir];
 		}
 	}
 	// Each block's bit where it or the block across its edge is coded.
-	let coded = mbs.coded[addr];
+	let coded = current.coded[col];
 	let high = [
-		coded | (coded << 1) & !OUTER[0] | (mbs.coded[neighbours[0]] >> 3) & OUTER[0],
-		coded | coded << 4 | mbs.coded[neighbours[1]] >> 12,
+		coded | (coded << 1) & !OUTER[0] | (current.coded[left] >> 3) & OUTER[0],
+		coded | coded << 4 | above.coded[col] >> 12,
 	];
-	// Skipped macroblocks mostly move as one with their neighbours.
-	let alike = |n: usize| {
-		mbs.uniform[n]
-			&& (0..2)
-				.all(|l| motion.refs[n][l][0] == motion.refs[addr][l][0] && motion.mv[n][l][0] == motion.mv[addr][l][0])
-	};
-	let low = if mbs.uniform[addr] && neighbours.into_iter().all(alike) {
+	let (mv, refs) = (&current.mv[col], &current.refs[col]);
+	let neighbours = [
+		(&current.mv[left], &current.refs[left]),
+		(&above.mv[col], &above.refs[col]),
+	];
+	// Skipped macroblocks mostly move as one with their neighbours, and only a bS of 0 for want of
+	// coefficients is left to motion.
+	let uniform = current.uniform[col] & current.uniform[left] & above.uniform[col];
+	let alike = |(v, r): Moved| (0..2).all(|l| r[l][0] == refs[l][0] && v[l][0] == mv[l][0]);
+	let settled = (0..2).all(|dir| filtered[dir] & !high[dir] == 0);
+	let low = if settled || uniform && neighbours.into_iter().all(alike) {
 		[0; 2]
 	} else {
-		moved(motion, addr, neighbours)
+		moved((mv, refs), neighbours)
 	};
 	Strengths {
-		low: edges(core::array::from_fn(|dir| low[dir] & !high[dir] & filtered[dir])),
-		high: edges(core::array::from_fn(|dir| high[dir] & filtered[dir])),
-		strong: starts(strong),
+		weak: [
+			edges(core::array::from_fn(|dir| low[dir] & !high[dir] & filtered[dir])),
+			edges(core::array::from_fn(|dir| high[dir] & filtered[dir])),
+			0,
+		],
+		strong: starts(core::array::from_fn(|dir| outer[dir] & intra[dir])),
 	}
 }
 
@@ -102,18 +169,18 @@ fn transpose(mask: u16) -> u16 {
 	mask ^ swap ^ swap << 6
 }
 
+/// A macroblock's vectors and pictures, by list.
+type Moved<'a> = (&'a [Vectors; 2], &'a [[u64; 4]; 2]);
+
 /// Each 4x4 block's bit where the block across its left, then its top edge moves differently
 /// enough for a bS of 1: it predicts from other pictures, or from another count of them, or by a
-/// vector 4 quarter samples apart for the same picture. `neighbours` are the macroblocks left and
+/// vector 4 quarter samples apart for the same picture. The neighbours are the macroblocks left and
 /// above, and the bits along one that is intra mean nothing.
 ///
 /// Two blocks move alike when their lists agree pairwise, straight or crossed, in both pictures and
 /// vectors. An unused list agrees with another by its picture of 0 and its vector of zero. Where both
 /// blocks predict from one picture twice, either pairing will do.
-fn moved(motion: &Motion, addr: usize, neighbours: [usize; 2]) -> [u16; 2] {
-	let [left, top] = neighbours;
-	let (q, a, b) = (&motion.refs[addr], &motion.refs[left], &motion.refs[top]);
-	let (qv, av, bv) = (&motion.mv[addr], &motion.mv[left], &motion.mv[top]);
+fn moved((qv, q): Moved, [(av, a), (bv, b)]: [Moved; 2]) -> [u16; 2] {
 	// Each block's bit where the picture across its edge in list `p` isn't its own in list `l`.
 	let other =
 		|p: usize, l: usize| {

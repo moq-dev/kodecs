@@ -184,10 +184,29 @@ keeps output bit-exact and every proof passing, and reports its effect.
        averaging a run-time flag kept the compiler from vectorizing portable
        chroma, 3.8 times slower at 8 wide. AVX2's own chroma kernel hid that,
        and arm64 ran up to 11% slower until it became a const parameter.
-  7. The next step is deblocking's row setup and boundary strengths, 10.3% of
-     cycles on camera Main and 9.6% on camera High 1080p. Then `Slice::store`,
-     3–5%, mostly bounds checks on each of its vectors. At 20 and 40 Mb/s CABAC
-     residuals still lead.
+  7. ✅ [Deblocking setup, boundary strengths, and storing a
+     macroblock](https://github.com/moq-dev/kodecs/pull/512) cut x86_64
+     simulated cycles by 1.7–5.4% over eleven clips, most on camera. Over seven
+     pairs on arm64 (Neoverse V3), median time fell 0.9–3.2%. There ffmpeg is
+     still 1.10 times faster on camera Baseline, 1.07 on screen High 1080p, and
+     1.05 on camera High 1080p. x86_64 was too busy for native times.
+     - Deblocking fell from 25% to 20% of camera Main's old cycles. One check
+       covers an edge, in safe Rust: the compiler drops the check of each row
+       only where the row's number is a literal and the stride a `u32`, so no
+       product can overflow.
+     - Pass a small struct by value. Written a field at a time and loaded as a
+       vector, an edge's inputs stalled, which simulated cycles do not show.
+     - State only the parser reads is one struct a macroblock, so one check
+       covers it. A skipped macroblock stores constants.
+  8. The next step is what surrounds parsing and reconstructing a macroblock:
+     `Slice::decode`, `reconstruct`, `partition`, and their contexts. On camera
+     Main, kodecs-h264 runs 1190M instructions to ffmpeg's 876M over 20
+     pictures, and this code accounts for over half of the gap. Start with
+     `raster`, which computes each block's place (1.4% of instructions), then
+     the bounds checks on coefficients and counts. At 20 Mb/s reconstruction
+     takes 1845 instructions a macroblock and each 4x4 add 196, to ffmpeg's 461
+     and about 90. CABAC residuals lead there, at 44%, but take about as many
+     instructions as ffmpeg's.
 - For any further kernel, prefer safe SIMD or vectorized Rust. Respect the
   [Verus freeze](/quest/m2/kodecs-h264/README.md) outside `mc.rs`: do not add
   new raw-pointer `unsafe` kernel call contracts outside `mc.rs`; value-level

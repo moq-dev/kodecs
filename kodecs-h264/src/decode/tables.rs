@@ -228,11 +228,11 @@ const CHROMA_QP: [u8; 22] = [
 ];
 
 /// `QPC` for 8-bit chroma from `qPI`, which the caller has clipped to 0..=51 (Table 8-15).
-pub fn chroma_qp(qpi: i32) -> i32 {
+pub const fn chroma_qp(qpi: i32) -> i32 {
 	if qpi < 30 {
 		qpi
 	} else {
-		i32::from(CHROMA_QP[(qpi - 30) as usize])
+		CHROMA_QP[(qpi - 30) as usize] as i32
 	}
 }
 

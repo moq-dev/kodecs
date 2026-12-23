@@ -9,7 +9,7 @@ use super::macroblock::{self, Context, Kind, Mb, raster};
 use super::mc::{Kernels, PAD, Plane};
 use super::picture::Picture;
 use super::refs::Ref;
-use super::state::Mbs;
+use super::state::{Mbs, Neighbour};
 use super::tables::chroma_qp;
 use super::transform::{self, Factors4x4, Factors8x8, Scaling};
 use crate::syntax::{BitReader, Error, Level, SliceType, WeightTable};
@@ -450,7 +450,7 @@ impl Slice<'_> {
 				let offset = if kind == SliceType::B { 24 } else { 11 };
 				let inc = [around.a, around.b]
 					.into_iter()
-					.filter(|n| n.is_some_and(|n| !self.mbs.skip[n]))
+					.filter(|n| n.is_some_and(|n| !self.mbs.neighbours[n].skip))
 					.count();
 				e.skip(offset, inc)
 			}
@@ -497,17 +497,14 @@ impl Slice<'_> {
 	}
 
 	/// Records what the neighbours, the deblocking filter, and later pictures need of macroblock
-	/// `addr`.
+	/// `addr`. Inlined, as most of it is constant for a skipped one.
+	#[inline(always)]
 	fn store(&mut self, addr: usize, mb: &Mb, qp: i32, motion: &Motion) {
 		let kind = mb.kind;
 		let mbs = &mut *self.mbs;
 		mbs.slice[addr] = self.index;
-		mbs.i_nxn[addr] = kind == Kind::INxN;
 		mbs.transform_8x8[addr] = mb.transform_8x8;
-		mbs.skip[addr] = kind == Kind::Skip;
-		mbs.direct[addr] = kind == Kind::Direct;
 		mbs.qp[addr] = if kind == Kind::Pcm { 0 } else { qp as i8 };
-		mbs.total[addr] = mb.total;
 		let mut coded = 0u16;
 		for (half, counts) in mb.total[..16].as_chunks::<8>().0.iter().enumerate() {
 			// No count passes 16, so a nonzero one, and nothing else, carries into its byte's top bit.
@@ -530,11 +527,17 @@ impl Slice<'_> {
 			Kind::INxN | Kind::I16x16(_) => (mb.cbp, mb.chroma_mode, mb.dc_coded),
 			_ => (mb.cbp, 0, mb.dc_coded),
 		};
-		mbs.cbp[addr] = cbp;
-		mbs.chroma_mode[addr] = chroma_mode;
-		mbs.dc_coded[addr] = dc_coded;
-		mbs.mvd[addr] = self.mvd_ctx;
-		mbs.ref_ctx[addr] = self.ref_ctx;
+		mbs.neighbours[addr] = Neighbour {
+			i_nxn: kind == Kind::INxN,
+			skip: kind == Kind::Skip,
+			direct: kind == Kind::Direct,
+			cbp,
+			chroma_mode,
+			dc_coded,
+			ref_ctx: self.ref_ctx,
+			total: mb.total,
+			mvd: self.mvd_ctx,
+		};
 
 		let pic = &mut self.pic.motion;
 		pic.intra[addr] = kind.intra();
@@ -695,7 +698,7 @@ impl Slice<'_> {
 	fn mode_of(&self, n: usize, at: usize) -> Option<u8> {
 		if self.constrained && !self.pic.motion.intra[n] {
 			None
-		} else if self.mbs.i_nxn[n] {
+		} else if self.mbs.neighbours[n].i_nxn {
 			Some(self.mbs.modes[n][at])
 		} else {
 			Some(2)

@@ -184,7 +184,8 @@ fn sparse_outer_strengths() {
 					}
 				}
 			}
-			macroblock(&mut planes, &motion, &mbs, &[params], 3);
+			let rows = [0, 1].map(|row| Row::new(&motion, &mbs, row));
+			macroblock(&mut planes, &params, rows.each_ref(), [1, 1]);
 			for (got, want) in planes.iter().zip(&expected) {
 				assert!(got.data == want.data, "horizontal={horizontal}, mask={mask}");
 			}
@@ -220,7 +221,8 @@ fn edges_take_their_qp() {
 			*sample = 128 + rng.below(8) as u8;
 		}
 		let mut want = planes.clone();
-		let strengths = strength::strengths(&motion, &mbs, 3, [true; 2]);
+		let rows = [0, 1].map(|row| Row::new(&motion, &mbs, row));
+		let strengths = strength::strengths(rows.each_ref(), 1, [true; 2]);
 		for (p, plane) in want.iter_mut().enumerate() {
 			let (n, stride) = (plane.width / 2, plane.stride);
 			let qp = |addr: usize| match p {
@@ -245,7 +247,7 @@ fn edges_take_their_qp() {
 				}
 			}
 		}
-		macroblock(&mut planes, &motion, &mbs, &[params], 3);
+		macroblock(&mut planes, &params, rows.each_ref(), [1, 1]);
 		for (p, (got, want)) in planes.iter().zip(&want).enumerate() {
 			assert!(got.data == want.data, "plane {p}, {params:?}, QPs {:?}", mbs.qp);
 		}

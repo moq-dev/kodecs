@@ -2,16 +2,16 @@ use super::*;
 use crate::rng::Rng;
 
 /// A block's pictures by list, 0 for none, and vectors.
-type Moved = ([u64; 2], [[i16; 2]; 2]);
+type Block = ([u64; 2], [[i16; 2]; 2]);
 
 /// Block `k`'s motion in macroblock `addr`.
-fn motion_of(motion: &Motion, addr: usize, k: usize) -> Moved {
+fn motion_of(motion: &Motion, addr: usize, k: usize) -> Block {
 	let b8 = k % 4 / 2 + k / 8 * 2;
 	(motion.refs[addr].map(|refs| refs[b8]), motion.mv[addr].map(|mv| mv[k]))
 }
 
 /// Whether two blocks' motion alone gives a bS of 1, case by case as 8.7.2.1 lists them.
-fn differs((pr, pv): Moved, (qr, qv): Moved) -> bool {
+fn differs((pr, pv): Block, (qr, qv): Block) -> bool {
 	let far = |a: [i16; 2], b: [i16; 2]| a[0].abs_diff(b[0]) >= 4 || a[1].abs_diff(b[1]) >= 4;
 	let used = |r: [u64; 2]| (0..2).filter(move |&l| r[l] != 0).collect::<Vec<_>>();
 	match (&used(pr)[..], &used(qr)[..]) {
@@ -68,7 +68,8 @@ fn matches_blocks() {
 			}
 		}
 		let outer = [0; 2].map(|_| rng.below(4) != 0);
-		let got = strengths(&motion, &mbs, 3, outer);
+		let rows = [0, 1].map(|row| Row::new(&motion, &mbs, row));
+		let got = strengths(rows.each_ref(), 1, outer);
 		for edge in 0..8 {
 			let (dir, i) = (edge / 4, edge % 4);
 			let want: [u8; 4] = core::array::from_fn(|k| {

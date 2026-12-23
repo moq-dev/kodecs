@@ -17,7 +17,7 @@ impl Slice<'_> {
 		let count = |f: &dyn Fn(usize) -> bool| [around.a, around.b].into_iter().flatten().filter(|&n| f(n)).count();
 		let transform_context = count(&|n| mbs.transform_8x8[n]);
 		let intra_type = match self.kind {
-			SliceType::I => Some(e.mb_type_i(3, count(&|n| !mbs.i_nxn[n]))),
+			SliceType::I => Some(e.mb_type_i(3, count(&|n| !mbs.neighbours[n].i_nxn))),
 			SliceType::P => match e.mb_type_p() {
 				Some(t) => {
 					mb.kind = match t {
@@ -30,7 +30,7 @@ impl Slice<'_> {
 				}
 				None => Some(e.mb_type_i(17, 0)),
 			},
-			_ => match e.mb_type_b(count(&|n| !mbs.skip[n] && !mbs.direct[n])) {
+			_ => match e.mb_type_b(count(&|n| !mbs.neighbours[n].skip && !mbs.neighbours[n].direct)) {
 				Some(0) => {
 					mb.kind = Kind::Direct;
 					mb.pred = [0; 4];
@@ -69,7 +69,7 @@ impl Slice<'_> {
 					mb.kind = Kind::I16x16(t % 4);
 					mb.cbp = ((t / 4) % 3) * 16 + if t >= 12 { 15 } else { 0 };
 				}
-				mb.chroma_mode = e.chroma_mode(count(&|n| mbs.chroma_mode[n] != 0));
+				mb.chroma_mode = e.chroma_mode(count(&|n| mbs.neighbours[n].chroma_mode != 0));
 			}
 			None => {
 				if mb.kind != Kind::Direct {
@@ -86,19 +86,19 @@ impl Slice<'_> {
 				let a = if b8 % 2 == 1 {
 					(bins >> (b8 - 1)) & 1 == 0
 				} else {
-					around.a.is_some_and(|n| (mbs.cbp[n] >> (b8 + 1)) & 1 == 0)
+					around.a.is_some_and(|n| (mbs.neighbours[n].cbp >> (b8 + 1)) & 1 == 0)
 				};
 				let b = if b8 >= 2 {
 					(bins >> (b8 - 2)) & 1 == 0
 				} else {
-					around.b.is_some_and(|n| (mbs.cbp[n] >> (b8 + 2)) & 1 == 0)
+					around.b.is_some_and(|n| (mbs.neighbours[n].cbp >> (b8 + 2)) & 1 == 0)
 				};
 				usize::from(a) + 2 * usize::from(b)
 			});
 			let chroma = |bin: usize| {
 				let cond = |n: Option<usize>| {
 					n.is_some_and(|n| {
-						let c = mbs.cbp[n] >> 4;
+						let c = mbs.neighbours[n].cbp >> 4;
 						if bin == 0 { c != 0 } else { c == 2 }
 					})
 				};
@@ -225,7 +225,9 @@ impl Slice<'_> {
 			} else {
 				(around.b, nx as usize, 3)
 			};
-			n.map_or(0, |n| usize::from((self.mbs.ref_ctx[n][l] >> part8(bx, by)) & 1))
+			n.map_or(0, |n| {
+				usize::from((self.mbs.neighbours[n].ref_ctx[l] >> part8(bx, by)) & 1)
+			})
 		};
 		let (x, y) = (x as isize, y as isize);
 		e.ref_idx(cond(x - 1, y) + 2 * cond(x, y - 1), active)
@@ -251,7 +253,7 @@ impl Slice<'_> {
 				} else {
 					(around.b, nx as usize + 12)
 				};
-				n.map_or(0, |n| self.mbs.mvd[n][l][at][comp].into())
+				n.map_or(0, |n| self.mbs.neighbours[n].mvd[l][at][comp].into())
 			};
 			let (xi, yi) = (x as isize, y as isize);
 			let sum = abs(xi - 1, yi) + abs(xi, yi - 1);
@@ -279,7 +281,8 @@ impl Slice<'_> {
 		let mbs = &*self.mbs;
 		// An unavailable neighbour counts as coded for an intra macroblock and not for an inter one.
 		let missing = usize::from(mb.kind.intra());
-		let dc = |n: Option<usize>, bit: u8| n.map_or(missing, |n| usize::from((mbs.dc_coded[n] >> bit) & 1));
+		let dc =
+			|n: Option<usize>, bit: u8| n.map_or(missing, |n| usize::from((mbs.neighbours[n].dc_coded >> bit) & 1));
 		let mut block = [0i32; 16];
 		let i16x16 = matches!(mb.kind, Kind::I16x16(_));
 		if i16x16 {
@@ -313,12 +316,16 @@ impl Slice<'_> {
 				let left = if x > 0 {
 					usize::from(mb.total[at - 1] > 0)
 				} else {
-					around.a.map_or(missing, |n| usize::from(mbs.total[n][3 + 4 * y] > 0))
+					around
+						.a
+						.map_or(missing, |n| usize::from(mbs.neighbours[n].total[3 + 4 * y] > 0))
 				};
 				let top = if y > 0 {
 					usize::from(mb.total[at - 4] > 0)
 				} else {
-					around.b.map_or(missing, |n| usize::from(mbs.total[n][12 + x] > 0))
+					around
+						.b
+						.map_or(missing, |n| usize::from(mbs.neighbours[n].total[12 + x] > 0))
 				};
 				mb.luma[blk] = [0; 16];
 				mb.total[at] = e.residual(cat, left + 2 * top, &mut mb.luma[blk])?;
@@ -349,14 +356,14 @@ impl Slice<'_> {
 				} else {
 					around
 						.a
-						.map_or(missing, |n| usize::from(mbs.total[n][base + 1 + 2 * y] > 0))
+						.map_or(missing, |n| usize::from(mbs.neighbours[n].total[base + 1 + 2 * y] > 0))
 				};
 				let top = if y > 0 {
 					usize::from(mb.total[base + blk - 2] > 0)
 				} else {
 					around
 						.b
-						.map_or(missing, |n| usize::from(mbs.total[n][base + 2 + x] > 0))
+						.map_or(missing, |n| usize::from(mbs.neighbours[n].total[base + 2 + x] > 0))
 				};
 				mb.chroma_ac[c][blk] = [0; 16];
 				mb.total[base + blk] = e.residual(Cat::ChromaAc, left + 2 * top, &mut mb.chroma_ac[c][blk])?;
