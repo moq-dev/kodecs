@@ -33,7 +33,11 @@ fn copies_both_planes_between_pitches() {
 	copy.copy_from(&source).unwrap();
 	drop(source);
 	assert_eq!(copy.download().unwrap(), packed);
-	drop(copy);
+
+	let mut uploaded = allocate(&device, size);
+	uploaded.upload(&packed).unwrap();
+	assert_eq!(uploaded.download().unwrap(), packed);
+	drop((copy, uploaded));
 	assert_eq!(device.live(), 0);
 }
 
@@ -49,6 +53,15 @@ fn copy_refuses_another_size_or_context() {
 	}
 }
 
+/// Nothing reads past a slice that is too short, or drops samples from one too long.
+#[test]
+fn upload_takes_exactly_one_picture() {
+	let mut buffer = allocate(&Mock::new(), Size::new(4, 4));
+	for len in [23, 25] {
+		assert!(matches!(buffer.upload(&vec![0; len]), Err(Error::Invalid(_))));
+	}
+}
+
 /// Each driver failure comes back naming its call.
 #[test]
 fn failed_calls_are_reported() {
@@ -60,6 +73,8 @@ fn failed_calls_are_reported() {
 		lock(&device.memory).fail.push(call);
 		let error = copy.copy_from(&source).unwrap_err();
 		assert_eq!(error.to_string(), format!("{call}: CUDA_ERROR_UNKNOWN"));
+		lock(&device.memory).fail.push(call);
+		assert!(copy.upload(&[0; 24]).is_err());
 	}
 	lock(&device.memory).fail.push("alloc");
 	assert!(Buffers::new(&device.shared(), size).unwrap().alloc().is_err());

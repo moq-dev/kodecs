@@ -293,13 +293,9 @@ miri:
 	# These keep an allocation the driver may still read alive by leaking it, and assert they do.
 	# Only they run without leak checks; a renamed one then fails the first run's.
 	leaky=(
-		safe::buffer::test::a_forgotten_mapping_retains_the_owner
-		safe::buffer::test::a_mapping_never_unmapped_refuses_the_next
-		safe::buffer::test::an_abandoned_mapping_retains_the_owner
-		safe::buffer::test::failed_unmap_retains_the_owner
-		safe::buffer::test::failed_unregister_on_drop_retains_the_owner
-		safe::session::test::failed_wait_abandons_without_waiting_again
-		safe::session::test::held_mapping_outlives_its_registration
+		encode::test::a_failed_unregister_leaks_the_memory
+		encode::test::a_lost_picture_ends_the_encoder
+		encode::test::a_lost_picture_retires_its_input
 	)
 	miri -p kodecs-nvenc -- --exact "${leaky[@]/#/--skip=}"
 	MIRIFLAGS=-Zmiri-ignore-leaks miri -p kodecs-nvenc --lib -- --exact "${leaky[@]}"

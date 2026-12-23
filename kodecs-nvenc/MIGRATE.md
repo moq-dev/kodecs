@@ -4,6 +4,59 @@ How to update your code for each breaking change, newest first.
 
 ## kodecs-nvenc 0.5 -> 0.6
 
+One call encodes a picture, and plain options replace the driver structs. The `safe`
+module and everything in it is gone, except `EncodeError`, `ErrorKind`, and `LoadError`
+at the crate root. The new types are in `encode`.
+
+```rust
+let cuda = cuda::open(0)?;
+let rate = Rate::Constant { bitrate, buffer };
+let size = cuda::Size::new(1280, 720);
+let mut config = Config::new(Codec::H264(Profile::High), size, Framerate::new(30, 1), rate, Color::BT709);
+config.preset = Preset::P1;
+let mut encoder = Encoder::open(&cuda, &config)?;
+let encoded = encoder.encode(&input, Force::Idr)?; // `data` and `keyframe`
+encoder.set_bitrate(bitrate / 2)?;
+```
+
+| 0.5 | 0.6 |
+| --- | --- |
+| `Encoder::load`, `Encoder::initialize_with_cuda` | `Encoder::open` with a context from `cuda::open`. Both return an error without the driver |
+| `Encoder::get_preset_config`, `EncoderInitParams`, `Encoder::start_session` | `Config`, given to `Encoder::open` |
+| `NV_ENC_CONFIG::profileGUID` | `Codec::H264(Profile)`. H.265 is always Main |
+| `rcParams` with CBR, or VBR and a `targetQuality` | `Rate::Constant` or `Rate::Quality`. `buffer` is `vbvBufferSize`, in bits |
+| `rcParams.minQP`, `rcParams.maxQP` | `Config::qp` |
+| `gopLength`, `idrPeriod` | `Config::gop`. `None` is `NVENC_INFINITE_GOPLENGTH` |
+| `enable_picture_type_decision`, `repeatSPSPPS` | Always on |
+| The tuning info | Always `NV_ENC_TUNING_INFO_LOW_LATENCY` |
+| The VUI's color fields | `Config::color`, which `Config::new` requires. `Color::infer` guesses from the height when you don't know |
+| `Session::create_input_buffer`, `Buffer`, `BufferLock` | `cuda::Buffer::new`, then `cuda::Buffer::upload` with packed NV12 |
+| `Session::register_generic_resource`, `RegisteredResource::map` | `Encoder::encode`, with a `cuda::Buffer` from a `Decoder` or `cuda::Buffer::from_raw` |
+| `Session::create_output_bitstream`, `Bitstream` | Gone. The encoder has its own |
+| `Session::encode_picture`, `Submission::finish` | `Encoder::encode` |
+| `NV_ENC_PIC_FLAG_FORCEIDR` | `Force::Idr` |
+| `NV_ENC_PIC_TYPE_IDR` | `Encoded::keyframe` |
+| `Session::reconfigure` | `Encoder::set_bitrate`. The bitrate is a `u32`, and zero is an error |
+| `Session::end_of_stream` | Drop the `Encoder` |
+| `Ok(None)` from `encode_picture` | `Error::Ended`, as for any failure once the driver has the picture. Open a new encoder |
+
+A size below the smallest the GPU encodes is `Error::BelowMinimum`, which holds that
+minimum. An odd size is `Error::Invalid` first, though, and a size with one side over
+the maximum is `Error::Unsupported`, even when the other is below the minimum.
+
+An encoder keeps the memory of a `cuda::Buffer` registered until an encode after the
+last buffer using that memory drops, or until its own drop. Reuse a few buffers, and
+expect the `owner` given to `cuda::Buffer::from_raw` to live that long.
+
+An encode that ends the encoder also retires its input, since the driver may still be
+reading it. Copying or encoding that buffer again is an error, and its memory is never
+freed or reused, so its `owner` never drops, even once the encoder has. Don't touch the
+memory yourself either. An `owner` also never drops if the driver fails to unregister
+its memory.
+
+AV1, other pixel formats, other rate-control modes, and inputs that are not CUDA memory
+need the raw bindings in `sys`.
+
 Every enum in `sys::cuviddec` and `sys::nvcuvid`, such as `cudaVideoCodec`,
 `cudaVideoChromaFormat`, and `CUvideopacketflags`, is an integer newtype with an
 associated constant per value, not a Rust enum. Paths such as
@@ -22,7 +75,7 @@ test's mock, must set it. Code that decodes through the raw table can move to `d
 let mut decoder = Decoder::open(&cuda::open(0)?, &Config::new(Codec::H264))?;
 decoder.decode(access_unit, timestamp)?;
 while let Some(picture) = decoder.receive() {
-    let nv12 = picture.buffer.download()?; // or `session.register_buffer(picture.buffer)?`
+    let nv12 = picture.buffer.download()?; // or `encoder.encode(&picture.buffer, Force::None)?`
 }
 ```
 

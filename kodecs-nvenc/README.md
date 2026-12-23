@@ -10,29 +10,30 @@ This is a fork of [`nvidia-video-codec-sdk`](https://github.com/ViliamVadocz/nvi
 driver libraries at runtime (`libnvidia-encode` for NVENC, `libnvcuvid` for
 NVDEC). Builds need neither the CUDA toolkit nor the driver libraries.
 
-Call `Encoder::load` to validate NVENC before creating a CUDA context. Missing
-libraries and entry points, rejected loader calls, and drivers older than the
-vendored SDK are reported as `LoadError` values. The safe encoder facade never
-panics while loading its driver function table.
+```rust
+let cuda = cuda::open(0)?;
+let size = cuda::Size::new(1280, 720);
+let rate = Rate::Constant { bitrate: 3_000_000, buffer: 300_000 };
+let config = Config::new(Codec::H264(Profile::High), size, Framerate::new(30, 1), rate, Color::BT709);
+let mut encoder = Encoder::open(&cuda, &config)?;
+let mut input = cuda::Buffer::new(&cuda, size)?;
+input.upload(&nv12)?;
+let encoded = encoder.encode(&input, Force::None)?; // its `data`, and whether it is a `keyframe`
+```
 
-Driver loading is supported on Linux. Builds for other targets keep the API
-available and report unavailable drivers at runtime.
-
-The public encoder facade owns configuration and registered allocations, seals
-driver handles, and returns a submission that keeps input and output resources
-alive until synchronous completion. Raw SDK structs remain available under
-`sys`; APIs that accept their pointers are explicitly unsafe.
+`encode::Encoder` turns an 8-bit NV12 `cuda::Buffer` into H.264 or H.265 in one call,
+which returns once the GPU is done. Every keyframe carries its parameter sets, and
+there are no B pictures or lookahead, so no picture waits for a later one. A GPU that
+cannot do what `Config` asks says why, such as the smallest size it encodes.
 
 `decode::Decoder` takes H.264, H.265, and AV1 access units and returns 8-bit NV12
-pictures as `cuda::Buffer`s, in output order. They stay on the GPU:
-`Session::register_buffer` encodes one in place, and `Buffer::download` copies one
-out. NVDEC's parser reports no left or top cropping, so pictures keep those
-columns and rows.
+`cuda::Buffer`s, in output order. They stay on the GPU: `Encoder::encode` takes one
+without a copy, and `Buffer::download` copies one out. NVDEC's parser reports no left
+or top cropping, so pictures keep those columns and rows.
 
-Register external input once, then map it for each encode. Write to the
-allocation only while it is unmapped. If a mapping never unmaps, the
-registration refuses to map again and retains the allocation because the
-driver may still refer to it. A failed unregister also retains the allocation.
+Both return an error, never panic, on a host without the driver. Only Linux loads it;
+builds for other targets keep the API and report it missing. `sys` and `cuvid` have the
+raw bindings, for what the two do not cover.
 
 The `sys` bindings are generated with bindgen from the vendored headers
 (`src/sys/headers/`) by `src/sys/linux_sys/bindgen.sh`, which downloads the
@@ -65,8 +66,8 @@ were checked against `moq-video`'s consumers:
   See NVIDIA's
   [opaque decode output guide](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/nvdec-video-decoder-api-prog-guide/index.html).
 - The [removed legacy presets and rate-control modes](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/deprecation-notices/index.html)
-  do not affect the encoder's P1/P4/P7 presets with CBR. It does not request
-  byte-based slices or use the deprecated video-source APIs.
+  do not affect the encoder's P1 to P7 presets with CBR and VBR. It does not
+  request byte-based slices or use the deprecated video-source APIs.
 
 No SDK header update is needed for those current consumers. An API 13.1
 upgrade would raise the minimum driver requirement; NVIDIA documents driver

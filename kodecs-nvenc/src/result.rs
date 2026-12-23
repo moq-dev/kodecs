@@ -2,13 +2,8 @@
 //! [`NVENCSTATUS`](crate::sys::nvEncodeAPI::NVENCSTATUS) to provide ergonomic
 //! error handling.
 
-use std::{
-	error::Error,
-	ffi::{c_char, CStr},
-	fmt,
-};
+use std::{error::Error, fmt};
 
-use super::encoder::Encoder;
 use crate::sys::nvEncodeAPI::NVENCSTATUS;
 
 /// Wrapper enum around [`NVENCSTATUS`].
@@ -134,6 +129,12 @@ impl EncodeError {
 		}
 	}
 
+	/// Attach what the driver says of the error, if it is known.
+	pub(crate) fn with_string(mut self, string: Option<String>) -> Self {
+		self.string = self.string.or(string);
+		self
+	}
+
 	/// Attach a cleanup failure without replacing the primary error.
 	pub(crate) fn with_cleanup(mut self, cleanup: Self) -> Self {
 		self.cleanup = Some(Box::new(cleanup));
@@ -181,7 +182,7 @@ impl Error for EncodeError {
 macro_rules! statuses {
 	($($code:ident => $kind:ident),+ $(,)?) => {
 		impl StatusExt for NVENCSTATUS {
-			fn result_without_string(self) -> Result<(), EncodeError> {
+			fn result(self) -> Result<(), EncodeError> {
 				match self {
 					Self::NV_ENC_SUCCESS => Ok(()),
 					$(Self::$code => Err(EncodeError::new(ErrorKind::$kind, None)),)+
@@ -221,56 +222,7 @@ statuses!(
 	NV_ENC_ERR_NEED_MORE_OUTPUT => NeedMoreOutput,
 );
 
-pub(super) trait StatusExt: Sized {
-	fn result_without_string(self) -> Result<(), EncodeError>;
-
-	fn result(self, encoder: &Encoder) -> Result<(), EncodeError> {
-		self.result_without_string().map_err(|mut err| {
-			err.string = match err.kind {
-				// Avoid getting the string if it is not needed, or already set for an unknown status.
-				ErrorKind::LockBusy | ErrorKind::EncoderBusy | ErrorKind::NeedMoreInput | ErrorKind::OutOfMemory => {
-					None
-				}
-				_ if err.string.is_some() => err.string.take(),
-				// Otherwise allocate an owned `String` with the error.
-				_ => unsafe { last_error_string((encoder.api.get_last_error_string)(encoder.ptr)) },
-			}
-			.filter(|s| !s.is_empty());
-			err
-		})
-	}
-}
-
-/// Copy the driver's last error message; the driver has none for an encoder it
-/// cannot describe, and answers with a null pointer.
-///
-/// # Safety
-///
-/// A non-null `ptr` must point at a NUL-terminated string that outlives the call.
-unsafe fn last_error_string(ptr: *const c_char) -> Option<String> {
-	if ptr.is_null() {
-		return None;
-	}
-	Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
-}
-
-#[cfg(test)]
-mod tests {
-	use std::ffi::CString;
-
-	use super::*;
-
-	#[test]
-	fn missing_error_string_is_none() {
-		assert_eq!(unsafe { last_error_string(std::ptr::null()) }, None);
-	}
-
-	#[test]
-	fn error_string_is_copied() {
-		let message = CString::new("EncodeAPI Internal Error.").unwrap();
-		assert_eq!(
-			unsafe { last_error_string(message.as_ptr()) }.as_deref(),
-			Some("EncodeAPI Internal Error.")
-		);
-	}
+/// The driver's status as a `Result`, without the reason only an open session can give.
+pub(crate) trait StatusExt {
+	fn result(self) -> Result<(), EncodeError>;
 }

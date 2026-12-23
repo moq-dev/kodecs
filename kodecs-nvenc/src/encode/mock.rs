@@ -1,0 +1,294 @@
+//! A scripted NVENC function table, so the encoder's driver calls run without an NVIDIA driver. It
+//! panics, which aborts, when the encoder breaks a rule the real driver may not report.
+
+use std::{
+	cell::RefCell,
+	collections::BTreeMap,
+	ffi::{c_char, c_int, c_void, CStr},
+	ptr,
+};
+
+use super::api::EncodeAPI;
+use crate::sys::nvEncodeAPI::{
+	GUID, NVENCSTATUS, NV_ENC_CAPS, NV_ENC_CAPS_PARAM, NV_ENC_CONFIG, NV_ENC_CREATE_BITSTREAM_BUFFER,
+	NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_PTR, NV_ENC_LOCK_BITSTREAM, NV_ENC_MAP_INPUT_RESOURCE,
+	NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OUTPUT_PTR, NV_ENC_PIC_FLAGS, NV_ENC_PIC_PARAMS, NV_ENC_PIC_TYPE,
+	NV_ENC_PRESET_CONFIG, NV_ENC_RECONFIGURE_PARAMS, NV_ENC_REGISTERED_PTR, NV_ENC_REGISTER_RESOURCE,
+	NV_ENC_TUNING_INFO,
+};
+
+/// What the scripted driver answers, and what it saw.
+pub(super) struct Driver {
+	/// Driver calls in order, such as `"encode"`, `"eos"`, or `"destroy_output"`.
+	pub(super) calls: Vec<&'static str>,
+	/// The next calls to fail, by name.
+	pub(super) fail: Vec<(&'static str, NVENCSTATUS)>,
+	/// Whether a failed open leaves a session behind.
+	pub(super) partial_open: bool,
+	/// What capability queries return, 0 unless listed.
+	pub(super) caps: Vec<(NV_ENC_CAPS, c_int)>,
+	/// The codecs those queries named.
+	pub(super) queried: Vec<GUID>,
+	/// The session's parameters and settings, as opened and as each reconfigure changed them.
+	pub(super) settings: Vec<(NV_ENC_INITIALIZE_PARAMS, NV_ENC_CONFIG)>,
+	/// The address, width, height, and pitch of each registered input, and whether it is mapped.
+	pub(super) inputs: BTreeMap<usize, (Registered, bool)>,
+	/// The flags of each picture.
+	pub(super) flags: Vec<u32>,
+	/// What an output lock returns: the bytes, none for a null address, and the picture type.
+	pub(super) picture: (Option<Vec<u8>>, NV_ENC_PIC_TYPE),
+	handles: usize,
+}
+
+/// An input's address, width, height, and pitch.
+pub(super) type Registered = (u64, u32, u32, u32);
+
+impl Default for Driver {
+	fn default() -> Self {
+		Self {
+			calls: Vec::new(),
+			fail: Vec::new(),
+			partial_open: false,
+			caps: Vec::new(),
+			queried: Vec::new(),
+			settings: Vec::new(),
+			inputs: BTreeMap::new(),
+			flags: Vec::new(),
+			picture: (Some(vec![1, 2, 3]), NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P),
+			handles: 0,
+		}
+	}
+}
+
+thread_local! {
+	static DRIVER: RefCell<Driver> = RefCell::default();
+}
+
+/// Read or script the current thread's driver.
+pub(super) fn driver<R>(f: impl FnOnce(&mut Driver) -> R) -> R {
+	DRIVER.with_borrow_mut(f)
+}
+
+/// Take the calls made since the last time.
+pub(super) fn calls() -> Vec<&'static str> {
+	driver(|driver| std::mem::take(&mut driver.calls))
+}
+
+impl Driver {
+	/// Record a call, and answer it.
+	fn call(&mut self, name: &'static str) -> NVENCSTATUS {
+		self.calls.push(name);
+		match self.fail.iter().position(|(call, _)| *call == name) {
+			Some(index) => self.fail.remove(index).1,
+			None => NVENCSTATUS::NV_ENC_SUCCESS,
+		}
+	}
+
+	/// A handle unlike any other, which nothing dereferences.
+	fn handle(&mut self) -> *mut c_void {
+		self.handles += 1;
+		ptr::without_provenance_mut(self.handles)
+	}
+}
+
+const OK: NVENCSTATUS = NVENCSTATUS::NV_ENC_SUCCESS;
+
+unsafe extern "C" fn open(_: *mut NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, session: *mut *mut c_void) -> NVENCSTATUS {
+	driver(|driver| {
+		let status = driver.call("open");
+		if status == OK || driver.partial_open {
+			// SAFETY: the encoder passes a valid pointer.
+			unsafe { *session = driver.handle() };
+		}
+		status
+	})
+}
+
+unsafe extern "C" fn initialize(_: *mut c_void, params: *mut NV_ENC_INITIALIZE_PARAMS) -> NVENCSTATUS {
+	// SAFETY: the encoder passes valid parameters pointing at live settings.
+	let settings = unsafe { (*params, *(*params).encodeConfig) };
+	driver(|driver| {
+		driver.settings.push(settings);
+		driver.call("initialize")
+	})
+}
+
+unsafe extern "C" fn reconfigure(_: *mut c_void, params: *mut NV_ENC_RECONFIGURE_PARAMS) -> NVENCSTATUS {
+	// SAFETY: the encoder passes valid parameters pointing at live settings.
+	let (params, settings) = unsafe { (&*params, *(*params).reInitEncodeParams.encodeConfig) };
+	assert_eq!((params.resetEncoder(), params.forceIDR()), (0, 0));
+	driver(|driver| {
+		driver.settings.push((params.reInitEncodeParams, settings));
+		driver.call("reconfigure")
+	})
+}
+
+unsafe extern "C" fn destroy_encoder(_: *mut c_void) -> NVENCSTATUS {
+	driver(|driver| driver.call("destroy_encoder"))
+}
+
+unsafe extern "C" fn caps(
+	_: *mut c_void,
+	codec: GUID,
+	params: *mut NV_ENC_CAPS_PARAM,
+	value: *mut c_int,
+) -> NVENCSTATUS {
+	driver(|driver| {
+		driver.queried.push(codec);
+		// SAFETY: the encoder passes valid pointers.
+		unsafe {
+			let cap = (*params).capsToQuery;
+			*value = driver
+				.caps
+				.iter()
+				.find(|(known, _)| *known == cap)
+				.map_or(0, |(_, value)| *value);
+		}
+		driver.call("caps")
+	})
+}
+
+/// A preset that holds pictures, as NVIDIA's high-quality ones do.
+unsafe extern "C" fn preset(
+	_: *mut c_void,
+	_: GUID,
+	_: GUID,
+	_: NV_ENC_TUNING_INFO,
+	params: *mut NV_ENC_PRESET_CONFIG,
+) -> NVENCSTATUS {
+	// SAFETY: the encoder passes valid parameters.
+	let config = unsafe { &mut (*params).presetCfg };
+	config.frameIntervalP = 3;
+	config.rcParams.set_enableLookahead(1);
+	config.rcParams.set_enableExtLookahead(1);
+	driver(|driver| driver.call("preset"))
+}
+
+unsafe extern "C" fn create_output(_: *mut c_void, params: *mut NV_ENC_CREATE_BITSTREAM_BUFFER) -> NVENCSTATUS {
+	driver(|driver| {
+		// SAFETY: the encoder passes valid parameters.
+		unsafe { (*params).bitstreamBuffer = driver.handle() };
+		driver.call("create_output")
+	})
+}
+
+unsafe extern "C" fn destroy_output(_: *mut c_void, _: NV_ENC_OUTPUT_PTR) -> NVENCSTATUS {
+	driver(|driver| driver.call("destroy_output"))
+}
+
+unsafe extern "C" fn lock_output(_: *mut c_void, params: *mut NV_ENC_LOCK_BITSTREAM) -> NVENCSTATUS {
+	driver(|driver| {
+		let (data, picture_type) = &mut driver.picture;
+		// SAFETY: the encoder passes valid parameters.
+		let params = unsafe { &mut *params };
+		params.pictureType = *picture_type;
+		(params.bitstreamBufferPtr, params.bitstreamSizeInBytes) = match data {
+			Some(data) if data.is_empty() => (ptr::null_mut(), 0),
+			Some(data) => (data.as_mut_ptr().cast(), data.len() as u32),
+			None => (ptr::null_mut(), 3),
+		};
+		driver.call("lock")
+	})
+}
+
+unsafe extern "C" fn unlock_output(_: *mut c_void, _: NV_ENC_OUTPUT_PTR) -> NVENCSTATUS {
+	driver(|driver| driver.call("unlock"))
+}
+
+unsafe extern "C" fn register(_: *mut c_void, params: *mut NV_ENC_REGISTER_RESOURCE) -> NVENCSTATUS {
+	driver(|driver| {
+		let status = driver.call("register");
+		if status == OK {
+			// SAFETY: the encoder passes valid parameters.
+			let params = unsafe { &mut *params };
+			let address = params.resourceToRegister.addr() as u64;
+			params.registeredResource = driver.handle();
+			driver.inputs.insert(
+				params.registeredResource.addr(),
+				((address, params.width, params.height, params.pitch), false),
+			);
+		}
+		status
+	})
+}
+
+unsafe extern "C" fn unregister(_: *mut c_void, registered: NV_ENC_REGISTERED_PTR) -> NVENCSTATUS {
+	driver(|driver| {
+		let status = driver.call("unregister");
+		if status == OK {
+			let input = driver.inputs.remove(&registered.addr());
+			assert!(matches!(input, Some((_, false))), "unregistered {input:?}");
+		}
+		status
+	})
+}
+
+/// Maps an input to its own registration's handle.
+unsafe extern "C" fn map(_: *mut c_void, params: *mut NV_ENC_MAP_INPUT_RESOURCE) -> NVENCSTATUS {
+	driver(|driver| {
+		let status = driver.call("map");
+		if status == OK {
+			// SAFETY: the encoder passes valid parameters.
+			let params = unsafe { &mut *params };
+			let input = driver.inputs.get_mut(&params.registeredResource.addr());
+			let (_, mapped) = input.expect("mapped an input that is not registered");
+			assert!(!std::mem::replace(mapped, true), "mapped an input twice");
+			params.mappedResource = params.registeredResource;
+		}
+		status
+	})
+}
+
+unsafe extern "C" fn unmap(_: *mut c_void, mapped: NV_ENC_INPUT_PTR) -> NVENCSTATUS {
+	driver(|driver| {
+		let status = driver.call("unmap");
+		if status == OK {
+			driver
+				.inputs
+				.get_mut(&mapped.addr())
+				.expect("unmapped an unknown input")
+				.1 = false;
+		}
+		status
+	})
+}
+
+unsafe extern "C" fn encode(_: *mut c_void, params: *mut NV_ENC_PIC_PARAMS) -> NVENCSTATUS {
+	// SAFETY: the encoder passes valid parameters.
+	let params = unsafe { &*params };
+	driver(|driver| {
+		if params.encodePicFlags & NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_EOS.0 != 0 {
+			return driver.call("eos");
+		}
+		let ((_, _, _, pitch), mapped) = driver.inputs[&params.inputBuffer.addr()];
+		assert!(mapped, "encoded an input that is not mapped");
+		assert_eq!(params.inputPitch, pitch);
+		driver.flags.push(params.encodePicFlags);
+		driver.call("encode")
+	})
+}
+
+pub(super) const MESSAGE: &CStr = c"the driver's reason";
+
+unsafe extern "C" fn last_error(_: *mut c_void) -> *const c_char {
+	MESSAGE.as_ptr()
+}
+
+pub(super) static API: EncodeAPI = EncodeAPI {
+	open_encode_session_ex: open,
+	initialize_encoder: initialize,
+	reconfigure_encoder: reconfigure,
+	destroy_encoder,
+	get_encode_caps: caps,
+	get_encode_preset_config_ex: preset,
+	create_bitstream_buffer: create_output,
+	destroy_bitstream_buffer: destroy_output,
+	lock_bitstream: lock_output,
+	unlock_bitstream: unlock_output,
+	map_input_resource: map,
+	unmap_input_resource: unmap,
+	register_resource: register,
+	unregister_resource: unregister,
+	encode_picture: encode,
+	get_last_error_string: last_error,
+};

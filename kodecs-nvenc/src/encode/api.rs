@@ -3,16 +3,14 @@
 use core::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 
-use super::result::StatusExt;
 use crate::sys::nvEncodeAPI::{
 	GUID, NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, NVENCSTATUS, NV_ENCODE_API_FUNCTION_LIST,
-	NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_CAPS_PARAM, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_INPUT_BUFFER,
-	NV_ENC_INITIALIZE_PARAMS, NV_ENC_INPUT_PTR, NV_ENC_LOCK_BITSTREAM, NV_ENC_LOCK_INPUT_BUFFER,
-	NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OUTPUT_PTR, NV_ENC_PIC_PARAMS,
-	NV_ENC_PRESET_CONFIG, NV_ENC_RECONFIGURE_PARAMS, NV_ENC_REGISTERED_PTR, NV_ENC_REGISTER_RESOURCE,
-	NV_ENC_TUNING_INFO,
+	NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_CAPS_PARAM, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_INITIALIZE_PARAMS,
+	NV_ENC_INPUT_PTR, NV_ENC_LOCK_BITSTREAM, NV_ENC_MAP_INPUT_RESOURCE, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
+	NV_ENC_OUTPUT_PTR, NV_ENC_PIC_PARAMS, NV_ENC_PRESET_CONFIG, NV_ENC_RECONFIGURE_PARAMS, NV_ENC_REGISTERED_PTR,
+	NV_ENC_REGISTER_RESOURCE, NV_ENC_TUNING_INFO,
 };
-use crate::{loader, LoadError};
+use crate::{loader, result::StatusExt, LoadError};
 
 #[cfg(target_os = "linux")]
 const CANDIDATES: &[&str] = &["libnvidia-encode.so.1", "libnvidia-encode.so"];
@@ -24,15 +22,11 @@ type GetEncodeCaps = unsafe extern "C" fn(*mut c_void, GUID, *mut NV_ENC_CAPS_PA
 type GetEncodePresetConfigEx =
 	unsafe extern "C" fn(*mut c_void, GUID, GUID, NV_ENC_TUNING_INFO, *mut NV_ENC_PRESET_CONFIG) -> NVENCSTATUS;
 type InitializeEncoder = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_INITIALIZE_PARAMS) -> NVENCSTATUS;
-type CreateInputBuffer = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_CREATE_INPUT_BUFFER) -> NVENCSTATUS;
-type DestroyInputBuffer = unsafe extern "C" fn(*mut c_void, NV_ENC_INPUT_PTR) -> NVENCSTATUS;
 type CreateBitstreamBuffer = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_CREATE_BITSTREAM_BUFFER) -> NVENCSTATUS;
 type DestroyBitstreamBuffer = unsafe extern "C" fn(*mut c_void, NV_ENC_OUTPUT_PTR) -> NVENCSTATUS;
 type EncodePicture = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_PIC_PARAMS) -> NVENCSTATUS;
 type LockBitstream = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_LOCK_BITSTREAM) -> NVENCSTATUS;
 type UnlockBitstream = unsafe extern "C" fn(*mut c_void, NV_ENC_OUTPUT_PTR) -> NVENCSTATUS;
-type LockInputBuffer = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_LOCK_INPUT_BUFFER) -> NVENCSTATUS;
-type UnlockInputBuffer = unsafe extern "C" fn(*mut c_void, NV_ENC_INPUT_PTR) -> NVENCSTATUS;
 type MapInputResource = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_MAP_INPUT_RESOURCE) -> NVENCSTATUS;
 type UnmapInputResource = unsafe extern "C" fn(*mut c_void, NV_ENC_INPUT_PTR) -> NVENCSTATUS;
 type DestroyEncoder = unsafe extern "C" fn(encoder: *mut c_void) -> NVENCSTATUS;
@@ -79,14 +73,6 @@ pub(crate) struct EncodeAPI {
 	pub get_encode_caps: GetEncodeCaps,
 	#[doc(alias = "NvEncGetEncodePresetConfigEx")]
 	pub get_encode_preset_config_ex: GetEncodePresetConfigEx,
-	#[doc(alias = "NvEncCreateInputBuffer")]
-	pub create_input_buffer: CreateInputBuffer,
-	#[doc(alias = "NvEncDestroyInputBuffer")]
-	pub destroy_input_buffer: DestroyInputBuffer,
-	#[doc(alias = "NvLockInputBuffer")]
-	pub lock_input_buffer: LockInputBuffer,
-	#[doc(alias = "NvUnlockInputBuffer")]
-	pub unlock_input_buffer: UnlockInputBuffer,
 	#[doc(alias = "NvEncCreateBitstreamBuffer")]
 	pub create_bitstream_buffer: CreateBitstreamBuffer,
 	#[doc(alias = "NvEncDestroyBitstreamBuffer")]
@@ -120,7 +106,7 @@ impl EncodeAPI {
 	fn load_with(entry_points: Result<EntryPoints, LoadError>) -> Result<Self, LoadError> {
 		let entry_points = entry_points?;
 		let mut version = 0;
-		unsafe { (entry_points.get_max_version)(&mut version) }.result_without_string()?;
+		unsafe { (entry_points.get_max_version)(&mut version) }.result()?;
 		let supported = (version >> 4, version & 0b1111);
 		let required = (NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION);
 		if supported < required {
@@ -136,7 +122,7 @@ impl EncodeAPI {
 			version: NV_ENCODE_API_FUNCTION_LIST_VER,
 			..Default::default()
 		};
-		unsafe { (entry_points.create_instance)(&mut function_list) }.result_without_string()?;
+		unsafe { (entry_points.create_instance)(&mut function_list) }.result()?;
 
 		Self::from_function_list(function_list)
 	}
@@ -159,10 +145,6 @@ impl EncodeAPI {
 
 			get_encode_caps: required!(nvEncGetEncodeCaps),
 			get_encode_preset_config_ex: required!(nvEncGetEncodePresetConfigEx),
-			create_input_buffer: required!(nvEncCreateInputBuffer),
-			destroy_input_buffer: required!(nvEncDestroyInputBuffer),
-			lock_input_buffer: required!(nvEncLockInputBuffer),
-			unlock_input_buffer: required!(nvEncUnlockInputBuffer),
 			create_bitstream_buffer: required!(nvEncCreateBitstreamBuffer),
 			destroy_bitstream_buffer: required!(nvEncDestroyBitstreamBuffer),
 			lock_bitstream: required!(nvEncLockBitstream),

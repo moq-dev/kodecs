@@ -13,17 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pictures in output order, each with its own access unit's tag, and keeps every picture across a
   size change. It scales and deinterlaces as it decodes.
 - `decode::Pool` keeps idle hardware decoders for the next stream to reuse.
-- `cuda::Buffer`, NV12 memory on the GPU, with `Session::register_buffer` to encode from it without a
-  copy, and `cuda::open`, which returns an error without the CUDA driver instead of panicking.
-- `Encoder::caps` queries what the driver supports for a codec before a session starts, such as its
-  smallest picture.
+- `cuda::Buffer`, NV12 memory on the GPU, with `upload` and `download` to copy a picture in and out,
+  and `cuda::open`, which returns an error without the CUDA driver instead of panicking.
 - `cuvid::Api::reconfigure_decoder`, for `cuvidReconfigureDecoder`.
 
 ### Changed
 
+- **Breaking:** `encode::Encoder` replaces the `safe` module. It opens from plain options, encodes a
+  `cuda::Buffer` in one safe call, and refuses a picture the GPU cannot encode by its limit, such as
+  `Error::BelowMinimum`. See [MIGRATE.md](MIGRATE.md).
 - **Breaking:** `cuvid::Api` has a new field, `reconfigure_decoder`, which code that builds one must
   set.
-
 - **Breaking:** every `sys::cuviddec` and `sys::nvcuvid` enum, such as `cudaVideoCodec`, is an
   integer newtype, so a value newer than the headers, such as the codec in a `CUVIDEOFORMAT` the
   parser fills, is no longer undefined behavior. See [MIGRATE.md](MIGRATE.md).

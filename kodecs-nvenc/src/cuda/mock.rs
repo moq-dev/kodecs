@@ -11,7 +11,7 @@ use std::{
 
 use cudarc::driver::sys::{CUcontext, CUmemorytype, CUstream, CUDA_MEMCPY2D};
 
-use super::{lock, Buffer, Device, Error, Memory as Owned, Raw, Size};
+use super::{lock, Buffer, Device, Error, Raw, Size};
 use crate::cuvid::Status;
 
 /// The context every mock device has unless [`Mock::other`] gives it another.
@@ -96,13 +96,7 @@ impl Mock {
 		let address = self.hold(bytes);
 		let raw = Raw { address, size, pitch };
 		raw.check().unwrap();
-		Buffer {
-			device: self.shared(),
-			address,
-			size,
-			pitch,
-			_memory: Owned::External(Box::new(Owner(self.clone(), address))),
-		}
+		Buffer::external(self.shared(), raw, Owner(self.clone(), address))
 	}
 
 	fn call(&self, name: &'static str) -> Result<(), Error> {
@@ -174,7 +168,11 @@ impl Device for Mock {
 		}
 		// From the first row's start to the last one's end.
 		let span = |pitch: usize| (copy.Height - 1) * pitch + copy.WidthInBytes;
-		let source = memory.bytes(copy.srcDevice, span(copy.srcPitch)).to_vec();
+		let source = match copy.srcMemoryType {
+			CUmemorytype::CU_MEMORYTYPE_DEVICE => memory.bytes(copy.srcDevice, span(copy.srcPitch)).to_vec(),
+			// SAFETY: the caller passes initialized host memory for every row.
+			_ => unsafe { std::slice::from_raw_parts(copy.srcHost.cast(), span(copy.srcPitch)) }.to_vec(),
+		};
 		let target = match copy.dstMemoryType {
 			CUmemorytype::CU_MEMORYTYPE_DEVICE => memory.bytes(copy.dstDevice, span(copy.dstPitch)),
 			// SAFETY: the caller passes initialized host memory for every row, and nothing else uses

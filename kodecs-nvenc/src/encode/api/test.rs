@@ -38,10 +38,6 @@ fn complete_function_list() -> NV_ENCODE_API_FUNCTION_LIST {
 		nvEncDestroyEncoder,
 		nvEncGetEncodeCaps,
 		nvEncGetEncodePresetConfigEx,
-		nvEncCreateInputBuffer,
-		nvEncDestroyInputBuffer,
-		nvEncLockInputBuffer,
-		nvEncUnlockInputBuffer,
 		nvEncCreateBitstreamBuffer,
 		nvEncDestroyBitstreamBuffer,
 		nvEncLockBitstream,
@@ -139,7 +135,7 @@ fn unknown_driver_status_is_an_error() {
 	let api = EncodeAPI::from_function_list(functions).unwrap();
 	// SAFETY: this table entry is the stub above, which ignores its argument.
 	let status = unsafe { (api.destroy_encoder)(std::ptr::null_mut()) };
-	let error = status.result_without_string().unwrap_err();
+	let error = status.result().unwrap_err();
 	assert_eq!(error.kind(), crate::ErrorKind::Generic);
 	assert_eq!(error.string(), Some("unknown NVENC status 27"));
 }

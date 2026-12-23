@@ -1,9 +1,6 @@
 //! NVDEC against independent decoders: `just nvidia` runs these on an NVIDIA GPU.
 
-use std::{
-	num::NonZeroUsize,
-	sync::{Arc, Mutex},
-};
+use std::{num::NonZeroUsize, sync::Mutex};
 
 use kodecs_h264_harness::{
 	access_units,
@@ -15,11 +12,7 @@ use kodecs_h264_harness::{
 use kodecs_nvenc::{
 	cuda::{self, Size},
 	decode::{Codec, Config, Decoder, Deinterlace, Error, Picture, Pool},
-	sys::nvEncodeAPI::{
-		NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_QP,
-		NV_ENC_TUNING_INFO,
-	},
-	EncodePictureParams, Encoder, EncoderInitParams,
+	encode::{self, Color, Encoder, Force, Framerate, Profile, Qp, Rate},
 };
 
 /// The conformance streams NVDEC does not decode bit-exact: this one crops the left and top, which the
@@ -371,39 +364,20 @@ fn decoded_pictures_encode_without_a_copy() {
 	assert_eq!(pictures.len(), 30);
 	let scaled: Vec<_> = pictures.iter().map(i420).collect();
 
-	let cuda = cuda::open(0).unwrap();
-	let encoder = Encoder::initialize_with_cuda(Arc::clone(&cuda)).unwrap();
-	let (codec, preset) = (NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID);
-	let tuning = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOW_LATENCY;
-	let mut settings = encoder.get_preset_config(codec, preset, tuning).unwrap().presetCfg;
-	settings.frameIntervalP = 1;
-	settings.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CONSTQP;
-	settings.rcParams.constQP = NV_ENC_QP {
-		qpInterP: 10,
-		qpInterB: 10,
-		qpIntra: 10,
+	let rate = Rate::Constant {
+		bitrate: 100_000_000,
+		buffer: 100_000_000,
 	};
-	let mut init = EncoderInitParams::new(codec, size.width, size.height);
-	init.preset_guid(preset)
-		.tuning_info(tuning)
-		.enable_picture_type_decision();
-	// SAFETY: the preset config holds no borrowed extension pointers.
-	unsafe { init.encode_config(settings) };
-	let mut session = encoder
-		.start_session(NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12, init)
-		.unwrap();
-
-	let mut output = session.create_output_bitstream().unwrap();
+	let codec = encode::Codec::H264(Profile::High);
+	let mut config = encode::Config::new(codec, size, Framerate::new(30, 1), rate, Color::BT601);
+	config.qp = Qp {
+		min: Some(10),
+		max: Some(10),
+	};
+	let mut encoder = Encoder::open(&cuda::open(0).unwrap(), &config).unwrap();
 	let mut stream = Vec::new();
 	for picture in pictures {
-		let mut input = session.register_buffer(picture.buffer).unwrap();
-		let submission = session
-			.encode_picture(input.map().unwrap(), output, EncodePictureParams::default())
-			.unwrap()
-			.unwrap();
-		let (data, _, _, bitstream) = submission.finish().unwrap();
-		stream.extend(data);
-		output = bitstream;
+		stream.extend(encoder.encode(&picture.buffer, Force::None).unwrap().data);
 	}
 	let encoded = software(&stream);
 	assert_eq!(encoded.len(), scaled.len());
