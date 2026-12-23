@@ -1,7 +1,7 @@
 //! Inter prediction: motion vectors from their predictors and differences (8.4.1), direct
 //! prediction (8.4.1.2), and the weighted samples of one or two references (8.4.2).
 
-use super::{Around, Motion, Shape, Slice, Weighting, blk_index, part8, same};
+use super::{Around, Motion, Shape, Slice, Weighting, blk_index, fill, part8, same};
 use crate::decode::macroblock::{Kind, Mb, sub_partitions};
 use crate::decode::mc::{self, Block, PAD, Plane, Write};
 use crate::decode::picture::{self, Picture};
@@ -138,15 +138,14 @@ fn inferred(table: &WeightTable) -> Weight {
 impl<'a> Slice<'a> {
 	/// An inter macroblock: each partition's motion vectors and prediction, then the luma
 	/// residual (8.4), leaving its motion in `motion`.
-	pub(super) fn inter(&mut self, around: &Around, mb: &Mb, motion: &mut Motion) -> Result<(), Error> {
-		let addr = around.addr;
+	pub(super) fn inter(&mut self, around: &Around, mb: &Mb, coded: u32, motion: &mut Motion) -> Result<(), Error> {
 		let mut spatial = None;
 		let refs = |i: usize| [mb.ref_idx[0][i], mb.ref_idx[1][i]];
 		let mvd = |i: usize, s: usize| [mb.mvd[0][i][s], mb.mvd[1][i][s]];
 		match mb.kind {
 			Kind::Direct => {
 				self.direct(around, motion, 0..4, &mut spatial)?;
-				self.predict_direct(addr, motion, [true; 4])?;
+				self.predict_direct(around, motion, [true; 4])?;
 			}
 			Kind::Inter16x16 => {
 				self.partition(
@@ -177,7 +176,7 @@ impl<'a> Slice<'a> {
 						self.direct(around, motion, i..i + 1, &mut spatial)?;
 						let mut blocks = [false; 4];
 						blocks[i] = true;
-						self.predict_direct(addr, motion, blocks)?;
+						self.predict_direct(around, motion, blocks)?;
 						continue;
 					}
 					let (bx, by) = (2 * (i % 2), 2 * (i / 2));
@@ -194,7 +193,7 @@ impl<'a> Slice<'a> {
 				}
 			}
 		}
-		self.inter_residual(addr, mb)
+		self.inter_residual(around, mb, coded)
 	}
 
 	/// One partition of `(x, y, w, h)` 4x4 blocks predicting from the lists in `pred` with
@@ -205,7 +204,7 @@ impl<'a> Slice<'a> {
 		&mut self,
 		around: &Around,
 		motion: &mut Motion,
-		(x, y, w, h): (usize, usize, usize, usize),
+		geometry @ (x, y, w, h): (usize, usize, usize, usize),
 		pred: u8,
 		refs: [u8; 2],
 		mvd: [[i32; 2]; 2],
@@ -218,26 +217,40 @@ impl<'a> Slice<'a> {
 				continue;
 			}
 			let r = refs[l] as i8;
-			let mvp = predictor(self.near(around, motion, l, x, y, w), r, shape);
-			let v = self.check_mv([i32::from(mvp[0]) + mvd[l][0], i32::from(mvp[1]) + mvd[l][1]])?;
 			ref_idx[l] = r;
-			mv[l] = v;
-			// Lengths the compiler knows: a partition is too small for general fills.
-			for row in &mut motion.mv[l].as_chunks_mut::<4>().0[y..y + h] {
-				match w {
-					4 => *row = [v; 4],
-					2 => row[x..x + 2].copy_from_slice(&[v; 2]),
-					_ => row[x] = v,
+			mv[l] = self.vector(around, motion, l, (x, y, w), r, mvd[l], shape)?;
+			fill(&mut motion.mv[l], geometry, mv[l]);
+			let indices = &mut motion.ref_idx[l];
+			let b8 = part8(x, y);
+			match (w, h) {
+				(4, 4) => *indices = [r; 4],
+				(4, _) => indices.as_chunks_mut::<2>().0[b8 / 2 % 2] = [r; 2],
+				(_, 4) => {
+					indices[b8 % 4] = r;
+					indices[(b8 + 2) % 4] = r;
 				}
-			}
-			for row in &mut motion.ref_idx[l].as_chunks_mut::<2>().0[y / 2..(y + h).div_ceil(2)] {
-				match w {
-					4 => *row = [r; 2],
-					_ => row[x / 2] = r,
-				}
+				_ => indices[b8 % 4] = r,
 			}
 		}
-		self.predict(around.addr, x, y, w, h, ref_idx, mv)
+		self.predict(around, geometry, ref_idx, mv)
+	}
+
+	/// The list `l` motion vector of the partition `w` 4x4 blocks wide at (`x`, `y`), with reference index
+	/// `r` and vector difference `mvd` (8.4.1).
+	#[expect(clippy::too_many_arguments, reason = "a partition's geometry and syntax")]
+	#[inline(never)]
+	fn vector(
+		&self,
+		around: &Around,
+		motion: &Motion,
+		l: usize,
+		(x, y, w): (usize, usize, usize),
+		r: i8,
+		mvd: [i32; 2],
+		shape: Shape,
+	) -> Result<[i16; 2], Error> {
+		let mvp = predictor(self.near(around, motion, l, x, y, w), r, shape);
+		self.check_mv([i32::from(mvp[0]) + mvd[0], i32::from(mvp[1]) + mvd[1]])
 	}
 
 	/// The list `l` motion of the partition `w` 4x4 blocks wide at (`x`, `y`)'s neighbours A, B, and C, or
@@ -424,23 +437,23 @@ impl<'a> Slice<'a> {
 
 	/// Predicts the direct 8x8 blocks of `blocks` from their motion: whole, under
 	/// `direct_8x8_inference_flag`, where every 4x4 block shares it, or block by block.
-	pub(super) fn predict_direct(&mut self, addr: usize, motion: &Motion, blocks: [bool; 4]) -> Result<(), Error> {
+	pub(super) fn predict_direct(&mut self, around: &Around, motion: &Motion, blocks: [bool; 4]) -> Result<(), Error> {
 		// One motion throughout, as spatial direct prediction mostly gives, predicts as one
 		// block: interpolation works sample by sample, whatever the block's size.
 		if blocks == [true; 4] && motion.ref_idx.iter().all(same) && motion.mv.iter().all(same) {
 			let ref_idx = [motion.ref_idx[0][0], motion.ref_idx[1][0]];
-			return self.predict(addr, 0, 0, 4, 4, ref_idx, [motion.mv[0][0], motion.mv[1][0]]);
+			return self.predict(around, (0, 0, 4, 4), ref_idx, [motion.mv[0][0], motion.mv[1][0]]);
 		}
 		for b8 in (0..4).filter(|&b8| blocks[b8]) {
 			let (bx, by) = (2 * (b8 % 2), 2 * (b8 / 2));
 			let ref_idx = [motion.ref_idx[0][b8], motion.ref_idx[1][b8]];
 			if self.direct_8x8 {
 				let at = bx + 4 * by;
-				self.predict(addr, bx, by, 2, 2, ref_idx, [motion.mv[0][at], motion.mv[1][at]])?;
+				self.predict(around, (bx, by, 2, 2), ref_idx, [motion.mv[0][at], motion.mv[1][at]])?;
 			} else {
 				for (x, y) in [(bx, by), (bx + 1, by), (bx, by + 1), (bx + 1, by + 1)] {
 					let at = x + 4 * y;
-					self.predict(addr, x, y, 1, 1, ref_idx, [motion.mv[0][at], motion.mv[1][at]])?;
+					self.predict(around, (x, y, 1, 1), ref_idx, [motion.mv[0][at], motion.mv[1][at]])?;
 				}
 			}
 		}
@@ -535,17 +548,12 @@ impl<'a> Slice<'a> {
 		}
 	}
 
-	/// Predicts the partition of `w` by `h` 4x4 blocks at (`x`, `y`) of macroblock `addr` from
-	/// list entries `ref_idx` (-1 where a list is unused) with motion vectors `mv`, luma and
-	/// chroma (8.4.2).
-	#[expect(clippy::too_many_arguments, reason = "a partition's geometry and motion")]
+	/// Predicts the partition of `(x, y, w, h)` 4x4 blocks of the current macroblock from list entries
+	/// `ref_idx` (-1 where a list is unused) with motion vectors `mv`, luma and chroma (8.4.2).
 	pub(super) fn predict(
 		&mut self,
-		addr: usize,
-		x: usize,
-		y: usize,
-		w: usize,
-		h: usize,
+		around: &Around,
+		(x, y, w, h): (usize, usize, usize, usize),
 		ref_idx: [i8; 2],
 		mv: [[i16; 2]; 2],
 	) -> Result<(), Error> {
@@ -555,7 +563,7 @@ impl<'a> Slice<'a> {
 			return Err(Error::Reference);
 		}
 		let mv = mv.map(|mv| mv.map(i32::from));
-		let (x0, y0) = self.origin(addr);
+		let (x0, y0) = around.origin;
 		let block = Block {
 			x: x0 + 4 * x,
 			y: y0 + 4 * y,

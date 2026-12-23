@@ -184,16 +184,23 @@ fn scale_matches_equations() {
 	}
 }
 
-/// A DC alone adds what the whole transform does with it.
+/// DCs alone add what the whole transform does with each.
 #[test]
 fn dc_matches_transform() {
-	for dc in i32::from(i16::MIN)..=i16::MAX.into() {
-		let mut d = [0; 16];
-		d[0] = dc;
-		let mut want: [u8; 16] = std::array::from_fn(|i| 17 * i as u8);
+	fn check<const N: usize>(dc: [i32; N]) {
+		let mut want: [u8; 80] = std::array::from_fn(|i| 51 * (i % 6) as u8);
 		let mut got = want;
-		add4x4(&d, &mut want, 4);
-		add_dc4x4(dc, &mut got, 4);
-		assert_eq!(got, want, "DC {dc}");
+		for (i, &dc) in dc.iter().enumerate() {
+			let mut d = [0; 16];
+			d[0] = dc;
+			add4x4(&d, &mut want[4 * i..], 20);
+		}
+		add_dc(&dc, &mut got, 20);
+		assert_eq!(got, want, "DC {dc:?}");
+	}
+	for dc in i32::from(i16::MIN)..=i16::MAX.into() {
+		check([dc]);
+		check([dc, -(dc / 3)]);
+		check([0, dc, 700 - dc / 5, dc % 512]);
 	}
 }

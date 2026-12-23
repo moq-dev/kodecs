@@ -119,6 +119,7 @@ fn run_before(zeros_left: usize) -> &'static Table {
 		final(r).wf(),
 		res matches Ok(i) ==> i < table.codes.len(),
 ))]
+#[inline(always)]
 fn vlc(r: &mut BitReader, table: &Table) -> Result<usize, Error> {
 	let bits = r.peek_bits(16);
 	let byte = (bits >> 8) as u8;

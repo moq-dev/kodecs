@@ -81,6 +81,30 @@ impl<'a> Spec<'a> {
 		false
 	}
 
+	/// `mvd_lX` (9.3.2.3, UEG3 with uCoff 9): `None` where out of range.
+	fn mvd(&mut self, offset: usize, inc: usize) -> Option<i32> {
+		let mut abs = 0;
+		while abs < 9 && self.decision(offset + [inc, 3, 4, 5, 6][abs.min(4)]) {
+			abs += 1;
+		}
+		let mut abs = abs as i32;
+		if abs == 9 {
+			let mut k = 3;
+			while self.bypass() {
+				abs += 1 << k;
+				k += 1;
+				if k > 16 {
+					return None;
+				}
+			}
+			for k in (0..k).rev() {
+				abs += i32::from(self.bypass()) << k;
+			}
+		}
+		let value = if abs != 0 && self.bypass() { -abs } else { abs };
+		(-32768..=32767).contains(&value).then_some(value)
+	}
+
 	/// 7.3.5.3.3, with the contexts of 9.3.3.1.3 and the UEG0 binarization of 9.3.2.3: how many
 	/// levels it read, or `None` for one out of range.
 	fn residual(
@@ -167,7 +191,7 @@ fn assert_same(engine: &Engine, spec: &Spec) {
 fn matches_spec() {
 	const CATS: [Cat; 5] = [Cat::LumaDc, Cat::LumaAc, Cat::Luma, Cat::ChromaDc, Cat::ChromaAc];
 	let mut rng = 0x9e37_79b9_7f4a_7c15;
-	let (mut refused, mut long, mut terminated) = (0, 0, 0);
+	let (mut refused, mut long, mut terminated, mut far) = (0, 0, 0, 0);
 	for round in 0..3000 {
 		let len = 2 + next(&mut rng) as usize % 120;
 		// Every third stream is mostly ones, as levels with long suffixes are.
@@ -196,8 +220,8 @@ fn matches_spec() {
 				engine = Engine::resume(&data, partial.save());
 				assert_same(&engine, &spec);
 			}
-			match next(&mut rng) % 12 {
-				0 => assert_eq!(engine.bypass(), spec.bypass()),
+			match next(&mut rng) % 14 {
+				0 => assert_eq!(engine.arith.bypass(), spec.bypass()),
 				1 => {
 					let end = spec.terminate();
 					assert_eq!(engine.terminate(), end);
@@ -220,6 +244,17 @@ fn matches_spec() {
 					}
 					assert_eq!(ZIGZAG_8X8.map(|at| out[usize::from(at)]), expected);
 				}
+				5 | 6 => {
+					let (offset, inc) = ([40, 47][next(&mut rng) as usize % 2], next(&mut rng) as usize % 3);
+					let value = spec.mvd(offset, inc);
+					let result = engine.mvd(offset, inc);
+					assert_eq!(result.ok(), value);
+					if value.is_none() {
+						refused += 1;
+						break;
+					}
+					far += usize::from(value.is_some_and(|v| v.abs() > 8));
+				}
 				kind => {
 					let c = kind as usize % 5;
 					let inc = next(&mut rng) as usize % 4;
@@ -234,7 +269,11 @@ fn matches_spec() {
 					} else {
 						Some(0)
 					};
-					let result = engine.residual(CATS[c], inc, &mut out);
+					let result = if engine.coded(CATS[c], inc) {
+						engine.residual(CATS[c], &mut out)
+					} else {
+						Ok(0)
+					};
 					assert_eq!(result.as_ref().ok().copied(), n);
 					if n.is_none() {
 						refused += 1;
@@ -248,8 +287,8 @@ fn matches_spec() {
 	}
 	// The streams reach the paths that random data seldom does.
 	assert!(
-		refused > 0 && long > 100 && terminated > 100,
-		"{refused} {long} {terminated}"
+		refused > 0 && long > 100 && terminated > 100 && far > 100,
+		"{refused} {long} {terminated} {far}"
 	);
 }
 
@@ -299,7 +338,8 @@ fn level_limits() {
 		let mut engine = Engine::new(&data, 0, 0, 26, false).expect("a valid start");
 		engine.ctx = ctx;
 		let mut out = [0; 16];
-		let result = engine.residual(Cat::LumaDc, 0, &mut out);
+		assert!(engine.coded(Cat::LumaDc, 0));
+		let result = engine.residual(Cat::LumaDc, &mut out);
 		assert_eq!(result.is_ok(), valid, "{abs} {negative}");
 		if valid {
 			assert_eq!(out[0], if negative { -(abs as i32) } else { abs as i32 });
@@ -321,9 +361,9 @@ fn check_eof() {
 	let mut engine = Engine::new(&[0; 2], 0, 0, 26, false).unwrap();
 	for _ in 0..7 {
 		assert_eq!(engine.check_eof(), Ok(()));
-		engine.bypass();
+		engine.arith.bypass();
 	}
 	assert_eq!(engine.check_eof(), Ok(()));
-	engine.bypass();
+	engine.arith.bypass();
 	assert_eq!(engine.check_eof(), Err(Error::Eof));
 }

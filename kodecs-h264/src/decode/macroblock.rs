@@ -573,7 +573,8 @@ fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> 
 			let at = raster(blk);
 			let nc = luma_nc(ctx, &mb.total, at);
 			block = [0; 16];
-			mb.total[at] = residual_block(r, nc, kind, ctx.extended_levels, &mut block)?;
+			let total = residual_block(r, nc, kind, ctx.extended_levels, &mut block)?;
+			mb.total[at] = total;
 			if mb.transform_8x8 {
 				// The 8x8 block's four lists interleave in its scan (7.3.5.3.1).
 				let mut i = 0;
@@ -583,7 +584,7 @@ fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> 
 					mb.luma[4 * (blk / 4) + position / 16][position % 16] = block[i];
 					i += 1;
 				}
-			} else {
+			} else if total != 0 {
 				mb.luma[blk] = block;
 			}
 		}
@@ -613,8 +614,11 @@ fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> 
 		while blk < 4 {
 			let nc = chroma_nc(ctx, &mb.total, c, blk);
 			block = [0; 16];
-			mb.total[16 + 4 * c + blk] = residual_block(r, nc, Block::Ac, ctx.extended_levels, &mut block)?;
-			mb.chroma_ac[c][blk] = block;
+			let total = residual_block(r, nc, Block::Ac, ctx.extended_levels, &mut block)?;
+			if total != 0 {
+				mb.total[16 + 4 * c + blk] = total;
+				mb.chroma_ac[c][blk] = block;
+			}
 			blk += 1;
 		}
 		c += 1;

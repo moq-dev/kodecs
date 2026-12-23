@@ -237,16 +237,30 @@ impl<'a> BitReader<'a> {
 			self.wf(),
 			n <= 32,
 	))]
-	#[cfg(feature = "decode")]
+	#[inline(always)]
 	pub(crate) fn peek_bits(&self, n: u32) -> u32 {
 		let left = self.end - self.pos;
 		// CAVLC looks ahead 16 bits at any bit offset. Away from the end, three
 		// bytes always cover the code, even when it starts on the last bit.
 		if n == 16 && left >= 24 {
 			let at = self.pos / 8;
-			let window = ((self.data[at] as u32) << 16) | ((self.data[at + 1] as u32) << 8) | self.data[at + 2] as u32;
+			// The last byte first, whose bounds check covers the other two.
+			let last = self.data[at + 2] as u32;
+			let window = ((self.data[at] as u32) << 16) | ((self.data[at + 1] as u32) << 8) | last;
 			return (window >> (8 - self.pos % 8)) & 0xffff;
 		}
+		self.peek_each(n)
+	}
+
+	/// [`peek_bits`](Self::peek_bits) a bit at a time.
+	#[cfg_attr(verus_keep_ghost, verus_spec(
+		requires
+			self.wf(),
+			n <= 32,
+	))]
+	#[inline(never)]
+	fn peek_each(&self, n: u32) -> u32 {
+		let left = self.end - self.pos;
 		let mut v: u32 = 0;
 		let mut i: u32 = 0;
 		#[cfg_attr(verus_keep_ghost, verus_spec(
@@ -289,6 +303,29 @@ impl<'a> BitReader<'a> {
 			r matches Ok(v) ==> v < u32::MAX,
 	))]
 	pub fn read_ue(&mut self) -> Result<u32, Error> {
+		// A code of up to 15 bits, as nearly all are, takes one look ahead.
+		let ahead = self.peek_bits(16);
+		if ahead >= 0x100 {
+			let mut zeros: u32 = 0;
+			#[cfg_attr(verus_keep_ghost, verus_spec(
+				invariant
+					self.wf(),
+					zeros <= 7,
+				decreases 7 - zeros,
+			))]
+			while zeros < 7 && ahead >> (15 - zeros) == 0 {
+				zeros += 1;
+			}
+			let len = 2 * zeros as usize + 1;
+			if len <= self.end - self.pos {
+				proof! {
+					assert(ahead >> ((15 - 2 * zeros) as u32) != 0) by (bit_vector)
+						requires zeros <= 7, ahead >= 0x100, zeros == 7 || ahead >> ((15 - zeros) as u32) != 0;
+				}
+				self.pos += len;
+				return Ok((ahead >> (15 - 2 * zeros)) - 1);
+			}
+		}
 		// `base` is 2^zeros - 1, the smallest value with that many leading zeros.
 		let mut zeros: u32 = 0;
 		let mut base: u32 = 0;

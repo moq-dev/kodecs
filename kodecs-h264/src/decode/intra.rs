@@ -45,6 +45,7 @@ impl Edges {
 
 /// `predIntra4x4PredMode` (8.3.1.1) from the modes of the blocks left of and above the block:
 /// `None` where that block is unavailable, `Some(None)` where it forces DC.
+#[cfg(feature = "encode")]
 pub fn predicted4x4(a: Option<Option<u8>>, b: Option<Option<u8>>) -> u8 {
 	match (a, b) {
 		(Some(Some(a)), Some(Some(b))) => a.min(b),

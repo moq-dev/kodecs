@@ -1,7 +1,7 @@
 //! The CABAC macroblock layer (7.3.5 with `entropy_coding_mode_flag` set): each syntax
 //! element's context from the neighbouring macroblocks (9.3.3.1.1), parsed into an [`Mb`].
 
-use super::{Around, Slice, part8};
+use super::{Around, RASTER, Slice, fill, part8};
 use crate::decode::cabac::{Cat, Engine};
 use crate::decode::macroblock::{Kind, Mb, b_mb_type, b_sub_mb_type, partitions, raster, sub_partitions};
 use crate::syntax::{Error, SliceType};
@@ -240,38 +240,27 @@ impl Slice<'_> {
 		e: &mut Engine,
 		around: &Around,
 		l: usize,
-		(x, y, w, h): (usize, usize, usize, usize),
+		partition @ (x, y, _, _): (usize, usize, usize, usize),
 	) -> Result<[i32; 2], Error> {
-		let mut mvd = [0i32; 2];
-		for (comp, out) in mvd.iter_mut().enumerate() {
-			let abs = |nx: isize, ny: isize| -> u32 {
-				if nx >= 0 && ny >= 0 {
-					return self.mvd_ctx[l][nx as usize + 4 * ny as usize][comp].into();
-				}
-				let (n, at) = if nx < 0 {
-					(around.a, 3 + 4 * ny as usize)
-				} else {
-					(around.b, nx as usize + 12)
-				};
-				n.map_or(0, |n| self.mbs.neighbours[n].mvd[l][at][comp].into())
-			};
-			let (xi, yi) = (x as isize, y as isize);
-			let sum = abs(xi - 1, yi) + abs(xi, yi - 1);
-			let inc = if sum < 3 {
-				0
-			} else if sum > 32 {
-				2
-			} else {
-				1
-			};
-			*out = e.mvd(if comp == 0 { 40 } else { 47 }, inc)?;
-		}
-		let saturated = mvd.map(|v| v.unsigned_abs().min(255) as u8);
-		for by in y..y + h {
-			for bx in x..x + w {
-				self.mvd_ctx[l][bx + 4 * by] = saturated;
-			}
-		}
+		let grid = &mut self.mvd_ctx[l];
+		let stored = |n: Option<usize>, at: usize| n.map_or([0; 2], |n| self.mbs.neighbours[n].mvd[l][at % 16]);
+		let at = x + 4 * y;
+		let a = if x > 0 {
+			grid[(at - 1) % 16]
+		} else {
+			stored(around.a, at + 3)
+		};
+		let b = if y > 0 {
+			grid[(at - 4) % 16]
+		} else {
+			stored(around.b, at + 12)
+		};
+		let inc = |comp: usize| {
+			let sum = u32::from(a[comp]) + u32::from(b[comp]);
+			usize::from(sum > 2) + usize::from(sum > 32)
+		};
+		let mvd = [e.mvd(40, inc(0))?, e.mvd(47, inc(1))?];
+		fill(grid, partition, mvd.map(|v| v.unsigned_abs().min(255) as u8));
 		Ok(mvd)
 	}
 
@@ -280,16 +269,18 @@ impl Slice<'_> {
 	fn residual_cabac(&self, e: &mut Engine, around: &Around, mb: &mut Mb) -> Result<(), Error> {
 		let mbs = &*self.mbs;
 		// An unavailable neighbour counts as coded for an intra macroblock and not for an inter one.
-		let missing = usize::from(mb.kind.intra());
-		let dc =
-			|n: Option<usize>, bit: u8| n.map_or(missing, |n| usize::from((mbs.neighbours[n].dc_coded >> bit) & 1));
-		let mut block = [0i32; 16];
+		let missing = if mb.kind.intra() { u16::MAX } else { 0 };
+		let dc = |bit: u8| {
+			let coded = |n: Option<usize>| n.map_or(missing, |n| mbs.neighbours[n].dc_coded.into());
+			usize::from((coded(around.a) >> bit) & 1) + 2 * usize::from((coded(around.b) >> bit) & 1)
+		};
 		let i16x16 = matches!(mb.kind, Kind::I16x16(_));
 		if i16x16 {
-			let inc = dc(around.a, 0) + 2 * dc(around.b, 0);
-			let n = e.residual(Cat::LumaDc, inc, &mut block)?;
-			mb.dc_coded |= u8::from(n > 0);
-			mb.dc = block;
+			mb.dc = [0; 16];
+			if e.coded(Cat::LumaDc, dc(0)) {
+				mb.dc_coded |= 1;
+				e.residual(Cat::LumaDc, &mut mb.dc)?;
+			}
 		}
 		if mb.transform_8x8 {
 			for blk in 0..4 {
@@ -305,30 +296,20 @@ impl Slice<'_> {
 					mb.total[raster(4 * blk + i)] = 1;
 				}
 			}
-		} else {
+		} else if mb.cbp & 15 != 0 {
 			let cat = if i16x16 { Cat::LumaAc } else { Cat::Luma };
-			for blk in 0..16 {
+			let coded = |n: Option<usize>| n.map_or(missing, |n| mbs.coded[n]);
+			let mut flags = Flags::<4>::new(coded(around.a), coded(around.b));
+			for (blk, levels) in mb.luma.iter_mut().enumerate() {
 				if mb.cbp & (1 << (blk / 4)) == 0 {
 					continue;
 				}
-				let at = raster(blk);
-				let (x, y) = (at % 4, at / 4);
-				let left = if x > 0 {
-					usize::from(mb.total[at - 1] > 0)
-				} else {
-					around
-						.a
-						.map_or(missing, |n| usize::from(mbs.neighbours[n].total[3 + 4 * y] > 0))
-				};
-				let top = if y > 0 {
-					usize::from(mb.total[at - 4] > 0)
-				} else {
-					around
-						.b
-						.map_or(missing, |n| usize::from(mbs.neighbours[n].total[12 + x] > 0))
-				};
-				mb.luma[blk] = [0; 16];
-				mb.total[at] = e.residual(cat, left + 2 * top, &mut mb.luma[blk])?;
+				let at = RASTER[blk];
+				if e.coded(cat, flags.context(at)) {
+					flags.set(at);
+					*levels = [0; 16];
+					mb.total[at] = e.residual(cat, levels)?;
+				}
 			}
 		}
 
@@ -338,37 +319,57 @@ impl Slice<'_> {
 		}
 		for c in 0..2 {
 			let bit = 1 + c as u8;
-			let inc = dc(around.a, bit) + 2 * dc(around.b, bit);
-			block = [0; 16];
-			let n = e.residual(Cat::ChromaDc, inc, &mut block)?;
-			mb.dc_coded |= u8::from(n > 0) << bit;
+			let mut block = [0; 16];
+			if e.coded(Cat::ChromaDc, dc(bit)) {
+				mb.dc_coded |= 1 << bit;
+				e.residual(Cat::ChromaDc, &mut block)?;
+			}
 			mb.chroma_dc[c] = [block[0], block[1], block[2], block[3]];
 		}
 		if chroma != 2 {
 			return Ok(());
 		}
 		for c in 0..2 {
-			let base = 16 + 4 * c;
-			for blk in 0..4 {
-				let (x, y) = (blk % 2, blk / 2);
-				let left = if x > 0 {
-					usize::from(mb.total[base + blk - 1] > 0)
-				} else {
-					around
-						.a
-						.map_or(missing, |n| usize::from(mbs.neighbours[n].total[base + 1 + 2 * y] > 0))
-				};
-				let top = if y > 0 {
-					usize::from(mb.total[base + blk - 2] > 0)
-				} else {
-					around
-						.b
-						.map_or(missing, |n| usize::from(mbs.neighbours[n].total[base + 2 + x] > 0))
-				};
-				mb.chroma_ac[c][blk] = [0; 16];
-				mb.total[base + blk] = e.residual(Cat::ChromaAc, left + 2 * top, &mut mb.chroma_ac[c][blk])?;
+			let coded = |n: Option<usize>| n.map_or(missing, |n| u16::from(mbs.neighbours[n].chroma) >> (4 * c));
+			let mut flags = Flags::<2>::new(coded(around.a), coded(around.b));
+			for (blk, levels) in mb.chroma_ac[c].iter_mut().enumerate() {
+				if e.coded(Cat::ChromaAc, flags.context(blk)) {
+					flags.set(blk);
+					*levels = [0; 16];
+					mb.total[16 + 4 * c + blk] = e.residual(Cat::ChromaAc, levels)?;
+				}
 			}
 		}
 		Ok(())
+	}
+}
+
+/// The `coded_block_flag`s of a plane's blocks, `N` a side, and of the ones left of and above them: a
+/// bit each, in rows of `N + 1` that start left of the plane, from the row above it on.
+struct Flags<const N: usize>(u32);
+
+impl<const N: usize> Flags<N> {
+	/// Given the flags of the macroblocks left and above, by raster bit.
+	fn new(left: u16, top: u16) -> Self {
+		let mut flags = (u32::from(top) >> (N * (N - 1)) & ((1 << N) - 1)) << 1;
+		for y in 0..N {
+			flags |= (u32::from(left) >> (N * y + N - 1) & 1) << ((N + 1) * (y + 1));
+		}
+		Self(flags)
+	}
+
+	/// The bit of the block at raster index `at`.
+	fn bit(at: usize) -> usize {
+		at + at / N + N + 2
+	}
+
+	/// `ctxIdxInc` of the flag of the block at raster index `at` (9.3.3.1.1.9).
+	fn context(&self, at: usize) -> usize {
+		let bit = Self::bit(at);
+		(self.0 >> (bit - 1) & 1) as usize + 2 * (self.0 >> (bit - N - 1) & 1) as usize
+	}
+
+	fn set(&mut self, at: usize) {
+		self.0 |= 1 << Self::bit(at);
 	}
 }

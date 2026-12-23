@@ -147,22 +147,16 @@ fn add_rows4x4(mut rows: [Lanes; 4], dst: &mut [u8], stride: usize) {
 	rows[0] = add(rows[0], load(&DC_ROUND));
 	// Rows first, as halving makes the order matter, with each row's coefficients in one lane.
 	let [r0, r1, r2, r3] = inverse4(transpose(inverse4(transpose(rows))));
-	for (i, (top, bottom)) in [(r0, r1), (r2, r3)].into_iter().enumerate() {
-		let at = [2 * i * stride, (2 * i + 1) * stride];
+	// One check covers the block: from 32 bits, no row's place can overflow and pass it.
+	let stride = u32::try_from(stride).expect("a stride under 2^32") as usize;
+	let dst = &mut dst[..3 * stride + 4];
+	for (at, top, bottom) in [([0, stride], r0, r1), ([2 * stride, 3 * stride], r2, r3)] {
 		let row = |at: usize| u64::from(u32::from_le_bytes(*dst[at..].first_chunk().expect("4 samples")));
 		let sum = add_residual(row(at[0]) | row(at[1]) << 32, top, bottom).to_le_bytes();
 		let (sums, _) = sum.as_chunks::<4>();
 		dst[at[0]..][..4].copy_from_slice(&sums[0]);
 		dst[at[1]..][..4].copy_from_slice(&sums[1]);
 	}
-}
-
-/// Sixteen samples, four a word, plus `up` then minus `down`, clipped to 8 bits at each step.
-#[inline]
-#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
-pub fn offset(samples: [i32; 4], up: u8, down: u8) -> [i32; 4] {
-	store(sub_bytes(add_bytes(load(&samples), up), down))
 }
 
 /// [`add8x8`](super::add8x8) in lanes.
@@ -219,6 +213,7 @@ mod sse2 {
 		unsafe { core::mem::transmute(*v) }
 	}
 
+	#[cfg(any(test, feature = "encode"))]
 	#[inline]
 	#[target_feature(enable = "sse2")]
 	pub fn store(v: Lanes) -> [i32; 4] {
@@ -318,20 +313,6 @@ mod sse2 {
 		_mm_sub_epi32(a, b)
 	}
 
-	/// Each byte plus `b`, at most 255.
-	#[inline]
-	#[target_feature(enable = "sse2")]
-	pub fn add_bytes(v: Lanes, b: u8) -> Lanes {
-		_mm_adds_epu8(v, _mm_set1_epi8(b as i8))
-	}
-
-	/// Each byte minus `b`, at least 0.
-	#[inline]
-	#[target_feature(enable = "sse2")]
-	pub fn sub_bytes(v: Lanes, b: u8) -> Lanes {
-		_mm_subs_epu8(v, _mm_set1_epi8(b as i8))
-	}
-
 	/// An arithmetic shift right by `N`.
 	#[inline]
 	#[target_feature(enable = "sse2")]
@@ -377,6 +358,7 @@ mod neon {
 		unsafe { core::mem::transmute(*v) }
 	}
 
+	#[cfg(any(test, feature = "encode"))]
 	#[inline]
 	#[target_feature(enable = "neon")]
 	pub fn store(v: Lanes) -> [i32; 4] {
@@ -461,20 +443,6 @@ mod neon {
 	#[target_feature(enable = "neon")]
 	pub fn sub(a: Lanes, b: Lanes) -> Lanes {
 		vsubq_s32(a, b)
-	}
-
-	/// Each byte plus `b`, at most 255.
-	#[inline]
-	#[target_feature(enable = "neon")]
-	pub fn add_bytes(v: Lanes, b: u8) -> Lanes {
-		vreinterpretq_s32_u8(vqaddq_u8(vreinterpretq_u8_s32(v), vdupq_n_u8(b)))
-	}
-
-	/// Each byte minus `b`, at least 0.
-	#[inline]
-	#[target_feature(enable = "neon")]
-	pub fn sub_bytes(v: Lanes, b: u8) -> Lanes {
-		vreinterpretq_s32_u8(vqsubq_u8(vreinterpretq_u8_s32(v), vdupq_n_u8(b)))
 	}
 
 	/// An arithmetic shift right by `N`.

@@ -326,7 +326,9 @@ impl Workload {
 				let mut sum = 0;
 				for i in 0..CODES {
 					let mut coeff = [0; 16];
-					sum += u64::from(e.residual(Cat::Luma, i % 3, &mut coeff).expect("a block"));
+					if e.coded(Cat::Luma, i % 3) {
+						sum += u64::from(e.residual(Cat::Luma, &mut coeff).expect("a block"));
+					}
 				}
 				sum
 			}

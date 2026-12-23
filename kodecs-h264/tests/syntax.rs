@@ -364,3 +364,77 @@ fn annex_b_matches_a_naive_split() {
 		assert_eq!(split, naive, "{name}");
 	}
 }
+
+/// The splitter and its budget agree with a naive search on every short string of zeros, ones,
+/// and bytes no start code holds.
+#[test]
+fn annex_b_matches_a_naive_split_at_every_budget() {
+	use kodecs_h264::{Error, split_annex_b};
+
+	/// The first start code within the budget, which the whole search has to fit otherwise.
+	fn find(bytes: &[u8], max: usize) -> Result<Option<usize>, Error> {
+		match bytes.windows(3).take(max + 1).position(|w| w == [0, 0, 1]) {
+			Some(at) => Ok(Some(at)),
+			None if bytes.len() > max => Err(Error::Budget),
+			None => Ok(None),
+		}
+	}
+
+	for len in 0..=9 {
+		for code in 0..3usize.pow(len) {
+			let bytes: Vec<u8> = (0..len).map(|i| (code / 3usize.pow(i) % 3) as u8).collect();
+			for max in 0..=bytes.len() {
+				let naive = find(&bytes, max).and_then(|start| {
+					let Some(start) = start else { return Ok(None) };
+					let body = &bytes[start + 3..];
+					let next = find(body, max - start)?.unwrap_or(body.len());
+					let unit = &body[..next];
+					let end = unit.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
+					Ok(Some(&unit[..end]))
+				});
+				assert_eq!(split_annex_b(&mut &bytes[..], max), naive, "{bytes:?} within {max}");
+			}
+		}
+	}
+}
+
+/// `read_ue` agrees with reading a bit at a time, for every 16 bits at every offset in a byte
+/// and however few bytes remain.
+#[test]
+fn exp_golomb_matches_single_bits() {
+	use kodecs_h264::{BitReader, Error};
+
+	fn slow(reader: &mut BitReader) -> Result<u32, Error> {
+		let mut zeros = 0;
+		while !reader.read_bit()? {
+			zeros += 1;
+			if zeros > 31 {
+				return Err(Error::Golomb);
+			}
+		}
+		let mut code = 1;
+		for _ in 0..zeros {
+			code = code << 1 | u64::from(reader.read_bit()?);
+		}
+		Ok((code - 1) as u32)
+	}
+
+	for bits in 0..=u16::MAX {
+		for offset in 0..8 {
+			// Ones follow, so a code of any length ends.
+			let window = u64::from(bits) << (48 - offset) | (u64::MAX >> (16 + offset));
+			let bytes = window.to_be_bytes();
+			for len in 1..=bytes.len() {
+				let mut fast = BitReader::new(&bytes[..len]).unwrap();
+				fast.skip_bits(offset).unwrap();
+				let mut each = BitReader::new(&bytes[..len]).unwrap();
+				each.skip_bits(offset).unwrap();
+				let read = fast.read_ue();
+				assert_eq!(read, slow(&mut each), "{bits:016b} at {offset} of {len} bytes");
+				if read.is_ok() {
+					assert_eq!(fast.position(), each.position(), "{bits:016b} at {offset}");
+				}
+			}
+		}
+	}
+}

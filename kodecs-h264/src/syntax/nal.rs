@@ -227,10 +227,12 @@ fn start_code(bytes: &[u8], max_bytes: usize) -> Result<Option<usize>, Error> {
 		if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
 			return Ok(Some(i));
 		}
-		if i == max_bytes {
+		// A start code's first two bytes are zeros, so none starts on or just before another byte.
+		let step = if bytes[i + 2] != 0 { 3 } else { 1 };
+		if max_bytes - i < step {
 			return Err(Error::Budget);
 		}
-		i += 1;
+		i += step;
 	}
 	if bytes.len() > max_bytes {
 		return Err(Error::Budget);

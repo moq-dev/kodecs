@@ -198,15 +198,31 @@ keeps output bit-exact and every proof passing, and reports its effect.
        vector, an edge's inputs stalled, which simulated cycles do not show.
      - State only the parser reads is one struct a macroblock, so one check
        covers it. A skipped macroblock stores constants.
-  8. The next step is what surrounds parsing and reconstructing a macroblock:
-     `Slice::decode`, `reconstruct`, `partition`, and their contexts. On camera
-     Main, kodecs-h264 runs 1190M instructions to ffmpeg's 876M over 20
-     pictures, and this code accounts for over half of the gap. Start with
-     `raster`, which computes each block's place (1.4% of instructions), then
-     the bounds checks on coefficients and counts. At 20 Mb/s reconstruction
-     takes 1845 instructions a macroblock and each 4x4 add 196, to ffmpeg's 461
-     and about 90. CABAC residuals lead there, at 44%, but take about as many
-     instructions as ffmpeg's.
+  8. ✅ [What surrounds parsing and reconstructing a
+     macroblock](https://github.com/moq-dev/kodecs/pull/517) cut x86_64
+     simulated cycles by 1.9–8.8% over eleven clips, most on camera. Over seven
+     pairs on arm64 (Neoverse V3), median time fell 1.6–5.1% on seven clips and
+     not measurably on screen High 1080p. There ffmpeg is still 1.07 times
+     faster on screen High 1080p and 1.05 on camera Baseline, level on camera
+     High 1080p, and slower elsewhere. x86_64 was too busy for native times.
+     - Look neighbours up once: both components of a vector difference share
+       theirs, and `coded_block_flag` contexts are a grid of bits.
+     - Match on a partition's shape to fill its blocks. For loops over rows it
+       cannot count, the compiler sets up addresses at length.
+     - Clear and copy levels only for blocks that hold some.
+     - Callgrind writes its instruction dump's relative addresses in decimal.
+       Read as hex, they blamed the wrong instructions.
+     - Compare with ffmpeg by hardware counters: Callgrind limited to one
+       function misses some of its kernels, 385M instructions on camera Main
+       against the counters' 430M.
+  9. The next step is chroma motion compensation on arm64, portable where
+     x86_64 has an AVX2 kernel. It takes 5.4% of time on camera Main and 7.8%
+     on High 1080p, and three times the instructions of ffmpeg's, about 3% of its
+     time. A NEON kernel in `mc.rs` might save 2–4%. Past it no function
+     stands out: on arm64 kodecs-h264 runs 1.2 to 1.3 times ffmpeg's
+     instructions with a quarter to a third fewer mispredicted branches, and
+     the rest of that gap is spread thinly over deblocking, prediction, and
+     parsing. Take native x86_64 times on a quiet host before more work there.
 - For any further kernel, prefer safe SIMD or vectorized Rust. Respect the
   [Verus freeze](/quest/m2/kodecs-h264/README.md) outside `mc.rs`: do not add
   new raw-pointer `unsafe` kernel call contracts outside `mc.rs`; value-level

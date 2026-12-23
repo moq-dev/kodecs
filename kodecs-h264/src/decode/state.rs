@@ -42,6 +42,8 @@ pub struct Neighbour {
 	/// The `coded_block_flag`s of the luma DC, Cb DC, and Cr DC blocks in bits 0 to 2, all set
 	/// for `I_PCM`.
 	pub dc_coded: u8,
+	/// The 4x4 blocks of Cb, then Cr, by bit, holding AC coefficients, for CABAC.
+	pub chroma: u8,
 	/// Each list's 8x8 blocks, by bit, whose `ref_idx_lX` syntax element is above 0.
 	pub ref_ctx: [u8; 2],
 	/// Coefficient counts of luma blocks in raster order, then Cb, then Cr. CABAC reads each

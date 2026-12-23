@@ -186,34 +186,23 @@ pub fn scale(
 	Ok(())
 }
 
-/// Adds a residual of `dc` alone to the prediction in `dst`, as [`add4x4`] does.
-pub fn add_dc4x4(dc: i32, dst: &mut [u8], stride: usize) {
-	let residual = (dc + 32) >> 6;
-	let (up, down) = (residual.clamp(0, 255) as u8, (-residual).clamp(0, 255) as u8);
-	let mut rows: [i32; 4] = std::array::from_fn(|y| {
-		let row = dst[y * stride..].first_chunk().expect("4 samples");
-		i32::from_le_bytes(*row)
-	});
-	#[cfg(any(
-		all(target_arch = "aarch64", target_feature = "neon"),
-		all(target_arch = "x86_64", target_feature = "sse2")
-	))]
-	// SAFETY: the target has the feature, by the `cfg`.
-	unsafe {
-		rows = simd::offset(rows, up, down);
+/// Adds the residuals of a row of `N` 4x4 blocks that have only DC coefficients, `dc`, to the
+/// predictions in `dst`, as [`add4x4`] does.
+pub fn add_dc<const N: usize>(dc: &[i32; N], dst: &mut [u8], stride: usize) {
+	if *dc == [0; N] {
+		return;
 	}
-	#[cfg(not(any(
-		all(target_arch = "aarch64", target_feature = "neon"),
-		all(target_arch = "x86_64", target_feature = "sse2")
-	)))]
-	for row in &mut rows {
-		*row = i32::from_le_bytes(
-			row.to_le_bytes()
-				.map(|sample| sample.saturating_add(up).saturating_sub(down)),
-		);
-	}
-	for (y, row) in rows.into_iter().enumerate() {
-		dst[y * stride..][..4].copy_from_slice(&row.to_le_bytes());
+	let residual = dc.map(|dc| (dc + 32) >> 6);
+	let up = residual.map(|r| [r.clamp(0, 255) as u8; 4]);
+	let down = residual.map(|r| [(-r).clamp(0, 255) as u8; 4]);
+	for y in 0..4 {
+		let (samples, _) = dst[y * stride..].as_chunks_mut::<4>();
+		let row: &mut [[u8; 4]; N] = samples.first_chunk_mut().expect("4 samples a block");
+		for ((row, up), down) in row.iter_mut().zip(&up).zip(&down) {
+			for ((sample, up), down) in row.iter_mut().zip(up).zip(down) {
+				*sample = sample.saturating_add(*up).saturating_sub(*down);
+			}
+		}
 	}
 }
 

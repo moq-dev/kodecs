@@ -40,9 +40,8 @@ impl Cat {
 	}
 }
 
-/// `ctxIdxBlockCatOffset` of `coded_block_flag`, the significance maps, and
-/// `coeff_abs_level_minus1` (Table 9-30), by `ctxBlockCat`.
-const CBF_OFFSET: [usize; 5] = [0, 4, 8, 12, 16];
+/// `ctxIdxBlockCatOffset` of the significance maps and `coeff_abs_level_minus1` (Table 9-30), by
+/// `ctxBlockCat`. `coded_block_flag`'s is 4 a category.
 const MAP_OFFSET: [usize; 5] = [0, 15, 29, 44, 47];
 const LEVEL_OFFSET: [usize; 5] = [0, 10, 20, 30, 39];
 
@@ -314,12 +313,6 @@ impl<'a> Engine<'a> {
 		self.arith.decision(&mut self.ctx[i])
 	}
 
-	/// `DecodeBypass` (9.3.3.2.3).
-	#[inline]
-	pub fn bypass(&mut self) -> bool {
-		self.arith.bypass()
-	}
-
 	/// `DecodeTerminate` (9.3.3.2.4).
 	pub fn terminate(&mut self) -> bool {
 		self.arith.terminate()
@@ -492,15 +485,22 @@ impl<'a> Engine<'a> {
 	/// One `mvd_lX` component (UEG3, signed, uCoff 9), `offset` 40 for horizontal and 47 for
 	/// vertical, with first-bin increment `inc`.
 	pub fn mvd(&mut self, offset: usize, inc: usize) -> Result<i32, Error> {
-		let prefix = self.unary(offset + inc, |n| offset + [3, 3, 4, 5, 6, 6, 6, 6, 6][n as usize], 9);
-		if prefix == 0 {
+		let ctx: &mut [u8; 7] = self.ctx[offset..].first_chunk_mut().expect("seven contexts");
+		if !self.arith.decision(&mut ctx[inc]) {
 			return Ok(0);
 		}
-		let mut abs = prefix;
-		if prefix == 9 {
-			abs += self.arith.exp_golomb(3)?;
+		// A copy of the engine keeps its registers out of memory from bin to bin.
+		let mut arith = self.arith;
+		let mut abs = 1;
+		while abs < 9 && arith.decision(&mut ctx[(abs + 2).min(6)]) {
+			abs += 1;
 		}
-		let v = if self.bypass() { -(abs as i32) } else { abs as i32 };
+		let mut abs = abs as i32;
+		if abs == 9 {
+			abs += arith.exp_golomb(3)? as i32;
+		}
+		let v = arith.sign(abs);
+		self.arith = arith;
 		if !(MVD_MIN..=MVD_MAX).contains(&v) {
 			return Err(Error::Range);
 		}
@@ -565,14 +565,17 @@ impl<'a> Engine<'a> {
 		self.decision(TRANSFORM_8X8 + inc)
 	}
 
-	/// `residual_block_cabac()` (7.3.5.3.3) of `cat` with `coded_block_flag` increment `inc`,
-	/// writing the coefficients in scan order to the start of `coeff`, which the caller zeroed,
-	/// and returning how many are non-zero.
-	pub fn residual(&mut self, cat: Cat, inc: usize, coeff: &mut [i32; 16]) -> Result<u8, Error> {
+	/// `coded_block_flag` of a block of `cat`, with increment `inc` (9.3.3.1.1.9).
+	#[inline]
+	pub fn coded(&mut self, cat: Cat, inc: usize) -> bool {
+		self.decision(85 + 4 * cat as usize + inc)
+	}
+
+	/// The rest of `residual_block_cabac()` (7.3.5.3.3) of `cat`, for a block whose
+	/// [`coded_block_flag`](Self::coded) is 1, writing the coefficients in scan order to the start of
+	/// `coeff`, which the caller zeroed, and returning how many are non-zero.
+	pub fn residual(&mut self, cat: Cat, coeff: &mut [i32; 16]) -> Result<u8, Error> {
 		let c = cat as usize;
-		if !self.decision(85 + CBF_OFFSET[c] + inc) {
-			return Ok(0);
-		}
 		let (sig, last) = (105 + MAP_OFFSET[c], 166 + MAP_OFFSET[c]);
 		// A copy of the engine keeps its registers out of memory from bin to bin.
 		let mut arith = self.arith;

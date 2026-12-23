@@ -24,7 +24,10 @@ impl Unescaper {
 		while let Some((&byte, after)) = rest.split_first() {
 			if self.zeros == 0 && !self.three {
 				// Most bytes need no state: copy up to the next zero at once.
-				let run = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+				let words = rest.as_chunks::<16>().0.iter();
+				let skip = 16 * words.take_while(|word| !word.contains(&0)).count();
+				let run = rest[skip..].iter().position(|&b| b == 0);
+				let run = run.map_or(rest.len(), |run| skip + run);
 				if run > 0 {
 					out.extend_from_slice(&rest[..run]);
 					rest = &rest[run..];

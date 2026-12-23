@@ -5,7 +5,7 @@ pub(crate) mod inter;
 
 use super::cabac::{Engine, State as EngineState};
 use super::intra::{self, Edges};
-use super::macroblock::{self, Context, Kind, Mb, raster};
+use super::macroblock::{self, Context, Kind, Mb};
 use super::mc::{Kernels, PAD, Plane};
 use super::picture::Picture;
 use super::refs::Ref;
@@ -249,10 +249,12 @@ fn stop_bit(rbsp: &[u8]) -> Result<usize, Error> {
 	Ok(8 * last + 7 - rbsp[last].trailing_zeros() as usize)
 }
 
-/// The macroblocks around the current one, by address, where available (6.4.9).
+/// The current macroblock's place, and the macroblocks around it, by address, where available (6.4.9).
 #[derive(Debug, Clone, Copy)]
 struct Around {
 	addr: usize,
+	/// Its top-left luma sample.
+	origin: (usize, usize),
 	a: Option<usize>,
 	b: Option<usize>,
 	c: Option<usize>,
@@ -285,6 +287,37 @@ fn same<T: Copy + PartialEq, const N: usize>(values: &[T; N]) -> bool {
 /// `luma4x4BlkIdx` of the 4x4 block at (`x`, `y`) (6.4.13.1).
 pub(super) fn blk_index(x: usize, y: usize) -> usize {
 	8 * (y / 2) + 4 * (x / 2) + 2 * (y % 2) + (x % 2)
+}
+
+/// [`raster`] of each block index, and, as it only swaps two bits, the block index of each raster one.
+const RASTER: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
+
+/// Sets the partition of `(x, y, w, h)` 4x4 blocks of a macroblock's `grid`, in raster order, to `value`.
+#[inline(always)]
+fn fill<T: Copy>(grid: &mut [T; 16], (x, y, w, h): (usize, usize, usize, usize), value: T) {
+	// A shape at a time: the compiler sets up loops over rows it can't count at length.
+	let at = x + 4 * y;
+	match (w, h) {
+		(4, 4) => *grid = [value; 16],
+		(4, _) => grid.as_chunks_mut::<8>().0[at / 8 % 2] = [value; 8],
+		(2, _) => {
+			let (pairs, _) = grid.as_chunks_mut::<2>();
+			pairs[at / 2 % 8] = [value; 2];
+			if h > 1 {
+				pairs[(at / 2 + 2) % 8] = [value; 2];
+			}
+			if h > 2 {
+				pairs[(at / 2 + 4) % 8] = [value; 2];
+				pairs[(at / 2 + 6) % 8] = [value; 2];
+			}
+		}
+		_ => {
+			grid[at % 16] = value;
+			if h > 1 {
+				grid[(at + 4) % 16] = value;
+			}
+		}
+	}
 }
 
 /// The 8x8 block holding the 4x4 block at (`x`, `y`).
@@ -365,7 +398,7 @@ impl Slice<'_> {
 					return Err(Error::Range);
 				}
 				for _ in 0..run {
-					self.skip(*addr)?;
+					self.skip(&self.around(*addr))?;
 					*addr += 1;
 				}
 				state.advance(r.position(), false, run > 0);
@@ -428,7 +461,7 @@ impl Slice<'_> {
 			let (around, skipped, end) = attempt?;
 			e.check_eof()?;
 			if skipped {
-				self.skip(*addr)?;
+				self.skip(&around)?;
 			} else {
 				self.reconstruct(&around, &mb)?;
 			}
@@ -464,10 +497,11 @@ impl Slice<'_> {
 	/// The neighbours of macroblock `addr` within the slice.
 	fn around(&self, addr: usize) -> Around {
 		let width = self.mbs.width;
-		let (x, first) = (addr % width, self.first);
+		let (x, y, first) = (addr % width, addr / width, self.first);
 		let inside = |n: Option<usize>| n.filter(|&n| n >= first);
 		Around {
 			addr,
+			origin: (16 * x, 16 * y),
 			a: inside((x > 0).then(|| addr - 1)),
 			b: inside(addr.checked_sub(width)),
 			c: inside((x + 1 < width).then(|| addr.checked_sub(width - 1)).flatten()),
@@ -499,19 +533,13 @@ impl Slice<'_> {
 	/// Records what the neighbours, the deblocking filter, and later pictures need of macroblock
 	/// `addr`. Inlined, as most of it is constant for a skipped one.
 	#[inline(always)]
-	fn store(&mut self, addr: usize, mb: &Mb, qp: i32, motion: &Motion) {
+	fn store(&mut self, addr: usize, mb: &Mb, coded: u32, motion: &Motion) {
 		let kind = mb.kind;
 		let mbs = &mut *self.mbs;
 		mbs.slice[addr] = self.index;
 		mbs.transform_8x8[addr] = mb.transform_8x8;
-		mbs.qp[addr] = if kind == Kind::Pcm { 0 } else { qp as i8 };
-		let mut coded = 0u16;
-		for (half, counts) in mb.total[..16].as_chunks::<8>().0.iter().enumerate() {
-			// No count passes 16, so a nonzero one, and nothing else, carries into its byte's top bit.
-			// The product gathers those eight bits at the top.
-			let some = (u64::from_le_bytes(*counts) + 0x7f7f_7f7f_7f7f_7f7f) & 0x8080_8080_8080_8080;
-			coded |= ((some >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u16 * (1 << (8 * half));
-		}
+		mbs.qp[addr] = if kind == Kind::Pcm { 0 } else { self.qp as i8 };
+		let (mut coded, chroma) = (coded as u16, (coded >> 16) as u8);
 		if mb.transform_8x8 {
 			// Any nonzero coefficient in an 8x8 transform contributes to bS on all its edges.
 			for mask in [0x0033, 0x00cc, 0x3300, 0xcc00] {
@@ -534,6 +562,7 @@ impl Slice<'_> {
 			cbp,
 			chroma_mode,
 			dc_coded,
+			chroma,
 			ref_ctx: self.ref_ctx,
 			total: mb.total,
 			mvd: self.mvd_ctx,
@@ -569,15 +598,14 @@ impl Slice<'_> {
 	}
 
 	/// Decodes a skipped macroblock: `P_Skip` (8.4.1.1) or `B_Skip` (8.4.1.2).
-	fn skip(&mut self, addr: usize) -> Result<(), Error> {
-		let around = self.around(addr);
+	fn skip(&mut self, around: &Around) -> Result<(), Error> {
 		let mut motion = Motion::new();
 		if self.kind == SliceType::B {
 			let mut spatial = None;
-			self.direct(&around, &mut motion, 0..4, &mut spatial)?;
-			self.predict_direct(addr, &motion, [true; 4])?;
+			self.direct(around, &mut motion, 0..4, &mut spatial)?;
+			self.predict_direct(around, &motion, [true; 4])?;
 		} else {
-			let near @ [a, b, _] = self.near(&around, &motion, 0, 0, 0, 4);
+			let near @ [a, b, _] = self.near(around, &motion, 0, 0, 0, 4);
 			let still = Some((0, [0, 0]));
 			let mv = if a.is_none() || b.is_none() || a == still || b == still {
 				[0, 0]
@@ -586,48 +614,43 @@ impl Slice<'_> {
 			};
 			motion.mv[0] = [mv; 16];
 			motion.ref_idx[0] = [0; 4];
-			self.predict(addr, 0, 0, 4, 4, [0, -1], [mv, [0, 0]])?;
+			self.predict(around, (0, 0, 4, 4), [0, -1], [mv, [0, 0]])?;
 		}
 		self.mvd_ctx = [[[0; 2]; 16]; 2];
 		self.ref_ctx = [0; 2];
 		self.last_qp_delta = 0;
 		const SKIP: Mb = Mb::new();
-		self.store(addr, &SKIP, self.qp, &motion);
+		self.store(around.addr, &SKIP, 0, &motion);
 		Ok(())
 	}
 
 	/// Predicts and reconstructs a parsed macroblock.
 	fn reconstruct(&mut self, around: &Around, mb: &Mb) -> Result<(), Error> {
-		let addr = around.addr;
 		if mb.kind != Kind::Pcm {
 			self.qp = (self.qp + mb.qp_delta + 52) % 52;
 		}
 		self.last_qp_delta = mb.qp_delta;
+		let coded = coded(&mb.total);
 		let mut motion = Motion::new();
 		match mb.kind {
-			Kind::Pcm => self.pcm(addr, mb),
-			Kind::INxN => self.intra_nxn(around, mb)?,
-			Kind::I16x16(mode) => self.intra16x16(around, mb, mode)?,
-			_ => self.inter(around, mb, &mut motion)?,
-		}
-		if mb.kind.intra() && mb.kind != Kind::Pcm {
-			self.chroma_intra(around, mb.chroma_mode)?;
+			Kind::Pcm => self.pcm(around, mb),
+			Kind::INxN => self.intra_nxn(around, mb, coded)?,
+			Kind::I16x16(mode) => self.intra16x16(around, mb, mode, coded)?,
+			_ => self.inter(around, mb, coded, &mut motion)?,
 		}
 		if mb.kind != Kind::Pcm {
-			self.chroma_residual(addr, mb)?;
+			if mb.kind.intra() {
+				self.chroma_intra(around, mb.chroma_mode)?;
+			}
+			self.chroma_residual(around, mb, coded)?;
 		}
-		self.store(addr, mb, self.qp, &motion);
+		self.store(around.addr, mb, coded, &motion);
 		Ok(())
 	}
 
-	/// The top-left luma sample of macroblock `addr`.
-	fn origin(&self, addr: usize) -> (usize, usize) {
-		(16 * (addr % self.mbs.width), 16 * (addr / self.mbs.width))
-	}
-
 	/// Copies an `I_PCM` macroblock's samples into the picture.
-	fn pcm(&mut self, addr: usize, mb: &Mb) {
-		let (x, y) = self.origin(addr);
+	fn pcm(&mut self, around: &Around, mb: &Mb) {
+		let (x, y) = around.origin;
 		let luma = &mut self.pic.planes[0];
 		for row in 0..16 {
 			let at = (y + row + PAD) * luma.stride + x + PAD;
@@ -644,93 +667,109 @@ impl Slice<'_> {
 	}
 
 	/// An `I_NxN` macroblock: each block's mode, prediction, and residual in turn (8.3.1–2).
-	fn intra_nxn(&mut self, around: &Around, mb: &Mb) -> Result<(), Error> {
-		let addr = around.addr;
-		let (x0, y0) = self.origin(addr);
-		let mut modes = [2u8; 16];
+	fn intra_nxn(&mut self, around: &Around, mb: &Mb, coded: u32) -> Result<(), Error> {
+		let (x0, y0) = around.origin;
 		let step = if mb.transform_8x8 { 2 } else { 1 };
 		let group = step * step;
 		let neighbours = [around.a, around.b, around.c, around.d].map(|n| self.intra_ok(n));
-		let factors = Factors4x4::new(self.scaling.list4(true, 0), self.qp);
-		for blk in 0..16 / group {
-			let at = raster(blk * group);
+		let list = self.scaling.list4(true, 0);
+		let factors = (!mb.transform_8x8).then(|| Factors4x4::new(list, self.qp));
+		let factors8x8 = mb
+			.transform_8x8
+			.then(|| Factors8x8::new(self.scaling.list8(true), self.qp));
+		// The modes in rows of five that start left of the macroblock, from the row above it on.
+		let mut modes = [-1i8; 25];
+		let (left, top) = (self.modes_of(around.a), self.modes_of(around.b));
+		for i in 0..4 {
+			modes[5 * i + 5] = left[4 * i + 3];
+			modes[i + 1] = top[12 + i];
+		}
+		for (blk, &rem) in mb.rem_modes[..16 / group].iter().enumerate() {
+			let at = RASTER[blk * group];
 			let (x, y) = (at % 4, at / 4);
-			// The neighbours' modes, or 2 where they have none (8.3.1.1).
-			let a = if x > 0 {
-				Some(Some(modes[at - 1]))
-			} else {
-				around.a.map(|a| self.mode_of(a, 3 + 4 * y))
+			let place = 5 * y + x + 6;
+			// Either neighbour can force DC (8.3.1.1).
+			let predicted = match modes[place - 1].min(modes[place - 5]) {
+				-1 => 2,
+				mode => mode,
 			};
-			let b = if y > 0 {
-				Some(Some(modes[at - 4]))
+			let mode = if rem < 0 {
+				predicted
 			} else {
-				around.b.map(|b| self.mode_of(b, 12 + x))
-			};
-			let predicted = intra::predicted4x4(a, b);
-			let mode = match mb.rem_modes[blk] {
-				-1 => predicted,
-				rem if (rem as u8) < predicted => rem as u8,
-				rem => rem as u8 + 1,
+				rem + i8::from(rem >= predicted)
 			};
 			// Replicate an 8x8 mode so either block size can read any adjacent position.
-			for row in y..y + step {
-				modes[4 * row + x..4 * row + x + step].fill(mode);
+			modes[place] = mode;
+			if mb.transform_8x8 {
+				modes[place + 1] = mode;
+				modes[place + 5] = mode;
+				modes[place + 6] = mode;
 			}
 
 			let edges = Edges::block(blk * group, step, neighbours);
-			let (x, y) = (x0 + 4 * x, y0 + 4 * y);
-			if mb.transform_8x8 {
-				intra::pred8x8(&mut self.pic.planes[0], x, y, mode, edges)?;
-				self.luma_residual8x8(mb, blk, x, y)?;
-			} else {
-				intra::pred4x4(&mut self.pic.planes[0], x, y, mode, edges)?;
-				if mb.total[at] > 0 {
-					add(&mut self.pic.planes[0], x, y, &factors, &mb.luma[blk], None)?;
+			let plane = &mut self.pic.planes[0];
+			let (x, y, mode) = (x0 + 4 * x, y0 + 4 * y, mode as u8);
+			if let Some(factors) = &factors8x8 {
+				intra::pred8x8(plane, x, y, mode, edges)?;
+				if mb.cbp & (1 << blk) != 0 {
+					add8x8(plane, (x, y), factors, mb, blk)?;
+				}
+			} else if let Some(factors) = &factors {
+				intra::pred4x4(plane, x, y, mode, edges)?;
+				if coded & (1 << at) != 0 {
+					let stride = plane.stride;
+					factors.add(&mb.luma[blk], None, samples(plane, (x, y)), stride)?;
 				}
 			}
 		}
-		self.mbs.modes[addr] = modes;
+		self.mbs.modes[around.addr] = std::array::from_fn(|at| modes[at + at / 4 + 6] as u8);
 		Ok(())
 	}
 
-	/// Intra mode of block `at` of neighbour `n`: `None` when the
-	/// neighbour forces DC (inter under constrained intra prediction), 2 when it is not `I_NxN`.
-	fn mode_of(&self, n: usize, at: usize) -> Option<u8> {
-		if self.constrained && !self.pic.motion.intra[n] {
-			None
-		} else if self.mbs.neighbours[n].i_nxn {
-			Some(self.mbs.modes[n][at])
-		} else {
-			Some(2)
+	/// The intra modes of neighbour `n`'s blocks, in raster order, as its neighbours predict from them
+	/// (8.3.1.1): -1 where it forces DC, unavailable or inter under constrained intra prediction, and 2
+	/// where it is not `I_NxN`.
+	fn modes_of(&self, n: Option<usize>) -> [i8; 16] {
+		match n {
+			Some(n) if self.mbs.neighbours[n].i_nxn => self.mbs.modes[n].map(|mode| mode as i8),
+			n if self.intra_ok(n) || (n.is_some() && !self.constrained) => [2; 16],
+			_ => [-1; 16],
 		}
 	}
 
 	/// An Intra 16x16 macroblock (8.3.3, 8.5.10).
-	fn intra16x16(&mut self, around: &Around, mb: &Mb, mode: u8) -> Result<(), Error> {
-		let (x0, y0) = self.origin(around.addr);
+	fn intra16x16(&mut self, around: &Around, mb: &Mb, mode: u8, coded: u32) -> Result<(), Error> {
+		let (x0, y0) = around.origin;
 		let edges = Edges {
 			left: self.intra_ok(around.a),
 			top: self.intra_ok(around.b),
 			top_left: self.intra_ok(around.d),
 			top_right: false,
 		};
-		intra::pred16x16(&mut self.pic.planes[0], x0, y0, mode, edges)?;
+		let plane = &mut self.pic.planes[0];
+		intra::pred16x16(plane, x0, y0, mode, edges)?;
 		let mut dc = [0; 16];
 		let weights = self.scaling.list4(true, 0);
 		transform::luma_dc(&mb.dc, self.qp, weights[0], &mut dc)?;
+		let stride = plane.stride;
+		let dst = samples(plane, (x0, y0));
+		if coded as u16 == 0 {
+			for (y, dc) in dc.as_chunks::<4>().0.iter().enumerate() {
+				transform::add_dc(dc, &mut dst[4 * y * stride..], stride);
+			}
+			return Ok(());
+		}
 		let factors = Factors4x4::new(weights, self.qp);
-		for blk in 0..16 {
-			let at = raster(blk);
-			let ac = (mb.total[at] != 0).then_some(&mb.luma[blk]);
-			let (x, y) = (x0 + 4 * (at % 4), y0 + 4 * (at / 4));
-			add_apart(&mut self.pic.planes[0], x, y, &factors, dc[at], ac)?;
+		for (at, dc) in dc.into_iter().enumerate() {
+			let ac = (coded & (1 << at) != 0).then_some(&mb.luma[RASTER[at]]);
+			add_apart(&mut dst[4 * (at / 4 * stride + at % 4)..], stride, &factors, dc, ac)?;
 		}
 		Ok(())
 	}
 
 	/// Intra chroma prediction (8.3.4).
 	fn chroma_intra(&mut self, around: &Around, mode: u8) -> Result<(), Error> {
-		let (x0, y0) = self.origin(around.addr);
+		let (x0, y0) = around.origin;
 		let edges = Edges {
 			left: self.intra_ok(around.a),
 			top: self.intra_ok(around.b),
@@ -744,58 +783,60 @@ impl Slice<'_> {
 	}
 
 	/// Both chroma residuals (8.5.11).
-	fn chroma_residual(&mut self, addr: usize, mb: &Mb) -> Result<(), Error> {
+	fn chroma_residual(&mut self, around: &Around, mb: &Mb, coded: u32) -> Result<(), Error> {
 		if mb.cbp >> 4 == 0 {
 			return Ok(());
 		}
-		let (x0, y0) = self.origin(addr);
-		for c in 0..2 {
+		let (x0, y0) = around.origin;
+		for (c, plane) in self.pic.planes[1..].iter_mut().enumerate() {
 			let qpc = chroma_qp((self.qp + self.chroma_qp_offset[c]).clamp(0, 51));
 			let weights = self.scaling.list4(mb.kind.intra(), c + 1);
 			let dc = transform::chroma_dc(&mb.chroma_dc[c], qpc, weights[0])?;
+			let coded = coded >> (16 + 4 * c) & 15;
+			let stride = plane.stride;
+			let dst = samples(plane, (x0 / 2, y0 / 2));
+			if coded == 0 {
+				let [a, b, c, d] = dc;
+				transform::add_dc(&[a, b], dst, stride);
+				transform::add_dc(&[c, d], &mut dst[4 * stride..], stride);
+				continue;
+			}
 			let factors = Factors4x4::new(weights, qpc);
 			for (blk, dc) in dc.into_iter().enumerate() {
-				let ac = (mb.total[16 + 4 * c + blk] != 0).then_some(&mb.chroma_ac[c][blk]);
-				let (x, y) = (x0 / 2 + 4 * (blk % 2), y0 / 2 + 4 * (blk / 2));
-				add_apart(&mut self.pic.planes[1 + c], x, y, &factors, dc, ac)?;
+				let ac = (coded & (1 << blk) != 0).then_some(&mb.chroma_ac[c][blk]);
+				add_apart(&mut dst[4 * (blk / 2 * stride + blk % 2)..], stride, &factors, dc, ac)?;
 			}
 		}
 		Ok(())
 	}
 
 	/// The luma residual of an inter macroblock.
-	fn inter_residual(&mut self, addr: usize, mb: &Mb) -> Result<(), Error> {
+	fn inter_residual(&mut self, around: &Around, mb: &Mb, coded: u32) -> Result<(), Error> {
 		if mb.cbp & 15 == 0 {
 			return Ok(());
 		}
-		let (x0, y0) = self.origin(addr);
+		let (x0, y0) = around.origin;
+		let plane = &mut self.pic.planes[0];
 		if mb.transform_8x8 {
-			for blk in 0..4 {
-				self.luma_residual8x8(mb, blk, x0 + 8 * (blk % 2), y0 + 8 * (blk / 2))?;
+			let factors = Factors8x8::new(self.scaling.list8(false), self.qp);
+			for blk in (0..4).filter(|blk| mb.cbp & (1 << blk) != 0) {
+				add8x8(plane, (x0 + 8 * (blk % 2), y0 + 8 * (blk / 2)), &factors, mb, blk)?;
 			}
 			return Ok(());
 		}
 		let factors = Factors4x4::new(self.scaling.list4(false, 0), self.qp);
-		for blk in 0..16 {
-			let at = raster(blk);
-			if mb.total[at] == 0 {
-				continue;
-			}
-			let (x, y) = (x0 + 4 * (at % 4), y0 + 4 * (at / 4));
-			add(&mut self.pic.planes[0], x, y, &factors, &mb.luma[blk], None)?;
-		}
-		Ok(())
-	}
-
-	/// Adds the luma residual of 8x8 block `blk` at (`x`, `y`).
-	fn luma_residual8x8(&mut self, mb: &Mb, blk: usize, x: usize, y: usize) -> Result<(), Error> {
-		if mb.cbp & (1 << blk) != 0 {
-			let weights = self.scaling.list8(mb.kind.intra());
-			let levels = mb.luma.as_chunks::<4>().0[blk].as_flattened();
-			let levels = levels.first_chunk().expect("64 levels");
-			let plane = &mut self.pic.planes[0];
-			let at = (y + PAD) * plane.stride + x + PAD;
-			Factors8x8::new(weights, self.qp).add(levels, &mut plane.data[at..], plane.stride)?;
+		let stride = plane.stride;
+		let dst = samples(plane, (x0, y0));
+		let mut left = coded as u16;
+		while left != 0 {
+			let at = left.trailing_zeros() as usize % 16;
+			left &= left - 1;
+			factors.add(
+				&mb.luma[RASTER[at]],
+				None,
+				&mut dst[4 * (at / 4 * stride + at % 4)..],
+				stride,
+			)?;
 		}
 		Ok(())
 	}
@@ -823,37 +864,47 @@ pub fn mv_range(level: Level) -> [(i32, i32); 2] {
 	}
 }
 
+/// The 4x4 blocks holding coefficients, a bit each, from their counts in [`Mb::total`]'s order.
+fn coded(total: &[u8; 24]) -> u32 {
+	total
+		.as_chunks::<8>()
+		.0
+		.iter()
+		.enumerate()
+		.fold(0, |coded, (i, counts)| {
+			// No count passes 16, so a nonzero one, and nothing else, carries into its byte's top bit.
+			// The product gathers those eight bits at the top.
+			let some = (u64::from_le_bytes(*counts) + 0x7f7f_7f7f_7f7f_7f7f) & 0x8080_8080_8080_8080;
+			coded | (((some >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u32) << (8 * i)
+		})
+}
+
+/// `plane`'s samples from (`x`, `y`) on.
+fn samples(plane: &mut Plane, (x, y): (usize, usize)) -> &mut [u8] {
+	let at = (y + PAD) * plane.stride + x + PAD;
+	&mut plane.data[at..]
+}
+
+/// Adds the residual of luma 8x8 block `blk` of `mb` to the prediction at `at` of `plane`.
+fn add8x8(plane: &mut Plane, at: (usize, usize), factors: &Factors8x8, mb: &Mb, blk: usize) -> Result<(), Error> {
+	let levels = mb.luma.as_chunks::<4>().0[blk].as_flattened();
+	let levels = levels.first_chunk().expect("64 levels");
+	let stride = plane.stride;
+	factors.add(levels, samples(plane, at), stride)
+}
+
 /// Adds the residual of a 4x4 block whose DC coefficient `dc` was coded and scaled apart, with its AC
-/// levels, if coded, to the prediction at (`x`, `y`) of `plane`.
+/// levels, if coded, to the prediction in `dst`.
 fn add_apart(
-	plane: &mut Plane,
-	x: usize,
-	y: usize,
+	dst: &mut [u8],
+	stride: usize,
 	factors: &Factors4x4,
 	dc: i32,
 	ac: Option<&[i32; 16]>,
 ) -> Result<(), Error> {
 	if let Some(levels) = ac {
-		add(plane, x, y, factors, levels, Some(dc))?;
-	} else if dc != 0 {
-		let stride = plane.stride;
-		let at = (y + PAD) * stride + x + PAD;
-		transform::add_dc4x4(dc, &mut plane.data[at..], stride);
+		return factors.add(levels, Some(dc), dst, stride);
 	}
+	transform::add_dc(&[dc], dst, stride);
 	Ok(())
-}
-
-/// Adds the residual of a 4x4 block's `levels`, with `dc` if coded apart, to the prediction at
-/// (`x`, `y`) of `plane`.
-fn add(
-	plane: &mut Plane,
-	x: usize,
-	y: usize,
-	factors: &Factors4x4,
-	levels: &[i32; 16],
-	dc: Option<i32>,
-) -> Result<(), Error> {
-	let stride = plane.stride;
-	let at = (y + PAD) * stride + x + PAD;
-	factors.add(levels, dc, &mut plane.data[at..], stride)
 }
