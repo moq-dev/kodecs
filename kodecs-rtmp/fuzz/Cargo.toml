@@ -1,5 +1,5 @@
 # The libFuzzer harnesses for kodecs-rtmp's AMF0 receive views, chunk decoder, handshake, and
-# sessions. `just fuzz <bin>` drives each, and fuzz.yml runs each nightly for five minutes.
+# whole connections. `just fuzz <bin>` drives each, and fuzz.yml runs each nightly for five minutes.
 #
 # The target bodies live in kodecs-rtmp's `fuzz` module, not here: sharing the body is what
 # lets the crate's own tests replay the corpus on stable.

@@ -7,7 +7,7 @@ use thiserror::Error;
 /// [`ChunkDeserializer::get_next_message`]: super::ChunkDeserializer::get_next_message
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum ChunkDeserializationError {
+pub(crate) enum ChunkDeserializationError {
 	/// The RTMP chunk format requires that RTMP chunks that are not type 0 utilize information
 	/// from the previously received chunk on that same chunk stream id.  This error occurs when a
 	/// non-0 chunk is received on a stream that has not received a type 0 chunk yet.

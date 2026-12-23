@@ -1,11 +1,10 @@
 use super::{Config, Connect, Message, PlayOptions, PlayStart};
 use crate::amf0::{Amf0Value, Value, Values};
-use crate::messages::{Amf0Message, MessagePayload, PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
-use crate::sessions::capabilities::exact_u32;
-use crate::sessions::server::{create_error_packet, create_status_object};
-use crate::sessions::{CodecError, PublishMode};
+use crate::capabilities::exact_u32;
+use crate::io::Media;
+use crate::messages::{Command, MessagePayload, PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
 use crate::time::RtmpTimestamp;
-use crate::{Error, Io};
+use crate::{Error, Io, PublishMode};
 use std::collections::HashMap;
 use std::mem;
 use std::time::Duration;
@@ -111,7 +110,6 @@ impl Session {
 				zero,
 				0,
 				true,
-				false,
 			)?,
 			connection.send(
 				RtmpMessage::SetPeerBandwidth {
@@ -121,14 +119,12 @@ impl Session {
 				zero,
 				0,
 				true,
-				false,
 			)?,
 			connection.send(
 				RtmpMessage::command("onBWDone", 0.0, Amf0Value::Null, vec![Amf0Value::Number(BW_DONE)]),
 				zero,
 				0,
 				true,
-				false,
 			)?,
 		];
 		setup.iter().try_for_each(|packet| self.io.queue_reply(packet))
@@ -136,7 +132,7 @@ impl Session {
 
 	/// Queues an `onStatus` on the stream.
 	pub(super) fn status(&mut self, code: &str, description: &str, timestamp: RtmpTimestamp) -> Result<(), Error> {
-		let status = Amf0Value::Object(create_status_object("status", code, description));
+		let status = Amf0Value::Object(status_object("status", code, description));
 		self.io.reply(
 			RtmpMessage::command("onStatus", 0.0, Amf0Value::Null, vec![status]),
 			timestamp,
@@ -148,9 +144,7 @@ impl Session {
 	/// that already withdrew it.
 	pub(super) fn reject(mut self, code: &str, description: &str, now: Duration) -> Result<Io, Error> {
 		if !self.closed {
-			let timestamp = RtmpTimestamp::from_elapsed(now);
-			let packet = create_error_packet(&mut self.io.connection, code, description, 0.0, STREAM, timestamp)?;
-			self.io.queue_reply(&packet)?;
+			self.refuse(code, description, 0.0, STREAM, RtmpTimestamp::from_elapsed(now))?;
 			self.io.end();
 		}
 		Ok(self.io)
@@ -170,46 +164,30 @@ impl Session {
 			15 => return Ok(None),
 			_ => {}
 		}
-		// Data types 15 and 18 returned above, so only commands remain.
-		if let Some(Amf0Message::Command {
-			name,
-			transaction_id,
-			object,
-			arguments,
-		}) = payload.amf0().map_err(CodecError::from)?
-		{
-			return self.command(
-				Command {
-					stream_id: payload.message_stream_id,
-					name,
-					transaction_id,
-					object,
-					arguments,
-				},
-				timestamp,
-			);
+		if let Some(command) = payload.command()? {
+			return self.command(payload.message_stream_id, command, timestamp);
 		}
-		let message = match self.io.control(&payload, timestamp)? {
-			Some(RtmpMessage::AudioData { data }) => Message::Audio {
-				data,
-				timestamp: payload.timestamp,
-			},
-			Some(RtmpMessage::VideoData { data }) => Message::Video {
-				data,
-				timestamp: payload.timestamp,
-			},
-			_ => return Ok(None),
+		let sent = payload.timestamp;
+		let message = match self.io.media(&payload, timestamp)? {
+			Some(Media::Audio(data)) => Message::Audio { data, timestamp: sent },
+			Some(Media::Video(data)) => Message::Video { data, timestamp: sent },
+			None => return Ok(None),
 		};
 		Ok(streaming.then_some(Event::Message(message)))
 	}
 
-	fn command(&mut self, command: Command<'_>, timestamp: RtmpTimestamp) -> Result<Option<Event>, Error> {
+	fn command(
+		&mut self,
+		stream_id: u32,
+		command: Command<'_>,
+		timestamp: RtmpTimestamp,
+	) -> Result<Option<Event>, Error> {
 		match command.name {
 			"connect" => self.connect(command, timestamp)?,
 			"createStream" => self.create_stream(command, timestamp)?,
-			"publish" | "play" => return self.request(command, timestamp),
+			"publish" | "play" => return self.request(stream_id, command, timestamp),
 			// closeStream is sent on the stream it closes; deleteStream names it as an argument.
-			"closeStream" => return self.close_stream(command.stream_id, timestamp),
+			"closeStream" => return self.close_stream(stream_id, timestamp),
 			"deleteStream" => {
 				if let Some(Value::Number(number)) = command.arguments.into_iter().next()
 					&& let Some(stream_id) = exact_u32(number)
@@ -236,7 +214,7 @@ impl Session {
 		let transaction_id = connect.transaction_id;
 		let connect = Connect::parse(connect.object).ok_or(Error::NoAppName)?;
 		let description = format!("Successfully connected on app: {}", connect.app);
-		let mut status = create_status_object("status", "NetConnection.Connect.Success", &description);
+		let mut status = status_object("status", "NetConnection.Connect.Success", &description);
 		status.insert("objectEncoding".to_owned(), Amf0Value::Number(connect.object_encoding));
 		self.state = State::Connected(connect);
 		let result = RtmpMessage::command(
@@ -274,8 +252,13 @@ impl Session {
 	}
 
 	/// Raises a valid `publish` or `play` on the created stream, and refuses any other.
-	fn request(&mut self, mut request: Command<'_>, timestamp: RtmpTimestamp) -> Result<Option<Event>, Error> {
-		match self.parse_request(&mut request) {
+	fn request(
+		&mut self,
+		stream_id: u32,
+		mut request: Command<'_>,
+		timestamp: RtmpTimestamp,
+	) -> Result<Option<Event>, Error> {
+		match self.parse_request(stream_id, &mut request) {
 			Ok((stream_key, kind)) => {
 				let State::Created(connect) = mem::replace(&mut self.state, State::Requested) else {
 					unreachable!("a valid request needs a created stream");
@@ -287,7 +270,7 @@ impl Session {
 				})))
 			}
 			Err((code, description)) => {
-				self.refuse(code, description, request.transaction_id, request.stream_id, timestamp)?;
+				self.refuse(code, description, request.transaction_id, stream_id, timestamp)?;
 				Ok(None)
 			}
 		}
@@ -295,7 +278,11 @@ impl Session {
 
 	/// The stream key and options of a `publish` or `play`, or the status code and description
 	/// that refuse it.
-	fn parse_request(&self, request: &mut Command<'_>) -> Result<(String, Kind), (&'static str, &'static str)> {
+	fn parse_request(
+		&self,
+		stream_id: u32,
+		request: &mut Command<'_>,
+	) -> Result<(String, Kind), (&'static str, &'static str)> {
 		const PUBLISH: &str = "NetStream.Publish.Failed";
 		const PLAY: &str = "NetStream.Play.Failed";
 		let publish = request.name == "publish";
@@ -308,7 +295,7 @@ impl Session {
 			});
 		};
 		match self.state {
-			State::Created(_) if request.stream_id == STREAM => {}
+			State::Created(_) if stream_id == STREAM => {}
 			State::Handshake(_) | State::Started(_) if publish => {
 				return Err((PUBLISH, "Can't publish before connecting"));
 			}
@@ -358,19 +345,16 @@ impl Session {
 		stream_id: u32,
 		timestamp: RtmpTimestamp,
 	) -> Result<(), Error> {
-		let connection = &mut self.io.connection;
-		let packet = create_error_packet(connection, code, description, transaction_id, stream_id, timestamp)?;
-		self.io.queue_reply(&packet)
+		let status = Amf0Value::Object(status_object("error", code, description));
+		let error = RtmpMessage::command("_error", transaction_id, Amf0Value::Null, vec![status]);
+		self.io.reply(error, timestamp, stream_id)
 	}
 }
 
-/// An AMF0 command borrowed from the message that carried it.
-struct Command<'a> {
-	stream_id: u32,
-	name: &'a str,
-	transaction_id: f64,
-	object: Value<'a>,
-	arguments: Values<'a>,
+fn status_object(level: &str, code: &str, description: &str) -> HashMap<String, Amf0Value> {
+	[("level", level), ("code", code), ("description", description)]
+		.map(|(name, value)| (name.to_owned(), Amf0Value::Utf8String(value.to_owned())))
+		.into()
 }
 
 impl PlayOptions {

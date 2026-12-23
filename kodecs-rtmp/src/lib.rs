@@ -1,21 +1,23 @@
-//! Networking-agnostic RTMP: a [`Client`] and a [`Server`], the handshake, the chunk/message codec, AMF0, and
-//! the high-level [`sessions::ServerSession`]/[`sessions::ClientSession`] state machines.
+//! Networking-agnostic RTMP: a [`Server`] and a [`Client`] that each take a connection from its
+//! first byte to its one publish or playback, then hand it to a role with only the calls that
+//! make sense there.
 //!
-//! Serve with [`Server`]: it answers the handshake and hands each client's one publish or
-//! play to a role with only the calls that make sense there. [`server`] shows the loop.
-//! Publish to or play from another server with [`Client`], which [`client`] shows.
+//! | | The client publishes | The client plays |
+//! | --- | --- | --- |
+//! | We serve | [`server::Publisher`] receives | [`server::Player`] sends |
+//! | We dial | [`client::Publisher`] sends | [`client::Player`] receives |
 //!
-//! Feed the sessions the bytes read from a socket and write back the bytes they return. The
-//! server session hands back audio, video, and type-18 script data payloads on the
-//! publishing stream unparsed and unvalidated, and reports type-15 data without its
-//! bytes; read script data with [`amf0::Values::decode`]. The client session hands back
-//! played audio and video unparsed, applies `onMetaData` as
-//! [`sessions::StreamMetadata`], and reports other or undecodable script data without
-//! its bytes.
-//! Pass each session the monotonic time elapsed since its creation. It uses
-//! this duration to timestamp control messages, commands, and metadata in
-//! milliseconds modulo 2^32. The server setup packets and the client's Set
-//! Chunk Size message on connection acceptance use timestamp zero.
+//! Nothing here opens a socket or reads a clock. Every state of a connection holds its [`Io`]:
+//! write what [`Io::outgoing`] holds, hand [`Io::read`] what the socket returns, and poll the
+//! state with the monotonic time elapsed since the connection began. A poll answers what the
+//! peer asked, returns what it sent, and hands off to the next state once the peer has asked or answered.
+//! [`server`] and [`client`] show the loop.
+//!
+//! Audio, video, and script data cross as the bytes of an FLV tag's body, neither parsed nor
+//! validated. Read script data such as `onMetaData` with [`amf0::Values::decode`], and write it
+//! with [`amf0::serialize`]. Enhanced RTMP capabilities go out through
+//! [`server::Config::connect_properties`] and [`client::Config::connect_properties`], and the
+//! peer's arrive in [`server::Connect`] and [`client::Connected`].
 //!
 //! Forked from the unmaintained `rml_rtmp` 0.8.0
 //! (github.com/KallDrexx/rust-media-libs, MIT, Copyright (c) Matthew Shapiro;
@@ -24,8 +26,8 @@
 //! carries that crate's hardening for untrusted input:
 //! - borrowed AMF0 receive views, bounded nesting, and a nonzero incoming chunk size.
 //! - independent per-CSID message assembly with bounded connection state.
-//! - `sessions::ServerSession::set_connect_response_properties`, so a server
-//!   can advertise enhanced-RTMP capabilities in the connect `_result`.
+//! - replies that hold back reading until they are sent, so a peer that never reads them stalls
+//!   instead of growing memory.
 //!
 //! # Upstream
 //!
@@ -44,7 +46,7 @@
 //! - [`bac6a385`](https://github.com/KallDrexx/rust-media-libs/commit/bac6a3857f056671113169bcb4db0aeff4177951)
 //!   simplifies an unvendored example's socket writer.
 //! - [`953fc41d`](https://github.com/KallDrexx/rust-media-libs/commit/953fc41df2369d64e9c677369c706da797592e49)
-//!   makes publish modes case-insensitive, already present in `sessions::server`.
+//!   makes publish modes case-insensitive, already present in [`PublishMode`].
 //!
 //! No code ports were needed. The upstream repository advisories, GitHub
 //! Advisory Database (both crate names), and RustSec advisory database had no
@@ -55,36 +57,35 @@
 #![warn(unreachable_pub, unnameable_types)]
 
 pub mod amf0;
-
-pub mod chunk_io;
 pub mod client;
-mod error;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
-pub mod handshake;
-mod io;
-pub mod messages;
 pub mod server;
-pub mod sessions;
 pub mod time;
 
+mod capabilities;
+mod chunk_io;
+mod connection;
+#[cfg(any(test, feature = "fuzz"))]
+mod drive;
+mod error;
+mod handshake;
+mod io;
+mod messages;
+mod publish_mode;
+
+pub use capabilities::FourCcSupport;
 pub use client::Client;
 pub use error::Error;
 pub use io::Io;
+pub use publish_mode::PublishMode;
 pub use server::Server;
-pub use sessions::{FourCcSupport, PublishMode};
 
-/// Sessions move between threads and across `catch_unwind` in their callers.
+/// Connections move between threads and across `catch_unwind` in their callers.
 #[cfg(test)]
 #[test]
-fn sessions_stay_send_sync_and_unwind_safe() {
+fn connections_stay_send_sync_and_unwind_safe() {
 	fn check<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
-	check::<sessions::ServerSession>();
-	check::<sessions::ServerSessionAny>();
-	check::<sessions::ClientSession>();
-	check::<sessions::ClientSessionAny>();
-	check::<sessions::ServerSessionConfig>();
-	check::<sessions::ClientSessionConfig>();
 	check::<Client<client::Publisher>>();
 	check::<Client<client::Player>>();
 	check::<client::Publisher>();

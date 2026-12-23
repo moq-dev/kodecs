@@ -2,8 +2,7 @@
 
 Coverage-guided fuzzing of what a remote peer reaches first: the AMF0 decoder for RTMP
 commands and script data (`amf0`), the chunk decoder (`rtmp_chunk`), the handshake
-(`rtmp_handshake`), and all of them together behind the server and client sessions
-(`session`).
+(`rtmp_handshake`), and all of them together behind the server and client (`session`).
 
 Run from the workspace root.
 
@@ -49,21 +48,20 @@ the input after its handshake), and the second byte seeds how each side's bytes 
 into reads. The seeds are seeded peers, the original handshake's echoing peer, and each
 capture's handshake.
 
-For `session`, the first byte picks the session modulo 3 (a server, a client that plays,
-or a client that publishes), and the quotient's bit pairs answer each request the
-session raises in turn: 1 rejects, 2 stops, and 0 or 3 accepts. The second byte seeds
-how the rest splits into reads (0 keeps it whole, so a server stops at connect: the
-commands after it arrive before the target can accept it), and the rest is the peer's
-bytes from the start of the handshake. The seeds are the real connections in
-`src/fuzz/captures/`, under `src/` so the published crate carries them, and scripted
-peers that advertise Enhanced RTMP, send Set Peer Bandwidth, and close their stream
-with `closeStream`, answered so they reach rejection and stopping too. Each handshake
-fills its own packets from a fixed seed (`Handshake::with_seed`), so every input
+For `session`, the first byte modulo 3 picks our side (a server, a client that plays, or a
+client that publishes), and the quotient modulo 4 how the driver answers. A server accepts
+the request (0), rejects it (1), accepts it and finishes a playback (2), or reads on
+before accepting it (3). On 2 a client finishes its publish once accepted. The second byte
+seeds how the rest splits into reads (0 keeps it whole), and the rest is the peer's bytes
+from the start of the handshake. The seeds are the real connections in
+`src/fuzz/captures/`, under `src/` so the published crate carries them, and scripted peers
+that advertise Enhanced RTMP, send Set Peer Bandwidth, and close their stream with
+`closeStream`. Each handshake fills its own packets from a fixed seed, so every input
 replays the same run.
 
 ## What the targets assert
 
-`amf0`: reading a message through the session's borrowed views and walking its values
+`amf0`: reading a message through the borrowed views and walking its values
 allocates nothing during AMF0 decoding. The views refer to the message's
 already-buffered bytes.
 
@@ -79,14 +77,12 @@ when the peer's version byte and two packets have arrived, hands back every byte
 them, sends each of its own packets once, and holds less than a packet while waiting.
 With a real peer, both sides complete.
 
-`session`: nothing panics, with each request the session raises accepted, rejected, or
-stopped as the input chooses. After each read the handshake holds less than a packet,
-and the chunk decoder's buffered input, chunk streams, and incomplete messages stay
-within the limits it enforces on a peer. Every packet the session sends back decodes on
-a peer decoder fed everything the session sent.
-A client that stopped its stream never fails on `onStatus` or media for that stream still in
-flight: the target decodes the server's bytes alongside the session and fails when such a
-read, carrying nothing on any other stream, ends it.
+`session`: nothing panics, whatever the driver answers. After each read the handshake
+holds less than a packet, and the chunk decoder's buffered input, chunk streams, and
+incomplete messages stay within the limits it enforces on a peer. Once polled dry with its
+replies sent, a connection reads on, and one that is over never does. Every byte sent back
+decodes on a peer decoder. The input split into reads and the same input whole give the
+driver the same messages and the peer the same replies, acknowledgements aside.
 
 ## When something fails
 

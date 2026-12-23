@@ -4,7 +4,7 @@ use thiserror::Error;
 /// An error serializing an RTMP message into RTMP chunks.
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum ChunkSerializationError {
+pub(crate) enum ChunkSerializationError {
 	/// The RTMP specification states that a message cannot be more than 16,777,215 bytes, even
 	/// when split across multiple RTMP chunks.  This error is returned if an RTMP message is passed
 	/// in that is larger than this amount.

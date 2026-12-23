@@ -3,11 +3,16 @@
 //!
 //! Run with `cargo bench -p kodecs-rtmp --bench chunk_interleaving`.
 
-use std::fmt;
+mod pair;
 
-use kodecs_rtmp::chunk_io::ChunkDeserializer;
+use std::fmt;
+use std::time::Duration;
+
+use kodecs_rtmp::client::{Client, Config};
+use kodecs_rtmp::server::{Message, Publisher, Request};
 use swole::bench;
 
+/// A video message in chunks of `chunk` bytes, the first under a full header.
 fn message(csid: u16, length: usize, chunk: usize) -> Vec<u8> {
 	let basic = if csid < 64 {
 		vec![csid as u8]
@@ -54,39 +59,48 @@ fn chunks() -> Vec<Chunks> {
 	cases
 }
 
-/// A decoder holding `ids - 1` incomplete messages, and the hot message to decode.
+/// A server holding `ids - 1` incomplete messages, and the hot message to decode.
 struct Interleaved {
-	decoder: ChunkDeserializer,
+	publisher: Publisher,
 	bytes: Vec<u8>,
 	length: usize,
 }
 
 fn interleaved(case: Chunks) -> Interleaved {
-	let mut decoder = ChunkDeserializer::new();
-	decoder.set_max_chunk_size(case.chunk).unwrap();
+	let client = Client::publish(Config::default(), "live", "stream", [0; 32]);
+	let (_, Request::Publish(publish)) = pair::request(client) else {
+		panic!("the client asked to publish");
+	};
+	let mut publisher = publish.accept(Duration::ZERO).unwrap();
+	// Set Chunk Size, on chunk stream 2.
+	let mut waiting = vec![2, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0];
+	waiting.extend((case.chunk as u32).to_be_bytes());
 	for csid in 3..(case.ids + 2) {
 		let bytes = message(csid, case.chunk * 2, case.chunk);
 		let header = if csid < 64 { 12 } else { 13 };
-		assert!(
-			decoder
-				.get_next_message(&bytes[..header + case.chunk])
-				.unwrap()
-				.is_none()
-		);
+		waiting.extend(&bytes[..header + case.chunk]);
 	}
+	pair::sent(publisher.io());
+	assert_eq!(publisher.poll_message(Duration::ZERO).unwrap(), None);
+	publisher.io().read(&waiting).unwrap();
+	assert_eq!(publisher.poll_message(Duration::ZERO).unwrap(), None);
 	Interleaved {
-		decoder,
+		publisher,
 		bytes: message(2, case.length, case.chunk),
 		length: case.length,
 	}
 }
 
 #[bench(args = chunks(), setup = interleaved, bytes = |case: Chunks| case.length)]
-fn rtmp_chunks(input: &mut Interleaved) -> kodecs_rtmp::messages::MessagePayload {
-	let payload = input.decoder.get_next_message(&input.bytes).unwrap().unwrap();
-	assert_eq!(payload.data.len(), input.length);
-	assert!(input.decoder.get_next_message(&[]).unwrap().is_none());
-	payload
+fn rtmp_chunks(input: &mut Interleaved) -> Option<Message> {
+	let publisher = &mut input.publisher;
+	let io = publisher.io();
+	io.sent(io.outgoing().len());
+	io.read(&input.bytes).unwrap();
+	let message = publisher.poll_message(Duration::ZERO).unwrap();
+	assert!(matches!(&message, Some(Message::Video { data, .. }) if data.len() == input.length));
+	assert!(publisher.poll_message(Duration::ZERO).unwrap().is_none());
+	message
 }
 
 mod rtmp_amf0 {
@@ -123,45 +137,33 @@ mod rtmp_connect_fourccs {
 
 	use swole::bench;
 
+	use crate::pair;
 	use kodecs_rtmp::amf0::Amf0Value;
-	use kodecs_rtmp::chunk_io::ChunkSerializer;
-	use kodecs_rtmp::messages::RtmpMessage;
-	use kodecs_rtmp::sessions::{ServerSession, ServerSessionConfig, ServerSessionResult};
-	use kodecs_rtmp::time::RtmpTimestamp;
+	use kodecs_rtmp::client::{Client, Config};
+	use kodecs_rtmp::server::{Server, Step};
 
 	const COUNTS: [usize; 3] = [16, 256, 4096];
 
-	/// A fresh session and a `connect` command whose `field` holds `value`.
-	fn connect(field: &str, value: Amf0Value) -> (ServerSession, Vec<u8>) {
-		let message = RtmpMessage::Amf0Command {
-			command_name: "connect".into(),
-			transaction_id: 1.0,
-			command_object: Amf0Value::Object(
-				[
-					("app".into(), Amf0Value::Utf8String("live".into())),
-					(field.into(), value),
-				]
-				.into_iter()
-				.collect(),
-			),
-			additional_arguments: Vec::new(),
-		};
-		let payload = message.into_message_payload(RtmpTimestamp::new(0), 0).unwrap();
-		let packet = ChunkSerializer::new().serialize(&payload, false, false).unwrap();
-		let session = ServerSession::new(ServerSessionConfig::new()).unwrap().0;
-		(session, packet.bytes)
+	/// A server past the handshake and a `connect` command whose `field` holds `value`.
+	fn connect(field: &str, value: Amf0Value) -> (Server, Vec<u8>) {
+		let mut config = Config::default();
+		config.connect_properties.insert(field.to_owned(), value);
+		let client = Client::publish(config, "live", "stream", [0; 32]);
+		let (_, mut server, connect) = pair::greeted(client);
+		pair::sent(server.io());
+		(server, connect)
 	}
 
 	fn names(count: usize) -> impl Iterator<Item = String> {
 		(0..count).rev().map(|id| format!("{id:04x}"))
 	}
 
-	fn array_input(count: usize) -> (ServerSession, Vec<u8>) {
+	fn array_input(count: usize) -> (Server, Vec<u8>) {
 		let value = Amf0Value::StrictArray(names(count).map(Amf0Value::Utf8String).collect());
 		connect("fourCcList", value)
 	}
 
-	fn object_input(count: usize) -> (ServerSession, Vec<u8>) {
+	fn object_input(count: usize) -> (Server, Vec<u8>) {
 		let value = Amf0Value::Object(
 			names(count)
 				.map(|name| (name.clone(), Amf0Value::Utf8String(name)))
@@ -170,29 +172,29 @@ mod rtmp_connect_fourccs {
 		connect("fourCcList", value)
 	}
 
-	fn info_map_input(count: usize) -> (ServerSession, Vec<u8>) {
+	fn info_map_input(count: usize) -> (Server, Vec<u8>) {
 		let value = Amf0Value::Object(names(count).map(|name| (name, Amf0Value::Number(1.0))).collect());
 		connect("videoFourCcInfoMap", value)
 	}
 
-	/// Handles the command in a fresh session, which drops inside the measurement; the packet
-	/// is returned so its free does not count.
-	fn handle((session, packet): (ServerSession, Vec<u8>)) -> (Vec<ServerSessionResult>, Vec<u8>) {
-		(session.handle_input(&packet, Duration::ZERO).unwrap().1, packet)
+	/// Handles the command, returning everything so that no free counts.
+	fn handle((mut server, connect): (Server, Vec<u8>)) -> (Step, Vec<u8>) {
+		server.io().read(&connect).unwrap();
+		(server.poll_request(Duration::ZERO), connect)
 	}
 
 	#[bench(args = COUNTS, setup = array_input, items = |count| count)]
-	fn array(input: (ServerSession, Vec<u8>)) -> (Vec<ServerSessionResult>, Vec<u8>) {
+	fn array(input: (Server, Vec<u8>)) -> (Step, Vec<u8>) {
 		handle(input)
 	}
 
 	#[bench(args = COUNTS, setup = object_input, items = |count| count)]
-	fn object(input: (ServerSession, Vec<u8>)) -> (Vec<ServerSessionResult>, Vec<u8>) {
+	fn object(input: (Server, Vec<u8>)) -> (Step, Vec<u8>) {
 		handle(input)
 	}
 
 	#[bench(args = COUNTS, setup = info_map_input, items = |count| count)]
-	fn info_map(input: (ServerSession, Vec<u8>)) -> (Vec<ServerSessionResult>, Vec<u8>) {
+	fn info_map(input: (Server, Vec<u8>)) -> (Step, Vec<u8>) {
 		handle(input)
 	}
 }

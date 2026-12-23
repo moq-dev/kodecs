@@ -21,7 +21,7 @@ const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 /// Due to the nature of the RTMP chunk protocol it is required that every byte going through the
 /// wire is sent to the same `ChunkDeserializer` instance, as future chunks can rely on previous
 /// chunks, so any chunks missing from the stream may cause deserialization errors.
-pub struct ChunkDeserializer {
+pub(crate) struct ChunkDeserializer {
 	max_chunk_size: usize,
 	stage: ParseStage,
 	assemblies: HashMap<u32, Assembly>,
@@ -70,7 +70,7 @@ impl ChunkDeserializer {
 	///
 	/// Per the RTMP specification an initial `ChunkDeserializer` is expecting RTMP chunks with
 	/// a max size of 128 bytes.
-	pub fn new() -> ChunkDeserializer {
+	pub(crate) fn new() -> ChunkDeserializer {
 		ChunkDeserializer {
 			max_chunk_size: INITIAL_MAX_CHUNK_SIZE,
 			stage: ParseStage::Csid,
@@ -93,57 +93,10 @@ impl ChunkDeserializer {
 	/// A message that arrived in one chunk shares the deserializer's input buffer rather than
 	/// being copied, so holding its payload keeps that whole buffer allocated. Copy a payload
 	/// that outlives the next few reads, such as one cached for late joiners.
-	///
-	/// ## Examples
-	///
-	/// ```
-	/// # use bytes::Bytes;
-	/// # use kodecs_rtmp::time::RtmpTimestamp;
-	/// # use kodecs_rtmp::chunk_io::{ChunkSerializer, ChunkDeserializer};
-	/// # use kodecs_rtmp::messages::MessagePayload;
-	/// let input1 = MessagePayload {
-	///     timestamp: RtmpTimestamp::new(55),
-	///     message_stream_id: 1,
-	///     type_id: 15,
-	///     data: Bytes::from(vec![1, 2, 3, 4, 5, 6]),
-	/// };
-	///
-	/// let input2 = MessagePayload {
-	///     timestamp: RtmpTimestamp::new(65),
-	///     message_stream_id: 1,
-	///     type_id: 15,
-	///     data: Bytes::from(vec![8, 9, 10]),
-	/// };
-	///
-	/// let input3 = MessagePayload {
-	///     timestamp: RtmpTimestamp::new(75),
-	///     message_stream_id: 1,
-	///     type_id: 15,
-	///     data: Bytes::from(vec![1, 2, 3]),
-	/// };
-	///
-	/// let mut serializer = ChunkSerializer::new();
-	/// let mut packet1 = serializer.serialize(&input1, false, false).unwrap();
-	/// let mut packet2 = serializer.serialize(&input2, false, false).unwrap();
-	/// let mut packet3 = serializer.serialize(&input3, false, false).unwrap();
-	///
-	/// let mut all_bytes = Vec::new();
-	/// all_bytes.append(&mut packet1.bytes);
-	/// all_bytes.append(&mut packet2.bytes);
-	/// all_bytes.append(&mut packet3.bytes);
-	///
-	/// let mut deserializer = ChunkDeserializer::new();
-	/// let message1 = deserializer.get_next_message(&all_bytes[..]).unwrap();
-	/// let message2 = deserializer.get_next_message(&[]).unwrap();
-	/// let message3 = deserializer.get_next_message(&[]).unwrap();
-	/// let message4 = deserializer.get_next_message(&[]).unwrap();
-	///
-	/// assert_eq!(message1, Some(input1));
-	/// assert_eq!(message2, Some(input2));
-	/// assert_eq!(message3, Some(input3));
-	/// assert_eq!(message4, None);
-	/// ```
-	pub fn get_next_message(&mut self, bytes: &[u8]) -> Result<Option<MessagePayload>, ChunkDeserializationError> {
+	pub(crate) fn get_next_message(
+		&mut self,
+		bytes: &[u8],
+	) -> Result<Option<MessagePayload>, ChunkDeserializationError> {
 		if matches!(self.stage, ParseStage::Poisoned) {
 			return Err(ChunkDeserializationError::Poisoned);
 		}
@@ -211,18 +164,13 @@ impl ChunkDeserializer {
 	///
 	/// This method should almost always be called only in reaction to receiving a `SetChunkSize`
 	/// message from the other end.
-	pub fn set_max_chunk_size(&mut self, new_size: usize) -> Result<(), ChunkDeserializationError> {
+	pub(crate) fn set_max_chunk_size(&mut self, new_size: usize) -> Result<(), ChunkDeserializationError> {
 		if !(1..=super::MAX_CHUNK_SIZE as usize).contains(&new_size) {
 			return Err(ChunkDeserializationError::InvalidMaxChunkSize { chunk_size: new_size });
 		}
 
 		self.max_chunk_size = new_size;
 		Ok(())
-	}
-
-	/// Returns the maximum size of any RTMP chunks that should be received
-	pub fn get_max_chunk_size(&self) -> usize {
-		self.max_chunk_size
 	}
 
 	/// Panics if retained state escapes the limits that bound what a peer can make it hold.
@@ -260,9 +208,9 @@ impl ChunkDeserializer {
 
 	/// Discard an aborted CSID's incomplete payload while retaining its header history.
 	///
-	/// Call it on an `Abort` message's chunk stream ID before decoding the next message, as
-	/// the sessions do, so the next message on that stream starts fresh.
-	pub fn abort(&mut self, csid: u32) {
+	/// Call it on an `Abort` message's chunk stream ID before decoding the next message, so
+	/// the next message on that stream starts fresh.
+	pub(crate) fn abort(&mut self, csid: u32) {
 		if let Some(assembly) = self.assemblies.remove(&csid) {
 			self.assembly_bytes -= assembly.length;
 		}

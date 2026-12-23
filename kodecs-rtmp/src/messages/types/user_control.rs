@@ -48,7 +48,7 @@ pub(crate) fn deserialize(data: Bytes) -> Result<RtmpMessage, MessageDeserializa
 		31 => UserControlEvent::BufferEmpty(cursor.read_u32::<BigEndian>()?),
 		32 => UserControlEvent::BufferReady(cursor.read_u32::<BigEndian>()?),
 		// Servers send events this enum doesn't list, such as 26, FMS's SWF verification request. An
-		// unknown message type doesn't end the session, so neither does an unknown event.
+		// unknown message type doesn't end the connection, so neither does an unknown event.
 		_ => {
 			return Ok(RtmpMessage::Unknown {
 				type_id: 4,

@@ -1,14 +1,14 @@
-//! The `amf0` target: AMF0 messages read through the session's borrowed views.
+//! The `amf0` target: AMF0 messages read through the borrowed views.
 
 use super::Seed;
-use crate::amf0::{Amf0Value, Value, allocation::measure, serialize};
-use crate::messages::{Amf0Message, MessagePayload};
+use crate::amf0::{Amf0Value, Value, Values, allocation::measure, serialize};
+use crate::messages::MessagePayload;
 
 /// The AMF0 message types, selected by the input's first byte: AMF3 data, AMF3 command (AMF0
 /// behind a zero byte), AMF0 data, and AMF0 command.
 const TYPES: &[u8] = &[15, 17, 18, 20];
 
-/// An AMF0 message read through the session's views, every value walked, with no allocation.
+/// An AMF0 message read through the borrowed views, every value walked, with no allocation.
 ///
 /// The leading byte picks the message type; the rest is its body. Measures only when the binary
 /// registers [`Counting`](super::Counting) as its global allocator; this crate's tests and the
@@ -23,29 +23,26 @@ pub fn amf0(data: &[u8]) -> bool {
 		..MessagePayload::new()
 	};
 
-	let (decoded, peak) = measure(|| match payload.amf0() {
-		Ok(Some(Amf0Message::Command {
-			name,
-			object,
-			arguments,
-			..
-		})) => {
-			std::hint::black_box(name);
-			walk(object);
-			arguments.for_each(walk);
-			true
+	let (decoded, peak) = measure(|| {
+		// A driver reads data messages itself, from the bytes a role hands it.
+		if matches!(payload.type_id, 15 | 18) {
+			return Values::decode(&payload.data)
+				.map(|values| values.for_each(walk))
+				.is_ok();
 		}
-		Ok(Some(Amf0Message::Data(values))) => {
-			values.for_each(walk);
-			true
-		}
-		Ok(None) | Err(_) => false,
+		let Ok(Some(command)) = payload.command() else {
+			return false;
+		};
+		std::hint::black_box(command.name);
+		walk(command.object);
+		command.arguments.for_each(walk);
+		true
 	});
 	assert_eq!(peak, 0, "reading {} AMF0 bytes allocated", body.len());
 	decoded
 }
 
-/// Visit every value nested in `value`, and look a property up the way a session does.
+/// Visit every value nested in `value`, and look a property up the way a role does.
 fn walk(value: Value<'_>) {
 	match value {
 		Value::Object(properties) => {

@@ -1,6 +1,6 @@
 //! Test support, enabled by the `fuzz` feature: the fuzz target bodies and their seeds.
 //!
-//! `amf0` reads an RTMP AMF0 message through the borrowed views a session uses, walking every
+//! `amf0` reads an RTMP AMF0 message through the borrowed views a connection uses, walking every
 //! value a peer supplied, and checks that it allocates nothing: the views keep the encoded bytes
 //! instead of a node per value, so heap traffic stays independent of what the peer sends.
 //!
@@ -11,10 +11,10 @@
 //! `rtmp_handshake` feeds either side of the handshake hostile bytes or a real peer, checking it
 //! consumes exactly the handshake's packets and completes with every valid peer.
 //!
-//! `session` feeds a peer's bytes, split into reads, through the handshake and then a server or
-//! client session, answering each request it raises by accepting, rejecting, or stopping as the
-//! input chooses. It checks that the decoder's retained state stays within its own limits and
-//! that everything the session sends back decodes.
+//! `session` feeds a peer's bytes, split into reads, through a whole server or client connection
+//! whose driver answers as the input chooses. It checks that the decoder's retained state stays
+//! within its own limits, that everything sent back decodes, and that the split changes nothing
+//! either end sees.
 //!
 //! The bodies live here rather than in `fuzz/fuzz_targets/` so the tests replay them on stable,
 //! and so they can reach crate-private state.
@@ -62,7 +62,7 @@ const CAPTURES: &[(u8, &[u8])] = &[
 ];
 
 /// The starting corpus: AMF0 commands and metadata, chunk streams, handshakes, and the peer's
-/// side of whole connections, from ffmpeg and synthesized to reach every session path.
+/// side of whole connections, from ffmpeg and synthesized to reach every way one goes.
 pub fn seeds() -> Vec<Seed> {
 	let mut seeds = Vec::new();
 	seeds.extend(amf0::seeds());

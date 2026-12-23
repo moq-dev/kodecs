@@ -1,7 +1,6 @@
 use crate::amf0::Value;
-use crate::sessions::FourCcSupport;
-use crate::sessions::capabilities::{
-	FOURCC_CAN_DECODE, merge_fourcc_support, parse_caps_ex, parse_fourcc_info_map, parse_fourcc_list,
+use crate::capabilities::{
+	FOURCC_CAN_DECODE, FourCcSupport, merge_fourcc_support, parse_caps_ex, parse_fourcc_info_map, parse_fourcc_list,
 };
 
 /// What the client said about itself in its `connect` command.
@@ -63,3 +62,6 @@ impl Connect {
 		})
 	}
 }
+
+#[cfg(test)]
+mod test;

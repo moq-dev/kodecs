@@ -5,7 +5,7 @@ use thiserror::Error;
 /// Enumeration that represents the various errors that may occur while trying to
 /// serialize a RTMP message into a raw RTMP payload.
 #[derive(Debug, Error)]
-pub enum MessageSerializationError {
+pub(crate) enum MessageSerializationError {
 	/// An invalid chunk size value was provided
 	#[error("Cannot serialize a SetChunkSize message with a size outside 1..=2147483647")]
 	InvalidChunkSize,

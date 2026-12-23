@@ -1,7 +1,6 @@
 use crate::amf0::Amf0SerializationError;
-use crate::chunk_io::ChunkSerializationError;
-use crate::messages::MessageSerializationError;
-use crate::sessions::CodecError;
+use crate::chunk_io::{ChunkDeserializationError, ChunkSerializationError};
+use crate::messages::{MessageDeserializationError, MessageSerializationError};
 
 /// Why an RTMP connection or a call on it failed.
 ///
@@ -73,14 +72,15 @@ pub enum Error {
 	Unsent,
 }
 
-impl From<CodecError> for Error {
-	fn from(error: CodecError) -> Self {
-		match error {
-			CodecError::ChunkDecode(error) => Self::Malformed(error.into()),
-			CodecError::MessageDecode(error) => Self::Malformed(error.into()),
-			CodecError::ChunkEncode(error) => error.into(),
-			CodecError::MessageEncode(error) => error.into(),
-		}
+impl From<ChunkDeserializationError> for Error {
+	fn from(error: ChunkDeserializationError) -> Self {
+		Self::Malformed(error.into())
+	}
+}
+
+impl From<MessageDeserializationError> for Error {
+	fn from(error: MessageDeserializationError) -> Self {
+		Self::Malformed(error.into())
 	}
 }
 

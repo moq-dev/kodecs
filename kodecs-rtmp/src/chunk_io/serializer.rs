@@ -15,21 +15,11 @@ const MAX_HEADER_LENGTH: usize = 16;
 /// A type 3 continuation's basic header and extended timestamp.
 const MAX_CONTINUATION_HEADER_LENGTH: usize = 5;
 
-/// All chunks of one outbound RTMP message, in wire order.
-#[derive(Debug, PartialEq)]
-pub struct Packet {
-	/// The serialized chunks, ready to write to the peer in order.
-	pub bytes: Vec<u8>,
-	/// The caller may skip this packet under backpressure without corrupting later chunks,
-	/// as set by [`ChunkSerializer::serialize`].
-	pub can_be_dropped: bool,
-}
-
 /// Allows serializing RTMP messages into RTMP chunks.
 ///
 /// Due to the nature of the RTMP chunking protocol, the same serializer should be used
 /// for all messages that need to be sent to the same peer.
-pub struct ChunkSerializer {
+pub(crate) struct ChunkSerializer {
 	previous_headers: [Option<ChunkHeader>; CSIDS],
 	max_chunk_size: u32,
 }
@@ -46,7 +36,7 @@ impl ChunkSerializer {
 	/// By default (per the RTMP specification) the serializer will break any message into RTMP
 	/// chunks with a max size of 128.  To change this amount a call to `set_max_chunk_size()` is
 	/// required.
-	pub fn new() -> ChunkSerializer {
+	pub(crate) fn new() -> ChunkSerializer {
 		ChunkSerializer {
 			max_chunk_size: INITIAL_MAX_CHUNK_SIZE,
 			previous_headers: Default::default(),
@@ -59,11 +49,11 @@ impl ChunkSerializer {
 	/// affect every chunk you send out from here on out.  Therefore, when this method is called
 	/// we automatically serialize a `SetChunkSize` RTMP message to be sent to the peer.  This
 	/// packet *must* be sent and cannot be ignored.
-	pub fn set_max_chunk_size(
+	pub(crate) fn set_max_chunk_size(
 		&mut self,
 		new_size: u32,
 		time: RtmpTimestamp,
-	) -> Result<Packet, ChunkSerializationError> {
+	) -> Result<Vec<u8>, ChunkSerializationError> {
 		// Zero would never advance through a payload, splitting it into empty chunks forever.
 		if !(1..=super::MAX_CHUNK_SIZE).contains(&new_size) {
 			return Err(ChunkSerializationError::InvalidMaxChunkSize {
@@ -73,7 +63,7 @@ impl ChunkSerializer {
 
 		let set_chunk_size_message = RtmpMessage::SetChunkSize { size: new_size };
 		let message_payload = MessagePayload::from_rtmp_message(set_chunk_size_message, time, 0)?;
-		let packet = self.serialize(&message_payload, true, false)?;
+		let packet = self.serialize(&message_payload, true)?;
 
 		self.max_chunk_size = new_size;
 		Ok(packet)
@@ -84,22 +74,16 @@ impl ChunkSerializer {
 	/// The first chunk can reuse header fields from the preceding message on its chunk
 	/// stream. Set `force_uncompressed` for peers that require a full type 0 header.
 	/// Continuation chunks always use type 3.
-	///
-	/// Set `can_be_dropped` only for media the peer can afford to miss. Keep it
-	/// false for control messages and codec sequence headers such as AVC and AAC.
-	/// After a droppable packet, the next message on this chunk stream uses a
-	/// full header so the peer can parse it even if the caller skips this packet.
-	pub fn serialize(
+	pub(crate) fn serialize(
 		&mut self,
 		message: &MessagePayload,
 		force_uncompressed: bool,
-		can_be_dropped: bool,
-	) -> Result<Packet, ChunkSerializationError> {
+	) -> Result<Vec<u8>, ChunkSerializationError> {
 		let capacity = self.serialized_bound(message)?;
 		let mut bytes = Vec::with_capacity(capacity);
-		self.write(&mut bytes, message, force_uncompressed, can_be_dropped);
+		self.write(&mut bytes, message, force_uncompressed);
 		debug_assert_eq!(bytes.capacity(), capacity, "the preallocation fit every header");
-		Ok(Packet { bytes, can_be_dropped })
+		Ok(bytes)
 	}
 
 	/// Serializes a message the peer will receive onto the end of `out`, compressing its header
@@ -110,7 +94,7 @@ impl ChunkSerializer {
 		message: &MessagePayload,
 	) -> Result<(), ChunkSerializationError> {
 		out.reserve(self.serialized_bound(message)?);
-		self.write(out, message, false, false);
+		self.write(out, message, false);
 		Ok(())
 	}
 
@@ -125,18 +109,12 @@ impl ChunkSerializer {
 	}
 
 	/// Appends all of `message`'s chunks to `bytes`.
-	fn write(
-		&mut self,
-		bytes: &mut impl BufMut,
-		message: &MessagePayload,
-		force_uncompressed: bool,
-		can_be_dropped: bool,
-	) {
+	fn write(&mut self, bytes: &mut impl BufMut, message: &MessagePayload, force_uncompressed: bool) {
 		let csid = get_csid_for_message_type(message.type_id);
 		let mut chunks = message.data.chunks(self.max_chunk_size as usize);
 		// Even a message with an empty body needs its first header.
 		let first = chunks.next().unwrap_or_default();
-		let header = self.write_first_header(bytes, csid, force_uncompressed, message, can_be_dropped);
+		let header = self.write_first_header(bytes, csid, force_uncompressed, message);
 		bytes.put_slice(first);
 		for chunk in chunks {
 			//  https://github.com/melpon/rfc/blob/master/rtmp.md#53124-type-3
@@ -158,7 +136,6 @@ impl ChunkSerializer {
 		csid: u8,
 		force_uncompressed: bool,
 		message: &MessagePayload,
-		can_be_dropped: bool,
 	) -> ChunkHeader {
 		let mut header = ChunkHeader {
 			chunk_stream_id: u32::from(csid),
@@ -167,14 +144,11 @@ impl ChunkSerializer {
 			message_type_id: message.type_id,
 			message_stream_id: message.message_stream_id,
 			message_length: message.data.len() as u32,
-			can_be_dropped,
 		};
 
 		let previous = &self.previous_headers[usize::from(csid - FIRST_CSID)];
 		let header_format = match previous {
-			Some(previous) if !force_uncompressed && !previous.can_be_dropped => {
-				// A droppable previous packet may never reach the peer, so only compress
-				// against one that will.
+			Some(previous) if !force_uncompressed => {
 				let delta = (header.timestamp - previous.timestamp).value;
 				let format = get_header_format(&header, delta, previous);
 				if format != ChunkHeaderFormat::Full {

@@ -2,7 +2,6 @@ use super::*;
 use crate::time::RtmpTimestamp;
 use byteorder::{BigEndian, LittleEndian, WriteBytesExt};
 use std::io::{Cursor, Write};
-use std::time::Duration;
 
 fn interleaved_messages(b_len: usize, chunk_size: usize) {
 	let a = form_type_0_chunk(6, 100, 11, 9, &[0xa1; 300], chunk_size);
@@ -315,56 +314,6 @@ fn largest_numeric_csid_and_zero_length_messages_are_supported() {
 }
 
 #[test]
-fn abort_releases_only_the_target_assembly_in_both_session_roles() {
-	use crate::sessions::{
-		ClientSession, ClientSessionConfig, ClientSessionResult, ServerSession, ServerSessionConfig,
-		ServerSessionResult,
-	};
-	let (server, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
-	let client = ClientSession::new(ClientSessionConfig::new());
-	let a = form_type_0_chunk(6, 100, 11, 99, &[0xa1; 200], 128);
-	let b = form_type_0_chunk(4, 200, 22, 99, &[0xb2; 200], 128);
-	let abort = form_type_0_chunk(2, 0, 0, 2, &6u32.to_be_bytes(), 128);
-	let replacement = form_type_2_chunk(6, 10, &[0xc3; 200]);
-	let replacement = [&replacement[..132], &form_type_3_chunk(6, &[0xc3; 72], 128, None)].concat();
-	let bytes = [&a[..140], &b[..140], &abort, &replacement, &b[140..]].concat();
-	let expected = [
-		MessagePayload {
-			timestamp: RtmpTimestamp::new(110),
-			message_stream_id: 11,
-			type_id: 99,
-			data: bytes::Bytes::from(vec![0xc3; 200]),
-		},
-		MessagePayload {
-			timestamp: RtmpTimestamp::new(200),
-			message_stream_id: 22,
-			type_id: 99,
-			data: bytes::Bytes::from(vec![0xb2; 200]),
-		},
-	];
-	let (server, server_results) = server.handle_input(&bytes, Duration::ZERO).unwrap();
-	let (client, client_results) = client.handle_input(&bytes, Duration::ZERO).unwrap();
-	let server_payloads: Vec<_> = server_results
-		.into_iter()
-		.map(|result| match result {
-			ServerSessionResult::UnhandleableMessageReceived(payload) => payload,
-			other => panic!("unexpected result: {other:?}"),
-		})
-		.collect();
-	let client_payloads: Vec<_> = client_results
-		.into_iter()
-		.map(|result| match result {
-			ClientSessionResult::UnhandleableMessageReceived(payload) => payload,
-			other => panic!("unexpected result: {other:?}"),
-		})
-		.collect();
-	assert_eq!(server_payloads, expected);
-	assert_eq!(client_payloads, expected);
-	assert!(server.handle_input(&[], Duration::ZERO).unwrap().1.is_empty());
-	assert!(client.handle_input(&[], Duration::ZERO).unwrap().1.is_empty());
-}
-
-#[test]
 fn abort_reclaims_reservation_and_keeps_compressed_header_history() {
 	let mut decoder = ChunkDeserializer::new();
 	for csid in [6, 4] {
@@ -389,10 +338,10 @@ fn chunk_size_bounds() {
 			decoder.set_max_chunk_size(chunk_size),
 			Err(ChunkDeserializationError::InvalidMaxChunkSize { chunk_size: size }) if size == chunk_size
 		));
-		assert_eq!(decoder.get_max_chunk_size(), 128);
+		assert_eq!(decoder.max_chunk_size, 128);
 	}
 	decoder.set_max_chunk_size(1).unwrap();
-	assert_eq!(decoder.get_max_chunk_size(), 1);
+	assert_eq!(decoder.max_chunk_size, 1);
 }
 
 #[test]

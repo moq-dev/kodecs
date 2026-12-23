@@ -1,9 +1,8 @@
 use super::{Command, Config, Connected, Message, Refusal, Status};
-use crate::amf0::{Amf0Value, Value, Values};
-use crate::messages::{Amf0Message, MessagePayload, RtmpMessage, UserControlEvent};
-use crate::sessions::CodecError;
-use crate::sessions::capabilities::exact_u32;
-use crate::sessions::client::{is_play_complete_status, status_code_and_description, status_field};
+use crate::amf0::{Amf0Value, Properties, Value, Values};
+use crate::capabilities::exact_u32;
+use crate::io::Media;
+use crate::messages::{self, MessagePayload, RtmpMessage, UserControlEvent};
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io};
 use std::collections::HashMap;
@@ -302,7 +301,7 @@ impl<'a> Input<'a> {
 			18 => {
 				let data = payload.data.clone();
 				// FMS, AMS, and Wowza complete with an `onPlayStatus` data message.
-				let complete = Values::decode(&data).is_ok_and(is_play_complete_status);
+				let complete = Values::decode(&data).is_ok_and(is_complete);
 				return Ok(Some(Self::Message(match complete {
 					true => Message::End,
 					false => Message::Data { data, timestamp },
@@ -312,29 +311,31 @@ impl<'a> Input<'a> {
 			15 => return Ok(None),
 			_ => {}
 		}
-		// Data types 15 and 18 returned above, so only commands remain.
-		if let Some(Amf0Message::Command {
+		if let Some(messages::Command {
 			name,
 			transaction_id: id,
 			object,
 			arguments,
-		}) = payload.amf0().map_err(CodecError::from)?
+		}) = payload.command()?
 		{
 			return Ok(match name {
 				"_result" => Some(Self::Result { id, object, arguments }),
 				"_error" => {
-					let (code, description) = status_code_and_description(arguments);
+					let status = arguments.into_iter().next().and_then(Value::get_object_properties);
+					let field = |name| status.map(|status| field(status, name)).unwrap_or_default();
+					let (code, description) = (field("code"), field("description"));
 					Some(Self::Error(id, Status { code, description }))
 				}
 				"onStatus" => Some(Self::status(arguments)?),
 				_ => None,
 			});
 		}
-		Ok(match io.control(payload, now)? {
-			Some(RtmpMessage::AudioData { data }) => Some(Self::Message(Message::Audio { data, timestamp })),
-			Some(RtmpMessage::VideoData { data }) => Some(Self::Message(Message::Video { data, timestamp })),
-			_ => None,
-		})
+		Ok(io.media(payload, now)?.map(|media| {
+			Self::Message(match media {
+				Media::Audio(data) => Message::Audio { data, timestamp },
+				Media::Video(data) => Message::Video { data, timestamp },
+			})
+		}))
 	}
 
 	/// Reads the arguments of an `onStatus`.
@@ -349,7 +350,7 @@ impl<'a> Input<'a> {
 		let level = properties.get("level").and_then(Value::get_string);
 		let status = Status {
 			code: code.to_owned(),
-			description: status_field(properties, "description"),
+			description: field(properties, "description"),
 		};
 		Ok(match code {
 			_ if level == Some("error") || FAILURES.iter().any(|word| code.contains(word)) => Self::Failure(status),
@@ -357,6 +358,24 @@ impl<'a> Input<'a> {
 			_ => Self::Status(status),
 		})
 	}
+}
+
+/// Whether a data message's `values` report that the playback completed.
+fn is_complete(mut values: Values<'_>) -> bool {
+	matches!(
+		(values.next(), values.next()),
+		(Some(Value::Utf8String("onPlayStatus")), Some(Value::Object(status)))
+			if matches!(status.get("code"), Some(Value::Utf8String("NetStream.Play.Complete")))
+	)
+}
+
+/// A status object's string field, empty when absent.
+fn field(status: Properties<'_>, name: &str) -> String {
+	status
+		.get(name)
+		.and_then(Value::get_string)
+		.unwrap_or_default()
+		.to_owned()
 }
 
 impl From<Status> for Error {

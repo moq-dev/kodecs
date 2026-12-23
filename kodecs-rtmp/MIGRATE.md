@@ -1,5 +1,86 @@
 # Migrating kodecs-rtmp
 
+## kodecs-rtmp 0.5 -> 0.6
+
+The `sessions`, `handshake`, `chunk_io`, and `messages` modules are gone. `Server` and `Client`,
+which 0.5 shipped beside them, replace all four: each runs the handshake and the commands up to
+the one publish or play itself, then becomes a role.
+
+Every state holds the connection's `Io`. Where a session took `handle_input(&bytes, elapsed)`
+and returned packets and events, now:
+
+```rust
+// After each poll, until the next read:
+let io = state.io();
+stream.write_all(io.outgoing())?;
+io.sent(io.outgoing().len());
+io.read(&bytes)?; // only while io.wants_read()
+// Then poll until it returns None, handling each message.
+```
+
+Bytes leave in the order `Io` holds them, and a message read ahead of an error is returned before
+it. The [`server`](src/server.rs) and [`client`](src/client.rs) module docs show whole loops.
+
+### Serving
+
+| 0.5 | 0.6 |
+| --- | --- |
+| `Handshake::new(PeerType::Server)` and `process_bytes` | `Server::new(config, seed)`; `seed` is 32 fresh random bytes |
+| `ServerSession::new(config)` | the same `Server` |
+| `handle_input` | `io().read(bytes)`, then `Server::poll_request`, `Publisher::poll_message`, or `Player::poll_closed` |
+| `ServerSessionEvent::ConnectionRequested` | `Request::connect()`, once the client asks to publish or play |
+| `accept_connect` | none: every connect is accepted |
+| `reject_connect` | `reject` on the request |
+| `set_connect_response_properties` | `server::Config::connect_properties` |
+| `PublishStreamRequested`, `PlayStreamRequested` | `Step::Request(Request::Publish(_) \| Request::Play(_))` |
+| `accept_publish`, `accept_play` | `Publish::accept`, `Play::accept`, which return the role |
+| `reject_publish`, `reject_play` | `reject`, which returns the `Io` to send before closing |
+| `PlayStartValue::{LiveOrRecorded, LiveOnly, StartTimeInSeconds}`, `duration` | `PlayStart::{LiveOrRecorded, Live, Recorded}` and `PlayOptions::duration`, as `Duration` |
+| `VideoDataReceived`, `AudioDataReceived`, `DataReceived` | `server::Message::{Video, Audio, Data}` |
+| `PublishStreamFinished` | `Message::End`, or `Publish::poll_closed` before accepting |
+| `PlayStreamFinished` | `poll_closed` |
+| `send_video_data`, `send_audio_data` | `Player::{send_video, send_audio}` |
+| `send_metadata(&StreamMetadata)` | `Player::send_data` with `amf0::serialize`'s bytes |
+| `finish_playing` | `Player::finish`, which returns the `Io` to send before closing |
+| `ServerSessionConfig`'s sizes, `fms_version`, and `send_on_bw_done_message_on_start` | fixed at 0.5's defaults; `connect_properties` can replace `fmsVer` |
+
+### Dialing
+
+| 0.5 | 0.6 |
+| --- | --- |
+| `Handshake::new(PeerType::Client)`, `ClientSession::new(config)` | `Client::publish(config, app, stream_key, seed)` or `Client::play(...)` |
+| `request_connection`, `request_publishing`, `request_playback` | none: the client sends each as its turn comes. It always publishes `live` |
+| `set_connect_request_properties` | `client::Config::connect_properties` |
+| `ConnectionRequestAccepted` | `connected()` on the role |
+| `PublishRequestAccepted`, `PlaybackRequestAccepted` | `Step::Ready(role)` from `Client::poll_ready` |
+| `ConnectionRequestRejected`, `PublishRequestRejected`, `PlaybackRequestRejected` | `Step::Refused`, whose `Refusal::command` says which |
+| `publish_video_data`, `publish_audio_data`, `publish_data` | `Publisher::{send_video, send_audio, send_data}` |
+| `publish_metadata(&StreamMetadata)` | `Publisher::send_data` with `amf0::serialize`'s bytes |
+| `VideoDataReceived`, `AudioDataReceived` | `client::Message::{Video, Audio}` |
+| `StreamMetadataReceived`, `UnhandleableAmf0Data` | `client::Message::Data`, undecoded: read it with `amf0::Values::decode` |
+| `UnhandleableOnStatusCode` | `Message::Status` or `Publisher::poll_status`; a failure is `Error::Status` |
+| `PlaybackFinished` | `Message::End` |
+| `stop_publishing` | `Publisher::finish`, which returns the `Io` to send before closing |
+| `stop_playback` | close the socket |
+| `ClientSessionConfig`'s sizes, `flash_version`, and buffer length | fixed at 0.5's defaults; `connect_properties` can replace `flashVer` |
+
+### Gone
+
+- `ServerSessionError`, `ClientSessionError`, `CodecError`, and the handshake, chunk, and message
+  errors are one `kodecs_rtmp::Error`. After an error from a poll, send what `io()` still holds and
+  close the connection.
+- `Packet::can_be_dropped` and the arguments that set it. To shed load, skip a frame before
+  sending it, going by how much `Io::outgoing` holds.
+- `send_ping_request`, `peer_bandwidth`, and the acknowledgement and ping events. The connection
+  still answers pings and applies bandwidth limits.
+- `StreamMetadata`. Its keys are the AMF0 properties of `onMetaData`.
+- A second publish or play on one connection. Dial again.
+- `UnhandleableMessageReceived` and `UnhandleableAmf0Command`: what means nothing to the role is
+  skipped.
+- Reading or writing raw chunks and messages.
+
+`FourCcSupport` and `PublishMode` moved from `sessions` to the crate root.
+
 ## kodecs-rtmp 0.4 -> 0.5
 
 - `ServerSessionEvent::{DataReceived, AudioDataReceived, VideoDataReceived}` no longer carry

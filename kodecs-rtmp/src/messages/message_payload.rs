@@ -1,4 +1,5 @@
 use super::types;
+use crate::amf0::{Value, Values};
 use crate::messages::RtmpMessage;
 use crate::messages::{MessageDeserializationError, MessageSerializationError};
 use crate::time::RtmpTimestamp;
@@ -8,15 +9,15 @@ use std::fmt;
 
 /// Represents a raw RTMP message
 #[derive(PartialEq)]
-pub struct MessagePayload {
+pub(crate) struct MessagePayload {
 	/// The message timestamp.
-	pub timestamp: RtmpTimestamp,
+	pub(crate) timestamp: RtmpTimestamp,
 	/// The RTMP message type ID, such as 8 for audio or 20 for an AMF0 command.
-	pub type_id: u8,
+	pub(crate) type_id: u8,
 	/// The message stream ID: 0 for connection control, or a stream `createStream` returned.
-	pub message_stream_id: u32,
+	pub(crate) message_stream_id: u32,
 	/// The message body.
-	pub data: Bytes,
+	pub(crate) data: Bytes,
 }
 
 impl fmt::Debug for MessagePayload {
@@ -29,22 +30,15 @@ impl fmt::Debug for MessagePayload {
 	}
 }
 
-/// AMF0 fields borrowed from the assembled message.
-pub enum Amf0Message<'a> {
-	/// An AMF0 command (type 20, or type 17 carrying AMF0 behind a zero byte), such as
-	/// `connect` or `publish`.
-	Command {
-		/// The command name.
-		name: &'a str,
-		/// The transaction ID a response echoes, or 0 for a command expecting none.
-		transaction_id: f64,
-		/// The command object, often [`Value::Null`](crate::amf0::Value::Null).
-		object: crate::amf0::Value<'a>,
-		/// The values after the command object.
-		arguments: crate::amf0::Values<'a>,
-	},
-	/// A data message (type 18 or 15), such as `@setDataFrame`, as its values.
-	Data(crate::amf0::Values<'a>),
+/// An AMF0 command, such as `connect` or `publish`, borrowed from the message that carried it.
+pub(crate) struct Command<'a> {
+	pub(crate) name: &'a str,
+	/// The transaction ID a response echoes, or 0 for a command expecting none.
+	pub(crate) transaction_id: f64,
+	/// The command object, often [`Value::Null`].
+	pub(crate) object: Value<'a>,
+	/// The values after the command object.
+	pub(crate) arguments: Values<'a>,
 }
 
 impl Default for MessagePayload {
@@ -54,20 +48,14 @@ impl Default for MessagePayload {
 }
 
 impl MessagePayload {
-	/// Validate AMF0 without allocating a tree of values.
-	pub fn amf0(&self) -> Result<Option<Amf0Message<'_>>, MessageDeserializationError> {
-		use crate::amf0::{Value, Values};
-		if !matches!(self.type_id, 15 | 17 | 18 | 20) {
-			return Ok(None);
-		}
-		let mut data = self.data.as_ref();
-		if self.type_id == 17 && data.first() == Some(&0) {
-			data = &data[1..];
-		}
+	/// Reads a command (type 20, or type 17 carrying AMF0 behind a zero byte) without allocating
+	/// a tree of values, or `None` for any other message.
+	pub(crate) fn command(&self) -> Result<Option<Command<'_>>, MessageDeserializationError> {
+		let data = match (self.type_id, &self.data[..]) {
+			(17, [0, data @ ..]) | (17 | 20, data) => data,
+			_ => return Ok(None),
+		};
 		let mut values = Values::decode(data)?;
-		if matches!(self.type_id, 15 | 18) {
-			return Ok(Some(Amf0Message::Data(values)));
-		}
 		let Some(Value::Utf8String(name)) = values.next() else {
 			return Err(MessageDeserializationError::InvalidMessageFormat);
 		};
@@ -75,7 +63,7 @@ impl MessagePayload {
 			return Err(MessageDeserializationError::InvalidMessageFormat);
 		};
 		let object = values.next().ok_or(MessageDeserializationError::InvalidMessageFormat)?;
-		Ok(Some(Amf0Message::Command {
+		Ok(Some(Command {
 			name,
 			transaction_id,
 			object,
@@ -87,7 +75,7 @@ impl MessagePayload {
 	///
 	/// This is mostly used when all information about a message is not known at creation time
 	/// but instead is built up over time (e.g. RTMP chunk deserialization process).
-	pub fn new() -> MessagePayload {
+	pub(crate) fn new() -> MessagePayload {
 		MessagePayload {
 			timestamp: RtmpTimestamp::new(0),
 			message_stream_id: 0,
@@ -96,10 +84,10 @@ impl MessagePayload {
 		}
 	}
 
-	/// Decode control and media messages. AMF0 messages (types 15, 17, 18, and 20) return
-	/// `InvalidMessageFormat`: read them through [`MessagePayload::amf0`]'s borrowed views,
-	/// which allocate nothing per value a peer sends.
-	pub fn to_rtmp_message(&self) -> Result<RtmpMessage, MessageDeserializationError> {
+	/// Decodes control and media messages. AMF0 messages (types 15, 17, 18, and 20) return
+	/// `InvalidMessageFormat`: read them through the borrowed views of [`MessagePayload::command`]
+	/// and [`Values::decode`], which allocate nothing per value a peer sends.
+	pub(crate) fn to_rtmp_message(&self) -> Result<RtmpMessage, MessageDeserializationError> {
 		match self.type_id {
 			1 => types::set_chunk_size::deserialize(self.data.clone()),
 			2 => Ok(RtmpMessage::Abort {
@@ -132,7 +120,7 @@ impl MessagePayload {
 	///
 	/// Since RTMP messages do not contain timestamp or the conversation stream id these must be
 	/// provided at the time of creation.
-	pub fn from_rtmp_message(
+	pub(crate) fn from_rtmp_message(
 		message: RtmpMessage,
 		timestamp: RtmpTimestamp,
 		message_stream_id: u32,
@@ -183,30 +171,27 @@ impl MessagePayload {
 	}
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 impl MessagePayload {
-	/// Decode through the session's borrowed view, then own the fields for assertions.
-	pub(crate) fn decode_for_test(&self) -> Result<RtmpMessage, MessageDeserializationError> {
-		use crate::amf0::Value;
-		match self.amf0()? {
-			Some(Amf0Message::Command {
-				name,
-				transaction_id,
-				object,
-				arguments,
-			}) => Ok(RtmpMessage::Amf0Command {
-				command_name: name.to_owned(),
-				transaction_id,
-				command_object: object.into_owned(),
-				additional_arguments: arguments.map(Value::into_owned).collect(),
+	/// Decodes through the borrowed views a connection uses, then owns the fields for assertions.
+	pub(crate) fn to_owned_message(&self) -> Result<RtmpMessage, MessageDeserializationError> {
+		if let Some(command) = self.command()? {
+			return Ok(RtmpMessage::Amf0Command {
+				command_name: command.name.to_owned(),
+				transaction_id: command.transaction_id,
+				command_object: command.object.into_owned(),
+				additional_arguments: command.arguments.map(Value::into_owned).collect(),
+			});
+		}
+		match self.type_id {
+			15 | 18 => Ok(RtmpMessage::Amf0Data {
+				values: Values::decode(&self.data)?.map(Value::into_owned).collect(),
 			}),
-			Some(Amf0Message::Data(values)) => Ok(RtmpMessage::Amf0Data {
-				values: values.map(Value::into_owned).collect(),
-			}),
-			None => self.to_rtmp_message(),
+			_ => self.to_rtmp_message(),
 		}
 	}
 }
+
 #[cfg(test)]
 mod tests {
 	use super::{MessagePayload, RtmpMessage};
@@ -216,36 +201,38 @@ mod tests {
 	use bytes::{BufMut, Bytes, BytesMut};
 
 	#[test]
-	fn all_amf_message_types_borrow_the_payload() {
+	fn commands_borrow_the_payload() {
 		use crate::amf0::allocation::measure;
-		for type_id in [15, 17, 18, 20] {
-			let mut data = Vec::new();
-			if type_id == 17 {
-				data.push(0);
-			}
-			if matches!(type_id, 17 | 20) {
-				data.extend(
-					crate::amf0::serialize(&vec![
-						Amf0Value::Utf8String("connect".into()),
-						Amf0Value::Number(1.0),
-						Amf0Value::Null,
-					])
-					.unwrap(),
-				);
-			}
-			data.extend(std::iter::repeat_n(5, 65536));
+		let command = crate::amf0::serialize(&vec![
+			Amf0Value::Utf8String("connect".into()),
+			Amf0Value::Number(1.0),
+			Amf0Value::Null,
+		])
+		.unwrap();
+		for (type_id, prefix) in [(17, &[0][..]), (20, &[])] {
 			let payload = MessagePayload {
 				type_id,
-				data: data.into(),
+				data: [prefix, &command, &[5; 65536]].concat().into(),
 				..MessagePayload::new()
 			};
-			let (decoded, peak) = measure(|| payload.amf0().unwrap());
+			let (decoded, peak) = measure(|| payload.command().unwrap());
 			assert!(decoded.is_some());
+			assert_eq!(peak, 0, "type {type_id} allocated a value tree");
+		}
+	}
+
+	#[test]
+	fn amf0_reads_only_through_the_borrowed_views() {
+		for type_id in [15, 17, 18, 20] {
+			let payload = MessagePayload {
+				type_id,
+				data: Bytes::from_static(&[5]),
+				..MessagePayload::new()
+			};
 			assert!(matches!(
 				payload.to_rtmp_message(),
 				Err(super::MessageDeserializationError::InvalidMessageFormat)
 			));
-			assert_eq!(peak, 0, "type {type_id} allocated a value tree");
 		}
 	}
 
@@ -259,7 +246,7 @@ mod tests {
 				..MessagePayload::new()
 			};
 			assert!(matches!(
-				payload.amf0(),
+				payload.command(),
 				Err(super::MessageDeserializationError::InvalidMessageFormat)
 			));
 		}
@@ -332,7 +319,7 @@ mod tests {
 				(payload.type_id, payload.timestamp, payload.message_stream_id),
 				(type_id, timestamp, 52)
 			);
-			assert_eq!(payload.decode_for_test().unwrap(), message);
+			assert_eq!(payload.to_owned_message().unwrap(), message);
 		}
 
 		let message = RtmpMessage::Unknown {
@@ -360,7 +347,7 @@ mod tests {
 		new_data.extend_from_slice(&payload.data);
 		payload.data = new_data.freeze();
 
-		let result = payload.decode_for_test().unwrap();
+		let result = payload.to_owned_message().unwrap();
 
 		assert_eq!(result, message);
 	}
@@ -373,7 +360,7 @@ mod tests {
 		let mut payload = MessagePayload::from_rtmp_message(message.clone(), RtmpTimestamp::new(0), 15).unwrap();
 		payload.type_id = 15;
 
-		let result = payload.decode_for_test().unwrap();
+		let result = payload.to_owned_message().unwrap();
 
 		assert_eq!(result, message);
 	}

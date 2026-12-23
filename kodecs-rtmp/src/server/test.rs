@@ -1,17 +1,13 @@
 use super::*;
 use crate::amf0;
-use crate::chunk_io::{ChunkDeserializer, ChunkSerializer};
-use crate::handshake::{Handshake, HandshakeStep, PeerType};
+use crate::chunk_io::ChunkSerializer;
+use crate::drive::server::{Answer, Seen, drive};
+use crate::drive::{FRAME, HANDSHAKE, NOW, Replies, SEED, flush};
+use crate::handshake::{Handshake, PeerType};
 use crate::messages::PeerBandwidthLimitType;
-use crate::sessions::{
-	PlayStartValue, ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionError, ServerSessionEvent,
-	ServerSessionResult,
-};
 use proptest::prelude::*;
-use std::collections::VecDeque;
 
-pub(crate) const NOW: Duration = Duration::from_millis(1234);
-pub(crate) const SEED: [u8; 32] = [7; 32];
+mod history;
 
 /// The client's C0, C1, and C2. Nothing checks C2, so any 1536 bytes complete the handshake.
 fn greeting() -> Vec<u8> {
@@ -22,6 +18,24 @@ fn greeting() -> Vec<u8> {
 
 fn server() -> Server {
 	Server::new(Config::default(), SEED)
+}
+
+/// A server past the handshake.
+pub(crate) fn greeted() -> Server {
+	Server(Session::new(Io::greeted(), Config::default()))
+}
+
+/// A client's publish, accepted past the handshake with everything sent.
+pub(crate) fn greeted_publisher() -> Publisher {
+	let mut server = greeted();
+	server.io().read(&encode(&PUBLISH)).unwrap();
+	let Step::Request(Request::Publish(publish)) = server.poll_request(NOW) else {
+		panic!("no publish");
+	};
+	let mut publisher = publish.accept(NOW).unwrap();
+	assert_eq!(publisher.poll_message(NOW).unwrap(), None);
+	flush(publisher.io());
+	publisher
 }
 
 /// One thing a client sends.
@@ -83,7 +97,7 @@ impl Client {
 			message_stream_id: stream,
 			data: data.into(),
 		};
-		self.serializer.serialize(&payload, false, false).unwrap().bytes
+		self.serializer.serialize(&payload, false).unwrap()
 	}
 
 	fn message(&mut self, message: RtmpMessage) -> Vec<u8> {
@@ -146,7 +160,7 @@ impl Client {
 			}),
 			Op::ChunkSize(size) => {
 				let time = RtmpTimestamp::new(0);
-				self.serializer.set_max_chunk_size(size, time).unwrap().bytes
+				self.serializer.set_max_chunk_size(size, time).unwrap()
 			}
 			Op::Command(name) => self.command(name, 1, Amf0Value::Null, vec![]),
 			Op::Raw { type_id, ref data } => self.payload(type_id, 1, data.clone()),
@@ -158,369 +172,6 @@ impl Client {
 fn encode(ops: &[Op]) -> Vec<u8> {
 	let mut client = Client::default();
 	ops.iter().flat_map(|op| client.encode(op)).collect()
-}
-
-/// The server's bytes as its client decodes them.
-pub(crate) struct Replies {
-	decoder: ChunkDeserializer,
-	/// Every message but acknowledgements, with its timestamp and stream.
-	pub(crate) messages: Vec<(u32, u32, RtmpMessage)>,
-	/// Acknowledgements report the bytes received, so they follow the reads.
-	pub(crate) acks: Vec<u32>,
-}
-
-impl Replies {
-	pub(crate) fn new() -> Self {
-		Self {
-			decoder: ChunkDeserializer::new(),
-			messages: Vec::new(),
-			acks: Vec::new(),
-		}
-	}
-
-	pub(crate) fn receive(&mut self, bytes: &[u8]) {
-		self.decoder.push(bytes).unwrap();
-		while let Some(payload) = self.decoder.get_next_message(&[]).expect("replies decode") {
-			let message = payload.decode_for_test().expect("replies decode");
-			match message {
-				RtmpMessage::Acknowledgement { sequence_number } => {
-					self.acks.push(sequence_number);
-					continue;
-				}
-				RtmpMessage::SetChunkSize { size } => self.decoder.set_max_chunk_size(size as usize).unwrap(),
-				_ => {}
-			}
-			self.messages
-				.push((payload.timestamp.value, payload.message_stream_id, message));
-		}
-	}
-
-	/// The status codes sent.
-	pub(crate) fn codes(&self) -> Vec<&str> {
-		self.messages
-			.iter()
-			.filter_map(|(_, _, message)| match message {
-				RtmpMessage::Amf0Command {
-					additional_arguments, ..
-				} => additional_arguments.iter().find_map(|argument| match argument {
-					Amf0Value::Object(status) => match status.get("code") {
-						Some(Amf0Value::Utf8String(code)) => Some(code.as_str()),
-						_ => None,
-					},
-					_ => None,
-				}),
-				_ => None,
-			})
-			.collect()
-	}
-}
-
-/// How a driver answers the request.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Answer {
-	Accept,
-	Reject,
-	/// Accept, then send a frame and finish a playback.
-	Finish,
-}
-
-/// What a driver saw besides the server's replies.
-#[derive(Clone, Debug, PartialEq)]
-enum Seen {
-	Publish(Connect, String, PublishMode),
-	Play(Connect, String, PlayOptions),
-	Message(Message),
-	/// A viewer stopped.
-	Closed,
-	Error(String),
-}
-
-/// A connection as the driver and its client saw it.
-struct Outcome {
-	handshake: Vec<u8>,
-	replies: Replies,
-	seen: Vec<Seen>,
-}
-
-pub(crate) const FRAME: Bytes = Bytes::from_static(&[0x27; 5000]);
-
-/// Drives the new types over `reads`, answering a request at once.
-fn drive<'a>(reads: impl Iterator<Item = &'a [u8]>, answer: Answer) -> Outcome {
-	enum Role {
-		Server(Server),
-		Publisher(Publisher),
-		Player(Player),
-	}
-
-	impl Role {
-		fn io(&mut self) -> &mut Io {
-			match self {
-				Role::Server(server) => server.io(),
-				Role::Publisher(publisher) => publisher.io(),
-				Role::Player(player) => player.io(),
-			}
-		}
-	}
-
-	/// How a connection ended, with the bytes left to send.
-	enum Ended {
-		Sending(Vec<u8>),
-		Failed(Error, Vec<u8>),
-	}
-
-	/// Polls `role` until it has nothing more.
-	fn poll(mut role: Role, answer: Answer, seen: &mut Vec<Seen>) -> Result<Role, Ended> {
-		loop {
-			role = match role {
-				Role::Server(server) => match server.poll_request(NOW) {
-					Step::Failed { io, error } => return Err(Ended::Failed(error, io.outgoing().to_vec())),
-					Step::Pending(server) => return Ok(Role::Server(server)),
-					Step::Request(Request::Publish(publish)) => {
-						let key = publish.stream_key().to_owned();
-						seen.push(Seen::Publish(publish.connect().clone(), key, publish.mode()));
-						if answer == Answer::Reject {
-							let io = publish.reject("NetStream.Publish.Denied", "no", NOW).unwrap();
-							return Err(Ended::Sending(io.outgoing().to_vec()));
-						}
-						Role::Publisher(publish.accept(NOW).unwrap())
-					}
-					Step::Request(Request::Play(play)) => {
-						let key = play.stream_key().to_owned();
-						seen.push(Seen::Play(play.connect().clone(), key, play.options().clone()));
-						if answer == Answer::Reject {
-							let io = play.reject("NetStream.Play.Failed", "no", NOW).unwrap();
-							return Err(Ended::Sending(io.outgoing().to_vec()));
-						}
-						let mut player = play.accept(NOW).unwrap();
-						if answer == Answer::Finish {
-							player.send_video(FRAME, RtmpTimestamp::new(5)).unwrap();
-							player.send_audio(FRAME, RtmpTimestamp::new(6)).unwrap();
-							return Err(Ended::Sending(player.finish(NOW).unwrap().outgoing().to_vec()));
-						}
-						Role::Player(player)
-					}
-				},
-				Role::Publisher(mut publisher) => loop {
-					match publisher.poll_message(NOW) {
-						Ok(None) => return Ok(Role::Publisher(publisher)),
-						Ok(Some(message)) => {
-							let end = message == Message::End;
-							seen.push(Seen::Message(message));
-							if end {
-								return Err(Ended::Sending(publisher.io().outgoing().to_vec()));
-							}
-						}
-						Err(error) => return Err(Ended::Failed(error, publisher.io().outgoing().to_vec())),
-					}
-				},
-				Role::Player(mut player) => match player.poll_closed(NOW) {
-					Ok(false) => return Ok(Role::Player(player)),
-					Ok(true) => {
-						seen.push(Seen::Closed);
-						return Err(Ended::Sending(player.io().outgoing().to_vec()));
-					}
-					Err(error) => return Err(Ended::Failed(error, player.io().outgoing().to_vec())),
-				},
-			};
-		}
-	}
-
-	let mut role = Role::Server(server());
-	let mut sent = Vec::new();
-	let mut seen = Vec::new();
-	for read in reads {
-		assert!(role.io().wants_read());
-		role.io().read(read).unwrap();
-		role = match poll(role, answer, &mut seen) {
-			Ok(role) => role,
-			Err(Ended::Sending(last)) => {
-				sent.extend(last);
-				break;
-			}
-			Err(Ended::Failed(error, last)) => {
-				seen.push(Seen::Error(error.to_string()));
-				sent.extend(last);
-				break;
-			}
-		};
-		let length = role.io().outgoing().len();
-		sent.extend(role.io().outgoing());
-		role.io().sent(length);
-	}
-	let chunks = sent.split_off(sent.len().min(1 + 2 * 1536));
-	let mut replies = Replies::new();
-	replies.receive(&chunks);
-	Outcome {
-		handshake: sent,
-		replies,
-		seen,
-	}
-}
-
-/// Drives the 0.4 session over `input`, a byte per read so that its errors lose nothing and its
-/// connect is accepted before anything after it.
-fn drive_old(input: &[u8], answer: Answer) -> Outcome {
-	let handshake = Handshake::from_seed(PeerType::Server, SEED);
-	let HandshakeStep::Completed { response_bytes, .. } = handshake.process_bytes(&greeting()).unwrap() else {
-		panic!("the handshake completes");
-	};
-	let mut outcome = Outcome {
-		handshake: response_bytes,
-		replies: Replies::new(),
-		seen: Vec::new(),
-	};
-	let (session, results) = ServerSession::new(ServerSessionConfig::new()).unwrap();
-	let mut session = ServerSessionAny::from(session);
-	let mut connected = None;
-	let mut results = VecDeque::from(results);
-	let mut input = input.chunks(1);
-	loop {
-		while let Some(result) = results.pop_front() {
-			let event = match result {
-				ServerSessionResult::OutboundResponse(packet) => {
-					outcome.replies.receive(&packet.bytes);
-					continue;
-				}
-				ServerSessionResult::RaisedEvent(event) => event,
-				ServerSessionResult::UnhandleableMessageReceived(_) => continue,
-			};
-			let mut end = false;
-			let (next, emitted) = match (event, session) {
-				(
-					ServerSessionEvent::ConnectionRequested {
-						app_name,
-						tc_url,
-						caps_ex,
-						video_fourccs,
-						audio_fourccs,
-					},
-					ServerSessionAny::ConnectRequested(s),
-				) => {
-					connected = Some(Connect {
-						app: app_name,
-						tc_url,
-						caps_ex,
-						video_fourccs,
-						audio_fourccs,
-						object_encoding: 0.0,
-					});
-					let (s, emitted) = s.accept_connect(NOW).unwrap();
-					(s.into(), emitted)
-				}
-				(
-					ServerSessionEvent::PublishStreamRequested { stream_key, mode, .. },
-					ServerSessionAny::PublishRequested(s),
-				) => {
-					let connect = connected.clone().unwrap();
-					outcome.seen.push(Seen::Publish(connect, stream_key, mode));
-					if answer == Answer::Reject {
-						end = true;
-						let (s, emitted) = s.reject_publish("NetStream.Publish.Denied", "no", NOW).unwrap();
-						(s.into(), emitted)
-					} else {
-						let (s, emitted) = s.accept_publish(NOW).unwrap();
-						(s.into(), emitted)
-					}
-				}
-				(
-					ServerSessionEvent::PlayStreamRequested {
-						stream_key,
-						start_at,
-						duration,
-						reset,
-						..
-					},
-					ServerSessionAny::PlayRequested(s),
-				) => {
-					let options = PlayOptions {
-						start: match start_at {
-							PlayStartValue::LiveOrRecorded => PlayStart::LiveOrRecorded,
-							PlayStartValue::LiveOnly => PlayStart::Live,
-							PlayStartValue::StartTimeInSeconds(at) => {
-								PlayStart::Recorded(Duration::from_secs(at.into()))
-							}
-						},
-						duration: duration.map(|seconds| Duration::from_secs(seconds.into())),
-						reset,
-					};
-					let connect = connected.clone().unwrap();
-					outcome.seen.push(Seen::Play(connect, stream_key, options));
-					match answer {
-						Answer::Accept => {
-							let (s, emitted) = s.accept_play(NOW).unwrap();
-							(s.into(), emitted)
-						}
-						Answer::Reject => {
-							end = true;
-							let (s, emitted) = s.reject_play("NetStream.Play.Failed", "no", NOW).unwrap();
-							(s.into(), emitted)
-						}
-						Answer::Finish => {
-							end = true;
-							let (mut s, mut emitted) = s.accept_play(NOW).unwrap();
-							let video = s.send_video_data(FRAME, RtmpTimestamp::new(5), false).unwrap();
-							let audio = s.send_audio_data(FRAME, RtmpTimestamp::new(6), false).unwrap();
-							let (s, done) = s.finish_playing(NOW).unwrap();
-							emitted.extend([video, audio, done].map(ServerSessionResult::OutboundResponse));
-							(s.into(), emitted)
-						}
-					}
-				}
-				(event, session) => {
-					let seen = match event {
-						ServerSessionEvent::VideoDataReceived { data, timestamp } => {
-							Some(Seen::Message(Message::Video { data, timestamp }))
-						}
-						ServerSessionEvent::AudioDataReceived { data, timestamp } => {
-							Some(Seen::Message(Message::Audio { data, timestamp }))
-						}
-						ServerSessionEvent::DataReceived { data, timestamp } => {
-							Some(Seen::Message(Message::Data { data, timestamp }))
-						}
-						ServerSessionEvent::PublishStreamFinished { .. } => {
-							end = true;
-							Some(Seen::Message(Message::End))
-						}
-						ServerSessionEvent::PlayStreamFinished { .. } => {
-							end = true;
-							Some(Seen::Closed)
-						}
-						_ => None,
-					};
-					outcome.seen.extend(seen);
-					(session, Vec::new())
-				}
-			};
-			session = next;
-			if end {
-				for result in emitted {
-					if let ServerSessionResult::OutboundResponse(packet) = result {
-						outcome.replies.receive(&packet.bytes);
-					}
-				}
-				return outcome;
-			}
-			results.extend(emitted);
-		}
-		let Some(read) = input.next() else {
-			return outcome;
-		};
-		match session.handle_input(read, NOW) {
-			Ok((next, emitted)) => {
-				session = next;
-				results = emitted.into();
-			}
-			Err(error) => {
-				let error = match error {
-					ServerSessionError::RepeatedConnect => Error::RepeatedConnect,
-					ServerSessionError::NoAppNameForConnectionRequest => Error::NoAppName,
-					ServerSessionError::Codec(error) => error.into(),
-				};
-				outcome.seen.push(Seen::Error(error.to_string()));
-				return outcome;
-			}
-		}
-	}
 }
 
 /// Splits `input` into reads of the lengths given, repeating them.
@@ -576,24 +227,27 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
 proptest! {
 	#![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
 
-	/// However the client's bytes split into reads, the replies, the messages, and a final error
-	/// come out in the same order, as the 0.4 session gives them when it reads byte by byte.
+	/// However the client's bytes split into reads, the replies, the messages, and the end come
+	/// out the same and in the same order.
 	#[test]
-	fn any_split_matches_the_old_session(
+	fn any_split_reads_alike(
 		ops in ops(),
 		lengths in prop::collection::vec(prop_oneof![1..20usize, 1..5000usize], 1..8),
-		answer in prop_oneof![4 => Just(Answer::Accept), 1 => Just(Answer::Reject), 1 => Just(Answer::Finish)],
+		answer in prop_oneof![
+			3 => Just(Answer::Accept),
+			1 => Just(Answer::Reject),
+			1 => Just(Answer::Finish),
+			2 => Just(Answer::Wait),
+		],
 	) {
 		let messages = encode(&ops);
 		let input = [greeting(), messages.clone()].concat();
-		let old = drive_old(&messages, answer);
-		for lengths in [&lengths[..], &[usize::MAX]] {
-			let new = drive(reads(&input, lengths), answer);
-			prop_assert_eq!(&new.seen, &old.seen);
-			prop_assert!(old.handshake == new.handshake);
-			prop_assert_eq!(&new.replies.messages, &old.replies.messages);
-			prop_assert!(new.replies.acks.is_sorted_by(|a, b| a < b), "{:?}", new.replies.acks);
-			prop_assert!(new.replies.acks.iter().all(|&ack| ack as usize <= messages.len()));
+		let whole = drive(server(), reads(&input, &[usize::MAX]), answer);
+		for lengths in [&lengths[..], &[1]] {
+			let split = drive(server(), reads(&input, lengths), answer);
+			prop_assert_eq!(&split, &whole);
+			prop_assert!(split.replies.acks.is_sorted_by(|a, b| a < b), "{:?}", split.replies.acks);
+			prop_assert!(split.replies.acks.iter().all(|&ack| ack as usize <= messages.len()));
 		}
 	}
 }
@@ -611,13 +265,6 @@ const PLAY: [Op; 3] = [
 	Op::CreateStream,
 	Op::Play { stream: 1, start: -2.0 },
 ];
-
-/// Drops what is queued, returning it.
-pub(crate) fn flush(io: &mut Io) -> Vec<u8> {
-	let bytes = io.outgoing().to_vec();
-	io.sent(bytes.len());
-	bytes
-}
 
 /// Runs a client up to its request, with everything sent.
 fn request(client: &mut Client, ops: &[Op]) -> Request {
@@ -826,9 +473,8 @@ fn connect_answers_with_the_configured_properties() {
 	let Step::Pending(mut server) = server.poll_request(NOW) else {
 		panic!("the connection goes on");
 	};
-	let mut replies = Replies::new();
-	replies.receive(&flush(server.io())[1 + 2 * 1536..]);
-	assert_eq!(replies.codes(), ["NetConnection.Connect.Success"]);
+	let mut replies = Replies::default();
+	replies.receive(&flush(server.io())[HANDSHAKE..]);
 	let Some((_, _, RtmpMessage::Amf0Command { command_object, .. })) = replies.messages.last() else {
 		panic!("the connect was not answered");
 	};
@@ -837,7 +483,7 @@ fn connect_answers_with_the_configured_properties() {
 	assert_eq!(command_object, &Amf0Value::Object(expected));
 }
 
-/// Each window's worth of input is acknowledged once polled, as the 0.4 session did.
+/// Each window's worth of input is acknowledged once polled.
 #[test]
 fn input_is_acknowledged_per_window() {
 	let mut client = Client::default();
@@ -850,7 +496,7 @@ fn input_is_acknowledged_per_window() {
 	let reads = [&greeting[..], &window, &setup]
 		.into_iter()
 		.chain(media.iter().map(|m| &m[..]));
-	let outcome = drive(reads, Answer::Accept);
+	let outcome = drive(server(), reads, Answer::Accept);
 
 	let mut received = 0;
 	let mut last = 0;
@@ -864,4 +510,383 @@ fn input_is_acknowledged_per_window() {
 	}
 	assert!(expected.len() > 3);
 	assert_eq!(outcome.replies.acks, expected);
+}
+
+fn string(value: &str) -> Amf0Value {
+	Amf0Value::Utf8String(value.to_owned())
+}
+
+fn status(level: &str, code: &str, description: &str) -> Amf0Value {
+	let fields = [("level", level), ("code", code), ("description", description)];
+	Amf0Value::Object(fields.map(|(name, value)| (name.to_owned(), string(value))).into())
+}
+
+/// What the server answers to the last of `ops`, each sent in a read of its own.
+fn answer(client: &mut Client, ops: &[Vec<u8>]) -> Vec<(u32, u32, RtmpMessage)> {
+	let mut server = greeted();
+	let mut replies = Replies::default();
+	for op in ops {
+		let Step::Pending(next) = server.poll_request(NOW) else {
+			panic!("the connection goes on");
+		};
+		server = next;
+		replies.receive(&flush(server.io()));
+		replies.messages.clear();
+		server.io().read(op).unwrap();
+	}
+	client.timestamp = 0;
+	let mut io = match server.poll_request(NOW) {
+		Step::Pending(Server(session)) => session.io,
+		Step::Request(Request::Publish(publish)) => publish.session.io,
+		Step::Request(Request::Play(play)) => play.session.io,
+		Step::Failed { error, .. } => panic!("{error}"),
+	};
+	replies.receive(&flush(&mut io));
+	replies.messages
+}
+
+/// A server opens with its settings, stamped zero whatever the time.
+#[test]
+fn a_server_announces_its_settings() {
+	let Step::Pending(mut server) = greeted().poll_request(NOW) else {
+		panic!("the connection goes on");
+	};
+	let mut replies = Replies::default();
+	replies.receive(&flush(server.io()));
+	let expected = [
+		RtmpMessage::SetChunkSize { size: 4096 },
+		RtmpMessage::WindowAcknowledgement { size: 1_073_741_824 },
+		RtmpMessage::UserControl(UserControlEvent::StreamBegin(0)),
+		RtmpMessage::SetPeerBandwidth {
+			size: 2_500_000,
+			limit_type: PeerBandwidthLimitType::Dynamic,
+		},
+		RtmpMessage::command("onBWDone", 0.0, Amf0Value::Null, vec![Amf0Value::Number(8192.0)]),
+	];
+	assert_eq!(replies.messages, expected.map(|message| (0, 0, message)));
+}
+
+/// Each refusal says why, on the stream and for the transaction it answers.
+#[test]
+fn an_invalid_request_is_refused_with_its_reason() {
+	const ORDER: &str = "create one stream before requesting publish or play";
+	const PUBLISH: &str = "NetStream.Publish.Failed";
+	const PLAY: &str = "NetStream.Play.Failed";
+	let key = || string("key");
+	let live = || vec![key(), string("live")];
+	for (steps, name, stream, arguments, code, description) in [
+		(0, "publish", 1, live(), PUBLISH, "Can't publish before connecting"),
+		(0, "play", 7, vec![key()], PLAY, "Can't play before connecting"),
+		(1, "publish", 1, live(), PUBLISH, ORDER),
+		(1, "play", 1, vec![key()], PLAY, ORDER),
+		(2, "publish", 2, live(), PUBLISH, ORDER),
+		(2, "play", 1, vec![], PLAY, "Invalid play arguments"),
+		(2, "play", 1, vec![Amf0Value::Null], PLAY, "Invalid play arguments"),
+		(
+			2,
+			"publish",
+			1,
+			vec![],
+			"NetStream.Publish.BadName",
+			"Invalid publish arguments",
+		),
+		(
+			2,
+			"publish",
+			1,
+			vec![Amf0Value::Null, string("live")],
+			"NetStream.Publish.BadName",
+			"Invalid publish arguments",
+		),
+		(2, "publish", 1, vec![key()], PUBLISH, "Invalid publish arguments"),
+		(
+			2,
+			"publish",
+			1,
+			vec![key(), string("unknown")],
+			PUBLISH,
+			"Invalid publish mode given",
+		),
+		(
+			0,
+			"createStream",
+			0,
+			vec![],
+			"NetConnection.Call.Failed",
+			"one stream is allowed after connect",
+		),
+		(
+			2,
+			"createStream",
+			0,
+			vec![],
+			"NetConnection.Call.Failed",
+			"one stream is allowed after connect",
+		),
+	] {
+		let mut client = Client::default();
+		let mut sent: Vec<_> = super::test::PUBLISH[..steps]
+			.iter()
+			.map(|op| client.encode(op))
+			.collect();
+		let id = f64::from(client.timestamp);
+		sent.push(client.command(name, stream, Amf0Value::Null, arguments));
+		let arguments = vec![status("error", code, description)];
+		let error = RtmpMessage::command("_error", id, Amf0Value::Null, arguments);
+		assert_eq!(
+			answer(&mut client, &sent),
+			[(1234, stream, error)],
+			"{name} after {steps}"
+		);
+	}
+}
+
+/// The result of a connect echoes its transaction and object encoding, and the result of a
+/// `createStream` names stream 1. Flash clients read both only on stream 0.
+#[test]
+fn connect_and_create_stream_are_answered() {
+	let mut client = Client {
+		timestamp: 5,
+		..Client::default()
+	};
+	let properties = [("app", string("live")), ("objectEncoding", Amf0Value::Number(3.0))];
+	let properties = properties.map(|(name, value)| (name.to_owned(), value));
+	let connect = client.command("connect", 0, Amf0Value::Object(properties.into()), vec![]);
+	let create = client.encode(&Op::CreateStream);
+	let answers = answer(&mut client, std::slice::from_ref(&connect));
+	let [
+		(
+			1234,
+			0,
+			RtmpMessage::Amf0Command {
+				command_name,
+				transaction_id: 5.0,
+				command_object: Amf0Value::Object(server),
+				additional_arguments,
+			},
+		),
+	] = &answers[..]
+	else {
+		panic!("one result is due: {answers:?}");
+	};
+	assert_eq!(command_name, "_result");
+	assert_eq!(server.get("capabilities"), Some(&Amf0Value::Number(31.0)));
+	let [Amf0Value::Object(status)] = &additional_arguments[..] else {
+		panic!("a status is due: {additional_arguments:?}");
+	};
+	assert_eq!(status.get("code"), Some(&string("NetConnection.Connect.Success")));
+	assert_eq!(status.get("objectEncoding"), Some(&Amf0Value::Number(3.0)));
+
+	let created = RtmpMessage::command("_result", 12.0, Amf0Value::Null, vec![Amf0Value::Number(1.0)]);
+	assert_eq!(answer(&mut client, &[connect, create]), [(1234, 0, created)]);
+}
+
+/// Accepting begins the stream, on message stream 0 as user control travels, before any status.
+#[test]
+fn accepting_begins_the_stream_before_its_status() {
+	let on_status = |code, description| {
+		let arguments = vec![status("status", code, description)];
+		let message = RtmpMessage::command("onStatus", 0.0, Amf0Value::Null, arguments);
+		(1234, 1, message)
+	};
+	let begin = || (1234, 0, RtmpMessage::UserControl(UserControlEvent::StreamBegin(1)));
+	let started = HashMap::from([("code".to_owned(), string("NetStream.Data.Start"))]);
+	let data = |values| (1234, 1, RtmpMessage::Amf0Data { values });
+	let publishing = vec![
+		begin(),
+		on_status(
+			"NetStream.Publish.Start",
+			"Successfully started publishing on stream key key",
+		),
+	];
+	let playing = vec![
+		begin(),
+		on_status("NetStream.Play.Reset", "Reset stream"),
+		on_status(
+			"NetStream.Play.Start",
+			"Successfully started playback on stream key key",
+		),
+		data(vec![
+			string("|RtmpSampleAccess"),
+			Amf0Value::Boolean(false),
+			Amf0Value::Boolean(false),
+		]),
+		data(vec![string("onStatus"), Amf0Value::Object(started)]),
+	];
+	for (request, expected) in [(PUBLISH, publishing), (PLAY, playing)] {
+		let input = [greeting(), encode(&request)].concat();
+		let outcome = drive(server(), reads(&input, &[usize::MAX]), Answer::Accept);
+		let messages = &outcome.replies.messages;
+		assert_eq!(messages[messages.len() - expected.len()..], expected);
+	}
+}
+
+/// A rejected request is told why on its stream, and nothing after it is read.
+#[test]
+fn a_rejection_is_the_last_word() {
+	for (request, code) in [(PUBLISH, "NetStream.Publish.Denied"), (PLAY, "NetStream.Play.Failed")] {
+		let input = [greeting(), encode(&[&request[..], &request[2..]].concat())].concat();
+		let outcome = drive(server(), reads(&input, &[usize::MAX]), Answer::Reject);
+		assert!(matches!(outcome.seen[..], [_, Seen::Rejected]), "{:?}", outcome.seen);
+		let error = RtmpMessage::command("_error", 0.0, Amf0Value::Null, vec![status("error", code, "no")]);
+		assert_eq!(outcome.replies.messages.last(), Some(&(1234, 1, error)));
+	}
+}
+
+/// The request carries what the client asked for.
+#[test]
+fn a_request_reports_its_options() {
+	let seconds = Duration::from_secs;
+	let number = Amf0Value::Number;
+	for (arguments, start, duration, reset) in [
+		(vec![], PlayStart::LiveOrRecorded, None, false),
+		(vec![number(-1.0), number(-1.0)], PlayStart::Live, None, false),
+		(
+			vec![number(5.0), number(25.0), Amf0Value::Boolean(true)],
+			PlayStart::Recorded(seconds(5)),
+			Some(seconds(25)),
+			true,
+		),
+	] {
+		let mut client = Client::default();
+		let mut server = greeted();
+		let mut input: Vec<_> = PLAY[..2].iter().flat_map(|op| client.encode(op)).collect();
+		let arguments = [vec![string("key")], arguments].concat();
+		input.extend(client.command("play", 1, Amf0Value::Null, arguments));
+		server.io().read(&input).unwrap();
+		let Step::Request(Request::Play(play)) = server.poll_request(NOW) else {
+			panic!("no play");
+		};
+		assert_eq!((play.stream_key(), &play.connect().app[..]), ("key", "live"));
+		let expected = PlayOptions { start, duration, reset };
+		assert_eq!(play.options(), &expected);
+	}
+	for (mode, expected) in [
+		("live", PublishMode::Live),
+		("RECORD", PublishMode::Record),
+		("append", PublishMode::Append),
+	] {
+		let ops = [&PUBLISH[..2], &[Op::Publish { stream: 1, mode }]].concat();
+		assert_eq!(publish(&mut Client::default(), &ops).mode(), expected);
+	}
+}
+
+/// A client that names no application, or that connects twice, ends the connection.
+#[test]
+fn an_invalid_connect_ends_the_connection() {
+	let connect = || Op::Connect { app: "live" };
+	for (ops, expected) in [
+		(vec![Op::Connect { app: "" }], Error::NoAppName),
+		(vec![Op::Command("connect")], Error::NoAppName),
+		(vec![connect(), connect()], Error::RepeatedConnect),
+	] {
+		let input = [greeting(), encode(&ops)].concat();
+		let outcome = drive(server(), reads(&input, &[usize::MAX]), Answer::Accept);
+		assert_eq!(outcome.seen, [Seen::Error(expected.to_string())]);
+	}
+}
+
+/// `closeStream` closes the stream it arrives on, whatever its arguments say, and
+/// `deleteStream` needs an exact stream ID.
+#[test]
+fn only_an_exact_stream_is_closed() {
+	let number = |value| vec![Amf0Value::Number(value)];
+	for (name, stream, arguments, closes) in [
+		("closeStream", 1, vec![], true),
+		("closeStream", 1, number(2.0), true),
+		("closeStream", 0, number(1.0), false),
+		("deleteStream", 0, number(1.0), true),
+		("deleteStream", 1, number(2.0), false),
+		("deleteStream", 1, vec![], false),
+		("deleteStream", 0, number(1.5), false),
+		("deleteStream", 0, number(f64::NAN), false),
+		("deleteStream", 0, number(4_294_967_297.0), false),
+	] {
+		let mut publisher = greeted_publisher();
+		let case = format!("{name} {arguments:?} on {stream}");
+		let bytes = Client::default().command(name, stream, Amf0Value::Null, arguments);
+		publisher.io().read(&bytes).unwrap();
+		let expected = closes.then_some(Message::End);
+		assert_eq!(publisher.poll_message(NOW).unwrap(), expected, "{case}");
+		assert!(publisher.io().outgoing().is_empty(), "{case}");
+	}
+}
+
+/// Data arrives as sent, whether or not this crate can decode it, and what means nothing here is
+/// skipped. Neither ends the publish, as an undecodable command does.
+#[test]
+fn only_an_undecodable_command_ends_the_publish() {
+	const DATE: &[u8] = &[0x0b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+	const LONG_STRING: &[u8] = &[0x0c, 0, 0, 0, 2, b'h', b'i'];
+	const TRUNCATED: &[u8] = &[0x02, 0, 9, b'x'];
+	const METADATA: &[u8] = b"\x02\x00\x0aonMetaData\x05";
+	let mut client = Client::default();
+	let mut publisher = greeted_publisher();
+	for (type_id, data, raised) in [
+		(18, METADATA, true),
+		(18, DATE, true),
+		(18, LONG_STRING, true),
+		(18, TRUNCATED, true),
+		// Two AMF3 nulls, which would also decode as an AMF0 boolean.
+		(15, &[1, 1], false),
+		(15, METADATA, false),
+		// User control event 26, which RTMP does not define.
+		(4, &[0, 26, 0, 0, 0, 0], false),
+		(99, &[1], false),
+	] {
+		let data = data.to_vec();
+		let raw = Op::Raw {
+			type_id,
+			data: data.clone(),
+		};
+		publisher.io().read(&client.encode(&raw)).unwrap();
+		let timestamp = RtmpTimestamp::new(client.timestamp);
+		let expected = raised.then(|| Message::Data {
+			data: data.into(),
+			timestamp,
+		});
+		assert_eq!(publisher.poll_message(NOW).unwrap(), expected, "type {type_id}");
+		assert_eq!(publisher.poll_message(NOW).unwrap(), None);
+	}
+	for type_id in [17, 20] {
+		let mut publisher = greeted_publisher();
+		let raw = Op::Raw {
+			type_id,
+			data: DATE.to_vec(),
+		};
+		publisher.io().read(&Client::default().encode(&raw)).unwrap();
+		assert!(matches!(publisher.poll_message(NOW), Err(Error::Malformed(_))));
+	}
+}
+
+/// Control messages keep crossing a publish: a chunk size counts for the chunks behind it in the
+/// same read, and a ping is echoed, stamped with the time elapsed modulo 2^32.
+#[test]
+fn control_messages_cross_a_publish() {
+	let mut client = Client::default();
+	let mut publisher = greeted_publisher();
+	let media = Op::Media {
+		type_id: 9,
+		stream: 1,
+		length: 3000,
+	};
+	let input = [client.encode(&Op::ChunkSize(4096)), client.encode(&media)].concat();
+	// At the default chunk size the frame would take 24 headers.
+	assert!(input.len() < 3000 + 40);
+	publisher.io().read(&input).unwrap();
+	assert!(matches!(publisher.poll_message(NOW), Ok(Some(Message::Video { data, .. })) if data.len() == 3000));
+
+	let mut client = Client::default();
+	let mut server = greeted();
+	let mut replies = Replies::default();
+	for (elapsed, stamp) in [(25_001, 25_001), ((1 << 32) - 1, u32::MAX), ((1 << 32) + 1, 1)] {
+		server.io().read(&client.encode(&Op::Ping(5230))).unwrap();
+		let Step::Pending(next) = server.poll_request(Duration::from_millis(elapsed)) else {
+			panic!("the connection goes on");
+		};
+		server = next;
+		replies.receive(&flush(server.io()));
+		let pong = RtmpMessage::UserControl(UserControlEvent::PingResponse(RtmpTimestamp::new(5230)));
+		assert_eq!(replies.messages.last(), Some(&(stamp, 0, pong)));
+	}
 }

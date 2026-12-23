@@ -7,7 +7,7 @@ use std::io;
 /// Enumeration that represents the various errors that may occur while trying to
 /// deserialize a RTMP message
 #[derive(Debug, Error)]
-pub enum MessageDeserializationError {
+pub(crate) enum MessageDeserializationError {
 	/// The bytes or amf0 values contained in the message were not what were expected, and thus
 	/// the message could not be parsed.
 	#[error("The message was not encoded in an expected format")]

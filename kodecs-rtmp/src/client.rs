@@ -82,7 +82,7 @@ mod connected;
 mod session;
 
 #[cfg(test)]
-mod test;
+pub(crate) mod test;
 
 pub use self::connected::Connected;
 
@@ -325,8 +325,8 @@ impl Publisher {
 		})
 	}
 
-	/// Tells the server the publish is over. Fails as [`send_video`](Self::send_video) does. Send what the returned [`Io`] still holds, then
-	/// close the connection.
+	/// Tells the server the publish is over. Send what the returned [`Io`] still holds, then close
+	/// the connection. Fails as [`send_video`](Self::send_video) does.
 	pub fn finish(mut self, now: Duration) -> Result<Io, Error> {
 		let id = self.stream.id;
 		let delete = RtmpMessage::command("deleteStream", 0.0, Amf0Value::Null, vec![Amf0Value::Number(id.into())]);

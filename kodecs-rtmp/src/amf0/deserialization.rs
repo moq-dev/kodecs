@@ -38,7 +38,7 @@ pub struct Properties<'a> {
 }
 
 impl<'a> Values<'a> {
-	/// Validate the entire message, including fields the session will not read.
+	/// Validate the entire message, including fields no caller will read.
 	pub fn decode(mut bytes: &'a [u8]) -> Result<Self, Error> {
 		let input = bytes;
 		let mut count = 0;
@@ -199,7 +199,7 @@ pub fn deserialize<R: std::io::Read>(bytes: &mut R) -> Result<Vec<super::Amf0Val
 	Ok(Values::decode(&input)?.map(Value::into_owned).collect())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 impl Value<'_> {
 	pub(crate) fn into_owned(self) -> super::Amf0Value {
 		use super::Amf0Value;

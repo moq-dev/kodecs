@@ -11,16 +11,16 @@ mod message_payload;
 mod serialization_errors;
 mod types;
 
-pub use self::deserialization_errors::MessageDeserializationError;
-pub use self::message_payload::MessagePayload;
-pub use self::serialization_errors::MessageSerializationError;
+pub(crate) use self::deserialization_errors::MessageDeserializationError;
+pub(crate) use self::message_payload::{Command, MessagePayload};
+pub(crate) use self::serialization_errors::MessageSerializationError;
 use crate::amf0::Amf0Value;
 use crate::time::RtmpTimestamp;
 use bytes::Bytes;
 
 /// The type of bandwidth limiting that is being requested
 #[derive(Eq, PartialEq, Debug, Clone)]
-pub enum PeerBandwidthLimitType {
+pub(crate) enum PeerBandwidthLimitType {
 	/// Peer should limit its output bandwidth to the indicated window size
 	Hard,
 
@@ -34,7 +34,7 @@ pub enum PeerBandwidthLimitType {
 
 /// An RTMP user-control event and its required payload.
 #[derive(Eq, PartialEq, Debug, Clone)]
-pub enum UserControlEvent {
+pub(crate) enum UserControlEvent {
 	/// The identified stream has become functional.
 	StreamBegin(u32),
 
@@ -70,7 +70,7 @@ pub enum UserControlEvent {
 
 /// An enumeration of all types of RTMP messages that are supported
 #[derive(PartialEq, Debug, Clone)]
-pub enum RtmpMessage {
+pub(crate) enum RtmpMessage {
 	/// A message whose type ID, or whose User Control event, this crate does not know
 	Unknown {
 		/// The message type ID.
@@ -166,7 +166,7 @@ impl RtmpMessage {
 	}
 
 	/// Serialize this message into a payload on `message_stream_id` at `timestamp`.
-	pub fn into_message_payload(
+	pub(crate) fn into_message_payload(
 		self,
 		timestamp: RtmpTimestamp,
 		message_stream_id: u32,
@@ -175,7 +175,7 @@ impl RtmpMessage {
 	}
 
 	/// The RTMP message type ID this message serializes as.
-	pub fn get_message_type_id(&self) -> u8 {
+	pub(crate) fn get_message_type_id(&self) -> u8 {
 		match *self {
 			RtmpMessage::Unknown { type_id, data: _ } => type_id,
 			RtmpMessage::Abort { stream_id: _ } => 2_u8,
@@ -196,5 +196,3 @@ impl RtmpMessage {
 		}
 	}
 }
-
-pub use message_payload::Amf0Message;

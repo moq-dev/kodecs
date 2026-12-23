@@ -1,11 +1,9 @@
 use crate::Error;
-use crate::chunk_io::Packet;
+use crate::connection::Connection;
 use crate::handshake::{Handshake, HandshakeError, HandshakeInProgress, HandshakeStep, PeerType};
 use crate::messages::{MessagePayload, RtmpMessage};
-use crate::sessions::CodecError;
-use crate::sessions::connection::{CommonControl, Connection};
 use crate::time::RtmpTimestamp;
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use std::time::Duration;
 
 /// A connection's bytes in both directions, the handshake included.
@@ -35,6 +33,12 @@ pub struct Io {
 	ended: bool,
 }
 
+/// The body of an FLV tag.
+pub(crate) enum Media {
+	Audio(Bytes),
+	Video(Bytes),
+}
+
 enum Handshaking {
 	Initial(Handshake),
 	InProgress(HandshakeInProgress),
@@ -44,20 +48,28 @@ impl Io {
 	/// The server's side of a new connection.
 	pub(crate) fn server(seed: [u8; 32]) -> Self {
 		let handshake = Handshake::from_seed(PeerType::Server, seed);
-		Self::new(Handshaking::Initial(handshake))
+		Self::new(Some(Handshaking::Initial(handshake)))
 	}
 
 	/// The client's side of a new connection, which opens the handshake.
 	pub(crate) fn client(seed: [u8; 32]) -> Self {
 		let (handshake, opening) = Handshake::from_seed(PeerType::Client, seed).generate_outbound_p0_and_p1();
-		let mut io = Self::new(Handshaking::InProgress(HandshakeInProgress::WaitingForP0(handshake)));
+		let mut io = Self::new(Some(Handshaking::InProgress(HandshakeInProgress::WaitingForP0(
+			handshake,
+		))));
 		io.queue(&opening);
 		io
 	}
 
-	fn new(handshake: Handshaking) -> Self {
+	/// Either side of a connection past its handshake, which would take most of a model check.
+	#[cfg(test)]
+	pub(crate) fn greeted() -> Self {
+		Self::new(None)
+	}
+
+	fn new(handshake: Option<Handshaking>) -> Self {
 		Self {
-			handshake: Some(handshake),
+			handshake,
 			greeting: Vec::new(),
 			connection: Connection::default(),
 			outgoing: BytesMut::new(),
@@ -77,7 +89,9 @@ impl Io {
 	/// decode.
 	///
 	/// Fails with [`Error::Unpolled`], [`Error::Unsent`], or [`Error::Ended`] without taking
-	/// any of them when [`wants_read`](Self::wants_read) is false.
+	/// any of them when [`wants_read`](Self::wants_read) is false, and with
+	/// [`Error::Malformed`] when more than 64 MiB would wait to be decoded, which a read of up to
+	/// 32 MiB never reaches.
 	pub fn read(&mut self, bytes: &[u8]) -> Result<(), Error> {
 		self.readable()?;
 		if bytes.is_empty() {
@@ -119,6 +133,15 @@ impl Io {
 	/// Stops reading and queueing, keeping what is already queued.
 	pub(crate) fn end(&mut self) {
 		self.ended = true;
+	}
+
+	/// Panics if the connection holds more of the peer's input than its limits allow.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn assert_bounded(&self) {
+		if let Some(Handshaking::InProgress(handshake)) = &self.handshake {
+			handshake.assert_bounded();
+		}
+		self.connection.deserializer.assert_bounded();
 	}
 
 	/// Advances the handshake with what was read, returning whether it has completed.
@@ -166,31 +189,27 @@ impl Io {
 		if self.ended {
 			return Err(Error::Ended);
 		}
-		let message = self.connection.deserializer.get_next_message(&[]);
-		let message = message.map_err(CodecError::from)?;
+		let message = self.connection.deserializer.get_next_message(&[])?;
 		if message.is_none() && self.unpolled {
 			self.unpolled = false;
 			if let Some(ack) = self.connection.acknowledge(RtmpTimestamp::from_elapsed(now))? {
-				self.queue(&ack.bytes);
+				self.queue(&ack);
 			}
 		}
 		Ok(message)
 	}
 
-	/// Applies a control message, queueing any answer, or returns the message it otherwise is.
-	/// Fails on AMF0, which [`MessagePayload::amf0`] reads.
-	pub(crate) fn control(
-		&mut self,
-		payload: &MessagePayload,
-		timestamp: RtmpTimestamp,
-	) -> Result<Option<RtmpMessage>, Error> {
-		let message = payload.to_rtmp_message().map_err(CodecError::from)?;
-		match self.connection.handle_common(message, timestamp)? {
-			CommonControl::Unhandled(message) => return Ok(Some(message)),
-			CommonControl::Handled(Some(answer)) => self.queue_reply(&answer)?,
-			CommonControl::Handled(None)
-			| CommonControl::Acknowledgement { .. }
-			| CommonControl::PingResponse { .. } => {}
+	/// Returns the media `payload` holds, or applies any other message to the connection, queueing
+	/// its answer. Fails on AMF0, which [`MessagePayload::command`] reads.
+	pub(crate) fn media(&mut self, payload: &MessagePayload, timestamp: RtmpTimestamp) -> Result<Option<Media>, Error> {
+		match payload.to_rtmp_message()? {
+			RtmpMessage::AudioData { data } => return Ok(Some(Media::Audio(data))),
+			RtmpMessage::VideoData { data } => return Ok(Some(Media::Video(data))),
+			message => {
+				if let Some(answer) = self.connection.control(message, timestamp)? {
+					self.queue_reply(&answer)?;
+				}
+			}
 		}
 		Ok(None)
 	}
@@ -202,16 +221,16 @@ impl Io {
 		timestamp: RtmpTimestamp,
 		stream_id: u32,
 	) -> Result<(), Error> {
-		let packet = self.connection.send(message, timestamp, stream_id, false, false)?;
+		let packet = self.connection.send(message, timestamp, stream_id, false)?;
 		self.queue_reply(&packet)
 	}
 
 	/// Queues a reply or another packet the connection's progress depends on.
-	pub(crate) fn queue_reply(&mut self, packet: &Packet) -> Result<(), Error> {
+	pub(crate) fn queue_reply(&mut self, packet: &[u8]) -> Result<(), Error> {
 		if self.ended {
 			return Err(Error::Ended);
 		}
-		self.queue(&packet.bytes);
+		self.queue(packet);
 		Ok(())
 	}
 
@@ -232,7 +251,8 @@ impl Io {
 	}
 
 	fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
+		self.connection.deserializer.push(bytes)?;
 		self.connection.bytes_received += bytes.len() as u64;
-		Ok(self.connection.deserializer.push(bytes).map_err(CodecError::from)?)
+		Ok(())
 	}
 }

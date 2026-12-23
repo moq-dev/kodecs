@@ -19,8 +19,8 @@ fn can_deserialize_messages_serialized_by_chunk_serializer_struct() {
 				type_id: 15,
 				data: Bytes::copy_from_slice(data),
 			};
-			let packet = serializer.serialize(&input, false, false).unwrap();
-			assert_eq!(deserializer.get_next_message(&packet.bytes).unwrap(), Some(input));
+			let packet = serializer.serialize(&input, false).unwrap();
+			assert_eq!(deserializer.get_next_message(&packet).unwrap(), Some(input));
 		}
 	}
 }
@@ -127,12 +127,12 @@ mod round_trip {
 						message_stream_id,
 						data: Bytes::from(vec![index as u8; length]),
 					};
-					let packet = serializer.serialize(&message, force_uncompressed, false).unwrap();
-					let csid = packet.bytes[0] & 0x3f;
+					let packet = serializer.serialize(&message, force_uncompressed).unwrap();
+					let csid = packet[0] & 0x3f;
 					pending
 						.entry(csid)
 						.or_default()
-						.extend(chunks(&packet.bytes, length, chunk_size));
+						.extend(chunks(&packet, length, chunk_size));
 					sent.push(message);
 				}
 				Op::SetChunkSize(size) => {
@@ -140,7 +140,7 @@ mod round_trip {
 					// chunks before it go out first.
 					flush(&mut pending, &mut wire);
 					let packet = serializer.set_max_chunk_size(size, timestamp).unwrap();
-					wire.extend(packet.bytes);
+					wire.extend(packet);
 					chunk_size = size as usize;
 				}
 			}
@@ -173,33 +173,6 @@ mod round_trip {
 			deserializer.assert_bounded();
 		}
 		received
-	}
-
-	/// The writer remembers a skipped packet that the reader never saw.
-	#[test]
-	fn dropped_video_does_not_desynchronize_the_reader() {
-		let video = |timestamp, data| MessagePayload {
-			timestamp: RtmpTimestamp::new(timestamp),
-			type_id: 9,
-			message_stream_id: 1,
-			data: Bytes::from_static(data),
-		};
-		let before = video(u32::MAX - 2, b"abc");
-		let skipped = video(u32::MAX - 1, b"def");
-		let resumed = video(u32::MAX, b"ghi");
-		let empty = video(0, b"");
-		let after = video(1, b"jkl");
-
-		let mut writer = ChunkSerializer::new();
-		let mut wire = writer.serialize(&before, false, false).unwrap().bytes;
-		let dropped = writer.serialize(&skipped, false, true).unwrap();
-		assert!(dropped.can_be_dropped);
-		wire.extend(writer.set_max_chunk_size(2, skipped.timestamp).unwrap().bytes);
-		for message in [&resumed, &empty, &after] {
-			wire.extend(writer.serialize(message, false, false).unwrap().bytes);
-		}
-
-		assert_eq!(deserialize(&wire, &[1]), [before, resumed, empty, after]);
 	}
 
 	/// Each message type's messages, in order. A type maps to one chunk stream, whose

@@ -1,19 +1,16 @@
 use super::*;
-use crate::Server;
-use crate::amf0;
 use crate::chunk_io::ChunkSerializer;
-use crate::handshake::{Handshake, HandshakeInProgress, HandshakeStep, PeerType};
+use crate::drive::client::{Seen, drive};
+use crate::drive::{FRAME, HANDSHAKE, NOW, Outcome, SEED, flush};
+use crate::handshake::{Handshake, PeerType};
 use crate::messages::{PeerBandwidthLimitType, UserControlEvent};
-use crate::server::test::{FRAME, NOW, Replies, SEED, flush, reads};
+use crate::server::test::reads;
 use crate::server::{self, PlayOptions, PlayStart, Request};
-use crate::sessions::{
-	ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionError, ClientSessionEvent, ClientSessionResult,
-	FourCcSupport, PublishMode,
-};
+use crate::{FourCcSupport, PublishMode, Server, amf0};
 use proptest::prelude::*;
 
-/// The length of a side's whole handshake: its version byte and two packets.
-const HANDSHAKE: usize = 1 + 2 * 1536;
+mod history;
+
 const URL: &str = "rtmp://localhost/live";
 
 /// The server's S0, S1, and S2. Nothing checks S2, so any 1536 bytes complete the handshake.
@@ -113,7 +110,7 @@ impl Peer {
 			message_stream_id: stream,
 			data: data.into(),
 		};
-		self.serializer.serialize(&payload, true, false).unwrap().bytes
+		self.serializer.serialize(&payload, true).unwrap()
 	}
 
 	fn message(&mut self, message: RtmpMessage, stream: u32) -> Vec<u8> {
@@ -160,7 +157,7 @@ impl Peer {
 			}
 			Op::ChunkSize(size) => {
 				let time = RtmpTimestamp::new(0);
-				self.serializer.set_max_chunk_size(size, time).unwrap().bytes
+				self.serializer.set_max_chunk_size(size, time).unwrap()
 			}
 			Op::Command(name) => self.message(RtmpMessage::command(name, 0.0, Amf0Value::Null, vec![]), 0),
 			Op::Raw { type_id, ref data } => self.payload(type_id, 1, data.clone()),
@@ -173,315 +170,27 @@ impl Peer {
 	}
 }
 
-/// What a driver saw besides the client's own bytes. A driver stops at a refusal, an error, or
-/// the end.
-#[derive(Clone, Debug, PartialEq)]
-enum Seen {
-	Ready(Connected),
-	Refused(Refusal),
-	Message(Message),
-	Error(String),
-}
-
-impl Seen {
-	fn is_last(&self) -> bool {
-		match self {
-			Self::Ready(_) => false,
-			Self::Message(message) => *message == Message::End,
-			Self::Refused(_) | Self::Error(_) => true,
-		}
-	}
-}
-
-struct Outcome {
-	handshake: Vec<u8>,
-	replies: Replies,
-	seen: Vec<Seen>,
-}
-
-/// A role under test, polled alike.
-trait Driven: Role {
-	fn io(&mut self) -> &mut Io;
-	fn connected(&self) -> &Connected;
-	fn poll(&mut self) -> Result<Option<Message>, Error>;
-}
-
-impl Driven for Publisher {
-	fn io(&mut self) -> &mut Io {
-		self.io()
-	}
-
-	fn connected(&self) -> &Connected {
-		self.connected()
-	}
-
-	fn poll(&mut self) -> Result<Option<Message>, Error> {
-		Ok(self.poll_status(NOW)?.map(Message::Status))
-	}
-}
-
-impl Driven for Player {
-	fn io(&mut self) -> &mut Io {
-		self.io()
-	}
-
-	fn connected(&self) -> &Connected {
-		self.connected()
-	}
-
-	fn poll(&mut self) -> Result<Option<Message>, Error> {
-		self.poll_message(NOW)
-	}
-}
-
-/// Drives a client over `reads`.
-fn drive<'a, R: Driven>(mut client: Client<R>, reads: impl Iterator<Item = &'a [u8]>) -> Outcome {
-	enum State<R> {
-		Client(Box<Client<R>>),
-		Role(R),
-	}
-
-	let mut sent = flush(client.io());
-	let mut seen = Vec::new();
-	let mut state = State::Client(Box::new(client));
-	'reads: for read in reads {
-		match &mut state {
-			State::Client(client) => client.io().read(read).unwrap(),
-			State::Role(role) => role.io().read(read).unwrap(),
-		}
-		if let State::Client(client) = state {
-			state = match client.poll_ready(NOW) {
-				Step::Pending(client) => State::Client(Box::new(client)),
-				Step::Ready(role) => {
-					seen.push(Seen::Ready(role.connected().clone()));
-					State::Role(role)
-				}
-				Step::Refused { mut io, refusal } => {
-					seen.push(Seen::Refused(refusal));
-					sent.extend(flush(&mut io));
-					assert!(matches!(io.read(&[0]), Err(Error::Ended)));
-					break;
-				}
-				Step::Failed { mut io, error } => {
-					seen.push(Seen::Error(error.to_string()));
-					sent.extend(flush(&mut io));
-					assert!(matches!(io.read(&[0]), Err(Error::Ended)));
-					break;
-				}
-			};
-		}
-		let io = match &mut state {
-			State::Client(client) => client.io(),
-			State::Role(role) => {
-				loop {
-					match role.poll() {
-						Ok(None) => break,
-						Ok(Some(message)) => seen.push(Seen::Message(message)),
-						Err(error) => seen.push(Seen::Error(error.to_string())),
-					}
-					if seen.last().is_some_and(Seen::is_last) {
-						sent.extend(flush(role.io()));
-						break 'reads;
-					}
-				}
-				role.io()
-			}
-		};
-		sent.extend(flush(io));
-	}
-	let chunks = sent.split_off(sent.len().min(HANDSHAKE));
-	let mut replies = Replies::new();
-	replies.receive(&chunks);
-	Outcome {
-		handshake: sent,
-		replies,
-		seen,
-	}
-}
-
-fn drive_request<'a>(request: Command, reads: impl Iterator<Item = &'a [u8]>) -> Outcome {
+/// Asks for `request` over `reads`.
+fn drive_request<'a>(request: Command, reads: impl Iterator<Item = &'a [u8]>) -> Outcome<Seen> {
 	match request {
-		Command::Publish => drive(Client::publish(config(), "live", "key", SEED), reads),
-		_ => drive(Client::play(config(), "live", "key", SEED), reads),
+		Command::Publish => drive(Client::publish(config(), "live", "key", SEED), reads, false),
+		_ => drive(Client::play(config(), "live", "key", SEED), reads, false),
 	}
 }
 
-/// Drives the 0.4 session over `ops`, a byte per read so that its errors lose nothing, failing
-/// on the statuses moq-rtmp fails on. It skips what the 0.4 session answered with an error
-/// but the client ignores: media with no stream to play it on, and an early start. Junk after
-/// one it skipped means something else to it, so it takes that off `ops`.
-fn drive_old(ops: &mut Vec<Op>, request: Command) -> Outcome {
-	let (handshake, mut sent) = Handshake::from_seed(PeerType::Client, SEED).generate_outbound_p0_and_p1();
-	let step = HandshakeInProgress::WaitingForP0(handshake).process_bytes(&greeting());
-	let HandshakeStep::Completed { response_bytes, .. } = step.unwrap() else {
-		panic!("the handshake completes");
-	};
-	sent.extend(response_bytes);
-	let mut outcome = Outcome {
-		handshake: sent,
-		replies: Replies::new(),
-		seen: Vec::new(),
-	};
-	let send = |outcome: &mut Outcome, result: ClientSessionResult| match result {
-		ClientSessionResult::OutboundResponse(packet) => outcome.replies.receive(&packet.bytes),
-		result => panic!("a request returned {result:?}"),
-	};
-	let mut session = ClientSession::new(ClientSessionConfig {
-		tc_url: Some(URL.to_owned()),
-		..ClientSessionConfig::new()
-	});
-	let connect = session.request_connection("live".into(), NOW).unwrap();
-	send(&mut outcome, connect);
-	let mut session = ClientSessionAny::from(session);
-	let mut connected = Connected::default();
-	let mut ready = false;
-	let mut peer = Peer::default();
-	let mut skipping = false;
-	for (index, op) in ops.iter().enumerate() {
-		if skipping && matches!(op, Op::Junk(_)) {
-			ops.truncate(index);
-			return outcome;
-		}
-		let bytes = peer.encode(op, request);
-		let awaiting = match session {
-			ClientSessionAny::Disconnected(_) => Command::Connect,
-			ClientSessionAny::Connected(_) => Command::CreateStream,
-			_ => request,
-		};
-		let streaming = matches!(
-			session,
-			ClientSessionAny::PlayRequested(_) | ClientSessionAny::Playing(_)
-		);
-		let skipped = match op {
-			Op::Media { .. } | Op::PlayStatus { .. } => !streaming,
-			Op::Start => awaiting != request,
-			_ => false,
-		};
-		if skipped {
-			skipping = true;
-			continue;
-		}
-		let refusal = |ready: bool, code: String, description: String| match ready {
-			true => Seen::Error(Error::Status { code, description }.to_string()),
-			false => Seen::Refused(Refusal {
-				command: awaiting,
-				code,
-				description,
-			}),
-		};
-		for byte in bytes.chunks(1) {
-			let (next, results) = match session.handle_input(byte, NOW) {
-				Ok(handled) => handled,
-				Err(error) => {
-					let error = match error {
-						ClientSessionError::Codec(error) => error.into(),
-						ClientSessionError::CreateStreamResponseHadNoStreamNumber => Error::NoStreamId,
-						ClientSessionError::InvalidOnStatusArguments => Error::NoStatusCode,
-						error => panic!("{op:?}: {error}"),
-					};
-					outcome.seen.push(Seen::Error(error.to_string()));
-					return outcome;
-				}
-			};
-			session = next;
-			for result in results {
-				use ClientSessionEvent as Event;
-				let event = match result {
-					ClientSessionResult::OutboundResponse(packet) => {
-						outcome.replies.receive(&packet.bytes);
-						continue;
-					}
-					ClientSessionResult::RaisedEvent(event) => event,
-					ClientSessionResult::UnhandleableMessageReceived(_) => continue,
-				};
-				let message = match event {
-					Event::ConnectionRequestAccepted {
-						caps_ex,
-						video_fourccs,
-						audio_fourccs,
-					} => {
-						connected = Connected {
-							caps_ex,
-							video_fourccs,
-							audio_fourccs,
-						};
-						continue;
-					}
-					Event::ConnectionRequestRejected { code, description }
-					| Event::PublishRequestRejected { code, description }
-					| Event::PlaybackRequestRejected { code, description } => {
-						outcome.seen.push(refusal(ready, code, description));
-						return outcome;
-					}
-					Event::PublishRequestAccepted | Event::PlaybackRequestAccepted => {
-						if !ready {
-							outcome.seen.push(Seen::Ready(connected.clone()));
-							ready = true;
-						}
-						continue;
-					}
-					Event::PlaybackFinished => Message::End,
-					Event::UnhandleableOnStatusCode { code, error } => {
-						let description = DESCRIPTION.to_owned();
-						if error || code.contains("Denied") {
-							outcome.seen.push(refusal(ready, code, description));
-							return outcome;
-						}
-						// The 0.4 session reports a completion only once playback started.
-						let on_stream = matches!(op, Op::Status { stream: 1, .. });
-						match code == "NetStream.Play.Complete" {
-							true if streaming && on_stream => Message::End,
-							false if ready => Message::Status(Status { code, description }),
-							_ => continue,
-						}
-					}
-					// It reports a failure of a request it made no transaction for only by its ID.
-					Event::UnknownTransactionResultReceived { transaction_id: 0.0 } => match op {
-						Op::Error { code, .. } if ready => {
-							outcome
-								.seen
-								.push(refusal(ready, (*code).to_owned(), DESCRIPTION.to_owned()));
-							return outcome;
-						}
-						_ => continue,
-					},
-					Event::VideoDataReceived { data, timestamp } => Message::Video { data, timestamp },
-					Event::AudioDataReceived { data, timestamp } => Message::Audio { data, timestamp },
-					Event::UnhandleableAmf0Data {} => match *op {
-						Op::PlayStatus { stream: 1 } => Message::End,
-						Op::Media {
-							type_id: 18,
-							stream: 1,
-							length,
-						} => Message::Data {
-							data: vec![0x17; length].into(),
-							timestamp: RtmpTimestamp::new(peer.timestamp),
-						},
-						_ => continue,
-					},
-					_ => continue,
-				};
-				if !ready {
-					outcome.seen.push(Seen::Ready(connected.clone()));
-					ready = true;
-				}
-				outcome.seen.push(Seen::Message(message));
-				if outcome.seen.last().is_some_and(Seen::is_last) {
-					return outcome;
-				}
-			}
-			if let ClientSessionAny::Connected(s) = &mut session
-				&& awaiting == Command::Connect
-			{
-				let requested = match request {
-					Command::Publish => s.request_publishing("key".into(), PublishMode::Live, NOW),
-					_ => s.request_playback("key".into(), NOW),
-				};
-				send(&mut outcome, requested.unwrap());
-			}
-		}
-	}
-	outcome
+/// A playback the server accepted past the handshake, with everything sent.
+pub(crate) fn greeted_player() -> Player {
+	let mut client = pending(history::greeted(Client::play(config(), "live", "key", SEED)).poll_ready(NOW));
+	flush(client.io());
+	let ops = [&RESULTS[..], &[Op::Start]].concat();
+	client
+		.io()
+		.read(&Peer::default().encode_all(&ops, Command::Play))
+		.unwrap();
+	let mut player = ready(client.poll_ready(NOW));
+	assert_eq!(player.poll_message(NOW).unwrap(), None);
+	flush(player.io());
+	player
 }
 
 const RESULTS: [Op; 2] = [
@@ -548,19 +257,16 @@ proptest! {
 	#![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
 
 	/// However the server's bytes split into reads, the client's own bytes, the messages, and the
-	/// refusal or error come out in the same order, as the 0.4 session gives them when it reads
-	/// byte by byte.
+	/// refusal or error come out the same and in the same order.
 	#[test]
-	fn any_split_matches_the_old_session(mut ops in ops(), lengths in lengths(), request in request()) {
-		let old = drive_old(&mut ops, request);
+	fn any_split_reads_alike(ops in ops(), lengths in lengths(), request in request()) {
 		let input = [greeting(), Peer::default().encode_all(&ops, request)].concat();
-		for lengths in [&lengths[..], &[usize::MAX]] {
-			let new = drive_request(request, reads(&input, lengths));
-			prop_assert_eq!(&new.seen, &old.seen);
-			prop_assert!(old.handshake == new.handshake);
-			prop_assert_eq!(&new.replies.messages, &old.replies.messages);
-			prop_assert!(new.replies.acks.is_sorted_by(|a, b| a < b), "{:?}", new.replies.acks);
-			prop_assert!(new.replies.acks.iter().all(|&ack| ack as usize <= input.len() - HANDSHAKE));
+		let whole = drive_request(request, reads(&input, &[usize::MAX]));
+		for lengths in [&lengths[..], &[1]] {
+			let split = drive_request(request, reads(&input, lengths));
+			prop_assert_eq!(&split, &whole);
+			prop_assert!(split.replies.acks.is_sorted_by(|a, b| a < b), "{:?}", split.replies.acks);
+			prop_assert!(split.replies.acks.iter().all(|&ack| ack as usize <= input.len() - HANDSHAKE));
 		}
 	}
 
@@ -810,7 +516,7 @@ fn every_split_point_plays_alike() {
 }
 
 /// What the client sees of `ops`, sent in one read after the server's greeting.
-fn see(request: Command, ops: &[Op]) -> Outcome {
+fn see(request: Command, ops: &[Op]) -> Outcome<Seen> {
 	let input = [greeting(), Peer::default().encode_all(ops, request)].concat();
 	drive_request(request, std::iter::once(&input[..]))
 }
@@ -953,6 +659,7 @@ fn connect_sends_the_configured_properties() {
 	let outcome = drive(
 		Client::publish(config, "live", "key", SEED),
 		std::iter::once(&greeting()[..]),
+		false,
 	);
 	let [(_, 0, RtmpMessage::Amf0Command { command_object, .. })] = &outcome.replies.messages[..] else {
 		panic!("only connect is due: {:?}", outcome.replies.messages);
@@ -1054,4 +761,114 @@ fn an_oversized_frame_is_refused() {
 	assert!(matches!(error, Err(Error::MessageTooLong { size: 0x100_0000 })));
 	assert!(publisher.io().outgoing().is_empty());
 	publisher.send_data(FRAME, RtmpTimestamp::new(0)).unwrap();
+}
+
+/// What the client says on the way to its request, each command as its turn comes, stamped with
+/// the time elapsed but for the chunk size.
+#[test]
+fn the_client_sends_each_command_in_turn() {
+	let command = |name, id, arguments| RtmpMessage::command(name, id, Amf0Value::Null, arguments);
+	let buffer = UserControlEvent::SetBufferLength {
+		stream_id: 1,
+		buffer_length: 2000,
+	};
+	let setup = [
+		(1234, 0, RtmpMessage::WindowAcknowledgement { size: 2_500_000 }),
+		(0, 0, RtmpMessage::SetChunkSize { size: 4096 }),
+		(1234, 0, command("createStream", 2.0, vec![])),
+	];
+	for (request, expected) in [
+		(
+			Command::Publish,
+			vec![(1234, 1, command("publish", 0.0, vec![string("key"), string("live")]))],
+		),
+		(
+			Command::Play,
+			vec![
+				(1234, 0, RtmpMessage::UserControl(buffer)),
+				(1234, 1, command("play", 0.0, vec![string("key")])),
+			],
+		),
+	] {
+		let sent = see(request, &RESULTS).replies.messages;
+		assert_eq!(sent[1..], [&setup[..], &expected].concat());
+	}
+
+	let ops = [&RESULTS[..], &[Op::Start]].concat();
+	let input = [greeting(), Peer::default().encode_all(&ops, Command::Publish)].concat();
+	let client = Client::publish(config(), "live", "key", SEED);
+	let sent = drive(client, std::iter::once(&input[..]), true).replies.messages;
+	let frame = RtmpMessage::VideoData { data: FRAME };
+	let delete = command("deleteStream", 0.0, vec![Amf0Value::Number(1.0)]);
+	assert_eq!(sent[sent.len() - 2..], [(5, 1, frame), (1234, 1, delete)]);
+}
+
+/// A window the client announced for a bandwidth limit that came before `connect`'s result
+/// stands, rather than being replaced by the usual one.
+#[test]
+fn a_window_announced_for_a_bandwidth_limit_stands() {
+	let sent = see(Command::Play, &[Op::Bandwidth(9), RESULTS[0].clone()])
+		.replies
+		.messages;
+	let windows = sent.into_iter().filter_map(|(_, _, message)| match message {
+		RtmpMessage::WindowAcknowledgement { size } => Some(size),
+		_ => None,
+	});
+	assert_eq!(windows.collect::<Vec<_>>(), [9]);
+}
+
+/// A transaction or stream ID must be exact: `as u32` would take 1.5 for 1.
+#[test]
+fn inexact_ids_match_nothing() {
+	for id in [1.5, f64::NAN, 4_294_967_297.0] {
+		for op in [Op::Result { id, stream: None }, Op::Error { id, code: "" }] {
+			let outcome = see(Command::Play, &[op]);
+			assert_eq!(outcome.seen, []);
+			assert_eq!(outcome.replies.messages.len(), 1, "only connect was due");
+		}
+	}
+	for stream in [7.5, f64::NAN, -1.0] {
+		let created = Op::Result {
+			id: 2.0,
+			stream: Some(stream),
+		};
+		let seen = see(Command::Play, &[RESULTS[0].clone(), created]).seen;
+		assert_eq!(seen, [Seen::Error(Error::NoStreamId.to_string())]);
+	}
+}
+
+/// Only `NetStream.Play.Complete` on the playing stream ends the playback. Other data arrives as
+/// sent, whether or not this crate can decode it, and an undecodable command is an error.
+#[test]
+fn only_completion_ends_the_playback() {
+	let on_play_status = |code, stream| {
+		let values = vec![string("onPlayStatus"), status("status", code)];
+		Peer::default().message(RtmpMessage::Amf0Data { values }, stream)
+	};
+	let raw = |type_id, stream, data: &[u8]| Peer::default().payload(type_id, stream, data.to_vec());
+	// An AMF0 date, which this crate does not decode.
+	let date = [0x0b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+	let complete = "NetStream.Play.Complete";
+	for (bytes, data) in [
+		(on_play_status("NetStream.Play.Switch", 1), true),
+		(on_play_status(complete, 2), false),
+		(raw(18, 1, &date), true),
+		(raw(18, 1, b"\x02\x00\x09x"), true),
+		(raw(15, 1, &date), false),
+		// User control event 26, which RTMP does not define.
+		(raw(4, 0, &[0, 26, 0, 0, 0, 0]), false),
+	] {
+		let mut player = greeted_player();
+		player.io().read(&bytes).unwrap();
+		let message = player.poll_message(NOW).unwrap();
+		assert_eq!(matches!(message, Some(Message::Data { .. })), data, "{message:?}");
+		assert_eq!(player.poll_message(NOW).unwrap(), None);
+		player.io().read(&on_play_status(complete, 1)).unwrap();
+		assert_eq!(player.poll_message(NOW).unwrap(), Some(Message::End));
+	}
+	for type_id in [17, 20] {
+		let mut player = greeted_player();
+		player.io().read(&raw(type_id, 1, &date)).unwrap();
+		assert!(matches!(player.poll_message(NOW), Err(Error::Malformed(_))));
+	}
 }

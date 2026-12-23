@@ -1,7 +1,6 @@
 use crate::amf0::Value;
-use crate::sessions::FourCcSupport;
-use crate::sessions::capabilities::{
-	FOURCC_CAN_DECODE, FOURCC_CAN_FORWARD, parse_caps_ex, parse_fourcc_info_map, parse_fourcc_list,
+use crate::capabilities::{
+	FOURCC_CAN_DECODE, FOURCC_CAN_FORWARD, FourCcSupport, parse_caps_ex, parse_fourcc_info_map, parse_fourcc_list,
 };
 
 /// What the server said about itself when it accepted the connection.
@@ -38,3 +37,6 @@ impl Connected {
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

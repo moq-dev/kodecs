@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-rtmp"
-description = "Networking-agnostic RTMP: handshake, chunk codec, AMF0, and client and server session state machines"
+description = "Networking-agnostic RTMP: a server and a client that hand each connection to a publisher or a player"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 # A fork of rml_rtmp and rml_amf0, which are MIT only (Copyright (c) 2017 Matthew Shapiro);
 # LICENSE carries that notice.

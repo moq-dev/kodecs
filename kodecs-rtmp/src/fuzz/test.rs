@@ -1,9 +1,9 @@
-use super::session::{MILESTONES, Milestone, run, scripted};
+use super::session::{MILESTONES, Milestone, client, run, scripted};
 use super::*;
 use std::collections::BTreeSet;
 
-/// Every seed decodes, so the fuzzer starts past the first marker, and every captured
-/// connection reaches playing or publishing, so it starts past authorization too.
+/// Every seed decodes, so the fuzzer starts past the first marker, and every connection whose
+/// request is accepted reaches playing or publishing.
 #[test]
 fn seeds_are_accepted() {
 	for (index, seed) in seeds().iter().enumerate() {
@@ -32,26 +32,24 @@ fn seeds_are_accepted() {
 #[test]
 fn scripted_seeds_reach_every_milestone() {
 	let mut reached = BTreeSet::new();
-	for seed in scripted() {
-		run(&seed.data, &mut reached);
+	for (index, seed) in scripted().iter().enumerate() {
+		assert!(run(&seed.data, &mut reached), "scripted seed {index} failed");
 	}
 	for milestone in MILESTONES {
 		assert!(reached.contains(&milestone), "no scripted seed reached {milestone:?}");
 	}
 }
 
-/// A client that stops its stream while the server's `onStatus` or media for it is still in
-/// flight keeps its session, so every scripted client seed, whatever it answers, runs to the end.
+/// A server echoes these numbers, and a NaN does not equal itself.
 #[test]
-fn scripted_clients_survive_stopping() {
-	for seed in scripted() {
-		if seed.data[0] % 3 != 0 {
-			assert!(
-				run(&seed.data, &mut BTreeSet::new()),
-				"client seed with mode {} failed",
-				seed.data[0]
-			);
-		}
+fn nan_splits_alike() {
+	for name in [&b"connect\0"[..], b"createStream\0", b"objectEncoding\0"] {
+		let mut input = client(true);
+		let marker = input.windows(name.len()).position(|window| window == name).unwrap();
+		let number = marker + name.len();
+		input[number..number + 8].fill(0xff);
+		let data = [&[0, 1], &input[..]].concat();
+		assert!(run(&data, &mut BTreeSet::new()));
 	}
 }
 

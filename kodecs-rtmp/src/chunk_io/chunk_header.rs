@@ -11,13 +11,12 @@ pub(super) enum ChunkHeaderFormat {
 
 #[derive(Debug)]
 pub(super) struct ChunkHeader {
-	pub chunk_stream_id: u32,
-	pub timestamp: RtmpTimestamp,
-	pub timestamp_field: u32,
-	pub message_length: u32,
-	pub message_type_id: u8,
-	pub message_stream_id: u32,
-	pub can_be_dropped: bool,
+	pub(crate) chunk_stream_id: u32,
+	pub(crate) timestamp: RtmpTimestamp,
+	pub(crate) timestamp_field: u32,
+	pub(crate) message_length: u32,
+	pub(crate) message_type_id: u8,
+	pub(crate) message_stream_id: u32,
 }
 
 impl ChunkHeader {
@@ -29,7 +28,6 @@ impl ChunkHeader {
 			message_length: 0,
 			message_type_id: 0,
 			message_stream_id: 0,
-			can_be_dropped: false,
 		}
 	}
 }
