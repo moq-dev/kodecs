@@ -1,6 +1,6 @@
 # kodecs-pipewire
 
-Linux PipeWire streaming, registry, and SPA types. Call `load()` to probe for `libpipewire-0.3.so.0`, which the crate opens at runtime instead of linking. The crate is empty on other platforms.
+Linux PipeWire streaming, registry, and SPA types. Call `load()` to probe for `libpipewire-0.3.so.0`, which the crate opens at runtime instead of linking. To use a library at a specific path, call the unsafe `load_from(path)` first. The process keeps its first selection, so a later call with a different path fails. The crate is empty on other platforms.
 
 The client is a trimmed fork of pipewire-rs and libspa under MIT. The crate includes the upstream license notice. [Upstream repository](https://gitlab.freedesktop.org/pipewire/pipewire-rs)
 

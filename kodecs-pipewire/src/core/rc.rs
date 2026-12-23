@@ -69,7 +69,7 @@ impl CoreRc {
 	/// - `Err(Error::CreationFailed)` if the object could not be created
 	/// - `Err(Error::WrongProxyType)` if the created type does not match the type `P` that the user is trying to create
 	///
-	/// `P` names the proxy type, such as a [`ProxyT`] for `link-factory`'s links. The proxy holds
+	/// `P` names the proxy type, such as [`Link`](crate::link::Link) for `link-factory`. The proxy holds
 	/// this core, so it stays connected while the proxy lives. The request does not wait for a server reply.
 	///
 	/// # Panics

@@ -4,7 +4,7 @@ use kodecs_pipewire::spa::{
 	self, meta,
 	param::{
 		ParamType,
-		audio::{AudioFormat, AudioInfoRaw},
+		audio::{AudioFormat, AudioInfoRaw, MAX_CHANNELS},
 		format::{FormatProperties as F, MediaSubtype, MediaType},
 		format_utils,
 		video::{VideoFlags, VideoFormat, VideoInfoRaw},
@@ -119,7 +119,14 @@ fn audio_positions() {
 	let mut info = AudioInfoRaw::new();
 	info.set_format(AudioFormat::F32LE);
 	info.set_rate(48000);
-	info.set_channels(2);
+	info.set_channels(2).unwrap();
+	let mut full = info;
+	full.set_channels(MAX_CHANNELS as u32).unwrap();
+	assert_eq!(full.channels(), 64);
+	// Above the limit the count stays, rather than indexing past the position array.
+	let error = full.set_channels(MAX_CHANNELS as u32 + 1).unwrap_err();
+	assert_eq!(error.raw_os_error(), libc::EINVAL);
+	assert_eq!(full.channels(), 64);
 	let mut positions = info.position();
 	positions[..2].copy_from_slice(&[sys::SPA_AUDIO_CHANNEL_FL, sys::SPA_AUDIO_CHANNEL_FR]);
 	info.set_position(positions);

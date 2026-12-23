@@ -7,14 +7,17 @@
 
 A trimmed fork of [`pipewire-rs`](https://gitlab.freedesktop.org/pipewire/pipewire-rs) 0.10
 that needs no PipeWire headers, `pkg-config`, or C compiler to build and links no
-PipeWire library. Call [`load`] at setup to open `libpipewire-0.3.so.0`; once it succeeds,
-the API follows upstream's, minus its `thread_loop` and `constants` modules, `LoopRc`, idle and
-event sources, `deinit`, `*_cstr` variants, lifetime-bound `*Box` owners (apart from
-`PropertiesBox`), and `PropertiesBox`'s `FromIterator` and `Extend`, with lossy
-`Cow<str>` daemon strings in `core::Info` and `node::NodeState::Error`, and with
+PipeWire library. Call [`load`] at setup to open `libpipewire-0.3.so.0`, or the unsafe
+[`load_from`] to open a library at a specific path; once it succeeds,
+the API follows upstream's, minus its `constants`, `device`, `factory`, `module`, `port`, and
+`thread_loop` modules, `LoopRc`, idle and event sources, `deinit`, `*_cstr` variants, owned
+`*Info` copies of borrowed `*InfoRef`s, lifetime-bound `*Box` owners (apart from `PropertiesBox`), and `PropertiesBox`'s `FromIterator` and `Extend`, with lossy
+`Cow<str>` daemon strings in `core::Info`, `node::NodeState::Error`, and `link::LinkState::Error`, and with
 [`Error::InteriorNul`] or `None` in place of upstream's panics on NUL bytes in strings and
 NULL chunks, and with saturated loop timeouts and timer durations, skipped NULL info events,
-and `EINVAL` for over `u32::MAX` stream params in place of its other panics. Loading needs libpipewire 0.3.50 or newer.
+and `EINVAL` for over `u32::MAX` stream params or client permissions and for audio channels
+over the limit in place of its other panics, and with `client::Client` methods returning
+whether their request was sent. Loading needs libpipewire 0.3.50 or newer.
 
 Unlike upstream, safe code cannot cause a use-after-free, data race, or null dereference:
 listeners may outlive their objects and drop themselves from their callbacks, a stream,
@@ -84,6 +87,7 @@ properties dictionary.
 
 pub mod buffer;
 pub mod channel;
+pub mod client;
 pub mod context;
 pub mod core;
 #[cfg(any(test, feature = "fuzz"))]
@@ -99,6 +103,7 @@ pub mod core;
 )]
 pub mod fuzz;
 pub mod keys;
+pub mod link;
 pub mod loop_;
 pub mod main_loop;
 /// Metadata properties attached to global objects.
@@ -122,7 +127,7 @@ mod tests;
 
 pub use error::Error;
 pub(crate) use loader::loaded;
-pub use loader::{LoadError, load};
+pub use loader::{LoadError, load, load_from};
 
 /// C ABI declarations generated from the PipeWire client headers.
 #[expect(clippy::allow_attributes, reason = "bindgen output")]

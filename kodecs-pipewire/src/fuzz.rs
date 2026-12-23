@@ -431,7 +431,7 @@ fn values() -> Vec<Value> {
 	let mut audio = AudioInfoRaw::new();
 	audio.set_format(AudioFormat::F32LE);
 	audio.set_rate(48000);
-	audio.set_channels(2);
+	audio.set_channels(2).expect("within the channel limit");
 	let mut positions = audio.position();
 	positions[..2].copy_from_slice(&[sys::SPA_AUDIO_CHANNEL_FL, sys::SPA_AUDIO_CHANNEL_FR]);
 	audio.set_position(positions);

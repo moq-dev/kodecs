@@ -32,6 +32,8 @@ pub const PW_PERM_INVALID: u32 = 4294967295;
 pub const PW_TYPE_INTERFACE_Client: &[u8; 26] = b"PipeWire:Interface:Client\0";
 pub const PW_VERSION_CLIENT: u32 = 3;
 pub const PW_ID_CLIENT: u32 = 1;
+pub const PW_CLIENT_CHANGE_MASK_PROPS: u32 = 1;
+pub const PW_CLIENT_CHANGE_MASK_ALL: u32 = 1;
 pub const PW_VERSION_CLIENT_EVENTS: u32 = 0;
 pub const PW_VERSION_CLIENT_METHODS: u32 = 0;
 pub const PW_TYPE_INTERFACE_Device: &[u8; 26] = b"PipeWire:Interface:Device\0";
@@ -237,6 +239,10 @@ pub const PW_KEY_VIDEO_SIZE: &[u8; 11] = b"video.size\0";
 pub const PW_KEY_TARGET_OBJECT: &[u8; 14] = b"target.object\0";
 pub const PW_TYPE_INTERFACE_Link: &[u8; 24] = b"PipeWire:Interface:Link\0";
 pub const PW_VERSION_LINK: u32 = 3;
+pub const PW_LINK_CHANGE_MASK_STATE: u32 = 1;
+pub const PW_LINK_CHANGE_MASK_FORMAT: u32 = 2;
+pub const PW_LINK_CHANGE_MASK_PROPS: u32 = 4;
+pub const PW_LINK_CHANGE_MASK_ALL: u32 = 7;
 pub const PW_VERSION_LINK_EVENTS: u32 = 0;
 pub const PW_VERSION_LINK_METHODS: u32 = 0;
 pub const PW_VERSION_MAIN_LOOP_EVENTS: u32 = 0;
@@ -634,6 +640,163 @@ const _: () = {
 	["Alignment of pw_permission"][::std::mem::align_of::<pw_permission>() - 4usize];
 	["Offset of field: pw_permission::id"][::std::mem::offset_of!(pw_permission, id) - 0usize];
 	["Offset of field: pw_permission::permissions"][::std::mem::offset_of!(pw_permission, permissions) - 4usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct pw_client_info {
+	pub id: u32,
+	pub change_mask: u64,
+	pub props: *mut spa_dict,
+}
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_client_info"][::std::mem::size_of::<pw_client_info>() - 24usize];
+	["Alignment of pw_client_info"][::std::mem::align_of::<pw_client_info>() - 8usize];
+	["Offset of field: pw_client_info::id"][::std::mem::offset_of!(pw_client_info, id) - 0usize];
+	["Offset of field: pw_client_info::change_mask"][::std::mem::offset_of!(pw_client_info, change_mask) - 8usize];
+	["Offset of field: pw_client_info::props"][::std::mem::offset_of!(pw_client_info, props) - 16usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct pw_client_events {
+	pub version: u32,
+	pub info:
+		::std::option::Option<unsafe extern "C" fn(data: *mut ::std::os::raw::c_void, info: *const pw_client_info)>,
+	pub permissions: ::std::option::Option<
+		unsafe extern "C" fn(
+			data: *mut ::std::os::raw::c_void,
+			index: u32,
+			n_permissions: u32,
+			permissions: *const pw_permission,
+		),
+	>,
+}
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_client_events"][::std::mem::size_of::<pw_client_events>() - 24usize];
+	["Alignment of pw_client_events"][::std::mem::align_of::<pw_client_events>() - 8usize];
+	["Offset of field: pw_client_events::version"][::std::mem::offset_of!(pw_client_events, version) - 0usize];
+	["Offset of field: pw_client_events::info"][::std::mem::offset_of!(pw_client_events, info) - 8usize];
+	["Offset of field: pw_client_events::permissions"][::std::mem::offset_of!(pw_client_events, permissions) - 16usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct pw_client_methods {
+	pub version: u32,
+	pub add_listener: ::std::option::Option<
+		unsafe extern "C" fn(
+			object: *mut ::std::os::raw::c_void,
+			listener: *mut spa_hook,
+			events: *const pw_client_events,
+			data: *mut ::std::os::raw::c_void,
+		) -> ::std::os::raw::c_int,
+	>,
+	pub error: ::std::option::Option<
+		unsafe extern "C" fn(
+			object: *mut ::std::os::raw::c_void,
+			id: u32,
+			res: ::std::os::raw::c_int,
+			message: *const ::std::os::raw::c_char,
+		) -> ::std::os::raw::c_int,
+	>,
+	pub update_properties: ::std::option::Option<
+		unsafe extern "C" fn(object: *mut ::std::os::raw::c_void, props: *const spa_dict) -> ::std::os::raw::c_int,
+	>,
+	pub get_permissions: ::std::option::Option<
+		unsafe extern "C" fn(object: *mut ::std::os::raw::c_void, index: u32, num: u32) -> ::std::os::raw::c_int,
+	>,
+	pub update_permissions: ::std::option::Option<
+		unsafe extern "C" fn(
+			object: *mut ::std::os::raw::c_void,
+			n_permissions: u32,
+			permissions: *const pw_permission,
+		) -> ::std::os::raw::c_int,
+	>,
+}
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_client_methods"][::std::mem::size_of::<pw_client_methods>() - 48usize];
+	["Alignment of pw_client_methods"][::std::mem::align_of::<pw_client_methods>() - 8usize];
+	["Offset of field: pw_client_methods::version"][::std::mem::offset_of!(pw_client_methods, version) - 0usize];
+	["Offset of field: pw_client_methods::add_listener"]
+		[::std::mem::offset_of!(pw_client_methods, add_listener) - 8usize];
+	["Offset of field: pw_client_methods::error"][::std::mem::offset_of!(pw_client_methods, error) - 16usize];
+	["Offset of field: pw_client_methods::update_properties"]
+		[::std::mem::offset_of!(pw_client_methods, update_properties) - 24usize];
+	["Offset of field: pw_client_methods::get_permissions"]
+		[::std::mem::offset_of!(pw_client_methods, get_permissions) - 32usize];
+	["Offset of field: pw_client_methods::update_permissions"]
+		[::std::mem::offset_of!(pw_client_methods, update_permissions) - 40usize];
+};
+pub const PW_LINK_STATE_ERROR: pw_link_state = -2;
+pub const PW_LINK_STATE_UNLINKED: pw_link_state = -1;
+pub const PW_LINK_STATE_INIT: pw_link_state = 0;
+pub const PW_LINK_STATE_NEGOTIATING: pw_link_state = 1;
+pub const PW_LINK_STATE_ALLOCATING: pw_link_state = 2;
+pub const PW_LINK_STATE_PAUSED: pw_link_state = 3;
+pub const PW_LINK_STATE_ACTIVE: pw_link_state = 4;
+pub type pw_link_state = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct pw_link_info {
+	pub id: u32,
+	pub output_node_id: u32,
+	pub output_port_id: u32,
+	pub input_node_id: u32,
+	pub input_port_id: u32,
+	pub change_mask: u64,
+	pub state: pw_link_state,
+	pub error: *const ::std::os::raw::c_char,
+	pub format: *mut spa_pod,
+	pub props: *mut spa_dict,
+}
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_link_info"][::std::mem::size_of::<pw_link_info>() - 64usize];
+	["Alignment of pw_link_info"][::std::mem::align_of::<pw_link_info>() - 8usize];
+	["Offset of field: pw_link_info::id"][::std::mem::offset_of!(pw_link_info, id) - 0usize];
+	["Offset of field: pw_link_info::output_node_id"][::std::mem::offset_of!(pw_link_info, output_node_id) - 4usize];
+	["Offset of field: pw_link_info::output_port_id"][::std::mem::offset_of!(pw_link_info, output_port_id) - 8usize];
+	["Offset of field: pw_link_info::input_node_id"][::std::mem::offset_of!(pw_link_info, input_node_id) - 12usize];
+	["Offset of field: pw_link_info::input_port_id"][::std::mem::offset_of!(pw_link_info, input_port_id) - 16usize];
+	["Offset of field: pw_link_info::change_mask"][::std::mem::offset_of!(pw_link_info, change_mask) - 24usize];
+	["Offset of field: pw_link_info::state"][::std::mem::offset_of!(pw_link_info, state) - 32usize];
+	["Offset of field: pw_link_info::error"][::std::mem::offset_of!(pw_link_info, error) - 40usize];
+	["Offset of field: pw_link_info::format"][::std::mem::offset_of!(pw_link_info, format) - 48usize];
+	["Offset of field: pw_link_info::props"][::std::mem::offset_of!(pw_link_info, props) - 56usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct pw_link_events {
+	pub version: u32,
+	pub info: ::std::option::Option<unsafe extern "C" fn(data: *mut ::std::os::raw::c_void, info: *const pw_link_info)>,
+}
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_link_events"][::std::mem::size_of::<pw_link_events>() - 16usize];
+	["Alignment of pw_link_events"][::std::mem::align_of::<pw_link_events>() - 8usize];
+	["Offset of field: pw_link_events::version"][::std::mem::offset_of!(pw_link_events, version) - 0usize];
+	["Offset of field: pw_link_events::info"][::std::mem::offset_of!(pw_link_events, info) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct pw_link_methods {
+	pub version: u32,
+	pub add_listener: ::std::option::Option<
+		unsafe extern "C" fn(
+			object: *mut ::std::os::raw::c_void,
+			listener: *mut spa_hook,
+			events: *const pw_link_events,
+			data: *mut ::std::os::raw::c_void,
+		) -> ::std::os::raw::c_int,
+	>,
+}
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+const _: () = {
+	["Size of pw_link_methods"][::std::mem::size_of::<pw_link_methods>() - 16usize];
+	["Alignment of pw_link_methods"][::std::mem::align_of::<pw_link_methods>() - 8usize];
+	["Offset of field: pw_link_methods::version"][::std::mem::offset_of!(pw_link_methods, version) - 0usize];
+	["Offset of field: pw_link_methods::add_listener"][::std::mem::offset_of!(pw_link_methods, add_listener) - 8usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

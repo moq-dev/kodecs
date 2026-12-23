@@ -2,14 +2,16 @@
 
 use crate::{
 	Error,
+	client::Client,
 	context::ContextRc,
 	core::{CoreRc, PW_ID_CORE},
 	keys,
+	link::{Link, LinkChangeMask, LinkState},
 	loop_::Timeout,
 	main_loop::MainLoopRc,
 	metadata::Metadata,
 	node::Node,
-	permissions::PermissionFlags,
+	permissions::{Permission, PermissionFlags},
 	properties::properties,
 	proxy::{Proxy, ProxyT},
 	registry::{GlobalObject, RegistryRc},
@@ -265,24 +267,6 @@ fn registry_and_default_metadata() {
 	);
 }
 
-/// A proxy for the link-factory objects that connect the test's streams without a session manager.
-struct Link(Proxy);
-
-impl ProxyT for Link {
-	fn type_() -> ObjectType {
-		ObjectType::Link
-	}
-	fn upcast(self) -> Proxy {
-		self.0
-	}
-	fn upcast_ref(&self) -> &Proxy {
-		&self.0
-	}
-	unsafe fn from_proxy_unchecked(proxy: Proxy) -> Self {
-		Self(proxy)
-	}
-}
-
 const SIZE: Rectangle = Rectangle { width: 64, height: 48 };
 const STRIDE: u32 = SIZE.width * 4;
 const FRAME: u32 = STRIDE * SIZE.height;
@@ -478,12 +462,17 @@ fn video_stream_negotiates_and_flows() {
 	// arrives and the enumerated formats are back.
 	let offers = Rc::new(RefCell::new(Vec::new()));
 	let linked = RefCell::new(None);
+	// Whether the link became active, and the format it negotiated.
+	let link_seen = Rc::new(RefCell::new((false, None)));
 	let clock = mainloop.loop_().add_timer({
 		let (source, sink, offers) = (source.downgrade(), sink_weak, offers.clone());
 		let (received, sink_listener, mainloop) = (received.clone(), sink_listener.clone(), mainloop.downgrade());
+		let link_seen = link_seen.clone();
 		move |_| {
 			// A later iteration destroys the sink its first frame dropped, unlinking its listener.
-			if received.get().is_some() && !offers.borrow().is_empty() && !sink_listener.linked() {
+			// Its link's events arrive apart from its frames, so wait for those too.
+			let active = matches!(*link_seen.borrow(), (true, Some(_)));
+			if received.get().is_some() && !offers.borrow().is_empty() && !sink_listener.linked() && active {
 				mainloop.upgrade().unwrap().quit();
 				return;
 			}
@@ -502,6 +491,26 @@ fn video_stream_negotiates_and_flows() {
 						},
 					)
 					.unwrap();
+				let link_listener = link
+					.add_listener_local()
+					.info({
+						let link_seen = link_seen.clone();
+						let nodes = (source.node_id(), sink.node_id());
+						move |info| {
+							assert_eq!((info.output_node_id(), info.input_node_id()), nodes);
+							let mut seen = link_seen.borrow_mut();
+							if info.change_mask().contains(LinkChangeMask::STATE) {
+								assert!(!matches!(info.state(), LinkState::Error(_)), "{info:?}");
+								seen.0 |= info.state() == LinkState::Active;
+							}
+							if let Some(format) = info.format() {
+								let mut negotiated = VideoInfoRaw::new();
+								negotiated.parse(format).unwrap();
+								seen.1 = Some((negotiated.format(), negotiated.size()));
+							}
+						}
+					})
+					.register();
 				let node: Node = registry
 					.bind(&GlobalObject {
 						id: source.node_id(),
@@ -524,7 +533,7 @@ fn video_stream_negotiates_and_flows() {
 					})
 					.register();
 				node.enum_params(0, Some(ParamType::EnumFormat), 0, u32::MAX);
-				*linked.borrow_mut() = Some((link, node, listener));
+				*linked.borrow_mut() = Some((link, link_listener, node, listener));
 			}
 			if source.state() == StreamState::Streaming {
 				source.trigger_process().unwrap();
@@ -542,6 +551,7 @@ fn video_stream_negotiates_and_flows() {
 	assert_eq!(size, FRAME as usize);
 	assert!(first > 0 && uniform);
 	assert_eq!(*offers.borrow(), [(VideoFormat::BGRx, SIZE)]);
+	assert_eq!(*link_seen.borrow(), (true, Some((VideoFormat::BGRx, SIZE))));
 }
 
 /// The errno a stream call failed with, `None` if it succeeded.
@@ -754,6 +764,193 @@ fn proxy_keeps_its_core_connected() {
 	assert_eq!(changes.get(), 1);
 	drop(metadata);
 	drop(listener);
+}
+
+/// A second connection watches and manages the first through its client object.
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn client_events_and_requests() {
+	let (daemon, _mainloop, context) = setup();
+	let socket = daemon.socket();
+	let watched = context
+		.connect_rc(Some(properties! {
+			*keys::REMOTE_NAME => socket.to_str().unwrap(),
+			"kodecs.watched" => "before",
+		}))
+		.unwrap();
+	// Errors the daemon relays to the watched connection.
+	let errors = Rc::new(RefCell::new(Vec::new()));
+	let _errors = watched
+		.add_listener_local()
+		.error({
+			let errors = errors.clone();
+			move |id, _, res, message| errors.borrow_mut().push((id, res, message.to_owned()))
+		})
+		.register();
+	watched.roundtrip(DEADLINE).unwrap();
+
+	let core = connect(&daemon, &context);
+	let registry = core.get_registry_rc().unwrap();
+	let clients = Rc::new(RefCell::new(Vec::new()));
+	let _globals = registry
+		.add_listener_local()
+		.global({
+			let clients = clients.clone();
+			move |global| {
+				if global.type_ == ObjectType::Client {
+					clients.borrow_mut().push(global.to_owned());
+				}
+			}
+		})
+		.register();
+	core.roundtrip(DEADLINE).unwrap();
+
+	// Only the bound client's info names its properties, as moq-audio needs to match a process.
+	let infos = Rc::new(RefCell::new(Vec::new()));
+	let permissions = Rc::new(RefCell::new(Vec::new()));
+	let bound: Vec<_> = clients
+		.borrow()
+		.iter()
+		.map(|global| {
+			let client: Client = registry.bind(global).unwrap();
+			let listener = client
+				.add_listener_local()
+				.info({
+					let infos = infos.clone();
+					move |info| {
+						let prop = |key| info.props().and_then(|props| props.get(key)).map(str::to_owned);
+						if let Some(value) = prop("kodecs.watched") {
+							infos.borrow_mut().push((info.id(), value, prop("pipewire.sec.pid")));
+						}
+					}
+				})
+				.permissions({
+					let permissions = permissions.clone();
+					move |_, entries| {
+						permissions
+							.borrow_mut()
+							.extend(entries.iter().map(|entry| (entry.id(), entry.permission_flags())));
+					}
+				})
+				.register();
+			(global.id, client, listener)
+		})
+		.collect();
+	core.roundtrip(DEADLINE).unwrap();
+	let pid = Some(std::process::id().to_string());
+	let id = match infos.take().as_slice() {
+		[(id, value, sec_pid)] if value == "before" && *sec_pid == pid => *id,
+		infos => panic!("{infos:?}"),
+	};
+	let client = &bound.iter().find(|(global, _, _)| *global == id).unwrap().1;
+
+	client
+		.update_properties(properties! { "kodecs.watched" => "after" }.dict())
+		.unwrap();
+	core.roundtrip(DEADLINE).unwrap();
+	assert_eq!(infos.take(), [(id, "after".to_owned(), pid)]);
+
+	// Two entries prove the array and its length reach C intact, both ways.
+	let read = PermissionFlags::R;
+	let call = PermissionFlags::R | PermissionFlags::X;
+	client
+		.update_permissions(&[Permission::new(PW_ID_CORE, call), Permission::new(id, read)])
+		.unwrap();
+	client.get_permissions(0, u32::MAX).unwrap();
+	core.roundtrip(DEADLINE).unwrap();
+	let permissions = permissions.take();
+	assert!(permissions.contains(&(PW_ID_CORE, call)), "{permissions:?}");
+	assert!(permissions.contains(&(id, read)), "{permissions:?}");
+
+	assert!(matches!(
+		client.error(PW_ID_CORE, -libc::EIO, "kodecs\0error"),
+		Err(Error::InteriorNul)
+	));
+	client.error(id, -libc::EIO, "kodecs error").unwrap();
+	core.roundtrip(DEADLINE).unwrap();
+	watched.roundtrip(DEADLINE).unwrap();
+	// It arrives on the watched connection's own proxy for that global, not under the global id.
+	assert_eq!(
+		*errors.borrow(),
+		[(crate::sys::PW_ID_CLIENT, -libc::EIO, "kodecs error".to_owned())]
+	);
+}
+
+/// moq-audio drops a client and its listener from the graph its own events change.
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn client_drops_in_its_own_callback() {
+	let (daemon, _mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let registry = core.get_registry_rc().unwrap();
+	let owner = Rc::new(RefCell::new(None));
+	let events = Rc::new(RefCell::new(Vec::new()));
+	let destroyed = Rc::new(RefCell::new(None));
+	let _globals = registry
+		.add_listener_local()
+		.global({
+			let registry = registry.downgrade();
+			let (owner, events, destroyed) = (owner.clone(), events.clone(), destroyed.clone());
+			move |global| {
+				if global.type_ != ObjectType::Client || destroyed.borrow().is_some() {
+					return;
+				}
+				let client: Client = registry.upgrade().unwrap().bind(global).unwrap();
+				*destroyed.borrow_mut() = Some(
+					client
+						.upcast_ref()
+						.add_listener_local()
+						.destroy({
+							let events = events.clone();
+							move || events.borrow_mut().push("destroyed")
+						})
+						.register(),
+				);
+				let listener = client
+					.add_listener_local()
+					.info({
+						let (owner, events) = (Rc::downgrade(&owner), events.clone());
+						move |_| {
+							let owned = owner.upgrade().unwrap().borrow_mut().take();
+							assert!(owned.is_some(), "a dropped listener ran");
+							drop(owned);
+							events.borrow_mut().push("returned");
+						}
+					})
+					.register();
+				*owner.borrow_mut() = Some((client, listener));
+			}
+		})
+		.register();
+	// The first round trip announces the client, the second answers its bind.
+	core.roundtrip(DEADLINE).unwrap();
+	core.roundtrip(DEADLINE).unwrap();
+	assert_eq!(*events.borrow(), ["returned", "destroyed"]);
+}
+
+/// The daemon refuses a link between missing nodes on its proxy, not on the core.
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn refused_link_reports_its_error() {
+	let (daemon, _mainloop, context) = setup();
+	let core = connect(&daemon, &context);
+	let link: Link = core
+		.create_object(
+			"link-factory",
+			&properties! { *keys::LINK_OUTPUT_NODE => "4096", *keys::LINK_INPUT_NODE => "4097" },
+		)
+		.unwrap();
+	let errors = Rc::new(RefCell::new(Vec::new()));
+	let _errors = link
+		.upcast_ref()
+		.add_listener_local()
+		.error({
+			let errors = errors.clone();
+			move |_, res, _| errors.borrow_mut().push(res)
+		})
+		.register();
+	core.roundtrip(DEADLINE).unwrap();
+	assert_eq!(*errors.borrow(), [-libc::EINVAL]);
 }
 
 thread_local! {

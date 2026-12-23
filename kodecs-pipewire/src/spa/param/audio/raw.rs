@@ -66,11 +66,14 @@ impl AudioInfoRaw {
 
 	/// Set the channel count without changing the position array.
 	///
-	/// # Panics
-	/// Panics above [`MAX_CHANNELS`](super::MAX_CHANNELS).
-	pub fn set_channels(&mut self, channels: u32) {
-		assert!(channels as usize <= self.0.position.len());
+	/// # Errors
+	/// Returns `EINVAL` without modifying `self` above [`MAX_CHANNELS`](super::MAX_CHANNELS).
+	pub fn set_channels(&mut self, channels: u32) -> Result<(), Error> {
+		if channels as usize > self.0.position.len() {
+			return Err(Error::new(libc::EINVAL));
+		}
 		self.0.channels = channels;
+		Ok(())
 	}
 
 	/// Number of samples in one audio frame, one per channel.
