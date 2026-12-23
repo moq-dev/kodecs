@@ -59,10 +59,6 @@ Non-goals:
   `moq-cli` `Follower` deduplication), which stay in `moq-dev/moq`'s narrowed
   `m4/ts-simplify-import` and `m4/ts-simplify-export` quests.
 
-## Required
-
-- [Extract and publish kodecs-mpegts 0.1.0](/quest/m1/kodecs-mpegts/README.md) - runs after extraction and `0.1.0` publish
-
 ## Closes
 
 - [#219](https://github.com/moq-dev/kodecs/issues/219)

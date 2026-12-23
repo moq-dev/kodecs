@@ -13,6 +13,3 @@ git_tag_name = "{{ package }}-v{{ version }}"
 # by hand from the landed tree with a short-lived token, adds its crates.io trusted
 # publisher (repository moq-dev/kodecs, workflow release.yml, environment publish),
 # then deletes its entry.
-[[package]]
-name = "kodecs-mpegts"
-release = false

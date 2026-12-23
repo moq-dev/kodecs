@@ -11,6 +11,5 @@ consolidate ported unit tests.
 
 Migrated from [moq-dev/moq#11127](https://github.com/moq-dev/moq/pull/11127)
 and imported from [#219](https://github.com/moq-dev/kodecs/issues/219) and
-[#220](https://github.com/moq-dev/kodecs/issues/220). Follows
-[m1/kodecs-mpegts](/quest/m1/kodecs-mpegts/README.md) so `moq-dev/moq` adopts
-`0.1.0` without waiting on internal refactoring or test expansion.
+[#220](https://github.com/moq-dev/kodecs/issues/220). `0.1.0` is published, so
+`moq-dev/moq` adopts it without waiting on internal refactoring or test expansion.
