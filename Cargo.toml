@@ -58,13 +58,15 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(verus_keep
 # step their state machines through every reachable state and replay their sessions through every
 # bounded history, five to six times faster optimized (which optimizes every dev build of
 # kodecs-rtmp, its unit tests included). kodecs-vaapi's `klaw` history models spend their time in
-# its unoptimized DPBs, which they replay in about two seconds.
+# its unoptimized DPBs, which they replay in about two seconds. kodecs-mpegts's property models lay
+# and read whole programs, over ten times faster optimized.
 [profile.dev.package]
 crc32fast.opt-level = 3
 klaw.opt-level = 3
 kodecs-h264-harness.opt-level = 3
 kodecs-h264-reference.opt-level = 3
 kodecs-h264.opt-level = 3
+kodecs-mpegts.opt-level = 3
 kodecs-opus.opt-level = 1
 kodecs-rtmp.opt-level = 3
 kodecs-srt.opt-level = 3

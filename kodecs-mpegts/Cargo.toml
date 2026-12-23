@@ -28,6 +28,7 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
+proptest = "1.12.0"
 tracing-test = "0.2"
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default

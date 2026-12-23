@@ -62,7 +62,6 @@ Non-goals:
 ## Required
 
 - [Extract and publish kodecs-mpegts 0.1.0](/quest/m1/kodecs-mpegts/README.md) - runs after extraction and `0.1.0` publish
-- [Add proptest verification](/quest/m2/kodecs-mpegts/proptest.md) - the models catch what the rewrite of the scheduler and clocks breaks
 
 ## Closes
 

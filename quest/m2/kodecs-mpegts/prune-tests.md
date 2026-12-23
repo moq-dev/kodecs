@@ -16,7 +16,7 @@ Imported 2026-12-07 from [#220](https://github.com/moq-dev/kodecs/issues/220)
 [moq-dev/moq#11127](https://github.com/moq-dev/moq/pull/11127)).
 
 Runs after [consolidate](/quest/m2/kodecs-mpegts/consolidate.md),
-[proptest](/quest/m2/kodecs-mpegts/proptest.md), and
+the property models in `kodecs-mpegts/tests/model`, and
 fuzz (`kodecs-mpegts/fuzz/`) so redundant unit-test permutations are
 replaced against the final internal abstractions and verified property/fuzz
 coverage without rewriting tests twice. Delete narrow overlapping per-bug tests
@@ -27,7 +27,6 @@ PR.
 ## Required
 
 - [Consolidate kodecs-mpegts](/quest/m2/kodecs-mpegts/consolidate.md) - settles internal module and test layout first
-- [Add proptest verification](/quest/m2/kodecs-mpegts/proptest.md) - property models cover permutation matrices before trimming unit tests
 
 ## Closes
 

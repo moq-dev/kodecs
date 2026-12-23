@@ -697,6 +697,7 @@ dependencies = [
  "kodecs-h264",
  "kodecs-h265",
  "memchr",
+ "proptest",
  "rustc-hash",
  "thiserror",
  "tracing",

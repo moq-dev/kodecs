@@ -95,13 +95,19 @@ const _: () = assert!(
 		.as_nanos()
 		.is_multiple_of(PCR_INTERVAL.as_nanos())
 );
+/// The longest TR 101 290 allows between copies of each PAT and PMT section.
+const TABLE_LIMIT: Duration = Duration::from_millis(500);
 /// How often the grid repeats the program tables on its own ([`Schedule::repeat`]): a fifth of
-/// the 500 ms within which TR 101 290 wants each PAT and PMT section, so neither a busy slot
-/// nor a lull in the copies the media leads stretches the gap past it.
+/// [`TABLE_LIMIT`], so neither a busy slot nor a lull in the copies the media leads stretches the
+/// gap past it.
 const TABLE_REPEAT: Duration = Duration::from_millis(100);
 /// [`TABLE_REPEAT`] in grid slots.
 const REPEAT_SLOTS: u128 = TABLE_REPEAT.as_nanos() / PCR_INTERVAL.as_nanos();
 const _: () = assert!(TABLE_REPEAT.as_nanos().is_multiple_of(PCR_INTERVAL.as_nanos()));
+/// The periods after the last copy that the grid stops waiting for one that revises the tables or
+/// the rate, and repeats those in force: three of the five TR 101 290 allows, since that copy may
+/// take one to follow.
+const REPEAT_WAIT: u128 = 3;
 /// One packet in bits per second of slots: `rate` bits per second fills slot `index` up to
 /// `index * rate / PACKET` packets since the start of the timeline, so no slot rounds on
 /// its own.
@@ -696,6 +702,16 @@ impl SiRepeat {
 		(self.period.as_nanos() * 3 / 2 / PCR_INTERVAL.as_nanos()).max(1)
 	}
 
+	/// The slots after the last copy the grid waits no longer for one the media lead: an eighth of
+	/// the limit short of it.
+	#[expect(
+		clippy::arithmetic_side_effects,
+		reason = "repetition periods and slot boundaries are counted in u128 nanoseconds"
+	)]
+	fn late(&self) -> u128 {
+		(self.period.as_nanos() * 7 / 4 / PCR_INTERVAL.as_nanos()).max(1)
+	}
+
 	/// The version as last set.
 	fn latest(&self) -> &SiVersion {
 		match &self.state {
@@ -734,9 +750,9 @@ impl SiRepeat {
 		};
 	}
 
-	/// Note a copy whose section begins with `section` laid in slot `index`. Returns whether it
-	/// puts a revision in force.
-	fn hear(&mut self, index: u128, section: &[u8]) -> bool {
+	/// Note a copy of `table` whose section begins with `section` laid in slot `index`. Returns
+	/// whether it replaces the version in force.
+	fn hear(&mut self, index: u128, table: u8, section: &[u8]) -> bool {
 		let (state, revised) = match std::mem::take(&mut self.state) {
 			SiState::Pending { next, fresh, .. } | SiState::Revising { next, fresh, .. }
 				if fresh.contains(head(section)) =>
@@ -775,6 +791,11 @@ impl SiRepeat {
 				},
 				false,
 			),
+			// A version between the two went out: the one before it is in force no more, and the
+			// grid repeats none until `next` is.
+			SiState::Revising { next, .. } if section.first() == Some(&table) && !next.begins(section) => {
+				(SiState::pending(next, None), true)
+			}
 			state => (state, false),
 		};
 		self.state = state;
@@ -1408,6 +1429,9 @@ pub struct Schedule<T = ()> {
 	/// The tables as they stand have yet to go out in a unit that puts them in force, so the
 	/// grid repeats none: a copy would announce them, and the clock PID they name, early.
 	revising: bool,
+	/// While they have yet to, the packets of the tables in force and the [`Self::set_psi`] that
+	/// stated them, which the grid repeats if that takes long.
+	prior: Option<(Vec<u8>, u64)>,
 	/// The [`TABLE_REPEAT`] period of the last copy of the tables, the grid's or one the media
 	/// leads.
 	repeated: Option<u128>,
@@ -1463,6 +1487,7 @@ impl<T> Schedule<T> {
 			psi: None,
 			stated: 0,
 			revising: false,
+			prior: None,
 			repeated: None,
 			held: None,
 			si: BTreeMap::new(),
@@ -1631,6 +1656,22 @@ impl<T> Schedule<T> {
 		runs
 	}
 
+	/// When the next packet of `unit` is due among those of other PIDs. Tables begun finish first, or
+	/// a backlog due sooner would come between a PAT and its PMT, and tables still to begin hold up
+	/// those behind them on their lane, so they go by the earliest deadline there.
+	fn turn(&self, unit: &Queued<T>) -> u128 {
+		if unit.is_tables() && unit.sent > 0 {
+			return 0;
+		}
+		let by = unit.by_at(unit.sent);
+		if unit.tables.is_none() {
+			return by;
+		}
+		work(self.units.len());
+		let lane = self.units.iter().filter(|unit| unit.tables.is_some());
+		lane.map(|unit| unit.timing.by).min().unwrap_or(by)
+	}
+
 	/// Find each queued unit's TBsys runs again once the PIDs held to TBsys change.
 	fn remap(&mut self) {
 		let mut units = std::mem::take(&mut self.units);
@@ -1674,8 +1715,11 @@ impl<T> Schedule<T> {
 			.psi
 			.as_ref()
 			.is_none_or(|old| old.packets != psi.packets || old.clock != psi.clock);
-		self.psi = Some(psi);
+		let old = self.psi.replace(psi);
 		if revised {
+			if !self.revising {
+				self.prior = old.map(|old| (old.packets, self.stated));
+			}
 			self.stated = self.stated.wrapping_add(1);
 			self.revising = true;
 			// A repeat not yet begun would follow the new tables out with the old.
@@ -1985,6 +2029,8 @@ impl<T> Schedule<T> {
 		};
 		let (clock, rate, laid) = (program.clock, program.rate, program.laid);
 		self.revising &= laid != self.stated;
+		// Tables part-way out when the next were set replace those in force all the same.
+		self.prior = None;
 		// A copy the media leads is the grid's for its period too.
 		if laid == self.stated {
 			self.repeated = self.repeated.max(Some(index / REPEAT_SLOTS));
@@ -2063,6 +2109,7 @@ impl<T> Schedule<T> {
 		}
 		self.held = None;
 		self.revising = true;
+		self.prior = None;
 		// An opening still pending stays: its tables never went out, so the reader has no clock
 		// for the next timeline to continue.
 		self.clocked = 0;
@@ -2427,7 +2474,8 @@ impl<T> Schedule<T> {
 	/// never past a different version; padded, a copy of the same tables still in Bsys covers
 	/// it ([`Self::covered`]), and unpadded, one laid before it in the same slot. Periods are
 	/// absolute on the grid, so two exporters of a broadcast that saw the same rate history
-	/// repeat in the same slots.
+	/// repeat in the same slots. While a copy that revises them or the rate is still to go out it
+	/// adds none, until they are [`Self::overdue`]: it then repeats those in force ahead of it.
 	#[expect(
 		clippy::arithmetic_side_effects,
 		reason = "table repetition uses nonzero fixed slot periods on the Duration timeline"
@@ -2445,10 +2493,9 @@ impl<T> Schedule<T> {
 		// a stall or as a tail ahead of a switch, carries only the clock.
 		let flowing = self.units.iter().any(Queued::is_media);
 		if self.opening
-			|| self.revising
 			|| pending
-			|| rerating
 			|| !flowing
+			|| ((self.revising || rerating) && !self.overdue(index))
 			|| self.repeated.is_some_and(|last| period <= last)
 		{
 			return;
@@ -2460,27 +2507,58 @@ impl<T> Schedule<T> {
 		if !self.grid {
 			return;
 		}
+		let (packets, version) = match (self.revising, &self.prior) {
+			(false, _) => (psi.packets.clone(), self.stated),
+			(true, Some(prior)) => prior.clone(),
+			(true, None) => return,
+		};
 		self.repeated = Some(period);
-		let packets = psi.packets.clone();
 		let by = (index + 1) * PCR_INTERVAL.as_nanos();
 		// On the PAT's lane of its own, so it waits on no copy the media leads; it follows no
 		// unit, so the next one pushed keeps its own start.
 		let last = self.last;
-		let stated = self.stated;
 		let unit = self.enqueue(Pid::PAT, Nanos { by, decode: by }, packets, None);
 		unit.late = true;
-		unit.repeat = Some(stated);
+		unit.repeat = Some(version);
 		self.last = last;
+		// Ahead of the tables that replace it, which then follow it out.
+		if self.revising {
+			self.units.rotate_right(1);
+		}
+	}
+
+	/// Whether the tables have gone without a copy for so long by slot `index` that the grid repeats
+	/// those in force, though a copy that revises them or the rate is queued: one released behind a
+	/// backlog may wait there for as long as its send-ahead. One begun, or due within the limit
+	/// or a period, goes out soon enough on its own: after a pause, a copy of the old tables would
+	/// only hold it up.
+	#[expect(
+		clippy::arithmetic_side_effects,
+		reason = "periods and slots are counted on the Duration timeline"
+	)]
+	fn overdue(&self, index: u128) -> bool {
+		// A period short of the limit, for a last copy that only stood for one still in Bsys.
+		const LIMIT: u128 = TABLE_LIMIT.saturating_sub(TABLE_REPEAT).as_nanos() / PCR_INTERVAL.as_nanos();
+		let Some(last) = self.repeated.filter(|last| index / REPEAT_SLOTS >= last + REPEAT_WAIT) else {
+			return false;
+		};
+		let soon = (last * REPEAT_SLOTS + LIMIT).max(index + REPEAT_SLOTS);
+		self.units
+			.iter()
+			.filter(|unit| unit.tables.is_some())
+			.all(|unit| unit.sent == 0 && unit.due >= soon)
 	}
 
 	/// Queue a copy of each SI table the wire has gone without for [`SiRepeat::after`] slots by
 	/// slot `index`. The media lead copies on their own timeline, which a frame's send-ahead
 	/// moves on the wire, so the grid fills the gaps a change in it leaves, such as video far
-	/// ahead followed by audio alone. A copy ahead of a unit released to go out now covers it, and
-	/// like [`Self::repeat`] it adds none while no media is still to go out. The copy goes first
-	/// in the slot and is due in it, and none goes while a copy of a section on its PID is
-	/// part-way, so the sections on a PID never interleave. Once the copy of a revision the media
-	/// lead is released, no copy of the version it replaces is still to begin, so none follows it.
+	/// ahead followed by audio alone. A copy ahead of a unit released to go out now covers it while
+	/// [`Self::prompt`], and like [`Self::repeat`] it adds none while no media is still to go
+	/// out. The copy goes first in
+	/// the slot and is due in it, and none goes while a copy
+	/// of a section on its PID is part-way, so the sections on a PID never interleave. Once the
+	/// copy of a revision the media lead is released, no copy of the version it replaces is still
+	/// to begin, so none follows it, unless the revision is late too: it then waits for that copy.
 	#[expect(
 		clippy::arithmetic_side_effects,
 		reason = "the SI period is checked before division and due times use u128 nanoseconds"
@@ -2492,7 +2570,7 @@ impl<T> Schedule<T> {
 			.filter(|(key, entry)| {
 				matches!(entry.state, SiState::Revising { .. })
 					&& self.units.iter().any(|unit| {
-						self.release(unit) <= index && unit.leads(key.0, |section| entry.state.revises(section))
+						self.prompt(unit, index, entry) && unit.leads(key.0, |section| entry.state.revises(section))
 					})
 			})
 			.map(|(key, _)| *key)
@@ -2511,13 +2589,13 @@ impl<T> Schedule<T> {
 					|| self.units.iter().any(|unit| {
 						unit.si == Some(*key)
 							|| unit.open_on(key.0)
-							|| (self.release(unit) <= index && unit.leads(key.0, |section| entry.begins(section)))
+							|| (self.prompt(unit, index, entry) && unit.leads(key.0, |section| entry.begins(section)))
 					});
 				(!covered).then(|| (*key, wire.packets.clone()))
 			})
 			.collect();
+		let by = (index + 1) * PCR_INTERVAL.as_nanos();
 		for (key, packets) in due {
-			let by = (index + 1) * PCR_INTERVAL.as_nanos();
 			// It follows no unit, so the next one pushed keeps its own start.
 			let last = self.last;
 			let unit = self.enqueue(key.0, Nanos { by, decode: by }, packets, None);
@@ -2526,6 +2604,18 @@ impl<T> Schedule<T> {
 			self.last = last;
 			self.units.rotate_right(1);
 		}
+	}
+
+	/// Whether `unit` is released by slot `index` and carries what it leads of `entry` out in time:
+	/// until [`SiRepeat::late`], or once it is due. Before then it may stand behind a backlog for as
+	/// long as its send-ahead.
+	#[expect(
+		clippy::arithmetic_side_effects,
+		reason = "slot indices are counted on the Duration timeline"
+	)]
+	fn prompt(&self, unit: &Queued<T>, index: u128, entry: &SiRepeat) -> bool {
+		let late = entry.wire().is_some_and(|(_, heard)| index >= heard + entry.late());
+		self.release(unit) <= index && (!late || unit.due <= index + 1)
 	}
 
 	/// Cut the grid's copies of the SI tables `revised` short at the end of any section part-way
@@ -2575,7 +2665,7 @@ impl<T> Schedule<T> {
 			}
 			let (pid, section) = (pid(packet), section(packet));
 			for (key, entry) in self.si.range_mut((pid, 0)..=(pid, u8::MAX)) {
-				if entry.hear(index, section) {
+				if entry.hear(index, key.1, section) {
 					revised.push(*key);
 				}
 			}
@@ -2642,6 +2732,14 @@ impl<T> Schedule<T> {
 		// The transport buffer every slot's PCR rides and how long it holds the packet carrying
 		// it, which each later slot's PCR may add to a busy stretch without the chance to wait.
 		let clock_buffer = clock.map(|(pid, buffer)| (self.transport_buffer(pid), buffer.passes() as i128));
+		// Tables that finish in this slot move the clock from the next one on, so what goes out
+		// around them leaves room on the PID they name too.
+		let moves = self.units.iter().filter_map(|unit| unit.tables.as_ref());
+		let clock_buffers: FxHashMap<Pid, i128> = moves
+			.filter_map(|program| Some((program.clock, self.buffers.get(&program.clock)?)))
+			.map(|(pid, buffer)| (self.transport_buffer(pid), buffer.passes() as i128))
+			.chain(clock_buffer)
+			.collect();
 		// One head per PID preserves decode order without walking all future units at every
 		// transport position. Removal events keep occupancy work proportional to units.
 		let mut lanes: Vec<VecDeque<usize>> = Vec::new();
@@ -2673,7 +2771,7 @@ impl<T> Schedule<T> {
 			.enumerate()
 			.filter_map(|(lane, units)| {
 				let unit = self.units.get(*units.front()?)?;
-				(self.release(unit) <= index).then_some(Reverse((unit.by_at(unit.sent), lane)))
+				(self.release(unit) <= index).then_some(Reverse((self.turn(unit), lane)))
 			})
 			.collect();
 		let mut waiting: BinaryHeap<Reverse<(i128, usize)>> = BinaryHeap::new();
@@ -2700,7 +2798,7 @@ impl<T> Schedule<T> {
 			while waiting.peek().is_some_and(|Reverse((at, _))| *at <= now) {
 				let Reverse((_, lane)) = waiting.pop().ok_or(Error::Packets)?;
 				let unit = front(&self.units, &lanes, lane).ok_or(Error::Packets)?.1;
-				ready.push(Reverse((unit.by_at(unit.sent), lane)));
+				ready.push(Reverse((self.turn(unit), lane)));
 			}
 			let mut emitted = false;
 			// The slot's PCR opens it. Its PID's next packet carries it there when it can go
@@ -2730,7 +2828,7 @@ impl<T> Schedule<T> {
 					if let Some((_, unit)) = front(&self.units, &lanes, lane)
 						&& self.release(unit) <= index
 					{
-						ready.push(Reverse((unit.by_at(unit.sent), lane)));
+						ready.push(Reverse((self.turn(unit), lane)));
 					}
 					// What it held back may go at this position.
 					ready.extend(passed.drain(..));
@@ -2790,9 +2888,7 @@ impl<T> Schedule<T> {
 						continue;
 					}
 					// The next slot's mandatory clock packet must fit even at a full buffer.
-					if clock_buffer.is_some_and(|(clock, _)| clock == tb)
-						&& drained > time(count) + capacity as i128 - duration as i128
-					{
+					if clock_buffers.contains_key(&tb) && drained > time(count) + capacity as i128 - duration as i128 {
 						continue;
 					}
 				}
@@ -2830,7 +2926,7 @@ impl<T> Schedule<T> {
 					let empty = before.max(last.max(now)) + hold;
 					let floor_before = floored.unwrap_or(i128::MIN);
 					let floor_empty = floor_before.max(last.max(now)) + floor_hold;
-					let clocked = clock_buffer.is_some_and(|(clock, _)| clock == Pid::PAT)
+					let clocked = clock_buffers.contains_key(&Pid::PAT)
 						&& (floor_empty - time(count)).max(0) as u128 * floor
 							> (BSYS - crate::packet::PACKET_SIZE as u128) * 8 * 1_000_000_000;
 					let ready = match floor_empty - arrived > floor_room {
@@ -2847,7 +2943,7 @@ impl<T> Schedule<T> {
 				// busy that long waits for it to. Every later slot's clock packet that arrives
 				// before the buffer empties extends the stretch without the chance to wait.
 				let mut busy = arrived;
-				if let Some((_, duration)) = clock_buffer.filter(|&(clock, _)| clock == tb) {
+				if let Some(&duration) = clock_buffers.get(&tb) {
 					let mut next = index + 1;
 					while busy - since <= TB_EMPTY.as_nanos() as i128 {
 						let start = (pace.before(next) - first) as usize;
@@ -2945,7 +3041,7 @@ impl<T> Schedule<T> {
 				if let Some((_, unit)) = front(&self.units, &lanes, lane)
 					&& self.release(unit) <= index
 				{
-					ready.push(Reverse((unit.by_at(unit.sent), lane)));
+					ready.push(Reverse((self.turn(unit), lane)));
 				}
 				emitted = true;
 				break;
