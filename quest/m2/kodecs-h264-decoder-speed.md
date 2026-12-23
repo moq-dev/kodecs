@@ -12,12 +12,6 @@ keeps output bit-exact and every proof passing, and reports its effect.
 - Decided 2026-12-21 (maintainer, `/quest-plan` audit): ✅ this runs after the
   [encoder](/quest/m1/kodecs-h264/encoder/README.md), so it moved from `m1` to `m2`
   (rejected: keeping it first).
-- A profile over seven clips on 2026-12-21 (x86_64): deblocking 20%, chroma motion
-  compensation 7%, all CABAC residual about 7%, the 4x4 inverse transform and add
-  5%, picture store 4%. About 40% of deblocking is pixel arithmetic and under 20%
-  is boundary strength, so do CABAC residual after the pixel kernels. The next
-  structural step is moving the filter from i16 to u8 lanes, so 16 luma lines, or
-  Cb and Cr together, fit one vector (not prototyped).
 - Skip the picture pool and per-picture resets. Fixing both saved 0.13% of
   instructions and no measurable time.
 - No fixed bar (maintainer, 2026-11-28): ffmpeg is the number to beat, and
@@ -104,21 +98,38 @@ keeps output bit-exact and every proof passing, and reports its effect.
      screen. In five alternating pairs, median screen decode time fell 8.1%
      whole and 9.0% packetized. Camera timings were noisy. Deblocking including
      inlined filters now takes 25.9% on whole camera Baseline.
-  2. Hot kernels: prefer safe SIMD / vectorized Rust where possible, measuring
-     byte-wise NEON or AVX2 against portable Rust for deblocking, chroma motion
-     compensation, CABAC residual decoding, and the 4x4 inverse
-     transform. Respect the [Verus freeze](/quest/m1/kodecs-h264/README.md)
-     outside `mc.rs`: do not add new raw-pointer `unsafe` kernel call contracts
-     outside `mc.rs`; value-level `#[target_feature]` intrinsics operating on
-     arrays/slices (like `deblock.rs`'s existing byte transpose) are allowed
-     when tests force each variant and compare it bit for bit with its scalar
-     twin. Keep the `kernels` fuzz target for the luma motion compensation
-     filters and blend in `mc::Kernels`.
-     Preserve every `crate::decode` contract `kodecs-h264/src/encode` imports
-     (notably `tables` for CAVLC, `deblock`, `mc`, `state::Mbs`, and
-     `transform`). Keep using the per-kernel benches and the whole and
-     packetized clip benches, and compare every enabled set bit for bit.
-- Beyond kernels: CABAC residual decoding for high-bitrate streams, fewer
+  2. ✅ [Pixel kernels](https://github.com/moq-dev/kodecs/pull/485) cut x86_64
+     simulated cycles by 10.0–15.5% over eight clips, whole and packetized.
+     Over seven alternating pairs, median whole-clip time fell 7.7–13.0% on
+     x86_64 (Xeon 6973P) and 7.8–9.9% on arm64 (Neoverse V3). ffmpeg is still
+     1.6 to 1.9 times faster on x86_64, from 1.8 to 2.1 before.
+     - Inverse transforms in SSE2 and NEON, still in 32-bit lanes so damaged
+       input decodes the same. The compiler vectorizes neither pass once a
+       transpose sits between them.
+     - Chroma motion compensation filters each row once and skips the taps a
+       whole-sample vector does not need, in portable Rust.
+     - Weak deblocking in portable u8 lanes, Cb and Cr together. bS 4 keeps
+       wider sums.
+     - Read the disassembly as well as the counts: `chunks_exact` divides, and
+       arrays of lines spilled to the stack stall when reloaded, which
+       simulated cycles do not show.
+  3. CABAC residual decoding (`Engine::residual` and `levels`), 24% of cycles on
+     whole x264 screen Main 720p, where they now lead.
+  4. Deblocking's row setup and boundary strengths (`deblock::row`), which now
+     lead at 9.1% on whole camera Main and 10.4% on whole camera Baseline.
+     Then `pred4x4`, whose cycles exceed its instructions by half.
+- For any further kernel, prefer safe SIMD or vectorized Rust. Respect the
+  [Verus freeze](/quest/m1/kodecs-h264/README.md) outside `mc.rs`: do not add
+  new raw-pointer `unsafe` kernel call contracts outside `mc.rs`; value-level
+  `#[target_feature]` intrinsics operating on arrays/slices (like
+  `transform/simd.rs`) are allowed when tests force each variant and compare it
+  bit for bit with its scalar twin. Keep the `kernels` fuzz target for the luma
+  motion compensation filters and blend in `mc::Kernels`. Preserve every
+  `crate::decode` contract `kodecs-h264/src/encode` imports (notably `tables`
+  for CAVLC, `deblock`, `mc`, `state::Mbs`, and `transform`). Keep using the
+  per-kernel benches and the whole and packetized clip benches, and compare
+  every enabled set bit for bit.
+- Beyond kernels: fewer
   branches in macroblock-type dispatch, and prefetching reference blocks a
   macroblock ahead. Check the profile before changing the pipeline for
   lookahead. Motion vectors become available just before prediction and

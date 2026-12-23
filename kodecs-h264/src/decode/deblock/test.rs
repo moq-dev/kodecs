@@ -49,18 +49,18 @@ fn zero_tc0() {
 	let line = [100, 100, 100, 100, 103, 103, 103, 103];
 	let filtered = [100, 100, 100, 101, 102, 103, 103, 103];
 	let mut data = [line; 16];
-	edge.filter::<16, false>(data.as_flattened_mut(), 4, 8, false);
+	edge.luma(data.as_flattened_mut(), 4, 8, false);
 	assert_eq!(data[..4], [line; 4]);
 	assert_eq!(data[4..], [filtered; 12]);
 
 	let mut data = [line; 8];
-	edge.filter::<8, true>(data.as_flattened_mut(), 4, 8, false);
+	edge.chroma::<8, 1>([data.as_flattened_mut()], 4, 8, false);
 	assert_eq!(data[..2], [line; 2]);
 	assert_eq!(data[2..], [filtered; 6]);
 }
 
 /// Each edge filtered whole, its lines in lanes, matches [`filter_line`] on each
-/// line alone: luma and chroma, across and along rows, at every bS,
+/// line alone: luma and chroma, one plane or two, across and along rows, at every bS,
 /// indexA, and indexB, over samples close enough that most lines filter.
 #[test]
 fn edges_match_lines() {
@@ -69,12 +69,15 @@ fn edges_match_lines() {
 		let chroma = rng.below(2) == 1;
 		let horizontal = rng.below(2) == 1;
 		let len = if chroma { 8 } else { 16 };
-		let mut plane = Plane::new(32, 32);
-		let base = rng.below(256) as i32;
-		let spread = [3, 9, 33, 256][rng.below(4) as usize];
-		for v in &mut plane.data {
-			*v = (base + rng.below(spread) as i32 - spread as i32 / 2).clamp(0, 255) as u8;
-		}
+		let mut planes: [Plane; 2] = core::array::from_fn(|_| {
+			let mut plane = Plane::new(32, 32);
+			let base = rng.below(256) as i32;
+			let spread = [3, 9, 33, 256][rng.below(4) as usize];
+			for v in &mut plane.data {
+				*v = (base + rng.below(spread) as i32 - spread as i32 / 2).clamp(0, 255) as u8;
+			}
+			plane
+		});
 		// An edge's bS is 4 throughout or nowhere.
 		let bs: [u8; 4] = if rng.below(4) == 0 {
 			[4; 4]
@@ -84,54 +87,66 @@ fn edges_match_lines() {
 		let index_a = rng.below(52) as usize;
 		let index_b = rng.below(52) as usize;
 
-		let mut want = plane.clone();
-		let stride = plane.stride;
+		let stride = planes[0].stride;
 		let origin = (8 + PAD) * stride + 8 + PAD;
 		let (across, along) = if horizontal { (stride, 1) } else { (1, stride) };
-		for k in 0..len {
-			let at = |i: usize| origin + k * along + i * across - 4 * across;
-			let line = core::array::from_fn(|i| want.data[at(i)]);
-			if let Some(out) = filter_line(line, bs[k / (len / 4)], index_a, index_b, chroma) {
-				for i in if chroma { 3..5 } else { 1..7 } {
-					want.data[at(i)] = out[i];
+		let want = planes.clone().map(|mut want| {
+			for k in 0..len {
+				let at = |i: usize| origin + k * along + i * across - 4 * across;
+				let line = core::array::from_fn(|i| want.data[at(i)]);
+				if let Some(out) = filter_line(line, bs[k / (len / 4)], index_a, index_b, chroma) {
+					for i in if chroma { 3..5 } else { 1..7 } {
+						want.data[at(i)] = out[i];
+					}
 				}
 			}
-		}
+			want
+		});
 
 		let edge = Edge::new(bs, index_a, index_b);
-		if chroma {
-			edge.filter::<8, true>(&mut plane.data, origin, stride, horizontal);
-		} else {
-			edge.filter::<16, false>(&mut plane.data, origin, stride, horizontal);
+		let mut together = planes.clone();
+		for plane in &mut planes {
+			if chroma {
+				edge.chroma::<8, 1>([&mut plane.data], origin, stride, horizontal);
+			} else {
+				edge.luma(&mut plane.data, origin, stride, horizontal);
+			}
 		}
-		assert!(
-			plane.data == want.data,
-			"bS {bs:?}, indexA {index_a}, indexB {index_b}, chroma {chroma}, horizontal {horizontal}"
-		);
+		let [cb, cr] = &mut together;
+		if chroma {
+			edge.chroma::<16, 2>([&mut cb.data, &mut cr.data], origin, stride, horizontal);
+		}
+		for (p, want) in want.iter().enumerate() {
+			let case = format!("bS {bs:?}, indexA {index_a}, indexB {index_b}, horizontal {horizontal}, plane {p}");
+			assert!(planes[p].data == want.data, "chroma {chroma}, {case}");
+			assert!(!chroma || together[p].data == want.data, "both chroma planes, {case}");
+		}
 	}
 }
 
-/// The SIMD transposes match the plain one, both ways.
+/// The SIMD transposes match the plain one.
 #[test]
 fn transposes() {
+	fn check<const N: usize>(rng: &mut Rng) -> ([u64; N], [[u8; N]; 8]) {
+		let lines: [u64; N] = core::array::from_fn(|_| rng.next());
+		let mut next = 0..N;
+		let lanes = transpose::to_lanes(|k| {
+			assert_eq!(next.next(), Some(k), "lines come in order");
+			lines[k]
+		});
+		assert_eq!(next.next(), None);
+		for (i, lane) in lanes.iter().enumerate() {
+			for (k, line) in lines.iter().enumerate() {
+				assert_eq!(lane[k], line.to_le_bytes()[i]);
+			}
+		}
+		(lines, lanes)
+	}
 	let mut rng = Rng::new(2);
 	for _ in 0..100 {
-		let lines: [u64; 16] = core::array::from_fn(|_| rng.next());
-		let lanes = transpose::to_lanes(&lines);
-		for (i, lane) in lanes.iter().enumerate() {
-			for (k, line) in lines.iter().enumerate() {
-				assert_eq!(lane[k], line.to_le_bytes()[i]);
-			}
-		}
+		let (lines, lanes) = check::<16>(&mut rng);
 		assert_eq!(transpose::to_lines(&lanes), lines);
-		let lines: [u64; 8] = core::array::from_fn(|_| rng.next());
-		let lanes = transpose::to_lanes(&lines);
-		for (i, lane) in lanes.iter().enumerate() {
-			for (k, line) in lines.iter().enumerate() {
-				assert_eq!(lane[k], line.to_le_bytes()[i]);
-			}
-		}
-		assert_eq!(transpose::to_lines(&lanes), lines);
+		check::<8>(&mut rng);
 	}
 }
 

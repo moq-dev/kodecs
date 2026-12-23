@@ -66,27 +66,22 @@ pub fn scale(
 	Ok(())
 }
 
-/// The 4x4 inverse transform (8.5.12.2), adding the residual to the prediction in `dst`, `w`
+/// The 4x4 inverse transform (8.5.12.2), adding the residual to the prediction in `dst`, 4
 /// samples of each of 4 rows `stride` apart, clipped to 8 bits.
 pub fn add4x4(d: &[i32; 16], dst: &mut [u8], stride: usize) {
-	let mut f = [0i32; 16];
-	for i in 0..4 {
-		let r = &d[4 * i..4 * i + 4];
-		let e = [r[0] + r[2], r[0] - r[2], (r[1] >> 1) - r[3], r[1] + (r[3] >> 1)];
-		f[4 * i] = e[0] + e[3];
-		f[4 * i + 1] = e[1] + e[2];
-		f[4 * i + 2] = e[1] - e[2];
-		f[4 * i + 3] = e[0] - e[3];
+	#[cfg(any(
+		all(target_arch = "aarch64", target_feature = "neon"),
+		all(target_arch = "x86_64", target_feature = "sse2")
+	))]
+	// SAFETY: the target has the feature, by the `cfg`.
+	unsafe {
+		simd::add4x4(d, dst, stride)
 	}
-	for j in 0..4 {
-		let c = [f[j], f[4 + j], f[8 + j], f[12 + j]];
-		let g = [c[0] + c[2], c[0] - c[2], (c[1] >> 1) - c[3], c[1] + (c[3] >> 1)];
-		let h = [g[0] + g[3], g[1] + g[2], g[1] - g[2], g[0] - g[3]];
-		for (i, h) in h.into_iter().enumerate() {
-			let at = i * stride + j;
-			dst[at] = (i32::from(dst[at]) + ((h + 32) >> 6)).clamp(0, 255) as u8;
-		}
-	}
+	#[cfg(not(any(
+		all(target_arch = "aarch64", target_feature = "neon"),
+		all(target_arch = "x86_64", target_feature = "sse2")
+	)))]
+	scalar::add4x4(d, dst, stride)
 }
 
 /// Intra 16x16 luma DC (8.5.10): the inverse Hadamard of the 16 DC levels, in scan order, then
@@ -177,58 +172,96 @@ pub fn scale8x8(levels: &[[i32; 16]; 4], qp: i32, weights: &[u8; 64]) -> Result<
 	Ok(out)
 }
 
-/// A row or column of the 8x8 inverse transform (8-358 to 8-381).
-fn inverse8([d0, d1, d2, d3, d4, d5, d6, d7]: [i32; 8]) -> [i32; 8] {
-	let e0 = d0 + d4;
-	let e1 = -d3 + d5 - d7 - (d7 >> 1);
-	let e2 = d0 - d4;
-	let e3 = d1 + d7 - d3 - (d3 >> 1);
-	let e4 = (d2 >> 1) - d6;
-	let e5 = -d1 + d7 + d5 + (d5 >> 1);
-	let e6 = d2 + (d6 >> 1);
-	let e7 = d3 + d5 + d1 + (d1 >> 1);
-	let f0 = e0 + e6;
-	let f1 = e1 + (e7 >> 2);
-	let f2 = e2 + e4;
-	let f3 = e3 + (e5 >> 2);
-	let f4 = e2 - e4;
-	let f5 = (e3 >> 2) - e5;
-	let f6 = e0 - e6;
-	let f7 = e7 - (e1 >> 2);
-	[f0 + f7, f2 + f5, f4 + f3, f6 + f1, f6 - f1, f4 - f3, f2 - f5, f0 - f7]
+/// The 8x8 inverse transform (8.5.13.2), adding the residual to the prediction in `dst`, 8
+/// samples of each of 8 rows `stride` apart, clipped to 8 bits.
+pub fn add8x8(d: &[i32; 64], dst: &mut [u8], stride: usize) {
+	#[cfg(any(
+		all(target_arch = "aarch64", target_feature = "neon"),
+		all(target_arch = "x86_64", target_feature = "sse2")
+	))]
+	// SAFETY: the target has the feature, by the `cfg`.
+	unsafe {
+		simd::add8x8(d, dst, stride)
+	}
+	#[cfg(not(any(
+		all(target_arch = "aarch64", target_feature = "neon"),
+		all(target_arch = "x86_64", target_feature = "sse2")
+	)))]
+	scalar::add8x8(d, dst, stride)
 }
 
-/// The 8x8 inverse transform (8.5.13.2), adding the residual to the prediction in `dst`.
-pub fn add8x8(d: &[i32; 64], dst: &mut [u8], stride: usize) {
-	let rows = d.as_chunks::<8>().0;
-	let horizontal: [[i32; 8]; 8] = std::array::from_fn(|i| inverse8(rows[i]));
-	for (x, _) in horizontal[0].iter().enumerate() {
-		let column = std::array::from_fn(|y| horizontal[y][x]);
-		for (y, sample) in inverse8(column).into_iter().enumerate() {
-			let at = y * stride + x;
-			dst[at] = (i32::from(dst[at]) + ((sample + 32) >> 6)).clamp(0, 255) as u8;
+/// The transforms written from the spec's equations: the twins the tests hold [`simd`] to, and what
+/// a target without vectors runs.
+#[cfg(any(
+	test,
+	not(any(
+		all(target_arch = "aarch64", target_feature = "neon"),
+		all(target_arch = "x86_64", target_feature = "sse2")
+	))
+))]
+mod scalar {
+	/// [`add4x4`](super::add4x4), a row and a column at a time.
+	pub fn add4x4(d: &[i32; 16], dst: &mut [u8], stride: usize) {
+		let mut f = [0i32; 16];
+		for i in 0..4 {
+			let r = &d[4 * i..4 * i + 4];
+			let e = [r[0] + r[2], r[0] - r[2], (r[1] >> 1) - r[3], r[1] + (r[3] >> 1)];
+			f[4 * i] = e[0] + e[3];
+			f[4 * i + 1] = e[1] + e[2];
+			f[4 * i + 2] = e[1] - e[2];
+			f[4 * i + 3] = e[0] - e[3];
+		}
+		for j in 0..4 {
+			let c = [f[j], f[4 + j], f[8 + j], f[12 + j]];
+			let g = [c[0] + c[2], c[0] - c[2], (c[1] >> 1) - c[3], c[1] + (c[3] >> 1)];
+			let h = [g[0] + g[3], g[1] + g[2], g[1] - g[2], g[0] - g[3]];
+			for (i, h) in h.into_iter().enumerate() {
+				let at = i * stride + j;
+				dst[at] = (i32::from(dst[at]) + ((h + 32) >> 6)).clamp(0, 255) as u8;
+			}
+		}
+	}
+
+	/// A row or column of the 8x8 inverse transform (8-358 to 8-381).
+	fn inverse8([d0, d1, d2, d3, d4, d5, d6, d7]: [i32; 8]) -> [i32; 8] {
+		let e0 = d0 + d4;
+		let e1 = -d3 + d5 - d7 - (d7 >> 1);
+		let e2 = d0 - d4;
+		let e3 = d1 + d7 - d3 - (d3 >> 1);
+		let e4 = (d2 >> 1) - d6;
+		let e5 = -d1 + d7 + d5 + (d5 >> 1);
+		let e6 = d2 + (d6 >> 1);
+		let e7 = d3 + d5 + d1 + (d1 >> 1);
+		let f0 = e0 + e6;
+		let f1 = e1 + (e7 >> 2);
+		let f2 = e2 + e4;
+		let f3 = e3 + (e5 >> 2);
+		let f4 = e2 - e4;
+		let f5 = (e3 >> 2) - e5;
+		let f6 = e0 - e6;
+		let f7 = e7 - (e1 >> 2);
+		[f0 + f7, f2 + f5, f4 + f3, f6 + f1, f6 - f1, f4 - f3, f2 - f5, f0 - f7]
+	}
+
+	/// [`add8x8`](super::add8x8), a row and a column at a time.
+	pub fn add8x8(d: &[i32; 64], dst: &mut [u8], stride: usize) {
+		let rows = d.as_chunks::<8>().0;
+		let horizontal: [[i32; 8]; 8] = std::array::from_fn(|i| inverse8(rows[i]));
+		for (x, _) in horizontal[0].iter().enumerate() {
+			let column = std::array::from_fn(|y| horizontal[y][x]);
+			for (y, sample) in inverse8(column).into_iter().enumerate() {
+				let at = y * stride + x;
+				dst[at] = (i32::from(dst[at]) + ((sample + 32) >> 6)).clamp(0, 255) as u8;
+			}
 		}
 	}
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
+#[cfg(any(
+	all(target_arch = "aarch64", target_feature = "neon"),
+	all(target_arch = "x86_64", target_feature = "sse2")
+))]
+mod simd;
 
-	/// CABAC's largest levels, past what a conforming stream scales to, are refused rather
-	/// than overflowing.
-	#[test]
-	fn out_of_range() {
-		let mut levels = [0; 16];
-		levels[0] = 1 << 15;
-		assert_eq!(scale(&levels, 0, 51, None, &[255; 16], &mut [0; 16]), Err(Error::Range));
-		assert_eq!(luma_dc(&levels, 51, 255, &mut [0; 16]), Err(Error::Range));
-		assert_eq!(chroma_dc(&[1 << 15; 4], 39, 255), Err(Error::Range));
-		assert_eq!(scale8x8(&[levels; 4], 51, &[255; 64]), Err(Error::Range));
-		// At qP 0, DC scales by 10: 3276 is the largest level within 16 bits.
-		levels[0] = 3276;
-		scale(&levels, 0, 0, None, &[16; 16], &mut [0; 16]).unwrap();
-		levels[0] = 3277;
-		assert_eq!(scale(&levels, 0, 0, None, &[16; 16], &mut [0; 16]), Err(Error::Range));
-	}
-}
+#[cfg(test)]
+mod test;

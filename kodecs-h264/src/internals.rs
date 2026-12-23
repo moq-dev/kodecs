@@ -388,11 +388,18 @@ impl Workload {
 				strong,
 			} => {
 				let edge = Edge::new(if strong { [4; 4] } else { [2; 4] }, 40, 40);
-				for block in grid(16) {
-					if chroma {
-						edge.filter::<8, true>(&mut self.plane.data, at(block), stride, horizontal);
-					} else {
-						edge.filter::<16, false>(&mut self.plane.data, at(block), stride, horizontal);
+				if chroma {
+					// The grid's top half stands in for Cb and its bottom half, 64 rows below, for Cr:
+					// two slices the same distance into which each pair of blocks starts.
+					let (cb, cr) = self.plane.data.split_at_mut((74 + PAD) * stride);
+					let cb = &mut cb[(10 + PAD) * stride..];
+					for block in grid(16).take(BLOCKS / 2) {
+						let origin = at(block) - (10 + PAD) * stride;
+						edge.chroma::<16, 2>([&mut *cb, &mut *cr], origin, stride, horizontal);
+					}
+				} else {
+					for block in grid(16) {
+						edge.luma(&mut self.plane.data, at(block), stride, horizontal);
 					}
 				}
 				u64::from(self.plane.data[at((16, 16))])

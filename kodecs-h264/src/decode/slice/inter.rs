@@ -578,18 +578,19 @@ pub(crate) fn chroma_padded(
 		chroma(dst, stride, src, x, y, w, h, mv);
 		return;
 	}
-	let (fx, fy) = ((mv[0] & 7) as u16, (mv[1] & 7) as u16);
-	let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
+	let fraction = [(mv[0] & 7) as u16, (mv[1] & 7) as u16];
 	let at = (iy + pad) as usize * src.stride + (ix + pad) as usize;
 	match w {
-		8 => chroma_rows::<8>(dst, stride, &src.data, at, src.stride, h, weights),
-		4 => chroma_rows::<4>(dst, stride, &src.data, at, src.stride, h, weights),
-		2 => chroma_rows::<2>(dst, stride, &src.data, at, src.stride, h, weights),
+		8 => chroma_rows::<8>(dst, stride, &src.data, at, src.stride, h, fraction),
+		4 => chroma_rows::<4>(dst, stride, &src.data, at, src.stride, h, fraction),
+		2 => chroma_rows::<2>(dst, stride, &src.data, at, src.stride, h, fraction),
 		w => unreachable!("no {w}-wide chroma block"),
 	}
 }
 
-/// 8-266's weighted sum over `h` rows of `W`, from the footprint at `at` in `src`.
+/// 8-266 over `h` rows of `W`, from the footprint at `at` in `src`, displaced by `fx` and `fy`
+/// eighths of a sample. Its weights are the products of a horizontal and a vertical pair, so a
+/// pair of 8 and 0 drops out, and otherwise one row's horizontal sums serve the row above too.
 #[inline(always)]
 fn chroma_rows<const W: usize>(
 	dst: &mut [u8],
@@ -598,16 +599,41 @@ fn chroma_rows<const W: usize>(
 	at: usize,
 	src_stride: usize,
 	h: usize,
-	[a, b, c, d]: [u16; 4],
+	[fx, fy]: [u16; 2],
 ) {
-	let row = |r: usize, dx: usize| -> &[u8; W] { src[at + r * src_stride + dx..][..W].try_into().expect("W samples") };
+	let row = |at: usize| -> &[u8; W] { src[at..at + W].try_into().expect("W samples") };
+	if fx == 0 || fy == 0 {
+		let (f, next) = if fy == 0 { (fx, 1) } else { (fy, src_stride) };
+		for y in 0..h {
+			let at = at + y * src_stride;
+			let out: &mut [u8; W] = (&mut dst[y * stride..y * stride + W]).try_into().expect("W samples");
+			if f == 0 {
+				*out = *row(at);
+				continue;
+			}
+			let (a, b) = (row(at), row(at + next));
+			for x in 0..W {
+				out[x] = (((8 - f) * u16::from(a[x]) + f * u16::from(b[x]) + 4) >> 3) as u8;
+			}
+		}
+		return;
+	}
+	let across = |at: usize| {
+		let row = &src[at..at + W + 1];
+		let mut sums = [0; W];
+		for x in 0..W {
+			sums[x] = (8 - fx) * u16::from(row[x]) + fx * u16::from(row[x + 1]);
+		}
+		sums
+	};
+	let mut above = across(at);
 	for y in 0..h {
-		let (r0, r0x, r1, r1x) = (row(y, 0), row(y, 1), row(y + 1, 0), row(y + 1, 1));
+		let below = across(at + (y + 1) * src_stride);
 		let out: &mut [u8; W] = (&mut dst[y * stride..y * stride + W]).try_into().expect("W samples");
 		for x in 0..W {
-			let v = a * u16::from(r0[x]) + b * u16::from(r0x[x]) + c * u16::from(r1[x]) + d * u16::from(r1x[x]);
-			out[x] = ((v + 32) >> 6) as u8;
+			out[x] = (((8 - fy) * above[x] + fy * below[x] + 32) >> 6) as u8;
 		}
+		above = below;
 	}
 }
 

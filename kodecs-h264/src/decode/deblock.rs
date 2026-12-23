@@ -32,33 +32,54 @@ fn macroblock(planes: &mut [Plane; 3], motion: &Motion, mbs: &Mbs, slices: &[Sli
 	let qp = i32::from(mbs.qp[addr]);
 	let qp_left = if left { i32::from(mbs.qp[addr - 1]) } else { 0 };
 	let qp_top = if top { i32::from(mbs.qp[addr - mbs.width]) } else { 0 };
-	let (luma, chroma) = planes.split_at_mut(1);
+	let [luma, cb, cr] = planes;
 	let qps = [qp, qp_left, qp_top];
-	filter_edges::<16, false>(luma, col, row, &bs, qps, params);
+	for_edges::<16>(luma.stride, [col, row], &bs, qps, params, |edge, origin, horizontal| {
+		edge.luma(&mut luma.data, origin, luma.stride, horizontal);
+	});
 
-	// Cb and Cr share bS and, unless the PPS gives them different QP offsets,
-	// all the filter parameters. Prepare each edge just once in that case.
-	let [cb, cr] = params.chroma_qp_offset;
-	let group = if cb == cr { 2 } else { 1 };
-	for (planes, offset) in chroma.chunks_mut(group).zip([cb, cr]) {
-		let qps = qps.map(|qp| chroma_qp((qp + offset).clamp(0, 51)));
-		filter_edges::<8, true>(planes, col, row, &bs, qps, params);
+	// Cb and Cr share bS and, unless the PPS gives them different QP offsets, all the filter
+	// parameters. One call filters both in that case.
+	let qpc = |offset: i32| qps.map(|qp| chroma_qp((qp + offset).clamp(0, 51)));
+	let [offset_cb, offset_cr] = params.chroma_qp_offset;
+	let stride = cb.stride;
+	if offset_cb == offset_cr {
+		let qps = qpc(offset_cb);
+		for_edges::<8>(stride, [col, row], &bs, qps, params, |edge, origin, horizontal| {
+			edge.chroma::<16, 2>([&mut cb.data, &mut cr.data], origin, stride, horizontal);
+		});
+	} else {
+		for (plane, offset) in [(cb, offset_cb), (cr, offset_cr)] {
+			for_edges::<8>(
+				stride,
+				[col, row],
+				&bs,
+				qpc(offset),
+				params,
+				|edge, origin, horizontal| {
+					edge.chroma::<8, 1>([&mut plane.data], origin, stride, horizontal);
+				},
+			);
+		}
 	}
 }
 
-/// Applies each edge in order to the planes with these QPs (8.7.2).
-fn filter_edges<const N: usize, const CHROMA: bool>(
-	planes: &mut [Plane],
-	col: usize,
-	row: usize,
+/// Calls `filter` with each edge to filter in order (8.7.2), where its first q0 sample is in a plane
+/// with `N` samples a macroblock and rows `stride` apart, and whether it is horizontal.
+#[inline(always)]
+fn for_edges<const N: usize>(
+	stride: usize,
+	[col, row]: [usize; 2],
 	bs: &[[[u8; 4]; 4]; 2],
 	[qp, left, top]: [i32; 3],
 	params: &SliceParams,
+	mut filter: impl FnMut(&Edge, usize, bool),
 ) {
+	let start = (row * N + PAD) * stride + col * N + PAD;
 	for (dir, edges) in bs.iter().enumerate() {
 		let neighbour = if dir == 0 { left } else { top };
 		// Chroma edges 0 and 1 share bS with luma edges 0 and 2.
-		for (i, &strengths) in edges.iter().step_by(if CHROMA { 2 } else { 1 }).enumerate() {
+		for (i, &strengths) in edges.iter().step_by(16 / N).enumerate() {
 			if strengths == [0; 4] {
 				continue;
 			}
@@ -68,13 +89,8 @@ fn filter_edges<const N: usize, const CHROMA: bool>(
 			if ALPHA[index_a] == 0 || BETA[index_b] == 0 {
 				continue;
 			}
-			let edge = Edge::new(strengths, index_a, index_b);
-			for plane in &mut *planes {
-				let stride = plane.stride;
-				let start = (row * N + PAD) * stride + col * N + PAD;
-				let origin = start + 4 * i * if dir == 0 { 1 } else { stride };
-				edge.filter::<N, CHROMA>(&mut plane.data, origin, stride, dir == 1);
-			}
+			let origin = start + 4 * i * if dir == 0 { 1 } else { stride };
+			filter(&Edge::new(strengths, index_a, index_b), origin, dir == 1);
 		}
 	}
 }
@@ -219,10 +235,10 @@ fn part8(blk: usize) -> usize {
 /// One edge's filter inputs (8.7.2.2), with each bS repeated over its quarter of the lines.
 pub(crate) struct Edge {
 	bs: [u8; 4],
-	alpha: i16,
-	beta: i16,
-	/// Chroma clipping limit by bS for the weak filter.
-	tc: &'static [i16; 4],
+	alpha: u8,
+	beta: u8,
+	/// Chroma's clipping limit by bS for the weak filter, tC0 + 1 or 0 for a bS of 0, in every byte.
+	tc: &'static [u32; 4],
 }
 
 impl Edge {
@@ -234,72 +250,101 @@ impl Edge {
 		assert!(bs == [4; 4] || !bs.contains(&4), "an edge's bS of 4 is all of it");
 		// Include bS 0 so inactive quarters need no branch. A nonzero bS can
 		// have tC0 = 0, but its chroma limit tC0 + 1 is always positive.
-		const TC: [[i16; 4]; TC0.len()] = {
+		const TC: [[u32; 4]; TC0.len()] = {
 			let mut tc = [[0; 4]; TC0.len()];
 			let mut i = 0;
 			while i < TC0.len() {
 				let [a, b, c] = TC0[i];
-				tc[i] = [0, a as i16 + 1, b as i16 + 1, c as i16 + 1];
+				tc[i] = [
+					0,
+					u32::from_ne_bytes([a + 1; 4]),
+					u32::from_ne_bytes([b + 1; 4]),
+					u32::from_ne_bytes([c + 1; 4]),
+				];
 				i += 1;
 			}
 			tc
 		};
 		Self {
 			bs,
-			alpha: ALPHA[index_a].into(),
-			beta: BETA[index_b].into(),
+			alpha: ALPHA[index_a],
+			beta: BETA[index_b],
 			tc: &TC[index_a],
 		}
 	}
 
-	/// Filters the `N` lines of the edge whose first q0 sample is `data[origin]`.
-	/// A vertical edge loads and transposes p3 to q3 even for chroma, which uses
-	/// just p1 to q1. LLVM vectorizes the filter across the lines.
-	pub(crate) fn filter<const N: usize, const CHROMA: bool>(
+	/// Filters the 16 lines of a luma edge whose first q0 sample is `data[origin]`. The rows it
+	/// touches must be whole, `stride` samples from the first it touches, as a padded plane's are.
+	pub(crate) fn luma(&self, data: &mut [u8], origin: usize, stride: usize, horizontal: bool) {
+		if horizontal {
+			let data = &mut data[origin - 4 * stride..];
+			let mut s = [[0; 16]; 8];
+			let mut rows = &*data;
+			for s in &mut s {
+				*s = *next_row(&mut rows, stride);
+			}
+			let mut out = s;
+			self.lanes::<16, false>(&s, &mut out);
+			// p3 and q3 pass through.
+			let mut rows = &mut data[stride..];
+			for out in &out[1..7] {
+				*next_row_mut(&mut rows, stride) = *out;
+			}
+		} else {
+			let data = &mut data[origin - 4..];
+			let mut rows = &*data;
+			let s = transpose::to_lanes::<16>(|_| u64::from_le_bytes(*next_row(&mut rows, stride)));
+			let mut out = s;
+			self.lanes::<16, false>(&s, &mut out);
+			// p3 and q3 go back as they came.
+			let mut rows = data;
+			for line in transpose::to_lines(&out) {
+				*next_row_mut(&mut rows, stride) = line.to_le_bytes();
+			}
+		}
+	}
+
+	/// Filters the 8 lines of a chroma edge in each of `planes`, `N` in all, as
+	/// [`luma`](Self::luma) does. A vertical edge loads p3 to q3 but uses only p1 to q1.
+	pub(crate) fn chroma<const N: usize, const PLANES: usize>(
 		&self,
-		data: &mut [u8],
+		mut planes: [&mut [u8]; PLANES],
 		origin: usize,
 		stride: usize,
 		horizontal: bool,
 	) {
-		let mut s = [[0u8; N]; 8];
-		if horizontal {
-			for (i, s) in s.iter_mut().enumerate() {
-				if !CHROMA || (2..6).contains(&i) {
-					let at = origin + i * stride - 4 * stride;
-					*s = data[at..at + N].try_into().expect("N samples");
-				}
+		let mut s = [[0; N]; 8];
+		for (p, data) in planes.iter().enumerate() {
+			let lanes: [[u8; 8]; 4] = if horizontal {
+				let mut rows = &data[origin - 2 * stride..];
+				core::array::from_fn(|_| *next_row(&mut rows, stride))
+			} else {
+				let mut rows = &data[origin - 4..];
+				let lanes = transpose::to_lanes::<8>(|_| u64::from_le_bytes(*next_row(&mut rows, stride)));
+				core::array::from_fn(|i| lanes[i + 2])
+			};
+			for (s, lanes) in s[2..6].iter_mut().zip(&lanes) {
+				s[8 * p..8 * p + 8].copy_from_slice(lanes);
 			}
-		} else {
-			let lines: [u64; N] = core::array::from_fn(|k| {
-				let at = origin + k * stride - 4;
-				u64::from_le_bytes(data[at..at + 8].try_into().expect("8 samples"))
-			});
-			s = transpose::to_lanes(&lines);
 		}
 		let mut out = s;
-		self.lanes::<N, CHROMA>(&s, &mut out);
-		// Chroma writes p0 and q0, and luma p2 to q2; the rest pass through.
-		if horizontal {
-			for (i, out) in out.iter().enumerate() {
-				if (if CHROMA { 3..5 } else { 1..7 }).contains(&i) {
-					let at = origin + i * stride - 4 * stride;
-					data[at..at + N].copy_from_slice(out);
+		self.lanes::<N, true>(&s, &mut out);
+		// Only p0 and q0 change.
+		for (p, data) in planes.iter_mut().enumerate() {
+			let [p0, q0]: [[u8; 8]; 2] = core::array::from_fn(|i| *out[3 + i][8 * p..].first_chunk().expect("8 lanes"));
+			if horizontal {
+				let mut rows = &mut data[origin - stride..];
+				*next_row_mut(&mut rows, stride) = p0;
+				*next_row_mut(&mut rows, stride) = q0;
+			} else {
+				// Interleaving the two avoids a full inverse transpose.
+				let mut rows = &mut data[origin - 4..];
+				for pairs in transpose::interleave(p0, q0) {
+					for k in 0..4 {
+						let row: &mut [u8; 8] = next_row_mut(&mut rows, stride);
+						row[3..5].copy_from_slice(&((pairs >> (16 * k)) as u16).to_le_bytes());
+					}
 				}
-			}
-		} else if CHROMA {
-			// Interleave just p0 and q0 to avoid a full inverse transpose. Taking
-			// the same eight-byte slice as the load lets LLVM reuse its bounds check.
-			let [_, _, _, p0, q0, ..] = &out;
-			for k in 0..N {
-				let at = origin + k * stride - 4;
-				data[at..at + 8][3..5].copy_from_slice(&[p0[k], q0[k]]);
-			}
-		} else {
-			// p3 and q3 go back as they came.
-			for (k, line) in transpose::to_lines(&out).into_iter().enumerate() {
-				let at = origin + k * stride - 4;
-				data[at..at + 8].copy_from_slice(&line.to_le_bytes());
 			}
 		}
 	}
@@ -316,63 +361,88 @@ impl Edge {
 
 	/// filterSamplesFlag (8-333) of one line.
 	#[inline(always)]
-	fn on(&self, p1: i16, p0: i16, q0: i16, q1: i16) -> bool {
-		((p0 - q0).abs() < self.alpha) & ((p1 - p0).abs() < self.beta) & ((q1 - q0).abs() < self.beta)
+	fn on(&self, p1: u8, p0: u8, q0: u8, q1: u8) -> bool {
+		(p0.abs_diff(q0) < self.alpha) & (p1.abs_diff(p0) < self.beta) & (q1.abs_diff(q0) < self.beta)
 	}
 
-	/// [`lanes`](Self::lanes) where every bS is under 4 (8-334 to 8-345).
+	/// Each lane's chroma clipping limit. Two whole halves keep it in registers, where filling its
+	/// lanes one by one would not.
+	#[inline(always)]
+	fn limits<const N: usize, const CHROMA: bool>(&self) -> [u8; N] {
+		// A bS of 4 never gets here.
+		let [a, b, c, d] = self.bs.map(|bs| u64::from(self.tc[usize::from(bs & 3)]));
+		let halves = if CHROMA {
+			// Two lines each, the same in every plane.
+			let pair = |v: u64| v & 0xffff;
+			[pair(a) | pair(b) << 16 | pair(c) << 32 | pair(d) << 48; 2]
+		} else {
+			[a | b << 32, c | d << 32]
+		};
+		let mut limits = [0; N];
+		for (limits, half) in limits.as_chunks_mut::<8>().0.iter_mut().zip(halves) {
+			*limits = half.to_le_bytes();
+		}
+		limits
+	}
+
+	/// [`lanes`](Self::lanes) where every bS is under 4 (8-334 to 8-345). Each step stays within a
+	/// byte, so a vector register holds all 16 lines of a luma edge.
 	#[inline(always)]
 	fn weak<const N: usize, const CHROMA: bool>(&self, s: &[[u8; N]; 8], out: &mut [[u8; N]; 8]) {
-		let per = N / 4;
-		// tC0 by lane, and -1 where bS is 0, which filters nothing.
-		let mut tc0 = [0i16; N];
-		for (k, tc0) in tc0.iter_mut().enumerate() {
-			let b = self.bs[k / per];
-			*tc0 = self.tc[usize::from(b)] - 1;
-		}
+		let limits = self.limits::<N, CHROMA>();
 		let beta = self.beta;
 		let [_, s2, s1, s0, t0, t1, t2, _] = s;
 		let [_, _, o1, o0, u0, u1, _, _] = out;
 		for k in 0..N {
-			let (p2, p1, p0) = (i16::from(s2[k]), i16::from(s1[k]), i16::from(s0[k]));
-			let (q0, q1, q2) = (i16::from(t0[k]), i16::from(t1[k]), i16::from(t2[k]));
-			let tc0 = tc0[k];
-			let filter = (tc0 >= 0) & self.on(p1, p0, q0, q1);
-			let ap = !CHROMA & ((p2 - p0).abs() < beta);
-			let aq = !CHROMA & ((q2 - q0).abs() < beta);
-			let tc = if CHROMA {
-				tc0 + 1
-			} else {
-				tc0 + i16::from(ap) + i16::from(aq)
-			};
-			// A zero limit makes the update an identity, including for bS 0.
-			let tc = if filter { tc } else { 0 };
-			let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).max(-tc).min(tc);
-			o0[k] = (p0 + delta).clamp(0, 255) as u8;
-			u0[k] = (q0 - delta).clamp(0, 255) as u8;
+			let (p2, p1, p0) = (s2[k], s1[k], s0[k]);
+			let (q0, q1, q2) = (t0[k], t1[k], t2[k]);
+			// A zero limit makes each update an identity.
+			let limit = if self.on(p1, p0, q0, q1) { limits[k] } else { 0 };
+			let mut tc = limit;
 			if !CHROMA {
+				let tc0 = limit.saturating_sub(1);
+				let (ap, aq) = (p2.abs_diff(p0) < beta, q2.abs_diff(q0) < beta);
+				let tp = if ap { tc0 } else { 0 };
+				let tq = if aq { tc0 } else { 0 };
 				// Adding p1 after clipping a difference is equivalent to
 				// clipping the average itself about p1 (likewise for q1).
-				let avg = (p0 + q0 + 1) >> 1;
-				let tp = if filter & ap { tc0 } else { 0 };
-				let tq = if filter & aq { tc0 } else { 0 };
-				o1[k] = ((p2 + avg) >> 1).max(p1 - tp).min(p1 + tp) as u8;
-				u1[k] = ((q2 + avg) >> 1).max(q1 - tq).min(q1 + tq) as u8;
+				let middle = mean(p0, q0);
+				o1[k] = u8::midpoint(p2, middle)
+					.max(p1.saturating_sub(tp))
+					.min(p1.saturating_add(tp));
+				u1[k] = u8::midpoint(q2, middle)
+					.max(q1.saturating_sub(tq))
+					.min(q1.saturating_add(tq));
+				tc = if limit != 0 {
+					tc0 + u8::from(ap) + u8::from(aq)
+				} else {
+					0
+				};
 			}
+			// Before clipping, delta is (4 * (q0 - p0) + (p1 - q1) + 4) >> 3. Halving q0 - p0 apart,
+			// its odd bit carried into p1 - q1's mean, gives delta + BIAS in bytes. Sums past 255 are
+			// deltas past 94, which `tc` clips anyway.
+			const BIAS: u8 = 128 + 33;
+			let outer = mean(mean(p1, !q1), 3);
+			let delta = mean(!p0, q0).saturating_add(mean(outer, (p0 ^ q0) & 1));
+			let up = delta.saturating_sub(BIAS).min(tc);
+			let down = BIAS.saturating_sub(delta).min(tc);
+			o0[k] = p0.saturating_add(up).saturating_sub(down);
+			u0[k] = q0.saturating_sub(up).saturating_add(down);
 		}
 	}
 
 	/// [`lanes`](Self::lanes) where every bS is 4 (8-346 to 8-360).
 	#[inline(always)]
 	fn strong<const N: usize, const CHROMA: bool>(&self, s: &[[u8; N]; 8], out: &mut [[u8; N]; 8]) {
-		let (alpha, beta) = (self.alpha, self.beta);
+		let (alpha, beta) = (i16::from(self.alpha), i16::from(self.beta));
 		let near_bound = (alpha >> 2) + 2;
 		let [s3, s2, s1, s0, t0, t1, t2, t3] = s;
 		let [_, o2, o1, o0, u0, u1, u2, _] = out;
 		for k in 0..N {
 			let (p3, p2, p1, p0) = (i16::from(s3[k]), i16::from(s2[k]), i16::from(s1[k]), i16::from(s0[k]));
 			let (q0, q1, q2, q3) = (i16::from(t0[k]), i16::from(t1[k]), i16::from(t2[k]), i16::from(t3[k]));
-			let filter = self.on(p1, p0, q0, q1);
+			let filter = self.on(s1[k], s0[k], t0[k], t1[k]);
 			let near = (p0 - q0).abs() < near_bound;
 			let sp = !CHROMA & ((p2 - p0).abs() < beta) & near;
 			let sq = !CHROMA & ((q2 - q0).abs() < beta) & near;
@@ -405,29 +475,48 @@ impl Edge {
 	}
 }
 
+/// Takes the next `stride` samples off `rows` and returns the first `N`, for one bounds check a row.
+#[inline(always)]
+fn next_row<'a, const N: usize>(rows: &mut &'a [u8], stride: usize) -> &'a [u8; N] {
+	let row = rows.split_off(..stride).expect("a whole row");
+	row.first_chunk().expect("N samples")
+}
+
+/// [`next_row`] to write.
+#[inline(always)]
+fn next_row_mut<'a, const N: usize>(rows: &mut &'a mut [u8], stride: usize) -> &'a mut [u8; N] {
+	let row = rows.split_off_mut(..stride).expect("a whole row");
+	row.first_chunk_mut().expect("N samples")
+}
+
+/// The mean of two samples, rounded up.
+#[inline(always)]
+fn mean(a: u8, b: u8) -> u8 {
+	((u16::from(a) + u16::from(b) + 1) >> 1) as u8
+}
+
 /// Lines of 8 samples, one per lane, to and from the lanes' samples by position across the edge:
 /// a byte transpose, in NEON or SSE2 where the target has it (every aarch64 and x86_64 target),
 /// which the compiler cannot find on its own.
 mod transpose {
-	/// `lanes[i][k]` is byte `i` of `lines[k]`, its bytes little-endian.
+	/// `lanes[i][k]` is byte `i` of `line(k)`, its bytes little-endian. It asks for each line once, in
+	/// order: taking an array of them would spill it, and stall reloading pairs of its lines.
 	#[inline(always)]
-	pub fn to_lanes<const N: usize>(lines: &[u64; N]) -> [[u8; N]; 8] {
+	pub fn to_lanes<const N: usize>(line: impl FnMut(usize) -> u64) -> [[u8; N]; 8] {
 		#[cfg(any(
 			all(target_arch = "aarch64", target_feature = "neon"),
 			all(target_arch = "x86_64", target_feature = "sse2")
 		))]
-		{
-			if let Ok(lines) = <&[u64; 16]>::try_from(lines.as_slice()) {
-				// SAFETY: the target has the feature, by the `cfg` above.
-				let cols = unsafe { simd::sixteen(lines) };
-				return core::array::from_fn(|i| cols[i].as_slice().try_into().expect("N lanes"));
-			}
-			if let Ok(lines) = <&[u64; 8]>::try_from(lines.as_slice()) {
-				// SAFETY: as above.
-				let cols = unsafe { simd::eight(lines) };
-				return core::array::from_fn(|i| cols[i].to_le_bytes().as_slice().try_into().expect("N lanes"));
-			}
+		if N == 16 {
+			// SAFETY: the target has the feature, by the `cfg` above.
+			let cols = unsafe { simd::sixteen(line) };
+			return core::array::from_fn(|i| *cols[i].first_chunk().expect("16 lanes"));
+		} else if N == 8 {
+			// SAFETY: as above.
+			let cols = unsafe { simd::eight(line) };
+			return core::array::from_fn(|i| *cols[i].to_le_bytes().first_chunk().expect("8 lanes"));
 		}
+		let lines: [u64; N] = core::array::from_fn(line);
 		core::array::from_fn(|i| core::array::from_fn(|k| lines[k].to_le_bytes()[i]))
 	}
 
@@ -438,21 +527,35 @@ mod transpose {
 			all(target_arch = "aarch64", target_feature = "neon"),
 			all(target_arch = "x86_64", target_feature = "sse2")
 		))]
-		{
-			if N == 16 {
-				let cols: [[u8; 16]; 8] = core::array::from_fn(|i| lanes[i].as_slice().try_into().expect("16 lanes"));
-				// SAFETY: as above.
-				let lines = unsafe { simd::sixteen_back(&cols) };
-				return lines.as_slice().try_into().expect("N lines");
-			}
-			if N == 8 {
-				let cols: [u64; 8] =
-					core::array::from_fn(|i| u64::from_le_bytes(lanes[i].as_slice().try_into().expect("8 lanes")));
-				// SAFETY: as above.
-				return unsafe { simd::eight(&cols) }.as_slice().try_into().expect("N lines");
-			}
+		if N == 16 {
+			let cols: [[u8; 16]; 8] = core::array::from_fn(|i| *lanes[i].first_chunk().expect("16 lanes"));
+			// SAFETY: as above.
+			let lines = unsafe { simd::sixteen_back(&cols) };
+			return *lines.first_chunk().expect("N lines");
 		}
 		core::array::from_fn(|k| u64::from_le_bytes(core::array::from_fn(|i| lanes[i][k])))
+	}
+
+	/// Eight lanes of `a`, each followed by `b`'s, the first in the first word's low byte.
+	#[inline(always)]
+	pub fn interleave(a: [u8; 8], b: [u8; 8]) -> [u64; 2] {
+		#[cfg(any(
+			all(target_arch = "aarch64", target_feature = "neon"),
+			all(target_arch = "x86_64", target_feature = "sse2")
+		))]
+		// SAFETY: the target has the feature, by the `cfg`.
+		unsafe {
+			simd::interleave(u64::from_le_bytes(a), u64::from_le_bytes(b))
+		}
+		#[cfg(not(any(
+			all(target_arch = "aarch64", target_feature = "neon"),
+			all(target_arch = "x86_64", target_feature = "sse2")
+		)))]
+		core::array::from_fn(|half| {
+			u64::from_le_bytes(core::array::from_fn(
+				|i| if i % 2 == 0 { a } else { b }[4 * half + i / 2],
+			))
+		})
 	}
 
 	#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -509,11 +612,18 @@ mod transpose {
 			vcombine_u8(vcreate_u8(lo), vcreate_u8(hi))
 		}
 
+		#[inline]
+		#[target_feature(enable = "neon")]
+		pub fn interleave(a: u64, b: u64) -> [u64; 2] {
+			halves(vzip1q_u8(join(a, 0), join(b, 0)))
+		}
+
 		/// Sixteen lines to eight columns of 16.
 		#[inline]
 		#[target_feature(enable = "neon")]
-		pub fn sixteen(lines: &[u64; 16]) -> [[u8; 16]; 8] {
-			let cols = transpose(core::array::from_fn(|k| join(lines[k], lines[k + 8])));
+		pub fn sixteen(mut line: impl FnMut(usize) -> u64) -> [[u8; 16]; 8] {
+			let top: [uint8x8_t; 8] = core::array::from_fn(|k| vcreate_u8(line(k)));
+			let cols = transpose(core::array::from_fn(|k| vcombine_u8(top[k], vcreate_u8(line(k + 8)))));
 			cols.map(|c| {
 				let [lo, hi] = halves(c);
 				let mut out = [0u8; 16];
@@ -533,11 +643,11 @@ mod transpose {
 			core::array::from_fn(|k| rows[k % 8][k / 8])
 		}
 
-		/// Eight lines of 8 to eight columns of 8, or back.
+		/// Eight lines of 8 to eight columns of 8.
 		#[inline]
 		#[target_feature(enable = "neon")]
-		pub fn eight(lines: &[u64; 8]) -> [u64; 8] {
-			transpose(core::array::from_fn(|k| join(lines[k], 0))).map(|c| halves(c)[0])
+		pub fn eight(mut line: impl FnMut(usize) -> u64) -> [u64; 8] {
+			transpose(core::array::from_fn(|k| join(line(k), 0))).map(|c| halves(c)[0])
 		}
 	}
 
@@ -545,11 +655,11 @@ mod transpose {
 	mod simd {
 		use core::arch::x86_64::*;
 
-		/// Transposes eight rows of 8 bytes, held in the low halves of `r`, into eight columns in
-		/// the low halves of the result; `hi` takes the rows from the high halves instead.
+		/// Transposes eight rows of 8 bytes, held in the low halves of `r`, into eight columns, two a
+		/// register; `hi` takes the rows from the high halves instead.
 		#[inline]
 		#[target_feature(enable = "sse2")]
-		fn transpose(r: [__m128i; 8], hi: bool) -> [__m128i; 8] {
+		fn transpose(r: [__m128i; 8], hi: bool) -> [__m128i; 4] {
 			let bytes = |a, b| {
 				if hi {
 					_mm_unpackhi_epi8(a, b)
@@ -570,30 +680,21 @@ mod transpose {
 				_mm_unpacklo_epi16(b[2], b[3]),
 				_mm_unpackhi_epi16(b[2], b[3]),
 			];
-			// Two columns of eight in each.
-			let d = [
+			[
 				_mm_unpacklo_epi32(w[0], w[2]),
 				_mm_unpackhi_epi32(w[0], w[2]),
 				_mm_unpacklo_epi32(w[1], w[3]),
 				_mm_unpackhi_epi32(w[1], w[3]),
-			];
-			let zero = _mm_setzero_si128();
-			[
-				d[0],
-				_mm_unpackhi_epi64(d[0], zero),
-				d[1],
-				_mm_unpackhi_epi64(d[1], zero),
-				d[2],
-				_mm_unpackhi_epi64(d[2], zero),
-				d[3],
-				_mm_unpackhi_epi64(d[3], zero),
 			]
 		}
 
 		#[inline]
 		#[target_feature(enable = "sse2")]
-		fn low(v: __m128i) -> u64 {
-			_mm_cvtsi128_si64(v) as u64
+		fn halves(v: __m128i) -> [u64; 2] {
+			[
+				_mm_cvtsi128_si64(v) as u64,
+				_mm_cvtsi128_si64(_mm_unpackhi_epi64(v, v)) as u64,
+			]
 		}
 
 		#[inline]
@@ -602,17 +703,27 @@ mod transpose {
 			_mm_set_epi64x(hi as i64, lo as i64)
 		}
 
+		#[inline]
+		#[target_feature(enable = "sse2")]
+		pub fn interleave(a: u64, b: u64) -> [u64; 2] {
+			halves(_mm_unpacklo_epi8(join(a, 0), join(b, 0)))
+		}
+
 		/// Sixteen lines to eight columns of 16.
 		#[inline]
 		#[target_feature(enable = "sse2")]
-		pub fn sixteen(lines: &[u64; 16]) -> [[u8; 16]; 8] {
-			let top = transpose(core::array::from_fn(|k| join(lines[k], 0)), false);
-			let bottom = transpose(core::array::from_fn(|k| join(lines[k + 8], 0)), false);
+		pub fn sixteen(mut line: impl FnMut(usize) -> u64) -> [[u8; 16]; 8] {
+			let top = transpose(core::array::from_fn(|k| join(line(k), 0)), false);
+			let bottom = transpose(core::array::from_fn(|k| join(line(k + 8), 0)), false);
 			core::array::from_fn(|i| {
-				let mut out = [0u8; 16];
-				out[..8].copy_from_slice(&low(top[i]).to_le_bytes());
-				out[8..].copy_from_slice(&low(bottom[i]).to_le_bytes());
-				out
+				let (top, bottom) = (top[i / 2], bottom[i / 2]);
+				let column = if i % 2 == 0 {
+					_mm_unpacklo_epi64(top, bottom)
+				} else {
+					_mm_unpackhi_epi64(top, bottom)
+				};
+				let [lo, hi] = halves(column);
+				(u128::from(lo) | u128::from(hi) << 64).to_le_bytes()
 			})
 		}
 
@@ -622,16 +733,25 @@ mod transpose {
 		pub fn sixteen_back(cols: &[[u8; 16]; 8]) -> [u64; 16] {
 			let half = |c: &[u8; 16], h: usize| u64::from_le_bytes(c[8 * h..8 * h + 8].try_into().expect("8 bytes"));
 			let regs: [__m128i; 8] = core::array::from_fn(|i| join(half(&cols[i], 0), half(&cols[i], 1)));
-			let top = transpose(regs, false);
-			let bottom = transpose(regs, true);
-			core::array::from_fn(|k| if k < 8 { low(top[k]) } else { low(bottom[k - 8]) })
+			let (top, bottom) = (transpose(regs, false), transpose(regs, true));
+			let mut lines = [0; 16];
+			for i in 0..4 {
+				[lines[2 * i], lines[2 * i + 1]] = halves(top[i]);
+				[lines[2 * i + 8], lines[2 * i + 9]] = halves(bottom[i]);
+			}
+			lines
 		}
 
-		/// Eight lines of 8 to eight columns of 8, or back.
+		/// Eight lines of 8 to eight columns of 8.
 		#[inline]
 		#[target_feature(enable = "sse2")]
-		pub fn eight(lines: &[u64; 8]) -> [u64; 8] {
-			transpose(core::array::from_fn(|k| join(lines[k], 0)), false).map(|v| low(v))
+		pub fn eight(mut line: impl FnMut(usize) -> u64) -> [u64; 8] {
+			let pairs = transpose(core::array::from_fn(|k| join(line(k), 0)), false);
+			let mut columns = [0; 8];
+			for i in 0..4 {
+				[columns[2 * i], columns[2 * i + 1]] = halves(pairs[i]);
+			}
+			columns
 		}
 	}
 }
