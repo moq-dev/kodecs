@@ -6,25 +6,27 @@ sections and PES, recovers PCR timing and schedules output on a T-STD grid.
 
 ## Reading a stream
 
-Feed [`Demux`] one chunk at a time with its monotonic arrival and optional
+Feed [`demux::Demux`] one chunk at a time with its monotonic arrival and optional
 sender wall time. Drain whole packets before discarding the consumed prefix.
 If the packet size is unknown, collect the opening bytes in a scratch buffer
-and call [`Framer::probe`] as more arrive. It discards leading junk, returns
+and call [`packet::Framer::probe`] as more arrive. It discards leading junk, returns
 `Ok(true)` for 188-byte framing and rejects 192- and 204-byte framing.
 If it still returns `Ok(false)` at end of input, call it once more with
 `eof = true` so two sync bytes can establish the packet size on short streams.
 
 ```rust
-use kodecs_mpegts::{Arrival, Demux, NULL_PACKET, pcr_packet};
+use kodecs_mpegts::Pid;
+use kodecs_mpegts::demux::Demux;
+use kodecs_mpegts::write::{NULL_PACKET, adaptation_packet};
 use std::time::Instant;
 
 let mut demux = Demux::default();
-let time = Arrival { arrival: Instant::now(), sent: None };
-let bytes = [pcr_packet(42, 27_000_000)?, NULL_PACKET.to_vec()].concat();
+let clock = Pid::new(0x100)?;
+let bytes = [adaptation_packet(clock, Some(27_000_000)), NULL_PACKET].concat();
 for chunk in bytes.chunks(100) {
-    demux.push(chunk, time);
+    demux.push(chunk, Instant::now().into());
     while let Some(packet) = demux.next() {
-        assert_eq!(packet.pcrs[&42].raw, 27_000_000);
+        assert_eq!(packet.pcrs[&clock].raw, 27_000_000);
     }
     demux.drain();
 }
@@ -32,8 +34,8 @@ demux.finish();
 # Ok::<(), kodecs_mpegts::Error>(())
 ```
 
-Use one shared [`Staging`] budget per program for [`Header`], [`Pes`] and
-[`Sections`]. A [`video::Assembly`] takes ownership of PES reservations.
+Use one shared [`pes::Staging`] budget per program for [`pes::Header`],
+[`pes::Pes`] and [`pes::Sections`]. A [`video::Assembly`] takes ownership of PES reservations.
 Time one access unit at a time with [`video::Clock`], supplying retained
 parameter sets when `bootstrap` requests them and calling `commit` after
 accepting the picture. Explicit PTS values use 90 kHz ticks. PCR samples use
@@ -42,13 +44,13 @@ accepting the picture. Explicit PTS values use 90 kHz ticks. PCR samples use
 ## Writing a stream
 
 Build program tables with [`psi`] and packetize sections and PES before
-queueing them on a [`Schedule`]. Use `Schedule<()>` when no delivery data
-is needed. Otherwise call [`Schedule::complete`] for each item carried by the
+queueing them on a [`schedule::Schedule`]. Use `Schedule<()>` when no delivery data
+is needed. Otherwise call [`schedule::Schedule::complete`] for each item carried by the
 next unit. [`schedule::Slot::layout`] returns each batch at the packet count
 through which its bytes have gone out, including clock and padding packets.
-Assign continuity counters with [`number`] in that final wire order.
+Assign continuity counters with [`write::number`] in that final wire order.
 
-A schedule counts time from [`Schedule::origin`] before the media's zero, so
+A schedule counts time from [`schedule::Schedule::origin`] before the media's zero, so
 frames decoding up to [`schedule::LEAD`] before it still go out in time. Add the
 origin to every media time queued, and convert each slot's PCR back with
-[`Schedule::on_wire`] before writing the clock packet.
+[`schedule::Schedule::on_wire`] before writing the clock packet.

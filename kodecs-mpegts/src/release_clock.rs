@@ -9,12 +9,14 @@ use super::error::unsupported;
 use super::mux_rate::PCR_WRAP;
 use super::psi::{self, Pmt};
 use crate::Error;
-use crate::{PCR_OFFSET, STAGING_BYTES_MAX, Sample, TICKS_PER_MICRO, locate, splice};
-use crate::{PatReader, SectionReassembler, adaptation_valid, discontinuity_indicator, pcr};
+use crate::clock::{PCR_OFFSET, Sample, TICKS_PER_MICRO, locate, splice};
+use crate::packet::{PatReader, SectionReassembler, adaptation_valid, discontinuity_indicator, pcr};
+use crate::pes::STAGING_BYTES_MAX;
 use std::time::Duration;
 
-/// A contiguous sequence of aligned packets from a single read.
-pub struct Input {
+/// A contiguous sequence of aligned packets from a single read, with what its caller attached.
+#[non_exhaustive]
+pub struct Input<T = ()> {
 	/// Whole 188-byte transport packets.
 	pub payload: bytes::Bytes,
 	/// Whether the first packet starts a random access point.
@@ -25,17 +27,36 @@ pub struct Input {
 	pub read: Instant,
 	/// True if the preceding packets were lost.
 	pub after_loss: bool,
+	/// Returned with the first run cut from this read.
+	pub attached: T,
 }
 
-#[derive(Default)]
+impl<T> Input<T> {
+	/// `payload`, whole packets that arrived at `arrived` and were read then, following on from
+	/// the read before with no random access point.
+	pub fn new(payload: bytes::Bytes, arrived: Instant, attached: T) -> Self {
+		Self {
+			payload,
+			keyframe: false,
+			arrived,
+			read: arrived,
+			after_loss: false,
+			attached,
+		}
+	}
+}
+
 /// Recover timed runs of packets using a declared or discovered PCR PID.
-pub struct Clock {
-	declared: Option<u16>,
+///
+/// A read is cut into runs at its PCRs, and what the caller attached to it comes back with the
+/// first ([`Timed::attached`]).
+pub struct Clock<T = ()> {
+	declared: Option<Pid>,
 	program: Option<u16>,
 	pat: PatReader,
 	pmt: SectionReassembler,
 	association: Option<psi::Association>,
-	pmt_pcr_pid: Option<u16>,
+	pmt_pcr_pid: Option<Pid>,
 	// A read may start after its PAT and PMT. Keep its opening packets until the next PMT
 	// names the PID, then use the PCRs already in those packets to recover their timing.
 	probed: u64,
@@ -47,18 +68,44 @@ pub struct Clock {
 	after_loss: bool,
 	// The samples straddle the pending runs, except at a loss, a restart, or EOF.
 	samples: VecDeque<Sample>,
-	last: Option<(u16, u64, Sample)>,
+	last: Option<(Pid, u64, Sample)>,
 	last_micros: Option<u64>,
-	pending: VecDeque<(u64, Timed)>,
-	ready: VecDeque<Timed>,
+	pending: VecDeque<(u64, Timed<T>)>,
+	ready: VecDeque<Timed<T>>,
 	pending_bytes: u64,
-	input: VecDeque<Cursor>,
-	/// Number of clock restarts since the first sample.
-	pub restarts: u64,
+	input: VecDeque<Cursor<T>>,
+	restarts: u64,
+}
+
+impl<T> Default for Clock<T> {
+	fn default() -> Self {
+		Self {
+			declared: None,
+			program: None,
+			pat: PatReader::default(),
+			pmt: SectionReassembler::default(),
+			association: None,
+			pmt_pcr_pid: None,
+			probed: 0,
+			probe_loss: false,
+			offset: 0,
+			pending_break: false,
+			after_loss: false,
+			samples: VecDeque::new(),
+			last: None,
+			last_micros: None,
+			pending: VecDeque::new(),
+			ready: VecDeque::new(),
+			pending_bytes: 0,
+			input: VecDeque::new(),
+			restarts: 0,
+		}
+	}
 }
 
 /// One contiguous run of packets on the recovered clock.
-pub struct Timed {
+#[non_exhaustive]
+pub struct Timed<T = ()> {
 	/// Whole transport packets in original order.
 	pub payload: bytes::Bytes,
 	/// Whether this run starts at a random access point.
@@ -76,11 +123,18 @@ pub struct Timed {
 	/// Whether a second advancing PCR sample was unavailable.
 	pub provisional: bool,
 	/// The PID of the PCR that opens the run, or before any, the one the tables name.
-	pub pcr_pid: Option<u16>,
+	pub pcr_pid: Option<Pid>,
+	/// What the caller attached to the read this run opens ([`Input::attached`]), or `None` for a
+	/// later run of the same read.
+	pub attached: Option<T>,
 }
 
-struct Cursor {
-	frame: Input,
+struct Cursor<T> {
+	payload: bytes::Bytes,
+	keyframe: bool,
+	arrived: Instant,
+	read: Instant,
+	attached: Option<T>,
 	from: usize,
 	cursor: usize,
 	after_loss: bool,
@@ -90,15 +144,31 @@ struct Cursor {
 	clippy::arithmetic_side_effects,
 	reason = "only whole packets enter the byte cursor, pending runs partition that input and PCR differences are modulo 42 bits"
 )]
-impl Clock {
+impl<T> Clock<T> {
 	/// Whether all queued and partially timed runs have been drained.
 	pub fn is_empty(&self) -> bool {
 		self.input.is_empty() && self.pending.is_empty() && self.ready.is_empty()
 	}
 
+	/// Clock restarts since the first sample.
+	pub fn restarts(&self) -> u64 {
+		self.restarts
+	}
+
+	/// The packets of every run on hand, in order, with the time of those the clock has placed.
+	pub fn held(&self) -> impl Iterator<Item = (Option<Duration>, &[u8])> {
+		let ready = self.ready.iter().map(|run| (Some(run.timestamp), &run.payload[..]));
+		let pending = self.pending.iter().map(|(_, run)| (None, &run.payload[..]));
+		let input = self
+			.input
+			.iter()
+			.map(|input| (None, input.payload.get(input.from..).unwrap_or_default()));
+		ready.chain(pending).chain(input)
+	}
+
 	/// Select a PCR PID explicitly, or follow the specified program in the tables.
-	pub fn declare(&mut self, pid: Option<u16>, program: Option<u16>) -> crate::Result<()> {
-		if pid.is_some_and(|pid| pid == 0 || pid >= 0x1fff) {
+	pub fn declare(&mut self, pid: Option<Pid>, program: Option<u16>) -> crate::Result<()> {
+		if pid.is_some_and(|pid| pid == Pid::PAT || pid == Pid::NULL) {
 			return Err(unsupported!("invalid MPEG-TS PCR PID"));
 		}
 		if self.declared != pid || self.program != program {
@@ -112,13 +182,13 @@ impl Clock {
 		Ok(())
 	}
 
-	fn pid(&self) -> Option<u16> {
+	fn pid(&self) -> Option<Pid> {
 		self.declared.or(self.pmt_pcr_pid)
 	}
 
 	/// Queue an aligned read. Drain available runs with [`Self::next`] before the next read.
-	pub fn push(&mut self, frame: Input) -> crate::Result<()> {
-		let (packets, rest) = frame.payload.as_chunks::<{ crate::PACKET_SIZE }>();
+	pub fn push(&mut self, frame: Input<T>) -> crate::Result<()> {
+		let (packets, rest) = frame.payload.as_chunks::<{ crate::packet::PACKET_SIZE }>();
 		if packets.is_empty() || !rest.is_empty() || packets.iter().any(|packet| packet[0] != 0x47) {
 			return Err(Error::InvalidObject);
 		}
@@ -126,13 +196,13 @@ impl Clock {
 			for packet in packets {
 				// All inputs contain at least one packet. Limit the byte span so read
 				// granularity cannot change whether an otherwise valid stream fits.
-				self.probed += crate::PACKET_SIZE as u64;
+				self.probed += crate::packet::PACKET_SIZE as u64;
 				if self.probed.saturating_sub(self.offset) > STAGING_BYTES_MAX as u64 {
 					return Err(Error::MissingClock {
 						when: "the MPEG-TS probe budget was exhausted",
 					});
 				}
-				self.tables(packet_pid(packet), packet);
+				self.tables(Pid::of(packet), packet);
 				if self.pid().is_some() {
 					break;
 				}
@@ -141,7 +211,11 @@ impl Clock {
 		let probe_loss = std::mem::take(&mut self.probe_loss);
 		let after_loss = frame.after_loss;
 		self.input.push_back(Cursor {
-			frame,
+			payload: frame.payload,
+			keyframe: frame.keyframe,
+			arrived: frame.arrived,
+			read: frame.read,
+			attached: Some(frame.attached),
 			from: 0,
 			cursor: 0,
 			after_loss: after_loss || probe_loss,
@@ -167,7 +241,7 @@ impl Clock {
 	}
 
 	/// Return one run. Immediate mode can release runs before a second PCR arrives.
-	pub fn next(&mut self, immediate: bool) -> crate::Result<Option<Timed>> {
+	pub fn next(&mut self, immediate: bool) -> crate::Result<Option<Timed<T>>> {
 		loop {
 			if let Some(ready) = self.ready.pop_front() {
 				return Ok(Some(ready));
@@ -181,20 +255,19 @@ impl Clock {
 			if std::mem::take(&mut input.after_loss) {
 				self.gap()?;
 			}
-			while input.cursor < input.frame.payload.len() {
-				let to = input.cursor + crate::PACKET_SIZE;
+			while input.cursor < input.payload.len() {
+				let to = input.cursor + crate::packet::PACKET_SIZE;
 				let packet = input
-					.frame
 					.payload
 					.get(input.cursor..)
-					.and_then(|tail| tail.first_chunk::<{ crate::PACKET_SIZE }>())
+					.and_then(|tail| tail.first_chunk::<{ crate::packet::PACKET_SIZE }>())
 					.ok_or(Error::InvalidObject)?;
-				let pid = packet_pid(packet);
+				let pid = Pid::of(packet);
 				let at = self.offset;
 				if at >= self.probed {
 					self.tables(pid, packet);
 				}
-				self.offset += crate::PACKET_SIZE as u64;
+				self.offset += crate::packet::PACKET_SIZE as u64;
 				if self.pid() == Some(pid) && packet[1] & 0x80 == 0 && adaptation_valid(packet) {
 					self.pending_break |= discontinuity_indicator(packet);
 					if let Some(raw) = pcr(packet) {
@@ -209,7 +282,7 @@ impl Clock {
 				}
 				input.cursor = to;
 			}
-			if input.cursor < input.frame.payload.len() {
+			if input.cursor < input.payload.len() {
 				self.input.push_front(input);
 			} else {
 				self.enqueue(&mut input, self.offset)?;
@@ -247,7 +320,7 @@ impl Clock {
 	}
 
 	/// The opening packet run's provisional time if the next sample has yet to arrive.
-	pub fn estimate(&self) -> crate::Result<Option<(Duration, &Timed)>> {
+	pub fn estimate(&self) -> crate::Result<Option<(Duration, &Timed<T>)>> {
 		// A sample from before missing packets says nothing about their successor's rate.
 		if self.samples.is_empty() {
 			return Ok(None);
@@ -278,14 +351,14 @@ impl Clock {
 		Ok(())
 	}
 
-	fn enqueue(&mut self, input: &mut Cursor, end: u64) -> crate::Result<()> {
+	fn enqueue(&mut self, input: &mut Cursor<T>, end: u64) -> crate::Result<()> {
 		if input.from == input.cursor {
 			return Ok(());
 		}
-		let payload = input.frame.payload.slice(input.from..input.cursor);
+		let payload = input.payload.slice(input.from..input.cursor);
 		let at = end - payload.len() as u64;
 		// A small slice must not pin a large input buffer.
-		let payload = if payload.len() < input.frame.payload.len() / 2 {
+		let payload = if payload.len() < input.payload.len() / 2 {
 			bytes::Bytes::copy_from_slice(&payload)
 		} else {
 			payload
@@ -298,21 +371,22 @@ impl Clock {
 			at,
 			Timed {
 				payload,
-				keyframe: input.from == 0 && input.frame.keyframe,
+				keyframe: input.from == 0 && input.keyframe,
 				timestamp: Duration::ZERO,
-				arrived: input.frame.arrived,
-				read: input.frame.read,
+				arrived: input.arrived,
+				read: input.read,
 				restart: self.restarts,
 				after_loss: std::mem::take(&mut self.after_loss),
 				provisional: false,
 				pcr_pid: self.last.map(|(pid, ..)| pid).or(self.pid()),
+				attached: input.attached.take(),
 			},
 		));
 		input.from = input.cursor;
 		Ok(())
 	}
 
-	fn sample(&mut self, pid: u16, raw: u64, at: u64) -> crate::Result<()> {
+	fn sample(&mut self, pid: Pid, raw: u64, at: u64) -> crate::Result<()> {
 		let flagged = std::mem::take(&mut self.pending_break);
 		let mut ticks = raw;
 		if let Some((last_pid, last_raw, last)) = self.last {
@@ -398,7 +472,7 @@ impl Clock {
 		Ok(())
 	}
 
-	fn tables(&mut self, pid: u16, packet: &[u8; crate::PACKET_SIZE]) {
+	fn tables(&mut self, pid: Pid, packet: &[u8; crate::packet::PACKET_SIZE]) {
 		if self.declared.is_some() {
 			return;
 		}
@@ -414,7 +488,7 @@ impl Clock {
 				}
 			}
 		} else if let Some(program) = &self.association
-			&& pid == program.pmt_pid.as_u16()
+			&& pid == program.pmt_pid
 		{
 			let mut sections = Vec::new();
 			self.pmt.push(packet, &mut sections);
@@ -424,15 +498,11 @@ impl Clock {
 					&& let Some(pmt) = Pmt::parse(&section)
 					&& pmt.program_number == program.program_number
 				{
-					self.pmt_pcr_pid = pmt.pcr_pid.map(|pid| pid.as_u16());
+					self.pmt_pcr_pid = pmt.pcr_pid;
 				}
 			}
 		}
 	}
-}
-
-fn packet_pid(packet: &[u8; crate::PACKET_SIZE]) -> u16 {
-	u16::from_be_bytes([packet[1] & 0x1f, packet[2]])
 }
 
 #[cfg(test)]

@@ -22,11 +22,8 @@ impl Timestamp {
 		}
 	}
 	/// Presentation time in whole microseconds, rounded down.
-	#[expect(
-		clippy::arithmetic_side_effects,
-		reason = "u64 timestamp units scaled to microseconds fit u128 and the timescale is fixed"
-	)]
-	pub fn micros(self) -> u128 {
+	#[cfg(test)]
+	pub(crate) fn micros(self) -> u128 {
 		let (value, scale) = self.parts();
 		u128::from(value) * 1_000_000 / u128::from(scale)
 	}

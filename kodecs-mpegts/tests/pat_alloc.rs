@@ -6,9 +6,12 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::Instant;
 
+use kodecs_mpegts::clock::PCR_HZ;
+use kodecs_mpegts::demux::Demux;
+use kodecs_mpegts::packet::{PACKET_SIZE, Pid};
 use kodecs_mpegts::release_clock::{Clock, Input};
 use kodecs_mpegts::step::{Routes, Steps, Verdict};
-use kodecs_mpegts::{Demux, NULL_PACKET, PACKET_SIZE, PCR_HZ, pcr_packet, psi, section_packets};
+use kodecs_mpegts::write::{NULL_PACKET, adaptation_packet, section_packets};
 
 thread_local! {
 	/// Bytes allocated by this thread. `const`, so the allocator reads it without allocating.
@@ -36,16 +39,25 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 const CLOCK: u16 = 0x1ff;
+
+fn clock_pid() -> Pid {
+	Pid::new(CLOCK).unwrap()
+}
+
 /// The packets measured once a table is in force.
 const PACKETS: usize = 64;
 
 /// Section `number` of a 256-section PAT holding `entries` network PIDs.
 fn section(number: u8, entries: usize) -> Vec<u8> {
 	let length = 9 + 4 * entries;
-	let mut section = vec![psi::PAT_TABLE_ID, 0xb0 | (length >> 8) as u8, length as u8];
+	let mut section = vec![0x00, 0xb0 | (length >> 8) as u8, length as u8];
 	section.extend_from_slice(&[0, 1, 0xc1, number, 255]);
 	section.extend([0, 0, 0xe0, 0x10].repeat(entries));
-	section.extend_from_slice(&psi::CRC.checksum(&section).to_be_bytes());
+	section.extend_from_slice(
+		&crc::Crc::<u32>::new(&crc::CRC_32_MPEG_2)
+			.checksum(&section)
+			.to_be_bytes(),
+	);
 	section
 }
 
@@ -63,7 +75,7 @@ fn streams(entries: usize) -> (Vec<u8>, Vec<u8>) {
 	let mut opening = Vec::new();
 	for number in 0..=255 {
 		let entries = if number == 255 { 0 } else { entries };
-		section_packets(&mut opening, 0, &section(number, entries), false).unwrap();
+		section_packets(&mut opening, Pid::PAT, &section(number, entries), false).unwrap();
 	}
 	renumber(&mut opening, &mut cc);
 	let mut packet = vec![0x47, 0x40, 0, 0x10, 0];
@@ -85,15 +97,8 @@ fn allocated(f: impl FnOnce()) -> usize {
 fn import(demux: &mut Demux, steps: &mut Steps, ts: &[u8]) {
 	demux.push(ts, Instant::now().into());
 	let listed = HashMap::new();
-	let routes = Routes {
-		pcr_pid: Some(CLOCK),
-		timed: &|_| false,
-		now: None,
-		identity: None,
-		pmt: None,
-		program: None,
-		listed: &listed,
-	};
+	let mut routes = Routes::new(&listed, &|_| false);
+	routes.pcr_pid = Some(clock_pid());
 	loop {
 		match steps.judge(demux, &routes) {
 			Verdict::Route => {
@@ -133,9 +138,9 @@ fn reading_ahead_costs_what_its_packets_hold() {
 		for (at, packet) in repeats.as_chunks::<PACKET_SIZE>().0.iter().enumerate() {
 			// The clock steps back alone, and a second later no stream has stepped with it.
 			let clock = PCR_HZ * 10 * (PACKETS - at) as u64;
-			ts.extend(pcr_packet(CLOCK, clock).unwrap());
+			ts.extend(adaptation_packet(clock_pid(), Some(clock)));
 			ts.extend_from_slice(packet);
-			ts.extend(pcr_packet(CLOCK, clock + PCR_HZ).unwrap());
+			ts.extend(adaptation_packet(clock_pid(), Some(clock + PCR_HZ)));
 		}
 		let (mut demux, mut steps) = (Demux::new(false), Steps::default());
 		import(&mut demux, &mut steps, &opening);
@@ -143,7 +148,7 @@ fn reading_ahead_costs_what_its_packets_hold() {
 		import(
 			&mut demux,
 			&mut steps,
-			&pcr_packet(CLOCK, PCR_HZ * 10 * (PACKETS + 1) as u64).unwrap(),
+			&adaptation_packet(clock_pid(), Some(PCR_HZ * 10 * (PACKETS + 1) as u64)),
 		);
 		allocated(|| import(&mut demux, &mut steps, &ts))
 	});
@@ -151,16 +156,10 @@ fn reading_ahead_costs_what_its_packets_hold() {
 
 #[test]
 fn the_release_clock_costs_what_its_packets_hold() {
-	let input = |payload: Vec<u8>| Input {
-		payload: payload.into(),
-		keyframe: false,
-		arrived: Instant::now(),
-		read: Instant::now(),
-		after_loss: false,
-	};
+	let input = |payload: Vec<u8>| Input::new(payload.into(), Instant::now(), ());
 	assert_independent(|entries| {
 		let (opening, repeats) = streams(entries);
-		let mut clock = Clock::default();
+		let mut clock = Clock::<()>::default();
 		clock.push(input(opening)).unwrap();
 		clock.push(input(repeats.clone())).unwrap();
 		let repeats = input([repeats, NULL_PACKET.to_vec()].concat());

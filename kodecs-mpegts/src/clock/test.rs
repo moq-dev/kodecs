@@ -1,25 +1,26 @@
+use crate::packet::Pid;
 use std::time::Duration;
 #[test]
 fn liveness_steps_over_a_corrupt_pcr_and_the_wrap() {
 	const MS: u64 = 27_000;
 	let mut liveness = super::Liveness::default();
-	liveness.register(0x100);
+	liveness.register(Pid(0x100));
 	let mut pcr = super::super::mux_rate::PCR_WRAP - 100 * MS;
 	for _ in 0..10 {
 		liveness.pcr(pcr);
 		pcr = (pcr + 40 * MS) % super::super::mux_rate::PCR_WRAP;
 	}
-	assert_eq!(liveness.stream(0x100), (0, Some(Duration::from_millis(360))));
+	assert_eq!(liveness.stream(Pid(0x100)), (0, Some(Duration::from_millis(360))));
 
 	// A PCR hours ahead, then the clock carrying on where it was: neither step counts.
 	liveness.pcr(pcr + 23_861_000 * MS);
 	liveness.pcr(pcr);
-	assert_eq!(liveness.stream(0x100).1, Some(Duration::from_millis(360)));
+	assert_eq!(liveness.stream(Pid(0x100)).1, Some(Duration::from_millis(360)));
 
 	liveness.pcr(pcr + 40 * MS);
-	liveness.delivered(0x100, 3);
+	liveness.delivered(Pid(0x100), 3);
 	liveness.pcr(pcr + 80 * MS);
-	assert_eq!(liveness.stream(0x100), (3, Some(Duration::from_millis(40))));
+	assert_eq!(liveness.stream(Pid(0x100)), (3, Some(Duration::from_millis(40))));
 }
 
 /// A PTS read before the broadcast clock's zero leaves the unwrap history as it was, so the

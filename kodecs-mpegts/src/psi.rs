@@ -12,10 +12,10 @@ use std::sync::Arc;
 use crate::Pid;
 
 use super::error::{Context, Result, ensure, ensure_supported, unsupported};
-use crate::Descriptor;
+use crate::descriptor::Descriptor;
 
 /// The checksum closing every long-form section.
-pub const CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_MPEG_2);
+pub(crate) const CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_MPEG_2);
 
 /// Whether a section's trailing CRC-32/MPEG-2 matches the bytes before it.
 pub fn crc_ok(section: &[u8]) -> bool {
@@ -23,7 +23,7 @@ pub fn crc_ok(section: &[u8]) -> bool {
 }
 
 /// Encode the exporter's single-program PAT independently of TS packet boundaries.
-pub fn encode_pat(pat: &Pat, version: crate::VersionNumber) -> Result<bytes::Bytes> {
+pub fn encode_pat(pat: &Pat, version: crate::packet::VersionNumber) -> Result<bytes::Bytes> {
 	let mut section = vec![PAT_TABLE_ID, 0xb0, 0];
 	section.extend_from_slice(&pat.transport_stream_id.to_be_bytes());
 	section.extend_from_slice(&[0xc1 | (version.as_u8() << 1), 0, 0]);
@@ -35,11 +35,11 @@ pub fn encode_pat(pat: &Pat, version: crate::VersionNumber) -> Result<bytes::Byt
 }
 
 /// Encode a PMT at `version`, rejecting descriptor or table lengths that MPEG-TS cannot represent.
-pub fn encode_pmt(pmt: &Pmt, version: crate::VersionNumber) -> Result<bytes::Bytes> {
+pub fn encode_pmt(pmt: &Pmt, version: crate::packet::VersionNumber) -> Result<bytes::Bytes> {
 	let mut section = vec![PMT_TABLE_ID, 0xb0, 0];
 	section.extend_from_slice(&pmt.program_number.to_be_bytes());
 	section.extend_from_slice(&[0xc1 | (version.as_u8() << 1), 0, 0]);
-	section.extend_from_slice(&(0xe000 | pmt.pcr_pid.map_or(0x1fff, |pid| pid.as_u16())).to_be_bytes());
+	section.extend_from_slice(&(0xe000 | pmt.pcr_pid.unwrap_or(Pid::NULL).as_u16()).to_be_bytes());
 	encode_descriptors(&mut section, &pmt.program_info)?;
 	for stream in &pmt.streams {
 		section.push(stream.stream_type);
@@ -119,7 +119,8 @@ impl<'a> Header<'a> {
 	)]
 	fn parse(section: &'a [u8]) -> Option<Self> {
 		// section_syntax_indicator: PAT and PMT always use the long form.
-		if section.len() < 12 || !crate::is_complete_section(section) || !crc_ok(section) || section[1] & 0x80 == 0 {
+		if section.len() < 12 || !crate::si::is_complete_section(section) || !crc_ok(section) || section[1] & 0x80 == 0
+		{
 			return None;
 		}
 		Some(Self {
@@ -163,6 +164,7 @@ pub struct Pat {
 
 /// What the PAT sections one packet completed say of the table they belong to.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PatUpdate {
 	/// Every section is in, and at least one arrived since the last update.
 	Changed(Pat),
@@ -204,7 +206,7 @@ impl Sections {
 ///
 /// Clones share the sections collected, so one is cheap however large the table is.
 #[derive(Clone, Default)]
-pub struct PatAssembler {
+pub(crate) struct PatAssembler {
 	sections: Option<Arc<Sections>>,
 }
 
@@ -323,7 +325,7 @@ impl Pmt {
 		if body.len() < 4 {
 			return None;
 		}
-		let pcr_pid = Some(pid([body[0], body[1]])).filter(|pid| pid.as_u16() != 0x1fff);
+		let pcr_pid = Some(pid([body[0], body[1]])).filter(|&pid| pid != Pid::NULL);
 		let info_len = length([body[2], body[3]]);
 		let program_info = descriptors(body.get(4..4 + info_len)?)?;
 
@@ -491,7 +493,7 @@ impl PesStart<'_> {
 	}
 
 	/// Validate a whole PES for `stream_type` and report additional clock fields that
-	/// [`crate::rebase`] cannot adjust alongside PTS and DTS, such as
+	/// [`crate::write::rebase`] cannot adjust alongside PTS and DTS, such as
 	/// ESCR, a `pack_header_field`, or a TREF (ISO 13818-1 2.4.3.7). Refuses an unbounded PES
 	/// that is not video, and a flagged optional field that runs past `PES_header_data_length`.
 	#[expect(

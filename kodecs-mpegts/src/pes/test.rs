@@ -1,3 +1,4 @@
+use crate::packet::Pid;
 #[test]
 fn section_retention_budget_counts_units_and_rolls_back_failed_reservations() {
 	let staging = std::sync::Arc::<super::Staging>::default();
@@ -13,17 +14,16 @@ fn section_retention_budget_counts_units_and_rolls_back_failed_reservations() {
 
 #[test]
 fn one_budget_follows_sections_split_pes_and_emitted_pictures() {
-	use crate::{
-		Carriage, Header, Pes, Placement, STAGING_UNITS_MAX, Sections, Staging,
-		video::{Assembly, Codec},
-	};
+	use crate::clock::Placement;
+	use crate::pes::{Carriage, Header, Pes, STAGING_UNITS_MAX, Sections, Staging};
+	use crate::video::{Assembly, Codec};
 	use std::sync::Arc;
 	let budget = Arc::<Staging>::default();
 	let mut placement = Placement::default();
 	placement.pcr(27, 10);
 	let mut sections = Sections::new(budget.clone());
 	let mut bytes = Vec::new();
-	crate::section_packets(&mut bytes, 17, &[0x80, 0x30, 0], false).unwrap();
+	crate::write::section_packets(&mut bytes, Pid(17), &[0x80, 0x30, 0], false).unwrap();
 	let first = sections
 		.push(bytes.as_slice().try_into().unwrap(), 188, &placement)
 		.unwrap();
@@ -58,4 +58,30 @@ fn one_budget_follows_sections_split_pes_and_emitted_pictures() {
 	let anchor = Pes::start(budget.clone(), &start, Some(90_000), Carriage::Payload).unwrap();
 	drop((anchor, occupied, unit, first));
 	assert_eq!(budget.usage(), (0, 0));
+}
+
+/// A caller spreading a split PES's arrival needs the length the whole PES declared, which every
+/// fragment reports and an unsplit or unbounded PES does not.
+#[test]
+fn split_fragments_report_the_length_their_pes_declared() {
+	use crate::pes::{Carriage, Header, Pes, Staging};
+	let budget = std::sync::Arc::<Staging>::default();
+	let start = |length: u8, data: &[u8]| {
+		let mut header = Header::new(budget.clone(), None);
+		let bytes = [&[0, 0, 1, 0xe0, 0, length, 0x80, 0, 0], data].concat();
+		let start = header.push(&bytes).unwrap().unwrap();
+		Pes::start(budget.clone(), &start, None, Carriage::Payload).unwrap()
+	};
+	let mut bounded = start(3 + 5, &[1, 2]);
+	assert_eq!(bounded.split_from(), None);
+	let first = bounded.split().unwrap();
+	bounded.push(&[3, 4]).unwrap();
+	let second = bounded.split().unwrap();
+	bounded.push(&[5]).unwrap();
+	let fragments = [first, second, bounded];
+	assert!(fragments.iter().all(|pes| pes.split_from() == Some(5)));
+	assert_eq!(fragments.map(Pes::into_data).concat(), [1, 2, 3, 4, 5]);
+
+	let mut unbounded = start(0, &[1]);
+	assert_eq!(unbounded.split().unwrap().split_from(), None);
 }

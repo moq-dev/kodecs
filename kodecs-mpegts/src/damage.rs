@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::Pid;
 use std::time::Instant;
 
 const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -9,7 +10,7 @@ const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 #[derive(Default)]
 /// Rate-limited summaries of dropped units, keyed by PID.
 pub struct Log {
-	bursts: BTreeMap<u16, Burst>,
+	bursts: BTreeMap<Pid, Burst>,
 	next: Option<Instant>,
 }
 
@@ -19,17 +20,17 @@ struct Burst {
 }
 
 impl Burst {
-	fn flush(&mut self, pid: u16) {
+	fn flush(&mut self, pid: Pid) {
 		let count = std::mem::take(&mut self.pending);
 		if count != 0 {
-			tracing::warn!(pid, count, "TS damaged-unit summary");
+			tracing::warn!(pid = pid.as_u16(), count, "TS damaged-unit summary");
 		}
 	}
 }
 
 impl Log {
 	/// Record one damaged unit at the supplied monotonic time.
-	pub fn record(&mut self, pid: u16, error: &impl std::fmt::Display, now: Instant) {
+	pub fn record(&mut self, pid: Pid, error: &impl std::fmt::Display, now: Instant) {
 		self.flush(now);
 		let first = match self.bursts.entry(pid) {
 			std::collections::btree_map::Entry::Occupied(mut entry) => {
@@ -50,7 +51,7 @@ impl Log {
 			}
 		};
 		if first {
-			tracing::warn!(pid, count = 1, %error, "dropped a damaged TS unit");
+			tracing::warn!(pid = pid.as_u16(), count = 1, %error, "dropped a damaged TS unit");
 		}
 		if self.next.is_none() {
 			self.next = now.checked_add(INTERVAL);

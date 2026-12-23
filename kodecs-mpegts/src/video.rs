@@ -89,6 +89,7 @@ fn reorder_delay(pts: Option<u64>, dts: Option<u64>) -> Option<u64> {
 use crate::error::{Result, ensure, malformed};
 
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 /// Codec whose Annex B byte stream is being assembled.
 pub enum Codec {
 	/// H.264 video.
@@ -513,7 +514,7 @@ impl Assembly {
 	clippy::indexing_slicing,
 	reason = "descriptor lengths are checked before accessing each fixed field"
 )]
-pub fn temporal_poc(descriptors: &[crate::Descriptor]) -> Result<bool> {
+pub fn temporal_poc(descriptors: &[crate::descriptor::Descriptor]) -> Result<bool> {
 	let mut proportional = false;
 	for descriptor in descriptors.iter().filter(|d| d.tag == 0x2a) {
 		let data = &descriptor.data;

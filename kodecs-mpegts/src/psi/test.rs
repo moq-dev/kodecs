@@ -12,7 +12,7 @@ fn pmt_encoding_rejects_unrepresentable_lengths() {
 		program_info: vec![descriptor(0x80, 256)],
 		streams: Vec::new(),
 	};
-	let version = crate::VersionNumber::default();
+	let version = crate::packet::VersionNumber::default();
 	assert!(encode_pmt(&pmt, version).unwrap_err().to_string().contains("255 bytes"));
 	pmt.program_info = vec![descriptor(0x80, 250); 4];
 	let section = encode_pmt(&pmt, version).unwrap();
@@ -43,7 +43,7 @@ fn pmt_encoding_round_trips_unnamed_stream_types() {
 			}],
 		}],
 	};
-	let section = encode_pmt(&pmt, crate::VersionNumber::default()).unwrap();
+	let section = encode_pmt(&pmt, crate::packet::VersionNumber::default()).unwrap();
 	assert_eq!(Pmt::parse(&section), Some(pmt));
 }
 

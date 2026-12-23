@@ -1,13 +1,14 @@
 //! Program-specific and service information.
+use crate::Pid;
 use crate::psi::CRC;
 use bytes::Bytes;
 use std::time::Duration;
 /// Standalone service information packet identifiers.
-pub const SI_PIDS: &[u16] = &[
-	0x0010, // NIT (network description)
-	0x0011, // SDT and BAT (service and bouquet description)
-	0x0012, // EIT (event information: now/next and schedule)
-	0x0014, // TDT and TOT (time and local-time offset)
+pub const SI_PIDS: &[Pid] = &[
+	Pid(0x0010), // NIT (network description)
+	Pid(0x0011), // SDT and BAT (service and bouquet description)
+	Pid(0x0012), // EIT (event information: now/next and schedule)
+	Pid(0x0014), // TDT and TOT (time and local-time offset)
 ];
 
 /// The DVB maximum repetition interval for a known `table_id` (ETSI TS 101 211).

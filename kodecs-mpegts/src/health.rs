@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use super::mux_rate::{Meter, PACKET_BITS, PCR_WRAP};
 use super::psi::PMT_TABLE_ID;
-use crate::{Payload, discontinuity_indicator, payload, pcr};
+use crate::packet::{Payload, discontinuity_indicator, payload, pcr};
 
 const PCR_HZ: u64 = 27_000_000;
 /// `PAT_error_2` and `PMT_error_2`: each table recurs at least every 0.5 s.
@@ -31,12 +31,11 @@ const TABLE_LIMIT: u64 = PCR_HZ / 2;
 /// left TS 101 154 in 2005.
 const PCR_LIMIT: u64 = PCR_HZ / 10;
 /// `PTS_error`: 700 ms.
-pub const PTS_LIMIT: u64 = PCR_HZ * 7 / 10;
+pub(crate) const PTS_LIMIT: u64 = PCR_HZ * 7 / 10;
 /// ISO/IEC 13818-1 G.1: sync is lost after two consecutive corrupt sync bytes, and acquired
 /// after five consecutive correct ones.
 const SYNC_LOST: u8 = 2;
 const SYNC_ACQUIRED: u8 = 5;
-const NULL_PID: u16 = 0x1fff;
 const SYNC_BYTE: u8 = 0x47;
 
 /// What one checker counted, kept per PID so programs reading the same PID can be merged
@@ -46,12 +45,13 @@ pub struct Errors {
 	ts_sync_loss: u64,
 	sync_byte_error: u64,
 	pat_error: u64,
-	pids: BTreeMap<u16, PidErrors>,
+	pids: BTreeMap<Pid, PidErrors>,
 }
 
 /// The checks a program times on a PID by the way it reads it, which programs reading the PID
 /// the same way count alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Checks {
 	/// The PTS cadence of an elementary stream it carries, and the PAT's interval on PID 0.
 	Stream,
@@ -62,6 +62,7 @@ pub enum Checks {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 /// TR 101 290 counters for one PID.
 pub struct PidErrors {
 	/// Packets with a continuity error.
@@ -105,7 +106,7 @@ impl Errors {
 	}
 
 	/// These counts, with only `pids`' own of the per-PID ones.
-	fn on(&self, pids: &[u16]) -> Self {
+	fn on(&self, pids: &[Pid]) -> Self {
 		Self {
 			pids: pids
 				.iter()
@@ -116,7 +117,7 @@ impl Errors {
 	}
 
 	/// The `checks` counted on `pid` alone.
-	pub fn only(&self, pid: u16, checks: Checks) -> Self {
+	pub fn only(&self, pid: Pid, checks: Checks) -> Self {
 		let all = self.pids.get(&pid).copied().unwrap_or_default();
 		let mut errors = PidErrors::default();
 		let mut pat_error = 0;
@@ -141,7 +142,7 @@ impl Errors {
 	}
 
 	/// All per-PID counters, including table and clock PIDs.
-	pub fn pids(&self) -> &BTreeMap<u16, PidErrors> {
+	pub fn pids(&self) -> &BTreeMap<Pid, PidErrors> {
 		&self.pids
 	}
 
@@ -161,12 +162,12 @@ impl Errors {
 		}
 	}
 	/// Count `count` more `PMT_error_2` intervals on `pid`.
-	pub fn pmt_error(&mut self, pid: u16, count: u64) {
+	pub fn pmt_error(&mut self, pid: Pid, count: u64) {
 		let errors = self.pid(pid);
 		errors.pmt_error = errors.pmt_error.saturating_add(count);
 	}
 
-	fn pid(&mut self, pid: u16) -> &mut PidErrors {
+	fn pid(&mut self, pid: Pid) -> &mut PidErrors {
 		self.pids.entry(pid).or_default()
 	}
 }
@@ -178,7 +179,7 @@ pub struct Multiplex {
 	errors: Errors,
 	sync: Sync,
 	/// Per PID, every PID but the null PID.
-	continuity: HashMap<u16, Continuity>,
+	continuity: HashMap<Pid, Continuity>,
 }
 
 impl Multiplex {
@@ -206,13 +207,13 @@ impl Multiplex {
 		clippy::arithmetic_side_effects,
 		reason = "at most one error per counter per u64 packet number"
 	)]
-	pub fn packet(&mut self, pkt: &[u8; crate::PACKET_SIZE]) -> Continuation {
-		let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
+	pub fn packet(&mut self, pkt: &[u8; crate::packet::PACKET_SIZE]) -> Continuation {
+		let pid = Pid::of(pkt);
 		if pkt[1] & 0x80 != 0 {
 			self.errors.pid(pid).transport_error += 1;
 		}
 		// The null PID's counter is undefined (ISO/IEC 13818-1 2.4.3.3).
-		if pid == NULL_PID {
+		if pid == Pid::NULL {
 			return Continuation::Contiguous;
 		}
 
@@ -233,7 +234,7 @@ impl Multiplex {
 
 	/// `pid` changed route: forget the chain behind it, so the new route's first packet is not
 	/// judged against bytes it never accumulated.
-	pub fn restart(&mut self, pid: u16) {
+	pub fn restart(&mut self, pid: Pid) {
 		self.continuity.remove(&pid);
 	}
 }
@@ -294,7 +295,7 @@ impl Due {
 #[derive(Clone, Default)]
 pub struct Health {
 	errors: Errors,
-	pcr_pid: Option<u16>,
+	pcr_pid: Option<Pid>,
 	/// The last PCR value on the PCR PID, forgotten across a signalled discontinuity.
 	pcr: Option<u64>,
 	clock: Clock,
@@ -306,9 +307,9 @@ pub struct Health {
 	due: Option<i64>,
 	pat: Timer,
 	/// The PMT PIDs the PAT names for the imported program.
-	pmt: HashMap<u16, Timer>,
+	pmt: HashMap<Pid, Timer>,
 	/// The elementary streams with a PTS cadence, from their first PTS.
-	pts: HashMap<u16, Timer>,
+	pts: HashMap<Pid, Timer>,
 }
 
 #[expect(
@@ -336,9 +337,9 @@ impl Health {
 
 	/// This checker as it stands, with only `pids`' counts and timers, for a later
 	/// [`hand_over`](Self::hand_over) of one of them. It costs those PIDs, not the program.
-	pub fn on(&self, pids: &[u16]) -> Self {
+	pub fn on(&self, pids: &[Pid]) -> Self {
 		let timers =
-			|timers: &HashMap<u16, Timer>| pids.iter().filter_map(|pid| Some((*pid, *timers.get(pid)?))).collect();
+			|timers: &HashMap<Pid, Timer>| pids.iter().filter_map(|pid| Some((*pid, *timers.get(pid)?))).collect();
 		Self {
 			errors: self.errors.on(pids),
 			pcr_pid: self.pcr_pid,
@@ -390,12 +391,12 @@ impl Health {
 
 	/// Time one packet the [`Multiplex`] graded as `continuation`, read at `at`. A corrupt
 	/// packet or a duplicate feeds no table or PCR check.
-	pub fn packet(&mut self, pkt: &[u8; crate::PACKET_SIZE], continuation: Continuation, at: At) {
+	pub fn packet(&mut self, pkt: &[u8; crate::packet::PACKET_SIZE], continuation: Continuation, at: At) {
 		self.advance(at);
 		if matches!(continuation, Continuation::Corrupt | Continuation::Duplicate) {
 			return;
 		}
-		let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
+		let pid = Pid::of(pkt);
 		let scrambled = pkt[3] & 0xc0 != 0;
 		let now = self.now();
 		if pid == Pid::PAT {
@@ -428,7 +429,7 @@ impl Health {
 	/// a discontinuity. The interval across a packet that sets `discontinuity_indicator` is
 	/// dropped from both (ISO/IEC 13818-1 2.4.3.4), and the wrap is modular. A missing-PCR
 	/// outage [`tick`](Self::tick) already counted is not counted again when the PCR returns.
-	fn pcr(&mut self, pid: u16, pkt: &[u8; crate::PACKET_SIZE], count: u64) -> bool {
+	fn pcr(&mut self, pid: Pid, pkt: &[u8; crate::packet::PACKET_SIZE], count: u64) -> bool {
 		let value = pcr(pkt);
 		if discontinuity_indicator(pkt) {
 			// A new time base voids the measured rate whether or not this packet carries its
@@ -527,7 +528,7 @@ impl Health {
 
 	/// The PMT PIDs the latest PAT names for the imported program. A PID it no longer names is
 	/// no longer graded; a new one is overdue 0.5 s from now.
-	pub fn pmt_pids(&mut self, pids: &[u16], now: Option<u64>) {
+	pub fn pmt_pids(&mut self, pids: &[Pid], now: Option<u64>) {
 		self.pmt.retain(|pid, _| pids.contains(pid));
 		for &pid in pids {
 			self.pmt.entry(pid).or_insert(Timer::at(now));
@@ -535,7 +536,7 @@ impl Health {
 	}
 
 	/// The PMT named the PID that carries the program clock.
-	pub fn pcr_pid(&mut self, pid: Option<u16>) {
+	pub fn pcr_pid(&mut self, pid: Option<Pid>) {
 		if self.pcr_pid != pid {
 			self.pcr_pid = pid;
 			self.pcr = None;
@@ -548,18 +549,18 @@ impl Health {
 	}
 
 	/// An elementary stream with a PTS cadence started a PES that carries one.
-	pub fn pts(&mut self, pid: u16, now: Option<u64>) {
+	pub fn pts(&mut self, pid: Pid, now: Option<u64>) {
 		self.pts.entry(pid).or_default().reset(now);
 	}
 
 	/// The elementary PIDs the latest PMT lists. A PID it no longer lists has no PTS cadence
 	/// left to grade.
-	pub fn pmt_streams(&mut self, pids: &[u16]) {
+	pub fn pmt_streams(&mut self, pids: &[Pid]) {
 		self.pts.retain(|pid, _| pids.contains(pid));
 	}
 
 	/// `pid` changed route: stop grading its PTS until it has one.
-	pub fn restart(&mut self, pid: u16) {
+	pub fn restart(&mut self, pid: Pid) {
 		self.pts.remove(&pid);
 	}
 
@@ -570,7 +571,7 @@ impl Health {
 	/// from where it began, even from before `to`'s clock started. Both clocks are read at the
 	/// same point of the input, the later packet either has read, since either program may
 	/// have last read an unrelated packet. Nothing carries over before both run.
-	pub fn hand_over(&self, pid: u16, to: &mut Self, pts: bool) {
+	pub fn hand_over(&self, pid: Pid, to: &mut Self, pts: bool) {
 		let (Some(read), Some(theirs)) = (self.clock.read, to.clock.read) else {
 			return;
 		};
@@ -753,7 +754,7 @@ pub enum PmtPacket {
 
 impl PmtPacket {
 	/// Classify a packet on the PMT PID for the repetition timer.
-	pub fn of(pkt: &[u8; crate::PACKET_SIZE], continuation: Continuation) -> Self {
+	pub fn of(pkt: &[u8; crate::packet::PACKET_SIZE], continuation: Continuation) -> Self {
 		if matches!(continuation, Continuation::Corrupt | Continuation::Duplicate) {
 			Self::Other
 		} else if pkt[3] & 0xc0 != 0 {
@@ -767,7 +768,7 @@ impl PmtPacket {
 }
 
 /// The table_id of the first section a PSI packet starts, if it starts one.
-fn section_start(pkt: &[u8; crate::PACKET_SIZE]) -> Option<u8> {
+fn section_start(pkt: &[u8; crate::packet::PACKET_SIZE]) -> Option<u8> {
 	if pkt[1] & 0x40 == 0 {
 		return None;
 	}
@@ -849,13 +850,13 @@ impl Sync {
 			// A packet on the grid.
 			Some(next) if next == at => {
 				self.byte(true, errors);
-				self.next = Some(at + crate::PACKET_SIZE);
+				self.next = Some(at + crate::packet::PACKET_SIZE);
 			}
 			// The framer locked another phase. The grid runs on into this packet's payload,
 			// where it is checked when the bytes are walked.
 			Some(_) => {}
 			None => {
-				self.next = Some(at + crate::PACKET_SIZE);
+				self.next = Some(at + crate::packet::PACKET_SIZE);
 				self.byte(true, errors);
 			}
 		}
@@ -872,7 +873,7 @@ impl Sync {
 		while let Some(next) = self.next
 			&& next < end
 		{
-			self.next = Some(next + crate::PACKET_SIZE);
+			self.next = Some(next + crate::packet::PACKET_SIZE);
 			self.byte(buf[next] == SYNC_BYTE, errors);
 		}
 	}
@@ -912,7 +913,7 @@ impl Sync {
 /// keeps a subtle rule (which packets advance the counter, which retransmissions to ignore)
 /// from drifting into two, and `Continuity_count_error` reads the same verdict.
 #[derive(Clone, Default)]
-pub struct Continuity {
+pub(crate) struct Continuity {
 	/// Last continuity_counter, which advances only on packets carrying payload.
 	last_cc: Option<u8>,
 	/// Last payload packet, to identify ISO 13818-1 retransmissions.
@@ -973,7 +974,7 @@ impl Continuity {
 		clippy::arithmetic_side_effects,
 		reason = "the continuity counter is a four-bit field"
 	)]
-	pub fn observe(&mut self, pkt: &[u8; 188]) -> Continuation {
+	pub(crate) fn observe(&mut self, pkt: &[u8; 188]) -> Continuation {
 		// transport_error_indicator: the demodulator flagged this packet as corrupt, so its
 		// payload can't be trusted (and only a PAT or PMT has its CRC-32 checked). Forgetting the counter
 		// keeps the next clean packet from also looking like a gap.

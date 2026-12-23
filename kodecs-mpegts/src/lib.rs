@@ -12,35 +12,25 @@
 	)
 )]
 
-mod clock;
+pub mod clock;
 pub mod damage;
-mod demux;
-mod descriptor;
+pub mod demux;
+pub mod descriptor;
 mod error;
 pub mod health;
 pub mod mux_rate;
-mod packet;
-mod pes;
+pub mod packet;
+pub mod pes;
 pub mod psi;
 pub mod release_clock;
 pub mod schedule;
 pub mod si;
 pub mod step;
-mod unclaimed;
 pub mod video;
-mod write;
+pub mod write;
 
-pub use clock::*;
-pub use demux::*;
-pub use descriptor::*;
 pub use error::{Error, Result};
-pub use packet::*;
-pub use pes::*;
-pub use schedule::Schedule;
-pub use si::{SI_PIDS, is_complete_section};
-pub use step::{Restart, Step};
-pub use unclaimed::Unclaimed;
-pub use write::*;
+pub use packet::Pid;
 
 #[cfg(test)]
 mod fixture;

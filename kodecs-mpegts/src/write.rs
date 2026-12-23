@@ -1,6 +1,6 @@
 //! TS, PES and section serialization. Continuity counters are assigned in wire order.
 use crate::{
-	Result,
+	Pid, Result,
 	error::{ensure, malformed},
 	psi,
 };
@@ -9,8 +9,8 @@ use std::time::Duration;
 pub const PCR_INTERVAL: Duration = Duration::from_millis(25);
 /// A null packet: PID 0x1FFF, payload only, all stuffing. Its continuity counter
 /// is don't-care (ISO 13818-1), so one template serves every one.
-pub const NULL_PACKET: [u8; crate::PACKET_SIZE] = {
-	let mut packet = [0xff; crate::PACKET_SIZE];
+pub const NULL_PACKET: [u8; crate::packet::PACKET_SIZE] = {
+	let mut packet = [0xff; crate::packet::PACKET_SIZE];
 	packet[0] = 0x47;
 	packet[1] = 0x1f;
 	packet[2] = 0xff;
@@ -21,12 +21,12 @@ pub const NULL_PACKET: [u8; crate::PACKET_SIZE] = {
 /// Apply per-PID continuity counters after scheduling, when the wire order is known.
 /// The map holds the next payload counter. An adaptation-only packet repeats its predecessor.
 pub fn number<S: std::hash::BuildHasher>(
-	packets: &mut [crate::TsPacket],
-	counters: &mut std::collections::HashMap<u16, u8, S>,
+	packets: &mut [crate::packet::TsPacket],
+	counters: &mut std::collections::HashMap<Pid, u8, S>,
 ) {
 	for packet in packets {
-		let pid = crate::Pid::field([packet[1], packet[2]]).as_u16();
-		if pid == 0x1fff {
+		let pid = Pid::of(packet);
+		if pid == Pid::NULL {
 			continue;
 		}
 		let next = counters.entry(pid).or_default();
@@ -40,12 +40,13 @@ pub fn number<S: std::hash::BuildHasher>(
 }
 
 /// Mask for the PTS and DTS fields.
-pub const TS_TIMESTAMP_MASK: u64 = (1 << 33) - 1;
+pub(crate) const TS_TIMESTAMP_MASK: u64 = (1 << 33) - 1;
 /// Parameters for writing one PES. Timestamps are continuous 90 kHz ticks.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct PesUnit {
 	/// Output PID.
-	pub pid: u16,
+	pub pid: Pid,
 	/// Write an unbounded video PES instead of a bounded audio PES.
 	pub is_video: bool,
 	/// Signal random access in the adaptation field.
@@ -56,6 +57,28 @@ pub struct PesUnit {
 	pub dts: Option<u64>,
 	/// Explicit stream id, or the first video or audio id.
 	pub stream_id: Option<u8>,
+}
+
+impl PesUnit {
+	/// A bounded audio PES on `pid` presented at `pts`, with no other field set.
+	pub fn audio(pid: Pid, pts: u64) -> Self {
+		Self {
+			pid,
+			is_video: false,
+			keyframe: false,
+			pts,
+			dts: None,
+			stream_id: None,
+		}
+	}
+
+	/// An unbounded video PES on `pid` presented at `pts`, with no other field set.
+	pub fn video(pid: Pid, pts: u64) -> Self {
+		Self {
+			is_video: true,
+			..Self::audio(pid, pts)
+		}
+	}
 }
 
 fn timestamp(prefix: u8, ticks: u64) -> [u8; 5] {
@@ -111,14 +134,14 @@ pub fn pes_packets(out: &mut Vec<u8>, unit: &PesUnit, payload: &[u8], flag: bool
 }
 
 /// Carry an already validated whole PES unchanged.
-pub fn whole_pes_packets(out: &mut Vec<u8>, pid: u16, pes: &[u8], flag: bool) -> Result<()> {
+pub fn whole_pes_packets(out: &mut Vec<u8>, pid: Pid, pes: &[u8], flag: bool) -> Result<()> {
 	ensure!(!pes.is_empty(), "empty PES");
 	packetize(out, pid, &[], pes, u8::from(flag) << 7)
 }
 
 /// Append one complete section, with a zero pointer field on the first packet.
-pub fn section_packets(out: &mut Vec<u8>, pid: u16, section: &[u8], flag: bool) -> Result<()> {
-	ensure!(crate::is_complete_section(section), "incomplete section");
+pub fn section_packets(out: &mut Vec<u8>, pid: Pid, section: &[u8], flag: bool) -> Result<()> {
+	ensure!(crate::si::is_complete_section(section), "incomplete section");
 	packetize(out, pid, &[0], section, u8::from(flag) << 7)
 }
 
@@ -129,8 +152,9 @@ pub fn section_packets(out: &mut Vec<u8>, pid: u16, section: &[u8], flag: bool) 
 	clippy::indexing_slicing,
 	reason = "prefixes have at most 19 bytes, flags reserve two bytes and take is capped at the remaining packet space"
 )]
-fn packetize(out: &mut Vec<u8>, pid: u16, mut prefix: &[u8], mut data: &[u8], mut flags: u8) -> Result<()> {
-	ensure!(pid < 0x1fff, "PID out of range: {pid}");
+fn packetize(out: &mut Vec<u8>, pid: Pid, mut prefix: &[u8], mut data: &[u8], mut flags: u8) -> Result<()> {
+	ensure!(pid != Pid::NULL, "PID out of range: {pid}");
+	let pid = pid.as_u16();
 	let mut start = 0x40;
 	loop {
 		let take = data.len().min(184 - prefix.len() - if flags == 0 { 0 } else { 2 });
@@ -160,24 +184,22 @@ fn packetize(out: &mut Vec<u8>, pid: u16, mut prefix: &[u8], mut data: &[u8], mu
 	}
 }
 
-/// An adaptation-only packet with a PCR in 27 MHz ticks.
-pub fn pcr_packet(pid: u16, pcr: u64) -> Result<Vec<u8>> {
-	ensure!(pid <= 0x1FFF, "PID out of range: {pid}");
-	let mut p = Vec::with_capacity(crate::PACKET_SIZE);
-	p.push(0x47);
-	p.push((pid >> 8) as u8);
-	p.push(pid as u8);
-	// adaptation_field_control = adaptation field only, no scrambling.
-	p.push(0x20);
-	// adaptation_field_length covers the rest of the packet.
-	p.push(183);
-	// PCR_flag alone.
-	p.push(0x10);
-	p.extend_from_slice(&super::schedule::pcr_field(pcr));
-	p.resize(crate::PACKET_SIZE, 0xff);
-	Ok(p)
+/// An adaptation-only packet carrying `pcr`, if any, in 27 MHz ticks, its continuity counter
+/// left for [`number`].
+pub fn adaptation_packet(pid: Pid, pcr: Option<u64>) -> crate::packet::TsPacket {
+	let [high, low] = pid.as_u16().to_be_bytes();
+	let mut packet = [0xff; crate::packet::PACKET_SIZE];
+	// adaptation_field_control = adaptation field only, no scrambling. Its length covers the rest
+	// of the packet, and it sets no flag but PCR_flag.
+	packet[..6].copy_from_slice(&[0x47, high, low, 0x20, 183, 0]);
+	if let Some(pcr) = pcr {
+		packet[5] = 0x10;
+		packet[6..12].copy_from_slice(&crate::schedule::pcr_field(pcr));
+	}
+	packet
 }
 /// Validated header information for a complete verbatim PES.
+#[non_exhaustive]
 pub struct PesPacket {
 	/// Its PTS in 90 kHz ticks, as the 33-bit field carries it.
 	pub pts: Option<u64>,
@@ -243,7 +265,7 @@ pub fn splice_lead(section: &[u8], place: u64) -> Option<Duration> {
 		Some((u64::from(flags & 1) << 32) | u64::from(u32::from_be_bytes(pts.get(..4)?.try_into().ok()?)))
 	}
 
-	if !crate::is_complete_section(section) || section.first() != Some(&0xfc) || *section.get(4)? & 0x80 != 0 {
+	if !crate::si::is_complete_section(section) || section.first() != Some(&0xfc) || *section.get(4)? & 0x80 != 0 {
 		return None;
 	}
 	let adjustment =

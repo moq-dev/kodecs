@@ -1,3 +1,4 @@
+use crate::packet::Pid;
 /// Input that never frames a packet keeps no arrival record once drained.
 #[test]
 fn junk_keeps_no_arrival_history() {
@@ -13,7 +14,8 @@ fn junk_keeps_no_arrival_history() {
 
 #[test]
 fn restart_preserves_completion_times_and_cached_pcr() {
-	use crate::{Arrival, Demux, NULL_PACKET, Restart, Step, pcr_packet};
+	use crate::demux::{Arrival, Demux};
+	use crate::write::{NULL_PACKET, adaptation_packet};
 	use std::time::{Duration, Instant, SystemTime};
 	let start = Instant::now();
 	let t = Arrival {
@@ -21,28 +23,24 @@ fn restart_preserves_completion_times_and_cached_pcr() {
 		sent: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(7)),
 	};
 	let mut demux = Demux::default();
-	let pcr = pcr_packet(42, 27_000_001).unwrap();
+	let pcr = adaptation_packet(Pid(42), Some(27_000_001));
 	demux.push(&NULL_PACKET, start.into());
 	demux.push(&pcr[..70], start.into());
 	demux.push(&pcr[70..], t);
 	demux.push(&NULL_PACKET, (start + Duration::from_millis(10)).into());
-	assert_eq!(demux.next().unwrap().pid, 0x1fff);
-	let restart = Restart {
-		step: Step::Leap {
-			by: Duration::from_secs(20),
-		},
-		remainder: demux.remainder(),
-	};
-	assert_eq!(restart.rest(), [pcr, NULL_PACKET.to_vec()].concat());
+	assert_eq!(demux.next().unwrap().pid, Pid(0x1fff));
+	let remainder = demux.remainder();
+	let bytes: Vec<u8> = remainder.iter().flat_map(|(bytes, _)| bytes.to_vec()).collect();
+	assert_eq!(bytes, [pcr, NULL_PACKET].concat());
 	let mut replay = Demux::default();
-	for (bytes, stamp) in restart.remainder {
+	for (bytes, stamp) in remainder {
 		replay.push(&bytes, stamp)
 	}
 	let packet = replay.next().unwrap();
 	assert_eq!((packet.arrival, packet.sent), (t.arrival, t.sent));
 	let second = replay.next().unwrap();
 	assert_eq!(second.sent, None);
-	let cached = second.pcrs[&42];
+	let cached = second.pcrs[&Pid(42)];
 	assert_eq!(
 		(cached.arrival, cached.sent, cached.raw),
 		(t.arrival, t.sent, 27_000_001)
@@ -52,16 +50,20 @@ fn restart_preserves_completion_times_and_cached_pcr() {
 /// Raw PCRs from `Demux::pcrs` locate bytes across the 33-bit wrap once `Placement` unwraps them.
 #[test]
 fn pcrs_locate_across_the_pcr_wrap() {
-	use crate::{Demux, NULL_PACKET, PACKET_SIZE, PCR_OFFSET, Placement, locate, mux_rate::PCR_WRAP, pcr_packet};
+	use crate::clock::{PCR_OFFSET, Placement, locate};
+	use crate::demux::Demux;
+	use crate::mux_rate::PCR_WRAP;
+	use crate::packet::PACKET_SIZE;
+	use crate::write::{NULL_PACKET, adaptation_packet};
 	use std::collections::VecDeque;
 	let now = std::time::Instant::now();
 	let mut demux = Demux::default();
 	let mut placement = Placement::default();
 	let mut samples = VecDeque::new();
 	for raw in [PCR_WRAP - 1_000, 1_000] {
-		demux.push(&pcr_packet(42, raw).unwrap(), now.into());
+		demux.push(&adaptation_packet(Pid(42), Some(raw)), now.into());
 		demux.push(&NULL_PACKET, now.into());
-		let pcr = demux.next().unwrap().pcrs[&42];
+		let pcr = demux.next().unwrap().pcrs[&Pid(42)];
 		assert_eq!(pcr.raw, raw);
 		samples.push_back(placement.pcr(pcr.raw, pcr.at));
 		assert!(demux.next().is_some());
@@ -80,7 +82,9 @@ fn pcrs_locate_across_the_pcr_wrap() {
 /// A table refused is a change again once all of it comes round, not at its first section.
 #[test]
 fn a_refused_pat_reads_as_a_change_again() {
-	use crate::{Demux, psi, section_packets};
+	use crate::demux::Demux;
+	use crate::psi;
+	use crate::write::section_packets;
 	let mut ts = Vec::new();
 	for number in 0..2 {
 		let mut section = vec![
@@ -98,12 +102,12 @@ fn a_refused_pat_reads_as_a_change_again() {
 			0,
 		];
 		section.extend(psi::CRC.checksum(&section).to_be_bytes());
-		section_packets(&mut ts, 0, &section, false).unwrap();
+		section_packets(&mut ts, Pid(0), &section, false).unwrap();
 	}
 	let mut cc = 0;
 	let mut demux = Demux::default();
 	let mut cycle = |demux: &mut Demux| {
-		for packet in ts.as_chunks_mut::<{ crate::PACKET_SIZE }>().0 {
+		for packet in ts.as_chunks_mut::<{ crate::packet::PACKET_SIZE }>().0 {
 			packet[3] = packet[3] & 0xf0 | cc;
 			cc = (cc + 1) & 0x0f;
 		}

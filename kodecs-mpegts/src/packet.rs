@@ -1,6 +1,8 @@
 //! MPEG transport packets, adaptation fields and section assembly.
+use crate::clock::{Placement, Span};
+use crate::descriptor::Descriptor;
 use crate::{
-	Descriptor, Error, Placement, Result, Span,
+	Error, Result,
 	error::ensure,
 	health::{Continuation, Continuity},
 	psi,
@@ -15,10 +17,16 @@ pub const PACKET_SIZE: usize = 188;
 
 /// The 13-bit packet identifier, including the null PID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Pid(u16);
+pub struct Pid(pub(crate) u16);
 impl Pid {
 	/// The PAT is always on PID zero.
-	pub const PAT: u16 = 0;
+	pub const PAT: Self = Self(0);
+	/// The PID of null packets, which only stuff the multiplex.
+	pub const NULL: Self = Self(0x1fff);
+	/// The PID a packet's header carries.
+	pub fn of(packet: &TsPacket) -> Self {
+		Self::field([packet[1], packet[2]])
+	}
 	/// Read a PID from a field with three reserved high bits.
 	pub(crate) fn field(bytes: [u8; 2]) -> Self {
 		Self(u16::from_be_bytes(bytes) & 0x1fff)
@@ -32,8 +40,14 @@ impl Pid {
 		}
 	}
 	/// Return the raw 13-bit identifier.
-	pub const fn as_u16(&self) -> u16 {
+	pub const fn as_u16(self) -> u16 {
 		self.0
+	}
+}
+
+impl std::fmt::Display for Pid {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.0.fmt(f)
 	}
 }
 
@@ -135,19 +149,21 @@ pub fn select(program: Option<u16>, pat: &psi::Pat) -> Result<Option<(psi::Assoc
 		},
 	};
 	// PIDs 0 and 8191 are the PAT and null packets (ISO/IEC 13818-1 table 2-3).
-	let pid = entry.pmt_pid.as_u16();
-	ensure!((1..0x1fff).contains(&pid), "invalid PMT PID {pid}");
+	let pid = entry.pmt_pid;
+	ensure!(pid != Pid::PAT && pid != Pid::NULL, "invalid PMT PID {pid}");
 	Ok(Some((**entry, programs.len() == 1)))
 }
 
 /// What a PMT says of one elementary stream. A route lasts as long as its PID's listing does.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Listing {
 	/// Raw PMT stream type.
 	pub stream_type: u8,
 	/// Elementary stream descriptors in wire order.
 	pub descriptors: Vec<Descriptor>,
-	/// Reassembled as sections: [`section_framed`] under the program descriptors it came with.
+	/// Carries sections rather than PES: private sections (0x05), the DSM-CC types (0x0A to
+	/// 0x0D), and SCTE-35 (0x86) in a program registered as 'CUEI', since 0x86 alone is also DTS.
 	pub sections: bool,
 }
 
@@ -158,7 +174,7 @@ impl Listing {
 		// format_identifier 'CUEI' (ITU-T J.181). The stream itself uses
 		// stream_type 0x86, which is also a DTS audio variant, so detection keys
 		// off the CUEI descriptor, not the stream type alone.
-		let cuei = crate::registered(&pmt.program_info, b"CUEI");
+		let cuei = crate::descriptor::registered(&pmt.program_info, b"CUEI");
 		pmt.streams
 			.iter()
 			.map(|es| {
@@ -178,9 +194,11 @@ impl Listing {
 /// encapsulation, 0x0B U-N messages and carousels, 0x0C stream descriptors, 0x0D any DSM-CC
 /// section), and SCTE-35 (0x86) in a program whose descriptors carry the 'CUEI' registration.
 /// 0x86 is also a DTS audio type, so without it the stream is not read as cues.
-pub fn section_framed(stream_type: u8, cuei: bool) -> bool {
+pub(crate) fn section_framed(stream_type: u8, cuei: bool) -> bool {
 	matches!(stream_type, 0x05 | 0x0a..=0x0d) || (cuei && stream_type == StreamType::Scte35 as u8)
 }
+
+/// Whether a packet's adaptation field sets `discontinuity_indicator`.
 ///
 /// What that declares depends on the PID: a continuity-counter break on an elementary
 /// stream, and additionally a system time-base break on the program's PCR PID. It rides an
@@ -229,10 +247,10 @@ impl Framer {
 		reason = "the outer loop requires a whole packet and memchr returns an offset inside the remaining slice"
 	)]
 	pub fn next(&mut self, buf: &[u8], off: &mut usize) -> Option<usize> {
-		while buf.len().saturating_sub(*off) >= crate::PACKET_SIZE {
+		while buf.len().saturating_sub(*off) >= crate::packet::PACKET_SIZE {
 			if self.synced && buf[*off] == 0x47 {
 				let at = *off;
-				*off += crate::PACKET_SIZE;
+				*off += crate::packet::PACKET_SIZE;
 				return Some(at);
 			}
 			self.synced = false;
@@ -247,7 +265,7 @@ impl Framer {
 					break;
 				};
 				*off += rel;
-				match buf.get(*off + crate::PACKET_SIZE) {
+				match buf.get(*off + crate::packet::PACKET_SIZE) {
 					// Next packet also starts with a sync byte: lock onto this candidate.
 					Some(&0x47) => {
 						self.synced = true;
@@ -281,7 +299,7 @@ pub struct PatReader {
 impl PatReader {
 	/// Consume one packet on PID 0, counting each section dropped for a bad CRC into
 	/// `crc_error`. Returns whether the whole PAT this packet completed, if any, changed.
-	pub fn push(&mut self, pkt: &[u8; crate::PACKET_SIZE], crc_error: &mut u64) -> Option<psi::PatUpdate> {
+	pub fn push(&mut self, pkt: &[u8; crate::packet::PACKET_SIZE], crc_error: &mut u64) -> Option<psi::PatUpdate> {
 		let mut sections = Vec::new();
 		self.sections.push(pkt, &mut sections);
 		sections.retain(|section| {
@@ -291,7 +309,7 @@ impl PatReader {
 			let good = psi::crc_ok(section);
 			if !good {
 				*crc_error = crc_error.saturating_add(1);
-				tracing::warn!(pid = Pid::PAT, "dropped a PSI section with a bad CRC");
+				tracing::warn!(pid = Pid::PAT.as_u16(), "dropped a PSI section with a bad CRC");
 			}
 			good
 		});
@@ -310,7 +328,7 @@ impl PatReader {
 	clippy::arithmetic_side_effects,
 	reason = "the fixed fields and two u8 length fields fit usize"
 )]
-pub fn adaptation_valid(pkt: &[u8; crate::PACKET_SIZE]) -> bool {
+pub fn adaptation_valid(pkt: &[u8; crate::packet::PACKET_SIZE]) -> bool {
 	if pkt[3] & 0x20 == 0 {
 		return true;
 	}
@@ -352,7 +370,7 @@ pub enum Payload<'a> {
 }
 
 /// Locate the payload and distinguish absent data from a malformed adaptation field.
-pub fn payload(pkt: &[u8; crate::PACKET_SIZE]) -> Payload<'_> {
+pub fn payload(pkt: &[u8; crate::packet::PACKET_SIZE]) -> Payload<'_> {
 	let afc = (pkt[3] >> 4) & 0x3;
 	if afc & 0x1 == 0 {
 		return Payload::None;
@@ -426,8 +444,8 @@ impl SectionReassembler {
 			}
 		};
 
-		let end = source.map_or(crate::PACKET_SIZE as u64, |(at, _)| {
-			at.saturating_add(crate::PACKET_SIZE as u64)
+		let end = source.map_or(crate::packet::PACKET_SIZE as u64, |(at, _)| {
+			at.saturating_add(crate::packet::PACKET_SIZE as u64)
 		});
 		if pusi {
 			// pointer_field: payload[1..1+ptr] is the tail of the section already in
@@ -501,11 +519,11 @@ impl SectionReassembler {
 	}
 }
 /// Whether a packet's adaptation field sets `random_access_indicator`.
-pub fn random_access_indicator(pkt: &[u8; crate::PACKET_SIZE]) -> bool {
+pub fn random_access_indicator(pkt: &[u8; crate::packet::PACKET_SIZE]) -> bool {
 	pkt[3] & 0x20 != 0 && pkt[4] > 0 && pkt[5] & 0x40 != 0
 }
 /// The packet sizes a sync byte can recur at: 188, BDAV's 192, and 204 with Reed-Solomon parity.
-const PACKET_SIZES: [usize; 3] = [crate::PACKET_SIZE, 192, 204];
+const PACKET_SIZES: [usize; 3] = [crate::packet::PACKET_SIZE, 192, 204];
 
 /// The sync bytes in a row, at one stride, that settle the packet size: payload rarely fakes that.
 const SYNC_RUN: usize = 4;
@@ -534,7 +552,7 @@ impl Framer {
 			// Every sync byte at the stride that still fits in what is left.
 			let fits = |k: usize, size: usize| (scratch.len() - k).div_ceil(size);
 			found = (checkable..scratch.len())
-				.filter(|&k| scratch.len() - k >= crate::PACKET_SIZE)
+				.filter(|&k| scratch.len() - k >= crate::packet::PACKET_SIZE)
 				.find_map(|k| {
 					PACKET_SIZES
 						.iter()
@@ -544,7 +562,7 @@ impl Framer {
 		}
 
 		match found {
-			Some((k, crate::PACKET_SIZE)) => {
+			Some((k, crate::packet::PACKET_SIZE)) => {
 				scratch.drain(..k);
 				return Ok(true);
 			}

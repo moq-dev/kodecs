@@ -1,15 +1,17 @@
 //! Shared program budget and packetized elementary stream assembly.
+use crate::clock::{Placement, Span};
 use crate::error::{bail, ensure};
-use crate::{Placement, Result, SectionReassembler, Span, psi::PesStart};
+use crate::packet::SectionReassembler;
+use crate::{Result, psi::PesStart};
 use std::sync::{
 	Arc,
 	atomic::{AtomicUsize, Ordering},
 };
 
 /// Maximum bytes held across PES, sections and video.
-pub const STAGING_BYTES_MAX: usize = 16 * 1024 * 1024;
+pub(crate) const STAGING_BYTES_MAX: usize = 16 * 1024 * 1024;
 /// Maximum held whole packets, sections and video timestamp owners.
-pub const STAGING_UNITS_MAX: usize = 4096;
+pub(crate) const STAGING_UNITS_MAX: usize = 4096;
 
 /// The shared retention budget of one program. Pass clones of the same `Arc<Staging>`
 /// to every PID. All outstanding assemblies and emitted units share its limits.
@@ -173,6 +175,7 @@ pub struct Pes {
 	pub(crate) retained: Retained,
 	pub(crate) data: Vec<u8>,
 	data_len: Option<usize>,
+	split_from: Option<usize>,
 	/// Unwrapped 90 kHz presentation time supplied at the start.
 	pub pts: Option<u64>,
 	/// Original decode time in the 33-bit field.
@@ -188,9 +191,10 @@ pub struct Pes {
 	reason = "data is capped at the declared packet size and every split removes exactly the buffered prefix"
 )]
 impl Pes {
-	/// Expected total bytes in this fragment, absent for unbounded video.
-	pub fn data_len(&self) -> Option<usize> {
-		self.data_len
+	/// Payload bytes the bounded PES this was [split](Self::split) from declared, or `None` for
+	/// one never split or unbounded.
+	pub fn split_from(&self) -> Option<usize> {
+		self.split_from
 	}
 	/// Start a PES on the shared program budget, trimming any TS stuffing.
 	pub fn start(staging: Arc<Staging>, pes: &PesStart<'_>, pts: Option<u64>, carriage: Carriage) -> Result<Self> {
@@ -208,6 +212,7 @@ impl Pes {
 				),
 				None => None,
 			},
+			split_from: None,
 			pts,
 			dts: pes.dts,
 			span,
@@ -251,6 +256,7 @@ impl Pes {
 	pub fn split(&mut self) -> Result<Self> {
 		ensure!(self.span.is_none(), "whole PES cannot be split");
 
+		self.split_from = self.split_from.or(self.data_len);
 		let data = std::mem::take(&mut self.data);
 		self.data_len = self.data_len.map(|len| len - data.len());
 		let retained = self.retained.take(data.len(), 0);
@@ -266,6 +272,7 @@ impl Pes {
 			retained,
 			data,
 			data_len: None,
+			split_from: self.split_from,
 			pts,
 			dts,
 			span: None,
@@ -335,9 +342,10 @@ impl Sections {
 	}
 }
 
+#[cfg(test)]
 impl Staging {
 	/// Bytes and units currently charged across all PIDs.
-	pub fn usage(&self) -> (usize, usize) {
+	pub(crate) fn usage(&self) -> (usize, usize) {
 		(self.bytes.load(Ordering::Relaxed), self.units.load(Ordering::Relaxed))
 	}
 }

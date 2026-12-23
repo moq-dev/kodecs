@@ -6,14 +6,14 @@ fn a_quiet_pid_starts_a_new_burst_between_summary_ticks() {
 	let mut now = Instant::now();
 	let mut log = Log::default();
 	let error = super::super::Error::Malformed("broken PES".into());
-	log.record(97, &error, now);
+	log.record(Pid(97), &error, now);
 	now += INTERVAL / 2;
-	log.record(97, &error, now);
+	log.record(Pid(97), &error, now);
 	now += INTERVAL / 2;
 	log.flush(now);
 	// This PID is quiet for a full interval before the next global summary tick.
 	now += INTERVAL / 2;
-	log.record(97, &error, now);
+	log.record(Pid(97), &error, now);
 	logs_assert(|lines| {
 		let first = lines
 			.iter()
@@ -33,10 +33,10 @@ fn a_continuous_burst_logs_one_summary_per_interval() {
 	let mut now = Instant::now();
 	let mut log = Log::default();
 	let error = super::super::Error::Malformed("broken PES".into());
-	log.record(97, &error, now);
+	log.record(Pid(97), &error, now);
 	for _ in 0..4 {
 		now += INTERVAL / 2;
-		log.record(97, &error, now);
+		log.record(Pid(97), &error, now);
 	}
 	drop(log);
 	logs_assert(|lines| {

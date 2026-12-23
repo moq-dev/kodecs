@@ -1,5 +1,9 @@
 //! The packet layer of a TS import, run once however many programs read the input.
 
+mod unclaimed;
+
+pub use unclaimed::Unclaimed;
+
 use std::collections::{HashMap, VecDeque};
 
 use crate::Pid;
@@ -7,12 +11,13 @@ use bytes::Bytes;
 
 use super::health::{Continuation, Errors, Multiplex};
 use super::psi;
-use crate::PCR_OFFSET;
-use crate::SI_PIDS;
-use crate::{Framer, PatReader, SectionReassembler, adaptation_valid, pcr};
+use crate::clock::PCR_OFFSET;
+use crate::packet::{Framer, PatReader, SectionReassembler, adaptation_valid, pcr};
+use crate::si::SI_PIDS;
 
 /// Receive and optional sender wall time of a chunk of transport bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Arrival {
 	/// Monotonic receive time.
 	pub arrival: std::time::Instant,
@@ -20,13 +25,18 @@ pub struct Arrival {
 	pub sent: Option<std::time::SystemTime>,
 }
 
-impl From<std::time::Instant> for Arrival {
-	fn from(arrival: std::time::Instant) -> Self {
-		Self { arrival, sent: None }
+impl Arrival {
+	/// Received at `arrival`, and `sent` when the transport says.
+	pub fn new(arrival: std::time::Instant, sent: Option<std::time::SystemTime>) -> Self {
+		Self { arrival, sent }
 	}
 }
 
-const NULL_PID: u16 = 0x1fff;
+impl From<std::time::Instant> for Arrival {
+	fn from(arrival: std::time::Instant) -> Self {
+		Self::new(arrival, None)
+	}
+}
 
 /// Frames the input into packets and reads what every program shares: sync, each PID's
 /// continuity, the latest PCR on each PID, the PAT, and the standalone SI sections.
@@ -51,24 +61,25 @@ pub struct Demux {
 	pat_crc_error: u64,
 	/// The latest PCR on each PID, so a program whose PMT names its clock starts from the PCR
 	/// already seen. The 13-bit PID namespace bounds it.
-	pcrs: HashMap<u16, Pcr>,
+	pcrs: HashMap<Pid, Pcr>,
 	/// Reassemblers for the standalone SI PIDs, when anything reads them.
-	si: Option<HashMap<u16, SectionReassembler>>,
+	si: Option<HashMap<Pid, SectionReassembler>>,
 	/// The SI sections the current packet completed.
 	sections: Vec<Bytes>,
 }
 
 /// One packet, and what the shared layer read out of it.
+#[non_exhaustive]
 pub struct Packet<'a> {
 	/// The complete transport packet, including its sync byte.
-	pub pkt: &'a [u8; crate::PACKET_SIZE],
+	pub pkt: &'a [u8; crate::packet::PACKET_SIZE],
 	/// Arrival time of the chunk that completed this packet.
 	pub arrival: std::time::Instant,
 	/// When the transport says the chunk that completed it was sent, as `arrival` is when that
 	/// chunk arrived.
 	pub sent: Option<std::time::SystemTime>,
 	/// The 13-bit transport PID.
-	pub pid: u16,
+	pub pid: Pid,
 	/// The packet's offset in the input.
 	pub offset: u64,
 	/// Packets framed through this one, every PID and null stuffing included.
@@ -80,15 +91,16 @@ pub struct Packet<'a> {
 	/// The SI sections this packet completed.
 	pub sections: &'a [Bytes],
 	/// The latest PCR on each PID, through this packet.
-	pub pcrs: &'a HashMap<u16, Pcr>,
+	pub pcrs: &'a HashMap<Pid, Pcr>,
 }
 
 /// A PID's latest PCR.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct Pcr {
 	/// Position of the PCR's reference byte.
 	pub at: u64,
-	/// The raw 42-bit PCR in 27 MHz ticks, wrapped; [`Placement::pcr`](crate::Placement::pcr) unwraps it.
+	/// The raw 42-bit PCR in 27 MHz ticks, wrapped; [`Placement::pcr`](crate::clock::Placement::pcr) unwraps it.
 	pub raw: u64,
 	/// Arrival of the chunk that completed the PCR packet.
 	pub arrival: std::time::Instant,
@@ -132,12 +144,12 @@ impl Demux {
 		self.health.routed(&self.scratch, at);
 		self.packets += 1;
 		let offset = self.position + at as u64;
-		let pkt: &[u8; crate::PACKET_SIZE] = self.scratch.get(at..)?.first_chunk()?;
-		let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
+		let pkt: &[u8; crate::packet::PACKET_SIZE] = self.scratch.get(at..)?.first_chunk()?;
+		let pid = Pid::of(pkt);
 		let continuation = self.health.packet(pkt);
 
 		// Chunks that ended before this packet did are framed already: forget them.
-		let end = offset + crate::PACKET_SIZE as u64;
+		let end = offset + crate::packet::PACKET_SIZE as u64;
 		while self.arrivals.len() > 1 && self.arrivals.front().is_some_and(|(pos, _)| *pos < end) {
 			self.arrivals.pop_front();
 		}
@@ -146,7 +158,7 @@ impl Demux {
 		// A retransmission repeats a clock sample rather than taking a new one, and a packet the
 		// demodulator flagged corrupt has an adaptation field as untrustworthy as its payload.
 		if continuation != Continuation::Duplicate
-			&& pid != NULL_PID
+			&& pid != Pid::NULL
 			&& pkt[1] & 0x80 == 0
 			&& adaptation_valid(pkt)
 			&& let Some(raw) = pcr(pkt)
@@ -191,14 +203,14 @@ impl Demux {
 
 	/// Where [`next`](Self::next) frames from: the input offset of the first byte not yet framed,
 	/// and the framer's state there, for [`peek`](Self::peek) to read ahead from.
-	pub fn cursor(&self) -> (u64, Framer) {
+	pub(crate) fn cursor(&self) -> (u64, Framer) {
 		(self.position + self.off as u64, self.framer)
 	}
 
 	/// Frame the next whole packet at or after input offset `*at` without routing it, advancing
 	/// `*at` and `framer` as [`next`](Self::next) would. `None` once only a partial packet
 	/// remains, with both left where more input resumes.
-	pub fn peek(&self, at: &mut u64, framer: &mut Framer) -> Option<(u64, &[u8; crate::PACKET_SIZE])> {
+	pub(crate) fn peek(&self, at: &mut u64, framer: &mut Framer) -> Option<(u64, &[u8; crate::packet::PACKET_SIZE])> {
 		let mut off = usize::try_from(at.checked_sub(self.position)?).ok()?;
 		if off > self.scratch.len() {
 			return None;
@@ -212,7 +224,7 @@ impl Demux {
 
 	/// Continue reading the PAT from the routing cursor without consuming input or copying the
 	/// table collected.
-	pub fn pat_reader(&self) -> PatReader {
+	pub(crate) fn pat_reader(&self) -> PatReader {
 		self.pat.clone()
 	}
 
@@ -263,7 +275,7 @@ impl Demux {
 	}
 
 	/// `pid` changed route: its next packet starts a fresh chain.
-	pub fn restart(&mut self, pid: u16) {
+	pub fn restart(&mut self, pid: Pid) {
 		self.health.restart(pid);
 	}
 

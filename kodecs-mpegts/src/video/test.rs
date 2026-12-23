@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::{Arc, atomic::Ordering};
 
-fn pending(staging: &Arc<crate::Staging>, data: &[u8], pts: Option<u64>) -> Pes {
+fn pending(staging: &Arc<crate::pes::Staging>, data: &[u8], pts: Option<u64>) -> Pes {
 	let start = crate::psi::PesStart {
 		header: &[],
 		stream_id: 0xe0,
@@ -10,7 +10,7 @@ fn pending(staging: &Arc<crate::Staging>, data: &[u8], pts: Option<u64>) -> Pes 
 		data_len: None,
 		data,
 	};
-	Pes::start(staging.clone(), &start, pts, crate::Carriage::Payload).unwrap()
+	Pes::start(staging.clone(), &start, pts, crate::pes::Carriage::Payload).unwrap()
 }
 
 fn drain(assembly: &mut Assembly, eof: bool, units: &mut Vec<Unit>) {

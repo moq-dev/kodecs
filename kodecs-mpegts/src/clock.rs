@@ -1,4 +1,5 @@
 //! Program-clock interpolation and elementary stream timing.
+use crate::Pid;
 use crate::mux_rate::PCR_WRAP;
 use std::collections::{HashMap, HashSet, VecDeque};
 /// The PCR clock, in Hz.
@@ -65,7 +66,7 @@ pub struct Placement {
 	/// The last PCR, raw.
 	raw: u64,
 	/// Counts the timebases ended, so a PES never takes a PCR from one it did not start in.
-	pub generation: u64,
+	generation: u64,
 }
 
 #[expect(
@@ -87,6 +88,11 @@ impl Placement {
 		}
 		self.raw = raw;
 		sample
+	}
+
+	/// The timebase running, counting those ended.
+	pub fn generation(&self) -> u64 {
+		self.generation
 	}
 
 	/// Whether `raw` steps back from the last PCR, modulo the wrap.
@@ -131,12 +137,23 @@ pub struct Span {
 	/// The last PCR before it.
 	before: Sample,
 	/// The [`Placement::generation`] it started in.
-	pub generation: u64,
+	generation: u64,
 	/// The program clock at its first byte, in its timebase's unwrapped 27 MHz ticks.
-	pub ticks: Option<u64>,
+	ticks: Option<u64>,
 }
 
 impl Span {
+	/// The [`Placement::generation`] it started in.
+	pub fn generation(&self) -> u64 {
+		self.generation
+	}
+
+	/// The program clock at its first byte, in its timebase's unwrapped 27 MHz ticks, once
+	/// [bracketed](Self::bracket) or [settled](Self::settle).
+	pub fn ticks(&self) -> Option<u64> {
+		self.ticks
+	}
+
 	/// Interpolate with `after`, the first PCR past it on its timebase.
 	pub fn bracket(&mut self, generation: u64, after: Sample) {
 		if self.ticks.is_none() && self.generation == generation {
@@ -166,9 +183,9 @@ pub struct Liveness {
 	elapsed: Option<u64>,
 	/// Per PID: access units delivered, and `elapsed` at the last one, or at registration.
 	/// Kept per PID rather than per route, so a PMT remap carries it like `retired_stats`.
-	streams: HashMap<u16, (u64, u64)>,
+	streams: HashMap<Pid, (u64, u64)>,
 	/// PIDs the PMT stopped listing: their counts stay, but they are not quiet.
-	retired: HashSet<u16>,
+	retired: HashSet<Pid>,
 }
 
 #[expect(
@@ -214,7 +231,7 @@ impl Liveness {
 	}
 
 	/// The PMT declared `pid`. Its silence counts from here until it delivers.
-	pub fn register(&mut self, pid: u16) {
+	pub fn register(&mut self, pid: Pid) {
 		let now = self.elapsed.unwrap_or(0);
 		let entry = self.streams.entry(pid).or_insert((0, now));
 		if self.retired.remove(&pid) {
@@ -223,14 +240,14 @@ impl Liveness {
 	}
 
 	/// The route on `pid` ended. Until a PMT declares it again it is not silent, only gone.
-	pub fn retire(&mut self, pid: u16) {
+	pub fn retire(&mut self, pid: Pid) {
 		if self.streams.contains_key(&pid) {
 			self.retired.insert(pid);
 		}
 	}
 
 	/// `pid` delivered `units` access units just now.
-	pub fn delivered(&mut self, pid: u16, units: u64) {
+	pub fn delivered(&mut self, pid: Pid, units: u64) {
 		if units == 0 {
 			return;
 		}
@@ -242,7 +259,7 @@ impl Liveness {
 	}
 
 	/// `pid`'s access units and how long it has been quiet.
-	pub fn stream(&self, pid: u16) -> (u64, Option<std::time::Duration>) {
+	pub fn stream(&self, pid: Pid) -> (u64, Option<std::time::Duration>) {
 		let Some(&(units, last)) = self.streams.get(&pid) else {
 			return (0, None);
 		};

@@ -1,3 +1,4 @@
+use crate::packet::Pid;
 use std::collections::HashMap;
 const VIDEO: u16 = 0x101;
 const MS: u64 = 27_000;
@@ -63,7 +64,7 @@ fn arrival_jitter_does_not_accumulate_on_the_health_clock() {
 	let mut health = super::Health::default();
 	let start = std::time::Instant::now();
 	health.advance(at(0, start));
-	health.pcr_pid(Some(VIDEO));
+	health.pcr_pid(Some(Pid(VIDEO)));
 	let mut feed = Feed::default();
 	for i in 0..=30 {
 		let ms = i * 50 + if i % 2 == 0 { 0 } else { 30 };
@@ -76,14 +77,14 @@ fn arrival_jitter_does_not_accumulate_on_the_health_clock() {
 		health.flush();
 	}
 	assert_eq!(health.now(), Some(1_500 * MS));
-	assert_eq!(health.errors.pids[&VIDEO].pcr_repetition_error, 0);
+	assert_eq!(health.errors.pids[&Pid(VIDEO)].pcr_repetition_error, 0);
 }
 #[test]
 fn discontinuity_without_pcr_does_not_hide_its_absence() {
 	let start = std::time::Instant::now();
 	let mut health = super::Health::default();
 	health.advance(at(0, start));
-	health.pcr_pid(Some(VIDEO));
+	health.pcr_pid(Some(Pid(VIDEO)));
 	let mut feed = Feed::default();
 	let mut flag = feed.header(VIDEO, false, true, false);
 	flag.extend_from_slice(&[183, 0x80]);
@@ -97,7 +98,11 @@ fn discontinuity_without_pcr_does_not_hide_its_absence() {
 		health.flush();
 	}
 	assert_eq!(
-		health.errors.pids.get(&VIDEO).map_or(0, |pid| pid.pcr_repetition_error),
+		health
+			.errors
+			.pids
+			.get(&Pid(VIDEO))
+			.map_or(0, |pid| pid.pcr_repetition_error),
 		1
 	);
 }
@@ -120,7 +125,7 @@ fn a_held_packet_is_graded_only_when_consumed() {
 #[test]
 fn adaptation_only_repeats_the_counter_without_advancing_it() {
 	let mut mux = super::Multiplex::default();
-	let mut clock: crate::TsPacket = crate::pcr_packet(42, 27).unwrap().try_into().unwrap();
+	let mut clock: crate::packet::TsPacket = crate::write::adaptation_packet(Pid(42), Some(27));
 	for cc in [14, 14, 15, 15] {
 		clock[3] = 0x20 | cc;
 		mux.packet(&clock);
@@ -147,31 +152,31 @@ fn a_snapshot_hands_over_its_pids_as_the_whole_does() {
 		health.flush();
 	};
 	let (mut from, mut feed) = (super::Health::default(), Feed::default());
-	from.pcr_pid(Some(VIDEO));
-	from.pmt_pids(&[PMT], None);
+	from.pcr_pid(Some(Pid(VIDEO)));
+	from.pmt_pids(&[Pid(PMT)], None);
 	for ms in (0..=1_000).step_by(50) {
 		if ms == 500 {
-			from.pts(VIDEO, from.now());
-			from.pts(AUDIO, from.now());
+			from.pts(Pid(VIDEO), from.now());
+			from.pts(Pid(AUDIO), from.now());
 		}
 		read(&mut from, &mut feed, ms);
 	}
-	assert!(from.errors.pids.contains_key(&PMT), "the PMT lapsed");
-	let some = from.on(&[VIDEO]);
-	assert!(some.pts.contains_key(&VIDEO) && !some.pts.contains_key(&AUDIO));
-	assert!(some.pmt.is_empty() && !some.errors.pids.contains_key(&PMT));
+	assert!(from.errors.pids.contains_key(&Pid(PMT)), "the PMT lapsed");
+	let some = from.on(&[Pid(VIDEO)]);
+	assert!(some.pts.contains_key(&Pid(VIDEO)) && !some.pts.contains_key(&Pid(AUDIO)));
+	assert!(some.pmt.is_empty() && !some.errors.pids.contains_key(&Pid(PMT)));
 	assert_eq!(some.errors.totals().pat_error, from.errors.totals().pat_error);
 
-	let all = from.on(&[VIDEO, PMT]);
-	assert_eq!(all.errors.pids.get(&PMT), from.errors.pids.get(&PMT));
-	for pid in [crate::Pid::PAT, VIDEO, PMT] {
+	let all = from.on(&[Pid(VIDEO), Pid(PMT)]);
+	assert_eq!(all.errors.pids.get(&Pid(PMT)), from.errors.pids.get(&Pid(PMT)));
+	for pid in [crate::Pid::PAT, Pid(VIDEO), Pid(PMT)] {
 		// A program that starts on the PID now, and counts one more interval if it takes the last one over.
 		let handed = |from: Option<&super::Health>| {
 			let (mut to, mut feed) = (super::Health::default(), Feed::default());
-			to.pcr_pid(Some(VIDEO));
+			to.pcr_pid(Some(Pid(VIDEO)));
 			read(&mut to, &mut feed, 1_000);
 			to.pat = super::Timer::default();
-			to.pmt_pids(&[PMT], None);
+			to.pmt_pids(&[Pid(PMT)], None);
 			if let Some(from) = from {
 				from.hand_over(pid, &mut to, true);
 			}
@@ -180,7 +185,7 @@ fn a_snapshot_hands_over_its_pids_as_the_whole_does() {
 			}
 			to.errors
 		};
-		assert_ne!(handed(Some(&from)), handed(None), "PID {pid:#x}");
-		assert_eq!(handed(Some(&all)), handed(Some(&from)), "PID {pid:#x}");
+		assert_ne!(handed(Some(&from)), handed(None), "PID {pid}");
+		assert_eq!(handed(Some(&all)), handed(Some(&from)), "PID {pid}");
 	}
 }

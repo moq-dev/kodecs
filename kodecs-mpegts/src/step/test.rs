@@ -14,9 +14,9 @@ fn judge(ts: &[u8], timed: &[u16]) -> Option<Step> {
 	let mut demux = Demux::default();
 	demux.push(ts, std::time::Instant::now().into());
 	let mut steps = Steps::default();
-	let timed = |pid| timed.contains(&pid);
+	let timed = |pid: Pid| timed.contains(&pid.as_u16());
 	let routes = Routes {
-		pcr_pid: Some(CLOCK),
+		pcr_pid: Some(Pid(CLOCK)),
 		timed: &timed,
 		now: None,
 		identity: None,

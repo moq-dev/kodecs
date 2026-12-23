@@ -1,5 +1,5 @@
 use super::*;
-use crate::is_complete_section;
+use crate::si::is_complete_section;
 #[test]
 fn section_validation() {
 	// section_length 27 (0x1b) -> 30 bytes total.
@@ -21,7 +21,7 @@ fn section_validation() {
 fn bounded_pes_length_includes_the_optional_header() {
 	for stream_id in [None, Some(0xbd)] {
 		let unit = PesUnit {
-			pid: 0x101,
+			pid: Pid(0x101),
 			is_video: false,
 			keyframe: false,
 			pts: 0,
@@ -116,12 +116,12 @@ fn placed_pts_unwraps_near_its_placement() {
 
 #[test]
 fn packetize_and_parse_every_stuffing_length() {
-	use crate::{Payload, discontinuity_indicator, payload, pcr, random_access_indicator};
+	use crate::packet::{Payload, discontinuity_indicator, payload, pcr, random_access_indicator};
 	for len in 0..=2 * 188 {
 		let data = vec![0xab; len];
 		let mut wire = Vec::new();
 		let unit = PesUnit {
-			pid: 100,
+			pid: Pid(100),
 			is_video: false,
 			keyframe: true,
 			pts: (1 << 33) + 5,
@@ -129,18 +129,18 @@ fn packetize_and_parse_every_stuffing_length() {
 			stream_id: None,
 		};
 		pes_packets(&mut wire, &unit, &data, true).unwrap();
-		wire.extend_from_slice(&pcr_packet(100, 27_000_299).unwrap());
+		wire.extend_from_slice(&adaptation_packet(Pid(100), Some(27_000_299)));
 		let (packets, []) = wire.as_chunks_mut::<188>() else {
 			panic!()
 		};
-		let mut counters = std::collections::HashMap::from([(100, 15)]);
+		let mut counters = std::collections::HashMap::from([(Pid(100), 15)]);
 		number(packets, &mut counters);
 		let (clock, media) = packets.split_last().unwrap();
 		assert_eq!(pcr(clock), Some(27_000_299));
 		assert_eq!(clock[3] & 15, media.last().unwrap()[3] & 15);
 		let mut pes = Vec::new();
 		for (index, p) in media.iter().enumerate() {
-			assert!(crate::adaptation_valid(p));
+			assert!(crate::packet::adaptation_valid(p));
 			assert_eq!(random_access_indicator(p), index == 0);
 			assert_eq!(discontinuity_indicator(p), index == 0);
 			assert_eq!(p[3] & 15, (15 + index as u8) & 15);
@@ -167,4 +167,15 @@ fn splice_lead_follows_clock_adjustment_and_preserves_bad_crc() {
 	let damaged = section.clone();
 	adjust_splice(&mut section, 20);
 	assert_eq!(section, damaged);
+}
+
+#[test]
+fn an_adaptation_packet_without_a_pcr_sets_no_flag() {
+	use crate::packet::{adaptation_valid, pcr};
+	let bare = adaptation_packet(Pid(0x1234), None);
+	assert_eq!(bare[..6], [0x47, 0x12, 0x34, 0x20, 183, 0]);
+	assert!(bare[6..].iter().all(|&byte| byte == 0xff));
+	assert!(adaptation_valid(&bare));
+	assert_eq!(pcr(&bare), None);
+	assert_eq!(pcr(&adaptation_packet(Pid(0x1234), Some(0))), Some(0));
 }

@@ -4,22 +4,22 @@ use super::*;
 
 /// A unit of `count` packets on PID `pid`.
 fn unit(pid: u8, count: usize) -> Vec<u8> {
-	let mut packet = [0u8; crate::PACKET_SIZE];
+	let mut packet = [0u8; crate::packet::PACKET_SIZE];
 	packet[0] = 0x47;
 	packet[2] = pid;
 	packet[3] = 0x10;
 	packet.repeat(count)
 }
 
-fn timing(ms: u128) -> Timing {
+fn timing(ms: u64) -> Timing {
 	Timing {
 		by: self::ms(ms),
 		decode: self::ms(ms),
 	}
 }
 
-fn ms(ms: u128) -> u128 {
-	ms * 1_000_000
+fn ms(ms: u64) -> Duration {
+	Duration::from_millis(ms)
 }
 
 /// A PAT and a PMT on PID 100 of a packet each, the clock on PID 1.
@@ -28,7 +28,7 @@ fn set_psi(schedule: &mut Schedule) {
 		.set_psi(Psi {
 			packets: [unit(0, 1), unit(100, 1)].concat(),
 			flagged: None,
-			clock: 1,
+			clock: Pid(1),
 		})
 		.unwrap();
 }
@@ -39,20 +39,14 @@ const RATE: u64 = 40 * PACKET;
 /// unit goes.
 const REACH: Duration = Duration::from_secs(1);
 /// A video-like buffer: far more than a slot passes on, and a large decoder buffer.
-const VIDEO: Buffer = Buffer {
-	rate: 100_000_000,
-	leak: None,
-	size: Some(1_000_000),
-	transport: 512,
-	reach: REACH,
-};
+const VIDEO: Buffer = Buffer::new(100_000_000).with_decoder(1_000_000, REACH);
 
 /// Every slot until the schedule is empty: (index, packets per PID, nulls).
-fn drain(schedule: &mut Schedule) -> Vec<(u128, HashMap<u16, usize>, usize)> {
+fn drain(schedule: &mut Schedule) -> Vec<(u128, HashMap<Pid, usize>, usize)> {
 	let mut slots = Vec::new();
 	while let Some(slot) = schedule.next(None).unwrap() {
 		let mut per_pid = HashMap::new();
-		for packet in slot.packets.as_chunks::<{ crate::PACKET_SIZE }>().0 {
+		for packet in slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0 {
 			*per_pid.entry(pid(packet)).or_default() += 1;
 		}
 		slots.push((slot.index, per_pid, slot.nulls));
@@ -64,21 +58,21 @@ fn drain(schedule: &mut Schedule) -> Vec<(u128, HashMap<u16, usize>, usize)> {
 /// and count the packets' worth of payload PID 1 sent.
 fn checked_transport(schedule: &mut Schedule, clock: u8) -> usize {
 	let rate = schedule.rate().unwrap();
-	let rx = schedule.buffers[&1].rate;
+	let rx = schedule.buffers[&Pid(1)].rate;
 	let mut null = unit(0, 1);
 	(null[1], null[2]) = (0x1f, 0xff);
 	let (mut fill, mut previous, mut sent) = (0.0f64, None::<f64>, 0);
 	while let Some(mut slot) = schedule.next(None).unwrap() {
 		sent += slot
 			.packets
-			.as_chunks::<{ crate::PACKET_SIZE }>()
+			.as_chunks::<{ crate::packet::PACKET_SIZE }>()
 			.0
 			.iter()
-			.filter(|packet| pid(*packet) == 1)
+			.filter(|packet| pid(*packet) == Pid(1))
 			.map(|packet| payload(packet).len())
 			.sum::<usize>();
 		for (position, packet) in slot
-			.layout(packet(&unit(clock, 1)), 100, packet(&null))
+			.layout(packet(&unit(clock, 1)), Pid(100), packet(&null))
 			.0
 			.chunks(188)
 			.enumerate()
@@ -88,7 +82,7 @@ fn checked_transport(schedule: &mut Schedule, clock: u8) -> usize {
 				fill = (fill - (at - previous) * rx as f64 / 8.0).max(0.0);
 			}
 			previous = Some(at);
-			if pid(packet) == 1 {
+			if pid(packet) == Pid(1) {
 				fill += 188.0;
 			}
 			assert!(fill <= 512.001, "PID1 transport buffer holds {fill} bytes");
@@ -106,9 +100,9 @@ fn wire(schedule: &mut Schedule, clock: &[u8]) -> Vec<(f64, Vec<u8>)> {
 	let mut out = Vec::new();
 	while let Some(mut slot) = schedule.next(None).unwrap() {
 		for (position, packet) in slot
-			.layout(packet(clock), 100, packet(&null))
+			.layout(packet(clock), Pid(100), packet(&null))
 			.0
-			.chunks(crate::PACKET_SIZE)
+			.chunks(crate::packet::PACKET_SIZE)
 			.enumerate()
 		{
 			let at = packet_start(slot.pcr, rate) + position as f64 * 1504.0 / rate;
@@ -124,24 +118,26 @@ fn wire(schedule: &mut Schedule, clock: &[u8]) -> Vec<(f64, Vec<u8>)> {
 fn a_placed_pes_yields_to_units_due_before_it_decodes() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(25));
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
 	let mut picture = unit(7, 200);
 	picture[1] |= 0x40;
 	schedule
-		.push_placed(7, (ms(50), ms(1_000)), 0, picture, true, Vec::new())
+		.push(Unit::placed(Pid(7), ms(50), ms(1_000), picture).with_keyframe(true))
 		.unwrap();
-	schedule.push(1, timing(100), unit(1, 30), true).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(100), unit(1, 30)).with_keyframe(true))
+		.unwrap();
 	let slots = drain(&mut schedule);
 	let last = slots
 		.iter()
-		.filter(|(_, pids, _)| pids.contains_key(&1))
+		.filter(|(_, pids, _)| pids.contains_key(&Pid(1)))
 		.map(|&(index, ..)| index)
 		.max();
 	assert!(
 		last.is_some_and(|last| last <= slot(ms(100))),
 		"the unit due at 100 ms goes out by slot {last:?}"
 	);
-	let sent: usize = slots.iter().filter_map(|(_, pids, _)| pids.get(&7)).sum();
+	let sent: usize = slots.iter().filter_map(|(_, pids, _)| pids.get(&Pid(7))).sum();
 	assert_eq!(sent, 200);
 }
 
@@ -152,10 +148,10 @@ fn a_placed_pes_yields_to_units_due_before_it_decodes() {
 fn tables_leading_a_placed_pes_go_out_by_its_placement() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(25));
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_tables(100);
+	schedule.set_tables(Pid(100));
 	set_psi(&mut schedule);
-	schedule.set_clock(1);
-	schedule.set_buffer(1, VIDEO).unwrap();
+	schedule.set_clock(Pid(1));
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
 	let tables = || Tables {
 		rate: Some(RATE),
 		added: Vec::new(),
@@ -164,14 +160,16 @@ fn tables_leading_a_placed_pes_go_out_by_its_placement() {
 	picture[1] |= 0x40;
 	schedule.lead(tables());
 	schedule
-		.push_placed(7, (ms(50), ms(1_000)), 0, picture, true, Vec::new())
+		.push(Unit::placed(Pid(7), ms(50), ms(1_000), picture).with_keyframe(true))
 		.unwrap();
 	schedule.lead(tables());
-	schedule.push(1, timing(100), unit(1, 30), true).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(100), unit(1, 30)).with_keyframe(true))
+		.unwrap();
 	let slots = drain(&mut schedule);
 	let last = slots
 		.iter()
-		.filter(|(_, pids, _)| pids.contains_key(&1))
+		.filter(|(_, pids, _)| pids.contains_key(&Pid(1)))
 		.map(|&(index, ..)| index)
 		.max();
 	assert!(
@@ -180,7 +178,7 @@ fn tables_leading_a_placed_pes_go_out_by_its_placement() {
 	);
 	// The copies leading the units and the grid's while the picture is queued, each period
 	// one and none while another is in Bsys.
-	let tables: usize = slots.iter().filter_map(|(_, pids, _)| pids.get(&100)).sum();
+	let tables: usize = slots.iter().filter_map(|(_, pids, _)| pids.get(&Pid(100))).sum();
 	assert_eq!(tables, 3);
 }
 
@@ -191,9 +189,11 @@ fn resumed_media_keeps_its_send_ahead() {
 		for window in [Duration::ZERO, Duration::from_millis(500)] {
 			let mut schedule = Schedule::<()>::new(window);
 			schedule.set_rate(rate).unwrap();
-			schedule.set_buffer(1, VIDEO).unwrap();
+			schedule.set_buffer(Pid(1), VIDEO).unwrap();
 			for time in [1_000, 7_000] {
-				schedule.push(1, timing(time), unit(1, 1), true).unwrap();
+				schedule
+					.push(Unit::new(Pid(1), timing(time), unit(1, 1)).with_keyframe(true))
+					.unwrap();
 			}
 			let mut sent = Vec::new();
 			while let Some(slot) = schedule.next(None).unwrap() {
@@ -202,7 +202,7 @@ fn resumed_media_keeps_its_send_ahead() {
 				}
 			}
 			assert_eq!(sent.len(), 2);
-			assert!(sent[1] >= slot(ms(7_000)).saturating_sub(ahead(Some(&VIDEO), slot(window.as_nanos()))));
+			assert!(sent[1] >= slot(ms(7_000)).saturating_sub(ahead(Some(&VIDEO), slot(window))));
 		}
 	}
 }
@@ -213,7 +213,9 @@ fn a_source_stall_flags_only_skipped_slots() {
 	for rate in [None, Some(RATE)] {
 		let mut schedule = Schedule::<()>::new(Duration::ZERO);
 		schedule.set_rate(rate).unwrap();
-		schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000), unit(1, 1)).with_keyframe(true))
+			.unwrap();
 		let mut slots = Vec::new();
 		while let Some(slot) = schedule.next(None).unwrap() {
 			slots.push((slot.index, slot.discontinuity));
@@ -238,9 +240,9 @@ fn a_stall_flags_the_jump_to_the_tables_leading_a_placed_unit() {
 	for rate in [None, Some(RATE)] {
 		let mut schedule = Schedule::<()>::new(Duration::ZERO);
 		schedule.set_rate(rate).unwrap();
-		schedule.set_tables(100);
+		schedule.set_tables(Pid(100));
 		set_psi(&mut schedule);
-		schedule.set_clock(1);
+		schedule.set_clock(Pid(1));
 		let tables = || Tables {
 			rate,
 			added: Vec::new(),
@@ -249,7 +251,7 @@ fn a_stall_flags_the_jump_to_the_tables_leading_a_placed_unit() {
 		for place in [ms(1_000), ms(10_000)] {
 			schedule.lead(tables());
 			schedule
-				.push_placed(7, (place, place), 0, unit(7, 1), true, Vec::new())
+				.push(Unit::placed(Pid(7), place, place, unit(7, 1)).with_keyframe(true))
 				.unwrap();
 			while let Some(slot) = schedule.next(None).unwrap() {
 				slots.push((slot.index, slot.discontinuity));
@@ -278,25 +280,32 @@ fn an_opening_holds_placed_units_for_a_pcr_interval() {
 		let first = |open: bool| {
 			let mut schedule = Schedule::<()>::new(Duration::ZERO);
 			schedule.set_rate(rate).unwrap();
-			schedule.set_tables(100);
+			schedule.set_tables(Pid(100));
 			set_psi(&mut schedule);
-			schedule.set_clock(1);
-			schedule.set_buffer(1, VIDEO).unwrap();
+			schedule.set_clock(Pid(1));
+			schedule.set_buffer(Pid(1), VIDEO).unwrap();
 			if open {
 				schedule.open();
 			}
 			assert_eq!(schedule.clocking(), open);
 			let mut section = unit(7, 1);
 			section[1] |= 0x40;
-			schedule.push_placed(7, (0, 0), 1, section, false, Vec::new()).unwrap();
-			schedule.lead(Tables { rate, added: vec![1] });
-			schedule.push(1, timing(10), unit(1, 3), true).unwrap();
+			schedule
+				.push(Unit::placed(Pid(7), Duration::ZERO, Duration::ZERO, section).with_prefix(1))
+				.unwrap();
+			schedule.lead(Tables {
+				rate,
+				added: vec![Pid(1)],
+			});
+			schedule
+				.push(Unit::new(Pid(1), timing(10), unit(1, 3)).with_keyframe(true))
+				.unwrap();
 			let slots = drain(&mut schedule);
 			assert!(!schedule.clocking());
 			let on = |pid: u16| {
 				slots
 					.iter()
-					.find(|(_, pids, _)| pids.contains_key(&pid))
+					.find(|(_, pids, _)| pids.contains_key(&Pid(pid)))
 					.map(|&(index, ..)| index)
 			};
 			(on(100).unwrap(), on(1).unwrap(), on(7).unwrap())
@@ -316,22 +325,27 @@ fn clocked_packets_follow_the_opening_without_the_media() {
 	for rate in [None, Some(RATE)] {
 		let mut schedule = Schedule::<()>::new(Duration::ZERO);
 		schedule.set_rate(rate).unwrap();
-		schedule.set_tables(100);
+		schedule.set_tables(Pid(100));
 		set_psi(&mut schedule);
-		schedule.set_clock(1);
-		schedule.set_buffer(1, VIDEO).unwrap();
-		schedule.set_buffer(0x11, Buffer::SYSTEM).unwrap();
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
+		schedule.set_buffer(Pid(0x11), Buffer::SYSTEM).unwrap();
 		schedule.open();
 		schedule.push_clocked(unit(0x11, 1)).unwrap();
-		schedule.lead(Tables { rate, added: vec![1] });
-		schedule.push(1, timing(10), unit(1, 3), true).unwrap();
+		schedule.lead(Tables {
+			rate,
+			added: vec![Pid(1)],
+		});
+		schedule
+			.push(Unit::new(Pid(1), timing(10), unit(1, 3)).with_keyframe(true))
+			.unwrap();
 		assert!(schedule.clocking());
 		let slots = drain(&mut schedule);
 		assert!(!schedule.clocking());
 		let on = |pid: u16| {
 			slots
 				.iter()
-				.find(|(_, pids, _)| pids.contains_key(&pid))
+				.find(|(_, pids, _)| pids.contains_key(&Pid(pid)))
 				.map(|&(index, ..)| index)
 		};
 		assert_eq!((on(100), on(1)), (Some(0), Some(0)), "{rate:?}");
@@ -347,15 +361,20 @@ fn clocked_packets_follow_the_opening_across_a_gap() {
 	for rate in [None, Some(RATE)] {
 		let mut schedule = Schedule::<()>::new(Duration::ZERO);
 		schedule.set_rate(rate).unwrap();
-		schedule.set_tables(100);
+		schedule.set_tables(Pid(100));
 		set_psi(&mut schedule);
-		schedule.set_clock(1);
-		schedule.set_buffer(1, VIDEO).unwrap();
-		schedule.set_buffer(0x11, Buffer::SYSTEM).unwrap();
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
+		schedule.set_buffer(Pid(0x11), Buffer::SYSTEM).unwrap();
 		schedule.open();
 		schedule.push_clocked(unit(0x11, 1)).unwrap();
-		schedule.lead(Tables { rate, added: vec![1] });
-		schedule.push(1, timing(10), unit(1, 1), true).unwrap();
+		schedule.lead(Tables {
+			rate,
+			added: vec![Pid(1)],
+		});
+		schedule
+			.push(Unit::new(Pid(1), timing(10), unit(1, 1)).with_keyframe(true))
+			.unwrap();
 		// The next frame is ten seconds out, far past a skip.
 		let known = Some(400);
 		let mut indexes = Vec::new();
@@ -364,10 +383,10 @@ fn clocked_packets_follow_the_opening_across_a_gap() {
 			indexes.push(slot.index);
 			if slot
 				.packets
-				.as_chunks::<{ crate::PACKET_SIZE }>()
+				.as_chunks::<{ crate::packet::PACKET_SIZE }>()
 				.0
 				.iter()
-				.any(|packet| pid(packet) == 0x11)
+				.any(|packet| pid(packet) == Pid(0x11))
 			{
 				held = Some(slot.index);
 				break;
@@ -384,7 +403,7 @@ fn clocked_packets_follow_the_opening_across_a_gap() {
 /// A PAT and a PMT on PID 100 of `count` packets, each packet marked `mark`.
 fn marked_tables(mark: u8, count: usize) -> Vec<u8> {
 	let mut packets = [unit(0, 1), unit(100, count)].concat();
-	for packet in packets.as_chunks_mut::<{ crate::PACKET_SIZE }>().0 {
+	for packet in packets.as_chunks_mut::<{ crate::packet::PACKET_SIZE }>().0 {
 		packet[4] = mark;
 	}
 	packets
@@ -393,10 +412,10 @@ fn marked_tables(mark: u8, count: usize) -> Vec<u8> {
 /// The mark of each table packet laid in `slot`.
 fn table_marks(slot: &Slot) -> Vec<u8> {
 	slot.packets
-		.as_chunks::<{ crate::PACKET_SIZE }>()
+		.as_chunks::<{ crate::packet::PACKET_SIZE }>()
 		.0
 		.iter()
-		.filter(|packet| matches!(pid(*packet), 0 | 100))
+		.filter(|packet| matches!(pid(*packet), Pid(0) | Pid(100)))
 		.map(|packet| packet[4])
 		.collect()
 }
@@ -407,13 +426,13 @@ fn table_marks(slot: &Slot) -> Vec<u8> {
 fn the_tables_lay_as_they_stand_when_they_begin() {
 	let mut schedule = Schedule::<()>::new(Duration::from_secs(1));
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_tables(100);
-	schedule.set_clock(1);
-	schedule.set_buffer(1, VIDEO).unwrap();
+	schedule.set_tables(Pid(100));
+	schedule.set_clock(Pid(1));
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
 	let psi = |mark: u8| Psi {
 		packets: marked_tables(mark, 12),
 		flagged: None,
-		clock: 1,
+		clock: Pid(1),
 	};
 	schedule.set_psi(psi(1)).unwrap();
 	for ms in [500, 600] {
@@ -421,7 +440,9 @@ fn the_tables_lay_as_they_stand_when_they_begin() {
 			rate: Some(RATE),
 			added: Vec::new(),
 		});
-		schedule.push(1, timing(ms), unit(1, 1), true).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(ms), unit(1, 1)).with_keyframe(true))
+			.unwrap();
 	}
 	schedule.set_psi(psi(2)).unwrap();
 	let mut marks = Vec::new();
@@ -443,13 +464,7 @@ fn the_tables_lay_as_they_stand_when_they_begin() {
 /// revised the tables, frequent the copies the media leads, or changed the rate.
 #[test]
 fn repeats_cost_no_deadline() {
-	const AUDIO: Buffer = Buffer {
-		rate: 2_000_000,
-		leak: None,
-		size: Some(3_584),
-		transport: 512,
-		reach: Duration::from_millis(40),
-	};
+	const AUDIO: Buffer = Buffer::new(2_000_000).with_decoder(3_584, Duration::from_millis(40));
 	// Audio of a packet every 20 or 10 ms, or all-keyframe video at 25 fps of 8, 20 or 60
 	// packets a frame, the last near the rate.
 	let media = [
@@ -461,7 +476,7 @@ fn repeats_cost_no_deadline() {
 	];
 	// The media leads a copy every 500 ms, at keyframes every 200 ms, at a keyframe 40 ms
 	// after each 500 ms copy, every 40 ms, or with every frame.
-	let cadences: [fn(u128) -> bool; 5] = [
+	let cadences: [fn(u64) -> bool; 5] = [
 		|ms| ms % 500 == 0,
 		|ms| ms % 200 == 0,
 		|ms| ms % 500 == 0 || ms % 500 == 40,
@@ -486,7 +501,7 @@ fn repeats_cost_no_deadline() {
 	struct Case {
 		delay: Duration,
 		count: usize,
-		media: (Buffer, u128, usize),
+		media: (Buffer, u64, usize),
 		cadence: usize,
 		change: Change,
 	}
@@ -496,13 +511,13 @@ fn repeats_cost_no_deadline() {
 		let mut schedule = Schedule::<()>::new(case.delay);
 		schedule.grid = grid;
 		schedule.set_rate(Some(RATE)).unwrap();
-		schedule.set_tables(100);
-		schedule.set_clock(1);
-		schedule.set_buffer(1, buffer).unwrap();
+		schedule.set_tables(Pid(100));
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(1), buffer).unwrap();
 		let psi = |mark: u8, count: usize| Psi {
 			packets: marked_tables(mark, count),
 			flagged: None,
-			clock: 1,
+			clock: Pid(1),
 		};
 		schedule.set_psi(psi(1, case.count)).unwrap();
 		let (mut mark, mut rate, mut pats) = (1, RATE, 0);
@@ -525,12 +540,14 @@ fn repeats_cost_no_deadline() {
 					added: Vec::new(),
 				});
 			}
-			schedule.push(1, timing(ms), unit(1, size), true).unwrap();
+			schedule
+				.push(Unit::new(Pid(1), timing(ms), unit(1, size)).with_keyframe(true))
+				.unwrap();
 			loop {
 				match schedule.next(Some(slot(self::ms(ms)))) {
 					Ok(Some(slot)) => {
-						let packets = slot.packets.as_chunks::<{ crate::PACKET_SIZE }>().0;
-						pats += packets.iter().filter(|packet| pid(*packet) == 0).count();
+						let packets = slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+						pats += packets.iter().filter(|packet| pid(*packet) == Pid(0)).count();
 					}
 					Ok(None) => break,
 					Err(err) => return (Some(err.to_string()), pats),
@@ -583,7 +600,7 @@ fn repeats_cost_no_deadline() {
 /// The slots a copy of a PAT and a `count`-packet PMT stays in Bsys under a mux `rate`, at
 /// its Rsys floor, which a copy due meanwhile adds nothing to.
 fn padded_drain(rate: Option<u64>, count: usize) -> u128 {
-	let drain = ((1 + count) * crate::PACKET_SIZE) as u128 * 8 * 1_000_000_000 / system_rate(0);
+	let drain = ((1 + count) * crate::packet::PACKET_SIZE) as u128 * 8 * 1_000_000_000 / system_rate(0);
 	rate.map_or(0, |_| drain.div_ceil(PCR_INTERVAL.as_nanos()))
 }
 
@@ -601,14 +618,14 @@ fn the_grid_repeats_the_tables_while_media_flows() {
 	{
 		let mut schedule = Schedule::<()>::new(Duration::ZERO);
 		schedule.set_rate(rate).unwrap();
-		schedule.set_tables(100);
-		schedule.set_clock(1);
-		schedule.set_buffer(1, VIDEO).unwrap();
+		schedule.set_tables(Pid(100));
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
 		schedule
 			.set_psi(Psi {
 				packets: marked_tables(1, count),
 				flagged: None,
-				clock: 1,
+				clock: Pid(1),
 			})
 			.unwrap();
 		for ms in (0..2_000).step_by(40) {
@@ -618,16 +635,18 @@ fn the_grid_repeats_the_tables_while_media_flows() {
 					added: Vec::new(),
 				});
 			}
-			schedule.push(1, timing(ms), unit(1, 1), ms % 1_000 == 0).unwrap();
+			schedule
+				.push(Unit::new(Pid(1), timing(ms), unit(1, 1)).with_keyframe(ms % 1_000 == 0))
+				.unwrap();
 		}
 		let mut pats = Vec::new();
 		let mut last = 0;
 		while let Some(slot) = schedule.next(known).unwrap() {
-			let packets = slot.packets.as_chunks::<{ crate::PACKET_SIZE }>().0;
-			if packets.iter().any(|packet| pid(packet) == 0) {
+			let packets = slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+			if packets.iter().any(|packet| pid(packet) == Pid(0)) {
 				pats.push(slot.index);
 			}
-			if packets.iter().any(|packet| pid(packet) == 1) {
+			if packets.iter().any(|packet| pid(packet) == Pid(1)) {
 				last = slot.index;
 			}
 		}
@@ -667,25 +686,19 @@ fn si_section() -> Vec<u8> {
 /// the PID never interleave.
 #[test]
 fn the_grid_repeats_si_across_a_send_ahead_spread() {
-	const AUDIO: Buffer = Buffer {
-		rate: 2_000_000,
-		leak: None,
-		size: Some(3_584),
-		transport: 512,
-		reach: Duration::from_millis(40),
-	};
+	const AUDIO: Buffer = Buffer::new(2_000_000).with_decoder(3_584, Duration::from_millis(40));
 	for rate in [None, Some(RATE)] {
 		let mut schedule = Schedule::<()>::new(Duration::from_secs(2));
 		schedule.set_rate(rate).unwrap();
-		schedule.set_tables(100);
-		schedule.set_clock(1);
-		schedule.set_buffer(1, VIDEO).unwrap();
-		schedule.set_buffer(2, AUDIO).unwrap();
-		schedule.set_buffer(0x11, Buffer::SYSTEM).unwrap();
+		schedule.set_tables(Pid(100));
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
+		schedule.set_buffer(Pid(2), AUDIO).unwrap();
+		schedule.set_buffer(Pid(0x11), Buffer::SYSTEM).unwrap();
 		set_psi(&mut schedule);
 		schedule
 			.set_si(
-				(0x11, 0x42),
+				(Pid(0x11), 0x42),
 				Si {
 					packets: si_section(),
 					period: Duration::from_millis(500),
@@ -702,22 +715,24 @@ fn the_grid_repeats_si_across_a_send_ahead_spread() {
 				true => [si_section(), media].concat(),
 				false => media,
 			};
-			schedule.push(pid, timing(ms), packets, ms == 0).unwrap();
+			schedule
+				.push(Unit::new(Pid(pid), timing(ms), packets).with_keyframe(ms == 0))
+				.unwrap();
 		}
 		let (mut copies, mut last, mut open) = (Vec::new(), 0, 0);
 		while let Some(slot) = schedule.next(None).unwrap() {
-			for packet in slot.packets.as_chunks::<{ crate::PACKET_SIZE }>().0 {
+			for packet in slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0 {
 				match pid(packet) {
-					0x11 if packet[1] & 0x40 != 0 => {
+					Pid(0x11) if packet[1] & 0x40 != 0 => {
 						assert_eq!(open, 0, "{rate:?}: a section begins inside another");
 						copies.push(slot.index);
 						open = 2;
 					}
-					0x11 => {
+					Pid(0x11) => {
 						assert!(open > 0, "{rate:?}: a section continues none");
 						open -= 1;
 					}
-					2 => last = slot.index,
+					Pid(2) => last = slot.index,
 					_ => {}
 				}
 			}
@@ -727,7 +742,7 @@ fn the_grid_repeats_si_across_a_send_ahead_spread() {
 		copies.push(last);
 		for pair in copies.windows(2) {
 			assert!(
-				(pair[1] - pair[0]) * PCR_INTERVAL.as_nanos() < ms(1_000),
+				(pair[1] - pair[0]) * PCR_INTERVAL.as_nanos() < ms(1_000).as_nanos(),
 				"{rate:?}: SI {pair:?} slots apart, past its 1 s limit"
 			);
 		}
@@ -739,14 +754,8 @@ fn the_grid_repeats_si_across_a_send_ahead_spread() {
 /// force across the gap, and never the revision ahead of its media or the old version after it.
 #[test]
 fn the_grid_repeats_si_in_force_across_a_revision() {
-	const AUDIO: Buffer = Buffer {
-		rate: 2_000_000,
-		leak: None,
-		size: Some(3_584),
-		transport: 512,
-		reach: Duration::from_millis(40),
-	};
-	const REVISED: u128 = 2_960;
+	const AUDIO: Buffer = Buffer::new(2_000_000).with_decoder(3_584, Duration::from_millis(40));
+	const REVISED: u64 = 2_960;
 	for (rate, sub) in [None, Some(RATE)]
 		.into_iter()
 		.flat_map(|rate| [0, 1].map(|sub| (rate, sub)))
@@ -754,8 +763,8 @@ fn the_grid_repeats_si_in_force_across_a_revision() {
 		// Two sub-tables (extensions 1 and 0x201), the revision bumping `sub`'s version.
 		let section = |revised: bool| {
 			let mut packets = [si_section(), si_section()].concat();
-			packets[crate::PACKET_SIZE * 3 + 8] = 2;
-			packets[crate::PACKET_SIZE * 3 * sub + 10] |= u8::from(revised) << 1;
+			packets[crate::packet::PACKET_SIZE * 3 + 8] = 2;
+			packets[crate::packet::PACKET_SIZE * 3 * sub + 10] |= u8::from(revised) << 1;
 			packets
 		};
 		let si = |revised: bool| Si {
@@ -764,13 +773,13 @@ fn the_grid_repeats_si_in_force_across_a_revision() {
 		};
 		let mut schedule = Schedule::<()>::new(Duration::from_secs(2));
 		schedule.set_rate(rate).unwrap();
-		schedule.set_tables(100);
-		schedule.set_clock(1);
-		schedule.set_buffer(1, VIDEO).unwrap();
-		schedule.set_buffer(2, AUDIO).unwrap();
-		schedule.set_buffer(0x11, Buffer::SYSTEM).unwrap();
+		schedule.set_tables(Pid(100));
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
+		schedule.set_buffer(Pid(2), AUDIO).unwrap();
+		schedule.set_buffer(Pid(0x11), Buffer::SYSTEM).unwrap();
 		set_psi(&mut schedule);
-		schedule.set_si((0x11, 0x42), si(false)).unwrap();
+		schedule.set_si((Pid(0x11), 0x42), si(false)).unwrap();
 		schedule.lead(Tables {
 			rate,
 			added: Vec::new(),
@@ -779,18 +788,20 @@ fn the_grid_repeats_si_in_force_across_a_revision() {
 			let (on, media) = if ms < 2_000 { (1, unit(1, 2)) } else { (2, unit(2, 1)) };
 			let packets = match ms % 500 < 40 || ms == REVISED {
 				true => {
-					schedule.set_si((0x11, 0x42), si(ms >= REVISED)).unwrap();
+					schedule.set_si((Pid(0x11), 0x42), si(ms >= REVISED)).unwrap();
 					[section(ms >= REVISED), media].concat()
 				}
 				false => media,
 			};
-			schedule.push(on, timing(ms), packets, ms == 0).unwrap();
+			schedule
+				.push(Unit::new(Pid(on), timing(ms), packets).with_keyframe(ms == 0))
+				.unwrap();
 		}
 		let (mut copies, mut last, mut revised) = (Vec::new(), 0, None);
 		while let Some(slot) = schedule.next(None).unwrap() {
-			for packet in slot.packets.as_chunks::<{ crate::PACKET_SIZE }>().0 {
+			for packet in slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0 {
 				match pid(packet) {
-					0x11 if packet[1] & 0x40 != 0 => {
+					Pid(0x11) if packet[1] & 0x40 != 0 => {
 						if usize::from(packet[8] / 2) == sub {
 							let new = packet[10] & 0x02 != 0;
 							assert!(
@@ -805,7 +816,7 @@ fn the_grid_repeats_si_in_force_across_a_revision() {
 							copies.push(slot.index);
 						}
 					}
-					2 => last = slot.index,
+					Pid(2) => last = slot.index,
 					_ => {}
 				}
 			}
@@ -817,7 +828,7 @@ fn the_grid_repeats_si_in_force_across_a_revision() {
 		copies.push(last);
 		for pair in copies.windows(2) {
 			assert!(
-				(pair[1] - pair[0]) * PCR_INTERVAL.as_nanos() < ms(1_000),
+				(pair[1] - pair[0]) * PCR_INTERVAL.as_nanos() < ms(1_000).as_nanos(),
 				"{rate:?} {sub}: SI {pair:?} slots apart, past its 1 s limit"
 			);
 		}
@@ -830,13 +841,13 @@ fn the_grid_repeats_si_in_force_across_a_revision() {
 fn the_grid_repeats_on_after_the_flagged_copy() {
 	let mut schedule = Schedule::<()>::new(Duration::ZERO);
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_tables(100);
-	schedule.set_clock(1);
-	schedule.set_buffer(1, VIDEO).unwrap();
+	schedule.set_tables(Pid(100));
+	schedule.set_clock(Pid(1));
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
 	let psi = |flagged: bool| Psi {
 		packets: marked_tables(1, 1),
 		flagged: flagged.then(|| marked_tables(2, 1)),
-		clock: 1,
+		clock: Pid(1),
 	};
 	schedule.set_psi(psi(true)).unwrap();
 	for ms in (0..2_000).step_by(40) {
@@ -846,15 +857,17 @@ fn the_grid_repeats_on_after_the_flagged_copy() {
 				added: Vec::new(),
 			});
 		}
-		schedule.push(1, timing(ms), unit(1, 1), ms % 1_000 == 0).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(ms), unit(1, 1)).with_keyframe(ms % 1_000 == 0))
+			.unwrap();
 	}
 	let mut pats = Vec::new();
 	while let Some(slot) = schedule.next(Some(slot(ms(4_000)))).unwrap() {
 		if slot.begun > 0 && pats.is_empty() {
 			schedule.set_psi(psi(false)).unwrap();
 		}
-		let packets = slot.packets.as_chunks::<{ crate::PACKET_SIZE }>().0;
-		if packets.iter().any(|packet| pid(packet) == 0) {
+		let packets = slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+		if packets.iter().any(|packet| pid(packet) == Pid(0)) {
 			pats.push(slot.index);
 		}
 	}
@@ -872,8 +885,8 @@ fn the_grid_repeats_on_after_the_flagged_copy() {
 /// they share the slots, whatever the send-ahead window, and with a frame falling due late.
 #[test]
 fn no_copy_interrupts_another_unpadded() {
-	let every: Vec<u128> = (0..2_000).step_by(40).collect();
-	let late: Vec<u128> = [0, 40, 50].into_iter().chain((80..2_000).step_by(40)).collect();
+	let every: Vec<u64> = (0..2_000).step_by(40).collect();
+	let late: Vec<u64> = [0, 40, 50].into_iter().chain((80..2_000).step_by(40)).collect();
 	let leads = [
 		every.clone(),
 		vec![0, 1_000, 1_040],
@@ -890,13 +903,13 @@ fn no_copy_interrupts_another_unpadded() {
 	}
 	for (window, count, frames, leads) in cases {
 		let mut schedule = Schedule::<()>::new(Duration::from_millis(window));
-		schedule.set_tables(100);
-		schedule.set_clock(1);
-		schedule.set_buffer(1, VIDEO).unwrap();
+		schedule.set_tables(Pid(100));
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
 		// Each PMT packet carries its place in the section.
 		let mut packets = marked_tables(1, count);
 		for (n, packet) in packets
-			.as_chunks_mut::<{ crate::PACKET_SIZE }>()
+			.as_chunks_mut::<{ crate::packet::PACKET_SIZE }>()
 			.0
 			.iter_mut()
 			.enumerate()
@@ -907,7 +920,7 @@ fn no_copy_interrupts_another_unpadded() {
 			.set_psi(Psi {
 				packets,
 				flagged: None,
-				clock: 1,
+				clock: Pid(1),
 			})
 			.unwrap();
 		for &ms in frames {
@@ -917,15 +930,17 @@ fn no_copy_interrupts_another_unpadded() {
 					added: Vec::new(),
 				});
 			}
-			schedule.push(1, timing(ms), unit(1, 1), ms % 1_000 == 0).unwrap();
+			schedule
+				.push(Unit::new(Pid(1), timing(ms), unit(1, 1)).with_keyframe(ms % 1_000 == 0))
+				.unwrap();
 		}
 		let mut places = Vec::new();
 		while let Some(slot) = schedule.next(Some(slot(ms(4_000)))).unwrap() {
-			let packets = slot.packets.as_chunks::<{ crate::PACKET_SIZE }>().0;
+			let packets = slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
 			places.extend(
 				packets
 					.iter()
-					.filter(|packet| pid(*packet) == 100)
+					.filter(|packet| pid(*packet) == Pid(100))
 					.map(|packet| packet[5]),
 			);
 		}
@@ -945,17 +960,17 @@ fn no_copy_interrupts_another_unpadded() {
 fn a_slot_lays_each_version_once_unpadded() {
 	for window in [0, 100, 1_000] {
 		let mut schedule = Schedule::<()>::new(Duration::from_millis(window));
-		schedule.set_tables(100);
-		schedule.set_clock(1);
-		schedule.set_buffer(1, VIDEO).unwrap();
+		schedule.set_tables(Pid(100));
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
 		let psi = |mark: u8| Psi {
 			packets: marked_tables(mark, 1),
 			flagged: None,
-			clock: 1,
+			clock: Pid(1),
 		};
 		schedule.set_psi(psi(1)).unwrap();
 		let (mut versions, mut periods, mut media) = (Vec::new(), Vec::new(), 0);
-		let mut lay = |schedule: &mut Schedule, horizon: u128| {
+		let mut lay = |schedule: &mut Schedule, horizon: u64| {
 			while let Some(slot) = schedule.next(Some(slot(ms(horizon)))).unwrap() {
 				let mut marks = table_marks(&slot);
 				let laid = marks.len();
@@ -972,10 +987,10 @@ fn a_slot_lays_each_version_once_unpadded() {
 				}
 				if slot
 					.packets
-					.as_chunks::<{ crate::PACKET_SIZE }>()
+					.as_chunks::<{ crate::packet::PACKET_SIZE }>()
 					.0
 					.iter()
-					.any(|packet| pid(packet) == 1)
+					.any(|packet| pid(packet) == Pid(1))
 				{
 					media = slot.index / REPEAT_SLOTS;
 				}
@@ -991,7 +1006,9 @@ fn a_slot_lays_each_version_once_unpadded() {
 				rate: None,
 				added: Vec::new(),
 			});
-			schedule.push(1, timing(ms), unit(1, 1), ms % 1_000 == 0).unwrap();
+			schedule
+				.push(Unit::new(Pid(1), timing(ms), unit(1, 1)).with_keyframe(ms % 1_000 == 0))
+				.unwrap();
 			lay(&mut schedule, ms);
 		}
 		lay(&mut schedule, 4_000);
@@ -1011,14 +1028,14 @@ fn only_the_first_tables_flag_the_break() {
 	for rate in [None, Some(RATE)] {
 		let mut schedule = Schedule::<()>::new(Duration::ZERO);
 		schedule.set_rate(rate).unwrap();
-		schedule.set_tables(100);
-		schedule.set_clock(1);
-		schedule.set_buffer(1, VIDEO).unwrap();
+		schedule.set_tables(Pid(100));
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
 		schedule
 			.set_psi(Psi {
 				packets: marked_tables(1, 1),
 				flagged: Some(marked_tables(2, 1)),
-				clock: 1,
+				clock: Pid(1),
 			})
 			.unwrap();
 		for ms in [10, 20] {
@@ -1026,7 +1043,9 @@ fn only_the_first_tables_flag_the_break() {
 				rate,
 				added: Vec::new(),
 			});
-			schedule.push(1, timing(ms), unit(1, 1), true).unwrap();
+			schedule
+				.push(Unit::new(Pid(1), timing(ms), unit(1, 1)).with_keyframe(true))
+				.unwrap();
 		}
 		let mut marks = Vec::new();
 		while let Some(slot) = schedule.next(None).unwrap() {
@@ -1043,20 +1062,25 @@ fn clocked_packets_stay_ahead_until_they_finish() {
 	for rate in [None, Some(RATE)] {
 		let mut schedule = Schedule::<()>::new(Duration::ZERO);
 		schedule.set_rate(rate).unwrap();
-		schedule.set_tables(100);
+		schedule.set_tables(Pid(100));
 		set_psi(&mut schedule);
-		schedule.set_clock(1);
-		schedule.set_buffer(1, VIDEO).unwrap();
-		schedule.set_buffer(0x11, Buffer::SYSTEM).unwrap();
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
+		schedule.set_buffer(Pid(0x11), Buffer::SYSTEM).unwrap();
 		schedule.open();
 		schedule.push_clocked(unit(0x11, 100)).unwrap();
-		schedule.lead(Tables { rate, added: vec![1] });
-		schedule.push(1, timing(10), unit(1, 3), true).unwrap();
+		schedule.lead(Tables {
+			rate,
+			added: vec![Pid(1)],
+		});
+		schedule
+			.push(Unit::new(Pid(1), timing(10), unit(1, 3)).with_keyframe(true))
+			.unwrap();
 		let mut sent = 0;
 		let mut slots = Vec::new();
 		while let Some(slot) = schedule.next(None).unwrap() {
-			let packets = slot.packets.as_chunks::<{ crate::PACKET_SIZE }>().0;
-			let held = packets.iter().filter(|&packet| pid(packet) == 0x11).count();
+			let packets = slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0;
+			let held = packets.iter().filter(|&packet| pid(packet) == Pid(0x11)).count();
 			if held > 0 {
 				slots.push(slot.index);
 			}
@@ -1086,16 +1110,20 @@ fn placed_first_byte_accounts_for_the_section_pointer() {
 		let mut packet = unit(7, 1);
 		packet[1] |= 0x40;
 		// A packet starts 69 ms past the media's zero on this rate's lattice; each byte takes 5 us.
-		let place = schedule.origin.as_nanos() + 69_000_000 + (4 + prefix as u128) * 5_000;
+		let place = schedule.origin + ms(69) + Duration::from_micros((4 + prefix as u64) * 5);
 		schedule
-			.push_placed(7, (place, place), prefix, packet, true, Vec::new())
+			.push(
+				Unit::placed(Pid(7), place, place, packet)
+					.with_prefix(prefix)
+					.with_keyframe(true),
+			)
 			.unwrap();
 		let wire = wire(&mut schedule, &unit(8, 1));
-		let (start, _) = wire.iter().find(|(_, packet)| pid(packet) == 7).unwrap();
+		let (start, _) = wire.iter().find(|(_, packet)| pid(packet) == Pid(7)).unwrap();
 		let first = start * 1_000_000_000.0 + (4 + prefix) as f64 * 5_000.0;
 		assert!(
-			(first - place as f64).abs() < 0.5,
-			"prefix {prefix}: first byte at {first} ns, expected {place} ns"
+			(first - place.as_nanos() as f64).abs() < 0.5,
+			"prefix {prefix}: first byte at {first} ns, expected {place:?}"
 		);
 	}
 }
@@ -1108,7 +1136,7 @@ fn peaks(wire: &[(f64, Vec<u8>)], rate: u64, pids: &[u16], rx: f64, out: f64) ->
 	let duration = 1504.0 / rate as f64;
 	let (mut leave, mut empty) = (f64::MIN, f64::MIN);
 	let (mut tb, mut main) = (0.0f64, 0.0f64);
-	for (start, _) in wire.iter().filter(|(_, packet)| pids.contains(&pid(packet))) {
+	for (start, _) in wire.iter().filter(|(_, packet)| pids.contains(&pid(packet).0)) {
 		let free = leave.max(*start);
 		leave = (start + duration).max(free + 1504.0 / rx);
 		tb = tb.max((leave - start - duration) * rx / 8.0);
@@ -1133,14 +1161,16 @@ fn system_packets_are_paced_with_media_admission() {
 			for rate in [25_000_000, 50_000_000, 100_000_000] {
 				let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 				schedule.set_rate(Some(rate)).unwrap();
-				schedule.set_clock(0x11);
-				schedule.set_tables(100);
+				schedule.set_clock(Pid(0x11));
+				schedule.set_tables(Pid(100));
 				for pid in 0x11..=0x10 + pids {
-					schedule.set_buffer(u16::from(pid), VIDEO).unwrap();
+					schedule.set_buffer(Pid(u16::from(pid)), VIDEO).unwrap();
 					let (mut pat, mut pmt) = (unit(0, 1), unit(100, 1));
 					(pat[4], pmt[4]) = (pid, pid);
 					let packets = [pat, pmt, unit(pid, count)].concat();
-					schedule.push(u16::from(pid), timing(1_000), packets, true).unwrap();
+					schedule
+						.push(Unit::new(Pid(u16::from(pid)), timing(1_000), packets).with_keyframe(true))
+						.unwrap();
 				}
 				let wire = wire(&mut schedule, &unit(0x11, 1));
 				let (tbsys, bsys) = system_peaks(&wire, rate);
@@ -1150,7 +1180,7 @@ fn system_packets_are_paced_with_media_admission() {
 				for table in [0, 100] {
 					let copies: Vec<u8> = wire
 						.iter()
-						.filter(|(_, packet)| pid(packet) == table)
+						.filter(|(_, packet)| pid(packet) == Pid(table))
 						.map(|(_, packet)| packet[4])
 						.collect();
 					assert_eq!(copies, (0x11..=0x10 + pids).collect::<Vec<_>>(), "{at}: PID {table}");
@@ -1166,22 +1196,24 @@ fn reserved_system_pids_share_tbsys_with_the_tables() {
 	let rate = 25_000_000;
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_clock(7);
-	schedule.set_buffer(7, VIDEO).unwrap();
-	schedule.set_tables(100);
-	schedule.set_buffer(1, Buffer::SYSTEM).unwrap();
+	schedule.set_clock(Pid(7));
+	schedule.set_buffer(Pid(7), VIDEO).unwrap();
+	schedule.set_tables(Pid(100));
+	schedule.set_buffer(Pid(1), Buffer::SYSTEM).unwrap();
 	// A CAT muxed with the tables ahead of a keyframe, as the export writes them, then two
 	// PAT and PMT pairs: ten packets, more than Bsys holds.
 	let pair = [unit(0, 1), unit(100, 1)].concat();
 	let packets = [unit(0, 1), unit(100, 2), unit(1, 3), pair.clone(), pair, unit(7, 1)].concat();
-	schedule.push(7, timing(1_000), packets, true).unwrap();
+	schedule
+		.push(Unit::new(Pid(7), timing(1_000), packets).with_keyframe(true))
+		.unwrap();
 	let wire = wire(&mut schedule, &unit(7, 1));
 	let (tbsys, bsys) = system_peaks(&wire, rate);
 	assert!(tbsys <= 512.001, "TBsys peak {tbsys:.0} B");
 	assert!(bsys <= 1536.001, "Bsys peak {bsys:.0} B");
 	let system: Vec<u16> = wire
 		.iter()
-		.map(|(_, packet)| pid(packet))
+		.map(|(_, packet)| pid(packet).0)
 		.filter(|&pid| pid != 0x1fff && pid != 7)
 		.collect();
 	assert_eq!(system, [0, 100, 100, 1, 1, 1, 0, 100, 0, 100]);
@@ -1194,9 +1226,9 @@ fn a_burst_that_fits_tbsys_is_spread_for_bsys() {
 	let rate = 25_000_000;
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(500));
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_clock(7);
-	schedule.set_buffer(7, VIDEO).unwrap();
-	schedule.set_tables(100);
+	schedule.set_clock(Pid(7));
+	schedule.set_buffer(Pid(7), VIDEO).unwrap();
+	schedule.set_tables(Pid(100));
 	let mut packets = Vec::new();
 	for copy in 0..8 {
 		let (mut pat, mut pmt) = (unit(0, 1), unit(100, 1));
@@ -1204,14 +1236,16 @@ fn a_burst_that_fits_tbsys_is_spread_for_bsys() {
 		packets.extend([pat, pmt].concat());
 	}
 	packets.extend(unit(7, 1));
-	schedule.push(7, timing(1_000), packets, true).unwrap();
+	schedule
+		.push(Unit::new(Pid(7), timing(1_000), packets).with_keyframe(true))
+		.unwrap();
 	let wire = wire(&mut schedule, &unit(7, 1));
 	let (tbsys, bsys) = system_peaks(&wire, rate);
 	assert!(tbsys <= 512.001, "TBsys peak {tbsys:.0} B");
 	assert!(bsys <= 1536.001, "Bsys peak {bsys:.0} B");
 	let tables: Vec<(f64, u8)> = wire
 		.iter()
-		.filter(|(_, packet)| [0, 100].contains(&pid(packet)))
+		.filter(|(_, packet)| [0, 100].contains(&pid(packet).0))
 		.map(|(at, packet)| (*at, packet[4]))
 		.collect();
 	let copies: Vec<u8> = tables.iter().map(|&(_, copy)| copy).collect();
@@ -1244,9 +1278,9 @@ fn bsys_across_falls(null: &[u8], from: u64, to: u64) {
 	for fall in 0.. {
 		let mut schedule = Schedule::<()>::new(Duration::from_millis(500));
 		schedule.set_rate(Some(from)).unwrap();
-		schedule.set_clock(7);
-		schedule.set_buffer(7, VIDEO).unwrap();
-		schedule.set_tables(100);
+		schedule.set_clock(Pid(7));
+		schedule.set_buffer(Pid(7), VIDEO).unwrap();
+		schedule.set_tables(Pid(100));
 		let mut packets = Vec::new();
 		for copy in 0..12 {
 			let (mut pat, mut pmt) = (unit(0, 1), unit(100, 1));
@@ -1254,7 +1288,9 @@ fn bsys_across_falls(null: &[u8], from: u64, to: u64) {
 			packets.extend([pat, pmt].concat());
 		}
 		packets.extend(unit(7, 1));
-		schedule.push(7, timing(1_000), packets, true).unwrap();
+		schedule
+			.push(Unit::new(Pid(7), timing(1_000), packets).with_keyframe(true))
+			.unwrap();
 		// Bsys in bytes at `at`, as each system packet's last byte reaches it. Each slot's
 		// Rsys drains it from the slot's start, where the receiver reads the new rate off
 		// the PCR.
@@ -1272,12 +1308,12 @@ fn bsys_across_falls(null: &[u8], from: u64, to: u64) {
 			}
 			(at, drain) = (at.max(begin), rsys);
 			for (position, packet) in slot
-				.layout(packet(&unit(7, 1)), 100, packet(null))
+				.layout(packet(&unit(7, 1)), Pid(100), packet(null))
 				.0
-				.chunks(crate::PACKET_SIZE)
+				.chunks(crate::packet::PACKET_SIZE)
 				.enumerate()
 			{
-				if ![0, 100].contains(&pid(packet)) {
+				if ![0, 100].contains(&pid(packet).0) {
 					continue;
 				}
 				let start = begin + position as f64 * 1504.0 / rate as f64;
@@ -1312,9 +1348,9 @@ fn a_clock_on_the_pmt_pid_counts_in_tbsys_and_bsys() {
 	let rate = 100_000_000;
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(500));
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_clock(100);
-	schedule.set_buffer(7, VIDEO).unwrap();
-	schedule.set_tables(100);
+	schedule.set_clock(Pid(100));
+	schedule.set_buffer(Pid(7), VIDEO).unwrap();
+	schedule.set_tables(Pid(100));
 	let mut packets = Vec::new();
 	for copy in 0..12 {
 		let (mut pat, mut pmt) = (unit(0, 1), unit(100, 1));
@@ -1322,7 +1358,9 @@ fn a_clock_on_the_pmt_pid_counts_in_tbsys_and_bsys() {
 		packets.extend([pat, pmt].concat());
 	}
 	packets.extend(unit(7, 1));
-	schedule.push(7, timing(1_000), packets, true).unwrap();
+	schedule
+		.push(Unit::new(Pid(7), timing(1_000), packets).with_keyframe(true))
+		.unwrap();
 	let wire = wire(&mut schedule, &unit(100, 1));
 	let (tbsys, bsys) = system_peaks(&wire, rate);
 	assert!(tbsys <= 512.001, "TBsys peak {tbsys:.0} B");
@@ -1336,22 +1374,24 @@ fn a_changed_pmt_follows_the_version_it_replaces() {
 	let rate = 25_000_000;
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_clock(7);
-	schedule.set_tables(100);
+	schedule.set_clock(Pid(7));
+	schedule.set_tables(Pid(100));
 	for pid in [7, 8] {
-		schedule.set_buffer(pid, VIDEO).unwrap();
+		schedule.set_buffer(Pid(pid), VIDEO).unwrap();
 	}
 	for (pid, version, by) in [(8, 1, 1_100), (7, 2, 1_050)] {
 		let (mut pat, mut pmt) = (unit(0, 1), unit(100, 1));
 		(pat[4], pmt[4]) = (version, version);
 		let packets = [pat, pmt, unit(pid, 4)].concat();
-		schedule.push(pid.into(), timing(by), packets, true).unwrap();
+		schedule
+			.push(Unit::new(Pid(pid.into()), timing(by), packets).with_keyframe(true))
+			.unwrap();
 	}
 	let wire = wire(&mut schedule, &unit(7, 1));
 	let versions: Vec<(u16, u8)> = wire
 		.iter()
-		.filter(|(_, packet)| [0, 100].contains(&pid(packet)))
-		.map(|(_, packet)| (pid(packet), packet[4]))
+		.filter(|(_, packet)| [0, 100].contains(&pid(packet).0))
+		.map(|(_, packet)| (pid(packet).0, packet[4]))
 		.collect();
 	assert_eq!(versions, [(0, 1), (100, 1), (0, 2), (100, 2)]);
 }
@@ -1362,21 +1402,23 @@ fn tables_queued_before_they_are_held_keep_their_order() {
 	let rate = 25_000_000;
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_clock(7);
+	schedule.set_clock(Pid(7));
 	for (pid, version, by) in [(8, 1, 1_100), (7, 2, 1_050)] {
 		let (mut pat, mut pmt) = (unit(0, 1), unit(100, 1));
 		(pat[4], pmt[4]) = (version, version);
 		let packets = [pat, pmt, unit(pid, 4)].concat();
-		schedule.push(pid.into(), timing(by), packets, true).unwrap();
+		schedule
+			.push(Unit::new(Pid(pid.into()), timing(by), packets).with_keyframe(true))
+			.unwrap();
 	}
 	for pid in [7, 8] {
-		schedule.set_buffer(pid, VIDEO).unwrap();
+		schedule.set_buffer(Pid(pid), VIDEO).unwrap();
 	}
-	schedule.set_tables(100);
+	schedule.set_tables(Pid(100));
 	let versions: Vec<(u16, u8)> = wire(&mut schedule, &unit(7, 1))
 		.iter()
-		.filter(|(_, packet)| [0, 100].contains(&pid(packet)))
-		.map(|(_, packet)| (pid(packet), packet[4]))
+		.filter(|(_, packet)| [0, 100].contains(&pid(packet).0))
+		.map(|(_, packet)| (pid(packet).0, packet[4]))
 		.collect();
 	assert_eq!(versions, [(0, 1), (100, 1), (0, 2), (100, 2)]);
 }
@@ -1388,17 +1430,19 @@ fn a_copy_of_the_same_tables_holds_back_no_unit_due_sooner() {
 	let rate = 25_000_000;
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_tables(100);
+	schedule.set_tables(Pid(100));
 	for pid in [7, 8] {
-		schedule.set_buffer(pid, VIDEO).unwrap();
+		schedule.set_buffer(Pid(pid), VIDEO).unwrap();
 	}
 	for (pid, by) in [(8, 1_100), (7, 1_050)] {
 		let packets = [unit(0, 1), unit(100, 1), unit(pid, 4)].concat();
-		schedule.push(pid.into(), timing(by), packets, true).unwrap();
+		schedule
+			.push(Unit::new(Pid(pid.into()), timing(by), packets).with_keyframe(true))
+			.unwrap();
 	}
 	let order: Vec<u16> = wire(&mut schedule, &unit(9, 1))
 		.iter()
-		.map(|(_, packet)| pid(packet))
+		.map(|(_, packet)| pid(packet).0)
 		.filter(|&pid| pid != 9 && pid != 0x1fff)
 		.collect();
 	assert_eq!(order, [0, 100, 7, 7, 7, 7, 0, 100, 8, 8, 8, 8]);
@@ -1412,32 +1456,32 @@ fn copies_of_a_multi_packet_table_never_interleave() {
 	let rate = 25_000_000;
 	let mut schedule = Schedule::<()>::new(Duration::from_secs(1));
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_tables(100);
+	schedule.set_tables(Pid(100));
 	for pid in [7, 8] {
-		schedule.set_buffer(pid, VIDEO).unwrap();
+		schedule.set_buffer(Pid(pid), VIDEO).unwrap();
 	}
 	let mut pmt = unit(100, 4);
-	for (part, packet) in pmt.chunks_mut(crate::PACKET_SIZE).enumerate() {
+	for (part, packet) in pmt.chunks_mut(crate::packet::PACKET_SIZE).enumerate() {
 		packet[4] = part as u8;
 	}
 	// Three copies, twelve packets, more than Bsys holds, so they go out over several slots.
 	let tables = pmt.repeat(3);
 	schedule
-		.push(8, timing(2_000), [tables.clone(), unit(8, 4)].concat(), true)
+		.push(Unit::new(Pid(8), timing(2_000), [tables.clone(), unit(8, 4)].concat()).with_keyframe(true))
 		.unwrap();
 	let mut null = unit(0, 1);
 	(null[1], null[2]) = (0x1f, 0xff);
 	let (mut parts, mut queued) = (Vec::new(), false);
 	while let Some(mut slot) = schedule.next(None).unwrap() {
-		let laid = slot.layout(packet(&unit(9, 1)), 100, packet(&null)).0;
+		let laid = slot.layout(packet(&unit(9, 1)), Pid(100), packet(&null)).0;
 		parts.extend(
-			laid.chunks(crate::PACKET_SIZE)
-				.filter(|packet| pid(packet) == 100)
+			laid.chunks(crate::packet::PACKET_SIZE)
+				.filter(|packet| pid(packet) == Pid(100))
 				.map(|packet| packet[4]),
 		);
 		if !queued && !parts.is_empty() {
 			schedule
-				.push(7, timing(1_950), [tables.clone(), unit(7, 4)].concat(), true)
+				.push(Unit::new(Pid(7), timing(1_950), [tables.clone(), unit(7, 4)].concat()).with_keyframe(true))
 				.unwrap();
 			queued = true;
 		}
@@ -1452,11 +1496,13 @@ fn copies_of_a_multi_packet_table_never_interleave() {
 fn tables_bsys_cannot_pass_in_time_fail_the_export() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 	schedule.set_rate(Some(25_000_000)).unwrap();
-	schedule.set_clock(7);
-	schedule.set_buffer(7, VIDEO).unwrap();
-	schedule.set_tables(100);
+	schedule.set_clock(Pid(7));
+	schedule.set_buffer(Pid(7), VIDEO).unwrap();
+	schedule.set_tables(Pid(100));
 	let packets = [unit(0, 8), unit(100, 8), unit(7, 1)].concat();
-	schedule.push(7, timing(1_000), packets, true).unwrap();
+	schedule
+		.push(Unit::new(Pid(7), timing(1_000), packets).with_keyframe(true))
+		.unwrap();
 	let failed = loop {
 		match schedule.next(None) {
 			Ok(Some(_)) => continue,
@@ -1477,30 +1523,24 @@ fn tables_bsys_cannot_pass_in_time_fail_the_export() {
 #[test]
 fn teletext_keeps_within_its_smaller_transport_buffer() {
 	let rate = 50_000_000;
-	let teletext = Buffer {
-		rate: 6_750_000,
-		leak: None,
-		size: None,
-		transport: 480,
-		reach: Duration::ZERO,
-	};
+	let teletext = Buffer::new(6_750_000).with_transport(480);
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_clock(7);
-	schedule.set_buffer(7, VIDEO).unwrap();
-	schedule.set_buffer(9, teletext).unwrap();
-	schedule.push(9, timing(1_000), unit(9, 40), false).unwrap();
+	schedule.set_clock(Pid(7));
+	schedule.set_buffer(Pid(7), VIDEO).unwrap();
+	schedule.set_buffer(Pid(9), teletext).unwrap();
+	schedule.push(Unit::new(Pid(9), timing(1_000), unit(9, 40))).unwrap();
 	let wire = 1504.0 / rate as f64;
 	let drain = 1504.0 / teletext.rate as f64;
 	let (mut leave, mut peak, mut sent) = (f64::MIN, 0.0f64, 0);
 	while let Some(mut slot) = schedule.next(None).unwrap() {
 		for (position, packet) in slot
-			.layout(packet(&unit(7, 1)), 100, packet(&[0xff; 188]))
+			.layout(packet(&unit(7, 1)), Pid(100), packet(&[0xff; 188]))
 			.0
 			.chunks(188)
 			.enumerate()
 		{
-			if pid(packet) != 9 {
+			if pid(packet) != Pid(9) {
 				continue;
 			}
 			let start = packet_start(slot.pcr, 1504.0 / wire) + position as f64 * wire;
@@ -1520,27 +1560,23 @@ fn teletext_keeps_within_its_smaller_transport_buffer() {
 fn a_busy_transport_buffer_empties_every_second() {
 	let rate = 10_000_000;
 	for (rx, count, clock) in [(1_000_000, 2_000, 7), (150_000, 150, 9), (120_000, 150, 9)] {
-		let slow = Buffer {
-			rate: rx,
-			leak: None,
-			size: Some(1_000_000),
-			transport: 512,
-			reach: Duration::from_secs(4),
-		};
+		let slow = Buffer::new(rx).with_decoder(1_000_000, Duration::from_secs(4));
 		let mut schedule = Schedule::<()>::new(Duration::from_secs(4));
 		schedule.set_rate(Some(rate)).unwrap();
-		schedule.set_clock(clock);
-		schedule.set_buffer(7, VIDEO).unwrap();
-		schedule.set_buffer(9, slow).unwrap();
+		schedule.set_clock(Pid(clock));
+		schedule.set_buffer(Pid(7), VIDEO).unwrap();
+		schedule.set_buffer(Pid(9), slow).unwrap();
 		// More than a second of packets at the PID's Rx.
-		schedule.push(9, timing(5_000), unit(9, count), false).unwrap();
+		schedule.push(Unit::new(Pid(9), timing(5_000), unit(9, count))).unwrap();
 		let wire = 1504.0 / rate as f64;
 		let drain = 1504.0 / rx as f64;
 		let (mut leave, mut since, mut longest, mut sent) = (f64::MIN, 0.0, 0.0f64, 0);
 		while let Some(mut slot) = schedule.next(None).unwrap() {
-			let laid = slot.layout(packet(&unit(clock as u8, 1)), 100, packet(&[0xff; 188])).0;
+			let laid = slot
+				.layout(packet(&unit(clock as u8, 1)), Pid(100), packet(&[0xff; 188]))
+				.0;
 			for (position, packet) in laid.chunks(188).enumerate() {
-				if pid(packet) != 9 {
+				if pid(packet) != Pid(9) {
 					continue;
 				}
 				let start = packet_start(slot.pcr, 1504.0 / wire) + position as f64 * wire;
@@ -1565,11 +1601,13 @@ fn a_busy_transport_buffer_empties_every_second() {
 fn a_unit_goes_out_as_soon_as_it_is_released() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
-	schedule.push(1, timing(1_000), unit(1, 3), true).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 3)).with_keyframe(true))
+		.unwrap();
 	let slots = drain(&mut schedule);
 	assert_eq!(slots[0].0, 36, "a window ahead of its due slot");
-	assert_eq!(slots[0].1[&1], 3);
+	assert_eq!(slots[0].1[&Pid(1)], 3);
 	assert_eq!(slots[0].2, 36, "padded to the rate");
 	let clock: Vec<u128> = slots.iter().map(|slot| slot.0).collect();
 	assert_eq!(clock, [36, 37, 38, 39, 40], "the clock runs on to its decode time");
@@ -1583,14 +1621,16 @@ fn a_unit_goes_out_no_further_ahead_than_its_buffer_reaches() {
 	schedule.set_rate(Some(RATE)).unwrap();
 	schedule
 		.set_buffer(
-			1,
+			Pid(1),
 			Buffer {
 				reach: Duration::from_millis(100),
 				..VIDEO
 			},
 		)
 		.unwrap();
-	schedule.push(1, timing(1_000), unit(1, 3), true).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 3)).with_keyframe(true))
+		.unwrap();
 	assert_eq!(
 		drain(&mut schedule)[0].0,
 		36,
@@ -1603,11 +1643,13 @@ fn a_unit_goes_out_no_further_ahead_than_its_buffer_reaches() {
 fn a_burst_fills_the_slots_from_its_release() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
-	schedule.push(1, timing(1_000), unit(1, 100), true).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 100)).with_keyframe(true))
+		.unwrap();
 	let sent: Vec<_> = drain(&mut schedule)
 		.into_iter()
-		.map(|(index, per_pid, _)| (index, per_pid.get(&1).copied().unwrap_or(0)))
+		.map(|(index, per_pid, _)| (index, per_pid.get(&Pid(1)).copied().unwrap_or(0)))
 		.collect();
 	assert_eq!(sent, [(36, 39), (37, 39), (38, 22), (39, 0), (40, 0)]);
 }
@@ -1625,7 +1667,7 @@ fn a_burst_too_big_for_the_window_fails() {
 		schedule.set_rate(Some(RATE)).unwrap();
 		schedule
 			.set_buffer(
-				1,
+				Pid(1),
 				Buffer {
 					reach: Duration::from_millis(reach),
 					..VIDEO
@@ -1633,9 +1675,13 @@ fn a_burst_too_big_for_the_window_fails() {
 			)
 			.unwrap();
 		// Padding with room to spare before the burst is no part of its deficit.
-		schedule.push(1, timing(950), unit(1, 10), true).unwrap();
-		schedule.push(1, timing(1_000), unit(1, 200), true).unwrap();
-		schedule.push(1, timing(2_000), unit(1, 10), false).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(950), unit(1, 10)).with_keyframe(true))
+			.unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000), unit(1, 200)).with_keyframe(true))
+			.unwrap();
+		schedule.push(Unit::new(Pid(1), timing(2_000), unit(1, 10))).unwrap();
 		let err = std::iter::from_fn(|| schedule.next(None).transpose()).find_map(Result::err);
 		let err = err.expect("a burst past the window must fail the export").to_string();
 		assert!(err.contains(fix), "window {window} ms, reach {reach} ms: {err}");
@@ -1651,12 +1697,14 @@ fn a_burst_too_big_for_the_window_fails() {
 fn a_burst_too_big_for_the_window_goes_out_late_at_the_end() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(50));
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
-	schedule.push(1, timing(1_000), unit(1, 200), true).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 200)).with_keyframe(true))
+		.unwrap();
 	schedule.set_ended(true);
 	let sent: usize = drain(&mut schedule)
 		.into_iter()
-		.map(|(_, per_pid, _)| per_pid.get(&1).copied().unwrap_or(0))
+		.map(|(_, per_pid, _)| per_pid.get(&Pid(1)).copied().unwrap_or(0))
 		.sum();
 	assert_eq!(sent, 200, "the whole unit goes out");
 }
@@ -1668,16 +1716,12 @@ fn an_oversized_last_unit_fails_after_the_end() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 	schedule.set_rate(Some(RATE)).unwrap();
 	// Room for ten packets.
-	let small = Buffer {
-		rate: 100_000_000,
-		leak: None,
-		size: Some(10 * PAYLOAD),
-		transport: 512,
-		reach: REACH,
-	};
-	schedule.set_buffer(1, small).unwrap();
+	let small = Buffer::new(100_000_000).with_decoder(10 * PAYLOAD, REACH);
+	schedule.set_buffer(Pid(1), small).unwrap();
 	schedule.set_ended(true);
-	let error = schedule.push(1, timing(1_000), unit(1, 11), true).unwrap_err();
+	let error = schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 11)).with_keyframe(true))
+		.unwrap_err();
 	assert!(error.to_string().contains("decoder buffer"), "{error}");
 }
 
@@ -1688,10 +1732,12 @@ fn a_packet_still_on_the_wire_at_decode_misses_its_deadline() {
 	// Four positions a slot, each 6.25 ms on the wire.
 	let mut schedule = Schedule::<()>::new(Duration::ZERO);
 	schedule.set_rate(Some(4 * PACKET)).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
 	// Slot 40 carries three packets; the fourth starts at 1,006.25 ms in slot 41 and
 	// arrives whole at 1,012.5 ms, after the unit decodes.
-	schedule.push(1, timing(1_010), unit(1, 4), true).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_010), unit(1, 4)).with_keyframe(true))
+		.unwrap();
 	let error = std::iter::from_fn(|| schedule.next(None).transpose()).find_map(Result::err);
 	assert!(error.is_some(), "the last byte arrives after the decode time");
 }
@@ -1701,14 +1747,16 @@ fn a_packet_still_on_the_wire_at_decode_misses_its_deadline() {
 fn the_earliest_deadline_goes_first() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
-	schedule.set_buffer(2, VIDEO).unwrap();
-	schedule.push(1, timing(1_100), unit(1, 39), true).unwrap();
-	schedule.push(2, timing(1_000), unit(2, 39), false).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
+	schedule.set_buffer(Pid(2), VIDEO).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_100), unit(1, 39)).with_keyframe(true))
+		.unwrap();
+	schedule.push(Unit::new(Pid(2), timing(1_000), unit(2, 39))).unwrap();
 	let sent: Vec<_> = drain(&mut schedule)
 		.into_iter()
 		.filter(|(_, per_pid, _)| !per_pid.is_empty())
-		.map(|(index, per_pid, _)| (index, per_pid.get(&1).copied(), per_pid.get(&2).copied()))
+		.map(|(index, per_pid, _)| (index, per_pid.get(&Pid(1)).copied(), per_pid.get(&Pid(2)).copied()))
 		.collect();
 	assert_eq!(sent, [(36, None, Some(39)), (40, Some(39), None)]);
 }
@@ -1720,16 +1768,12 @@ fn a_pid_takes_what_its_transport_buffer_passes_on() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 	schedule.set_rate(Some(RATE)).unwrap();
 	// 2 Mb/s: 33.2 packets a slot.
-	let audio = Buffer {
-		rate: 2_000_000,
-		leak: None,
-		size: Some(100_000),
-		transport: 512,
-		reach: REACH,
-	};
-	schedule.set_buffer(1, audio).unwrap();
+	let audio = Buffer::new(2_000_000).with_decoder(100_000, REACH);
+	schedule.set_buffer(Pid(1), audio).unwrap();
 	for at in 0..20 {
-		schedule.push(1, timing(1_000 + at), unit(1, 4), false).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000 + at), unit(1, 4)))
+			.unwrap();
 	}
 	assert_eq!(checked_transport(&mut schedule, 9), 80);
 }
@@ -1741,17 +1785,13 @@ fn the_clock_packet_counts_against_its_pid() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 	schedule.set_rate(Some(RATE)).unwrap();
 	// 2 Mb/s: 33.2 packets a slot, the clock packet among them.
-	let audio = Buffer {
-		rate: 2_000_000,
-		leak: None,
-		size: Some(100_000),
-		transport: 512,
-		reach: REACH,
-	};
-	schedule.set_buffer(1, audio).unwrap();
-	schedule.set_clock(1);
+	let audio = Buffer::new(2_000_000).with_decoder(100_000, REACH);
+	schedule.set_buffer(Pid(1), audio).unwrap();
+	schedule.set_clock(Pid(1));
 	for at in 0..20 {
-		schedule.push(1, timing(1_000 + at), unit(1, 4), false).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000 + at), unit(1, 4)))
+			.unwrap();
 	}
 	assert_eq!(checked_transport(&mut schedule, 1), 80);
 }
@@ -1774,12 +1814,12 @@ fn video_keeps_up_with_its_full_leak() {
 	let rate = 26_000_000;
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_buffer(1, video).unwrap();
-	schedule.set_clock(1);
+	schedule.set_buffer(Pid(1), video).unwrap();
+	schedule.set_clock(Pid(1));
 	// 20 s of 40 ms frames, each 652 packets of payload: 23.99 Mb/s.
 	for frame in 0..500 {
 		schedule
-			.push(1, timing(1_000 + 40 * frame), unit(1, 652), frame % 25 == 0)
+			.push(Unit::new(Pid(1), timing(1_000 + 40 * frame), unit(1, 652)).with_keyframe(frame % 25 == 0))
 			.unwrap();
 	}
 	let mut null = unit(0, 1);
@@ -1789,7 +1829,7 @@ fn video_keeps_up_with_its_full_leak() {
 		let mut clock = unit(1, 1);
 		(clock[3], clock[4]) = (0x20, 183);
 		for (position, packet) in slot
-			.layout(packet(&clock), 100, packet(&null))
+			.layout(packet(&clock), Pid(100), packet(&null))
 			.0
 			.chunks(188)
 			.enumerate()
@@ -1800,7 +1840,7 @@ fn video_keeps_up_with_its_full_leak() {
 				mb = (mb - (at - previous) * RBX / 8.0).max(0.0);
 			}
 			previous = Some(at);
-			if pid(packet) == 1 {
+			if pid(packet) == Pid(1) {
 				tb += 188.0;
 				mb += elementary(packet).len() as f64;
 				sent += payload(packet).len();
@@ -1826,35 +1866,29 @@ fn audio_between_video_packets_leaves_the_leak_running() {
 		transport: 512,
 		reach: Duration::from_secs(2),
 	};
-	let audio = Buffer {
-		rate: 2_000_000,
-		leak: None,
-		size: Some(3_584),
-		transport: 512,
-		reach: Duration::from_secs(2),
-	};
+	let audio = Buffer::new(2_000_000).with_decoder(3_584, Duration::from_secs(2));
 	let rate = 26_000_000;
 	let mut schedule = Schedule::<()>::new(Duration::from_secs(2));
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_buffer(7, video).unwrap();
-	schedule.set_buffer(8, audio).unwrap();
-	schedule.set_buffer(9, audio).unwrap();
-	schedule.set_clock(7);
+	schedule.set_buffer(Pid(7), video).unwrap();
+	schedule.set_buffer(Pid(8), audio).unwrap();
+	schedule.set_buffer(Pid(9), audio).unwrap();
+	schedule.set_clock(Pid(7));
 	// Two seconds of video due from 2 s on, so it is queued from the first slot, and audio
 	// due within the first second: MP2's 24 ms frames and AC-3's 32 ms, four packets each.
-	let mut units: Vec<(u128, u8, usize)> = (0..50).map(|frame| (2_000 + 40 * frame, 7, 652)).collect();
+	let mut units: Vec<(u64, u8, usize)> = (0..50).map(|frame| (2_000 + 40 * frame, 7, 652)).collect();
 	units.extend((0..40).map(|frame| (24 * frame, 8, 4)));
 	units.extend((0..30).map(|frame| (32 * frame, 9, 4)));
 	units.sort();
 	for (ms, pid, packets) in units {
 		schedule
-			.push(pid.into(), timing(ms), unit(pid, packets), false)
+			.push(Unit::new(Pid(pid.into()), timing(ms), unit(pid, packets)))
 			.unwrap();
 	}
 	let mut video = 0;
 	for _ in 0..40 {
 		let slot = schedule.next(None).unwrap().unwrap();
-		video += slot.packets.chunks(188).filter(|packet| pid(packet) == 7).count();
+		video += slot.packets.chunks(188).filter(|packet| pid(packet) == Pid(7)).count();
 	}
 	// A second of the leak is 16,304 packets of payload.
 	assert!(video >= 16_290, "{video} video packets in a second");
@@ -1890,17 +1924,13 @@ fn a_one_packet_pid_still_progresses_beside_the_clock() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(500));
 	schedule.set_rate(Some(RATE)).unwrap();
 	// 76.8 kb/s: one packet a slot.
-	let slow = Buffer {
-		rate: 76_800,
-		leak: None,
-		size: Some(100_000),
-		transport: 512,
-		reach: REACH,
-	};
-	schedule.set_buffer(1, slow).unwrap();
-	schedule.set_clock(1);
-	schedule.push(1, timing(1_000), unit(1, 4), true).unwrap();
-	schedule.push(1, timing(1_400), unit(1, 4), false).unwrap();
+	let slow = Buffer::new(76_800).with_decoder(100_000, REACH);
+	schedule.set_buffer(Pid(1), slow).unwrap();
+	schedule.set_clock(Pid(1));
+	schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 4)).with_keyframe(true))
+		.unwrap();
+	schedule.push(Unit::new(Pid(1), timing(1_400), unit(1, 4))).unwrap();
 	assert_eq!(checked_transport(&mut schedule, 1), 8, "both units go out");
 	assert!(schedule.is_empty(), "and the stream ends");
 }
@@ -1909,22 +1939,13 @@ fn a_one_packet_pid_still_progresses_beside_the_clock() {
 fn an_overloaded_clock_pid_fails_instead_of_overflowing_its_transport_buffer() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_clock(1);
+	schedule.set_clock(Pid(1));
 	schedule
-		.set_buffer(
-			1,
-			Buffer {
-				rate: 76_800,
-				leak: None,
-				size: Some(100_000),
-				transport: 512,
-				reach: REACH,
-			},
-		)
+		.set_buffer(Pid(1), Buffer::new(76_800).with_decoder(100_000, REACH))
 		.unwrap();
 	// 76.8 kb/s passes on five packets in the window, the slots' PCRs among them.
-	schedule.push(1, timing(1_000), unit(1, 6), false).unwrap();
-	schedule.push(1, timing(1_200), unit(1, 6), false).unwrap();
+	schedule.push(Unit::new(Pid(1), timing(1_000), unit(1, 6))).unwrap();
+	schedule.push(Unit::new(Pid(1), timing(1_200), unit(1, 6))).unwrap();
 	let error = std::iter::from_fn(|| schedule.next(None).transpose())
 		.find_map(Result::err)
 		.unwrap();
@@ -1938,19 +1959,15 @@ fn a_full_decoder_buffer_holds_the_next_unit() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 	schedule.set_rate(Some(RATE)).unwrap();
 	// Room for ten packets.
-	let small = Buffer {
-		rate: 100_000_000,
-		leak: None,
-		size: Some(10 * PAYLOAD),
-		transport: 512,
-		reach: REACH,
-	};
-	schedule.set_buffer(1, small).unwrap();
-	schedule.push(1, timing(1_000), unit(1, 8), true).unwrap();
-	schedule.push(1, timing(1_100), unit(1, 8), false).unwrap();
+	let small = Buffer::new(100_000_000).with_decoder(10 * PAYLOAD, REACH);
+	schedule.set_buffer(Pid(1), small).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 8)).with_keyframe(true))
+		.unwrap();
+	schedule.push(Unit::new(Pid(1), timing(1_100), unit(1, 8))).unwrap();
 	let sent: Vec<_> = drain(&mut schedule)
 		.into_iter()
-		.filter_map(|(index, per_pid, _)| per_pid.get(&1).map(|&n| (index, n)))
+		.filter_map(|(index, per_pid, _)| per_pid.get(&Pid(1)).map(|&n| (index, n)))
 		.collect();
 	// The first unit goes at once; the second fills what is left, then the rest once the
 	// first decodes in slot 41.
@@ -1964,7 +1981,7 @@ fn audio(bytes: usize) -> Vec<u8> {
 	pes[..14].copy_from_slice(&[0, 0, 1, 0xbd, 0, 0, 0x80, 0x80, 5, 0, 0, 0, 0, 0]);
 	let mut out = Vec::new();
 	for (index, body) in pes.chunks(PAYLOAD).enumerate() {
-		let mut packet = [0xff; crate::PACKET_SIZE];
+		let mut packet = [0xff; crate::packet::PACKET_SIZE];
 		packet[..4].copy_from_slice(&[0x47, if index == 0 { 0x40 } else { 0 }, 1, 0x10]);
 		if body.len() < PAYLOAD {
 			packet[3] |= 0x20;
@@ -1973,7 +1990,7 @@ fn audio(bytes: usize) -> Vec<u8> {
 				packet[5] = 0;
 			}
 		}
-		packet[crate::PACKET_SIZE - body.len()..].copy_from_slice(body);
+		packet[crate::packet::PACKET_SIZE - body.len()..].copy_from_slice(body);
 		out.extend(packet);
 	}
 	out
@@ -1983,19 +2000,10 @@ fn audio(bytes: usize) -> Vec<u8> {
 fn an_oversized_ac3_frame_names_both_sizes_at_admission() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 	schedule
-		.set_buffer(
-			1,
-			Buffer {
-				rate: 2_000_000,
-				leak: None,
-				size: Some(2_592),
-				transport: 512,
-				reach: REACH,
-			},
-		)
+		.set_buffer(Pid(1), Buffer::new(2_000_000).with_decoder(2_592, REACH))
 		.unwrap();
 	let error = schedule
-		.push(1, timing(1_000), audio(2_688), false)
+		.push(Unit::new(Pid(1), timing(1_000), audio(2_688)))
 		.unwrap_err()
 		.to_string();
 	assert!(error.contains("2688"), "{error}");
@@ -2003,9 +2011,9 @@ fn an_oversized_ac3_frame_names_both_sizes_at_admission() {
 	assert!(!schedule.queued(), "refusal must not partially queue a unit");
 	// The 14-byte PES header waits in B with its unit (BSn includes BSoh, 2.4.2.3), so
 	// 2,578 elementary bytes fill the buffer exactly and 2,580 overflow it.
-	assert!(schedule.push(1, timing(1_000), audio(2_580), false).is_err());
+	assert!(schedule.push(Unit::new(Pid(1), timing(1_000), audio(2_580))).is_err());
 	for bytes in [2_304, 2_436, 2_578] {
-		schedule.push(1, timing(1_000), audio(bytes), false).unwrap();
+		schedule.push(Unit::new(Pid(1), timing(1_000), audio(bytes))).unwrap();
 	}
 }
 
@@ -2015,12 +2023,14 @@ fn an_empty_unit_is_skipped() {
 	for rate in [Some(RATE), None] {
 		let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 		schedule.set_rate(rate).unwrap();
-		schedule.set_buffer(1, VIDEO).unwrap();
-		schedule.push(1, timing(1_000), Vec::new(), false).unwrap();
-		schedule.push(1, timing(1_040), unit(1, 2), true).unwrap();
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
+		schedule.push(Unit::new(Pid(1), timing(1_000), Vec::new())).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_040), unit(1, 2)).with_keyframe(true))
+			.unwrap();
 		let sent: usize = drain(&mut schedule)
 			.iter()
-			.filter_map(|(_, per_pid, _)| per_pid.get(&1))
+			.filter_map(|(_, per_pid, _)| per_pid.get(&Pid(1)))
 			.sum();
 		assert_eq!(sent, 2, "{rate:?}");
 	}
@@ -2031,38 +2041,27 @@ fn freed_decoder_room_is_used_after_the_exact_in_slot_instant() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 	schedule.set_rate(Some(25_000_000)).unwrap();
 	schedule
-		.set_buffer(
-			1,
-			Buffer {
-				rate: 2_000_000,
-				leak: None,
-				size: Some(2 * PAYLOAD),
-				transport: 512,
-				reach: REACH,
-			},
-		)
+		.set_buffer(Pid(1), Buffer::new(2_000_000).with_decoder(2 * PAYLOAD, REACH))
 		.unwrap();
 	schedule
-		.push(
-			1,
+		.push(Unit::new(
+			Pid(1),
 			Timing {
 				by: ms(1_006),
 				decode: ms(1_007),
 			},
 			unit(1, 2),
-			false,
-		)
+		))
 		.unwrap();
 	schedule
-		.push(
-			1,
+		.push(Unit::new(
+			Pid(1),
 			Timing {
 				by: ms(1_038),
 				decode: ms(1_039),
 			},
 			unit(1, 2),
-			false,
-		)
+		))
 		.unwrap();
 	let mut sent = Vec::new();
 	while let Some(slot) = schedule.next(None).unwrap() {
@@ -2082,30 +2081,20 @@ fn atsc_ac3_frames_finish_at_every_high_bitrate() {
 		let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 		schedule.set_rate(Some(25_000_000)).unwrap();
 		schedule
-			.set_buffer(
-				1,
-				Buffer {
-					rate: 2_000_000,
-					leak: None,
-					size: Some(2_592),
-					transport: 512,
-					reach: REACH,
-				},
-			)
+			.set_buffer(Pid(1), Buffer::new(2_000_000).with_decoder(2_592, REACH))
 			.unwrap();
 		let bytes = bitrate / 8 * 32 / 1_000;
 		let packets = (bytes + 14).div_ceil(PAYLOAD);
 		for frame in 0..64 {
 			schedule
-				.push(
-					1,
+				.push(Unit::new(
+					Pid(1),
 					Timing {
 						by: ms(999 + frame * 32),
 						decode: ms(1_000 + frame * 32),
 					},
 					audio(bytes),
-					false,
-				)
+				))
 				.unwrap();
 		}
 		let mut sent = 0;
@@ -2121,7 +2110,7 @@ fn atsc_ac3_frames_finish_at_every_high_bitrate() {
 				.as_ref()
 				.unwrap()
 				.iter()
-				.zip(slot.packets.as_chunks::<{ crate::PACKET_SIZE }>().0)
+				.zip(slot.packets.as_chunks::<{ crate::packet::PACKET_SIZE }>().0)
 			{
 				let at = packet_start(slot.pcr, 25_000_000.0) + position as f64 * 1504.0 / 25_000_000.0;
 				if packet[1] & 0x40 != 0 {
@@ -2151,10 +2140,10 @@ fn atsc_ac3_frames_finish_at_every_high_bitrate() {
 fn an_unbounded_pid_goes_just_before_it_is_due() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.push(7, timing(1_000), unit(7, 2), false).unwrap();
+	schedule.push(Unit::new(Pid(7), timing(1_000), unit(7, 2))).unwrap();
 	let sent: Vec<_> = drain(&mut schedule)
 		.into_iter()
-		.filter_map(|(index, per_pid, _)| per_pid.get(&7).map(|&n| (index, n)))
+		.filter_map(|(index, per_pid, _)| per_pid.get(&Pid(7)).map(|&n| (index, n)))
 		.collect();
 	assert_eq!(sent, [(39, 2)]);
 }
@@ -2169,15 +2158,17 @@ fn the_pcr_is_its_byte_position_at_the_rate() {
 	// 10 Mb/s is 166.2 packets a slot.
 	let rate = 10_000_000;
 	schedule.set_rate(Some(rate)).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
 	for at in 0..40 {
-		schedule.push(1, timing(1_000 + 25 * at), unit(1, 1), false).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000 + 25 * at), unit(1, 1)))
+			.unwrap();
 	}
 	let mut laid = 0u128;
 	let mut first = None;
 	while let Some(slot) = schedule.next(None).unwrap() {
 		let base = *first.get_or_insert(u128::from(slot.pcr));
-		let expected = base + laid * crate::PACKET_SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
+		let expected = base + laid * crate::packet::PACKET_SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
 		assert!(u128::from(slot.pcr).abs_diff(expected) <= 1, "slot {}", slot.index);
 		assert_eq!(
 			u128::from(slot.pcr),
@@ -2185,14 +2176,14 @@ fn the_pcr_is_its_byte_position_at_the_rate() {
 			"slot {}",
 			slot.index
 		);
-		let grid = grid_pcr(slot.index) + u128::from(crate::PCR_OFFSET) * 8 * SYSTEM_CLOCK / u128::from(rate);
-		let packet = crate::PACKET_SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
+		let grid = grid_pcr(slot.index) + u128::from(crate::clock::PCR_OFFSET) * 8 * SYSTEM_CLOCK / u128::from(rate);
+		let packet = crate::packet::PACKET_SIZE as u128 * 8 * SYSTEM_CLOCK / u128::from(rate);
 		assert!(
 			grid - u128::from(slot.pcr) < packet,
 			"slot {} strays a packet off the grid",
 			slot.index
 		);
-		laid += 1 + (slot.packets.len() / crate::PACKET_SIZE + slot.nulls) as u128;
+		laid += 1 + (slot.packets.len() / crate::packet::PACKET_SIZE + slot.nulls) as u128;
 	}
 }
 
@@ -2214,9 +2205,11 @@ fn a_rate_change_keeps_each_pcr_on_its_byte() {
 	];
 	let mut schedule = Schedule::<()>::new(Duration::ZERO);
 	schedule.set_rate(Some(rates[0])).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
 	for at in 0..80 {
-		schedule.push(1, timing(1_000 + 25 * at), unit(1, 1), false).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000 + 25 * at), unit(1, 1)))
+			.unwrap();
 	}
 	// The PCR, the rate and the packets of the slot before.
 	let mut last: Option<(u128, u64, u128)> = None;
@@ -2225,7 +2218,8 @@ fn a_rate_change_keeps_each_pcr_on_its_byte() {
 		let pace = slot.pace.expect("padded");
 		// Compare packet starts across the rate change. The reference byte
 		// moves by a different time at each rate.
-		let pcr = u128::from(slot.pcr) - u128::from(crate::PCR_OFFSET) * 8 * SYSTEM_CLOCK / u128::from(pace.rate);
+		let pcr =
+			u128::from(slot.pcr) - u128::from(crate::clock::PCR_OFFSET) * 8 * SYSTEM_CLOCK / u128::from(pace.rate);
 		if let Some((before, rate, packets)) = last {
 			let expected = before + packets * BITS * SYSTEM_CLOCK / u128::from(rate);
 			assert!(
@@ -2245,7 +2239,7 @@ fn a_rate_change_keeps_each_pcr_on_its_byte() {
 		last = Some((
 			pcr,
 			pace.rate,
-			1 + (slot.packets.len() / crate::PACKET_SIZE + slot.nulls) as u128,
+			1 + (slot.packets.len() / crate::packet::PACKET_SIZE + slot.nulls) as u128,
 		));
 		// Change the rate every few slots, at uneven spacing.
 		if slot.index % 7 == 3 {
@@ -2262,28 +2256,22 @@ fn a_rate_change_keeps_each_pcr_on_its_byte() {
 #[test]
 fn a_waiting_pid_resumes_in_its_slot_after_a_rate_change() {
 	// 1 Mb/s is 16.6 packets a slot, a few at a time through a 512-byte transport buffer.
-	let slow = Buffer {
-		rate: 1_000_000,
-		leak: None,
-		size: Some(1_000_000),
-		transport: 512,
-		reach: Duration::from_secs(4),
-	};
+	let slow = Buffer::new(1_000_000).with_decoder(1_000_000, Duration::from_secs(4));
 	let mut schedule = Schedule::<()>::new(Duration::from_secs(4));
 	schedule.set_rate(Some(20_000_000)).unwrap();
-	schedule.set_clock(7);
-	schedule.set_buffer(7, VIDEO).unwrap();
-	schedule.set_buffer(9, slow).unwrap();
-	schedule.push(9, timing(5_000), unit(9, 600), false).unwrap();
+	schedule.set_clock(Pid(7));
+	schedule.set_buffer(Pid(7), VIDEO).unwrap();
+	schedule.set_buffer(Pid(9), slow).unwrap();
+	schedule.push(Unit::new(Pid(9), timing(5_000), unit(9, 600))).unwrap();
 	let mut sent = Vec::new();
 	let mut changed = false;
 	while let Some(slot) = schedule.next(None).unwrap() {
 		let packets = slot
 			.packets
-			.as_chunks::<{ crate::PACKET_SIZE }>()
+			.as_chunks::<{ crate::packet::PACKET_SIZE }>()
 			.0
 			.iter()
-			.filter(|packet| pid(*packet) == 9)
+			.filter(|packet| pid(*packet) == Pid(9))
 			.count();
 		if changed {
 			sent.push(packets);
@@ -2308,9 +2296,11 @@ fn a_cleared_schedule_counts_its_rate_from_slot_zero() {
 	let rate = 7_300_001;
 	let mut schedule = Schedule::<()>::new(Duration::ZERO);
 	schedule.set_rate(Some(10_000_000)).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
 	for at in 0..40 {
-		schedule.push(1, timing(1_000 + 25 * at), unit(1, 1), false).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000 + 25 * at), unit(1, 1)))
+			.unwrap();
 	}
 	for _ in 0..20 {
 		schedule.next(Some(slot(ms(2_000)))).unwrap().expect("a slot");
@@ -2319,7 +2309,9 @@ fn a_cleared_schedule_counts_its_rate_from_slot_zero() {
 	while schedule.next(None).unwrap().is_some() {}
 	schedule.clear();
 	for at in 0..4 {
-		schedule.push(1, timing(200 + 25 * at), unit(1, 1), false).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(200 + 25 * at), unit(1, 1)))
+			.unwrap();
 	}
 	let mut laid = 0;
 	while let Some(slot) = schedule.next(None).unwrap() {
@@ -2339,19 +2331,21 @@ fn a_cleared_schedule_counts_its_rate_from_slot_zero() {
 #[test]
 fn a_rate_takes_over_from_the_next_slot() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(100));
-	schedule.set_buffer(1, VIDEO).unwrap();
-	schedule.push(1, timing(1_000), unit(1, 8), true).unwrap();
-	schedule.push(1, timing(1_100), unit(1, 100), false).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 8)).with_keyframe(true))
+		.unwrap();
+	schedule.push(Unit::new(Pid(1), timing(1_100), unit(1, 100))).unwrap();
 	// Unpadded, both go out as soon as they are released, a window ahead: the slots before
 	// the second unit's release are settled.
 	let first: Vec<_> = std::iter::from_fn(|| schedule.next(Some(slot(ms(1_000)))).unwrap())
-		.map(|slot| (slot.index, slot.packets.len() / crate::PACKET_SIZE, slot.nulls))
+		.map(|slot| (slot.index, slot.packets.len() / crate::packet::PACKET_SIZE, slot.nulls))
 		.collect();
 	assert_eq!(first, [(36, 8, 0), (37, 0, 0), (38, 0, 0), (39, 0, 0)]);
 	schedule.set_rate(Some(RATE)).unwrap();
 	let sent: Vec<_> = drain(&mut schedule)
 		.into_iter()
-		.map(|(index, per_pid, _)| (index, per_pid.get(&1).copied().unwrap_or(0)))
+		.map(|(index, per_pid, _)| (index, per_pid.get(&Pid(1)).copied().unwrap_or(0)))
 		.collect();
 	assert_eq!(sent, [(40, 39), (41, 39), (42, 22), (43, 0), (44, 0)]);
 }
@@ -2364,22 +2358,15 @@ fn unpadded_units_go_out_by_their_decode_time() {
 	let mut schedule = Schedule::<()>::new(Duration::ZERO);
 	// 2 Mb/s passes 33 packets a slot.
 	schedule
-		.set_buffer(
-			1,
-			Buffer {
-				rate: 2_000_000,
-				leak: None,
-				size: Some(100_000),
-				transport: 512,
-				reach: REACH,
-			},
-		)
+		.set_buffer(Pid(1), Buffer::new(2_000_000).with_decoder(100_000, REACH))
 		.unwrap();
-	schedule.push(1, timing(1_000), unit(1, 50), true).unwrap();
-	schedule.push(1, timing(1_100), unit(1, 4), false).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 50)).with_keyframe(true))
+		.unwrap();
+	schedule.push(Unit::new(Pid(1), timing(1_100), unit(1, 4))).unwrap();
 	let sent: Vec<_> = drain(&mut schedule)
 		.into_iter()
-		.map(|(index, per_pid, nulls)| (index, per_pid.get(&1).copied().unwrap_or(0), nulls))
+		.map(|(index, per_pid, nulls)| (index, per_pid.get(&Pid(1)).copied().unwrap_or(0), nulls))
 		.collect();
 	assert_eq!(sent, [(40, 50, 0), (41, 4, 0), (42, 0, 0), (43, 0, 0), (44, 0, 0)]);
 }
@@ -2396,7 +2383,7 @@ fn a_full_slot_keeps_video_within_its_transport_buffer() {
 		packets.extend(unit(pid, 5));
 	}
 	packets.extend(unit(131, 1));
-	let media = packets.len() / crate::PACKET_SIZE;
+	let media = packets.len() / crate::packet::PACKET_SIZE;
 	let mut slot = Slot {
 		discontinuity: false,
 		index: 0,
@@ -2415,7 +2402,7 @@ fn a_full_slot_keeps_video_within_its_transport_buffer() {
 	};
 	let mut null = unit(0, 1);
 	(null[1], null[2]) = (0x1f, 0xff);
-	let laid = slot.layout(packet(&unit(111, 1)), 100, packet(&null)).0;
+	let laid = slot.layout(packet(&unit(111, 1)), Pid(100), packet(&null)).0;
 
 	// TB: 188 B in per packet on the PID, drained at Rx = 1.2 x 17,999,872 b/s.
 	let drain = 21_599_846.0 / 8.0 * (188.0 * 8.0 / 25_000_000.0);
@@ -2423,7 +2410,7 @@ fn a_full_slot_keeps_video_within_its_transport_buffer() {
 	for _ in 0..4 {
 		for packet in laid.chunks(188) {
 			tb = (tb - drain).max(0.0);
-			if pid(packet) == 111 {
+			if pid(packet) == Pid(111) {
 				tb += 188.0;
 				peak = peak.max(tb);
 			}
@@ -2449,7 +2436,7 @@ fn the_tables_lead_every_packet_muxed_after_them() {
 		packets,
 		nulls: 2,
 		keyframe: true,
-		units: vec![1, 3],
+		units: vec![Pid(1), Pid(3)],
 		positions: None,
 		clocked: false,
 		clock: None,
@@ -2459,8 +2446,8 @@ fn the_tables_lead_every_packet_muxed_after_them() {
 	};
 	let mut null = unit(0, 1);
 	(null[1], null[2]) = (0x1f, 0xff);
-	let (laid, completions) = slot.layout(packet(&unit(1, 1)), 100, packet(&null));
-	let laid: Vec<u16> = laid.chunks(188).map(pid).collect();
+	let (laid, completions) = slot.layout(packet(&unit(1, 1)), Pid(100), packet(&null));
+	let laid: Vec<u16> = laid.chunks(188).map(|packet| pid(packet).0).collect();
 	assert_eq!(laid, [1, 0, 100, 3, 0x1fff, 3, 3, 1, 0x1fff, 3]);
 	let completions: Vec<_> = completions
 		.into_iter()
@@ -2476,29 +2463,17 @@ fn the_tables_lead_every_packet_muxed_after_them() {
 fn a_multi_packet_pmt_is_paced_ahead_of_its_keyframe() {
 	// The video's Rx is 1.2 x 17,999,872 b/s, as in the full-slot test above.
 	const RX: u64 = 21_599_846;
-	let video = Buffer {
-		rate: RX,
-		leak: None,
-		size: Some(1_000_000),
-		transport: 512,
-		reach: REACH,
-	};
-	let audio = Buffer {
-		rate: 2_000_000,
-		leak: None,
-		size: Some(3_584),
-		transport: 512,
-		reach: REACH,
-	};
+	let video = Buffer::new(RX).with_decoder(1_000_000, REACH);
+	let audio = Buffer::new(2_000_000).with_decoder(3_584, REACH);
 	// 25 Mb/s slots whose video takes most of each alongside AC-3, MPEG audio and teletext:
 	// (video packets, PMT packets).
 	for (count, parts) in [(300, 3), (300, 5), (352, 3)] {
 		let rate = 25_000_000;
 		let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 		schedule.set_rate(Some(rate)).unwrap();
-		schedule.set_clock(111);
-		schedule.set_tables(100);
-		schedule.set_buffer(111, video).unwrap();
+		schedule.set_clock(Pid(111));
+		schedule.set_tables(Pid(100));
+		schedule.set_buffer(Pid(111), video).unwrap();
 		let mut packets = unit(0, 1);
 		for part in 0..parts {
 			let mut pmt = unit(100, 1);
@@ -2506,11 +2481,13 @@ fn a_multi_packet_pmt_is_paced_ahead_of_its_keyframe() {
 			packets.extend(pmt);
 		}
 		packets.extend(unit(111, count));
-		schedule.push(111, timing(1_000), packets, true).unwrap();
+		schedule
+			.push(Unit::new(Pid(111), timing(1_000), packets).with_keyframe(true))
+			.unwrap();
 		for (pid, count) in [(122, 9), (121, 5), (123, 5), (124, 5), (131, 1)] {
-			schedule.set_buffer(pid.into(), audio).unwrap();
+			schedule.set_buffer(Pid(pid.into()), audio).unwrap();
 			schedule
-				.push(pid.into(), timing(1_000), unit(pid, count), false)
+				.push(Unit::new(Pid(pid.into()), timing(1_000), unit(pid, count)))
 				.unwrap();
 		}
 		let mut clock = unit(111, 1);
@@ -2518,12 +2495,12 @@ fn a_multi_packet_pmt_is_paced_ahead_of_its_keyframe() {
 		let wire = wire(&mut schedule, &clock);
 
 		let tables: Vec<usize> = (0..wire.len())
-			.filter(|&k| [0, 100].contains(&pid(&wire[k].1)))
+			.filter(|&k| [0, 100].contains(&pid(&wire[k].1).0))
 			.collect();
 		let order: Vec<u8> = tables.iter().skip(1).map(|&k| wire[k].1[4]).collect();
 		assert_eq!(order, (0..parts).collect::<Vec<_>>(), "the PMT keeps its order");
 		let keyframe = (0..wire.len())
-			.find(|&k| pid(&wire[k].1) == 111 && !payload(&wire[k].1).is_empty())
+			.find(|&k| pid(&wire[k].1) == Pid(111) && !payload(&wire[k].1).is_empty())
 			.unwrap();
 		assert!(tables.iter().all(|&k| k < keyframe), "the tables lead the keyframe");
 
@@ -2550,15 +2527,21 @@ fn pcr_of(packet: &[u8]) -> Option<u64> {
 /// or into one more packet where that has too little.
 #[test]
 fn a_pcr_reflows_the_pes_it_rides() {
-	let body = |packets: &[u8]| -> Vec<u8> { packets.chunks(crate::PACKET_SIZE).flat_map(payload).copied().collect() };
+	let body = |packets: &[u8]| -> Vec<u8> {
+		packets
+			.chunks(crate::packet::PACKET_SIZE)
+			.flat_map(payload)
+			.copied()
+			.collect()
+	};
 	// With its 14-byte header: one packet with room, two with 7 bytes of stuffing, two full.
 	for (bytes, count) in [(100, 1), (346, 2), (354, 3)] {
 		let pes = audio(bytes);
 		let ticks = 27_000_000 * 5 + 299;
 		let out = with_pcr(&pes, ticks).expect("an exported PES takes a PCR");
-		let packets: Vec<&[u8]> = out.chunks(crate::PACKET_SIZE).collect();
+		let packets: Vec<&[u8]> = out.chunks(crate::packet::PACKET_SIZE).collect();
 		assert_eq!(packets.len(), count, "{bytes} bytes");
-		assert_eq!(out.len(), count * crate::PACKET_SIZE, "{bytes} bytes");
+		assert_eq!(out.len(), count * crate::packet::PACKET_SIZE, "{bytes} bytes");
 		assert_eq!(pcr_of(packets[0]), Some(ticks), "{bytes} bytes");
 		assert!(
 			packets[0][1] & 0x40 != 0,
@@ -2591,36 +2574,38 @@ fn identical_starts_are_separate_units() {
 fn the_pcr_rides_the_clock_pid_when_it_can() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
 	schedule.set_rate(Some(RATE)).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
-	schedule.set_buffer(2, VIDEO).unwrap();
-	schedule.set_clock(1);
-	schedule.push(1, timing(1_000), unit(1, 4), true).unwrap();
-	schedule.push(2, timing(2_000), unit(2, 4), false).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
+	schedule.set_buffer(Pid(2), VIDEO).unwrap();
+	schedule.set_clock(Pid(1));
+	schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 4)).with_keyframe(true))
+		.unwrap();
+	schedule.push(Unit::new(Pid(2), timing(2_000), unit(2, 4))).unwrap();
 	let mut clock = unit(1, 1);
 	(clock[3], clock[4]) = (0x20, 183);
 	let mut null = unit(0, 1);
 	(null[1], null[2]) = (0x1f, 0xff);
 	let (mut sent, mut clocked) = (HashMap::<u16, usize>::new(), Vec::new());
 	while let Some(mut slot) = schedule.next(None).unwrap() {
-		let laid = slot.layout(packet(&clock), 100, packet(&null)).0;
+		let laid = slot.layout(packet(&clock), Pid(100), packet(&null)).0;
 		assert_eq!(
 			laid.len(),
-			40 * crate::PACKET_SIZE,
+			40 * crate::packet::PACKET_SIZE,
 			"slot {} keeps its size",
 			slot.index
 		);
-		let first = &laid[..crate::PACKET_SIZE];
+		let first = &laid[..crate::packet::PACKET_SIZE];
 		match slot.clocked {
 			true => {
-				assert_eq!(pid(first), 1, "slot {}", slot.index);
+				assert_eq!(pid(first), Pid(1), "slot {}", slot.index);
 				assert_eq!(pcr_of(first), Some(schedule.on_wire(slot.pcr)), "slot {}", slot.index);
 			}
 			false => assert_eq!(first, &clock[..], "slot {} opens with a clock packet", slot.index),
 		}
-		for packet in laid.chunks(crate::PACKET_SIZE).skip(usize::from(!slot.clocked)) {
-			if [1, 2].contains(&pid(packet)) {
-				*sent.entry(pid(packet)).or_default() += payload(packet).len();
-				clocked.push((pid(packet), slot.clocked));
+		for packet in laid.chunks(crate::packet::PACKET_SIZE).skip(usize::from(!slot.clocked)) {
+			if [1, 2].contains(&pid(packet).0) {
+				*sent.entry(pid(packet).0).or_default() += payload(packet).len();
+				clocked.push((pid(packet).0, slot.clocked));
 			}
 		}
 	}
@@ -2650,10 +2635,12 @@ fn the_pcr_rides_the_clock_pid_when_it_can() {
 fn the_pcr_rides_the_only_packet_of_a_one_packet_slot() {
 	let mut schedule = Schedule::<()>::new(Duration::from_millis(500));
 	schedule.set_rate(Some(90_000)).unwrap();
-	schedule.set_buffer(1, VIDEO).unwrap();
-	schedule.set_clock(1);
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
+	schedule.set_clock(Pid(1));
 	for at in 0..8 {
-		schedule.push(1, timing(1_000 + 125 * at), audio(100), at == 0).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000 + 125 * at), audio(100)).with_keyframe(at == 0))
+			.unwrap();
 	}
 	let mut clock = unit(1, 1);
 	(clock[3], clock[4]) = (0x20, 183);
@@ -2661,10 +2648,10 @@ fn the_pcr_rides_the_only_packet_of_a_one_packet_slot() {
 	(null[1], null[2]) = (0x1f, 0xff);
 	let mut carried = Vec::new();
 	while let Some(mut slot) = schedule.next(None).unwrap() {
-		let laid = slot.layout(packet(&clock), 100, packet(&null)).0;
+		let laid = slot.layout(packet(&clock), Pid(100), packet(&null)).0;
 		if slot.clocked {
 			assert_eq!(pcr_of(&laid), Some(schedule.on_wire(slot.pcr)), "slot {}", slot.index);
-			carried.push(laid.len() / crate::PACKET_SIZE);
+			carried.push(laid.len() / crate::packet::PACKET_SIZE);
 		}
 	}
 	assert_eq!(carried.len(), 8, "every PES carries its slot's PCR");
@@ -2681,52 +2668,56 @@ fn packed_frames_leave_the_decoder_buffer_one_by_one() {
 	// The packed PES's 1,514 bytes leave too little for the next one's 414 until its first
 	// frame's 514 leave.
 	schedule
-		.set_buffer(
-			1,
-			Buffer {
-				rate: 2_000_000,
-				leak: None,
-				size: Some(1_600),
-				transport: 512,
-				reach: REACH,
-			},
-		)
+		.set_buffer(Pid(1), Buffer::new(2_000_000).with_decoder(1_600, REACH))
 		.unwrap();
-	let frames = vec![(ms(1_000), 500), (ms(1_024), 500), (ms(1_048), 500)];
-	schedule
-		.push_frames(
-			1,
-			Timing {
-				by: ms(999),
-				decode: ms(1_000),
-			},
-			audio(1_500),
-			false,
-			frames,
-		)
-		.unwrap();
+	let frames = vec![
+		Frame {
+			decode: ms(1_000),
+			bytes: 500,
+		},
+		Frame {
+			decode: ms(1_024),
+			bytes: 500,
+		},
+		Frame {
+			decode: ms(1_048),
+			bytes: 500,
+		},
+	];
 	schedule
 		.push(
-			1,
+			Unit::new(
+				Pid(1),
+				Timing {
+					by: ms(999),
+					decode: ms(1_000),
+				},
+				audio(1_500),
+			)
+			.with_frames(frames),
+		)
+		.unwrap();
+	schedule
+		.push(Unit::new(
+			Pid(1),
 			Timing {
 				by: ms(1_099),
 				decode: ms(1_100),
 			},
 			audio(400),
-			false,
-		)
+		))
 		.unwrap();
 	let mut null = unit(0, 1);
 	(null[1], null[2]) = (0x1f, 0xff);
 	let mut starts = Vec::new();
 	while let Some(mut slot) = schedule.next(None).unwrap() {
 		for (position, packet) in slot
-			.layout(packet(&unit(9, 1)), 100, packet(&null))
+			.layout(packet(&unit(9, 1)), Pid(100), packet(&null))
 			.0
-			.chunks(crate::PACKET_SIZE)
+			.chunks(crate::packet::PACKET_SIZE)
 			.enumerate()
 		{
-			if pid(packet) == 1 && packet[1] & 0x40 != 0 {
+			if pid(packet) == Pid(1) && packet[1] & 0x40 != 0 {
 				starts.push(packet_start(slot.pcr, RATE as f64) + position as f64 * 1504.0 / RATE as f64);
 			}
 		}
@@ -2747,30 +2738,32 @@ fn a_packed_pes_goes_out_ahead_of_its_first_frame() {
 	schedule.set_rate(Some(10_000_000)).unwrap();
 	schedule
 		.set_buffer(
-			1,
-			Buffer {
-				rate: 2_000_000,
-				leak: None,
-				size: Some(12_896),
-				transport: 512,
-				reach: Duration::from_nanos(12_896 * 8 * 1_000_000_000 / 2_000_000),
-			},
+			Pid(1),
+			Buffer::new(2_000_000).with_decoder(12_896, Duration::from_nanos(12_896 * 8 * 1_000_000_000 / 2_000_000)),
 		)
 		.unwrap();
-	schedule.set_buffer(2, VIDEO).unwrap();
+	schedule.set_buffer(Pid(2), VIDEO).unwrap();
 	// Video pushed ahead of it starts the PES no earlier than its own due slot.
-	schedule.push(2, timing(3_160), unit(2, 2), true).unwrap();
-	let frames = (0..5).map(|i| (ms(3_200 + 32 * i), 2_560)).collect();
 	schedule
-		.push_frames(
-			1,
-			Timing {
-				by: ms(3_199),
-				decode: ms(3_200),
-			},
-			audio(12_800),
-			false,
-			frames,
+		.push(Unit::new(Pid(2), timing(3_160), unit(2, 2)).with_keyframe(true))
+		.unwrap();
+	let frames = (0..5)
+		.map(|i| Frame {
+			decode: ms(3_200 + 32 * i),
+			bytes: 2_560,
+		})
+		.collect();
+	schedule
+		.push(
+			Unit::new(
+				Pid(1),
+				Timing {
+					by: ms(3_199),
+					decode: ms(3_200),
+				},
+				audio(12_800),
+			)
+			.with_frames(frames),
 		)
 		.unwrap();
 	while schedule.queued() {
@@ -2778,39 +2771,42 @@ fn a_packed_pes_goes_out_ahead_of_its_first_frame() {
 	}
 }
 
-fn packet(bytes: &[u8]) -> &crate::TsPacket {
+fn packet(bytes: &[u8]) -> &crate::packet::TsPacket {
 	bytes.try_into().unwrap()
 }
 
 #[test]
 fn packed_completions_follow_the_final_wire_packet_across_slots() {
 	let mut schedule = Schedule::new(Duration::ZERO);
-	schedule.set_clock(7);
+	schedule.set_clock(Pid(7));
 	schedule.set_rate(Some(3 * PACKET)).unwrap();
 	schedule.set_ended(true);
 	schedule.complete("first");
 	schedule.complete("second");
 	schedule
-		.push_frames(
-			11,
-			timing(0),
-			unit(11, 5),
-			false,
-			vec![(0, 2 * PAYLOAD), (ms(25), 3 * PAYLOAD)],
-		)
+		.push(Unit::new(Pid(11), timing(0), unit(11, 5)).with_frames(vec![
+			Frame {
+				decode: Duration::ZERO,
+				bytes: 2 * PAYLOAD,
+			},
+			Frame {
+				decode: ms(25),
+				bytes: 3 * PAYLOAD,
+			},
+		]))
 		.unwrap();
 	let mut media = 0;
 	let mut completed = Vec::new();
 	let mut slots = 0;
 	while let Some(mut slot) = schedule.advance(None, false).unwrap() {
 		slots += 1;
-		let (wire, mut done) = slot.layout(packet(&unit(7, 1)), 100, &crate::NULL_PACKET);
+		let (wire, mut done) = slot.layout(packet(&unit(7, 1)), Pid(100), &crate::write::NULL_PACKET);
 		for (index, p) in wire.as_chunks::<188>().0.iter().enumerate() {
-			if pid(p) == 11 {
+			if pid(p) == Pid(11) {
 				media += 1;
 			}
 			if done.front().is_some_and(|(through, _)| *through == index + 1) {
-				assert_eq!((pid(p), media), (11, 5));
+				assert_eq!((pid(p), media), (Pid(11), 5));
 				completed.extend(done.pop_front().unwrap().1);
 			}
 		}
@@ -2827,15 +2823,15 @@ fn refuse_invalid_grid_and_truncated_packets_before_queueing() {
 		assert!(matches!(schedule.set_rate(Some(rate)), Err(Error::MuxRate(_))));
 	}
 	assert!(matches!(
-		schedule.set_buffer(7, Buffer { leak: Some(0), ..VIDEO }),
-		Err(Error::Buffer(7))
+		schedule.set_buffer(Pid(7), Buffer { leak: Some(0), ..VIDEO }),
+		Err(Error::Buffer(Pid(7)))
 	));
 	let mut invalid = unit(7, 1);
 	invalid[3] = 0x30;
 	invalid[4] = 255;
 	for packets in [vec![0x47; 187], invalid] {
 		assert!(matches!(
-			schedule.push(7, timing(10), packets, false),
+			schedule.push(Unit::new(Pid(7), timing(10), packets)),
 			Err(Error::Packets)
 		));
 	}
@@ -2848,7 +2844,7 @@ fn placed_frames_free_room_at_the_next_slot_boundary() {
 	schedule.set_rate(Some(RATE)).unwrap();
 	schedule
 		.set_buffer(
-			1,
+			Pid(1),
 			Buffer {
 				size: Some(2592),
 				..VIDEO
@@ -2856,34 +2852,41 @@ fn placed_frames_free_room_at_the_next_slot_boundary() {
 		)
 		.unwrap();
 	schedule
-		.push_placed(
-			1,
-			(ms(950), ms(1000)),
-			0,
-			audio(5120),
-			false,
-			vec![(ms(1000), 2560), (ms(1032), 2560)],
-		)
+		.push(Unit::placed(Pid(1), ms(950), ms(1000), audio(5120)).with_frames(vec![
+			Frame {
+				decode: ms(1000),
+				bytes: 2560,
+			},
+			Frame {
+				decode: ms(1032),
+				bytes: 2560,
+			},
+		]))
 		.unwrap();
 	let out = drain(&mut schedule);
-	let last = out.iter().rev().find(|(_, pids, _)| pids.contains_key(&1)).unwrap().0;
+	let last = out
+		.iter()
+		.rev()
+		.find(|(_, pids, _)| pids.contains_key(&Pid(1)))
+		.unwrap()
+		.0;
 	assert_eq!(last, 41, "the second frame fits between 1000 and 1025 ms");
 }
 
 #[test]
 fn rejected_unit_does_not_commit_tables_or_lose_delivery_data() {
 	let mut schedule = Schedule::new(Duration::ZERO);
-	schedule.set_tables(100);
+	schedule.set_tables(Pid(100));
 	schedule
 		.set_psi(Psi {
 			packets: [unit(0, 1), unit(100, 1)].concat(),
 			flagged: None,
-			clock: 7,
+			clock: Pid(7),
 		})
 		.unwrap();
 	schedule
 		.set_buffer(
-			1,
+			Pid(1),
 			Buffer {
 				size: Some(256),
 				..VIDEO
@@ -2892,20 +2895,20 @@ fn rejected_unit_does_not_commit_tables_or_lose_delivery_data() {
 		.unwrap();
 	schedule.lead(Tables {
 		rate: Some(RATE),
-		added: vec![1],
+		added: vec![Pid(1)],
 	});
 	schedule.complete(77);
 	assert!(matches!(
-		schedule.push(1, timing(25), audio(300), false),
+		schedule.push(Unit::new(Pid(1), timing(25), audio(300))),
 		Err(Error::Unit { .. })
 	));
 	assert!(schedule.advance(None, false).unwrap().is_none());
-	schedule.push(1, timing(50), audio(200), false).unwrap();
+	schedule.push(Unit::new(Pid(1), timing(50), audio(200))).unwrap();
 	let mut tables = 0;
 	let mut delivered = Vec::new();
 	while let Some(mut out) = schedule.advance(None, false).unwrap() {
 		tables += out.tables;
-		for (_, items) in out.layout(packet(&unit(7, 1)), 100, &crate::NULL_PACKET).1 {
+		for (_, items) in out.layout(packet(&unit(7, 1)), Pid(100), &crate::write::NULL_PACKET).1 {
 			delivered.extend(items);
 		}
 	}
@@ -2916,15 +2919,14 @@ fn rejected_unit_does_not_commit_tables_or_lose_delivery_data() {
 fn final_removal_outlasts_the_transport_deadline() {
 	let mut schedule = Schedule::<()>::new(Duration::ZERO);
 	schedule
-		.push(
-			1,
+		.push(Unit::new(
+			Pid(1),
 			Timing {
 				by: ms(1000),
 				decode: ms(1001),
 			},
 			unit(1, 1),
-			false,
-		)
+		))
 		.unwrap();
 	assert_eq!(drain(&mut schedule).last().unwrap().0, 41);
 }
@@ -2932,7 +2934,7 @@ fn final_removal_outlasts_the_transport_deadline() {
 #[test]
 fn skipping_an_empty_live_grid_flags_only_the_resumed_slot() {
 	let mut schedule = Schedule::<()>::new(Duration::ZERO);
-	schedule.push(1, timing(100), unit(1, 1), false).unwrap();
+	schedule.push(Unit::new(Pid(1), timing(100), unit(1, 1))).unwrap();
 	drain(&mut schedule);
 	schedule.skip_empty(200).unwrap();
 	assert!(schedule.advance(Some(202), true).unwrap().unwrap().discontinuity);
@@ -2940,7 +2942,7 @@ fn skipping_an_empty_live_grid_flags_only_the_resumed_slot() {
 }
 
 fn packet_start(pcr: u64, rate: f64) -> f64 {
-	pcr as f64 / SYSTEM_CLOCK as f64 - crate::PCR_OFFSET as f64 * 8.0 / rate
+	pcr as f64 / SYSTEM_CLOCK as f64 - crate::clock::PCR_OFFSET as f64 * 8.0 / rate
 }
 
 /// A unit decoding as early as [`LEAD`] before the media's zero goes out ahead of it by the
@@ -2951,14 +2953,14 @@ fn a_unit_decoding_before_the_media_zero_goes_out_in_time() {
 		let window = Duration::from_millis(window);
 		let mut schedule = Schedule::<()>::new(window);
 		schedule.set_rate(Some(RATE)).unwrap();
-		schedule.set_buffer(1, Buffer { reach: window, ..VIDEO }).unwrap();
-		let decode = (schedule.origin() - LEAD).as_nanos();
+		schedule.set_buffer(Pid(1), Buffer { reach: window, ..VIDEO }).unwrap();
+		let decode = schedule.origin() - LEAD;
 		schedule
-			.push(1, Timing { by: decode, decode }, unit(1, 1), true)
+			.push(Unit::new(Pid(1), Timing { by: decode, decode }, unit(1, 1)).with_keyframe(true))
 			.unwrap();
 		let slot = schedule.next(None).unwrap().unwrap();
-		assert_eq!(slot.packets.len(), crate::PACKET_SIZE);
-		assert_eq!(slot.index, super::slot(decode) - super::slot(window.as_nanos()));
+		assert_eq!(slot.packets.len(), crate::packet::PACKET_SIZE);
+		assert_eq!(slot.index, super::slot(decode) - super::slot(window));
 		let wrap = PCR_WRAP as i128;
 		let sent = i128::from(schedule.on_wire(slot.pcr)) - wrap;
 		let dts = -(LEAD.as_nanos() as i128) * 27 / 1_000;
@@ -2977,18 +2979,18 @@ fn the_origin_leaves_the_wire_alone() {
 			schedule.set_rate(rate).unwrap();
 			schedule
 				.set_buffer(
-					1,
+					Pid(1),
 					Buffer {
 						reach: Duration::from_millis(100),
 						..VIDEO
 					},
 				)
 				.unwrap();
-			let origin = schedule.origin().as_nanos();
+			let origin = schedule.origin();
 			for at in 0..40 {
 				let at = origin + ms(1_000 + 33 * at);
 				schedule
-					.push(1, Timing { by: at, decode: at }, unit(1, 9), true)
+					.push(Unit::new(Pid(1), Timing { by: at, decode: at }, unit(1, 9)).with_keyframe(true))
 					.unwrap();
 			}
 			let mut slots = Vec::new();
@@ -3025,17 +3027,19 @@ fn an_endless_window_has_an_origin() {
 fn queued_tables_cannot_undo_a_raised_rate() {
 	for queued in [true, false] {
 		let mut schedule = Schedule::<()>::new(Duration::ZERO);
-		schedule.set_tables(100);
+		schedule.set_tables(Pid(100));
 		set_psi(&mut schedule);
 		schedule.set_rate(Some(RATE)).unwrap();
 		schedule.lead(Tables {
 			rate: Some(RATE),
-			added: vec![1],
+			added: vec![Pid(1)],
 		});
 		if !queued {
 			schedule.raise_rate(2 * RATE).unwrap();
 		}
-		schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000), unit(1, 1)).with_keyframe(true))
+			.unwrap();
 		if queued {
 			schedule.raise_rate(2 * RATE).unwrap();
 		}
@@ -3059,7 +3063,9 @@ fn queued_tables_cannot_undo_a_raised_rate() {
 			rate: None,
 			added: Vec::new(),
 		});
-		schedule.push(1, timing(2_000), unit(1, 1), true).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(2_000), unit(1, 1)).with_keyframe(true))
+			.unwrap();
 		schedule.raise_rate(3 * RATE).unwrap();
 		drain(&mut schedule);
 		assert_eq!(schedule.rate(), None, "tables that end the padding still do");
@@ -3074,11 +3080,13 @@ fn queued_tables_cannot_undo_a_raised_rate() {
 fn a_program_without_streams_announces_its_tables() {
 	for rate in [None, Some(2 * PACKET), Some(RATE)] {
 		let mut schedule = Schedule::<()>::new(Duration::ZERO);
-		schedule.set_tables(100);
+		schedule.set_tables(Pid(100));
 		schedule.clock_only().unwrap();
 		assert!(schedule.is_empty(), "no clock runs yet");
 		schedule.set_rate(rate).unwrap();
-		schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000), unit(1, 1)).with_keyframe(true))
+			.unwrap();
 		drain(&mut schedule);
 		assert!(matches!(schedule.clock_only(), Err(Error::Unset)));
 		set_psi(&mut schedule);
@@ -3086,7 +3094,12 @@ fn a_program_without_streams_announces_its_tables() {
 		let next = schedule.next.unwrap();
 		let slots = drain(&mut schedule);
 		assert_eq!(slots[0].0, next, "rate {rate:?}");
-		let sent = |pid| slots.iter().filter_map(|(_, pids, _)| pids.get(&pid)).sum::<usize>();
+		let sent = |pid| {
+			slots
+				.iter()
+				.filter_map(|(_, pids, _)| pids.get(&Pid(pid)))
+				.sum::<usize>()
+		};
 		assert_eq!((sent(0), sent(100)), (1, 1), "rate {rate:?}");
 		assert_eq!(schedule.rate(), rate);
 		assert!(!schedule.revising);
@@ -3106,13 +3119,15 @@ fn tables_begin_in_the_slot_predicted() {
 		(5_000, Some(VIDEO)),
 	] {
 		let mut schedule = Schedule::<()>::new(Duration::from_millis(200));
-		schedule.set_tables(100);
+		schedule.set_tables(Pid(100));
 		set_psi(&mut schedule);
 		schedule.set_rate(Some(RATE)).unwrap();
 		if let Some(buffer) = buffer {
-			schedule.set_buffer(1, buffer).unwrap();
+			schedule.set_buffer(Pid(1), buffer).unwrap();
 		}
-		schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000), unit(1, 1)).with_keyframe(true))
+			.unwrap();
 		while schedule.queued() {
 			schedule.next(None).unwrap();
 		}
@@ -3121,7 +3136,9 @@ fn tables_begin_in_the_slot_predicted() {
 			rate: Some(RATE),
 			added: Vec::new(),
 		});
-		schedule.push(1, timing(by), unit(1, 1), true).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(by), unit(1, 1)).with_keyframe(true))
+			.unwrap();
 		let begun = loop {
 			let slot = schedule.next(None).unwrap().unwrap();
 			if slot.begun > 0 {
@@ -3138,10 +3155,12 @@ fn tables_begin_in_the_slot_predicted() {
 fn an_error_ends_the_timeline_until_cleared() {
 	let mut schedule = Schedule::<()>::new(Duration::ZERO);
 	schedule.set_rate(Some(4 * PACKET)).unwrap();
-	schedule.push(1, timing(1_010), unit(1, 30), true).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_010), unit(1, 30)).with_keyframe(true))
+		.unwrap();
 	// It finishes in the slot that fails, which leaves it queued with nothing to send.
 	schedule
-		.push_placed(2, (ms(1_000), ms(1_001)), 0, unit(2, 1), true, Vec::new())
+		.push(Unit::placed(Pid(2), ms(1_000), ms(1_001), unit(2, 1)).with_keyframe(true))
 		.unwrap();
 	let error = loop {
 		match schedule.next(None) {
@@ -3149,14 +3168,18 @@ fn an_error_ends_the_timeline_until_cleared() {
 			Err(error) => break error,
 		}
 	};
-	assert!(matches!(error, Error::Rate { pid: 1, .. }));
+	assert!(matches!(error, Error::Rate { pid: Pid(1), .. }));
 	assert!(schedule.units.iter().any(|unit| unit.remaining() == 0));
-	schedule.push(1, timing(2_000), unit(1, 1), true).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(2_000), unit(1, 1)).with_keyframe(true))
+		.unwrap();
 	for known in [None, Some(0), Some(u128::MAX)] {
 		assert_eq!(schedule.next(known).err().unwrap().to_string(), error.to_string());
 	}
 	schedule.clear();
-	schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+	schedule
+		.push(Unit::new(Pid(1), timing(1_000), unit(1, 1)).with_keyframe(true))
+		.unwrap();
 	assert!(!drain(&mut schedule).is_empty());
 }
 
@@ -3173,16 +3196,18 @@ fn a_transport_buffer_holds_more_than_a_packet() {
 			..VIDEO
 		};
 		assert!(matches!(
-			schedule.set_buffer(1, buffer(crate::PACKET_SIZE)),
-			Err(Error::Buffer(1))
+			schedule.set_buffer(Pid(1), buffer(crate::packet::PACKET_SIZE)),
+			Err(Error::Buffer(Pid(1)))
 		));
-		schedule.set_buffer(1, buffer(crate::PACKET_SIZE + 1)).unwrap();
 		schedule
-			.push_placed(1, (ms(50), ms(1_000)), 0, unit(1, 3), true, Vec::new())
+			.set_buffer(Pid(1), buffer(crate::packet::PACKET_SIZE + 1))
+			.unwrap();
+		schedule
+			.push(Unit::placed(Pid(1), ms(50), ms(1_000), unit(1, 3)).with_keyframe(true))
 			.unwrap();
 		let sent: usize = drain(&mut schedule)
 			.iter()
-			.filter_map(|(_, pids, _)| pids.get(&1))
+			.filter_map(|(_, pids, _)| pids.get(&Pid(1)))
 			.sum();
 		assert_eq!(sent, 3, "Rx {rate}");
 	}
@@ -3190,7 +3215,7 @@ fn a_transport_buffer_holds_more_than_a_packet() {
 		rate: u64::MAX,
 		..VIDEO
 	};
-	assert!(Schedule::<()>::new(Duration::ZERO).set_buffer(1, endless).is_err());
+	assert!(Schedule::<()>::new(Duration::ZERO).set_buffer(Pid(1), endless).is_err());
 }
 
 /// Announcing a program without streams leaves the rate that tables already queued bring.
@@ -3198,18 +3223,34 @@ fn a_transport_buffer_holds_more_than_a_packet() {
 fn announcing_no_streams_keeps_a_queued_rate() {
 	for queued in [Some(2 * RATE), None] {
 		let mut schedule = Schedule::<()>::new(Duration::ZERO);
-		schedule.set_tables(100);
+		schedule.set_tables(Pid(100));
 		schedule.set_rate(Some(RATE)).unwrap();
-		schedule.push(1, timing(1_000), unit(1, 1), true).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_000), unit(1, 1)).with_keyframe(true))
+			.unwrap();
 		drain(&mut schedule);
 		set_psi(&mut schedule);
 		schedule.lead(Tables {
 			rate: queued,
 			added: Vec::new(),
 		});
-		schedule.push(1, timing(1_200), unit(1, 1), true).unwrap();
+		schedule
+			.push(Unit::new(Pid(1), timing(1_200), unit(1, 1)).with_keyframe(true))
+			.unwrap();
 		schedule.clock_only().unwrap();
 		drain(&mut schedule);
 		assert_eq!(schedule.rate(), queued);
 	}
+}
+
+/// Only a placed unit is timed by a byte, so a prefix on any other is refused, not ignored.
+#[test]
+fn a_prefix_needs_a_placed_unit() {
+	let mut schedule = Schedule::<()>::new(Duration::from_millis(25));
+	let deadline = Unit::new(Pid(1), timing(100), unit(1, 1)).with_prefix(1);
+	assert!(matches!(schedule.push(deadline), Err(Error::FrameRange(Pid(1)))));
+	assert!(!schedule.queued());
+	let placed = Unit::placed(Pid(1), ms(100), ms(100), unit(1, 1)).with_prefix(1);
+	schedule.push(placed).unwrap();
+	assert!(schedule.queued());
 }

@@ -16,6 +16,7 @@ pub struct Descriptor {
 
 /// Audio format signalled on a DVB private data PID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Dolby {
 	/// AC-3 audio.
 	Ac3,
@@ -96,6 +97,7 @@ pub fn opus_config(descriptors: &[Descriptor]) -> Result<OpusConfig> {
 
 /// Channel layout signalled in a DVB Opus extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OpusConfig {
 	/// Output channel count.
 	pub channels: u32,
@@ -112,6 +114,7 @@ impl OpusConfig {
 }
 /// Explicit stream counts and mapping in OpusHead order.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Mapping {
 	/// Opus channel mapping family.
 	pub family: u8,
@@ -279,7 +282,7 @@ pub fn opus_packets(mut data: &[u8]) -> Result<Vec<&[u8]>> {
 	clippy::indexing_slicing,
 	reason = "two sync bytes are required first and the checked cursor skips at most 260 optional bytes"
 )]
-pub fn parse_opus_control_header(data: &[u8]) -> Result<(usize, usize)> {
+pub(crate) fn parse_opus_control_header(data: &[u8]) -> Result<(usize, usize)> {
 	ensure!(data.len() >= 2, "Opus control header truncated");
 	// 11-bit 0x3FF sync: byte 0 == 0x7F and the top 3 bits of byte 1 == 0b111.
 	ensure!(

@@ -7,7 +7,7 @@
 //!
 //! The step is judged the way ffmpeg infers an unflagged one: the program clock and every
 //! elementary stream that keeps a timestamp cadence step together, forward by more than
-//! [`LEAP`] or back by any amount short of the 33-bit wrap. TR 101 290's 100 ms bound would
+//! `LEAP` or back by any amount short of the 33-bit wrap. TR 101 290's 100 ms bound would
 //! read SRT loss as a step. One clock stepping alone, such as a corrupt PCR or a stream whose
 //! PTS jumps, is not a new source and is left to the import. After a flagged break, the
 //! streams stepping back is a rewind; one stepping forward splices as before.
@@ -20,43 +20,22 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::Pid;
-use bytes::Bytes;
 
 use super::demux::Demux;
 use super::error::Result;
 use super::health::{Continuation, Continuity, Delta, PTS_LIMIT};
 use super::mux_rate::PCR_WRAP;
 use super::psi::{self, Pat, PatUpdate, PesStart, Pmt};
-use crate::PCR_HZ;
-use crate::{
-	Framer, Listing, PatReader, Payload, STAGING_BYTES_MAX, SectionReassembler, adaptation_valid,
-	discontinuity_indicator, payload, pcr,
+use crate::clock::PCR_HZ;
+use crate::packet::{
+	Framer, Listing, PatReader, Payload, SectionReassembler, adaptation_valid, discontinuity_indicator, payload, pcr,
 };
+use crate::pes::STAGING_BYTES_MAX;
 
 /// A forward step beyond this is another timeline: ffmpeg's `dts_delta_threshold`.
-pub const LEAP: Duration = Duration::from_secs(10);
+pub(crate) const LEAP: Duration = Duration::from_secs(10);
 const PTS_HZ: u64 = 90_000;
 const PTS_WRAP: u64 = 1 << 33;
-
-/// Unconsumed input from a clock or program change, with original chunk times.
-#[derive(Clone, Debug)]
-pub struct Restart {
-	/// How the source changed.
-	pub step: Step,
-	/// The input from the step on, which this import did not read, in the chunks it came in, each
-	/// with when the transport says it was sent, for the clock of the identity that reads it.
-	pub remainder: Vec<(Bytes, crate::Arrival)>,
-}
-
-impl Restart {
-	/// The remainder's bytes, joined.
-	pub fn rest(&self) -> Vec<u8> {
-		self.remainder
-			.iter()
-			.flat_map(|(chunk, _)| chunk.iter().copied())
-			.collect()
-	}
-}
 
 /// How the source changed, ending an import's identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,11 +82,12 @@ impl std::fmt::Display for Step {
 }
 
 /// What the import routes: which packets carry the clocks being watched.
+#[non_exhaustive]
 pub struct Routes<'a> {
 	/// The PID the PMT names for the program clock.
-	pub pcr_pid: Option<u16>,
+	pub pcr_pid: Option<Pid>,
 	/// Whether a PID routes to an elementary stream whose PES are timestamped.
-	pub timed: &'a dyn Fn(u16) -> bool,
+	pub timed: &'a dyn Fn(Pid) -> bool,
 	/// The program clock: PCR ticks summed since the first, in 27 MHz ticks.
 	pub now: Option<u64>,
 	/// The transport stream and program being read.
@@ -128,9 +108,25 @@ enum Association {
 	Invalid,
 }
 
+impl<'a> Routes<'a> {
+	/// The streams a PMT `listed`, of which `timed` names those whose PES are timestamped, with
+	/// nothing else known of the program yet.
+	pub fn new(listed: &'a HashMap<Pid, Listing>, timed: &'a dyn Fn(Pid) -> bool) -> Self {
+		Self {
+			pcr_pid: None,
+			timed,
+			now: None,
+			identity: None,
+			pmt: None,
+			program: None,
+			listed,
+		}
+	}
+}
+
 impl Routes<'_> {
 	fn association(&self, pat: &Pat) -> Association {
-		match crate::select(self.program, pat) {
+		match crate::packet::select(self.program, pat) {
 			Ok(Some((entry, _))) => {
 				let (transport_stream_id, program_number) = (pat.transport_stream_id, entry.program_number);
 				if self
@@ -152,6 +148,7 @@ impl Routes<'_> {
 }
 
 /// What to do with the next packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
 	/// Route it.
 	Route,
@@ -167,7 +164,7 @@ pub struct Steps {
 	/// The last PCR routed for this program.
 	last_pcr: Option<u64>,
 	/// Each timed PID's last DTS, or PTS without one, as routed.
-	pids: HashMap<u16, Seen>,
+	pids: HashMap<Pid, Seen>,
 	/// Packets before this input offset were judged already, so they route without a lookahead.
 	cleared: u64,
 	/// The step being judged, from the next packet to route on.
@@ -237,9 +234,9 @@ struct Marks {
 }
 
 impl Marks {
-	fn read(pkt: &[u8; crate::PACKET_SIZE], pcr_pid: Option<u16>, timed: bool, headers: &Headers) -> Self {
+	fn read(pkt: &[u8; crate::packet::PACKET_SIZE], pcr_pid: Option<Pid>, timed: bool, headers: &Headers) -> Self {
 		let mut marks = Self::default();
-		let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
+		let pid = Pid::of(pkt);
 		// A timed PID's chain follows every packet the import's does, the damaged ones too.
 		if timed {
 			(marks.chain, marks.pes) = headers.read(pid, pkt);
@@ -269,12 +266,12 @@ struct Chain {
 /// Packets join under the import's continuity rules, so a retransmission or a loss cannot
 /// splice a timestamp out of bytes the import never joins.
 #[derive(Clone, Default)]
-struct Headers(HashMap<u16, Chain>);
+struct Headers(HashMap<Pid, Chain>);
 
 impl Headers {
 	/// What `pkt` does on `pid` without retaining it: the chain after it, `None` when unchanged,
 	/// and the DTS, or PTS without one, of a header it completes.
-	fn read(&self, pid: u16, pkt: &[u8; crate::PACKET_SIZE]) -> (Option<Chain>, Option<u64>) {
+	fn read(&self, pid: Pid, pkt: &[u8; crate::packet::PACKET_SIZE]) -> (Option<Chain>, Option<u64>) {
 		let mut chain = self.0.get(&pid).cloned().unwrap_or_default();
 		match chain.continuity.observe(pkt) {
 			// The import ignores a retransmission entirely.
@@ -323,7 +320,7 @@ impl Headers {
 	}
 
 	/// Retain the chain a packet left on `pid`.
-	fn apply(&mut self, pid: u16, chain: Option<Chain>) {
+	fn apply(&mut self, pid: Pid, chain: Option<Chain>) {
 		if let Some(chain) = chain {
 			self.0.insert(pid, chain);
 		}
@@ -332,7 +329,7 @@ impl Headers {
 
 /// Map each comparable new stream to its predecessor. Keep unchanged routes first, then
 /// pair a moved listing only when exactly one unmatched stream on each side has it.
-fn matching(old: &HashMap<Pid, Listing>, new: &HashMap<Pid, Listing>) -> HashMap<u16, u16> {
+fn matching(old: &HashMap<Pid, Listing>, new: &HashMap<Pid, Listing>) -> HashMap<Pid, Pid> {
 	let removed: Vec<_> = old
 		.iter()
 		.filter(|(pid, listing)| new.get(pid) != Some(listing))
@@ -344,12 +341,12 @@ fn matching(old: &HashMap<Pid, Listing>, new: &HashMap<Pid, Listing>) -> HashMap
 	new.iter()
 		.filter_map(|(pid, listing)| {
 			if old.get(pid) == Some(listing) {
-				return Some((pid.as_u16(), pid.as_u16()));
+				return Some((*pid, *pid));
 			}
 			let mut candidates = removed.iter().filter(|(_, entry)| *entry == listing);
 			let (from, _) = candidates.next()?;
 			(candidates.next().is_none() && added.iter().filter(|(_, entry)| *entry == listing).count() == 1)
-				.then_some((pid.as_u16(), from.as_u16()))
+				.then_some((*pid, **from))
 		})
 		.collect()
 }
@@ -357,7 +354,7 @@ fn matching(old: &HashMap<Pid, Listing>, new: &HashMap<Pid, Listing>) -> HashMap
 /// The speculative PMT and the original PID of each stream that still has a counterpart.
 struct Remap {
 	listed: HashMap<Pid, Listing>,
-	origins: HashMap<u16, u16>,
+	origins: HashMap<Pid, Pid>,
 }
 
 /// A step being judged, from the packet that showed it on.
@@ -370,9 +367,9 @@ struct Ahead {
 	/// Whether the PCR still has to step with it.
 	pcr: bool,
 	/// The PIDs that still have to step with it.
-	pids: HashSet<u16>,
+	pids: HashSet<Pid>,
 	/// The PIDs whose first PES since was judged.
-	heard: HashSet<u16>,
+	heard: HashSet<Pid>,
 	/// The PES headers begun on the timed PIDs, as read ahead.
 	headers: Headers,
 	/// How far back the first PID to step back went, which a flagged rewind reports.
@@ -387,7 +384,7 @@ struct Ahead {
 	pmt: Option<(Pid, SectionReassembler)>,
 	/// Current listings and their PIDs at the trigger, after a revision during lookahead.
 	remap: Option<Remap>,
-	clock_pid: Option<u16>,
+	clock_pid: Option<Pid>,
 	/// The step, once every clock confirmed it.
 	confirmed: Option<Step>,
 }
@@ -399,7 +396,7 @@ impl Steps {
 		let Some((at, pkt)) = demux.peek(&mut cursor, &mut framer) else {
 			return Verdict::Route;
 		};
-		let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
+		let pid = Pid::of(pkt);
 		// The PAT never routes, so every later call peeks it again and repeats the restart. The
 		// routes already follow a repeated table, and a packet held was judged before it was.
 		if pid == Pid::PAT
@@ -455,9 +452,9 @@ impl Steps {
 				.into_iter()
 				.filter_map(|(to, from)| Some((to, *previous.get(&from)?)))
 				.collect();
-			self.headers.0.retain(|pid, _| {
-				Pid::new(*pid).is_ok_and(|pid| old.get(&pid).is_some_and(|entry| new.get(&pid) == Some(entry)))
-			});
+			self.headers
+				.0
+				.retain(|pid, _| old.get(pid).is_some_and(|entry| new.get(pid) == Some(entry)));
 		}
 		if clock.is_none() {
 			self.last_pcr = None;
@@ -467,7 +464,7 @@ impl Steps {
 	/// Start judging a step at the packet at `at` if it shows one, with the clocks expected to
 	/// step with it. `framer` is locked onto that packet, so the scan reads it again from `at`
 	/// rather than from the junk a resync skipped before it.
-	fn trigger(&self, at: u64, pid: u16, marks: &Marks, routes: &Routes, framer: Framer) -> Option<Ahead> {
+	fn trigger(&self, at: u64, pid: Pid, marks: &Marks, routes: &Routes, framer: Framer) -> Option<Ahead> {
 		let last_pcr = self.last_pcr;
 		let stepped = if marks.flagged {
 			None
@@ -489,7 +486,7 @@ impl Steps {
 			Some(stepped?)
 		};
 		// A PID that kept TR 101 290's PTS cadence up to here is expected to step too.
-		let mut pids: HashSet<u16> = self
+		let mut pids: HashSet<Pid> = self
 			.pids
 			.iter()
 			.filter(|(pid, seen)| {
@@ -525,7 +522,7 @@ impl Steps {
 	}
 
 	/// Record the readings of a packet routed.
-	fn observe(&mut self, pid: u16, marks: Marks, routes: &Routes) {
+	fn observe(&mut self, pid: Pid, marks: Marks, routes: &Routes) {
 		if let Some(value) = marks.pcr {
 			self.last_pcr = Some(value);
 		}
@@ -548,7 +545,7 @@ impl Ahead {
 		demux: &Demux,
 		routes: &Routes,
 		last_pcr: Option<u64>,
-		pids: &HashMap<u16, Seen>,
+		pids: &HashMap<Pid, Seen>,
 	) -> Option<Result<Step, u64>> {
 		loop {
 			// Held no longer than the import stages bytes awaiting a timestamp.
@@ -556,8 +553,8 @@ impl Ahead {
 				return Some(Err(self.scan));
 			}
 			let (at, pkt) = demux.peek(&mut self.scan, &mut self.framer)?;
-			let end = at + crate::PACKET_SIZE as u64;
-			let pid = (u16::from(pkt[1] & 0x1f) << 8) | u16::from(pkt[2]);
+			let end = at + crate::packet::PACKET_SIZE as u64;
+			let pid = Pid::of(pkt);
 			if pid == Pid::PAT
 				&& let Some(PatUpdate::Changed(pat)) =
 					self.pat.get_or_insert_with(|| demux.pat_reader()).push(pkt, &mut 0)
@@ -631,7 +628,7 @@ impl Ahead {
 
 			// The adaptation field belongs to the old routes; this payload's PMT applies after it.
 			if let Some((pmt_pid, reader)) = &mut self.pmt
-				&& pmt_pid.as_u16() == pid
+				&& *pmt_pid == pid
 			{
 				let mut sections = Vec::new();
 				reader.push(pkt, &mut sections);
@@ -659,7 +656,7 @@ impl Ahead {
 
 	/// Update the speculative routes without changing what the import will replay.
 	fn revise(&mut self, pmt: &Pmt, routes: &Routes) {
-		let clock = pmt.pcr_pid.map(|pid| pid.as_u16());
+		let clock = pmt.pcr_pid;
 		if clock != self.clock_pid {
 			self.clock_pid = clock;
 			if clock.is_some() {
