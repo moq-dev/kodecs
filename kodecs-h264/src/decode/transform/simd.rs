@@ -16,33 +16,74 @@ use super::Factors;
 /// whole and rounds each one.
 const DC_ROUND: [i32; 4] = [32, 0, 0, 0];
 
-/// [`Factors::apply`](super::Factors::apply) in lanes, or `None` where a level or a result is outside
-/// 16 bits, as only damaged or extreme input has. From a 16-bit level, a result stays under
-/// 32768 * 255 * 29 * 16, short of 2^32 by far more than 2^16, so none wraps to look like it fits.
+/// `levels`, by raster row, scaled by `factors`, with `dc` added to the first, or `None` where a level
+/// or a result is outside 16 bits, as only damaged or extreme input has. From a 16-bit level, a result
+/// stays under 32768 * 255 * 29 * 16, short of 2^32 by far more than 2^16, so none wraps to look like
+/// it fits.
 #[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
-pub fn scale<const ROWS: usize>(
-	level: impl Fn(usize) -> i32,
-	factors: &Factors<ROWS>,
-	dc: i32,
-) -> Option<[[i32; 4]; ROWS]> {
+fn scaled<const ROWS: usize>(levels: [Lanes; ROWS], factors: &Factors<ROWS>, dc: i32) -> Option<[Lanes; ROWS]> {
 	let shift = Shift::new(factors.shift);
 	let bias = load(&[1 << 15; 4]);
 	let mut biased = load(&[0; 4]);
-	let mut d = [[0; 4]; ROWS];
-	for (y, d) in d.iter_mut().enumerate() {
-		let row = load(&[level(4 * y), level(4 * y + 1), level(4 * y + 2), level(4 * y + 3)]);
-		let scaled = shift.apply(mul(row, load(&factors.rows[y])));
+	let mut d = levels;
+	for (d, factors) in d.iter_mut().zip(&factors.rows) {
+		let scaled = shift.apply(mul(*d, load(factors)));
 		// Biased, what fits 16 bits sets none above them.
-		biased = or(biased, or(add(row, bias), add(scaled, bias)));
-		*d = store(if y == 0 {
-			add(scaled, load(&[dc, 0, 0, 0]))
-		} else {
-			scaled
-		});
+		biased = or(biased, or(add(*d, bias), add(scaled, bias)));
+		*d = scaled;
 	}
+	d[0] = add(d[0], load(&[dc, 0, 0, 0]));
 	under::<16>(biased).then_some(d)
+}
+
+/// The levels of a 4x4 block, in scan order, by raster row. With `apart`, they start from scan position
+/// 1, and position 0 is 0.
+#[inline]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+fn rows4x4(levels: &[i32; 16], apart: bool) -> [Lanes; 4] {
+	let quad = |at: usize| load(levels[at..].first_chunk().expect("4 levels"));
+	unscan(if apart {
+		[after_zero(quad(0)), quad(3), quad(7), quad(11)]
+	} else {
+		[quad(0), quad(4), quad(8), quad(12)]
+	})
+}
+
+/// [`Factors4x4::scale`](super::Factors4x4::scale) in lanes, or `None` as [`scaled`].
+#[cfg(any(test, feature = "encode"))]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+pub fn scale4x4(levels: &[i32; 16], factors: &Factors<4>, dc: Option<i32>) -> Option<[i32; 16]> {
+	let d = scaled(rows4x4(levels, dc.is_some()), factors, dc.unwrap_or(0))?.map(|d| store(d));
+	Some(*d.as_flattened().first_chunk().expect("16 coefficients"))
+}
+
+/// [`Factors4x4::add`](super::Factors4x4::add) in lanes, or `None` as [`scaled`], leaving `dst` as it is.
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+pub fn add_scaled4x4(
+	levels: &[i32; 16],
+	factors: &Factors<4>,
+	dc: Option<i32>,
+	dst: &mut [u8],
+	stride: usize,
+) -> Option<()> {
+	let d = scaled(rows4x4(levels, dc.is_some()), factors, dc.unwrap_or(0))?;
+	add_rows4x4(d, dst, stride);
+	Some(())
+}
+
+/// [`Factors8x8::add`](super::Factors8x8::add) in lanes, or `None` as [`scaled`], leaving `dst` as it is.
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+pub fn add_scaled8x8(levels: &[i32; 64], factors: &Factors<16>, dst: &mut [u8], stride: usize) -> Option<()> {
+	let (levels, _) = levels.as_chunks::<4>();
+	let d = scaled(core::array::from_fn(|i| load(&levels[i])), factors, 0)?;
+	add_rows8x8(&d, dst, stride);
+	Some(())
 }
 
 /// One pass of the 4x4 transform (8-338 to 8-345) over each lane.
@@ -95,12 +136,15 @@ fn inverse8([d0, d1, d2, d3, d4, d5, d6, d7]: [Lanes; 8]) -> [Lanes; 8] {
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
 pub fn add4x4(d: &[i32; 16], dst: &mut [u8], stride: usize) {
 	let (rows, _) = d.as_chunks::<4>();
-	let rows = [
-		add(load(&rows[0]), load(&DC_ROUND)),
-		load(&rows[1]),
-		load(&rows[2]),
-		load(&rows[3]),
-	];
+	add_rows4x4(core::array::from_fn(|i| load(&rows[i])), dst, stride);
+}
+
+/// [`add4x4`] of coefficients by raster row.
+#[inline]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+fn add_rows4x4(mut rows: [Lanes; 4], dst: &mut [u8], stride: usize) {
+	rows[0] = add(rows[0], load(&DC_ROUND));
 	// Rows first, as halving makes the order matter, with each row's coefficients in one lane.
 	let [r0, r1, r2, r3] = inverse4(transpose(inverse4(transpose(rows))));
 	for (i, (top, bottom)) in [(r0, r1), (r2, r3)].into_iter().enumerate() {
@@ -113,18 +157,34 @@ pub fn add4x4(d: &[i32; 16], dst: &mut [u8], stride: usize) {
 	}
 }
 
+/// Sixteen samples, four a word, plus `up` then minus `down`, clipped to 8 bits at each step.
+#[inline]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+pub fn offset(samples: [i32; 4], up: u8, down: u8) -> [i32; 4] {
+	store(sub_bytes(add_bytes(load(&samples), up), down))
+}
+
 /// [`add8x8`](super::add8x8) in lanes.
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
 pub fn add8x8(d: &[i32; 64], dst: &mut [u8], stride: usize) {
 	let (quads, _) = d.as_chunks::<4>();
+	add_rows8x8(&core::array::from_fn(|i| load(&quads[i])), dst, stride);
+}
+
+/// [`add8x8`] of coefficients in raster order, two of `quads` a row.
+#[inline]
+#[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+fn add_rows8x8(quads: &[Lanes; 16], dst: &mut [u8], stride: usize) {
 	// Columns 0 to 3 of four rows from `row`, or columns 4 to 7 with `right` 1.
 	let square = |row: usize, right: usize| {
 		transpose([
-			load(&quads[2 * row + right]),
-			load(&quads[2 * row + 2 + right]),
-			load(&quads[2 * row + 4 + right]),
-			load(&quads[2 * row + 6 + right]),
+			quads[2 * row + right],
+			quads[2 * row + 2 + right],
+			quads[2 * row + 4 + right],
+			quads[2 * row + 6 + right],
 		])
 	};
 	// Rows first, as in `add4x4`, four of them a call.
@@ -154,7 +214,9 @@ mod sse2 {
 	#[inline]
 	#[target_feature(enable = "sse2")]
 	pub fn load(v: &[i32; 4]) -> Lanes {
-		_mm_set_epi32(v[3], v[2], v[1], v[0])
+		// Set lane by lane, the compiler may load it in pieces.
+		// SAFETY: both are 16 bytes of plain integers.
+		unsafe { core::mem::transmute(*v) }
 	}
 
 	#[inline]
@@ -162,6 +224,38 @@ mod sse2 {
 	pub fn store(v: Lanes) -> [i32; 4] {
 		// SAFETY: both are 16 bytes of plain integers.
 		unsafe { core::mem::transmute(v) }
+	}
+
+	/// A 4x4 block's coefficients in scan order to raster rows.
+	#[inline]
+	#[target_feature(enable = "sse2")]
+	pub fn unscan([a, b, c, d]: [Lanes; 4]) -> [Lanes; 4] {
+		// Lanes I and J of the first, then K and L of the second.
+		macro_rules! pick {
+			($x:expr, $y:expr, $i:literal $j:literal $k:literal $l:literal) => {
+				_mm_castps_si128(_mm_shuffle_ps::<{ $i | $j << 2 | $k << 4 | $l << 6 }>(
+					_mm_castsi128_ps($x),
+					_mm_castsi128_ps($y),
+				))
+			};
+		}
+		[
+			// 0, 1, 5, 6
+			pick!(a, b, 0 1 1 2),
+			// 2, 4, 7, 12
+			pick!(pick!(a, b, 2 2 0 0), pick!(b, d, 3 3 0 0), 0 2 0 2),
+			// 3, 8, 11, 13
+			pick!(pick!(a, c, 3 3 0 0), pick!(c, d, 3 3 1 1), 0 2 0 2),
+			// 9, 10, 14, 15
+			pick!(c, d, 1 2 2 3),
+		]
+	}
+
+	/// 0, then the first three lanes.
+	#[inline]
+	#[target_feature(enable = "sse2")]
+	pub fn after_zero(v: Lanes) -> Lanes {
+		_mm_slli_si128::<4>(v)
 	}
 
 	/// The products of `a`, within 16 bits, and `b`, from 0 to 32767.
@@ -224,6 +318,20 @@ mod sse2 {
 		_mm_sub_epi32(a, b)
 	}
 
+	/// Each byte plus `b`, at most 255.
+	#[inline]
+	#[target_feature(enable = "sse2")]
+	pub fn add_bytes(v: Lanes, b: u8) -> Lanes {
+		_mm_adds_epu8(v, _mm_set1_epi8(b as i8))
+	}
+
+	/// Each byte minus `b`, at least 0.
+	#[inline]
+	#[target_feature(enable = "sse2")]
+	pub fn sub_bytes(v: Lanes, b: u8) -> Lanes {
+		_mm_subs_epu8(v, _mm_set1_epi8(b as i8))
+	}
+
 	/// An arithmetic shift right by `N`.
 	#[inline]
 	#[target_feature(enable = "sse2")]
@@ -265,8 +373,8 @@ mod neon {
 	#[inline]
 	#[target_feature(enable = "neon")]
 	pub fn load(v: &[i32; 4]) -> Lanes {
-		let pair = |lo: i32, hi: i32| vcreate_s32(u64::from(lo as u32) | u64::from(hi as u32) << 32);
-		vcombine_s32(pair(v[0], v[1]), pair(v[2], v[3]))
+		// SAFETY: both are 16 bytes of plain integers.
+		unsafe { core::mem::transmute(*v) }
 	}
 
 	#[inline]
@@ -274,6 +382,36 @@ mod neon {
 	pub fn store(v: Lanes) -> [i32; 4] {
 		// SAFETY: both are 16 bytes of plain integers.
 		unsafe { core::mem::transmute(v) }
+	}
+
+	/// A 4x4 block's coefficients in scan order to raster rows.
+	#[inline]
+	#[target_feature(enable = "neon")]
+	pub fn unscan([a, b, c, d]: [Lanes; 4]) -> [Lanes; 4] {
+		let even = |v: Lanes| vuzp1q_s32(v, v);
+		[
+			// 0, 1, 5, 6
+			vcombine_s32(vget_low_s32(a), vget_low_s32(vextq_s32::<1>(b, b))),
+			// 2, 4, 7, 12
+			vcombine_s32(
+				vget_low_s32(even(vextq_s32::<2>(a, b))),
+				vget_low_s32(vextq_s32::<3>(b, d)),
+			),
+			// 3, 8, 11, 13
+			vcombine_s32(
+				vget_low_s32(vextq_s32::<3>(a, c)),
+				vget_low_s32(even(vextq_s32::<3>(c, d))),
+			),
+			// 9, 10, 14, 15
+			vcombine_s32(vget_low_s32(vextq_s32::<1>(c, c)), vget_high_s32(d)),
+		]
+	}
+
+	/// 0, then the first three lanes.
+	#[inline]
+	#[target_feature(enable = "neon")]
+	pub fn after_zero(v: Lanes) -> Lanes {
+		vextq_s32::<3>(vdupq_n_s32(0), v)
 	}
 
 	#[inline]
@@ -323,6 +461,20 @@ mod neon {
 	#[target_feature(enable = "neon")]
 	pub fn sub(a: Lanes, b: Lanes) -> Lanes {
 		vsubq_s32(a, b)
+	}
+
+	/// Each byte plus `b`, at most 255.
+	#[inline]
+	#[target_feature(enable = "neon")]
+	pub fn add_bytes(v: Lanes, b: u8) -> Lanes {
+		vreinterpretq_s32_u8(vqaddq_u8(vreinterpretq_u8_s32(v), vdupq_n_u8(b)))
+	}
+
+	/// Each byte minus `b`, at least 0.
+	#[inline]
+	#[target_feature(enable = "neon")]
+	pub fn sub_bytes(v: Lanes, b: u8) -> Lanes {
+		vreinterpretq_s32_u8(vqsubq_u8(vreinterpretq_u8_s32(v), vdupq_n_u8(b)))
 	}
 
 	/// An arithmetic shift right by `N`.

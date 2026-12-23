@@ -1,8 +1,9 @@
 //! Luma 6-tap interpolation kernels (8.4.2.2.1), four ways: scalar Rust written
 //! from the spec's equations; portable Rust the compiler vectorizes for any target; `core::arch`
-//! AVX2 intrinsics; and AVX2 naked-function assembly.
+//! AVX2 intrinsics; and AVX2 naked-function assembly. The SSE2 and NEON ones are in `simd`. Chroma's
+//! are the first three.
 //!
-//! Every kernel has the same memory contract, which [`super::filter`] states and Verus proves
+//! Every luma kernel has the same memory contract, which [`super::filter`] states and Verus proves
 //! each of this crate's calls through it meets: with `src` at the block's top-left integer
 //! sample G, it reads rows -2 to `h + 2` and columns -2 to `w + 2` around the block, and writes
 //! `h` rows of `w` bytes from `dst`, `dst_stride` apart. The AVX2 kernels take only `w == 16`.
@@ -61,6 +62,30 @@ pub mod scalar {
 			}
 		}
 	}
+
+	/// Chroma's samples (8-266) over `h` rows of `w` from `at` in `src`, displaced by eighths of a
+	/// sample.
+	pub fn chroma(
+		dst: &mut [u8],
+		stride: usize,
+		src: &[u8],
+		at: usize,
+		src_stride: usize,
+		[w, h]: [usize; 2],
+		fraction: [u8; 2],
+	) {
+		let [fx, fy] = fraction.map(i32::from);
+		for y in 0..h {
+			for x in 0..w {
+				let p = |dx: usize, dy: usize| i32::from(src[at + (y + dy) * src_stride + x + dx]);
+				let v = (8 - fx) * (8 - fy) * p(0, 0)
+					+ fx * (8 - fy) * p(1, 0)
+					+ (8 - fx) * fy * p(0, 1)
+					+ fx * fy * p(1, 1);
+				dst[y * stride + x] = ((v + 32) >> 6) as u8;
+			}
+		}
+	}
 }
 
 /// The portable kernels, over slices as the scalar twins are, for every width: each row's
@@ -96,6 +121,19 @@ pub mod portable {
 	#[inline(always)]
 	fn row_mut<const W: usize>(dst: &mut [u8], at: usize) -> &mut [u8; W] {
 		(&mut dst[at..at + W]).try_into().expect("W samples")
+	}
+
+	fn copy_w<const W: usize>(
+		dst: &mut [u8],
+		dst_stride: usize,
+		src: &[u8],
+		origin: usize,
+		src_stride: usize,
+		h: usize,
+	) {
+		for y in 0..h {
+			*row_mut::<W>(dst, y * dst_stride) = *row(src, origin + y * src_stride);
+		}
 	}
 
 	fn h_w<const W: usize>(dst: &mut [u8], dst_stride: usize, src: &[u8], origin: usize, src_stride: usize, h: usize) {
@@ -144,6 +182,11 @@ pub mod portable {
 		};
 	}
 
+	/// The integer samples G.
+	pub fn copy(dst: &mut [u8], dst_stride: usize, src: &[u8], origin: usize, src_stride: usize, w: usize, h: usize) {
+		by_width!(copy_w, w, dst, dst_stride, src, origin, src_stride, h)
+	}
+
 	/// The horizontal half samples b (8-4, 8-6).
 	pub fn h(dst: &mut [u8], dst_stride: usize, src: &[u8], origin: usize, src_stride: usize, w: usize, h: usize) {
 		by_width!(h_w, w, dst, dst_stride, src, origin, src_stride, h)
@@ -177,9 +220,77 @@ pub mod portable {
 			w => by_width!(average_w, w, dst, dst_stride, a, b, h),
 		}
 	}
+
+	/// 8-266 over `h` rows of `W`, from the footprint at `at` in `src`, displaced by `fx` and `fy`
+	/// eighths of a sample. Its weights are the products of a horizontal and a vertical pair, so a
+	/// pair of 8 and 0 drops out, and otherwise one row's horizontal sums serve the row above too.
+	#[inline(always)]
+	fn chroma_w<const W: usize>(
+		dst: &mut [u8],
+		stride: usize,
+		src: &[u8],
+		at: usize,
+		src_stride: usize,
+		h: usize,
+		fraction: [u8; 2],
+	) {
+		let [fx, fy] = fraction.map(u16::from);
+		if fx == 0 || fy == 0 {
+			let (f, next) = if fy == 0 { (fx, 1) } else { (fy, src_stride) };
+			for y in 0..h {
+				let at = at + y * src_stride;
+				let out = row_mut::<W>(dst, y * stride);
+				if f == 0 {
+					*out = *row(src, at);
+					continue;
+				}
+				let (a, b) = (row::<W>(src, at), row::<W>(src, at + next));
+				for x in 0..W {
+					out[x] = (((8 - f) * u16::from(a[x]) + f * u16::from(b[x]) + 4) >> 3) as u8;
+				}
+			}
+			return;
+		}
+		let across = |at: usize| {
+			let row = &src[at..at + W + 1];
+			let mut sums = [0; W];
+			for x in 0..W {
+				sums[x] = (8 - fx) * u16::from(row[x]) + fx * u16::from(row[x + 1]);
+			}
+			sums
+		};
+		let mut above = across(at);
+		for y in 0..h {
+			let below = across(at + (y + 1) * src_stride);
+			let out = row_mut::<W>(dst, y * stride);
+			for x in 0..W {
+				out[x] = (((8 - fy) * above[x] + fy * below[x] + 32) >> 6) as u8;
+			}
+			above = below;
+		}
+	}
+
+	/// Chroma's samples (8-266) over `h` rows of `w`, 2, 4, or 8, from `at` in `src`, displaced by
+	/// eighths of a sample.
+	pub fn chroma(
+		dst: &mut [u8],
+		stride: usize,
+		src: &[u8],
+		at: usize,
+		src_stride: usize,
+		[w, h]: [usize; 2],
+		fraction: [u8; 2],
+	) {
+		match w {
+			8 => chroma_w::<8>(dst, stride, src, at, src_stride, h, fraction),
+			4 => chroma_w::<4>(dst, stride, src, at, src_stride, h, fraction),
+			2 => chroma_w::<2>(dst, stride, src, at, src_stride, h, fraction),
+			w => unreachable!("no {w}-wide chroma block"),
+		}
+	}
 }
 
-/// The `core::arch` AVX2 kernels, for `w == 16`.
+/// The `core::arch` AVX2 kernels, for `w == 16`, and chroma's.
 #[cfg(target_arch = "x86_64")]
 pub mod intrinsics {
 	use core::arch::x86_64::*;
@@ -206,6 +317,67 @@ pub mod intrinsics {
 			let v = _mm256_srai_epi16::<5>(_mm256_add_epi16(v, _mm256_set1_epi16(16)));
 			let packed = _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
 			_mm_storeu_si128(dst.cast(), packed);
+		}
+	}
+
+	/// 8-266 over `h` rows of `W` samples, 2, 4, or 8, of Cb and of Cr: each from `at` in its half of
+	/// `src`, displaced by `fx` and `fy` eighths of a sample, into its half of `dst`.
+	///
+	/// The weights are the products of a horizontal and a vertical pair, so one row's horizontal sums
+	/// serve the row above too.
+	#[target_feature(enable = "avx2")]
+	pub fn chroma<const W: usize>(
+		[cb_dst, cr_dst]: [&mut [u8]; 2],
+		dst_stride: usize,
+		[cb, cr]: [&[u8]; 2],
+		at: usize,
+		src_stride: usize,
+		h: usize,
+		[fx, fy]: [u8; 2],
+	) {
+		// Equal lengths let one bounds check serve both planes.
+		let len = cb.len().min(cr.len());
+		let (cb, cr) = (&cb[..len], &cr[..len]);
+		let len = cb_dst.len().min(cr_dst.len());
+		let (cb_dst, cr_dst) = (&mut cb_dst[..len], &mut cr_dst[..len]);
+		if fx == 0 && fy == 0 {
+			for y in 0..h {
+				let (to, from) = (y * dst_stride, at + y * src_stride);
+				cb_dst[to..to + W].copy_from_slice(&cb[from..from + W]);
+				cr_dst[to..to + W].copy_from_slice(&cr[from..from + W]);
+			}
+			return;
+		}
+		let across = _mm256_set1_epi16(i16::from_le_bytes([8 - fx, fx]));
+		let (top, bottom) = (_mm256_set1_epi16(i16::from(8 - fy)), _mm256_set1_epi16(i16::from(fy)));
+		// Cb's sums in the low half, and Cr's in the high one.
+		let sums = |y: usize| {
+			let from = at + y * src_stride;
+			let (cb, cr) = (&cb[from..from + W + 1], &cr[from..from + W + 1]);
+			let half = |row: &[u8]| {
+				let load = |at: usize| {
+					let mut bytes = [0; 8];
+					bytes[..W].copy_from_slice(&row[at..at + W]);
+					_mm_cvtsi64_si128(i64::from_le_bytes(bytes))
+				};
+				_mm_unpacklo_epi8(load(0), load(1))
+			};
+			_mm256_maddubs_epi16(
+				_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(half(cb)), half(cr)),
+				across,
+			)
+		};
+		let mut above = sums(0);
+		for y in 0..h {
+			let below = sums(y + 1);
+			let sum = _mm256_add_epi16(_mm256_mullo_epi16(above, top), _mm256_mullo_epi16(below, bottom));
+			let v = _mm256_srli_epi16::<6>(_mm256_add_epi16(sum, _mm256_set1_epi16(32)));
+			let v = _mm256_packus_epi16(v, v);
+			let to = y * dst_stride;
+			let half = |v: __m128i| _mm_cvtsi128_si64(v).to_le_bytes();
+			cb_dst[to..to + W].copy_from_slice(&half(_mm256_castsi256_si128(v))[..W]);
+			cr_dst[to..to + W].copy_from_slice(&half(_mm256_extracti128_si256::<1>(v))[..W]);
+			above = below;
 		}
 	}
 

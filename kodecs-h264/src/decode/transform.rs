@@ -1,6 +1,6 @@
 //! Scaling and inverse transforms for 8-bit 4:2:0 (8.5.6–8.5.13).
 
-use super::tables::{NORM_ADJUST, NORM_CLASS, ZIGZAG};
+use super::tables::{NORM_ADJUST, NORM_CLASS, ZIGZAG, ZIGZAG_8X8};
 use crate::syntax::{Error, Matrix};
 
 /// The 4x4 scaling list when neither the SPS nor the PPS signals a matrix.
@@ -65,25 +65,11 @@ impl<const ROWS: usize> Factors<ROWS> {
 		Self { rows, shift }
 	}
 
-	/// Scales the levels `level` gives by raster position into raster order, with `dc`, scaled
-	/// apart, added to the first.
-	#[inline(always)]
-	fn apply(&self, level: impl Fn(usize) -> i32, dc: i32) -> Result<[[i32; 4]; ROWS], Error> {
-		#[cfg(any(
-			all(target_arch = "aarch64", target_feature = "neon"),
-			all(target_arch = "x86_64", target_feature = "sse2")
-		))]
-		// SAFETY: the target has the feature, by the `cfg`.
-		if let Some(d) = unsafe { simd::scale(&level, self, dc) } {
-			return Ok(d);
-		}
-		self.apply_each(level, dc)
-	}
-
-	/// [`apply`](Self::apply) a coefficient at a time, for a target without vectors or a block whose
-	/// levels are too large for their lanes.
+	/// Scales the levels `level` gives by raster position into raster order, with `dc`, scaled apart,
+	/// added to the first: a coefficient at a time, for a target without vectors or a block whose levels
+	/// are too large for their lanes.
 	#[inline(never)]
-	fn apply_each(&self, level: impl Fn(usize) -> i32, dc: i32) -> Result<[[i32; 4]; ROWS], Error> {
+	fn apply(&self, level: impl Fn(usize) -> i32, dc: i32) -> Result<[[i32; 4]; ROWS], Error> {
 		let mut d = self.rows;
 		for (at, d) in d.as_flattened_mut().iter_mut().enumerate() {
 			*d = scaled(i64::from(level(at)) * i64::from(*d), self.shift)?;
@@ -123,12 +109,41 @@ impl Factors4x4 {
 
 	/// Scales a block's levels, given in scan order, into raster order (8.5.6, 8.5.12.1). With `dc`,
 	/// the DC coefficient coded and scaled apart, they start from scan position 1.
+	#[cfg(any(test, feature = "encode"))]
 	pub fn scale(&self, levels: &[i32; 16], dc: Option<i32>) -> Result<[i32; 16], Error> {
+		#[cfg(any(
+			all(target_arch = "aarch64", target_feature = "neon"),
+			all(target_arch = "x86_64", target_feature = "sse2")
+		))]
+		// SAFETY: the target has the feature, by the `cfg`.
+		if let Some(d) = unsafe { simd::scale4x4(levels, self, dc) } {
+			return Ok(d);
+		}
+		self.scale_each(levels, dc)
+	}
+
+	/// [`scale`](Self::scale) a coefficient at a time.
+	fn scale_each(&self, levels: &[i32; 16], dc: Option<i32>) -> Result<[i32; 16], Error> {
 		let d = match dc {
 			None => self.apply(|at| levels[SCAN[at]], 0),
 			Some(dc) => self.apply(|at| if at == 0 { 0 } else { levels[SCAN[at] - 1] }, dc),
 		};
 		Ok(*d?.as_flattened().first_chunk().expect("16 coefficients"))
+	}
+
+	/// Scales a block's levels as [`scale`](Self::scale) does and adds their residual to the prediction
+	/// in `dst` as [`add4x4`] does, or leaves it as it is where they are refused.
+	pub fn add(&self, levels: &[i32; 16], dc: Option<i32>, dst: &mut [u8], stride: usize) -> Result<(), Error> {
+		#[cfg(any(
+			all(target_arch = "aarch64", target_feature = "neon"),
+			all(target_arch = "x86_64", target_feature = "sse2")
+		))]
+		// SAFETY: the target has the feature, by the `cfg`.
+		if unsafe { simd::add_scaled4x4(levels, self, dc, dst, stride) }.is_some() {
+			return Ok(());
+		}
+		add4x4(&self.scale_each(levels, dc)?, dst, stride);
+		Ok(())
 	}
 }
 
@@ -138,10 +153,20 @@ impl Factors8x8 {
 		Self::with(weights, &SCAN_8X8, &NORM_8X8[(qp % 6) as usize], qp / 6 - 6)
 	}
 
-	/// Scales a block's four interleaved lists of levels into raster order (8.5.7, 8.5.13.1).
-	pub fn scale(&self, levels: &[[i32; 16]; 4]) -> Result<[i32; 64], Error> {
-		let d = self.apply(|at| levels[SCAN_8X8[at] % 4][SCAN_8X8[at] / 4], 0)?;
-		Ok(*d.as_flattened().first_chunk().expect("64 coefficients"))
+	/// Scales a block's levels, in raster order (8.5.7, 8.5.13.1), and adds their residual to the
+	/// prediction in `dst` as [`add8x8`] does, or leaves it as it is where they are refused.
+	pub fn add(&self, levels: &[i32; 64], dst: &mut [u8], stride: usize) -> Result<(), Error> {
+		#[cfg(any(
+			all(target_arch = "aarch64", target_feature = "neon"),
+			all(target_arch = "x86_64", target_feature = "sse2")
+		))]
+		// SAFETY: the target has the feature, by the `cfg`.
+		if unsafe { simd::add_scaled8x8(levels, self, dst, stride) }.is_some() {
+			return Ok(());
+		}
+		let d = self.apply(|at| levels[at], 0)?;
+		add8x8(d.as_flattened().first_chunk().expect("64 coefficients"), dst, stride);
+		Ok(())
 	}
 }
 
@@ -165,9 +190,30 @@ pub fn scale(
 pub fn add_dc4x4(dc: i32, dst: &mut [u8], stride: usize) {
 	let residual = (dc + 32) >> 6;
 	let (up, down) = (residual.clamp(0, 255) as u8, (-residual).clamp(0, 255) as u8);
-	for y in 0..4 {
-		let row: &mut [u8; 4] = dst[y * stride..].first_chunk_mut().expect("4 samples");
-		*row = row.map(|sample| sample.saturating_add(up).saturating_sub(down));
+	let mut rows: [i32; 4] = std::array::from_fn(|y| {
+		let row = dst[y * stride..].first_chunk().expect("4 samples");
+		i32::from_le_bytes(*row)
+	});
+	#[cfg(any(
+		all(target_arch = "aarch64", target_feature = "neon"),
+		all(target_arch = "x86_64", target_feature = "sse2")
+	))]
+	// SAFETY: the target has the feature, by the `cfg`.
+	unsafe {
+		rows = simd::offset(rows, up, down);
+	}
+	#[cfg(not(any(
+		all(target_arch = "aarch64", target_feature = "neon"),
+		all(target_arch = "x86_64", target_feature = "sse2")
+	)))]
+	for row in &mut rows {
+		*row = i32::from_le_bytes(
+			row.to_le_bytes()
+				.map(|sample| sample.saturating_add(up).saturating_sub(down)),
+		);
+	}
+	for (y, row) in rows.into_iter().enumerate() {
+		dst[y * stride..][..4].copy_from_slice(&row.to_le_bytes());
 	}
 }
 
@@ -243,13 +289,6 @@ pub fn chroma_dc(levels: &[i32; 4], qp: i32, weight: u8) -> Result<[i32; 4], Err
 	Ok(dc)
 }
 
-/// Raster positions of 8x8 coefficients and weights in frame scan order (Figure 8-9).
-const ZIGZAG_8X8: [usize; 64] = [
-	0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
-	28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54,
-	47, 55, 62, 63,
-];
-
 /// The normalization factor by QP remainder and position (8-317, 8-318). The classes repeat
 /// every four rows and columns.
 const NORM_ADJUST_8X8: [[i32; 6]; 6] = [
@@ -267,7 +306,7 @@ const SCAN_8X8: [usize; 64] = {
 	let mut scan = [0; 64];
 	let mut i = 0;
 	while i < 64 {
-		scan[ZIGZAG_8X8[i]] = i;
+		scan[ZIGZAG_8X8[i] as usize] = i;
 		i += 1;
 	}
 	scan

@@ -27,7 +27,7 @@ impl Memory for Exact {
 /// The kernel sets to check against the scalar twins: the portable set, and every SIMD set this
 /// CPU runs.
 fn sets() -> Vec<Kernels> {
-	[Set::Portable, Set::Intrinsics, Set::Asm]
+	[Set::Portable, Set::Baseline, Set::Intrinsics, Set::Asm]
 		.into_iter()
 		.filter_map(Kernels::new)
 		.collect()
@@ -56,7 +56,7 @@ pub fn kernels<M: Memory>(data: &[u8], memory: &mut [M; 3]) {
 	let scalar = Kernels::new(Set::Scalar).expect("the scalar kernels run everywhere");
 	let [dst_memory, a_memory, b_memory] = memory;
 
-	// Copying has no kernel but the scalar one. The assembly set's average is the intrinsic one.
+	// Copying is left out: every set copies whole rows in safe Rust. The assembly set's average is the intrinsic one.
 	let kind = match op % 4 {
 		0 => Filter::H,
 		1 => Filter::V,

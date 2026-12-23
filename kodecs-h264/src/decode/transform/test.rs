@@ -10,7 +10,12 @@ fn out_of_range() {
 	assert_eq!(scale(&levels, 0, 51, None, &[255; 16], &mut [0; 16]), Err(Error::Range));
 	assert_eq!(luma_dc(&levels, 51, 255, &mut [0; 16]), Err(Error::Range));
 	assert_eq!(chroma_dc(&[1 << 15; 4], 39, 255), Err(Error::Range));
-	assert_eq!(Factors8x8::new(&[255; 64], 51).scale(&[levels; 4]), Err(Error::Range));
+	let (mut levels8, mut dst) = ([0; 64], [0; 64]);
+	levels8[0] = 1 << 15;
+	assert_eq!(
+		Factors8x8::new(&[255; 64], 51).add(&levels8, &mut dst, 8),
+		Err(Error::Range)
+	);
 	// At qP 0, DC scales by 10: 3276 is the largest level within 16 bits.
 	levels[0] = 3276;
 	scale(&levels, 0, 0, None, &[16; 16], &mut [0; 16]).unwrap();
@@ -46,6 +51,24 @@ fn lanes_match_scalar() {
 		check(&mut rng, add4x4, scalar::add4x4);
 		check(&mut rng, add8x8, scalar::add8x8);
 	}
+}
+
+/// What `add` leaves of random 8-bit samples, the most their stride of 8 needs, matches adding the
+/// residual of the coefficients `want` to them, or the samples themselves where it refuses.
+fn check_add(
+	rng: &mut Rng,
+	add: impl Fn(&mut [u8]) -> Result<(), Error>,
+	want: Option<impl Fn(&mut [u8])>,
+	case: impl Fn() -> String,
+) {
+	let samples: [u8; 64] = std::array::from_fn(|_| rng.next() as u8);
+	let (mut got, mut expected) = (samples, samples);
+	let result = add(&mut got);
+	assert_eq!(result.is_ok(), want.is_some(), "{}", case());
+	if let Some(want) = want {
+		want(&mut expected);
+	}
+	assert_eq!(got, expected, "{}", case());
 }
 
 /// Scaling in lanes matches 8.5.12.1 and 8.5.13.1 a coefficient at a time, for flat and other
@@ -99,6 +122,12 @@ fn scale_matches_equations() {
 		assert_eq!(got.ok(), want4(levels[0]), "QP {qp}, {levels:?}, {list4:?}");
 		// With the DC apart, the levels sit a scan position earlier, and the last is ignored.
 		let dc = i32::from(rng.next() as i16);
+		check_add(
+			&mut rng,
+			|dst| factors.add(&levels[0], None, dst, 8),
+			want4(levels[0]).map(|d| move |dst: &mut [u8]| scalar::add4x4(&d, dst, 8)),
+			|| format!("QP {qp}, {levels:?}, {list4:?}"),
+		);
 		let mut shifted = levels[0];
 		shifted.rotate_right(1);
 		shifted[0] = 0;
@@ -111,21 +140,32 @@ fn scale_matches_equations() {
 			want,
 			"QP {qp}, {levels:?}, {list4:?}"
 		);
+		check_add(
+			&mut rng,
+			|dst| factors.add(&levels[0], Some(dc), dst, 8),
+			want.map(|d| move |dst: &mut [u8]| scalar::add4x4(&d, dst, 8)),
+			|| format!("QP {qp}, DC {dc}, {levels:?}, {list4:?}"),
+		);
 
 		let norm = |at: usize| NORM_ADJUST_8X8[rem][NORM_CLASS_8X8[at / 8 % 4][at % 4]];
 		if rng.below(2) == 0 {
 			// Few levels, so more blocks fit.
 			levels[1..].fill([0; 16]);
 		}
-		let interleaved = std::array::from_fn(|i| levels[i % 4][i / 4]);
-		let want = expected(interleaved, list8, norm, |i| ZIGZAG_8X8[i], qp / 6 - 6);
-		assert_eq!(
-			Factors8x8::new(&list8, qp).scale(&levels).ok(),
-			want,
-			"QP {qp}, {levels:?}, {list8:?}"
+		let levels: [i32; 64] = *levels.as_flattened().first_chunk().unwrap();
+		let mut raster = [0; 64];
+		for (level, at) in levels.into_iter().zip(ZIGZAG_8X8) {
+			raster[usize::from(at)] = level;
+		}
+		let want = expected(levels, list8, norm, |i| ZIGZAG_8X8[i].into(), qp / 6 - 6);
+		check_add(
+			&mut rng,
+			|dst| Factors8x8::new(&list8, qp).add(&raster, dst, 8),
+			want.map(|d| move |dst: &mut [u8]| scalar::add8x8(&d, dst, 8)),
+			|| format!("QP {qp}, {levels:?}, {list8:?}"),
 		);
 		fits += u32::from(want.is_some());
-		wide += u32::from(want.is_some() && levels.as_flattened().iter().any(|l| l.abs() >= 8192));
+		wide += u32::from(want.is_some() && levels.iter().any(|l| l.abs() >= 8192));
 	}
 	assert!(
 		fits > 10_000 && wide > 100,

@@ -43,7 +43,7 @@ impl Sets {
 			.into_iter()
 			.filter_map(|set| Some((set, Kodecs::from(internals::decoder(set)?))))
 			.unzip();
-		// Every CPU runs these two; the SIMD sets need x86_64 with AVX2.
+		// Every CPU runs these two; the baseline set needs SSE2 or NEON, and the others x86_64 with AVX2.
 		assert!(sets.contains(&Set::Scalar) && sets.contains(&Set::Portable));
 		Self {
 			sets,

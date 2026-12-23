@@ -5,7 +5,7 @@
 use vstd::prelude::*;
 
 use super::cavlc::{Block, residual_block};
-use super::tables::{CBP_INTER, CBP_INTRA};
+use super::tables::{CBP_INTER, CBP_INTRA, ZIGZAG_8X8};
 use crate::syntax::{BitReader, Error};
 
 /// How a macroblock is predicted (Tables 7-11, 7-13, and 7-14).
@@ -134,8 +134,7 @@ pub struct Mb {
 	/// `Intra16x16DCLevel`, in scan order.
 	pub dc: [i32; 16],
 	/// Each luma 4x4 block by `luma4x4BlkIdx`, in scan order; an AC-only block of Intra 16x16
-	/// starts at scan position 1. For an 8x8 transform, its four lists take scan positions
-	/// 4 * i + j, where j is the list index within the 8x8 block (7.3.5.3.1).
+	/// starts at scan position 1. For an 8x8 transform, each four are an 8x8 block, in raster order.
 	pub luma: [[i32; 16]; 16],
 	/// `ChromaDCLevel` of Cb and Cr.
 	pub chroma_dc: [[i32; 4]; 2],
@@ -300,6 +299,14 @@ fn cbp(intra: bool, code: u32) -> u8 {
 	} else {
 		CBP_INTER[code as usize]
 	}
+}
+
+/// The raster index of `position` in an 8x8 block's scan, a table opaque to the proofs.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+#[cfg_attr(verus_keep_ghost, verus_spec(requires position < 64,))]
+fn raster8x8(position: usize) -> usize {
+	ZIGZAG_8X8[position].into()
 }
 
 /// `ref_idx_lX`, `te(v)` with range `refs - 1` (9.1.2), absent with one reference.
@@ -567,7 +574,18 @@ fn residual(r: &mut BitReader, ctx: &Context, mb: &mut Mb) -> Result<(), Error> 
 			let nc = luma_nc(ctx, &mb.total, at);
 			block = [0; 16];
 			mb.total[at] = residual_block(r, nc, kind, ctx.extended_levels, &mut block)?;
-			mb.luma[blk] = block;
+			if mb.transform_8x8 {
+				// The 8x8 block's four lists interleave in its scan (7.3.5.3.1).
+				let mut i = 0;
+				#[cfg_attr(verus_keep_ghost, verus_spec(invariant blk < 16, i <= 16, decreases 16 - i,))]
+				while i < 16 {
+					let position = raster8x8(4 * i + blk % 4) % 64;
+					mb.luma[4 * (blk / 4) + position / 16][position % 16] = block[i];
+					i += 1;
+				}
+			} else {
+				mb.luma[blk] = block;
+			}
 		}
 		blk += 1;
 	}

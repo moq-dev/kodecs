@@ -11,14 +11,13 @@ use crate::decode::deblock::Edge;
 use crate::decode::intra::{self, Edges};
 use crate::decode::mc::{self, Kernels, PAD, Plane};
 pub use crate::decode::mc::{Filter, Set};
-use crate::decode::slice::inter;
 use crate::decode::transform;
 use crate::encode::cavlc as write_cavlc;
 use crate::syntax::BitReader;
 use crate::syntax::write::BitWriter;
 
 /// Every kernel set, whether or not this CPU runs it.
-pub const SETS: [Set; 4] = [Set::Scalar, Set::Portable, Set::Intrinsics, Set::Asm];
+pub const SETS: [Set; 5] = [Set::Scalar, Set::Portable, Set::Baseline, Set::Intrinsics, Set::Asm];
 
 /// A decoder that has seen no parameter sets, running `set`, or `None` where this CPU lacks it.
 pub fn decoder(set: Set) -> Option<Decoder> {
@@ -51,8 +50,10 @@ pub enum Kernel {
 		/// 2 (chroma's), 4, 8, or 16.
 		width: usize,
 	},
-	/// Chroma eighth-sample interpolation of square blocks `width` wide.
+	/// Chroma eighth-sample interpolation of square blocks `width` wide, Cb's and Cr's, by one `set`.
 	Chroma {
+		/// The kernel set.
+		set: Set,
 		/// 2, 4, or 8.
 		width: usize,
 	},
@@ -92,9 +93,9 @@ impl Kernel {
 	pub fn all() -> Vec<Kernel> {
 		let mut all = vec![Kernel::ExpGolomb, Kernel::Cavlc, Kernel::Cabac];
 		for set in SETS.into_iter().filter(|&set| Kernels::new(set).is_some()) {
-			// The SIMD sets are 16 wide, running the portable kernels on narrower blocks.
+			// The SIMD sets are 16 wide, running the baseline kernels on narrower blocks.
 			let widths: &[usize] = match set {
-				Set::Scalar | Set::Portable => &[16, 8, 4],
+				Set::Scalar | Set::Portable | Set::Baseline => &[16, 8, 4],
 				Set::Intrinsics | Set::Asm => &[16],
 			};
 			for &width in widths {
@@ -103,12 +104,12 @@ impl Kernel {
 				}
 				all.push(Kernel::Average { set, width });
 			}
+			all.extend([8, 4, 2].map(|width| Kernel::Chroma { set, width }));
 			// Chroma bi-prediction's 2-wide blocks.
 			if matches!(set, Set::Scalar | Set::Portable) {
 				all.push(Kernel::Average { set, width: 2 });
 			}
 		}
-		all.extend([8, 4, 2].map(|width| Kernel::Chroma { width }));
 		all.extend([4, 8].map(|size| Kernel::Transform { size }));
 		for chroma in [false, true] {
 			for horizontal in [false, true] {
@@ -130,9 +131,8 @@ impl Kernel {
 	pub fn items(self) -> u64 {
 		let samples = match self {
 			Kernel::ExpGolomb | Kernel::Cavlc | Kernel::Cabac => return CODES as u64,
-			Kernel::Luma { width, .. } | Kernel::Average { width, .. } | Kernel::Chroma { width } => {
-				BLOCKS * width * width
-			}
+			Kernel::Luma { width, .. } | Kernel::Average { width, .. } => BLOCKS * width * width,
+			Kernel::Chroma { width, .. } => 2 * BLOCKS * width * width,
 			Kernel::Transform { size } => BLOCKS * size * size,
 			// Chroma filters p1 to q1 across its 8 lines, and luma p3 to q3 across its 16.
 			Kernel::Deblock { chroma, .. } => BLOCKS * if chroma { 8 * 4 } else { 16 * 8 },
@@ -148,6 +148,7 @@ impl fmt::Display for Kernel {
 		let set = |set: &Set| match set {
 			Set::Scalar => "scalar",
 			Set::Portable => "portable",
+			Set::Baseline => "baseline",
 			Set::Intrinsics => "intrinsics",
 			Set::Asm => "asm",
 		};
@@ -165,7 +166,7 @@ impl fmt::Display for Kernel {
 				write!(f, "luma/{}/{filter}/{width}", set(s))
 			}
 			Kernel::Average { set: s, width } => write!(f, "average/{}/{width}", set(s)),
-			Kernel::Chroma { width } => write!(f, "chroma/{width}"),
+			Kernel::Chroma { set: s, width } => write!(f, "chroma/{}/{width}", set(s)),
 			Kernel::Transform { size } => write!(f, "transform/{size}x{size}"),
 			Kernel::Deblock {
 				chroma,
@@ -236,7 +237,7 @@ impl Workload {
 	/// `kernel`'s input, or `None` where this CPU lacks its kernel set.
 	pub fn new(kernel: Kernel) -> Option<Self> {
 		let set = match kernel {
-			Kernel::Luma { set, .. } | Kernel::Average { set, .. } => set,
+			Kernel::Luma { set, .. } | Kernel::Average { set, .. } | Kernel::Chroma { set, .. } => set,
 			_ => Set::Portable,
 		};
 		let kernels = Kernels::new(set)?;
@@ -362,12 +363,17 @@ impl Workload {
 				}
 				sum
 			}
-			Kernel::Chroma { width } => {
+			Kernel::Chroma { width, .. } => {
 				let mut sum = 0;
-				for (i, (x, y)) in grid(8).enumerate() {
-					let mv = [(i % 8) as i32 + 1, (i / 8) as i32 + 1];
-					inter::chroma_padded(&mut self.scratch, 16, &self.input, x, y, width, width, mv);
-					sum += u64::from(self.scratch[0]);
+				// The grid's top half stands in for Cb and its bottom half, 32 rows below, for Cr.
+				let src = [&self.input.data[..], &self.input.data[32 * stride..]];
+				let (cb, cr) = self.scratch.split_at_mut(128);
+				for (i, block) in grid(8).enumerate() {
+					let fraction = [(i % 8) as u8, (i / 8) as u8];
+					let dst = [&mut *cb, &mut *cr];
+					self.kernels
+						.chroma(dst, 16, src, at(block), stride, [width, width], fraction);
+					sum += u64::from(cb[0]) + u64::from(cr[0]);
 				}
 				sum
 			}

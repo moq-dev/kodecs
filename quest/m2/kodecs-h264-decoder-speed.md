@@ -147,13 +147,35 @@ keeps output bit-exact and every proof passing, and reports its effect.
        cost simulated cycles do not show.
      - Vectors stay 16-bit from the motion predictor to the stored picture, and
        an unused list's are zero, which boundary strengths rely on.
-  5. Profile again first. On camera Main and Baseline the leaders are now chroma
-     motion compensation (7.5–8.6%), luma deblocking (6.7–8.0%), CABAC residuals
-     (7.6%), and `Slice::decode` (6.1%), none far ahead. For deblocking, try
-     transposing a macroblock once for its four vertical edges, not once an
-     edge. At 20 and 40 Mb/s CABAC residuals take 31–37%. On High 1080p, direct
-     prediction (5.9%), and clearing and copying memory (4.7% and 3.5%), follow
-     chroma motion compensation (8.7%).
+  5. ✅ [Luma and chroma interpolation, weighting, residuals, and direct
+     prediction](https://github.com/moq-dev/kodecs/pull/500) cut x86_64 simulated
+     cycles by 10.0–21.3% over eleven clips. Over seven pairs on arm64 (Neoverse
+     V3), median time fell 10–20%, and over five on x86_64 (Xeon 6973P) 9–23%.
+     On arm64 ffmpeg is now level on camera Main, 1.2 times faster on camera
+     Baseline and High 1080p, 1.5 on screen High 1080p, and slower at 20 and
+     40 Mb/s. On x86_64 it is still 1.3 to 1.5 times faster on camera clips, 1.8 on screen High 1080p, and 1.1 at
+     high bitrates.
+     - kodecs-h264 ran 1.9 times ffmpeg's instructions on camera Main, and about as
+       many mispredicted branches on arm64, so instructions are the lever there.
+     - Luma motion compensation led once its ten symbols were added up. Sum a
+       profile by stage before ranking it.
+     - Transposing a macroblock once for luma deblocking could save about 1% at
+       most: a macroblock filters 1.6 vertical luma edges on camera Main, and
+       both transposes of each take 2.3% of instructions. Not tried.
+     - Explicit byte lanes for both edge filters saved 0.4% on camera Main for 300
+       lines, so they were dropped: the compiler already vectorizes them well.
+     - CABAC residuals take about as many instructions as ffmpeg's at 20 Mb/s.
+       Allowing BMI2 there saves about 3% of them.
+     - Building everything for x86-64-v3 saves about 7%, so a wider baseline
+       alone doesn't close the gap.
+  6. The next step is what surrounds each inter prediction, not its kernels:
+     `Slice::predict`, `mc::predict`, `apply`, `filter`, `blend`, and chroma's
+     dispatch take 9.6% of cycles on camera Main and 11.5% on camera High 1080p,
+     about 730 instructions a block to ffmpeg's 180. The contract is checked in
+     Verus and again at each kernel. Check it once a block, choose the kernels by
+     position from a table, and blend straight into the picture. After that come
+     deblocking's row setup and strengths (8.5–10.6%). At 20 and 40 Mb/s CABAC
+     residuals take 41–53%.
 - For any further kernel, prefer safe SIMD or vectorized Rust. Respect the
   [Verus freeze](/quest/m1/kodecs-h264/README.md) outside `mc.rs`: do not add
   new raw-pointer `unsafe` kernel call contracts outside `mc.rs`; value-level

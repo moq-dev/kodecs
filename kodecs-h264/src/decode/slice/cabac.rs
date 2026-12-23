@@ -293,11 +293,9 @@ impl Slice<'_> {
 				if mb.cbp & (1 << blk) == 0 {
 					continue;
 				}
-				let mut coeff = [0; 64];
-				e.residual8x8(&mut coeff)?;
-				for (i, level) in coeff.into_iter().enumerate() {
-					mb.luma[4 * blk + i % 4][i / 4] = level;
-				}
+				let levels = mb.luma.as_chunks_mut::<4>().0[blk].as_flattened_mut();
+				levels.fill(0);
+				e.residual8x8(levels.first_chunk_mut().expect("64 levels"))?;
 				// In 4:2:0 a coded 8x8 block has an inferred coded_block_flag of 1.
 				// Each adjoining 4x4 block reads that flag as its neighbour's context.
 				for i in 0..4 {

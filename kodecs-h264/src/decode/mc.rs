@@ -4,6 +4,11 @@
 #[cfg(all(any(test, fuzzing), not(verus_keep_ghost)))]
 pub mod fuzz;
 pub mod kernels;
+#[cfg(any(
+	all(target_arch = "aarch64", target_feature = "neon"),
+	all(target_arch = "x86_64", target_feature = "sse2")
+))]
+pub(super) mod simd;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -26,6 +31,9 @@ pub enum Set {
 	Scalar,
 	/// Portable Rust the compiler vectorizes, for every width.
 	Portable,
+	/// `core::arch` intrinsics of the vectors every target of its kind has, SSE2 or NEON, for every
+	/// width.
+	Baseline,
 	/// `core::arch` AVX2 intrinsics.
 	Intrinsics,
 	/// Hand-written AVX2 assembly.
@@ -41,8 +49,8 @@ pub type Filter16 = unsafe fn(*mut u8, usize, *const u8, usize, usize);
 pub type Average16 = unsafe fn(*mut u8, usize, *const u8, *const u8, usize);
 
 /// The kernels this CPU runs, chosen once: a table of function pointers, each with a portable
-/// twin the safe wrappers run where the entry is empty or the block is narrower than 16 (the
-/// scalar twin in [`Set::Scalar`]).
+/// twin the safe wrappers run where the entry is empty or the block is narrower than 16: `set`'s
+/// own, or [`Set::Baseline`]'s for the AVX2 sets.
 // Opaque to Verus, which has no function pointer types: the proofs reach the kernels only
 // through `filter` and `blend`, whose contracts they state.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -677,6 +685,11 @@ impl Kernels {
 		};
 		match set {
 			Set::Scalar | Set::Portable => Some(base),
+			#[cfg(any(
+				all(target_arch = "aarch64", target_feature = "neon"),
+				all(target_arch = "x86_64", target_feature = "sse2")
+			))]
+			Set::Baseline => Some(base),
 			#[cfg(target_arch = "x86_64")]
 			Set::Intrinsics if std::is_x86_feature_detected!("avx2") => Some(Self {
 				h16: Some(kernels::intrinsics::h16),
@@ -699,10 +712,46 @@ impl Kernels {
 
 	/// The fastest kernels this CPU runs: one choice at startup, never a fallback per call.
 	pub fn detect() -> Self {
-		[Set::Asm, Set::Intrinsics, Set::Portable]
+		[Set::Asm, Set::Intrinsics, Set::Baseline, Set::Portable]
 			.into_iter()
 			.find_map(Self::new)
 			.expect("the portable kernels run everywhere")
+	}
+
+	/// Chroma's samples (8-266) over `h` rows of `w`, 2, 4, or 8, of Cb and of Cr: each from `at` in its
+	/// half of `src`, displaced by eighths of a sample, into its half of `dst`.
+	#[expect(clippy::too_many_arguments, reason = "a block's geometry")]
+	pub fn chroma(
+		&self,
+		dst: [&mut [u8]; 2],
+		dst_stride: usize,
+		src: [&[u8]; 2],
+		at: usize,
+		src_stride: usize,
+		[w, h]: [usize; 2],
+		fraction: [u8; 2],
+	) {
+		#[cfg(target_arch = "x86_64")]
+		if matches!(self.set, Set::Intrinsics | Set::Asm) {
+			use kernels::intrinsics::chroma;
+			// SAFETY: `Kernels::new` makes these sets only where this CPU has AVX2.
+			unsafe {
+				match w {
+					8 => chroma::<8>(dst, dst_stride, src, at, src_stride, h, fraction),
+					4 => chroma::<4>(dst, dst_stride, src, at, src_stride, h, fraction),
+					2 => chroma::<2>(dst, dst_stride, src, at, src_stride, h, fraction),
+					w => unreachable!("no {w}-wide chroma block"),
+				}
+			}
+			return;
+		}
+		let plane = match self.set {
+			Set::Scalar => kernels::scalar::chroma,
+			_ => kernels::portable::chroma,
+		};
+		for (dst, src) in dst.into_iter().zip(src) {
+			plane(dst, dst_stride, src, at, src_stride, [w, h], fraction);
+		}
 	}
 
 	/// [`blend`]'s body, outside Verus. Verus proves every call in this crate meets `blend`'s
@@ -769,11 +818,21 @@ impl Kernels {
 			unsafe { kernel(dst.as_mut_ptr(), dst_stride, src.as_ptr().add(g), src_stride, h) };
 			return;
 		}
+		#[cfg(any(
+			all(target_arch = "aarch64", target_feature = "neon"),
+			all(target_arch = "x86_64", target_feature = "sse2")
+		))]
+		if kind != Filter::Copy && !matches!(self.set, Set::Scalar | Set::Portable) {
+			// SAFETY: the target has the feature, by the `cfg`.
+			unsafe { simd::filter(kind, dst, dst_stride, src, g, src_stride, w, h) };
+			return;
+		}
 		let f = match (kind, self.set) {
-			(Filter::Copy, _) => kernels::scalar::copy,
+			(Filter::Copy, Set::Scalar) => kernels::scalar::copy,
 			(Filter::H, Set::Scalar) => kernels::scalar::h,
 			(Filter::V, Set::Scalar) => kernels::scalar::v,
 			(Filter::Hv, Set::Scalar) => kernels::scalar::hv,
+			(Filter::Copy, _) => kernels::portable::copy,
 			(Filter::H, _) => kernels::portable::h,
 			(Filter::V, _) => kernels::portable::v,
 			(Filter::Hv, _) => kernels::portable::hv,

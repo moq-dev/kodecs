@@ -502,8 +502,11 @@ impl Slice<'_> {
 		mbs.qp[addr] = if kind == Kind::Pcm { 0 } else { qp as i8 };
 		mbs.total[addr] = mb.total;
 		let mut coded = 0u16;
-		for (blk, &t) in mb.total[..16].iter().enumerate() {
-			coded |= u16::from(t > 0) << blk;
+		for (row, counts) in mb.total[..16].as_chunks::<4>().0.iter().enumerate() {
+			// No count passes 16, so a nonzero one, and nothing else, carries into its byte's top bit.
+			// The product gathers those four bits at the top.
+			let some = (u32::from_le_bytes(*counts) + 0x7f7f_7f7f) & 0x8080_8080;
+			coded |= ((some >> 7).wrapping_mul(0x1020_4080) >> 28) as u16 * (1 << (4 * row));
 		}
 		if mb.transform_8x8 {
 			// Any nonzero coefficient in an 8x8 transform contributes to bS on all its edges.
@@ -678,7 +681,7 @@ impl Slice<'_> {
 			} else {
 				intra::pred4x4(&mut self.pic.planes[0], x, y, mode, edges)?;
 				if mb.total[at] > 0 {
-					add(&mut self.pic.planes[0], x, y, &factors.scale(&mb.luma[blk], None)?);
+					add(&mut self.pic.planes[0], x, y, &factors, &mb.luma[blk], None)?;
 				}
 			}
 		}
@@ -774,8 +777,8 @@ impl Slice<'_> {
 			if mb.total[at] == 0 {
 				continue;
 			}
-			let d = factors.scale(&mb.luma[blk], None)?;
-			add(&mut self.pic.planes[0], x0 + 4 * (at % 4), y0 + 4 * (at / 4), &d);
+			let (x, y) = (x0 + 4 * (at % 4), y0 + 4 * (at / 4));
+			add(&mut self.pic.planes[0], x, y, &factors, &mb.luma[blk], None)?;
 		}
 		Ok(())
 	}
@@ -784,10 +787,11 @@ impl Slice<'_> {
 	fn luma_residual8x8(&mut self, mb: &Mb, blk: usize, x: usize, y: usize) -> Result<(), Error> {
 		if mb.cbp & (1 << blk) != 0 {
 			let weights = self.scaling.list8(mb.kind.intra());
-			let d = Factors8x8::new(weights, self.qp).scale(&mb.luma.as_chunks::<4>().0[blk])?;
+			let levels = mb.luma.as_chunks::<4>().0[blk].as_flattened();
+			let levels = levels.first_chunk().expect("64 levels");
 			let plane = &mut self.pic.planes[0];
 			let at = (y + PAD) * plane.stride + x + PAD;
-			transform::add8x8(&d, &mut plane.data[at..], plane.stride);
+			Factors8x8::new(weights, self.qp).add(levels, &mut plane.data[at..], plane.stride)?;
 		}
 		Ok(())
 	}
@@ -826,7 +830,7 @@ fn add_apart(
 	ac: Option<&[i32; 16]>,
 ) -> Result<(), Error> {
 	if let Some(levels) = ac {
-		add(plane, x, y, &factors.scale(levels, Some(dc))?);
+		add(plane, x, y, factors, levels, Some(dc))?;
 	} else if dc != 0 {
 		let stride = plane.stride;
 		let at = (y + PAD) * stride + x + PAD;
@@ -835,9 +839,17 @@ fn add_apart(
 	Ok(())
 }
 
-/// Adds a scaled 4x4 block's inverse transform to the prediction at (`x`, `y`) of `plane`.
-fn add(plane: &mut Plane, x: usize, y: usize, d: &[i32; 16]) {
+/// Adds the residual of a 4x4 block's `levels`, with `dc` if coded apart, to the prediction at
+/// (`x`, `y`) of `plane`.
+fn add(
+	plane: &mut Plane,
+	x: usize,
+	y: usize,
+	factors: &Factors4x4,
+	levels: &[i32; 16],
+	dc: Option<i32>,
+) -> Result<(), Error> {
 	let stride = plane.stride;
 	let at = (y + PAD) * stride + x + PAD;
-	transform::add4x4(d, &mut plane.data[at..], stride);
+	factors.add(levels, dc, &mut plane.data[at..], stride)
 }

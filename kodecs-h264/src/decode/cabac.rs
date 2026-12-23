@@ -4,7 +4,9 @@
 use std::hint::select_unpredictable;
 
 use super::macroblock::{MVD_MAX, MVD_MIN};
-use super::tables::{CABAC_INIT, CABAC_INIT_8X8, LAST_8X8, RANGE_LPS, SIGNIFICANT_8X8, TRANS_LPS, TRANS_MPS};
+use super::tables::{
+	CABAC_INIT, CABAC_INIT_8X8, LAST_8X8, RANGE_LPS, SIGNIFICANT_8X8, TRANS_LPS, TRANS_MPS, ZIGZAG_8X8,
+};
 use crate::syntax::Error;
 
 /// The state index of ctxIdx 399. The terminating bin (276) has no state, and 277 to 398
@@ -580,18 +582,19 @@ impl<'a> Engine<'a> {
 		let contexts = low[sig..sig + end].iter_mut().zip(&mut high[..end]);
 		let ended = contexts.enumerate().any(|(i, (significant, last))| {
 			arith.decision(significant) && {
-				found.push(i);
+				found.push(i as u8);
 				arith.decision(last)
 			}
 		});
 		if !ended {
-			found.push(end);
+			found.push(end as u8);
 		}
 		self.arith = arith;
 		self.levels(&found, 227 + LEVEL_OFFSET[c], cat == Cat::ChromaDc, coeff)
 	}
 
-	/// Luma 8x8 residual, whose `coded_block_flag` is inferred to be 1 in 4:2:0 (7.3.5.3.3).
+	/// Luma 8x8 residual, whose `coded_block_flag` is inferred to be 1 in 4:2:0 (7.3.5.3.3), into
+	/// `coeff` in raster order, which the caller zeroed.
 	pub fn residual8x8(&mut self, coeff: &mut [i32; 64]) -> Result<(), Error> {
 		let mut arith = self.arith;
 		let mut found = Positions::<64>::new();
@@ -601,10 +604,10 @@ impl<'a> Engine<'a> {
 		let ended = SIGNIFICANT_8X8
 			.iter()
 			.zip(&LAST_8X8)
-			.enumerate()
-			.any(|(i, (&sig, &last))| {
+			.zip(&ZIGZAG_8X8)
+			.any(|((&sig, &last), &at)| {
 				arith.decision(&mut contexts[sig & 15]) && {
-					found.push(i);
+					found.push(at);
 					arith.decision(&mut contexts[15 + (last & 15)])
 				}
 			});
@@ -661,7 +664,7 @@ impl<'a> Engine<'a> {
 	}
 }
 
-/// The significant positions of a block of `N` coefficients, a power of two, in scan order.
+/// Where to write the significant coefficients of a block of `N`, a power of two, in scan order.
 struct Positions<const N: usize> {
 	at: [u8; N],
 	count: usize,
@@ -673,9 +676,9 @@ impl<const N: usize> Positions<N> {
 	}
 
 	#[inline(always)]
-	fn push(&mut self, position: usize) {
+	fn push(&mut self, position: u8) {
 		// Each position comes once, so the remainder only spares a bounds check.
-		self.at[self.count % N] = position as u8;
+		self.at[self.count % N] = position;
 		self.count += 1;
 	}
 }

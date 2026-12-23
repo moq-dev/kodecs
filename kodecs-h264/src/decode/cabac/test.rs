@@ -218,7 +218,7 @@ fn matches_spec() {
 						refused += 1;
 						break;
 					}
-					assert_eq!(out, expected);
+					assert_eq!(ZIGZAG_8X8.map(|at| out[usize::from(at)]), expected);
 				}
 				kind => {
 					let c = kind as usize % 5;
