@@ -2,6 +2,24 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-v4l 0.3 -> 0.4
+
+`Device` lists what a camera supports, so no caller needs an enumeration ioctl.
+
+- `Capture::enum_formats` is gone. `Device::formats()` returns a lazy iterator of
+  `io::Result<Description>`: collect it into an `io::Result<Vec<_>>` for the old
+  result, or stop at the first format you want.
+- `Device::frame_sizes(fourcc)` and `Device::frame_intervals(fourcc, width, height)`
+  replace raw `VIDIOC_ENUM_FRAMESIZES` and `VIDIOC_ENUM_FRAMEINTERVALS` calls.
+- `FrameSizeEnum::try_from`, `FrameIntervalEnum::try_from`, and
+  `Description::from` no longer convert the kernel's structs; use the listings.
+
+```rust
+for size in dev.frame_sizes(FourCC::new(b"MJPG")) {
+    println!("{}", size?);
+}
+```
+
 ## kodecs-v4l 0.2 -> 0.3
 
 `io::mmap::Stream` is `Stream<S>`, where `S` is `Stopped` (the default, which

@@ -39,7 +39,3 @@ moq-video, which is a separate change in moq-dev/moq.
 ## Hosts
 
 - linux
-
-## Related
-
-- [Safe format listing](/quest/m2/kodecs-v4l/formats.md) - the same crate's capture side

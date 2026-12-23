@@ -1,6 +1,9 @@
 use bitflags::bitflags;
-use std::fmt;
+use std::iter::FusedIterator;
+use std::{fmt, io, mem};
 
+use crate::buffer::Type;
+use crate::enumerate::entries;
 use crate::format::FourCC;
 use crate::sys::*;
 
@@ -39,12 +42,11 @@ impl fmt::Display for Flags {
 }
 
 #[derive(Debug)]
-/// A format the driver offers, from [`Capture::enum_formats`](crate::video::Capture::enum_formats)
-/// ([`VIDIOC_ENUM_FMT`](crate::v4l2::vidioc::VIDIOC_ENUM_FMT)).
+/// A format the driver offers, from [`Device::formats`](crate::Device::formats).
 pub struct Description {
 	/// Position in the driver's format list
 	pub index: u32,
-	/// The queue's buffer type, a [`Type`](crate::buffer::Type) as its `u32`
+	/// The queue's buffer type, a [`Type`] as its `u32`
 	pub typ: u32,
 	/// Properties of the format
 	pub flags: Flags,
@@ -65,8 +67,8 @@ impl fmt::Display for Description {
 	}
 }
 
-impl From<v4l2_fmtdesc> for Description {
-	fn from(desc: v4l2_fmtdesc) -> Self {
+impl Description {
+	fn from_raw(desc: v4l2_fmtdesc) -> Self {
 		Self {
 			index: desc.index,
 			typ: desc.type_,
@@ -75,4 +77,22 @@ impl From<v4l2_fmtdesc> for Description {
 			fourcc: FourCC::from(desc.pixelformat),
 		}
 	}
+}
+
+/// Lists the `buf_type` queue's formats through `ioctl`, which issues
+/// `VIDIOC_ENUM_FMT` on its argument.
+pub(crate) fn list(
+	buf_type: Type,
+	mut ioctl: impl FnMut(&mut v4l2_fmtdesc) -> io::Result<()>,
+) -> impl FusedIterator<Item = io::Result<Description>> {
+	entries(move |index| {
+		let mut desc = v4l2_fmtdesc {
+			index,
+			type_: buf_type as u32,
+			// SAFETY: `v4l2_fmtdesc` is integers, valid as zeros.
+			..unsafe { mem::zeroed() }
+		};
+		ioctl(&mut desc)?;
+		Ok(Description::from_raw(desc))
+	})
 }

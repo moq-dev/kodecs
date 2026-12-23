@@ -290,6 +290,8 @@ miri:
 	MIRIFLAGS=-Zmiri-disable-isolation miri -p kodecs-pipewire
 	# The mocked display opens /dev/null, which isolation refuses.
 	MIRIFLAGS=-Zmiri-disable-isolation miri -p kodecs-vaapi
+	# The crate's other tests issue real system calls, which Miri refuses.
+	miri -p kodecs-v4l --lib enumerate::
 	# These keep an allocation the driver may still read alive by leaking it, and assert they do.
 	# Only they run without leak checks; a renamed one then fails the first run's.
 	leaky=(

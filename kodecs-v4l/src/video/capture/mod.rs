@@ -6,32 +6,12 @@ use std::{io, mem};
 
 use crate::buffer::Type;
 use crate::device::Device;
-use crate::format::{Description as FormatDescription, Format};
+use crate::format::Format;
 use crate::sys::*;
 use crate::v4l2;
 use crate::video::traits::Capture;
 
 impl Capture for Device {
-	fn enum_formats(&self) -> io::Result<Vec<FormatDescription>> {
-		let mut formats = Vec::new();
-		for index in 0..=u32::MAX {
-			let mut desc = v4l2_fmtdesc {
-				index,
-				type_: Type::VideoCapture as u32,
-				// SAFETY: `v4l2_fmtdesc` is integers, valid as zeros.
-				..unsafe { mem::zeroed() }
-			};
-			// SAFETY: the fd is open while `self` lives, and ENUM_FMT reads and
-			// writes one `v4l2_fmtdesc`.
-			match unsafe { v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_ENUM_FMT, (&raw mut desc).cast()) } {
-				Ok(()) => formats.push(desc.into()),
-				Err(err) if err.raw_os_error() == Some(libc::EINVAL) => break,
-				Err(err) => return Err(err),
-			}
-		}
-		Ok(formats)
-	}
-
 	fn format(&self) -> io::Result<Format> {
 		// SAFETY: all-zero is a valid `v4l2_format` (its pointers null), G_FMT
 		// reads and writes one, and for a capture type it fills `pix`.
@@ -93,32 +73,4 @@ impl Capture for Device {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn enum_formats_propagates_ioctl_errors() {
-		let dev = Device::with_path("/dev/null").unwrap();
-		assert_eq!(dev.enum_formats().unwrap_err().raw_os_error(), Some(libc::ENOTTY));
-	}
-
-	mod vivid {
-		use crate::video::Capture;
-		use crate::Format;
-
-		#[test]
-		#[ignore = "requires the vivid kernel module (`sudo modprobe vivid`)"]
-		fn capture_negotiates_an_enumerated_format() {
-			let device = crate::io::vivid_node();
-			let formats = device.enum_formats().unwrap();
-			let requested = Format::new(63, 47, formats[0].fourcc);
-			let actual = device.set_format(&requested).unwrap();
-			let active = device.format().unwrap();
-			assert_eq!(actual.fourcc, requested.fourcc);
-			assert_eq!(
-				(actual.width, actual.height, actual.fourcc, actual.stride, actual.size),
-				(active.width, active.height, active.fourcc, active.stride, active.size)
-			);
-		}
-	}
-}
+mod test;

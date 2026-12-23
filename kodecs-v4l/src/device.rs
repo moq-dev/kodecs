@@ -1,3 +1,4 @@
+use std::iter::FusedIterator;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -6,6 +7,10 @@ use std::{io, mem};
 
 use crate::buffer;
 use crate::capability::Capabilities;
+use crate::format::description::{self, Description};
+use crate::format::FourCC;
+use crate::frameinterval::{self, FrameIntervalEnum};
+use crate::framesize::{self, FrameSizeEnum};
 use crate::sys::*;
 use crate::v4l2;
 
@@ -53,6 +58,80 @@ impl Device {
 
 			Ok(Capabilities::from(v4l2_caps))
 		}
+	}
+
+	/// Lists the formats the capture queue
+	/// ([`Type::VideoCapture`](buffer::Type::VideoCapture)) offers, in the
+	/// driver's order (`VIDIOC_ENUM_FMT`).
+	///
+	/// Each step asks the driver for one entry, so stopping early skips the
+	/// rest. An error is the last item, including the one that cuts off a
+	/// faulty driver whose list never ends.
+	///
+	/// ```no_run
+	/// use kodecs_v4l::{Device, FourCC};
+	///
+	/// let device = Device::new(0)?;
+	/// for format in device.formats() {
+	///     let format = format?;
+	///     if format.fourcc == FourCC::new(b"YUYV") {
+	///         println!("{}", format.description);
+	///         break;
+	///     }
+	/// }
+	/// # Ok::<(), std::io::Error>(())
+	/// ```
+	pub fn formats(&self) -> impl FusedIterator<Item = io::Result<Description>> + '_ {
+		description::list(buffer::Type::VideoCapture, |desc| {
+			// SAFETY: the fd is open while `self` lives, and ENUM_FMT reads and
+			// writes one `v4l2_fmtdesc`.
+			unsafe { v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_ENUM_FMT, (&raw mut *desc).cast()) }
+		})
+	}
+
+	/// Lists the frame sizes the driver supports for `fourcc`
+	/// (`VIDIOC_ENUM_FRAMESIZES`), read and ended as in
+	/// [`formats`](Self::formats).
+	///
+	/// A format the device doesn't offer lists none, and a driver that can't
+	/// list sizes fails with `ENOTTY`.
+	pub fn frame_sizes(&self, fourcc: FourCC) -> impl FusedIterator<Item = io::Result<FrameSizeEnum>> + '_ {
+		framesize::list(fourcc, |desc| {
+			// SAFETY: the fd is open while `self` lives, and ENUM_FRAMESIZES
+			// reads and writes one `v4l2_frmsizeenum`.
+			unsafe {
+				v4l2::ioctl(
+					self.handle.fd(),
+					v4l2::vidioc::VIDIOC_ENUM_FRAMESIZES,
+					(&raw mut *desc).cast(),
+				)
+			}
+		})
+	}
+
+	/// Lists the frame intervals the driver supports for `fourcc` at `width` by
+	/// `height` pixels (`VIDIOC_ENUM_FRAMEINTERVALS`), read and ended as in
+	/// [`formats`](Self::formats).
+	///
+	/// A format or size the device doesn't offer lists none, and a driver that
+	/// can't list intervals fails with `ENOTTY`.
+	pub fn frame_intervals(
+		&self,
+		fourcc: FourCC,
+		width: u32,
+		height: u32,
+	) -> impl FusedIterator<Item = io::Result<FrameIntervalEnum>> + '_ {
+		frameinterval::list(fourcc, width, height, |desc| {
+			// SAFETY: the fd is open while `self` lives, and ENUM_FRAMEINTERVALS
+			// reads and writes one `v4l2_frmivalenum`.
+			unsafe {
+				v4l2::ioctl(
+					self.handle.fd(),
+					v4l2::vidioc::VIDIOC_ENUM_FRAMEINTERVALS,
+					(&raw mut *desc).cast(),
+				)
+			}
+		})
 	}
 }
 

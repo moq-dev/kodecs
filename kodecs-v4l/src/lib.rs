@@ -61,15 +61,16 @@ pub mod buffer;
 pub mod capability;
 /// Discovery of the video device nodes on this system.
 pub mod context;
-/// Opening a device node and the file descriptor it shares with its streams.
+/// Opening a device node, listing what it supports, and the file descriptor it shares with its streams.
 pub mod device;
+mod enumerate;
 /// Pixel formats: the negotiated format, its four-character code, and format descriptions.
 pub mod format;
 /// Rational numbers for frame intervals.
 pub mod fraction;
-/// Frame intervals a driver supports, from `VIDIOC_ENUM_FRAMEINTERVALS`.
+/// Frame intervals a driver supports, from [`Device::frame_intervals`].
 pub mod frameinterval;
-/// Frame sizes a driver supports, from `VIDIOC_ENUM_FRAMESIZES`.
+/// Frame sizes a driver supports, from [`Device::frame_sizes`].
 pub mod framesize;
 /// How buffers move between the driver and userspace.
 pub mod memory;

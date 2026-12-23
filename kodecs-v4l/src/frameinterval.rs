@@ -1,13 +1,13 @@
-use std::fmt;
+use std::iter::FusedIterator;
+use std::{fmt, io, mem};
 
+use crate::enumerate::entries;
+use crate::format::FourCC;
 use crate::fraction::Fraction;
 use crate::sys::*;
 
-/// A frame interval a driver supports for one format and size.
-///
-/// The crate issues no `VIDIOC_ENUM_FRAMEINTERVALS` itself: call it through
-/// [`v4l2::ioctl`](crate::v4l2::ioctl) and convert each `v4l2_frmivalenum` with
-/// `TryFrom`, which fails on an interval type this crate doesn't know.
+/// A frame interval a driver supports for one format and size, from
+/// [`Device::frame_intervals`](crate::Device::frame_intervals).
 #[derive(Debug)]
 pub enum FrameIntervalEnum {
 	/// One supported interval; a driver lists each in turn
@@ -15,6 +15,27 @@ pub enum FrameIntervalEnum {
 	/// A range of intervals; a continuous range accepts any interval from
 	/// `min` to `max`, and its `step` means nothing
 	Stepwise(Stepwise),
+}
+
+/// Lists through `ioctl`, which issues `VIDIOC_ENUM_FRAMEINTERVALS` on its argument.
+pub(crate) fn list(
+	fourcc: FourCC,
+	width: u32,
+	height: u32,
+	mut ioctl: impl FnMut(&mut v4l2_frmivalenum) -> io::Result<()>,
+) -> impl FusedIterator<Item = io::Result<FrameIntervalEnum>> {
+	entries(move |index| {
+		let mut desc = v4l2_frmivalenum {
+			index,
+			pixel_format: fourcc.into(),
+			width,
+			height,
+			// SAFETY: `v4l2_frmivalenum` is integers and unions of them, valid as zeros.
+			..unsafe { mem::zeroed() }
+		};
+		ioctl(&mut desc)?;
+		FrameIntervalEnum::from_raw(desc)
+	})
 }
 
 impl fmt::Display for FrameIntervalEnum {
@@ -26,10 +47,9 @@ impl fmt::Display for FrameIntervalEnum {
 	}
 }
 
-impl TryFrom<v4l2_frmivalenum> for FrameIntervalEnum {
-	type Error = String;
-
-	fn try_from(desc: v4l2_frmivalenum) -> Result<Self, Self::Error> {
+impl FrameIntervalEnum {
+	/// Fails on a type this crate doesn't know.
+	fn from_raw(desc: v4l2_frmivalenum) -> io::Result<Self> {
 		// SAFETY: `type_` names the union member the driver filled, and every
 		// member is plain integers, valid for any bits.
 		unsafe {
@@ -45,7 +65,10 @@ impl TryFrom<v4l2_frmivalenum> for FrameIntervalEnum {
 						step: Fraction::from(desc.__bindgen_anon_1.stepwise.step),
 					})
 				}),
-				typ => Err(format!("Unknown frame interval type: {}", typ)),
+				typ => Err(io::Error::new(
+					io::ErrorKind::InvalidData,
+					format!("unknown frame interval type: {typ}"),
+				)),
 			}
 		}
 	}

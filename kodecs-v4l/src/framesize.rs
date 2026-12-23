@@ -1,18 +1,35 @@
-use std::fmt;
+use std::iter::FusedIterator;
+use std::{fmt, io, mem};
 
+use crate::enumerate::entries;
+use crate::format::FourCC;
 use crate::sys::*;
 
-/// A frame size a driver supports for one format.
-///
-/// The crate issues no `VIDIOC_ENUM_FRAMESIZES` itself: call it through
-/// [`v4l2::ioctl`](crate::v4l2::ioctl) and convert each `v4l2_frmsizeenum` with
-/// `TryFrom`, which fails on a size type this crate doesn't know.
+/// A frame size a driver supports for one format, from
+/// [`Device::frame_sizes`](crate::Device::frame_sizes).
 #[derive(Debug)]
 pub enum FrameSizeEnum {
 	/// One supported size; a driver lists each in turn
 	Discrete(Discrete),
 	/// A range of sizes; a continuous range accepts any size between its limits
 	Stepwise(Stepwise),
+}
+
+/// Lists through `ioctl`, which issues `VIDIOC_ENUM_FRAMESIZES` on its argument.
+pub(crate) fn list(
+	fourcc: FourCC,
+	mut ioctl: impl FnMut(&mut v4l2_frmsizeenum) -> io::Result<()>,
+) -> impl FusedIterator<Item = io::Result<FrameSizeEnum>> {
+	entries(move |index| {
+		let mut desc = v4l2_frmsizeenum {
+			index,
+			pixel_format: fourcc.into(),
+			// SAFETY: `v4l2_frmsizeenum` is integers and unions of them, valid as zeros.
+			..unsafe { mem::zeroed() }
+		};
+		ioctl(&mut desc)?;
+		FrameSizeEnum::from_raw(desc)
+	})
 }
 
 impl fmt::Display for FrameSizeEnum {
@@ -24,10 +41,9 @@ impl fmt::Display for FrameSizeEnum {
 	}
 }
 
-impl TryFrom<v4l2_frmsizeenum> for FrameSizeEnum {
-	type Error = String;
-
-	fn try_from(desc: v4l2_frmsizeenum) -> Result<Self, Self::Error> {
+impl FrameSizeEnum {
+	/// Fails on a type this crate doesn't know.
+	fn from_raw(desc: v4l2_frmsizeenum) -> io::Result<Self> {
 		// SAFETY: `type_` names the union member the driver filled, and every
 		// member is plain integers, valid for any bits.
 		unsafe {
@@ -49,7 +65,10 @@ impl TryFrom<v4l2_frmsizeenum> for FrameSizeEnum {
 						step_height: desc.__bindgen_anon_1.stepwise.step_height,
 					})
 				}),
-				typ => Err(format!("Unknown frame size type: {}", typ)),
+				typ => Err(io::Error::new(
+					io::ErrorKind::InvalidData,
+					format!("unknown frame size type: {typ}"),
+				)),
 			}
 		}
 	}
