@@ -160,7 +160,7 @@ fn eviction_removes_retransmissions_and_bytes() {
 		next.seq_number
 	);
 	assert!(buffer.drop_too_late_packets(at(2 * TSBPD)).is_some());
-	assert!(buffer.rto_queue.is_empty());
+	assert!(buffer.next_rto().is_none());
 	assert_eq!(buffer.len_bytes(), 0);
 }
 
@@ -233,17 +233,19 @@ fn nak_retransmit() {
 	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
 }
 
+/// Only the oldest unacknowledged packet and the last one sent time out: the peer names any it
+/// misses between them once the last arrives, and may hold the rest behind the gap.
 #[test]
 fn rto_retransmit() {
 	use SenderAction::*;
 	let start = Instant::ZERO;
 	let mut buffer = SendBuffer::new(&new_settings(), None);
 
-	for n in 0..=2 {
+	for n in 0..=3 {
 		let _ = buffer.push_data(test_data_packet(n, false));
 	}
 
-	assert_eq!(buffer.next_snd_actions(start, 3, None).count(), 3);
+	assert_eq!(buffer.next_snd_actions(start, 4, None).count(), 4);
 
 	assert_eq!(
 		buffer.next_snd_actions(start, 3, None).collect::<Vec<_>>(),
@@ -257,15 +259,50 @@ fn rto_retransmit() {
 		actions,
 		vec![
 			RetransmitRto(test_data_packet(0, true)),
-			RetransmitRto(test_data_packet(1, true)),
-			RetransmitRto(test_data_packet(2, true)),
+			RetransmitRto(test_data_packet(3, true)),
+			WaitForInput,
 		]
+	);
+
+	// The first arrives, leaving the next as the oldest, already overdue.
+	buffer
+		.update_largest_acked_seq_number(SeqNumber(1), None, None)
+		.unwrap();
+	assert_eq!(
+		buffer.next_snd_actions(now, 3, None).collect::<Vec<_>>(),
+		vec![RetransmitRto(test_data_packet(1, true)), WaitForInput]
 	);
 }
 
+/// A report that left before a retransmission could have arrived resends nothing, while one from
+/// a round trip later does, as does one after a retransmission that never left.
+#[test]
+fn a_repeated_nak_spares_the_repair_in_flight() {
+	use SenderAction::*;
+	let mut buffer = SendBuffer::new(&new_settings(), None);
+	buffer.rtt = Rtt::new(TimeSpan::from_millis(50), TimeSpan::from_millis(2)).unwrap();
+	for n in 0..3 {
+		buffer.push_data(test_data_packet(n, false)).unwrap();
+	}
+	assert_eq!(buffer.next_snd_actions(Instant::ZERO, 3, None).count(), 3);
+	let nak = |buffer: &mut SendBuffer, ms: u32| {
+		buffer.add_to_loss_list([SeqNumber(1)].iter().collect()).count();
+		let actions = buffer.next_snd_actions(at(ms * MILLIS), 1, None).collect::<Vec<_>>();
+		assert!(buffer.lost_list.is_empty());
+		actions
+	};
+	assert_eq!(nak(&mut buffer, 10), [nak_retransmit_packet(1)]);
+	assert_eq!(nak(&mut buffer, 35), [WaitForInput]);
+	// 50 - 4 × 2 ms after the retransmission.
+	assert_eq!(nak(&mut buffer, 51), [WaitForInput]);
+	assert_eq!(nak(&mut buffer, 52), [nak_retransmit_packet(1)]);
+	buffer.refuse_retransmission(SeqNumber(1), at(52 * MILLIS));
+	assert_eq!(nak(&mut buffer, 53), [nak_retransmit_packet(1)]);
+}
+
 /// A packet sent on the handshake's 100 ms RTT guess is resent on the RTT the peer reports
-/// after: libsrt NAKs a loss once, so against it the timeout alone recovers a lost NAK, and
-/// held to the guess it waits 100 + 4 × 50 + 20 = 320 ms, past a 200 ms latency.
+/// after: held to the guess, the timeout that covers a lost NAK waits 100 + 4 × 50 + 20 =
+/// 320 ms, past a 200 ms latency.
 #[test]
 fn retransmission_follows_the_rtt_learned_since_sending() {
 	use SenderAction::*;

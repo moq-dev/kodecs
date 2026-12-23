@@ -104,6 +104,9 @@ struct Outcome {
 	/// The least room the receive buffer had after any step, in packets. It never ACKs with
 	/// none, so its ACKs alone can't show it filled.
 	min_buffer_available: usize,
+	/// Data packets the link lost, retransmissions included.
+	lost_in_flight: u64,
+	sender: SocketStatistics,
 	receiver: SocketStatistics,
 }
 
@@ -233,6 +236,7 @@ fn run(mut scenario: Scenario) -> Outcome {
 	let mut announced: Vec<Box<KeyingMaterialMessage>> = Vec::new();
 	let mut replays = 0u32;
 	let mut min_buffer_available = usize::MAX;
+	let mut lost_in_flight = 0;
 
 	let mut t = start;
 	let mut steps = 0u64;
@@ -309,7 +313,9 @@ fn run(mut scenario: Scenario) -> Outcome {
 					announced.push(km.clone());
 				}
 				for copy in copies {
-					for at in scenario.link.transmit(&mut rng, t) {
+					let arrivals = scenario.link.transmit(&mut rng, t);
+					lost_in_flight += u64::from(arrivals.is_empty() && matches!(copy, Packet::Data(_)));
+					for at in arrivals {
 						order += 1;
 						flights.push(Reverse(Flight {
 							at,
@@ -387,6 +393,8 @@ fn run(mut scenario: Scenario) -> Outcome {
 		rotations: announced.len() as u32,
 		replays,
 		min_buffer_available,
+		lost_in_flight,
+		sender: sender.statistics().clone(),
 		receiver: r,
 	}
 }
@@ -532,4 +540,28 @@ fn a_stall_past_the_receive_buffer_resynchronizes() {
 	// Everything after the stall's backlog plays out: a closed receiver would release none of it.
 	assert!(outcome.released > 2_000, "{outcome:?}");
 	assert_eq!(outcome.released + outcome.lost, 4_000, "{outcome:?}");
+}
+
+/// Under steady loss, the sender resends about what the link lost, not what waits behind each
+/// gap, and the receiver asks often enough that nearly every packet arrives within four round
+/// trips. Each bound alone hides the other's fault: needless resends stand in for slow reports.
+#[test]
+fn steady_loss_resends_only_what_was_lost() {
+	for (rtt, loss) in [(10, 0.05), (50, 0.01), (50, 0.05), (50, 0.10), (100, 0.01), (100, 0.10)] {
+		let mut scenario = Scenario::new(20);
+		let rtt = Duration::from_millis(rtt);
+		scenario.link = Link {
+			loss: (loss, loss),
+			..Link::clean(rtt / 2)
+		};
+		scenario.messages = 30_000;
+		scenario.pace = Duration::from_millis(1);
+		scenario.latency = 4 * rtt;
+		let outcome = run(scenario);
+		let case = format!("{rtt:?} at {loss}: {outcome:?}");
+		let resent = outcome.sender.tx_retransmit_data;
+		assert!(resent * 10 <= outcome.lost_in_flight * 11, "{case}");
+		// One in a thousand.
+		assert!(outcome.lost <= 30, "{case}");
+	}
 }

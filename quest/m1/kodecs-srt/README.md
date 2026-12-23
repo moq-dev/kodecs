@@ -43,6 +43,5 @@ one `!` release. That makes one migration for moq-srt instead of several.
 
 ## Related
 
-- [Loss recovery](/quest/m1/kodecs-srt-loss-recovery.md) and
-  [clock drift](/quest/m1/kodecs-srt-drift.md) - change the shared code under both
+- [Clock drift](/quest/m1/kodecs-srt-drift.md) - changes the shared code under both
   APIs, in either order

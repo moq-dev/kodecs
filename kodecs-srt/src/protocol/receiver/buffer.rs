@@ -22,12 +22,11 @@ struct Loss {
 	/// One past the last missing packet.
 	end: SeqNumber,
 	feedback_time: Instant,
-	k: i32,
 }
 
 impl Loss {
 	fn ready_for_feedback(&self, now: Instant, rtt_mean: TimeSpan) -> bool {
-		now > self.feedback_time + (rtt_mean * self.k)
+		now > self.feedback_time + rtt_mean
 	}
 }
 
@@ -235,7 +234,6 @@ impl ReceiveBuffer {
 				let loss = Loss {
 					end: lost.end,
 					feedback_time: now,
-					k: 2,
 				};
 				self.lost.insert(lost.start, loss);
 				self.end = lost.end;
@@ -299,11 +297,9 @@ impl ReceiveBuffer {
 		rtt_mean: TimeSpan,
 		capacity: usize,
 	) -> Option<CompressedLossList> {
-		// Search the receiver's loss list, find out all those sequence numbers
-		// whose last feedback time is k*RTT before, where k is initialized as 2
-		// and increased by 1 each time the number is fed back. Compress
-		// (according to section 6.4) and send these numbers back to the sender
-		// in an NAK packet.
+		// Report every loss again a round trip after its last report, by when the repair that asked
+		// for would have arrived. UDT backs off by another round trip each time, which leaves a
+		// live packet only a couple of chances before playout.
 		//
 		// Each run of consecutive losses costs one entry, or two as a range, and a run that
 		// doesn't fit waits whole for a later NAK, as libsrt's does; only the losses sent count
@@ -318,7 +314,6 @@ impl ReceiveBuffer {
 			if entries > capacity {
 				break;
 			}
-			loss.k = loss.k.saturating_add(1);
 			loss.feedback_time = now;
 			ranges.push(first..loss.end);
 		}

@@ -1,4 +1,4 @@
-use std::{cmp::max, collections::BinaryHeap, convert::TryFrom, net::SocketAddr, time::Duration};
+use std::{collections::BinaryHeap, convert::TryFrom, net::SocketAddr, time::Duration};
 
 use crate::Instant;
 use rand::{
@@ -72,22 +72,21 @@ impl PeerSimulator {
 		self.input.push(ScheduledInput(release_at, input));
 	}
 
+	/// The input due at `now`, or a timer wake at the earlier of `next_timer` and the next input,
+	/// which arrives no sooner than it was scheduled.
 	pub(super) fn select_next_input(&mut self, now: Instant, next_timer: Instant) -> (Instant, Input) {
-		if self.has_scheduled_input(next_timer) {
+		let next_input = self.input.peek().map(|input| input.0);
+		if next_input.is_some_and(|at| at <= now) {
 			self.idle_wakes = (now, 0);
-			self.input.pop().map(|i| (max(now, i.0), i.1)).unwrap()
-		} else {
-			// Only a wake at the current instant can repeat without time moving on.
-			let (at, wakes) = self.idle_wakes;
-			let wakes = if next_timer <= now && at == now { wakes + 1 } else { 0 };
-			assert!(wakes < 1000, "{} asks to wake at {now:?} without progress", self.addr);
-			self.idle_wakes = (now, wakes);
-			(next_timer, Input::Timer)
+			return (now, self.input.pop().expect("an input is due").1);
 		}
-	}
-
-	fn has_scheduled_input(&self, now: Instant) -> bool {
-		self.input.peek().map(|i| i.0).filter(|t| *t <= now).is_some()
+		let next = next_input.map_or(next_timer, |at| at.min(next_timer));
+		// Only a wake at the current instant can repeat without time moving on.
+		let (at, wakes) = self.idle_wakes;
+		let wakes = if next <= now && at == now { wakes + 1 } else { 0 };
+		assert!(wakes < 1000, "{} asks to wake at {now:?} without progress", self.addr);
+		self.idle_wakes = (now, wakes);
+		(next, Input::Timer)
 	}
 }
 

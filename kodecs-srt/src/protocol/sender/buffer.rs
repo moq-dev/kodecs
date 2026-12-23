@@ -24,7 +24,7 @@ pub(super) struct SendBuffer {
 	/// Maps the driver's clock to packet timestamps.
 	time_base: TimeBase,
 	/// Each packet's place in the stream, which unlike its sequence number never wraps: the
-	/// loss list and retransmission timers order by it.
+	/// loss list orders by it.
 	next_ordinal: u64,
 	latency_window: Option<Duration>,
 	/// The handshake's flow window: the most packets in flight.
@@ -50,17 +50,6 @@ pub(super) struct SendBuffer {
 	rtt: Rtt,
 	/// The longest retransmission timeout, whatever RTT the peer reports.
 	max_rto: Duration,
-	/// Each sent packet's transmit count, last transmission, and ordinal: the
-	/// [`SendBufferEntry::sent`]s. A packet's retransmission deadline follows from these and the
-	/// RTT at the time it is checked, unless the one it was armed with is earlier. A first NAK
-	/// repair's armed deadline may be shortened by its NAK turnaround. Within one transmit count
-	/// the deadline orders by the last transmission, so the earliest is among each count's first.
-	rto_queue: BTreeSet<(u32, Instant, u64)>,
-	/// Each sent packet's deadline on the RTT when it was last sent, and its ordinal. A packet is
-	/// resent by the earlier of this and its deadline on the current RTT, so a higher RTT reported
-	/// after it was sent never postpones it. A first NAK repair may shorten this armed deadline by
-	/// its NAK turnaround.
-	armed_queue: BTreeSet<(Instant, u64)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -72,7 +61,8 @@ struct SendBufferEntry {
 	transmit_count: u32,
 	/// When it was last sent, once it has been.
 	sent: Option<Sent>,
-	refused_tail: bool,
+	/// Whether its last retransmission was refused, so it never left.
+	refused: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -108,8 +98,6 @@ impl SendBuffer {
 			}),
 			rtt: Rtt::initial(settings.rtt),
 			max_rto: settings.peer_idle_timeout,
-			rto_queue: Default::default(),
-			armed_queue: Default::default(),
 		}
 	}
 
@@ -130,7 +118,7 @@ impl SendBuffer {
 			packet,
 			transmit_count: 0,
 			sent: None,
-			refused_tail: false,
+			refused: false,
 		});
 
 		result
@@ -177,19 +165,27 @@ impl SendBuffer {
 		rto.min(self.max_rto)
 	}
 
-	/// The earliest retransmission deadline, and the ordinal of the packet it is for.
-	fn next_rto(&self) -> Option<(Instant, u64)> {
-		let mut next = self.armed_queue.first().copied();
-		let mut first = self.rto_queue.first();
-		while let Some(&(count, sent, ordinal)) = first {
-			let due = (sent.saturating_add(self.retransmission_timeout(count)), ordinal);
-			next = Some(next.map_or(due, |next| next.min(due)));
-			// The next transmit count's first packet.
-			first = count
-				.checked_add(1)
-				.and_then(|count| self.rto_queue.range((count, Instant::ZERO, 0)..).next());
-		}
-		next
+	/// When `entry` is resent, once it has been sent: on the RTT it was last sent with or the
+	/// current one, whichever is earlier, so a higher RTT reported since never postpones it.
+	fn rto_deadline(&self, entry: &SendBufferEntry) -> Option<Instant> {
+		let sent = entry.sent?;
+		let current = sent
+			.at
+			.saturating_add(self.retransmission_timeout(entry.transmit_count));
+		Some(sent.armed.min(current))
+	}
+
+	/// The earliest retransmission deadline, and the buffer index of the packet it is for.
+	///
+	/// Only the oldest unacknowledged packet and the last one sent time out. The cumulative ACK
+	/// stalls at a gap, so it can't tell whether the packets between them arrived, but the last
+	/// one reveals them to the peer, whose NAKs name those that didn't.
+	fn next_rto(&self) -> Option<(Instant, usize)> {
+		let last = self.number_of_unacked_packets().checked_sub(1)?;
+		[0, last]
+			.into_iter()
+			.filter_map(|index| Some((self.rto_deadline(self.buffer.get(index)?)?, index)))
+			.min()
 	}
 
 	/// When the oldest packet becomes too late to deliver: a microsecond past its latency
@@ -275,7 +271,7 @@ impl SendBuffer {
 			self.rtt = rtt;
 		}
 
-		// Popping a packet takes it off the loss list and its retransmission timer.
+		// Popping a packet takes it off the loss list.
 		for _ in 0..ack_number - first {
 			self.pop_front();
 		}
@@ -377,16 +373,33 @@ impl SendBuffer {
 	}
 
 	fn send_next_lost_packet(&mut self, now: Instant) -> Option<DataPacket> {
-		let ordinal = self.pop_lost_list()?;
-		let index = self.index_of(ordinal).expect("lost packets are buffered");
-		self.send_packet(now, index, true)
+		while let Some(ordinal) = self.lost_list.pop_first() {
+			let index = self.index_of(ordinal).expect("lost packets are buffered");
+			if !self.repair_in_flight(now, &self.buffer[index]) {
+				return self.send_packet(now, index, true);
+			}
+		}
+		None
+	}
+
+	/// Whether the peer's report of `entry` left before its last retransmission could have
+	/// arrived. A libsrt receiver repeats its loss list about twice per round trip, and libsrt's
+	/// sender ignores these reports too, by the same margin for jitter. The peer reports it again
+	/// if that retransmission was lost.
+	fn repair_in_flight(&self, now: Instant, entry: &SendBufferEntry) -> bool {
+		let round_trip = self
+			.rtt
+			.mean_as_duration()
+			.saturating_sub(self.rtt.variance_as_duration().saturating_mul(4));
+		entry.transmit_count > 1
+			&& !entry.refused
+			&& entry
+				.sent
+				.is_some_and(|sent| now.saturating_duration_since(sent.at) < round_trip)
 	}
 
 	fn send_next_rto_packet(&mut self, now: Instant) -> Option<DataPacket> {
-		let (_, ordinal) = self.next_rto().filter(|(rto, _)| *rto <= now)?;
-		let index = self
-			.index_of(ordinal)
-			.expect("retransmission timers are for buffered packets");
+		let (_, index) = self.next_rto().filter(|(rto, _)| *rto <= now)?;
 		self.send_packet(now, index, false)
 	}
 
@@ -413,15 +426,9 @@ impl SendBuffer {
 		}
 		let armed = now.saturating_add(timeout);
 		let entry = self.buffer.get_mut(index)?;
-		if let Some(previous) = entry.sent.replace(Sent { at: now, armed }) {
-			self.rto_queue
-				.remove(&(entry.transmit_count, previous.at, entry.ordinal));
-			self.armed_queue.remove(&(previous.armed, entry.ordinal));
-		}
+		entry.sent = Some(Sent { at: now, armed });
 		entry.transmit_count = count;
-		entry.refused_tail = false;
-		self.rto_queue.insert((count, now, entry.ordinal));
-		self.armed_queue.insert((armed, entry.ordinal));
+		entry.refused = false;
 
 		// clone packet first, then update retransmitted flag
 		// this way, only the first will have it as false
@@ -440,21 +447,15 @@ impl SendBuffer {
 		if index >= self.buffer.len() {
 			return;
 		}
-		let last = self.buffer.len() - 1 == index;
-		let Some(current) = self.buffer[index].sent else { return };
-		let count = self.buffer[index].transmit_count;
-		let ordinal = self.buffer[index].ordinal;
-		self.rto_queue.remove(&(count, current.at, ordinal));
-		self.armed_queue.remove(&(current.armed, ordinal));
-		let count = count.saturating_sub(1);
+		if self.buffer[index].sent.is_none() {
+			return;
+		}
+		let count = self.buffer[index].transmit_count.saturating_sub(1);
 		let armed = now.saturating_add(self.retransmission_timeout(count));
-		let sent = Sent { at: now, armed };
 		let entry = &mut self.buffer[index];
 		entry.transmit_count = count;
-		entry.sent = Some(sent);
-		entry.refused_tail = last;
-		self.rto_queue.insert((count, sent.at, ordinal));
-		self.armed_queue.insert((sent.armed, ordinal));
+		entry.sent = Some(Sent { at: now, armed });
+		entry.refused = true;
 	}
 
 	/// Drop the packets too late to deliver, with their wire bytes.
@@ -498,10 +499,8 @@ impl SendBuffer {
 		let tail = self
 			.buffer
 			.back()
-			.filter(|entry| entry.transmit_count == 1 && !entry.refused_tail)?;
-		let sent = tail.sent?;
-		let rto = sent.armed.min(sent.at.saturating_add(self.retransmission_timeout(1)));
-		(rto > deadline).then_some(self.buffer.len() - 1)
+			.filter(|entry| entry.transmit_count == 1 && !entry.refused)?;
+		(self.rto_deadline(tail)? > deadline).then_some(self.buffer.len() - 1)
 	}
 
 	fn retry_tail(&mut self, now: Instant, deadline: Instant) -> Option<DataPacket> {
@@ -520,17 +519,9 @@ impl SendBuffer {
 		self.buffer.front().map_or(0, |e| self.next_send - e.packet.seq_number) as usize
 	}
 
-	fn pop_lost_list(&mut self) -> Option<u64> {
-		self.lost_list.pop_first()
-	}
-
 	fn pop_front(&mut self) -> Option<SendBufferEntry> {
 		let entry = self.buffer.pop_front()?;
 		let seq = entry.packet.seq_number;
-		if let Some(sent) = entry.sent {
-			self.rto_queue.remove(&(entry.transmit_count, sent.at, entry.ordinal));
-			self.armed_queue.remove(&(sent.armed, entry.ordinal));
-		}
 		self.lost_list.remove(&entry.ordinal);
 		self.buffer_len_bytes -= entry.packet.wire_size();
 		if self.next_send == seq {
@@ -547,8 +538,8 @@ impl SendBuffer {
 		self.buffer.front().map(|p| p.packet.seq_number)
 	}
 
-	/// Panics if the buffer outgrows its capacity, or its loss list or retransmission timers
-	/// name a packet it no longer holds.
+	/// Panics if the buffer outgrows its capacity, or its loss list names a packet it no longer
+	/// holds.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(super) fn assert_bounded(&self) {
 		assert!(
@@ -578,34 +569,19 @@ impl SendBuffer {
 				"the send buffer skips an ordinal"
 			);
 		}
-		let timed: BTreeSet<_> = self
-			.buffer
-			.iter()
-			.filter_map(|entry| Some((entry.transmit_count, entry.sent?.at, entry.ordinal)))
-			.collect();
-		assert_eq!(
-			timed, self.rto_queue,
-			"the retransmission timers disagree with the packets' deadlines"
-		);
-		let armed: BTreeSet<_> = self
-			.buffer
-			.iter()
-			.filter_map(|entry| Some((entry.sent?.armed, entry.ordinal)))
-			.collect();
-		assert_eq!(
-			armed, self.armed_queue,
-			"the armed retransmission timers disagree with the packets' deadlines"
-		);
-		for ordinal in self
-			.lost_list
-			.iter()
-			.copied()
-			.chain(self.rto_queue.iter().map(|(_, _, ordinal)| *ordinal))
-		{
+		for (index, entry) in self.buffer.iter().enumerate() {
+			assert_eq!(
+				entry.sent.is_some(),
+				index < self.number_of_unacked_packets(),
+				"packet {} disagrees with the next to send",
+				entry.ordinal
+			);
+		}
+		for ordinal in &self.lost_list {
 			assert!(
-				self.index_of(ordinal)
+				self.index_of(*ordinal)
 					.is_some_and(|index| index < self.number_of_unacked_packets()),
-				"packet {ordinal} is lost or awaiting retransmission but not buffered and sent"
+				"packet {ordinal} is lost but not buffered and sent"
 			);
 		}
 	}

@@ -27,7 +27,3 @@ drift within one window.
 An existing property test asserts that a noisy window is discarded. Replace it
 with one asserting that the error stays bounded over simulated hours across
 drift, jitter, and seeds.
-
-## Related
-
-- [Loss recovery](/quest/m1/kodecs-srt-loss-recovery.md) - the other SRT playout fault

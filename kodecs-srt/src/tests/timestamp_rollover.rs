@@ -101,12 +101,12 @@ fn timestamp_rollover() {
 	let mut received = vec![];
 	let mut dropped = vec![];
 	let mut next_data = 1;
-	// About seven wakes a packet; a timer that fires every pacing period instead would take
+	// About twelve wakes a packet; a timer that fires every pacing period instead would take
 	// millions, and minutes.
 	let mut wakes = 0u64;
 	loop {
 		wakes += 1;
-		assert!(wakes < 400_000, "woke {wakes} times by {now:?}");
+		assert!(wakes < 600_000, "woke {wakes} times by {now:?}");
 		let sender_next_time = if sender.is_open() {
 			assert_eq!(sender.next_data(now), None);
 

@@ -120,17 +120,13 @@ fn do_lossy_test(seed: u64, count: usize) {
 	assert!(dropped < 15, "Expected less than 15 drops, got {dropped}");
 
 	// Each side reports the round trip its role measures, and none the other way: the receiver
-	// times ACK to ACK2, the sender reads the estimate each ACK carries, so the two agree. This
-	// simulation's ACK2 samples average about 30 ms against a 40 ms two-way mean, so the bound is
-	// the link's span rather than its mean.
+	// times ACK to ACK2, the sender reads the estimate each ACK carries, so the two agree on the
+	// link's two-way mean.
 	let (sent, got) = (sender.statistics(), receiver.statistics());
 	let (tx, rx) = (sent.tx_average_rtt.unwrap(), got.rx_average_rtt.unwrap());
 	assert!(tx.abs_diff(rx) < Duration::from_millis(5), "{tx:?} against {rx:?}");
 	for rtt in [tx, rx] {
-		assert!(
-			delay_mean < rtt && rtt < 2 * delay_mean + Duration::from_millis(10),
-			"{rtt:?}"
-		);
+		assert!(rtt.abs_diff(2 * delay_mean) < Duration::from_millis(10), "{rtt:?}");
 	}
 	assert_eq!((sent.rx_average_rtt, got.tx_average_rtt), (None, None));
 	// A 6% loss makes the sender repeat packets, and it counts every repeated byte it put out.

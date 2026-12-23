@@ -154,10 +154,9 @@ pub(crate) struct AutomaticRepeatRequestAlgorithm {
 
 	/// https://tools.ietf.org/html/draft-gg-udt-03#page-12
 	/// Receiver's Loss List: It is a list of tuples whose values include:
-	/// the sequence numbers of detected lost data packets, the latest
-	/// feedback time of each tuple, and a parameter k that is the number
-	/// of times each one has been fed back in NAK. Values are stored in
-	/// the increasing order of packet sequence numbers.
+	/// the sequence numbers of detected lost data packets and the latest
+	/// feedback time of each tuple. Values are stored in the increasing
+	/// order of packet sequence numbers.
 	receive_buffer: ReceiveBuffer,
 
 	/// https://tools.ietf.org/html/draft-gg-udt-03#page-12

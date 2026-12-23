@@ -13,6 +13,8 @@ pub(crate) struct Output {
 	remote_sockid: SocketId,
 	time_base: TimeBase,
 	packets: VecDeque<Packet>,
+	/// How many of `packets` are retransmissions.
+	retransmissions: usize,
 	keepalive: Timer,
 }
 
@@ -22,6 +24,7 @@ impl Output {
 			remote_sockid: settings.remote_sockid,
 			time_base: TimeBase::new(settings.socket_start_time),
 			packets: VecDeque::new(),
+			retransmissions: 0,
 			keepalive: Timer::new(settings.socket_start_time, Duration::from_secs(1)),
 		}
 	}
@@ -41,20 +44,21 @@ impl Output {
 
 	pub(crate) fn shutdown(&mut self, now: Instant) {
 		self.packets.clear();
+		self.retransmissions = 0;
 		self.send_control(now, ControlTypes::Shutdown);
 	}
 
 	pub(crate) fn send_data(&mut self, now: Instant, data: DataPacket) {
-		if !data.retransmitted {
+		if data.retransmitted {
+			self.retransmissions += 1;
+		} else {
 			self.keepalive.reset(now);
 		}
 		self.packets.push_back(Packet::Data(data));
 	}
 
 	pub(crate) fn has_retransmission(&self) -> bool {
-		self.packets
-			.iter()
-			.any(|packet| matches!(packet, Packet::Data(data) if data.retransmitted))
+		self.retransmissions > 0
 	}
 
 	pub(crate) fn sent_retransmission(&mut self, now: Instant) {
@@ -73,6 +77,10 @@ impl Output {
 	}
 
 	pub(crate) fn pop_packet(&mut self) -> Option<Packet> {
-		self.packets.pop_front()
+		let packet = self.packets.pop_front()?;
+		if matches!(&packet, Packet::Data(data) if data.retransmitted) {
+			self.retransmissions -= 1;
+		}
+		Some(packet)
 	}
 }

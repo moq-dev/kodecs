@@ -303,7 +303,6 @@ fn prepare_loss_list() {
 	);
 	assert_eq!(buf.prepare_loss_list(now, mean_rtt, usize::MAX), None);
 
-	let now = now + mean_rtt;
 	assert_eq!(
 		buf.push_packet(
 			now,
@@ -318,12 +317,17 @@ fn prepare_loss_list() {
 	);
 	assert_eq!(buf.prepare_loss_list(now, mean_rtt, usize::MAX), None);
 
-	let now = now + mean_rtt * 3;
-	assert_eq!(
-		buf.prepare_loss_list(now, mean_rtt, usize::MAX),
-		Some((1..5).chain(6..15).map(|a| init_seq_num + a).collect())
-	);
-	assert_eq!(buf.prepare_loss_list(now, mean_rtt, usize::MAX), None);
+	// Each round trip past a loss's last report reports it again, however often it was.
+	let mut now = now;
+	for _ in 0..10 {
+		now = now + mean_rtt;
+		assert_eq!(buf.prepare_loss_list(now, mean_rtt, usize::MAX), None);
+		now = now + TimeSpan::from_micros(1);
+		assert_eq!(
+			buf.prepare_loss_list(now, mean_rtt, usize::MAX),
+			Some((1..5).chain(6..15).map(|a| init_seq_num + a).collect())
+		);
+	}
 }
 
 #[test]
@@ -758,8 +762,8 @@ fn a_nak_carries_whole_runs_within_its_capacity() {
 	// 7 fits, but 9..=10 takes two entries, so it waits whole.
 	assert_eq!(buf.prepare_loss_list(now, mean_rtt, 2), losses(&[7]));
 	assert_eq!(buf.prepare_loss_list(now, mean_rtt, 2), losses(&[9, 10]));
-	assert_eq!(buf.prepare_loss_list(now, mean_rtt, 2), None, "each waits k RTTs again");
-	let later = now.saturating_add(Duration::from_millis(40));
+	assert_eq!(buf.prepare_loss_list(now, mean_rtt, 2), None, "each waits an RTT again");
+	let later = now.saturating_add(Duration::from_millis(11));
 	assert_eq!(
 		buf.prepare_loss_list(later, mean_rtt, usize::MAX),
 		losses(&[1, 3, 4, 5, 7, 9, 10])
