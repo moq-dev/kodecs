@@ -1,37 +1,25 @@
+use std::io;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
-use std::{io, sync::Arc};
 
 use crate::buffer::{Flags, Metadata, Type};
-use crate::device::{Device, Handle};
+use crate::device::Device;
 use crate::format::description;
 use crate::io::mmap::arena::Arena;
-use crate::sys::*;
-use crate::v4l2;
-
-/// The queue a stream captures from.
-const QUEUE: Type = Type::VideoCapture;
 
 /// A capture queue whose memory-mapped buffers the driver fills with frames.
 ///
-/// The stream holds its own [`Handle`], so it may outlive the [`Device`] it was
+/// The stream holds its own [`Handle`](crate::device::Handle), so it may outlive the [`Device`] it was
 /// opened on. It owns its buffers: dropping it stops capture, unmaps every
 /// buffer, and asks the driver to free them.
 ///
 /// A [`Device`] holds at most one stream: a second [`new`](Stream::new) fails
 /// until the first drops.
 pub struct Stream {
-	handle: Arc<Handle>,
-	/// Drops after `Drop::drop` stops the queue, as the driver frees no buffer
-	/// that it may still write.
 	arena: Arena,
 	timeout: Option<Duration>,
 	/// The length of a frame the driver reports as zero bytes long.
 	unreported_len: u32,
-	/// Index of the buffer userspace holds from the previous dequeue, which the
-	/// next [`Stream::next_frame`] queues back first. `None` before the first
-	/// dequeue or after a wait that dequeued nothing.
-	held: Option<u32>,
 	/// Frames skipped because the driver flagged them [`Flags::ERROR`].
 	damaged: u64,
 }
@@ -47,32 +35,17 @@ impl Stream {
 	/// `timeout` is how long each [`next_frame`](Self::next_frame) waits for a
 	/// frame: `None` waits forever, and zero takes only a frame that is ready.
 	pub fn new(dev: &Device, buffers: NonZeroU32, timeout: Option<Duration>) -> io::Result<Self> {
-		let mut arena = Arena::new(&dev.handle, QUEUE)?;
-		if arena.allocate(buffers.get())? == 0 {
-			return Err(io::Error::new(
-				io::ErrorKind::InvalidInput,
-				"the driver granted no buffers",
-			));
-		}
-
 		let mut stream = Stream {
-			handle: dev.handle(),
+			arena: Arena::new(&dev.handle, Type::Capture, buffers)?,
 			// Read once the buffers exist, when drivers refuse to change the format.
 			unreported_len: unreported_len(dev)?,
-			arena,
 			timeout,
-			held: None,
 			damaged: 0,
 		};
-		// A failure drops the stream, whose STREAMOFF reclaims the buffers queued
-		// so far even on a queue that never started.
-		for index in 0..stream.arena.len() {
-			stream.queue(index as u32)?;
-		}
-		let mut typ = QUEUE as u32;
-		// SAFETY: the fd is open while `handle` lives, and STREAMON reads one
-		// buffer type.
-		unsafe { v4l2::ioctl(stream.handle.fd(), v4l2::vidioc::VIDIOC_STREAMON, (&raw mut typ).cast())? };
+		// A failure drops the stream, whose arena takes back the buffers queued so
+		// far even on a queue that never started.
+		stream.arena.queue_free()?;
+		stream.arena.start()?;
 		Ok(stream)
 	}
 
@@ -106,35 +79,22 @@ impl Stream {
 	/// [`io::ErrorKind::TimedOut`] and can be retried.
 	///
 	/// An [`io::ErrorKind::InvalidData`] error means the driver dequeued a
-	/// buffer it never granted, which leaves rotation, or reported more bytes
+	/// buffer it does not hold, which leaves rotation, or reported more bytes
 	/// than the buffer holds.
 	pub fn next_frame(&mut self) -> io::Result<(&[u8], Metadata)> {
 		// A deadline past what the clock can hold never comes.
 		let deadline = self.timeout.and_then(|timeout| Instant::now().checked_add(timeout));
 
-		let v4l2_buf = loop {
-			if let Some(index) = self.held {
-				// After a timed-out dequeue the driver already holds every buffer, and
-				// queueing one twice fails with EINVAL.
-				self.queue(index)?;
-				self.held = None;
-			}
+		let dequeued = loop {
+			// Only the previous frame's, and none after a wait that timed out.
+			self.arena.queue_free()?;
 
-			if !self.handle.poll(libc::POLLIN, deadline)? {
+			if self.arena.handle().poll(libc::POLLIN, deadline)? == 0 {
 				return Err(io::Error::new(io::ErrorKind::TimedOut, "no frame arrived"));
 			}
-
-			let mut v4l2_buf = super::buffer_desc(QUEUE);
-			// SAFETY: as for QBUF, and DQBUF writes the dequeued buffer's fields back.
-			unsafe {
-				v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_DQBUF, (&raw mut v4l2_buf).cast())?;
-			}
-			// Checked before holding it, so a bad index is never queued back.
-			self.arena.get(v4l2_buf.index)?;
-			self.held = Some(v4l2_buf.index);
-
-			if !Flags::from(v4l2_buf.flags).contains(Flags::ERROR) {
-				break v4l2_buf;
+			let dequeued = self.arena.dequeue()?;
+			if !dequeued.metadata.flags.contains(Flags::ERROR) {
+				break dequeued;
 			}
 			self.damaged += 1;
 			// The next buffer may be ready too, so the poll alone wouldn't end this.
@@ -143,47 +103,18 @@ impl Stream {
 			}
 		};
 
-		let buf = self.arena.get(v4l2_buf.index)?;
-		let len = match v4l2_buf.bytesused {
-			0 => self.unreported_len,
+		let buf = self.arena.plane(dequeued.index, 0).unwrap_or_default();
+		let len = match dequeued.payload(0).end {
+			0 => self.unreported_len as usize,
 			len => len,
 		};
-		let frame = buf.get(..len as usize).ok_or_else(|| {
+		let frame = buf.get(..len).ok_or_else(|| {
 			io::Error::new(
 				io::ErrorKind::InvalidData,
 				format!("the driver returned a {len}-byte frame in a {}-byte buffer", buf.len()),
 			)
 		})?;
-		let metadata = Metadata {
-			flags: v4l2_buf.flags.into(),
-			field: v4l2_buf.field,
-			timestamp: crate::Timestamp {
-				sec: v4l2_buf.timestamp.tv_sec,
-				usec: v4l2_buf.timestamp.tv_usec as libc::time_t,
-			},
-			sequence: v4l2_buf.sequence,
-		};
-		Ok((frame, metadata))
-	}
-
-	fn queue(&mut self, index: u32) -> io::Result<()> {
-		let mut v4l2_buf = v4l2_buffer {
-			index,
-			..super::buffer_desc(QUEUE)
-		};
-		// SAFETY: the fd is open while `handle` lives, and QBUF reads and writes
-		// one single-planar `v4l2_buffer`, which holds no pointers to pass. No
-		// frame is lent out, as each borrows the stream that `&mut self` holds.
-		unsafe { v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_QBUF, (&raw mut v4l2_buf).cast()) }
-	}
-}
-
-impl Drop for Stream {
-	fn drop(&mut self) {
-		let mut typ = QUEUE as u32;
-		// Fails once the device is gone (ENODEV), which stops the queue anyway.
-		// SAFETY: as for STREAMON.
-		let _ = unsafe { v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_STREAMOFF, (&raw mut typ).cast()) };
+		Ok((frame, dequeued.metadata))
 	}
 }
 

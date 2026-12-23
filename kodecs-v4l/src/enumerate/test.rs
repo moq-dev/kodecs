@@ -64,8 +64,8 @@ fn a_list_that_never_ends_fails_at_the_limit() {
 
 #[test]
 fn formats_request_the_queue_and_convert_each_entry() {
-	let formats: Vec<_> = description::list(Type::VideoCapture, |desc| {
-		assert_eq!(desc.type_, Type::VideoCapture as u32);
+	let formats: Vec<_> = description::list(Type::Capture, |desc| {
+		assert_eq!(desc.type_, Type::Capture as u32);
 		let (name, code) = match desc.index {
 			0 => (b"YUYV 4:2:2", YUYV),
 			1 => (b"MotionJPEG", b"MJPG"),

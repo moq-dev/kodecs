@@ -80,6 +80,11 @@ pub unsafe fn mmap(
 	fd: std::os::raw::c_int,
 	offset: libc::off_t,
 ) -> io::Result<*mut std::os::raw::c_void> {
+	#[cfg(test)]
+	if let Some(ptr) = mock::mmap(length, offset) {
+		return Ok(ptr);
+	}
+
 	// SAFETY: the caller upholds this function's contract.
 	let ret = unsafe { libc::mmap(start, length, prot, flags, fd, offset) };
 	if ret as usize == usize::MAX {
@@ -96,6 +101,9 @@ pub unsafe fn mmap(
 /// `start` and `length` must cover only mappings the caller owns, such as one
 /// from [`mmap`], and nothing may access that range afterward.
 pub unsafe fn munmap(start: *mut std::os::raw::c_void, length: usize) -> io::Result<()> {
+	#[cfg(test)]
+	mock::munmap(start);
+
 	// SAFETY: the caller upholds this function's contract.
 	let ret = unsafe { libc::munmap(start, length) };
 	if ret == -1 {

@@ -17,5 +17,5 @@ pub(crate) fn vivid_node() -> crate::Device {
 			(caps.driver == "vivid" && caps.capabilities.contains(Flags::VIDEO_CAPTURE | Flags::STREAMING))
 				.then_some(device)
 		})
-		.expect("no vivid node; load it with `sudo modprobe vivid`")
+		.expect("no vivid node; load it as .github/load-vivid.sh does")
 }

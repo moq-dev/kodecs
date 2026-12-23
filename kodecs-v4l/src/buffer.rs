@@ -1,16 +1,30 @@
 use bitflags::bitflags;
 use std::fmt;
 
-use crate::sys::v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE;
+use crate::sys::{
+	v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE, v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+	v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, v4l2_buffer,
+};
 use crate::timestamp::Timestamp;
 
 /// A queue's buffer type (`v4l2_buf_type`), which picks the queue a stream or
 /// ioctl acts on. A device node may have several queues.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Type {
 	/// Single-planar video capture, such as a camera.
-	VideoCapture = v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE,
+	Capture = v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE,
+	/// What a codec hands back, whose buffers have one or more planes.
+	CaptureMplane = v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+	/// What a codec is fed, whose buffers have one or more planes.
+	OutputMplane = v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+}
+
+impl Type {
+	/// Whether a `v4l2_buffer` of this type points at an array of planes.
+	pub(crate) fn is_multiplanar(self) -> bool {
+		matches!(self, Type::CaptureMplane | Type::OutputMplane)
+	}
 }
 
 bitflags! {
@@ -84,15 +98,30 @@ impl fmt::Display for Flags {
 }
 
 /// What the driver reported about a dequeued buffer.
-#[derive(Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, Default)]
 pub struct Metadata {
 	/// Buffer flags
 	pub flags: Flags,
 	/// Field order of the image (`v4l2_field`), such as `V4L2_FIELD_NONE` for
 	/// progressive frames
 	pub field: u32,
-	/// When the frame was captured; [`Flags::TIMESTAMP_MASK`] says against which clock
+	/// When the frame was captured, with [`Flags::TIMESTAMP_MASK`] saying against
+	/// which clock, or the timestamp its input buffer was queued with
 	pub timestamp: Timestamp,
 	/// Frame counter, which skips the numbers of frames the driver dropped
 	pub sequence: u32,
+}
+
+impl From<&v4l2_buffer> for Metadata {
+	fn from(buffer: &v4l2_buffer) -> Self {
+		Self {
+			flags: buffer.flags.into(),
+			field: buffer.field,
+			timestamp: Timestamp {
+				sec: buffer.timestamp.tv_sec,
+				usec: buffer.timestamp.tv_usec as libc::time_t,
+			},
+			sequence: buffer.sequence,
+		}
+	}
 }

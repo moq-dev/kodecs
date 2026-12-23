@@ -39,9 +39,14 @@ them drops, and a stream may outlive its `Device`. A
 captured frame until the next [`next_frame`](io::mmap::Stream::next_frame)
 call; see each for the details.
 
+# Hardware codecs
+
+[`m2m`] drives a memory-to-memory encoder or decoder. No hardware codec has been
+verified yet, only the kernel's virtual one.
+
 # Raw access
 
-For ioctls the safe API lacks, such as setting a control, [`sys`] holds the
+For ioctls the safe API lacks, [`sys`] holds the
 kernel's structs and [`v4l2`] the unsafe calls and request codes. Pass them
 [`Handle::fd`](device::Handle::fd); each call's `# Safety` section states what
 the caller must uphold.
@@ -60,6 +65,8 @@ pub mod buffer;
 pub mod capability;
 /// Discovery of the video device nodes on this system.
 pub mod context;
+/// Driver settings, such as a codec's bitrate.
+pub mod control;
 /// Opening a device node, listing what it supports, and the file descriptor it shares with its streams.
 pub mod device;
 mod enumerate;
@@ -71,6 +78,7 @@ pub mod fraction;
 pub mod frameinterval;
 /// Frame sizes a driver supports, from [`Device::frame_sizes`].
 pub mod framesize;
+pub mod m2m;
 /// Capture parameters such as the frame interval.
 pub mod parameters;
 /// Buffer timestamps.

@@ -265,16 +265,15 @@ reference: fetch
 compression *args: fetch
 	nix develop .#reference --command cargo run --release --locked -p kodecs-h264-reference --example compression -- "$@"
 
-# Stream kodecs-v4l's V4L2 capture through the kernel's vivid
-# virtual camera (`sudo modprobe vivid` first); without one the tests fail.
-# One thread: the tests share a vivid node, and a second stream
-# configuring its queue gets EBUSY.
+# Stream through kodecs-v4l from the kernel's virtual camera, vivid, and through its virtual codec,
+# vicodec. Load both as .github/load-vivid.sh does first; without them the tests fail.
+# One thread: the tests share a vivid node, and a second stream configuring its queue gets EBUSY.
 v4l2:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	# The crate is empty elsewhere, so the tests would pass by running none.
 	[ "$(uname -s)" = Linux ] || { echo "just v4l2 needs Linux" >&2; exit 1; }
-	cargo test -p kodecs-v4l --lib --locked -- --ignored --test-threads=1 vivid::
+	cargo test -p kodecs-v4l --lib --locked -- --ignored --test-threads=1 vivid:: vicodec::
 
 # Interpret the FFI crates' offline tests under Miri, in the flake's .#nightly shell, to catch the
 # undefined behavior in their unsafe code that a native run misses. Tests that dlopen a library or
@@ -291,7 +290,7 @@ miri:
 	# The mocked display opens /dev/null, which isolation refuses.
 	MIRIFLAGS=-Zmiri-disable-isolation miri -p kodecs-vaapi
 	# The crate's other tests issue real system calls, which Miri refuses.
-	miri -p kodecs-v4l --lib enumerate::
+	miri -p kodecs-v4l --lib -- enumerate:: arena:: m2m::
 	# These keep an allocation the driver may still read alive by leaking it, and assert they do.
 	# Only they run without leak checks; a renamed one then fails the first run's.
 	leaky=(
@@ -304,10 +303,11 @@ miri:
 
 # Run the FFI crates' live tests under AddressSanitizer and LeakSanitizer, in the flake's .#nightly
 # shell: kodecs-pipewire's against a private PipeWire daemon, kodecs-alsa's against libasound's
-# `null` PCM, and kodecs-v4l's against the kernel's vivid camera (`sudo modprobe vivid` first;
-# without one they fail). Only the Rust side is instrumented, so ASan catches the crates' own bad
-# accesses, callbacks C makes included, and bad frees of C memory, but not a bad access made
-# entirely inside the C libraries; LSan catches leaks on either side. The Nightly runs it.
+# `null` PCM, and kodecs-v4l's against the kernel's vivid camera and vicodec codec (load both as
+# .github/load-vivid.sh does first; without them they fail). Only the Rust side is instrumented, so
+# ASan catches the crates' own bad accesses, callbacks C makes included, and bad frees of C memory,
+# but not a bad access made entirely inside the C libraries; LSan catches leaks on either side. The
+# Nightly runs it.
 sanitize:
 	#!/usr/bin/env bash
 	set -euo pipefail
@@ -328,7 +328,7 @@ sanitize:
 	}
 	sanitize -p kodecs-pipewire -p kodecs-alsa --lib --tests
 	# One thread, as in `just v4l2`.
-	sanitize -p kodecs-v4l --lib -- --ignored --test-threads=1 vivid::
+	sanitize -p kodecs-v4l --lib -- --ignored --test-threads=1 vivid:: vicodec::
 
 # Run kodecs-pipewire's live tests against libpipewire 1.0, whose loops call back differently, from
 # the flake's .#pipewire-1_0 shell. The Nightly runs it.

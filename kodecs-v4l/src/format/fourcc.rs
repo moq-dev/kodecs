@@ -11,7 +11,7 @@ pub struct FourCC {
 
 impl FourCC {
 	/// A pixelformat from its four characters, such as `b"YUYV"`.
-	pub fn new(repr: &[u8; 4]) -> FourCC {
+	pub const fn new(repr: &[u8; 4]) -> FourCC {
 		FourCC { repr: *repr }
 	}
 }

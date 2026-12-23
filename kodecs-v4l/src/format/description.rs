@@ -42,7 +42,8 @@ impl fmt::Display for Flags {
 }
 
 #[derive(Debug)]
-/// A format the driver offers, from [`Device::formats`](crate::Device::formats).
+/// A format the driver offers, from [`Device::formats`](crate::Device::formats) or
+/// [`m2m::formats`](crate::m2m::formats).
 pub struct Description {
 	/// Position in the driver's format list
 	pub index: u32,
@@ -50,7 +51,8 @@ pub struct Description {
 	pub flags: Flags,
 	/// The driver's human-readable name for the format
 	pub description: String,
-	/// The pixel format code to request with [`Format::new`](crate::Format::new)
+	/// The pixel format code to request with [`Format::new`](crate::Format::new), or
+	/// [`m2m::Request::new`](crate::m2m::Request::new) for a codec
 	pub fourcc: FourCC,
 }
 

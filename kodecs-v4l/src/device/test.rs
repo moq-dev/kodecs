@@ -30,11 +30,11 @@ fn idle(length: Duration, sleeps: &[(Duration, bool)]) -> Vec<i32> {
 			if interrupted {
 				Err(io::Error::from_raw_os_error(libc::EINTR))
 			} else {
-				Ok(false)
+				Ok(0)
 			}
 		},
 	);
-	assert!(!ready.unwrap());
+	assert_eq!(ready.unwrap(), 0);
 	assert!(sleeps.next().is_none(), "the wait ended before its deadline");
 	timeouts
 }
@@ -65,7 +65,10 @@ fn a_wait_outlasts_the_longest_poll() {
 #[test]
 fn a_past_deadline_checks_once() {
 	let now = Instant::now();
-	assert!(wait(Some(now), || now, |timeout| Ok(timeout == 0)).unwrap());
+	assert_eq!(
+		wait(Some(now), || now, |timeout| Ok(i16::from(timeout == 0))).unwrap(),
+		1
+	);
 	assert_eq!(idle(Duration::ZERO, &[(Duration::ZERO, false)]), [0]);
 }
 
@@ -77,10 +80,10 @@ fn a_wait_without_a_deadline_restarts_until_ready() {
 		calls += 1;
 		match calls {
 			1 => Err(io::Error::from_raw_os_error(libc::EINTR)),
-			_ => Ok(true),
+			_ => Ok(libc::POLLIN),
 		}
 	});
-	assert!(ready.unwrap());
+	assert_eq!(ready.unwrap(), libc::POLLIN);
 	assert_eq!(calls, 2);
 
 	let failed = wait(None, Instant::now, |_| Err(io::Error::from_raw_os_error(libc::EBADF)));
@@ -102,12 +105,17 @@ fn a_queue_admits_one_claim_at_a_time() {
 	use crate::buffer::Type;
 
 	let device = Device::with_path("/dev/null").expect("open /dev/null");
-	let capture = device.handle.claim(Type::VideoCapture).expect("claim capture");
-	let busy = device.handle.claim(Type::VideoCapture).map(drop);
+	let capture = device.handle.claim(Type::Capture).expect("claim capture");
+	let busy = device.handle.claim(Type::Capture).map(drop);
 	assert_eq!(busy.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
 
+	let fed = device.handle.claim(Type::OutputMplane).expect("claim a codec's queue");
+	device.handle.claim(Type::CaptureMplane).expect("claim its other queue");
+
 	drop(capture);
-	device.handle.claim(Type::VideoCapture).expect("reclaim after drop");
+	device.handle.claim(Type::Capture).expect("reclaim after drop");
+	assert!(device.handle.claim(Type::OutputMplane).is_err());
+	drop(fed);
 }
 
 mod vivid {

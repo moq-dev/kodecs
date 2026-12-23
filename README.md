@@ -33,7 +33,7 @@ nix develop --command just ci     # all of the above: what the merge queue runs,
 nix develop --command just fix    # fix what the checks can
 nix develop --command just reference  # test kodecs-h264-reference on Linux, where just ci only lints it
 nix develop --command just nvidia # kodecs-nvenc's NVENC and NVDEC tests on Linux
-nix develop --command just v4l2   # kodecs-v4l's tests against the vivid virtual camera
+nix develop --command just v4l2   # kodecs-v4l's tests against the kernel's virtual camera and codec
 nix develop --command just vaapi  # kodecs-vaapi's tests on each Intel and AMD GPU
 nix develop --command just miri   # the FFI crates' offline tests under Miri, on Linux
 nix develop --command just sanitize  # the FFI crates' live tests under ASan and LSan
@@ -41,7 +41,7 @@ nix develop --command just semver # every released crate against crates.io
 nix develop --command just interop  # kodecs-rtmp and kodecs-srt against FFmpeg and libsrt's srt-live-transmit over loopback
 ```
 
-`just v4l2` and `just sanitize` need Linux with the `vivid` module loaded (`sudo modprobe vivid`) and read-write access to its `/dev/video*` nodes; without them the V4L2 tests fail.
+`just v4l2` and `just sanitize` need Linux with the `vivid` and `vicodec` modules loaded as [`.github/load-vivid.sh`](.github/load-vivid.sh) does, and read-write access to their `/dev/video*` nodes; without them the V4L2 tests fail.
 
 `just vaapi` needs Linux with an Intel or AMD render node under `/dev/dri`, and brings its own libva, drivers, and FFmpeg from nixpkgs; without a node the tests fail.
 

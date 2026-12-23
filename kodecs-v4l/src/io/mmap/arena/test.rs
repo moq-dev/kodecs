@@ -48,29 +48,42 @@ fn mapped(fd: &OwnedFd) -> bool {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "opens /dev/null and seals a memfd")]
 fn arena_drop_unmaps_every_buffer() {
 	let dev_null = Arc::new(Handle::new(
 		std::fs::File::open("/dev/null").expect("open /dev/null").into(),
 	));
-	let mut arena = Arena::new(&dev_null, buffer::Type::VideoCapture).expect("claim the queue");
-	// /dev/null is no V4L2 device, so it cannot grant buffers.
-	assert!(arena.allocate(4).is_err());
-	assert!(!arena.requested);
+	// /dev/null is no V4L2 device, so it cannot grant buffers, and the claim goes
+	// back.
+	let claim = || dev_null.claim(buffer::Type::CaptureMplane);
+	let count = NonZeroU32::new(4).unwrap();
+	assert!(Arena::new(&dev_null, buffer::Type::CaptureMplane, count).is_err());
 
 	let (small, small_fd) = memfd(4096);
 	let (large, large_fd) = memfd(8192);
-	arena.bufs.push(small);
-	arena.bufs.push(large);
-	assert_eq!(arena.len(), 2);
-	assert_eq!(arena.get(1).unwrap().len(), 8192);
+	let (split, split_fd) = memfd(4096);
+	let arena = Arena {
+		claim: claim().expect("claim the queue"),
+		bufs: [vec![small, split], vec![large]]
+			.map(|planes| Buffer { planes, queued: false })
+			.into(),
+		buf_type: buffer::Type::CaptureMplane,
+		requested: true,
+		streaming: false,
+	};
+	assert_eq!((arena.planes(0), arena.planes(1), arena.planes(2)), (2, 1, 0));
+	assert_eq!(arena.plane(1, 0).unwrap().len(), 8192);
+	assert_eq!(arena.plane(0, 1).unwrap().len(), 4096);
+	assert!(arena.plane(1, 1).is_none());
 	// A driver can report any index; one past the end must not panic.
-	assert_eq!(arena.get(2).unwrap_err().kind(), io::ErrorKind::InvalidData);
-	assert_eq!(arena.get(u32::MAX).unwrap_err().kind(), io::ErrorKind::InvalidData);
-	assert!(mapped(&small_fd) && mapped(&large_fd));
+	assert!(arena.plane(2, 0).is_none());
+	assert!(arena.plane(u32::MAX, 0).is_none());
+	assert!(claim().is_err());
+	assert!([&small_fd, &large_fd, &split_fd].into_iter().all(mapped));
 
 	drop(arena);
-	assert!(!mapped(&small_fd));
-	assert!(!mapped(&large_fd));
+	assert!(![&small_fd, &large_fd, &split_fd].into_iter().any(mapped));
+	claim().map(drop).expect("the queue is free again");
 }
 
 #[test]

@@ -50,6 +50,9 @@ let mut stream = Stream::new(&dev, buffers, Some(Duration::from_secs(1)))?;
 let (frame, meta) = stream.next_frame()?;
 ```
 
+New, and replacing raw ioctls: `m2m` drives hardware codecs, and
+`Device::{control, set_control, has_control}` take the controls in `control`.
+
 ## kodecs-v4l 0.2 -> 0.3
 
 `io::mmap::Stream` is `Stream<S>`, where `S` is `Stopped` (the default, which

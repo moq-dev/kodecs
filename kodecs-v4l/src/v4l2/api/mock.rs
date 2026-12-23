@@ -22,17 +22,65 @@ pub(crate) const IMAGE_LEN: u32 = 4000;
 /// fails instead of hanging.
 const MAX_FRAMES: u32 = 1_000_000;
 
-thread_local! {
-	/// The camera answering this thread's ioctls, if any.
-	static CAMERA: RefCell<Option<Rc<RefCell<State>>>> = const { RefCell::new(None) };
+/// A fake kernel for this thread's V4L2 calls.
+pub(crate) trait Driver {
+	fn ioctl(&self, request: vidioc::_IOC_TYPE, argp: *mut std::os::raw::c_void) -> io::Result<()>;
+
+	/// The buffer plane at `offset`, or `None` to map the file descriptor.
+	fn mmap(&self, _len: usize, _offset: libc::off_t) -> Option<*mut std::os::raw::c_void> {
+		None
+	}
+
+	/// Hears of each plane before it is unmapped.
+	fn munmap(&self, _start: *mut std::os::raw::c_void) {}
+
+	/// What `poll` reports, zero if the wait times out, or `None` to poll the file
+	/// descriptor.
+	fn poll(&self, _events: i16) -> Option<i16> {
+		None
+	}
 }
 
-/// Answers `request` from this thread's [`Camera`], or `None` without one.
-pub(super) fn call(request: vidioc::_IOC_TYPE, argp: *mut std::os::raw::c_void) -> Option<io::Result<()>> {
-	let state = CAMERA.with_borrow(Clone::clone)?;
-	let result = state.borrow_mut().ioctl(request, argp);
-	Some(result)
+thread_local! {
+	/// The driver answering this thread's calls, if any.
+	static DRIVER: RefCell<Option<Rc<dyn Driver>>> = const { RefCell::new(None) };
 }
+
+/// Has `driver` answer this thread's calls until the guard drops.
+pub(crate) fn install(driver: Rc<dyn Driver>) -> Installed {
+	let prior = DRIVER.replace(Some(driver));
+	assert!(prior.is_none(), "one driver per thread");
+	Installed
+}
+
+pub(crate) struct Installed;
+
+impl Drop for Installed {
+	fn drop(&mut self) {
+		DRIVER.set(None);
+	}
+}
+
+/// Each answers from this thread's driver, or `None` without one.
+pub(super) fn call(request: vidioc::_IOC_TYPE, argp: *mut std::os::raw::c_void) -> Option<io::Result<()>> {
+	Some(DRIVER.with_borrow(Clone::clone)?.ioctl(request, argp))
+}
+
+pub(super) fn mmap(len: usize, offset: libc::off_t) -> Option<*mut std::os::raw::c_void> {
+	DRIVER.with_borrow(Clone::clone)?.mmap(len, offset)
+}
+
+pub(super) fn munmap(start: *mut std::os::raw::c_void) {
+	if let Some(driver) = DRIVER.with_borrow(Clone::clone) {
+		driver.munmap(start);
+	}
+}
+
+pub(crate) fn poll(events: i16) -> Option<i16> {
+	DRIVER.with_borrow(Clone::clone)?.poll(events)
+}
+
+pub(crate) mod codec;
 
 /// A fake capture driver that answers every V4L2 ioctl on the thread that made
 /// it until it drops.
@@ -41,6 +89,13 @@ pub(super) fn call(request: vidioc::_IOC_TYPE, argp: *mut std::os::raw::c_void) 
 /// readable, so a frame is ready whenever a buffer is queued.
 pub(crate) struct Camera {
 	state: Rc<RefCell<State>>,
+	_installed: Installed,
+}
+
+impl Driver for RefCell<State> {
+	fn ioctl(&self, request: vidioc::_IOC_TYPE, argp: *mut std::os::raw::c_void) -> io::Result<()> {
+		self.borrow_mut().ioctl(request, argp)
+	}
 }
 
 struct State {
@@ -77,9 +132,10 @@ impl Camera {
 			format_flags: Some(0),
 			stuck: false,
 		}));
-		let prior = CAMERA.replace(Some(state.clone()));
-		assert!(prior.is_none(), "one camera per thread");
-		Self { state }
+		Self {
+			_installed: install(state.clone()),
+			state,
+		}
 	}
 
 	/// Opens the camera's node.
@@ -108,12 +164,6 @@ impl Camera {
 	/// Makes each later STREAMON fail with `EIO`, or succeed again.
 	pub(crate) fn stick(&self, stuck: bool) {
 		self.state.borrow_mut().stuck = stuck;
-	}
-}
-
-impl Drop for Camera {
-	fn drop(&mut self) {
-		CAMERA.set(None);
 	}
 }
 

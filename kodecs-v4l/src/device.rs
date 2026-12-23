@@ -9,6 +9,7 @@ use std::{io, mem};
 
 use crate::buffer;
 use crate::capability::Capabilities;
+use crate::control::{Control, Value};
 use crate::format::description::{self, Description};
 use crate::format::{Format, FourCC};
 use crate::frameinterval::{self, FrameIntervalEnum};
@@ -74,7 +75,7 @@ impl Device {
 		// reads and writes one, and for a capture type it fills `pix`.
 		unsafe {
 			let mut fmt: v4l2_format = mem::zeroed();
-			fmt.type_ = buffer::Type::VideoCapture as u32;
+			fmt.type_ = buffer::Type::Capture as u32;
 			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_G_FMT, (&raw mut fmt).cast())?;
 			Ok(fmt.fmt.pix.into())
 		}
@@ -91,7 +92,7 @@ impl Device {
 		// SAFETY: as in `format`, with S_FMT.
 		unsafe {
 			let mut fmt: v4l2_format = mem::zeroed();
-			fmt.type_ = buffer::Type::VideoCapture as u32;
+			fmt.type_ = buffer::Type::Capture as u32;
 			fmt.fmt.pix = (*format).into();
 			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_S_FMT, (&raw mut fmt).cast())?;
 			Ok(fmt.fmt.pix.into())
@@ -105,7 +106,7 @@ impl Device {
 		// and writes one, and for a capture type it fills `capture`.
 		unsafe {
 			let mut parm: v4l2_streamparm = mem::zeroed();
-			parm.type_ = buffer::Type::VideoCapture as u32;
+			parm.type_ = buffer::Type::Capture as u32;
 			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_G_PARM, (&raw mut parm).cast())?;
 			Ok(parm.parm.capture.into())
 		}
@@ -118,11 +119,76 @@ impl Device {
 		// union bytes past `capture`, which the kernel copies in too.
 		unsafe {
 			let mut parm: v4l2_streamparm = mem::zeroed();
-			parm.type_ = buffer::Type::VideoCapture as u32;
+			parm.type_ = buffer::Type::Capture as u32;
 			parm.parm.capture = (*params).into();
 			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_S_PARM, (&raw mut parm).cast())?;
 		}
 		self.params()
+	}
+
+	/// Whether the driver has `control`, and hasn't disabled it (`VIDIOC_QUERYCTRL`).
+	///
+	/// It may still refuse a value, or refuse any while busy.
+	pub fn has_control<T: Value>(&self, control: Control<T>) -> io::Result<bool> {
+		let mut query = v4l2_queryctrl {
+			id: control.id,
+			// SAFETY: `v4l2_queryctrl` is integers, valid as zeros.
+			..unsafe { mem::zeroed() }
+		};
+		// SAFETY: the fd is open while `self` lives, and QUERYCTRL reads and writes
+		// one `v4l2_queryctrl`.
+		match unsafe {
+			v4l2::ioctl(
+				self.handle.fd(),
+				v4l2::vidioc::VIDIOC_QUERYCTRL,
+				(&raw mut query).cast(),
+			)
+		} {
+			Ok(()) => Ok(query.flags & V4L2_CTRL_FLAG_DISABLED == 0),
+			// EINVAL without the control, or ENOTTY without any.
+			Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTTY)) => Ok(false),
+			Err(err) => Err(err),
+		}
+	}
+
+	/// Returns the value of `control` (`VIDIOC_G_CTRL`), failing with
+	/// [`io::ErrorKind::InvalidData`] on a menu entry this crate doesn't name.
+	pub fn control<T: Value>(&self, control: Control<T>) -> io::Result<T> {
+		let mut desc = v4l2_control {
+			id: control.id,
+			value: 0,
+		};
+		// SAFETY: the fd is open while `self` lives, and G_CTRL reads and writes one
+		// `v4l2_control`.
+		unsafe { v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_G_CTRL, (&raw mut desc).cast())? };
+		T::from_raw(desc.value).ok_or_else(|| {
+			io::Error::new(
+				io::ErrorKind::InvalidData,
+				format!("the driver set control {:#x} to unknown value {}", desc.id, desc.value),
+			)
+		})
+	}
+
+	/// Sets `control` to `value` (`VIDIOC_S_CTRL`).
+	///
+	/// A driver may take the closest value it supports rather than fail, which
+	/// [`control`](Self::control) then returns.
+	///
+	/// ```no_run
+	/// use kodecs_v4l::{control, Device};
+	///
+	/// let device = Device::new(11)?;
+	/// device.set_control(control::BITRATE, 3_000_000)?;
+	/// device.set_control(control::FORCE_KEY_FRAME, ())?;
+	/// # Ok::<(), std::io::Error>(())
+	/// ```
+	pub fn set_control<T: Value>(&self, control: Control<T>, value: T) -> io::Result<()> {
+		let mut desc = v4l2_control {
+			id: control.id,
+			value: value.into_raw(),
+		};
+		// SAFETY: as in `control`, with S_CTRL.
+		unsafe { v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_S_CTRL, (&raw mut desc).cast()) }
 	}
 
 	/// Lists the capture formats the device offers, in the
@@ -146,7 +212,7 @@ impl Device {
 	/// # Ok::<(), std::io::Error>(())
 	/// ```
 	pub fn formats(&self) -> impl FusedIterator<Item = io::Result<Description>> + '_ {
-		description::list(buffer::Type::VideoCapture, |desc| {
+		description::list(buffer::Type::Capture, |desc| {
 			// SAFETY: the fd is open while `self` lives, and ENUM_FMT reads and
 			// writes one `v4l2_fmtdesc`.
 			unsafe { v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_ENUM_FMT, (&raw mut *desc).cast()) }
@@ -246,13 +312,18 @@ impl Handle {
 	}
 
 	/// Waits until the file descriptor reports one of `events`, a `libc::POLL*`
-	/// mask such as `POLLIN`, or an error or hangup, returning whether it did so
-	/// by `deadline`; `None` waits forever.
+	/// mask such as `POLLIN`, or an error or hangup, returning all it reported, or
+	/// zero if nothing came by `deadline`; `None` waits forever.
 	///
 	/// A deadline already past still checks once. Neither an interrupting signal
 	/// nor `poll`'s longest wait ends this one early.
-	pub(crate) fn poll(&self, events: i16, deadline: Option<Instant>) -> io::Result<bool> {
+	pub(crate) fn poll(&self, events: i16, deadline: Option<Instant>) -> io::Result<i16> {
 		wait(deadline, Instant::now, |timeout| {
+			#[cfg(test)]
+			if let Some(revents) = v4l2::mock::poll(events) {
+				return Ok(revents);
+			}
+
 			let mut fds = [libc::pollfd {
 				fd: self.fd(),
 				events,
@@ -261,29 +332,30 @@ impl Handle {
 			// SAFETY: `fds` is one valid `pollfd`, and its length is the count passed.
 			match unsafe { libc::poll(fds.as_mut_ptr(), 1, timeout) } {
 				-1 => Err(io::Error::last_os_error()),
-				ready => Ok(ready != 0),
+				_ => Ok(fds[0].revents),
 			}
 		})
 	}
 }
 
 /// Calls `poll` with the milliseconds left until `deadline` by the clock `now`,
-/// or -1 without one, until it reports ready, fails, or the deadline passes.
+/// or -1 without one, until it reports events, fails, or the deadline passes,
+/// which returns zero.
 fn wait(
 	deadline: Option<Instant>,
 	now: impl Fn() -> Instant,
-	mut poll: impl FnMut(i32) -> io::Result<bool>,
-) -> io::Result<bool> {
+	mut poll: impl FnMut(i32) -> io::Result<i16>,
+) -> io::Result<i16> {
 	loop {
 		let timeout = deadline.map_or(-1, |deadline| poll_timeout(deadline.saturating_duration_since(now())));
 		match poll(timeout) {
-			Ok(true) => return Ok(true),
-			Ok(false) => {}
+			Ok(0) => {}
+			Ok(revents) => return Ok(revents),
 			Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
 			Err(err) => return Err(err),
 		}
 		if deadline.is_some_and(|deadline| now() >= deadline) {
-			return Ok(false);
+			return Ok(0);
 		}
 	}
 }
