@@ -148,8 +148,8 @@ Decided 2026-11-28 (maintainer, the second `/quest-plan`), replacing the rest of
   `x86inc.asm`, which adds a build-time tool and a `build.rs`; intrinsics only,
   which loses where LLVM spills registers: CABAC, 6-tap interpolation,
   deblocking, SATD). The spike measured `global_asm!` 6 to 16% faster than
-  intrinsics on luma 6-tap interpolation (verdict in the
-  [decoder epic's](/quest/m1/kodecs-h264/decoder/README.md) Plan).
+  intrinsics on luma 6-tap interpolation (measured in
+  [the spike](https://github.com/moq-dev/kodecs/pull/17)).
   Never `global_asm!`: its unmangled `.globl`
   names collide when a binary links two major versions
   ([#214](https://github.com/moq-dev/kodecs/issues/214)), while Rust mangles
@@ -186,7 +186,7 @@ Decided 2026-12-10 (maintainer, `/quest-plan` scope audit), superseding the
 benchmark decisions above and the earlier 2026-12-10 `#231` benchmark line:
 
 - ✅ Scope: keep H.264 bitstream syntax, the High-profile decoder, and decoder
-  speed optimizations ([decoder/speed.md](/quest/m2/kodecs-h264-decoder-speed.md));
+  speed optimizations ([decoder-speed.md](/quest/m2/kodecs-h264/decoder-speed.md));
   drop the software encoder (rejected: syntax-only; freezing the decoder
   without speed work; keeping the real-time or offline encoder). The
   encoder half is reversed below.
@@ -215,11 +215,18 @@ threads, with the same bytes at any thread count and one thread by default
 (rejected: slice threads; kernels only). Speed now matters more than when that line
 was written, because moq-video made this its default software encoder. The
 encoder comes before further
-[decoder speed work](/quest/m2/kodecs-h264-decoder-speed.md). Frame threading stays
+[decoder speed work](/quest/m2/kodecs-h264/decoder-speed.md). Frame threading stays
 out for both.
 
 The spike proved the approach. The harness (`kodecs-h264-harness`, with
 OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.
 The encoder keeps up with 1080p30 on two threads.
-What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md)'s API review. Verus stays
-frozen on the existing verified surface.
+The decoder's planned scope has landed, so what remains is
+[its speed](/quest/m2/kodecs-h264/decoder-speed.md). Verus stays frozen on the existing
+verified surface.
+
+Decided 2026-12-23 (maintainer, `/quest-back`): ✅ delete the decoder epic and its last
+step, an API review and a recommendation on replacing OpenH264 (rejected: keeping them as
+an `[S]` quest). moq-dev/moq decides what moq-video decodes with
+([moq#13290](https://github.com/moq-dev/moq/issues/13290)), and the
+[crate audit](/quest/m2/audit-crate.md) covers API reviews.

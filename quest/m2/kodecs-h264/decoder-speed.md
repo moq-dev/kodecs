@@ -22,7 +22,7 @@ keeps output bit-exact and every proof passing, and reports its effect.
   prefer safe SIMD where possible respecting the Verus freeze outside `mc.rs`
   and existing encoder/proof contracts, and drop AVX-512 and SVE2 from scope,
   superseding the 2026-11-28 `Kernels` line's AVX-512 and SVE2 targets in
-  [kodecs-h264/README.md](/quest/m1/kodecs-h264/README.md) (rejected: keeping
+  [kodecs-h264/README.md](/quest/m2/kodecs-h264/README.md) (rejected: keeping
   the earlier kernel-first order and AVX-512/SVE2 targets). Preserve bit-exact
   comparisons, separately landed measured steps, and the end goal.
 - Where the incumbents leave room, to check against profiles before relying on
@@ -189,7 +189,7 @@ keeps output bit-exact and every proof passing, and reports its effect.
      3–5%, mostly bounds checks on each of its vectors. At 20 and 40 Mb/s CABAC
      residuals still lead.
 - For any further kernel, prefer safe SIMD or vectorized Rust. Respect the
-  [Verus freeze](/quest/m1/kodecs-h264/README.md) outside `mc.rs`: do not add
+  [Verus freeze](/quest/m2/kodecs-h264/README.md) outside `mc.rs`: do not add
   new raw-pointer `unsafe` kernel call contracts outside `mc.rs`; value-level
   `#[target_feature]` intrinsics operating on arrays/slices (like
   `transform/simd.rs`) are allowed when tests force each variant and compare it
@@ -204,7 +204,7 @@ keeps output bit-exact and every proof passing, and reports its effect.
   macroblock ahead. Check the profile before changing the pipeline for
   lookahead. Motion vectors become available just before prediction and
   partial input must still retry at most one macroblock.
-- Recommended: no frame threading (see the [epic](/quest/m1/kodecs-h264/decoder/README.md)).
+- Recommended: no frame threading (see the [epic](/quest/m2/kodecs-h264/README.md)).
   Slice threading only if real live streams carry multiple slices, which
   low-latency encoders often do.
 

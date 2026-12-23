@@ -33,7 +33,7 @@ In-flight work recorded (not modified here):
 - Finish the paired benchmarks every night ([moq-dev/kodecs#177](https://github.com/moq-dev/kodecs/pull/177)) and [moq-dev/kodecs#419](https://github.com/moq-dev/kodecs/issues/419): fitting the 415-case paired Nightly benchmark suite inside the 60-minute budget and letting `swole sim` run on H.264 decode benchmarks.
 - Stage conformance vectors inside the workspace ([moq-dev/kodecs#337](https://github.com/moq-dev/kodecs/pull/337)) and [moq-dev/kodecs#365](https://github.com/moq-dev/kodecs/issues/365): bumping `swole` past 0.2.0 (picking up closed [kixel-ai/swole#378](https://github.com/kixel-ai/swole/issues/378) and [kixel-ai/swole#381](https://github.com/kixel-ai/swole/issues/381)) and sandboxing harness tests.
 - [Align kodecs with MoQ's Rust 1.100 build toolchain](/quest/m2/rust-toolchain.md): waiting on `moq-dev/moq` to align `rust-toolchain.toml` (1.98.1) with `nix/verus.nix` (1.100.1).
-- [Speed up the H.264 decoder](/quest/m2/kodecs-h264-decoder-speed.md) ([moq-dev/kodecs#418](https://github.com/moq-dev/kodecs/pull/418)): active decoder perf work.
+- [Speed up the H.264 decoder](/quest/m2/kodecs-h264/decoder-speed.md) ([moq-dev/kodecs#418](https://github.com/moq-dev/kodecs/pull/418)): active decoder perf work.
 
 Follow-up filed:
 
