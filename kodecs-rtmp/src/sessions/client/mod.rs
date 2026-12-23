@@ -21,9 +21,7 @@ use crate::amf0::{Amf0Value, Properties, Value, Values};
 use crate::chunk_io::ChunkDeserializer;
 use crate::chunk_io::Packet;
 use crate::messages::{Amf0Message, MessagePayload, RtmpMessage, UserControlEvent};
-use crate::sessions::capabilities::{
-	FOURCC_CAN_DECODE, FOURCC_CAN_FORWARD, exact_u32, parse_caps_ex, parse_fourcc_info_map, parse_fourcc_list,
-};
+use crate::sessions::capabilities::exact_u32;
 use crate::sessions::{CodecError, StreamMetadata};
 use crate::time::RtmpTimestamp;
 use bytes::Bytes;
@@ -753,21 +751,7 @@ impl ClientSessionAny {
 				if let Some(tx) = tx {
 					s.state.pending_connect_transactions.remove(&tx);
 				}
-				let (caps_ex, video_fourccs, audio_fourccs) =
-					object.get_object_properties().map_or((0, None, None), |properties| {
-						let advertised = |name| {
-							properties
-								.get(name)
-								.filter(|value| !matches!(value, Value::Null | Value::Undefined))
-						};
-						let accepted = FOURCC_CAN_DECODE | FOURCC_CAN_FORWARD;
-						let video = advertised("videoFourCcInfoMap")
-							.map(|value| parse_fourcc_info_map(value, accepted))
-							.or_else(|| advertised("fourCcList").map(parse_fourcc_list));
-						let audio =
-							advertised("audioFourCcInfoMap").map(|value| parse_fourcc_info_map(value, accepted));
-						(parse_caps_ex(properties), video, audio)
-					});
+				let connected = crate::client::Connected::parse(object);
 
 				// A window already announced for the server's bandwidth limit stands.
 				let window_packet = match s.connection.announced_window() {
@@ -779,9 +763,9 @@ impl ClientSessionAny {
 					)?),
 				};
 				let event = ClientSessionEvent::ConnectionRequestAccepted {
-					caps_ex,
-					video_fourccs,
-					audio_fourccs,
+					caps_ex: connected.caps_ex,
+					video_fourccs: connected.video_fourccs,
+					audio_fourccs: connected.audio_fourccs,
 				};
 
 				let chunk_size_packet = s
@@ -979,7 +963,7 @@ fn end_stream<S: ClientState>(
 }
 
 /// Whether `data` is `onPlayStatus({code: "NetStream.Play.Complete", ...})`.
-fn is_play_complete_status(mut data: Values<'_>) -> bool {
+pub(crate) fn is_play_complete_status(mut data: Values<'_>) -> bool {
 	matches!(
 		(data.next(), data.next()),
 		(Some(Value::Utf8String("onPlayStatus")), Some(Value::Object(properties)))
@@ -988,7 +972,7 @@ fn is_play_complete_status(mut data: Values<'_>) -> bool {
 }
 
 /// The `code` and `description` of the status object an `_error` carries, empty when absent.
-fn status_code_and_description(mut arguments: Values<'_>) -> (String, String) {
+pub(crate) fn status_code_and_description(mut arguments: Values<'_>) -> (String, String) {
 	let Some(Value::Object(properties)) = arguments.next() else {
 		return Default::default();
 	};
@@ -999,7 +983,7 @@ fn status_code_and_description(mut arguments: Values<'_>) -> (String, String) {
 }
 
 /// A status object's string field, empty when absent.
-fn status_field(properties: Properties<'_>, name: &str) -> String {
+pub(crate) fn status_field(properties: Properties<'_>, name: &str) -> String {
 	match properties.get(name) {
 		Some(Value::Utf8String(value)) => value.to_owned(),
 		_ => String::new(),

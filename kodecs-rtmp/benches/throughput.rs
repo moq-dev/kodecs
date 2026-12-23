@@ -8,9 +8,9 @@ use std::fmt;
 use std::time::Duration;
 
 use bytes::Bytes;
-use kodecs_rtmp::Server;
 use kodecs_rtmp::amf0::Amf0Value;
 use kodecs_rtmp::chunk_io::{ChunkSerializer, Packet};
+use kodecs_rtmp::client;
 use kodecs_rtmp::handshake::{Handshake, HandshakeStep, PeerType};
 use kodecs_rtmp::messages::{MessagePayload, RtmpMessage};
 use kodecs_rtmp::server::{Config, Message, Player, Publisher as ServerPublisher, Request, Step};
@@ -19,6 +19,7 @@ use kodecs_rtmp::sessions::{
 	ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
 };
 use kodecs_rtmp::time::RtmpTimestamp;
+use kodecs_rtmp::{Client, Server};
 use swole::bench;
 
 /// Video frame sizes: a small delta frame, a typical keyframe, and a large one.
@@ -336,6 +337,94 @@ fn rtmp_server_send(input: &mut Playing) -> usize {
 	player.send_video(input.frame.clone(), RtmpTimestamp::new(33)).unwrap();
 	let length = player.io().outgoing().len();
 	player.io().sent(length);
+	length
+}
+
+/// A client's role once a server accepted its request, and the serializer that server sends with.
+fn accepted<R: client::Role>(mut client: Client<R>, code: &str) -> (ChunkSerializer, R) {
+	let (_, mut bytes) = Handshake::with_seed(PeerType::Server, 1).generate_outbound_p0_and_p1();
+	// Nothing checks S2.
+	bytes.extend([0; 1536]);
+	let time = RtmpTimestamp::new(0);
+	let mut serializer = ChunkSerializer::new();
+	bytes.extend(serializer.set_max_chunk_size(4096, time).unwrap().bytes);
+	let status = Amf0Value::Object([("code".to_owned(), Amf0Value::Utf8String(code.into()))].into());
+	for (name, transaction_id, argument) in [
+		("_result", 1.0, Amf0Value::Null),
+		("_result", 2.0, Amf0Value::Number(1.0)),
+		("onStatus", 0.0, status),
+	] {
+		let command = RtmpMessage::Amf0Command {
+			command_name: name.into(),
+			transaction_id,
+			command_object: Amf0Value::Null,
+			additional_arguments: vec![argument],
+		};
+		let payload = command.into_message_payload(time, 1).unwrap();
+		bytes.extend(serializer.serialize(&payload, false, false).unwrap().bytes);
+	}
+	let io = client.io();
+	io.sent(io.outgoing().len());
+	io.read(&bytes).unwrap();
+	match client.poll_ready(Duration::ZERO) {
+		client::Step::Ready(role) => (serializer, role),
+		client::Step::Pending(_) => panic!("the server accepted nothing"),
+		client::Step::Refused { refusal, .. } => panic!("{refusal}"),
+		client::Step::Failed { error, .. } => panic!("the connection failed: {error}"),
+	}
+}
+
+/// A playing client and one frame its server sent, as [`Receiver`] holds a server's.
+struct ClientReceiver {
+	player: client::Player,
+	bytes: Vec<u8>,
+}
+
+fn client_receiver(length: usize) -> ClientReceiver {
+	let client = Client::play(client::Config::default(), "live", "stream", [0; 32]);
+	let (mut serializer, mut player) = accepted(client, "NetStream.Play.Start");
+	assert_eq!(player.poll_message(Duration::ZERO).unwrap(), None);
+	ClientReceiver {
+		player,
+		bytes: serializer.serialize(&video(length, 33), true, false).unwrap().bytes,
+	}
+}
+
+#[bench(args = FRAMES, setup = client_receiver, bytes = |length| length)]
+fn rtmp_client_receive(input: &mut ClientReceiver) -> Option<client::Message> {
+	let now = Duration::from_millis(33);
+	let io = input.player.io();
+	io.sent(io.outgoing().len());
+	io.read(&input.bytes).unwrap();
+	let message = input.player.poll_message(now).unwrap();
+	assert!(matches!(message, Some(client::Message::Video { .. })));
+	assert!(input.player.poll_message(now).unwrap().is_none());
+	message
+}
+
+/// A publishing client and the frame it sends.
+struct ClientSender {
+	publisher: client::Publisher,
+	frame: Bytes,
+}
+
+fn client_sender(length: usize) -> ClientSender {
+	let client = Client::publish(client::Config::default(), "live", "stream", [0; 32]);
+	ClientSender {
+		publisher: accepted(client, "NetStream.Publish.Start").1,
+		frame: Bytes::from(vec![0x17; length]),
+	}
+}
+
+/// The send path of [`rtmp_session_publish`] through the role-based client.
+#[bench(args = FRAMES, setup = client_sender, bytes = |length| length)]
+fn rtmp_client_send(input: &mut ClientSender) -> usize {
+	let publisher = &mut input.publisher;
+	publisher
+		.send_video(input.frame.clone(), RtmpTimestamp::new(33))
+		.unwrap();
+	let length = publisher.io().outgoing().len();
+	publisher.io().sent(length);
 	length
 }
 

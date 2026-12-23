@@ -10,8 +10,8 @@ use crate::sessions::{
 use proptest::prelude::*;
 use std::collections::VecDeque;
 
-const NOW: Duration = Duration::from_millis(1234);
-const SEED: [u8; 32] = [7; 32];
+pub(crate) const NOW: Duration = Duration::from_millis(1234);
+pub(crate) const SEED: [u8; 32] = [7; 32];
 
 /// The client's C0, C1, and C2. Nothing checks C2, so any 1536 bytes complete the handshake.
 fn greeting() -> Vec<u8> {
@@ -161,16 +161,16 @@ fn encode(ops: &[Op]) -> Vec<u8> {
 }
 
 /// The server's bytes as its client decodes them.
-struct Replies {
+pub(crate) struct Replies {
 	decoder: ChunkDeserializer,
 	/// Every message but acknowledgements, with its timestamp and stream.
-	messages: Vec<(u32, u32, RtmpMessage)>,
+	pub(crate) messages: Vec<(u32, u32, RtmpMessage)>,
 	/// Acknowledgements report the bytes received, so they follow the reads.
-	acks: Vec<u32>,
+	pub(crate) acks: Vec<u32>,
 }
 
 impl Replies {
-	fn new() -> Self {
+	pub(crate) fn new() -> Self {
 		Self {
 			decoder: ChunkDeserializer::new(),
 			messages: Vec::new(),
@@ -178,7 +178,7 @@ impl Replies {
 		}
 	}
 
-	fn receive(&mut self, bytes: &[u8]) {
+	pub(crate) fn receive(&mut self, bytes: &[u8]) {
 		self.decoder.push(bytes).unwrap();
 		while let Some(payload) = self.decoder.get_next_message(&[]).expect("replies decode") {
 			let message = payload.decode_for_test().expect("replies decode");
@@ -196,7 +196,7 @@ impl Replies {
 	}
 
 	/// The status codes sent.
-	fn codes(&self) -> Vec<&str> {
+	pub(crate) fn codes(&self) -> Vec<&str> {
 		self.messages
 			.iter()
 			.filter_map(|(_, _, message)| match message {
@@ -242,7 +242,7 @@ struct Outcome {
 	seen: Vec<Seen>,
 }
 
-const FRAME: Bytes = Bytes::from_static(&[0x27; 5000]);
+pub(crate) const FRAME: Bytes = Bytes::from_static(&[0x27; 5000]);
 
 /// Drives the new types over `reads`, answering a request at once.
 fn drive<'a>(reads: impl Iterator<Item = &'a [u8]>, answer: Answer) -> Outcome {
@@ -524,7 +524,7 @@ fn drive_old(input: &[u8], answer: Answer) -> Outcome {
 }
 
 /// Splits `input` into reads of the lengths given, repeating them.
-fn reads<'a>(mut input: &'a [u8], lengths: &'a [usize]) -> impl Iterator<Item = &'a [u8]> {
+pub(crate) fn reads<'a>(mut input: &'a [u8], lengths: &'a [usize]) -> impl Iterator<Item = &'a [u8]> {
 	let mut lengths = lengths.iter().cycle();
 	std::iter::from_fn(move || {
 		let (read, rest) = input.split_at(input.len().min(*lengths.next()?));
@@ -613,7 +613,7 @@ const PLAY: [Op; 3] = [
 ];
 
 /// Drops what is queued, returning it.
-fn flush(io: &mut Io) -> Vec<u8> {
+pub(crate) fn flush(io: &mut Io) -> Vec<u8> {
 	let bytes = io.outgoing().to_vec();
 	io.sent(bytes.len());
 	bytes

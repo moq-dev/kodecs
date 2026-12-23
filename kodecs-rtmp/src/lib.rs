@@ -1,8 +1,9 @@
-//! Networking-agnostic RTMP: a [`Server`], the handshake, the chunk/message codec, AMF0, and
+//! Networking-agnostic RTMP: a [`Client`] and a [`Server`], the handshake, the chunk/message codec, AMF0, and
 //! the high-level [`sessions::ServerSession`]/[`sessions::ClientSession`] state machines.
 //!
 //! Serve with [`Server`]: it answers the handshake and hands each client's one publish or
 //! play to a role with only the calls that make sense there. [`server`] shows the loop.
+//! Publish to or play from another server with [`Client`], which [`client`] shows.
 //!
 //! Feed the sessions the bytes read from a socket and write back the bytes they return. The
 //! server session hands back audio, video, and type-18 script data payloads on the
@@ -56,6 +57,7 @@
 pub mod amf0;
 
 pub mod chunk_io;
+pub mod client;
 mod error;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
@@ -66,6 +68,7 @@ pub mod server;
 pub mod sessions;
 pub mod time;
 
+pub use client::Client;
 pub use error::Error;
 pub use io::Io;
 pub use server::Server;
@@ -82,6 +85,10 @@ fn sessions_stay_send_sync_and_unwind_safe() {
 	check::<sessions::ClientSessionAny>();
 	check::<sessions::ServerSessionConfig>();
 	check::<sessions::ClientSessionConfig>();
+	check::<Client<client::Publisher>>();
+	check::<Client<client::Player>>();
+	check::<client::Publisher>();
+	check::<client::Player>();
 	check::<Server>();
 	check::<server::Request>();
 	check::<server::Publisher>();

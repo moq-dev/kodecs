@@ -2,7 +2,6 @@ use super::{Config, Connect, Message, PlayOptions, PlayStart};
 use crate::amf0::{Amf0Value, Value, Values};
 use crate::messages::{Amf0Message, MessagePayload, PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
 use crate::sessions::capabilities::exact_u32;
-use crate::sessions::connection::CommonControl;
 use crate::sessions::server::{create_error_packet, create_status_object};
 use crate::sessions::{CodecError, PublishMode};
 use crate::time::RtmpTimestamp;
@@ -125,32 +124,21 @@ impl Session {
 				false,
 			)?,
 			connection.send(
-				command("onBWDone", 0.0, Amf0Value::Null, vec![Amf0Value::Number(BW_DONE)]),
+				RtmpMessage::command("onBWDone", 0.0, Amf0Value::Null, vec![Amf0Value::Number(BW_DONE)]),
 				zero,
 				0,
 				true,
 				false,
 			)?,
 		];
-		setup.iter().try_for_each(|packet| self.io.reply(packet))
-	}
-
-	/// Queues a message the client waits for.
-	pub(super) fn reply(
-		&mut self,
-		message: RtmpMessage,
-		timestamp: RtmpTimestamp,
-		stream_id: u32,
-	) -> Result<(), Error> {
-		let packet = self.io.connection.send(message, timestamp, stream_id, false, false)?;
-		self.io.reply(&packet)
+		setup.iter().try_for_each(|packet| self.io.queue_reply(packet))
 	}
 
 	/// Queues an `onStatus` on the stream.
 	pub(super) fn status(&mut self, code: &str, description: &str, timestamp: RtmpTimestamp) -> Result<(), Error> {
 		let status = Amf0Value::Object(create_status_object("status", code, description));
-		self.reply(
-			command("onStatus", 0.0, Amf0Value::Null, vec![status]),
+		self.io.reply(
+			RtmpMessage::command("onStatus", 0.0, Amf0Value::Null, vec![status]),
 			timestamp,
 			STREAM,
 		)
@@ -162,7 +150,7 @@ impl Session {
 		if !self.closed {
 			let timestamp = RtmpTimestamp::from_elapsed(now);
 			let packet = create_error_packet(&mut self.io.connection, code, description, 0.0, STREAM, timestamp)?;
-			self.io.reply(&packet)?;
+			self.io.queue_reply(&packet)?;
 			self.io.end();
 		}
 		Ok(self.io)
@@ -201,17 +189,12 @@ impl Session {
 				timestamp,
 			);
 		}
-		let message = payload.to_rtmp_message().map_err(CodecError::from)?;
-		let message = match self.io.connection.handle_common(message, timestamp)? {
-			CommonControl::Handled(Some(packet)) => {
-				self.io.reply(&packet)?;
-				return Ok(None);
-			}
-			CommonControl::Unhandled(RtmpMessage::AudioData { data }) => Message::Audio {
+		let message = match self.io.control(&payload, timestamp)? {
+			Some(RtmpMessage::AudioData { data }) => Message::Audio {
 				data,
 				timestamp: payload.timestamp,
 			},
-			CommonControl::Unhandled(RtmpMessage::VideoData { data }) => Message::Video {
+			Some(RtmpMessage::VideoData { data }) => Message::Video {
 				data,
 				timestamp: payload.timestamp,
 			},
@@ -256,13 +239,13 @@ impl Session {
 		let mut status = create_status_object("status", "NetConnection.Connect.Success", &description);
 		status.insert("objectEncoding".to_owned(), Amf0Value::Number(connect.object_encoding));
 		self.state = State::Connected(connect);
-		let result = command(
+		let result = RtmpMessage::command(
 			"_result",
 			transaction_id,
 			Amf0Value::Object(properties),
 			vec![Amf0Value::Object(status)],
 		);
-		self.reply(result, timestamp, 0)
+		self.io.reply(result, timestamp, 0)
 	}
 
 	fn create_stream(&mut self, create: Command<'_>, timestamp: RtmpTimestamp) -> Result<(), Error> {
@@ -271,8 +254,8 @@ impl Session {
 				self.state = State::Created(connect);
 				let id = vec![Amf0Value::Number(f64::from(STREAM))];
 				// Flash clients read the result only on stream 0.
-				self.reply(
-					command("_result", create.transaction_id, Amf0Value::Null, id),
+				self.io.reply(
+					RtmpMessage::command("_result", create.transaction_id, Amf0Value::Null, id),
 					timestamp,
 					0,
 				)
@@ -377,7 +360,7 @@ impl Session {
 	) -> Result<(), Error> {
 		let connection = &mut self.io.connection;
 		let packet = create_error_packet(connection, code, description, transaction_id, stream_id, timestamp)?;
-		self.io.reply(&packet)
+		self.io.queue_reply(&packet)
 	}
 }
 
@@ -406,14 +389,5 @@ impl PlayOptions {
 			},
 			reset: matches!(arguments.next(), Some(Value::Boolean(true))),
 		}
-	}
-}
-
-fn command(name: &str, transaction_id: f64, object: Amf0Value, arguments: Vec<Amf0Value>) -> RtmpMessage {
-	RtmpMessage::Amf0Command {
-		command_name: name.to_owned(),
-		transaction_id,
-		command_object: object,
-		additional_arguments: arguments,
 	}
 }

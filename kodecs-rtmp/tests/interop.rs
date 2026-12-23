@@ -1,5 +1,5 @@
 //! Live interop with FFmpeg over loopback TCP: a [`Server`] and a [`ServerSession`] receiving from `ffmpeg -f flv`
-//! and serving `ffmpeg -i`, and a [`ClientSession`] publishing to and playing from
+//! and serving `ffmpeg -i`, and a [`Client`] and a [`ClientSession`] publishing to and playing from
 //! `ffmpeg -listen 1`. They cover Enhanced RTMP (HEVC behind an `hvc1` FourCC), frames that span
 //! many chunks, timestamps past the 24-bit field that need the extended one, and rejections.
 //!
@@ -21,7 +21,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use kodecs_rtmp::Server;
+use kodecs_rtmp::client::{self, Role};
 use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, HandshakeStep, PeerType};
 use kodecs_rtmp::server::{Config, Connect, Message, Request, Step};
 use kodecs_rtmp::sessions::{
@@ -29,6 +29,7 @@ use kodecs_rtmp::sessions::{
 	ServerSession, ServerSessionAny, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
 };
 use kodecs_rtmp::time::RtmpTimestamp;
+use kodecs_rtmp::{Client, Server};
 
 /// How long any one peer may take; a hung one fails the test rather than the job.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -753,7 +754,7 @@ struct Played {
 }
 
 /// Connect a [`ClientSession`] to `port` and publish `tags`, or play when there are none.
-fn client(port: u16, tags: &[Tag]) -> Played {
+fn run_session(port: u16, tags: &[Tag]) -> Played {
 	let start = Instant::now();
 	let mut stream = connect(port);
 	let mut played = Played::default();
@@ -846,7 +847,7 @@ fn client_publishes_to_an_ffmpeg_listener() {
 	let port = free_port();
 	let url = format!("rtmp://127.0.0.1:{port}/live/stream");
 	let listener = Ffmpeg::spawn(&["-listen", "1", "-i", &url, "-c", "copy", "-f", "flv", path(&received)]);
-	let played = client(port, &sent);
+	let played = run_session(port, &sent);
 	assert!(listener.wait(), "ffmpeg failed to receive");
 
 	assert!(played.events.contains(&ClientSessionEvent::PublishRequestAccepted));
@@ -877,7 +878,7 @@ fn client_plays_from_an_ffmpeg_listener() {
 		"flv",
 		&url,
 	]);
-	let played = client(port, &[]);
+	let played = run_session(port, &[]);
 	assert!(server.wait(), "ffmpeg failed to serve");
 
 	assert!(played.events.contains(&ClientSessionEvent::PlaybackRequestAccepted));
@@ -885,6 +886,108 @@ fn client_plays_from_an_ffmpeg_listener() {
 	let frames = video(&played.media);
 	assert_eq!(frames.len(), video(&sent).len(), "every video frame played");
 	for (received, sent) in frames.iter().zip(video(&sent)) {
+		assert_eq!(received.data, sent.data);
+	}
+}
+
+/// Connects a [`Client`] to `port`, passing `ask` its configuration, until the server accepts.
+fn dial<R: Role>(port: u16, start: Instant, ask: impl FnOnce(client::Config) -> Client<R>) -> (TcpStream, R) {
+	let mut stream = connect(port);
+	let mut config = client::Config::default();
+	config.tc_url = Some(format!("rtmp://127.0.0.1:{port}/live"));
+	let mut client = ask(config);
+	loop {
+		client = match client.poll_ready(start.elapsed()) {
+			client::Step::Pending(client) => client,
+			client::Step::Ready(role) => return (stream, role),
+			client::Step::Refused { refusal, .. } => panic!("{refusal}"),
+			client::Step::Failed { error, .. } => panic!("the connection failed: {error}"),
+		};
+		assert!(exchange(client.io(), &mut stream), "the server left without an answer");
+	}
+}
+
+/// A [`Client`] publishes H.264 with extended timestamps, and Enhanced RTMP HEVC, to
+/// `ffmpeg -listen 1`, which writes what it receives to a file.
+#[test]
+#[ignore = "requires ffmpeg"]
+fn a_client_publishes_to_an_ffmpeg_listener() {
+	let dir = scratch("dials-publisher");
+	for encoder in ["libx264", "libx265"] {
+		let mut sent = tags(&source(&dir, encoder));
+		if encoder == "libx264" {
+			sent = extended(sent);
+		}
+		let received = dir.join(format!("received-{encoder}.flv"));
+		let port = free_port();
+		let url = format!("rtmp://127.0.0.1:{port}/live/stream");
+		let listener = Ffmpeg::spawn(&["-listen", "1", "-i", &url, "-c", "copy", "-f", "flv", path(&received)]);
+		let start = Instant::now();
+		let (mut stream, mut publisher) = dial(port, start, |config| {
+			Client::publish(config, "live", "stream", rand::random())
+		});
+		for tag in &sent {
+			let timestamp = RtmpTimestamp::new(tag.timestamp);
+			match tag.kind {
+				FLV_VIDEO => publisher.send_video(tag.data.clone(), timestamp),
+				_ => publisher.send_audio(tag.data.clone(), timestamp),
+			}
+			.unwrap();
+			flush(publisher.io(), &mut stream);
+		}
+		assert_eq!(publisher.poll_status(start.elapsed()).unwrap(), None);
+		flush(&mut publisher.finish(start.elapsed()).unwrap(), &mut stream);
+		finish(stream);
+		assert!(listener.wait(), "ffmpeg failed to receive");
+
+		let received = tags(&received);
+		assert_eq!(video(&received).len(), video(&sent).len(), "every video frame arrived");
+		for (received, sent) in video(&received).iter().zip(video(&sent)) {
+			// FFmpeg writes the Enhanced RTMP metadata packet, type 4, anew.
+			assert!(sent.data[0] & 0x8f == 0x84 || received.data == sent.data);
+		}
+	}
+}
+
+/// A [`Client`] plays every frame of an FLV file from `ffmpeg -listen 1`.
+#[test]
+#[ignore = "requires ffmpeg"]
+fn a_client_plays_from_an_ffmpeg_listener() {
+	let dir = scratch("dials-player");
+	let source = source(&dir, "libx264");
+	let port = free_port();
+	let url = format!("rtmp://127.0.0.1:{port}/live/stream");
+	let input = ["-re", "-i", path(&source), "-c", "copy", "-listen", "1", "-f", "flv"];
+	let server = Ffmpeg::spawn(&[&input[..], &[&url]].concat());
+	let start = Instant::now();
+	let (mut stream, mut player) = dial(port, start, |config| {
+		Client::play(config, "live", "stream", rand::random())
+	});
+	let mut media = Vec::new();
+	'connection: loop {
+		while let Some(message) = player.poll_message(start.elapsed()).unwrap() {
+			let (kind, data, timestamp) = match message {
+				client::Message::Video { data, timestamp } => (FLV_VIDEO, data, timestamp),
+				client::Message::Audio { data, timestamp } => (FLV_AUDIO, data, timestamp),
+				client::Message::End => break 'connection,
+				_ => continue,
+			};
+			media.push(Tag {
+				kind,
+				timestamp: timestamp.value,
+				data,
+			});
+		}
+		if !exchange(player.io(), &mut stream) {
+			break;
+		}
+	}
+	drop(stream);
+	assert!(server.wait(), "ffmpeg failed to serve");
+
+	let sent = tags(&source);
+	assert_eq!(video(&media).len(), video(&sent).len(), "every video frame played");
+	for (received, sent) in video(&media).iter().zip(video(&sent)) {
 		assert_eq!(received.data, sent.data);
 	}
 }

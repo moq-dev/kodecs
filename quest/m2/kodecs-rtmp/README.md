@@ -24,12 +24,29 @@ them again in 358 lines (`rs/moq-rtmp/src/session.rs`).
 
 Decided 2026-12-22 (maintainer, `/quest-plan`): ✅ hand off by role (rejected: one
 session type per side with run-time state errors; keeping the typestates).
-`kodecs_rtmp::server` has the server's shape.
+`kodecs_rtmp::server` and `kodecs_rtmp::client` have the shapes.
 
-The client adds its types beside the old. Once it lands, build moq-rtmp on them
-with an untracked patch, fix what does not fit, then delete the old ones here in one
-`!` release.
+Both sit beside the old sessions. Build moq-rtmp on them with an untracked patch, fix what
+does not fit, then delete the old ones here in one `!` release.
 
+What moq-rtmp's `dial.rs` meets in the client:
+
+- `Client::publish` and `Client::play` name the stream key at the start, so moq-rtmp's
+  `Client::connect` can no longer finish `connect` before `publish`, `pull`, or `forward`
+  names it. Dial there, and start the RTMP client in those three.
+- `Step::Refused` and `Error::Status` already count a failure code sent at a lesser level, so
+  its `is_status_failure` goes. `NetStream.Play.Stop` is still its to act on.
+- `onMetaData` arrives undecoded as `Message::Data`, as from the server. Read both with its
+  `metadata::parse`, and delete `Rates::of` and this crate's `StreamMetadata`.
+- `Step::Ready` can come before `NetStream.Play.Start`, from a server that sends data or
+  media first. `await_event`'s handling of early descriptions goes.
+- Two of its tests ping with `send_ping_request`, which the new types do not have.
+
+Here:
+
+- The new types borrow status and capability helpers from `sessions::client`,
+  `sessions::server`, `sessions::capabilities`, and `sessions::connection`. Move those
+  out before deleting `sessions`.
 - Make `chunk_io`, `messages`, and `handshake` private. moq-rtmp's tests build raw
   messages with them. Most of those cases test behavior this crate now owns, so move
   them here, and let the rest use the client role. Keep `amf0` and `time` public.

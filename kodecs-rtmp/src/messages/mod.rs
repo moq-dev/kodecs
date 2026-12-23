@@ -150,6 +150,21 @@ pub enum RtmpMessage {
 }
 
 impl RtmpMessage {
+	/// An AMF0 command.
+	pub(crate) fn command(
+		name: &str,
+		transaction_id: f64,
+		object: Amf0Value,
+		arguments: Vec<Amf0Value>,
+	) -> RtmpMessage {
+		RtmpMessage::Amf0Command {
+			command_name: name.to_owned(),
+			transaction_id,
+			command_object: object,
+			additional_arguments: arguments,
+		}
+	}
+
 	/// Serialize this message into a payload on `message_stream_id` at `timestamp`.
 	pub fn into_message_payload(
 		self,

@@ -1,9 +1,9 @@
 use crate::Error;
 use crate::chunk_io::Packet;
 use crate::handshake::{Handshake, HandshakeError, HandshakeInProgress, HandshakeStep, PeerType};
-use crate::messages::MessagePayload;
+use crate::messages::{MessagePayload, RtmpMessage};
 use crate::sessions::CodecError;
-use crate::sessions::connection::Connection;
+use crate::sessions::connection::{CommonControl, Connection};
 use crate::time::RtmpTimestamp;
 use bytes::{Buf, BytesMut};
 use std::time::Duration;
@@ -43,8 +43,21 @@ enum Handshaking {
 impl Io {
 	/// The server's side of a new connection.
 	pub(crate) fn server(seed: [u8; 32]) -> Self {
+		let handshake = Handshake::from_seed(PeerType::Server, seed);
+		Self::new(Handshaking::Initial(handshake))
+	}
+
+	/// The client's side of a new connection, which opens the handshake.
+	pub(crate) fn client(seed: [u8; 32]) -> Self {
+		let (handshake, opening) = Handshake::from_seed(PeerType::Client, seed).generate_outbound_p0_and_p1();
+		let mut io = Self::new(Handshaking::InProgress(HandshakeInProgress::WaitingForP0(handshake)));
+		io.queue(&opening);
+		io
+	}
+
+	fn new(handshake: Handshaking) -> Self {
 		Self {
-			handshake: Some(Handshaking::Initial(Handshake::from_seed(PeerType::Server, seed))),
+			handshake: Some(handshake),
 			greeting: Vec::new(),
 			connection: Connection::default(),
 			outgoing: BytesMut::new(),
@@ -164,8 +177,37 @@ impl Io {
 		Ok(message)
 	}
 
-	/// Queues a reply or another message the connection's progress depends on.
-	pub(crate) fn reply(&mut self, packet: &Packet) -> Result<(), Error> {
+	/// Applies a control message, queueing any answer, or returns the message it otherwise is.
+	/// Fails on AMF0, which [`MessagePayload::amf0`] reads.
+	pub(crate) fn control(
+		&mut self,
+		payload: &MessagePayload,
+		timestamp: RtmpTimestamp,
+	) -> Result<Option<RtmpMessage>, Error> {
+		let message = payload.to_rtmp_message().map_err(CodecError::from)?;
+		match self.connection.handle_common(message, timestamp)? {
+			CommonControl::Unhandled(message) => return Ok(Some(message)),
+			CommonControl::Handled(Some(answer)) => self.queue_reply(&answer)?,
+			CommonControl::Handled(None)
+			| CommonControl::Acknowledgement { .. }
+			| CommonControl::PingResponse { .. } => {}
+		}
+		Ok(None)
+	}
+
+	/// Queues a message the peer waits for.
+	pub(crate) fn reply(
+		&mut self,
+		message: RtmpMessage,
+		timestamp: RtmpTimestamp,
+		stream_id: u32,
+	) -> Result<(), Error> {
+		let packet = self.connection.send(message, timestamp, stream_id, false, false)?;
+		self.queue_reply(&packet)
+	}
+
+	/// Queues a reply or another packet the connection's progress depends on.
+	pub(crate) fn queue_reply(&mut self, packet: &Packet) -> Result<(), Error> {
 		if self.ended {
 			return Err(Error::Ended);
 		}

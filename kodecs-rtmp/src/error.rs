@@ -26,6 +26,23 @@ pub enum Error {
 	#[error("the client sent a second connect")]
 	RepeatedConnect,
 
+	/// The server answered `createStream` without the number of the stream it created.
+	#[error("the server's createStream result named no stream")]
+	NoStreamId,
+
+	/// The server sent an `onStatus` without a status code.
+	#[error("the server's onStatus had no code")]
+	NoStatusCode,
+
+	/// The server reported that the publish or playback it had accepted failed.
+	#[error("the server ended the stream: {code}: {description}")]
+	Status {
+		/// The status code, such as `NetStream.Publish.Denied`, or empty when it gave none.
+		code: String,
+		/// The human-readable reason, or empty when it gave none.
+		description: String,
+	},
+
 	/// A message to send exceeds RTMP's 24-bit length.
 	#[error("a {size}-byte message exceeds RTMP's limit of 16777215")]
 	MessageTooLong {

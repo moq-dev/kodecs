@@ -69,7 +69,7 @@ mod connect;
 mod session;
 
 #[cfg(test)]
-mod test;
+pub(crate) mod test;
 
 pub use self::connect::Connect;
 
@@ -250,7 +250,7 @@ impl Publish {
 		let timestamp = RtmpTimestamp::from_elapsed(now);
 		// User control messages travel on message stream 0 (RTMP 6.2).
 		let begin = RtmpMessage::UserControl(UserControlEvent::StreamBegin(STREAM));
-		self.session.reply(begin, timestamp, 0)?;
+		self.session.io.reply(begin, timestamp, 0)?;
 		let description = format!("Successfully started publishing on stream key {}", self.stream_key);
 		self.session
 			.status("NetStream.Publish.Start", &description, timestamp)?;
@@ -339,7 +339,7 @@ impl Play {
 		// The stream begins before its first status, and user control messages travel on
 		// message stream 0 (RTMP 6.2 and 7.2.2.1).
 		let begin = RtmpMessage::UserControl(UserControlEvent::StreamBegin(STREAM));
-		self.session.reply(begin, timestamp, 0)?;
+		self.session.io.reply(begin, timestamp, 0)?;
 		self.session.status("NetStream.Play.Reset", "Reset stream", timestamp)?;
 		let description = format!("Successfully started playback on stream key {}", self.stream_key);
 		self.session.status("NetStream.Play.Start", &description, timestamp)?;
@@ -356,6 +356,7 @@ impl Play {
 			],
 		] {
 			self.session
+				.io
 				.reply(RtmpMessage::Amf0Data { values }, timestamp, STREAM)?;
 		}
 		Ok(Player {
