@@ -10,7 +10,7 @@ use super::slice::{Progress, Weighting};
 use super::state::{Mbs, SliceParams};
 use super::transform::Scaling;
 use super::unescape::Unescaper;
-use super::{deblock, slice};
+use super::{deblock, sei, slice};
 use crate::syntax::{
 	Error, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader, SliceType, Sps,
 	Unit, unescape, unescape_prefix,
@@ -59,8 +59,20 @@ const PPS_ID_BYTES: usize = 48;
 /// A stream outside that scope, such as interlaced video, fails with
 /// [`Error::Unsupported`], and a damaged one with another [`Error`]: nothing is concealed, except
 /// that a picture goes out at its last macroblock, before the bytes after it are checked, so
-/// damage there is reported after the picture, by the unit's later `push` or `finish`. After an error, decoding
-/// resumes at the next picture that needs nothing the error lost.
+/// damage there is reported after the picture, by the unit's later `push` or `finish`.
+///
+/// Once a reference picture is lost, whether missing or damaged, every P and B picture fails with
+/// [`Error::Reference`] until the next IDR picture or recovery point; I pictures still decode. A
+/// recovery point is an I picture after a recovery point SEI message whose `recovery_frame_cnt`
+/// is 0, and a stream may be joined at one. Pictures decoded after it but output before it may
+/// refer across it, so after a loss or a join those fail unless intra. Under picture order count
+/// type 1, only a stream whose count cycle divides `MaxFrameNum` can start at one.
+///
+/// A missing picture shows as a gap in `frame_num`. When the SPS allows gaps, one can't be told
+/// from a picture left out on purpose, so only a slice that predicts from the missing picture
+/// fails, and a B slice under picture order count type 0 may predict from another in its place.
+/// Losing a multiple of `MaxFrameNum` reference pictures leaves no gap at all, so after skipping
+/// part of a stream, start a new decoder.
 pub struct Decoder {
 	parser: Parser,
 	kernels: Kernels,
@@ -78,6 +90,14 @@ pub struct Decoder {
 	free: Vec<Picture>,
 	mbs: Mbs,
 	order: Order,
+	/// Whether a reference picture was lost, so every P and B picture is refused until an IDR
+	/// picture or a recovery point.
+	lost: bool,
+	/// Whether an SEI message makes the next picture a recovery point.
+	recovery: bool,
+	/// The `PicOrderCnt` of the recovery point decoding started at, until the buffer holds
+	/// every reference the encoder's may.
+	joined: Option<i32>,
 	/// The id of the last picture or inferred frame.
 	id: u64,
 	/// The NAL unit being received.
@@ -344,6 +364,19 @@ struct Building {
 	/// The macroblock rows already deblocked.
 	deblocked: usize,
 	slices: Vec<SliceParams>,
+	role: Role,
+}
+
+/// What a picture may predict from, and what may predict from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+	/// Whatever the stream says.
+	Whole,
+	/// Nothing, either way: an I picture after a lost reference picture, decoded for output alone.
+	Alone,
+	/// Nothing: a picture output before the recovery point decoding started at, so it may refer
+	/// across it. Refused unless intra, it still takes its place among the references.
+	Leading,
 }
 
 impl Default for Decoder {
@@ -371,6 +404,9 @@ impl Decoder {
 			free: Vec::new(),
 			mbs: Mbs::default(),
 			order: Order::default(),
+			lost: false,
+			recovery: false,
+			joined: None,
 			id: 0,
 			incoming: Incoming::Idle,
 		}
@@ -390,7 +426,8 @@ impl Decoder {
 	pub fn flush(&mut self) -> Result<(), Error> {
 		// As in `unit`, for a leaked handle.
 		let _ = self.end();
-		let incomplete = self.building.take().is_some();
+		let incomplete = self.building.is_some();
+		self.abandon();
 		let mut out = Vec::new();
 		self.dpb.flush(&mut out);
 		self.out.extend(out);
@@ -509,6 +546,16 @@ impl Decoder {
 		match self.parser.parse(nal)? {
 			// Only data partition A comes here.
 			Unit::Slice { .. } => Err(Error::Unsupported),
+			Unit::Other(NaluType::Sei) => {
+				let rbsp = unescape(Nalu::new(nal, MAX_NAL_BYTES)?.payload, MAX_NAL_BYTES)?;
+				self.recovery |= sei::recovers(&rbsp);
+				Ok(())
+			}
+			// The message's own picture never came.
+			Unit::Other(NaluType::AuDelimiter) => {
+				self.recovery = false;
+				Ok(())
+			}
 			_ => Ok(()),
 		}
 	}
@@ -546,7 +593,9 @@ impl Decoder {
 				// As for a macroblock that fails, the picture this slice was decoding is lost
 				// with it, not reported again as incomplete by the next.
 				if slice.data.is_some() {
-					self.building = None;
+					self.damaged(slice.nal);
+				} else {
+					self.lost |= slice.nal.ref_idc != 0;
 				}
 				Err(err)
 			}
@@ -586,8 +635,12 @@ impl Decoder {
 			let (header, sps, pps) = match parsed {
 				// The header runs past the bytes so far.
 				Err(Error::Eof | Error::NoStopBit) if !complete => return Ok(()),
-				// A header that fails leaves the picture being decoded alone.
-				Err(err) => return Err(err),
+				// A header that fails leaves the picture being decoded alone, but its own is lost.
+				Err(err) => {
+					self.recovery = false;
+					self.lost |= slice.nal.ref_idc != 0;
+					return Err(err);
+				}
 				Ok(parsed) => parsed,
 			};
 			// A decoder may discard redundant pictures when the primary one decodes (7.4.3).
@@ -604,15 +657,19 @@ impl Decoder {
 				!same_picture(b, slice.nal, &header, &sps) || (header.first_mb_in_slice == 0 && b.next_mb != 0)
 			});
 			if lost {
-				self.building = None;
+				self.abandon();
 			}
+			// A slice of the last picture, which failed before it, loses nothing more.
+			let counted = header.idr_pic_id.is_none() && header.frame_num == self.order.prev_ref_frame_num;
 			match self.open(slice.nal, header, &sps, pps, slice.tag) {
 				Ok(mut data) => {
 					data.lost = lost;
 					slice.data = Some(data);
 				}
 				Err(err) => {
-					self.building = None;
+					if self.building.is_some() || !counted {
+						self.damaged(slice.nal);
+					}
 					return Err(err);
 				}
 			}
@@ -620,15 +677,38 @@ impl Decoder {
 		let Some(data) = slice.data.as_mut() else {
 			return Ok(());
 		};
-		let result = self.decode_data(data, &slice.rbsp, complete);
-		if result.is_err() {
-			self.building = None;
+		if let Err(err) = self.decode_data(data, &slice.rbsp, complete) {
+			// A picture out of order is intact, so what follows may still predict from it.
+			if err != Error::Order {
+				self.damaged(slice.nal);
+			}
+			return Err(err);
 		}
-		result?;
 		if data.lost && complete {
 			return Err(Error::Incomplete);
 		}
 		Ok(())
+	}
+
+	/// Drops the picture being decoded, if any, as missing or damaged.
+	fn abandon(&mut self) {
+		if let Some(b) = self.building.take()
+			&& b.nal.ref_idc != 0
+		{
+			// Nothing after the recovery point needs a leading picture, only its place among the
+			// references, unless it dropped the rest of them (memory_management_control_operation 5).
+			self.lost |= b.role != Role::Leading || self.store(b, false).is_err() || self.joined.is_none();
+		}
+	}
+
+	/// Drops the picture a slice of `nal` failed in: the one being decoded, or, once that is
+	/// finished or before it starts, one only the slice tells of.
+	fn damaged(&mut self, nal: NaluHeader) {
+		if self.building.is_some() {
+			self.abandon();
+		} else {
+			self.lost |= nal.ref_idc != 0;
+		}
 	}
 
 	/// Opens a slice of the current picture, or starts the next picture with it.
@@ -640,13 +720,14 @@ impl Decoder {
 		pps: Arc<Pps>,
 		tag: u64,
 	) -> Result<Data, Error> {
+		let recovery = std::mem::take(&mut self.recovery);
 		check_scope(sps, &header)?;
 		match &self.building {
 			None => {
 				if header.first_mb_in_slice != 0 {
 					return Err(Error::Incomplete);
 				}
-				self.start(header_nal, &header, sps, tag)?;
+				self.start(header_nal, &header, sps, tag, recovery)?;
 			}
 			Some(b) => {
 				// Slices arrive in order, with none missing.
@@ -659,6 +740,9 @@ impl Decoder {
 		let Some(building) = self.building.as_mut() else {
 			return Err(Error::Incomplete);
 		};
+		if building.role != Role::Whole && header.slice_type != SliceType::I {
+			return Err(Error::Reference);
+		}
 		let cur = Current::new(&building.sps, header.frame_num)?;
 		let active = [
 			usize::from(header.num_ref_idx_l0_active),
@@ -685,7 +769,31 @@ impl Decoder {
 				.map(|i| i.and_then(|i| self.dpb.get(i)))
 				.collect::<Vec<Option<Ref>>>()
 		};
-		let refs = [resolve(list0), resolve(list1)];
+		let mut refs = [resolve(list0), resolve(list1)];
+		if let Some(point) = self.joined {
+			let explicit = [&header.modification_l0, &header.modification_l1].map(|m| m.as_ref().map_or(0, Vec::len));
+			let bidirectional = header.slice_type == SliceType::B;
+			let poc = building.poc as i32;
+			let ahead = refs[1].iter().flatten().any(|r| !r.long_term && r.poc > poc);
+			for (list, refs) in refs.iter_mut().enumerate() {
+				for (i, entry) in refs.iter_mut().enumerate() {
+					// Frames the buffer lacks come after those before the current picture in
+					// output order, in either list, so what follows them has an unknown index,
+					// unless a command put it there. List 1 also swaps its first two entries
+					// when none follow the current picture, by a count that may lack one.
+					let unknown = |r: &Ref| {
+						let shifted = match list {
+							0 => r.poc > poc,
+							_ => !ahead && self.dpb.single(),
+						};
+						r.poc < point || i >= explicit[list] && (r.long_term || bidirectional && shifted)
+					};
+					if entry.as_ref().is_some_and(unknown) {
+						*entry = None;
+					}
+				}
+			}
+		}
 
 		let index = building.slices.len() as u32;
 		building.slices.push(SliceParams {
@@ -782,23 +890,41 @@ impl Decoder {
 
 	/// Starts a picture with its first slice: the buffer's output and marking an IDR picture
 	/// implies, any `frame_num` gap, and its picture order count.
-	fn start(&mut self, nal: NaluHeader, header: &SliceHeader, sps: &Arc<Sps>, tag: u64) -> Result<(), Error> {
+	///
+	/// After a loss, or with no sequence yet, an I picture that `recovery` makes a recovery point
+	/// starts one as an IDR picture does.
+	fn start(
+		&mut self,
+		nal: NaluHeader,
+		header: &SliceHeader,
+		sps: &Arc<Sps>,
+		tag: u64,
+		recovery: bool,
+	) -> Result<(), Error> {
 		let idr = header.idr_pic_id.is_some();
 		let resized = self
 			.active
 			.as_ref()
 			.is_none_or(|a| a.width_mbs != sps.width_mbs || a.height_mbs != sps.height_mbs);
-		if !idr
-			&& self
-				.active
-				.as_ref()
-				.is_none_or(|a| !Arc::ptr_eq(a, sps) && **a != **sps)
-		{
-			// A sequence starts with an IDR picture, and its SPS holds until the next (7.4.1.2.1).
+		let cur = Current::new(sps, header.frame_num)?;
+		let size = refs::size(sps)?;
+		let max_frame_num = cur.max_frame_num();
+		let intra = header.slice_type == SliceType::I;
+		// A sequence starts with an IDR picture, and its SPS holds until the next (7.4.1.2.1).
+		let other = self
+			.active
+			.as_ref()
+			.is_none_or(|a| !Arc::ptr_eq(a, sps) && **a != **sps);
+		let gap = header.frame_num != (self.order.prev_ref_frame_num + 1) % max_frame_num;
+		// Without gaps allowed, one is a loss. No frame repeats its last reference's number
+		// (7.4.3), so one that does follows a gap too, such as a lost IDR picture's.
+		self.lost |= !idr && (other || gap && !sps.gaps_in_frame_num_allowed);
+		let join = !idr && self.lost && recovery && intra && joinable(&sps.pic_order_cnt, max_frame_num);
+		if self.lost && !idr && !join && (other || !intra) {
 			return Err(Error::Reference);
 		}
 		let mut out = Vec::new();
-		if idr {
+		if idr || join {
 			// Prior pictures go out, unless no_output_of_prior_pics_flag discards them, then
 			// nothing stays for reference (C.4.4).
 			if !matches!(header.marking, Some(Marking::Idr(true, _))) {
@@ -806,19 +932,23 @@ impl Decoder {
 				self.out.extend(out.drain(..));
 			}
 			self.dpb.clear();
-			self.order = Order::default();
 			self.active = Some(Arc::clone(sps));
+			self.joined = None;
+			self.order = if idr {
+				Order::default()
+			} else {
+				// Only differences between picture order counts matter, so they may start from
+				// any multiple of their period; one past 0 keeps absFrameNum positive.
+				Order {
+					prev_lsb: header.pic_order_cnt_lsb.into(),
+					prev_offset: max_frame_num.into(),
+					prev_frame_num: header.frame_num,
+					prev_ref_frame_num: (header.frame_num + max_frame_num - 1) % max_frame_num,
+					..Order::default()
+				}
+			};
 		}
-		let cur = Current::new(sps, header.frame_num)?;
-		let size = refs::size(sps)?;
-		let max_frame_num = cur.max_frame_num();
-		if !idr
-			&& header.frame_num != self.order.prev_ref_frame_num
-			&& header.frame_num != (self.order.prev_ref_frame_num + 1) % max_frame_num
-		{
-			if !sps.gaps_in_frame_num_allowed {
-				return Err(Error::Reference);
-			}
+		if gap && !idr && !self.lost {
 			// Under types 1 and 2 the inferred frames take picture order counts, which order them
 			// in B slices' lists (8.2.5.2); type 0 leaves them none. Every one must be in range,
 			// checked before the buffer changes.
@@ -839,6 +969,20 @@ impl Decoder {
 		}
 
 		let (poc, msb_or_offset) = self.poc(nal, header, sps)?;
+		if join {
+			self.joined = Some(poc as i32);
+			// A command before the recovery point may have allowed any long-term index the stream
+			// has room for.
+			let most = Mmco::MaxLong(sps.max_num_ref_frames.into());
+			self.dpb.mark(&cur, None, Some(&[most]))?;
+		}
+		let role = if self.lost && !idr && !join {
+			Role::Alone
+		} else if self.joined.is_some_and(|point| poc < i64::from(point)) {
+			Role::Leading
+		} else {
+			Role::Whole
+		};
 		let format = Format::new(sps)?;
 		if resized {
 			self.free.clear();
@@ -861,7 +1005,9 @@ impl Decoder {
 			next_mb: 0,
 			deblocked: 0,
 			slices: Vec::new(),
+			role,
 		});
+		self.lost &= !(idr || join);
 		Ok(())
 	}
 
@@ -925,12 +1071,18 @@ impl Decoder {
 			deblock::row(&mut b.pic.planes, &b.pic.motion, &self.mbs, &b.slices, b.deblocked);
 			b.deblocked += 1;
 		}
-		let idr = b.header.idr_pic_id.is_some();
-		let reference = b.nal.ref_idc != 0;
 		// Only a reference picture is ever predicted from, so only its padding is read.
-		if reference {
+		if b.nal.ref_idc != 0 {
 			b.pic.extend();
 		}
+		self.store(b, true)
+	}
+
+	/// Marks a picture and gives it its place in the buffer, holding its samples only when it
+	/// `decoded`; otherwise it is a reference no slice may predict from.
+	fn store(&mut self, b: Building, decoded: bool) -> Result<(), Error> {
+		let idr = b.header.idr_pic_id.is_some();
+		let reference = b.nal.ref_idc != 0;
 		let cur = Current::new(&b.sps, b.header.frame_num)?;
 		let mut out = Vec::new();
 		let mut long_term = None;
@@ -942,24 +1094,31 @@ impl Decoder {
 				_ => (None, None),
 			};
 			mmco5 = ops.is_some_and(|ops| ops.contains(&Mmco::ForgetAll));
-			long_term = self.dpb.mark(&cur, idr.then_some(idr_long.unwrap_or(false)), ops)?;
+			if let (Some(_), Some(ops), true) = (self.joined, ops, b.role != Role::Alone) {
+				long_term = self.dpb.mark_joined(&cur, ops)?;
+			} else if b.role != Role::Alone {
+				long_term = self.dpb.mark(&cur, idr.then_some(idr_long.unwrap_or(false)), ops)?;
+			}
 			if mmco5 {
 				// As after an IDR picture, prior pictures go out before this one (C.4.4).
 				self.dpb.flush(&mut out);
+				self.joined = None;
 			}
-			self.dpb.check_references(&cur, true)?;
+			if b.role != Role::Alone {
+				self.dpb.check_references(&cur, true)?;
+			}
 		}
 
 		// After memory_management_control_operation 5 the picture counts as frame_num 0 at
 		// picture order count 0 (8.2.1).
 		let (frame_num, poc) = if mmco5 { (0, 0) } else { (b.header.frame_num, b.poc) };
 		let frame = Frame {
-			pic: Some(Arc::new(b.pic)),
+			pic: decoded.then(|| Arc::new(b.pic)),
 			id: b.id,
 			frame_num,
 			long_term,
-			reference,
-			output: true,
+			reference: reference && b.role != Role::Alone,
+			output: decoded,
 			poc: poc as i32,
 		};
 		let stored = self.dpb.store(frame, refs::size(&b.sps)?, &mut out);
@@ -984,6 +1143,10 @@ impl Decoder {
 			return stored;
 		}
 
+		if self.dpb.full(&cur) {
+			self.joined = None;
+		}
+
 		let order = &mut self.order;
 		if matches!(b.sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
 			if reference {
@@ -1005,6 +1168,18 @@ impl Decoder {
 			order.prev_ref_frame_num = frame_num;
 		}
 		stored
+	}
+}
+
+/// Whether picture order counts can start at any picture, up to a constant. Under type 1 they
+/// follow absFrameNum's place in a cycle (8.2.1.2), which `frame_num` gives only when the cycle
+/// divides `MaxFrameNum`.
+fn joinable(order: &PicOrderCnt, max_frame_num: u32) -> bool {
+	match order {
+		PicOrderCnt::Cycle {
+			offset_for_ref_frame, ..
+		} => max_frame_num.is_multiple_of(offset_for_ref_frame.len().max(1) as u32),
+		PicOrderCnt::Lsb { .. } | PicOrderCnt::Decode => true,
 	}
 }
 
@@ -1146,7 +1321,8 @@ mod tests {
 	/// ended by the next `unit`, so no unit's bytes join another's.
 	#[test]
 	fn handles_end_units() {
-		let name = "seq_64x64_pattern_5f.h264";
+		// Every picture is IDR, so the damaged half before each costs it nothing.
+		let name = "idr_64x64_blue_2f.h264";
 		let data = std::fs::read(format!(
 			"{}/tests/data/{name}",
 			std::env::var("CARGO_MANIFEST_DIR").unwrap()
@@ -1172,7 +1348,7 @@ mod tests {
 		while decoder.next_picture().is_some() {
 			pictures += 1;
 		}
-		assert_eq!(pictures, 5);
+		assert_eq!(pictures, 2);
 	}
 
 	/// Checking only a gap's first and last cycle of frames agrees with checking every frame.

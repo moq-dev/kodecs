@@ -1243,6 +1243,48 @@ impl Dpb {
 	}
 }
 
+// What follows a recovery point, where decoding started without the frames before it. The encoder
+// may still hold those, so the buffer may lack frames the stream's lists and commands count.
+#[cfg(not(verus_keep_ghost))]
+impl Dpb {
+	/// [`mark`](Self::mark) for `ops` that may name a frame from before the recovery point, which
+	/// is already gone.
+	pub fn mark_joined(&mut self, cur: &Current, ops: &[Mmco]) -> Result<Option<u32>, Error> {
+		let mut current_long = None;
+		for &op in ops {
+			let short = |diff: u32| self.short_by_pic_num(cur, i64::from(cur.frame_num) - i64::from(diff) - 1);
+			let op = match op {
+				Mmco::ForgetShort(diff) if short(diff).is_err() => continue,
+				Mmco::ForgetLong(num) if self.long_by_index(num).is_err() => continue,
+				// The missing frame still takes the index from the one that has it.
+				Mmco::ShortToLong(diff, idx) if short(diff).is_err() => match self.long_by_index(idx) {
+					Ok(_) => Mmco::ForgetLong(idx),
+					Err(_) => continue,
+				},
+				op => op,
+			};
+			let marked = self.mark(cur, None, Some(&[op]))?;
+			match op {
+				Mmco::ForgetAll | Mmco::CurrentToLong(_) => current_long = marked,
+				_ => {}
+			}
+		}
+		Ok(current_long)
+	}
+
+	/// Whether the buffer holds as many references as the stream may, all decoded, leaving no
+	/// room for one from before the recovery point.
+	pub fn full(&self, cur: &Current) -> bool {
+		self.frames.iter().filter(|f| f.reference && f.pic.is_some()).count() >= cur.max_refs
+	}
+
+	/// Whether one short-term frame is the only one, so a B slice's lists would differ if the
+	/// encoder held another (8.2.4.2.3).
+	pub fn single(&self) -> bool {
+		self.frames.iter().filter(|f| short(f) && f.pic.is_some()).count() < 2
+	}
+}
+
 // Picture order counts take no part in what Verus proves of the buffer, and only the unproven
 // decoder sets them.
 #[cfg(not(verus_keep_ghost))]

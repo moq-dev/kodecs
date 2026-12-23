@@ -25,6 +25,8 @@ mod decoder;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod intra;
 #[cfg(not(verus_keep_ghost))]
+mod sei;
+#[cfg(not(verus_keep_ghost))]
 pub(crate) mod slice;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod state;

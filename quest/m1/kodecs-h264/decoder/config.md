@@ -43,7 +43,3 @@ Details:
 - moq-video already carries `reorder: Option<u8>` from the catalog in
   `rs/moq-video/src/decode/backend/mod.rs`, but its kodecs backend has nowhere to
   pass it.
-
-## Related
-
-- [Loss recovery](/quest/m1/kodecs-h264/decoder/recovery.md) - edits the same decoder state

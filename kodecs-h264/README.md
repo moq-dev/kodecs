@@ -34,6 +34,9 @@ is progressive 8-bit 4:2:0 within its level.
   concealed, except that a picture goes out at its last macroblock, before the
   bytes after it are checked: damage there is reported after the picture, by the
   unit's later `push` or `finish`.
+  After a lost reference picture, P and B pictures fail until the next IDR
+  picture or recovery point SEI message with a `recovery_frame_cnt` of 0, where
+  an open-GOP stream can also be joined.
 - `Encoder::encode(frame, key, out)` appends an 8-bit 4:2:0 frame as Annex B at
   the `encode::Rate` in `encode::Config`: a fixed QP, or a target bitrate held on
   average (`Variable`) or also within a one-second buffer (`Constant`), WebCodecs'
