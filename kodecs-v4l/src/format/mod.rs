@@ -13,6 +13,7 @@ pub use fourcc::FourCC;
 #[derive(Debug, Copy, Clone)]
 /// A single-planar image format, negotiated with
 /// [`Device::set_format`](crate::Device::set_format).
+#[non_exhaustive]
 pub struct Format {
 	/// Width in pixels
 	pub width: u32,

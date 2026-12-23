@@ -25,6 +25,9 @@ The raw bindings are private: every ioctl goes through the safe API.
 - This crate's types no longer convert to or from the kernel's structs, as in
   `Format::from(v4l2_pix_format)` or `FrameSizeEnum::try_from(v4l2_frmsizeenum)`.
 - `Metadata::field` is gone, as `sys` held the constants that named its values.
+- `Format`, `Parameters`, `Metadata`, `Capabilities`, and `Description` are
+  `#[non_exhaustive]`. Build the first two with `new` and set fields on the result, and
+  end a pattern that names fields with `..`.
 
 `Device` lists what a camera supports.
 

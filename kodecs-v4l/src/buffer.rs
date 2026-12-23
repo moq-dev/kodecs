@@ -99,6 +99,7 @@ impl fmt::Display for Flags {
 
 /// What the driver reported about a dequeued buffer.
 #[derive(Debug, Copy, Clone, Default)]
+#[non_exhaustive]
 pub struct Metadata {
 	/// Buffer flags
 	pub flags: Flags,

@@ -96,6 +96,7 @@ impl fmt::Display for Flags {
 #[derive(Debug)]
 /// A device node's identity and capabilities, from
 /// [`Device::query_caps`](crate::Device::query_caps).
+#[non_exhaustive]
 pub struct Capabilities {
 	/// Driver name, such as `uvcvideo` for USB cameras
 	pub driver: String,

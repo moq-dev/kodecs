@@ -62,6 +62,7 @@ impl fmt::Display for Modes {
 #[derive(Debug, Copy, Clone)]
 /// Capture streaming parameters, negotiated with
 /// [`Device::set_params`](crate::Device::set_params).
+#[non_exhaustive]
 pub struct Parameters {
 	/// What the driver supports; ignored when setting
 	pub capabilities: Capabilities,
