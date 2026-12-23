@@ -20,6 +20,36 @@ for size in dev.frame_sizes(FourCC::new(b"MJPG")) {
 }
 ```
 
+A `Stream` only captures, and starts when it opens.
+
+- `Stream::new(&dev, buffers, timeout)` replaces `Stream::with_buffers`,
+  `set_timeout`, `start`, and `stop`. It captures video only, takes a `NonZeroU32`
+  buffer count, and is already streaming; drop it to stop. `Stream` has no state
+  parameter, and `StreamState`, `Stopped`, and `Streaming` are gone.
+- A `timeout` of `None` waits forever. One under a millisecond waits instead of
+  becoming zero, and a signal no longer ends a wait early.
+- `next_frame` returns only the frame's bytes, so `Metadata::bytesused` is gone: use
+  the slice's length. It returns `Metadata` by value.
+- `Device::{format, set_format, params, set_params}` are inherent: drop the
+  `video::Capture` import. `video::capture::{Parameters, Modes}` moved to
+  `parameters`, and the `video` module is gone.
+- `Handle::poll` and `v4l2::open` are gone. Use `libc::poll` and
+  `std::fs::OpenOptions` for raw access.
+- `Memory`, `buffer::Type`, and `Description::typ` are gone. For raw ioctls, use
+  `sys::v4l2_memory_V4L2_MEMORY_MMAP` and `sys::v4l2_buf_type_*`.
+- `io::mmap::stream` is private; import `io::mmap::Stream`.
+
+```rust
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use kodecs_v4l::io::mmap::Stream;
+
+let buffers = NonZeroU32::new(4).unwrap();
+let mut stream = Stream::new(&dev, buffers, Some(Duration::from_secs(1)))?;
+let (frame, meta) = stream.next_frame()?;
+```
+
 ## kodecs-v4l 0.2 -> 0.3
 
 `io::mmap::Stream` is `Stream<S>`, where `S` is `Stopped` (the default, which

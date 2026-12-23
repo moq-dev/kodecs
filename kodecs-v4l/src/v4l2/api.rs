@@ -1,31 +1,6 @@
-use std::ffi::CString;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::{io, path::Path};
+use std::io;
 
 use crate::v4l2::vidioc;
-
-/// Opens the device node at `path` with `open(2)` `flags`, closed when the
-/// returned fd drops.
-///
-/// `O_CLOEXEC` is always added, as `std` does, so a spawned child never
-/// inherits the device.
-///
-/// Errors carry errno. A path holding a NUL byte fails with
-/// [`io::ErrorKind::InvalidInput`].
-pub fn open<P: AsRef<Path>>(path: P, flags: i32) -> io::Result<OwnedFd> {
-	let c_path = CString::new(path.as_ref().as_os_str().as_bytes())
-		.map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-
-	// SAFETY: `c_path` is a NUL-terminated string that outlives the call.
-	let fd = unsafe { libc::open(c_path.as_ptr(), flags | libc::O_CLOEXEC) };
-	if fd == -1 {
-		Err(io::Error::last_os_error())
-	} else {
-		// SAFETY: open just returned this fd, and nothing else owns it.
-		Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-	}
-}
 
 /// Calls `ioctl(2)` with a V4L2 `request`, a [`vidioc`] code, and `argp`
 /// pointing at its argument. Errors carry errno.
@@ -55,11 +30,11 @@ pub fn open<P: AsRef<Path>>(path: P, flags: i32) -> io::Result<OwnedFd> {
 /// use kodecs_v4l::sys::*;
 /// use kodecs_v4l::v4l2;
 ///
-/// let fd = v4l2::open("/dev/video0", libc::O_RDWR)?;
+/// let node = std::fs::OpenOptions::new().read(true).write(true).open("/dev/video0")?;
 /// // SAFETY: `v4l2_capability` is integers, valid as zeros.
 /// let mut caps: v4l2_capability = unsafe { mem::zeroed() };
-/// // SAFETY: `fd` is an open V4L2 node, and QUERYCAP writes one `v4l2_capability`.
-/// unsafe { v4l2::ioctl(fd.as_raw_fd(), v4l2::vidioc::VIDIOC_QUERYCAP, (&raw mut caps).cast())? };
+/// // SAFETY: `node` is an open V4L2 node, and QUERYCAP writes one `v4l2_capability`.
+/// unsafe { v4l2::ioctl(node.as_raw_fd(), v4l2::vidioc::VIDIOC_QUERYCAP, (&raw mut caps).cast())? };
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub unsafe fn ioctl(
@@ -132,14 +107,3 @@ pub unsafe fn munmap(start: *mut std::os::raw::c_void, length: usize) -> io::Res
 
 #[cfg(test)]
 pub(crate) mod mock;
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn open_rejects_interior_nul() {
-		let err = open("/dev/vid\0eo0", libc::O_RDWR).unwrap_err();
-		assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-	}
-}

@@ -17,16 +17,15 @@ its path, such as `0` for `/dev/video0`.
 Capture a frame from `/dev/video0` using memory-mapped buffers.
 
 ```no_run
-use kodecs_v4l::buffer::Type;
+use std::num::NonZeroU32;
+use std::time::Duration;
+
 use kodecs_v4l::io::mmap::Stream;
 use kodecs_v4l::Device;
 
 let dev = Device::new(0)?;
-let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 4)?
-    .start()
-    .map_err(|(err, _)| err)?;
-let (buf, meta) = stream.next_frame()?;
-let frame = buf.get(..meta.bytesused as usize).ok_or(std::io::ErrorKind::InvalidData)?;
+let mut stream = Stream::new(&dev, NonZeroU32::new(4).unwrap(), Some(Duration::from_secs(1)))?;
+let (frame, meta) = stream.next_frame()?;
 println!("Frame size: {}, seq: {}, timestamp: {}", frame.len(), meta.sequence, meta.timestamp);
 # Ok::<(), std::io::Error>(())
 ```
@@ -55,7 +54,7 @@ pub mod sys;
 /// Raw V4L2 calls and ioctl request codes, for what the safe API leaves out.
 pub mod v4l2;
 
-/// Buffer types, flags, and the metadata of a dequeued buffer.
+/// The flags and metadata of a dequeued buffer.
 pub mod buffer;
 /// What a device node can do, from `VIDIOC_QUERYCAP`.
 pub mod capability;
@@ -72,14 +71,10 @@ pub mod fraction;
 pub mod frameinterval;
 /// Frame sizes a driver supports, from [`Device::frame_sizes`].
 pub mod framesize;
-/// How buffers move between the driver and userspace.
-pub mod memory;
-/// Streaming-parameter flags shared by capture and output.
+/// Capture parameters such as the frame interval.
 pub mod parameters;
 /// Buffer timestamps.
 pub mod timestamp;
-/// Video capture: format and parameter negotiation on a [`Device`].
-pub mod video;
 
 /// Streaming I/O, which moves frames through buffers the driver fills.
 pub mod io;
@@ -89,7 +84,6 @@ pub use {
 	device::Device,
 	format::{Format, FourCC},
 	fraction::Fraction,
-	memory::Memory,
 	timestamp::Timestamp,
 };
 
@@ -101,26 +95,4 @@ fn c_string(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn driver_strings_never_panic() {
-		assert_eq!(c_string(b"vivid\0\0\0"), "vivid");
-		assert_eq!(c_string(b"full"), "full");
-		assert_eq!(c_string(b"stale\0junk"), "stale");
-		assert_eq!(c_string(b"bad\xff\0"), "bad\u{fffd}");
-	}
-
-	#[test]
-	fn kernel_flags_survive_conversion() {
-		// A newer kernel can return any bit, alone or alongside known flags.
-		for raw in (0..32).flat_map(|bit| [1u32 << bit, !(1u32 << bit)]) {
-			assert_eq!(u32::from(buffer::Flags::from(raw)), raw);
-			assert_eq!(u32::from(capability::Flags::from(raw)), raw);
-			assert_eq!(u32::from(format::description::Flags::from(raw)), raw);
-			assert_eq!(u32::from(parameters::Capabilities::from(raw)), raw);
-			assert_eq!(u32::from(video::capture::parameters::Modes::from(raw)), raw);
-		}
-	}
-}
+mod test;

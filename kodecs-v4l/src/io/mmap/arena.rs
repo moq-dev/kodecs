@@ -2,7 +2,6 @@ use std::{io, mem, ptr::NonNull, slice, sync::Arc};
 
 use crate::buffer;
 use crate::device::{Claim, Handle};
-use crate::memory::Memory;
 use crate::sys::*;
 use crate::v4l2;
 
@@ -91,7 +90,7 @@ impl Arena {
 	fn requestbuffers_desc(&self) -> v4l2_requestbuffers {
 		v4l2_requestbuffers {
 			type_: self.buf_type as u32,
-			memory: Memory::Mmap as u32,
+			memory: v4l2_memory_V4L2_MEMORY_MMAP,
 			// SAFETY: `v4l2_requestbuffers` is integers, valid as zeros.
 			..unsafe { mem::zeroed() }
 		}

@@ -1,47 +1,16 @@
 use bitflags::bitflags;
 use std::fmt;
 
+use crate::sys::v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE;
 use crate::timestamp::Timestamp;
 
 /// A queue's buffer type (`v4l2_buf_type`), which picks the queue a stream or
-/// ioctl acts on.
-///
-/// A device node may have several queues, such as a memory-to-memory codec's
-/// output (frames in) and capture (frames out). [`Stream`](crate::io::mmap::Stream)
-/// supports only the single-planar types; the `Mplane` ones need a plane array it
-/// doesn't pass.
-#[rustfmt::skip]
+/// ioctl acts on. A device node may have several queues.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy)]
-pub enum Type {
-    /// Single-planar video capture, such as a camera.
-    VideoCapture        = 1,
-    /// Single-planar video output, such as a display or an encoder's input.
-    VideoOutput         = 2,
-    /// Video overlay, drawn by the device without passing through userspace.
-    VideoOverlay        = 3,
-    /// Raw vertical blanking interval (VBI) capture.
-    VbiCapture          = 4,
-    /// Raw VBI output.
-    VbiOutput           = 5,
-    /// Sliced (decoded) VBI capture.
-    SlicedVbiCapture    = 6,
-    /// Sliced VBI output.
-    SlicedVbiOutput     = 7,
-    /// Overlay on a video output.
-    VideoOutputOverlay  = 8,
-    /// Multi-planar video capture, with each plane in its own buffer.
-    VideoCaptureMplane  = 9,
-    /// Multi-planar video output.
-    VideoOutputMplane   = 10,
-    /// Software-defined radio capture.
-    SdrCapture          = 11,
-    /// Software-defined radio output.
-    SdrOutput           = 12,
-    /// Metadata capture, such as per-frame camera statistics.
-    MetaCapture         = 13,
-    /// Metadata output.
-    MetaOutput          = 14,
+pub(crate) enum Type {
+	/// Single-planar video capture, such as a camera.
+	VideoCapture = v4l2_buf_type_V4L2_BUF_TYPE_VIDEO_CAPTURE,
 }
 
 bitflags! {
@@ -117,8 +86,6 @@ impl fmt::Display for Flags {
 /// What the driver reported about a dequeued buffer.
 #[derive(Copy, Clone, Default)]
 pub struct Metadata {
-	/// Bytes of the buffer holding data; the rest of the buffer is stale
-	pub bytesused: u32,
 	/// Buffer flags
 	pub flags: Flags,
 	/// Field order of the image (`v4l2_field`), such as `V4L2_FIELD_NONE` for

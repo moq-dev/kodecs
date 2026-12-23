@@ -1,5 +1,4 @@
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::thread::JoinHandleExt;
+use std::cell::Cell;
 
 use super::*;
 
@@ -13,42 +12,91 @@ fn devices_close_on_exec() {
 	assert_ne!(flags & libc::FD_CLOEXEC, 0);
 }
 
-/// Signals that keep arriving must not stretch a finite wait past its
-/// timeout, which a restart with the full timeout would.
-#[test]
-fn an_interrupted_wait_ends_as_a_timeout() {
-	extern "C" fn ignore(_: libc::c_int) {}
-	let prior = unsafe { libc::signal(libc::SIGUSR1, ignore as *const () as libc::sighandler_t) };
-	assert_ne!(prior, libc::SIG_ERR);
-
-	let mut fds = [0; 2];
-	assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-	// An empty pipe never becomes readable while its write end stays open.
-	let (read, _write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-	let handle = Handle::new(read);
-
-	let waiter = std::thread::spawn(move || handle.poll(libc::POLLIN, 60_000));
-	// std's `RawPthread` is an integer even where libc's `pthread_t` is a
-	// pointer (musl).
-	let thread = waiter.as_pthread_t() as usize as libc::pthread_t;
-
-	for _ in 0..1_000_000 {
-		if waiter.is_finished() {
-			break;
-		}
-		unsafe { libc::pthread_kill(thread, libc::SIGUSR1) };
-		std::thread::yield_now();
-	}
-	assert!(waiter.is_finished(), "the wait outlived a million signals");
-	// Joined, the thread holds no pending SIGUSR1 that the prior handler,
-	// by default terminating the process, could still receive.
-	let polled = waiter.join().unwrap();
-	unsafe { libc::signal(libc::SIGUSR1, prior) };
-	assert_eq!(polled.unwrap(), 0);
+/// Runs a wait of `length` against a fake clock and a `poll` that never finds
+/// anything: each call gives up after the next of `sleeps`, by a signal if its
+/// flag is set. Returns the timeouts it passed.
+fn idle(length: Duration, sleeps: &[(Duration, bool)]) -> Vec<i32> {
+	let start = Instant::now();
+	let now = Cell::new(start);
+	let mut sleeps = sleeps.iter();
+	let mut timeouts = Vec::new();
+	let ready = wait(
+		Some(start + length),
+		|| now.get(),
+		|timeout| {
+			timeouts.push(timeout);
+			let &(sleep, interrupted) = sleeps.next().expect("the wait outlived its deadline");
+			now.set(now.get() + sleep);
+			if interrupted {
+				Err(io::Error::from_raw_os_error(libc::EINTR))
+			} else {
+				Ok(false)
+			}
+		},
+	);
+	assert!(!ready.unwrap());
+	assert!(sleeps.next().is_none(), "the wait ended before its deadline");
+	timeouts
 }
 
-/// Each queue admits one claim at a time, independently of the others, and
-/// dropping it frees the queue again.
+/// Signals must neither end a wait before its deadline nor stretch it past one,
+/// which a restart with the full timeout would.
+#[test]
+fn an_interrupted_wait_keeps_its_deadline() {
+	let ms = Duration::from_millis;
+	assert_eq!(
+		idle(ms(50), &[(ms(20), true), (ms(20), true), (ms(10), false)]),
+		[50, 30, 10]
+	);
+	assert_eq!(idle(ms(50), &[(ms(20), true), (ms(30), true)]), [50, 30]);
+}
+
+#[test]
+fn a_wait_outlasts_the_longest_poll() {
+	let longest = Duration::from_millis(i32::MAX as u64);
+	let second = Duration::from_secs(1);
+	assert_eq!(
+		idle(longest + second, &[(longest, false), (second, false)]),
+		[i32::MAX, 1000]
+	);
+}
+
+/// A deadline already past still finds what is ready.
+#[test]
+fn a_past_deadline_checks_once() {
+	let now = Instant::now();
+	assert!(wait(Some(now), || now, |timeout| Ok(timeout == 0)).unwrap());
+	assert_eq!(idle(Duration::ZERO, &[(Duration::ZERO, false)]), [0]);
+}
+
+#[test]
+fn a_wait_without_a_deadline_restarts_until_ready() {
+	let mut calls = 0;
+	let ready = wait(None, Instant::now, |timeout| {
+		assert_eq!(timeout, -1);
+		calls += 1;
+		match calls {
+			1 => Err(io::Error::from_raw_os_error(libc::EINTR)),
+			_ => Ok(true),
+		}
+	});
+	assert!(ready.unwrap());
+	assert_eq!(calls, 2);
+
+	let failed = wait(None, Instant::now, |_| Err(io::Error::from_raw_os_error(libc::EBADF)));
+	assert_eq!(failed.unwrap_err().raw_os_error(), Some(libc::EBADF));
+}
+
+#[test]
+fn waits_round_up() {
+	assert_eq!(poll_timeout(Duration::ZERO), 0);
+	assert_eq!(poll_timeout(Duration::from_nanos(1)), 1);
+	assert_eq!(poll_timeout(Duration::from_millis(7)), 7);
+	assert_eq!(poll_timeout(Duration::from_micros(7001)), 8);
+	assert_eq!(poll_timeout(Duration::MAX), i32::MAX);
+}
+
+/// A queue admits one claim at a time, and dropping it frees the queue again.
 #[test]
 fn a_queue_admits_one_claim_at_a_time() {
 	use crate::buffer::Type;
@@ -57,10 +105,26 @@ fn a_queue_admits_one_claim_at_a_time() {
 	let capture = device.handle.claim(Type::VideoCapture).expect("claim capture");
 	let busy = device.handle.claim(Type::VideoCapture).map(drop);
 	assert_eq!(busy.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
-	// The highest type, so a shift past the mask's width would show here.
-	let meta = device.handle.claim(Type::MetaOutput).expect("claim another queue");
 
 	drop(capture);
 	device.handle.claim(Type::VideoCapture).expect("reclaim after drop");
-	drop(meta);
+}
+
+mod vivid {
+	use crate::Format;
+
+	#[test]
+	#[ignore = "requires the vivid kernel module (`sudo modprobe vivid`)"]
+	fn capture_negotiates_an_enumerated_format() {
+		let device = crate::io::vivid_node();
+		let first = device.formats().next().expect("vivid lists formats").unwrap();
+		let requested = Format::new(63, 47, first.fourcc);
+		let actual = device.set_format(&requested).unwrap();
+		let active = device.format().unwrap();
+		assert_eq!(actual.fourcc, requested.fourcc);
+		assert_eq!(
+			(actual.width, actual.height, actual.fourcc, actual.stride, actual.size),
+			(active.width, active.height, active.fourcc, active.stride, active.size)
+		);
+	}
 }

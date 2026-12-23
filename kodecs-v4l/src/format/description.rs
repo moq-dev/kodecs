@@ -46,8 +46,6 @@ impl fmt::Display for Flags {
 pub struct Description {
 	/// Position in the driver's format list
 	pub index: u32,
-	/// The queue's buffer type, a [`Type`] as its `u32`
-	pub typ: u32,
 	/// Properties of the format
 	pub flags: Flags,
 	/// The driver's human-readable name for the format
@@ -59,7 +57,6 @@ pub struct Description {
 impl fmt::Display for Description {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		writeln!(f, "index       : {}", self.index)?;
-		writeln!(f, "type:       : {}", self.typ)?;
 		writeln!(f, "flags:      : {}", self.flags)?;
 		writeln!(f, "description : {}", self.description)?;
 		writeln!(f, "fourcc      : {}", self.fourcc)?;
@@ -71,7 +68,6 @@ impl Description {
 	fn from_raw(desc: v4l2_fmtdesc) -> Self {
 		Self {
 			index: desc.index,
-			typ: desc.type_,
 			flags: Flags::from(desc.flags),
 			description: crate::c_string(&desc.description),
 			fourcc: FourCC::from(desc.pixelformat),

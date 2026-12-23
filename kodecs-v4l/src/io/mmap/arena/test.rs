@@ -50,7 +50,7 @@ fn mapped(fd: &OwnedFd) -> bool {
 #[test]
 fn arena_drop_unmaps_every_buffer() {
 	let dev_null = Arc::new(Handle::new(
-		v4l2::open("/dev/null", libc::O_RDWR).expect("open /dev/null"),
+		std::fs::File::open("/dev/null").expect("open /dev/null").into(),
 	));
 	let mut arena = Arena::new(&dev_null, buffer::Type::VideoCapture).expect("claim the queue");
 	// /dev/null is no V4L2 device, so it cannot grant buffers.

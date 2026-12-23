@@ -1,16 +1,19 @@
 use std::iter::FusedIterator;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{io, mem};
 
 use crate::buffer;
 use crate::capability::Capabilities;
 use crate::format::description::{self, Description};
-use crate::format::FourCC;
+use crate::format::{Format, FourCC};
 use crate::frameinterval::{self, FrameIntervalEnum};
 use crate::framesize::{self, FrameSizeEnum};
+use crate::parameters::Parameters;
 use crate::sys::*;
 use crate::v4l2;
 
@@ -32,9 +35,14 @@ impl Device {
 	/// Opens the device node at `path`, such as `/dev/video0`, for reading and
 	/// writing without blocking.
 	pub fn with_path<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-		let fd = v4l2::open(&path, libc::O_RDWR | libc::O_NONBLOCK)?;
+		// std adds O_CLOEXEC, so a spawned child never inherits the device.
+		let file = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(path)?;
 		Ok(Device {
-			handle: Arc::new(Handle::new(fd)),
+			handle: Arc::new(Handle::new(file.into())),
 		})
 	}
 
@@ -60,8 +68,64 @@ impl Device {
 		}
 	}
 
-	/// Lists the formats the capture queue
-	/// ([`Type::VideoCapture`](buffer::Type::VideoCapture)) offers, in the
+	/// Returns the capture format in use (`VIDIOC_G_FMT`).
+	pub fn format(&self) -> io::Result<Format> {
+		// SAFETY: all-zero is a valid `v4l2_format` (its pointers null), G_FMT
+		// reads and writes one, and for a capture type it fills `pix`.
+		unsafe {
+			let mut fmt: v4l2_format = mem::zeroed();
+			fmt.type_ = buffer::Type::VideoCapture as u32;
+			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_G_FMT, (&raw mut fmt).cast())?;
+			Ok(fmt.fmt.pix.into())
+		}
+	}
+
+	/// Requests a capture format and returns the one the driver applied
+	/// (`VIDIOC_S_FMT`).
+	///
+	/// The driver adjusts an unsupported request to the closest format it
+	/// supports rather than failing, so check the result. Most drivers refuse
+	/// (`EBUSY`) while a [`Stream`](crate::io::mmap::Stream) is open, so set the
+	/// format before opening one.
+	pub fn set_format(&self, format: &Format) -> io::Result<Format> {
+		// SAFETY: as in `format`, with S_FMT.
+		unsafe {
+			let mut fmt: v4l2_format = mem::zeroed();
+			fmt.type_ = buffer::Type::VideoCapture as u32;
+			fmt.fmt.pix = (*format).into();
+			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_S_FMT, (&raw mut fmt).cast())?;
+			Ok(fmt.fmt.pix.into())
+		}
+	}
+
+	/// Returns the capture parameters in use, such as the frame interval
+	/// (`VIDIOC_G_PARM`).
+	pub fn params(&self) -> io::Result<Parameters> {
+		// SAFETY: `v4l2_streamparm` is integers, valid as zeros; G_PARM reads
+		// and writes one, and for a capture type it fills `capture`.
+		unsafe {
+			let mut parm: v4l2_streamparm = mem::zeroed();
+			parm.type_ = buffer::Type::VideoCapture as u32;
+			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_G_PARM, (&raw mut parm).cast())?;
+			Ok(parm.parm.capture.into())
+		}
+	}
+
+	/// Requests capture parameters (`VIDIOC_S_PARM`) and returns those the
+	/// driver applied, read back after setting.
+	pub fn set_params(&self, params: &Parameters) -> io::Result<Parameters> {
+		// SAFETY: as in `params`, with S_PARM. Zeroing first initializes the
+		// union bytes past `capture`, which the kernel copies in too.
+		unsafe {
+			let mut parm: v4l2_streamparm = mem::zeroed();
+			parm.type_ = buffer::Type::VideoCapture as u32;
+			parm.parm.capture = (*params).into();
+			v4l2::ioctl(self.handle.fd(), v4l2::vidioc::VIDIOC_S_PARM, (&raw mut parm).cast())?;
+		}
+		self.params()
+	}
+
+	/// Lists the capture formats the device offers, in the
 	/// driver's order (`VIDIOC_ENUM_FMT`).
 	///
 	/// Each step asks the driver for one entry, so stopping early skips the
@@ -182,17 +246,13 @@ impl Handle {
 	}
 
 	/// Waits until the file descriptor reports one of `events`, a `libc::POLL*`
-	/// mask such as `POLLIN`, or an error or hangup. Returns 1 when it's ready
-	/// and 0 on timeout; which events fired (`revents`) isn't exposed.
+	/// mask such as `POLLIN`, or an error or hangup, returning whether it did so
+	/// by `deadline`; `None` waits forever.
 	///
-	/// `timeout` is in milliseconds: zero returns at once, and a negative value
-	/// waits forever.
-	///
-	/// A signal that interrupts a finite wait ends it as a timeout, returning
-	/// zero early rather than restarting and outliving the timeout; an
-	/// infinite wait restarts.
-	pub fn poll(&self, events: i16, timeout: i32) -> io::Result<i32> {
-		loop {
+	/// A deadline already past still checks once. Neither an interrupting signal
+	/// nor `poll`'s longest wait ends this one early.
+	pub(crate) fn poll(&self, events: i16, deadline: Option<Instant>) -> io::Result<bool> {
+		wait(deadline, Instant::now, |timeout| {
 			let mut fds = [libc::pollfd {
 				fd: self.fd(),
 				events,
@@ -200,20 +260,38 @@ impl Handle {
 			}];
 			// SAFETY: `fds` is one valid `pollfd`, and its length is the count passed.
 			match unsafe { libc::poll(fds.as_mut_ptr(), 1, timeout) } {
-				-1 => {
-					let err = io::Error::last_os_error();
-					if err.kind() != io::ErrorKind::Interrupted {
-						return Err(err);
-					}
-					if timeout >= 0 {
-						return Ok(0);
-					}
-				}
-				// Zero means the wait timed out, one that the fd saw activity.
-				ret => return Ok(ret),
+				-1 => Err(io::Error::last_os_error()),
+				ready => Ok(ready != 0),
 			}
+		})
+	}
+}
+
+/// Calls `poll` with the milliseconds left until `deadline` by the clock `now`,
+/// or -1 without one, until it reports ready, fails, or the deadline passes.
+fn wait(
+	deadline: Option<Instant>,
+	now: impl Fn() -> Instant,
+	mut poll: impl FnMut(i32) -> io::Result<bool>,
+) -> io::Result<bool> {
+	loop {
+		let timeout = deadline.map_or(-1, |deadline| poll_timeout(deadline.saturating_duration_since(now())));
+		match poll(timeout) {
+			Ok(true) => return Ok(true),
+			Ok(false) => {}
+			Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+			Err(err) => return Err(err),
+		}
+		if deadline.is_some_and(|deadline| now() >= deadline) {
+			return Ok(false);
 		}
 	}
+}
+
+/// Converts what is left of a wait to `poll`'s milliseconds, up to its longest.
+/// Rounds up, so the last partial millisecond sleeps rather than spins.
+fn poll_timeout(left: Duration) -> i32 {
+	i32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
 }
 
 /// One stream's hold on a queue of a [`Handle`], released on drop.

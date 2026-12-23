@@ -10,9 +10,13 @@ use std::sync::Arc;
 use super::vidioc;
 use crate::buffer::Flags;
 use crate::device::{Device, Handle};
+use crate::format::{description, Format, FourCC};
 use crate::sys::*;
 
-const BUFFER_LEN: u32 = 4096;
+pub(crate) const BUFFER_LEN: u32 = 4096;
+
+/// The camera's image size, less than a whole buffer.
+pub(crate) const IMAGE_LEN: u32 = 4000;
 
 /// Far more frames than any test reads, so a stream that ignores its deadline
 /// fails instead of hanging.
@@ -47,6 +51,13 @@ struct State {
 	/// How many of the next frames arrive damaged.
 	damaged: usize,
 	sequence: u32,
+	/// The size each frame reports.
+	bytesused: u32,
+	/// The current format's `V4L2_FMT_FLAG_*` bits, or `None` if the camera
+	/// can't list formats.
+	format_flags: Option<u32>,
+	/// Whether STREAMON fails.
+	stuck: bool,
 }
 
 impl Camera {
@@ -62,6 +73,9 @@ impl Camera {
 			queued: VecDeque::new(),
 			damaged: 0,
 			sequence: 0,
+			bytesused: IMAGE_LEN,
+			format_flags: Some(0),
+			stuck: false,
 		}));
 		let prior = CAMERA.replace(Some(state.clone()));
 		assert!(prior.is_none(), "one camera per thread");
@@ -80,6 +94,21 @@ impl Camera {
 	pub(crate) fn damage(&self, frames: usize) {
 		self.state.borrow_mut().damaged = frames;
 	}
+
+	/// Reports `bytesused` as the size of each later frame.
+	pub(crate) fn report(&self, bytesused: u32) {
+		self.state.borrow_mut().bytesused = bytesused;
+	}
+
+	/// Describes the current format with `flags`, or fails to with `None`.
+	pub(crate) fn describe(&self, flags: Option<u32>) {
+		self.state.borrow_mut().format_flags = flags;
+	}
+
+	/// Makes each later STREAMON fail with `EIO`, or succeed again.
+	pub(crate) fn stick(&self, stuck: bool) {
+		self.state.borrow_mut().stuck = stuck;
+	}
 }
 
 impl Drop for Camera {
@@ -95,10 +124,36 @@ impl State {
 			vidioc::VIDIOC_REQBUFS => {
 				// SAFETY: `ioctl`'s contract: `argp` is the type `request` names.
 				let request = unsafe { &mut *argp.cast::<v4l2_requestbuffers>() };
+				assert!(!self.streaming && self.queued.is_empty(), "REQBUFS on a queue in use");
 				self.buffers = request.count;
-				self.queued.clear();
 				self.memory.set_len(u64::from(self.buffers) * u64::from(BUFFER_LEN))?;
 			}
+			vidioc::VIDIOC_G_FMT => {
+				// SAFETY: as for REQBUFS.
+				let format = unsafe { &mut *argp.cast::<v4l2_format>() };
+				format.fmt.pix = Format {
+					size: IMAGE_LEN,
+					..Format::new(50, 40, FourCC::new(b"YUYV"))
+				}
+				.into();
+			}
+			vidioc::VIDIOC_ENUM_FMT => {
+				// SAFETY: as for REQBUFS.
+				let desc = unsafe { &mut *argp.cast::<v4l2_fmtdesc>() };
+				let Some(flags) = self.format_flags else {
+					return errno(libc::ENOTTY);
+				};
+				// The current format is second, after one of the opposite kind.
+				(desc.pixelformat, desc.flags) = match desc.index {
+					0 => (
+						FourCC::new(b"ELSE").into(),
+						flags ^ description::Flags::COMPRESSED.bits(),
+					),
+					1 => (FourCC::new(b"YUYV").into(), flags),
+					_ => return errno(libc::EINVAL),
+				};
+			}
+			vidioc::VIDIOC_STREAMON if self.stuck => return errno(libc::EIO),
 			vidioc::VIDIOC_STREAMON => self.streaming = true,
 			vidioc::VIDIOC_STREAMOFF => {
 				self.streaming = false;
@@ -129,7 +184,7 @@ impl State {
 				// SAFETY: as for REQBUFS.
 				let buf = unsafe { &mut *argp.cast::<v4l2_buffer>() };
 				buf.index = index;
-				buf.bytesused = BUFFER_LEN;
+				buf.bytesused = self.bytesused;
 				buf.sequence = self.sequence;
 				buf.flags = Flags::TIMESTAMP_MONOTONIC.bits();
 				if self.damaged > 0 {
