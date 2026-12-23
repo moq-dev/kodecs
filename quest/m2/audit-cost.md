@@ -57,7 +57,7 @@ Check first:
 - Separate shell setup from Cargo time in `just verify` and release-plz time
   in Plz before changing either cache. The release mean still exceeds the
   previous 25–35 s estimate. Recheck [Rust pin alignment](/quest/m2/rust-toolchain.md).
-- After [staging conformance vectors](/quest/m1/stage-conformance-vectors.md),
+- With conformance vectors [staged](https://github.com/moq-dev/kodecs/pull/337),
   compare warm `just test` with and without debug info on the same runner and
   revision, keeping compiler cache state and sandbox replay counts comparable.
 

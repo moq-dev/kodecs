@@ -113,7 +113,11 @@
             ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.pipewire
             ++ extraPackages;
 
-            env = ffi-env;
+            env = ffi-env // {
+              # Otherwise every C link's RUNPATH names this checkout, so a test that runs or loads
+              # one never replays from swole's cache in another.
+              NIX_NO_SELF_RPATH = "1";
+            };
 
             # The pinned toolchain goes on PATH ahead of the Cargo shim `mbx setup`
             # installs, so put the shim back in front: a bare `cargo` here then

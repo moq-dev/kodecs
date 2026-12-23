@@ -27,6 +27,9 @@ fn main() {
 	let inputs = Inputs::read(&inputs_path);
 
 	let out = PathBuf::from(env("OUT_DIR"));
+	// Keep the checkout out of test binaries so swole can replay them across worktrees.
+	// Cargo puts OUT_DIR at <profile>/build/<package>-<hash>/out.
+	let profile = out.ancestors().nth(3).unwrap();
 	let target = Target::new();
 
 	// Configure's defaults from 1.5 on.
@@ -49,7 +52,10 @@ fn main() {
 	}
 	for (name, var, flavor) in builds {
 		let library = target.libopus(&src, &out.join(name), name, "1.6.1", &extra, flavor);
-		println!("cargo:rustc-env={var}={}", library.display());
+		println!(
+			"cargo:rustc-env={var}={}",
+			library.strip_prefix(profile).unwrap().display()
+		);
 	}
 
 	// opus_compare is a program of its own; configure builds it with the library's flags.
@@ -60,12 +66,15 @@ fn main() {
 		&out.join("opus-compare"),
 		&manifest,
 	);
-	println!("cargo:rustc-env=OPUS_COMPARE={}", compare.display());
+	println!(
+		"cargo:rustc-env=OPUS_COMPARE={}",
+		compare.strip_prefix(profile).unwrap().display()
+	);
 
 	// Read only when a test runs, so a build needs the vectors no sooner.
 	println!(
-		"cargo:rustc-env=OPUS_TESTVECTORS={}",
-		inputs.dir("opus-testvectors").display()
+		"cargo:rustc-env=OPUS_TESTVECTORS_SHA256={}",
+		inputs.sha256("opus-testvectors")
 	);
 }
 
@@ -100,19 +109,18 @@ impl Inputs {
 		}
 	}
 
-	/// Where `just fetch` unpacks input `name`, whether or not it has.
-	fn dir(&self, name: &str) -> PathBuf {
+	fn sha256(&self, name: &str) -> &str {
 		let (_, sha256) = self
 			.entries
 			.iter()
 			.find(|(entry, _)| entry == name)
 			.unwrap_or_else(|| panic!("inputs.txt lists no {name}"));
-		self.cache.join(sha256)
+		sha256
 	}
 
 	/// Input `name`'s unpacked directory, which must exist.
 	fn unpacked(&self, name: &str) -> PathBuf {
-		let dir = self.dir(name);
+		let dir = self.cache.join(self.sha256(name));
 		assert!(
 			dir.is_dir(),
 			"{name} is missing from {}: run `just fetch`",
@@ -253,6 +261,14 @@ impl Target {
 			&[]
 		};
 		let base = build.clone();
+		if flavor == Flavor::Simd && self.arch == "aarch64" {
+			// Stands in for armcpu.c, whose Linux detection reads /proc/cpuinfo, which swole test's
+			// sandbox refuses. NEON (3) is always there, and DOTPROD (4) picks the same kernels.
+			std::fs::create_dir_all(out).unwrap();
+			let source = out.join("select_arch.c");
+			std::fs::write(&source, "int opus_select_arch(void) { return 3; }\n").unwrap();
+			build.file(source);
+		}
 		// The float build's sources, as the release's Makefile.am lists them without SIMD.
 		for (file, var) in [
 			("celt_sources.mk", "CELT_SOURCES"),
@@ -273,7 +289,9 @@ impl Target {
 			}
 			for (file, var) in *vars {
 				for source in make_var(&src.join(file), var) {
-					group.file(src.join(source));
+					if source != "celt/arm/armcpu.c" {
+						group.file(src.join(source));
+					}
 				}
 			}
 			objects.extend(group.compile_intermediates());
@@ -310,8 +328,8 @@ impl Target {
 	}
 
 	/// Whether [`Self::simd`] knows configure's SIMD defaults for this target: x86-64 detects its
-	/// CPU with `cpuid` on any OS, and AArch64 where libopus's `armcpu.c` asks the OS without a
-	/// configure probe. Elsewhere only the scalar build is made, and nothing benchmarks SIMD.
+	/// CPU with `cpuid` on any OS, and AArch64 always has the NEON it uses. Elsewhere only the
+	/// scalar build is made, and nothing benchmarks SIMD.
 	fn has_simd(&self) -> bool {
 		match self.arch.as_str() {
 			"x86_64" => true,
@@ -330,8 +348,8 @@ impl Target {
 
 	/// Defines what `./configure` enables by default for the target's SIMD, returning the
 	/// sources it adds. x86-64 always has SSE2 and detects SSE4.1 and AVX2 at runtime; AArch64
-	/// always has NEON, and detects DOTPROD, which only the deep-learning code uses. Detection
-	/// matters on AArch64 even so: without `OPUS_HAVE_RTCD`, SILK's headers pick NEON kernels
+	/// always has NEON, and only the deep-learning code, left out here, uses DOTPROD.
+	/// `OPUS_HAVE_RTCD` matters on AArch64 even so: without it, SILK's headers pick NEON kernels
 	/// only for 32-bit ARM's inline assembly and call the C quantizer.
 	fn simd(&self, build: &mut cc::Build) -> &'static [Group] {
 		match self.arch.as_str() {
