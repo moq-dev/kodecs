@@ -50,11 +50,11 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 	let timestamps: Vec<_> = failed.frames.iter().map(|frame| frame.timestamp).collect();
 	assert_eq!(timestamps, [0]);
 	let alternate = format!("{failed:#}");
-	assert!(alternate.starts_with("decode the access unit: "), "{alternate}");
+	assert!(alternate.starts_with("decode the stream: "), "{alternate}");
 	// Through `?`, the cause stays reachable in the chain and prints once.
 	let error = anyhow::Error::from(failed);
 	assert_eq!(format!("{error:#}"), alternate);
-	assert_eq!(error.to_string(), "decode the access unit");
+	assert_eq!(error.to_string(), "decode the stream");
 	assert!(error.chain().count() > 1, "the cause is missing from {error:#}");
 
 	let failed = match decoder.decode_exported(&unit, 1) {
@@ -277,4 +277,99 @@ fn a_frame_num_gap_keeps_the_references_after_it() {
 		let (pixels, _) = frame.data.split_at((frame.width * frame.height) as usize);
 		assert!(pixels.iter().all(|&pixel| pixel == luma), "picture {}", frame.timestamp);
 	}
+}
+
+/// Length-prefixed input holds no start code, so each codec refuses it rather than decoding it to
+/// nothing, while an empty unit still decodes to nothing.
+#[test]
+fn an_access_unit_without_a_start_code_is_an_error() {
+	use crate::codec::Codec;
+	use crate::mock::{Mock, State};
+
+	for (codec, unit) in [
+		(Codec::H264, [0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21]),
+		(Codec::H265, [0, 0, 0, 4, 0x26, 0x01, 0xaf, 0x09]),
+	] {
+		let (display, _mock) = Mock::open(State::default());
+		let mut decoder = super::Decoder::from_display(display, codec).unwrap();
+		let failed = decoder.decode(&unit, 0).expect_err("length-prefixed input decodes");
+		assert!(failed.error.to_string().contains("start code"), "{failed:#}");
+		decoder
+			.decode_exported(&unit, 1)
+			.expect_err("length-prefixed input decodes");
+		assert!(decoder.decode(&[], 2).expect("an empty unit").is_empty());
+	}
+}
+
+/// A picture that does not download is the only one lost: the others of the call come back with the
+/// error, from a decode and from a flush, and nothing stays queued behind it.
+#[test]
+fn a_failed_download_loses_only_its_picture() {
+	use super::export;
+	use crate::codec::Codec;
+	use crate::mock::{Mock, State};
+
+	let units = gap_before_a_non_reference();
+	let timestamps = |frames: &[super::Frame]| frames.iter().map(|frame| frame.timestamp).collect::<Vec<_>>();
+	// Decodes three pictures without taking them, the second of which will not sync.
+	let queued = || {
+		let (display, mock) = Mock::open(State::default());
+		let mut decoder = super::Decoder::from_display(display, Codec::H264).unwrap();
+		for (index, (unit, _)) in units[..3].iter().enumerate() {
+			decoder.submit(unit, index as u64).unwrap();
+		}
+		decoder.reset();
+		let handles: Vec<_> = decoder.ready().clone();
+		assert_eq!(handles.len(), 3);
+		mock.state().undecodable = vec![export(&handles[1]).expect("export").surface_id()];
+		(decoder, mock)
+	};
+
+	let (mut decoder, _mock) = queued();
+	let failed = decoder.flush().expect_err("the second picture downloads");
+	assert_eq!(timestamps(&failed.frames), [0, 2]);
+	assert!(format!("{failed:#}").contains("timestamp 1"), "{failed:#}");
+	assert!(decoder.flush().expect("nothing is left queued").is_empty());
+
+	let (mut decoder, _mock) = queued();
+	let failed = decoder
+		.decode(&units[0].0, 3)
+		.expect_err("the second picture downloads");
+	assert_eq!(timestamps(&failed.frames), [0, 2, 3]);
+	assert!(
+		decoder.decode(&units[1].0, 4).is_ok(),
+		"a lost picture blocks later ones"
+	);
+
+	// An access unit that fails as well names both failures.
+	let (mut decoder, _mock) = queued();
+	let failed = decoder.decode(b"no start code", 3).expect_err("no picture in it");
+	assert_eq!(timestamps(&failed.frames), [0, 2]);
+	let message = format!("{failed:#}");
+	assert!(
+		message.contains("timestamp 1") && message.contains("start code"),
+		"{message}"
+	);
+}
+
+/// The frame lends its descriptors, so the surface they name stays out of the pool until it drops.
+#[test]
+fn an_exported_frame_lends_its_layout() {
+	use crate::codec::Codec;
+	use crate::mock::{Mock, State};
+
+	let (display, _mock) = Mock::open(State::default());
+	let mut decoder = super::Decoder::from_display(display, Codec::H264).unwrap();
+	let mut frames = decoder.decode_exported(&gap_before_a_non_reference()[0].0, 0).unwrap();
+	frames.extend(decoder.flush_exported().unwrap());
+	let [frame] = &frames[..] else {
+		panic!("one picture: {frames:?}");
+	};
+	let objects: Vec<_> = frame.objects().collect();
+	let [layer] = frame.layers() else {
+		panic!("one composed layer");
+	};
+	assert_eq!(objects.len(), 1);
+	assert_eq!((layer.num_planes, layer.offset[1]), (2, 64 * 64));
+	objects[0].try_clone_fd().expect("duplicate the descriptor");
 }

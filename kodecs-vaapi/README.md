@@ -58,8 +58,8 @@ when upgrading from [`moq-vaapi`](https://github.com/moq-dev/vaapi).
 - **DMA-BUF import and video post-processing.** `dmabuf` wraps a DRM PRIME
   buffer as a surface without copying it; `vpp` blits one surface into another
   through `VAEntrypointVideoProc`, scaling, converting, and re-tiling on the
-  way. `Processor::resize` scales into NV12 surfaces it recycles per size, so a
-  stream of resizes costs no allocation per frame.
+  way. `Processor::resize` scales into NV12 surfaces it recycles for the last 8
+  sizes used, so a stream of resizes costs no allocation per frame.
 - **H.264 and H.265 decode** over VA-API: one Annex-B access unit in,
   tightly-packed NV12 out, with in-stream parameter sets, a conformant DPB, and
   mid-stream resolution changes. H.264 covers reference marking, reordering,

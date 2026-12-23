@@ -8,36 +8,32 @@
 //!   blits into NV12 surfaces it recycles per size and exports the result.
 //! - Color conversion: blit a packed RGB or YUYV surface into an NV12 one, the
 //!   format an encoder takes. [`Processor::blit`] takes the YUV space to write.
-//! - Re-tiling: blit into a surface of the same size and format. The destination
-//!   is one the driver allocated for itself, so the blit rewrites the pixels
-//!   into whatever tiling the driver prefers for a fresh allocation. That is how
-//!   a DMA-BUF carrying a format modifier some other API refuses to import
-//!   becomes one it accepts. Measured on Intel Meteor Lake with iHD 26.1.5 (the
-//!   `retile_round_trip` test prints it), a decode target exports at
-//!   `0x100000000000009` (`I915_FORMAT_MOD_4_TILED`), which Mesa's Vulkan driver
-//!   lists, so that combination does not need it. Older iHD releases wrote
-//!   `Y_TILED` (`0x100000000000002`), which Mesa does not list.
+//! - Re-tiling: blit into a surface the driver allocated for itself, which
+//!   rewrites the pixels into whatever tiling it prefers. That is how a DMA-BUF
+//!   carrying a format modifier some other API refuses to import becomes one it
+//!   accepts.
 //!
 //! ```no_run
 //! # fn example(buffer: kodecs_vaapi::dmabuf::DmaBuf) -> anyhow::Result<()> {
 //! use kodecs_vaapi::vpp::Processor;
 //!
 //! let processor = Processor::new("/dev/dri/renderD128")?;
-//! let retiled = processor.retile(buffer)?;
-//! let exported = retiled.export_prime().map_err(|e| anyhow::anyhow!("export: {e:?}"))?;
-//! # let _ = exported;
+//! let input = processor.import(buffer)?;
+//! let scaled = processor.resize(&input, (1280, 720), None, None)?;
+//! for object in scaled.objects() {
+//!     println!("{:?} with modifier {:#x}", object.fd, object.modifier);
+//! }
 //! # Ok(())
 //! # }
 //! ```
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::decode::ExportedFrame;
-use crate::dmabuf::{rt_format, DmaBuf};
+use crate::dmabuf::DmaBuf;
 use crate::pool::SurfacePool;
 use crate::{
 	bindings, BufferType, Color, Config as VaConfig, Context, Display, Picture, ProcColorProperties,
@@ -50,7 +46,7 @@ const PRIMARIES_BT709: u8 = 1;
 const TRANSFER_BT709: u8 = 1;
 const MATRIX_UNSPECIFIED: u8 = 2;
 
-/// Checks that `display`'s driver offers video post-processing, which is what [`Processor::with_display`] needs of a render node.
+/// Checks that `display`'s driver offers video post-processing, which is what [`Processor`] needs of a render node.
 ///
 /// # Errors
 ///
@@ -67,18 +63,18 @@ pub fn probe(display: &Display) -> anyhow::Result<()> {
 
 /// A video post-processor on one device.
 ///
-/// Holds the display, the VPP configuration, and per destination size a
-/// processing context and the surfaces [`resize`](Self::resize) writes into,
-/// which are what cost something to build. A caller converting every frame of
-/// a stream, or of a few renditions, pays for each once.
+/// Holds the display, the VPP configuration, and for the last 8 destination
+/// sizes used a processing context and the surface [`resize`](Self::resize)
+/// writes into, which are what cost something to build. A caller converting
+/// every frame of a stream, or of a few renditions, pays for each once, and a
+/// source that keeps changing size holds no more than that.
 pub struct Processor {
 	display: Display,
 	/// How the driver reads a named color space; see [`Colors`].
 	colors: Colors,
-	/// The NV12 surfaces [`resize`](Self::resize) writes into, recycled per size.
-	outputs: RefCell<HashMap<(u32, u32), SurfacePool>>,
+	/// The sizes in use, at most [`MAX_SIZES`], the last used at the end.
 	// Drop order: the contexts before the config they were created from.
-	contexts: RefCell<HashMap<(u32, u32), Rc<Context>>>,
+	destinations: RefCell<Vec<Destination>>,
 	config: VaConfig,
 }
 
@@ -99,7 +95,7 @@ impl Processor {
 	///
 	/// Mirrors [`Display::open`], and is what a caller with no opinion about
 	/// which GPU should use. A machine with more than one wants
-	/// [`Processor::new`] or [`Processor::with_display`] instead.
+	/// [`Processor::new`] instead.
 	pub fn open() -> anyhow::Result<Self> {
 		let (_, display) =
 			crate::display::open_first(probe).map_err(|e| e.context("find a render node that post-processes video"))?;
@@ -108,14 +104,13 @@ impl Processor {
 
 	/// Configures an already open display for video post-processing.
 	///
-	/// Sharing the display with a decoder or an encoder is what lets a surface
-	/// move between them: a surface belongs to the display that created it.
+	/// The encoder shares its own, since a surface belongs to the display that created it.
 	///
 	/// # Errors
 	///
 	/// Fails when the device has no `VAEntrypointVideoProc`, which is how a
 	/// caller finds out before the first frame rather than during it.
-	pub fn with_display(display: Display) -> anyhow::Result<Self> {
+	pub(crate) fn with_display(display: Display) -> anyhow::Result<Self> {
 		// Asking for the attribute is the probe: a device without the VPP
 		// entrypoint fails here instead of at vaCreateConfig, with an error that
 		// says which entrypoint was missing.
@@ -147,13 +142,12 @@ impl Processor {
 		Ok(Self {
 			display,
 			colors,
-			outputs: RefCell::new(HashMap::new()),
-			contexts: RefCell::new(HashMap::new()),
+			destinations: RefCell::new(Vec::new()),
 			config,
 		})
 	}
 
-	/// Returns the display this processor runs on, to share with a decoder or an encoder.
+	/// Returns the display this processor runs on, to create the surfaces [`blit`](Self::blit) takes.
 	pub fn display(&self) -> &Display {
 		&self.display
 	}
@@ -200,13 +194,13 @@ impl Processor {
 			anyhow::bail!("a VPP blit between surfaces of another display");
 		}
 		let size = output.size();
-		let context = self.context(size)?;
+		let context = self.destination(size, |destination| Rc::clone(&destination.context))?;
 		let parameters = pipeline(input.id(), self.colors, input_color, output_color);
 		let result = run_blit(&context, output, parameters);
 		if result.is_err() {
 			// A picture that failed half way can leave the context mid-picture,
 			// so the next blit of this size starts on a fresh one.
-			self.contexts.borrow_mut().remove(&size);
+			self.destinations.borrow_mut().retain(|kept| kept.size != size);
 		}
 		result
 	}
@@ -217,7 +211,8 @@ impl Processor {
 	/// allocation per frame: once the returned frame drops, its surface is the
 	/// next one written at that size. A frame still held is never written over;
 	/// the next resize allocates another surface instead. At most one free
-	/// surface is kept per size, and any returned past that is destroyed. See
+	/// surface is kept for each of the last 8 sizes used, and any other is
+	/// destroyed once its frame drops. See
 	/// [`blit`](Self::blit) for the colors.
 	///
 	/// The frame's timestamp is zero, for the caller to set.
@@ -233,86 +228,58 @@ impl Processor {
 		input_color: Option<Color>,
 		output_color: Option<Color>,
 	) -> anyhow::Result<ExportedFrame> {
-		let output = self
-			.outputs
-			.borrow_mut()
-			.entry(size)
-			.or_insert_with(|| {
-				let hint = UsageHint::USAGE_HINT_VPP_WRITE | UsageHint::USAGE_HINT_EXPORT;
-				SurfacePool::new(&self.display, size, hint, 1)
-			})
-			.alloc()?;
+		let output = self.destination(size, |destination| destination.outputs.alloc())??;
 		self.blit(input, output.get(), input_color, output_color)?;
 		Ok(ExportedFrame::export(Arc::new(output), 0, size)?)
 	}
 
-	/// Blits `input` into a new driver-allocated surface of `fourcc`, `width` and `height`.
-	///
-	/// The destination is hinted as post-processing output that will be
-	/// exported, so [`Surface::export_prime`] works on it. See
-	/// [`blit`](Self::blit) for the colors.
-	///
-	/// # Errors
-	///
-	/// Fails for a format with no render target mapping, when the destination
-	/// cannot be allocated, and as [`blit`](Self::blit) does.
-	fn process<D: SurfaceMemoryDescriptor>(
-		&self,
-		input: &Surface<D>,
-		fourcc: u32,
-		(width, height): (u32, u32),
-		input_color: Option<Color>,
-		output_color: Option<Color>,
-	) -> anyhow::Result<Surface<()>> {
-		let rt_format = rt_format(fourcc).ok_or_else(|| anyhow::anyhow!("no RT format for fourcc {fourcc:#x}"))?;
-		let output = self
-			.display
-			.create_surfaces(
-				rt_format,
-				Some(fourcc),
-				width,
-				height,
-				Some(UsageHint::USAGE_HINT_VPP_WRITE | UsageHint::USAGE_HINT_EXPORT),
-				vec![()],
-			)
-			.map_err(|e| anyhow::anyhow!("allocate a {width}x{height} VPP output surface: {e:?}"))?
-			.pop()
-			.ok_or_else(|| anyhow::anyhow!("vaCreateSurfaces returned no surface"))?;
-
-		self.blit(input, &output, input_color, output_color)?;
-		Ok(output)
+	/// Runs `use_destination` on what is kept for `size`, building it on first use in place of the
+	/// size unused the longest once [`MAX_SIZES`] are kept.
+	fn destination<T>(&self, size: (u32, u32), use_destination: impl FnOnce(&Destination) -> T) -> anyhow::Result<T> {
+		let mut destinations = self.destinations.borrow_mut();
+		let destination = match destinations.iter().position(|kept| kept.size == size) {
+			Some(index) => destinations.remove(index),
+			None => {
+				let destination = Destination::new(&self.display, &self.config, size)?;
+				if destinations.len() == MAX_SIZES {
+					destinations.remove(0);
+				}
+				destination
+			}
+		};
+		destinations.push(destination);
+		Ok(use_destination(destinations.last().expect("pushed above")))
 	}
+}
 
-	/// Imports `buffer` and blits it into a driver-allocated surface of the same format and size.
-	///
-	/// This is the whole re-tile. Export the result with
-	/// [`Surface::export_prime`] and read the modifier off the object to see what
-	/// the driver chose.
-	/// Destroying the returned surface does not invalidate an export taken from
-	/// it, since the exported descriptor holds its own reference on the
-	/// underlying buffer.
-	pub fn retile(&self, buffer: DmaBuf) -> anyhow::Result<Surface<()>> {
-		let fourcc = buffer
-			.fourcc()
-			.ok_or_else(|| anyhow::anyhow!("no VA-API format for DRM format {:#010x}", buffer.drm_format))?;
-		let input = self.import(buffer)?;
-		self.process(&input, fourcc, input.size(), None, None)
-	}
+/// The most destination sizes a [`Processor`] keeps ready.
+///
+/// Enough for every size of a full adaptive ladder: the one in Apple's HLS Authoring
+/// Specification has nine rungs, some sharing a size. A caller cycling through more still works,
+/// building a context and a surface for each.
+const MAX_SIZES: usize = 8;
 
-	/// Returns the processing context for a destination of `size`, building it on first use.
-	fn context(&self, (width, height): (u32, u32)) -> anyhow::Result<Rc<Context>> {
-		let mut contexts = self.contexts.borrow_mut();
-		if let Some(context) = contexts.get(&(width, height)) {
-			return Ok(Rc::clone(context));
-		}
+/// What a [`Processor`] keeps for one destination size.
+struct Destination {
+	size: (u32, u32),
+	context: Rc<Context>,
+	/// The NV12 surfaces [`Processor::resize`] writes into. Empty until it does.
+	outputs: SurfacePool,
+}
+
+impl Destination {
+	fn new(display: &Display, config: &VaConfig, (width, height): (u32, u32)) -> anyhow::Result<Self> {
 		// No render targets: a VPP context takes its destination per picture, and
 		// binding it to one surface would make every other destination a rebuild.
-		let context = self
-			.display
-			.create_context::<()>(&self.config, width, height, None, true)
+		let context = display
+			.create_context::<()>(config, width, height, None, true)
 			.map_err(|e| anyhow::anyhow!("create a {width}x{height} VPP context: {e:?}"))?;
-		contexts.insert((width, height), Rc::clone(&context));
-		Ok(context)
+		let hint = UsageHint::USAGE_HINT_VPP_WRITE | UsageHint::USAGE_HINT_EXPORT;
+		Ok(Self {
+			size: (width, height),
+			context,
+			outputs: SurfacePool::new(display, (width, height), hint, 1),
+		})
 	}
 }
 
@@ -394,153 +361,4 @@ fn pipeline(
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::testing::{inode, surface_with};
-	use crate::{VA_FOURCC_NV12, VA_RT_FORMAT_YUV420};
-
-	/// A driver-allocated NV12 surface survives a round trip through the
-	/// post-processor, and the modifier the driver picked is printed.
-	///
-	/// What it asserts is that the whole sequence runs (import an exported
-	/// DMA-BUF, blit, export the result); the modifier the driver picks is
-	/// hardware policy, so it is printed rather than asserted.
-	#[test]
-	#[ignore = "requires a VA-API render node"]
-	fn retile_round_trip() {
-		let display = crate::testing::display();
-		let processor = Processor::with_display(display).expect("device has no video post-processing entrypoint");
-
-		// A decode-hinted surface, which is the allocation whose tiling is the
-		// problem a re-tile exists for.
-		let mut surfaces = processor
-			.display()
-			.create_surfaces(
-				VA_RT_FORMAT_YUV420,
-				Some(VA_FOURCC_NV12),
-				640,
-				480,
-				Some(UsageHint::USAGE_HINT_DECODER | UsageHint::USAGE_HINT_EXPORT),
-				vec![()],
-			)
-			.expect("allocate a decode surface");
-		let decoded = surfaces.pop().expect("one surface");
-		let exported = decoded.export_prime().expect("export the decode surface");
-		let source_modifier = exported.objects[0].drm_format_modifier;
-		let (fourcc, size, planes) = (
-			exported.fourcc,
-			(exported.width, exported.height),
-			exported.layers[0].num_planes,
-		);
-		let buffer = DmaBuf::from_prime(exported).expect("a composed export is one object");
-
-		let retiled = processor.retile(buffer).expect("re-tile the decode surface");
-		let output = retiled.export_prime().expect("export the re-tiled surface");
-		let target_modifier = output.objects[0].drm_format_modifier;
-
-		eprintln!("modifier {source_modifier:#x} -> {target_modifier:#x}");
-		assert_eq!(output.fourcc, fourcc, "the blit preserves the pixel format");
-		assert_eq!((output.width, output.height), size);
-		assert_eq!(output.objects.len(), 1, "a composed export is one object");
-		assert_eq!(
-			output.layers[0].num_planes, planes,
-			"the blit preserves the plane count"
-		);
-	}
-	/// An NV12 surface whose left half has luma `left` and right half `right`, so a crop and a scale differ.
-	fn split_surface(processor: &Processor, (width, height): (u32, u32), [left, right]: [u8; 2]) -> Surface<()> {
-		let (w, h) = (width as usize, height as usize);
-		surface_with(
-			processor.display(),
-			VA_FOURCC_NV12,
-			VA_RT_FORMAT_YUV420,
-			(width, height),
-			|data, image| {
-				for y in 0..h {
-					let row = image.offsets[0] as usize + y * image.pitches[0] as usize;
-					data[row..row + w / 2].fill(left);
-					data[row + w / 2..row + w].fill(right);
-				}
-				for y in 0..h / 2 {
-					let row = image.offsets[1] as usize + y * image.pitches[1] as usize;
-					data[row..row + w].fill(128);
-				}
-			},
-		)
-	}
-
-	/// Reads `frame` back and returns the luma at the middle of its left and right halves.
-	fn halves(frame: &ExportedFrame) -> [u8; 2] {
-		let data = frame.download().expect("read the frame back").data;
-		let (w, h) = (frame.width as usize, frame.height as usize);
-		assert_eq!(data.len(), w * h * 3 / 2);
-		[data[h / 2 * w + w / 8], data[h / 2 * w + w * 7 / 8]]
-	}
-
-	/// Whether every value is within 4 of the expected one.
-	fn near(actual: [u8; 2], expected: [u8; 2]) -> bool {
-		actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) < 4)
-	}
-
-	/// A surface scaled by the processor exports and reads back at its new
-	/// size, with the picture scaled rather than cropped.
-	#[test]
-	#[ignore = "requires a VA-API render node"]
-	fn a_scaled_surface_reads_back_at_its_new_size() {
-		let display = crate::testing::display();
-		let processor = Processor::with_display(display).expect("device has no video post-processing entrypoint");
-
-		let source = split_surface(&processor, (640, 480), [40, 200]);
-		let exported = processor
-			.resize(&source, (320, 240), None, None)
-			.expect("scale the surface");
-		assert_eq!((exported.width, exported.height), (320, 240));
-		assert_eq!(exported.descriptor.fourcc, VA_FOURCC_NV12);
-		let read = halves(&exported);
-		assert!(near(read, [40, 200]), "read back {read:?}");
-	}
-
-	/// A resize writes into the surface of an output that was let go, never
-	/// into one still held, and keeps at most one free surface per size.
-	#[test]
-	#[ignore = "requires a VA-API render node"]
-	fn a_released_output_is_written_into_again() {
-		let display = crate::testing::display();
-		let processor = Processor::with_display(display).expect("device has no video post-processing entrypoint");
-		let dark_left = split_surface(&processor, (640, 480), [40, 200]);
-		let dark_right = split_surface(&processor, (640, 480), [200, 40]);
-		let size = (320, 240);
-		let resize = |source| processor.resize(source, size, None, None).expect("resize");
-
-		let first = resize(&dark_left);
-		let released = inode(&first.descriptor.objects[0].fd);
-		drop(first);
-		let held = resize(&dark_left);
-		assert_eq!(
-			inode(&held.descriptor.objects[0].fd),
-			released,
-			"the released output was not written into again"
-		);
-
-		let other = resize(&dark_right);
-		assert_ne!(
-			inode(&other.descriptor.objects[0].fd),
-			inode(&held.descriptor.objects[0].fd),
-			"an output still held was written over"
-		);
-		let (read, other_read) = (halves(&held), halves(&other));
-		assert!(near(read, [40, 200]), "the held output now reads {read:?}");
-		assert!(near(other_read, [200, 40]), "the second output reads {other_read:?}");
-
-		drop(held);
-		drop(other);
-		let outputs = processor.outputs.borrow();
-		let pool = &outputs[&size];
-		assert_eq!(pool.allocated.get(), 2, "two outputs held at once need two surfaces");
-		assert_eq!(
-			pool.free.surfaces.lock().unwrap().len(),
-			1,
-			"one free surface is kept per size, and the other destroyed"
-		);
-	}
-}
+mod test;

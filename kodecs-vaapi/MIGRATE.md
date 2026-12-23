@@ -1,5 +1,43 @@
 # Migrating kodecs-vaapi
 
+## kodecs-vaapi 0.6 -> 0.7
+
+`ExportedFrame::descriptor` is private, since moving it out let the decoder
+reuse a surface still being shown. Read the layout through
+`ExportedFrame::layers` and borrow each DMA-BUF from `ExportedFrame::objects`,
+whose `modifier` was `drm_format_modifier`. For an API that takes ownership of a
+descriptor, `ExportedObject::try_clone_fd` duplicates one: keep the frame until
+nothing reads the duplicate.
+
+```rust,no_run
+# fn show(frame: &kodecs_vaapi::decode::ExportedFrame) -> std::io::Result<()> {
+for object in frame.objects() {
+    let owned = object.try_clone_fd()?;
+    # drop(owned);
+}
+for layer in frame.layers() {
+    println!("{:#010x}: {:?} {:?}", layer.drm_format, layer.offset, layer.pitch);
+}
+# Ok(())
+# }
+```
+
+`Decoder::flush` returns `DecodeError` instead of `anyhow::Error`. When a picture
+does not download, `Decoder::decode` and `Decoder::flush` lose that one alone and
+return the others in `DecodeError::frames`. `DecodeError` now displays as
+"decode the stream".
+
+An access unit with no Annex-B start code, such as length-prefixed input, is a
+`DecodeError` instead of a logged warning and no pictures.
+
+`encode::Encoder::new` refuses a `framerate` above 65535.
+
+`Image` is private; read a picture back with `ExportedFrame::download`.
+`Processor::with_display` is gone: open a processor with `Processor::new`, and
+create the surfaces it blits on `Processor::display`. `Processor::retile` is gone
+too: `Processor::import` the buffer, then `Processor::blit` it into a surface
+created at the same size and format.
+
 ## kodecs-vaapi 0.5 -> 0.6
 
 `Codec` is now non-exhaustive. Add a wildcard arm to matches and handle

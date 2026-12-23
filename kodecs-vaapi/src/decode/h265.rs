@@ -172,11 +172,10 @@ impl Decoder {
 		}
 	}
 
-	/// Decodes one access unit into the ready queue, returning how many NAL units it held.
-	pub(super) fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<usize> {
+	/// Decodes one access unit into the ready queue.
+	pub(super) fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
 		// A skipped RASL still owns its dependent segments until the picture ends.
 		let mut current: Option<(SliceHeader, Arc<Pps>, Option<CurrentPicture>)> = None;
-		let mut count = 0usize;
 
 		for nalu in nalus(access_unit)? {
 			let nalu = match nalu {
@@ -190,7 +189,6 @@ impl Decoder {
 					bail!("parse {kind:?} header: {e}");
 				}
 			};
-			count += 1;
 			// A base-layer decoder discards the NAL units of every other layer
 			// (Annex A), whose parameter set ids would collide with its own.
 			if nalu.header.nuh_layer_id > 0 {
@@ -269,7 +267,7 @@ impl Decoder {
 			self.finish_picture(picture)?;
 		}
 
-		Ok(count)
+		Ok(())
 	}
 
 	/// Moves the DPB to the ready queue and forgets the state the next picture

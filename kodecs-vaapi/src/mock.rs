@@ -14,12 +14,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::api::VaApi;
 use crate::bindings::{
-	VABufferID, VABufferType, VACodedBufferSegment, VAConfigAttrib, VAConfigID, VAContextID,
+	VABufferID, VABufferType, VACodedBufferSegment, VAConfigAttrib, VAConfigAttribType, VAConfigID, VAContextID,
 	VADRMPRIMESurfaceDescriptor, VADisplay, VAEntrypoint, VAImage, VAImageFormat, VAImageID,
 	VAPictureParameterBufferH264, VAPictureParameterBufferHEVC, VAProcPipelineParameterBuffer, VAProfile,
 	VASliceParameterBufferH264, VASliceParameterBufferHEVC, VAStatus, VASurfaceAttrib, VASurfaceAttribType,
-	VASurfaceID, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_HEVC_INVALID,
-	VA_STATUS_ERROR_OPERATION_FAILED, VA_STATUS_SUCCESS, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+	VASurfaceID, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_HEVC_INVALID, VA_RT_FORMAT_YUV420,
+	VA_STATUS_ERROR_DECODING_ERROR, VA_STATUS_ERROR_OPERATION_FAILED, VA_STATUS_SUCCESS,
+	VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
 };
 use crate::codec::Codec;
 use crate::Display;
@@ -80,6 +81,10 @@ pub(crate) struct State {
 	pub(crate) surfaces_left: Option<usize>,
 	/// Whether `vaCreateBuffer` fails.
 	pub(crate) fail_buffers: bool,
+	/// Whether `vaCreateContext` fails.
+	pub(crate) fail_contexts: bool,
+	/// Surfaces that fail to sync, as a picture that did not decode does.
+	pub(crate) undecodable: Vec<VASurfaceID>,
 	/// Whether `vaMapBuffer` fails.
 	pub(crate) fail_map: bool,
 	/// Whether `vaDeriveImage` fails, so a read-back takes `vaCreateImage` and `vaGetImage`.
@@ -184,6 +189,12 @@ impl State {
 		self.own.live.surfaces.len()
 	}
 
+	/// How many contexts are made and not yet destroyed.
+	#[cfg(test)]
+	pub(crate) fn live_contexts(&self) -> usize {
+		self.own.live.contexts.len()
+	}
+
 	/// Whether the display terminated, which it does once nothing refers to it.
 	pub(crate) fn terminated(&self) -> bool {
 		self.own.terminated
@@ -262,6 +273,10 @@ impl State {
 		};
 		let (codec, size) = (state.codec, state.size);
 
+		if let Some(surface) = self.own.live.surfaces.get_mut(&target) {
+			surface.written = true;
+			surface.pending = true;
+		}
 		if codec.is_none() {
 			return;
 		}
@@ -390,11 +405,6 @@ impl State {
 				}
 				_ => ensure!(false, "slice data where its parameters belong"),
 			}
-		}
-
-		if let Some(surface) = self.own.live.surfaces.get_mut(&target) {
-			surface.written = true;
-			surface.pending = true;
 		}
 	}
 }
@@ -669,6 +679,9 @@ impl VaApi for Mock {
 		context: *mut VAContextID,
 	) -> VAStatus {
 		let mut state = self.check(dpy);
+		if state.fail_contexts {
+			return status(true);
+		}
 		let profile = state.own.live.configs.get(&config_id).copied();
 		ensure!(
 			profile.is_some(),
@@ -954,6 +967,9 @@ impl VaApi for Mock {
 
 	unsafe fn vaSyncSurface(&self, dpy: VADisplay, render_target: VASurfaceID) -> VAStatus {
 		let mut state = self.check(dpy);
+		if state.undecodable.contains(&render_target) {
+			return VA_STATUS_ERROR_DECODING_ERROR as VAStatus;
+		}
 		match state.surface(render_target, "vaSyncSurface") {
 			Some(surface) => {
 				surface.pending = false;
@@ -1129,18 +1145,28 @@ impl VaApi for Mock {
 		status(false)
 	}
 
-	// The calls below are not faked yet; a test reaching one fails loudly.
-
 	unsafe fn vaGetConfigAttributes(
 		&self,
-		_dpy: VADisplay,
+		dpy: VADisplay,
 		_profile: VAProfile::Type,
 		_entrypoint: VAEntrypoint::Type,
-		_attrib_list: *mut VAConfigAttrib,
-		_num_attribs: c_int,
+		attrib_list: *mut VAConfigAttrib,
+		num_attribs: c_int,
 	) -> VAStatus {
-		unimplemented!("vaGetConfigAttributes")
+		drop(self.check(dpy));
+		ensure!(num_attribs == 1, "the crate asks for attributes one at a time");
+		// Safe because libva's contract makes `num_attribs` attributes at `attrib_list` writable.
+		let attrib = unsafe { &mut *attrib_list };
+		ensure!(
+			attrib.type_ == VAConfigAttribType::VAConfigAttribRTFormat,
+			"a query for attribute {}, which the fake does not answer",
+			attrib.type_
+		);
+		attrib.value = VA_RT_FORMAT_YUV420;
+		status(false)
 	}
+
+	// The call below is not faked yet; a test reaching it fails loudly.
 
 	unsafe fn vaQuerySurfaceAttributes(
 		&self,

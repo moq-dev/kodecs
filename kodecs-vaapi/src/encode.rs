@@ -133,7 +133,7 @@ pub struct Config {
 	pub width: u32,
 	/// Visible frame height in pixels.
 	pub height: u32,
-	/// Frames per second used for timing and rate control.
+	/// Frames per second used for timing and rate control, 0 when unknown.
 	pub framerate: u32,
 	/// The bitrate in bits per second the stream is held to. A calm scene
 	/// spends less; see [`RateControl`]. A picture [`qp`](Self::qp)'s ceiling
@@ -320,7 +320,8 @@ impl Encoder {
 	///
 	/// # Errors
 	///
-	/// Fails when the frame size is zero or odd or outside the driver's [`Limits`], when [`Config::qp`] is empty,
+	/// Fails when the frame size is zero or odd or outside the driver's [`Limits`], when [`Config::framerate`]
+	/// exceeds 65535, when [`Config::qp`] is empty,
 	/// exceeds its codec’s bounds or ends at 0, when libva cannot be loaded, when the named node cannot be opened
 	/// or does not encode the codec (a named node is never swapped for
 	/// another), when no node encodes it, and when the driver refuses the
@@ -332,6 +333,14 @@ impl Encoder {
 		let (width, height) = (config.width, config.height);
 		if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
 			anyhow::bail!("a {width}x{height} frame, which 4:2:0 chroma needs nonzero and even");
+		}
+		// The driver's rate control takes 16 bits of it, and the VUI's field rate doubles it.
+		if config.framerate > u32::from(u16::MAX) {
+			anyhow::bail!(
+				"a framerate of {}, above the {} VA-API carries",
+				config.framerate,
+				u16::MAX
+			);
 		}
 		let qp = quantizers(config.codec, config.qp.as_ref())?;
 		let codec = config.codec;
@@ -1898,8 +1907,8 @@ mod tests {
 			let format = image_format(&display, VA_FOURCC_NV12);
 			upload_nv12(format, &mut surface, width, height, &frame).expect("upload");
 
-			let image =
-				crate::Image::create_from(&surface, format, (width, height), (width, height)).expect("read back");
+			let image = crate::image::Image::create_from(&surface, format, (width, height), (width, height))
+				.expect("read back");
 			let (va_image, data) = (*image.image(), image.as_ref());
 			let (w, h) = (width as usize, height as usize);
 			for (plane, rows, src) in [(0, h, &frame[..w * h]), (1, h / 2, &frame[w * h..])] {
@@ -2213,6 +2222,24 @@ mod tests {
 			..config(Codec::H264)
 		})
 		.expect("build the SPS and PPS for framerate 0");
+	}
+
+	/// Refused before a device opens: 16 bits hold it, and past 2^31 its field rate wrapped.
+	#[test]
+	fn a_framerate_past_16_bits_is_refused() {
+		for framerate in [1 << 16, 1 << 31, u32::MAX] {
+			let refused = Encoder::new(Config {
+				framerate,
+				..config(Codec::H264)
+			});
+			let error = refused.err().expect("a framerate VA-API cannot carry");
+			assert!(error.to_string().contains("framerate"), "{error:#}");
+		}
+		build_sps_pps(&Config {
+			framerate: u32::from(u16::MAX),
+			..config(Codec::H264)
+		})
+		.expect("the highest framerate accepted fits the SPS");
 	}
 
 	/// Returns the limited-range Y'CbCr of an RGB color, per BT.601 or BT.709.

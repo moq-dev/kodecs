@@ -40,6 +40,7 @@
 //! hold 8-bit samples decoded the same way. Left and top cropping are rejected;
 //! right and bottom cropping are supported.
 
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -51,12 +52,12 @@ use crate::codec::h264::picture::{PictureData, Reference};
 use crate::codec::Codec;
 use crate::pool::{PooledSurface, SurfacePool};
 use crate::{
-	bindings, Buffer, BufferType, Config as VaConfig, Context, Display, DrmPrimeSurfaceDescriptor, H264PicFields,
-	H264SeqFields, IQMatrix, IQMatrixBufferH264, Image, Picture, PictureH264, PictureParameter,
-	PictureParameterBufferH264, SliceParameter, SliceParameterBufferH264, Surface, UsageHint, VAConfigAttrib,
-	VAConfigAttribType, VAEntrypoint, VAProfile, VaError, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID,
-	VA_PICTURE_H264_LONG_TERM_REFERENCE, VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RT_FORMAT_YUV420,
-	VA_SLICE_DATA_FLAG_ALL,
+	bindings, image::Image, Buffer, BufferType, Config as VaConfig, Context, Display, DrmPrimeSurfaceDescriptor,
+	DrmPrimeSurfaceDescriptorLayer, H264PicFields, H264SeqFields, IQMatrix, IQMatrixBufferH264, Picture, PictureH264,
+	PictureParameter, PictureParameterBufferH264, SliceParameter, SliceParameterBufferH264, Surface, UsageHint,
+	VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile, VaError, VA_FOURCC_NV12, VA_INVALID_ID,
+	VA_PICTURE_H264_INVALID, VA_PICTURE_H264_LONG_TERM_REFERENCE, VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+	VA_RT_FORMAT_YUV420, VA_SLICE_DATA_FLAG_ALL,
 };
 use kodecs_h264::{
 	Marking, Matrix, Mmco, Modification, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader,
@@ -111,23 +112,34 @@ pub struct Frame {
 /// One decoded picture, left in the surface the hardware wrote it into.
 ///
 /// The GPU counterpart of [`Frame`]: same picture, same timestamp, but a DRM
-/// PRIME descriptor for the surface rather than a copy of its pixels. The
-/// descriptor owns the exported file descriptors and the surface travels with
-/// it, so both the allocation and libva's handle on it outlive the decoder.
+/// PRIME export of the surface rather than a copy of its pixels. The frame owns
+/// the exported file descriptors and the surface, so both the allocation and
+/// libva's handle on it outlive the decoder.
 ///
 /// The export is NV12 in one object holding both planes, which is what the
-/// Intel and AMD drivers produce. Read the modifier off the object before
+/// Intel and AMD drivers produce. Read the modifier off [`objects`](Self::objects) before
 /// assuming anything about the layout: a decode target is tiled, and the plane
 /// pitches carry padding the visible size does not imply. That is also why
 /// [`ExportedFrame::download`] goes back through the surface instead of reading
 /// the file descriptor as rows.
 ///
 /// Dropping the frame hands its surface back to the decoder, which decodes a
-/// later picture into it. So keep the frame for as long as anything reads the
-/// descriptor or an import of it: a GPU consumer holds it until the work that
+/// later picture into it. The frame therefore only lends its descriptors, and a
+/// consumer that clones or imports one keeps the frame for as long as anything
+/// reads it: a GPU consumer holds it until the work that
 /// samples it has finished, not merely until that work is submitted. A frame
 /// that outlives its decoder, or the sequence it was decoded in, releases its
 /// surface to the driver instead.
+///
+/// A lent descriptor cannot outlive the frame:
+///
+/// ```compile_fail,E0505
+/// fn outlive(frame: kodecs_vaapi::decode::ExportedFrame) {
+///     let object = frame.objects().next().unwrap();
+///     drop(frame);
+///     println!("{:?}", object.fd);
+/// }
+/// ```
 ///
 /// This is [`Send`] and [`Sync`] even though [`Decoder`] is neither: a surface
 /// is a display and an id, both of which libva serializes internally, and none
@@ -140,13 +152,36 @@ pub struct ExportedFrame {
 	pub width: u32,
 	/// Visible height in pixels.
 	pub height: u32,
-	/// The surface's export: format, modifier, and the offset and pitch of each
-	/// plane.
-	pub descriptor: DrmPrimeSurfaceDescriptor,
+	/// The surface's export. Private, so its descriptors never leave without
+	/// `surface`, which is what keeps the decoder off the memory they name.
+	pub(crate) descriptor: DrmPrimeSurfaceDescriptor,
 	/// The surface the picture was decoded into, held here so the decoder does
 	/// not decode into it again until this drops, and so
 	/// [`ExportedFrame::download`] has something to map.
 	surface: Arc<PooledSurface>,
+}
+
+/// One DMA-BUF of an [`ExportedFrame`], lent for as long as the frame is borrowed.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ExportedObject<'a> {
+	/// The buffer, which the frame keeps open and out of the decoder's reach.
+	pub fd: BorrowedFd<'a>,
+	/// Buffer size in bytes.
+	pub size: u32,
+	/// DRM modifier describing the memory layout, such as tiling or compression.
+	pub modifier: u64,
+}
+
+impl ExportedObject<'_> {
+	/// Duplicates the descriptor, for an API that takes ownership of one, such as a Vulkan import.
+	///
+	/// The duplicate does not hold the surface: once the [`ExportedFrame`] drops,
+	/// the decoder writes a later picture into the memory it names. Keep the
+	/// frame until nothing reads the duplicate or what was imported from it.
+	pub fn try_clone_fd(&self) -> std::io::Result<OwnedFd> {
+		self.fd.try_clone_to_owned()
+	}
 }
 
 /// Why a decoded picture could not be handed out as a DRM PRIME descriptor.
@@ -158,7 +193,7 @@ pub struct ExportedFrame {
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
 	/// `vaSyncSurface` failed on the picture. With
-	/// `VA_STATUS_ERROR_DECODING_ERROR` the picture failed to decode, which
+	/// [`VA_STATUS_ERROR_DECODING_ERROR`](crate::VA_STATUS_ERROR_DECODING_ERROR) the picture failed to decode, which
 	/// says nothing about exporting, and the decoder drops it: it would not
 	/// download either.
 	#[error("sync the surface: {0}")]
@@ -171,33 +206,24 @@ pub enum ExportError {
 	UnexpectedFourcc(u32),
 }
 
-/// Why an access unit did not decode, with the pictures that came due anyway.
+/// Why a call lost a picture or an access unit, with the pictures that came out anyway.
 ///
-/// `F` is [`Frame`] from [`Decoder::decode`] and [`ExportedFrame`] from
+/// `F` is [`Frame`] from [`Decoder::decode`] and [`Decoder::flush`], and [`ExportedFrame`] from
 /// [`Decoder::decode_exported`]. Handing the pictures back, rather than
 /// queueing them for the next call, keeps a stream whose every access unit
 /// fails from holding a surface per call.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct DecodeError<F = Frame> {
-	/// Why the access unit, or downloading what came due from it, failed.
+	/// Why the access unit did not decode, a picture did not download, or both.
 	pub error: anyhow::Error,
-	/// Pictures bumped out of the DPB before the failure, in output order.
+	/// Every other picture that came due, in output order.
 	pub frames: Vec<F>,
-}
-
-impl<F> DecodeError<F> {
-	fn new(error: anyhow::Error) -> Self {
-		Self {
-			error,
-			frames: Vec::new(),
-		}
-	}
 }
 
 impl<F> std::fmt::Display for DecodeError<F> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("decode the access unit")?;
+		f.write_str("decode the stream")?;
 		// anyhow prints each source without the flag, so this never repeats in its chain.
 		if f.alternate() {
 			write!(f, ": {:#}", self.error)?;
@@ -270,6 +296,20 @@ impl ExportedFrame {
 			descriptor,
 			surface,
 		})
+	}
+
+	/// Returns the DMA-BUFs holding the picture, which [`layers`](Self::layers) index.
+	pub fn objects(&self) -> impl ExactSizeIterator<Item = ExportedObject<'_>> {
+		self.descriptor.objects.iter().map(|object| ExportedObject {
+			fd: object.fd.as_fd(),
+			size: object.size,
+			modifier: object.drm_format_modifier,
+		})
+	}
+
+	/// Returns the DRM images the picture is laid out as, with the offset and pitch of each plane.
+	pub fn layers(&self) -> &[DrmPrimeSurfaceDescriptorLayer] {
+		&self.descriptor.layers
 	}
 
 	/// Reads this picture back to client memory as tightly packed NV12.
@@ -417,19 +457,13 @@ impl Decoder {
 	///
 	/// # Errors
 	///
-	/// Fails when the access unit does not decode or a picture does not
-	/// download. The [`DecodeError`] holds the pictures that came due before
-	/// the access unit failed, so none stay queued: if downloading those fails
-	/// too, they are dropped and the access unit's error is returned.
+	/// Fails when the access unit holds no Annex-B start code, as
+	/// length-prefixed input does, when it does not decode, and when a picture
+	/// does not download. Only the pictures that did not download are lost: the
+	/// [`DecodeError`] holds every other one that came due, and none stay queued.
 	pub fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<Vec<Frame>, DecodeError> {
-		if let Err(error) = self.submit(access_unit, timestamp) {
-			let frames = self.take_frames().unwrap_or_else(|download| {
-				tracing::warn!("dropped the pictures due before a failed access unit: {download:#}");
-				Vec::new()
-			});
-			return Err(DecodeError { error, frames });
-		}
-		self.take_frames().map_err(DecodeError::new)
+		let submitted = self.submit(access_unit, timestamp);
+		self.take_frames(submitted)
 	}
 
 	/// Decodes one Annex-B access unit, leaving the pictures that came due on
@@ -486,22 +520,18 @@ impl Decoder {
 	/// queue for whichever of [`Decoder::take_frames`] or
 	/// [`Decoder::take_exported`] the caller asked for.
 	fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
-		let nalus = match &mut self.inner {
-			Inner::H264(decoder) => decoder.submit(access_unit, timestamp)?,
-			Inner::H265(decoder) => decoder.submit(access_unit, timestamp)?,
-		};
-
-		// Length-prefixed input often holds no start code at all, which a
-		// decoder cannot tell from an empty unit, so it would otherwise get
-		// silence. Say so once per unit rather than leaving the caller to
-		// wonder where their pictures went.
-		if nalus == 0 && !access_unit.is_empty() {
-			tracing::warn!(
-				"access unit of {} bytes holds no Annex-B NAL unit; length-prefixed input has to be converted first",
+		// Without a start code there is no NAL unit to fail on, so the codecs
+		// below would take length-prefixed input for an empty unit.
+		if !access_unit.is_empty() && !access_unit.windows(3).any(|window| window == [0, 0, 1]) {
+			bail!(
+				"access unit of {} bytes holds no Annex-B start code; length-prefixed input has to be converted first",
 				access_unit.len()
 			);
 		}
-		Ok(())
+		match &mut self.inner {
+			Inner::H264(decoder) => decoder.submit(access_unit, timestamp),
+			Inner::H265(decoder) => decoder.submit(access_unit, timestamp),
+		}
 	}
 
 	/// Returns every picture still held in the DPB, in output order.
@@ -515,9 +545,14 @@ impl Decoder {
 	/// sets survive, but the references do not, so a picture before the next IDR
 	/// that needs one is an error or, where the driver takes it, comes out
 	/// distorted.
-	pub fn flush(&mut self) -> anyhow::Result<Vec<Frame>> {
+	///
+	/// # Errors
+	///
+	/// Fails when a picture does not download, holding every other one in
+	/// [`DecodeError::frames`].
+	pub fn flush(&mut self) -> Result<Vec<Frame>, DecodeError> {
 		self.reset();
-		self.take_frames()
+		self.take_frames(Ok(()))
 	}
 
 	/// [`Decoder::flush`] for a caller taking its pictures on the GPU.
@@ -548,9 +583,28 @@ impl Decoder {
 		}
 	}
 
-	/// Downloads every picture waiting in the ready queue.
-	fn take_frames(&mut self) -> anyhow::Result<Vec<Frame>> {
-		std::mem::take(self.ready()).iter().map(download).collect()
+	/// Downloads every picture waiting in the ready queue, emptying it, after an access unit
+	/// that was `submitted`. A picture that does not download is dropped alone.
+	fn take_frames(&mut self, submitted: anyhow::Result<()>) -> Result<Vec<Frame>, DecodeError> {
+		let mut frames = Vec::new();
+		let mut failed = submitted.err();
+		for handle in std::mem::take(self.ready()) {
+			match download(&handle) {
+				Ok(frame) => frames.push(frame),
+				Err(error) => {
+					let context = format!("download the picture at timestamp {}", handle.timestamp);
+					failed = Some(match failed {
+						// The first failure stays the cause, so a caller finds it in the chain.
+						Some(first) => first.context(format!("{context}: {error:#}; and before it")),
+						None => error.context(context),
+					});
+				}
+			}
+		}
+		match failed {
+			Some(error) => Err(DecodeError { error, frames }),
+			None => Ok(frames),
+		}
 	}
 
 	/// Exports every picture waiting in the ready queue, leaving the pixels
@@ -590,18 +644,16 @@ impl H264 {
 		}
 	}
 
-	/// Decodes one access unit into the ready queue, returning how many NAL units it held.
-	fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<usize> {
+	/// Decodes one access unit into the ready queue.
+	fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
 		let mut stream = access_unit;
 		let mut current: Option<CurrentPicture> = None;
-		let mut nalus = 0usize;
 
 		loop {
 			let before = stream;
 			let Some(nalu) = next_nalu(&mut stream, self.parser.max_nal_bytes())? else {
 				break;
 			};
-			nalus += 1;
 			let nal = nalu.header;
 			match nal.type_ {
 				NaluType::Sps | NaluType::Pps | NaluType::Slice | NaluType::SliceIdr => {}
@@ -668,7 +720,7 @@ impl H264 {
 			self.finish_picture(picture)?;
 		}
 
-		Ok(nalus)
+		Ok(())
 	}
 
 	/// Moves the DPB to the ready queue and forgets the order count state the
@@ -1363,7 +1415,7 @@ fn read_back(surface: &Surface<()>, timestamp: u64, width: u32, height: u32) -> 
 	// first.
 	// Safe since a decoded surface is written again only once the pool hands it
 	// out, after every handle and export of it has dropped, and the caller holds one.
-	match unsafe { Image::derive_shared(surface, visible) } {
+	match unsafe { Image::derive_from(surface, visible) } {
 		Ok(image) if image.image().format.fourcc == VA_FOURCC_NV12 => {
 			return pack_nv12(&image, timestamp, width, height);
 		}

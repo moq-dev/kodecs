@@ -30,7 +30,3 @@ against this branch with an untracked patch.
 ## Hosts
 
 - linux - `just vaapi` needs an Intel or AMD GPU
-
-## Related
-
-- [Frames that stay valid](/quest/m2/kodecs-vaapi-frames.md) - the same crate's misuse

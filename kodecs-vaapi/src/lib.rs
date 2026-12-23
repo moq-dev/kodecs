@@ -67,11 +67,12 @@ use surface::*;
 pub use bindings::{
 	LoadError, VAEntrypoint, VAImage, VAImageFormat, VAProfile, VA_FOURCC_BGRA, VA_FOURCC_BGRX, VA_FOURCC_I420,
 	VA_FOURCC_NV12, VA_FOURCC_RGBA, VA_FOURCC_RGBX, VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420,
+	VA_STATUS_ERROR_DECODING_ERROR,
 };
 pub use codec::Codec;
 pub use color::{Color, Matrix};
 pub use display::{Display, DrmDeviceIterator, OpenDrmDisplayError};
-pub use image::{Image, ImageMut};
+pub use image::ImageMut;
 pub use surface::{
 	DrmPrimeSurfaceDescriptor, DrmPrimeSurfaceDescriptorLayer, DrmPrimeSurfaceDescriptorObject, Surface,
 };
