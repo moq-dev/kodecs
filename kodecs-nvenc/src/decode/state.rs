@@ -1,0 +1,394 @@
+//! What the parser's callbacks do: open the hardware decoder, decode into it, and copy pictures out.
+
+use core::ffi::{c_int, c_void};
+use std::{
+	any::Any,
+	panic::{catch_unwind, AssertUnwindSafe},
+	sync::Arc,
+};
+
+use super::{
+	caps::{self, Coded},
+	hardware::{holds, Geometry, Hardware, Mode},
+	pool, Chroma, Codec, Config, Deinterlace, Error, Picture,
+};
+use crate::{
+	cuda::{self, Buffers, Device, Size, Stream},
+	cuvid,
+	sys::{
+		cuviddec::{cudaVideoChromaFormat, cudaVideoCodec, cudaVideoDeinterlaceMode, CUVIDPICPARAMS},
+		nvcuvid::{CUVIDEOFORMAT, CUVIDEOFORMATEX, CUVIDPARSERDISPINFO},
+	},
+};
+
+/// Everything the callbacks reach through the parser's user pointer.
+pub(super) struct State {
+	api: &'static cuvid::Api,
+	device: Arc<dyn Device>,
+	/// Post-processes and copies out every picture.
+	stream: Stream,
+	config: Config,
+	active: Option<Active>,
+	/// Why the current format has no decoder.
+	refused: Option<Error>,
+	/// The timestamp of the access unit last given to the parser.
+	timestamp: u64,
+	/// Each surface's timestamp, by the index the parser gives it.
+	timestamps: Vec<u64>,
+	/// The current call's pictures.
+	pictures: Vec<Picture>,
+	/// The current call's first failure, which a callback can only signal to the parser.
+	failure: Option<Failure>,
+}
+
+/// Why a callback failed.
+pub(super) enum Failure {
+	Error(Error),
+	Panic(Box<dyn Any + Send>),
+}
+
+impl<E: Into<Error>> From<E> for Failure {
+	fn from(error: E) -> Self {
+		Self::Error(error.into())
+	}
+}
+
+/// The hardware decoder a stream uses.
+struct Active {
+	hardware: Hardware,
+	geometry: Geometry,
+	buffers: Buffers,
+	/// Whether it goes back to the pool, having the pool's size.
+	pooled: bool,
+	/// Whether a call has failed, so it is destroyed rather than reused.
+	failed: bool,
+}
+
+impl State {
+	pub(super) fn new(api: &'static cuvid::Api, device: Arc<dyn Device>, stream: Stream, config: Config) -> Self {
+		Self {
+			api,
+			device,
+			stream,
+			config,
+			active: None,
+			refused: None,
+			timestamp: 0,
+			timestamps: Vec::new(),
+			pictures: Vec::new(),
+			failure: None,
+		}
+	}
+
+	/// What a parser for these callbacks runs on.
+	pub(super) fn driver(&self) -> (&'static cuvid::Api, Arc<dyn Device>) {
+		(self.api, self.device.clone())
+	}
+
+	/// Get ready for the callbacks of an access unit with `timestamp`, or of the end of the stream.
+	pub(super) fn begin(&mut self, timestamp: Option<u64>) -> Result<(), cuda::Error> {
+		match timestamp {
+			Some(timestamp) => self.timestamp = timestamp,
+			None => self.refused = None,
+		}
+		self.device.bind()
+	}
+
+	/// The pictures the callbacks copied out, or the first failure of theirs or the parser's. The
+	/// parser calls back for nothing after a refused sequence header, so its reason stands until the
+	/// next one or the end of the stream.
+	pub(super) fn finish(&mut self, parsed: Result<(), cuda::Error>) -> Result<Vec<Picture>, Failure> {
+		let pictures = std::mem::take(&mut self.pictures);
+		let failure = (self.failure.take())
+			.or(parsed.err().map(Failure::from))
+			.or(self.refused.clone().map(Failure::from));
+		let Some(failure) = failure else {
+			return Ok(pictures);
+		};
+		if let Some(active) = &mut self.active {
+			active.failed = true;
+		}
+		Err(failure)
+	}
+
+	/// Get a decoder for a new or repeated sequence header, and return how many surfaces the parser
+	/// may cycle through. The parser has displayed every earlier picture.
+	///
+	/// # Safety
+	///
+	/// The context must be current, and the parser in its sequence callback.
+	unsafe fn sequence(&mut self, format: &CUVIDEOFORMAT, max: Size) -> Result<c_int, Error> {
+		caps::check_format(chroma(format.chroma_format)?, bit_depth(format))?;
+		let coded = Size::new(format.coded_width, format.coded_height);
+		let crop = format.display_area;
+		let geometry = Geometry::new(coded, [crop.left, crop.top, crop.right, crop.bottom], self.config.scale)?;
+		let mode = Mode {
+			codec: self.config.codec,
+			deinterlace: deinterlace_mode(self.config.deinterlace, format.progressive_sequence != 0),
+		};
+		let surfaces = c_int::from(format.min_num_decode_surfaces.max(1));
+
+		// Even a decoder with room to spare refuses pictures below the GPU's minimum.
+		//
+		// SAFETY: the context is current.
+		unsafe { caps::check(self.api, &*self.device, mode.codec, Coded::Exact(coded)) }?;
+		if let Some(active) = &mut self.active {
+			// SAFETY: as this function requires.
+			if !active.failed && unsafe { active.adapt(&*self.device, mode, geometry, surfaces) }? {
+				return Ok(active.hardware.surfaces);
+			}
+		}
+		self.release();
+
+		let supports = |size| {
+			// SAFETY: the context is current.
+			unsafe { caps::check(self.api, &*self.device, mode.codec, Coded::Exact(size)) }
+		};
+		// A pooled decoder has room for the pool's largest picture and enough surfaces for any stream
+		// of its codec, so the next stream only reconfigures it. When the GPU cannot decode the pool's
+		// size, creating at that size would fail streams it can decode, so use no pool.
+		let pool = self.config.pool.as_ref().filter(|pool| {
+			pool::pools(mode.codec)
+				&& surfaces <= pool::SURFACES
+				&& holds(pool.max_size(), coded)
+				&& supports(pool.max_size()).is_ok()
+		});
+		let hardware = match pool {
+			Some(pool) => {
+				let idle = pool
+					.take(|idle| idle.fits(&*self.device, mode, coded, surfaces))
+					// SAFETY: as this function requires. One that refuses is destroyed, not returned.
+					.and_then(|mut idle| unsafe { idle.reconfigure(geometry) }.is_ok().then_some(idle));
+				match idle {
+					Some(idle) => idle,
+					None => Hardware::new(self.api, &self.device, mode, geometry, pool.max_size(), pool::SURFACES)?,
+				}
+			}
+			None => {
+				// Room for the largest picture AV1 declares, when the GPU can decode it.
+				let max = if supports(max).is_ok() { max } else { coded };
+				Hardware::new(self.api, &self.device, mode, geometry, max, surfaces)?
+			}
+		};
+		let active = Active {
+			hardware,
+			geometry,
+			buffers: Buffers::new(&self.device, geometry.output())?,
+			pooled: pool.is_some(),
+			failed: false,
+		};
+		Ok(self.active.insert(active).hardware.surfaces)
+	}
+
+	/// Submit one picture to the hardware.
+	///
+	/// # Safety
+	///
+	/// The context must be current, and `params` the parser's.
+	unsafe fn decode(&mut self, params: *mut CUVIDPICPARAMS) -> Result<(), Error> {
+		let Some(active) = &self.active else {
+			return Err(no_sequence());
+		};
+		// SAFETY: the parser's parameters are valid for the callback.
+		let (index, second_field) = unsafe { ((*params).CurrPicIdx, (*params).second_field) };
+		let index = surface(index)?;
+		// SAFETY: as this function requires.
+		unsafe { active.hardware.decode(params) }?;
+		// A second field joins the first's picture, which keeps its own timestamp.
+		if second_field == 0 {
+			if self.timestamps.len() <= index {
+				self.timestamps.resize(index + 1, 0);
+			}
+			self.timestamps[index] = self.timestamp;
+		}
+		Ok(())
+	}
+
+	/// Copy out a picture whose turn in output order has come. Its surface is free once this returns,
+	/// and a new sequence header, possibly later in the same packet, may replace the decoder.
+	///
+	/// # Safety
+	///
+	/// The context must be current, and `info` the parser's.
+	unsafe fn display(&mut self, info: &CUVIDPARSERDISPINFO) -> Result<(), Error> {
+		let Some(active) = &self.active else {
+			return Err(no_sequence());
+		};
+		let timestamp = match self.config.codec {
+			// AV1 outputs at most one picture of each access unit, at once, and it may be one an
+			// earlier access unit decoded.
+			Codec::Av1 => self.timestamp,
+			_ => *surface(info.picture_index)
+				.ok()
+				.and_then(|index| self.timestamps.get(index))
+				.ok_or_else(no_sequence)?,
+		};
+		let progressive = info.progressive_frame != 0 && self.config.deinterlace != Deinterlace::Always;
+		// SAFETY: as this function requires. The stream is this context's, and the buffers were made
+		// for the decoder's target size.
+		let buffer = unsafe {
+			active
+				.hardware
+				.copy_out(info, progressive, &active.buffers, &self.stream)
+		}?;
+		self.pictures.push(Picture { buffer, timestamp });
+		Ok(())
+	}
+
+	/// Let go of the hardware decoder, back to its pool or destroyed.
+	fn release(&mut self) {
+		if let Some(active) = self.active.take() {
+			if active.pooled && !active.failed {
+				if let Some(pool) = &self.config.pool {
+					pool.give(active.hardware);
+				}
+			}
+		}
+	}
+}
+
+impl Drop for State {
+	fn drop(&mut self) {
+		self.release();
+	}
+}
+
+impl Active {
+	/// Keep decoding with this decoder after a sequence header, reconfiguring it for another picture
+	/// size, or return false when it cannot.
+	///
+	/// # Safety
+	///
+	/// The context must be current, and the parser in its sequence callback.
+	unsafe fn adapt(
+		&mut self,
+		device: &dyn Device,
+		mode: Mode,
+		geometry: Geometry,
+		surfaces: c_int,
+	) -> Result<bool, cuda::Error> {
+		if !self.hardware.fits(device, mode, geometry.coded, surfaces) {
+			return Ok(false);
+		}
+		// Most keyframes repeat the same header.
+		if self.geometry == geometry {
+			return Ok(true);
+		}
+		// SAFETY: as this function requires.
+		if unsafe { self.hardware.reconfigure(geometry) }.is_err() {
+			// The new size may still work in a new decoder.
+			self.failed = true;
+			return Ok(false);
+		}
+		if self.buffers.size() != geometry.output() {
+			self.buffers = self.buffers.resized(geometry.output())?;
+		}
+		self.geometry = geometry;
+		Ok(true)
+	}
+}
+
+/// The driver called back out of order.
+fn no_sequence() -> Error {
+	Error::Unsupported("a picture before its sequence header".into())
+}
+
+/// The index of a surface the parser names, which is negative only in error.
+fn surface(index: c_int) -> Result<usize, Error> {
+	usize::try_from(index).map_err(|_| no_sequence())
+}
+
+fn chroma(format: cudaVideoChromaFormat) -> Result<Chroma, Error> {
+	match format {
+		cudaVideoChromaFormat::cudaVideoChromaFormat_Monochrome => Ok(Chroma::Monochrome),
+		cudaVideoChromaFormat::cudaVideoChromaFormat_420 => Ok(Chroma::Yuv420),
+		cudaVideoChromaFormat::cudaVideoChromaFormat_422 => Ok(Chroma::Yuv422),
+		cudaVideoChromaFormat::cudaVideoChromaFormat_444 => Ok(Chroma::Yuv444),
+		other => Err(Error::Unsupported(format!("chroma format {other:?}"))),
+	}
+}
+
+fn bit_depth(format: &CUVIDEOFORMAT) -> u8 {
+	format
+		.bit_depth_luma_minus8
+		.max(format.bit_depth_chroma_minus8)
+		.saturating_add(8)
+}
+
+pub(super) fn deinterlace_mode(deinterlace: Deinterlace, progressive: bool) -> cudaVideoDeinterlaceMode {
+	match deinterlace {
+		Deinterlace::Auto if progressive => cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Weave,
+		Deinterlace::Off => cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Weave,
+		Deinterlace::Auto | Deinterlace::Always => cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Bob,
+	}
+}
+
+/// The largest picture `format` declares: AV1's sequence header has a maximum of its own.
+///
+/// # Safety
+///
+/// `format` must be the parser's, passed to the sequence callback.
+unsafe fn max_size(format: *const CUVIDEOFORMAT) -> Size {
+	// SAFETY: the parser passes a valid format, and with sequence header data the larger struct
+	// around it, whose union holds plain integers.
+	unsafe {
+		let coded = Size::new((*format).coded_width, (*format).coded_height);
+		if (*format).codec != cudaVideoCodec::cudaVideoCodec_AV1 || (*format).seqhdr_data_length == 0 {
+			return coded;
+		}
+		let max = (*format.cast::<CUVIDEOFORMATEX>()).__bindgen_anon_1.av1;
+		Size::new(max.max_width.max(coded.width), max.max_height.max(coded.height))
+	}
+}
+
+/// Run a callback body, returning what it returns or 0, which fails the parser's call, after an
+/// error or a panic, which must not unwind into the driver.
+///
+/// # Safety
+///
+/// `user` must be the live [`State`] the parser was created with, with no reference to it in use.
+unsafe fn guard(user: *mut c_void, body: impl FnOnce(&mut State) -> Result<c_int, Error>) -> c_int {
+	// SAFETY: the caller vouches for `user`.
+	let state = unsafe { &mut *user.cast::<State>() };
+	// A panic's half-done work is dropped: `finish` marks the decoder failed and the pictures go.
+	let failure = match catch_unwind(AssertUnwindSafe(|| body(state))) {
+		Ok(Ok(value)) => return value,
+		Ok(Err(error)) => Failure::Error(error),
+		Err(panic) => Failure::Panic(panic),
+	};
+	state.failure.get_or_insert(failure);
+	0
+}
+
+/// A new or repeated sequence header: returns how many surfaces the parser may cycle through.
+pub(super) unsafe extern "C" fn sequence_callback(user: *mut c_void, format: *mut CUVIDEOFORMAT) -> c_int {
+	// SAFETY: the parser passes its user pointer and a valid format, only during a parse call, when
+	// the decoder holds no reference to the state and has made the context current.
+	unsafe {
+		guard(user, |state| {
+			let result = state.sequence(&*format, max_size(format));
+			state.refused = result.as_ref().err().cloned();
+			if result.is_err() {
+				state.release();
+			}
+			result
+		})
+	}
+}
+
+/// A parsed picture, in decode order.
+pub(super) unsafe extern "C" fn decode_callback(user: *mut c_void, params: *mut CUVIDPICPARAMS) -> c_int {
+	// SAFETY: as in `sequence_callback`.
+	unsafe { guard(user, |state| state.decode(params).map(|()| 1)) }
+}
+
+/// A decoded picture, in output order. A null `info` marks the end of the stream.
+pub(super) unsafe extern "C" fn display_callback(user: *mut c_void, info: *mut CUVIDPARSERDISPINFO) -> c_int {
+	// SAFETY: as in `sequence_callback`.
+	unsafe {
+		guard(user, |state| match info.as_ref() {
+			Some(info) => state.display(info).map(|()| 1),
+			None => Ok(1),
+		})
+	}
+}

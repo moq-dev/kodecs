@@ -364,8 +364,9 @@ semver:
 interop:
 	nix develop .#interop --command cargo test -p kodecs-rtmp -p kodecs-srt --test interop --locked -- --ignored --test-threads=1
 
-# Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux.
-nvidia:
+# Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux, among them NVDEC's
+# decode of every ITU H.264 stream in scope.
+nvidia: fetch-tests
 	#!/usr/bin/env bash
 	set -euo pipefail
 	[[ "$(uname -s)" == Linux ]] || { echo "just nvidia needs Linux" >&2; exit 1; }

@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `decode::Decoder`, a safe NVDEC decoder for 8-bit 4:2:0 H.264, H.265, and AV1. It returns NV12
+  pictures in output order, each with its own access unit's tag, and keeps every picture across a
+  size change. It scales and deinterlaces as it decodes.
+- `decode::Pool` keeps idle hardware decoders for the next stream to reuse.
+- `cuda::Buffer`, NV12 memory on the GPU, with `Session::register_buffer` to encode from it without a
+  copy, and `cuda::open`, which returns an error without the CUDA driver instead of panicking.
+- `cuvid::Api::reconfigure_decoder`, for `cuvidReconfigureDecoder`.
+
 ### Changed
+
+- **Breaking:** `cuvid::Api` has a new field, `reconfigure_decoder`, which code that builds one must
+  set.
 
 - **Breaking:** every `sys::cuviddec` and `sys::nvcuvid` enum, such as `cudaVideoCodec`, is an
   integer newtype, so a value newer than the headers, such as the codec in a `CUVIDEOFORMAT` the

@@ -395,3 +395,45 @@ fn failed_unregister_on_drop_retains_the_owner() {
 		}
 	);
 }
+
+/// The driver registers the session's width of the whole buffer, whose rows locate its chroma, and
+/// the memory outlives the registration.
+#[test]
+fn register_buffer_keeps_the_memory_it_registers() {
+	let session = mock::session(NV_ENC_CONFIG::default());
+	let device = cuda::mock::Mock::new();
+	let buffer = device.wrap(cuda::Size::new(6, 4), 8, vec![0; 8 * 6]);
+	let address = buffer.address();
+	let registered = session.register_buffer(buffer).unwrap();
+	mock::driver(|driver| assert_eq!(driver.registered, [(address, 4, 4, 8)]));
+	assert_eq!(device.live(), 1);
+	drop(registered);
+	mock::driver(|driver| assert_eq!(driver.calls, ["register", "unregister"]));
+	assert_eq!(device.live(), 0);
+}
+
+/// A buffer the encoder would read past the end of, misread, or could not reach is dropped.
+#[test]
+fn register_buffer_refuses_what_the_session_cannot_read() {
+	let format = |format| {
+		mock::encoder()
+			.start_session(format, crate::EncoderInitParams::new(Default::default(), 4, 2))
+			.unwrap()
+	};
+	let nv12 = format(NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12);
+	let argb = format(NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB);
+	let (device, other) = (cuda::mock::Mock::new(), cuda::mock::Mock::other());
+	let size = cuda::Size::new;
+	for (session, buffer, reason) in [
+		(&argb, device.wrap(size(4, 2), 4, vec![0; 12]), "NV12"),
+		(&nv12, other.wrap(size(4, 2), 4, vec![0; 12]), "context"),
+		(&nv12, device.wrap(size(2, 2), 4, vec![0; 12]), "smaller"),
+		(&nv12, device.wrap(size(4, 2), 6, vec![0; 18]), "four"),
+	] {
+		let error = session.register_buffer(buffer).unwrap_err();
+		assert_eq!(error.kind(), ErrorKind::InvalidParam);
+		assert!(error.to_string().contains(reason), "{error}");
+	}
+	mock::driver(|driver| assert!(driver.registered.is_empty()));
+	assert_eq!((device.live(), other.live()), (0, 0));
+}

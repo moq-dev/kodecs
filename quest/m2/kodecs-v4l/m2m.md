@@ -11,7 +11,7 @@ Decided 2026-12-21 (maintainer, `/quest-plan` audit), superseding the 2026-12-01
 trim of the crate to memory-mapped capture and the closed
 [#42](https://github.com/moq-dev/kodecs/issues/42):
 
-- ✅ Move both this and [NVDEC](/quest/m2/kodecs-nvenc-decoder.md) (rejected: NVDEC
+- ✅ Move both this and NVDEC (rejected: NVDEC
   only, which I recommended because nobody has verified this layer on a device;
   neither).
 

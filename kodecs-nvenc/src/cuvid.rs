@@ -13,7 +13,10 @@ use std::sync::OnceLock;
 
 use cudarc::driver::sys::CUresult;
 
-use crate::sys::cuviddec::{CUvideodecoder, CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS};
+use crate::sys::cuviddec::{
+	CUvideodecoder, CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPICPARAMS, CUVIDPROCPARAMS,
+	CUVIDRECONFIGUREDECODERINFO,
+};
 use crate::sys::nvcuvid::{CUvideoparser, CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET};
 
 /// A status code returned by an NVDEC entry point.
@@ -25,6 +28,15 @@ pub struct Status(
 	/// The numeric code returned by the driver.
 	pub u32,
 );
+
+impl core::fmt::Display for Status {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		match CUresult::try_from(*self) {
+			Ok(result) => write!(f, "{result:?}"),
+			Err(unknown) => unknown.fmt(f),
+		}
+	}
+}
 
 /// An NVDEC status code that has no corresponding [`CUresult`] variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -153,6 +165,7 @@ type ParseVideoData = unsafe extern "C" fn(CUvideoparser, *mut CUVIDSOURCEDATAPA
 type DestroyVideoParser = unsafe extern "C" fn(CUvideoparser) -> Status;
 type GetDecoderCaps = unsafe extern "C" fn(*mut CUVIDDECODECAPS) -> Status;
 type CreateDecoder = unsafe extern "C" fn(*mut CUvideodecoder, *mut CUVIDDECODECREATEINFO) -> Status;
+type ReconfigureDecoder = unsafe extern "C" fn(CUvideodecoder, *mut CUVIDRECONFIGUREDECODERINFO) -> Status;
 type DestroyDecoder = unsafe extern "C" fn(CUvideodecoder) -> Status;
 type DecodePicture = unsafe extern "C" fn(CUvideodecoder, *mut CUVIDPICPARAMS) -> Status;
 type MapVideoFrame64 =
@@ -161,7 +174,8 @@ type UnmapVideoFrame64 = unsafe extern "C" fn(CUvideodecoder, c_ulonglong) -> St
 
 /// The NVDEC entry points, resolved from `libnvcuvid` at runtime.
 ///
-/// A caller drives the usual CUVID flow: create a parser
+/// [`decode::Decoder`](crate::decode::Decoder) drives these safely. A caller that needs more drives
+/// the usual CUVID flow: create a parser
 /// ([`create_video_parser`](Self::create_video_parser)), feed it bitstream
 /// packets, and inside the parser callbacks create a decoder, decode pictures,
 /// and map/unmap the decoded frames. All calls require a current CUDA context.
@@ -181,6 +195,10 @@ pub struct Api {
 	/// Creates a decoder.
 	#[doc(alias = "cuvidCreateDecoder")]
 	pub create_decoder: CreateDecoder,
+	/// Changes a decoder's picture size, within what it was created for, from the parser's sequence
+	/// callback.
+	#[doc(alias = "cuvidReconfigureDecoder")]
+	pub reconfigure_decoder: ReconfigureDecoder,
 	/// Destroys a decoder.
 	#[doc(alias = "cuvidDestroyDecoder")]
 	pub destroy_decoder: DestroyDecoder,
@@ -226,6 +244,7 @@ impl Api {
 				destroy_video_parser: crate::loader::symbol(library, "cuvidDestroyVideoParser")?,
 				get_decoder_caps: crate::loader::symbol(library, "cuvidGetDecoderCaps")?,
 				create_decoder: crate::loader::symbol(library, "cuvidCreateDecoder")?,
+				reconfigure_decoder: crate::loader::symbol(library, "cuvidReconfigureDecoder")?,
 				destroy_decoder: crate::loader::symbol(library, "cuvidDestroyDecoder")?,
 				decode_picture: crate::loader::symbol(library, "cuvidDecodePicture")?,
 				map_video_frame: crate::loader::symbol(library, "cuvidMapVideoFrame64")?,

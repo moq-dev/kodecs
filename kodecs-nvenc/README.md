@@ -23,6 +23,12 @@ driver handles, and returns a submission that keeps input and output resources
 alive until synchronous completion. Raw SDK structs remain available under
 `sys`; APIs that accept their pointers are explicitly unsafe.
 
+`decode::Decoder` takes H.264, H.265, and AV1 access units and returns 8-bit NV12
+pictures as `cuda::Buffer`s, in output order. They stay on the GPU:
+`Session::register_buffer` encodes one in place, and `Buffer::download` copies one
+out. NVDEC's parser reports no left or top cropping, so pictures keep those
+columns and rows.
+
 Register external input once, then map it for each encode. Write to the
 allocation only while it is unmapped. If a mapping never unmaps, the
 registration refuses to map again and retains the allocation because the
@@ -52,7 +58,7 @@ were checked against `moq-video`'s consumers:
   encoder. It disables B-frames and keeps the low-latency tuning's default of
   no lookahead. AV1 encode and Main10 are tracked as separate work.
 - Decode statistics, multiview metadata and sample-app seeking have no current
-  consumer in the live H.264/H.265/AV1 decoder.
+  consumer in `decode::Decoder`.
 - Application-owned CUDA arrays could remove the decoder's device-to-device
   copy before NVENC. This is a candidate for a measured optimization, requiring
   new bindings, surface ownership and synchronization, rather than a small fix.

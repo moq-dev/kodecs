@@ -708,6 +708,7 @@ name = "kodecs-nvenc"
 version = "0.5.0"
 dependencies = [
  "cudarc",
+ "kodecs-h264-harness",
  "libloading 0.9.1",
  "thiserror",
 ]

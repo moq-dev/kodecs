@@ -26,6 +26,8 @@ pub(crate) struct Driver {
 	pub(crate) input: Option<(NonNull<u8>, u32)>,
 	/// The rate control of each reconfigure call.
 	pub(crate) reconfigured: Vec<NV_ENC_RC_PARAMS>,
+	/// The address, width, height, and pitch of each registered resource.
+	pub(crate) registered: Vec<(u64, u32, u32, u32)>,
 	/// The picture type an output lock reports.
 	pub(crate) picture_type: NV_ENC_PIC_TYPE,
 	/// The rate control mode a preset query reports.
@@ -40,6 +42,7 @@ impl Default for Driver {
 			eos: NVENCSTATUS::NV_ENC_SUCCESS,
 			input: None,
 			reconfigured: Vec::new(),
+			registered: Vec::new(),
 			picture_type: NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P,
 			preset_rc_mode: NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CONSTQP,
 		}
@@ -151,7 +154,14 @@ unsafe extern "C" fn unmap(_: *mut c_void, _: NV_ENC_INPUT_PTR) -> NVENCSTATUS {
 	call("unmap")
 }
 
-unsafe extern "C" fn register(_: *mut c_void, _: *mut NV_ENC_REGISTER_RESOURCE) -> NVENCSTATUS {
+unsafe extern "C" fn register(_: *mut c_void, params: *mut NV_ENC_REGISTER_RESOURCE) -> NVENCSTATUS {
+	// SAFETY: the wrapper passes valid params.
+	unsafe {
+		let address = (*params).resourceToRegister.addr() as u64;
+		let resource = (address, (*params).width, (*params).height, (*params).pitch);
+		driver(|driver| driver.registered.push(resource));
+		(*params).registeredResource = handle();
+	}
 	call("register")
 }
 
@@ -202,6 +212,7 @@ pub(crate) fn encoder() -> Encoder {
 	Encoder {
 		ptr: handle(),
 		api: &API,
+		context: crate::cuda::mock::CONTEXT,
 		_device: Arc::new(()),
 	}
 }

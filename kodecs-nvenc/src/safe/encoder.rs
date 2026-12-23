@@ -7,7 +7,7 @@
 use crate::LoadError;
 use std::{any::Any, ffi::c_void, ptr, sync::Arc};
 
-use cudarc::driver::CudaContext;
+use cudarc::driver::{sys::CUcontext, CudaContext};
 
 use super::{
 	api::{self, EncodeAPI},
@@ -41,6 +41,8 @@ use crate::sys::nvEncodeAPI::{
 pub struct Encoder {
 	pub(crate) ptr: *mut c_void,
 	pub(crate) api: &'static EncodeAPI,
+	/// The CUDA context the session was opened in.
+	pub(crate) context: CUcontext,
 	// Keeps the encode device (the CUDA context) alive until the encoder is destroyed.
 	pub(crate) _device: Arc<dyn Any>,
 }
@@ -84,9 +86,8 @@ impl Encoder {
 	/// # Examples
 	///
 	/// ```no_run
-	/// # use cudarc::driver::CudaContext;
-	/// # use kodecs_nvenc::Encoder;
-	/// let cuda_ctx = CudaContext::new(0).unwrap();
+	/// # use kodecs_nvenc::{cuda, Encoder};
+	/// let cuda_ctx = cuda::open(0).unwrap();
 	/// let encoder = Encoder::initialize_with_cuda(cuda_ctx).unwrap();
 	/// ```
 	pub fn initialize_with_cuda(cuda_ctx: Arc<CudaContext>) -> Result<Self, LoadError> {
@@ -108,6 +109,7 @@ impl Encoder {
 		Ok(Self {
 			ptr: encoder,
 			api,
+			context: cuda_ctx.cu_ctx(),
 			_device: cuda_ctx,
 		})
 	}
@@ -131,8 +133,8 @@ impl Encoder {
 	/// # Examples
 	///
 	/// ```no_run
-	/// # use cudarc::driver::CudaContext;
 	/// # use kodecs_nvenc::{
+	/// #     cuda,
 	/// #     sys::nvEncodeAPI::{
 	/// #         NV_ENC_CODEC_H264_GUID,
 	/// #         NV_ENC_PRESET_P1_GUID,
@@ -140,7 +142,7 @@ impl Encoder {
 	/// #     },
 	/// #     Encoder,
 	/// # };
-	/// # let cuda_ctx = CudaContext::new(0).unwrap();
+	/// # let cuda_ctx = cuda::open(0).unwrap();
 	/// let encoder = Encoder::initialize_with_cuda(cuda_ctx).unwrap();
 	///
 	/// // Create the preset config.

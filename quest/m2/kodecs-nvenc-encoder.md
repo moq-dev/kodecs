@@ -35,12 +35,11 @@ for lookahead and B pictures, which sessions already refuse).
   minimum is, using the query from [#442](https://github.com/moq-dev/kodecs/issues/442).
   moq-video waits on that issue sooner, so it gets its own fix on the current API
   first.
-- **Opening never panics.** `Encoder::load` does not check `libcuda`, and `cudarc`
-  panics without it, so moq-video probes for the library itself.
-- **`cuda::Buffer`** is owned NV12 memory with its pitch, allocated and registered
-  safely, which the [decoder](/quest/m2/kodecs-nvenc-decoder.md) also returns.
-  Whichever quest lands first adds it. One
-  `unsafe` constructor takes memory from elsewhere. Keep plain `cuMemAlloc` memory.
+- **Opening never panics.** Take the context from `cuda::open`, which checks for
+  `libcuda`, since `cudarc` panics without it. `Encoder::load` does not check.
+- **Input is a `cuda::Buffer`**, which `decode::Decoder` returns.
+  `Session::register_buffer` already registers one safely, so fold it into the one
+  call.
 - Remove `HeldPicture`, `HeldInput`, `HeldMapping`, and the `hold` methods. The driver
   may still write to buffers after it asks for more input, so that answer keeps today's
   `abandon` behavior and ends the session with an error.

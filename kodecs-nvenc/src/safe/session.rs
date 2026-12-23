@@ -236,9 +236,8 @@ impl Session<Active> {
 	/// Encode one NV12 frame on a Linux CUDA device that supports H.264 NVENC.
 	///
 	/// ```no_run
-	/// use cudarc::driver::CudaContext;
 	/// use kodecs_nvenc::{
-	///     Encoder, EncoderInitParams, EncodePictureParams,
+	///     cuda, Encoder, EncoderInitParams, EncodePictureParams,
 	///     sys::nvEncodeAPI::{
 	///         NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID,
 	///         NV_ENC_TUNING_INFO,
@@ -248,8 +247,7 @@ impl Session<Active> {
 	/// const WIDTH: usize = 320;
 	/// const HEIGHT: usize = 240;
 	/// Encoder::load()?;
-	/// let cuda = CudaContext::new(0).map_err(|error| format!("CUDA device 0: {error:?}"))?;
-	/// let encoder = Encoder::initialize_with_cuda(cuda)?;
+	/// let encoder = Encoder::initialize_with_cuda(cuda::open(0)?)?;
 	/// let codec = NV_ENC_CODEC_H264_GUID;
 	/// let preset = NV_ENC_PRESET_P1_GUID;
 	/// let tuning = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOW_LATENCY;

@@ -7,6 +7,7 @@ use super::{
 	result::{EncodeError, ErrorKind, StatusExt},
 	session::Session,
 };
+use crate::cuda;
 use crate::sys::nvEncodeAPI::{
 	NV_ENC_BUFFER_FORMAT, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
 	NV_ENC_CREATE_INPUT_BUFFER, NV_ENC_CREATE_INPUT_BUFFER_VER, NV_ENC_INPUT_RESOURCE_TYPE, NV_ENC_LOCK_BITSTREAM,
@@ -186,6 +187,45 @@ impl Session {
 			ptr: create_bitstream_buffer_params.bitstreamBuffer,
 			encoder: self.inner.encoder.clone(),
 		})
+	}
+
+	/// Register `buffer` as an input this session reads in place, without a copy.
+	///
+	/// The session encodes the top-left of a larger buffer. It needs an NV12 format.
+	///
+	/// # Errors
+	///
+	/// Returns [`ErrorKind::InvalidParam`] when the buffer is smaller than the encoded picture, its
+	/// pitch is not a multiple of four, it belongs to another CUDA context, or the session does not
+	/// take NV12, and a driver error if registration fails. Either way `buffer` drops.
+	pub fn register_buffer(&self, buffer: cuda::Buffer) -> Result<RegisteredResource<cuda::Buffer>, EncodeError> {
+		let refusal = if self.inner.buffer_format != NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12 {
+			Some("the session does not take NV12")
+		} else if buffer.context() != self.inner.encoder.context {
+			Some("the buffer belongs to another CUDA context")
+		} else if buffer.width() < self.inner.width || buffer.height() < self.inner.height {
+			Some("the buffer is smaller than the encoded picture")
+		} else if !buffer.pitch().is_multiple_of(4) {
+			Some("the buffer's pitch is not a multiple of four")
+		} else {
+			None
+		};
+		if let Some(refusal) = refusal {
+			return Err(EncodeError::new(ErrorKind::InvalidParam, Some(refusal.into())));
+		}
+		let (address, pitch, height) = (buffer.address(), buffer.pitch(), buffer.height());
+		// SAFETY: `buffer` is live NV12 device memory in this session's context, with `height` rows
+		// before its chroma, and the marker keeps it. Nothing can write it from here, and what wrote
+		// it before has finished, as `Buffer` requires.
+		unsafe {
+			self.register_generic_resource(
+				buffer,
+				NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+				ptr::without_provenance_mut(address as usize),
+				pitch,
+				height,
+			)
+		}
 	}
 
 	/// Create a [`RegisteredResource`].

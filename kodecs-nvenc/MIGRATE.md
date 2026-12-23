@@ -15,6 +15,17 @@ wildcard arm to exhaustive matches.
 flags: c_ulong::from(CUvideopacketflags::CUVID_PKT_ENDOFSTREAM.0),
 ```
 
+`cuvid::Api` has a new field, `reconfigure_decoder`. Code that builds an `Api` of its own, such as a
+test's mock, must set it. Code that decodes through the raw table can move to `decode::Decoder`:
+
+```rust
+let mut decoder = Decoder::open(&cuda::open(0)?, &Config::new(Codec::H264))?;
+decoder.decode(access_unit, timestamp)?;
+while let Some(picture) = decoder.receive() {
+    let nv12 = picture.buffer.download()?; // or `session.register_buffer(picture.buffer)?`
+}
+```
+
 ## kodecs-nvenc 0.4 -> 0.5
 
 `Session::encode_picture` returns `Result<Option<Submission<I>>, Rejected<I>>`.

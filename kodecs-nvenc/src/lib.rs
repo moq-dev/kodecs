@@ -23,12 +23,16 @@
 //!
 //! # Decoding
 //!
-//! [`cuvid`] exposes the NVDEC (CUVID) entry points as a dlopen'd function
-//! table; there is no higher-level safe wrapper yet.
+//! [`decode::Decoder`] takes H.264, H.265, and AV1 access units and returns [`cuda::Buffer`]s, which
+//! stay on the GPU until [`cuda::Buffer::download`] copies one out. Start with [`cuda::open`].
+//!
+//! [`cuvid`] exposes the NVDEC (CUVID) entry points underneath as a dlopen'd function table.
 
 #![warn(missing_docs)]
 
+pub mod cuda;
 pub mod cuvid;
+pub mod decode;
 mod loader;
 pub mod safe;
 pub mod sys;
