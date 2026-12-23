@@ -45,7 +45,7 @@
 //! ```
 
 #[cfg(feature = "decode")]
-mod decode;
+pub mod decode;
 #[cfg(all(feature = "encode", not(verus_keep_ghost)))]
 pub mod encode;
 #[cfg(all(any(test, fuzzing), feature = "decode"))]

@@ -36,7 +36,7 @@ pub(crate) mod transform;
 mod unescape;
 
 #[cfg(not(verus_keep_ghost))]
-pub use decoder::{Decoder, Decoding};
+pub use decoder::{Config, Decoder, Decoding};
 #[cfg(all(any(test, fuzzing), not(verus_keep_ghost)))]
 pub use mc::fuzz::{Memory, kernels};
 pub use picture::{Picture, PlaneRef};

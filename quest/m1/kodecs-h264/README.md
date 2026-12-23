@@ -221,5 +221,5 @@ out for both.
 The spike proved the approach. The harness (`kodecs-h264-harness`, with
 OpenH264 and FFmpeg in `kodecs-h264-reference`) built the tests, and the clean parsers and writer are kodecs-h264's API.
 The encoder keeps up with 1080p30 on two threads.
-What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md)'s loss recovery and
-configuration. Verus stays frozen on the existing verified surface.
+What remains is [the decoder](/quest/m1/kodecs-h264/decoder/README.md)'s API review. Verus stays
+frozen on the existing verified surface.

@@ -12,8 +12,8 @@ use super::transform::Scaling;
 use super::unescape::Unescaper;
 use super::{deblock, sei, slice};
 use crate::syntax::{
-	Error, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader, SliceType, Sps,
-	Unit, unescape, unescape_prefix,
+	Error, Level, Limits, Marking, Mmco, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader,
+	SliceType, Sps, Unit, unescape, unescape_prefix,
 };
 
 /// The largest NAL unit the decoder's parser takes, in bytes, before each SPS's level bounds
@@ -25,6 +25,45 @@ const MAX_NAL_BYTES: usize = 800_000 * 1500 / 8;
 /// How many bytes of a slice NAL unit, its header byte included, hold its PPS id: three `ue(v)`
 /// of at most 63 bits each, with room for emulation prevention.
 const PPS_ID_BYTES: usize = 48;
+
+/// What a [`Decoder`] assumes of a stream and accepts from it. Start from
+/// [`default`](Self::default), which decodes every level, and set the fields that differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Config {
+	/// The most pictures that precede any picture in decoding order and follow it in output
+	/// order, such as a container's or catalog's reorder depth, for a stream whose VUI gives no
+	/// `max_num_reorder_frames`. A stream that states its own depth keeps it.
+	///
+	/// Without either, pictures wait for the decoded picture buffer to fill, unless picture order
+	/// count type 2 rules reordering out. Even Baseline's P pictures may be sent out of output
+	/// order, so set 0 where the encoder is known not to. With a hint below the true depth, a
+	/// picture that comes too late to output in order is dropped with [`Error::Order`]; one above
+	/// it only adds delay.
+	///
+	/// ```
+	/// let mut config = kodecs_h264::decode::Config::default();
+	/// config.reorder = Some(0);
+	/// config.max_level = kodecs_h264::Level::L4_1;
+	/// let decoder = kodecs_h264::Decoder::with_config(config);
+	/// ```
+	pub reorder: Option<u8>,
+	/// The highest level to decode, which bounds the size and number of pictures the decoder
+	/// holds. An SPS above it fails with [`Error::MaxLevel`], and so does each slice using it.
+	/// Level 1b counts as between 1 and 1.1, and a `level_idc`
+	/// Table A-1 lacks as 6.2.
+	pub max_level: Level,
+}
+
+impl Default for Config {
+	/// No reorder hint, and every level.
+	fn default() -> Self {
+		Self {
+			reorder: None,
+			max_level: Level::L6_2,
+		}
+	}
+}
 
 /// An H.264 decoder for progressive 8-bit 4:2:0 streams up to High profile. It takes I, P,
 /// and B slices with CAVLC or CABAC, weighted prediction, and scaling matrices.
@@ -53,8 +92,8 @@ const PPS_ID_BYTES: usize = 48;
 /// A slice decodes as its bytes arrive: each call decodes every macroblock the bytes so far
 /// complete, and a picture is ready the moment its last macroblock is, before the unit ends. A
 /// picture goes out as soon as the stream allows: at once when it says no reordering is needed
-/// (`max_num_reorder_frames` of 0, or picture order count type 2). The pictures and errors are
-/// the same however a unit is split.
+/// (`max_num_reorder_frames` of 0, or picture order count type 2). [`Config::reorder`] tells the
+/// decoder what a stream leaves out. The pictures and errors are the same however a unit is split.
 ///
 /// A stream outside that scope, such as interlaced video, fails with
 /// [`Error::Unsupported`], and a damaged one with another [`Error`]: nothing is concealed, except
@@ -74,6 +113,7 @@ const PPS_ID_BYTES: usize = 48;
 /// Losing a multiple of `MaxFrameNum` reference pictures leaves no gap at all, so after skipping
 /// part of a stream, start a new decoder.
 pub struct Decoder {
+	config: Config,
 	parser: Parser,
 	kernels: Kernels,
 	dpb: Dpb,
@@ -391,9 +431,15 @@ impl Decoder {
 		Self::with_kernels(Kernels::detect())
 	}
 
+	/// A decoder as [`new`](Self::new) makes, but following `config`.
+	pub fn with_config(config: Config) -> Self {
+		Self { config, ..Self::new() }
+	}
+
 	/// A decoder that has seen no parameter sets, running `kernels`.
 	pub(crate) fn with_kernels(kernels: Kernels) -> Self {
 		Self {
+			config: Config::default(),
 			parser: Parser::new(MAX_NAL_BYTES),
 			kernels,
 			dpb: Dpb::new(),
@@ -544,6 +590,9 @@ impl Decoder {
 			return Ok(());
 		}
 		match self.parser.parse(nal)? {
+			// The parser keeps an SPS refused here, as its NAL budget follows the stream, so each
+			// slice is checked too.
+			Unit::Sps(sps) => check_level(&sps, self.config.max_level),
 			// Only data partition A comes here.
 			Unit::Slice { .. } => Err(Error::Unsupported),
 			Unit::Other(NaluType::Sei) => {
@@ -721,6 +770,7 @@ impl Decoder {
 		tag: u64,
 	) -> Result<Data, Error> {
 		let recovery = std::mem::take(&mut self.recovery);
+		check_level(sps, self.config.max_level)?;
 		check_scope(sps, &header)?;
 		match &self.building {
 			None => {
@@ -1126,7 +1176,7 @@ impl Decoder {
 		// (C.4.5.3): a stream that never reorders outputs each picture as it finishes. The
 		// picture was stored first, so one out of order was already refused rather than bumped.
 		if (stored.is_ok() || stored == Err(Error::Order))
-			&& let Some(reorder) = reorder(&b.sps)
+			&& let Some(reorder) = reorder(&b.sps, self.config.reorder)
 		{
 			while self.dpb.waiting() > reorder {
 				match self.dpb.bump() {
@@ -1185,13 +1235,51 @@ fn joinable(order: &PicOrderCnt, max_frame_num: u32) -> bool {
 
 /// The most frames that may wait for output with no more decoded: `max_num_reorder_frames`
 /// when the VUI gives it (E.2.1), none under picture order count type 2, whose output order is
-/// decoding order (8.2.1.3), and otherwise unknown, leaving output to the buffer's fullness.
-fn reorder(sps: &Sps) -> Option<usize> {
+/// decoding order (8.2.1.3), and otherwise the caller's `hint`, without which output is left to
+/// the buffer's fullness.
+///
+/// Baseline is no exception: it has no B slices, but conformance streams such as HCBP1_HHI_A and
+/// MR4_TANDBERG_C send P pictures out of output order without stating a depth.
+fn reorder(sps: &Sps, hint: Option<u8>) -> Option<usize> {
 	if matches!(sps.pic_order_cnt, PicOrderCnt::Decode) {
 		return Some(0);
 	}
-	let restriction = sps.vui.as_ref()?.restriction.as_ref()?;
-	Some(usize::from(restriction.max_num_reorder_frames))
+	let stated = sps.vui.as_ref().and_then(|vui| vui.restriction.as_ref());
+	stated
+		.map(|restriction| restriction.max_num_reorder_frames)
+		.or(hint)
+		.map(usize::from)
+}
+
+/// Fails a sequence whose level is above `max`.
+fn check_level(sps: &Sps, max: Level) -> Result<(), Error> {
+	if level_order(sps) > order_of(max) {
+		return Err(Error::MaxLevel);
+	}
+	Ok(())
+}
+
+/// Where `level` falls among the levels, each `level_idc` doubled to leave level 1b, coded as 9,
+/// its place between 1 and 1.1 (Table A-1).
+fn order_of(level: Level) -> u16 {
+	match level.value() {
+		9 => 21,
+		value => 2 * u16::from(value),
+	}
+}
+
+/// Where the level whose limits the parser held `sps` to falls: level 1b however it is coded, and
+/// 6.2 for one Table A-1 lacks for the profile.
+fn level_order(sps: &Sps) -> u16 {
+	let constraint_set3 = sps.constraint_flags & 0x10 != 0;
+	if Limits::new(sps.profile, constraint_set3, sps.level).is_err() {
+		return order_of(Level::L6_2);
+	}
+	// constraint_set3_flag tells 1b from 1.1 outside the High profiles (A.3.1).
+	match (sps.profile, sps.level) {
+		(Profile::Baseline | Profile::Main | Profile::Extended, Level::L1_1) if constraint_set3 => order_of(Level::L1B),
+		(_, level) => order_of(level),
+	}
 }
 
 /// Whether a slice belongs to the picture being built: every field 7.4.1.2.4 says starts a new

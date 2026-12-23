@@ -1183,7 +1183,7 @@ impl Dpb {
 	/// Stores the current picture once decoded and marked (C.4.5.1, C.4.5.2), bumping frames out
 	/// to `out` while the buffer of `size` frames, from [`size`], is full. A picture that
 	/// precedes one already output in output order is an [`Error::Order`], as the stream breaks
-	/// its declared reorder limit: it is never output, and only a reference one is kept.
+	/// its declared reorder limit or the caller's hint: it is never output, and only a reference one is kept.
 	#[cfg_attr(verus_keep_ghost, verus_spec(r =>
 		requires
 			old(self).wf(),

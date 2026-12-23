@@ -119,6 +119,25 @@ fn packets() {
 	each(|archive| archive.check(&mut Kodecs::packets(7)).map(drop));
 }
 
+/// Told each stream's true reorder depth, as a catalog would, the decoder still outputs every
+/// stream in order, those that state no depth included.
+#[test]
+fn reorder_hint() {
+	each(|archive| {
+		let order = archive.stream.order();
+		// Each picture waits for those decoded before it and output after it.
+		let depth = (0..order.len())
+			.map(|at| order[at..].iter().filter(|&&id| id < order[at]).count())
+			.max()
+			.unwrap_or(0);
+		let mut config = kodecs_h264::decode::Config::default();
+		config.reorder = Some(u8::try_from(depth).expect("a depth of at most 16"));
+		archive
+			.check(&mut Kodecs::from(kodecs_h264::Decoder::with_config(config)))
+			.map(drop)
+	});
+}
+
 /// BA1_FT_C, whose pictures hold several slices each, decodes the same as the base layer of an
 /// SVC stream: with a prefix unit before each slice and an extension slice after it, it splits
 /// strictly into as many access units, and kodecs-h264 outputs the same pictures.

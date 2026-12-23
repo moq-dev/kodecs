@@ -27,7 +27,10 @@ is progressive 8-bit 4:2:0 within its level.
   piece completes, and take each `Picture` ready
   for output with `next_picture`; `flush` releases the rest. A picture is ready
   at its last macroblock when the stream needs no reordering
-  (`max_num_reorder_frames` of 0, or picture order count type 2). It matches every in-scope conformance stream bit for
+  (`max_num_reorder_frames` of 0, or picture order count type 2). Build it with
+  `Decoder::with_config` to give the reorder depth of a stream that states none, which
+  otherwise waits for its buffer to fill, and to refuse levels above `max_level`, which
+  bounds the memory pictures take. It matches every in-scope conformance stream bit for
   bit, decodes the base layer of an SVC or MVC stream by skipping the extensions'
   NAL units, and returns `Error::Unsupported` for unsupported tools such as
   interlacing. A damaged stream fails with another `Error`, never

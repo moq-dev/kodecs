@@ -47,9 +47,13 @@ pub enum Error {
 	#[cfg_attr(not(verus_keep_ghost), error("a picture's slices are missing or out of order"))]
 	Incomplete,
 	/// A picture would be output after one that follows it in output order: the stream breaks
-	/// its declared `max_num_reorder_frames` or `max_dec_frame_buffering`.
+	/// its declared `max_num_reorder_frames` or `max_dec_frame_buffering`, or the
+	/// `decode::Config::reorder` given for a stream that declares no depth.
 	#[cfg_attr(not(verus_keep_ghost), error("a picture would be output out of order"))]
 	Order,
+	/// The level of an SPS, or of the one a slice uses, is above the `decode::Config::max_level` the decoder was given.
+	#[cfg_attr(not(verus_keep_ghost), error("the stream's level is above the configured maximum"))]
+	MaxLevel,
 }
 
 /// Reads bits from a payload after emulation prevention has been removed.

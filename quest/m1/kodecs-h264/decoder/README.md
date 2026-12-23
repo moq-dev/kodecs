@@ -1,4 +1,4 @@
-# The decoder
+# [S] Review the decoder's API and recommend whether it replaces OpenH264
 
 ## Goal
 
@@ -7,7 +7,7 @@ conformance streams in scope, with the [root goal's](/quest/m1/kodecs-h264/READM
 proofs holding throughout. `Decoder::unit` already returns a `Decoding` handle
 for whole or partial NAL units. `next_picture` yields the decoded pictures, and
 the handle returns typed errors from `push` and `finish`.
-Once the remaining decoder work lands, review that API and present the
+The decoder work has landed: review that API, `decode::Config` included, and present the
 maintainer with benchmark numbers and a recommendation on replacing OpenH264's
 decoder in moq-video. [Streaming API](https://github.com/moq-dev/kodecs/pull/176) ·
 [High-profile decoding](https://github.com/moq-dev/kodecs/pull/195)
