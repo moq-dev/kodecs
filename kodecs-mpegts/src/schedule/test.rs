@@ -3271,7 +3271,7 @@ fn placed_frames_free_room_at_the_next_slot_boundary() {
 }
 
 #[test]
-fn rejected_unit_does_not_commit_tables_or_lose_delivery_data() {
+fn a_refused_unit_leaves_its_tables_to_the_next_and_takes_its_data() {
 	let mut schedule = Schedule::new(Duration::ZERO);
 	schedule
 		.set_buffer(
@@ -3292,6 +3292,7 @@ fn rejected_unit_does_not_commit_tables_or_lose_delivery_data() {
 		Err(Error::Unit { .. })
 	));
 	assert!(schedule.advance(None, false).unwrap().is_none());
+	schedule.complete(78);
 	schedule.push(Unit::new(Pid(1), timing(50), audio(200))).unwrap();
 	let mut tables = 0;
 	let mut delivered = Vec::new();
@@ -3301,7 +3302,7 @@ fn rejected_unit_does_not_commit_tables_or_lose_delivery_data() {
 			delivered.extend(items);
 		}
 	}
-	assert_eq!((tables, delivered), (1, vec![77]));
+	assert_eq!((tables, delivered), (1, vec![78]));
 }
 
 #[test]
@@ -3621,4 +3622,526 @@ fn a_prefix_needs_a_placed_unit() {
 	let placed = Unit::placed(Pid(1), ms(100), ms(100), unit(1, 1)).with_prefix(1);
 	schedule.push(placed).unwrap();
 	assert!(schedule.queued());
+}
+
+/// Placed units that come faster than they pass on do not queue without bound: past the multiplex
+/// rate they fail the export, and past what their own transport buffer passes they are refused alone.
+/// https://github.com/moq-dev/kodecs/issues/528
+#[test]
+fn placed_units_past_the_rate_do_not_queue_without_bound() {
+	for (rx, shared) in [(10_000_000, true), (1_000_000, false)] {
+		let mut schedule = Schedule::<()>::new(ms(200));
+		schedule.set_rate(Some(RATE)).unwrap();
+		schedule.set_clock(Pid(1));
+		schedule.set_buffer(Pid(5), Buffer::new(rx)).unwrap();
+		let (mut most, mut error, mut refused) = (0, None, 0);
+		for index in 0..2_000 {
+			let at = ms(1_000 + index * 10);
+			match schedule.push(Unit::placed(Pid(5), at, at, unit(5, 20))) {
+				Ok(()) => {}
+				Err(Error::Blocked(Pid(5))) => refused += 1,
+				Err(error) => panic!("{error}"),
+			}
+			error = std::iter::from_fn(|| schedule.next(Some(slot(at))).transpose()).find_map(Result::err);
+			if error.is_some() {
+				break;
+			}
+			most = most.max(schedule.units().count());
+		}
+		assert_eq!(
+			matches!(error, Some(Error::Rate { pid: Pid(5), .. })),
+			shared,
+			"{error:?}"
+		);
+		assert_eq!(refused > 1_000, !shared, "{refused} units refused");
+		// A second for what its PID takes, and one for the multiplex.
+		assert!(most <= 200, "{most} units queued");
+	}
+}
+
+/// A decode time hours past its placement lays no more slots than a decoder may hold data for.
+/// https://github.com/moq-dev/kodecs/issues/529
+#[test]
+fn a_far_decode_time_lays_no_hours_of_slots() {
+	for rate in [None, Some(RATE)] {
+		let mut schedule = Schedule::<()>::new(ms(200));
+		schedule.set_rate(rate).unwrap();
+		schedule.set_clock(Pid(1));
+		let hour = Duration::from_secs(3_600);
+		let _ = schedule.push(Unit::placed(Pid(5), ms(100), ms(100) + hour, unit(5, 1)));
+		let slots = std::iter::from_fn(|| schedule.next(None).unwrap()).count();
+		assert!(slots <= 45, "{rate:?}: {slots} slots");
+	}
+}
+
+/// Tables of one program that lists `streams` by PID and type, clocked on PID 1.
+fn listing(streams: &[(u16, u8)]) -> Tables {
+	let version = crate::packet::VersionNumber::default();
+	let pat = crate::psi::Pat {
+		transport_stream_id: 1,
+		programs: vec![crate::psi::Association {
+			program_number: 1,
+			pmt_pid: Pid(100),
+		}],
+	};
+	let streams = streams.iter().map(|&(pid, stream_type)| crate::psi::Es {
+		stream_type,
+		pid: Pid(pid),
+		descriptors: Vec::new(),
+	});
+	let pmt = crate::psi::Pmt {
+		program_number: 1,
+		pcr_pid: Some(Pid(1)),
+		program_info: Vec::new(),
+		streams: streams.collect(),
+	};
+	let mut packets = Vec::new();
+	for (pid, section) in [
+		(Pid::PAT, crate::psi::encode_pat(&pat, version).unwrap()),
+		(Pid(100), crate::psi::encode_pmt(&pmt, version).unwrap()),
+	] {
+		crate::write::section_packets(&mut packets, pid, &section, false).unwrap();
+	}
+	Tables::new(psi(packets, 1), Some(RATE))
+}
+
+/// The tables that lead a unit say how long its stream may be held, those in force once they have, and
+/// a new timeline keeps to those last in force. A stream they do not list is held a second.
+#[test]
+fn the_tables_say_how_long_a_unit_may_be_held() {
+	let mut schedule = Schedule::<()>::new(ms(200));
+	schedule.set_rate(Some(RATE)).unwrap();
+	let mut at = ms(1_000);
+	let mut held = |schedule: &mut Schedule, pid: u8, seconds: u64| {
+		for over in [1, 0] {
+			let decode = at + Duration::from_secs(seconds) + Duration::from_nanos(over);
+			let pushed = schedule.push(Unit::placed(Pid(pid.into()), at, decode, unit(pid, 1)));
+			match over {
+				0 => pushed.unwrap(),
+				_ => assert!(
+					matches!(pushed, Err(Error::Hold { limit, .. }) if limit.as_secs() == seconds),
+					"PID {pid}: {pushed:?}"
+				),
+			}
+		}
+		at += ms(100);
+	};
+	held(&mut schedule, 5, 1);
+	schedule.lead(listing(&[(2, 0x02), (3, 0x1b), (5, 0x06)]));
+	held(&mut schedule, 2, 60);
+	held(&mut schedule, 3, 10);
+	held(&mut schedule, 5, 1);
+	held(&mut schedule, 6, 1);
+	while schedule.queued() {
+		schedule.next(None).unwrap();
+	}
+	schedule.clear();
+	held(&mut schedule, 3, 10);
+	schedule.lead(listing(&[(3, 0x06)]));
+	held(&mut schedule, 3, 1);
+}
+
+/// Neither the minute an MPEG-2 picture may wait to decode nor a deadline already missed lets units
+/// that come faster than they pass on queue for longer than the window, or a second. Only what the
+/// multiplex rate is short of fails the export.
+#[test]
+fn a_flood_with_nothing_due_soon_is_bounded() {
+	const COUNT: usize = 60;
+	let slow = Buffer::new(1_000_000);
+	let fast = Buffer::new(10_000_000);
+	for (window, seconds) in [(200, 1), (2_000, 2)] {
+		for (late, buffer, passes, fails) in [
+			(false, Some(fast), 10_000_000, true),
+			(false, Some(slow), 1_000_000, false),
+			(false, Some(fast.with_leak(1_000_000)), 1_000_000, false),
+			(true, Some(fast), 10_000_000, false),
+			(true, Some(slow), 1_000_000, false),
+			(true, None, RATE, false),
+		] {
+			let mut schedule = Schedule::<()>::new(ms(window));
+			schedule.set_rate(Some(RATE)).unwrap();
+			if let Some(buffer) = buffer {
+				schedule.set_buffer(Pid(5), buffer).unwrap();
+			}
+			schedule.lead(listing(&[(5, 0x02)]));
+			// The timeline is past the deadline of what comes late.
+			schedule.push(Unit::new(Pid(1), timing(950), unit(1, 1))).unwrap();
+			while schedule.next(None).unwrap().is_some() {}
+			let (mut most, mut error, mut refused) = (0, None, 0);
+			for index in 0..1_000 {
+				let at = ms(1_000 + index * 10);
+				let packets = unit(5, COUNT);
+				let unit = match late {
+					false => Unit::placed(Pid(5), at, at + Duration::from_secs(59), packets),
+					true => Unit::new(Pid(5), timing(900), packets),
+				};
+				match schedule.push(unit) {
+					Ok(()) => {}
+					Err(Error::Blocked(Pid(5))) => refused += 1,
+					Err(error) => panic!("{error}"),
+				}
+				error = std::iter::from_fn(|| schedule.next(Some(slot(at))).transpose()).find_map(Result::err);
+				if error.is_some() {
+					break;
+				}
+				most = most.max(schedule.units().count());
+			}
+			let case = format!("late {late}, window {window}, {buffer:?}");
+			assert_eq!(
+				matches!(error, Some(Error::Rate { pid: Pid(5), .. })),
+				fails,
+				"{case}: {error:?}"
+			);
+			assert_eq!(refused > 500, !fails, "{case}: {refused} refused");
+			// What its own PID passes in that time.
+			let holds = passes * seconds / (COUNT as u64 * PACKET / 40);
+			let least = if fails { holds / 3 } else { holds * 3 / 4 };
+			assert!(
+				(least..=holds + 10).contains(&(most as u64)),
+				"{case}: {most} units queued of {holds}"
+			);
+		}
+	}
+}
+
+/// Media that comes all at once after a stall, long past due, fails nothing: the multiplex catches up.
+#[test]
+fn a_burst_after_a_stall_catches_up() {
+	let mut schedule = Schedule::<()>::new(ms(200));
+	schedule.set_rate(Some(5_000_000)).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
+	// 4 Mb/s of video at 25 pictures a second. Three seconds of it come at once, and more once those
+	// are through.
+	let picture = |index: u64| Unit::new(Pid(1), timing(1_000 + index * 40), unit(1, 106));
+	let mut sent = 0;
+	let mut lay = |schedule: &mut Schedule, at: u64| {
+		while let Some(slot) = schedule.advance(Some(slot(ms(at))), true).unwrap() {
+			sent += slot
+				.packets
+				.as_chunks::<188>()
+				.0
+				.iter()
+				.filter(|packet| pid(*packet) == Pid(1))
+				.count();
+		}
+	};
+	for index in 0..700 {
+		let come = match index {
+			0..50 | 600.. => index..index + 1,
+			130 => 50..126,
+			_ => 0..0,
+		};
+		for index in come {
+			schedule.push(picture(index)).unwrap();
+		}
+		lay(&mut schedule, 900 + index * 40);
+	}
+	schedule.set_ended(true);
+	while let Some(slot) = schedule.next(None).unwrap() {
+		sent += slot
+			.packets
+			.as_chunks::<188>()
+			.0
+			.iter()
+			.filter(|packet| pid(*packet) == Pid(1))
+			.count();
+	}
+	assert_eq!(sent, (50 + 76 + 100) * 106);
+}
+
+/// Without a rate, what comes faster than its transport buffer passes still goes out by when it decodes,
+/// so none is refused.
+#[test]
+fn an_unpadded_flood_goes_out_when_due() {
+	let mut schedule = Schedule::<()>::new(ms(200));
+	schedule.set_buffer(Pid(5), Buffer::new(1_000_000)).unwrap();
+	let mut sent = 0;
+	for index in 0..500 {
+		let at = ms(1_000 + index * 10);
+		schedule
+			.push(Unit::placed(Pid(5), at, at + ms(100), unit(5, 60)))
+			.unwrap();
+		while let Some(slot) = schedule.next(Some(slot(at))).unwrap() {
+			sent += slot.packets.len() / 188;
+		}
+	}
+	sent += drain(&mut schedule)
+		.iter()
+		.filter_map(|(_, pids, _)| pids.get(&Pid(5)))
+		.sum::<usize>();
+	assert_eq!(sent, 500 * 60);
+}
+
+/// A unit behind one that fills the decoder buffer to the last byte waits until that decodes.
+#[test]
+fn a_full_decoder_buffer_blocks_what_follows() {
+	for (hold, blocked) in [(900, false), (5_000, true)] {
+		let mut schedule = Schedule::<()>::new(ms(200));
+		schedule.set_rate(Some(RATE)).unwrap();
+		schedule.lead(listing(&[(5, 0x1b)]));
+		schedule
+			.set_buffer(Pid(5), Buffer::new(10_000_000).with_decoder(20 * PAYLOAD, REACH))
+			.unwrap();
+		let at = ms(1_000);
+		schedule
+			.push(Unit::placed(Pid(5), at, at + ms(hold), unit(5, 20)))
+			.unwrap();
+		let next = schedule.push(Unit::placed(Pid(5), at, at + ms(hold + 40), unit(5, 1)));
+		assert_eq!(matches!(next, Err(Error::Blocked(Pid(5)))), blocked, "{next:?}");
+		drain(&mut schedule);
+	}
+}
+
+/// A unit placed while the one ahead of it is still to pass through the transport buffer waits for
+/// that, however long before either is pushed.
+#[test]
+fn a_slow_transport_buffer_blocks_what_follows() {
+	for (count, blocked) in [(600, false), (900, true)] {
+		let mut schedule = Schedule::<()>::new(ms(200));
+		schedule.set_rate(Some(RATE)).unwrap();
+		schedule.set_buffer(Pid(5), Buffer::new(1_000_000)).unwrap();
+		// 188 bytes take 1.5 ms.
+		schedule
+			.push(Unit::placed(Pid(5), ms(60_000), ms(60_000), unit(5, count)))
+			.unwrap();
+		let next = schedule.push(Unit::placed(Pid(5), ms(60_100), ms(60_100), unit(5, 1)));
+		assert_eq!(matches!(next, Err(Error::Blocked(Pid(5)))), blocked, "{next:?}");
+		drain(&mut schedule);
+	}
+}
+
+/// Late media that share a multiplex each fall behind, though none alone outpaces it.
+#[test]
+fn late_floods_share_one_rate() {
+	let mut schedule = Schedule::<()>::new(ms(200));
+	schedule.set_rate(Some(RATE)).unwrap();
+	schedule.push(Unit::new(Pid(1), timing(950), unit(1, 1))).unwrap();
+	drain(&mut schedule);
+	let mut most = 0;
+	for index in 0..2_000 {
+		for pid in [5, 6] {
+			match schedule.push(Unit::new(Pid(pid), timing(900), unit(pid as u8, 12))) {
+				Ok(()) | Err(Error::Blocked(_)) => {}
+				Err(error) => panic!("{error}"),
+			}
+		}
+		while schedule.next(Some(slot(ms(1_000 + index * 10)))).unwrap().is_some() {}
+		most = most.max(schedule.units().count());
+	}
+	// A second of the multiplex rate on each.
+	assert!((200..=280).contains(&most), "{most} units queued");
+}
+
+/// A unit due before one ahead of it on its PID may go out can never make it, so it is refused.
+/// Without a rate nothing fails for being late, so that takes a second.
+#[test]
+fn a_unit_behind_one_released_after_it_is_due_is_refused() {
+	for rate in [None, Some(RATE)] {
+		let mut schedule = Schedule::<()>::new(ms(200));
+		schedule.set_rate(rate).unwrap();
+		schedule.set_buffer(Pid(1), VIDEO).unwrap();
+		schedule.push(Unit::new(Pid(1), timing(60_000), unit(1, 1))).unwrap();
+		let due = |at| Unit::new(Pid(1), timing(at), unit(1, 1));
+		assert!(matches!(schedule.push(due(1_000)), Err(Error::Blocked(Pid(1)))));
+		// The far one goes out from 59.8 s.
+		schedule.push(due(59_900)).unwrap();
+		assert_eq!(schedule.push(due(59_700)).is_ok(), rate.is_none());
+		schedule.push(Unit::new(Pid(2), timing(1_000), unit(2, 1))).unwrap();
+		assert_eq!(schedule.units().count(), if rate.is_none() { 4 } else { 3 });
+	}
+}
+
+/// A picture too large to go out within a second, once begun, still yields to what is due before it
+/// decodes, and fails nothing.
+#[test]
+fn a_begun_picture_takes_its_time() {
+	let mut schedule = Schedule::<()>::new(ms(200));
+	schedule.set_rate(Some(RATE)).unwrap();
+	schedule.lead(listing(&[(1, 0x1b), (5, 0x02)]));
+	let start = ms(1_000);
+	schedule
+		.push(Unit::placed(
+			Pid(5),
+			start,
+			start + Duration::from_secs(10),
+			unit(5, 6_000),
+		))
+		.unwrap();
+	for index in 0..200 {
+		schedule
+			.push(Unit::new(Pid(1), timing(1_100 + index * 40), unit(1, 20)))
+			.unwrap();
+	}
+	let slots = drain(&mut schedule);
+	let last = slots.iter().rev().find(|(_, pids, _)| pids.contains_key(&Pid(5)));
+	assert!(
+		last.unwrap().0 > slot(start + Duration::from_secs(3)),
+		"it shares the multiplex"
+	);
+}
+
+/// Pictures that may wait a minute to decode still begin in time, and finish in time for the next on
+/// their PID to, though media due sooner fill the multiplex.
+#[test]
+fn placed_units_go_ahead_of_media_to_begin_in_time() {
+	let mut schedule = Schedule::<()>::new(Duration::from_secs(1));
+	schedule.set_rate(Some(RATE)).unwrap();
+	schedule.set_buffer(Pid(1), VIDEO).unwrap();
+	schedule.lead(listing(&[(1, 0x1b), (5, 0x02)]));
+	// The tables beside them put them ever further behind, well within the window.
+	let mut units: Vec<_> = (0..240)
+		.map(|index| (index, Unit::new(Pid(1), timing(2_000 + index * 25), unit(1, 40))))
+		.collect();
+	let minute = Duration::from_secs(59);
+	units.push((80, Unit::placed(Pid(5), ms(3_000), ms(3_000) + minute, unit(5, 400))));
+	units.push((100, Unit::placed(Pid(5), ms(3_500), ms(3_500) + minute, unit(5, 1))));
+	units.sort_by_key(|&(order, _)| order);
+	for (_, unit) in units {
+		schedule.push(unit).unwrap();
+	}
+	let slots = drain(&mut schedule);
+	let carries = slots.iter().filter(|(_, pids, _)| pids.contains_key(&Pid(5)));
+	let carries: Vec<u128> = carries.map(|(index, ..)| *index).collect();
+	assert!(
+		carries[0] <= slot(ms(4_000)) + 1,
+		"the first begins in slot {}",
+		carries[0]
+	);
+	let last = carries.last().unwrap();
+	assert!(*last <= slot(ms(4_500)) + 1, "the second begins in slot {last}");
+}
+
+/// A unit pushed long after its placement has as long to begin as one just placed.
+#[test]
+fn a_unit_pushed_late_has_time_to_begin() {
+	let mut schedule = Schedule::<()>::new(ms(200));
+	schedule.set_rate(Some(RATE)).unwrap();
+	schedule.push(Unit::new(Pid(1), timing(6_000), unit(1, 1))).unwrap();
+	drain(&mut schedule);
+	// The second waits for the first, over two slots.
+	for at in [1_000, 1_100] {
+		schedule
+			.push(Unit::placed(Pid(5), ms(at), ms(at), unit(5, 100)))
+			.unwrap();
+	}
+	let slots = drain(&mut schedule);
+	let sent: usize = slots.iter().filter_map(|(_, pids, _)| pids.get(&Pid(5))).sum();
+	assert_eq!(sent, 200);
+}
+
+/// The frames of a packed PES are held from when the decoder buffer has room for them, or from the
+/// placement where all of them fit.
+#[test]
+fn packed_frames_are_held_from_when_they_fit() {
+	let push = |count: usize, bytes: usize, every: u64, size: Option<usize>| {
+		let mut schedule = Schedule::<()>::new(ms(200));
+		if let Some(size) = size {
+			schedule
+				.set_buffer(Pid(1), Buffer::new(2_000_000).with_decoder(size, REACH))
+				.unwrap();
+		}
+		let frames = (0..count as u64).map(|index| Frame {
+			decode: ms(1_100 + index * every),
+			bytes,
+		});
+		schedule.push(Unit::placed(Pid(1), ms(1_000), ms(1_100), audio(count * bytes)).with_frames(frames.collect()))
+	};
+	// FFmpeg packs 2,930 bytes of audio: 22 frames of AC-3 at 32 kb/s, 0.67 s from the first to the last.
+	push(22, 128, 32, Some(5_696)).unwrap();
+	// 64 KB of them outlast any limit, but never all fit.
+	push(500, 128, 32, Some(2_592)).unwrap();
+	for size in [None, Some(100_000)] {
+		assert!(matches!(push(500, 128, 32, size), Err(Error::Hold { .. })), "{size:?}");
+	}
+	// Frames a sender spreads out are held as long as those that fit together span.
+	push(10, 128, 100, Some(1_000)).unwrap();
+	assert!(matches!(push(10, 128, 200, Some(1_300)), Err(Error::Hold { .. })));
+	// Each goes in as the third before it comes out.
+	push(10, 128, 300, Some(400)).unwrap();
+	assert!(matches!(push(10, 128, 400, Some(400)), Err(Error::Hold { .. })));
+	// More bytes than there are.
+	let mut schedule = Schedule::<()>::new(ms(200));
+	let frame = |at| Frame {
+		decode: ms(at),
+		bytes: 200,
+	};
+	let packed = Unit::placed(Pid(1), ms(1_000), ms(1_000), audio(184)).with_frames(vec![frame(1_000), frame(1_001)]);
+	assert!(matches!(schedule.push(packed), Err(Error::FrameRange(_))));
+}
+
+/// Tables whose unit was refused lead the next one, and a version that replaces them before then
+/// still holds back the streams they add.
+#[test]
+fn tables_led_again_keep_the_streams_they_add() {
+	let mut schedule = Schedule::<()>::new(ms(200));
+	schedule.lead(adding(None, 5));
+	let hour = Duration::from_secs(3_600);
+	assert!(
+		schedule
+			.push(Unit::placed(Pid(5), ms(1_000), ms(1_000) + hour, unit(5, 1)))
+			.is_err()
+	);
+	schedule.lead(tables(None));
+	schedule.push(Unit::new(Pid(1), timing(1_100), unit(1, 1))).unwrap();
+	schedule
+		.push(Unit::placed(Pid(5), ms(900), ms(900), unit(5, 1)))
+		.unwrap();
+	let first = schedule.next(None).unwrap().unwrap();
+	let pids: Vec<Pid> = first
+		.packets
+		.as_chunks::<188>()
+		.0
+		.iter()
+		.map(|packet| pid(packet))
+		.collect();
+	assert_eq!(pids.first(), Some(&Pid::PAT), "{pids:?}");
+}
+
+/// What only its own PID holds up fails nothing for the others: a unit behind one placed an hour
+/// ahead, or behind pictures that fill its decoder buffer for seconds yet, is refused.
+#[test]
+fn a_blocked_pid_leaves_the_others_running() {
+	for (rate, far) in [(Some(RATE), true), (None, true), (Some(RATE), false)] {
+		let mut schedule = Schedule::<()>::new(ms(200));
+		schedule.set_rate(rate).unwrap();
+		schedule.lead(Tables {
+			rate,
+			..listing(&[(1, 0x1b), (5, 0x1b)])
+		});
+		if !far {
+			schedule
+				.set_buffer(Pid(5), Buffer::new(100_000_000).with_decoder(20_000, REACH))
+				.unwrap();
+		}
+		let hour = Duration::from_secs(3_600);
+		let (mut most, mut sent) = (0, 0);
+		for index in 0..400 {
+			let at = ms(1_000 + index * 25);
+			let ahead = if far { Duration::ZERO } else { Duration::from_secs(8) };
+			let placed = if far && index == 0 { at + hour } else { at };
+			let _ = schedule.push(Unit::placed(Pid(5), placed, placed + ahead, unit(5, 5)));
+			schedule
+				.push(Unit::new(
+					Pid(1),
+					Timing {
+						by: at + ms(100),
+						decode: at + ms(101),
+					},
+					unit(1, 5),
+				))
+				.unwrap();
+			while let Some(slot) = schedule.next(Some(slot(at))).unwrap() {
+				sent += slot
+					.packets
+					.as_chunks::<188>()
+					.0
+					.iter()
+					.filter(|packet| pid(*packet) == Pid(1))
+					.count();
+			}
+			most = most.max(schedule.units().count());
+		}
+		assert!(sent > 1_900, "{rate:?}, far {far}: {sent} packets of the other stream");
+		assert!(most < 100, "{rate:?}, far {far}: {most} units queued");
+	}
 }

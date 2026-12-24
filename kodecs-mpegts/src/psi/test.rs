@@ -338,3 +338,62 @@ fn not_a_pes_header() {
 	assert!(PesStart::parse(&[0xfc, 0x30, 0x11, 0x00, 0x00, 0x00, 0x00]).is_err());
 	assert!(PesStart::parse(&[0, 0, 1, 0xe0, 0, 0, 0x80, 0x40, 0]).is_err());
 }
+
+/// How long H.222.0 (08/2023) 2.4.2.7 lets a receiver hold a stream, by its Table 2-34 type and the
+/// still picture flag of its descriptor.
+#[test]
+fn a_stream_declares_how_long_a_receiver_holds_it() {
+	let hold = |stream_type, descriptors: &[(u8, &[u8])]| {
+		let descriptors = descriptors.iter().map(|&(tag, data)| Descriptor {
+			tag,
+			data: data.to_vec().into(),
+		});
+		let es = Es {
+			stream_type,
+			pid: Pid(0x100),
+			descriptors: descriptors.collect(),
+		};
+		es.hold().as_secs()
+	};
+	// MPEG audio, private sections and PES, ADTS, auxiliary video, MPEG-H audio, and user private.
+	for stream_type in [0x03, 0x04, 0x05, 0x06, 0x0f, 0x1e, 0x2d, 0x81, 0xea] {
+		assert_eq!(hold(stream_type, &[]), 1, "type {stream_type:#x}");
+	}
+	// MPEG-4 parts, AVC, HEVC, VVC, EVC and LCEVC, and those built on them.
+	for stream_type in [
+		0x10, 0x11, 0x12, 0x13, 0x1b, 0x1c, 0x1d, 0x1f, 0x20, 0x23, 0x24, 0x25, 0x26, 0x28, 0x2b, 0x31, 0x33, 0x34,
+		0x35, 0x36,
+	] {
+		assert_eq!(hold(stream_type, &[]), 10, "type {stream_type:#x}");
+	}
+	// MPEG-1 and MPEG-2 video may hold still pictures whatever its descriptor says.
+	for stream_type in [0x01, 0x02, 0x22] {
+		assert_eq!(hold(stream_type, &[]), 60, "type {stream_type:#x}");
+		assert_eq!(hold(stream_type, &[(2, &[0x1a])]), 60, "type {stream_type:#x}");
+	}
+	// Each other codec's descriptor: its bytes ahead of the flag, and the flag.
+	let vvc: &[u8] = &[0x02, 2, 1, 1, 1, 1, 2, 2, 2, 2, 0x90, 51];
+	for (stream_type, tag, before, flag, moving) in [
+		(0x1b, 40, &[100, 0, 40][..], 0x80, 10),
+		(0x24, 56, &[0; 12], 0x40, 10),
+		(0x33, 57, vvc, 0x40, 10),
+		(0x35, 58, &[0; 10], 0x02, 10),
+		(0x21, 50, &[0; 23], 0x80, 1),
+		(0x32, 63, &[&[0x14][..], &[0; 28]].concat(), 0x80, 1),
+	] {
+		let with = |byte: u8| [before, &[byte]].concat();
+		let held = |tag, data: &[u8]| hold(stream_type, &[(tag, data)]);
+		assert_eq!(held(tag, &with(flag)), 60, "type {stream_type:#x}");
+		assert_eq!(held(tag, &with(!flag)), moving, "type {stream_type:#x} without stills");
+		assert_eq!(held(tag, before), moving, "type {stream_type:#x} cut short");
+		assert_eq!(
+			held(0x05, &with(flag)),
+			moving,
+			"type {stream_type:#x}, another descriptor"
+		);
+		// Nor does one codec's descriptor speak for a stream of another.
+		assert_eq!(hold(0x06, &[(tag, &with(flag))]), 1, "tag {tag}");
+	}
+	// An extension descriptor of another kind.
+	assert_eq!(hold(0x32, &[(63, &[0xff; 30])]), 1);
+}

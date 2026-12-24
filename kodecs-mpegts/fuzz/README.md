@@ -49,6 +49,9 @@ Nothing panics, and:
 - A stream reads the same whole or in chunks, and a PES the same whole or in fragments.
 - Every payload byte pushed into a schedule comes out once, in order on its PID, in slots of
   the declared length that open on the clock, and no section is interrupted.
+- A schedule takes no unit that decodes later than a receiver may hold it for, and at a rate leaves
+  none placed waiting to begin for longer than the window or a second, and as long again where its own
+  PID holds it up.
 - Sections, PES and descriptors written read back the same, and a time shifted there and back
   is unchanged.
 - A constant-rate multiplex is measured at its rate.

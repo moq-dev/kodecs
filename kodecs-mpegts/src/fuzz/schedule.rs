@@ -11,10 +11,11 @@ use super::usage::{Cap, measure, worked};
 use super::{Input, Rng, build};
 use crate::Pid;
 use crate::health::Multiplex;
+use crate::mux_rate::PCR_WRAP;
 use crate::packet::{PACKET_SIZE, Payload, SectionReassembler, VersionNumber, payload, pcr};
 use crate::psi::{Association, Es, Pat, Pmt, encode_pat, encode_pmt};
 use crate::schedule::{Buffer, Error, Frame, PACKET, Psi, Schedule, Si, SiKey, Slot, Tables, Timing, Unit, slot};
-use crate::write::{NULL_PACKET, PesUnit, adaptation_packet, number, pes_packets, section_packets};
+use crate::write::{NULL_PACKET, PCR_INTERVAL, PesUnit, adaptation_packet, number, pes_packets, section_packets};
 
 const PADDED: u8 = 1;
 const OPENING: u8 = 2;
@@ -33,8 +34,12 @@ const SDT: SiKey = (Pid(0x11), 0x42);
 const EIT: SiKey = (Pid(0x12), 0x4e);
 const EIT_SCHEDULE: SiKey = (Pid(0x12), 0x50);
 
-/// The slots an operation adds at most: its backfill, the longest window and decode time ahead.
-const SLOTS: u64 = 400;
+/// The longest a receiver holds data (H.222.0 (08/2023) 2.4.2.7): in general, and of the AVC the
+/// tables may list.
+const HOLD: Duration = Duration::from_secs(1);
+const HOLD_AVC: Duration = Duration::from_secs(10);
+/// The slots an operation adds at most: its backfill, the longest window and [`HOLD_AVC`].
+const SLOTS: u64 = 500;
 /// The steps laying one slot may take, fixed and for each byte queued, as every queued unit may be
 /// looked at.
 const STEPS: (usize, usize) = (1 << 12, 8);
@@ -57,9 +62,10 @@ struct Model {
 	/// The items attached and not yet returned: their PID and how much of its payload is out by
 	/// then.
 	attached: HashMap<u32, (Pid, usize)>,
-	/// Items waiting for a unit to attach to.
-	pending: Vec<u32>,
 	items: u32,
+	window: Duration,
+	/// Each placed unit that may still have to begin: where its payload does, and by when it must.
+	placed: VecDeque<(usize, Duration)>,
 	/// The program tables as last stated.
 	psi: Arc<Psi>,
 	/// Every table section stated so far, and which statement it was.
@@ -109,8 +115,9 @@ impl Model {
 			now,
 			queued: BTreeMap::new(),
 			attached: HashMap::new(),
-			pending: Vec::new(),
 			items: 0,
+			window: Duration::from_millis(u64::from(window) * 8),
+			placed: VecDeque::new(),
 			psi: Arc::new(Psi::new(NULL_PACKET.to_vec(), CLOCK).expect("a whole packet")),
 			stated: HashMap::new(),
 			latest: HashMap::new(),
@@ -219,23 +226,37 @@ impl Model {
 		self.schedule.set_si(SDT, si, self.now).expect("whole packets");
 	}
 
-	/// Queue `unit`, whose payload is `body` on `pid`.
-	fn push(&mut self, pid: Pid, unit: Unit, body: &[u8]) {
-		if self.items % 3 != 2 {
-			self.schedule.complete(self.items);
-			self.pending.push(self.items);
-		}
+	/// Queue `unit`, whose payload is `body` on `pid` and whose decode time is `hold` after it is sent.
+	/// Returns whether it was taken: one refused takes its item with it.
+	fn push(&mut self, pid: Pid, unit: Unit, body: &[u8], hold: Duration) -> bool {
+		let item = (self.items % 3 != 2).then_some(self.items);
 		self.items += 1;
+		if let Some(item) = item {
+			self.schedule.complete(item);
+		}
 		match self.schedule.push(unit) {
 			Ok(()) => {
+				assert!(hold <= HOLD_AVC, "a receiver would hold a unit for {hold:?}");
 				let (queued, _) = self.queued.entry(pid).or_default();
 				queued.extend_from_slice(body);
 				let through = queued.len();
-				self.attached
-					.extend(self.pending.drain(..).map(|item| (item, (pid, through))));
+				self.attached.extend(item.map(|item| (item, (pid, through))));
 				self.budget += SLOTS + body.len() as u64 / 20;
+				true
 			}
-			Err(Error::Unit { .. } | Error::Frame { .. }) => {}
+			Err(Error::Unit { .. } | Error::Frame { .. }) => false,
+			Err(Error::Hold { limit, .. }) => {
+				assert!(hold > limit && limit >= HOLD, "refused a unit held for {hold:?}");
+				false
+			}
+			Err(Error::Blocked(on)) => {
+				let ahead = (self.queued.get(&pid)).is_some_and(|(queued, sent)| queued.len() > *sent);
+				assert!(
+					on == pid && (ahead || pid != PLACED),
+					"nothing holds up a unit on {pid}"
+				);
+				false
+			}
 			Err(err) => panic!("refused a well-formed unit: {err}"),
 		}
 	}
@@ -279,20 +300,49 @@ impl Model {
 			});
 			unit = unit.with_frames(frames.collect());
 		}
-		self.push(pid, unit, &body);
+		self.push(pid, unit, &body, Duration::ZERO);
 	}
 
-	/// Queue a cue placed `ahead` milliseconds from now.
-	fn placed(&mut self, ahead: u8, large: bool) {
+	/// Queue a section placed `ahead` milliseconds from now, or where a hostile sender puts it: `how`
+	/// makes it large, and moves its decode time or its placement by up to 24 days.
+	fn placed(&mut self, ahead: u8, how: u8) {
+		let far = Duration::from_millis(1 << (how >> 3));
 		let at = self.now + Duration::from_millis(ahead.into());
-		let section = match large {
-			true => build::eit(0x4e, ahead & 31, 1_000),
-			false => build::cue(ahead.into(), true),
+		let (at, decode) = match how >> 1 & 3 {
+			0 => (at, at),
+			1 => (at, at + far),
+			2 => (at + far, at + far),
+			_ => (at.saturating_sub(far), at),
+		};
+		let section = match how & 1 {
+			0 => build::cue(ahead.into(), true),
+			_ => build::eit(0x4e, ahead & 31, 1_000),
 		};
 		let mut packets = Vec::new();
 		section_packets(&mut packets, PLACED, &section, false).expect("a complete section");
 		let body = Self::payload(&packets, PLACED);
-		self.push(PLACED, Unit::placed(PLACED, at, at, packets).with_prefix(1), &body);
+		let unit = Unit::placed(PLACED, at, decode, packets).with_prefix(1);
+		let begins = self.queued.get(&PLACED).map_or(0, |(queued, _)| queued.len());
+		if self.push(PLACED, unit, &body, decode.saturating_sub(at)) {
+			let now = self
+				.last
+				.map_or(Duration::ZERO, |(index, _)| PCR_INTERVAL * index as u32);
+			self.placed.push_back((begins, at.max(now) + self.window.max(HOLD) * 2));
+		}
+	}
+
+	/// At a rate, a placed unit that its own PID and then the multiplex hold up for too long fails the
+	/// output instead of queueing on: slot `index` closes at its own multiple of the interval.
+	fn trails(&mut self) {
+		let Some((index, _)) = self.last.filter(|_| self.flags & PADDED != 0 && !self.schedule.ended()) else {
+			return;
+		};
+		let sent = self.queued.get(&PLACED).map_or(0, |(_, sent)| *sent);
+		self.placed.retain(|&(begins, _)| begins >= sent);
+		let now = PCR_INTERVAL * (index - 1) as u32;
+		for &(_, by) in &self.placed {
+			assert!(now <= by, "a placed unit due to begin by {by:?} waits at {now:?}");
+		}
 	}
 
 	/// Check one slot, and the wire it lays out.
@@ -302,8 +352,12 @@ impl Model {
 		if let Some((index, pcr)) = self.last {
 			assert!(slot.index > index, "slots out of order");
 			assert_eq!(slot.discontinuity, slot.index > index + 1, "an unflagged jump");
-			// The timeline starts seconds in and never wraps here.
-			assert!(slot.pcr > pcr, "the PCR ran back");
+			// A unit placed days ahead takes the clock past where it wraps.
+			let ran = (slot.pcr + PCR_WRAP - pcr) % PCR_WRAP;
+			assert!(
+				slot.discontinuity || (1..PCR_WRAP / 2).contains(&ran),
+				"the PCR ran back"
+			);
 		}
 		self.last = Some((slot.index, slot.pcr));
 
@@ -382,7 +436,10 @@ impl Model {
 			let (steps, limit) = (worked() - before, STEPS.0 + STEPS.1 * queued);
 			assert!(steps <= limit, "a slot took {steps} steps with {queued} bytes queued");
 			match slot {
-				Ok(Some(slot)) => self.slot(slot),
+				Ok(Some(slot)) => {
+					self.slot(slot);
+					self.trails();
+				}
 				Ok(None) => return,
 				Err(err) => {
 					assert!(matches!(err, Error::Late { .. } | Error::Rate { .. }), "failed: {err}");
@@ -404,7 +461,7 @@ impl Model {
 		assert!(!self.schedule.queued());
 		self.queued.clear();
 		self.attached.clear();
-		self.pending.clear();
+		self.placed.clear();
 		self.sections.clear();
 		self.last = None;
 	}
@@ -435,7 +492,7 @@ fn run(input: &[u8]) -> bool {
 			0..=2 => model.media(build::VIDEO, len * 4, b, 1),
 			3 | 4 => model.media(build::AUDIO, len / 8 + 1, b, 1),
 			5 => model.media(build::AUDIO, len / 4 + 8, b, 2 + u64::from(a % 6)),
-			6 => model.placed(a, b & 1 != 0),
+			6 => model.placed(a, b),
 			7 => {
 				if a & 1 != 0 {
 					model.tables(b);

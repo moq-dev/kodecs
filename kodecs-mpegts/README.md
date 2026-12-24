@@ -68,6 +68,16 @@ table takes over. While media goes out, the PAT and PMT in force go out every
 100 ms and each SI table at its period. [`schedule::Slot::tables`] names the
 version a slot puts in force.
 
+[`schedule::Schedule::push`] refuses a unit that no receiver could take, and queues
+nothing: one too large for its decoder buffer, one that its own PID holds up for too
+long, or one that decodes further after it is sent than ISO 13818-1 lets a receiver
+hold it. That is a second, ten for MPEG-4, AVC, HEVC, VVC, EVC and LCEVC, or a minute
+for still pictures, by the stream types and descriptors of the tables led. Skip a
+refused unit and the export goes on. Once
+[`schedule::Schedule::advance`] fails, though, the export has ended: the multiplex rate
+is too low for the media, or left a unit [`schedule::Unit::placed`] at a time waiting
+to begin for longer than both the window and a second.
+
 A schedule counts time from [`schedule::Schedule::origin`] before the media's zero, so
 frames decoding up to [`schedule::LEAD`] before it still go out in time. Add the
 origin to every media time queued, and convert each slot's PCR back with

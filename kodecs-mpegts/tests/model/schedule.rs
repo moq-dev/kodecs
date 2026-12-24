@@ -24,6 +24,8 @@ const CLOCK: u16 = 0x1ff;
 const VIDEO: u16 = 0x100;
 /// The first audio PID; each stream takes the next.
 const AUDIO: u16 = 0x110;
+/// A remote sender's stream.
+const REMOTE: u16 = 0x120;
 const SDT: u16 = 0x11;
 /// The longest each PAT and PMT may be apart (TR 101 290 1.3.a and 1.5.a).
 const TABLE_LIMIT: f64 = 0.5;
@@ -62,6 +64,38 @@ struct Audio {
 	joins: bool,
 }
 
+/// A remote sender's stream, placed where and decoding when it says, however little sense that makes.
+#[derive(Clone, Debug)]
+struct Remote {
+	/// Its stream type, and the seconds a receiver may hold it for (H.222.0 (08/2023) 2.4.2.7).
+	kind: (u8, u64),
+	/// How often it sends a unit, and of how many packets.
+	every_ms: u64,
+	packets: usize,
+	/// The rate its transport buffer empties at.
+	rx: u64,
+	/// The size of its decoder buffer.
+	buffer: Option<usize>,
+	/// Whether the multiplex rate leaves room for all its transport buffer passes, beside the rest.
+	spare: bool,
+	/// How many milliseconds behind its turn each unit is placed, or ahead of it, and ahead of its
+	/// decode time, repeated.
+	units: Vec<(i64, u64)>,
+}
+
+impl Remote {
+	/// The rate of its units, in bits per second.
+	fn load(&self) -> u64 {
+		self.packets as u64 * 1_504_000 / self.every_ms
+	}
+
+	/// Whether nothing on its PID ever holds a unit up: each goes out on its turn, faster than they
+	/// come.
+	fn modest(&self) -> bool {
+		self.buffer.is_none() && self.load() <= self.rx / 2 && self.units.iter().all(|&(behind, _)| behind >= 0)
+	}
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Clock {
 	Video,
@@ -95,6 +129,7 @@ struct Program {
 	rate: Option<u64>,
 	video: Video,
 	audio: Vec<Audio>,
+	remote: Option<Remote>,
 	clock: Clock,
 	/// How often the media lead the program tables.
 	tables_ms: u64,
@@ -111,7 +146,8 @@ struct Program {
 impl Program {
 	/// Whether the rate leaves room for everything, so no deadline may be missed. A clock on the
 	/// PMT's PID takes most of what Bsys passes, and two large copies more than it holds, so the
-	/// tables may not fit at any rate.
+	/// tables may not fit at any rate. Nor may what a remote sender floods it with, unless there is
+	/// room for all its own buffers pass.
 	fn roomy(&self) -> bool {
 		let system = |clock: Clock| clock == Clock::Pmt;
 		let fills = |(_, change): &(u8, Change)| match change {
@@ -119,7 +155,10 @@ impl Program {
 			Change::Grow(bytes) => *bytes > 250,
 			_ => false,
 		};
-		self.rate.is_some_and(|percent| percent >= 100) && !system(self.clock) && !self.changes.iter().any(fills)
+		self.rate.is_some_and(|percent| percent >= 100)
+			&& !system(self.clock)
+			&& self.remote.as_ref().is_none_or(|remote| remote.spare)
+			&& !self.changes.iter().any(fills)
 	}
 }
 
@@ -133,6 +172,8 @@ struct Push {
 	keyframe: bool,
 	/// Its media time.
 	at: Duration,
+	/// When the slot laid before it was pushed closed.
+	pushed: Duration,
 	/// The first slot it may go out in.
 	release: u128,
 	/// The first slot it or any unit after it may go out in.
@@ -159,6 +200,13 @@ fn buffers(program: &Program) -> BTreeMap<u16, Buffer> {
 	);
 	for (pid, audio) in (AUDIO..).zip(&program.audio) {
 		out.insert(pid, Buffer::new(2_000_000).with_decoder(3_584, ms(audio.reach_ms)));
+	}
+	if let Some(remote) = &program.remote {
+		let buffer = Buffer::new(remote.rx);
+		out.insert(
+			REMOTE,
+			remote.buffer.map_or(buffer, |size| buffer.with_decoder(size, ms(500))),
+		);
 	}
 	if program.sdt.is_some() {
 		out.insert(SDT, Buffer::SYSTEM);
@@ -198,6 +246,7 @@ fn pushes(program: &Program, origin: Duration, buffers: &BTreeMap<u16, Buffer>) 
 			frames,
 			keyframe,
 			at,
+			pushed: Duration::ZERO,
 			known: 0,
 			release: slot(placed.unwrap_or(by)).saturating_sub(match placed {
 				Some(_) => 0,
@@ -270,6 +319,41 @@ fn pushes(program: &Program, origin: Duration, buffers: &BTreeMap<u16, Buffer>) 
 			push(pid, at, audio.placed, frames, false, &body);
 		}
 	}
+	if let Some(remote) = &program.remote {
+		let every = ms(remote.every_ms);
+		for (index, &(behind, ahead)) in (0..).zip(remote.units.iter().cycle()) {
+			let at = every * index;
+			if at >= ms(program.length_ms) {
+				break;
+			}
+			if silent(at) {
+				continue;
+			}
+			let mut packets = Vec::new();
+			let body = vec![index as u8; remote.packets * 184 - 14];
+			pes_packets(&mut packets, &PesUnit::audio(pid(REMOTE), 0), &body, false).unwrap();
+			// Late enough that the tables ahead of it open no slot before the timeline's zero.
+			let turn = start + at;
+			let placed = match behind {
+				0.. => turn.saturating_sub(ms(behind.unsigned_abs())),
+				_ => turn + ms(behind.unsigned_abs()),
+			};
+			let placed = placed.max(PCR_INTERVAL * 4 + ms(program.window_ms));
+			let decode = placed + ms(ahead);
+			out.push(Push {
+				pid: REMOTE,
+				timing: Timing { by: decode, decode },
+				placed: Some(placed),
+				packets,
+				frames: Vec::new(),
+				keyframe: false,
+				at,
+				pushed: Duration::ZERO,
+				known: 0,
+				release: slot(start + at),
+			});
+		}
+	}
 	out.sort_by_key(|push| match program.decode_order {
 		true => (0, push.timing.decode),
 		false => (push.release, push.timing.by),
@@ -283,10 +367,10 @@ fn pushes(program: &Program, origin: Duration, buffers: &BTreeMap<u16, Buffer>) 
 	out
 }
 
-/// The least rate that carries `pushes` in time: what is released from any slot on and due by any
-/// time, over the time between them.
+/// The least rate that carries `pushes` but a remote sender's in time: what is released from any slot
+/// on and due by any time, over the time between them.
 fn needed(pushes: &[Push]) -> u64 {
-	let mut due: Vec<&Push> = pushes.iter().collect();
+	let mut due: Vec<&Push> = pushes.iter().filter(|push| push.pid != REMOTE).collect();
 	due.sort_by_key(|push| push.timing.by);
 	let mut rate = 0.0f64;
 	let mut release = u128::MAX;
@@ -365,7 +449,7 @@ struct Laid {
 /// Everything pushed and everything laid.
 struct Run {
 	laid: Vec<Laid>,
-	/// The units pushed before an error, if any, ended the output.
+	/// The units taken before an error, if any, ended the output.
 	pushed: Vec<Push>,
 	/// Where in each PID's payload each unit completed.
 	completed: HashMap<usize, (usize, usize)>,
@@ -444,9 +528,11 @@ fn run(program: &Program) -> Run {
 	let buffers = buffers(program);
 	let pushes = pushes(program, origin, &buffers);
 	// The clock, the tables and the SI, beside what the media need.
+	let load = |remote: &Remote| if remote.spare { remote.rx } else { remote.load() };
+	let needed = needed(&pushes) + program.remote.as_ref().map_or(0, load);
 	let base = program
 		.rate
-		.map(|percent| (needed(&pushes) * percent / 100 + 300_000).max(2 * PACKET));
+		.map(|percent| (needed * percent / 100 + 300_000).max(2 * PACKET));
 	let schedule = &mut driver.schedule;
 	schedule.set_rate(base).unwrap();
 	for (&on, &buffer) in &buffers {
@@ -467,6 +553,11 @@ fn run(program: &Program) -> Run {
 			.filter(|(_, audio)| !audio.joins)
 			.map(|(on, _)| es(on, StreamType::AdtsAac)),
 	);
+	streams.extend(program.remote.iter().map(|remote| Es {
+		stream_type: remote.kind.0,
+		pid: pid(REMOTE),
+		descriptors: Vec::new(),
+	}));
 	let mut stated = Stated {
 		pmt: Pmt {
 			program_number: 1,
@@ -489,7 +580,7 @@ fn run(program: &Program) -> Run {
 	let mut revised = true;
 	let mut added: Vec<Pid> = stated.pmt.streams.iter().map(|es| es.pid).collect();
 
-	for (id, push) in pushes.into_iter().enumerate() {
+	for (count, mut push) in pushes.into_iter().enumerate() {
 		if !driver.lay(Some(push.known)) {
 			return driver.run;
 		}
@@ -539,7 +630,7 @@ fn run(program: &Program) -> Run {
 			revised = true;
 		}
 		if revised {
-			stated.version += u8::from(id > 0);
+			stated.version += u8::from(count > 0);
 			psi = Some(Arc::new(
 				Psi::new(stated.packets(), stated.pmt.pcr_pid.unwrap()).unwrap(),
 			));
@@ -553,16 +644,45 @@ fn run(program: &Program) -> Run {
 		}
 		if let Some((bytes, limit)) = sdt.filter(|_| std::mem::take(&mut sdt_revised)) {
 			let si = Si::new(sdt_packets(bytes, stated.sdt), ms(limit / 2));
-			schedule.set_si((pid(SDT), 0x42), si, push.timing.decode).unwrap();
-			driver.run.sdt.insert(stated.sdt, push.timing.decode);
+			let from = origin + ms(program.start_ms) + push.at;
+			schedule.set_si((pid(SDT), 0x42), si, from).unwrap();
+			driver.run.sdt.insert(stated.sdt, from);
 		}
-		schedule.complete(id);
+		schedule.complete(driver.run.pushed.len());
 		let unit = match push.placed {
 			Some(at) => Unit::placed(pid(push.pid), at, push.timing.decode, push.packets.clone()),
 			None => Unit::new(pid(push.pid), push.timing, push.packets.clone()),
 		};
 		let unit = unit.with_keyframe(push.keyframe).with_frames(push.frames.clone());
-		schedule.push(unit).unwrap();
+		// Only a remote unit is refused, that a receiver could not hold or its own PID holds up, and
+		// nothing else notices.
+		let limit = match &program.remote {
+			Some(remote) if push.pid == REMOTE => Duration::from_secs(remote.kind.1),
+			_ => Duration::from_secs(1),
+		};
+		let hold = push
+			.timing
+			.decode
+			.saturating_sub(push.placed.unwrap_or(push.timing.decode));
+		match schedule.push(unit) {
+			Ok(()) => assert!(hold <= limit, "a unit held for {hold:?}, over {limit:?}, is taken"),
+			Err(error) => {
+				let remote = program.remote.as_ref().filter(|_| push.pid == REMOTE);
+				let refused = remote.is_some_and(|remote| match error {
+					Error::Hold { limit: stated, .. } => stated == limit && hold > limit,
+					Error::Unit { bytes, size, .. } => bytes > size && remote.buffer == Some(size),
+					Error::Blocked(on) => on == pid(REMOTE) && (program.decode_order || !remote.modest()),
+					_ => false,
+				});
+				assert!(refused, "a unit held for {hold:?} of {limit:?}: {error}");
+				continue;
+			}
+		}
+		push.pushed = driver
+			.run
+			.laid
+			.last()
+			.map_or(Duration::ZERO, |laid| PCR_INTERVAL * laid.index as u32);
 		driver.run.pushed.push(push);
 	}
 	driver.lay(None);
@@ -711,8 +831,14 @@ fn check_tables(program: &Program, run: &Run) {
 		})
 		.map(|(at, _)| at)
 		.collect();
-	// The tables owe nothing to a clock running on without media.
+	// The tables owe nothing to a clock running on without media, and wait behind overdue units where
+	// a remote sender's flood leaves no room for them.
+	let short = |remote: &Remote| !remote.spare || program.rate.is_some_and(|percent| percent < 100);
+	let floods = program.remote.as_ref().is_some_and(short);
 	let in_time = |on: u16, from: f64, to: f64| {
+		if floods {
+			return;
+		}
 		let limit = match on {
 			SDT => program.sdt.unwrap().1 as f64 / 1e3,
 			_ => TABLE_LIMIT,
@@ -799,6 +925,50 @@ fn check_tables(program: &Program, run: &Run) {
 	}
 }
 
+/// Each placed unit begins no sooner than its placement. Its own PID holds it up for no longer than
+/// the window or a second from then, or from being pushed, and the multiplex for no longer again: past
+/// that the output fails rather than queue on.
+fn check_placed(program: &Program, run: &Run, sent: &[Sent], zero: f64) {
+	// Its first byte's place in its PID's payload.
+	let mut through: HashMap<u16, usize> = HashMap::new();
+	let mut placed: HashMap<(u16, usize), &Push> = HashMap::new();
+	for push in &run.pushed {
+		let from = through.entry(push.pid).or_default();
+		if push.placed.is_some() {
+			placed.insert((push.pid, *from), push);
+		}
+		*from += packets(&push.packets)
+			.iter()
+			.map(|packet| payload(packet).len())
+			.sum::<usize>();
+	}
+	let end = sent.last().map_or(0.0, |sent| sent.end);
+	let limit = |push: &Push| {
+		let from = push.placed.unwrap().max(push.pushed).as_secs_f64() - zero;
+		// Slots open up to a slot apart, and the one that opens by then may still take it.
+		from + 2.0 * (program.window_ms as f64 / 1e3).max(1.0) + 2.0 * PCR_INTERVAL.as_secs_f64()
+	};
+	let mut before: HashMap<u16, usize> = HashMap::new();
+	for sent in sent {
+		let (on, body) = (Pid::of(&sent.packet).as_u16(), payload(&sent.packet).len());
+		let from = before.entry(on).or_default();
+		if let Some(push) = placed.remove(&(on, *from)).filter(|_| body > 0) {
+			let header = (188 - body) as f64 / 188.0;
+			let begins = sent.start + (sent.end - sent.start) * header;
+			let at = push.placed.unwrap().as_secs_f64() - zero;
+			assert!(begins + 1e-6 >= at, "PID {on}: placed {:.6} s early", at - begins);
+			assert!(
+				begins <= limit(push) + 1e-6,
+				"PID {on}: placed at {at:.3}, begins at {begins:.3}"
+			);
+		}
+		*from += body;
+	}
+	for push in placed.values() {
+		assert!(end <= limit(push), "PID {} still waits at {end:.3}", push.pid);
+	}
+}
+
 /// The receiver's buffers hold what the wire feeds them.
 fn check_receiver(program: &Program, run: &Run) {
 	let (sent, rates) = timed(run);
@@ -809,6 +979,7 @@ fn check_receiver(program: &Program, run: &Run) {
 			.copied()
 			.collect()
 	};
+	check_placed(program, run, &sent, zero);
 	let system = on(&[0, PMT]);
 	let passes = receiver::transport("TBsys", &system, 1_000_000, 512);
 	receiver::system(&system, &passes, &rates);
@@ -827,25 +998,7 @@ fn check_receiver(program: &Program, run: &Run) {
 		let mut through = 0;
 		let end = sent.last().map_or(0.0, |sent| sent.end);
 		for push in run.pushed.iter().filter(|push| push.pid == pid_) {
-			let first = through;
 			let body: usize = packets(&push.packets).iter().map(|packet| payload(packet).len()).sum();
-			if let Some(at) = push.placed {
-				let mut before = 0;
-				let start = sent.iter().find(|sent| {
-					let here = before;
-					before += payload(&sent.packet).len();
-					here == first && before > first
-				});
-				if let Some(start) = start {
-					let header = (188 - payload(&start.packet).len()) as f64 / 188.0;
-					let begins = start.start + (start.end - start.start) * header;
-					assert!(
-						begins + 1e-6 >= at.as_secs_f64() - zero,
-						"{name}: placed {:.6} s early",
-						at.as_secs_f64() - zero - begins
-					);
-				}
-			}
 			let frames: Vec<_> = if push.frames.is_empty() {
 				vec![(push.timing.decode, body)]
 			} else {
@@ -866,7 +1019,10 @@ fn check_receiver(program: &Program, run: &Run) {
 				});
 			}
 		}
-		receiver::decoder(&name, &sent, &passes, &removals, size);
+		// Data that decodes before what is ahead of it makes no sense of a buffer.
+		if removals.is_sorted_by(|a, b| a.decode <= b.decode) {
+			receiver::decoder(&name, &sent, &passes, &removals, size);
+		}
 	}
 }
 
@@ -962,6 +1118,33 @@ fn audio() -> impl Strategy<Value = Audio> {
 		})
 }
 
+fn remote() -> impl Strategy<Value = Remote> {
+	// A decode time a receiver can wait for, or minutes to days off.
+	let ahead = prop_oneof![4 => 0..1_200u64, 1 => 5_000..70_000u64, 1 => 0..(1u64 << 32)];
+	// Half a minute ahead is long past the program's end.
+	let behind = prop_oneof![6 => Just(0), 2 => 0..5_000i64, 1 => -3_000..0i64, 1 => -30_000..0i64];
+	(
+		prop::sample::select(vec![(0x06, 1), (0x0f, 1), (0x1b, 10), (0x24, 10), (0x02, 60)]),
+		5..300u64,
+		1..40usize,
+		200_000..4_000_000u64,
+		(
+			prop::option::of(2_000..60_000usize),
+			any::<bool>(),
+			prop::collection::vec((behind, ahead), 1..8),
+		),
+	)
+		.prop_map(|(kind, every_ms, packets, rx, (buffer, spare, units))| Remote {
+			kind,
+			every_ms,
+			packets,
+			rx,
+			buffer,
+			spare,
+			units,
+		})
+}
+
 fn change() -> impl Strategy<Value = Change> {
 	prop_oneof![
 		(1..900usize).prop_map(Change::Grow),
@@ -984,7 +1167,10 @@ fn program() -> impl Strategy<Value = Program> {
 			prop::option::weighted(0.2, 400..3_000u64),
 		),
 		video(),
-		prop::collection::vec(audio(), 0..4),
+		(
+			prop::collection::vec(audio(), 0..4),
+			prop::option::weighted(0.3, remote()),
+		),
 		clock(),
 		150..500u64,
 		prop::option::of((1..700usize, 400..2_000u64)),
@@ -995,7 +1181,7 @@ fn program() -> impl Strategy<Value = Program> {
 			|(
 				(start_ms, length_ms, window_ms, rate, gap_ms),
 				video,
-				audio,
+				(audio, remote),
 				clock,
 				tables_ms,
 				sdt,
@@ -1008,6 +1194,7 @@ fn program() -> impl Strategy<Value = Program> {
 				rate,
 				video,
 				audio,
+				remote,
 				clock,
 				tables_ms,
 				sdt,
@@ -1033,6 +1220,7 @@ fn pictures(length_ms: u64, window_ms: u64, bits: u64, rate: Option<u64>) -> Pro
 			sizes: vec![1],
 		},
 		audio: Vec::new(),
+		remote: None,
 		clock: Clock::Video,
 		tables_ms: 150,
 		sdt: None,
@@ -1268,6 +1456,32 @@ fn tables_ahead_of_a_placed_unit_miss_no_deadline() {
 		decode_order: true,
 		..pictures(1_200, 0, 500_000, Some(130))
 	});
+}
+
+/// A remote stream sent faster than its own transport buffer passes loses only what that has no time
+/// for: with room for the rest in the multiplex, nothing fails, however near its limit it stays.
+#[test]
+fn a_flood_past_its_own_buffer_fails_nothing() {
+	for (fps, bits, packets, rx, length_ms, hold) in [
+		(30, 7_015_777, 10, 200_000, 973, 290),
+		(24, 2_057_251, 4, 200_000, 900, 397),
+		(50, 7_753_600, 5, 200_000, 1_053, 275),
+		(25, 5_215_462, 2, 200_000, 1_601, 430),
+		(24, 500_000, 13, 318_782, 1_200, 5_000),
+	] {
+		let mut program = pictures(length_ms, 0, bits, Some(130));
+		program.video.fps = fps;
+		program.remote = Some(Remote {
+			kind: (2, 60),
+			every_ms: 5,
+			packets,
+			rx,
+			buffer: None,
+			spare: true,
+			units: vec![(0, hold)],
+		});
+		check(&program);
+	}
 }
 
 proptest! {

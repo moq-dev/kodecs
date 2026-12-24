@@ -8,6 +8,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::Pid;
 
@@ -291,6 +292,62 @@ pub struct Es {
 	pub pid: Pid,
 	/// Descriptors attached to this elementary stream.
 	pub descriptors: Vec<Descriptor>,
+}
+
+/// The longest a receiver holds data of a stream before decoding it (H.222.0 (08/2023) 2.4.2.7),
+/// unless its type or descriptors allow longer ([`Es::hold`]).
+pub(crate) const HOLD: Duration = Duration::from_secs(1);
+
+impl Es {
+	/// The longest a receiver may hold the stream's data before decoding it, by its type and
+	/// descriptors: H.222.0 (08/2023) 2.4.2.7 allows [`HOLD`] in general, 10 s for ISO/IEC 14496,
+	/// HEVC, VVC, EVC and LCEVC, and 60 s for still pictures.
+	pub(crate) fn hold(&self) -> Duration {
+		let coded = Duration::from_secs(10);
+		// Whether a descriptor of `tag` sets the bit `mask` of the byte that `at` finds in it.
+		let flagged = |tag: u8, at: fn(&[u8]) -> usize, mask: u8| {
+			(self.descriptors.iter())
+				.filter(|descriptor| descriptor.tag == tag)
+				.any(|descriptor| {
+					descriptor
+						.data
+						.get(at(&descriptor.data))
+						.is_some_and(|byte| byte & mask != 0)
+				})
+		};
+		// The stream types are Table 2-34's. Each codec's descriptor says whether it has stills.
+		let (hold, still) = match self.stream_type {
+			// MPEG-1 and MPEG-2 video "may contain either moving or still picture data" even where
+			// still_picture_flag is 0 (2.6.3), so nothing declares that it has none.
+			0x01 | 0x02 | 0x22 => (HOLD, true),
+			// AVC and its extensions: AVC_still_present (2.6.64).
+			0x1b | 0x1f | 0x20 | 0x23 | 0x26 => (coded, flagged(40, |_| 3, 0x80)),
+			// HEVC and its extensions: HEVC_still_present_flag (2.6.95).
+			0x24 | 0x25 | 0x28..=0x2b | 0x31 => (coded, flagged(56, |_| 12, 0x40)),
+			// VVC: VVC_still_present_flag, past a list of 4-byte sub-profiles (2.6.129).
+			0x33 | 0x34 => {
+				let at = |data: &[u8]| {
+					usize::from(data.get(1).copied().unwrap_or_default())
+						.saturating_mul(4)
+						.saturating_add(4)
+				};
+				(coded, flagged(57, at, 0x40))
+			}
+			// EVC: EVC_still_present_flag (2.6.133).
+			0x35 => (coded, flagged(58, |_| 10, 0x02)),
+			// The other parts of ISO/IEC 14496, and LCEVC.
+			0x10..=0x13 | 0x1c | 0x1d | 0x36 => (coded, false),
+			// JPEG 2000: still_mode (2.6.80).
+			0x21 => (HOLD, flagged(50, |_| 23, 0x80)),
+			// JPEG XS: still_mode, in an extension descriptor (2.6.127).
+			0x32 => {
+				let xs = |data: &[u8]| if data.first() == Some(&0x14) { 29 } else { usize::MAX };
+				(HOLD, flagged(63, xs, 0x80))
+			}
+			_ => (HOLD, false),
+		};
+		if still { Duration::from_secs(60) } else { hold }
+	}
 }
 
 /// A program map table.
