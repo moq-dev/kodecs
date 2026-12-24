@@ -286,6 +286,9 @@ impl Pace {
 	}
 
 	/// When the rate's `packet`th packet from [`Self::from`] starts, in nanoseconds.
+	// Inlined into `Schedule::padded`, its checked multiplications make LLVM 22 emit wrong code for
+	// aarch64 at opt-level 3: https://github.com/moq-dev/kodecs/issues/532.
+	#[cfg_attr(target_arch = "aarch64", inline(never))]
 	fn time(&self, packet: u128) -> u128 {
 		(self.at + packet * BITS * 1_000_000_000) / u128::from(self.rate)
 	}
