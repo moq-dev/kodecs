@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.6.0...kodecs-h264-v0.6.1) - 2026-12-24
+
+### Other
+
+- *(kodecs-h264)* close the decoder speed quest ([#524](https://github.com/moq-dev/kodecs/pull/524))
+- *(kodecs-h264)* decode 2-4% faster on arm64 with a NEON chroma kernel ([#519](https://github.com/moq-dev/kodecs/pull/519))
+- *(kodecs-h264)* decode 2-5% faster with cheaper macroblock parsing and reconstruction ([#517](https://github.com/moq-dev/kodecs/pull/517))
+- *(kodecs-h264)* decode 1-5% faster with cheaper deblocking setup ([#512](https://github.com/moq-dev/kodecs/pull/512))
+
 ## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.5.3...kodecs-h264-v0.6.0) - 2026-12-23
 
 ### Added

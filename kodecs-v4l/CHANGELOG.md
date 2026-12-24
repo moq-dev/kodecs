@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-v4l-v0.3.3...kodecs-v4l-v0.4.0) - 2026-12-24
+
+### Added
+
+- *(kodecs-v4l)* [**breaking**] drive memory-to-memory hardware codecs ([#520](https://github.com/moq-dev/kodecs/pull/520))
+- *(kodecs-v4l)* [**breaking**] list formats, sizes, and intervals through lazy iterators ([#465](https://github.com/moq-dev/kodecs/pull/465))
+
+### Other
+
+- *(kodecs-v4l)* [**breaking**] let the structs drivers fill grow ([#527](https://github.com/moq-dev/kodecs/pull/527))
+- *(kodecs-v4l)* [**breaking**] hide the raw bindings ([#526](https://github.com/moq-dev/kodecs/pull/526))
+- *(kodecs-v4l)* [**breaking**] open a stream that only captures ([#518](https://github.com/moq-dev/kodecs/pull/518))
+
 ## [0.3.3](https://github.com/moq-dev/kodecs/compare/kodecs-v4l-v0.3.2...kodecs-v4l-v0.3.3) - 2026-12-23
 
 ### Fixed

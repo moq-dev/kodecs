@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.5.0...kodecs-rtmp-v0.6.0) - 2026-12-24
+
+### Other
+
+- *(kodecs-rtmp)* [**breaking**] delete the old sessions ([#509](https://github.com/moq-dev/kodecs/pull/509))
+
 ## [0.5.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.4.2...kodecs-rtmp-v0.5.0) - 2026-12-23
 
 ### Added

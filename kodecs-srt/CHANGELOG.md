@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.6.4...kodecs-srt-v0.7.0) - 2026-12-24
+
+### Fixed
+
+- *(kodecs-srt)* set the peer's clock from its handshake alone ([#531](https://github.com/moq-dev/kodecs/pull/531))
+
+### Other
+
+- *(kodecs-srt)* [**breaking**] delete the old API ([#508](https://github.com/moq-dev/kodecs/pull/508))
+
 ## [0.6.4](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.6.3...kodecs-srt-v0.6.4) - 2026-12-23
 
 ### Added
