@@ -114,7 +114,7 @@ fetch-bench base="": fetch-decoders
 # Lint, format-check, and compile every crate; elsewhere than Windows, `just test` lints the test,
 # bench, and example targets in its own build. kodecs-h264-reference compiles on Linux alone, in the
 # flake's .#reference-build shell, which skips OpenH264; `just reference` runs it. Each part is a
-# quest.toml task, which `just ci` skips when its inputs match a pass this host recorded.
+# quest.toml task, which `just ci` skips when its inputs match a recorded pass.
 check: quest-check lint clippy clippy-reference
 
 [private]
@@ -165,21 +165,34 @@ lint:
 	cargo shear
 	cargo sort --workspace --check
 
+# Every default member, or just the crates named, as quest.toml's task names those a change reaches.
 [private]
-clippy: fetch-builds
+[positional-arguments]
+clippy *crates: fetch-builds
 	#!/usr/bin/env bash
 	set -euo pipefail
+	# None selects the default members, which leave out kodecs-h264-reference.
+	packages=("${@/#/--package=}")
+	crates=" ${*:-kodecs-h264 kodecs-h265} "
+	selected() { [[ $crates == *" $1 "* ]]; }
 	# Elsewhere `just test` lints every target in swole test's build, which this would only repeat.
 	if command -v cygpath > /dev/null; then
-		# No --workspace: the default members leave out kodecs-h264-reference.
-		cargo clippy --all-targets --all-features --locked -- -D warnings
+		cargo clippy "${packages[@]}" --all-targets --all-features --locked -- -D warnings
 	fi
 	# kodecs-h264's syntax alone, as kodecs-h265 takes it, which the workspace's feature
 	# unification would otherwise hide.
-	cargo clippy -p kodecs-h264 -p kodecs-h265 --no-default-features --locked -- -D warnings
+	syntax=()
+	for crate in kodecs-h264 kodecs-h265; do
+		if selected "$crate"; then syntax+=(--package="$crate"); fi
+	done
+	if [ ${#syntax[@]} -gt 0 ]; then
+		cargo clippy "${syntax[@]}" --no-default-features --locked -- -D warnings
+	fi
 	# Its decoder without the encoder, tests included, so neither reaches into `encode`.
-	cargo clippy -p kodecs-h264 --all-targets --no-default-features --features decode --locked -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
+	if selected kodecs-h264; then
+		cargo clippy -p kodecs-h264 --all-targets --no-default-features --features decode --locked -- -D warnings
+	fi
+	RUSTDOCFLAGS="-D warnings" cargo doc "${packages[@]}" --no-deps --all-features --locked
 
 # Its tests and benches, so a kodecs-h264 API change that breaks them fails here, not in the
 # Nightly. Windows has no Nix for the C libraries it binds, and the Linux merge queue covers it.
@@ -194,42 +207,61 @@ clippy-reference: fetch-builds
 		echo "just check: skipped kodecs-h264-reference, as it needs Nix's FFmpeg, x264, and libvmaf on Linux" >&2
 	fi
 
-# Run every crate's tests, doctests included, but kodecs-h264-reference's (`just reference`).
+# Run every crate's tests, doctests included, but kodecs-h264-reference's (`just reference`), or just
+# those of the crates named: `just test kodecs-rtmp kodecs-srt`.
 # Elsewhere than Windows, swole runs each test binary's tests in parallel batches, sandboxed on
 # Linux with a deterministic clock (`swole test --help`).
-test: fetch-tests
+[positional-arguments]
+test *crates: fetch-tests
 	#!/usr/bin/env bash
 	set -euo pipefail
+	crates=("$@")
+	if [ $# -eq 0 ]; then
+		# Every member, as each lives in a directory of its own name.
+		for manifest in kodecs-*/Cargo.toml; do
+			crate=${manifest%/*}
+			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
+		done
+	fi
+	packages=("${crates[@]/#/--package=}")
 	# swole test is Unix-only, and the Windows Nightly runs this recipe through Git Bash.
 	if command -v cygpath > /dev/null; then
-		cargo test --all-targets --all-features --locked
+		cargo test "${packages[@]}" --all-targets --all-features --locked
 	else
-		# Packages Linux's sandbox cannot run, on the host's clock, files, and environment: kodecs-alsa
-		# reads KODECS_LIBASOUND, which the sandbox clears, and its null PCM probes /dev for cards;
-		# kodecs-pipewire reads KODECS_LIBPIPEWIRE, spawns a real-time daemon, and creates its
-		# socket directory under /tmp.
+		sandboxed=()
 		host=()
-		if [ "$(uname -s)" = Linux ]; then
-			host=(kodecs-alsa kodecs-pipewire)
-		fi
-		sandboxed=(--workspace --exclude kodecs-h264-reference)
-		for package in "${host[@]}"; do
-			sandboxed+=(--exclude "$package")
+		empty=()
+		for crate in "${crates[@]}"; do
+			case $(uname -s):$crate in
+				# Packages Linux's sandbox cannot run, on the host's clock, files, and environment: kodecs-alsa
+				# reads KODECS_LIBASOUND, which the sandbox clears, and its null PCM probes /dev for cards;
+				# kodecs-pipewire reads KODECS_LIBPIPEWIRE, spawns a real-time daemon, and creates its
+				# socket directory under /tmp.
+				Linux:kodecs-alsa | Linux:kodecs-pipewire) host+=(--package="$crate") ;;
+				Linux:*) sandboxed+=(--package="$crate") ;;
+				# Empty elsewhere, and swole fails a build with no test, so these are only linted.
+				*:kodecs-alsa | *:kodecs-pipewire | *:kodecs-v4l | *:kodecs-vaapi) empty+=(--package="$crate") ;;
+				*) sandboxed+=(--package="$crate") ;;
+			esac
 		done
 		# Every target, linted with warnings denied in the same build: naming them runs the
 		# harness = false benches once each, to check they still run, and builds the examples.
 		targets=(--lib --bins --tests --benches --examples --all-features --locked)
-		swole test -- "${sandboxed[@]}" "${targets[@]}"
-		# Both packages are empty elsewhere, and swole fails a build with no test.
+		if [ ${#sandboxed[@]} -gt 0 ]; then
+			swole test -- "${sandboxed[@]}" "${targets[@]}"
+		fi
 		if [ ${#host[@]} -gt 0 ]; then
-			swole test --no-sandbox --real-time --timeout 5m -- "${host[@]/#/--package=}" "${targets[@]}"
+			swole test --no-sandbox --real-time --timeout 5m -- "${host[@]}" "${targets[@]}"
+		fi
+		if [ ${#empty[@]} -gt 0 ]; then
+			cargo clippy "${empty[@]}" "${targets[@]}" -- -D warnings
 		fi
 	fi
-	cargo test --doc --all-features --locked
+	cargo test --doc "${packages[@]}" --all-features --locked
 	# An unmangled global symbol in kodecs-h264, such as a `global_asm!` `.globl`, collides when a
 	# binary links two of its major versions. Here, not in `check`: only a build emits the rlib.
-	if [ "$(uname -s)" = Linux ]; then
-		rlib=$(cargo test --bench kernels --all-features --locked --no-run --message-format=json 2> /dev/null |
+	if [[ $(uname -s) == Linux && " ${crates[*]} " == *" kodecs-h264 "* ]]; then
+		rlib=$(cargo test -p kodecs-h264 --test scope --all-features --locked --no-run --message-format=json 2> /dev/null |
 			jq -r 'select(.reason == "compiler-artifact" and .target.name == "kodecs_h264" and (.target.kind | index("lib")))
 				| .filenames[] | select(endswith(".rlib"))')
 		# Exactly one path: none, or a multi-line value, names no file.
@@ -475,17 +507,26 @@ verify:
 		--target-dir "${CARGO_TARGET_DIR:-target}/verus"
 
 # The gate the merge queue runs (queue-build.yml); run it before pushing. Elsewhere than Windows it
-# runs quest.toml's gate tasks at once, each skipped when its inputs match a pass this host
-# recorded (`quest test --help`); `--no-cache` runs them all. Windows ignores the arguments.
+# runs quest.toml's gate tasks at once, on the crates changed since origin/main and their dependents,
+# each skipped when its inputs match a recorded pass (`quest test --help`). `--all` takes every
+# crate, as the queue does, and `--no-cache` skips nothing. Windows ignores the arguments and runs all.
 [positional-arguments]
 ci *args:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	# Git Bash on Windows has no Nix for the tasks' shells, so it runs the recipes in turn.
 	if command -v cygpath > /dev/null; then
-		exec just check test verify
+		# Apart, as `test` would take `verify` for a crate.
+		just check
+		just test
+		exec just verify
 	fi
-	exec quest test --tier gate --all "$@"
+	# A crate's change can only be told from main's history, which the queue's checkout leaves out, and
+	# the queue tests every crate whatever a change should reach.
+	if [[ -n ${GITHUB_ACTIONS:-} ]]; then
+		set -- --all "$@"
+	fi
+	exec quest test --tier gate "$@"
 
 # Fix what the checks can fix themselves.
 fix: fetch-builds

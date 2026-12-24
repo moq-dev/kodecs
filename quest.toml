@@ -1,7 +1,11 @@
 # The gate `just ci` runs on Linux and macOS, and so the merge queue (queue-build.yml): each test
 # runs its justfile recipe, at once with the others once the fast phase passes, and is skipped when
-# its inputs match a pass this user recorded on this host (~/.cache/quest/tasks). `paths` and
-# `inputs` name every file a recipe reads; a pinned input it fetches is covered by inputs.txt.
+# its inputs match a recorded pass. `paths` and `inputs` name every file a recipe reads; a pinned
+# input it fetches is covered by inputs.txt.
+#
+# A `workspace = "cargo"` test takes only the crates a change reaches and their dependents, and reads
+# those crates, the crates they build, and every manifest. Quest reuses a pass for exactly the same
+# crates, so `--all` misses on any change.
 
 [repo]
 # The cache workflow publishes the Linux shells that queue jobs, Nightly, Fuzz, and developers use.
@@ -13,15 +17,19 @@ cache = [
     "devShells.fuzz",
     "devShells.reference",
 ]
+# Hosts share passes, so a task whose result depends on anything its digest leaves out must not cache.
+task_cache = "public"
 # Every test runs a recipe.
 invalidate_all = ["justfile"]
 # The Nix the flake imports; flake.nix and flake.lock count already.
 shell = ["nix/"]
 
-# The quest tree, and the root files `quest check` also reads, so any change runs it.
+# The quest tree, and the root files `quest check` also reads, so any change runs it. The host
+# installs quest, not the dev shell, so no digest names the version that passed.
 [tests.quest-check]
 tier = "gate"
 phase = "fast"
+cache = false
 run = "just quest-check"
 
 [tests.lint]
@@ -32,27 +40,60 @@ paths = ["kodecs-*/", "Cargo.toml", "Cargo.lock", ".rustfmt.toml"]
 inputs = [".github/"]
 run = "just lint"
 
-# Every default member, which kodecs-h264-reference is not; nothing depends on it.
 [tests.clippy]
 tier = "gate"
-paths = ["kodecs-*/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "inputs.txt"]
-exclude = ["kodecs-h264-reference/"]
-run = "just clippy"
+workspace = "cargo"
+exclude_units = ["kodecs-h264-reference"]
+# Clippy looks for its configuration above each crate, where there is none yet.
+inputs = ["clippy.toml"]
+run = "just clippy $QUEST_UNITS"
 
-# It runs in the .#reference-build shell, whose derivation the digest leaves out, so the flake is an
-# input as well as a selector.
+# Both embed inputs.txt, and kodecs-opus-harness builds the libopus it pins.
+[tests.clippy.unit_inputs]
+kodecs-h264-harness = ["inputs.txt"]
+kodecs-opus-harness = ["inputs.txt"]
+
+# kodecs-h264-reference alone: a crate missing from exclude_units only reruns this for nothing. It
+# runs in the .#reference-build shell, whose derivation the digest leaves out, so the flake is an input.
 [tests.clippy-reference]
 tier = "gate"
 os = ["linux"]
-paths = ["kodecs-*/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "inputs.txt"]
-inputs = ["flake.nix", "flake.lock", "nix/"]
+workspace = "cargo"
+exclude_units = [
+    "kodecs-alsa",
+    "kodecs-h264",
+    "kodecs-h264-harness",
+    "kodecs-h265",
+    "kodecs-mpegts",
+    "kodecs-nvenc",
+    "kodecs-opus",
+    "kodecs-opus-harness",
+    "kodecs-pipewire",
+    "kodecs-rtmp",
+    "kodecs-srt",
+    "kodecs-v4l",
+    "kodecs-vaapi",
+]
+inputs = ["clippy.toml", "flake.nix", "flake.lock", "nix/"]
 run = "just clippy-reference"
+
+[tests.clippy-reference.unit_inputs]
+kodecs-h264-harness = ["inputs.txt"]
 
 [tests.test]
 tier = "gate"
-paths = ["kodecs-*/", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "inputs.txt"]
-exclude = ["kodecs-h264-reference/"]
-run = "just test"
+workspace = "cargo"
+exclude_units = ["kodecs-h264-reference"]
+# The codecs pick their SIMD kernels by the host's CPU.
+cpu_features = true
+# It lints as it builds.
+inputs = ["clippy.toml"]
+run = "just test $QUEST_UNITS"
+
+# The conformance streams and libopus they read are pinned there.
+[tests.test.unit_inputs]
+kodecs-h264-harness = ["inputs.txt"]
+kodecs-opus-harness = ["inputs.txt"]
 
 # kodecs-h264's sources that kodecs-h264/verify/lib.rs proves, in the .#verus shell, whose
 # derivation the digest leaves out, so the flake is an input as well as a selector.

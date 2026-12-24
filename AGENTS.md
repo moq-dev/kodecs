@@ -2,7 +2,7 @@ kodecs is a Cargo workspace of media crates that are useful without MoQ; moq-dev
 
 # Commands
 
-Run recipes inside the Nix dev shell so local tooling matches the merge queue. `nix develop --command just ci` is the queue's whole gate (lint, format, compile, tests, and Verus proofs, which skip off Linux): run it before pushing. `just --list` names the other recipes.
+Run recipes inside the Nix dev shell so local tooling matches the merge queue. `nix develop --command just ci` is the queue's gate (lint, format, compile, tests, and Verus proofs, which skip off Linux) on the crates changed since `origin/main` and their dependents: run it before pushing. The queue tests every crate, as `just ci --all` does; `just test <crate>...` tests just those named. `just --list` names the other recipes.
 
 On Windows, which has no Nix, run `just` from Git Bash with the tools the Nightly `windows` job pins on PATH. The merge queue gates on Linux only, so a Windows `just ci` pass does not replace the Linux one.
 
