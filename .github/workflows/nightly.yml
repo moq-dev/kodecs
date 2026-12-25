@@ -234,7 +234,8 @@ jobs:
         if: runner.environment == 'self-hosted'
         id: mbx
         with:
-          backend: remote
+          backend: local
+          empty-volume-fallback: false
 
       # Discard workspace outputs across mbx upgrades. The guest manages shared cache eviction.
       - name: Prepare the cache

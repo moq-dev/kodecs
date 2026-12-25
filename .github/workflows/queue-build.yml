@@ -77,14 +77,15 @@ jobs:
         with:
           persist-credentials: false
 
-      # Remote, with the URL, namespace, and token the runner's unit exports
-      # (kixel-ai/dotfiles' ci-slot/), so CI shares the public mbx cache across
-      # hosts and with moq-dev/moq's queue; `local` would blank MBX_REMOTE_URL
-      # and keep each runner on its own store.
+      # Local, because every public slot runs on azure-x64 and shares its one
+      # persistent store. `local` ignores any MBX_REMOTE_* the slot still
+      # exports, and `empty-volume-fallback: false` keeps an empty store from
+      # falling back to the GitHub Actions cache.
       - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
         id: mbx
         with:
-          backend: remote
+          backend: local
+          empty-volume-fallback: false
 
       # The runner keeps this workspace's target between groups, and Cargo
       # trusts whatever outputs it finds there, so state another mbx version
