@@ -39,6 +39,12 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
   takes one breaking migration instead of two (decided 2026-12-25,
   maintainer-delegated, `/quest-plan` audit; rejected: shipping a separate
   breaking `kodecs-vaapi` error-taxonomy release).
+- ✅ Enforce at most one coded picture per `Decoder::submit` access unit in this
+  breaking `m2` release (building on the non-breaking 32-picture per-call cap in
+  [hw-decode-bounds-and-missing-refs](/quest/m1/hw-decode-bounds-and-missing-refs.md)),
+  returning `DecodeErrorKind::Limit` on multi-picture access units (decided
+  2026-12-25, maintainer-delegated, `/quest-plan` untrusted-media audit;
+  rejected: enforcing single-picture refusal in non-breaking `m1`).
 
 Root causes in `kodecs-vaapi/src/encode.rs` and `kodecs-vaapi/src/decode.rs`:
 
@@ -108,7 +114,10 @@ Design:
     corrupt-AU loss. Mark `decode::Config` `#[non_exhaustive]` and expose
     configurable `max_size: Option<(u32, u32)>` / `max_level` fields building on
     the hard default ceilings landed in
-    [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md).
+    [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md),
+    and enforce at most one coded picture per `Decoder::submit` access unit
+    (returning `DecodeErrorKind::Limit` on a second coded picture instead of
+    `m1`'s transitional 32-picture multi-frame cap).
 - Verify with `just ci` on Linux and run `just vaapi` plus before/after 1080p/4K
   depth-1 vs depth-3 throughput measurements on `desktop` (Intel + AMD render
   nodes).

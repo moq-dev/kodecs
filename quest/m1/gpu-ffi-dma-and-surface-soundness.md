@@ -6,8 +6,9 @@ Prevent mid-DMA `cuMemFree`, pool recycling, `cuvidUnmapVideoFrame64`, and
 `cuvidDestroyDecoder` on failed `cuStreamSynchronize` in `kodecs-nvenc`
 (`decode::Hardware::copy_out`, `cuda::Buffer::{copy_from,upload,download}`),
 and serialize concurrent `ExportedFrame::download(&self)` `vaDeriveImage`
-mappings per surface in `kodecs-vaapi` while correcting `ExportedFrame`'s
-libva thread-safety docs—all with zero breaking public API changes.
+mappings per surface in `kodecs-vaapi` while validating `Mapping::new` buffer
+lengths for 32-bit soundness and correcting `ExportedFrame`'s libva
+thread-safety docs—all with zero breaking public API changes.
 
 Non-goals: async ring redesigns or public API changes (owned by
 [NVENC async ring](/quest/m2/hw-async-pipeline/nvenc.md) and
@@ -24,6 +25,13 @@ Decided 2026-12-25 (maintainer, `/quest-plan` code/docs/TCB audit):
   change in `m1` by serializing per-surface `vaDeriveImage`/map/unmap/destroy
   with a `Mutex<()>` on `PooledSurface` (rejected: removing `Sync` or changing
   to `download(&mut self)`).
+- ✅ Also validate `isize::try_from(image.data_size)` in `kodecs-vaapi/src/image.rs`
+  `Mapping::new` so `slice::from_raw_parts`/`from_raw_parts_mut` cannot exceed
+  `isize::MAX` on 32-bit targets (decided 2026-12-25, maintainer-delegated,
+  `/quest-plan` untrusted-media audit; rejected: leaving 32-bit slice length
+  unchecked; adding a parallel 32-bit-only `maxsize` check in `kodecs-pipewire`,
+  whose `Buffer::from_raw` safety contract already trusts the local daemon's
+  buffer lengths on both 32- and 64-bit).
 
 Work:
 
@@ -61,7 +69,13 @@ Work:
      naming convention if
      [split-justfile-and-inputs](/quest/m1/split-justfile-and-inputs.md) has
      already landed).
-2. **`kodecs-vaapi` per-surface `ExportedFrame::download` serialization (`kodecs-vaapi/src/decode.rs:143-155,344-346,1441`, `kodecs-vaapi/src/mock.rs:479-500`)**:
+2. **`kodecs-vaapi` per-surface `ExportedFrame::download` serialization & `Mapping::new` size bound (`kodecs-vaapi/src/decode.rs:143-155,344-346,1441`, `kodecs-vaapi/src/image.rs:66-73,224,340`, `kodecs-vaapi/src/mock.rs:479-500`)**:
+   - In `Mapping::new` (`kodecs-vaapi/src/image.rs:66-73`), reject
+     `isize::try_from(image.data_size).is_err()` alongside the existing
+     null-pointer and dimension checks so `slice::from_raw_parts` /
+     `slice::from_raw_parts_mut` (`image.rs:224,340`) cannot violate Rust's
+     `isize::MAX` slice-length invariant on 32-bit targets if a driver reports
+     a huge `data_size`.
    - `ExportedFrame` is documented as `Sync` claiming libva serializes a
      surface ID internally (`decode.rs:143-146`), but VA-API's multithreading
      specification states that when multiple threads operate on the same VA-API

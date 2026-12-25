@@ -17,12 +17,13 @@ Decided 2026-12-24 (maintainer, `/quest-plan` API audit):
 - ✅ Decided 2026-12-25 (maintainer, `/quest-import` on [moq-dev/kodecs#513](https://github.com/moq-dev/kodecs/issues/513)): drop the `internals -> _internals` rename from this spike; `#513` is now solved non-breakingly via `release-plz 0.5.0`'s `semver_check_features = [["default"]]` in [release-plz-semver-features](/quest/m1/release-plz-semver-features.md).
 - ✅ Settled 2026-12-24 (maintainer, `/quest-plan` audit): return `Result<encode::Encoded, Error>` with `#[non_exhaustive] pub struct Encoded { pub keyframe: bool }` from `Encoder::encode`, keeping the caller-owned `out: &mut Vec<u8>` buffer (rejected: plain `Result<bool, Error>`; returning `Vec<u8>` inside `Encoded`), and expose a dedicated `decode::Error` (wrapping syntax `crate::Error` with `source()`) classifying `PictureLoss` vs `Stream`/`Unsupported` at the SPS vs slice decode site (rejected: adding `is_picture_loss()` on `crate::Error`).
 - ✅ Settled 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy): block behind [kodecs-h264's native Rattle port](/quest/m2/rattle-port/kodecs-h264.md) so the breaking `kodecs-h264` API spike shapes the graduated Rattle shell and `.rt` exports once instead of breaking `kodecs-h264` twice (keeping Rattle MIR proofs passing instead of Verus once the port retires Verus).
+- ✅ Settled 2026-12-25 (maintainer-delegated, `/quest-plan` untrusted-media audit): enforce at most one coded picture per access unit in `decode_access_unit` and evaluate lowering `Config::default().max_level` from `Level::L6_2` here rather than in non-breaking `m1` (rejected: breaking `Config::default().max_level` in `m1`).
 
 Changes to build and evaluate:
 
 1. **Typed access-unit decode & loss reporting** (`kodecs-h264/src/decode/decoder.rs`, closing [#451](https://github.com/moq-dev/kodecs/issues/451)):
    - Introduce a dedicated `decode::Error` (wrapping syntax `crate::Error` and implementing `std::error::Error` with `source()`) classifying failures at the SPS vs slice decode site into `PictureLoss` vs `Stream`/`Unsupported` (so SPS `level_idc` `Error::Range` / `Unsupported` / `MaxLevel` are never conflated with recoverable slice damage).
-   - Add `Decoder::decode_access_unit(&mut self, annex_b: &[u8], tag: u64) -> Result<AccessUnit, decode::Error>` (keep `Decoder::unit(tag)` for piece-by-piece NAL streaming, sharing `decode::Error`'s classification).
+   - Add `Decoder::decode_access_unit(&mut self, annex_b: &[u8], tag: u64) -> Result<AccessUnit, decode::Error>` (keep `Decoder::unit(tag)` for piece-by-piece NAL streaming, sharing `decode::Error`'s classification). Enforce at most one coded picture per access unit inside `decode_access_unit` (stopping multi-picture skip-slice amplification at the API boundary) and evaluate lowering `Config::default().max_level` from `Level::L6_2` (e.g. to `Level::L5_1` or `Level::L5_2`) so callers omitting `max_level` do not inherit an 8K / 1.3 GB DPB ceiling by default.
    - Report abandoned/lost picture tags directly on `AccessUnit` and `flush()` (using the `self.building` tag `Decoder` already tracks), so `moq-video/src/decode/backend/kodecs_h264.rs:135-225` deletes its `nal[1] & 0x80` bit-peeking, 9-variant `Error` matching, and shadow `held`/`keyframe_lost` state.
 2. **Shared typed `Yuv420<'a>`** (`kodecs-h264/src/decode/picture.rs:172-270`, `kodecs-h264/src/encode/mod.rs:288`):
    - Replace panicking `Picture::plane(usize)` and `Encoder::encode`'s positional `[PlaneRef<'_>; 3]` with a shared typed `Yuv420<'a> { pub y: PlaneRef<'a>, pub cb: PlaneRef<'a>, pub cr: PlaneRef<'a> }` (e.g., `Picture::planes(&self) -> Yuv420<'_>`, plus `y()`/`cb()`/`cr()` if helpful, and `Encoder::encode(&mut self, frame: Yuv420<'_>, ...)`).
@@ -49,3 +50,8 @@ Changes to build and evaluate:
 
 - [#451](https://github.com/moq-dev/kodecs/issues/451)
 - [#537](https://github.com/moq-dev/kodecs/issues/537)
+
+## Related
+
+- [Enforce Config::max_level NAL budget from byte 0 in kodecs-h264 Decoder](/quest/m1/h264-decoder-max-level-budget.md) - lands non-breaking NAL byte-0 budget and SEI fixes first
+- [moq-dev/moq#14160](https://github.com/moq-dev/moq/issues/14160) - downstream `moq-video` `KodecsH264` `max_level` and single-picture access-unit fix

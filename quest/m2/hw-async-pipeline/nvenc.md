@@ -35,6 +35,12 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
 - ✅ Verify directly on `nixos` (RTX 3070 Ti) or `windows` (RTX 5060 Ti) rather
   than gating on [nightly-nvidia](/quest/m1/nightly-nvidia.md) (rejected:
   blocking on CI runners).
+- ✅ Preserve the bounded `cuda::Buffers` free-list capacity and per-`parse()`
+  NVDEC decode/display callback caps from
+  [hw-decode-bounds-and-missing-refs](/quest/m1/hw-decode-bounds-and-missing-refs.md)
+  across the async ring redesign (decided 2026-12-25, maintainer-delegated,
+  `/quest-plan` untrusted-media audit; rejected: letting async copy-out
+  reintroduce unbounded free-list growth or per-call display bursts).
 
 Root causes in `kodecs-nvenc/src/encode.rs`, `kodecs-nvenc/src/cuda.rs`, and
 `kodecs-nvenc/src/decode/hardware.rs`:
@@ -94,7 +100,10 @@ Design:
     owner (e.g., `mem::forget(buffer.share())` so `Allocation::drop` never runs
     `cuMemFree` mid-DMA), leak any active `Mapped` handle, and leak the
     `Hardware` decoder (skipping `cuvidDestroyDecoder` on drop/teardown) rather
-    than freeing, recycling, unmapping, or destroying mid-DMA.
+    than freeing, recycling, unmapping, or destroying mid-DMA. Also preserve the
+    bounded `cuda::Buffers` free-list capacity and per-`parse()` NVDEC
+    decode/display callback caps from
+    [hw-decode-bounds-and-missing-refs](/quest/m1/hw-decode-bounds-and-missing-refs.md).
   - Change `cuda::Buffer::download(&self, dst: &mut Vec<u8>)` (and add a
     reusable pinned host staging buffer wrapper backed by `cuMemHostAlloc` /
     `cuMemFreeHost` for async upload/download without pageable driver staging or
@@ -112,6 +121,7 @@ Design:
 
 - [Clear stale NVDEC timestamp slots across sequence changes, flushes, and unpaired second fields](/quest/m1/nvdec-timestamp-attribution.md) - preserve clearable per-slot `Option<u64>` timestamp tracking
 - [VA-API async ring & pooled staging](/quest/m2/hw-async-pipeline/vaapi.md) - sibling hardware codec quest
+- [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md) - sets bounded `cuda::Buffers` free-list capacity and per-`parse()` NVDEC callback caps to preserve here
 - [Nightly NVIDIA tests](/quest/m1/nightly-nvidia.md) - non-blocking automated runner quest
 - [#493](https://github.com/moq-dev/kodecs/issues/493) - NVDEC/NVENC concurrent context bug (keep orthogonal/intact)
 - [moq-dev/moq#13809](https://github.com/moq-dev/moq/issues/13809) - downstream `moq-video` adoption
