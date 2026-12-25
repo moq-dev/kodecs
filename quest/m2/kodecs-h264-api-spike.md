@@ -2,7 +2,7 @@
 
 ## Goal
 
-Implement as a breaking spike and evaluate while and after implementing whether adding `Decoder::decode_access_unit` with typed picture-loss/abandoned-tag reporting (closing [moq-dev/kodecs#451](https://github.com/moq-dev/kodecs/issues/451)), replacing panicking `Picture::plane(usize)` and `[PlaneRef; 3]` with shared `Yuv420<'a>`, having `Parser`'s `Unit<'a>` borrow trimmed `raw: &'a [u8]` plus `Clone` on `Parser` (and handling base-layer skipping of extension NAL units), returning whether an encoded picture is an IDR from `Encoder::encode` (closing [moq-dev/kodecs#537](https://github.com/moq-dev/kodecs/issues/537)), and renaming `internals` to `_internals` (partial [moq-dev/kodecs#513](https://github.com/moq-dev/kodecs/issues/513)) deletes ~80 LOC of bit-peeking and shadow state in `moq-video` and removes redundant NAL framing in `kodecs-vaapi` while keeping Verus proofs green.
+Implement as a breaking spike and evaluate while and after implementing whether adding `Decoder::decode_access_unit` with typed picture-loss/abandoned-tag reporting (closing [moq-dev/kodecs#451](https://github.com/moq-dev/kodecs/issues/451)), replacing panicking `Picture::plane(usize)` and `[PlaneRef; 3]` with shared `Yuv420<'a>`, having `Parser`'s `Unit<'a>` borrow trimmed `raw: &'a [u8]` plus `Clone` on `Parser` (and handling base-layer skipping of extension NAL units), and returning whether an encoded picture is an IDR from `Encoder::encode` (closing [moq-dev/kodecs#537](https://github.com/moq-dev/kodecs/issues/537)) deletes ~80 LOC of bit-peeking and shadow state in `moq-video` and removes redundant NAL framing in `kodecs-vaapi` while keeping Verus proofs green.
 
 Build the full breaking change in a draft PR (no compatibility shims), verify against `kodecs-vaapi`, `kodecs-mpegts`, and `moq-video` (via an untracked `[patch.crates-io]` override, never committed) plus `just ci` (including `just verify`), report the real before/after diff (net LOC delta, bug classes eliminated, and any friction discovered), and pause at a `Maintainer:` decision under PR `## Waiting` before merging (`!`) or dropping (never auto-merge).
 
@@ -13,7 +13,8 @@ Non-goals: expanding or reducing the Verus proof surface (`AGENTS.md`), changing
 Decided 2026-12-24 (maintainer, `/quest-plan` API audit):
 
 - ✅ Run as a breaking spike and evaluate the implemented shape + `moq-video`/`kodecs-vaapi` diffs before merging or dropping (rejected: dropping; keeping compatibility shims).
-- ✅ Batch [moq-dev/kodecs#537](https://github.com/moq-dev/kodecs/issues/537) (`Encoder::encode` IDR flag) and [moq-dev/kodecs#513](https://github.com/moq-dev/kodecs/issues/513) (`internals` -> `_internals`) into this breaking release so `kodecs-h264` takes one breaking bump instead of multiple (rejected: leaving `#537` or `#513` separate). Once both `kodecs-h264` and [kodecs-opus-api-spike](/quest/m2/kodecs-opus-api-spike.md) land `_internals`, close `#513` (if the sibling quest already landed, add `Closes #513` to the PR).
+- ✅ Batch [moq-dev/kodecs#537](https://github.com/moq-dev/kodecs/issues/537) (`Encoder::encode` IDR flag) into this breaking release so `kodecs-h264` takes one breaking bump instead of multiple (rejected: leaving `#537` separate).
+- ✅ Decided 2026-12-25 (maintainer, `/quest-import` on [moq-dev/kodecs#513](https://github.com/moq-dev/kodecs/issues/513)): drop the `internals -> _internals` rename from this spike; `#513` is now solved non-breakingly via `release-plz 0.5.0`'s `semver_check_features = [["default"]]` in [release-plz-semver-features](/quest/m1/release-plz-semver-features.md).
 - ✅ Settled 2026-12-24 (maintainer, `/quest-plan` audit): return `Result<encode::Encoded, Error>` with `#[non_exhaustive] pub struct Encoded { pub keyframe: bool }` from `Encoder::encode`, keeping the caller-owned `out: &mut Vec<u8>` buffer (rejected: plain `Result<bool, Error>`; returning `Vec<u8>` inside `Encoded`), and expose a dedicated `decode::Error` (wrapping syntax `crate::Error` with `source()`) classifying `PictureLoss` vs `Stream`/`Unsupported` at the SPS vs slice decode site (rejected: adding `is_picture_loss()` on `crate::Error`).
 
 Changes to build and evaluate:
@@ -29,9 +30,7 @@ Changes to build and evaluate:
 4. **Borrowed `Unit<'a>` and `Clone` on `Parser`** (`kodecs-h264/src/syntax/parser.rs:48,120-210`):
    - Have `Unit<'a>` borrow the trimmed NAL slice `raw: &'a [u8]` (preserving Verus verification on `syntax/parser.rs`) and derive `Clone` on `Parser` (and `StoredPps`).
    - Note: `Parser::parse_unit` currently returns `Err(Error::Unsupported)` for `SliceDpb | SliceDpc | SliceExt | SliceDepth` (`parser.rs:183`), whereas `kodecs-vaapi/src/decode.rs:640-677` frames each unit first so it can skip those non-base-layer NAL units (keeping SVC/MVC base-layer streams decodable) while still failing on `SliceDpa`. To eliminate `kodecs-vaapi`'s double Annex-B framing without regressing SVC/MVC streams, evaluate returning `SliceDpb`/`SliceDpc`/`SliceExt`/`SliceDepth` as a skippable `Unit` variant (e.g., `Unit::Unsupported { nal, raw }` or `Unit::Other(NaluType)` for extensions, preserving base-layer skipping while keeping `Parser`'s existing error behavior for callers that want refusal) versus keeping `kodecs-vaapi`'s type pre-filter with a single-pass `Parser::parse_with_budget` / `parse` entry point.
-5. **Rename `internals` feature to `_internals`** (`kodecs-h264/Cargo.toml`, `kodecs-h264/src/lib.rs`, `kodecs-h264-harness/`, `kodecs-h264-reference/`, benches):
-   - Rename `internals` to `_internals` per [#513](https://github.com/moq-dev/kodecs/issues/513) and verify `just semver` ignores `_internals` while still catching real public breaks.
-6. **Verify & evaluate**:
+5. **Verify & evaluate**:
    - Update workspace dependents (`kodecs-vaapi`, `kodecs-mpegts`, `kodecs-h264-harness`, `kodecs-h264-reference`, fuzz targets) and run `nix develop --command just ci` (including Verus `just verify`) and `just reference`.
    - Port `moq-video` (`decode/backend/kodecs_h264.rs`, `encode/backend/kodecs_h264.rs`) and `moq-mux` locally via an untracked `[patch.crates-io]` override to verify the real deletion and check every edge case (leading pictures before initial keyframe, open GOP, incomplete trailing AU at flush).
    - Report in the draft PR: net LOC delta (`kodecs` + `moq`), before/after call-site snippets, Verus proof impact, bug classes eliminated, and any friction discovered, then pause under PR `## Waiting` with a `Maintainer:` keep/revise/drop decision.
@@ -44,8 +43,3 @@ Changes to build and evaluate:
 
 - [#451](https://github.com/moq-dev/kodecs/issues/451)
 - [#537](https://github.com/moq-dev/kodecs/issues/537)
-
-## Related
-
-- [#513](https://github.com/moq-dev/kodecs/issues/513) - rename `internals` to `_internals` in both `kodecs-h264` and `kodecs-opus`
-- [kodecs-opus API spike](/quest/m2/kodecs-opus-api-spike.md) - sibling crate taking the same `_internals` rename
