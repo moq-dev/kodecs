@@ -27,7 +27,11 @@ Implementation:
 
 1. **Graduate `rattle/kodecs_rtmp_wire`**:
    - Graduate `amf0.rt`, `chunk.rt`, `header.rt`, `serializer.rt`, and
-     `handshake.rt` from `kixel-ai/rattle2` into `kodecs-rtmp` (if
+     `handshake.rt` from `kixel-ai/rattle2` into `kodecs-rtmp` (preserving the
+     serializer backward-timestamp Type 0 fallback and Type 0 -> Type 2 interop
+     hardening from
+     [rtmp-chunk-timestamp-conformance.md](/quest/m1/rtmp-chunk-timestamp-conformance.md)
+     and [kixel-ai/rattle2#381](https://github.com/kixel-ai/rattle2/issues/381); if
      [kodecs-rtmp-drop-fp9-handshake.md](/quest/m2/kodecs-rtmp-drop-fp9-handshake.md)
      has already landed, drop `sha256.rt` and Flash Player 9 HMAC support during
      graduation so the simple handshake stays small and `rind` stays gone).
@@ -70,6 +74,8 @@ Implementation:
 
 ## Related
 
+- [Fix RTMP chunk serializer backward-timestamp wrapping and Type 0 to Type 3 interop](/quest/m1/rtmp-chunk-timestamp-conformance.md) - preserve serializer backward-timestamp Type 0 fallback and Type 0 -> Type 2 hardening in graduated `kodecs_rtmp_wire`
+- [kixel-ai/rattle2#381](https://github.com/kixel-ai/rattle2/issues/381) - upstream `kodecs_rtmp_wire` chunk timestamp fix
 - [Rewrite kodecs-rtmp chunk deserializer and replace Io::outgoing with zero-copy vectored TX](/quest/m2/kodecs-rtmp-throughput.md) - gated on this port
 - [Drop Flash Player 9 HMAC handshake and rind dependency from kodecs-rtmp](/quest/m2/kodecs-rtmp-drop-fp9-handshake.md) - simplifies handshake surface if landed first
 - [Bound kodecs-rtmp per-read reply amplification and fix connect description overflow](/quest/m1/rtmp-adversarial-bounds.md) - preserve reply and `connect` description bounds in Rattle

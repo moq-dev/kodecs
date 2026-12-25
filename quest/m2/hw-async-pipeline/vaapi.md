@@ -119,6 +119,8 @@ Design:
 
 ## Related
 
+- [Fix kodecs-vaapi H.265 PicLatencyCount ordering and H.264 ref list modification](/quest/m1/vaapi-dpb-latency-and-rplm.md) - sibling VA-API decode DPB/RPLM fixes
+- [Fix kodecs-vaapi VPP RGB range, chroma siting, untagged P010 refusal, and visible crop](/quest/m1/vaapi-vpp-color-crop-and-p010.md) - preserve untagged `P010` refusal, explicit RGB/chroma VPP properties, and `surface_region` crop (and optionally drop uncropped `DmaBuf::from_prime` in this breaking bump)
 - [NVENC async ring & pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - sibling hardware codec quest
 - [Nightly VA-API tests](/quest/m1/nightly-vaapi.md) - non-blocking automated runner quest
 - [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m2/h264-streaming-slice-header.md) - removes triple-scan in `kodecs-vaapi/src/decode.rs`
