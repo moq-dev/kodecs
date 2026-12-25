@@ -32,6 +32,13 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
 - ✅ Verify directly on `desktop` (Intel + AMD render nodes) rather than gating
   on [nightly-vaapi](/quest/m1/nightly-vaapi.md) (rejected: blocking on CI
   runners).
+- ✅ Bundle typed `DecodeErrorKind` (replacing `anyhow::Error` erasure in
+  `DecodeError`) and `#[non_exhaustive]` `decode::Config` with configurable
+  `max_size`/`max_level` into this breaking `kodecs-vaapi` release so
+  `moq-video` ([moq-dev/moq#13809](https://github.com/moq-dev/moq/issues/13809))
+  takes one breaking migration instead of two (decided 2026-12-25,
+  maintainer-delegated, `/quest-plan` audit; rejected: shipping a separate
+  breaking `kodecs-vaapi` error-taxonomy release).
 
 Root causes in `kodecs-vaapi/src/encode.rs` and `kodecs-vaapi/src/decode.rs`:
 
@@ -91,6 +98,17 @@ Design:
     [GPU FFI soundness](/quest/m1/gpu-ffi-dma-and-surface-soundness.md)
     invariant: serialize per-surface `vaDeriveImage`/map/unmap/destroy on any
     `Sync` exported frame handle.
+  - **Typed decode error taxonomy & configurable decode bounds**: replace
+    `DecodeError.error: anyhow::Error` (`decode.rs:218-224`, plus stringifying
+    `anyhow!("parse SPS: {e}")` erasure in `decode/h265.rs:202-215`) with a
+    typed `#[non_exhaustive]` `DecodeErrorKind` distinguishing `Unsupported`,
+    `Malformed`, `MissingReference`, `Limit`, and `Driver(VaError)` / `Surface`
+    causes (preserving `std::error::Error::source()`), so `moq-video` can tell
+    permanent `UnsupportedCodec` apart from transient missing-reference or
+    corrupt-AU loss. Mark `decode::Config` `#[non_exhaustive]` and expose
+    configurable `max_size: Option<(u32, u32)>` / `max_level` fields building on
+    the hard default ceilings landed in
+    [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md).
 - Verify with `just ci` on Linux and run `just vaapi` plus before/after 1080p/4K
   depth-1 vs depth-3 throughput measurements on `desktop` (Intel + AMD render
   nodes).
@@ -104,4 +122,5 @@ Design:
 - [NVENC async ring & pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - sibling hardware codec quest
 - [Nightly VA-API tests](/quest/m1/nightly-vaapi.md) - non-blocking automated runner quest
 - [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m1/h264-streaming-slice-header.md) - removes triple-scan in `kodecs-vaapi/src/decode.rs`
+- [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md) - lands non-breaking default bounds and missing-reference refusal first
 - [moq-dev/moq#13809](https://github.com/moq-dev/moq/issues/13809) - downstream `moq-video` adoption
