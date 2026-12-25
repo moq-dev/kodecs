@@ -724,22 +724,21 @@ fn level((width, height): (u32, u32), framerate: u32) -> Option<u8> {
 /// Writes NAL unit type `kind` behind a four-byte start code, with emulation prevention.
 fn nal(kind: u8, rbsp: &[u8]) -> Vec<u8> {
 	// nal_unit_header: forbidden_zero_bit, nal_unit_type, nuh_layer_id 0, nuh_temporal_id_plus1 1.
-	let mut out = vec![0, 0, 0, 1, kind << 1, 1];
-	let mut zeros = 0;
-	for &byte in rbsp {
-		if zeros == 2 && byte <= 3 {
-			out.push(3);
-			zeros = 0;
-		}
-		out.push(byte);
-		zeros = if byte == 0 { zeros + 1 } else { 0 };
-	}
+	let mut out = Vec::with_capacity(6 + rbsp.len());
+	out.extend_from_slice(&[0, 0, 0, 1, kind << 1, 1]);
+	kodecs_h264::escape(rbsp, &mut out);
 	out
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn nal_escapes_trailing_zero_pair() {
+		assert_eq!(nal(32, &[0x00, 0x00]), [0, 0, 0, 1, 64, 1, 0, 0, 3]);
+		assert_eq!(nal(32, &[0x00, 0x00, 0x01]), [0, 0, 0, 1, 64, 1, 0, 0, 3, 1]);
+	}
 
 	fn written(write: impl FnOnce(&mut Rbsp)) -> Vec<u8> {
 		let mut w = Rbsp::default();

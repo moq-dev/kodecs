@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 //! H.265 bitstream syntax: NAL units, video, sequence, and picture parameter sets with their

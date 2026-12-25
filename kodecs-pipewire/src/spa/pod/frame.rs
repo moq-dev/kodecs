@@ -225,6 +225,10 @@ pub trait CanonicalFixedSizedPod: Copy + Sealed {
 }
 
 /// Unnameable outside the crate, so outside types cannot implement [`CanonicalFixedSizedPod`].
+#[expect(
+	unnameable_types,
+	reason = "sealed trait intentionally unnameable outside crate::spa::pod"
+)]
 pub trait Sealed {}
 
 /// Element body codec, kept off [`CanonicalFixedSizedPod`] so generic callers cannot reach it.

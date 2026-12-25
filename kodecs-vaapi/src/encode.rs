@@ -982,7 +982,7 @@ fn config_attribute(
 /// take the DPB size from `max_dec_frame_buffering` rather than from the level,
 /// so a lower one would buy nothing. Above 1080p (a 1440p or 4K screen share) a
 /// fixed level 4 would declare a stream its decoder may refuse.
-fn level(width: u32, height: u32, framerate: u32) -> Level {
+fn level(width: u32, height: u32, framerate: u32) -> Option<Level> {
 	// H.264 Table A-1: (level, MaxMBPS, MaxFS).
 	const LEVELS: [(Level, u64, u64); 8] = [
 		(Level::L4, 245_760, 8_192),
@@ -1003,7 +1003,6 @@ fn level(width: u32, height: u32, framerate: u32) -> Level {
 		.into_iter()
 		.find(|&(_, max_rate, max_frame)| frame <= max_frame && side * side <= 8 * max_frame && rate <= max_rate)
 		.map(|(level, _, _)| level)
-		.unwrap_or(Level::L6_2)
 }
 
 /// Returns the HRD buffer in bits for `bitrate`: [`HRD_FRAMES`] frames of it.
@@ -1155,7 +1154,15 @@ fn build_sps_pps(config: &Config) -> anyhow::Result<(Sps, Pps)> {
 			max_dec_frame_buffering: 1,
 		}),
 	};
-	let sps = SpsBuilder::new(Profile::Main, level(config.width, config.height, config.framerate))
+	let level = level(config.width, config.height, config.framerate).ok_or_else(|| {
+		anyhow::anyhow!(
+			"H.264 {}x{} at {} fps exceeds Level 6.2",
+			config.width,
+			config.height,
+			config.framerate
+		)
+	})?;
+	let sps = SpsBuilder::new(Profile::Main, level)
 		.log2_max_frame_num(LIMIT.ilog2() as u8)
 		.pic_order_cnt(PicOrderCnt::Lsb {
 			log2_max_lsb: (LIMIT * 2).ilog2() as u8,
@@ -2232,14 +2239,16 @@ mod tests {
 
 	#[test]
 	fn the_level_covers_the_frame_size_and_rate() {
-		assert_eq!(level(320, 240, 30), Level::L4);
-		assert_eq!(level(1920, 1080, 30), Level::L4);
-		assert_eq!(level(1920, 1080, 60), Level::L4_2);
-		assert_eq!(level(2560, 1440, 30), Level::L5);
-		assert_eq!(level(3840, 2160, 30), Level::L5_1);
-		assert_eq!(level(3840, 2160, 60), Level::L5_2);
+		assert_eq!(level(320, 240, 30), Some(Level::L4));
+		assert_eq!(level(1920, 1080, 30), Some(Level::L4));
+		assert_eq!(level(1920, 1080, 60), Some(Level::L4_2));
+		assert_eq!(level(2560, 1440, 30), Some(Level::L5));
+		assert_eq!(level(3840, 2160, 30), Some(Level::L5_1));
+		assert_eq!(level(3840, 2160, 60), Some(Level::L5_2));
 		// 4080 macroblocks fit level 4's MaxFS, but 272 macroblocks across do not.
-		assert_eq!(level(4352, 240, 30), Level::L5);
+		assert_eq!(level(4352, 240, 30), Some(Level::L5));
+		// Past Level 6.2 fails rather than silently clamping.
+		assert_eq!(level(16_384, 16_384, 30), None);
 	}
 
 	#[test]
@@ -2263,10 +2272,18 @@ mod tests {
 			assert!(error.to_string().contains("framerate"), "{error:#}");
 		}
 		build_sps_pps(&Config {
+			width: 128,
+			height: 128,
 			framerate: u32::from(u16::MAX),
 			..config(Codec::H264)
 		})
-		.expect("the highest framerate accepted fits the SPS");
+		.expect("the highest framerate accepted fits the SPS at a level-valid size");
+		// 640x480 at 65,535 fps is ~78.6M MB/s, well past Level 6.2's 16.7M MB/s.
+		assert!(build_sps_pps(&Config {
+			framerate: u32::from(u16::MAX),
+			..config(Codec::H264)
+		})
+		.is_err());
 	}
 
 	/// Returns the limited-range Y'CbCr of an RGB color, per BT.601 or BT.709.

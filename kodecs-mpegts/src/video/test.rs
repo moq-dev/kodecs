@@ -154,7 +154,7 @@ fn hevc_enhancement_layers_stay_in_the_base_access_unit() {
 fn hevc_reserved_vcl_types_open_no_access_unit() {
 	let base = [0x26, 0x01, 0x80, 0xaa];
 	let next = [0x02, 0x01, 0x80, 0xcc];
-	for kind in [10u8, 15, 24, 31] {
+	for kind in [10u8, 15, 22, 23, 24, 31] {
 		let reserved = [kind << 1, 0x01, 0x80];
 		let staging = Arc::default();
 		let mut assembly = Assembly::new(Codec::Hevc);

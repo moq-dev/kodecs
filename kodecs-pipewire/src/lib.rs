@@ -144,6 +144,10 @@ pub use loader::{LoadError, load, load_from};
 	clippy::all,
 	reason = "names, table, and unused items from the C headers"
 )]
+#[expect(
+	unnameable_types,
+	reason = "C ABI structs wrapped by public types in buffer and stream"
+)]
 mod sys;
 
 /// Daemon text as UTF-8, replacing invalid bytes and mapping NULL to `""`.

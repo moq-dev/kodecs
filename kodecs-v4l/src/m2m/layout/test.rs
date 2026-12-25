@@ -36,11 +36,17 @@ fn chroma_follows_the_padded_rows() {
 
 #[test]
 fn planar_chroma_follows_the_padded_stride() {
-	let format = format(b"YU12", 360, 240, &[(384, 384 * 240 * 3 / 2)]);
-	let layout = Layout::new(&format, Rect::new(360, 240)).unwrap();
+	let yu12 = format(b"YU12", 360, 240, &[(384, 384 * 240 * 3 / 2)]);
+	let layout = Layout::new(&yu12, Rect::new(360, 240)).unwrap();
 	assert_eq!(layout.y, at(0, 0, 384));
 	assert_eq!(layout.u, at(0, 384 * 240, 192));
 	assert_eq!(layout.v, Some(at(0, 384 * 240 + 192 * 120, 192)));
+
+	let odd = format(b"YU12", 3, 2, &[(3, 3 * 2 + 2 * 2)]);
+	let layout = Layout::new(&odd, Rect::new(3, 2)).unwrap();
+	assert_eq!(layout.y, at(0, 0, 3));
+	assert_eq!(layout.u, at(0, 6, 2));
+	assert_eq!(layout.v, Some(at(0, 8, 2)));
 }
 
 /// A driver that pads no row may report no stride.

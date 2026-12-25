@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Sans-io [SRT](https://github.com/Haivision/srt) in live mode: the HSv5 caller and
 //! listener handshakes, stream IDs and their access-control syntax, negotiated TSBPD
 //! latency, AES-CTR encryption under a passphrase, ACK/NAK retransmission, too-late packet

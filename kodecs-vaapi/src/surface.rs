@@ -20,6 +20,10 @@ use crate::VaError;
 ///
 /// 1. Build the descriptor specific to the memory type we want to use,
 /// 2. Mention this descriptor as an attribute to be passed to `vaCreateSurfaces`.
+#[expect(
+	unnameable_types,
+	reason = "reachable via public Surface<D> until the VA-API surface is narrowed"
+)]
 pub trait SurfaceMemoryDescriptor {
 	/// Calls `create` with `attrs` and the attributes that attach this memory to the surface.
 	///

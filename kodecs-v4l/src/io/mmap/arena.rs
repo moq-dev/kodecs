@@ -370,11 +370,15 @@ impl Drop for Arena {
 			return;
 		}
 		// Each fails once the device is gone (ENODEV), and then the kernel stops the
-		// queue and frees the buffers itself when the last fd closes.
-		let _ = self.stop();
+		// queue and frees the buffers itself when the last fd closes. Retry EINTR so a
+		// signal does not leave the queue streaming before unmapping the buffers.
+		while matches!(self.stop(), Err(ref err) if err.kind() == io::ErrorKind::Interrupted) {}
 		// The driver frees a buffer only once nothing maps it.
 		self.bufs.clear();
-		let _ = self.request_buffers(0);
+		while matches!(
+			self.request_buffers(0),
+			Err(ref err) if err.kind() == io::ErrorKind::Interrupted
+		) {}
 	}
 }
 

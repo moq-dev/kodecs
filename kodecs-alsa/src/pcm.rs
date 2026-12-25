@@ -1105,6 +1105,10 @@ alsa_enum!(
 );
 
 mod private {
+	#[expect(
+		unnameable_types,
+		reason = "sealed trait intentionally unnameable outside crate::pcm"
+	)]
 	pub trait Sealed {}
 }
 impl private::Sealed for u8 {}

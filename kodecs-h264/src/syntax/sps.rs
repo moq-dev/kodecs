@@ -271,7 +271,8 @@ impl Limits {
 			Level::L6_2 => (139264, 696320, 800000),
 			_ => return Err(Error::Range),
 		};
-		// cpbBrNalFactor in bits. Divide the product to retain the half byte per High unit.
+		// cpbBrNalFactor in bits (Table A-2, Table F-17 for SVC including Scalable Baseline, Annex H/I).
+		// Divide the product to retain the half byte per High unit.
 		let factor = match profile {
 			Profile::Baseline | Profile::Main | Profile::Extended => 1200,
 			Profile::High10 => 3600,

@@ -1,3 +1,5 @@
+#![cfg_attr(not(any(test, feature = "fuzz")), forbid(unsafe_code))]
+
 //! Networking-agnostic RTMP: a [`Server`] and a [`Client`] that each take a connection from its
 //! first byte to its one publish or playback, then hand it to a role with only the calls that
 //! make sense there.

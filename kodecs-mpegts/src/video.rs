@@ -165,8 +165,8 @@ impl Codec {
 				let kind = (header >> 1) & 63;
 				let layer = layer_id(nal).context("short video NAL")?;
 				ensure!(nal[1] & 7 != 0, "HEVC nuh_temporal_id_plus1 must be nonzero");
-				// The slice types `h265::Split` frames: reserved VCL types open no picture.
-				let slice = matches!(kind, 0..=9 | 16..=23);
+				// The slice types `h265::Split` frames: reserved VCL types (10..=15, 22..=31) open no picture.
+				let slice = matches!(kind, 0..=9 | 16..=21);
 				let first = if slice {
 					*nal.get(2).context("short video NAL")? & 0x80 != 0
 				} else {

@@ -95,7 +95,7 @@ impl Layout {
 			(true, true) => (at(0, chroma_start, left / 2 * 2, top / 2, luma)?, None),
 			(true, false) => (at(1, 0, left / 2 * 2, top / 2, stride(1, width))?, None),
 			(false, true) => {
-				let chroma = luma / 2;
+				let chroma = luma.div_ceil(2);
 				let v_start = chroma_start + chroma * height.div_ceil(2);
 				(
 					at(0, chroma_start, left / 2, top / 2, chroma)?,
