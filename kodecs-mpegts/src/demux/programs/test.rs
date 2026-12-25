@@ -366,6 +366,33 @@ fn clocks_in_time_do_not_fail_each_other() {
 	}
 }
 
+/// Clocks one PAT drops together are graded alike: the last to go is not held to the tighter limit
+/// of a lone clock.
+#[test]
+fn clocks_dropped_together_are_graded_alike() {
+	let other = Pid(0x1fe);
+	for (silent, late) in [(150, 0), (250, 1)] {
+		let mut feed = Feed::new();
+		feed.pat(&[(1, PMT), (2, Pid(0x1001))]);
+		feed.pmt(PMT, 1, CLOCK, &[]);
+		feed.pmt(Pid(0x1001), 2, other, &[]);
+		feed.pcr(CLOCK, 0);
+		feed.pcr(other, 0);
+		feed.now = silent;
+		feed.packet(NULL_PACKET);
+		feed.pat(&[]);
+		// The PAT is followed as the next packet is read.
+		feed.packet(NULL_PACKET);
+		for clock in [CLOCK, other] {
+			assert_eq!(
+				feed.error(clock).pcr_repetition_error,
+				late,
+				"{clock} after {silent} ms"
+			);
+		}
+	}
+}
+
 /// A clock a program left, and comes back to, is not charged the time the program spent elsewhere.
 #[test]
 fn a_clock_that_stood_still_is_charged_nothing_for_it() {

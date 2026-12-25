@@ -422,12 +422,15 @@ impl Intervals {
 		});
 	}
 
-	/// No PMT names `pid` for a clock any more. Another clock takes over the reading at its next PCR.
-	pub fn drop_clock(&mut self, pid: Pid, errors: &mut Errors) {
+	/// No PMT names `pids` for a clock any more. Another clock takes over the reading at its next PCR.
+	pub fn drop_clocks(&mut self, pids: &[Pid], errors: &mut Errors) {
+		// Read once: each clock that goes may tighten the limit, and all of them ran under this one.
 		let limit = self.silence();
-		if let Some(progress) = self.pcr.remove(&pid) {
-			let late = u64::from(progress.lapsed(self.clock.graded(), limit));
-			errors.count(pid, late, |pid| &mut pid.pcr_repetition_error);
+		for &pid in pids {
+			if let Some(progress) = self.pcr.remove(&pid) {
+				let late = u64::from(progress.lapsed(self.clock.graded(), limit));
+				errors.count(pid, late, |pid| &mut pid.pcr_repetition_error);
+			}
 		}
 	}
 

@@ -284,10 +284,12 @@ impl Programs {
 				(table.program, table.stated) = (program, false);
 			}
 		}
+		let mut clocks = Vec::new();
 		for program in left.into_values() {
 			self.unlist(program.streams, errors);
-			self.unclock(program.pcr_pid, errors);
+			clocks.extend(program.pcr_pid);
 		}
+		self.unclock(clocks, errors);
 	}
 
 	/// Follow a PMT on `pid`: for the program it states, or for the one the PAT names `pid` for if none
@@ -346,16 +348,18 @@ impl Programs {
 		}
 	}
 
-	/// A program stopped taking its clock from `pid`.
-	fn unclock(&mut self, pid: Option<Pid>, errors: &mut Errors) {
-		if let Some(pid) = pid
-			&& self.clocked.remove(pid)
-		{
-			if let Some(clock) = self.clocks.get_mut(&pid) {
-				clock.end();
+	/// Programs stopped taking their clocks from `pids`, one for each, all at once.
+	fn unclock(&mut self, pids: impl IntoIterator<Item = Pid>, errors: &mut Errors) {
+		let mut unused = Vec::new();
+		for pid in pids {
+			if self.clocked.remove(pid) {
+				if let Some(clock) = self.clocks.get_mut(&pid) {
+					clock.end();
+				}
+				unused.push(pid);
 			}
-			self.intervals.drop_clock(pid, errors);
 		}
+		self.intervals.drop_clocks(&unused, errors);
 	}
 }
 
