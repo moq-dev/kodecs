@@ -59,9 +59,8 @@ Implementation:
     byte bounds up front and iterate on demand so hostile counts never allocate
     proportionally to untrusted fields.
   - Keep sample entries carrying raw codec configuration bytes rather than
-    duplicating `Avcc`/`Hvcc`/`Dops`/`Av1c`/`VpcC`/`Dfla`/`Esds` parsers owned
-    by [#543](https://github.com/moq-dev/kodecs/issues/543)'s per-codec
-    `kodecs-*` crates.
+    duplicating `Avcc`/`Hvcc`/`Dops`/`Av1c`/`VpcC`/`Dfla`/`Esds` parsers
+    inside `kodecs-mp4`.
 - **>4 GiB-capable box writer**: replace `mp4-atom`'s 4-byte placeholder
   patching (`buf.rs:107-122`, 4 GiB TODO at `atom.rs:64`) with explicit size
   computation, 64-bit extended-size (`largesize`) headers, and streaming `mdat`
@@ -77,4 +76,3 @@ Implementation:
 ## Related
 
 - [#540](https://github.com/moq-dev/kodecs/issues/540)
-- [#543](https://github.com/moq-dev/kodecs/issues/543) - per-codec config parsers (`Avcc`/`Hvcc`/`Dops`/`Av1c`/`VpcC`/`Dfla`/`Esds`) kept out of `kodecs-mp4`

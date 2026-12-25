@@ -35,9 +35,9 @@ broadcast/catalog/producer/consumer adapters) into `kodecs-mp4::fmp4::{Demux, Mu
     (`Start`/`Data`/`End`) so demuxing never buffers whole `mdat` boxes.
   - `Mux` writes `moof` + `mdat` headers ahead of sample slices without copying
     payloads into an owned `Mdat`.
-- **Codec parser boundary**: reuse per-codec parser crates from
-  [#543](https://github.com/moq-dev/kodecs/issues/543) where available, keeping
-  MoQ catalog bridging out of `kodecs-mp4`.
+- **Codec parser boundary**: keep sample-entry codec configuration as raw bytes
+  (using existing `kodecs-h264`, `kodecs-h265`, and `kodecs-opus` where helpful),
+  keeping MoQ catalog bridging out of `kodecs-mp4`.
 - **Verification**: port `fmp4` unit and property tests, add
   allocation-ceiling tests covering every attack vector from
   `moq-mux/src/container/fmp4/metadata.rs`, and add fuzz targets exercising
@@ -51,4 +51,3 @@ broadcast/catalog/producer/consumer adapters) into `kodecs-mp4::fmp4::{Demux, Mu
 
 - [Extract MP4/fMP4 sample tables, edit lists, and seekable mp4::Index](/quest/m2/kodecs-mp4/index.md) - shares edit-list and sample timing helpers
 - [#540](https://github.com/moq-dev/kodecs/issues/540)
-- [#543](https://github.com/moq-dev/kodecs/issues/543) - per-codec parser crates reused where available

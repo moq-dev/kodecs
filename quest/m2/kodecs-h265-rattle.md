@@ -55,9 +55,8 @@ Implementation steps:
      `kodecs-vaapi/src/decode/h265.rs:49,70,290,319,667`,
      `kodecs-mpegts/src/video/timing.rs:350`,
      `kodecs-h264-reference/src/h265.rs`,
-     `kodecs-h264-reference/tests/h265_differential.rs`, and `kodecs-h265/fuzz`
-     (plus `kodecs-nvenc` if [nvdec-left-top-crop](/quest/m2/nvdec-left-top-crop.md)
-     has already landed). Update `kodecs-h265/README.md`, `kodecs-h265/MIGRATE.md`,
+     `kodecs-h264-reference/tests/h265_differential.rs`, and `kodecs-h265/fuzz`.
+     Update `kodecs-h265/README.md`, `kodecs-h265/MIGRATE.md`,
      and `quest/m2/upstream-sync.md` (retiring `cros-codecs` tracking for
      `kodecs-h265`).
    - Plan the downstream `moq-dev/moq` breaking-bump migration once the graduated
@@ -82,8 +81,9 @@ Implementation steps:
    - Coordinate `kixel-ai/rattle2`'s `retire-kodecs-h265.md` once this lands.
    - File the deferred follow-up breaking API cleanup issue after graduation
      (`Option` sub-structs, single-pass `SpsMetadata::parse`,
-     `nuh_layer_id`-aware `Sps::peek_id`, `Parser::next`, plus `moq-mux` H.265
-     helpers from [#543](https://github.com/moq-dev/kodecs/issues/543)).
+     `nuh_layer_id`-aware `Sps::peek_id`, `Parser::next`, plus
+     [#559](https://github.com/moq-dev/kodecs/issues/559) H.265 §7.4.3.2.1 PCM
+     bounds).
 
 ## Hosts
 
@@ -102,5 +102,4 @@ Implementation steps:
 
 - [H.264 streaming slice header](/quest/m1/h264-streaming-slice-header.md) - leaves handwritten `kodecs-h265` untouched ahead of Rattle graduation
 - [kodecs-h264 API spike](/quest/m2/kodecs-h264-api-spike.md) - keeps `kodecs-h264`'s bit reader separate from `kodecs-h265` graduation
-- [Apply full left and top crop in NVDEC](/quest/m2/nvdec-left-top-crop.md) - adds `kodecs-h265` to `kodecs-nvenc` if landed before graduation
-- [#543](https://github.com/moq-dev/kodecs/issues/543) - `moq-mux` H.265 helpers deferred to the post-graduation API cleanup
+- [#559](https://github.com/moq-dev/kodecs/issues/559) - H.265 §7.4.3.2.1 PCM coding block size bounds deferred until graduation lands

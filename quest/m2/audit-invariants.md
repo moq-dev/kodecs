@@ -57,13 +57,11 @@ of [main](https://github.com/moq-dev/kodecs/commit/174b45eeee24f6e74310c3de8fafa
   queue ownership and PipeWire's fd-limit path under LSan.
 - Check `just miri` for offline ALSA, PipeWire, VA-API and NVENC coverage (plus
   the seven intentional retention leaks run separately with `-Zmiri-ignore-leaks`).
-  Compare all 19 targets in `.github/workflows/fuzz.yml` with their
-  regression replay tests (`kodecs-mpegts` proptest and fuzz targets are tracked
-  under `/quest/m2/kodecs-mpegts/`).
+  Compare every target in `.github/workflows/fuzz.yml` (27 targets after adding
+  `kodecs-mpegts`'s 8 fuzz targets in [#489](https://github.com/moq-dev/kodecs/pull/489))
+  with its regression replay test.
 - These libraries keep stream state in memory. Recheck if a crate gains a
-  persistent store. Use the 2026-12-20 [code audit](/quest/m2/audit-code.md#test-coverage)
-  (78.8% workspace line coverage across all 14 crates, 1,037 passed / 63 ignored)
-  for line coverage. Check the ignored hardware and vivid cases separately.
+  persistent store. Check ignored hardware and vivid test coverage separately.
 
 Settled (2026-12-10, `/quest-plan` backlog audit):
 

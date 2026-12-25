@@ -27,8 +27,7 @@ The public API stays focused on the high-level sans-IO engine
 (`fmp4::{Demux, Mux}`, `mp4::{Index, Writer}`) plus minimal typed init and
 fragment inspection helpers needed by `hang` and `moq-hls`. Internal box layout
 remains private, and sample entries keep raw codec configuration bytes so
-per-codec parsers stay in sibling `kodecs-*` crates
-([#543](https://github.com/moq-dev/kodecs/issues/543)).
+per-codec parsers stay outside `kodecs-mp4`.
 
 Keep `kodecs-mp4` excluded in `.release-plz.toml` with `release = false` (not
 `Cargo.toml`'s `publish = false`, per `.release-plz.toml`) while building the

@@ -46,10 +46,8 @@ Implementation and evaluation:
   - Delete `moq-mux/src/container/fmp4/metadata.rs`.
   - Measure the remaining `mp4-atom` dependency surface in `moq-mux`
     (`rs/moq-mux/src/codec/{h264,h265,av1,vp8,vp9}` and
-    `rs/moq-mux/src/container/mkv/import.rs`), which stays on `mp4-atom` until
-    [#543](https://github.com/moq-dev/kodecs/issues/543) migrates their codec
-    config parsers; do not block this evaluation on deleting the `mp4-atom`
-    crate dependency from `moq-mux/Cargo.toml`.
+    `rs/moq-mux/src/container/mkv/import.rs`); do not block this evaluation on
+    deleting the `mp4-atom` crate dependency from `moq-mux/Cargo.toml`.
   - Compare before/after non-test LOC, compile time, `moq-mux` / `moq-hls` /
     `moq-cli` test and fuzz parity, and `just bench` (`containers`, `export`).
   - Note: `moq-dev/moq`'s `quest/0.24/kodecs-mp4.md` `## Waiting` item currently
@@ -73,7 +71,3 @@ Implementation and evaluation:
 ## Closes
 
 - [#540](https://github.com/moq-dev/kodecs/issues/540)
-
-## Related
-
-- [#543](https://github.com/moq-dev/kodecs/issues/543) - migrates `moq-mux`'s remaining `mp4-atom` codec config and `mkv` callers so the `mp4-atom` dependency can be dropped afterward

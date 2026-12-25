@@ -10,7 +10,7 @@ Decided 2026-12-24 (maintainer, `/quest-plan` + `/quest-brainstorm`):
 
 - ✅ Demand-driven `poll_transmit`: keep `Output` for control packets only, pace media through a bounded burst token bucket (`#448`), delete `refuse_retransmission` and media `DataPacket` cloning into `Output`, and handle vanished-peer amplification (`#435`) based on current `main` behavior (rejected: throwing away a spike first; incremental patches keeping `Output`'s media queue and rollback state).
 - ✅ Closed [moq-dev/kodecs#390](https://github.com/moq-dev/kodecs/issues/390) as already fixed by [moq-dev/kodecs#409](https://github.com/moq-dev/kodecs/pull/409) (`c13f4605`); kept [moq-dev/kodecs#530](https://github.com/moq-dev/kodecs/issues/530) out of this sender quest (rejected: folding `#530` into this quest; closing `#530` as won't-fix).
-- ✅ Folded legacy `sender/buffer/test.rs` and `connection/engine/test.rs` test pruning (~16 tests, ~530 LoC) into this quest to avoid merge conflicts with [kodecs-srt-prune-tests](/quest/m2/kodecs-srt-prune-tests.md), and allowed breaking `moq-dev/moq` API changes where they simplify the sender (decided 2026-12-24, `/quest-plan` test-pruning audit).
+- ✅ Folded legacy `sender/buffer/test.rs` and `connection/engine/test.rs` test pruning (~16 tests, ~530 LoC) into this quest and allowed breaking `moq-dev/moq` API changes where they simplify the sender (decided 2026-12-24, `/quest-plan` test-pruning audit).
 
 Background: [moq-dev/kodecs#355](https://github.com/moq-dev/kodecs/pull/355) took 18 review rounds and `kodecs-srt/src/protocol/sender/buffer.rs` accumulated 33 high/medium findings because `run_timers` eagerly mutates `SendBufferEntry` and clones `DataPacket`s into `Output::packets` before `poll_transmit(now, budget, max_datagrams, buf)` knows the driver's `budget` or `max_datagrams`.
 
@@ -44,6 +44,5 @@ Architecture:
 ## Related
 
 - [Replace kodecs-srt receive VecDeque with an O(1) ring and fuse TX encryption](/quest/m1/kodecs-srt-zero-copy-ring.md) - complementary `poll_transmit` TX encryption fusion and O(1) receive ring
-- [Prune legacy srt-rs receiver, control, pending-connection, and listener tests](/quest/m2/kodecs-srt-prune-tests.md) - non-sender legacy test cleanup running in parallel
 - [#530](https://github.com/moq-dev/kodecs/issues/530) - separate listener ignored-caller clock issue
 - [moq-dev/moq#13033](https://github.com/moq-dev/moq/issues/13033) - downstream `moq-srt` GSO batching waiting on `#448`

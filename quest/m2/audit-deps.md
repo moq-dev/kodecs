@@ -24,7 +24,7 @@ of [main](https://github.com/moq-dev/kodecs/commit/27410bbf213e5e8dac4d4484f3ee2
   [December 13 release](https://github.com/verus-lang/verus/releases/tag/release%2F0.2026.12.13.c2ee748)
   with `vstd` 0.0.0-2026-12-13-1030 and Rust 1.100.1 before moving both
   pins together. The December 20 `vstd` preceded matching binaries.
-- Compare the [Rust build pin](/quest/m2/rust-toolchain.md) with
+- Compare the workspace `rust-toolchain.toml` build pin with
   [MoQ's](https://github.com/moq-dev/moq/blob/1d829b0c98cf7caaad05355f006fa03daab9ae35/rust-toolchain.toml)
   for shared mbx artifacts (both 1.98.1). Fresh default-feature consumers
   of nine published crates and eleven publishable libraries by path each

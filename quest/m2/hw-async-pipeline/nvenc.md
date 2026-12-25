@@ -11,7 +11,6 @@ transfers, and writes bitstreams and downloaded NV12 frames into caller-reusable
 `&mut Vec<u8>` buffers without per-frame 3–12 MB zero-fills.
 
 Non-goals: changing codec/profile support or regressing
-[#484](https://github.com/moq-dev/kodecs/issues/484) /
 [#493](https://github.com/moq-dev/kodecs/issues/493).
 
 ## Plan
@@ -103,11 +102,15 @@ Design:
 - Verify with `just ci` on Linux and run `just nvidia` (plus before/after
   1080p/4K depth-1 vs depth-3 throughput measurements) on `nixos` (RTX 3070 Ti)
   or `windows` (RTX 5060 Ti).
+- Optional small cleanups in this same breaking release (since the conflicting
+  `kodecs-nvenc` API spike and binding-trimming quests were dropped, decided
+  2026-12-25, afk, `/quest-afk`): privatize `pub mod sys` / `pub mod cuvid` and
+  drop unconditionally-refused `decode::Config::{chroma, bit_depth}` if trivial
+  alongside the ring break.
 
 ## Related
 
 - [VA-API async ring & pooled staging](/quest/m2/hw-async-pipeline/vaapi.md) - sibling hardware codec quest
 - [Nightly NVIDIA tests](/quest/m1/nightly-nvidia.md) - non-blocking automated runner quest
-- [#484](https://github.com/moq-dev/kodecs/issues/484) - NVDEC crop bug (keep orthogonal/intact)
 - [#493](https://github.com/moq-dev/kodecs/issues/493) - NVDEC/NVENC concurrent context bug (keep orthogonal/intact)
 - [moq-dev/moq#13809](https://github.com/moq-dev/moq/issues/13809) - downstream `moq-video` adoption

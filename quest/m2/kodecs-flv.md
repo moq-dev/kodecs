@@ -14,23 +14,29 @@ Settled (2026-12-25, maintainer, `/quest-import` of
 
 - ✅ Build `kodecs-flv` as the pilot container extraction from `moq-mux`,
   evaluate it against `moq-dev/moq`'s `quest/0.24/kodecs-flv.md` via an
-  uncommitted `[patch.crates-io]` override before merging or publishing
-  (following the draft-PR keep/drop gate in
-  [README.md](/quest/m2/moq-mux/README.md)), and publish `kodecs-flv`
-  (currently unclaimed on crates.io) only after `moq`'s keep verdict (rejected:
-  publishing before `moq`'s verdict).
+  uncommitted `[patch.crates-io]` override in a draft PR before merging or
+  publishing (never merging ahead of the verdict since `.github/workflows/release.yml`
+  publishes on push to `main`), and publish `kodecs-flv` (currently unclaimed on
+  crates.io) only after `moq`'s keep verdict (rejected: publishing before
+  `moq`'s verdict).
+
+Decided 2026-12-25 (afk, `/quest-afk` backlog pruning):
+
+- ✅ Decouple `kodecs-flv` from the dropped `#543` micro-parser crates by
+  exposing raw codec sequence-header bytes cleanly (matching
+  [kodecs-mp4/box-core](/quest/m2/kodecs-mp4/box-core.md) and `kodecs-mpegts`)
+  and using existing `kodecs-h264`, `kodecs-h265`, and `kodecs-opus` where
+  helpful (rejected: blocking the pilot on creating separate `kodecs-aac`/`av1`/`vp9`
+  parser crates).
 
 Scope and design:
 
 - **Pilot container**: smallest `moq-mux` container (~3,121 non-test LOC in
-  `moq-mux/src/container/flv`), wiring FLV tag config decoding to the extracted
-  AAC, AV1, H.264, Opus, and VP9 parsers (invoked at
-  `flv/import.rs:457,483,588,763-764,1157,1165`). For H.265 tags, use
-  `kodecs-h265`'s existing public API (`Sps::parse` / `Sps::parse_without_vui`)
-  without modifying hand-written `kodecs-h265` ahead of
-  [#539](https://github.com/moq-dev/kodecs/issues/539);
-  [h265-parsers.md](/quest/m2/moq-mux/h265-parsers.md) cleans up double-parsing
-  once `#539` lands.
+  `moq-mux/src/container/flv`). Expose raw codec sequence-header bytes on
+  demuxed/muxed FLV tags (so `moq-mux` keeps its own AAC/AV1/VP9 config parsing
+  without extra micro-crates), and use `kodecs-h264` / `kodecs-h265`'s existing
+  public API where helpful without modifying hand-written `kodecs-h265` ahead of
+  [#539](https://github.com/moq-dev/kodecs/issues/539).
 - **Bare tag bodies + full FLV framing**: expose parsing and writing of bare
   audio/video/script FLV tag bodies directly alongside full FLV file headers and
   `PreviousTagSize` framing. Because `kodecs-rtmp` (`kodecs-rtmp/src/lib.rs:16`)
@@ -60,14 +66,11 @@ Verification and verdict:
   `## Waiting` for a `Maintainer:` keep/revise/drop verdict before merging or
   publishing.
 
-## Required
-
-- [Extract codec bitstream parsers needed by kodecs-flv](/quest/m2/moq-mux/flv-codec-parsers.md) - supplies AAC/AV1/VP9 and H.264/Opus config parsing that FLV tags invoke
-
 ## Closes
 
 - [#542](https://github.com/moq-dev/kodecs/issues/542)
 
 ## Related
 
-- [Add SpsMetadata, layer-aware peek_id, and config helpers to kodecs-h265](/quest/m2/moq-mux/h265-parsers.md) - later H.265 SPS metadata cleanup after `#539`
+- [kodecs-mp4 box core](/quest/m2/kodecs-mp4/box-core.md) - sibling sans-IO container extraction keeping raw codec config bytes
+- [moq-dev/moq#13816](https://github.com/moq-dev/moq/issues/13816) - aligns `moq-dev/moq`'s `quest/0.24/kodecs-flv.md` wait with `[patch.crates-io]` evaluation

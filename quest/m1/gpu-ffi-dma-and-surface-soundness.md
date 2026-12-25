@@ -10,10 +10,8 @@ mappings per surface in `kodecs-vaapi` while correcting `ExportedFrame`'s
 libva thread-safety docs—all with zero breaking public API changes.
 
 Non-goals: async ring redesigns or public API changes (owned by
-[NVENC async ring](/quest/m2/hw-async-pipeline/nvenc.md),
-[VA-API async ring](/quest/m2/hw-async-pipeline/vaapi.md),
-[kodecs-nvenc API spike](/quest/m2/kodecs-nvenc-api-spike.md), and
-[kodecs-vaapi Picture spike](/quest/m2/kodecs-vaapi-picture-spike.md)).
+[NVENC async ring](/quest/m2/hw-async-pipeline/nvenc.md) and
+[VA-API async ring](/quest/m2/hw-async-pipeline/vaapi.md)).
 
 ## Plan
 
@@ -90,6 +88,4 @@ Work:
 ## Related
 
 - [NVENC async ring & pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - must preserve sync-failure buffer/mapping/decoder leak invariants
-- [kodecs-nvenc API spike](/quest/m2/kodecs-nvenc-api-spike.md) - must keep `is_retired()` checks for sync-failure retirement on `&self`/`&mut self` ops
 - [VA-API async ring & pooled staging](/quest/m2/hw-async-pipeline/vaapi.md) - must preserve per-surface mapping serialization
-- [kodecs-vaapi Picture spike](/quest/m2/kodecs-vaapi-picture-spike.md) - `Picture::download` must preserve per-surface serialization if `Sync`

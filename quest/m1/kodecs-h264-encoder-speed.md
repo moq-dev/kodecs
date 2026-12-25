@@ -58,5 +58,4 @@ BD-rate table comparison, and before/after `just compression speed camera-1080p 
 
 ## Related
 
-- [Persistent lock-free wavefront pool](/quest/m1/kodecs-h264-encoder/wavefront-pool.md) - orthogonal multi-core scaling work in the same epic
 - [#537](https://github.com/moq-dev/kodecs/issues/537) - unrelated breaking API change to report IDR flag from `Encoder::encode`

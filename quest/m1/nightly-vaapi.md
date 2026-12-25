@@ -1,4 +1,4 @@
-# [M] Run the VA-API tests every night
+# [S] Run the VA-API tests every night
 
 ## Goal
 

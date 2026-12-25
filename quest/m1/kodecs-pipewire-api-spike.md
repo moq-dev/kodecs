@@ -6,7 +6,7 @@ Implement as a breaking spike and evaluate while and after implementing whether 
 
 Build the full breaking change in a draft PR (no compatibility shims), test it against `moq-video` and `moq-audio`'s PipeWire code through an untracked `[patch.crates-io]` override, report the real before/after diff (net LOC delta, bug classes eliminated, and any friction discovered), and pause at a `Maintainer:` decision under PR `## Waiting` before merging (`!`) or dropping (never auto-merge).
 
-Non-goals: fallible `Loop::add_io`/`add_timer`/`Receiver::attach` (blocked on upstream libpipewire in [kodecs-pipewire-fallible-api](/quest/m2/kodecs-pipewire-fallible-api.md)), changing callbacks from `Fn`, deferred teardown (`teardown.rs`), refusing `RT_PROCESS`, or compile-time dequeue checks (unsound per [moq-dev/kodecs#189](https://github.com/moq-dev/kodecs/pull/189)).
+Non-goals: fallible `Loop::add_io`/`add_timer`/`Receiver::attach` (blocked on upstream libpipewire unlinking failed sources before freeing), changing callbacks from `Fn`, deferred teardown (`teardown.rs`), refusing `RT_PROCESS`, or compile-time dequeue checks (unsound per [moq-dev/kodecs#189](https://github.com/moq-dev/kodecs/pull/189)).
 
 ## Plan
 
@@ -35,7 +35,3 @@ Changes to build and evaluate:
 ## Hosts
 
 - linux
-
-## Related
-
-- [Return errors from loop sources](/quest/m2/kodecs-pipewire-fallible-api.md) - separate post-libpipewire-fix quest

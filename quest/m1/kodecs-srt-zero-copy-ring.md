@@ -16,10 +16,13 @@ or handshake clock handling ([#530](https://github.com/moq-dev/kodecs/issues/530
 
 Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
 
-- ✅ Replace the sorted `VecDeque` receive buffer with a growable sequence-indexed
-  ring and fuse TX serialization + AES-CTR encryption directly into the transmit
-  buffer without changing `kodecs-srt`'s public API (rejected: keeping
-  `apply_in_place`'s `try_into_mut()` copy-on-share model).
+- ✅ Replace the sorted `VecDeque` receive buffer with a two-level paged
+  sequence-indexed ring (allocating pages lazily on arrival so memory stays
+  bounded to arrived packets, decided 2026-12-25, afk, `/quest-afk`) and fuse TX
+  serialization + AES-CTR encryption directly into the transmit buffer without
+  changing `kodecs-srt`'s public API (rejected: keeping `apply_in_place`'s
+  `try_into_mut()` copy-on-share model; a single flat ring that eagerly allocates
+  the full flow window on a far-ahead sequence number).
 
 Measured baseline on Neoverse-V3 (`swole bench -p kodecs-srt --bench connection`,
 240 × 1,316 B):
@@ -46,12 +49,17 @@ Root causes:
 
 Work:
 
-- Replace `ReceiveBuffer.received` with a **growable power-of-2 sequence-indexed
-  ring** (`Box<[Option<DataPacket>]>`, starting small e.g. 64 slots so idle
-  connections stay compact and doubling up to the negotiated flow window),
-  giving O(1) insert, duplicate check, recovery, and contiguous range delivery.
-  Add a loss/reordering benchmark at 4k–8k window depth to `benches/connection.rs`
-  to measure O(N) → O(1) directly.
+- Replace `ReceiveBuffer.received` with a **two-level paged sequence-indexed
+  ring** (fixed-size lazily allocated pages of e.g. 64 `Option<DataPacket>`
+  slots indexed by `(seq - head) / PAGE_SIZE`, starting with 0 allocated pages
+  and freeing pages as `head` advances past them), giving O(1) insert, duplicate
+  check, recovery, and contiguous range delivery without allocating the full
+  flow window on a single far-ahead packet. Update `memory_follows_what_arrived`
+  (`kodecs-srt/src/protocol/receiver/buffer/test.rs:906-927`) to assert `0`
+  allocated packet slots at construction and `<= 1` allocated page (e.g. `<= 64`
+  packet slots, not the 8,192-slot flow window) after pushing one packet at
+  `seq = 8000`. Add a loss/reordering benchmark at 4k–8k window depth to
+  `benches/connection.rs` to measure O(N) → O(1) directly.
 - Fuse SRT header serialization + AES-CTR XOR (using `StreamKey`'s already-cached
   expanded cipher) directly into `poll_transmit`'s `buf: &mut Vec<u8>` reading
   from immutable shared `Bytes` in `SendBuffer` (or encrypt once on first send
@@ -61,6 +69,10 @@ Work:
   slab (avoiding `Bytes::try_into_mut()` fallback copies and minor page faults).
 - Verify with `just ci`, existing `klaw` SRT state-machine models, fuzz targets,
   and before/after `swole bench -p kodecs-srt --bench connection`.
+
+## Required
+
+- [Demand-driven kodecs-srt sender with bounded bursts and vanished-peer check](/quest/m1/kodecs-srt-sender-redesign.md) - rewrites `Connection::poll_transmit`, `SendBuffer::send_packet`, and `Output` first so fused TX encryption builds directly on control-only `Output` (decided 2026-12-25, afk, `/quest-afk`)
 
 ## Related
 

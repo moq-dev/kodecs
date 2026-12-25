@@ -8,7 +8,7 @@
 
 Decided 2026-12-25 (maintainer, `/quest-import` on [moq-dev/kodecs#513](https://github.com/moq-dev/kodecs/issues/513)):
 
-- ✅ Upgrade `release-plz` to `0.5.0` and set `semver_check_features = [["default"]]` for the workspace so `release-plz` checks only default features like `just semver`, fixing both `internals` and the five crates' `fuzz` features without breaking releases, and remove the redundant `internals -> _internals` rename from [kodecs-h264-api-spike](/quest/m2/kodecs-h264-api-spike.md) and [kodecs-opus-api-spike](/quest/m2/kodecs-opus-api-spike.md) (rejected: keeping `_internals` rename on `release-plz 0.4.3`; doing both).
+- ✅ Upgrade `release-plz` to `0.5.0` and set `semver_check_features = [["default"]]` for the workspace so `release-plz` checks only default features like `just semver`, fixing both `internals` and the five crates' `fuzz` features without breaking releases, and remove the redundant `internals -> _internals` rename from [kodecs-h264-api-spike](/quest/m2/kodecs-h264-api-spike.md) (and the dropped `kodecs-opus` API spike) (rejected: keeping `_internals` rename on `release-plz 0.4.3`; doing both).
 
 Context:
 
