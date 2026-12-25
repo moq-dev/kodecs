@@ -12,19 +12,19 @@ Decided 2026-12-21 (maintainer, `/quest-plan` audit):
 - ✅ Schedule both the NVIDIA and VA-API tests (rejected: NVIDIA only; leaving
   both to whoever remembers).
 
-Add `.github/workflows/nvidia.yml` with a schedule and `workflow_dispatch`, on
-`[self-hosted, public-nvidia, nixos]`, guarded to `refs/heads/main` of this
-repository. Keep `contents: read` and no secrets. The filename must be exactly
-that, since the runner's allowlist names it. Follow moq-dev/moq's NVIDIA workflow
-for the shell and cache setup.
+Decided 2026-12-24 (maintainer, `/quest-plan` audit):
 
-Check that the job fails when the driver is missing rather than passing with
-nothing run, and add it to the watch list in `.github/workflows/report.yml`, which `just lint`
-enforces.
+- ✅ Land the `workflow_dispatch`-only `.github/workflows/nvidia.yml` first in [gpu-nightly-workflows](/quest/m0/gpu-nightly-workflows.md) to break the GitHub runner-group deadlock, leaving this quest to turn on an off-peak nightly `schedule:` and add `nvidia.yml` to `.github/workflows/report.yml` once `dotfiles#1321` admits it and a manual dispatch passes.
+
+Check that a manual dispatch passes on `main` and that the job fails when the driver is missing, then add an off-peak `schedule:` trigger to `.github/workflows/nvidia.yml` (the single `public-nvidia` slot runs one job at a time) and add its `name:` to `.github/workflows/report.yml`, which `just lint` enforces.
+
+## Required
+
+- [Land manual-only GPU workflows](/quest/m0/gpu-nightly-workflows.md) - lands `.github/workflows/nvidia.yml` on `main` so `dotfiles#1321` can allowlist it
 
 ## Waiting
 
-- kixel-ai/dotfiles: [allow this repository's `nvidia.yml` on the NVIDIA runner](https://github.com/kixel-ai/dotfiles/issues/1321). Clear when the issue is closed and the runner hosts have deployed it.
+- kixel-ai/dotfiles: [allow this repository's `nvidia.yml` on the NVIDIA runner](https://github.com/kixel-ai/dotfiles/issues/1321). Clear when the issue is closed, the runner host has deployed it, and a manual `workflow_dispatch` on `main` succeeds.
 
 ## Related
 

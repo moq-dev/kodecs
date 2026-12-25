@@ -32,7 +32,10 @@ Writing is done too. `Schedule` alone repeats the PAT, PMT and SI, from shared
 ([#522](https://github.com/moq-dev/kodecs/pull/522)).
 
 What remains is one PR, last so files move once (settled 2026-12-23, advisor on
-[#506](https://github.com/moq-dev/kodecs/pull/506)). It deletes this file and
+[#506](https://github.com/moq-dev/kodecs/pull/506); expanded 2026-12-24, maintainer,
+`/quest-plan` audit: ✅ fold `schedule.rs` submodule decomposition and hostile
+multi-PID/PCR-stall model tests into this final consolidate PR, rejected: planning
+a separate follow-up quest after `consolidate.md`). It deletes this file and
 compares the output with `0.1.0` on the captures in `src/fuzz/captures` and
 `moq-dev/moq`'s `moq-mux` test data, whole, spliced, and damaged:
 
@@ -42,6 +45,15 @@ compares the output with `0.1.0` on the captures in `src/fuzz/captures` and
   parsed NAL slices into parameter-set handling and `video_timing`, and organize
   modules cleanly (`framer`, `clock`, `psi`, `si`, `pes`, `video`, `packetize`,
   `tstd`, `schedule`, etc.).
+- **Decompose `src/schedule.rs` (3,159 LOC) and harden multi-PID model tests**:
+  split `schedule.rs` (16 high/medium review findings across 5 consecutive PRs and
+  an aarch64 LLVM overflow-checks miscompile in [#534](https://github.com/moq-dev/kodecs/pull/534))
+  into focused submodules with narrow state boundaries (`grid`, `tables`, `tstd`,
+  `admission`, `drain`), separating per-PID admission/backpressure errors from
+  whole-multiplex fatal errors in types; and extend `tests/model/schedule.rs` (and
+  `tests/model/receiver.rs`) with hostile multi-PID / multi-program generators
+  covering far-future DTS, single-PID full decoder buffers, streamless PMT
+  transitions, and fast-read VBR single-program PCR stalls.
 
 Non-goals:
 
