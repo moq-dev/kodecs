@@ -4,5 +4,7 @@
 
 Async hardware pipelines for NVENC and VA-API, H.264 API and RTMP
 throughput/cleanup work, native Rattle graduation for H.265, sans-IO container
-extractions from `moq-dev/moq` (MP4/fMP4 and FLV), and recurring audits and
-upstream syncs, which run on their own schedules without waiting for `m1`.
+extractions from `moq-dev/moq` (MP4/fMP4 and FLV), dependency trimming,
+developer experience (docs, examples, benchmarks, `llms.txt`, and WASM demos),
+and recurring audits and upstream syncs, which run on their own schedules
+without waiting for `m1`.
