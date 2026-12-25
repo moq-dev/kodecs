@@ -6,7 +6,7 @@ Implement as a breaking spike and evaluate while and after implementing whether 
 
 Build the full breaking change in a draft PR (no compatibility shims), verify against `moq-video` via an untracked `[patch.crates-io]` override (never committed) plus `just ci`, `just miri`, and `just nvidia` (on hardware where available, noting any GPU gap in the PR), report the real before/after diff (net LOC delta, bug classes eliminated, and any friction discovered), and pause at a `Maintainer:` decision under PR `## Waiting` before merging (`!`) or dropping (never auto-merge).
 
-Non-goals: hiding `sys` (kept public per [moq-dev/kodecs#449](https://github.com/moq-dev/kodecs/pull/449)), fixing [moq-dev/kodecs#484](https://github.com/moq-dev/kodecs/issues/484) (NVDEC cropped edges), fixing [moq-dev/kodecs#493](https://github.com/moq-dev/kodecs/issues/493) (NVDEC/NVENC concurrency segfault), or adding `cuvidGetDecodeStatus`.
+Non-goals: privatizing `sys`/`cuvid` and allowlist-trimming bindings (owned by [kodecs-nvenc-private-allowlist-bindings](/quest/m2/kodecs-nvenc-private-allowlist-bindings.md)), fixing [moq-dev/kodecs#484](https://github.com/moq-dev/kodecs/issues/484) (NVDEC cropped edges), fixing [moq-dev/kodecs#493](https://github.com/moq-dev/kodecs/issues/493) (NVDEC/NVENC concurrency segfault), or adding `cuvidGetDecodeStatus`.
 
 ## Plan
 
@@ -20,7 +20,7 @@ Changes to build and evaluate:
 1. **Delete unconditionally-refused decoder config fields** (`kodecs-nvenc/src/decode.rs`, `kodecs-nvenc/src/decode/caps.rs:22-29`):
    - Remove `decode::Config::{chroma, bit_depth}` and `decode::Chroma` (which always returned `Error::Unsupported` unless `Chroma::Yuv420` + `8`), documenting that `decode::Decoder` outputs 8-bit 4:2:0 NV12.
 2. **Tighten `encode::Config` types** (`kodecs-nvenc/src/encode/config.rs`):
-   - Use `NonZeroU32` (and validated `Framerate` / `Rate` / `Qp` / `Size` or structured builders where helpful) so zero dimensions, zero framerate numerator/denominator, zero bitrates, and out-of-range quality levels fail earlier or cannot be constructed. Keep `sys` public.
+   - Use `NonZeroU32` (and validated `Framerate` / `Rate` / `Qp` / `Size` or structured builders where helpful) so zero dimensions, zero framerate numerator/denominator, zero bitrates, and out-of-range quality levels fail earlier or cannot be constructed.
 3. **Eliminate retired zombie `cuda::Buffer` handles** (`kodecs-nvenc/src/cuda.rs`, `kodecs-nvenc/src/encode/session.rs`):
    - Change `Encoder::encode(&mut self, input: cuda::Buffer, force: Force) -> Result<(Encoded, cuda::Buffer), EncodeReturnedError>` (or `encode::Error` carrying `buffer: Option<cuda::Buffer>` on non-`Ended` errors, and consuming/leaking `input` inside `Encoder` on `Ended` so the caller never holds a retired `Buffer`).
    - Remove `Memory::is_retired()` / `Buffer::is_retired()` runtime checks and retirement errors on `copy`/`upload`/`download`/`encode` once a retired handle cannot exist in safe code (keep `Arc<AtomicBool>` or equivalent identity tracking inside `Share` if encoders still need memory identity without user-visible retirement state).
@@ -35,4 +35,5 @@ Changes to build and evaluate:
 
 ## Related
 
+- [Privatize kodecs-nvenc sys and cuvid bindings and allowlist used symbols](/quest/m2/kodecs-nvenc-private-allowlist-bindings.md) - complementary binding privatization and trimming
 - [#484](https://github.com/moq-dev/kodecs/issues/484) - separate NVDEC crop bug that can share a breaking release if timed together

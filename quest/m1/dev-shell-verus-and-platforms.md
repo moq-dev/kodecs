@@ -2,7 +2,7 @@
 
 ## Goal
 
-Eliminate recurring cross-host cold-start and platform stalls: ship `pkgs.git` in `dev-shell` so macOS agents can run `git` and `quest` without unsetting `DEVELOPER_DIR` ([moq-dev/kodecs#466](https://github.com/moq-dev/kodecs/issues/466)), disable default features on `kodecs-vaapi`'s `kodecs-h264` dependency ([moq-dev/kodecs#467](https://github.com/moq-dev/kodecs/issues/467)), let `just verify` accept Verus arguments and reuse a per-Verus-version shared target cache across fresh worktrees, fix or clearly diagnose `just sanitize` on aarch64 Linux ([moq-dev/kodecs#496](https://github.com/moq-dev/kodecs/issues/496)), and catch Windows compile/rustdoc breaks locally via a fast `x86_64-pc-windows-gnu` check.
+Eliminate recurring cross-host cold-start and platform stalls: ship `pkgs.git` in `dev-shell` so macOS agents can run `git` and `quest` without unsetting `DEVELOPER_DIR` ([moq-dev/kodecs#466](https://github.com/moq-dev/kodecs/issues/466)), disable default features on `kodecs-vaapi`'s and `kodecs-mpegts`'s `kodecs-h264` dependencies ([moq-dev/kodecs#467](https://github.com/moq-dev/kodecs/issues/467)), let `just verify` accept Verus arguments and reuse a per-Verus-version shared target cache across fresh worktrees, fix or clearly diagnose `just sanitize` on aarch64 Linux ([moq-dev/kodecs#496](https://github.com/moq-dev/kodecs/issues/496)), and catch Windows compile/rustdoc breaks locally via a fast `x86_64-pc-windows-gnu` check.
 
 ## Plan
 
@@ -14,8 +14,8 @@ Implementation:
 
 1. **macOS `git` in `dev-shell` (`#466`)**:
    - Add `pkgs.git` to `dev-shell`'s `packages` in `flake.nix` so `nix develop` / direnv never hits Apple's `/usr/bin/git` shim under Nix's `DEVELOPER_DIR`.
-2. **`kodecs-vaapi` feature hygiene (`#467`)**:
-   - Set `default-features = false` on `kodecs-h264` in `kodecs-vaapi/Cargo.toml` (matching `kodecs-h265`), and verify `cargo check -p kodecs-vaapi` builds without enabling `kodecs-h264/decode` or `kodecs-h264/encode` (confirming `kodecs-h264-harness` remains dev-only).
+2. **`kodecs-vaapi` and `kodecs-mpegts` feature hygiene (`#467`)**:
+   - Set `default-features = false` on `kodecs-h264` in both `kodecs-vaapi/Cargo.toml` and `kodecs-mpegts/Cargo.toml:23` (matching `kodecs-h265`), and verify `cargo check -p kodecs-vaapi` and `cargo check -p kodecs-mpegts` build without enabling `kodecs-h264/decode` or `kodecs-h264/encode` (confirming `kodecs-h264-harness` remains dev-only).
 3. **`just verify *args` and shared Verus target cache**:
    - `cargo-verus` overrides `RUSTC_WRAPPER` internally (so `mbx` cannot cache `vstd` verification). Update `justfile`'s `verify` recipe to `[positional-arguments] verify *args:` forwarding `"$@"` to `cargo verus verify` (documenting `-- --verify-module ...` and `focus` usage in the recipe comment for fast inner loops).
    - Default `verify`'s `--target-dir` (when `CARGO_TARGET_DIR` is unset and outside CI) to a shared per-Verus-version directory under `${XDG_CACHE_HOME:-$HOME/.cache}/kodecs/verus/<verus-version>` keyed on the pinned Verus release in `nix/verus.nix` (and arch), avoiding the 56 s cold `vstd` build+verify in every new worktree while keeping Cargo's built-in target-dir lock safe under `quest gate`. Because `kodecs-h264/verify/lib.rs` pulls sources via `#[path = "../src/..."]`, run `cargo clean -p kodecs-h264-verify` on the shared target dir (keeping `vstd` and proc-macros compiled and verified) before every `cargo verus verify` so Cargo never reuses another worktree's fingerprint and records a false pass in `task_cache = "public"`. Verify `quest.toml`'s `[tests.verify]` task stays deterministic and cacheable, and test with two worktrees holding different `kodecs-h264/src/` edits (confirming a broken proof in worktree A always fails even immediately after worktree B passed).
