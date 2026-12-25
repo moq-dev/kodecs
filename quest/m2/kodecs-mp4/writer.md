@@ -22,6 +22,20 @@ Settled (2026-12-25, maintainer, `/quest-import` + brainstorm on
   [#540](https://github.com/moq-dev/kodecs/issues/540); publishing before
   `moq`'s verdict).
 
+Settled (2026-12-25, maintainer, `/quest-plan` — delegated after `mp4-atom`
+v0.18.0 safety, API, and DX audit):
+
+- ✅ Follow `kodecs`'s `dx-and-demos` docs and packaging conventions inside
+  `writer.md` ahead of publish—crate-level `//!` rustdoc + clean
+  `kodecs-mp4/README.md` compiled via `ReadmeDoctests`, runnable `examples/`,
+  one-line export docs, `#[doc(hidden)] pub mod fuzz`, complete crates.io
+  metadata + `exclude`, and updating root `README.md` + root `llms.txt` on
+  publish—without adding a separate per-crate `llms.txt` or a no-op
+  `[package.metadata.docs.rs]` with `all-features = true` (rejected:
+  `#![doc = include_str!("../README.md")]` which breaks GitHub/crates.io
+  rendering; per-crate `kodecs-mp4/llms.txt`; adding a 5th docs-only blocking
+  quest).
+
 Implementation and evaluation:
 
 - **Regular MP4 writer**: extract pure regular MP4 recording writing, both
@@ -37,6 +51,29 @@ Implementation and evaluation:
   representations (`chpl` and `tref`/`chap` text track), unfinished-recording
   repair, `co64` chunk offsets, and >4 GiB layout/header transitions,
   round-tripping recorded outputs through `mp4::Index`.
+- **Cold-start docs, examples, and crates.io/`docs.rs` polish**:
+  - Put crate-level rustdoc in `kodecs-mp4/src/lib.rs` (`//!`) with one plain
+    doc line on every public export and zero `ignore` doc blocks (passing
+    `RUSTDOCFLAGS="-D warnings" cargo doc` and `just lint`).
+  - Write a clean GitHub/crates.io `kodecs-mp4/README.md` covering positioning,
+    explicit non-goals (private boxes, raw codec config bytes, sans-IO),
+    quick-start snippets (`fmp4::Demux`, `fmp4::Mux`, `mp4::Index`,
+    `mp4::Writer`), and cold-start invariants/traps (streaming `mdat` event
+    lifecycle, `trun` flag exclusivity, >4 GiB `Writer` flow, `esds` raw
+    `AudioSpecificConfig` bytes), and compile/run every README snippet via
+    `#[cfg(doctest)] #[doc = include_str!("../README.md")] struct ReadmeDoctests;`
+    in `src/lib.rs`.
+  - Add a self-contained runnable example under `kodecs-mp4/examples/`
+    exercising end-to-end fMP4 `Mux -> Demux` and regular MP4 `Writer -> Index`
+    round-trips (verified by `cargo run -p kodecs-mp4 --example ...` and
+    `just ci`).
+  - Complete `kodecs-mp4/Cargo.toml` crates.io metadata (`readme = "README.md"`,
+    `keywords`, `categories = ["multimedia", "parser-implementations", "encoding"]`,
+    `authors`, `exclude` pruning local `clippy.toml` and non-library files;
+    omit `[package.metadata.docs.rs]` unless default-off feature gates need
+    `doc_cfg`, never setting `all-features = true` so `fuzz` stays off
+    `docs.rs`). Verify `cargo sort --workspace --check` and
+    `cargo package -p kodecs-mp4 --list --allow-dirty`.
 - **Downstream `[patch.crates-io]` keep/drop evaluation**: run `moq-dev/moq`'s
   evaluation (`quest/0.24/kodecs-mp4.md`) via an uncommitted local
   `[patch.crates-io]` / path override:
@@ -60,7 +97,11 @@ Implementation and evaluation:
   short-lived token, tag that commit `kodecs-mp4-v<version>`, configure
   crates.io Trusted Publishing (`moq-dev/kodecs`, workflow `release.yml`,
   environment `publish`), and then remove the `release = false` entry from
-  `.release-plz.toml` and add `kodecs-mp4` to root `README.md`. On a drop
+  `.release-plz.toml`, add `kodecs-mp4` to root `README.md` and root `llms.txt`
+  (if `/quest/m2/dx-and-demos/docs-and-examples.md` has landed, keeping
+  `just lint`'s `llms.txt` check green), and add `kodecs-mp4` to `just clippy`'s
+  `wasm32-unknown-unknown` check (if
+  `/quest/m2/dx-and-demos/wasm32-compile-gate.md` has landed). On a drop
   verdict, stop before publishing and report findings.
 
 ## Required
@@ -71,3 +112,9 @@ Implementation and evaluation:
 ## Closes
 
 - [#540](https://github.com/moq-dev/kodecs/issues/540)
+
+## Related
+
+- [Overhaul READMEs, add llms.txt, fix H.264/Opus doc traps, and add runnable crate examples](/quest/m2/dx-and-demos/docs-and-examples.md) - shared `ReadmeDoctests`, `examples/`, and root `llms.txt` conventions
+- [Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs](/quest/m2/dx-and-demos/registry-and-docsrs-polish.md) - shared `#[doc(hidden)]`, crates.io metadata, and `docs.rs` policy
+- [Gate wasm32-unknown-unknown compilation for pure-Rust codecs](/quest/m2/dx-and-demos/wasm32-compile-gate.md) - add `kodecs-mp4` to the `wasm32` compile gate once landed

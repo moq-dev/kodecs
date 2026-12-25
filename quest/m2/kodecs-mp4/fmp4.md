@@ -30,18 +30,31 @@ broadcast/catalog/producer/consumer adapters) into `kodecs-mp4::fmp4::{Demux, Mu
   `TrunView<'a>` and require every sample to address real `mdat` bytes within
   caller-configured bounds. This makes `moq-mux/src/container/fmp4/metadata.rs`
   (621 LOC) completely obsolete rather than porting a shadow pre-scanner.
-- **Streaming `mdat` without full-box buffering**:
+- **Streaming `mdat`, single-pass `moof`, and misuse-proof `trun` assembly**:
   - `Demux` emits `mdat` sample payloads incrementally as slice/chunk events
     (`Start`/`Data`/`End`) so demuxing never buffers whole `mdat` boxes.
-  - `Mux` writes `moof` + `mdat` headers ahead of sample slices without copying
-    payloads into an owned `Mdat`.
-- **Codec parser boundary**: keep sample-entry codec configuration as raw bytes
-  (using existing `kodecs-h264`, `kodecs-h265`, and `kodecs-opus` where helpful),
-  keeping MoQ catalog bridging out of `kodecs-mp4`.
+  - `Mux` uses `box-core`'s upfront `encoded_size()` to compute `moof`
+    `data_offset` in a single pass and write `moof` + `mdat` headers ahead of
+    sample slices without copying payloads into an owned `Mdat` (eliminating
+    `moq-mux/src/container/fmp4/mod.rs:489-519`'s two-pass `build_moof(0)`
+    clone-and-re-encode workaround).
+  - Fail loud on inconsistent per-sample optional fields in `trun` assembly
+    (mixed `Some`/`None` durations, sizes, flags, or CTS offsets) instead of
+    silently zero-backfilling omitted fields, and enforce ISO/IEC 14496-12
+    §8.8.8.3 (`first_sample_flags` mutually exclusive with per-sample
+    `sample_flags`).
+- **Codec parser boundary & inspection accessors**: keep sample-entry codec
+  configuration as raw bytes (using `box-core`'s bounded `esds`/`wave`
+  `AudioSpecificConfig` extraction and existing `kodecs-h264`, `kodecs-h265`,
+  and `kodecs-opus` where helpful), keep MoQ catalog bridging out of
+  `kodecs-mp4`, and expose codec-agnostic visual/audio init inspection
+  accessors (`colr`, `pasp`, `spatial`, dimensions, audio rate/channels, raw
+  codec config bytes) for `hang` and `moq-hls`.
 - **Verification**: port `fmp4` unit and property tests, add
   allocation-ceiling tests covering every attack vector from
-  `moq-mux/src/container/fmp4/metadata.rs`, and add fuzz targets exercising
-  streaming fragment demuxing.
+  `moq-mux/src/container/fmp4/metadata.rs`, and register streaming `fmp4` demux
+  and fragment `decode -> encode -> decode` round-trip fuzz targets in
+  `.github/workflows/fuzz.yml` with `tests/fuzz.rs` replay.
 
 ## Required
 
