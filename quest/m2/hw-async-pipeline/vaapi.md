@@ -87,7 +87,10 @@ Design:
     `flush()`, caching the NV12 `VAImageFormat` and a reusable staging `VAImage`
     on `Sequence` instead of calling `query_image_formats()` + `vaCreateImage`/
     `vaDestroyImage` per frame, and writing packed NV12 directly into `out`
-    (no 3–12 MB zero-fill).
+    (no 3–12 MB zero-fill). Preserve the
+    [GPU FFI soundness](/quest/m1/gpu-ffi-dma-and-surface-soundness.md)
+    invariant: serialize per-surface `vaDeriveImage`/map/unmap/destroy on any
+    `Sync` exported frame handle.
 - Verify with `just ci` on Linux and run `just vaapi` plus before/after 1080p/4K
   depth-1 vs depth-3 throughput measurements on `desktop` (Intel + AMD render
   nodes).

@@ -88,7 +88,14 @@ Design:
     CPU reads wait on the event before reading, GPU consumers synchronize via
     `cuStreamWaitEvent`, and dropping a `Picture` / `cuda::Buffer` early waits
     for its pending copy event to finish before releasing the buffer back to the
-    `Buffers` pool (and unmapping the NVDEC surface).
+    `Buffers` pool (and unmapping the NVDEC surface). Preserve the
+    [GPU FFI soundness](/quest/m1/gpu-ffi-dma-and-surface-soundness.md)
+    invariant: if waiting on a CUDA event or stream fails after an async copy
+    has been enqueued, retire every touched GPU `Buffer` **and** leak its memory
+    owner (e.g., `mem::forget(buffer.share())` so `Allocation::drop` never runs
+    `cuMemFree` mid-DMA), leak any active `Mapped` handle, and leak the
+    `Hardware` decoder (skipping `cuvidDestroyDecoder` on drop/teardown) rather
+    than freeing, recycling, unmapping, or destroying mid-DMA.
   - Change `cuda::Buffer::download(&self, dst: &mut Vec<u8>)` (and add a
     reusable pinned host staging buffer wrapper backed by `cuMemHostAlloc` /
     `cuMemFreeHost` for async upload/download without pageable driver staging or
