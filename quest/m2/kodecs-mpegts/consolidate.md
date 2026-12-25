@@ -53,6 +53,10 @@ Non-goals:
   `moq-cli` `Follower` deduplication), which stay in `moq-dev/moq`'s narrowed
   `m4/ts-simplify-import` and `m4/ts-simplify-export` quests.
 
+## Required
+
+- [Make kodecs-mpegts's Schedule, Unit, Slot, and write APIs value-oriented](/quest/m2/kodecs-mpegts/api-spike.md) - settles the `Schedule`/`Unit`/`Slot`/`write` API before moving modules once so tests are not rewritten twice
+
 ## Closes
 
 - [#219](https://github.com/moq-dev/kodecs/issues/219)
