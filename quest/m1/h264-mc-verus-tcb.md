@@ -48,3 +48,7 @@ Work:
 ## Hosts
 
 - linux - Verus proofs (`just verify`) run on Linux
+
+## Related
+
+- [Port kodecs-h264 CABAC and motion compensation to native Rattle](/quest/m2/kodecs-h264-cabac-mc-rattle.md) - will later retire `mc.rs` Verus proofs once native Rattle MC graduates; this quest closes the active TCB and doc gap in the meantime

@@ -26,4 +26,5 @@ Steps:
 
 ## Related
 
+- [Remove replaceable dependencies and trim rand, sha1, and proptest in kodecs-srt and kodecs-rtmp](/quest/m2/dep-trim/srt-and-rtmp-deps.md) - also edits `kodecs-rtmp/src/handshake/mod.rs` and `kodecs-rtmp/Cargo.toml`
 - [Rewrite kodecs-rtmp chunk deserializer and replace Io::outgoing with zero-copy vectored TX](/quest/m2/kodecs-rtmp-throughput.md) - sibling `kodecs-rtmp` performance work

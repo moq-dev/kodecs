@@ -36,4 +36,7 @@ Implementation:
 
 ## Related
 
+- [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md) - if landed first, edit `miri` in `just/nightly.just` and preserve its `kodecs-nvenc` leaky-test naming filter
+- [Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download](/quest/m1/gpu-ffi-dma-and-surface-soundness.md) - adds intentional-leak `kodecs-nvenc` Miri tests
+- [Invoke verus directly against Nix's prebuilt libvstd and set quest.toml dev_shell](/quest/m1/verus-direct-invocation.md) - also edits `justfile` and `quest.toml`
 - [Read one crate in full, hunting for bugs](/quest/m2/audit-crate.md) - starts on `kodecs-pipewire`

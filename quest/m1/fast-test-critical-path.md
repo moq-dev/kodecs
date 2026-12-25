@@ -27,5 +27,6 @@ Implementation:
 
 ## Related
 
+- [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md) - if landed first, update `test` in `just/gate.just` and keep `inputs/*.txt` `unit_inputs` intact
 - [Cut kodecs-opus-harness test CPU and critical-path wall time](/quest/m1/opus-harness-test-speed.md) - owns the `kodecs-opus-harness` `vectors`/`encode_random`/`encode` test speedups
 - [Switch merge queue to diff-scoped runs and enable shared public task-cache reads](/quest/m1/diff-scoped-merge-queue.md) - compounds with these tail-latency cuts on the merge queue

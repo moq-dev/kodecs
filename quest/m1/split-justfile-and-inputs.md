@@ -51,6 +51,11 @@ Implementation:
 
 ## Related
 
+- [Invoke verus directly against Nix's prebuilt libvstd and set quest.toml dev_shell](/quest/m1/verus-direct-invocation.md) - also edits `justfile` `verify` recipe and `quest.toml`
+- [Speed up Miri 6.5x and gate FFI crate changes on path-scoped Miri in quest.toml](/quest/m1/ffi-miri-gate.md) - also edits `justfile` `miri` recipe and `quest.toml`
+- [Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download](/quest/m1/gpu-ffi-dma-and-surface-soundness.md) - registers intentional-leak `kodecs-nvenc` Miri tests
+- [Fix macOS git, vaapi/mpegts feature leak, aarch64 sanitize, and Windows compile check](/quest/m1/dev-shell-verus-and-platforms.md) - also edits `justfile` `sanitize` and `clippy` recipes
+- [Speed up Nightly Windows and Reference decoders jobs 3x](/quest/m1/nightly-windows-and-reference-speed.md) - also edits `justfile` `test` and `reference` recipes
 - [Eliminate debug-profile double compilation and tail serialization in just test](/quest/m1/fast-test-critical-path.md) - also edits `justfile` / `quest.toml` `test` recipes
 - [Switch merge queue to diff-scoped runs and enable shared public task-cache reads](/quest/m1/diff-scoped-merge-queue.md) - also audits `quest.toml` `inputs` and `invalidate_all`
 - [Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget](/quest/m0/nightly-ci-reliability-and-budget.md) - also edits `.github/workflows/fuzz.yml` and `.github/workflows/nightly.yml`

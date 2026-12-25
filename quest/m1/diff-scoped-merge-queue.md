@@ -37,5 +37,6 @@ Implementation:
 
 ## Related
 
+- [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md) - if landed first, update `ci` in `just/gate.just` and keep `invalidate_all = ["justfile", "just/gate.just"]` and `inputs/*.txt` intact
 - [Eliminate debug-profile double compilation and tail serialization in just test](/quest/m1/fast-test-critical-path.md) - speeds up the tests that do run on affected PRs
 - [Invoke verus directly against Nix's prebuilt libvstd and set quest.toml dev_shell](/quest/m1/verus-direct-invocation.md) - sets `dev_shell = "verus"` and `"reference-build"` on gate tasks

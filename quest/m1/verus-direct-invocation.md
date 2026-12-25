@@ -36,4 +36,5 @@ Implementation:
 
 ## Related
 
+- [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md) - if landed first, update `verify` and `clippy-reference` in `just/gate.just`
 - [Fix macOS git, vaapi feature leak, aarch64 sanitize, and Windows compile check](/quest/m1/dev-shell-verus-and-platforms.md) - had the superseded Verus shared-target-cache item removed in favor of this quest

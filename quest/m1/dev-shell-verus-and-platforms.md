@@ -37,4 +37,5 @@ Implementation:
 
 ## Related
 
+- [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md) - if landed first, update `clippy` in `just/gate.just` and `sanitize` in `just/nightly.just`
 - [Invoke verus directly against Nix's prebuilt libvstd and set quest.toml dev_shell](/quest/m1/verus-direct-invocation.md) - supersedes the Verus caching item previously planned here
