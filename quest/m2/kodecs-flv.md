@@ -2,8 +2,10 @@
 
 ## Goal
 
-A sans-IO `kodecs-flv` reads and writes FLV files and bare tag bodies, including
-enhanced RTMP, so RTMP and FLV share one parser without synthesizing a file.
+A proven native Rattle sans-IO `kodecs-flv` reads and writes FLV files and
+bare tag bodies, including enhanced RTMP, behind a thin Rust API shell so RTMP
+and FLV share one parser without synthesizing a file, while crates.io tarballs
+build offline with plain `cargo` and no `snek`.
 
 ## Plan
 
@@ -29,14 +31,33 @@ Decided 2026-12-25 (afk, `/quest-afk` backlog pruning):
   helpful (rejected: blocking the pilot on creating separate `kodecs-aac`/`av1`/`vp9`
   parser crates).
 
+Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
+
+- ✅ Write `kodecs-flv` in native Rattle via `snek` (gated on
+  [kodecs-h265 graduation](/quest/m2/kodecs-h265-rattle.md) for the shared
+  `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs`
+  materialization) with proven `#![total]` / `#![never_panics]` `.rt` modules
+  behind a thin Rust API shell and plain `.rs` materialized in crates.io
+  tarballs (rejected: writing `kodecs-flv` in handwritten Rust first and
+  porting it later).
+
 Scope and design:
 
-- **Pilot container**: smallest `moq-mux` container (~3,121 non-test LOC in
-  `moq-mux/src/container/flv`). Expose raw codec sequence-header bytes on
-  demuxed/muxed FLV tags (so `moq-mux` keeps its own AAC/AV1/VP9 config parsing
-  without extra micro-crates), and use `kodecs-h264` / `kodecs-h265`'s existing
-  public API where helpful without modifying hand-written `kodecs-h265` ahead of
-  [#539](https://github.com/moq-dev/kodecs/issues/539).
+- **Native Rattle container core**: smallest `moq-mux` container (~3,121
+  non-test LOC in `moq-mux/src/container/flv`). Implement FLV file framing,
+  `PreviousTagSize` checks, bare audio/video/script tag bodies, and enhanced
+  RTMP tag parsing/serialization as proven `#![total]` / `#![never_panics]`
+  `.rt` modules (zero `unsafe` in `.rt`; `targets = ["host", "asan", "wasm32",
+  "armv7"]` in `snek.toml`) wrapped by thin Rust API shell modules guarded with
+  per-module `#[forbid(unsafe_code)]` alongside the isolated generated `mir2rs`
+  runtime (unless the runtime lives in a separate crate; document the Rattle
+  MIR-proven vs tested trust boundary in `kodecs-flv/README.md` and `src/lib.rs`).
+  Expose raw codec sequence-header bytes on demuxed/muxed FLV tags (so
+  `moq-mux` keeps its own AAC/AV1/VP9 config parsing without extra
+  micro-crates), and use `kodecs-h264` / `kodecs-h265`'s public APIs where
+  helpful. If `kodecs-rtmp`'s Rattle port has landed, check whether script-tag
+  AMF0 parsing can share `kodecs_rtmp`'s Rattle AMF0 module without creating a
+  heavy crate dependency.
 - **Bare tag bodies + full FLV framing**: expose parsing and writing of bare
   audio/video/script FLV tag bodies directly alongside full FLV file headers and
   `PreviousTagSize` framing. Because `kodecs-rtmp` (`kodecs-rtmp/src/lib.rs:16`)
@@ -58,13 +79,25 @@ Non-goals (stay in `moq`):
 
 Verification and verdict:
 
-- Add unit, property, and demux/mux round-trip tests plus fuzz targets on
-  hostile/truncated bytes (bounded allocations, fail loud on invalid input).
+- Prove `.rt` modules via `snek` on x86-64 Linux, add unit, property, and
+  demux/mux round-trip tests plus fuzz targets on hostile/truncated bytes
+  (bounded allocations, fail loud on invalid input), and verify that unpacking
+  the packed `.crate` archive builds and passes tests offline with plain
+  `cargo` and no `snek`.
 - Run `nix develop --command just ci`, evaluate the draft PR against
   `moq-dev/moq`'s `quest/0.24/kodecs-flv.md` locally via an uncommitted
   `[patch.crates-io]` override, report the real `moq` diff, and pause under PR
   `## Waiting` for a `Maintainer:` keep/revise/drop verdict before merging or
   publishing.
+
+## Hosts
+
+- linux - `just ci` and Rattle proof checks run on Linux
+- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
+
+## Required
+
+- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization
 
 ## Closes
 
@@ -72,5 +105,6 @@ Verification and verdict:
 
 ## Related
 
-- [kodecs-mp4 box core](/quest/m2/kodecs-mp4/box-core.md) - sibling sans-IO container extraction keeping raw codec config bytes
+- [kodecs-mp4 box core](/quest/m2/kodecs-mp4/box-core.md) - sibling native Rattle sans-IO container extraction keeping raw codec config bytes
+- [Port kodecs-rtmp wire layer and session state machines to native Rattle](/quest/m2/rattle-port/kodecs-rtmp.md) - sibling Rattle port sharing FLV tag / AMF0 script-tag concepts
 - [moq-dev/moq#13816](https://github.com/moq-dev/moq/issues/13816) - aligns `moq-dev/moq`'s `quest/0.24/kodecs-flv.md` wait with `[patch.crates-io]` evaluation

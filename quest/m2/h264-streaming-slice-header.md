@@ -16,15 +16,26 @@ tracked upstream in [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/i
 
 Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
 
-- ✅ Validate header-only via a Verus-verified streaming EBSP `BitReader` in
-  `kodecs-h264::Parser` (matching `kodecs-h265` and `kodecs-h264::Decoder`,
-  which validate slice data during decode) rather than keeping full-NAL body
-  emulation validation in `Parser` (rejected: zero-alloc full-NAL SWAR
-  validation, which stays O(payload)).
+- ✅ Validate header-only via a streaming EBSP reader in `kodecs-h264::Parser`
+  (matching `kodecs-h265` and `kodecs-h264::Decoder`, which validate slice data
+  during decode) rather than keeping full-NAL body emulation validation in
+  `Parser` (rejected: zero-alloc full-NAL SWAR validation, which stays
+  O(payload); superseded below from handwritten Verus `bits.rs` to Rattle
+  `rbsp`/`kodecs-h264`).
 - ✅ Leave `kodecs-h265` untouched ahead of
   [#539](https://github.com/moq-dev/kodecs/issues/539) and file the RBSP
   streaming change in [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)
   (rejected: duplicating work in hand-written `kodecs-h265`).
+
+Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
+
+- ✅ Move from `m1` to `m2` and block behind
+  [kodecs-h264's native Rattle port](/quest/m2/rattle-port/kodecs-h264.md) so
+  streaming EBSP slice-header parsing lands once in Rattle's shared `rbsp` /
+  `kodecs-h264` modules (aligning with
+  [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)) rather
+  than building a second handwritten Verus streaming reader in Rust
+  `kodecs-h264/src/syntax/bits.rs`.
 
 Root causes:
 
@@ -43,23 +54,35 @@ Root causes:
 
 Work:
 
-1. Add a Verus-verified zero-allocation streaming EBSP `BitReader` in
-   `kodecs-h264/src/syntax/bits.rs` that strips `00 00 03` emulation-prevention
-   bytes on the fly (rejecting illegal `00 00 00/01/02` and `00 00 03 [>3]`
-   sequences encountered within the header) inside a fast refill loop, touching
-   only the bytes consumed by `SliceHeader::pps_id` / `SliceHeader::parse`.
-2. Switch `Parser::parse_unit` (`kodecs-h264/src/syntax/parser.rs`) to use the
-   streaming EBSP reader for `Slice | SliceIdr | SliceDpa` and skip dead
-   full-payload `unescape()` on `Other` and unsupported partition NALs (keeping
-   the byte-budget checks intact). Update any parser unit tests that assumed
-   `Parser` rejected corrupt emulation bytes past the slice header, documenting
-   the header-only contract alongside `kodecs-h265`.
+1. In the graduated Rattle `rbsp` / `kodecs-h264` parser (if not already landed
+   upstream via [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)),
+   add a proven `#![total]` / `#![never_panics]` zero-allocation streaming EBSP
+   bit reader that strips `00 00 03` emulation-prevention bytes on the fly
+   (rejecting illegal `00 00 00/01/02` and `00 00 03 [>3]` sequences encountered
+   within the header) inside a fast refill loop, touching only the bytes
+   consumed by `SliceHeader::pps_id` / `SliceHeader::parse`.
+2. Switch `Parser::parse_unit` to use the streaming EBSP reader for
+   `Slice | SliceIdr | SliceDpa` and skip dead full-payload `unescape()` on
+   `Other` and unsupported partition NALs (keeping byte-budget checks intact).
+   Update any parser unit tests that assumed `Parser` rejected corrupt emulation
+   bytes past the slice header, documenting the header-only contract alongside
+   `kodecs-h265`.
 3. In `kodecs-vaapi/src/decode.rs`, eliminate the `next_nalu` + `self.parser.next`
    double-framing (`:634, 655`) by framing each NAL once and feeding it directly
    to `Parser::parse_unit` (or `self.parser.next` alone), while keeping the
    no-start-code error guard (`:525`) intact.
-4. Keep Verus proofs passing (`nix develop --command just ci`) and add a
-   benchmark measuring 1080p/4K IDR slice-header parsing before and after.
+4. Prove `.rt` edits via `snek`, keep `nix develop --command just ci` green,
+   and add a benchmark measuring 1080p/4K IDR slice-header parsing before and
+   after.
+
+## Hosts
+
+- linux - `just ci` and Rattle proof checks run on Linux
+- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
+
+## Required
+
+- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - graduates `kodecs-h264` syntax onto shared Rattle `rbsp` first so streaming EBSP lands once in Rattle (aligned with [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290))
 
 ## Related
 

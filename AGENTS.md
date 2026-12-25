@@ -9,6 +9,7 @@ On Windows, which has no Nix, run `just` from Git Bash with the tools the Nightl
 # Rules
 
 - No crate here depends on a MoQ crate or MoQ concept; code that needs one stays in moq-dev/moq. A crate moq-dev/moq publishes that is itself useful without MoQ, such as `kio`, doesn't count.
+- New pure-Rust crates (codecs, containers, and sans-IO protocols) are written in native Rattle via `snek`, with thin Rust shells only where `cfg`, FFI, OS/async glue, or crates.io packaging requires it; published crates.io tarballs must build offline with plain `cargo` and no `snek`. Linux `dlopen`/ioctl driver crates (`kodecs-alsa`, `kodecs-pipewire`, `kodecs-v4l`, `kodecs-vaapi`, `kodecs-nvenc`) stay thin Rust FFI wrappers (using Rattle for pure parser/state cores only where useful).
 - A change spanning both repositories lands here first. Develop it in moq-dev/moq with a `[patch.crates-io]` override that never lands, then bump the published version there.
 - Tests that need a GPU, `vivid`, `vicodec`, or live loopback peers stay `#[ignore = "requires ..."]` (the merge queue runs none) and fail rather than returning early when their prerequisite is missing; when changing FFI, hardware, H.264, or interop code, also run the matching hardware or Nightly recipe from `just --list` when the host has the prerequisite (otherwise note the gap in the PR).
 
@@ -21,7 +22,7 @@ On Windows, which has no Nix, run `just` from Git Bash with the tools the Nightl
 
 # Upstreams & Downstreams
 
-- **Upstreams**: `kixel-ai/rind`, `kixel-ai/klaw`, `kixel-ai/swole`, and `kixel-ai/quest`.
+- **Upstreams**: `kixel-ai/rattle2`, `kixel-ai/rind`, `kixel-ai/klaw`, `kixel-ai/swole`, and `kixel-ai/quest`.
 - **Downstreams**: `moq-dev/moq` (crates.io) and `kixel-ai/kixel.ai` (private).
 
 Quests: before any work, run `quest context` and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.

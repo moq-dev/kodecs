@@ -8,10 +8,10 @@ Non-goals: breaking public API changes (covered by `/quest/m2/kodecs-h264-api-sp
 
 ## Plan
 
-All children except the browser demo land independently in parallel under `m2` with no cross-child blockers; `wasm-browser-demo.md` builds on `wasm32-compile-gate.md`'s Nix target setup.
+All children except the browser demo land independently in parallel under `m2` with no cross-child blockers; `wasm-browser-demo.md` builds on `wasm32-compile-gate.md`'s Nix target setup and waits on the native Rattle ports of `kodecs-h265`, `kodecs-h264`, and `kodecs-opus`.
 
 Shared verification rules for every child:
 
 - Keep public Rust APIs non-breaking (`just semver` green for any crate manifest or source change).
 - Keep `just ci` green (`nix develop --command just ci`) without adding new dependencies to root `Cargo.lock` for isolated demo tooling.
-- Keep `kodecs-h264`'s Verus proof surface and clean-room rules (`AGENTS.md`) intact.
+- Keep `kodecs-h264`'s proof surface (Verus, or Rattle MIR proofs once ported) and clean-room rules (`AGENTS.md`) intact.

@@ -39,7 +39,7 @@ Changes:
 
 - [Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download](/quest/m1/gpu-ffi-dma-and-surface-soundness.md) - also edits `kodecs-vaapi/src/decode.rs` and `kodecs-nvenc/src/decode/state.rs`
 - [Fix NVDEC/NVENC concurrency segfault](/quest/m1/nvenc-nvdec-concurrency-segfault.md) - sibling NVDEC teardown fix in `kodecs-nvenc/src/decode/`
-- [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m1/h264-streaming-slice-header.md) - edits adjacent `kodecs-vaapi/src/decode.rs:634,655`; preserve the Level 6.2 `Parser` budget at `:633`
+- [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m2/h264-streaming-slice-header.md) - edits adjacent `kodecs-vaapi/src/decode.rs:634,655`; preserve the Level 6.2 `Parser` budget at `:633`
 - [Make kodecs-vaapi encode and decode async rings with pooled staging](/quest/m2/hw-async-pipeline/vaapi.md) - adds breaking typed `DecodeErrorKind` and `#[non_exhaustive]` `decode::Config` with configurable `max_size`/`max_level`
 - [Make kodecs-nvenc encode and decode async rings with pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - sibling NVDEC/NVENC async pipeline quest
 - [Replace kodecs-h265 with Rattle](/quest/m2/kodecs-h265-rattle.md) - future H.265 parser replacement

@@ -100,6 +100,7 @@ Implementation steps:
 
 ## Related
 
-- [H.264 streaming slice header](/quest/m1/h264-streaming-slice-header.md) - leaves handwritten `kodecs-h265` untouched ahead of Rattle graduation
+- [H.264 streaming slice header](/quest/m2/h264-streaming-slice-header.md) - leaves handwritten `kodecs-h265` untouched ahead of Rattle graduation
 - [kodecs-h264 API spike](/quest/m2/kodecs-h264-api-spike.md) - keeps `kodecs-h264`'s bit reader separate from `kodecs-h265` graduation
+- [Port pure-Rust codecs and protocols to native Rattle](/quest/m2/rattle-port/README.md) - downstream Rattle ports of `kodecs-h264`, `kodecs-rtmp`, `kodecs-mpegts`, `kodecs-srt`, and `kodecs-opus` plus new Rattle crates (`kodecs-mp4`, `kodecs-flv`) build on this quest's `snek` toolchain
 - [#559](https://github.com/moq-dev/kodecs/issues/559) - H.265 §7.4.3.2.1 PCM coding block size bounds deferred until graduation lands

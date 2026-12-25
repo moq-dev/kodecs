@@ -2,9 +2,12 @@
 
 ## Goal
 
-`kodecs-mp4` provides a zero-copy, depth- and cycle-bounded ISOBMFF box cursor,
-lazy table views, and >4 GiB-capable box writer ported from `kixelated/mp4-atom`
-without `Any`, I/O traits, or unused box families.
+`kodecs-mp4` provides a proven native Rattle zero-copy, depth- and
+cycle-bounded ISOBMFF box cursor, lazy table views, and >4 GiB-capable box
+writer behind a thin Rust API shell (reconciling `kixel-ai/rattle2`'s non-MoQ
+ISOBMFF core with `kixelated/mp4-atom`'s field logic and fixtures) without
+`Any`, I/O traits, or unused box families, while crates.io tarballs build
+offline with plain `cargo` and no `snek`.
 
 Non-goals: exposing a general-purpose public `boxes` module replacing
 `mp4-atom`; duplicating per-codec configuration parsers owned by sibling
@@ -50,23 +53,50 @@ v0.18.0 safety, API, and DX audit):
   padding; retaining all unknown boxes as owned `Vec<u8>`; failing to re-encode
   unknown `stsd` sample entries).
 
+Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
+
+- ✅ Write `kodecs-mp4` in native Rattle via `snek` (gated on
+  [kodecs-h265 graduation](/quest/m2/kodecs-h265-rattle.md) for the shared
+  `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs`
+  materialization), reconciling and graduating the pure non-MoQ ISOBMFF/fMP4
+  modules from `kixel-ai/rattle2` (`moq_mux_core`'s `fmp4.rt`, `edit.rt`,
+  `time.rt`, `whole.rt`, `written.rt`; `mux_init`; `mux_write`; `mux_timing`;
+  `mux_cut`) while keeping MoQ catalog/broadcast crates (`mux_catalog`,
+  `mux_carry`, `mux_order`, `mux_scale`, `mux_sets`, `mux_size`) in
+  `moq-dev/moq` (rejected: writing `kodecs-mp4` in handwritten Rust first and
+  porting it later; converting only `kodecs-flv` to Rattle).
+
 Implementation:
 
-- **Workspace crate, lints, pure error, and licensing**: add `kodecs-mp4` to
-  root `Cargo.toml` (`members` and `default-members`) inheriting workspace
-  `edition`, `license` (`MIT OR Apache-2.0`), `repository`, `rust-version`, and
-  `lints`, preserving upstream copyright and license notices from
-  `kixelated/mp4-atom` v0.18.0. Add a `[[package]]` entry for `kodecs-mp4` with
-  `release = false` in `.release-plz.toml` (not `publish = false` in
-  `Cargo.toml`, per `.release-plz.toml`, since Trusted Publishing cannot create
-  a crate and `publish = false` also blocks the manual first publish). If
-  `/quest/m2/dx-and-demos/docs-and-examples.md`'s `just lint` `llms.txt` check
-  has landed, ensure it also skips `.release-plz.toml` `release = false` crates
-  so unreleased `kodecs-mp4` does not trip `just lint` before `writer.md`
-  publishes it.
-  - Enable `#![forbid(unsafe_code)]`,
-    `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects))]`,
-    and `#[doc(hidden)] pub mod fuzz` (matching `kodecs-mpegts`).
+- **Native Rattle core, workspace crate, safety boundary, and licensing**:
+  implement the box cursor, lazy table views, `wave`/`esds` extractor, and >4 GiB
+  box writer as proven `#![total]` / `#![never_panics]` native Rattle `.rt`
+  modules (zero `unsafe` in `.rt`; starting from and reconciling
+  `rattle2/rattle/moq_mux_core/src/{fmp4,whole,written}.rt` with the audited
+  `mp4-atom` v0.18.0 field rules below, setting `targets = ["host", "asan",
+  "wasm32", "armv7"]` in `snek.toml` so 32-bit `wasm32` builds stay clean),
+  wrapped by thin Rust public API shell modules guarded with per-module
+  `#[forbid(unsafe_code)]` alongside the isolated generated `mir2rs` runtime
+  (unless the runtime lives in a separate crate, matching `kodecs-h265`'s
+  graduated-Rattle trust boundary, with `.rs` materialized in crates.io tarballs
+  so downstream `cargo` builds need no `snek` and no network).
+  - Add `kodecs-mp4` to root `Cargo.toml` (`members` and `default-members`)
+    inheriting workspace `edition`, `license` (`MIT OR Apache-2.0`),
+    `repository`, `rust-version`, and `lints`, preserving upstream copyright
+    and license notices from `kixelated/mp4-atom` v0.18.0. Add a `[[package]]`
+    entry for `kodecs-mp4` with `release = false` in `.release-plz.toml` (not
+    `publish = false` in `Cargo.toml`, per `.release-plz.toml`, since Trusted
+    Publishing cannot create a crate and `publish = false` also blocks the
+    manual first publish). If
+    `/quest/m2/dx-and-demos/docs-and-examples.md`'s `just lint` `llms.txt` check
+    has landed, ensure it also skips `.release-plz.toml` `release = false`
+    crates so unreleased `kodecs-mp4` does not trip `just lint` before
+    `writer.md` publishes it.
+  - Keep the handwritten Rust wrapper files free of `unsafe` and panicking
+    indexing/arithmetic
+    (`#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects))]`),
+    isolate the generated `mir2rs` runtime module, and expose
+    `#[doc(hidden)] pub mod fuzz` (matching `kodecs-mpegts`).
   - Provide a pure sans-IO `Error` deriving `Debug, Clone, PartialEq, Eq` with
     handwritten `fmt::Display` + `std::error::Error` (no `thiserror` proc-macro,
     no `std::io::Error`, no dead variants, formatting `FourCC` in `TooLarge` /
@@ -153,17 +183,27 @@ Implementation:
   codec-agnostic visual/audio metadata accessors (dimensions, `colr`, `pasp`,
   `spatial`, sample rate/channels, raw codec config bytes) so downstream callers
   avoid duplicating multi-codec `match` arms.
-- **Verification**: port `kixelated/mp4-atom` fixtures, add
-  `decode -> encode -> decode` round-trip idempotence property tests over the
-  kept box set plus preserved unknown `stsd` entries and `st3d`/`sv3d` children,
-  add regression tests for every audited `mp4-atom` bug above (nested `esds`
-  `0x03`/`0x04` stack attack, QuickTime sound v2, `trun` flag conflict,
-  unknown `FullBox` versions, `colr` `nclx` flag bit, `stsz` zero-size
-  sentinel, `iso639`/interior-NUL, non-zero interior trailing bytes, unknown
-  `stsd` sample-entry round-trip), add >4 GiB extended-size header/layout tests
-  safe on 32-bit `usize`, and register hostile-input fuzz targets (ported from
-  `moq-mux`'s `fmp4/metadata.rs` attack vectors) in `.github/workflows/fuzz.yml`
-  with `tests/fuzz.rs` replay.
+- **Verification**: prove the `.rt` modules via `snek` on x86-64 Linux, verify
+  `cargo package` builds offline with plain `cargo` and no `snek`, port
+  `kixelated/mp4-atom` fixtures, add `decode -> encode -> decode` round-trip
+  idempotence property tests over the kept box set plus preserved unknown
+  `stsd` entries and `st3d`/`sv3d` children, add regression tests for every
+  audited `mp4-atom` bug above (nested `esds` `0x03`/`0x04` stack attack,
+  QuickTime sound v2, `trun` flag conflict, unknown `FullBox` versions, `colr`
+  `nclx` flag bit, `stsz` zero-size sentinel, `iso639`/interior-NUL, non-zero
+  interior trailing bytes, unknown `stsd` sample-entry round-trip), add >4 GiB
+  extended-size header/layout tests safe on 32-bit `usize`, and register
+  hostile-input fuzz targets (ported from `moq-mux`'s `fmp4/metadata.rs` attack
+  vectors) in `.github/workflows/fuzz.yml` with `tests/fuzz.rs` replay.
+
+## Hosts
+
+- linux - `just ci` and Rattle proof checks run on Linux
+- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
+
+## Required
+
+- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization in `flake.nix`, `justfile`, `quest.toml`, and workflows
 
 ## Related
 

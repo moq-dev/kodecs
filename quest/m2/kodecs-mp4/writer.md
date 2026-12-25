@@ -38,23 +38,30 @@ v0.18.0 safety, API, and DX audit):
 
 Implementation and evaluation:
 
-- **Regular MP4 writer**: extract pure regular MP4 recording writing, both
+- **Regular MP4 writer**: implement pure regular MP4 recording writing, both
   chapter representations (Nero `chpl` box in `moov` and the QuickTime chapter
   text track referenced via `tref`/`chap`, which AVFoundation reads and repair
-  validates), and unfinished-recording repair from `moq-dev/moq`'s
-  `rs/moq-mux/src/container/mp4.rs` and `rs/moq-mux/src/container/mp4/import.rs`
-  (~2,980 non-test LOC minus MoQ adapters) into `kodecs-mp4::mp4::Writer`.
+  validates), and unfinished-recording repair as proven `#![total]` /
+  `#![never_panics]` native Rattle `.rt` modules behind `kodecs-mp4`'s thin
+  Rust shell (extracting the semantics from `moq-dev/moq`'s
+  `rs/moq-mux/src/container/mp4.rs` and `rs/moq-mux/src/container/mp4/import.rs`,
+  ~2,980 non-test LOC minus MoQ adapters, into `kodecs-mp4::mp4::Writer`).
   Exercise `box-core`'s >4 GiB extended-size box headers and streaming `mdat`
   layout so large recordings never buffer whole files or overflow 32-bit box
   sizes.
-- **Writer verification**: add unit and property tests covering both chapter
-  representations (`chpl` and `tref`/`chap` text track), unfinished-recording
-  repair, `co64` chunk offsets, and >4 GiB layout/header transitions,
-  round-tripping recorded outputs through `mp4::Index`.
+- **Writer verification**: prove the `.rt` modules via `snek` on x86-64 Linux,
+  add unit and property tests covering both chapter representations (`chpl` and
+  `tref`/`chap` text track), unfinished-recording repair, `co64` chunk offsets,
+  and >4 GiB layout/header transitions, round-tripping recorded outputs through
+  `mp4::Index`, and verify the packed `.crate` archive builds and passes tests
+  offline with plain `cargo` and no `snek`.
 - **Cold-start docs, examples, and crates.io/`docs.rs` polish**:
-  - Put crate-level rustdoc in `kodecs-mp4/src/lib.rs` (`//!`) with one plain
-    doc line on every public export and zero `ignore` doc blocks (passing
-    `RUSTDOCFLAGS="-D warnings" cargo doc` and `just lint`).
+  - Put crate-level rustdoc in `kodecs-mp4/src/lib.rs` (`//!`)—explicitly
+    stating what Rattle proves about MIR (64-bit `core`/`alloc`) versus what is
+    tested only (`mir2rs`, its isolated generated runtime, thin Rust shell, and
+    fuzz/differential suites)—with one plain doc line on every public export and
+    zero `ignore` doc blocks (passing `RUSTDOCFLAGS="-D warnings" cargo doc` and
+    `just lint`).
   - Write a clean GitHub/crates.io `kodecs-mp4/README.md` covering positioning,
     explicit non-goals (private boxes, raw codec config bytes, sans-IO),
     quick-start snippets (`fmp4::Demux`, `fmp4::Mux`, `mp4::Index`,
@@ -72,8 +79,10 @@ Implementation and evaluation:
     `authors`, `exclude` pruning local `clippy.toml` and non-library files;
     omit `[package.metadata.docs.rs]` unless default-off feature gates need
     `doc_cfg`, never setting `all-features = true` so `fuzz` stays off
-    `docs.rs`). Verify `cargo sort --workspace --check` and
-    `cargo package -p kodecs-mp4 --list --allow-dirty`.
+    `docs.rs`). Verify `cargo sort --workspace --check`,
+    `cargo package -p kodecs-mp4 --list --allow-dirty`, and that unpacking the
+    materialized `.crate` builds and passes tests offline with plain `cargo`
+    and no `snek`.
 - **Downstream `[patch.crates-io]` keep/drop evaluation**: run `moq-dev/moq`'s
   evaluation (`quest/0.24/kodecs-mp4.md`) via an uncommitted local
   `[patch.crates-io]` / path override:
@@ -103,6 +112,11 @@ Implementation and evaluation:
   `wasm32-unknown-unknown` check (if
   `/quest/m2/dx-and-demos/wasm32-compile-gate.md` has landed). On a drop
   verdict, stop before publishing and report findings.
+
+## Hosts
+
+- linux - `just ci` and Rattle proof checks run on Linux
+- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 

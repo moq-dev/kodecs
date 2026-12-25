@@ -18,6 +18,13 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
   [moq-dev/moq#13808](https://github.com/moq-dev/moq/issues/13808) (rejected:
   internal deserializer rewrite only).
 
+Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
+
+- ✅ Block behind [kodecs-rtmp's native Rattle port](/quest/m2/rattle-port/kodecs-rtmp.md)
+  so the direct-indexed `ChunkDeserializer` rewrite and zero-copy vectored TX
+  shell land directly on the graduated native Rattle crate rather than
+  rewriting handwritten Rust right before porting it.
+
 Measured baseline on Neoverse-V3 (`swole bench -p kodecs-rtmp`):
 
 - `rtmp_chunks[ids_1/chunk_128/65536]`: **48.89 µs** (1.34 GB/s) vs `chunk_4096/65536` **3.683 µs** (**13.3× slower**); `chunk_128/4096`: **3.530 µs** vs `chunk_4096/4096` **322.3 ns** (**11.0× slower**).
@@ -38,7 +45,9 @@ Root causes:
 4. `kodecs-rtmp/src/io.rs:230` (`ChunkSerializer::serialize_into`) copies the
    full video `Bytes` payload into `self.outgoing: BytesMut` for every viewer.
 
-Work:
+Work (building on the graduated Rattle `kodecs-rtmp` crate — fast chunk
+deserialization in proven `.rt` modules and vectored `Bytes`/`IoSlice` framing
+in the thin Rust `Io` shell):
 
 - **Deserializer**: Collapse `previous_headers` and `assemblies` into a single
   direct-indexed `[Option<CsidSlot>; 64]` fast table (with compact overflow map
@@ -58,7 +67,17 @@ Work:
   the `Bytes` handle instead of copying frame bytes per viewer.
 - Preserve `replies` backpressure semantics (`wants_read()` blocks until reply
   bytes are drained) and all `klaw` / fuzz / `assert_bounded` invariants.
-- Verify with `just ci`, `klaw` models, and before/after `swole bench -p kodecs-rtmp`.
+- Verify with `snek` proofs, `just ci`, `klaw` models, and before/after
+  `swole bench -p kodecs-rtmp`.
+
+## Hosts
+
+- linux - `just ci` and Rattle proof checks run on Linux
+- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
+
+## Required
+
+- [Port kodecs-rtmp wire layer and session state machines to native Rattle](/quest/m2/rattle-port/kodecs-rtmp.md) - graduates `rattle/kodecs_rtmp_wire` and ports `kodecs-rtmp` to native Rattle first so the fast chunk deserializer and vectored TX rewrite happen once in Rattle
 
 ## Related
 

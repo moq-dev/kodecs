@@ -21,11 +21,20 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
   shows no BD-rate regression (rejected: staying strictly bit-identical to
   current `main` and keeping the discarded full-resolution complexity pass).
 
+Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
+
+- ✅ Move from `m1` to `m2` and block behind
+  [kodecs-h264's native Rattle port](/quest/m2/rattle-port/kodecs-h264.md) so
+  half-pel plane caching, complexity ME reuse, the 64-bit `BitWriter`, and
+  zero-copy aligned input land once in Rattle (and its thin Rust shell) instead
+  of being written twice.
+
 Measured single-thread baseline on Neoverse-V3 (`just compression speed camera-1080p 1`):
 24.8 ms mean (35.2 ms max, 33.2 ms IDR) at 3000k; 30.0 ms mean (45.9 ms max,
 43.0 ms IDR) at 6000k.
 
-Work:
+Work (implemented in the graduated Rattle encoder modules and thin Rust shell;
+paths below name the pre-port Rust counterparts):
 
 1. **Half-pel reference plane cache** (`kodecs-h264/src/encode/mod.rs`,
    `kodecs-h264/src/encode/macroblock/inter.rs`):
@@ -43,18 +52,29 @@ Work:
      complexity if it improves speed without hurting rate-control accuracy or
      BD-rate). Verify 1..N thread byte-identity and check PSNR/SSIM/VMAF BD-rate
      with `just compression` across all sources.
-3. **64-bit `BitWriter` & word-wise `escape()`** (`kodecs-h264/src/syntax/write.rs`,
+3. **64-bit `BitWriter` & word-wise `escape()`** (in the graduated Rattle
+   encoder/bitstream modules, formerly `kodecs-h264/src/syntax/write.rs` and
    `kodecs-h264/src/syntax/bits.rs`):
-   - Replace `BitWriter`'s 1-bit-per-iteration `Vec<u8>` loop and byte-by-byte
+   - Replace `BitWriter`'s 1-bit-per-iteration loop and byte-by-byte
      `append()` with a `u64` bit accumulator flushing whole words, and pre-size
-     + word-scan `escape()` (keeping its Verus spec intact).
+     + word-scan `escape()` (keeping Rattle MIR proofs intact).
 4. **Zero-copy aligned input** (`kodecs-h264/src/encode/mod.rs`):
    - Borrow `frame: [PlaneRef<'_>; 3]` directly in `Encoder::encode` when plane
      dimensions are already multiples of 16 (and stride fits), falling back to
      the padded `self.src` copy only for unaligned edge dimensions.
 
-Verify with `just ci`, byte-identity across 1/2/4/8 threads, `just compression`
-BD-rate table comparison, and before/after `just compression speed camera-1080p 1,8,16`.
+Verify with `snek` proofs, `just ci`, byte-identity across 1/2/4/8 threads,
+`just compression` BD-rate table comparison, and before/after
+`just compression speed camera-1080p 1,8,16`.
+
+## Hosts
+
+- linux - `just ci`, `just compression`, and Rattle proof checks run on Linux
+- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
+
+## Required
+
+- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - ports `kodecs-h264`'s encoder and bitstream writer to native Rattle first so these speed optimizations land once directly in Rattle
 
 ## Related
 

@@ -35,7 +35,7 @@ Implementation:
 
 ## Related
 
-- [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m1/h264-streaming-slice-header.md) - also edits `kodecs-h264/src/syntax/bits.rs`
-- [Cache half-pel reference planes, reuse complexity ME, and use a 64-bit BitWriter in kodecs-h264](/quest/m1/kodecs-h264-encoder-speed.md) - also edits `kodecs-h264/src/syntax/bits.rs`
+- [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m2/h264-streaming-slice-header.md) - also edits `kodecs-h264/src/syntax/bits.rs`
+- [Cache half-pel reference planes, reuse complexity ME, and use a 64-bit BitWriter in kodecs-h264](/quest/m2/kodecs-h264-encoder-speed.md) - also edits `kodecs-h264/src/syntax/bits.rs`
 - [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](/quest/m2/ingest-error-taxonomy.md) - also edits `kodecs-mpegts/src/error.rs`
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - drops `kodecs-h265`'s remaining `kodecs-h264` dependency

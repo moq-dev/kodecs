@@ -24,6 +24,13 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
   `try_into_mut()` copy-on-share model; a single flat ring that eagerly allocates
   the full flow window on a far-ahead sequence number).
 
+Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
+
+- ✅ Move from `m1` to `m2` and block behind
+  [kodecs-srt's native Rattle port](/quest/m2/rattle-port/kodecs-srt.md) so the
+  paged O(1) receive ring and fused TX encryption land directly on the Rattle
+  protocol core and its thin Rust crypto shell rather than being written twice.
+
 Measured baseline on Neoverse-V3 (`swole bench -p kodecs-srt --bench connection`,
 240 × 1,316 B):
 
@@ -47,7 +54,9 @@ Root causes:
    clones `DataPacket` into `Output`'s queue → `apply_in_place` alloc+copy →
    `packet.serialize(buf)` copy into `poll_transmit`'s buffer (`connection/mod.rs:345`).
 
-Work:
+Work (building on the graduated Rattle `kodecs-srt` crate — paged O(1) receive
+ring in proven `.rt` `ReceiveBuffer` and fused serialization + AES-CTR
+encryption across the thin Rust crypto/transmit shell):
 
 - Replace `ReceiveBuffer.received` with a **two-level paged sequence-indexed
   ring** (fixed-size lazily allocated pages of e.g. 64 `Option<DataPacket>`
@@ -67,12 +76,18 @@ Work:
   `DataPacket`), eliminating shared-`Bytes` allocs and redundant TX copies.
 - On RX, copy/decrypt incoming datagrams in a single pass into a pooled receive
   slab (avoiding `Bytes::try_into_mut()` fallback copies and minor page faults).
-- Verify with `just ci`, existing `klaw` SRT state-machine models, fuzz targets,
-  and before/after `swole bench -p kodecs-srt --bench connection`.
+- Verify with `snek` proofs, `just ci`, existing `klaw` SRT state-machine
+  models, fuzz targets, and before/after `swole bench -p kodecs-srt --bench connection`.
+
+## Hosts
+
+- linux - `just ci` and Rattle proof checks run on Linux
+- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 
 - [Demand-driven kodecs-srt sender with bounded bursts and vanished-peer check](/quest/m1/kodecs-srt-sender-redesign.md) - rewrites `Connection::poll_transmit`, `SendBuffer::send_packet`, and `Output` first so fused TX encryption builds directly on control-only `Output` (decided 2026-12-25, afk, `/quest-afk`)
+- [Port kodecs-srt wire framing, ARQ, TSBPD, and connection state machines to native Rattle](/quest/m2/rattle-port/kodecs-srt.md) - ports `kodecs-srt`'s `ReceiveBuffer` and `poll_transmit` core to native Rattle first so the paged O(1) ring and fused TX encryption land directly on the Rattle implementation
 
 ## Related
 

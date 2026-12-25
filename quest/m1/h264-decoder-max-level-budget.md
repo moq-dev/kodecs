@@ -40,4 +40,4 @@ Implementation:
 ## Related
 
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - orthogonal breaking `kodecs-h264` API spike
-- [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m1/h264-streaming-slice-header.md) - orthogonal slice-header streaming work
+- [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m2/h264-streaming-slice-header.md) - orthogonal slice-header streaming work

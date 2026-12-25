@@ -45,6 +45,6 @@ Architecture:
 
 ## Related
 
-- [Replace kodecs-srt receive VecDeque with an O(1) ring and fuse TX encryption](/quest/m1/kodecs-srt-zero-copy-ring.md) - complementary `poll_transmit` TX encryption fusion and O(1) receive ring
+- [Replace kodecs-srt receive VecDeque with an O(1) ring and fuse TX encryption](/quest/m2/kodecs-srt-zero-copy-ring.md) - complementary `poll_transmit` TX encryption fusion and O(1) receive ring
 - [#530](https://github.com/moq-dev/kodecs/issues/530) - separate listener ignored-caller clock issue
 - [moq-dev/moq#13033](https://github.com/moq-dev/moq/issues/13033) - downstream `moq-srt` GSO batching waiting on `#448`

@@ -3,18 +3,20 @@
 ## Goal
 
 `kodecs-mp4` resolves MP4/fMP4 sample tables, edit lists, and seekable
-`mp4::Index` sample entries directly from borrowed boxes with linear-in-file
-memory bounds and no MoQ types.
+`mp4::Index` sample entries directly from borrowed boxes in proven native
+Rattle `.rt` modules with linear-in-file memory bounds and no MoQ types.
 
 Non-goals: MoQ broadcast or catalog adapters; streaming fMP4 fragment demuxing
 or muxing; regular MP4 file writing.
 
 ## Plan
 
-Extract and clean up pure timing and indexing logic from `moq-dev/moq`'s
-`rs/moq-mux/src/container/mp4/index.rs` (~1,224 non-test LOC),
-`rs/moq-mux/src/container/fmp4/edit.rs` (~156 non-test LOC), and
-`rs/moq-mux/src/container/fmp4/sample.rs` (~216 non-test LOC) into `kodecs-mp4`:
+Implement the pure timing, edit-list, and indexing logic as proven `#![total]` /
+`#![never_panics]` native Rattle `.rt` modules behind `kodecs-mp4`'s thin Rust
+shell, reconciling `kixel-ai/rattle2`'s `rattle/moq_mux_core/src/{edit,time}.rt`
+with `moq-dev/moq`'s `rs/moq-mux/src/container/mp4/index.rs` (~1,224 non-test
+LOC), `rs/moq-mux/src/container/fmp4/edit.rs` (~156 non-test LOC), and
+`rs/moq-mux/src/container/fmp4/sample.rs` (~216 non-test LOC):
 
 - **Remove MoQ coupling**: replace `hang` and `moq_net` types
   (`mp4/index.rs:8,49`, `isobmff.rs:11-54`) with plain `kodecs-mp4` track,
@@ -33,13 +35,19 @@ Extract and clean up pure timing and indexing logic from `moq-dev/moq`'s
 - **Edit-list semantics**: preserve leading empty edits, pre-start keyframe
   lead-in cap, and B-frame tail preservation across `mp4::Index` and the shared
   `fmp4` edit/sample helpers.
-- **Verification**: add property tests over randomized sample tables and edit
-  lists, differential tests comparing resolved sample entries and errors
-  against `moq-mux`'s existing MP4 fixtures (`faststart.mp4`, etc.), and an
-  `mp4_index` hostile-table fuzz target registered in `.github/workflows/fuzz.yml`
-  with `tests/fuzz.rs` replay (covering `TooManyFileSamples`,
-  `SampleOutsideMedia`, `co64`/32-bit overflow arithmetic, and adversarial
-  `stsc`/`stts`/`ctts`/`elst` tables).
+- **Verification**: prove the new `.rt` modules via `snek` on x86-64 Linux,
+  add property tests over randomized sample tables and edit lists, differential
+  tests comparing resolved sample entries and errors against `moq-mux`'s
+  existing MP4 fixtures (`faststart.mp4`, etc.), and an `mp4_index`
+  hostile-table fuzz target registered in `.github/workflows/fuzz.yml` with
+  `tests/fuzz.rs` replay (covering `TooManyFileSamples`, `SampleOutsideMedia`,
+  `co64`/32-bit overflow arithmetic, and adversarial `stsc`/`stts`/`ctts`/`elst`
+  tables).
+
+## Hosts
+
+- linux - `just ci` and Rattle proof checks run on Linux
+- x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
 ## Required
 

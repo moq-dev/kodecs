@@ -12,6 +12,10 @@ Decided 2026-12-25 (maintainer, `/quest-plan` — delegated):
 
 - ✅ Build a self-contained static browser demo under `demo/` with an isolated Cargo `[workspace]` (`demo/wasm/Cargo.toml`) targeting Cloudflare Pages, verified by a headless Chromium smoke test, while dropping standalone npm package publishing from `kodecs` (rejected: adding `wasm-bindgen` to root `Cargo.toml`; publishing `@moq/kodecs-*` npm packages prematurely alongside `moq-dev/moq`'s `0.24` WASM plan).
 
+Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
+
+- ✅ Block behind the native Rattle ports of `kodecs-h265`, `kodecs-h264`, and `kodecs-opus` so the browser demo showcases and measures the graduated Rattle codecs (and re-evaluate `snek js` / `mir2wasmgc` alongside `mir2rs` `wasm32` + `wasm-bindgen` once those ports land).
+
 Implementation:
 
 1. **Isolated WASM wrapper crate (`demo/wasm/`)**:
@@ -42,6 +46,9 @@ Implementation:
 ## Required
 
 - [Gate wasm32-unknown-unknown compilation for pure-Rust codecs](/quest/m2/dx-and-demos/wasm32-compile-gate.md) - provides the `wasm32-unknown-unknown` target in `flake.nix` and keeps core crates WASM-clean
+- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - builds the demo against the graduated Rattle `kodecs-h265` API
+- [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - builds the demo against the graduated Rattle `kodecs-h264` codec
+- [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus.md) - builds the demo against the graduated Rattle `kodecs-opus` codec
 
 ## Related
 
