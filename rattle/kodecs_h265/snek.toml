@@ -28,6 +28,7 @@ exports = [
   "kodecs_h265::vps::impl-Vps::parse",
   "kodecs_h265::sps::impl-Sps::parse",
   "kodecs_h265::sps::impl-Sps::parse_without_vui",
+  "kodecs_h265::sps::impl-Sps::peek_id",
   "kodecs_h265::sps::impl-Sps::visible_rectangle",
   "kodecs_h265::sps::impl-Sps::max_dpb_size",
   "kodecs_h265::slice::impl-SliceHeader::inherit",

@@ -33,7 +33,7 @@ Settled (2026-12-26, maintainer, `/quest-import` of
 
 - ✅ Plan `kodecs-aec` as a native-Rattle epic in `m2` split into four quests
   (`core-resampler-and-limiter`, `aec3-and-delay`, `ns-and-agc2`, and `eval`)
-  gated on [kodecs-h265 graduation](/quest/m2/kodecs-h265-rattle.md), targeting
+  gated on the shared `snek` toolchain, targeting
   `mir2rs` native + `wasm32 +simd128` and holding `release = false` in
   `.release-plz.toml` until `moq-dev/moq` evaluation passes (rejected: bounded
   pilot quest deferring NS/AGC2; leaving `#582` untracked until `kodecs-aac`
@@ -70,10 +70,6 @@ Shared rules for every quest in this epic:
 
 - linux - `just ci`, `kodecs-aec-harness`, and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
-
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization
 
 ## Related
 

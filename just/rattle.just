@@ -10,6 +10,17 @@ rattle-check:
 	fi
 	snek fetch
 
+[doc("Refresh the MIR hashes and interpreter answers after editing Rattle on x86-64 Linux.")]
+rattle-prove:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	if [[ $(uname -sm) != "Linux x86_64" ]]; then
+		echo "rattle-prove requires x86-64 Linux" >&2
+		exit 1
+	fi
+	snek toolchain
+	snek prove --write
+
 # Materialization is temporary. Only Cargo's release archive keeps the generated Rust.
 [doc("Pack and test the standalone H.265 crate offline, without snek.")]
 rattle-package:

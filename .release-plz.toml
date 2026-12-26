@@ -16,3 +16,8 @@ git_tag_name = "{{ package }}-v{{ version }}"
 # `<package>-v<version>` (release-plz tags only what it publishes, and `just semver` fails
 # every breaking change without the tag), adds its crates.io trusted publisher (repository
 # moq-dev/kodecs, workflow release.yml, environment publish), then deletes its entry.
+
+# Only H.265 stages verified, untracked generated Rust for cargo publish.
+[[package]]
+name = "kodecs-h265"
+publish_allow_dirty = true

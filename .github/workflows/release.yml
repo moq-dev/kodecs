@@ -29,8 +29,12 @@ jobs:
         with:
           extra_nix_config: |
             accept-flake-config = true
-      # snek checks for public objects first and proves before any create-only PUT.
-      - name: Prove and upload missing MIR
+      # Prove before any create-only PUT. This job has the only MIR write credentials.
+      - name: Prove MIR
+        run: |
+          nix develop .#release --command snek toolchain
+          nix develop .#release --command snek prove --check
+      - name: Upload missing MIR
         run: nix develop .#release --command snek upload
         env:
           SNEK_R2_ENDPOINT: ${{ secrets.SNEK_R2_ENDPOINT }}

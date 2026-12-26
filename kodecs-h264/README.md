@@ -107,7 +107,7 @@ is progressive 8-bit 4:2:0 within its level.
   5.8 on 8.
 
 `Decoder` and `Encoder` sit behind the default `decode` and `encode` features;
-`default-features = false` leaves the syntax alone, as `kodecs-h265` takes it.
+`default-features = false` leaves the syntax alone, as `kodecs-mpegts` takes it.
 
 The parsers refuse malformed input, frames larger than their level allows, slice
 groups, data partitions B and C, and the SVC and MVC extensions with an `Error`.

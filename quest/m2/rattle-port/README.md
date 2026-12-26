@@ -27,7 +27,7 @@ Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 - ✅ Mandate native Rattle for new pure-Rust crates in `AGENTS.md` and convert
   `kodecs-mp4` ([#540](https://github.com/moq-dev/kodecs/issues/540)) and
   `kodecs-flv` ([#542](https://github.com/moq-dev/kodecs/issues/542)) to native
-  Rattle gated on `kodecs-h265-rattle.md`'s `snek` toolchain (rejected: leaving
+  Rattle using the graduated `snek` toolchain (rejected: leaving
   `kodecs-mp4` or both containers in handwritten Rust).
 - ✅ Scope "port all crates to Rattle" to all six pure-Rust codec/protocol
   crates (`kodecs-h265`, `kodecs-h264`, `kodecs-rtmp`, `kodecs-mpegts`,
@@ -47,7 +47,7 @@ Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
   unblocked (rejected: blocking `kodecs-srt-sender-redesign`; global freeze on
   Linux FFI work; leaving existing-crate big features unblocked).
 - ✅ Track all remaining pure-Rust crate ports as real quests in this epic
-  (gated on `kodecs-h265-rattle.md` for `snek`; `kodecs-opus`'s wait on
+  (using the graduated `snek` toolchain; `kodecs-opus`'s wait on
   [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352)'s
   float-DSP spike cleared in `kixel-ai/rattle2` `bbcd7c6a1`) so blocked feature
   quests link via real `## Required` dependencies (rejected: gating blocked

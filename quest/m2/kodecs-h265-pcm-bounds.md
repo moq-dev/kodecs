@@ -25,16 +25,15 @@ Decided 2026-12-25 (`/quest-import` triage of
 The parser reads `log2_min_pcm_luma_coding_block_size_minus3` and
 `log2_diff_max_min_pcm_luma_coding_block_size` with `read_ue_max(2)` each and
 never compares them with the `MinCbLog2SizeY` / `CtbLog2SizeY` it already
-computed (`kodecs-h265/src/sps.rs:642-643` and `:579-580`; the port at
-`rattle/kodecs_h265/src/sps.rt:196-197` in `rattle2` matches).
-`kodecs-vaapi/src/decode/h265.rs:789-790` passes the sizes on to the driver.
+computed (`rattle/kodecs_h265/src/sps.rt:196-197` in this repository).
+`kodecs-vaapi/src/decode/h265.rs` passes the sizes on to the driver.
 
 1. In the graduated SPS parser, reject out-of-range sizes with the existing
    invalid-field error right after reading them. Keep the `min(.., 5)` on the
    lower bound: comparing against `MinCbLog2SizeY` alone would reject every
    legal PCM stream with 64×64 minimum coding blocks.
 2. State the bounds as a Rattle postcondition of a successful parse.
-3. Extend the SPS tests (`kodecs-h265/src/tests.rs:481` today) with a minimum
+3. Extend the SPS tests (`rattle/kodecs_h265/src/tests.rs`) with a minimum
    below and above its range, a maximum above its range, and the legal
    `MinCbLog2SizeY = 6`, `Log2MinIpcmCbSizeY = Log2MaxIpcmCbSizeY = 5`.
 4. Verify with `nix develop --command just ci` and `just reference`.

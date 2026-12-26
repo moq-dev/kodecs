@@ -180,12 +180,36 @@ mod vectors {
 	];
 }
 
+#[test]
+fn framing_and_parser_budgets_are_independent() {
+	let bytes = vectors::SPS;
+	let limit = bytes.len();
+	assert!(matches!(Nalu::new(bytes, limit - 1), Err(ParseError::Budget)));
+	let nalu = Nalu::new(bytes, limit).unwrap();
+	let mut parser = Parser::new(limit);
+	let id = parser.parse_sps(&nalu).unwrap();
+	let larger = [bytes, &[0xff]].concat();
+	let other = Nalu::new(&larger, larger.len()).unwrap();
+	assert_eq!(parser.parse_sps(&other), Err(ParseError::Budget));
+	assert_eq!(parser.sps(id), Some(Sps::parse(&nalu).unwrap()));
+
+	let stream = [&[0, 0, 1][..], bytes, &[0, 0, 1], vectors::PPS].concat();
+	let mut units = Units::new(&stream);
+	assert!(matches!(units.next(limit - 1), Err(ParseError::Budget)));
+	assert!(units.next(limit).unwrap().is_none());
+	let mut units = Units::new(&stream);
+	assert_eq!(units.next(limit).unwrap().unwrap().data(), bytes);
+	assert_eq!(units.next(limit).unwrap().unwrap().data(), vectors::PPS);
+	assert!(units.next(limit).unwrap().is_none());
+}
+
 /// Every vector parses to its trailing bits, and without its VUI to the same fields before it.
 #[test]
 fn vectors_parse() {
 	for nal in vectors::SPSES {
 		let sps = sps_from(nal).unwrap();
 		let head = head_from(nal).unwrap();
+		assert_eq!(Sps::peek_id(&nal[2..]), Ok(sps.seq_parameter_set_id));
 		assert_eq!(head.profile_tier_level, sps.profile_tier_level);
 		assert_eq!(head.seq_parameter_set_id, sps.seq_parameter_set_id);
 		assert_eq!(head.clone().visible_rectangle(), sps.visible_rectangle());
@@ -201,6 +225,7 @@ fn vectors_parse() {
 	parser.parse_vps(&Nalu::new(vectors::VPS, MAX_BYTES).unwrap()).unwrap();
 	parser.parse_sps(&Nalu::new(vectors::SPS, MAX_BYTES).unwrap()).unwrap();
 	let id = parser.parse_pps(&Nalu::new(vectors::PPS, MAX_BYTES).unwrap()).unwrap();
+	assert_eq!(Pps::peek_id(&vectors::PPS[2..]), Ok(id));
 	let pps = parser.pps(id).unwrap();
 	assert_eq!(
 		parser.sps(pps.seq_parameter_set_id).unwrap().pic_width_in_luma_samples,

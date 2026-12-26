@@ -635,8 +635,8 @@ impl Sps {
         Ok(sps)
     }
 
-    /// The id of a set that may be wrong after it.
-    pub(crate) fn peek_id(payload: &[u8]) -> Result<u8, ParseError> {
+    /// Reads the id from the escaped SPS payload without validating the rest of the SPS.
+    pub fn peek_id(payload: &[u8]) -> Result<u8, ParseError> {
         let (payload, _) = unescape(payload);
         let mut r = BitReader::new(&payload)?;
         r.skip(4)?;

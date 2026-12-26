@@ -13,15 +13,16 @@ graduated parser's zero-drift surface beyond this focused fix.
 
 ## Plan
 
-Verified defect (present in `kodecs-h265/src/parser.rs` today and carried into
+Verified defect (present in `rattle/kodecs_h265/src/parser.rt` today and carried into
 graduation unless fixed after the swap):
 
-- **Location**: `kodecs-h265/src/parser.rs:123-139` (`Parser::current_pps`,
-  specifically lines `:134-136`):
+- **Location**: `rattle/kodecs_h265/src/parser.rt:166-184` (`Parser::refresh`,
+  specifically the error arm that removes the stored PPS):
   ```rust
-  let (pps, _) = self.read_pps(&payload).inspect_err(|_| {
-      self.active_ppses.remove(&pps_id);
-  })?;
+  Err(error) => {
+      self.pps.remove(&id);
+      Err(error)
+  }
   ```
 - **State sequence**:
   1. Parse `SPS_A` (`sps_id = 0`) and `PPS 0` (referencing `sps_id = 0`, valid
@@ -41,14 +42,14 @@ graduation unless fixed after the swap):
 Implementation steps:
 
 1. In the graduated `kodecs-h265` parser's `Parser::current_pps`, remove the
-   `.inspect_err(|_| { self.active_ppses.remove(&pps_id); })` eviction so a
+   `self.pps.remove(&id)` eviction so a
    reparse error returns `Err` while leaving the stored PPS syntax intact in
    `self.active_ppses` for lazy reparse once a compatible SPS returns. Keep
-   `Parser::get_pps`'s existing lazy contract and
+   `Parser::pps`'s existing lazy contract and
    `a_failed_parameter_set_replaces_its_id` unchanged.
 2. Add a unit test in `kodecs-h265`: parse `SPS_A` + `PPS 0` -> switch to
-   incompatible `SPS_B` + verify `parse_slice_header` fails -> restore `SPS_A`
-   without resending `PPS 0` -> verify `parse_slice_header` referencing `PPS 0`
+   incompatible `SPS_B` + verify `parse_slice` fails -> restore `SPS_A`
+   without resending `PPS 0` -> verify `parse_slice` referencing `PPS 0`
    succeeds again.
 3. Verify with `nix develop --command just ci` and `just reference`.
 

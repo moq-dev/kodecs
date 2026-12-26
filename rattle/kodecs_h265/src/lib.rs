@@ -2,6 +2,22 @@
 //!
 //! The Rattle MIR is proven for 64-bit `core` and `alloc`. `mir2rs` and Rust are tested against
 //! the interpreter and FFmpeg, but generated Rust is not itself part of the proof.
+//!
+//! # Generated code and safety
+//!
+//! Only the included code uses `unsafe`. The translator must preserve the following MIR
+//! invariants when converting between the safe Rust API and its private representation.
+//!
+//! - Borrowed NAL data stays within the original live input slice. Parser writes require
+//!   exclusive access. Accessors return owned copies so they never borrow replaced entries.
+//! - Field offsets and active enum tags must agree with the target layout. Only initialized
+//!   elements of a vector may be read, and a transferred allocation has one owner, with the
+//!   same allocator, alignment, length and capacity. SIMD loads and stores must fit the
+//!   buffer and use only instructions supported by the selected target.
+//! - Unchecked arithmetic needs representable results, valid shifts and nonzero divisors.
+//!   The runtime trusts the 64-bit MIR proof for these conditions. On narrower targets
+//!   it checks width-dependent assumptions and aborts on failure. Generated layout checks
+//!   reject unsupported targets at compile time.
 #![expect(
 	clippy::allow_attributes,
 	clippy::allow_attributes_without_reason,

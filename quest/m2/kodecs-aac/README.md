@@ -50,10 +50,10 @@ Settled (2026-12-26, maintainer, `/quest-import` of
 - ✅ Go on `kodecs-aac` in native Rattle through `mir2rs` (native +
   `wasm32 +simd128`), split into four quests (`aac-lc-decoder`, `he-aac-sbr-ps`,
   `aac-lc-encoder`, and `eval`) gated on
-  [kodecs-h265 graduation](/quest/m2/kodecs-h265-rattle.md), holding
+  the shared `snek` toolchain, holding
   `release = false` in `.release-plz.toml` until `moq-dev/moq` evaluation
   passes (rejected: decode-only first epic; deferring quest creation until
-  `kodecs-h265-rattle.md` lands; no-go / closing `#556`).
+  H.265 graduation; no-go / closing `#556`).
 
 Shared rules for every quest in this epic:
 
@@ -84,10 +84,6 @@ Shared rules for every quest in this epic:
 
 - linux - `just ci`, `kodecs-aac-harness`, and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
-
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization
 
 ## Related
 

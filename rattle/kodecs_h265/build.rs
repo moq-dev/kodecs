@@ -1,5 +1,5 @@
-//! Has `snek` write the Rust of this crate's proven MIR, unless the package has it already, as each published one does. Then this
-//! only checks that it is of the same MIR, `snek.toml` and translator.
+//! Git builds translate verified MIR. Packaged builds check the embedded MIR digest and
+//! export manifest before compiling the Rust materialized at release time.
 
 use std::{env, fs, path::Path, process::Command};
 
@@ -48,7 +48,7 @@ fn main() {
 		.expect("Git builds require snek-v0.1.0 from https://github.com/kixel-ai/rattle2");
 	assert!(
 		fetched.success(),
-		"snek fetch failed. For a new MIR run just rattle-check on x86-64 Linux"
+		"snek fetch failed. After editing Rattle sources run just rattle-prove (snek prove --write) on x86-64 Linux"
 	);
 	let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join("generated");
 	let mut snek = Command::new("snek");

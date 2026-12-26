@@ -19,8 +19,8 @@ API; pulling MoQ broadcast/ingest concepts into `kodecs-mpegts`.
 
 Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 
-- ✅ Port `kodecs-mpegts` directly to native Rattle in `moq-dev/kodecs` once
-  kodecs-h265-rattle.md wires `snek` (no
+- ✅ Port `kodecs-mpegts` directly to native Rattle in `moq-dev/kodecs` now that
+  the repository's `snek` integration is wired (no
   shadow port in `kixel-ai/rattle2`).
 
 Implementation:

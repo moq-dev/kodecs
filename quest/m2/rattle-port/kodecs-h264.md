@@ -34,8 +34,8 @@ Staged implementation (may split into sequential sub-quests or stacked PRs at
 claim time if a single PR becomes too wide):
 
 1. **Graduate H.264 syntax and transform/quant kernels from `kixel-ai/rattle2`**:
-   - Graduate `rattle/kodecs_h264` (built on `rbsp` graduated in
-     kodecs-h265-rattle.md, picking up
+   - Graduate `rattle/kodecs_h264` (built on
+     the shared `rattle/rbsp` source, picking up
      [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)'s
      streaming EBSP reader if landed) to replace `kodecs-h264/src/syntax/{bits,nal,parser,pps,scaling,slice,sps}.rs`,
      preserving `Config::max_level` byte-0 NAL budgeting
