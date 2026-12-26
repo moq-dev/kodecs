@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- *(kodecs-nvenc)* [**breaking**] add bounded asynchronous NVENC submission and FIFO receive APIs,
+  with stream-ordered CUDA input dependencies and bounded asynchronous NVDEC copy-out.
+- *(kodecs-nvenc)* [**breaking**] make `cuda::Buffer::address` and pinned staging accessors fallible
+  so failed asynchronous transfers retire their allocations without panicking or use-after-free.
+
 ## [0.6.1](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.6.0...kodecs-nvenc-v0.6.1) - 2026-12-24
 
 ### Other

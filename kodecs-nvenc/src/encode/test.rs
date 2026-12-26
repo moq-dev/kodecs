@@ -6,6 +6,7 @@ use crate::{
 	cuda::{mock::Mock, Buffers},
 	sys::nvEncodeAPI::{NVENCSTATUS, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID},
 };
+use std::num::NonZeroUsize;
 
 const SIZE: Size = Size::new(4, 2);
 
@@ -90,6 +91,34 @@ fn encode_returns_the_picture_it_was_given() {
 	assert_eq!(device.live(), 0);
 }
 
+/// Submitted pictures retain their shared input until FIFO receive, and the
+/// caller's output vector is reused by the ring API.
+#[test]
+fn submit_and_receive_recycles_shared_input() {
+	let device = Mock::new();
+	let mut config = config();
+	config.queue_depth = NonZeroUsize::new(2).unwrap();
+	let mut encoder = Encoder::with_driver(&API, device.shared(), &config).unwrap();
+	let first = Arc::new(buffer(&device));
+	let second = Arc::new(buffer(&device));
+	assert_eq!(calls().iter().filter(|call| **call == "create_output").count(), 2);
+	encoder.submit(first.clone(), Force::None).unwrap();
+	encoder.submit(second.clone(), Force::Idr).unwrap();
+	let mut out = Vec::with_capacity(16);
+	let (encoded, returned) = encoder.receive(&mut out).unwrap();
+	assert!(!encoded.keyframe);
+	assert_eq!(&out, &[1, 2, 3]);
+	assert!(Arc::ptr_eq(&returned, &first));
+	let (encoded, returned) = encoder.receive(&mut out).unwrap();
+	assert!(
+		!encoded.keyframe,
+		"the scripted driver reports P pictures for both slots"
+	);
+	assert!(Arc::ptr_eq(&returned, &second));
+	assert_eq!(&out, &[1, 2, 3]);
+	drop((encoder, first, second));
+}
+
 /// An empty output may come at a null address, and a picture type newer than the headers is no
 /// keyframe.
 #[test]
@@ -110,7 +139,7 @@ fn a_larger_buffer_registers_its_own_rows() {
 	encoder.encode(&input, Force::None).unwrap();
 	driver(|driver| {
 		let inputs: Vec<_> = driver.inputs.values().collect();
-		assert_eq!(inputs, [&((input.address(), 4, 4, 8), false)]);
+		assert_eq!(inputs, [&((input.address().unwrap(), 4, 4, 8), false)]);
 	});
 }
 
@@ -215,7 +244,7 @@ fn leaks_on_a_lost_picture_and_ends_the_encoder() {
 		assert!(calls().is_empty(), "{call}: used an ended session");
 
 		drop(encoder);
-		assert_eq!(calls(), ["eos", "unregister", "destroy_encoder"], "{call}");
+		assert_eq!(calls(), ["destroy_encoder"], "{call}");
 		drop((other, input));
 		assert_eq!(device.live(), 1, "{call}: freed memory the driver may still read");
 	}
@@ -228,7 +257,7 @@ fn leaks_on_a_lost_picture_and_retires_its_input() {
 	let device = Mock::new();
 	let pool = Buffers::new(&device.shared(), SIZE, 2).unwrap();
 	let (mut other, mut input) = (pool.alloc().unwrap(), pool.alloc().unwrap());
-	let (kept, lost) = (other.address(), input.address());
+	let (kept, lost) = (other.address().unwrap(), input.address().unwrap());
 	let (mut encoder, mut next) = (open(&device), open(&device));
 	encoder.encode(&other, Force::None).unwrap();
 	fail("lock", GENERIC);
@@ -238,7 +267,10 @@ fn leaks_on_a_lost_picture_and_retires_its_input() {
 		input.upload(&[0; 12]),
 		input.copy_from(&other),
 		other.copy_from(&input),
-		input.download().map(drop),
+		{
+			let mut out = Vec::new();
+			input.download(&mut out).map(|_| ())
+		},
 	] {
 		assert!(matches!(refused, Err(cuda::Error::Invalid(_))), "{refused:?}");
 	}
@@ -252,7 +284,7 @@ fn leaks_on_a_lost_picture_and_retires_its_input() {
 	next.encode(&other, Force::None).unwrap();
 
 	drop((other, input));
-	let recycled = [pool.alloc().unwrap(), pool.alloc().unwrap()].map(|buffer| buffer.address());
+	let recycled = [pool.alloc().unwrap(), pool.alloc().unwrap()].map(|buffer| buffer.address().unwrap());
 	assert!(recycled.contains(&kept), "a buffer still in use was not recycled");
 	assert!(!recycled.contains(&lost), "recycled memory the driver may still read");
 
@@ -460,7 +492,8 @@ fn an_ended_encoder_lets_the_process_exit() {
 	input.upload(&vec![128; 320 * 240 * 3 / 2]).unwrap();
 	encoder.encode(&input, Force::None).unwrap();
 	// SAFETY: the null output this asks the driver for is refused rather than waited on.
-	let failure = unsafe { encoder.session.read(ptr::null_mut()) }.unwrap_err();
+	let mut out = Vec::new();
+	let failure = unsafe { encoder.session.read(ptr::null_mut(), &mut out) }.unwrap_err();
 	encoder.end(failure, &input);
 	assert!(matches!(encoder.encode(&input, Force::None), Err(Error::Ended { .. })));
 }

@@ -8,6 +8,12 @@ use kodecs_nvenc::{
 	encode::{Codec, Color, Config, Encoded, Encoder, Error, Force, Framerate, Preset, Profile, Rate},
 };
 
+fn download(buffer: &cuda::Buffer) -> Vec<u8> {
+	let mut out = Vec::new();
+	buffer.download(&mut out).unwrap();
+	out
+}
+
 const SIZE: Size = Size::new(320, 240);
 
 const QUALITY: Rate = Rate::Quality {
@@ -68,7 +74,7 @@ fn decoded(codec: Codec, units: &[Encoded]) -> Vec<Vec<u8>> {
 	}
 	decoder.flush().unwrap();
 	std::iter::from_fn(|| decoder.receive())
-		.map(|picture| picture.buffer.download().unwrap())
+		.map(|picture| download(&picture.buffer))
 		.collect()
 }
 

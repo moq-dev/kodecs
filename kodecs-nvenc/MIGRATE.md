@@ -2,6 +2,35 @@
 
 How to update your code for each breaking change, newest first.
 
+## kodecs-nvenc 0.6 -> 0.7
+
+Encoding is a bounded FIFO ring. Set `Config::queue_depth` to the number of
+frames to overlap, or keep its default of one for live latency. Pass an
+`Arc<cuda::Buffer>` to `Encoder::submit`, then receive the bitstream into a
+reusable vector. `receive` waits for the oldest frame, while `try_receive`
+returns `None` when it is not ready. Both return the exact input `Arc` so a
+caller can recycle it without a device-to-device copy.
+
+```rust
+let mut encoded_bytes = Vec::new();
+encoder.submit(input.clone(), Force::None)?;
+let (encoded, input) = encoder.receive(&mut encoded_bytes)?;
+println!("{} bytes, keyframe: {}", encoded_bytes.len(), encoded.keyframe);
+drop(input);
+encoder.flush()?;
+```
+
+`Decoder::Config` has the same `queue_depth` bound for NVDEC output surfaces.
+`cuda::Buffer::download` now writes into a caller-owned `&mut Vec<u8>`, and
+`cuda::Pinned` plus `upload_pinned` and `download_pinned` provide reusable
+page-locked staging allocations for CPU transfers.
+
+`cuda::Buffer::address` now returns `Result<u64, cuda::Error>` and waits for any
+pending NVDEC or staging transfer before exposing the device pointer. The
+fallible `cuda::Pinned::as_slice` and `as_mut_slice` accessors likewise wait for
+their pending transfer and return `cuda::Error` instead of panicking when a
+transfer failed or the allocation was retired.
+
 ## kodecs-nvenc 0.5 -> 0.6
 
 One call encodes a picture, and plain options replace the driver structs. The `safe`
@@ -75,7 +104,8 @@ test's mock, must set it. Code that decodes through the raw table can move to `d
 let mut decoder = Decoder::open(&cuda::open(0)?, &Config::new(Codec::H264))?;
 decoder.decode(access_unit, timestamp)?;
 while let Some(picture) = decoder.receive() {
-    let nv12 = picture.buffer.download()?; // or `encoder.encode(&picture.buffer, Force::None)?`
+    let mut nv12 = Vec::new();
+    picture.buffer.download(&mut nv12)?; // or `encoder.encode(&picture.buffer, Force::None)?`
 }
 ```
 

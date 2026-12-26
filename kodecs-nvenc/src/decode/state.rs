@@ -171,6 +171,7 @@ impl State {
 		// size, creating at that size would fail streams it can decode, so use no pool.
 		let pool = self.config.pool.as_ref().filter(|pool| {
 			pool::pools(mode.codec)
+				&& self.config.queue_depth.get() == 1
 				&& surfaces <= pool::SURFACES
 				&& holds(pool.max_size(), coded)
 				&& supports(pool.max_size()).is_ok()
@@ -183,13 +184,29 @@ impl State {
 					.and_then(|mut idle| unsafe { idle.reconfigure(geometry) }.is_ok().then_some(idle));
 				match idle {
 					Some(idle) => idle,
-					None => Hardware::new(self.api, &self.device, mode, geometry, pool.max_size(), pool::SURFACES)?,
+					None => Hardware::new(
+						self.api,
+						&self.device,
+						mode,
+						geometry,
+						pool.max_size(),
+						pool::SURFACES,
+						self.config.queue_depth.get(),
+					)?,
 				}
 			}
 			None => {
 				// Room for the largest picture AV1 declares, when the GPU can decode it.
 				let max = if supports(max).is_ok() { max } else { coded };
-				Hardware::new(self.api, &self.device, mode, geometry, max, surfaces)?
+				Hardware::new(
+					self.api,
+					&self.device,
+					mode,
+					geometry,
+					max,
+					surfaces,
+					self.config.queue_depth.get(),
+				)?
 			}
 		};
 		// A pooled decoder has more surfaces than this sequence asked for, and later ones may use them.
@@ -211,7 +228,7 @@ impl State {
 	///
 	/// The context must be current, and `params` the parser's.
 	unsafe fn decode(&mut self, params: *mut CUVIDPICPARAMS) -> Result<(), Error> {
-		let Some(active) = &self.active else {
+		let Some(active) = &mut self.active else {
 			return Err(self.refused.clone().unwrap_or_else(no_sequence));
 		};
 		if self.decodes_this_call >= 16 {
@@ -229,6 +246,10 @@ impl State {
 				"NVDEC CurrPicIdx {index} is outside {surfaces} decode surfaces"
 			)));
 		}
+		// A display callback can have queued post-processing that still reads this decode surface.
+		// Complete that specific copy before cuvidDecodePicture is allowed to reuse CurrPicIdx.
+		// SAFETY: the parser callback owns the current decoder and context.
+		unsafe { active.hardware.wait_surface(index) }?;
 		// SAFETY: as this function requires.
 		unsafe { active.hardware.decode(params) }?;
 		// A paired second field joins the first's picture, which keeps its own timestamp.
@@ -304,6 +325,10 @@ impl State {
 	/// Let go of the hardware decoder, back to its pool or destroyed.
 	fn release(&mut self) {
 		if let Some(active) = self.active.take() {
+			let mut active = active;
+			if active.hardware.has_failed_pending() {
+				active.failed = true;
+			}
 			if active.hardware.retired {
 				// A failed stream synchronization may still have a mapped surface in flight.
 				// Hardware::drop cannot safely destroy that decoder, so retain it forever.

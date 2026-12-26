@@ -9,7 +9,7 @@ use std::{
 	},
 };
 
-use cudarc::driver::sys::{CUcontext, CUmemorytype, CUstream, CUDA_MEMCPY2D};
+use cudarc::driver::sys::{CUcontext, CUevent, CUmemorytype, CUstream, CUDA_MEMCPY2D};
 
 use super::{lock, Buffer, Device, Error, Raw, Size};
 use crate::cuvid::Status;
@@ -18,6 +18,7 @@ use crate::cuvid::Status;
 pub(crate) const CONTEXT: CUcontext = std::ptr::without_provenance_mut(0xc0de);
 
 const STREAM: CUstream = std::ptr::without_provenance_mut(0x57);
+const EVENT: CUevent = std::ptr::without_provenance_mut(0x58);
 
 pub(crate) struct Mock {
 	ordinal: usize,
@@ -187,5 +188,26 @@ impl Device for Mock {
 
 	unsafe fn synchronize(&self, _: CUstream) -> Result<(), Error> {
 		self.call("synchronize")
+	}
+
+	unsafe fn create_event(&self) -> Result<CUevent, Error> {
+		self.call("create_event")?;
+		Ok(EVENT)
+	}
+
+	unsafe fn record_event(&self, _: CUevent, _: CUstream) -> Result<(), Error> {
+		self.call("record_event")
+	}
+
+	unsafe fn synchronize_event(&self, _: CUevent) -> Result<(), Error> {
+		self.call("synchronize_event")
+	}
+
+	unsafe fn wait_event(&self, _: CUevent, _: CUstream) -> Result<(), Error> {
+		self.call("wait_event")
+	}
+
+	unsafe fn destroy_event(&self, _: CUevent) {
+		let _ = self.call("destroy_event");
 	}
 }
