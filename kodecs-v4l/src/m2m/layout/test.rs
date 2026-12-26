@@ -67,6 +67,20 @@ fn an_odd_nm12_width_rounds_up_the_uv_stride() {
 	assert_eq!(layout.u, at(1, 0, 18));
 }
 
+#[test]
+fn a_contiguous_nv12_stride_must_be_even() {
+	for (width, stride) in [(17, 0), (17, 17), (16, 17)] {
+		let nv12 = format(b"NV12", width, 2, &[(stride, 18 * 3)]);
+		let err = Layout::new(&nv12, Rect::new(width, 2)).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::InvalidData, "width {width}, stride {stride}");
+	}
+
+	let nv12 = format(b"NV12", 17, 2, &[(18, 18 * 3)]);
+	let layout = Layout::new(&nv12, Rect::new(17, 2)).unwrap();
+	assert_eq!(layout.y, at(0, 0, 18));
+	assert_eq!(layout.u, at(0, 18 * 2, 18));
+}
+
 /// The crop moves each component, chroma half as far in each direction.
 #[test]
 fn a_crop_moves_every_component() {
