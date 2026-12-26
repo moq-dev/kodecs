@@ -6,8 +6,6 @@ use std::{
 	sync::{Arc, Mutex},
 };
 
-use cudarc::driver::sys::CUstream;
-
 use super::{api::EncodeAPI, Error};
 use crate::{
 	cuda::{self, Device},
@@ -216,15 +214,6 @@ impl Session {
 			(self.api.create_bitstream_buffer)(self.raw, &mut params)
 		})?;
 		Ok(params.bitstreamBuffer)
-	}
-
-	/// Use one caller-owned CUDA stream for NVENC's input and output processing. CUDA event
-	/// dependencies can then be queued on the input stream instead of synchronized by the host.
-	pub(super) fn set_io_cuda_streams(&self, stream: CUstream) -> Result<(), Failure> {
-		// SAFETY: the session is open and `stream` belongs to its CUDA context.
-		self.check("NvEncSetIOCudaStreams", unsafe {
-			(self.api.set_io_cuda_streams)(self.raw, stream.cast(), stream.cast())
-		})
 	}
 
 	/// Copy out the bytes and type of the picture the driver is encoding into

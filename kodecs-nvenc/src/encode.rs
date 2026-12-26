@@ -148,8 +148,6 @@ pub struct Received {
 /// ```
 pub struct Encoder {
 	session: Session,
-	/// CUDA stream used by NVENC for input and output processing.
-	io_stream: cuda::Stream,
 	/// What the session was opened with, at the bitrate it was opened with.
 	config: Config,
 	/// The driver's settings for `config`. NVENC changes a session by taking them all again.
@@ -207,8 +205,6 @@ impl Encoder {
 		session.check("NvEncInitializeEncoder", unsafe {
 			(session.api.initialize_encoder)(session.raw(), &mut params)
 		})?;
-		let io_stream = cuda::Stream::new(&device)
-			.map_err(|error| Error::Invalid(format!("creating the NVENC CUDA stream: {error}")))?;
 		let depth = config.queue_depth.get();
 		let mut outputs = Vec::with_capacity(depth);
 		for _ in 0..depth {
@@ -224,7 +220,6 @@ impl Encoder {
 			}
 		}
 		Ok(Self {
-			io_stream,
 			outputs,
 			next_output: 0,
 			in_flight: VecDeque::with_capacity(depth),
@@ -524,10 +519,11 @@ impl Encoder {
 
 	/// Refuse a retired buffer, or one the driver would read past the end of, misread, or not reach.
 	fn check_input(&self, input: &cuda::Buffer) -> Result<(), Error> {
-		// Queue CUDA dependencies on NVENC's configured input stream. The input Arc retained by a
-		// pending slot keeps the event guard alive until the matching output is received.
+		// NvEncMapInputResource guarantees that compute work submitted to the legacy default stream
+		// is complete before the mapped input is used. Queue each pending copy's event wait there,
+		// avoiding a host synchronization while retaining the input Arc through receive.
 		input
-			.wait_stream(self.io_stream.raw())
+			.wait_stream(cuda::Stream::DEFAULT)
 			.map_err(|error| Error::Invalid(error.to_string()))?;
 		input
 			.check_usable()

@@ -167,6 +167,9 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+	/// The legacy default stream, whose queued work `NvEncMapInputResource` orders after.
+	pub(crate) const DEFAULT: CUstream = std::ptr::null_mut();
+
 	/// `CU_STREAM_PER_THREAD`: the calling thread's own stream in the current context, which always
 	/// exists.
 	pub(crate) const PER_THREAD: CUstream = std::ptr::without_provenance_mut(2);
