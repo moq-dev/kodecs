@@ -44,7 +44,7 @@ printf '%s\n' Cargo.toml Cargo.lock kodecs-a/Cargo.toml kodecs-a/CHANGELOG.md > 
 ( cd "$fixture/plan" && git init -q )
 ( cd "$fixture/plan" && "$here/../release/check-bump-artifact.sh" . )
 printf '%s\n' .github/workflows/release.yml > "$fixture/plan/files.txt"
-if ( cd "$fixture/plan" && "$here/../release/check-bump-artifact.sh" . ); then
+if ( cd "$fixture/plan" && "$here/../release/check-bump-artifact.sh" . ) 2>/dev/null; then
   echo 'allowlist accepted an unexpected path' >&2
   exit 1
 fi
