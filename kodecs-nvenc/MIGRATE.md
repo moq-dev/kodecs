@@ -25,6 +25,12 @@ encoder.flush()?;
 `cuda::Pinned` plus `upload_pinned` and `download_pinned` provide reusable
 page-locked staging allocations for CPU transfers.
 
+`cuda::Buffer::address` now returns `Result<u64, cuda::Error>` and waits for any
+pending NVDEC or staging transfer before exposing the device pointer. The
+fallible `cuda::Pinned::as_slice` and `as_mut_slice` accessors likewise wait for
+their pending transfer and return `cuda::Error` instead of panicking when a
+transfer failed or the allocation was retired.
+
 ## kodecs-nvenc 0.5 -> 0.6
 
 One call encodes a picture, and plain options replace the driver structs. The `safe`
