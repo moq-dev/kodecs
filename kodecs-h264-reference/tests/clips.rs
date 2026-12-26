@@ -73,30 +73,39 @@ fn captures() -> &'static [Capture] {
 	CAPTURES.get_or_init(|| {
 		let names = clip::captures();
 		assert!(!names.is_empty(), "inputs.txt lists captures");
-		names
-			.into_iter()
-			.map(|name| {
-				let stream = clip::bitstream(name).unwrap_or_else(|err| panic!("{name}: {err}"));
-				let output = output(Ffmpeg::strict(), &stream).unwrap_or_else(|err| panic!("{name}: FFmpeg: {err}"));
-				let mut pictures = output.clone();
-				pictures.sort_by_key(|picture| picture.id);
-				Capture {
-					name,
-					stream,
-					output,
-					pictures,
-				}
-			})
-			.collect()
+		std::thread::scope(|scope| {
+			let captures = names
+				.into_iter()
+				.map(|name| {
+					scope.spawn(move || {
+						let stream = clip::bitstream(name).unwrap_or_else(|err| panic!("{name}: {err}"));
+						let output =
+							output(Ffmpeg::strict(), &stream).unwrap_or_else(|err| panic!("{name}: FFmpeg: {err}"));
+						let mut pictures = output.clone();
+						pictures.sort_by_key(|picture| picture.id);
+						Capture {
+							name,
+							stream,
+							output,
+							pictures,
+						}
+					})
+				})
+				.collect::<Vec<_>>();
+			captures.into_iter().map(|capture| capture.join().unwrap()).collect()
+		})
 	})
 }
 
 /// Fails, listing every capture that fails `check`.
-fn check_all(check: impl Fn(&Capture) -> std::result::Result<(), String>) {
-	let failures: Vec<_> = captures()
-		.iter()
-		.filter_map(|capture| check(capture).err().map(|err| format!("{}: {err}", capture.name)))
-		.collect();
+fn check_all(check: impl Fn(&Capture) -> std::result::Result<(), String> + Sync) {
+	let failures: Vec<_> = std::thread::scope(|scope| {
+		let checks = captures()
+			.iter()
+			.map(|capture| scope.spawn(|| check(capture).err().map(|err| format!("{}: {err}", capture.name))))
+			.collect::<Vec<_>>();
+		checks.into_iter().filter_map(|check| check.join().unwrap()).collect()
+	});
 	assert!(
 		failures.is_empty(),
 		"{} captures:

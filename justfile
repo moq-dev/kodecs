@@ -309,8 +309,25 @@ test-sandboxed *crates: fetch-tests
 	packages=("${crates[@]/#/--package=}")
 	# swole test is Unix-only, and the Windows Nightly runs this recipe through Git Bash.
 	if command -v cygpath > /dev/null; then
-		cargo test "${packages[@]}" --all-targets --all-features --locked \
-			--config 'profile.dev.debug="line-tables-only"'
+		if command -v cargo-nextest > /dev/null; then
+			# Nextest discovers targets by passing --list, which Swole's custom bench runners reject.
+			# Keep their one-pass smoke check in Cargo after nextest covers the test-bearing targets.
+			cargo nextest run "${packages[@]}" --lib --bins --tests --examples --all-features --locked \
+				--no-tests=pass --config 'profile.dev.debug="line-tables-only"'
+			# Cargo's --bench takes one target name, so run each declared bench target separately.
+			for crate in "${crates[@]}"; do
+				for path in "$crate"/benches/*.rs; do
+					[ -e "$path" ] || continue
+					bench=${path##*/}
+					bench=${bench%.rs}
+					cargo test --package="$crate" --bench="$bench" --all-features --locked \
+						--config 'profile.dev.debug="line-tables-only"'
+				done
+			done
+		else
+			cargo test "${packages[@]}" --all-targets --all-features --locked \
+				--config 'profile.dev.debug="line-tables-only"'
+		fi
 	else
 		sandboxed=()
 		empty=()
@@ -403,9 +420,13 @@ doctest *crates: fetch-tests
 # checks every reference encoder's streams on the raw sources against its reconstruction, in the
 # flake's .#reference shell, which alone builds OpenH264.
 reference: fetch
-	nix develop .#reference --command cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
-	nix develop .#reference --command env RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
-	nix develop .#reference --command cargo test -p kodecs-h264-reference --all-targets --all-features --locked
+	#!/usr/bin/env bash
+	set -euo pipefail
+	nix develop .#reference --command bash -euo pipefail -c '
+		cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
+		RUSTDOCFLAGS="-D warnings" cargo doc -p kodecs-h264-reference --no-deps --all-features --locked
+		cargo test -p kodecs-h264-reference --all-targets --all-features --locked
+	'
 
 # Print each encoder's BD-rate against x264 `medium`, by PSNR, SSIM, and VMAF, on every raw source,
 # live at a bitrate and at fixed QPs, and every picture intra, which swole would recompute in each
