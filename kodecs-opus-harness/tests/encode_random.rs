@@ -17,7 +17,8 @@ fn random_settings_match_libopus() {
 		rng ^= rng << 17;
 		rng
 	};
-	let mut failures = Vec::new();
+	// Draw each frame's roll in the original sequence before distributing the cases.
+	let mut cases = Vec::new();
 	for case in 0..120 {
 		let sample_rate = [8_000, 12_000, 16_000, 24_000, 48_000][next() as usize % 5];
 		let channels = 1 + (next() % 2) as u8;
@@ -41,56 +42,78 @@ fn random_settings_match_libopus() {
 			seconds: 2,
 			mode: Mode::Celt,
 		};
-		let label = format!("case {case}: {config:?}, {frame} samples, {:?}", spec.source);
-		let mut reference = Implementation::Libopus(Version::V1_6_1)
-			.libopus()
-			.unwrap()
-			.encoder(&config)
-			.unwrap();
-		let mut ours = Implementation::KodecsOpus.encoder(&config).unwrap();
+		let frames = sample_rate as usize * spec.seconds / frame;
+		let rolls: Vec<_> = (0..frames).map(|_| next()).collect();
+		cases.push((case, spec, rolls));
+	}
 
-		let channels = usize::from(channels);
-		for (index, input) in spec.pcm().chunks_exact(frame * channels).enumerate() {
-			let roll = next();
-			let mut input = input.to_vec();
-			match roll % 32 {
-				0 => input.fill(0.0),
-				1 => input.iter_mut().for_each(|x| *x *= 1e-6),
-				2 => input.iter_mut().for_each(|x| *x *= 8.0),
-				3 => input[0] = f32::NAN,
-				_ => {}
-			}
-			if roll >> 8 & 31 == 0 {
-				reference.reset().unwrap();
-				ours.reset().unwrap();
-			}
-			// Mostly room for anything, sometimes too little for a frame.
-			let room = match roll >> 16 & 15 {
-				0 => 1 + (roll >> 24) as usize % 4,
-				1 => 5 + (roll >> 24) as usize % 60,
-				_ => 1275 * 6,
-			};
-			let (mut expected, mut actual) = (vec![0; room], vec![0; room]);
-			// libopus 1.6.1 forces mono for good after a delayed stereo to mono switch, a
-			// divergence kodecs-opus keeps (tests/encode_mono_latch.rs); undo it so every packet
-			// still compares. The other (tests/encode_energy_latch.rs) needs infinite input,
-			// which this never feeds.
-			reference.unforce_channels().unwrap();
-			let e = reference.encode(&input, &mut expected);
-			let a = ours.encode(&input, &mut actual);
-			let same = match (e, a) {
-				(Ok(e), Ok(a)) => expected[..e] == actual[..a] && reference.final_range() == ours.final_range(),
-				(e, a) => e == a,
-			};
-			if !same {
-				failures.push(format!(
-					"{label}: packet {index} with {room} bytes: {e:?} {:02x?} vs {a:?} {:02x?}",
-					&expected[..e.unwrap_or(0).min(16)],
-					&actual[..a.unwrap_or(0).min(16)],
-				));
-				break;
-			}
+	let workers = std::thread::available_parallelism().map_or(1, usize::from);
+	let failures: Vec<String> = std::thread::scope(|scope| {
+		let checks: Vec<_> = cases
+			.chunks(cases.len().div_ceil(workers))
+			.map(|chunk| {
+				scope.spawn(|| {
+					chunk
+						.iter()
+						.filter_map(|(case, spec, rolls)| check(*case, spec, rolls))
+						.collect::<Vec<_>>()
+				})
+			})
+			.collect();
+		checks.into_iter().flat_map(|check| check.join().unwrap()).collect()
+	});
+	assert!(failures.is_empty(), "encodes differ:\n{}", failures.join("\n"));
+}
+
+fn check(case: usize, spec: &Spec, rolls: &[u64]) -> Option<String> {
+	let config = spec.encoder;
+	let frame = spec.frame;
+	let mut reference = Implementation::Libopus(Version::V1_6_1)
+		.libopus()
+		.unwrap()
+		.encoder(&config)
+		.unwrap();
+	let mut ours = Implementation::KodecsOpus.encoder(&config).unwrap();
+	let channels = usize::from(config.channels);
+
+	let mut pcm = spec.pcm();
+	let frames = pcm.chunks_exact_mut(frame * channels);
+	assert_eq!(rolls.len(), frames.len());
+	for (index, (input, &roll)) in frames.zip(rolls).enumerate() {
+		match roll % 32 {
+			0 => input.fill(0.0),
+			1 => input.iter_mut().for_each(|x| *x *= 1e-6),
+			2 => input.iter_mut().for_each(|x| *x *= 8.0),
+			3 => input[0] = f32::NAN,
+			_ => {}
+		}
+		if roll >> 8 & 31 == 0 {
+			reference.reset().unwrap();
+			ours.reset().unwrap();
+		}
+		let room = match roll >> 16 & 15 {
+			0 => 1 + (roll >> 24) as usize % 4,
+			1 => 5 + (roll >> 24) as usize % 60,
+			_ => 1275 * 6,
+		};
+		let (mut expected, mut actual) = (vec![0; room], vec![0; room]);
+		// 1.6.1 forces mono after a delayed stereo-to-mono switch. Undo the latch so this
+		// suite checks the common packet behavior, while encode_mono_latch covers the difference.
+		reference.unforce_channels().unwrap();
+		let e = reference.encode(input, &mut expected);
+		let a = ours.encode(input, &mut actual);
+		let same = match (e, a) {
+			(Ok(e), Ok(a)) => expected[..e] == actual[..a] && reference.final_range() == ours.final_range(),
+			(e, a) => e == a,
+		};
+		if !same {
+			let label = format!("case {case}: {config:?}, {frame} samples, {:?}", spec.source);
+			return Some(format!(
+				"{label}: packet {index} with {room} bytes: {e:?} {:02x?} vs {a:?} {:02x?}",
+				&expected[..e.unwrap_or(0).min(16)],
+				&actual[..a.unwrap_or(0).min(16)],
+			));
 		}
 	}
-	assert!(failures.is_empty(), "encodes differ:\n{}", failures.join("\n"));
+	None
 }

@@ -61,11 +61,6 @@ fn cases(streams: &[&str], variant: Variant, encode: bool) -> Vec<Case> {
 			if encode && spec.encoder.channels > 2 && implementation == Implementation::KodecsOpus {
 				continue;
 			}
-			// Contracting without SIMD is how no one ships libopus; it is only a reference.
-			#[cfg(libopus_contracted)]
-			if matches!(implementation, Implementation::LibopusContracted(_)) {
-				continue;
-			}
 			cases.push(Case {
 				implementation,
 				spec,

@@ -2,7 +2,7 @@
 //! source tarballs `just fetch` unpacks (see `/inputs.txt`), and points the crate at the program
 //! and at RFC 8251's test vectors.
 //!
-//! Each library is built as kodecs-opus's scalar port runs, without SIMD or runtime CPU
+//! The reference library is built as kodecs-opus's scalar port runs, without SIMD or runtime CPU
 //! detection, and without floating-point contraction, which Rust never does, so scalar float
 //! code in Rust can match it bit for bit. The defines are what `./configure --disable-asm
 //! --disable-rtcd --disable-intrinsics` writes to `config.h` on Linux, so every OS builds the
@@ -10,9 +10,6 @@
 //!
 //! 1.6.1 is also built as plain `./configure` builds it, with SIMD intrinsics, runtime CPU
 //! detection, and the compiler's own contraction, so the benchmarks time libopus as it ships.
-//! Where that contraction fuses scalar code too, 1.6.1 is built a third time with it but
-//! without SIMD, so the SIMD build's encodes compare against a reference that rounds as it does
-//! outside its kernels.
 //!
 //! Shared libraries, loaded at runtime, let every build's identical symbols share one process.
 
@@ -38,14 +35,9 @@ fn main() {
 	let src = inputs.unpacked("libopus-1.6.1");
 	let mut builds = vec![("opus-1.6.1", Flavor::Scalar)];
 	println!("cargo::rustc-check-cfg=cfg(libopus_simd)");
-	println!("cargo::rustc-check-cfg=cfg(libopus_contracted)");
 	if target.has_simd() {
 		builds.push(("opus-1.6.1-simd", Flavor::Simd));
 		println!("cargo::rustc-cfg=libopus_simd");
-		if target.contracts_scalar() {
-			builds.push(("opus-1.6.1-contracted", Flavor::Contracted));
-			println!("cargo::rustc-cfg=libopus_contracted");
-		}
 	}
 	for (name, flavor) in builds {
 		let dir = out.join(name);
@@ -149,8 +141,6 @@ fn cache_dir() -> PathBuf {
 enum Flavor {
 	/// Without SIMD or floating-point contraction, as kodecs-opus's scalar port runs.
 	Scalar,
-	/// Without SIMD, contracting as the compiler does by default, as [`Flavor::Simd`] does.
-	Contracted,
 	/// With SIMD, as `./configure` builds it by default.
 	Simd,
 }
@@ -327,14 +317,6 @@ impl Target {
 			"aarch64" => self.linux || self.apple || self.msvc,
 			_ => false,
 		}
-	}
-
-	/// Whether the compiler's default contraction fuses scalar float code, which only a baseline
-	/// instruction set with fused multiply-add allows: AArch64's under GCC or Clang. MSVC
-	/// contracts nothing under `/fp:precise`, and x86-64 has FMA only in the AVX2 kernels, which
-	/// are SIMD.
-	fn contracts_scalar(&self) -> bool {
-		self.arch == "aarch64" && !self.msvc
 	}
 
 	/// Defines what `./configure` enables by default for the target's SIMD, returning the

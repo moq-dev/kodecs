@@ -27,4 +27,3 @@ Implementation:
 ## Related
 
 - [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md) - if landed first, update `test` in `just/gate.just` and `reference` in `just/nightly.just`
-- [Cut kodecs-opus-harness test CPU and critical-path wall time](/quest/m1/opus-harness-test-speed.md) - parallelizing `encode_random` and `encode` further cuts Windows test time

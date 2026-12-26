@@ -1,37 +1,20 @@
 # kodecs-opus-harness
 
-Checks Opus implementations against C libopus, bit for bit or within SIMD's rounding. This
-harness is unpublished.
+Checks kodecs-opus against scalar C libopus 1.6.1 bit for bit. This harness is unpublished.
 
-Every implementation sits behind one `Decode` and `Encode` trait pair: kodecs-opus and C
-libopus 1.6.1, without SIMD and with it. [CANDIDATES.md](CANDIDATES.md) records the comparison that led to
-the safe Rust port.
+The same `Decode` and `Encode` traits drive the Rust port and both C builds.
+[CANDIDATES.md](CANDIDATES.md) records the comparison that led to the safe Rust port.
 
 ## What it checks
 
-Every differential suite checks kodecs-opus against scalar C libopus 1.6.1 bit for bit, final
-ranges (`OPUS_GET_FINAL_RANGE`) included. `tests/decode.rs`, `tests/vectors.rs`, and
-`tests/encode.rs` run on `Implementation::CHECKED`, which adds C libopus with SIMD where
-available, checked by the `Close` `Oracle` rather than the `Exact` one, since its kernels fuse
-multiply-adds and reorder sums:
-
-- Decodes of the test streams and RFC 8251 vectors must reach 120 dB SNR against the scalar
-  build's output, or 15 dB when concealing losses after decoding earlier packets, because
-  rounded correlations can change the pitch search's choice. It reaches at least 132 dB and
-  20 dB.
-- C libopus must decode every encoded packet with the encoder's final range. Against each
-  reference build, the total size must be within 1% and the decoded output must reach at least
-  25 dB SNR. It reaches at least 27 dB.
-- On AArch64 under GCC or Clang, which fuse scalar multiply-adds too, its SILK and hybrid
-  encodes instead compare against `libopus-1.6.1-contracted`, which they match exactly:
-  against the reference, contraction alone moves SILK's discrete decisions, leaving decodes 3
-  to 8 dB apart, as far as white noise 60 dB below the input moves them.
+The differential suites compare samples, packets, and final ranges (`OPUS_GET_FINAL_RANGE`)
+exactly. The benchmarks also run the SIMD build of C libopus.
 
 `just test` runs:
 
 - `tests/decode.rs` checks mono and stereo streams plus 5.1 and 7.1 streams that only C
   libopus encodes here. The cases cover SILK, hybrid, CELT, DTX, and packets of 2.5, 10,
-  20, 40, and 60 ms. Each implementation's oracle compares samples at every output rate,
+  20, 40, and 60 ms. The test compares samples at every output rate,
   through isolated, burst, long, and leading losses, across a reset, and with negative,
   positive, and extreme output gains. On the clean stream each packet's final range must
   match the encoder's.
@@ -39,9 +22,8 @@ multiply-adds and reorder sums:
   concealment past 120 ms matches; every self-delimited framing of a multistream packet's
   first stream parses alike; and truncated, corrupted, duration-mismatched, and random 5.1 and
   7.1 packets decode alike, silent channels included, at 8, 16, and 48 kHz.
-- `tests/encode.rs` checks moq-audio's mono and stereo settings. kodecs-opus must
-  produce the same packets and final ranges as scalar C libopus 1.6.1. C libopus with SIMD
-  must meet the `Close` bounds above.
+- `tests/encode.rs` checks moq-audio's mono and stereo settings. kodecs-opus must produce the
+  same packets and final ranges as scalar C libopus 1.6.1.
 - `tests/encode_controls.rs`: bitrate, signal, and DTX changes mid-stream, invalid bitrates
   among them, code the same packets with the same `OPUS_GET_BITRATE`, `OPUS_GET_IN_DTX`, and
   `OPUS_GET_LOOKAHEAD`; pure tones, impulses, noise, a DC offset, and hard-panned and
@@ -61,9 +43,10 @@ multiply-adds and reorder sums:
 - `tests/i16.rs` checks signed 16-bit PCM. It covers RFC 8251 vectors, channel mapping,
   clipping across loss and reset, every supported encoder rate and duration, and switching
   between integer and float PCM.
-- `tests/vectors.rs`: every checked implementation passes RFC 8251's test vectors under
-  `opus_compare`, mono and stereo, decodes them as C libopus 1.6.1 does by its oracle, and matches the final range each `.bit`
-  file records for every packet, as `opus_demo` checks.
+- `tests/vectors.rs` checks all 12 RFC 8251 vectors in mono and stereo. Both decoders must
+  match the recorded final ranges, and their float samples must match bit for bit. When the
+  16-bit outputs differ, `opus_compare` also checks the Rust output against the RFC references.
+  The `report` example runs that comparison for every vector.
 - `libopus::packet_tests`: public packet helpers match libopus 1.6.1 on frame sizes and duration.
 - `tests/random.rs`: random packets and losses decode alike in both, at every output rate and
   with mono or stereo output.
@@ -97,12 +80,8 @@ kodecs-opus's kernels alone is `kodecs-opus`'s own `kernels` bench
 runs, and without floating-point contraction, which Rust never does. It builds
 1.6.1 a second time as plain `./configure` does, with SIMD intrinsics (x86-64's SSE4.1 and
 AVX2 chosen at runtime, AArch64's NEON) and the compiler's own contraction, on x86-64 and on
-AArch64 Linux, Apple platforms, and Windows with MSVC; other targets build and check only the
-scalar library. On AArch64 with GCC or Clang, whose default contraction fuses scalar code too
-(x86-64's baseline has no fused multiply-add, and MSVC contracts nothing), it builds 1.6.1 a
-third time without SIMD but with that contraction, `libopus-1.6.1-contracted`, which the
-benchmarks skip. The harness loads each shared library at runtime, so every build shares one
-process.
+AArch64 Linux, Apple platforms, and Windows with MSVC. Other targets build only the scalar
+library. The harness loads the shared libraries at runtime so they can share a process.
 
 The libopus tarball and RFC 8251's vectors are pinned by SHA-256 in [`/inputs.txt`](../inputs.txt).
 `just fetch` unpacks them into

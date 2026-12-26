@@ -33,4 +33,3 @@ Implementation:
 ## Related
 
 - [Eliminate redundant work in H.264 conformance, H.264 rate-control, and VA-API tests](/quest/m1/h264-and-vaapi-test-speed.md) - also edits `kodecs-h264-harness` conformance tests
-- [Cut kodecs-opus-harness test CPU and critical-path wall time](/quest/m1/opus-harness-test-speed.md) - also edits `kodecs-opus-harness/tests/vectors.rs`

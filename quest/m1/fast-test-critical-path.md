@@ -8,7 +8,6 @@ Eliminate ~10–20 s of wasted tail time in every `just test` run with zero cove
 
 Empirical baseline (profiled on `azure-arm` via `quest gate` + `azure-x64` queue logs):
 - `swole test` injects `profile.dev.debug="line-tables-only"`, while dotfiles' `cargo/config.toml` sets `[profile.dev] debug = false`. Immediately after `swole test`, `just test` runs `cargo test --doc` and `cargo test -p kodecs-h264 --test scope` without `line-tables-only`, forcing Cargo to recompile every changed crate under `debug=false` (**7.6–9.1 s** for doctests + **3.0–4.6 s** for the `nm` symbol check vs **0.09 s** when the `.rlib` matches), and runs `test-host` (1.9–4.5 s), `cargo test --doc` (5.2–16.6 s), and `nm` serially after `swole test`.
-- `kodecs-opus-harness`'s `vectors.rs`, `encode_random.rs`, and `encode.rs` speedups are owned separately by [opus-harness-test-speed](/quest/m1/opus-harness-test-speed.md).
 
 Implementation:
 
@@ -28,5 +27,4 @@ Implementation:
 ## Related
 
 - [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md) - if landed first, update `test` in `just/gate.just` and keep `inputs/*.txt` `unit_inputs` intact
-- [Cut kodecs-opus-harness test CPU and critical-path wall time](/quest/m1/opus-harness-test-speed.md) - owns the `kodecs-opus-harness` `vectors`/`encode_random`/`encode` test speedups
 - [Switch merge queue to diff-scoped runs and enable shared public task-cache reads](/quest/m1/diff-scoped-merge-queue.md) - compounds with these tail-latency cuts on the merge queue

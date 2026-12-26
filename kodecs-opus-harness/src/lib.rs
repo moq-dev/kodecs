@@ -1,5 +1,4 @@
-//! Checks Opus implementations against C libopus, bit for bit or within SIMD's rounding, by
-//! each one's [`Oracle`].
+//! Checks kodecs-opus against scalar C libopus bit for bit.
 //!
 //! Every implementation sits behind the same [`Decode`] and [`Encode`] traits, built from an
 //! [`Implementation`], either kodecs-opus or C libopus. [`stream`] generates test streams,
@@ -128,18 +127,10 @@ pub enum Implementation {
 	KodecsOpus,
 	/// C libopus itself, without SIMD, which kodecs-opus matches bit for bit.
 	Libopus(Version),
-	/// C libopus with SIMD and runtime CPU detection, as it ships, whose float kernels round
-	/// differently: [`Oracle::Close`]. Built only on targets whose SIMD defaults the build
-	/// script knows.
+	/// C libopus with SIMD and runtime CPU detection, as it ships. Built only on targets whose
+	/// SIMD defaults the build script knows. This remains available to benchmarks.
 	#[cfg(libopus_simd)]
 	LibopusSimd(Version),
-	/// C libopus without SIMD, contracting floating-point as the compiler does by default and
-	/// as [`Self::LibopusSimd`] does outside its kernels, which only differs from
-	/// [`Self::Libopus`] where the baseline instruction set fuses multiply-adds: AArch64 under
-	/// GCC or Clang. There SILK's discrete analysis decisions amplify the fused rounding, so
-	/// [`Self::LibopusSimd`]'s SILK and hybrid encodes are compared against this build's.
-	#[cfg(libopus_contracted)]
-	LibopusContracted(Version),
 }
 
 impl Implementation {
@@ -149,29 +140,10 @@ impl Implementation {
 		Self::Libopus(Version::V1_6_1),
 		#[cfg(libopus_simd)]
 		Self::LibopusSimd(Version::V1_6_1),
-		#[cfg(libopus_contracted)]
-		Self::LibopusContracted(Version::V1_6_1),
 	];
 
-	/// Every implementation the stream and vector suites check against C libopus without SIMD,
-	/// each by its [`Oracle`]: kodecs-opus, and C libopus with SIMD, whose encodes compare
-	/// against the baselines [`Oracle::MIN_ENCODE_SNR`] names.
-	pub const CHECKED: &[Self] = &[
-		Self::KodecsOpus,
-		#[cfg(libopus_simd)]
-		Self::LibopusSimd(Version::V1_6_1),
-	];
-
-	/// How closely this implementation matches C libopus without SIMD.
-	pub fn oracle(self) -> Oracle {
-		match self {
-			Self::KodecsOpus | Self::Libopus(_) => Oracle::Exact,
-			#[cfg(libopus_simd)]
-			Self::LibopusSimd(_) => Oracle::Close,
-			#[cfg(libopus_contracted)]
-			Self::LibopusContracted(_) => Oracle::Close,
-		}
-	}
+	/// Implementations exercised by the exact differential test suites.
+	pub const CHECKED: &[Self] = &[Self::KodecsOpus];
 
 	/// The C library this implementation is, if it is one.
 	pub fn libopus(self) -> Option<&'static libopus::Library> {
@@ -180,8 +152,6 @@ impl Implementation {
 			Self::Libopus(version) => Some(libopus::Library::load(version, libopus::Build::Scalar)),
 			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => Some(libopus::Library::load(version, libopus::Build::Simd)),
-			#[cfg(libopus_contracted)]
-			Self::LibopusContracted(version) => Some(libopus::Library::load(version, libopus::Build::Contracted)),
 		}
 	}
 
@@ -215,8 +185,6 @@ impl fmt::Display for Implementation {
 			Self::Libopus(version) => write!(f, "libopus-{version}"),
 			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => write!(f, "libopus-{version}-simd"),
-			#[cfg(libopus_contracted)]
-			Self::LibopusContracted(version) => write!(f, "libopus-{version}-contracted"),
 		}
 	}
 }
@@ -289,50 +257,6 @@ impl Encode for KodecsEncoder {
 	}
 }
 
-/// How closely an implementation must match C libopus 1.6.1 without SIMD, the reference.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Oracle {
-	/// Bit for bit: every sample, packet, and final range.
-	Exact,
-	/// Within SIMD's rounding: final ranges match exactly, decodes reach [`Oracle::MIN_SNR`]
-	/// dB ([`Oracle::MIN_CONCEALED_SNR`] where packets were concealed), and encodes are
-	/// packets C libopus decodes, at the reference's bitrate and close to its output.
-	///
-	/// The bounds sit below what C libopus's own SIMD build reaches against its scalar one
-	/// (`Implementation::LibopusSimd`, which the suites check alongside): above 132 dB
-	/// decoding streams and 141 dB decoding RFC 8251's vectors, 20 dB concealing, whose pitch
-	/// search makes discrete choices from rounded correlations, and above 27 dB between the
-	/// decodes of its encodes, whose rate and mode decisions diverge in the same way. On
-	/// AArch64 under GCC or Clang its SILK and hybrid encodes compare against
-	/// `Implementation::LibopusContracted` instead, which they match exactly, since there the
-	/// compiler's fused multiply-adds move SILK's decisions as far as a degraded encode would;
-	/// there no real SIMD calibrates the SILK and hybrid encode bound.
-	Close,
-}
-
-impl Oracle {
-	/// The least SNR, in dB, of a close decode against the reference's.
-	pub const MIN_SNR: f64 = 120.0;
-	/// The least SNR, in dB, of a close decode that concealed lost packets.
-	pub const MIN_CONCEALED_SNR: f64 = 15.0;
-	/// The least SNR, in dB, between the decodes of a close encode and each baseline's: the
-	/// reference's, or for `Implementation::LibopusSimd`'s SILK and hybrid encodes,
-	/// `Implementation::LibopusContracted`'s where it is built.
-	pub const MIN_ENCODE_SNR: f64 = 25.0;
-	/// The most a close encode's size may stray from the reference's, as a fraction.
-	pub const MAX_SIZE_RATIO: f64 = 0.01;
-
-	/// Whether a decode that differs from the reference's by `diff` passes, `concealed` when
-	/// it concealed lost packets after decoding others.
-	pub fn accepts(self, diff: &Diff, concealed: bool) -> bool {
-		match self {
-			Self::Exact => diff.exact(),
-			Self::Close if concealed => diff.snr >= Self::MIN_CONCEALED_SNR,
-			Self::Close => diff.snr >= Self::MIN_SNR,
-		}
-	}
-}
-
 /// What happens to a stream on its way to the decoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pattern {
@@ -360,12 +284,6 @@ impl Pattern {
 		Self::Reset,
 		Self::Lead,
 	];
-
-	/// Whether the decoder conceals a lost packet after decoding others, extrapolating from
-	/// what they held.
-	pub fn conceals(self) -> bool {
-		matches!(self, Self::Single | Self::Burst | Self::Long)
-	}
 
 	/// Whether the packet at `index` is lost.
 	pub fn lost(self, index: usize) -> bool {
