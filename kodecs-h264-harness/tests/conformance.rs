@@ -19,11 +19,29 @@ fn archive(name: &str) -> Archive {
 #[test]
 fn kodecs() {
 	assert_eq!(conformance::streams().len(), 99, "conformance.txt's streams");
-	each(|archive| {
-		if !in_scope(&archive.bitstream()?) {
+	each_loaded(|archive, stream, reference| {
+		if !in_scope(stream) {
 			return Err(Error::Unsupported("outside `in_scope`".into()));
 		}
-		archive.check(&mut Sets::new()).map(drop)
+		archive.check_loaded(stream, reference, &mut Sets::new()).map(drop)?;
+		archive
+			.check_loaded(stream, reference, &mut Kodecs::packets(7))
+			.map(drop)?;
+
+		let order = archive.stream.order();
+		let depth = (0..order.len())
+			.map(|at| order[at..].iter().filter(|&&id| id < order[at]).count())
+			.max()
+			.unwrap_or(0);
+		let mut config = kodecs_h264::decode::Config::default();
+		config.reorder = Some(u8::try_from(depth).expect("a depth of at most 16"));
+		archive
+			.check_loaded(
+				stream,
+				reference,
+				&mut Kodecs::from(kodecs_h264::Decoder::with_config(config)),
+			)
+			.map(drop)
 	});
 }
 
@@ -79,7 +97,7 @@ impl Decoder for Sets {
 	}
 
 	fn flush(&mut self) -> Result<()> {
-		let results = self.decoders.iter_mut().map(Decoder::flush).collect();
+		let results = self.decoders.iter_mut().map(|decoder| decoder.flush()).collect();
 		self.agree(results)
 	}
 
@@ -114,30 +132,6 @@ impl Decoder for Sets {
 /// kodecs-h264's decoder fed each access unit in 7-byte pieces, as packets off a network arrive,
 /// which split most macroblocks and slice headers, decodes every stream it decodes whole bit for
 /// bit. The `split` fuzz target covers other splits.
-#[test]
-fn packets() {
-	each(|archive| archive.check(&mut Kodecs::packets(7)).map(drop));
-}
-
-/// Told each stream's true reorder depth, as a catalog would, the decoder still outputs every
-/// stream in order, those that state no depth included.
-#[test]
-fn reorder_hint() {
-	each(|archive| {
-		let order = archive.stream.order();
-		// Each picture waits for those decoded before it and output after it.
-		let depth = (0..order.len())
-			.map(|at| order[at..].iter().filter(|&&id| id < order[at]).count())
-			.max()
-			.unwrap_or(0);
-		let mut config = kodecs_h264::decode::Config::default();
-		config.reorder = Some(u8::try_from(depth).expect("a depth of at most 16"));
-		archive
-			.check(&mut Kodecs::from(kodecs_h264::Decoder::with_config(config)))
-			.map(drop)
-	});
-}
-
 /// BA1_FT_C, whose pictures hold several slices each, decodes the same as the base layer of an
 /// SVC stream: with a prefix unit before each slice and an extension slice after it, it splits
 /// strictly into as many access units, and kodecs-h264 outputs the same pictures.
@@ -189,10 +183,9 @@ fn layered() {
 	assert_eq!(decode(&layered), want);
 }
 
-/// Runs `check` on every stream, spread over the cores, and fails listing each it fails.
-fn each(check: impl Fn(&Archive) -> Result<()> + Sync) {
+/// Opens and unpacks each archive once, then checks every decoder against the same bytes.
+fn each_loaded(check: impl Fn(&Archive, &[u8], &[u8]) -> Result<()> + Sync) {
 	let streams = conformance::streams();
-	// Inflating every archive dominates, so spread the streams over the cores.
 	let next = AtomicUsize::new(0);
 	let workers = std::thread::available_parallelism().map_or(1, usize::from);
 	let mut failed: Vec<String> = std::thread::scope(|scope| {
@@ -201,7 +194,12 @@ fn each(check: impl Fn(&Archive) -> Result<()> + Sync) {
 				scope.spawn(|| {
 					let mut failed = Vec::new();
 					while let Some(&stream) = streams.get(next.fetch_add(1, Ordering::Relaxed)) {
-						if let Err(err) = Archive::open(stream).and_then(|archive| check(&archive)) {
+						let result = Archive::open(stream).and_then(|archive| {
+							let bitstream = archive.bitstream()?;
+							let reference = archive.reference()?;
+							check(&archive, &bitstream, &reference)
+						});
+						if let Err(err) = result {
 							failed.push(format!("{}: {err}", stream.name));
 						}
 					}

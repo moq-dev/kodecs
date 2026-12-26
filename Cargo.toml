@@ -66,6 +66,7 @@ klaw.opt-level = 3
 kodecs-h264-harness.opt-level = 3
 kodecs-h264-reference.opt-level = 3
 kodecs-h264.opt-level = 3
+kodecs-vaapi.opt-level = 3
 kodecs-mpegts.opt-level = 3
 kodecs-opus.opt-level = 3
 kodecs-opus-harness.opt-level = 3

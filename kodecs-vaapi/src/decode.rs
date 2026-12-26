@@ -2722,11 +2722,10 @@ mod tests {
 	/// a renderer: the decoder runs on its own thread and the frame outlives it.
 	/// [`Decoder`] is neither [`Send`] nor [`Sync`], so this pins that the export
 	/// does not inherit that.
-	#[test]
-	fn an_exported_frame_is_send_and_sync() {
+	const _: () = {
 		const fn assert_send_sync<T: Send + Sync>() {}
 		assert_send_sync::<ExportedFrame>();
-	}
+	};
 
 	/// An exported picture reads back to the same pixels the ordinary path
 	/// downloads.

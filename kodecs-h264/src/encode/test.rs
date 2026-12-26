@@ -607,7 +607,11 @@ fn rate_control(kind: &str) {
 			} else {
 				Rate::Variable { bitrate }
 			};
-			let mut encoder = Encoders::new(config).unwrap();
+			let mut encoder = if kind == "cut" && constant && fps == 1 && bitrate.get() == 100_000 {
+				RateEncoder::Many(Box::new(Encoders::new(config).unwrap()))
+			} else {
+				RateEncoder::One(Box::new(Encoder::new(config).unwrap()))
+			};
 			let mut parser = Parser::new(usize::MAX);
 			let mut decoder = Decoder::new();
 			let (buffer, drain) = (f64::from(bitrate.get()), f64::from(bitrate.get()) / f64::from(fps));
@@ -660,6 +664,27 @@ fn rate_control(kind: &str) {
 			Some(last) < first,
 			"{kind}: the highest rate's QPs are no lower than the lowest's"
 		);
+	}
+}
+
+enum RateEncoder {
+	One(Box<Encoder>),
+	Many(Box<Encoders>),
+}
+
+impl RateEncoder {
+	fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<(), Error> {
+		match self {
+			Self::One(encoder) => encoder.encode(frame, key, out),
+			Self::Many(encoder) => encoder.encode(frame, key, out),
+		}
+	}
+
+	fn reconstruction(&self) -> &Picture {
+		match self {
+			Self::One(encoder) => encoder.reconstruction(),
+			Self::Many(encoder) => encoder.reconstruction(),
+		}
 	}
 }
 

@@ -5,7 +5,7 @@
 //! `just fetch` downloads them into the shared input cache.
 
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use rawzip::CompressionMethod;
@@ -127,6 +127,19 @@ impl Archive {
 				&mut BufReader::new(reference),
 			))
 		})?
+	}
+
+	/// Checks a decoder against already unpacked stream and reference bytes.
+	pub fn check_loaded(&self, stream: &[u8], reference: &[u8], decoder: &mut dyn Decoder) -> Result<usize> {
+		let units = access_units(stream, true)?;
+		let order = self.stream.order();
+		assert_eq!(
+			order.len(),
+			units.0.len(),
+			"order.txt lists a picture for each of {}'s access units",
+			self.stream.name
+		);
+		compare(stream, &units, &order, decoder, &mut Cursor::new(reference))
 	}
 
 	fn read(&self, name: &str) -> Result<Vec<u8>> {
