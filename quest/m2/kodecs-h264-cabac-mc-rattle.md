@@ -34,7 +34,7 @@ Implementation:
 
 ## Waiting
 
-- kixel-ai/rattle2: fused `pack_u8`/`avg_u8` SIMD lowering and dual-plane `chroma_pair` (`quest/m9/consumer-seams/h264-mc-simd-fusion.md`, re-measured on x86-64 and ARM64) plus `m9/graduate` standalone `snek`, HTTPS MIR fetch, and crates.io `.rs` materialization (`quest/m9/graduate/{snek-standalone,mir-https-r2}.md`). Clear when `h264-mc-simd-fusion.md` and the graduation toolchain quests merge in `kixel-ai/rattle2` and a pinned `snek` release materializes crates.io Rust sources.
+- kixel-ai/rattle2: cut over MIR storage to `https://mir.moq.dev` (`quest/m9/graduate/r2-bucket-cutover.md`) and publish a `snek-v*` release (`h264-mc-simd-fusion`, `snek-standalone`, `mir-https-r2`, and `crates-io-materialize` have already landed on `kixel-ai/rattle2` `main`). Clear when `quest/m9/graduate/r2-bucket-cutover.md` is deleted on `kixel-ai/rattle2` `main` and a `snek-v*` release tag is published.
 
 ## Required
 

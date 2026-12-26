@@ -66,11 +66,6 @@ Implementation:
      architectures pass the fresh-store substitution check from
      `https://nix.kixel.quest`.
 
-## Waiting
-
-- kixel-ai/dotfiles: deploy `packages/cache` Worker with [kixel-ai/quest#2582](https://github.com/kixel-ai/quest/pull/2582) so `nix.kixel.quest` accepts `kixel-ai/quest/.github/workflows/nix-cache-publish.yml` as `job_workflow_ref` (pushes return 403 until deployed). Clear when the Worker deployment is live.
-- kixel-ai/quest: publish a release tag containing [kixel-ai/quest#2582](https://github.com/kixel-ai/quest/pull/2582) (`12183fe09094daade7257d99a96b078cc99403f1`; latest is `v0.39.33`) so `.github/workflows/nix-cache.yml` can pin the release tag's full 40-char commit SHA. Clear when a `v*` release tag descending from `12183fe0` exists on `kixel-ai/quest`.
-
 ## Closes
 
 - [#580](https://github.com/moq-dev/kodecs/issues/580)

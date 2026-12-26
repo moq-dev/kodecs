@@ -92,7 +92,7 @@ Implementation steps:
 
 ## Waiting
 
-- kixel-ai/rattle2: standalone `snek`, HTTPS MIR fetch, and crates.io `.rs` materialization land (`quest/m9/graduate/{snek-standalone,mir-https-r2,crates-io-materialize}.md`). Clear when all three quests merge in `kixel-ai/rattle2` and a pinned `snek` release materializes crates.io Rust sources.
+- kixel-ai/rattle2: cut over MIR storage to `https://mir.moq.dev` (`quest/m9/graduate/r2-bucket-cutover.md`) and publish a `snek-v*` release (`snek-standalone`, `mir-https-r2`, and `crates-io-materialize` have already landed on `kixel-ai/rattle2` `main`). Clear when `quest/m9/graduate/r2-bucket-cutover.md` is deleted on `kixel-ai/rattle2` `main` and a `snek-v*` release tag is published.
 
 ## Closes
 

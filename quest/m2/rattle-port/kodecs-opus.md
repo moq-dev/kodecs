@@ -21,7 +21,10 @@ Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
   [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352)'s
   float-DSP spike (`f32`/`Simd<f32, N>`, `wasm32` `simd128` without 64-bit-only
   `core::*_faithful` intrinsics, and proof turnaround) before porting CELT's
-  float transforms and SILK's DSP.
+  float transforms and SILK's DSP. Spike completed in `kixel-ai/rattle2`
+  `bbcd7c6a1` (`quest/m16/aac-decoder-spike.md`), proving `f32`/`Simd<f32, N>`
+  filterbanks bit-exact across AVX2, SSE2, NEON, `wasm32` `simd128`, and scalar
+  with no remaining `mir2rs` float-SIMD blockers.
 
 Staged implementation (may split into sequential sub-quests or stacked PRs at
 claim time — e.g. `range + framing + comb`, `SILK`, `CELT`, `encoder/multistream`):
@@ -64,10 +67,6 @@ claim time — e.g. `range + framing + comb`, `SILK`, `CELT`, `encoder/multistre
 
 - linux - `just ci`, `kodecs-opus-harness`, and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
-
-## Waiting
-
-- kixel-ai/rattle2: float-DSP feasibility spike [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352) reports `f32`/`Simd<f32, N>`, `wasm32`, and proof-turnaround findings for float audio codecs. Clear when [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352) closes with its codegen/ergonomics report and any required `mir2rs` float-SIMD support lands.
 
 ## Required
 

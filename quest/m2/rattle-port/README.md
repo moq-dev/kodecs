@@ -47,11 +47,11 @@ Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
   unblocked (rejected: blocking `kodecs-srt-sender-redesign`; global freeze on
   Linux FFI work; leaving existing-crate big features unblocked).
 - ✅ Track all remaining pure-Rust crate ports as real quests in this epic
-  (gated on `kodecs-h265-rattle.md` for `snek`, with `kodecs-opus` also waiting
-  on [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352)'s
-  float-DSP findings) so blocked feature quests link via real `## Required`
-  dependencies (rejected: gating blocked features only with informal `Waiting`
-  notes).
+  (gated on `kodecs-h265-rattle.md` for `snek`; `kodecs-opus`'s wait on
+  [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352)'s
+  float-DSP spike cleared in `kixel-ai/rattle2` `bbcd7c6a1`) so blocked feature
+  quests link via real `## Required` dependencies (rejected: gating blocked
+  features only with informal `Waiting` notes).
 
 Shared rules for every child quest in this epic:
 
@@ -86,4 +86,4 @@ Shared rules for every child quest in this epic:
 - [Port kodecs-h264 CABAC and motion compensation to native Rattle](/quest/m2/kodecs-h264-cabac-mc-rattle.md) - first `kodecs-h264` Rattle graduation ([#568](https://github.com/moq-dev/kodecs/issues/568)) ahead of the rest of `kodecs-h264`
 - [kodecs-mp4](/quest/m2/kodecs-mp4/README.md) - new container crate written in native Rattle
 - [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - new container crate written in native Rattle
-- [#556](https://github.com/moq-dev/kodecs/issues/556) - `kodecs-aac` Rattle-first codec held pending [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352)
+- [#556](https://github.com/moq-dev/kodecs/issues/556) - `kodecs-aac` Rattle-first codec (float-DSP spike [kixel-ai/rattle2#352](https://github.com/kixel-ai/rattle2/issues/352) completed in `bbcd7c6a1`)
