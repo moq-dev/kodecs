@@ -829,6 +829,9 @@ impl<'a> HwParams<'a> {
 
 	/// Restrict to the sample format `v`, failing if unsupported.
 	pub fn set_format(&self, v: Format) -> Result<()> {
+		if v == Format::Unknown {
+			return Err(Error::invalid("snd_pcm_hw_params_set_format"));
+		}
 		acheck!(snd_pcm_hw_params_set_format((self.1).0, self.0, v as c_int)).map(|_| ())
 	}
 
@@ -841,6 +844,9 @@ impl<'a> HwParams<'a> {
 
 	/// Check that the space allows the sample format `v`, without changing it.
 	pub fn test_format(&self, v: Format) -> Result<()> {
+		if v == Format::Unknown {
+			return Err(Error::invalid("snd_pcm_hw_params_test_format"));
+		}
 		acheck!(snd_pcm_hw_params_test_format((self.1).0, self.0, v as c_int)).map(|_| ())
 	}
 

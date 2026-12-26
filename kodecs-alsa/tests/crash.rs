@@ -15,6 +15,15 @@ use std::{
 /// Names the PCM a child opens.
 const CHILD: &str = "KODECS_ALSA_TEST_PCM";
 
+/// alsa-lib asserts when it uses the unknown format (-1) as a mask index.
+#[test]
+#[cfg_attr(miri, ignore = "loads libasound, which Miri cannot run")]
+fn null_plugin() {
+	if !child() {
+		spawn("null_plugin", "pcm.test { type null }");
+	}
+}
+
 /// alsa-lib's rate converter divides by its period size, which is zero until `hw_params`.
 #[test]
 #[cfg_attr(miri, ignore = "loads libasound, which Miri cannot run")]
@@ -146,6 +155,16 @@ fn misuse(pcm: &mut PCM) {
 		let _ = hw.supports_audio_ts_type(AudioTstampType::Link);
 		let _ = (hw.get_rate(), hw.get_buffer_size(), hw.get_period_time());
 		let _ = hw.set_rate_near(48_000, ValueOr::Nearest);
+		println!("set_format unknown");
+		assert!(matches!(
+			hw.set_format(Format::Unknown),
+			Err(Error::Alsa("snd_pcm_hw_params_set_format", libc::EINVAL))
+		));
+		println!("test_format unknown");
+		assert!(matches!(
+			hw.test_format(Format::Unknown),
+			Err(Error::Alsa("snd_pcm_hw_params_test_format", libc::EINVAL))
+		));
 	}
 	call! { pcm: io_checked::<i16>() }
 }
