@@ -316,6 +316,7 @@ enum Source {
 
 struct Job {
 	source: Source,
+	recon: usize,
 	keyframe: bool,
 	previous: Option<(usize, u32)>,
 	reset: bool,
@@ -358,6 +359,8 @@ pub struct Encoder {
 	/// The driver's NV12 image format, which [`Encoder::submit_nv12`] uploads through; `None` when it has none.
 	nv12: Option<VAImageFormat>,
 	recon: Vec<Surface<()>>,
+	/// Next reconstruction surface to consider after the last successful submission.
+	next_recon: usize,
 	/// Reference from the previous encoded frame: (recon index, pictures after the IDR).
 	reference: Option<(usize, u32)>,
 
@@ -547,6 +550,7 @@ impl Encoder {
 			pending: 0,
 			nv12,
 			recon,
+			next_recon: 0,
 			reference: None,
 			counter: 0,
 			idrs: 0,
@@ -712,8 +716,23 @@ impl Encoder {
 		if is_idr {
 			self.counter = 0;
 		}
-		// Reconstruction rotates independently of the GOP, even on consecutive forced IDRs.
-		let recon_idx = self.reference.map_or(0, |(index, _)| (index + 1) % self.recon.len());
+		// Keep every reconstruction surface used by an in-flight job, plus the current reference,
+		// out of the candidate set. This remains safe after recovery retains a completed prefix.
+		let mut used = vec![false; self.recon.len()];
+		for slot in self.slots.iter().take(self.pending) {
+			if let Some(job) = &slot.job {
+				used[job.recon] = true;
+			}
+		}
+		if !is_idr {
+			if let Some((index, _)) = self.reference {
+				used[index] = true;
+			}
+		}
+		let recon_idx = (0..self.recon.len())
+			.map(|offset| (self.next_recon + offset) % self.recon.len())
+			.find(|&index| !used[index])
+			.expect("reconstruction pool has a free surface");
 		let reference = self.reference.filter(|_| !is_idr).map(|(index, count)| Reference {
 			surface: self.recon[index].id(),
 			count,
@@ -742,12 +761,14 @@ impl Encoder {
 		}
 		self.slots[self.pending].job = Some(Job {
 			source,
+			recon: recon_idx,
 			keyframe: is_idr,
 			previous: self.reference,
 			reset: self.reset_rate_control,
 			synced: false,
 		});
 		self.pending += 1;
+		self.next_recon = (recon_idx + 1) % self.recon.len();
 		self.reference = Some((recon_idx, self.counter));
 		self.counter += 1;
 		self.idrs = self.idrs.wrapping_add(u32::from(is_idr));
