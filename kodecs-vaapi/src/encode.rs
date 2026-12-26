@@ -109,28 +109,10 @@ const LIMIT: u32 = 2048;
 
 /// Encoder configuration. Dimensions must be even (4:2:0 chroma).
 ///
-/// [`Self::new`] defaults to depth one. To specify every field directly, use
-///
-/// ```no_run
-/// use std::num::NonZeroU32;
-///
-/// use kodecs_vaapi::encode::Config;
-/// use kodecs_vaapi::{Codec, Color};
-///
-/// let config = Config {
-///     queue_depth: std::num::NonZeroUsize::MIN,
-///     codec: Codec::H264,
-///     width: 1280,
-///     height: 720,
-///     framerate: 30,
-///     bitrate: NonZeroU32::new(2_000_000).unwrap(),
-///     gop: NonZeroU32::new(60).unwrap(),
-///     qp: None,
-///     device: None,
-///     color: Color::infer(720),
-/// };
-/// ```
+/// [`Self::new`] defaults to depth one. Set the public fields after construction when a
+/// different configuration is needed.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
 	/// Number of pictures in flight, 1 (low latency) through 8.
 	pub queue_depth: NonZeroUsize,

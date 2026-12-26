@@ -9,6 +9,10 @@ Both codecs now separate submission from output. Start with
 for throughput. Before submitting when `is_full()` is true, receive output.
 `try_receive` also returns `Ok(None)` while the oldest output is busy.
 
+`encode::Config` is `#[non_exhaustive]` again. Construct it with `Config::new`
+and set its public fields after construction. This supersedes the plain-struct
+shape introduced by 0.4's #184 migration.
+
 Replace `encode_nv12` with `submit_nv12` and `receive`. The encoder **appends**
 one access unit per successful receipt. To reuse a vector for single frames,
 clear it before each receive. At depth one the loop can be as simple as
