@@ -11,7 +11,7 @@ patch=$artifact/bump.patch
 
 owner=${GITHUB_REPOSITORY%%/*}
 [[ $owner =~ ^[A-Za-z0-9-]+$ ]] || { echo 'invalid repository owner' >&2; exit 1; }
-pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main \
+pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --base main --limit 1000 \
     --json number,headRefName,headRepositoryOwner --jq \
     ".[] | select(.headRepositoryOwner.login == \"$owner\" and (.headRefName | startswith(\"release-plz-\"))) | [.number, .headRefName] | @tsv" | head -n 1)
 pr_number=${pr%%$'\t'*}

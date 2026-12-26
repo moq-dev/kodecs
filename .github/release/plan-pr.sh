@@ -4,7 +4,8 @@ set -euo pipefail
 output=${1:?usage: plan-pr.sh OUTPUT_DIRECTORY}
 mkdir -p "$output"
 summary=$(mktemp)
-trap 'rm -f -- "$summary"' EXIT
+body_file=$(mktemp)
+trap 'rm -f -- "$summary" "$body_file"' EXIT
 release-plz update --update-deps > "$summary"
 
 # Include a generated first changelog and make the patch an explicit index diff.
@@ -32,10 +33,15 @@ if [[ -s $files ]]; then
         for update in "${updates[@]}"; do [[ ${update##* } == "$first_version" ]] || same=false; done
         [[ $same == true ]] && title="chore: release v$first_version"
     fi
-    body=$(printf '## 🤖 New release\n\n%s\n\n---\nThis PR was generated with [release-plz](https://github.com/release-plz/release-plz/).' "$(cat "$summary")")
+    printf '## 🤖 New release\n\n' > "$body_file"
+    cat "$summary" >> "$body_file"
+    printf '\n\n---\nThis PR was generated with [release-plz](https://github.com/release-plz/release-plz/).' >> "$body_file"
 else
     title=''
-    body=''
+    : > "$body_file"
 fi
-jq -n --arg title "$title" --arg body "$body" '{title: $title, body: $body}' > "$output/metadata.json"
+# GitHub limits pull request bodies to 65,536 characters. jq's rawfile and
+# string slice keep the JSON argument bounded while truncating on characters.
+jq -n --arg title "$title" --rawfile body "$body_file" \
+    '{title: $title, body: ($body[0:65536])}' > "$output/metadata.json"
 .github/release/check-bump-artifact.sh "$output"

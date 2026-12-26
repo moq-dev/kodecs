@@ -27,7 +27,7 @@ marker=$(mktemp "$CRATE_SUBJECTS/.missing.XXXXXX")
 printf 'Pending crate attestation for %s@%s\n' "$name" "$version" > "$marker"
 status=0
 "$CARGO_PUBLISH_BIN" "${args[@]}" || status=$?
-if ((status == 0)) && .github/release/crate-subject.sh "$name@$version" "$CRATE_SUBJECTS" "$GITHUB_SHA" >> "$marker" 2>&1; then
+if .github/release/crate-subject.sh "$name@$version" "$CRATE_SUBJECTS" "$GITHUB_SHA" >> "$marker" 2>&1; then
     rm -f -- "$marker"
 fi
 exit "$status"
