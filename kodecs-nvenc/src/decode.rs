@@ -240,9 +240,10 @@ impl Decoder {
 	/// # Errors
 	///
 	/// Returns [`Error::Unsupported`] when the stream has a format, or changes to one, that this
-	/// decoder or GPU cannot decode, and again for each access unit until the format changes. Returns
-	/// [`Error::Cuda`] when the driver fails. Either way this call's pictures are dropped, and the
-	/// next keyframe can decode again.
+	/// decoder or GPU cannot decode, and again for each access unit until the format changes. An
+	/// out-of-range picture index or an excessive callback batch is also unsupported for that
+	/// access unit and can recover on the next packet. Returns [`Error::Cuda`] when the driver fails.
+	/// Either way this call's pictures are dropped, and the next keyframe can decode again.
 	pub fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), Error> {
 		let Ok(payload_size) = c_ulong::try_from(access_unit.len()) else {
 			return Err(cuda::Error::Invalid("the access unit is too long".into()).into());

@@ -34,5 +34,4 @@ Changes:
 
 ## Related
 
-- [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md) - also edits `kodecs-nvenc/src/decode/state.rs` (`self.timestamps` index validation)
 - [Make kodecs-nvenc encode and decode async rings with pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - preserve clearable per-slot `Option<u64>` timestamp tracking

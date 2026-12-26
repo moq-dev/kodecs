@@ -61,11 +61,14 @@ use crate::{
 	VA_RT_FORMAT_YUV420, VA_SLICE_DATA_FLAG_ALL,
 };
 use kodecs_h264::{
-	Marking, Matrix, Mmco, Modification, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile, SliceHeader,
-	SliceType, Sps, Unit,
+	Level, Limits, Marking, Matrix, Mmco, Modification, Nalu, NaluHeader, NaluType, Parser, PicOrderCnt, Pps, Profile,
+	SliceHeader, SliceType, Sps, Unit,
 };
 
 mod h265;
+
+/// Bounds the number of coded pictures one untrusted access unit can start.
+pub(crate) const MAX_PICTURES_PER_CALL: usize = 32;
 
 /// Decoder configuration.
 #[derive(Clone, Debug)]
@@ -465,8 +468,10 @@ impl Decoder {
 	///
 	/// Fails when the access unit holds no Annex-B start code, as
 	/// length-prefixed input does, when it does not decode, and when a picture
-	/// does not download. Only the pictures that did not download are lost: the
-	/// [`DecodeError`] holds every other one that came due, and none stay queued.
+	/// does not download. An access unit holds one picture, so one that starts
+	/// more than 32 fails there, and the rest of it is dropped. Pictures that
+	/// did not download are lost: the [`DecodeError`] holds every other one that
+	/// came due, and none stay queued.
 	pub fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<Vec<Frame>, DecodeError> {
 		let submitted = self.submit(access_unit, timestamp);
 		self.take_frames(submitted)
@@ -493,8 +498,8 @@ impl Decoder {
 	///
 	/// # Errors
 	///
-	/// [`DecodeExportedError::Decode`] when the access unit does not decode,
-	/// holding the pictures that came due before it failed, and
+	/// [`DecodeExportedError::Decode`] when the access unit does not decode or
+	/// starts more than 32 pictures, as for [`Decoder::decode`], holding the pictures that came due before it failed, and
 	/// [`DecodeExportedError::Export`] when a picture that came due could not
 	/// be exported, whether or not the access unit decoded: a decode failure
 	/// in the same call is only logged. On an export
@@ -635,7 +640,11 @@ impl H264 {
 			// The access unit is already in memory, so the budget only has to
 			// bound what a level allows, which the parser caps it to once an SPS
 			// arrives.
-			parser: Parser::new(usize::MAX),
+			parser: Parser::new(
+				Limits::new(Profile::High, false, Level::L6_2)
+					.expect("known H.264 limits")
+					.max_nal_bytes,
+			),
 			in_scope: None,
 			dpb: Dpb::default(),
 			prev_ref_pic_info: PrevReferencePicInfo::default(),
@@ -654,6 +663,7 @@ impl H264 {
 	fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
 		let mut stream = access_unit;
 		let mut current: Option<CurrentPicture> = None;
+		let mut pictures_started: usize = 0;
 
 		loop {
 			let before = stream;
@@ -694,6 +704,10 @@ impl H264 {
 			if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
 				bail!("H.264 {:?} slice: {SCOPE}", header.slice_type);
 			}
+			// A decoder may discard redundant pictures when the primary one decodes (7.4.3).
+			if header.redundant_pic_cnt > 0 {
+				continue;
+			}
 			// The NAL unit from its header byte, before the padding.
 			let start = nalu.payload.as_ptr() as usize - before.as_ptr() as usize - 1;
 			let slice = Slice {
@@ -710,10 +724,20 @@ impl H264 {
 				// so the picture in flight is done.
 				Some(picture) if slice.header.first_mb_in_slice == 0 => {
 					self.finish_picture(picture)?;
+					pictures_started = pictures_started.saturating_add(1);
+					if pictures_started > MAX_PICTURES_PER_CALL {
+						bail!("access unit starts more than {MAX_PICTURES_PER_CALL} H.264 pictures");
+					}
 					self.begin_picture(&slice, timestamp)?
 				}
 				Some(picture) => picture,
-				None => self.begin_picture(&slice, timestamp)?,
+				None => {
+					pictures_started = pictures_started.saturating_add(1);
+					if pictures_started > MAX_PICTURES_PER_CALL {
+						bail!("access unit starts more than {MAX_PICTURES_PER_CALL} H.264 pictures");
+					}
+					self.begin_picture(&slice, timestamp)?
+				}
 			};
 
 			self.decode_slice(&mut picture, slice)?;
@@ -760,6 +784,9 @@ impl H264 {
 		// the old sequence out first. Those handles keep their own surfaces (and
 		// through them the old pool) alive until they are downloaded.
 		self.drain();
+		self.prev_ref_pic_info = PrevReferencePicInfo::default();
+		self.prev_pic_info = PrevPicInfo::default();
+		self.max_long_term_frame_idx_plus1 = 0;
 
 		self.sequence = Some(Sequence::new(&self.display, format)?);
 		Ok(())
@@ -776,8 +803,12 @@ impl H264 {
 		}
 
 		let frame_num = slice.header.frame_num;
-		if frame_num != self.prev_ref_pic_info.frame_num
-			&& frame_num != (self.prev_ref_pic_info.frame_num + 1) % max_frame_num(&sps)
+		let repeated_reference = slice.nal.type_ != NaluType::SliceIdr
+			&& frame_num == self.prev_ref_pic_info.frame_num
+			&& (self.dpb.short_term_refs_iter().next().is_some() || self.dpb.long_term_refs_iter().next().is_some());
+		if repeated_reference
+			|| (frame_num != self.prev_ref_pic_info.frame_num
+				&& frame_num != (self.prev_ref_pic_info.frame_num + 1) % max_frame_num(&sps))
 		{
 			self.handle_frame_num_gap(&sps, frame_num)?;
 		}
@@ -846,6 +877,17 @@ impl H264 {
 
 		let (list0, list1) =
 			self.create_ref_pic_lists(&current.pic, &slice.header, &current.sps, &current.ref_pic_lists)?;
+		let real = |list: &DpbPicRefList<'_, Handle>| {
+			list.iter()
+				.any(|entry| entry.reference.is_some() && !entry.pic.nonexisting)
+		};
+		match slice.header.slice_type {
+			SliceType::P if !real(&list0) => bail!("P slice has no real reference picture"),
+			SliceType::B if !real(&list0) || !real(&list1) => {
+				bail!("B slice has no real reference picture in both lists")
+			}
+			_ => {}
+		}
 		let context = &self.sequence.as_ref().expect("sequence built by apply_sps").context;
 
 		let slice_param = build_slice_param(&slice.header, slice.data.len(), &list0, &list1, &current.pps);
@@ -1273,8 +1315,39 @@ impl Sequence {
 		let config = display
 			.create_config(attrs, format.profile, VAEntrypoint::VAEntrypointVLD)
 			.map_err(|e| anyhow!("create VA config: {e:?}"))?;
-
+		let mut limits = [
+			VAConfigAttrib {
+				type_: VAConfigAttribType::VAConfigAttribMaxPictureWidth,
+				value: 0,
+			},
+			VAConfigAttrib {
+				type_: VAConfigAttribType::VAConfigAttribMaxPictureHeight,
+				value: 0,
+			},
+		];
+		for limit in &mut limits {
+			// A driver that cannot answer reports no limit, and still refuses a context past it.
+			if display
+				.get_config_attributes(
+					format.profile,
+					VAEntrypoint::VAEntrypointVLD,
+					std::slice::from_mut(limit),
+				)
+				.is_err()
+			{
+				limit.value = crate::VA_ATTRIB_NOT_SUPPORTED;
+			}
+		}
 		let (coded_width, coded_height) = format.coded;
+		if limits[0].value != crate::VA_ATTRIB_NOT_SUPPORTED && coded_width > limits[0].value {
+			bail!("coded picture width {coded_width} exceeds VA limit {}", limits[0].value);
+		}
+		if limits[1].value != crate::VA_ATTRIB_NOT_SUPPORTED && coded_height > limits[1].value {
+			bail!(
+				"coded picture height {coded_height} exceeds VA limit {}",
+				limits[1].value
+			);
+		}
 		let context = display
 			.create_context::<()>(&config, coded_width, coded_height, None, true)
 			.map_err(|e| anyhow!("create VA context: {e:?}"))?;
@@ -1455,8 +1528,11 @@ fn pack_nv12(image: &Image<'_>, timestamp: u64, frame_width: u32, frame_height: 
 	let (width, height) = (frame_width as usize, frame_height as usize);
 	let chroma_rows = height / 2;
 
-	let mut data = vec![0u8; width * (height + chroma_rows)];
-	let (luma, chroma) = data.split_at_mut(width * height);
+	let total_rows = height.checked_add(chroma_rows).context("NV12 dimensions overflow")?;
+	let luma_len = width.checked_mul(height).context("NV12 dimensions overflow")?;
+	let total_len = width.checked_mul(total_rows).context("NV12 dimensions overflow")?;
+	let mut data = vec![0u8; total_len];
+	let (luma, chroma) = data.split_at_mut(luma_len);
 	copy_plane(
 		luma,
 		src,

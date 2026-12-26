@@ -507,7 +507,9 @@ miri-crates *crates:
 				# tests one at a time, so split them; the last run takes whatever the others leave.
 				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- fuzz::
 				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- encode::
-				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- --skip fuzz:: --skip encode::
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- decode::test::bounds::
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- --skip fuzz:: --skip encode:: \
+					--skip decode::test::bounds::
 				;;
 			# The crate's other tests issue real system calls, which Miri refuses.
 			kodecs-v4l) miri kodecs-v4l --lib -- enumerate:: arena:: m2m:: ;;

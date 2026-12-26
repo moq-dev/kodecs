@@ -1,5 +1,7 @@
 use super::copy_plane;
 
+mod bounds;
+
 #[test]
 fn a_plane_copies_without_its_padding() {
 	// Two rows of three bytes at offset 1, with a pitch of four.
@@ -147,6 +149,136 @@ fn append(unit: &mut Vec<u8>, padding: u8, bits: &str) {
 	}
 }
 
+/// Writes H.264 pictures of one sequence, one slice each, that both decoders take.
+struct Synthetic {
+	sps: kodecs_h264::Sps,
+	pps: kodecs_h264::Pps,
+}
+
+impl Synthetic {
+	/// A Main profile sequence of `width` by 64 with two reference frames.
+	fn new(width: u32, gaps: bool, order: kodecs_h264::PicOrderCnt) -> Self {
+		use kodecs_h264::{Level, PpsBuilder, Profile, SpsBuilder};
+
+		let mut sps = SpsBuilder::new(Profile::Main, Level::L3)
+			.resolution(width, 64)
+			.max_num_ref_frames(2)
+			.pic_order_cnt(order)
+			.build()
+			.unwrap();
+		sps.gaps_in_frame_num_allowed = gaps;
+		let mut pps = PpsBuilder::new(&sps).build().unwrap();
+		pps.weighted_pred = true;
+		Self { sps, pps }
+	}
+
+	/// A reference picture's slice header, with one entry in each list its type has. Order counts,
+	/// where the sequence sends them, run eight to a frame.
+	fn header(&self, slice_type: kodecs_h264::SliceType, frame_num: u32) -> kodecs_h264::SliceHeader {
+		use kodecs_h264::{Marking, PicOrderCnt, SliceHeader, SliceType, Weight, WeightTable};
+
+		let explicit = slice_type == SliceType::P;
+		SliceHeader {
+			header_bit_size: 0,
+			first_mb_in_slice: 0,
+			slice_type_raw: slice_type as u8,
+			slice_type,
+			pps_id: self.pps.id,
+			colour_plane_id: 0,
+			frame_num,
+			field_pic: false,
+			bottom_field: false,
+			idr_pic_id: None,
+			pic_order_cnt_lsb: match self.sps.pic_order_cnt {
+				PicOrderCnt::Lsb { log2_max_lsb } => (8 * frame_num) % (1 << log2_max_lsb),
+				_ => 0,
+			},
+			delta_pic_order_cnt_bottom: 0,
+			delta_pic_order_cnt: [0; 2],
+			redundant_pic_cnt: 0,
+			direct_spatial_mv_pred: false,
+			num_ref_idx_l0_active: u8::from(slice_type != SliceType::I),
+			num_ref_idx_l1_active: u8::from(slice_type == SliceType::B),
+			modification_l0: None,
+			modification_l1: None,
+			weights: explicit.then(|| WeightTable {
+				luma_log2_denom: 0,
+				chroma_log2_denom: 0,
+				l0: vec![Weight {
+					luma_weight: 1,
+					luma_offset: 0,
+					chroma_weight: [1; 2],
+					chroma_offset: [0; 2],
+				}],
+				l1: Vec::new(),
+			}),
+			marking: Some(Marking::Sliding),
+			cabac_init_idc: 0,
+			slice_qp: self.pps.pic_init_qp,
+			sp_for_switch: false,
+			slice_qs: 0,
+			disable_deblocking_filter_idc: 0,
+			slice_alpha_c0_offset_div2: 0,
+			slice_beta_offset_div2: 0,
+		}
+	}
+
+	/// The parameter sets, as an access unit of their own.
+	fn parameter_sets(&self) -> Vec<u8> {
+		let mut unit = Vec::new();
+		self.sps.write(3, &mut unit).unwrap();
+		self.pps.write(3, &mut unit).unwrap();
+		unit
+	}
+
+	/// The access unit of `header`: I_PCM of luma 50 for an I slice, which the parameter sets
+	/// lead, and otherwise every macroblock skipped.
+	fn unit(&self, header: &kodecs_h264::SliceHeader, ref_idc: u8) -> Vec<u8> {
+		use kodecs_h264::{NaluHeader, NaluType, SliceType};
+
+		let mbs = self.sps.width_mbs * self.sps.height_mbs;
+		let intra = header.slice_type == SliceType::I;
+		let nal = NaluHeader {
+			ref_idc,
+			type_: match header.idr_pic_id {
+				Some(_) => NaluType::SliceIdr,
+				None => NaluType::Slice,
+			},
+		};
+		let mut unit = if intra { self.parameter_sets() } else { Vec::new() };
+		let padding = header.write(nal, &self.sps, &self.pps, &mut unit).unwrap();
+		if intra {
+			// Each macroblock's mb_type is ue(25), I_PCM, then zeros up to a whole byte.
+			append(&mut unit, padding, "000011010");
+			unit.extend([50; 256]);
+			unit.extend([128; 128]);
+			for _ in 1..mbs {
+				unit.extend([0x0d, 0]);
+				unit.extend([50; 256]);
+				unit.extend([128; 128]);
+			}
+			unit.push(0x80);
+		} else {
+			// An mb_skip_run of ue(mbs), every macroblock, then the stop bit.
+			let code = format!("{:b}", mbs + 1);
+			append(&mut unit, padding, &format!("{}{code}1", "0".repeat(code.len() - 1)));
+		}
+		unit
+	}
+
+	fn idr(&self) -> Vec<u8> {
+		let mut header = self.header(kodecs_h264::SliceType::I, 0);
+		header.idr_pic_id = Some(0);
+		header.marking = Some(kodecs_h264::Marking::Idr(false, false));
+		self.unit(&header, 3)
+	}
+
+	/// A reference picture predicting from the first entry of its lists.
+	fn inter(&self, slice_type: kodecs_h264::SliceType, frame_num: u32) -> Vec<u8> {
+		self.unit(&self.header(slice_type, frame_num), 3)
+	}
+}
+
 /// A 64x64 stream whose third picture follows a `frame_num` gap without being a reference, and
 /// each picture's luma, which tells which picture it predicts from.
 ///
@@ -160,109 +292,31 @@ fn append(unit: &mut Vec<u8>, padding: u8, bits: &str) {
 /// | 3 | 3 | yes | 1 |
 /// | 4 | 4 | yes | 3 |
 fn gap_before_a_non_reference() -> [(Vec<u8>, u8); 5] {
-	use kodecs_h264::{
-		Level, Marking, Modification, NaluHeader, NaluType, PicOrderCnt, PpsBuilder, Profile, SliceHeader, SliceType,
-		SpsBuilder, Weight, WeightTable,
-	};
+	use kodecs_h264::{Modification, PicOrderCnt, SliceType};
 
-	const MBS: usize = 16;
 	// Two references: inventing picture 2 a second time evicts picture 1.
-	let mut sps = SpsBuilder::new(Profile::Main, Level::L3)
-		.resolution(64, 64)
-		.max_num_ref_frames(2)
-		.pic_order_cnt(PicOrderCnt::Decode)
-		.build()
-		.unwrap();
-	sps.gaps_in_frame_num_allowed = true;
-	let mut pps = PpsBuilder::new(&sps).build().unwrap();
-	pps.weighted_pred = true;
-
-	let slice = |frame_num: u32, ref_idc: u8, predict: Option<(Option<u32>, i32)>| {
-		let mut unit = Vec::new();
-		let idr = predict.is_none();
-		let slice_type = if idr { SliceType::I } else { SliceType::P };
-		let header = SliceHeader {
-			header_bit_size: 0,
-			first_mb_in_slice: 0,
-			slice_type_raw: slice_type as u8,
-			slice_type,
-			pps_id: pps.id,
-			colour_plane_id: 0,
-			frame_num,
-			field_pic: false,
-			bottom_field: false,
-			idr_pic_id: idr.then_some(0),
-			pic_order_cnt_lsb: 0,
-			delta_pic_order_cnt_bottom: 0,
-			delta_pic_order_cnt: [0; 2],
-			redundant_pic_cnt: 0,
-			direct_spatial_mv_pred: false,
-			num_ref_idx_l0_active: u8::from(!idr),
-			num_ref_idx_l1_active: 0,
-			// abs_diff_pic_num_minus1, back from this picture's number.
-			modification_l0: predict.and_then(|(from, _)| from).map(|from| {
-				vec![Modification {
-					idc: 0,
-					value: frame_num - from - 1,
-				}]
-			}),
-			modification_l1: None,
-			weights: predict.map(|(_, luma_offset)| WeightTable {
-				luma_log2_denom: 0,
-				chroma_log2_denom: 0,
-				l0: vec![Weight {
-					luma_weight: 1,
-					luma_offset,
-					chroma_weight: [1; 2],
-					chroma_offset: [0; 2],
-				}],
-				l1: Vec::new(),
-			}),
-			marking: match (idr, ref_idc) {
-				(true, _) => Some(Marking::Idr(false, false)),
-				(false, 0) => None,
-				(false, _) => Some(Marking::Sliding),
-			},
-			cabac_init_idc: 0,
-			slice_qp: pps.pic_init_qp,
-			sp_for_switch: false,
-			slice_qs: 0,
-			disable_deblocking_filter_idc: 0,
-			slice_alpha_c0_offset_div2: 0,
-			slice_beta_offset_div2: 0,
-		};
-		let nal = NaluHeader {
-			ref_idc,
-			type_: if idr { NaluType::SliceIdr } else { NaluType::Slice },
-		};
-		if idr {
-			sps.write(3, &mut unit).unwrap();
-			pps.write(3, &mut unit).unwrap();
+	let stream = Synthetic::new(64, true, PicOrderCnt::Decode);
+	let slice = |frame_num: u32, ref_idc: u8, from: Option<u32>, luma_offset: i32| {
+		let mut header = stream.header(SliceType::P, frame_num);
+		// abs_diff_pic_num_minus1, back from this picture's number.
+		header.modification_l0 = from.map(|from| {
+			vec![Modification {
+				idc: 0,
+				value: frame_num - from - 1,
+			}]
+		});
+		header.weights.as_mut().unwrap().l0[0].luma_offset = luma_offset;
+		if ref_idc == 0 {
+			header.marking = None;
 		}
-		let padding = header.write(nal, &sps, &pps, &mut unit).unwrap();
-		if idr {
-			// Each macroblock's mb_type is ue(25), I_PCM, then zeros up to a whole byte.
-			append(&mut unit, padding, "000011010");
-			unit.extend([50; 256]);
-			unit.extend([128; 128]);
-			for _ in 1..MBS {
-				unit.extend([0x0d, 0]);
-				unit.extend([50; 256]);
-				unit.extend([128; 128]);
-			}
-			unit.push(0x80);
-		} else {
-			// An mb_skip_run of ue(16), every macroblock, then the stop bit.
-			append(&mut unit, padding, "0000100011");
-		}
-		unit
+		stream.unit(&header, ref_idc)
 	};
 	[
-		(slice(0, 3, None), 50),
-		(slice(1, 3, Some((None, 8))), 58),
-		(slice(3, 0, Some((Some(1), 16))), 74),
-		(slice(3, 3, Some((Some(1), 32))), 90),
-		(slice(4, 3, Some((None, 1))), 91),
+		(stream.idr(), 50),
+		(slice(1, 3, None, 8), 58),
+		(slice(3, 0, Some(1), 16), 74),
+		(slice(3, 3, Some(1), 32), 90),
+		(slice(4, 3, None, 1), 91),
 	]
 }
 

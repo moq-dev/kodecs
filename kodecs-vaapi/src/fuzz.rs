@@ -137,6 +137,12 @@ fn run(codec: Codec, data: &[u8]) -> Option<usize> {
 		// Every call empties the queue, failed ones included, so what is left is the DPB, the
 		// pool's free surfaces, each at most a picture over the DPB, and what the caller holds.
 		let live = mock.state().live_surfaces();
+		let peak = mock.state().peak_live_surfaces;
+		assert!(
+			peak <= crate::decode::MAX_PICTURES_PER_CALL + 2 * (MAX_DPB_FRAMES + 1) + sink.held.len(),
+			"{peak} peak surfaces alive with {} held",
+			sink.held.len()
+		);
 		assert!(
 			live <= 2 * (MAX_DPB_FRAMES + 1) + sink.held.len(),
 			"{live} surfaces alive with {} held",

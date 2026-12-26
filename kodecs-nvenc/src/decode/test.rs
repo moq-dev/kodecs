@@ -558,3 +558,66 @@ fn buffers_are_reused() {
 	// Each mapped surface is a mock allocation too.
 	assert_eq!(cuda::lock(&device.memory).allocated - surfaces, 5 + 1);
 }
+
+#[test]
+fn refuses_too_many_decode_surfaces() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(H264));
+	let mut format = Format::new(64, 32);
+	format.surfaces = 33;
+	let error = feed(&mut decoder, 0, &[Sequence(format)]).expect_err("surface count must be bounded");
+	assert!(matches!(error, Error::Unsupported(message) if message.contains("above the limit of 32")));
+	drop(decoder);
+	assert_released(&device);
+}
+
+#[test]
+fn refuses_out_of_range_curr_pic_idx() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(H264));
+	let format = Format::new(64, 32);
+	let error = feed(&mut decoder, 0, &[Sequence(format), decode(4, 1)]).expect_err("CurrPicIdx must be bounded");
+	assert!(matches!(error, Error::Unsupported(message) if message.contains("CurrPicIdx 4")));
+	drop(decoder);
+	assert_released(&device);
+}
+
+#[test]
+fn caps_callbacks_per_parse_call() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(H264));
+	let format = Format::new(64, 32);
+	let events = std::iter::once(Sequence(format))
+		.chain((0..17).map(|_| decode(0, 1)))
+		.collect::<Vec<_>>();
+	let error = feed(&mut decoder, 0, &events).expect_err("decode callback burst must be bounded");
+	assert!(matches!(error, Error::Unsupported(message) if message.contains("decode callbacks")));
+	drop(decoder);
+	assert_released(&device);
+}
+
+#[test]
+fn evicts_cuda_buffers_past_the_free_list_capacity() {
+	let device = Mock::new();
+	let pool = cuda::Buffers::new(&device.shared(), Size::new(4, 4), 2).unwrap();
+	let buffers = (0..4).map(|_| pool.alloc().unwrap()).collect::<Vec<_>>();
+	drop(buffers);
+	assert_eq!(device.live(), 2, "only the configured free-list capacity is retained");
+	drop(pool);
+	assert_eq!(device.live(), 0);
+}
+
+#[test]
+fn caps_display_callbacks_per_parse_call() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(H264));
+	let format = Format::new(64, 32);
+	let events = std::iter::once(Sequence(format))
+		.chain(std::iter::once(decode(0, 1)))
+		.chain((0..7).map(|_| Display(0)))
+		.collect::<Vec<_>>();
+	let error = feed(&mut decoder, 0, &events).expect_err("display callback burst must be bounded");
+	assert!(matches!(error, Error::Unsupported(message) if message.contains("display callbacks")));
+	drop(decoder);
+	assert_released(&device);
+}

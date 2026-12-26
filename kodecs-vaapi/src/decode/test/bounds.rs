@@ -1,0 +1,391 @@
+//! What the decoder refuses to hand the driver: pictures, sizes, and references a hostile or
+//! damaged stream asks for. `just miri` runs them in a process of their own.
+
+use super::Synthetic;
+
+/// A test stream, by its path in the workspace.
+fn data(path: &str) -> Vec<u8> {
+	let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+	let path = root.join("..").join(path);
+	std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"))
+}
+
+#[test]
+fn caps_pictures_started_in_one_access_unit() {
+	use crate::decode::{probe, Decoder};
+	use crate::{
+		mock::{Mock, State},
+		Codec,
+	};
+	let stream = data("kodecs-h264/tests/data/bframes_64x64_pattern_30f.h264");
+	let mut input = stream.clone();
+	input.extend_from_slice(&stream);
+	let (display, _mock) = Mock::open(State::default());
+	probe(&display, Codec::H264, None).unwrap();
+	let mut decoder = Decoder::from_display(display, Codec::H264).unwrap();
+	let error = decoder.decode(&input, 0).expect_err("33rd picture must be refused");
+	assert!(format!("{error:#}").contains("more than 32 H.264 pictures"));
+}
+
+#[test]
+fn rejects_driver_picture_dimensions() {
+	use crate::mock::{Mock, State};
+	use crate::{Codec, VAProfile};
+	let (display, _mock) = Mock::open(State {
+		max_picture_width: Some(32),
+		max_picture_height: Some(32),
+		..State::default()
+	});
+	let format = crate::decode::Format {
+		codec: Codec::H265,
+		profile: VAProfile::VAProfileHEVCMain,
+		coded: (64, 64),
+		visible: (64, 64),
+		max_dpb_frames: 1,
+	};
+	let error = crate::decode::Sequence::new(&display, format)
+		.err()
+		.expect("driver dimensions must be enforced");
+	assert!(error.to_string().contains("coded picture width"));
+}
+
+#[test]
+fn caps_h265_pictures_started_in_one_access_unit() {
+	use crate::decode::{probe, Decoder};
+	use crate::{
+		mock::{Mock, State},
+		Codec,
+	};
+	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+	let mut input = Vec::new();
+	for _ in 0..4 {
+		input.extend_from_slice(&stream);
+	}
+	let (display, _mock) = Mock::open(State::default());
+	probe(&display, Codec::H265, None).unwrap();
+	let mut decoder = Decoder::from_display(display, Codec::H265).unwrap();
+	let error = decoder
+		.decode(&input, 0)
+		.expect_err("33rd H.265 picture must be refused");
+	assert!(format!("{error:#}").contains("more than 32 H.265 pictures"));
+}
+
+#[test]
+fn h265_setup_failure_can_retry_without_stale_state() {
+	use crate::decode::{probe, Decoder};
+	use crate::{
+		mock::{Mock, State},
+		Codec,
+	};
+	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+	let (display, mock) = Mock::open(State {
+		fail_buffers: true,
+		..State::default()
+	});
+	probe(&display, Codec::H265, None).unwrap();
+	let mut decoder = Decoder::from_display(display, Codec::H265).unwrap();
+	assert!(decoder.decode(&stream, 0).is_err());
+	mock.state().fail_buffers = false;
+	decoder
+		.decode(&stream, 1)
+		.expect("decoder recovers after setup failure");
+}
+
+/// A decoder on the fake driver, and the fake.
+fn mocked(codec: crate::Codec) -> (crate::decode::Decoder, std::sync::Arc<crate::mock::Mock>) {
+	let (display, mock) = crate::mock::Mock::open(crate::mock::State::default());
+	(crate::decode::Decoder::from_display(display, codec).unwrap(), mock)
+}
+
+/// Decodes `unit`, which must fail for `reason`, and checks its picture is never output.
+fn refused(decoder: &mut crate::decode::Decoder, unit: &[u8], timestamp: u64, reason: &str) {
+	let failed = decoder.decode(unit, timestamp).expect_err(reason);
+	assert!(format!("{:#}", failed.error).contains(reason), "{:#}", failed.error);
+	assert!(failed.frames.iter().all(|frame| frame.timestamp != timestamp));
+}
+
+/// The timestamps of the pictures left in `decoder`.
+fn flushed(decoder: &mut crate::decode::Decoder) -> Vec<u64> {
+	let frames = decoder.flush().expect("the fake downloads");
+	frames.iter().map(|frame| frame.timestamp).collect()
+}
+
+const LSB: kodecs_h264::PicOrderCnt = kodecs_h264::PicOrderCnt::Lsb { log2_max_lsb: 4 };
+
+/// A stream joined at an inter picture has nothing to predict from until its next IDR picture.
+#[test]
+fn an_h264_inter_slice_on_an_empty_dpb_is_refused() {
+	use kodecs_h264::SliceType::{B, P};
+
+	let stream = Synthetic::new(64, false, LSB);
+	for (slice_type, reason) in [
+		(P, "P slice has no real reference"),
+		(B, "B slice has no real reference"),
+	] {
+		let (mut decoder, _mock) = mocked(crate::Codec::H264);
+		assert!(decoder.decode(&stream.parameter_sets(), 0).unwrap().is_empty());
+		refused(&mut decoder, &stream.inter(slice_type, 1), 1, reason);
+
+		let mut frames = decoder.decode(&stream.idr(), 2).expect("an IDR picture recovers");
+		frames.extend(
+			decoder
+				.decode(&stream.inter(slice_type, 1), 3)
+				.expect("it has a reference"),
+		);
+		let mut timestamps: Vec<_> = frames.iter().map(|frame| frame.timestamp).collect();
+		timestamps.extend(flushed(&mut decoder));
+		assert_eq!(timestamps, [2, 3]);
+	}
+}
+
+/// A `frame_num` gap as long as the reference window leaves only invented pictures, which hold
+/// nothing to predict from (8.2.5.2).
+#[test]
+fn an_h264_inter_slice_on_an_all_nonexisting_dpb_is_refused() {
+	use kodecs_h264::SliceType::{B, P};
+
+	for order in [LSB, kodecs_h264::PicOrderCnt::Decode] {
+		let stream = Synthetic::new(64, true, order);
+		for (slice_type, reason) in [
+			(P, "P slice has no real reference"),
+			(B, "B slice has no real reference"),
+		] {
+			let (mut decoder, _mock) = mocked(crate::Codec::H264);
+			decoder.submit(&stream.idr(), 0).unwrap();
+			refused(&mut decoder, &stream.inter(slice_type, 5), 1, reason);
+			let crate::decode::Inner::H264(inner) = &decoder.inner else {
+				unreachable!()
+			};
+			let references: Vec<_> = inner
+				.dpb
+				.short_term_refs_iter()
+				.map(|entry| entry.pic.nonexisting)
+				.collect();
+			assert_eq!(references, [true, true], "the gap evicted the IDR picture");
+
+			flushed(&mut decoder);
+			decoder.submit(&stream.idr(), 2).expect("an IDR picture recovers");
+			decoder
+				.submit(&stream.inter(slice_type, 1), 3)
+				.expect("it has a reference");
+			assert_eq!(flushed(&mut decoder), [2, 3]);
+		}
+	}
+}
+
+/// A slice may activate more references than the DPB holds (8.2.4.2), but not name a missing one.
+#[test]
+fn an_h264_slice_names_only_references_the_dpb_holds() {
+	use kodecs_h264::{Modification, SliceType};
+
+	let stream = Synthetic::new(64, false, LSB);
+	let (mut decoder, _mock) = mocked(crate::Codec::H264);
+	decoder.submit(&stream.idr(), 0).unwrap();
+
+	let mut header = stream.header(SliceType::P, 1);
+	header.modification_l0 = Some(vec![Modification { idc: 0, value: 1 }]);
+	refused(
+		&mut decoder,
+		&stream.unit(&header, 3),
+		1,
+		"no short-term reference with pic_num",
+	);
+
+	header.modification_l0 = None;
+	header.num_ref_idx_l0_active = 3;
+	let weights = &mut header.weights.as_mut().unwrap().l0;
+	weights.resize(3, weights[0]);
+	decoder
+		.submit(&stream.unit(&header, 3), 2)
+		.expect("a short list is valid while no macroblock uses its empty entries");
+	assert_eq!(flushed(&mut decoder), [0, 2]);
+}
+
+/// No frame repeats the `frame_num` of the reference before it (7.4.3), so one that does follows
+/// the loss of every number between.
+#[test]
+fn a_repeated_h264_frame_num_is_a_gap() {
+	use kodecs_h264::SliceType::P;
+
+	// Where gaps are not allowed the picture is refused, and the stream goes on past it.
+	let stream = Synthetic::new(64, false, LSB);
+	let (mut decoder, _mock) = mocked(crate::Codec::H264);
+	let mut timestamps = Vec::new();
+	let mut take = |frames: Vec<crate::decode::Frame>| timestamps.extend(frames.iter().map(|frame| frame.timestamp));
+	take(decoder.decode(&stream.idr(), 0).unwrap());
+	refused(&mut decoder, &stream.inter(P, 0), 1, "invalid frame_num 0");
+	take(decoder.decode(&stream.inter(P, 1), 2).unwrap());
+	refused(&mut decoder, &stream.inter(P, 1), 3, "invalid frame_num 1");
+	take(decoder.decode(&stream.inter(P, 2), 4).unwrap());
+	take(decoder.flush().unwrap());
+	assert_eq!(timestamps, [0, 2, 4]);
+
+	// Where they are, the invented frames evict every real one.
+	let stream = Synthetic::new(64, true, LSB);
+	let (mut decoder, _mock) = mocked(crate::Codec::H264);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	decoder.submit(&stream.inter(P, 1), 1).unwrap();
+	refused(&mut decoder, &stream.inter(P, 1), 2, "P slice has no real reference");
+}
+
+/// A picture that changes the sequence without an IDR derives its order count from a fresh start,
+/// not from the last pictures of the sequence before.
+#[test]
+fn an_sps_change_forgets_the_previous_order_count() {
+	use kodecs_h264::{PicOrderCnt, SliceType};
+
+	// Order count type 0 carries over the last reference's count, type 2 the last picture's
+	// frame_num.
+	for order in [LSB, PicOrderCnt::Decode] {
+		let (mut decoder, _mock) = mocked(crate::Codec::H264);
+		let old = Synthetic::new(64, false, order.clone());
+		decoder.submit(&old.idr(), 0).unwrap();
+		decoder.submit(&old.inter(SliceType::P, 1), 1).unwrap();
+		let crate::decode::Inner::H264(inner) = &mut decoder.inner else {
+			unreachable!()
+		};
+		inner.max_long_term_frame_idx_plus1 = 2;
+
+		let new = Synthetic::new(128, false, order);
+		decoder
+			.submit(&new.inter(SliceType::I, 0), 2)
+			.expect("an I picture needs no reference");
+		let crate::decode::Inner::H264(inner) = &decoder.inner else {
+			unreachable!()
+		};
+		assert_eq!(inner.max_long_term_frame_idx_plus1, 0);
+		let orders: Vec<_> = inner
+			.dpb
+			.entries()
+			.iter()
+			.map(|entry| entry.pic.pic_order_cnt)
+			.collect();
+		assert_eq!(orders, [0], "only the new sequence is left, counted from zero");
+		assert_eq!(flushed(&mut decoder), [0, 1, 2]);
+	}
+}
+
+/// `main_64x64_bframes_10f.h265`: its parameter sets, then its pictures in decoding order.
+fn h265_pictures() -> (Vec<u8>, Vec<Vec<u8>>) {
+	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+	let starts: Vec<_> = (0..stream.len() - 3)
+		.filter(|&at| stream[at..].starts_with(&[0, 0, 1]))
+		.collect();
+	let (mut sets, mut pictures) = (Vec::new(), Vec::new());
+	for (index, &start) in starts.iter().enumerate() {
+		let unit = &stream[start..starts.get(index + 1).copied().unwrap_or(stream.len())];
+		match (unit[3] >> 1) & 0x3f {
+			0..=31 => pictures.push(unit.to_vec()),
+			// The stream repeats the same sets before its second random access point.
+			32..=34 if pictures.is_empty() => sets.extend_from_slice(unit),
+			_ => {}
+		}
+	}
+	assert_eq!(pictures.len(), 10);
+	(sets, pictures)
+}
+
+/// Level 8.5 bounds no picture size, so its sequences are refused before the driver allocates
+/// anything for them.
+#[test]
+fn h265_level_8_5_is_refused_before_allocating() {
+	let (sets, pictures) = h265_pictures();
+	// Annex B hides no start code in the SPS, whose level is its 15th byte with emulation
+	// prevention removed: the header, a byte of ids, and the 11 bytes of the general profile.
+	let sps = (0..sets.len())
+		.find(|&at| sets[at..].starts_with(&[0, 0, 1, 0x42]))
+		.unwrap()
+		+ 3;
+	let mut zeros = 0;
+	let mut payload = Vec::new();
+	for (at, &byte) in sets.iter().enumerate().skip(sps) {
+		if zeros == 2 && byte == 3 {
+			zeros = 0;
+			continue;
+		}
+		zeros = if byte == 0 { zeros + 1 } else { 0 };
+		payload.push(at);
+	}
+	let mut unbounded = sets.clone();
+	assert_eq!(unbounded[payload[14]], 30, "the stream is Level 1");
+	unbounded[payload[14]] = 255;
+
+	let (mut decoder, mock) = mocked(crate::Codec::H265);
+	decoder
+		.submit(&unbounded, 0)
+		.expect("the parser takes Level 8.5 for remuxers");
+	refused(&mut decoder, &pictures[0], 0, "Level 8.5");
+	assert_eq!(mock.state().peak_live_surfaces, 0);
+	assert_eq!(mock.state().live_contexts(), 0);
+
+	decoder.submit(&sets, 1).unwrap();
+	decoder
+		.submit(&pictures[0], 1)
+		.expect("the same sequence at Level 1 decodes");
+	assert_eq!(flushed(&mut decoder), [1]);
+}
+
+/// An H.265 slice must not activate a reference the DPB lacks, whether the DPB is empty, holds
+/// only pictures its reference picture set does not name, or lacks just one that it does.
+#[test]
+fn an_h265_slice_with_a_missing_reference_is_refused() {
+	let (sets, pictures) = h265_pictures();
+	// In decoding order: the IDR picture, a P picture, and a B picture between the two.
+	for held in [&[][..], &[0]] {
+		let (mut decoder, _mock) = mocked(crate::Codec::H265);
+		decoder.submit(&sets, 0).unwrap();
+		for &index in held {
+			decoder.submit(&pictures[index], index as u64).unwrap();
+		}
+		refused(&mut decoder, &pictures[2], 2, "names a missing H.265 reference picture");
+		// A refused first picture leaves the next one to start the stream.
+		let crate::decode::Inner::H265(inner) = &decoder.inner else {
+			unreachable!()
+		};
+		assert_eq!(inner.first_picture_in_bitstream, held.is_empty());
+		assert_eq!(inner.first_picture_after_eos, held.is_empty());
+		flushed(&mut decoder);
+
+		// The stream decodes whole from its next IDR picture.
+		let mut timestamps = Vec::new();
+		for (index, picture) in pictures.iter().enumerate() {
+			let frames = decoder
+				.decode(picture, 10 + index as u64)
+				.unwrap_or_else(|e| panic!("picture {index}: {e:#}"));
+			timestamps.extend(frames.iter().map(|frame| frame.timestamp));
+		}
+		timestamps.extend(flushed(&mut decoder));
+		timestamps.sort_unstable();
+		assert_eq!(timestamps, (10..20).collect::<Vec<_>>());
+	}
+}
+
+/// A driver that cannot say its picture limits has none to enforce.
+#[test]
+fn a_failed_limit_query_is_no_limit() {
+	let (mut decoder, mock) = mocked(crate::Codec::H264);
+	mock.state().fail_attributes = true;
+	let stream = Synthetic::new(64, false, LSB);
+	decoder.submit(&stream.idr(), 0).expect("the driver takes the picture");
+	assert_eq!(flushed(&mut decoder), [0]);
+}
+
+/// A redundant copy of a picture that decoded is discarded, not taken for a repeated `frame_num`.
+#[test]
+fn a_redundant_h264_picture_is_skipped() {
+	use kodecs_h264::SliceType::P;
+
+	let mut stream = Synthetic::new(64, false, LSB);
+	stream.pps.redundant_pic_cnt_present = true;
+	let (mut decoder, _mock) = mocked(crate::Codec::H264);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	let mut unit = stream.inter(P, 1);
+	let mut copy = stream.header(P, 1);
+	copy.redundant_pic_cnt = 1;
+	unit.extend(stream.unit(&copy, 3));
+	decoder.submit(&unit, 1).expect("the primary picture decodes");
+	decoder
+		.submit(&stream.inter(P, 2), 2)
+		.expect("its successor follows it");
+	assert_eq!(flushed(&mut decoder), [0, 1, 2]);
+}

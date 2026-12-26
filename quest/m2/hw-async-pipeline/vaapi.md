@@ -41,7 +41,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` runtime performance audit):
   breaking `kodecs-vaapi` error-taxonomy release).
 - ✅ Enforce at most one coded picture per `Decoder::submit` access unit in this
   breaking `m2` release (building on the non-breaking 32-picture per-call cap in
-  [hw-decode-bounds-and-missing-refs](/quest/m1/hw-decode-bounds-and-missing-refs.md)),
+  hw-decode-bounds-and-missing-refs),
   returning `DecodeErrorKind::Limit` on multi-picture access units (decided
   2026-12-25, maintainer-delegated, `/quest-plan` untrusted-media audit;
   rejected: enforcing single-picture refusal in non-breaking `m1`).
@@ -113,7 +113,7 @@ Design:
     corrupt-AU loss. Mark `decode::Config` `#[non_exhaustive]` and expose
     configurable `max_size: Option<(u32, u32)>` / `max_level` fields building on
     the hard default ceilings landed in
-    [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md),
+    Bound hardware decoder allocations and fail loud on missing references,
     and enforce at most one coded picture per `Decoder::submit` access unit
     (returning `DecodeErrorKind::Limit` on a second coded picture instead of
     `m1`'s transitional 32-picture multi-frame cap).
@@ -131,5 +131,4 @@ Design:
 - [NVENC async ring & pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - sibling hardware codec quest
 - [Nightly VA-API tests](/quest/m1/nightly-vaapi.md) - non-blocking automated runner quest
 - [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m2/h264-streaming-slice-header.md) - removes triple-scan in `kodecs-vaapi/src/decode.rs`
-- [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md) - lands non-breaking default bounds and missing-reference refusal first
 - [moq-dev/moq#13809](https://github.com/moq-dev/moq/issues/13809) - downstream `moq-video` adoption

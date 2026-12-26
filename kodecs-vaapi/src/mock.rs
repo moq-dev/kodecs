@@ -88,6 +88,11 @@ pub(crate) struct State {
 	pub(crate) fail_configs: bool,
 	/// Whether the driver has no `VAEntrypointVideoProc`.
 	pub(crate) lacks_vpp: bool,
+	/// Optional VA decoder picture limits to report.
+	pub(crate) max_picture_width: Option<u32>,
+	pub(crate) max_picture_height: Option<u32>,
+	/// Whether `vaGetConfigAttributes` fails.
+	pub(crate) fail_attributes: bool,
 	/// Whether `vaCreateContext` fails.
 	pub(crate) fail_contexts: bool,
 	/// Surfaces that fail to sync, as a picture that did not decode does.
@@ -101,6 +106,8 @@ pub(crate) struct State {
 	pub(crate) on_map: Option<Box<dyn FnOnce() + Send>>,
 	/// Surfaces the caller still holds an export of, which no picture may be decoded into.
 	pub(crate) held: Vec<VASurfaceID>,
+	/// Peak number of live surfaces observed.
+	pub(crate) peak_live_surfaces: usize,
 	/// Whether importing a DMA-BUF fails.
 	pub(crate) refuse_imports: bool,
 	/// Entrypoints whose contexts fail `vaEndPicture`.
@@ -681,6 +688,7 @@ impl VaApi for Mock {
 				ended: None,
 			},
 		);
+		state.peak_live_surfaces = state.peak_live_surfaces.max(state.own.live.surfaces.len());
 		// Safe because libva's contract makes `num_surfaces` IDs at `surfaces` writable.
 		unsafe { surfaces.write(id) };
 		status(false)
@@ -1224,6 +1232,9 @@ impl VaApi for Mock {
 		attrib_list: *mut VAConfigAttrib,
 		num_attribs: c_int,
 	) -> VAStatus {
+		if self.check(dpy).fail_attributes {
+			return status(true);
+		}
 		if self.check(dpy).lacks_vpp && entrypoint == VAEntrypoint::VAEntrypointVideoProc {
 			return status(true);
 		}
@@ -1235,6 +1246,12 @@ impl VaApi for Mock {
 			VAConfigAttribType::VAConfigAttribRateControl => VA_RC_CBR,
 			VAConfigAttribType::VAConfigAttribEncPackedHeaders => {
 				VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE | VA_ENC_PACKED_HEADER_SLICE
+			}
+			VAConfigAttribType::VAConfigAttribMaxPictureWidth => {
+				self.check(dpy).max_picture_width.unwrap_or(VA_ATTRIB_NOT_SUPPORTED)
+			}
+			VAConfigAttribType::VAConfigAttribMaxPictureHeight => {
+				self.check(dpy).max_picture_height.unwrap_or(VA_ATTRIB_NOT_SUPPORTED)
 			}
 			other => {
 				ensure!(false, "a query for attribute {other}, which the fake does not answer");

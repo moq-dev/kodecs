@@ -16,9 +16,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _};
-use kodecs_h265::{Nalu, NaluType, Parser, Pps, ScalingLists, Slice, SliceHeader, Sps};
+use kodecs_h265::{Level, Nalu, NaluType, Parser, Pps, ScalingLists, Slice, SliceHeader, Sps};
 
-use super::{create_buffer, run, Format, Handle, Sequence};
+use super::{create_buffer, run, Format, Handle, Sequence, MAX_PICTURES_PER_CALL};
 use crate::codec::h265::dpb::{Dpb, DpbEntry};
 use crate::codec::h265::picture::{PictureData, Reference};
 use crate::codec::Codec;
@@ -49,8 +49,8 @@ pub(super) struct Decoder {
 	sps: Option<Arc<Sps>>,
 	/// PrevTid0Pic of 8.3.1, which the next picture's order count derives from.
 	prev_tid0_pic: Option<PictureData>,
-	first_picture_in_bitstream: bool,
-	first_picture_after_eos: bool,
+	pub(super) first_picture_in_bitstream: bool,
+	pub(super) first_picture_after_eos: bool,
 	/// NoRaslOutputFlag of the last IRAP picture, which decides whether the
 	/// RASL pictures after it can be decoded at all.
 	irap_no_rasl_output_flag: bool,
@@ -59,6 +59,8 @@ pub(super) struct Decoder {
 	pub(super) sequence: Option<Sequence>,
 	/// Pictures bumped out of the DPB, in output order, awaiting download.
 	pub(super) ready: Vec<Handle>,
+	/// A replaced VA sequence retained until picture setup succeeds, for rollback.
+	replaced_sequence: Option<Sequence>,
 	/// Drop order: everything above borrows the display.
 	display: Display,
 }
@@ -168,6 +170,7 @@ impl Decoder {
 			irap_no_rasl_output_flag: false,
 			sequence: None,
 			ready: Vec::new(),
+			replaced_sequence: None,
 			display,
 		}
 	}
@@ -176,6 +179,9 @@ impl Decoder {
 	pub(super) fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
 		// A skipped RASL still owns its dependent segments until the picture ends.
 		let mut current: Option<(SliceHeader, Arc<Pps>, Option<CurrentPicture>)> = None;
+		let mut pictures_started = 0;
+		// Whether the picture in `current` started the bitstream, or followed an end of sequence.
+		let mut starts = (false, false);
 
 		for nalu in nalus(access_unit)? {
 			let nalu = match nalu {
@@ -214,6 +220,10 @@ impl Decoder {
 						if let Some((_, _, Some(picture))) = current.take() {
 							self.finish_picture(picture)?;
 						}
+						pictures_started += 1;
+						if pictures_started > MAX_PICTURES_PER_CALL {
+							bail!("access unit starts more than {MAX_PICTURES_PER_CALL} H.265 pictures");
+						}
 					}
 					let pps = self
 						.parser
@@ -231,14 +241,26 @@ impl Decoder {
 							*active_pps = pps;
 						}
 					} else {
+						if !slice.header.first_slice_segment_in_pic_flag {
+							pictures_started += 1;
+							if pictures_started > MAX_PICTURES_PER_CALL {
+								bail!("access unit starts more than {MAX_PICTURES_PER_CALL} H.265 pictures");
+							}
+						}
 						if slice.header.dependent_slice_segment_flag {
 							bail!("dependent slice segment without an independent segment in this picture");
 						}
+						starts = (self.first_picture_in_bitstream, self.first_picture_after_eos);
 						let picture = self.begin_picture(&slice, timestamp)?;
 						current = Some((slice.header.clone(), pps, picture));
 					}
 					if let Some((_, _, Some(picture))) = current.as_mut() {
-						self.decode_slice(picture, &slice)?;
+						if let Err(error) = self.decode_slice(picture, &slice) {
+							// The next picture is the first instead, so a CRA picture's RASL
+							// pictures are skipped rather than missing their references.
+							(self.first_picture_in_bitstream, self.first_picture_after_eos) = starts;
+							return Err(error);
+						}
 					}
 				}
 				NaluType::Eos => {
@@ -300,8 +322,16 @@ impl Decoder {
 		// the old sequence out first. Those handles keep their own surfaces (and
 		// through them the old pool) alive until they are downloaded.
 		self.drain();
-
-		self.sequence = Some(Sequence::new(&self.display, format)?);
+		let previous = self.sequence.take();
+		let sequence = match Sequence::new(&self.display, format) {
+			Ok(sequence) => sequence,
+			Err(error) => {
+				self.sequence = previous;
+				return Err(error);
+			}
+		};
+		self.replaced_sequence = previous;
+		self.sequence = Some(sequence);
 		Ok(())
 	}
 
@@ -311,6 +341,36 @@ impl Decoder {
 	/// Returns `None` for a RASL picture whose IRAP picture started the stream
 	/// over, which may refer to pictures that were never decoded (8.1.3).
 	fn begin_picture(&mut self, slice: &Slice, timestamp: u64) -> anyhow::Result<Option<CurrentPicture>> {
+		let dpb = self.dpb.snapshot();
+		let ready = self.ready.clone();
+		let sps_before = self.sps.clone();
+		let state = (
+			self.first_picture_in_bitstream,
+			self.first_picture_after_eos,
+			self.irap_no_rasl_output_flag,
+			self.prev_tid0_pic.clone(),
+		);
+		let result = self.begin_picture_inner(slice, timestamp);
+		if result.is_err() {
+			self.dpb = dpb;
+			self.ready = ready;
+			self.sps = sps_before;
+			if let Some(sequence) = self.replaced_sequence.take() {
+				self.sequence = Some(sequence);
+			}
+			(
+				self.first_picture_in_bitstream,
+				self.first_picture_after_eos,
+				self.irap_no_rasl_output_flag,
+				self.prev_tid0_pic,
+			) = state;
+		} else {
+			self.replaced_sequence = None;
+		}
+		result
+	}
+
+	fn begin_picture_inner(&mut self, slice: &Slice, timestamp: u64) -> anyhow::Result<Option<CurrentPicture>> {
 		let pps = Arc::clone(
 			self.parser
 				.get_pps(slice.header.pic_parameter_set_id)
@@ -514,6 +574,20 @@ impl Decoder {
 		}
 
 		let [list0, list1] = current.rps.ref_pic_lists(&slice.header)?;
+		for (name, list) in [("list0", &list0[..]), ("list1", &list1[..])] {
+			for entry in list {
+				let Some(entry) = entry else {
+					bail!("{name} names a missing H.265 reference picture");
+				};
+				if !current
+					.references
+					.iter()
+					.any(|reference| Rc::ptr_eq(&reference.0, &entry.0))
+				{
+					bail!("{name} names a reference outside the active H.265 DPB");
+				}
+			}
+		}
 		let slice_param = build_slice_param(slice, &pps.sps, &list0, &list1, &current.references)?;
 
 		let context = &self.sequence.as_ref().expect("sequence built by apply_sps").context;
@@ -611,6 +685,15 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	// decodable by a Main decoder.
 	let ptl = &sps.profile_tier_level;
 	let general = &ptl.general;
+	if ptl.general_level_idc == 255 {
+		bail!("H.265 Level 8.5 is outside the decoder's bounded scope");
+	}
+	if sps.pic_size_in_samples_y > Level::L6_2.max_luma_ps() {
+		bail!(
+			"H.265 picture has {} luma samples, past Level 6.2",
+			sps.pic_size_in_samples_y
+		);
+	}
 	let main = matches!(general.profile_idc, 1..=3) || general.profile_compatibility_flag[1..=3].contains(&true);
 	if !main {
 		bail!(

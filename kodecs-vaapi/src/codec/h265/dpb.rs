@@ -226,6 +226,18 @@ impl<T: Clone> Dpb<T> {
 		Ok(())
 	}
 
+	/// Makes an independent snapshot for rolling back a failed picture setup.
+	pub fn snapshot(&self) -> Self {
+		Self {
+			entries: self
+				.entries
+				.iter()
+				.map(|entry| DpbEntry(Rc::new(RefCell::new(entry.0.borrow().clone())), entry.1.clone()))
+				.collect(),
+			max_num_pics: self.max_num_pics,
+		}
+	}
+
 	/// Returns all the references in the DPB.
 	pub fn get_all_references(&self) -> Vec<DpbEntry<T>> {
 		self.entries.iter().filter(|e| e.0.borrow().is_ref()).cloned().collect()

@@ -43,5 +43,4 @@ regression test in `kodecs-nvenc/tests/nvdec.rs`.
 
 ## Related
 
-- [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md) - sibling NVDEC bounds in `kodecs-nvenc/src/decode/state.rs`
 - [Nightly NVIDIA](/quest/m1/nightly-nvidia.md) - hardware test coverage

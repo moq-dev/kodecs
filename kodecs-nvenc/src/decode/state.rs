@@ -39,6 +39,9 @@ pub(super) struct State {
 	pictures: Vec<Picture>,
 	/// The current call's first failure, which a callback can only signal to the parser.
 	failure: Option<Failure>,
+	decodes_this_call: usize,
+	displays_this_call: usize,
+	display_surface_limit: usize,
 }
 
 /// Why a callback failed.
@@ -77,6 +80,9 @@ impl State {
 			timestamps: Vec::new(),
 			pictures: Vec::new(),
 			failure: None,
+			decodes_this_call: 0,
+			displays_this_call: 0,
+			display_surface_limit: 0,
 		}
 	}
 
@@ -87,6 +93,9 @@ impl State {
 
 	/// Get ready for the callbacks of an access unit with `timestamp`, or of the end of the stream.
 	pub(super) fn begin(&mut self, timestamp: Option<u64>) -> Result<(), cuda::Error> {
+		self.decodes_this_call = 0;
+		self.displays_this_call = 0;
+		self.display_surface_limit = 0;
 		match timestamp {
 			Some(timestamp) => self.timestamp = timestamp,
 			None => self.refused = None,
@@ -126,13 +135,22 @@ impl State {
 			codec: self.config.codec,
 			deinterlace: deinterlace_mode(self.config.deinterlace, format.progressive_sequence != 0),
 		};
-		let surfaces = c_int::from(format.min_num_decode_surfaces.max(1));
+		let surface_count = usize::from(format.min_num_decode_surfaces.max(1));
+		if surface_count > 32 {
+			return Err(Error::Unsupported(format!(
+				"NVDEC requested {surface_count} decode surfaces, above the limit of 32"
+			)));
+		}
+		let surfaces = c_int::try_from(surface_count).expect("bounded NVDEC surface count fits c_int");
 
 		// Even a decoder with room to spare refuses pictures below the GPU's minimum.
 		//
 		// SAFETY: the context is current.
 		unsafe { caps::check(self.api, &*self.device, mode.codec, Coded::Exact(coded)) }?;
 		if let Some(active) = &mut self.active {
+			self.display_surface_limit = self
+				.display_surface_limit
+				.max(usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2);
 			// SAFETY: as this function requires.
 			if !active.failed && unsafe { active.adapt(&*self.device, mode, geometry, surfaces) }? {
 				return Ok(active.hardware.surfaces);
@@ -170,10 +188,13 @@ impl State {
 				Hardware::new(self.api, &self.device, mode, geometry, max, surfaces)?
 			}
 		};
+		// A pooled decoder has more surfaces than this sequence asked for, and later ones may use them.
+		let held = usize::try_from(hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2;
+		self.display_surface_limit = self.display_surface_limit.max(held);
 		let active = Active {
 			hardware,
 			geometry,
-			buffers: Buffers::new(&self.device, geometry.output())?,
+			buffers: Buffers::new(&self.device, geometry.output(), held)?,
 			pooled: pool.is_some(),
 			failed: false,
 		};
@@ -189,9 +210,21 @@ impl State {
 		let Some(active) = &self.active else {
 			return Err(self.refused.clone().unwrap_or_else(no_sequence));
 		};
+		if self.decodes_this_call >= 16 {
+			return Err(Error::Unsupported(
+				"too many NVDEC decode callbacks in one parse call".into(),
+			));
+		}
+		self.decodes_this_call += 1;
 		// SAFETY: the parser's parameters are valid for the callback.
 		let (index, second_field) = unsafe { ((*params).CurrPicIdx, (*params).second_field) };
 		let index = surface(index)?;
+		let surfaces = usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative");
+		if index >= surfaces {
+			return Err(Error::Unsupported(format!(
+				"NVDEC CurrPicIdx {index} is outside {surfaces} decode surfaces"
+			)));
+		}
 		// SAFETY: as this function requires.
 		unsafe { active.hardware.decode(params) }?;
 		// A second field joins the first's picture, which keeps its own timestamp.
@@ -214,6 +247,16 @@ impl State {
 		let Some(active) = &mut self.active else {
 			return Err(self.refused.clone().unwrap_or_else(no_sequence));
 		};
+		let display_limit = self
+			.display_surface_limit
+			.max(usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2)
+			.min(34);
+		if self.displays_this_call >= display_limit {
+			return Err(Error::Unsupported(
+				"too many NVDEC display callbacks in one parse call".into(),
+			));
+		}
+		self.displays_this_call += 1;
 		let timestamp = match self.config.codec {
 			// AV1 outputs at most one picture of each access unit, at once, and it may be one an
 			// earlier access unit decoded.

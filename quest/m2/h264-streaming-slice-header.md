@@ -70,7 +70,7 @@ Work:
 3. In `kodecs-vaapi/src/decode.rs`, eliminate the `next_nalu` + `self.parser.next`
    double-framing (`:634, 655`) by framing each NAL once and feeding it directly
    to `Parser::parse_unit` (or `self.parser.next` alone), while keeping the
-   no-start-code error guard (`:525`) intact.
+   no-start-code error guard (`:525`) and the Level 6.2 `Parser` budget intact.
 4. Prove `.rt` edits via `snek`, keep `nix develop --command just ci` green,
    and add a benchmark measuring 1080p/4K IDR slice-header parsing before and
    after.
@@ -86,7 +86,6 @@ Work:
 
 ## Related
 
-- [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md) - replaces `Parser::new(usize::MAX)` at `kodecs-vaapi/src/decode.rs:633`; preserve that Level 6.2 budget when removing double-framing at `:634,655`
 - [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290) - matching streaming EBSP reader in `rattle/rbsp` for `kodecs-h265`
 - [#539](https://github.com/moq-dev/kodecs/issues/539) - Rattle graduation of `kodecs-h265` and `rbsp`
 - [VA-API async ring & pooled staging](/quest/m2/hw-async-pipeline/vaapi.md) - touches the same `kodecs-vaapi` decode path

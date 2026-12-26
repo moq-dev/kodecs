@@ -559,15 +559,19 @@ impl Drop for Allocation {
 /// Recycled buffers of one size for a decoder's pictures.
 ///
 /// `cuMemAlloc` and `cuMemFree` take a lock every process on the GPU shares, and `cuMemFree` waits
-/// for the whole device, so neither belongs on the path of every picture. It holds at most as many
-/// buffers as were ever alive at once.
+/// for the whole device, so neither belongs on the path of every picture. It keeps a bounded number
+/// of returned buffers, so a burst of pictures does not pin its peak memory.
 pub(crate) struct Buffers {
 	device: Arc<dyn Device>,
 	layout: Layout,
 	free: Arc<FreeList>,
 }
 
-type FreeList = Mutex<Vec<Memory>>;
+struct FreeList {
+	memory: Mutex<Vec<Memory>>,
+	/// The most buffers kept; one returned past it is freed.
+	capacity: usize,
+}
 
 /// A [`Buffer`]'s use of memory, which returns to its [`Buffers`] while they last, unless retired.
 struct Lease {
@@ -590,11 +594,15 @@ impl Lease {
 }
 
 impl Buffers {
-	pub(crate) fn new(device: &Arc<dyn Device>, size: Size) -> Result<Self, Error> {
+	/// An empty pool that keeps at most `capacity` returned buffers.
+	pub(crate) fn new(device: &Arc<dyn Device>, size: Size, capacity: usize) -> Result<Self, Error> {
 		Ok(Self {
 			device: device.clone(),
 			layout: Layout::new(size)?,
-			free: Arc::default(),
+			free: Arc::new(FreeList {
+				memory: Mutex::new(Vec::new()),
+				capacity,
+			}),
 		})
 	}
 
@@ -604,12 +612,12 @@ impl Buffers {
 
 	/// An empty pool of another size on the same device.
 	pub(crate) fn resized(&self, size: Size) -> Result<Self, Error> {
-		Self::new(&self.device, size)
+		Self::new(&self.device, size, self.free.capacity)
 	}
 
 	/// A buffer with unspecified contents.
 	pub(crate) fn alloc(&self) -> Result<Buffer, Error> {
-		let recycled = lock(&self.free).pop();
+		let recycled = lock(&self.free.memory).pop();
 		let memory = match recycled {
 			Some(memory) => memory,
 			None => Memory::allocate(&self.device, self.layout.len)?,
@@ -622,7 +630,12 @@ impl Buffers {
 impl Drop for Lease {
 	fn drop(&mut self) {
 		if let Some(free) = self.free.upgrade() {
-			lock(&free).extend(self.memory.take().filter(|memory| !memory.is_retired()));
+			if let Some(memory) = self.memory.take().filter(|memory| !memory.is_retired()) {
+				let mut free_memory = lock(&free.memory);
+				if free_memory.len() < free.capacity {
+					free_memory.push(memory);
+				}
+			}
 		}
 	}
 }

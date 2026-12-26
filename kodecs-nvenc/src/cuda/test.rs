@@ -15,7 +15,7 @@ fn picture(size: Size, pitch: u32, seed: u8) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn allocate(device: &Arc<Mock>, size: Size) -> Buffer {
-	Buffers::new(&device.shared(), size).unwrap().alloc().unwrap()
+	Buffers::new(&device.shared(), size, 2).unwrap().alloc().unwrap()
 }
 
 /// Both planes survive a copy between pitches and the download, without the padding, and all the
@@ -80,14 +80,14 @@ fn failed_calls_are_reported() {
 		copy.copy_from(&source).unwrap();
 	}
 	lock(&device.memory).fail.push("alloc");
-	assert!(Buffers::new(&device.shared(), size).unwrap().alloc().is_err());
+	assert!(Buffers::new(&device.shared(), size, 2).unwrap().alloc().is_err());
 }
 
 #[test]
 fn synchronization_failure_retires_and_leaks_device_memory() {
 	let device = Mock::new();
 	let size = Size::new(4, 4);
-	let pool = Buffers::new(&device.shared(), size).unwrap();
+	let pool = Buffers::new(&device.shared(), size, 2).unwrap();
 	let mut destination = pool.alloc().unwrap();
 	let source = device.wrap(size, 4, vec![1; 24]);
 	let mut upload = pool.alloc().unwrap();
@@ -161,7 +161,7 @@ fn raw_memory_must_hold_nv12() {
 #[test]
 fn buffers_recycle_until_their_pool_drops() {
 	let device = Mock::new();
-	let buffers = Buffers::new(&device.shared(), Size::new(4, 4)).unwrap();
+	let buffers = Buffers::new(&device.shared(), Size::new(4, 4), 2).unwrap();
 	let (first, second) = (buffers.alloc().unwrap(), buffers.alloc().unwrap());
 	assert_ne!(first.address(), second.address());
 	let address = first.address();

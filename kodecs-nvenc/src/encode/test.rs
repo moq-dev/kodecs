@@ -119,7 +119,7 @@ fn a_larger_buffer_registers_its_own_rows() {
 fn a_registration_lasts_as_long_as_its_memory() {
 	let device = Mock::new();
 	let mut encoder = open(&device);
-	let pool = Buffers::new(&device.shared(), SIZE).unwrap();
+	let pool = Buffers::new(&device.shared(), SIZE, 2).unwrap();
 	for _ in 0..3 {
 		encoder.encode(&pool.alloc().unwrap(), Force::None).unwrap();
 	}
@@ -226,7 +226,7 @@ fn a_lost_picture_ends_the_encoder() {
 #[test]
 fn a_lost_picture_retires_its_input() {
 	let device = Mock::new();
-	let pool = Buffers::new(&device.shared(), SIZE).unwrap();
+	let pool = Buffers::new(&device.shared(), SIZE, 2).unwrap();
 	let (mut other, mut input) = (pool.alloc().unwrap(), pool.alloc().unwrap());
 	let (kept, lost) = (other.address(), input.address());
 	let (mut encoder, mut next) = (open(&device), open(&device));
