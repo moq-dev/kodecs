@@ -4,7 +4,7 @@
 
 Eliminate recurring cross-PR merge conflicts and unnecessary cache/fixture churn by splitting monolithic `justfile` via `just` `import` (narrowing `quest.toml`'s `invalidate_all` to gate recipes alone), splitting `inputs.txt` into per-domain manifests under `inputs/`, gating `just test <crates>` input fetches so unrelated crates never touch the 1.6 GB H.264/Opus fixture cache, replacing `just miri`'s hardcoded `kodecs-nvenc` leaky test list with a naming convention, and replacing `.github/workflows/fuzz.yml`'s static 27-target matrix with dynamic target discovery.
 
-Non-goals: splitting `.github/workflows/nightly.yml` or `flake.nix` shells (tracked separately in [Split Nightly workflow and flake.nix devShells](/quest/m2/split-nightly-and-flake-shells.md) after `m0` Nightly fixes land), or changing `just test`'s debug-profile/parallelism behavior ([Eliminate debug-profile double compilation and tail serialization in just test](/quest/m1/fast-test-critical-path.md)).
+Non-goals: splitting `.github/workflows/nightly.yml` or `flake.nix` shells (tracked separately in [Split Nightly workflow and flake.nix devShells](/quest/m2/split-nightly-and-flake-shells.md) after `m0` Nightly fixes land), or changing `just test`'s debug-profile/parallelism behavior (Eliminate debug-profile double compilation and tail serialization in just test).
 
 ## Plan
 
@@ -56,7 +56,6 @@ Implementation:
 - [Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download](/quest/m1/gpu-ffi-dma-and-surface-soundness.md) - registers intentional-leak `kodecs-nvenc` Miri tests
 - [Fix macOS git, vaapi/mpegts feature leak, aarch64 sanitize, and Windows compile check](/quest/m1/dev-shell-verus-and-platforms.md) - also edits `justfile` `sanitize` and `clippy` recipes
 - [Speed up Nightly Windows and Reference decoders jobs 3x](/quest/m1/nightly-windows-and-reference-speed.md) - also edits `justfile` `test` and `reference` recipes
-- [Eliminate debug-profile double compilation and tail serialization in just test](/quest/m1/fast-test-critical-path.md) - also edits `justfile` / `quest.toml` `test` recipes
 - [Switch merge queue to diff-scoped runs and enable shared public task-cache reads](/quest/m1/diff-scoped-merge-queue.md) - also audits `quest.toml` `inputs` and `invalidate_all`
 - [Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget](/quest/m0/nightly-ci-reliability-and-budget.md) - also edits `.github/workflows/fuzz.yml` and `.github/workflows/nightly.yml`
 - [Split Nightly workflow and flake.nix devShells](/quest/m2/split-nightly-and-flake-shells.md) - follow-up splitting `nightly.yml` and `flake.nix` shells

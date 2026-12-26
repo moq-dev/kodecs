@@ -212,9 +212,21 @@ clippy-reference: fetch-builds
 # Run every crate's tests, doctests included, but kodecs-h264-reference's (`just reference`), or just
 # those of the crates named: `just test kodecs-rtmp kodecs-srt`.
 # Elsewhere than Windows, swole runs each test binary's tests in parallel batches, sandboxed on
-# Linux with a deterministic clock (`swole test --help`).
+# Linux with a deterministic clock (`swole test --help`). The gate splits these phases into
+# separate tasks, while this recipe keeps the user-facing command's complete sequential behavior.
 [positional-arguments]
 test *crates: fetch-tests
+	#!/usr/bin/env bash
+	set -euo pipefail
+	just test-sandboxed "$@"
+	just test-host "$@"
+	just doctest "$@"
+
+# Run the native test binaries, and check kodecs-h264's exported symbols from its library artifact.
+# This is separate from host-only tests and doctests so quest can overlap their execution.
+[private]
+[positional-arguments]
+test-sandboxed *crates: fetch-tests
 	#!/usr/bin/env bash
 	set -euo pipefail
 	crates=("$@")
@@ -228,18 +240,15 @@ test *crates: fetch-tests
 	packages=("${crates[@]/#/--package=}")
 	# swole test is Unix-only, and the Windows Nightly runs this recipe through Git Bash.
 	if command -v cygpath > /dev/null; then
-		cargo test "${packages[@]}" --all-targets --all-features --locked
+		cargo test "${packages[@]}" --all-targets --all-features --locked \
+			--config 'profile.dev.debug="line-tables-only"'
 	else
 		sandboxed=()
-		host=()
 		empty=()
 		for crate in "${crates[@]}"; do
 			case $(uname -s):$crate in
-				# Packages Linux's sandbox cannot run, on the host's clock, files, and environment: kodecs-alsa
-				# reads KODECS_LIBASOUND, which the sandbox clears, and its null PCM probes /dev for cards;
-				# kodecs-pipewire reads KODECS_LIBPIPEWIRE, spawns a real-time daemon, and creates its
-				# socket directory under /tmp.
-				Linux:kodecs-alsa | Linux:kodecs-pipewire) host+=(--package="$crate") ;;
+				# Packages Linux's sandbox cannot run, on the host's clock, files, and environment.
+				Linux:kodecs-alsa | Linux:kodecs-pipewire) : ;;
 				Linux:*) sandboxed+=(--package="$crate") ;;
 				# Empty elsewhere, and swole fails a build with no test, so these are only linted.
 				*:kodecs-alsa | *:kodecs-pipewire | *:kodecs-v4l | *:kodecs-vaapi) empty+=(--package="$crate") ;;
@@ -252,18 +261,16 @@ test *crates: fetch-tests
 		if [ ${#sandboxed[@]} -gt 0 ]; then
 			swole test -- "${sandboxed[@]}" "${targets[@]}"
 		fi
-		if [ ${#host[@]} -gt 0 ]; then
-			swole test --no-sandbox --real-time --timeout 5m -- "${host[@]}" "${targets[@]}"
-		fi
 		if [ ${#empty[@]} -gt 0 ]; then
 			cargo clippy "${empty[@]}" "${targets[@]}" -- -D warnings
 		fi
 	fi
-	cargo test --doc "${packages[@]}" --all-features --locked
 	# An unmangled global symbol in kodecs-h264, such as a `global_asm!` `.globl`, collides when a
-	# binary links two of its major versions. Here, not in `check`: only a build emits the rlib.
+	# binary links two of its major versions. Here, not in `check`: only a build emits the rlib. The
+	# profile matches swole test, so Cargo reuses the same artifact instead of compiling a second one.
 	if [[ $(uname -s) == Linux && " ${crates[*]} " == *" kodecs-h264 "* ]]; then
-		rlib=$(cargo test -p kodecs-h264 --test scope --all-features --locked --no-run --message-format=json 2> /dev/null |
+		rlib=$(cargo build -p kodecs-h264 --lib --all-features --locked \
+			--config 'profile.dev.debug="line-tables-only"' --message-format=json 2> /dev/null |
 			jq -r 'select(.reason == "compiler-artifact" and .target.name == "kodecs_h264" and (.target.kind | index("lib")))
 				| .filenames[] | select(endswith(".rlib"))')
 		# Exactly one path: none, or a multi-line value, names no file.
@@ -278,6 +285,47 @@ test *crates: fetch-tests
 			exit 1
 		fi
 	fi
+
+# Run the tests that need the host clock, devices, or environment. On other platforms these crates
+# are linted because the Linux-only host tests cannot run there.
+[private]
+[positional-arguments]
+test-host *crates: fetch-tests
+	#!/usr/bin/env bash
+	set -euo pipefail
+	crates=()
+	for crate in "$@"; do
+		case "$crate" in
+			kodecs-alsa | kodecs-pipewire) crates+=("$crate") ;;
+		esac
+	done
+	if [ $# -eq 0 ]; then crates=(kodecs-alsa kodecs-pipewire); fi
+	if [ ${#crates[@]} -eq 0 ]; then exit 0; fi
+	packages=()
+	for crate in "${crates[@]}"; do packages+=(--package="$crate"); done
+	if [[ $(uname -s) == Linux ]]; then
+		swole test --no-sandbox --real-time --timeout 5m -- "${packages[@]}" \
+			--lib --bins --tests --benches --examples --all-features --locked
+	else
+		cargo clippy "${packages[@]}" --all-targets --all-features --locked -- -D warnings
+	fi
+
+# Run doctests with the same debug profile as swole test, so their dependencies reuse its artifacts.
+[private]
+[positional-arguments]
+doctest *crates: fetch-tests
+	#!/usr/bin/env bash
+	set -euo pipefail
+	crates=("$@")
+	if [ $# -eq 0 ]; then
+		for manifest in kodecs-*/Cargo.toml; do
+			crate=${manifest%/*}
+			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
+		done
+	fi
+	packages=("${crates[@]/#/--package=}")
+	cargo test --doc "${packages[@]}" --all-features --locked \
+		--config 'profile.dev.debug="line-tables-only"'
 
 # Lint and test kodecs-h264-reference, which loads OpenH264 and links libavcodec, x264, and
 # libvmaf, so the merge queue only compiles it and leaves its tests to this recipe and the

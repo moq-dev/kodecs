@@ -83,15 +83,46 @@ kodecs-h264-harness = ["inputs.txt"]
 [tests.test]
 tier = "gate"
 workspace = "cargo"
-exclude_units = ["kodecs-h264-reference"]
+exclude_units = ["kodecs-h264-reference", "kodecs-alsa", "kodecs-pipewire"]
 # The codecs pick their SIMD kernels by the host's CPU.
 cpu_features = true
 # It lints as it builds.
 inputs = ["clippy.toml"]
-run = "just test $QUEST_UNITS"
+run = "just test-sandboxed $QUEST_UNITS"
 
 # The conformance streams and libopus they read are pinned there.
 [tests.test.unit_inputs]
+kodecs-h264-harness = ["inputs.txt"]
+kodecs-opus-harness = ["inputs.txt"]
+
+[tests.test-host]
+tier = "gate"
+workspace = "cargo"
+exclude_units = [
+    "kodecs-h264-reference",
+    "kodecs-h264",
+    "kodecs-h264-harness",
+    "kodecs-h265",
+    "kodecs-mpegts",
+    "kodecs-nvenc",
+    "kodecs-opus",
+    "kodecs-opus-harness",
+    "kodecs-rtmp",
+    "kodecs-srt",
+    "kodecs-v4l",
+    "kodecs-vaapi",
+]
+inputs = ["clippy.toml"]
+run = "just test-host $QUEST_UNITS"
+
+[tests.doctest]
+tier = "gate"
+workspace = "cargo"
+exclude_units = ["kodecs-h264-reference"]
+cpu_features = true
+run = "just doctest $QUEST_UNITS"
+
+[tests.doctest.unit_inputs]
 kodecs-h264-harness = ["inputs.txt"]
 kodecs-opus-harness = ["inputs.txt"]
 
