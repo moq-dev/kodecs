@@ -329,7 +329,7 @@
         devShells.reference-build = reference-build-shell [ ];
         devShells.reference = reference-shell [ ];
         # The nightly benches every member, kodecs-h264-reference's OpenH264 and FFmpeg included.
-        devShells.bench = reference-shell [ swole-cli ];
+        devShells.bench = reference-shell [ swole-cli pkgs.binaryen ];
       }
     );
 }

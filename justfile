@@ -437,6 +437,13 @@ reference: fetch
 compression *args: fetch
 	nix develop .#reference --command cargo run --release --locked -p kodecs-h264-reference --example compression -- "$@"
 
+# Generate the on-demand benchmark, quality, and stripped-size report. This intentionally stays
+# outside CI and Nightly because it runs the reference encoders and host-specific timing suites.
+bench-report: fetch
+	#!/usr/bin/env bash
+	set -euo pipefail
+	exec scripts/bench-report.sh
+
 # Stream through kodecs-v4l from the kernel's virtual camera, vivid, and through its virtual codec,
 # vicodec. Load both as .github/load-vivid.sh does first; without them the tests fail.
 # One thread: the tests share a vivid node, and a second stream configuring its queue gets EBUSY.

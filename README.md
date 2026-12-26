@@ -95,6 +95,9 @@ The table describes the workspace. Releases on crates.io are versioned independe
 
 ## Development
 
+The reproducible, on-demand performance, quality, and binary-size measurements are in
+[`BENCHMARKS.md`](BENCHMARKS.md). Regenerate them with `nix develop --command just bench-report`.
+
 Three workspace members are for testing and benchmarking only. [`kodecs-h264-harness`](kodecs-h264-harness) checks H.264 conformance and encoder reconstructions, and benchmarks kodecs-h264's decoder kernels.
 [`kodecs-h264-reference`](kodecs-h264-reference) compares H.264 codecs with OpenH264, FFmpeg and x264, scores video quality with libvmaf, and checks H.265 parsing against FFmpeg.
 [`kodecs-opus-harness`](kodecs-opus-harness) checks the Rust port against C libopus.
