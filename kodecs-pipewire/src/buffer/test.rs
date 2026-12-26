@@ -9,7 +9,7 @@ use std::{
 		unix::fs::FileExt,
 	},
 	rc::Rc,
-	time::{Duration, Instant},
+	time::Instant,
 };
 
 use super::Lease;
@@ -172,6 +172,8 @@ enum Take {
 struct Sink {
 	take: Cell<Take>,
 	leases: RefCell<Vec<Lease>>,
+	/// Completed graph cycles, including those with no frame.
+	cycles: Cell<usize>,
 	frames: Cell<usize>,
 	/// The first byte of the last frame.
 	last: Cell<u8>,
@@ -185,8 +187,6 @@ struct Rig {
 	source: StreamRc,
 	sink: Option<StreamRc>,
 	seen: Rc<Sink>,
-	/// Cycles the producer ran, and how many found it a buffer to fill.
-	cycles: Rc<Cell<usize>>,
 	_listeners: (StreamListener<()>, StreamListener<()>),
 	link: Option<Link>,
 	core: CoreRc,
@@ -203,10 +203,10 @@ impl Rig {
 		let video = properties! { *keys::MEDIA_TYPE => "Video" };
 		let source = StreamRc::new(core.clone(), "kodecs-allocator", video.clone()).unwrap();
 		let sink = StreamRc::new(core.clone(), "kodecs-importer", video).unwrap();
-		let cycles = Rc::new(Cell::new(0));
 		let seen = Rc::new(Sink {
 			take: Cell::new(Take::Return),
 			leases: RefCell::default(),
+			cycles: Cell::new(0),
 			frames: Cell::new(0),
 			last: Cell::new(0),
 			buffers: Cell::new(0),
@@ -268,10 +268,8 @@ impl Rig {
 				move |_, _, buffer| drop(memory.borrow_mut().remove(&buffer))
 			})
 			.process({
-				let cycles = cycles.clone();
 				let frame = Cell::new(0u8);
 				move |stream, _| {
-					cycles.set(cycles.get() + 1);
 					let Some(mut buffer) = stream.dequeue_buffer() else {
 						return;
 					};
@@ -290,6 +288,10 @@ impl Rig {
 				answer(stream, id, param);
 			})
 			.state_changed(|_, _, _, new| assert!(!matches!(new, StreamState::Error(_)), "{new:?}"))
+			.trigger_done({
+				let seen = seen.clone();
+				move || seen.cycles.set(seen.cycles.get() + 1)
+			})
 			.add_buffer({
 				let seen = seen.clone();
 				move |_, _, _| seen.buffers.set(seen.buffers.get() + 1)
@@ -336,18 +338,12 @@ impl Rig {
 
 		let format = video_format(VideoFormat::BGRx, Value::Rectangle(LARGE));
 		source
-			.connect(
-				Direction::Output,
-				None,
-				StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS,
-				&mut [&format],
-			)
+			.connect(Direction::Output, None, StreamFlags::ALLOC_BUFFERS, &mut [&format])
 			.unwrap();
 		let mut rig = Self {
 			source,
 			sink: Some(sink),
 			seen,
-			cycles,
 			_listeners: (source_listener, sink_listener),
 			link: None,
 			core,
@@ -373,9 +369,10 @@ impl Rig {
 		)));
 		let format = video_format(VideoFormat::BGRx, sizes);
 		let sink = self.sink.as_ref().unwrap();
-		sink.connect(Direction::Input, None, flags, &mut [&format]).unwrap();
+		sink.connect(Direction::Input, None, flags | StreamFlags::DRIVER, &mut [&format])
+			.unwrap();
 		let ready = |stream: &StreamRc| matches!(stream.state(), StreamState::Paused | StreamState::Streaming);
-		self.until(|rig| ready(&rig.source) && ready(rig.sink.as_ref().unwrap()));
+		self.wait(Instant::now() + DEADLINE, || ready(&self.source) && ready(sink));
 		let properties = properties! {
 			"link.output.node" => self.source.node_id().to_string(),
 			"link.input.node" => sink.node_id().to_string(),
@@ -383,36 +380,51 @@ impl Rig {
 		self.link = Some(self.core.create_object("link-factory", &properties).unwrap());
 	}
 
-	/// Run the producer's clock and the loop until `done`.
-	fn until(&self, done: impl Fn(&Self) -> bool) {
-		let start = Instant::now();
-		while !done(self) {
-			assert!(start.elapsed() < DEADLINE, "timed out");
-			if self.source.state() == StreamState::Streaming {
-				self.source.trigger_process().unwrap();
+	fn wait(&self, deadline: Instant, done: impl Fn() -> bool) {
+		loop {
+			let left = deadline.checked_duration_since(Instant::now()).expect("timed out");
+			if done() {
+				return;
 			}
-			let wait = Timeout::Finite(Duration::from_millis(1));
-			self.mainloop.loop_().iterate(wait).unwrap();
+			self.mainloop.loop_().iterate(Timeout::Finite(left)).unwrap();
+		}
+	}
+
+	/// Pull one cycle at a time. A returned lease can wake the loop mid-cycle. On PipeWire 1.0
+	/// an output driver with no buffer can also emit `trigger_done` before the sink runs, so
+	/// drive from the sink, which signals completion after processing its input.
+	fn drive_until(&self, done: impl Fn(&Self) -> bool) {
+		let sink = self.sink.as_ref().unwrap();
+		let deadline = Instant::now() + DEADLINE;
+		while !done(self) {
+			self.wait(deadline, || {
+				self.source.state() == StreamState::Streaming
+					&& sink.state() == StreamState::Streaming
+					&& sink.is_driving()
+			});
+			let cycles = self.seen.cycles.get();
+			sink.trigger_process().unwrap();
+			self.wait(deadline, || self.seen.cycles.get() > cycles);
 		}
 	}
 
 	fn next_frame(&self) {
 		let frames = self.seen.frames.get();
-		self.until(|rig| rig.seen.frames.get() > frames);
+		self.drive_until(|rig| rig.seen.frames.get() > frames);
 	}
 
 	/// Lease every buffer of the current pool, leaving the producer none.
 	fn lease_all(&self) -> Vec<Lease> {
 		self.seen.take.set(Take::Lease);
-		self.until(|rig| rig.seen.leases.borrow().len() == BUFFERS);
+		self.drive_until(|rig| rig.seen.leases.borrow().len() == BUFFERS);
 		self.assert_starved();
 		self.seen.leases.take()
 	}
 
-	/// Run the producer for a while without the sink getting a frame.
+	/// Complete graph cycles at the sink without receiving another frame.
 	fn assert_starved(&self) {
-		let (frames, cycles) = (self.seen.frames.get(), self.cycles.get());
-		self.until(|rig| rig.cycles.get() >= cycles + 4 * BUFFERS);
+		let (frames, cycles) = (self.seen.frames.get(), self.seen.cycles.get());
+		self.drive_until(|rig| rig.seen.cycles.get() >= cycles + 4 * BUFFERS);
 		assert_eq!(self.seen.frames.get(), frames, "a leased buffer was reused");
 	}
 }
@@ -450,6 +462,10 @@ fn leases(kind: DataType, allocate: Allocate, flags: StreamFlags) {
 	let removed = rig.seen.removed.get();
 	let small = video_format(VideoFormat::BGRx, Value::Rectangle(SMALL));
 	rig.source.update_params(&mut [&small]).unwrap();
+	// Wait for the replacement pool before driving the graph again.
+	rig.wait(Instant::now() + DEADLINE, || {
+		rig.seen.removed.get() == removed + BUFFERS && rig.seen.buffers.get() == BUFFERS
+	});
 	let renewed = rig.lease_all();
 	assert_eq!(rig.seen.removed.get(), removed + BUFFERS);
 	assert_eq!(renewed[0].planes()[0].max_size(), frame_size(SMALL));
@@ -512,6 +528,6 @@ fn forgotten_buffer_leaves_the_rest_flowing() {
 	rig.next_frame();
 	rig.seen.take.set(Take::Return);
 	let frames = rig.seen.frames.get();
-	rig.until(|rig| rig.seen.frames.get() >= frames + 2 * BUFFERS);
+	rig.drive_until(|rig| rig.seen.frames.get() >= frames + 2 * BUFFERS);
 	rig.sink.as_ref().unwrap().disconnect().unwrap();
 }

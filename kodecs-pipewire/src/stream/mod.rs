@@ -590,6 +590,8 @@ struct ListenerLocalCallbacks<D> {
 	remove_buffer: Option<Box<BufferCB<D>>>,
 	process: Option<Box<ProcessCB<D>>>,
 	drained: Option<Box<DrainedCB<D>>>,
+	#[cfg(test)]
+	trigger_done: Option<Box<dyn Fn()>>,
 	user_data: D,
 	// Events stop when the stream is destroyed, so this is live whenever a callback runs.
 	stream: ptr::NonNull<Stream>,
@@ -602,6 +604,8 @@ impl<D> ListenerLocalCallbacks<D> {
 		ListenerLocalCallbacks {
 			process: None,
 			drained: None,
+			#[cfg(test)]
+			trigger_done: None,
 			add_buffer: None,
 			control_info: None,
 			io_changed: None,
@@ -748,6 +752,20 @@ impl<D> ListenerLocalCallbacks<D> {
 		}
 		if self.drained.is_some() {
 			events.drained = Some(on_drained::<D>);
+		}
+		#[cfg(test)]
+		if self.trigger_done.is_some() {
+			unsafe extern "C" fn on_trigger_done<D>(data: *mut os::raw::c_void) {
+				// SAFETY: the listener registered this data on the main loop without RT_TRIGGER_DONE.
+				unsafe {
+					call(data, |state: &ListenerLocalCallbacks<D>| {
+						if let Some(cb) = &state.trigger_done {
+							cb()
+						}
+					})
+				}
+			}
+			events.trigger_done = Some(on_trigger_done::<D>);
 		}
 		events
 	}
@@ -1096,6 +1114,12 @@ impl<'a, D> ListenerLocalBuilder<'a, D> {
 		F: Fn(&Stream, &D) + 'static,
 	{
 		self.callbacks.drained = Some(Box::new(callback));
+		self
+	}
+
+	#[cfg(test)]
+	pub(crate) fn trigger_done(mut self, callback: impl Fn() + 'static) -> Self {
+		self.callbacks.trigger_done = Some(Box::new(callback));
 		self
 	}
 
