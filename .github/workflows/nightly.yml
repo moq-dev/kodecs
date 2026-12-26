@@ -286,9 +286,8 @@ jobs:
         # A lint or quest-check failure must not skip verify or Miri in Nightly.
         run: exec nix develop --command just ci --all --no-cache --no-phases
 
-  # One runner takes about 85 minutes to time every benchmark on both trees, past the hosted
-  # 60-minute budget, so bench-plan lists them and bench times a share of each on its own runner,
-  # pairing both trees there, and bench-report merges the shares and checks every one was timed.
+  # bench-plan lists the benchmarks, bench times a share of each on its own runner while pairing
+  # both trees, and bench-report merges the shares and checks every planned benchmark was timed.
   bench-plan:
     name: Plan Rust benchmarks
     runs-on: ubuntu-latest
@@ -432,26 +431,39 @@ jobs:
 
       # Lists this tree's benchmarks, so one added or removed since the baseline is timed or
       # dropped as a whole run would. Every shard holds every bench file's cases in turn, which
-      # spreads the slow decodes, and a shard of at most 64 keeps each job inside its budget as
-      # the suite grows.
+      # spreads the slow decodes, and a shard of at most 140 keeps each job inside its budget as
+      # the suite grows. Paired trees reuse unchanged external C references, so omit those cases
+      # from Nightly while retaining the complete list for local `just bench` runs.
       - name: Split benchmarks into shards
         id: list
         if: steps.baseline.outputs.run == 'true'
         shell: bash
+        env:
+          BENCH_BASE: ${{ steps.baseline.outputs.sha }}
         run: |
           # Default features keep Opus entropy tracing out of the timed encodes, and
           # kodecs-h264-reference's encode bench, behind encode-bench, out of the run.
           nix develop .#bench --command swole list -- --workspace --benches --locked \
             > "$RUNNER_TEMP/benchmarks.txt"
+          if [[ -n $BENCH_BASE ]]; then
+            changes=$(git diff --name-only --no-renames "$BENCH_BASE" HEAD -- \
+              flake.nix flake.lock inputs.txt inputs kodecs-opus-harness/build.rs)
+            if [[ -z $changes ]]; then
+              awk '!/::openh264\[|::ffmpeg\[|\[libopus-/' \
+                "$RUNNER_TEMP/benchmarks.txt" > "$RUNNER_TEMP/benchmarks.filtered"
+              mv "$RUNNER_TEMP/benchmarks.filtered" "$RUNNER_TEMP/benchmarks.txt"
+              echo "Filtered unchanged external C references for paired benchmark trees."
+            fi
+          fi
           matrix=$(jq -Rnc '
             [inputs] as $all
             | if ($all | length) == 0 or any($all[]; test("::") | not) then
                 error("expected one benchmark name a line from swole list")
               else . end
-            | (($all | length) + 63) / 64 | floor as $n
+            | (($all | length) + 139) / 140 | floor as $n
             | {include: [range($n) as $i | {
                 shard: "\($i + 1) of \($n)",
-                benchmarks: [$all | to_entries[] | select(.key % $n == $i) | .value]
+                benchmarks: [$all | to_entries[] | select((.key + (.key / $n | floor)) % $n == $i) | .value]
               }]}
           ' "$RUNNER_TEMP/benchmarks.txt")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"

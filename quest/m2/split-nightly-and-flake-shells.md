@@ -35,5 +35,4 @@ Implementation:
 
 ## Related
 
-- [Cut Nightly Rust benchmark runtime 4x via lazy Opus references and C-reference filtering](/quest/m0/nightly-bench-speedups.md) - `m0` Nightly benchmark changes in `nightly.yml`
 - [Deduplicate flake.lock inputs and move release tools out of shared dev-shell](/quest/m2/dep-trim/nix-flake-and-shells.md) - also edits `flake.nix` `dev-shell` and `devShells.release`
