@@ -3,7 +3,7 @@
 use std::ffi::{c_int, c_void};
 use std::ptr::{null_mut, slice_from_raw_parts};
 
-use openh264_sys2::{
+use super::sys::{
 	CAMERA_VIDEO_REAL_TIME, CONSTANT_ID, ENCODER_OPTION_TRACE_LEVEL, ISVCEncoder, RC_BITRATE_MODE, RC_OFF_MODE,
 	SEncParamExt, SFrameBSInfo, SM_FIXEDSLCNUM_SLICE, SM_SINGLE_SLICE, SSourcePicture, WELS_LOG_QUIET, videoFormatI420,
 	videoFrameTypeInvalid, videoFrameTypeSkip,
@@ -12,7 +12,7 @@ use openh264_sys2::{
 use kodecs_h264_harness::encode::{Chunk, Rate, Settings};
 use kodecs_h264_harness::{Error, Picture, Result};
 
-use super::library;
+use super::{library, sys};
 
 /// The most threads OpenH264's encoder codes on, its `MAX_THREADS_NUM`.
 pub const MAX_THREADS: usize = 4;
@@ -37,7 +37,7 @@ impl Encoder {
 			|value: usize| c_int::try_from(value).map_err(|_| Error::Unsupported(format!("{value} for OpenH264")));
 		let mut encoder = null_mut();
 		// SAFETY: WelsCreateSVCEncoder writes an encoder, or leaves null on failure.
-		let created = unsafe { library().WelsCreateSVCEncoder(&mut encoder) };
+		let created = unsafe { (library().WelsCreateSVCEncoder)(&mut encoder) };
 		if created != 0 || encoder.is_null() {
 			return Err(fail("OpenH264 failed to create an encoder", created));
 		}
@@ -54,7 +54,7 @@ impl Encoder {
 		let mut quiet = WELS_LOG_QUIET;
 		// SAFETY: the trace level option reads one int.
 		let set = unsafe {
-			(this.vtable().SetOption.unwrap())(
+			(this.vtable().SetOption)(
 				this.encoder,
 				ENCODER_OPTION_TRACE_LEVEL,
 				(&raw mut quiet).cast::<c_void>(),
@@ -65,7 +65,7 @@ impl Encoder {
 		}
 		let mut params = SEncParamExt::default();
 		// SAFETY: the encoder was just created and the params are writable.
-		let got = unsafe { (this.vtable().GetDefaultParams.unwrap())(this.encoder, &mut params) };
+		let got = unsafe { (this.vtable().GetDefaultParams)(this.encoder, &mut params) };
 		if got != 0 {
 			return Err(fail("OpenH264 has no default parameters", got));
 		}
@@ -127,7 +127,7 @@ impl Encoder {
 			layer.sSliceArgument.uiSliceMode = SM_SINGLE_SLICE;
 		}
 		// SAFETY: the encoder was created and the params outlive the call.
-		let initialized = unsafe { (this.vtable().InitializeExt.unwrap())(this.encoder, &params) };
+		let initialized = unsafe { (this.vtable().InitializeExt)(this.encoder, &params) };
 		if initialized != 0 {
 			return Err(fail("OpenH264 refused its parameters", initialized));
 		}
@@ -135,7 +135,7 @@ impl Encoder {
 		Ok(this)
 	}
 
-	fn vtable(&self) -> &openh264_sys2::ISVCEncoderVtbl {
+	fn vtable(&self) -> &sys::ISVCEncoderVtbl {
 		// SAFETY: a created encoder points at its vtable until WelsDestroySVCEncoder.
 		unsafe { &**self.encoder }
 	}
@@ -151,7 +151,7 @@ impl kodecs_h264_harness::Encoder for Encoder {
 			)));
 		}
 		let mut source = SSourcePicture {
-			iColorFormat: videoFormatI420 as c_int,
+			iColorFormat: videoFormatI420,
 			iPicWidth: width as c_int,
 			iPicHeight: height as c_int,
 			// Milliseconds, which its rate control reads.
@@ -165,13 +165,8 @@ impl kodecs_h264_harness::Encoder for Encoder {
 				c_int::try_from(plane.stride).map_err(|_| Error::Unsupported("a stride over 2 GiB".into()))?;
 		}
 		if key {
-			// SAFETY: library() checks OpenH264 2.7.0. WelsCreateSVCEncoder returns the
-			// C++ object directly. Its codec_api.h virtual method takes an int layer ID
-			// after bIDR, omitted in the C declaration that openh264-sys2 binds.
-			type ForceIntraFrame = unsafe extern "C" fn(*mut ISVCEncoder, bool, c_int) -> c_int;
-			let force: ForceIntraFrame = unsafe { std::mem::transmute(self.vtable().ForceIntraFrame.unwrap()) };
 			// SAFETY: the initialized encoder is exclusively borrowed, and -1 selects all layers.
-			let forced = unsafe { force(self.encoder, true, -1) };
+			let forced = unsafe { (self.vtable().ForceIntraFrame)(self.encoder, true, -1) };
 			if forced != 0 {
 				return Err(fail("OpenH264 refused the IDR request", forced));
 			}
@@ -180,7 +175,7 @@ impl kodecs_h264_harness::Encoder for Encoder {
 		self.ready = None;
 		// SAFETY: the source describes a frame of the encoder's size that outlives the call, and
 		// `info` is writable.
-		let encoded = unsafe { (self.vtable().EncodeFrame.unwrap())(self.encoder, &source, &mut info) };
+		let encoded = unsafe { (self.vtable().EncodeFrame)(self.encoder, &source, &mut info) };
 		if encoded != 0 {
 			return Err(fail("OpenH264 failed to encode", encoded));
 		}
@@ -228,9 +223,9 @@ impl Drop for Encoder {
 		// destroyed once.
 		unsafe {
 			if self.initialized {
-				(self.vtable().Uninitialize.unwrap())(self.encoder);
+				(self.vtable().Uninitialize)(self.encoder);
 			}
-			library().WelsDestroySVCEncoder(self.encoder);
+			(library().WelsDestroySVCEncoder)(self.encoder);
 		}
 	}
 }

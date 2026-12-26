@@ -2,8 +2,7 @@
 //! Nix shell builds.
 //!
 //! The `.#reference` shell exports the path of upstream's own OpenH264 build in
-//! `KODECS_OPENH264`, with its SIMD kernels assembled. `openh264-sys2`'s source build only manages that when NASM happens to
-//! be on PATH the first time its build script runs, and never builds the AVX2 or ARM kernels.
+//! `KODECS_OPENH264`, with its SIMD kernels assembled.
 //!
 //! This calls OpenH264's C API directly rather than through the `openh264` crate, whose wrapper
 //! flushes a picture after every call by default, out of output order on streams with B-frames,
@@ -13,15 +12,16 @@ use std::ffi::c_void;
 use std::ptr::{null_mut, slice_from_raw_parts};
 use std::sync::OnceLock;
 
-use openh264_sys2::{
-	DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER, DECODER_OPTION_TRACE_LEVEL, ISVCDecoder, SBufferInfo,
-	SDecodingParam, VIDEO_BITSTREAM_DEFAULT, WELS_LOG_QUIET, libloading::APILoader,
+use self::sys::{
+	Api, DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER, DECODER_OPTION_TRACE_LEVEL, ISVCDecoder, SBufferInfo,
+	SDecodingParam, VIDEO_BITSTREAM_DEFAULT, WELS_LOG_QUIET,
 };
 
 use kodecs_h264::{NaluType, Sps, split_annex_b};
 use kodecs_h264_harness::{Decoder, Error, Picture, Plane, Result};
 
 mod encoder;
+mod sys;
 
 pub use encoder::{Encoder, MAX_THREADS};
 
@@ -42,7 +42,7 @@ impl OpenH264 {
 	pub fn new() -> Result<Self> {
 		let mut decoder = null_mut();
 		// SAFETY: WelsCreateDecoder writes a decoder, or leaves null on failure.
-		let created = unsafe { library().WelsCreateDecoder(&mut decoder) };
+		let created = unsafe { (library().WelsCreateDecoder)(&mut decoder) };
 		if created != 0 || decoder.is_null() {
 			return Err(fail(created as i32));
 		}
@@ -58,7 +58,7 @@ impl OpenH264 {
 		// eEcActiveIdc stays ERROR_CON_DISABLE: a reference decoder reports errors, never hides them.
 		params.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
 		// SAFETY: the decoder was just created and the params outlive the call.
-		let initialized = unsafe { (this.vtable().Initialize.unwrap())(this.decoder, &params) };
+		let initialized = unsafe { (this.vtable().Initialize)(this.decoder, &params) };
 		if initialized != 0 {
 			return Err(fail(initialized as i32));
 		}
@@ -66,7 +66,7 @@ impl OpenH264 {
 		let mut quiet = WELS_LOG_QUIET;
 		// SAFETY: the trace level option reads one int.
 		let set = unsafe {
-			(this.vtable().SetOption.unwrap())(
+			(this.vtable().SetOption)(
 				this.decoder,
 				DECODER_OPTION_TRACE_LEVEL,
 				(&raw mut quiet).cast::<c_void>(),
@@ -78,7 +78,7 @@ impl OpenH264 {
 		Ok(this)
 	}
 
-	fn vtable(&self) -> &openh264_sys2::ISVCDecoderVtbl {
+	fn vtable(&self) -> &sys::ISVCDecoderVtbl {
 		// SAFETY: a created decoder points at its vtable until WelsDestroyDecoder.
 		unsafe { &**self.decoder }
 	}
@@ -87,7 +87,7 @@ impl OpenH264 {
 		let mut frames = 0i32;
 		// SAFETY: the option writes one int.
 		let got = unsafe {
-			(self.vtable().GetOption.unwrap())(
+			(self.vtable().GetOption)(
 				self.decoder,
 				DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER,
 				(&raw mut frames).cast::<c_void>(),
@@ -125,9 +125,8 @@ impl Decoder for OpenH264 {
 			}
 		}
 		// SAFETY: `au` is `len` bytes, and `dst` and `info` outlive the call.
-		let state = unsafe {
-			(self.vtable().DecodeFrameNoDelay.unwrap())(self.decoder, au.as_ptr(), len, dst.as_mut_ptr(), &mut info)
-		};
+		let state =
+			unsafe { (self.vtable().DecodeFrameNoDelay)(self.decoder, au.as_ptr(), len, dst.as_mut_ptr(), &mut info) };
 		if state != 0 {
 			return Err(fail(state));
 		}
@@ -147,7 +146,7 @@ impl Decoder for OpenH264 {
 			let mut dst = [null_mut(); 3];
 			let mut info = SBufferInfo::default();
 			// SAFETY: `dst` and `info` outlive the call.
-			let state = unsafe { (self.vtable().FlushFrame.unwrap())(self.decoder, dst.as_mut_ptr(), &mut info) };
+			let state = unsafe { (self.vtable().FlushFrame)(self.decoder, dst.as_mut_ptr(), &mut info) };
 			if state != 0 {
 				return Err(fail(state));
 			}
@@ -159,8 +158,7 @@ impl Decoder for OpenH264 {
 		let Some((dst, info)) = self.ready.take() else {
 			return Ok(None);
 		};
-		// SAFETY: a picture OpenH264 output describes itself in the system buffer variant.
-		let buffer = unsafe { info.UsrData.sSystemBuffer };
+		let buffer = info.UsrData;
 		let size = |value: i32| usize::try_from(value).ok().filter(|&value| value > 0);
 		let (Some(width), Some(height), Some(luma), Some(chroma)) = (
 			size(buffer.iWidth),
@@ -212,14 +210,14 @@ impl Drop for OpenH264 {
 		// and destroyed once.
 		unsafe {
 			if self.initialized {
-				(self.vtable().Uninitialize.unwrap())(self.decoder);
+				(self.vtable().Uninitialize)(self.decoder);
 			}
-			library().WelsDestroyDecoder(self.decoder);
+			(library().WelsDestroyDecoder)(self.decoder);
 		}
 	}
 }
 
-/// The release `openh264-sys2`'s bindings describe.
+/// The release the checked-in bindings describe.
 const VERSION: (u32, u32, u32) = (2, 7, 0);
 
 /// The `.#reference` shell's OpenH264, loaded on first use.
@@ -227,17 +225,16 @@ const VERSION: (u32, u32, u32) = (2, 7, 0);
 /// # Panics
 ///
 /// When `KODECS_OPENH264` is unset or names another release.
-fn library() -> &'static APILoader {
-	static LIBRARY: OnceLock<APILoader> = OnceLock::new();
+fn library() -> &'static Api {
+	static LIBRARY: OnceLock<Api> = OnceLock::new();
 	LIBRARY.get_or_init(|| {
 		let path = std::env::var_os("KODECS_OPENH264").unwrap_or_else(|| {
 			panic!("KODECS_OPENH264 is unset: run inside `nix develop .#reference`, which builds OpenH264")
 		});
 		// SAFETY: OpenH264's initializers only set up its own static tables.
-		let library =
-			unsafe { APILoader::new(&path) }.unwrap_or_else(|err| panic!("loading {}: {err}", path.display()));
+		let library = unsafe { Api::new(&path) }.unwrap_or_else(|err| panic!("loading {}: {err}", path.display()));
 		// SAFETY: WelsGetCodecVersion takes nothing and returns a struct by value.
-		let version = unsafe { library.WelsGetCodecVersion() };
+		let version = unsafe { (library.WelsGetCodecVersion)() };
 		let reported = (version.uMajor, version.uMinor, version.uRevision);
 		// The vtables and structs this module reads are laid out as in this release's headers.
 		assert_eq!(

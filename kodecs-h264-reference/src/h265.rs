@@ -32,7 +32,7 @@ use std::io::Cursor;
 use std::ptr;
 use std::sync::Once;
 
-use ffmpeg_next::ffi;
+use crate::{ffmpeg::Context, sys as ffi};
 use kodecs_h265::{Nalu, NaluType, Parser, SliceHeader, SliceType, Sps, Vps};
 
 /// The byte budget: larger than any NAL unit a fuzz input holds.
@@ -208,9 +208,9 @@ impl Reference {
 			frame_rate: (num > 0 && den > 0).then(|| (num.into(), den.into())),
 			irap: self.key_frame == 1,
 			slice_type: match self.pict_type {
-				t if t == ffi::AVPictureType::AV_PICTURE_TYPE_B as c_int => Some(SliceType::B),
-				t if t == ffi::AVPictureType::AV_PICTURE_TYPE_P as c_int => Some(SliceType::P),
-				t if t == ffi::AVPictureType::AV_PICTURE_TYPE_I as c_int => Some(SliceType::I),
+				t if t == ffi::AVPictureType_AV_PICTURE_TYPE_B as c_int => Some(SliceType::B),
+				t if t == ffi::AVPictureType_AV_PICTURE_TYPE_P as c_int => Some(SliceType::P),
+				t if t == ffi::AVPictureType_AV_PICTURE_TYPE_I as c_int => Some(SliceType::I),
 				_ => None,
 			},
 			// A fresh parser derives the count from a previous one of 0, so its least
@@ -261,19 +261,20 @@ fn ffmpeg(units: &[&[u8]]) -> Option<Reference> {
 	// FFmpeg's bit readers may read this far past the end.
 	stream.resize(stream.len() + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize, 0);
 
-	let mut context = ffmpeg_next::codec::Context::new();
+	// SAFETY: a parser needs a context without an associated codec.
+	let context = unsafe { Context::new(ptr::null()) }.expect("allocating the HEVC parser context");
 	let parser = ParserContext::new()?;
 	WARNED.with(|warned| warned.set(false));
 	// SAFETY: both contexts are valid and exclusively ours for the call, and `stream` holds
 	// `size` bytes and the padding FFmpeg reads past them.
 	let reference = unsafe {
-		let avctx = context.as_mut_ptr();
+		let avctx = context.0;
 		let s = parser.0;
-		(*avctx).codec_id = ffi::AVCodecID::AV_CODEC_ID_HEVC;
+		(*avctx).codec_id = ffi::AVCodecID_AV_CODEC_ID_HEVC;
 		// Refuse cropping offsets that leave no picture, which FFmpeg otherwise discards.
-		(*avctx).err_recognition = ffi::AV_EF_EXPLODE;
+		(*avctx).err_recognition = ffi::AV_EF_EXPLODE as c_int;
 		// One call parses every unit in the buffer.
-		(*s).flags |= ffi::PARSER_FLAG_COMPLETE_FRAMES;
+		(*s).flags |= ffi::PARSER_FLAG_COMPLETE_FRAMES as c_int;
 		// The parser writes the picture order count, at least -2^16, last, so a value it
 		// cannot take says it stopped before.
 		(*s).output_picture_number = c_int::MIN;
@@ -285,8 +286,8 @@ fn ffmpeg(units: &[&[u8]]) -> Option<Reference> {
 			&mut out_size,
 			stream.as_ptr(),
 			size,
-			ffi::AV_NOPTS_VALUE,
-			ffi::AV_NOPTS_VALUE,
+			ffi::AV_NO_PTS,
+			ffi::AV_NO_PTS,
 			0,
 		);
 		Reference {
@@ -311,8 +312,8 @@ struct ParserContext(*mut ffi::AVCodecParserContext);
 impl ParserContext {
 	fn new() -> Option<Self> {
 		// SAFETY: FFmpeg returns null or a context the caller owns until `av_parser_close`.
-		let parser = unsafe { ffi::av_parser_init(ffi::AVCodecID::AV_CODEC_ID_HEVC) };
-		(!parser.is_null()).then_some(Self(parser))
+		let parser = unsafe { ffi::av_parser_init(ffi::AVCodecID_AV_CODEC_ID_HEVC) };
+		(!parser.is_null()).then(|| Self(parser))
 	}
 }
 
@@ -330,7 +331,7 @@ thread_local! {
 
 /// Routes FFmpeg's log, process-wide and silently, through [`on_log`], which records on the
 /// logging thread whether FFmpeg warned. The parser logs on the calling thread.
-fn hook_log() {
+pub(crate) fn hook_log() {
 	static HOOK: Once = Once::new();
 	HOOK.call_once(|| install(ffi::av_log_set_callback));
 }
@@ -343,7 +344,7 @@ fn install<V>(set: unsafe extern "C" fn(Option<unsafe extern "C" fn(*mut c_void,
 }
 
 unsafe extern "C" fn on_log<V>(_: *mut c_void, level: c_int, _: *const c_char, _: V) {
-	if level <= ffi::AV_LOG_WARNING {
+	if level <= ffi::AV_LOG_WARNING as c_int {
 		// Fails only while the thread exits, when no comparison is running.
 		let _ = WARNED.try_with(|warned| warned.set(true));
 	}

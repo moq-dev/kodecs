@@ -65,7 +65,7 @@
 
         # OpenH264, which kodecs-h264-reference loads as a reference decoder, built so the bench
         # holds kodecs-h264 to its SIMD kernels (NASM and AVX2 on x86, NEON on aarch64), at the
-        # release openh264-sys2 0.9.10 vendors and binds. nixpkgs-unstable has 2.6.0, which
+        # release kodecs-h264-reference/src/openh264/sys.rs binds. nixpkgs-unstable has 2.6.0, which
         # fails four more conformance streams (2.7.0 is in NixOS/nixpkgs#589315, in staging).
         openh264 = pkgs.openh264.overrideAttrs {
           version = "2.7.0";

@@ -1,4 +1,4 @@
-//! x264's and libvmaf's C APIs, as `build.rs` binds them.
+//! FFmpeg's, x264's and libvmaf's C APIs, as `build.rs` binds them.
 
 #![expect(clippy::allow_attributes, reason = "bindgen emits outer allowances")]
 #![allow(
