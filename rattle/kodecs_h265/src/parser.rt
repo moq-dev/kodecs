@@ -1,0 +1,272 @@
+//! The parameter sets of a stream, and the slices that they describe.
+
+use std::clone::ExactClone;
+use std::collections::BTreeMap;
+
+use rbsp::bits::{BitReader, MAX_BYTES};
+use rbsp::escape::unescape;
+use crate::error::ParseError;
+use crate::nal::{self, Nalu};
+use crate::pps::Pps;
+use crate::slice::SliceHeader;
+use crate::sps::Sps;
+use crate::vps::Vps;
+
+/// How much of a slice we unescape at first. Most headers take far less, and any PPS's id at most 14 bytes with its escapes.
+const PREFIX: usize = 256;
+
+/// A VPS that was read, so its values are within the limits.
+#[derive(Drop)]
+struct StoredVps {
+    vps: Vps,
+    ghost within: { specs.VpsWithin vps },
+}
+
+#[derive(Drop)]
+struct StoredSps {
+    sps: Sps,
+    ghost within: { specs.SpsWithin sps },
+}
+
+/// A PPS with its own syntax, as what it means depends on its SPS.
+#[derive(Drop)]
+struct StoredPps {
+    pps: Pps,
+    syntax: Vec<u8>,
+    /// Whether its SPS was replaced after it was read.
+    stale: bool,
+    ghost within: { specs.PpsWithin pps },
+}
+
+/// The parameter sets that a stream has sent, by id.
+#[derive(Drop)]
+pub struct Parser {
+    max_bytes: usize,
+    vps: BTreeMap<u8, StoredVps>,
+    sps: BTreeMap<u8, StoredSps>,
+    pps: BTreeMap<u8, StoredPps>,
+}
+
+impl Parser {
+    /// A snapshot for staging an access unit until the caller accepts it.
+    pub fn duplicate(&self) -> Parser {
+        let mut out = Parser::new(self.max_bytes);
+        for (id, stored) in self.vps.iter() {
+            out.vps.insert(*id, StoredVps { vps: copy(&stored.vps) });
+        }
+        for (id, stored) in self.sps.iter() {
+            out.sps.insert(*id, StoredSps { sps: copy(&stored.sps) });
+        }
+        for (id, stored) in self.pps.iter() {
+            out.pps.insert(*id, StoredPps {
+                pps: copy(&stored.pps),
+                syntax: stored.syntax.clone(),
+                stale: stored.stale,
+            });
+        }
+        out
+    }
+
+    /// It refuses units of more than `max_bytes`.
+    pub fn new(max_bytes: usize) -> Parser {
+        Parser { max_bytes, vps: BTreeMap::new(), sps: BTreeMap::new(), pps: BTreeMap::new() }
+    }
+
+    /// The VPS stored under `id`.
+    pub fn vps(&self, id: u8) -> Option<Vps>
+        ensures within { (it : _) → result ≡ Some it → specs.VpsWithin it }
+    {
+        match self.vps.get(&id) {
+            Some(stored) => Some(copy(&stored.vps)),
+            None => None,
+        }
+    }
+
+    /// The SPS stored under `id`.
+    pub fn sps(&self, id: u8) -> Option<Sps>
+        ensures within { (it : _) → result ≡ Some it → specs.SpsWithin it }
+    {
+        match self.sps.get(&id) {
+            Some(stored) => Some(copy(&stored.sps)),
+            None => None,
+        }
+    }
+
+    /// The PPS stored under `id`. It may be of an SPS that was replaced since.
+    pub fn pps(&self, id: u8) -> Option<Pps>
+        ensures within { (it : _) → result ≡ Some it → specs.PpsWithin it }
+    {
+        match self.pps.get(&id) {
+            Some(stored) => Some(copy(&stored.pps)),
+            None => None,
+        }
+    }
+
+    fn admit(&self, nalu: &Nalu<'_>) -> Result<(), ParseError> {
+        if nalu.data().len() > self.max_bytes {
+            return Err(ParseError::Budget);
+        }
+        if nalu.layer() == 0 { Ok(()) } else { Err(ParseError::Unsupported("a layer above the base layer")) }
+    }
+
+    /// Stores a VPS and gives its id. A wrong one removes the one that it would replace.
+    pub fn parse_vps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
+        nalu.expect(nal::VPS)?;
+        self.admit(nalu)?;
+        match Vps::parse(nalu) {
+            Ok(vps) => {
+                let id = vps.video_parameter_set_id;
+                self.vps.insert(id, StoredVps { vps });
+                Ok(id)
+            }
+            Err(error) => {
+                if let Some(first) = nalu.payload().first() {
+                    self.vps.remove(&(*first / 16));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Stores an SPS and gives its id. A wrong one removes the one that it would replace.
+    pub fn parse_sps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
+        nalu.expect(nal::SPS)?;
+        self.admit(nalu)?;
+        match Sps::parse(nalu) {
+            Ok(sps) => {
+                let id = sps.seq_parameter_set_id;
+                self.sps.insert(id, StoredSps { sps });
+                'stale: for (_, stored) in self.pps.iter_mut() {
+                    if stored.pps.seq_parameter_set_id == id {
+                        stored.stale = true;
+                    }
+                }
+                Ok(id)
+            }
+            Err(error) => {
+                if let Ok(id) = Sps::peek_id(nalu.payload()) {
+                    self.sps.remove(&id);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Stores a PPS and gives its id. A wrong one removes the one that it would replace.
+    pub fn parse_pps(&mut self, nalu: &Nalu<'_>) -> Result<u8, ParseError> {
+        nalu.expect(nal::PPS)?;
+        self.admit(nalu)?;
+        match self.read_whole_pps(nalu) {
+            Ok(stored) => {
+                let id = stored.pps.pic_parameter_set_id;
+                self.pps.insert(id, stored);
+                Ok(id)
+            }
+            Err(error) => {
+                if let Ok(id) = Pps::peek_id(nalu.payload()) {
+                    self.pps.remove(&id);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn read_whole_pps(&self, nalu: &Nalu<'_>) -> Result<StoredPps, ParseError> {
+        let payload = nal::unescape_all(nalu.payload())?;
+        let mut r = BitReader::new(&payload)?;
+        let pps = self.read_pps(&mut r)?;
+        let syntax = r.read_bytes().to_vec();
+        pps.finish(r)?;
+        Ok(StoredPps { pps, syntax, stale: false })
+    }
+
+    fn read_pps(&self, r: &mut BitReader<'_>) -> Result<Pps, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.PpsWithin it }
+    {
+        let id = r.upto8(63)?;
+        let sps = r.upto8(15)?;
+        match self.sps.get(&sps) {
+            Some(stored) => Pps::read(r, id, &stored.sps),
+            None => Err(ParseError::MissingSps(sps)),
+        }
+    }
+
+    /// Reads a PPS again if its SPS was replaced.
+    fn refresh(&mut self, id: u8) -> Result<(), ParseError> {
+        let Some(stored) = self.pps.get(&id) else { return Err(ParseError::MissingPps(id)) };
+        let sps = stored.pps.seq_parameter_set_id;
+        if !self.sps.contains_key(&sps) {
+            return Err(ParseError::MissingSps(sps));
+        }
+        if !stored.stale {
+            return Ok(());
+        }
+        let syntax = stored.syntax.clone();
+        match self.reread(&syntax) {
+            Ok(pps) => {
+                self.pps.insert(id, StoredPps { pps, syntax, stale: false });
+                Ok(())
+            }
+            Err(error) => {
+                self.pps.remove(&id);
+                Err(error)
+            }
+        }
+    }
+
+    fn reread(&self, syntax: &[u8]) -> Result<Pps, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.PpsWithin it }
+    {
+        let mut r = BitReader::new(syntax)?;
+        self.read_pps(&mut r)
+    }
+
+    /// The header of a slice, whose data may be damaged.
+    pub fn parse_slice(&mut self, nalu: &Nalu<'_>) -> Result<SliceHeader, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.SliceWithin self.new it }
+    {
+        if !nalu.is_slice() {
+            return Err(ParseError::NalType(nalu.kind()));
+        }
+        self.admit(nalu)?;
+        let whole = nalu.payload();
+        let most = whole.len().min(MAX_BYTES);
+        let mut limit = most.min(PREFIX);
+        let (mut payload, mut valid) = unescape(&whole[..limit]);
+        // The PPS comes after a flag or two.
+        let mut ahead = BitReader::new(&payload)?;
+        ahead.skip(if nalu.is_irap() { 2 } else { 1 })?;
+        let id = ahead.upto8(63)?;
+        self.refresh(id)?;
+        let Some(stored) = self.pps.get(&id) else { return Err(ParseError::MissingPps(id)) };
+        let sps = stored.pps.seq_parameter_set_id;
+        let Some(named) = self.sps.get(&sps) else { return Err(ParseError::MissingSps(sps)) };
+        // What a prefix unescapes to starts what the whole does, so only the end of a cut one can be wrong.
+        'prefix: loop {
+            let mut r = BitReader::new(&payload)?;
+            let cut = valid && limit < whole.len();
+            match SliceHeader::read(&mut r, nalu, id, &named.sps, &stored.pps) {
+                Ok(header) => {
+                    if r.has_more() || cut && nal::data_follows(whole, limit, !r.has_bits()) {
+                        return Ok(header);
+                    }
+                    return Err(ParseError::Invalid("slice segment header without slice data"));
+                }
+                Err(ParseError::Eof) if cut => {}
+                Err(error) => return Err(error),
+            }
+            if limit == most {
+                return Err(ParseError::Budget);
+            }
+            limit = (2 * limit).min(most);
+            (payload, valid) = unescape(&whole[..limit]);
+        }
+    }
+}
+
+/// A copy that contracts know to be the same.
+fn copy<T: Clone + ExactClone>(it: &T) -> T
+    ensures { result ≡ it.now }
+{
+    it.clone()
+}

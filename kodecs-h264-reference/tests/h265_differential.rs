@@ -2,27 +2,32 @@
 //! linked as `fuzz/seeds/h265_differential`, and each input the fuzzer found failing, under
 //! `fuzz/regressions/h265_differential/`.
 
-use std::io::Cursor;
 use std::path::PathBuf;
 
 use kodecs_h264_reference::h265::differential;
-use kodecs_h265::{Nalu, NaluType, Parser};
+use kodecs_h265::{Parser, Units};
 
 const MAX_BYTES: usize = 1 << 24;
 
 /// The independent slice segments of a valid stream.
 fn independent_segments(stream: &[u8]) -> usize {
 	let mut parser = Parser::new(MAX_BYTES);
-	let mut cursor = Cursor::new(stream);
+	let mut units = Units::new(stream);
 	let mut segments = 0;
-	while let Ok(nalu) = Nalu::next(&mut cursor, MAX_BYTES) {
-		match nalu.header.type_ {
-			NaluType::Vps => drop(parser.parse_vps(&nalu).unwrap()),
-			NaluType::Sps => drop(parser.parse_sps(&nalu).unwrap()),
-			NaluType::Pps => drop(parser.parse_pps(&nalu).unwrap()),
-			kind if kind.is_slice() => {
-				let slice = parser.parse_slice_header(nalu).unwrap();
-				segments += usize::from(!slice.header.dependent_slice_segment_flag);
+	while let Some(nalu) = units.next(MAX_BYTES).unwrap() {
+		match nalu.kind() {
+			32 => {
+				parser.parse_vps(&nalu).unwrap();
+			}
+			33 => {
+				parser.parse_sps(&nalu).unwrap();
+			}
+			34 => {
+				parser.parse_pps(&nalu).unwrap();
+			}
+			_ if nalu.is_slice() => {
+				let slice = parser.parse_slice(&nalu).unwrap();
+				segments += usize::from(!slice.dependent_slice_segment_flag);
 			}
 			_ => {}
 		}

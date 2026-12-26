@@ -1,0 +1,890 @@
+//! Slice segment headers.
+
+use core::mem::replace;
+
+use rbsp::bits::{ceil_log2, BitReader};
+use crate::error::{ensure, ParseError};
+use crate::nal::{self, Nalu};
+use crate::pps::{Deblocking, Pps};
+use crate::rps::{count_used, ShortTermRefPicSet};
+use crate::sps::Sps;
+
+/// `slice_type` (table 7-7).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum SliceType {
+    /// It predicts from one or two pictures for each block.
+    B,
+    /// It predicts from one picture for each block.
+    P,
+    /// It predicts from no other picture.
+    I,
+}
+
+/// The long-term reference pictures of a slice, of which the first are numbers of those in the SPS.
+#[derive(Clone, Copy, Drop)]
+struct LongTerm {
+    from_sps: u8,
+    count: u8,
+    indices: [u8; 16],
+    lsbs: [u32; 16],
+    used: [bool; 16],
+    msb_present: [bool; 16],
+    msb_cycles: [u32; 16],
+    ghost few: { (from_sps ≤ count) × (count ≤ 15) },
+}
+
+impl LongTerm {
+    fn none() -> LongTerm {
+        LongTerm {
+            from_sps: 0,
+            count: 0,
+            indices: [0; 16],
+            lsbs: [0; 16],
+            used: [false; 16],
+            msb_present: [false; 16],
+            msb_cycles: [0; 16],
+        }
+    }
+
+    /// `short` is how many short-term pictures there are, which share the limit.
+    fn read(r: &mut BitReader<'_>, sps: &Sps, max_pics: u8, short: u8) -> Result<LongTerm, ParseError>
+        requires { (max_pics ≤ 15) × (short ≤ 16) × specs.SpsWithin sps.now }
+    {
+        let known = sps.num_long_term_ref_pics_sps;
+        let from_sps = if known > 0 { r.upto8(known)? } else { 0 };
+        let Some(room) = max_pics.checked_sub(short + from_sps) else {
+            return Err(ParseError::Invalid("num_long_term_sps"));
+        };
+        let own = r.upto8(room)?;
+        let mut it = LongTerm::none();
+        it.count = from_sps + own;
+        it.from_sps = from_sps;
+        let poc_bits = sps.log2_max_pic_order_cnt_lsb_minus4 as u32 + 4;
+        'pictures: for i in 0..(from_sps + own) as usize {
+            if i < from_sps as usize {
+                let index = if known > 1 { r.bits(ceil_log2(known as u32))? } else { 0 };
+                if index >= known as u32 {
+                    return Err(ParseError::Invalid("lt_idx_sps"));
+                }
+                it.indices[i] = index as u8;
+                it.lsbs[i] = sps.lt_ref_pic_poc_lsb_sps[index as usize];
+                it.used[i] = sps.used_by_curr_pic_lt_sps_flag[index as usize];
+            } else {
+                it.lsbs[i] = r.bits(poc_bits)?;
+                it.used[i] = r.flag()?;
+            }
+            it.msb_present[i] = r.flag()?;
+            let cycle = if it.msb_present[i] { r.upto(0x1000_0000 >> (poc_bits - 4))? } else { 0 };
+            // Each adds to the one before it, on both sides of the first own one.
+            it.msb_cycles[i] = if i == 0 || i == from_sps as usize {
+                cycle
+            } else {
+                let Some(sum) = cycle.checked_add(it.msb_cycles[i - 1]) else {
+                    return Err(ParseError::Invalid("delta_poc_msb_cycle_lt"));
+                };
+                sum
+            };
+        }
+        Ok(it)
+    }
+}
+
+/// The weights of the pictures in one list.
+#[derive(Clone, Copy, Drop)]
+struct Weights {
+    luma: [bool; 15],
+    chroma: [bool; 15],
+    luma_weights: [i8; 15],
+    luma_offsets: [i16; 15],
+    /// Cb and Cr of each picture.
+    chroma_weights: [[i8; 2]; 15],
+    chroma_offsets: [[i32; 2]; 15],
+}
+
+impl Weights {
+    fn none() -> Weights {
+        Weights {
+            luma: [false; 15],
+            chroma: [false; 15],
+            luma_weights: [0; 15],
+            luma_offsets: [0; 15],
+            chroma_weights: [[0; 2]; 15],
+            chroma_offsets: [[0; 2]; 15],
+        }
+    }
+
+    fn read(r: &mut BitReader<'_>, sps: &Sps, active: usize) -> Result<Weights, ParseError>
+        requires { (active ≤ 15) × specs.SpsWithin sps.now }
+    {
+        let mut it = Weights::none();
+        'luma: for i in 0..active {
+            it.luma[i] = r.flag()?;
+        }
+        if sps.chroma_array_type != 0 {
+            'chroma: for i in 0..active {
+                it.chroma[i] = r.flag()?;
+            }
+        }
+        let luma = sps.wp_offset_half_range_y as i32;
+        let chroma = sps.wp_offset_half_range_c as i32;
+        'pictures: for i in 0..active {
+            if it.luma[i] {
+                it.luma_weights[i] = r.signed8(-128, 127)?;
+                it.luma_offsets[i] = r.signed(-luma, luma - 1)? as i16;
+            }
+            if it.chroma[i] {
+                // Cb and then Cr, each with its weight before its offset.
+                let cb = (r.signed8(-128, 127)?, r.signed(-4 * chroma, 4 * chroma - 1)?);
+                let cr = (r.signed8(-128, 127)?, r.signed(-4 * chroma, 4 * chroma - 1)?);
+                it.chroma_weights[i] = [cb.0, cr.0];
+                it.chroma_offsets[i] = [cb.1, cr.1];
+            }
+        }
+        Ok(it)
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct WeightTable {
+    luma_log2_denom: u8,
+    delta_chroma_log2_denom: i8,
+    chroma_log2_denom: u8,
+    l0: Weights,
+    l1: Weights,
+}
+
+impl WeightTable {
+    fn none() -> WeightTable {
+        WeightTable {
+            luma_log2_denom: 0,
+            delta_chroma_log2_denom: 0,
+            chroma_log2_denom: 0,
+            l0: Weights::none(),
+            l1: Weights::none(),
+        }
+    }
+
+    fn read(r: &mut BitReader<'_>, sps: &Sps, l0: usize, l1: Option<usize>) -> Result<WeightTable, ParseError>
+        requires { (l0 ≤ 15) × specs.SpsWithin sps.now }
+        requires few { (count : _) → l1 ≡ Some count → count ≤ 15 }
+    {
+        let luma_log2_denom = r.upto8(7)?;
+        let luma = luma_log2_denom as i32;
+        let delta = if sps.chroma_array_type != 0 { r.signed(-luma, 7 - luma)? } else { 0 };
+        Ok(WeightTable {
+            luma_log2_denom,
+            delta_chroma_log2_denom: delta as i8,
+            chroma_log2_denom: (luma + delta) as u8,
+            l0: Weights::read(r, sps, l0)?,
+            l1: match l1 {
+                Some(count) => Weights::read(r, sps, count)?,
+                None => Weights::none(),
+            },
+        })
+    }
+}
+
+/// Another order for the pictures of a list.
+#[derive(Clone, Drop)]
+struct Order {
+    present: bool,
+    entries: Vec<u32>,
+}
+
+impl Order {
+    fn none() -> Order
+        ensures { result.entries ≡ [] }
+    {
+        Order { present: false, entries: Vec::new() }
+    }
+
+    /// `active` entries, each the number of one of `pictures`.
+    fn read(r: &mut BitReader<'_>, active: u32, pictures: u32) -> Result<Order, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.OrderWithin active pictures it.entries }
+    {
+        if !r.flag()? {
+            return Ok(Order::none());
+        }
+        let bits = ceil_log2(pictures);
+        let mut entries = Vec::new();
+        'entries: for i in 0..active {
+            let entry = r.bits(bits)?;
+            ensure(entry < pictures, "list_entry")?;
+            entries.push(entry);
+        }
+        Ok(Order { present: true, entries })
+    }
+}
+
+/// How a slice predicts from other pictures.
+#[derive(Clone, Drop)]
+struct Inter {
+    active_override: bool,
+    l0_active_minus1: u8,
+    l1_active_minus1: u8,
+    /// How many pictures it can predict from, `NumPicTotalCurr`.
+    pictures: u32,
+    l0_order: Order,
+    l1_order: Order,
+    mvd_l1_zero: bool,
+    cabac_init: bool,
+    collocated_from_l0: bool,
+    collocated_ref_idx: u8,
+    weights: WeightTable,
+    five_minus_max_num_merge_cand: u8,
+    integer_mv: bool,
+    ghost active: { (l0_active_minus1 ≤ 14) × (l1_active_minus1 ≤ 14) × (collocated_ref_idx ≤ 14) },
+    ghost some: { (pictures ≤ 49) × (five_minus_max_num_merge_cand ≤ 4) },
+    ghost first: { specs.OrderWithin (l0_active_minus1 + 1) pictures l0_order.entries },
+    ghost second: { specs.OrderWithin (l1_active_minus1 + 1) pictures l1_order.entries },
+}
+
+impl Inter {
+    fn none(sps: &Sps) -> Inter {
+        Inter {
+            active_override: false,
+            l0_active_minus1: 0,
+            l1_active_minus1: 0,
+            pictures: 0,
+            l0_order: Order::none(),
+            l1_order: Order::none(),
+            mvd_l1_zero: false,
+            cabac_init: false,
+            collocated_from_l0: true,
+            collocated_ref_idx: 0,
+            weights: WeightTable::none(),
+            five_minus_max_num_merge_cand: 0,
+            integer_mv: sps.scc_extension.motion_vector_resolution_control_idc != 0,
+        }
+    }
+
+    /// `pictures` is without the current one, which screen content can predict from as well.
+    fn read(
+        r: &mut BitReader<'_>,
+        sps: &Sps,
+        pps: &Pps,
+        is_b: bool,
+        temporal_mvp: bool,
+        pictures: u32,
+    ) -> Result<Inter, ParseError>
+        requires { (pictures ≤ 48) × specs.SpsWithin sps.now × specs.PpsWithin pps.now }
+    {
+        let active_override = r.flag()?;
+        let l0 = if active_override { r.upto8(14)? } else { pps.num_ref_idx_l0_default_active_minus1 };
+        let l1 = if !is_b { 0 } else if active_override { r.upto8(14)? } else { pps.num_ref_idx_l1_default_active_minus1 };
+        let pictures = pictures + if pps.scc_extension.curr_pic_ref_enabled_flag { 1 } else { 0 };
+        ensure(pictures > 0, "NumPicTotalCurr")?;
+        let ordered = pps.lists_modification_present_flag && pictures > 1;
+        let l0_order = if ordered { Order::read(r, l0 as u32 + 1, pictures)? } else { Order::none() };
+        let l1_order = if ordered && is_b { Order::read(r, l1 as u32 + 1, pictures)? } else { Order::none() };
+        let mvd_l1_zero = is_b && r.flag()?;
+        let cabac_init = pps.cabac_init_present_flag && r.flag()?;
+        let collocated_from_l0 = !(temporal_mvp && is_b) || r.flag()?;
+        let active = if collocated_from_l0 { l0 } else { l1 };
+        let collocated_ref_idx = if temporal_mvp && active > 0 { r.upto8(active)? } else { 0 };
+        let weights = if if is_b { pps.weighted_bipred_flag } else { pps.weighted_pred_flag } {
+            // The current picture has no weights, and to know where it is takes the lists.
+            if pps.scc_extension.curr_pic_ref_enabled_flag {
+                return Err(ParseError::Unsupported("weighted prediction from the current picture"));
+            }
+            WeightTable::read(r, sps, l0 as usize + 1, if is_b { Some(l1 as usize + 1) } else { None })?
+        } else {
+            WeightTable::none()
+        };
+        let five_minus_max_num_merge_cand = r.upto8(4)?;
+        let resolution = sps.scc_extension.motion_vector_resolution_control_idc;
+        let integer_mv = if resolution == 2 { r.flag()? } else { resolution != 0 };
+        Ok(Inter {
+            active_override,
+            l0_active_minus1: l0,
+            l1_active_minus1: l1,
+            pictures,
+            l0_order,
+            l1_order,
+            mvd_l1_zero,
+            cabac_init,
+            collocated_from_l0,
+            collocated_ref_idx,
+            weights,
+            five_minus_max_num_merge_cand,
+            integer_mv,
+        })
+    }
+}
+
+/// The reference pictures of a slice.
+#[derive(Clone, Copy, Drop)]
+struct References {
+    poc_lsb: u16,
+    /// Whether the short-term set is one of the SPS, whose number is `index`.
+    from_sps: bool,
+    index: u8,
+    /// Otherwise it is this, which took so many bits.
+    own: ShortTermRefPicSet,
+    own_bits: u32,
+    /// The set in use, which for a set of the SPS is `index`, and otherwise how many the SPS has.
+    current: u8,
+    long_term: LongTerm,
+    temporal_mvp: bool,
+    /// How many of them the slice uses.
+    used: u32,
+    ghost some: { used ≤ 48 },
+    ghost within: { specs.SetWithin own },
+}
+
+impl References {
+    fn none(sps: &Sps) -> References
+        ensures { result.current ≡ sps.now.num_short_term_ref_pic_sets }
+    {
+        References {
+            poc_lsb: 0,
+            from_sps: false,
+            index: 0,
+            own: ShortTermRefPicSet::empty(),
+            own_bits: 0,
+            current: sps.num_short_term_ref_pic_sets,
+            long_term: LongTerm::none(),
+            temporal_mvp: false,
+            used: 0,
+        }
+    }
+
+    fn read(r: &mut BitReader<'_>, sps: &Sps) -> Result<References, ParseError>
+        requires { specs.SpsWithin sps.now }
+        ensures named { (it : _) → result ≡ Ok it → it.current ≤ sps.now.num_short_term_ref_pic_sets }
+    {
+        let sets = &sps.short_term_ref_pic_set;
+        let count = sps.num_short_term_ref_pic_sets;
+        let max_pics = sps.max_dec_pic_buffering_minus1[sps.max_sub_layers_minus1 as usize];
+        let poc_lsb = r.bits16(sps.log2_max_pic_order_cnt_lsb_minus4 as u32 + 4)?;
+        let from_sps = r.flag()?;
+        let mut index = 0;
+        let mut own = ShortTermRefPicSet::empty();
+        let mut own_bits = 0;
+        let set = if from_sps {
+            ensure(count > 0, "short_term_ref_pic_set_sps_flag")?;
+            let it = if count > 1 { r.bits(ceil_log2(count as u32))? } else { 0 };
+            let Some(set) = sets.get(it as usize) else {
+                return Err(ParseError::Invalid("short_term_ref_pic_set_idx"));
+            };
+            index = it as u8;
+            *set
+        } else {
+            let before = r.position();
+            own = ShortTermRefPicSet::read(r, sets, count, count, max_pics)?;
+            own_bits = r.position().saturating_sub(before);
+            own
+        };
+        let long_term = if sps.long_term_ref_pics_present_flag {
+            LongTerm::read(r, sps, max_pics, set.num_delta_pocs as u8)?
+        } else {
+            LongTerm::none()
+        };
+        Ok(References {
+            poc_lsb,
+            from_sps,
+            index,
+            own,
+            own_bits,
+            current: if from_sps { index } else { count },
+            long_term,
+            temporal_mvp: sps.temporal_mvp_enabled_flag && r.flag()?,
+            used: set.used() + count_used(&long_term.used, long_term.count as usize),
+        })
+    }
+}
+
+/// How a slice changes the quantisation parameters of its PPS.
+#[derive(Clone, Copy, Drop)]
+struct Qp {
+    delta: i8,
+    cb_offset: i8,
+    cr_offset: i8,
+    act_offsets: [i8; 3],
+    cu_chroma_offsets: bool,
+}
+
+impl Qp {
+    fn none() -> Qp {
+        Qp { delta: 0, cb_offset: 0, cr_offset: 0, act_offsets: [0; 3], cu_chroma_offsets: false }
+    }
+
+    fn read(r: &mut BitReader<'_>, pps: &Pps) -> Result<Qp, ParseError>
+        requires { specs.PpsWithin pps.now }
+    {
+        let init = 26 + pps.init_qp_minus26 as i32;
+        let mut it = Qp::none();
+        it.delta = r.signed(-(pps.qp_bd_offset_y as i32) - init, 51 - init)? as i8;
+        if pps.slice_chroma_qp_offsets_present_flag {
+            // The sum with the offset of the PPS is from -12 to 12 too.
+            let cb = pps.cb_qp_offset as i32;
+            it.cb_offset = r.signed(-12 - cb.min(0), 12 - cb.max(0))? as i8;
+            let cr = pps.cr_qp_offset as i32;
+            it.cr_offset = r.signed(-12 - cr.min(0), 12 - cr.max(0))? as i8;
+        }
+        if pps.scc_extension.slice_act_qp_offsets_present_flag {
+            it.act_offsets = [r.signed8(-12, 12)?, r.signed8(-12, 12)?, r.signed8(-12, 12)?];
+        }
+        it.cu_chroma_offsets = pps.range_extension.chroma_qp_offset_list_enabled_flag && r.flag()?;
+        Ok(it)
+    }
+}
+
+/// What a dependent slice segment takes from the independent one before it.
+#[derive(Clone, Drop)]
+struct Independent {
+    kind: SliceType,
+    pic_output: bool,
+    colour_plane: u8,
+    references: References,
+    sao_luma: bool,
+    sao_chroma: bool,
+    inter: Inter,
+    qp: Qp,
+    deblocking_override: bool,
+    deblocking: Deblocking,
+    loop_filter_across_slices: bool,
+    ghost plane: { colour_plane ≤ 2 },
+}
+
+impl Independent {
+    fn inferred(sps: &Sps, pps: &Pps) -> Independent
+        ensures { result.references.current ≤ sps.now.num_short_term_ref_pic_sets }
+    {
+        Independent {
+            kind: SliceType::P,
+            pic_output: true,
+            colour_plane: 0,
+            references: References::none(sps),
+            sao_luma: false,
+            sao_chroma: false,
+            inter: Inter::none(sps),
+            qp: Qp::none(),
+            deblocking_override: false,
+            deblocking: pps_deblocking(pps),
+            loop_filter_across_slices: pps.loop_filter_across_slices_enabled_flag,
+        }
+    }
+
+    fn read(
+        r: &mut BitReader<'_>,
+        nalu: &Nalu<'_>,
+        sps: &Sps,
+        pps: &Pps,
+        dependent: bool,
+    ) -> Result<Independent, ParseError>
+        requires { specs.SpsWithin sps.now × specs.PpsWithin pps.now }
+        ensures named { (it : _) → result ≡ Ok it → it.references.current ≤ sps.now.num_short_term_ref_pic_sets }
+    {
+        if dependent {
+            return Ok(Independent::inferred(sps, pps));
+        }
+        r.skip(pps.num_extra_slice_header_bits as u32)?;
+        let kind = match r.upto8(2)? {
+            0 => SliceType::B,
+            1 => SliceType::P,
+            _ => SliceType::I,
+        };
+        // Such a picture has nothing to predict from, but itself.
+        ensure(!nalu.is_irap() || nalu.layer() > 0 || pps.scc_extension.curr_pic_ref_enabled_flag || kind == SliceType::I, "slice_type")?;
+        let pic_output = !pps.output_flag_present_flag || r.flag()?;
+        let colour_plane = if sps.separate_colour_plane_flag { r.bits8(2)? } else { 0 };
+        ensure(colour_plane <= 2, "colour_plane_id")?;
+        let references = if nalu.is_idr() { References::none(sps) } else { References::read(r, sps)? };
+        let sao_luma = sps.sample_adaptive_offset_enabled_flag && r.flag()?;
+        let sao_chroma = sps.sample_adaptive_offset_enabled_flag && sps.chroma_array_type != 0 && r.flag()?;
+        let inter = if kind == SliceType::I {
+            Inter::none(sps)
+        } else {
+            Inter::read(r, sps, pps, kind == SliceType::B, references.temporal_mvp, references.used)?
+        };
+        let qp = Qp::read(r, pps)?;
+        let deblocking_override = pps.deblocking_filter_override_enabled_flag && r.flag()?;
+        let deblocking = if deblocking_override { read_deblocking(r, pps)? } else { pps_deblocking(pps) };
+        let filtered = sao_luma || sao_chroma || !deblocking.disabled;
+        let loop_filter_across_slices =
+            if pps.loop_filter_across_slices_enabled_flag && filtered { r.flag()? } else { pps.loop_filter_across_slices_enabled_flag };
+        Ok(Independent {
+            kind,
+            pic_output,
+            colour_plane,
+            references,
+            sao_luma,
+            sao_chroma,
+            inter,
+            qp,
+            deblocking_override,
+            deblocking,
+            loop_filter_across_slices,
+        })
+    }
+}
+
+fn pps_deblocking(pps: &Pps) -> Deblocking {
+    Deblocking {
+        disabled: pps.deblocking_filter_disabled_flag,
+        beta_offset_div2: pps.beta_offset_div2,
+        tc_offset_div2: pps.tc_offset_div2,
+    }
+}
+
+/// Without a filter, the offsets stay those of the PPS.
+fn read_deblocking(r: &mut BitReader<'_>, pps: &Pps) -> Result<Deblocking, ParseError> {
+    let it = Deblocking::read(r)?;
+    if !it.disabled {
+        return Ok(it);
+    }
+    Ok(Deblocking { disabled: true, ..pps_deblocking(pps) })
+}
+
+/// `ref_pic_lists_modification` (7.3.6.2): another order for the pictures of each list.
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct RefPicListModification {
+    /// `ref_pic_list_modification_flag_l0`.
+    pub ref_pic_list_modification_flag_l0: bool,
+    /// `list_entry_l0`, one for each active picture, or none.
+    pub list_entry_l0: Vec<u32>,
+    /// `ref_pic_list_modification_flag_l1`.
+    pub ref_pic_list_modification_flag_l1: bool,
+    /// `list_entry_l1`, one for each active picture, or none.
+    pub list_entry_l1: Vec<u32>,
+}
+
+/// `pred_weight_table` (7.3.6.3).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct PredWeightTable {
+    /// `luma_log2_weight_denom`.
+    pub luma_log2_weight_denom: u8,
+    /// `delta_chroma_log2_weight_denom`.
+    pub delta_chroma_log2_weight_denom: i8,
+    /// `ChromaLog2WeightDenom`.
+    pub chroma_log2_weight_denom: u8,
+    /// `luma_weight_l0_flag[i]`.
+    pub luma_weight_l0_flag: [bool; 15],
+    /// `chroma_weight_l0_flag[i]`.
+    pub chroma_weight_l0_flag: [bool; 15],
+    /// `delta_luma_weight_l0[i]`.
+    pub delta_luma_weight_l0: [i8; 15],
+    /// `luma_offset_l0[i]`.
+    pub luma_offset_l0: [i16; 15],
+    /// `delta_chroma_weight_l0[i][j]`, Cb then Cr.
+    pub delta_chroma_weight_l0: [[i8; 2]; 15],
+    /// `delta_chroma_offset_l0[i][j]`, Cb then Cr.
+    pub delta_chroma_offset_l0: [[i32; 2]; 15],
+    /// `luma_weight_l1_flag[i]`.
+    pub luma_weight_l1_flag: [bool; 15],
+    /// `chroma_weight_l1_flag[i]`.
+    pub chroma_weight_l1_flag: [bool; 15],
+    /// `delta_luma_weight_l1[i]`.
+    pub delta_luma_weight_l1: [i8; 15],
+    /// `luma_offset_l1[i]`.
+    pub luma_offset_l1: [i16; 15],
+    /// `delta_chroma_weight_l1[i][j]`, Cb then Cr.
+    pub delta_chroma_weight_l1: [[i8; 2]; 15],
+    /// `delta_chroma_offset_l1[i][j]`, Cb then Cr.
+    pub delta_chroma_offset_l1: [[i32; 2]; 15],
+}
+
+impl PredWeightTable {
+    fn new(table: &WeightTable) -> PredWeightTable {
+        let (l0, l1) = (table.l0, table.l1);
+        PredWeightTable {
+            luma_log2_weight_denom: table.luma_log2_denom,
+            delta_chroma_log2_weight_denom: table.delta_chroma_log2_denom,
+            chroma_log2_weight_denom: table.chroma_log2_denom,
+            luma_weight_l0_flag: l0.luma,
+            chroma_weight_l0_flag: l0.chroma,
+            delta_luma_weight_l0: l0.luma_weights,
+            luma_offset_l0: l0.luma_offsets,
+            delta_chroma_weight_l0: l0.chroma_weights,
+            delta_chroma_offset_l0: l0.chroma_offsets,
+            luma_weight_l1_flag: l1.luma,
+            chroma_weight_l1_flag: l1.chroma,
+            delta_luma_weight_l1: l1.luma_weights,
+            luma_offset_l1: l1.luma_offsets,
+            delta_chroma_weight_l1: l1.chroma_weights,
+            delta_chroma_offset_l1: l1.chroma_offsets,
+        }
+    }
+}
+
+/// `slice_segment_header` (7.3.6.1), with what 7.4.7.1 derives from it.
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct SliceHeader {
+    /// `first_slice_segment_in_pic_flag`.
+    pub first_slice_segment_in_pic_flag: bool,
+    /// `no_output_of_prior_pics_flag`.
+    pub no_output_of_prior_pics_flag: bool,
+    /// `slice_pic_parameter_set_id`.
+    pub pic_parameter_set_id: u8,
+    /// `dependent_slice_segment_flag`: what comes after `segment_address` is then what is inferred, until [`SliceHeader::inherit`].
+    pub dependent_slice_segment_flag: bool,
+    /// `slice_segment_address`.
+    pub segment_address: u32,
+    /// `slice_type`.
+    pub type_: SliceType,
+    /// `pic_output_flag`, inferred set when absent.
+    pub pic_output_flag: bool,
+    /// `colour_plane_id`.
+    pub colour_plane_id: u8,
+    /// `slice_pic_order_cnt_lsb`, 0 for an IDR picture.
+    pub pic_order_cnt_lsb: u16,
+    /// `short_term_ref_pic_set_sps_flag`.
+    pub short_term_ref_pic_set_sps_flag: bool,
+    /// The `st_ref_pic_set` the header carries itself, when it names none of the SPS's.
+    pub short_term_ref_pic_set: ShortTermRefPicSet,
+    /// `short_term_ref_pic_set_idx`.
+    pub short_term_ref_pic_set_idx: u8,
+    /// `num_long_term_sps`.
+    pub num_long_term_sps: u8,
+    /// `num_long_term_pics`.
+    pub num_long_term_pics: u8,
+    /// `lt_idx_sps[i]`.
+    pub lt_idx_sps: [u8; 16],
+    /// `PocLsbLt[i]`.
+    pub poc_lsb_lt: [u32; 16],
+    /// `UsedByCurrPicLt[i]`.
+    pub used_by_curr_pic_lt: [bool; 16],
+    /// `delta_poc_msb_present_flag[i]`.
+    pub delta_poc_msb_present_flag: [bool; 16],
+    /// `DeltaPocMsbCycleLt[i]` (7-52).
+    pub delta_poc_msb_cycle_lt: [u32; 16],
+    /// `slice_temporal_mvp_enabled_flag`.
+    pub temporal_mvp_enabled_flag: bool,
+    /// `slice_sao_luma_flag`.
+    pub sao_luma_flag: bool,
+    /// `slice_sao_chroma_flag`.
+    pub sao_chroma_flag: bool,
+    /// `num_ref_idx_active_override_flag`.
+    pub num_ref_idx_active_override_flag: bool,
+    /// `num_ref_idx_l0_active_minus1`, signalled or the PPS's default.
+    pub num_ref_idx_l0_active_minus1: u8,
+    /// `num_ref_idx_l1_active_minus1`, signalled or the PPS's default.
+    pub num_ref_idx_l1_active_minus1: u8,
+    /// `ref_pic_lists_modification`.
+    pub ref_pic_list_modification: RefPicListModification,
+    /// `mvd_l1_zero_flag`.
+    pub mvd_l1_zero_flag: bool,
+    /// `cabac_init_flag`.
+    pub cabac_init_flag: bool,
+    /// `collocated_from_l0_flag`, inferred set when absent.
+    pub collocated_from_l0_flag: bool,
+    /// `collocated_ref_idx`.
+    pub collocated_ref_idx: u8,
+    /// `pred_weight_table`.
+    pub pred_weight_table: PredWeightTable,
+    /// `five_minus_max_num_merge_cand`.
+    pub five_minus_max_num_merge_cand: u8,
+    /// `use_integer_mv_flag`, inferred from `motion_vector_resolution_control_idc` when absent.
+    pub use_integer_mv_flag: bool,
+    /// `slice_qp_delta`.
+    pub qp_delta: i8,
+    /// `slice_cb_qp_offset`.
+    pub cb_qp_offset: i8,
+    /// `slice_cr_qp_offset`.
+    pub cr_qp_offset: i8,
+    /// `slice_act_y_qp_offset`.
+    pub slice_act_y_qp_offset: i8,
+    /// `slice_act_cb_qp_offset`.
+    pub slice_act_cb_qp_offset: i8,
+    /// `slice_act_cr_qp_offset`.
+    pub slice_act_cr_qp_offset: i8,
+    /// `cu_chroma_qp_offset_enabled_flag`.
+    pub cu_chroma_qp_offset_enabled_flag: bool,
+    /// `deblocking_filter_override_flag`.
+    pub deblocking_filter_override_flag: bool,
+    /// `slice_deblocking_filter_disabled_flag`, inferred from the PPS when absent.
+    pub deblocking_filter_disabled_flag: bool,
+    /// `slice_beta_offset_div2`, inferred from the PPS when absent.
+    pub beta_offset_div2: i8,
+    /// `slice_tc_offset_div2`, inferred from the PPS when absent.
+    pub tc_offset_div2: i8,
+    /// `slice_loop_filter_across_slices_enabled_flag`, inferred from the PPS when absent.
+    pub loop_filter_across_slices_enabled_flag: bool,
+    /// `num_entry_point_offsets`.
+    pub num_entry_point_offsets: u32,
+    /// `offset_len_minus1`.
+    pub offset_len_minus1: u8,
+    /// `entry_point_offset_minus1[i]`.
+    pub entry_point_offset_minus1: Vec<u32>,
+    /// `NumPicTotalCurr` (7-55).
+    pub num_pic_total_curr: u32,
+    /// The header's size in bits, NAL unit header included and emulation prevention excluded:
+    /// slice data starts at byte `header_bit_size / 8` of the unescaped NAL unit.
+    pub header_bit_size: u32,
+    /// The emulation prevention bytes the header holds.
+    pub n_emulation_prevention_bytes: u32,
+    /// `CurrRpsIdx`: the SPS's set the picture uses, or `num_short_term_ref_pic_sets` for the
+    /// header's own.
+    pub curr_rps_idx: u8,
+    /// The bits of the header's own `st_ref_pic_set`, emulation prevention excluded.
+    pub st_rps_bits: u32,
+}
+
+impl SliceHeader {
+    /// Takes what a dependent segment leaves out from the independent one before it.
+    pub fn inherit(&mut self, from: &SliceHeader) {
+        let own = replace(self, from.clone());
+        self.first_slice_segment_in_pic_flag = own.first_slice_segment_in_pic_flag;
+        self.no_output_of_prior_pics_flag = own.no_output_of_prior_pics_flag;
+        self.pic_parameter_set_id = own.pic_parameter_set_id;
+        self.dependent_slice_segment_flag = own.dependent_slice_segment_flag;
+        self.segment_address = own.segment_address;
+        self.num_entry_point_offsets = own.num_entry_point_offsets;
+        self.offset_len_minus1 = own.offset_len_minus1;
+        self.entry_point_offset_minus1 = own.entry_point_offset_minus1;
+        self.header_bit_size = own.header_bit_size;
+        self.n_emulation_prevention_bytes = own.n_emulation_prevention_bytes;
+    }
+
+    /// The header from its first bit. `pps` is the one that it names, and `sps` the one that this names.
+    pub(crate) fn read(r: &mut BitReader<'_>, nalu: &Nalu<'_>, id: u8, sps: &Sps, pps: &Pps) -> Result<SliceHeader, ParseError>
+        requires { specs.SpsWithin sps.now × specs.PpsWithin pps.now }
+        ensures within { (it : _) → result ≡ Ok it → specs.HeaderWithin sps.now it }
+        ensures named { (it : _) → result ≡ Ok it → it.pic_parameter_set_id ≡ id }
+    {
+        let first_in_pic = r.flag()?;
+        let no_output_of_prior_pics_flag = nalu.is_irap() && r.flag()?;
+        // The PPS, which the caller has read already.
+        r.code()?;
+        let dependent = !first_in_pic && pps.dependent_slice_segments_enabled_flag && r.flag()?;
+        let address = read_address(r, sps.pic_size_in_ctbs_y, first_in_pic)?;
+        let independent = Independent::read(r, nalu, sps, pps, dependent)?;
+        let entry_points = EntryPoints::read(r, sps, pps)?;
+        if pps.slice_segment_header_extension_present_flag {
+            let length = r.upto(256)?;
+            r.skip(8 * length)?;
+        }
+        ensure(r.flag()?, "alignment_bit_equal_to_one")?;
+        'align: while !r.is_aligned() {
+            ensure(!r.flag()?, "alignment_bit_equal_to_zero")?;
+        }
+        let Independent { references, inter, qp, deblocking, .. } = independent;
+        let long_term = references.long_term;
+        let [act_y, act_cb, act_cr] = qp.act_offsets;
+        let header = SliceHeader {
+            first_slice_segment_in_pic_flag: first_in_pic,
+            no_output_of_prior_pics_flag,
+            pic_parameter_set_id: id,
+            dependent_slice_segment_flag: dependent,
+            segment_address: address,
+            type_: independent.kind,
+            pic_output_flag: independent.pic_output,
+            colour_plane_id: independent.colour_plane,
+            pic_order_cnt_lsb: references.poc_lsb,
+            short_term_ref_pic_set_sps_flag: references.from_sps,
+            short_term_ref_pic_set: references.own,
+            short_term_ref_pic_set_idx: references.index,
+            num_long_term_sps: long_term.from_sps,
+            num_long_term_pics: long_term.count - long_term.from_sps,
+            lt_idx_sps: long_term.indices,
+            poc_lsb_lt: long_term.lsbs,
+            used_by_curr_pic_lt: long_term.used,
+            delta_poc_msb_present_flag: long_term.msb_present,
+            delta_poc_msb_cycle_lt: long_term.msb_cycles,
+            temporal_mvp_enabled_flag: references.temporal_mvp,
+            sao_luma_flag: independent.sao_luma,
+            sao_chroma_flag: independent.sao_chroma,
+            num_ref_idx_active_override_flag: inter.active_override,
+            num_ref_idx_l0_active_minus1: inter.l0_active_minus1,
+            num_ref_idx_l1_active_minus1: inter.l1_active_minus1,
+            ref_pic_list_modification: RefPicListModification {
+                ref_pic_list_modification_flag_l0: inter.l0_order.present,
+                list_entry_l0: inter.l0_order.entries,
+                ref_pic_list_modification_flag_l1: inter.l1_order.present,
+                list_entry_l1: inter.l1_order.entries,
+            },
+            mvd_l1_zero_flag: inter.mvd_l1_zero,
+            cabac_init_flag: inter.cabac_init,
+            collocated_from_l0_flag: inter.collocated_from_l0,
+            collocated_ref_idx: inter.collocated_ref_idx,
+            pred_weight_table: PredWeightTable::new(&inter.weights),
+            five_minus_max_num_merge_cand: inter.five_minus_max_num_merge_cand,
+            use_integer_mv_flag: inter.integer_mv,
+            qp_delta: qp.delta,
+            cb_qp_offset: qp.cb_offset,
+            cr_qp_offset: qp.cr_offset,
+            slice_act_y_qp_offset: act_y,
+            slice_act_cb_qp_offset: act_cb,
+            slice_act_cr_qp_offset: act_cr,
+            cu_chroma_qp_offset_enabled_flag: qp.cu_chroma_offsets,
+            deblocking_filter_override_flag: independent.deblocking_override,
+            deblocking_filter_disabled_flag: deblocking.disabled,
+            beta_offset_div2: deblocking.beta_offset_div2,
+            tc_offset_div2: deblocking.tc_offset_div2,
+            loop_filter_across_slices_enabled_flag: independent.loop_filter_across_slices,
+            num_entry_point_offsets: entry_points.count,
+            offset_len_minus1: entry_points.len_minus1,
+            entry_point_offset_minus1: entry_points.offsets_minus1,
+            num_pic_total_curr: inter.pictures,
+            header_bit_size: 16 + r.position(),
+            n_emulation_prevention_bytes: nal::escapes_before(nalu.payload(), r.position() / 8),
+            curr_rps_idx: references.current,
+            st_rps_bits: references.own_bits,
+        };
+        prove! { specs.HeaderWithin sps.now header };
+        Ok(header)
+    }
+}
+
+fn max_entry_points(sps: &Sps, pps: &Pps) -> u32
+    requires { specs.SpsWithin sps.now × specs.PpsWithin pps.now }
+{
+    let rows = sps.pic_height_in_ctbs_y;
+    let columns = pps.num_tile_columns_minus1 as u32 + 1;
+    if !pps.tiles_enabled_flag {
+        rows - 1
+    } else if pps.entropy_coding_sync_enabled_flag {
+        columns * rows - 1
+    } else {
+        columns * (pps.num_tile_rows_minus1 as u32 + 1) - 1
+    }
+}
+
+/// Where a slice segment starts, of so many blocks.
+fn read_address(r: &mut BitReader<'_>, count: u32, first: bool) -> Result<u32, ParseError>
+    requires { 1 ≤ count }
+    ensures inside { (it : _) → result ≡ Ok it → it < count }
+{
+    if first {
+        return Ok(0);
+    }
+    let address = r.bits(ceil_log2(count))?;
+    if address >= 1 && address < count { Ok(address) } else { Err(ParseError::Invalid("slice_segment_address")) }
+}
+
+/// Where the parts start that can be decoded on their own.
+#[derive(Drop)]
+struct EntryPoints {
+    count: u32,
+    len_minus1: u8,
+    /// How long each part is but the last, minus 1.
+    offsets_minus1: Vec<u32>,
+    ghost all: { length offsets_minus1 ≡ count },
+}
+
+impl EntryPoints {
+    fn read(r: &mut BitReader<'_>, sps: &Sps, pps: &Pps) -> Result<EntryPoints, ParseError>
+        requires { specs.SpsWithin sps.now × specs.PpsWithin pps.now }
+    {
+        let has_parts = pps.tiles_enabled_flag || pps.entropy_coding_sync_enabled_flag;
+        let count = if has_parts { r.upto(max_entry_points(sps, pps))? } else { 0 };
+        if count == 0 {
+            return Ok(EntryPoints { count: 0, len_minus1: 0, offsets_minus1: Vec::new() });
+        }
+        let len_minus1 = r.upto8(31)?;
+        Ok(EntryPoints { count, len_minus1, offsets_minus1: read_entry_points(r, count, len_minus1 as u32 + 1)? })
+    }
+}
+
+fn read_entry_points(r: &mut BitReader<'_>, count: u32, bits: u32) -> Result<Vec<u32>, ParseError>
+    requires { bits ≤ 32 }
+    ensures all { (it : _) → result ≡ Ok it → length it ≡ count }
+{
+    let mut all = Vec::new();
+    // Each takes a bit or more, so that the unit's length limits them.
+    'entry_points: for i in 0..count {
+        all.push(r.bits(bits)?);
+    }
+    Ok(all)
+}

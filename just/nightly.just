@@ -168,5 +168,13 @@ bench *args:
 
 # Publish every version crates.io lacks, then open or refresh the release PR (release.yml).
 release:
-	release-plz release --git-token "$GITHUB_TOKEN"
+	#!/usr/bin/env bash
+	set -euo pipefail
+	test ! -e rattle/kodecs_h265/src/generated
+	(
+		trap 'rm -rf rattle/kodecs_h265/src/generated' EXIT
+		snek rs materialize kodecs_h265
+		snek rs verify-package kodecs_h265
+		release-plz release --git-token "$GITHUB_TOKEN"
+	)
 	release-plz release-pr --git-token "$GITHUB_TOKEN"

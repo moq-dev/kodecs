@@ -1,0 +1,158 @@
+//! Scaling lists, 6 matrices of each of 4 sizes.
+
+use core::slice::copy_chunk_at;
+
+use rbsp::bits::BitReader;
+use crate::error::{ensure, ParseError};
+
+const INTRA: [u8; 64] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18, 17, 18, 18, 17, 18, 21, 19, 20, 21, 20, 19, 21, 24, 22,
+    22, 24, 24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35, 35, 31, 29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70,
+    65, 88, 88, 115,
+];
+
+const INTER: [u8; 64] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 20, 20, 20, 20, 20, 20, 20, 24, 24,
+    24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28, 28, 28, 28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54,
+    54, 71, 71, 91,
+];
+
+/// `scaling_list_data` (7.3.4), or the lists that stand for it. No coefficient is 0.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct ScalingLists {
+    /// `scaling_list_dc_coef_minus8` of the 16x16 lists, by matrix.
+    pub scaling_list_dc_coef_minus8_16x16: [i16; 6],
+    /// `scaling_list_dc_coef_minus8` of the 32x32 lists, by matrix.
+    pub scaling_list_dc_coef_minus8_32x32: [i16; 6],
+    /// `ScalingList` of the 4x4 blocks, by matrix.
+    pub scaling_list_4x4: [[u8; 16]; 6],
+    /// `ScalingList` of the 8x8 blocks, by matrix.
+    pub scaling_list_8x8: [[u8; 64]; 6],
+    /// `ScalingList` of the 16x16 blocks, by matrix.
+    pub scaling_list_16x16: [[u8; 64]; 6],
+    /// `ScalingList` of the 32x32 blocks, by matrix.
+    pub scaling_list_32x32: [[u8; 64]; 6],
+}
+
+impl ScalingLists {
+    /// The default lists (tables 7-5 and 7-6).
+    pub(crate) fn inferred() -> ScalingLists {
+        Lists::inferred().by_size()
+    }
+
+    pub(crate) fn read(r: &mut BitReader<'_>) -> Result<ScalingLists, ParseError> {
+        Ok(Lists::read(r)?.by_size())
+    }
+}
+
+/// All lists in a row, as one is often a copy of another. A coefficient's place is `64 * (6 * size + matrix)` and its own number. The smallest size uses 16 of each 64.
+#[derive(Clone, Copy, Drop)]
+struct Lists {
+    coefficients: [u8; 1536],
+    /// What `scaling_list_dc_coef_minus8` says for each `6 * size + matrix`, of which the smaller 2 sizes have none.
+    dc: [i16; 24],
+}
+
+impl Lists {
+    fn by_size(&self) -> ScalingLists {
+        let mut out = ScalingLists {
+            scaling_list_dc_coef_minus8_16x16: [0; 6],
+            scaling_list_dc_coef_minus8_32x32: [0; 6],
+            scaling_list_4x4: [[0; 16]; 6],
+            scaling_list_8x8: [[0; 64]; 6],
+            scaling_list_16x16: [[0; 64]; 6],
+            scaling_list_32x32: [[0; 64]; 6],
+        };
+        'matrices: for i in 0..6_usize {
+            out.scaling_list_dc_coef_minus8_16x16[i] = self.dc[12 + i];
+            out.scaling_list_dc_coef_minus8_32x32[i] = self.dc[18 + i];
+            out.scaling_list_4x4[i] = copy_chunk_at(&self.coefficients, 64 * i);
+            out.scaling_list_8x8[i] = copy_chunk_at(&self.coefficients, 64 * (6 + i));
+            out.scaling_list_16x16[i] = copy_chunk_at(&self.coefficients, 64 * (12 + i));
+            out.scaling_list_32x32[i] = copy_chunk_at(&self.coefficients, 64 * (18 + i));
+        }
+        out
+    }
+
+    fn inferred() -> Lists {
+        let mut lists = Lists { coefficients: [16; 1536], dc: [8; 24] };
+        'lists: for list in 6..24_usize {
+            lists.infer(list);
+        }
+        lists
+    }
+
+    fn infer(&mut self, list: usize)
+        requires { list < 24 }
+    {
+        // All of the smallest are 16.
+        let from = if list < 6 { &[16; 64] } else if list % 6 < 3 { &INTRA } else { &INTER };
+        self.set(list, from);
+        self.dc[list] = 8;
+    }
+
+    fn set(&mut self, list: usize, from: &[u8; 64])
+        requires { list < 24 }
+    {
+        self.coefficients[64 * list..64 * list + 64].copy_from_slice(from);
+    }
+
+    fn copy(&mut self, list: usize, from: usize)
+        requires { (list < 24) × (from < 24) }
+    {
+        'coefficients: for i in 0..64_usize {
+            self.coefficients[64 * list + i] = self.coefficients[64 * from + i];
+        }
+        self.dc[list] = self.dc[from];
+    }
+
+    fn read(r: &mut BitReader<'_>) -> Result<Lists, ParseError> {
+        let mut lists = Lists::inferred();
+        'lists: for list in 0..24_usize {
+            // The largest size codes only 2 matrices.
+            let step = if list < 18 { 1 } else { 3 };
+            if list % step != 0 {
+                continue;
+            }
+            if r.flag()? {
+                lists.read_list(r, list)?;
+                continue;
+            }
+            // 0 stands for the default, and others for a matrix before this one.
+            let back = r.upto((list % 6 / step) as u32)? as usize;
+            if back == 0 {
+                lists.infer(list);
+            } else {
+                lists.copy(list, list - back * step);
+            }
+        }
+        // For 4:4:4, the other matrices of the largest size are those of the size below.
+        lists.copy(19, 13);
+        lists.copy(20, 14);
+        lists.copy(22, 16);
+        lists.copy(23, 17);
+        'zeros: for i in 0..1536_usize {
+            ensure(lists.coefficients[i] != 0, "ScalingList")?;
+        }
+        Ok(lists)
+    }
+
+    fn read_list(&mut self, r: &mut BitReader<'_>, list: usize) -> Result<(), ParseError>
+        requires { list < 24 }
+    {
+        let mut next: u8 = 8;
+        if list >= 12 {
+            let dc = r.signed(-7, 247)?;
+            next = (dc + 8) as u8;
+            self.dc[list] = dc as i16;
+        }
+        let mut read = [16; 64];
+        'coefficients: for i in 0..if list < 6 { 16 } else { 64_usize } {
+            // It wraps around at 256.
+            next = next.wrapping_add_signed(r.signed8(-128, 127)?);
+            read[i] = next;
+        }
+        self.set(list, &read);
+        Ok(())
+    }
+}

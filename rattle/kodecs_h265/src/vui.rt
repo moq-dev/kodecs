@@ -1,0 +1,348 @@
+//! Video usability information.
+
+use rbsp::bits::BitReader;
+use crate::error::{ensure, ParseError};
+use crate::hrd::{Common, Hrd};
+
+/// What each sample stands for.
+#[derive(Clone, Copy, Drop)]
+struct Signal {
+    aspect_ratio_present: bool,
+    aspect_ratio_idc: u8,
+    sar_width: u16,
+    sar_height: u16,
+    overscan_present: bool,
+    overscan_appropriate: bool,
+    present: bool,
+    format: u8,
+    full_range: bool,
+    colour_present: bool,
+    colour_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+    chroma_loc_present: bool,
+    chroma_loc_top: u8,
+    chroma_loc_bottom: u8,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Display {
+    neutral_chroma: bool,
+    field_seq: bool,
+    frame_field_info: bool,
+    has_window: bool,
+    /// Left, right, top and bottom.
+    window: [u32; 4],
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Timing {
+    present: bool,
+    units_in_tick: u32,
+    scale: u32,
+    poc_proportional: bool,
+    ticks_poc_diff_one_minus1: u32,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Restriction {
+    present: bool,
+    tiles_fixed: bool,
+    motion_vectors_over_boundaries: bool,
+    restricted_ref_pic_lists: bool,
+    min_spatial_segmentation_idc: u16,
+    max_bytes_per_pic_denom: u8,
+    max_bits_per_min_cu_denom: u8,
+    log2_max_mv_length_horizontal: u8,
+    log2_max_mv_length_vertical: u8,
+}
+
+/// `vui_parameters` (E.2.1).
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Vui {
+    /// `aspect_ratio_info_present_flag`.
+    pub aspect_ratio_info_present_flag: bool,
+    /// `aspect_ratio_idc`, where 255 is a size of its own.
+    pub aspect_ratio_idc: u8,
+    /// `sar_width`, or 0 without a size of its own.
+    pub sar_width: u16,
+    /// `sar_height`, or 0 without a size of its own.
+    pub sar_height: u16,
+    /// `overscan_info_present_flag`.
+    pub overscan_info_present_flag: bool,
+    /// `overscan_appropriate_flag`.
+    pub overscan_appropriate_flag: bool,
+    /// `video_signal_type_present_flag`.
+    pub video_signal_type_present_flag: bool,
+    /// `video_format`, or 5, which is none in particular.
+    pub video_format: u8,
+    /// `video_full_range_flag`.
+    pub video_full_range_flag: bool,
+    /// `colour_description_present_flag`.
+    pub colour_description_present_flag: bool,
+    /// `colour_primaries`, or 2 if unknown.
+    pub colour_primaries: u8,
+    /// `transfer_characteristics`, or 2 if unknown.
+    pub transfer_characteristics: u8,
+    /// `matrix_coeffs`, or 2 if unknown.
+    pub matrix_coeffs: u8,
+    /// `chroma_loc_info_present_flag`.
+    pub chroma_loc_info_present_flag: bool,
+    /// `chroma_sample_loc_type_top_field`, up to 5.
+    pub chroma_sample_loc_type_top_field: u8,
+    /// `chroma_sample_loc_type_bottom_field`, up to 5.
+    pub chroma_sample_loc_type_bottom_field: u8,
+    /// `neutral_chroma_indication_flag`.
+    pub neutral_chroma_indication_flag: bool,
+    /// `field_seq_flag`.
+    pub field_seq_flag: bool,
+    /// `frame_field_info_present_flag`.
+    pub frame_field_info_present_flag: bool,
+    /// `default_display_window_flag`.
+    pub default_display_window_flag: bool,
+    /// `def_disp_win_left_offset`. No limit is checked.
+    pub def_disp_win_left_offset: u32,
+    /// `def_disp_win_right_offset`.
+    pub def_disp_win_right_offset: u32,
+    /// `def_disp_win_top_offset`.
+    pub def_disp_win_top_offset: u32,
+    /// `def_disp_win_bottom_offset`.
+    pub def_disp_win_bottom_offset: u32,
+    /// `vui_timing_info_present_flag`.
+    pub timing_info_present_flag: bool,
+    /// `vui_num_units_in_tick`, or 0 without timing.
+    pub num_units_in_tick: u32,
+    /// `vui_time_scale`, or 0 without timing.
+    pub time_scale: u32,
+    /// `vui_poc_proportional_to_timing_flag`.
+    pub poc_proportional_to_timing_flag: bool,
+    /// `vui_num_ticks_poc_diff_one_minus1`.
+    pub num_ticks_poc_diff_one_minus1: u32,
+    /// `vui_hrd_parameters_present_flag`.
+    pub hrd_parameters_present_flag: bool,
+    /// `hrd_parameters`, or what is inferred without them.
+    pub hrd: Hrd,
+    /// `bitstream_restriction_flag`.
+    pub bitstream_restriction_flag: bool,
+    /// `tiles_fixed_structure_flag`.
+    pub tiles_fixed_structure_flag: bool,
+    /// `motion_vectors_over_pic_boundaries_flag`, true if absent.
+    pub motion_vectors_over_pic_boundaries_flag: bool,
+    /// `restricted_ref_pic_lists_flag`.
+    pub restricted_ref_pic_lists_flag: bool,
+    /// `min_spatial_segmentation_idc`, up to 4095.
+    pub min_spatial_segmentation_idc: u16,
+    /// `max_bytes_per_pic_denom`, up to 16.
+    pub max_bytes_per_pic_denom: u8,
+    /// `max_bits_per_min_cu_denom`, up to 16.
+    pub max_bits_per_min_cu_denom: u8,
+    /// `log2_max_mv_length_horizontal`, up to 16.
+    pub log2_max_mv_length_horizontal: u8,
+    /// `log2_max_mv_length_vertical`, up to 15.
+    pub log2_max_mv_length_vertical: u8,
+}
+
+impl Vui {
+    /// What is inferred without a VUI (E.3.1).
+    pub(crate) fn inferred() -> Vui
+        ensures { specs.HrdWithin result.hrd }
+    {
+        let display =
+            Display { neutral_chroma: false, field_seq: false, frame_field_info: false, has_window: false, window: [0; 4] };
+        Vui::new(Signal::inferred(), display, Timing::inferred(), None, Restriction::inferred())
+    }
+
+    /// `check` is as in [`BitReader::checked`].
+    pub(crate) fn read(r: &mut BitReader<'_>, max_sub_layers_minus1: u8, check: bool) -> Result<Vui, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.HrdWithin it.hrd }
+    {
+        let signal = Signal::read(r, check)?;
+        let display = Display::read(r)?;
+        let timing = Timing::read(r, check)?;
+        let hrd = if timing.present && r.flag()? {
+            let common = Common::read(r)?;
+            Some(Hrd::read(r, common, max_sub_layers_minus1, check)?)
+        } else {
+            None
+        };
+        let restriction = Restriction::read(r, check)?;
+        Ok(Vui::new(signal, display, timing, hrd, restriction))
+    }
+
+    fn new(signal: Signal, display: Display, timing: Timing, hrd: Option<Hrd>, restriction: Restriction) -> Vui
+        requires within { (it : _) → hrd ≡ Some it → specs.HrdWithin it }
+        ensures { specs.HrdWithin result.hrd }
+    {
+        let [left, right, top, bottom] = display.window;
+        let hrd_parameters_present_flag = hrd.is_some();
+        let hrd = match hrd {
+            Some(hrd) => hrd,
+            None => Hrd::inferred(),
+        };
+        Vui {
+            aspect_ratio_info_present_flag: signal.aspect_ratio_present,
+            aspect_ratio_idc: signal.aspect_ratio_idc,
+            sar_width: signal.sar_width,
+            sar_height: signal.sar_height,
+            overscan_info_present_flag: signal.overscan_present,
+            overscan_appropriate_flag: signal.overscan_appropriate,
+            video_signal_type_present_flag: signal.present,
+            video_format: signal.format,
+            video_full_range_flag: signal.full_range,
+            colour_description_present_flag: signal.colour_present,
+            colour_primaries: signal.colour_primaries,
+            transfer_characteristics: signal.transfer_characteristics,
+            matrix_coeffs: signal.matrix_coeffs,
+            chroma_loc_info_present_flag: signal.chroma_loc_present,
+            chroma_sample_loc_type_top_field: signal.chroma_loc_top,
+            chroma_sample_loc_type_bottom_field: signal.chroma_loc_bottom,
+            neutral_chroma_indication_flag: display.neutral_chroma,
+            field_seq_flag: display.field_seq,
+            frame_field_info_present_flag: display.frame_field_info,
+            default_display_window_flag: display.has_window,
+            def_disp_win_left_offset: left,
+            def_disp_win_right_offset: right,
+            def_disp_win_top_offset: top,
+            def_disp_win_bottom_offset: bottom,
+            timing_info_present_flag: timing.present,
+            num_units_in_tick: timing.units_in_tick,
+            time_scale: timing.scale,
+            poc_proportional_to_timing_flag: timing.poc_proportional,
+            num_ticks_poc_diff_one_minus1: timing.ticks_poc_diff_one_minus1,
+            hrd_parameters_present_flag,
+            hrd,
+            bitstream_restriction_flag: restriction.present,
+            tiles_fixed_structure_flag: restriction.tiles_fixed,
+            motion_vectors_over_pic_boundaries_flag: restriction.motion_vectors_over_boundaries,
+            restricted_ref_pic_lists_flag: restriction.restricted_ref_pic_lists,
+            min_spatial_segmentation_idc: restriction.min_spatial_segmentation_idc,
+            max_bytes_per_pic_denom: restriction.max_bytes_per_pic_denom,
+            max_bits_per_min_cu_denom: restriction.max_bits_per_min_cu_denom,
+            log2_max_mv_length_horizontal: restriction.log2_max_mv_length_horizontal,
+            log2_max_mv_length_vertical: restriction.log2_max_mv_length_vertical,
+        }
+    }
+}
+
+impl Signal {
+    fn inferred() -> Signal {
+        Signal {
+            aspect_ratio_present: false,
+            aspect_ratio_idc: 0,
+            sar_width: 0,
+            sar_height: 0,
+            overscan_present: false,
+            overscan_appropriate: false,
+            present: false,
+            format: 5,
+            full_range: false,
+            colour_present: false,
+            colour_primaries: 2,
+            transfer_characteristics: 2,
+            matrix_coeffs: 2,
+            chroma_loc_present: false,
+            chroma_loc_top: 0,
+            chroma_loc_bottom: 0,
+        }
+    }
+
+    fn read(r: &mut BitReader<'_>, check: bool) -> Result<Signal, ParseError> {
+        let mut it = Signal::inferred();
+        it.aspect_ratio_present = r.flag()?;
+        if it.aspect_ratio_present {
+            it.aspect_ratio_idc = r.bits8(8)?;
+            // Only this one has its own size.
+            if it.aspect_ratio_idc == 255 {
+                it.sar_width = r.bits16(16)?;
+                it.sar_height = r.bits16(16)?;
+            }
+        }
+        it.overscan_present = r.flag()?;
+        if it.overscan_present {
+            it.overscan_appropriate = r.flag()?;
+        }
+        it.present = r.flag()?;
+        if it.present {
+            it.format = r.bits8(3)?;
+            it.full_range = r.flag()?;
+            it.colour_present = r.flag()?;
+            if it.colour_present {
+                it.colour_primaries = r.bits8(8)?;
+                it.transfer_characteristics = r.bits8(8)?;
+                it.matrix_coeffs = r.bits8(8)?;
+            }
+        }
+        it.chroma_loc_present = r.flag()?;
+        if it.chroma_loc_present {
+            it.chroma_loc_top = r.checked(5, check)? as u8;
+            it.chroma_loc_bottom = r.checked(5, check)? as u8;
+        }
+        Ok(it)
+    }
+}
+
+impl Display {
+    fn read(r: &mut BitReader<'_>) -> Result<Display, ParseError> {
+        let neutral_chroma = r.flag()?;
+        let field_seq = r.flag()?;
+        let frame_field_info = r.flag()?;
+        let has_window = r.flag()?;
+        let window = if has_window { [r.code()?, r.code()?, r.code()?, r.code()?] } else { [0; 4] };
+        Ok(Display { neutral_chroma, field_seq, frame_field_info, has_window, window })
+    }
+}
+
+impl Timing {
+    fn inferred() -> Timing {
+        Timing { present: false, units_in_tick: 0, scale: 0, poc_proportional: false, ticks_poc_diff_one_minus1: 0 }
+    }
+
+    fn read(r: &mut BitReader<'_>, check: bool) -> Result<Timing, ParseError> {
+        let mut it = Timing::inferred();
+        it.present = r.flag()?;
+        if it.present {
+            it.units_in_tick = r.bits(32)?;
+            ensure(!check || it.units_in_tick > 0, "vui_num_units_in_tick")?;
+            it.scale = r.bits(32)?;
+            ensure(!check || it.scale > 0, "vui_time_scale")?;
+            it.poc_proportional = r.flag()?;
+            if it.poc_proportional {
+                it.ticks_poc_diff_one_minus1 = r.checked(0xffff_fffe, check)?;
+            }
+        }
+        Ok(it)
+    }
+}
+
+impl Restriction {
+    fn inferred() -> Restriction {
+        Restriction {
+            present: false,
+            tiles_fixed: false,
+            motion_vectors_over_boundaries: true,
+            restricted_ref_pic_lists: false,
+            min_spatial_segmentation_idc: 0,
+            max_bytes_per_pic_denom: 2,
+            max_bits_per_min_cu_denom: 1,
+            log2_max_mv_length_horizontal: 15,
+            log2_max_mv_length_vertical: 15,
+        }
+    }
+
+    fn read(r: &mut BitReader<'_>, check: bool) -> Result<Restriction, ParseError> {
+        if !r.flag()? {
+            return Ok(Restriction::inferred());
+        }
+        Ok(Restriction {
+            present: true,
+            tiles_fixed: r.flag()?,
+            motion_vectors_over_boundaries: r.flag()?,
+            restricted_ref_pic_lists: r.flag()?,
+            min_spatial_segmentation_idc: r.checked(4095, check)? as u16,
+            max_bytes_per_pic_denom: r.checked(16, check)? as u8,
+            max_bits_per_min_cu_denom: r.checked(16, check)? as u8,
+            log2_max_mv_length_horizontal: r.checked(16, check)? as u8,
+            log2_max_mv_length_vertical: r.checked(15, check)? as u8,
+        })
+    }
+}

@@ -19,8 +19,8 @@ API; pulling MoQ broadcast/ingest concepts into `kodecs-mpegts`.
 
 Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 
-- ✅ Port `kodecs-mpegts` directly to native Rattle in `moq-dev/kodecs` once
-  [kodecs-h265-rattle.md](/quest/m2/kodecs-h265-rattle.md) wires `snek` (no
+- ✅ Port `kodecs-mpegts` directly to native Rattle in `moq-dev/kodecs` now that
+  the repository's `snek` integration is wired (no
   shadow port in `kixel-ai/rattle2`).
 
 Implementation:
@@ -60,10 +60,6 @@ Implementation:
 
 - linux - `just ci` and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
-
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes shared `snek`, R2 MIR, offline crates.io `.rs` materialization, and graduates `kodecs-h265` used by `video` timing
 
 ## Related
 

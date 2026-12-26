@@ -16,7 +16,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  mir:
+    name: Publish proven MIR
+    if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main' && !github.event.repository.private
+    runs-on: ubuntu-latest
+    environment: mir-write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+      # Prove before any create-only PUT. This job has the only MIR write credentials.
+      - name: Prove MIR
+        run: |
+          nix develop .#release --command snek toolchain
+          nix develop .#release --command snek prove --check
+      - name: Upload missing MIR
+        run: nix develop .#release --command snek upload
+        env:
+          SNEK_R2_ENDPOINT: ${{ secrets.SNEK_R2_ENDPOINT }}
+          SNEK_R2_BUCKET: ${{ secrets.SNEK_R2_BUCKET }}
+          SNEK_R2_ACCESS_KEY_ID: ${{ secrets.SNEK_R2_ACCESS_KEY_ID }}
+          SNEK_R2_SECRET_ACCESS_KEY: ${{ secrets.SNEK_R2_SECRET_ACCESS_KEY }}
+      - name: Verify public MIR from a fresh cache
+        run: |
+          nix develop .#release --command snek upload --check
+          nix develop .#release --command env XDG_CACHE_HOME="$(mktemp -d)" snek fetch
+
   release:
+    needs: mir
     name: Plz
     runs-on: ubuntu-latest
     # A private repository runs nothing on GitHub's runners, and there is
@@ -60,6 +91,9 @@ jobs:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = auto
+
+      - name: Fetch and verify release inputs
+        run: nix develop .#release --command snek fetch
 
       - name: Release
         run: nix develop .#release --command just release

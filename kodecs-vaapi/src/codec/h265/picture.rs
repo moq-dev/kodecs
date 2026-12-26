@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use kodecs_h265::{NaluType, Slice};
+use kodecs_h265::{Nalu, SliceHeader};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Reference {
@@ -18,7 +18,7 @@ pub enum Reference {
 pub struct PictureData {
 	// Fields extracted from the slice header. These are the CamelCase
 	// variables, unless noted otherwise.
-	pub nalu_type: NaluType,
+	pub nalu_type: u8,
 	pub no_rasl_output_flag: bool,
 	pub pic_output_flag: bool,
 	pub valid_for_prev_tid0_pic: bool,
@@ -38,7 +38,7 @@ pub struct PictureData {
 impl Default for PictureData {
 	fn default() -> Self {
 		Self {
-			nalu_type: NaluType::TrailN,
+			nalu_type: 0,
 			no_rasl_output_flag: false,
 			pic_output_flag: false,
 			valid_for_prev_tid0_pic: false,
@@ -65,14 +65,14 @@ impl PictureData {
 	/// correctly initialize the POC values, returning `None` when they leave the
 	/// `i32` range the specification bounds them to, as a hostile stream's can.
 	pub fn new_from_slice(
-		slice: &Slice,
+		hdr: &SliceHeader,
+		nalu: Nalu<'_>,
 		first_picture_in_bitstream: bool,
 		first_picture_after_eos: bool,
 		prev_tid0_pic: Option<&PictureData>,
 		max_pic_order_cnt_lsb: i32,
 	) -> Option<Self> {
-		let hdr = &slice.header;
-		let nalu_type = slice.nalu.header.type_;
+		let nalu_type = nalu.kind();
 
 		// We assume HandleCraAsBlafFLag == 0, as it is only set through
 		// external means, which we do not provide.
@@ -86,12 +86,10 @@ impl PictureData {
 		// first access unit in the bitstream in decoding order, is the first
 		// access unit that follows an end of sequence NAL unit in decoding
 		// order, or has HandleCraAsBlaFlag equal to 1.
-		let no_rasl_output_flag = nalu_type.is_idr()
-			|| nalu_type.is_bla()
-			|| (nalu_type.is_cra() && first_picture_in_bitstream)
-			|| first_picture_after_eos;
+		let no_rasl_output_flag =
+			matches!(nalu_type, 16..=20) || (nalu_type == 21 && first_picture_in_bitstream) || first_picture_after_eos;
 
-		let pic_output_flag = if slice.nalu.header.type_.is_rasl() && no_rasl_output_flag {
+		let pic_output_flag = if matches!(nalu_type, 8 | 9) && no_rasl_output_flag {
 			false
 		} else {
 			hdr.pic_output_flag
@@ -99,7 +97,7 @@ impl PictureData {
 
 		// Compute the Picture Order Count. See 8.3.1 Decoding Process for
 		// Picture Order Count
-		if !(nalu_type.is_irap() && no_rasl_output_flag) {
+		if !(nalu.is_irap() && no_rasl_output_flag) {
 			if let Some(prev_tid0_pic) = prev_tid0_pic {
 				// Equation (8-1)
 				let prev_pic_order_cnt_lsb = prev_tid0_pic.slice_pic_order_cnt_lsb;
@@ -125,14 +123,10 @@ impl PictureData {
 		//
 		// Use this flag to correctly set up the field in the decoder during
 		// `finish_picture`.
-		let valid_for_prev_tid0_pic = slice.nalu.header.nuh_temporal_id() == 0
-			&& !nalu_type.is_radl()
-			&& !nalu_type.is_rasl()
-			&& !nalu_type.is_slnr();
+		let valid_for_prev_tid0_pic = nalu.temporal_id() == 0 && !matches!(nalu_type, 0 | 2 | 4 | 6..=9);
 
-		let no_output_of_prior_pics_flag = if nalu_type.is_irap() && no_rasl_output_flag && !first_picture_in_bitstream
-		{
-			nalu_type.is_cra() || hdr.no_output_of_prior_pics_flag
+		let no_output_of_prior_pics_flag = if nalu.is_irap() && no_rasl_output_flag && !first_picture_in_bitstream {
+			nalu_type == 21 || hdr.no_output_of_prior_pics_flag
 		} else {
 			false
 		};

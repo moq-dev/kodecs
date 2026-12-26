@@ -1,0 +1,106 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.kodecs_h265.crate.needs use parser-copy-returns-goal, slice-impl-SliceHeader-read-prove-goal, sps-impl-Sps-read-prove-goal
+from Rattle.kodecs_h265.specs use Below, HrdWithin, HrdsWithin, LayersWithin, SetWithin, SetsWithin, SubLayerWithin, Upto15
+from Rattle.kodecs_h265.types use hrd-Hrd, hrd-SubLayerHrd, rps-ShortTermRefPicSet
+from RattleGenerated.Prelude use Some
+from native.Bits use two-pow-le-two-pow
+from native.List use get_elem?, replicate, set
+from native.Nat use div-mul-le_self, le-div_iff_mul-le, pow-suc, suc-mul
+from std.Bool use Bool
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some-injective
+from std.Path use subst, ◌≡◌
+
+-- ---- Powers of 2
+
+-- A number of `i` bits fits in the 32 bits that we have at most, also with one more.
+pub power_upto : (i : ℕ) → i ≤ 32 → 2 ^ i ≤ 4294967296
+power_upto i few = two-pow-le-two-pow i 32 few
+
+pub power_upto16 : (i : ℕ) → i ≤ 16 → 2 ^ i ≤ 65536
+power_upto16 i few = two-pow-le-two-pow i 16 few
+
+pub power_upto31 : (i : ℕ) → i ≤ 31 → 2 ^ i ≤ 2147483648
+power_upto31 i few = two-pow-le-two-pow i 31 few
+
+pub power_next : (i : ℕ) → 2 ^ (i + 1) ≡ 2 * 2 ^ i
+power_next i = omega (pow-suc 2 i)
+
+-- ---- Tiles
+
+-- What ends a tile is at least 1 more than what ended the one before it, as there are no more tiles than blocks.
+pub next_tile : (before i total count : ℕ) → 1 ≤ count → count ≤ total → before * count ≤ i * total
+    → before + 1 ≤ (i + 1) * total / count
+next_tile before i total count some enough so_far =
+    (le-div_iff_mul-le some).1 (omega (so_far, enough, suc-mul before count, suc-mul i total))
+
+pub tile_end : (n count : ℕ) → n / count * count ≤ n
+tile_end n count = div-mul-le_self n count
+
+-- ---- Lists whose items are all within their limits
+
+pub layers_snoc : (nal vcl : Bool) (all : List hrd-SubLayerHrd) (it : hrd-SubLayerHrd)
+    → LayersWithin nal vcl all → SubLayerWithin nal vcl it → LayersWithin nal vcl (all ++ (it ∷ []))
+layers_snoc nal vcl [] it _ is = (is, tt)
+layers_snoc nal vcl (first ∷ rest) it all is = (all.0, layers_snoc nal vcl rest it all.1 is)
+
+pub hrds_snoc : (all : List hrd-Hrd) (it : hrd-Hrd) → HrdsWithin all → HrdWithin it → HrdsWithin (all ++ (it ∷ []))
+hrds_snoc [] it _ is = (is, tt)
+hrds_snoc (first ∷ rest) it all is = (all.0, hrds_snoc rest it all.1 is)
+
+pub sets_snoc : (all : List rps-ShortTermRefPicSet) (it : rps-ShortTermRefPicSet)
+    → SetsWithin all → SetWithin it → SetsWithin (all ++ (it ∷ []))
+sets_snoc [] it _ is = (is, tt)
+sets_snoc (first ∷ rest) it all is = (all.0, sets_snoc rest it all.1 is)
+
+pub sets_at : (all : List rps-ShortTermRefPicSet) (i : ℕ) (it : rps-ShortTermRefPicSet)
+    → SetsWithin all → get_elem? all i ≡ Some it → SetWithin it
+unfolding get_elem?
+sets_at [] i it _ is = absurd (grind only is)
+sets_at (first ∷ rest) zero it within is = subst SetWithin (some-injective _ _ is) within.0
+sets_at (first ∷ rest) (suc i) it within is = sets_at rest i it within.1 is
+
+pub below_snoc : (limit : ℕ) (all : List ℕ) (it : ℕ) → Below limit all → it < limit → Below limit (all ++ (it ∷ []))
+below_snoc limit [] it _ is = (is, tt)
+below_snoc limit (first ∷ rest) it all is = (all.0, below_snoc limit rest it all.1 is)
+
+pub upto_at : (all : List ℕ) (i it : ℕ) → Upto15 all → get_elem? all i ≡ Some it → it ≤ 15
+unfolding get_elem?
+upto_at [] i it _ is = absurd (grind only is)
+upto_at (first ∷ rest) zero it within is = subst (λ n. n ≤ 15) (some-injective _ _ is) within.0
+upto_at (first ∷ rest) (suc i) it within is = upto_at rest i it within.1 is
+
+pub upto_set : (all : List ℕ) (i it : ℕ) → Upto15 all → it ≤ 15 → Upto15 (set all i it)
+unfolding set
+upto_set [] i it _ few = tt
+upto_set (first ∷ rest) zero it within few = (few, within.1)
+upto_set (first ∷ rest) (suc i) it within few = (within.0, upto_set rest i it within.1 few)
+
+pub upto_zeros : (count : ℕ) → Upto15 (replicate count 0)
+unfolding replicate
+upto_zeros zero = tt
+upto_zeros (suc count) = (omega, upto_zeros count)
+
+pub ruleset default_tactic =
+    (auto, power_upto, power_upto16, power_upto31, power_next, next_tile, tile_end, layers_snoc, hrds_snoc, sets_snoc, sets_at, below_snoc,
+        upto_at, upto_set, upto_zeros)
+
+-- ---- Whole parameter sets and headers, one limit at a time
+
+pub sps-impl-Sps-read-prove {𝓁} : sps-impl-Sps-read-prove-goal {𝓁}
+sps-impl-Sps-read-prove known =
+    let sets = known.read_sets-sets.ensures.few _ known.in_ok-sets.is in
+    (known.upto8-seq_parameter_set_id.ensures.inside _ known.in_ok-seq_parameter_set_id.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, known.upto8-poc_bits_minus4.ensures.inside _ known.in_ok-poc_bits_minus4.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind (sets.0), sets.1, grind_qf, known.read_vui-vui_parameters_present_flag.ensures.within _ known.in_ok-vui_parameters_present_flag.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+pub slice-impl-SliceHeader-read-prove {𝓁} : slice-impl-SliceHeader-read-prove-goal {𝓁}
+slice-impl-SliceHeader-read-prove known =
+    (known.read_address-address.ensures.inside _ known.in_ok-address.is, grind_qf, grind_qf,
+        known.read-independent.ensures.named _ known.in_ok-independent.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+pub parser-copy-returns {𝓁} : parser-copy-returns-goal {𝓁}
+parser-copy-returns generics known =
+    generics.T-Clone-exact (Unit {𝓁}) known.args.it.now known.clone.result known.clone.ensures.value

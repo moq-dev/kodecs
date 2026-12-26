@@ -24,7 +24,7 @@ Implementation:
    - Retire `kodecs-h264/src/decode/mc.rs`'s Verus raw-pointer memory-contract proofs once Rattle contracts cover those calls, keeping CAVLC, `refs.rs`, `picture.rs`, and `syntax/*` Verus proofs intact.
    - Update `kodecs-h264/README.md` and `kodecs-h264/src/decode/mod.rs` to state clearly what Rattle proves about MIR, what Verus proves, and what is tested only (including `mir2rs` codegen and its isolated generated runtime).
 4. **Toolchain, packaging & verification**:
-   - Reuse the `snek`, HTTPS MIR fetch, and crates.io `.rs` materialization integration established for [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md).
+   - Reuse the `snek`, HTTPS MIR fetch, and crates.io `.rs` materialization integration established for Graduate kodecs-h265 and rbsp from rattle2 as native Rattle.
    - Verify bit-exact 99/99 ITU-T H.264.1 conformance in debug, release, ASan, and `wasm32`, verify `cargo package` builds offline with plain `cargo` and no `snek`, run `nix develop --command just ci` (including `just verify`) and `just reference`, and report before/after x86-64, ARM64 NEON, and `wasm32` `simd128` decode benchmarks in PR `## Validation`.
 
 ## Hosts
@@ -35,10 +35,6 @@ Implementation:
 ## Waiting
 
 - kixel-ai/rattle2: cut over MIR storage to `https://mir.moq.dev` (`quest/m9/graduate/r2-bucket-cutover.md`) and publish a `snek-v*` release (`h264-mc-simd-fusion`, `snek-standalone`, `mir-https-r2`, and `crates-io-materialize` have already landed on `kixel-ai/rattle2` `main`). Clear when `quest/m9/graduate/r2-bucket-cutover.md` is deleted on `kixel-ai/rattle2` `main` and a `snek-v*` release tag is published.
-
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek`, R2 MIR, and crates.io `.rs` materialization integration in `flake.nix`, `justfile`, `quest.toml`, and workflows that this quest reuses
 
 ## Closes
 

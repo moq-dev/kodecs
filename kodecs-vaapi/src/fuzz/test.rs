@@ -5,7 +5,7 @@ use super::*;
 /// bookkeeping, which the DPB models check.
 const MIRI_STREAMS: [&str; 2] = [
 	"kodecs-h264/tests/data/main_64x64_yellow_5f.h264",
-	"kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265",
+	"rattle/kodecs_h265/tests/data/main_200x130_wpp_slices_5f.h265",
 ];
 
 /// Every seed decodes each of its stream's pictures, so the fuzzer starts from streams that

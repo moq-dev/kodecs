@@ -28,12 +28,11 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void};
-use std::io::Cursor;
 use std::ptr;
 use std::sync::Once;
 
 use crate::{ffmpeg::Context, sys as ffi};
-use kodecs_h265::{Nalu, NaluType, Parser, SliceHeader, SliceType, Sps, Vps};
+use kodecs_h265::{Parser, SliceHeader, SliceType, Sps, Units, Vps};
 
 /// The byte budget: larger than any NAL unit a fuzz input holds.
 const MAX_BYTES: usize = 1 << 24;
@@ -74,49 +73,49 @@ pub fn differential(data: &[u8]) -> usize {
 	let mut spses = BTreeMap::new();
 	let mut ppses = BTreeMap::new();
 	let mut compared = 0;
-	let mut cursor = Cursor::new(data);
-	while let Ok(nalu) = Nalu::next(&mut cursor, MAX_BYTES) {
-		match nalu.header.type_ {
-			NaluType::Vps => {
-				if let Ok(vps) = parser.parse_vps(&nalu) {
-					vpses.insert(vps.video_parameter_set_id, nalu.as_ref().to_vec());
+	let mut units = Units::new(data);
+	while let Ok(Some(nalu)) = units.next(MAX_BYTES) {
+		match nalu.kind() {
+			32 => {
+				if let Ok(id) = parser.parse_vps(&nalu) {
+					vpses.insert(id, nalu.data());
 				}
 			}
-			NaluType::Sps => {
-				if let Ok(sps) = parser.parse_sps(&nalu) {
-					spses.insert(sps.seq_parameter_set_id, nalu.as_ref().to_vec());
+			33 => {
+				if let Ok(id) = parser.parse_sps(&nalu) {
+					spses.insert(id, nalu.data());
 				}
 			}
-			NaluType::Pps => {
-				if let Ok(pps) = parser.parse_pps(&nalu) {
-					ppses.insert(pps.pic_parameter_set_id, nalu.as_ref().to_vec());
+			34 => {
+				if let Ok(id) = parser.parse_pps(&nalu) {
+					ppses.insert(id, nalu.data());
 				}
 			}
-			kind if kind.is_slice() => {
-				let Ok(slice) = parser.parse_slice_header(nalu.clone()) else {
+			_ if nalu.is_slice() => {
+				let Ok(slice) = parser.parse_slice(&nalu) else {
 					continue;
 				};
 				// FFmpeg's parser reads no further into a dependent segment than its address.
-				if slice.header.dependent_slice_segment_flag {
+				if slice.dependent_slice_segment_flag {
 					continue;
 				}
-				let pps_id = slice.header.pic_parameter_set_id;
-				let pps = parser.get_pps(pps_id).expect("a slice's PPS is active");
-				let sps = &pps.sps;
+				let pps_id = slice.pic_parameter_set_id;
+				let pps = parser.pps(pps_id).expect("a slice's PPS is active");
+				let sps = parser.sps(pps.seq_parameter_set_id).expect("a slice's SPS is active");
 				// kodecs-h265 reads a slice without its VPS, which FFmpeg requires.
-				let Some(vps) = parser.get_vps(sps.video_parameter_set_id) else {
+				let Some(vps) = parser.vps(sps.video_parameter_set_id) else {
 					continue;
 				};
 				let units = [
-					&vpses[&sps.video_parameter_set_id],
-					&spses[&sps.seq_parameter_set_id],
-					&ppses[&pps_id],
-					nalu.as_ref(),
+					vpses[&sps.video_parameter_set_id],
+					spses[&sps.seq_parameter_set_id],
+					ppses[&pps_id],
+					nalu.data(),
 				];
 				let Some(reference) = ffmpeg(&units) else {
 					continue;
 				};
-				let (mut expected, exact_frame_rate) = expected(vps, sps, kind.is_irap(), &slice.header);
+				let (mut expected, exact_frame_rate) = expected(&vps, &sps, nalu.is_irap(), &slice);
 				let max_poc_lsb = 1 << (u32::from(sps.log2_max_pic_order_cnt_lsb_minus4) + 4);
 				let observed = reference.picture(max_poc_lsb);
 				if sps.vui_parameters.default_display_window_flag {
@@ -140,7 +139,7 @@ pub fn differential(data: &[u8]) -> usize {
 /// What kodecs-h265 derives of the picture an independent slice segment opens, and whether
 /// FFmpeg's frame rate is exact.
 fn expected(vps: &Vps, sps: &Sps, irap: bool, header: &SliceHeader) -> (Picture, bool) {
-	let window = sps.visible_rectangle();
+	let window = sps.clone().visible_rectangle();
 	let vui = &sps.vui_parameters;
 	let (num_units_in_tick, time_scale) = if vps.timing_info_present_flag {
 		(vps.num_units_in_tick, vps.time_scale)
@@ -159,7 +158,10 @@ fn expected(vps: &Vps, sps: &Sps, irap: bool, header: &SliceHeader) -> (Picture,
 	});
 	let exact = frame_rate.is_none_or(|(num, den)| num <= 1 << 30 && den <= 1 << 30);
 	let picture = Picture {
-		coded: (sps.width().into(), sps.height().into()),
+		coded: (
+			sps.pic_width_in_luma_samples.into(),
+			sps.pic_height_in_luma_samples.into(),
+		),
 		cropped: (
 			i64::from(window.max.x) - i64::from(window.min.x),
 			i64::from(window.max.y) - i64::from(window.min.y),

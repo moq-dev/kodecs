@@ -34,8 +34,8 @@ Staged implementation (may split into sequential sub-quests or stacked PRs at
 claim time if a single PR becomes too wide):
 
 1. **Graduate H.264 syntax and transform/quant kernels from `kixel-ai/rattle2`**:
-   - Graduate `rattle/kodecs_h264` (built on `rbsp` graduated in
-     [kodecs-h265-rattle.md](/quest/m2/kodecs-h265-rattle.md), picking up
+   - Graduate `rattle/kodecs_h264` (built on
+     the shared `rattle/rbsp` source, picking up
      [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290)'s
      streaming EBSP reader if landed) to replace `kodecs-h264/src/syntax/{bits,nal,parser,pps,scaling,slice,sps}.rs`,
      preserving `Config::max_level` byte-0 NAL budgeting
@@ -80,7 +80,6 @@ claim time if a single PR becomes too wide):
 
 ## Required
 
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes shared `snek`, `rbsp`, R2 MIR, and offline crates.io `.rs` materialization
 - [Port kodecs-h264 CABAC and motion compensation to native Rattle](/quest/m2/kodecs-h264-cabac-mc-rattle.md) - graduates CABAC and motion-compensation Rattle kernels first ([#568](https://github.com/moq-dev/kodecs/issues/568))
 
 ## Related

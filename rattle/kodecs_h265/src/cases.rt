@@ -1,0 +1,92 @@
+//! What Rattle's interpreter runs, for tests to compare with the translation. The tests against `kodecs-h265` compare every field
+//! in Rust instead.
+
+use std::hash::{Hash, Hasher};
+
+use crate::nal::{self, Nalu, Units};
+use crate::parser::Parser;
+use crate::slice::SliceHeader;
+use crate::sps::Sps;
+use crate::vps::Vps;
+
+/// The most bytes of a unit.
+const MAX_BYTES: usize = 0x100_0000;
+
+/// FNV-1a.
+#[derive(Clone, Copy, Drop)]
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ *byte as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+}
+
+/// A hash of all that an Annex B stream says.
+pub fn stream_cases(bytes: &[u8]) -> u64 {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut parser = Parser::new(MAX_BYTES);
+    let mut independent: Option<SliceHeader> = None;
+    let mut units = Units::new(bytes);
+    'units: loop {
+        match units.next(MAX_BYTES) {
+            Ok(Some(nalu)) => unit(&nalu, &mut parser, &mut independent, &mut hash),
+            Ok(None) => break,
+            Err(error) => {
+                error.hash(&mut hash);
+                break;
+            }
+        }
+    }
+    hash.finish()
+}
+
+fn unit(nalu: &Nalu<'_>, parser: &mut Parser, independent: &mut Option<SliceHeader>, hash: &mut Fnv) {
+    nalu.kind().hash(hash);
+    nalu.layer().hash(hash);
+    nalu.temporal_id().hash(hash);
+    nalu.data().len().hash(hash);
+    let kind = nalu.kind();
+    if kind == nal::VPS {
+        Vps::parse(nalu).hash(hash);
+        parser.parse_vps(nalu).hash(hash);
+        parser.vps(0).hash(hash);
+    } else if kind == nal::SPS {
+        Sps::parse_without_vui(nalu).hash(hash);
+        let id = parser.parse_sps(nalu);
+        id.hash(hash);
+        if let Some(sps) = parser.sps(id.unwrap_or(0)) {
+            sps.hash(hash);
+            sps.clone().visible_rectangle().hash(hash);
+            sps.max_dpb_size().hash(hash);
+        }
+    } else if kind == nal::PPS {
+        let id = parser.parse_pps(nalu);
+        id.hash(hash);
+        parser.pps(id.unwrap_or(0)).hash(hash);
+    } else if nalu.is_slice() {
+        let header = parser.parse_slice(nalu);
+        header.hash(hash);
+        if let Ok(header) = header {
+            slice(header, independent, hash);
+        }
+    }
+}
+
+fn slice(header: SliceHeader, independent: &mut Option<SliceHeader>, hash: &mut Fnv) {
+    if !header.dependent_slice_segment_flag {
+        *independent = Some(header);
+        return;
+    }
+    if let Some(from) = independent {
+        let mut whole = header;
+        whole.inherit(from);
+        whole.hash(hash);
+    }
+}

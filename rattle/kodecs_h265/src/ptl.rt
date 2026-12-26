@@ -1,0 +1,179 @@
+//! Profiles, tiers and levels.
+
+use rbsp::bits::BitReader;
+use crate::error::{ensure, ParseError};
+
+/// A stream has at most this many sub-layers.
+pub const MAX_SUB_LAYERS: usize = 7;
+
+// Sets of profiles, where profile `n` has bit `31 - n`, as in the compatibility flags.
+const EXTENDED: u32 = 0x0ff0_0000;
+const UPTO_14_BIT: u32 = 0x0470_0000;
+const MAIN_10: u32 = 0x2000_0000;
+const INBLD: u32 = 0x7c50_0000;
+
+/// A profile and tier, and what the stream says that it keeps to (7.3.3).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct ProfileInfo {
+    /// `general_profile_space`, up to 3.
+    pub profile_space: u8,
+    /// `general_tier_flag`.
+    pub tier_flag: bool,
+    /// `general_profile_idc`, up to 31.
+    pub profile_idc: u8,
+    /// `general_profile_compatibility_flag`, by profile.
+    pub profile_compatibility_flag: [bool; 32],
+    /// All 48 bits of the constraint flags, also those that the profile leaves reserved.
+    pub constraint_indicator_flags: [u8; 6],
+    /// `general_progressive_source_flag`.
+    pub progressive_source_flag: bool,
+    /// `general_interlaced_source_flag`.
+    pub interlaced_source_flag: bool,
+    /// `general_non_packed_constraint_flag`.
+    pub non_packed_constraint_flag: bool,
+    /// `general_frame_only_constraint_flag`.
+    pub frame_only_constraint_flag: bool,
+    /// `general_max_12bit_constraint_flag`. This and those below are false if the profile doesn't define them.
+    pub max_12bit_constraint_flag: bool,
+    /// `general_max_10bit_constraint_flag`.
+    pub max_10bit_constraint_flag: bool,
+    /// `general_max_8bit_constraint_flag`.
+    pub max_8bit_constraint_flag: bool,
+    /// `general_max_422chroma_constraint_flag`.
+    pub max_422chroma_constraint_flag: bool,
+    /// `general_max_420chroma_constraint_flag`.
+    pub max_420chroma_constraint_flag: bool,
+    /// `general_max_monochrome_constraint_flag`.
+    pub max_monochrome_constraint_flag: bool,
+    /// `general_intra_constraint_flag`.
+    pub intra_constraint_flag: bool,
+    /// `general_one_picture_only_constraint_flag`.
+    pub one_picture_only_constraint_flag: bool,
+    /// `general_lower_bit_rate_constraint_flag`.
+    pub lower_bit_rate_constraint_flag: bool,
+    /// `general_max_14bit_constraint_flag`.
+    pub max_14bit_constraint_flag: bool,
+    /// `general_inbld_flag`.
+    pub inbld_flag: bool,
+}
+
+impl ProfileInfo {
+    fn absent() -> ProfileInfo {
+        ProfileInfo::new(0, false, 0, 0, [0; 6])
+    }
+
+    /// `compatibility` has the flag of profile 0 as its most significant bit.
+    fn new(profile_space: u8, tier_flag: bool, profile_idc: u8, compatibility: u32, constraints: [u8; 6]) -> ProfileInfo
+        requires { profile_idc < 32 }
+    {
+        let of = compatibility | 0x8000_0000 >> profile_idc as u32;
+        let [first, second, _, _, _, last] = constraints;
+        let is_extended = of & EXTENDED != 0;
+        let mut profile_compatibility_flag = [false; 32];
+        'flags: for i in 0..32_usize {
+            profile_compatibility_flag[i] = compatibility & 0x8000_0000 >> i as u32 != 0;
+        }
+        ProfileInfo {
+            profile_space,
+            tier_flag,
+            profile_idc,
+            profile_compatibility_flag,
+            constraint_indicator_flags: constraints,
+            progressive_source_flag: first & 0x80 != 0,
+            interlaced_source_flag: first & 0x40 != 0,
+            non_packed_constraint_flag: first & 0x20 != 0,
+            frame_only_constraint_flag: first & 0x10 != 0,
+            max_12bit_constraint_flag: is_extended && first & 0x08 != 0,
+            max_10bit_constraint_flag: is_extended && first & 0x04 != 0,
+            max_8bit_constraint_flag: is_extended && first & 0x02 != 0,
+            max_422chroma_constraint_flag: is_extended && first & 0x01 != 0,
+            max_420chroma_constraint_flag: is_extended && second & 0x80 != 0,
+            max_monochrome_constraint_flag: is_extended && second & 0x40 != 0,
+            intra_constraint_flag: is_extended && second & 0x20 != 0,
+            one_picture_only_constraint_flag: (is_extended || of & MAIN_10 != 0) && second & 0x10 != 0,
+            lower_bit_rate_constraint_flag: is_extended && second & 0x08 != 0,
+            max_14bit_constraint_flag: is_extended && of & UPTO_14_BIT != 0 && second & 0x04 != 0,
+            inbld_flag: of & INBLD != 0 && last & 1 != 0,
+        }
+    }
+
+    /// Whether it is of a profile for screen content, 9 or 11, or compatible with one.
+    pub(crate) fn is_for_screens(&self) -> bool {
+        let flags = &self.profile_compatibility_flag;
+        self.profile_idc == 9 || self.profile_idc == 11 || flags[9] || flags[11]
+    }
+
+    fn read(r: &mut BitReader<'_>) -> Result<ProfileInfo, ParseError> {
+        let space = r.bits8(2)?;
+        let tier = r.flag()?;
+        let idc = r.bits8(5)?;
+        let compatibility = r.bits(32)?;
+        let constraints = [r.bits8(8)?, r.bits8(8)?, r.bits8(8)?, r.bits8(8)?, r.bits8(8)?, r.bits8(8)?];
+        Ok(ProfileInfo::new(space, tier, idc, compatibility, constraints))
+    }
+}
+
+/// `profile_tier_level` (7.3.3).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct ProfileTierLevel {
+    /// The `general_` fields.
+    pub general: ProfileInfo,
+    /// `general_level_idc`, 30 times the level. It can be any number.
+    pub general_level_idc: u8,
+    /// `sub_layer_profile_present_flag`.
+    pub sub_layer_profile_present_flag: [bool; 6],
+    /// `sub_layer_level_present_flag`.
+    pub sub_layer_level_present_flag: [bool; 6],
+    /// The `sub_layer_` fields, where present.
+    pub sub_layer: [ProfileInfo; 6],
+    /// `sub_layer_level_idc`, where present, else 0.
+    pub sub_layer_level_idc: [u8; 6],
+}
+
+impl ProfileTierLevel {
+    pub(crate) fn read(r: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> Result<ProfileTierLevel, ParseError> {
+        let count = max_sub_layers_minus1 as usize;
+        ensure(count < MAX_SUB_LAYERS, "max_sub_layers_minus1")?;
+        let mut it = ProfileTierLevel {
+            general: ProfileInfo::read(r)?,
+            general_level_idc: r.bits8(8)?,
+            sub_layer_profile_present_flag: [false; 6],
+            sub_layer_level_present_flag: [false; 6],
+            sub_layer: [ProfileInfo::absent(); 6],
+            sub_layer_level_idc: [0; 6],
+        };
+        'present: for i in 0..count {
+            it.sub_layer_profile_present_flag[i] = r.flag()?;
+            it.sub_layer_level_present_flag[i] = r.flag()?;
+        }
+        if count > 0 {
+            // The flags are padded to those of 8 sub-layers.
+            r.skip(2 * (8 - count as u32))?;
+        }
+        'sub_layers: for i in 0..count {
+            if it.sub_layer_profile_present_flag[i] {
+                it.sub_layer[i] = ProfileInfo::read(r)?;
+            }
+            if it.sub_layer_level_present_flag[i] {
+                it.sub_layer_level_idc[i] = r.bits8(8)?;
+            }
+        }
+        Ok(it)
+    }
+}
+
+/// The most luma samples of a picture at this level. An unknown one counts as level 6.2.
+pub(crate) fn max_luma_samples(level: u8) -> u32
+    ensures { (1 ≤ result) × (result ≤ 35651584) }
+{
+    match level {
+        30 => 36_864,
+        60 => 122_880,
+        63 => 245_760,
+        90 => 552_960,
+        93 => 983_040,
+        120 | 123 => 2_228_224,
+        150 | 153 | 156 => 8_912_896,
+        _ => 35_651_584,
+    }
+}

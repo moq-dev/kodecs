@@ -3,7 +3,7 @@
 set -euo pipefail
 shopt -s nullglob
 targets=()
-for shim in kodecs-*/fuzz/fuzz_targets/*.rs; do
+for shim in kodecs-*/fuzz/fuzz_targets/*.rs rattle/*/fuzz/fuzz_targets/*.rs; do
 	name=${shim##*/}
 	targets+=("${name%.rs}")
 done

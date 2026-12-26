@@ -1,11 +1,10 @@
 [workspace]
-# Each crate lives in a directory of its own name.
+# Native Rattle crates live under rattle/ with the module names snek expects.
 members = [
     "kodecs-alsa",
     "kodecs-h264",
     "kodecs-h264-harness",
     "kodecs-h264-reference",
-    "kodecs-h265",
     "kodecs-mpegts",
     "kodecs-nvenc",
     "kodecs-opus",
@@ -15,6 +14,7 @@ members = [
     "kodecs-srt",
     "kodecs-v4l",
     "kodecs-vaapi",
+    "rattle/kodecs_h265",
 ]
 # What `just ci` builds and tests: every member but kodecs-h264-reference, which loads OpenH264 and
 # binds libavcodec, so the merge queue only lints it on Linux; `just reference` tests it.
@@ -22,7 +22,6 @@ default-members = [
     "kodecs-alsa",
     "kodecs-h264",
     "kodecs-h264-harness",
-    "kodecs-h265",
     "kodecs-mpegts",
     "kodecs-nvenc",
     "kodecs-opus",
@@ -32,6 +31,7 @@ default-members = [
     "kodecs-srt",
     "kodecs-v4l",
     "kodecs-vaapi",
+    "rattle/kodecs_h265",
 ]
 resolver = "3"
 

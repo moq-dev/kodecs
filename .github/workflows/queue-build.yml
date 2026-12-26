@@ -134,6 +134,8 @@ jobs:
             exit 1
           fi
 
+      # just ci runs the read-only Rattle gate before Cargo. A new digest is
+      # proved locally on x86-64 Linux, with no credentials or upload step.
       - name: Check and test the queue candidate
         # exec makes just the step's own process, so a cancel or timeout
         # signals it directly.

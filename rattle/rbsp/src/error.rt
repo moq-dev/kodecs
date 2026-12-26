@@ -1,0 +1,16 @@
+/// Why bits can't be read.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Error {
+    /// They end inside a value.
+    Eof,
+    /// An Exp-Golomb code of more than 32 bits.
+    Golomb,
+    /// A value isn't in its range: the value, the least and the most.
+    Range(i64, i64, i64),
+    /// No bit ends the unit.
+    NoStopBit,
+    /// Something follows the bits that end the unit.
+    Trailing,
+    /// It is longer than the caller allows, or than [`crate::bits::MAX_BYTES`].
+    Budget,
+}

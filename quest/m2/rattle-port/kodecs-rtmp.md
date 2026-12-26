@@ -65,10 +65,6 @@ Implementation:
 - linux - `just ci`, `just interop`, and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes shared `snek`, R2 MIR, and offline crates.io `.rs` materialization
-
 ## Related
 
 - [Completed RTMP chunk serializer backward-timestamp wrapping and Type 0 to Type 3 interop](https://github.com/moq-dev/kodecs/pull/612) - preserve serializer backward-timestamp Type 0 fallback and Type 0 -> Type 2 hardening in graduated `kodecs_rtmp_wire`

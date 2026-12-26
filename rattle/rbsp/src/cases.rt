@@ -1,0 +1,12 @@
+//! What Rattle's interpreter runs on each line of `mir/cases.txt`. The tests in `generated/rbsp` compile this same file as
+//! Rust, against the translation, so it has to mean the same in both languages.
+
+use crate::start_code::find;
+
+/// Where the first start code is, plus 1, or 0.
+pub fn start_code_cases(bytes: &[u8]) -> u64 {
+    match find(bytes) {
+        Some(at) => (at as u64).wrapping_add(1),
+        None => 0,
+    }
+}

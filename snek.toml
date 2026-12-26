@@ -1,0 +1,13 @@
+crates_dir = "rattle"
+repository = "moq-dev/kodecs"
+mir_url = "https://mir.moq.dev"
+
+# Toolchain bundled with snek-v0.1.0, from kixel-ai/rattle2 at 1709c117fae31a8f712789c4afc199338a66ea87.
+[rattle]
+commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+compiler = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+
+# That compiler with its logic and standard library, checked and proven, which `just stdlib` built from the same commit.
+[rattle.stdlib]
+release = "stdlib-3237c149"
+sha256 = "ed0eff63bc4401008137d0b09a4d79fef21ee8188d606429ac89f46112bdb6aa"

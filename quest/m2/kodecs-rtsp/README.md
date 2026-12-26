@@ -22,7 +22,7 @@ Settled (2026-12-25, maintainer, `/quest-import` of
 [#574](https://github.com/moq-dev/kodecs/issues/574)):
 
 - ✅ Write `kodecs-rtsp` in native Rattle, split into two `[M]` quests behind
-  [kodecs-h265 graduation](/quest/m2/kodecs-h265-rattle.md) (rejected: bumping
+  kodecs-h265 graduation (rejected: bumping
   `retina`'s dependencies upstream, as `moq-dev/moq#14105` also rejected;
   closing `#574` and keeping `retina` as is; a handwritten Rust exception to
   the Rattle rule from [#575](https://github.com/moq-dev/kodecs/pull/575)).
@@ -60,10 +60,6 @@ Shared rules for both quests:
 
 - linux - `just ci` and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
-
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization
 
 ## Related
 

@@ -105,7 +105,7 @@ fetch-tests *crates:
 # flake's .#reference-build shell, which skips OpenH264; `just reference` runs it. Each part is a
 # quest.toml task, which `just ci` skips when its inputs match a recorded pass.
 [doc("Lint, format-check and compile the workspace.")]
-check: quest-check lint clippy clippy-reference
+check: quest-check lint rattle-check clippy clippy-reference
 
 [private]
 quest-check:
@@ -118,7 +118,7 @@ lint:
 	# Doc examples compile, and run unless they need hardware (`no_run`); an ignored one drifts unseen.
 	# grep exits 1 on no match; 0 is a match and 2 an error, and both fail.
 	found=0
-	grep -rnE --include='*.rs' '```[a-z_,[:space:]]*ignore' kodecs-*/ || found=$?
+	grep -rnE --include='*.rs' '```[a-z_,[:space:]]*ignore' kodecs-*/ rattle/*/src/ || found=$?
 	if [ "$found" -ne 1 ]; then
 		echo 'use no_run, not ignore, for a doc example that cannot run here' >&2
 		exit 1
@@ -164,7 +164,8 @@ lint:
 	done
 	# Each published crate has a README link. Check every inline local link, including examples.
 	crates=$(cargo metadata --no-deps --format-version 1 --locked |
-		jq -r '.packages[] | select(.publish != []) | .name' | tr -d '\r')
+		jq -r '.workspace_root as $root | .packages[] | select(.publish != []) |
+			.manifest_path | ltrimstr($root) | gsub("\\\\"; "/") | ltrimstr("/") | sub("/Cargo.toml$"; "")' | tr -d '\r')
 	while read -r name; do
 		if ! grep -qF "]($name/README.md)" llms.txt; then
 			echo "llms.txt is missing a README link for $name" >&2
@@ -180,6 +181,14 @@ lint:
 		fi
 	done <<< "$links"
 
+# Cargo package names can differ from their directories.
+[private]
+default-crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	cargo metadata --no-deps --format-version 1 --locked |
+		jq -er '.workspace_default_members as $ids | .packages[] | select(.id as $id | $ids | index($id)) | .name' | tr -d '\r'
+
 # Every default member, or just the crates named, as quest.toml's task names those a change reaches.
 [private]
 [positional-arguments]
@@ -190,10 +199,8 @@ clippy *crates:
 	# None selects every default member, which leaves out kodecs-h264-reference.
 	crates=("$@")
 	if [ $# -eq 0 ]; then
-		for manifest in kodecs-*/Cargo.toml; do
-			crate=${manifest%/*}
-			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
-		done
+		defaults=$(just default-crates)
+		while read -r crate; do crates+=("$crate"); done <<< "$defaults"
 	fi
 	packages=("${crates[@]/#/--package=}")
 	crate_names=" ${crates[*]} "
@@ -221,7 +228,7 @@ clippy *crates:
 				--no-deps --all-features --locked
 		fi
 	fi
-	# kodecs-h264's syntax alone, as kodecs-h265 takes it, which the workspace's feature
+	# kodecs-h264's syntax alone, as kodecs-mpegts takes it, which the workspace's feature
 	# unification would otherwise hide.
 	syntax=()
 	for crate in kodecs-h264 kodecs-h265 kodecs-mpegts kodecs-vaapi; do
@@ -292,11 +299,8 @@ test-sandboxed *crates:
 	just fetch-tests "$@"
 	crates=("$@")
 	if [ $# -eq 0 ]; then
-		# Every member, as each lives in a directory of its own name.
-		for manifest in kodecs-*/Cargo.toml; do
-			crate=${manifest%/*}
-			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
-		done
+		defaults=$(just default-crates)
+		while read -r crate; do crates+=("$crate"); done <<< "$defaults"
 	fi
 	packages=("${crates[@]/#/--package=}")
 	# swole test is Unix-only, and the Windows Nightly runs this recipe through Git Bash.
@@ -396,10 +400,8 @@ doctest *crates: (fetch-builds crates)
 	set -euo pipefail
 	crates=("$@")
 	if [ $# -eq 0 ]; then
-		for manifest in kodecs-*/Cargo.toml; do
-			crate=${manifest%/*}
-			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
-		done
+		defaults=$(just default-crates)
+		while read -r crate; do crates+=("$crate"); done <<< "$defaults"
 	fi
 	packages=("${crates[@]/#/--package=}")
 	cargo test --doc "${packages[@]}" --all-features --locked \

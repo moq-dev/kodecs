@@ -11,7 +11,7 @@ fn store(dpb: &mut Dpb<i32>, poc: i32, output: bool) {
 /// order, so 4 reaches SpsMaxLatencyPictures (2 + 1 - 1) just as 3 arrives.
 #[test]
 fn latency_bumps_in_output_order() {
-	let mut sps = Sps::default();
+	let mut sps = crate::codec::h265::test_sets().0;
 	sps.max_dec_pic_buffering_minus1[0] = 3;
 	sps.max_num_reorder_pics[0] = 2;
 	sps.max_latency_increase_plus1[0] = 1;

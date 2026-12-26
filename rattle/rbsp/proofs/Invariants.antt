@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.rbsp.crate.given as given
+from Rattle.rbsp.specs use NoneBefore, Reads, left
+from RattleGenerated.Prelude use ⊤, length, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ◌^◌
+
+abbrev pub bits-impl-BitReader-a-long_code {𝓁} : given.bits-impl-BitReader-a-long_code-given {𝓁, _}
+bits-impl-BitReader-a-long_code = record {
+  zeros = λ now. Reads now.rest × (now.zeros ≤ 31) × (now.base + 1 ≡ 2 ^ now.zeros);
+  zeros-measure = λ now. 31 - now.zeros;
+}
+
+abbrev pub bits-impl-BitReader-a-has_more {𝓁} : given.bits-impl-BitReader-a-has_more-given {𝓁, _}
+bits-impl-BitReader-a-has_more = record { align = λ now. Reads now.ahead; align-measure = λ now. left now.ahead }
+
+abbrev pub bits-impl-BitReader-a-finish {𝓁} : given.bits-impl-BitReader-a-finish-given {𝓁, _}
+bits-impl-BitReader-a-finish = record { align = λ now. Reads now.rest; align-measure = λ now. left now.rest }
+
+abbrev pub bits-stop_bit {𝓁} : given.bits-stop_bit-given {𝓁, _}
+bits-stop_bit = record { zeros = λ now. now.end ≤ length now.data.now; zeros-measure = λ now. now.end }
+
+abbrev pub bits-last_bit {𝓁} : given.bits-last_bit-given {𝓁, _}
+bits-last_bit = record { bits = λ now. now.at ≤ 7; bits-measure = λ now. now.at }
+
+abbrev pub bits-ceil_log2 {𝓁} : given.bits-ceil_log2-given {𝓁, _}
+bits-ceil_log2 = record {
+  bits = λ now. (now.bits ≤ 32) × (now.power ≡ 2 ^ now.bits);
+  bits-measure = λ now. 32 - now.bits;
+}
+
+abbrev pub escape-unescape {𝓁} : given.escape-unescape-given {𝓁, _}
+escape-unescape = record {
+  bytes = λ now. (now.at ≤ length now.payload.now) × (now.from ≤ now.at) × (length now.out ≤ now.from);
+  bytes-measure = λ now. length now.payload - now.at;
+}
+
+abbrev pub escape-escape {𝓁} : given.escape-escape-given {𝓁, _}
+escape-escape = record { bytes = λ now. now.zeros ≤ 2 }
+
+abbrev pub annex_b-trim {𝓁} : given.annex_b-trim-given {𝓁, _}
+annex_b-trim = record { zeros = λ now. now.end ≤ length now.bytes.now; zeros-measure = λ now. now.end }
+
+abbrev pub start_code-find {𝓁} : given.start_code-find-given {𝓁, _}
+start_code-find = record {
+  blocks = λ now. now.at ≤ now.len × NoneBefore now.bytes.now now.at;
+  blocks-measure = λ now. now.len - now.at;
+}
+
+abbrev pub start_code-rest {𝓁} : given.start_code-rest-given {𝓁, _}
+start_code-rest = record {
+  rest = λ now. now.at ≤ length now.bytes.now × NoneBefore now.bytes.now now.at;
+  rest-measure = λ now. length now.bytes - now.at;
+}

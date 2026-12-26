@@ -1,0 +1,18 @@
+//! The parsers, for crates above it. `main.rt` is the same as a program, which gives the MIR that `snek rs` translates.
+
+#![total]
+#![never_panics]
+
+pub mod cases;
+pub mod error;
+pub mod hrd;
+pub mod nal;
+pub mod parser;
+pub mod pps;
+pub mod ptl;
+pub mod rps;
+pub mod scaling;
+pub mod slice;
+pub mod sps;
+pub mod vps;
+pub mod vui;

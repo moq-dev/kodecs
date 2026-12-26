@@ -23,7 +23,7 @@ task_cache = "public"
 # Isolated queue slots can read public kixel.quest passes, but not the fleet cache.
 ci = false
 # Select the full gate for workspace and gate definition changes, including lockfile-only diffs.
-invalidate_all = ["Cargo.toml", "Cargo.lock", "justfile", "just/gate.just", "quest.toml"]
+invalidate_all = ["Cargo.toml", "Cargo.lock", "justfile", "just/gate.just", "just/rattle.just", "quest.toml", "snek.toml", "rattle/rbsp/"]
 # The flake also reads these. Quest tracks flake.nix and flake.lock automatically.
 shell = ["nix/", "rust-toolchain.toml"]
 
@@ -38,7 +38,7 @@ run = "just quest-check"
 [tests.lint]
 tier = "gate"
 phase = "fast"
-paths = ["kodecs-*/", "README.md", "llms.txt", ".rustfmt.toml"]
+paths = ["kodecs-*/", "rattle/kodecs_h265/", "README.md", "llms.txt", ".rustfmt.toml"]
 # It checks the fuzz matrix and which workflows report.yml watches, and tests report-run.sh.
 inputs = [".github/"]
 run = "just lint"
@@ -157,9 +157,16 @@ run = "just miri kodecs-pipewire"
 tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
-paths = ["kodecs-vaapi/"]
-inputs = ["Cargo.toml", "Cargo.lock", "kodecs-h264/tests/data/", "kodecs-h265/tests/data/"]
+paths = ["kodecs-vaapi/", "rattle/"]
+inputs = ["Cargo.toml", "Cargo.lock", "kodecs-h264/tests/data/", "rattle/kodecs_h265/tests/data/"]
 run = "just miri kodecs-vaapi"
+
+[tests.rattle]
+tier = "gate"
+phase = "fast"
+cache = false
+paths = ["rattle/", "snek.toml", "just/rattle.just"]
+run = "just rattle-check"
 
 [tests.miri-v4l]
 tier = "gate"

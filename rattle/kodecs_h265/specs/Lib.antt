@@ -1,0 +1,131 @@
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kodecs_h265.types use
+    hrd-Hrd, hrd-SubLayerHrd, parser-Parser, parser-StoredPps, parser-StoredSps, pps-Pps, rps-ShortTermRefPicSet, slice-SliceHeader, sps-Sps, sps-SpsSccExtension, vps-Vps
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.std.specs.Collections.BTree use entries, lookup
+from RattleGenerated.Prelude use Some
+from RattleIntegers.Integer use ℤ, pos, ◌+ℤ◌, ◌≤ℤ◌
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- ---- What a caller relies on in what the parser gives it
+
+-- That a number is from `-low` to `high`.
+abbrev pub Within : ℕ → ℕ → ℤ → Type 0
+Within low high it = (pos 0 ≤ℤ it +ℤ pos low) × (it ≤ℤ pos high)
+
+abbrev pub Upto15 : List ℕ → Type 0
+Upto15 [] = Unit {0}
+Upto15 (it ∷ rest) = (it ≤ 15) × Upto15 rest
+
+abbrev pub Below : ℕ → List ℕ → Type 0
+Below _ [] = Unit {0}
+Below limit (it ∷ rest) = (it < limit) × Below limit rest
+
+-- ---- Hypothetical reference decoders
+
+-- How many buffers there are.
+abbrev pub buffers : Bool → ℕ → ℕ
+buffers true count_minus1 = count_minus1 + 1
+buffers false _ = 0
+
+abbrev pub SubLayerWithin : (nal vcl : Bool) → hrd-SubLayerHrd → Type 0
+SubLayerWithin nal vcl it =
+    (it.cpb_cnt_minus1 ≤ 31) × (length it.nal ≡ buffers nal it.cpb_cnt_minus1)
+    × (length it.vcl ≡ buffers vcl it.cpb_cnt_minus1)
+
+abbrev pub LayersWithin : (nal vcl : Bool) → List hrd-SubLayerHrd → Type 0
+LayersWithin _ _ [] = Unit {0}
+LayersWithin nal vcl (it ∷ rest) = SubLayerWithin nal vcl it × LayersWithin nal vcl rest
+
+abbrev pub HrdWithin : hrd-Hrd → Type 0
+HrdWithin it =
+    (length it.sub_layers ≤ 7)
+    × LayersWithin it.nal_hrd_parameters_present_flag it.vcl_hrd_parameters_present_flag it.sub_layers
+
+abbrev pub HrdsWithin : List hrd-Hrd → Type 0
+HrdsWithin [] = Unit {0}
+HrdsWithin (it ∷ rest) = HrdWithin it × HrdsWithin rest
+
+-- ---- Parameter sets
+
+abbrev pub VpsWithin : vps-Vps → Type 0
+VpsWithin it =
+    (it.video_parameter_set_id ≤ 15) × (it.max_layers_minus1 ≤ 63) × (it.max_sub_layers_minus1 ≤ 6)
+    × Upto15 it.max_dec_pic_buffering_minus1 × (it.max_layer_id ≤ 62) × (it.num_layer_sets_minus1 ≤ 1023)
+    × (length it.hrd_layer_set_idx ≡ length it.hrd_parameters) × (length it.cprms_present_flag ≡ length it.hrd_parameters)
+    × (length it.hrd_parameters ≤ 1024) × HrdsWithin it.hrd_parameters
+
+abbrev pub SetWithin : rps-ShortTermRefPicSet → Type 0
+SetWithin it =
+    (it.num_delta_pocs ≡ it.num_negative_pics + it.num_positive_pics) × (it.num_negative_pics + it.num_positive_pics ≤ 16)
+
+abbrev pub SetsWithin : List rps-ShortTermRefPicSet → Type 0
+SetsWithin [] = Unit {0}
+SetsWithin (it ∷ rest) = SetWithin it × SetsWithin rest
+
+abbrev pub ScreenWithin : sps-SpsSccExtension → Type 0
+ScreenWithin it =
+    (it.palette_max_size + it.delta_palette_max_predictor_size ≤ 128) × (it.motion_vector_resolution_control_idc ≤ 2)
+
+abbrev pub SpsWithin : sps-Sps → Type 0
+SpsWithin it =
+    (it.seq_parameter_set_id ≤ 15) × (it.max_sub_layers_minus1 ≤ 6)
+    × (it.chroma_format_idc ≤ 3) × (it.chroma_array_type ≤ 3)
+    × (1 ≤ it.pic_width_in_luma_samples) × (it.pic_width_in_luma_samples ≤ 16888)
+    × (1 ≤ it.pic_height_in_luma_samples) × (it.pic_height_in_luma_samples ≤ 16888)
+    × (it.pic_size_in_samples_y ≡ it.pic_width_in_luma_samples * it.pic_height_in_luma_samples)
+    × (it.bit_depth_luma_minus8 ≤ 8) × (it.bit_depth_chroma_minus8 ≤ 8)
+    × (it.log2_max_pic_order_cnt_lsb_minus4 ≤ 12)
+    × Upto15 it.max_dec_pic_buffering_minus1
+    -- Coding blocks of 2^3 to 2^6 samples, and transform blocks of 2^2 to 2^5.
+    × (it.min_cb_log2_size_y ≡ it.log2_min_luma_coding_block_size_minus3 + 3)
+    × (it.ctb_log2_size_y ≡ it.min_cb_log2_size_y + it.log2_diff_max_min_luma_coding_block_size)
+    × (it.ctb_log2_size_y ≤ 6) × (it.ctb_size_y ≡ 2 ^ it.ctb_log2_size_y)
+    × (2 ≤ it.max_tb_log2_size_y) × (it.max_tb_log2_size_y ≤ 5)
+    × (1 ≤ it.pic_width_in_ctbs_y) × (it.pic_width_in_ctbs_y ≤ 2111)
+    × (1 ≤ it.pic_height_in_ctbs_y) × (it.pic_height_in_ctbs_y ≤ 2111)
+    × (it.pic_size_in_ctbs_y ≡ it.pic_width_in_ctbs_y * it.pic_height_in_ctbs_y)
+    × (length it.short_term_ref_pic_set ≡ it.num_short_term_ref_pic_sets) × (it.num_short_term_ref_pic_sets ≤ 64)
+    × SetsWithin it.short_term_ref_pic_set
+    × (it.num_long_term_ref_pics_sps ≤ 32)
+    × HrdWithin it.vui_parameters.hrd × ScreenWithin it.scc_extension
+    × (128 ≤ it.wp_offset_half_range_y) × (it.wp_offset_half_range_y ≤ 32768)
+    × (128 ≤ it.wp_offset_half_range_c) × (it.wp_offset_half_range_c ≤ 32768)
+
+abbrev pub PpsWithin : pps-Pps → Type 0
+PpsWithin it =
+    (it.pic_parameter_set_id ≤ 63) × (it.seq_parameter_set_id ≤ 15)
+    × (it.num_ref_idx_l0_default_active_minus1 ≤ 14) × (it.num_ref_idx_l1_default_active_minus1 ≤ 14)
+    × Within 74 25 it.init_qp_minus26 × Within 12 12 it.cb_qp_offset × Within 12 12 it.cr_qp_offset
+    × (it.qp_bd_offset_y ≤ 48)
+    × (it.num_tile_columns_minus1 ≤ 19) × (it.num_tile_rows_minus1 ≤ 21)
+
+-- ---- Slices
+
+-- The entries of a list, each the number of one of so many pictures: none, or one for each active picture.
+abbrev pub OrderWithin : (active pictures : ℕ) → List ℕ → Type 0
+OrderWithin active pictures it = (length it ≤ active) × Below pictures it
+
+-- A slice of a picture of this SPS.
+abbrev pub HeaderWithin : sps-Sps → slice-SliceHeader → Type 0
+HeaderWithin sps it =
+    (it.segment_address < sps.pic_size_in_ctbs_y) × (it.colour_plane_id ≤ 2)
+    × SetWithin it.short_term_ref_pic_set × (it.curr_rps_idx ≤ sps.num_short_term_ref_pic_sets)
+    × (it.num_long_term_sps + it.num_long_term_pics ≤ 15)
+    × (it.num_ref_idx_l0_active_minus1 ≤ 14) × (it.num_ref_idx_l1_active_minus1 ≤ 14) × (it.collocated_ref_idx ≤ 14)
+    × (it.num_pic_total_curr ≤ 49)
+    × OrderWithin (it.num_ref_idx_l0_active_minus1 + 1) it.num_pic_total_curr it.ref_pic_list_modification.list_entry_l0
+    × OrderWithin (it.num_ref_idx_l1_active_minus1 + 1) it.num_pic_total_curr it.ref_pic_list_modification.list_entry_l1
+    × (it.five_minus_max_num_merge_cand ≤ 4)
+    × (length it.entry_point_offset_minus1 ≡ it.num_entry_point_offsets)
+
+-- That a slice's header is within the limits of the SPS that the parser has for it: the one that the PPS of its id names.
+abbrev pub SliceWithin : parser-Parser → slice-SliceHeader → Type 0
+SliceWithin parser it =
+    (named : parser-StoredPps) × (stored : parser-StoredSps)
+    × (lookup (nat_cmp it.pic_parameter_set_id) (entries parser.pps) ≡ Some named)
+    × (lookup (nat_cmp named.pps.seq_parameter_set_id) (entries parser.sps) ≡ Some stored)
+    × HeaderWithin stored.sps it

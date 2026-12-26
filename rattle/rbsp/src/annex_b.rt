@@ -1,0 +1,48 @@
+//! The units of a stream, each after a start code.
+
+use crate::Error;
+use crate::start_code::find;
+
+/// Without the zeros at the end.
+pub fn trim(bytes: &[u8]) -> &[u8]
+    ensures { length result.now ≤ length bytes.now }
+{
+    let mut end = bytes.len();
+    'zeros: while end > 0 && bytes[end - 1] == 0 {
+        end -= 1;
+    }
+    bytes.split_at(end).0
+}
+
+/// The next unit, without the zeros after it, and what comes after both. Each unit takes 3 bytes or more. `Err` if there are
+/// more than `max_bytes` before the unit's end, without its start code.
+pub fn split(stream: &[u8], max_bytes: usize) -> Result<Option<(&[u8], &[u8])>, Error>
+    ensures shorter {
+        (it : _) → result ≡ Ok (Some it)
+            → (length it.0.now + 3 + length it.1.now ≤ length stream.now) × (length it.0.now ≤ max_bytes)
+    }
+{
+    let Some(start) = start_code(stream, max_bytes)? else { return Ok(None) };
+    let body = stream.split_at(start + 3).1;
+    let next = start_code(body, max_bytes - start)?.unwrap_or(body.len());
+    let (unit, rest) = body.split_at(next);
+    Ok(Some((trim(unit), rest)))
+}
+
+/// Where the first start code is, if there are at most `max_bytes` before it.
+fn start_code(bytes: &[u8], max_bytes: usize) -> Result<Option<usize>, Error>
+    ensures inside {
+        (at : _) → result ≡ Ok (Some at) → (at + 3 ≤ length bytes.now) × (at ≤ max_bytes)
+    }
+    ensures short { result ≡ Ok None → length bytes.now ≤ max_bytes }
+{
+    // Each unit but the first is right behind its code, and so is mostly the first.
+    if let [0, 0, 1, ..] = bytes {
+        return Ok(Some(0));
+    }
+    let searched = if bytes.len() > max_bytes && bytes.len() - max_bytes > 3 { bytes.split_at(max_bytes + 3).0 } else { bytes };
+    if let Some(at) = find(searched) {
+        return Ok(Some(at));
+    }
+    if bytes.len() > max_bytes { Err(Error::Budget) } else { Ok(None) }
+}

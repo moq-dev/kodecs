@@ -56,7 +56,7 @@ fn caps_h265_pictures_started_in_one_access_unit() {
 		mock::{Mock, State},
 		Codec,
 	};
-	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+	let stream = data("rattle/kodecs_h265/tests/data/main_64x64_bframes_10f.h265");
 	let mut input = Vec::new();
 	for _ in 0..4 {
 		input.extend_from_slice(&stream);
@@ -77,7 +77,7 @@ fn h265_setup_failure_can_retry_without_stale_state() {
 		mock::{Mock, State},
 		Codec,
 	};
-	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+	let stream = data("rattle/kodecs_h265/tests/data/main_64x64_bframes_10f.h265");
 	let (display, mock) = Mock::open(State {
 		fail_buffers: true,
 		..State::default()
@@ -267,7 +267,7 @@ fn an_sps_change_forgets_the_previous_order_count() {
 
 /// `main_64x64_bframes_10f.h265`: its parameter sets, then its pictures in decoding order.
 fn h265_pictures() -> (Vec<u8>, Vec<Vec<u8>>) {
-	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+	let stream = data("rattle/kodecs_h265/tests/data/main_64x64_bframes_10f.h265");
 	let starts: Vec<_> = (0..stream.len() - 3)
 		.filter(|&at| stream[at..].starts_with(&[0, 0, 1]))
 		.collect();

@@ -1,0 +1,235 @@
+//! Parameters of the hypothetical reference decoder.
+
+use rbsp::bits::BitReader;
+use crate::error::{ensure, ParseError};
+use crate::ptl::MAX_SUB_LAYERS;
+
+/// The largest value of a buffer, 2^32 - 2.
+const MAX: u32 = 0xffff_fffe;
+
+/// What a coded picture buffer is fed with (E.2.3).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct CpbSpec {
+    /// `bit_rate_value_minus1`.
+    pub bit_rate_value_minus1: u32,
+    /// `cpb_size_value_minus1`.
+    pub cpb_size_value_minus1: u32,
+    /// `cpb_size_du_value_minus1`, or 0 without parameters for parts of a picture.
+    pub cpb_size_du_value_minus1: u32,
+    /// `bit_rate_du_value_minus1`, or 0 without parameters for parts of a picture.
+    pub bit_rate_du_value_minus1: u32,
+    /// `cbr_flag`.
+    pub cbr_flag: bool,
+}
+
+/// The parameters of a sub-layer (E.2.2).
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct SubLayerHrd {
+    /// `fixed_pic_rate_general_flag`.
+    pub fixed_pic_rate_general_flag: bool,
+    /// `fixed_pic_rate_within_cvs_flag`, which the flag above implies.
+    pub fixed_pic_rate_within_cvs_flag: bool,
+    /// `elemental_duration_in_tc_minus1`.
+    pub elemental_duration_in_tc_minus1: u32,
+    /// `low_delay_hrd_flag`.
+    pub low_delay_hrd_flag: bool,
+    /// `cpb_cnt_minus1`, up to 31.
+    pub cpb_cnt_minus1: u8,
+    /// `cpb_cnt_minus1 + 1` buffers for NAL units, or none.
+    pub nal: Vec<CpbSpec>,
+    /// `cpb_cnt_minus1 + 1` buffers for slices alone, or none.
+    pub vcl: Vec<CpbSpec>,
+}
+
+/// `hrd_parameters` (E.2.2).
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Hrd {
+    /// `nal_hrd_parameters_present_flag`.
+    pub nal_hrd_parameters_present_flag: bool,
+    /// `vcl_hrd_parameters_present_flag`.
+    pub vcl_hrd_parameters_present_flag: bool,
+    /// `sub_pic_hrd_params_present_flag`.
+    pub sub_pic_hrd_params_present_flag: bool,
+    /// `tick_divisor_minus2`.
+    pub tick_divisor_minus2: u8,
+    /// `du_cpb_removal_delay_increment_length_minus1`.
+    pub du_cpb_removal_delay_increment_length_minus1: u8,
+    /// `sub_pic_cpb_params_in_pic_timing_sei_flag`.
+    pub sub_pic_cpb_params_in_pic_timing_sei_flag: bool,
+    /// `dpb_output_delay_du_length_minus1`.
+    pub dpb_output_delay_du_length_minus1: u8,
+    /// `bit_rate_scale`.
+    pub bit_rate_scale: u8,
+    /// `cpb_size_scale`.
+    pub cpb_size_scale: u8,
+    /// `cpb_size_du_scale`.
+    pub cpb_size_du_scale: u8,
+    /// `initial_cpb_removal_delay_length_minus1`.
+    pub initial_cpb_removal_delay_length_minus1: u8,
+    /// `au_cpb_removal_delay_length_minus1`.
+    pub au_cpb_removal_delay_length_minus1: u8,
+    /// `dpb_output_delay_length_minus1`.
+    pub dpb_output_delay_length_minus1: u8,
+    /// One per sub-layer, up to 7.
+    pub sub_layers: Vec<SubLayerHrd>,
+}
+
+/// What all sub-layers have in common, which an HRD can take from the one before it.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Common {
+    nal: bool,
+    vcl: bool,
+    sub_pic: bool,
+    tick_divisor_minus2: u8,
+    du_cpb_removal_delay_increment_length_minus1: u8,
+    sub_pic_cpb_params_in_pic_timing_sei: bool,
+    dpb_output_delay_du_length_minus1: u8,
+    bit_rate_scale: u8,
+    cpb_size_scale: u8,
+    cpb_size_du_scale: u8,
+    initial_cpb_removal_delay_length_minus1: u8,
+    au_cpb_removal_delay_length_minus1: u8,
+    dpb_output_delay_length_minus1: u8,
+}
+
+impl Common {
+    fn inferred() -> Common {
+        Common {
+            nal: false,
+            vcl: false,
+            sub_pic: false,
+            tick_divisor_minus2: 0,
+            du_cpb_removal_delay_increment_length_minus1: 0,
+            sub_pic_cpb_params_in_pic_timing_sei: false,
+            dpb_output_delay_du_length_minus1: 23,
+            bit_rate_scale: 0,
+            cpb_size_scale: 0,
+            cpb_size_du_scale: 0,
+            initial_cpb_removal_delay_length_minus1: 23,
+            au_cpb_removal_delay_length_minus1: 23,
+            dpb_output_delay_length_minus1: 23,
+        }
+    }
+
+    pub fn read(r: &mut BitReader<'_>) -> Result<Common, ParseError> {
+        let mut it = Common::inferred();
+        it.nal = r.flag()?;
+        it.vcl = r.flag()?;
+        if it.nal || it.vcl {
+            it.sub_pic = r.flag()?;
+            if it.sub_pic {
+                it.tick_divisor_minus2 = r.bits8(8)?;
+                it.du_cpb_removal_delay_increment_length_minus1 = r.bits8(5)?;
+                it.sub_pic_cpb_params_in_pic_timing_sei = r.flag()?;
+                it.dpb_output_delay_du_length_minus1 = r.bits8(5)?;
+            }
+            it.bit_rate_scale = r.bits8(4)?;
+            it.cpb_size_scale = r.bits8(4)?;
+            if it.sub_pic {
+                it.cpb_size_du_scale = r.bits8(4)?;
+            }
+            it.initial_cpb_removal_delay_length_minus1 = r.bits8(5)?;
+            it.au_cpb_removal_delay_length_minus1 = r.bits8(5)?;
+            it.dpb_output_delay_length_minus1 = r.bits8(5)?;
+        }
+        Ok(it)
+    }
+}
+
+impl Hrd {
+    /// What E.3.2 infers without an HRD.
+    pub(crate) fn inferred() -> Hrd
+        ensures { specs.HrdWithin result }
+    {
+        Hrd::new(Common::inferred(), Vec::new())
+    }
+
+    fn new(common: Common, sub_layers: Vec<SubLayerHrd>) -> Hrd
+        ensures { (result.nal_hrd_parameters_present_flag ≡ common.nal) × (result.vcl_hrd_parameters_present_flag ≡ common.vcl) }
+        ensures { result.sub_layers ≡ sub_layers }
+    {
+        Hrd {
+            nal_hrd_parameters_present_flag: common.nal,
+            vcl_hrd_parameters_present_flag: common.vcl,
+            sub_pic_hrd_params_present_flag: common.sub_pic,
+            tick_divisor_minus2: common.tick_divisor_minus2,
+            du_cpb_removal_delay_increment_length_minus1: common.du_cpb_removal_delay_increment_length_minus1,
+            sub_pic_cpb_params_in_pic_timing_sei_flag: common.sub_pic_cpb_params_in_pic_timing_sei,
+            dpb_output_delay_du_length_minus1: common.dpb_output_delay_du_length_minus1,
+            bit_rate_scale: common.bit_rate_scale,
+            cpb_size_scale: common.cpb_size_scale,
+            cpb_size_du_scale: common.cpb_size_du_scale,
+            initial_cpb_removal_delay_length_minus1: common.initial_cpb_removal_delay_length_minus1,
+            au_cpb_removal_delay_length_minus1: common.au_cpb_removal_delay_length_minus1,
+            dpb_output_delay_length_minus1: common.dpb_output_delay_length_minus1,
+            sub_layers,
+        }
+    }
+
+    /// The rest, after the common part. `check` is as in [`BitReader::checked`].
+    pub(crate) fn read(
+        r: &mut BitReader<'_>,
+        common: Common,
+        max_sub_layers_minus1: u8,
+        check: bool,
+    ) -> Result<Hrd, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.HrdWithin it }
+    {
+        ensure((max_sub_layers_minus1 as usize) < MAX_SUB_LAYERS, "max_sub_layers_minus1")?;
+        let mut sub_layers = Vec::new();
+        'sub_layers: for i in 0..max_sub_layers_minus1 as u32 + 1 {
+            sub_layers.push(SubLayerHrd::read(r, &common, check)?);
+        }
+        Ok(Hrd::new(common, sub_layers))
+    }
+}
+
+impl SubLayerHrd {
+    fn read(r: &mut BitReader<'_>, common: &Common, check: bool) -> Result<SubLayerHrd, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.SubLayerWithin common.now.nal common.now.vcl it }
+    {
+        let fixed_general = r.flag()?;
+        let fixed_within_cvs = fixed_general || r.flag()?;
+        let elemental_duration_in_tc_minus1 = if fixed_within_cvs { r.checked(2047, check)? } else { 0 };
+        let low_delay = !fixed_within_cvs && r.flag()?;
+        let cpb_cnt_minus1 = if low_delay { 0 } else { r.upto8(31)? };
+        let nal = read_buffers(r, common.nal, cpb_cnt_minus1, common.sub_pic, check)?;
+        let vcl = read_buffers(r, common.vcl, cpb_cnt_minus1, common.sub_pic, check)?;
+        Ok(SubLayerHrd {
+            fixed_pic_rate_general_flag: fixed_general,
+            fixed_pic_rate_within_cvs_flag: fixed_within_cvs,
+            elemental_duration_in_tc_minus1,
+            low_delay_hrd_flag: low_delay,
+            cpb_cnt_minus1,
+            nal,
+            vcl,
+        })
+    }
+}
+
+/// None if they aren't `present`.
+fn read_buffers(
+    r: &mut BitReader<'_>,
+    present: bool,
+    count_minus1: u8,
+    sub_pic: bool,
+    check: bool,
+) -> Result<Vec<CpbSpec>, ParseError>
+    requires { count_minus1 ≤ 31 }
+    ensures all { (it : _) → result ≡ Ok it → length it ≡ specs.buffers present count_minus1 }
+{
+    let mut all = Vec::new();
+    if !present {
+        return Ok(all);
+    }
+    'buffers: for i in 0..count_minus1 as u32 + 1 {
+        all.push(CpbSpec {
+            bit_rate_value_minus1: r.checked(MAX, check)?,
+            cpb_size_value_minus1: r.checked(MAX, check)?,
+            cpb_size_du_value_minus1: if sub_pic { r.checked(MAX, check)? } else { 0 },
+            bit_rate_du_value_minus1: if sub_pic { r.checked(MAX, check)? } else { 0 },
+            cbr_flag: r.flag()?,
+        });
+    }
+    Ok(all)
+}

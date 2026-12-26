@@ -1,0 +1,14 @@
+# What `kodecs_h264`, `kodecs_h265`, `av1_sequence` and `moq_mux_core` share.
+
+# The Rust that `snek rs` makes of its MIR, for bootstrapping.
+[rs]
+test-32bit = true
+targets = ["host", "asan", "wasm32", "armv7", "simd"]
+# Whether each export that reaches a vector is compiled a second time for AVX2 and FMA, with all that it calls. A program then
+# picks one as it runs.
+avx2 = true
+# What safe Rust can call.
+exports = ["rbsp::start_code::find"]
+
+# What Rattle's interpreter runs, for the tests to compare. They compile its source as Rust, so it isn't translated.
+interpreted = ["rbsp::cases::start_code_cases"]

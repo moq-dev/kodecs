@@ -1,0 +1,84 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Codes
+
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from Rattle.core.specs.Numbers.Bits use LeadingZeros
+from Rattle.rbsp.crate.needs use
+    bits-impl-BitReader-a-bits-cast-result-goal, bits-impl-BitReader-a-bits-returns-clause-small-goal,
+    bits-impl-BitReader-a-code-cast-result-goal, bits-impl-BitReader-a-code-overflow_sub-result-then-zeros-left-goal,
+    bits-impl-BitReader-a-code-returns-then-zeros-left-clause-small-goal
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from native.List use elements
+from native.Nat use div-lt_iff_lt-mul, le-div_iff_mul-le, pow-add, pow-suc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- ---- Powers of 2
+
+-- A number of `i` bits fits in the 32 bits that we have at most, also with one more.
+pub power_upto : (i : ℕ) → i ≤ 32 → 2 ^ i ≤ 4294967296
+power_upto i few = two-pow-le-two-pow i 32 few
+
+pub power_upto16 : (i : ℕ) → i ≤ 16 → 2 ^ i ≤ 65536
+power_upto16 i few = two-pow-le-two-pow i 16 few
+
+pub power_upto31 : (i : ℕ) → i ≤ 31 → 2 ^ i ≤ 2147483648
+power_upto31 i few = two-pow-le-two-pow i 31 few
+
+pub power_next : (i : ℕ) → 2 ^ (i + 1) ≡ 2 * 2 ^ i
+power_next i = omega (pow-suc 2 i)
+
+-- ---- Parts of a word
+
+-- The first `count` bits of a word, which `bits` takes in two steps.
+pub first_bits : (word count : ℕ) → word < 2 ^ 64 → count ≤ 63 → word / 2 / 2 ^ (63 - count) < 2 ^ count
+first_bits word count fits few =
+    let whole : 2 ^ 63 ≡ 2 ^ count * 2 ^ (63 - count) =
+      ap (λ n. 2 ^ n) (let same : 63 ≡ count + (63 - count) = omega in same) ∙ pow-add 2 count (63 - count) in
+    (div-lt_iff_lt-mul (two-pow-pos (63 - count))).1 (omega (whole, fits))
+
+-- An Exp-Golomb code with `zeros` zeros first is 1 or more, and has one bit more than that.
+pub first_code : (word zeros : ℕ) → LeadingZeros 64 word zeros → zeros ≤ 28
+    → (1 ≤ word / 2 ^ (63 - 2 * zeros)) × (word / 2 ^ (63 - 2 * zeros) < 536870912)
+first_code word zeros is few =
+    let some : 0 < word =
+      (let cases : (word ≡ 0) ⊎ (0 < word) = omega in
+        elim cases [ inl none ↦ absurd (omega (is.of_zero none)) | inr it ↦ it ]) in
+    let place : log2 word ≡ 63 - zeros = omega (is.above_one some) in
+    let unit = two-pow-pos (63 - 2 * zeros) in
+    let least : 2 ^ (63 - 2 * zeros) ≤ 2 ^ log2 word = two-pow-le-two-pow (63 - 2 * zeros) (log2 word) (omega place) in
+    let most : 2 ^ suc (log2 word) ≡ 2 ^ (zeros + 1) * 2 ^ (63 - 2 * zeros) =
+      ap (λ n. 2 ^ n) (let same : suc (log2 word) ≡ zeros + 1 + (63 - 2 * zeros) = omega place in same)
+        ∙ pow-add 2 (zeros + 1) (63 - 2 * zeros) in
+    let short : 2 ^ (zeros + 1) ≤ 2 ^ 29 = two-pow-le-two-pow (zeros + 1) 29 omega in
+    let below : word / 2 ^ (63 - 2 * zeros) < 2 ^ (zeros + 1) =
+      (div-lt_iff_lt-mul unit).1 (omega (lt-log2_self word, most)) in
+    ((le-div_iff_mul-le unit).1 (omega (least, log2_self-le word some)), omega (below, short))
+
+pub ruleset default_tactic = (auto, lanes, elements, power_upto, power_upto16, power_upto31, power_next)
+
+pub bits-impl-BitReader-a-bits-cast-result {𝓁} : bits-impl-BitReader-a-bits-cast-result-goal {𝓁}
+bits-impl-BitReader-a-bits-cast-result known =
+    omega (first_bits known.ahead-ahead.result known.args.count omega omega, power_upto known.args.count omega)
+
+pub bits-impl-BitReader-a-bits-returns-clause-small {𝓁} : bits-impl-BitReader-a-bits-returns-clause-small-goal {𝓁}
+bits-impl-BitReader-a-bits-returns-clause-small known value is =
+    grind (first_bits known.ahead-ahead.result known.args.count omega omega)
+
+pub bits-impl-BitReader-a-code-cast-result {𝓁} : bits-impl-BitReader-a-code-cast-result-goal {𝓁}
+bits-impl-BitReader-a-code-cast-result known =
+    omega (first_code known.ahead-ahead.result known.leading_zeros-zeros.result known.leading_zeros-zeros.ensures.value omega)
+
+pub bits-impl-BitReader-a-code-overflow_sub-result-then-zeros-left {𝓁}
+    : bits-impl-BitReader-a-code-overflow_sub-result-then-zeros-left-goal {𝓁}
+bits-impl-BitReader-a-code-overflow_sub-result-then-zeros-left known =
+    omega (first_code known.ahead-ahead.result known.leading_zeros-zeros.result known.leading_zeros-zeros.ensures.value omega)
+
+pub bits-impl-BitReader-a-code-returns-then-zeros-left-clause-small {𝓁}
+    : bits-impl-BitReader-a-code-returns-then-zeros-left-clause-small-goal {𝓁}
+bits-impl-BitReader-a-code-returns-then-zeros-left-clause-small known value is =
+    grind (first_code known.ahead-ahead.result known.leading_zeros-zeros.result known.leading_zeros-zeros.ensures.value omega)
