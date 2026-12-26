@@ -3,8 +3,7 @@ use crate::amf0::{Value, Values};
 use crate::messages::RtmpMessage;
 use crate::messages::{MessageDeserializationError, MessageSerializationError};
 use crate::time::RtmpTimestamp;
-use byteorder::{BigEndian, ReadBytesExt};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use std::fmt;
 
 /// Represents a raw RTMP message
@@ -91,14 +90,14 @@ impl MessagePayload {
 		match self.type_id {
 			1 => types::set_chunk_size::deserialize(self.data.clone()),
 			2 => Ok(RtmpMessage::Abort {
-				stream_id: self.data.as_ref().read_u32::<BigEndian>()?,
+				stream_id: read_u32(&self.data)?,
 			}),
 			3 => Ok(RtmpMessage::Acknowledgement {
-				sequence_number: self.data.as_ref().read_u32::<BigEndian>()?,
+				sequence_number: read_u32(&self.data)?,
 			}),
 			4 => types::user_control::deserialize(self.data.clone()),
 			5 => Ok(RtmpMessage::WindowAcknowledgement {
-				size: self.data.as_ref().read_u32::<BigEndian>()?,
+				size: read_u32(&self.data)?,
 			}),
 			6 => types::set_peer_bandwidth::deserialize(self.data.clone()),
 			8 => Ok(RtmpMessage::AudioData {
@@ -169,6 +168,14 @@ impl MessagePayload {
 			timestamp,
 		})
 	}
+}
+
+fn read_u32(data: &[u8]) -> std::io::Result<u32> {
+	let mut data = data;
+	if data.remaining() < 4 {
+		return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+	}
+	Ok(data.get_u32())
 }
 
 #[cfg(any(test, feature = "fuzz"))]

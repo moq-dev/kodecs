@@ -327,8 +327,8 @@ mod test {
 	#[test]
 	fn kek_generate() {
 		// this is an example taken from the reference impl
-		let expected_kek = &hex::decode(b"08F2758F41E4244D00057C9CEBEB95FC").unwrap()[..];
-		let salt = Salt::try_from(&hex::decode(b"7D59759C2B1A3F0B06C7028790C81C7D").unwrap()[..]).unwrap();
+		let expected_kek = &crate::decode_hex(b"08F2758F41E4244D00057C9CEBEB95FC").unwrap()[..];
+		let salt = Salt::try_from(&crate::decode_hex(b"7D59759C2B1A3F0B06C7028790C81C7D").unwrap()[..]).unwrap();
 
 		let kek = KeyEncryptionKey::new(&passphrase("password123"), KeySize::AES128, &salt);
 
@@ -345,8 +345,8 @@ mod test {
 	#[test]
 	fn generate_iv() {
 		// example from the reference implementation
-		let salt = Salt::try_from(&hex::decode(b"87647f8a2361fb1a9e692de576985949").unwrap()[..]).unwrap();
-		let expected_iv = hex::decode(b"87647f8a2361fb1a9e6907af1b810000").unwrap();
+		let salt = Salt::try_from(&crate::decode_hex(b"87647f8a2361fb1a9e692de576985949").unwrap()[..]).unwrap();
+		let expected_iv = crate::decode_hex(b"87647f8a2361fb1a9e6907af1b810000").unwrap();
 
 		let iv = salt.generate_stream_iv_for(SeqNumber::new_truncate(709520665));
 
@@ -360,13 +360,13 @@ mod test {
 	#[test]
 	fn wrap_round_trips() {
 		let kek = KeyEncryptionKey(
-			EncryptionKey::try_from(&hex::decode("000102030405060708090A0B0C0D0E0F").unwrap()).unwrap(),
+			EncryptionKey::try_from(&crate::decode_hex("000102030405060708090A0B0C0D0E0F").unwrap()).unwrap(),
 		);
-		let keys = hex::decode("00112233445566778899AABBCCDDEEFF").unwrap();
+		let keys = crate::decode_hex("00112233445566778899AABBCCDDEEFF").unwrap();
 		let wrapped = kek.wrap(&keys).unwrap();
 		assert_eq!(
 			wrapped,
-			hex::decode("1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5").unwrap()
+			crate::decode_hex("1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5").unwrap()
 		);
 		assert_eq!(kek.unwrap(&wrapped).as_deref(), Some(&keys));
 

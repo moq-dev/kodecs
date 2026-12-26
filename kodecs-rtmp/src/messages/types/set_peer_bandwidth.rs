@@ -1,6 +1,4 @@
-use byteorder::{BigEndian, ReadBytesExt};
-use bytes::Bytes;
-use std::io::Cursor;
+use bytes::{Buf, Bytes};
 
 use crate::messages::MessageDeserializationError;
 use crate::messages::{PeerBandwidthLimitType, RtmpMessage};
@@ -18,9 +16,12 @@ pub(crate) fn serialize(limit_type: PeerBandwidthLimitType, size: u32) -> Bytes 
 }
 
 pub(crate) fn deserialize(data: Bytes) -> Result<RtmpMessage, MessageDeserializationError> {
-	let mut cursor = Cursor::new(data);
-	let size = cursor.read_u32::<BigEndian>()?;
-	let limit_type = match cursor.read_u8()? {
+	let mut cursor = data;
+	if cursor.remaining() < 5 {
+		return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+	}
+	let size = cursor.get_u32();
+	let limit_type = match cursor.get_u8() {
 		0 => PeerBandwidthLimitType::Hard,
 		1 => PeerBandwidthLimitType::Soft,
 		2 => PeerBandwidthLimitType::Dynamic,

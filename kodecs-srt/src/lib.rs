@@ -76,5 +76,41 @@ pub mod access;
 pub mod fuzz;
 /// Connection and listener statistics.
 pub mod statistics;
+
+#[cfg(test)]
+fn decode_hex(input: impl AsRef<[u8]>) -> Result<Vec<u8>, &'static str> {
+	let input = input.as_ref();
+	if !input.len().is_multiple_of(2) {
+		return Err("odd hex length");
+	}
+	input
+		.chunks(2)
+		.map(|pair| Some(digit(pair[0])? * 16 + digit(pair[1])?))
+		.collect::<Option<Vec<_>>>()
+		.ok_or("invalid hex digit")
+}
+
+#[cfg(test)]
+const fn digit(value: u8) -> Option<u8> {
+	match value {
+		b'0'..=b'9' => Some(value - b'0'),
+		b'a'..=b'f' => Some(value - b'a' + 10),
+		b'A'..=b'F' => Some(value - b'A' + 10),
+		_ => None,
+	}
+}
+
+#[cfg(test)]
+#[macro_export]
+#[expect(missing_docs, reason = "test-only compatibility macro")]
+macro_rules! assert_matches {
+	($value:expr, $pattern:pat $(if $guard:expr)? $(,)?) => {
+		match $value {
+			$pattern $(if $guard)? => {},
+			other => panic!("assertion failed: {other:?} does not match {}", stringify!($pattern)),
+		}
+	};
+}
+
 #[cfg(test)]
 mod tests;

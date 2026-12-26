@@ -8,8 +8,6 @@ mod errors;
 
 pub(crate) use self::errors::HandshakeError;
 
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
 use std::fmt;
 
 const RTMP_PACKET_SIZE: usize = 1536;
@@ -69,8 +67,40 @@ impl HandshakeInProgress {
 }
 
 pub(crate) struct Handshake<S = Initial> {
-	rng: Box<StdRng>,
+	rng: Box<DeterministicRng>,
 	state: S,
+}
+
+struct DeterministicRng {
+	state: [u64; 4],
+}
+
+impl DeterministicRng {
+	fn from_seed(seed: [u8; 32]) -> Self {
+		Self {
+			state: std::array::from_fn(|index| {
+				u64::from_le_bytes(seed[index * 8..][..8].try_into().unwrap())
+					^ 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(index as u64 + 1)
+			}),
+		}
+	}
+
+	#[cfg(any(test, feature = "fuzz"))]
+	fn from_u64(seed: u64) -> Self {
+		Self::from_seed([seed.to_le_bytes(); 4].concat().try_into().unwrap())
+	}
+
+	fn fill_bytes(&mut self, output: &mut [u8]) {
+		for chunk in output.chunks_mut(8) {
+			let mut x = self.state[0];
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			self.state.rotate_left(1);
+			self.state[3] ^= x;
+			chunk.copy_from_slice(&x.to_le_bytes()[..chunk.len()]);
+		}
+	}
 }
 
 impl<S: fmt::Debug> fmt::Debug for Handshake<S> {
@@ -90,14 +120,14 @@ impl<S> Handshake<S> {
 impl Handshake<Initial> {
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn with_seed(seed: u64) -> Self {
-		Self::from_rng(Box::new(StdRng::seed_from_u64(seed)))
+		Self::from_rng(Box::new(DeterministicRng::from_u64(seed)))
 	}
 
 	pub(crate) fn from_seed(seed: [u8; 32]) -> Self {
-		Self::from_rng(Box::new(StdRng::from_seed(seed)))
+		Self::from_rng(Box::new(DeterministicRng::from_seed(seed)))
 	}
 
-	fn from_rng(rng: Box<StdRng>) -> Self {
+	fn from_rng(rng: Box<DeterministicRng>) -> Self {
 		Self { rng, state: Initial }
 	}
 

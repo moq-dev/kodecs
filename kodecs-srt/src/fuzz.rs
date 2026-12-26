@@ -675,8 +675,9 @@ fn stranger(port: u8) -> SocketAddr {
 }
 
 /// The fixed source every fuzzed listener and connection draws from, so an input replays.
-pub(crate) fn seeded() -> rand::rngs::StdRng {
-	rand::SeedableRng::seed_from_u64(0)
+pub(crate) fn seeded() -> chacha20::ChaCha12Rng {
+	use rand::SeedableRng;
+	chacha20::ChaCha12Rng::seed_from_u64(0)
 }
 
 pub(crate) fn start() -> Instant {

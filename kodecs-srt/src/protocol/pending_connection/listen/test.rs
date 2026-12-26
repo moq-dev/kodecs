@@ -1,10 +1,10 @@
+use crate::assert_matches;
 use std::{
 	net::{IpAddr, Ipv4Addr},
 	time::Duration,
 };
 
 use crate::rng::test_rng;
-use assert_matches::assert_matches;
 use bytes::Bytes;
 
 use crate::{

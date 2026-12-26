@@ -1,6 +1,6 @@
 use super::*;
+use crate::assert_matches;
 use crate::rng::test_rng;
-use assert_matches::assert_matches;
 
 fn passphrase(text: &str) -> Passphrase {
 	Passphrase::try_from(text.to_string()).unwrap()

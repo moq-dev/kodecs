@@ -225,7 +225,6 @@ mod tests {
 	use super::super::errors::Amf0DeserializationError;
 	use super::super::markers;
 	use super::deserialize;
-	use byteorder::{BigEndian, WriteBytesExt};
 	use std::collections::HashMap;
 	use std::io::{Cursor, Read};
 
@@ -233,17 +232,17 @@ mod tests {
 	fn can_deserialize_emca_array() {
 		let mut vector = vec![];
 		vector.push(markers::ECMA_ARRAY_MARKER);
-		vector.write_u32::<BigEndian>(2).unwrap();
-		vector.write_u16::<BigEndian>(5).unwrap();
+		vector.extend_from_slice(&(2_u32).to_be_bytes());
+		vector.extend_from_slice(&(5_u16).to_be_bytes());
 		vector.extend("test1".as_bytes());
 		vector.push(markers::NUMBER_MARKER);
-		vector.write_f64::<BigEndian>(1.0).unwrap();
-		vector.write_u16::<BigEndian>(5).unwrap();
+		vector.extend_from_slice(&(1.0_f64).to_be_bytes());
+		vector.extend_from_slice(&(5_u16).to_be_bytes());
 		vector.extend("test2".as_bytes());
-		vector.write_u8(markers::STRING_MARKER).unwrap();
-		vector.write_u16::<BigEndian>(6).unwrap();
+		vector.push(markers::STRING_MARKER);
+		vector.extend_from_slice(&(6_u16).to_be_bytes());
 		vector.extend("second".as_bytes());
-		vector.write_u16::<BigEndian>(markers::UTF_8_EMPTY_MARKER).unwrap();
+		vector.extend_from_slice(&(markers::UTF_8_EMPTY_MARKER).to_be_bytes());
 		vector.push(markers::OBJECT_END_MARKER);
 
 		let mut input = Cursor::new(vector);
@@ -267,7 +266,7 @@ mod tests {
 	#[test]
 	fn truncated_string_errors() {
 		let mut vector = vec![markers::STRING_MARKER];
-		vector.write_u16::<BigEndian>(16).unwrap();
+		vector.extend_from_slice(&(16_u16).to_be_bytes());
 		vector.push(b'a');
 
 		assert_eof(deserialize(&mut Cursor::new(vector)));
@@ -277,12 +276,12 @@ mod tests {
 	fn truncated_property_name_errors() {
 		// The name declares one byte more than the rest of the input holds.
 		let mut name = vec![markers::OBJECT_MARKER];
-		name.write_u16::<BigEndian>(17).unwrap();
+		name.extend_from_slice(&(17_u16).to_be_bytes());
 		name.extend("test".as_bytes());
 
 		let mut rest = vec![markers::NUMBER_MARKER];
-		rest.write_f64::<BigEndian>(1.0).unwrap();
-		rest.write_u16::<BigEndian>(markers::UTF_8_EMPTY_MARKER).unwrap();
+		rest.extend_from_slice(&(1.0_f64).to_be_bytes());
+		rest.extend_from_slice(&(markers::UTF_8_EMPTY_MARKER).to_be_bytes());
 		rest.push(markers::OBJECT_END_MARKER);
 
 		// A chained reader returns a short read at the boundary, so a single `read`

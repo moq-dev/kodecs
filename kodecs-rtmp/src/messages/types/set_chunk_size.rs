@@ -1,6 +1,4 @@
-use byteorder::{BigEndian, ReadBytesExt};
-use bytes::Bytes;
-use std::io::Cursor;
+use bytes::{Buf, Bytes};
 
 use crate::messages::RtmpMessage;
 use crate::messages::{MessageDeserializationError, MessageSerializationError};
@@ -16,8 +14,11 @@ pub(crate) fn serialize(size: u32) -> Result<Bytes, MessageSerializationError> {
 }
 
 pub(crate) fn deserialize(data: Bytes) -> Result<RtmpMessage, MessageDeserializationError> {
-	let mut cursor = Cursor::new(data);
-	let size = cursor.read_u32::<BigEndian>()?;
+	let mut cursor = data;
+	if cursor.remaining() < 4 {
+		return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+	}
+	let size = cursor.get_u32();
 
 	if !(1..=MAX_CHUNK_SIZE).contains(&size) {
 		return Err(MessageDeserializationError::InvalidMessageFormat);

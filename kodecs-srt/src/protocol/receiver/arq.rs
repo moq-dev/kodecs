@@ -2,8 +2,6 @@ use std::{ops::Range, time::Duration};
 
 use crate::Instant;
 
-use array_init::from_iter;
-use arraydeque::{ArrayDeque, behavior::Wrapping};
 use bytes::Bytes;
 
 use crate::{
@@ -21,6 +19,41 @@ use crate::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct Ring16<T: Copy + Default> {
+	values: [T; 16],
+	start: usize,
+	len: usize,
+}
+
+impl<T: Copy + Default> Ring16<T> {
+	fn new() -> Self {
+		Self {
+			values: [T::default(); 16],
+			start: 0,
+			len: 0,
+		}
+	}
+
+	fn push_back(&mut self, value: T) {
+		let index = (self.start + self.len) % 16;
+		self.values[index] = value;
+		if self.len == 16 {
+			self.start = (self.start + 1) % 16;
+		} else {
+			self.len += 1;
+		}
+	}
+
+	fn is_full(&self) -> bool {
+		self.len == 16
+	}
+
+	fn iter(&self) -> impl Iterator<Item = &T> {
+		(0..self.len).map(move |offset| &self.values[(self.start + offset) % 16])
+	}
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) struct ArrivalSpeed {
 	/// https://tools.ietf.org/html/draft-gg-udt-03#page-12
 	/// PKT History Window: A circular array that records the arrival time
@@ -28,14 +61,14 @@ pub(super) struct ArrivalSpeed {
 	///
 	/// Instead of arrival time we store packet arrival intervals and data size
 	/// in the PKT History Window.
-	packet_history_window: ArrayDeque<(TimeSpan, u64), 16, Wrapping>,
+	packet_history_window: Ring16<(TimeSpan, u64)>,
 	last_arrival_time: Option<Instant>,
 }
 
 impl ArrivalSpeed {
 	pub(super) fn new() -> Self {
 		Self {
-			packet_history_window: ArrayDeque::new(),
+			packet_history_window: Ring16::new(),
 			last_arrival_time: None,
 		}
 	}
@@ -45,7 +78,7 @@ impl ArrivalSpeed {
 		// intervals (AI) using the values stored in PKT History Window.
 		if let Some(last) = self.last_arrival_time {
 			let interval = TimeSpan::from_interval(last, now);
-			let _ = self.packet_history_window.push_back((interval, size as u64));
+			self.packet_history_window.push_back((interval, size as u64));
 		}
 		self.last_arrival_time = Some(now);
 	}
@@ -58,7 +91,10 @@ impl ArrivalSpeed {
 			return None;
 		}
 
-		let mut window: [_; 16] = from_iter(self.packet_history_window.iter())?;
+		let mut window = [(TimeSpan::ZERO, 0_u64); 16];
+		for (slot, value) in window.iter_mut().zip(self.packet_history_window.iter()) {
+			*slot = *value;
+		}
 
 		// the median AI
 		let ai = window
@@ -68,12 +104,14 @@ impl ArrivalSpeed {
 
 		// In these 16 values, remove those either greater than AI*8 or
 		// less than AI/8.
-		let filtered: ArrayDeque<_, 16> = window
+		let (filtered_len, sum_us, sum_bytes) = window
 			.iter()
 			.filter(|(interval, _)| *interval / 8 < ai && *interval > ai / 8)
-			.collect();
+			.fold((0_u64, 0_i64, 0_u64), |(len, us, bytes), (interval, size)| {
+				(len + 1, us + i64::from(interval.as_micros()), bytes + size)
+			});
 
-		if filtered.len() <= 8 {
+		if filtered_len <= 8 {
 			return None;
 		}
 
@@ -82,13 +120,10 @@ impl ArrivalSpeed {
 		// 1/AI' (number of packets per second). Otherwise, return 0.
 
 		// A driver's clock can stand still or step back, leaving no positive interval to divide.
-		let sum_us = filtered.iter().map(|(dt, _)| i64::from(dt.as_micros())).sum::<i64>();
 		let sum_us = u64::try_from(sum_us).ok().filter(|sum| *sum > 0)?;
 
-		let sum_bytes: u64 = filtered.iter().map(|(_, size)| size).sum();
-
 		// 1e6 / (sum / len) = len * 1e6 / sum
-		let rr_packets = (1_000_000 * filtered.len() as u64) / sum_us;
+		let rr_packets = (1_000_000 * filtered_len) / sum_us;
 
 		// 1e6 / (sum / bytes) = bytes * 1e6 / sum
 		let rr_bytes = sum_bytes.saturating_mul(1_000_000) / sum_us;
@@ -103,7 +138,7 @@ pub(super) struct LinkCapacityEstimate {
 	/// https://tools.ietf.org/html/draft-gg-udt-03#page-12
 	/// Packet Pair Window: A circular array that records the time
 	/// interval between each probing packet pair.
-	packet_pair_window: ArrayDeque<TimeSpan, 16, Wrapping>,
+	packet_pair_window: Ring16<TimeSpan>,
 	/// The timestamp of the probe time
 	/// Used to calculate duration between packets
 	probe_time: Option<Instant>,
@@ -113,7 +148,7 @@ impl LinkCapacityEstimate {
 	pub(super) fn new() -> Self {
 		Self {
 			probe_time: None,
-			packet_pair_window: ArrayDeque::new(),
+			packet_pair_window: Ring16::new(),
 		}
 	}
 
@@ -126,8 +161,10 @@ impl LinkCapacityEstimate {
 		//  Calculate the median value of the last 16 packet pair
 		//  intervals (PI) using the values in Packet Pair Window, and the
 		//  link capacity is 1/PI (number of packets per second).
-		let window = self.packet_pair_window.iter().copied();
-		let mut sorted: [TimeSpan; 16] = from_iter(window)?;
+		let mut sorted = [TimeSpan::ZERO; 16];
+		for (slot, value) in sorted.iter_mut().zip(self.packet_pair_window.iter()) {
+			*slot = *value;
+		}
 		sorted.sort_unstable();
 		// A median pair that arrived together, or out of order, measures no capacity.
 		let median = sorted[7].as_secs_f64();
@@ -140,7 +177,7 @@ impl LinkCapacityEstimate {
 		} else if seq_number % 16 == 1 {
 			if let Some(pt) = self.probe_time {
 				let interval = TimeSpan::from_interval(pt, now);
-				let _ = self.packet_pair_window.push_back(interval);
+				self.packet_pair_window.push_back(interval);
 			}
 			self.probe_time = None
 		}

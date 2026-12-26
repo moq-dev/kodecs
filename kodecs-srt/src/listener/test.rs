@@ -1,4 +1,4 @@
-use assert_matches::assert_matches;
+use crate::assert_matches;
 use proptest::{prelude::*, sample::Index};
 use rand::{SeedableRng, rngs::StdRng};
 

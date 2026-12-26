@@ -1,10 +1,10 @@
 use super::*;
+use crate::assert_matches;
 
 use std::time::Duration;
 
 use crate::Instant;
 
-use assert_matches::assert_matches;
 use bytes::Bytes;
 
 use crate::{

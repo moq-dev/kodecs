@@ -1,7 +1,21 @@
 use super::*;
 use crate::time::RtmpTimestamp;
-use byteorder::{BigEndian, LittleEndian, WriteBytesExt};
 use std::io::{Cursor, Write};
+fn write_u8(cursor: &mut Cursor<Vec<u8>>, value: u8) {
+	cursor.write_all(&[value]).unwrap();
+}
+fn write_u16_be(cursor: &mut Cursor<Vec<u8>>, value: u16) {
+	cursor.write_all(&value.to_be_bytes()).unwrap();
+}
+fn write_u24_be(cursor: &mut Cursor<Vec<u8>>, value: u32) {
+	cursor.write_all(&value.to_be_bytes()[1..]).unwrap();
+}
+fn write_u32_be(cursor: &mut Cursor<Vec<u8>>, value: u32) {
+	cursor.write_all(&value.to_be_bytes()).unwrap();
+}
+fn write_u32_le(cursor: &mut Cursor<Vec<u8>>, value: u32) {
+	cursor.write_all(&value.to_le_bytes()).unwrap();
+}
 
 fn interleaved_messages(b_len: usize, chunk_size: usize) {
 	let a = form_type_0_chunk(6, 100, 11, 9, &[0xa1; 300], chunk_size);
@@ -466,24 +480,24 @@ fn form_type_0_chunk(
 ) -> Vec<u8> {
 	let mut cursor = Cursor::new(Vec::new());
 	if csid < 64 {
-		cursor.write_u8(csid as u8).unwrap();
+		write_u8(&mut cursor, csid as u8);
 	} else if csid < 319 {
-		cursor.write_u8(0_u8).unwrap();
-		cursor.write_u8((csid - 64) as u8).unwrap();
+		write_u8(&mut cursor, 0_u8);
+		write_u8(&mut cursor, (csid - 64) as u8);
 	} else {
-		cursor.write_u8(1_u8).unwrap();
-		cursor.write_u16::<BigEndian>((csid - 64) as u16).unwrap();
+		write_u8(&mut cursor, 1_u8);
+		write_u16_be(&mut cursor, (csid - 64) as u16);
 	}
 
 	let standard_timestamp = if timestamp >= 16777215 { 16777215 } else { timestamp };
-	cursor.write_u24::<BigEndian>(standard_timestamp).unwrap();
-	cursor.write_u24::<BigEndian>(payload.len() as u32).unwrap();
-	cursor.write_u8(type_id).unwrap();
-	cursor.write_u32::<LittleEndian>(message_stream_id).unwrap();
+	write_u24_be(&mut cursor, standard_timestamp);
+	write_u24_be(&mut cursor, payload.len() as u32);
+	write_u8(&mut cursor, type_id);
+	write_u32_le(&mut cursor, message_stream_id);
 
 	let mut option_extended_timestamp = None;
 	if timestamp > 16777215 {
-		cursor.write_u32::<BigEndian>(timestamp).unwrap();
+		write_u32_be(&mut cursor, timestamp);
 		option_extended_timestamp = Some(timestamp);
 	}
 
@@ -510,22 +524,22 @@ fn form_type_0_chunk(
 fn form_type_1_chunk(csid: u32, delta: u32, type_id: u8, payload: &[u8]) -> Vec<u8> {
 	let mut cursor = Cursor::new(Vec::new());
 	if csid < 64 {
-		cursor.write_u8((csid as u8) | 0b01000000).unwrap();
+		write_u8(&mut cursor, (csid as u8) | 0b01000000);
 	} else if csid < 319 {
-		cursor.write_u8(0b01000000).unwrap();
-		cursor.write_u8((csid - 64) as u8).unwrap();
+		write_u8(&mut cursor, 0b01000000);
+		write_u8(&mut cursor, (csid - 64) as u8);
 	} else {
-		cursor.write_u8(1_u8 | 0b01000000).unwrap();
-		cursor.write_u16::<BigEndian>((csid - 64) as u16).unwrap();
+		write_u8(&mut cursor, 1_u8 | 0b01000000);
+		write_u16_be(&mut cursor, (csid - 64) as u16);
 	}
 
 	let standard_timestamp = if delta >= 16777215 { 16777215 } else { delta };
-	cursor.write_u24::<BigEndian>(standard_timestamp).unwrap();
-	cursor.write_u24::<BigEndian>(payload.len() as u32).unwrap();
-	cursor.write_u8(type_id).unwrap();
+	write_u24_be(&mut cursor, standard_timestamp);
+	write_u24_be(&mut cursor, payload.len() as u32);
+	write_u8(&mut cursor, type_id);
 
 	if delta > 16777215 {
-		cursor.write_u32::<BigEndian>(delta).unwrap();
+		write_u32_be(&mut cursor, delta);
 	}
 
 	cursor.write_all(payload).unwrap();
@@ -536,20 +550,20 @@ fn form_type_1_chunk(csid: u32, delta: u32, type_id: u8, payload: &[u8]) -> Vec<
 fn form_type_2_chunk(csid: u32, delta: u32, payload: &[u8]) -> Vec<u8> {
 	let mut cursor = Cursor::new(Vec::new());
 	if csid < 64 {
-		cursor.write_u8((csid as u8) | 0b10000000).unwrap();
+		write_u8(&mut cursor, (csid as u8) | 0b10000000);
 	} else if csid < 319 {
-		cursor.write_u8(0b10000000).unwrap();
-		cursor.write_u8((csid - 64) as u8).unwrap();
+		write_u8(&mut cursor, 0b10000000);
+		write_u8(&mut cursor, (csid - 64) as u8);
 	} else {
-		cursor.write_u8(1_u8 | 0b10000000).unwrap();
-		cursor.write_u16::<BigEndian>((csid - 64) as u16).unwrap();
+		write_u8(&mut cursor, 1_u8 | 0b10000000);
+		write_u16_be(&mut cursor, (csid - 64) as u16);
 	}
 
 	let standard_timestamp = if delta >= 16777215 { 16777215 } else { delta };
-	cursor.write_u24::<BigEndian>(standard_timestamp).unwrap();
+	write_u24_be(&mut cursor, standard_timestamp);
 
 	if delta > 16777215 {
-		cursor.write_u32::<BigEndian>(delta).unwrap();
+		write_u32_be(&mut cursor, delta);
 	}
 
 	cursor.write_all(payload).unwrap();
@@ -565,13 +579,13 @@ fn form_type_3_chunk(
 ) -> Vec<u8> {
 	let mut cursor = Cursor::new(Vec::new());
 	if csid < 64 {
-		cursor.write_u8((csid as u8) | 0b11000000).unwrap();
+		write_u8(&mut cursor, (csid as u8) | 0b11000000);
 	} else if csid < 319 {
-		cursor.write_u8(0b11000000).unwrap();
-		cursor.write_u8((csid - 64) as u8).unwrap();
+		write_u8(&mut cursor, 0b11000000);
+		write_u8(&mut cursor, (csid - 64) as u8);
 	} else {
-		cursor.write_u8(1_u8 | 0b11000000).unwrap();
-		cursor.write_u16::<BigEndian>((csid - 64) as u16).unwrap();
+		write_u8(&mut cursor, 1_u8 | 0b11000000);
+		write_u16_be(&mut cursor, (csid - 64) as u16);
 	}
 
 	if let Some(extended_timestamp) = option_extended_timestamp {
@@ -579,7 +593,7 @@ fn form_type_3_chunk(
 			extended_timestamp >= MAX_INITIAL_TIMESTAMP,
 			"timestamp was less than 0xffffff"
 		);
-		cursor.write_u32::<BigEndian>(extended_timestamp).unwrap();
+		write_u32_be(&mut cursor, extended_timestamp);
 	}
 
 	// If the payload is over max_chunk_length, assume we want to form a split message

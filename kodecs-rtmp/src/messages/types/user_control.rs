@@ -1,6 +1,4 @@
-use byteorder::{BigEndian, ReadBytesExt};
-use bytes::{BufMut, Bytes, BytesMut};
-use std::io::Cursor;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::messages::{MessageDeserializationError, RtmpMessage, UserControlEvent};
 use crate::time::RtmpTimestamp;
@@ -33,30 +31,41 @@ fn write_event(data: &mut BytesMut, event_id: u16, value: u32) {
 }
 
 pub(crate) fn deserialize(data: Bytes) -> Result<RtmpMessage, MessageDeserializationError> {
-	let mut cursor = Cursor::new(data);
-	let event = match cursor.read_u16::<BigEndian>()? {
-		0 => UserControlEvent::StreamBegin(cursor.read_u32::<BigEndian>()?),
-		1 => UserControlEvent::StreamEof(cursor.read_u32::<BigEndian>()?),
-		2 => UserControlEvent::StreamDry(cursor.read_u32::<BigEndian>()?),
+	let original = data.clone();
+	let mut cursor = data;
+	if cursor.remaining() < 2 {
+		return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+	}
+	let event = match cursor.get_u16() {
+		0 => UserControlEvent::StreamBegin(read_u32(&mut cursor)?),
+		1 => UserControlEvent::StreamEof(read_u32(&mut cursor)?),
+		2 => UserControlEvent::StreamDry(read_u32(&mut cursor)?),
 		3 => UserControlEvent::SetBufferLength {
-			stream_id: cursor.read_u32::<BigEndian>()?,
-			buffer_length: cursor.read_u32::<BigEndian>()?,
+			stream_id: read_u32(&mut cursor)?,
+			buffer_length: read_u32(&mut cursor)?,
 		},
-		4 => UserControlEvent::StreamIsRecorded(cursor.read_u32::<BigEndian>()?),
-		6 => UserControlEvent::PingRequest(RtmpTimestamp::new(cursor.read_u32::<BigEndian>()?)),
-		7 => UserControlEvent::PingResponse(RtmpTimestamp::new(cursor.read_u32::<BigEndian>()?)),
-		31 => UserControlEvent::BufferEmpty(cursor.read_u32::<BigEndian>()?),
-		32 => UserControlEvent::BufferReady(cursor.read_u32::<BigEndian>()?),
+		4 => UserControlEvent::StreamIsRecorded(read_u32(&mut cursor)?),
+		6 => UserControlEvent::PingRequest(RtmpTimestamp::new(read_u32(&mut cursor)?)),
+		7 => UserControlEvent::PingResponse(RtmpTimestamp::new(read_u32(&mut cursor)?)),
+		31 => UserControlEvent::BufferEmpty(read_u32(&mut cursor)?),
+		32 => UserControlEvent::BufferReady(read_u32(&mut cursor)?),
 		// Servers send events this enum doesn't list, such as 26, FMS's SWF verification request. An
 		// unknown message type doesn't end the connection, so neither does an unknown event.
 		_ => {
 			return Ok(RtmpMessage::Unknown {
 				type_id: 4,
-				data: cursor.into_inner(),
+				data: original,
 			});
 		}
 	};
 	Ok(RtmpMessage::UserControl(event))
+}
+
+fn read_u32(data: &mut Bytes) -> std::io::Result<u32> {
+	if data.remaining() < 4 {
+		return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+	}
+	Ok(data.get_u32())
 }
 
 #[cfg(test)]

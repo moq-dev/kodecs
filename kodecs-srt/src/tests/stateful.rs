@@ -6,9 +6,9 @@
 
 use std::{ops::RangeInclusive, time::Duration};
 
+use super::simulator::Normal;
 use bytes::Bytes;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use rand_distr::Normal;
 
 use super::{
 	peer::transmit,

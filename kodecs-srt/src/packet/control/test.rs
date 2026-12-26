@@ -177,7 +177,7 @@ fn drop_request_ser_des_test() {
 fn raw_srt_packet_test() {
 	// this was taken from wireshark on a packet from stransmit that crashed
 	// it is a SRT reject message
-	let packet_data = hex::decode("FFFF000000000000000189702BFFEFF2000103010000001E00000078").unwrap();
+	let packet_data = crate::decode_hex("FFFF000000000000000189702BFFEFF2000103010000001E00000078").unwrap();
 
 	let packet = ControlPacket::parse(&mut Cursor::new(packet_data), false).unwrap();
 
@@ -193,7 +193,7 @@ fn raw_srt_packet_test() {
 
 #[test]
 fn raw_handshake_ipv6() {
-	let packet_data = hex::decode("8000000000000000000002b00000000000000004000000023c3b0296000005dc00002000000000010669ead20000000000000000000000000000000001000000").unwrap();
+	let packet_data = crate::decode_hex("8000000000000000000002b00000000000000004000000023c3b0296000005dc00002000000000010669ead20000000000000000000000000000000001000000").unwrap();
 	let packet = ControlPacket::parse(&mut Cursor::new(&packet_data[..]), true).unwrap();
 
 	let r = ControlPacket {
@@ -223,7 +223,7 @@ fn raw_handshake_ipv6() {
 #[test]
 fn raw_handshake_srt() {
 	// this is a example HSv5 conclusion packet from the reference implementation
-	let packet_data = hex::decode("8000000000000000000F9EC400000000000000050000000144BEA60D000005DC00002000FFFFFFFF3D6936B6E3E405DD0100007F00000000000000000000000000010003000103010000002F00780000").unwrap();
+	let packet_data = crate::decode_hex("8000000000000000000F9EC400000000000000050000000144BEA60D000005DC00002000FFFFFFFF3D6936B6E3E405DD0100007F00000000000000000000000000010003000103010000002F00780000").unwrap();
 	let packet = ControlPacket::parse(&mut Cursor::new(&packet_data[..]), false).unwrap();
 	assert_eq!(
 		packet,
@@ -269,7 +269,7 @@ fn raw_handshake_srt() {
 fn raw_handshake_sid() {
 	// this is an example HSv5 conclusion packet from the reference implementation that has a
 	// stream id.
-	let packet_data = hex::decode("800000000000000000000b1400000000000000050000000563444b2e000005dc00002000ffffffff37eb0ee52154fbd60100007f0000000000000000000000000001000300010401000000bf0014001400050003646362616867666500006a69").unwrap();
+	let packet_data = crate::decode_hex("800000000000000000000b1400000000000000050000000563444b2e000005dc00002000ffffffff37eb0ee52154fbd60100007f0000000000000000000000000001000300010401000000bf0014001400050003646362616867666500006a69").unwrap();
 	let packet = ControlPacket::parse(&mut Cursor::new(&packet_data[..]), false).unwrap();
 	assert_eq!(
 		packet,
@@ -316,7 +316,7 @@ fn raw_handshake_sid() {
 #[test]
 fn raw_handshake_crypto() {
 	// this is an example HSv5 conclusion packet from the reference implementation that has crypto data embedded.
-	let packet_data = hex::decode("800000000000000000175E8A0000000000000005000000036FEFB8D8000005DC00002000FFFFFFFF35E790ED5D16CCEA0100007F00000000000000000000000000010003000103010000002F01F401F40003000E122029010000000002000200000004049D75B0AC924C6E4C9EC40FEB4FE973DB1D215D426C18A2871EBF77E2646D9BAB15DBD7689AEF60EC").unwrap();
+	let packet_data = crate::decode_hex("800000000000000000175E8A0000000000000005000000036FEFB8D8000005DC00002000FFFFFFFF35E790ED5D16CCEA0100007F00000000000000000000000000010003000103010000002F01F401F40003000E122029010000000002000200000004049D75B0AC924C6E4C9EC40FEB4FE973DB1D215D426C18A2871EBF77E2646D9BAB15DBD7689AEF60EC").unwrap();
 	let packet = ControlPacket::parse(&mut Cursor::new(&packet_data[..]), false).unwrap();
 
 	assert_eq!(
@@ -350,8 +350,8 @@ fn raw_handshake_crypto() {
 						keki: 0,
 						cipher: CipherType::Ctr,
 						auth: Auth::None,
-						salt: hex::decode("9D75B0AC924C6E4C9EC40FEB4FE973DB").unwrap(),
-						wrapped_keys: hex::decode("1D215D426C18A2871EBF77E2646D9BAB15DBD7689AEF60EC").unwrap()
+						salt: crate::decode_hex("9D75B0AC924C6E4C9EC40FEB4FE973DB").unwrap(),
+						wrapped_keys: crate::decode_hex("1D215D426C18A2871EBF77E2646D9BAB15DBD7689AEF60EC").unwrap()
 					}))),
 					sid: None,
 					unsupported: None,
@@ -368,7 +368,7 @@ fn raw_handshake_crypto() {
 
 #[test]
 fn raw_handshake_crypto_pt2() {
-	let packet_data = hex::decode("8000000000000000000000000C110D94000000050000000374B7526E000005DC00002000FFFFFFFF18C1CED1F3819B720100007F00000000000000000000000000020003000103010000003F03E803E80004000E12202901000000000200020000000404D3B3D84BE1188A4EBDA4DA16EA65D522D82DE544E1BE06B6ED8128BF15AA4E18EC50EAA95546B101").unwrap();
+	let packet_data = crate::decode_hex("8000000000000000000000000C110D94000000050000000374B7526E000005DC00002000FFFFFFFF18C1CED1F3819B720100007F00000000000000000000000000020003000103010000003F03E803E80004000E12202901000000000200020000000404D3B3D84BE1188A4EBDA4DA16EA65D522D82DE544E1BE06B6ED8128BF15AA4E18EC50EAA95546B101").unwrap();
 	let _packet = ControlPacket::parse(&mut Cursor::new(&packet_data[..]), false).unwrap();
 	dbg!(&_packet);
 }
@@ -376,7 +376,7 @@ fn raw_handshake_crypto_pt2() {
 #[test]
 fn short_ack() {
 	// this is a packet received from the reference implementation that crashed the parser
-	let packet_data = hex::decode("800200000000000e000246e5d96d5e1a389c24780000452900007bb000001fa9").unwrap();
+	let packet_data = crate::decode_hex("800200000000000e000246e5d96d5e1a389c24780000452900007bb000001fa9").unwrap();
 
 	let _cp = ControlPacket::parse(&mut Cursor::new(packet_data), false).unwrap();
 }
@@ -392,7 +392,7 @@ fn test_reject_reason_deser_ser() {
 #[test]
 fn test_unordered_hs_extensions() {
 	//Taken from Wireshark dump of FFMPEG connection handshake
-	let packet_data = hex::decode(concat!(
+	let packet_data = crate::decode_hex(concat!(
 		"80000000000000000000dea800000000",
 		"000000050004000751dca3b8000005b8",
 		"00002000ffffffff025c84b8da7ee4e7",
@@ -439,8 +439,8 @@ fn test_unordered_hs_extensions() {
 					keki: 0,
 					cipher: CipherType::Ctr,
 					auth: Auth::None,
-					salt: hex::decode("437937d8c23ce2090754c5a7a9e608c1").unwrap(),
-					wrapped_keys: hex::decode(
+					salt: crate::decode_hex("437937d8c23ce2090754c5a7a9e608c1").unwrap(),
+					wrapped_keys: crate::decode_hex(
 						"4631aef7ac0b8a46b77b8c0b97d4061e565dcb86e4c5cc3701e1f992a5b2de3651c937c94f3333a6",
 					)
 					.unwrap(),
@@ -459,7 +459,7 @@ fn test_unordered_hs_extensions() {
 #[test]
 fn unknown_extensions_are_skipped_as_libsrt_does() {
 	let conclusion = |extensions: &[u8]| {
-		let mut bytes = hex::decode(concat!(
+		let mut bytes = crate::decode_hex(concat!(
 			"80000000000000000000000000000000",
 			"000000050000000400000001000005dc",
 			"00002000ffffffff0000000100000000",

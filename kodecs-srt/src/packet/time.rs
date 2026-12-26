@@ -17,6 +17,12 @@ pub(crate) struct TimeStamp(Wrapping<u32>);
 #[derive(Copy, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
 pub(crate) struct TimeSpan(i32);
 
+impl Default for TimeSpan {
+	fn default() -> Self {
+		Self::ZERO
+	}
+}
+
 impl TimeSpan {
 	#[cfg(test)]
 	pub(crate) const MAX: TimeSpan = TimeSpan::from_micros(i32::MAX);

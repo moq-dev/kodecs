@@ -1,5 +1,4 @@
-use assert_matches::assert_matches;
-
+use crate::assert_matches;
 use Action::{ReleaseData, SendPacket, WaitForData};
 use ControlTypes::*;
 use Packet::*;

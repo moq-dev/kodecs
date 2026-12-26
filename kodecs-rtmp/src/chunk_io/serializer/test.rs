@@ -1,9 +1,28 @@
 use super::*;
 use crate::chunk_io::ChunkDeserializer;
 use crate::time::RtmpTimestamp;
-use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
 use bytes::Bytes;
 use std::io::{Cursor, Read};
+fn read_exact<const N: usize>(cursor: &mut Cursor<Vec<u8>>) -> [u8; N] {
+	let mut bytes = [0; N];
+	cursor.read_exact(&mut bytes).unwrap();
+	bytes
+}
+fn read_u8(cursor: &mut Cursor<Vec<u8>>) -> u8 {
+	read_exact::<1>(cursor)[0]
+}
+fn read_u24_be(cursor: &mut Cursor<Vec<u8>>) -> u32 {
+	{
+		let b = read_exact::<3>(cursor);
+		u32::from_be_bytes([0, b[0], b[1], b[2]])
+	}
+}
+fn read_u32_be(cursor: &mut Cursor<Vec<u8>>) -> u32 {
+	u32::from_be_bytes(read_exact(cursor))
+}
+fn read_u32_le(cursor: &mut Cursor<Vec<u8>>) -> u32 {
+	u32::from_le_bytes(read_exact(cursor))
+}
 
 #[test]
 fn round_trip_preserves_every_message_at_chunk_boundaries() {
@@ -150,25 +169,17 @@ fn message_split_extended_timestamp() {
 	let packet = serializer.serialize(&message1, false).unwrap();
 
 	let mut cursor = Cursor::new(packet);
-	assert_eq!(cursor.read_u8().unwrap(), 6, "Unexpected csid value");
+	assert_eq!(read_u8(&mut cursor), 6, "Unexpected csid value");
 	assert_eq!(
-		cursor.read_u24::<BigEndian>().unwrap(),
+		read_u24_be(&mut cursor),
 		MAX_INITIAL_TIMESTAMP,
 		"Unexpected timestamp value"
 	);
+	assert_eq!(read_u24_be(&mut cursor), 100, "Unexpected message length value");
+	assert_eq!(read_u8(&mut cursor), 50, "Unexpected type id");
+	assert_eq!(read_u32_le(&mut cursor), 12, "Unexpected message stream id");
 	assert_eq!(
-		cursor.read_u24::<BigEndian>().unwrap(),
-		100,
-		"Unexpected message length value"
-	);
-	assert_eq!(cursor.read_u8().unwrap(), 50, "Unexpected type id");
-	assert_eq!(
-		cursor.read_u32::<LittleEndian>().unwrap(),
-		12,
-		"Unexpected message stream id"
-	);
-	assert_eq!(
-		cursor.read_u32::<BigEndian>().unwrap(),
+		read_u32_be(&mut cursor),
 		timestamp_value,
 		"Unexpected extended timestamp value"
 	);
@@ -182,9 +193,9 @@ fn message_split_extended_timestamp() {
 		"Unexpected payload contents"
 	);
 
-	assert_eq!(cursor.read_u8().unwrap(), 6 | 0b11000000, "Unexpected 2nd csid value");
+	assert_eq!(read_u8(&mut cursor), 6 | 0b11000000, "Unexpected 2nd csid value");
 	assert_eq!(
-		cursor.read_u32::<BigEndian>().unwrap(),
+		read_u32_be(&mut cursor),
 		timestamp_value,
 		"Unexpected extended timestamp value on second chunk"
 	);

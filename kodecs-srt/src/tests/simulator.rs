@@ -3,8 +3,7 @@
 use std::{cmp::Reverse, collections::BinaryHeap, net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
-use rand::{RngExt, SeedableRng, distr::Distribution, rngs::StdRng};
-use rand_distr::Normal;
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 use super::peer::{parse, transmit};
 use crate::{
@@ -18,6 +17,29 @@ use crate::{
 
 pub(super) const SENDER: ([u8; 4], u16) = ([127, 0, 0, 1], 2000);
 pub(super) const RECEIVER: ([u8; 4], u16) = ([127, 0, 0, 1], 2001);
+
+#[derive(Clone, Copy)]
+pub(super) struct Normal<T> {
+	mean: T,
+	std_dev: T,
+}
+
+impl Normal<f64> {
+	pub(super) fn new(mean: f64, std_dev: f64) -> Option<Self> {
+		(std_dev >= 0.0).then_some(Self { mean, std_dev })
+	}
+	pub(super) fn mean(self) -> f64 {
+		self.mean
+	}
+	pub(super) fn sample(self, rng: &mut StdRng) -> f64 {
+		if self.std_dev == 0.0 {
+			return self.mean;
+		}
+		let u1 = rng.random::<f64>().max(f64::MIN_POSITIVE);
+		let u2 = rng.random::<f64>();
+		self.mean + self.std_dev * (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+	}
+}
 
 /// The largest datagram, IP and UDP headers included, any packet may take: libsrt's default
 /// and largest MSS.

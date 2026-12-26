@@ -22,14 +22,13 @@ categories = ["multimedia", "network-programming", "parser-implementations"]
 fuzz = []
 
 [dependencies]
-byteorder = "1"
 bytes = "1.10"
-rand = "0.10.1"
 thiserror = "2"
 
 [dev-dependencies]
 klaw = "0.7"
-proptest = "1.12.0"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+rand = "0.10.1"
 # Must speak the wire protocol of the swole CLI flake.nix pins.
 swole = "0.3.0"
 

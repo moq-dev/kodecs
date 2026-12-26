@@ -1,7 +1,7 @@
+use crate::assert_matches;
 use std::time::Duration;
 
 use crate::rng::test_rng;
-use assert_matches::assert_matches;
 use rand::SeedableRng;
 
 use crate::{

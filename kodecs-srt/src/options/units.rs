@@ -1,11 +1,30 @@
-use std::{ops::Div, time::Duration};
+use std::{
+	fmt,
+	ops::{Add, Deref, Div, Mul, Sub},
+	time::Duration,
+};
 
-use derive_more::{Add, Deref, Display, Into, Mul, Sub};
+macro_rules! unit {
+	($name:ident, $suffix:literal $(, $op:ident => $trait:ident)*) => {
+		#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+		pub(crate) struct $name(pub(crate) u64);
 
-/// Amount of data in bytes.
-#[derive(Debug, Deref, Display, Into, Mul, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-#[display("{_0} bytes")]
-pub(crate) struct ByteCount(pub(crate) u64);
+		impl Deref for $name {
+			type Target = u64;
+			fn deref(&self) -> &Self::Target { &self.0 }
+		}
+		impl From<$name> for u64 { fn from(value: $name) -> Self { value.0 } }
+		impl fmt::Display for $name {
+			fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{} {}", self.0, $suffix) }
+		}
+		$(impl $trait for $name {
+			type Output = Self;
+			fn $op(self, rhs: Self) -> Self { Self(self.0.$op(rhs.0)) }
+		})*
+	};
+}
+
+unit!(ByteCount, "bytes", mul => Mul);
 
 impl From<ByteCount> for usize {
 	fn from(value: ByteCount) -> Self {
@@ -13,10 +32,7 @@ impl From<ByteCount> for usize {
 	}
 }
 
-/// Size of one packet in bytes.
-#[derive(Debug, Deref, Display, Into, Add, Sub, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-#[display("{_0} bytes")]
-pub(crate) struct PacketSize(pub(crate) u64);
+unit!(PacketSize, "bytes", add => Add, sub => Sub);
 
 impl From<PacketSize> for usize {
 	fn from(value: PacketSize) -> Self {
@@ -24,10 +40,7 @@ impl From<PacketSize> for usize {
 	}
 }
 
-/// Number of packets.
-#[derive(Debug, Deref, Display, Into, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-#[display("{_0} packets")]
-pub(crate) struct PacketCount(pub(crate) u64);
+unit!(PacketCount, "packets");
 
 impl From<PacketCount> for usize {
 	fn from(value: PacketCount) -> Self {
@@ -35,15 +48,9 @@ impl From<PacketCount> for usize {
 	}
 }
 
-/// Throughput in bytes per second.
-#[derive(Debug, Deref, Display, Into, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-#[display("{_0} bytes/s")]
-pub(crate) struct DataRate(pub(crate) u64);
+unit!(DataRate, "bytes/s");
 
-/// Throughput in packets per second.
-#[derive(Debug, Deref, Display, Into, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
-#[display("{_0} packets/s")]
-pub(crate) struct PacketRate(pub(crate) u64);
+unit!(PacketRate, "packets/s");
 
 impl Div<PacketRate> for DataRate {
 	type Output = PacketSize;
