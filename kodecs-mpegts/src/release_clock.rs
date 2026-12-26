@@ -372,7 +372,7 @@ impl<T> Clock<T> {
 			payload
 		};
 		if self.pending_bytes + payload.len() as u64 > STAGING_BYTES_MAX as u64 {
-			return Err(unsupported!("too much MPEG-TS data between PCR samples"));
+			return Err(crate::Error::Limit(crate::error::LimitKind::ReleaseClockBuffer));
 		}
 		self.pending_bytes += payload.len() as u64;
 		self.pending.push_back((

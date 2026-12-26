@@ -1,4 +1,5 @@
 use super::*;
+use crate::Unsupported;
 use crate::amf0;
 use crate::chunk_io::ChunkSerializer;
 use crate::drive::server::{Answer, Seen, drive};
@@ -855,7 +856,10 @@ fn only_an_undecodable_command_ends_the_publish() {
 			data: DATE.to_vec(),
 		};
 		publisher.io().read(&Client::default().encode(&raw)).unwrap();
-		assert!(matches!(publisher.poll_message(NOW), Err(Error::Malformed(_))));
+		assert!(matches!(
+			publisher.poll_message(NOW),
+			Err(Error::Unsupported(Unsupported::Amf0Marker(0x0b)))
+		));
 	}
 }
 

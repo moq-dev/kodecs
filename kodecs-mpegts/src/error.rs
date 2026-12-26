@@ -32,6 +32,20 @@ pub enum Error {
 	PacketSize(usize),
 	/// Input did not contain whole packets aligned on sync bytes.
 	InvalidObject,
+
+	/// Video timing could not parse an elementary-stream unit needed to derive a timestamp.
+	VideoTiming {
+		/// The part of the elementary stream that failed.
+		kind: VideoTimingKind,
+		/// The parser's detail, retained for diagnostics.
+		detail: String,
+	},
+
+	/// A video access unit has no timestamp anchor from which to derive its presentation time.
+	MissingTimestampAnchor,
+
+	/// A bounded MPEG-TS staging resource was exhausted.
+	Limit(LimitKind),
 }
 
 impl std::fmt::Display for Error {
@@ -52,11 +66,66 @@ impl std::fmt::Display for Error {
 			Self::MissingClock { when } => write!(f, "{when} without a declared PCR PID or a PMT naming one"),
 			Self::PacketSize(size) => write!(f, "transport stream uses {size}-byte packets, expected 188"),
 			Self::InvalidObject => f.write_str("expected whole 188-byte packets starting with sync bytes"),
+			Self::VideoTiming { kind, detail } => write!(f, "video timing {kind}: {detail}"),
+			Self::MissingTimestampAnchor => f.write_str("TS video access unit has no timestamp anchor"),
+			Self::Limit(kind) => write!(f, "MPEG-TS limit exceeded: {kind}"),
 		}
 	}
 }
 
 impl std::error::Error for Error {}
+
+/// The part of an elementary stream that failed while MPEG-TS timing was being derived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VideoTimingKind {
+	/// A sequence or picture parameter set could not be parsed or retained.
+	ParameterSet,
+	/// A slice header or Annex B split failed, picture-order counting overflowed, or the first
+	/// picture-bearing slice was missing.
+	SliceHeader,
+	/// No picture-bearing slice was present in the access unit.
+	MissingPicture,
+	/// The stream uses a multilayer timing feature this crate does not support.
+	UnsupportedMultilayer,
+}
+
+impl std::fmt::Display for VideoTimingKind {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(match self {
+			Self::ParameterSet => "parameter set",
+			Self::SliceHeader => "slice header",
+			Self::MissingPicture => "missing picture",
+			Self::UnsupportedMultilayer => "unsupported multilayer timing",
+		})
+	}
+}
+
+impl std::error::Error for VideoTimingKind {}
+
+/// A bounded MPEG-TS resource that rejected more input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LimitKind {
+	/// Bytes staged between PCR samples exceeded the release-clock budget.
+	ReleaseClockBuffer,
+	/// Bytes retained while waiting for a PES boundary or timestamp exceeded the program budget.
+	StagedBytes,
+	/// Retained packets, sections, or timestamp owners exceeded the program budget.
+	StagedUnits,
+}
+
+impl std::fmt::Display for LimitKind {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(match self {
+			Self::ReleaseClockBuffer => "too much data between PCR samples",
+			Self::StagedBytes => "too many staged bytes",
+			Self::StagedUnits => "too many staged units",
+		})
+	}
+}
+
+impl std::error::Error for LimitKind {}
 
 /// A result whose failure is a TS [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -4,12 +4,26 @@ fn section_retention_budget_counts_units_and_rolls_back_failed_reservations() {
 	let staging = std::sync::Arc::<super::Staging>::default();
 	let mut held = super::Retained::new(staging.clone());
 	held.grow(10, super::STAGING_UNITS_MAX).unwrap();
-	assert!(held.grow(100, 1).is_err());
+	assert!(matches!(
+		held.grow(100, 1),
+		Err(crate::Error::Limit(crate::LimitKind::StagedUnits))
+	));
 	assert_eq!(staging.bytes.load(super::Ordering::Relaxed), 10);
 	assert_eq!(staging.units.load(super::Ordering::Relaxed), super::STAGING_UNITS_MAX);
 	held.clear();
 	assert_eq!(staging.bytes.load(super::Ordering::Relaxed), 0);
 	assert_eq!(staging.units.load(super::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn staging_byte_limit_is_matchable() {
+	let staging = std::sync::Arc::<super::Staging>::default();
+	let mut held = super::Retained::new(staging);
+	held.grow(super::STAGING_BYTES_MAX, 0).unwrap();
+	assert!(matches!(
+		held.grow(1, 0),
+		Err(crate::Error::Limit(crate::LimitKind::StagedBytes))
+	));
 }
 
 #[test]

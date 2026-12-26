@@ -13,9 +13,17 @@ pub enum Error {
 	#[error("the peer does not speak RTMP version 3")]
 	Version,
 
-	/// The peer sent bytes that are not valid RTMP, or that exceed a decoding limit.
+	/// The peer sent bytes that are not valid RTMP, including an AMF0 value that is truncated or corrupt.
 	#[error("malformed RTMP from the peer: {0}")]
 	Malformed(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+	/// The peer used a valid RTMP feature this crate does not support.
+	#[error("unsupported RTMP feature: {0}")]
+	Unsupported(Unsupported),
+
+	/// The connection exhausted a bounded RTMP resource.
+	#[error("RTMP limit exceeded: {0}")]
+	Limit(Limit),
 
 	/// The client sent `connect` without an application name.
 	#[error("the client's connect named no application")]
@@ -72,15 +80,61 @@ pub enum Error {
 	Unsent,
 }
 
+/// An RTMP feature a peer used that this crate does not support.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Unsupported {
+	/// An AMF0 value of a type this crate does not decode, by its marker byte.
+	#[error("AMF0 marker 0x{0:02x}")]
+	Amf0Marker(u8),
+}
+
+/// A bounded RTMP resource that rejected more peer input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Limit {
+	/// The peer opened more than the connection's retained chunk-stream headers.
+	#[error("chunk streams")]
+	ChunkStreams,
+	/// The peer reserved more incomplete message payload than the connection allows.
+	#[error("incomplete messages")]
+	IncompleteMessages,
+	/// The peer sent more undecoded input than the connection buffers.
+	#[error("undecoded input")]
+	UndecodedInput,
+	/// AMF0 values nested deeper than the decoder allows.
+	#[error("AMF0 nesting depth")]
+	Amf0Depth,
+	/// Replies queued for the peer exceeded the connection's reply budget.
+	#[error("pending replies")]
+	PendingReplies,
+}
+
 impl From<ChunkDeserializationError> for Error {
 	fn from(error: ChunkDeserializationError) -> Self {
-		Self::Malformed(error.into())
+		let limit = match error {
+			ChunkDeserializationError::ChunkStreamLimit => Some(Limit::ChunkStreams),
+			ChunkDeserializationError::AssemblyLimit => Some(Limit::IncompleteMessages),
+			ChunkDeserializationError::InputLimit => Some(Limit::UndecodedInput),
+			_ => None,
+		};
+		limit.map_or_else(|| Self::Malformed(error.into()), Self::Limit)
 	}
 }
 
 impl From<MessageDeserializationError> for Error {
 	fn from(error: MessageDeserializationError) -> Self {
-		Self::Malformed(error.into())
+		match error {
+			MessageDeserializationError::Amf0DeserializationError(
+				crate::amf0::Amf0DeserializationError::UnknownMarker {
+					marker: marker @ (0x04 | 0x07 | 0x0b..=0x11),
+				},
+			) => Self::Unsupported(Unsupported::Amf0Marker(marker)),
+			MessageDeserializationError::Amf0DeserializationError(
+				crate::amf0::Amf0DeserializationError::MaxDepthExceeded,
+			) => Self::Limit(Limit::Amf0Depth),
+			error => Self::Malformed(error.into()),
+		}
 	}
 }
 
@@ -102,3 +156,6 @@ impl From<MessageSerializationError> for Error {
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;

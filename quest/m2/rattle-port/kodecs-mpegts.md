@@ -39,7 +39,7 @@ Implementation:
    - Consume graduated `kodecs-h265` (and `kodecs-h264` once graduated or via
      the thin Rust shell) cleanly in `video` timing without leaking internal
      codec error types into `kodecs_mpegts::Error` (preserving any additive
-     variants from [ingest-error-taxonomy.md](/quest/m2/ingest-error-taxonomy.md)).
+     variants from [ingest-error-taxonomy.md](https://github.com/moq-dev/kodecs/pull/618)).
 2. **Thin Rust shell & dependency cleanup**:
    - Keep `std::time::Instant` (`demux::Arrival`), `bytes::Bytes`, `tracing`,
      and public Rust API ergonomics in thin Rust shell modules guarded with
@@ -68,4 +68,4 @@ Implementation:
 ## Related
 
 - [#544](https://github.com/moq-dev/kodecs/issues/544) - earlier closed proposal superseded by the Rattle-first policy
-- [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](/quest/m2/ingest-error-taxonomy.md) - preserve additive structured error variants if landed first
+- [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](https://github.com/moq-dev/kodecs/pull/618) - preserve additive structured error variants if landed first

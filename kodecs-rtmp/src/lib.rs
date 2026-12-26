@@ -79,7 +79,7 @@ mod publish_mode;
 
 pub use capabilities::FourCcSupport;
 pub use client::Client;
-pub use error::Error;
+pub use error::{Error, Limit, Unsupported};
 pub use io::Io;
 pub use publish_mode::PublishMode;
 pub use server::Server;

@@ -43,7 +43,7 @@ Implementation:
      `connect`-description bounds from
      [rtmp-adversarial-bounds.md](/quest/m1/rtmp-adversarial-bounds.md) (as well
      as any additive error taxonomy from
-     [ingest-error-taxonomy.md](/quest/m2/ingest-error-taxonomy.md)) directly in
+     [ingest-error-taxonomy.md](https://github.com/moq-dev/kodecs/pull/618)) directly in
      proven MIR.
    - Keep `bytes::Bytes`, RNG injection, and public Rust API types/traits in
      thin Rust shell modules guarded with per-module `#[forbid(unsafe_code)]`
@@ -77,5 +77,5 @@ Implementation:
 - [kixel-ai/rattle2#381](https://github.com/kixel-ai/rattle2/issues/381) - upstream `kodecs_rtmp_wire` chunk timestamp fix
 - [Rewrite kodecs-rtmp chunk deserializer and replace Io::outgoing with zero-copy vectored TX](/quest/m2/kodecs-rtmp-throughput.md) - gated on this port
 - [Bound kodecs-rtmp per-read reply amplification and fix connect description overflow](/quest/m1/rtmp-adversarial-bounds.md) - preserve reply and `connect` description bounds in Rattle
-- [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](/quest/m2/ingest-error-taxonomy.md) - preserve additive `Error::Limit` variants if landed first
+- [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](https://github.com/moq-dev/kodecs/pull/618) - preserve additive `Error::Limit` variants if landed first
 - [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - sibling Rattle container sharing FLV tag / AMF0 script-tag concepts

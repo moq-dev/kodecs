@@ -30,7 +30,7 @@ impl Timestamp {
 }
 
 use super::Unit;
-use crate::error::{Result, malformed};
+use crate::error::{Error, Result, VideoTimingKind, malformed};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Rate {
@@ -105,9 +105,7 @@ impl Clock {
 		}
 		let Some(rate) = rate else {
 			self.anchor = None;
-			return explicit.ok_or_else(|| {
-				malformed!("TS video access unit has no timestamp or signalled proportional POC clock")
-			});
+			return explicit.ok_or(Error::MissingTimestampAnchor);
 		};
 		if let Some(pts) = explicit {
 			self.anchor = Some(Anchor { poc, pts, rate });
@@ -116,7 +114,7 @@ impl Clock {
 		let anchor = self
 			.anchor
 			.filter(|anchor| anchor.rate == rate)
-			.ok_or_else(|| malformed!("TS video access unit has no timestamp anchor for its POC clock"))?;
+			.ok_or(Error::MissingTimestampAnchor)?;
 		// Always measure from the explicit anchor, retaining fractional ticks rather
 		// than accumulating the rounding error of a frame-by-frame increment.
 		let (value, scale) = anchor.pts.parts();
@@ -166,8 +164,12 @@ impl Clock {
 					.map_err(|err| failure(err.to_string()))?
 					.header;
 				// Parameter sets are stored, and an updated SPS brings the PPSs naming it up to date.
-				let kodecs_h264::Unit::Slice { header: hdr, sps, .. } =
-					ctx.parse(&bytes).map_err(|err| failure(err.to_string()))?
+				let kodecs_h264::Unit::Slice { header: hdr, sps, .. } = ctx.parse(&bytes).map_err(|err| match err {
+					kodecs_h264::Error::Missing if !matches!(kind, Some(7 | 8)) => {
+						Failure::MissingSets(err.to_string())
+					}
+					_ => failure(err.to_string()),
+				})?
 				else {
 					continue;
 				};
@@ -200,7 +202,7 @@ impl Clock {
 				let (poc, mmco5) = self.avc.compute(&picture, &sps).map_err(Failure::Picture)?;
 				return Ok((poc, rate, picture.idr, mmco5));
 			}
-			Err(Failure::Picture("missing AVC picture".to_owned()))
+			Err(Failure::MissingPicture)
 		})();
 		let (poc, rate, reset, mmco5) = match parsed {
 			Ok(parsed) => {
@@ -209,12 +211,10 @@ impl Clock {
 			}
 			Err(failure) => {
 				self.reset();
-				if let Failure::Picture(_) = failure {
+				if !matches!(failure, Failure::Sets(_)) {
 					self.avc_ctx = Some(ctx);
 				}
-				return unit
-					.pts
-					.ok_or_else(|| malformed!("TS video timestamp cannot be derived: {failure}"));
+				return unit.pts.ok_or_else(|| failure.into_error());
 			}
 		};
 		let pts = self.stamp(unit.pts, poc, rate, reset)?;
@@ -266,10 +266,9 @@ impl Clock {
 					}
 					kind if kind.is_vcl() => {
 						if header.nuh_layer_id > 0 {
-							return Err(Failure::Picture("multilayer HEVC timing is unsupported".to_owned()));
+							return Err(Failure::UnsupportedMultilayer);
 						}
-						let (lsb, width, rate) =
-							hevc_picture(Arc::make_mut(&mut ctx), nal).map_err(Failure::Picture)?;
+						let (lsb, width, rate) = hevc_picture(Arc::make_mut(&mut ctx), nal)?;
 						let reset = kind.is_idr() || kind.is_bla() || (kind.is_cra() && self.hevc.is_none());
 						let max = 1i64 << width;
 						let prev = self.hevc.unwrap_or_default();
@@ -296,7 +295,7 @@ impl Clock {
 					_ => {}
 				}
 			}
-			Err(Failure::Picture("missing HEVC picture".to_owned()))
+			Err(Failure::MissingPicture)
 		})();
 		match parsed {
 			Ok((poc, rate, reset)) => {
@@ -307,29 +306,44 @@ impl Clock {
 				self.reset();
 				self.hevc_update = Some(match failure {
 					Failure::Picture(_) => Some(ctx),
+					Failure::MissingPicture | Failure::UnsupportedMultilayer => Some(ctx),
 					Failure::Sets(_) => None,
+					Failure::MissingSets(_) => Some(ctx),
 				});
-				unit.pts
-					.ok_or_else(|| malformed!("TS video timestamp cannot be derived: {failure}"))
+				unit.pts.ok_or_else(|| failure.into_error())
 			}
 		}
 	}
 }
 
 /// Why an access unit's timing failed to parse, which decides whether the parser survives it.
+#[derive(Debug)]
 enum Failure {
 	/// A parameter set was refused in a way that could leave the parser's sets stale.
 	Sets(String),
+	/// A picture named a parameter set that is absent, while the other retained sets remain valid.
+	MissingSets(String),
 	/// The picture was refused, leaving the parser's sets intact: kodecs drops only the PPS a
 	/// slice names when that PPS no longer parses.
 	Picture(String),
+	/// No picture-bearing slice was available in the access unit.
+	MissingPicture,
+	/// The access unit uses a multilayer feature this timing path does not support.
+	UnsupportedMultilayer,
 }
 
-impl std::fmt::Display for Failure {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			Self::Sets(err) | Self::Picture(err) => f.write_str(err),
-		}
+impl Failure {
+	fn into_error(self) -> Error {
+		let (kind, detail) = match self {
+			Self::Sets(detail) | Self::MissingSets(detail) => (VideoTimingKind::ParameterSet, detail),
+			Self::Picture(detail) => (VideoTimingKind::SliceHeader, detail),
+			Self::MissingPicture => (VideoTimingKind::MissingPicture, "no picture-bearing slice".to_owned()),
+			Self::UnsupportedMultilayer => (
+				VideoTimingKind::UnsupportedMultilayer,
+				"multilayer HEVC timing is unsupported".to_owned(),
+			),
+		};
+		Error::VideoTiming { kind, detail }
 	}
 }
 
@@ -339,14 +353,27 @@ impl std::fmt::Display for Failure {
 	clippy::arithmetic_side_effects,
 	reason = "the VUI clock fields are widened before forming the period"
 )]
-fn hevc_picture(ctx: &mut kodecs_h265::Parser, nal: kodecs_h265::Nalu) -> Result<(i64, u32, Option<Rate>), String> {
-	let hdr = ctx.parse_slice_header(nal).map_err(|err| err.to_string())?.header;
+fn hevc_picture(
+	ctx: &mut kodecs_h265::Parser,
+	nal: kodecs_h265::Nalu,
+) -> std::result::Result<(i64, u32, Option<Rate>), Failure> {
+	let hdr = ctx
+		.parse_slice_header(nal)
+		.map_err(|err| match err {
+			kodecs_h265::Error::MissingPps(_) | kodecs_h265::Error::MissingSps(_) => {
+				Failure::MissingSets(err.to_string())
+			}
+			_ => Failure::Picture(err.to_string()),
+		})?
+		.header;
 	// Only an access unit's first slice segment times it; a later or dependent one carries
 	// no POC of its own.
 	if !hdr.first_slice_segment_in_pic_flag {
-		return Err("missing first independent HEVC slice".to_owned());
+		return Err(Failure::Picture("missing first independent HEVC slice".to_owned()));
 	}
-	let pps = ctx.get_pps(hdr.pic_parameter_set_id).ok_or("missing HEVC PPS")?;
+	let pps = ctx
+		.get_pps(hdr.pic_parameter_set_id)
+		.ok_or_else(|| Failure::MissingSets("missing HEVC PPS".to_owned()))?;
 	let sps = &pps.sps;
 	let vui = &sps.vui_parameters;
 	let rate = (sps.vui_parameters_present_flag && vui.timing_info_present_flag && vui.poc_proportional_to_timing_flag)

@@ -1,6 +1,6 @@
 //! Shared program budget and packetized elementary stream assembly.
 use crate::clock::{ProgramClock, Span};
-use crate::error::{bail, ensure};
+use crate::error::ensure;
 use crate::health::Continuation;
 use crate::packet::SectionReassembler;
 use crate::{Result, psi::PesStart};
@@ -57,13 +57,12 @@ impl Retained {
 			}
 			false
 		};
-		ensure!(
-			reserve(&self.staging.bytes, bytes, STAGING_BYTES_MAX),
-			"TS staging exceeds {STAGING_BYTES_MAX} bytes while waiting for a PES boundary or timestamp"
-		);
+		if !reserve(&self.staging.bytes, bytes, STAGING_BYTES_MAX) {
+			return Err(crate::Error::Limit(crate::LimitKind::StagedBytes));
+		}
 		if !reserve(&self.staging.units, units, STAGING_UNITS_MAX) {
 			self.staging.bytes.fetch_sub(bytes, Ordering::Relaxed);
-			bail!("TS staging exceeds {STAGING_UNITS_MAX} buffered units while waiting for a boundary or timestamp");
+			return Err(crate::Error::Limit(crate::LimitKind::StagedUnits));
 		}
 		self.bytes += bytes;
 		self.units += units;

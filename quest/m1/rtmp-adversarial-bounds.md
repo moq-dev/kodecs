@@ -4,7 +4,7 @@
 
 Bound peer-triggered protocol-reply amplification in `kodecs-rtmp` without penalizing caller-queued media, and fix `connect`'s `_result` status description so valid 65,505–65,535-byte AMF0 `app` names do not fail serialization with `Amf0SerializationError::NormalStringTooLong` — non-breaking and preserving `Io::wants_read()` semantics and `moq-rtmp` compatibility.
 
-Non-goals: breaking `kodecs-rtmp`'s public API, adding new `Error` variants (tracked separately in [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](/quest/m2/ingest-error-taxonomy.md)), adding a redundant `Io::greeting` cap (verified `Io::read` enforces `Error::Unpolled` and `poll_handshake` consumes `greeting` whole each turn, so `greeting` never accumulates across caller reads), or changing chunk serialization throughput ([Optimize kodecs-rtmp throughput](/quest/m2/kodecs-rtmp-throughput.md)).
+Non-goals: breaking `kodecs-rtmp`'s public API, adding new `Error` variants (tracked separately in [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](https://github.com/moq-dev/kodecs/pull/618)), adding a redundant `Io::greeting` cap (verified `Io::read` enforces `Error::Unpolled` and `poll_handshake` consumes `greeting` whole each turn, so `greeting` never accumulates across caller reads), or changing chunk serialization throughput ([Optimize kodecs-rtmp throughput](/quest/m2/kodecs-rtmp-throughput.md)).
 
 ## Plan
 
@@ -22,7 +22,7 @@ Implementation:
 1. **Bound peer-triggered reply bytes independently of queued media** (`kodecs-rtmp/src/io.rs:22-30,119-123,138-145,220-251`):
    - Add a dedicated counter on `Io` (e.g., `pending_reply_bytes: usize`) that tracks **only** bytes appended by protocol replies (`Io::queue` / `Io::queue_reply`), NOT caller media queued via `Io::send`. (In shipped code, `Io::queue` sets `self.replies = self.outgoing.len()`, so checking `self.replies` would count queued media behind a reply and falsely disconnect a slow viewer whose 400 KB keyframe is followed by a 20-byte `PingResponse` or ACK, as exercised by `queued_media_does_not_stop_reading` in `kodecs-rtmp/src/server/test.rs`.)
    - Reset `pending_reply_bytes` to `0` once `Io::sent` drains `self.replies` to `0` (all previously queued replies have been written), or track exact remaining reply bytes cleanly without counting media bytes.
-   - Before appending a reply in `Io::queue_reply`, check `self.pending_reply_bytes.saturating_add(packet.len()) > MAX_REPLY_BYTES` (`256 * 1024`, grounded in RTMP's ~150 B handshake/setup bursts and <1 KB command/control replies). On overflow, fail the connection cleanly with `Error::Malformed` (ending `Io` per `poll_*`'s final-error contract) instead of amplifying a hostile command flood.
+   - Before appending a reply in `Io::queue_reply`, check `self.pending_reply_bytes.saturating_add(packet.len()) > MAX_REPLY_BYTES` (`256 * 1024`, grounded in RTMP's ~150 B handshake/setup bursts and <1 KB command/control replies). On overflow, fail the connection cleanly with `Error::Limit(Limit::PendingReplies)` (ending `Io` per `poll_*`'s final-error contract) instead of amplifying a hostile command flood.
    - Extend `Io::assert_bounded` (`io.rs:138-145`) to assert `self.pending_reply_bytes <= MAX_REPLY_BYTES` so existing property tests and the `session` fuzz target enforce the bound automatically.
 2. **Use a fixed `connect` success description** (`kodecs-rtmp/src/server/session.rs:216`):
    - Replace `format!("Successfully connected on app: {}", connect.app)` with `"Connection succeeded."` (verified no tests in `kodecs-rtmp` or `moq-rtmp` match on `"Successfully connected on app:"`), eliminating both the `NormalStringTooLong` failure on valid 65,505–65,535-byte `app` names and 64 KB peer reflection.
@@ -32,5 +32,5 @@ Implementation:
 
 ## Related
 
-- [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](/quest/m2/ingest-error-taxonomy.md) - promotes peer limit breaches out of opaque `Error::Malformed` into a typed `Error::Limit` variant
+- [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](https://github.com/moq-dev/kodecs/pull/618) - promotes peer limit breaches out of opaque `Error::Malformed` into a typed `Error::Limit` variant
 - [Optimize kodecs-rtmp throughput](/quest/m2/kodecs-rtmp-throughput.md) - complementary RTMP chunk deserializer and vectored TX throughput quest

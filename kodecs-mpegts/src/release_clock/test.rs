@@ -61,3 +61,26 @@ fn one_packet_reads_reach_the_next_table_or_clock_at_high_rates() {
 		}
 	}
 }
+
+#[test]
+fn staging_between_pcr_samples_reports_its_limit() {
+	let now = Instant::now();
+	let mut clock = Clock::<()> {
+		pending_bytes: STAGING_BYTES_MAX as u64,
+		..Clock::default()
+	};
+	let mut input = Cursor {
+		payload: bytes::Bytes::from_static(&NULL_PACKET),
+		keyframe: false,
+		arrived: now,
+		read: now,
+		attached: None,
+		from: 0,
+		cursor: NULL_PACKET.len(),
+		after_loss: false,
+	};
+	assert!(matches!(
+		clock.enqueue(&mut input, NULL_PACKET.len() as u64),
+		Err(Error::Limit(crate::LimitKind::ReleaseClockBuffer))
+	));
+}

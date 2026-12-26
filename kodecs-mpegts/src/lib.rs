@@ -44,7 +44,7 @@ pub mod video;
 mod work;
 pub mod write;
 
-pub use error::{Error, Result};
+pub use error::{Error, LimitKind, Result, VideoTimingKind};
 pub use packet::Pid;
 
 #[cfg(test)]

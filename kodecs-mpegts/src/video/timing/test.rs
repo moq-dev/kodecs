@@ -122,14 +122,14 @@ fn inferred_clock_rounds_only_after_combining_anchor_and_signed_poc_distance() {
 		let expected = (123_123i128 * 2 + (i128::from(poc) - 6) * 3003) * 1_000_000 / 180_000;
 		assert_eq!(got.micros(), expected as u128);
 	}
-	assert!(
-		clock.stamp(None, 0, rate, true).is_err(),
-		"a new POC epoch needs its own anchor"
-	);
-	assert!(
-		clock.stamp(None, 1, None, false).is_err(),
-		"a missing clock never repeats an earlier PTS"
-	);
+	assert!(matches!(
+		clock.stamp(None, 0, rate, true),
+		Err(Error::MissingTimestampAnchor)
+	));
+	assert!(matches!(
+		clock.stamp(None, 1, None, false),
+		Err(Error::MissingTimestampAnchor)
+	));
 }
 
 /// Each field of a pair takes its own count: the top field's, or the bottom's past
@@ -205,6 +205,22 @@ fn avc_skips_a_damaged_sei() {
 		.avc(&unit(&[&SPS, &PPS, &[0x86, 0x05], &IDR]), std::iter::empty())
 		.unwrap();
 	assert!(clock.avc_ctx.is_some(), "the damaged SEI dropped the parser");
+}
+
+#[test]
+fn avc_missing_parameter_sets_are_typed_video_timing_errors() {
+	let mut unit = unit(&[&IDR]);
+	unit.pts = None;
+	let mut clock = Clock::default();
+	let error = clock.avc(&unit, std::iter::empty()).unwrap_err();
+	assert!(matches!(
+		error,
+		Error::VideoTiming {
+			kind: VideoTimingKind::ParameterSet,
+			..
+		}
+	));
+	assert!(clock.avc_ctx.is_some(), "a missing PPS keeps intact parser state");
 }
 
 /// A retained set the parser refuses, here a PPS the splitter kept after reading only its id,

@@ -90,7 +90,7 @@ impl Io {
 	///
 	/// Fails with [`Error::Unpolled`], [`Error::Unsent`], or [`Error::Ended`] without taking
 	/// any of them when [`wants_read`](Self::wants_read) is false, and with
-	/// [`Error::Malformed`] when more than 64 MiB would wait to be decoded, which a read of up to
+	/// [`Error::Limit`] when more than 64 MiB would wait to be decoded, which a read of up to
 	/// 32 MiB never reaches.
 	pub fn read(&mut self, bytes: &[u8]) -> Result<(), Error> {
 		self.readable()?;

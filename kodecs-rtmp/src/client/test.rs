@@ -6,7 +6,7 @@ use crate::handshake::Handshake;
 use crate::messages::{PeerBandwidthLimitType, UserControlEvent};
 use crate::server::test::reads;
 use crate::server::{self, PlayOptions, PlayStart, Request};
-use crate::{FourCcSupport, PublishMode, Server, amf0};
+use crate::{FourCcSupport, PublishMode, Server, Unsupported, amf0};
 use proptest::prelude::*;
 
 mod history;
@@ -869,6 +869,9 @@ fn only_completion_ends_the_playback() {
 	for type_id in [17, 20] {
 		let mut player = greeted_player();
 		player.io().read(&raw(type_id, 1, &date)).unwrap();
-		assert!(matches!(player.poll_message(NOW), Err(Error::Malformed(_))));
+		assert!(matches!(
+			player.poll_message(NOW),
+			Err(Error::Unsupported(Unsupported::Amf0Marker(0x0b)))
+		));
 	}
 }
