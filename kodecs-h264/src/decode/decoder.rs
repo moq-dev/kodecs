@@ -271,6 +271,17 @@ struct Order {
 	prev_ref_frame_num: u32,
 }
 
+impl Order {
+	/// FrameNumOffset of a non-IDR frame, coded or inferred (8-6, 8-11).
+	fn frame_num_offset(&self, max_frame_num: u32, frame_num: u32) -> i64 {
+		if frame_num < self.prev_frame_num {
+			self.prev_offset + i64::from(max_frame_num)
+		} else {
+			self.prev_offset
+		}
+	}
+}
+
 /// `TopFieldOrderCnt` and `BottomFieldOrderCnt` of a frame under picture order count type 1
 /// (8.2.1.2) or 2 (8.2.1.3), given its `FrameNumOffset`, whether it is a reference, whether it is
 /// IDR, and its `delta_pic_order_cnt`; `None` under type 0.
@@ -333,13 +344,7 @@ fn inferred_order(
 	max_frame_num: u32,
 	frame_num: u32,
 ) -> Result<i32, Error> {
-	// FrameNumOffset, past a wrap in the gap (8-6, 8-11).
-	let offset = order.prev_offset
-		+ if frame_num < order.prev_frame_num {
-			i64::from(max_frame_num)
-		} else {
-			0
-		};
+	let offset = order.frame_num_offset(max_frame_num, frame_num);
 	match frame_order(pic_order_cnt, offset, frame_num, true, false, [0, 0]) {
 		// Both fields' counts are 32-bit (8.2.1), as for a coded frame.
 		Some((top, bottom)) => match (i32::try_from(top), i32::try_from(bottom)) {
@@ -1048,8 +1053,14 @@ impl Decoder {
 			self.dpb.order_inferred(since, |frame_num| {
 				inferred_order(&sps.pic_order_cnt, &order, max_frame_num, frame_num)
 			})?;
-			// The inferred frames are references, the last numbered just below this one (7.4.3).
-			self.order.prev_ref_frame_num = (header.frame_num + max_frame_num - 1) % max_frame_num;
+			// The last inferred reference is also the previous picture for types 1 and 2
+			// (8.2.5.2). A full gap can wrap back to the same coded frame_num.
+			let last = (header.frame_num + max_frame_num - 1) % max_frame_num;
+			self.order.prev_ref_frame_num = last;
+			if !matches!(sps.pic_order_cnt, PicOrderCnt::Lsb { .. }) {
+				self.order.prev_offset = order.frame_num_offset(max_frame_num, last);
+				self.order.prev_frame_num = last;
+			}
 		}
 
 		let (poc, msb_or_offset) = self.poc(nal, header, sps)?;
@@ -1099,15 +1110,6 @@ impl Decoder {
 	/// picture derives its own from.
 	fn poc(&self, nal: NaluHeader, header: &SliceHeader, sps: &Sps) -> Result<(i64, i64), Error> {
 		let idr = header.idr_pic_id.is_some();
-		let max_frame_num = 1i64 << sps.log2_max_frame_num;
-		// FrameNumOffset, for types 1 and 2 (8-6, 8-11).
-		let offset = if idr {
-			0
-		} else if self.order.prev_frame_num > header.frame_num {
-			self.order.prev_offset + max_frame_num
-		} else {
-			self.order.prev_offset
-		};
 		let (top, bottom, carry) = match &sps.pic_order_cnt {
 			PicOrderCnt::Lsb { log2_max_lsb } => {
 				let max_lsb = 1i64 << log2_max_lsb;
@@ -1124,6 +1126,12 @@ impl Decoder {
 				(top, top + i64::from(header.delta_pic_order_cnt_bottom), msb)
 			}
 			_ => {
+				let offset = if idr {
+					0
+				} else {
+					self.order
+						.frame_num_offset(1 << sps.log2_max_frame_num, header.frame_num)
+				};
 				let (top, bottom) = frame_order(
 					&sps.pic_order_cnt,
 					offset,
@@ -1354,6 +1362,9 @@ fn check_scope(sps: &Sps, header: &SliceHeader) -> Result<(), Error> {
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
