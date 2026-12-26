@@ -2,6 +2,12 @@
 
 use std::{num::NonZeroUsize, sync::Mutex};
 
+fn download(buffer: &cuda::Buffer) -> Vec<u8> {
+	let mut out = Vec::new();
+	buffer.download(&mut out).unwrap();
+	out
+}
+
 use kodecs_h264_harness::{
 	access_units,
 	conformance::{self, Archive, Stream},
@@ -50,7 +56,7 @@ fn decode<'a>(decoder: &mut Decoder, units: impl IntoIterator<Item = &'a [u8]>) 
 /// The picture as I420, with its tag and size.
 fn i420(picture: &Picture) -> (u64, Size, Vec<u8>) {
 	let size = picture.buffer.size();
-	let mut out = picture.buffer.download().unwrap();
+	let mut out = download(&picture.buffer);
 	let uv = out.split_off((size.width * size.height) as usize);
 	out.extend(uv.iter().step_by(2));
 	out.extend(uv.iter().skip(1).step_by(2));
@@ -173,7 +179,7 @@ fn check_crcs(codec: Codec, units: &[&[u8]], tags: [u64; 12], crcs: [u32; 12]) {
 			.iter()
 			.map(|picture| {
 				assert_eq!(picture.buffer.size(), Size::new(198, 162));
-				(picture.timestamp, adler32(&picture.buffer.download().unwrap()))
+				(picture.timestamp, adler32(&download(&picture.buffer)))
 			})
 			.collect();
 		assert_eq!(decoded, tags.into_iter().zip(crcs).collect::<Vec<_>>());
@@ -323,7 +329,7 @@ fn deinterlacing_changes_only_the_samples() {
 		let units = access_units(INTERLACED, true).unwrap();
 		let decoded: Vec<_> = decode(&mut open(&config), units.iter(INTERLACED))
 			.iter()
-			.map(|picture| (picture.timestamp, adler32(&picture.buffer.download().unwrap())))
+			.map(|picture| (picture.timestamp, adler32(&download(&picture.buffer))))
 			.collect();
 		assert!(decoded.iter().map(|(tag, _)| tag).eq(woven.iter().map(|(tag, _)| tag)));
 		assert_eq!(decoded == woven, same, "{deinterlace:?}");

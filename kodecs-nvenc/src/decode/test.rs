@@ -13,6 +13,12 @@ fn open(device: &Arc<Mock>, config: &Config) -> Decoder {
 	Decoder::with_driver(&API, device.shared(), config).expect("open")
 }
 
+fn download(buffer: &cuda::Buffer) -> Result<Vec<u8>, cuda::Error> {
+	let mut out = Vec::new();
+	buffer.download(&mut out)?;
+	Ok(out)
+}
+
 /// Give the driver a packet that makes `events`, tagged `timestamp`.
 fn feed(decoder: &mut Decoder, timestamp: u64, events: &[Event]) -> Result<(), Error> {
 	driver(|driver| driver.packets.push_back(events.to_vec()));
@@ -23,7 +29,7 @@ fn feed(decoder: &mut Decoder, timestamp: u64, events: &[Event]) -> Result<(), E
 fn take(decoder: &mut Decoder) -> Vec<(u64, Size, u8)> {
 	std::iter::from_fn(|| decoder.receive())
 		.map(|picture| {
-			let nv12 = picture.buffer.download().unwrap();
+			let nv12 = download(&picture.buffer).unwrap();
 			let (size, luma) = (picture.buffer.size(), nv12[0]);
 			let (y, uv) = nv12.split_at((size.width * size.height) as usize);
 			assert!(y == vec![luma; y.len()] && uv == vec![!luma; uv.len()]);
@@ -596,7 +602,7 @@ fn pictures_outlive_the_decoder() {
 	calls();
 	drop(decoder);
 	assert_eq!(calls(), ["destroy_parser", "destroy"]);
-	std::thread::spawn(move || assert_eq!(picture.buffer.download().unwrap()[0], 5))
+	std::thread::spawn(move || assert_eq!(download(&picture.buffer).unwrap()[0], 5))
 		.join()
 		.unwrap();
 	assert_released(&device);

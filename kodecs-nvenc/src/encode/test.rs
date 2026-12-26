@@ -6,6 +6,7 @@ use crate::{
 	cuda::{mock::Mock, Buffers},
 	sys::nvEncodeAPI::{NVENCSTATUS, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID},
 };
+use std::num::NonZeroUsize;
 
 const SIZE: Size = Size::new(4, 2);
 
@@ -88,6 +89,34 @@ fn encode_returns_the_picture_it_was_given() {
 	drop((encoder, input));
 	assert_eq!(calls(), ["eos", "unregister", "destroy_output", "destroy_encoder"]);
 	assert_eq!(device.live(), 0);
+}
+
+/// Submitted pictures retain their shared input until FIFO receive, and the
+/// caller's output vector is reused by the ring API.
+#[test]
+fn submit_and_receive_recycles_shared_input() {
+	let device = Mock::new();
+	let mut config = config();
+	config.queue_depth = NonZeroUsize::new(2).unwrap();
+	let mut encoder = Encoder::with_driver(&API, device.shared(), &config).unwrap();
+	let first = Arc::new(buffer(&device));
+	let second = Arc::new(buffer(&device));
+	assert_eq!(calls().iter().filter(|call| **call == "create_output").count(), 2);
+	encoder.submit(first.clone(), Force::None).unwrap();
+	encoder.submit(second.clone(), Force::Idr).unwrap();
+	let mut out = Vec::with_capacity(16);
+	let (encoded, returned) = encoder.receive(&mut out).unwrap();
+	assert!(!encoded.keyframe);
+	assert_eq!(&out, &[1, 2, 3]);
+	assert!(Arc::ptr_eq(&returned, &first));
+	let (encoded, returned) = encoder.receive(&mut out).unwrap();
+	assert!(
+		!encoded.keyframe,
+		"the scripted driver reports P pictures for both slots"
+	);
+	assert!(Arc::ptr_eq(&returned, &second));
+	assert_eq!(&out, &[1, 2, 3]);
+	drop((encoder, first, second));
 }
 
 /// An empty output may come at a null address, and a picture type newer than the headers is no
@@ -238,7 +267,10 @@ fn a_lost_picture_retires_its_input() {
 		input.upload(&[0; 12]),
 		input.copy_from(&other),
 		other.copy_from(&input),
-		input.download().map(drop),
+		{
+			let mut out = Vec::new();
+			input.download(&mut out).map(|_| ())
+		},
 	] {
 		assert!(matches!(refused, Err(cuda::Error::Invalid(_))), "{refused:?}");
 	}
@@ -460,7 +492,8 @@ fn an_ended_encoder_lets_the_process_exit() {
 	input.upload(&vec![128; 320 * 240 * 3 / 2]).unwrap();
 	encoder.encode(&input, Force::None).unwrap();
 	// SAFETY: the null output this asks the driver for is refused rather than waited on.
-	let failure = unsafe { encoder.session.read(ptr::null_mut()) }.unwrap_err();
+	let mut out = Vec::new();
+	let failure = unsafe { encoder.session.read(ptr::null_mut(), &mut out) }.unwrap_err();
 	encoder.end(failure, &input);
 	assert!(matches!(encoder.encode(&input, Force::None), Err(Error::Ended { .. })));
 }

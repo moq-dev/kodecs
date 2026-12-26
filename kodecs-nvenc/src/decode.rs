@@ -4,6 +4,7 @@ use core::ffi::c_ulong;
 use std::{
 	collections::VecDeque,
 	fmt,
+	num::NonZeroUsize,
 	panic::resume_unwind,
 	ptr::{self, NonNull},
 	sync::Arc,
@@ -125,7 +126,14 @@ pub struct Config {
 	pub deinterlace: Deinterlace,
 	/// Where to take a hardware decoder from, and return it to.
 	pub pool: Option<Pool>,
+	/// The number of decoded pictures whose CUDA copies may be in flight.
+	/// Larger values keep NVDEC output surfaces available while the caller
+	/// consumes earlier pictures.
+	pub queue_depth: NonZeroUsize,
 }
+
+/// The largest supported decode ring.
+pub const MAX_QUEUE_DEPTH: usize = 8;
 
 impl Config {
 	/// Decode 8-bit 4:2:0 `codec` at the stream's own size.
@@ -139,6 +147,7 @@ impl Config {
 			scale: None,
 			deinterlace: Deinterlace::Auto,
 			pool: None,
+			queue_depth: NonZeroUsize::MIN,
 		}
 	}
 }
@@ -181,7 +190,8 @@ pub struct Picture {
 /// // The parser holds reordered pictures until the stream ends.
 /// decoder.flush()?;
 /// while let Some(picture) = decoder.receive() {
-///     let nv12: Vec<u8> = picture.buffer.download()?;
+///     let mut nv12 = Vec::new();
+///     picture.buffer.download(&mut nv12)?;
 /// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -212,6 +222,13 @@ impl Decoder {
 	}
 
 	fn with_driver(api: &'static cuvid::Api, device: Arc<dyn Device>, config: &Config) -> Result<Self, Error> {
+		if config.queue_depth.get() > MAX_QUEUE_DEPTH {
+			return Err(cuda::Error::Invalid(format!(
+				"queue depth {} is above the limit of {MAX_QUEUE_DEPTH}",
+				config.queue_depth
+			))
+			.into());
+		}
 		caps::check_format(config.chroma, config.bit_depth)?;
 		if let Some(scale) = config.scale {
 			hardware::check_scale(scale)?;

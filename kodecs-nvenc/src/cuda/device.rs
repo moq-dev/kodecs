@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{
 	result::{self, DriverError},
-	sys::{self, CUcontext, CUstream, CUDA_MEMCPY2D},
+	sys::{self, CUcontext, CUevent, CUstream, CUDA_MEMCPY2D},
 	CudaContext,
 };
 
@@ -60,6 +60,18 @@ pub(crate) trait Device: Send + Sync {
 	///
 	/// The context must be current and own `stream`.
 	unsafe fn synchronize(&self, stream: CUstream) -> Result<(), Error>;
+
+	/// Create an event used to guard an asynchronous copy.
+	unsafe fn create_event(&self) -> Result<CUevent, Error>;
+
+	/// Record `event` after all work queued on `stream`.
+	unsafe fn record_event(&self, event: CUevent, stream: CUstream) -> Result<(), Error>;
+
+	/// Wait for an event on the host.
+	unsafe fn synchronize_event(&self, event: CUevent) -> Result<(), Error>;
+
+	/// Destroy an event. CUDA permits this while its work is still pending.
+	unsafe fn destroy_event(&self, event: CUevent);
 }
 
 pub(super) fn error(call: &'static str, DriverError(result): DriverError) -> Error {
@@ -114,6 +126,22 @@ impl Device for CudaContext {
 	unsafe fn synchronize(&self, stream: CUstream) -> Result<(), Error> {
 		// SAFETY: the caller vouches for the context and the stream.
 		unsafe { result::stream::synchronize(stream) }.map_err(|e| error("cuStreamSynchronize", e))
+	}
+
+	unsafe fn create_event(&self) -> Result<CUevent, Error> {
+		result::event::create(sys::CUevent_flags::CU_EVENT_DEFAULT).map_err(|e| error("cuEventCreate", e))
+	}
+
+	unsafe fn record_event(&self, event: CUevent, stream: CUstream) -> Result<(), Error> {
+		result::event::record(event, stream).map_err(|e| error("cuEventRecord", e))
+	}
+
+	unsafe fn synchronize_event(&self, event: CUevent) -> Result<(), Error> {
+		result::event::synchronize(event).map_err(|e| error("cuEventSynchronize", e))
+	}
+
+	unsafe fn destroy_event(&self, event: CUevent) {
+		let _ = result::event::destroy(event);
 	}
 }
 

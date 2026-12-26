@@ -152,9 +152,11 @@ impl State {
 		// SAFETY: the context is current.
 		unsafe { caps::check(self.api, &*self.device, mode.codec, Coded::Exact(coded)) }?;
 		if let Some(active) = &mut self.active {
-			self.display_surface_limit = self
-				.display_surface_limit
-				.max(usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2);
+			self.display_surface_limit = self.display_surface_limit.max(
+				usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative")
+					+ self.config.queue_depth.get()
+					+ 1,
+			);
 			// SAFETY: as this function requires.
 			if !active.failed && unsafe { active.adapt(&*self.device, mode, geometry, surfaces) }? {
 				return Ok(active.hardware.surfaces);
@@ -171,6 +173,7 @@ impl State {
 		// size, creating at that size would fail streams it can decode, so use no pool.
 		let pool = self.config.pool.as_ref().filter(|pool| {
 			pool::pools(mode.codec)
+				&& self.config.queue_depth.get() == 1
 				&& surfaces <= pool::SURFACES
 				&& holds(pool.max_size(), coded)
 				&& supports(pool.max_size()).is_ok()
@@ -183,17 +186,35 @@ impl State {
 					.and_then(|mut idle| unsafe { idle.reconfigure(geometry) }.is_ok().then_some(idle));
 				match idle {
 					Some(idle) => idle,
-					None => Hardware::new(self.api, &self.device, mode, geometry, pool.max_size(), pool::SURFACES)?,
+					None => Hardware::new(
+						self.api,
+						&self.device,
+						mode,
+						geometry,
+						pool.max_size(),
+						pool::SURFACES,
+						self.config.queue_depth.get(),
+					)?,
 				}
 			}
 			None => {
 				// Room for the largest picture AV1 declares, when the GPU can decode it.
 				let max = if supports(max).is_ok() { max } else { coded };
-				Hardware::new(self.api, &self.device, mode, geometry, max, surfaces)?
+				Hardware::new(
+					self.api,
+					&self.device,
+					mode,
+					geometry,
+					max,
+					surfaces,
+					self.config.queue_depth.get(),
+				)?
 			}
 		};
 		// A pooled decoder has more surfaces than this sequence asked for, and later ones may use them.
-		let held = usize::try_from(hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2;
+		let held = usize::try_from(hardware.surfaces).expect("NVDEC surfaces are non-negative")
+			+ self.config.queue_depth.get()
+			+ 1;
 		self.display_surface_limit = self.display_surface_limit.max(held);
 		let active = Active {
 			hardware,

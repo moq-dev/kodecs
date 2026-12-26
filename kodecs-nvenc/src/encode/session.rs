@@ -216,14 +216,15 @@ impl Session {
 		Ok(params.bitstreamBuffer)
 	}
 
-	/// Copy out the bytes and type of the picture the driver is encoding into `output`, waiting for
-	/// it to finish.
+	/// Copy out the bytes and type of the picture the driver is encoding into
+	/// `output`, waiting for it to finish. The caller owns the reusable byte
+	/// vector, so completed frames do not allocate a new vector.
 	///
 	/// # Safety
 	///
 	/// `output` must come from [`create_output`](Self::create_output) on this session, and hold a
 	/// picture the driver accepted.
-	pub(super) unsafe fn read(&self, output: *mut c_void) -> Result<(Vec<u8>, NV_ENC_PIC_TYPE), Failure> {
+	pub(super) unsafe fn read(&self, output: *mut c_void, data: &mut Vec<u8>) -> Result<NV_ENC_PIC_TYPE, Failure> {
 		let mut lock = NV_ENC_LOCK_BITSTREAM {
 			version: NV_ENC_LOCK_BITSTREAM_VER,
 			outputBitstream: output,
@@ -234,22 +235,89 @@ impl Session {
 			(self.api.lock_bitstream)(self.raw, &mut lock)
 		})?;
 		let (bytes, len) = (lock.bitstreamBufferPtr.cast::<u8>(), lock.bitstreamSizeInBytes as usize);
-		let data = match (bytes.is_null(), len) {
+		let valid = match (bytes.is_null(), len) {
 			// An empty output may come with a null address, which a slice must not hold.
-			(_, 0) => Some(Vec::new()),
-			(true, _) => None,
-			// SAFETY: the driver locked `len` readable bytes there until the unlock below.
-			(false, _) => Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()),
+			(_, 0) => true,
+			(true, _) => false,
+			(false, _) => true,
 		};
+		if valid {
+			data.clear();
+			if len != 0 {
+				data.reserve(len);
+				// SAFETY: `bytes` is readable for `len` bytes until unlock, and
+				// the spare capacity belongs to `data`.
+				unsafe {
+					std::ptr::copy_nonoverlapping(bytes, data.spare_capacity_mut().as_mut_ptr().cast(), len);
+					data.set_len(len);
+				}
+			}
+		}
 		// SAFETY: `output` was locked above, and nothing refers to its bytes any more.
 		self.check("NvEncUnlockBitstream", unsafe {
 			(self.api.unlock_bitstream)(self.raw, output)
 		})?;
-		let data = data.ok_or_else(|| Failure {
-			call: "NvEncLockBitstream",
-			error: EncodeError::new(ErrorKind::InvalidPtr, Some("the picture is at a null address".into())),
+		if !valid {
+			return Err(Failure {
+				call: "NvEncLockBitstream",
+				error: EncodeError::new(ErrorKind::InvalidPtr, Some("the picture is at a null address".into())),
+			});
+		}
+		Ok(lock.pictureType)
+	}
+
+	/// Try to lock a completed bitstream without waiting for the encoder.
+	///
+	/// `Ok(None)` means the driver still owns the output slot. It is safe to
+	/// retry because the slot remains locked neither by the caller nor by this
+	/// method.
+	pub(super) unsafe fn try_read(
+		&self,
+		output: *mut c_void,
+		data: &mut Vec<u8>,
+	) -> Result<Option<NV_ENC_PIC_TYPE>, Failure> {
+		let mut lock = NV_ENC_LOCK_BITSTREAM {
+			version: NV_ENC_LOCK_BITSTREAM_VER,
+			outputBitstream: output,
+			..Default::default()
+		};
+		lock.set_doNotWait(1);
+		// SAFETY: the session is open and `output` belongs to it.
+		if let Err(failure) = self.check("NvEncLockBitstream", unsafe {
+			(self.api.lock_bitstream)(self.raw, &mut lock)
+		}) {
+			return match failure.error.kind() {
+				ErrorKind::LockBusy | ErrorKind::EncoderBusy => Ok(None),
+				_ => Err(failure),
+			};
+		}
+		let (bytes, len) = (lock.bitstreamBufferPtr.cast::<u8>(), lock.bitstreamSizeInBytes as usize);
+		if bytes.is_null() && len != 0 {
+			// Unlock before returning the malformed-driver error.
+			// SAFETY: the output was locked above.
+			let _ = self.check("NvEncUnlockBitstream", unsafe {
+				(self.api.unlock_bitstream)(self.raw, output)
+			});
+			return Err(Failure {
+				call: "NvEncLockBitstream",
+				error: EncodeError::new(ErrorKind::InvalidPtr, Some("the picture is at a null address".into())),
+			});
+		}
+		data.clear();
+		if len != 0 {
+			data.reserve(len);
+			// SAFETY: `bytes` is readable for `len` bytes until unlock, and the
+			// spare capacity belongs to `data`.
+			unsafe {
+				std::ptr::copy_nonoverlapping(bytes, data.spare_capacity_mut().as_mut_ptr().cast(), len);
+				data.set_len(len);
+			}
+		}
+		// SAFETY: `output` was locked above, and nothing refers to its bytes any more.
+		self.check("NvEncUnlockBitstream", unsafe {
+			(self.api.unlock_bitstream)(self.raw, output)
 		})?;
-		Ok((data, lock.pictureType))
+		Ok(Some(lock.pictureType))
 	}
 
 	/// Register `buffer` as an input of pictures `width` pixels wide.

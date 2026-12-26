@@ -1,6 +1,9 @@
 //! What a caller asks of an encoder, and the driver's settings for it.
 
-use std::{fmt, num::NonZeroU32};
+use std::{
+	fmt,
+	num::{NonZeroU32, NonZeroUsize},
+};
 
 use super::Error;
 use crate::{
@@ -363,7 +366,17 @@ pub struct Config {
 	pub gop: Option<NonZeroU32>,
 	/// The color space to label the stream with. Nothing converts the pictures to it.
 	pub color: Color,
+	/// The number of pictures that may be submitted before receiving them.
+	///
+	/// A depth of one keeps the latency of the original lockstep encoder. Larger
+	/// values let NVENC overlap input submission and output readback. The driver
+	/// currently supports at most eight in-flight pictures per encoder.
+	pub queue_depth: NonZeroUsize,
 }
+
+/// The largest supported encoder ring. Keeping this bound small makes every
+/// in-flight input and bitstream slot a deliberate resource commitment.
+pub const MAX_QUEUE_DEPTH: usize = 8;
 
 impl Config {
 	/// Encode `size` pictures already in `color`, with the defaults the other fields name.
@@ -381,6 +394,7 @@ impl Config {
 			qp: Qp::default(),
 			gop: None,
 			color,
+			queue_depth: NonZeroUsize::MIN,
 		}
 	}
 
@@ -394,7 +408,14 @@ impl Config {
 			return Err(Error::Invalid(format!("{numerator}/{denominator} is not a framerate")));
 		}
 		self.rate.check()?;
-		self.qp.check()
+		self.qp.check()?;
+		if self.queue_depth.get() > MAX_QUEUE_DEPTH {
+			return Err(Error::Invalid(format!(
+				"queue depth {} is above the limit of {MAX_QUEUE_DEPTH}",
+				self.queue_depth
+			)));
+		}
+		Ok(())
 	}
 
 	/// Set what this asks for in `config`, the driver's settings for the codec and preset.

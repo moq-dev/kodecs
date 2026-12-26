@@ -10,7 +10,8 @@ use std::{
 };
 
 use cudarc::driver::{
-	sys::{CUmemorytype, CUDA_MEMCPY2D},
+	result,
+	sys::{CUevent, CUmemorytype, CUDA_MEMCPY2D},
 	CudaContext,
 };
 
@@ -121,6 +122,138 @@ pub struct Buffer {
 	size: Size,
 	pitch: u32,
 	lease: Lease,
+	/// A copy from NVDEC that must finish before this buffer is reused.
+	pending: Mutex<Option<PendingCopy>>,
+}
+
+struct PendingCopy {
+	device: Arc<dyn Device>,
+	event: Option<CUevent>,
+	surface: Option<MappedSurface>,
+}
+
+// CUDA handles are process-wide opaque values. Every operation below binds
+// the owning context before using them, so moving these guards between the
+// decoder thread and a picture consumer is safe.
+unsafe impl Send for PendingCopy {}
+unsafe impl Sync for PendingCopy {}
+
+pub(crate) struct MappedSurface {
+	pub(crate) api: &'static crate::cuvid::Api,
+	pub(crate) raw: crate::sys::cuviddec::CUvideodecoder,
+	pub(crate) address: u64,
+	/// Owner of the decoder that created this mapped surface.
+	pub(crate) owner: Arc<dyn Any + Send + Sync>,
+}
+
+unsafe impl Send for MappedSurface {}
+unsafe impl Sync for MappedSurface {}
+
+impl Drop for PendingCopy {
+	fn drop(&mut self) {
+		let Some(event) = self.event.take() else { return };
+		if self.device.bind().is_err() {
+			// The event and mapped surface are intentionally leaked. Releasing
+			// either while a copy is live can corrupt a later decoder call.
+			self.surface.take().map(|surface| mem::forget(surface));
+			return;
+		}
+		// A drop can happen before the caller explicitly waits. Synchronize
+		// before unmapping the NVDEC surface in that case.
+		if unsafe { self.device.synchronize_event(event) }.is_err() {
+			self.surface.take().map(|surface| mem::forget(surface));
+			return;
+		}
+		if let Some(surface) = self.surface.take() {
+			// SAFETY: the event completed and the decoder still owns this map.
+			unsafe { (surface.api.unmap_video_frame)(surface.raw, surface.address) };
+			drop(surface.owner);
+		}
+		// SAFETY: the event is complete and no longer referenced.
+		unsafe { self.device.destroy_event(event) };
+	}
+}
+
+impl PendingCopy {
+	fn complete(&mut self) -> Result<(), Error> {
+		let Some(event) = self.event.take() else { return Ok(()) };
+		self.device.bind()?;
+		// SAFETY: this event belongs to the current context.
+		unsafe { self.device.synchronize_event(event) }?;
+		if let Some(surface) = self.surface.take() {
+			// SAFETY: all work using the mapped surface has completed.
+			unsafe { (surface.api.unmap_video_frame)(surface.raw, surface.address) };
+			drop(surface.owner);
+		}
+		// SAFETY: the event is complete and no longer referenced.
+		unsafe { self.device.destroy_event(event) };
+		Ok(())
+	}
+}
+
+/// Page-locked host storage for an NV12 picture.
+///
+/// CUDA can DMA directly to and from this allocation. Reuse one instance per
+/// pipeline slot instead of passing pageable slices to every transfer.
+pub struct Pinned {
+	context: Arc<CudaContext>,
+	ptr: std::ptr::NonNull<u8>,
+	len: usize,
+}
+
+// The allocation is ordinary host memory whose access is synchronized by the
+// caller's CUDA operation. It can be moved between threads just like a Vec.
+unsafe impl Send for Pinned {}
+unsafe impl Sync for Pinned {}
+
+impl Pinned {
+	/// Allocate `len` bytes of page-locked host memory.
+	pub fn new(cuda: &Arc<CudaContext>, len: usize) -> Result<Self, Error> {
+		if len == 0 {
+			return Err(Error::Invalid("a pinned allocation cannot be empty".into()));
+		}
+		cuda.bind_to_thread()
+			.map_err(|error| device::error("cuCtxSetCurrent", error))?;
+		let ptr = unsafe { result::malloc_host(len, 0) }.map_err(|error| device::error("cuMemHostAlloc", error))?;
+		let ptr = std::ptr::NonNull::new(ptr.cast())
+			.ok_or_else(|| Error::Invalid("CUDA returned a null host allocation".into()))?;
+		Ok(Self {
+			context: cuda.clone(),
+			ptr,
+			len,
+		})
+	}
+
+	/// Number of bytes in the allocation.
+	#[must_use]
+	pub fn len(&self) -> usize {
+		self.len
+	}
+
+	/// Access the host bytes.
+	#[must_use]
+	pub fn as_slice(&self) -> &[u8] {
+		// SAFETY: CUDA owns a live allocation of exactly `len` bytes.
+		unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+	}
+
+	/// Mutably access the host bytes before queuing an upload.
+	#[must_use]
+	pub fn as_mut_slice(&mut self) -> &mut [u8] {
+		// SAFETY: CUDA owns a live allocation of exactly `len` bytes and `&mut`
+		// excludes concurrent host access.
+		unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+	}
+}
+
+impl Drop for Pinned {
+	fn drop(&mut self) {
+		// Keep the context current before freeing host memory, and leak on a
+		// failed bind rather than risking a driver call in the wrong context.
+		if self.context.bind_to_thread().is_ok() {
+			let _ = unsafe { result::free_host(self.ptr.as_ptr().cast()) };
+		}
+	}
 }
 
 /// Device memory that buffers use one after another, and encoders register.
@@ -234,6 +367,7 @@ impl Buffer {
 			size: raw.size,
 			pitch: raw.pitch,
 			lease: Lease::new(Memory::new(raw.address, owner), Weak::new()),
+			pending: Mutex::new(None),
 		}
 	}
 
@@ -243,6 +377,7 @@ impl Buffer {
 			size: layout.size,
 			pitch: layout.pitch,
 			lease,
+			pending: Mutex::new(None),
 		}
 	}
 
@@ -292,6 +427,8 @@ impl Buffer {
 	/// Returns [`Error::Invalid`] when the sizes or devices differ or either buffer is retired, and
 	/// [`Error::Call`] when the copy fails, leaving the contents unspecified.
 	pub fn copy_from(&mut self, src: &Self) -> Result<(), Error> {
+		self.wait_pending()?;
+		src.wait_pending()?;
 		self.check_usable()?;
 		src.check_usable()?;
 		if self.size != src.size {
@@ -350,6 +487,7 @@ impl Buffer {
 	/// Returns [`Error::Invalid`] unless `nv12` holds exactly the picture, or when the buffer is
 	/// retired, and [`Error::Call`] when the copy fails, leaving the contents unspecified.
 	pub fn upload(&mut self, nv12: &[u8]) -> Result<(), Error> {
+		self.wait_pending()?;
 		self.check_usable()?;
 		let expected = self.packed_len();
 		if nv12.len() != expected {
@@ -375,17 +513,42 @@ impl Buffer {
 		}
 	}
 
+	/// Copy a page-locked NV12 staging allocation into this buffer.
+	pub fn upload_pinned(&mut self, host: &Pinned) -> Result<(), Error> {
+		self.wait_pending()?;
+		self.check_usable()?;
+		self.check_pinned(host)?;
+		self.device.bind()?;
+		let copy = CUDA_MEMCPY2D {
+			srcMemoryType: CUmemorytype::CU_MEMORYTYPE_HOST,
+			srcHost: host.ptr.as_ptr().cast(),
+			..self.write(self.size.copy_of(0, self.width()))
+		};
+		// SAFETY: the context and per-thread stream are current, and `host`
+		// remains alive until this method returns.
+		unsafe {
+			self.device.copy(&copy, Stream::PER_THREAD)?;
+			self.synchronize(Stream::PER_THREAD)
+		}
+	}
+
 	/// Copy the picture to the CPU as tightly packed NV12: `width * height` luma bytes, then half
-	/// as many of interleaved chroma.
+	/// as many of interleaved chroma. The destination is reused across calls.
 	///
 	/// # Errors
 	///
 	/// Returns [`Error::Invalid`] when the buffer is retired, and [`Error::Call`] when the copy fails.
-	pub fn download(&self) -> Result<Vec<u8>, Error> {
+	pub fn download(&self, host: &mut Vec<u8>) -> Result<(), Error> {
+		self.wait_pending()?;
 		self.check_usable()?;
 		self.device.bind()?;
 		// Allocations never exceed `isize`, and a packed picture is no larger than its buffer.
-		let mut host = vec![0u8; self.packed_len()];
+		let len = self.packed_len();
+		host.clear();
+		host.reserve(len);
+		// SAFETY: `reserve` made room for exactly the bytes written by CUDA. The
+		// copy below initializes every byte of the new length.
+		unsafe { host.set_len(len) };
 		let copy = CUDA_MEMCPY2D {
 			dstMemoryType: CUmemorytype::CU_MEMORYTYPE_HOST,
 			dstHost: host.as_mut_ptr().cast(),
@@ -393,16 +556,41 @@ impl Buffer {
 			..self.size.copy_of(self.address(), self.pitch)
 		};
 		// SAFETY: the context is current and the per-thread stream always exists. This buffer is
-		// live NV12 memory and `host` holds every packed row. After a failure the copy may still be
-		// running, so `host` is leaked rather than freed under it.
+		// live NV12 memory and `host` holds every packed row. After a failure the
+		// copy may still be running, so retire the device allocation. The caller
+		// retains ownership of `host` and may choose when to retry it.
 		unsafe {
-			self.device.copy(&copy, Stream::PER_THREAD)?;
+			if let Err(error) = self.device.copy(&copy, Stream::PER_THREAD) {
+				host.clear();
+				return Err(error);
+			}
 			if let Err(error) = self.synchronize(Stream::PER_THREAD) {
-				mem::forget(host);
+				let leaked = mem::take(host);
+				mem::forget(leaked);
 				return Err(error);
 			}
 		}
-		Ok(host)
+		Ok(())
+	}
+
+	/// Copy this buffer into a page-locked NV12 staging allocation.
+	pub fn download_pinned(&self, host: &mut Pinned) -> Result<(), Error> {
+		self.wait_pending()?;
+		self.check_usable()?;
+		self.check_pinned(host)?;
+		self.device.bind()?;
+		let copy = CUDA_MEMCPY2D {
+			dstMemoryType: CUmemorytype::CU_MEMORYTYPE_HOST,
+			dstHost: host.ptr.as_ptr().cast(),
+			dstPitch: self.width() as usize,
+			..self.size.copy_of(self.address(), self.pitch)
+		};
+		// SAFETY: the context and per-thread stream are current, and `host`
+		// remains alive until this method returns.
+		unsafe {
+			self.device.copy(&copy, Stream::PER_THREAD)?;
+			self.synchronize(Stream::PER_THREAD)
+		}
 	}
 
 	/// `copy`, aimed at this buffer.
@@ -435,7 +623,7 @@ impl Buffer {
 	}
 
 	/// Retirement prevents reuse, but the last owner would still free the memory mid-copy.
-	fn retire_and_leak(&self) {
+	pub(crate) fn retire_and_leak(&self) {
 		self.retire();
 		mem::forget(self.lease.memory().owner.clone());
 	}
@@ -450,9 +638,55 @@ impl Buffer {
 		Ok(())
 	}
 
+	/// Wait for an NVDEC copy that owns a mapped output surface. The first
+	/// failed wait retires this buffer and leaks the pending owner because the
+	/// CUDA driver may still be writing both allocations.
+	pub(crate) fn wait_pending(&self) -> Result<(), Error> {
+		let mut pending = lock(&self.pending);
+		let Some(mut copy) = pending.take() else {
+			return Ok(());
+		};
+		if let Err(error) = copy.complete() {
+			self.retire_and_leak();
+			copy.surface.take().map(|surface| mem::forget(surface));
+			mem::forget(copy);
+			return Err(error);
+		}
+		Ok(())
+	}
+
+	/// Attach a recorded copy event and its mapped NVDEC surface to this buffer.
+	///
+	/// # Safety
+	/// `event` and `surface` are live handles in `device`'s current context.
+	pub(crate) unsafe fn set_pending(&self, device: Arc<dyn Device>, event: CUevent, surface: MappedSurface) {
+		*lock(&self.pending) = Some(PendingCopy {
+			device,
+			event: Some(event),
+			surface: Some(surface),
+		});
+	}
+
 	/// The `CUcontext` the memory belongs to.
 	pub(crate) fn context(&self) -> cudarc::driver::sys::CUcontext {
 		self.device.context()
+	}
+
+	fn check_pinned(&self, host: &Pinned) -> Result<(), Error> {
+		if host.context.cu_ctx() != self.context() {
+			return Err(Error::Invalid(
+				"the pinned allocation belongs to another CUDA context".into(),
+			));
+		}
+		if host.len != self.packed_len() {
+			return Err(Error::Invalid(format!(
+				"{} bytes for a {} NV12 picture, which takes {}",
+				host.len,
+				self.size,
+				self.packed_len()
+			)));
+		}
+		Ok(())
 	}
 }
 

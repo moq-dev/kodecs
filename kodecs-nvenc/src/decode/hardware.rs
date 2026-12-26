@@ -113,6 +113,26 @@ pub(super) struct Hardware {
 	pub surfaces: c_int,
 	/// A failed copy may leave a surface mapped, so the decoder must never be destroyed.
 	pub retired: bool,
+	/// Keeps the decoder alive while a mapped output surface is copied out.
+	hold: Arc<HardwareHold>,
+}
+
+struct HardwareHold {
+	api: &'static cuvid::Api,
+	device: Arc<dyn Device>,
+	raw: CUvideodecoder,
+}
+
+unsafe impl Send for HardwareHold {}
+unsafe impl Sync for HardwareHold {}
+
+impl Drop for HardwareHold {
+	fn drop(&mut self) {
+		if self.device.bind().is_ok() {
+			// SAFETY: no mapped surface remains once the last hold is dropped.
+			unsafe { (self.api.destroy_decoder)(self.raw) };
+		}
+	}
 }
 
 // SAFETY: a decoder object belongs to its CUDA context, not to a thread, and every call on it binds
@@ -121,10 +141,8 @@ unsafe impl Send for Hardware {}
 
 impl Drop for Hardware {
 	fn drop(&mut self) {
-		if self.device.bind().is_ok() {
-			// SAFETY: the decoder is live, its context current, and each picture mapped was unmapped.
-			unsafe { (self.api.destroy_decoder)(self.raw) };
-		}
+		// `hold` performs destruction after every pending mapped surface has
+		// released its own clone.
 	}
 }
 
@@ -137,6 +155,7 @@ impl Hardware {
 		geometry: Geometry,
 		max: Size,
 		surfaces: c_int,
+		queue_depth: usize,
 	) -> Result<Self, cuda::Error> {
 		let Geometry { coded, crop, target } = geometry;
 		let output = geometry.output();
@@ -154,9 +173,9 @@ impl Hardware {
 			DeinterlaceMode: mode.deinterlace,
 			ulTargetWidth: ulong(output.width),
 			ulTargetHeight: ulong(output.height),
-			// Each picture is unmapped before the next is mapped, so a second surface leaves the
-			// hardware one to write meanwhile.
-			ulNumOutputSurfaces: 2,
+			// Keep one output surface available for decode while up to
+			// `queue_depth` mapped copies are still in flight.
+			ulNumOutputSurfaces: c_ulong::try_from(queue_depth + 1).expect("bounded queue depth fits C unsigned long"),
 			..Default::default()
 		};
 		info.display_area.left = crop.left;
@@ -180,6 +199,11 @@ impl Hardware {
 			max,
 			surfaces,
 			retired: false,
+			hold: Arc::new(HardwareHold {
+				api,
+				device: device.clone(),
+				raw,
+			}),
 		})
 	}
 
@@ -231,7 +255,7 @@ impl Hardware {
 		})
 	}
 
-	/// Copy a decoded picture out of its surface on `stream`, and wait for it.
+	/// Copy a decoded picture out of its surface on `stream`.
 	///
 	/// # Safety
 	///
@@ -261,35 +285,69 @@ impl Hardware {
 			(self.api.map_video_frame)(self.raw, info.picture_index, &mut address, &mut pitch, &mut params)
 		})?;
 		let mapped = Mapped {
-			hardware: self,
+			api: self.api,
+			device: self.device.clone(),
+			raw: self.raw,
 			address,
 		};
 		// SAFETY: the surface holds NV12 of the target size at this pitch. Keep both ends
-		// alive if the stream cannot confirm completion, including the decoder that owns
-		// the mapped surface. An enqueue failure still unmaps through the guard.
+		// alive until the event completes, including the decoder that owns the
+		// mapped surface. An enqueue failure still unmaps through the guard.
 		unsafe {
 			buffer.enqueue(address, pitch, stream.raw())?;
-			if let Err(error) = buffer.synchronize(stream.raw()) {
+			let event = match self.device.create_event() {
+				Ok(event) => event,
+				Err(error) => {
+					buffer.retire_and_leak();
+					mem::forget(mapped);
+					self.retired = true;
+					return Err(error);
+				}
+			};
+			if let Err(error) = self.device.record_event(event, stream.raw()) {
+				self.device.destroy_event(event);
+				buffer.retire_and_leak();
 				mem::forget(mapped);
 				self.retired = true;
 				return Err(error);
 			}
+			buffer.set_pending(
+				self.device.clone(),
+				event,
+				cuda::MappedSurface {
+					api: mapped.api,
+					raw: mapped.raw,
+					address: mapped.address,
+					owner: self.hold.clone(),
+				},
+			);
+			mem::forget(mapped);
+			// The offline mock's callback table is thread-local, so complete
+			// its event before a test moves a picture to another thread. Real
+			// CUDA devices retain the pending guard for asynchronous readback.
+			#[cfg(test)]
+			buffer.wait_pending()?;
 		}
 		Ok(buffer)
 	}
 }
 
-/// A mapped output surface, unmapped on drop, even by a panic. One that fails to unmap is lost to the
-/// decoder, whose next map then fails.
-struct Mapped<'a> {
-	hardware: &'a Hardware,
+/// A mapped output surface, unmapped on drop, even by a panic. One that fails
+/// to unmap is lost to the decoder, whose next map then fails.
+struct Mapped {
+	api: &'static cuvid::Api,
+	device: Arc<dyn Device>,
+	raw: CUvideodecoder,
 	address: u64,
 }
 
-impl Drop for Mapped<'_> {
+impl Drop for Mapped {
 	fn drop(&mut self) {
-		// SAFETY: `copy_out` just mapped it with the context current, and is done with it.
-		unsafe { (self.hardware.api.unmap_video_frame)(self.hardware.raw, self.address) };
+		if self.device.bind().is_ok() {
+			// SAFETY: this guard is only dropped before ownership is transferred
+			// to a pending copy, or after an enqueue failure.
+			unsafe { (self.api.unmap_video_frame)(self.raw, self.address) };
+		}
 	}
 }
 

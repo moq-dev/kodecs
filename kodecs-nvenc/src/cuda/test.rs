@@ -1,6 +1,12 @@
 use super::*;
 use mock::Mock;
 
+fn download(buffer: &Buffer) -> Result<Vec<u8>, Error> {
+	let mut out = Vec::new();
+	buffer.download(&mut out)?;
+	Ok(out)
+}
+
 /// A picture whose every sample differs from its neighbors', at `pitch` with junk between rows.
 fn picture(size: Size, pitch: u32, seed: u8) -> (Vec<u8>, Vec<u8>) {
 	let (width, pitch) = (size.width as usize, pitch as usize);
@@ -26,17 +32,17 @@ fn copies_both_planes_between_pitches() {
 	let size = Size::new(6, 4);
 	let (packed, padded) = picture(size, 10, 0);
 	let source = device.wrap(size, 10, padded);
-	assert_eq!(source.download().unwrap(), packed);
+	assert_eq!(download(&source).unwrap(), packed);
 
 	let mut copy = allocate(&device, size);
 	assert_eq!((copy.pitch(), copy.size()), (256, size));
 	copy.copy_from(&source).unwrap();
 	drop(source);
-	assert_eq!(copy.download().unwrap(), packed);
+	assert_eq!(download(&copy).unwrap(), packed);
 
 	let mut uploaded = allocate(&device, size);
 	uploaded.upload(&packed).unwrap();
-	assert_eq!(uploaded.download().unwrap(), packed);
+	assert_eq!(download(&uploaded).unwrap(), packed);
 	drop((copy, uploaded));
 	assert_eq!(device.live(), 0);
 }
@@ -76,7 +82,7 @@ fn failed_calls_are_reported() {
 		lock(&device.memory).fail.push(call);
 		assert!(matches!(copy.upload(&[0; 24]), Err(Error::Call { call: failed, .. }) if failed == call));
 		lock(&device.memory).fail.push(call);
-		assert!(matches!(copy.download(), Err(Error::Call { call: failed, .. }) if failed == call));
+		assert!(matches!(download(&copy), Err(Error::Call { call: failed, .. }) if failed == call));
 		copy.copy_from(&source).unwrap();
 	}
 	lock(&device.memory).fail.push("alloc");
@@ -91,13 +97,13 @@ fn synchronization_failure_retires_and_leaks_device_memory() {
 	let mut destination = pool.alloc().unwrap();
 	let source = device.wrap(size, 4, vec![1; 24]);
 	let mut upload = pool.alloc().unwrap();
-	let download = pool.alloc().unwrap();
+	let downloaded = pool.alloc().unwrap();
 
 	lock(&device.memory).fail.extend(["synchronize"; 3]);
 	for result in [
 		destination.copy_from(&source),
 		upload.upload(&[0; 24]),
-		download.download().map(drop),
+		download(&downloaded).map(drop),
 	] {
 		assert!(matches!(
 			result,
@@ -107,11 +113,11 @@ fn synchronization_failure_retires_and_leaks_device_memory() {
 			})
 		));
 	}
-	for buffer in [&destination, &source, &upload, &download] {
-		assert!(matches!(buffer.download(), Err(Error::Invalid(_))));
+	for buffer in [&destination, &source, &upload, &downloaded] {
+		assert!(matches!(download(&buffer), Err(Error::Invalid(_))));
 	}
 	assert!(matches!(upload.upload(&[0; 24]), Err(Error::Invalid(_))));
-	drop((destination, source, upload, download));
+	drop((destination, source, upload, downloaded));
 	assert!(pool.alloc().unwrap().check_usable().is_ok());
 	assert_eq!(lock(&device.memory).allocated, 5, "no retired allocation was recycled");
 	drop(pool);

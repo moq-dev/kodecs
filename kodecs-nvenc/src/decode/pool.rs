@@ -151,7 +151,7 @@ impl Pool {
 		unsafe { caps::check(api, &**device, mode.codec, Coded::Exact(max)) }?;
 		// The GPU's limits are far below `c_int`'s.
 		let geometry = Geometry::new(max, [0, 0, max.width as c_int, max.height as c_int], None)?;
-		self.give(Hardware::new(api, device, mode, geometry, max, SURFACES)?);
+		self.give(Hardware::new(api, device, mode, geometry, max, SURFACES, 1)?);
 		Ok(true)
 	}
 
