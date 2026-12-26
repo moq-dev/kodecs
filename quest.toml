@@ -19,10 +19,13 @@ cache = [
 ]
 # Hosts share passes, so a task whose result depends on anything its digest leaves out must not cache.
 task_cache = "public"
-# Every test runs a recipe.
-invalidate_all = ["justfile"]
-# The Nix the flake imports; flake.nix and flake.lock count already.
-shell = ["nix/"]
+# No gate task reads CI. Omit it so CI and local cache keys match across hosts.
+# Isolated queue slots can read public kixel.quest passes, but not the fleet cache.
+ci = false
+# Select the full gate for workspace and gate definition changes, including lockfile-only diffs.
+invalidate_all = ["Cargo.toml", "Cargo.lock", "justfile", "quest.toml"]
+# The flake also reads these. Quest tracks flake.nix and flake.lock automatically.
+shell = ["nix/", "rust-toolchain.toml"]
 
 # The quest tree, and the root files `quest check` also reads, so any change runs it. The host
 # installs quest, not the dev shell, so no digest names the version that passed.
@@ -35,7 +38,7 @@ run = "just quest-check"
 [tests.lint]
 tier = "gate"
 phase = "fast"
-paths = ["kodecs-*/", "README.md", "llms.txt", "Cargo.toml", "Cargo.lock", ".rustfmt.toml"]
+paths = ["kodecs-*/", "README.md", "llms.txt", ".rustfmt.toml"]
 # It checks the fuzz matrix and which workflows report.yml watches, and tests report-run.sh.
 inputs = [".github/"]
 run = "just lint"
@@ -134,14 +137,13 @@ dev_shell = "verus"
 paths = ["kodecs-h264/src/", "kodecs-h264/verify/"]
 run = "just verify"
 
-# Miri takes only the FFI crates' own changes, not those of the crates they build: it checks their
-# unsafe code, which hands the codec crates only safe calls, and the Nightly runs all five daily.
+# Run Miri on FFI crate changes and the fixtures their tests read. Nightly runs all five
+# suites daily to cover source changes in the codec crates they call.
 [tests.miri-alsa]
 tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-alsa/"]
-inputs = ["Cargo.toml", "Cargo.lock"]
 run = "just miri kodecs-alsa"
 
 [tests.miri-pipewire]
@@ -149,7 +151,6 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-pipewire/"]
-inputs = ["Cargo.toml", "Cargo.lock"]
 run = "just miri kodecs-pipewire"
 
 [tests.miri-vaapi]
@@ -157,7 +158,7 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-vaapi/"]
-inputs = ["Cargo.toml", "Cargo.lock"]
+inputs = ["Cargo.toml", "Cargo.lock", "kodecs-h264/tests/data/", "kodecs-h265/tests/data/"]
 run = "just miri kodecs-vaapi"
 
 [tests.miri-v4l]
@@ -165,7 +166,6 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-v4l/"]
-inputs = ["Cargo.toml", "Cargo.lock"]
 run = "just miri kodecs-v4l"
 
 [tests.miri-nvenc]
@@ -173,5 +173,6 @@ tier = "gate"
 os = ["linux"]
 dev_shell = "nightly"
 paths = ["kodecs-nvenc/"]
-inputs = ["Cargo.toml", "Cargo.lock"]
+# Miri compiles the NVDEC integration tests even though it skips the GPU tests.
+inputs = ["kodecs-h264/tests/data/"]
 run = "just miri kodecs-nvenc"

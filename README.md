@@ -109,7 +109,8 @@ Run the following commands from the checkout to use the same tools as the merge 
 nix develop --command just check  # lint, format, and compile checks (outside Windows, just test lints the test targets)
 nix develop --command just test   # tests, and lints of test, bench, and example targets
 nix develop --command just verify # Verus proofs, Linux only
-nix develop --command just ci     # all of the above for the crates changed since origin/main and their dependents, skipping checks whose inputs already passed (quest.toml); the merge queue runs `just ci --all`
+nix develop --command just ci     # like the queue, check changed crates since origin/main and their dependents, reusing cached passes
+nix develop --command just ci --all --no-cache --no-phases  # run the full gate as Nightly does on Linux
 nix develop --command just fix    # fix what the checks can
 nix develop --command just reference  # test kodecs-h264-reference on Linux, where just ci only lints it
 nix develop --command just nvidia # kodecs-nvenc's NVENC and NVDEC tests on Linux

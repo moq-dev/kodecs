@@ -14,7 +14,7 @@ Decided 2026-12-25 (maintainer-delegated, `/quest-plan` audit):
 
 Root causes:
 
-1. `justfile` (628 lines) is listed in `quest.toml:23` (`invalidate_all = ["justfile"]`), so editing any hardware, nightly, or fuzz recipe collides across PRs and invalidates every `gate` task cache entry.
+1. `justfile` is listed in `quest.toml` under `invalidate_all`, so editing any hardware, nightly, or fuzz recipe collides across PRs and invalidates every `gate` task cache entry.
 2. `justfile:217` (`test *crates: fetch-tests`) unconditionally runs `fetch-tests` (hashing/staging all 99 ITU H.264 conformance archives + Opus vectors) even for `just test kodecs-rtmp` or `just test kodecs-srt`.
 3. `inputs.txt` (144 entries: 99 `h264-*`, 40 `clip-*`, 3 `source-*`, 1 `libopus-*`, 1 `opus-*`) is embedded wholesale by both `kodecs-opus-harness/build.rs:24` and `kodecs-h264-harness/src/inputs.rs:17` and listed in `quest.toml:53-54,81,95-96`, so adding an H.264 benchmark clip invalidates `kodecs-opus-harness`'s C `libopus` build and conformance test cache.
 4. `justfile:327-334` hardcodes 3 `kodecs-nvenc` test names in `leaky=(...)` for `just miri`, and `.github/workflows/fuzz.yml:25-53` + `justfile:137-143` hardcode all 27 fuzz target names, colliding whenever any crate adds or renames a target.
@@ -24,11 +24,11 @@ Implementation:
 1. **Split `justfile` via `just` `import` and narrow `invalidate_all`**:
    - Keep root `justfile` as a thin entry point (`export RUST_BACKTRACE := "1"`, `default:`, and `import 'just/gate.just'`, `import 'just/hw.just'`, `import 'just/nightly.just'`, `import 'just/fuzz.just'`).
    - Group recipes by domain:
-     - `just/gate.just`: `fetch`, `fetch-builds`, `fetch-tests`, `check`, `quest-check`, `lint`, `clippy`, `clippy-reference`, `test`, `verify`, `ci`, `fix`.
+     - `just/gate.just`: `fetch`, `fetch-builds`, `fetch-tests`, `check`, `quest-check`, `lint`, `clippy`, `clippy-reference`, `test`, `verify`, `miri`, `miri-crates`, `ci`, `fix`.
      - `just/hw.just`: `v4l2`, `nvidia`, `vaapi`, `interop`, `pipewire-1_0`.
-     - `just/nightly.just`: `fetch-decoders`, `fetch-bench`, `reference`, `compression`, `miri`, `sanitize`, `semver`, `bench`, `release`.
+     - `just/nightly.just`: `fetch-decoders`, `fetch-bench`, `reference`, `compression`, `sanitize`, `semver`, `bench`, `release`.
      - `just/fuzz.just`: `fuzz`.
-   - Update `quest.toml:23` to `invalidate_all = ["justfile", "just/gate.just"]` so edits to `just/hw.just`, `just/nightly.just`, or `just/fuzz.just` do not invalidate `quest test --tier gate` caches.
+   - Add `just/gate.just` to `[repo] invalidate_all` in `quest.toml`, preserving `Cargo.toml`, `Cargo.lock`, `justfile` and `quest.toml`, so edits to `just/hw.just`, `just/nightly.just`, or `just/fuzz.just` do not invalidate `quest test --tier gate` caches.
    - Replace `miri`'s hardcoded `leaky=(...)` array (`justfile:327-334`) with a naming convention in `kodecs-nvenc` (e.g., grouping intentional-leak retirement tests under `encode::test::leaky::` or a `leaks_` filter), skipping that filter on the default Miri pass and running it under `-Zmiri-ignore-leaks` while failing loud if the leaky filter matches zero tests.
 2. **Split `inputs.txt` into `inputs/` and gate `just test <crates>` fetches**:
    - Split `inputs.txt` into:
@@ -51,6 +51,5 @@ Implementation:
 
 ## Related
 
-- [Switch merge queue to diff-scoped runs and enable shared public task-cache reads](/quest/m1/diff-scoped-merge-queue.md) - also audits `quest.toml` `inputs` and `invalidate_all`
 - [Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget](/quest/m0/nightly-ci-reliability-and-budget.md) - also edits `.github/workflows/fuzz.yml` and `.github/workflows/nightly.yml`
 - [Split Nightly workflow and flake.nix devShells](/quest/m2/split-nightly-and-flake-shells.md) - follow-up splitting `nightly.yml` and `flake.nix` shells

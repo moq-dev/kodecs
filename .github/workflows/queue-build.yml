@@ -76,6 +76,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      # Scope the candidate to the main commit it builds on, even if main has advanced.
+      - name: Resolve diff base
+        run: |
+          if ! git show-ref --verify --quiet refs/remotes/origin/main; then
+            git fetch --no-tags --filter=blob:none origin refs/heads/main:refs/remotes/origin/main
+          fi
+          base=$(git merge-base refs/remotes/origin/main HEAD)
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid queue base '$base'" >&2; exit 1; }
+          echo "BASE=$base" >> "$GITHUB_ENV"
 
       # Local, because every public slot runs on azure-x64 and shares its one
       # persistent store. `local` ignores any MBX_REMOTE_* the slot still
@@ -125,4 +137,4 @@ jobs:
       - name: Check and test the queue candidate
         # exec makes just the step's own process, so a cancel or timeout
         # signals it directly.
-        run: exec nix develop --command just ci
+        run: exec nix develop --command just ci --base "$BASE"

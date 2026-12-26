@@ -1,6 +1,6 @@
 name: Nightly
 
-# Reference decoders use public-async on upstream main. All other jobs stay hosted.
+# The full gate and reference decoders use public-async on upstream main.
 on:
   schedule:
     - cron: "0 7 * * *"
@@ -50,28 +50,6 @@ jobs:
 
       - name: Test
         run: exec nix develop .#ci --command just v4l2
-
-  # Undefined behavior in the FFI crates' unsafe code, interpreted under Miri, which nightly Rust
-  # alone has.
-  miri:
-    name: Miri
-    runs-on: ubuntu-latest
-    if: github.repository == 'moq-dev/kodecs'
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-        with:
-          extra_nix_config: |
-            accept-flake-config = true
-            max-jobs = auto
-
-      # No setup-mbx: `cargo miri` ignores RUSTC_WRAPPER, so mbx would cache none of its builds.
-      - name: Test
-        run: exec nix develop .#just --command just miri
 
   # The FFI crates' live tests under AddressSanitizer and LeakSanitizer, against PipeWire, ALSA's
   # null PCM, vivid, and vicodec.
@@ -190,7 +168,7 @@ jobs:
 
   reference:
     name: Reference decoders
-    runs-on: ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-latest' }}
+    runs-on: &linux-runner ${{ github.ref == 'refs/heads/main' && github.repository == 'moq-dev/kodecs' && fromJSON('["self-hosted","public-async"]') || 'ubuntu-latest' }}
     if: github.repository == 'moq-dev/kodecs'
     timeout-minutes: 60
     # id-token: write is for setup-mbx.
@@ -198,13 +176,15 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
 
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - &install-nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         if: runner.environment != 'self-hosted'
         with:
           extra_nix_config: |
@@ -216,7 +196,8 @@ jobs:
       # bench-plan job saves the Linux entry, as only it knows the baseline's inputs.
       # Self-hosted runners persist ~/.cache/kodecs locally and run under a different workspace
       # depth than hosted runners, so restoring the hosted relative tar path fails on them.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - &restore-inputs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: runner.environment != 'self-hosted'
         with:
           path: ~/.cache/kodecs
@@ -225,12 +206,14 @@ jobs:
             inputs-v2-${{ runner.os }}-
             inputs-${{ runner.os }}-
 
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
+      - &hosted-mbx
+        uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
         if: runner.environment != 'self-hosted'
         with:
           auth: oidc
 
-      - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+      - &local-mbx
+        uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
         if: runner.environment == 'self-hosted'
         id: mbx
         with:
@@ -238,7 +221,8 @@ jobs:
           empty-volume-fallback: false
 
       # Discard workspace outputs across mbx upgrades. The guest manages shared cache eviction.
-      - name: Prepare the cache
+      - &prepare-cache
+        name: Prepare the cache
         if: runner.environment == 'self-hosted'
         env:
           VERSION: ${{ steps.mbx.outputs.mbx-version }}
@@ -258,7 +242,8 @@ jobs:
 
       # The shim is the only thing routing Cargo through mbx; flake.nix puts it
       # in front of the dev shell's toolchain once `mbx setup` installs it.
-      - name: Cargo shim
+      - &cargo-shim
+        name: Cargo shim
         if: runner.environment == 'self-hosted'
         run: |
           mbx setup --yes
@@ -272,6 +257,34 @@ jobs:
       # lints it; this is where a change that breaks its tests shows up.
       - name: Test
         run: exec nix develop .#just --command just reference
+
+  # Catch missing task inputs and interactions between crates the queue checked separately.
+  # The full gate includes all five FFI crates under Miri.
+  gate:
+    name: Full Linux gate
+    runs-on: *linux-runner
+    if: github.repository == 'moq-dev/kodecs'
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # setup-mbx on hosted runners
+    steps:
+      - *checkout
+      - *install-nix
+      # The self-hosted slots supply Quest. The default dev shell does not.
+      - name: Install Quest
+        if: runner.environment != 'self-hosted'
+        run: |
+          cli=$(nix build --no-link --print-out-paths .#quest)
+          echo "$cli/bin" >> "$GITHUB_PATH"
+      - *restore-inputs
+      - *hosted-mbx
+      - *local-mbx
+      - *prepare-cache
+      - *cargo-shim
+      - name: Run every gate task
+        # A lint or quest-check failure must not skip verify or Miri in Nightly.
+        run: exec nix develop --command just ci --all --no-cache --no-phases
 
   # One runner takes about 85 minutes to time every benchmark on both trees, past the hosted
   # 60-minute budget, so bench-plan lists them and bench times a share of each on its own runner,

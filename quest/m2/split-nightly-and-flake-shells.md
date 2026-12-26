@@ -15,16 +15,16 @@ Decided 2026-12-25 (maintainer-delegated, `/quest-plan` audit):
 Implementation:
 
 1. **Split hosted jobs out of `.github/workflows/nightly.yml` into domain workflows**:
-   - Keep `.github/workflows/nightly.yml` (`name: Nightly`) for `reference` (and any other job targeting `[self-hosted, public-async]`, which `dotfiles/nixos/modules/ci-public-workflows.nix` admits by exact workflow path `kodecs/.github/workflows/nightly.yml@refs/heads/main`).
+   - Keep `.github/workflows/nightly.yml` (`name: Nightly`) for `reference` and `gate` (and any other job targeting `[self-hosted, public-async]`, which `dotfiles/nixos/modules/ci-public-workflows.nix` admits by exact workflow path `kodecs/.github/workflows/nightly.yml@refs/heads/main`).
    - Move hosted jobs into cohesive scheduled workflows keeping `workflow_dispatch`:
-     - `.github/workflows/nightly-ffi.yml` (`name: Nightly-FFI`): `v4l2`, `miri`, `sanitize` (including `pipewire-1_0`).
+     - `.github/workflows/nightly-ffi.yml` (`name: Nightly-FFI`): `v4l2`, `sanitize` (including `pipewire-1_0`).
      - `.github/workflows/nightly-compat.yml` (`name: Nightly-Compat`): `semver`, `interop`, `windows`.
      - `.github/workflows/nightly-bench.yml` (`name: Nightly-Benchmarks`): `bench-plan`, `bench`, `bench-report`.
    - In `nightly-bench.yml`'s baseline lookup (`gh api repos/$GITHUB_REPOSITORY/actions/workflows/.../runs`), query `nightly-bench.yml` first and fall back to historical `nightly.yml` runs until `nightly-bench.yml` has its first passing scheduled run on `main`, so the first night after splitting does not lose its benchmark baseline.
    - Update both `.github/workflows/report.yml` and `.github/workflows/alert.yml` `workflow_run.workflows` lists to keep `Nightly` and add the new scheduled workflows (`Nightly-FFI`, `Nightly-Compat`, `Nightly-Benchmarks`) (`just lint` at `justfile:145-165` enforces exact 1-to-1 sync and currently matches single-token `[^ :]*` names like `nix-cache`; keep single-token names or relax `just lint`'s regex to match spaces). Keep `.github/report-run.test/test.sh` passing (its recorded API fixtures test `report-run.sh`'s generic issue lifecycle).
 2. **Factor `flake.nix` `devShells` into `nix/shells/`**:
    - Extract the 14 inline `devShells` definitions (`default`, `ci`, `just`, `release`, `verus`, `fuzz`, `nightly`, `reference-build`, `reference`, `bench`, `vaapi`, `interop`, `pipewire-1_0`, `clips`) into modular files under `nix/shells/` (e.g., `nix/shells/common.nix`, `nix/shells/ci.nix`, `nix/shells/hw.nix`, `nix/shells/reference.nix`, `nix/shells/nightly.nix`), imported from `flake.nix`.
-   - `quest.toml:25` (`shell = ["nix/"]`) already tracks `nix/` for task selection. `[tests.clippy-reference]` and `[tests.verify]` key their passes on the selected `dev_shell` derivation. Confirm no shell derivation changes unexpectedly (compatible whether [Deduplicate flake.lock inputs and move release tools out of shared dev-shell](/quest/m2/dep-trim/nix-flake-and-shells.md) lands before or after).
+   - `[repo] shell` in `quest.toml` already tracks `nix/` for task selection. `[tests.clippy-reference]` and `[tests.verify]` key their passes on the selected `dev_shell` derivation. Confirm no shell derivation changes unexpectedly (compatible whether [Deduplicate flake.lock inputs and move release tools out of shared dev-shell](/quest/m2/dep-trim/nix-flake-and-shells.md) lands before or after).
 3. **Verification**:
    - Evaluate every `devShells.<name>` in `flake.nix` and confirm identical packages and `shellHook` behavior.
    - Run `nix develop --command just ci` (including `just lint` verifying `report.yml`/`alert.yml` sync and `.github/report-run.test/test.sh`), `actionlint`, and `zizmor --offline .github`.

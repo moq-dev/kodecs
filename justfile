@@ -719,10 +719,10 @@ verify *args:
 		--check-cfg 'cfg(feature, values("decode", "encode", "internals"))' \
 		kodecs-h264/verify/lib.rs "$@"
 
-# The gate the merge queue runs (queue-build.yml); run it before pushing. Elsewhere than Windows it
-# runs quest.toml's gate tasks at once, on the crates changed since origin/main and their dependents,
-# each skipped when its inputs match a recorded pass (`quest test --help`). `--all` takes every
-# crate, as the queue does, and `--no-cache` skips nothing. Windows ignores the arguments and runs all.
+# Run before pushing. The queue passes --base at the merge base with origin/main, selecting
+# changed crates and their dependents. Cargo.toml, Cargo.lock, flake.nix, flake.lock, justfile
+# and quest.toml select the full gate. Nightly runs just ci --all --no-cache --no-phases.
+# Windows ignores the arguments and runs all recipes in turn.
 [positional-arguments]
 ci *args:
 	#!/usr/bin/env bash
@@ -734,12 +734,15 @@ ci *args:
 		just test
 		exec just verify
 	fi
-	# A crate's change can only be told from main's history, which the queue's checkout leaves out, and
-	# the queue tests every crate whatever a change should reach.
+	# Actions checkouts without an explicit scope may lack the history for a diff.
+	scope=()
 	if [[ -n ${GITHUB_ACTIONS:-} ]]; then
-		set -- --all "$@"
+		scope=(--all)
+		for arg in "$@"; do
+			case "$arg" in --base|--base=*|--all) scope=(); break ;; esac
+		done
 	fi
-	exec quest test --tier gate "$@"
+	exec quest test --tier gate "${scope[@]}" "$@"
 
 # Fix what the checks can fix themselves.
 fix: fetch-builds
