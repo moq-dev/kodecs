@@ -83,7 +83,7 @@ AVX2 chosen at runtime, AArch64's NEON) and the compiler's own contraction, on x
 AArch64 Linux, Apple platforms, and Windows with MSVC. Other targets build only the scalar
 library. The harness loads the shared libraries at runtime so they can share a process.
 
-The libopus tarball and RFC 8251's vectors are pinned by SHA-256 in [`/inputs.txt`](../inputs.txt).
+The libopus tarball and RFC 8251's vectors are pinned by SHA-256 in [`/inputs/opus.txt`](../inputs/opus.txt).
 `just fetch` unpacks them into
 `${XDG_CACHE_HOME:-~/.cache}/kodecs` (`just check`, `just test`, and `just fuzz` fetch the inputs they need first); run it before a bare `cargo` command. Without them the
 build or the tests fail.

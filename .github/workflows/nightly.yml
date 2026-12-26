@@ -354,7 +354,7 @@ jobs:
           # Skip setup and leave the matrix empty only on unchanged scheduled runs.
           if [[ $GITHUB_EVENT_NAME == schedule && -n $base ]]; then
             changes=$(git diff --name-only --no-renames "$base" HEAD -- \
-              'kodecs-*' Cargo.toml Cargo.lock inputs.txt 'flake.*' rust-toolchain.toml justfile)
+              'kodecs-*' Cargo.toml Cargo.lock inputs/ 'flake.*' rust-toolchain.toml justfile just/gate.just just/nightly.just)
             if [[ -z $changes ]]; then
               echo "Benchmark inputs unchanged since $base."
               exit 0

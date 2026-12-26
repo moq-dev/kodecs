@@ -1,5 +1,4 @@
-//! The hash-pinned inputs `/inputs.txt` lists, which `just fetch` downloads into the shared input
-//! cache.
+//! Hash-pinned H.264 inputs in `/inputs/`, downloaded by `just fetch` into the shared cache.
 
 use std::path::PathBuf;
 
@@ -12,27 +11,32 @@ pub(crate) struct Input {
 	pub url: &'static str,
 }
 
-/// Every input `/inputs.txt` lists.
+/// Every H.264 input, including benchmark clips and their sources.
 pub(crate) fn all() -> impl Iterator<Item = Input> {
-	include_str!("../../inputs.txt")
-		.lines()
-		.filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
-		.map(|line| {
-			let mut fields = line.split_whitespace();
-			let mut next = || fields.next().expect("inputs.txt lines have three fields");
-			Input {
-				name: next(),
-				sha256: next(),
-				url: next(),
-			}
-		})
+	[
+		include_str!("../../inputs/h264-conformance.txt"),
+		include_str!("../../inputs/h264-clips.txt"),
+		include_str!("../../inputs/h264-sources.txt"),
+	]
+	.into_iter()
+	.flat_map(str::lines)
+	.filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+	.map(|line| {
+		let mut fields = line.split_whitespace();
+		let mut next = || fields.next().expect("input manifest lines have three fields");
+		Input {
+			name: next(),
+			sha256: next(),
+			url: next(),
+		}
+	})
 }
 
 /// The input named `name`.
 pub(crate) fn find(name: &str) -> Result<Input> {
 	all()
 		.find(|input| input.name == name)
-		.ok_or_else(|| Error::Missing(format!("inputs.txt lists no {name}")))
+		.ok_or_else(|| Error::Missing(format!("no input manifest lists {name}")))
 }
 
 impl Input {

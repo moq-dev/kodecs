@@ -72,7 +72,7 @@ fn captures() -> &'static [Capture] {
 	static CAPTURES: OnceLock<Vec<Capture>> = OnceLock::new();
 	CAPTURES.get_or_init(|| {
 		let names = clip::captures();
-		assert!(!names.is_empty(), "inputs.txt lists captures");
+		assert!(!names.is_empty(), "inputs/h264-clips.txt lists no captures");
 		std::thread::scope(|scope| {
 			let captures = names
 				.into_iter()

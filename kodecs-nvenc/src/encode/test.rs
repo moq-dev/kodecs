@@ -184,7 +184,7 @@ fn a_refused_picture_can_be_tried_again() {
 /// The driver may go on using the buffers of a picture that failed after it was accepted, so they
 /// leak, and nothing follows. The rest is still released, and the session destroyed.
 #[test]
-fn a_lost_picture_ends_the_encoder() {
+fn leaks_on_a_lost_picture_and_ends_the_encoder() {
 	let need_more = NVENCSTATUS::NV_ENC_ERR_NEED_MORE_INPUT;
 	for (call, status) in [
 		("encode", need_more),
@@ -224,7 +224,7 @@ fn a_lost_picture_ends_the_encoder() {
 /// Nothing touches a lost picture's input again, since the driver may still read it: not a copy, not
 /// another encoder, and not the decoder whose pool the buffer came from.
 #[test]
-fn a_lost_picture_retires_its_input() {
+fn leaks_on_a_lost_picture_and_retires_its_input() {
 	let device = Mock::new();
 	let pool = Buffers::new(&device.shared(), SIZE, 2).unwrap();
 	let (mut other, mut input) = (pool.alloc().unwrap(), pool.alloc().unwrap());
@@ -262,7 +262,7 @@ fn a_lost_picture_retires_its_input() {
 
 /// Memory the driver would not unregister may still be in use, so it leaks.
 #[test]
-fn a_failed_unregister_leaks_the_memory() {
+fn leaks_memory_on_a_failed_unregister() {
 	let device = Mock::new();
 	let mut encoder = open(&device);
 	encoder.encode(&buffer(&device), Force::None).unwrap();

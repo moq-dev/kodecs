@@ -4,7 +4,7 @@
 
 Split the hosted jobs out of the monolithic 686-line `.github/workflows/nightly.yml` into domain-scoped scheduled workflows (keeping `public-async` jobs in `nightly.yml` so the runner allowlist stays valid without a dotfiles change, and updating `report.yml`, `alert.yml`, and `just lint` in lockstep) and move `flake.nix`'s 14 inline `devShells` definitions into `nix/shells/*.nix` so independent Nightly job changes and Nix shell edits stop colliding across concurrent PRs.
 
-Non-goals: changing Nightly benchmark selection, action pins, or runner budgets (owned by `m0` Nightly quests), deduplicating `flake.lock` inputs or moving `release-plz`/`cargo-semver-checks` into `devShells.release` (owned by [Deduplicate flake.lock inputs and move release tools out of shared dev-shell](/quest/m2/dep-trim/nix-flake-and-shells.md)), or changing `justfile`/`inputs.txt` (owned by [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md)).
+Non-goals: changing Nightly benchmark selection, action pins, or runner budgets (owned by `m0` Nightly quests), deduplicating `flake.lock` inputs or moving `release-plz`/`cargo-semver-checks` into `devShells.release` (owned by [Deduplicate flake.lock inputs and move release tools out of shared dev-shell](/quest/m2/dep-trim/nix-flake-and-shells.md)), or changing the recipes in `just/` or the manifests in `inputs/`.
 
 ## Plan
 
@@ -37,4 +37,3 @@ Implementation:
 
 - [Cut Nightly Rust benchmark runtime 4x via lazy Opus references and C-reference filtering](/quest/m0/nightly-bench-speedups.md) - `m0` Nightly benchmark changes in `nightly.yml`
 - [Deduplicate flake.lock inputs and move release tools out of shared dev-shell](/quest/m2/dep-trim/nix-flake-and-shells.md) - also edits `flake.nix` `dev-shell` and `devShells.release`
-- [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md) - sibling conflict-magnet split

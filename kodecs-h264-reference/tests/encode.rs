@@ -19,7 +19,7 @@ fn sources() -> &'static [Source] {
 	static SOURCES: OnceLock<Vec<Source>> = OnceLock::new();
 	SOURCES.get_or_init(|| {
 		let names = source::sources();
-		assert!(!names.is_empty(), "inputs.txt lists no sources");
+		assert!(!names.is_empty(), "inputs/h264-sources.txt lists no sources");
 		names
 			.iter()
 			.map(|name| Source::open(name).unwrap_or_else(|err| panic!("{name}: {err}")))

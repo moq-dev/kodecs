@@ -16,7 +16,24 @@ permissions:
   contents: read
 
 jobs:
+  discover:
+    if: github.repository == 'moq-dev/kodecs'
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: targets
+        run: |
+          matrix=$(bash .github/fuzz-targets.sh)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   fuzz:
+    needs: discover
+    env:
+      TARGET: ${{ matrix.target }}
     name: Fuzz (${{ matrix.target }})
     if: github.repository == 'moq-dev/kodecs'
     # kernels compares the x86_64 SIMD kernels with their scalar twins, so it needs that.
@@ -24,35 +41,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        target:
-          - amf0
-          - differential
-          - h265
-          - h265_differential
-          - kernels
-          - mpegts_demux
-          - mpegts_mux_rate
-          - mpegts_pes
-          - mpegts_psi
-          - mpegts_release_clock
-          - mpegts_schedule
-          - mpegts_step
-          - mpegts_video
-          - opus_decode
-          - opus_encode
-          - rtmp_chunk
-          - rtmp_handshake
-          - session
-          - spa_pod
-          - split
-          - srt_caller
-          - srt_connection
-          - srt_listener
-          - srt_packet
-          - stream
-          - vaapi_h264
-          - vaapi_h265
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,11 +66,11 @@ jobs:
 
       - name: Fuzz
         # A low per-input timeout, so unbounded work an input causes is a finding.
-        run: exec nix develop .#just --command just fuzz ${{ matrix.target }} -- -max_total_time=300 -timeout=10
+        run: exec nix develop .#just --command just fuzz "$TARGET" -- -max_total_time=300 -timeout=10
 
       - name: Minimize corpus
         if: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '0 8 * * 1' }}
-        run: exec nix develop .#just --command just fuzz --minimize ${{ matrix.target }}
+        run: exec nix develop .#just --command just fuzz --minimize "$TARGET"
 
       - name: Save corpus
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

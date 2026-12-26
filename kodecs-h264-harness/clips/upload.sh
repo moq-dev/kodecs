@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Uploads clips to the public B2 bucket kodecs-moq-dev, each under <sha256>/<file name> so an
-# upload never changes what an older inputs.txt pins, and prints the inputs.txt line of each:
+# upload never changes older pins. Prints entries for inputs/h264-clips.txt or inputs/h264-sources.txt:
 # clip-<name> for encode.sh's <name>.264 files, and source-<name> for a sources.sh directory
 # packed whole with `tar -czf <name>.tar.gz <name>`, keeping the top directory `just fetch` strips.
 #
