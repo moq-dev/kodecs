@@ -35,5 +35,4 @@ Implementation:
 ## Related
 
 - [Fix macOS git, vaapi/mpegts feature leak, aarch64 sanitize, and Windows compile check](/quest/m1/dev-shell-verus-and-platforms.md) - also edits `flake.nix` `dev-shell`
-- [Invoke verus directly against Nix's prebuilt libvstd and set quest.toml dev_shell](/quest/m1/verus-direct-invocation.md) - sibling Nix/`quest.toml` shell cleanup
 - [Configure release-plz to semver-check only default features](/quest/m1/release-plz-semver-features.md) - sibling `release-plz` / `cargo-semver-checks` work

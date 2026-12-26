@@ -53,11 +53,11 @@ run = "just clippy $QUEST_UNITS"
 kodecs-h264-harness = ["inputs.txt"]
 kodecs-opus-harness = ["inputs.txt"]
 
-# kodecs-h264-reference alone: a crate missing from exclude_units only reruns this for nothing. It
-# runs in the .#reference-build shell, whose derivation the digest leaves out, so the flake is an input.
+# Only kodecs-h264-reference needs the reference libraries and bindgen.
 [tests.clippy-reference]
 tier = "gate"
 os = ["linux"]
+dev_shell = "reference-build"
 workspace = "cargo"
 exclude_units = [
     "kodecs-alsa",
@@ -74,7 +74,7 @@ exclude_units = [
     "kodecs-v4l",
     "kodecs-vaapi",
 ]
-inputs = ["clippy.toml", "flake.nix", "flake.lock", "nix/"]
+inputs = ["clippy.toml"]
 run = "just clippy-reference"
 
 [tests.clippy-reference.unit_inputs]
@@ -126,11 +126,10 @@ run = "just doctest $QUEST_UNITS"
 kodecs-h264-harness = ["inputs.txt"]
 kodecs-opus-harness = ["inputs.txt"]
 
-# kodecs-h264's sources that kodecs-h264/verify/lib.rs proves, in the .#verus shell, whose
-# derivation the digest leaves out, so the flake is an input as well as a selector.
+# Include all sources so new modules imported by the proof crate also trigger verification.
 [tests.verify]
 tier = "gate"
 os = ["linux"]
+dev_shell = "verus"
 paths = ["kodecs-h264/src/", "kodecs-h264/verify/"]
-inputs = ["flake.nix", "flake.lock", "nix/"]
 run = "just verify"

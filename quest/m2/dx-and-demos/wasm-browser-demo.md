@@ -19,7 +19,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` — Rattle-first policy):
 Implementation:
 
 1. **Isolated WASM wrapper crate (`demo/wasm/`)**:
-   - Create `demo/wasm/Cargo.toml` with its own `[workspace]` (mirroring `kodecs-h264/verify/Cargo.toml`) so `wasm-bindgen` never enters root `Cargo.lock` or `just ci`. Depend on `kodecs-h264`, `kodecs-h265`, and `kodecs-opus` via relative path.
+   - Create `demo/wasm/Cargo.toml` with its own `[workspace]` so `wasm-bindgen` never enters root `Cargo.lock` or `just ci`. Depend on `kodecs-h264`, `kodecs-h265`, and `kodecs-opus` via relative path.
    - Expose clean, minimal JS/WASM bindings for:
      - H.264 decoder (whole-AU and chunked `Decoding::push`/`finish` with macroblock progress + cropped I420 plane export + `flush()` drain), H.264 encoder (`Rate::Quantizer`/`Variable`/`Constant`, live `set_rate`, forced keyframes, PSNR vs source), and H.264/H.265 syntax inspection (`Parser`, `Sps`, `Pps`, `Vps`, `SliceHeader`, `check_decoder_scope`).
      - Opus encoder + decoder (`Mapping::family0`, bitrate, frame duration, DTX, exact-length PLC, `final_range`, `in_dtx`, TOC mode/bandwidth inspection).

@@ -51,7 +51,6 @@ Implementation:
 
 ## Related
 
-- [Invoke verus directly against Nix's prebuilt libvstd and set quest.toml dev_shell](/quest/m1/verus-direct-invocation.md) - also edits `justfile` `verify` recipe and `quest.toml`
 - [Speed up Miri 6.5x and gate FFI crate changes on path-scoped Miri in quest.toml](/quest/m1/ffi-miri-gate.md) - also edits `justfile` `miri` recipe and `quest.toml`
 - [Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download](/quest/m1/gpu-ffi-dma-and-surface-soundness.md) - registers intentional-leak `kodecs-nvenc` Miri tests
 - [Fix macOS git, vaapi/mpegts feature leak, aarch64 sanitize, and Windows compile check](/quest/m1/dev-shell-verus-and-platforms.md) - also edits `justfile` `sanitize` and `clippy` recipes

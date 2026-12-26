@@ -9,7 +9,6 @@ Eliminate recurring cross-host cold-start and platform stalls: ship `pkgs.git` i
 Decided 2026-12-24 (maintainer, `/quest-plan` audit):
 
 - ✅ Include the four platform/DX fixes together: `pkgs.git` in `dev-shell` (`#466`), `default-features = false` on `kodecs-vaapi`'s and `kodecs-mpegts`'s `kodecs-h264` deps (`#467`), aarch64 `just sanitize` (`#496`), and an `x86_64-pc-windows-gnu` compile check in `flake.nix`'s `dev-shell` (rejected: skipping the Windows cross-check or `#496`).
-- ✅ Split Verus out into [verus-direct-invocation](/quest/m1/verus-direct-invocation.md), superseding the earlier shared `~/.cache/kodecs/verus` + `cargo clean` target-cache plan with direct `verus` invocation against Nix's prebuilt `libvstd.rlib`/`vstd.vir` (4.79 s cold & warm, zero mutable cache).
 
 Implementation:
 
@@ -38,4 +37,3 @@ Implementation:
 ## Related
 
 - [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md) - if landed first, update `clippy` in `just/gate.just` and `sanitize` in `just/nightly.just`
-- [Invoke verus directly against Nix's prebuilt libvstd and set quest.toml dev_shell](/quest/m1/verus-direct-invocation.md) - supersedes the Verus caching item previously planned here

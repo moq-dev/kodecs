@@ -17,13 +17,12 @@ of [main](https://github.com/moq-dev/kodecs/commit/27410bbf213e5e8dac4d4484f3ee2
   dev-dependencies and running the RTMP, SRT and VA-API model checks.
 - Resolve each `*/fuzz/Cargo.toml` separately on the nightly pinned in
   `flake.nix` (2026-11-22). All eight used `libfuzzer-sys` 0.4.13. Check
-  checksums and yanks across the workspace, proof and fuzz locks. All 190
-  distinct registry versions passed.
-- Match `kodecs-h264/verify/Cargo.lock` to the Verus Linux binaries in
-  `nix/verus.nix`. Both still target December 6. Test the
+  checksums and yanks across the workspace and fuzz locks. The previous
+  audit also covered the retired proof lock and all 190 distinct registry versions passed.
+- Check the Verus Linux release in `nix/verus.nix`, which bundles its own
+  prebuilt `vstd`. The December 6 pin was current in the last audit. Test the
   [December 13 release](https://github.com/verus-lang/verus/releases/tag/release%2F0.2026.12.13.c2ee748)
-  with `vstd` 0.0.0-2026-12-13-1030 and Rust 1.100.1 before moving both
-  pins together. The December 20 `vstd` preceded matching binaries.
+  with Rust 1.100.1 using `just verify` before updating the pin.
 - Compare the workspace `rust-toolchain.toml` build pin with
   [MoQ's](https://github.com/moq-dev/moq/blob/1d829b0c98cf7caaad05355f006fa03daab9ae35/rust-toolchain.toml)
   for shared mbx artifacts (both 1.98.1). Fresh default-feature consumers

@@ -3,7 +3,7 @@
 # Verus is a rustc driver linked against one exact toolchain's librustc_driver, so this
 # wraps its release build with that toolchain instead of the rustup install its launcher
 # expects. Bump `version` and `toolchain` together: the release's rust-toolchain.toml
-# names the toolchain, and each proof manifest's vstd pin must match the release's date.
+# names the toolchain. The release bundles the matching libvstd.rlib and vstd.vir.
 {
   pkgs,
   rust-bin,
@@ -47,14 +47,10 @@ pkgs.stdenv.mkDerivation {
     runHook preInstall
     mkdir -p $out/libexec/verus $out/bin
     cp -r . $out/libexec/verus
-    for bin in verus cargo-verus; do
-      # Verus records its resolved z3 path in Cargo depinfo (`# env-dep:VERUS_Z3_PATH=...`).
-      # Leaving it unset in Cargo's environment invalidates vstd on every `cargo verus verify`.
-      makeWrapper $out/libexec/verus/$bin $out/bin/$bin \
-        --set VERUS_USE_RUSTUP 0 \
-        --set-default VERUS_Z3_PATH $out/libexec/verus/z3 \
-        --prefix PATH : ${toolchain}/bin
-    done
+    makeWrapper $out/libexec/verus/verus $out/bin/verus \
+      --set VERUS_USE_RUSTUP 0 \
+      --set-default VERUS_Z3_PATH $out/libexec/verus/z3 \
+      --prefix PATH : ${toolchain}/bin
     runHook postInstall
   '';
   passthru = { inherit toolchain; };

@@ -228,8 +228,11 @@ clippy-reference: fetch-builds
 	#!/usr/bin/env bash
 	set -euo pipefail
 	if [ "$(uname -s)" = Linux ]; then
-		nix develop .#reference-build --command \
-			cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
+		shell=()
+		if [ -z "${BINDGEN_EXTRA_CLANG_ARGS:-}" ] || ! pkg-config --exists libavcodec x264 libvmaf; then
+			shell=(nix develop .#reference-build --command)
+		fi
+		exec "${shell[@]}" cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
 	else
 		echo "just check: skipped kodecs-h264-reference, as it needs Nix's FFmpeg, x264, and libvmaf on Linux" >&2
 	fi
@@ -568,18 +571,25 @@ bench *args:
 	fi
 	exec nix develop .#bench --command swole bench "$@"
 
-# Prove kodecs-h264's parsers, reference picture management, and kernel calls with Verus, in the flake's .#verus
-# shell, whose pinned toolchain the default shell leaves out. Verus releases only for Linux,
-# so elsewhere this skips, saying so, and the merge queue proves it.
-verify:
+# Prove kodecs-h264's parsers, reference picture management, and kernel calls on Linux.
+# Pass Verus flags directly, e.g. `just verify --verify-module decode::mc --time`.
+[positional-arguments]
+verify *args:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	if [ "$(uname -s)" != Linux ]; then
 		echo "just verify: skipped, as Verus runs only on Linux; the merge queue runs it" >&2
 		exit 0
 	fi
-	nix develop .#verus --command cargo verus verify --locked --manifest-path kodecs-h264/verify/Cargo.toml \
-		--target-dir "${CARGO_TARGET_DIR:-target}/verus"
+	shell=()
+	if ! command -v verus > /dev/null; then
+		shell=(nix develop .#verus --command)
+	fi
+	exec "${shell[@]}" verus --crate-type=lib --edition=2024 --cfg 'feature="decode"' \
+		--check-cfg 'cfg(verus_only)' --check-cfg 'cfg(verus_keep_ghost)' \
+		--check-cfg 'cfg(verus_keep_ghost_body)' --check-cfg 'cfg(fuzzing)' --check-cfg 'cfg(test)' \
+		--check-cfg 'cfg(feature, values("decode", "encode", "internals"))' \
+		kodecs-h264/verify/lib.rs "$@"
 
 # The gate the merge queue runs (queue-build.yml); run it before pushing. Elsewhere than Windows it
 # runs quest.toml's gate tasks at once, on the crates changed since origin/main and their dependents,

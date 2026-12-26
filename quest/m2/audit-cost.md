@@ -54,7 +54,7 @@ Check first:
   substitute the nightly toolchain, and Sanitizers' [second scheduled
   run](https://github.com/moq-dev/kodecs/actions/runs/51087196735) hit 55 of 55
   mbx lookups. Miri runs without mbx, as `cargo miri` ignores `RUSTC_WRAPPER`.
-- Separate shell setup from Cargo time in `just verify` and release-plz time
+- Separate shell setup from direct Verus time in `just verify` and release-plz time
   in Plz before changing either cache. The release mean still exceeds the
   previous 25–35 s estimate. Recheck Rust pin alignment with MoQ's
   `rust-toolchain.toml`.

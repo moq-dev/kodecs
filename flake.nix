@@ -231,6 +231,7 @@
             in
             pkgs.mkShell {
               packages = [
+                pkgs.just
                 verus
                 verus.toolchain
               ];
