@@ -43,6 +43,5 @@ regression test in `kodecs-nvenc/tests/nvdec.rs`.
 
 ## Related
 
-- [Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download](/quest/m1/gpu-ffi-dma-and-surface-soundness.md) - also edits `kodecs-nvenc/src/decode/hardware.rs`; preserve sync-failure `Hardware` leak invariants on teardown
 - [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md) - sibling NVDEC bounds in `kodecs-nvenc/src/decode/state.rs`
 - [Nightly NVIDIA](/quest/m1/nightly-nvidia.md) - hardware test coverage

@@ -562,3 +562,36 @@ fn reset_forgets_the_previous_streams_reorder_shortfall() {
 	finish(&mut decoder, 0);
 	assert_eq!(decoder.ready.len(), 4, "the new stream outputs immediately");
 }
+/// A second thread cannot start another mapping while the first is copying pixels.
+#[test]
+fn downloads_share_one_mapping_at_a_time() {
+	use crate::codec::Codec;
+	use crate::mock::{Mock, State};
+	use std::sync::{mpsc, TryLockError};
+
+	let (display, mock) = Mock::open(State::default());
+	let mut decoder = super::Decoder::from_display(display, Codec::H264).unwrap();
+	let mut frames = decoder.decode_exported(&gap_before_a_non_reference()[0].0, 42).unwrap();
+	frames.extend(decoder.flush_exported().unwrap());
+	let [frame] = &frames[..] else {
+		panic!("one picture: {frames:?}");
+	};
+
+	std::thread::scope(|scope| {
+		let (mapped, wait_mapped) = mpsc::channel();
+		let (resume, wait_resume) = mpsc::channel();
+		mock.state().on_map = Some(Box::new(move || {
+			mapped.send(()).unwrap();
+			wait_resume.recv().unwrap();
+		}));
+		let first = scope.spawn(|| frame.download().unwrap());
+		wait_mapped.recv().unwrap();
+		// Probe while the driver holds the first mapping. No scheduler timing is needed.
+		let busy = matches!(frame.surface.download_lock.try_lock(), Err(TryLockError::WouldBlock));
+		resume.send(()).unwrap();
+		let second = frame.download().unwrap();
+		assert!(busy);
+		assert_eq!(second.timestamp, 42);
+		assert_eq!(first.join().unwrap().data, second.data);
+	});
+}

@@ -86,6 +86,7 @@ impl SurfacePool {
 		Ok(PooledSurface {
 			surface: Some(surface),
 			free: Arc::downgrade(&self.free),
+			download_lock: Mutex::new(()),
 		})
 	}
 }
@@ -104,6 +105,8 @@ pub(crate) struct PooledSurface {
 	/// Where to return the surface. Empty for a surface that came from
 	/// somewhere other than a pool, which is destroyed on drop.
 	free: Weak<FreeList>,
+	/// Serializes image derivation and mapping for concurrent exported-frame downloads.
+	pub(crate) download_lock: Mutex<()>,
 }
 
 impl PooledSurface {
@@ -112,6 +115,7 @@ impl PooledSurface {
 		Self {
 			surface: Some(surface),
 			free: Weak::new(),
+			download_lock: Mutex::new(()),
 		}
 	}
 

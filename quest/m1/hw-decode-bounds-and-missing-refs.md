@@ -46,7 +46,6 @@ Changes:
 ## Related
 
 - [Clear stale NVDEC timestamp slots across sequence changes, flushes, and unpaired second fields](/quest/m1/nvdec-timestamp-attribution.md) - also edits `kodecs-nvenc/src/decode/state.rs`
-- [Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download](/quest/m1/gpu-ffi-dma-and-surface-soundness.md) - also edits `kodecs-vaapi/src/decode.rs` and `kodecs-nvenc/src/decode/state.rs`
 - [Fix NVDEC/NVENC concurrency segfault](/quest/m1/nvenc-nvdec-concurrency-segfault.md) - sibling NVDEC teardown fix in `kodecs-nvenc/src/decode/`
 - [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m2/h264-streaming-slice-header.md) - edits adjacent `kodecs-vaapi/src/decode.rs:634,655`; preserve the Level 6.2 `Parser` budget at `:633`
 - [Make kodecs-vaapi encode and decode async rings with pooled staging](/quest/m2/hw-async-pipeline/vaapi.md) - adds breaking typed `DecodeErrorKind` and `#[non_exhaustive]` `decode::Config` with configurable `max_size`/`max_level`

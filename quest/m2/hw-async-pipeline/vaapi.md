@@ -100,9 +100,8 @@ Design:
     `flush()`, caching the NV12 `VAImageFormat` and a reusable staging `VAImage`
     on `Sequence` instead of calling `query_image_formats()` + `vaCreateImage`/
     `vaDestroyImage` per frame, and writing packed NV12 directly into `out`
-    (no 3–12 MB zero-fill). Preserve the
-    [GPU FFI soundness](/quest/m1/gpu-ffi-dma-and-surface-soundness.md)
-    invariant: serialize per-surface `vaDeriveImage`/map/unmap/destroy on any
+    (no 3–12 MB zero-fill). Preserve the GPU lifetime invariant.
+    Serialize per-surface `vaDeriveImage`/map/unmap/destroy on any
     `Sync` exported frame handle.
   - **Typed decode error taxonomy & configurable decode bounds**: replace
     `DecodeError.error: anyhow::Error` (`decode.rs:218-224`, plus stringifying

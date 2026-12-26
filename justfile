@@ -404,6 +404,8 @@ miri:
 	# These keep an allocation the driver may still read alive by leaking it, and assert they do.
 	# Only they run without leak checks; a renamed one then fails the first run's.
 	leaky=(
+		cuda::test::synchronization_failure_retires_and_leaks_device_memory
+		decode::test::a_failed_wait_keeps_the_mapped_decoder_alive
 		encode::test::a_failed_unregister_leaks_the_memory
 		encode::test::a_lost_picture_ends_the_encoder
 		encode::test::a_lost_picture_retires_its_input

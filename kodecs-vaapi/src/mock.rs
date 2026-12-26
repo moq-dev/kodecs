@@ -96,6 +96,9 @@ pub(crate) struct State {
 	pub(crate) fail_map: bool,
 	/// Whether `vaDeriveImage` fails, so a read-back takes `vaCreateImage` and `vaGetImage`.
 	pub(crate) fail_derive: bool,
+	/// Run once with the next image mapped and the mock's state unlocked.
+	#[cfg(test)]
+	pub(crate) on_map: Option<Box<dyn FnOnce() + Send>>,
 	/// Surfaces the caller still holds an export of, which no picture may be decoded into.
 	pub(crate) held: Vec<VASurfaceID>,
 	/// Whether importing a DMA-BUF fails.
@@ -194,6 +197,8 @@ struct ImageState {
 	width: u32,
 	height: u32,
 	mapped: bool,
+	/// Surface directly exposed by `vaDeriveImage`, if any.
+	surface: Option<VASurfaceID>,
 }
 
 impl State {
@@ -247,7 +252,7 @@ impl State {
 	}
 
 	/// Lays out an NV12 image of `width` by `height`, its rows padded as a driver's are.
-	fn image(&mut self, width: u32, height: u32) -> VAImage {
+	fn image(&mut self, width: u32, height: u32, surface: Option<VASurfaceID>) -> VAImage {
 		let (Ok(image_width), Ok(image_height)) = (u16::try_from(width), u16::try_from(height)) else {
 			panic!("a {width}x{height} image is past what a VAImage describes");
 		};
@@ -263,6 +268,7 @@ impl State {
 				width,
 				height,
 				mapped: false,
+				surface,
 			},
 		);
 		VAImage {
@@ -817,6 +823,11 @@ impl VaApi for Mock {
 			image.mapped = true;
 			// Safe because libva's contract makes `pbuf` writable.
 			unsafe { pbuf.write(image.data.as_mut_ptr().cast()) };
+			#[cfg(test)]
+			if let Some(hook) = state.on_map.take() {
+				drop(state);
+				hook();
+			}
 			return status(false);
 		}
 		ensure!(
@@ -1109,7 +1120,7 @@ impl VaApi for Mock {
 			ensure!(false, "a {width}x{height} image");
 			return status(true);
 		};
-		let created = state.image(width, height);
+		let created = state.image(width, height, None);
 		// Safe because libva's contract makes `image` writable.
 		unsafe { image.write(created) };
 		status(false)
@@ -1190,7 +1201,16 @@ impl VaApi for Mock {
 		let Some((width, height)) = state.readable(surface, "vaDeriveImage") else {
 			return status(true);
 		};
-		let derived = state.image(width, height);
+		ensure!(
+			state
+				.own
+				.live
+				.images
+				.values()
+				.all(|image| image.surface != Some(surface)),
+			"overlapping derived images of surface {surface}"
+		);
+		let derived = state.image(width, height, Some(surface));
 		// Safe because libva's contract makes `image` writable.
 		unsafe { image.write(derived) };
 		status(false)

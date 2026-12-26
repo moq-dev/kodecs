@@ -187,7 +187,7 @@ impl State {
 	/// The context must be current, and `params` the parser's.
 	unsafe fn decode(&mut self, params: *mut CUVIDPICPARAMS) -> Result<(), Error> {
 		let Some(active) = &self.active else {
-			return Err(no_sequence());
+			return Err(self.refused.clone().unwrap_or_else(no_sequence));
 		};
 		// SAFETY: the parser's parameters are valid for the callback.
 		let (index, second_field) = unsafe { ((*params).CurrPicIdx, (*params).second_field) };
@@ -211,8 +211,8 @@ impl State {
 	///
 	/// The context must be current, and `info` the parser's.
 	unsafe fn display(&mut self, info: &CUVIDPARSERDISPINFO) -> Result<(), Error> {
-		let Some(active) = &self.active else {
-			return Err(no_sequence());
+		let Some(active) = &mut self.active else {
+			return Err(self.refused.clone().unwrap_or_else(no_sequence));
 		};
 		let timestamp = match self.config.codec {
 			// AV1 outputs at most one picture of each access unit, at once, and it may be one an
@@ -230,15 +230,29 @@ impl State {
 			active
 				.hardware
 				.copy_out(info, progressive, &active.buffers, &self.stream)
-		}?;
-		self.pictures.push(Picture { buffer, timestamp });
+		};
+		// Detach immediately so even a callback before the next sequence cannot reuse it.
+		if active.hardware.retired {
+			if let Err(error) = &buffer {
+				self.refused = Some(Error::Cuda(error.clone()));
+			}
+			self.release();
+		}
+		self.pictures.push(Picture {
+			buffer: buffer?,
+			timestamp,
+		});
 		Ok(())
 	}
 
 	/// Let go of the hardware decoder, back to its pool or destroyed.
 	fn release(&mut self) {
 		if let Some(active) = self.active.take() {
-			if active.pooled && !active.failed {
+			if active.hardware.retired {
+				// A failed stream synchronization may still have a mapped surface in flight.
+				// Hardware::drop cannot safely destroy that decoder, so retain it forever.
+				std::mem::forget(active.hardware);
+			} else if active.pooled && !active.failed {
 				if let Some(pool) = &self.config.pool {
 					pool.give(active.hardware);
 				}

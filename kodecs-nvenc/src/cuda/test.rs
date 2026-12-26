@@ -69,15 +69,53 @@ fn failed_calls_are_reported() {
 	let size = Size::new(4, 4);
 	let source = allocate(&device, size);
 	let mut copy = allocate(&device, size);
-	for call in ["bind", "copy", "synchronize"] {
+	for call in ["bind", "copy"] {
 		lock(&device.memory).fail.push(call);
 		let error = copy.copy_from(&source).unwrap_err();
 		assert_eq!(error.to_string(), format!("{call}: CUDA_ERROR_UNKNOWN"));
 		lock(&device.memory).fail.push(call);
-		assert!(copy.upload(&[0; 24]).is_err());
+		assert!(matches!(copy.upload(&[0; 24]), Err(Error::Call { call: failed, .. }) if failed == call));
+		lock(&device.memory).fail.push(call);
+		assert!(matches!(copy.download(), Err(Error::Call { call: failed, .. }) if failed == call));
+		copy.copy_from(&source).unwrap();
 	}
 	lock(&device.memory).fail.push("alloc");
 	assert!(Buffers::new(&device.shared(), size).unwrap().alloc().is_err());
+}
+
+#[test]
+fn synchronization_failure_retires_and_leaks_device_memory() {
+	let device = Mock::new();
+	let size = Size::new(4, 4);
+	let pool = Buffers::new(&device.shared(), size).unwrap();
+	let mut destination = pool.alloc().unwrap();
+	let source = device.wrap(size, 4, vec![1; 24]);
+	let mut upload = pool.alloc().unwrap();
+	let download = pool.alloc().unwrap();
+
+	lock(&device.memory).fail.extend(["synchronize"; 3]);
+	for result in [
+		destination.copy_from(&source),
+		upload.upload(&[0; 24]),
+		download.download().map(drop),
+	] {
+		assert!(matches!(
+			result,
+			Err(Error::Call {
+				call: "synchronize",
+				..
+			})
+		));
+	}
+	for buffer in [&destination, &source, &upload, &download] {
+		assert!(matches!(buffer.download(), Err(Error::Invalid(_))));
+	}
+	assert!(matches!(upload.upload(&[0; 24]), Err(Error::Invalid(_))));
+	drop((destination, source, upload, download));
+	assert!(pool.alloc().unwrap().check_usable().is_ok());
+	assert_eq!(lock(&device.memory).allocated, 5, "no retired allocation was recycled");
+	drop(pool);
+	assert_eq!(device.live(), 4, "all four owners outlive the pool");
 }
 
 #[test]

@@ -68,6 +68,7 @@ impl Mapping {
 		if mapping.data.is_null()
 			|| u32::from(image.width) < display_resolution.0
 			|| u32::from(image.height) < display_resolution.1
+			|| isize::try_from(image.data_size).is_err()
 		{
 			return Err(VaError::status(bindings::VA_STATUS_ERROR_INVALID_IMAGE));
 		}
@@ -343,13 +344,4 @@ impl AsMut<[u8]> for ImageMut<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn images_can_cross_threads() {
-		fn assert_send_sync<T: Send + Sync>() {}
-		assert_send_sync::<Image<'static>>();
-		assert_send_sync::<ImageMut<'static>>();
-	}
-}
+mod test;

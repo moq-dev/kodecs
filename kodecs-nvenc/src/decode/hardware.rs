@@ -1,7 +1,7 @@
 //! The NVDEC decoder object behind a stream.
 
 use core::ffi::{c_int, c_short, c_uint, c_ulong};
-use std::{ptr, sync::Arc};
+use std::{mem, ptr, sync::Arc};
 
 use super::{ulong, Codec, Error};
 use crate::{
@@ -111,6 +111,8 @@ pub(super) struct Hardware {
 	max: Size,
 	/// The decode surfaces it was created with, which the parser cycles through.
 	pub surfaces: c_int,
+	/// A failed copy may leave a surface mapped, so the decoder must never be destroyed.
+	pub retired: bool,
 }
 
 // SAFETY: a decoder object belongs to its CUDA context, not to a thread, and every call on it binds
@@ -177,6 +179,7 @@ impl Hardware {
 			mode,
 			max,
 			surfaces,
+			retired: false,
 		})
 	}
 
@@ -235,7 +238,7 @@ impl Hardware {
 	/// The context must be current and own `stream`, `info` must be the parser's, and `buffers` must
 	/// have the configured target size.
 	pub(super) unsafe fn copy_out(
-		&self,
+		&mut self,
 		info: &CUVIDPARSERDISPINFO,
 		progressive: bool,
 		buffers: &Buffers,
@@ -257,13 +260,21 @@ impl Hardware {
 		check("cuvidMapVideoFrame", unsafe {
 			(self.api.map_video_frame)(self.raw, info.picture_index, &mut address, &mut pitch, &mut params)
 		})?;
-		let _mapped = Mapped {
+		let mapped = Mapped {
 			hardware: self,
 			address,
 		};
-		// SAFETY: the surface is mapped, and holds NV12 of the target size: `height` luma rows, then
-		// half as many of chroma, `pitch` bytes apart.
-		unsafe { buffer.fill(address, pitch, stream.raw()) }?;
+		// SAFETY: the surface holds NV12 of the target size at this pitch. Keep both ends
+		// alive if the stream cannot confirm completion, including the decoder that owns
+		// the mapped surface. An enqueue failure still unmaps through the guard.
+		unsafe {
+			buffer.enqueue(address, pitch, stream.raw())?;
+			if let Err(error) = buffer.synchronize(stream.raw()) {
+				mem::forget(mapped);
+				self.retired = true;
+				return Err(error);
+			}
+		}
 		Ok(buffer)
 	}
 }

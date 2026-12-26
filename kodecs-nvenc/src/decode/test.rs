@@ -398,7 +398,7 @@ fn a_failed_call_drops_the_packet() {
 		drop(decoder);
 		assert_released(&device);
 	}
-	for call in ["alloc", "copy", "synchronize"] {
+	for call in ["alloc", "copy"] {
 		let device = reset();
 		let mut decoder = open(&device, &Config::new(H264));
 		cuda::lock(&device.memory).fail.push(call);
@@ -409,6 +409,50 @@ fn a_failed_call_drops_the_packet() {
 		drop(decoder);
 		assert_released(&device);
 	}
+}
+
+/// Only a fresh decoder can recover after a queued copy loses its completion signal.
+#[test]
+fn a_failed_wait_keeps_the_mapped_decoder_alive() {
+	let device = reset();
+	let format = Format::new(64, 32);
+	let pool = Pool::new(std::num::NonZeroUsize::MIN, format.coded);
+	let mut config = Config::new(H264);
+	config.pool = Some(pool.clone());
+	let mut decoder = open(&device, &config);
+	let packet = [Sequence(format), decode(0, 1), Display(0)];
+	cuda::lock(&device.memory).fail.push("synchronize");
+	assert!(matches!(
+		feed(&mut decoder, 0, &packet),
+		Err(Error::Cuda(cuda::Error::Call {
+			call: "synchronize",
+			..
+		}))
+	));
+	assert!(decoder.receive().is_none());
+	assert!(matches!(
+		feed(&mut decoder, 1, &[decode(0, 2)]),
+		Err(Error::Cuda(cuda::Error::Call {
+			call: "synchronize",
+			..
+		}))
+	));
+	assert_eq!(pool.idle(), 0);
+	let failed = calls();
+	assert!(!failed.contains(&"unmap") && !failed.contains(&"destroy"));
+	assert_eq!(device.live(), 2, "mapped source and destination");
+
+	feed(&mut decoder, 2, &packet).unwrap();
+	assert_eq!(take(&mut decoder), [(2, format.coded, 1)]);
+	drop(decoder);
+	assert_eq!(pool.idle(), 1);
+	drop((pool, config));
+	let recovered = calls();
+	for call in ["create", "unmap", "destroy"] {
+		assert_eq!(recovered.iter().filter(|&&name| name == call).count(), 1, "{call}");
+	}
+	driver(|driver| assert_eq!(driver.mapped, 1));
+	assert_eq!(device.live(), 2, "both sides still live after teardown");
 }
 
 /// A panic in a callback reaches the caller, not the driver, and the decoder survives it.

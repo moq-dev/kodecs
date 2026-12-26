@@ -142,9 +142,9 @@ pub struct Frame {
 /// }
 /// ```
 ///
-/// This is [`Send`] and [`Sync`] even though [`Decoder`] is neither: a surface
-/// is a display and an id, both of which libva serializes internally, and none
-/// of the decoder's `Rc`s come along.
+/// This is [`Send`] and [`Sync`] even though [`Decoder`] is neither. None of
+/// the decoder's `Rc`s come along. A per-surface lock serializes concurrent
+/// downloads through image derivation, mapping, unmapping, and destruction.
 pub struct ExportedFrame {
 	/// Timestamp of the access unit this picture was coded in, as handed to
 	/// [`Decoder::decode_exported`].
@@ -322,6 +322,11 @@ impl ExportedFrame {
 	///
 	/// Same layout as [`Frame::data`], with the driver's row padding dropped.
 	pub fn download(&self) -> anyhow::Result<Frame> {
+		let _guard = self
+			.surface
+			.download_lock
+			.lock()
+			.map_err(|_| anyhow!("surface download lock poisoned"))?;
 		read_back(self.surface.get(), self.timestamp, self.width, self.height)
 	}
 

@@ -2,8 +2,7 @@
 
 use std::{
 	any::Any,
-	fmt,
-	mem::ManuallyDrop,
+	fmt, mem,
 	sync::{
 		atomic::{AtomicBool, Ordering},
 		Arc, Mutex, OnceLock, Weak,
@@ -113,9 +112,10 @@ const PITCH_ALIGN: u32 = 256;
 /// [`Encoder::encode`](crate::encode::Encoder::encode) reads it without a copy. It can be used and
 /// dropped on any thread.
 ///
-/// An encode that fails with [`encode::Error::Ended`](crate::encode::Error::Ended) after the driver
-/// took the buffer retires it, since the driver may still be reading. Its memory is never freed or
-/// used for another picture, and copying or encoding it returns an error.
+/// If a queued copy fails to synchronize, it retires both ends of the copy. An encode that
+/// fails with [`encode::Error::Ended`](crate::encode::Error::Ended) after taking the buffer also
+/// retires it. The driver may still access retired memory, so it is never freed or reused and
+/// copying or encoding a retired buffer returns an error.
 pub struct Buffer {
 	device: Arc<dyn Device>,
 	size: Size,
@@ -128,7 +128,7 @@ struct Memory {
 	address: u64,
 	/// Releases the memory once this and every [`Share`] of it drop.
 	owner: Arc<dyn Any + Send + Sync>,
-	/// Whether the driver may read the memory forever, so nothing may touch it again.
+	/// Whether the driver may access the memory forever, so nothing may touch it again.
 	///
 	/// This also identifies the memory, and expires with it: an encoder cannot tell from `owner`,
 	/// which it and other encoders keep.
@@ -205,7 +205,7 @@ impl Buffer {
 	/// Wrap memory allocated elsewhere, keeping `owner` until the buffer drops.
 	///
 	/// An encoder that read the buffer keeps `owner` too, until it next encodes after the buffer
-	/// dropped, or drops itself. `owner` never drops if an encode retires the buffer, or the driver
+	/// dropped, or drops itself. `owner` never drops if a copy or encode retires the buffer, or the driver
 	/// fails to unregister the memory.
 	///
 	/// # Errors
@@ -216,8 +216,8 @@ impl Buffer {
 	/// # Safety
 	///
 	/// `raw` must describe `pitch * height * 3 / 2` bytes of device memory in `cuda`'s context,
-	/// readable and writable for as long as `owner` lives. Until the buffer drops, or ever if an
-	/// encode retires it, nothing else may write them, and anything that wrote them before must have
+	/// readable and writable for as long as `owner` lives. Until the buffer drops, or ever if a
+	/// copy or encode retires it, nothing else may write them, and anything that wrote them before must have
 	/// finished: synchronize its stream.
 	pub unsafe fn from_raw(
 		cuda: &Arc<CudaContext>,
@@ -273,7 +273,7 @@ impl Buffer {
 	/// The first luma byte as a `CUdeviceptr`, valid until the buffer drops.
 	///
 	/// Finish writes through it, synchronizing their stream, before the buffer is used again. Never
-	/// touch the memory through it once an encode retires the buffer.
+	/// touch the memory through it once a copy or encode retires the buffer.
 	#[must_use]
 	pub fn address(&self) -> u64 {
 		self.lease.memory().address
@@ -306,28 +306,40 @@ impl Buffer {
 		self.device.bind()?;
 		// SAFETY: the context is current and the per-thread stream always exists. Both buffers are
 		// live NV12 memory of this size at their pitches, and `&mut self` excludes other users.
-		unsafe { self.fill(src.address(), src.pitch, Stream::PER_THREAD) }
+		unsafe {
+			self.enqueue(src.address(), src.pitch, Stream::PER_THREAD)?;
+			self.synchronize(Stream::PER_THREAD)
+				.inspect_err(|_| src.retire_and_leak())
+		}
 	}
 
-	/// Copy the NV12 picture at `src` here on `stream`, and wait for it.
+	/// Queue a copy of the NV12 picture at `src` into this buffer.
 	///
 	/// # Safety
 	///
 	/// The buffer's context must be current and own `stream`, and `src` must be readable device
-	/// memory laid out like this buffer, but at `src_pitch`.
-	pub(crate) unsafe fn fill(
+	/// memory laid out like this buffer, but at `src_pitch`. On success keep both sides alive
+	/// until [`Self::synchronize`] succeeds, even if it returns an error.
+	pub(crate) unsafe fn enqueue(
 		&mut self,
 		src: u64,
 		src_pitch: u32,
 		stream: cudarc::driver::sys::CUstream,
 	) -> Result<(), Error> {
 		let copy = self.write(self.size.copy_of(src, src_pitch));
-		// SAFETY: the caller vouches for `src`, the context, and the stream; this buffer is live
-		// NV12 memory of the size copied.
-		unsafe {
-			self.device.copy(&copy, stream)?;
-			self.device.synchronize(stream)
-		}
+		// SAFETY: the caller vouches for both sides, the context, and the stream.
+		unsafe { self.device.copy(&copy, stream) }
+	}
+
+	/// Wait for a queued copy. On failure retain this buffer's memory permanently.
+	///
+	/// # Safety
+	///
+	/// The buffer's context must be current and own `stream`. The caller must retain the
+	/// other end of the copy on failure too.
+	pub(crate) unsafe fn synchronize(&self, stream: cudarc::driver::sys::CUstream) -> Result<(), Error> {
+		// SAFETY: the caller vouches for the context and stream.
+		unsafe { self.device.synchronize(stream) }.inspect_err(|_| self.retire_and_leak())
 	}
 
 	/// Copy a picture from the CPU, given as [`download`](Self::download) returns one, and wait for
@@ -359,7 +371,7 @@ impl Buffer {
 		// (CUDA's "API synchronization behavior"), and only the driver itself frees pinned memory.
 		unsafe {
 			self.device.copy(&copy, Stream::PER_THREAD)?;
-			self.device.synchronize(Stream::PER_THREAD)
+			self.synchronize(Stream::PER_THREAD)
 		}
 	}
 
@@ -373,7 +385,7 @@ impl Buffer {
 		self.check_usable()?;
 		self.device.bind()?;
 		// Allocations never exceed `isize`, and a packed picture is no larger than its buffer.
-		let mut host = ManuallyDrop::new(vec![0u8; self.packed_len()]);
+		let mut host = vec![0u8; self.packed_len()];
 		let copy = CUDA_MEMCPY2D {
 			dstMemoryType: CUmemorytype::CU_MEMORYTYPE_HOST,
 			dstHost: host.as_mut_ptr().cast(),
@@ -385,9 +397,12 @@ impl Buffer {
 		// running, so `host` is leaked rather than freed under it.
 		unsafe {
 			self.device.copy(&copy, Stream::PER_THREAD)?;
-			self.device.synchronize(Stream::PER_THREAD)?;
+			if let Err(error) = self.synchronize(Stream::PER_THREAD) {
+				mem::forget(host);
+				return Err(error);
+			}
 		}
-		Ok(ManuallyDrop::into_inner(host))
+		Ok(host)
 	}
 
 	/// `copy`, aimed at this buffer.
@@ -414,16 +429,22 @@ impl Buffer {
 		}
 	}
 
-	/// Keep everything off the memory for good, since the driver may still read it.
+	/// Keep everything off the memory for good, since the driver may still access it.
 	pub(crate) fn retire(&self) {
 		self.lease.memory().retired.store(true, Ordering::Relaxed);
+	}
+
+	/// Retirement prevents reuse, but the last owner would still free the memory mid-copy.
+	fn retire_and_leak(&self) {
+		self.retire();
+		mem::forget(self.lease.memory().owner.clone());
 	}
 
 	/// Refuse a retired buffer.
 	pub(crate) fn check_usable(&self) -> Result<(), Error> {
 		if self.lease.memory().is_retired() {
 			return Err(Error::Invalid(
-				"the buffer is retired: the driver may still read it for an encoder that ended".into(),
+				"the buffer is retired: the driver may still access it".into(),
 			));
 		}
 		Ok(())
