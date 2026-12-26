@@ -45,10 +45,21 @@ fn rejects_driver_picture_dimensions() {
 		visible: (64, 64),
 		max_dpb_frames: 1,
 	};
-	let error = crate::decode::Sequence::new(&display, format)
+	let error = crate::decode::Sequence::new(&display, format, std::num::NonZeroUsize::MIN)
 		.err()
 		.expect("driver dimensions must be enforced");
 	assert!(error.to_string().contains("coded picture width"));
+}
+
+#[test]
+fn driver_resolution_rejection_preserves_the_status_as_a_limit() {
+	use crate::decode::{DecodeError, DecodeErrorKind};
+	let status = crate::VaError::status(crate::bindings::VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
+	let error = DecodeError::stream(anyhow::anyhow!(status).context("create VA context"));
+	assert_eq!(error.kind, DecodeErrorKind::Limit);
+	assert!(anyhow::Error::from(error)
+		.chain()
+		.any(|e| e.downcast_ref::<crate::VaError>() == Some(&status)));
 }
 
 #[test]
@@ -66,6 +77,10 @@ fn caps_h265_pictures_started_in_one_access_unit() {
 		.submit(&stream, 0)
 		.expect_err("a second H.265 picture must be refused");
 	assert_eq!(error.kind, crate::decode::DecodeErrorKind::Limit);
+	let crate::decode::Inner::H265(inner) = &decoder.inner else {
+		unreachable!()
+	};
+	assert!(inner.first_picture_in_bitstream && inner.first_picture_after_eos);
 	assert_eq!(mock.state().syncs, 0);
 	assert!(decoder.flush_frames().unwrap().is_empty());
 }
@@ -100,7 +115,7 @@ fn h265_setup_failure_can_retry_without_stale_state() {
 fn mocked(codec: crate::Codec) -> (crate::decode::Decoder, std::sync::Arc<crate::mock::Mock>) {
 	let (display, mock) = crate::mock::Mock::open(crate::mock::State::default());
 	let mut decoder = crate::decode::Decoder::from_display(display, codec).unwrap();
-	decoder.depth = 3.try_into().unwrap();
+	decoder.bounds_mut().depth = 3.try_into().unwrap();
 	(decoder, mock)
 }
 
@@ -411,19 +426,21 @@ fn configured_limits_precede_driver_allocations() {
 	for (codec, unit) in [(crate::Codec::H264, avc), (crate::Codec::H265, hevc)] {
 		for (size, level) in [(Some((63, 64)), None), (Some((64, 63)), None), (None, Some(29))] {
 			let (mut decoder, mock) = mocked(codec);
-			decoder.configure(std::num::NonZeroUsize::MIN, Bounds { size, level });
+			*decoder.bounds_mut() = Bounds {
+				size,
+				level,
+				..Bounds::default()
+			};
 			assert_eq!(decoder.submit(&unit, 0).unwrap_err().kind, DecodeErrorKind::Limit);
 			assert_eq!(mock.state().live_contexts(), 0);
 			assert_eq!(mock.state().peak_live_surfaces, 0);
 		}
 		let (mut decoder, _mock) = mocked(codec);
-		decoder.configure(
-			std::num::NonZeroUsize::MIN,
-			Bounds {
-				size: Some((64, 64)),
-				level: Some(30),
-			},
-		);
+		*decoder.bounds_mut() = Bounds {
+			size: Some((64, 64)),
+			level: Some(30),
+			..Bounds::default()
+		};
 		decoder.submit(&unit, 1).unwrap();
 		assert_eq!(flushed(&mut decoder), [1]);
 	}

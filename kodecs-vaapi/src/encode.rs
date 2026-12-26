@@ -531,7 +531,9 @@ impl Encoder {
 			slots.push_back(Slot {
 				input: make_surface(&display, (config.width, config.height))?,
 				staging: None,
-				coded: context.create_enc_coded(coded_size(size)?)?,
+				coded: context
+					.create_enc_coded(coded_size(size)?)
+					.context("create VA coded buffer")?,
 				job: None,
 			});
 		}
@@ -806,7 +808,13 @@ impl Encoder {
 		let framerate = EncMiscParameterFrameRate::new(self.config.framerate, 0);
 		picture.add_buffer(self.create(BufferType::EncMiscParameter(EncMiscParameter::FrameRate(framerate)))?);
 
-		picture.begin()?.render()?.end()?;
+		picture
+			.begin()
+			.context("begin encode")?
+			.render()
+			.context("render encode")?
+			.end()
+			.context("end encode")?;
 		Ok(())
 	}
 
@@ -834,7 +842,7 @@ impl Encoder {
 			concat_coded(mapped.iter().map(|segment| (segment.status, segment.buf)), out)
 		});
 		if let Err(error) = result {
-			self.recover();
+			self.recover(0);
 			return Err(error);
 		}
 		let job = self.pop();
@@ -858,18 +866,19 @@ impl Encoder {
 			Ok(false) => Ok(None),
 			Ok(true) => self.receive(out),
 			Err(error) => {
-				self.recover();
+				self.recover(0);
 				Err(error.into())
 			}
 		}
 	}
 
 	/// Waits for all submitted work. Pictures and inputs remain queued for [`Self::receive`].
-	/// A sync failure follows the same recovery rules as receive.
+	/// On a sync failure, pictures completed before the failure remain available.
+	/// Recovery discards the failed job and its successors as in [`Self::receive`].
 	pub fn flush(&mut self) -> anyhow::Result<()> {
-		for slot in self.slots.iter_mut().take(self.pending) {
+		for (i, slot) in self.slots.iter_mut().take(self.pending).enumerate() {
 			if let Err(error) = slot.sync() {
-				self.recover();
+				self.recover(i);
 				return Err(error.into());
 			}
 		}
@@ -883,8 +892,8 @@ impl Encoder {
 		job
 	}
 
-	fn recover(&mut self) {
-		let job = self.slots[0].job.as_ref().expect("failed slot");
+	fn recover(&mut self, failed: usize) {
+		let job = self.slots[failed].job.as_ref().expect("failed slot");
 		if self.slots.len() == 1 && !job.keyframe {
 			self.reference = job.previous;
 			self.counter -= 1;
@@ -892,12 +901,13 @@ impl Encoder {
 			self.reference = None;
 			self.counter = 0;
 		}
-		while self.pending != 0 {
-			let _ = self.slots[0].sync();
-			let job = self.pop();
+		for slot in self.slots.range_mut(failed..self.pending) {
+			let _ = slot.sync();
+			let job = slot.job.take().expect("submitted slot");
 			self.idrs = self.idrs.wrapping_sub(u32::from(job.keyframe));
 			self.reset_rate_control |= job.reset;
 		}
+		self.pending = failed;
 	}
 }
 

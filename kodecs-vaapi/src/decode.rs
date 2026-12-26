@@ -102,14 +102,24 @@ impl Config {
 	}
 }
 
-#[derive(Default, Clone, Copy)]
 struct Bounds {
 	size: Option<(u32, u32)>,
 	level: Option<u8>,
+	depth: NonZeroUsize,
+}
+
+impl Default for Bounds {
+	fn default() -> Self {
+		Self {
+			size: None,
+			level: None,
+			depth: NonZeroUsize::MIN,
+		}
+	}
 }
 
 impl Bounds {
-	fn check(self, coded: (u32, u32), level: u8) -> anyhow::Result<()> {
+	fn check(&self, coded: (u32, u32), level: u8) -> anyhow::Result<()> {
 		if let Some((w, h)) = self.size {
 			if coded.0 > w || coded.1 > h {
 				return Err(anyhow!(DecodeErrorKind::Limit)
@@ -298,10 +308,10 @@ impl DecodeError {
 		let kind = if let Some(kind) = error.downcast_ref::<DecodeErrorKind>() {
 			*kind
 		} else if let Some(status) = error.downcast_ref::<VaError>() {
-			if status.va_status() as u32 == bindings::VA_STATUS_ERROR_UNSUPPORTED_PROFILE {
-				Unsupported
-			} else {
-				Driver(*status)
+			match status.va_status() as u32 {
+				bindings::VA_STATUS_ERROR_UNSUPPORTED_PROFILE => Unsupported,
+				bindings::VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED => Limit,
+				_ => Driver(*status),
 			}
 		} else if let Some(error) = error.downcast_ref::<Avc>() {
 			match error {
@@ -503,7 +513,6 @@ impl std::fmt::Debug for Frame {
 /// ```
 pub struct Decoder {
 	inner: Inner,
-	depth: NonZeroUsize,
 }
 
 /// The decoder for each format. They share the VA plumbing: [`Sequence`],
@@ -565,13 +574,11 @@ impl Decoder {
 
 		tracing::info!("opened VA-API {codec:?} decoder on {device:?}");
 		let mut decoder = Self::from_display(display, codec)?;
-		decoder.configure(
-			config.queue_depth,
-			Bounds {
-				size: config.max_size,
-				level: config.max_level,
-			},
-		);
+		*decoder.bounds_mut() = Bounds {
+			size: config.max_size,
+			level: config.max_level,
+			depth: config.queue_depth,
+		};
 		Ok(decoder)
 	}
 
@@ -582,27 +589,23 @@ impl Decoder {
 			Codec::H265 => Inner::H265(h265::Decoder::new(display)),
 			Codec::Av1 => bail!("AV1 decoding is not supported"),
 		};
-		Ok(Self {
-			inner,
-			depth: NonZeroUsize::MIN,
-		})
+		Ok(Self { inner })
 	}
 
-	fn configure(&mut self, depth: NonZeroUsize, bounds: Bounds) {
-		self.depth = depth;
+	fn bounds_mut(&mut self) -> &mut Bounds {
 		match &mut self.inner {
-			Inner::H264(decoder) => decoder.bounds = bounds,
-			Inner::H265(decoder) => decoder.bounds = bounds,
+			Inner::H264(decoder) => &mut decoder.bounds,
+			Inner::H265(decoder) => &mut decoder.bounds,
 		}
 	}
 
 	/// Whether the caller must receive output before submitting another unit.
 	pub fn is_full(&self) -> bool {
-		let len = match &self.inner {
-			Inner::H264(decoder) => decoder.ready.len(),
-			Inner::H265(decoder) => decoder.ready.len(),
+		let (len, depth) = match &self.inner {
+			Inner::H264(decoder) => (decoder.ready.len(), decoder.bounds.depth),
+			Inner::H265(decoder) => (decoder.ready.len(), decoder.bounds.depth),
 		};
-		len >= self.depth.get()
+		len >= depth.get()
 	}
 
 	/// Submits one Annex-B access unit, with at most one coded picture.
@@ -648,6 +651,8 @@ impl Decoder {
 	}
 
 	/// Like [`Self::receive`], also returning `None` if the next picture is still rendering.
+	/// A failed status query leaves the picture queued. Use [`Self::receive`] or
+	/// [`Self::receive_exported`] to finish it without polling.
 	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Decoded>, DecodeError> {
 		let Some(handle) = self.ready().first() else {
 			return Ok(None);
@@ -862,7 +867,7 @@ impl H264 {
 		self.prev_pic_info = PrevPicInfo::default();
 		self.max_long_term_frame_idx_plus1 = 0;
 
-		self.sequence = Some(Sequence::new(&self.display, format)?);
+		self.sequence = Some(Sequence::new(&self.display, format, self.bounds.depth)?);
 		Ok(())
 	}
 
@@ -1433,7 +1438,7 @@ struct Sequence {
 }
 
 impl Sequence {
-	fn new(display: &Display, format: Format) -> anyhow::Result<Rc<Self>> {
+	fn new(display: &Display, format: Format, depth: NonZeroUsize) -> anyhow::Result<Rc<Self>> {
 		let attrs = vec![VAConfigAttrib {
 			type_: VAConfigAttribType::VAConfigAttribRTFormat,
 			value: VA_RT_FORMAT_YUV420,
@@ -1490,9 +1495,9 @@ impl Sequence {
 			format.max_dpb_frames
 		);
 
-		// Keep the depth-one working set free. Extra outstanding pictures and
-		// exports can increase the live set, but need not inflate the idle pool.
-		let capacity = format.max_dpb_frames + 1;
+		// Reuse a full burst plus the DPB. Outstanding exports can increase the
+		// live set, but need not inflate the idle pool.
+		let capacity = format.max_dpb_frames + depth.get();
 		Ok(Rc::new(Self {
 			staging: Default::default(),
 			pool: SurfacePool::new(

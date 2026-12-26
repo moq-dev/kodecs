@@ -301,6 +301,25 @@ fn overflow_drops_dependents_and_releases_every_input() {
 }
 
 #[test]
+fn flush_keeps_the_completed_prefix_before_a_sync_failure() {
+	let (mut encoder, mock) = ring(3);
+	let frame = vec![128; 64 * 64 * 3 / 2];
+	for _ in 0..3 {
+		encoder.submit_nv12(&frame, false).unwrap();
+	}
+	mock.state().undecodable = vec![encoder.slots[1].input.id()];
+	encoder.flush().unwrap_err();
+	assert_eq!(mock.state().syncs, 3);
+	mock.state().undecodable.clear();
+	encoder.submit_nv12(&frame, false).unwrap();
+	let mut out = Vec::new();
+	assert!(encoder.receive(&mut out).unwrap().unwrap().keyframe);
+	assert!(encoder.receive(&mut out).unwrap().unwrap().keyframe);
+	assert!(encoder.receive(&mut out).unwrap().is_none());
+	assert_eq!(mock.state().syncs, 4);
+}
+
+#[test]
 fn default_and_excessive_depth() {
 	let mut config = super::Config::new(
 		Codec::H264,

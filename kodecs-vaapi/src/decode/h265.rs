@@ -218,6 +218,10 @@ impl Decoder {
 
 					if current.is_none() || slice.header.first_slice_segment_in_pic_flag {
 						if started {
+							// EOS/EOB may already have completed the picture and reset the flags.
+							if current.is_some() {
+								(self.first_picture_in_bitstream, self.first_picture_after_eos) = starts;
+							}
 							return Err(
 								anyhow!(DecodeErrorKind::Limit).context("access unit starts a second H.265 picture")
 							);
@@ -320,7 +324,7 @@ impl Decoder {
 		// through them the old pool) alive until they are downloaded.
 		self.drain();
 		let previous = self.sequence.take();
-		let sequence = match Sequence::new(&self.display, format) {
+		let sequence = match Sequence::new(&self.display, format, self.bounds.depth) {
 			Ok(sequence) => sequence,
 			Err(error) => {
 				self.sequence = previous;

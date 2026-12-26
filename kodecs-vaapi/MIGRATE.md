@@ -35,8 +35,9 @@ submission and leave the pixels unchanged until the last reader finishes.
 `Encoder::flush()?` waits for pending work. Drain the queued outputs with
 `receive` until `None`. At depth one a failed P picture leaves the previous
 reference usable and a failed IDR forces another IDR. At greater depths a
-receive or flush failure discards the entire pending queue, releases its
-input shares and forces a new IDR.
+receive or flush failure discards the failed picture and all later submissions,
+releases their input shares and forces a new IDR. After a failed flush, receive
+any pictures that completed before the failure.
 
 `decode::Config` is non-exhaustive. Set `codec` and `device` after construction.
 Optional `max_size` limits coded dimensions including padding. `max_level`
@@ -237,6 +238,5 @@ config.qp = DEFAULT_MIN_QP..=34;
 ## From moq-vaapi
 
 Depend on `kodecs-vaapi` and change imports to `kodecs_vaapi`, then follow
-each section above from the bottom up. The 0.2 -> 0.3 section's
-`Config::new` is gone in 0.4; build `encode::Config` as a struct literal
-instead.
+each section above from the bottom up. Version 0.8 restores
+`encode::Config::new` with a codec argument.

@@ -400,7 +400,7 @@ fn a_failed_download_loses_only_its_picture() {
 	for export in [false, true] {
 		let (display, mock) = Mock::open(State::default());
 		let mut decoder = super::Decoder::from_display(display, crate::Codec::H264).unwrap();
-		decoder.depth = 3.try_into().unwrap();
+		decoder.bounds_mut().depth = 3.try_into().unwrap();
 		for (index, (unit, _)) in gap_before_a_non_reference()[..3].iter().enumerate() {
 			decoder.submit(unit, index as u64).unwrap();
 		}
@@ -677,6 +677,26 @@ fn downloads_share_one_mapping_at_a_time() {
 }
 
 #[test]
+fn a_small_dpb_reuses_an_entire_burst() {
+	use crate::mock::{Mock, State};
+	let (display, _mock) = Mock::open(State::default());
+	let format = super::Format {
+		codec: crate::Codec::H264,
+		profile: crate::VAProfile::VAProfileH264Main,
+		coded: (64, 64),
+		visible: (64, 64),
+		max_dpb_frames: 1,
+	};
+	let sequence = super::Sequence::new(&display, format, 8.try_into().unwrap()).unwrap();
+	let _reference = sequence.handle(0).unwrap();
+	for _ in 0..2 {
+		let burst: Vec<_> = (1..=8).map(|i| sequence.handle(i).unwrap()).collect();
+		drop(burst);
+		assert_eq!(sequence.pool.allocated.get(), 9);
+	}
+}
+
+#[test]
 fn async_readback_pools_the_copy_and_syncs_once() {
 	use crate::mock::{Mock, State};
 	let (display, mock) = Mock::open(State {
@@ -684,7 +704,7 @@ fn async_readback_pools_the_copy_and_syncs_once() {
 		..State::default()
 	});
 	let mut decoder = super::Decoder::from_display(display, crate::Codec::H264).unwrap();
-	decoder.depth = 3.try_into().unwrap();
+	decoder.bounds_mut().depth = 3.try_into().unwrap();
 	let stream = Synthetic::new(64, false, kodecs_h264::PicOrderCnt::Decode);
 	decoder.submit(&stream.idr(), 0).unwrap();
 	for index in 1..3 {
