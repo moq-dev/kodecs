@@ -509,6 +509,9 @@ impl Encoder {
 
 	/// Refuse a retired buffer, or one the driver would read past the end of, misread, or not reach.
 	fn check_input(&self, input: &cuda::Buffer) -> Result<(), Error> {
+		// NvEncEncodePicture accepts a mapped CUDA resource but no caller-owned CUDA stream. The
+		// event dependency therefore has to be completed on the host before NVENC can read it. CUDA
+		// consumers that do expose a stream use Buffer's cuStreamWaitEvent path instead.
 		input
 			.wait_pending()
 			.map_err(|error| Error::Invalid(error.to_string()))?;

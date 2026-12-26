@@ -124,6 +124,8 @@ pub struct Buffer {
 	lease: Lease,
 	/// A copy from NVDEC that must finish before this buffer is reused.
 	pending: Mutex<Option<Arc<PendingCopy>>>,
+	/// A host transfer that must finish before this buffer is reused or dropped.
+	host_pending: Mutex<Option<Arc<PendingHostCopy>>>,
 }
 
 pub(crate) struct PendingCopy {
@@ -142,6 +144,20 @@ struct PendingState {
 // decoder thread and a picture consumer is safe.
 unsafe impl Send for PendingCopy {}
 unsafe impl Sync for PendingCopy {}
+
+pub(crate) struct PendingHostCopy {
+	device: Arc<dyn Device>,
+	event: Mutex<Option<CUevent>>,
+	owner: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+	buffer_retired: Arc<AtomicBool>,
+	host_retired: Arc<AtomicBool>,
+	failed: AtomicBool,
+}
+
+// CUDA handles are process-wide opaque values. Every operation below binds the owning context
+// before using them, so the completion guard can move between the transfer and its consumers.
+unsafe impl Send for PendingHostCopy {}
+unsafe impl Sync for PendingHostCopy {}
 
 pub(crate) struct MappedSurface {
 	pub(crate) api: &'static crate::cuvid::Api,
@@ -233,7 +249,8 @@ pub struct Pinned {
 	context: Arc<CudaContext>,
 	ptr: std::ptr::NonNull<u8>,
 	len: usize,
-	retired: AtomicBool,
+	retired: Arc<AtomicBool>,
+	pending: Mutex<Option<Arc<PendingHostCopy>>>,
 }
 
 // The allocation is ordinary host memory whose access is synchronized by the
@@ -259,7 +276,8 @@ impl Pinned {
 			context: cuda.clone(),
 			ptr,
 			len,
-			retired: AtomicBool::new(false),
+			retired: Arc::default(),
+			pending: Mutex::new(None),
 		})
 	}
 
@@ -282,6 +300,7 @@ impl Pinned {
 	/// Access the host bytes.
 	#[must_use]
 	pub fn as_slice(&self) -> &[u8] {
+		self.wait_pending().expect("the pinned transfer failed");
 		assert!(
 			!self.retired.load(Ordering::Acquire),
 			"the pinned allocation is retired"
@@ -293,6 +312,7 @@ impl Pinned {
 	/// Mutably access the host bytes before queuing an upload.
 	#[must_use]
 	pub fn as_mut_slice(&mut self) -> &mut [u8] {
+		self.wait_pending().expect("the pinned transfer failed");
 		assert!(
 			!self.retired.load(Ordering::Acquire),
 			"the pinned allocation is retired"
@@ -301,10 +321,31 @@ impl Pinned {
 		// excludes concurrent host access.
 		unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
 	}
+
+	fn wait_pending(&self) -> Result<(), Error> {
+		let pending = lock(&self.pending).clone();
+		let Some(copy) = pending else {
+			return Ok(());
+		};
+		let result = copy.complete();
+		if let Err(error) = result {
+			copy.fail();
+			mem::forget(copy);
+			return Err(error);
+		}
+		let mut slot = lock(&self.pending);
+		if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &copy)) {
+			slot.take();
+		}
+		Ok(())
+	}
 }
 
 impl Drop for Pinned {
 	fn drop(&mut self) {
+		if self.wait_pending().is_err() {
+			return;
+		}
 		if self.retired.load(Ordering::Acquire) {
 			return;
 		}
@@ -428,6 +469,7 @@ impl Buffer {
 			pitch: raw.pitch,
 			lease: Lease::new(Memory::new(raw.address, owner), Weak::new()),
 			pending: Mutex::new(None),
+			host_pending: Mutex::new(None),
 		}
 	}
 
@@ -438,6 +480,7 @@ impl Buffer {
 			pitch: layout.pitch,
 			lease,
 			pending: Mutex::new(None),
+			host_pending: Mutex::new(None),
 		}
 	}
 
@@ -471,6 +514,7 @@ impl Buffer {
 	/// once a copy or encode retires the buffer.
 	pub fn address(&self) -> Result<u64, Error> {
 		self.wait_pending()?;
+		self.wait_host_pending()?;
 		self.check_usable()?;
 		Ok(self.address_raw())
 	}
@@ -494,6 +538,8 @@ impl Buffer {
 	pub fn copy_from(&mut self, src: &Self) -> Result<(), Error> {
 		self.wait_stream(Stream::PER_THREAD)?;
 		src.wait_stream(Stream::PER_THREAD)?;
+		self.wait_host_pending()?;
+		src.wait_host_pending()?;
 		self.check_usable()?;
 		src.check_usable()?;
 		if self.size != src.size {
@@ -553,6 +599,7 @@ impl Buffer {
 	/// retired, and [`Error::Call`] when the copy fails, leaving the contents unspecified.
 	pub fn upload(&mut self, nv12: &[u8]) -> Result<(), Error> {
 		self.wait_stream(Stream::PER_THREAD)?;
+		self.wait_host_pending()?;
 		self.check_usable()?;
 		let expected = self.packed_len();
 		if nv12.len() != expected {
@@ -578,9 +625,14 @@ impl Buffer {
 		}
 	}
 
-	/// Copy a page-locked NV12 staging allocation into this buffer.
+	/// Queue a copy from a page-locked NV12 staging allocation into this buffer.
+	///
+	/// The transfer completes lazily when the buffer or staging allocation is reused, dropped, or
+	/// read through [`Pinned::as_slice`].
 	pub fn upload_pinned(&mut self, host: &Pinned) -> Result<(), Error> {
 		self.wait_stream(Stream::PER_THREAD)?;
+		self.wait_host_pending()?;
+		host.wait_pending()?;
 		self.check_usable()?;
 		self.check_pinned(host)?;
 		self.device.bind()?;
@@ -589,19 +641,7 @@ impl Buffer {
 			srcHost: host.ptr.as_ptr().cast(),
 			..self.write(self.size.copy_of(0, self.width()))
 		};
-		// SAFETY: the context and per-thread stream are current, and `host`
-		// remains alive until this method returns.
-		unsafe {
-			if let Err(error) = self.device.copy(&copy, Stream::PER_THREAD) {
-				host.retire();
-				return Err(error);
-			}
-			if let Err(error) = self.synchronize(Stream::PER_THREAD) {
-				host.retire();
-				return Err(error);
-			}
-			Ok(())
-		}
+		self.queue_host_copy(host, copy)
 	}
 
 	/// Copy the picture to the CPU as tightly packed NV12: `width * height` luma bytes, then half
@@ -612,6 +652,7 @@ impl Buffer {
 	/// Returns [`Error::Invalid`] when the buffer is retired, and [`Error::Call`] when the copy fails.
 	pub fn download(&self, host: &mut Vec<u8>) -> Result<(), Error> {
 		self.wait_pending()?;
+		self.wait_host_pending()?;
 		self.check_usable()?;
 		self.device.bind()?;
 		// Allocations never exceed `isize`, and a packed picture is no larger than its buffer.
@@ -644,9 +685,14 @@ impl Buffer {
 		Ok(())
 	}
 
-	/// Copy this buffer into a page-locked NV12 staging allocation.
+	/// Queue a copy of this buffer into a page-locked NV12 staging allocation.
+	///
+	/// The transfer completes lazily when the buffer or staging allocation is reused, dropped, or
+	/// read through [`Pinned::as_slice`].
 	pub fn download_pinned(&self, host: &mut Pinned) -> Result<(), Error> {
-		self.wait_pending()?;
+		self.wait_stream(Stream::PER_THREAD)?;
+		self.wait_host_pending()?;
+		host.wait_pending()?;
 		self.check_usable()?;
 		self.check_pinned(host)?;
 		self.device.bind()?;
@@ -656,19 +702,43 @@ impl Buffer {
 			dstPitch: self.width() as usize,
 			..self.size.copy_of(self.address_raw(), self.pitch)
 		};
-		// SAFETY: the context and per-thread stream are current, and `host`
-		// remains alive until this method returns.
+		self.queue_host_copy(host, copy)
+	}
+
+	fn queue_host_copy(&self, host: &Pinned, copy: CUDA_MEMCPY2D) -> Result<(), Error> {
+		// SAFETY: the context and per-thread stream are current, and both allocations remain live
+		// through the completion guard installed below.
 		unsafe {
 			if let Err(error) = self.device.copy(&copy, Stream::PER_THREAD) {
+				self.retire_and_leak();
 				host.retire();
 				return Err(error);
 			}
-			if let Err(error) = self.synchronize(Stream::PER_THREAD) {
+			let event = match self.device.create_event() {
+				Ok(event) => event,
+				Err(error) => {
+					self.retire_and_leak();
+					host.retire();
+					return Err(error);
+				}
+			};
+			if let Err(error) = self.device.record_event(event, Stream::PER_THREAD) {
+				self.device.destroy_event(event);
+				self.retire_and_leak();
 				host.retire();
 				return Err(error);
 			}
-			Ok(())
+			let pending = PendingHostCopy::new(
+				self.device.clone(),
+				event,
+				self.lease.memory().owner.clone(),
+				self.lease.memory().retired.clone(),
+				host.retired.clone(),
+			);
+			*lock(&self.host_pending) = Some(pending.clone());
+			*lock(&host.pending) = Some(pending);
 		}
+		Ok(())
 	}
 
 	/// `copy`, aimed at this buffer.
@@ -721,14 +791,33 @@ impl Buffer {
 	/// CUDA driver may still be writing both allocations.
 	pub(crate) fn wait_pending(&self) -> Result<(), Error> {
 		let mut pending = lock(&self.pending);
-		let Some(copy) = pending.take() else {
+		if let Some(copy) = pending.take() {
+			if let Err(error) = copy.complete() {
+				copy.fail();
+				self.retire_and_leak();
+				mem::forget(copy);
+				return Err(error);
+			}
+		}
+		drop(pending);
+		self.wait_host_pending()
+	}
+
+	fn wait_host_pending(&self) -> Result<(), Error> {
+		let pending = lock(&self.host_pending).clone();
+		let Some(copy) = pending else {
 			return Ok(());
 		};
-		if let Err(error) = copy.complete() {
+		let result = copy.complete();
+		if let Err(error) = result {
 			copy.fail();
 			self.retire_and_leak();
 			mem::forget(copy);
 			return Err(error);
+		}
+		let mut slot = lock(&self.host_pending);
+		if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &copy)) {
+			slot.take();
 		}
 		Ok(())
 	}
@@ -740,7 +829,10 @@ impl Buffer {
 	pub(crate) fn wait_stream(&self, stream: cudarc::driver::sys::CUstream) -> Result<(), Error> {
 		let pending = lock(&self.pending).clone();
 		if let Some(copy) = pending {
-			copy.wait_stream(stream)?;
+			if let Err(error) = copy.wait_stream(stream) {
+				let _ = self.wait_pending();
+				return Err(error);
+			}
 		}
 		Ok(())
 	}
@@ -779,9 +871,74 @@ impl Buffer {
 	}
 }
 
+impl PendingHostCopy {
+	fn new(
+		device: Arc<dyn Device>,
+		event: CUevent,
+		owner: Arc<dyn Any + Send + Sync>,
+		buffer_retired: Arc<AtomicBool>,
+		host_retired: Arc<AtomicBool>,
+	) -> Arc<Self> {
+		Arc::new(Self {
+			device,
+			event: Mutex::new(Some(event)),
+			owner: Mutex::new(Some(owner)),
+			buffer_retired,
+			host_retired,
+			failed: AtomicBool::new(false),
+		})
+	}
+
+	fn complete(&self) -> Result<(), Error> {
+		if self.failed.load(Ordering::Acquire) {
+			return Err(Error::Invalid("an earlier pinned transfer failed".into()));
+		}
+		let mut event = lock(&self.event);
+		let Some(raw) = *event else {
+			return Ok(());
+		};
+		self.device.bind()?;
+		// SAFETY: this event belongs to the current context.
+		unsafe { self.device.synchronize_event(raw) }?;
+		// SAFETY: the event is complete and no longer referenced.
+		unsafe { self.device.destroy_event(raw) };
+		*event = None;
+		drop(lock(&self.owner).take());
+		Ok(())
+	}
+
+	fn fail(&self) {
+		if !self.failed.swap(true, Ordering::AcqRel) {
+			self.buffer_retired.store(true, Ordering::Release);
+			self.host_retired.store(true, Ordering::Release);
+			if let Some(owner) = lock(&self.owner).take() {
+				// The driver may still access the device allocation.
+				mem::forget(owner);
+			}
+		}
+	}
+}
+
+impl Drop for PendingHostCopy {
+	fn drop(&mut self) {
+		if self.complete().is_err() {
+			self.fail();
+			let _ = lock(&self.event).take();
+		}
+	}
+}
+
 impl Drop for Buffer {
 	fn drop(&mut self) {
 		let copy = lock(&self.pending).take();
+		if let Some(copy) = copy {
+			if copy.complete().is_err() {
+				copy.fail();
+				self.retire_and_leak();
+				mem::forget(copy);
+			}
+		}
+		let copy = lock(&self.host_pending).take();
 		if let Some(copy) = copy {
 			if copy.complete().is_err() {
 				copy.fail();
