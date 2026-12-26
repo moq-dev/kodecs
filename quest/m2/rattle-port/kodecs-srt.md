@@ -20,7 +20,7 @@ builds on this port directly in Rattle).
 
 Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 
-- ✅ Let [kodecs-srt-sender-redesign.md](/quest/m1/kodecs-srt-sender-redesign.md)
+- ✅ Let [the SRT sender redesign](https://github.com/moq-dev/kodecs/pull/592)
   land first in `m1` (fixing live
   [#435](https://github.com/moq-dev/kodecs/issues/435),
   [#448](https://github.com/moq-dev/kodecs/issues/448), NAK `DropRequest` DoS,
@@ -42,7 +42,7 @@ Implementation:
    - Port `kodecs-srt/src/protocol/{handshake,pending_connection/*,output,sender/*,receiver/*,time/*}.rs`,
      `kodecs-srt/src/connection/{config,dial,engine/*}.rs`, and
      `kodecs-srt/src/listener/{mod,session,statistics}.rs` into proven `.rt`
-     modules building on `kodecs-srt-sender-redesign.md`'s control-only `Output`
+     modules building on the sender's control-only `Output`
      and demand-driven `poll_transmit` (proving bounded control-queue growth,
      zero 10 µs timer spin under `budget == 0`, and bounded buffer memory).
 3. **Thin Rust crypto & I/O shell**:
@@ -72,7 +72,6 @@ Implementation:
 ## Required
 
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes shared `snek`, R2 MIR, and offline crates.io `.rs` materialization
-- [Demand-driven kodecs-srt sender with bounded bursts and vanished-peer check](/quest/m1/kodecs-srt-sender-redesign.md) - replaces eager media `Output` and `refuse_retransmission` first so this port translates the simplified sender rather than deleted state
 
 ## Related
 

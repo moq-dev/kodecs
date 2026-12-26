@@ -244,15 +244,15 @@ impl Arq {
 		{
 			self.send_back(ToSender::Nak(nak));
 		}
+		self.send.drop_too_late_packets(now);
 		while self.room().0 {
-			let action = self.send.next_snd_actions(now, 1, None).next();
-			match action {
-				Some(
-					SenderAction::Send(data, _) | SenderAction::RetransmitNak(data) | SenderAction::RetransmitRto(data),
-				) => self.send_forward(ToReceiver::Data(data)),
-				Some(SenderAction::Drop(..)) => {}
-				Some(SenderAction::Close) => unreachable!("an unencrypted sender never closes"),
-				Some(SenderAction::WaitForInput | SenderAction::WaitForAck) | None => break,
+			match self.send.transmit(now, None, u64::MAX, usize::MAX) {
+				Action::Data(packet) => {
+					let packet = packet.clone();
+					self.send_forward(ToReceiver::Data(packet));
+				}
+				Action::Idle => break,
+				action => unreachable!("unlimited unencrypted sender: {action:?}"),
 			}
 		}
 		loop {
@@ -269,6 +269,7 @@ impl Arq {
 
 	/// `SenderContext::handle_ack_packet` and `handle_nak_packet`.
 	fn sender_receives(&mut self, message: ToSender) {
+		self.send.peer_received();
 		match message {
 			ToSender::Ack(ack) => {
 				let full_ack = ack.full_ack_seq_number();

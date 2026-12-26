@@ -50,6 +50,7 @@ fn handshake_ser_des_test() {
 				})),
 				sid: None,
 				unsupported: None,
+				oversized_sid: false,
 			}),
 		}),
 	});
@@ -105,6 +106,7 @@ fn enc_size_ser_des_test() {
 				ext_hs: None,
 				sid: None,
 				unsupported: None,
+				oversized_sid: false,
 			}),
 		}),
 	});
@@ -129,6 +131,7 @@ fn sid_ser_des_test() {
 				ext_hs: None,
 				sid: Some("Hello hello".into()),
 				unsupported: None,
+				oversized_sid: false,
 			}),
 		}),
 	});
@@ -253,6 +256,7 @@ fn raw_handshake_srt() {
 					ext_km: None,
 					sid: None,
 					unsupported: None,
+					oversized_sid: false,
 				})
 			})
 		}
@@ -301,6 +305,7 @@ fn raw_handshake_sid() {
 					})),
 					sid: Some(String::from("abcdefghij")),
 					unsupported: None,
+					oversized_sid: false,
 				})
 			})
 		}
@@ -355,6 +360,7 @@ fn raw_handshake_crypto() {
 					}))),
 					sid: None,
 					unsupported: None,
+					oversized_sid: false,
 				})
 			})
 		}
@@ -446,6 +452,7 @@ fn test_unordered_hs_extensions() {
 					.unwrap(),
 				}))),
 				unsupported: None,
+				oversized_sid: false,
 				sid: Some("#!::u=hex".into()),
 			}),
 		}),
@@ -517,4 +524,21 @@ proptest::proptest! {
 		let reparsed = ControlPacket::parse(&mut &buf[..], false);
 		proptest::prop_assert_eq!(reparsed, Ok(packet));
 	}
+}
+
+#[test]
+fn stream_id_wire_limit_includes_padding() {
+	let mut packet = ControlPacket {
+		timestamp: TimeStamp::MIN,
+		dest_sockid: SocketId(1),
+		control_type: ControlTypes::Srt(SrtControlPacket::StreamId("x".repeat(512))),
+	};
+	let mut bytes = ser_des_test(packet.clone());
+	bytes.clear();
+	packet.control_type = ControlTypes::Srt(SrtControlPacket::StreamId("x".repeat(513)));
+	packet.serialize(&mut bytes);
+	assert_eq!(
+		ControlPacket::parse(&mut &bytes[..], false),
+		Err(PacketParseError::BadSrtExtensionMessage)
+	);
 }

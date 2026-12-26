@@ -256,7 +256,13 @@ fn refuses_before_access_control() {
 			info: HandshakeVsInfo::V5(info),
 			..test_conclusion()
 		};
-		let ListenPacketOutcome::Reject(packet) = listen().handle_packet(Instant::ZERO, build_hs_pack(shake)) else {
+		let mut request = build_hs_pack(shake);
+		if reason == CoreRejectReason::Rogue {
+			let mut wire = Vec::new();
+			request.serialize(&mut wire);
+			request = parse(&wire);
+		}
+		let ListenPacketOutcome::Reject(packet) = listen().handle_packet(Instant::ZERO, request) else {
 			panic!("expected a refusal");
 		};
 		assert_eq!(refusal(packet), reason.into());

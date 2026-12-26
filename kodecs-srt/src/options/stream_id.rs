@@ -15,6 +15,11 @@ use std::{
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct StreamId(String);
 
+impl StreamId {
+	/// SRT §3.2.1.3, shared with the wire parser.
+	pub(crate) const MAX_LEN: usize = 512;
+}
+
 impl Deref for StreamId {
 	type Target = String;
 
@@ -54,7 +59,7 @@ impl TryFrom<Vec<u8>> for StreamId {
 	type Error = StreamIdError;
 
 	fn try_from(value: Vec<u8>) -> Result<Self, Self::Error> {
-		if value.len() > 512 {
+		if value.len() > Self::MAX_LEN {
 			return Err(StreamIdError::Length(value.len()));
 		}
 		let stream_id = String::from_utf8(value).map_err(StreamIdError::FromUtf8)?;
@@ -66,7 +71,7 @@ impl TryFrom<String> for StreamId {
 	type Error = StreamIdError;
 
 	fn try_from(value: String) -> Result<Self, Self::Error> {
-		if value.len() > 512 {
+		if value.len() > Self::MAX_LEN {
 			return Err(StreamIdError::Length(value.len()));
 		}
 		Ok(StreamId(value))

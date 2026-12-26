@@ -258,6 +258,12 @@ impl Connect<ConclusionWait> {
 							}
 							// A listener that answers with what this crate can't speak never will.
 							match &shake.info {
+								// Discard a malformed response like any other parse error.
+								HandshakeVsInfo::V5(HsV5Info {
+									oversized_sid: true, ..
+								}) => {
+									return Ok(ConclusionStep::Pending(self));
+								}
 								HandshakeVsInfo::V5(HsV5Info {
 									unsupported: Some(unsupported),
 									..

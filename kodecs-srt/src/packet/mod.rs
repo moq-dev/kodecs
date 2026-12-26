@@ -37,7 +37,7 @@ pub(crate) enum Packet {
 impl Packet {
 	const IPV4_HEADER_SIZE: u64 = 20;
 	const UDP_HEADER_SIZE: u64 = 8;
-	const SRT_HEADER_SIZE: u64 = 16;
+	pub(crate) const SRT_HEADER_SIZE: u64 = 16;
 
 	pub(crate) const HEADER_SIZE: PacketSize =
 		PacketSize(Self::IPV4_HEADER_SIZE + Self::UDP_HEADER_SIZE + Self::SRT_HEADER_SIZE);

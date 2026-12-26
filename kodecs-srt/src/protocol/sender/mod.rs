@@ -11,8 +11,7 @@ use crate::Instant;
 use bytes::Bytes;
 
 use crate::{
-	Reason,
-	connection::{ConnectionSettings, ConnectionStatus},
+	connection::ConnectionSettings,
 	options::*,
 	packet::*,
 	protocol::{
@@ -23,7 +22,8 @@ use crate::{
 	statistics::SocketStatistics,
 };
 
-use buffer::{Loss, SendBuffer, SenderAction};
+pub(crate) use buffer::Action;
+use buffer::{Loss, SendBuffer};
 use congestion_control::SenderCongestionControl;
 use encapsulate::Encapsulation;
 
@@ -59,6 +59,10 @@ impl Sender {
 		Some(origin.saturating_add(latency).saturating_add(margin))
 	}
 
+	pub(crate) fn ready(&self) -> u32 {
+		self.send_buffer.ready()
+	}
+
 	/// Whether the pacing timer has work at `now`, given the sender's drain `deadline` once
 	/// closing.
 	pub(crate) fn has_packets_to_send(&self, now: Instant, deadline: Option<Instant>) -> bool {
@@ -71,8 +75,16 @@ impl Sender {
 		self.send_buffer.next_deadline(now)
 	}
 
-	pub(crate) fn refuse_retransmission(&mut self, packet: &DataPacket, now: Instant) {
-		self.send_buffer.refuse_retransmission(packet.seq_number, now);
+	pub(crate) fn initial_period(size: PacketSize) -> Duration {
+		SenderCongestionControl::period(size)
+	}
+
+	pub(crate) fn peer_received(&mut self) {
+		self.send_buffer.peer_received();
+	}
+
+	pub(crate) fn transmit(&mut self, now: Instant, closing: Option<Instant>, budget: u64, room: usize) -> Action<'_> {
+		self.send_buffer.transmit(now, closing, budget, room)
 	}
 
 	pub(crate) fn tx_buffered_time(&self) -> Duration {
@@ -99,7 +111,6 @@ impl Sender {
 }
 
 pub(crate) struct SenderContext<'a> {
-	status: &'a mut ConnectionStatus,
 	timers: &'a mut Timers,
 	output: &'a mut Output,
 	stats: &'a mut SocketStatistics,
@@ -108,14 +119,12 @@ pub(crate) struct SenderContext<'a> {
 
 impl<'a> SenderContext<'a> {
 	pub(crate) fn new(
-		status: &'a mut ConnectionStatus,
 		timers: &'a mut Timers,
 		output: &'a mut Output,
 		stats: &'a mut SocketStatistics,
 		sender: &'a mut Sender,
 	) -> Self {
 		Self {
-			status,
 			timers,
 			output,
 			stats,
@@ -173,6 +182,7 @@ impl<'a> SenderContext<'a> {
 		{
 			return;
 		}
+		self.timers.trim_snd(self.sender.ready());
 		if ack.rtt().is_some() {
 			self.stats.tx_average_rtt = Some(self.sender.send_buffer.rtt().mean_as_duration());
 		}
@@ -188,66 +198,28 @@ impl<'a> SenderContext<'a> {
 
 	pub(crate) fn handle_nak_packet(&mut self, now: Instant, nak: CompressedLossList) {
 		self.stats.rx_nak += 1;
-		// 1) Add all sequence numbers carried in the NAK into the sender's loss list.
+		// add_to_loss_list merges adjacent or overlapping pieces. Keep
+		// disjoint ones separate: a peer may still hold media between them.
+		let mut slots = self.output.drop_slots(&nak);
 		for (loss, range) in self.sender.send_buffer.add_to_loss_list(nak) {
-			use Loss::*;
 			match loss {
-				// A range of packets never sent, or already acknowledged, isn't a loss: the peer's
-				// report is bogus or stale.
-				Ignored => {}
-				Added => {
-					self.stats.tx_loss_data += u64::from(range.end - range.start);
-				}
-				// Already counted in `tx_dropped_data` when they were dropped.
-				Dropped => {
-					// On a Live stream, where each packet is a message, just one NAK with
-					// a compressed packet loss interval of significant size (e.g. [1,
-					// 100_000] will result in a deluge of message drop request packet
-					// transmissions from the sender, resembling a DoS attack on the receiver.
-					// Even more pathological, this is most likely to happen when we absolutely
-					// do not want it to happen, such as during periods of decreased network
-					// throughput.
-					//
-					// For this reason, this implementation is explicitly inconsistent with the
-					// reference implementation, which only sends a single message per message
-					// drop request, if the message is still in the send buffer. We always send
+				Loss::Added => self.stats.tx_loss_data += u64::from(range.end - range.start),
+				Loss::Dropped if slots > 0 => {
+					slots -= 1;
 					self.output
-						.send_control(now, ControlTypes::new_drop_request(MsgNumber::new_truncate(0), range))
+						.send_control(now, ControlTypes::new_drop_request(MsgNumber::new_truncate(0), range));
 				}
+				Loss::Ignored | Loss::Dropped => {}
 			}
 		}
 	}
 
-	pub(crate) fn on_snd_event(&mut self, now: Instant, elapsed_periods: u32) {
-		use SenderAction::*;
-		let deadline = self.status.sender_deadline();
-		let actions = self.sender.send_buffer.next_snd_actions(now, elapsed_periods, deadline);
-		for action in actions {
-			match action {
-				Close => {
-					self.output.shutdown(now);
-					self.status.close(Reason::Protocol);
-					break;
-				}
-				Send(d, km) => {
-					if let Some(km) = km {
-						self.output.send_control(
-							now,
-							ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(Box::new(km))),
-						);
-					}
-					if d.encryption != DataEncryption::None {
-						self.stats.tx_encrypted_data += 1;
-					}
-					self.output.send_data(now, d);
-				}
-				RetransmitNak(d) | RetransmitRto(d) => self.output.send_data(now, d),
-				Drop(range, bytes) => {
-					self.stats.tx_dropped_data += u64::from(range.end - range.start);
-					self.stats.tx_dropped_bytes += bytes.0;
-				}
-				WaitForInput | WaitForAck => break,
-			}
+	/// Too-late drop is independent of pacing. SRT §3.2.9 sends the
+	/// DropRequest only if a later NAK asks for these packets.
+	pub(crate) fn expire(&mut self, now: Instant) {
+		if let Some((range, bytes)) = self.sender.send_buffer.drop_too_late_packets(now) {
+			self.stats.tx_dropped_data += u64::from(range.end - range.start);
+			self.stats.tx_dropped_bytes += bytes.0;
 		}
 	}
 }

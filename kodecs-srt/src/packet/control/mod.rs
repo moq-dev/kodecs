@@ -17,7 +17,7 @@ use bytes::{Buf, BufMut};
 use tracing::debug;
 
 use crate::{
-	options::{KeySize, PacketCount, PacketSize},
+	options::{KeySize, PacketCount, PacketSize, StreamId},
 	protocol::time::Rtt,
 };
 
@@ -59,6 +59,7 @@ pub(crate) struct ControlPacket {
 
 impl ControlPacket {
 	pub(crate) const HEADER_SIZE: usize = super::Packet::HEADER_SIZE.0 as usize;
+	pub(crate) const DROP_REQUEST_SIZE: usize = Self::HEADER_SIZE + 2 * size_of::<u32>();
 }
 
 /// The different kind of control packets
@@ -133,6 +134,8 @@ pub(crate) struct HsV5Info {
 
 	/// The SID
 	pub sid: Option<String>,
+	/// The ID exceeded the wire limit. Refuse without retaining its bytes.
+	pub oversized_sid: bool,
 
 	/// A feature the peer asked for that this crate does not implement, which refuses the
 	/// connection. Never serialized.
@@ -489,7 +492,7 @@ impl ControlPacket {
 				ControlTypes::Handshake(hs) => hs.serialized_size(),
 				ControlTypes::Ack(ack) => ack.serialized_size(),
 				ControlTypes::Nak(nak) => nak.0.len() * size_of::<u32>(),
-				ControlTypes::DropRequest { .. } => 2 * size_of::<u32>(),
+				ControlTypes::DropRequest { .. } => Self::DROP_REQUEST_SIZE - Self::HEADER_SIZE,
 				ControlTypes::Srt(srt) => usize::from(srt.size_words()) * size_of::<u32>(),
 				ControlTypes::CongestionWarning
 				| ControlTypes::Ack2(_)
@@ -611,6 +614,7 @@ impl ControlTypes {
 							});
 							let mut unsupported = None;
 							let mut sid = None;
+							let mut oversized_sid = false;
 							let mut ext_hs = None;
 							let mut ext_km = None;
 
@@ -651,6 +655,8 @@ impl ControlTypes {
 										}
 										ext_km = Some(SrtControlPacket::parse(pack_type, &mut buffer)?);
 									}
+									// Keep the refusal reason without allocating the oversized ID.
+									5 if pack_size > StreamId::MAX_LEN => oversized_sid = true,
 									5 => {
 										if !extensions.contains(ExtFlags::CONFIG) {
 											debug!(
@@ -700,6 +706,7 @@ impl ControlTypes {
 								ext_hs,
 								ext_km,
 								sid,
+								oversized_sid,
 								unsupported,
 							})
 						}
@@ -919,6 +926,20 @@ impl Debug for ControlTypes {
 }
 
 impl CompressedLossList {
+	/// Join outgoing loss reports that are already in sequence order
+	/// and fit in one negotiated segment. Never expand a loss range.
+	pub(crate) fn append(&mut self, next: &Self, capacity: usize) -> bool {
+		if self.0.len() + next.0.len() > capacity {
+			return false;
+		}
+		let last = SeqNumber::new_truncate(*self.0.last().expect("nonempty loss list"));
+		if SeqNumber::new_truncate(next.0[0]) <= last {
+			return false;
+		}
+		self.0.extend_from_slice(&next.0);
+		true
+	}
+
 	pub(crate) fn try_from_iter(iter: impl Iterator<Item = SeqNumber>) -> Option<CompressedLossList> {
 		let loss_list = compress_loss_list(iter).collect::<Vec<_>>();
 		if loss_list.is_empty() {

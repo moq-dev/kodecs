@@ -1,3 +1,4 @@
+use proptest::{array::uniform6, prop_oneof, proptest, strategy::Just};
 use rand::{SeedableRng, rngs::StdRng};
 
 use super::*;
@@ -139,30 +140,65 @@ fn a_close_ends_though_the_peer_streams_on() {
 }
 
 #[test]
-fn a_burst_shares_sends_no_larger_than_udp_carries() {
+fn live_slots_fit_a_shallow_queue() {
+	// #448: six full payloads per 25 ms live slot. The link runs at
+	// 1.5x the input rate and tail drops above 50 ms of service, like
+	// the bloated srt_gateway benchmark. Charge IP and UDP headers too.
+	const RATE: usize = 6 * 1316 * 40 * 3 / 2;
 	let mut open = Open::new();
-	let connection = &mut open.connection;
-	for _ in 0..200 {
-		connection.send(START, START, vec![7; 1_316].into()).unwrap();
-	}
-	connection.send(START, START, vec![7; 10].into()).unwrap();
 	let mut buf = Vec::new();
-	let mut datagrams = 0;
-	let mut largest = 0;
-	// A driver this late owes many packets at once.
-	for millis in (0..1_000).step_by(100) {
-		let now = START.saturating_add(Duration::from_millis(millis));
-		connection.handle_timeout(now);
-		while let Some(transmit) = connection.poll_transmit(now, 0, usize::MAX, &mut buf) {
-			assert!(buf.len() <= 65_507);
-			assert_eq!(transmit.retransmitted, 0);
-			let segment = transmit.segment_size.unwrap_or(buf.len());
-			largest = largest.max(buf.chunks(segment).len());
-			datagrams += buf.chunks(segment).filter(|datagram| datagram[0] & 0x80 == 0).count();
+	let mut queued = 0usize;
+	for slot in 0..40 {
+		let now = START.saturating_add(Duration::from_millis(25 * slot));
+		queued = queued.saturating_sub(RATE / 40);
+		for _ in 0..6 {
+			open.connection.send(now, now, vec![7; 1316].into()).unwrap();
+		}
+		// No initial timeout or extra driver turn, even for the first slot.
+		let tx = open.connection.poll_transmit(now, 0, usize::MAX, &mut buf).unwrap();
+		assert_eq!(tx.segment_size, Some(1332));
+		assert_eq!(buf.len(), 6 * 1332);
+		queued += buf.len() + 6 * 28;
+		assert!(queued <= RATE / 20, "tail drop at slot {slot}");
+		let mut out = Vec::new();
+		for data in buf.chunks(1332) {
+			open.peer.handle(now, data, &mut out);
+		}
+		open.peer.drive(now, &mut out);
+		for ack in out {
+			open.connection
+				.handle(now, Received::new(LISTENER.into(), None, &ack[..]));
+		}
+		open.settle(now);
+	}
+	assert_eq!(open.connection.stats(START).tx_unique_data, 240);
+	assert_eq!(open.connection.stats(START).tx_retransmit_data, 0);
+}
+
+#[test]
+fn a_late_driver_cannot_bank_unbounded_credit() {
+	let mut c = Open::new().connection;
+	let mut buf = Vec::new();
+	for len in [1316; 100].into_iter().chain([10]) {
+		c.send(START, START, vec![7; len].into()).unwrap();
+	}
+	for slot in 0..17 {
+		let now = START.saturating_add(Duration::from_micros(60 * slot));
+		c.handle_timeout(now);
+		let tx = c.poll_transmit(now, 0, usize::MAX, &mut buf).unwrap();
+		assert_eq!(tx.segment_size, Some(1332));
+		assert_eq!(buf.len(), if slot < 16 { 6 * 1332 } else { 4 * 1332 + 26 });
+		assert!(buf.len() <= MAX_TRANSMIT);
+		assert_eq!(c.poll_transmit(now, 0, usize::MAX, &mut buf), None);
+		if slot < 16 {
+			let refill = if slot == 15 { 50 } else { 60 };
+			assert_eq!(
+				c.poll_timeout(),
+				Some(now.saturating_add(Duration::from_micros(refill)))
+			);
 		}
 	}
-	assert_eq!(datagrams, 201);
-	assert_eq!(largest, 65_507 / 1_332);
+	assert_eq!(c.stats(START).tx_unique_data, 101);
 }
 
 #[test]
@@ -196,7 +232,7 @@ fn joined_repairs_share_one_budget() {
 		.unwrap();
 	assert_eq!(sent.retransmitted, 3 * 1_316);
 	assert_eq!(open.connection.poll_transmit(at(15), 1, usize::MAX, &mut buf), None);
-	// What it refused comes again.
+	// What did not fit is offered again after one RTO.
 	for now in (20..60).map(at) {
 		open.settle(now);
 	}
@@ -299,4 +335,129 @@ fn a_config_holds_only_values_the_handshake_carries() {
 			.and_then(|config| config.with_buffer(buffer))
 			.unwrap();
 	}
+}
+
+/// Reproduce #435 with 20 ms each way, one packet every 4 ms and a 1 ms driver.
+#[test]
+fn vanished_peer_egress() {
+	use std::collections::VecDeque;
+	let mut peer = Peer::listening(START, &Config::default(), &mut StdRng::seed_from_u64(2));
+	let mut connection = dial(None, &Config::default());
+	let mut forward = VecDeque::<(u64, Vec<u8>)>::new();
+	let mut back = VecDeque::<(u64, Vec<u8>)>::new();
+	let mut bytes = [0; 5];
+	let payload = Bytes::from(vec![7; 1316]);
+	for ms in 0..15_000 {
+		let now = START.saturating_add(Duration::from_millis(ms));
+		if ms < 10_000 {
+			let mut feedback = Vec::new();
+			while forward.front().is_some_and(|(at, _)| *at <= ms) {
+				peer.handle(now, &forward.pop_front().unwrap().1, &mut feedback);
+			}
+			peer.drive(now, &mut feedback);
+			back.extend(feedback.into_iter().map(|d| (ms + 20, d)));
+		}
+		while back.front().is_some_and(|(at, _)| *at <= ms) {
+			let (_, datagram) = back.pop_front().unwrap();
+			connection.handle(now, Received::new(LISTENER.into(), None, &datagram[..]));
+		}
+		if ms >= 100 && ms % 4 == 0 {
+			connection.send(now, now, payload.clone()).unwrap();
+		}
+		connection.handle_timeout(now);
+		while let Some(datagram) = transmit(&mut connection, now) {
+			if ms < 10_000 {
+				forward.push_back((ms + 20, datagram));
+			} else {
+				bytes[(ms / 1000 - 10) as usize] += datagram.len();
+			}
+		}
+	}
+	// Two early timeouts, one probe and the two ACK2s for feedback in flight.
+	assert!((250 * 1332..=253 * 1332 + 40).contains(&bytes[0]), "{bytes:?}");
+	assert!(
+		bytes[1..].iter().all(|n| (250 * 1332..=251 * 1332).contains(n)),
+		"{bytes:?}"
+	);
+}
+
+proptest! {
+	/// A full burst goes missing. Vary both driver limits on each poll,
+	/// including when a larger repair must start a new GSO send.
+	#[test]
+	fn every_repair_leaves_once_or_waits_one_rto(
+		sizes in uniform6(1usize..=1316),
+		limits in uniform6((prop_oneof![Just(0u64), 1u64..=2632], 0usize..=7)),
+	) {
+		use crate::packet::{ControlPacket, ControlTypes, TimeStamp};
+		let mut c = Open::new().connection;
+		let mut buf = Vec::new();
+		for (index, size) in sizes.into_iter().enumerate() {
+			c.send(START, START, vec![index as u8; size].into()).unwrap();
+		}
+		while c.poll_transmit(START, 0, 1, &mut buf).is_some() {}
+		assert_eq!(c.stats(START).tx_unique_data, 6);
+		let settings = c.engine().settings();
+		let first = settings.init_seq_num;
+		buf.clear();
+		ControlPacket {
+			dest_sockid: settings.local_sockid,
+			timestamp: TimeStamp::MIN,
+			control_type: ControlTypes::Nak((first..first + 6).into()),
+		}
+		.serialize(&mut buf);
+		let now = START.saturating_add(Duration::from_millis(1));
+		c.handle(now, Received::new(LISTENER.into(), None, &buf[..]));
+		let retry = now.saturating_add(Duration::from_millis(20));
+		let mut seen = [false; 6];
+		for at in [now, retry] {
+			for (budget, max) in limits {
+				let budget = if at == now { budget } else { u64::MAX };
+				let Some(tx) = c.poll_transmit(at, budget, max, &mut buf) else { break };
+				let mut charged = 0;
+				let chunks = buf.chunks(tx.segment_size.unwrap_or(buf.len()));
+				assert!(chunks.len() <= max.max(1));
+				for mut chunk in chunks {
+					let Packet::Data(d) = Packet::parse(&mut chunk, false).unwrap() else {
+						panic!("expected a repair")
+					};
+					let i = (d.seq_number - first) as usize;
+					assert!(d.retransmitted && !seen[i]);
+					assert_eq!(d.payload, vec![i as u8; sizes[i]]);
+					seen[i] = true;
+					charged += d.payload.len() as u64;
+				}
+				assert_eq!(tx.retransmitted, charged);
+				assert!(charged <= budget);
+				c.assert_bounded();
+			}
+			assert_eq!(c.poll_transmit(at, u64::MAX, 1, &mut buf), None);
+			assert!(c.poll_timeout().unwrap() >= retry);
+		}
+		assert_eq!(seen, [true; 6]);
+		assert_eq!(c.stats(retry).tx_retransmit_data, 6);
+	}
+}
+
+#[test]
+fn a_busy_sender_recovers_a_coarse_timer_tick() {
+	let mut c = Open::new().connection;
+	for _ in 0..1_000 {
+		c.send(START, START, vec![7; 1316].into()).unwrap();
+	}
+	let mut buf = Vec::new();
+	let mut drain = |ms| {
+		let now = START.saturating_add(Duration::from_millis(ms));
+		let mut count = 0;
+		while let Some(tx) = c.poll_transmit(now, 0, usize::MAX, &mut buf) {
+			assert!(buf.len() <= MAX_TRANSMIT);
+			count += buf.chunks(tx.segment_size.unwrap_or(buf.len())).len();
+		}
+		count
+	};
+	assert_eq!(drain(0), 6);
+	assert_eq!(drain(1), 100);
+	assert_eq!(drain(5), 400);
+	assert_eq!(drain(15), 400, "catch up at most one 250 Hz tick");
+	assert_eq!(drain(15), 0);
 }

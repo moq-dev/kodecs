@@ -1,7 +1,7 @@
 //! The transport of an open connection, once its handshake is over.
 
 mod status;
-pub(crate) use status::ConnectionStatus;
+use status::ConnectionStatus;
 
 use std::{
 	fmt::{self, Debug},
@@ -21,7 +21,7 @@ use crate::{
 		handshake::Handshake,
 		output::Output,
 		receiver::{Receiver, ReceiverContext},
-		sender::{Sender, SenderContext},
+		sender::{Action as MediaAction, Sender, SenderContext},
 		time::{Rtt, TimeBase, Timers},
 	},
 	settings::CipherSettings,
@@ -102,22 +102,12 @@ pub(crate) struct Engine {
 	encrypted: Option<MediaDirection>,
 	timers: Timers,
 	handshake: Handshake,
+	handshake_retry: Option<Instant>,
 	output: Output,
 	sender: Sender,
 	receiver: Receiver,
 	stats: SocketStatistics,
 	status: ConnectionStatus,
-}
-
-/// What to do with a queued packet [`Engine::offer_packets`] offers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Offer {
-	Take,
-	/// Never send this retransmission, which the peer's next NAK or a timeout offers again. Any
-	/// other packet is taken.
-	Refuse,
-	/// Leave it queued, and offer nothing after it.
-	Leave,
 }
 
 /// Media as logs show it: its time and length, never its bytes.
@@ -142,12 +132,14 @@ impl Engine {
 		Self {
 			encrypted,
 			handshake: opened.handshake,
+			handshake_retry: None,
 			output: Output::new(&settings),
 			status: ConnectionStatus::new(settings.send_tsbpd_latency * 2, settings.recv_tsbpd_latency * 2),
 			timers: Timers::new(
 				settings.peer_last_seen,
 				settings.peer_idle_timeout,
 				&Rtt::initial(settings.rtt),
+				Sender::initial_period(settings.max_payload_size),
 			),
 			stats: SocketStatistics::new(),
 			receiver: Receiver::new(&settings, receive_cipher),
@@ -181,6 +173,7 @@ impl Engine {
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn assert_bounded(&self) {
 		self.sender.assert_bounded();
+		self.output.assert_bounded();
 		self.receiver.arq.assert_bounded();
 	}
 
@@ -202,79 +195,88 @@ impl Engine {
 		}
 	}
 
-	/// Offer queued packets to `offer` in turn until it takes one, which is dequeued and counted.
-	/// Returns `None` once the queue is empty or `offer` leaves a packet in it.
-	pub(crate) fn offer_packets(&mut self, now: Instant, mut offer: impl FnMut(&Packet) -> Offer) -> Option<Packet> {
+	/// Append a single UDP payload that fits the current segment. Return
+	/// the repair bytes charged to this batch, or None to end it.
+	pub(super) fn transmit(&mut self, now: Instant, budget: u64, room: usize, buf: &mut Vec<u8>) -> Option<u64> {
+		if self.takes_input() && self.timers.peer_idle_expired(now) {
+			self.on_peer_idle_timeout(now);
+		}
 		if let Some(response) = self.handshake.take_unsent() {
 			self.output.send_control_first(now, response);
 		}
-		let mut refused = false;
-		let p = loop {
-			let Some(p) = self.output.next_packet() else {
-				if refused {
-					self.output.ensure_alive(now);
-					if !self.output.is_empty() {
-						continue;
-					}
-				}
-				return None;
-			};
-			let offer = offer(p);
-			if offer == Offer::Leave {
-				return None;
-			}
-			let p = self.output.pop_packet()?;
-			match &p {
-				Packet::Data(d) if d.retransmitted && offer == Offer::Refuse => {
-					refused = true;
-					self.sender.refuse_retransmission(d, now);
-					self.debug(now, "refused", &p);
-					// Reuse exactly the slot this repair spent. Unused slots expire here.
-					if self.is_open() && self.status.local_drain_deadline().is_none() {
-						self.pace(now, 1);
-					}
-				}
-				Packet::Data(d) if d.retransmitted => {
-					self.output.sent_retransmission(now);
-					break p;
-				}
-				_ => break p,
-			}
-		};
-		self.stats.tx_all_packets += 1;
-		self.stats.tx_all_bytes += u64::try_from(p.wire_size()).unwrap();
-
-		// payload length + (20 bytes IPv4 + 8 bytes UDP + 16 bytes SRT)
-		match &p {
-			Packet::Data(d) => {
-				let wire_size = u64::try_from(d.wire_size()).unwrap();
-				self.stats.tx_data += 1;
-				self.stats.tx_bytes += wire_size;
-				if d.retransmitted {
-					self.stats.tx_retransmit_data += 1;
-					self.stats.tx_retransmit_bytes += wire_size;
-				} else {
-					self.stats.tx_unique_data += 1;
-				}
-			}
-			Packet::Control(c) => match c.control_type {
-				ControlTypes::Ack(ref a) => {
-					self.stats.tx_ack += 1;
-					if matches!(a, Acknowledgement::Lite(_)) {
-						self.stats.tx_light_ack += 1;
-					}
-				}
-				ControlTypes::Nak(_) => {
-					self.stats.tx_nak += 1;
-				}
-				ControlTypes::Ack2(_) => {
-					self.stats.tx_ack2 += 1;
-				}
-				_ => {}
-			},
+		if self.status.sending() {
+			self.sender().expire(now);
+			self.timers.advance_snd(now, self.sender.ready());
 		}
-		self.debug(now, "send", &p);
-		Some(p)
+		let sent = self.write_packet(now, budget, room, buf);
+		self.timers.trim_snd(self.sender.ready());
+		sent
+	}
+
+	fn write_packet(&mut self, now: Instant, budget: u64, room: usize, buf: &mut Vec<u8>) -> Option<u64> {
+		if self.output.is_empty() && self.status.sending() && self.timers.can_send() {
+			match self.sender.transmit(now, self.status.sender_deadline(), budget, room) {
+				MediaAction::Leave => return None,
+				MediaAction::Idle => {}
+				MediaAction::Close => self.abort(now, Reason::Protocol),
+				MediaAction::Announce(km) => self.output.send_control(
+					now,
+					ControlTypes::Srt(SrtControlPacket::KeyRefreshRequest(Box::new(km))),
+				),
+				MediaAction::Data(data) => {
+					data.serialize(buf);
+					let bytes = data.wire_size() as u64;
+					self.timers.sent();
+					self.output.sent(now);
+					self.stats.tx_all_packets += 1;
+					self.stats.tx_all_bytes += bytes;
+					self.stats.tx_data += 1;
+					self.stats.tx_bytes += bytes;
+					tracing::debug!(socket_id = ?self.settings.local_sockid, ?data, "send");
+					if data.retransmitted {
+						self.stats.tx_retransmit_data += 1;
+						self.stats.tx_retransmit_bytes += bytes;
+						return Some(data.payload.len() as u64);
+					}
+					self.stats.tx_unique_data += 1;
+					self.stats.tx_encrypted_data += u64::from(data.encryption != DataEncryption::None);
+					return Some(0);
+				}
+			}
+		}
+		if self.output.is_empty() && self.status.sending() && now >= self.output.next_keepalive() {
+			self.output.send_control(now, ControlTypes::KeepAlive);
+		}
+		let control = self.output.next_packet()?;
+		let start = buf.len();
+		control.serialize(buf);
+		if buf.len() - start > room {
+			buf.truncate(start);
+			return None;
+		}
+		let packet = self.output.pop_packet().expect("control serialized");
+		self.output.sent(now);
+		self.stats.tx_all_packets += 1;
+		self.stats.tx_all_bytes += packet.wire_size() as u64;
+		match &packet.control_type {
+			ControlTypes::Ack(ack) => {
+				self.stats.tx_ack += 1;
+				self.stats.tx_light_ack += u64::from(matches!(ack, Acknowledgement::Lite(_)));
+			}
+			ControlTypes::Nak(_) => self.stats.tx_nak += 1,
+			ControlTypes::Ack2(_) => self.stats.tx_ack2 += 1,
+			ControlTypes::Handshake(_) => self.handshake_retry = Some(now.saturating_add(super::dial::RETRY / 2)),
+			_ => {}
+		}
+		self.debug(now, "send", &packet);
+		Some(0)
+	}
+
+	#[cfg(test)]
+	fn next_packet(&mut self, now: Instant) -> Option<Packet> {
+		let mut buf = Vec::new();
+		self.transmit(now, u64::MAX, super::MAX_TRANSMIT, &mut buf)?;
+		Some(Packet::parse(&mut &buf[..], false).unwrap())
 	}
 
 	/// Whether packets wait to be sent.
@@ -335,15 +337,17 @@ impl Engine {
 			}
 			return next_message.map_or(deadline, |release| release.min(deadline)).max(now);
 		}
-		let busy = self.sender.has_packets_to_send(now, self.status.sender_deadline());
+		let busy = self.status.sending() && self.sender.has_packets_to_send(now, self.status.sender_deadline());
 		let deadlines = [
 			Some(self.timers.next_peer_idle()),
-			(!self.output.has_retransmission()).then(|| self.output.next_keepalive()),
+			(self.status.sending() && self.output.is_empty()).then(|| self.output.next_keepalive()),
 			self.receiver.has_loss().then(|| self.timers.next_nak()),
 			(self.receiver.arq.unacked_packet_count() > 0).then(|| self.timers.next_full_ack()),
-			self.timers.next_snd(busy),
+			busy.then(|| self.timers.next_snd(now, self.sender.ready())),
 			// A due deadline makes the sender busy, so pacing then decides when it is served.
-			(!busy).then(|| self.sender.next_deadline(now)).flatten(),
+			(self.status.sending() && !busy)
+				.then(|| self.sender.next_deadline(now))
+				.flatten(),
 			next_message,
 			self.status.next_check(
 				now,
@@ -358,14 +362,6 @@ impl Engine {
 			.flatten()
 			.min()
 			.map_or(now, |deadline| deadline.max(now))
-	}
-
-	fn pace(&mut self, now: Instant, slots: u32) {
-		self.sender().on_snd_event(now, slots);
-		// Idle immediately so work queued before the next poll cannot bank credit.
-		if !self.sender.has_packets_to_send(now, self.status.sender_deadline()) {
-			self.timers.check_snd(now, false);
-		}
 	}
 
 	/// Run the timers due at `now`.
@@ -391,13 +387,8 @@ impl Engine {
 		if self.timers.check_nak(now).is_some() {
 			self.receiver().on_nak_event(now);
 		}
-		let busy = self.sender.has_packets_to_send(now, self.status.sender_deadline());
-		if let Some(elapsed_periods) = self.timers.check_snd(now, busy) {
-			self.pace(now, elapsed_periods);
-			if !self.is_open() {
-				return;
-			}
-		}
+		self.sender().expire(now);
+		self.timers.advance_snd(now, self.sender.ready());
 
 		if self
 			.status
@@ -413,10 +404,6 @@ impl Engine {
 			self.output.is_empty(),
 		) {
 			self.output.send_control(now, ControlTypes::Shutdown);
-		}
-
-		if !self.output.has_retransmission() {
-			self.output.ensure_alive(now);
 		}
 	}
 
@@ -521,10 +508,8 @@ impl Engine {
 			&& request.syn_cookie == response.syn_cookie
 		{
 			self.timers.peer_received(now);
-			// One still to be sent answers this too.
-			if !self.handshake.is_unsent() {
-				self.output.send_control(now, ControlTypes::Handshake(response.clone()));
-			}
+			self.sender.peer_received();
+			self.handle_handshake_packet(now);
 			return;
 		}
 
@@ -534,6 +519,7 @@ impl Engine {
 		}
 
 		self.timers.peer_received(now);
+		self.sender.peer_received();
 
 		self.stats.rx_all_packets += 1;
 		self.stats.rx_all_bytes += u64::try_from(packet.wire_size()).unwrap();
@@ -567,7 +553,12 @@ impl Engine {
 
 	/// A listener repeats its response to a peer's handshake on an open connection.
 	fn handle_handshake_packet(&mut self, now: Instant) {
-		if let Handshake::Listener { response, .. } = &self.handshake {
+		if let Handshake::Listener { response, sent: true } = &self.handshake
+			&& self.handshake_retry.is_some_and(|retry| now >= retry)
+		{
+			// Both paths share one reply. Leave half the caller retry
+			// interval for acceptance delay and network jitter.
+			self.handshake_retry = None;
 			self.output.send_control(now, response.as_ref().clone());
 		}
 	}
@@ -584,13 +575,7 @@ impl Engine {
 	}
 
 	fn sender(&mut self) -> SenderContext<'_> {
-		SenderContext::new(
-			&mut self.status,
-			&mut self.timers,
-			&mut self.output,
-			&mut self.stats,
-			&mut self.sender,
-		)
+		SenderContext::new(&mut self.timers, &mut self.output, &mut self.stats, &mut self.sender)
 	}
 
 	fn receiver(&mut self) -> ReceiverContext<'_> {

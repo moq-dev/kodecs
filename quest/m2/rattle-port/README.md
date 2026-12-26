@@ -39,7 +39,7 @@ Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
   `kodecs-h264-api-spike`, `kodecs-rtmp-throughput`, `kodecs-srt-zero-copy-ring`,
   `wasm-browser-demo` — moving `m1` ones into `m2`), while keeping all `m0`/`m1`
   bug/soundness/CI/test-speed/dep-trim/docs quests,
-  [kodecs-srt-sender-redesign.md](/quest/m1/kodecs-srt-sender-redesign.md)
+  [the SRT sender redesign](https://github.com/moq-dev/kodecs/pull/592)
   (live [#435](https://github.com/moq-dev/kodecs/issues/435)/[#448](https://github.com/moq-dev/kodecs/issues/448)
   bugs, NAK DoS cap, and [moq-dev/moq#13033](https://github.com/moq-dev/moq/issues/13033)
   GSO unblock), and Linux FFI quests

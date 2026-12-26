@@ -21,8 +21,9 @@ pub(crate) const DRIFT_DEVIATION_TOLERANCE: TimeSpan = TimeSpan::from_millis(5);
 #[derive(Debug)]
 pub(crate) struct Timers {
 	snd: Timer,
-	/// Whether the sender last had nothing to pace.
-	snd_idle: bool,
+	credit: u32,
+	/// Work left from the previous turn. Only a backlog can earn catch-up credit.
+	backlog: u32,
 
 	//   ACK is used to trigger an acknowledgement (ACK). Its period is set by
 	//   the congestion control module. However, UDT will send an ACK no
@@ -42,20 +43,58 @@ pub(crate) struct Timers {
 
 impl Timers {
 	pub(crate) const SYN: Duration = Duration::from_millis(10);
+	/// One live slot from #448. Six 1316-byte packets every 25 ms fit
+	/// the 50 ms queue in `live_slots_fit_a_shallow_queue` with room for repairs.
+	pub(crate) const BURST: u32 = 6;
 
-	pub(crate) fn new(now: Instant, peer_idle_timeout: Duration, rtt: &Rtt) -> Self {
+	pub(crate) fn new(now: Instant, peer_idle_timeout: Duration, rtt: &Rtt, period: Duration) -> Self {
 		Self {
-			snd: Timer::new(now, Duration::from_millis(1)),
-			snd_idle: true,
+			snd: Timer::new(now, period),
+			credit: Self::BURST,
+			backlog: 0,
 			full_ack: Timer::new(now, Self::SYN),
 			nak: Timer::new(now, Self::nak_period(rtt)),
 			peer_idle: Timer::new(now, peer_idle_timeout),
 		}
 	}
 
-	/// When the pacing timer next fires, if the sender is `busy`.
-	pub(crate) fn next_snd(&self, busy: bool) -> Option<Instant> {
-		busy.then(|| self.snd.next_instant())
+	/// With a backlog, wake for a batch. A driver already awake for
+	/// other reasons can spend partial credit sooner.
+	pub(crate) fn next_snd(&self, now: Instant, burst: u32) -> Instant {
+		if self.credit > 0 {
+			now
+		} else {
+			self.snd.after(burst.clamp(1, Self::BURST))
+		}
+	}
+
+	pub(crate) fn advance_snd(&mut self, now: Instant, ready: u32) {
+		// A 250 Hz kernel timer can wake a busy driver 4 ms late.
+		// Recover at most that tick, and only for work already waiting.
+		// Fresh work after idle can spend at most one live slot.
+		let outstanding = self.backlog.min(ready);
+		self.backlog = ready;
+		if let Some(n) = self.snd.check_expired(now) {
+			let tick = self.snd.periods_in(Duration::from_millis(4));
+			self.credit = self.credit.saturating_add(n).min(tick.max(Self::BURST));
+		}
+		self.credit = self.credit.min(outstanding.max(Self::BURST));
+	}
+
+	/// An ACK or a single poll can remove many repairs without spending
+	/// a token. Their catch-up credit cannot transfer to fresh work.
+	pub(crate) fn trim_snd(&mut self, ready: u32) {
+		self.backlog = self.backlog.min(ready);
+		self.credit = self.credit.min(self.backlog.max(Self::BURST));
+	}
+
+	pub(crate) fn can_send(&self) -> bool {
+		self.credit > 0
+	}
+
+	pub(crate) fn sent(&mut self) {
+		self.credit -= 1;
+		self.backlog = self.backlog.saturating_sub(1);
 	}
 
 	pub(crate) fn next_full_ack(&self) -> Instant {
@@ -68,21 +107,6 @@ impl Timers {
 
 	pub(crate) fn next_peer_idle(&self) -> Instant {
 		self.peer_idle.next_instant()
-	}
-
-	/// The send periods elapsed for a `busy` sender. An idle sender earns no credit: one that
-	/// becomes busy a period after its last send sends one period's worth, then paces from
-	/// there rather than bursting what it missed.
-	pub(crate) fn check_snd(&mut self, now: Instant, busy: bool) -> Option<u32> {
-		if !busy {
-			self.snd_idle = true;
-			return None;
-		}
-		if std::mem::take(&mut self.snd_idle) && self.snd.next_instant() <= now {
-			self.snd.reset(now);
-			return Some(1);
-		}
-		self.snd.check_expired(now)
 	}
 
 	pub(crate) fn check_full_ack(&mut self, now: Instant) -> Option<u32> {

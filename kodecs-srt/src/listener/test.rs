@@ -184,7 +184,13 @@ fn a_connection_answers_before_anything_else() {
 		panic!("the caller asks its connection");
 	};
 	connection.handle(at(40), received);
-	assert!(is_response(&transmit(&mut connection, at(40)).unwrap()));
+	assert_eq!(transmit(&mut connection, at(40)), None, "inside the retry period");
+	// A retry 100 ms from the request still gets through despite the acceptance delay.
+	let Some(ListenerEvent::Connection(_, received)) = caller.repeat(&mut listener, at(100)) else {
+		panic!("the caller retries");
+	};
+	connection.handle(at(100), received);
+	assert!(is_response(&transmit(&mut connection, at(100)).unwrap()));
 }
 
 /// A caller waiting for its response would take a SHUTDOWN for nothing, and one after its response

@@ -66,8 +66,7 @@ pub const ADAPT: u8 = 2;
 /// Bit 2 of a connection's or caller's flags byte: with [`ENCRYPTED`], it receives the media
 /// while its peer sends it and rotates the keys, where otherwise it does both itself.
 pub const RECEIVE: u8 = 4;
-/// Bit 3 of a connection's or caller's flags byte: pay for one repair of `PAYLOAD`'s length each
-/// turn, so hostile NAKs reach a sender that skips the rest.
+/// Bit 3 varies the repair and segmentation limits on every record, including zero.
 pub const BUDGET: u8 = 8;
 /// The top bit of a caller's record port: the datagram arrives only once the caller's next handshake
 /// retransmission, or its timeout, comes due.
@@ -166,8 +165,7 @@ struct ConnectionRun {
 	/// The direction it carries media in, if encrypted.
 	encrypted: Option<MediaDirection>,
 	adapt: bool,
-	/// The payload bytes it may send again each turn.
-	budget: u64,
+	vary_limits: bool,
 	/// How many payloads it submits before each record.
 	burst: u8,
 	now: Instant,
@@ -194,10 +192,7 @@ impl ConnectionRun {
 			connection,
 			encrypted: encryption(flags),
 			adapt: flags & ADAPT != 0,
-			budget: match flags & BUDGET {
-				0 => u64::MAX,
-				_ => PAYLOAD.len() as u64,
-			},
+			vary_limits: flags & BUDGET != 0,
 			burst,
 			now: start(),
 		}
@@ -229,7 +224,16 @@ impl ConnectionRun {
 			port => stranger(port),
 		};
 		self.connection.handle(now, Received::new(from, None, &datagram[..]));
-		drive(&mut self.connection, now, self.encrypted, self.budget).0
+		let (budget, max) = if self.vary_limits {
+			// Keep the whole datagram and address available to the protocol.
+			// The low byte of the gap selects a repair allowance, the high
+			// byte selects the batch size (zero requests one datagram).
+			let ticks = record.gap.as_micros() / 100;
+			((ticks & 0xff) as u64, (ticks >> 8) as usize)
+		} else {
+			(u64::MAX, MAX_DATAGRAMS)
+		};
+		drive(&mut self.connection, now, self.encrypted, budget, max).0
 	}
 }
 
@@ -344,7 +348,7 @@ impl Server {
 	fn drive(&mut self, now: Instant) -> Vec<Packet> {
 		let mut sent = Vec::new();
 		self.connections.retain(|id, connection| {
-			let (packets, open) = drive(connection, now, self.encrypted, u64::MAX);
+			let (packets, open) = drive(connection, now, self.encrypted, u64::MAX, MAX_DATAGRAMS);
 			for packet in &packets {
 				let peer = self.peers.entry(connection.engine().settings().remote).or_default();
 				peer.learn(&serialize(packet));
@@ -557,6 +561,7 @@ fn drive(
 	now: Instant,
 	encrypted: Option<MediaDirection>,
 	mut budget: u64,
+	max_datagrams: usize,
 ) -> (Vec<Packet>, bool) {
 	let mut sent = Vec::new();
 	let mut buf = Vec::new();
@@ -565,10 +570,14 @@ fn drive(
 	for turn in 0.. {
 		assert!(turn < 4, "it spins");
 		connection.handle_timeout(now);
-		while let Some(transmit) = connection.poll_transmit(now, budget, MAX_DATAGRAMS, &mut buf) {
+		while let Some(transmit) = connection.poll_transmit(now, budget, max_datagrams, &mut buf) {
 			let datagrams = buf.chunks(transmit.segment_size.unwrap_or(buf.len()));
 			assert_eq!(datagrams.len() > 1, transmit.segment_size.is_some());
-			assert!(datagrams.len() <= MAX_DATAGRAMS, "joined {} datagrams", datagrams.len());
+			assert!(
+				datagrams.len() <= max_datagrams.max(1),
+				"joined {} datagrams",
+				datagrams.len()
+			);
 			let mut repaired = 0;
 			for packet in datagrams.map(wire) {
 				if let Packet::Data(data) = &packet {
@@ -872,7 +881,8 @@ pub fn seeds() -> Vec<Seed> {
 			drop(8..=12),
 			ControlTypes::Ack(Acknowledgement::Lite(isn + 40)),
 		] {
-			encode(&mut sender, 0, tick, &serialize(&control(control_type)));
+			// 20 ms encodes 200 ticks, enough for one 188-byte repair.
+			encode(&mut sender, 0, 2 * tick, &serialize(&control(control_type)));
 		}
 		seeds.push(Seed {
 			target: "srt_connection",
@@ -939,7 +949,7 @@ fn connection_session(flags: u8, burst: u8) -> Vec<u8> {
 		for packet in mem::take(&mut to_peer) {
 			peer.handle(now, Received::new(server(), None, &serialize(&packet)[..]));
 		}
-		let (sent, _) = drive(&mut peer, now, encrypted, u64::MAX);
+		let (sent, _) = drive(&mut peer, now, encrypted, u64::MAX, MAX_DATAGRAMS);
 		to_peer = exchange(&mut data, &sent, |record| run.step(record));
 	}
 	data

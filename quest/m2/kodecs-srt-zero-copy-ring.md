@@ -50,9 +50,9 @@ Root causes:
    in `encryption/key.rs:168-193` already caches the expanded AES cipher, so
    the measured +286 ns/packet and 70.39 minor faults/call come from this
    per-packet copy/allocation plus the AES-CTR pass itself).
-3. TX copies each packet 3×: `SendBuffer::send_packet` (`sender/buffer.rs:429`)
-   clones `DataPacket` into `Output`'s queue → `apply_in_place` alloc+copy →
-   `packet.serialize(buf)` copy into `poll_transmit`'s buffer (`connection/mod.rs:345`).
+3. On TX, `SendBuffer::transmit` encrypts in its retained packet slot.
+   Shared payloads require a copy in `apply_in_place`, then `Engine::transmit`
+   copies the ciphertext into the driver's buffer during serialization.
 
 Work (building on the graduated Rattle `kodecs-srt` crate — paged O(1) receive
 ring in proven `.rt` `ReceiveBuffer` and fused serialization + AES-CTR
@@ -72,8 +72,7 @@ encryption across the thin Rust crypto/transmit shell):
 - Fuse SRT header serialization + AES-CTR XOR (using `StreamKey`'s already-cached
   expanded cipher) directly into `poll_transmit`'s `buf: &mut Vec<u8>` reading
   from immutable shared `Bytes` in `SendBuffer` (or encrypt once on first send
-  into a reusable TX slab and reference it from `Output` without cloning
-  `DataPacket`), eliminating shared-`Bytes` allocs and redundant TX copies.
+  into a reusable TX slab retained by `SendBuffer`), eliminating shared-`Bytes` allocs and redundant TX copies.
 - On RX, copy/decrypt incoming datagrams in a single pass into a pooled receive
   slab (avoiding `Bytes::try_into_mut()` fallback copies and minor page faults).
 - Verify with `snek` proofs, `just ci`, existing `klaw` SRT state-machine
@@ -86,7 +85,6 @@ encryption across the thin Rust crypto/transmit shell):
 
 ## Required
 
-- [Demand-driven kodecs-srt sender with bounded bursts and vanished-peer check](/quest/m1/kodecs-srt-sender-redesign.md) - rewrites `Connection::poll_transmit`, `SendBuffer::send_packet`, and `Output` first so fused TX encryption builds directly on control-only `Output` (decided 2026-12-25, afk, `/quest-afk`)
 - [Port kodecs-srt wire framing, ARQ, TSBPD, and connection state machines to native Rattle](/quest/m2/rattle-port/kodecs-srt.md) - ports `kodecs-srt`'s `ReceiveBuffer` and `poll_transmit` core to native Rattle first so the paged O(1) ring and fused TX encryption land directly on the Rattle implementation
 
 ## Related

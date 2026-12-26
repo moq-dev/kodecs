@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// How often a caller repeats its handshake until it is answered, as libsrt's does.
-const RETRY: Duration = Duration::from_millis(100);
+pub(super) const RETRY: Duration = Duration::from_millis(100);
 /// How long a caller waits for the listener, as libsrt's `SRTO_CONNTIMEO` defaults to.
 const TIMEOUT: Duration = Duration::from_secs(3);
 

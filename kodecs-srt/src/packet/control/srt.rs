@@ -7,7 +7,10 @@ use bitflags::bitflags;
 use bytes::{Buf, BufMut};
 use tracing::debug;
 
-use crate::{options::SrtVersion, packet::PacketParseError};
+use crate::{
+	options::{SrtVersion, StreamId},
+	packet::PacketParseError,
+};
 
 /// The SRT-specific control packets this crate speaks, carried as `ControlTypes::Srt` or as
 /// handshake extensions.
@@ -315,6 +318,11 @@ fn le_bytes_to_string(le_bytes: &mut impl Buf) -> Result<String, PacketParseErro
 	// An empty string still takes one padded word, so zero words is malformed.
 	if le_bytes.remaining() == 0 || !le_bytes.remaining().is_multiple_of(4) {
 		return Err(PacketParseError::NotEnoughData);
+	}
+	// SRT limits SRTO_STREAMID to 512 bytes. Check before reserving memory
+	// derived from an untrusted datagram.
+	if le_bytes.remaining() > StreamId::MAX_LEN {
+		return Err(PacketParseError::BadSrtExtensionMessage);
 	}
 
 	let mut str_bytes = Vec::with_capacity(le_bytes.remaining());

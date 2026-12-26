@@ -4,7 +4,7 @@ mod engine;
 
 pub use config::{Config, ConfigError};
 pub use dial::Dial;
-pub(crate) use engine::{ConnectionSettings, ConnectionStatus, Opened};
+pub(crate) use engine::{ConnectionSettings, Opened};
 
 use std::{
 	net::{IpAddr, SocketAddr},
@@ -23,7 +23,7 @@ use crate::{
 };
 
 use dial::{Dialing, Step};
-use engine::{Engine, Offer};
+use engine::Engine;
 
 /// The most bytes one UDP send carries over IPv4, however many datagrams share it.
 const MAX_TRANSMIT: usize = 65_507;
@@ -308,8 +308,7 @@ impl Connection {
 	///
 	/// Up to `max_datagrams` that a UDP send with segmentation offload can carry share `buf`, or
 	/// one if that is zero. `budget` caps the payload bytes sent again, `u64::MAX` for no cap. A
-	/// repair past it is skipped as if the network lost it, and offered again for as long as the
-	/// peer can still use it.
+	/// repair past it waits one retransmission timeout. New media can still go out.
 	#[must_use]
 	pub fn poll_transmit(
 		&mut self,
@@ -335,25 +334,20 @@ impl Connection {
 			State::Ended(_) => return None,
 		};
 		// The first datagram sets the size of the rest, and a shorter one ends them.
-		let mut segment = 0;
+		let mut segment: usize = 0;
 		let mut count = 0;
 		while count < max_datagrams.max(1) {
-			let mut length = 0;
-			let packet = connection.offer_packets(now, |packet| {
-				if payload_sent_again(packet) > budget - transmit.retransmitted {
-					return Offer::Refuse;
-				}
-				let start = buf.len();
-				packet.serialize(buf);
-				length = buf.len() - start;
-				if count > 0 && (length > segment || buf.len() > MAX_TRANSMIT) {
-					buf.truncate(start);
-					return Offer::Leave;
-				}
-				Offer::Take
-			});
-			let Some(packet) = packet else { break };
-			transmit.retransmitted += payload_sent_again(&packet);
+			let start = buf.len();
+			let room = if count == 0 {
+				MAX_TRANSMIT
+			} else {
+				segment.min(MAX_TRANSMIT - start)
+			};
+			let Some(repaired) = connection.transmit(now, budget - transmit.retransmitted, room, buf) else {
+				break;
+			};
+			let length = buf.len() - start;
+			transmit.retransmitted += repaired;
 			count += 1;
 			if count == 1 {
 				segment = length;
@@ -524,14 +518,6 @@ impl Connection {
 			},
 			state => state,
 		};
-	}
-}
-
-/// The payload bytes `packet` sends again, zero for anything but a retransmission.
-fn payload_sent_again(packet: &Packet) -> u64 {
-	match packet {
-		Packet::Data(data) if data.retransmitted => data.payload.len() as u64,
-		_ => 0,
 	}
 }
 

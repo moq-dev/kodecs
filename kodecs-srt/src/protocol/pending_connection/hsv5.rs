@@ -146,6 +146,7 @@ pub(super) fn gen_access_control_response(
 			ext_km,
 			sid,
 			unsupported: None,
+			oversized_sid: false,
 		}),
 		ConnectionSettings {
 			remote: from,
@@ -206,6 +207,7 @@ pub(super) fn start_hsv5_initiation(
 				.map(|km| SrtControlPacket::KeyRefreshRequest(Box::new(km))),
 			sid: streamid,
 			unsupported: None,
+			oversized_sid: false,
 		}),
 		StartedInitiator {
 			sent_keys,

@@ -61,7 +61,15 @@ impl Timer {
 	}
 
 	pub(crate) fn next_instant(&self) -> Instant {
-		self.last.saturating_add(self.period)
+		self.after(1)
+	}
+
+	pub(super) fn periods_in(&self, elapsed: Duration) -> u32 {
+		u32::try_from(elapsed.as_nanos() / self.period.as_nanos()).unwrap_or(u32::MAX)
+	}
+
+	pub(super) fn after(&self, periods: u32) -> Instant {
+		self.last.saturating_add(self.period.saturating_mul(periods))
 	}
 
 	pub(crate) fn reset(&mut self, now: Instant) {

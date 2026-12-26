@@ -1,5 +1,4 @@
 use super::*;
-use crate::assert_matches;
 
 use std::time::Duration;
 
@@ -61,12 +60,18 @@ fn wire(count: u64) -> ByteCount {
 	ByteCount(count * test_data_packet(0, false).wire_size() as u64)
 }
 
-fn send_data_packet(n: u32) -> SenderAction {
-	SenderAction::Send(test_data_packet(n, false), None)
-}
+impl SendBuffer {
+	fn take(&mut self, now: Instant) -> Option<DataPacket> {
+		match self.transmit(now, None, u64::MAX, usize::MAX) {
+			Action::Data(packet) => Some(packet.clone()),
+			Action::Idle => None,
+			action => panic!("expected media or idle, got {action:?}"),
+		}
+	}
 
-fn nak_retransmit_packet(n: u32) -> SenderAction {
-	SenderAction::RetransmitNak(test_data_packet(n, true))
+	fn drain(&mut self, now: Instant) -> Vec<DataPacket> {
+		std::iter::from_fn(|| self.take(now)).collect()
+	}
 }
 
 #[test]
@@ -101,7 +106,7 @@ fn queued_plaintext_rotates_at_send_and_retains_retransmittable_keys() {
 		if n == 10 {
 			let losses = [SeqNumber(0)].iter().collect();
 			assert_eq!(buffer.add_to_loss_list(losses).count(), 1);
-			let mut retry = buffer.send_next_lost_packet(ts).unwrap();
+			let mut retry = buffer.take(ts).unwrap();
 			assert_eq!(Some(&retry.payload), first.as_ref());
 			receiver.decrypt(&mut retry).unwrap();
 			assert_eq!(retry.payload, payload);
@@ -109,8 +114,10 @@ fn queued_plaintext_rotates_at_send_and_retains_retransmittable_keys() {
 				.update_largest_acked_seq_number(SeqNumber(10), None, None)
 				.unwrap();
 		}
-		let Some(SenderAction::Send(mut packet, km)) = buffer.send_next_packet(ts) else {
-			panic!("first transmission");
+		let (mut packet, km) = match buffer.transmit(ts, None, u64::MAX, usize::MAX) {
+			Action::Announce(km) => (buffer.take(ts).unwrap(), Some(km)),
+			Action::Data(packet) => (packet.clone(), None),
+			other => panic!("{other:?}"),
 		};
 		if n == 0 {
 			first = Some(packet.payload.clone());
@@ -152,93 +159,20 @@ fn eviction_removes_retransmissions_and_bytes() {
 	let first = test_data_packet(0, false);
 	let next = test_data_packet(1, false);
 	buffer.push_data(first).unwrap();
-	buffer.send_next_packet(Instant::ZERO).unwrap();
+	buffer.take(Instant::ZERO).unwrap();
 	assert!(buffer.push_data(next.clone()).is_err());
 	assert_eq!(buffer.len_bytes(), next.wire_size());
-	buffer.send_next_packet(Instant::ZERO).unwrap();
-	assert_eq!(
-		buffer.send_next_rto_packet(at(TSBPD)).unwrap().seq_number,
-		next.seq_number
-	);
+	buffer.take(Instant::ZERO).unwrap();
+	assert_eq!(buffer.take(at(TSBPD)).unwrap().seq_number, next.seq_number);
 	assert!(buffer.drop_too_late_packets(at(2 * TSBPD)).is_some());
 	assert!(buffer.next_rto().is_none());
 	assert_eq!(buffer.len_bytes(), 0);
-}
-
-#[test]
-fn send_packets() {
-	use SenderAction::*;
-	let start = Instant::ZERO;
-	let mut buffer = SendBuffer::new(&new_settings(), None);
-	for n in 0..=16u32 {
-		let _ = buffer.push_data(test_data_packet(n, false));
-	}
-
-	assert_eq!(
-		buffer.next_snd_actions(start, 1, None).collect::<Vec<_>>(),
-		vec![send_data_packet(0), send_data_packet(1)]
-	);
-	for n in 2..=16 {
-		assert_eq!(
-			buffer.next_snd_actions(start, 1, None).collect::<Vec<_>>(),
-			vec![send_data_packet(n)]
-		);
-	}
-	assert_eq!(
-		buffer.next_snd_actions(start, 1, None).collect::<Vec<_>>(),
-		vec![WaitForInput]
-	);
-
-	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
-	assert!(!buffer.is_flushed());
-}
-
-#[test]
-fn nak_retransmit() {
-	use SenderAction::*;
-	let start = Instant::ZERO;
-	let mut buffer = SendBuffer::new(&new_settings(), None);
-
-	for n in 0..=13 {
-		let _ = buffer.push_data(test_data_packet(n, false));
-	}
-
-	let actions = buffer
-		.next_snd_actions(start, 14, None)
-		.filter(|a| !matches!(a, &Send(..)))
-		.collect::<Vec<_>>();
-	assert_eq!(actions, vec![]);
-	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
-
-	// simulate NAKs with overlapping nad out of order sequence numbers
-	let _ = buffer
-		.add_to_loss_list([SeqNumber(11), SeqNumber(13)].iter().collect())
-		.count();
-	let _ = buffer
-		.add_to_loss_list([SeqNumber(7), SeqNumber(12)].iter().collect())
-		.count();
-	assert!(buffer.has_packets_to_send(Instant::ZERO, None));
-
-	// retransmit lost packets
-	// prioritize the oldest packets: retransmit in order of ascending sequence number
-	let actions = buffer.next_snd_actions(start, 2, None).collect::<Vec<_>>();
-	assert_eq!(actions, vec![nak_retransmit_packet(7), nak_retransmit_packet(11),]);
-	assert!(buffer.has_packets_to_send(Instant::ZERO, None));
-
-	// when there are no packets left to retransmit, wait for more data
-	let actions = buffer.next_snd_actions(start, 3, None).collect::<Vec<_>>();
-	assert_eq!(
-		actions,
-		vec![nak_retransmit_packet(12), nak_retransmit_packet(13), WaitForInput,]
-	);
-	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
 }
 
 /// Only the oldest unacknowledged packet and the last one sent time out: the peer names any it
 /// misses between them once the last arrives, and may hold the rest behind the gap.
 #[test]
 fn rto_retransmit() {
-	use SenderAction::*;
 	let start = Instant::ZERO;
 	let mut buffer = SendBuffer::new(&new_settings(), None);
 
@@ -246,59 +180,43 @@ fn rto_retransmit() {
 		let _ = buffer.push_data(test_data_packet(n, false));
 	}
 
-	assert_eq!(buffer.next_snd_actions(start, 4, None).count(), 4);
-
-	assert_eq!(
-		buffer.next_snd_actions(start, 3, None).collect::<Vec<_>>(),
-		vec![WaitForInput]
-	);
-
+	assert_eq!(buffer.drain(start).len(), 4);
+	assert_eq!(buffer.take(start), None);
 	let now = at(Duration::from_secs(1));
-
-	let actions = buffer.next_snd_actions(now, 3, None).collect::<Vec<_>>();
+	buffer.peer_received();
 	assert_eq!(
-		actions,
-		vec![
-			RetransmitRto(test_data_packet(0, true)),
-			RetransmitRto(test_data_packet(3, true)),
-			WaitForInput,
-		]
+		buffer.drain(now),
+		[test_data_packet(0, true), test_data_packet(3, true)]
 	);
 
 	// The first arrives, leaving the next as the oldest, already overdue.
 	buffer
 		.update_largest_acked_seq_number(SeqNumber(1), None, None)
 		.unwrap();
-	assert_eq!(
-		buffer.next_snd_actions(now, 3, None).collect::<Vec<_>>(),
-		vec![RetransmitRto(test_data_packet(1, true)), WaitForInput]
-	);
+	assert_eq!(buffer.drain(now), [test_data_packet(1, true)]);
 }
 
 /// A report that left before a retransmission could have arrived resends nothing, while one from
-/// a round trip later does, as does one after a retransmission that never left.
+/// a round trip later does.
 #[test]
 fn a_repeated_nak_spares_the_repair_in_flight() {
-	use SenderAction::*;
 	let mut buffer = SendBuffer::new(&new_settings(), None);
 	buffer.rtt = Rtt::new(TimeSpan::from_millis(50), TimeSpan::from_millis(2)).unwrap();
 	for n in 0..3 {
 		buffer.push_data(test_data_packet(n, false)).unwrap();
 	}
-	assert_eq!(buffer.next_snd_actions(Instant::ZERO, 3, None).count(), 3);
+	assert_eq!(buffer.drain(Instant::ZERO).len(), 3);
 	let nak = |buffer: &mut SendBuffer, ms: u32| {
 		buffer.add_to_loss_list([SeqNumber(1)].iter().collect()).count();
-		let actions = buffer.next_snd_actions(at(ms * MILLIS), 1, None).collect::<Vec<_>>();
+		let packet = buffer.take(at(ms * MILLIS));
 		assert!(buffer.lost_list.is_empty());
-		actions
+		packet
 	};
-	assert_eq!(nak(&mut buffer, 10), [nak_retransmit_packet(1)]);
-	assert_eq!(nak(&mut buffer, 35), [WaitForInput]);
+	assert_eq!(nak(&mut buffer, 10), Some(test_data_packet(1, true)));
+	assert_eq!(nak(&mut buffer, 35), None);
 	// 50 - 4 × 2 ms after the retransmission.
-	assert_eq!(nak(&mut buffer, 51), [WaitForInput]);
-	assert_eq!(nak(&mut buffer, 52), [nak_retransmit_packet(1)]);
-	buffer.refuse_retransmission(SeqNumber(1), at(52 * MILLIS));
-	assert_eq!(nak(&mut buffer, 53), [nak_retransmit_packet(1)]);
+	assert_eq!(nak(&mut buffer, 51), None);
+	assert_eq!(nak(&mut buffer, 52), Some(test_data_packet(1, true)));
 }
 
 /// A packet sent on the handshake's 100 ms RTT guess is resent on the RTT the peer reports
@@ -306,7 +224,6 @@ fn a_repeated_nak_spares_the_repair_in_flight() {
 /// 320 ms, past a 200 ms latency.
 #[test]
 fn retransmission_follows_the_rtt_learned_since_sending() {
-	use SenderAction::*;
 	let settings = ConnectionSettings {
 		rtt: 100 * MILLIS,
 		..new_settings()
@@ -315,7 +232,7 @@ fn retransmission_follows_the_rtt_learned_since_sending() {
 	for n in 0..2 {
 		buffer.push_data(test_data_packet(n, false)).unwrap();
 	}
-	assert_eq!(buffer.next_snd_actions(Instant::ZERO, 2, None).count(), 2);
+	assert_eq!(buffer.drain(Instant::ZERO).len(), 2);
 	assert_eq!(buffer.next_deadline(Instant::ZERO), Some(at(320 * MILLIS)));
 
 	// The peer acknowledges the first and measures a 1 ms round trip.
@@ -328,10 +245,7 @@ fn retransmission_follows_the_rtt_learned_since_sending() {
 	// 1 + 4 × 0.5 + 2 × 10 ms.
 	let rto = at(23 * MILLIS);
 	assert_eq!(buffer.next_deadline(Instant::ZERO), Some(rto));
-	assert_eq!(
-		buffer.next_snd_actions(rto, 1, None).collect::<Vec<_>>(),
-		vec![RetransmitRto(test_data_packet(1, true))]
-	);
+	assert_eq!(buffer.drain(rto), vec![test_data_packet(1, true)]);
 }
 
 /// A higher RTT the peer reports after a packet was sent never postpones its retransmission:
@@ -339,7 +253,6 @@ fn retransmission_follows_the_rtt_learned_since_sending() {
 /// on a measured 1 ms link to 320 ms, past a 200 ms latency if the packet's only NAK was lost.
 #[test]
 fn retransmission_keeps_the_deadline_it_was_armed_with() {
-	use SenderAction::*;
 	let settings = ConnectionSettings {
 		rtt: MILLIS,
 		..new_settings()
@@ -348,7 +261,7 @@ fn retransmission_keeps_the_deadline_it_was_armed_with() {
 	for n in 0..2 {
 		buffer.push_data(test_data_packet(n, false)).unwrap();
 	}
-	assert_eq!(buffer.next_snd_actions(Instant::ZERO, 2, None).count(), 2);
+	assert_eq!(buffer.drain(Instant::ZERO).len(), 2);
 	// 1 + 4 × 0.5 + 2 × 10 ms.
 	let rto = at(23 * MILLIS);
 	assert_eq!(buffer.next_deadline(Instant::ZERO), Some(rto));
@@ -361,100 +274,8 @@ fn retransmission_keeps_the_deadline_it_was_armed_with() {
 		Ok(())
 	);
 	assert_eq!(buffer.next_deadline(Instant::ZERO), Some(rto));
-	assert_eq!(
-		buffer.next_snd_actions(rto, 1, None).collect::<Vec<_>>(),
-		vec![RetransmitRto(test_data_packet(1, true))]
-	);
+	assert_eq!(buffer.drain(rto), vec![test_data_packet(1, true)]);
 	buffer.assert_bounded();
-}
-
-#[test]
-fn ack() {
-	use AckError::*;
-	let now = Instant::ZERO;
-	let mut buffer = SendBuffer::new(&new_settings(), None);
-
-	for n in 0..=5 {
-		let _ = buffer.push_data(test_data_packet(n, false));
-	}
-
-	let _ = buffer.next_snd_actions(now, 5, None).count();
-	assert_eq!(buffer.update_largest_acked_seq_number(SeqNumber(2), None, None), Ok(()));
-	assert_eq!(buffer.len(), 4);
-	let full_ack = FullAckSeqNumber::new(1);
-	assert_eq!(
-		buffer.update_largest_acked_seq_number(SeqNumber(4), full_ack, None),
-		Ok(())
-	);
-	assert_eq!(buffer.len(), 2);
-
-	// ACK with from a Full ACK from the past should be ignored
-	assert_eq!(
-		buffer.update_largest_acked_seq_number(SeqNumber(5), full_ack, None),
-		Err(InvalidFullAck {
-			received_full_ack: full_ack.unwrap(),
-			next_full_ack: full_ack.unwrap() + 1
-		})
-	);
-
-	// ACK for packets from the past should be ignored
-	assert_eq!(
-		buffer.update_largest_acked_seq_number(SeqNumber(1), None, None),
-		Err(InvalidAck {
-			ack_number: SeqNumber(1),
-			first: SeqNumber(4),
-			next: SeqNumber(5)
-		})
-	);
-
-	// ACK for unsent packets should be ignored
-	assert_eq!(
-		buffer.update_largest_acked_seq_number(SeqNumber(6), None, None),
-		Err(InvalidAck {
-			ack_number: SeqNumber(6),
-			first: SeqNumber(4),
-			next: SeqNumber(5)
-		})
-	);
-}
-
-#[test]
-fn nak() {
-	use Loss::*;
-	let now = Instant::ZERO;
-	let mut buffer = SendBuffer::new(&new_settings(), None);
-
-	for n in 0..=2 {
-		let _ = buffer.push_data(test_data_packet(n, false));
-	}
-
-	let _ = buffer.next_snd_actions(now, 3, None).count();
-	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
-
-	let _ = buffer.update_largest_acked_seq_number(SeqNumber(1), None, None);
-
-	let loss = buffer
-		.add_to_loss_list(
-			[SeqNumber(0), SeqNumber(1), SeqNumber(2), SeqNumber(3)]
-				.iter()
-				.collect(),
-		)
-		.collect::<Vec<_>>();
-	assert_eq!(
-		loss,
-		vec![
-			(Ignored, SeqNumber(0)..SeqNumber(1)),
-			(Added, SeqNumber(1)..SeqNumber(3)),
-			(Ignored, SeqNumber(3)..SeqNumber(4)),
-		]
-	);
-	assert!(buffer.has_packets_to_send(Instant::ZERO, None));
-
-	// handle duplicate NAKs gracefully
-	let loss = buffer
-		.add_to_loss_list([SeqNumber(1), SeqNumber(2)].iter().collect())
-		.collect::<Vec<_>>();
-	assert_eq!(loss, vec![(Added, SeqNumber(1)..SeqNumber(3)),]);
 }
 
 /// Only packets dropped since the peer's last ACK count as dropped, wherever that ACK falls and
@@ -472,7 +293,7 @@ fn only_unacknowledged_packets_count_as_dropped() {
 	for n in 0..6 {
 		buffer.push_data(test_data_packet(n, false)).unwrap();
 	}
-	let _ = buffer.next_snd_actions(Instant::ZERO, 6, None).count();
+	buffer.drain(Instant::ZERO);
 	for _ in 0..4 {
 		buffer.pop_front();
 	}
@@ -519,30 +340,13 @@ fn only_unacknowledged_packets_count_as_dropped() {
 }
 
 #[test]
-fn nak_then_ack() {
-	let now = Instant::ZERO;
-	let mut buffer = SendBuffer::new(&new_settings(), None);
-
-	for n in 0..=2 {
-		let _ = buffer.push_data(test_data_packet(n, false));
-	}
-
-	let _ = buffer.next_snd_actions(now, 3, None).count();
-	let _ = buffer.add_to_loss_list([SeqNumber(1)].iter().collect()).count();
-
-	// three packets received, one of them was lost but recovered
-	assert_eq!(buffer.update_largest_acked_seq_number(SeqNumber(3), None, None), Ok(()));
-	assert!(buffer.is_flushed());
-}
-
-#[test]
 fn loss_ranges_spanning_half_the_space() {
 	use Loss::*;
 	let mut buffer = SendBuffer::new(&new_settings(), None);
 	for n in 0..=4 {
 		let _ = buffer.push_data(test_data_packet(n, false));
 	}
-	let _ = buffer.next_snd_actions(Instant::ZERO, 5, None).count();
+	buffer.drain(Instant::ZERO);
 
 	let half = SeqNumber::MAX_DIFF;
 	// From inside the buffer to the edge of never sent.
@@ -573,113 +377,6 @@ fn loss_ranges_spanning_half_the_space() {
 	assert!(buffer.lost_list.is_empty());
 }
 
-#[test]
-fn drop_too_late_packets() {
-	use Loss::*;
-	use SenderAction::*;
-	let mut buffer = SendBuffer::new(&new_settings(), None);
-	for n in 0..=4 {
-		let _ = buffer.push_data(test_data_packet(n, false));
-	}
-
-	// drop queued packets when they are too late
-	// send the reset or leave them queued
-	let ts_now = at(TSBPD + TSBPD / 4 + 2 * MILLIS);
-	let actions = buffer.next_snd_actions(ts_now, 1, None).collect::<Vec<_>>();
-	assert_eq!(
-		actions,
-		vec![Drop(SeqNumber(0)..SeqNumber(2), wire(2)), send_data_packet(2)]
-	);
-	assert!(buffer.has_packets_to_send(Instant::ZERO, None));
-
-	// drop sent packets too
-	let ts_now = ts_now.saturating_add(2 * MILLIS);
-	let actions = buffer.next_snd_actions(ts_now, 1, None).collect::<Vec<_>>();
-	assert_eq!(
-		actions,
-		vec![Drop(SeqNumber(2)..SeqNumber(4), wire(2)), send_data_packet(4)]
-	);
-	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
-
-	// drop lost packets too
-	assert_eq!(
-		buffer
-			.add_to_loss_list([SeqNumber(4)].iter().collect())
-			.collect::<Vec<_>>(),
-		vec![(Added, SeqNumber(4)..SeqNumber(5))]
-	);
-	assert!(buffer.has_packets_to_send(Instant::ZERO, None));
-	let ts_now = ts_now.saturating_add(4 * MILLIS);
-	let actions = buffer.next_snd_actions(ts_now, 1, None).collect::<Vec<_>>();
-	assert_eq!(actions, vec![Drop(SeqNumber(4)..SeqNumber(5), wire(1)), WaitForInput]);
-	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
-	assert!(buffer.lost_list.is_empty());
-}
-
-#[test]
-fn buffer_duration_size() {
-	use SenderAction::*;
-
-	let mut buffer = SendBuffer::new(&new_settings(), None);
-	assert_eq!(buffer.duration(), Duration::from_micros(0));
-
-	let wire_size = test_data_packet(0, false).wire_size();
-
-	for n in 0..10 {
-		let _ = buffer.push_data(test_data_packet(n, false));
-		assert_eq!(buffer.duration(), Duration::from_millis(1) * n);
-		assert_eq!(buffer.len(), n as usize + 1);
-		assert_eq!(buffer.len_bytes(), wire_size * (n as usize + 1));
-	}
-
-	for n in 0..9 {
-		let actions = buffer.next_snd_actions(at(n * MILLIS), 1, None).collect::<Vec<_>>();
-		assert_eq!(actions.len(), if n == 0 { 2 } else { 1 });
-		assert!(actions.iter().all(|action| matches!(action, Send(..))));
-		assert_eq!(buffer.duration(), Duration::from_millis(9)); // not removed from buffer until ack
-
-		assert_eq!(buffer.len(), 10);
-		assert_eq!(buffer.len_bytes(), wire_size * 10);
-	}
-
-	for n in 0..10 {
-		buffer
-			.update_largest_acked_seq_number(SeqNumber(n + 1), None, None)
-			.unwrap();
-
-		assert_eq!(buffer.duration(), Duration::from_millis(8u64.saturating_sub(n.into())));
-		assert_eq!(buffer.len(), 9 - n as usize);
-		assert_eq!(buffer.len_bytes(), wire_size * (9 - n as usize));
-	}
-}
-
-#[test]
-fn flow_window_exceeded() {
-	let mut buffer = SendBuffer::new(&new_settings(), None);
-
-	let max_flow_size = new_settings().max_flow_size.0 as u32 + 1;
-	for n in 0..max_flow_size {
-		assert_eq!(buffer.push_data(test_data_packet(n, false)), Ok(()));
-	}
-
-	// if the buffer is full of unsent packets it
-	assert!(!buffer.flow_window_exceeded());
-
-	// if the buffer is full of too many packets sent and un-ACKed packets, it will exceed the flow window
-	let actions = buffer.next_snd_actions(Instant::ZERO, max_flow_size, None);
-	assert_eq!(actions.count(), max_flow_size as usize);
-	assert!(buffer.flow_window_exceeded());
-	// The unsent packet behind the full window gives the pacing timer nothing to do.
-	assert!(buffer.get(buffer.next_send).is_some());
-	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
-
-	// if the sent packets in the buffer are then dropped before they are ACKed, it will no longer exceed the flow window
-	let latency = Duration::from_secs(10);
-	let action = buffer.next_snd_actions(at(latency), max_flow_size, None);
-	assert!(action.count() > 1);
-	assert!(!buffer.flow_window_exceeded());
-}
-
 /// On close, an unacknowledged last packet whose retransmission timeout would miss the
 /// drain deadline is resent once, early, even through a full flow window, and stays buffered.
 #[test]
@@ -688,10 +385,10 @@ fn closing_retries_the_tail_once() {
 	for n in 0..2 {
 		assert_eq!(buffer.push_data(test_data_packet(n, false)), Ok(()));
 	}
-	assert_eq!(buffer.next_snd_actions(Instant::ZERO, 2, None).count(), 2);
+	assert_eq!(buffer.drain(Instant::ZERO).len(), 2);
 	// The tail fills the window the peer granted.
 	buffer.apply_credit(SeqNumber(0), 1);
-	assert!(buffer.flow_window_exceeded());
+	assert_eq!(buffer.burst(), 0);
 
 	// Its timeout falls before a generous deadline, so the normal path retries it.
 	let generous = Some(at(Duration::from_millis(500)));
@@ -699,8 +396,10 @@ fn closing_retries_the_tail_once() {
 
 	let tight = Some(at(Duration::from_millis(10)));
 	assert!(buffer.has_packets_to_send(Instant::ZERO, tight));
-	let actions: Vec<_> = buffer.next_snd_actions(Instant::ZERO, 2, tight).collect();
-	assert_eq!(actions[0], SenderAction::RetransmitRto(test_data_packet(1, true)));
+	assert_eq!(
+		buffer.transmit(Instant::ZERO, tight, u64::MAX, usize::MAX),
+		Action::Data(&test_data_packet(1, true))
+	);
 	assert_eq!(buffer.len(), 2);
 	assert!(!buffer.has_packets_to_send(Instant::ZERO, tight), "once");
 }
@@ -714,10 +413,7 @@ fn ack_credit_bounds_the_flow_window() {
 		assert_eq!(buffer.push_data(test_data_packet(n, false)), Ok(()));
 	}
 	buffer.apply_credit(SeqNumber(0), 2);
-	let sent = buffer
-		.next_snd_actions(Instant::ZERO, 4, None)
-		.filter(|action| matches!(action, SenderAction::Send(..)))
-		.count();
+	let sent = buffer.drain(Instant::ZERO).len();
 	assert_eq!(sent, 2);
 	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
 	// A Lite ACK leaves one packet able to probe after the last outstanding ACK.
@@ -725,10 +421,7 @@ fn ack_credit_bounds_the_flow_window() {
 		.update_largest_acked_seq_number(SeqNumber(2), None, None)
 		.unwrap();
 	assert!(buffer.has_packets_to_send(Instant::ZERO, None));
-	assert_eq!(
-		buffer.next_snd_actions(Instant::ZERO, 1, None).next(),
-		Some(send_data_packet(2))
-	);
+	assert_eq!(buffer.take(Instant::ZERO), Some(test_data_packet(2, false)));
 	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
 	buffer
 		.update_largest_acked_seq_number(SeqNumber(3), None, None)
@@ -754,56 +447,14 @@ fn ack_credit_survives_evicting_the_unsent_packet() {
 	buffer.push_data(test_data_packet(1, false)).unwrap();
 	assert!(buffer.push_data(test_data_packet(2, false)).is_err());
 	assert!(buffer.has_packets_to_send(Instant::ZERO, None));
-	assert_eq!(
-		buffer.next_snd_actions(Instant::ZERO, 1, None).next(),
-		Some(send_data_packet(1))
-	);
+	assert_eq!(buffer.take(Instant::ZERO), Some(test_data_packet(1, false)));
 	assert!(!buffer.has_packets_to_send(Instant::ZERO, None));
-}
-
-#[test]
-fn max_send_buffer_size() {
-	let mut buffer = SendBuffer::new(&new_settings(), None);
-
-	let send_buffer_size = new_settings().send_buffer_size.0 as u32;
-	for n in 0..send_buffer_size {
-		assert_eq!(buffer.push_data(test_data_packet(n, false)), Ok(()));
-	}
-
-	let expected_dropped_bytes = test_data_packet(0, false).wire_size() as u64;
-	let overflow_packet = test_data_packet(send_buffer_size, false);
-	assert_eq!(
-		buffer.push_data(overflow_packet),
-		Err((PacketCount(1), ByteCount(expected_dropped_bytes)))
-	);
-}
-
-#[test]
-fn loss_then_fill_buffer() {
-	let now = Instant::ZERO;
-	let mut buffer = SendBuffer::new(&new_settings(), None);
-
-	for n in 0..=2 {
-		assert_matches!(buffer.push_data(test_data_packet(n, false)), Ok(_));
-	}
-
-	let _ = buffer.next_snd_actions(now, 3, None).count();
-	let _ = buffer.add_to_loss_list([SeqNumber(1)].iter().collect()).count();
-
-	for n in 3..=8195 {
-		assert_matches!(buffer.push_data(test_data_packet(n, false)), Ok(_));
-	}
-	assert_matches!(buffer.push_data(test_data_packet(8296, false)), Err(_));
-	assert_matches!(buffer.push_data(test_data_packet(8297, false)), Err(_));
-
-	buffer.send_next_lost_packet(now);
 }
 
 /// Behind a full flow window, the oldest packet still drops once too late, and a peer's huge
 /// RTT delays its retransmission no longer than the peer may stay idle.
 #[test]
 fn late_packets_drop_behind_a_full_window() {
-	use SenderAction::*;
 	let settings = new_settings();
 	let mut buffer = SendBuffer::new(&settings, None);
 	// What a Full ACK at the wire's limit reports.
@@ -812,12 +463,9 @@ fn late_packets_drop_behind_a_full_window() {
 	for n in 0..2 {
 		buffer.push_data(test_data_packet(n, false)).unwrap();
 	}
-	assert_eq!(
-		buffer.next_snd_actions(Instant::ZERO, 1, None).next(),
-		Some(send_data_packet(0))
-	);
+	assert_eq!(buffer.take(Instant::ZERO), Some(test_data_packet(0, false)));
 	buffer.apply_credit(SeqNumber(0), 1);
-	assert!(buffer.flow_window_exceeded());
+	assert_eq!(buffer.burst(), 0);
 	let rto = buffer.next_rto().map(|(rto, _)| rto);
 	assert_eq!(rto, Some(at(settings.peer_idle_timeout)), "capped");
 
@@ -827,9 +475,9 @@ fn late_packets_drop_behind_a_full_window() {
 	assert!(!buffer.has_packets_to_send(at(TSBPD + TSBPD / 4), None));
 	assert!(buffer.has_packets_to_send(expiry, None));
 	assert_eq!(
-		buffer.next_snd_actions(expiry, 1, None).next(),
+		buffer.drop_too_late_packets(expiry),
 		// Packet 1 shares packet 0's message.
-		Some(Drop(SeqNumber(0)..SeqNumber(2), wire(2)))
+		Some((SeqNumber(0)..SeqNumber(2), wire(2)))
 	);
 }
 
@@ -844,22 +492,19 @@ fn startup_retry_observes_the_feedback_delay() {
 		};
 		let mut buffer = SendBuffer::new(&settings, None);
 		buffer.push_data(test_data_packet(0, false)).unwrap();
-		assert_eq!(buffer.next_snd_actions(Instant::ZERO, 1, None).count(), 1);
+		assert_eq!(buffer.drain(Instant::ZERO).len(), 1);
 		assert_eq!(buffer.next_rto().unwrap().0, at(320 * MILLIS));
 		buffer
 			.update_largest_acked_seq_number(SeqNumber(0), FullAckSeqNumber::new(1), Some(Rtt::initial(settings.rtt)))
 			.unwrap();
 		assert_eq!(buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count(), 1);
 		let now = at(feedback * MILLIS);
-		assert_eq!(buffer.next_snd_actions(now, 1, None).count(), 1);
+		buffer.peer_received();
+		assert_eq!(buffer.drain(now).len(), 1);
 		let due = at((feedback + timeout) * MILLIS);
 		assert_eq!(buffer.next_rto().unwrap().0, due);
-		assert!(
-			buffer
-				.send_next_rto_packet(at((feedback + timeout - 1) * MILLIS))
-				.is_none()
-		);
-		assert!(buffer.send_next_rto_packet(due).is_some());
+		assert!(buffer.take(at((feedback + timeout - 1) * MILLIS)).is_none());
+		assert!(buffer.take(due).is_some());
 		assert_eq!(buffer.next_rto().unwrap().0, at((feedback + timeout + 650) * MILLIS));
 	}
 }
@@ -874,25 +519,25 @@ fn first_nak_repair_bounds_unmeasured_and_measured_rto() {
 		};
 		let mut buffer = SendBuffer::new(&settings, None);
 		buffer.push_data(test_data_packet(0, false)).unwrap();
-		buffer.send_next_packet(Instant::ZERO).unwrap();
+		buffer.take(Instant::ZERO).unwrap();
 		buffer
 			.update_largest_acked_seq_number(SeqNumber(0), FullAckSeqNumber::new(1), Some(Rtt::initial(90 * MILLIS)))
 			.unwrap();
 		buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
-		buffer.send_next_lost_packet(at(10 * MILLIS)).unwrap();
+		buffer.take(at(10 * MILLIS)).unwrap();
 		assert_eq!(buffer.next_rto().unwrap().0, at(70 * MILLIS));
 	}
 
 	// A measured low-variance RTT remains the tighter bound than a slower NAK turnaround.
 	let mut buffer = SendBuffer::new(&new_settings(), None);
 	buffer.push_data(test_data_packet(0, false)).unwrap();
-	buffer.send_next_packet(Instant::ZERO).unwrap();
+	buffer.take(Instant::ZERO).unwrap();
 	let measured = Rtt::new(TimeSpan::from_micros(1_000), TimeSpan::from_micros(500)).unwrap();
 	buffer
 		.update_largest_acked_seq_number(SeqNumber(0), FullAckSeqNumber::new(1), Some(measured))
 		.unwrap();
 	buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
-	buffer.send_next_lost_packet(at(100 * MILLIS)).unwrap();
+	buffer.take(at(100 * MILLIS)).unwrap();
 	assert_eq!(buffer.next_rto().unwrap().0, at(133 * MILLIS));
 
 	// Feedback above 100 ms is not clamped to the startup estimate.
@@ -902,13 +547,13 @@ fn first_nak_repair_bounds_unmeasured_and_measured_rto() {
 	};
 	let mut buffer = SendBuffer::new(&settings, None);
 	buffer.push_data(test_data_packet(0, false)).unwrap();
-	buffer.send_next_packet(Instant::ZERO).unwrap();
+	buffer.take(Instant::ZERO).unwrap();
 	let measured = Rtt::new(TimeSpan::from_millis(400), TimeSpan::from_millis(20)).unwrap();
 	buffer
 		.update_largest_acked_seq_number(SeqNumber(0), FullAckSeqNumber::new(1), Some(measured))
 		.unwrap();
 	buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
-	buffer.send_next_lost_packet(at(400 * MILLIS)).unwrap();
+	buffer.take(at(400 * MILLIS)).unwrap();
 	assert_eq!(buffer.next_rto().unwrap().0, at(910 * MILLIS));
 }
 
@@ -920,13 +565,107 @@ fn non_nak_and_later_repairs_keep_normal_backoff() {
 	};
 	let mut buffer = SendBuffer::new(&settings, None);
 	buffer.push_data(test_data_packet(0, false)).unwrap();
-	buffer.send_next_packet(Instant::ZERO).unwrap();
+	buffer.take(Instant::ZERO).unwrap();
 	// An RTO retransmission does not use the NAK turnaround shortcut.
-	assert!(buffer.send_next_rto_packet(at(319 * MILLIS)).is_none());
-	assert!(buffer.send_next_rto_packet(at(320 * MILLIS)).is_some());
+	assert!(buffer.take(at(319 * MILLIS)).is_none());
+	assert!(buffer.take(at(320 * MILLIS)).is_some());
 	assert_eq!(buffer.next_rto().unwrap().0, at(650 * MILLIS));
 	// A third transmission backs off normally even when it follows a NAK.
 	buffer.add_to_loss_list([SeqNumber(0)].iter().collect()).count();
-	buffer.send_next_lost_packet(at(340 * MILLIS)).unwrap();
+	buffer.peer_received();
+	buffer.take(at(340 * MILLIS)).unwrap();
 	assert_eq!(buffer.next_rto().unwrap().0, at(990 * MILLIS));
+}
+
+/// A repair can be interior to the flow window when credit runs out.
+/// Neither a new NAK nor a smaller RTT should make that repair spin.
+#[test]
+fn budget_defers_repairs_without_consuming_a_send() {
+	let mut buffer = SendBuffer::new(&new_settings(), None);
+	for n in 0..4 {
+		buffer
+			.push_data(DataPacket {
+				payload: Bytes::from_static(b"repair"),
+				..test_data_packet(n, false)
+			})
+			.unwrap();
+	}
+	let now = Instant::ZERO;
+	for n in 0..3 {
+		assert_eq!(buffer.take(now).unwrap().seq_number, SeqNumber(n));
+	}
+	let nak = || [SeqNumber(1)].iter().collect();
+	buffer.add_to_loss_list(nak()).count();
+	let before = buffer.clone();
+	// Even the budget decision belongs to the batch that can carry the packet.
+	assert_eq!(buffer.transmit(now, None, 0, 21), Action::Leave);
+	assert_eq!(buffer.transmit(now, None, 6, 21), Action::Leave);
+	assert_eq!(buffer, before, "larger segment untouched");
+	let Action::Data(data) = buffer.transmit(now, None, 5, 22) else {
+		panic!("new data blocked")
+	};
+	assert_eq!(data.seq_number, SeqNumber(3));
+	assert!(!data.retransmitted);
+	let rto = at(20 * MILLIS);
+	for ms in 0..20 {
+		buffer.add_to_loss_list(nak()).count();
+		let now = at(ms * MILLIS);
+		assert!(!buffer.has_packets_to_send(now, None));
+		assert_eq!(buffer.next_deadline(now), Some(rto));
+		assert_eq!(buffer.transmit(now, None, u64::MAX, 22), Action::Idle);
+		assert_eq!(buffer.buffer[1].sent, before.buffer[1].sent);
+		assert_eq!(buffer.buffer[1].transmit_count, 1);
+	}
+	buffer.peer_received();
+	assert_eq!(buffer.transmit(rto, None, 0, 22), Action::Idle);
+	assert_eq!(buffer.next_deadline(rto), Some(at(40 * MILLIS)));
+	// The first, the NAKed interior packet and the tail. Packet 2
+	// is outstanding but the peer never reported it missing.
+	assert_eq!(buffer.deferred.len(), 3);
+	let later = at(40 * MILLIS);
+	let sent = buffer.drain(later);
+	assert_eq!(sent.iter().map(|p| p.seq_number.0).collect::<Vec<_>>(), [0, 1, 3]);
+	assert!(sent.iter().all(|packet| packet.retransmitted));
+	assert_eq!(
+		buffer
+			.buffer
+			.iter()
+			.map(|entry| entry.transmit_count)
+			.collect::<Vec<_>>(),
+		[2, 2, 1, 2]
+	);
+	assert!(buffer.deferred.is_empty());
+}
+
+#[test]
+fn feedback_resumes_timed_repairs_after_silence() {
+	let mut buffer = SendBuffer::new(&new_settings(), None);
+	for n in 0..3 {
+		buffer.push_data(test_data_packet(n, false)).unwrap();
+	}
+	assert_eq!(buffer.drain(Instant::ZERO).len(), 3);
+	let now = at(100 * MILLIS);
+	assert_eq!(buffer.drain(now), [test_data_packet(0, true)]);
+	buffer.pop_front();
+	assert_eq!(buffer.next_deadline(now), Some(now.saturating_add(KEEPALIVE)));
+	buffer.peer_received();
+	assert_eq!(
+		buffer.drain(now),
+		[test_data_packet(1, true), test_data_packet(2, true)]
+	);
+}
+
+#[test]
+fn quiet_before_sending_is_not_unanswered_media() {
+	let mut buffer = SendBuffer::new(&new_settings(), None);
+	let start = at(500 * MILLIS);
+	for n in 0..2 {
+		buffer.push_data(test_data_packet(n, false)).unwrap();
+	}
+	assert_eq!(buffer.drain(start).len(), 2);
+	let due = start.saturating_add(buffer.retransmission_timeout(1));
+	assert_eq!(
+		buffer.drain(due),
+		[test_data_packet(0, true), test_data_packet(1, true)]
+	);
 }

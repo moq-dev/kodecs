@@ -29,6 +29,8 @@ enum Call {
 	PeerClose,
 	/// Everything the caller has to send is sent, and arrives.
 	Transmit,
+	/// Spend no repair budget, allowing segmented sends.
+	Limited,
 	/// Everything the listener sent arrives.
 	Arrive,
 	/// [`TICK`] passes, each side waking when it asked to.
@@ -152,8 +154,8 @@ impl Run {
 					let _ = connection.send(now, now, Bytes::from_static(b"reply"));
 				}
 			}
-			Call::Transmit => {
-				if !self.transmit(&mut out) {
+			Call::Transmit | Call::Limited => {
+				if !self.transmit(&mut out, call == Call::Limited) {
 					return Err(Disabled);
 				}
 			}
@@ -185,7 +187,7 @@ impl Run {
 						break;
 					}
 					self.now = wake;
-					self.transmit(&mut out);
+					self.transmit(&mut out, false);
 					self.turn(&mut out);
 				}
 				self.now = end;
@@ -196,12 +198,18 @@ impl Run {
 	}
 
 	/// Send the listener everything the caller has to send, and return whether that was anything.
-	fn transmit(&mut self, out: &mut Vec<Vec<u8>>) -> bool {
+	fn transmit(&mut self, out: &mut Vec<Vec<u8>>, limited: bool) -> bool {
 		let mut buf = Vec::new();
 		let mut sent = false;
-		while self.connection.poll_transmit(self.now, u64::MAX, 1, &mut buf).is_some() {
+		let (budget, max) = if limited { (0, 2) } else { (u64::MAX, 1) };
+		while let Some(tx) = self.connection.poll_transmit(self.now, budget, max, &mut buf) {
 			sent = true;
-			self.peer.handle(self.now, &buf, out);
+			self.check(tx.retransmitted <= budget, "RepairBudget");
+			let datagrams = buf.chunks(tx.segment_size.unwrap_or(buf.len()));
+			self.check(datagrams.len() <= max, "BatchLimit");
+			for packet in datagrams {
+				self.peer.handle(self.now, packet, out);
+			}
 		}
 		self.check(!(sent && self.disconnected), "SilentOnceDisconnected");
 		let over = self.over();
@@ -253,7 +261,7 @@ impl History for Calls {
 	fn events(&self, _: &[Call], _: &Run, out: &mut Vec<Call>) {
 		use Call::*;
 		out.extend([
-			Send, Close, Abort, Disconnect, PeerSend, PeerClose, Transmit, Arrive, Tick,
+			Send, Close, Abort, Disconnect, PeerSend, PeerClose, Transmit, Limited, Arrive, Tick,
 		]);
 	}
 

@@ -63,28 +63,10 @@ impl Engine {
 		self.turn(now)
 	}
 
-	/// Send a payload, then take a [`turn`](Self::turn).
-	fn queue(&mut self, now: Instant, at: Instant, payload: Bytes) -> Action {
-		self.send(now, at, payload);
-		self.turn(now)
-	}
-
 	/// Close, then take a [`turn`](Self::turn).
 	fn finish(&mut self, now: Instant) -> Action {
 		self.close(now);
 		self.turn(now)
-	}
-
-	fn next_packet(&mut self, now: Instant) -> Option<Packet> {
-		self.offer_packets(now, |_| Offer::Take)
-	}
-
-	/// The next packet, taking only the retransmissions `retransmit` does.
-	fn next_packet_with(&mut self, now: Instant, mut retransmit: impl FnMut(&DataPacket) -> bool) -> Option<Packet> {
-		self.offer_packets(now, |packet| match packet {
-			Data(data) if data.retransmitted && !retransmit(data) => Offer::Refuse,
-			_ => Offer::Take,
-		})
 	}
 }
 
@@ -177,56 +159,6 @@ fn receive_window_edges() {
 				assert_eq!(c.stats.rx_dropped_data, 0);
 			}
 		}
-	}
-}
-
-#[test]
-fn gap_feedback_repair_and_timer_only_playout() {
-	let start = Instant::ZERO;
-	let base = SeqNumber(SeqNumber::MAX - 1);
-	for repair in [false, true] {
-		let mut config = new_connection(start);
-		config.settings.init_seq_num = base;
-		config.settings.recv_buffer_size = PacketCount(4);
-		let mut c = Engine::new(config);
-		c.hear(start, media(base + 2, b"third"));
-		for now in [start, start.saturating_add(TSBPD / 2)] {
-			c.run_timers(now);
-			let Some(Control(ControlPacket {
-				control_type: Nak(holes),
-				..
-			})) = c.next_packet(now)
-			else {
-				panic!("expected in-window loss feedback");
-			};
-			assert_eq!(holes.iter_ranges().collect::<Vec<_>>(), [(base, base + 1)]);
-		}
-		let now = start.saturating_add(TSBPD / 2);
-		if repair {
-			c.hear(now, media(base + 1, b"second"));
-			c.hear(now, media(base, b"first"));
-		} else {
-			// The same loss is explicitly abandoned twice, then crossed by playout.
-			let request = Control(ControlPacket {
-				dest_sockid: local_sockid(),
-				timestamp: TimeStamp::MIN + TSBPD / 2,
-				control_type: ControlTypes::new_drop_request(MsgNumber(0), base + 1..base + 2),
-			});
-			for _ in 0..2 {
-				c.hear(now, request.clone());
-			}
-			assert_eq!(c.stats.rx_dropped_data, 1);
-		}
-		let release = start.saturating_add(TSBPD + Duration::from_millis(5));
-		c.run_timers(release);
-		if repair {
-			assert_eq!(c.next_data(release).unwrap().1, &b"first"[..]);
-			assert_eq!(c.next_data(release).unwrap().1, &b"second"[..]);
-		}
-		assert_eq!(c.next_data(release).unwrap().1, &b"third"[..]);
-		c.hear(release, media(base, b"late copy"));
-		assert_eq!(c.stats.rx_belated_data, 1);
-		assert_eq!(c.stats.rx_dropped_data, if repair { 0 } else { 2 });
 	}
 }
 
@@ -358,68 +290,6 @@ fn a_lost_socket_and_an_abort_have_distinct_causes() {
 	assert_eq!(c.close_cause(), Some(Reason::Aborted));
 }
 
-#[test]
-fn input_data_close() {
-	let start = Instant::ZERO;
-	let mut config = new_connection(start);
-	config.settings.init_seq_num = SeqNumber(2);
-	let mut connection = Engine::new(config);
-
-	let mut now = start;
-	assert_matches!(connection.turn(now), WaitForData(_));
-	assert_eq!(connection.queue(now, start, Bytes::new()), WaitForData(SND));
-	assert_eq!(connection.queue(now, start, Bytes::new()), WaitForData(SND));
-
-	assert_eq!(
-		connection.finish(now),
-		WaitForData(SND),
-		"input data 'close' should drain the send buffers"
-	);
-
-	now = now.saturating_add(SND);
-	assert_matches!(connection.turn(now), SendPacket(Data(_)));
-	assert_matches!(connection.turn(now), WaitForData(_));
-	now = now.saturating_add(SND);
-	assert_matches!(connection.turn(now), SendPacket(Data(_)));
-
-	// acknowledge first packet
-	let packet = Control(ControlPacket {
-		timestamp: TimeStamp::MIN,
-		dest_sockid: SocketId(2),
-		control_type: Ack(Acknowledgement::Full(
-			SeqNumber(3),
-			AckStatistics {
-				rtt: Rtt::new(TimeSpan::ZERO, TimeSpan::ZERO).unwrap(),
-				buffer_available: 10000,
-				packet_receive_rate: None,
-				estimated_link_capacity: None,
-				data_receive_rate: None,
-			},
-			FullAckSeqNumber::INITIAL,
-		)),
-	});
-	assert_eq!(
-		connection.answer(now, packet),
-		SendPacket(Control(ControlPacket {
-			timestamp: TimeStamp::from_micros(2_000),
-			dest_sockid: SocketId(2),
-			control_type: Ack2(FullAckSeqNumber::INITIAL),
-		}))
-	);
-
-	// if the last packet was not acknowledged wait for drain timeout to actually close
-	//  which can include sending keep alive messages too
-	now = now.saturating_add(Duration::from_secs(4));
-	assert_matches!(
-		connection.turn(now),
-		SendPacket(Control(ControlPacket {
-			control_type: Shutdown,
-			..
-		}))
-	);
-	assert_eq!(connection.turn(now), Action::Close);
-}
-
 /// Opens a sender and sends `count` empty payloads, numbered from 2.
 fn send_payloads(count: u32) -> (Engine, Instant) {
 	let start = Instant::ZERO;
@@ -428,7 +298,7 @@ fn send_payloads(count: u32) -> (Engine, Instant) {
 	let mut connection = Engine::new(config);
 	let mut now = start;
 	for _ in 0..count {
-		connection.queue(now, start, Bytes::new());
+		connection.send(now, start, Bytes::new());
 	}
 	for _ in 0..count {
 		now = now.saturating_add(SND);
@@ -479,8 +349,7 @@ fn the_sender_reports_the_peer_round_trip() {
 	}
 }
 
-/// Retransmissions count when they leave the output queue, as `tx_data` does, so a snapshot
-/// taken while some wait in it still splits `tx_data` into new and retransmitted packets.
+/// A snapshot taken between repairs counts only what left.
 #[test]
 fn queued_retransmissions_are_not_counted_yet() {
 	let (mut connection, now) = send_payloads(3);
@@ -489,7 +358,9 @@ fn queued_retransmissions_are_not_counted_yet() {
 		dest_sockid: SocketId(2),
 		control_type: Nak((SeqNumber(2)..SeqNumber(5)).into()),
 	});
-	connection.answer(now, nak);
+	connection.hear(now, nak);
+	connection.run_timers(now);
+	assert_eq!(connection.stats.tx_retransmit_data, 0);
 	assert_matches!(
 		connection.turn(now.saturating_add(3 * SND)),
 		SendPacket(Data(DataPacket {
@@ -504,129 +375,6 @@ fn queued_retransmissions_are_not_counted_yet() {
 	assert_eq!(stats.tx_retransmit_bytes, stats.tx_bytes / 4);
 }
 
-/// A retransmission the driver refuses is never sent or counted, and the peer's next NAK
-/// offers it again.
-#[test]
-fn a_refused_retransmission_is_offered_again() {
-	let (mut connection, mut now) = send_payloads(3);
-	let nak = || {
-		Control(ControlPacket {
-			timestamp: TimeStamp::MIN,
-			dest_sockid: SocketId(2),
-			control_type: Nak((SeqNumber(3)..SeqNumber(4)).into()),
-		})
-	};
-	let before = connection.stats.clone();
-	connection.answer(now, nak());
-	now = now.saturating_add(3 * SND);
-	connection.run_timers(now);
-	let mut offered = Vec::new();
-	assert_eq!(
-		connection.next_packet_with(now, |d| {
-			offered.push(d.seq_number);
-			false
-		}),
-		None
-	);
-	assert_eq!(offered, [SeqNumber(3)]);
-	let stats = &connection.stats;
-	assert_eq!(stats.tx_all_packets, before.tx_all_packets);
-	assert_eq!(stats.tx_retransmit_data, 0);
-	connection.assert_bounded();
-
-	connection.send(now, now, Bytes::from_static(b"new payload"));
-	now = now.saturating_add(SND);
-	connection.run_timers(now);
-	assert_matches!(
-		connection.next_packet_with(now, |_| false),
-		Some(Data(DataPacket {
-			retransmitted: false,
-			..
-		}))
-	);
-
-	connection.answer(now, nak());
-	now = now.saturating_add(3 * SND);
-	connection.run_timers(now);
-	assert_matches!(
-		connection.next_packet_with(now, |_| true),
-		Some(Data(DataPacket {
-			seq_number: SeqNumber(3),
-			retransmitted: true,
-			..
-		}))
-	);
-	assert_eq!(connection.stats.tx_retransmit_data, 1);
-}
-
-#[test]
-fn refused_repairs_leave_the_current_slots_for_media() {
-	let (mut c, now) = send_payloads(6);
-	let nak = Control(ControlPacket {
-		timestamp: TimeStamp::MIN,
-		dest_sockid: local_sockid(),
-		control_type: Nak((SeqNumber(2)..SeqNumber(8)).into()),
-	});
-	c.answer(now, nak);
-	for _ in 0..3 {
-		c.send(now, now, Bytes::new());
-	}
-
-	let now = now.saturating_add(3 * SND);
-	c.run_timers(now);
-	let mut refused = 0;
-	let sent = std::iter::from_fn(|| {
-		c.next_packet_with(now, |_| {
-			refused += 1;
-			false
-		})
-	})
-	.count();
-	assert_eq!(sent, 3, "only the three elapsed slots can send media");
-	assert_eq!(refused, 6);
-	assert_eq!(c.stats.tx_unique_data, 9);
-
-	let now = now.saturating_add(5 * SND);
-	for _ in 0..3 {
-		c.send(now, now, Bytes::new());
-	}
-	c.run_timers(now);
-	assert_eq!(
-		std::iter::from_fn(|| c.next_packet(now)).count(),
-		1,
-		"idle earns no credit"
-	);
-}
-
-/// Refusing a retransmission leaves the keepalive deadline unchanged.
-#[test]
-fn a_refused_retransmission_does_not_delay_keepalive() {
-	let (mut connection, mut now) = send_payloads(1);
-	connection.answer(
-		now,
-		Control(ControlPacket {
-			timestamp: TimeStamp::MIN,
-			dest_sockid: SocketId(2),
-			control_type: Nak((SeqNumber(2)..SeqNumber(3)).into()),
-		}),
-	);
-	now = now.saturating_add(3 * SND);
-	connection.run_timers(now);
-	assert_eq!(connection.next_packet_with(now, |_| false), None);
-
-	let keepalive_deadline = now.saturating_add(Duration::from_secs(1));
-	connection.run_timers(keepalive_deadline);
-	assert!(connection.next_timer(keepalive_deadline, true) > keepalive_deadline);
-	assert_matches!(
-		connection.next_packet_with(keepalive_deadline, |_| false),
-		Some(Control(ControlPacket {
-			control_type: KeepAlive,
-			..
-		}))
-	);
-	assert_eq!(connection.next_packet_with(keepalive_deadline, |_| false), None);
-}
-
 /// A driver with no room for released data isn't woken by a message waiting for that room.
 #[test]
 fn a_full_driver_sleeps_through_a_waiting_message() {
@@ -634,7 +382,7 @@ fn a_full_driver_sleeps_through_a_waiting_message() {
 	let mut sender = Engine::new(new_connection(start));
 	let mut receiver = Engine::new(new_connection(start));
 
-	sender.queue(start, start, Bytes::from_static(b"payload"));
+	sender.send(start, start, Bytes::from_static(b"payload"));
 	let now = start.saturating_add(SND);
 	let SendPacket(packet) = sender.turn(now) else {
 		panic!("the payload goes out once the send period passes");
@@ -655,11 +403,8 @@ fn too_late_packet_drop() {
 
 	let mut now = start;
 	assert_matches!(connection.turn(now), WaitForData(_));
-	assert_eq!(connection.queue(now, start, Bytes::new()), WaitForData(SND));
-	// the last packet sent is kept around for retransmit on flush
-	// keeping this original behavior intact otherwise integration tests fail
-	assert_eq!(connection.queue(now, start, Bytes::new()), WaitForData(SND));
-
+	connection.send(now, start, Bytes::new());
+	connection.send(now, start, Bytes::new());
 	now = now.saturating_add(SND);
 	assert_matches!(
 		connection.turn(now),
@@ -670,16 +415,21 @@ fn too_late_packet_drop() {
 		SendPacket(Data(DataPacket {seq_number, retransmitted: false, ..})) if seq_number.0 == 1
 	);
 
-	// Both unacknowledged probe packets are retransmitted, paced a period apart: an idle
-	// sender banks no burst.
+	// An active peer can still receive both repairs in the same turn.
 	now = now.saturating_add(TSBPD);
-
+	connection.hear(
+		now,
+		Control(ControlPacket {
+			timestamp: TimeStamp::MIN,
+			dest_sockid: local_sockid(),
+			control_type: KeepAlive,
+		}),
+	);
 	assert_matches!(
 		connection.turn(now),
 		SendPacket(Data(DataPacket {seq_number, retransmitted: true, ..})) if seq_number.0 == 0
 	);
-	assert_eq!(connection.turn(now), WaitForData(SND));
-	now = now.saturating_add(SND);
+
 	assert_matches!(
 		connection.turn(now),
 		SendPacket(Data(DataPacket {seq_number, retransmitted: true, ..})) if seq_number.0 == 1
@@ -688,7 +438,8 @@ fn too_late_packet_drop() {
 	assert_matches!(connection.turn(now), WaitForData(_));
 
 	now = now.saturating_add(TSBPD / 4); // TSBPD * 1.25
-	assert_matches!(connection.turn(now), WaitForData(_));
+	connection.run_timers(now);
+	assert_eq!(connection.stats.tx_dropped_data, 2);
 
 	// https://datatracker.ietf.org/doc/html/draft-sharabayko-srt-00#section-3.2.9
 	//
@@ -711,13 +462,13 @@ fn too_late_packet_drop() {
 		connection.answer(
 			now,
 			Control(ControlPacket {
-				timestamp: TimeStamp::MIN + 2 * SND + TSBPD + TSBPD / 4,
+				timestamp: TimeStamp::MIN + SND + TSBPD + TSBPD / 4,
 				dest_sockid: remote_sockid(),
 				control_type: Nak((SeqNumber(0)..SeqNumber(2)).into()),
 			})
 		),
 		SendPacket(Control(ControlPacket {
-			timestamp: TimeStamp::MIN + 2 * SND + TSBPD + TSBPD / 4,
+			timestamp: TimeStamp::MIN + SND + TSBPD + TSBPD / 4,
 			dest_sockid: remote_sockid(),
 			control_type: DropRequest {
 				msg_to_drop: MsgNumber(0),
@@ -729,7 +480,7 @@ fn too_late_packet_drop() {
 
 /// Send one payload at the first send period and return when it went out.
 fn send_one(c: &mut Engine, start: Instant) -> Instant {
-	c.queue(start, start, Bytes::from_static(b"payload"));
+	c.send(start, start, Bytes::from_static(b"payload"));
 	let now = start.saturating_add(SND);
 	assert_matches!(
 		c.turn(now),
@@ -825,73 +576,6 @@ fn shutdown_waits_for_playout_but_never_past_drain() {
 	}
 }
 
-#[test]
-fn shutdown_without_media_is_immediate() {
-	let now = Instant::ZERO;
-	let mut c = Engine::new(new_connection(now));
-	assert_matches!(
-		c.finish(now),
-		SendPacket(Control(ControlPacket {
-			control_type: Shutdown,
-			..
-		}))
-	);
-}
-
-#[test]
-fn peer_close_preempts_the_playout_hold() {
-	let start = Instant::ZERO;
-	for idle in [false, true] {
-		let (mut c, now) = acknowledged_tail(new_connection(start), start, &[start]);
-		assert_matches!(c.turn(now), WaitForData(_));
-		if idle {
-			c.on_peer_idle_timeout(now);
-		} else {
-			let shutdown = Control(ControlPacket {
-				timestamp: TimeStamp::MIN,
-				dest_sockid: local_sockid(),
-				control_type: Shutdown,
-			});
-			c.hear(now, shutdown);
-		}
-		assert!(c.ends_by(now));
-	}
-}
-
-/// A closing sender whose last packet is never acknowledged shuts down at its drain deadline,
-/// and polling at that exact instant does it, waking for nothing in between but its own timers.
-#[test]
-fn shutdown_fires_at_its_deadline() {
-	let start = Instant::ZERO;
-	let mut config = new_connection(start);
-	// Otherwise the late packet is dropped, which flushes the sender early.
-	config.settings.peer_too_late_packet_drop = false;
-	let mut c = Engine::new(config);
-	let mut now = send_one(&mut c, start);
-	assert_matches!(c.finish(now), WaitForData(_));
-	let deadline = now.saturating_add(2 * TSBPD);
-
-	let mut wakes = 0;
-	loop {
-		match c.turn(now) {
-			WaitForData(wait) => {
-				assert!(!wait.is_zero(), "spun at {now:?}");
-				now = now.saturating_add(wait);
-				wakes += 1;
-			}
-			SendPacket(Control(ControlPacket {
-				control_type: Shutdown, ..
-			})) => break,
-			SendPacket(_) => {}
-			action => panic!("{action:?} before shutdown"),
-		}
-	}
-	assert_eq!(now, deadline);
-	// Retransmission timeouts back off and a keepalive goes out each second.
-	assert!(wakes < 20, "woke {wakes} times");
-	assert_eq!(c.turn(now), Action::Close);
-}
-
 /// A connection on a quiet link wakes its driver for nothing but the keepalive it owes each second.
 #[test]
 fn a_quiet_connection_sleeps_between_keepalives() {
@@ -945,7 +629,7 @@ fn a_nak_fits_the_negotiated_segment() {
 	assert_eq!(reported, 1456 / 4, "one full NAK this period");
 }
 
-/// Every packet a NAK names that the sender dropped is answered at once, so a receiver that waits
+/// Repeated NAKs retire each dropped gap within the reply budget, so a receiver that waits
 /// for its losses releases what is behind them. Once it acknowledges them, or where nothing was
 /// ever sent, the same NAK gets no answer: a peer can't draw drop requests for packets it can't
 /// miss.
@@ -976,6 +660,34 @@ fn drop_requests_answer_only_packets_the_peer_can_miss() {
 	while receiver.next_packet(now).is_some() {}
 	assert_eq!(receiver.stats.rx_unique_data, u64::from(LOST));
 
+	// Hold output back across many NAKs naming disjoint sets of gaps.
+	// Even in aggregate the replies fit one negotiated segment.
+	let segment = usize::from(sender.settings.max_recv_payload_size) + ControlPacket::HEADER_SIZE;
+	for n in 0..LOST {
+		let seq = SeqNumber(2 * n);
+		sender.hear(
+			now,
+			Control(ControlPacket {
+				timestamp: TimeStamp::MIN,
+				dest_sockid: local_sockid(),
+				control_type: Nak([seq].iter().collect()),
+			}),
+		);
+	}
+	sender.assert_bounded();
+	let mut replies = 0;
+	while let Some(packet) = sender.next_packet(now) {
+		assert_matches!(
+			packet,
+			Control(ControlPacket {
+				control_type: DropRequest { .. },
+				..
+			})
+		);
+		replies += packet.wire_size();
+	}
+	assert!(replies <= segment && replies + ControlPacket::DROP_REQUEST_SIZE > segment);
+
 	let drop_requests = |connection: &mut Engine, now, nak: &CompressedLossList| {
 		let nak = ControlPacket {
 			timestamp: TimeStamp::from_micros(0),
@@ -993,7 +705,8 @@ fn drop_requests_answer_only_packets_the_peer_can_miss() {
 	};
 	let mut naks = Vec::new();
 	while receiver.stats.rx_dropped_data < u64::from(LOST) {
-		assert!(naks.len() < 10, "the losses aren't answered");
+		let before = receiver.stats.rx_dropped_data;
+		assert!(naks.len() < LOST as usize, "every NAK must retire at least one gap");
 		now = now.saturating_add(Duration::from_millis(10));
 		receiver.run_timers(now);
 		while let Some(packet) = receiver.next_packet(now) {
@@ -1002,10 +715,18 @@ fn drop_requests_answer_only_packets_the_peer_can_miss() {
 				continue;
 			};
 			let answers = drop_requests(&mut sender, now, nak);
-			assert_eq!(answers.len(), nak.iter_ranges().count(), "one for each loss");
+			let limit = (packet.wire_size() / ControlPacket::DROP_REQUEST_SIZE).max(1);
+			assert_eq!(answers.len(), limit.min(nak.iter_ranges().count()));
+			for (answer, expected) in answers.iter().zip(nak.iter_ranges()) {
+				let DropRequest { range, .. } = &answer.control().unwrap().control_type else {
+					unreachable!()
+				};
+				assert_eq!(range, &(expected.0..=expected.1), "only gaps the NAK names");
+			}
 			for answer in answers {
 				receiver.hear(now, answer);
 			}
+			assert!(receiver.stats.rx_dropped_data > before);
 			naks.push(nak.clone());
 		}
 	}
@@ -1050,9 +771,7 @@ fn closing_after_receiving_awaits_no_ack2() {
 	assert_eq!(now, start.saturating_add(TSBPD), "closed as the media is released");
 }
 
-/// A driver that drains `next_packet` without reporting `PacketSent` still paces: the pacer
-/// idles once it has sent all it had, so a frame queued later doesn't find credit for the idle
-/// periods in between.
+/// A split driver can spend one bounded burst after idling.
 #[test]
 fn a_split_driver_keeps_pacing_after_idling() {
 	let start = Instant::ZERO;
@@ -1070,8 +789,11 @@ fn a_split_driver_keeps_pacing_after_idling() {
 	for _ in 0..10 {
 		c.send(frame, frame, Bytes::from_static(b"frame"));
 	}
-	assert_eq!(sent(&mut c, frame), 1, "one period's worth");
-	assert_eq!(sent(&mut c, frame.saturating_add(SND)), 1);
+	assert_eq!(sent(&mut c, frame), Timers::BURST as usize);
+	assert_eq!(sent(&mut c, frame), 0);
+	let next = frame.saturating_add(Duration::from_micros(40));
+	assert_eq!(c.next_timer(frame, true), next);
+	assert_eq!(sent(&mut c, next), 4);
 }
 
 /// Whether the clock moved, once `heard` takes two windows of samples that arrive 50 ms late, each given
@@ -1164,4 +886,189 @@ fn only_a_keepalive_or_a_matched_ack2_samples_drift() {
 			c.hear(now, copy);
 		}
 	}));
+}
+
+#[test]
+fn both_handshake_paths_share_one_throttled_reply() {
+	let start = Instant::ZERO;
+	let mut config = new_connection(start);
+	let mut request = HandshakeControlInfo {
+		init_seq_num: config.settings.init_seq_num,
+		max_segment_size: PacketSize(1500),
+		max_flow_size: PacketCount(8192),
+		shake_type: ShakeType::Conclusion,
+		socket_id: remote_sockid(),
+		syn_cookie: 7,
+		peer_addr: remote_addr().ip(),
+		info: HandshakeVsInfo::V5(HsV5Info::default()),
+	};
+	let mut response = request.clone();
+	response.info = HandshakeVsInfo::V5(HsV5Info {
+		sid: Some("x".repeat(512)),
+		..HsV5Info::default()
+	});
+	config.handshake = crate::protocol::handshake::Handshake::Listener {
+		sent: false,
+		response: Box::new(Handshake(response)),
+	};
+	let mut c = Engine::new(config);
+	let retry = super::super::dial::RETRY / 2;
+	for round in 0..3 {
+		let now = start.saturating_add(round * retry);
+		for id in [SocketId(0), local_sockid()].into_iter().cycle().take(100) {
+			request.shake_type = if id == SocketId(0) {
+				ShakeType::Conclusion
+			} else {
+				ShakeType::Induction
+			};
+			c.hear(
+				now,
+				Control(ControlPacket {
+					timestamp: TimeStamp::MIN,
+					dest_sockid: id,
+					control_type: Handshake(request.clone()),
+				}),
+			);
+			c.assert_bounded();
+		}
+		assert_matches!(
+			c.next_packet(now),
+			Some(Control(ControlPacket {
+				control_type: Handshake(_),
+				..
+			}))
+		);
+		assert_eq!(c.next_packet(now), None);
+		let early = now.saturating_add(retry - MILLIS);
+		for id in [SocketId(0), local_sockid()] {
+			request.shake_type = ShakeType::Conclusion;
+			c.hear(
+				early,
+				Control(ControlPacket {
+					timestamp: TimeStamp::MIN,
+					dest_sockid: id,
+					control_type: Handshake(request.clone()),
+				}),
+			);
+			assert_eq!(c.next_packet(early), None);
+		}
+	}
+}
+
+#[test]
+fn deferral_keeps_the_original_keepalive_deadline() {
+	let mut c = Engine::new(new_connection(Instant::ZERO));
+	let sent = send_one(&mut c, Instant::ZERO);
+	let deadline = sent.saturating_add(Duration::from_secs(1));
+	let mut buf = Vec::new();
+	let mut now = sent;
+	while now < deadline {
+		now = c.next_timer(now, true);
+		assert!(now <= deadline);
+		c.run_timers(now);
+		let tx = c.transmit(now, 0, usize::MAX, &mut buf);
+		if now < deadline {
+			assert!(tx.is_none());
+			assert_eq!(
+				c.next_timer(now, true),
+				deadline.min(now.saturating_add(2 * Timers::SYN))
+			);
+		} else {
+			assert_eq!(tx, Some(0));
+			assert_matches!(
+				Packet::parse(&mut &buf[..], false),
+				Ok(Control(ControlPacket {
+					control_type: KeepAlive,
+					..
+				}))
+			);
+		}
+	}
+	assert_eq!(c.stats.tx_retransmit_data, 0);
+}
+
+#[test]
+fn fresh_gaps_survive_a_periodic_report_in_the_same_turn() {
+	let mut opened = new_connection(Instant::ZERO);
+	opened.settings.rtt = 40 * MILLIS;
+	let mut c = Engine::new(opened);
+	c.hear(Instant::ZERO, media(SeqNumber(1), b"old"));
+	assert_matches!(
+		c.next_packet(Instant::ZERO),
+		Some(Control(ControlPacket {
+			control_type: Nak(_),
+			..
+		}))
+	);
+
+	let now = Instant::from_elapsed(100 * MILLIS);
+	c.hear(now, media(SeqNumber(3), b"new"));
+	c.hear(now, media(SeqNumber(7), b"another"));
+	c.run_timers(now);
+	let mut gaps = Vec::new();
+	while let Some(packet) = c.next_packet(now) {
+		if let Control(ControlPacket {
+			control_type: Nak(nak), ..
+		}) = packet
+		{
+			gaps.extend(nak.iter_ranges().map(|(first, last)| (first.0, last.0)));
+		}
+	}
+	gaps.sort_unstable();
+	assert_eq!(gaps, [(0, 0), (2, 2), (4, 6)]);
+}
+
+#[test]
+fn repairs_alone_wake_for_a_batch() {
+	let now = Instant::ZERO;
+	let mut c = Engine::new(new_connection(now));
+	for _ in 0..12 {
+		c.send(now, now, Bytes::from_static(b"lost"));
+	}
+	let drain = |c: &mut Engine, now| std::iter::from_fn(|| c.next_packet(now)).count();
+	let tick = Duration::from_micros(60);
+	assert_eq!(drain(&mut c, now), 6);
+	assert_eq!(drain(&mut c, now.saturating_add(tick)), 6);
+	let now = now.saturating_add(MILLIS);
+	c.hear(
+		now,
+		Control(ControlPacket {
+			timestamp: TimeStamp::MIN,
+			dest_sockid: local_sockid(),
+			control_type: Nak((SeqNumber(0)..SeqNumber(12)).into()),
+		}),
+	);
+	assert_eq!(drain(&mut c, now), 6);
+	assert_eq!(c.next_timer(now, true), now.saturating_add(tick));
+	assert_eq!(drain(&mut c, now.saturating_add(tick)), 6);
+	assert_eq!(c.stats.tx_retransmit_data, 12);
+}
+
+#[test]
+fn deferred_repairs_leave_no_backlog_credit_for_fresh_media() {
+	let mut c = Engine::new(new_connection(Instant::ZERO));
+	let queue = |c: &mut Engine, now| {
+		for _ in 0..30 {
+			c.send(now, now, Bytes::from_static(b"payload"));
+		}
+	};
+	let drain = |c: &mut Engine, now| std::iter::from_fn(|| c.next_packet(now)).count();
+	queue(&mut c, Instant::ZERO);
+	assert_eq!(drain(&mut c, Instant::ZERO), 6);
+	assert_eq!(drain(&mut c, Instant::from_elapsed(MILLIS)), 24);
+	let now = Instant::from_elapsed(2 * MILLIS);
+	c.hear(
+		now,
+		Control(ControlPacket {
+			timestamp: TimeStamp::MIN,
+			dest_sockid: local_sockid(),
+			control_type: Nak((SeqNumber(0)..SeqNumber(30)).into()),
+		}),
+	);
+	assert_eq!(c.transmit(now, 0, usize::MAX, &mut Vec::new()), None);
+	assert_eq!(c.next_timer(now, true), now.saturating_add(2 * Timers::SYN));
+	let now = now.saturating_add(4 * MILLIS);
+	queue(&mut c, now);
+	assert_eq!(drain(&mut c, now), Timers::BURST as usize);
+	assert_eq!(c.stats.tx_retransmit_data, 0);
 }

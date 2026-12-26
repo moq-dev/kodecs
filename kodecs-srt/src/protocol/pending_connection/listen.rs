@@ -146,6 +146,9 @@ impl Listen<ConclusionWait> {
 				};
 				let info = info.clone();
 				// Refuse what this crate can't serve before asking access control about it.
+				if info.oversized_sid {
+					return refuse(shake, CoreRejectReason::Rogue.into());
+				}
 				if let Some(unsupported) = info.unsupported {
 					return refuse(shake, unsupported.reject_reason());
 				}

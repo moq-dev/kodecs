@@ -20,7 +20,7 @@ proptest! {
 		prop_assume!((rtt_mean + 4 * rtt_variance) / 2 > ms(20));
 
 		let start = Instant::ZERO;
-		let mut timers = Timers::new(start, ms(5_000), &Rtt::default());
+		let mut timers = Timers::new(start, ms(5_000), &Rtt::default(), Duration::from_micros(10));
 
 		timers.update_rtt(&rtt);
 
@@ -46,7 +46,7 @@ proptest! {
 		prop_assume!((rtt_mean + 4 * rtt_variance) / 2 <= ms(20));
 
 		let start = Instant::ZERO;
-		let mut timers = Timers::new(start, ms(5_000), &Rtt::default());
+		let mut timers = Timers::new(start, ms(5_000), &Rtt::default(), Duration::from_micros(10));
 
 		timers.update_rtt(&rtt);
 
@@ -62,7 +62,12 @@ proptest! {
 fn timers() {
 	let ms = TimeSpan::from_millis;
 	let start = Instant::ZERO;
-	let mut timers = Timers::new(start, Duration::from_millis(5_000), &Rtt::default());
+	let mut timers = Timers::new(
+		start,
+		Duration::from_millis(5_000),
+		&Rtt::default(),
+		Duration::from_micros(10),
+	);
 
 	// ACK every SYN, NAK no more often than 20ms.
 	assert_eq!(timers.next_full_ack(), start + ms(10));
@@ -87,31 +92,27 @@ fn the_handshake_rtt_sets_the_nak_period() {
 	let rtt = Rtt::initial(Duration::from_millis(100));
 	// A handshake slowed by retries or access control seeds no longer an estimate.
 	assert_eq!(Rtt::initial(Duration::from_secs(2)), rtt);
-	let timers = Timers::new(Instant::ZERO, Duration::from_secs(5), &rtt);
+	let timers = Timers::new(Instant::ZERO, Duration::from_secs(5), &rtt, Duration::from_micros(10));
 	// (100 + 4 * 50) / 2
 	assert_eq!(timers.next_nak(), Instant::from_elapsed(Duration::from_millis(150)));
 }
 
-/// A sender that sat idle earns no burst: it sends one period's worth when it has work again,
-/// then paces from there, and one idle for less than a period still waits it out.
 #[test]
-fn an_idle_sender_earns_no_credit() {
-	let ms = Duration::from_millis;
-	let mut timers = Timers::new(Instant::ZERO, ms(5_000), &Rtt::default());
-	timers.update_snd_period(ms(1));
-	let busy = Instant::from_elapsed(ms(1_000));
-	assert_eq!(timers.check_snd(Instant::from_elapsed(ms(1)), false), None);
-	assert_eq!(timers.next_snd(false), None);
-	assert_eq!(timers.next_snd(true), Some(Instant::from_elapsed(ms(1))));
-	assert_eq!(timers.check_snd(busy, true), Some(1));
-	assert_eq!(timers.check_snd(busy, true), None);
-	let next = busy.saturating_add(ms(1));
-	assert_eq!(timers.next_snd(true), Some(next));
-	assert_eq!(timers.check_snd(next, true), Some(1));
-
-	// Idle again for half a period, it still waits for the rest.
-	assert_eq!(timers.check_snd(next, false), None);
-	let half = next.saturating_add(ms(1) / 2);
-	assert_eq!(timers.check_snd(half, true), None);
-	assert_eq!(timers.check_snd(next.saturating_add(ms(1)), true), Some(1));
+fn idle_credit_is_bounded_and_spent_once() {
+	let period = Duration::from_micros(10);
+	let mut timers = Timers::new(Instant::ZERO, Duration::from_secs(5), &Rtt::default(), period);
+	for now in [Instant::ZERO, Instant::from_elapsed(Duration::from_secs(1))] {
+		for _ in 0..Timers::BURST {
+			timers.advance_snd(now, 0);
+			assert!(timers.can_send());
+			timers.sent();
+		}
+		timers.advance_snd(now, 0);
+		assert!(!timers.can_send());
+		let next = now.saturating_add(period);
+		assert_eq!(timers.next_snd(now, 1), next);
+		timers.advance_snd(next, 0);
+		timers.sent();
+		assert!(!timers.can_send());
+	}
 }

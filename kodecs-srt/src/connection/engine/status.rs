@@ -59,6 +59,10 @@ impl ConnectionStatus {
 		matches!(self.connection, LinkStatus::Closed)
 	}
 
+	pub(super) fn sending(&self) -> bool {
+		self.is_open() && matches!(self.sender, SenderStatus::Open(_) | SenderStatus::Shutdown(_))
+	}
+
 	/// The deadline for flushing what the sender holds, once the data stream ended.
 	pub(crate) fn sender_deadline(&self) -> Option<Instant> {
 		match self.sender {

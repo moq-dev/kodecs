@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::Instant;
 
-use crate::options::{ByteCount, DataRate, PacketCount, PacketRate};
+use crate::options::{ByteCount, DataRate, PacketCount, PacketRate, PacketSize};
 
 #[derive(Debug, Default)]
 pub(super) struct RateEstimate {
@@ -110,14 +110,12 @@ impl SenderCongestionControl {
 		result
 	}
 
-	// from https://github.com/Haivision/srt/blob/580d8992c20ba4ff48d58b29fddf5fd5e7037f9d/srtcore/congctl.cpp#L166-L166
+	pub(crate) fn period(size: PacketSize) -> Duration {
+		Self::GIGABIT.period(size).unwrap_or(Duration::from_micros(1))
+	}
+
 	fn calculate_snd_period(packet_rate: PacketRate, data_rate: DataRate) -> Duration {
-		if packet_rate > PacketRate(0)
-			&& let Some(period) = Self::GIGABIT.period(data_rate / packet_rate)
-		{
-			return period;
-		}
-		Duration::from_micros(1)
+		Self::period(data_rate / packet_rate)
 	}
 }
 

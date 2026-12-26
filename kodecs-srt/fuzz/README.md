@@ -33,16 +33,20 @@ a short header and then records, each a port byte, the gap since the previous re
 units of 100µs (u16, big-endian), a length (u16, big-endian), and the datagram:
 
 - `srt_connection`: flags (bit 0 encrypts, bit 1 adapts, bit 2 receives the media, bit 3
-  refuses odd-numbered retransmissions), the initial sequence number (u32, big-endian), and
+  varies transmission limits), the initial sequence number (u32, big-endian), and
   how many payloads the connection submits before each record. A port other than 0 sends
   from a stranger's address.
 - `srt_listener`: flags (bit 0 gives the listener a passphrase, bit 1 adapts). The port's low two
   bits pick one of four peer addresses, and the next two how the driver answers a new caller:
   accept, reject, ignore, or drop.
 - `srt_caller`: flags (bit 0 gives the caller a passphrase, bit 1 adapts, bit 2 receives
-  the media, bit 3 refuses odd-numbered retransmissions). A port of 0 is the listener it
+  the media, bit 3 varies transmission limits). A port of 0 is the listener it
   dials and any other a stranger, and bit 7 fires the caller's retransmit timer before the
   datagram arrives. Once connected, the records go to its connection.
+
+When bit 3 is set, each record's gap also sets the transmission limits for that
+turn. The high byte selects the maximum datagram count and the low byte the repair
+budget in bytes. Both can be zero.
 
 Adapting rewrites what a real peer would have learned from this side: the destination
 socket id, a conclusion's SYN cookie, and for a caller, the initial sequence number its

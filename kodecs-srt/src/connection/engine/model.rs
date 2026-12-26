@@ -155,7 +155,7 @@ impl Peer {
 		loop {
 			let mut idle = true;
 			self.engine.run_timers(now);
-			while let Some(packet) = self.engine.offer_packets(now, |_| Offer::Take) {
+			while let Some(packet) = self.engine.next_packet(now) {
 				idle = false;
 				self.flight.push_back(packet);
 			}

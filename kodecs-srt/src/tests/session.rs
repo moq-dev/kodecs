@@ -170,7 +170,7 @@ fn session() -> impl Strategy<Value = Session> {
 				session.loss = 0.0;
 				session.corrupt = false;
 				session.idle_timeout = Duration::from_secs(5);
-				// A new sender paces a packet a millisecond, and drops what a burst makes late.
+				// Allow a paced backlog to drain without triggering too-late drops.
 				session.latency = Duration::from_secs(5);
 				let harmless = |op: &Op| {
 					matches!(

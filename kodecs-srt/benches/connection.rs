@@ -322,16 +322,24 @@ fn in_flight(case: InFlight) -> (End, Instant) {
 	};
 	// Long enough that nothing is too late to send.
 	let latency = Duration::from_secs(60);
-	let (mut end, _, now) = open(session, true, latency);
+	let (mut end, _, mut now) = open(session, true, latency);
 	let payloads = vec![Bytes::from_static(&[7; PAYLOAD]); case.count];
 	let mut sent = 0;
-	let mut count = |datagram: &[u8]| sent += usize::from(datagram[0] & 0x80 == 0);
-	end.turn(now, Some(Given::Payloads(payloads)), LISTENER, &mut count);
-	// A driver this late sends the rest at once, so none has waited long enough to send again, and the
-	// peer is not idle yet.
-	let now = now.saturating_add(Duration::from_millis(4_500));
-	end.turn(now, None, LISTENER, &mut count);
+	// Follow the pacer through the whole window. Even 4096 payloads at
+	// 10 µs each fit within the handshake RTT, before the first timeout.
+	let mut given = Some(Given::Payloads(payloads));
+	while sent < case.count {
+		let before = sent;
+		let wake = end.turn(now, given.take(), LISTENER, |datagram| {
+			sent += usize::from(datagram[0] & 0x80 == 0);
+		});
+		assert!(sent > before && wake > now);
+		if sent < case.count {
+			now = wake;
+		}
+	}
 	assert_eq!(sent, case.count);
+	assert_eq!(end.connection.stats(now).tx_retransmit_data, 0);
 	let now = now.saturating_add(Duration::from_micros(1));
 	let mut idle = true;
 	let wake = end.turn(now, None, LISTENER, |_| idle = false);
