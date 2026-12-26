@@ -30,7 +30,8 @@ is progressive 8-bit 4:2:0 within its level.
   (`max_num_reorder_frames` of 0, or picture order count type 2). Build it with
   `Decoder::with_config` to give the reorder depth of a stream that states none, which
   otherwise waits for its buffer to fill, and to refuse levels above `max_level`, which
-  bounds the memory pictures take. It matches every in-scope conformance stream bit for
+  bounds picture memory and each NAL unit's byte budget. Oversized NAL units fail with
+  `Error::Budget`. It matches every in-scope conformance stream bit for
   bit, decodes the base layer of an SVC or MVC stream by skipping the extensions'
   NAL units, and returns `Error::Unsupported` for unsupported tools such as
   interlacing. A damaged stream fails with another `Error`, never

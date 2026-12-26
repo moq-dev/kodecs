@@ -29,3 +29,12 @@ fn ignores_damage() {
 		assert!(!recovers(rbsp), "{rbsp:?}");
 	}
 }
+
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn number_overflow_is_ignored() {
+	let mut bytes = vec![0xff; usize::MAX / 255 + 1];
+	bytes.push(0);
+	let mut rest = bytes.as_slice();
+	assert_eq!(super::number(&mut rest), None);
+}

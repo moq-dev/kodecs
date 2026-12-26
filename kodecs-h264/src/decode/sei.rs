@@ -30,7 +30,7 @@ fn number(rest: &mut &[u8]) -> Option<usize> {
 	let run = rest.iter().take_while(|&&b| b == 0xff).count();
 	let last = *rest.get(run)?;
 	*rest = &rest[run + 1..];
-	Some(run * 255 + usize::from(last))
+	run.checked_mul(255)?.checked_add(usize::from(last))
 }
 
 #[cfg(test)]

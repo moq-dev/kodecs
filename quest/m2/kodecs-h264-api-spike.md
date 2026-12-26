@@ -53,5 +53,4 @@ Changes to build and evaluate:
 
 ## Related
 
-- [Enforce Config::max_level NAL budget from byte 0 in kodecs-h264 Decoder](/quest/m1/h264-decoder-max-level-budget.md) - lands non-breaking NAL byte-0 budget and SEI fixes first
 - [moq-dev/moq#14160](https://github.com/moq-dev/moq/issues/14160) - downstream `moq-video` `KodecsH264` `max_level` and single-picture access-unit fix

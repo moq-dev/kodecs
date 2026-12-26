@@ -16,10 +16,8 @@ use crate::syntax::{
 	SliceType, Sps, Unit, unescape, unescape_prefix,
 };
 
-/// The largest NAL unit the decoder's parser takes, in bytes, before each SPS's level bounds
-/// the units after it, and the largest extension unit it skips: the most a High profile stream
-/// can carry, level 6.2's MaxCPB of 800,000 kbit at cpbBrNalFactor 1500 (Table A-1,
-/// A.3.1).
+/// The fallback NAL unit budget for a configured level that Table A-1 lacks: level 6.2's
+/// MaxCPB of 800,000 kbit at cpbBrNalFactor 1500 (Table A-1, A.3.1).
 const MAX_NAL_BYTES: usize = 800_000 * 1500 / 8;
 
 /// How many bytes of a slice NAL unit, its header byte included, hold its PPS id: three `ue(v)`
@@ -49,7 +47,9 @@ pub struct Config {
 	/// ```
 	pub reorder: Option<u8>,
 	/// The highest level to decode, which bounds the size and number of pictures the decoder
-	/// holds. An SPS above it fails with [`Error::MaxLevel`], and so does each slice using it.
+	/// holds. It also caps each NAL unit at the level's derived byte budget. An SPS above it fails
+	/// with [`Error::MaxLevel`], and so does each slice using it, while an oversized NAL fails with
+	/// [`Error::Budget`].
 	/// Level 1b counts as between 1 and 1.1, and a `level_idc`
 	/// Table A-1 lacks as 6.2.
 	pub max_level: Level,
@@ -433,14 +433,18 @@ impl Decoder {
 
 	/// A decoder as [`new`](Self::new) makes, but following `config`.
 	pub fn with_config(config: Config) -> Self {
-		Self { config, ..Self::new() }
+		Self::with_config_and_kernels(config, Kernels::detect())
 	}
 
 	/// A decoder that has seen no parameter sets, running `kernels`.
 	pub(crate) fn with_kernels(kernels: Kernels) -> Self {
+		Self::with_config_and_kernels(Config::default(), kernels)
+	}
+
+	fn with_config_and_kernels(config: Config, kernels: Kernels) -> Self {
 		Self {
-			config: Config::default(),
-			parser: Parser::new(MAX_NAL_BYTES),
+			parser: Parser::new(max_nal_bytes_for_level(config.max_level)),
+			config,
 			kernels,
 			dpb: Dpb::new(),
 			building: None,
@@ -556,7 +560,7 @@ impl Decoder {
 			Incoming::Whole(mut raw) => {
 				let first = raw.first().or(bytes.first()).copied().unwrap_or(0);
 				let limit = if extension(first) {
-					MAX_NAL_BYTES
+					self.config_max_nal_bytes()
 				} else {
 					self.parser.max_nal_bytes()
 				};
@@ -587,7 +591,14 @@ impl Decoder {
 		// (7.4.1.2.2). Their layers' levels live in subset SPSes the parser doesn't read, so the
 		// decoder's own bound checks them instead of the base layer's level.
 		if nal.first().is_some_and(|&first| extension(first)) {
-			unescape(Nalu::new(nal, MAX_NAL_BYTES)?.payload, MAX_NAL_BYTES)?;
+			let budget = self.config_max_nal_bytes();
+			unescape(Nalu::new(nal, budget)?.payload, budget)?;
+			return Ok(());
+		}
+		if nal.first().is_some_and(|&first| NaluType::new(first) == NaluType::Sei) {
+			let budget = self.parser.max_nal_bytes();
+			let rbsp = unescape(Nalu::new(nal, budget)?.payload, budget)?;
+			self.recovery |= sei::recovers(&rbsp);
 			return Ok(());
 		}
 		match self.parser.parse(nal)? {
@@ -596,11 +607,6 @@ impl Decoder {
 			Unit::Sps(sps) => check_level(&sps, self.config.max_level),
 			// Only data partition A comes here.
 			Unit::Slice { .. } => Err(Error::Unsupported),
-			Unit::Other(NaluType::Sei) => {
-				let rbsp = unescape(Nalu::new(nal, MAX_NAL_BYTES)?.payload, MAX_NAL_BYTES)?;
-				self.recovery |= sei::recovers(&rbsp);
-				Ok(())
-			}
 			// The message's own picture never came.
 			Unit::Other(NaluType::AuDelimiter) => {
 				self.recovery = false;
@@ -608,6 +614,10 @@ impl Decoder {
 			}
 			_ => Ok(()),
 		}
+	}
+
+	fn config_max_nal_bytes(&self) -> usize {
+		max_nal_bytes_for_level(self.config.max_level)
 	}
 
 	/// Takes the next bytes of a slice.
@@ -1269,6 +1279,12 @@ fn order_of(level: Level) -> u16 {
 	}
 }
 
+/// The largest NAL unit budget for a configured level, using High's `cpbBrNalFactor` (A.3.1).
+/// A configured level Table A-1 lacks has no limit of its own, so it falls back to level 6.2's.
+fn max_nal_bytes_for_level(level: Level) -> usize {
+	Limits::new(Profile::High, false, level).map_or(MAX_NAL_BYTES, |limits| limits.max_nal_bytes)
+}
+
 /// Where the level whose limits the parser held `sps` to falls: level 1b however it is coded, and
 /// 6.2 for one Table A-1 lacks for the profile.
 fn level_order(sps: &Sps) -> u16 {
@@ -1319,6 +1335,17 @@ fn check_scope(sps: &Sps, header: &SliceHeader) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::syntax::SpsBuilder;
+
+	fn sps_nal(level: Level) -> Vec<u8> {
+		let sps = SpsBuilder::new(Profile::High, level)
+			.resolution(64, 64)
+			.build()
+			.unwrap();
+		let mut annex_b = Vec::new();
+		sps.write(3, &mut annex_b).unwrap();
+		annex_b[4..].to_vec()
+	}
 
 	fn cycle(offsets: &[i32], top_to_bottom: i32) -> PicOrderCnt {
 		PicOrderCnt::Cycle {
@@ -1363,6 +1390,51 @@ mod tests {
 			check_gap(&PicOrderCnt::Lsb { log2_max_lsb: 4 }, &after(0, i64::MAX / 2), 16, 3),
 			Ok(())
 		);
+	}
+
+	#[test]
+	fn configured_budget_applies_before_sps_and_to_extensions() {
+		let budget = max_nal_bytes_for_level(Level::L3_1);
+		assert_eq!(
+			budget,
+			Limits::new(Profile::High, false, Level::L3_1).unwrap().max_nal_bytes
+		);
+		for header in [0x06, 0x14] {
+			let mut decoder = Decoder::with_config(Config {
+				reorder: None,
+				max_level: Level::L3_1,
+			});
+			let mut nal = vec![0; budget + 1];
+			nal[0] = header;
+			assert_eq!(decoder.unit(0).finish_with(&nal), Err(Error::Budget));
+		}
+	}
+
+	#[test]
+	fn configured_budget_returns_after_corrupt_sps_eviction() {
+		let mut decoder = Decoder::with_config(Config {
+			reorder: None,
+			max_level: Level::L3_1,
+		});
+		let low = sps_nal(Level::L1);
+		decoder.unit(0).finish_with(&low).unwrap();
+		assert_eq!(decoder.parser.max_nal_bytes(), max_nal_bytes_for_level(Level::L1));
+
+		let mut corrupt = low;
+		corrupt.truncate(corrupt.len() - 1);
+		assert!(decoder.unit(0).finish_with(&corrupt).is_err());
+		assert_eq!(decoder.parser.max_nal_bytes(), max_nal_bytes_for_level(Level::L3_1));
+	}
+
+	#[test]
+	fn over_level_sps_does_not_raise_configured_budget() {
+		let mut decoder = Decoder::with_config(Config {
+			reorder: None,
+			max_level: Level::L3_1,
+		});
+		let high = sps_nal(Level::L5);
+		assert_eq!(decoder.unit(0).finish_with(&high), Err(Error::MaxLevel));
+		assert_eq!(decoder.parser.max_nal_bytes(), max_nal_bytes_for_level(Level::L3_1));
 	}
 
 	/// A stream that says it never reorders, by `max_num_reorder_frames` (Main CABAC) or picture
