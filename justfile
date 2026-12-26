@@ -198,18 +198,44 @@ lint:
 clippy *crates: fetch-builds
 	#!/usr/bin/env bash
 	set -euo pipefail
-	# None selects the default members, which leave out kodecs-h264-reference.
-	packages=("${@/#/--package=}")
-	crates=" ${*:-kodecs-h264 kodecs-h265} "
-	selected() { [[ $crates == *" $1 "* ]]; }
+	# None selects every default member, which leaves out kodecs-h264-reference.
+	crates=("$@")
+	if [ $# -eq 0 ]; then
+		for manifest in kodecs-*/Cargo.toml; do
+			crate=${manifest%/*}
+			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
+		done
+	fi
+	packages=("${crates[@]/#/--package=}")
+	crate_names=" ${crates[*]} "
+	selected() { [[ $crate_names == *" $1 "* ]]; }
 	# Elsewhere `just test` lints every target in swole test's build, which this would only repeat.
 	if command -v cygpath > /dev/null; then
 		cargo clippy "${packages[@]}" --all-targets --all-features --locked -- -D warnings
 	fi
+	# Compile the selected crates for the Windows GNU target. Linux-only FFI crates are empty there,
+	# so this catches target-gated syntax and feature regressions without needing a Windows linker.
+	if ! command -v cygpath > /dev/null; then
+		windows_packages=()
+		for crate in "${crates[@]}"; do
+			# Their build scripts need a Windows C compiler or Windows copies of their C libraries,
+			# which this target-only Rust check deliberately does not provide.
+			case "$crate" in
+				kodecs-h264-reference|kodecs-opus-harness) continue ;;
+				*) windows_packages+=(--package="$crate") ;;
+			esac
+		done
+		if [ ${#windows_packages[@]} -gt 0 ]; then
+			RUSTFLAGS="-D warnings" cargo check "${windows_packages[@]}" --target x86_64-pc-windows-gnu \
+				--lib --tests --all-features --locked
+			RUSTDOCFLAGS="-D warnings" cargo doc "${windows_packages[@]}" --target x86_64-pc-windows-gnu \
+				--no-deps --all-features --locked
+		fi
+	fi
 	# kodecs-h264's syntax alone, as kodecs-h265 takes it, which the workspace's feature
 	# unification would otherwise hide.
 	syntax=()
-	for crate in kodecs-h264 kodecs-h265; do
+	for crate in kodecs-h264 kodecs-h265 kodecs-mpegts kodecs-vaapi; do
 		if selected "$crate"; then syntax+=(--package="$crate"); fi
 	done
 	if [ ${#syntax[@]} -gt 0 ]; then
@@ -482,8 +508,15 @@ sanitize:
 		# instruments std too.
 		nix develop .#nightly --command bash -c '
 			host=$(rustc -vV | sed -n "s/^host: //p")
-			export RUSTFLAGS=-Zsanitizer=address RUSTDOCFLAGS=-Zsanitizer=address
-			exec cargo test -Zbuild-std --target "$host" --target-dir "${CARGO_TARGET_DIR:-target}/sanitize" \
+			rustflags=(-Zsanitizer=address)
+			if [[ "$host" == aarch64-* ]]; then
+				# __asan_init calls __aarch64_swp1_acq before shadow memory exists.
+				# Keep Rust atomics inline so the instrumented compiler_builtins
+				# does not supply that helper to the ASan runtime.
+				rustflags+=(-Ctarget-feature=-outline-atomics)
+			fi
+			exec env RUSTFLAGS="${rustflags[*]}" RUSTDOCFLAGS="${rustflags[*]}" cargo test -Zbuild-std \
+				--target "$host" --target-dir "${CARGO_TARGET_DIR:-target}/sanitize" \
 				--locked "$@"' sanitize "$@"
 	}
 	sanitize -p kodecs-pipewire -p kodecs-alsa --lib --tests

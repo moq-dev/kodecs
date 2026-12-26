@@ -51,7 +51,6 @@ Implementation:
 
 ## Related
 
-- [Fix macOS git, vaapi/mpegts feature leak, aarch64 sanitize, and Windows compile check](/quest/m1/dev-shell-verus-and-platforms.md) - also edits `justfile` `sanitize` and `clippy` recipes
 - [Speed up Nightly Windows and Reference decoders jobs 3x](/quest/m1/nightly-windows-and-reference-speed.md) - also edits `justfile` `test` and `reference` recipes
 - [Switch merge queue to diff-scoped runs and enable shared public task-cache reads](/quest/m1/diff-scoped-merge-queue.md) - also audits `quest.toml` `inputs` and `invalidate_all`
 - [Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget](/quest/m0/nightly-ci-reliability-and-budget.md) - also edits `.github/workflows/fuzz.yml` and `.github/workflows/nightly.yml`

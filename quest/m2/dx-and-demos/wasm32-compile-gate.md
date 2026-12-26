@@ -15,7 +15,7 @@ Decided 2026-12-25 (maintainer, `/quest-plan` — delegated):
 Implementation:
 
 1. **Add `wasm32-unknown-unknown` target in `flake.nix`**:
-   - Override `rust-toolchain` in `flake.nix:60` (preserving `rust-toolchain.toml` unchanged) to include `"wasm32-unknown-unknown"` in `targets` (merging cleanly with `"x86_64-pc-windows-gnu"` if `/quest/m1/dev-shell-verus-and-platforms.md` lands first).
+   - Override `rust-toolchain` in `flake.nix:60` (preserving `rust-toolchain.toml` unchanged) to include `"wasm32-unknown-unknown"` in `targets` alongside the existing Windows GNU target.
    - Confirm `nix develop --command rustc --print target-libdir --target wasm32-unknown-unknown` resolves cleanly and confirm host-target `mbx` builds stay cached.
 2. **Add diff-scoped `wasm32-unknown-unknown` checks in `just clippy` (`justfile:166-195`)**:
    - On shells where `wasm32-unknown-unknown` stdlib is present (i.e. Unix Nix dev shells; gracefully skipped on Windows Git Bash where `rust-toolchain.toml` stays minimal), run `cargo check --target wasm32-unknown-unknown --locked` for whichever of the WASM-clean crates `$QUEST_UNITS` selects (or all three when none are named):
@@ -34,7 +34,6 @@ Implementation:
 
 ## Related
 
-- [Fix macOS git, vaapi/mpegts feature leak, aarch64 sanitize, and Windows compile check](/quest/m1/dev-shell-verus-and-platforms.md) - also adds a cross target to `rust-toolchain` in `flake.nix` and `just clippy`
 - [Deduplicate flake.lock inputs and move release tools out of shared dev-shell](/quest/m2/dep-trim/nix-flake-and-shells.md) - sibling `flake.nix` edit
 - [Remove replaceable dependencies and trim rand, sha1, and proptest in kodecs-srt and kodecs-rtmp](/quest/m2/dep-trim/srt-and-rtmp-deps.md) - unblocks adding `kodecs-srt` and `kodecs-rtmp` to this WASM gate
 - [Drop tracing-attributes and remove thiserror from single-error crates](/quest/m2/dep-trim/proc-macros-and-thiserror.md) - makes `kodecs-h264` and `kodecs-opus` zero-dependency WASM builds

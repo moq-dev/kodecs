@@ -77,5 +77,4 @@ Implementation:
 
 ## Related
 
-- [Fix macOS git, vaapi/mpegts feature leak, aarch64 sanitize, and Windows compile check](/quest/m1/dev-shell-verus-and-platforms.md) - also checks `nix-cache.yml` / `quest.toml` dev-shell publishing
 - [kixel-ai/quest#2582](https://github.com/kixel-ai/quest/pull/2582) - ships the reusable `nix-cache-publish.yml` workflow and Worker `job_workflow_ref` trust rule

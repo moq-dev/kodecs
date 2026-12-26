@@ -31,7 +31,3 @@ Implementation:
 ## Hosts
 
 - linux - evaluate Linux devShells, `nix.kixel.quest` substitution, and `just semver`
-
-## Related
-
-- [Fix macOS git, vaapi/mpegts feature leak, aarch64 sanitize, and Windows compile check](/quest/m1/dev-shell-verus-and-platforms.md) - also edits `flake.nix` `dev-shell`

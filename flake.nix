@@ -59,7 +59,9 @@
           overlays = [ (import rust-overlay) ];
         };
 
-        rust-toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+        rust-toolchain = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
+          targets = [ "x86_64-pc-windows-gnu" ];
+        };
         quest-cli = quest.packages.${system}.default;
         swole-cli = swole.packages.${system}.default;
 
@@ -100,6 +102,7 @@
           pkgs.mkShell {
             packages = [
               rust-toolchain
+              pkgs.git
               pkgs.just
               pkgs.cargo-shear
               pkgs.cargo-sort
