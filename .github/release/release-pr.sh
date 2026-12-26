@@ -23,25 +23,18 @@ if [[ -n $pr_number && $pr_number == "$branch" ]]; then
 fi
 if [[ -n $pr_number ]]; then
     git fetch origin "$branch"
-    git checkout -B "$branch" "origin/$branch"
-    # Make the planned main commit a real parent so the PR keeps the correct
-    # merge base, while resolving the refresh tree to exactly that commit.
-    merge_status=0
-    git merge --no-ff --no-commit --no-edit "$GITHUB_SHA" || merge_status=$?
-    if ((merge_status != 0)); then
-        # The old bump can overlap main's changelog or lockfile. Keep the merge
-        # parents, resolve the refresh tree to GITHUB_SHA, and commit that merge.
-        git read-tree -u "$GITHUB_SHA"
+    old_tip=$(git rev-parse "origin/$branch^{commit}")
+    git config user.name 'moq-bot'
+    git config user.email 'moq-bot@users.noreply.github.com'
+    if [[ $old_tip == "$GITHUB_SHA" ]]; then
+        refresh=$GITHUB_SHA
+    else
+        # Build a merge commit directly. Its first parent keeps the push
+        # fast-forwardable and its second parent gives the PR the planned main
+        # commit as its merge base, with exactly that tree for the new patch.
+        refresh=$(git commit-tree "$GITHUB_SHA^{tree}" -p "$old_tip" -p "$GITHUB_SHA" -m 'chore: refresh release branch')
     fi
-    if git rev-parse --verify -q MERGE_HEAD >/dev/null; then
-        git add -A
-        git config user.name 'moq-bot'
-        git config user.email 'moq-bot@users.noreply.github.com'
-        git commit -m 'chore: refresh release branch'
-    elif ((merge_status != 0)); then
-        echo 'could not refresh the release branch merge' >&2
-        exit "$merge_status"
-    fi
+    git checkout -B "$branch" "$refresh"
 else
     branch="release-plz-$(date -u +%Y%m%d%H%M%S)"
     git checkout -B "$branch" "$GITHUB_SHA"
