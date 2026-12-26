@@ -1,6 +1,7 @@
 self-hosted-runner:
   labels:
     - public
+    - public-linux-arm64
     - public-async
     - public-nvidia
     - public-vaapi

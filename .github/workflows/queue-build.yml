@@ -52,9 +52,9 @@ jobs:
       github.repository == 'moq-dev/kodecs' &&
       github.event_name == 'push' && !github.event.deleted &&
       github.ref == 'refs/heads/quest-queue/main/candidate'
-    # Labels alone, as moq's queue names its runners: with `group: public` the
+    # Labels alone, as moq's queue names its runners: with `group: public-linux-arm64` the
     # job never reached the group's idle runners.
-    runs-on: [self-hosted, public]
+    runs-on: [self-hosted, public-linux-arm64]
     # Backstop a hang below the queue's 90-minute response window, so the
     # failed build drops the candidate before it expires.
     timeout-minutes: 60
