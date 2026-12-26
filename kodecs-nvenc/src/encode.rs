@@ -209,7 +209,6 @@ impl Encoder {
 		})?;
 		let io_stream = cuda::Stream::new(&device)
 			.map_err(|error| Error::Invalid(format!("creating the NVENC CUDA stream: {error}")))?;
-		session.set_io_cuda_streams(io_stream.raw())?;
 		let depth = config.queue_depth.get();
 		let mut outputs = Vec::with_capacity(depth);
 		for _ in 0..depth {
