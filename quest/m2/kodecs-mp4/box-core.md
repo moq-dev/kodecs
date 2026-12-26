@@ -56,7 +56,7 @@ v0.18.0 safety, API, and DX audit):
 Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
 
 - ✅ Write `kodecs-mp4` in native Rattle via `snek` (gated on
-  [kodecs-h265 graduation](/quest/m2/kodecs-h265-rattle.md) for the shared
+  kodecs-h265 graduation for the shared
   `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs`
   materialization), reconciling and graduating the pure non-MoQ ISOBMFF/fMP4
   modules from `kixel-ai/rattle2` (`moq_mux_core`'s `fmp4.rt`, `edit.rt`,
@@ -199,10 +199,6 @@ Implementation:
 
 - linux - `just ci` and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
-
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes the shared `snek` toolchain, R2 MIR fetch/upload, and offline crates.io `.rs` materialization in `flake.nix`, `justfile`, `quest.toml`, and workflows
 
 ## Related
 

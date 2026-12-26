@@ -355,7 +355,7 @@ fn conforming(decoded: &[Decoded], sequence: usize) -> bool {
 #[test]
 #[cfg_attr(miri, ignore = "replays hundreds of thousands of histories through safe code")]
 fn history() {
-	let mut sps = Sps::default();
+	let mut sps = crate::codec::h265::test_sets().0;
 	sps.max_dec_pic_buffering_minus1[0] = (MAX_NUM_PICS - 1) as u8;
 	sps.max_num_reorder_pics[0] = MAX_NUM_REORDER;
 	if let Err(err) = klaw::history(Model { sps })

@@ -8,3 +8,6 @@ result
 
 # Core dumps from crashed tests
 vgcore.*
+
+# Only release archives contain the translated Rust.
+/rattle/*/src/generated/

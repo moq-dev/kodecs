@@ -68,10 +68,6 @@ claim time — e.g. `range + framing + comb`, `SILK`, `CELT`, `encoder/multistre
 - linux - `just ci`, `kodecs-opus-harness`, and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes shared `snek`, R2 MIR, and offline crates.io `.rs` materialization
-
 ## Related
 
 - [Build static browser/WASM interactive demo suite for H.264, H.265, and Opus](/quest/m2/dx-and-demos/wasm-browser-demo.md) - gated on this port

@@ -18,7 +18,7 @@ Decided 2026-12-25 (`/quest-import` triage of
 - ✅ Fix it in its own quest after graduation, so the handwritten parser keeps
   zero drift against `rattle2` (which tracks `sps.rs` by hash) until the swap
   (rejected: closing #559 from
-  [the graduation quest](/quest/m2/kodecs-h265-rattle.md), which would leave it
+  the graduation quest, which would leave it
   unfixed; fixing the handwritten parser now, which breaks the freeze; leaving
   #559 as a "file later" note, which nothing owns).
 
@@ -43,10 +43,6 @@ computed (`kodecs-h265/src/sps.rs:642-643` and `:579-580`; the port at
 
 - linux - `just ci`, `just reference`, and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
-
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - freezes handwritten kodecs-h265 at zero drift until native Rattle graduation lands
 
 ## Closes
 

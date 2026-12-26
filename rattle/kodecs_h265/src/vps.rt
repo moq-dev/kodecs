@@ -1,0 +1,250 @@
+//! Video parameter sets.
+
+use rbsp::bits::BitReader;
+use crate::error::{ensure, ParseError};
+use crate::hrd::{Common, Hrd};
+use crate::nal::{self, Nalu};
+use crate::ptl::{ProfileTierLevel, MAX_SUB_LAYERS};
+
+/// How many pictures each sub-layer keeps, reorders, and has wait.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Ordering {
+    pub(crate) max_dec_pic_buffering_minus1: [u8; 7],
+    pub(crate) max_num_reorder: [u8; 7],
+    pub(crate) max_latency_increase_plus1: [u32; 7],
+    ghost few: { specs.Upto15 max_dec_pic_buffering_minus1 },
+}
+
+impl Ordering {
+    pub(crate) fn read(
+        r: &mut BitReader<'_>,
+        highest: usize,
+        present: bool,
+        buffering: &'static str,
+        reorder: &'static str,
+    ) -> Result<Ordering, ParseError>
+        requires { highest < 7 }
+    {
+        let mut it = Ordering {
+            max_dec_pic_buffering_minus1: [0; 7],
+            max_num_reorder: [0; 7],
+            max_latency_increase_plus1: [0; 7],
+        };
+        let first = if present { 0 } else { highest };
+        'sub_layers: for i in first..highest + 1 {
+            let max_pics = r.upto8(15)?;
+            it.max_dec_pic_buffering_minus1[i] = max_pics;
+            it.max_num_reorder[i] = r.upto8(max_pics)?;
+            it.max_latency_increase_plus1[i] = r.upto(0xffff_fffe)?;
+            // None needs less than the one below it.
+            if i > first {
+                ensure(max_pics >= it.max_dec_pic_buffering_minus1[i - 1], buffering)?;
+                ensure(it.max_num_reorder[i] >= it.max_num_reorder[i - 1], reorder)?;
+            }
+        }
+        'inferred: for i in 0..first {
+            let max_pics = it.max_dec_pic_buffering_minus1[highest];
+            it.max_dec_pic_buffering_minus1[i] = max_pics;
+            it.max_num_reorder[i] = it.max_num_reorder[highest];
+            it.max_latency_increase_plus1[i] = it.max_latency_increase_plus1[highest];
+        }
+        Ok(it)
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Timing {
+    units_in_tick: u32,
+    scale: u32,
+    poc_proportional: bool,
+    ticks_poc_diff_one_minus1: u32,
+}
+
+/// The HRDs of a VPS, by their place.
+#[derive(Drop)]
+struct Hrds {
+    layer_sets: Vec<u16>,
+    common_present: Vec<bool>,
+    parameters: Vec<Hrd>,
+    ghost shape: { (length layer_sets ≡ length parameters) × (length common_present ≡ length parameters) },
+    ghost few: { length parameters ≤ 1024 },
+    ghost within: { specs.HrdsWithin parameters },
+}
+
+/// A video parameter set (7.3.2.1).
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Vps {
+    /// `vps_video_parameter_set_id`, up to 15.
+    pub video_parameter_set_id: u8,
+    /// `vps_base_layer_internal_flag`.
+    pub base_layer_internal_flag: bool,
+    /// `vps_base_layer_available_flag`.
+    pub base_layer_available_flag: bool,
+    /// `vps_max_layers_minus1`, up to 63.
+    pub max_layers_minus1: u8,
+    /// `vps_max_sub_layers_minus1`, up to 6.
+    pub max_sub_layers_minus1: u8,
+    /// `vps_temporal_id_nesting_flag`.
+    pub temporal_id_nesting_flag: bool,
+    /// `profile_tier_level`.
+    pub profile_tier_level: ProfileTierLevel,
+    /// `vps_sub_layer_ordering_info_present_flag`.
+    pub sub_layer_ordering_info_present_flag: bool,
+    /// `vps_max_dec_pic_buffering_minus1`, by sub-layer, each up to 15.
+    pub max_dec_pic_buffering_minus1: [u8; 7],
+    /// `vps_max_num_reorder_pics`, by sub-layer.
+    pub max_num_reorder_pics: [u8; 7],
+    /// `vps_max_latency_increase_plus1`, by sub-layer.
+    pub max_latency_increase_plus1: [u32; 7],
+    /// `vps_max_layer_id`, up to 62.
+    pub max_layer_id: u8,
+    /// `vps_num_layer_sets_minus1`, up to 1023.
+    pub num_layer_sets_minus1: u16,
+    /// `vps_timing_info_present_flag`.
+    pub timing_info_present_flag: bool,
+    /// `vps_num_units_in_tick`, or 0 without timing.
+    pub num_units_in_tick: u32,
+    /// `vps_time_scale`, or 0 without timing.
+    pub time_scale: u32,
+    /// `vps_poc_proportional_to_timing_flag`.
+    pub poc_proportional_to_timing_flag: bool,
+    /// `vps_num_ticks_poc_diff_one_minus1`.
+    pub num_ticks_poc_diff_one_minus1: u32,
+    /// `hrd_layer_set_idx` of each HRD.
+    pub hrd_layer_set_idx: Vec<u16>,
+    /// `cprms_present_flag`: whether each HRD has its own common part, and not that of the one before it.
+    pub cprms_present_flag: Vec<bool>,
+    /// `hrd_parameters`, as many as layer sets above.
+    pub hrd_parameters: Vec<Hrd>,
+    /// `vps_extension_flag`.
+    pub extension_flag: bool,
+}
+
+impl Vps {
+    /// Reads a whole NAL unit.
+    pub fn parse(nalu: &Nalu<'_>) -> Result<Vps, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.VpsWithin it }
+    {
+        nalu.expect(nal::VPS)?;
+        ensure(nalu.layer() == 0, "nuh_layer_id")?;
+        ensure(nalu.temporal_id() == 0, "nuh_temporal_id_plus1")?;
+        let payload = nal::unescape_all(nalu.payload())?;
+        let mut r = BitReader::new(&payload)?;
+        let vps = Vps::read(&mut r)?;
+        if vps.extension_flag { r.finish_extension()? } else { r.finish()? }
+        Ok(vps)
+    }
+
+    fn read(r: &mut BitReader<'_>) -> Result<Vps, ParseError>
+        ensures within { (it : _) → result ≡ Ok it → specs.VpsWithin it }
+    {
+        let id = r.bits8(4)?;
+        let base_layer_internal = r.flag()?;
+        let base_layer_available = r.flag()?;
+        let max_layers_minus1 = r.bits8(6)?;
+        let max_sub_layers_minus1 = r.bits8(3)?;
+        let temporal_id_nesting = r.flag()?;
+        ensure((max_sub_layers_minus1 as usize) < MAX_SUB_LAYERS, "vps_max_sub_layers_minus1")?;
+        ensure(max_sub_layers_minus1 > 0 || temporal_id_nesting, "vps_temporal_id_nesting_flag")?;
+        // Reserved, and ignored.
+        r.skip(16)?;
+        let ptl = ProfileTierLevel::read(r, max_sub_layers_minus1)?;
+        let ordering_present = r.flag()?;
+        let ordering = Ordering::read(
+            r,
+            max_sub_layers_minus1 as usize,
+            ordering_present,
+            "vps_max_dec_pic_buffering_minus1",
+            "vps_max_num_reorder_pics",
+        )?;
+        let max_layer_id = r.bits8(6)?;
+        ensure(max_layer_id < 63, "vps_max_layer_id")?;
+        let num_layer_sets_minus1 = r.upto16(1023)?;
+        // Which layers each set has.
+        r.skip(num_layer_sets_minus1 as u32 * (max_layer_id as u32 + 1))?;
+        let timing_present = r.flag()?;
+        let timing = if timing_present { Timing::read(r)? } else { Timing::absent() };
+        let hrds = if timing_present {
+            Hrds::read(r, max_sub_layers_minus1, num_layer_sets_minus1, base_layer_internal)?
+        } else {
+            Hrds::none()
+        };
+        let extension_flag = r.flag()?;
+        Ok(Vps {
+            video_parameter_set_id: id,
+            base_layer_internal_flag: base_layer_internal,
+            base_layer_available_flag: base_layer_available,
+            max_layers_minus1,
+            max_sub_layers_minus1,
+            temporal_id_nesting_flag: temporal_id_nesting,
+            profile_tier_level: ptl,
+            sub_layer_ordering_info_present_flag: ordering_present,
+            max_dec_pic_buffering_minus1: ordering.max_dec_pic_buffering_minus1,
+            max_num_reorder_pics: ordering.max_num_reorder,
+            max_latency_increase_plus1: ordering.max_latency_increase_plus1,
+            max_layer_id,
+            num_layer_sets_minus1,
+            timing_info_present_flag: timing_present,
+            num_units_in_tick: timing.units_in_tick,
+            time_scale: timing.scale,
+            poc_proportional_to_timing_flag: timing.poc_proportional,
+            num_ticks_poc_diff_one_minus1: timing.ticks_poc_diff_one_minus1,
+            hrd_layer_set_idx: hrds.layer_sets,
+            cprms_present_flag: hrds.common_present,
+            hrd_parameters: hrds.parameters,
+            extension_flag,
+        })
+    }
+}
+
+impl Timing {
+    fn absent() -> Timing {
+        Timing { units_in_tick: 0, scale: 0, poc_proportional: false, ticks_poc_diff_one_minus1: 0 }
+    }
+
+    fn read(r: &mut BitReader<'_>) -> Result<Timing, ParseError> {
+        let units_in_tick = r.bits(32)?;
+        ensure(units_in_tick > 0, "vps_num_units_in_tick")?;
+        let scale = r.bits(32)?;
+        ensure(scale > 0, "vps_time_scale")?;
+        let poc_proportional = r.flag()?;
+        let ticks_poc_diff_one_minus1 = if poc_proportional { r.upto(0xffff_fffe)? } else { 0 };
+        Ok(Timing { units_in_tick, scale, poc_proportional, ticks_poc_diff_one_minus1 })
+    }
+}
+
+impl Hrds {
+    fn none() -> Hrds
+        ensures { (result.layer_sets ≡ []) × (result.common_present ≡ []) × (result.parameters ≡ []) }
+    {
+        Hrds { layer_sets: Vec::new(), common_present: Vec::new(), parameters: Vec::new() }
+    }
+
+    fn read(
+        r: &mut BitReader<'_>,
+        max_sub_layers_minus1: u8,
+        num_layer_sets_minus1: u16,
+        base_layer_internal: bool,
+    ) -> Result<Hrds, ParseError>
+        requires { num_layer_sets_minus1 ≤ 1023 }
+    {
+        let count = r.upto16(num_layer_sets_minus1 + 1)?;
+        // Layer set 0 is the base layer.
+        let first = if base_layer_internal { 0 } else { 1 };
+        let mut layer_sets = Vec::new();
+        let mut common_present = Vec::new();
+        let mut parameters = Vec::new();
+        let mut last: Option<Common> = None;
+        'hrds: for i in 0..count {
+            layer_sets.push(r.between(first, num_layer_sets_minus1 as u32)? as u16);
+            let (common, present) = match last {
+                Some(common) => if r.flag()? { (Common::read(r)?, true) } else { (common, false) },
+                None => (Common::read(r)?, true),
+            };
+            last = Some(common);
+            common_present.push(present);
+            parameters.push(Hrd::read(r, common, max_sub_layers_minus1, true)?);
+        }
+        Ok(Hrds { layer_sets, common_present, parameters })
+    }
+}

@@ -8,7 +8,7 @@
   - `Encoder::encode` appends Annex B. Clear the buffer per frame. Use `split_annex_b` on complete input, then give `Decoder::unit` one raw NAL without its start code. Push pieces through the handle and finish it.
   - Drain `next_picture()` as you go and after `flush()`, even on `Err(Error::Incomplete)`. If the VUI omits reorder depth, use `decode::Config::reorder = Some(0)` only for known output-order streams.
   - Decoded `PlaneRef.data` spans `(height - 1) * stride + width` bytes. Copy only the visible width per row.
-- [kodecs-h265](kodecs-h265/README.md) — HEVC syntax. Pass a `Cursor<&[u8]>` to `Nalu::next`. Dispatch manually to `Parser`'s `parse_vps`, `parse_sps`, `parse_pps` or `parse_slice_header`.
+- [kodecs-h265](rattle/kodecs_h265/README.md) — HEVC syntax. Create `Units` from an Annex-B byte slice and call `next(max_bytes)`. Dispatch valid NAL units to `Parser`'s `parse_vps`, `parse_sps`, `parse_pps` or `parse_slice`.
 - [kodecs-opus](kodecs-opus/README.md) — [Stereo example with packet loss](kodecs-opus/examples/roundtrip.rs). Use `Mapping::family0(channels)?` for mono/stereo decode. Encode with the channel count and an application.
   - Slice interleaved PCM to `samples * channels`. For PLC pass `&[]` with exactly the missing output length (up to 120 ms). A single-stream packet covers `samples_per_frame * frame_sizes.len()` samples per channel.
   - Trim `lookahead()?` once per recording. Gain is Q7.8 dB (256 = +1 dB). Received audio is soft-clipped for `decode` (i16), unclipped for `decode_float` (f32).

@@ -1,0 +1,175 @@
+//! NAL units, and the Annex B streams that they come in.
+
+use crate::error::{ensure, ParseError};
+use rbsp::annex_b::{self, trim};
+use rbsp::escape::unescape;
+
+pub const VPS: u8 = 32;
+pub const SPS: u8 = 33;
+pub const PPS: u8 = 34;
+const END_OF_SEQUENCE: u8 = 36;
+const END_OF_BITSTREAM: u8 = 37;
+
+/// A unit without its start code and without zeros after it.
+#[derive(Clone, Copy, Drop)]
+pub struct Nalu<'a> {
+    kind: u8,
+    layer: u8,
+    temporal_id: u8,
+    data: &'a [u8],
+    ghost header: { 2 ≤ length data.now },
+}
+
+impl<'a> Nalu<'a> {
+    pub fn new(nal: &'a [u8], max_bytes: usize) -> Result<Nalu<'a>, ParseError> {
+        if nal.len() > max_bytes {
+            return Err(ParseError::Budget);
+        }
+        let data = trim(nal);
+        let (first, second) = match data {
+            &[first, second, ..] => (first, second),
+            _ => return Err(ParseError::Eof),
+        };
+        ensure(first < 128, "forbidden_zero_bit")?;
+        ensure(second % 8 != 0, "nuh_temporal_id_plus1")?;
+        let kind = first / 2;
+        // These have only a header.
+        let data = if kind == END_OF_SEQUENCE || kind == END_OF_BITSTREAM { &data[..2] } else { data };
+        Ok(Nalu { kind, layer: first % 2 * 32 + second / 8, temporal_id: second % 8 - 1, data })
+    }
+
+    /// `nal_unit_type`, which is below 64.
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    pub fn layer(&self) -> u8 {
+        self.layer
+    }
+
+    pub fn temporal_id(&self) -> u8 {
+        self.temporal_id
+    }
+
+    /// With its header.
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    pub fn payload(&self) -> &'a [u8] {
+        self.data.split_at(2).1
+    }
+
+    /// A picture where a decoder can start.
+    pub fn is_irap(&self) -> bool {
+        16 <= self.kind && self.kind <= 23
+    }
+
+    pub fn is_idr(&self) -> bool {
+        self.kind == 19 || self.kind == 20
+    }
+
+    /// A slice of a type that isn't reserved.
+    pub fn is_slice(&self) -> bool {
+        self.kind <= 9 || 16 <= self.kind && self.kind <= 21
+    }
+
+    pub fn expect(&self, kind: u8) -> Result<(), ParseError> {
+        if self.kind == kind { Ok(()) } else { Err(ParseError::NalType(self.kind)) }
+    }
+}
+
+/// The units of an Annex B stream.
+#[derive(Clone, Copy, Drop)]
+pub struct Units<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Units<'a> {
+    pub fn new(stream: &'a [u8]) -> Units<'a> {
+        Units { rest: stream }
+    }
+
+    /// How many bytes are left, of which each unit has 3 or more.
+    pub fn left(&self) -> usize
+        ensures { result ≡ length self.now.rest.now }
+    {
+        self.rest.len()
+    }
+
+    /// The next unit whose header is valid, or `None` at the end. A unit of more than `max_bytes` ends the stream with an
+    /// error.
+    pub fn next(&mut self, max_bytes: usize) -> Result<Option<Nalu<'a>>, ParseError>
+        ensures shorter {
+            (nalu : _) → result ≡ Ok (Some nalu) → length self.new.rest.now < length self.old.rest.now
+        }
+    {
+        'units: loop {
+            let bytes = self.rest;
+            self.rest = &[];
+            let Some((unit, rest)) = annex_b::split(bytes, max_bytes)? else { return Ok(None) };
+            self.rest = rest;
+            if let Ok(nalu) = Nalu::new(unit, max_bytes) {
+                return Ok(Some(nalu));
+            }
+        }
+    }
+}
+
+/// The payload of a unit that has to be right to its end.
+pub fn unescape_all(payload: &[u8]) -> Result<Vec<u8>, ParseError> {
+    let (out, valid) = unescape(payload);
+    ensure(valid, "emulation_prevention_three_byte")?;
+    Ok(out)
+}
+
+/// How many escapes come before byte `offset` of the unescaped payload.
+pub fn escapes_before(payload: &[u8], offset: u32) -> u32 {
+    let mut zeros: u32 = 0;
+    let mut read: u32 = 0;
+    let mut escapes: u32 = 0;
+    let mut i = 0;
+    'bytes: while i < payload.len() {
+        let byte = payload[i];
+        if zeros == 2 && byte == 3 {
+            zeros = 0;
+            escapes += 1;
+        } else {
+            if read == offset {
+                break;
+            }
+            read += 1;
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+        }
+        i += 1;
+    }
+    escapes
+}
+
+/// Whether a bit is set in what `payload` unescapes to from byte `limit` on, up to the first place that is wrong. It copies
+/// nothing. All before `limit` has to be right. With `skip`, the first bit doesn't count.
+pub fn data_follows(payload: &[u8], limit: usize, skip: bool) -> bool {
+    let mut counted: u8 = if skip { 0x7f } else { 0xff };
+    let mut zeros: u32 = 0;
+    // An escape and the zeros before it take 3 bytes.
+    let mut i = limit.saturating_sub(3);
+    'bytes: while i < payload.len() {
+        let byte = payload[i];
+        if zeros == 2 && byte <= 3 {
+            if byte != 3 || payload.len() - i > 1 && payload[i + 1] > 3 {
+                return false;
+            }
+            zeros = 0;
+        } else {
+            if i >= limit {
+                if byte & counted != 0 {
+                    return true;
+                }
+                counted = 0xff;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+        }
+        i += 1;
+    }
+    false
+}

@@ -16,26 +16,28 @@ fuzz *args:
 	shift
 
 	shopt -s nullglob
-	shims=(./*/fuzz/fuzz_targets/"$target".rs)
+	shims=(./*/fuzz/fuzz_targets/"$target".rs ./rattle/*/fuzz/fuzz_targets/"$target".rs)
 	shopt -u nullglob
 	if [[ ${#shims[@]} -ne 1 ]]; then
 		echo "expected one fuzz target named $target, found ${#shims[@]}: ${shims[*]}" >&2
 		exit 1
 	fi
-	crate=$(basename "$(dirname "$(dirname "$(dirname "${shims[0]}")")")")
-	dir=$crate/fuzz
+	crate_root=$(dirname "$(dirname "$(dirname "${shims[0]}")")")
+	crate=$(basename "$crate_root")
+	package=${crate//_/-}
+	dir=$crate_root/fuzz
 
-	if [[ $crate == kodecs-opus-harness ]]; then
+	if [[ $package == kodecs-opus-harness ]]; then
 		just fetch-builds
 	fi
 
-	if [[ "$action" == run && -f $crate/examples/fuzz-seeds.rs ]]; then
+	if [[ "$action" == run && -f $crate_root/examples/fuzz-seeds.rs ]]; then
 		# Regenerate the seeds, so the corpus follows the code rather than a stale run.
 		# On Unix, run under .#fuzz so callers like fuzz.yml need only .#just, not stable .#ci.
 		if command -v cygpath > /dev/null; then
-			cargo run --locked -q -p "$crate" --features fuzz --example fuzz-seeds -- "$dir"/seeds
+			cargo run --locked -q -p "$package" --features fuzz --example fuzz-seeds -- "$dir"/seeds
 		else
-			nix develop .#fuzz --command cargo run --locked -q -p "$crate" --features fuzz --example fuzz-seeds -- "$dir"/seeds
+			nix develop .#fuzz --command cargo run --locked -q -p "$package" --features fuzz --example fuzz-seeds -- "$dir"/seeds
 		fi
 	fi
 	mkdir -p "$dir"/corpus/"$target"
@@ -77,7 +79,7 @@ fuzz *args:
 		corpora+=("$dir"/seeds/"$target")
 	fi
 	# A crate's checked-in test streams seed it too, so a cold cache starts from valid input.
-	if [[ "$action" == run && -d $crate/tests/data ]]; then
-		corpora+=("$crate"/tests/data)
+	if [[ "$action" == run && -d $crate_root/tests/data ]]; then
+		corpora+=("$crate_root"/tests/data)
 	fi
 	exec "${fuzz_command[@]}" "$action" --fuzz-dir "$dir" "$target" "${corpora[@]}" "$@"

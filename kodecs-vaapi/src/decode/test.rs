@@ -37,7 +37,7 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 	use crate::mock::{Mock, State};
 
 	let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-		.join("../kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+		.join("../rattle/kodecs_h265/tests/data/main_64x64_bframes_10f.h265");
 	let stream = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
 	// The parameter sets and the IDR picture, an end of sequence that bumps it out of the DPB,
 	// then a truncated SPS that fails to parse.

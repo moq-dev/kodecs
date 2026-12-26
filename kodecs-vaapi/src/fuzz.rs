@@ -320,11 +320,19 @@ const STREAMS: &[(&str, &str, usize)] = &[
 	("vaapi_h264", "kodecs-h264/tests/data/seq_64x64_pattern_5f.h264", 5),
 	(
 		"vaapi_h265",
-		"kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265",
+		"rattle/kodecs_h265/tests/data/main_200x130_wpp_slices_5f.h265",
 		5,
 	),
-	("vaapi_h265", "kodecs-h265/tests/data/main_64x64_bframes_10f.h265", 10),
-	("vaapi_h265", "kodecs-h265/tests/data/main_64x64_weightp_8f.h265", 8),
+	(
+		"vaapi_h265",
+		"rattle/kodecs_h265/tests/data/main_64x64_bframes_10f.h265",
+		10,
+	),
+	(
+		"vaapi_h265",
+		"rattle/kodecs_h265/tests/data/main_64x64_weightp_8f.h265",
+		8,
+	),
 ];
 
 /// The modes each stream is seeded in: per picture downloaded, whole and copied, per NAL unit

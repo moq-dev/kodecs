@@ -1,0 +1,46 @@
+//! The bytes that keep start codes out of a unit.
+
+/// The payload without those bytes, up to the first place that is wrong, and whether there is none.
+pub fn unescape(payload: &[u8]) -> (Vec<u8>, bool)
+    ensures { length result.0 ≤ length payload.now }
+{
+    let mut out = Vec::with_capacity(payload.len());
+    // Where what isn't copied yet starts.
+    let mut from = 0;
+    let mut at = 0;
+    'bytes: while payload.len() - at > 2 {
+        let third = payload[at + 2];
+        if third > 3 {
+            // Neither this byte nor the two before it start two zeros and a byte of 3 or less.
+            at += 3;
+        } else if payload[at] != 0 || payload[at + 1] != 0 {
+            at += 1;
+        } else {
+            out.extend_from_slice(&payload[from..at + 2]);
+            if third != 3 || payload.len() - at > 3 && payload[at + 3] > 3 {
+                return (out, false);
+            }
+            at += 3;
+            from = at;
+        }
+    }
+    out.extend_from_slice(&payload[from..]);
+    (out, true)
+}
+
+/// Appends a payload with those bytes.
+pub fn escape(payload: &[u8], out: &mut Vec<u8>) {
+    let mut zeros: u32 = 0;
+    'bytes: for byte in payload {
+        if zeros == 2 && *byte <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        out.push(*byte);
+        zeros = if *byte != 0 { 0 } else if zeros < 2 { zeros + 1 } else { 2 };
+    }
+    // Zeros at the end would count as padding.
+    if zeros == 2 {
+        out.push(3);
+    }
+}

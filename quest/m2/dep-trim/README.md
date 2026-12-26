@@ -4,7 +4,7 @@
 
 Cut compile time, lockfile duplication (eradicating `rustix`, `windows-sys v0.61`, 4 duplicate RustCrypto major-version families, and all 3 non-`rind` `syn v2` paths), proc-macro drag, and Nix dev-shell bloat across `kodecs`'s Rust and Nix dependencies—preserving public APIs, wire formats, MSRV 1.91, and runtime behavior.
 
-Non-goals: breaking public API changes (`kodecs-nvenc`'s `cudarc` stays because `moq-dev/moq`'s `moq-video` shares `CudaContext` with its PTX kernels and Vulkan interop; `kodecs-vaapi`'s `anyhow` removal stays separate breaking work), replacing SRT's RustCrypto primitives, or duplicating tracked quests (`#539` in `/quest/m2/kodecs-h265-rattle.md`).
+Non-goals: breaking public API changes (`kodecs-nvenc`'s `cudarc` stays because `moq-dev/moq`'s `moq-video` shares `CudaContext` with its PTX kernels and Vulkan interop; `kodecs-vaapi`'s `anyhow` removal stays separate breaking work), replacing SRT's RustCrypto primitives, or duplicating tracked quests (`#539` in `the native Rattle H.265 graduation`).
 
 ## Plan
 

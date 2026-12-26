@@ -9,6 +9,7 @@ on:
       - nix/**
       - rust-toolchain.toml
       - quest.toml
+      - snek.toml
       - .github/workflows/nix-cache.yml
   schedule:
     # Refresh reused paths weekly (well inside nix.kixel.quest's 30-day CI expiry after the
@@ -44,5 +45,7 @@ jobs:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = auto
+      - name: Check the pinned Rattle CLI
+        run: nix develop .#ci --command snek --version
       - name: Publish Linux dev shells
         run: exec nix run .#quest -- cache push

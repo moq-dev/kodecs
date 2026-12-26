@@ -1,0 +1,104 @@
+-- What the lanes of three comparisons say of the places that they test.
+from RattleGenerated.Prelude use ThisTarget
+mod Codes ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Simd use earlier_are_unset, first_is_set, get_or-zip_with, leading_unset-lt, none_set
+from Rattle.core.specs.Numbers.Simd use any, both, leading_unset
+from Rattle.rbsp.crate.needs use start_code-find-blocks-preserved-goal, start_code-find-returns-in-Some-goal
+from Rattle.rbsp.specs use IsCode, IsFirstCode, NoneBefore
+from native.Bool use eqb
+from native.List use
+    drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-drop, get_or-replicate, get_or-take, length, length-drop,
+    length-replicate, length-take, length-zip_with, replicate, take
+from std.Bool use Bool, false, true
+from std.List use List, zip_with
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use subst, ◌∙◌, ◌≡◌
+
+abbrev block : List ℕ → ℕ → List ℕ
+block bytes start = take 32 (drop start bytes)
+
+abbrev same : List ℕ → (start value : ℕ) → List Bool
+same bytes start value = zip_with eqb (block bytes start) (replicate 32 value)
+
+abbrev codes : List ℕ → ℕ → List Bool
+codes bytes at = zip_with both (zip_with both (same bytes at 0) (same bytes (at + 1) 0)) (same bytes (at + 2) 1)
+
+side : (i at : ℕ) → (i < at) ⊎ (at ≤ i)
+side zero zero = inr omega
+side zero (suc _) = inl omega
+side (suc i) zero = inr omega
+side (suc i) (suc at) = elim (side i at) [ inl early ↦ inl (omega only early) | inr late ↦ inr (omega only late) ]
+
+mod _ (bytes : List ℕ) where
+  length-same : (start value : ℕ) → start + 32 ≤ length bytes → length (same bytes start value) ≡ 32
+  length-same start value fits =
+      grind_qf only (length-zip_with eqb (block bytes start) (replicate 32 value), length-replicate 32 value,
+        length-take 32 (drop start bytes), length-drop start bytes, fits)
+
+  same-lane : (start value k : ℕ) → start + 32 ≤ length bytes → k < 32
+      → get_or (same bytes start value) k false ≡ eqb (get_or bytes (start + k) 0) value
+  same-lane start value k fits below =
+      let sized : length (block bytes start) ≡ 32 =
+        grind_qf only (length-take 32 (drop start bytes), length-drop start bytes, fits) in
+      get_or-zip_with eqb (block bytes start) (replicate 32 value) k 0 value false (omega only (sized, below))
+        (omega only (length-replicate 32 value, below))
+      ∙ grind_qf only (get_or-take 32 (drop start bytes) k 0 below, get_or-drop start bytes k 0, get_or-replicate value value 32 below)
+
+  mod _ (at : ℕ) (fits : at + 34 ≤ length bytes) where
+    length-codes : length (codes bytes at) ≡ 32
+    length-codes =
+        let one = same bytes at 0 in
+        let two = same bytes (at + 1) 0 in
+        grind_qf only (length-zip_with both one two, length-zip_with both (zip_with both one two) (same bytes (at + 2) 1),
+          length-same at 0 omega, length-same (at + 1) 0 omega, length-same (at + 2) 1 omega)
+
+    codes-lane : (k : ℕ) → k < 32
+        → get_or (codes bytes at) k false
+          ≡ both (both (eqb (get_or bytes (at + k) 0) 0) (eqb (get_or bytes (at + 1 + k) 0) 0)) (eqb (get_or bytes (at + 2 + k) 0) 1)
+    codes-lane k below =
+        let one = same bytes at 0 in
+        let two = same bytes (at + 1) 0 in
+        let three = same bytes (at + 2) 1 in
+        let sized : (length one ≡ 32) × (length two ≡ 32) × (length three ≡ 32) =
+          (length-same at 0 omega, length-same (at + 1) 0 omega, length-same (at + 2) 1 omega) in
+        get_or-zip_with both (zip_with both one two) three k false false false
+          (grind_qf only (length-zip_with both one two, sized, below)) (omega only (sized, below))
+        ∙ grind_qf only (get_or-zip_with both one two k false false false (omega only (sized, below)) (omega only (sized, below)),
+            same-lane at 0 k omega below, same-lane (at + 1) 0 k omega below, same-lane (at + 2) 1 k omega below)
+
+    lane-is_code : (k : ℕ) → k < 32 → get_or (codes bytes at) k false ≡ true → IsCode bytes (at + k)
+    lane-is_code k below is =
+        grind_qf (codes-lane k below, is, get_elem?-eq-get_or bytes 0 {n = at + k} omega,
+          get_elem?-eq-get_or bytes 0 {n = at + 1 + k} omega, get_elem?-eq-get_or bytes 0 {n = at + 2 + k} omega)
+
+    lane-is_none : (k : ℕ) → k < 32 → get_or (codes bytes at) k false ≡ false → IsCode bytes (at + k) → ⊥
+    lane-is_none k below is code =
+        grind_qf (codes-lane k below, is, code, get_elem?-eq-get_or bytes 0 {n = at + k} omega,
+          get_elem?-eq-get_or bytes 0 {n = at + 1 + k} omega, get_elem?-eq-get_or bytes 0 {n = at + 2 + k} omega)
+
+    none-until : (end : ℕ) → end ≤ 32 → NoneBefore bytes at → ((k : ℕ) → k < end → get_or (codes bytes at) k false ≡ false)
+        → NoneBefore bytes (at + end)
+    none-until end short before clear i below code = elim (side i at)
+      [ inl early ↦ before i early code
+      | inr late ↦ lane-is_none (i - at) (omega only (late, below, short)) (clear (i - at) (omega only (late, below)))
+          (subst (IsCode bytes) (omega only late) code) ]
+
+    pub block-first : NoneBefore bytes at → any (codes bytes at) ≡ true
+        → IsFirstCode bytes (some (at + leading_unset (codes bytes at)))
+    block-first before some_set =
+        let place = leading_unset (codes bytes at) in
+        let below : place < 32 = omega only (leading_unset-lt (codes bytes at) some_set, length-codes) in
+        (lane-is_code place below (first_is_set (codes bytes at) some_set),
+          none-until place (omega only below) before λ k early. earlier_are_unset (codes bytes at) k early)
+
+    pub block-none : NoneBefore bytes at → any (codes bytes at) ≡ false → NoneBefore bytes (at + 32)
+    block-none before clear = none-until 32 omega before λ k _is_in. none_set (codes bytes at) k clear
+
+pub start_code-find-blocks-preserved {𝓁} : start_code-find-blocks-preserved-goal {𝓁}
+start_code-find-blocks-preserved known = grind_qf (block-none known.args.bytes.now known.blocks.at)
+
+pub start_code-find-returns-in-Some {𝓁} : start_code-find-returns-in-Some-goal {𝓁}
+start_code-find-returns-in-Some known = grind_qf (block-first known.args.bytes.now known.blocks.at)

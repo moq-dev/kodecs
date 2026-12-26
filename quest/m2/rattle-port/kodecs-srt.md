@@ -69,10 +69,6 @@ Implementation:
 - linux - `just ci`, `just interop`, and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - establishes shared `snek`, R2 MIR, and offline crates.io `.rs` materialization
-
 ## Related
 
 - [Replace kodecs-srt receive VecDeque with an O(1) ring and fuse TX encryption](/quest/m2/kodecs-srt-zero-copy-ring.md) - gated on this port

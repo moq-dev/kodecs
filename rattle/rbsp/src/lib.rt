@@ -1,0 +1,12 @@
+//! What H.264 and H.265 share: the units of an Annex B stream, the bytes that keep start codes out of them, and the bits
+//! that are left. There is no `#![targets(..)]`, so each goal also holds for a 32-bit `usize`.
+#![total]
+#![never_panics]
+
+pub mod annex_b;
+pub mod bits;
+mod error;
+pub mod escape;
+pub mod start_code;
+
+pub use error::Error;
