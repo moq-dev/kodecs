@@ -9,51 +9,62 @@ use vstd::prelude::*;
 /// Why a NAL unit failed to parse.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(verus_keep_ghost), derive(thiserror::Error))]
 #[non_exhaustive]
 pub enum Error {
 	/// The RBSP ended before a syntax element it requires.
-	#[cfg_attr(not(verus_keep_ghost), error("the RBSP ended early"))]
 	Eof,
 	/// The RBSP has no `rbsp_stop_one_bit`.
-	#[cfg_attr(not(verus_keep_ghost), error("no rbsp_stop_one_bit"))]
 	NoStopBit,
 	/// An Exp-Golomb code was longer than 32 bits.
-	#[cfg_attr(not(verus_keep_ghost), error("Exp-Golomb code too long"))]
 	Golomb,
 	/// A syntax element was outside the range the specification allows.
-	#[cfg_attr(not(verus_keep_ghost), error("a syntax element is out of range"))]
 	Range,
 	/// The raw input exceeds the byte budget.
-	#[cfg_attr(not(verus_keep_ghost), error("the NAL unit exceeds the byte budget"))]
 	Budget,
 	/// The stream needs more than its level allows (Table A-1).
-	#[cfg_attr(not(verus_keep_ghost), error("the stream exceeds its level's limits"))]
 	Level,
 	/// The stream uses a feature the parser leaves out (slice groups, data partitions B and C, or
 	/// the SVC and MVC extensions), that `Sps::check_decoder_scope` finds outside the decoder's,
 	/// or that `Decoder` does not decode: SP and SI slices and data partition A.
-	#[cfg_attr(not(verus_keep_ghost), error("unsupported H.264 feature"))]
 	Unsupported,
 	/// A parameter set refers to one the parser has not seen.
-	#[cfg_attr(not(verus_keep_ghost), error("missing parameter set"))]
 	Missing,
 	/// A slice or reference marking command names a reference picture the decoder doesn't hold,
 	/// or the stream holds more reference pictures than it declares.
-	#[cfg_attr(not(verus_keep_ghost), error("missing or excess reference picture"))]
 	Reference,
 	/// A picture's slices don't cover it in order: some are missing, or arrive out of order.
-	#[cfg_attr(not(verus_keep_ghost), error("a picture's slices are missing or out of order"))]
 	Incomplete,
 	/// A picture would be output after one that follows it in output order: the stream breaks
 	/// its declared `max_num_reorder_frames` or `max_dec_frame_buffering`, or the
 	/// `decode::Config::reorder` given for a stream that declares no depth.
-	#[cfg_attr(not(verus_keep_ghost), error("a picture would be output out of order"))]
 	Order,
 	/// The level of an SPS, or of the one a slice uses, is above the `decode::Config::max_level` the decoder was given.
-	#[cfg_attr(not(verus_keep_ghost), error("the stream's level is above the configured maximum"))]
 	MaxLevel,
 }
+
+#[cfg(not(verus_keep_ghost))]
+impl std::fmt::Display for Error {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let message = match self {
+			Self::Eof => "the RBSP ended early",
+			Self::NoStopBit => "no rbsp_stop_one_bit",
+			Self::Golomb => "Exp-Golomb code too long",
+			Self::Range => "a syntax element is out of range",
+			Self::Budget => "the NAL unit exceeds the byte budget",
+			Self::Level => "the stream exceeds its level's limits",
+			Self::Unsupported => "unsupported H.264 feature",
+			Self::Missing => "missing parameter set",
+			Self::Reference => "missing or excess reference picture",
+			Self::Incomplete => "a picture's slices are missing or out of order",
+			Self::Order => "a picture would be output out of order",
+			Self::MaxLevel => "the stream's level is above the configured maximum",
+		};
+		f.write_str(message)
+	}
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl std::error::Error for Error {}
 
 /// Reads bits from a payload after emulation prevention has been removed.
 #[cfg_attr(verus_keep_ghost, verus_verify)]

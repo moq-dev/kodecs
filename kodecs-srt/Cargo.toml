@@ -39,7 +39,7 @@ pbkdf2 = "0.13.0"
 rand = "0.10.1"
 sha1 = "0.11.0"
 thiserror = "2"
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 # Zeroes keys, passphrases, and their scratch buffers once dropped.
 zeroize = "1.9.2"
 

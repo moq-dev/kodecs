@@ -23,7 +23,6 @@ targets = ["x86_64-unknown-linux-gnu"]
 bitflags = "2"
 libc = "0.2"
 libloading = "0.9"
-thiserror = "2"
 
 [lints]
 workspace = true

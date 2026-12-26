@@ -17,26 +17,20 @@ use crate::write::PCR_INTERVAL;
 
 /// Why the schedule cannot lay a unit onto the grid: the multiplex needs more than the export
 /// allows it.
-#[derive(Clone, Debug, thiserror::Error)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Error {
 	/// The grid is occupied or the requested slot exceeds the supported timeline.
-	#[error("cannot skip to the requested slot")]
 	Skip,
 	/// A transport packet is truncated, out of sync, on another PID or has an invalid adaptation field.
-	#[error("expected whole, aligned transport packets")]
 	Packets,
 	/// The mux rate would leave no room for media or exceed the supported output rate.
-	#[error("unsupported multiplex rate {0} bits per second")]
 	MuxRate(u64),
 	/// A receiver buffer cannot accept a transport packet or drain its contents.
-	#[error("invalid transport buffer on PID {0}")]
 	Buffer(Pid),
 	/// A frame length or timestamp is out of range.
-	#[error("invalid frame timing or size on PID {0}")]
 	FrameRange(Pid),
 	/// A frame of a placed PES does not fit its decoder buffer.
-	#[error("MPEG-TS PES on PID {pid} holds a {largest}-byte frame, exceeding its {size}-byte decoder buffer")]
 	Frame {
 		/// Elementary PID.
 		pid: Pid,
@@ -46,9 +40,6 @@ pub enum Error {
 		size: usize,
 	},
 	/// An access unit does not fit its decoder buffer.
-	#[error(
-		"MPEG-TS access unit on PID {pid} has {elementary} payload bytes ({bytes} bytes with PES headers), exceeding its {size}-byte decoder buffer"
-	)]
 	Unit {
 		/// Elementary PID.
 		pid: Pid,
@@ -60,9 +51,6 @@ pub enum Error {
 		size: usize,
 	},
 	/// A unit missed its decode deadline at `rate`, which `delay` would have sent it ahead of.
-	#[error(
-		"MPEG-TS output missed a decode deadline on PID {pid} at {rate} b/s (estimated needed rate {needed} b/s); raise the delay to {delay:?}, which sends it as far ahead as its decoder buffer holds, or the multiplex rate"
-	)]
 	Late {
 		/// Elementary PID.
 		pid: Pid,
@@ -75,9 +63,6 @@ pub enum Error {
 	},
 	/// A unit sent as far ahead as its decoder buffer holds missed its decode deadline at `rate`, or a
 	/// [placed](Unit::placed) one was still waiting to go out. No delay helps either.
-	#[error(
-		"MPEG-TS output fell behind on PID {pid} at {rate} b/s (estimated needed rate {needed} b/s), which no longer delay makes up; raise the multiplex rate"
-	)]
 	Rate {
 		/// Elementary PID.
 		pid: Pid,
@@ -88,7 +73,6 @@ pub enum Error {
 	},
 	/// A unit would sit in the receiver for longer than ISO 13818-1 lets it, as one with a corrupt
 	/// or hostile timestamp does.
-	#[error("MPEG-TS unit on PID {pid} decodes {hold:?} after it is sent, more than the {limit:?} a receiver holds it")]
 	Hold {
 		/// Elementary PID.
 		pid: Pid,
@@ -99,12 +83,59 @@ pub enum Error {
 	},
 	/// A unit would wait too long behind its own PID's, however fast the multiplex: one ahead of it is
 	/// not to go out until much later, or they come faster than the receiver's buffers take them.
-	#[error("MPEG-TS unit on PID {0} is held up by those ahead of it on the PID for too long to go out in time")]
 	Blocked(Pid),
 	/// A PID would carry both media and tables, whose packets would interrupt one another.
-	#[error("PID {0} already carries media or other tables")]
 	Shared(Pid),
 }
+
+impl std::fmt::Display for Error {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Skip => f.write_str("cannot skip to the requested slot"),
+			Self::Packets => f.write_str("expected whole, aligned transport packets"),
+			Self::MuxRate(rate) => write!(f, "unsupported multiplex rate {rate} bits per second"),
+			Self::Buffer(pid) => write!(f, "invalid transport buffer on PID {pid}"),
+			Self::FrameRange(pid) => write!(f, "invalid frame timing or size on PID {pid}"),
+			Self::Frame { pid, largest, size } => write!(
+				f,
+				"MPEG-TS PES on PID {pid} holds a {largest}-byte frame, exceeding its {size}-byte decoder buffer"
+			),
+			Self::Unit {
+				pid,
+				elementary,
+				bytes,
+				size,
+			} => write!(
+				f,
+				"MPEG-TS access unit on PID {pid} has {elementary} payload bytes ({bytes} bytes with PES headers), exceeding its {size}-byte decoder buffer"
+			),
+			Self::Late {
+				pid,
+				rate,
+				needed,
+				delay,
+			} => write!(
+				f,
+				"MPEG-TS output missed a decode deadline on PID {pid} at {rate} b/s (estimated needed rate {needed} b/s); raise the delay to {delay:?}, which sends it as far ahead as its decoder buffer holds, or the multiplex rate"
+			),
+			Self::Rate { pid, rate, needed } => write!(
+				f,
+				"MPEG-TS output fell behind on PID {pid} at {rate} b/s (estimated needed rate {needed} b/s), which no longer delay makes up; raise the multiplex rate"
+			),
+			Self::Hold { pid, hold, limit } => write!(
+				f,
+				"MPEG-TS unit on PID {pid} decodes {hold:?} after it is sent, more than the {limit:?} a receiver holds it"
+			),
+			Self::Blocked(pid) => write!(
+				f,
+				"MPEG-TS unit on PID {pid} is held up by those ahead of it on the PID for too long to go out in time"
+			),
+			Self::Shared(pid) => write!(f, "PID {pid} already carries media or other tables"),
+		}
+	}
+}
+
+impl std::error::Error for Error {}
 
 type Result<T> = std::result::Result<T, Error>;
 

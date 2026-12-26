@@ -22,7 +22,7 @@ Implementation:
      - `kodecs-h264` with `--no-default-features`, `--no-default-features --features decode`, and default features (`decode` + `encode`).
      - `kodecs-opus` with default features.
      - `kodecs-h265` with default features.
-   - Fix any target-specific compile warnings or errors discovered (expected clean: all three depend only on `thiserror`, `kodecs-h264` falls back to `Set::Portable` in `src/decode/mc.rs:897`, and `src/encode/rows.rs:177-186` keeps `workers.len() == 1` by default and breaks on `spawn_scoped` error).
+   - Fix any target-specific compile warnings or errors discovered (expected clean: all three have no platform dependencies, `kodecs-h264` falls back to `Set::Portable` in `src/decode/mc.rs:897`, and `src/encode/rows.rs:177-186` keeps `workers.len() == 1` by default and breaks on `spawn_scoped` error).
    - Add a brief comment in `justfile` noting `kodecs-srt` and `kodecs-rtmp` can join once `/quest/m2/dep-trim/srt-and-rtmp-deps.md` drops `getrandom`, and `kodecs-aac` (`#556`) once added.
 3. **Verification**:
    - Run `nix develop --command just clippy kodecs-h264 kodecs-opus kodecs-h265` and confirm every feature matrix checks cleanly on `wasm32-unknown-unknown`.
@@ -36,5 +36,4 @@ Implementation:
 
 - [Deduplicate flake.lock inputs and move release tools out of shared dev-shell](/quest/m2/dep-trim/nix-flake-and-shells.md) - sibling `flake.nix` edit
 - [Remove replaceable dependencies and trim rand, sha1, and proptest in kodecs-srt and kodecs-rtmp](/quest/m2/dep-trim/srt-and-rtmp-deps.md) - unblocks adding `kodecs-srt` and `kodecs-rtmp` to this WASM gate
-- [Drop tracing-attributes and remove thiserror from single-error crates](/quest/m2/dep-trim/proc-macros-and-thiserror.md) - makes `kodecs-h264` and `kodecs-opus` zero-dependency WASM builds
 - [#556](https://github.com/moq-dev/kodecs/issues/556) - future `kodecs-aac` crate designed for this same `wasm32` target and `moq-dev/moq`'s `quest/0.24/replace-libav-with-kodecs-wasm.md`

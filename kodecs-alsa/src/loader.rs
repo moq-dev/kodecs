@@ -1,15 +1,23 @@
 use crate::alsa::Symbols;
 use std::{
 	ffi::{OsStr, OsString},
+	fmt,
 	sync::OnceLock,
 };
 
 /// Failure to open libasound or resolve a required symbol.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("libasound unavailable ({reason})")]
+#[derive(Debug, Clone)]
 pub struct LoadError {
 	reason: String,
 }
+
+impl fmt::Display for LoadError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "libasound unavailable ({})", self.reason)
+	}
+}
+
+impl std::error::Error for LoadError {}
 
 const DEFAULT_PATH: &str = "libasound.so.2";
 

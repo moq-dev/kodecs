@@ -87,7 +87,6 @@ Work:
 ## Related
 
 - [Bound hardware decoder allocations and fail loud on missing references](/quest/m1/hw-decode-bounds-and-missing-refs.md) - replaces `Parser::new(usize::MAX)` at `kodecs-vaapi/src/decode.rs:633`; preserve that Level 6.2 budget when removing double-framing at `:634,655`
-- [Drop tracing-attributes and remove thiserror from single-error crates](/quest/m2/dep-trim/proc-macros-and-thiserror.md) - also edits `kodecs-h264/src/syntax/bits.rs`
 - [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290) - matching streaming EBSP reader in `rattle/rbsp` for `kodecs-h265`
 - [#539](https://github.com/moq-dev/kodecs/issues/539) - Rattle graduation of `kodecs-h265` and `rbsp`
 - [VA-API async ring & pooled staging](/quest/m2/hw-async-pipeline/vaapi.md) - touches the same `kodecs-vaapi` decode path

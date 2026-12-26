@@ -27,7 +27,6 @@ encode = ["decode"]
 internals = ["encode"]
 
 [dependencies]
-thiserror = "2"
 
 [[test]]
 name = "order"

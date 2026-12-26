@@ -1,16 +1,14 @@
 /// An invalid field, unsupported transport, or missing program.
-#[derive(Clone, Debug, thiserror::Error)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Error {
 	/// A program must be selected from this multiplex.
-	#[error("transport stream carries {} programs ({})", .programs.len(), list(.programs))]
 	MultiplePrograms {
 		/// The program numbers the PAT lists, in PAT order.
 		programs: Vec<u16>,
 	},
 
 	/// The PAT does not list the program the import was told to take.
-	#[error("transport stream has no program {program}; its PAT lists {}", list(.programs))]
 	MissingProgram {
 		/// The selected program number.
 		program: u16,
@@ -19,27 +17,47 @@ pub enum Error {
 	},
 
 	/// A malformed transport or elementary stream field.
-	#[error("{0}")]
 	Malformed(String),
 
 	/// The input is well-formed but needs what this import or export does not carry, such as a
 	/// codec, a layout change, or more buffer or rate than its configuration allows.
-	#[error("{0}")]
 	Unsupported(String),
 
 	/// No tables or explicit selection identified the program clock.
-	#[error("{when} without a declared PCR PID or a PMT naming one")]
 	MissingClock {
 		/// What ended the search for the program clock.
 		when: &'static str,
 	},
 	/// The wire stride is incompatible with 188-byte packets.
-	#[error("transport stream uses {0}-byte packets, expected 188")]
 	PacketSize(usize),
 	/// Input did not contain whole packets aligned on sync bytes.
-	#[error("expected whole 188-byte packets starting with sync bytes")]
 	InvalidObject,
 }
+
+impl std::fmt::Display for Error {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::MultiplePrograms { programs } => write!(
+				f,
+				"transport stream carries {} programs ({})",
+				programs.len(),
+				list(programs)
+			),
+			Self::MissingProgram { program, programs } => write!(
+				f,
+				"transport stream has no program {program}; its PAT lists {}",
+				list(programs)
+			),
+			Self::Malformed(error) | Self::Unsupported(error) => f.write_str(error),
+			Self::MissingClock { when } => write!(f, "{when} without a declared PCR PID or a PMT naming one"),
+			Self::PacketSize(size) => write!(f, "transport stream uses {size}-byte packets, expected 188"),
+			Self::InvalidObject => f.write_str("expected whole 188-byte packets starting with sync bytes"),
+		}
+	}
+}
+
+impl std::error::Error for Error {}
+
 /// A result whose failure is a TS [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

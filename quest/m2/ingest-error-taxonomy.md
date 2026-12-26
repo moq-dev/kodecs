@@ -38,4 +38,3 @@ Implementation:
 - [Bound kodecs-rtmp per-read reply amplification and fix connect description overflow](/quest/m1/rtmp-adversarial-bounds.md) - introduces the pending protocol-reply bound that maps to `Error::Limit`
 - [Make kodecs-vaapi encode and decode async rings with pooled staging](/quest/m2/hw-async-pipeline/vaapi.md) - owns breaking `kodecs-vaapi` `DecodeErrorKind` replacement
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - owns `kodecs-h264` `decode::Error` taxonomy
-- [Remove thiserror from 1-2 error crates and disable tracing-attributes](/quest/m2/dep-trim/proc-macros-and-thiserror.md) - also edits `kodecs-mpegts/src/error.rs`

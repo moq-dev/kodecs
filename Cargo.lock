@@ -472,15 +472,11 @@ dependencies = [
  "bitflags",
  "libc",
  "libloading 0.9.1",
- "thiserror",
 ]
 
 [[package]]
 name = "kodecs-h264"
 version = "0.6.1"
-dependencies = [
- "thiserror",
-]
 
 [[package]]
 name = "kodecs-h264-harness"
@@ -490,7 +486,6 @@ dependencies = [
  "kodecs-h264",
  "rawzip",
  "swole",
- "thiserror",
 ]
 
 [[package]]
@@ -511,7 +506,6 @@ name = "kodecs-h265"
 version = "0.4.3"
 dependencies = [
  "kodecs-h264",
- "thiserror",
 ]
 
 [[package]]
@@ -525,7 +519,6 @@ dependencies = [
  "proptest",
  "rustc-hash",
  "swole",
- "thiserror",
  "tracing",
 ]
 
@@ -545,7 +538,6 @@ version = "0.3.0"
 dependencies = [
  "kodecs-opus",
  "swole",
- "thiserror",
 ]
 
 [[package]]
@@ -1090,19 +1082,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
- "tracing-attributes",
  "tracing-core",
-]
-
-[[package]]
-name = "tracing-attributes"
-version = "0.1.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]

@@ -33,7 +33,7 @@ kodecs-h265 = { path = "../kodecs-h265", version = "0.4" }
 # dlopen libva at runtime: the bindings' `Va` struct is built on libloading.
 libloading = "0.9"
 thiserror = "2"
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 # Model-checks the H.264 and H.265 DPBs over every bounded picture-management history.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
