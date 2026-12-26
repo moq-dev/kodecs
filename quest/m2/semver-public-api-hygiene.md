@@ -19,6 +19,10 @@ Non-goals:
 - **Part 2 — Decouple `kodecs-srt` from unstable `rand 0.10`**:
   - Decided 2026-12-26 (afk, /quest-afk): replace the RNG argument of `Connection::dial` and `Listener::new` with `seed: [u8; 32]`. This matches `kodecs-rtmp` and keeps `rand` private. Re-exporting `rand::CryptoRng` would still couple callers to its 0.x releases.
   - Document that every call requires fresh cryptographically secure random bytes (e.g. `rand::random()`). Reusing a seed with encryption can repeat the AES-CTR keystream. Use `fill_bytes` once per call in deterministic tests to preserve the original generator sequence. Update `moq-srt` downstream after release.
+- **Release & migration discipline**:
+  - Land breaking changes with conventional `!` commit subjects and update each changed crate's `MIGRATE.md` so `just semver` and `release-plz` advance `0.x` minor versions cleanly.
+  - Run `nix develop --command just ci` and `nix develop --command just semver` (confirming only announced breaking changes appear).
+
 ## Related
 
 - [Port kodecs-rtmp to native Rattle](/quest/m2/rattle-port/kodecs-rtmp.md) - future Rattle port of `kodecs-rtmp`
