@@ -322,7 +322,6 @@ impl Pinned {
 	}
 
 	/// Access the host bytes.
-	#[must_use]
 	pub fn as_slice(&self) -> Result<&[u8], Error> {
 		self.wait_pending()?;
 		if self.retired.load(Ordering::Acquire) {
@@ -333,7 +332,6 @@ impl Pinned {
 	}
 
 	/// Mutably access the host bytes before queuing an upload.
-	#[must_use]
 	pub fn as_mut_slice(&mut self) -> Result<&mut [u8], Error> {
 		self.wait_pending()?;
 		if self.retired.load(Ordering::Acquire) {
