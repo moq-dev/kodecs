@@ -8,10 +8,8 @@ reparse and use it once a compatible SPS returns, without altering
 `Parser::get_pps`'s documented contract.
 
 Non-goal: changing `Parser::get_pps`'s lazy-refresh contract (tested by
-`a_failed_parameter_set_replaces_its_id` in `kodecs-h265/src/parser.rs`) or
-touching handwritten `kodecs-h265` before native Rattle graduation (frozen at
-zero drift against `rattle2` until
-[kodecs-h265-rattle.md](/quest/m2/kodecs-h265-rattle.md) lands).
+`a_failed_parameter_set_replaces_its_id` in the parser tests) or changing the
+graduated parser's zero-drift surface beyond this focused fix.
 
 ## Plan
 
@@ -59,6 +57,3 @@ Implementation steps:
 - linux - `just ci`, `just reference`, and Rattle proof checks run on Linux
 - x86_64 - proving edits to Rattle `.rt` sources requires x86-64 Linux (`azure-x64`)
 
-## Required
-
-- [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - freezes handwritten kodecs-h265 at zero drift until native Rattle graduation lands
