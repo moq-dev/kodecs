@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.6.0...kodecs-rtmp-v0.6.1) - 2026-12-26
+
+### Fixed
+
+- address spec, V4L2, doc, and lint audit findings across workspace ([#560](https://github.com/moq-dev/kodecs/pull/560))
+
+### Other
+
+- Bound kodecs-rtmp per-read reply amplification and fix connect description overflow ([#597](https://github.com/moq-dev/kodecs/pull/597))
+- Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget ([#587](https://github.com/moq-dev/kodecs/pull/587))
+- Expose structured error causes in kodecs-mpegts and kodecs-rtmp ([#618](https://github.com/moq-dev/kodecs/pull/618))
+- Remove replaceable dependencies and trim rand, sha1, and proptest in kodecs-srt and kodecs-rtmp ([#622](https://github.com/moq-dev/kodecs/pull/622))
+- Migrate kodecs-pipewire, kodecs-rtmp, kodecs-srt, and kodecs-vaapi to klaw 0.7 ([#624](https://github.com/moq-dev/kodecs/pull/624))
+- Drop Flash Player 9 HMAC handshake and rind dependency from kodecs-rtmp ([#615](https://github.com/moq-dev/kodecs/pull/615))
+- Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs ([#617](https://github.com/moq-dev/kodecs/pull/617))
+- Fix RTMP chunk serializer backward-timestamp wrapping and Type 0 to Type 3 interop ([#612](https://github.com/moq-dev/kodecs/pull/612))
+
 ## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.5.0...kodecs-rtmp-v0.6.0) - 2026-12-24
 
 ### Other

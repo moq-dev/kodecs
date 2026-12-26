@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.6](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.2.5...kodecs-alsa-v0.2.6) - 2026-12-26
+
+### Fixed
+
+- *(kodecs-alsa)* reject Format::Unknown before calling libasound ([#595](https://github.com/moq-dev/kodecs/pull/595))
+- address spec, V4L2, doc, and lint audit findings across workspace ([#560](https://github.com/moq-dev/kodecs/pull/560))
+
+### Other
+
+- Drop tracing-attributes and remove thiserror from single-error crates ([#623](https://github.com/moq-dev/kodecs/pull/623))
+- Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs ([#617](https://github.com/moq-dev/kodecs/pull/617))
+
 ## [0.2.5](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.2.4...kodecs-alsa-v0.2.5) - 2026-12-23
 
 ### Fixed

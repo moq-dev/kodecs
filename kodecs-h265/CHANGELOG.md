@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.4.3...kodecs-h265-v0.4.4) - 2026-12-26
+
+### Fixed
+
+- address spec, V4L2, doc, and lint audit findings across workspace ([#560](https://github.com/moq-dev/kodecs/pull/560))
+
+### Other
+
+- Drop tracing-attributes and remove thiserror from single-error crates ([#623](https://github.com/moq-dev/kodecs/pull/623))
+
 ## [0.4.3](https://github.com/moq-dev/kodecs/compare/kodecs-h265-v0.4.2...kodecs-h265-v0.4.3) - 2026-12-24
 
 ### Other
