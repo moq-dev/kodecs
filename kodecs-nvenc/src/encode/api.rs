@@ -35,6 +35,7 @@ type OpenEncodeSessionEx =
 type RegisterResource = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_REGISTER_RESOURCE) -> NVENCSTATUS;
 type UnregisterResource = unsafe extern "C" fn(*mut c_void, NV_ENC_REGISTERED_PTR) -> NVENCSTATUS;
 type ReconfigureEncoder = unsafe extern "C" fn(*mut c_void, *mut NV_ENC_RECONFIGURE_PARAMS) -> NVENCSTATUS;
+type SetIoCudaStreams = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> NVENCSTATUS;
 type GetLastErrorString = unsafe extern "C" fn(encoder: *mut c_void) -> *const ::core::ffi::c_char;
 type GetMaxVersion = unsafe extern "C" fn(*mut u32) -> NVENCSTATUS;
 type CreateInstance = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
@@ -67,6 +68,8 @@ pub(crate) struct EncodeAPI {
 	pub initialize_encoder: InitializeEncoder,
 	#[doc(alias = "NvEncReconfigureEncoder")]
 	pub reconfigure_encoder: ReconfigureEncoder,
+	#[doc(alias = "NvEncSetIOCudaStreams")]
+	pub set_io_cuda_streams: SetIoCudaStreams,
 	#[doc(alias = "NvEncDestroyEncoder")]
 	pub destroy_encoder: DestroyEncoder,
 	#[doc(alias = "NvEncGetEncodeCaps")]
@@ -141,6 +144,7 @@ impl EncodeAPI {
 			open_encode_session_ex: required!(nvEncOpenEncodeSessionEx),
 			initialize_encoder: required!(nvEncInitializeEncoder),
 			reconfigure_encoder: required!(nvEncReconfigureEncoder),
+			set_io_cuda_streams: required!(nvEncSetIOCudaStreams),
 			destroy_encoder: required!(nvEncDestroyEncoder),
 
 			get_encode_caps: required!(nvEncGetEncodeCaps),

@@ -130,6 +130,8 @@ pub struct Buffer {
 
 pub(crate) struct PendingCopy {
 	device: Arc<dyn Device>,
+	/// The NVDEC decode surface whose post-processing this copy reads.
+	picture_index: usize,
 	state: Mutex<PendingState>,
 	failed: AtomicBool,
 }
@@ -171,9 +173,15 @@ unsafe impl Send for MappedSurface {}
 unsafe impl Sync for MappedSurface {}
 
 impl PendingCopy {
-	pub(crate) fn new(device: Arc<dyn Device>, event: CUevent, surface: MappedSurface) -> Arc<Self> {
+	pub(crate) fn new(
+		device: Arc<dyn Device>,
+		picture_index: usize,
+		event: CUevent,
+		surface: MappedSurface,
+	) -> Arc<Self> {
 		Arc::new(Self {
 			device,
+			picture_index,
 			state: Mutex::new(PendingState {
 				event: Some(event),
 				surface: Some(surface),
@@ -184,6 +192,9 @@ impl PendingCopy {
 
 	pub(crate) fn complete(&self) -> Result<(), Error> {
 		let mut state = lock(&self.state);
+		if self.is_failed() {
+			return Err(Error::Invalid("an earlier CUDA event wait failed".into()));
+		}
 		let Some(event) = state.event else {
 			return Ok(());
 		};
@@ -212,15 +223,28 @@ impl PendingCopy {
 		self.device.bind()?;
 		// SAFETY: the context owns `stream`, and `event` stays live in `state` until this wait is
 		// either completed by a later host wait or the pending copy is retired.
-		unsafe { self.device.wait_event(event, stream) }
+		let result = unsafe { self.device.wait_event(event, stream) };
+		drop(state);
+		if let Err(error) = result {
+			self.fail();
+			return Err(error);
+		}
+		Ok(())
 	}
 
 	pub(crate) fn fail(&self) {
+		// Serialize the terminal transition with completion. Once a wait has failed, no later
+		// consumer may retry it and accidentally release a surface that the driver may still read.
+		let _state = lock(&self.state);
 		self.failed.store(true, Ordering::Release);
 	}
 
 	pub(crate) fn is_failed(&self) -> bool {
 		self.failed.load(Ordering::Acquire)
+	}
+
+	pub(crate) fn picture_index(&self) -> usize {
+		self.picture_index
 	}
 }
 
@@ -299,27 +323,25 @@ impl Pinned {
 
 	/// Access the host bytes.
 	#[must_use]
-	pub fn as_slice(&self) -> &[u8] {
-		self.wait_pending().expect("the pinned transfer failed");
-		assert!(
-			!self.retired.load(Ordering::Acquire),
-			"the pinned allocation is retired"
-		);
+	pub fn as_slice(&self) -> Result<&[u8], Error> {
+		self.wait_pending()?;
+		if self.retired.load(Ordering::Acquire) {
+			return Err(Error::Invalid("the pinned allocation is retired".into()));
+		}
 		// SAFETY: CUDA owns a live allocation of exactly `len` bytes.
-		unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+		Ok(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) })
 	}
 
 	/// Mutably access the host bytes before queuing an upload.
 	#[must_use]
-	pub fn as_mut_slice(&mut self) -> &mut [u8] {
-		self.wait_pending().expect("the pinned transfer failed");
-		assert!(
-			!self.retired.load(Ordering::Acquire),
-			"the pinned allocation is retired"
-		);
+	pub fn as_mut_slice(&mut self) -> Result<&mut [u8], Error> {
+		self.wait_pending()?;
+		if self.retired.load(Ordering::Acquire) {
+			return Err(Error::Invalid("the pinned allocation is retired".into()));
+		}
 		// SAFETY: CUDA owns a live allocation of exactly `len` bytes and `&mut`
 		// excludes concurrent host access.
-		unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+		Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) })
 	}
 
 	fn wait_pending(&self) -> Result<(), Error> {
@@ -631,8 +653,6 @@ impl Buffer {
 	/// read through [`Pinned::as_slice`].
 	pub fn upload_pinned(&mut self, host: &Pinned) -> Result<(), Error> {
 		self.wait_stream(Stream::PER_THREAD)?;
-		self.wait_host_pending()?;
-		host.wait_pending()?;
 		self.check_usable()?;
 		self.check_pinned(host)?;
 		self.device.bind()?;
@@ -691,8 +711,6 @@ impl Buffer {
 	/// read through [`Pinned::as_slice`].
 	pub fn download_pinned(&self, host: &mut Pinned) -> Result<(), Error> {
 		self.wait_stream(Stream::PER_THREAD)?;
-		self.wait_host_pending()?;
-		host.wait_pending()?;
 		self.check_usable()?;
 		self.check_pinned(host)?;
 		self.device.bind()?;
@@ -706,6 +724,26 @@ impl Buffer {
 	}
 
 	fn queue_host_copy(&self, host: &Pinned, copy: CUDA_MEMCPY2D) -> Result<(), Error> {
+		// Keep both endpoint locks through completion of the old transfer and installation of the
+		// new guard. Without this, two callers can each pass their old-transfer wait and then one
+		// overwrite the other's event, allowing a buffer or host allocation to be reused too early.
+		let mut buffer_slot = lock(&self.host_pending);
+		let mut host_slot = lock(&host.pending);
+		for slot in [&mut *buffer_slot, &mut *host_slot] {
+			if let Some(copy) = slot.as_ref() {
+				if let Err(error) = copy.complete() {
+					copy.fail();
+					self.retire_and_leak();
+					host.retire();
+					mem::forget(copy.clone());
+					return Err(error);
+				}
+			}
+		}
+		buffer_slot.take();
+		host_slot.take();
+		self.check_usable()?;
+		self.check_pinned(host)?;
 		// SAFETY: the context and per-thread stream are current, and both allocations remain live
 		// through the completion guard installed below.
 		unsafe {
@@ -830,7 +868,15 @@ impl Buffer {
 		let pending = lock(&self.pending).clone();
 		if let Some(copy) = pending {
 			if let Err(error) = copy.wait_stream(stream) {
-				let _ = self.wait_pending();
+				self.retire_and_leak();
+				return Err(error);
+			}
+		}
+		let pending = lock(&self.host_pending).clone();
+		if let Some(copy) = pending {
+			if let Err(error) = copy.wait_stream(stream) {
+				copy.fail();
+				self.retire_and_leak();
 				return Err(error);
 			}
 		}
@@ -904,6 +950,23 @@ impl PendingHostCopy {
 		unsafe { self.device.destroy_event(raw) };
 		*event = None;
 		drop(lock(&self.owner).take());
+		Ok(())
+	}
+
+	fn wait_stream(&self, stream: cudarc::driver::sys::CUstream) -> Result<(), Error> {
+		if self.failed.load(Ordering::Acquire) {
+			return Err(Error::Invalid("an earlier pinned transfer failed".into()));
+		}
+		let event = lock(&self.event);
+		let Some(raw) = *event else {
+			return Ok(());
+		};
+		self.device.bind()?;
+		// SAFETY: this event belongs to the current context and remains live in the guard.
+		if let Err(error) = unsafe { self.device.wait_event(raw, stream) } {
+			self.fail();
+			return Err(error);
+		}
 		Ok(())
 	}
 

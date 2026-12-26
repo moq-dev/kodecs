@@ -126,6 +126,11 @@ unsafe extern "C" fn reconfigure(_: *mut c_void, params: *mut NV_ENC_RECONFIGURE
 	})
 }
 
+unsafe extern "C" fn set_io_cuda_streams(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> NVENCSTATUS {
+	// The mock does not execute CUDA work, so there is no stream ordering to model.
+	OK
+}
+
 unsafe extern "C" fn destroy_encoder(session: *mut c_void) -> NVENCSTATUS {
 	driver(|driver| {
 		driver.destroyed.push(session.addr());
@@ -284,6 +289,7 @@ pub(super) static API: EncodeAPI = EncodeAPI {
 	open_encode_session_ex: open,
 	initialize_encoder: initialize,
 	reconfigure_encoder: reconfigure,
+	set_io_cuda_streams,
 	destroy_encoder,
 	get_encode_caps: caps,
 	get_encode_preset_config_ex: preset,

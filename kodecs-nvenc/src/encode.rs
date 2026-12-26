@@ -148,6 +148,8 @@ pub struct Received {
 /// ```
 pub struct Encoder {
 	session: Session,
+	/// CUDA stream used by NVENC for input and output processing.
+	io_stream: cuda::Stream,
 	/// What the session was opened with, at the bitrate it was opened with.
 	config: Config,
 	/// The driver's settings for `config`. NVENC changes a session by taking them all again.
@@ -194,7 +196,7 @@ impl Encoder {
 
 	fn with_driver(api: &'static EncodeAPI, device: Arc<dyn Device>, config: &Config) -> Result<Self, Error> {
 		config.check()?;
-		let session = Session::open(api, device)?;
+		let session = Session::open(api, device.clone())?;
 		check_size(&session, config)?;
 		let mut settings = session.preset(config.codec.guid(), config.preset.guid(), TUNING)?;
 		config.apply(&mut settings);
@@ -205,6 +207,9 @@ impl Encoder {
 		session.check("NvEncInitializeEncoder", unsafe {
 			(session.api.initialize_encoder)(session.raw(), &mut params)
 		})?;
+		let io_stream = cuda::Stream::new(&device)
+			.map_err(|error| Error::Invalid(format!("creating the NVENC CUDA stream: {error}")))?;
+		session.set_io_cuda_streams(io_stream.raw())?;
 		let depth = config.queue_depth.get();
 		let mut outputs = Vec::with_capacity(depth);
 		for _ in 0..depth {
@@ -220,6 +225,7 @@ impl Encoder {
 			}
 		}
 		Ok(Self {
+			io_stream,
 			outputs,
 			next_output: 0,
 			in_flight: VecDeque::with_capacity(depth),
@@ -450,18 +456,28 @@ impl Encoder {
 	/// End the session after a slot failure, retiring every input that the
 	/// driver may still be accessing.
 	fn end_pending(&mut self, failure: Failure) -> Error {
-		for pending in self.in_flight.drain(..) {
-			pending.input.retire();
-			// The driver can still be reading this allocation. Keep its owner
-			// alive forever instead of freeing it during teardown.
-			mem::forget(pending.input);
-		}
-		// There may also be registered inputs not represented by a pending slot.
-		// Once a session-ending call fails, unregistering them is unsafe because
-		// the driver may retain the registration internally.
-		for input in self.inputs.drain(..) {
+		let busy: Vec<_> = self
+			.in_flight
+			.drain(..)
+			.map(|pending| {
+				pending.input.retire();
+				let input = pending.input.clone();
+				// The driver can still be reading this allocation. Keep its owner alive forever.
+				mem::forget(pending.input);
+				input
+			})
+			.collect();
+		for input in self
+			.inputs
+			.extract_if(.., |input| busy.iter().any(|pending| input.share.is_of(pending)))
+		{
 			mem::forget(input);
 		}
+		for input in self.inputs.drain(..) {
+			input.release(&self.session);
+		}
+		// Keep the busy buffer owners alive for the driver, which may still access them.
+		mem::forget(busy);
 		let Failure { call, error } = failure.clone();
 		self.ended = Some(failure);
 		Error::Ended { call, error }
@@ -509,11 +525,10 @@ impl Encoder {
 
 	/// Refuse a retired buffer, or one the driver would read past the end of, misread, or not reach.
 	fn check_input(&self, input: &cuda::Buffer) -> Result<(), Error> {
-		// NvEncEncodePicture accepts a mapped CUDA resource but no caller-owned CUDA stream. The
-		// event dependency therefore has to be completed on the host before NVENC can read it. CUDA
-		// consumers that do expose a stream use Buffer's cuStreamWaitEvent path instead.
+		// Queue CUDA dependencies on NVENC's configured input stream. The input Arc retained by a
+		// pending slot keeps the event guard alive until the matching output is received.
 		input
-			.wait_pending()
+			.wait_stream(self.io_stream.raw())
 			.map_err(|error| Error::Invalid(error.to_string()))?;
 		input
 			.check_usable()

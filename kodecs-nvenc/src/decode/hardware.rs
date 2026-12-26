@@ -322,6 +322,7 @@ impl Hardware {
 			}
 			let copy = cuda::PendingCopy::new(
 				self.device.clone(),
+				usize::try_from(info.picture_index).expect("NVDEC picture indices are non-negative"),
 				event,
 				cuda::MappedSurface {
 					api: mapped.api,
@@ -336,6 +337,30 @@ impl Hardware {
 			drop(mapped);
 		}
 		Ok(buffer)
+	}
+
+	/// Complete the pending post-processing that reads `picture_index` before NVDEC can reuse it.
+	/// The parser may decode into a surface before its display callback, so queue-depth retirement
+	/// alone does not establish this per-surface ordering.
+	pub(super) unsafe fn wait_surface(&mut self, picture_index: usize) -> Result<(), cuda::Error> {
+		let Some(position) = self
+			.pending
+			.iter()
+			.position(|copy| copy.picture_index() == picture_index)
+		else {
+			return Ok(());
+		};
+		let copy = self.pending.remove(position);
+		if copy.is_failed() {
+			self.retired = true;
+			return Err(cuda::Error::Invalid("an earlier NVDEC copy failed".into()));
+		}
+		if let Err(error) = copy.complete() {
+			copy.fail();
+			self.retired = true;
+			return Err(error);
+		}
+		Ok(())
 	}
 
 	/// Wait for the oldest copy before mapping another output surface. This keeps

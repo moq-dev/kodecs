@@ -228,7 +228,7 @@ impl State {
 	///
 	/// The context must be current, and `params` the parser's.
 	unsafe fn decode(&mut self, params: *mut CUVIDPICPARAMS) -> Result<(), Error> {
-		let Some(active) = &self.active else {
+		let Some(active) = &mut self.active else {
 			return Err(self.refused.clone().unwrap_or_else(no_sequence));
 		};
 		if self.decodes_this_call >= 16 {
@@ -246,6 +246,10 @@ impl State {
 				"NVDEC CurrPicIdx {index} is outside {surfaces} decode surfaces"
 			)));
 		}
+		// A display callback can have queued post-processing that still reads this decode surface.
+		// Complete that specific copy before cuvidDecodePicture is allowed to reuse CurrPicIdx.
+		// SAFETY: the parser callback owns the current decoder and context.
+		unsafe { active.hardware.wait_surface(index) }?;
 		// SAFETY: as this function requires.
 		unsafe { active.hardware.decode(params) }?;
 		// A paired second field joins the first's picture, which keeps its own timestamp.
