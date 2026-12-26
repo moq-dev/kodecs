@@ -28,7 +28,3 @@ Implementation:
 3. **Validation**:
    - Run `nix develop --command just ci`, `actionlint`, and `zizmor --offline .github`.
    - Measure `swole list` filtered vs unfiltered counts (~441 → ~277) and resulting shard count (`8` → `2` filtered, `4` unfiltered), and time one `opus::decode` case via `quest gate` before/after to verify the `Spec::reference()` speedup.
-
-## Required
-
-- [Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget](/quest/m0/nightly-ci-reliability-and-budget.md) - turns Nightly green first and modifies the same `bench-plan` job in `.github/workflows/nightly.yml` (decided 2026-12-25, afk, `/quest-afk`)

@@ -318,13 +318,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Use creation time so a rerun keeps its original comparison.
+          # Bound reruns by the original creation time. Other jobs can fail independently,
+          # and a green Nightly may have skipped benchmarks entirely.
           started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
-          base=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs" \
-            -f branch=main -f event=schedule -f created="<$started" -F per_page=1 \
-            --jq '.workflow_runs[0].head_sha // ""')
+          runs=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs" \
+            -f branch=main -f event=schedule -f created="<$started" -F per_page=100 --paginate \
+            --jq '.workflow_runs[] | [.id, .head_sha] | @tsv')
+          base=
+          while read -r run_id sha; do
+            [[ -n $run_id ]] || break
+            report=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+              --paginate --jq '.jobs[] | select(.name == "Report Rust benchmarks") | .conclusion')
+            if [[ $report == success ]]; then
+              base=$sha
+              echo "Using Nightly run $run_id ($base)."
+              break
+            fi
+          done <<< "$runs"
           if [[ -z $base ]]; then
-            echo "No preceding scheduled Nightly. This run measures the current tree."
+            echo "No preceding passing Nightly benchmark report. This run measures the current tree."
           elif ! git cat-file -e "$base^{commit}"; then
             # A full fetch, as a shallow one would leave a writer's checkout shallow.
             git fetch --no-tags origin "$base"
@@ -339,7 +351,19 @@ jobs:
           fi
           echo "sha=$base" >> "$GITHUB_OUTPUT"
 
+          # Skip setup and leave the matrix empty only on unchanged scheduled runs.
+          if [[ $GITHUB_EVENT_NAME == schedule && -n $base ]]; then
+            changes=$(git diff --name-only --no-renames "$base" HEAD -- \
+              'kodecs-*' Cargo.toml Cargo.lock inputs.txt 'flake.*' rust-toolchain.toml justfile)
+            if [[ -z $changes ]]; then
+              echo "Benchmark inputs unchanged since $base."
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        if: steps.baseline.outputs.run == 'true'
         with:
           extra_nix_config: |
             accept-flake-config = true
@@ -351,6 +375,7 @@ jobs:
       # job saves it, on a first attempt; `just bench` fetches whatever a bench job's restore lacks.
       - name: Key the inputs cache
         id: inputs
+        if: steps.baseline.outputs.run == 'true'
         shell: bash
         env:
           BENCH_BASE: ${{ steps.baseline.outputs.sha }}
@@ -358,6 +383,7 @@ jobs:
 
       - name: Restore inputs
         id: restore
+        if: steps.baseline.outputs.run == 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/kodecs
@@ -367,6 +393,7 @@ jobs:
             inputs-${{ runner.os }}-
 
       - name: Fetch inputs
+        if: steps.baseline.outputs.run == 'true'
         shell: bash
         env:
           BENCH_BASE: ${{ steps.baseline.outputs.sha }}
@@ -375,19 +402,19 @@ jobs:
       # A rerun keeps its original baseline, so only a first attempt saves or cleans up, and an
       # older run cannot replace a newer entry.
       - name: Prune inputs
-        if: github.run_attempt == 1 && steps.restore.outputs.cache-hit != 'true'
+        if: steps.baseline.outputs.run == 'true' && github.run_attempt == 1 && steps.restore.outputs.cache-hit != 'true'
         shell: bash
         run: bash .github/inputs-cache.sh prune
 
       - name: Save inputs
-        if: github.run_attempt == 1 && steps.restore.outputs.cache-hit != 'true'
+        if: steps.baseline.outputs.run == 'true' && github.run_attempt == 1 && steps.restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/kodecs
           key: ${{ steps.inputs.outputs.key }}
 
       - name: Delete superseded inputs entries
-        if: github.run_attempt == 1
+        if: steps.baseline.outputs.run == 'true' && github.run_attempt == 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -399,6 +426,7 @@ jobs:
       # dev shell's shellHook puts the shim back ahead of its own Cargo. It comes after the
       # steps that only fetch, so they never see the key.
       - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
+        if: steps.baseline.outputs.run == 'true'
         with:
           auth: oidc
 
@@ -408,6 +436,7 @@ jobs:
       # the suite grows.
       - name: Split benchmarks into shards
         id: list
+        if: steps.baseline.outputs.run == 'true'
         shell: bash
         run: |
           # Default features keep Opus entropy tracing out of the timed encodes, and
@@ -431,6 +460,7 @@ jobs:
   bench:
     name: Rust benchmarks (${{ matrix.shard }})
     needs: bench-plan
+    if: needs.bench-plan.outputs.matrix != ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # id-token: write is for setup-mbx.
@@ -456,7 +486,7 @@ jobs:
             git fetch --no-tags origin "$BENCH_BASE"
           fi
 
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
             accept-flake-config = true
@@ -471,7 +501,7 @@ jobs:
             inputs-v2-${{ runner.os }}-
             inputs-${{ runner.os }}-
 
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # v0.39.20
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
         with:
           auth: oidc
 
@@ -503,8 +533,8 @@ jobs:
   bench-report:
     name: Report Rust benchmarks
     needs: [bench-plan, bench]
+    if: ${{ !cancelled() && needs.bench-plan.result == 'success' && needs.bench-plan.outputs.matrix != '' }}
     runs-on: ubuntu-latest
-    if: ${{ !cancelled() && needs.bench-plan.result == 'success' }}
     timeout-minutes: 10
     permissions:
       contents: read

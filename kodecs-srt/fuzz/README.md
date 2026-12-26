@@ -16,8 +16,8 @@ nix develop --command just fuzz srt_caller
 
 Extra arguments pass through to libFuzzer, so `just fuzz srt_packet -- -max_total_time=300`
 bounds a run, and `just fuzz --minimize srt_packet` shrinks the corpus instead. The Fuzz
-workflow runs each target nightly for five minutes, resumes from the previous run's
-minimized corpus, and uploads failure inputs as workflow artifacts.
+workflow runs each target for five minutes nightly, caches the corpus after each run,
+minimizes it weekly and on manual runs, and uploads failure inputs as workflow artifacts.
 
 ## How it fits together
 

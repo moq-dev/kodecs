@@ -35,7 +35,6 @@ Implementation:
 
 ## Related
 
-- [Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget](/quest/m0/nightly-ci-reliability-and-budget.md) - `m0` Nightly fixes that edit `nightly.yml` first
 - [Cut Nightly Rust benchmark runtime 4x via lazy Opus references and C-reference filtering](/quest/m0/nightly-bench-speedups.md) - `m0` Nightly benchmark changes in `nightly.yml`
 - [Deduplicate flake.lock inputs and move release tools out of shared dev-shell](/quest/m2/dep-trim/nix-flake-and-shells.md) - also edits `flake.nix` `dev-shell` and `devShells.release`
 - [Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically](/quest/m1/split-justfile-and-inputs.md) - sibling conflict-magnet split

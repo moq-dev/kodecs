@@ -51,5 +51,4 @@ Implementation:
 
 ## Related
 
-- [Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget](/quest/m0/nightly-ci-reliability-and-budget.md) - also edits `.github/workflows/fuzz.yml` and `.github/workflows/nightly.yml`
 - [Split Nightly workflow and flake.nix devShells](/quest/m2/split-nightly-and-flake-shells.md) - follow-up splitting `nightly.yml` and `flake.nix` shells
