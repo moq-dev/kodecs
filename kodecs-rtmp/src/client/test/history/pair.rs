@@ -8,7 +8,7 @@ use crate::drive::client::Driven;
 use crate::server::{Message, Request, Step};
 use crate::time::RtmpTimestamp;
 use crate::{Error, Io, Server, server};
-use klaw::{Disabled, History};
+use klaw::{Disabled, History, ReplayCx};
 use std::mem;
 use std::time::Duration;
 
@@ -225,7 +225,7 @@ impl<R: Driven + Role> History for Pair<R> {
 		out.extend(EVENTS);
 	}
 
-	fn replay(&self, history: &[Event]) -> Result<Seen<R>, Disabled> {
+	fn replay(&self, history: &[Event], _cx: &mut ReplayCx) -> Result<Seen<R>, Disabled> {
 		let mut seen = Seen {
 			client: None,
 			server: None,
@@ -285,28 +285,30 @@ impl<R: Driven + Role> History for Pair<R> {
 	}
 }
 
-/// Every history of 12 steps, enough to finish a publish and to refuse one.
+/// A publisher sends its only message when it finishes, so every schedule must end.
 #[test]
 fn a_publishing_client_and_server_agree() {
 	let client = || greeted(Client::publish(config(), "live", "key", SEED));
-	klaw::history(Pair { client }, 12)
-		.cover("Published", |_, seen| {
+	klaw::history(Pair { client })
+		.max_depth(12)
+		.cover_quiet("Published", |_, seen| {
 			matches!(seen.server, Some(Serving::Over(Over::Ended))) && seen.server_received > 0
 		})
-		.cover("Refused", |_, seen| matches!(seen.handed[..], [Handed::Refused(_)]))
+		.cover_quiet("Refused", |_, seen| matches!(seen.handed[..], [Handed::Refused(_)]))
 		.check()
 		.unwrap();
 }
 
-/// Every history of 12 steps, enough to finish a playback and to refuse one.
+/// Playback can send more media indefinitely. Twelve steps reach both a finish and a refusal.
 #[test]
 fn a_playing_client_and_server_agree() {
 	let client = || greeted(Client::play(config(), "live", "key", SEED));
-	klaw::history(Pair { client }, 12)
-		.cover("Played", |_, seen| {
+	klaw::history(Pair { client })
+		.up_to(12)
+		.cover_quiet("Played", |_, seen| {
 			seen.handed.last() == Some(&Handed::End) && seen.server_sent > 0
 		})
-		.cover("Refused", |_, seen| matches!(seen.handed[..], [Handed::Refused(_)]))
+		.cover_quiet("Refused", |_, seen| matches!(seen.handed[..], [Handed::Refused(_)]))
 		.check()
 		.unwrap();
 }

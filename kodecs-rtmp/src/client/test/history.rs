@@ -5,7 +5,7 @@
 use super::*;
 use crate::drive::Replies;
 use crate::drive::client::Driven;
-use klaw::{Disabled, History};
+use klaw::{Disabled, History, ReplayCx};
 
 mod pair;
 
@@ -283,7 +283,7 @@ impl<R: Driven> History for Model<R> {
 		}
 	}
 
-	fn replay(&self, history: &[Event]) -> Result<Seen<R>, Disabled> {
+	fn replay(&self, history: &[Event], _cx: &mut ReplayCx) -> Result<Seen<R>, Disabled> {
 		let mut client = pending((self.client)().poll_ready(Duration::ZERO));
 		let mut replies = Replies::default();
 		replies.receive(&flush(client.io()));
@@ -353,7 +353,8 @@ fn play() -> Client<Player> {
 
 /// Every four events after `start`, the driver's among them.
 fn check<R: Driven>(request: Command, client: fn() -> Client<R>, start: &'static [Event]) {
-	klaw::history(Model { request, client, start }, 4)
+	klaw::history(Model { request, client, start })
+		.up_to(4)
 		.check()
 		.unwrap_or_else(|error| panic!("after {start:?}: {error:?}"));
 }
@@ -376,14 +377,12 @@ fn a_playback_survives_any_server() {
 /// Every four events after the request, which reach every way a publish goes.
 #[test]
 fn a_publish_request_survives_any_server() {
-	klaw::history(
-		Model {
-			request: Command::Publish,
-			client: publish,
-			start: REQUESTED,
-		},
-		4,
-	)
+	klaw::history(Model {
+		request: Command::Publish,
+		client: publish,
+		start: REQUESTED,
+	})
+	.up_to(4)
 	.cover("Refused", |_, seen| seen.handed == [Handed::Refused(Command::Publish)])
 	.cover("Failed", |_, seen| seen.handed == [Handed::Ready, Handed::Failed])
 	.cover("Finished", |_, seen| seen.handed == [Handed::Ready, Handed::Finished])
@@ -394,14 +393,12 @@ fn a_publish_request_survives_any_server() {
 /// Every four events after the request, which reach every way a playback goes.
 #[test]
 fn a_play_request_survives_any_server() {
-	klaw::history(
-		Model {
-			request: Command::Play,
-			client: play,
-			start: REQUESTED,
-		},
-		4,
-	)
+	klaw::history(Model {
+		request: Command::Play,
+		client: play,
+		start: REQUESTED,
+	})
+	.up_to(4)
 	.cover("Refused", |_, seen| seen.handed == [Handed::Refused(Command::Play)])
 	.cover("Early", |_, seen| {
 		matches!(seen.handed[..], [Handed::Ready, Handed::Media(_), Handed::Media(_)])

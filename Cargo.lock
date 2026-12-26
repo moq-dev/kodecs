@@ -457,12 +457,11 @@ dependencies = [
 
 [[package]]
 name = "klaw"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fafea5c51de2045cbad74726a14f5511391f256517118bdfaedcc7c92d80c14"
+checksum = "df65f3de13a13b90fd07a8e999071b65a1ad247412b54d05b9c06bec9d41a460"
 dependencies = [
  "hashbrown",
- "siphasher",
 ]
 
 [[package]]
@@ -962,12 +961,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "siphasher"
-version = "1.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
 
 [[package]]
 name = "swole"

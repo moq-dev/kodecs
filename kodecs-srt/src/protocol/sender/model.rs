@@ -8,7 +8,7 @@ use std::{
 	panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 
 use super::*;
 use crate::protocol::{
@@ -323,11 +323,8 @@ fn holds(rule: &'static str, check: impl FnOnce()) -> Result<(), &'static str> {
 	catch_unwind(AssertUnwindSafe(check)).map_err(|_| rule)
 }
 
-impl Machine for Arq {
-	type Event = Event;
-	type Output = ();
-
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+impl Arq {
+	fn apply(&mut self, event: Event) -> Result<(), Disabled> {
 		use Event::*;
 		let now = self.now;
 		let (forward_room, back_room) = self.room();
@@ -391,20 +388,11 @@ impl Machine for Arq {
 		self.canonicalize();
 		Ok(())
 	}
-
-	fn invariant(&self) -> Result<(), &'static str> {
-		// Each buffer stays within its size, counts its bytes, and keeps its loss list and
-		// timers on packets it holds.
-		holds("SendBufferConsistent", || self.send.assert_bounded())?;
-		holds("ReceiveBufferConsistent", || self.receiver.arq.assert_bounded())?;
-		if !self.released.is_sorted_by(|a, b| a < b) {
-			return Err("ReleasedInOrder");
-		}
-		Ok(())
-	}
 }
 
-impl Explore for Arq {
+impl Machine for Arq {
+	type Event = Event;
+
 	fn events(&self, out: &mut Vec<Event>) {
 		use Event::*;
 		out.extend([Push, Tick]);
@@ -417,6 +405,24 @@ impl Explore for Arq {
 		if self.budget.forgeries > 0 {
 			out.extend((0..self.forgeries().len()).map(Forge));
 		}
+	}
+
+	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let mut next = self.clone();
+		next.apply(event)?;
+		cx.replace(next);
+		Ok(())
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		// Each buffer stays within its size, counts its bytes, and keeps its loss list and
+		// timers on packets it holds.
+		holds("SendBufferConsistent", || self.send.assert_bounded())?;
+		holds("ReceiveBufferConsistent", || self.receiver.arq.assert_bounded())?;
+		if !self.released.is_sorted_by(|a, b| a < b) {
+			return Err("ReleasedInOrder");
+		}
+		Ok(())
 	}
 
 	fn quiet(&self) -> Result<(), &'static str> {
@@ -435,18 +441,15 @@ enum Class {
 impl Fair for Arq {
 	type Class = Class;
 
-	fn fairness(&self, event: &Event) -> Option<Class> {
-		Some(match event {
+	fn fairness(&self, event: &Event, _next: &Self, out: &mut Vec<Fairness<Class>>) {
+		let class = match event {
 			Event::Push => Class::Push,
 			Event::Tick => Class::Tick,
 			Event::Forward(_) => Class::Forward,
 			Event::Back(_) => Class::Back,
-			_ => return None,
-		})
-	}
-
-	fn strong(_: &Class) -> bool {
-		false
+			_ => return,
+		};
+		out.push(Fairness::Weak(class));
 	}
 }
 
@@ -459,14 +462,14 @@ fn check(budget: Budget) {
 		.max_states(MAX_STATES)
 		.live(&settles)
 		.unwrap();
-	assert!(stats.distinct > 1_000, "{stats:?}");
+	assert!(stats.stats.distinct > 1_000, "{stats:?}");
 }
 
 /// Whether some state of a model with `budget` reaches `goal`.
 fn reaches(budget: Budget, goal: impl Fn(&Arq) -> bool) -> bool {
 	klaw::checker(Arq::new(budget))
 		.max_states(MAX_STATES)
-		.find(|model, _| goal(model))
+		.find(goal)
 		.unwrap()
 		.is_some()
 }
@@ -521,5 +524,5 @@ fn arq_survives_forgeries() {
 	.max_states(MAX_STATES)
 	.check()
 	.unwrap();
-	assert!(stats.distinct > 1_000, "{stats:?}");
+	assert!(stats.stats.distinct > 1_000, "{stats:?}");
 }

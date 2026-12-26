@@ -1,7 +1,7 @@
 //! Model-checks HaiCrypt key rotation: the sender's [`Encryption`] and the receiver's
 //! [`Decryption`] over a network that delays, reorders, loses, and replays key material.
 
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 
 use super::*;
 use crate::{
@@ -218,11 +218,8 @@ impl KeyRotation {
 	}
 }
 
-impl Machine for KeyRotation {
-	type Event = Event;
-	type Output = ();
-
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+impl KeyRotation {
+	fn apply(&mut self, event: Event) -> Result<(), Disabled> {
 		use Event::*;
 		match event {
 			Send if self.sending() && !self.delayed() => self.send(),
@@ -262,6 +259,30 @@ impl Machine for KeyRotation {
 		}
 		Ok(())
 	}
+}
+
+impl Machine for KeyRotation {
+	type Event = Event;
+
+	fn events(&self, out: &mut Vec<Event>) {
+		use Event::*;
+		out.extend([Send, Skip, DeliverData]);
+		for i in 0..self.requests.len() {
+			out.extend([DeliverRequest(i), LoseRequest(i)]);
+		}
+		for i in 0..self.responses.len() {
+			out.extend([DeliverResponse(i), LoseResponse(i)]);
+		}
+		out.extend((0..self.announced.len()).map(ReplayRequest));
+		out.extend((0..self.acknowledged.len()).map(ReplayResponse));
+	}
+
+	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let mut next = self.clone();
+		next.apply(event)?;
+		cx.replace(next);
+		Ok(())
+	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
 		// Each packet the sender still retransmits decrypts at the receiver, whichever key
@@ -299,23 +320,8 @@ impl Machine for KeyRotation {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for KeyRotation {
-	fn events(&self, out: &mut Vec<Event>) {
-		use Event::*;
-		out.extend([Send, Skip, DeliverData]);
-		for i in 0..self.requests.len() {
-			out.extend([DeliverRequest(i), LoseRequest(i)]);
-		}
-		for i in 0..self.responses.len() {
-			out.extend([DeliverResponse(i), LoseResponse(i)]);
-		}
-		out.extend((0..self.announced.len()).map(ReplayRequest));
-		out.extend((0..self.acknowledged.len()).map(ReplayResponse));
-	}
-
-	fn transition(&self, _: &Event, next: &Self, _: &[()]) -> Result<(), &'static str> {
+	fn transition(&self, _: &Event, next: &Self) -> Result<(), &'static str> {
 		// An AES-CTR keystream encrypts one packet.
 		if let Some(keystream) = next.keystreams.get(self.keystreams.len())
 			&& self.keystreams.contains(keystream)
@@ -341,18 +347,15 @@ enum Class {
 impl Fair for KeyRotation {
 	type Class = Class;
 
-	fn fairness(&self, event: &Event) -> Option<Class> {
-		match event {
-			Event::Send => Some(Class::Send),
-			Event::DeliverData => Some(Class::Data),
-			Event::DeliverRequest(_) => Some(Class::Request),
-			Event::DeliverResponse(_) => Some(Class::Response),
-			_ => None,
-		}
-	}
-
-	fn strong(_: &Class) -> bool {
-		false
+	fn fairness(&self, event: &Event, _next: &Self, out: &mut Vec<Fairness<Class>>) {
+		let class = match event {
+			Event::Send => Class::Send,
+			Event::DeliverData => Class::Data,
+			Event::DeliverRequest(_) => Class::Request,
+			Event::DeliverResponse(_) => Class::Response,
+			_ => return,
+		};
+		out.push(Fairness::Weak(class));
 	}
 }
 
@@ -368,6 +371,7 @@ fn check(budget: Budget) -> usize {
 		.max_states(MAX_STATES)
 		.live(&rotates)
 		.unwrap()
+		.stats
 		.distinct
 }
 
@@ -375,7 +379,7 @@ fn check(budget: Budget) -> usize {
 fn reaches(budget: Budget, goal: fn(&KeyRotation) -> bool) -> bool {
 	klaw::checker(KeyRotation::new(budget))
 		.max_states(MAX_STATES)
-		.find(|model, _| goal(model))
+		.find(goal)
 		.unwrap()
 		.is_some()
 }

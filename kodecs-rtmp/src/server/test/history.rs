@@ -3,7 +3,7 @@
 //! at any time, each replayed on a fresh connection.
 
 use super::*;
-use klaw::{Disabled, History};
+use klaw::{Disabled, History, ReplayCx};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
@@ -425,10 +425,14 @@ impl History for Model {
 		}
 	}
 
-	fn replay(&self, history: &[Event]) -> Result<Seen, Disabled> {
+	fn replay(&self, history: &[Event], cx: &mut ReplayCx) -> Result<Seen, Disabled> {
 		let mut seen = Seen::new();
 		for (index, event) in self.start.iter().chain(history).enumerate() {
 			seen.step(*event, Duration::from_millis(index as u64 + 1))?;
+			if let Some(rule) = seen.broken {
+				cx.rule(Err(rule));
+				break;
+			}
 		}
 		Ok(seen)
 	}
@@ -451,7 +455,8 @@ const PLAYING: &[Event] = &[Event::Connect, Event::CreateStream, Event::Play, Ev
 
 /// Every four events after `start`, the driver's among them.
 fn check(start: &'static [Event]) {
-	klaw::history(Model { start }, 4)
+	klaw::history(Model { start })
+		.up_to(4)
 		.check()
 		.unwrap_or_else(|error| panic!("after {start:?}: {error:?}"));
 }
@@ -475,7 +480,8 @@ fn a_playback_survives_any_client() {
 #[test]
 fn a_request_survives_any_client() {
 	let over = |want| move |_: &Model, seen: &Seen| matches!(seen.role(), Role::Over(over) if *over == want);
-	klaw::history(Model { start: CREATED }, 4)
+	klaw::history(Model { start: CREATED })
+		.up_to(4)
 		.cover("Publishing", |_, seen| {
 			matches!(seen.role(), Role::Publisher(_)) && !seen.media.is_empty()
 		})

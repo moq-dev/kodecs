@@ -5,7 +5,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use klaw::{Disabled, History};
+use klaw::{Disabled, History, ReplayCx};
 use rand::{SeedableRng, rngs::StdRng};
 
 use super::*;
@@ -453,7 +453,7 @@ impl History for Handshakes {
 		out.push(Event::Tick);
 	}
 
-	fn replay(&self, history: &[Event]) -> Result<Run, Disabled> {
+	fn replay(&self, history: &[Event], cx: &mut ReplayCx) -> Result<Run, Disabled> {
 		let mut run = Run::new();
 		for event in history {
 			// Once a rule breaks, the rest of the history only extends a reported failure.
@@ -464,9 +464,14 @@ impl History for Handshakes {
 				Ok(stepped) => stepped?,
 				Err(_) => run.break_rule("NoPanic"),
 			}
+			if let Some(rule) = run.broken {
+				cx.rule(Err(rule));
+				break;
+			}
 		}
 		if !run.hears() {
 			run.break_rule("ConnectionsHearTheirCallers");
+			cx.rule(Err("ConnectionsHearTheirCallers"));
 		}
 		Ok(run)
 	}
@@ -502,7 +507,8 @@ impl History for Handshakes {
 /// connects callers it accepted.
 #[test]
 fn handshakes() {
-	let coverage = klaw::history(Handshakes, DEPTH)
+	let coverage = klaw::history(Handshakes)
+		.up_to(DEPTH)
 		.cover("open", |_, run| {
 			matches!(run.callers[..], [Caller { dial: Dial::Open, .. }])
 		})

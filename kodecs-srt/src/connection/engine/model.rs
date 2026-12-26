@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use klaw::{Disabled, History};
+use klaw::{Disabled, History, ReplayCx};
 use rand::{SeedableRng, rngs::StdRng};
 
 use crate::{
@@ -198,8 +198,6 @@ struct Run {
 	repaired: bool,
 	/// Whether the listener's answer to a key refresh reached the caller.
 	refresh_answered: bool,
-	/// The first rule a step broke.
-	broken: Option<&'static str>,
 }
 
 impl Run {
@@ -265,19 +263,6 @@ impl Run {
 			_ => return Err(Disabled),
 		})
 	}
-
-	/// Apply `event`, recording a broken rule or a panic.
-	fn apply(&mut self, event: Event) -> Result<(), Disabled> {
-		let stepped = catch_unwind(AssertUnwindSafe(|| self.step(event)));
-		let rule = match stepped {
-			Ok(stepped) => stepped?.err(),
-			Err(_) => Some("NoPanic"),
-		};
-		if let Some(rule) = rule {
-			self.broken.get_or_insert(rule);
-		}
-		Ok(())
-	}
 }
 
 /// What both handshakes produced, from which each replay opens its own pair.
@@ -304,7 +289,7 @@ impl History for Link {
 		out.push(Event::Tick);
 	}
 
-	fn replay(&self, history: &[Event]) -> Result<Run, Disabled> {
+	fn replay(&self, history: &[Event], cx: &mut ReplayCx) -> Result<Run, Disabled> {
 		let mut run = Run {
 			now: Instant::ZERO,
 			caller: Peer::new(&self.caller),
@@ -314,22 +299,20 @@ impl History for Link {
 			lost: Vec::new(),
 			repaired: false,
 			refresh_answered: false,
-			broken: None,
 		};
 		for event in history {
-			// Once a rule breaks, the rest of the history only extends a reported failure.
-			if run.broken.is_some() {
+			cx.rule(match catch_unwind(AssertUnwindSafe(|| run.step(*event))) {
+				Ok(stepped) => stepped?,
+				Err(_) => Err("NoPanic"),
+			});
+			if cx.broken().is_some() {
 				break;
 			}
-			run.apply(*event)?;
 		}
 		Ok(run)
 	}
 
 	fn invariant(&self, run: &Run) -> Result<(), &'static str> {
-		if let Some(rule) = run.broken {
-			return Err(rule);
-		}
 		// klaw checks every accepted prefix, so this sees the buffers after each event.
 		let bounded = catch_unwind(AssertUnwindSafe(|| {
 			run.caller.engine.assert_bounded();
@@ -363,7 +346,8 @@ impl History for Link {
 fn link() {
 	let link = handshake();
 	let initial_keys = Peer::new(&link.caller).engine.stream_keys().cloned();
-	let coverage = klaw::history(link, DEPTH)
+	let coverage = klaw::history(link)
+		.up_to(DEPTH)
 		.cover("released", |_, run| !run.listener.released.is_empty())
 		.cover("repaired", |_, run| run.repaired)
 		.cover("refreshed", |_, run| {

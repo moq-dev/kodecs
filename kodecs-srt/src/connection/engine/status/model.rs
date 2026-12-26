@@ -2,7 +2,7 @@
 //! connection, driven as `Engine::run_timers` and `Engine::next_timer` drive it. The
 //! application may close, abort, and disconnect at any time, as often as it likes.
 
-use klaw::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Fair, Fairness, Machine, Property, Step};
 
 use super::*;
 
@@ -148,11 +148,8 @@ impl Shutdown {
 	}
 }
 
-impl Machine for Shutdown {
-	type Event = Event;
-	type Output = ();
-
-	fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+impl Shutdown {
+	fn apply(&mut self, event: Event) -> Result<(), Disabled> {
 		use Event::*;
 		let now = self.now;
 		match event {
@@ -223,6 +220,38 @@ impl Machine for Shutdown {
 		self.record();
 		Ok(())
 	}
+}
+
+impl Machine for Shutdown {
+	type Event = Event;
+
+	fn events(&self, out: &mut Vec<Event>) {
+		use Event::*;
+		out.extend([
+			CloseData,
+			Send(Duration::from_secs(1)),
+			Send(Duration::from_secs(3)),
+			ShutdownPacket,
+			PeerIdle,
+			Abort(Reason::Aborted),
+			Abort(Reason::Protocol),
+			Disconnect,
+			Receive,
+			Flush(Duration::ZERO),
+			Flush(Duration::from_secs(1)),
+			Drain,
+			Transmit,
+			Advance,
+			Wake,
+		]);
+	}
+
+	fn step(&self, event: Event, cx: &mut Step<'_, Self>) -> Result<(), Disabled> {
+		let mut next = self.clone();
+		next.apply(event)?;
+		cx.replace(next);
+		Ok(())
+	}
 
 	fn invariant(&self) -> Result<(), &'static str> {
 		if self.status.close_cause().is_some() != (self.closing() || self.status.is_closed()) {
@@ -253,31 +282,8 @@ impl Machine for Shutdown {
 		}
 		Ok(())
 	}
-}
 
-impl Explore for Shutdown {
-	fn events(&self, out: &mut Vec<Event>) {
-		use Event::*;
-		out.extend([
-			CloseData,
-			Send(Duration::from_secs(1)),
-			Send(Duration::from_secs(3)),
-			ShutdownPacket,
-			PeerIdle,
-			Abort(Reason::Aborted),
-			Abort(Reason::Protocol),
-			Disconnect,
-			Receive,
-			Flush(Duration::ZERO),
-			Flush(Duration::from_secs(1)),
-			Drain,
-			Transmit,
-			Advance,
-			Wake,
-		]);
-	}
-
-	fn transition(&self, event: &Event, next: &Self, _: &[()]) -> Result<(), &'static str> {
+	fn transition(&self, event: &Event, next: &Self) -> Result<(), &'static str> {
 		use Event::*;
 		let cause = match event {
 			CloseData => Some(Reason::Local),
@@ -330,19 +336,17 @@ enum Class {
 impl Fair for Shutdown {
 	type Class = Class;
 
-	fn fairness(&self, event: &Event) -> Option<Class> {
-		match event {
-			Event::Flush(_) | Event::Drain if self.stalls => None,
-			Event::Flush(_) => Some(Class::Flush),
-			Event::Drain => Some(Class::Drain),
-			Event::Transmit => Some(Class::Transmit),
-			Event::Wake => Some(Class::Wake),
-			_ => None,
-		}
-	}
-
-	fn strong(_: &Class) -> bool {
-		false
+	fn fairness(&self, event: &Event, _next: &Self, out: &mut Vec<Fairness<Class>>) {
+		let class = match event {
+			Event::Flush(_) if self.stalls => return,
+			Event::Drain if self.stalls => return,
+			Event::Flush(_) => Class::Flush,
+			Event::Drain => Class::Drain,
+			Event::Transmit => Class::Transmit,
+			Event::Wake => Class::Wake,
+			_ => return,
+		};
+		out.push(Fairness::Weak(class));
 	}
 }
 
@@ -362,7 +366,7 @@ fn shutdown_closes() {
 			.max_states(MAX_STATES)
 			.live(&closes)
 			.unwrap();
-		assert!(stats.distinct > 1_000, "{stats:?}");
+		assert!(stats.stats.distinct > 1_000, "{stats:?}");
 	}
 }
 
@@ -372,7 +376,7 @@ fn shutdown_reaches_each_close() {
 	let witness = |goal: fn(&Shutdown) -> bool| {
 		klaw::checker(Shutdown::new(false))
 			.max_states(MAX_STATES)
-			.find(|model, _| goal(model))
+			.find(goal)
 			.unwrap()
 			.is_some()
 	};
@@ -381,7 +385,7 @@ fn shutdown_reaches_each_close() {
 		assert!(
 			klaw::checker(Shutdown::new(false))
 				.max_states(MAX_STATES)
-				.find(|m, _| m.send_flushed
+				.find(|m| m.send_flushed
 					&& m.output_empty
 					&& m.receiver_deadline.is_none()
 					&& matches!(m.status.sender, SenderStatus::Shutdown(timeout)

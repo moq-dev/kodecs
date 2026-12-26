@@ -37,7 +37,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 # Model-checks the H.264 and H.265 DPBs over every bounded picture-management history.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-klaw = "0.6.0"
+klaw = "0.7"
 # The ITU H.264 streams `just vaapi` decodes. Path-only, as it is unpublished.
 kodecs-h264-harness = { path = "../kodecs-h264-harness" }
 

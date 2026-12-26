@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use klaw::{Disabled, History};
+use klaw::{Disabled, History, ReplayCx};
 use rand::{SeedableRng, rngs::StdRng};
 
 use super::*;
@@ -257,7 +257,7 @@ impl History for Calls {
 		]);
 	}
 
-	fn replay(&self, history: &[Call]) -> Result<Run, Disabled> {
+	fn replay(&self, history: &[Call], cx: &mut ReplayCx) -> Result<Run, Disabled> {
 		let mut run = Run::new(matches!(self, Self::Accepted));
 		if let Self::Accepted = self {
 			run.turn(&mut Vec::new());
@@ -271,6 +271,10 @@ impl History for Calls {
 		}
 		for call in history {
 			run.call(*call)?;
+			if let Some(rule) = run.broken {
+				cx.rule(Err(rule));
+				break;
+			}
 		}
 		Ok(run)
 	}
@@ -291,8 +295,8 @@ impl History for Settled {
 		self.0.events(history, run, out);
 	}
 
-	fn replay(&self, history: &[Call]) -> Result<Run, Disabled> {
-		let mut run = self.0.replay(history)?;
+	fn replay(&self, history: &[Call], cx: &mut ReplayCx) -> Result<Run, Disabled> {
+		let mut run = self.0.replay(history, cx)?;
 		if run.reason.is_some() {
 			run.settle();
 		}
@@ -320,7 +324,8 @@ impl History for Settled {
 }
 
 fn check(start: Calls, depth: usize) {
-	let covered = klaw::history(Settled(start), depth)
+	let covered = klaw::history(Settled(start))
+		.up_to(depth)
 		.cover("local", |_, run| run.over() && run.reason == Some(Reason::Local))
 		.cover("aborted", |_, run| run.over() && run.reason == Some(Reason::Aborted))
 		.cover("socket", |_, run| run.over() && run.reason == Some(Reason::Socket))
@@ -347,14 +352,18 @@ fn calls_in_any_order_once_accepted() {
 #[test]
 fn calls_reach_what_they_check() {
 	let find = |goal: fn(&Run) -> bool| {
-		klaw::history(Settled(Calls::Dialed), 5)
+		klaw::history(Settled(Calls::Dialed))
+			.up_to(5)
 			.find(|_, run| goal(run))
-			.unwrap();
+			.unwrap()
+			.expect("a dialed connection reaches the goal");
 	};
 	// An abort still refuses a caller once a close began.
-	klaw::history(Settled(Calls::Accepted), 2)
+	klaw::history(Settled(Calls::Accepted))
+		.up_to(2)
 		.find(|_, run| run.peer.refused() && run.reason == Some(Reason::Local))
-		.unwrap();
+		.unwrap()
+		.expect("an abort after close refuses the caller");
 	find(|run| run.over() && run.reason == Some(Reason::Shutdown));
 	// Media that arrived before the socket was lost is still released.
 	find(|run| run.over() && run.reason == Some(Reason::Socket) && run.released > 0);

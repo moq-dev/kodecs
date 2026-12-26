@@ -28,7 +28,7 @@ libloading = "0.9"
 
 # Model-checks which leased buffers go back to PipeWire, over every bounded history.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-klaw = "0.6.0"
+klaw = "0.7"
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.

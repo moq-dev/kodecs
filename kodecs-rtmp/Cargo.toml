@@ -28,7 +28,7 @@ rand = "0.10.1"
 thiserror = "2"
 
 [dev-dependencies]
-klaw = "0.6.0"
+klaw = "0.7"
 proptest = "1.12.0"
 # Must speak the wire protocol of the swole CLI flake.nix pins.
 swole = "0.3.0"

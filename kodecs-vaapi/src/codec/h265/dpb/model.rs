@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use klaw::{Disabled, History};
+use klaw::{Disabled, History, ReplayCx};
 use kodecs_h265::Sps;
 
 use super::Dpb;
@@ -256,7 +256,7 @@ impl History for Model {
 		out.push(Event::Drain);
 	}
 
-	fn replay(&self, history: &[Event]) -> Result<Observation, Disabled> {
+	fn replay(&self, history: &[Event], _cx: &mut ReplayCx) -> Result<Observation, Disabled> {
 		let mut dpb = Dpb::default();
 		dpb.set_max_num_pics(MAX_NUM_PICS);
 		let mut driver = Driver {
@@ -358,7 +358,8 @@ fn history() {
 	let mut sps = Sps::default();
 	sps.max_dec_pic_buffering_minus1[0] = (MAX_NUM_PICS - 1) as u8;
 	sps.max_num_reorder_pics[0] = MAX_NUM_REORDER;
-	if let Err(err) = klaw::history(Model { sps }, 6)
+	if let Err(err) = klaw::history(Model { sps })
+		.up_to(6)
 		.cover("bumped_full", |_, obs| obs.bumped_full)
 		.cover("long_term_replaced", |_, obs| obs.long_term_replaced)
 		.cover("drained", |_, obs| obs.drained)

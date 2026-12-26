@@ -1,7 +1,7 @@
 //! Every bounded picture sequence replayed through the real [`Dpb`] the way `decode.rs`
 //! drives it, checked with `klaw::history`.
 
-use klaw::{Disabled, History};
+use klaw::{Disabled, History, ReplayCx};
 
 use kodecs_h264::Sps;
 
@@ -310,7 +310,7 @@ impl History for Model {
 		out.push(Event::Drain);
 	}
 
-	fn replay(&self, history: &[Event]) -> Result<Observation, Disabled> {
+	fn replay(&self, history: &[Event], _cx: &mut ReplayCx) -> Result<Observation, Disabled> {
 		let mut dpb = Dpb::default();
 		dpb.set_limits(MAX_NUM_PICS, DECLARED_REORDER);
 		let mut driver = Driver {
@@ -412,7 +412,8 @@ fn reordering() {
 		&[Marking::NonRef, Marking::Sliding, Marking::ForgetAll],
 		true,
 	);
-	if let Err(err) = klaw::history(model, 6)
+	if let Err(err) = klaw::history(model)
+		.up_to(6)
 		.cover("bumped_full", |_, obs| obs.bumped_full)
 		.cover("drained", |_, obs| obs.drained)
 		.cover("limit_raised", |_, obs| obs.dpb.reorder_shortfall > 0)
@@ -440,7 +441,8 @@ fn marking() {
 		],
 		false,
 	);
-	if let Err(err) = klaw::history(model, 6)
+	if let Err(err) = klaw::history(model)
+		.up_to(6)
 		.cover("bumped_full", |_, obs| obs.bumped_full)
 		.cover("long_term_replaced", |_, obs| obs.long_term_replaced)
 		.cover("drained", |_, obs| obs.drained)

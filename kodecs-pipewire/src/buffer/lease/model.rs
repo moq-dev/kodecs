@@ -4,7 +4,7 @@
 
 use std::{collections::VecDeque, ptr};
 
-use klaw::{Disabled, History};
+use klaw::{Disabled, History, ReplayCx};
 
 use super::*;
 use crate::spa::sys::spa_buffer;
@@ -97,7 +97,6 @@ impl Drop for Mock {
 
 #[derive(Default)]
 struct Seen {
-	broken: Option<&'static str>,
 	owners: [Owner; SLOTS],
 	/// Leases some thread still holds.
 	held: Vec<usize>,
@@ -129,7 +128,7 @@ impl History for Model {
 		out.extend([Event::Replace, Event::Destroy]);
 	}
 
-	fn replay(&self, history: &[Event]) -> Result<Seen, Disabled> {
+	fn replay(&self, history: &[Event], cx: &mut ReplayCx) -> Result<Seen, Disabled> {
 		let (pool, returned) = Pool::new().unwrap();
 		let mut stream = Some((pool, returned));
 		let mut mock = Mock::new();
@@ -165,7 +164,7 @@ impl History for Model {
 						let id = seen.returning.pop_front().expect("a lease returned twice");
 						match pool.reclaim(ticket).map(|buffer| mock.queue(buffer, id)) {
 							Some(Ok(())) => seen.requeued += 1,
-							Some(Err(rule)) => seen.broken = Some(rule),
+							Some(Err(rule)) => cx.rule(Err(rule)),
 							None => seen.stale += 1,
 						}
 					}
@@ -189,9 +188,6 @@ impl History for Model {
 	}
 
 	fn invariant(&self, seen: &Seen) -> Result<(), &'static str> {
-		if let Some(rule) = seen.broken {
-			return Err(rule);
-		}
 		// Every buffer out of a live stream has a lease that will give it back.
 		let returns = |id: &usize| seen.held.contains(id) || seen.returning.contains(id);
 		if !seen.destroyed && !seen.owners.iter().flatten().all(returns) {
@@ -212,13 +208,14 @@ impl History for Model {
 /// A dropped lease queues its own buffer once, and nothing after a removal or the stream.
 #[test]
 fn leases_queue_only_their_own_buffers() {
-	klaw::history(Model, DEPTH)
+	klaw::history(Model)
+		.up_to(DEPTH)
 		.cover("requeued", |_, seen| seen.requeued == SLOTS)
 		// A stale lease returns while its slot's next buffer is leased, by address the same one.
 		.cover("stale under a new lease", |_, seen| {
 			seen.stale == 1 && seen.held.len() == 1 && seen.owners.contains(&Some(seen.held[0]))
 		})
-		.cover("outlived its stream", |_, seen| {
+		.cover_quiet("outlived its stream", |_, seen| {
 			seen.orphaned == 1 && seen.held.is_empty()
 		})
 		.check()
@@ -228,7 +225,7 @@ fn leases_queue_only_their_own_buffers() {
 #[test]
 #[cfg_attr(miri, ignore = "replays every history twice")]
 fn audited() {
-	klaw::history(Model, 5).audit().check().unwrap();
+	klaw::history(Model).up_to(5).audit().check().unwrap();
 }
 
 /// What a lease holds stays usable after the buffer and its descriptors are gone.
