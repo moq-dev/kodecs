@@ -11,7 +11,7 @@ still recycle surfaces normally), and 4:2:0 DMA-BUF imports and NV12 resize /
 download paths handle odd dimensions without truncating or splitting chroma.
 
 Non-goal: changing VA-API's async pipeline architecture (owned by
-[vaapi.md](/quest/m2/hw-async-pipeline/vaapi.md)).
+vaapi.md).
 
 ## Plan
 
@@ -139,7 +139,3 @@ Implementation steps:
 ## Hosts
 
 - linux - `kodecs-vaapi` builds and runs mock tests on Linux
-
-## Related
-
-- [Pipeline kodecs-vaapi encode and decode with reusable staging](/quest/m2/hw-async-pipeline/vaapi.md) - active PR refactors `encode.rs`, `decode.rs`, `image.rs`, and `dmabuf.rs`; coordinate or rebase cleanly against it

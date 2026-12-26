@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, Weak};
 
-use anyhow::{anyhow, Context as _};
+use anyhow::Context as _;
 
 use crate::{bindings, Display, Surface, UsageHint, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420};
 
@@ -69,7 +69,7 @@ impl SurfacePool {
 						Some(self.hint),
 						vec![()],
 					)
-					.map_err(|e| anyhow!("create a {}x{} surface: {e:?}", self.width, self.height))?
+					.with_context(|| format!("create a {}x{} surface", self.width, self.height))?
 					.pop()
 					.context("VA-API returned an empty surface list")?;
 				self.allocated.set(self.allocated.get() + 1);

@@ -157,5 +157,4 @@ Implementation steps:
 
 ## Related
 
-- [Pipeline kodecs-vaapi encode and decode with reusable staging](/quest/m2/hw-async-pipeline/vaapi.md) - active PR modifies `kodecs-vaapi/src/decode.rs`; coordinate or rebase cleanly against it
 - [#633](https://github.com/moq-dev/kodecs/issues/633) - separate VA-API H.264 `redundant_pic_cnt > 0` skip issue

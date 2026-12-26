@@ -116,7 +116,3 @@ Implementation steps:
 ## Hosts
 
 - linux - `kodecs-vaapi` builds and runs mock tests on Linux
-
-## Related
-
-- [Pipeline kodecs-vaapi encode and decode with reusable staging](/quest/m2/hw-async-pipeline/vaapi.md) - active PR restructures VA-API error types and submission; coordinate or rebase cleanly against it

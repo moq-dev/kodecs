@@ -16,8 +16,12 @@ and
 [cros-libva](https://github.com/chromeos/cros-libva) and
 [cros-codecs](https://github.com/chromeos/cros-codecs), respectively.
 
-`moq-video` uses this crate for its VA-API backend. See the [migration guide](MIGRATE.md)
-when upgrading from [`moq-vaapi`](https://github.com/moq-dev/vaapi).
+Use `submit_nv12` or `submit_dmabuf` to queue encoder input and `submit` for
+one Annex-B decoder access unit. Receive into a reusable vector or export
+decoded surfaces as DMA-BUFs. Both queues default to depth one. Increase
+`queue_depth` to overlap CPU work with GPU processing. The [migration guide](MIGRATE.md)
+covers draining, input ownership, error recovery and upgrading from
+[`moq-vaapi`](https://github.com/moq-dev/vaapi).
 
 ## What it does
 
