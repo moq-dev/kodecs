@@ -2,7 +2,7 @@ use super::{coded_size, quantizers, Codec, Encoded, Encoder};
 use crate::dmabuf::{DmaBuf, Plane};
 use crate::mock::{Mock, Segment, State};
 use crate::testing::encode_config;
-use crate::{Error, VAEntrypoint, VA_FOURCC_NV12};
+use crate::{Color, Error, VAEntrypoint, VA_FOURCC_NV12};
 
 #[test]
 fn a_size_past_usize_or_u32_is_refused() {
@@ -100,6 +100,18 @@ fn dmabuf(width: u32) -> DmaBuf {
 	}
 }
 
+fn p010_dmabuf(color: Option<Color>) -> DmaBuf {
+	DmaBuf {
+		drm_format: crate::dmabuf::drm::P010,
+		modifier: 0,
+		width: 64,
+		height: 64,
+		planes: [0, 64 * 64 * 2].map(|offset| Plane { offset, pitch: 128 }).to_vec(),
+		fd: std::fs::File::open("/dev/null").expect("open /dev/null").into(),
+		color,
+	}
+}
+
 fn coded(keyframe: bool) -> Encoded {
 	Encoded {
 		data: vec![7],
@@ -121,6 +133,18 @@ fn a_keyframe_is_flagged_when_due_or_forced() {
 		coded(false)
 	);
 	assert_eq!(encoder.encode_dmabuf(dmabuf(128), true).expect("scaled"), coded(true));
+}
+
+#[test]
+fn untagged_p010_is_refused_but_sdr_tagged_p010_is_converted() {
+	let (mut encoder, mock) = fake_encoder(100);
+	let refused = encoder.encode_dmabuf(p010_dmabuf(None), false);
+	assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
+	assert!(mock.state().imports.is_empty());
+	let encoded = encoder
+		.encode_dmabuf(p010_dmabuf(Some(Color::BT709)), false)
+		.expect("SDR P010 converts");
+	assert_eq!(encoded, coded(true));
 }
 
 /// Only an input the driver will not take is refused. Either way the next picture carries on the

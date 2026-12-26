@@ -1,7 +1,121 @@
 use super::*;
 use crate::mock::{Call, Mock, State};
-use crate::testing::{inode, surface_with};
-use crate::{VA_FOURCC_NV12, VA_RT_FORMAT_YUV420};
+use crate::testing::{blank_surface, inode, surface_with};
+use crate::{
+	VA_FOURCC_BGRX, VA_FOURCC_NV12, VA_FOURCC_P010, VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420, VA_RT_FORMAT_YUV420_10,
+};
+
+#[test]
+fn explicit_pipeline_describes_rgb_and_420_siting() {
+	let (display, _mock) = Mock::open(State::default());
+	let rgb = blank_surface(&display, VA_FOURCC_BGRX, VA_RT_FORMAT_RGB32, (64, 64));
+	let mut params = pipeline(&rgb, VA_RT_FORMAT_YUV420, Colors::Explicit, None, Some(Color::BT709));
+	let inner = params.inner_mut();
+	assert_eq!(
+		inner.surface_color_standard as u8,
+		bindings::_VAProcColorStandardType_VAProcColorStandardExplicit as u8
+	);
+	assert_eq!(
+		inner.input_color_properties.color_range,
+		bindings::VA_SOURCE_RANGE_FULL as u8
+	);
+	assert_eq!(inner.input_color_properties.matrix_coefficients, 0);
+	assert_eq!(inner.output_color_properties.chroma_sample_location, 6);
+
+	let yuv = blank_surface(&display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (64, 64));
+	let mut untagged = pipeline(&yuv, VA_RT_FORMAT_YUV420, Colors::Explicit, None, None);
+	let inner = untagged.inner_mut();
+	assert_eq!(inner.surface_color_standard as u8, 0);
+	assert_eq!(inner.input_color_properties.chroma_sample_location, 0);
+}
+
+#[test]
+fn untagged_p010_can_be_retiled_but_not_reduced_to_nv12() {
+	let (display, _mock) = Mock::open(State::default());
+	let processor = Processor::with_display(display).expect("the fake processes video");
+	let p010 = || blank_surface(processor.display(), VA_FOURCC_P010, VA_RT_FORMAT_YUV420_10, (64, 64));
+	let input = p010();
+	assert!(matches!(
+		processor.resize(&input, input.size(), None, Some(Color::BT709)),
+		Err(Error::Refused(_))
+	));
+	processor.blit(&input, &p010(), None, None).expect("re-tile P010");
+}
+
+#[test]
+#[ignore = "requires a VA-API GPU driver"]
+fn rgb_black_and_white_map_to_limited_luma() {
+	let processor = Processor::with_display(crate::testing::display()).expect("open VPP");
+	let input = surface_with(
+		processor.display(),
+		VA_FOURCC_BGRX,
+		VA_RT_FORMAT_RGB32,
+		(640, 480),
+		|data, image| {
+			for y in 0..480 {
+				let row = image.offsets[0] as usize + y * image.pitches[0] as usize;
+				data[row..row + 320 * 4].fill(0);
+				data[row + 320 * 4..row + 640 * 4].fill(255);
+			}
+		},
+	);
+	let output = processor
+		.resize(&input, input.size(), None, Some(Color::BT709))
+		.expect("convert RGB");
+	let [black, white] = halves(&output);
+	assert!(
+		black.abs_diff(16) <= 1 && white.abs_diff(235) <= 1,
+		"black {black}, white {white}"
+	);
+}
+
+#[test]
+#[ignore = "requires a VA-API GPU driver"]
+fn cropped_prime_excludes_padding_from_luma_and_chroma() {
+	let processor = Processor::with_display(crate::testing::display()).expect("open VPP");
+	let visible = (1920, 1080);
+	for (fourcc, format, bytes, color) in [
+		(VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, 1, None),
+		(VA_FOURCC_P010, VA_RT_FORMAT_YUV420_10, 2, Some(Color::BT709)),
+	] {
+		let source = |height| {
+			surface_with(
+				processor.display(),
+				fourcc,
+				format,
+				(visible.0, height),
+				|data, image| {
+					for (plane, value) in [(0, 40), (1, 128)] {
+						for y in 0..(height as usize >> plane) {
+							let row = image.offsets[plane] as usize + y * image.pitches[plane] as usize;
+							let sample = if y < (visible.1 as usize >> plane) { value } else { 235 };
+							// P010 stores the ten bits at the high end of a little-endian word.
+							for pixel in data[row..row + visible.0 as usize * bytes].chunks_exact_mut(bytes) {
+								pixel.copy_from_slice(&[0, sample][2 - bytes..]);
+							}
+						}
+					}
+				},
+			)
+		};
+		let exact = source(visible.1);
+		let padded = source(1088);
+		let exported = padded.export_prime().expect("export the padded surface");
+		let buffer = DmaBuf::from_prime_cropped(exported, visible.0, visible.1).expect("crop the export");
+		let cropped = processor.import(buffer).expect("import visible rows");
+		let expected = processor
+			.resize(&exact, visible, color, color)
+			.expect("convert exact size");
+		let actual = processor
+			.resize(&cropped, visible, color, color)
+			.expect("convert visible picture");
+		let expected = expected.download().expect("read exact size").data;
+		let actual = actual.download().expect("read cropped surface").data;
+		assert_eq!(actual.len(), expected.len());
+		let differences = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
+		assert_eq!(differences, 0, "padding leaked for {fourcc:#x}");
+	}
+}
 
 /// An NV12 surface whose left half has luma `left` and right half `right`, so a crop and a scale differ.
 fn split_surface(processor: &Processor, (width, height): (u32, u32), [left, right]: [u8; 2]) -> Surface<()> {

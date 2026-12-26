@@ -90,6 +90,10 @@ Design:
       `Arc<DmaBuf>` handles so leases never leak), clear `self.reference`, and
       force the next submitted picture to be an IDR. Document and test this
       recovery contract.
+- Preserve the refusal of untagged `P010` on depth reduction, explicit RGB
+  and chroma properties, and the visible size and exported plane layout of
+  `DmaBuf::from_prime_cropped`. The breaking bump can drop the uncropped
+  `DmaBuf::from_prime`.
 - **Decoder async pipeline & pooled readback**:
   - Remove the synchronous `picture.sync()` from `decode::run` (`decode.rs:1311`),
     deferring `surface.sync()` to output consumption (`receive` / `ExportedFrame`
@@ -127,7 +131,6 @@ Design:
 
 ## Related
 
-- [Fix kodecs-vaapi VPP RGB range, chroma siting, untagged P010 refusal, and visible crop](/quest/m1/vaapi-vpp-color-crop-and-p010.md) - preserve untagged `P010` refusal, explicit RGB/chroma VPP properties, and `surface_region` crop (and optionally drop uncropped `DmaBuf::from_prime` in this breaking bump)
 - [NVENC async ring & pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - sibling hardware codec quest
 - [Nightly VA-API tests](/quest/m1/nightly-vaapi.md) - non-blocking automated runner quest
 - [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m2/h264-streaming-slice-header.md) - removes triple-scan in `kodecs-vaapi/src/decode.rs`

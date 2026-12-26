@@ -52,6 +52,7 @@ pub struct Surface<D: SurfaceMemoryDescriptor> {
 	display: Display,
 	id: bindings::VASurfaceID,
 	descriptor: D,
+	pub(crate) rt_format: u32,
 	width: u32,
 	height: u32,
 }
@@ -167,6 +168,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 				display: display.clone(),
 				id: surface_id,
 				descriptor,
+				rt_format: va_fourcc.and_then(crate::dmabuf::rt_format).unwrap_or(rt_format),
 				width,
 				height,
 			});

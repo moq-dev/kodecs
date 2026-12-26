@@ -59,9 +59,9 @@ use crate::{
 	H264EncFrameCropOffsets, H264EncPicFields, H264EncSeqFields, H264VuiFields, ImageMut, MappedCodedBuffer, Picture,
 	PictureH264, RcFlags, Surface, SurfaceMemoryDescriptor, UsageHint, VAConfigAttrib, VAConfigAttribType,
 	VAEntrypoint, VAImageFormat, VAProfile, VASurfaceAttribType, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_PICTURE,
-	VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE, VA_FOURCC_ARGB, VA_FOURCC_BGRA, VA_FOURCC_BGRX,
-	VA_FOURCC_NV12, VA_FOURCC_RGBA, VA_FOURCC_RGBX, VA_FOURCC_XRGB, VA_INVALID_ID, VA_PICTURE_H264_INVALID,
-	VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RC_CBR, VA_RC_VBR, VA_RT_FORMAT_YUV420,
+	VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE, VA_FOURCC_NV12, VA_FOURCC_P010, VA_INVALID_ID,
+	VA_PICTURE_H264_INVALID, VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RC_CBR, VA_RC_VBR, VA_RT_FORMAT_RGB32,
+	VA_RT_FORMAT_YUV420,
 };
 use kodecs_h264::{
 	AspectRatio, Colour, Level, NaluHeader, NaluType, PicOrderCnt, Pps, PpsBuilder, Profile, Restriction, SliceHeader,
@@ -530,8 +530,8 @@ impl Encoder {
 	/// [`color`](DmaBuf::color) is the stream's or unknown, is imported and
 	/// encoded in place. Any other mapped format or size goes through the video processor into the encoder's own surface
 	/// first: scaled to the encoder's size and converted to [`Config::color`].
-	/// A YUV buffer with no color of its own is taken to be in that space
-	/// already. Nothing reaches the CPU on either path.
+	/// An 8-bit YUV buffer with no color of its own is taken to be in that space
+	/// already. P010 requires an explicit SDR color. Nothing reaches the CPU on either path.
 	///
 	/// The macroblock condition is not a formality: the encoder reads whole
 	/// macroblocks, so it reads 1088 rows of a 1080-row picture, and a producer
@@ -543,7 +543,7 @@ impl Encoder {
 	///
 	/// # Errors
 	///
-	/// [`Error::Refused`] when the driver refuses to import the buffer (an
+	/// [`Error::Refused`] for untagged P010, when the driver refuses to import the buffer (an
 	/// unsupported modifier or layout), and when the buffer needs the video
 	/// processor and the device has none or it refuses the conversion. No picture
 	/// was coded, so a caller can fall back to
@@ -556,6 +556,11 @@ impl Encoder {
 		self.request(keyframe);
 		// The import refuses a format with no VA-API name.
 		let fourcc = buffer.fourcc();
+		if fourcc == Some(VA_FOURCC_P010) && buffer.color.is_none() {
+			return Err(Error::Refused(anyhow::anyhow!(
+				"untagged P010 input has no declared SDR color"
+			)));
+		}
 		let color = self.config.color;
 		let size = (self.config.width, self.config.height);
 		let unpadded = match &self.syntax {
@@ -574,7 +579,7 @@ impl Encoder {
 			return self.encode_surface(&source).map_err(Error::Failed);
 		}
 
-		let input_color = match fourcc.is_some_and(is_rgb) {
+		let input_color = match fourcc.and_then(crate::dmabuf::rt_format) == Some(VA_RT_FORMAT_RGB32) {
 			true => None,
 			false => Some(buffer.color.unwrap_or(color)),
 		};
@@ -1032,14 +1037,6 @@ fn coded_size(size: (u32, u32)) -> anyhow::Result<usize> {
 		.ok_or_else(|| anyhow::anyhow!("no coded buffer holds a {}x{} picture", size.0, size.1))
 }
 
-/// Returns whether the VA fourcc `fourcc` is packed RGB, which has no YUV matrix of its own.
-fn is_rgb(fourcc: u32) -> bool {
-	matches!(
-		fourcc,
-		VA_FOURCC_BGRX | VA_FOURCC_BGRA | VA_FOURCC_RGBX | VA_FOURCC_RGBA | VA_FOURCC_XRGB | VA_FOURCC_ARGB
-	)
-}
-
 /// Allocate one NV12 encode surface.
 fn make_surface(display: &Display, (width, height): (u32, u32)) -> anyhow::Result<Surface<()>> {
 	let mut surfaces = display
@@ -1458,7 +1455,7 @@ mod tests {
 	use super::*;
 	use crate::dmabuf::DmaBuf;
 	use crate::testing::{blank_surface, ffmpeg_decode, image_format, nv12_frame, surface_with, temp_path};
-	use crate::{VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420};
+	use crate::{VA_FOURCC_BGRX, VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420};
 
 	// A size every driver encodes: radeonsi's H.265 minimum on VCN 5 is 384 wide.
 	const WIDTH: u32 = 640;

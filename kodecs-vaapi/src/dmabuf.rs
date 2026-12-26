@@ -133,8 +133,8 @@ pub struct DmaBuf {
 	/// The YUV color space of the pixels, where the producer knows it.
 	///
 	/// Ignored for packed RGB. The encoder converts a YUV buffer whose space
-	/// differs from the stream's, and takes one with `None` to be in the
-	/// stream's space already.
+	/// differs from the stream's. Untagged 8-bit YUV uses the stream's space.
+	/// P010 requires an explicit SDR color, since it could carry HDR.
 	pub color: Option<Color>,
 }
 
@@ -142,7 +142,8 @@ impl DmaBuf {
 	/// Describes a surface exported by [`Surface::export_prime`] for import elsewhere.
 	///
 	/// The color is left unknown; set [`color`](Self::color) when the
-	/// producer knows it.
+	/// producer knows it. The descriptor carries the coded surface dimensions.
+	/// Use [`Self::from_prime_cropped`] when the visible dimensions are smaller.
 	///
 	/// # Errors
 	///
@@ -172,6 +173,28 @@ impl DmaBuf {
 			fd: object.fd,
 			color: None,
 		})
+	}
+
+	/// Sets the visible size to the top-left `width` by `height` pixels, keeping the
+	/// exported plane offsets and pitches so import skips the coded padding.
+	/// As with [`Self::from_prime`], the color is left unknown.
+	///
+	/// # Errors
+	///
+	/// Fails for an empty crop, a crop extending past the export or any error
+	/// from [`Self::from_prime`].
+	pub fn from_prime_cropped(exported: DrmPrimeSurfaceDescriptor, width: u32, height: u32) -> anyhow::Result<Self> {
+		if width == 0 || height == 0 || width > exported.width || height > exported.height {
+			anyhow::bail!(
+				"visible crop {width}x{height} is outside coded surface {}x{}",
+				exported.width,
+				exported.height
+			);
+		}
+		let mut buffer = Self::from_prime(exported)?;
+		buffer.width = width;
+		buffer.height = height;
+		Ok(buffer)
 	}
 
 	/// Returns the `VA_FOURCC_*` of this buffer's format, if it has one.

@@ -44,7 +44,10 @@ use crate::{
 /// ITU-T H.273 code points for an explicitly described side of a blit.
 const PRIMARIES_BT709: u8 = 1;
 const TRANSFER_BT709: u8 = 1;
+const MATRIX_RGB_IDENTITY: u8 = 0;
 const MATRIX_UNSPECIFIED: u8 = 2;
+const CHROMA_SITING_420_LEFT: u8 =
+	(bindings::VA_CHROMA_SITING_HORIZONTAL_LEFT | bindings::VA_CHROMA_SITING_VERTICAL_CENTER) as u8;
 
 /// Checks that `display`'s driver offers video post-processing, which is what [`Processor`] needs of a render node.
 ///
@@ -179,16 +182,16 @@ impl Processor {
 	/// Blits `input` into `output`, scaling to the size of `output` and converting to its format.
 	///
 	/// `input_color` and `output_color` name the YUV space on each side. Leave
-	/// the input side `None` for an RGB input, which has no matrix; set the
-	/// output side to the space a YUV destination should be written in. A side
-	/// left `None` is up to the driver, which is right for a blit that only
-	/// re-tiles, and for a scale that names neither side. Returns once the
+	/// the input side `None` for RGB. Set the output side to the space a YUV
+	/// destination should be written in. Leave both sides `None` to re-tile
+	/// or scale without specifying a color conversion. Returns once the
 	/// destination holds the result.
 	///
 	/// # Errors
 	///
-	/// Fails when either surface belongs to another display, and when the
-	/// driver refuses the blit (a format pair or scale it cannot do).
+	/// Fails when either surface belongs to another display, when converting
+	/// P010 to a lower bit depth without an explicit SDR `input_color`, or
+	/// when the driver refuses the format pair or scale.
 	pub fn blit<D, E>(
 		&self,
 		input: &Surface<D>,
@@ -222,11 +225,19 @@ impl Processor {
 				"a VPP blit between surfaces of another display"
 			)));
 		}
+		if input.rt_format == bindings::VA_RT_FORMAT_YUV420_10
+			&& output.rt_format != bindings::VA_RT_FORMAT_YUV420_10
+			&& input_color.is_none()
+		{
+			return Err(Error::Refused(anyhow::anyhow!(
+				"untagged P010 input has no declared SDR color"
+			)));
+		}
 		let size = output.size();
 		let context = self
 			.destination(size, |destination| Rc::clone(&destination.context))
 			.map_err(Error::Failed)?;
-		let parameters = pipeline(input.id(), self.colors, input_color, output_color);
+		let parameters = pipeline(input, output.rt_format, self.colors, input_color, output_color);
 		let result = run_blit(&context, output, parameters);
 		if result.is_err() {
 			// A picture that failed half way can leave the context mid-picture,
@@ -250,7 +261,7 @@ impl Processor {
 	///
 	/// # Errors
 	///
-	/// [`Error::Refused`] when the driver refuses to convert or scale `input`.
+	/// [`Error::Refused`] for untagged P010 or when the driver refuses to convert or scale `input`.
 	/// [`Error::Failed`] when the destination cannot be allocated or exported,
 	/// when `input` belongs to another display, and when the blit does not finish.
 	/// An error from [`import`](Self::import) is a refusal too.
@@ -361,37 +372,44 @@ enum Colors {
 	Explicit,
 }
 
-/// Returns a pipeline parameter buffer describing a plain blit of `surface`.
-///
-/// No regions (so the whole input stretched over the whole output), no
-/// filters, no references, no rotation or mirroring, and each side's color
-/// space and range as given, in the form `colors` names. A side left `None` is
-/// the driver's default for its format.
-fn pipeline(
-	surface: bindings::VASurfaceID,
+/// Stretch the visible picture across the destination. Only a named conversion
+/// or an RGB input needs explicit color properties on Mesa.
+fn pipeline<D: SurfaceMemoryDescriptor>(
+	input: &Surface<D>,
+	output_format: u32,
 	colors: Colors,
 	input_color: Option<Color>,
 	output_color: Option<Color>,
 ) -> ProcPipelineParameterBuffer {
-	let named = input_color.is_some() || output_color.is_some();
-	let side = |color: Option<Color>| match (colors, color) {
-		(Colors::Explicit, _) if named => {
-			let (range, matrix) = color.map_or((0, MATRIX_UNSPECIFIED), |color| (color.va_range(), color.vui().2));
-			(
-				bindings::_VAProcColorStandardType_VAProcColorStandardExplicit as u8,
-				ProcColorProperties::new(0, range, PRIMARIES_BT709, TRANSFER_BT709, matrix),
-			)
+	let named = input_color.is_some() || output_color.is_some() || input.rt_format == bindings::VA_RT_FORMAT_RGB32;
+	let side = |format, color: Option<Color>| {
+		let siting = match format {
+			bindings::VA_RT_FORMAT_YUV420 | bindings::VA_RT_FORMAT_YUV420_10 => CHROMA_SITING_420_LEFT,
+			_ => 0,
+		};
+		match (colors, color) {
+			(Colors::Explicit, _) if named => {
+				let (range, matrix) = if format == bindings::VA_RT_FORMAT_RGB32 {
+					(bindings::VA_SOURCE_RANGE_FULL as u8, MATRIX_RGB_IDENTITY)
+				} else {
+					color.map_or((0, MATRIX_UNSPECIFIED), |color| (color.va_range(), color.vui().2))
+				};
+				(
+					bindings::_VAProcColorStandardType_VAProcColorStandardExplicit as u8,
+					ProcColorProperties::new(siting, range, PRIMARIES_BT709, TRANSFER_BT709, matrix),
+				)
+			}
+			(_, Some(color)) => (
+				color.va_standard(),
+				ProcColorProperties::new(siting, color.va_range(), 0, 0, 0),
+			),
+			(_, None) => (0, ProcColorProperties::default()),
 		}
-		(_, Some(color)) => (
-			color.va_standard(),
-			ProcColorProperties::new(0, color.va_range(), 0, 0, 0),
-		),
-		(_, None) => (0, ProcColorProperties::default()),
 	};
-	let (input_standard, input_properties) = side(input_color);
-	let (output_standard, output_properties) = side(output_color);
+	let (input_standard, input_properties) = side(input.rt_format, input_color);
+	let (output_standard, output_properties) = side(output_format, output_color);
 	ProcPipelineParameterBuffer::new(
-		surface,
+		input.id(),
 		input_standard,
 		output_standard,
 		input_properties,
