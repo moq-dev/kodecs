@@ -115,6 +115,10 @@ pub(super) struct Hardware {
 	pub retired: bool,
 	/// Keeps the decoder alive while a mapped output surface is copied out.
 	hold: Arc<HardwareHold>,
+	/// Event guards for copies that are still using mapped output surfaces.
+	pending: Vec<Arc<cuda::PendingCopy>>,
+	/// Bound on mapped copies retained by this decoder.
+	queue_depth: usize,
 }
 
 struct HardwareHold {
@@ -204,6 +208,8 @@ impl Hardware {
 				device: device.clone(),
 				raw,
 			}),
+			pending: Vec::with_capacity(queue_depth),
+			queue_depth,
 		})
 	}
 
@@ -221,6 +227,7 @@ impl Hardware {
 	///
 	/// The context must be current, and the parser in its sequence callback.
 	pub(super) unsafe fn reconfigure(&mut self, geometry: Geometry) -> Result<(), cuda::Error> {
+		self.drain_pending()?;
 		let Geometry { coded, crop, target } = geometry;
 		let output = geometry.output();
 		let mut info = CUVIDRECONFIGUREDECODERINFO {
@@ -268,6 +275,7 @@ impl Hardware {
 		buffers: &Buffers,
 		stream: &Stream,
 	) -> Result<cuda::Buffer, cuda::Error> {
+		self.drain_pending()?;
 		let mut params = CUVIDPROCPARAMS {
 			progressive_frame: progressive.into(),
 			second_field: 0,
@@ -312,7 +320,7 @@ impl Hardware {
 				self.retired = true;
 				return Err(error);
 			}
-			buffer.set_pending(
+			let copy = cuda::PendingCopy::new(
 				self.device.clone(),
 				event,
 				cuda::MappedSurface {
@@ -322,6 +330,8 @@ impl Hardware {
 					owner: self.hold.clone(),
 				},
 			);
+			buffer.set_pending(copy.clone());
+			self.pending.push(copy);
 			mapped.disarm();
 			drop(mapped);
 			// The offline mock's callback table is thread-local, so complete
@@ -331,6 +341,20 @@ impl Hardware {
 			buffer.wait_pending()?;
 		}
 		Ok(buffer)
+	}
+
+	/// Wait for the oldest copy before mapping another output surface. This keeps
+	/// mapped surfaces bounded by the configured queue depth even if callers hold
+	/// returned pictures for a long time.
+	unsafe fn drain_pending(&mut self) -> Result<(), cuda::Error> {
+		while self.pending.len() >= self.queue_depth {
+			let copy = self.pending.remove(0);
+			if let Err(error) = copy.complete() {
+				self.retired = true;
+				return Err(error);
+			}
+		}
+		Ok(())
 	}
 }
 

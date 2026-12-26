@@ -123,13 +123,13 @@ pub struct Buffer {
 	pitch: u32,
 	lease: Lease,
 	/// A copy from NVDEC that must finish before this buffer is reused.
-	pending: Mutex<Option<PendingCopy>>,
+	pending: Mutex<Option<Arc<PendingCopy>>>,
 }
 
-struct PendingCopy {
+pub(crate) struct PendingCopy {
 	device: Arc<dyn Device>,
-	event: Option<CUevent>,
-	surface: Option<MappedSurface>,
+	event: Mutex<Option<CUevent>>,
+	surface: Mutex<Option<MappedSurface>>,
 }
 
 // CUDA handles are process-wide opaque values. Every operation below binds
@@ -149,42 +149,26 @@ pub(crate) struct MappedSurface {
 unsafe impl Send for MappedSurface {}
 unsafe impl Sync for MappedSurface {}
 
-impl Drop for PendingCopy {
-	fn drop(&mut self) {
-		let Some(event) = self.event.take() else { return };
-		if self.device.bind().is_err() {
-			// The event and mapped surface are intentionally leaked. Releasing
-			// either while a copy is live can corrupt a later decoder call.
-			if let Some(surface) = self.surface.take() {
-				mem::forget(surface);
-			}
-			return;
-		}
-		// A drop can happen before the caller explicitly waits. Synchronize
-		// before unmapping the NVDEC surface in that case.
-		if unsafe { self.device.synchronize_event(event) }.is_err() {
-			if let Some(surface) = self.surface.take() {
-				mem::forget(surface);
-			}
-			return;
-		}
-		if let Some(surface) = self.surface.take() {
-			// SAFETY: the event completed and the decoder still owns this map.
-			unsafe { (surface.api.unmap_video_frame)(surface.raw, surface.address) };
-			drop(surface.owner);
-		}
-		// SAFETY: the event is complete and no longer referenced.
-		unsafe { self.device.destroy_event(event) };
-	}
-}
-
 impl PendingCopy {
-	fn complete(&mut self) -> Result<(), Error> {
-		let Some(event) = self.event.take() else { return Ok(()) };
+	pub(crate) fn new(device: Arc<dyn Device>, event: CUevent, surface: MappedSurface) -> Arc<Self> {
+		Arc::new(Self {
+			device,
+			event: Mutex::new(Some(event)),
+			surface: Mutex::new(Some(surface)),
+		})
+	}
+
+	pub(crate) fn complete(&self) -> Result<(), Error> {
+		let Some(event) = lock(&self.event).take() else {
+			return Ok(());
+		};
 		self.device.bind()?;
 		// SAFETY: this event belongs to the current context.
-		unsafe { self.device.synchronize_event(event) }?;
-		if let Some(surface) = self.surface.take() {
+		if let Err(error) = unsafe { self.device.synchronize_event(event) } {
+			*lock(&self.event) = Some(event);
+			return Err(error);
+		}
+		if let Some(surface) = lock(&self.surface).take() {
 			// SAFETY: all work using the mapped surface has completed.
 			unsafe { (surface.api.unmap_video_frame)(surface.raw, surface.address) };
 			drop(surface.owner);
@@ -192,6 +176,22 @@ impl PendingCopy {
 		// SAFETY: the event is complete and no longer referenced.
 		unsafe { self.device.destroy_event(event) };
 		Ok(())
+	}
+}
+
+impl Drop for PendingCopy {
+	fn drop(&mut self) {
+		// A decoder may be released while a caller still holds a picture. Keep
+		// the surface mapped until its copy completes, and leak it on a failed
+		// wait rather than releasing it while the driver may still use it.
+		if self.complete().is_err() {
+			if let Some(surface) = lock(&self.surface).take() {
+				mem::forget(surface);
+			}
+			if let Some(event) = lock(&self.event).take() {
+				let _ = event;
+			}
+		}
 	}
 }
 
@@ -652,14 +652,11 @@ impl Buffer {
 	/// CUDA driver may still be writing both allocations.
 	pub(crate) fn wait_pending(&self) -> Result<(), Error> {
 		let mut pending = lock(&self.pending);
-		let Some(mut copy) = pending.take() else {
+		let Some(copy) = pending.take() else {
 			return Ok(());
 		};
 		if let Err(error) = copy.complete() {
 			self.retire_and_leak();
-			if let Some(surface) = copy.surface.take() {
-				mem::forget(surface);
-			}
 			mem::forget(copy);
 			return Err(error);
 		}
@@ -670,12 +667,8 @@ impl Buffer {
 	///
 	/// # Safety
 	/// `event` and `surface` are live handles in `device`'s current context.
-	pub(crate) unsafe fn set_pending(&self, device: Arc<dyn Device>, event: CUevent, surface: MappedSurface) {
-		*lock(&self.pending) = Some(PendingCopy {
-			device,
-			event: Some(event),
-			surface: Some(surface),
-		});
+	pub(crate) unsafe fn set_pending(&self, copy: Arc<PendingCopy>) {
+		*lock(&self.pending) = Some(copy);
 	}
 
 	/// The `CUcontext` the memory belongs to.

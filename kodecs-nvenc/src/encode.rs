@@ -54,6 +54,10 @@ pub enum Error {
 	#[error("{0}")]
 	Invalid(String),
 
+	/// The configured number of pictures is already in flight.
+	#[error("the encoder queue is full")]
+	QueueFull,
+
 	/// The driver refused a call. An encoder that was already open still works.
 	#[error("{call}: {error}")]
 	Call {
@@ -297,14 +301,16 @@ impl Encoder {
 	/// Submission order is also output order.
 	///
 	/// At most [`Config::queue_depth`] pictures may be in flight. Submit a
-	/// returned buffer again after receiving it when the ring is full.
+	/// returned buffer again after receiving it when the ring is full. A full
+	/// queue returns [`Error::QueueFull`] without submitting the input or
+	/// remembering `force`.
 	pub fn submit(&mut self, input: Arc<cuda::Buffer>, force: Force) -> Result<(), Error> {
 		self.check_open()?;
 		if self.flushed {
 			return Err(Error::Invalid("the encoder was flushed".into()));
 		}
 		if self.in_flight.len() >= self.config.queue_depth.get() {
-			return Err(Error::Invalid("the encoder queue is full".into()));
+			return Err(Error::QueueFull);
 		}
 		self.check_input(&input)?;
 		if self.in_flight.iter().any(|pending| Arc::ptr_eq(&pending.input, &input)) {
@@ -355,6 +361,12 @@ impl Encoder {
 				}
 			}
 		}
+	}
+
+	/// Whether [`Self::submit`] would return [`Error::QueueFull`].
+	#[must_use]
+	pub fn is_full(&self) -> bool {
+		self.in_flight.len() >= self.config.queue_depth.get()
 	}
 
 	/// Receive the oldest submitted picture, waiting for NVENC to finish it.
