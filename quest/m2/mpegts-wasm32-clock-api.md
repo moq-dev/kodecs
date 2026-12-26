@@ -13,6 +13,17 @@ changing MPEG-TS framing, PCR unwrapping math, or T-STD scheduling semantics.
 
 ## Plan
 
+Decided 2026-12-26 (maintainer-delegated):
+
+- ✅ Replace `std::time::Instant` and `Option<std::time::SystemTime>` in
+  `kodecs-mpegts` with caller-clocked `Instant(Duration)` and Unix-epoch
+  `Duration` (or `WallTime(Duration)`) matching `kodecs-srt`, sequenced after
+  `kodecs-mpegts`'s native Rattle port so callers migrate once (rejected:
+  keeping `std::time::Instant`/`SystemTime` and documenting `Demux`,
+  `ProgramClock`, `ReleaseClock`, `Health`, and `DamageLog` as native-only —
+  leaves browser WASM callers unable to run MPEG-TS demux/clocks without JS
+  time shims and breaks deterministic testing and fuzzing).
+
 Verified defect on `origin/main`:
 
 - `kodecs-mpegts` exposes `std::time::Instant` and `std::time::SystemTime`
@@ -35,8 +46,7 @@ Verified defect on `origin/main`:
   `pub struct Instant(Duration)` (`Instant::ZERO`, `Instant::from_elapsed(Duration)`),
   making the crate both `wasm32`-runnable and deterministic in tests and fuzzing.
 
-Implementation (once `## Waiting` settles the breaking API choice and after
-`kodecs-mpegts`'s native Rattle port lands per
+Implementation (after `kodecs-mpegts`'s native Rattle port lands per
 [rattle-port/README.md](/quest/m2/rattle-port/README.md)):
 
 1. Add a lightweight `Instant` newtype (`Instant::ZERO`,
@@ -50,16 +60,9 @@ Implementation (once `## Waiting` settles the breaking API choice and after
    and unit/property tests off `std::time::Instant::now()` onto deterministic
    `Instant::from_elapsed(...)`, updating `kodecs-mpegts/MIGRATE.md` and
    `kodecs-mpegts/README.md`.
-3. Add a `wasm32-unknown-unknown` compile check (and verify zero `std::time::{Instant, SystemTime}`
-   references remain in `kodecs-mpegts/src/`), land with a conventional `!`
-   breaking commit subject, and verify `nix develop --command just ci` and
-   `just semver`.
-
-## Waiting
-
-- Maintainer: Should `kodecs-mpegts` take a breaking API bump (sequenced with or right after its native Rattle port) to replace `std::time::Instant` / `SystemTime` with a caller-clocked `Instant(Duration)` matching `kodecs-srt`?
-  - Replace `std::time::Instant` and `Option<std::time::SystemTime>` with caller-clocked `kodecs_mpegts::Instant(Duration)` and Unix-epoch `Duration` (Recommended) - makes `Demux`, `ProgramClock`, `ReleaseClock`, `Health`, and `DamageLog` runnable on `wasm32-unknown-unknown` without JS time shims and makes tests/fuzzers deterministic, at the cost of a small breaking caller update in `moq-dev/moq`
-  - Keep `std::time::Instant` / `SystemTime` and document `Demux`/`Clock`/`ReleaseClock` as native-only - avoids breaking `moq-dev/moq`, leaving browser WASM callers restricted to low-level `packet`/`psi`/`write` framing
+3. Verify zero `std::time::{Instant, SystemTime}` references remain in
+   `kodecs-mpegts/src/`, land with a conventional `!` breaking commit subject,
+   and verify `nix develop --command just ci` and `just semver`.
 
 ## Hosts
 
@@ -71,5 +74,5 @@ Implementation (once `## Waiting` settles the breaking API choice and after
 
 ## Related
 
-- [Expand wasm32-unknown-unknown, simd128, no-SSE2, and FFI-stub compile gates in just/gate.just](/quest/m1/wasm32-and-cross-target-compile-gates.md) - gates `kodecs-mpegts` compilation on `wasm32-unknown-unknown`
+- [Expand wasm32-unknown-unknown, simd128, and FFI-stub compile gates in just/gate.just](/quest/m1/wasm32-and-cross-target-compile-gates.md) - gates `kodecs-mpegts` compilation on `wasm32-unknown-unknown`
 - [Build static browser/WASM interactive demo suite for H.264, H.265, and Opus](/quest/m2/dx-and-demos/wasm-browser-demo.md) - browser WASM codec/demux consumer

@@ -13,25 +13,29 @@ and multi-driver pollution, and enforce `Hardware::retired` directly inside
 Non-goals: changing `kodecs-nvenc`'s async ring or pinned CUDA staging API
 (owned by [nvenc.md](/quest/m2/hw-async-pipeline/nvenc.md) / PR #639), adding
 AV1 encode or 10-bit Main10 support, or changing platform target gates (owned
-by [nvenc-platform-gates-and-windows-abi.md](/quest/m1/nvenc-platform-gates-and-windows-abi.md)).
+by [nvenc-linux-target-gate.md](/quest/m1/nvenc-linux-target-gate.md)).
 
 ## Plan
 
 Verified defects on `origin/main`:
 
-1. **CBR `Rate::Constant` leaks preset `maxBitRate` and `targetQuality`**
-   (`kodecs-nvenc/src/encode/config.rs:180-194`;
+1. **CBR `Rate::Constant` leaks preset `targetQuality` / `targetQualityLSB` / `maxBitRate`**
+   (`kodecs-nvenc/src/encode/config.rs:175-195`;
    `kodecs-nvenc/src/encode/config/test.rs:17-29`):
    - `Rate::apply` for `Rate::Constant { bitrate, buffer }` sets
      `rc.rateControlMode = NV_ENC_PARAMS_RC_CBR` and `rc.averageBitRate = bitrate`,
-     leaving `rc.maxBitRate` and `rc.targetQuality` at whatever
-     `NvEncGetEncodePresetConfigEx` populated.
+     leaving `rc.maxBitRate`, `rc.targetQuality`, and `rc.targetQualityLSB` at
+     whatever `NvEncGetEncodePresetConfigEx` populated (and `Rate::Quality`
+     likewise leaves `rc.targetQualityLSB` untouched). While `nvEncodeAPI.h:1484`
+     documents `maxBitRate` as ignored in CBR mode, leaving preset quality fields
+     populated is fragile and inconsistent with `Rate::Quality`.
    - `encode/config/test.rs:17-29` starts from zeroed `NV_ENC_CONFIG::default()`,
-     so preset `maxBitRate` / `targetQuality` bleed is untested.
-   - Fix: set `rc.maxBitRate = bitrate` (per NVIDIA NVENC Programming Guide for
-     CBR) and `rc.targetQuality = 0` in `Rate::Constant::apply`, and extend
-     `encode/config/test.rs` to pre-populate non-zero `maxBitRate` and
-     `targetQuality` before calling `config.apply`.
+     so preset field bleed is untested.
+   - Fix: set `rc.maxBitRate = bitrate`, `rc.targetQuality = 0`, and
+     `rc.targetQualityLSB = 0` in `Rate::Constant::apply` (and
+     `rc.targetQualityLSB = 0` in `Rate::Quality::apply`), and extend
+     `encode/config/test.rs` to pre-populate non-zero `maxBitRate`,
+     `targetQuality`, and `targetQualityLSB` before calling `config.apply`.
 
 2. **H.265 VUI omits `bitstreamRestrictionFlag = 1`**
    (`kodecs-nvenc/src/encode/config.rs:407-423`):
@@ -47,7 +51,7 @@ Verified defects on `origin/main`:
      (`encode/config/test.rs:50-54`).
 
 3. **Missing NVENC encode capability probes**
-   (`kodecs-nvenc/src/encode.rs:274-295, 412-447`;
+   (`kodecs-nvenc/src/encode.rs:265-285, 412-447`;
    `kodecs-nvenc/src/encode/api.rs`; `kodecs-nvenc/src/encode/session.rs`):
    - `check_size` only queries `WIDTH_MIN`, `HEIGHT_MIN`, `WIDTH_MAX`, and
      `HEIGHT_MAX`. It does not check:
@@ -64,10 +68,14 @@ Verified defects on `origin/main`:
        `Error::Unsupported` rather than `NvEncInitializeEncoder: InvalidParam`.
    - Fix: probe `NV_ENC_CAPS_MB_NUM_MAX` (comparing
      `size.width.div_ceil(16) * size.height.div_ceil(16)` when the driver
-     reports a positive cap), `NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES`,
-     `NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE`, and profile GUIDs (when optional
-     profile-enumeration entrypoints are present in the function table), mapping
-     missing capabilities to `Error::Unsupported`.
+     reports a positive cap), `NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES`
+     (confirming the driver's exact bitmask convention against `just nvidia`
+     on hardware — `nvEncodeAPI.h:825` documents a bitmask of
+     `NV_ENC_PARAMS_RC_MODE` values — and skipping refusal if the driver returns
+     `0` / unsupported), `NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE`, and profile
+     GUIDs (when the optional profile-enumeration entrypoints are present in
+     `NV_ENCODE_API_FUNCTION_LIST`), mapping missing capabilities to
+     `Error::Unsupported`.
 
 4. **Self-enforcing `Hardware::drop` retirement guard**
    (`kodecs-nvenc/src/decode/hardware.rs:111-118`):
@@ -79,22 +87,25 @@ Verified defects on `origin/main`:
      `Hardware::drop` so a retired decoder can never invoke
      `cuvidDestroyDecoder` even on unwind or future call-site changes.
 
-5. **Isolate `decode::caps` cache key from mock and multi-driver collisions**
+5. **Isolate `decode::caps` cache from mock driver collisions**
    (`kodecs-nvenc/src/decode/caps.rs:78-95`):
    - `caps::query` caches `CUVIDDECODECAPS` in a process-global `static CAPS`
-     keyed only by `(device.ordinal(), codec.raw())`, ignoring the `cuvid::Api`
-     instance (allowing mock tests sharing an ordinal to observe stale caps) and
-     omitting chroma/bit-depth from the key.
-   - Fix: key cached entries by `(ptr::from_ref(api) as usize, ordinal, codec.raw(), chroma, bit_depth_minus8)`
-     (or skip the static cache when `api` is not the singleton `cuvid::Api::get()`
-     table) and add a mock regression test verifying two mocks at the same
-     ordinal return distinct capabilities.
+     keyed only by `(device.ordinal(), codec.raw())`, ignoring whether `api` is
+     the real process-singleton `cuvid::Api` or a test mock (unlike
+     `encode/session.rs:94-106`, which isolates tests via `thread_local!`).
+     Mock tests sharing an ordinal can observe stale capabilities from another
+     test.
+   - Fix: use the process-global `CAPS` cache only when `api` is the real
+     loaded `cuvid::Api` singleton (bypassing `CAPS` for mock `Api` instances,
+     which avoids both cross-test contamination and pointer-reuse ABA hazards),
+     and add a mock regression test verifying two mocks at the same ordinal
+     return distinct capabilities.
 
 6. **Tests & verification**:
    - Extend `kodecs-nvenc/src/encode/mock.rs`, `encode/test.rs`,
      `encode/config/test.rs`, and `decode/test.rs` to cover every probe refusal,
-     CBR preset bleed, H.265 VUI restriction flag, retired `Hardware::drop`, and
-     per-driver `caps::query` isolation.
+     CBR/VBR preset bleed, H.265 VUI restriction flag, retired `Hardware::drop`,
+     and mock `caps::query` isolation.
    - Run `nix develop --command just ci` (including `miri-nvenc`) and run
      `just nvidia` on an NVIDIA GPU host when available (otherwise note the
      hardware verification gap in the PR).
@@ -105,5 +116,5 @@ Verified defects on `origin/main`:
 
 ## Related
 
-- [Make kodecs-nvenc encode and decode async rings with pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - active PR #639 edits `encode.rs` and `decode/hardware.rs`; coordinate or rebase cleanly against it
-- [Gate kodecs-nvenc off wasm32/macOS and settle Windows x86_64 NVENC/NVDEC ABI](/quest/m1/nvenc-platform-gates-and-windows-abi.md) - sibling `kodecs-nvenc` cross-platform quest
+- [Make kodecs-nvenc encode and decode async rings with pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - active PR #639 edits `encode.rs` and `decode/hardware.rs`; coordinate cleanly against it
+- [Gate kodecs-nvenc to Linux-only matching sibling FFI crates](/quest/m1/nvenc-linux-target-gate.md) - sibling `kodecs-nvenc` cross-platform quest

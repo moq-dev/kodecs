@@ -1,19 +1,20 @@
-# [S] Expand wasm32-unknown-unknown, simd128, no-SSE2, and FFI-stub compile gates in just/gate.just
+# [S] Expand wasm32-unknown-unknown, simd128, and FFI-stub compile gates in just/gate.just
 
 ## Goal
 
 Extend `just/gate.just`'s `clippy` cross-target compile checks so every
 pure-Rust crate (`kodecs-h264`, `kodecs-h265`, `kodecs-opus`, `kodecs-mpegts`,
-`kodecs-rtmp`, `kodecs-srt`), `kodecs-h264`'s tests and `internals` feature,
-`wasm32` `simd128` builds, `x86_64` no-SSE2 fallback builds, and Linux FFI
-empty-stub isolation on `wasm32-unknown-unknown` are continuously enforced by
-`just ci`.
+`kodecs-rtmp`, `kodecs-srt`), `kodecs-h264`/`kodecs-h265` tests and `internals`,
+`wasm32` `simd128` builds, and Linux FFI empty-stub isolation on
+`wasm32-unknown-unknown` are continuously enforced by `just ci`.
 
 Non-goals: adding a browser/Wasmtime runtime test harness here (owned by
 [wasm-browser-demo.md](/quest/m2/dx-and-demos/wasm-browser-demo.md)), replacing
 `kodecs-mpegts`'s `std::time::Instant` API (owned by
-[mpegts-wasm32-clock-api.md](/quest/m2/mpegts-wasm32-clock-api.md)), or adding
-`no_std` support ahead of the native Rattle ports.
+[mpegts-wasm32-clock-api.md](/quest/m2/mpegts-wasm32-clock-api.md)), gating
+`-C target-feature=-sse2` on `x86_64-unknown-linux-gnu` (rustc warns and is
+making it a hard error under rust-lang/rust#116344), or adding `no_std`
+support ahead of the native Rattle ports.
 
 ## Plan
 
@@ -43,8 +44,7 @@ Verified gaps on `origin/main` (`just/gate.just:211-226`):
        (plus `--features internals` for `kodecs-h264`).
      - Add a `RUSTFLAGS="-D warnings -C target-feature=+simd128"` check on
        `wasm32-unknown-unknown` for `kodecs-h264`, `kodecs-h265`, and
-       `kodecs-opus` (keeping a distinct target-dir or reusing Cargo's feature
-       fingerprinting without disturbing the baseline `wasm32` check).
+       `kodecs-opus`.
 
 3. **Linux FFI empty-stub isolation on `wasm32-unknown-unknown`**:
    - `just/gate.just:184-199` checks empty-stub compilation of Linux-only FFI
@@ -53,31 +53,23 @@ Verified gaps on `origin/main` (`just/gate.just:211-226`):
      is selected, run
      `RUSTFLAGS="-D warnings" cargo check --package=<crate> --target wasm32-unknown-unknown --lib --all-features --locked`
      so any accidental unconditional Linux/FFI/`libloading`/`libva` dependency
-     in `Cargo.toml` fails the gate immediately. (Add `kodecs-nvenc` to this
-     list once [nvenc-platform-gates-and-windows-abi.md](/quest/m1/nvenc-platform-gates-and-windows-abi.md)
-     gates it off `wasm32`.)
-
-4. **`x86_64` no-SSE2 fallback compile guard**:
-   - On `x86_64` Linux, when `kodecs-h264` is selected, add
-     `RUSTFLAGS="-D warnings -C target-feature=-sse2" cargo check -p kodecs-h264 --lib --all-features --locked`
-     so compile-time vs runtime SIMD `#[cfg]` mismatches like `mc.rs:888` never
-     recur.
+     in `Cargo.toml` fails the gate immediately. (`kodecs-nvenc` joins this
+     list in [nvenc-linux-target-gate.md](/quest/m1/nvenc-linux-target-gate.md).)
 
 Verification:
-- Run `nix develop --command just ci --all --no-cache` on x86-64 Linux and
-  confirm every added cross-target check passes with `-D warnings` and updates
-  no lockfile or flake inputs.
+- Run `nix develop --command just ci --all --no-cache` on Linux and confirm
+  every added cross-target check passes with `-D warnings` and updates no
+  lockfile or flake inputs.
 
 ## Hosts
 
-- linux - `wasm32-unknown-unknown` and `x86_64` no-SSE2 checks run in the Linux dev shell
-- x86_64 - `-C target-feature=-sse2` targets x86-64
+- linux - `wasm32-unknown-unknown` checks run in the Linux dev shell
 
 ## Required
 
-- [Fix kodecs-h264 SIMD cfg guards, big-endian NEON, AVX2 helper attrs, and 32-bit test shift](/quest/m1/h264-simd-cfg-and-32bit-hardening.md) - fixes `1 << 40` in `kodecs-h264/src/decode/mc/tests.rs` and `-C target-feature=-sse2` in `kodecs-h264/src/decode/mc.rs` required by the new checks
+- [Fix kodecs-h264 SIMD cfg guards, big-endian NEON, AVX2 helper attrs, and 32-bit test shift](/quest/m1/h264-simd-cfg-and-32bit-hardening.md) - fixes `1 << 40` in `kodecs-h264/src/decode/mc/tests.rs` required by the `wasm32` `--tests` check
 
 ## Related
 
-- [Gate kodecs-nvenc off wasm32/macOS and settle Windows x86_64 NVENC/NVDEC ABI](/quest/m1/nvenc-platform-gates-and-windows-abi.md) - once landed, `kodecs-nvenc` joins the `wasm32` empty-stub check
+- [Gate kodecs-nvenc to Linux-only matching sibling FFI crates](/quest/m1/nvenc-linux-target-gate.md) - adds `kodecs-nvenc` to the `wasm32` empty-stub check once Linux-gated
 - [Replace std::time::Instant/SystemTime in kodecs-mpegts with caller-clocked wasm32-safe time](/quest/m2/mpegts-wasm32-clock-api.md) - makes `kodecs-mpegts` usable at runtime on `wasm32`, not only compilable

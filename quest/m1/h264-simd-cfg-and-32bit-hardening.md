@@ -26,10 +26,11 @@ Verified defects on `origin/main`:
    - Building `kodecs-h264` for `x86_64` with `-C target-feature=-sse2` fails
      with an unresolved `simd` module instead of falling back to `Set::Portable`.
    - Fix: align the `x86_64` gates in `Kernels::new` (`mc.rs:888, 893`),
-     `Kernels::chroma` (`mc.rs:932`), and `mc::kernels::intrinsics`
-     (`mc/kernels.rs:457`) to `all(target_arch = "x86_64", target_feature = "sse2")`
-     (and `all(target_arch = "x86_64", target_feature = "sse2", target_os = "linux")`
-     for `Set::Asm`), matching `mod simd`.
+     `Kernels::chroma` (`mc.rs:932-938`), `mc::kernels::intrinsics`
+     (`mc/kernels.rs:457`), and `mc::kernels::asm` (`mc/kernels.rs:671`) to
+     `all(target_arch = "x86_64", target_feature = "sse2")` (and
+     `all(target_arch = "x86_64", target_feature = "sse2", target_os = "linux")`
+     for `Set::Asm` / `pub mod asm`), matching `mod simd`.
 
 2. **Missing `#[target_feature(enable = "avx2")]` on `__m256i` helpers**
    (`kodecs-h264/src/decode/mc/kernels.rs:473-507`):
@@ -81,7 +82,8 @@ Verification:
 - Run `nix develop --command just ci` (including Verus `just verify` and H.264
   conformance) and confirm `cargo check -p kodecs-h264 --target wasm32-unknown-unknown --lib --tests --locked`
   and `RUSTFLAGS="-C target-feature=-sse2" cargo check -p kodecs-h264 --lib --locked`
-  both succeed cleanly on x86-64 Linux.
+  (without `-D warnings`, as rust-lang/rust#116344 warns on `-sse2` for
+  `x86_64-unknown-linux-gnu`) both compile cleanly on x86-64 Linux.
 
 ## Hosts
 
@@ -89,6 +91,6 @@ Verification:
 
 ## Related
 
-- [Expand wasm32-unknown-unknown, simd128, no-SSE2, and FFI-stub compile gates in just/gate.just](/quest/m1/wasm32-and-cross-target-compile-gates.md) - locks these `wasm32` test and no-SSE2 checks into `just check`
+- [Expand wasm32-unknown-unknown, simd128, and FFI-stub compile gates in just/gate.just](/quest/m1/wasm32-and-cross-target-compile-gates.md) - locks the `wasm32` `--tests` check into `just check`
 - [Port kodecs-h264 CABAC and motion compensation to native Rattle](/quest/m2/kodecs-h264-cabac-mc-rattle.md) - later replaces handwritten `unsafe` MC kernels with Rattle
 - [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - later replaces remaining transform/deblock/encoder SIMD kernels
