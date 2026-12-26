@@ -3,7 +3,7 @@
 use kodecs_h264_harness::conformance::{self, Archive};
 use kodecs_h264_harness::{Error, Picture, Plane, Result};
 
-use super::{Config, Decoder, Frame};
+use super::{Config, Decoder};
 use crate::testing;
 
 /// A stream that fails, and why.
@@ -23,12 +23,10 @@ const FAILS: &[Failure] = &[Failure {
 /// The decoder behind the harness's trait, holding the pictures it has output.
 struct Vaapi {
 	decoder: Decoder,
-	/// The pictures output and not yet received, in output order.
-	ready: std::collections::VecDeque<Frame>,
 	/// The chroma of the picture last received, which the harness wants as two planes.
 	chroma: [Vec<u8>; 2],
 	/// The picture last received, which the harness borrows.
-	current: Option<Frame>,
+	current: Vec<u8>,
 }
 
 impl Vaapi {
@@ -37,36 +35,33 @@ impl Vaapi {
 		config.device = Some(testing::device());
 		Self {
 			decoder: Decoder::new(config).expect("open a VA-API H.264 decoder"),
-			ready: Default::default(),
+
 			chroma: Default::default(),
-			current: None,
+			current: Vec::new(),
 		}
 	}
 }
 
 impl kodecs_h264_harness::Decoder for Vaapi {
 	fn send(&mut self, au: &[u8], id: u64) -> Result<()> {
-		self.ready.extend(
-			self.decoder
-				.decode(au, id)
-				.map_err(|err| Error::Decoder(Box::new(err)))?,
-		);
-		Ok(())
+		self.decoder.submit(au, id).map_err(|err| Error::Decoder(Box::new(err)))
 	}
 
 	fn flush(&mut self) -> Result<()> {
-		self.ready
-			.extend(self.decoder.flush().map_err(|err| Error::Decoder(err.into()))?);
+		self.decoder.flush();
 		Ok(())
 	}
 
 	fn receive(&mut self) -> Result<Option<Picture<'_>>> {
-		let Some(frame) = self.ready.pop_front() else {
+		let Some(frame) = self
+			.decoder
+			.receive(&mut self.current)
+			.map_err(|err| Error::Decoder(Box::new(err)))?
+		else {
 			return Ok(None);
 		};
-		let frame = &*self.current.insert(frame);
 		let (width, height) = (frame.width as usize, frame.height as usize);
-		let (luma, chroma) = frame.data.split_at(width * height);
+		let (luma, chroma) = self.current.split_at(width * height);
 		for (index, plane) in self.chroma.iter_mut().enumerate() {
 			plane.clear();
 			plane.extend(chroma.iter().skip(index).step_by(2));

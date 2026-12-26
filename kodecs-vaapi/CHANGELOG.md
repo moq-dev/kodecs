@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.7.1...kodecs-vaapi-v0.8.0) - 2026-12-26
+
+### Added
+
+- Pipeline encoder and decoder submission with bounded queueing and typed
+  backpressure errors.
+- Decoder limits and `Decoded` metadata for CPU readback.
+
+### Changed
+
+- **Breaking:** Replace synchronous encode and decode calls with `submit`,
+  `receive`, and `flush`.
+- **Breaking:** `DecodeError` now exposes `kind` and its source instead of the
+  old public error and frame fields, and `decode::Config` is non-exhaustive.
+- **Breaking:** Restore `encode::Config::new` with public fields and mark the
+  configuration non-exhaustive. See [MIGRATE.md](MIGRATE.md).
+- **Breaking:** Add `submit_nv12`, returning `kodecs_vaapi::Error`, in place of
+  `encode_nv12`.
+
 ## [0.7.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.7.0...kodecs-vaapi-v0.7.1) - 2026-12-24
 
 ### Other

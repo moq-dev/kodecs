@@ -118,7 +118,6 @@ Design:
 
 ## Related
 
-- [VA-API async ring & pooled staging](/quest/m2/hw-async-pipeline/vaapi.md) - sibling hardware codec quest
 - [Nightly NVIDIA tests](/quest/m1/nightly-nvidia.md) - non-blocking automated runner quest
 - [#493](https://github.com/moq-dev/kodecs/issues/493) - NVDEC/NVENC concurrent context bug (keep orthogonal/intact)
 - [moq-dev/moq#13809](https://github.com/moq-dev/moq/issues/13809) - downstream `moq-video` adoption

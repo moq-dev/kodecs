@@ -328,7 +328,7 @@ impl<'p> MappedCodedBuffer<'p> {
 	}
 
 	/// Returns the iterator over segments
-	pub fn iter(&self) -> impl Iterator<Item = MappedCodedSegment<'_>> {
+	pub fn iter(&self) -> impl Iterator<Item = MappedCodedSegment<'_>> + Clone {
 		self.segments.iter().map(|&(status, data, size)| MappedCodedSegment {
 			status,
 			buf: match size {

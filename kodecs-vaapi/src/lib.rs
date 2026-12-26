@@ -82,7 +82,7 @@ pub use usage_hint::UsageHint;
 use std::num::NonZeroI32;
 
 /// A `VAStatus` that is guaranteed to not be `VA_STATUS_SUCCESS`.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VaError(NonZeroI32);
 
 impl VaError {
@@ -127,12 +127,15 @@ impl std::error::Error for VaError {}
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+	/// The encoder has no free slot. Nothing was submitted; receive a picture, then retry.
+	#[error("encoder queue full")]
+	QueueFull,
 	/// The device does not take the input as it is: the DMA-BUF does not
 	/// import, or it needs a conversion the video processor lacks or refuses.
 	///
 	/// Expect the same of every input with this format, modifier, and layout, and
 	/// pass the pixels another way. Nothing was encoded, so the same frame can go
-	/// through [`Encoder::encode_nv12`](encode::Encoder::encode_nv12) instead.
+	/// through [`Encoder::submit_nv12`](encode::Encoder::submit_nv12) instead.
 	#[error(transparent)]
 	Refused(anyhow::Error),
 	/// The work itself failed, which says nothing about the input's format.
@@ -156,4 +159,10 @@ fn va_check(code: VAStatus) -> Result<(), VaError> {
 /// parameter when it does not fit rather than passing libva a wrapped one.
 fn ffi_int<T: TryFrom<U>, U>(value: U) -> Result<T, VaError> {
 	T::try_from(value).map_err(|_| VaError::status(bindings::VA_STATUS_ERROR_INVALID_PARAMETER))
+}
+
+// Limit outstanding slots independently of codec reference and reorder requirements.
+fn check_depth(depth: std::num::NonZeroUsize) -> anyhow::Result<()> {
+	anyhow::ensure!(depth.get() <= 8, "queue depth {depth} exceeds 8");
+	Ok(())
 }

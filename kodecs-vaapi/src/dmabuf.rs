@@ -14,6 +14,7 @@
 
 use std::io::{Seek, SeekFrom};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
 
 use crate::bindings;
 use crate::{
@@ -215,18 +216,27 @@ impl DmaBuf {
 	/// one to four, and when the driver refuses the import, which it does for a
 	/// modifier or pitch it cannot address.
 	pub fn import(self, display: &Display, usage_hint: Option<UsageHint>) -> anyhow::Result<Surface<DmaBuf>> {
-		let fourcc = self
+		Self::import_owned(self, display, usage_hint)
+	}
+
+	pub(crate) fn import_owned<D: SurfaceMemoryDescriptor + std::borrow::Borrow<Self>>(
+		owner: D,
+		display: &Display,
+		usage_hint: Option<UsageHint>,
+	) -> anyhow::Result<Surface<D>> {
+		let buffer = owner.borrow();
+		let fourcc = buffer
 			.fourcc()
-			.ok_or_else(|| anyhow::anyhow!("no VA-API format for DRM format {:#010x}", self.drm_format))?;
+			.ok_or_else(|| anyhow::anyhow!("no VA-API format for DRM format {:#010x}", buffer.drm_format))?;
 		let rt_format =
 			rt_format(fourcc).ok_or_else(|| anyhow::anyhow!("no VA-API render target format for {fourcc:#010x}"))?;
-		if self.planes.is_empty() || self.planes.len() > 4 {
-			anyhow::bail!("a DMA-BUF import takes one to four planes, got {}", self.planes.len());
+		if buffer.planes.is_empty() || buffer.planes.len() > 4 {
+			anyhow::bail!("a DMA-BUF import takes one to four planes, got {}", buffer.planes.len());
 		}
-		let (width, height) = (self.width, self.height);
+		let (width, height) = (buffer.width, buffer.height);
 
 		display
-			.create_surfaces(rt_format, Some(fourcc), width, height, usage_hint, vec![self])
+			.create_surfaces(rt_format, Some(fourcc), width, height, usage_hint, vec![owner])
 			.map_err(|e| anyhow::anyhow!("import a {width}x{height} DMA-BUF as a surface: {e:?}"))?
 			.pop()
 			.ok_or_else(|| anyhow::anyhow!("vaCreateSurfaces returned no surface"))
@@ -262,11 +272,9 @@ impl DmaBuf {
 
 		descriptor
 	}
-}
 
-impl SurfaceMemoryDescriptor for DmaBuf {
-	fn create_with<R>(
-		&mut self,
+	fn create_import<R>(
+		&self,
 		mut attrs: Vec<bindings::VASurfaceAttrib>,
 		create: impl FnOnce(&mut [bindings::VASurfaceAttrib]) -> R,
 	) -> R {
@@ -276,6 +284,26 @@ impl SurfaceMemoryDescriptor for DmaBuf {
 		attrs.push(bindings::VASurfaceAttrib::new_drm_prime_2_memory_type());
 		attrs.push(bindings::VASurfaceAttrib::new_drm_prime_2_descriptor(&mut descriptor));
 		create(&mut attrs)
+	}
+}
+
+impl SurfaceMemoryDescriptor for DmaBuf {
+	fn create_with<R>(
+		&mut self,
+		attrs: Vec<bindings::VASurfaceAttrib>,
+		create: impl FnOnce(&mut [bindings::VASurfaceAttrib]) -> R,
+	) -> R {
+		self.create_import(attrs, create)
+	}
+}
+
+impl SurfaceMemoryDescriptor for Arc<DmaBuf> {
+	fn create_with<R>(
+		&mut self,
+		attrs: Vec<bindings::VASurfaceAttrib>,
+		create: impl FnOnce(&mut [bindings::VASurfaceAttrib]) -> R,
+	) -> R {
+		self.create_import(attrs, create)
 	}
 }
 

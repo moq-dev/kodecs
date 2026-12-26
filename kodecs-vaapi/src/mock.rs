@@ -101,6 +101,10 @@ pub(crate) struct State {
 	pub(crate) fail_map: bool,
 	/// Whether `vaDeriveImage` fails, so a read-back takes `vaCreateImage` and `vaGetImage`.
 	pub(crate) fail_derive: bool,
+	pub(crate) busy: bool,
+	pub(crate) fail_export: bool,
+	pub(crate) syncs: usize,
+	pub(crate) created_images: usize,
 	/// Run once with the next image mapped and the mock's state unlocked.
 	#[cfg(test)]
 	pub(crate) on_map: Option<Box<dyn FnOnce() + Send>>,
@@ -175,6 +179,8 @@ struct SurfaceState {
 	written: bool,
 	/// Whether a picture ended into it since the last `vaSyncSurface`.
 	pending: bool,
+	/// Surface IDs the GPU may still read, until the target syncs.
+	references: Vec<VASurfaceID>,
 	/// The entrypoint of the last picture ended on it.
 	ended: Option<VAEntrypoint::Type>,
 }
@@ -246,11 +252,14 @@ impl State {
 	}
 
 	/// Checks that `id`, named as a reference of a picture decoded into `target`, holds a
-	/// finished picture of the same size.
+	/// submitted picture of the same size.
 	fn reference(&mut self, id: VASurfaceID, target: VASurfaceID, what: &str) {
 		ensure!(id != target, "{what} names the surface {id} being decoded into");
 		let target_size = self.own.live.surfaces.get(&target).map(|surface| surface.size);
-		if let Some(size) = self.readable(id, what) {
+		// VA orders dependent pictures in a context. Only CPU access requires a sync.
+		if let Some(reference) = self.surface(id, what) {
+			ensure!(reference.written, "{what} names an unwritten surface {id}");
+			let size = reference.size;
 			ensure!(
 				Some(size) == target_size,
 				"{what} names surface {id} of {size:?}, the picture is {target_size:?}"
@@ -266,6 +275,7 @@ impl State {
 		let pitch = width.next_multiple_of(64);
 		let rows = height.next_multiple_of(16);
 		let size = pitch * rows * 3 / 2;
+		self.created_images += usize::from(surface.is_none());
 		let (image_id, buffer) = (self.id(), self.id());
 		self.own.live.images.insert(
 			image_id,
@@ -442,7 +452,19 @@ impl State {
 				_ => ensure!(false, "slice data where its parameters belong"),
 			}
 		}
+		if let Some(surface) = self.surface(target, "vaEndPicture") {
+			surface.references = references;
+		}
 		true
+	}
+
+	fn check_no_readers(&self, id: VASurfaceID) {
+		for (target, state) in &self.own.live.surfaces {
+			ensure!(
+				!state.references.contains(&id),
+				"surface {id} reused while picture {target} still reads it"
+			);
+		}
 	}
 }
 
@@ -685,6 +707,7 @@ impl VaApi for Mock {
 				// An import holds its producer's picture.
 				written: memory_type.is_some(),
 				pending: false,
+				references: Vec::new(),
 				ended: None,
 			},
 		);
@@ -699,6 +722,7 @@ impl VaApi for Mock {
 		// Safe because libva's contract makes `num_surfaces` IDs at `surfaces` readable.
 		let id = unsafe { surfaces.read() };
 		let mut state = self.call(dpy, Call::DestroySurface(id));
+		state.check_no_readers(id);
 		let live = &mut state.own.live;
 		ensure!(
 			live.surfaces.remove(&id).is_some(),
@@ -962,6 +986,7 @@ impl VaApi for Mock {
 			!state.held.contains(&render_target),
 			"a picture is decoded into surface {render_target}, which an exported frame still holds"
 		);
+		state.check_no_readers(render_target);
 		let target = state
 			.surface(render_target, "vaBeginPicture")
 			.map(|surface| (surface.size, surface.pending, surface.written));
@@ -1036,15 +1061,33 @@ impl VaApi for Mock {
 		status(!self.check(dpy).end(context))
 	}
 
+	unsafe fn vaQuerySurfaceStatus(&self, dpy: VADisplay, render_target: VASurfaceID, out: *mut u32) -> VAStatus {
+		use crate::bindings::VASurfaceStatus;
+		let mut state = self.check(dpy);
+		let _ = state.surface(render_target, "vaQuerySurfaceStatus");
+		// Safe because libva requires a writable status pointer.
+		unsafe {
+			out.write(if state.busy {
+				VASurfaceStatus::VASurfaceRendering
+			} else {
+				VASurfaceStatus::VASurfaceReady
+			})
+		};
+		status(false)
+	}
+
 	unsafe fn vaSyncSurface(&self, dpy: VADisplay, render_target: VASurfaceID) -> VAStatus {
 		let mut state = self.check(dpy);
-		if state.undecodable.contains(&render_target) {
-			return VA_STATUS_ERROR_DECODING_ERROR as VAStatus;
-		}
+		state.syncs += 1;
+		let undecodable = state.undecodable.contains(&render_target);
 		let Some(surface) = state.surface(render_target, "vaSyncSurface") else {
 			return status(true);
 		};
 		surface.pending = false;
+		surface.references.clear();
+		if undecodable {
+			return VA_STATUS_ERROR_DECODING_ERROR as VAStatus;
+		}
 		let ended = surface.ended;
 		status(ended.is_some_and(|entrypoint| state.fail_sync.contains(&entrypoint)))
 	}
@@ -1058,6 +1101,9 @@ impl VaApi for Mock {
 		descriptor: *mut c_void,
 	) -> VAStatus {
 		let mut state = self.check(dpy);
+		if state.fail_export {
+			return status(true);
+		}
 		ensure!(
 			mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
 			"an export to memory type {mem_type:#x}"

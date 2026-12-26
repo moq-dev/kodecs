@@ -29,6 +29,7 @@ pub fn display() -> Display {
 pub fn encode_config(width: u32, height: u32, bitrate: u32, gop: u32) -> crate::encode::Config {
 	crate::encode::Config {
 		codec: Codec::H264,
+		queue_depth: std::num::NonZeroUsize::MIN,
 		width,
 		height,
 		framerate: 30,
@@ -151,4 +152,83 @@ pub fn inode(fd: &OwnedFd) -> u64 {
 	// the `File` wrapper closes only its own copy.
 	let file = std::fs::File::from(fd.try_clone().expect("duplicate the descriptor"));
 	file.metadata().expect("stat the descriptor").ino()
+}
+
+/// The tests comparing whole streams keep every access unit or frame.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unit {
+	pub(crate) data: Vec<u8>,
+	pub(crate) keyframe: bool,
+}
+
+impl crate::encode::Encoder {
+	pub(crate) fn encode_nv12(&mut self, data: &[u8], keyframe: bool) -> anyhow::Result<Unit> {
+		self.submit_nv12(data, keyframe)?;
+		let mut data = Vec::new();
+		let packet = self.receive(&mut data)?.expect("one picture submitted");
+		assert!(packet.input.is_none());
+		Ok(Unit {
+			data,
+			keyframe: packet.keyframe,
+		})
+	}
+
+	pub(crate) fn encode_dmabuf(
+		&mut self,
+		buffer: crate::dmabuf::DmaBuf,
+		keyframe: bool,
+	) -> Result<Unit, crate::Error> {
+		let input = std::sync::Arc::new(buffer);
+		self.submit_dmabuf(input.clone(), keyframe)?;
+		let mut data = Vec::new();
+		let packet = self
+			.receive(&mut data)
+			.map_err(crate::Error::Failed)?
+			.expect("one picture submitted");
+		assert!(std::sync::Arc::ptr_eq(&packet.input.unwrap(), &input));
+		Ok(Unit {
+			data,
+			keyframe: packet.keyframe,
+		})
+	}
+}
+
+use crate::decode::{DecodeError, Decoder, ExportedFrame, Frame};
+impl Decoder {
+	pub(crate) fn decode(&mut self, unit: &[u8], timestamp: u64) -> Result<Vec<Frame>, DecodeError> {
+		self.submit(unit, timestamp)?;
+		self.frames()
+	}
+	pub(crate) fn flush_frames(&mut self) -> Result<Vec<Frame>, DecodeError> {
+		self.flush();
+		self.frames()
+	}
+	fn frames(&mut self) -> Result<Vec<Frame>, DecodeError> {
+		let mut frames = Vec::new();
+		let mut data = Vec::new();
+		while let Some(frame) = self.receive(&mut data)? {
+			frames.push(Frame {
+				data: std::mem::take(&mut data),
+				timestamp: frame.timestamp,
+				width: frame.width,
+				height: frame.height,
+			});
+		}
+		Ok(frames)
+	}
+	pub(crate) fn decode_exported(&mut self, unit: &[u8], timestamp: u64) -> Result<Vec<ExportedFrame>, DecodeError> {
+		self.submit(unit, timestamp)?;
+		self.exports()
+	}
+	pub(crate) fn flush_exported(&mut self) -> Result<Vec<ExportedFrame>, DecodeError> {
+		self.flush();
+		self.exports()
+	}
+	fn exports(&mut self) -> Result<Vec<ExportedFrame>, DecodeError> {
+		let mut frames = Vec::new();
+		while let Some(frame) = self.receive_exported()? {
+			frames.push(frame);
+		}
+		Ok(frames)
+	}
 }
