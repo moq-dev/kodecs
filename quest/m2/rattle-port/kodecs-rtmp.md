@@ -31,10 +31,9 @@ Implementation:
      serializer backward-timestamp Type 0 fallback and Type 0 -> Type 2 interop
      hardening from
      [the completed RTMP chunk timestamp conformance PR](https://github.com/moq-dev/kodecs/pull/612)
-     and [kixel-ai/rattle2#381](https://github.com/kixel-ai/rattle2/issues/381); if
-     [kodecs-rtmp-drop-fp9-handshake.md](/quest/m2/kodecs-rtmp-drop-fp9-handshake.md)
-     has already landed, drop `sha256.rt` and Flash Player 9 HMAC support during
-     graduation so the simple handshake stays small and `rind` stays gone).
+     and [kixel-ai/rattle2#381](https://github.com/kixel-ai/rattle2/issues/381); drop
+     `sha256.rt` and Flash Player 9 HMAC support during graduation so the simple
+     handshake stays small and `rind` stays gone).
    - Keep `targets = ["host", "asan", "wasm32", "armv7"]` clean in `snek.toml`
      (matching `kodecs_rtmp_wire`'s existing 32-bit-clean MIR).
 2. **Port messages, capabilities, and session state machines**:
@@ -77,7 +76,6 @@ Implementation:
 - [Completed RTMP chunk serializer backward-timestamp wrapping and Type 0 to Type 3 interop](https://github.com/moq-dev/kodecs/pull/612) - preserve serializer backward-timestamp Type 0 fallback and Type 0 -> Type 2 hardening in graduated `kodecs_rtmp_wire`
 - [kixel-ai/rattle2#381](https://github.com/kixel-ai/rattle2/issues/381) - upstream `kodecs_rtmp_wire` chunk timestamp fix
 - [Rewrite kodecs-rtmp chunk deserializer and replace Io::outgoing with zero-copy vectored TX](/quest/m2/kodecs-rtmp-throughput.md) - gated on this port
-- [Drop Flash Player 9 HMAC handshake and rind dependency from kodecs-rtmp](/quest/m2/kodecs-rtmp-drop-fp9-handshake.md) - simplifies handshake surface if landed first
 - [Bound kodecs-rtmp per-read reply amplification and fix connect description overflow](/quest/m1/rtmp-adversarial-bounds.md) - preserve reply and `connect` description bounds in Rattle
 - [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](/quest/m2/ingest-error-taxonomy.md) - preserve additive `Error::Limit` variants if landed first
 - [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - sibling Rattle container sharing FLV tag / AMF0 script-tag concepts

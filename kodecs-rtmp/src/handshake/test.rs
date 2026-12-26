@@ -2,8 +2,8 @@ use super::*;
 
 /// Runs a whole handshake between seeded peers and returns every byte each side sent.
 fn seeded_exchange(client_seed: u64, server_seed: u64) -> (Vec<u8>, Vec<u8>) {
-	let (client, c0_and_c1) = Handshake::with_seed(PeerType::Client, client_seed).generate_outbound_p0_and_p1();
-	let (server, s0_s1_and_s2) = match Handshake::with_seed(PeerType::Server, server_seed).process_bytes(&c0_and_c1) {
+	let (client, c0_and_c1) = Handshake::with_seed(client_seed).generate_outbound_p0_and_p1();
+	let (server, s0_s1_and_s2) = match Handshake::with_seed(server_seed).process_bytes(&c0_and_c1) {
 		Ok(HandshakeStep::InProgress {
 			handshake,
 			response_bytes,
@@ -30,20 +30,18 @@ fn seeded_handshakes_replay_their_packets() {
 /// Packet 1 is random after its time and version fields, its final bytes included.
 #[test]
 fn p1_is_random_through_its_last_byte() {
-	for peer_type in [PeerType::Client, PeerType::Server] {
-		let tails: Vec<_> = (0..8)
-			.map(|seed| {
-				let (_, p0_and_p1) = Handshake::with_seed(peer_type, seed).generate_outbound_p0_and_p1();
-				p0_and_p1[1 + RTMP_PACKET_SIZE - 4..].to_vec()
-			})
-			.collect();
-		assert!(tails.iter().any(|tail| tail != &[0; 4]), "{peer_type:?}: {tails:?}");
-	}
+	let tails: Vec<_> = (0..8)
+		.map(|seed| {
+			let (_, p0_and_p1) = Handshake::with_seed(seed).generate_outbound_p0_and_p1();
+			p0_and_p1[1 + RTMP_PACKET_SIZE - 4..].to_vec()
+		})
+		.collect();
+	assert!(tails.iter().any(|tail| tail != &[0; 4]), "{tails:?}");
 }
 
 /// Debug output names the stage without the generator state that predicts our packets.
 #[test]
 fn debug_omits_the_generator() {
-	let debug = format!("{:?}", Handshake::with_seed(PeerType::Client, 1));
-	assert_eq!(debug, "Handshake { peer_type: Client, state: Initial, .. }");
+	let debug = format!("{:?}", Handshake::with_seed(1));
+	assert_eq!(debug, "Handshake { state: Initial, .. }");
 }

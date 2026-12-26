@@ -7,7 +7,7 @@ use crate::client::{self, Client};
 use crate::drive::client::{Seen as ClientSeen, drive as dial};
 use crate::drive::server::{Answer, Seen as ServerSeen, drive as serve};
 use crate::drive::{Outcome, Replies, SEED};
-use crate::handshake::{Handshake, PeerType};
+use crate::handshake::Handshake;
 use crate::messages::{PeerBandwidthLimitType, RtmpMessage, UserControlEvent};
 use crate::server::{self, Server};
 use crate::time::RtmpTimestamp;
@@ -231,7 +231,7 @@ pub(super) fn client(publish: bool) -> Vec<u8> {
 		messages.push((command("play", 0.0, vec![string("stream"), Amf0Value::Number(-1.0)]), 1));
 	}
 	messages.push((command("closeStream", 0.0, Vec::new()), 1));
-	connection(PeerType::Client, messages)
+	connection(true, messages)
 }
 
 /// A server's side of a connection that limits bandwidth, advertises Enhanced RTMP, and accepts
@@ -304,12 +304,12 @@ fn server(publish: bool) -> Vec<u8> {
 		let data = bytes::Bytes::from_static(b"\x90hvc1\x01\x01\x60");
 		messages.push((RtmpMessage::VideoData { data }, 1));
 	}
-	connection(PeerType::Server, messages)
+	connection(false, messages)
 }
 
 /// A peer's bytes: its handshake, a larger chunk size, then each message on its message stream.
-fn connection(peer_type: PeerType, messages: Vec<(RtmpMessage, u32)>) -> Vec<u8> {
-	let (_, mut bytes) = Handshake::with_seed(peer_type, 1).generate_outbound_p0_and_p1();
+fn connection(_client: bool, messages: Vec<(RtmpMessage, u32)>) -> Vec<u8> {
+	let (_, mut bytes) = Handshake::with_seed(1).generate_outbound_p0_and_p1();
 	// Packet 2 goes unverified, so any packet completes the handshake.
 	bytes.extend_from_slice(&[0; 1536]);
 	let mut serializer = ChunkSerializer::new();

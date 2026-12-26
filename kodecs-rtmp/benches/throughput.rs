@@ -33,7 +33,7 @@ fn play() -> Client<client::Player> {
 	Client::play(client::Config::default(), "live", "stream", [0; 32])
 }
 
-/// A full client and server handshake, both sides' digests computed and checked.
+/// A full client and server simple handshake.
 #[bench(items = 1)]
 fn rtmp_handshake() -> (Client<client::Publisher>, Server, Vec<u8>) {
 	pair::greeted(publish())

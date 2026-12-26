@@ -4,7 +4,7 @@
 
 Delete `derive_more`, `array-init`, `arraydeque`, and 4 trivial dev-dependencies (`assert_matches`, `pretty_assertions`, `hex`, `rand_distr`) from `kodecs-srt`; delete `byteorder` and normal `rand` from `kodecs-rtmp`; and trim `rand`, `sha1`, and `proptest` default features across both crates with no public API, wire, or MSRV 1.91 regressions.
 
-Non-goals: replacing SRT's RustCrypto primitives (`aes`, `aes-kw`, `cipher`, `ctr`, `hmac`, `pbkdf2`, `sha1`, `zeroize`) or `chacha20`, or removing `rind` / Flash Player 9 handshake code (owned by `/quest/m2/kodecs-rtmp-drop-fp9-handshake.md`).
+Non-goals: replacing SRT's RustCrypto primitives (`aes`, `aes-kw`, `cipher`, `ctr`, `hmac`, `pbkdf2`, `sha1`, `zeroize`) or `chacha20`.
 
 ## Plan
 
@@ -33,7 +33,3 @@ Implementation:
 4. **Verification**:
    - Run `nix develop --command just ci`, `nix develop --command just interop`, and `nix develop --command just semver`.
    - Confirm `cargo tree -p kodecs-srt --no-dev-dependencies` drops `derive_more*`, `array-init`, `arraydeque`, `const-oid`, `getrandom`, and `syn v2`, and `cargo tree -p kodecs-rtmp --no-dev-dependencies` drops `byteorder` and `rand`.
-
-## Related
-
-- [Drop Flash Player 9 HMAC handshake and rind dependency from kodecs-rtmp](/quest/m2/kodecs-rtmp-drop-fp9-handshake.md) - also edits `kodecs-rtmp/src/handshake/mod.rs` and drops `rind`

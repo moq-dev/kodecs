@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::connection::Connection;
-use crate::handshake::{Handshake, HandshakeError, HandshakeInProgress, HandshakeStep, PeerType};
+use crate::handshake::{Handshake, HandshakeError, HandshakeInProgress, HandshakeStep};
 use crate::messages::{MessagePayload, RtmpMessage};
 use crate::time::RtmpTimestamp;
 use bytes::{Buf, Bytes, BytesMut};
@@ -47,13 +47,13 @@ enum Handshaking {
 impl Io {
 	/// The server's side of a new connection.
 	pub(crate) fn server(seed: [u8; 32]) -> Self {
-		let handshake = Handshake::from_seed(PeerType::Server, seed);
+		let handshake = Handshake::from_seed(seed);
 		Self::new(Some(Handshaking::Initial(handshake)))
 	}
 
 	/// The client's side of a new connection, which opens the handshake.
 	pub(crate) fn client(seed: [u8; 32]) -> Self {
-		let (handshake, opening) = Handshake::from_seed(PeerType::Client, seed).generate_outbound_p0_and_p1();
+		let (handshake, opening) = Handshake::from_seed(seed).generate_outbound_p0_and_p1();
 		let mut io = Self::new(Some(Handshaking::InProgress(HandshakeInProgress::WaitingForP0(
 			handshake,
 		))));

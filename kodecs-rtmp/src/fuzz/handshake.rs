@@ -1,13 +1,19 @@
 //! The `rtmp_handshake` target: either side of the handshake against hostile bytes or a real peer.
 
 use super::{CAPTURES, Seed, Splits, reads};
-use crate::handshake::{Handshake, HandshakeError, HandshakeInProgress, HandshakeStep, PeerType};
+use crate::handshake::{Handshake, HandshakeError, HandshakeInProgress, HandshakeStep};
 
 /// A packet 1 or 2.
 const PACKET_LENGTH: usize = 1536;
 /// The bytes each side sends: its version byte, packet 1, and packet 2.
 const HANDSHAKE_LENGTH: usize = 1 + 2 * PACKET_LENGTH;
 const VERSION: u8 = 3;
+
+#[derive(Clone, Copy, Debug)]
+enum Role {
+	Server,
+	Client,
+}
 
 /// A handshake driven read by read, from either its first stage or a later one.
 pub(super) enum Stage {
@@ -41,8 +47,8 @@ pub fn rtmp_handshake(data: &[u8]) -> bool {
 		return false;
 	};
 	let peer_type = match mode & 1 {
-		0 => PeerType::Server,
-		_ => PeerType::Client,
+		0 => Role::Server,
+		_ => Role::Client,
 	};
 	match mode & 2 {
 		0 => hostile(peer_type, *split, input),
@@ -51,7 +57,7 @@ pub fn rtmp_handshake(data: &[u8]) -> bool {
 }
 
 /// Feed `input` as the peer's bytes.
-fn hostile(peer_type: PeerType, split: u8, input: &[u8]) -> bool {
+fn hostile(peer_type: Role, split: u8, input: &[u8]) -> bool {
 	let (mut checked, _) = Checked::new(peer_type);
 	for read in reads(split, input) {
 		match checked.feed(read) {
@@ -72,12 +78,12 @@ fn hostile(peer_type: PeerType, split: u8, input: &[u8]) -> bool {
 
 /// Run a real peer, seeded by `seed`, that sends `tail` after its handshake, and check that both
 /// sides complete and the side under test hands back exactly `tail`.
-fn with_peer(peer_type: PeerType, seed: u64, split: u8, tail: &[u8]) -> bool {
+fn with_peer(peer_type: Role, seed: u64, split: u8, tail: &[u8]) -> bool {
 	let (mut checked, mut to_peer) = Checked::new(peer_type);
 	let (peer, mut to_checked) = start(
 		match peer_type {
-			PeerType::Server => PeerType::Client,
-			PeerType::Client => PeerType::Server,
+			Role::Server => Role::Client,
+			Role::Client => Role::Server,
 		},
 		seed,
 	);
@@ -121,11 +127,11 @@ fn with_peer(peer_type: PeerType, seed: u64, split: u8, tail: &[u8]) -> bool {
 
 /// A seeded handshake of `peer_type` and the bytes it sends first: a client opens with packets
 /// 0 and 1, and a server answers the client's.
-fn start(peer_type: PeerType, seed: u64) -> (Stage, Vec<u8>) {
-	let handshake = Handshake::with_seed(peer_type, seed);
+fn start(peer_type: Role, seed: u64) -> (Stage, Vec<u8>) {
+	let handshake = Handshake::with_seed(seed);
 	match peer_type {
-		PeerType::Server => (Stage::Initial(handshake), Vec::new()),
-		PeerType::Client => {
+		Role::Server => (Stage::Initial(handshake), Vec::new()),
+		Role::Client => {
 			let (handshake, bytes) = handshake.generate_outbound_p0_and_p1();
 			(Stage::InProgress(HandshakeInProgress::WaitingForP0(handshake)), bytes)
 		}
@@ -146,7 +152,7 @@ struct Checked {
 
 impl Checked {
 	/// The side under test, with the bytes it sends first.
-	fn new(peer_type: PeerType) -> (Self, Vec<u8>) {
+	fn new(peer_type: Role) -> (Self, Vec<u8>) {
 		let (stage, bytes) = start(peer_type, 0);
 		let checked = Self {
 			stage: Some(stage),
@@ -232,9 +238,8 @@ impl Checked {
 	}
 }
 
-/// Seeded peers of both types, the original handshake's echoing peer, and ffmpeg's side of each
-/// captured connection, each fed to the opposite side, plus real peers sending data after their
-/// handshakes.
+/// Seeded peers, simple-handshake packet streams, and ffmpeg's side of each captured connection,
+/// each fed to the opposite side, plus real peers sending data after their handshakes.
 pub(super) fn seeds() -> Vec<Seed> {
 	let mut seeds = Vec::new();
 	let mut seed = |mode: u8, split: u8, input: &[u8]| {
@@ -247,8 +252,8 @@ pub(super) fn seeds() -> Vec<Seed> {
 	};
 	let tail = b"after the handshake";
 
-	for (side, peer_type) in [(0, PeerType::Client), (1, PeerType::Server)] {
-		let (_, mut bytes) = Handshake::with_seed(peer_type, 1).generate_outbound_p0_and_p1();
+	for side in [0, 1] {
+		let (_, mut bytes) = Handshake::with_seed(1).generate_outbound_p0_and_p1();
 		// Packet 2 goes unverified, so any packet completes the handshake.
 		bytes.extend_from_slice(&[0; PACKET_LENGTH]);
 		bytes.extend_from_slice(tail);
@@ -256,7 +261,7 @@ pub(super) fn seeds() -> Vec<Seed> {
 			seed(side, split, &bytes);
 		}
 
-		// The original handshake's peer, whose packet 1 carries no digest.
+		// A simple-handshake peer whose packet 1 carries no digest.
 		let mut original = vec![VERSION];
 		original.extend_from_slice(&[0; 2 * PACKET_LENGTH]);
 		seed(side, 1, &original);

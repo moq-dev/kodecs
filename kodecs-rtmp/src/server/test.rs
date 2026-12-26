@@ -3,7 +3,7 @@ use crate::amf0;
 use crate::chunk_io::ChunkSerializer;
 use crate::drive::server::{Answer, Seen, drive};
 use crate::drive::{FRAME, HANDSHAKE, NOW, Replies, SEED, flush};
-use crate::handshake::{Handshake, PeerType};
+use crate::handshake::Handshake;
 use crate::messages::PeerBandwidthLimitType;
 use proptest::prelude::*;
 
@@ -11,7 +11,7 @@ mod history;
 
 /// The client's C0, C1, and C2. Nothing checks C2, so any 1536 bytes complete the handshake.
 fn greeting() -> Vec<u8> {
-	let (_, mut bytes) = Handshake::with_seed(PeerType::Client, 1).generate_outbound_p0_and_p1();
+	let (_, mut bytes) = Handshake::with_seed(1).generate_outbound_p0_and_p1();
 	bytes.extend([0; 1536]);
 	bytes
 }

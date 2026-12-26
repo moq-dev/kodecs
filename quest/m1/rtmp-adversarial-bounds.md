@@ -34,4 +34,3 @@ Implementation:
 
 - [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](/quest/m2/ingest-error-taxonomy.md) - promotes peer limit breaches out of opaque `Error::Malformed` into a typed `Error::Limit` variant
 - [Optimize kodecs-rtmp throughput](/quest/m2/kodecs-rtmp-throughput.md) - complementary RTMP chunk deserializer and vectored TX throughput quest
-- [Drop legacy FP9 RTMP handshake](/quest/m2/kodecs-rtmp-drop-fp9-handshake.md) - complementary handshake simplification
