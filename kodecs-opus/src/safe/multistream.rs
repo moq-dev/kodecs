@@ -65,6 +65,18 @@ impl Sample for i16 {
 }
 
 /// An Opus decoder for any channel mapping, mono and stereo included.
+///
+/// ```
+/// use kodecs_opus::{Decoder, Mapping};
+/// let mapping = Mapping::family0(2)?;
+/// let mut decoder = Decoder::new(48_000, &mapping)?;
+/// decoder.set_gain(-3 * 256)?; // -3 dB in Q7.8.
+/// let mut pcm = [0.0; 5760 * 2];
+/// // Conceal just the missing 20 ms, even though the buffer holds 120 ms.
+/// let samples = decoder.decode_float(&[], &mut pcm[..960 * 2])?;
+/// assert_eq!(samples, 960);
+/// # Ok::<(), kodecs_opus::Error>(())
+/// ```
 pub struct Decoder {
 	rate: SampleRate,
 	streams: Vec<Stream>,
@@ -75,6 +87,8 @@ pub struct Decoder {
 
 impl Decoder {
 	/// Decode `mapping` to its channels at `sample_rate`, which is 8, 12, 16, 24, or 48 kHz.
+	/// For mono or stereo, use `Mapping::family0(channels)?`. Returned counts are samples per
+	/// channel, so use `&pcm[..count * channels]` for the interleaved output.
 	pub fn new(sample_rate: u32, mapping: &Mapping) -> Result<Self, Error> {
 		let rate = SampleRate::try_from(sample_rate)?;
 		let streams = usize::from(mapping.streams);
@@ -123,7 +137,7 @@ impl Decoder {
 		Ok(())
 	}
 
-	/// Decode `packet` into interleaved `pcm`, returning the samples per channel written.
+	/// Decode `packet` into interleaved `pcm` without soft clipping, returning samples per channel.
 	///
 	/// An empty `packet` was lost: the decoder conceals as many samples per channel
 	/// as `pcm` holds, a multiple of 2.5 ms, but at most 120 ms per call, so a longer

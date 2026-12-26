@@ -1,13 +1,14 @@
 # kodecs-vaapi
 
-> **⚠️ AI GENERATED.** This crate was written by an AI agent (Claude), using the
-> repositories below as references. How closely individual files track upstream
-> varies, so treat the whole thing as derived work and review before relying on
-> it. The encoder and the decoder have both been checked against ffmpeg's
-> software codecs on Intel hardware (see below).
+Encode H.264, H.265 and AV1 and decode H.264 and H.265 on Linux with Intel
+or AMD GPUs. The crate loads VA-API at runtime and builds without libva headers.
 
-A small, self-contained **VA-API H.264 / H.265 codec and AV1 encoder** for Linux (Intel / AMD),
-derived from
+Offline tests use a mock driver and Miri to check resource lifetimes and error paths.
+`klaw` models check decoded picture buffer management, and fuzz targets exercise
+both decoders. `just vaapi` checks conformance and compares decoded pictures
+with FFmpeg on Intel and AMD hardware. Results and limitations are below.
+
+Derived from
 [discord/cros-libva @ discord-0.0.13](https://github.com/discord/cros-libva/tree/discord-0.0.13)
 and
 [discord/cros-codecs @ discord-0.0.5](https://github.com/discord/cros-codecs/tree/discord-0.0.5)

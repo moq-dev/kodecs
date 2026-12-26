@@ -1,0 +1,30 @@
+# kodecs
+
+> Independent Rust media crates. See the [workspace matrix](README.md) for platforms, verification and licenses. No software AV1/dav1d, H.265, VP9 or AAC decoder.
+
+## Software codecs
+
+- [kodecs-h264](kodecs-h264/README.md) — AVC syntax, High-profile decode, Constrained Baseline encode. [Streaming I420 example](kodecs-h264/examples/roundtrip.rs).
+  - `Encoder::encode` appends Annex B. Clear the buffer per frame. Use `split_annex_b` on complete input, then give `Decoder::unit` one raw NAL without its start code. Push pieces through the handle and finish it.
+  - Drain `next_picture()` as you go and after `flush()`, even on `Err(Error::Incomplete)`. If the VUI omits reorder depth, use `decode::Config::reorder = Some(0)` only for known output-order streams.
+  - Decoded `PlaneRef.data` spans `(height - 1) * stride + width` bytes. Copy only the visible width per row.
+- [kodecs-h265](kodecs-h265/README.md) — HEVC syntax. Pass a `Cursor<&[u8]>` to `Nalu::next`. Dispatch manually to `Parser`'s `parse_vps`, `parse_sps`, `parse_pps` or `parse_slice_header`.
+- [kodecs-opus](kodecs-opus/README.md) — [Stereo example with packet loss](kodecs-opus/examples/roundtrip.rs). Use `Mapping::family0(channels)?` for mono/stereo decode. Encode with the channel count and an application.
+  - Slice interleaved PCM to `samples * channels`. For PLC pass `&[]` with exactly the missing output length (up to 120 ms). A single-stream packet covers `samples_per_frame * frame_sizes.len()` samples per channel.
+  - Trim `lookahead()?` once per recording. Gain is Q7.8 dB (256 = +1 dB). Received audio is soft-clipped for `decode` (i16), unclipped for `decode_float` (f32).
+
+## Sans-IO
+
+- [kodecs-mpegts](kodecs-mpegts/README.md) — read complete packets after each push, then call `Demux::drain()` to release consumed bytes.
+- [kodecs-srt](kodecs-srt/README.md) — live mode. Use `Instant::from_elapsed` from one monotonic origin and drive the connection through `close(now)` and shutdown.
+- [kodecs-rtmp](kodecs-rtmp/README.md) — server/client, publish/play. Audio and video carry raw FLV tag bodies.
+
+## Linux devices
+
+- [kodecs-alsa](kodecs-alsa/README.md) — PCM and devices. [kodecs-pipewire](kodecs-pipewire/README.md) — streams, registry and SPA. Probe each with `load()`.
+- [kodecs-v4l](kodecs-v4l/README.md) — V4L2 camera capture and memory-to-memory codecs.
+- [kodecs-vaapi](kodecs-vaapi/README.md) — Intel/AMD. Decode whole Annex B AVC/HEVC access units to packed NV12. Encode AVC, HEVC or AV1 from NV12 or DMA-BUF.
+- [kodecs-nvenc](kodecs-nvenc/README.md) — NVIDIA. Supply whole Annex B AVC/HEVC access units to NVDEC. NVDEC also decodes AV1. Share NV12 `cuda::Buffer`s with NVENC.
+
+CI runs both examples and runs README doctests (hardware examples compile only).
+Run either with `cargo run -p kodecs-h264 --example roundtrip` or `cargo run -p kodecs-opus --example roundtrip`.

@@ -1,9 +1,55 @@
 # kodecs-h264
 
-H.264 bitstream syntax for Rust: NAL units, sequence parameter sets with their
-VUI and HRD, picture parameter sets, and slice headers, both parsed and written,
-a decoder for streams up to High profile, and an encoder of Constrained
-Baseline I and P frames.
+Clean-room H.264 in Rust under MIT or Apache-2.0. Decode progressive 8-bit
+4:2:0 through High profile, encode Constrained Baseline I and P pictures,
+or parse and write bitstreams without enabling either codec. The decoder
+matches [99/99 in-scope ITU-T H.264.1 streams](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264-harness)
+bit for bit. Verus checks parser bounds, reference management and motion
+compensation kernel contracts.
+
+## Quick start
+
+Encode a gray I420 frame and decode its Annex B access unit with the default features.
+
+```rust
+use kodecs_h264::{Decoder, Encoder, PlaneRef, encode::Config, split_annex_b};
+
+fn main() -> Result<(), kodecs_h264::Error> {
+    let mut encoder = Encoder::new(Config::new(16, 16, (30, 1)))?;
+    let y = PlaneRef { data: &[128; 256], stride: 16, width: 16, height: 16 };
+    let c = PlaneRef { data: &[128; 64], stride: 8, width: 8, height: 8 };
+    let mut out = Vec::new();
+    encoder.encode([y, c, c], false, &mut out)?;
+
+    let mut decoder = Decoder::new();
+    let mut stream = out.as_slice();
+    while let Some(nal) = split_annex_b(&mut stream, out.len())? {
+        decoder.unit(0).finish_with(nal)?;
+    }
+    let flush = decoder.flush();
+    let picture = decoder.next_picture().unwrap();
+    assert_eq!((picture.width(), picture.height()), (16, 16));
+    flush?;
+    Ok(())
+}
+```
+
+For a continuous stream, follow the [round trip](https://github.com/moq-dev/kodecs/blob/main/kodecs-h264/examples/roundtrip.rs)
+(`cargo run -p kodecs-h264 --example roundtrip` in the workspace).
+
+- `encode` appends. Call `out.clear()` before each frame to reuse one buffer.
+  `set_rate` cannot exceed the original SPS level's `MaxBR`.
+- Feed `Decoder::unit` one NAL starting at its header. Leaving the Annex B
+  `00 00 01` prefix on it can silently discard it as `NaluType::Unspecified(0)`.
+- Drain `next_picture()` after each unit and again after `flush()`. Even
+  `Err(Error::Incomplete)` from `flush()` leaves complete pictures queued.
+  If the VUI omits `max_num_reorder_frames` and you know the pictures arrive in
+  output order, set `decode::Config::reorder` to `Some(0)` to avoid a full-buffer wait.
+- A decoded `PlaneRef` spans `(height - 1) * stride + width` bytes. Copy the
+  first `width` samples of each `data.chunks(stride)` row, including the short last row.
+
+## Syntax and codec support
+
 The parsers take frames and fields (PAFF and MBAFF), 4:0:0 to 4:4:4, and bit
 depths up to 14. `Sps::check_decoder_scope` tells a decoder whether a sequence
 is progressive 8-bit 4:2:0 within its level.

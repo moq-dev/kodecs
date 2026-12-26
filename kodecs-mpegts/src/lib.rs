@@ -1,4 +1,11 @@
-#![doc = include_str!("../README.md")]
+//! Sans-IO MPEG transport stream parsing, packetization, scheduling, and clock recovery.
+//!
+//! Feed chunks and arrival times to [`demux::Demux`]. Read packets with [`demux::Demux::next`]
+//! and call [`demux::Demux::drain`] to release consumed input. [`clock::ProgramClock`] tracks
+//! program timing. To write a stream, build tables with [`psi`], packetize with [`mod@write`] and
+//! drive [`schedule::Schedule`] with the caller's clock. See the
+//! [demux loop and scheduling guide](https://github.com/moq-dev/kodecs/blob/main/kodecs-mpegts/README.md).
+
 #![forbid(unsafe_code)]
 #![cfg_attr(
 	not(test),
@@ -11,6 +18,10 @@
 		clippy::await_holding_lock
 	)
 )]
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 pub mod clock;
 pub mod damage;

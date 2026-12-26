@@ -173,7 +173,8 @@ impl Motion {
 pub struct PlaneRef<'a> {
 	/// The rows, `stride` bytes apart, from the first cropped sample; the last row ends after
 	/// its `width` samples. The bytes between one row's last sample and the next row's first
-	/// are unspecified.
+	/// are unspecified. A plane returned by [`Picture::plane`] has exactly `(height - 1) * stride + width`
+	/// bytes. Encoder input must contain at least that many bytes.
 	pub data: &'a [u8],
 	/// Bytes from one row to the next.
 	pub stride: usize,

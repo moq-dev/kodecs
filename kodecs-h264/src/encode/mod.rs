@@ -283,7 +283,9 @@ impl Encoder {
 	}
 
 	/// Encodes `frame`'s Y, Cb, and Cr planes, appending its access unit, as Annex B NAL units,
-	/// to `out`. The first frame is always an IDR picture. Pass `key` to request another.
+	/// to `out`. Clear `out` before each frame when it is used as a per-frame buffer.
+	/// [`set_rate`](Self::set_rate) remains capped by the initial SPS level's `MaxBR`.
+	/// The first frame is always an IDR picture. Pass `key` to request another.
 	/// Fails with `Range` when the planes are not the configured size.
 	pub fn encode(&mut self, frame: [PlaneRef<'_>; 3], key: bool, out: &mut Vec<u8>) -> Result<(), Error> {
 		let (width_mbs, height_mbs) = (self.sps.width_mbs as usize, self.sps.height_mbs as usize);

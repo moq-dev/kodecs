@@ -45,4 +45,3 @@ Implementation:
 
 - [Fix macOS git, vaapi/mpegts feature leak, aarch64 sanitize, and Windows compile check](/quest/m1/dev-shell-verus-and-platforms.md) - owns `#467` (`default-features = false` on `kodecs-h264` in `kodecs-vaapi` and `kodecs-mpegts`)
 - [Configure release-plz to semver-check only default features](/quest/m1/release-plz-semver-features.md) - keeps `fuzz` and `internals` outside semver checks
-- [Overhaul READMEs, add llms.txt, fix H.264/Opus doc traps, and add runnable crate examples](/quest/m2/dx-and-demos/docs-and-examples.md) - sibling README and rustdoc improvements

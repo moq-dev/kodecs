@@ -35,7 +35,7 @@ run = "just quest-check"
 [tests.lint]
 tier = "gate"
 phase = "fast"
-paths = ["kodecs-*/", "Cargo.toml", "Cargo.lock", ".rustfmt.toml"]
+paths = ["kodecs-*/", "README.md", "llms.txt", "Cargo.toml", "Cargo.lock", ".rustfmt.toml"]
 # It checks the fuzz matrix and which workflows report.yml watches, and tests report-run.sh.
 inputs = [".github/"]
 run = "just lint"

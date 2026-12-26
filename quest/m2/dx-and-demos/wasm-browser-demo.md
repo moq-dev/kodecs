@@ -52,6 +52,5 @@ Implementation:
 
 ## Related
 
-- [Overhaul READMEs, add llms.txt, fix H.264/Opus doc traps, and add runnable crate examples](/quest/m2/dx-and-demos/docs-and-examples.md) - root `README.md` links to the live demo
 - [Add on-demand benchmark, quality, and binary-size report pipeline](/quest/m2/dx-and-demos/reproducible-benchmark-report.md) - shares `.wasm` bundle-size measurement conventions
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - simplifies the H.264 WASM binding if landed first

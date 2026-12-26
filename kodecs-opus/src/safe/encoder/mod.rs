@@ -163,6 +163,16 @@ impl State {
 }
 
 /// A mono or stereo Opus encoder.
+///
+/// ```
+/// use kodecs_opus::{Application, Encoder};
+/// let mut encoder = Encoder::new(48_000, 2, Application::Audio)?;
+/// let pcm = [0i16; 960 * 2];
+/// let mut packet = [0; 1276];
+/// let len = encoder.encode(&pcm, &mut packet)?;
+/// assert!(len > 0);
+/// # Ok::<(), kodecs_opus::Error>(())
+/// ```
 pub struct Encoder {
 	/// Conversion storage allocated only for signed 16-bit input.
 	input: Vec<f32>,
@@ -281,6 +291,8 @@ impl Encoder {
 	}
 
 	/// Samples per channel the encoder delays its input by, at its sample rate.
+	/// To align a recording, pad the input with at least this much silence to a packet
+	/// boundary, then skip this many samples per channel once at the start of the output.
 	pub fn lookahead(&self) -> Result<usize, Error> {
 		Ok((self.fs / 400 + self.delay_compensation()) as usize)
 	}
@@ -298,7 +310,10 @@ impl Encoder {
 	/// Encode one frame of interleaved `pcm` into `packet`, returning the packet's length.
 	///
 	/// The frame is `pcm.len()` divided by the channel count, and must be 2.5, 5,
-	/// 10, 20, 40, 60, 80, 100, or 120 ms long. A packet never exceeds 1275 bytes per frame.
+	/// 10, 20, 40, 60, 80, 100, or 120 ms long. One coded frame
+	/// carries at most 1275 payload bytes. Longer inputs may pack multiple frames
+	/// into a packet. A 4000-byte buffer is common, and `1276 * 6` bytes gives
+	/// the encoder its full packet budget.
 	pub fn encode_float(&mut self, pcm: &[f32], packet: &mut [u8]) -> Result<usize, Error> {
 		let frame_size = self.frame_size(pcm.len())?;
 		self.encode_native(pcm, frame_size, packet, LSB_DEPTH)

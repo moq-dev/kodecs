@@ -6,6 +6,50 @@ encodes mono and stereo. The `packet` helpers read frame sizes and duration with
 decoding. It builds without a C toolchain, as when cross-compiling
 [moq-audio](https://crates.io/crates/moq-audio)'s language bindings.
 
+The decoder matches scalar libopus bit for bit on [12/12 RFC 8251 vectors](https://github.com/moq-dev/kodecs/blob/main/kodecs-opus-harness/tests/vectors.rs).
+
+## Quick start
+
+Round-trip 20 ms of stereo silence at 48 kHz. Choose `Application::Audio` for
+mixed content or `Application::Voip` for speech. The encoder takes a channel
+count and the decoder takes a channel mapping.
+
+```rust
+use kodecs_opus::{Application, Decoder, Encoder, Mapping};
+
+fn main() -> Result<(), kodecs_opus::Error> {
+    let mut encoder = Encoder::new(48_000, 2, Application::Audio)?;
+    let mut decoder = Decoder::new(48_000, &Mapping::family0(2)?)?;
+    let mut packet = [0; 4000];
+    let len = encoder.encode(&[0; 960 * 2], &mut packet)?;
+    let mut pcm = [0; 5760 * 2];
+    let n = decoder.decode(&packet[..len], &mut pcm)?;
+    assert_eq!(n, 960);
+    let stereo = &pcm[..n * 2];
+    assert_eq!(stereo.len(), 1920);
+    Ok(())
+}
+```
+
+Run `cargo run -p kodecs-opus --example roundtrip` in the workspace for
+[multi-frame packets, silence and burst loss](https://github.com/moq-dev/kodecs/blob/main/kodecs-opus/examples/roundtrip.rs).
+
+- Decode counts are samples **per channel**. `decode` soft-clips received
+  audio before conversion to `i16`. `decode_float` returns unclipped `f32`.
+  `set_gain` takes Q7.8 dB, so 256 adds 1 dB.
+- Passing `&[]` requests packet loss concealment (PLC) for as much as
+  `pcm.len() / channels` holds, capped at 120 ms. Slice to
+  `&mut pcm[..expected * channels]` for a known loss in multiples of 2.5 ms.
+- For a valid single-stream packet, multiply `packet::samples_per_frame`'s
+  value by `packet::frame_sizes(packet)?.len()` to get samples per channel.
+  A 4000-byte packet buffer fits many common rates. Use `1276 * 6` bytes
+  for the encoder's full multi-frame budget.
+- To align a recording, pad the input with silence to cover `encoder.lookahead()?`
+  samples per channel, encode complete packets and skip that delay once at the
+  start of the decoded audio. Trim the result to the original length.
+
+## Verification and scope
+
 The crate forbids `unsafe`. The hottest loops (SILK's delayed-decision quantizer and LPC
 analysis filter, and the pitch correlation and PVQ search) are written so LLVM can vectorize
 them for the target's baseline instruction set. Integer arithmetic and Rust's unfused,

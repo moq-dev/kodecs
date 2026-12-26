@@ -10,15 +10,23 @@ This is a fork of [`nvidia-video-codec-sdk`](https://github.com/ViliamVadocz/nvi
 driver libraries at runtime (`libnvidia-encode` for NVENC, `libnvcuvid` for
 NVDEC). Builds need neither the CUDA toolkit nor the driver libraries.
 
-```rust
-let cuda = cuda::open(0)?;
-let size = cuda::Size::new(1280, 720);
-let rate = Rate::Constant { bitrate: 3_000_000, buffer: 300_000 };
-let config = Config::new(Codec::H264(Profile::High), size, Framerate::new(30, 1), rate, Color::BT709);
-let mut encoder = Encoder::open(&cuda, &config)?;
-let mut input = cuda::Buffer::new(&cuda, size)?;
-input.upload(&nv12)?;
-let encoded = encoder.encode(&input, Force::None)?; // its `data`, and whether it is a `keyframe`
+```rust,no_run
+use kodecs_nvenc::cuda;
+use kodecs_nvenc::encode::{Codec, Color, Config, Encoder, Force, Framerate, Profile, Rate};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cuda = cuda::open(0)?;
+    let size = cuda::Size::new(1280, 720);
+    let rate = Rate::Constant { bitrate: 3_000_000, buffer: 300_000 };
+    let config = Config::new(Codec::H264(Profile::High), size, Framerate::new(30, 1), rate, Color::BT709);
+    let mut encoder = Encoder::open(&cuda, &config)?;
+    let mut input = cuda::Buffer::new(&cuda, size)?;
+    let nv12 = vec![128; 1280 * 720 * 3 / 2];
+    input.upload(&nv12)?;
+    let encoded = encoder.encode(&input, Force::None)?;
+    assert!(encoded.keyframe);
+    Ok(())
+}
 ```
 
 `encode::Encoder` turns an 8-bit NV12 `cuda::Buffer` into H.264 or H.265 in one call,

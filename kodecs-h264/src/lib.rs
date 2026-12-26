@@ -44,6 +44,10 @@
 //! # Ok::<(), kodecs_h264::Error>(())
 //! ```
 
+#[cfg(all(doctest, feature = "encode"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 #[cfg(feature = "decode")]
 pub mod decode;
 #[cfg(all(feature = "encode", not(verus_keep_ghost)))]

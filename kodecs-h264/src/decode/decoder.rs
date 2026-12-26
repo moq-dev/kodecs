@@ -68,32 +68,48 @@ impl Default for Config {
 /// An H.264 decoder for progressive 8-bit 4:2:0 streams up to High profile. It takes I, P,
 /// and B slices with CAVLC or CABAC, weighted prediction, and scaling matrices.
 ///
-/// Feed it NAL units in decoding order, each through the [`Decoding`] handle [`unit`](Self::unit)
-/// returns: whole with [`finish_with`](Decoding::finish_with), or in pieces as they arrive with
+/// Feed it raw NAL units in decoding order, one at a time, without start codes.
+/// Use [`split_annex_b`](crate::split_annex_b)
+/// when reading an Annex B stream. A `00 00 01` prefix is parsed as an unspecified NAL and
+/// discarded. Each unit goes through the [`Decoding`] handle [`unit`](Self::unit) returns: whole
+/// with [`finish_with`](Decoding::finish_with), or in pieces as they arrive with
 /// [`push`](Decoding::push) and then [`finish`](Decoding::finish). After each call take the
 /// pictures ready for output with [`next_picture`](Self::next_picture), on the handle while the
 /// unit is open, until it returns `None`; [`flush`](Self::flush) releases the rest at the end of
 /// the stream.
 ///
-/// ```no_run
-/// # fn run(units: &[&[u8]]) -> Result<(), kodecs_h264::Error> {
-/// let mut decoder = kodecs_h264::Decoder::new();
-/// for (tag, nal) in units.iter().enumerate() {
-///     decoder.unit(tag as u64).finish_with(nal)?;
+/// ```
+/// use kodecs_h264::{Decoder, split_annex_b};
+///
+/// let bytes = std::fs::read("tests/data/bframes_64x64_pattern_30f.h264").unwrap();
+/// let mut stream = bytes.as_slice();
+/// let mut decoder = Decoder::new();
+/// let mut pictures = 0;
+/// while let Some(nal) = split_annex_b(&mut stream, bytes.len())? {
+///     decoder.unit(0).finish_with(nal)?;
 ///     while let Some(picture) = decoder.next_picture() {
-///         // Show `picture`.
+///         assert_eq!(picture.width(), 64);
+///         pictures += 1;
 ///     }
 /// }
-/// decoder.flush()?;
-/// # Ok(())
-/// # }
+/// // Reordered pictures can still be waiting, even on an incomplete last picture.
+/// let result = decoder.flush();
+/// while let Some(picture) = decoder.next_picture() {
+///     assert_eq!(picture.width(), 64);
+///     pictures += 1;
+/// }
+/// result?;
+/// assert_eq!(pictures, 30);
+/// # Ok::<(), kodecs_h264::Error>(())
 /// ```
 ///
 /// A slice decodes as its bytes arrive: each call decodes every macroblock the bytes so far
 /// complete, and a picture is ready the moment its last macroblock is, before the unit ends. A
 /// picture goes out as soon as the stream allows: at once when it says no reordering is needed
 /// (`max_num_reorder_frames` of 0, or picture order count type 2). [`Config::reorder`] tells the
-/// decoder what a stream leaves out. The pictures and errors are the same however a unit is split.
+/// decoder what a stream leaves out. Set it to `Some(0)` only for known output-order streams
+/// to avoid waiting for a full buffer when the VUI omits the depth. The pictures and errors
+/// are the same however a unit is split.
 ///
 /// A stream outside that scope, such as interlaced video, fails with
 /// [`Error::Unsupported`], and a damaged one with another [`Error`]: nothing is concealed, except
@@ -472,7 +488,8 @@ impl Decoder {
 	}
 
 	/// Ends the stream, releasing every picture held for output. A picture missing macroblocks
-	/// is dropped, and an error once the rest are released.
+	/// is dropped. Valid pictures queued in the decoded picture buffer remain available through
+	/// [`next_picture`](Self::next_picture), even when this returns [`Error::Incomplete`].
 	pub fn flush(&mut self) -> Result<(), Error> {
 		// As in `unit`, for a leaked handle.
 		let _ = self.end();

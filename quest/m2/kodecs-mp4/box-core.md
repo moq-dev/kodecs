@@ -87,9 +87,8 @@ Implementation:
     entry for `kodecs-mp4` with `release = false` in `.release-plz.toml` (not
     `publish = false` in `Cargo.toml`, per `.release-plz.toml`, since Trusted
     Publishing cannot create a crate and `publish = false` also blocks the
-    manual first publish). If
-    `/quest/m2/dx-and-demos/docs-and-examples.md`'s `just lint` `llms.txt` check
-    has landed, ensure it also skips `.release-plz.toml` `release = false`
+    manual first publish). Ensure the `just lint` check for `llms.txt`
+    also skips `.release-plz.toml` `release = false`
     crates so unreleased `kodecs-mp4` does not trip `just lint` before
     `writer.md` publishes it.
   - Keep the handwritten Rust wrapper files free of `unsafe` and panicking

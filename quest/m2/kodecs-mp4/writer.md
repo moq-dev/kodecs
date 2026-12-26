@@ -107,8 +107,7 @@ Implementation and evaluation:
   crates.io Trusted Publishing (`moq-dev/kodecs`, workflow `release.yml`,
   environment `publish`), and then remove the `release = false` entry from
   `.release-plz.toml`, add `kodecs-mp4` to root `README.md` and root `llms.txt`
-  (if `/quest/m2/dx-and-demos/docs-and-examples.md` has landed, keeping
-  `just lint`'s `llms.txt` check green), and add `kodecs-mp4` to `just clippy`'s
+  (keeping `just lint`'s `llms.txt` check green), and add `kodecs-mp4` to `just clippy`'s
   `wasm32-unknown-unknown` check (if
   `/quest/m2/dx-and-demos/wasm32-compile-gate.md` has landed). On a drop
   verdict, stop before publishing and report findings.
@@ -129,6 +128,5 @@ Implementation and evaluation:
 
 ## Related
 
-- [Overhaul READMEs, add llms.txt, fix H.264/Opus doc traps, and add runnable crate examples](/quest/m2/dx-and-demos/docs-and-examples.md) - shared `ReadmeDoctests`, `examples/`, and root `llms.txt` conventions
 - [Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs](/quest/m2/dx-and-demos/registry-and-docsrs-polish.md) - shared `#[doc(hidden)]`, crates.io metadata, and `docs.rs` policy
 - [Gate wasm32-unknown-unknown compilation for pure-Rust codecs](/quest/m2/dx-and-demos/wasm32-compile-gate.md) - add `kodecs-mp4` to the `wasm32` compile gate once landed

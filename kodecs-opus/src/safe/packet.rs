@@ -1,4 +1,15 @@
 //! Reading Opus packets (RFC 6716 §3) without decoding them.
+//!
+//! ```
+//! use kodecs_opus::packet::{frame_sizes, samples_per_frame};
+//!
+//! let packet = [0xf9]; // Two equal-sized 20 ms frames, both empty.
+//! let frames = frame_sizes(&packet)?;
+//! assert_eq!(frames, [0, 0]);
+//! let samples = samples_per_frame(&packet, 48_000).unwrap() * frames.len();
+//! assert_eq!(samples, 1920);
+//! # Ok::<(), kodecs_opus::Error>(())
+//! ```
 
 // Copyright (c) 2011 Xiph.Org Foundation and Skype Limited, 2024 Arm Limited.
 

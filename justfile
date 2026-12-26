@@ -166,6 +166,31 @@ lint:
 	cargo fmt --all --check
 	cargo shear
 	cargo sort --workspace --check
+	# The root quick starts are copies of the crates' tested README snippets.
+	for crate in kodecs-h264 kodecs-opus; do
+		snippet=$(sed -n '/^```rust$/,/^```$/p' "$crate/README.md")
+		if ! jq -eRs --arg snippet "$snippet" '$snippet != "" and contains($snippet)' README.md >/dev/null; then
+			echo "sync README.md with $crate/README.md's quick start" >&2
+			exit 1
+		fi
+	done
+	# Each published crate has a README link. Check every inline local link, including examples.
+	crates=$(cargo metadata --no-deps --format-version 1 --locked |
+		jq -r '.packages[] | select(.publish != []) | .name' | tr -d '\r')
+	while read -r name; do
+		if ! grep -qF "]($name/README.md)" llms.txt; then
+			echo "llms.txt is missing a README link for $name" >&2
+			exit 1
+		fi
+	done <<< "$crates"
+	links=$(grep -oE '\]\([^)]+\)' llms.txt | sed -E 's/^\]\(//; s/\)$//; s/#.*//')
+	while IFS= read -r path; do
+		case $path in ''|*://*) continue ;; esac
+		if [[ ! -e $path ]]; then
+			echo "llms.txt links to missing path $path" >&2
+			exit 1
+		fi
+	done <<< "$links"
 
 # Every default member, or just the crates named, as quest.toml's task names those a change reaches.
 [private]
@@ -256,7 +281,7 @@ test-sandboxed *crates: fetch-tests
 			esac
 		done
 		# Every target, linted with warnings denied in the same build: naming them runs the
-		# harness = false benches once each, to check they still run, and builds the examples.
+		# harness = false benches once each, to check they still run, and builds the examples, running the tests in them.
 		targets=(--lib --bins --tests --benches --examples --all-features --locked)
 		if [ ${#sandboxed[@]} -gt 0 ]; then
 			swole test -- "${sandboxed[@]}" "${targets[@]}"
