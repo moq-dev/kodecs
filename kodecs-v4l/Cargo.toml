@@ -8,9 +8,13 @@ rust-version.workspace = true
 description = "Safe Video4Linux 2 bindings, forked from raymanfx/libv4l-rs with the kernel bindings checked in (no bindgen, no libclang)"
 repository.workspace = true
 readme = "README.md"
+exclude = ["src/sys/bindgen.sh"]
 
 keywords = ["v4l2", "video", "capture", "linux"]
 categories = ["multimedia::video", "os::linux-apis"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bitflags = "2"

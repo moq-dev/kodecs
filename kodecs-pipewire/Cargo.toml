@@ -6,6 +6,15 @@ license = "MIT"
 repository.workspace = true
 rust-version.workspace = true
 description = "Linux PipeWire streaming, registry, and SPA types with runtime-loaded libpipewire"
+authors = ["The pipewire-rs Contributors", "Luke Curley <kixelated@gmail.com>"]
+readme = "README.md"
+exclude = ["bindgen.sh", "pipewire.h", "wrapper.h"]
+
+keywords = ["pipewire", "audio", "video", "spa", "linux"]
+categories = ["multimedia", "os::linux-apis"]
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 # Exposes the fuzz target body and seeds to the `fuzz/` harness through the `fuzz` module. Off

@@ -16,6 +16,9 @@ categories = ["multimedia::encoding", "hardware-support", "external-ffi-bindings
 # Only bindgen.sh reads the wrapper header; the bindings it generates are checked in.
 exclude = ["bindgen.sh", "libva-wrapper.h"]
 
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+
 [features]
 # Exposes the fuzz target bodies, the fake driver they decode on, and their seeds to the `fuzz/`
 # harness through the `fuzz` module. Off by default.

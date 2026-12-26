@@ -5,6 +5,8 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 # A fork of srt-protocol 0.4.4 (srt-rs), which is Apache-2.0 only; LICENSE carries that license.
 license = "Apache-2.0"
 repository.workspace = true
+readme = "README.md"
+exclude = ["clippy.toml"]
 
 version = "0.7.0"
 edition.workspace = true

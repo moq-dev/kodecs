@@ -46,6 +46,7 @@ pub mod dmabuf;
 pub mod vpp;
 
 #[cfg(any(test, feature = "fuzz"))]
+#[doc(hidden)]
 pub mod fuzz;
 #[cfg(any(test, feature = "fuzz"))]
 mod mock;

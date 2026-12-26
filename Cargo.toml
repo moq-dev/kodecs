@@ -49,7 +49,7 @@ allow_attributes_without_reason = "warn"
 
 [workspace.lints.rust]
 # cargo-fuzz builds with `--cfg fuzzing`.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(verus_keep_ghost)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)", "cfg(fuzzing)", "cfg(verus_keep_ghost)"] }
 unnameable_types = "warn"
 
 # kodecs-h264-harness inflates over a gigabyte of conformance streams in every `just test`, and

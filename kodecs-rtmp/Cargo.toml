@@ -6,6 +6,8 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 # LICENSE carries that notice.
 license = "MIT"
 repository.workspace = true
+readme = "README.md"
+exclude = ["clippy.toml"]
 
 version = "0.6.0"
 edition.workspace = true

@@ -1,4 +1,5 @@
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg), doc(auto_cfg(hide(verus_keep_ghost))))]
 
 //! H.264 bitstream syntax: NAL units, sequence parameter sets with their VUI and HRD, picture
 //! parameter sets, and slice headers, read and written, a [`Decoder`] for streams up to High
@@ -49,21 +50,26 @@
 struct ReadmeDoctests;
 
 #[cfg(feature = "decode")]
+#[cfg_attr(docsrs, doc(cfg(feature = "decode")))]
 pub mod decode;
 #[cfg(all(feature = "encode", not(verus_keep_ghost)))]
+#[cfg_attr(docsrs, doc(cfg(feature = "encode")))]
 pub mod encode;
 #[cfg(all(any(test, fuzzing), feature = "decode"))]
 #[doc(hidden)]
 pub mod fuzz;
 #[cfg(feature = "internals")]
+#[doc(hidden)]
 pub mod internals;
 #[cfg(test)]
 mod rng;
 mod syntax;
 
 #[cfg(feature = "decode")]
+#[cfg_attr(docsrs, doc(cfg(feature = "decode")))]
 pub use decode::{Decoder, Decoding, Picture, PlaneRef};
 #[cfg(all(feature = "encode", not(verus_keep_ghost)))]
+#[cfg_attr(docsrs, doc(cfg(feature = "encode")))]
 pub use encode::Encoder;
 pub use syntax::*;
 

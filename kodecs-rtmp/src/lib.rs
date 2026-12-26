@@ -61,6 +61,7 @@
 pub mod amf0;
 pub mod client;
 #[cfg(any(test, feature = "fuzz"))]
+#[doc(hidden)]
 pub mod fuzz;
 pub mod server;
 pub mod time;

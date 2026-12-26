@@ -106,6 +106,7 @@ pub mod core;
 		reason = "a fuzz target's panics are its findings"
 	)
 )]
+#[doc(hidden)]
 pub mod fuzz;
 pub mod keys;
 pub mod link;

@@ -29,6 +29,7 @@ pub mod demux;
 pub mod descriptor;
 mod error;
 #[cfg(feature = "fuzz")]
+#[doc(hidden)]
 pub mod fuzz;
 pub mod health;
 pub mod mux_rate;

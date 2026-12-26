@@ -128,5 +128,4 @@ Implementation and evaluation:
 
 ## Related
 
-- [Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs](/quest/m2/dx-and-demos/registry-and-docsrs-polish.md) - shared `#[doc(hidden)]`, crates.io metadata, and `docs.rs` policy
 - [Gate wasm32-unknown-unknown compilation for pure-Rust codecs](/quest/m2/dx-and-demos/wasm32-compile-gate.md) - add `kodecs-mp4` to the `wasm32` compile gate once landed

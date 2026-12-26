@@ -72,6 +72,7 @@ pub use protocol::pending_connection::HandshakeError;
 /// Stream id access-control syntax and the reasons a handshake is refused.
 pub mod access;
 #[cfg(any(test, feature = "fuzz"))]
+#[doc(hidden)]
 pub mod fuzz;
 /// Connection and listener statistics.
 pub mod statistics;

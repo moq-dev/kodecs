@@ -24,6 +24,7 @@
 struct ReadmeDoctests;
 
 #[cfg(feature = "internals")]
+#[doc(hidden)]
 pub mod internals;
 mod safe;
 

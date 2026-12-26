@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "NVENC and NVDEC bindings with runtime dynamic loading (dlopen only), forked from ViliamVadocz/nvidia-video-codec-sdk"
 repository.workspace = true
 readme = "README.md"
+exclude = ["link-driver.sh", "src/sys/linux_sys/bindgen.sh", "src/sys/headers"]
 
 keywords = ["encoding", "nvidia", "nvenc", "cuda", "video"]
 categories = ["multimedia::encoding", "hardware-support"]
