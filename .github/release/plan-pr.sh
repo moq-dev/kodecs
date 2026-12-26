@@ -5,7 +5,7 @@ output=${1:?usage: plan-pr.sh OUTPUT_DIRECTORY}
 mkdir -p "$output"
 summary=$(mktemp)
 trap 'rm -f -- "$summary"' EXIT
-release-plz update --update-deps 2>&1 | tee "$summary"
+release-plz update --update-deps > "$summary"
 
 files="$output/files.txt"
 git diff --name-only -- | tee "$files"
