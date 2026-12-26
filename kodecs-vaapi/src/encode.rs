@@ -86,9 +86,11 @@ mod h265;
 pub const DEFAULT_MIN_QP: u8 = 24;
 /// The H.264 and H.265 quantizer ceiling and the default end of [`Config::qp`].
 ///
-/// iHD and radeonsi both honor the ceiling, so a lower one sets a smallest
-/// picture, and a stream asked for less overshoots its rate several times
-/// over. A lower ceiling steadies iHD's H.264 IDRs and keeps a still, detailed
+/// iHD and radeonsi honor the ceiling for ordinary H.264 and H.265 pictures.
+/// On Arrow Lake with iHD 26.3.5, a 1080p H.265 noise IDR at 2 Mbit/s and 30
+/// fps still chose a coarser quantizer with a requested ceiling of 8. A lower
+/// ceiling therefore sets a smallest picture except in that rate-controller
+/// corner case. It otherwise steadies IDRs and keeps a still, detailed
 /// picture's IDRs sharp, but under congestion missing the rate can cost more
 /// than that.
 pub const MAX_QP: u8 = 51;
@@ -137,7 +139,8 @@ pub struct Config {
 	pub framerate: u32,
 	/// The bitrate in bits per second the stream is held to. A calm scene
 	/// spends less; see [`RateControl`]. A picture [`qp`](Self::qp)'s ceiling
-	/// cannot code within it spends past it.
+	/// cannot code within it spends past it, except for the iHD H.265
+	/// rate-controller corner case documented by [`MAX_QP`].
 	pub bitrate: NonZeroU32,
 	/// Keyframe interval in frames.
 	pub gop: NonZeroU32,
@@ -1646,11 +1649,21 @@ mod tests {
 			})
 			.collect();
 		for codec in CODECS {
-			let mut encoder = encoder(Config {
-				codec,
-				qp: Some(1..=8),
-				..crate::testing::encode_config(width, height, 2_000_000, 30)
-			});
+			// A noisy iHD H.265 IDR can exceed its requested QP ceiling. Give
+			// it a one-frame-per-second budget and prime the controller first so
+			// the keyframe still exceeds the 1.5 MB buffer used by the old sizing.
+			let (bitrate, framerate) = match codec {
+				Codec::H265 => (6_000_000, 1),
+				_ => (2_000_000, 30),
+			};
+			let mut config = crate::testing::encode_config(width, height, bitrate, 30);
+			config.codec = codec;
+			config.framerate = framerate;
+			config.qp = Some(1..=8);
+			let mut encoder = encoder(config);
+			if codec == Codec::H265 {
+				encoder.encode_nv12(&noise, true).expect("prime the rate controller");
+			}
 			let unit = encoder.encode_nv12(&noise, true).expect("encode").data;
 			// Past the 1.5 MB the buffer used to be, so this checks the sizing.
 			assert!(unit.len() > 2_000_000, "{codec:?}: only {} bytes", unit.len());

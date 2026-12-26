@@ -52,9 +52,8 @@ when upgrading from [`moq-vaapi`](https://github.com/moq-dev/vaapi).
   before and after a change from 2 Mbps to 250 kbps.
   AV1 hardware tests on desktop pass 39/39 on the AMD Radeon RX 9070
   (`radeonsi`, `/dev/dri/renderD129`) with the default qindex range `32..=255`.
-  Intel Arrow Lake (`iHD`, `/dev/dri/renderD128`) passes 38/39, with all AV1
-  tests passing; the one failure is the pre-existing H.265 low-QP test tracked
-  in [#379](https://github.com/moq-dev/kodecs/issues/379).
+  Intel Arrow Lake (`iHD`, `/dev/dri/renderD128`) passes all 40 VA-API
+  hardware tests, including the H.265 low-QP regression and AV1 tests.
 - **DMA-BUF import and video post-processing.** `dmabuf` wraps a DRM PRIME
   buffer as a surface without copying it; `vpp` blits one surface into another
   through `VAEntrypointVideoProc`, scaling, converting, and re-tiling on the

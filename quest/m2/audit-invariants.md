@@ -47,8 +47,7 @@ of [main](https://github.com/moq-dev/kodecs/commit/174b45eeee24f6e74310c3de8fafa
   `just vaapi` on Intel or AMD where available (passed 37/37 on `fedora`'s AMD
   Radeon 610M / Mesa 26.3.1 `radeonsi`; mock, `vaapi_h264`/`vaapi_h265` fuzz
   with `failing-units-queue-surfaces` and the two DPB history models run without
-  a GPU; Intel iHD H.265 low-QP regression size is tracked in
-  [#379](https://github.com/moq-dev/kodecs/issues/379)).
+  a GPU; the Intel iHD H.265 low-QP regression is covered by the hardware test).
 - Check `just v4l2` on vivid. All four tests passed in the hosted
   [V4L2](https://github.com/moq-dev/kodecs/actions/runs/50628842081/job/156222799640)
   and [Sanitizers](https://github.com/moq-dev/kodecs/actions/runs/50628842081/job/156222799613)
