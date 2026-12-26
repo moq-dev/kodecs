@@ -52,9 +52,14 @@ Implementation:
 1. Move `cudarc`, `libloading`, and `thiserror` under
    `[target.'cfg(target_os = "linux")'.dependencies]` and `kodecs-h264-harness`
    under `[target.'cfg(target_os = "linux")'.dev-dependencies]` in
-   `kodecs-nvenc/Cargo.toml`, and add `#![cfg(target_os = "linux")]` (plus
+   `kodecs-nvenc/Cargo.toml`, add `#![cfg(target_os = "linux")]` (plus
    `#![cfg_attr(not(target_os = "linux"), allow(rustdoc::broken_intra_doc_links, reason = "..."))]`
-   matching `kodecs-vaapi/src/lib.rs:11-18`) to `kodecs-nvenc/src/lib.rs`.
+   matching `kodecs-vaapi/src/lib.rs:11-18`) to `kodecs-nvenc/src/lib.rs`, and
+   add `#![cfg(target_os = "linux")]` to all three integration test files
+   (`kodecs-nvenc/tests/nvdec.rs`, `kodecs-nvenc/tests/nvenc.rs`, and
+   `kodecs-nvenc/tests/nvenc_concurrency.rs`, matching `kodecs-alsa/tests/` and
+   `kodecs-pipewire/tests/`) so `cargo check --target x86_64-pc-windows-gnu --lib --tests`
+   in `just/gate.just` succeeds cleanly.
 2. Delete the dead `#[cfg(not(target_os = "linux"))]` `CANDIDATES = &[]`
    branches in `kodecs-nvenc/src/cuda.rs`, `kodecs-nvenc/src/cuvid.rs`, and
    `kodecs-nvenc/src/encode/api.rs`, and simplify `kodecs-nvenc/src/sys/mod.rs`
@@ -79,7 +84,7 @@ Implementation:
 
 ## Related
 
-- [Expand wasm32-unknown-unknown, simd128, and FFI-stub compile gates in just/gate.just](/quest/m1/wasm32-and-cross-target-compile-gates.md) - checks Linux FFI empty-stub isolation on `wasm32-unknown-unknown`
-- [Fix kodecs-nvenc CBR maxBitRate leak, H.265 VUI restriction, capability probes, and retired-decoder drop safety](/quest/m1/nvenc-caps-vui-cbr-and-drop-safety.md) - sibling `kodecs-nvenc` parity quest
+- [Expand wasm32-unknown-unknown and FFI-stub compile gates in just/gate.just](/quest/m1/wasm32-and-cross-target-compile-gates.md) - checks Linux FFI empty-stub isolation on `wasm32-unknown-unknown`
+- [Fix kodecs-nvenc VBR targetQualityLSB bleed, encode capability probes, and retired-decoder drop safety](/quest/m1/nvenc-caps-quality-and-drop-safety.md) - sibling `kodecs-nvenc` parity quest
 - [Make kodecs-nvenc encode and decode async rings with pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - active PR #639; coordinate to avoid merge churn
 - [#656](https://github.com/moq-dev/kodecs/issues/656) - future cross-platform Vulkan Video backend spike

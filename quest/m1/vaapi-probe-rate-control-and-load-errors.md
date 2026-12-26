@@ -98,15 +98,27 @@ Verified defects on `origin/main`:
      it.
    - Fix:
      - Add `#[source]` to `OpenDrmDisplayError::{LibvaUnavailable, DeviceOpen, VaInitialize}`
-       (and `impl From<LoadError> for OpenDrmDisplayError`).
+       (and `impl From<LoadError> for OpenDrmDisplayError`), dropping the
+       redundant `: {0}` suffix from their `#[error(...)]` messages so
+       `anyhow`'s `{:#}` format does not print the underlying cause twice.
      - Expose `pub fn load() -> Result<(), LoadError>` at crate root in
        `kodecs-vaapi/src/lib.rs` (matching `kodecs-alsa::load()` and
        `kodecs-pipewire::load()`).
      - Call `bindings::load().map_err(OpenDrmDisplayError::LibvaUnavailable)?`
        at the start of `display::open_first` so missing `libva-drm.so.2` fails
        immediately with a downcastable `OpenDrmDisplayError::LibvaUnavailable`
-       / `LoadError`, and replace `.map_err(|e| anyhow!("...: {e:?}"))` /
-       `{e}` in `Encoder::new`, `Decoder::new`, and `Processor::new` with
+       carrying `LoadError` in its `source()` chain.
+     - Preserve a typed cause in `display::open_first` when render nodes exist
+       but none qualify: retain the first `OpenDrmDisplayError` encountered
+       (preferring a `DeviceOpen` / `VaInitialize` open failure over untyped
+       probe refusals) and wrap it with
+       `.context(format!("no DRM render node qualifies ({})", refused.join("; ")))`
+       instead of erasing it via `bail!`, so callers on the default
+       `device: None` path (`Encoder::new`, `Decoder::new`, `Processor::open`)
+       can still inspect `OpenDrmDisplayError::DeviceOpen` (`EACCES`) or
+       `VaInitialize` in the error chain.
+     - Replace `.map_err(|e| anyhow!("...: {e:?}"))` / `{e}` in
+       `Encoder::new`, `Decoder::new`, and `Processor::new` with
        `.with_context(...)` so the typed cause survives in the error chain.
 
 4. **Mock & unit tests**:
@@ -115,10 +127,12 @@ Verified defects on `origin/main`:
      VBR-only non-iHD drivers, drivers lacking both CBR and VBR, H.265 drivers
      lacking `VA_ENC_PACKED_HEADER_SEQUENCE` during `encode::probe`,
      `decode::probe` / `decode::probe_limits` refusing a profile without
-     `VA_RT_FORMAT_YUV420` or outside min/max dimensions, and
-     `err.downcast_ref::<OpenDrmDisplayError>()` /
-     `err.downcast_ref::<LoadError>()` through `Encoder::new`, `Decoder::new`,
-     and `Processor::new`.
+     `VA_RT_FORMAT_YUV420` or outside min/max dimensions, `open_first`
+     preserving `OpenDrmDisplayError::DeviceOpen` (`EACCES`) on the default
+     `device: None` path, and matching `err.downcast_ref::<OpenDrmDisplayError>()`
+     plus `err.chain().find_map(|e| e.downcast_ref::<LoadError>())` (since
+     `anyhow::Error::downcast_ref` does not walk `Error::source()`) through
+     `Encoder::new`, `Decoder::new`, and `Processor::new`.
    - Verify with `nix develop --command just ci` (including `miri-vaapi`),
      `just semver` (confirming zero breaking changes on `kodecs-vaapi 0.8.x`),
      and `just vaapi` on a VA-API GPU host when available (noting any hardware
