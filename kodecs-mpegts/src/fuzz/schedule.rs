@@ -339,7 +339,8 @@ impl Model {
 		};
 		let sent = self.queued.get(&PLACED).map_or(0, |(_, sent)| *sent);
 		self.placed.retain(|&(begins, _)| begins >= sent);
-		let now = PCR_INTERVAL * (index - 1) as u32;
+		// Slot zero opens before the timeline does, where nothing is due.
+		let now = PCR_INTERVAL * index.saturating_sub(1) as u32;
 		for &(_, by) in &self.placed {
 			assert!(now <= by, "a placed unit due to begin by {by:?} waits at {now:?}");
 		}
