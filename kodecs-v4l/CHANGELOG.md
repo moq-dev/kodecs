@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1](https://github.com/moq-dev/kodecs/compare/kodecs-v4l-v0.4.0...kodecs-v4l-v0.4.1) - 2026-12-26
+
+### Fixed
+
+- address spec, V4L2, doc, and lint audit findings across workspace ([#560](https://github.com/moq-dev/kodecs/pull/560))
+
+### Other
+
+- Reject odd contiguous NV12 chroma stride in kodecs-v4l Layout::new ([#648](https://github.com/moq-dev/kodecs/pull/648))
+- Expose negotiated V4L2 colorimetry and reject odd 4:2:0 crops in kodecs-v4l ([#598](https://github.com/moq-dev/kodecs/pull/598))
+- Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs ([#617](https://github.com/moq-dev/kodecs/pull/617))
+
 ## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-v4l-v0.3.3...kodecs-v4l-v0.4.0) - 2026-12-24
 
 ### Added

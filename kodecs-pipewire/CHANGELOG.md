@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-pipewire-v0.2.0...kodecs-pipewire-v0.3.0) - 2026-12-26
+
+### Added
+
+- *(pipewire)* [**breaking**] fix stream direction at creation and keep raw events private ([#593](https://github.com/moq-dev/kodecs/pull/593))
+
+### Fixed
+
+- address spec, V4L2, doc, and lint audit findings across workspace ([#560](https://github.com/moq-dev/kodecs/pull/560))
+
+### Other
+
+- Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget ([#587](https://github.com/moq-dev/kodecs/pull/587))
+- Wait for PipeWire graph completion in buffer lease tests ([#629](https://github.com/moq-dev/kodecs/pull/629))
+- Migrate kodecs-pipewire, kodecs-rtmp, kodecs-srt, and kodecs-vaapi to klaw 0.7 ([#624](https://github.com/moq-dev/kodecs/pull/624))
+- Speed up Miri 6.5x and gate FFI crate changes on path-scoped Miri in quest.toml ([#619](https://github.com/moq-dev/kodecs/pull/619))
+- Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs ([#617](https://github.com/moq-dev/kodecs/pull/617))
+
 ## [0.2.0](https://github.com/moq-dev/kodecs/compare/kodecs-pipewire-v0.1.0...kodecs-pipewire-v0.2.0) - 2026-12-23
 
 ### Added

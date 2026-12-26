@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.7.1...kodecs-vaapi-v0.7.2) - 2026-12-26
+
+### Fixed
+
+- address spec, V4L2, doc, and lint audit findings across workspace ([#560](https://github.com/moq-dev/kodecs/pull/560))
+
+### Other
+
+- Fix kodecs-vaapi VPP RGB range, chroma siting, untagged P010 refusal, and visible crop ([#611](https://github.com/moq-dev/kodecs/pull/611))
+- Bound hardware decoder allocations and fail loud on missing references ([#621](https://github.com/moq-dev/kodecs/pull/621))
+- Migrate kodecs-pipewire, kodecs-rtmp, kodecs-srt, and kodecs-vaapi to klaw 0.7 ([#624](https://github.com/moq-dev/kodecs/pull/624))
+- Drop tracing-attributes and remove thiserror from single-error crates ([#623](https://github.com/moq-dev/kodecs/pull/623))
+- Fix macOS git, vaapi/mpegts feature leak, aarch64 sanitize, and Windows compile check ([#614](https://github.com/moq-dev/kodecs/pull/614))
+- Speed up Miri 6.5x and gate FFI crate changes on path-scoped Miri in quest.toml ([#619](https://github.com/moq-dev/kodecs/pull/619))
+- Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download ([#610](https://github.com/moq-dev/kodecs/pull/610))
+- Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs ([#617](https://github.com/moq-dev/kodecs/pull/617))
+- Eliminate redundant work in H.264 conformance, H.264 rate-control, and VA-API tests ([#616](https://github.com/moq-dev/kodecs/pull/616))
+- Fix kodecs-vaapi H.265 PicLatencyCount ordering and H.264 ref list modification ([#607](https://github.com/moq-dev/kodecs/pull/607))
+- Overhaul READMEs, add llms.txt, fix H.264/Opus doc traps, and add runnable crate examples ([#600](https://github.com/moq-dev/kodecs/pull/600))
+- Fix Intel iHD H.265 low-QP keyframe test ([#590](https://github.com/moq-dev/kodecs/pull/590))
+
 ## [0.7.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.7.0...kodecs-vaapi-v0.7.1) - 2026-12-24
 
 ### Other

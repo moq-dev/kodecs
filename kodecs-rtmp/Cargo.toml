@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 exclude = ["clippy.toml"]
 
-version = "0.6.0"
+version = "0.6.1"
 edition.workspace = true
 rust-version.workspace = true
 

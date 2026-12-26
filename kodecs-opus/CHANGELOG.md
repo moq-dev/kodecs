@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.3.0...kodecs-opus-v0.3.1) - 2026-12-26
+
+### Other
+
+- Drop tracing-attributes and remove thiserror from single-error crates ([#623](https://github.com/moq-dev/kodecs/pull/623))
+- Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs ([#617](https://github.com/moq-dev/kodecs/pull/617))
+- Overhaul READMEs, add llms.txt, fix H.264/Opus doc traps, and add runnable crate examples ([#600](https://github.com/moq-dev/kodecs/pull/600))
+
 ## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-opus-v0.2.1...kodecs-opus-v0.3.0) - 2026-12-23
 
 ### Other

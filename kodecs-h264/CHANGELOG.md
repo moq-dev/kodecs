@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.6.1...kodecs-h264-v0.6.2) - 2026-12-26
+
+### Fixed
+
+- *(kodecs-h264)* carry FrameNumOffset through wrapping frame_num gaps ([#649](https://github.com/moq-dev/kodecs/pull/649))
+- address spec, V4L2, doc, and lint audit findings across workspace ([#560](https://github.com/moq-dev/kodecs/pull/560))
+
+### Other
+
+- Drop tracing-attributes and remove thiserror from single-error crates ([#623](https://github.com/moq-dev/kodecs/pull/623))
+- Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs ([#617](https://github.com/moq-dev/kodecs/pull/617))
+- Eliminate redundant work in H.264 conformance, H.264 rate-control, and VA-API tests ([#616](https://github.com/moq-dev/kodecs/pull/616))
+- Invoke verus directly against Nix's prebuilt libvstd and set quest.toml dev_shell ([#606](https://github.com/moq-dev/kodecs/pull/606))
+- Clear DPB references and sequence order state in kodecs-h264 Decoder::flush ([#603](https://github.com/moq-dev/kodecs/pull/603))
+- Verify kodecs-h264 MC guard and align Verus/unsafe docs ([#605](https://github.com/moq-dev/kodecs/pull/605))
+- Overhaul READMEs, add llms.txt, fix H.264/Opus doc traps, and add runnable crate examples ([#600](https://github.com/moq-dev/kodecs/pull/600))
+- Enforce Config::max_level NAL budget from byte 0 in kodecs-h264 Decoder ([#596](https://github.com/moq-dev/kodecs/pull/596))
+
 ## [0.6.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.6.0...kodecs-h264-v0.6.1) - 2026-12-24
 
 ### Other

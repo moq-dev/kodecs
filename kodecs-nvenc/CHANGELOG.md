@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.6.1...kodecs-nvenc-v0.6.2) - 2026-12-26
+
+### Other
+
+- Split justfile and inputs.txt, gate fetch-tests by crate, and discover fuzz targets dynamically ([#637](https://github.com/moq-dev/kodecs/pull/637))
+- Clear stale NVDEC timestamp slots across sequence changes, flushes, and unpaired second fields ([#620](https://github.com/moq-dev/kodecs/pull/620))
+- Fix NVENC use-after-free when the first session closes early ([#588](https://github.com/moq-dev/kodecs/pull/588))
+- Bound hardware decoder allocations and fail loud on missing references ([#621](https://github.com/moq-dev/kodecs/pull/621))
+- Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download ([#610](https://github.com/moq-dev/kodecs/pull/610))
+- Configure docs.rs metadata, hide internal modules, and trim published crate metadata and tarballs ([#617](https://github.com/moq-dev/kodecs/pull/617))
+- Overhaul READMEs, add llms.txt, fix H.264/Opus doc traps, and add runnable crate examples ([#600](https://github.com/moq-dev/kodecs/pull/600))
+
 ## [0.6.1](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.6.0...kodecs-nvenc-v0.6.1) - 2026-12-24
 
 ### Other
