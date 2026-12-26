@@ -93,7 +93,7 @@ jobs:
       # persistent store. `local` ignores any MBX_REMOTE_* the slot still
       # exports, and `empty-volume-fallback: false` keeps an empty store from
       # falling back to the GitHub Actions cache.
-      - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         id: mbx
         with:
           backend: local
