@@ -38,7 +38,7 @@ functions=(
     vaDeriveImage vaDestroyBuffer vaDestroyConfig vaDestroyContext vaDestroyImage vaDestroySurfaces
     vaEndPicture vaErrorStr vaExportSurfaceHandle vaGetConfigAttributes vaGetDisplayDRM vaGetImage
     vaInitialize vaMapBuffer vaMaxNumEntrypoints vaMaxNumImageFormats vaMaxNumProfiles vaPutImage
-    vaQueryConfigEntrypoints vaQueryConfigProfiles vaQueryImageFormats vaQuerySurfaceAttributes
+    vaQueryConfigEntrypoints vaQueryConfigProfiles vaQueryImageFormats vaQuerySurfaceAttributes vaQuerySurfaceStatus
     vaQueryVendorString vaRenderPicture vaSyncSurface vaTerminate vaUnmapBuffer
 )
 types=(

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context as _};
 use kodecs_h265::{Level, Nalu, NaluType, Parser, Pps, ScalingLists, Slice, SliceHeader, Sps};
 
-use super::{create_buffer, run, Format, Handle, Sequence, MAX_PICTURES_PER_CALL};
+use super::{create_buffer, run, Bounds, DecodeErrorKind, Format, Handle, Sequence};
 use crate::codec::h265::dpb::{Dpb, DpbEntry};
 use crate::codec::h265::picture::{PictureData, Reference};
 use crate::codec::Codec;
@@ -43,6 +43,7 @@ const MAX_VA_REFERENCES: usize = 15;
 
 /// The H.265 decoder.
 pub(super) struct Decoder {
+	pub(super) bounds: Bounds,
 	parser: Parser,
 	dpb: Dpb<Handle>,
 	/// The SPS of the last picture begun, whose limits drive bumping (C.5.2).
@@ -56,11 +57,11 @@ pub(super) struct Decoder {
 	irap_no_rasl_output_flag: bool,
 	/// VA state for the active sequence, rebuilt when the SPS changes something
 	/// the config, context, or surface pool depends on.
-	pub(super) sequence: Option<Sequence>,
+	pub(super) sequence: Option<Rc<Sequence>>,
 	/// Pictures bumped out of the DPB, in output order, awaiting download.
 	pub(super) ready: Vec<Handle>,
 	/// A replaced VA sequence retained until picture setup succeeds, for rollback.
-	replaced_sequence: Option<Sequence>,
+	replaced_sequence: Option<Rc<Sequence>>,
 	/// Drop order: everything above borrows the display.
 	display: Display,
 }
@@ -118,7 +119,8 @@ impl RefPicSet {
 		let long = || self.lt_curr.iter();
 		let temp0: Vec<_> = before().chain(after()).chain(long()).collect();
 		if temp0.is_empty() {
-			bail!("invalid stream: an inter slice whose reference picture set holds nothing to predict from");
+			return Err(anyhow!(DecodeErrorKind::MissingReference)
+				.context("invalid stream: an inter slice whose reference picture set holds nothing to predict from"));
 		}
 		let temp1: Vec<_> = after().chain(before()).chain(long()).collect();
 
@@ -161,6 +163,7 @@ impl RefPicSet {
 impl Decoder {
 	pub(super) fn new(display: Display) -> Self {
 		Self {
+			bounds: Bounds::default(),
 			parser: Parser::new(MAX_ACCESS_UNIT_BYTES),
 			dpb: Dpb::default(),
 			sps: None,
@@ -179,7 +182,7 @@ impl Decoder {
 	pub(super) fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
 		// A skipped RASL still owns its dependent segments until the picture ends.
 		let mut current: Option<(SliceHeader, Arc<Pps>, Option<CurrentPicture>)> = None;
-		let mut pictures_started = 0;
+		let mut started = false;
 		// Whether the picture in `current` started the bitstream, or followed an end of sequence.
 		let mut starts = (false, false);
 
@@ -192,7 +195,7 @@ impl Decoder {
 					if !kind.is_slice() {
 						self.parser = Parser::new(MAX_ACCESS_UNIT_BYTES);
 					}
-					bail!("parse {kind:?} header: {e}");
+					return Err(anyhow!(e).context(format!("parse {kind:?} header")));
 				}
 			};
 			// A base-layer decoder discards the NAL units of every other layer
@@ -202,28 +205,24 @@ impl Decoder {
 			}
 			match nalu.header.type_ {
 				NaluType::Vps => {
-					self.parser.parse_vps(&nalu).map_err(|e| anyhow!("parse VPS: {e}"))?;
+					self.parser.parse_vps(&nalu).context("parse VPS")?;
 				}
 				NaluType::Sps => {
-					self.parser.parse_sps(&nalu).map_err(|e| anyhow!("parse SPS: {e}"))?;
+					self.parser.parse_sps(&nalu).context("parse SPS")?;
 				}
 				NaluType::Pps => {
-					self.parser.parse_pps(&nalu).map_err(|e| anyhow!("parse PPS: {e}"))?;
+					self.parser.parse_pps(&nalu).context("parse PPS")?;
 				}
 				kind if kind.is_slice() => {
-					let mut slice = self
-						.parser
-						.parse_slice_header(nalu)
-						.map_err(|e| anyhow!("parse slice header: {e}"))?;
+					let mut slice = self.parser.parse_slice_header(nalu).context("parse slice header")?;
 
-					if slice.header.first_slice_segment_in_pic_flag {
-						if let Some((_, _, Some(picture))) = current.take() {
-							self.finish_picture(picture)?;
+					if current.is_none() || slice.header.first_slice_segment_in_pic_flag {
+						if started {
+							return Err(
+								anyhow!(DecodeErrorKind::Limit).context("access unit starts a second H.265 picture")
+							);
 						}
-						pictures_started += 1;
-						if pictures_started > MAX_PICTURES_PER_CALL {
-							bail!("access unit starts more than {MAX_PICTURES_PER_CALL} H.265 pictures");
-						}
+						started = true;
 					}
 					let pps = self
 						.parser
@@ -235,18 +234,14 @@ impl Decoder {
 							if !Arc::ptr_eq(&pps, active_pps) {
 								bail!("dependent slice segment changes PPS");
 							}
-							slice.replace_header(header.clone()).map_err(|e| anyhow!("{e}"))?;
+							slice
+								.replace_header(header.clone())
+								.context("replace dependent slice header")?;
 						} else {
 							*header = slice.header.clone();
 							*active_pps = pps;
 						}
 					} else {
-						if !slice.header.first_slice_segment_in_pic_flag {
-							pictures_started += 1;
-							if pictures_started > MAX_PICTURES_PER_CALL {
-								bail!("access unit starts more than {MAX_PICTURES_PER_CALL} H.265 pictures");
-							}
-						}
 						if slice.header.dependent_slice_segment_flag {
 							bail!("dependent slice segment without an independent segment in this picture");
 						}
@@ -311,6 +306,8 @@ impl Decoder {
 	/// changes anything they depend on.
 	fn apply_sps(&mut self, sps: &Arc<Sps>) -> anyhow::Result<()> {
 		let format = format(sps)?;
+		self.bounds
+			.check(format.coded, sps.profile_tier_level.general_level_idc)?;
 		self.dpb.set_max_num_pics(format.max_dpb_frames);
 		self.sps = Some(Arc::clone(sps));
 
@@ -569,6 +566,10 @@ impl Decoder {
 				.get_pps(slice.header.pic_parameter_set_id)
 				.context("slice refers to an unknown PPS")?,
 		);
+		self.bounds.check(
+			(pps.sps.width(), pps.sps.height()),
+			pps.sps.profile_tier_level.general_level_idc,
+		)?;
 		if format(&pps.sps)? != format(&current.sps)? {
 			bail!("invalid stream: the sequence changed between slices of one picture");
 		}
@@ -577,14 +578,16 @@ impl Decoder {
 		for (name, list) in [("list0", &list0[..]), ("list1", &list1[..])] {
 			for entry in list {
 				let Some(entry) = entry else {
-					bail!("{name} names a missing H.265 reference picture");
+					return Err(anyhow!(DecodeErrorKind::MissingReference)
+						.context(format!("{name} names a missing H.265 reference picture")));
 				};
 				if !current
 					.references
 					.iter()
 					.any(|reference| Rc::ptr_eq(&reference.0, &entry.0))
 				{
-					bail!("{name} names a reference outside the active H.265 DPB");
+					return Err(anyhow!(DecodeErrorKind::MissingReference)
+						.context(format!("{name} names a reference outside the active H.265 DPB")));
 				}
 			}
 		}
@@ -615,7 +618,7 @@ impl Decoder {
 			param.set_as_last();
 			add_slice(&mut picture, context, param, data)?;
 		}
-		run(picture)?;
+		run(picture, current.references.iter().map(|entry| &entry.1))?;
 		tracing::trace!("decoded picture POC {}", pic.pic_order_cnt_val);
 
 		// 8.3.1
@@ -625,7 +628,7 @@ impl Decoder {
 
 		self.dpb
 			.store_picture(Rc::new(RefCell::new(pic)), handle)
-			.map_err(|e| anyhow!("store picture in DPB: {e}"))?;
+			.map_err(|e| anyhow!(DecodeErrorKind::Limit).context(format!("store picture in DPB: {e}")))?;
 
 		let sps = self.sps.as_ref().expect("SPS applied by begin_picture");
 		while self.dpb.needs_additional_bumping(sps) {
@@ -646,10 +649,10 @@ impl Decoder {
 /// scanned, which bounds each unit within the parser's budget.
 fn nalus(access_unit: &[u8]) -> anyhow::Result<impl Iterator<Item = Result<Nalu<'_>, (NaluType, kodecs_h265::Error)>>> {
 	if access_unit.len() > MAX_ACCESS_UNIT_BYTES {
-		bail!(
+		return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
 			"access unit of {} bytes exceeds the {MAX_ACCESS_UNIT_BYTES} any level allows",
 			access_unit.len()
-		);
+		)));
 	}
 	let mut starts = access_unit
 		.windows(3)
@@ -686,45 +689,45 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	let ptl = &sps.profile_tier_level;
 	let general = &ptl.general;
 	if ptl.general_level_idc == 255 {
-		bail!("H.265 Level 8.5 is outside the decoder's bounded scope");
+		return Err(anyhow!(DecodeErrorKind::Limit).context("H.265 Level 8.5 is outside the decoder's bounded scope"));
 	}
 	if sps.pic_size_in_samples_y > Level::L6_2.max_luma_ps() {
-		bail!(
+		return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
 			"H.265 picture has {} luma samples, past Level 6.2",
 			sps.pic_size_in_samples_y
-		);
+		)));
 	}
 	let main = matches!(general.profile_idc, 1..=3) || general.profile_compatibility_flag[1..=3].contains(&true);
 	if !main {
-		bail!(
+		return Err(anyhow!(DecodeErrorKind::Unsupported).context(format!(
 			"only Main profile H.265 is supported, got general_profile_idc {}",
 			general.profile_idc
-		);
+		)));
 	}
 	if sps.chroma_format_idc != 1 {
-		bail!(
+		return Err(anyhow!(DecodeErrorKind::Unsupported).context(format!(
 			"only 4:2:0 chroma is supported, got chroma_format_idc {}",
 			sps.chroma_format_idc
-		);
+		)));
 	}
 	if sps.bit_depth_luma_minus8 != 0 || sps.bit_depth_chroma_minus8 != 0 {
-		bail!(
+		return Err(anyhow!(DecodeErrorKind::Unsupported).context(format!(
 			"only 8-bit samples are supported, got {}-bit luma and {}-bit chroma",
 			sps.bit_depth_luma_minus8 + 8,
 			sps.bit_depth_chroma_minus8 + 8
-		);
+		)));
 	}
 	// H.265 codes interlaced video as a sequence of field pictures, each of
 	// which would otherwise come out as a frame of half the height.
 	if sps.vui_parameters_present_flag && sps.vui_parameters.field_seq_flag {
-		bail!("interlaced H.265 is not supported");
+		return Err(anyhow!(DecodeErrorKind::Unsupported).context("interlaced H.265 is not supported"));
 	}
 
 	// The conformance window is in chroma samples, two luma samples each way
 	// for 4:2:0.
 	let (crop_right, crop_bottom) = if sps.conformance_window_flag {
 		if sps.conf_win_left_offset != 0 || sps.conf_win_top_offset != 0 {
-			bail!("left and top H.265 cropping is not supported");
+			return Err(anyhow!(DecodeErrorKind::Unsupported).context("left and top H.265 cropping is not supported"));
 		}
 		(sps.conf_win_right_offset, sps.conf_win_bottom_offset)
 	} else {

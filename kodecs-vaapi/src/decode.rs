@@ -18,10 +18,9 @@
 //! and, in `h265.rs`, from `decoder/stateless/h265.rs` and
 //! `decoder/stateless/h265/vaapi.rs`.
 //!
-//! Feed [`Decoder::decode`] one Annex-B access unit at a time. Its picture is
-//! submitted and completed before the call returns, rather than when the next
-//! unit's first slice arrives, so the hardware is never left holding a
-//! half-submitted picture between calls.
+//! Feed [`Decoder::submit`] one Annex-B access unit at a time. The GPU can
+//! work ahead until [`Decoder::receive`] or [`Decoder::receive_exported`]
+//! needs the pixels. Drain available pictures after [`Decoder::flush`] as well.
 //!
 //! Output trails input by the reorder depth the SPS declares. H.264 bumps
 //! the DPB when a new picture needs a frame buffer (C.4.5.3), and also lets a
@@ -41,10 +40,12 @@
 //! hold 8-bit samples decoded the same way. Left and top cropping are rejected;
 //! right and bottom cropping are supported.
 
+use std::cell::RefCell;
+use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Context as _};
 
@@ -67,12 +68,18 @@ use kodecs_h264::{
 
 mod h265;
 
-/// Bounds the number of coded pictures one untrusted access unit can start.
-pub(crate) const MAX_PICTURES_PER_CALL: usize = 32;
-
-/// Decoder configuration.
+/// Decoder configuration. The optional limits further restrict codec and device limits.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
+	/// Maximum coded dimensions, including any padding outside the visible crop.
+	pub max_size: Option<(u32, u32)>,
+	/// Maximum SPS level_idc (H.264) or general_level_idc (H.265), in bitstream units.
+	/// For instance, 51 and 153 respectively denote level 5.1.
+	pub max_level: Option<u8>,
+	/// Stop admitting input once this many pictures await receipt (1 by default, at most 8).
+	/// A single submission can also release the codec's bounded reorder window.
+	pub queue_depth: NonZeroUsize,
 	/// The format to decode, H.264 unless set.
 	pub codec: Codec,
 	/// DRM render node to open (e.g. `/dev/dri/renderD128`).
@@ -88,7 +95,33 @@ impl Config {
 		Self {
 			codec: Codec::H264,
 			device: None,
+			max_size: None,
+			max_level: None,
+			queue_depth: NonZeroUsize::MIN,
 		}
+	}
+}
+
+#[derive(Default, Clone, Copy)]
+struct Bounds {
+	size: Option<(u32, u32)>,
+	level: Option<u8>,
+}
+
+impl Bounds {
+	fn check(self, coded: (u32, u32), level: u8) -> anyhow::Result<()> {
+		if let Some((w, h)) = self.size {
+			if coded.0 > w || coded.1 > h {
+				return Err(anyhow!(DecodeErrorKind::Limit)
+					.context(format!("coded picture {}x{} exceeds {w}x{h}", coded.0, coded.1)));
+			}
+		}
+		if let Some(max) = self.level {
+			if level > max {
+				return Err(anyhow!(DecodeErrorKind::Limit).context(format!("level_idc {level} exceeds {max}")));
+			}
+		}
+		Ok(())
 	}
 }
 
@@ -98,11 +131,23 @@ impl Default for Config {
 	}
 }
 
+/// Metadata for the tightly packed NV12 picture written by [`Decoder::receive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Decoded {
+	/// Timestamp supplied with the access unit, preserved across reordering.
+	pub timestamp: u64,
+	/// Visible width after cropping.
+	pub width: u32,
+	/// Visible height after cropping.
+	pub height: u32,
+}
+
 /// One decoded picture, downloaded to client memory as tightly packed NV12.
 #[derive(Clone)]
 pub struct Frame {
 	/// Timestamp of the access unit this picture was coded in, as handed to
-	/// [`Decoder::decode`].
+	/// [`Decoder::submit`].
 	pub timestamp: u64,
 	/// Visible width in pixels, i.e. after the SPS cropping rectangle.
 	pub width: u32,
@@ -150,7 +195,7 @@ pub struct Frame {
 /// downloads through image derivation, mapping, unmapping, and destruction.
 pub struct ExportedFrame {
 	/// Timestamp of the access unit this picture was coded in, as handed to
-	/// [`Decoder::decode_exported`].
+	/// [`Decoder::submit`].
 	pub timestamp: u64,
 	/// Visible width in pixels, i.e. after the SPS cropping rectangle.
 	pub width: u32,
@@ -163,6 +208,7 @@ pub struct ExportedFrame {
 	/// not decode into it again until this drops, and so
 	/// [`ExportedFrame::download`] has something to map.
 	surface: Arc<PooledSurface>,
+	staging: Arc<Mutex<Readback>>,
 }
 
 /// One DMA-BUF of an [`ExportedFrame`], lent for as long as the frame is borrowed.
@@ -190,71 +236,123 @@ impl ExportedObject<'_> {
 
 /// Why a decoded picture could not be handed out as a DRM PRIME descriptor.
 ///
-/// A caller that gets this from [`Decoder::decode_exported`] or
-/// [`Decoder::flush_exported`] finds every other picture from that call still
-/// queued for the next [`Decoder::decode`] or [`Decoder::flush`] to download.
-/// The failing picture stays queued too, unless it failed to decode.
+/// A failed export leaves the picture queued for CPU download.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
-	/// `vaSyncSurface` failed on the picture. With
-	/// [`VA_STATUS_ERROR_DECODING_ERROR`](crate::VA_STATUS_ERROR_DECODING_ERROR) the picture failed to decode, which
-	/// says nothing about exporting, and the decoder drops it: it would not
-	/// download either.
-	#[error("sync the surface: {0}")]
-	Sync(VaError),
 	/// `vaExportSurfaceHandle` failed, typically a driver that does not export.
 	#[error("export the surface: {0}")]
-	ExportPrime(VaError),
+	ExportPrime(#[source] VaError),
 	/// The driver exported a format other than NV12.
 	#[error("exported fourcc {0:#010x}, expected NV12")]
 	UnexpectedFourcc(u32),
 }
 
-/// Why a call lost a picture or an access unit, with the pictures that came out anyway.
-///
-/// `F` is [`Frame`] from [`Decoder::decode`] and [`Decoder::flush`], and [`ExportedFrame`] from
-/// [`Decoder::decode_exported`]. Handing the pictures back, rather than
-/// queueing them for the next call, keeps a stream whose every access unit
-/// fails from holding a surface per call.
-#[derive(Debug)]
+/// A failure category callers can act on without parsing a driver or codec message.
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct DecodeError<F = Frame> {
-	/// Why the access unit did not decode, a picture did not download, or both.
-	pub error: anyhow::Error,
-	/// Every other picture that came due, in output order.
-	pub frames: Vec<F>,
+pub enum DecodeErrorKind {
+	/// Stream feature or profile the decoder cannot handle.
+	#[error("unsupported stream")]
+	Unsupported,
+	/// Invalid syntax or inconsistent picture state.
+	#[error("malformed access unit")]
+	Malformed,
+	/// A parameter set or reference picture is unavailable.
+	#[error("missing reference")]
+	MissingReference,
+	/// The stream exceeds a codec, driver, or configured limit.
+	#[error("decoder limit exceeded")]
+	Limit,
+	/// Receive pending output before retrying this access unit.
+	#[error("decoder output queue full")]
+	QueueFull,
+	/// A VA call failed. The original status is available here and in the cause chain.
+	#[error("VA driver failure: {0}")]
+	Driver(#[source] VaError),
+	/// A picture could not be exported or its surface layout could not be read.
+	#[error("surface unavailable")]
+	Surface,
 }
 
-impl<F> std::fmt::Display for DecodeError<F> {
+/// A failed submission or output operation. Other pictures remain queued in display order.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct DecodeError {
+	/// The actionable category.
+	pub kind: DecodeErrorKind,
+	cause: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl DecodeError {
+	fn new(kind: DecodeErrorKind, cause: anyhow::Error) -> Self {
+		Self {
+			kind,
+			cause: cause.into_boxed_dyn_error(),
+		}
+	}
+
+	fn stream(error: anyhow::Error) -> Self {
+		use kodecs_h264::Error as Avc;
+		use kodecs_h265::Error as Hevc;
+		use DecodeErrorKind::*;
+		let kind = if let Some(kind) = error.downcast_ref::<DecodeErrorKind>() {
+			*kind
+		} else if let Some(status) = error.downcast_ref::<VaError>() {
+			if status.va_status() as u32 == bindings::VA_STATUS_ERROR_UNSUPPORTED_PROFILE {
+				Unsupported
+			} else {
+				Driver(*status)
+			}
+		} else if let Some(error) = error.downcast_ref::<Avc>() {
+			match error {
+				Avc::Unsupported => Unsupported,
+				Avc::Missing | Avc::Reference => MissingReference,
+				Avc::Level | Avc::Budget | Avc::MaxLevel => Limit,
+				_ => Malformed,
+			}
+		} else if let Some(error) = error.downcast_ref::<Hevc>() {
+			match error {
+				Hevc::Unsupported(_) => Unsupported,
+				Hevc::MissingPps(_) | Hevc::MissingSps(_) => MissingReference,
+				Hevc::Level | Hevc::Budget => Limit,
+				_ => Malformed,
+			}
+		} else if error.is::<crate::codec::h264::dpb::StorePictureError>() {
+			Limit
+		} else if error.is::<MmcoError>() {
+			MissingReference
+		} else {
+			Malformed
+		};
+		Self::new(kind, error)
+	}
+
+	fn output(error: anyhow::Error) -> Self {
+		let kind = error
+			.downcast_ref::<VaError>()
+			.map_or(DecodeErrorKind::Surface, |status| DecodeErrorKind::Driver(*status));
+		Self::new(kind, error)
+	}
+}
+
+impl std::fmt::Display for DecodeError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.write_str("decode the stream")?;
-		// anyhow prints each source without the flag, so this never repeats in its chain.
 		if f.alternate() {
-			write!(f, ": {:#}", self.error)?;
+			let mut cause: Option<&dyn std::error::Error> = Some(self.cause.as_ref());
+			while let Some(error) = cause {
+				write!(f, ": {error}")?;
+				cause = error.source();
+			}
 		}
 		Ok(())
 	}
 }
 
-/// The cause is [`DecodeError::error`] itself, so a caller that converts this
-/// to `anyhow::Error` still finds it, and everything under it, in `chain()`.
-impl<F: std::fmt::Debug> std::error::Error for DecodeError<F> {
+impl std::error::Error for DecodeError {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		Some(self.error.as_ref())
+		Some(self.cause.as_ref())
 	}
-}
-
-/// Why [`Decoder::decode_exported`] failed.
-#[derive(Debug, thiserror::Error)]
-pub enum DecodeExportedError {
-	/// The access unit did not decode; the pictures that came due before it
-	/// failed are exported in [`DecodeError::frames`].
-	#[error(transparent)]
-	Decode(DecodeError<ExportedFrame>),
-	/// A picture that came due could not be exported; see [`ExportError`]
-	/// for what is still queued to download instead.
-	#[error(transparent)]
-	Export(#[from] ExportError),
 }
 
 impl ExportedFrame {
@@ -271,6 +369,7 @@ impl ExportedFrame {
 	/// not export it.
 	pub fn from_surface(surface: Surface<()>, timestamp: u64) -> anyhow::Result<Self> {
 		let size = surface.size();
+		surface.sync()?;
 		Ok(Self::export(
 			Arc::new(PooledSurface::unpooled(surface)),
 			timestamp,
@@ -288,7 +387,15 @@ impl ExportedFrame {
 		timestamp: u64,
 		(width, height): (u32, u32),
 	) -> Result<Self, ExportError> {
-		surface.get().sync().map_err(ExportError::Sync)?;
+		Self::synced(surface, timestamp, (width, height), Default::default())
+	}
+
+	fn synced(
+		surface: Arc<PooledSurface>,
+		timestamp: u64,
+		(width, height): (u32, u32),
+		staging: Arc<Mutex<Readback>>,
+	) -> Result<Self, ExportError> {
 		let descriptor = surface.get().export_prime().map_err(ExportError::ExportPrime)?;
 		if descriptor.fourcc != VA_FOURCC_NV12 {
 			return Err(ExportError::UnexpectedFourcc(descriptor.fourcc));
@@ -299,6 +406,7 @@ impl ExportedFrame {
 			height,
 			descriptor,
 			surface,
+			staging,
 		})
 	}
 
@@ -319,7 +427,7 @@ impl ExportedFrame {
 	/// Reads this picture back to client memory as tightly packed NV12.
 	///
 	/// The way back for a caller that took a descriptor and then found itself
-	/// with a consumer that wants bytes. It costs the read [`Decoder::decode`]
+	/// with a consumer that wants bytes. It costs the read [`Decoder::receive`]
 	/// would have done up front, so prefer that entry point when nothing on the
 	/// path draws on the GPU.
 	///
@@ -330,7 +438,14 @@ impl ExportedFrame {
 			.download_lock
 			.lock()
 			.map_err(|_| anyhow!("surface download lock poisoned"))?;
-		read_back(self.surface.get(), self.timestamp, self.width, self.height)
+		let mut data = Vec::new();
+		read_back(self.surface.get(), (self.width, self.height), &self.staging, &mut data)?;
+		Ok(Frame {
+			data,
+			width: self.width,
+			height: self.height,
+			timestamp: self.timestamp,
+		})
 	}
 
 	/// The surface this frame holds, which the decoder must not decode into while it does.
@@ -372,19 +487,23 @@ impl std::fmt::Debug for Frame {
 /// # fn main() -> anyhow::Result<()> {
 /// # let access_units: Vec<Vec<u8>> = Vec::new();
 /// let mut decoder = Decoder::new(Config::new())?;
-/// let mut pictures = Vec::new();
-///
+/// let mut pixels = Vec::new();
 /// for (index, access_unit) in access_units.iter().enumerate() {
-///     pictures.extend(decoder.decode(access_unit, index as u64)?);
+///     decoder.submit(access_unit, index as u64)?;
+///     while let Some(frame) = decoder.receive(&mut pixels)? {
+///         // Use frame.timestamp and pixels here.
+///     }
 /// }
-///
-/// // Output trails input, so the tail of the stream only arrives here.
-/// pictures.extend(decoder.flush()?);
+/// decoder.flush();
+/// while let Some(frame) = decoder.receive(&mut pixels)? {
+///     // Use the reordered tail here.
+/// }
 /// # Ok(())
 /// # }
 /// ```
 pub struct Decoder {
 	inner: Inner,
+	depth: NonZeroUsize,
 }
 
 /// The decoder for each format. They share the VA plumbing: [`Sequence`],
@@ -396,6 +515,7 @@ enum Inner {
 
 /// The H.264 decoder.
 struct H264 {
+	bounds: Bounds,
 	parser: Parser,
 	/// The last SPS a slice named that passed [`check_scope`], so the check runs once per
 	/// sequence rather than per slice.
@@ -409,7 +529,7 @@ struct H264 {
 	max_long_term_frame_idx_plus1: u32,
 	/// VA state for the active sequence, rebuilt when the SPS changes something
 	/// the config, context, or surface pool depends on.
-	sequence: Option<Sequence>,
+	sequence: Option<Rc<Sequence>>,
 	/// Pictures bumped out of the DPB, in output order, awaiting download.
 	ready: Vec<Handle>,
 	/// Whether the driver is Mesa's for AMD, which [`declared_references`] works around.
@@ -429,6 +549,7 @@ impl Decoder {
 	/// missing, the node cannot be opened, or the driver does not decode the
 	/// codec. A named node is never swapped for another.
 	pub fn new(config: Config) -> anyhow::Result<Self> {
+		crate::check_depth(config.queue_depth)?;
 		let codec = config.codec;
 		check_codec(codec)?;
 		let (device, display) = match config.device {
@@ -443,7 +564,15 @@ impl Decoder {
 		};
 
 		tracing::info!("opened VA-API {codec:?} decoder on {device:?}");
-		Self::from_display(display, codec)
+		let mut decoder = Self::from_display(display, codec)?;
+		decoder.configure(
+			config.queue_depth,
+			Bounds {
+				size: config.max_size,
+				level: config.max_level,
+			},
+		);
+		Ok(decoder)
 	}
 
 	/// Decodes `codec` on `display`, whose driver [`probe`] has passed.
@@ -453,140 +582,123 @@ impl Decoder {
 			Codec::H265 => Inner::H265(h265::Decoder::new(display)),
 			Codec::Av1 => bail!("AV1 decoding is not supported"),
 		};
-		Ok(Self { inner })
+		Ok(Self {
+			inner,
+			depth: NonZeroUsize::MIN,
+		})
 	}
 
-	/// Decodes one Annex-B access unit, returning the pictures that came due, in
-	/// output order.
-	///
-	/// `timestamp` is opaque and travels with the picture coded in this access
-	/// unit, so it survives DPB reordering. Parameter sets are read from the
-	/// stream, so an access unit carrying only an SPS and a PPS decodes to no
-	/// frames.
-	///
-	/// # Errors
-	///
-	/// Fails when the access unit holds no Annex-B start code, as
-	/// length-prefixed input does, when it does not decode, and when a picture
-	/// does not download. An access unit holds one picture, so one that starts
-	/// more than 32 fails there, and the rest of it is dropped. Pictures that
-	/// did not download are lost: the [`DecodeError`] holds every other one that
-	/// came due, and none stay queued.
-	pub fn decode(&mut self, access_unit: &[u8], timestamp: u64) -> Result<Vec<Frame>, DecodeError> {
-		let submitted = self.submit(access_unit, timestamp);
-		self.take_frames(submitted)
-	}
-
-	/// Decodes one Annex-B access unit, leaving the pictures that came due on
-	/// the GPU.
-	///
-	/// The same decode as [`Decoder::decode`], differing only in what the caller
-	/// gets back: a DRM PRIME descriptor for each picture's surface instead of a
-	/// copy of its pixels. For a consumer that draws on the GPU that is the
-	/// whole picture never touching system memory.
-	///
-	/// An exported surface stays out of the recycling pool until the
-	/// [`ExportedFrame`] drops, since the next picture would otherwise be decoded
-	/// over pixels the consumer still holds a descriptor for. A consumer that
-	/// lets each picture go once it has drawn it therefore costs no allocation
-	/// per picture; one that holds on to pictures costs one surface per picture
-	/// held.
-	///
-	/// A consumer that turns out to want bytes after all is not stuck: the
-	/// surface travels with the descriptor, and [`ExportedFrame::download`] reads
-	/// it back.
-	///
-	/// # Errors
-	///
-	/// [`DecodeExportedError::Decode`] when the access unit does not decode or
-	/// starts more than 32 pictures, as for [`Decoder::decode`], holding the pictures that came due before it failed, and
-	/// [`DecodeExportedError::Export`] when a picture that came due could not
-	/// be exported, whether or not the access unit decoded: a decode failure
-	/// in the same call is only logged. On an export
-	/// failure the batch stays queued, less a picture that failed to decode
-	/// ([`ExportError::Sync`]): the next [`Decoder::decode`] downloads it ahead
-	/// of its own pictures, so a caller can switch to it
-	/// without dropping the keyframe. Calling this again instead retries the
-	/// batch, holding one more surface for each picture decoded meanwhile, so a
-	/// caller that keeps retrying a driver that keeps refusing grows without
-	/// bound.
-	pub fn decode_exported(
-		&mut self,
-		access_unit: &[u8],
-		timestamp: u64,
-	) -> Result<Vec<ExportedFrame>, DecodeExportedError> {
-		let submitted = self.submit(access_unit, timestamp);
-		let frames = self.take_exported().inspect_err(|_| {
-			if let Err(error) = &submitted {
-				tracing::warn!("access unit failed to decode before an export failure: {error:#}");
-			}
-		})?;
-		match submitted {
-			Ok(()) => Ok(frames),
-			Err(error) => Err(DecodeExportedError::Decode(DecodeError { error, frames })),
+	fn configure(&mut self, depth: NonZeroUsize, bounds: Bounds) {
+		self.depth = depth;
+		match &mut self.inner {
+			Inner::H264(decoder) => decoder.bounds = bounds,
+			Inner::H265(decoder) => decoder.bounds = bounds,
 		}
 	}
 
-	/// Decodes one access unit, leaving the pictures that came due in the ready
-	/// queue for whichever of [`Decoder::take_frames`] or
-	/// [`Decoder::take_exported`] the caller asked for.
-	fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
-		// Without a start code there is no NAL unit to fail on, so the codecs
-		// below would take length-prefixed input for an empty unit.
+	/// Whether the caller must receive output before submitting another unit.
+	pub fn is_full(&self) -> bool {
+		let len = match &self.inner {
+			Inner::H264(decoder) => decoder.ready.len(),
+			Inner::H265(decoder) => decoder.ready.len(),
+		};
+		len >= self.depth.get()
+	}
+
+	/// Submits one Annex-B access unit, with at most one coded picture.
+	///
+	/// Parameter sets alone are valid. The timestamp travels with the picture through
+	/// reordering. A full queue rejects the unit before parsing. On a stream error,
+	/// pictures already made due remain available to either receive method.
+	pub fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), DecodeError> {
+		if self.is_full() {
+			return Err(DecodeError::stream(anyhow!(DecodeErrorKind::QueueFull)));
+		}
 		if !access_unit.is_empty() && !access_unit.windows(3).any(|window| window == [0, 0, 1]) {
-			bail!(
+			return Err(DecodeError::stream(anyhow!(
 				"access unit of {} bytes holds no Annex-B start code; length-prefixed input has to be converted first",
 				access_unit.len()
-			);
+			)));
 		}
 		match &mut self.inner {
 			Inner::H264(decoder) => decoder.submit(access_unit, timestamp),
 			Inner::H265(decoder) => decoder.submit(access_unit, timestamp),
 		}
+		.map_err(DecodeError::stream)
 	}
 
-	/// Returns every picture still held in the DPB, in output order.
-	///
-	/// The DPB lets a picture out only when a later one needs it to (C.4.5.3
-	/// for H.264, C.5.2 for H.265), so a stream that simply stops leaves its
-	/// tail sitting there. This releases that tail and empties the DPB, so a
-	/// second call returns nothing.
-	///
-	/// Flush at the end of a stream, or just before an IDR. The parsed parameter
-	/// sets survive, but the references do not, so a picture before the next IDR
-	/// that needs one is an error or, where the driver takes it, comes out
-	/// distorted.
-	///
-	/// # Errors
-	///
-	/// Fails when a picture does not download, holding every other one in
-	/// [`DecodeError::frames`].
-	pub fn flush(&mut self) -> Result<Vec<Frame>, DecodeError> {
-		self.reset();
-		self.take_frames(Ok(()))
+	/// Waits for the next picture in display order and replaces `out` with tightly packed
+	/// NV12. Returns `None` if no picture is due. A failed read loses just this picture.
+	pub fn receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Decoded>, DecodeError> {
+		if self.ready().is_empty() {
+			return Ok(None);
+		}
+		let handle = self.ready().remove(0);
+		let visible = (handle.width, handle.height);
+		handle
+			.sync()
+			.and_then(|()| read_back(handle.surface.get(), visible, &handle.sequence.staging, out))
+			.with_context(|| format!("download the picture at timestamp {}", handle.timestamp))
+			.map_err(DecodeError::output)?;
+		Ok(Some(Decoded {
+			timestamp: handle.timestamp,
+			width: handle.width,
+			height: handle.height,
+		}))
 	}
 
-	/// [`Decoder::flush`] for a caller taking its pictures on the GPU.
-	///
-	/// # Errors
-	///
-	/// Fails when a picture would not export, leaving the pictures
-	/// [`ExportError`] names queued for [`Decoder::flush`] to download.
-	pub fn flush_exported(&mut self) -> Result<Vec<ExportedFrame>, ExportError> {
-		self.reset();
-		self.take_exported()
+	/// Like [`Self::receive`], also returning `None` if the next picture is still rendering.
+	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Decoded>, DecodeError> {
+		let Some(handle) = self.ready().first() else {
+			return Ok(None);
+		};
+		if !handle
+			.surface
+			.get()
+			.ready()
+			.context("query decoded surface")
+			.map_err(DecodeError::output)?
+		{
+			return Ok(None);
+		}
+		self.receive(out)
 	}
 
-	/// Moves the DPB to the ready queue and forgets the state the next picture
-	/// would otherwise be derived against.
-	fn reset(&mut self) {
+	/// Waits for the next picture and exports its surface. An export failure keeps the
+	/// picture queued for [`Self::receive`]. A failed sync loses the picture.
+	pub fn receive_exported(&mut self) -> Result<Option<ExportedFrame>, DecodeError> {
+		let Some(handle) = self.ready().first() else {
+			return Ok(None);
+		};
+		if let Err(error) = handle.sync() {
+			self.ready().remove(0);
+			return Err(DecodeError::output(error));
+		}
+		let frame = ExportedFrame::synced(
+			Arc::clone(&handle.surface),
+			handle.timestamp,
+			(handle.width, handle.height),
+			Arc::clone(&handle.sequence.staging),
+		)
+		.map_err(|error| {
+			DecodeError::new(
+				DecodeErrorKind::Surface,
+				anyhow!(error).context("export decoded picture"),
+			)
+		})?;
+		self.ready().remove(0);
+		Ok(Some(frame))
+	}
+
+	/// Releases the reorder tail for receipt and forgets references. Parameter sets
+	/// survive. Drain with either receive method, then resume at a random access point.
+	pub fn flush(&mut self) {
 		match &mut self.inner {
 			Inner::H264(decoder) => decoder.reset(),
 			Inner::H265(decoder) => decoder.reset(),
 		}
 	}
 
-	/// The pictures bumped out of the DPB, in output order, awaiting download.
 	fn ready(&mut self) -> &mut Vec<Handle> {
 		match &mut self.inner {
 			Inner::H264(decoder) => &mut decoder.ready,
@@ -594,42 +706,12 @@ impl Decoder {
 		}
 	}
 
-	/// Downloads every picture waiting in the ready queue, emptying it, after an access unit
-	/// that was `submitted`. A picture that does not download is dropped alone.
-	fn take_frames(&mut self, submitted: anyhow::Result<()>) -> Result<Vec<Frame>, DecodeError> {
-		let mut frames = Vec::new();
-		let mut failed = submitted.err();
-		for handle in std::mem::take(self.ready()) {
-			match download(&handle) {
-				Ok(frame) => frames.push(frame),
-				Err(error) => {
-					let context = format!("download the picture at timestamp {}", handle.timestamp);
-					failed = Some(match failed {
-						// The first failure stays the cause, so a caller finds it in the chain.
-						Some(first) => first.context(format!("{context}: {error:#}; and before it")),
-						None => error.context(context),
-					});
-				}
-			}
-		}
-		match failed {
-			Some(error) => Err(DecodeError { error, frames }),
-			None => Ok(frames),
-		}
-	}
-
-	/// Exports every picture waiting in the ready queue, leaving the pixels
-	/// where the hardware wrote them.
-	fn take_exported(&mut self) -> Result<Vec<ExportedFrame>, ExportError> {
-		export_all(self.ready(), export)
-	}
-
 	/// The VA state of the active sequence, for tests that look at its pool.
 	#[cfg(test)]
 	fn sequence(&self) -> Option<&Sequence> {
 		match &self.inner {
-			Inner::H264(decoder) => decoder.sequence.as_ref(),
-			Inner::H265(decoder) => decoder.sequence.as_ref(),
+			Inner::H264(decoder) => decoder.sequence.as_deref(),
+			Inner::H265(decoder) => decoder.sequence.as_deref(),
 		}
 	}
 }
@@ -640,6 +722,7 @@ impl H264 {
 			// The access unit is already in memory, so the budget only has to
 			// bound what a level allows, which the parser caps it to once an SPS
 			// arrives.
+			bounds: Bounds::default(),
 			parser: Parser::new(
 				Limits::new(Profile::High, false, Level::L6_2)
 					.expect("known H.264 limits")
@@ -663,7 +746,6 @@ impl H264 {
 	fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
 		let mut stream = access_unit;
 		let mut current: Option<CurrentPicture> = None;
-		let mut pictures_started: usize = 0;
 
 		loop {
 			let before = stream;
@@ -673,7 +755,10 @@ impl H264 {
 			let nal = nalu.header;
 			match nal.type_ {
 				NaluType::Sps | NaluType::Pps | NaluType::Slice | NaluType::SliceIdr => {}
-				NaluType::SliceDpa => bail!("H.264 data partitioning is outside what VA-API decodes"),
+				NaluType::SliceDpa => {
+					return Err(anyhow!(DecodeErrorKind::Unsupported)
+						.context("H.264 data partitioning is outside what VA-API decodes"))
+				}
 				// Data partitions B and C, and the SVC and MVC extensions, carry nothing the base
 				// layer decodes.
 				other => {
@@ -699,10 +784,12 @@ impl H264 {
 			// inside it again.
 			if !self.in_scope.as_ref().is_some_and(|checked| Arc::ptr_eq(checked, &sps)) {
 				check_scope(&sps)?;
+				self.bounds.check(h264_format(&sps)?.coded, sps.level.value())?;
 				self.in_scope = Some(Arc::clone(&sps));
 			}
 			if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
-				bail!("H.264 {:?} slice: {SCOPE}", header.slice_type);
+				return Err(anyhow!(DecodeErrorKind::Unsupported)
+					.context(format!("H.264 {:?} slice: {SCOPE}", header.slice_type)));
 			}
 			// A decoder may discard redundant pictures when the primary one decodes (7.4.3).
 			if header.redundant_pic_cnt > 0 {
@@ -719,25 +806,11 @@ impl H264 {
 			};
 
 			let mut picture = match current.take() {
-				// An access unit normally holds one picture, but nothing
-				// forces that: `first_mb_in_slice == 0` starts a new one,
-				// so the picture in flight is done.
-				Some(picture) if slice.header.first_mb_in_slice == 0 => {
-					self.finish_picture(picture)?;
-					pictures_started = pictures_started.saturating_add(1);
-					if pictures_started > MAX_PICTURES_PER_CALL {
-						bail!("access unit starts more than {MAX_PICTURES_PER_CALL} H.264 pictures");
-					}
-					self.begin_picture(&slice, timestamp)?
+				Some(_) if slice.header.first_mb_in_slice == 0 => {
+					return Err(anyhow!(DecodeErrorKind::Limit).context("access unit starts a second H.264 picture"));
 				}
 				Some(picture) => picture,
-				None => {
-					pictures_started = pictures_started.saturating_add(1);
-					if pictures_started > MAX_PICTURES_PER_CALL {
-						bail!("access unit starts more than {MAX_PICTURES_PER_CALL} H.264 pictures");
-					}
-					self.begin_picture(&slice, timestamp)?
-				}
+				None => self.begin_picture(&slice, timestamp)?,
 			};
 
 			self.decode_slice(&mut picture, slice)?;
@@ -772,6 +845,7 @@ impl H264 {
 	/// surface pool if it changes anything they depend on.
 	fn apply_sps(&mut self, sps: &Sps) -> anyhow::Result<()> {
 		let format = h264_format(sps)?;
+
 		// C.4.5.3: the DPB limits follow the active SPS whether or not the VA
 		// state has to be rebuilt.
 		self.dpb
@@ -853,16 +927,16 @@ impl H264 {
 		// would otherwise be truncated into a plausible wrong offset. Only a
 		// picture past 65536 macroblocks, which is beyond 8K, gets close.
 		if slice.header.first_mb_in_slice > u32::from(u16::MAX) {
-			bail!(
+			return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
 				"slice starts at macroblock {}, past what a VA slice parameter addresses",
 				slice.header.first_mb_in_slice
-			);
+			)));
 		}
 		if slice.header.header_bit_size > usize::from(u16::MAX) {
-			bail!(
+			return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
 				"slice header is {} bits long, past what a VA slice parameter addresses",
 				slice.header.header_bit_size
-			);
+			)));
 		}
 
 		// A slice may refer to a different PPS than the one that started the
@@ -882,9 +956,12 @@ impl H264 {
 				.any(|entry| entry.reference.is_some() && !entry.pic.nonexisting)
 		};
 		match slice.header.slice_type {
-			SliceType::P if !real(&list0) => bail!("P slice has no real reference picture"),
+			SliceType::P if !real(&list0) => {
+				return Err(anyhow!(DecodeErrorKind::MissingReference).context("P slice has no real reference picture"))
+			}
 			SliceType::B if !real(&list0) || !real(&list1) => {
-				bail!("B slice has no real reference picture in both lists")
+				return Err(anyhow!(DecodeErrorKind::MissingReference)
+					.context("B slice has no real reference picture in both lists"))
 			}
 			_ => {}
 		}
@@ -910,7 +987,10 @@ impl H264 {
 			..
 		} = current;
 
-		run(picture)?;
+		run(
+			picture,
+			self.dpb.entries().iter().filter_map(|entry| entry.reference.as_ref()),
+		)?;
 		tracing::trace!("decoded picture POC {}", pic.pic_order_cnt);
 
 		if pic.is_ref() {
@@ -928,7 +1008,7 @@ impl H264 {
 		// C.4.4 and C.4.5: free what the marking released, then store or output.
 		self.dpb
 			.finish_picture(pic, handle, &mut self.ready)
-			.map_err(|e| anyhow!("store picture in DPB: {e}"))?;
+			.context("store picture in DPB")?;
 
 		Ok(())
 	}
@@ -961,7 +1041,9 @@ impl H264 {
 		}
 
 		if !sps.gaps_in_frame_num_allowed {
-			bail!("invalid frame_num {frame_num}: assuming unintentional loss of pictures");
+			return Err(anyhow!(DecodeErrorKind::MissingReference).context(format!(
+				"invalid frame_num {frame_num}: assuming unintentional loss of pictures"
+			)));
 		}
 		tracing::debug!("frame_num gap up to {frame_num}");
 
@@ -976,7 +1058,7 @@ impl H264 {
 			self.ready.extend(self.dpb.bump_as_needed(&pic).into_iter().flatten());
 			self.dpb
 				.store_picture(pic, None)
-				.map_err(|e| anyhow!("store non-existing picture in DPB: {e}"))?;
+				.context("store non-existing picture in DPB")?;
 
 			unused = (unused + 1) % max_frame_num;
 		}
@@ -1146,10 +1228,12 @@ impl H264 {
 		let entry = self
 			.dpb
 			.find_short_term_with_pic_num(pic_num)
+			.context(DecodeErrorKind::MissingReference)
 			.with_context(|| format!("no short-term reference with pic_num {pic_num}"))?;
 		// 8.2.5.2: a modification may not name a picture inferred from a frame_num gap.
 		if entry.pic.nonexisting {
-			bail!("short-term reference with pic_num {pic_num} is non-existing");
+			return Err(anyhow!(DecodeErrorKind::MissingReference)
+				.context(format!("short-term reference with pic_num {pic_num} is non-existing")));
 		}
 
 		Self::insert_modification(list, entry, active, ref_idx, |target| {
@@ -1173,6 +1257,7 @@ impl H264 {
 		let entry = self
 			.dpb
 			.find_long_term_with_long_term_pic_num(long_term_pic_num)
+			.context(DecodeErrorKind::MissingReference)
 			.with_context(|| format!("no long-term reference with long_term_pic_num {long_term_pic_num}"))?;
 
 		Self::insert_modification(list, entry, active, ref_idx, |target| {
@@ -1241,12 +1326,33 @@ struct CurrentPicture {
 /// A decoded picture: the surface holding it plus what the caller needs to read
 /// it back. Cloned into the DPB, so the surface is not recycled while it is still
 /// a reference or still waiting to be output.
-#[derive(Clone)]
-struct Handle {
+type Handle = Rc<Target>;
+
+struct Target {
+	// Pin just the reference surfaces, never their own pending work: an IPPP
+	// chain must not retain an entire GOP. None before submission and after sync.
+	pending: RefCell<Option<Vec<Arc<PooledSurface>>>>,
+	sequence: Rc<Sequence>,
 	surface: Arc<PooledSurface>,
 	timestamp: u64,
 	width: u32,
 	height: u32,
+}
+
+impl Target {
+	fn sync(&self) -> anyhow::Result<()> {
+		if let Some(_references) = self.pending.take() {
+			self.surface.get().sync().context("sync decoded picture")?;
+		}
+		Ok(())
+	}
+}
+
+impl Drop for Target {
+	fn drop(&mut self) {
+		// A discarded (e.g. no_output_of_prior_pics) picture can still be writing.
+		let _ = self.sync();
+	}
 }
 
 impl std::borrow::Borrow<Surface<()>> for Handle {
@@ -1261,7 +1367,7 @@ const SCOPE: &str = "only progressive 8-bit 4:2:0 up to High profile, within its
 /// Refuses a sequence outside the decoder's scope, which the parser takes for other uses.
 fn check_scope(sps: &Sps) -> anyhow::Result<()> {
 	sps.check_decoder_scope()
-		.map_err(|e| anyhow!("H.264 SPS {}: {e}: {SCOPE}", sps.id))
+		.with_context(|| format!("H.264 SPS {}: unsupported or invalid syntax ({SCOPE})", sps.id))
 }
 
 /// Returns what an H.264 sequence's VA state is built for.
@@ -1270,7 +1376,9 @@ fn check_scope(sps: &Sps) -> anyhow::Result<()> {
 /// crop that leaves nothing visible.
 fn h264_format(sps: &Sps) -> anyhow::Result<Format> {
 	let (right, bottom) = match sps.crop {
-		Some(crop) if crop.left != 0 || crop.top != 0 => bail!("left and top H.264 cropping is not supported"),
+		Some(crop) if crop.left != 0 || crop.top != 0 => {
+			return Err(anyhow!(DecodeErrorKind::Unsupported).context("left and top H.264 cropping is not supported"))
+		}
 		Some(crop) => (crop.right, crop.bottom),
 		None => (0, 0),
 	};
@@ -1299,6 +1407,7 @@ struct Format {
 
 /// The VA state for one coded video sequence.
 struct Sequence {
+	staging: Arc<Mutex<Readback>>,
 	format: Format,
 	pool: SurfacePool,
 	// Drop order: the context must go before the config it was created from.
@@ -1307,14 +1416,14 @@ struct Sequence {
 }
 
 impl Sequence {
-	fn new(display: &Display, format: Format) -> anyhow::Result<Self> {
+	fn new(display: &Display, format: Format) -> anyhow::Result<Rc<Self>> {
 		let attrs = vec![VAConfigAttrib {
 			type_: VAConfigAttribType::VAConfigAttribRTFormat,
 			value: VA_RT_FORMAT_YUV420,
 		}];
 		let config = display
 			.create_config(attrs, format.profile, VAEntrypoint::VAEntrypointVLD)
-			.map_err(|e| anyhow!("create VA config: {e:?}"))?;
+			.context("create VA config")?;
 		let mut limits = [
 			VAConfigAttrib {
 				type_: VAConfigAttribType::VAConfigAttribMaxPictureWidth,
@@ -1340,17 +1449,20 @@ impl Sequence {
 		}
 		let (coded_width, coded_height) = format.coded;
 		if limits[0].value != crate::VA_ATTRIB_NOT_SUPPORTED && coded_width > limits[0].value {
-			bail!("coded picture width {coded_width} exceeds VA limit {}", limits[0].value);
+			return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
+				"coded picture width {coded_width} exceeds VA limit {}",
+				limits[0].value
+			)));
 		}
 		if limits[1].value != crate::VA_ATTRIB_NOT_SUPPORTED && coded_height > limits[1].value {
-			bail!(
+			return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
 				"coded picture height {coded_height} exceeds VA limit {}",
 				limits[1].value
-			);
+			)));
 		}
 		let context = display
 			.create_context::<()>(&config, coded_width, coded_height, None, true)
-			.map_err(|e| anyhow!("create VA context: {e:?}"))?;
+			.context("create VA context")?;
 
 		let (width, height) = format.visible;
 		tracing::info!(
@@ -1361,12 +1473,11 @@ impl Sequence {
 			format.max_dpb_frames
 		);
 
-		// What the decoder itself can need at once: a full DPB plus the picture
-		// being decoded. Anything free beyond that was let go by a consumer that
-		// had been holding pictures, and is memory the stream will not ask for
-		// again.
+		// Keep the depth-one working set free. Extra outstanding pictures and
+		// exports can increase the live set, but need not inflate the idle pool.
 		let capacity = format.max_dpb_frames + 1;
-		Ok(Self {
+		Ok(Rc::new(Self {
+			staging: Default::default(),
 			pool: SurfacePool::new(
 				display,
 				(coded_width, coded_height),
@@ -1378,31 +1489,38 @@ impl Sequence {
 			format,
 			context,
 			_config: config,
-		})
+		}))
 	}
 
 	/// Returns a surface to decode a picture coded at `timestamp` into.
-	fn handle(&self, timestamp: u64) -> anyhow::Result<Handle> {
+	fn handle(self: &Rc<Self>, timestamp: u64) -> anyhow::Result<Handle> {
 		let (width, height) = self.format.visible;
-		Ok(Handle {
+		Ok(Rc::new(Target {
+			sequence: Rc::clone(self),
+			pending: RefCell::new(None),
 			surface: Arc::new(self.pool.alloc()?),
 			timestamp,
 			width,
 			height,
-		})
+		}))
 	}
 }
 
-/// Submits a picture with all its buffers added, and waits for it to decode.
-///
-/// The wait comes before the surface enters the DPB: it is about to be read as
-/// a reference by later pictures, and the caller may never ask for its pixels.
-/// Dropping the synced picture frees the VA buffers with it.
-fn run(picture: Picture<crate::PictureNew, Handle>) -> anyhow::Result<()> {
-	let picture = picture.begin::<()>().map_err(|e| anyhow!("picture begin: {e:?}"))?;
-	let picture = picture.render().map_err(|e| anyhow!("picture render: {e:?}"))?;
-	let picture = picture.end().map_err(|e| anyhow!("picture end: {e:?}"))?;
-	drop(picture.sync::<()>().map_err(|(e, _)| anyhow!("picture sync: {e:?}"))?);
+/// libva consumes parameter buffers by EndPicture. The context orders GPU
+/// reference reads. Pin every named surface until the target itself completes.
+fn run<'a>(
+	picture: Picture<crate::PictureNew, Handle>,
+	references: impl Iterator<Item = &'a Handle>,
+) -> anyhow::Result<()> {
+	let pinned = references.map(|handle| Arc::clone(&handle.surface)).collect();
+	let picture = picture
+		.begin::<()>()
+		.context("picture begin")?
+		.render()
+		.context("picture render")?
+		.end()
+		.context("picture end")?;
+	picture.as_ref().pending.replace(Some(pinned));
 	Ok(())
 }
 
@@ -1441,126 +1559,80 @@ fn max_frame_num(sps: &Sps) -> u32 {
 	1 << sps.log2_max_frame_num
 }
 
-/// Exports every entry of `queue` through `export`, emptying it only once all succeed.
-///
-/// A failure part way through leaves the queue in place, those already
-/// exported included, so a caller can download the same pictures instead. The
-/// exception is a picture whose sync reports it failed to decode, which is
-/// dropped: it would fail to download too, and kept it would fail every retry.
-fn export_all<H, T>(
-	queue: &mut Vec<H>,
-	mut export: impl FnMut(&H) -> Result<T, ExportError>,
-) -> Result<Vec<T>, ExportError> {
-	let mut exported = Vec::with_capacity(queue.len());
-	for index in 0..queue.len() {
-		match export(&queue[index]) {
-			Ok(frame) => exported.push(frame),
-			Err(err) => {
-				if let ExportError::Sync(status) = &err {
-					if status.va_status() as u32 == bindings::VA_STATUS_ERROR_DECODING_ERROR {
-						queue.remove(index);
-					}
-				}
-				return Err(err);
-			}
-		}
-	}
-	queue.clear();
-	Ok(exported)
+/// One lazy NV12 copy image per sequence, shared with exported frames after a sequence change.
+#[derive(Default)]
+struct Readback {
+	format: Option<crate::VAImageFormat>,
+	image: Option<crate::image::Created>,
 }
 
-/// Exports a decoded surface as a DRM PRIME descriptor, copying nothing.
-fn export(handle: &Handle) -> Result<ExportedFrame, ExportError> {
-	ExportedFrame::export(
-		Arc::clone(&handle.surface),
-		handle.timestamp,
-		(handle.width, handle.height),
-	)
-}
-
-/// Reads a decoded surface back to client memory as tightly packed NV12.
-fn download(handle: &Handle) -> anyhow::Result<Frame> {
-	read_back(handle.surface.get(), handle.timestamp, handle.width, handle.height)
-}
-
-/// Reads `surface` back to client memory as tightly packed NV12, cropped to
-/// `width` by `height`.
-///
-/// The one read-back path, shared by the picture a decoder downloads itself and
-/// the one a caller took as a descriptor and later wants on the CPU after all.
-fn read_back(surface: &Surface<()>, timestamp: u64, width: u32, height: u32) -> anyhow::Result<Frame> {
-	surface.sync().map_err(|e| anyhow!("surface sync: {e:?}"))?;
-
-	let visible = (width, height);
-
-	// vaDeriveImage exposes the surface's own buffer, so the copy below is the
-	// only one. Not every driver can derive every surface; fall back to
-	// vaCreateImage + vaGetImage, which always works but copies inside the driver
-	// first.
-	// Safe since a decoded surface is written again only once the pool hands it
-	// out, after every handle and export of it has dropped, and the caller holds one.
+/// The target is already synced and cannot return to its pool during this read.
+/// Concurrent downloads of the same export hold its per-surface lock throughout.
+fn read_back(
+	surface: &Surface<()>,
+	visible: (u32, u32),
+	staging: &Mutex<Readback>,
+	out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+	// Safe because only the pool can make this surface writable again.
 	match unsafe { Image::derive_from(surface, visible) } {
 		Ok(image) if image.image().format.fourcc == VA_FOURCC_NV12 => {
-			return pack_nv12(&image, timestamp, width, height);
+			return pack_nv12(&image, visible, out);
 		}
-		Ok(_) => tracing::debug!("derived image is not NV12, falling back to vaGetImage"),
-		Err(e) => tracing::debug!("vaDeriveImage failed ({e:?}), falling back to vaGetImage"),
+		Ok(_) => tracing::debug!("derived image is not NV12, copying instead"),
+		Err(e) => tracing::debug!("vaDeriveImage unavailable ({e:?}), copying instead"),
 	}
-
-	let format = surface
-		.display()
-		.query_image_formats()
-		.map_err(|e| anyhow!("query image formats: {e:?}"))?
-		.into_iter()
-		.find(|format| format.fourcc == VA_FOURCC_NV12)
-		.context("driver has no NV12 image format")?;
-	let image = Image::create_from(surface, format, surface.size(), visible)
-		.map_err(|e| anyhow!("vaGetImage into an NV12 image: {e:?}"))?;
-
-	pack_nv12(&image, timestamp, width, height)
+	let mut staging = staging.lock().map_err(|_| anyhow!("readback lock poisoned"))?;
+	let image = match staging.image.take() {
+		Some(image) => Image::get(surface, image, surface.size(), visible),
+		None => {
+			let format = match staging.format {
+				Some(format) => format,
+				None => {
+					let format = surface
+						.display()
+						.query_image_formats()?
+						.into_iter()
+						.find(|format| format.fourcc == VA_FOURCC_NV12)
+						.context("driver has no NV12 image format")?;
+					staging.format = Some(format);
+					format
+				}
+			};
+			Image::create_from(surface, format, surface.size(), visible)
+		}
+	}
+	.context("vaGetImage into an NV12 image")?;
+	pack_nv12(&image, visible, out)?;
+	staging.image = Some(image.recycle()?);
+	Ok(())
 }
 
-/// Copies a mapped NV12 image into a tightly packed buffer, dropping the row
-/// padding the driver's pitch may carry.
-fn pack_nv12(image: &Image<'_>, timestamp: u64, frame_width: u32, frame_height: u32) -> anyhow::Result<Frame> {
+fn pack_nv12(image: &Image<'_>, (width, height): (u32, u32), out: &mut Vec<u8>) -> anyhow::Result<()> {
 	let va_image = image.image();
-	let src: &[u8] = image.as_ref();
-	let (width, height) = (frame_width as usize, frame_height as usize);
-	let chroma_rows = height / 2;
-
-	let total_rows = height.checked_add(chroma_rows).context("NV12 dimensions overflow")?;
-	let luma_len = width.checked_mul(height).context("NV12 dimensions overflow")?;
-	let total_len = width.checked_mul(total_rows).context("NV12 dimensions overflow")?;
-	let mut data = vec![0u8; total_len];
-	let (luma, chroma) = data.split_at_mut(luma_len);
-	copy_plane(
-		luma,
-		src,
-		va_image.offsets[0] as usize,
-		va_image.pitches[0] as usize,
-		width,
-		height,
-	)?;
-	copy_plane(
-		chroma,
-		src,
-		va_image.offsets[1] as usize,
-		va_image.pitches[1] as usize,
-		width,
-		chroma_rows,
-	)?;
-
-	Ok(Frame {
-		timestamp,
-		width: frame_width,
-		height: frame_height,
-		data,
-	})
+	let (width, height) = (width as usize, height as usize);
+	let total = height
+		.checked_add(height / 2)
+		.and_then(|rows| width.checked_mul(rows))
+		.context("NV12 dimensions overflow")?;
+	out.clear();
+	out.try_reserve(total)?;
+	for (plane, rows) in [height, height / 2].into_iter().enumerate() {
+		copy_plane(
+			out,
+			image.as_ref(),
+			va_image.offsets[plane] as usize,
+			va_image.pitches[plane] as usize,
+			width,
+			rows,
+		)?;
+	}
+	Ok(())
 }
 
 /// Copies `rows` rows of `width` bytes out of a strided plane.
 fn copy_plane(
-	dst: &mut [u8],
+	dst: &mut Vec<u8>,
 	src: &[u8],
 	offset: usize,
 	pitch: usize,
@@ -1577,14 +1649,16 @@ fn copy_plane(
 		.and_then(|start| start.checked_add(offset)?.checked_add(width));
 	if pitch < width
 		|| end.is_none_or(|end| end > src.len())
-		|| rows.checked_mul(width).is_none_or(|len| len > dst.len())
+		|| rows
+			.checked_mul(width)
+			.is_none_or(|len| len > dst.capacity() - dst.len())
 	{
 		bail!("VA image plane (offset {offset}, pitch {pitch}) does not hold {rows} rows of {width} bytes");
 	}
 
 	for row in 0..rows {
 		let from = offset + row * pitch;
-		dst[row * width..][..width].copy_from_slice(&src[from..from + width]);
+		dst.extend_from_slice(&src[from..from + width]);
 	}
 
 	Ok(())
@@ -1665,14 +1739,14 @@ fn va_profile(profile: Profile) -> anyhow::Result<VAProfile::Type> {
 		// `check_scope` refuses other bit depths and chroma formats, so a High10 or
 		// High422 SPS only reaches here when its samples are 8-bit 4:2:0.
 		Profile::High | Profile::High10 | Profile::High422P => VAProfile::VAProfileH264High,
-		other => bail!("unsupported H.264 profile {other:?}"),
+		other => {
+			return Err(anyhow!(DecodeErrorKind::Unsupported).context(format!("unsupported H.264 profile {other:?}")))
+		}
 	})
 }
 
 fn create_buffer(context: &Rc<Context>, buffer: BufferType) -> anyhow::Result<Buffer> {
-	context
-		.create_buffer(buffer)
-		.map_err(|e| anyhow!("create VA buffer: {e:?}"))
+	context.create_buffer(buffer).context("create VA buffer")
 }
 
 /// The first frame_num 8.2.5.2 invents a picture for, before `frame_num`.
@@ -2419,37 +2493,6 @@ mod tests {
 		}
 	}
 
-	/// A driver refusing part way through a batch keeps the whole batch,
-	/// including what exported before it, as does any sync failure but a
-	/// decoding error, whose picture is dropped alone. A later success empties
-	/// the queue.
-	#[test]
-	fn export_all_keeps_the_batch_on_failure() {
-		fn refuse(failing: u32, err: impl Fn() -> ExportError) -> impl FnMut(&u32) -> Result<u32, ExportError> {
-			move |&n| match n == failing {
-				true => Err(err()),
-				false => Ok(n * 10),
-			}
-		}
-		let sync = |status| move || ExportError::Sync(VaError::status(status));
-
-		let mut queue = vec![1, 2, 3];
-		let failed = export_all(&mut queue, refuse(2, || ExportError::UnexpectedFourcc(0)));
-		assert!(matches!(failed, Err(ExportError::UnexpectedFourcc(0))), "{failed:?}");
-		assert_eq!(queue, [1, 2, 3]);
-
-		let failed = export_all(&mut queue, refuse(2, sync(bindings::VA_STATUS_ERROR_OPERATION_FAILED)));
-		assert!(matches!(failed, Err(ExportError::Sync(_))), "{failed:?}");
-		assert_eq!(queue, [1, 2, 3]);
-
-		let failed = export_all(&mut queue, refuse(2, sync(bindings::VA_STATUS_ERROR_DECODING_ERROR)));
-		assert!(matches!(failed, Err(ExportError::Sync(_))), "{failed:?}");
-		assert_eq!(queue, [1, 3]);
-
-		assert_eq!(export_all(&mut queue, refuse(0, || unreachable!())).unwrap(), [10, 30]);
-		assert!(queue.is_empty());
-	}
-
 	/// An access unit that does not decode is a decode error, not an export
 	/// one, so a caller does not read a corrupt stream as a driver that cannot
 	/// export.
@@ -2461,67 +2504,7 @@ mod tests {
 		let refused = decoder
 			.decode_exported(&[0, 0, 0, 1, 0x68, 0b0100_1010], 0)
 			.expect_err("a PPS naming a missing SPS decodes");
-		assert!(matches!(refused, DecodeExportedError::Decode(_)), "{refused:?}");
-	}
-
-	/// An export failure on any picture of a batch leaves every picture of it,
-	/// including those exported before the failure, for [`Decoder::decode`] and
-	/// [`Decoder::flush`] to download, matching a decoder that never exported.
-	#[test]
-	#[ignore = "requires a VA-API render node"]
-	fn an_export_failure_keeps_the_batch_for_download() {
-		let (width, height) = (320u32, 240u32);
-		let mut encoder = crate::encode::Encoder::new(encoder_config(width, height)).expect("no VA-API H.264 encoder");
-		let mut exporting = Decoder::new(config()).expect("no VA-API H.264 decoder");
-		let mut downloading = Decoder::new(config()).expect("a second decoder");
-
-		let units: Vec<_> = (0..6)
-			.map(|step| {
-				encoder
-					.encode_nv12(&nv12_frame(width, height, step), step == 0)
-					.expect("encode a picture")
-					.data
-			})
-			.collect();
-
-		let mut expected = Vec::new();
-		for (step, unit) in (0..).zip(&units[..4]) {
-			exporting.submit(unit, step).expect("decode a picture");
-			expected.extend(downloading.decode(unit, step).expect("decode to client memory"));
-		}
-		let batch = exporting.ready().len();
-		assert!(
-			batch >= 2,
-			"{batch} pictures came due, too few to fail part way through"
-		);
-
-		// The driver refusing the second picture, after the first exported.
-		let mut exported = 0;
-		let failed = export_all(exporting.ready(), |handle| {
-			exported += 1;
-			match exported {
-				2 => Err(ExportError::UnexpectedFourcc(0)),
-				_ => export(handle),
-			}
-		});
-		assert!(matches!(failed, Err(ExportError::UnexpectedFourcc(0))), "{failed:?}");
-		assert_eq!(exporting.ready().len(), batch, "the failed export lost pictures");
-
-		// The caller falls back to downloading for the rest of the stream.
-		let mut actual = Vec::new();
-		for (step, unit) in (4..).zip(&units[4..]) {
-			actual.extend(exporting.decode(unit, step).expect("decode to client memory"));
-			expected.extend(downloading.decode(unit, step).expect("decode to client memory"));
-		}
-		actual.extend(exporting.flush().expect("flush the decoder"));
-		expected.extend(downloading.flush().expect("flush the decoder"));
-
-		assert_eq!(actual.len(), units.len(), "lost or invented pictures");
-		assert_eq!(actual.len(), expected.len());
-		for (got, want) in actual.iter().zip(&expected) {
-			assert_eq!(got.timestamp, want.timestamp);
-			assert!(got.data == want.data, "picture {} came back wrong", got.timestamp);
-		}
+		assert!(refused.kind == DecodeErrorKind::MissingReference, "{refused:?}");
 	}
 
 	/// With no node named, the decoder opens one that decodes H.264. A named
@@ -2565,7 +2548,7 @@ mod tests {
 			"the DPB held nothing back, so this test proves nothing"
 		);
 
-		let flushed = decoder.flush().expect("flush the decoder");
+		let flushed = decoder.flush_frames().expect("flush the decoder");
 		let mut timestamps: Vec<u64> = streamed
 			.iter()
 			.chain(&flushed)
@@ -2580,7 +2563,7 @@ mod tests {
 
 		// The bumping process marks what it hands out, so a second flush finds
 		// nothing and a caller that flushes twice never sees a picture twice.
-		assert!(decoder.flush().expect("flush an empty decoder").is_empty());
+		assert!(decoder.flush_frames().expect("flush an empty decoder").is_empty());
 	}
 
 	/// A stream coded without reordering comes out as it decodes, from this
@@ -2629,7 +2612,7 @@ mod tests {
 					"{encoder}: access unit {index} was held back"
 				);
 			}
-			assert!(decoder.flush().expect("flush the decoder").is_empty());
+			assert!(decoder.flush_frames().expect("flush the decoder").is_empty());
 		}
 	}
 
@@ -2839,7 +2822,7 @@ mod tests {
 			downloaded.extend(downloading.decode(&unit, step as u64).expect("decode to client memory"));
 		}
 		exported.extend(exporting.flush_exported().expect("flush the exporting decoder"));
-		downloaded.extend(downloading.flush().expect("flush the downloading decoder"));
+		downloaded.extend(downloading.flush_frames().expect("flush the downloading decoder"));
 
 		assert!(!exported.is_empty(), "the decoder produced no pictures");
 		assert_eq!(exported.len(), downloaded.len(), "the two decoders disagreed");
@@ -2901,7 +2884,7 @@ mod tests {
 						}
 					}
 				}
-				decoded.extend(decoder.flush().expect("flush the decoder"));
+				decoded.extend(decoder.flush_frames().expect("flush the decoder"));
 				assert_eq!(decoded.len(), PICTURES, "{codec:?} lost or invented pictures");
 
 				let mut timestamps: Vec<u64> = decoded.iter().map(|picture| picture.timestamp).collect();
@@ -2959,7 +2942,7 @@ mod tests {
 		for (index, unit) in split_access_units(Codec::H264, &stream).iter().enumerate() {
 			decoded.extend(decoder.decode(unit, index as u64).expect("decode an access unit"));
 		}
-		decoded.extend(decoder.flush().expect("flush the decoder"));
+		decoded.extend(decoder.flush_frames().expect("flush the decoder"));
 		assert_eq!(decoded.len(), PICTURES, "lost or invented pictures");
 		for (index, picture) in decoded.iter().enumerate() {
 			assert!(
@@ -2989,7 +2972,7 @@ mod tests {
 		for (index, unit) in split_access_units(Codec::H265, &stream).iter().enumerate() {
 			decoded.extend(decoder.decode(unit, index as u64).expect("decode an access unit"));
 		}
-		decoded.extend(decoder.flush().expect("flush the decoder"));
+		decoded.extend(decoder.flush_frames().expect("flush the decoder"));
 		assert_eq!(decoded.len(), PICTURES);
 		assert!(decoded.iter().all(|picture| (picture.width, picture.height) == size));
 	}
@@ -3018,7 +3001,7 @@ mod tests {
 			for (index, unit) in units.iter().enumerate() {
 				decoded.extend(decoder.decode(unit, index as u64).expect("decode an access unit"));
 			}
-			decoded.extend(decoder.flush().expect("flush the decoder"));
+			decoded.extend(decoder.flush_frames().expect("flush the decoder"));
 
 			let expected: Vec<(u32, u32)> = sizes
 				.iter()
@@ -3089,6 +3072,7 @@ mod tests {
 			let stream = ffmpeg(&command).expect("no ffmpeg that encodes H.264");
 			let mut decoder = Decoder::new(config()).expect("no VA-API H.264 decoder");
 			let refused = decoder.decode(&stream, 0).expect_err("decoded out of scope");
+			assert_eq!(refused.kind, DecodeErrorKind::Unsupported);
 			assert!(format!("{refused:#}").contains("SPS 0: unsupported"), "{refused:#}");
 		}
 	}
@@ -3185,7 +3169,7 @@ mod tests {
 					.expect("decode a picture after the refused PPS"),
 			);
 		}
-		decoded.extend(decoder.flush().expect("flush the decoder"));
+		decoded.extend(decoder.flush_frames().expect("flush the decoder"));
 		assert_eq!(decoded.len(), units.len());
 	}
 

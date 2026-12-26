@@ -18,13 +18,15 @@ fn caps_pictures_started_in_one_access_unit() {
 		Codec,
 	};
 	let stream = data("kodecs-h264/tests/data/bframes_64x64_pattern_30f.h264");
-	let mut input = stream.clone();
-	input.extend_from_slice(&stream);
-	let (display, _mock) = Mock::open(State::default());
+	let (display, mock) = Mock::open(State::default());
 	probe(&display, Codec::H264, None).unwrap();
 	let mut decoder = Decoder::from_display(display, Codec::H264).unwrap();
-	let error = decoder.decode(&input, 0).expect_err("33rd picture must be refused");
-	assert!(format!("{error:#}").contains("more than 32 H.264 pictures"));
+	let error = decoder
+		.submit(&stream, 0)
+		.expect_err("a second picture must be refused");
+	assert_eq!(error.kind, crate::decode::DecodeErrorKind::Limit);
+	assert_eq!(mock.state().syncs, 0);
+	assert!(decoder.flush_frames().unwrap().is_empty());
 }
 
 #[test]
@@ -57,17 +59,15 @@ fn caps_h265_pictures_started_in_one_access_unit() {
 		Codec,
 	};
 	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
-	let mut input = Vec::new();
-	for _ in 0..4 {
-		input.extend_from_slice(&stream);
-	}
-	let (display, _mock) = Mock::open(State::default());
+	let (display, mock) = Mock::open(State::default());
 	probe(&display, Codec::H265, None).unwrap();
 	let mut decoder = Decoder::from_display(display, Codec::H265).unwrap();
 	let error = decoder
-		.decode(&input, 0)
-		.expect_err("33rd H.265 picture must be refused");
-	assert!(format!("{error:#}").contains("more than 32 H.265 pictures"));
+		.submit(&stream, 0)
+		.expect_err("a second H.265 picture must be refused");
+	assert_eq!(error.kind, crate::decode::DecodeErrorKind::Limit);
+	assert_eq!(mock.state().syncs, 0);
+	assert!(decoder.flush_frames().unwrap().is_empty());
 }
 
 #[test]
@@ -77,14 +77,19 @@ fn h265_setup_failure_can_retry_without_stale_state() {
 		mock::{Mock, State},
 		Codec,
 	};
-	let stream = data("kodecs-h265/tests/data/main_64x64_bframes_10f.h265");
+	let (sets, pictures) = h265_pictures();
+	let stream = [sets, pictures[0].clone()].concat();
 	let (display, mock) = Mock::open(State {
 		fail_buffers: true,
 		..State::default()
 	});
 	probe(&display, Codec::H265, None).unwrap();
 	let mut decoder = Decoder::from_display(display, Codec::H265).unwrap();
-	assert!(decoder.decode(&stream, 0).is_err());
+	let error = decoder.submit(&stream, 0).unwrap_err();
+	assert!(matches!(error.kind, crate::decode::DecodeErrorKind::Driver(_)));
+	assert!(anyhow::Error::from(error)
+		.chain()
+		.any(|cause| cause.is::<crate::VaError>()));
 	mock.state().fail_buffers = false;
 	decoder
 		.decode(&stream, 1)
@@ -94,19 +99,24 @@ fn h265_setup_failure_can_retry_without_stale_state() {
 /// A decoder on the fake driver, and the fake.
 fn mocked(codec: crate::Codec) -> (crate::decode::Decoder, std::sync::Arc<crate::mock::Mock>) {
 	let (display, mock) = crate::mock::Mock::open(crate::mock::State::default());
-	(crate::decode::Decoder::from_display(display, codec).unwrap(), mock)
+	let mut decoder = crate::decode::Decoder::from_display(display, codec).unwrap();
+	decoder.depth = 3.try_into().unwrap();
+	(decoder, mock)
 }
 
 /// Decodes `unit`, which must fail for `reason`, and checks its picture is never output.
 fn refused(decoder: &mut crate::decode::Decoder, unit: &[u8], timestamp: u64, reason: &str) {
-	let failed = decoder.decode(unit, timestamp).expect_err(reason);
-	assert!(format!("{:#}", failed.error).contains(reason), "{:#}", failed.error);
-	assert!(failed.frames.iter().all(|frame| frame.timestamp != timestamp));
+	let failed = decoder.submit(unit, timestamp).expect_err(reason);
+	assert!(format!("{failed:#}").contains(reason), "{failed:#}");
+	assert_eq!(failed.kind, crate::decode::DecodeErrorKind::MissingReference);
+	while let Some(frame) = decoder.receive(&mut Vec::new()).unwrap() {
+		assert_ne!(frame.timestamp, timestamp);
+	}
 }
 
 /// The timestamps of the pictures left in `decoder`.
 fn flushed(decoder: &mut crate::decode::Decoder) -> Vec<u64> {
-	let frames = decoder.flush().expect("the fake downloads");
+	let frames = decoder.flush_frames().expect("the fake downloads");
 	frames.iter().map(|frame| frame.timestamp).collect()
 }
 
@@ -217,7 +227,7 @@ fn a_repeated_h264_frame_num_is_a_gap() {
 	take(decoder.decode(&stream.inter(P, 1), 2).unwrap());
 	refused(&mut decoder, &stream.inter(P, 1), 3, "invalid frame_num 1");
 	take(decoder.decode(&stream.inter(P, 2), 4).unwrap());
-	take(decoder.flush().unwrap());
+	take(decoder.flush_frames().unwrap());
 	assert_eq!(timestamps, [0, 2, 4]);
 
 	// Where they are, the invented frames evict every real one.
@@ -314,7 +324,9 @@ fn h265_level_8_5_is_refused_before_allocating() {
 	decoder
 		.submit(&unbounded, 0)
 		.expect("the parser takes Level 8.5 for remuxers");
-	refused(&mut decoder, &pictures[0], 0, "Level 8.5");
+	let error = decoder.submit(&pictures[0], 0).unwrap_err();
+	assert_eq!(error.kind, crate::decode::DecodeErrorKind::Limit);
+	assert!(format!("{error:#}").contains("Level 8.5"));
 	assert_eq!(mock.state().peak_live_surfaces, 0);
 	assert_eq!(mock.state().live_contexts(), 0);
 
@@ -388,4 +400,31 @@ fn a_redundant_h264_picture_is_skipped() {
 		.submit(&stream.inter(P, 2), 2)
 		.expect("its successor follows it");
 	assert_eq!(flushed(&mut decoder), [0, 1, 2]);
+}
+
+#[test]
+fn configured_limits_precede_driver_allocations() {
+	use crate::decode::{Bounds, DecodeErrorKind};
+	let avc = Synthetic::new(64, false, LSB).idr();
+	let (sets, pictures) = h265_pictures();
+	let hevc = [sets, pictures[0].clone()].concat();
+	for (codec, unit) in [(crate::Codec::H264, avc), (crate::Codec::H265, hevc)] {
+		for (size, level) in [(Some((63, 64)), None), (Some((64, 63)), None), (None, Some(29))] {
+			let (mut decoder, mock) = mocked(codec);
+			decoder.configure(std::num::NonZeroUsize::MIN, Bounds { size, level });
+			assert_eq!(decoder.submit(&unit, 0).unwrap_err().kind, DecodeErrorKind::Limit);
+			assert_eq!(mock.state().live_contexts(), 0);
+			assert_eq!(mock.state().peak_live_surfaces, 0);
+		}
+		let (mut decoder, _mock) = mocked(codec);
+		decoder.configure(
+			std::num::NonZeroUsize::MIN,
+			Bounds {
+				size: Some((64, 64)),
+				level: Some(30),
+			},
+		);
+		decoder.submit(&unit, 1).unwrap();
+		assert_eq!(flushed(&mut decoder), [1]);
+	}
 }

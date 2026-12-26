@@ -6,7 +6,7 @@ mod bounds;
 fn a_plane_copies_without_its_padding() {
 	// Two rows of three bytes at offset 1, with a pitch of four.
 	let src = [0, 1, 2, 3, 0, 4, 5, 6];
-	let mut dst = [0; 6];
+	let mut dst = Vec::with_capacity(6);
 	copy_plane(&mut dst, &src, 1, 4, 3, 2).expect("the plane holds both rows");
 	assert_eq!(dst, [1, 2, 3, 4, 5, 6]);
 }
@@ -15,7 +15,7 @@ fn a_plane_copies_without_its_padding() {
 #[test]
 fn a_plane_past_usize_is_refused() {
 	let src = [0; 64];
-	let mut dst = [0; 8];
+	let mut dst = Vec::with_capacity(8);
 	for (offset, pitch) in [(usize::MAX, 4), (0, usize::MAX), (usize::MAX - 4, 2)] {
 		copy_plane(&mut dst, &src, offset, pitch, 2, 4).expect_err("an overflowing plane must be refused");
 	}
@@ -24,16 +24,15 @@ fn a_plane_past_usize_is_refused() {
 #[test]
 fn a_plane_larger_than_its_destination_is_refused() {
 	let src = [0; 64];
-	let mut dst = [0; 7];
+	let mut dst = Vec::with_capacity(7);
 	copy_plane(&mut dst, &src, 0, 4, 2, 4).expect_err("eight bytes do not fit seven");
 }
 
-/// An access unit that bumps a picture out of the DPB and then fails hands that picture back
-/// with its error, from both entry points, instead of queueing a surface for the next call.
+/// An error must preserve pictures that came due before the bad parameter set.
 #[test]
 fn a_failed_access_unit_returns_the_pictures_due() {
 	use crate::codec::Codec;
-	use crate::decode::{probe, DecodeExportedError, Decoder};
+	use crate::decode::{probe, DecodeErrorKind, Decoder};
 	use crate::mock::{Mock, State};
 
 	let path = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
@@ -48,26 +47,17 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 	probe(&display, Codec::H265, None).expect("the fake decodes H.265");
 	let mut decoder = Decoder::from_display(display, Codec::H265).unwrap();
 
-	let failed = decoder.decode(&unit, 0).expect_err("a truncated SPS decodes");
-	let timestamps: Vec<_> = failed.frames.iter().map(|frame| frame.timestamp).collect();
-	assert_eq!(timestamps, [0]);
+	let failed = decoder.submit(&unit, 0).expect_err("a truncated SPS decodes");
+	assert_eq!(failed.kind, DecodeErrorKind::Malformed);
 	let alternate = format!("{failed:#}");
 	assert!(alternate.starts_with("decode the stream: "), "{alternate}");
-	// Through `?`, the cause stays reachable in the chain and prints once.
 	let error = anyhow::Error::from(failed);
 	assert_eq!(format!("{error:#}"), alternate);
-	assert_eq!(error.to_string(), "decode the stream");
-	assert!(error.chain().count() > 1, "the cause is missing from {error:#}");
-
-	let failed = match decoder.decode_exported(&unit, 1) {
-		Err(DecodeExportedError::Decode(failed)) => failed,
-		other => panic!("a truncated SPS is a decode failure: {other:?}"),
-	};
-	let timestamps: Vec<_> = failed.frames.iter().map(|frame| frame.timestamp).collect();
-	assert_eq!(timestamps, [1]);
-	drop(failed);
-
-	assert!(decoder.flush().expect("the fake downloads").is_empty());
+	assert!(error.chain().any(|cause| cause.is::<kodecs_h265::Error>()));
+	assert_eq!(decoder.receive(&mut Vec::new()).unwrap().unwrap().timestamp, 0);
+	decoder.submit(&unit, 1).expect_err("bad SPS");
+	assert_eq!(decoder.receive_exported().unwrap().unwrap().timestamp, 1);
+	assert!(decoder.flush_frames().unwrap().is_empty());
 	drop(decoder);
 	assert!(mock.state().terminated(), "the display outlived the decoder");
 }
@@ -128,6 +118,7 @@ fn av1_decode_is_refused_before_opening_a_device() {
 	let open = super::Decoder::new(super::Config {
 		codec: Codec::Av1,
 		device: Some("/dev/null".into()),
+		..super::Config::new()
 	})
 	.err()
 	.expect("AV1 is encode-only");
@@ -330,7 +321,7 @@ fn decode_gap(mut decoder: super::Decoder) -> Vec<super::Frame> {
 				.unwrap_or_else(|err| panic!("picture {index}: {err:#}")),
 		);
 	}
-	frames.extend(decoder.flush().expect("flush the decoder"));
+	frames.extend(decoder.flush_frames().expect("flush the decoder"));
 	let timestamps: Vec<_> = frames.iter().map(|frame| frame.timestamp).collect();
 	assert_eq!(timestamps, [0, 1, 2, 3, 4]);
 	frames
@@ -393,7 +384,7 @@ fn an_access_unit_without_a_start_code_is_an_error() {
 		let (display, _mock) = Mock::open(State::default());
 		let mut decoder = super::Decoder::from_display(display, codec).unwrap();
 		let failed = decoder.decode(&unit, 0).expect_err("length-prefixed input decodes");
-		assert!(failed.error.to_string().contains("start code"), "{failed:#}");
+		assert!(format!("{failed:#}").contains("start code"), "{failed:#}");
 		decoder
 			.decode_exported(&unit, 1)
 			.expect_err("length-prefixed input decodes");
@@ -401,55 +392,60 @@ fn an_access_unit_without_a_start_code_is_an_error() {
 	}
 }
 
-/// A picture that does not download is the only one lost: the others of the call come back with the
-/// error, from a decode and from a flush, and nothing stays queued behind it.
+/// Both receive paths report sync failure at consumption and leave the next picture available.
 #[test]
 fn a_failed_download_loses_only_its_picture() {
-	use super::export;
-	use crate::codec::Codec;
+	use super::DecodeErrorKind;
 	use crate::mock::{Mock, State};
-
-	let units = gap_before_a_non_reference();
-	let timestamps = |frames: &[super::Frame]| frames.iter().map(|frame| frame.timestamp).collect::<Vec<_>>();
-	// Decodes three pictures without taking them, the second of which will not sync.
-	let queued = || {
+	for export in [false, true] {
 		let (display, mock) = Mock::open(State::default());
-		let mut decoder = super::Decoder::from_display(display, Codec::H264).unwrap();
-		for (index, (unit, _)) in units[..3].iter().enumerate() {
+		let mut decoder = super::Decoder::from_display(display, crate::Codec::H264).unwrap();
+		decoder.depth = 3.try_into().unwrap();
+		for (index, (unit, _)) in gap_before_a_non_reference()[..3].iter().enumerate() {
 			decoder.submit(unit, index as u64).unwrap();
 		}
-		decoder.reset();
-		let handles: Vec<_> = decoder.ready().clone();
-		assert_eq!(handles.len(), 3);
-		mock.state().undecodable = vec![export(&handles[1]).expect("export").surface_id()];
-		(decoder, mock)
-	};
+		decoder.flush();
+		assert_eq!(decoder.ready().len(), 3);
+		mock.state().undecodable = vec![decoder.ready()[1].surface.id()];
+		let mut out = Vec::new();
+		assert_eq!(decoder.receive(&mut out).unwrap().unwrap().timestamp, 0);
+		let error = if export {
+			decoder.receive_exported().unwrap_err()
+		} else {
+			decoder.receive(&mut out).unwrap_err()
+		};
+		assert!(
+			matches!(error.kind, DecodeErrorKind::Driver(status) if status.va_status() as u32 == crate::VA_STATUS_ERROR_DECODING_ERROR)
+		);
+		assert_eq!(decoder.receive(&mut out).unwrap().unwrap().timestamp, 2);
+		assert!(decoder.receive_exported().unwrap().is_none());
+	}
+}
 
-	let (mut decoder, _mock) = queued();
-	let failed = decoder.flush().expect_err("the second picture downloads");
-	assert_eq!(timestamps(&failed.frames), [0, 2]);
-	assert!(format!("{failed:#}").contains("timestamp 1"), "{failed:#}");
-	assert!(decoder.flush().expect("nothing is left queued").is_empty());
-
-	let (mut decoder, _mock) = queued();
-	let failed = decoder
-		.decode(&units[0].0, 3)
-		.expect_err("the second picture downloads");
-	assert_eq!(timestamps(&failed.frames), [0, 2, 3]);
-	assert!(
-		decoder.decode(&units[1].0, 4).is_ok(),
-		"a lost picture blocks later ones"
+/// A failed export keeps the synced picture for download and keeps backpressure.
+#[test]
+fn export_failure_keeps_the_picture_for_download() {
+	use crate::mock::{Mock, State};
+	let (display, mock) = Mock::open(State {
+		fail_export: true,
+		..State::default()
+	});
+	let mut decoder = super::Decoder::from_display(display, crate::Codec::H264).unwrap();
+	let unit = Synthetic::new(64, false, kodecs_h264::PicOrderCnt::Decode).idr();
+	decoder.submit(&unit, 0).unwrap();
+	assert_eq!(
+		decoder.receive_exported().unwrap_err().kind,
+		super::DecodeErrorKind::Surface
 	);
-
-	// An access unit that fails as well names both failures.
-	let (mut decoder, _mock) = queued();
-	let failed = decoder.decode(b"no start code", 3).expect_err("no picture in it");
-	assert_eq!(timestamps(&failed.frames), [0, 2]);
-	let message = format!("{failed:#}");
-	assert!(
-		message.contains("timestamp 1") && message.contains("start code"),
-		"{message}"
+	assert_eq!(
+		decoder.submit(&unit, 1).unwrap_err().kind,
+		super::DecodeErrorKind::QueueFull
 	);
+	assert_eq!(decoder.receive(&mut Vec::new()).unwrap().unwrap().timestamp, 0);
+	assert_eq!(mock.state().syncs, 1);
+	decoder.submit(&unit, 1).unwrap();
+	drop(decoder);
+	assert_eq!(mock.state().syncs, 2);
 }
 
 /// The frame lends its descriptors, so the surface they name stays out of the pool until it drops.
@@ -652,4 +648,41 @@ fn downloads_share_one_mapping_at_a_time() {
 		assert_eq!(second.timestamp, 42);
 		assert_eq!(first.join().unwrap().data, second.data);
 	});
+}
+
+#[test]
+fn async_readback_pools_the_copy_and_syncs_once() {
+	use crate::mock::{Mock, State};
+	let (display, mock) = Mock::open(State {
+		fail_derive: true,
+		..State::default()
+	});
+	let mut decoder = super::Decoder::from_display(display, crate::Codec::H264).unwrap();
+	decoder.depth = 3.try_into().unwrap();
+	let stream = Synthetic::new(64, false, kodecs_h264::PicOrderCnt::Decode);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	for index in 1..3 {
+		decoder
+			.submit(&stream.inter(kodecs_h264::SliceType::P, index), u64::from(index))
+			.unwrap();
+	}
+	let mut out = vec![1; 64 * 64 * 3 / 2];
+	let addr = out.as_ptr();
+	mock.state().busy = true;
+	assert!(decoder.try_receive(&mut out).unwrap().is_none());
+	assert_eq!(out[0], 1);
+	assert_eq!(mock.state().syncs, 0);
+	mock.state().busy = false;
+	assert_eq!(decoder.try_receive(&mut out).unwrap().unwrap().timestamp, 0);
+	assert_eq!(decoder.receive(&mut out).unwrap().unwrap().timestamp, 1);
+	assert_eq!(addr, out.as_ptr());
+	assert_eq!(out, vec![0; 64 * 64 * 3 / 2]);
+	let export = decoder.receive_exported().unwrap().unwrap();
+	assert_eq!(export.timestamp, 2);
+	drop(decoder);
+	assert_eq!(export.download().unwrap().data, out);
+	assert_eq!(mock.state().syncs, 3);
+	assert_eq!(mock.state().created_images, 1);
+	drop(export);
+	assert!(mock.state().terminated());
 }

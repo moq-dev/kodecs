@@ -17,7 +17,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use crate::codec::Codec;
-use crate::decode::{probe, DecodeExportedError, Decoder, ExportedFrame, Frame};
+use crate::decode::{probe, Decoder, ExportedFrame};
 use crate::mock::{Mock, State};
 
 /// One fuzz target body: it returns whether any picture came out.
@@ -118,28 +118,15 @@ fn run(codec: Codec, data: &[u8]) -> Option<usize> {
 	for (index, unit) in units.iter().enumerate() {
 		let timestamp = index as u64;
 		mock.state().held = sink.held.iter().map(ExportedFrame::surface_id).collect();
-		// A stream error drops the unit but still hands back the pictures already due; the fake
-		// never fails a download or an export.
-		match mode.output {
-			Output::Derive | Output::Copy => {
-				let frames = decoder.decode(unit, timestamp).unwrap_or_else(|err| err.frames);
-				frames.iter().for_each(|frame| sink.frame(frame, timestamp));
-			}
-			Output::Export | Output::ExportDownload => {
-				let frames = match decoder.decode_exported(unit, timestamp) {
-					Ok(frames) => frames,
-					Err(DecodeExportedError::Decode(err)) => err.frames,
-					Err(DecodeExportedError::Export(err)) => panic!("the fake exports every picture: {err}"),
-				};
-				sink.exported(frames, timestamp);
-			}
-		}
+		// A malformed unit can still bump an earlier picture.
+		let _ = decoder.submit(unit, timestamp);
+		sink.drain(&mut decoder, timestamp);
 		// Every call empties the queue, failed ones included, so what is left is the DPB, the
 		// pool's free surfaces, each at most a picture over the DPB, and what the caller holds.
 		let live = mock.state().live_surfaces();
 		let peak = mock.state().peak_live_surfaces;
 		assert!(
-			peak <= crate::decode::MAX_PICTURES_PER_CALL + 2 * (MAX_DPB_FRAMES + 1) + sink.held.len(),
+			peak <= 1 + 2 * (MAX_DPB_FRAMES + 1) + sink.held.len(),
 			"{peak} peak surfaces alive with {} held",
 			sink.held.len()
 		);
@@ -153,20 +140,12 @@ fn run(codec: Codec, data: &[u8]) -> Option<usize> {
 	// The tail, which a second flush finds already gone.
 	let timestamp = units.len() as u64;
 	mock.state().held = sink.held.iter().map(ExportedFrame::surface_id).collect();
-	match mode.output {
-		Output::Derive | Output::Copy => {
-			let frames = decoder.flush().expect("the fake downloads every picture");
-			frames.iter().for_each(|frame| sink.frame(frame, timestamp));
-			let again = decoder.flush().expect("the fake downloads every picture");
-			assert!(again.is_empty(), "a second flush returned {} pictures", again.len());
-		}
-		Output::Export | Output::ExportDownload => {
-			let frames = decoder.flush_exported().expect("the fake exports every picture");
-			sink.exported(frames, timestamp);
-			let again = decoder.flush_exported().expect("the fake exports every picture");
-			assert!(again.is_empty(), "a second flush returned {} pictures", again.len());
-		}
-	}
+	decoder.flush();
+	sink.drain(&mut decoder, timestamp);
+	let pictures = sink.pictures;
+	decoder.flush();
+	sink.drain(&mut decoder, timestamp);
+	assert_eq!(sink.pictures, pictures, "a second flush repeated pictures");
 
 	drop(decoder);
 	drop(sink.held);
@@ -195,30 +174,24 @@ impl Sink {
 			picture <= timestamp,
 			"a picture from unit {picture} came out of unit {timestamp}"
 		);
-		// A unit of a split stream starts at most one picture, so each comes out once.
-		if self.mode.split != Split::Whole {
-			assert!(
-				self.timestamps.insert(picture),
-				"the picture of unit {picture} came out twice"
-			);
-		}
+		assert!(
+			self.timestamps.insert(picture),
+			"the picture of unit {picture} came out twice"
+		);
 		self.pictures += 1;
 	}
 
-	/// Checks a downloaded picture.
-	fn frame(&mut self, frame: &Frame, timestamp: u64) {
-		self.picture((frame.width, frame.height), frame.timestamp, timestamp);
-		let (width, height) = (frame.width as usize, frame.height as usize);
-		assert_eq!(
-			frame.data.len(),
-			width * height + width * (height / 2),
-			"a {width}x{height} NV12 picture"
-		);
-	}
-
-	/// Checks exported pictures, downloading each if the mode says to, and holds on to them.
-	fn exported(&mut self, frames: Vec<ExportedFrame>, timestamp: u64) {
-		for frame in frames {
+	fn drain(&mut self, decoder: &mut Decoder, timestamp: u64) {
+		if matches!(self.mode.output, Output::Derive | Output::Copy) {
+			let mut pixels = Vec::new();
+			while let Some(frame) = decoder.receive(&mut pixels).expect("the fake downloads every picture") {
+				self.picture((frame.width, frame.height), frame.timestamp, timestamp);
+				let (width, height) = (frame.width as usize, frame.height as usize);
+				assert_eq!(pixels.len(), width * height + width * (height / 2));
+			}
+			return;
+		}
+		while let Some(frame) = decoder.receive_exported().expect("the fake exports every picture") {
 			self.picture((frame.width, frame.height), frame.timestamp, timestamp);
 			let descriptor = &frame.descriptor;
 			assert!(

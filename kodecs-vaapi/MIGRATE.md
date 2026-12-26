@@ -1,5 +1,60 @@
 # Migrating kodecs-vaapi
 
+## kodecs-vaapi 0.7 -> 0.8
+
+Both codecs now separate submission from output. Start with
+`encode::Config::new(codec, width, height, framerate, bitrate, gop)` and
+`decode::Config::new()`. Both default to one frame of queueing. Set
+`queue_depth` to a `NonZeroUsize` from 1 through 8 to trade latency and memory
+for throughput. Before submitting when `is_full()` is true, receive output.
+`try_receive` also returns `Ok(None)` while the oldest output is busy.
+
+Replace `encode_nv12` with `submit_nv12` and `receive`. The encoder **appends**
+one access unit per successful receipt. To reuse a vector for single frames,
+clear it before each receive. At depth one the loop can be as simple as
+
+```rust,no_run
+# fn encode(encoder: &mut kodecs_vaapi::encode::Encoder, frames: &[Vec<u8>]) -> anyhow::Result<()> {
+let mut bytes = Vec::new();
+for nv12 in frames {
+    encoder.submit_nv12(nv12, false)?;
+    bytes.clear();
+    let encoded = encoder.receive(&mut bytes)?.unwrap();
+    println!("{} bytes, keyframe {}", bytes.len(), encoded.keyframe);
+}
+# Ok(())
+# }
+```
+
+For DMA-BUF input pass an `Arc<DmaBuf>` to `submit_dmabuf`. Each encoder
+returns its share in `Encoded::input`. Keep the producer lease and a share
+until all readers finish, including on errors. Use `Arc::try_unwrap` on
+the last share before recycling. The producer must finish writing before
+submission and leave the pixels unchanged until the last reader finishes.
+
+`Encoder::flush()?` waits for pending work. Drain the queued outputs with
+`receive` until `None`. At depth one a failed P picture leaves the previous
+reference usable and a failed IDR forces another IDR. At greater depths a
+receive or flush failure discards the entire pending queue, releases its
+input shares and forces a new IDR.
+
+`decode::Config` is non-exhaustive. Set `codec` and `device` after construction.
+Optional `max_size` limits coded dimensions including padding. `max_level`
+uses the stream's level identifier (51 for H.264 level 5.1, 153 for H.265).
+Split Annex-B input into access units before calling `Decoder::submit`.
+A second coded picture in one unit returns `DecodeErrorKind::Limit`.
+
+Replace `decode` and `decode_exported` with `submit`, then `receive` or
+`receive_exported` in display order. The decoder **replaces** the vector
+with packed NV12 and returns `Decoded` metadata. One submission can release
+several reordered pictures. Call `decoder.flush()` to release the reorder
+tail, then receive until `None`. Resume at a random access point.
+
+Match `DecodeError::kind` and inspect `std::error::Error::source` for details.
+Earlier output remains queued after a submission error. An export failure
+with kind `Surface` leaves the picture available for CPU download through
+`receive`. A failed sync or download loses that picture.
+
 ## kodecs-vaapi 0.6 -> 0.7
 
 `ExportedFrame::descriptor` is private, since moving it out let the decoder

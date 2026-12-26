@@ -1,7 +1,8 @@
-use super::{coded_size, quantizers, Codec, Encoded, Encoder};
+use super::{coded_size, quantizers, Codec, Encoder};
 use crate::dmabuf::{DmaBuf, Plane};
 use crate::mock::{Mock, Segment, State};
 use crate::testing::encode_config;
+use crate::testing::Unit as Encoded;
 use crate::{Color, Error, VAEntrypoint, VA_FOURCC_NV12};
 
 #[test]
@@ -213,4 +214,178 @@ fn an_unnamed_format_is_refused() {
 	let refused = encoder.encode_dmabuf(buffer, false);
 	assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
 	assert!(mock.state().imports.is_empty());
+}
+
+fn ring(depth: usize) -> (Encoder, std::sync::Arc<Mock>) {
+	let (display, mock) = Mock::open(State {
+		coded: vec![Segment::new(0, &[1]), Segment::new(0, &[2, 3])],
+		..State::default()
+	});
+	let mut config = encode_config(64, 64, 2_000_000, 30);
+	config.queue_depth = depth.try_into().unwrap();
+	(Encoder::from_display(config, (24, 51), display).unwrap(), mock)
+}
+
+#[test]
+fn submission_polling_and_flush_reuse_each_slot() {
+	let (mut encoder, mock) = ring(3);
+	let mut out = vec![9];
+	let picture = vec![128; 64 * 64 * 3 / 2];
+	for batch in 0..2 {
+		for forced in [false, true, false] {
+			encoder.submit_nv12(&picture, forced).unwrap();
+		}
+		assert!(encoder.is_full());
+		assert!(encoder.submit_nv12(&picture, true).is_err());
+		mock.state().busy = true;
+		assert!(encoder.try_receive(&mut out).unwrap().is_none());
+		assert_eq!(out, [9]);
+		assert_eq!(mock.state().syncs, batch * 3);
+		mock.state().busy = false;
+		assert_eq!(encoder.try_receive(&mut out).unwrap().unwrap().keyframe, batch == 0);
+		encoder.flush().unwrap();
+		encoder.flush().unwrap();
+		assert!(encoder.receive(&mut out).unwrap().unwrap().keyframe);
+		assert!(!encoder.receive(&mut out).unwrap().unwrap().keyframe);
+		assert!(encoder.receive(&mut out).unwrap().is_none());
+		assert_eq!(out, [9, 1, 2, 3, 1, 2, 3, 1, 2, 3]);
+		assert_eq!(mock.state().created_images, 3);
+		assert_eq!(mock.state().syncs, (batch + 1) * 3);
+		out.truncate(1);
+	}
+}
+
+#[test]
+fn shared_input_returns_after_both_encoders_finish() {
+	use std::sync::Arc;
+	let (mut a, _) = ring(1);
+	let (mut b, mock) = ring(1);
+	let buffer = Arc::new(dmabuf(64));
+	a.submit_dmabuf(buffer.clone(), false).unwrap();
+	b.submit_dmabuf(buffer, false).unwrap();
+	let mut out = Vec::new();
+	let returned = a.receive(&mut out).unwrap().unwrap().input.unwrap();
+	let returned = Arc::try_unwrap(returned).expect_err("the second encoder still reads it");
+	drop(b);
+	assert_eq!(mock.state().syncs, 1);
+	Arc::try_unwrap(returned).expect("drop releases the last share after syncing");
+}
+
+#[test]
+fn overflow_drops_dependents_and_releases_every_input() {
+	use std::sync::Arc;
+	for (depth, forced) in [(1, false), (1, true), (3, false), (3, true)] {
+		let (mut encoder, mock) = ring(depth);
+		let mut out = Vec::new();
+		encoder.submit_dmabuf(Arc::new(dmabuf(64)), false).unwrap();
+		assert!(encoder.receive(&mut out).unwrap().unwrap().keyframe);
+		let buffers: Vec<_> = (0..depth).map(|_| Arc::new(dmabuf(64))).collect();
+		for (i, buffer) in buffers.iter().enumerate() {
+			encoder.submit_dmabuf(buffer.clone(), forced && i == 0).unwrap();
+		}
+		mock.state().coded[1].status = crate::bindings::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK;
+		encoder.receive(&mut out).unwrap_err();
+		assert_eq!(out, [1, 2, 3], "the failed picture appended a prefix");
+		assert!(encoder.receive(&mut out).unwrap().is_none());
+		assert_eq!(mock.state().syncs, 1 + depth);
+		for buffer in buffers {
+			Arc::try_unwrap(buffer).expect("failed queue still holds input");
+		}
+		mock.state().coded[1].status = 0;
+		encoder.submit_dmabuf(Arc::new(dmabuf(64)), false).unwrap();
+		assert_eq!(
+			encoder.receive(&mut out).unwrap().unwrap().keyframe,
+			forced || depth > 1
+		);
+	}
+}
+
+#[test]
+fn default_and_excessive_depth() {
+	let mut config = super::Config::new(
+		Codec::H264,
+		64,
+		64,
+		30,
+		2_000_000.try_into().unwrap(),
+		30.try_into().unwrap(),
+	);
+	assert_eq!(config.queue_depth.get(), 1);
+	config.queue_depth = 9.try_into().unwrap();
+	assert!(Encoder::new(config).err().unwrap().to_string().contains("queue depth"));
+}
+
+/// Cross-check actual coded references and repeated slot wraparound against software.
+#[test]
+#[ignore = "requires a VA-API render node and FFmpeg"]
+fn three_in_flight_round_trip_in_order() {
+	use crate::testing::{device, ffmpeg_decode, nv12_frame};
+	let (width, height) = (640, 512);
+	for codec in super::tests::codecs_with_av1() {
+		let mut config = encode_config(width, height, 4_000_000, 30);
+		config.device = Some(device());
+		config.codec = codec;
+		config.queue_depth = 3.try_into().unwrap();
+		let mut encoder = Encoder::new(config).unwrap();
+		let mut stream = Vec::new();
+		let frames: Vec<_> = (0..10).map(|i| nv12_frame(width, height, i)).collect();
+		let mut received = 0;
+		let mut units = Vec::new();
+		let mut take = |encoder: &mut Encoder| {
+			let start = stream.len();
+			let packet = encoder.receive(&mut stream).unwrap().unwrap();
+			assert_eq!(packet.keyframe, matches!(received, 0 | 4 | 5));
+			units.push(stream[start..].to_vec());
+			received += 1;
+		};
+		for (i, frame) in frames.iter().enumerate() {
+			encoder.submit_nv12(frame, matches!(i, 4 | 5)).unwrap();
+			if encoder.is_full() {
+				take(&mut encoder);
+			}
+		}
+		encoder.flush().unwrap();
+		take(&mut encoder);
+		take(&mut encoder);
+		assert!(encoder.receive(&mut stream).unwrap().is_none());
+		let reference = ffmpeg_decode(codec, &stream);
+		let size = frames[0].len();
+		assert_eq!(reference.len(), frames.len() * size);
+		for (frame, actual) in frames.iter().zip(reference.chunks_exact(size)) {
+			assert!(
+				super::tests::luma_psnr(frame, actual, width, height) > 35.0,
+				"{codec:?} prediction drift"
+			);
+		}
+		if codec == Codec::Av1 {
+			continue;
+		}
+		let mut config = crate::decode::Config::new();
+		config.device = Some(device());
+		config.codec = codec;
+		config.queue_depth = 3.try_into().unwrap();
+		let mut decoder = crate::decode::Decoder::new(config).unwrap();
+		let mut out = Vec::new();
+		let mut index = 0;
+		let mut check = |decoder: &mut crate::decode::Decoder| {
+			let frame = decoder.receive(&mut out).unwrap().unwrap();
+			assert_eq!(frame.timestamp, index as u64);
+			assert!(
+				out == reference[index * size..(index + 1) * size],
+				"{codec:?} picture {index}"
+			);
+			index += 1;
+		};
+		for (step, unit) in units.iter().enumerate() {
+			decoder.submit(unit, step as u64).unwrap();
+			if decoder.is_full() {
+				check(&mut decoder);
+			}
+		}
+		decoder.flush();
+		check(&mut decoder);
+		check(&mut decoder);
+		assert_eq!(index, frames.len());
+		assert!(decoder.receive(&mut out).unwrap().is_none());
+	}
 }

@@ -261,7 +261,9 @@ pub const VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE: u32 = 16;
 pub const VA_PICTURE_HEVC_RPS_ST_CURR_AFTER: u32 = 32;
 #[doc = " \\brief RefPicSetLtCurr of HEVC spec variable\n Number of ReferenceFrames[] entries with this bit set equals\n NumPocLtCurr."]
 pub const VA_PICTURE_HEVC_RPS_LT_CURR: u32 = 64;
+#[doc = " \\brief Chroma samples are not co-sited vertically with the luma samples."]
 pub const VA_CHROMA_SITING_VERTICAL_CENTER: u32 = 2;
+#[doc = " \\brief Chroma samples are co-sited horizontally on the left with the luma samples."]
 pub const VA_CHROMA_SITING_HORIZONTAL_LEFT: u32 = 4;
 pub const VA_SOURCE_RANGE_REDUCED: u32 = 1;
 pub const VA_SOURCE_RANGE_FULL: u32 = 2;
@@ -2432,6 +2434,13 @@ impl Default for _VACodedBufferSegment {
 }
 #[doc = " \\brief Coded buffer segment.\n\n #VACodedBufferSegment is an element of a linked list describing\n some information on the coded buffer. The coded buffer segment\n could contain either a single NAL unit, or more than one NAL unit.\n It is recommended (but not required) to return a single NAL unit\n in a coded buffer segment, and the implementation should set the\n VA_CODED_BUF_STATUS_SINGLE_NALU status flag if that is the case."]
 pub type VACodedBufferSegment = _VACodedBufferSegment;
+pub mod VASurfaceStatus {
+	pub type Type = ::std::os::raw::c_uint;
+	pub const VASurfaceRendering: Type = 1;
+	pub const VASurfaceDisplaying: Type = 2;
+	pub const VASurfaceReady: Type = 4;
+	pub const VASurfaceSkipped: Type = 8;
+}
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct _VAImageFormat {
@@ -14547,6 +14556,11 @@ pub struct Va {
 	) -> VAStatus,
 	pub vaEndPicture: unsafe extern "C" fn(dpy: VADisplay, context: VAContextID) -> VAStatus,
 	pub vaSyncSurface: unsafe extern "C" fn(dpy: VADisplay, render_target: VASurfaceID) -> VAStatus,
+	pub vaQuerySurfaceStatus: unsafe extern "C" fn(
+		dpy: VADisplay,
+		render_target: VASurfaceID,
+		status: *mut VASurfaceStatus::Type,
+	) -> VAStatus,
 	pub vaMaxNumImageFormats: unsafe extern "C" fn(dpy: VADisplay) -> ::std::os::raw::c_int,
 	pub vaQueryImageFormats: unsafe extern "C" fn(
 		dpy: VADisplay,
@@ -14624,6 +14638,7 @@ impl Va {
 		let vaRenderPicture = __library.get(b"vaRenderPicture\0").map(|sym| *sym)?;
 		let vaEndPicture = __library.get(b"vaEndPicture\0").map(|sym| *sym)?;
 		let vaSyncSurface = __library.get(b"vaSyncSurface\0").map(|sym| *sym)?;
+		let vaQuerySurfaceStatus = __library.get(b"vaQuerySurfaceStatus\0").map(|sym| *sym)?;
 		let vaMaxNumImageFormats = __library.get(b"vaMaxNumImageFormats\0").map(|sym| *sym)?;
 		let vaQueryImageFormats = __library.get(b"vaQueryImageFormats\0").map(|sym| *sym)?;
 		let vaCreateImage = __library.get(b"vaCreateImage\0").map(|sym| *sym)?;
@@ -14659,6 +14674,7 @@ impl Va {
 			vaRenderPicture,
 			vaEndPicture,
 			vaSyncSurface,
+			vaQuerySurfaceStatus,
 			vaMaxNumImageFormats,
 			vaQueryImageFormats,
 			vaCreateImage,
@@ -14875,6 +14891,15 @@ impl Va {
 	#[doc = " This function blocks until all pending operations on the render target\n have been completed.  Upon return it is safe to use the render target for a\n different picture."]
 	pub unsafe fn vaSyncSurface(&self, dpy: VADisplay, render_target: VASurfaceID) -> VAStatus {
 		(self.vaSyncSurface)(dpy, render_target)
+	}
+	#[doc = " Find out any pending ops on the render target"]
+	pub unsafe fn vaQuerySurfaceStatus(
+		&self,
+		dpy: VADisplay,
+		render_target: VASurfaceID,
+		status: *mut VASurfaceStatus::Type,
+	) -> VAStatus {
+		(self.vaQuerySurfaceStatus)(dpy, render_target, status)
 	}
 	#[doc = " Get maximum number of image formats supported by the implementation"]
 	pub unsafe fn vaMaxNumImageFormats(&self, dpy: VADisplay) -> ::std::os::raw::c_int {
