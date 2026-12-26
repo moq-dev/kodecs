@@ -464,3 +464,95 @@ fn an_ended_encoder_lets_the_process_exit() {
 	encoder.end(failure, &input);
 	assert!(matches!(encoder.encode(&input, Force::None), Err(Error::Ended { .. })));
 }
+
+/// Open a session on the current driver.
+fn session(device: &Arc<Mock>) -> Session {
+	Session::open(&API, device.shared()).unwrap()
+}
+
+/// Take the sessions destroyed since the last time, in order.
+fn destroyed() -> Vec<usize> {
+	driver(|driver| mem::take(&mut driver.destroyed))
+}
+
+/// The driver crashes if the first session goes before the others, so it goes last, whichever were
+/// opened or dropped in between.
+#[test]
+fn a_starter_dropped_first_is_destroyed_last() {
+	let device = Mock::new();
+	let (first, second) = (session(&device), session(&device));
+	let [a, b] = [&first, &second].map(|session| session.raw().addr());
+	drop(first);
+	assert_eq!(destroyed(), []);
+
+	let third = session(&device);
+	let c = third.raw().addr();
+	drop(second);
+	assert_eq!(destroyed(), [b]);
+	// The device outlives the parked session: held here, by `third`, and by it.
+	assert_eq!(Arc::strong_count(&device), 3);
+
+	drop(third);
+	assert_eq!(destroyed(), [c, a]);
+	assert_eq!(Arc::strong_count(&device), 1);
+}
+
+#[test]
+fn a_starter_dropped_last_is_destroyed_at_once() {
+	let device = Mock::new();
+	let (first, second) = (session(&device), session(&device));
+	let [a, b] = [&first, &second].map(|session| session.raw().addr());
+	drop(second);
+	assert_eq!(destroyed(), [b]);
+	drop(first);
+	assert_eq!(destroyed(), [a]);
+}
+
+/// Once every session is gone, the next one opened is a starter again.
+#[test]
+fn each_generation_has_its_own_starter() {
+	let device = Mock::new();
+	for _ in 0..2 {
+		let (first, second) = (session(&device), session(&device));
+		let [a, b] = [&first, &second].map(|session| session.raw().addr());
+		drop(first);
+		assert_eq!(destroyed(), []);
+		drop(second);
+		assert_eq!(destroyed(), [b, a]);
+	}
+}
+
+/// What a failed open leaves behind is destroyed at once, and is neither a starter nor live.
+#[test]
+fn a_failed_open_is_not_a_session() {
+	let device = Mock::new();
+	let fail_open = || {
+		driver(|driver| driver.partial_open = true);
+		fail("open", GENERIC);
+		assert!(Session::open(&API, device.shared()).is_err());
+		assert_eq!(destroyed().len(), 1);
+	};
+	fail_open();
+	let (first, second) = (session(&device), session(&device));
+	let [a, b] = [&first, &second].map(|session| session.raw().addr());
+	drop(first);
+	fail_open();
+	assert_eq!(destroyed(), []);
+	drop(second);
+	assert_eq!(destroyed(), [b, a]);
+}
+
+/// A parked encoder is still flushed and its resources released when it drops.
+#[test]
+fn a_parked_encoder_releases_its_resources() {
+	let device = Mock::new();
+	let mut encoder = open(&device);
+	let other = session(&device);
+	encoder.encode(&buffer(&device), Force::None).unwrap();
+	calls();
+	drop(encoder);
+	assert_eq!(calls(), ["eos", "unregister", "destroy_output"]);
+	assert_eq!(device.live(), 0);
+	drop(other);
+	assert_eq!(calls(), ["destroy_encoder", "destroy_encoder"]);
+}

@@ -392,3 +392,39 @@ fn decoded_pictures_encode_without_a_copy() {
 		);
 	}
 }
+
+/// Threads each decode what they encode, their encoder still open, as a transcoder's do (#493).
+#[test]
+#[ignore = "requires an NVIDIA GPU with NVDEC, NVENC, and its driver"]
+fn threads_decode_beside_open_encoders() {
+	let size = Size::new(320, 240);
+	let rate = Rate::Constant {
+		bitrate: 1_000_000,
+		buffer: 100_000,
+	};
+	std::thread::scope(|scope| {
+		for thread in 0..8 {
+			scope.spawn(move || {
+				let cuda = cuda::open(0).unwrap();
+				let mut input = cuda::Buffer::new(&cuda, size).unwrap();
+				input.upload(&vec![128; 320 * 240 * 3 / 2]).unwrap();
+				for round in 0..15 {
+					let (encoded, decoded) = match (thread + round) % 2 {
+						0 => (encode::Codec::H265, Codec::H265),
+						_ => (encode::Codec::H264(Profile::High), Codec::H264),
+					};
+					let config = encode::Config::new(encoded, size, Framerate::new(30, 1), rate, Color::BT601);
+					let mut encoder = Encoder::open(&cuda, &config).unwrap();
+					let units: Vec<_> = (0..5)
+						.map(|_| encoder.encode(&input, Force::None).unwrap().data)
+						.collect();
+					let pictures = decode(&mut open(&Config::new(decoded)), units.iter().map(Vec::as_slice));
+					assert_eq!(pictures.len(), 5);
+					for picture in &pictures {
+						assert_eq!(i420(picture).1, size);
+					}
+				}
+			});
+		}
+	});
+}

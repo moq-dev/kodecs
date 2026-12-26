@@ -3,7 +3,7 @@
 use std::{
 	ffi::{c_char, c_int, c_void, CStr},
 	ptr,
-	sync::Arc,
+	sync::{Arc, Mutex},
 };
 
 use super::{api::EncodeAPI, Error};
@@ -49,12 +49,63 @@ unsafe fn message(message: *const c_char) -> Option<String> {
 	Some(message).filter(|message| !message.is_empty())
 }
 
-/// An encode session, destroyed on drop.
+/// An encode session. Dropping it destroys it, now or once no other session is open.
 pub(super) struct Session {
 	raw: *mut c_void,
 	pub(super) api: &'static EncodeAPI,
 	/// The session runs in its context.
 	pub(super) device: Arc<dyn Device>,
+	/// Whether it was opened while no other was.
+	starter: bool,
+}
+
+/// The sessions open in this process.
+///
+/// Opening the first makes the driver start a libnvcuvid worker, which reads that session about a
+/// second later. On driver 580.196.07 it does so even after the session is destroyed, if another is
+/// open by then (#493). So a starter dropped before the others is parked, and destroyed after them.
+/// Destroying the last session open is safe at any time, even if another opens right after.
+///
+/// Holding the lock while opening and destroying keeps this order the driver's own.
+struct Sessions {
+	/// Those not yet dropped.
+	live: usize,
+	/// The starter, once dropped before the others.
+	parked: Option<Parked>,
+}
+
+/// A flushed session with nothing left to do but destroy it.
+struct Parked {
+	raw: *mut c_void,
+	api: &'static EncodeAPI,
+	/// Keeps the context the session runs in.
+	_device: Arc<dyn Device>,
+}
+
+// SAFETY: a session may be used from any one thread at a time, and `NvEncDestroyEncoder` needs no
+// context current. The thread that parked it is done with it, and whoever takes it out holds the
+// lock and only destroys it. The function table and the device are `Sync`.
+unsafe impl Send for Parked {}
+
+impl Sessions {
+	const NONE: Self = Self { live: 0, parked: None };
+
+	/// Run `f` with every other open and destroy held off.
+	#[cfg(not(test))]
+	fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+		static SESSIONS: Mutex<Sessions> = Mutex::new(Sessions::NONE);
+		f(&mut cuda::lock(&SESSIONS))
+	}
+
+	/// Each unit test's thread has a mock driver of its own, so it has its own sessions too. The one
+	/// unit test on the real driver opens a single session.
+	#[cfg(test)]
+	fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+		thread_local! {
+			static SESSIONS: Mutex<Sessions> = const { Mutex::new(Sessions::NONE) };
+		}
+		SESSIONS.with(|sessions| f(&mut cuda::lock(sessions)))
+	}
 }
 
 impl Session {
@@ -66,23 +117,34 @@ impl Session {
 			device: device.context().cast(),
 			..Default::default()
 		};
-		let mut raw = ptr::null_mut();
-		// SAFETY: `device` keeps the context for the session, and the driver uses both pointers only
-		// during the call.
-		let opened = unsafe { (api.open_encode_session_ex)(&mut params, &mut raw) }.result();
-		let error = match opened {
-			Ok(()) => return Ok(Self { raw, api, device }),
-			// NVENC wants whatever a failed open left behind destroyed.
-			Err(error) if raw.is_null() => error,
-			// SAFETY: the driver handed out `raw`, and nothing else uses it.
-			Err(error) => match unsafe { (api.destroy_encoder)(raw) }.result() {
-				Ok(()) => error,
-				Err(cleanup) => error.with_cleanup(cleanup),
-			},
-		};
-		Err(Failure {
-			call: "NvEncOpenEncodeSessionEx",
-			error,
+		Sessions::with(|sessions| {
+			let mut raw = ptr::null_mut();
+			// SAFETY: `device` keeps the context for the session, and the driver uses both pointers only
+			// during the call.
+			let opened = unsafe { (api.open_encode_session_ex)(&mut params, &mut raw) }.result();
+			let error = match opened {
+				Ok(()) => {
+					let starter = sessions.live == 0;
+					sessions.live += 1;
+					return Ok(Self {
+						raw,
+						api,
+						device,
+						starter,
+					});
+				}
+				// NVENC wants whatever a failed open left behind destroyed.
+				Err(error) if raw.is_null() => error,
+				// SAFETY: the driver handed out `raw`, and nothing else uses it.
+				Err(error) => match unsafe { (api.destroy_encoder)(raw) }.result() {
+					Ok(()) => error,
+					Err(cleanup) => error.with_cleanup(cleanup),
+				},
+			};
+			Err(Failure {
+				call: "NvEncOpenEncodeSessionEx",
+				error,
+			})
 		})
 	}
 
@@ -258,7 +320,24 @@ impl Session {
 
 impl Drop for Session {
 	fn drop(&mut self) {
-		// SAFETY: nothing uses the session again.
-		unsafe { (self.api.destroy_encoder)(self.raw) };
+		Sessions::with(|sessions| {
+			sessions.live -= 1;
+			if self.starter && sessions.live > 0 {
+				sessions.parked = Some(Parked {
+					raw: self.raw,
+					api: self.api,
+					_device: self.device.clone(),
+				});
+				return;
+			}
+			// SAFETY: nothing uses the session again.
+			unsafe { (self.api.destroy_encoder)(self.raw) };
+			if sessions.live == 0 {
+				if let Some(parked) = sessions.parked.take() {
+					// SAFETY: its encoder is gone, and nothing uses the session again.
+					unsafe { (parked.api.destroy_encoder)(parked.raw) };
+				}
+			}
+		});
 	}
 }

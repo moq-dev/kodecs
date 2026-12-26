@@ -37,6 +37,8 @@ pub(super) struct Driver {
 	pub(super) flags: Vec<u32>,
 	/// What an output lock returns: the bytes, none for a null address, and the picture type.
 	pub(super) picture: (Option<Vec<u8>>, NV_ENC_PIC_TYPE),
+	/// The sessions destroyed, in order.
+	pub(super) destroyed: Vec<usize>,
 	handles: usize,
 }
 
@@ -55,6 +57,7 @@ impl Default for Driver {
 			inputs: BTreeMap::new(),
 			flags: Vec::new(),
 			picture: (Some(vec![1, 2, 3]), NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_P),
+			destroyed: Vec::new(),
 			handles: 0,
 		}
 	}
@@ -123,8 +126,11 @@ unsafe extern "C" fn reconfigure(_: *mut c_void, params: *mut NV_ENC_RECONFIGURE
 	})
 }
 
-unsafe extern "C" fn destroy_encoder(_: *mut c_void) -> NVENCSTATUS {
-	driver(|driver| driver.call("destroy_encoder"))
+unsafe extern "C" fn destroy_encoder(session: *mut c_void) -> NVENCSTATUS {
+	driver(|driver| {
+		driver.destroyed.push(session.addr());
+		driver.call("destroy_encoder")
+	})
 }
 
 unsafe extern "C" fn caps(

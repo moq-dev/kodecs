@@ -99,6 +99,12 @@ pub struct Encoded {
 /// since registering takes a lock every process on the GPU shares. So encode from a few buffers over
 /// and over, such as those a [`Decoder`](crate::decode::Decoder) returns, rather than from new ones.
 ///
+/// Dropping an encoder closes its session, except that the driver crashes when the first of several
+/// closes before the rest. So the encoder opened while this process had no other keeps its session,
+/// with its GPU memory, until every encoder open alongside it or since is dropped. Meanwhile it counts
+/// toward the few sessions a GeForce GPU allows at once, so a process that always has an encoder open
+/// can use one fewer.
+///
 /// The driver's session is not thread-safe, so an encoder cannot leave its thread:
 ///
 /// ```compile_fail,E0277
@@ -166,8 +172,8 @@ impl Encoder {
 		config.apply(&mut settings);
 
 		let mut params = initialize_params(config, &mut settings);
-		// SAFETY: the session is open. `params` lasts through the call, and `settings`, which holds
-		// no pointers of its own, as long as the session.
+		// SAFETY: the session is open, and the driver copies `params` and `settings` during the call, as
+		// `set_bitrate` relies on too.
 		session.check("NvEncInitializeEncoder", unsafe {
 			(session.api.initialize_encoder)(session.raw(), &mut params)
 		})?;
