@@ -1,7 +1,7 @@
 //! The streams the benchmarks decode: conformance streams, and real camera and screen captures
 //! encoded as live streams by x264 and by hardware encoders.
 //!
-//! A capture is input `clip-<name>` of `/inputs.txt`, a bare Annex B stream without reference
+//! A capture is input `clip-<name>` of `/inputs/h264-clips.txt`, a bare Annex B stream without reference
 //! output, which only `just bench` and `just reference` fetch. `clips/` holds the scripts that
 //! made them, and the harness README lists them.
 

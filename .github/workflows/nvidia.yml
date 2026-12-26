@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       # As in queue-build.yml, use only the runner's persistent store.
-      - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         id: mbx
         with:
           backend: local

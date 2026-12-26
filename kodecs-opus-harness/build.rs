@@ -1,5 +1,5 @@
 //! Builds C libopus 1.6.1 as a shared library, and its `opus_compare`, from the
-//! source tarballs `just fetch` unpacks (see `/inputs.txt`), and points the crate at the program
+//! source tarballs `just fetch` unpacks (see `/inputs/opus.txt`), and points the crate at the program
 //! and at RFC 8251's test vectors.
 //!
 //! The reference library is built as kodecs-opus's scalar port runs, without SIMD or runtime CPU
@@ -18,7 +18,7 @@ use std::process::Command;
 
 fn main() {
 	let manifest_dir = PathBuf::from(env("CARGO_MANIFEST_DIR"));
-	let inputs_path = manifest_dir.join("../inputs.txt");
+	let inputs_path = manifest_dir.join("../inputs/opus.txt");
 	println!("cargo:rerun-if-changed={}", inputs_path.display());
 	println!("cargo:rerun-if-changed=build.rs");
 	let inputs = Inputs::read(&inputs_path);
@@ -74,7 +74,7 @@ fn env(var: &str) -> String {
 	std::env::var(var).unwrap_or_else(|_| panic!("cargo sets {var}"))
 }
 
-/// `/inputs.txt`, resolved against the cache `just fetch` fills.
+/// `/inputs/opus.txt`, resolved against the cache `just fetch` fills.
 struct Inputs {
 	cache: PathBuf,
 	/// Each input's name and SHA-256.
@@ -106,7 +106,7 @@ impl Inputs {
 			.entries
 			.iter()
 			.find(|(entry, _)| entry == name)
-			.unwrap_or_else(|| panic!("inputs.txt lists no {name}"));
+			.unwrap_or_else(|| panic!("inputs/opus.txt lists no {name}"));
 		sha256
 	}
 

@@ -468,7 +468,7 @@ fn a_failed_call_drops_the_packet() {
 
 /// Only a fresh decoder can recover after a queued copy loses its completion signal.
 #[test]
-fn a_failed_wait_keeps_the_mapped_decoder_alive() {
+fn leaks_the_mapped_decoder_on_a_failed_wait() {
 	let device = reset();
 	let format = Format::new(64, 32);
 	let pool = Pool::new(std::num::NonZeroUsize::MIN, format.coded);

@@ -1,0 +1,14 @@
+# Test inputs too large or too foreign to commit, pinned by hash. `just fetch` downloads each
+# archive, checks its SHA-256, and unpacks it, minus its top directory, into
+# ${XDG_CACHE_HOME:-~/.cache}/kodecs/<sha256>/ (a .zip stays packed there, as archive.zip),
+# which build scripts and tests then read.
+# Builds and tests never touch the network, and fail when an input is missing.
+#
+# name	sha256	url
+
+# The raw sources, 60 frames each at 1080p and 720p as y4m, which the encoders read:
+# camera, from the short film "Tears of Steel", (CC) Blender Foundation | mango.blender.org,
+# under CC BY 3.0; screen (an editor) and slides, captures recorded for these clips, under CC0 1.0.
+source-camera	9da6f337215eecb0d80cc265cf016bd0007d9560cecb609f46100b01b84aec8d	https://f005.backblazeb2.com/file/kodecs-moq-dev/9da6f337215eecb0d80cc265cf016bd0007d9560cecb609f46100b01b84aec8d/camera.tar.gz
+source-screen	c1f4122188e363add7cad9ccb051c30997b384ceecc8d442418c1b5594333030	https://f005.backblazeb2.com/file/kodecs-moq-dev/c1f4122188e363add7cad9ccb051c30997b384ceecc8d442418c1b5594333030/screen.tar.gz
+source-slides	caad07312ecdd59f9a5be59a3de463d2c9a4521ee2a3bc1d1e8731b53185ada0	https://f005.backblazeb2.com/file/kodecs-moq-dev/caad07312ecdd59f9a5be59a3de463d2c9a4521ee2a3bc1d1e8731b53185ada0/slides.tar.gz

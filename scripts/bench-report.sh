@@ -24,7 +24,7 @@ if [[ -z $isa ]]; then isa=$(awk -F: '/^flags|^Features/ {gsub(/^ +/, "", $2); i
 os=$(uname -sr)
 rust=$(rustc --version)
 nixpkgs=$(jq -r '.nodes.nixpkgs.locked.rev' flake.lock)
-inputs_sha=$(sha256sum inputs.txt | cut -d' ' -f1)
+inputs_sha=$(cat inputs/*.txt | sha256sum | cut -d' ' -f1)
 
 if [[ ${BENCH_REPORT_SKIP_RUN:-} == 1 ]]; then
 	[[ -f $provenance_file ]] || { echo 'bench-report: BENCH_REPORT_SKIP_RUN=1 requires saved provenance' >&2; exit 1; }
@@ -192,7 +192,7 @@ its test-vector rows, currently $rfc_passed/$rfc_total.
 | OS/kernel | $os |
 | Rust | \`$rust\` |
 | nixpkgs | \`$nixpkgs\` |
-| inputs.txt SHA-256 | \`$inputs_sha\` |
+| inputs/*.txt SHA-256 (concatenated in C locale order) | \`$inputs_sha\` |
 
 The commit is the source that was measured. This file is committed after it, so it cannot name its
 own commit. Reproduce with \`nix develop --command just bench-report\`. The machine-readable aggregate is

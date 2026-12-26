@@ -3,7 +3,7 @@
 # (frame_mbs_only_flag), with one slice group. The rest of the suite (Extended, interlaced,
 # monochrome, 4:2:2, 10-bit, 4:4:4, SVC, MVC, and Baseline's slice groups) is out of scope.
 #
-# Each stream's archive is the input h264-<stream> in /inputs.txt, which `just fetch` downloads.
+# Each stream's archive is the input h264-<stream> in /inputs/h264-conformance.txt, which `just fetch` downloads.
 #
 # <stream> <bitstream in the archive> <reference output in the archive>
 AUD_MW_E AUD_MW_E.264 AUD_MW_E_rec.qcif

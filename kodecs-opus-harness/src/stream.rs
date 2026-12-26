@@ -345,26 +345,21 @@ impl Spec {
 
 	/// The reference stream encoded by scalar C libopus 1.6.1 for decoder comparisons.
 	///
-	/// The first call encodes all of [`SPECS`] once per process.
+	/// Each spec is encoded once per process, on its first reference request.
 	///
 	/// # Panics
 	///
-	/// Panics if any reference fails to encode or this spec is absent from [`SPECS`].
+	/// Panics if this spec's reference fails to encode or it is absent from [`SPECS`].
 	pub fn reference(&self) -> &'static Stream {
-		static STREAMS: OnceLock<Vec<Stream>> = OnceLock::new();
-		let streams = STREAMS.get_or_init(|| {
-			SPECS
-				.iter()
-				.map(|spec| {
-					spec.encode(Implementation::Libopus(Version::V1_6_1))
-						.unwrap_or_else(|err| panic!("C libopus 1.6.1 failed to encode {spec}: {err}"))
-				})
-				.collect()
-		});
-		streams
+		static STREAMS: [OnceLock<Stream>; SPECS.len()] = [const { OnceLock::new() }; SPECS.len()];
+		let index = SPECS
 			.iter()
-			.find(|stream| stream.spec == *self)
-			.expect("only the specs in SPECS have references")
+			.position(|spec| spec == self)
+			.expect("only the specs in SPECS have references");
+		STREAMS[index].get_or_init(|| {
+			self.encode(Implementation::Libopus(Version::V1_6_1))
+				.unwrap_or_else(|err| panic!("C libopus 1.6.1 failed to encode {self}: {err}"))
+		})
 	}
 }
 

@@ -5,7 +5,7 @@ encoders against their own reconstruction, for kodecs-h264. Unpublished.
 
 - [`conformance.txt`](conformance.txt) lists every conformance stream in kodecs-h264's scope
   (Baseline, Main, and High; progressive, 8-bit, 4:2:0, one slice group). Each one's archive
-  is an `h264-<stream>` entry in [`inputs.txt`](../inputs.txt), which `just fetch` downloads
+  is an `h264-<stream>` entry in [`inputs/h264-conformance.txt`](../inputs/h264-conformance.txt), which `just fetch` downloads
   from the ITU once (1.6 GB) into the shared input cache; a bare `cargo test` fails until it has.
 - [`order.txt`](order.txt) lists each stream's output order as FFmpeg outputs it: every
   picture's access unit, counted from 0 in decoding order. kodecs-h264-reference's `order`
@@ -24,10 +24,10 @@ encoders against their own reconstruction, for kodecs-h264. Unpublished.
 `clip::bitstream` reads any stream the benchmarks decode: a conformance stream, or one of the
 real camera and screen captures `clip::captures` lists, which say more about live 720p and 1080p
 decoding than the conformance streams' QCIF and CIF. Each capture is a bare Annex B stream
-without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.txt).
+without reference output, the input `clip-<name>` in [`inputs/h264-clips.txt`](../inputs/h264-clips.txt).
 `just bench` and `just reference` fetch these clips automatically.
 
-- The raw sources, `source-camera`, `source-screen`, and `source-slides`, are 60 frames each at
+- The [raw sources](../inputs/h264-sources.txt), `source-camera`, `source-screen`, and `source-slides`, are 60 frames each at
   1080p and 720p as y4m: frames 6500 to 6559 of "Tears of Steel", (CC) Blender Foundation |
   mango.blender.org, under CC BY 3.0, and screen captures of an editor and of slide changes
   recorded for them, under CC0 1.0. The encoders read all three; the decoder clips below come
@@ -40,7 +40,7 @@ without reference output, the input `clip-<name>` in [`inputs.txt`](../inputs.tx
   macOS), NVENC, VideoToolbox, and VA-API on AMD and Intel. Apple's hardware encoder ignores
   the slice size limit, so VideoToolbox's 1080p Baseline streams code one slice.
 - [`clips/upload.sh`](clips/upload.sh) uploads them to the public B2 bucket `kodecs-moq-dev`,
-  under their sha256, and prints their `inputs.txt` lines.
+  under their sha256, and prints their clip or source manifest entries.
 
 Every decoder sits behind the `Decoder` trait, fed one access unit at a time, split from the
 stream by `access_units` as 7.4.1.2.3 and 7.4.1.2.4 say. `kodecs::Kodecs` puts kodecs-h264's

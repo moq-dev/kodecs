@@ -1,0 +1,539 @@
+# Download the hash-pinned inputs in inputs/*.txt or one manifest (`-` for stdin).
+# Builds and tests read them offline. On Linux, `stage` links test vectors into .inputs/.
+[positional-arguments]
+[doc("Download and verify all inputs or a single manifest (- for stdin).")]
+fetch manifest="" stage="":
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# build.rs's cache_dir() computes the same path; on Windows it reads USERPROFILE.
+	home=$HOME
+	if command -v cygpath > /dev/null; then
+		home=$(cygpath -u "$USERPROFILE")
+	fi
+	export cache=${XDG_CACHE_HOME:-$home/.cache}/kodecs
+	mkdir -p "$cache"
+	fetch() {
+		set -euo pipefail
+		local name=$1 sha256=$2 url=$3
+		echo "fetching $name from $url" >&2
+		# Global, so the trap still sees it as each `bash -c` exits.
+		tmp=$(mktemp -d "$cache/.$sha256.XXXXXX")
+		trap 'rm -rf "$tmp"' EXIT
+		curl -fsSL -o "$tmp/archive" "$url"
+		echo "$sha256  $tmp/archive" | sha256sum -c --quiet
+		mkdir "$tmp/tree"
+		case $url in
+			# Kept packed: the H.264 conformance zips hold gigabytes of encoder traces no test reads.
+			*.zip) mv "$tmp/archive" "$tmp/tree/archive.zip" ;;
+			# A bare stream, such as a benchmark clip, kept under one name whatever its URL's.
+			*.264) mv "$tmp/archive" "$tmp/tree/stream.264" ;;
+			*) tar -xzf "$tmp/archive" -C "$tmp/tree" --strip-components=1 ;;
+		esac
+		# A concurrent fetch may win the rename; its tree is the same.
+		mv -T "$tmp/tree" "$cache/$sha256" 2> /dev/null || [[ -d $cache/$sha256 ]]
+	}
+	export -f fetch
+	# `-` reads stdin: Git Bash rewrites a /dev/stdin argument before just.exe sees it, and its
+	# /dev/stdin cannot open the pipe just.exe passes on.
+	if [[ -z $1 ]]; then
+		manifest=$(cat inputs/*.txt)
+	elif [[ $1 == - ]]; then
+		manifest=$(cat)
+	else
+		manifest=$(< "$1")
+	fi
+	# The ITU serves each connection under 1 MB/s, so its archives download in parallel.
+	while read -r name sha256 url; do
+		[[ -z $name || $name == \#* || -d $cache/$sha256 ]] || echo "$name $sha256 $url"
+	done <<< "$manifest" | xargs -r -n 3 -P 8 bash -c 'fetch "$@"' fetch
+
+	# Publish complete trees inside the workspace, where swole's Linux sandbox lets tests read them
+	# and its cache tracks each file. Elsewhere tests read the shared cache.
+	if [[ $2 == stage && $(uname -s) == Linux ]]; then
+		mkdir -p .inputs
+		tmp=$(mktemp -d .inputs/.stage.XXXXXX)
+		trap 'rm -rf "$tmp"' EXIT
+		while read -r name sha256 url; do
+			[[ $name == h264-* || $name == opus-testvectors ]] || continue
+			[[ -d .inputs/$sha256 ]] && continue
+			cp -al "$cache/$sha256" "$tmp/" 2>/dev/null || cp -a "$cache/$sha256" "$tmp/"
+			mv -T "$tmp/$sha256" ".inputs/$sha256" 2>/dev/null || [[ -d .inputs/$sha256 ]]
+		done <<< "$manifest"
+		# Another crate may be using the other domain, even in a concurrent test run.
+		stageable=$(cat inputs/opus.txt inputs/h264-conformance.txt)
+		declare -A keep
+		while read -r name sha256 url; do
+			[[ $name == h264-* || $name == opus-testvectors ]] || continue
+			keep[$sha256]=1
+		done <<< "$stageable"
+		for dir in .inputs/*; do
+			sha256=${dir##*/}
+			[[ $sha256 =~ ^[0-9a-f]{64}$ && ! ${keep[$sha256]+set} ]] || continue
+			rm -rf "$dir"
+		done
+	fi
+
+# Only kodecs-opus-harness builds a library from downloaded sources.
+[private]
+[positional-arguments]
+fetch-builds *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	if [[ -z $* || " $* " == *" kodecs-opus-harness "* ]]; then
+		just fetch inputs/opus.txt
+	fi
+
+# Fetch and stage only the fixtures read by the selected tests.
+[private]
+[positional-arguments]
+fetch-tests *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	manifests=()
+	if [[ $# == 0 || " $* " == *" kodecs-opus-harness "* ]]; then
+		manifests+=(inputs/opus.txt)
+	fi
+	if [[ $# == 0 || " $* " =~ " kodecs-"(h264-harness|vaapi|nvenc)" " ]]; then
+		manifests+=(inputs/h264-conformance.txt)
+	fi
+	if (( ${#manifests[@]} )); then
+		cat "${manifests[@]}" | just fetch - stage
+	fi
+
+# Lint, format-check, and compile every crate; elsewhere than Windows, `just test` lints the test,
+# bench, and example targets in its own build. kodecs-h264-reference compiles on Linux alone, in the
+# flake's .#reference-build shell, which skips OpenH264; `just reference` runs it. Each part is a
+# quest.toml task, which `just ci` skips when its inputs match a recorded pass.
+[doc("Lint, format-check and compile the workspace.")]
+check: quest-check lint clippy clippy-reference
+
+[private]
+quest-check:
+	quest check
+
+[private]
+lint:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# Doc examples compile, and run unless they need hardware (`no_run`); an ignored one drifts unseen.
+	# grep exits 1 on no match; 0 is a match and 2 an error, and both fail.
+	found=0
+	grep -rnE --include='*.rs' '```[a-z_,[:space:]]*ignore' kodecs-*/ || found=$?
+	if [ "$found" -ne 1 ]; then
+		echo 'use no_run, not ignore, for a doc example that cannot run here' >&2
+		exit 1
+	fi
+	# The same discovery as Fuzz rejects ambiguous names before they reach just fuzz.
+	bash .github/fuzz-targets.sh > /dev/null
+	if ! grep -qF 'fromJSON(needs.discover.outputs.matrix)' .github/workflows/fuzz.yml; then
+		echo 'fuzz.yml must use the discovered target matrix' >&2
+		exit 1
+	fi
+	# Nobody sees a scheduled run fail unless report.yml and alert.yml watch it, by its `name:`. A watched
+	# name no workflow has, as after a rename, matches nothing.
+	names=$(sed -n 's/^name: //p' .github/workflows/*.yml)
+	for watcher in .github/workflows/{report,alert}.yml; do
+		watched=$(sed -n 's/^      - \([^ :]*\)$/\1/p' "$watcher")
+		for workflow in $(grep -lE '^[^#]*\bschedule:' .github/workflows/*.yml); do
+			if ! grep -qxF "$(sed -n 's/^name: //p' "$workflow")" <<< "$watched"; then
+				echo "$workflow has a schedule but is missing from $watcher's workflows" >&2
+				exit 1
+			fi
+		done
+		while read -r name; do
+			if ! grep -qxF "$name" <<< "$names"; then
+				echo "$watcher watches $name, which no workflow is named" >&2
+				exit 1
+			fi
+		done <<< "$watched"
+	done
+	# The workflow runs only on Linux, and Windows' native jq ends lines with CRLF.
+	if ! command -v cygpath > /dev/null; then
+		.github/report-run.test/test.sh
+	fi
+	cargo fmt --all --check
+	cargo shear
+	cargo sort --workspace --check
+	# The root quick starts are copies of the crates' tested README snippets.
+	for crate in kodecs-h264 kodecs-opus; do
+		snippet=$(sed -n '/^```rust$/,/^```$/p' "$crate/README.md")
+		if ! jq -eRs --arg snippet "$snippet" '$snippet != "" and contains($snippet)' README.md >/dev/null; then
+			echo "sync README.md with $crate/README.md's quick start" >&2
+			exit 1
+		fi
+	done
+	# Each published crate has a README link. Check every inline local link, including examples.
+	crates=$(cargo metadata --no-deps --format-version 1 --locked |
+		jq -r '.packages[] | select(.publish != []) | .name' | tr -d '\r')
+	while read -r name; do
+		if ! grep -qF "]($name/README.md)" llms.txt; then
+			echo "llms.txt is missing a README link for $name" >&2
+			exit 1
+		fi
+	done <<< "$crates"
+	links=$(grep -oE '\]\([^)]+\)' llms.txt | sed -E 's/^\]\(//; s/\)$//; s/#.*//')
+	while IFS= read -r path; do
+		case $path in ''|*://*) continue ;; esac
+		if [[ ! -e $path ]]; then
+			echo "llms.txt links to missing path $path" >&2
+			exit 1
+		fi
+	done <<< "$links"
+
+# Every default member, or just the crates named, as quest.toml's task names those a change reaches.
+[private]
+[positional-arguments]
+clippy *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	just fetch-builds "$@"
+	# None selects every default member, which leaves out kodecs-h264-reference.
+	crates=("$@")
+	if [ $# -eq 0 ]; then
+		for manifest in kodecs-*/Cargo.toml; do
+			crate=${manifest%/*}
+			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
+		done
+	fi
+	packages=("${crates[@]/#/--package=}")
+	crate_names=" ${crates[*]} "
+	selected() { [[ $crate_names == *" $1 "* ]]; }
+	# Elsewhere `just test` lints every target in swole test's build, which this would only repeat.
+	if command -v cygpath > /dev/null; then
+		cargo clippy "${packages[@]}" --all-targets --all-features --locked -- -D warnings
+	fi
+	# Compile the selected crates for the Windows GNU target. Linux-only FFI crates are empty there,
+	# so this catches target-gated syntax and feature regressions without needing a Windows linker.
+	if ! command -v cygpath > /dev/null; then
+		windows_packages=()
+		for crate in "${crates[@]}"; do
+			# Their build scripts need a Windows C compiler or Windows copies of their C libraries,
+			# which this target-only Rust check deliberately does not provide.
+			case "$crate" in
+				kodecs-h264-reference|kodecs-opus-harness) continue ;;
+				*) windows_packages+=(--package="$crate") ;;
+			esac
+		done
+		if [ ${#windows_packages[@]} -gt 0 ]; then
+			RUSTFLAGS="-D warnings" cargo check "${windows_packages[@]}" --target x86_64-pc-windows-gnu \
+				--lib --tests --all-features --locked
+			RUSTDOCFLAGS="-D warnings" cargo doc "${windows_packages[@]}" --target x86_64-pc-windows-gnu \
+				--no-deps --all-features --locked
+		fi
+	fi
+	# kodecs-h264's syntax alone, as kodecs-h265 takes it, which the workspace's feature
+	# unification would otherwise hide.
+	syntax=()
+	for crate in kodecs-h264 kodecs-h265 kodecs-mpegts kodecs-vaapi; do
+		if selected "$crate"; then syntax+=(--package="$crate"); fi
+	done
+	if [ ${#syntax[@]} -gt 0 ]; then
+		cargo clippy "${syntax[@]}" --no-default-features --locked -- -D warnings
+	fi
+	# Its decoder without the encoder, tests included, so neither reaches into `encode`.
+	if selected kodecs-h264; then
+		cargo clippy -p kodecs-h264 --all-targets --no-default-features --features decode --locked -- -D warnings
+	fi
+	# kodecs-srt and kodecs-rtmp can join once /quest/m2/dep-trim/srt-and-rtmp-deps.md drops
+	# getrandom, and kodecs-aac (#556) once it is added.
+	if ! command -v cygpath > /dev/null; then
+		if selected kodecs-h264; then
+			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --locked
+			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --no-default-features --features decode --locked
+			RUSTFLAGS="-D warnings" cargo check -p kodecs-h264 --target wasm32-unknown-unknown --locked
+		fi
+		if selected kodecs-opus; then
+			RUSTFLAGS="-D warnings" cargo check -p kodecs-opus --target wasm32-unknown-unknown --locked
+		fi
+		if selected kodecs-h265; then
+			RUSTFLAGS="-D warnings" cargo check -p kodecs-h265 --target wasm32-unknown-unknown --locked
+		fi
+	fi
+	RUSTDOCFLAGS="-D warnings" cargo doc "${packages[@]}" --no-deps --all-features --locked
+
+# Its tests and benches, so a kodecs-h264 API change that breaks them fails here, not in the
+# Nightly. Windows has no Nix for the C libraries it binds, and the Linux merge queue covers it.
+[private]
+clippy-reference:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	if [ "$(uname -s)" = Linux ]; then
+		shell=()
+		if [ -z "${BINDGEN_EXTRA_CLANG_ARGS:-}" ] || ! pkg-config --exists libavcodec x264 libvmaf; then
+			shell=(nix develop .#reference-build --command)
+		fi
+		exec "${shell[@]}" cargo clippy -p kodecs-h264-reference --all-targets --all-features --locked -- -D warnings
+	else
+		echo "just check: skipped kodecs-h264-reference, as it needs Nix's FFmpeg, x264, and libvmaf on Linux" >&2
+	fi
+
+# Run every crate's tests, doctests included, but kodecs-h264-reference's (`just reference`), or just
+# those of the crates named: `just test kodecs-rtmp kodecs-srt`.
+# Elsewhere than Windows, swole runs each test binary's tests in parallel batches, sandboxed on
+# Linux with a deterministic clock (`swole test --help`). The gate splits these phases into
+# separate tasks, while this recipe keeps the user-facing command's complete sequential behavior.
+[positional-arguments]
+[doc("Run tests and doctests for the selected crates or all default members.")]
+test *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	just test-sandboxed "$@"
+	just test-host "$@"
+	# test-sandboxed already fetched the build inputs for this selection.
+	just --no-deps doctest "$@"
+
+# Run the native test binaries, and check kodecs-h264's exported symbols from its library artifact.
+# This is separate from host-only tests and doctests so quest can overlap their execution.
+[private]
+[positional-arguments]
+test-sandboxed *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	just fetch-tests "$@"
+	crates=("$@")
+	if [ $# -eq 0 ]; then
+		# Every member, as each lives in a directory of its own name.
+		for manifest in kodecs-*/Cargo.toml; do
+			crate=${manifest%/*}
+			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
+		done
+	fi
+	packages=("${crates[@]/#/--package=}")
+	# swole test is Unix-only, and the Windows Nightly runs this recipe through Git Bash.
+	if command -v cygpath > /dev/null; then
+		if command -v cargo-nextest > /dev/null; then
+			# Nextest discovers targets by passing --list, which Swole's custom bench runners reject.
+			# Keep their one-pass smoke check in Cargo after nextest covers the test-bearing targets.
+			cargo nextest run "${packages[@]}" --lib --bins --tests --examples --all-features --locked \
+				--no-tests=pass --config 'profile.dev.debug="line-tables-only"'
+			# Cargo's --bench takes one target name, so run each declared bench target separately.
+			for crate in "${crates[@]}"; do
+				for path in "$crate"/benches/*.rs; do
+					[ -e "$path" ] || continue
+					bench=${path##*/}
+					bench=${bench%.rs}
+					cargo test --package="$crate" --bench="$bench" --all-features --locked \
+						--config 'profile.dev.debug="line-tables-only"'
+				done
+			done
+		else
+			cargo test "${packages[@]}" --all-targets --all-features --locked \
+				--config 'profile.dev.debug="line-tables-only"'
+		fi
+	else
+		sandboxed=()
+		empty=()
+		for crate in "${crates[@]}"; do
+			case $(uname -s):$crate in
+				# Packages Linux's sandbox cannot run, on the host's clock, files, and environment.
+				Linux:kodecs-alsa | Linux:kodecs-pipewire) : ;;
+				Linux:*) sandboxed+=(--package="$crate") ;;
+				# Empty elsewhere, and swole fails a build with no test, so these are only linted.
+				*:kodecs-alsa | *:kodecs-pipewire | *:kodecs-v4l | *:kodecs-vaapi) empty+=(--package="$crate") ;;
+				*) sandboxed+=(--package="$crate") ;;
+			esac
+		done
+		# Every target, linted with warnings denied in the same build: naming them runs the
+		# harness = false benches once each, to check they still run, and builds the examples, running the tests in them.
+		targets=(--lib --bins --tests --benches --examples --all-features --locked)
+		if [ ${#sandboxed[@]} -gt 0 ]; then
+			swole test -- "${sandboxed[@]}" "${targets[@]}"
+		fi
+		if [ ${#empty[@]} -gt 0 ]; then
+			cargo clippy "${empty[@]}" "${targets[@]}" -- -D warnings
+		fi
+	fi
+	# An unmangled global symbol in kodecs-h264, such as a `global_asm!` `.globl`, collides when a
+	# binary links two of its major versions. Here, not in `check`: only a build emits the rlib. The
+	# profile matches swole test, so Cargo reuses the same artifact instead of compiling a second one.
+	if [[ $(uname -s) == Linux && " ${crates[*]} " == *" kodecs-h264 "* ]]; then
+		rlib=$(cargo build -p kodecs-h264 --lib --all-features --locked \
+			--config 'profile.dev.debug="line-tables-only"' --message-format=json 2> /dev/null |
+			jq -r 'select(.reason == "compiler-artifact" and .target.name == "kodecs_h264" and (.target.kind | index("lib")))
+				| .filenames[] | select(endswith(".rlib"))')
+		# Exactly one path: none, or a multi-line value, names no file.
+		[ -f "$rlib" ] || { echo "just test: expected one kodecs-h264 rlib, got: $rlib" >&2; exit 1; }
+		# Assigned apart from the test so an nm failure fails the recipe. Rust's v0 and legacy
+		# manglings start with _R and _ZN; rlibs' metadata members have no symbols to report.
+		symbols=$(nm --defined-only --extern-only "$rlib" 2> >(grep -v ': no symbols$' >&2))
+		unmangled=$(awk '$2 == "T" && $3 !~ /^(_R|_ZN)/' <<< "$symbols")
+		if [ -n "$unmangled" ]; then
+			echo "just test: kodecs-h264 exports unmangled symbols:" >&2
+			echo "$unmangled" >&2
+			exit 1
+		fi
+	fi
+
+# Run the tests that need the host clock, devices, or environment. On other platforms these crates
+# are linted because the Linux-only host tests cannot run there.
+[private]
+[positional-arguments]
+test-host *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	crates=()
+	for crate in "$@"; do
+		case "$crate" in
+			kodecs-alsa | kodecs-pipewire) crates+=("$crate") ;;
+		esac
+	done
+	if [ $# -eq 0 ]; then crates=(kodecs-alsa kodecs-pipewire); fi
+	if [ ${#crates[@]} -eq 0 ]; then exit 0; fi
+	packages=()
+	for crate in "${crates[@]}"; do packages+=(--package="$crate"); done
+	if [[ $(uname -s) == Linux ]]; then
+		swole test --no-sandbox --real-time --timeout 5m -- "${packages[@]}" \
+			--lib --bins --tests --benches --examples --all-features --locked
+	else
+		cargo clippy "${packages[@]}" --all-targets --all-features --locked -- -D warnings
+	fi
+
+# Run doctests with the same debug profile as swole test, so their dependencies reuse its artifacts.
+[private]
+[positional-arguments]
+doctest *crates: (fetch-builds crates)
+	#!/usr/bin/env bash
+	set -euo pipefail
+	crates=("$@")
+	if [ $# -eq 0 ]; then
+		for manifest in kodecs-*/Cargo.toml; do
+			crate=${manifest%/*}
+			if [ "$crate" != kodecs-h264-reference ]; then crates+=("$crate"); fi
+		done
+	fi
+	packages=("${crates[@]/#/--package=}")
+	cargo test --doc "${packages[@]}" --all-features --locked \
+		--config 'profile.dev.debug="line-tables-only"'
+
+# Interpret the FFI crates' offline tests under Miri, at once, in the flake's .#nightly shell, to
+# catch the undefined behavior in their unsafe code that a native run misses: `just miri
+# kodecs-alsa` takes just that crate. Tests that dlopen a library or spawn a process are
+# `cfg_attr(miri, ignore)`. `just ci` runs a changed crate's, and the Nightly all of them.
+[positional-arguments]
+[doc("Check offline FFI tests under Miri on Linux.")]
+miri *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# The crates are empty elsewhere, so the tests would pass by running none.
+	[ "$(uname -s)" = Linux ] || { echo "just miri needs Linux" >&2; exit 1; }
+	# rustup installs a cargo-miri that fails where the toolchain has none, so run it to tell.
+	shell=()
+	if ! cargo miri --version > /dev/null 2>&1; then
+		shell=(nix develop .#nightly --command)
+	fi
+	exec "${shell[@]}" just miri-crates "$@"
+
+[private]
+[positional-arguments]
+miri-crates *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	if [[ $# -eq 0 ]]; then
+		set -- kodecs-alsa kodecs-pipewire kodecs-vaapi kodecs-v4l kodecs-nvenc
+	fi
+	for crate in "$@"; do
+		case $crate in
+			kodecs-alsa | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc) ;;
+			*) echo "just miri: $crate is not an FFI crate it runs" >&2; exit 2 ;;
+		esac
+	done
+	# Build the shared sysroot once, before the runs would race to.
+	cargo miri setup
+	crates=()
+	pids=()
+	# Interprets a crate's tests in the background, each line naming the crate.
+	miri() {
+		(cargo miri test --locked -p "$@" 2>&1 | sed -u "s/^/[$1] /") &
+		crates+=("$1")
+		pids+=("$!")
+	}
+	for crate in "$@"; do
+		case $crate in
+			kodecs-alsa) miri kodecs-alsa ;;
+			# The fuzz regression replay reads its inputs from disk, which isolation refuses.
+			kodecs-pipewire) MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-pipewire ;;
+			kodecs-vaapi)
+				# The mocked display opens /dev/null, which isolation refuses. Miri runs a binary's
+				# tests one at a time, so split them; the last run takes whatever the others leave.
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- fuzz::
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- encode::
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- decode::test::bounds::
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- --skip fuzz:: --skip encode:: \
+					--skip decode::test::bounds::
+				;;
+			# The crate's other tests issue real system calls, which Miri refuses.
+			kodecs-v4l) miri kodecs-v4l --lib -- enumerate:: arena:: m2m:: ;;
+			kodecs-nvenc)
+				# Only tests named leaks_* intentionally keep driver-visible memory alive.
+				leaky=::leaks_
+				miri kodecs-nvenc -- --skip "$leaky"
+				(MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked -p kodecs-nvenc --lib -- "$leaky" 2>&1 |
+					awk '{ print "[kodecs-nvenc] " $0 } /^test result: ok\. [1-9]/ { passed=1 }
+						END { if (!passed) { print "just miri: no NVENC leaks_* test passed"; exit 1 } }') &
+				crates+=("$crate")
+				pids+=("$!")
+				;;
+		esac
+	done
+	failed=0
+	for i in "${!pids[@]}"; do
+		wait "${pids[i]}" || { echo "just miri: ${crates[i]} failed" >&2; failed=1; }
+	done
+	exit "$failed"
+
+# Prove kodecs-h264's parsers, reference picture management, and kernel calls on Linux.
+# Pass Verus flags directly, e.g. `just verify --verify-module decode::mc --time`.
+[positional-arguments]
+[doc("Prove H.264 parser, picture management and kernel contracts with Verus.")]
+verify *args:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	if [ "$(uname -s)" != Linux ]; then
+		echo "just verify: skipped, as Verus runs only on Linux; the merge queue runs it" >&2
+		exit 0
+	fi
+	shell=()
+	if ! command -v verus > /dev/null; then
+		shell=(nix develop .#verus --command)
+	fi
+	exec "${shell[@]}" verus --crate-type=lib --edition=2024 --cfg 'feature="decode"' \
+		--check-cfg 'cfg(verus_only)' --check-cfg 'cfg(verus_keep_ghost)' \
+		--check-cfg 'cfg(verus_keep_ghost_body)' --check-cfg 'cfg(fuzzing)' --check-cfg 'cfg(test)' \
+		--check-cfg 'cfg(feature, values("decode", "encode", "internals"))' \
+		kodecs-h264/verify/lib.rs "$@"
+
+# Run before pushing. The queue passes --base at the merge base with origin/main, selecting
+# changed crates and their dependents. Cargo.toml, Cargo.lock, flake.nix, flake.lock,
+# justfile, just/gate.just and quest.toml select the full gate.
+# Nightly runs just ci --all --no-cache --no-phases.
+# Windows ignores the arguments and runs all recipes in turn.
+[positional-arguments]
+[doc("Run the merge queue gate for affected crates or pass --all.")]
+ci *args:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# Git Bash on Windows has no Nix for the tasks' shells, so it runs the recipes in turn.
+	if command -v cygpath > /dev/null; then
+		# Apart, as `test` would take `verify` for a crate.
+		just check
+		just test
+		exec just verify
+	fi
+	# Actions checkouts without an explicit scope may lack the history for a diff.
+	scope=()
+	if [[ -n ${GITHUB_ACTIONS:-} ]]; then
+		scope=(--all)
+		for arg in "$@"; do
+			case "$arg" in --base|--base=*|--all) scope=(); break ;; esac
+		done
+	fi
+	exec quest test --tier gate "${scope[@]}" "$@"
+
+# Fix what the checks can fix themselves.
+fix: fetch-builds
+	# No --workspace, as in `just check`: kodecs-h264-reference needs the .#reference-build shell,
+	# so fix its lints there by hand.
+	cargo clippy --fix --allow-staged --allow-dirty --all-targets --all-features
+	cargo shear --fix
+	cargo sort --workspace
+	cargo fmt --all

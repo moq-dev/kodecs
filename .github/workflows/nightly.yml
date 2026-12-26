@@ -44,7 +44,7 @@ jobs:
       # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
       # dev shell's shellHook puts the shim back ahead of its own Cargo. It comes after the
       # steps that only fetch, so they never see the key.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@fc4edb82c778ed8ca973d4398f542e490708ab27 # v0.39.24
         with:
           auth: oidc
 
@@ -83,7 +83,7 @@ jobs:
       # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
       # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
       # dev shell's shellHook puts the shim back ahead of its own Cargo.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@fc4edb82c778ed8ca973d4398f542e490708ab27 # v0.39.24
         with:
           auth: oidc
 
@@ -123,12 +123,12 @@ jobs:
             max-jobs = auto
 
       # Kixel Quest's shared mbx cache, as in the V4L2 job.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@fc4edb82c778ed8ca973d4398f542e490708ab27 # v0.39.24
         with:
           auth: oidc
 
       - name: Check
-        run: exec nix develop .#ci --command just semver
+        run: exec nix develop .#release --command just semver
 
   interop:
     name: RTMP and SRT interop
@@ -157,7 +157,7 @@ jobs:
       # Trades the job's OIDC token for a key to Kixel Quest's shared mbx cache, which decides
       # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
       # dev shell's shellHook puts the shim back ahead of its own Cargo.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@fc4edb82c778ed8ca973d4398f542e490708ab27 # v0.39.24
         with:
           auth: oidc
 
@@ -207,13 +207,13 @@ jobs:
             inputs-${{ runner.os }}-
 
       - &hosted-mbx
-        uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
+        uses: kixel-ai/quest/.github/actions/setup-mbx@fc4edb82c778ed8ca973d4398f542e490708ab27 # v0.39.24
         if: runner.environment != 'self-hosted'
         with:
           auth: oidc
 
       - &local-mbx
-        uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         if: runner.environment == 'self-hosted'
         id: mbx
         with:
@@ -286,9 +286,8 @@ jobs:
         # A lint or quest-check failure must not skip verify or Miri in Nightly.
         run: exec nix develop --command just ci --all --no-cache --no-phases
 
-  # One runner takes about 85 minutes to time every benchmark on both trees, past the hosted
-  # 60-minute budget, so bench-plan lists them and bench times a share of each on its own runner,
-  # pairing both trees there, and bench-report merges the shares and checks every one was timed.
+  # bench-plan lists the benchmarks, bench times a share of each on its own runner while pairing
+  # both trees, and bench-report merges the shares and checks every planned benchmark was timed.
   bench-plan:
     name: Plan Rust benchmarks
     runs-on: ubuntu-latest
@@ -354,7 +353,7 @@ jobs:
           # Skip setup and leave the matrix empty only on unchanged scheduled runs.
           if [[ $GITHUB_EVENT_NAME == schedule && -n $base ]]; then
             changes=$(git diff --name-only --no-renames "$base" HEAD -- \
-              'kodecs-*' Cargo.toml Cargo.lock inputs.txt 'flake.*' rust-toolchain.toml justfile)
+              'kodecs-*' Cargo.toml Cargo.lock inputs/ 'flake.*' rust-toolchain.toml justfile just/gate.just just/nightly.just)
             if [[ -z $changes ]]; then
               echo "Benchmark inputs unchanged since $base."
               exit 0
@@ -425,33 +424,46 @@ jobs:
       # whether the job writes (only a schedule on main), and puts mbx's Cargo shim on PATH. The
       # dev shell's shellHook puts the shim back ahead of its own Cargo. It comes after the
       # steps that only fetch, so they never see the key.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@fc4edb82c778ed8ca973d4398f542e490708ab27 # v0.39.24
         if: steps.baseline.outputs.run == 'true'
         with:
           auth: oidc
 
       # Lists this tree's benchmarks, so one added or removed since the baseline is timed or
       # dropped as a whole run would. Every shard holds every bench file's cases in turn, which
-      # spreads the slow decodes, and a shard of at most 64 keeps each job inside its budget as
-      # the suite grows.
+      # spreads the slow decodes, and a shard of at most 140 keeps each job inside its budget as
+      # the suite grows. Paired trees reuse unchanged external C references, so omit those cases
+      # from Nightly while retaining the complete list for local `just bench` runs.
       - name: Split benchmarks into shards
         id: list
         if: steps.baseline.outputs.run == 'true'
         shell: bash
+        env:
+          BENCH_BASE: ${{ steps.baseline.outputs.sha }}
         run: |
           # Default features keep Opus entropy tracing out of the timed encodes, and
           # kodecs-h264-reference's encode bench, behind encode-bench, out of the run.
           nix develop .#bench --command swole list -- --workspace --benches --locked \
             > "$RUNNER_TEMP/benchmarks.txt"
+          if [[ -n $BENCH_BASE ]]; then
+            changes=$(git diff --name-only --no-renames "$BENCH_BASE" HEAD -- \
+              flake.nix flake.lock inputs.txt inputs kodecs-opus-harness/build.rs)
+            if [[ -z $changes ]]; then
+              awk '!/::openh264\[|::ffmpeg\[|\[libopus-/' \
+                "$RUNNER_TEMP/benchmarks.txt" > "$RUNNER_TEMP/benchmarks.filtered"
+              mv "$RUNNER_TEMP/benchmarks.filtered" "$RUNNER_TEMP/benchmarks.txt"
+              echo "Filtered unchanged external C references for paired benchmark trees."
+            fi
+          fi
           matrix=$(jq -Rnc '
             [inputs] as $all
             | if ($all | length) == 0 or any($all[]; test("::") | not) then
                 error("expected one benchmark name a line from swole list")
               else . end
-            | (($all | length) + 63) / 64 | floor as $n
+            | (($all | length) + 139) / 140 | floor as $n
             | {include: [range($n) as $i | {
                 shard: "\($i + 1) of \($n)",
-                benchmarks: [$all | to_entries[] | select(.key % $n == $i) | .value]
+                benchmarks: [$all | to_entries[] | select((.key + (.key / $n | floor)) % $n == $i) | .value]
               }]}
           ' "$RUNNER_TEMP/benchmarks.txt")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
@@ -501,7 +513,7 @@ jobs:
             inputs-v2-${{ runner.os }}-
             inputs-${{ runner.os }}-
 
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@fc4edb82c778ed8ca973d4398f542e490708ab27 # v0.39.24
         with:
           auth: oidc
 
@@ -647,7 +659,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/shims/unzip"
           echo "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
 
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: just@1.59.0,cargo-nextest@0.9.154,cargo-shear@1.14.1,cargo-sort@2.1.5
 
@@ -714,7 +726,7 @@ jobs:
         run: bash .github/inputs-cache.sh cleanup "$KEY"
 
       # Kixel Quest's shared mbx cache, as on the Linux jobs.
-      - uses: kixel-ai/quest/.github/actions/setup-mbx@30239851d8b882026a69ec22d2e0c68ed79b5d22 # v0.39.22
+      - uses: kixel-ai/quest/.github/actions/setup-mbx@fc4edb82c778ed8ca973d4398f542e490708ab27 # v0.39.24
         with:
           auth: oidc
 

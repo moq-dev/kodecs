@@ -1,0 +1,73 @@
+# Stream through kodecs-v4l from the kernel's virtual camera, vivid, and through its virtual codec,
+# vicodec. Load both as .github/load-vivid.sh does first; without them the tests fail.
+# One thread: the tests share a vivid node, and a second stream configuring its queue gets EBUSY.
+[doc("Test V4L2 with the vivid and vicodec kernel modules.")]
+v4l2:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	# The crate is empty elsewhere, so the tests would pass by running none.
+	[ "$(uname -s)" = Linux ] || { echo "just v4l2 needs Linux" >&2; exit 1; }
+	cargo test -p kodecs-v4l --lib --locked -- --ignored --test-threads=1 vivid:: vicodec::
+
+# Run kodecs-pipewire's live tests against libpipewire 1.0, whose loops call back differently, from
+# the flake's .#pipewire-1_0 shell. The Nightly runs it.
+[doc("Test against PipeWire 1.0.")]
+pipewire-1_0:
+	nix develop .#pipewire-1_0 --command cargo test -p kodecs-pipewire --lib --locked
+
+# Run the ignored live interop tests of kodecs-rtmp and kodecs-srt against FFmpeg and libsrt's
+# srt-live-transmit over loopback, in the `.#interop` shell that has both. One thread: each test
+# runs its peers one at a time on host time.
+[doc("Run RTMP and SRT loopback tests with FFmpeg and libsrt.")]
+interop:
+	nix develop .#interop --command cargo test -p kodecs-rtmp -p kodecs-srt --features kodecs-srt/fuzz --test interop --locked -- --ignored --test-threads=1
+
+# Run the ignored kodecs-nvenc tests against the host NVIDIA driver on Linux, among them NVDEC's
+# decode of every ITU H.264 stream in scope.
+[doc("Test NVENC and NVDEC on NVIDIA hardware.")]
+nvidia: fetch-tests
+	#!/usr/bin/env bash
+	set -euo pipefail
+	[[ "$(uname -s)" == Linux ]] || { echo "just nvidia needs Linux" >&2; exit 1; }
+	# Adding the whole host directory can shadow the dev shell's libc.
+	driver_dir=$(mktemp -d)
+	trap 'rm -rf -- "$driver_dir"' EXIT
+	kodecs-nvenc/link-driver.sh "$driver_dir" libcuda.so.1 libnvidia-encode.so.1 libnvcuvid.so.1
+	LD_LIBRARY_PATH="$driver_dir" cargo test -p kodecs-nvenc --locked -- --ignored
+
+# Run the ignored kodecs-vaapi tests on each Intel and AMD render node in turn, with the
+# .#vaapi shell's libva, drivers, and FFmpeg. Fails if no such node exists, or if any
+# node lacks an encoder, decoder, or video processor the tests use. They include every H.264
+# conformance stream.
+[doc("Test VA-API on each Intel and AMD render node.")]
+vaapi: fetch-tests
+	#!/usr/bin/env bash
+	set -euo pipefail
+	[[ "$(uname -s)" == Linux ]] || { echo "just vaapi needs Linux" >&2; exit 1; }
+	# libva picks each node's driver itself; an inherited override would force one on every node.
+	unset LIBVA_DRIVER_NAME
+	nodes=()
+	for node in /dev/dri/renderD*; do
+		vendor=/sys/class/drm/${node##*/}/device/vendor
+		# A node with no PCI parent, such as vgem or an SoC GPU, has no vendor file.
+		[[ -r $vendor ]] || continue
+		# Intel's and AMD's PCI vendor IDs: kodecs-vaapi has no driver for another GPU.
+		case $(< "$vendor") in
+			0x8086 | 0x1002) nodes+=("$node") ;;
+		esac
+	done
+	if [[ ${#nodes[@]} -eq 0 ]]; then
+		echo "just vaapi: no Intel or AMD render node under /dev/dri" >&2
+		exit 1
+	fi
+	# Every node runs, so one GPU's failure does not hide another's.
+	failed=()
+	for node in "${nodes[@]}"; do
+		echo "just vaapi: testing $node" >&2
+		KODECS_VAAPI_DEVICE=$node nix develop .#vaapi --command \
+			cargo test -p kodecs-vaapi --lib --locked -- --ignored || failed+=("$node")
+	done
+	if [[ ${#failed[@]} -gt 0 ]]; then
+		echo "just vaapi: failed on ${failed[*]}" >&2
+		exit 1
+	fi

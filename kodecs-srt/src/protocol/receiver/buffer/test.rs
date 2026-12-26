@@ -527,6 +527,62 @@ fn late_drop_preserves_complete_message_after_gap() {
 }
 
 #[test]
+fn malformed_fragments_do_not_block_playout_without_late_drop() {
+	use PacketLocation as Loc;
+	let now = Instant::ZERO;
+	for prefix in [
+		&[(Loc::LAST, 1)][..],
+		&[(Loc::FIRST, 1)],
+		&[(Loc::FIRST, 2)], // A new FIRST breaks the message even if its number repeats.
+		&[(Loc::FIRST, 1), (Loc::LAST, 2)],
+	] {
+		let mut buf = ReceiveBuffer::new(TimeBase::new(now), Duration::ZERO, false, SeqNumber(0), PacketCount(4));
+		let packets = prefix.iter().chain(&[(Loc::ONLY, 2), (Loc::ONLY, 3)]);
+		for (seq, &(message_loc, number)) in packets.enumerate() {
+			let data = DataPacket {
+				seq_number: SeqNumber(seq as u32),
+				message_loc,
+				message_number: MsgNumber(number),
+				payload: Bytes::from(vec![seq as u8]),
+				..basic_pack()
+			};
+			buf.push_packet(now, data).unwrap();
+		}
+
+		for seq in prefix.len()..prefix.len() + 2 {
+			assert_eq!(
+				buf.pop_next_message(now),
+				Ok(Some((now, Bytes::from(vec![seq as u8])))),
+				"{prefix:?}"
+			);
+		}
+		assert_eq!(buf.permanent_drops(), prefix.len() as u64);
+		assert!(buf.is_drained());
+	}
+}
+
+#[test]
+fn a_gap_before_a_new_message_can_still_be_repaired() {
+	use PacketLocation as Loc;
+	let now = Instant::ZERO;
+	let mut buf = ReceiveBuffer::new(TimeBase::new(now), Duration::ZERO, false, SeqNumber(0), PacketCount(3));
+	let packet = |seq, message_loc| DataPacket {
+		seq_number: SeqNumber(seq),
+		message_loc,
+		payload: Bytes::from(vec![seq as u8]),
+		..basic_pack()
+	};
+	buf.push_packet(now, packet(0, Loc::FIRST)).unwrap();
+	buf.push_packet(now, packet(2, Loc::ONLY)).unwrap();
+	assert_eq!(buf.pop_next_message(now), Ok(None));
+
+	buf.push_packet(now, packet(1, Loc::LAST)).unwrap();
+	assert_eq!(buf.pop_next_message(now), Ok(Some((now, Bytes::from(vec![0, 1])))));
+	assert_eq!(buf.pop_next_message(now), Ok(Some((now, Bytes::from(vec![2])))));
+	assert_eq!(buf.permanent_drops(), 0);
+}
+
+#[test]
 fn explicit_drop_releases_the_next_message_without_late_drop() {
 	let start = Instant::ZERO;
 	let mut buf = ReceiveBuffer::new(
@@ -961,6 +1017,9 @@ fn finishing_keeps_only_deliverable_messages() {
 	let packets = [(0, Loc::ONLY), (1, Loc::FIRST), (3, Loc::LAST), (4, Loc::ONLY)];
 	assert_eq!(run(true, &packets), (vec![vec![0], vec![4]], 3));
 	assert_eq!(run(false, &packets), (vec![vec![0]], 4));
+
+	// A trailing LAST with no FIRST must not hold the buffer open.
+	assert_eq!(run(false, &[(0, Loc::ONLY), (1, Loc::LAST)]), (vec![vec![0]], 1));
 
 	// Nothing can be delivered.
 	assert_eq!(run(true, &[(5, Loc::FIRST)]), (vec![], 6));

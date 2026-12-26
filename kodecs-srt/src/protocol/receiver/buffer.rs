@@ -364,7 +364,7 @@ impl ReceiveBuffer {
 		count
 	}
 
-	// A skipped gap or an explicit drop makes the surrounding message undeliverable.
+	// Skip messages broken by a dropped packet or, without expiry, by invalid framing.
 	fn discard_abandoned_prefix(&mut self) {
 		// The packets at the front that may yet make a whole message.
 		let mut count = 0;
@@ -372,8 +372,12 @@ impl ReceiveBuffer {
 			let next = self.start + count as u32;
 			let received = self.received.get(count);
 			match received.filter(|data| data.seq_number == next) {
-				Some(data) if self.discarding_fragments && !data.message_loc.contains(PacketLocation::FIRST) => {
-					self.discard_before(next + 1);
+				Some(data)
+					if (self.discarding_fragments || !self.too_late_packet_drop)
+						&& !Self::valid_fragment(&self.received[0], count, data) =>
+				{
+					// Drop an orphan at the head. Otherwise retry this packet as a possible FIRST.
+					self.discard_before(if count == 0 { next + 1 } else { next });
 					count = 0;
 				}
 				Some(data) => {
@@ -426,17 +430,15 @@ impl ReceiveBuffer {
 		self.end += 1;
 	}
 
+	fn valid_fragment(first: &DataPacket, index: usize, data: &DataPacket) -> bool {
+		data.message_loc.contains(PacketLocation::FIRST) == (index == 0) && data.message_number == first.message_number
+	}
+
 	/// How many packets the message starting at `received[start]` takes, if they all arrived.
 	fn message_packet_count_at(&self, start: usize) -> Option<usize> {
 		let first = self.received.get(start)?;
-		if !first.message_loc.contains(PacketLocation::FIRST) {
-			return None;
-		}
 		for (index, data) in self.received.range(start..).enumerate() {
-			if data.seq_number != first.seq_number + index as u32
-				|| data.message_number != first.message_number
-				|| (index > 0 && data.message_loc.contains(PacketLocation::FIRST))
-			{
+			if data.seq_number != first.seq_number + index as u32 || !Self::valid_fragment(first, index, data) {
 				return None;
 			}
 			if data.message_loc.contains(PacketLocation::LAST) {
