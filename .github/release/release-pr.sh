@@ -24,14 +24,24 @@ fi
 if [[ -n $pr_number ]]; then
     git fetch origin "$branch"
     git checkout -B "$branch" "origin/$branch"
-    # Rebuild the branch tree from the planned main commit with a normal commit.
-    # This keeps the update fast-forwardable and avoids force-pushes.
-    git read-tree --reset -u "$GITHUB_SHA"
-    git diff --cached --quiet || {
+    # Make the planned main commit a real parent so the PR keeps the correct
+    # merge base, while resolving the refresh tree to exactly that commit.
+    merge_status=0
+    git merge --no-ff --no-commit --no-edit "$GITHUB_SHA" || merge_status=$?
+    if ((merge_status != 0)); then
+        # The old bump can overlap main's changelog or lockfile. Keep the merge
+        # parents, resolve the refresh tree to GITHUB_SHA, and commit that merge.
+        git read-tree -u "$GITHUB_SHA"
+    fi
+    if git rev-parse --verify -q MERGE_HEAD >/dev/null; then
+        git add -A
         git config user.name 'moq-bot'
         git config user.email 'moq-bot@users.noreply.github.com'
         git commit -m 'chore: refresh release branch'
-    }
+    elif ((merge_status != 0)); then
+        echo 'could not refresh the release branch merge' >&2
+        exit "$merge_status"
+    fi
 else
     branch="release-plz-$(date -u +%Y%m%d%H%M%S)"
     git checkout -B "$branch" "$GITHUB_SHA"
