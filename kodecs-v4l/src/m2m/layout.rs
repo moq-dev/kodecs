@@ -35,7 +35,8 @@ impl Layout {
 	/// `YU12`, and `YM12`.
 	///
 	/// Another format fails with [`io::ErrorKind::Unsupported`], and a `visible`
-	/// that reaches past the picture with [`io::ErrorKind::InvalidInput`].
+	/// that extends past the picture or starts between chroma samples (odd
+	/// `left` or `top`) with [`io::ErrorKind::InvalidInput`].
 	pub fn new(format: &Format, visible: Rect) -> io::Result<Self> {
 		let fits = |start: u32, len: u32, limit| start.checked_add(len).is_some_and(|end| end <= limit);
 		if !fits(visible.left, visible.width, format.width) || !fits(visible.top, visible.height, format.height) {
@@ -55,6 +56,12 @@ impl Layout {
 				))
 			}
 		};
+		if !visible.left.is_multiple_of(2) || !visible.top.is_multiple_of(2) {
+			return Err(io::Error::new(
+				io::ErrorKind::InvalidInput,
+				format!("4:2:0 crop origins must be even: {visible:?}"),
+			));
+		}
 		// Keyed on the planes rather than the fourcc, as a driver may answer a
 		// contiguous request with the format that splits them, or the reverse.
 		let contiguous = match format.planes.len() {
@@ -92,8 +99,8 @@ impl Layout {
 		// Chroma has half the samples in each direction, and two bytes a sample
 		// when interleaved, so a pixel column is then a byte column.
 		let (u, v) = match (interleaved, contiguous) {
-			(true, true) => (at(0, chroma_start, left / 2 * 2, top / 2, luma)?, None),
-			(true, false) => (at(1, 0, left / 2 * 2, top / 2, stride(1, width))?, None),
+			(true, true) => (at(0, chroma_start, left, top / 2, luma)?, None),
+			(true, false) => (at(1, 0, left, top / 2, stride(1, width.div_ceil(2) * 2))?, None),
 			(false, true) => {
 				let chroma = luma.div_ceil(2);
 				let v_start = chroma_start + chroma * height.div_ceil(2);

@@ -8,6 +8,8 @@ fn format(fourcc: &[u8; 4], width: u32, height: u32, planes: &[(u32, u32)]) -> F
 		fourcc: FourCC::new(fourcc),
 		width,
 		height,
+		color: Default::default(),
+		field: Default::default(),
 		planes: planes.iter().map(|&(stride, size)| Plane { stride, size }).collect(),
 	}
 }
@@ -58,6 +60,13 @@ fn a_missing_stride_is_the_width() {
 	assert_eq!(layout.u, at(0, 64 * 48, 64));
 }
 
+#[test]
+fn an_odd_nm12_width_rounds_up_the_uv_stride() {
+	let nm12 = format(b"NM12", 17, 2, &[(17, 17 * 2), (0, 0)]);
+	let layout = Layout::new(&nm12, Rect::new(17, 2)).unwrap();
+	assert_eq!(layout.u, at(1, 0, 18));
+}
+
 /// The crop moves each component, chroma half as far in each direction.
 #[test]
 fn a_crop_moves_every_component() {
@@ -99,6 +108,24 @@ fn a_rectangle_outside_the_picture_is_refused() {
 		Rect {
 			top: u32::MAX,
 			..Rect::new(320, 240)
+		},
+	] {
+		let err = Layout::new(&format, visible).unwrap_err();
+		assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{visible:?}");
+	}
+}
+
+#[test]
+fn odd_420_crop_origins_are_refused() {
+	let format = format(b"NV12", 320, 240, &[(320, 320 * 240 * 3 / 2)]);
+	for visible in [
+		Rect {
+			left: 1,
+			..Rect::new(318, 240)
+		},
+		Rect {
+			top: 1,
+			..Rect::new(320, 238)
 		},
 	] {
 		let err = Layout::new(&format, visible).unwrap_err();

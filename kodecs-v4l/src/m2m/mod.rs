@@ -30,7 +30,19 @@
 //! // The coded queue first: setting it may change the raw one.
 //! let coded = Request { size: Some(1 << 20), ..Request::new(1920, 1080, FourCC::new(b"H264")) };
 //! encoder.set_format(Queue::Capture, &coded)?;
-//! let raw = encoder.set_format(Queue::Output, &Request::new(1920, 1080, FourCC::new(b"NV12")))?;
+//! use kodecs_v4l::m2m::{Color, ColorSpace, Encoding, Quantization, Transfer};
+//! use kodecs_v4l::format::Code;
+//! let color = Color {
+//!     space: ColorSpace::Bt709,
+//!     encoding: Encoding::Bt709,
+//!     transfer: Transfer::Bt709,
+//!     quantization: Quantization::Limited,
+//! };
+//! let request = Request { color: Some(color), ..Request::new(1920, 1080, FourCC::new(b"NV12")) };
+//! let raw = encoder.set_format(Queue::Output, &request)?;
+//! if raw.color.space != Code::Known(color.space) {
+//!     println!("Driver selected {:?}", raw.color.space);
+//! }
 //! // The driver may have rounded 1080 up to 1088.
 //! let visible = encoder.set_crop(Rect::new(1920, 1080))?;
 //! let layout = Layout::new(&raw, visible)?;
@@ -93,7 +105,8 @@ use crate::v4l2::{self, vidioc};
 use crate::Fraction;
 
 mod format;
-pub use format::{Color, ColorSpace, Encoding, Format, Plane, Quantization, Rect, Request, Transfer};
+pub use crate::format::{ColorSpace, Encoding, Quantization, Transfer};
+pub use format::{Color, Format, Plane, Rect, Request};
 
 mod layout;
 pub use layout::{Component, Layout};

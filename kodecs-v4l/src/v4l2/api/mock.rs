@@ -181,11 +181,9 @@ impl State {
 			vidioc::VIDIOC_G_FMT => {
 				// SAFETY: as for REQBUFS.
 				let format = unsafe { &mut *argp.cast::<v4l2_format>() };
-				format.fmt.pix = Format {
-					size: IMAGE_LEN,
-					..Format::new(50, 40, FourCC::new(b"YUYV"))
-				}
-				.to_raw();
+				let mut capture = Format::new(50, 40, FourCC::new(b"YUYV"));
+				capture.size = IMAGE_LEN;
+				format.fmt.pix = capture.to_raw();
 			}
 			vidioc::VIDIOC_ENUM_FMT => {
 				// SAFETY: as for REQBUFS.

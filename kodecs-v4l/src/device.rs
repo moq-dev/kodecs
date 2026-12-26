@@ -75,12 +75,32 @@ impl Device {
 	}
 
 	/// Requests a capture format and returns the one the driver applied
-	/// (`VIDIOC_S_FMT`).
+	/// (`VIDIOC_S_FMT`). The driver chooses colorimetry and field order. Read
+	/// them with [`Format::color`] and [`Format::field`], even when reusing
+	/// a previously negotiated format as the request.
 	///
 	/// The driver adjusts an unsupported request to the closest format it
 	/// supports rather than failing, so check the result. Most drivers refuse
 	/// (`EBUSY`) while a [`Stream`](crate::io::mmap::Stream) is open, so set the
 	/// format before opening one.
+	///
+	/// ```no_run
+	/// use kodecs_v4l::format::{Code, Field, Format, FourCC};
+	/// use kodecs_v4l::{Device, m2m};
+	///
+	/// let request = Format::new(640, 480, FourCC::new(b"MJPG"));
+	/// let actual = Device::new(0)?.set_format(&request)?;
+	/// if actual.field() == Code::Known(Field::None) {
+	///     println!("Progressive frames");
+	/// }
+	/// match actual.color().quantization {
+	///     Code::Default => println!("Use the default range for this format"),
+	///     Code::Known(m2m::Quantization::Full) => println!("Full range"),
+	///     Code::Known(range) => println!("Range {range:?}"),
+	///     Code::Unknown(code) => println!("Unrecognized range {code}"),
+	/// }
+	/// # Ok::<(), std::io::Error>(())
+	/// ```
 	pub fn set_format(&self, format: &Format) -> io::Result<Format> {
 		// SAFETY: as in `format`, with S_FMT.
 		unsafe {

@@ -2,7 +2,10 @@ use std::cell::Cell;
 
 use super::*;
 use crate::control::{self, BitrateMode, FrameSkipMode, H264Level, H264Profile, HeaderMode};
-use crate::FourCC;
+use crate::{
+	format::{Code, Field},
+	FourCC,
+};
 
 const ANY: Ready = Ready::all();
 
@@ -114,6 +117,13 @@ mod mocked {
 		let format = encoder.set_format(Queue::Output, &Request::new(64, 48, nv12)).unwrap();
 		assert_eq!((format.width, format.height, format.fourcc), (64, 48, nv12));
 		assert_eq!(format.planes, [Plane { stride: 0, size: 0 }]);
+		assert_eq!(format.color.space, Code::Known(ColorSpace::Jpeg));
+		assert_eq!(format.color.quantization, Code::Known(Quantization::Full));
+		assert_eq!(
+			(format.color.encoding, format.color.transfer),
+			(Code::Default, Code::Default)
+		);
+		assert_eq!(format.field, Code::Known(Field::None));
 		{
 			let set = codec.state().output.format;
 			assert_eq!({ set.colorspace }, v4l2_colorspace_V4L2_COLORSPACE_JPEG);
@@ -155,6 +165,80 @@ mod mocked {
 		);
 		// The other queue has its own.
 		assert_eq!({ codec.state().capture.format.width }, 0);
+	}
+
+	#[test]
+	fn a_decoder_reports_each_color_code_and_field_order() {
+		let codec = Codec::new();
+		let decoder = Decoder::new(&codec.device()).unwrap();
+		use Code::{Default, Known, Unknown};
+		for (codes, expected) in [
+			((0, 0, 0, 0, 0), (Default, Default, Default, Default, Default)),
+			(
+				(1, 1, 1, 2, 9),
+				(
+					Known(ColorSpace::Smpte170m),
+					Known(Encoding::Bt601),
+					Known(Transfer::Bt709),
+					Known(Quantization::Limited),
+					Known(Field::InterlacedBt),
+				),
+			),
+			(
+				(3, 2, 1, 1, 1),
+				(
+					Known(ColorSpace::Bt709),
+					Known(Encoding::Bt709),
+					Known(Transfer::Bt709),
+					Known(Quantization::Full),
+					Known(Field::None),
+				),
+			),
+			(
+				(10, 6, 7, 2, 9),
+				(
+					Known(ColorSpace::Bt2020),
+					Known(Encoding::Bt2020),
+					Known(Transfer::Pq),
+					Known(Quantization::Limited),
+					Known(Field::InterlacedBt),
+				),
+			),
+			(
+				(u32::MAX, 255, 254, 253, 0x101),
+				(
+					Unknown(u32::MAX),
+					Unknown(255),
+					Unknown(254),
+					Unknown(253),
+					Unknown(0x101),
+				),
+			),
+		] {
+			{
+				let raw = &mut codec.state().capture.format;
+				raw.num_planes = 1;
+				(
+					raw.colorspace,
+					raw.__bindgen_anon_1.ycbcr_enc,
+					raw.xfer_func,
+					raw.quantization,
+					raw.field,
+				) = codes;
+			}
+			let format = decoder.format(Queue::Capture).unwrap();
+			let color = format.color;
+			assert_eq!(
+				(
+					color.space,
+					color.encoding,
+					color.transfer,
+					color.quantization,
+					format.field
+				),
+				expected
+			);
+		}
 	}
 
 	/// A plane count past the struct's array must not index it.
@@ -442,6 +526,11 @@ mod vicodec {
 				..Request::new(size.0, size.1, FourCC::new(b"YU12"))
 			};
 			let raw = encoder.set_format(Queue::Output, &raw).unwrap();
+			assert_eq!(raw.field, Code::Known(Field::None));
+			assert_eq!(raw.color.space, Code::Known(ColorSpace::Bt709));
+			assert_eq!(raw.color.encoding, Code::Known(Encoding::Bt709));
+			assert_eq!(raw.color.transfer, Code::Known(Transfer::Bt709));
+			assert_eq!(raw.color.quantization, Code::Known(Quantization::Limited));
 			assert_eq!(raw, encoder.format(Queue::Output).unwrap());
 			let visible = encoder.set_crop(Rect::new(size.0, size.1)).unwrap();
 			assert_eq!(visible, Rect::new(size.0, size.1));

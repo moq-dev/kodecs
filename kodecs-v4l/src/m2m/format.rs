@@ -1,5 +1,6 @@
 use std::{io, mem};
 
+use crate::format::{Code, ColorSpace, Colorimetry, Encoding, Field, Quantization, Transfer};
 use crate::sys::*;
 use crate::FourCC;
 
@@ -49,6 +50,10 @@ pub struct Format {
 	/// How each plane of a buffer is laid out, which [`Layout`](super::Layout)
 	/// works out for common raw formats
 	pub planes: Vec<Plane>,
+	/// Colours the driver negotiated, which may differ from [`Request::color`]
+	pub color: Colorimetry,
+	/// Field order as reported by the driver (`v4l2_field`)
+	pub field: Code<Field>,
 }
 
 /// One plane of a buffer.
@@ -73,58 +78,6 @@ pub struct Color {
 	pub transfer: Transfer,
 	/// The range samples span
 	pub quantization: Quantization,
-}
-
-/// A colour space (`v4l2_colorspace`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u32)]
-#[non_exhaustive]
-pub enum ColorSpace {
-	/// SMPTE 170M, for NTSC
-	Smpte170m = v4l2_colorspace_V4L2_COLORSPACE_SMPTE170M,
-	/// ITU-R BT.470 System B/G, for PAL
-	Bt470bg = v4l2_colorspace_V4L2_COLORSPACE_470_SYSTEM_BG,
-	/// ITU-R BT.709, for HDTV
-	Bt709 = v4l2_colorspace_V4L2_COLORSPACE_REC709,
-	/// ITU-R BT.2020, for UHDTV
-	Bt2020 = v4l2_colorspace_V4L2_COLORSPACE_BT2020,
-}
-
-/// A Y'CbCr encoding (`v4l2_ycbcr_encoding`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u32)]
-#[non_exhaustive]
-pub enum Encoding {
-	/// ITU-R BT.601
-	Bt601 = v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_601,
-	/// ITU-R BT.709
-	Bt709 = v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_709,
-	/// ITU-R BT.2020 with non-constant luminance
-	Bt2020 = v4l2_ycbcr_encoding_V4L2_YCBCR_ENC_BT2020,
-}
-
-/// A transfer function (`v4l2_xfer_func`), which has none for HLG.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u32)]
-#[non_exhaustive]
-pub enum Transfer {
-	/// ITU-R BT.709, which BT.601 and BT.2020 share
-	Bt709 = v4l2_xfer_func_V4L2_XFER_FUNC_709,
-	/// sRGB
-	Srgb = v4l2_xfer_func_V4L2_XFER_FUNC_SRGB,
-	/// SMPTE ST 2084, HDR's perceptual quantizer
-	Pq = v4l2_xfer_func_V4L2_XFER_FUNC_SMPTE2084,
-}
-
-/// The range samples span (`v4l2_quantization`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u32)]
-#[non_exhaustive]
-pub enum Quantization {
-	/// Every value
-	Full = v4l2_quantization_V4L2_QUANTIZATION_FULL_RANGE,
-	/// 16 to 235, or to 240 for chroma
-	Limited = v4l2_quantization_V4L2_QUANTIZATION_LIM_RANGE,
 }
 
 /// Part of a picture, in pixels from its top left corner.
@@ -218,6 +171,14 @@ impl Format {
 			fourcc: FourCC::from(pix.pixelformat),
 			width: pix.width,
 			height: pix.height,
+			color: Colorimetry::from_raw(
+				pix.colorspace,
+				// SAFETY: both members of the encoding union are u8.
+				unsafe { pix.__bindgen_anon_1.ycbcr_enc }.into(),
+				pix.xfer_func.into(),
+				pix.quantization.into(),
+			),
+			field: Field::from_raw(pix.field),
 			planes: planes
 				.iter()
 				.map(|plane| Plane {

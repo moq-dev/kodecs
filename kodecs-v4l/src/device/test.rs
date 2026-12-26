@@ -119,7 +119,7 @@ fn a_queue_admits_one_claim_at_a_time() {
 }
 
 mod vivid {
-	use crate::Format;
+	use crate::format::{Code, Format};
 
 	#[test]
 	#[ignore = "requires the vivid kernel module (`sudo modprobe vivid`)"]
@@ -130,6 +130,12 @@ mod vivid {
 		let actual = device.set_format(&requested).unwrap();
 		let active = device.format().unwrap();
 		assert_eq!(actual.fourcc, requested.fourcc);
+		assert_eq!(requested.field(), Code::Default);
+		assert_eq!(requested.color().space, Code::Default);
+		assert!(matches!(actual.field(), Code::Known(_)));
+		assert!(matches!(actual.color().space, Code::Known(_)));
+		assert_eq!(actual.color(), active.color());
+		assert_eq!(actual.field(), active.field());
 		assert_eq!(
 			(actual.width, actual.height, actual.fourcc, actual.stride, actual.size),
 			(active.width, active.height, active.fourcc, active.stride, active.size)

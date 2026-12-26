@@ -82,7 +82,7 @@ pub mod io;
 pub use {
 	capability::Capabilities,
 	device::Device,
-	format::{Format, FourCC},
+	format::{Colorimetry, Format, FourCC},
 	fraction::Fraction,
 	timestamp::Timestamp,
 };
