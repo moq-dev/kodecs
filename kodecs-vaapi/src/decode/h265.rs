@@ -581,6 +581,7 @@ impl Decoder {
 					return Err(anyhow!(DecodeErrorKind::MissingReference)
 						.context(format!("{name} names a missing H.265 reference picture")));
 				};
+				entry.1.check_reference()?;
 				if !current
 					.references
 					.iter()

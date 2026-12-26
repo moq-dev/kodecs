@@ -333,7 +333,10 @@ fn three_in_flight_round_trip_in_order() {
 		let mut units = Vec::new();
 		let mut take = |encoder: &mut Encoder| {
 			let start = stream.len();
-			let packet = encoder.receive(&mut stream).unwrap().unwrap();
+			let packet = encoder
+				.try_receive(&mut stream)
+				.unwrap()
+				.unwrap_or_else(|| encoder.receive(&mut stream).unwrap().unwrap());
 			assert_eq!(packet.keyframe, matches!(received, 0 | 4 | 5));
 			units.push(stream[start..].to_vec());
 			received += 1;
@@ -368,7 +371,10 @@ fn three_in_flight_round_trip_in_order() {
 		let mut out = Vec::new();
 		let mut index = 0;
 		let mut check = |decoder: &mut crate::decode::Decoder| {
-			let frame = decoder.receive(&mut out).unwrap().unwrap();
+			let frame = decoder
+				.try_receive(&mut out)
+				.unwrap()
+				.unwrap_or_else(|| decoder.receive(&mut out).unwrap().unwrap());
 			assert_eq!(frame.timestamp, index as u64);
 			assert!(
 				out == reference[index * size..(index + 1) * size],

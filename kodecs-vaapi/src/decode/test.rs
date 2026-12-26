@@ -422,6 +422,32 @@ fn a_failed_download_loses_only_its_picture() {
 	}
 }
 
+#[test]
+fn a_decode_failure_disqualifies_the_reference() {
+	use super::DecodeErrorKind;
+	use crate::mock::{Mock, State};
+	let (display, mock) = Mock::open(State::default());
+	let mut decoder = super::Decoder::from_display(display, crate::Codec::H264).unwrap();
+	let stream = Synthetic::new(64, false, kodecs_h264::PicOrderCnt::Decode);
+	decoder.submit(&stream.idr(), 0).unwrap();
+	mock.state().undecodable = vec![decoder.ready()[0].surface.id()];
+	let mut pixels = Vec::new();
+	assert!(matches!(
+		decoder.receive(&mut pixels).unwrap_err().kind,
+		DecodeErrorKind::Driver(_)
+	));
+	mock.state().undecodable.clear();
+	let inter = stream.inter(kodecs_h264::SliceType::P, 1);
+	assert_eq!(
+		decoder.submit(&inter, 1).unwrap_err().kind,
+		DecodeErrorKind::MissingReference
+	);
+	decoder.submit(&stream.idr(), 2).unwrap();
+	assert_eq!(decoder.receive(&mut pixels).unwrap().unwrap().timestamp, 2);
+	decoder.submit(&inter, 3).unwrap();
+	assert_eq!(decoder.receive(&mut pixels).unwrap().unwrap().timestamp, 3);
+}
+
 /// A failed export keeps the synced picture for download and keeps backpressure.
 #[test]
 fn export_failure_keeps_the_picture_for_download() {

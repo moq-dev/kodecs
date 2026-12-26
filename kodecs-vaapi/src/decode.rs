@@ -40,7 +40,7 @@
 //! hold 8-bit samples decoded the same way. Left and top cropping are rejected;
 //! right and bottom cropping are supported.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
@@ -951,6 +951,9 @@ impl H264 {
 
 		let (list0, list1) =
 			self.create_ref_pic_lists(&current.pic, &slice.header, &current.sps, &current.ref_pic_lists)?;
+		for target in list0.iter().chain(&list1).filter_map(|entry| entry.reference.as_ref()) {
+			target.check_reference()?;
+		}
 		let real = |list: &DpbPicRefList<'_, Handle>| {
 			list.iter()
 				.any(|entry| entry.reference.is_some() && !entry.pic.nonexisting)
@@ -1331,7 +1334,9 @@ type Handle = Rc<Target>;
 struct Target {
 	// Pin just the reference surfaces, never their own pending work: an IPPP
 	// chain must not retain an entire GOP. None before submission and after sync.
-	pending: RefCell<Option<Vec<Arc<PooledSurface>>>>,
+	pending: Cell<Option<Vec<Arc<PooledSurface>>>>,
+	// The DPB may retain a picture after a failed receive.
+	failed: Cell<Option<VaError>>,
 	sequence: Rc<Sequence>,
 	surface: Arc<PooledSurface>,
 	timestamp: u64,
@@ -1342,7 +1347,19 @@ struct Target {
 impl Target {
 	fn sync(&self) -> anyhow::Result<()> {
 		if let Some(_references) = self.pending.take() {
-			self.surface.get().sync().context("sync decoded picture")?;
+			self.failed.set(self.surface.get().sync().err());
+		}
+		if let Some(status) = self.failed.get() {
+			return Err(anyhow!(status).context("sync decoded picture"));
+		}
+		Ok(())
+	}
+
+	fn check_reference(&self) -> anyhow::Result<()> {
+		if let Some(status) = self.failed.get() {
+			return Err(anyhow!(status)
+				.context(format!("reference at timestamp {} failed to decode", self.timestamp))
+				.context(DecodeErrorKind::MissingReference));
 		}
 		Ok(())
 	}
@@ -1497,7 +1514,8 @@ impl Sequence {
 		let (width, height) = self.format.visible;
 		Ok(Rc::new(Target {
 			sequence: Rc::clone(self),
-			pending: RefCell::new(None),
+			pending: Cell::new(None),
+			failed: Cell::new(None),
 			surface: Arc::new(self.pool.alloc()?),
 			timestamp,
 			width,
@@ -1520,7 +1538,7 @@ fn run<'a>(
 		.context("picture render")?
 		.end()
 		.context("picture end")?;
-	picture.as_ref().pending.replace(Some(pinned));
+	picture.as_ref().pending.set(Some(pinned));
 	Ok(())
 }
 

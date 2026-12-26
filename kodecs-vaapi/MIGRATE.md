@@ -54,6 +54,10 @@ Match `DecodeError::kind` and inspect `std::error::Error::source` for details.
 Earlier output remains queued after a submission error. An export failure
 with kind `Surface` leaves the picture available for CPU download through
 `receive`. A failed sync or download loses that picture.
+A subsequent slice that refers to a picture known to have failed its sync
+returns `MissingReference`. Pictures submitted before the failure was known
+may already have used that reference. Resume at a random access point if
+the decoder reports a corrupt picture.
 
 ## kodecs-vaapi 0.6 -> 0.7
 
