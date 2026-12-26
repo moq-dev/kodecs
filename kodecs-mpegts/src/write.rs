@@ -321,7 +321,7 @@ pub fn adjust_splice(section: &mut [u8], offset: i128) {
 		return;
 	}
 	// A corrupt section stays corrupt rather than gaining a CRC that vouches for it.
-	if psi::CRC.checksum(section) != 0 {
+	if !psi::crc_ok(section) {
 		return;
 	}
 
@@ -333,7 +333,7 @@ pub fn adjust_splice(section: &mut [u8], offset: i128) {
 	section[5..9].copy_from_slice(&(adjusted as u32).to_be_bytes());
 
 	let body = section.len() - 4;
-	let crc = psi::CRC.checksum(&section[..body]);
+	let crc = psi::checksum(&section[..body]);
 	section[body..].copy_from_slice(&crc.to_be_bytes());
 }
 

@@ -2,6 +2,26 @@
 //! Check both decoders against the final ranges recorded in the vector.
 
 use kodecs_opus_harness::{Diff, Implementation, Version, vectors};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+	fn new() -> Self {
+		static NEXT: AtomicUsize = AtomicUsize::new(0);
+		let id = NEXT.fetch_add(1, Ordering::Relaxed);
+		let path = std::env::temp_dir().join(format!("kodecs-opus-{}-{id}", std::process::id()));
+		std::fs::create_dir(&path).unwrap();
+		Self(path)
+	}
+}
+
+impl Drop for TempDir {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_dir_all(&self.0);
+	}
+}
 
 #[test]
 fn rfc8251() {
@@ -40,8 +60,8 @@ fn check(number: usize) -> Vec<String> {
 			// Only a difference that survives rounding can affect opus_compare's verdict.
 			let pcm = vectors::to_i16(&actual.pcm);
 			if pcm != vectors::to_i16(&expected.pcm) {
-				let scratch = tempfile::tempdir().unwrap();
-				let verdict = vectors::compare(number, channels, &pcm, scratch.path(), false);
+				let scratch = TempDir::new();
+				let verdict = vectors::compare(number, channels, &pcm, &scratch.0, false);
 				if !verdict.pass {
 					failures.push(format!(
 						"testvector{number:02} {channels}ch kodecs-opus fails opus_compare: {verdict:?}"

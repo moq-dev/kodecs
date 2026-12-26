@@ -13,6 +13,8 @@ use kodecs_mpegts::release_clock::{Clock, Input};
 use kodecs_mpegts::step::{Routes, Steps, Verdict};
 use kodecs_mpegts::write::{NULL_PACKET, adaptation_packet, section_packets};
 
+mod section;
+
 thread_local! {
 	/// Bytes allocated by this thread. `const`, so the allocator reads it without allocating.
 	static ALLOCATED: Cell<usize> = const { Cell::new(0) };
@@ -49,16 +51,7 @@ const PACKETS: usize = 64;
 
 /// Section `number` of a 256-section PAT holding `entries` network PIDs.
 fn section(number: u8, entries: usize) -> Vec<u8> {
-	let length = 9 + 4 * entries;
-	let mut section = vec![0x00, 0xb0 | (length >> 8) as u8, length as u8];
-	section.extend_from_slice(&[0, 1, 0xc1, number, 255]);
-	section.extend([0, 0, 0xe0, 0x10].repeat(entries));
-	section.extend_from_slice(
-		&crc::Crc::<u32>::new(&crc::CRC_32_MPEG_2)
-			.checksum(&section)
-			.to_be_bytes(),
-	);
-	section
+	section::section(0, 1, 0, number, 255, &[0, 0, 0xe0, 0x10].repeat(entries))
 }
 
 fn renumber(packets: &mut [u8], cc: &mut u8) {

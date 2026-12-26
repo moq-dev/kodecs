@@ -44,7 +44,7 @@ pub enum Error {
 		/// The archive.
 		path: PathBuf,
 		/// What failed.
-		source: zip::result::ZipError,
+		source: rawzip::Error,
 	},
 
 	/// A decoded picture differs from the reference output.

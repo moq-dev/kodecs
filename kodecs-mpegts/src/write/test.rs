@@ -158,7 +158,7 @@ fn splice_lead_follows_clock_adjustment_and_preserves_bad_crc() {
 	let mut section = vec![
 		0xfc, 0x30, 22, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xf0, 5, 6, 0xfe, 0, 2, 0xbf, 0x20, 0, 0,
 	];
-	section.extend_from_slice(&psi::CRC.checksum(&section).to_be_bytes());
+	section.extend_from_slice(&psi::checksum(&section).to_be_bytes());
 	assert_eq!(splice_lead(&section, 90_000), Some(Duration::from_secs(1)));
 	adjust_splice(&mut section, 45_000);
 	assert!(psi::crc_ok(&section));
@@ -173,7 +173,7 @@ fn splice_lead_follows_clock_adjustment_and_preserves_bad_crc() {
 fn a_splice_command_running_into_the_crc_has_no_lead() {
 	// A time_signal declaring 5 bytes with room for 2 ahead of the CRC.
 	let mut section = vec![0xfc, 0x30, 17, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xf0, 5, 6, 0xfe, 0];
-	section.extend_from_slice(&psi::CRC.checksum(&section).to_be_bytes());
+	section.extend_from_slice(&psi::checksum(&section).to_be_bytes());
 	assert!(psi::crc_ok(&section));
 	assert_eq!(splice_lead(&section, 0), None);
 }

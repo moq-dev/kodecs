@@ -11,9 +11,10 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 kodecs-h264 = { path = "../kodecs-h264" }
+rawzip = "0.5.3"
 thiserror = "2"
-zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 # The conformance tests run every kernel set, and the kernel benchmarks time each kernel.

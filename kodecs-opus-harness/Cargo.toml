@@ -15,7 +15,7 @@ fuzz = []
 
 [dependencies]
 kodecs-opus = { path = "../kodecs-opus" }
-libloading = "0.9.1"
+libloading = "0.9"
 
 [build-dependencies]
 cc = "1.12.0"
@@ -23,7 +23,6 @@ cc = "1.12.0"
 [dev-dependencies]
 # Must speak the wire protocol of the swole CLI flake.nix pins.
 swole = "0.3.0"
-tempfile = "3.27.0"
 
 [[example]]
 name = "fuzz-seeds"

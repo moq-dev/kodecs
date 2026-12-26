@@ -68,7 +68,7 @@ fn a_refused_pat_reads_as_a_change_again() {
 			0xe1,
 			0,
 		];
-		section.extend(psi::CRC.checksum(&section).to_be_bytes());
+		section.extend(psi::checksum(&section).to_be_bytes());
 		section_packets(&mut ts, Pid(0), &section, false).unwrap();
 	}
 	let mut cc = 0;
@@ -182,7 +182,7 @@ fn a_restart_drops_the_section_begun() {
 		let table = |fill: u8| {
 			let mut section = vec![if pid == Pid::PAT { 0 } else { 0x42 }, 0xb0, 200, 0, 1, 0xc1, 0, 0];
 			section.resize(199, fill);
-			section.extend(crate::psi::CRC.checksum(&section).to_be_bytes());
+			section.extend(crate::psi::checksum(&section).to_be_bytes());
 			let mut ts = Vec::new();
 			section_packets(&mut ts, pid, &section, false).unwrap();
 			assert_eq!(ts.len(), 2 * 188);

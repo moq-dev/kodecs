@@ -16,12 +16,34 @@ use super::error::{Context, Result, ensure, ensure_supported, unsupported};
 use crate::descriptor::Descriptor;
 use crate::work::work;
 
-/// The checksum closing every long-form section.
-pub(crate) const CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_MPEG_2);
+/// CRC-32/MPEG-2 (ISO/IEC 13818-1 Annex A), MSB first with no final XOR.
+#[expect(clippy::indexing_slicing, reason = "both table indices are in 0..256")]
+pub(crate) fn checksum(bytes: &[u8]) -> u32 {
+	// A static keeps unoptimized builds from copying the table for each lookup.
+	static TABLE: [u32; 256] = {
+		let mut table = [0; 256];
+		let mut i = 0;
+		while i < table.len() {
+			let mut crc = (i as u32) << 24;
+			let mut bit = 0;
+			while bit < 8 {
+				crc = (crc << 1) ^ if crc >> 31 != 0 { 0x04c1_1db7 } else { 0 };
+				bit += 1;
+			}
+			table[i] = crc;
+			i += 1;
+		}
+		table
+	};
+	bytes.iter().fold(u32::MAX, |crc, &byte| {
+		let index = (crc >> 24) as u8 ^ byte;
+		(crc << 8) ^ TABLE[usize::from(index)]
+	})
+}
 
 /// Whether a section's trailing CRC-32/MPEG-2 matches the bytes before it.
 pub fn crc_ok(section: &[u8]) -> bool {
-	section.len() >= 4 && CRC.checksum(section) == 0
+	section.len() >= 4 && checksum(section) == 0
 }
 
 /// Encode the exporter's single-program PAT independently of TS packet boundaries.
@@ -84,7 +106,7 @@ fn finish_section(mut section: Vec<u8>) -> Result<bytes::Bytes> {
 	);
 	section[1] |= (length >> 8) as u8;
 	section[2] = length as u8;
-	let crc = CRC.checksum(&section);
+	let crc = checksum(&section);
 	section.extend_from_slice(&crc.to_be_bytes());
 	Ok(section.into())
 }
@@ -665,7 +687,7 @@ pub fn section(table_id: u8, extension: u16, version: u8, number: u8, last: u8, 
 	out.extend_from_slice(&extension.to_be_bytes());
 	out.extend_from_slice(&[0xc1 | (version << 1), number, last]);
 	out.extend_from_slice(body);
-	let crc = CRC.checksum(&out);
+	let crc = checksum(&out);
 	out.extend_from_slice(&crc.to_be_bytes());
 	out
 }

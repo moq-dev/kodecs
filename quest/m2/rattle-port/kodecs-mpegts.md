@@ -46,8 +46,8 @@ Implementation:
      per-module `#[forbid(unsafe_code)]` (replacing crate-root
      `#![forbid(unsafe_code)]` if the isolated generated `mir2rs` runtime lives
      in-crate, per [rattle-port/README.md](/quest/m2/rattle-port/README.md)).
-     Drop `bitstream-io`, `crc`, or `rustc-hash` where native Rattle modules
-     replace them cleanly, and update `kodecs-mpegts/README.md` to document the
+     Drop `rustc-hash` where native Rattle modules replace it cleanly,
+     and update `kodecs-mpegts/README.md` to document the
      Rattle MIR-proven vs tested boundary.
 3. **Verification**:
    - Prove all `.rt` modules via `snek` on x86-64 Linux, verify

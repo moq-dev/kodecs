@@ -1,6 +1,6 @@
 //! Program-specific and service information.
 use crate::Pid;
-use crate::psi::CRC;
+use crate::psi::checksum;
 use crate::work::work;
 use bytes::Bytes;
 use std::time::Duration;
@@ -161,7 +161,7 @@ pub fn sdt_service<'a>(sections: impl IntoIterator<Item = &'a Bytes>, service: u
 				out[2] = section_length as u8;
 				out[6] = 0;
 				out[7] = 0;
-				out.extend_from_slice(&CRC.checksum(&out).to_be_bytes());
+				out.extend_from_slice(&checksum(&out).to_be_bytes());
 				return Some(out);
 			}
 			off += len;

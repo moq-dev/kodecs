@@ -1,7 +1,7 @@
 //! DVB audio descriptors and the Opus-in-TS control header.
 use crate::{
 	Result,
-	error::{Context, bail, ensure, malformed},
+	error::{Context, bail, ensure},
 };
 use bytes::Bytes;
 
@@ -189,8 +189,6 @@ fn mapped(channels: u32, family: u8, streams: u8, coupled: u8, table: &[u8]) -> 
 	reason = "channel counts are encoded in at most eight bits and their sum needs nine"
 )]
 fn explicit_layout(data: &[u8]) -> Result<OpusConfig> {
-	use bitstream_io::BitRead;
-
 	let (&channel_count, rest) = data.split_first().context("truncated Opus channel configuration")?;
 	let (&family, rest) = rest.split_first().context("truncated Opus channel configuration")?;
 	ensure!(channel_count > 0, "Opus channel_count is zero");
@@ -206,13 +204,13 @@ fn explicit_layout(data: &[u8]) -> Result<OpusConfig> {
 		return Ok(OpusConfig::plain(u32::from(channel_count)));
 	}
 
-	let mut bits = bitstream_io::BitReader::endian(rest, bitstream_io::BigEndian);
-	let stream_count = read_bits(&mut bits, ceil_log2(u32::from(channel_count)))? + 1;
+	let mut bits = Bits { data: rest, pos: 0 };
+	let stream_count = bits.read(ceil_log2(u32::from(channel_count)))? + 1;
 	ensure!(
 		stream_count <= u32::from(channel_count),
 		"Opus stream_count {stream_count} exceeds channel_count {channel_count}"
 	);
-	let coupled = read_bits(&mut bits, ceil_log2(stream_count + 1))?;
+	let coupled = bits.read(ceil_log2(stream_count + 1))?;
 	ensure!(
 		coupled <= stream_count,
 		"Opus coupled_stream_count {coupled} exceeds stream_count {stream_count}"
@@ -226,15 +224,15 @@ fn explicit_layout(data: &[u8]) -> Result<OpusConfig> {
 	let silence = (1u32 << width) - 1;
 	let mut table = Vec::with_capacity(channel_count as usize);
 	for _ in 0..channel_count {
-		let entry = read_bits(&mut bits, width)?;
+		let entry = bits.read(width)?;
 		table.push(if entry == silence { 255 } else { entry as u8 });
 	}
-	while !bits.byte_aligned() {
-		let reserved = read_bits(&mut bits, 1)?;
+	while !bits.pos.is_multiple_of(8) {
+		let reserved = bits.read(1)?;
 		ensure!(reserved == 0, "nonzero reserved bits in Opus channel configuration");
 	}
 	ensure!(
-		bits.into_reader().is_empty(),
+		bits.pos / 8 == rest.len(),
 		"trailing bytes in Opus channel configuration"
 	);
 
@@ -254,11 +252,29 @@ fn ceil_log2(n: u32) -> u8 {
 	(u32::BITS - (n - 1).leading_zeros()) as u8
 }
 
-/// Read an `n`-bit field, MSB-first, from the bit-packed tail of an explicit Opus channel
-/// configuration. A zero-width field reads 0.
-fn read_bits(bits: &mut impl bitstream_io::BitRead, n: u8) -> Result<u32> {
-	bits.read_var(n.into())
-		.map_err(|_| malformed!("truncated Opus channel configuration"))
+struct Bits<'a> {
+	data: &'a [u8],
+	pos: usize,
+}
+
+impl Bits<'_> {
+	/// MSB first. A single channel has a zero-width stream count field.
+	#[expect(
+		clippy::arithmetic_side_effects,
+		reason = "at most 255 mappings and two counts of at most eight bits"
+	)]
+	fn read(&mut self, width: u8) -> Result<u32> {
+		let mut value = 0;
+		for _ in 0..width {
+			let byte = self
+				.data
+				.get(self.pos / 8)
+				.context("truncated Opus channel configuration")?;
+			value = (value << 1) | u32::from((byte >> (7 - self.pos % 8)) & 1);
+			self.pos += 1;
+		}
+		Ok(value)
+	}
 }
 
 /// Validate the complete PES before exposing any of its declared Opus units.

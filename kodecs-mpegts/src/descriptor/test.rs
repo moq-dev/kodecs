@@ -57,6 +57,10 @@ fn opus_channel_codes_keep_their_layout() {
 	let mono = ext(&[0x80, 0x81, 1, 0]).unwrap();
 	assert_eq!(mono.channels, 1);
 	assert!(mono.mapping.is_none());
+
+	// Zero stream-count bits, then one uncoupled bit and one silence bit.
+	let silent_mono = ext(&[0x80, 0x81, 1, 255, 0x40]).unwrap();
+	assert_eq!(mapping(&silent_mono), (255, 1, 0, vec![255]));
 }
 
 #[test]
@@ -73,6 +77,7 @@ fn a_reserved_or_unparseable_opus_channel_code_is_refused() {
 	}
 	assert!(err(&[0x80]).contains("no channel_config_code"));
 	assert!(err(&[0x80, 0x81]).contains("truncated"));
+	assert!(err(&[0x80, 0x81, 6, 1, 0x68, 0x42]).contains("truncated"));
 	assert!(err(&[0x80, 0x81, 0, 1]).contains("channel_count is zero"));
 	assert!(err(&[0x80, 0x81, 3, 0]).contains("family 0"));
 	assert!(err(&[0x80, 0x81, 2, 0, 0]).contains("trailing"));

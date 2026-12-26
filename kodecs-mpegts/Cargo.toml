@@ -17,9 +17,7 @@ rust-version.workspace = true
 fuzz = []
 
 [dependencies]
-bitstream-io = "4.10"
 bytes = "1"
-crc = "3"
 kodecs-h264 = { path = "../kodecs-h264", version = "0.6.1" }
 kodecs-h265 = { path = "../kodecs-h265", version = "0.4.3" }
 memchr = "2"
@@ -28,10 +26,9 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-proptest = "1.12.0"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 # Must speak the wire protocol of the swole CLI flake.nix pins.
 swole = "0.3.0"
-tracing-test = "0.2"
 
 # Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.

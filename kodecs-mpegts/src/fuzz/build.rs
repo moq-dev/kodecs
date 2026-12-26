@@ -7,7 +7,7 @@ use bytes::Bytes;
 use crate::Pid;
 use crate::descriptor::{Descriptor, opus_descriptors, opus_es_payload, registration};
 use crate::packet::{PACKET_SIZE, VersionNumber};
-use crate::psi::{Association, CRC, Es, Pat, Pmt, encode_pat, encode_pmt};
+use crate::psi::{Association, Es, Pat, Pmt, checksum, encode_pat, encode_pmt};
 use crate::write::{NULL_PACKET, PesUnit, adaptation_packet, number, pes_packets, section_packets, whole_pes_packets};
 
 pub(super) const PMT: Pid = Pid(0x1000);
@@ -20,7 +20,7 @@ pub(super) fn section(table_id: u8, body: &[u8]) -> Vec<u8> {
 	let len = body.len() + 4;
 	let mut out = vec![table_id, 0xb0 | (len >> 8) as u8, len as u8];
 	out.extend_from_slice(body);
-	let crc = CRC.checksum(&out);
+	let crc = checksum(&out);
 	out.extend_from_slice(&crc.to_be_bytes());
 	out
 }
@@ -46,7 +46,7 @@ pub(super) fn cue(pts: u64, insert: bool) -> Vec<u8> {
 /// Recompute a section's CRC.
 pub(super) fn reseal(section: &mut [u8]) {
 	let body = section.len() - 4;
-	let crc = CRC.checksum(&section[..body]);
+	let crc = checksum(&section[..body]);
 	section[body..].copy_from_slice(&crc.to_be_bytes());
 }
 

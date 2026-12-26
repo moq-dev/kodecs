@@ -62,7 +62,6 @@ unnameable_types = "warn"
 # its unoptimized DPBs, which they replay in about two seconds. kodecs-mpegts's property models lay
 # and read whole programs, over ten times faster optimized.
 [profile.dev.package]
-crc32fast.opt-level = 3
 klaw.opt-level = 3
 kodecs-h264-harness.opt-level = 3
 kodecs-h264-reference.opt-level = 3
@@ -72,4 +71,5 @@ kodecs-opus.opt-level = 3
 kodecs-opus-harness.opt-level = 3
 kodecs-rtmp.opt-level = 3
 kodecs-srt.opt-level = 3
+rawzip.opt-level = 3
 zlib-rs.opt-level = 3

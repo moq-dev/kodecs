@@ -41,14 +41,6 @@ pub fn pcr(packet: &TsPacket) -> Option<u64> {
 	Some(base * 300 + (u64::from(packet[10] & 1) << 8 | u64::from(packet[11])))
 }
 
-/// A long-form section around `body`, with its CRC.
-pub fn section(table: u8, extension: u16, version: u8, number: u8, last: u8, body: &[u8]) -> Vec<u8> {
-	let length = body.len() + 9;
-	let mut out = vec![table, 0xb0 | (length >> 8) as u8, length as u8];
-	out.extend(extension.to_be_bytes());
-	out.extend([0xc1 | version << 1, number, last]);
-	out.extend(body);
-	let crc = crc::Crc::<u32>::new(&crc::CRC_32_MPEG_2).checksum(&out);
-	out.extend(crc.to_be_bytes());
-	out
-}
+#[path = "../section/mod.rs"]
+mod section;
+pub use section::section;

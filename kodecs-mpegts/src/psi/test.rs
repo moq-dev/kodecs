@@ -49,6 +49,7 @@ fn pmt_encoding_round_trips_unnamed_stream_types() {
 
 #[test]
 fn crc_matches_mpeg2() {
+	assert_eq!(checksum(b"123456789"), 0x0376_e6e7);
 	// The single-program PAT ffmpeg writes: TSID 1, program 1 on PID 0x1000.
 	let pat = [
 		0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xf0, 0x00, 0x2a, 0xb1, 0x04, 0xb2,
@@ -89,7 +90,7 @@ fn pat_waits_for_every_section() {
 fn pat_skips_a_table_not_yet_in_force() {
 	let mut next = section(0, 1, 0, 0, 0, &[0x00, 0x01, 0xe1, 0x00]);
 	next[5] &= !0x01;
-	let crc = CRC.checksum(&next[..12]);
+	let crc = checksum(&next[..12]);
 	next[12..].copy_from_slice(&crc.to_be_bytes());
 	assert_eq!(push(&mut PatAssembler::default(), &next), None);
 }

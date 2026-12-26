@@ -8,6 +8,8 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use rawzip::CompressionMethod;
+
 use crate::{AccessUnits, Decoder, Error, Result, access_units, inputs};
 
 #[cfg(test)]
@@ -133,19 +135,36 @@ impl Archive {
 		Ok(bytes)
 	}
 
-	fn entry<T>(
-		&self,
-		name: &str,
-		read: impl FnOnce(&mut zip::read::ZipFile<'_, File>) -> std::io::Result<T>,
-	) -> Result<T> {
+	fn entry<T>(&self, name: &str, read: impl FnOnce(&mut dyn Read) -> std::io::Result<T>) -> Result<T> {
 		let zip = |source| Error::Zip {
 			path: self.path.clone(),
 			source,
 		};
 		let file = File::open(&self.path).map_err(|source| io(&self.path, source))?;
-		let mut archive = zip::ZipArchive::new(file).map_err(zip)?;
-		let mut entry = archive.by_name(name).map_err(zip)?;
-		read(&mut entry).map_err(|source| io(&self.path.join(name), source))
+		let mut buffer = vec![0; rawzip::RECOMMENDED_BUFFER_SIZE];
+		let archive = rawzip::ZipArchive::from_file(file, &mut buffer).map_err(zip)?;
+		let mut entries = archive.entries(&mut buffer);
+		while let Some(header) = entries.next_entry().map_err(zip)? {
+			if header.file_path().as_bytes() != name.as_bytes() {
+				continue;
+			}
+			let path = self.path.join(name);
+			if header.flags().is_encrypted() {
+				return Err(io(&path, std::io::Error::other("encrypted ZIP entry")));
+			}
+			let entry = archive.get_entry(header.wayfinder()).map_err(zip)?;
+			// Both callers read to EOF on success, so rawzip verifies the size and CRC.
+			return match header.compression_method() {
+				CompressionMethod::STORE => read(&mut entry.verifying_reader(entry.reader())),
+				CompressionMethod::DEFLATE => {
+					let decoder = flate2::read::DeflateDecoder::new(entry.reader());
+					read(&mut entry.verifying_reader(decoder))
+				}
+				method => Err(std::io::Error::other(format!("unsupported ZIP compression {method:?}"))),
+			}
+			.map_err(|source| io(&path, source));
+		}
+		Err(Error::Missing(format!("{} has no entry {name}", self.path.display())))
 	}
 }
 
