@@ -90,7 +90,7 @@ fn failed_calls_are_reported() {
 }
 
 #[test]
-fn synchronization_failure_retires_and_leaks_device_memory() {
+fn leaks_device_memory_on_synchronization_failure() {
 	let device = Mock::new();
 	let size = Size::new(4, 4);
 	let pool = Buffers::new(&device.shared(), size, 2).unwrap();

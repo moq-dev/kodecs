@@ -1,7 +1,7 @@
 //! The ITU-T H.264.1 conformance streams in kodecs-h264's scope, and checking a decoder's output
 //! against their reference output bit for bit.
 //!
-//! The archives are listed by URL and sha256 in `/inputs.txt` rather than committed, and
+//! The archives are listed by URL and sha256 in `/inputs/h264-conformance.txt` rather than committed, and
 //! `just fetch` downloads them into the shared input cache.
 
 use std::fs::File;

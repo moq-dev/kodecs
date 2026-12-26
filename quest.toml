@@ -1,7 +1,7 @@
 # The gate `just ci` runs on Linux and macOS, and so the merge queue (queue-build.yml): each test
 # runs its justfile recipe, at once with the others once the fast phase passes, and is skipped when
 # its inputs match a recorded pass. `paths` and `inputs` name every file a recipe reads; a pinned
-# input it fetches is covered by inputs.txt.
+# input it fetches is covered by its manifest in inputs/.
 #
 # A `workspace = "cargo"` test takes only the crates a change reaches and their dependents, and reads
 # those crates, the crates they build, and every manifest. Quest reuses a pass for exactly the same
@@ -23,7 +23,7 @@ task_cache = "public"
 # Isolated queue slots can read public kixel.quest passes, but not the fleet cache.
 ci = false
 # Select the full gate for workspace and gate definition changes, including lockfile-only diffs.
-invalidate_all = ["Cargo.toml", "Cargo.lock", "justfile", "quest.toml"]
+invalidate_all = ["Cargo.toml", "Cargo.lock", "justfile", "just/gate.just", "quest.toml"]
 # The flake also reads these. Quest tracks flake.nix and flake.lock automatically.
 shell = ["nix/", "rust-toolchain.toml"]
 
@@ -51,10 +51,10 @@ exclude_units = ["kodecs-h264-reference"]
 inputs = ["clippy.toml"]
 run = "just clippy $QUEST_UNITS"
 
-# Both embed inputs.txt, and kodecs-opus-harness builds the libopus it pins.
+# Track each harness's own manifests. The Opus build script also builds the pinned libopus.
 [tests.clippy.unit_inputs]
-kodecs-h264-harness = ["inputs.txt"]
-kodecs-opus-harness = ["inputs.txt"]
+kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
+kodecs-opus-harness = ["inputs/opus.txt"]
 
 # Only kodecs-h264-reference needs the reference libraries and bindgen.
 [tests.clippy-reference]
@@ -81,7 +81,7 @@ inputs = ["clippy.toml"]
 run = "just clippy-reference"
 
 [tests.clippy-reference.unit_inputs]
-kodecs-h264-harness = ["inputs.txt"]
+kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
 
 [tests.test]
 tier = "gate"
@@ -95,8 +95,8 @@ run = "just test-sandboxed $QUEST_UNITS"
 
 # The conformance streams and libopus they read are pinned there.
 [tests.test.unit_inputs]
-kodecs-h264-harness = ["inputs.txt"]
-kodecs-opus-harness = ["inputs.txt"]
+kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
+kodecs-opus-harness = ["inputs/opus.txt"]
 
 [tests.test-host]
 tier = "gate"
@@ -126,8 +126,8 @@ cpu_features = true
 run = "just doctest $QUEST_UNITS"
 
 [tests.doctest.unit_inputs]
-kodecs-h264-harness = ["inputs.txt"]
-kodecs-opus-harness = ["inputs.txt"]
+kodecs-h264-harness = ["inputs/h264-conformance.txt", "inputs/h264-clips.txt", "inputs/h264-sources.txt"]
+kodecs-opus-harness = ["inputs/opus.txt"]
 
 # Include all sources so new modules imported by the proof crate also trigger verification.
 [tests.verify]

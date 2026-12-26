@@ -20,7 +20,7 @@ pub enum Error {
 	/// picture, or an encoder an access unit out of order.
 	Unsupported(String),
 
-	/// An input is not where `just fetch` puts it, or `/inputs.txt` lists no such input.
+	/// An input is not where `just fetch` puts it, or no manifest in `/inputs/` lists it.
 	Missing(String),
 
 	/// Reading a file failed.

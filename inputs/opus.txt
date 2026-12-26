@@ -1,0 +1,14 @@
+# Test inputs too large or too foreign to commit, pinned by hash. `just fetch` downloads each
+# archive, checks its SHA-256, and unpacks it, minus its top directory, into
+# ${XDG_CACHE_HOME:-~/.cache}/kodecs/<sha256>/ (a .zip stays packed there, as archive.zip),
+# which build scripts and tests then read.
+# Builds and tests never touch the network, and fail when an input is missing.
+#
+# name	sha256	url
+
+# C libopus 1.6.1, the release kodecs-opus ports, which kodecs-opus-harness builds from source
+# to check it against.
+libopus-1.6.1	6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1	https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+
+# RFC 8251's Opus decoder test vectors.
+opus-testvectors	6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55	https://opus-codec.org/static/testvectors/opus_testvectors-rfc8251.tar.gz
