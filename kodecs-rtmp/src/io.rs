@@ -6,6 +6,9 @@ use crate::time::RtmpTimestamp;
 use bytes::{Buf, Bytes, BytesMut};
 use std::time::Duration;
 
+/// The maximum number of protocol-reply bytes that may wait to be sent.
+pub(crate) const MAX_REPLY_BYTES: usize = 256 * 1024;
+
 /// A connection's bytes in both directions, the handshake included.
 ///
 /// Every state of a connection carries it and hands it to the next, so a message read halfway
@@ -27,6 +30,8 @@ pub struct Io {
 	/// How many leading bytes of `outgoing` run through its last reply: everything but the
 	/// media a role queued since. `read` waits for them, so replies cannot pile up.
 	replies: usize,
+	/// Protocol-reply bytes queued since the last drain. Media queued by a role is not included.
+	pending_reply_bytes: usize,
 	/// `read` took bytes that no poll has exhausted yet.
 	unpolled: bool,
 	/// Nothing more is read or queued. What is already queued can still be sent.
@@ -74,6 +79,7 @@ impl Io {
 			connection: Connection::default(),
 			outgoing: BytesMut::new(),
 			replies: 0,
+			pending_reply_bytes: 0,
 			unpolled: false,
 			ended: false,
 		}
@@ -91,7 +97,8 @@ impl Io {
 	/// Fails with [`Error::Unpolled`], [`Error::Unsent`], or [`Error::Ended`] without taking
 	/// any of them when [`wants_read`](Self::wants_read) is false, and with
 	/// [`Error::Limit`] when more than 64 MiB would wait to be decoded, which a read of up to
-	/// 32 MiB never reaches.
+	/// 32 MiB never reaches. Polling the bytes can also fail with [`Error::Limit`] when the
+	/// protocol replies they trigger exceed 256 KiB before they are sent to the peer.
 	pub fn read(&mut self, bytes: &[u8]) -> Result<(), Error> {
 		self.readable()?;
 		if bytes.is_empty() {
@@ -119,6 +126,9 @@ impl Io {
 	pub fn sent(&mut self, count: usize) {
 		self.outgoing.advance(count);
 		self.replies = self.replies.saturating_sub(count);
+		if self.replies == 0 {
+			self.pending_reply_bytes = 0;
+		}
 	}
 
 	fn readable(&self) -> Result<(), Error> {
@@ -142,6 +152,7 @@ impl Io {
 			handshake.assert_bounded();
 		}
 		self.connection.deserializer.assert_bounded();
+		assert!(self.pending_reply_bytes <= MAX_REPLY_BYTES);
 	}
 
 	/// Advances the handshake with what was read, returning whether it has completed.
@@ -167,7 +178,7 @@ impl Io {
 				handshake,
 				response_bytes,
 			} => {
-				self.queue(&response_bytes);
+				self.queue_reply(&response_bytes)?;
 				self.handshake = Some(Handshaking::InProgress(handshake));
 				self.unpolled = false;
 				Ok(false)
@@ -176,7 +187,7 @@ impl Io {
 				response_bytes,
 				remaining_bytes,
 			} => {
-				self.queue(&response_bytes);
+				self.queue_reply(&response_bytes)?;
 				self.receive(&remaining_bytes)?;
 				Ok(true)
 			}
@@ -193,7 +204,7 @@ impl Io {
 		if message.is_none() && self.unpolled {
 			self.unpolled = false;
 			if let Some(ack) = self.connection.acknowledge(RtmpTimestamp::from_elapsed(now))? {
-				self.queue(&ack);
+				self.queue_reply(&ack)?;
 			}
 		}
 		Ok(message)
@@ -230,6 +241,9 @@ impl Io {
 		if self.ended {
 			return Err(Error::Ended);
 		}
+		if self.pending_reply_bytes.saturating_add(packet.len()) > MAX_REPLY_BYTES {
+			return Err(Error::Limit(crate::error::Limit::PendingReplies));
+		}
 		self.queue(packet);
 		Ok(())
 	}
@@ -247,6 +261,7 @@ impl Io {
 		if !reply.is_empty() {
 			self.outgoing.extend_from_slice(reply);
 			self.replies = self.outgoing.len();
+			self.pending_reply_bytes += reply.len();
 		}
 	}
 

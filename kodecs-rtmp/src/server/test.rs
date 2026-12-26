@@ -1,11 +1,12 @@
 use super::*;
-use crate::Unsupported;
 use crate::amf0;
 use crate::chunk_io::ChunkSerializer;
 use crate::drive::server::{Answer, Seen, drive};
 use crate::drive::{FRAME, HANDSHAKE, NOW, Replies, SEED, flush};
 use crate::handshake::Handshake;
+use crate::io::MAX_REPLY_BYTES;
 use crate::messages::PeerBandwidthLimitType;
+use crate::{Limit, Unsupported};
 use proptest::prelude::*;
 
 mod history;
@@ -393,8 +394,11 @@ fn unread_replies_stop_reading() {
 fn queued_media_does_not_stop_reading() {
 	let mut client = Client::default();
 	let mut player = player(&mut client);
-	player.send_video(FRAME, RtmpTimestamp::new(0)).unwrap();
+	for timestamp in 0..=(MAX_REPLY_BYTES / FRAME.len()) {
+		player.send_video(FRAME, RtmpTimestamp::new(timestamp as u32)).unwrap();
+	}
 	let media = player.io().outgoing().len();
+	assert!(media > MAX_REPLY_BYTES);
 	player.io().read(&client.encode(&Op::Ping(1))).unwrap();
 	assert!(!player.poll_closed(NOW).unwrap());
 	assert!(!player.io().wants_read());
@@ -408,6 +412,64 @@ fn queued_media_does_not_stop_reading() {
 	assert!(player.poll_closed(NOW).unwrap());
 	let error = player.send_video(FRAME, RtmpTimestamp::new(2));
 	assert!(matches!(error, Err(Error::Closed)));
+}
+
+/// A peer cannot make protocol replies grow without bound in one read.
+#[test]
+fn protocol_replies_are_bounded() {
+	let mut client = Client::default();
+	let connect = client.encode(&Op::Connect { app: "live" });
+	let create = client.encode(&Op::CreateStream);
+	let mut input = [connect, create].concat();
+	for index in 0..5000 {
+		let op = match index % 3 {
+			0 => Op::CreateStream,
+			1 => Op::KeylessRequest { publish: true },
+			_ => Op::KeylessRequest { publish: false },
+		};
+		input.extend(client.encode(&op));
+	}
+
+	let mut server = greeted();
+	server.io().read(&input).unwrap();
+	let Step::Failed { io, error } = server.poll_request(NOW) else {
+		panic!("the reply limit was not reached");
+	};
+	assert!(matches!(error, Error::Limit(Limit::PendingReplies)));
+	assert!(io.outgoing().len() <= MAX_REPLY_BYTES);
+}
+
+/// A valid maximum-length AMF0 application name does not make connect fail serialization.
+#[test]
+fn maximal_connect_app_succeeds() {
+	let app = "a".repeat(u16::MAX as usize);
+	let mut client = Client::default();
+	let object = HashMap::from([("app".to_owned(), string(&app))]);
+	let connect = client.command("connect", 0, Amf0Value::Object(object), vec![]);
+
+	let mut server = greeted();
+	server.io().read(&connect).unwrap();
+	let Step::Pending(mut server) = server.poll_request(NOW) else {
+		panic!("the maximum-length app name failed connect");
+	};
+	let mut replies = Replies::default();
+	replies.receive(&flush(server.io()));
+	let Some((
+		_,
+		_,
+		RtmpMessage::Amf0Command {
+			additional_arguments, ..
+		},
+	)) = replies.messages.iter().find(
+		|(_, _, message)| matches!(message, RtmpMessage::Amf0Command { command_name, .. } if command_name == "_result"),
+	)
+	else {
+		panic!("connect result is missing: {:?}", replies.messages);
+	};
+	let [Amf0Value::Object(status)] = &additional_arguments[..] else {
+		panic!("connect status is missing: {additional_arguments:?}");
+	};
+	assert_eq!(status.get("description"), Some(&string("Connection succeeded.")));
 }
 
 /// A frame too long for RTMP queues nothing and leaves the playback going.

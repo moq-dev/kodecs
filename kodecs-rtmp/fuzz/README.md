@@ -78,11 +78,12 @@ them, sends each of its own packets once, and holds less than a packet while wai
 With a real peer, both sides complete.
 
 `session`: nothing panics, whatever the driver answers. After each read the handshake
-holds less than a packet, and the chunk decoder's buffered input, chunk streams, and
-incomplete messages stay within the limits it enforces on a peer. Once polled dry with its
-replies sent, a connection reads on, and one that is over never does. Every byte sent back
-decodes on a peer decoder. The input split into reads and the same input whole give the
-driver the same messages and the peer the same replies, acknowledgements aside.
+holds less than a packet, and the chunk decoder's buffered input, chunk streams, incomplete
+messages, and pending protocol replies stay within the limits it enforces on a peer. Once polled
+dry with its replies sent, a connection reads on, and one that is over never does. Every byte sent
+back decodes on a peer decoder. The input split into reads and the same input whole give the
+driver the same messages and the peer the same replies, acknowledgements aside, unless the whole
+read exceeds the 256 KiB protocol-reply queue limit.
 
 ## When something fails
 

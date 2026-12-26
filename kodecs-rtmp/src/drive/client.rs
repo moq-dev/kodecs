@@ -14,13 +14,20 @@ pub(crate) enum Seen {
 	Error(String),
 }
 
+/// Why a role did not finish. A publisher can fail while queuing its final protocol reply, while
+/// a player simply continues driving after the finish mode is selected.
+pub(crate) enum FinishError<R> {
+	Continue(R),
+	Failed(Error),
+}
+
 /// A role under test, polled alike.
 pub(crate) trait Driven: Role + Sized {
 	fn io(&mut self) -> &mut Io;
 	fn connected(&self) -> &Connected;
 	fn poll(&mut self) -> Result<Option<Message>, Error>;
 	/// Sends a frame and finishes, which only a publisher can.
-	fn finish(self) -> Result<Io, Self>;
+	fn finish(self) -> Result<Io, FinishError<Self>>;
 }
 
 impl Driven for Publisher {
@@ -36,9 +43,14 @@ impl Driven for Publisher {
 		Ok(self.poll_status(NOW)?.map(Message::Status))
 	}
 
-	fn finish(mut self) -> Result<Io, Self> {
-		self.send_video(FRAME, RtmpTimestamp::new(5)).unwrap();
-		Ok(self.finish(NOW).unwrap())
+	fn finish(mut self) -> Result<Io, FinishError<Self>> {
+		if let Err(failure) = self.send_video(FRAME, RtmpTimestamp::new(5)) {
+			return Err(FinishError::Failed(failure));
+		}
+		match self.finish(NOW) {
+			Ok(io) => Ok(io),
+			Err(failure) => Err(FinishError::Failed(failure)),
+		}
 	}
 }
 
@@ -55,8 +67,8 @@ impl Driven for Player {
 		self.poll_message(NOW)
 	}
 
-	fn finish(self) -> Result<Io, Self> {
-		Err(self)
+	fn finish(self) -> Result<Io, FinishError<Self>> {
+		Err(FinishError::Continue(self))
 	}
 }
 
@@ -88,7 +100,8 @@ fn run<'a, R: Driven>(driver: &mut Driver<Seen, impl Iterator<Item = &'a [u8]>>,
 	if finish {
 		role = match role.finish() {
 			Ok(mut io) => return driver.finish(&mut io, Seen::Finished),
-			Err(role) => role,
+			Err(FinishError::Continue(role)) => role,
+			Err(FinishError::Failed(failure)) => return driver.stop(error(failure)),
 		};
 	}
 	loop {

@@ -20,8 +20,8 @@ use std::fmt::Debug;
 /// publishes. The quotient modulo 4 picks how a server answers the request: 0 accepts it, 1
 /// rejects it, 2 accepts it and finishes a playback, and 3 reads on before accepting it. On 2 a
 /// client finishes its publish once accepted. The second byte sets how the rest splits into
-/// reads, with 0 keeping it whole, which must not change what either end sees. Returns whether
-/// the connection never failed.
+/// reads, with 0 keeping it whole, which must not change what either end sees unless the whole read
+/// exceeds the protocol-reply queue limit. Returns whether the connection never failed.
 pub fn session(data: &[u8]) -> bool {
 	run(data, &mut BTreeSet::new())
 }
@@ -63,10 +63,15 @@ pub(super) fn run(data: &[u8], reached: &mut BTreeSet<Milestone>) -> bool {
 	let finish = answer == Answer::Finish;
 	match mode % 3 {
 		0 => {
-			let seen = split_alike(*split, reached, |split| {
-				let server = Server::new(server::Config::default(), SEED);
-				serve(server, reads(split, input), answer)
-			});
+			let seen = split_alike(
+				*split,
+				reached,
+				|seen| matches!(seen, ServerSeen::Error(error) if error.contains("pending replies")),
+				|split| {
+					let server = Server::new(server::Config::default(), SEED);
+					serve(server, reads(split, input), answer)
+				},
+			);
 			let mut failed = false;
 			for seen in seen {
 				match seen {
@@ -91,18 +96,23 @@ pub(super) fn run(data: &[u8], reached: &mut BTreeSet<Milestone>) -> bool {
 		}
 		mode => {
 			let config = client::Config::default;
-			let seen = split_alike(*split, reached, |split| match mode {
-				1 => dial(
-					Client::play(config(), "live", "stream", SEED),
-					reads(split, input),
-					finish,
-				),
-				_ => dial(
-					Client::publish(config(), "live", "stream", SEED),
-					reads(split, input),
-					finish,
-				),
-			});
+			let seen = split_alike(
+				*split,
+				reached,
+				|seen| matches!(seen, ClientSeen::Error(error) if error.contains("pending replies")),
+				|split| match mode {
+					1 => dial(
+						Client::play(config(), "live", "stream", SEED),
+						reads(split, input),
+						finish,
+					),
+					_ => dial(
+						Client::publish(config(), "live", "stream", SEED),
+						reads(split, input),
+						finish,
+					),
+				},
+			);
 			let mut failed = false;
 			for seen in seen {
 				match seen {
@@ -128,11 +138,15 @@ pub(super) fn run(data: &[u8], reached: &mut BTreeSet<Milestone>) -> bool {
 fn split_alike<S: Debug + PartialEq>(
 	split: u8,
 	reached: &mut BTreeSet<Milestone>,
+	is_reply_limit: impl Fn(&S) -> bool,
 	drive: impl Fn(u8) -> Outcome<S>,
 ) -> Vec<S> {
 	let outcome = drive(split);
 	if split != 0 {
-		assert_eq!(outcome, drive(0), "splitting the input changed the connection");
+		let whole = drive(0);
+		if !whole.seen.iter().any(&is_reply_limit) {
+			assert_eq!(outcome, whole, "splitting the input changed the connection");
+		}
 	}
 	let Replies { messages, .. } = &outcome.replies;
 	let window = |message: &&(u32, u32, RtmpMessage)| matches!(message.2, RtmpMessage::WindowAcknowledgement { .. });

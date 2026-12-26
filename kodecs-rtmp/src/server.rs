@@ -88,8 +88,8 @@ use std::time::Duration;
 pub struct Config {
 	/// Properties for the command object of `connect`'s result, such as the Enhanced RTMP
 	/// `videoFourCcInfoMap`, `audioFourCcInfoMap`, and `capsEx`. They replace the built-in
-	/// `fmsVer` and `capabilities` where they collide. One that does not fit AMF0 fails every
-	/// client's connect.
+	/// `fmsVer` and `capabilities` where they collide. One that does not fit AMF0 or makes the
+	/// connect result exceed the protocol-reply queue limit fails every client's connect.
 	pub connect_properties: HashMap<String, Amf0Value>,
 }
 

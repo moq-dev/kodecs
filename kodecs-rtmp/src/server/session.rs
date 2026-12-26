@@ -213,8 +213,8 @@ impl Session {
 
 		let transaction_id = connect.transaction_id;
 		let connect = Connect::parse(connect.object).ok_or(Error::NoAppName)?;
-		let description = format!("Successfully connected on app: {}", connect.app);
-		let mut status = status_object("status", "NetConnection.Connect.Success", &description);
+		let description = "Connection succeeded.";
+		let mut status = status_object("status", "NetConnection.Connect.Success", description);
 		status.insert("objectEncoding".to_owned(), Amf0Value::Number(connect.object_encoding));
 		self.state = State::Connected(connect);
 		let result = RtmpMessage::command(

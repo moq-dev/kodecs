@@ -134,6 +134,11 @@ impl<'a, S, I: Iterator<Item = &'a [u8]>> Driver<S, I> {
 		assert!(matches!(io.read(&[0]), Err(Error::Ended)));
 	}
 
+	/// Stops after an operation consumed its connection while returning an error.
+	fn stop(&mut self, last: S) {
+		self.seen.push(last);
+	}
+
 	fn outcome(mut self) -> Outcome<S> {
 		let chunks = self.sent.split_off(self.sent.len().min(HANDSHAKE));
 		let mut replies = Replies::default();

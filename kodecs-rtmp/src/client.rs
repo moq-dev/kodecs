@@ -106,7 +106,8 @@ pub struct Config {
 	pub tc_url: Option<String>,
 	/// Properties for `connect`'s command object, such as the Enhanced RTMP `capsEx` and
 	/// `fourCcList`. They replace the built-in `app`, `tcUrl`, `flashVer`, and
-	/// `objectEncoding` where they collide.
+	/// `objectEncoding` where they collide. Properties that make a protocol reply exceed the queue
+	/// limit fail the connection.
 	pub connect_properties: HashMap<String, Amf0Value>,
 }
 
@@ -326,7 +327,9 @@ impl Publisher {
 	}
 
 	/// Tells the server the publish is over. Send what the returned [`Io`] still holds, then close
-	/// the connection. Fails as [`send_video`](Self::send_video) does.
+	/// the connection. Fails as [`send_video`](Self::send_video) does, or with
+	/// [`Error::Limit`] when the final protocol reply would exceed the pending
+	/// reply limit.
 	pub fn finish(mut self, now: Duration) -> Result<Io, Error> {
 		let id = self.stream.id;
 		let delete = RtmpMessage::command("deleteStream", 0.0, Amf0Value::Null, vec![Amf0Value::Number(id.into())]);

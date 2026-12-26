@@ -14,7 +14,7 @@
 //! `session` feeds a peer's bytes, split into reads, through a whole server or client connection
 //! whose driver answers as the input chooses. It checks that the decoder's retained state stays
 //! within its own limits, that everything sent back decodes, and that the split changes nothing
-//! either end sees.
+//! either end sees, except when one whole read exceeds the protocol-reply queue limit.
 //!
 //! The bodies live here rather than in `fuzz/fuzz_targets/` so the tests replay them on stable,
 //! and so they can reach crate-private state.

@@ -40,10 +40,8 @@ Implementation:
    - Port `kodecs-rtmp/src/{messages/*,capabilities.rs,connection.rs,client/*,server/*,drive/*,io.rs}`
      to proven `#![total]` / `#![never_panics]` `.rt` modules enforcing
      `MAX_STREAMS = 256`, `MAX_ASSEMBLY`, `MAX_INPUT`, and the pending-reply and
-     `connect`-description bounds from
-     [rtmp-adversarial-bounds.md](/quest/m1/rtmp-adversarial-bounds.md) (as well
-     as any additive error taxonomy from
-     [ingest-error-taxonomy.md](https://github.com/moq-dev/kodecs/pull/618)) directly in
+     `connect`-description bounds from the landed RTMP adversarial-bounds
+     implementation and additive error taxonomy directly in
      proven MIR.
    - Keep `bytes::Bytes`, RNG injection, and public Rust API types/traits in
      thin Rust shell modules guarded with per-module `#[forbid(unsafe_code)]`
@@ -76,6 +74,6 @@ Implementation:
 - [Completed RTMP chunk serializer backward-timestamp wrapping and Type 0 to Type 3 interop](https://github.com/moq-dev/kodecs/pull/612) - preserve serializer backward-timestamp Type 0 fallback and Type 0 -> Type 2 hardening in graduated `kodecs_rtmp_wire`
 - [kixel-ai/rattle2#381](https://github.com/kixel-ai/rattle2/issues/381) - upstream `kodecs_rtmp_wire` chunk timestamp fix
 - [Rewrite kodecs-rtmp chunk deserializer and replace Io::outgoing with zero-copy vectored TX](/quest/m2/kodecs-rtmp-throughput.md) - gated on this port
-- [Bound kodecs-rtmp per-read reply amplification and fix connect description overflow](/quest/m1/rtmp-adversarial-bounds.md) - preserve reply and `connect` description bounds in Rattle
-- [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](https://github.com/moq-dev/kodecs/pull/618) - preserve additive `Error::Limit` variants if landed first
+- Preserve the landed RTMP reply and `connect` description bounds in Rattle.
+- Preserve the landed additive `Error::Limit` variants in Rattle.
 - [Extract sans-IO kodecs-flv](/quest/m2/kodecs-flv.md) - sibling Rattle container sharing FLV tag / AMF0 script-tag concepts

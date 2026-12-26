@@ -67,15 +67,24 @@ fn run<'a>(driver: &mut Driver<Seen, impl Iterator<Item = &'a [u8]>>, mut server
 
 	match request {
 		Request::Publish(publish) if answer == Answer::Reject => {
-			let mut io = publish.reject("NetStream.Publish.Denied", "no", NOW).unwrap();
+			let mut io = match publish.reject("NetStream.Publish.Denied", "no", NOW) {
+				Ok(io) => io,
+				Err(failure) => return driver.stop(error(failure)),
+			};
 			driver.finish(&mut io, Seen::Rejected);
 		}
 		Request::Play(play) if answer == Answer::Reject => {
-			let mut io = play.reject("NetStream.Play.Failed", "no", NOW).unwrap();
+			let mut io = match play.reject("NetStream.Play.Failed", "no", NOW) {
+				Ok(io) => io,
+				Err(failure) => return driver.stop(error(failure)),
+			};
 			driver.finish(&mut io, Seen::Rejected);
 		}
 		Request::Publish(publish) => {
-			let mut publisher = publish.accept(NOW).unwrap();
+			let mut publisher = match publish.accept(NOW) {
+				Ok(publisher) => publisher,
+				Err(failure) => return driver.stop(error(failure)),
+			};
 			loop {
 				match publisher.poll_message(NOW) {
 					Ok(Some(Message::End)) => return driver.finish(publisher.io(), Seen::Message(Message::End)),
@@ -87,11 +96,18 @@ fn run<'a>(driver: &mut Driver<Seen, impl Iterator<Item = &'a [u8]>>, mut server
 			}
 		}
 		Request::Play(play) => {
-			let mut player = play.accept(NOW).unwrap();
+			let mut player = match play.accept(NOW) {
+				Ok(player) => player,
+				Err(failure) => return driver.stop(error(failure)),
+			};
 			if answer == Answer::Finish {
 				player.send_video(FRAME, RtmpTimestamp::new(5)).unwrap();
 				player.send_audio(FRAME, RtmpTimestamp::new(6)).unwrap();
-				return driver.finish(&mut player.finish(NOW).unwrap(), Seen::Finished);
+				let mut io = match player.finish(NOW) {
+					Ok(io) => io,
+					Err(failure) => return driver.stop(error(failure)),
+				};
+				return driver.finish(&mut io, Seen::Finished);
 			}
 			loop {
 				match player.poll_closed(NOW) {
