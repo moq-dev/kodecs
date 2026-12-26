@@ -7,7 +7,6 @@ use crate::{loop_::Timeout, main_loop::MainLoopRc, tests::run};
 
 fn mainloop() -> MainLoopRc {
 	crate::loader::load_test();
-	crate::init();
 	MainLoopRc::new(None).unwrap()
 }
 

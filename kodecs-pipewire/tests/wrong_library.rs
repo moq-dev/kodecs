@@ -11,6 +11,5 @@ fn wrong_library_fails_every_constructor() {
 	let error = unsafe { kodecs_pipewire::load_from(path) }.unwrap_err().to_string();
 	assert!(error.contains("undefined symbol: pw_"), "{error}");
 	assert_eq!(kodecs_pipewire::load().unwrap_err().to_string(), error);
-	kodecs_pipewire::init();
 	assert!(matches!(MainLoopRc::new(None), Err(Error::Load(e)) if e.to_string() == error));
 }

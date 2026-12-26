@@ -114,9 +114,10 @@ impl CoreRc {
 	/// - [`Error::SpaError`] if the request cannot be sent or the loop cannot be polled
 	///
 	/// # Panics
-	/// While this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer), which events could unmap.
+	/// While this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer) or runs a
+	/// [`remove_buffer`](crate::stream::ListenerLocalBuilder::remove_buffer) callback.
 	pub fn roundtrip(&self, timeout: Duration) -> Result<(), Error> {
-		crate::buffer::assert_none_dequeued("run a loop");
+		crate::stream::assert_can_iterate();
 		let start = Instant::now();
 		let outcome = Rc::new(RefCell::new(None));
 		let pending = self.sync(0)?;

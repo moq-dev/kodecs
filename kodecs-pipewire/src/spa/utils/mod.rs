@@ -1,6 +1,4 @@
 //! Streaming value types.
-mod direction;
-pub use direction::Direction;
 pub mod dict;
 pub mod result;
 /// A ratio of two integers, such as frames per second.

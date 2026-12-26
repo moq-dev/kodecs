@@ -15,7 +15,6 @@ const CHILD: &str = "KODECS_PIPEWIRE_SOURCE_ABORT_CHILD";
 fn failed_source_aborts_with_errno() {
 	if std::env::var_os(CHILD).is_some() {
 		crate::loader::load_test();
-		crate::init();
 		let mainloop = MainLoopRc::new(None).unwrap();
 		// epoll refuses a descriptor it already polls.
 		let io = Rc::new(UnixStream::pair().unwrap().0);

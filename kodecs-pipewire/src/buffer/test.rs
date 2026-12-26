@@ -9,7 +9,7 @@ use std::{
 		unix::fs::FileExt,
 	},
 	rc::Rc,
-	time::Instant,
+	time::{Duration, Instant},
 };
 
 use super::Lease;
@@ -29,9 +29,11 @@ use crate::{
 		},
 		param::{ParamBuffers, ParamMeta, ParamType, video::VideoFormat},
 		pod::{Object, PodBuf, Property, Value},
-		utils::{Direction, Id, Point, Rectangle, Region, SpaTypes},
+		utils::{Id, Point, Rectangle, Region, SpaTypes},
 	},
-	stream::{StreamFlags, StreamListener, StreamRc, StreamState},
+	stream::{
+		Connect, Direction, Input, InputStream, Output, OutputStream, Stream, StreamFlags, StreamListener, StreamState,
+	},
 	tests::{DEADLINE, Daemon, connect, setup, video_format},
 };
 
@@ -184,10 +186,10 @@ struct Sink {
 
 /// A producer and consumer linked through a private daemon.
 struct Rig {
-	source: StreamRc,
-	sink: Option<StreamRc>,
+	source: OutputStream,
+	sink: Option<InputStream>,
 	seen: Rc<Sink>,
-	_listeners: (StreamListener<()>, StreamListener<()>),
+	_listeners: (StreamListener<Output>, StreamListener<Input>),
 	link: Option<Link>,
 	core: CoreRc,
 	_context: ContextRc,
@@ -198,11 +200,21 @@ struct Rig {
 impl Rig {
 	/// Link streams sharing `kind` memory, returning once a frame arrives.
 	fn new(kind: DataType, allocate: Allocate, flags: StreamFlags) -> Self {
+		Self::with_sink(kind, allocate, flags, |_| {})
+	}
+
+	fn with_sink(
+		kind: DataType,
+		allocate: Allocate,
+		flags: StreamFlags,
+		configure: impl FnOnce(&mut crate::properties::PropertiesBox),
+	) -> Self {
 		let (daemon, mainloop, context) = setup();
 		let core = connect(&daemon, &context);
-		let video = properties! { *keys::MEDIA_TYPE => "Video" };
-		let source = StreamRc::new(core.clone(), "kodecs-allocator", video.clone()).unwrap();
-		let sink = StreamRc::new(core.clone(), "kodecs-importer", video).unwrap();
+		let mut video = properties! { *keys::MEDIA_TYPE => "Video" };
+		let source = OutputStream::new(core.clone(), "kodecs-allocator", video.clone()).unwrap();
+		configure(&mut video);
+		let sink = InputStream::new(core.clone(), "kodecs-importer", video).unwrap();
 		let seen = Rc::new(Sink {
 			take: Cell::new(Take::Return),
 			leases: RefCell::default(),
@@ -216,30 +228,33 @@ impl Rig {
 		let memory = Rc::new(RefCell::new(HashMap::new()));
 		let size = Rc::new(Cell::new(0));
 
-		let answer = move |stream: &crate::stream::Stream, id, param: Option<&spa::pod::Pod>| {
-			let param = param.filter(|_| id == ParamType::Format.as_raw())?;
+		fn answer<D: Direction>(
+			kind: DataType,
+			stream: &Stream<D>,
+			id: ParamType,
+			param: Option<&spa::pod::Pod>,
+		) -> Option<u32> {
+			let param = param.filter(|_| id == ParamType::Format)?;
 			let mut info = spa::param::video::VideoInfoRaw::new();
 			info.parse(param).unwrap();
 			let size = frame_size(info.size());
 			let params = params(kind, size);
-			stream
-				.update_params(&mut params.each_ref().map(|param| &**param))
-				.unwrap();
+			stream.update_params(&params.each_ref().map(|param| &**param)).unwrap();
 			Some(size)
-		};
+		}
 		let source_listener = source
-			.add_local_listener::<()>()
+			.add_listener_local()
 			.param_changed({
 				let size = size.clone();
-				move |stream, _, id, param| {
-					if let Some(new) = answer(stream, id, param) {
+				move |stream, id, param| {
+					if let Some(new) = answer(kind, stream, id, param) {
 						size.set(new);
 					}
 				}
 			})
 			.add_buffer({
 				let memory = memory.clone();
-				move |_, _, buffer| {
+				move |_, buffer| {
 					let allocated = allocate(size.get());
 					// SAFETY: with `ALLOC_BUFFERS` the application fills in each new buffer's planes
 					// here. PipeWire allocated its crop, which both streams asked for.
@@ -263,13 +278,13 @@ impl Rig {
 					memory.borrow_mut().insert(buffer, allocated);
 				}
 			})
-			.remove_buffer({
+			.remove_raw_buffer({
 				let memory = memory.clone();
-				move |_, _, buffer| drop(memory.borrow_mut().remove(&buffer))
+				move |_, buffer| drop(memory.borrow_mut().remove(&buffer))
 			})
 			.process({
 				let frame = Cell::new(0u8);
-				move |stream, _| {
+				move |stream| {
 					let Some(mut buffer) = stream.dequeue_buffer() else {
 						return;
 					};
@@ -280,32 +295,31 @@ impl Rig {
 					*buffer.chunk_mut(0).unwrap().size_mut() = buffer.datas()[0].max_size();
 				}
 			})
-			.register()
-			.unwrap();
+			.register();
 		let sink_listener = sink
-			.add_local_listener::<()>()
-			.param_changed(move |stream, _, id, param| {
-				answer(stream, id, param);
+			.add_listener_local()
+			.param_changed(move |stream, id, param| {
+				answer(kind, stream, id, param);
 			})
-			.state_changed(|_, _, _, new| assert!(!matches!(new, StreamState::Error(_)), "{new:?}"))
+			.state_changed(|_, _, new| assert!(!matches!(new, StreamState::Error(_)), "{new:?}"))
 			.trigger_done({
 				let seen = seen.clone();
 				move || seen.cycles.set(seen.cycles.get() + 1)
 			})
 			.add_buffer({
 				let seen = seen.clone();
-				move |_, _, _| seen.buffers.set(seen.buffers.get() + 1)
+				move |_, _| seen.buffers.set(seen.buffers.get() + 1)
 			})
 			.remove_buffer({
 				let seen = seen.clone();
-				move |_, _, _| {
+				move |_| {
 					seen.buffers.set(seen.buffers.get() - 1);
 					seen.removed.set(seen.removed.get() + 1);
 				}
 			})
 			.process({
 				let seen = seen.clone();
-				move |stream, _| {
+				move |stream| {
 					let Some(buffer) = stream.dequeue_buffer() else {
 						return;
 					};
@@ -333,12 +347,15 @@ impl Rig {
 					}
 				}
 			})
-			.register()
-			.unwrap();
+			.register();
 
 		let format = video_format(VideoFormat::BGRx, Value::Rectangle(LARGE));
 		source
-			.connect(Direction::Output, None, StreamFlags::ALLOC_BUFFERS, &mut [&format])
+			.connect(Connect {
+				flags: StreamFlags::ALLOC_BUFFERS,
+				params: &[&format],
+				..Default::default()
+			})
 			.unwrap();
 		let mut rig = Self {
 			source,
@@ -369,10 +386,16 @@ impl Rig {
 		)));
 		let format = video_format(VideoFormat::BGRx, sizes);
 		let sink = self.sink.as_ref().unwrap();
-		sink.connect(Direction::Input, None, flags | StreamFlags::DRIVER, &mut [&format])
-			.unwrap();
-		let ready = |stream: &StreamRc| matches!(stream.state(), StreamState::Paused | StreamState::Streaming);
-		self.wait(Instant::now() + DEADLINE, || ready(&self.source) && ready(sink));
+		sink.connect(Connect {
+			flags: flags | StreamFlags::DRIVER,
+			params: &[&format],
+			..Default::default()
+		})
+		.unwrap();
+		let ready = |state| matches!(state, StreamState::Paused | StreamState::Streaming);
+		self.wait(Instant::now() + DEADLINE, || {
+			ready(self.source.state()) && ready(sink.state())
+		});
 		let properties = properties! {
 			"link.output.node" => self.source.node_id().to_string(),
 			"link.input.node" => sink.node_id().to_string(),
@@ -461,7 +484,7 @@ fn leases(kind: DataType, allocate: Allocate, flags: StreamFlags) {
 	// Renegotiate with every buffer leased.
 	let removed = rig.seen.removed.get();
 	let small = video_format(VideoFormat::BGRx, Value::Rectangle(SMALL));
-	rig.source.update_params(&mut [&small]).unwrap();
+	rig.source.update_params(&[&small]).unwrap();
 	// Wait for the replacement pool before driving the graph again.
 	rig.wait(Instant::now() + DEADLINE, || {
 		rig.seen.removed.get() == removed + BUFFERS && rig.seen.buffers.get() == BUFFERS
@@ -530,4 +553,52 @@ fn forgotten_buffer_leaves_the_rest_flowing() {
 	let frames = rig.seen.frames.get();
 	rig.drive_until(|rig| rig.seen.frames.get() >= frames + 2 * BUFFERS);
 	rig.sink.as_ref().unwrap().disconnect().unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "loads libpipewire, which Miri cannot run")]
+fn remove_buffer_can_fire_while_streaming() {
+	use std::panic::{AssertUnwindSafe, catch_unwind};
+
+	let mut rig = Rig::with_sink(DataType::MemFd, memfd, StreamFlags::MAP_BUFFERS, |props| {
+		props.insert(*keys::NODE_PAUSE_ON_IDLE, "false").unwrap();
+	});
+	let held = rig.lease_all();
+	let sink = rig.sink.as_ref().unwrap();
+	assert_eq!(sink.state(), StreamState::Streaming);
+	assert_eq!(sink.pool().leased(), BUFFERS);
+	let removals = Rc::new(RefCell::new(Vec::new()));
+	let changed = Rc::new(Cell::new(false));
+	let _listener = sink
+		.add_listener_local()
+		.state_changed({
+			let changed = changed.clone();
+			move |_, _, _| changed.set(true)
+		})
+		.remove_buffer({
+			let removals = removals.clone();
+			let core = rig.core.clone();
+			move |stream| {
+				let mut seen = removals.borrow_mut();
+				if seen.is_empty() {
+					assert!(catch_unwind(AssertUnwindSafe(|| core.loop_().iterate(Timeout::None))).is_err());
+					assert!(catch_unwind(AssertUnwindSafe(|| core.roundtrip(Duration::ZERO))).is_err());
+				}
+				seen.push((stream.state(), stream.pool().leased()));
+			}
+		})
+		.register();
+	rig.link = None;
+	rig.wait(Instant::now() + DEADLINE, || rig.seen.buffers.get() == 0);
+	rig.core.roundtrip(DEADLINE).unwrap();
+	assert!(!changed.get());
+	assert_eq!(sink.state(), StreamState::Streaming);
+	assert_eq!(
+		*removals.borrow(),
+		(0..BUFFERS)
+			.rev()
+			.map(|n| (StreamState::Streaming, n))
+			.collect::<Vec<_>>()
+	);
+	drop(held);
 }

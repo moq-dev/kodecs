@@ -138,9 +138,10 @@ impl Loop {
 	/// [`Error::SpaError`] with the errno if the loop cannot be polled.
 	///
 	/// # Panics
-	/// While this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer), which events could unmap.
+	/// While this thread borrows a dequeued [`Buffer`](crate::buffer::Buffer) or runs a
+	/// [`remove_buffer`](crate::stream::ListenerLocalBuilder::remove_buffer) callback.
 	pub fn iterate(&self, timeout: Timeout) -> Result<usize, Error> {
-		crate::buffer::assert_none_dequeued("run a loop");
+		crate::stream::assert_can_iterate();
 		// Past `c_int::MAX` milliseconds (about 24 days), wait that long instead.
 		let timeout = c_int::try_from(timeout).unwrap_or(c_int::MAX);
 		// SAFETY: the loop is live, and its main loop entered it on this thread.

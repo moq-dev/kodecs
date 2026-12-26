@@ -34,8 +34,6 @@ pub struct MainLoop {
 
 impl MainLoop {
 	fn new(properties: Option<&crate::spa::utils::dict::DictRef>) -> Result<Self, Error> {
-		crate::init();
-
 		let props = properties.map_or(ptr::null(), |props| props.as_raw_ptr().cast_const());
 		let api = crate::loader::api()?;
 		// SAFETY: `props` is NULL or a live dictionary, which the call copies.
@@ -74,7 +72,8 @@ impl MainLoop {
 	///
 	/// # Panics
 	/// If the loop cannot be polled, or while this thread borrows a dequeued
-	/// [`Buffer`](crate::buffer::Buffer), which events could unmap.
+	/// [`Buffer`](crate::buffer::Buffer) or runs a
+	/// [`remove_buffer`](crate::stream::ListenerLocalBuilder::remove_buffer) callback.
 	pub fn run(&self) {
 		// Not `pw_main_loop_run`, which forgets an earlier quit and enters the loop again.
 		while !self.quit.take() {

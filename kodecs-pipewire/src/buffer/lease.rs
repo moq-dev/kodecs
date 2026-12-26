@@ -159,6 +159,11 @@ impl Pool {
 		})
 	}
 
+	#[cfg(test)]
+	pub(super) fn leased(&self) -> usize {
+		self.state.borrow().leased.len()
+	}
+
 	/// Forget a buffer libpipewire is about to free, so its lease queues nothing.
 	pub(crate) fn remove(&self, buffer: *mut pw_buffer) {
 		self.state

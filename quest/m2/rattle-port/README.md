@@ -43,8 +43,7 @@ Settled (2026-12-25, maintainer, `/quest-plan` — Rattle-first policy):
   (live [#435](https://github.com/moq-dev/kodecs/issues/435)/[#448](https://github.com/moq-dev/kodecs/issues/448)
   bugs, NAK DoS cap, and [moq-dev/moq#13033](https://github.com/moq-dev/moq/issues/13033)
   GSO unblock), and Linux FFI quests
-  ([hw-async-pipeline](/quest/m2/hw-async-pipeline/README.md),
-  [kodecs-pipewire-api-spike.md](/quest/m1/kodecs-pipewire-api-spike.md))
+  ([hw-async-pipeline](/quest/m2/hw-async-pipeline/README.md) and the PipeWire API spike)
   unblocked (rejected: blocking `kodecs-srt-sender-redesign`; global freeze on
   Linux FFI work; leaving existing-crate big features unblocked).
 - ✅ Track all remaining pure-Rust crate ports as real quests in this epic

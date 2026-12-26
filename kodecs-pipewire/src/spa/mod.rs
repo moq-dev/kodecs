@@ -21,7 +21,6 @@ pub mod utils;
 	clippy::identity_op,
 	reason = "names and unused items, some re-exported, from the C headers, and layout assertions"
 )]
-#[expect(unnameable_types, reason = "C ABI structs wrapped by public types in spa::buffer")]
 pub(crate) mod sys;
 
 /// Invoke a required version-zero method on a live SPA interface.

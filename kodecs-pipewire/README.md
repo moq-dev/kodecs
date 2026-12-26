@@ -1,6 +1,6 @@
 # kodecs-pipewire
 
-Linux PipeWire streaming, registry, and SPA types. Call `load()` to probe for `libpipewire-0.3.so.0`, which the crate opens at runtime instead of linking. To use a library at a specific path, call the unsafe `load_from(path)` first. The process keeps its first selection, so a later call with a different path fails. The crate is empty on other platforms.
+Linux PipeWire streaming, registry, and SPA types. Call [`load()`](https://docs.rs/kodecs-pipewire/latest/kodecs_pipewire/fn.load.html) to probe for `libpipewire-0.3.so.0`. Loading also invokes `pw_init`, so there is no separate initialization call. The crate opens PipeWire at runtime instead of linking. To use a library at a specific path, call the unsafe `load_from(path)` first. The process keeps its first selection, so a later call with a different path fails. The crate is empty on other platforms.
 
 The client is a trimmed fork of pipewire-rs and libspa under MIT. The crate includes the upstream license notice. [Upstream repository](https://gitlab.freedesktop.org/pipewire/pipewire-rs)
 
@@ -28,3 +28,12 @@ These parts no longer follow upstream, so read its changes to them and apply any
 - **Loading** (`loader.rs`): `libpipewire` is opened at runtime.
 
 Only regenerating the checked-in FFI definitions requires PipeWire development headers and bindgen. Run `bindgen.sh` with the include directory holding `spa-0.2` and `pipewire-0.3`.
+
+
+## Stream API
+
+Streams have a fixed direction at construction. Use [`InputStream`](https://docs.rs/kodecs-pipewire/latest/kodecs_pipewire/stream/type.InputStream.html) for capture and [`OutputStream`](https://docs.rs/kodecs-pipewire/latest/kodecs_pipewire/stream/type.OutputStream.html) for playback. Pass connection options as a [`Connect`](https://docs.rs/kodecs-pipewire/latest/kodecs_pipewire/stream/struct.Connect.html) value and include `..Default::default()` so new options can be added without breaking callers.
+
+The typed listener API provides a pointer-free [`remove_buffer`](https://docs.rs/kodecs-pipewire/latest/kodecs_pipewire/stream/struct.ListenerLocalBuilder.html#method.remove_buffer) callback. It runs once for each buffer removed, including disconnect and destroy, and can run while the stream remains `Streaming`. The buffer lease is invalid before the callback, so callbacks should be idempotent. Re-entering the loop, calling `CoreRc::roundtrip`, or calling `Stream::trigger_process` from this callback panics while PipeWire is clearing buffers.
+
+See [MIGRATE.md](MIGRATE.md) for the 0.2 to 0.3 migration guide.

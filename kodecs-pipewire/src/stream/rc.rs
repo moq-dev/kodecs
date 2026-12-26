@@ -16,13 +16,13 @@ use crate::{
 	core::CoreRc,
 	loop_::Loop,
 	properties::PropertiesBox,
-	stream::{Stream, StreamBox, StreamListener},
+	stream::{Direction, Stream, StreamBox, StreamListener},
 };
 
-struct StreamRcInner {
-	stream: StreamBox<'static>,
+struct StreamRcInner<D: Direction> {
+	stream: StreamBox<'static, D>,
 	// Tells the pool which leased buffers libpipewire frees.
-	_removed: StreamListener<()>,
+	_removed: StreamListener<D>,
 	// Queues the buffers dropped leases give back. Its loop is the core's, so it drops first.
 	_returned: AttachedReceiver<'static, Ticket>,
 	// Store the core here, so that the core is not dropped before the stream,
@@ -31,7 +31,7 @@ struct StreamRcInner {
 	_core: CoreRc,
 }
 
-impl fmt::Debug for StreamRcInner {
+impl<D: Direction> fmt::Debug for StreamRcInner<D> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("StreamRcInner").field("stream", &self.stream).finish()
 	}
@@ -43,11 +43,11 @@ impl fmt::Debug for StreamRcInner {
 ///
 /// For an explanation of these, see [Smart pointers to PipeWire objects](crate#smart-pointers-to-pipewire-objects).
 #[derive(Clone, Debug)]
-pub struct StreamRc {
-	inner: Rc<StreamRcInner>,
+pub struct StreamRc<D: Direction> {
+	inner: Rc<StreamRcInner<D>>,
 }
 
-impl StreamRc {
+impl<D: Direction> StreamRc<D> {
 	/// Create an unconnected stream that owns its properties and retains the core.
 	///
 	/// # Errors
@@ -57,7 +57,7 @@ impl StreamRc {
 	///
 	/// # Aborts
 	/// Aborts the process if PipeWire cannot register the eventfd with the loop.
-	pub fn new(core: CoreRc, name: &str, properties: PropertiesBox) -> Result<StreamRc, Error> {
+	pub fn new(core: CoreRc, name: &str, properties: PropertiesBox) -> Result<Self, Error> {
 		let name = CString::new(name)?;
 		let (pool, returned) = Pool::new()?;
 		// SAFETY: the core is live and kept below, and libpipewire takes the properties.
@@ -67,9 +67,9 @@ impl StreamRc {
 		};
 		// libpipewire emits this for every buffer before freeing it, whatever the reason.
 		let removed = stream
-			.add_local_listener()
-			.remove_buffer(|stream, _, buffer| stream.pool().remove(buffer))
-			.register()?;
+			.add_listener_local()
+			.remove_raw_buffer(|stream, buffer| stream.pool().remove(buffer))
+			.register();
 		// SAFETY: `core` keeps the loop alive, and drops after everything that borrows this.
 		let loop_ = unsafe { &*ptr::from_ref::<Loop>(core.loop_()) };
 		Ok(Self {
@@ -96,22 +96,22 @@ impl StreamRc {
 	}
 
 	/// Make a weak reference that does not keep the object alive.
-	pub fn downgrade(&self) -> StreamWeak {
+	pub fn downgrade(&self) -> StreamWeak<D> {
 		let weak = Rc::downgrade(&self.inner);
 		StreamWeak { weak }
 	}
 }
 
-impl std::ops::Deref for StreamRc {
-	type Target = Stream;
+impl<D: Direction> std::ops::Deref for StreamRc<D> {
+	type Target = Stream<D>;
 
 	fn deref(&self) -> &Self::Target {
 		self.inner.stream.deref()
 	}
 }
 
-impl std::convert::AsRef<Stream> for StreamRc {
-	fn as_ref(&self) -> &Stream {
+impl<D: Direction> std::convert::AsRef<Stream<D>> for StreamRc<D> {
+	fn as_ref(&self) -> &Stream<D> {
 		self.deref()
 	}
 }
@@ -119,13 +119,13 @@ impl std::convert::AsRef<Stream> for StreamRc {
 /// Non-owning reference to a [stream](super) managed by [`StreamRc`].
 ///
 /// The stream can be accessed by calling [`upgrade`](Self::upgrade).
-pub struct StreamWeak {
-	weak: Weak<StreamRcInner>,
+pub struct StreamWeak<D: Direction> {
+	weak: Weak<StreamRcInner<D>>,
 }
 
-impl StreamWeak {
+impl<D: Direction> StreamWeak<D> {
 	/// Acquire a strong reference, or return `None` if the last owner has dropped.
-	pub fn upgrade(&self) -> Option<StreamRc> {
+	pub fn upgrade(&self) -> Option<StreamRc<D>> {
 		self.weak.upgrade().map(|inner| StreamRc { inner })
 	}
 }

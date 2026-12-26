@@ -47,9 +47,13 @@ fn open(path: &OsStr) -> Result<Library, libloading::Error> {
 	let stream_get_data_loop = unsafe { library.get::<StreamGetDataLoop>(b"pw_stream_get_data_loop\0") }
 		.ok()
 		.map(|symbol| *symbol);
+	// SAFETY: as above. Resolve every required symbol before initializing the library.
+	let symbols = unsafe { Symbols::from_library(library) }?;
+	// SAFETY: the selection's OnceLock runs this once before publishing the symbols,
+	// whether the first caller probes, supplies a path, or constructs an object directly.
+	unsafe { symbols.pw_init(std::ptr::null_mut(), std::ptr::null_mut()) };
 	Ok(Library {
-		// SAFETY: as above.
-		symbols: unsafe { Symbols::from_library(library) }?,
+		symbols,
 		stream_get_data_loop,
 	})
 }
@@ -109,7 +113,7 @@ pub(crate) fn loaded() -> &'static Symbols {
 	}
 }
 
-/// Probe for the runtime library and all required symbols.
+/// Load and initialize the runtime library once, reading `PIPEWIRE_DEBUG` for logging.
 ///
 /// This loads `libpipewire-0.3.so.0` unless [`load_from`] selected a path first.
 ///
@@ -120,7 +124,7 @@ pub fn load() -> Result<(), LoadError> {
 	api().map(|_| ())
 }
 
-/// Load libpipewire from `path`, such as an absolute Nix store path where no soname lookup finds it.
+/// Load and initialize libpipewire from `path`, such as an absolute Nix store path where no soname lookup finds it.
 ///
 /// The process loads one library and caches the first selection, a failed one included.
 /// Call this before any other function, [`load`] included: a later call with a different path

@@ -1,6 +1,6 @@
 //! Buffers dequeued from a [stream](crate::stream).
 
-use super::stream::Stream;
+use super::stream::{Direction, Input, Output, Stream};
 
 use crate::Error;
 use crate::spa::buffer::{Chunk, Data, meta::MetaType};
@@ -40,6 +40,34 @@ pub(crate) fn scope(process: impl FnOnce()) {
 	DEQUEUED.set(outer);
 }
 
+/// A capture buffer. PipeWire can map input read-only even when its plane flags say writable.
+///
+/// ```compile_fail,E0599
+/// # use kodecs_pipewire::stream::InputProcess;
+/// fn write(input: &InputProcess<'_>) {
+///     input.dequeue_buffer().unwrap().data_mut(0);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use kodecs_pipewire::buffer::InputBuffer;
+/// fn resize(buffer: &mut InputBuffer<'_>) { buffer.chunk_mut(0); }
+/// ```
+///
+/// ```compile_fail,E0599
+/// # use kodecs_pipewire::buffer::InputBuffer;
+/// fn requested(buffer: &InputBuffer<'_>) { buffer.requested(); }
+/// ```
+pub type InputBuffer<'s> = Buffer<'s, Input>;
+
+/// A playback buffer. Only capture buffers expose producer metadata.
+///
+/// ```compile_fail,E0599
+/// # use kodecs_pipewire::stream::OutputProcess;
+/// fn crop(output: &OutputProcess<'_>) { output.dequeue_buffer().unwrap().crop(); }
+/// ```
+pub type OutputBuffer<'s> = Buffer<'s, Output>;
+
 /// A buffer dequeued in a [`process`](crate::stream::ListenerLocalBuilder::process) callback,
 /// queued back to its stream when dropped.
 ///
@@ -50,61 +78,31 @@ pub(crate) fn scope(process: impl FnOnce()) {
 ///
 /// Forgetting it with [`std::mem::forget`] keeps it from its stream until PipeWire replaces the
 /// stream's buffers, and leaves those calls panicking until the callback returns.
-pub struct Buffer<'s> {
+pub struct Buffer<'s, D: Direction> {
 	buf: NonNull<crate::sys::pw_buffer>,
 
-	/// In Pipewire, buffers are owned by the stream that generated them.
-	/// This reference ensures that this rule is respected.
-	stream: &'s Stream,
-	/// Whether the planes are mapped writable, which only an output stream's are.
-	writable: bool,
+	// The stream owns this buffer and fixes its direction.
+	stream: &'s Stream<D>,
 }
 
-impl Buffer<'_> {
+impl<D: Direction> Buffer<'_, D> {
 	/// # Safety
 	/// `buf` must be NULL or dequeued from `stream` and not queued back, and the returned buffer
-	/// must not outlive the callback it was dequeued in. `writable` planes must be mapped writable.
-	pub(crate) unsafe fn from_raw(
-		buf: *mut crate::sys::pw_buffer,
-		stream: &Stream,
-		writable: bool,
-	) -> Option<Buffer<'_>> {
+	/// must not outlive the callback it was dequeued in.
+	pub(crate) unsafe fn from_raw(buf: *mut crate::sys::pw_buffer, stream: &Stream<D>) -> Option<Buffer<'_, D>> {
 		let buf = NonNull::new(buf)?;
 		DEQUEUED.set(DEQUEUED.get().saturating_add(1));
-		Some(Buffer { buf, stream, writable })
-	}
-
-	fn spa_mut(&mut self) -> Option<&mut crate::spa::buffer::Buffer> {
-		if !self.writable {
-			return None;
-		}
-		let buffer = unsafe { self.buf.as_ref().buffer };
-		// SAFETY: libpipewire's buffers stay mapped and dequeued, so exclusively ours, while
-		// this borrows them, and keep chunks apart from mappings.
-		(!buffer.is_null()).then(|| unsafe { crate::spa::buffer::Buffer::from_raw(buffer) })
+		Some(Buffer { buf, stream })
 	}
 
 	fn spa(&self) -> Option<&crate::spa::buffer::Buffer> {
-		// SAFETY: as in `spa_mut`, shared for this borrow; the wrapper is transparent.
+		// SAFETY: the dequeued buffer stays mapped for this borrow and the wrapper is transparent.
 		unsafe { self.buf.as_ref().buffer.cast::<crate::spa::buffer::Buffer>().as_ref() }
 	}
 
 	/// The buffer's planes.
 	pub fn datas(&self) -> &[Data] {
 		self.spa().map_or(&[], crate::spa::buffer::Buffer::datas)
-	}
-
-	/// The payload of the first metadata record of this `kind`, which the stream asks for with
-	/// a [`Meta`](crate::spa::param::ParamType::Meta) param. [`spa::meta`](crate::spa::meta) reads it.
-	pub fn metadata(&self, kind: MetaType) -> Option<&[u8]> {
-		self.spa()?.metadata(kind)
-	}
-
-	/// The visible region of a video frame, or `None` when the producer set none.
-	///
-	/// The producer chooses it, so check it against the negotiated size.
-	pub fn crop(&self) -> Option<Region> {
-		self.spa()?.crop()
 	}
 
 	/// Keep the buffer past the callback, without its mapped bytes, until the [`Lease`] drops.
@@ -125,16 +123,40 @@ impl Buffer<'_> {
 	fn release(&mut self) {
 		DEQUEUED.set(DEQUEUED.get().saturating_sub(1));
 	}
+}
+
+impl InputBuffer<'_> {
+	/// The payload of the first metadata record of this `kind`, which the stream asks for with
+	/// a [`Meta`](crate::spa::param::ParamType::Meta) param. [`spa::meta`](crate::spa::meta) reads it.
+	pub fn metadata(&self, kind: MetaType) -> Option<&[u8]> {
+		self.spa()?.metadata(kind)
+	}
+
+	/// The visible region of a video frame, or `None` when the producer set none.
+	///
+	/// The producer chooses it, so check it against the negotiated size.
+	pub fn crop(&self) -> Option<Region> {
+		self.spa()?.crop()
+	}
+}
+
+impl OutputBuffer<'_> {
+	fn spa_mut(&mut self) -> Option<&mut crate::spa::buffer::Buffer> {
+		let buffer = unsafe { self.buf.as_ref().buffer };
+		// SAFETY: libpipewire's buffers stay mapped and dequeued, so exclusively ours, while
+		// this borrows them, and keep chunks apart from mappings.
+		(!buffer.is_null()).then(|| unsafe { crate::spa::buffer::Buffer::from_raw(buffer) })
+	}
 
 	/// Mutably borrow the mapped bytes of writable plane `index`.
-	/// Returns `None` on input or for a missing, unmapped or read-only plane.
+	/// Returns `None` for a missing, unmapped or read-only plane.
 	///
 	/// Planes can share memory, such as NV12's two planes in one `MemFd`, so only one is
 	/// borrowed at a time:
 	///
 	/// ```compile_fail,E0499
-	/// # use kodecs_pipewire::buffer::Buffer;
-	/// fn split(buffer: &mut Buffer<'_>) {
+	/// # use kodecs_pipewire::buffer::OutputBuffer;
+	/// fn split(buffer: &mut OutputBuffer<'_>) {
 	///     let luma = buffer.data_mut(0);
 	///     let chroma = buffer.data_mut(1);
 	///     drop((luma, chroma));
@@ -144,8 +166,8 @@ impl Buffer<'_> {
 	/// One after another is fine:
 	///
 	/// ```no_run
-	/// # use kodecs_pipewire::buffer::Buffer;
-	/// fn clear(buffer: &mut Buffer<'_>) {
+	/// # use kodecs_pipewire::buffer::OutputBuffer;
+	/// fn clear(buffer: &mut OutputBuffer<'_>) {
 	///     for plane in 0..buffer.datas().len() {
 	///         if let Some(bytes) = buffer.data_mut(plane) {
 	///             bytes.fill(0);
@@ -157,8 +179,7 @@ impl Buffer<'_> {
 		self.spa_mut()?.data_mut(index)
 	}
 
-	/// Mutably borrow the chunk of plane `index`, which says where its valid bytes lie, `None` on
-	/// an input stream or when the plane has no chunk.
+	/// Mutably borrow the chunk describing the valid bytes of plane `index`, if present.
 	pub fn chunk_mut(&mut self, index: usize) -> Option<&mut Chunk> {
 		self.spa_mut()?.chunk_mut(index)
 	}
@@ -169,7 +190,7 @@ impl Buffer<'_> {
 	}
 }
 
-impl Drop for Buffer<'_> {
+impl<D: Direction> Drop for Buffer<'_, D> {
 	fn drop(&mut self) {
 		unsafe {
 			self.stream.queue_raw_buffer(self.buf.as_ptr());

@@ -7,7 +7,7 @@
 
 A trimmed fork of [`pipewire-rs`](https://gitlab.freedesktop.org/pipewire/pipewire-rs) 0.10
 that needs no PipeWire headers, `pkg-config`, or C compiler to build and links no
-PipeWire library. Call [`load`] at setup to open `libpipewire-0.3.so.0`, or the unsafe
+PipeWire library. Call [`load`] at setup to open and initialize `libpipewire-0.3.so.0`, or the unsafe
 [`load_from`] to open a library at a specific path; once it succeeds,
 the API follows upstream's, minus its `constants`, `device`, `factory`, `module`, `port`, and
 `thread_loop` modules, `LoopRc`, idle and event sources, `deinit`, `*_cstr` variants, owned
@@ -18,7 +18,7 @@ descriptor of a kind that carries one, and with
 [`Error::InteriorNul`] or `None` in place of upstream's panics on NUL bytes in strings and
 NULL chunks, and with saturated loop timeouts and timer durations, skipped NULL info events,
 and `EINVAL` for over `u32::MAX` stream params or client permissions and for audio channels
-over the limit in place of its other panics, with no access to the C bindings or pointers,
+over the limit in place of its other panics, with no access to the C bindings or pointers, with direction-typed `InputStream` and `OutputStream` connections, closure-capturing listeners without user data, and a `Connect` configuration,
 with typed channel positions, metadata kinds, and `Buffers` and `Meta` keys in place of raw
 constants, and with `client::Client`, `node::Node`, and
 `metadata::Metadata` methods returning whether their request was sent. Loading needs libpipewire 0.3.50 or newer.
@@ -26,8 +26,8 @@ constants, and with `client::Client`, `node::Node`, and
 Unlike upstream, safe code cannot cause a use-after-free, data race, or null dereference:
 listeners may outlive their objects and drop themselves from their callbacks, a stream,
 core, context, loop, proxy, or registry dropped in a callback is destroyed after it, stream callbacks are
-`Fn` over shared user data, `disconnect` refuses to run inside `connect`, buffers dequeue
-only inside the `process` callback, lend one writable plane at a time, and leave it only as a
+`Fn` closures, `disconnect` refuses to run inside `connect`, buffers dequeue
+only inside the `process` callback, lend one writable plane at a time on output streams, and leave it only as a
 [`buffer::Lease`] on their descriptors, proxies hold
 their core, property getters return copies, and streams refuse PipeWire's `RT_PROCESS` flag.
 
@@ -36,7 +36,6 @@ use kodecs_pipewire::{context::ContextRc, main_loop::MainLoopRc};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     kodecs_pipewire::load()?;
-    kodecs_pipewire::init();
     let mainloop = MainLoopRc::new(None)?;
     let context = ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(None)?;
@@ -145,10 +144,6 @@ pub use loader::{LoadError, load, load_from};
 	clippy::all,
 	reason = "names, table, and unused items from the C headers"
 )]
-#[expect(
-	unnameable_types,
-	reason = "C ABI structs wrapped by public types in buffer and stream"
-)]
 mod sys;
 
 /// Daemon text as UTF-8, replacing invalid bytes and mapping NULL to `""`.
@@ -168,17 +163,6 @@ pub(crate) unsafe fn lossy<'a>(ptr: *const std::os::raw::c_char) -> std::borrow:
 /// allocator.
 pub(crate) fn allocated<T>(ptr: *mut T) -> std::ptr::NonNull<T> {
 	std::ptr::NonNull::new(ptr).unwrap_or_else(|| std::alloc::handle_alloc_error(std::alloc::Layout::new::<T>()))
-}
-
-static INITIALIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
-/// Initialize PipeWire once per process, reading `PIPEWIRE_DEBUG` for logging.
-///
-/// A no-op until [`load`] succeeds, so it never fails where PipeWire is absent.
-pub fn init() {
-	if let Ok(api) = loader::api() {
-		INITIALIZED.get_or_init(|| unsafe { api.pw_init(std::ptr::null_mut(), std::ptr::null_mut()) });
-	}
 }
 
 #[cfg(test)]
