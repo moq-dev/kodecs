@@ -21,6 +21,7 @@ const MAX_CONTINUATION_HEADER_LENGTH: usize = 5;
 /// for all messages that need to be sent to the same peer.
 pub(crate) struct ChunkSerializer {
 	previous_headers: [Option<ChunkHeader>; CSIDS],
+	previous_formats: [Option<ChunkHeaderFormat>; CSIDS],
 	max_chunk_size: u32,
 }
 
@@ -40,6 +41,7 @@ impl ChunkSerializer {
 		ChunkSerializer {
 			max_chunk_size: INITIAL_MAX_CHUNK_SIZE,
 			previous_headers: Default::default(),
+			previous_formats: Default::default(),
 		}
 	}
 
@@ -114,7 +116,7 @@ impl ChunkSerializer {
 		let mut chunks = message.data.chunks(self.max_chunk_size as usize);
 		// Even a message with an empty body needs its first header.
 		let first = chunks.next().unwrap_or_default();
-		let header = self.write_first_header(bytes, csid, force_uncompressed, message);
+		let (header, format) = self.write_first_header(bytes, csid, force_uncompressed, message);
 		bytes.put_slice(first);
 		for chunk in chunks {
 			//  https://github.com/melpon/rfc/blob/master/rtmp.md#53124-type-3
@@ -125,7 +127,9 @@ impl ChunkSerializer {
 			}
 			bytes.put_slice(chunk);
 		}
-		self.previous_headers[usize::from(csid - FIRST_CSID)] = Some(header);
+		let index = usize::from(csid - FIRST_CSID);
+		self.previous_headers[index] = Some(header);
+		self.previous_formats[index] = Some(format);
 	}
 
 	/// Writes the header of a message's first chunk, compressed against the previous message
@@ -136,7 +140,7 @@ impl ChunkSerializer {
 		csid: u8,
 		force_uncompressed: bool,
 		message: &MessagePayload,
-	) -> ChunkHeader {
+	) -> (ChunkHeader, ChunkHeaderFormat) {
 		let mut header = ChunkHeader {
 			chunk_stream_id: u32::from(csid),
 			timestamp: message.timestamp,
@@ -146,11 +150,21 @@ impl ChunkSerializer {
 			message_length: message.data.len() as u32,
 		};
 
-		let previous = &self.previous_headers[usize::from(csid - FIRST_CSID)];
+		let index = usize::from(csid - FIRST_CSID);
+		let previous = &self.previous_headers[index];
 		let header_format = match previous {
 			Some(previous) if !force_uncompressed => {
 				let delta = (header.timestamp - previous.timestamp).value;
-				let format = get_header_format(&header, delta, previous);
+				let mut format = if header.timestamp.value < previous.timestamp.value || delta >= 1 << 31 {
+					ChunkHeaderFormat::Full
+				} else {
+					get_header_format(&header, delta, previous)
+				};
+				if self.previous_formats[index] == Some(ChunkHeaderFormat::Full)
+					&& delta != 0 && format == ChunkHeaderFormat::Empty
+				{
+					format = ChunkHeaderFormat::TimeDeltaOnly;
+				}
 				if format != ChunkHeaderFormat::Full {
 					header.timestamp_field = delta;
 				}
@@ -178,7 +192,7 @@ impl ChunkSerializer {
 		if header.timestamp_field >= MAX_INITIAL_TIMESTAMP {
 			bytes.put_slice(&header.timestamp_field.to_be_bytes());
 		}
-		header
+		(header, header_format)
 	}
 }
 

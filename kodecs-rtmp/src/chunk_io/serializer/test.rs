@@ -80,6 +80,57 @@ fn header_format_follows_the_previous_chunk() {
 }
 
 #[test]
+fn backward_timestamps_use_full_headers_and_round_trip() {
+	for (first_timestamp, second_timestamp) in [(1000, 967), (1000, 0), (5, u32::MAX - 15)] {
+		let mut serializer = ChunkSerializer::new();
+		let mut deserializer = ChunkDeserializer::new();
+		for (timestamp, value) in [(first_timestamp, 1), (second_timestamp, 2)] {
+			let message = MessagePayload {
+				timestamp: RtmpTimestamp::new(timestamp),
+				type_id: 9,
+				message_stream_id: 1,
+				data: Bytes::from(vec![value]),
+			};
+			let packet = serializer.serialize(&message, false).unwrap();
+			if timestamp == second_timestamp {
+				assert_eq!(packet[0], 0x04, "backward timestamp used a compressed header");
+				if second_timestamp < MAX_INITIAL_TIMESTAMP {
+					assert_eq!(&packet[1..4], &second_timestamp.to_be_bytes()[1..]);
+					assert_eq!(packet.len(), 13, "backward timestamp emitted an extended delta");
+				} else {
+					assert_eq!(&packet[1..4], &MAX_INITIAL_TIMESTAMP.to_be_bytes()[1..]);
+					assert_eq!(&packet[12..16], &second_timestamp.to_be_bytes());
+				}
+			}
+			assert_eq!(deserializer.get_next_message(&packet).unwrap(), Some(message));
+		}
+	}
+}
+
+#[test]
+fn type_zero_followed_by_equal_delta_uses_type_two_once() {
+	let mut serializer = ChunkSerializer::new();
+	let mut deserializer = ChunkDeserializer::new();
+	let mut packets = Vec::new();
+	for (timestamp, value) in [(20, 1), (40, 2), (60, 3)] {
+		let message = MessagePayload {
+			timestamp: RtmpTimestamp::new(timestamp),
+			type_id: 18,
+			message_stream_id: 1,
+			data: Bytes::from(vec![value]),
+		};
+		let packet = serializer.serialize(&message, false).unwrap();
+		packets.push(packet.clone());
+		assert_eq!(deserializer.get_next_message(&packet).unwrap(), Some(message));
+	}
+
+	assert_eq!(
+		packets.iter().map(|packet| packet[0]).collect::<Vec<_>>(),
+		[0x03, 0x83, 0xc3]
+	);
+}
+
+#[test]
 fn message_split_extended_timestamp() {
 	let mut payload = Vec::new();
 	payload.extend_from_slice(&[11_u8; 75]);

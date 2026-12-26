@@ -3,7 +3,7 @@ use crate::messages::MessagePayload;
 use crate::time::RtmpTimestamp;
 use bytes::Bytes;
 
-/// Compressed headers carry wrapping deltas, so decreasing timestamps survive too.
+/// Decreasing timestamps use full headers and still round-trip through the chunk codec.
 #[test]
 fn can_deserialize_messages_serialized_by_chunk_serializer_struct() {
 	for timestamps in [[55, 65, 75], [65, 55, 45]] {

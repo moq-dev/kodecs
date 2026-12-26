@@ -479,6 +479,72 @@ fn a_client_publishes_to_an_ffmpeg_listener() {
 	}
 }
 
+/// A client publishes a backward timestamp step from its configuration, followed by equal-sized
+/// video messages beginning after time zero, to FFmpeg. This exercises the serializer's Type 0
+/// -> Type 2 hardening and backward-timestamp fallback over a real RTMP connection.
+#[test]
+#[ignore = "requires ffmpeg"]
+fn a_client_publishes_timestamp_edges_to_an_ffmpeg_listener() {
+	let dir = scratch("dials-timestamp-edges");
+	let source_tags = tags(&source(&dir, "libx264"));
+	let config = video(&source_tags)
+		.into_iter()
+		.find(|tag| tag.data.get(1) == Some(&0))
+		.expect("source has an AVC configuration")
+		.clone();
+	let frame = video(&source_tags)
+		.into_iter()
+		.find(|tag| tag.data.get(1) == Some(&1))
+		.expect("source has an AVC frame")
+		.clone();
+	let sent = std::iter::once(Tag {
+		kind: FLV_VIDEO,
+		timestamp: 1000,
+		data: config.data,
+	})
+	.chain([20, 40, 60].into_iter().map(|timestamp| Tag {
+		kind: FLV_VIDEO,
+		timestamp,
+		data: frame.data.clone(),
+	}))
+	.collect::<Vec<_>>();
+	let received = dir.join("received.flv");
+	let port = free_port();
+	let url = format!("rtmp://127.0.0.1:{port}/live/stream");
+	let listener = Ffmpeg::spawn(&[
+		"-listen",
+		"1",
+		"-copyts",
+		"-i",
+		&url,
+		"-c",
+		"copy",
+		"-f",
+		"flv",
+		path(&received),
+	]);
+	let start = Instant::now();
+	let (mut stream, mut publisher) = dial(port, start, |config| {
+		Client::publish(config, "live", "stream", rand::random())
+	});
+	for tag in &sent {
+		publisher
+			.send_video(tag.data.clone(), RtmpTimestamp::new(tag.timestamp))
+			.unwrap();
+		flush(publisher.io(), &mut stream);
+	}
+	flush(&mut publisher.finish(start.elapsed()).unwrap(), &mut stream);
+	finish(stream);
+	assert!(listener.wait(), "ffmpeg failed to receive timestamp edge cases");
+	let received = tags(&received);
+	let frame_timestamps = video(&received)
+		.into_iter()
+		.filter(|tag| tag.data.get(1) == Some(&1))
+		.map(|tag| tag.timestamp)
+		.collect::<Vec<_>>();
+	assert_eq!(frame_timestamps, [20, 40, 60]);
+}
+
 /// A [`Client`] plays every frame of an FLV file from `ffmpeg -listen 1`.
 #[test]
 #[ignore = "requires ffmpeg"]
