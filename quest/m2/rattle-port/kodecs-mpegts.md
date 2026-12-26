@@ -34,8 +34,8 @@ Implementation:
      input, 33-bit PCR/PTS/DTS wrap arithmetic, bounded PSI/PES assembly memory,
      the lone-surviving-clock silence-grace invariant from
      [mpegts-surviving-clock-silence.md](/quest/m1/mpegts-surviving-clock-silence.md),
-     and the AVC continuation-slice reacquisition invariant from
-     [mpegts-avc-continuation-slice.md](/quest/m1/mpegts-avc-continuation-slice.md).
+     and that discarding orphan AVC continuation slices after a join or loss
+     preserves the PES timestamp for the first intact picture.
    - Consume graduated `kodecs-h265` (and `kodecs-h264` once graduated or via
      the thin Rust shell) cleanly in `video` timing without leaking internal
      codec error types into `kodecs_mpegts::Error` (preserving any additive
@@ -69,5 +69,4 @@ Implementation:
 
 - [#544](https://github.com/moq-dev/kodecs/issues/544) - earlier closed proposal superseded by the Rattle-first policy
 - [Preserve multi-clock silence grace for a lone surviving MPEG-TS clock](/quest/m1/mpegts-surviving-clock-silence.md) - preserve silence-grace invariant in Rattle `health`
-- [Discard orphan AVC continuation slices on join or loss in kodecs-mpegts](/quest/m1/mpegts-avc-continuation-slice.md) - preserve AVC continuation-slice reacquisition in Rattle `video`
 - [Expose structured error causes in kodecs-mpegts and kodecs-rtmp](/quest/m2/ingest-error-taxonomy.md) - preserve additive structured error variants if landed first

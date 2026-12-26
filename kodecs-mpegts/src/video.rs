@@ -322,35 +322,30 @@ impl Assembly {
 			};
 			// A new picture's header closes the preceding AU even while its final
 			// NAL is still arriving. Never treat a PES boundary as this evidence.
-			if self.has_slice {
-				let header = match self.codec {
-					Codec::Avc => 2,
-					Codec::Hevc => 3,
-				};
-				if self.tail.len() < start + header {
-					// Until the boundary is decided, this prefix may own the next AU's
-					// stamp, so it must not be scanned into the spent spans below.
-					if !eof {
-						return Ok(None);
-					}
-				} else if self.codec.boundary(&self.tail[start..])?.0 {
-					return self.emit();
-				}
+			let header = match self.codec {
+				Codec::Avc => 2,
+				Codec::Hevc => 3,
+			};
+			if self.tail.len() < start + header && !eof {
+				// This prefix may own the next AU's stamp. Don't spend it yet.
+				return Ok(None);
 			}
-			if !self.has_slice && matches!(self.codec, Codec::Hevc) {
-				// A join can land on a continuation slice. Reacquire before
-				// consuming the PES stamp needed by the next intact picture.
-				if self.tail.len() < start + 3 && !eof {
-					return Ok(None);
-				}
-				if self.codec.boundary(&self.tail[start..])? == (false, true) {
-					self.discard(start)?;
-					self.acquiring = true;
-					self.searched = 0;
-					continue;
-				}
+			let (first, slice) = self.codec.boundary(&self.tail[start..])?;
+			if self.has_slice && first {
+				return self.emit();
 			}
-			if self.stamp.is_none() {
+			if !self.has_slice && slice && !first {
+				// A continuation without a first slice orphaned any leading NALs too.
+				self.current.clear();
+				self.stamp = None;
+				self.discard(start)?;
+				self.acquiring = true;
+				self.searched = 0;
+				continue;
+			}
+			// Only an AU opener can claim a stamp. Trailing filler may still
+			// arrive after a discarded picture.
+			if first && self.stamp.is_none() {
 				// The optional zero_byte may be a trailing zero from the preceding
 				// PES. Ownership follows the required three-byte start_code_prefix.
 				let mut skip = start - 3;
@@ -417,10 +412,6 @@ impl Assembly {
 				// One whose partition A was lost belongs to no picture this AU holds.
 				Some(Partition::Rest) if !self.has_partition_a => {
 					self.spend(consumed)?;
-					if self.current.is_empty() {
-						// Its stamp opened no AU.
-						self.stamp = None;
-					}
 					self.account()?;
 					continue;
 				}
@@ -429,8 +420,10 @@ impl Assembly {
 			self.has_slice |= slice;
 			let (end, sequence) = self.codec.end(&nal);
 			self.ending = sequence;
-			self.current.extend_from_slice(&START_CODE);
-			self.current.extend_from_slice(&nal);
+			if self.stamp.is_some() {
+				self.current.extend_from_slice(&START_CODE);
+				self.current.extend_from_slice(&nal);
+			}
 			self.spend(consumed)?;
 			self.account()?;
 			if end {

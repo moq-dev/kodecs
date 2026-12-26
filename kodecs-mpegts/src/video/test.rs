@@ -382,3 +382,46 @@ fn a_join_mid_hevc_picture_keeps_the_stamp_for_the_first_intact_picture() {
 	assert_eq!(unit.pts, Some(Timestamp::Ticks(90_000)));
 	assert!(assembly.next(true).unwrap().is_none());
 }
+
+#[test]
+fn a_join_mid_avc_picture_keeps_the_stamp_for_the_first_intact_picture() {
+	let orphan = [0, 0, 1, 0x41, 0x40, 0xaa]; // first_mb_in_slice = 1
+	let bytes = [&orphan[..], &[0, 0, 1, 0x65, 0x80, 0xbb]].concat();
+	// Every PES cut through the orphan, including just after the NAL header.
+	for cut in 0..=orphan.len() {
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(Codec::Avc);
+		if cut > 0 {
+			assembly.push(pending(&staging, &bytes[..cut], Some(90_000))).unwrap();
+			assert!(assembly.next(false).unwrap().is_none());
+		}
+		assembly.push(pending(&staging, &bytes[cut..], Some(180_000))).unwrap();
+		let unit = assembly.next(true).unwrap().unwrap();
+		assert_eq!(unit.data.as_ref(), [0, 0, 0, 1, 0x65, 0x80, 0xbb], "cut {cut}");
+		assert_eq!(unit.pts, Some(Timestamp::Ticks(180_000)), "cut {cut}");
+		assert!(assembly.next(true).unwrap().is_none());
+	}
+}
+
+#[test]
+fn avc_orphan_filler_and_leading_delimiter_stay_with_the_lost_picture() {
+	let aud = [0, 0, 0, 1, 0x09, 0xf0];
+	let orphan = [0, 0, 1, 0x41, 0x40, 0xaa, 0, 0, 1, 0x0c, 0xff, 0x80];
+	let idr = [0, 0, 0, 1, 0x65, 0x80, 0xbb];
+	for prefix in [&[][..], &aud] {
+		let staging = Arc::default();
+		let mut assembly = Assembly::new(Codec::Avc);
+		let lost = [prefix, &orphan].concat();
+		assembly.push(pending(&staging, &lost, Some(90_000))).unwrap();
+		assert!(assembly.next(false).unwrap().is_none());
+
+		// The next AU begins with its delimiter, even if the IDR arrives in a later PES.
+		assembly.push(pending(&staging, &aud, Some(180_000))).unwrap();
+		assert!(assembly.next(false).unwrap().is_none());
+		assembly.push(pending(&staging, &idr, Some(270_000))).unwrap();
+		let unit = assembly.next(true).unwrap().unwrap();
+		assert_eq!(unit.data.as_ref(), [&aud[..], &idr].concat());
+		assert_eq!(unit.pts, Some(Timestamp::Ticks(180_000)));
+		assert!(assembly.next(true).unwrap().is_none());
+	}
+}
