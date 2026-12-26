@@ -60,7 +60,7 @@
         };
 
         rust-toolchain = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
-          targets = [ "x86_64-pc-windows-gnu" ];
+          targets = [ "x86_64-pc-windows-gnu" "wasm32-unknown-unknown" ];
         };
         quest-cli = quest.packages.${system}.default;
         swole-cli = swole.packages.${system}.default;

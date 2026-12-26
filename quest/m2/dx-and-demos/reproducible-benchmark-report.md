@@ -38,4 +38,3 @@ Implementation:
 
 - [Fix Nightly benchmark baseline poisoning, stale pins, and fuzz/benchmark budget](/quest/m0/nightly-ci-reliability-and-budget.md) - Nightly benchmark scheduling stays separate from this on-demand report
 - [Cut Nightly Rust benchmark runtime 4x via lazy Opus references and C-reference filtering](/quest/m0/nightly-bench-speedups.md) - also speeds up `kodecs-opus-harness` benchmarks invoked by `just bench-report`
-- [Gate wasm32-unknown-unknown compilation for pure-Rust codecs](/quest/m2/dx-and-demos/wasm32-compile-gate.md) - enables the `.wasm` size rows when present

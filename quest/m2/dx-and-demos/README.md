@@ -8,7 +8,7 @@ Non-goals: breaking public API changes (covered by `/quest/m2/kodecs-h264-api-sp
 
 ## Plan
 
-All children except the browser demo land independently in parallel under `m2` with no cross-child blockers; `wasm-browser-demo.md` builds on `wasm32-compile-gate.md`'s Nix target setup and waits on the native Rattle ports of `kodecs-h265`, `kodecs-h264`, and `kodecs-opus`.
+All children except the browser demo land independently in parallel under `m2` with no cross-child blockers; `wasm-browser-demo.md` builds on the `wasm32-unknown-unknown` target and clippy gate in `flake.nix` and `justfile`, and waits on the native Rattle ports of `kodecs-h265`, `kodecs-h264`, and `kodecs-opus`.
 
 Shared verification rules for every child:
 

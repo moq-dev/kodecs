@@ -45,7 +45,6 @@ Implementation:
 
 ## Required
 
-- [Gate wasm32-unknown-unknown compilation for pure-Rust codecs](/quest/m2/dx-and-demos/wasm32-compile-gate.md) - provides the `wasm32-unknown-unknown` target in `flake.nix` and keeps core crates WASM-clean
 - [Graduate kodecs-h265 and rbsp from rattle2 as native Rattle](/quest/m2/kodecs-h265-rattle.md) - builds the demo against the graduated Rattle `kodecs-h265` API
 - [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - builds the demo against the graduated Rattle `kodecs-h264` codec
 - [Port kodecs-opus range coder, SILK, and CELT to native Rattle](/quest/m2/rattle-port/kodecs-opus.md) - builds the demo against the graduated Rattle `kodecs-opus` codec

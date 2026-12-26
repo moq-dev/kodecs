@@ -108,9 +108,8 @@ Implementation and evaluation:
   environment `publish`), and then remove the `release = false` entry from
   `.release-plz.toml`, add `kodecs-mp4` to root `README.md` and root `llms.txt`
   (keeping `just lint`'s `llms.txt` check green), and add `kodecs-mp4` to `just clippy`'s
-  `wasm32-unknown-unknown` check (if
-  `/quest/m2/dx-and-demos/wasm32-compile-gate.md` has landed). On a drop
-  verdict, stop before publishing and report findings.
+  `wasm32-unknown-unknown` check. On a drop verdict, stop before publishing and
+  report findings.
 
 ## Hosts
 
@@ -125,7 +124,3 @@ Implementation and evaluation:
 ## Closes
 
 - [#540](https://github.com/moq-dev/kodecs/issues/540)
-
-## Related
-
-- [Gate wasm32-unknown-unknown compilation for pure-Rust codecs](/quest/m2/dx-and-demos/wasm32-compile-gate.md) - add `kodecs-mp4` to the `wasm32` compile gate once landed

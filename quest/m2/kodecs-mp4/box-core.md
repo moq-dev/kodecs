@@ -206,5 +206,4 @@ Implementation:
 
 ## Related
 
-- [Gate wasm32-unknown-unknown compilation for pure-Rust codecs](/quest/m2/dx-and-demos/wasm32-compile-gate.md) - 32-bit-safe `u64` box headers keep `kodecs-mp4` WASM-clean
 - [#540](https://github.com/moq-dev/kodecs/issues/540)
