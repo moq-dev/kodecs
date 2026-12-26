@@ -134,6 +134,19 @@ fn av1_decode_is_refused_before_opening_a_device() {
 	}
 }
 
+// Slice data starts at the header's first padding bit.
+fn append(unit: &mut Vec<u8>, padding: u8, bits: &str) {
+	let mut free = u32::from(padding);
+	for bit in bits.bytes() {
+		if free == 0 {
+			unit.push(0);
+			free = 8;
+		}
+		free -= 1;
+		*unit.last_mut().unwrap() |= (bit - b'0') << free;
+	}
+}
+
 /// A 64x64 stream whose third picture follows a `frame_num` gap without being a reference, and
 /// each picture's luma, which tells which picture it predicts from.
 ///
@@ -164,18 +177,6 @@ fn gap_before_a_non_reference() -> [(Vec<u8>, u8); 5] {
 	let mut pps = PpsBuilder::new(&sps).build().unwrap();
 	pps.weighted_pred = true;
 
-	// Slice data starts at the header's first padding bit.
-	let append = |unit: &mut Vec<u8>, padding: u8, bits: &str| {
-		let mut free = u32::from(padding);
-		for bit in bits.bytes() {
-			if free == 0 {
-				unit.push(0);
-				free = 8;
-			}
-			free -= 1;
-			*unit.last_mut().unwrap() |= (bit - b'0') << free;
-		}
-	};
 	let slice = |frame_num: u32, ref_idc: u8, predict: Option<(Option<u32>, i32)>| {
 		let mut unit = Vec::new();
 		let idr = predict.is_none();
@@ -417,4 +418,147 @@ fn an_exported_frame_lends_its_layout() {
 	assert_eq!(objects.len(), 1);
 	assert_eq!((layer.num_planes, layer.offset[1]), (2, 64 * 64));
 	objects[0].try_clone_fd().expect("duplicate the descriptor");
+}
+
+#[test]
+fn successive_modifications_keep_a_short_list_short() {
+	use super::{Dpb, PictureData, Reference, H264};
+
+	let mut dpb = Dpb::default();
+	dpb.set_limits(3, 0);
+	for num in 0..3 {
+		let mut pic = PictureData::default();
+		pic.pic_num = num;
+		pic.set_reference(Reference::ShortTerm);
+		dpb.store_picture(pic, None).unwrap();
+	}
+	let [a, b, c] = &dpb.entries()[..] else { unreachable!() };
+	let mut list = vec![a, b];
+	let mut index = 0;
+	H264::insert_modification(&mut list, b, 3, &mut index, |pic| pic.pic_num != 1);
+	assert_eq!(list.iter().map(|e| e.pic.pic_num).collect::<Vec<_>>(), [1, 0]);
+
+	let mut list = vec![a, b, c];
+	let mut index = 0;
+	for entry in [c, b] {
+		H264::insert_modification(&mut list, entry, 4, &mut index, |pic| pic.pic_num != entry.pic.pic_num);
+	}
+	assert_eq!(list.iter().map(|e| e.pic.pic_num).collect::<Vec<_>>(), [2, 1, 0]);
+}
+
+#[test]
+fn a_modification_cannot_name_a_frame_num_gap() {
+	use super::{Modification, PictureData, H264};
+	use crate::mock::{Mock, State};
+
+	let (display, _mock) = Mock::open(State::default());
+	let mut decoder = H264::new(display);
+	decoder.dpb.set_limits(2, 0);
+	decoder
+		.dpb
+		.store_picture(PictureData::new_non_existing(1), None)
+		.unwrap();
+	let mut pic = PictureData::default();
+	pic.pic_num = 2;
+	let mut list = Vec::new();
+	let modification = Modification { idc: 0, value: 0 };
+	let error = decoder
+		.short_term_modification(&pic, &mut list, 1, 16, 0, &modification, &mut 2, &mut 0)
+		.unwrap_err();
+	assert!(error.to_string().contains("non-existing"), "{error}");
+	assert!(list.is_empty());
+}
+
+/// Read the software decoder's private DPB through prediction. The first sample identifies
+/// the reference, and predicting from an empty slot returns Error::Reference.
+#[test]
+fn a_short_modified_list_matches_the_software_decoder() {
+	use super::{Modification, PictureData, Unit, H264};
+	use crate::mock::{Mock, State};
+
+	let units = gap_before_a_non_reference();
+	let (display, _mock) = Mock::open(State::default());
+	let mut decoder = H264::new(display);
+	for (unit, luma) in &units[..2] {
+		decoder.submit(unit, u64::from(*luma)).unwrap();
+	}
+	let Unit::Slice {
+		mut header,
+		nal,
+		sps,
+		pps,
+	} = decoder.parser.next(&mut &units[2].0[..]).unwrap().unwrap()
+	else {
+		panic!("expected a P slice");
+	};
+	// Use both real frames, moving frame 0 ahead of 1, with a spare active slot.
+	header.frame_num = 2;
+	header.num_ref_idx_l0_active = 3;
+	header.modification_l0 = Some(vec![Modification { idc: 0, value: 1 }]);
+	let weights = &mut header.weights.as_mut().unwrap().l0;
+	weights[0].luma_offset = 0;
+	weights.resize(3, weights[0]);
+	let pic = PictureData::new_from_slice(&header, nal, &sps.pic_order_cnt);
+	decoder.dpb.update_pic_nums(2, 16);
+	let lists = decoder.dpb.build_ref_pic_lists(&pic, &sps);
+	let (list, _) = decoder.create_ref_pic_lists(&pic, &header, &sps, &lists).unwrap();
+
+	for (i, index_bits) in ["1", "010", "011"].into_iter().enumerate() {
+		let mut unit = Vec::new();
+		let padding = header.write(nal, &sps, &pps, &mut unit).unwrap();
+		// No skips, P_L0_16x16, ref_idx_l0, zero motion and residual, 15 skips, stop bit.
+		append(&mut unit, padding, &format!("11{index_bits}1110000100001"));
+		let mut software = kodecs_h264::Decoder::new();
+		for bytes in [&units[0].0, &units[1].0, &unit] {
+			let mut rest = &bytes[..];
+			while let Some(nal) = kodecs_h264::split_annex_b(&mut rest, bytes.len()).unwrap() {
+				let result = software.unit(0).finish_with(nal);
+				if i == 2 && bytes == &unit {
+					assert_eq!(result.unwrap_err(), kodecs_h264::Error::Reference);
+					assert!(list.get(i).is_none());
+				} else {
+					result.unwrap();
+				}
+			}
+		}
+		if i < 2 {
+			software.flush().unwrap();
+			let mut luma = Vec::new();
+			while let Some(frame) = software.next_picture() {
+				luma.push(frame.plane(0).data[0]);
+			}
+			assert_eq!(list[i].reference.as_ref().unwrap().timestamp, u64::from(luma[2]));
+		}
+	}
+}
+
+#[test]
+fn reset_forgets_the_previous_streams_reorder_shortfall() {
+	use super::{PictureData, H264};
+	use crate::mock::{Mock, State};
+
+	let (display, _mock) = Mock::open(State::default());
+	let mut decoder = H264::new(display);
+	let sps = kodecs_h264::SpsBuilder::new(kodecs_h264::Profile::Main, kodecs_h264::Level::L3)
+		.resolution(64, 64)
+		.pic_order_cnt(kodecs_h264::PicOrderCnt::Decode)
+		.build()
+		.unwrap();
+	let finish = |decoder: &mut H264, poc| {
+		decoder.apply_sps(&sps).unwrap();
+		let handle = decoder.sequence.as_ref().unwrap().handle(poc).unwrap();
+		let mut pic = PictureData::default();
+		pic.pic_order_cnt = poc as i32;
+		decoder.dpb.finish_picture(pic, handle, &mut decoder.ready).unwrap();
+	};
+	finish(&mut decoder, 4);
+	finish(&mut decoder, 2);
+	assert_eq!(decoder.ready.len(), 1);
+	decoder.drain();
+	finish(&mut decoder, 0);
+	assert_eq!(decoder.ready.len(), 2, "a repeated SPS keeps the extra delay");
+	decoder.reset();
+	assert_eq!(decoder.ready.len(), 3);
+	finish(&mut decoder, 0);
+	assert_eq!(decoder.ready.len(), 4, "the new stream outputs immediately");
 }

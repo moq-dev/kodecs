@@ -204,6 +204,13 @@ impl<T: Clone> Dpb<T> {
 		if pic.pic_output_flag {
 			pic.needed_for_output = true;
 			pic.pic_latency_cnt = 0;
+
+			// C.5.2.3: count only pictures decoded later but output earlier.
+			for mut waiting in self.pictures_mut() {
+				if waiting.needed_for_output && waiting.pic_order_cnt_val > pic.pic_order_cnt_val {
+					waiting.pic_latency_cnt += 1;
+				}
+			}
 		} else {
 			pic.needed_for_output = false;
 		}
@@ -213,10 +220,6 @@ impl<T: Clone> Dpb<T> {
 		// picture is marked as "used for short-term reference".
 		pic.set_reference(Reference::ShortTerm);
 		drop(pic);
-
-		for mut pic in self.pictures_mut() {
-			pic.pic_latency_cnt += 1;
-		}
 
 		self.entries.push(DpbEntry(picture, handle));
 
@@ -252,6 +255,8 @@ impl<T: Clone> std::fmt::Debug for Dpb<T> {
 
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

@@ -1055,39 +1055,6 @@ mod tests {
 		assert!(err.to_string().contains("interlaced"), "{err}");
 	}
 
-	/// C.5.2.2: a picture is overdue once it has waited SpsMaxLatencyPictures,
-	/// the reorder limit plus sps_max_latency_increase_plus1 minus one, not
-	/// sps_max_latency_increase_plus1 alone.
-	#[test]
-	fn the_latency_limit_counts_from_the_reorder_limit() {
-		let mut sps = main_sps();
-		sps.max_num_reorder_pics[0] = 2;
-		sps.max_latency_increase_plus1[0] = 1;
-
-		let mut dpb = Dpb::<()>::default();
-		dpb.set_max_num_pics(MAX_DPB_SIZE);
-		let store = |dpb: &mut Dpb<()>, poc| {
-			let mut pic = PictureData::default();
-			pic.pic_output_flag = true;
-			pic.pic_order_cnt_val = poc;
-			dpb.store_picture(Rc::new(RefCell::new(pic)), ()).unwrap();
-		};
-
-		// Two waiting, the oldest for one picture: within both limits.
-		store(&mut dpb, 0);
-		store(&mut dpb, 4);
-		assert!(!dpb.needs_additional_bumping(&sps));
-
-		// Output the others around POC 4 until it has waited two pictures, which
-		// is SpsMaxLatencyPictures, with still only two waiting.
-		dpb.bump(false);
-		store(&mut dpb, 2);
-		assert!(!dpb.needs_additional_bumping(&sps));
-		dpb.bump(false);
-		store(&mut dpb, 6);
-		assert!(dpb.needs_additional_bumping(&sps));
-	}
-
 	/// A trailing picture whose slice_pic_order_cnt_lsb is `lsb`, after a
 	/// prevTid0Pic at `prev_msb` and `prev_lsb`, with MaxPicOrderCntLsb 256.
 	fn trailing_poc(prev_msb: i32, prev_lsb: i32, lsb: u16) -> Option<i32> {

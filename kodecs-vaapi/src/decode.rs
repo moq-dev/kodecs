@@ -724,10 +724,11 @@ impl H264 {
 		Ok(())
 	}
 
-	/// Moves the DPB to the ready queue and forgets the order count state the
-	/// next picture would otherwise be derived against.
+	/// Moves the DPB to the ready queue and forgets the order count state and
+	/// learned reorder shortfall the next stream would otherwise inherit.
 	fn reset(&mut self) {
 		self.drain();
+		self.dpb.reset_reorder_shortfall();
 		self.prev_ref_pic_info = PrevReferencePicInfo::default();
 		self.prev_pic_info = PrevPicInfo::default();
 		self.max_long_term_frame_idx_plus1 = 0;
@@ -1099,6 +1100,10 @@ impl H264 {
 			.dpb
 			.find_short_term_with_pic_num(pic_num)
 			.with_context(|| format!("no short-term reference with pic_num {pic_num}"))?;
+		// 8.2.5.2: a modification may not name a picture inferred from a frame_num gap.
+		if entry.pic.nonexisting {
+			bail!("short-term reference with pic_num {pic_num} is non-existing");
+		}
 
 		Self::insert_modification(list, entry, active, ref_idx, |target| {
 			target.pic_num_f(max_pic_num) != pic_num
@@ -1158,7 +1163,7 @@ impl H264 {
 			}
 		}
 
-		list.truncate(active);
+		list.truncate(next.min(active));
 	}
 }
 

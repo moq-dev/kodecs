@@ -56,8 +56,8 @@ pub struct Dpb<T> {
 	/// than or equal to max_num_reorder_frames.
 	max_num_reorder_frames: usize,
 	/// Frames added to `max_num_reorder_frames` because the stream reordered
-	/// more than its SPS declares. Kept across sequences, since an encoder
-	/// that understates the limit once does so in every SPS it writes.
+	/// more than its SPS declares. Kept across repeated SPSs until a flush,
+	/// since an encoder that understates the limit once does so in every SPS it writes.
 	reorder_shortfall: usize,
 	/// The highest order count output since the DPB was last cleared.
 	last_output_poc: Option<i32>,
@@ -132,6 +132,11 @@ impl<T: Clone> Dpb<T> {
 	pub fn set_limits(&mut self, max_num_pics: usize, max_num_reorder_frames: usize) {
 		self.max_num_pics = max_num_pics;
 		self.max_num_reorder_frames = max_num_reorder_frames;
+	}
+
+	/// Forgets the reorder tolerance learned from the previous stream.
+	pub fn reset_reorder_shortfall(&mut self) {
+		self.reorder_shortfall = 0;
 	}
 
 	/// Returns the number of reference frames.

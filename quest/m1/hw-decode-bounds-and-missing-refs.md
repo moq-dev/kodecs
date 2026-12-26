@@ -45,7 +45,6 @@ Changes:
 
 ## Related
 
-- [Fix kodecs-vaapi H.265 PicLatencyCount ordering and H.264 ref list modification](/quest/m1/vaapi-dpb-latency-and-rplm.md) - sibling VA-API H.264/H.265 DPB and reference-list fixes
 - [Clear stale NVDEC timestamp slots across sequence changes, flushes, and unpaired second fields](/quest/m1/nvdec-timestamp-attribution.md) - also edits `kodecs-nvenc/src/decode/state.rs`
 - [Fix kodecs-nvenc sync-failure DMA lifetime and kodecs-vaapi concurrent surface download](/quest/m1/gpu-ffi-dma-and-surface-soundness.md) - also edits `kodecs-vaapi/src/decode.rs` and `kodecs-nvenc/src/decode/state.rs`
 - [Fix NVDEC/NVENC concurrency segfault](/quest/m1/nvenc-nvdec-concurrency-segfault.md) - sibling NVDEC teardown fix in `kodecs-nvenc/src/decode/`
