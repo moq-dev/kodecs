@@ -1128,8 +1128,9 @@ impl Dpb {
 		pic
 	}
 
-	/// Outputs every frame waiting, in order, and forgets the rest, as an IDR picture or
-	/// `memory_management_control_operation` 5 does (C.4.4).
+	/// Outputs every frame waiting, in order, as an IDR picture or
+	/// `memory_management_control_operation` 5 does (C.4.4). Callers clear the buffer afterward
+	/// when ending the sequence to forget its reference pictures.
 	#[cfg_attr(verus_keep_ghost, verus_spec(
 		requires
 			old(self).wf(),

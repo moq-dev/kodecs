@@ -178,3 +178,26 @@ fn joins_only_at_recovery_points() {
 	assert!(got.is_empty());
 	assert!(errors.iter().all(|&(_, err)| err == Error::Reference));
 }
+
+/// Flushing ends the sequence, so pictures from it cannot be used to decode a later non-IDR
+/// picture. A fresh IDR picture starts the retained parameter sets again.
+#[test]
+fn flush_forgets_references_and_order() {
+	let nals = stream(CLOSED);
+	let idr = starts(&nals)[0];
+	let next = starts(&nals)[1];
+	let first_reference = (idr + 1..next)
+		.find(|&i| slice(&nals[i]) && header(&nals[i]).ref_idc != 0)
+		.unwrap();
+	let next_picture = (first_reference + 1..next).find(|&i| slice(&nals[i])).unwrap();
+
+	let mut decoder = Decoder::new();
+	for (i, nal) in nals[..=first_reference].iter().enumerate() {
+		decoder.unit(i as u64).finish_with(nal).unwrap();
+	}
+	decoder.flush().unwrap();
+	while decoder.next_picture().is_some() {}
+
+	assert_eq!(decoder.unit(0).finish_with(&nals[next_picture]), Err(Error::Reference));
+	assert!(decoder.unit(1).finish_with(&nals[idr]).is_ok());
+}

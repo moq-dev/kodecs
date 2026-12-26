@@ -89,5 +89,4 @@ claim time if a single PR becomes too wide):
 - [Parse H.264 slice headers zero-alloc via streaming EBSP reader and drop VA-API double-framing](/quest/m2/h264-streaming-slice-header.md) - gated on this port
 - [Spike: Add typed decode_access_unit, shared Yuv420, borrowed Parser units, and IDR reporting to kodecs-h264](/quest/m2/kodecs-h264-api-spike.md) - gated on this port
 - [Build static browser/WASM interactive demo suite for H.264, H.265, and Opus](/quest/m2/dx-and-demos/wasm-browser-demo.md) - gated on this port
-- [Clear DPB references and sequence order state in kodecs-h264 Decoder::flush](/quest/m1/h264-flush-unmark-refs.md) - preserve `Decoder::flush()` reference clearing in Rattle
 - [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290) - streaming EBSP reader in `rattle/rbsp`

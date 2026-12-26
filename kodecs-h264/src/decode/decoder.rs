@@ -498,6 +498,12 @@ impl Decoder {
 		let mut out = Vec::new();
 		self.dpb.flush(&mut out);
 		self.out.extend(out);
+		self.dpb.clear();
+		self.active = None;
+		self.order = Order::default();
+		self.joined = None;
+		self.lost = false;
+		self.recovery = false;
 		if incomplete {
 			return Err(Error::Incomplete);
 		}
