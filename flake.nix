@@ -294,7 +294,7 @@
           };
         };
 
-        # `just release` (release.yml) and `just semver` (Nightly and local checks), keeping
+        # `.github/workflows/release.yml` and `just semver` (Nightly and local checks), keeping
         # mkShell's C toolchain (`cc`) for rustc linking while omitting `swole` and dev-only tools
         # so every main push avoids building `swole`. The jq and mbx hook support semver's metadata
         # and shared Cargo cache, while release.yml does not install mbx and leaves the hook inert.

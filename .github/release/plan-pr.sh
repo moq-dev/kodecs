@@ -7,8 +7,10 @@ summary=$(mktemp)
 trap 'rm -f -- "$summary"' EXIT
 release-plz update --update-deps > "$summary"
 
+# Include a generated first changelog and make the patch an explicit index diff.
+git add -A
 files="$output/files.txt"
-git diff --name-only -- | tee "$files"
+git diff --cached --name-only --no-renames | tee "$files"
 while IFS= read -r path || [[ -n $path ]]; do
     case $path in
         Cargo.toml|Cargo.lock|kodecs-*/Cargo.toml|kodecs-*/CHANGELOG.md) ;;
@@ -16,17 +18,24 @@ while IFS= read -r path || [[ -n $path ]]; do
         *) echo "release-plz changed an unexpected path: $path" >&2; exit 1 ;;
     esac
 done < "$files"
-git diff --binary -- $(cat "$files") > "$output/bump.patch"
+git diff --cached --binary --no-renames -- > "$output/bump.patch"
 
-# release-plz's default PR template is intentionally represented in the artifact
-# so the credentialed job never invokes release-plz or Cargo.
 if [[ -s $files ]]; then
+    mapfile -t updates < <(sed -nE 's/^\* `([^`]+)`: .* -> ([^ ]+).*/\1 \2/p' "$summary")
     title='chore: release'
+    if ((${#updates[@]} == 1)); then
+        read -r package version <<< "${updates[0]}"
+        title="chore($package): release v$version"
+    elif ((${#updates[@]} > 1)); then
+        first_version=${updates[0]##* }
+        same=true
+        for update in "${updates[@]}"; do [[ ${update##* } == "$first_version" ]] || same=false; done
+        [[ $same == true ]] && title="chore: release v$first_version"
+    fi
     body=$(printf '## 🤖 New release\n\n%s\n\n---\nThis PR was generated with [release-plz](https://github.com/release-plz/release-plz/).' "$(cat "$summary")")
 else
     title=''
     body=''
 fi
 jq -n --arg title "$title" --arg body "$body" '{title: $title, body: $body}' > "$output/metadata.json"
-# Validate the artifact before it crosses the job boundary.
 .github/release/check-bump-artifact.sh "$output"

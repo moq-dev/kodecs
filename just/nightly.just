@@ -165,8 +165,3 @@ bench *args:
 		fi
 	fi
 	exec nix develop .#bench --command swole bench "$@"
-
-# Publish every version crates.io lacks, then open or refresh the release PR (release.yml).
-release:
-	release-plz release --git-token "$GITHUB_TOKEN"
-	release-plz release-pr --git-token "$GITHUB_TOKEN"

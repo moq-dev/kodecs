@@ -22,12 +22,21 @@ package="$name-$version"
 mkdir -p "$directory"
 pending=$(mktemp "$directory/.download.XXXXXX")
 trap 'rm -f -- "$pending"' EXIT
-expected=$(curl --disable --proto '=https' --fail --silent --show-error --max-time 30 \
-    --retry 4 --retry-connrefused "${CRATE_INDEX_URL:-https://index.crates.io}/$index" |
-    jq -ers --arg name "$name" --arg version "$version" '
-        map(select(.name == $name and .vers == $version)) |
-        if length == 1 then .[0].cksum | select(test("^[0-9a-f]{64}$")) else empty end')
-[[ -n $expected ]] || { echo "crates.io index has no checksum for $selection" >&2; exit 1; }
+attempts=${CRATE_INDEX_ATTEMPTS:-30}
+delay=${CRATE_INDEX_DELAY:-10}
+expected=''
+for ((attempt = 1; attempt <= attempts; attempt++)); do
+    if expected=$(curl --disable --proto '=https' --fail --silent --show-error --max-time 30 \
+            --retry 4 --retry-connrefused "${CRATE_INDEX_URL:-https://index.crates.io}/$index" |
+        jq -ers --arg name "$name" --arg version "$version" '
+            map(select(.name == $name and .vers == $version)) |
+            if length == 1 then .[0].cksum | select(test("^[0-9a-f]{64}$")) else empty end'); then
+        break
+    fi
+    expected=''
+    if ((attempt < attempts)); then sleep "$delay"; fi
+done
+[[ -n $expected ]] || { echo "crates.io index has no checksum for $selection after $attempts attempts" >&2; exit 1; }
 curl --disable --proto '=https' --fail --silent --show-error --max-time 60 \
     --retry 4 --retry-connrefused --output "$pending" \
     "${CRATE_DOWNLOAD_URL:-https://static.crates.io/crates}/$name/$package.crate"
