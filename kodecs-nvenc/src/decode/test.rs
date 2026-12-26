@@ -80,6 +80,43 @@ fn a_second_field_keeps_the_first_timestamp() {
 	assert_eq!(take(&mut decoder), [(1, Size::new(64, 32), 20)]);
 }
 
+/// An unpaired second field gets the current access unit's timestamp, even when its surface was
+/// used by an earlier sequence or before a flush.
+#[test]
+fn an_unpaired_second_field_never_keeps_a_stale_timestamp() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(H264));
+	let format = Format::new(64, 32);
+	let second = Event::Decode {
+		index: 0,
+		luma: 20,
+		second_field: true,
+	};
+
+	feed(&mut decoder, 1, &[Sequence(format), second, Display(0)]).unwrap();
+	assert_eq!(take(&mut decoder), [(1, format.coded, 20)]);
+
+	feed(&mut decoder, 2, &[Sequence(format), decode(0, 30), Display(0)]).unwrap();
+	assert_eq!(take(&mut decoder), [(2, format.coded, 30)]);
+	feed(&mut decoder, 3, &[second, Display(0)]).unwrap();
+	assert_eq!(take(&mut decoder), [(3, format.coded, 20)]);
+
+	// Leave an undisplayed slot for each reset to clear.
+	feed(&mut decoder, 3, &[decode(0, 30)]).unwrap();
+	feed(&mut decoder, 4, &[Sequence(format), second, Display(0)]).unwrap();
+	assert_eq!(take(&mut decoder), [(4, format.coded, 20)]);
+
+	feed(&mut decoder, 5, &[decode(0, 30), decode(1, 40)]).unwrap();
+	driver(|driver| driver.packets.push_back(vec![Display(1), Event::End]));
+	decoder.flush().unwrap();
+	assert_eq!(take(&mut decoder), [(5, format.coded, 40)]);
+
+	feed(&mut decoder, 6, &[second, Display(0)]).unwrap();
+	assert_eq!(take(&mut decoder), [(6, format.coded, 20)]);
+	drop(decoder);
+	assert_released(&device);
+}
+
 /// AV1 can show a picture an earlier access unit decoded, at the later one's time.
 #[test]
 fn av1_shows_a_picture_at_the_showing_access_unit() {
@@ -97,6 +134,24 @@ fn av1_shows_a_picture_at_the_showing_access_unit() {
 	.unwrap();
 	feed(&mut decoder, 2, &[Display(0)]).unwrap();
 	assert_eq!(take(&mut decoder), [(1, format.coded, 2), (2, format.coded, 1)]);
+}
+
+/// A buffered AV1 picture flushed after its access unit keeps its decode-slot timestamp.
+#[test]
+fn av1_flush_uses_the_decode_slot_timestamp() {
+	let device = reset();
+	let mut decoder = open(&device, &Config::new(Codec::Av1));
+	let format = Format {
+		max: Some(Size::new(64, 32)),
+		..Format::new(64, 32)
+	};
+	feed(&mut decoder, 7, &[Sequence(format), decode(0, 9)]).unwrap();
+	feed(&mut decoder, 8, &[decode(1, 10)]).unwrap();
+	driver(|driver| driver.packets.push_back(vec![Display(0), Event::End]));
+	decoder.flush().unwrap();
+	assert_eq!(take(&mut decoder), [(7, format.coded, 9)]);
+	drop(decoder);
+	assert_released(&device);
 }
 
 /// The parser outputs a stream's last pictures and announces the next one's format in the same
@@ -462,11 +517,14 @@ fn a_panic_never_unwinds_through_the_driver() {
 	let mut decoder = open(&device, &Config::new(H264));
 	let packet = [Sequence(Format::new(64, 32)), decode(0, 1), Display(0)];
 	for flush in [false, true] {
+		if flush {
+			feed(&mut decoder, 1, &[decode(0, 1)]).unwrap();
+		}
 		panic_in_copy(&device);
 		let panic = std::panic::catch_unwind(AssertUnwindSafe(|| match flush {
 			false => feed(&mut decoder, 0, &packet),
 			true => {
-				driver(|driver| driver.packets.push_back(packet.to_vec()));
+				driver(|driver| driver.packets.push_back(vec![Display(0), Event::End]));
 				decoder.flush()
 			}
 		}))
@@ -613,8 +671,7 @@ fn caps_display_callbacks_per_parse_call() {
 	let mut decoder = open(&device, &Config::new(H264));
 	let format = Format::new(64, 32);
 	let events = std::iter::once(Sequence(format))
-		.chain(std::iter::once(decode(0, 1)))
-		.chain((0..7).map(|_| Display(0)))
+		.chain((0..7).flat_map(|_| [decode(0, 1), Display(0)]))
 		.collect::<Vec<_>>();
 	let error = feed(&mut decoder, 0, &events).expect_err("display callback burst must be bounded");
 	assert!(matches!(error, Error::Unsupported(message) if message.contains("display callbacks")));

@@ -31,10 +31,10 @@ pub(super) struct State {
 	active: Option<Active>,
 	/// Why the current format has no decoder.
 	refused: Option<Error>,
-	/// The timestamp of the access unit last given to the parser.
-	timestamp: u64,
+	/// The timestamp of the access unit currently given to the parser.
+	current_timestamp: Option<u64>,
 	/// Each surface's timestamp, by the index the parser gives it.
-	timestamps: Vec<u64>,
+	timestamps: Vec<Option<u64>>,
 	/// The current call's pictures.
 	pictures: Vec<Picture>,
 	/// The current call's first failure, which a callback can only signal to the parser.
@@ -76,7 +76,7 @@ impl State {
 			config,
 			active: None,
 			refused: None,
-			timestamp: 0,
+			current_timestamp: None,
 			timestamps: Vec::new(),
 			pictures: Vec::new(),
 			failure: None,
@@ -96,9 +96,9 @@ impl State {
 		self.decodes_this_call = 0;
 		self.displays_this_call = 0;
 		self.display_surface_limit = 0;
-		match timestamp {
-			Some(timestamp) => self.timestamp = timestamp,
-			None => self.refused = None,
+		self.current_timestamp = timestamp;
+		if timestamp.is_none() {
+			self.refused = None;
 		}
 		self.device.bind()
 	}
@@ -108,6 +108,9 @@ impl State {
 	/// next one or the end of the stream.
 	pub(super) fn finish(&mut self, parsed: Result<(), cuda::Error>) -> Result<Vec<Picture>, Failure> {
 		let pictures = std::mem::take(&mut self.pictures);
+		if self.current_timestamp.is_none() {
+			self.timestamps.clear();
+		}
 		let failure = (self.failure.take())
 			.or(parsed.err().map(Failure::from))
 			.or(self.refused.clone().map(Failure::from));
@@ -127,6 +130,7 @@ impl State {
 	///
 	/// The context must be current, and the parser in its sequence callback.
 	unsafe fn sequence(&mut self, format: &CUVIDEOFORMAT, max: Size) -> Result<c_int, Error> {
+		self.timestamps.clear();
 		caps::check_format(chroma(format.chroma_format)?, bit_depth(format))?;
 		let coded = Size::new(format.coded_width, format.coded_height);
 		let crop = format.display_area;
@@ -227,12 +231,12 @@ impl State {
 		}
 		// SAFETY: as this function requires.
 		unsafe { active.hardware.decode(params) }?;
-		// A second field joins the first's picture, which keeps its own timestamp.
-		if second_field == 0 {
+		// A paired second field joins the first's picture, which keeps its own timestamp.
+		if second_field == 0 || self.timestamps.get(index).is_none_or(Option::is_none) {
 			if self.timestamps.len() <= index {
-				self.timestamps.resize(index + 1, 0);
+				self.timestamps.resize(index + 1, None);
 			}
-			self.timestamps[index] = self.timestamp;
+			self.timestamps[index] = self.current_timestamp;
 		}
 		Ok(())
 	}
@@ -260,11 +264,20 @@ impl State {
 		let timestamp = match self.config.codec {
 			// AV1 outputs at most one picture of each access unit, at once, and it may be one an
 			// earlier access unit decoded.
-			Codec::Av1 => self.timestamp,
-			_ => *surface(info.picture_index)
-				.ok()
-				.and_then(|index| self.timestamps.get(index))
+			Codec::Av1 => self
+				.current_timestamp
+				.or_else(|| {
+					let index = surface(info.picture_index).ok()?;
+					self.timestamps.get(index).copied().flatten()
+				})
 				.ok_or_else(no_sequence)?,
+			_ => {
+				let index = surface(info.picture_index)?;
+				self.timestamps
+					.get_mut(index)
+					.and_then(Option::take)
+					.ok_or_else(no_sequence)?
+			}
 		};
 		let progressive = info.progressive_frame != 0 && self.config.deinterlace != Deinterlace::Always;
 		// SAFETY: as this function requires. The stream is this context's, and the buffers were made
