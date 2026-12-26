@@ -26,10 +26,14 @@ struct Stream {
 
 impl Stream {
 	fn new(max_num_ref_frames: u8, gaps: bool) -> Self {
+		Self::with_order(max_num_ref_frames, gaps, PicOrderCnt::Lsb { log2_max_lsb: 8 })
+	}
+
+	fn with_order(max_num_ref_frames: u8, gaps: bool, order: PicOrderCnt) -> Self {
 		let mut sps = SpsBuilder::new(Profile::Main, Level::L1)
 			.resolution(16, 16)
 			.max_num_ref_frames(max_num_ref_frames)
-			.pic_order_cnt(PicOrderCnt::Lsb { log2_max_lsb: 8 })
+			.pic_order_cnt(order)
 			.build()
 			.unwrap();
 		sps.gaps_in_frame_num_allowed = gaps;
@@ -275,5 +279,32 @@ fn repeated_frame_num() {
 		assert_eq!(stream.last_from(2), Ok(30));
 		stream.nals.remove(4);
 		assert_eq!(stream.last_from(2), Err(Error::Reference), "gaps allowed: {gaps}");
+	}
+}
+
+/// After a full gap the inferred frames precede both surviving coded references
+/// in output order. List 0 of the P slice and the swapped list 1 of the B slice
+/// must both pick the new frame 1.
+#[test]
+fn wrapping_gap_prediction() {
+	let cycle = PicOrderCnt::Cycle {
+		delta_always_zero: true,
+		offset_for_non_ref_pic: 1,
+		offset_for_top_to_bottom_field: 0,
+		offset_for_ref_frame: vec![2],
+	};
+	for order in [PicOrderCnt::Decode, cycle] {
+		let mut stream = Stream::with_order(4, true, order);
+		let copy = |list| Block::Copy { list, index: 0 };
+		stream
+			.idr(false, 10)
+			.p((1, 0), 20)
+			.p((1, 0), 30)
+			.picture(SliceType::P, (2, 0), None, None, copy(0))
+			.p((2, 0), 40)
+			.picture(SliceType::B, (3, 0), None, None, copy(1));
+		let pictures = super::reference(&stream.nals);
+		let values: Vec<_> = pictures.iter().map(|(_, samples)| samples[0]).collect();
+		assert_eq!(values, [10, 20, 30, 30, 40, 30]);
 	}
 }

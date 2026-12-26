@@ -158,5 +158,4 @@ Implementation steps:
 ## Related
 
 - [Pipeline kodecs-vaapi encode and decode with reusable staging](/quest/m2/hw-async-pipeline/vaapi.md) - active PR modifies `kodecs-vaapi/src/decode.rs`; coordinate or rebase cleanly against it
-- [Advance FrameNumOffset across wrapping frame_num gaps in kodecs-h264](/quest/m1/h264-gap-wrap-frame-num-offset.md) - matching H.264 §8.2.5.2 gap wraparound fix in the software decoder
 - [#633](https://github.com/moq-dev/kodecs/issues/633) - separate VA-API H.264 `redundant_pic_cnt > 0` skip issue
