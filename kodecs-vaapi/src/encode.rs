@@ -578,21 +578,30 @@ impl Encoder {
 	}
 
 	/// Uploads tightly packed NV12 and submits a picture without waiting for completion.
-	/// `keyframe` requests a new GOP, including after a refused input.
+	/// `keyframe` requests a new GOP, including after a refused input. A full queue does not
+	/// remember the request.
 	///
 	/// # Errors
-	/// Fails when full, the input is too short, or the driver refuses the upload or submission.
+	/// [`Error::QueueFull`] means nothing was submitted. Receive a picture, then retry. It does not
+	/// remember `keyframe: true`.
+	/// Fails when the input is too short or the driver refuses the upload or submission.
 	/// Drain a full ring with [`Self::receive`] before submitting again.
-	pub fn submit_nv12(&mut self, nv12: &[u8], keyframe: bool) -> anyhow::Result<()> {
+	pub fn submit_nv12(&mut self, nv12: &[u8], keyframe: bool) -> Result<(), Error> {
 		self.request(keyframe)?;
-		let format = self.nv12.context("driver has no NV12 image format")?;
+		let format = self
+			.nv12
+			.context("driver has no NV12 image format")
+			.map_err(Error::Failed)?;
 		let slot = &mut self.slots[self.pending];
-		upload_nv12(format, &mut slot.input, &mut slot.staging, nv12)?;
+		upload_nv12(format, &mut slot.input, &mut slot.staging, nv12).map_err(Error::Failed)?;
 		// The driver orders the encode after the upload. Without an encode to wait on,
 		// finish the upload here before reusing its image.
 		if let Err(error) = self.submit_source(Source::Cpu) {
-			self.slots[self.pending].input.sync()?;
-			return Err(error);
+			self.slots[self.pending]
+				.input
+				.sync()
+				.map_err(|error| Error::Failed(error.into()))?;
+			return Err(Error::Failed(error));
 		}
 		Ok(())
 	}
@@ -622,6 +631,9 @@ impl Encoder {
 	///
 	/// # Errors
 	///
+	/// [`Error::QueueFull`] means nothing was submitted. Receive a picture, then retry. It does not
+	/// remember `keyframe: true`, and the rejected input share is dropped.
+	///
 	/// [`Error::Refused`] for untagged P010, when the driver refuses to import the buffer (an
 	/// unsupported modifier or layout), and when the buffer needs the video
 	/// processor and the device has none or it refuses the conversion. No picture
@@ -632,7 +644,7 @@ impl Encoder {
 	/// conversion does not finish, or the encode itself fails, which drops the
 	/// frame as [`submit_nv12`](Self::submit_nv12) does.
 	pub fn submit_dmabuf(&mut self, buffer: Arc<DmaBuf>, keyframe: bool) -> Result<(), Error> {
-		self.request(keyframe).map_err(Error::Failed)?;
+		self.request(keyframe)?;
 		// The import refuses a format with no VA-API name.
 		let fourcc = buffer.fourcc();
 		if fourcc == Some(VA_FOURCC_P010) && buffer.color.is_none() {
@@ -703,8 +715,10 @@ impl Encoder {
 		self.pending == self.slots.len()
 	}
 
-	fn request(&mut self, keyframe: bool) -> anyhow::Result<()> {
-		anyhow::ensure!(!self.is_full(), "encoder queue full, receive a picture first");
+	fn request(&mut self, keyframe: bool) -> Result<(), Error> {
+		if self.is_full() {
+			return Err(Error::QueueFull);
+		}
 		if keyframe {
 			self.counter = 0;
 		}

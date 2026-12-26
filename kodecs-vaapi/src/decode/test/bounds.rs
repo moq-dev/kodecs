@@ -445,3 +445,85 @@ fn configured_limits_precede_driver_allocations() {
 		assert_eq!(flushed(&mut decoder), [1]);
 	}
 }
+
+fn h264_peak_live_surfaces(depth: usize) -> usize {
+	use kodecs_h264::{PicOrderCnt, SliceType::P};
+	let mut stream = Synthetic::new(64, false, PicOrderCnt::Lsb { log2_max_lsb: 16 });
+	stream.sps.max_num_ref_frames = 8;
+	let (mut decoder, mock) = mocked(crate::Codec::H264);
+	decoder.bounds_mut().depth = depth.try_into().unwrap();
+	let mut out = Vec::new();
+	let mut timestamp = 0;
+	let mut submit = |unit: Vec<u8>| {
+		decoder.submit(&unit, timestamp).unwrap();
+		timestamp += 1;
+		while decoder.receive(&mut out).unwrap().is_some() {}
+	};
+	submit(stream.idr());
+	let mut frame_num = 0u32;
+	let mut poc = 2u32;
+	for _ in 0..8 {
+		frame_num += 1;
+		let mut header = stream.header(P, frame_num % (1 << stream.sps.log2_max_frame_num));
+		header.pic_order_cnt_lsb = poc;
+		poc += 2;
+		submit(stream.unit(&header, 3));
+	}
+	for held in 0..2 {
+		let mut header = stream.header(P, (frame_num + 1) % (1 << stream.sps.log2_max_frame_num));
+		header.pic_order_cnt_lsb = 20_000 + 2 * held;
+		header.marking = None;
+		submit(stream.unit(&header, 0));
+		for _ in 0..8 {
+			frame_num += 1;
+			let mut header = stream.header(P, frame_num % (1 << stream.sps.log2_max_frame_num));
+			header.pic_order_cnt_lsb = poc;
+			poc += 2;
+			submit(stream.unit(&header, 3));
+		}
+	}
+	let peak = mock.state().peak_live_surfaces;
+	peak
+}
+
+#[test]
+fn h264_live_surfaces_stay_bounded() {
+	for depth in [1, 3] {
+		let peak = h264_peak_live_surfaces(depth);
+		let expected = match depth {
+			1 => 19,
+			3 => 21,
+			_ => unreachable!(),
+		};
+		assert_eq!(peak, expected, "depth={depth}");
+	}
+}
+
+fn h265_peak_live_surfaces(depth: usize) -> usize {
+	let (sets, pictures) = h265_pictures();
+	let (mut decoder, mock) = mocked(crate::Codec::H265);
+	decoder.bounds_mut().depth = depth.try_into().unwrap();
+	decoder.submit(&sets, 0).unwrap();
+	let mut out = Vec::new();
+	let mut timestamp = 1;
+	for _ in 0..4 {
+		for picture in &pictures {
+			while decoder.is_full() {
+				decoder.receive(&mut out).unwrap().unwrap();
+			}
+			decoder.submit(picture, timestamp).unwrap();
+			timestamp += 1;
+		}
+	}
+	while decoder.receive(&mut out).unwrap().is_some() {}
+	let peak = mock.state().peak_live_surfaces;
+	peak
+}
+
+#[test]
+fn h265_live_surfaces_stay_bounded() {
+	for depth in [1, 3] {
+		let peak = h265_peak_live_surfaces(depth);
+		assert!(peak <= 16 + depth, "depth={depth} peak={peak}");
+	}
+}

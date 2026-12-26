@@ -274,6 +274,7 @@ pub enum DecodeErrorKind {
 	#[error("decoder limit exceeded")]
 	Limit,
 	/// Receive pending output before retrying this access unit.
+	/// The decoder is unchanged; do not request a keyframe.
 	#[error("decoder output queue full")]
 	QueueFull,
 	/// A VA call failed. The original status is available here and in the cause chain.
@@ -1017,6 +1018,14 @@ impl H264 {
 		self.dpb
 			.finish_picture(pic, handle, &mut self.ready)
 			.context("store picture in DPB")?;
+		retire(
+			&self.ready,
+			self.dpb
+				.entries()
+				.iter()
+				.flat_map(|entry| [entry.reference.as_ref(), entry.decoded_frame.as_ref()]),
+			self.bounds.depth,
+		);
 
 		Ok(())
 	}
@@ -1545,6 +1554,29 @@ fn run<'a>(
 		.context("picture end")?;
 	picture.as_ref().pending.set(Some(pinned));
 	Ok(())
+}
+
+/// Finishes the oldest pictures while more than `depth` distinct pinned surfaces are outside the
+/// DPB and ready queue. Each pending picture otherwise keeps its evicted references alive until
+/// receipt, making the number of live surfaces grow quadratically on a hostile stream.
+fn retire<'a>(ready: &'a [Handle], dpb: impl Iterator<Item = Option<&'a Handle>>, depth: NonZeroUsize) {
+	use std::collections::HashSet;
+
+	let held: Vec<&Handle> = ready.iter().chain(dpb.flatten()).collect();
+	let own: HashSet<_> = held.iter().map(|handle| handle.surface.id()).collect();
+	for oldest in &held {
+		let mut extra = HashSet::new();
+		for handle in &held {
+			let pins = handle.pending.take();
+			extra.extend(pins.iter().flatten().map(|pin| pin.id()).filter(|id| !own.contains(id)));
+			handle.pending.set(pins);
+		}
+		if extra.len() <= depth.get() {
+			return;
+		}
+		// Target::sync preserves any failure for receipt through Target::failed.
+		let _ = oldest.sync();
+	}
 }
 
 /// Returns how many frames the DPB holds: the VUI's `max_dec_frame_buffering`

@@ -236,7 +236,8 @@ fn submission_polling_and_flush_reuse_each_slot() {
 			encoder.submit_nv12(&picture, forced).unwrap();
 		}
 		assert!(encoder.is_full());
-		assert!(encoder.submit_nv12(&picture, true).is_err());
+		let error = encoder.submit_nv12(&picture, true).unwrap_err();
+		assert!(matches!(error, Error::QueueFull), "{error:?}");
 		mock.state().busy = true;
 		assert!(encoder.try_receive(&mut out).unwrap().is_none());
 		assert_eq!(out, [9]);

@@ -127,6 +127,9 @@ impl std::error::Error for VaError {}
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+	/// The encoder has no free slot. Nothing was submitted; receive a picture, then retry.
+	#[error("encoder queue full")]
+	QueueFull,
 	/// The device does not take the input as it is: the DMA-BUF does not
 	/// import, or it needs a conversion the video processor lacks or refuses.
 	///

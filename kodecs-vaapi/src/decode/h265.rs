@@ -642,6 +642,11 @@ impl Decoder {
 			};
 			self.ready.push(entry.1);
 		}
+		super::retire(
+			&self.ready,
+			self.dpb.entries().iter().map(|entry| Some(&entry.1)),
+			self.bounds.depth,
+		);
 
 		Ok(())
 	}
