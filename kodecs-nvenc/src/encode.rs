@@ -99,6 +99,15 @@ pub struct Encoded {
 	pub keyframe: bool,
 }
 
+/// Metadata returned by the asynchronous ring after its bytes have been written
+/// into the caller's reusable output vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Received {
+	/// Whether a decoder can start here: an IDR picture, with its parameter sets.
+	pub keyframe: bool,
+}
+
 /// An NVENC encoder, returning each picture's bytes before it takes the next.
 ///
 /// It keeps each input's memory registered with the driver for as long as buffers use that memory,
@@ -321,7 +330,6 @@ impl Encoder {
 		// until its pending slot is received.
 		let mapped = unsafe { self.session.map(registered) }?;
 		let output = self.outputs[self.next_output];
-		self.next_output = (self.next_output + 1) % self.outputs.len();
 		let mut params = NV_ENC_PIC_PARAMS {
 			version: NV_ENC_PIC_PARAMS_VER,
 			inputWidth: self.config.size.width,
@@ -345,6 +353,7 @@ impl Encoder {
 		match submitted {
 			Ok(()) => {
 				self.in_flight.push_back(Pending { output, mapped, input });
+				self.next_output = (self.next_output + 1) % self.outputs.len();
 				Ok(())
 			}
 			Err(failure) if failure.error.kind() == ErrorKind::NeedMoreInput => {
@@ -373,7 +382,8 @@ impl Encoder {
 	///
 	/// The bitstream is written into `out`, retaining its allocation for the
 	/// next frame. The returned [`Arc`] is the exact input passed to `submit`.
-	pub fn receive(&mut self, out: &mut Vec<u8>) -> Result<(Encoded, Arc<cuda::Buffer>), Error> {
+	pub fn receive(&mut self, out: &mut Vec<u8>) -> Result<(Received, Arc<cuda::Buffer>), Error> {
+		self.check_open()?;
 		self.complete(out, true)?
 			.ok_or_else(|| Error::Invalid("the encoder queue is empty".into()))
 	}
@@ -381,7 +391,8 @@ impl Encoder {
 	/// Try to receive the oldest submitted picture without waiting.
 	///
 	/// `Ok(None)` means no picture has completed yet, or that the queue is empty.
-	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> Result<Option<(Encoded, Arc<cuda::Buffer>)>, Error> {
+	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> Result<Option<(Received, Arc<cuda::Buffer>)>, Error> {
+		self.check_open()?;
 		self.complete(out, false)
 	}
 
@@ -405,7 +416,7 @@ impl Encoder {
 		Ok(())
 	}
 
-	fn complete(&mut self, out: &mut Vec<u8>, wait: bool) -> Result<Option<(Encoded, Arc<cuda::Buffer>)>, Error> {
+	fn complete(&mut self, out: &mut Vec<u8>, wait: bool) -> Result<Option<(Received, Arc<cuda::Buffer>)>, Error> {
 		let Some(pending) = self.in_flight.front() else {
 			return Ok(None);
 		};
@@ -433,13 +444,7 @@ impl Encoder {
 			return Err(self.end_pending(failure));
 		}
 		let keyframe = picture_type == NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR;
-		Ok(Some((
-			Encoded {
-				data: Vec::new(),
-				keyframe,
-			},
-			pending.input,
-		)))
+		Ok(Some((Received { keyframe }, pending.input)))
 	}
 
 	/// End the session after a slot failure, retiring every input that the
@@ -551,8 +556,13 @@ impl Encoder {
 	/// registration and memory.
 	fn end(&mut self, failure: Failure, input: &cuda::Buffer) -> Error {
 		input.retire();
-		let busy = self.inputs.extract_if(.., |busy| busy.share.is_of(input));
-		busy.for_each(mem::forget);
+		let busy: Vec<_> = self.inputs.extract_if(.., |busy| busy.share.is_of(input)).collect();
+		busy.into_iter().for_each(mem::forget);
+		if self.in_flight.is_empty() {
+			for input in self.inputs.drain(..) {
+				input.release(&self.session);
+			}
+		}
 		let Failure { call, error } = failure.clone();
 		self.ended = Some(failure);
 		Error::Ended { call, error }
@@ -573,13 +583,10 @@ impl Input {
 
 impl Drop for Encoder {
 	fn drop(&mut self) {
-		// Retire any pictures the caller did not receive. They may still be
-		// using their inputs until the session is destroyed.
-		let had_in_flight = !self.in_flight.is_empty();
-		for pending in self.in_flight.drain(..) {
-			pending.input.retire();
-			mem::forget(pending.input);
-		}
+		// Drain accepted pictures before tearing down a healthy session. This
+		// lets NVENC finish, unmap each input, and release its registration. A
+		// driver failure takes the conservative leak path below.
+		let mut failed = self.ended.is_some();
 		let mut end_of_stream = NV_ENC_PIC_PARAMS {
 			version: NV_ENC_PIC_PARAMS_VER,
 			encodePicFlags: NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_EOS.0,
@@ -590,18 +597,36 @@ impl Drop for Encoder {
 		// here may stop short of that.
 		//
 		// SAFETY: the session is open, and this holds no picture.
-		unsafe { (self.session.api.encode_picture)(self.session.raw(), &mut end_of_stream) };
-		for input in self.inputs.drain(..) {
-			if had_in_flight {
-				// A mapped input can still be read after EOS. Do not call
-				// NvEncUnregisterResource while the driver owns it.
-				mem::forget(input);
-			} else {
-				input.release(&self.session);
+		if !failed {
+			failed = unsafe { (self.session.api.encode_picture)(self.session.raw(), &mut end_of_stream) }.0 != 0;
+		}
+		if !failed {
+			let mut data = Vec::new();
+			while let Some(pending) = self.in_flight.pop_front() {
+				let read = unsafe { self.session.read(pending.output, &mut data) };
+				let unmapped = read.is_ok() && unsafe { self.session.unmap(pending.mapped) }.is_ok();
+				if !unmapped {
+					pending.input.retire();
+					mem::forget(pending.input);
+					failed = true;
+					break;
+				}
 			}
 		}
-		// Once ended, the driver may still write the output, so it goes with the session.
-		if self.ended.is_none() && !had_in_flight {
+		if failed {
+			for pending in self.in_flight.drain(..) {
+				pending.input.retire();
+				mem::forget(pending.input);
+			}
+			for input in self.inputs.drain(..) {
+				mem::forget(input);
+			}
+			return;
+		}
+		for input in self.inputs.drain(..) {
+			input.release(&self.session);
+		}
+		if self.ended.is_none() {
 			// SAFETY: no picture is in flight, and nothing uses the outputs again.
 			for output in self.outputs.drain(..) {
 				unsafe { (self.session.api.destroy_bitstream_buffer)(self.session.raw(), output) };

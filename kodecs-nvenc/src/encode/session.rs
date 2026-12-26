@@ -334,7 +334,7 @@ impl Session {
 			// NVENC looks for the chroma after this many rows, and encodes only the session's.
 			height: buffer.height(),
 			pitch: buffer.pitch(),
-			resourceToRegister: ptr::without_provenance_mut(buffer.address() as usize),
+			resourceToRegister: ptr::without_provenance_mut(buffer.address_raw() as usize),
 			bufferFormat: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
 			..Default::default()
 		};

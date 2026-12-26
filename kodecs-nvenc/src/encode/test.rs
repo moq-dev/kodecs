@@ -139,7 +139,7 @@ fn a_larger_buffer_registers_its_own_rows() {
 	encoder.encode(&input, Force::None).unwrap();
 	driver(|driver| {
 		let inputs: Vec<_> = driver.inputs.values().collect();
-		assert_eq!(inputs, [&((input.address(), 4, 4, 8), false)]);
+		assert_eq!(inputs, [&((input.address().unwrap(), 4, 4, 8), false)]);
 	});
 }
 
@@ -244,7 +244,7 @@ fn leaks_on_a_lost_picture_and_ends_the_encoder() {
 		assert!(calls().is_empty(), "{call}: used an ended session");
 
 		drop(encoder);
-		assert_eq!(calls(), ["eos", "unregister", "destroy_encoder"], "{call}");
+		assert_eq!(calls(), ["destroy_encoder"], "{call}");
 		drop((other, input));
 		assert_eq!(device.live(), 1, "{call}: freed memory the driver may still read");
 	}
@@ -257,7 +257,7 @@ fn leaks_on_a_lost_picture_and_retires_its_input() {
 	let device = Mock::new();
 	let pool = Buffers::new(&device.shared(), SIZE, 2).unwrap();
 	let (mut other, mut input) = (pool.alloc().unwrap(), pool.alloc().unwrap());
-	let (kept, lost) = (other.address(), input.address());
+	let (kept, lost) = (other.address().unwrap(), input.address().unwrap());
 	let (mut encoder, mut next) = (open(&device), open(&device));
 	encoder.encode(&other, Force::None).unwrap();
 	fail("lock", GENERIC);
@@ -284,7 +284,7 @@ fn leaks_on_a_lost_picture_and_retires_its_input() {
 	next.encode(&other, Force::None).unwrap();
 
 	drop((other, input));
-	let recycled = [pool.alloc().unwrap(), pool.alloc().unwrap()].map(|buffer| buffer.address());
+	let recycled = [pool.alloc().unwrap(), pool.alloc().unwrap()].map(|buffer| buffer.address().unwrap());
 	assert!(recycled.contains(&kept), "a buffer still in use was not recycled");
 	assert!(!recycled.contains(&lost), "recycled memory the driver may still read");
 

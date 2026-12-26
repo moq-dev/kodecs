@@ -227,7 +227,7 @@ impl Hardware {
 	///
 	/// The context must be current, and the parser in its sequence callback.
 	pub(super) unsafe fn reconfigure(&mut self, geometry: Geometry) -> Result<(), cuda::Error> {
-		self.drain_pending()?;
+		self.drain_pending(true)?;
 		let Geometry { coded, crop, target } = geometry;
 		let output = geometry.output();
 		let mut info = CUVIDRECONFIGUREDECODERINFO {
@@ -275,7 +275,7 @@ impl Hardware {
 		buffers: &Buffers,
 		stream: &Stream,
 	) -> Result<cuda::Buffer, cuda::Error> {
-		self.drain_pending()?;
+		self.drain_pending(false)?;
 		let mut params = CUVIDPROCPARAMS {
 			progressive_frame: progressive.into(),
 			second_field: 0,
@@ -334,11 +334,6 @@ impl Hardware {
 			self.pending.push(copy);
 			mapped.disarm();
 			drop(mapped);
-			// The offline mock's callback table is thread-local, so complete
-			// its event before a test moves a picture to another thread. Real
-			// CUDA devices retain the pending guard for asynchronous readback.
-			#[cfg(test)]
-			buffer.wait_pending()?;
 		}
 		Ok(buffer)
 	}
@@ -346,15 +341,27 @@ impl Hardware {
 	/// Wait for the oldest copy before mapping another output surface. This keeps
 	/// mapped surfaces bounded by the configured queue depth even if callers hold
 	/// returned pictures for a long time.
-	unsafe fn drain_pending(&mut self) -> Result<(), cuda::Error> {
-		while self.pending.len() >= self.queue_depth {
+	unsafe fn drain_pending(&mut self, all: bool) -> Result<(), cuda::Error> {
+		while !self.pending.is_empty() && (all || self.pending.len() >= self.queue_depth) {
 			let copy = self.pending.remove(0);
+			if copy.is_failed() {
+				self.retired = true;
+				return Err(cuda::Error::Invalid("an earlier NVDEC copy failed".into()));
+			}
 			if let Err(error) = copy.complete() {
+				copy.fail();
 				self.retired = true;
 				return Err(error);
 			}
 		}
 		Ok(())
+	}
+
+	pub(super) fn has_failed_pending(&mut self) -> bool {
+		if self.pending.iter().any(|copy| copy.is_failed()) {
+			self.retired = true;
+		}
+		self.retired
 	}
 }
 

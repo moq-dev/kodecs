@@ -136,6 +136,9 @@ impl Pool {
 		device: &Arc<dyn Device>,
 		config: &Config,
 	) -> Result<bool, Error> {
+		if config.queue_depth.get() != 1 {
+			return Ok(false);
+		}
 		caps::check_format(config.chroma, config.bit_depth)?;
 		let mode = Mode {
 			codec: config.codec,

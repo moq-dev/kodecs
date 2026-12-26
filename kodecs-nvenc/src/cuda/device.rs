@@ -70,6 +70,14 @@ pub(crate) trait Device: Send + Sync {
 	/// Wait for an event on the host.
 	unsafe fn synchronize_event(&self, event: CUevent) -> Result<(), Error>;
 
+	/// Queue a stream wait for an event.
+	///
+	/// # Safety
+	///
+	/// The context must be current and own `stream`. The event remains live until the queued wait
+	/// has completed.
+	unsafe fn wait_event(&self, event: CUevent, stream: CUstream) -> Result<(), Error>;
+
 	/// Destroy an event. CUDA permits this while its work is still pending.
 	unsafe fn destroy_event(&self, event: CUevent);
 }
@@ -138,6 +146,12 @@ impl Device for CudaContext {
 
 	unsafe fn synchronize_event(&self, event: CUevent) -> Result<(), Error> {
 		result::event::synchronize(event).map_err(|e| error("cuEventSynchronize", e))
+	}
+
+	unsafe fn wait_event(&self, event: CUevent, stream: CUstream) -> Result<(), Error> {
+		// SAFETY: the caller made the context current and keeps both handles live.
+		unsafe { result::stream::wait_event(stream, event, sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT) }
+			.map_err(|e| error("cuStreamWaitEvent", e))
 	}
 
 	unsafe fn destroy_event(&self, event: CUevent) {

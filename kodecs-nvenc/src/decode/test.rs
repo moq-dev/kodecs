@@ -198,13 +198,16 @@ fn a_size_change_reconfigures_when_it_fits() {
 
 	feed(&mut decoder, 0, &picture(Format::new(128, 64))).unwrap();
 	assert_eq!(work(calls()), ["create"]);
+	take(&mut decoder);
 	feed(&mut decoder, 0, &picture(Format::new(128, 64))).unwrap();
 	assert_eq!(work(calls()), [""; 0]);
+	take(&mut decoder);
 
 	let mut small = Format::new(64, 32);
 	small.surfaces = 2;
 	feed(&mut decoder, 0, &picture(small)).unwrap();
 	assert_eq!(work(calls()), ["reconfigure"]);
+	take(&mut decoder);
 	driver(|driver| {
 		assert_eq!(driver.surfaces, 4, "the parser may use every surface there is");
 		let info = driver.reconfigured[0];
@@ -214,6 +217,7 @@ fn a_size_change_reconfigures_when_it_fits() {
 
 	feed(&mut decoder, 0, &picture(Format::new(64, 128))).unwrap();
 	assert_eq!(work(calls()), ["destroy", "create"], "taller than the decoder allows");
+	take(&mut decoder);
 	feed(
 		&mut decoder,
 		0,
@@ -229,7 +233,7 @@ fn a_size_change_reconfigures_when_it_fits() {
 	driver(|driver| driver.fail.push("reconfigure"));
 	feed(&mut decoder, 0, &picture(Format::new(48, 16))).unwrap();
 	assert_eq!(work(calls()), ["reconfigure", "destroy", "create"]);
-	assert_eq!(take(&mut decoder).len(), 6);
+	assert_eq!(take(&mut decoder).len(), 2);
 	drop(decoder);
 	assert_released(&device);
 }
@@ -482,21 +486,21 @@ fn leaks_the_mapped_decoder_on_a_failed_wait() {
 	config.pool = Some(pool.clone());
 	let mut decoder = open(&device, &config);
 	let packet = [Sequence(format), decode(0, 1), Display(0)];
-	cuda::lock(&device.memory).fail.push("synchronize");
+	cuda::lock(&device.memory).fail.push("synchronize_event");
+	feed(&mut decoder, 0, &packet).unwrap();
+	let picture = decoder.receive().unwrap();
 	assert!(matches!(
-		feed(&mut decoder, 0, &packet),
-		Err(Error::Cuda(cuda::Error::Call {
-			call: "synchronize",
+		download(&picture.buffer),
+		Err(cuda::Error::Call {
+			call: "synchronize_event",
 			..
-		}))
+		})
 	));
+	drop(picture);
 	assert!(decoder.receive().is_none());
 	assert!(matches!(
-		feed(&mut decoder, 1, &[decode(0, 2)]),
-		Err(Error::Cuda(cuda::Error::Call {
-			call: "synchronize",
-			..
-		}))
+		feed(&mut decoder, 1, &packet),
+		Err(Error::Cuda(cuda::Error::Invalid(_)))
 	));
 	assert_eq!(pool.idle(), 0);
 	let failed = calls();
@@ -601,10 +605,10 @@ fn pictures_outlive_the_decoder() {
 	let picture = decoder.receive().unwrap();
 	calls();
 	drop(decoder);
-	assert_eq!(calls(), ["destroy_parser", "destroy"]);
-	std::thread::spawn(move || assert_eq!(download(&picture.buffer).unwrap()[0], 5))
-		.join()
-		.unwrap();
+	assert_eq!(calls(), ["destroy_parser"]);
+	assert_eq!(download(&picture.buffer).unwrap()[0], 5);
+	assert_eq!(calls(), ["unmap", "destroy"]);
+	drop(picture);
 	assert_released(&device);
 }
 

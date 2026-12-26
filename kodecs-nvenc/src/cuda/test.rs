@@ -169,10 +169,10 @@ fn buffers_recycle_until_their_pool_drops() {
 	let device = Mock::new();
 	let buffers = Buffers::new(&device.shared(), Size::new(4, 4), 2).unwrap();
 	let (first, second) = (buffers.alloc().unwrap(), buffers.alloc().unwrap());
-	assert_ne!(first.address(), second.address());
-	let address = first.address();
+	assert_ne!(first.address().unwrap(), second.address().unwrap());
+	let address = first.address().unwrap();
 	std::thread::spawn(move || drop(first)).join().unwrap();
-	assert_eq!(buffers.alloc().unwrap().address(), address);
+	assert_eq!(buffers.alloc().unwrap().address().unwrap(), address);
 	assert_eq!(lock(&device.memory).allocated, 2);
 
 	drop(buffers);

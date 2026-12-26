@@ -152,11 +152,9 @@ impl State {
 		// SAFETY: the context is current.
 		unsafe { caps::check(self.api, &*self.device, mode.codec, Coded::Exact(coded)) }?;
 		if let Some(active) = &mut self.active {
-			self.display_surface_limit = self.display_surface_limit.max(
-				usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative")
-					+ self.config.queue_depth.get()
-					+ 1,
-			);
+			self.display_surface_limit = self
+				.display_surface_limit
+				.max(usize::try_from(active.hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2);
 			// SAFETY: as this function requires.
 			if !active.failed && unsafe { active.adapt(&*self.device, mode, geometry, surfaces) }? {
 				return Ok(active.hardware.surfaces);
@@ -212,9 +210,7 @@ impl State {
 			}
 		};
 		// A pooled decoder has more surfaces than this sequence asked for, and later ones may use them.
-		let held = usize::try_from(hardware.surfaces).expect("NVDEC surfaces are non-negative")
-			+ self.config.queue_depth.get()
-			+ 1;
+		let held = usize::try_from(hardware.surfaces).expect("NVDEC surfaces are non-negative") + 2;
 		self.display_surface_limit = self.display_surface_limit.max(held);
 		let active = Active {
 			hardware,
@@ -325,6 +321,10 @@ impl State {
 	/// Let go of the hardware decoder, back to its pool or destroyed.
 	fn release(&mut self) {
 		if let Some(active) = self.active.take() {
+			let mut active = active;
+			if active.hardware.has_failed_pending() {
+				active.failed = true;
+			}
 			if active.hardware.retired {
 				// A failed stream synchronization may still have a mapped surface in flight.
 				// Hardware::drop cannot safely destroy that decoder, so retain it forever.

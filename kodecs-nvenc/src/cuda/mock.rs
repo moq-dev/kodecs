@@ -196,14 +196,15 @@ impl Device for Mock {
 	}
 
 	unsafe fn record_event(&self, _: CUevent, _: CUstream) -> Result<(), Error> {
-		self.call("record_event")?;
-		// Preserve the existing fault-injection hook for a stream completion
-		// failure. A real event records asynchronously and does not synchronize.
-		self.call("synchronize")
+		self.call("record_event")
 	}
 
 	unsafe fn synchronize_event(&self, _: CUevent) -> Result<(), Error> {
 		self.call("synchronize_event")
+	}
+
+	unsafe fn wait_event(&self, _: CUevent, _: CUstream) -> Result<(), Error> {
+		self.call("wait_event")
 	}
 
 	unsafe fn destroy_event(&self, _: CUevent) {
