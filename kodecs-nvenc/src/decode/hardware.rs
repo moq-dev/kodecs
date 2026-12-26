@@ -284,11 +284,12 @@ impl Hardware {
 		check("cuvidMapVideoFrame", unsafe {
 			(self.api.map_video_frame)(self.raw, info.picture_index, &mut address, &mut pitch, &mut params)
 		})?;
-		let mapped = Mapped {
+		let mut mapped = Mapped {
 			api: self.api,
 			device: self.device.clone(),
 			raw: self.raw,
 			address,
+			armed: true,
 		};
 		// SAFETY: the surface holds NV12 of the target size at this pitch. Keep both ends
 		// alive until the event completes, including the decoder that owns the
@@ -321,7 +322,8 @@ impl Hardware {
 					owner: self.hold.clone(),
 				},
 			);
-			mem::forget(mapped);
+			mapped.disarm();
+			drop(mapped);
 			// The offline mock's callback table is thread-local, so complete
 			// its event before a test moves a picture to another thread. Real
 			// CUDA devices retain the pending guard for asynchronous readback.
@@ -339,11 +341,18 @@ struct Mapped {
 	device: Arc<dyn Device>,
 	raw: CUvideodecoder,
 	address: u64,
+	armed: bool,
+}
+
+impl Mapped {
+	fn disarm(&mut self) {
+		self.armed = false;
+	}
 }
 
 impl Drop for Mapped {
 	fn drop(&mut self) {
-		if self.device.bind().is_ok() {
+		if self.armed && self.device.bind().is_ok() {
 			// SAFETY: this guard is only dropped before ownership is transferred
 			// to a pending copy, or after an enqueue failure.
 			unsafe { (self.api.unmap_video_frame)(self.raw, self.address) };

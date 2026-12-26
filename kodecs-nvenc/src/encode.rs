@@ -291,8 +291,8 @@ impl Encoder {
 
 	/// Submit an NV12 picture without waiting for its bitstream.
 	///
-	/// The returned [`Arc`] is held until the matching call to [`receive`] or
-	/// [`try_receive`]. A buffer can therefore be recycled immediately after it
+	/// The returned [`Arc`] is held until the matching call to [`Self::receive`] or
+	/// [`Self::try_receive`]. A buffer can therefore be recycled immediately after it
 	/// is returned, including when several encoders share the same input pool.
 	/// Submission order is also output order.
 	///
@@ -374,7 +374,7 @@ impl Encoder {
 	}
 
 	/// Send end-of-stream. Already submitted pictures remain available through
-	/// [`receive`] and [`try_receive`] in FIFO order.
+	/// [`Self::receive`] and [`Self::try_receive`] in FIFO order.
 	pub fn flush(&mut self) -> Result<(), Error> {
 		self.check_open()?;
 		if self.flushed {

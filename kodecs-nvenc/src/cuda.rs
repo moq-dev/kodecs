@@ -155,13 +155,17 @@ impl Drop for PendingCopy {
 		if self.device.bind().is_err() {
 			// The event and mapped surface are intentionally leaked. Releasing
 			// either while a copy is live can corrupt a later decoder call.
-			self.surface.take().map(|surface| mem::forget(surface));
+			if let Some(surface) = self.surface.take() {
+				mem::forget(surface);
+			}
 			return;
 		}
 		// A drop can happen before the caller explicitly waits. Synchronize
 		// before unmapping the NVDEC surface in that case.
 		if unsafe { self.device.synchronize_event(event) }.is_err() {
-			self.surface.take().map(|surface| mem::forget(surface));
+			if let Some(surface) = self.surface.take() {
+				mem::forget(surface);
+			}
 			return;
 		}
 		if let Some(surface) = self.surface.take() {
@@ -228,6 +232,12 @@ impl Pinned {
 	#[must_use]
 	pub fn len(&self) -> usize {
 		self.len
+	}
+
+	/// Whether the allocation contains no bytes.
+	#[must_use]
+	pub fn is_empty(&self) -> bool {
+		self.len == 0
 	}
 
 	/// Access the host bytes.
@@ -546,12 +556,9 @@ impl Buffer {
 		let len = self.packed_len();
 		host.clear();
 		host.reserve(len);
-		// SAFETY: `reserve` made room for exactly the bytes written by CUDA. The
-		// copy below initializes every byte of the new length.
-		unsafe { host.set_len(len) };
 		let copy = CUDA_MEMCPY2D {
 			dstMemoryType: CUmemorytype::CU_MEMORYTYPE_HOST,
-			dstHost: host.as_mut_ptr().cast(),
+			dstHost: host.spare_capacity_mut().as_mut_ptr().cast(),
 			dstPitch: self.width() as usize,
 			..self.size.copy_of(self.address(), self.pitch)
 		};
@@ -569,6 +576,8 @@ impl Buffer {
 				mem::forget(leaked);
 				return Err(error);
 			}
+			// SAFETY: CUDA initialized every byte of the packed picture.
+			host.set_len(len);
 		}
 		Ok(())
 	}
@@ -648,7 +657,9 @@ impl Buffer {
 		};
 		if let Err(error) = copy.complete() {
 			self.retire_and_leak();
-			copy.surface.take().map(|surface| mem::forget(surface));
+			if let Some(surface) = copy.surface.take() {
+				mem::forget(surface);
+			}
 			mem::forget(copy);
 			return Err(error);
 		}

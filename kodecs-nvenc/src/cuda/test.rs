@@ -114,7 +114,7 @@ fn synchronization_failure_retires_and_leaks_device_memory() {
 		));
 	}
 	for buffer in [&destination, &source, &upload, &downloaded] {
-		assert!(matches!(download(&buffer), Err(Error::Invalid(_))));
+		assert!(matches!(download(buffer), Err(Error::Invalid(_))));
 	}
 	assert!(matches!(upload.upload(&[0; 24]), Err(Error::Invalid(_))));
 	drop((destination, source, upload, downloaded));
