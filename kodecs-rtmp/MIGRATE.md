@@ -1,5 +1,11 @@
 # Migrating kodecs-rtmp
 
+## kodecs-rtmp 0.6 -> 0.7
+
+`amf0::Value`, `amf0::Amf0DeserializationError`, and `amf0::Amf0SerializationError`
+are now `#[non_exhaustive]`. Add a wildcard arm to exhaustive matches, including
+matches on the single variant of `Amf0SerializationError`.
+
 ## kodecs-rtmp 0.5 -> 0.6
 
 The `sessions`, `handshake`, `chunk_io`, and `messages` modules are gone. `Server` and `Client`,

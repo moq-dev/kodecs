@@ -2,14 +2,13 @@ use crate::assert_matches;
 use std::time::Duration;
 
 use crate::rng::test_rng;
-use rand::SeedableRng;
 
 use crate::{
 	Config, Connection,
 	access::ServerRejectReason,
 	options::{PacketCount, PacketSize},
 	protocol::pending_connection::listen::{Listen, ListenPacketOutcome},
-	tests::peer::{first_media_timestamp, parse, transmit},
+	tests::peer::{first_media_timestamp, parse, seed_from_u64, transmit},
 };
 
 use super::*;
@@ -160,7 +159,7 @@ fn test_connect(sid: Option<StreamId>) -> Connect<Configured> {
 		[127, 0, 0, 1].into(),
 		Config::default().settings(None),
 		sid,
-		&mut rand::rngs::StdRng::seed_from_u64(1),
+		seed_from_u64(1),
 	);
 	connect.local_sockid = TEST_SOCKID;
 	connect

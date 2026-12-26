@@ -10,7 +10,6 @@ use std::{
 };
 
 use hmac::{Hmac, KeyInit, Mac};
-use rand::CryptoRng;
 use sha1::Sha1;
 use zeroize::Zeroizing;
 
@@ -60,7 +59,7 @@ const REPLIES: usize = 1_024;
 /// let socket = UdpSocket::bind("0.0.0.0:9000")?;
 /// let start = std::time::Instant::now();
 /// let now = || Instant::from_elapsed(start.elapsed());
-/// let mut listener = Listener::new(now(), &Config::default(), &mut rand::rng());
+/// let mut listener = Listener::new(now(), &Config::default(), rand::random());
 /// let mut conns = HashMap::new();
 /// let (mut outgoing, mut incoming) = (Vec::new(), [0; 1500]);
 /// loop {
@@ -223,10 +222,14 @@ pub enum AcceptError {
 }
 
 impl Listener {
-	/// A listener whose connections all use `config`. `rng` seeds their identifiers and keys, and the
-	/// cookies callers echo.
-	pub fn new(now: Instant, config: &Config, rng: &mut (impl CryptoRng + ?Sized)) -> Self {
-		let mut rng = Rng::from_source(rng);
+	/// A listener whose connections all use `config`.
+	///
+	/// For every call, supply 32 fresh bytes from a cryptographically secure random number
+	/// generator (e.g. `rand::random()`). The `seed` determines the listener's cookie key and
+	/// each session's identifiers and key material. Reusing a seed with encryption can repeat
+	/// the AES-CTR keystream.
+	pub fn new(now: Instant, config: &Config, seed: [u8; 32]) -> Self {
+		let mut rng = Rng::from_seed(seed);
 		Self {
 			start_time: now,
 			settings: config.settings(None),

@@ -37,8 +37,9 @@ Nothing panics or overflows. The fake driver checks every call the decoder makes
 config, context, surface, buffer, and image named is one it made and has not destroyed; a
 config outlives its contexts and a context its buffers; a picture is decoded into a synced
 surface no exported frame holds, of its context's size; its picture parameters name that
-surface and the context's size, and every reference they name holds a synced, decoded
-picture of the same size; every slice's references are among them; each slice parameter
+surface and the context's size, and every reference they name holds a previously
+submitted picture of the same size. Reference surfaces stay alive until their readers
+finish. Every slice's references are among them; each slice parameter
 buffer is followed by data it fits in; an image is unmapped before it is destroyed; and
 nothing is left alive when the display terminates.
 

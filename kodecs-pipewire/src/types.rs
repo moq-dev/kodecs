@@ -5,6 +5,7 @@ macro_rules! object_type {
     ($( ($x:ident, $version:ident) ),*) => {
         /// Interface type of a PipeWire object.
         #[derive(Debug, Eq, PartialEq, Clone)]
+        #[non_exhaustive]
         pub enum ObjectType {
             $(#[doc = concat!("The `PipeWire:Interface:", stringify!($x), "` interface.")] $x,)*
             /// An unrecognized interface name, preserved verbatim.

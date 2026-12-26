@@ -115,6 +115,7 @@ va_api! {
 	fn vaBeginPicture(dpy: VADisplay, context: VAContextID, render_target: VASurfaceID) -> VAStatus;
 	fn vaRenderPicture(dpy: VADisplay, context: VAContextID, buffers: *mut VABufferID, num_buffers: c_int) -> VAStatus;
 	fn vaEndPicture(dpy: VADisplay, context: VAContextID) -> VAStatus;
+	fn vaQuerySurfaceStatus(dpy: VADisplay, render_target: VASurfaceID, status: *mut crate::bindings::VASurfaceStatus::Type) -> VAStatus;
 	fn vaSyncSurface(dpy: VADisplay, render_target: VASurfaceID) -> VAStatus;
 	fn vaMaxNumImageFormats(dpy: VADisplay) -> c_int;
 	fn vaQueryImageFormats(dpy: VADisplay, format_list: *mut VAImageFormat, num_formats: *mut c_int) -> VAStatus;

@@ -35,6 +35,7 @@ bitflags! {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 /// a choice in a pod.
+#[non_exhaustive]
 pub enum ChoiceEnum<T: CanonicalFixedSizedPod> {
 	/// no choice.
 	None(T),

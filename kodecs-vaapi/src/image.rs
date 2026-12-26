@@ -13,7 +13,7 @@ use crate::SurfaceMemoryDescriptor;
 use crate::VaError;
 
 /// A `VAImage` libva created, destroyed on drop.
-struct Created {
+pub(crate) struct Created {
 	display: Display,
 	image: bindings::VAImage,
 }
@@ -32,7 +32,7 @@ impl Drop for Created {
 /// A [`Created`] image whose buffer is mapped into our address space, unmapped
 /// on drop before the image is destroyed.
 struct Mapping {
-	created: Created,
+	created: Option<Created>,
 	data: *mut u8,
 	/// Cleared once the buffer is unmapped, so drop never unmaps it twice.
 	mapped: bool,
@@ -57,14 +57,14 @@ impl Mapping {
 				.vaMapBuffer(created.display.handle(), created.image.buf, &mut addr)
 		})?;
 		let mapping = Self {
-			created,
+			created: Some(created),
 			data: addr.cast(),
 			mapped: true,
 		};
 
 		// The guard unmaps and destroys the image when the driver hands back a
 		// mapping we cannot use.
-		let image = &mapping.created.image;
+		let image = mapping.image();
 		if mapping.data.is_null()
 			|| u32::from(image.width) < display_resolution.0
 			|| u32::from(image.height) < display_resolution.1
@@ -76,11 +76,20 @@ impl Mapping {
 	}
 
 	fn image(&self) -> &bindings::VAImage {
-		&self.created.image
+		&self.created().image
 	}
 
 	fn len(&self) -> usize {
-		self.created.image.data_size as usize
+		self.image().data_size as usize
+	}
+
+	fn created(&self) -> &Created {
+		self.created.as_ref().expect("a mapping owns its image until recycled")
+	}
+
+	fn recycle(&mut self) -> Result<Created, VaError> {
+		self.unmap()?;
+		Ok(self.created.take().expect("unmapped above"))
 	}
 
 	/// Unmaps the buffer, leaving the image to be destroyed on drop.
@@ -88,10 +97,10 @@ impl Mapping {
 		self.mapped = false;
 		// Safe since the buffer was mapped in `new` and not unmapped since.
 		va_check(unsafe {
-			self.created
+			self.created()
 				.display
 				.api()
-				.vaUnmapBuffer(self.created.display.handle(), self.created.image.buf)
+				.vaUnmapBuffer(self.created().display.handle(), self.image().buf)
 		})
 	}
 }
@@ -193,8 +202,20 @@ impl<'a> Image<'a> {
 		coded_resolution: (u32, u32),
 		visible_rect: (u32, u32),
 	) -> Result<Image<'a>, VaError> {
-		let created = create(surface.display(), format, coded_resolution)?;
+		Self::get(
+			surface,
+			create(surface.display(), format, coded_resolution)?,
+			coded_resolution,
+			visible_rect,
+		)
+	}
 
+	pub(crate) fn get<D: SurfaceMemoryDescriptor>(
+		surface: &'a Surface<D>,
+		created: Created,
+		coded_resolution: (u32, u32),
+		visible_rect: (u32, u32),
+	) -> Result<Self, VaError> {
 		// Safe because the display handle is valid, `surface` is a valid VASurface and
 		// `created.image` is a valid `VAImage`.
 		va_check(unsafe {
@@ -210,6 +231,11 @@ impl<'a> Image<'a> {
 		})?;
 
 		Self::new(created, visible_rect)
+	}
+
+	/// Returns the unmapped staging image for reuse on this sequence.
+	pub(crate) fn recycle(mut self) -> Result<Created, VaError> {
+		self.mapping.recycle()
 	}
 
 	/// Get a reference to the underlying `VAImage` that describes this image.
@@ -278,8 +304,20 @@ impl<'a> ImageMut<'a> {
 		surface: &'a mut Surface<D>,
 		format: bindings::VAImageFormat,
 	) -> Result<Self, VaError> {
+		Self::staged(surface, format, None)
+	}
+
+	/// The slot retains the image between uploads to this same surface.
+	pub(crate) fn staged<D: SurfaceMemoryDescriptor>(
+		surface: &'a mut Surface<D>,
+		format: bindings::VAImageFormat,
+		staging: Option<Created>,
+	) -> Result<Self, VaError> {
 		let size = surface.size();
-		let created = create(surface.display(), format, size)?;
+		let created = match staging {
+			Some(image) => image,
+			None => create(surface.display(), format, size)?,
+		};
 		Ok(Self {
 			mapping: Mapping::new(created, size)?,
 			surface_id: surface.id(),
@@ -295,10 +333,18 @@ impl<'a> ImageMut<'a> {
 
 	/// Copies the image into its surface with `vaPutImage`, returning once the
 	/// surface holds it.
-	pub fn put(mut self) -> Result<(), VaError> {
-		// libva requires the buffer unmapped before the driver reads it.
-		self.mapping.unmap()?;
-		let display = &self.mapping.created.display;
+	pub fn put(self) -> Result<(), VaError> {
+		let surface_id = self.surface_id;
+		let image = self.submit()?;
+		// The public borrow ends here, so complete the copy before releasing either resource.
+		// Safe because the borrowed surface and the staging image are both live.
+		va_check(unsafe { image.display.api().vaSyncSurface(image.display.handle(), surface_id) })
+	}
+
+	/// Queues the copy. The slot must keep the image and surface until the encode syncs.
+	pub(crate) fn submit(mut self) -> Result<Created, VaError> {
+		let created = self.mapping.recycle()?;
+		let display = &created.display;
 		let (width, height) = self.size;
 		// Safe because the display handle is valid, `self.surface_id` is a surface we
 		// borrow, and the image is a valid, unmapped `VAImage` at least this large.
@@ -306,7 +352,7 @@ impl<'a> ImageMut<'a> {
 			display.api().vaPutImage(
 				display.handle(),
 				self.surface_id,
-				self.mapping.image().image_id,
+				created.image.image_id,
 				0,
 				0,
 				width,
@@ -317,10 +363,7 @@ impl<'a> ImageMut<'a> {
 				height,
 			)
 		})?;
-		// The copy may still be in flight, and the borrow ends with `self`, so
-		// nothing after would know to wait for it.
-		// Safe for the same reasons as above.
-		va_check(unsafe { display.api().vaSyncSurface(display.handle(), self.surface_id) })
+		Ok(created)
 	}
 }
 

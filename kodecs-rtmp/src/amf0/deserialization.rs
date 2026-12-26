@@ -5,6 +5,7 @@ use super::{Amf0DeserializationError as Error, markers};
 
 /// One decoded AMF0 value borrowing from the validated message.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Value<'a> {
 	/// An IEEE 754 double (marker `0x00`).
 	Number(f64),

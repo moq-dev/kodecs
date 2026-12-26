@@ -11,7 +11,7 @@ use proptest::prelude::*;
 use super::peer::transmit;
 use crate::{
 	Config, Connection, Listener, ListenerEvent, MediaDirection, Received,
-	fuzz::{keys, open_connection, seeded, start},
+	fuzz::{fixed_seed, keys, open_connection, start},
 	packet::{
 		ControlPacket, ControlTypes, KeyingMaterialMessage, Packet, SeqNumber, SocketId, SrtControlPacket, TimeStamp,
 	},
@@ -156,7 +156,7 @@ proptest! {
 		datagrams in proptest::collection::vec((datagram(), 0u16..4, 0u64..3_000_000), 1..40),
 		passphrase: bool,
 	) {
-		let mut listener = Listener::new(start(), &Config::default(), &mut seeded());
+		let mut listener = Listener::new(start(), &Config::default(), fixed_seed());
 		let mut now = start();
 		for (datagram, port, gap) in datagrams {
 			now = now.saturating_add(Duration::from_micros(gap));

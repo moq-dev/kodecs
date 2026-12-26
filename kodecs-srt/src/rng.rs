@@ -4,10 +4,10 @@ use std::{
 };
 
 use chacha20::ChaCha12Rng;
-use rand::{CryptoRng, RngExt, SeedableRng, distr::StandardUniform, prelude::Distribution};
+use rand::{RngExt, SeedableRng, distr::StandardUniform, prelude::Distribution};
 
 /// Every protocol-visible random value: socket ids, sequence numbers, cookie keys, salts, and
-/// stream keys. Seeded once from the driver's source, so a seeded source replays a session.
+/// stream keys. The driver supplies one seed per call or listener.
 /// `Debug` hides its state, which would predict every key it draws next.
 ///
 /// `rand`'s `StdRng`, unwrapped: that hides the state a copy for model checks needs.
@@ -15,8 +15,8 @@ use rand::{CryptoRng, RngExt, SeedableRng, distr::StandardUniform, prelude::Dist
 pub(crate) struct Rng(ChaCha12Rng);
 
 impl Rng {
-	pub(crate) fn from_source(source: &mut (impl CryptoRng + ?Sized)) -> Self {
-		Self(ChaCha12Rng::from_rng(source))
+	pub(crate) fn from_seed(seed: [u8; 32]) -> Self {
+		Self(ChaCha12Rng::from_seed(seed))
 	}
 
 	/// An independent generator for a connection or session to own.

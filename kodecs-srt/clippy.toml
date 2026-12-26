@@ -1,4 +1,4 @@
-# Sans-io: time comes from the driver's Instant and randomness from its injected RNG, so
+# Sans-io: time comes from the driver's Instant and randomness from its seed, so
 # every protocol-visible value is reproducible from the driver's inputs.
 disallowed-methods = [
     { path = "std::time::Instant::now", reason = "use the driver's crate::Instant" },

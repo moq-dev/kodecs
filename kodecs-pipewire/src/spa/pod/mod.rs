@@ -9,6 +9,7 @@ use bitflags::bitflags;
 pub use frame::{CanonicalFixedSizedPod, Pod, PodBuf, PodObject, PodProp};
 /// A typed pod value.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Value {
 	/// no value or a NULL pointer.
 	None,
@@ -45,6 +46,7 @@ pub enum Value {
 
 /// an array of same type objects.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ValueArray {
 	/// an array of booleans.
 	Bool(Vec<bool>),
@@ -68,6 +70,7 @@ pub enum ValueArray {
 
 /// A typed choice.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ChoiceValue {
 	/// Choice on boolean values.
 	Bool(Choice<bool>),

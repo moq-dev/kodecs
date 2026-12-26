@@ -10,7 +10,7 @@ use rand::{SeedableRng, rngs::StdRng};
 use super::*;
 use crate::{
 	Listener,
-	tests::peer::{CALLER, LISTENER, Peer},
+	tests::peer::{CALLER, LISTENER, Peer, seed_from_u64},
 };
 
 /// Coarser than the latency, so a tick can release what arrived a tick before.
@@ -83,12 +83,12 @@ impl Run {
 			.unwrap();
 		let rng = &mut StdRng::seed_from_u64(2);
 		let (peer, connection) = if accepted {
-			let mut listener = Listener::new(now, &config, &mut StdRng::seed_from_u64(1));
+			let mut listener = Listener::new(now, &config, seed_from_u64(1));
 			Peer::calling(now, &config, &mut listener, rng)
 		} else {
 			(
 				Peer::listening(now, &config, rng),
-				Connection::dial(now, dial, &config, &mut StdRng::seed_from_u64(1)),
+				Connection::dial(now, dial, &config, seed_from_u64(1)),
 			)
 		};
 		Self {

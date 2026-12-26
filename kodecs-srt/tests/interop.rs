@@ -30,7 +30,7 @@ use kodecs_srt::{
 	MediaDirection, Reason, Received,
 	access::{CoreRejectReason, RejectReason, ServerRejectReason},
 };
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 
 /// How long any one exchange may take; a hung peer fails the test rather than the job.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -394,7 +394,9 @@ fn dial(socket: &Socket, remote: SocketAddr, encryption: Option<Encryption>) -> 
 		stream_id: None,
 		encryption,
 	};
-	Connection::dial(socket.now(), dial, &config(), &mut StdRng::seed_from_u64(1))
+	let mut seed = [0; 32];
+	StdRng::seed_from_u64(1).fill_bytes(&mut seed);
+	Connection::dial(socket.now(), dial, &config(), seed)
 }
 
 /// The [`Listener`] an accepted connection's datagrams come through, and its id there.
@@ -407,7 +409,9 @@ fn accept(
 	cipher: Cipher,
 	direction: MediaDirection,
 ) -> Result<(Accepted, Connection), RejectReason> {
-	let mut listener = Listener::new(socket.now(), &config(), &mut StdRng::seed_from_u64(2));
+	let mut seed = [0; 32];
+	StdRng::seed_from_u64(2).fill_bytes(&mut seed);
+	let mut listener = Listener::new(socket.now(), &config(), seed);
 	loop {
 		assert!(!socket.timed_out(), "no caller connected");
 		let received = socket.recv(Duration::from_millis(100));

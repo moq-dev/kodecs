@@ -8,10 +8,10 @@ const MIRI_STREAMS: [&str; 2] = [
 	"kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265",
 ];
 
-/// Every seed decodes each of its stream's pictures, so the fuzzer starts from streams that
-/// reach the DPB and the driver rather than the parser's refusals.
+/// Picture-aligned seeds reach the DPB and the driver. Whole-stream seeds also
+/// exercise rejection of multiple pictures in a single access unit.
 #[test]
-fn seeds_decode_every_picture() {
+fn seeds_respect_access_unit_boundaries() {
 	// The published crate is built outside the workspace, with no sibling test data to read.
 	let workspace =
 		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
@@ -42,7 +42,8 @@ fn seeds_decode_every_picture() {
 			// Fed a NAL unit at a time, each slice of a picture of several starts a picture of its own.
 			match Mode::new(mode).split {
 				Split::Units => assert!(decoded >= pictures, "{path} in mode {mode:#04x}: {decoded} pictures"),
-				Split::Whole | Split::Pictures => assert_eq!(decoded, pictures, "{path} in mode {mode:#04x}"),
+				Split::Whole => assert_eq!(decoded, usize::from(pictures == 1), "{path} in mode {mode:#04x}"),
+				Split::Pictures => assert_eq!(decoded, pictures, "{path} in mode {mode:#04x}"),
 			}
 		}
 	}

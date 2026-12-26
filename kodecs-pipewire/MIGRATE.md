@@ -6,6 +6,10 @@
 
 ## 0.2 to 0.3
 
+`stream::StreamState`, `types::ObjectType`, `spa::pod::{Value, ValueArray, ChoiceValue}`,
+and `spa::utils::ChoiceEnum` are now `#[non_exhaustive]`. Add a wildcard arm to
+exhaustive matches. Matching `ObjectType::Other(_)` alone won't cover future variants.
+
 The public `control_info`, `io_changed`, and `add_buffer` callbacks are gone. `ALLOC_BUFFERS` is test-only, so application-allocated buffers are no longer supported. `param_changed` receives `ParamType`, `connect` and `update_params` take shared `&[&Pod]` slices, and callbacks no longer receive a user-data argument.
 
 ## Streams and listeners

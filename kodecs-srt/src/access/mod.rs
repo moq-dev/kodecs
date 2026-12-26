@@ -47,6 +47,7 @@ pub enum ConnectionMode {
 
 /// A recognized stream ID entry. Conversion fails for unknown keys or type and mode values.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum StandardAccessControlEntry {
 	/// Caller identity (`u`).
 	UserName(String),

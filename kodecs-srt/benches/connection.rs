@@ -12,7 +12,7 @@ use bytes::Bytes;
 use kodecs_srt::{
 	Config, Connection, Dial, Encryption, Event, Instant, KeySize, Listener, ListenerEvent, MediaDirection, Received,
 };
-use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use swole::bench;
 
 const CALLER: ([u8; 4], u16) = ([192, 0, 2, 1], 5000);
@@ -110,6 +110,12 @@ impl End {
 	}
 }
 
+fn seed(rng: &mut StdRng) -> [u8; 32] {
+	let mut seed = [0; 32];
+	rng.fill_bytes(&mut seed);
+	seed
+}
+
 /// Both ends of an open connection, and the time.
 fn open(case: Case, sends: bool, latency: Duration) -> (End, End, Instant) {
 	let encryption = |sends| {
@@ -129,14 +135,14 @@ fn open(case: Case, sends: bool, latency: Duration) -> (End, End, Instant) {
 		.unwrap();
 	let mut rng = StdRng::seed_from_u64(1);
 	let mut now = Instant::ZERO;
-	let mut listener = Listener::new(now, &config, &mut rng);
+	let mut listener = Listener::new(now, &config, seed(&mut rng));
 	let dial = Dial {
 		remote: LISTENER.into(),
 		local: Some(CALLER.0.into()),
 		stream_id: None,
 		encryption: encryption(sends),
 	};
-	let mut call = Connection::dial(now, dial, &config, &mut rng);
+	let mut call = Connection::dial(now, dial, &config, seed(&mut rng));
 	let mut peer = None;
 	let mut buf = Vec::new();
 	while !matches!(call.poll_event(), Some(Event::Connected(_))) {
@@ -394,7 +400,7 @@ fn take(listener: &mut Listener, now: Instant, from: SocketAddr, datagram: Bytes
 fn crowd(case: Callers) -> (Listener, Vec<(SocketAddr, Bytes)>, Instant) {
 	let mut rng = StdRng::seed_from_u64(1);
 	let now = Instant::ZERO;
-	let mut listener = Listener::new(now, &Config::default(), &mut rng);
+	let mut listener = Listener::new(now, &Config::default(), seed(&mut rng));
 	let later = now.saturating_add(Duration::from_millis(10));
 	let mut media = Vec::new();
 	for port in 0..case.count {
@@ -405,7 +411,7 @@ fn crowd(case: Callers) -> (Listener, Vec<(SocketAddr, Bytes)>, Instant) {
 			stream_id: None,
 			encryption: None,
 		};
-		let mut caller = Connection::dial(now, dial, &Config::default(), &mut rng);
+		let mut caller = Connection::dial(now, dial, &Config::default(), seed(&mut rng));
 		let mut buf = Vec::new();
 		while !matches!(caller.poll_event(), Some(Event::Connected(_))) {
 			let _ = caller.poll_transmit(now, 0, 1, &mut buf).expect("a handshake packet");

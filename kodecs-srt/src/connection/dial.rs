@@ -3,8 +3,6 @@ use std::{
 	time::Duration,
 };
 
-use rand::CryptoRng;
-
 use super::{Config, Opened, Reason};
 use crate::{
 	Instant,
@@ -60,14 +58,14 @@ pub(super) enum Step {
 }
 
 impl Dialing {
-	pub(super) fn start(now: Instant, dial: Dial, config: &Config, rng: &mut (impl CryptoRng + ?Sized)) -> Self {
+	pub(super) fn start(now: Instant, dial: Dial, config: &Config, seed: [u8; 32]) -> Self {
 		let remote = dial.remote;
 		let local = dial.local.unwrap_or(match remote {
 			SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
 			SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
 		});
 		let (induction, packet) =
-			Connect::new(remote, local, config.settings(dial.encryption), dial.stream_id, rng).start();
+			Connect::new(remote, local, config.settings(dial.encryption), dial.stream_id, seed).start();
 		Self {
 			remote,
 			phase: Phase::Induction(induction),

@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use rand::CryptoRng;
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use crate::{
 	Config, Connection, Dial, Event, Instant, Listener, ListenerEvent, Reason, Received,
@@ -13,6 +13,18 @@ use crate::{
 
 pub(crate) const LISTENER: ([u8; 4], u16) = ([127, 0, 0, 1], 2000);
 pub(crate) const CALLER: ([u8; 4], u16) = ([127, 0, 0, 1], 2001);
+
+/// Draw one complete protocol seed from a deterministic source. Filling bytes preserves the
+/// source's byte stream, unlike sampling an array of integers.
+pub(crate) fn seed(rng: &mut impl Rng) -> [u8; 32] {
+	let mut seed = [0; 32];
+	rng.fill_bytes(&mut seed);
+	seed
+}
+
+pub(crate) fn seed_from_u64(value: u64) -> [u8; 32] {
+	seed(&mut StdRng::seed_from_u64(value))
+}
 
 /// The next datagram `connection` sends at `now`, however many repairs that takes.
 pub(crate) fn transmit(connection: &mut Connection, now: Instant) -> Option<Vec<u8>> {
@@ -52,9 +64,9 @@ pub(crate) struct Peer {
 
 impl Peer {
 	/// Waits for [`CALLER`] to call [`LISTENER`].
-	pub(crate) fn listening(now: Instant, config: &Config, rng: &mut (impl CryptoRng + ?Sized)) -> Self {
+	pub(crate) fn listening(now: Instant, config: &Config, rng: &mut impl Rng) -> Self {
 		Self {
-			listener: Some(Listener::new(now, config, rng)),
+			listener: Some(Listener::new(now, config, seed(rng))),
 			connection: None,
 			remote: CALLER.into(),
 			events: Vec::new(),
@@ -66,7 +78,7 @@ impl Peer {
 		now: Instant,
 		config: &Config,
 		listener: &mut Listener,
-		rng: &mut (impl CryptoRng + ?Sized),
+		rng: &mut impl Rng,
 	) -> (Self, Connection) {
 		let dial = Dial {
 			remote: LISTENER.into(),
@@ -74,7 +86,7 @@ impl Peer {
 			stream_id: None,
 			encryption: None,
 		};
-		let mut call = Connection::dial(now, dial, config, rng);
+		let mut call = Connection::dial(now, dial, config, seed(rng));
 		let induction = transmit(&mut call, now).expect("the call starts at once");
 		let receive = |datagram: &[u8]| Received::new(CALLER.into(), None, datagram);
 		assert!(listener.handle(now, receive(&induction)).is_none());

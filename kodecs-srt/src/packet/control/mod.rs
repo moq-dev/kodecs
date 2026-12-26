@@ -144,6 +144,7 @@ pub(crate) struct HsV5Info {
 
 /// An SRT feature a peer's handshake can ask for that this crate does not implement.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum Unsupported {
 	/// A congestion controller other than `live`.
 	Congestion,

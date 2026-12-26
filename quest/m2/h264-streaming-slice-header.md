@@ -88,4 +88,3 @@ Work:
 
 - [kixel-ai/rattle2#290](https://github.com/kixel-ai/rattle2/issues/290) - matching streaming EBSP reader in `rattle/rbsp` for `kodecs-h265`
 - [#539](https://github.com/moq-dev/kodecs/issues/539) - Rattle graduation of `kodecs-h265` and `rbsp`
-- [VA-API async ring & pooled staging](/quest/m2/hw-async-pipeline/vaapi.md) - touches the same `kodecs-vaapi` decode path

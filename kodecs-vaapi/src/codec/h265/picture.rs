@@ -88,14 +88,7 @@ impl PictureData {
 		// order, or has HandleCraAsBlaFlag equal to 1.
 		let no_rasl_output_flag = nalu_type.is_idr()
 			|| nalu_type.is_bla()
-			|| (nalu_type.is_cra() && first_picture_in_bitstream)
-			|| first_picture_after_eos;
-
-		let pic_output_flag = if slice.nalu.header.type_.is_rasl() && no_rasl_output_flag {
-			false
-		} else {
-			hdr.pic_output_flag
-		};
+			|| (nalu_type.is_cra() && (first_picture_in_bitstream || first_picture_after_eos));
 
 		// Compute the Picture Order Count. See 8.3.1 Decoding Process for
 		// Picture Order Count
@@ -141,7 +134,7 @@ impl PictureData {
 			nalu_type,
 			no_rasl_output_flag,
 			no_output_of_prior_pics_flag,
-			pic_output_flag,
+			pic_output_flag: hdr.pic_output_flag,
 			valid_for_prev_tid0_pic,
 			slice_pic_order_cnt_lsb,
 			pic_order_cnt_msb,

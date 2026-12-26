@@ -3,6 +3,7 @@ use thiserror::Error;
 
 /// Errors that can occur during the deserialization process
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Amf0DeserializationError {
 	/// Container nesting exceeds the decoder limit.
 	#[error("AMF0 nesting exceeds 64 levels")]
@@ -35,6 +36,7 @@ pub enum Amf0DeserializationError {
 
 /// Errors raised during to the serialization process
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Amf0SerializationError {
 	/// An AMF0 string or object property name is longer than 65,535 bytes.
 	#[error("String length greater than 65,535")]

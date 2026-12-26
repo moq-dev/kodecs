@@ -127,6 +127,7 @@ pub use rc::*;
 
 /// Connection and processing state of a stream.
 #[derive(Debug, PartialEq)]
+#[non_exhaustive]
 pub enum StreamState {
 	/// The stream failed, with a diagnostic message.
 	Error(String),

@@ -1,0 +1,15 @@
+self-hosted-runner:
+  labels:
+    - public
+    - public-async
+    - public-nvidia
+    - public-vaapi
+    - desktop
+    - fedora
+    - nixos
+
+paths:
+  .github/workflows/report.yml:
+    # Remove once actionlint supports GitHub Actions' concurrency.queue: max.
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

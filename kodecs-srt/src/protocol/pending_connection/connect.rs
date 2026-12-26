@@ -3,7 +3,6 @@ use std::net::{IpAddr, SocketAddr};
 use crate::Instant;
 
 use ConnectError::*;
-use rand::CryptoRng;
 
 use crate::{
 	access::RejectReason,
@@ -102,15 +101,15 @@ impl<S> Connect<S> {
 
 impl Connect<Configured> {
 	/// Configure a new caller handshake targeting `remote`, drawing its socket id, sequence
-	/// numbers, and keys from `rng`.
+	/// numbers, and keys from `seed`.
 	pub(crate) fn new(
 		remote: SocketAddr,
 		local_addr: IpAddr,
 		init_settings: ConnInitSettings,
 		streamid: Option<StreamId>,
-		rng: &mut (impl CryptoRng + ?Sized),
+		seed: [u8; 32],
 	) -> Self {
-		let mut rng = Rng::from_source(rng);
+		let mut rng = Rng::from_seed(seed);
 		Connect {
 			remote,
 			local_addr,

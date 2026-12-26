@@ -1,5 +1,24 @@
 # Migrating kodecs-srt
 
+## kodecs-srt 0.7 -> 0.8
+
+`Connection::dial` and `Listener::new` now take a `seed: [u8; 32]` as their last
+argument. You can use any cryptographically secure random number generator.
+**Draw 32 fresh bytes for every call**, even when creating both ends in one process.
+Reusing a seed with encryption can repeat the AES-CTR keystream. Reusing a listener
+seed also repeats the key used to generate SYN cookies.
+
+```rust
+let listener = Listener::new(now, &config, rand::random());
+let caller = Connection::dial(now, dial, &config, rand::random());
+```
+
+To replay a deterministic test from 0.7, call `rng.fill_bytes(&mut seed)` on a
+`[0u8; 32]` buffer before each constructor. This consumes the same bytes as 0.7.
+
+`StreamIdError`, `Unsupported`, and `access::StandardAccessControlEntry` are now
+`#[non_exhaustive]`. Add a wildcard arm to exhaustive matches.
+
 ## kodecs-srt 0.6 -> 0.7
 
 A driver now has one `Connection`, dialed or accepted, and one `Listener`. The API they replace is

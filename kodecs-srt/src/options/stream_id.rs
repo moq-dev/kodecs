@@ -30,6 +30,7 @@ impl Deref for StreamId {
 
 /// Why a caller's stream identifier could not be constructed.
 #[derive(Debug, Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum StreamIdError {
 	/// The supplied bytes are invalid UTF-8.
 	FromUtf8(FromUtf8Error),

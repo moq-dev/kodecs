@@ -12,7 +12,6 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use rand::CryptoRng;
 
 use crate::{
 	Instant,
@@ -52,7 +51,7 @@ const MAX_TRANSMIT: usize = 65_507;
 ///     stream_id: Some("#!::r=live,m=request".parse()?),
 ///     encryption: None,
 /// };
-/// let mut conn = Connection::dial(now(), dial, &Config::default(), &mut rand::rng());
+/// let mut conn = Connection::dial(now(), dial, &Config::default(), rand::random());
 /// let (mut outgoing, mut incoming) = (Vec::new(), [0; 1500]);
 /// loop {
 ///     while let Some(transmit) = conn.poll_transmit(now(), u64::MAX, 1, &mut outgoing) {
@@ -240,15 +239,18 @@ impl Negotiated {
 }
 
 impl Connection {
-	/// Call a listener, repeating the handshake until it answers or 3 seconds pass. `rng` seeds
-	/// the connection's identifiers and keys.
+	/// Call a listener, repeating the handshake until it answers or 3 seconds pass.
+	///
+	/// For every call, supply 32 fresh bytes from a cryptographically secure random number
+	/// generator (e.g. `rand::random()`). The `seed` determines the connection's identifiers and
+	/// keys. Reusing a seed with encryption repeats the AES-CTR keystream.
 	///
 	/// A passphrase costs about a millisecond here, to derive the key that protects the others.
-	pub fn dial(now: Instant, dial: Dial, config: &Config, rng: &mut (impl CryptoRng + ?Sized)) -> Self {
+	pub fn dial(now: Instant, dial: Dial, config: &Config, seed: [u8; 32]) -> Self {
 		Self {
 			remote: dial.remote,
 			local: dial.local.filter(|local| !local.is_unspecified()),
-			state: State::Dialing(Box::new(Dialing::start(now, dial, config, rng))),
+			state: State::Dialing(Box::new(Dialing::start(now, dial, config, seed))),
 			now,
 			offered: now,
 			connected: None,

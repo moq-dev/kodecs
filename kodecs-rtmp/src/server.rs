@@ -251,9 +251,8 @@ impl Publish {
 		// User control messages travel on message stream 0 (RTMP 6.2).
 		let begin = RtmpMessage::UserControl(UserControlEvent::StreamBegin(STREAM));
 		self.session.io.reply(begin, timestamp, 0)?;
-		let description = format!("Successfully started publishing on stream key {}", self.stream_key);
 		self.session
-			.status("NetStream.Publish.Start", &description, timestamp)?;
+			.status("NetStream.Publish.Start", "Publishing started.", timestamp)?;
 		Ok(Publisher {
 			session: self.session,
 			early: self.early,
@@ -341,8 +340,8 @@ impl Play {
 		let begin = RtmpMessage::UserControl(UserControlEvent::StreamBegin(STREAM));
 		self.session.io.reply(begin, timestamp, 0)?;
 		self.session.status("NetStream.Play.Reset", "Reset stream", timestamp)?;
-		let description = format!("Successfully started playback on stream key {}", self.stream_key);
-		self.session.status("NetStream.Play.Start", &description, timestamp)?;
+		self.session
+			.status("NetStream.Play.Start", "Playback started.", timestamp)?;
 		let started = Amf0Value::Utf8String("NetStream.Data.Start".to_owned());
 		for values in [
 			vec![
@@ -359,10 +358,7 @@ impl Play {
 				.io
 				.reply(RtmpMessage::Amf0Data { values }, timestamp, STREAM)?;
 		}
-		Ok(Player {
-			session: self.session,
-			stream_key: self.stream_key,
-		})
+		Ok(Player { session: self.session })
 	}
 
 	/// Refuses the request with a status `code`, such as `NetStream.Play.StreamNotFound`, and
@@ -441,7 +437,6 @@ impl Publisher {
 /// slower than the stream plays, check how much [`Io::outgoing`] holds before sending more.
 pub struct Player {
 	session: Session,
-	stream_key: String,
 }
 
 impl Player {
@@ -494,10 +489,9 @@ impl Player {
 	/// A client that already stopped is told nothing.
 	pub fn finish(mut self, now: Duration) -> Result<Io, Error> {
 		if !self.session.closed {
-			let description = format!("Stream playback is completed for {}", self.stream_key);
 			let timestamp = RtmpTimestamp::from_elapsed(now);
 			self.session
-				.status("NetStream.Play.Complete", &description, timestamp)?;
+				.status("NetStream.Play.Complete", "Playback completed.", timestamp)?;
 			self.session.io.end();
 		}
 		Ok(self.session.io)

@@ -298,7 +298,7 @@ struct Server {
 impl Server {
 	fn new(encrypted: Option<MediaDirection>) -> Self {
 		Self {
-			listener: Listener::new(start(), &config(), &mut seeded()),
+			listener: Listener::new(start(), &config(), fixed_seed()),
 			encrypted,
 			connections: HashMap::new(),
 			peers: HashMap::new(),
@@ -415,7 +415,7 @@ impl CallerRun {
 			stream_id: Some("live".parse().expect("a short stream id")),
 			encryption: encryption(flags).map(keys),
 		};
-		let mut connection = Connection::dial(start(), dial, &config(), &mut seeded());
+		let mut connection = Connection::dial(start(), dial, &config(), fixed_seed());
 		let induction = transmit(&mut connection, start()).expect("it calls at once");
 		let shake = handshake(&induction).expect("with a handshake");
 		assert_eq!(shake.shake_type, ShakeType::Induction);
@@ -683,10 +683,13 @@ fn stranger(port: u8) -> SocketAddr {
 	([127, 0, 0, 2], u16::from(port)).into()
 }
 
-/// The fixed source every fuzzed listener and connection draws from, so an input replays.
-pub(crate) fn seeded() -> chacha20::ChaCha12Rng {
-	use rand::SeedableRng;
-	chacha20::ChaCha12Rng::seed_from_u64(0)
+/// The seed that reproduces the handshakes in the fuzz corpus.
+pub(crate) fn fixed_seed() -> [u8; 32] {
+	use rand::{Rng, SeedableRng};
+	let mut rng = chacha20::ChaCha12Rng::seed_from_u64(0);
+	let mut seed = [0; 32];
+	rng.fill_bytes(&mut seed);
+	seed
 }
 
 pub(crate) fn start() -> Instant {
@@ -710,16 +713,16 @@ fn config() -> Config {
 }
 
 /// The keys of a fuzzed connection carrying media in `direction`: a sender's drawn from
-/// [`seeded`], or a receiver's copy of them.
+/// [`fixed_seed`], or a receiver's copy of them.
 fn cipher(direction: MediaDirection) -> CipherSettings {
 	let refresh = config().settings(None).key_refresh;
-	let rng = &mut Rng::from_source(&mut seeded());
+	let rng = &mut Rng::from_seed(fixed_seed());
 	let sender = CipherSettings::new_random(&keys(MediaDirection::Send), &refresh, rng);
 	match direction {
 		MediaDirection::Send => sender,
 		MediaDirection::Receive => {
 			let material = sender.wrap_keying_material().expect("fresh keys wrap");
-			let rng = &mut Rng::from_source(&mut seeded());
+			let rng = &mut Rng::from_seed(fixed_seed());
 			CipherSettings::new(&keys(direction), &refresh, &material, rng).expect("a sender's own keys unwrap")
 		}
 	}

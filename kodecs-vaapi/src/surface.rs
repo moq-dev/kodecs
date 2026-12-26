@@ -192,6 +192,22 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 		va_check(unsafe { self.display.api().vaSyncSurface(self.display.handle(), self.id) })
 	}
 
+	pub(crate) fn ready(&self) -> Result<bool, VaError> {
+		let mut status = 0;
+		// Safe because this surface is live and status is writable.
+		va_check(unsafe {
+			self.display
+				.api()
+				.vaQuerySurfaceStatus(self.display.handle(), self.id, &mut status)
+		})?;
+		use bindings::VASurfaceStatus as Status;
+		match status {
+			Status::VASurfaceReady | Status::VASurfaceSkipped => Ok(true),
+			Status::VASurfaceRendering | Status::VASurfaceDisplaying => Ok(false),
+			_ => Err(VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED)),
+		}
+	}
+
 	/// Convenience function to return a VASurfaceID vector. Useful to interface with the C API
 	/// where a surface array might be needed.
 	pub(crate) fn as_id_vec(surfaces: &[Self]) -> Vec<bindings::VASurfaceID> {

@@ -744,31 +744,55 @@ fn connect_and_create_stream_are_answered() {
 	assert_eq!(answer(&mut client, &[connect, create]), [(1234, 0, created)]);
 }
 
+fn on_status(code: &str, description: &str) -> (u32, u32, RtmpMessage) {
+	let arguments = vec![status("status", code, description)];
+	let message = RtmpMessage::command("onStatus", 0.0, Amf0Value::Null, arguments);
+	(1234, 1, message)
+}
+
+/// A key that fills an AMF0 string still leaves every status serializable.
+#[test]
+fn maximal_stream_key_succeeds() {
+	let key = "k".repeat(u16::MAX as usize);
+	let run = |command, arguments, answer| {
+		let mut client = Client::default();
+		let mut input = greeting();
+		input.extend(PUBLISH[..2].iter().flat_map(|op| client.encode(op)));
+		input.extend(client.command(command, 1, Amf0Value::Null, arguments));
+		drive(server(), std::iter::once(input.as_slice()), answer)
+	};
+
+	let publish = run("publish", vec![string(&key), string("live")], Answer::Accept);
+	assert!(matches!(&publish.seen[..], [Seen::Publish(_, received, _)] if received == &key));
+	assert_eq!(
+		publish.replies.messages.last(),
+		Some(&on_status("NetStream.Publish.Start", "Publishing started."))
+	);
+
+	let play = run("play", vec![string(&key)], Answer::Finish);
+	assert!(matches!(&play.seen[..], [Seen::Play(_, received, _), Seen::Finished] if received == &key));
+	assert!(
+		play.replies
+			.messages
+			.contains(&on_status("NetStream.Play.Start", "Playback started."))
+	);
+	assert_eq!(
+		play.replies.messages.last(),
+		Some(&on_status("NetStream.Play.Complete", "Playback completed."))
+	);
+}
+
 /// Accepting begins the stream, on message stream 0 as user control travels, before any status.
 #[test]
 fn accepting_begins_the_stream_before_its_status() {
-	let on_status = |code, description| {
-		let arguments = vec![status("status", code, description)];
-		let message = RtmpMessage::command("onStatus", 0.0, Amf0Value::Null, arguments);
-		(1234, 1, message)
-	};
 	let begin = || (1234, 0, RtmpMessage::UserControl(UserControlEvent::StreamBegin(1)));
 	let started = HashMap::from([("code".to_owned(), string("NetStream.Data.Start"))]);
 	let data = |values| (1234, 1, RtmpMessage::Amf0Data { values });
-	let publishing = vec![
-		begin(),
-		on_status(
-			"NetStream.Publish.Start",
-			"Successfully started publishing on stream key key",
-		),
-	];
+	let publishing = vec![begin(), on_status("NetStream.Publish.Start", "Publishing started.")];
 	let playing = vec![
 		begin(),
 		on_status("NetStream.Play.Reset", "Reset stream"),
-		on_status(
-			"NetStream.Play.Start",
-			"Successfully started playback on stream key key",
-		),
+		on_status("NetStream.Play.Start", "Playback started."),
 		data(vec![
 			string("|RtmpSampleAccess"),
 			Amf0Value::Boolean(false),

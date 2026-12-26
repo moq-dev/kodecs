@@ -6,13 +6,12 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use klaw::{Disabled, History, ReplayCx};
-use rand::{SeedableRng, rngs::StdRng};
 
 use super::*;
 use crate::protocol::pending_connection::connect::{
 	ConclusionStep, ConclusionWait, Connect, InductionStep, InductionWait,
 };
-use crate::tests::peer::{parse, transmit};
+use crate::tests::peer::{parse, seed_from_u64, transmit};
 
 const LISTENER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 2000);
 const CALLER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8765);
@@ -127,7 +126,7 @@ struct Run {
 impl Run {
 	fn new() -> Self {
 		Self {
-			listener: Listener::new(Instant::ZERO, &Config::default(), &mut StdRng::seed_from_u64(1)),
+			listener: Listener::new(Instant::ZERO, &Config::default(), seed_from_u64(1)),
 			unanswered: HashMap::new(),
 			now: Instant::ZERO,
 			callers: Vec::new(),
@@ -194,7 +193,7 @@ impl Run {
 					CALLER.ip(),
 					ConnInitSettings::default(),
 					None,
-					&mut StdRng::seed_from_u64(10 + c as u64),
+					seed_from_u64(10 + c as u64),
 				);
 				let identity = (connect.local_sockid, connect.starting_send_seqnum);
 				let (connect, induction) = connect.start();

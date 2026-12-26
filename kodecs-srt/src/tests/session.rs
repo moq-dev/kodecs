@@ -13,7 +13,7 @@ use bytes::Bytes;
 use proptest::{prelude::*, strategy::ValueTree, test_runner::TestRunner};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
-use super::peer::LISTENER;
+use super::peer::{LISTENER, seed};
 use crate::{
 	AcceptError, Config, Connection, ConnectionId, Dial, Encryption, Event, Incoming, Instant, KeySize, Listener,
 	ListenerEvent, MediaDirection, Reason, Received, SendError, access::RejectReason, packet::TimeSpan,
@@ -425,7 +425,7 @@ impl Run {
 		let now = Instant::from_elapsed(Duration::from_secs(1));
 		let mut rng = StdRng::seed_from_u64(session.seed);
 		Self {
-			listener: Listener::new(now, &config(&session), &mut rng),
+			listener: Listener::new(now, &config(&session), seed(&mut rng)),
 			world: World {
 				session,
 				rng,
@@ -461,7 +461,12 @@ impl Run {
 			stream_id: Some(format!("{direction} {}", self.calls).parse().unwrap()),
 			encryption: encryption.map(|direction| keys("the passphrase", direction)),
 		};
-		let connection = Connection::dial(self.world.now, dial, &config(&self.world.session), &mut self.world.rng);
+		let connection = Connection::dial(
+			self.world.now,
+			dial,
+			&config(&self.world.session),
+			seed(&mut self.world.rng),
+		);
 		let end = End {
 			connection,
 			remote: LISTENER.into(),

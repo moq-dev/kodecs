@@ -1,13 +1,12 @@
 use crate::assert_matches;
 use proptest::{prelude::*, sample::Index};
-use rand::{SeedableRng, rngs::StdRng};
 
 use super::*;
 use crate::{
 	access::CoreRejectReason,
 	connection::{Dial, Event, Reason},
 	options::{MediaDirection, PacketCount, PacketSize, Passphrase, SrtVersion},
-	tests::peer::{CALLER, LISTENER, parse, transmit},
+	tests::peer::{CALLER, LISTENER, parse, seed_from_u64, transmit},
 };
 
 thread_local! {
@@ -22,7 +21,7 @@ fn at(millis: u64) -> Instant {
 }
 
 fn listener() -> Listener {
-	Listener::new(START, &Config::default(), &mut StdRng::seed_from_u64(1))
+	Listener::new(START, &Config::default(), seed_from_u64(1))
 }
 
 fn encryption(passphrase: &str, key_size: KeySize, direction: MediaDirection) -> Encryption {
@@ -49,7 +48,7 @@ impl Call {
 			encryption,
 		};
 		Self {
-			connection: Connection::dial(START, dial, &Config::default(), &mut StdRng::seed_from_u64(2)),
+			connection: Connection::dial(START, dial, &Config::default(), seed_from_u64(2)),
 			sent: Vec::new(),
 		}
 	}

@@ -2,7 +2,7 @@ use proptest::{array::uniform6, prop_oneof, proptest, strategy::Just};
 use rand::{SeedableRng, rngs::StdRng};
 
 use super::*;
-use crate::tests::peer::{CALLER, LISTENER, Peer, transmit};
+use crate::tests::peer::{CALLER, LISTENER, Peer, seed_from_u64, transmit};
 
 const START: Instant = Instant::from_elapsed(Duration::from_secs(1));
 
@@ -13,7 +13,7 @@ fn dial(local: Option<IpAddr>, config: &Config) -> Connection {
 		stream_id: None,
 		encryption: None,
 	};
-	Connection::dial(START, dial, config, &mut StdRng::seed_from_u64(1))
+	Connection::dial(START, dial, config, seed_from_u64(1))
 }
 
 fn is_shutdown(datagram: &[u8]) -> bool {

@@ -17,6 +17,7 @@ use crate::{
 	},
 	rng::Rng,
 	settings::ConnInitSettings,
+	tests::peer::seed,
 };
 
 use super::*;
@@ -85,7 +86,7 @@ fn handshake() -> Link {
 		CALLER.ip(),
 		settings(encryption(MediaDirection::Send)),
 		None,
-		rng,
+		seed(rng),
 	);
 	let (connect, induction) = connect.start();
 	let Packet::Control(ControlPacket {
@@ -101,7 +102,7 @@ fn handshake() -> Link {
 	let InductionStep::Concluding(connect, conclusion) = connect.handle_packet(answer, LISTENER, now) else {
 		panic!("the induction concludes");
 	};
-	let listen = Listen::concluding(settings(None), SocketId(3), Rng::from_source(rng), CALLER, cookie);
+	let listen = Listen::concluding(settings(None), SocketId(3), Rng::from_seed(seed(rng)), CALLER, cookie);
 	let ListenPacketOutcome::RequestAccess(listen, _) = listen.handle_packet(now, conclusion) else {
 		panic!("the caller asks");
 	};

@@ -3,10 +3,9 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use rand::{SeedableRng, rngs::StdRng};
 
 use super::{
-	peer::{CALLER, LISTENER, parse, transmit},
+	peer::{CALLER, LISTENER, parse, seed_from_u64, transmit},
 	simulator::*,
 };
 use crate::{
@@ -44,9 +43,9 @@ fn call(config: &Config, theirs: Option<Encryption>, ours: Option<Encryption>, l
 	};
 	let mut call = Call {
 		now,
-		caller: Connection::dial(now, dial, config, &mut StdRng::seed_from_u64(2)),
+		caller: Connection::dial(now, dial, config, seed_from_u64(2)),
 		closed: None,
-		listener: Listener::new(now, &Config::default(), &mut StdRng::seed_from_u64(1)),
+		listener: Listener::new(now, &Config::default(), seed_from_u64(1)),
 		accepted: None,
 		ours,
 		network: Network::new(link, seed),

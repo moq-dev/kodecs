@@ -1,5 +1,11 @@
 # Migrating kodecs-alsa
 
+## kodecs-alsa 0.2 -> 0.3
+
+`Error` is now `#[non_exhaustive]`. Add a wildcard arm to exhaustive matches.
+`Error::Alsa` uses `core::ffi::c_int` for the errno. Its type and value are unchanged,
+so you can drop `libc` if you used it only to name that type.
+
 ## kodecs-alsa 0.1 -> 0.2
 
 0.2 trims the API to the `&CStr` constructors, returns errors instead of panicking on an

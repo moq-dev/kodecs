@@ -1,8 +1,9 @@
-use libc::{c_char, c_int};
+use core::ffi::{c_char, c_int};
 use std::{ffi::CStr, fmt};
 
 /// A runtime loading, argument, or ALSA operation error.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
 	/// libasound could not be loaded; see [`crate::load`].
 	Load(crate::LoadError),

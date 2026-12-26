@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kodecs_srt::{Config, Connection, ConnectionId, Dial, Event, Instant, Listener, ListenerEvent, Reason, Received};
-use rand::{SeedableRng, rngs::StdRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 const CALLER: ([u8; 4], u16) = ([127, 0, 0, 1], 5000);
 const LISTENER: ([u8; 4], u16) = ([127, 0, 0, 1], 6000);
@@ -16,14 +16,17 @@ const STEP: Duration = Duration::from_millis(10);
 fn a_connection_sends_a_listener_a_payload() {
 	let mut now = Instant::ZERO;
 	let mut rng = StdRng::seed_from_u64(0);
-	let mut listener = Listener::new(now, &Config::default(), &mut rng);
+	let mut seed = [0; 32];
+	rng.fill_bytes(&mut seed);
+	let mut listener = Listener::new(now, &Config::default(), seed);
 	let dial = Dial {
 		remote: LISTENER.into(),
 		local: None,
 		stream_id: Some("live".parse().unwrap()),
 		encryption: None,
 	};
-	let mut caller = Connection::dial(now, dial, &Config::default(), &mut rng);
+	rng.fill_bytes(&mut seed);
+	let mut caller = Connection::dial(now, dial, &Config::default(), seed);
 	let mut accepted: Option<(ConnectionId, Connection)> = None;
 	let (mut buf, mut events, mut received) = (Vec::new(), [Vec::new(), Vec::new()], Vec::new());
 	let mut due = now;

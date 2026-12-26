@@ -25,14 +25,14 @@
 //! VideoToolbox / Media Foundation / NVENC backends in moq-video.
 //!
 //! Three ways in, cheapest first:
-//! - [`Encoder::encode_dmabuf`] with an NV12 DMA-BUF at the encoder's size
+//! - [`Encoder::submit_dmabuf`] with an NV12 DMA-BUF at the encoder's size
 //!   encodes the producer's memory in place when the color matches and
 //!   no padding is needed (whole 64×64 superblocks for AV1).
-//! - [`Encoder::encode_dmabuf`] with any other importable DMA-BUF (packed RGB
+//! - [`Encoder::submit_dmabuf`] with any other importable DMA-BUF (packed RGB
 //!   from a screen capture, YUYV from a camera, NV12 at another size) converts
 //!   and scales it into the encoder's own surface with the video processor, on
 //!   the GPU.
-//! - [`Encoder::encode_nv12`] uploads CPU pixels.
+//! - [`Encoder::submit_nv12`] uploads CPU pixels.
 //!
 //! H.264 and H.265 checked on Intel Meteor Lake and Arrow Lake with the iHD driver, and on an
 //! AMD RX 9070 with radeonsi, by decoding with ffmpeg's software decoder: CPU
@@ -41,10 +41,12 @@
 //! The low-power entrypoint is untested, since those devices expose the full
 //! one.
 
-use std::num::NonZeroU32;
+use std::collections::VecDeque;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 
@@ -107,28 +109,13 @@ const LIMIT: u32 = 2048;
 
 /// Encoder configuration. Dimensions must be even (4:2:0 chroma).
 ///
-/// Build it as a struct literal naming every field:
-///
-/// ```no_run
-/// use std::num::NonZeroU32;
-///
-/// use kodecs_vaapi::encode::Config;
-/// use kodecs_vaapi::{Codec, Color};
-///
-/// let config = Config {
-///     codec: Codec::H264,
-///     width: 1280,
-///     height: 720,
-///     framerate: 30,
-///     bitrate: NonZeroU32::new(2_000_000).unwrap(),
-///     gop: NonZeroU32::new(60).unwrap(),
-///     qp: None,
-///     device: None,
-///     color: Color::infer(720),
-/// };
-/// ```
+/// [`Self::new`] defaults to depth one. Set the public fields after construction when a
+/// different configuration is needed.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Config {
+	/// Number of pictures in flight, 1 (low latency) through 8.
+	pub queue_depth: NonZeroUsize,
 	/// The format to encode, Main profile.
 	pub codec: Codec,
 	/// Visible frame width in pixels.
@@ -165,12 +152,30 @@ pub struct Config {
 	pub color: Color,
 }
 
+impl Config {
+	/// Low-latency 8-bit encoding with inferred color, default QP range and automatic device selection.
+	pub fn new(codec: Codec, width: u32, height: u32, framerate: u32, bitrate: NonZeroU32, gop: NonZeroU32) -> Self {
+		Self {
+			codec,
+			width,
+			height,
+			framerate,
+			bitrate,
+			gop,
+			queue_depth: NonZeroUsize::MIN,
+			device: None,
+			qp: None,
+			color: Color::infer(height),
+		}
+	}
+}
+
 /// One encoded picture.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub struct Encoded {
-	/// The access unit in Annex B (H.264/H.265), or the temporal unit's OBUs (AV1).
-	pub data: Vec<u8>,
+	/// The original shared input after the driver has finished reading it, or `None` for CPU uploads.
+	pub input: Option<Arc<DmaBuf>>,
 	/// Whether this is an IDR or AV1 key frame, which opens with the sequence
 	/// headers and needs no earlier picture to decode.
 	pub keyframe: bool,
@@ -295,16 +300,62 @@ fn quantizers(codec: Codec, requested: Option<&RangeInclusive<u8>>) -> anyhow::R
 	Ok((*range.start(), *range.end()))
 }
 
+/// Only the first `pending` slots of the ring have work outstanding.
+struct Slot {
+	staging: Option<crate::image::Created>,
+	input: Surface<()>,
+	coded: EncCodedBuffer,
+	job: Option<Job>,
+}
+
+enum Source {
+	Cpu,
+	Converted(Arc<DmaBuf>),
+	Direct(Surface<Arc<DmaBuf>>),
+}
+
+struct Job {
+	source: Source,
+	keyframe: bool,
+	previous: Option<(usize, u32)>,
+	reset: bool,
+	synced: bool,
+}
+
+impl Slot {
+	fn sync(&mut self) -> Result<(), crate::VaError> {
+		let job = self.job.as_mut().expect("submitted slot");
+		if !job.synced {
+			job.synced = true;
+			match &job.source {
+				Source::Direct(surface) => surface.sync()?,
+				_ => self.input.sync()?,
+			}
+		}
+		Ok(())
+	}
+
+	fn ready(&self) -> Result<bool, crate::VaError> {
+		let job = self.job.as_ref().expect("submitted slot");
+		if job.synced {
+			return Ok(true);
+		}
+		match &job.source {
+			Source::Direct(surface) => surface.ready(),
+			_ => self.input.ready(),
+		}
+	}
+}
+
 /// A low-latency VA-API encoder producing Annex B (H.264/H.265) or AV1 OBUs.
 pub struct Encoder {
 	config: Config,
 	qp: (u8, u8),
 	syntax: Syntax,
 
-	// Source surface (reused; NV12 re-uploaded per frame) and a 2-deep
-	// reconstructed surface ring (current + previous reference for IPPP).
-	input: Option<Surface<()>>,
-	/// The driver's NV12 image format, which [`Encoder::encode_nv12`] uploads through; `None` when it has none.
+	slots: VecDeque<Slot>,
+	pending: usize,
+	/// The driver's NV12 image format, which [`Encoder::submit_nv12`] uploads through; `None` when it has none.
 	nv12: Option<VAImageFormat>,
 	recon: Vec<Surface<()>>,
 	/// Reference from the previous encoded frame: (recon index, pictures after the IDR).
@@ -323,7 +374,6 @@ pub struct Encoder {
 	rate_control: RateControl,
 
 	// Drop order: encode resources before the display they belong to.
-	coded: EncCodedBuffer,
 	context: Rc<Context>,
 	_va_config: VaConfig,
 	display: Display,
@@ -344,6 +394,7 @@ impl Encoder {
 	/// AV1 the target bitrate must fit too, and the single tile is limited to
 	/// 588,251,136 luma samples per second (AV1 Annex A.3).
 	pub fn new(mut config: Config) -> anyhow::Result<Self> {
+		crate::check_depth(config.queue_depth)?;
 		let (width, height) = (config.width, config.height);
 		if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
 			anyhow::bail!("a {width}x{height} frame, which 4:2:0 chroma needs nonzero and even");
@@ -456,17 +507,27 @@ impl Encoder {
 			.create_context::<()>(&va_config, size.0, size.1, None, true)
 			.map_err(|e| anyhow::anyhow!("create VA context: {e:?}"))?;
 
-		let coded = context
-			.create_enc_coded(coded_size(size)?)
-			.map_err(|e| anyhow::anyhow!("create coded buffer: {e:?}"))?;
-
-		let input = make_surface(&display, (config.width, config.height))?;
+		let depth = config.queue_depth.get();
+		let mut slots = VecDeque::with_capacity(depth);
+		for _ in 0..depth {
+			slots.push_back(Slot {
+				input: make_surface(&display, (config.width, config.height))?,
+				staging: None,
+				coded: context
+					.create_enc_coded(coded_size(size)?)
+					.context("create VA coded buffer")?,
+				job: None,
+			});
+		}
 		let nv12 = display
 			.query_image_formats()
 			.map_err(|e| anyhow::anyhow!("query image formats: {e:?}"))?
 			.into_iter()
 			.find(|format| format.fourcc == VA_FOURCC_NV12);
-		let recon = vec![make_surface(&display, size)?, make_surface(&display, size)?];
+		// The oldest job may still read the reconstruction immediately before it.
+		let recon = (0..=depth)
+			.map(|_| make_surface(&display, size))
+			.collect::<anyhow::Result<_>>()?;
 
 		tracing::info!(
 			"opened VA-API {codec:?} encoder on {:?}: {}x{} @ {}fps, {} bps, {:?} rate control, low power: {}",
@@ -482,7 +543,8 @@ impl Encoder {
 			config,
 			qp,
 			syntax,
-			input: Some(input),
+			slots,
+			pending: 0,
 			nv12,
 			recon,
 			reference: None,
@@ -491,37 +553,42 @@ impl Encoder {
 			processor: None,
 			reset_rate_control: false,
 			rate_control,
-			coded,
 			context,
 			_va_config: va_config,
 			display,
 		})
 	}
 
-	/// Encodes one tightly-packed NV12 frame.
-	/// Every keyframe carries sequence headers. `keyframe` forces one.
+	/// Uploads tightly packed NV12 and submits a picture without waiting for completion.
+	/// `keyframe` requests a new GOP, including after a refused input. A full queue does not
+	/// remember the request.
 	///
 	/// # Errors
-	///
-	/// Fails when `nv12` is shorter than a frame at the encoder's size, when the
-	/// driver has no NV12 image format, and when the upload or the encode fails.
-	/// A picture the driver reports overflowing the coded buffer fails too,
-	/// rather than return a truncated one. The frame is dropped: after a
-	/// dropped P picture the next call predicts from the picture before it, and
-	/// after a dropped IDR, forced ones included, the next call is an IDR.
-	pub fn encode_nv12(&mut self, nv12: &[u8], keyframe: bool) -> anyhow::Result<Encoded> {
-		self.request(keyframe);
+	/// [`Error::QueueFull`] means nothing was submitted. Receive a picture, then retry. It does not
+	/// remember `keyframe: true`.
+	/// Fails when the input is too short or the driver refuses the upload or submission.
+	/// Drain a full ring with [`Self::receive`] before submitting again.
+	pub fn submit_nv12(&mut self, nv12: &[u8], keyframe: bool) -> Result<(), Error> {
+		self.request(keyframe)?;
 		let format = self
 			.nv12
-			.ok_or_else(|| anyhow::anyhow!("driver has no NV12 image format"))?;
-		let mut lent = self.lend_input();
-		let Lent { encoder, input } = &mut lent;
-		let input = input.as_mut().expect("input surface present");
-		upload_nv12(format, input, encoder.config.width, encoder.config.height, nv12)
-			.and_then(|()| encoder.encode_surface(input))
+			.context("driver has no NV12 image format")
+			.map_err(Error::Failed)?;
+		let slot = &mut self.slots[self.pending];
+		upload_nv12(format, &mut slot.input, &mut slot.staging, nv12).map_err(Error::Failed)?;
+		// The driver orders the encode after the upload. Without an encode to wait on,
+		// finish the upload here before reusing its image.
+		if let Err(error) = self.submit_source(Source::Cpu) {
+			self.slots[self.pending]
+				.input
+				.sync()
+				.map_err(|error| Error::Failed(error.into()))?;
+			return Err(Error::Failed(error));
+		}
+		Ok(())
 	}
 
-	/// Encodes one frame held in a DMA-BUF, as [`encode_nv12`](Self::encode_nv12)
+	/// Encodes one frame held in a DMA-BUF, as [`submit_nv12`](Self::submit_nv12)
 	/// does one in memory.
 	///
 	/// An NV12 buffer at the encoder's size, which the encoder reads without
@@ -538,22 +605,28 @@ impl Encoder {
 	/// that places the chroma plane right after the last visible luma row
 	/// (PipeWire does) has nothing there to read.
 	///
-	/// The producer must have finished writing the buffer; this does not wait
-	/// on its fence.
+	/// The producer must finish writing before submission and keep the pixels unchanged
+	/// until all readers have returned their shares. This does not wait on producer fences.
+	/// [`Self::receive`] returns the same allocation in [`Encoded::input`]. Check
+	/// [`Self::is_full`] before handing over the last share. A rejected submission
+	/// drops its share immediately. Conversion, when required, completes before submission.
 	///
 	/// # Errors
+	///
+	/// [`Error::QueueFull`] means nothing was submitted. Receive a picture, then retry. It does not
+	/// remember `keyframe: true`, and the rejected input share is dropped.
 	///
 	/// [`Error::Refused`] for untagged P010, when the driver refuses to import the buffer (an
 	/// unsupported modifier or layout), and when the buffer needs the video
 	/// processor and the device has none or it refuses the conversion. No picture
 	/// was coded, so a caller can fall back to
-	/// [`encode_nv12`](Self::encode_nv12) for the same frame.
+	/// [`submit_nv12`](Self::submit_nv12) for the same frame.
 	///
 	/// [`Error::Failed`] when the device's video processor does not open, the
 	/// conversion does not finish, or the encode itself fails, which drops the
-	/// frame as [`encode_nv12`](Self::encode_nv12) does.
-	pub fn encode_dmabuf(&mut self, buffer: DmaBuf, keyframe: bool) -> Result<Encoded, Error> {
-		self.request(keyframe);
+	/// frame as [`submit_nv12`](Self::submit_nv12) does.
+	pub fn submit_dmabuf(&mut self, buffer: Arc<DmaBuf>, keyframe: bool) -> Result<(), Error> {
+		self.request(keyframe)?;
 		// The import refuses a format with no VA-API name.
 		let fourcc = buffer.fourcc();
 		if fourcc == Some(VA_FOURCC_P010) && buffer.color.is_none() {
@@ -573,24 +646,23 @@ impl Encoder {
 			&& unpadded
 			&& buffer.color.is_none_or(|own| own == color);
 		if in_place {
-			let source = buffer
-				.import(&self.display, Some(UsageHint::USAGE_HINT_ENCODER))
+			let source = DmaBuf::import_owned(buffer, &self.display, Some(UsageHint::USAGE_HINT_ENCODER))
 				.map_err(Error::Refused)?;
-			return self.encode_surface(&source).map_err(Error::Failed);
+			return self.submit_source(Source::Direct(source)).map_err(Error::Failed);
 		}
 
 		let input_color = match fourcc.and_then(crate::dmabuf::rt_format) == Some(VA_RT_FORMAT_RGB32) {
 			true => None,
 			false => Some(buffer.color.unwrap_or(color)),
 		};
-		let source = buffer
-			.import(&self.display, Some(UsageHint::USAGE_HINT_VPP_READ))
+		let source = DmaBuf::import_owned(Arc::clone(&buffer), &self.display, Some(UsageHint::USAGE_HINT_VPP_READ))
 			.map_err(Error::Refused)?;
-		let mut lent = self.lend_input();
-		let Lent { encoder, input } = &mut lent;
-		let input = input.as_ref().expect("input surface present");
-		encoder.processor()?.convert(&source, input, input_color, Some(color))?;
-		encoder.encode_surface(input).map_err(Error::Failed)
+		if self.processor.is_none() {
+			self.processor = Some(Processor::with_display(self.display.clone())?);
+		}
+		let processor = self.processor.as_ref().expect("opened above");
+		processor.convert(&source, &self.slots[self.pending].input, input_color, Some(color))?;
+		self.submit_source(Source::Converted(buffer)).map_err(Error::Failed)
 	}
 
 	/// Changes [`Config::bitrate`], in bits per second, from the next frame on.
@@ -620,55 +692,42 @@ impl Encoder {
 		&self.config
 	}
 
-	/// Lends out the input surface for one frame, which comes back when the loan drops, so a
-	/// panic in the frame leaves the encoder whole.
-	fn lend_input(&mut self) -> Lent<'_> {
-		Lent {
-			input: self.input.take(),
-			encoder: self,
-		}
+	/// Whether all input slots are occupied.
+	pub fn is_full(&self) -> bool {
+		self.pending == self.slots.len()
 	}
 
-	/// Returns the video processor, opening it on first use.
-	fn processor(&mut self) -> Result<&Processor, Error> {
-		if self.processor.is_none() {
-			self.processor = Some(Processor::with_display(self.display.clone())?);
+	fn request(&mut self, keyframe: bool) -> Result<(), Error> {
+		if self.is_full() {
+			return Err(Error::QueueFull);
 		}
-		Ok(self.processor.as_ref().expect("opened above"))
-	}
-
-	/// Makes the next picture coded an IDR when `keyframe`, however many attempts fail before it.
-	fn request(&mut self, keyframe: bool) {
 		if keyframe {
 			self.counter = 0;
 		}
+		Ok(())
 	}
 
-	/// Encodes the picture in `source`, which must be NV12 at the encoder's size.
-	fn encode_surface<D: SurfaceMemoryDescriptor>(&mut self, source: &Surface<D>) -> anyhow::Result<Encoded> {
+	fn submit_source(&mut self, source: Source) -> anyhow::Result<()> {
 		let is_idr = self.counter.is_multiple_of(self.config.gop.get());
 		if is_idr {
-			// An IDR restarts the picture count and drops the reference.
 			self.counter = 0;
-			self.reference = None;
 		}
-
-		let recon_idx = (self.counter as usize) % self.recon.len();
-		// The reference is the previous picture's reconstruction, for a P picture.
-		let reference = match (is_idr, self.reference) {
-			(false, Some((index, count))) => Some(Reference {
-				surface: self.recon[index].id(),
-				count,
-			}),
-			_ => None,
-		};
+		// Reconstruction rotates independently of the GOP, even on consecutive forced IDRs.
+		let recon_idx = self.reference.map_or(0, |(index, _)| (index + 1) % self.recon.len());
+		let reference = self.reference.filter(|_| !is_idr).map(|(index, count)| Reference {
+			surface: self.recon[index].id(),
+			count,
+		});
+		let slot = &self.slots[self.pending];
+		debug_assert!(slot.job.is_none());
+		debug_assert!(is_idr || reference.is_some());
 		let info = PictureInfo {
 			idr: is_idr,
 			idr_id: self.idrs,
 			count: self.counter,
 			recon: self.recon[recon_idx].id(),
 			reference,
-			coded: &self.coded,
+			coded: &slot.coded,
 			bitrate: self.config.bitrate.get(),
 		};
 		let buffers = match &self.syntax {
@@ -677,6 +736,30 @@ impl Encoder {
 			Syntax::Av1(stream) => stream.buffers(&self.config, &info, self.qp),
 		};
 
+		match &source {
+			Source::Direct(surface) => self.encode_surface(surface, buffers)?,
+			_ => self.encode_surface(&slot.input, buffers)?,
+		}
+		self.slots[self.pending].job = Some(Job {
+			source,
+			keyframe: is_idr,
+			previous: self.reference,
+			reset: self.reset_rate_control,
+			synced: false,
+		});
+		self.pending += 1;
+		self.reference = Some((recon_idx, self.counter));
+		self.counter += 1;
+		self.idrs = self.idrs.wrapping_add(u32::from(is_idr));
+		self.reset_rate_control = false;
+		Ok(())
+	}
+
+	fn encode_surface<D: SurfaceMemoryDescriptor>(
+		&self,
+		source: &Surface<D>,
+		buffers: Vec<BufferType>,
+	) -> anyhow::Result<()> {
 		let mut picture = Picture::new(Rc::clone(&self.context), source);
 
 		// VA-API spec buffer order: sequence, picture, slice, then packed headers,
@@ -721,23 +804,14 @@ impl Encoder {
 		let framerate = EncMiscParameterFrameRate::new(self.config.framerate, 0);
 		picture.add_buffer(self.create(BufferType::EncMiscParameter(EncMiscParameter::FrameRate(framerate)))?);
 
-		let picture = picture.begin().map_err(|e| anyhow::anyhow!("picture begin: {e:?}"))?;
-		let picture = picture.render().map_err(|e| anyhow::anyhow!("picture render: {e:?}"))?;
-		let picture = picture.end().map_err(|e| anyhow::anyhow!("picture end: {e:?}"))?;
-		// Sync (PictureEnd -> PictureSync) so the source is no longer read and
-		// the coded buffer is ready.
 		picture
-			.sync()
-			.map_err(|(e, _)| anyhow::anyhow!("picture sync: {e:?}"))?;
-
-		// The reconstructed surface syncs implicitly; read the coded bitstream.
-		let data = self.read_coded()?;
-
-		self.reference = Some((recon_idx, self.counter));
-		self.counter += 1;
-		self.idrs = self.idrs.wrapping_add(u32::from(is_idr));
-		self.reset_rate_control = false;
-		Ok(Encoded { data, keyframe: is_idr })
+			.begin()
+			.context("begin encode")?
+			.render()
+			.context("render encode")?
+			.end()
+			.context("end encode")?;
+		Ok(())
 	}
 
 	fn create(&self, buffer: BufferType) -> anyhow::Result<crate::Buffer> {
@@ -746,36 +820,120 @@ impl Encoder {
 			.map_err(|e| anyhow::anyhow!("create VA buffer: {e:?}"))
 	}
 
-	fn read_coded(&mut self) -> anyhow::Result<Vec<u8>> {
-		let mapped = MappedCodedBuffer::new(&mut self.coded).map_err(|e| anyhow::anyhow!("map coded buffer: {e:?}"))?;
-		concat_coded(mapped.iter().map(|segment| (segment.status, segment.buf)))
+	/// Waits for the oldest picture, appends its access unit to `out`, and returns its metadata.
+	/// Returns `None` for an empty queue. Clear `out` first to reuse it for just this picture.
+	///
+	/// # Errors
+	/// A sync, map, or overflow failure leaves `out` unchanged. At depth one, a failed
+	/// P picture keeps the previous reference and a failed IDR forces another IDR.
+	/// At higher depths all outstanding pictures are synchronized and discarded,
+	/// dropping their input shares. The next submission starts a new GOP.
+	pub fn receive(&mut self, out: &mut Vec<u8>) -> anyhow::Result<Option<Encoded>> {
+		if self.pending == 0 {
+			return Ok(None);
+		}
+		let slot = &mut self.slots[0];
+		let result = slot.sync().context("sync encoder input").and_then(|()| {
+			let mapped = MappedCodedBuffer::new(&mut slot.coded).context("map coded buffer")?;
+			concat_coded(mapped.iter().map(|segment| (segment.status, segment.buf)), out)
+		});
+		if let Err(error) = result {
+			self.recover(0);
+			return Err(error);
+		}
+		let job = self.pop();
+		let input = match job.source {
+			Source::Cpu => None,
+			Source::Converted(buffer) => Some(buffer),
+			Source::Direct(surface) => Some(Arc::clone(surface.as_ref())),
+		};
+		Ok(Some(Encoded {
+			keyframe: job.keyframe,
+			input,
+		}))
+	}
+
+	/// Like [`Self::receive`], returning `None` also when the oldest surface is still busy.
+	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> anyhow::Result<Option<Encoded>> {
+		if self.pending == 0 {
+			return Ok(None);
+		}
+		match self.slots[0].ready() {
+			Ok(false) => Ok(None),
+			Ok(true) => self.receive(out),
+			Err(error) => {
+				self.recover(0);
+				Err(error.into())
+			}
+		}
+	}
+
+	/// Waits for all submitted work. Pictures and inputs remain queued for [`Self::receive`].
+	/// On a sync failure, pictures completed before the failure remain available.
+	/// Recovery discards the failed job and its successors as in [`Self::receive`].
+	pub fn flush(&mut self) -> anyhow::Result<()> {
+		for (i, slot) in self.slots.iter_mut().take(self.pending).enumerate() {
+			if let Err(error) = slot.sync() {
+				self.recover(i);
+				return Err(error.into());
+			}
+		}
+		Ok(())
+	}
+
+	fn pop(&mut self) -> Job {
+		let job = self.slots[0].job.take().expect("submitted slot");
+		self.slots.rotate_left(1);
+		self.pending -= 1;
+		job
+	}
+
+	fn recover(&mut self, failed: usize) {
+		let job = self.slots[failed].job.as_ref().expect("failed slot");
+		if self.slots.len() == 1 && !job.keyframe {
+			self.reference = job.previous;
+			self.counter -= 1;
+		} else {
+			self.reference = None;
+			self.counter = 0;
+		}
+		for slot in self.slots.range_mut(failed..self.pending) {
+			let _ = slot.sync();
+			let job = slot.job.take().expect("submitted slot");
+			self.idrs = self.idrs.wrapping_sub(u32::from(job.keyframe));
+			self.reset_rate_control |= job.reset;
+		}
+		self.pending = failed;
 	}
 }
 
-/// An [`Encoder`] with its input surface lent out, put back on drop.
-struct Lent<'a> {
-	encoder: &'a mut Encoder,
-	input: Option<Surface<()>>,
-}
-
-impl Drop for Lent<'_> {
+impl Drop for Encoder {
 	fn drop(&mut self) {
-		self.encoder.input = self.input.take();
+		for slot in self.slots.iter_mut().take(self.pending) {
+			let _ = slot.sync();
+		}
 	}
 }
 
 /// Joins the coded segments, refusing a picture a driver reports it cut off at
 /// the end of the coded buffer: a decoder would show garbage and predict from
 /// it. radeonsi reports no such cut, which [`coded_size`] leaves no room for.
-fn concat_coded<'a>(segments: impl IntoIterator<Item = (u32, &'a [u8])>) -> anyhow::Result<Vec<u8>> {
-	let mut out = Vec::new();
-	for (status, buf) in segments {
+fn concat_coded<'a>(
+	segments: impl IntoIterator<Item = (u32, &'a [u8])> + Clone,
+	out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+	let mut total = 0usize;
+	for (status, buf) in segments.clone() {
 		if status & crate::bindings::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK != 0 {
 			anyhow::bail!("the coded picture overflowed its buffer");
 		}
+		total = total.checked_add(buf.len()).context("coded size overflow")?;
+	}
+	out.try_reserve(total)?;
+	for (_, buf) in segments {
 		out.extend_from_slice(buf);
 	}
-	Ok(out)
+	Ok(())
 }
 
 /// The frame sizes a driver encodes a codec at, as [`probe`] reports them.
@@ -1058,10 +1216,10 @@ fn make_surface(display: &Display, (width, height): (u32, u32)) -> anyhow::Resul
 fn upload_nv12(
 	format: VAImageFormat,
 	surface: &mut Surface<()>,
-	width: u32,
-	height: u32,
+	staging: &mut Option<crate::image::Created>,
 	data: &[u8],
 ) -> anyhow::Result<()> {
+	let (width, height) = surface.size();
 	let (w, h) = (width as usize, height as usize);
 	let luma = w * h;
 	let expected = luma + w * (h / 2);
@@ -1070,7 +1228,7 @@ fn upload_nv12(
 	}
 
 	let mut image =
-		ImageMut::create_uninitialized(surface, format).map_err(|e| anyhow::anyhow!("create image: {e:?}"))?;
+		ImageMut::staged(surface, format, staging.take()).map_err(|e| anyhow::anyhow!("create image: {e:?}"))?;
 	let va_image = *image.image();
 	let dest: &mut [u8] = image.as_mut();
 	let planes = [(&data[..luma], h), (&data[luma..expected], h / 2)];
@@ -1078,7 +1236,8 @@ fn upload_nv12(
 		let (offset, pitch) = (va_image.offsets[plane] as usize, va_image.pitches[plane] as usize);
 		fill_plane(dest, offset, pitch, src, w, rows)?;
 	}
-	image.put().map_err(|e| anyhow::anyhow!("put image: {e:?}"))
+	*staging = Some(image.submit()?);
+	Ok(())
 }
 
 /// Copies `rows` rows of `width` bytes from tightly packed `src` into the image
@@ -1501,7 +1660,7 @@ mod tests {
 	}
 
 	/// Returns the peak signal-to-noise ratio of the luma planes, in dB.
-	fn luma_psnr(a: &[u8], b: &[u8], width: u32, height: u32) -> f64 {
+	pub(super) fn luma_psnr(a: &[u8], b: &[u8], width: u32, height: u32) -> f64 {
 		let len = (width * height) as usize;
 		let mse = a[..len]
 			.iter()
@@ -1553,7 +1712,9 @@ mod tests {
 	fn nv12_dmabuf(display: &Display, (width, height): (u32, u32), step: u32) -> DmaBuf {
 		let mut surface = blank_surface(display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (width, height));
 		let format = image_format(display, VA_FOURCC_NV12);
-		upload_nv12(format, &mut surface, width, height, &nv12_frame(width, height, step)).expect("upload");
+		let mut staging = None;
+		upload_nv12(format, &mut surface, &mut staging, &nv12_frame(width, height, step)).expect("upload");
+		surface.sync().unwrap();
 		DmaBuf::from_prime(surface.export_prime().expect("export the surface")).expect("one object")
 	}
 
@@ -1620,13 +1781,14 @@ mod tests {
 	/// whichever segment says so, and segments are joined in order otherwise.
 	#[test]
 	fn a_truncated_picture_is_refused() {
-		let joined = concat_coded([(0, &[1, 2][..]), (0, &[3][..])]).expect("no overflow");
+		let mut joined = Vec::new();
+		concat_coded([(0, &[1, 2][..]), (0, &[3][..])], &mut joined).expect("no overflow");
 		assert_eq!(joined, [1, 2, 3]);
 
 		let overflow = crate::bindings::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK;
 		for statuses in [[overflow, 0], [0, overflow | 1]] {
 			let segments = statuses.into_iter().zip([&[1u8][..], &[2u8][..]]);
-			concat_coded(segments).expect_err("an overflow is refused");
+			concat_coded(segments, &mut joined).expect_err("an overflow is refused");
 		}
 	}
 
@@ -1941,7 +2103,9 @@ mod tests {
 			let frame = nv12_frame(width, height, 3);
 			let mut surface = blank_surface(&display, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (width, height));
 			let format = image_format(&display, VA_FOURCC_NV12);
-			upload_nv12(format, &mut surface, width, height, &frame).expect("upload");
+			let mut staging = None;
+			upload_nv12(format, &mut surface, &mut staging, &frame).expect("upload");
+			surface.sync().unwrap();
 
 			let image = crate::image::Image::create_from(&surface, format, (width, height), (width, height))
 				.expect("read back");
@@ -2394,7 +2558,7 @@ mod tests {
 		}
 	}
 
-	fn codecs_with_av1() -> impl Iterator<Item = Codec> {
+	pub(super) fn codecs_with_av1() -> impl Iterator<Item = Codec> {
 		CODECS.into_iter().chain(av1_available().then_some(Codec::Av1))
 	}
 
