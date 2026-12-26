@@ -299,6 +299,21 @@ fn a_program_reads_on_from_another_clock() {
 	assert!(read.abs_diff((ms - 40) * MS) <= 30 * MS, "{read}");
 }
 
+/// A single program switching PCR PIDs never has two clocks timing each other.
+#[test]
+fn a_lone_replacement_clock_owes_its_first_pcr_within_100_ms() {
+	let other = Pid(0x1fe);
+	let mut feed = Feed::new();
+	feed.pat(&[(1, PMT)]);
+	feed.pmt(PMT, 1, CLOCK, &[]);
+	feed.pcr(CLOCK, 0);
+	feed.pmt(PMT, 1, other, &[]);
+	feed.now = 150;
+	feed.packet(NULL_PACKET);
+	feed.pcr(other, 150);
+	assert_eq!(feed.error(other).pcr_repetition_error, 1);
+}
+
 /// On input read at once, another clock that runs on tells that the one followed stopped.
 #[test]
 fn a_stopped_clock_does_not_stop_the_checks() {
@@ -363,6 +378,53 @@ fn clocks_in_time_do_not_fail_each_other() {
 				"{clock}: {ours} {theirs} {from}"
 			);
 		}
+	}
+}
+
+/// The PAT leaves one clock between its PCRs at 70 and 165 ms. On input read at once, the
+/// health clock read 0 at the first and already reads 160 when the other program leaves.
+#[test]
+fn a_surviving_clock_keeps_its_limit_until_its_next_pcr() {
+	let other = Pid(0x1fe);
+	let mut feed = Feed::new();
+	feed.pat(&[(1, PMT), (2, Pid(0x1001))]);
+	feed.pmt(PMT, 1, CLOCK, &[]);
+	feed.pmt(Pid(0x1001), 2, other, &[]);
+	feed.pcr(CLOCK, 0);
+	feed.pcr(other, 70);
+	feed.pcr(CLOCK, 80);
+	feed.pcr(CLOCK, 160);
+	feed.pat(&[(2, Pid(0x1001))]); // At 161 ms.
+	feed.packet(NULL_PACKET); // Follow the PAT.
+	assert_eq!(feed.error(other).pcr_repetition_error, 0);
+	feed.pcr(other, 165);
+	assert_eq!(feed.error(other).pcr_repetition_error, 0);
+
+	// The next interval is timed on the survivor alone, with arrival measuring its silence.
+	for (silent, late) in [(100, 0), (101, 1)] {
+		feed.now = silent;
+		feed.packet(NULL_PACKET);
+		assert_eq!(feed.error(other).pcr_repetition_error, late);
+	}
+}
+
+/// A PMT switches to the other program's clock. Repeating its frozen value cannot restart
+/// the shared interval, which still runs out after 200 ms.
+#[test]
+fn a_silent_surviving_clock_still_runs_out() {
+	let other = Pid(0x1fe);
+	let mut feed = Feed::new();
+	feed.pat(&[(1, PMT), (2, Pid(0x1001))]);
+	feed.pmt(Pid(0x1001), 2, other, &[]);
+	feed.pcr(other, 0);
+	feed.pmt(PMT, 1, CLOCK, &[]);
+	feed.pcr(CLOCK, 0);
+	feed.pmt(PMT, 1, other, &[]);
+	feed.pcr(other, 0);
+	for (silent, late) in [(200, 0), (201, 1)] {
+		feed.now = silent;
+		feed.packet(NULL_PACKET);
+		assert_eq!(feed.error(other).pcr_repetition_error, late);
 	}
 }
 

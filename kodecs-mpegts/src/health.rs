@@ -239,6 +239,8 @@ pub(crate) struct Intervals {
 struct Progress {
 	/// The health clock at the last advancing PCR, or when the PID was named.
 	last: u64,
+	/// Another clock was present during this interval, even if it has since left.
+	shared_interval: bool,
 	/// A missing PCR counts once until its value advances or a flagged PCR resets it.
 	missing: bool,
 	/// Whether a PCR arrived since the PID was named, for the next to be graded against.
@@ -249,8 +251,11 @@ struct Progress {
 }
 
 impl Progress {
-	/// Whether an outage not yet counted has run past `limit` by `now`.
-	fn lapsed(&self, now: u64, limit: u64) -> bool {
+	/// With several clocks the reading may stand still between another clock's PCRs, themselves
+	/// up to one limit apart. Silence is then certain only past twice the limit. An arriving
+	/// PCR is still graded on its own value against the single limit.
+	fn lapsed(&self, now: u64) -> bool {
+		let limit = if self.shared_interval { 2 * PCR_LIMIT } else { PCR_LIMIT };
 		!self.missing && now.saturating_sub(self.last) > limit
 	}
 }
@@ -324,14 +329,15 @@ impl Intervals {
 	/// dropped from both (ISO/IEC 13818-1 2.4.3.4), and the wrap is modular. An outage already
 	/// counted is not counted again when the PCR returns.
 	pub fn pcr(&mut self, pid: Pid, step: Step, rate: Option<u64>, errors: &mut Errors) {
-		let (graded, limit) = (self.clock.graded(), self.silence());
+		let graded = self.clock.graded();
+		let shared_interval = self.pcr.len() > 1;
 		// A clock that never ran, or stopped, leaves the reading to one that runs.
 		let idle = (self.clock.pid.and_then(|pid| self.pcr.get(&pid)))
-			.is_none_or(|clock| !clock.started || clock.missing || clock.lapsed(graded, limit));
+			.is_none_or(|clock| !clock.started || clock.missing || clock.lapsed(graded));
 		let Some(progress) = self.pcr.get_mut(&pid) else {
 			return;
 		};
-		if progress.lapsed(graded, limit) {
+		if progress.lapsed(graded) {
 			errors.pid(pid).pcr_repetition_error += 1;
 			progress.missing = true;
 		}
@@ -370,6 +376,7 @@ impl Intervals {
 		if idle {
 			self.clock.pid = Some(pid);
 		}
+		progress.shared_interval = shared_interval;
 		progress.last = match self.clock.pid == Some(pid) {
 			true => self.clock.pcr(pid, forward, outage, rate),
 			false => self.clock.now(),
@@ -390,32 +397,24 @@ impl Intervals {
 		}
 	}
 
-	/// How long a PCR may be missing before its silence counts.
-	///
-	/// With several clocks, the reading may stand still between two PCRs of another, up to the limit
-	/// apart themselves, so one is late for certain only past twice that. One that comes late is
-	/// graded on its value all the same.
-	fn silence(&self) -> u64 {
-		match self.pcr.len() {
-			0 | 1 => PCR_LIMIT,
-			_ => 2 * PCR_LIMIT,
-		}
-	}
-
 	/// A PMT names `pid` for its program's clock.
 	pub fn name_clock(&mut self, pid: Pid, errors: &mut Errors) {
-		// Count what ran out while there was one clock, and a tighter limit.
-		let (graded, limit) = (self.clock.graded(), self.silence());
+		// Count what ran out before the second clock widens the first clock's limit.
 		if self.pcr.len() == 1
-			&& let Some((&pid, progress)) = self.pcr.iter_mut().next()
-			&& progress.lapsed(graded, limit)
+			&& let Some((&other, progress)) = self.pcr.iter_mut().next()
+			&& other != pid
 		{
-			errors.count(pid, 1, |pid| &mut pid.pcr_repetition_error);
-			progress.missing = true;
+			if progress.lapsed(self.clock.graded()) {
+				errors.count(other, 1, |pid| &mut pid.pcr_repetition_error);
+				progress.missing = true;
+			}
+			progress.shared_interval = true;
 		}
 		let last = self.clock.now();
+		let shared_interval = !self.pcr.is_empty();
 		self.pcr.entry(pid).or_insert(Progress {
 			last,
+			shared_interval,
 			missing: false,
 			started: false,
 			ran: (self.clock.beats, 0),
@@ -424,11 +423,11 @@ impl Intervals {
 
 	/// No PMT names `pids` for a clock any more. Another clock takes over the reading at its next PCR.
 	pub fn drop_clocks(&mut self, pids: &[Pid], errors: &mut Errors) {
-		// Read once: each clock that goes may tighten the limit, and all of them ran under this one.
-		let limit = self.silence();
+		// Removing a clock never tightens the limit on an interval already in progress.
+		let graded = self.clock.graded();
 		for &pid in pids {
 			if let Some(progress) = self.pcr.remove(&pid) {
-				let late = u64::from(progress.lapsed(self.clock.graded(), limit));
+				let late = u64::from(progress.lapsed(graded));
 				errors.count(pid, late, |pid| &mut pid.pcr_repetition_error);
 			}
 		}
@@ -463,7 +462,7 @@ impl Intervals {
 			errors.count(pid, timer.late(graded, TABLE_LIMIT), |pid| &mut pid.pmt_error);
 		}
 		for (&pid, progress) in &self.pcr {
-			let late = u64::from(progress.lapsed(graded, self.silence()));
+			let late = u64::from(progress.lapsed(graded));
 			errors.count(pid, late, |pid| &mut pid.pcr_repetition_error);
 		}
 		for (&pid, timer) in &self.pts {
@@ -822,8 +821,9 @@ pub struct Totals {
 	/// packet counts nothing else.
 	pub transport_error: u64,
 	/// 2.3a `PCR_repetition_error`: consecutive PCR values more than 100 ms apart, or no
-	/// advancing PCR for over 100 ms of health clock (200 ms where several programs have clocks,
-	/// which time each other only that finely), counted once until the PCR advances.
+	/// advancing PCR for over 100 ms of health clock, counted once until the PCR advances.
+	/// When several clocks time each other, the silence limit rises to 200 ms. A clock left
+	/// alone keeps that limit until an advancing or resetting PCR starts its next interval.
 	/// The health clock follows the PCR and, across a stall, the packets the multiplex carries
 	/// at the constant rate the PCR measured, so it grades the encoder's insertion however the
 	/// input is batched. Without a measured rate it falls back to arrival, read once per input

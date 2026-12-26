@@ -332,11 +332,15 @@ impl Programs {
 					self.clocks.insert(pid, clock);
 				}
 			}
-			if self.clocked.add(pid) {
-				self.intervals.name_clock(pid, errors);
-			}
 		}
+		// Transfer timing first, then retire the old PID before naming its replacement.
+		// A lone program changing PIDs never shares its interval with another clock.
 		self.unclock(clock, errors);
+		if let Some(pid) = pmt.pcr_pid
+			&& self.clocked.add(pid)
+		{
+			self.intervals.name_clock(pid, errors);
+		}
 	}
 
 	/// A program stopped listing `streams`.
