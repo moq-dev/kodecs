@@ -1,5 +1,13 @@
 use super::*;
 
+/// The streams Miri decodes, one per codec, as all nine take it minutes. Between them and the
+/// crate's other tests they reach every unsafe call the nine do; what they miss is safe reference
+/// bookkeeping, which the DPB models check.
+const MIRI_STREAMS: [&str; 2] = [
+	"kodecs-h264/tests/data/main_64x64_yellow_5f.h264",
+	"kodecs-h265/tests/data/main_200x130_wpp_slices_5f.h265",
+];
+
 /// Every seed decodes each of its stream's pictures, so the fuzzer starts from streams that
 /// reach the DPB and the driver rather than the parser's refusals.
 #[test]
@@ -17,7 +25,12 @@ fn seeds_decode_every_picture() {
 	}
 	let seeds = seeds();
 	assert_eq!(seeds.len(), STREAMS.len() * MODES.len());
+	let mut decoded_streams = 0;
 	for (seed, &(target, path, pictures)) in seeds.chunks(MODES.len()).zip(STREAMS) {
+		if cfg!(miri) && !MIRI_STREAMS.contains(&path) {
+			continue;
+		}
+		decoded_streams += 1;
 		let codec = match target {
 			"vaapi_h264" => Codec::H264,
 			"vaapi_h265" => Codec::H265,
@@ -33,6 +46,11 @@ fn seeds_decode_every_picture() {
 			}
 		}
 	}
+	// A renamed stream would otherwise drop out of Miri's run unseen.
+	assert_eq!(
+		decoded_streams,
+		if cfg!(miri) { MIRI_STREAMS.len() } else { STREAMS.len() }
+	);
 }
 
 /// Replay the inputs committed under `fuzz/regressions/`, so a bug the fuzzer found stays

@@ -188,6 +188,8 @@
         # The live tests load the dev shell's libraries and start its PipeWire daemon.
         devShells.nightly = pkgs.mkShell {
           packages = [
+            # quest.toml's Miri tasks run `just miri` in this shell.
+            pkgs.just
             (pkgs.rust-bin.nightly."2026-11-22".minimal.override {
               extensions = [
                 "miri"

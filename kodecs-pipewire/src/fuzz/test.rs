@@ -4,6 +4,11 @@ use super::*;
 #[test]
 fn seeds_are_accepted() {
 	for (index, seed) in seeds().iter().enumerate() {
+		// Miri takes minutes over all eight offsets, so it decodes at an aligned, an odd, and a
+		// four-byte one: the kinds of misalignment a read can meet.
+		if cfg!(miri) && !matches!(seed.data[0], 0 | 1 | 4) {
+			continue;
+		}
 		match seed.target {
 			"spa_pod" => assert!(spa_pod(&seed.data), "seed {index} refused"),
 			target => panic!("seed {index} names unknown target {target}"),

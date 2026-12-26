@@ -133,3 +133,45 @@ os = ["linux"]
 dev_shell = "verus"
 paths = ["kodecs-h264/src/", "kodecs-h264/verify/"]
 run = "just verify"
+
+# Miri takes only the FFI crates' own changes, not those of the crates they build: it checks their
+# unsafe code, which hands the codec crates only safe calls, and the Nightly runs all five daily.
+[tests.miri-alsa]
+tier = "gate"
+os = ["linux"]
+dev_shell = "nightly"
+paths = ["kodecs-alsa/"]
+inputs = ["Cargo.toml", "Cargo.lock"]
+run = "just miri kodecs-alsa"
+
+[tests.miri-pipewire]
+tier = "gate"
+os = ["linux"]
+dev_shell = "nightly"
+paths = ["kodecs-pipewire/"]
+inputs = ["Cargo.toml", "Cargo.lock"]
+run = "just miri kodecs-pipewire"
+
+[tests.miri-vaapi]
+tier = "gate"
+os = ["linux"]
+dev_shell = "nightly"
+paths = ["kodecs-vaapi/"]
+inputs = ["Cargo.toml", "Cargo.lock"]
+run = "just miri kodecs-vaapi"
+
+[tests.miri-v4l]
+tier = "gate"
+os = ["linux"]
+dev_shell = "nightly"
+paths = ["kodecs-v4l/"]
+inputs = ["Cargo.toml", "Cargo.lock"]
+run = "just miri kodecs-v4l"
+
+[tests.miri-nvenc]
+tier = "gate"
+os = ["linux"]
+dev_shell = "nightly"
+paths = ["kodecs-nvenc/"]
+inputs = ["Cargo.toml", "Cargo.lock"]
+run = "just miri kodecs-nvenc"

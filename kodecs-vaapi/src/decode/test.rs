@@ -472,6 +472,10 @@ fn a_modification_cannot_name_a_frame_num_gap() {
 /// Read the software decoder's private DPB through prediction. The first sample identifies
 /// the reference, and predicting from an empty slot returns Error::Reference.
 #[test]
+#[cfg_attr(
+	all(miri, target_arch = "aarch64"),
+	ignore = "runs kodecs-h264's NEON kernels, whose intrinsics Miri lacks"
+)]
 fn a_short_modified_list_matches_the_software_decoder() {
 	use super::{Modification, PictureData, Unit, H264};
 	use crate::mock::{Mock, State};

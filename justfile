@@ -385,22 +385,37 @@ v4l2:
 	[ "$(uname -s)" = Linux ] || { echo "just v4l2 needs Linux" >&2; exit 1; }
 	cargo test -p kodecs-v4l --lib --locked -- --ignored --test-threads=1 vivid:: vicodec::
 
-# Interpret the FFI crates' offline tests under Miri, in the flake's .#nightly shell, to catch the
-# undefined behavior in their unsafe code that a native run misses. Tests that dlopen a library or
-# spawn a process are `cfg_attr(miri, ignore)`. The Nightly runs it.
-miri:
+# Interpret the FFI crates' offline tests under Miri, at once, in the flake's .#nightly shell, to
+# catch the undefined behavior in their unsafe code that a native run misses: `just miri
+# kodecs-alsa` takes just that crate. Tests that dlopen a library or spawn a process are
+# `cfg_attr(miri, ignore)`. `just ci` runs a changed crate's, and the Nightly all of them.
+[positional-arguments]
+miri *crates:
 	#!/usr/bin/env bash
 	set -euo pipefail
 	# The crates are empty elsewhere, so the tests would pass by running none.
 	[ "$(uname -s)" = Linux ] || { echo "just miri needs Linux" >&2; exit 1; }
-	miri() { nix develop .#nightly --command cargo miri test --locked "$@"; }
-	miri -p kodecs-alsa
-	# The fuzz regression replay reads its inputs from disk, which isolation refuses.
-	MIRIFLAGS=-Zmiri-disable-isolation miri -p kodecs-pipewire
-	# The mocked display opens /dev/null, which isolation refuses.
-	MIRIFLAGS=-Zmiri-disable-isolation miri -p kodecs-vaapi
-	# The crate's other tests issue real system calls, which Miri refuses.
-	miri -p kodecs-v4l --lib -- enumerate:: arena:: m2m::
+	# rustup installs a cargo-miri that fails where the toolchain has none, so run it to tell.
+	shell=()
+	if ! cargo miri --version > /dev/null 2>&1; then
+		shell=(nix develop .#nightly --command)
+	fi
+	exec "${shell[@]}" just miri-crates "$@"
+
+[private]
+[positional-arguments]
+miri-crates *crates:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	if [[ $# -eq 0 ]]; then
+		set -- kodecs-alsa kodecs-pipewire kodecs-vaapi kodecs-v4l kodecs-nvenc
+	fi
+	for crate in "$@"; do
+		case $crate in
+			kodecs-alsa | kodecs-pipewire | kodecs-vaapi | kodecs-v4l | kodecs-nvenc) ;;
+			*) echo "just miri: $crate is not an FFI crate it runs" >&2; exit 2 ;;
+		esac
+	done
 	# These keep an allocation the driver may still read alive by leaking it, and assert they do.
 	# Only they run without leak checks; a renamed one then fails the first run's.
 	leaky=(
@@ -410,8 +425,41 @@ miri:
 		encode::test::a_lost_picture_ends_the_encoder
 		encode::test::a_lost_picture_retires_its_input
 	)
-	miri -p kodecs-nvenc -- --exact "${leaky[@]/#/--skip=}"
-	MIRIFLAGS=-Zmiri-ignore-leaks miri -p kodecs-nvenc --lib -- --exact "${leaky[@]}"
+	# Build the shared sysroot once, before the runs would race to.
+	cargo miri setup
+	crates=()
+	pids=()
+	# Interprets a crate's tests in the background, each line naming the crate.
+	miri() {
+		(cargo miri test --locked -p "$@" 2>&1 | sed -u "s/^/[$1] /") &
+		crates+=("$1")
+		pids+=("$!")
+	}
+	for crate in "$@"; do
+		case $crate in
+			kodecs-alsa) miri kodecs-alsa ;;
+			# The fuzz regression replay reads its inputs from disk, which isolation refuses.
+			kodecs-pipewire) MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-pipewire ;;
+			kodecs-vaapi)
+				# The mocked display opens /dev/null, which isolation refuses. Miri runs a binary's
+				# tests one at a time, so split them; the last run takes whatever the others leave.
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- fuzz::
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- encode::
+				MIRIFLAGS=-Zmiri-disable-isolation miri kodecs-vaapi -- --skip fuzz:: --skip encode::
+				;;
+			# The crate's other tests issue real system calls, which Miri refuses.
+			kodecs-v4l) miri kodecs-v4l --lib -- enumerate:: arena:: m2m:: ;;
+			kodecs-nvenc)
+				miri kodecs-nvenc -- --exact "${leaky[@]/#/--skip=}"
+				MIRIFLAGS=-Zmiri-ignore-leaks miri kodecs-nvenc --lib -- --exact "${leaky[@]}"
+				;;
+		esac
+	done
+	failed=0
+	for i in "${!pids[@]}"; do
+		wait "${pids[i]}" || { echo "just miri: ${crates[i]} failed" >&2; failed=1; }
+	done
+	exit "$failed"
 
 # Run the FFI crates' live tests under AddressSanitizer and LeakSanitizer, in the flake's .#nightly
 # shell: kodecs-pipewire's against a private PipeWire daemon, kodecs-alsa's against libasound's
