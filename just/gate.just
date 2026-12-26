@@ -150,6 +150,7 @@ lint:
 	# The workflow runs only on Linux, and Windows' native jq ends lines with CRLF.
 	if ! command -v cygpath > /dev/null; then
 		.github/report-run.test/test.sh
+		.github/release.test/test.sh
 	fi
 	cargo fmt --all --check
 	cargo shear

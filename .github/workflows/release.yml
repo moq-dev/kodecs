@@ -1,7 +1,6 @@
 name: Release
 
-# On each landing, publish every crate version crates.io lacks, then open or
-# refresh the release PR bumping crates with unreleased changes.
+# Publish every crate version crates.io lacks, then open or refresh the release PR.
 on:
   push:
     branches: [main]
@@ -9,59 +8,154 @@ on:
 permissions:
   contents: read
 
-# release-plz compares against crates.io, so two runs at once could race to
-# publish the same version.
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Plz
+  verify:
+    name: Package unpublished crates
     runs-on: ubuntu-latest
-    # A private repository runs nothing on GitHub's runners, and there is
-    # nothing to publish before the first crate moves in and the repository
-    # goes public.
+    timeout-minutes: 30
     if: ${{ github.repository == 'moq-dev/kodecs' && !github.event.repository.private }}
-    # Write credentials live in the `publish` Environment, which only main can
-    # deploy to.
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+      - name: Package unpublished crates
+        run: nix develop .#release --command python3 .github/release/verify-packages.py
+
+  release:
+    name: Publish crates
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: ${{ github.repository == 'moq-dev/kodecs' && !github.event.repository.private }}
     environment: publish
-    # release-plz trades the job's OIDC token for a short-lived crates.io token
-    # (Trusted Publishing), so no long-lived registry credential exists.
     permissions:
       contents: read
       id-token: write
-
+      attestations: write
     steps:
-      # The moq-bot token, unlike GITHUB_TOKEN, opens a release PR that the
-      # merge queue's workflows run on.
       - name: Generate GitHub token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: generate-token
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          # Only what release-plz needs: push the release branch and tags, and open the PR.
           permission-contents: write
           permission-pull-requests: write
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          # release-plz pushes the release branch and tags with this credential.
           token: ${{ steps.generate-token.outputs.token }} # zizmor: ignore[artipacked]
-
-      # Nix ignores the flake's nixConfig, which names the nix.moq.dev cache,
-      # unless told to accept it. The flake is this checkout, which this job
-      # already runs as code.
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = auto
-
-      - name: Release
-        run: nix develop .#release --command just release
+      - name: Publish crates
+        id: publish
+        run: nix develop .#release --command .github/release/release.sh
         env:
           GITHUB_TOKEN: ${{ steps.generate-token.outputs.token }}
+          CRATE_SUBJECTS: ${{ runner.temp }}/release-crates
+      - name: Describe staged crate builds
+        id: crate-provenance
+        if: ${{ !cancelled() && (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure') }}
+        run: |
+          nix develop .#release --command .github/release/provenance.sh "$RUNNER_TEMP/release-crates" > "$RUNNER_TEMP/crate-provenance.json"
+          if [[ -s "$RUNNER_TEMP/crate-provenance.json" ]]; then echo present=true >> "$GITHUB_OUTPUT"; fi
+      - name: Attest published crates
+        if: ${{ !cancelled() && steps.crate-provenance.outputs.present == 'true' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-crates/*.crate
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: ${{ runner.temp }}/crate-provenance.json
+      - name: Fail on missing crate attestations
+        if: ${{ !cancelled() && (steps.publish.outcome == 'success' || steps.publish.outcome == 'failure') }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          missing=("$RUNNER_TEMP/release-crates"/.missing.*)
+          if ((${#missing[@]})); then
+            cat -- "${missing[@]}"
+            echo '::error::One or more published crates lack verified attestation subjects'
+            exit 1
+          fi
+
+  plan-pr:
+    name: Plan release PR
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: ${{ github.repository == 'moq-dev/kodecs' && !github.event.repository.private }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+      - name: Compute release bump
+        run: nix develop .#release --command .github/release/plan-pr.sh "$RUNNER_TEMP/release-plan"
+      - name: Upload release bump
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/release-plan
+          if-no-files-found: error
+          retention-days: 1
+
+  release-pr:
+    name: Open release PR
+    needs: plan-pr
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: ${{ github.repository == 'moq-dev/kodecs' && !github.event.repository.private }}
+    environment: publish
+    permissions:
+      contents: read
+    steps:
+      - name: Generate GitHub token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: generate-token
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ steps.generate-token.outputs.token }} # zizmor: ignore[artipacked]
+      - name: Download release bump
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/release-plan
+      - name: Open or refresh release PR
+        run: .github/release/release-pr.sh "$RUNNER_TEMP/release-plan"
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
