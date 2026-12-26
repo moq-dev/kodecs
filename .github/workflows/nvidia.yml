@@ -1,0 +1,62 @@
+name: NVIDIA
+
+# Keep manual until public-nvidia admits this workflow on main.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nvidia:
+    if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, public-nvidia, nixos]
+    # Match moq's queue-nvidia.yml on this single GPU slot.
+    timeout-minutes: 60
+    steps:
+      # Actions expressions ignore case, but Git refs are case-sensitive.
+      - name: Verify main ref
+        run: |
+          if [[ "$GITHUB_REF" != 'refs/heads/main' ]]; then
+            echo "::error::workflow requires refs/heads/main, got $GITHUB_REF" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # As in queue-build.yml, use only the runner's persistent store.
+      - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+        id: mbx
+        with:
+          backend: local
+          empty-volume-fallback: false
+
+      - name: Prepare the cache and Cargo shim
+        env:
+          VERSION: ${{ steps.mbx.outputs.mbx-version }}
+        run: |
+          # Cargo trusts the workspace's targets. Drop those left by another mbx version.
+          : "${VERSION:?the mbx action reported no version}"
+          stamp="$HOME/.cache/mbx-versions$RUNNER_WORKSPACE"
+          if [ "$(cat "$stamp" 2>/dev/null)" != "$VERSION" ]; then
+            mbx clean --under "$RUNNER_WORKSPACE"
+            mkdir -p "${stamp%/*}"
+            printf '%s\n' "$VERSION" > "$stamp"
+          fi
+          # The runner sweeps between jobs, never during a build.
+          auto=$(env -i HOME="$HOME" PATH="$PATH" mbx settings get gc.auto)
+          if [ "$auto" != false ]; then
+            echo "::error::the runner's global mbx config must set gc.auto = false, but it reads '$auto'" >&2
+            exit 1
+          fi
+          mbx setup --yes
+          shim=$(mbx setup --status | sed -n '1s/.*: //p')
+          if [ ! -x "$shim" ]; then
+            echo "::error::mbx setup installed no Cargo shim: $(mbx setup --status 2>&1)" >&2
+            exit 1
+          fi
+
+      - name: NVIDIA tests
+        run: exec nix develop .#ci --command just nvidia

@@ -254,7 +254,10 @@
         # the shell's loader cannot dlopen a non-NixOS host's libva anyway.
         devShells.vaapi =
           if pkgs.stdenv.hostPlatform.isLinux then
-            (dev-shell [ pkgs.ffmpeg-full ]).overrideAttrs (old: {
+            (dev-shell [
+              pkgs.ffmpeg-full
+              pkgs.libva-utils
+            ]).overrideAttrs (old: {
               env = old.env // {
                 # kodecs-vaapi dlopens libva by soname, as it does on a user's machine.
                 LD_LIBRARY_PATH = "${pkgs.lib.getLib pkgs.libva}/lib";

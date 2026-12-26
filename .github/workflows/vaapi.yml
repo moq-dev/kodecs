@@ -1,0 +1,51 @@
+name: VA-API
+
+# Keep manual until public-vaapi admits this workflow on main.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vaapi:
+    if: github.repository == 'moq-dev/kodecs' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, public-vaapi, desktop]
+    # Match the NVIDIA job's limit on holding a GPU runner.
+    timeout-minutes: 60
+    steps:
+      # Actions expressions ignore case, but Git refs are case-sensitive.
+      - name: Verify main ref
+        run: |
+          if [[ "$GITHUB_REF" != 'refs/heads/main' ]]; then
+            echo "::error::workflow requires refs/heads/main, got $GITHUB_REF" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: VA-API drivers
+        run: |
+          unset LIBVA_DRIVER_NAME
+          nodes=()
+          for node in /dev/dri/renderD*; do
+            vendor=/sys/class/drm/${node##*/}/device/vendor
+            [[ -r $vendor ]] || continue
+            case $(< "$vendor") in
+              0x8086 | 0x1002) nodes+=("$node") ;;
+            esac
+          done
+          failed=()
+          for node in "${nodes[@]}"; do
+            echo "VA-API on $node"
+            nix develop .#vaapi --command vainfo --display drm --device "$node" || failed+=("$node")
+          done
+          if ((${#failed[@]} > 0)); then
+            echo "::error::VA-API failed on ${failed[*]}" >&2
+            exit 1
+          fi
+
+      - name: VA-API tests
+        run: exec nix develop .#ci --command just vaapi
