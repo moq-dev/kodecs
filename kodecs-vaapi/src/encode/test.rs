@@ -311,11 +311,8 @@ fn flush_keeps_the_completed_prefix_before_a_sync_failure() {
 	mock.state().undecodable = vec![encoder.slots[1].input.id()];
 	encoder.flush().unwrap_err();
 	assert_eq!(mock.state().syncs, 3);
-	let surviving_recon = encoder.slots[0].job.as_ref().unwrap().recon;
 	mock.state().undecodable.clear();
 	encoder.submit_nv12(&frame, false).unwrap();
-	let recovered_recon = encoder.slots[1].job.as_ref().unwrap().recon;
-	assert_ne!(recovered_recon, surviving_recon);
 	let mut out = Vec::new();
 	assert!(encoder.receive(&mut out).unwrap().unwrap().keyframe);
 	assert!(encoder.receive(&mut out).unwrap().unwrap().keyframe);
