@@ -128,7 +128,7 @@ jobs:
           auth: oidc
 
       - name: Check
-        run: exec nix develop .#ci --command just semver
+        run: exec nix develop .#release --command just semver
 
   interop:
     name: RTMP and SRT interop

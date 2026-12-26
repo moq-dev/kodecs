@@ -22,10 +22,7 @@
     # shares build scripts, proc-macros, and the crates built on them across repositories.
     nixpkgs.follows = "quest/nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    rust-overlay.follows = "quest/rust-overlay";
     quest = {
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
@@ -106,11 +103,9 @@
               pkgs.just
               pkgs.cargo-shear
               pkgs.cargo-sort
-              pkgs.cargo-semver-checks
               pkgs.curl
               # `just test` reads cargo's JSON messages to find the kodecs-h264 rlib it checks.
               pkgs.jq
-              pkgs.release-plz
             ]
             # kodecs-pipewire's tests start a private `pipewire` daemon.
             ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.pipewire
@@ -299,16 +294,27 @@
           };
         };
 
-        # `just release` (release.yml), keeping mkShell's C toolchain (`cc`) for rustc linking
-        # while omitting `swole` and dev-only tools so every main push avoids building `swole`.
+        # `just release` (release.yml) and `just semver` (Nightly and local checks), keeping
+        # mkShell's C toolchain (`cc`) for rustc linking while omitting `swole` and dev-only tools
+        # so every main push avoids building `swole`. The jq and mbx hook support semver's metadata
+        # and shared Cargo cache, while release.yml does not install mbx and leaves the hook inert.
         # release-plz silently skips its API compatibility check without cargo-semver-checks.
         devShells.release = pkgs.mkShell {
           packages = [
             rust-toolchain
+            pkgs.git
             pkgs.just
+            pkgs.jq
             pkgs.release-plz
             pkgs.cargo-semver-checks
           ];
+          shellHook = ''
+            status=$(mbx setup --status 2>/dev/null || true)
+            shim=$(printf '%s\n' "$status" | sed -n '1s/.*: //p')
+            if [ -x "$shim" ]; then
+              export PATH="$(dirname "$shim"):$PATH"
+            fi
+          '';
         };
 
         # Hosted jobs that only fetch inputs or enter a recipe's own shell.

@@ -97,6 +97,9 @@ sanitize:
 semver:
 	#!/usr/bin/env bash
 	set -euo pipefail
+	if ! command -v cargo-semver-checks > /dev/null; then
+		exec nix develop .#release --command just semver
+	fi
 	# release-plz has not published these yet, so they have no baseline.
 	unreleased=$(awk '/^\[\[package\]\]/ { name = "" } /^name = / { gsub(/"/, "", $3); name = $3 }
 		/^release = false/ { print name }' .release-plz.toml)
