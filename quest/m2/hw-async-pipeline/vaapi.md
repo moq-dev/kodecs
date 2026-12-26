@@ -131,7 +131,6 @@ Design:
 
 ## Related
 
-- [NVENC async ring & pinned CUDA staging](/quest/m2/hw-async-pipeline/nvenc.md) - sibling hardware codec quest
 - [Nightly VA-API tests](/quest/m1/nightly-vaapi.md) - non-blocking automated runner quest
 - [Zero-alloc H.264 slice headers & VA-API single-scan](/quest/m2/h264-streaming-slice-header.md) - removes triple-scan in `kodecs-vaapi/src/decode.rs`
 - [moq-dev/moq#13809](https://github.com/moq-dev/moq/issues/13809) - downstream `moq-video` adoption
