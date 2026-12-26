@@ -113,8 +113,9 @@ The parsers refuse malformed input, frames larger than their level allows, slice
 groups, data partitions B and C, and the SVC and MVC extensions with an `Error`.
 Verus proves they stay within the bounds the largest level sets, and that the
 decoder's CAVLC macroblock parsers, reference picture management, and picture
-sizing do too, and that every motion compensation kernel call meets its memory
-contract; conformance streams and fuzzing check CABAC. The
+sizing do too. Verus also proves that luma `filter` and `blend` calls through
+`mc::interpolate` meet their memory contracts. Conformance streams and fuzzing
+check CABAC. The
 [fuzz targets](https://github.com/moq-dev/kodecs/tree/main/kodecs-h264/fuzz)
 check that every SPS, PPS, and slice header that parses writes back to the same
 values, and that a stream decodes the same pushed in random pieces as whole.

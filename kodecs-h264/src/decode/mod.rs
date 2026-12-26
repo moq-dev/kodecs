@@ -1,8 +1,11 @@
 //! The decoder for progressive 8-bit 4:2:0 streams up to High profile.
 //!
-//! Verus proves the modules outside `verus_keep_ghost`'s gate: the residual and macroblock
-//! parsers, reference picture management, picture sizing, and motion compensation's kernel
-//! calls. The rest is safe Rust, its panic-freedom on hostile input tested by fuzzing.
+//! Verus checks bounds in the CAVLC residual and macroblock parsers, reference picture management,
+//! and picture sizing. It also proves that luma `filter` and `blend` calls through `mc::interpolate`
+//! meet their memory contracts. Tests compare the kernels with scalar twins, including the
+//! `unsafe` SIMD paths outside Verus in `Kernels::chroma`, `mc::simd::weighted`, `deblock.rs`,
+//! `deblock/strength.rs`, `transform.rs`, and `transform/simd.rs`. Fuzzing checks for panics
+//! on hostile input.
 
 #[cfg(not(verus_keep_ghost))]
 macro_rules! proof {

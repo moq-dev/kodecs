@@ -47,4 +47,3 @@ Implementation:
 ## Related
 
 - [Port remaining kodecs-h264 syntax, decoder, and encoder to native Rattle](/quest/m2/rattle-port/kodecs-h264.md) - follows this quest to port the rest of `kodecs-h264` to native Rattle
-- [Verify kodecs-h264 MC guard and align Verus/unsafe docs](/quest/m1/h264-mc-verus-tcb.md) - closes the live MC Verus TCB and doc gap before native Rattle replaces `mc.rs`

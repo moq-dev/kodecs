@@ -182,15 +182,7 @@ unsafe fn filter(
 	w: usize,
 	h: usize,
 ) {
-	debug_assert!(within(
-		dst.len(),
-		dst_stride,
-		src.len(),
-		origin,
-		src_stride,
-		[w, h],
-		[w + 5, h + 5]
-	));
+	debug_assert!(within(dst.len(), dst_stride, src.len(), origin, src_stride, [w, h], 5));
 	// The block's G, two rows and two columns into the footprint. From the whole slice, not
 	// `src[g..]`: the kernels read rows and columns before G.
 	let g = origin + 2 * src_stride + 2;
@@ -385,14 +377,14 @@ pub fn predict(
 ///
 /// # Panics
 ///
-/// When `dst` or `plane` is too short for the block, which Verus proves none of its callers' is, but
-/// it never sees this one's.
+/// When the block or its footprint falls outside the supplied slices, or a stride exceeds
+/// `u32::MAX`. The encoder and decoder call this from outside Verus.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
 	requires
 		plane.wf(),
 		block.wf(),
-		dst_stride >= block.w,
+		block.w <= dst_stride <= u32::MAX,
 		(block.h - 1) * dst_stride + block.w <= old(dst).len(),
 	ensures
 		final(dst).len() == old(dst).len(),
@@ -419,7 +411,7 @@ pub fn interpolate(
 		&& y0 >= -pad
 		&& x0 + w as i64 + 6 <= plane.width as i64 + pad
 		&& y0 + h as i64 + 6 <= plane.height as i64 + pad;
-	if inside {
+	let ok = if inside {
 		let ox = (x0 + pad) as usize;
 		let oy = (y0 + pad) as usize;
 		proof! {
@@ -442,26 +434,28 @@ pub fn interpolate(
 			w,
 			h,
 			plan,
-		);
+		)
 	} else {
-		outside(kernels, write, dst, dst_stride, plane, x0, y0, w, h, plan);
-	}
+		outside(kernels, write, dst, dst_stride, plane, x0, y0, w, h, plan)
+	};
+	assert!(ok, "a block outside its planes");
 	inside
 }
 
 /// Runs a plan's kernels over the footprint at (`x0`, `y0`), which leaves `plane`'s padding.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
 	requires
 		plane.wf(),
 		-0x4000_0000 <= x0 <= 0x4000_0000,
 		-0x4000_0000 <= y0 <= 0x4000_0000,
 		w == 4 || w == 8 || w == 16,
 		h == 4 || h == 8 || h == 16,
-		dst_stride >= w,
+		w <= dst_stride <= u32::MAX,
 		(h - 1) * dst_stride + w <= old(dst).len(),
 		plan.wf(),
 	ensures
+		ok,
 		final(dst).len() == old(dst).len(),
 ))]
 #[cold]
@@ -477,7 +471,7 @@ fn outside(
 	w: usize,
 	h: usize,
 	plan: Plan,
-) {
+) -> bool {
 	let mut scratch = [0u8; SCRATCH_STRIDE * SCRATCH_STRIDE];
 	emulate(&mut scratch, plane, x0, y0, w + 6, h + 6);
 	proof! {
@@ -487,7 +481,7 @@ fn outside(
 				w <= 16,
 		;
 	}
-	apply(kernels, write, dst, dst_stride, &scratch, 0, SCRATCH_STRIDE, w, h, plan);
+	apply(kernels, write, dst, dst_stride, &scratch, 0, SCRATCH_STRIDE, w, h, plan)
 }
 
 /// Splits a quarter-sample vector component into its integer part, floored, and its fraction.
@@ -577,16 +571,18 @@ fn plan(fx: u8, fy: u8) -> Plan {
 }
 
 /// Runs a plan's kernels over the `(w + 6)` by `(h + 6)` footprint at `origin` in `src`.
+/// Returns false before any kernel call if the block or footprint fails the runtime check.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
 	requires
-		w == 4 || w == 8 || w == 16,
-		h == 4 || h == 8 || h == 16,
-		dst_stride >= w,
-		(h - 1) * dst_stride + w <= old(dst).len(),
-		origin + (h + 5) * stride + w + 6 <= src.len(),
 		plan.wf(),
 	ensures
+		(w == 4 || w == 8 || w == 16)
+			&& 1 <= h <= 16
+			&& w <= dst_stride <= u32::MAX
+			&& stride <= u32::MAX
+			&& (h - 1) * dst_stride + w <= old(dst).len()
+			&& origin + (h + 5) * stride + w + 6 <= src.len() ==> ok,
 		final(dst).len() == old(dst).len(),
 ))]
 #[inline(always)]
@@ -605,8 +601,11 @@ fn apply(
 	w: usize,
 	h: usize,
 	plan: Plan,
-) {
-	check(dst.len(), dst_stride, src.len(), origin, stride, w, h);
+) -> bool {
+	// Derive the kernels' bounds solely from this check, even for callers outside Verus.
+	if !within(dst.len(), dst_stride, src.len(), origin, stride, [w, h], 6) {
+		return false;
+	}
 	let Plan {
 		first,
 		dx,
@@ -629,15 +628,15 @@ fn apply(
 	}
 	let at = origin + dy * stride + dx;
 	let Some(second) = second else {
-		// SAFETY: `check` covers the whole footprint, and Verus proves this step is within it.
+		// SAFETY: Verus proves this step stays within the checked footprint.
 		unsafe { filter(kernels, first, write, dst, dst_stride, src, at, stride, w, h) };
-		return;
+		return true;
 	};
 	let at2 = origin + dx2;
 	match write {
 		// The second kernel averages with the first's samples where they lie.
 		Write::Put => {
-			// SAFETY: `check` covers the whole footprint, and Verus proves both steps are within it.
+			// SAFETY: Verus proves both steps stay within the checked footprint.
 			unsafe {
 				filter(kernels, first, Write::Put, dst, dst_stride, src, at, stride, w, h);
 				filter(kernels, second, Write::Average, dst, dst_stride, src, at2, stride, w, h);
@@ -661,31 +660,25 @@ fn apply(
 			}
 		}
 	}
+	true
 }
 
-/// Panics where a block's samples or its footprint are not all there. Verus proves every call it sees
-/// meets [`interpolate`]'s precondition, but Rust erases that, so this one check a block guards the
-/// callers it never saw.
+/// Check a block and its source footprint, with `extra` more columns and rows for a single
+/// filter (5), a whole prediction (6), or a blend (0). No preconditions on the caller.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verifier::external_body)]
-#[cfg_attr(verus_keep_ghost, verus_spec(
-	requires
-		w == 4 || w == 8 || w == 16,
-		1 <= h <= 16,
-		dst_stride >= w,
-		(h - 1) * dst_stride + w <= dst_len,
-		origin + (h + 5) * stride + w + 6 <= src_len,
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+	ensures
+		ok <==> {
+			let w = block[0];
+			let h = block[1];
+			&&& w == 4 || w == 8 || w == 16
+			&&& 1 <= h <= 16
+			&&& w <= dst_stride <= u32::MAX
+			&&& src_stride <= u32::MAX
+			&&& (h - 1) * dst_stride + w <= dst_len
+			&&& origin + (h - 1 + extra) * src_stride + w + extra <= src_len
+		},
 ))]
-#[inline(always)]
-fn check(dst_len: usize, dst_stride: usize, src_len: usize, origin: usize, stride: usize, w: usize, h: usize) {
-	assert!(
-		within(dst_len, dst_stride, src_len, origin, stride, [w, h], [w + 6, h + 6]),
-		"a block outside its planes"
-	);
-}
-
-/// Whether `h` rows of `w` fit in `dst_len` samples, and a footprint of `fh` rows of `fw` from `origin`
-/// in `src_len`, for a block the kernels take.
 #[inline(always)]
 fn within(
 	dst_len: usize,
@@ -693,18 +686,27 @@ fn within(
 	src_len: usize,
 	origin: usize,
 	src_stride: usize,
-	[w, h]: [usize; 2],
-	[fw, fh]: [usize; 2],
+	block: [usize; 2],
+	extra: u8,
 ) -> bool {
-	// Up to 22 rows of these, past an offset inside a slice, are far from overflowing.
-	let strides = (dst_stride as u64 | src_stride as u64) >> 32 == 0;
-	matches!(w, 4 | 8 | 16)
-		&& (1..=16).contains(&h)
-		&& strides
-		&& dst_stride >= w
-		&& (h as u64 - 1) * dst_stride as u64 + w as u64 <= dst_len as u64
-		&& origin <= src_len
-		&& origin as u64 + (fh as u64 - 1) * src_stride as u64 + fw as u64 <= src_len as u64
+	let [w, h] = block;
+	if !matches!(w, 4 | 8 | 16) || !(1..=16).contains(&h) || dst_stride < w || origin > src_len {
+		return false;
+	}
+	if dst_stride > u32::MAX as usize || src_stride > u32::MAX as usize {
+		return false;
+	}
+	// The row spans fit in u64. Subtract the origin first, since it can be as large as usize::MAX.
+	proof! {
+		assert((h - 1) * dst_stride + w <= u64::MAX) by (nonlinear_arith)
+			requires 1 <= h <= 16, dst_stride <= u32::MAX, w <= 16;
+		assert((h - 1 + extra) * src_stride + w + extra <= u64::MAX) by (nonlinear_arith)
+			requires 1 <= h <= 16, src_stride <= u32::MAX, w <= 16, extra <= u8::MAX;
+	}
+	let rows = h as u64 - 1;
+	let extra = extra as u64;
+	rows * dst_stride as u64 + w as u64 <= dst_len as u64
+		&& (rows + extra) * src_stride as u64 + w as u64 + extra <= (src_len - origin) as u64
 }
 
 /// Copies the `w` by `h` footprint at (`x0`, `y0`), which may lie anywhere, into `scratch`
@@ -803,7 +805,7 @@ fn clamp_i64(i: i64, len: usize) -> usize {
 ))]
 #[inline(always)]
 unsafe fn blend(kernels: &Kernels, dst: &mut [u8], dst_stride: usize, b: &[u8], w: usize, h: usize) {
-	debug_assert!(within(dst.len(), dst_stride, b.len(), 0, 16, [w, h], [w, h]));
+	debug_assert!(within(dst.len(), dst_stride, b.len(), 0, 16, [w, h], 0));
 	// SAFETY: the precondition covers `h` rows of `w` in `dst` and `b`, all that copying's kernels
 	// touch, and `Kernels::new` fills the table only with kernels this CPU runs.
 	unsafe {
@@ -976,15 +978,7 @@ impl Kernels {
 		[w, h]: [usize; 2],
 	) {
 		assert!(
-			within(
-				dst.len(),
-				dst_stride,
-				src.len(),
-				origin,
-				src_stride,
-				[w, h],
-				[w + 5, h + 5]
-			),
+			within(dst.len(), dst_stride, src.len(), origin, src_stride, [w, h], 5),
 			"filter outside the kernels' contract"
 		);
 		// SAFETY: checked above.
@@ -995,7 +989,7 @@ impl Kernels {
 	#[cfg(any(test, fuzzing, feature = "internals"))]
 	pub fn blend(&self, dst: &mut [u8], dst_stride: usize, b: &[u8], [w, h]: [usize; 2]) {
 		assert!(
-			within(dst.len(), dst_stride, b.len(), 0, 16, [w, h], [w, h]),
+			within(dst.len(), dst_stride, b.len(), 0, 16, [w, h], 0),
 			"blend outside its contract"
 		);
 		// SAFETY: checked above.

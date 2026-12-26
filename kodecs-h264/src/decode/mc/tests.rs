@@ -1,6 +1,20 @@
 use super::*;
 
-/// Verus checks the contract only at this crate's calls: a call it never saw panics instead.
+/// Check the last byte of the footprint without allocating a plane as large as the address space.
+#[test]
+fn footprint_at_the_address_limit() {
+	let end = usize::MAX;
+	for extra in [0, 5, 6] {
+		let side = 16 + usize::from(extra);
+		let start = end - ((side - 1) * 32 + side);
+		assert!(within(256, 16, end, start, 32, [16, 16], extra));
+		assert!(!within(256, 16, end, start + 1, 32, [16, 16], extra));
+	}
+	assert!(!within(256, 16, end, 0, 32, [end, 16], 6));
+	assert!(!within(256, 16, end, 0, 32, [16, end], 6));
+}
+
+/// The direct kernel entry point used by tests checks its own arguments.
 #[test]
 #[should_panic(expected = "outside the kernels' contract")]
 fn filter_refuses_a_short_destination() {
