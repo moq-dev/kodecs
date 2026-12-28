@@ -147,6 +147,125 @@ fn raw_budget_counts_padding_and_excludes_delimiters() {
 }
 
 #[test]
+fn understated_levels_promote_without_rewriting_the_wire_level() {
+	use kodecs_h264::{Error, Level, Profile, Restriction, Sps, SpsBuilder, Vui};
+
+	let source = SpsBuilder::new(Profile::High, Level::L4)
+		.resolution(1920, 1088)
+		.build()
+		.unwrap();
+	let mut nal = Vec::new();
+	source.write(3, &mut nal).unwrap();
+	nal[7] = Level::L3_1.value();
+	let sps = Sps::parse(&nal[4..], nal.len()).unwrap();
+	assert_eq!(sps.level, Level::L3_1);
+	assert_eq!(sps.effective_level(), Ok(Level::L4));
+	assert_eq!(
+		sps.limits,
+		kodecs_h264::Limits::new(Profile::High, false, Level::L4).unwrap()
+	);
+	assert_eq!(sps.max_dpb_frames, 4);
+
+	assert_eq!(
+		SpsBuilder::new(Profile::Main, Level::L3).resolution(1920, 1080).build(),
+		Err(Error::Level)
+	);
+
+	let mut references = sps.clone();
+	references.level = Level::L3_1;
+	references.max_num_ref_frames = 5;
+	assert_eq!(references.effective_level(), Ok(Level::L5));
+
+	let mut buffering = sps.clone();
+	buffering.level = Level::L3_1;
+	buffering.vui = Some(Vui {
+		aspect_ratio: None,
+		overscan_appropriate: None,
+		video_signal: None,
+		chroma_loc: None,
+		timing: None,
+		nal_hrd: None,
+		vcl_hrd: None,
+		low_delay_hrd: false,
+		pic_struct_present: false,
+		restriction: Some(Restriction {
+			motion_vectors_over_pic_boundaries: true,
+			max_bytes_per_pic_denom: 0,
+			max_bits_per_mb_denom: 0,
+			log2_max_mv_length_horizontal: 0,
+			log2_max_mv_length_vertical: 0,
+			max_num_reorder_frames: 0,
+			max_dec_frame_buffering: 5,
+		}),
+	});
+	assert_eq!(buffering.effective_level(), Ok(Level::L5));
+
+	let mut zero = sps.clone();
+	zero.width_mbs = 0;
+	assert_eq!(zero.effective_level(), Err(Error::Range));
+	let mut too_wide = sps;
+	too_wide.width_mbs = 1056;
+	assert_eq!(too_wide.effective_level(), Err(Error::Level));
+}
+
+#[test]
+fn side_length_promotes_with_a_small_dpb() {
+	use kodecs_h264::{Level, Profile, SpsBuilder};
+
+	let mut sps = SpsBuilder::new(Profile::High, Level::L1_1)
+		.resolution(512, 16)
+		.build()
+		.unwrap();
+	sps.level = Level::L1;
+	assert_eq!(sps.max_num_ref_frames, 1);
+	assert_eq!(sps.effective_level(), Ok(Level::L1_1));
+}
+
+#[test]
+fn parsed_sps_refuses_resources_beyond_level_6_2() {
+	use kodecs_h264::{Error, Level, Profile, Sps, SpsBuilder};
+
+	fn parse(sps: Sps) -> Result<Sps, Error> {
+		let mut nal = Vec::new();
+		sps.write(3, &mut nal).unwrap();
+		Sps::parse(&nal[4..], nal.len())
+	}
+
+	let base = SpsBuilder::new(Profile::High, Level::L6_2)
+		.resolution(16, 16)
+		.build()
+		.unwrap();
+	let cases = [
+		("frame size", {
+			let mut sps = base.clone();
+			sps.width_mbs = 1055;
+			sps.height_mbs = 133;
+			sps
+		}),
+		("DPB product", {
+			let mut sps = base.clone();
+			sps.width_mbs = 256;
+			sps.height_mbs = 171;
+			sps.max_num_ref_frames = 16;
+			sps
+		}),
+		("side length", {
+			let mut sps = base.clone();
+			sps.width_mbs = 1056;
+			sps
+		}),
+		("reference count", {
+			let mut sps = base.clone();
+			sps.max_num_ref_frames = 17;
+			sps
+		}),
+	];
+	for (name, sps) in cases {
+		assert_eq!(parse(sps), Err(Error::Level), "{name}");
+	}
+}
+
+#[test]
 fn sps_sets_the_budget_for_both_transports() {
 	use kodecs_h264::{Error, Parser};
 	// High profile, level 1: MaxCPB 175 * cpbBrNalFactor 1500 / 8.

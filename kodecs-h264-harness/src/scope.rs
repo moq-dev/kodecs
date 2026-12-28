@@ -105,15 +105,11 @@ mod tests {
 			assert!(in_scope(&extended), "{what}");
 		}
 
-		// The parser takes these, but the decoder refuses them: MBAFF, High 10, and a frame over
-		// its level's side limit.
-		for name in [
-			"mbaff_64x64_8f.h264",
-			"high10_64x64_6f.h264",
-			"overlevel_512x16_4f.h264",
-		] {
+		// The parser takes these, but the decoder refuses them: MBAFF and High 10.
+		for name in ["mbaff_64x64_8f.h264", "high10_64x64_6f.h264"] {
 			assert!(!in_scope(&fixture(name)), "{name}");
 		}
+		assert!(in_scope(&fixture("overlevel_512x16_4f.h264")));
 	}
 
 	/// An SP or SI slice takes the stream out, though the parser takes its header.

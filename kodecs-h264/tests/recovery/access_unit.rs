@@ -466,21 +466,41 @@ fn unsupported_streams() {
 	let nals = super::split(&mbaff);
 	let units: Vec<_> = grouped(&nals).iter().map(|nals| annex_b(nals)).collect();
 	assert_eq!(fates(&units), [unsupported(Error::Unsupported); 8]);
-	// A frame larger than its level allows, 1920x1080 at level 3, whose SPS doesn't parse.
+	// A 1920x1080 SPS understated as level 3 promotes to level 4 and parses.
 	let mislabeled = SpsBuilder::new(Profile::Main, Level::L4).resolution(1920, 1080);
 	let mut sps = Vec::new();
 	mislabeled.build().unwrap().write(3, &mut sps).unwrap();
 	// Past the start code, NAL header, profile_idc, and constraint flags.
 	assert_eq!(std::mem::replace(&mut sps[7], Level::L3.value()), Level::L4.value());
+	let parsed = Sps::parse(&sps[4..], sps.len()).unwrap();
+	assert_eq!((parsed.level, parsed.effective_level()), (Level::L3, Ok(Level::L4)));
 	let [_, pps] = source.sets();
 	let unit = [sps, annex_b(&[&pps]), source.picture(I, 0)].concat();
 	assert_eq!(
 		source.after_idr(unit),
 		[
 			Fate::Out,
-			unsupported(Error::Level),
-			Fate::Lost(Error::Missing),
+			Fate::Lost(Error::Incomplete),
+			Fate::Lost(Error::Eof),
 			Fate::Out
+		]
+	);
+	// A parsed SPS whose frame size exceeds level 6.2 is a level error that recovers on the next IDR.
+	let mut invalid = source.sps.clone();
+	invalid.level = Level::L6_2;
+	invalid.width_mbs = 1055;
+	invalid.height_mbs = 133;
+	let mut overlevel = Vec::new();
+	invalid.write(3, &mut overlevel).unwrap();
+	let [_, pps] = source.sets();
+	let unit = [overlevel, annex_b(&[&pps]), source.picture(I, 0)].concat();
+	assert_eq!(
+		source.after_idr(unit),
+		[
+			Fate::Out,
+			Fate::Failed(decode::Error::Unsupported(Error::Level)),
+			Fate::Lost(Error::Missing),
+			Fate::Out,
 		]
 	);
 	// A level above the default maximum, which the stream may come back from.

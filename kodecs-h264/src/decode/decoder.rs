@@ -1105,7 +1105,10 @@ impl Decoder {
 				poc: building.poc as i32,
 				direct_spatial: header.direct_spatial_mv_pred,
 				direct_8x8: building.sps.direct_8x8_inference,
-				mv_range: slice::mv_range(building.sps.level),
+				// Motion-vector bounds follow the effective level. The scope and level
+				// checks reject malformed SPS values before a picture is opened, while
+				// retaining the wire-level fallback for hand-built test state.
+				mv_range: slice::mv_range(building.sps.effective_level().unwrap_or(building.sps.level)),
 				weighting,
 				last_qp_delta: 0,
 				mvd_ctx: [[[0; 2]; 16]; 2],
@@ -1381,39 +1384,16 @@ fn reorder(sps: &Sps, hint: Option<u8>) -> Option<usize> {
 
 /// Fails a sequence whose level is above `max`.
 fn check_level(sps: &Sps, max: Level) -> Result<(), Error> {
-	if level_order(sps) > order_of(max) {
+	if crate::syntax::level_order(sps.effective_level()?) > crate::syntax::level_order(max) {
 		return Err(Error::MaxLevel);
 	}
 	Ok(())
-}
-
-/// Where `level` falls among the levels, each `level_idc` doubled to leave level 1b, coded as 9,
-/// its place between 1 and 1.1 (Table A-1).
-fn order_of(level: Level) -> u16 {
-	match level.value() {
-		9 => 21,
-		value => 2 * u16::from(value),
-	}
 }
 
 /// The largest NAL unit budget for a configured level, using High's `cpbBrNalFactor` (A.3.1).
 /// A configured level Table A-1 lacks has no limit of its own, so it falls back to level 6.2's.
 fn max_nal_bytes_for_level(level: Level) -> usize {
 	Limits::new(Profile::High, false, level).map_or(MAX_NAL_BYTES, |limits| limits.max_nal_bytes)
-}
-
-/// Where the level whose limits the parser held `sps` to falls: level 1b however it is coded, and
-/// 6.2 for one Table A-1 lacks for the profile.
-fn level_order(sps: &Sps) -> u16 {
-	let constraint_set3 = sps.constraint_flags & 0x10 != 0;
-	if Limits::new(sps.profile, constraint_set3, sps.level).is_err() {
-		return order_of(Level::L6_2);
-	}
-	// constraint_set3_flag tells 1b from 1.1 outside the High profiles (A.3.1).
-	match (sps.profile, sps.level) {
-		(Profile::Baseline | Profile::Main | Profile::Extended, Level::L1_1) if constraint_set3 => order_of(Level::L1B),
-		(_, level) => order_of(level),
-	}
 }
 
 /// Whether a slice belongs to the picture being built: every field 7.4.1.2.4 says starts a new
@@ -1558,6 +1538,27 @@ mod tests {
 			Err(decode::Error::Unsupported(Error::MaxLevel))
 		);
 		assert_eq!(decoder.parser.max_nal_bytes(), max_nal_bytes_for_level(Level::L3_1));
+	}
+
+	#[test]
+	fn configured_level_rejects_an_understated_sps() {
+		let sps = SpsBuilder::new(Profile::High, Level::L4)
+			.resolution(1920, 1080)
+			.build()
+			.unwrap();
+		let mut nal = Vec::new();
+		sps.write(3, &mut nal).unwrap();
+		nal[7] = Level::L3_1.value();
+		let nal = &nal[4..];
+
+		let mut decoder = Decoder::with_config(Config {
+			reorder: None,
+			max_level: Level::L3_1,
+		});
+		assert_eq!(
+			decoder.unit(0).finish_with(nal),
+			Err(decode::Error::Unsupported(Error::MaxLevel))
+		);
 	}
 
 	/// A stream that says it never reorders, by `max_num_reorder_frames` (Main CABAC) or picture

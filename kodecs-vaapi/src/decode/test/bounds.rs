@@ -52,6 +52,19 @@ fn rejects_driver_picture_dimensions() {
 }
 
 #[test]
+fn h264_bounds_reject_promoted_level() {
+	use crate::decode::Bounds;
+	use kodecs_h264::Level;
+
+	let bounds = Bounds {
+		level: Some(Level::L4.value()),
+		..Bounds::default()
+	};
+	assert!(bounds.check_h264((3840, 2160), Level::L4).is_ok());
+	assert!(bounds.check_h264((3840, 2160), Level::L5_1).is_err());
+}
+
+#[test]
 fn driver_resolution_rejection_preserves_the_status_as_a_limit() {
 	use crate::decode::{DecodeError, DecodeErrorKind};
 	let status = crate::VaError::status(crate::bindings::VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);

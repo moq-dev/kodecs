@@ -71,6 +71,7 @@ pub struct Config {
 	/// Maximum coded dimensions, including any padding outside the visible crop.
 	pub max_size: Option<(u32, u32)>,
 	/// Maximum SPS level_idc (H.264) or general_level_idc (H.265), in bitstream units.
+	/// For H.264 this bounds the effective level after understated-level promotion.
 	/// For instance, 51 and 153 respectively denote level 5.1.
 	pub max_level: Option<u8>,
 	/// Stop admitting input once this many pictures await receipt (1 by default, at most 8).
@@ -128,6 +129,34 @@ impl Bounds {
 			}
 		}
 		Ok(())
+	}
+
+	fn check_h264(&self, coded: (u32, u32), level: Level) -> anyhow::Result<()> {
+		if let Some((w, h)) = self.size {
+			if coded.0 > w || coded.1 > h {
+				return Err(anyhow!(DecodeErrorKind::Limit)
+					.context(format!("coded picture {}x{} exceeds {w}x{h}", coded.0, coded.1)));
+			}
+		}
+		if let Some(max) = self.level {
+			let max = Level::new(max);
+			if h264_level_order(level) > h264_level_order(max) {
+				return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
+					"level_idc {} exceeds {}",
+					level.value(),
+					max.value()
+				)));
+			}
+		}
+		Ok(())
+	}
+}
+
+/// H.264 level 1b is ordered between levels 1 and 1.1 (Table A-1).
+fn h264_level_order(level: Level) -> u16 {
+	match Level::new(level.value()) {
+		Level::L1B => 21,
+		level => 2 * u16::from(level.value()),
 	}
 }
 
@@ -797,7 +826,8 @@ impl H264 {
 		let admitted = h264_format(sps).and_then(|format| {
 			if new_sps {
 				check_scope(sps)?;
-				self.bounds.check(format.coded, sps.level.value())?;
+				let effective = sps.effective_level().map_err(|error| anyhow!(error))?;
+				self.bounds.check_h264(format.coded, effective)?;
 			}
 			Ok(format)
 		});
@@ -2090,6 +2120,9 @@ fn build_pic_param(
 		bits.set_mb_adaptive_frame_field_flag(0);
 		bits.set_direct_8x8_inference_flag(sps.direct_8x8_inference as u32);
 		// H.264 A.3.3.2.
+		// This flag describes the encoder's wire-level choice for the A.3.3.2
+		// sub-8x8 bi-prediction restriction. Keep the signalled level here even
+		// when resource admission promotes an understated SPS.
 		bits.set_MinLumaBiPredSize8x8((sps.level.value() >= 31) as u32);
 		bits.set_log2_max_frame_num_minus4(u32::from(sps.log2_max_frame_num - 4));
 		bits.set_pic_order_cnt_type(pic_order_cnt_type);

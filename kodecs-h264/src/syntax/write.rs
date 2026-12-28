@@ -7,7 +7,7 @@ use super::nal::{NaluHeader, NaluType};
 use super::pps::Pps;
 use super::scaling::Matrix;
 use super::slice::{Marking, Mmco, Modification, SliceHeader, SliceType, Weight, WeightTable};
-use super::sps::{Crop, Hrd, Level, Limits, PicOrderCnt, Profile, Sps, Vui, chroma_format_present};
+use super::sps::{Crop, Hrd, Level, Limits, PicOrderCnt, Profile, Sps, Vui, chroma_format_present, level_order};
 
 /// The start code every written NAL unit begins with.
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
@@ -756,7 +756,17 @@ impl SpsBuilder {
 			top: 0,
 			bottom,
 		});
-		Sps::from_rbsp(&sps_rbsp(&self.sps)?)
+		let built = Sps::from_rbsp(&sps_rbsp(&self.sps)?)?;
+		// A writer's requested level is a promise about the stream it emits. Parsing
+		// promotes an understated level, so reject a request that cannot cover the
+		// resulting picture instead of silently changing the wire-level contract.
+		let requested = Level::new(self.sps.level.value());
+		if Limits::new(self.sps.profile, self.sps.constraint_flags & 0x10 != 0, requested).is_ok()
+			&& level_order(built.effective_level()?) > level_order(requested)
+		{
+			return Err(Error::Level);
+		}
+		Ok(built)
 	}
 }
 

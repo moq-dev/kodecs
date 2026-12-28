@@ -236,6 +236,251 @@ impl Level {
 	}
 }
 
+/// Table A-1 in ascending level order. Level 1b is between levels 1 and 1.1.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const TABLE_LEVELS: [Level; 20] = [
+	Level::L1,
+	Level::L1B,
+	Level::L1_1,
+	Level::L1_2,
+	Level::L1_3,
+	Level::L2,
+	Level::L2_1,
+	Level::L2_2,
+	Level::L3,
+	Level::L3_1,
+	Level::L3_2,
+	Level::L4,
+	Level::L4_1,
+	Level::L4_2,
+	Level::L5,
+	Level::L5_1,
+	Level::L5_2,
+	Level::L6,
+	Level::L6_1,
+	Level::L6_2,
+];
+
+/// Where a level falls in Table A-1, preserving level 1b's place between 1 and 1.1.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) fn level_order(level: Level) -> u16 {
+	match Level::new(level.value()) {
+		Level::L1B => 21,
+		level => 2 * u16::from(level.value()),
+	}
+}
+
+/// The limits represented by a candidate in the ordered Table A-1 list.
+///
+/// Baseline, Main, and Extended signal level 1b as level 1.1 with
+/// `constraint_set3_flag`. Keep returning the semantic level 1b while using
+/// level 1.1 as the `Limits::new` input for those profiles.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res matches Ok((_, limits)) ==> limits.wf(),))]
+fn candidate_limits(profile: Profile, constraint_set3: bool, candidate: Level) -> Result<(Level, Limits), Error> {
+	let candidate = Level::new(candidate.value());
+	let limits = Limits::new(profile, constraint_set3, candidate)?;
+	let effective = if matches!(profile, Profile::Baseline | Profile::Main | Profile::Extended)
+		&& constraint_set3
+		&& candidate == Level::L1_1
+	{
+		Level::L1B
+	} else {
+		candidate
+	};
+	Ok((effective, limits))
+}
+
+/// Returns the limits corresponding to an effective level, including the
+/// alternate level 1b spelling used by Baseline, Main, and Extended.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res matches Ok(limits) ==> limits.wf(),))]
+fn limits_for_effective(profile: Profile, constraint_set3: bool, level: Level) -> Result<Limits, Error> {
+	let level = Level::new(level.value());
+	let table_level = if matches!(profile, Profile::Baseline | Profile::Main | Profile::Extended)
+		&& constraint_set3
+		&& level == Level::L1B
+	{
+		Level::L1_1
+	} else {
+		level
+	};
+	Limits::new(profile, constraint_set3, table_level)
+}
+
+/// Finds the smallest Table A-1 level at or above `stated` that fits the
+/// picture and its declared DPB. Unknown levels are admitted only at level 6.2
+/// and are returned as level 6.2 so callers can apply their own level bound.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+	requires
+		1 <= width_mbs && width_mbs <= 1055,
+		1 <= height_mbs && height_mbs <= 1055,
+		max_num_ref_frames <= 16,
+	ensures
+	res matches Ok((_, limits, max_dpb_frames)) ==> {
+		&&& limits.wf()
+		&&& 1 <= max_dpb_frames <= 16
+		&&& width_mbs * height_mbs <= limits.max_fs
+		&&& max_dpb_frames as u32 * (width_mbs * height_mbs) <= limits.max_dpb_mbs
+		&&& max_num_ref_frames <= 16
+	},))]
+fn promoted_level(
+	profile: Profile,
+	constraint_set3: bool,
+	stated: Level,
+	width_mbs: u32,
+	height_mbs: u32,
+	max_num_ref_frames: u32,
+	max_dec_frame_buffering: Option<u32>,
+) -> Result<(Level, Limits, u8), Error> {
+	debug_assert!((1..=1055).contains(&width_mbs));
+	debug_assert!((1..=1055).contains(&height_mbs));
+	debug_assert!(max_num_ref_frames <= 16);
+	let required_dpb = max_num_ref_frames.max(max_dec_frame_buffering.unwrap_or(0)).max(1);
+	let stated = Level::new(stated.value());
+	let stated_order = match Limits::new(profile, constraint_set3, stated) {
+		Ok(_) => level_order(stated),
+		// Keep the parser's historical level-6.2 resource fallback for a wire
+		// value that this profile does not name. `check_decoder_scope` still
+		// rejects that wire value with `Error::Range`.
+		Err(_) => level_order(Level::L6_2),
+	};
+	proof! {
+		assert(width_mbs * height_mbs <= 1055 * 1055 && width_mbs * height_mbs >= 1)
+			by (nonlinear_arith)
+			requires
+				1 <= width_mbs <= 1055,
+				1 <= height_mbs <= 1055,
+		;
+		assert(width_mbs * width_mbs <= 1055 * 1055)
+			by (nonlinear_arith)
+			requires width_mbs <= 1055;
+		assert(height_mbs * height_mbs <= 1055 * 1055)
+			by (nonlinear_arith)
+			requires height_mbs <= 1055;
+	}
+	let fs = width_mbs * height_mbs;
+	let width_sq = width_mbs * width_mbs;
+	let height_sq = height_mbs * height_mbs;
+	proof! {
+		assert(fs > 0) by (nonlinear_arith)
+			requires
+				fs == width_mbs * height_mbs,
+				width_mbs >= 1,
+				height_mbs >= 1,
+		;
+	}
+	let mut i: usize = 0;
+	#[cfg_attr(verus_keep_ghost, verus_spec(
+		invariant
+			i <= TABLE_LEVELS.len(),
+			fs == width_mbs * height_mbs,
+			fs > 0,
+				max_num_ref_frames <= 16,
+		decreases TABLE_LEVELS.len() - i,
+	))]
+	while i < TABLE_LEVELS.len() {
+		let candidate = TABLE_LEVELS[i];
+		if level_order(candidate) < stated_order {
+			i += 1;
+			continue;
+		}
+		let Ok((effective, limits)) = candidate_limits(profile, constraint_set3, candidate) else {
+			i += 1;
+			continue;
+		};
+		let by_level = limits.max_dpb_mbs / fs;
+		if fs <= limits.max_fs && width_sq <= 8 * limits.max_fs && height_sq <= 8 * limits.max_fs {
+			if by_level < 16 {
+				proof! {
+					assert(limits.max_fs <= limits.max_dpb_mbs) by (nonlinear_arith)
+						requires limits.wf();
+					assert(by_level >= 1) by (nonlinear_arith)
+						requires
+							fs > 0,
+							fs <= limits.max_fs,
+							limits.max_fs <= limits.max_dpb_mbs,
+							by_level == limits.max_dpb_mbs / fs,
+					;
+				}
+				if required_dpb <= by_level {
+					let max_dpb_frames = by_level as u8;
+					proof! {
+						assert(1 <= by_level <= 16) by (nonlinear_arith)
+							requires by_level < 16, by_level >= 1;
+						assert(max_dpb_frames as u32 == by_level) by (nonlinear_arith)
+							requires max_dpb_frames == by_level as u8, 0 <= by_level <= 255;
+						assert(by_level * fs <= limits.max_dpb_mbs) by (nonlinear_arith)
+							requires
+								fs > 0,
+								by_level == limits.max_dpb_mbs / fs,
+						;
+						assert(width_mbs * height_mbs <= limits.max_fs) by (nonlinear_arith)
+							requires
+								fs == width_mbs * height_mbs,
+								fs <= limits.max_fs,
+						;
+						assert(by_level * (width_mbs * height_mbs) <= limits.max_dpb_mbs)
+							by (nonlinear_arith)
+							requires
+								fs == width_mbs * height_mbs,
+								by_level * fs <= limits.max_dpb_mbs,
+						;
+						assert(1 <= max_dpb_frames <= 16) by (nonlinear_arith)
+							requires 1 <= by_level <= 16, max_dpb_frames as u32 == by_level;
+						assert(limits.wf());
+						assert(max_num_ref_frames <= 16);
+						assert(max_dpb_frames as u32 * fs <= limits.max_dpb_mbs) by (nonlinear_arith)
+						requires
+							by_level * fs <= limits.max_dpb_mbs,
+							max_dpb_frames as u32 == by_level,
+					;
+					}
+					let result = Ok((effective, limits, max_dpb_frames));
+					proof! {
+						assert(result matches Ok((_, result_limits, _)) ==> width_mbs * height_mbs <= result_limits.max_fs);
+					}
+					return result;
+				}
+			} else if required_dpb <= 16 {
+				let max_dpb_frames: u8 = 16;
+				proof! {
+					assert(by_level * fs <= limits.max_dpb_mbs) by (nonlinear_arith)
+						requires
+							fs > 0,
+							by_level == limits.max_dpb_mbs / fs,
+					;
+					assert(16 * fs <= limits.max_dpb_mbs) by (nonlinear_arith)
+						requires by_level >= 16, by_level * fs <= limits.max_dpb_mbs;
+					assert(width_mbs * height_mbs <= limits.max_fs) by (nonlinear_arith)
+						requires
+							fs == width_mbs * height_mbs,
+							fs <= limits.max_fs,
+					;
+					assert(16 * (width_mbs * height_mbs) <= limits.max_dpb_mbs)
+						by (nonlinear_arith)
+						requires
+							fs == width_mbs * height_mbs,
+							16 * fs <= limits.max_dpb_mbs,
+					;
+					assert(1 <= 16 <= 16);
+					assert(limits.wf());
+					assert(max_num_ref_frames <= 16);
+					assert(16 * fs <= limits.max_dpb_mbs);
+				}
+				let result = Ok((effective, limits, max_dpb_frames));
+				proof! {
+					assert(result matches Ok((_, result_limits, _)) ==> width_mbs * height_mbs <= result_limits.max_fs);
+				}
+				return result;
+			}
+		}
+		i += 1;
+	}
+	Err(Error::Level)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Limits {
 	/// The limits of `level`, which for [`Level::L1_1`] depends on the profile (level 1b, A.3.1).
@@ -754,7 +999,7 @@ pub struct Sps {
 	pub constraint_flags: u8,
 	/// `level_idc`.
 	pub level: Level,
-	/// The level's limits, or level 6.2's when Table A-1 has no such level for the profile.
+	/// The promoted effective level's limits. The wire [`Self::level`] is kept separately.
 	pub limits: Limits,
 	/// `seq_parameter_set_id`, up to 31.
 	pub id: u8,
@@ -816,7 +1061,7 @@ impl Sps {
 		&&& !self.frame_mbs_only ==> self.height_mbs % 2 == 0
 		&&& fs <= self.limits.max_fs
 		&&& 1 <= self.max_dpb_frames <= 16
-		&&& self.max_dpb_frames * fs <= self.limits.max_dpb_mbs
+		&&& self.max_dpb_frames as u32 * fs <= self.limits.max_dpb_mbs
 		&&& self.max_num_ref_frames <= 16
 		&&& self.scaling matches Some(m) ==> m.fits(self.chroma_format_idc == 3)
 		&&& self.vui matches Some(v) ==> v.wf()
@@ -836,7 +1081,7 @@ impl Sps {
 		requires
 			self.wf(),
 		ensures
-			self.max_dpb_frames * self.frame_mbs() <= MAX_DPB_MBS,
+			self.max_dpb_frames as u32 * self.frame_mbs() <= MAX_DPB_MBS,
 			self.frame_mbs() <= MAX_FS,
 			self.width_mbs <= 1055,
 			self.height_mbs <= 1055,
@@ -858,19 +1103,17 @@ impl Sps {
 		Self::from_rbsp(&rbsp)
 	}
 
-	/// Parses an SPS RBSP, refusing a frame larger than its level allows, or than level 6.2 allows
-	/// when Table A-1 has no such level for the profile.
+	/// Parses an SPS RBSP, promoting an understated wire level to the smallest
+	/// Table A-1 level that fits the picture and its DPB. An unknown wire level
+	/// uses level 6.2's limits and is still rejected by decoder-scope admission.
 	#[cfg_attr(verus_keep_ghost, verus_spec(res =>
 		ensures
 			res matches Ok(sps) ==> sps.wf(),
 	))]
+	#[expect(clippy::single_match, reason = "the nested match keeps Verus's postcondition facts")]
 	pub(super) fn from_rbsp(rbsp: &[u8]) -> Result<Sps, Error> {
 		let mut reader = BitReader::rbsp(rbsp)?;
 		let (profile, constraint_flags, level) = profile_level(&mut reader)?;
-		let limits = match Limits::new(profile, constraint_flags & 0x10 != 0, level) {
-			Ok(limits) => limits,
-			Err(_) => Limits::new(profile, false, Level::L6_2)?,
-		};
 		let p = Prefix::parse(&mut reader, profile)?;
 		let width_mbs = p.width_mbs;
 		let height_mbs = p.height_mbs;
@@ -882,41 +1125,40 @@ impl Sps {
 					1 <= height_mbs <= 1055,
 			;
 		}
-		let fs = width_mbs * height_mbs;
-		// The frame fits its level, and the references fit any level's DPB, 16 frames at most (A.3.1).
-		if fs > limits.max_fs || p.max_num_ref_frames > 16 {
-			return Err(Error::Level);
-		}
-		// MaxDpbFrames = Min(MaxDpbMbs / (PicWidthInMbs * FrameHeightInMbs), 16) (A.3.1).
-		let by_level = limits.max_dpb_mbs / fs;
-		let max_dpb_frames = if by_level < 16 { by_level } else { 16 };
-		proof! {
-			assert(max_dpb_frames * fs <= limits.max_dpb_mbs) by (nonlinear_arith)
-				requires
-					fs > 0,
-					by_level == limits.max_dpb_mbs / fs,
-					max_dpb_frames <= by_level,
-			;
-			assert(by_level >= 1) by (nonlinear_arith)
-				requires
-					fs > 0,
-					fs <= limits.max_fs,
-					limits.max_fs <= limits.max_dpb_mbs,
-					by_level == limits.max_dpb_mbs / fs,
-			;
-		}
 		let present = reader.flag()?;
 		let vui = Vui::optional(&mut reader, present)?;
-		if let Some(v) = &vui {
-			match v.restriction {
-				// The buffer holds the references (E.2.1); the decoder checks it against the level.
-				Some(b) if (b.max_dec_frame_buffering as u32) < p.max_num_ref_frames => {
+		let max_dec_frame_buffering = vui
+			.as_ref()
+			.and_then(|v| v.restriction.as_ref())
+			.map(|b| u32::from(b.max_dec_frame_buffering));
+		if p.max_num_ref_frames > 16 {
+			return Err(Error::Level);
+		}
+		match &vui {
+			Some(v) => match &v.restriction {
+				Some(b)
+					if b.max_dec_frame_buffering as u32 > 16
+						|| (b.max_dec_frame_buffering as u32) < p.max_num_ref_frames =>
+				{
 					return Err(Error::Level);
 				}
 				_ => {}
-			}
+			},
+			None => {}
 		}
-		Ok(Self {
+		proof! {
+			assert(vui matches Some(v) ==> v.restriction matches Some(b) ==> p.max_num_ref_frames <= b.max_dec_frame_buffering <= 16);
+		}
+		let (_, limits, max_dpb_frames) = promoted_level(
+			profile,
+			constraint_flags & 0x10 != 0,
+			level,
+			width_mbs,
+			height_mbs,
+			p.max_num_ref_frames,
+			max_dec_frame_buffering,
+		)?;
+		let sps = Self {
 			profile,
 			constraint_flags,
 			level,
@@ -939,8 +1181,12 @@ impl Sps {
 			direct_8x8_inference: p.direct_8x8_inference,
 			crop: p.crop,
 			vui,
-			max_dpb_frames: max_dpb_frames as u8,
-		})
+			max_dpb_frames,
+		};
+		proof! {
+			assert(sps.wf());
+		}
+		Ok(sps)
 	}
 
 	/// `ChromaArrayType`: `chroma_format_idc`, or 0 for separate colour planes (7.4.2.1.1).
@@ -952,11 +1198,46 @@ impl Sps {
 		}
 	}
 
+	/// The smallest Table A-1 level that fits this SPS's picture and declared DPB.
+	///
+	/// The wire [`Sps::level`] remains unchanged for serialization and diagnostics.
+	/// An unknown wire level is treated as level 6.2 when the stream fits that
+	/// level. Zero-sized hand-built SPS values return [`Error::Range`].
+	#[expect(clippy::collapsible_if, reason = "Verus does not support let chains")]
+	pub fn effective_level(&self) -> Result<Level, Error> {
+		let max_dec_frame_buffering = self
+			.vui
+			.as_ref()
+			.and_then(|v| v.restriction.as_ref())
+			.map(|b| u32::from(b.max_dec_frame_buffering));
+		if self.width_mbs == 0 || self.height_mbs == 0 {
+			return Err(Error::Range);
+		}
+		if self.width_mbs > 1055 || self.height_mbs > 1055 || self.max_num_ref_frames > 16 {
+			return Err(Error::Level);
+		}
+		if let Some(buffering) = max_dec_frame_buffering {
+			if buffering > 16 || buffering < u32::from(self.max_num_ref_frames) {
+				return Err(Error::Level);
+			}
+		}
+		promoted_level(
+			self.profile,
+			self.constraint_flags & 0x10 != 0,
+			self.level,
+			self.width_mbs,
+			self.height_mbs,
+			u32::from(self.max_num_ref_frames),
+			max_dec_frame_buffering,
+		)
+		.map(|(level, _, _)| level)
+	}
+
 	/// Checks that kodecs-h264's decoder scope covers this sequence: progressive 8-bit 4:2:0
 	/// without transform bypass, within the limits of a level Table A-1 has. The parser takes
 	/// more, so a decoder calls this before decoding a sequence. Returns `Unsupported` outside
-	/// that scope, `Range` for a level Table A-1 lacks for the profile, such as `level_idc` 9
-	/// outside the High profiles, and `Level` over the level's limits.
+	/// that scope, `Range` for a wire level Table A-1 lacks for the profile, such as `level_idc` 9
+	/// outside the High profiles, and `Level` over the effective level's limits.
 	#[cfg_attr(verus_keep_ghost, verus_spec(requires self.wf(),))]
 	pub fn check_decoder_scope(&self) -> Result<(), Error> {
 		if !self.frame_mbs_only
@@ -967,16 +1248,19 @@ impl Sps {
 		{
 			return Err(Error::Unsupported);
 		}
-		let limits = Limits::new(self.profile, self.constraint_flags & 0x10 != 0, self.level)?;
-		// PicWidthInMbs and FrameHeightInMbs are each at most Sqrt(MaxFS * 8) (A.3.1), and the
-		// references and the declared buffering fit the level's DPB (E.2.1).
-		let buffering = match &self.vui {
-			Some(Vui {
-				restriction: Some(b), ..
-			}) => b.max_dec_frame_buffering,
-			_ => 0,
-		};
+		// Keep unknown wire levels a scope error even though `effective_level` can
+		// safely use level 6.2 to bound their resources.
+		Limits::new(self.profile, self.constraint_flags & 0x10 != 0, self.level)?;
+		let effective = self.effective_level()?;
+		let limits = limits_for_effective(self.profile, self.constraint_flags & 0x10 != 0, effective)?;
+		// PicWidthInMbs and FrameHeightInMbs are each at most Sqrt(MaxFS * 8) (A.3.1).
 		let (width, height) = (self.width_mbs, self.height_mbs);
+		proof! {
+			assert(width >= 1);
+			assert(height >= 1);
+			assert(width <= 1055);
+			assert(height <= 1055);
+		}
 		proof! {
 			assert(width * width <= 1055 * 1055 && height * height <= 1055 * 1055) by (nonlinear_arith)
 				requires
@@ -984,10 +1268,8 @@ impl Sps {
 					height <= 1055,
 			;
 		}
-		if width * width > 8 * limits.max_fs
-			|| height * height > 8 * limits.max_fs
-			|| self.max_num_ref_frames > self.max_dpb_frames
-			|| buffering > self.max_dpb_frames
+		if u64::from(width) * u64::from(width) > 8 * u64::from(limits.max_fs)
+			|| u64::from(height) * u64::from(height) > 8 * u64::from(limits.max_fs)
 		{
 			return Err(Error::Level);
 		}

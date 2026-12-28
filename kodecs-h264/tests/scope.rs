@@ -170,7 +170,7 @@ fn sequences_and_decoder_scope() {
 			(8, 8),
 			true,
 			false,
-			Err(Error::Level),
+			Ok(()),
 		),
 	];
 	for (name, profile, chroma, depth, frame_mbs_only, mbaff, scope) in cases {
@@ -195,17 +195,71 @@ fn sequences_and_decoder_scope() {
 	let bottom = parsed.iter().filter(|(h, ..)| h.bottom_field).count();
 	assert_eq!((parsed.len(), fields, bottom), (174, 96, 48));
 
-	// x264 writes level 1 for 512x16 with 16 references: 32 macroblocks wide, past
-	// Sqrt(8 * MaxFS) = 28, and a DPB of 12 frames.
+	// x264 writes level 1 for 512x16 with 16 references. The width is past
+	// Sqrt(8 * MaxFS) for level 1, so the effective level promotes to 1.1.
 	let (_, sps, _) = &slices("overlevel_512x16_4f.h264")[0];
 	assert_eq!(
-		(sps.level, sps.width_mbs, sps.max_num_ref_frames, sps.max_dpb_frames),
-		(Level::L1, 32, 16, 12)
+		(
+			sps.level,
+			sps.effective_level(),
+			sps.width_mbs,
+			sps.max_num_ref_frames,
+			sps.max_dpb_frames
+		),
+		(Level::L1, Ok(Level::L1_1), 32, 16, 16)
 	);
-
 	// Lossless 4:4:4 bypasses the transform at QP'Y 0.
 	let (_, sps, _) = &slices("high444_lossless_64x64_2f.h264")[0];
 	assert!(sps.transform_bypass);
+}
+
+#[cfg(feature = "decode")]
+#[test]
+fn promoted_fixture_decodes() {
+	assert_eq!(decode_fixture(&fixture("overlevel_512x16_4f.h264")).len(), 4);
+}
+
+#[cfg(feature = "decode")]
+#[test]
+fn promoted_fixture_matches_the_correct_level_bit_for_bit() {
+	let understated = fixture("overlevel_512x16_4f.h264");
+	let mut labelled = understated.clone();
+	let start = labelled
+		.windows(5)
+		.position(|nal| nal == [0, 0, 0, 1, 0x67])
+		.expect("fixture SPS");
+	labelled[start + 7] = Level::L1_1.value();
+	assert_eq!(decode_fixture(&understated), decode_fixture(&labelled));
+}
+
+#[cfg(feature = "decode")]
+fn decode_fixture(data: &[u8]) -> Vec<Vec<u8>> {
+	use kodecs_h264::{Decoder, Yuv420, split_annex_b};
+	fn samples(Yuv420 { y, cb, cr }: Yuv420) -> Vec<u8> {
+		let rows = |plane: kodecs_h264::PlaneRef| {
+			plane
+				.data
+				.chunks(plane.stride)
+				.flat_map(|row| row[..plane.width].to_vec())
+				.collect::<Vec<_>>()
+		};
+		[y, cb, cr].map(rows).concat()
+	}
+
+	let mut stream = data;
+	let mut decoder = Decoder::new();
+	let mut pictures = Vec::new();
+	while let Some(nal) = split_annex_b(&mut stream, data.len()).unwrap() {
+		decoder.unit(0).finish_with(nal).unwrap();
+		while let Some(picture) = decoder.next_picture() {
+			pictures.push(samples(picture.planes()));
+		}
+	}
+	let _ = decoder.flush();
+	while let Some(picture) = decoder.next_picture() {
+		pictures.push(samples(picture.planes()));
+	}
+	pictures
 }
 
 /// 4:4:4 brings six 8x8 scaling lists, and the chroma ones fall back to the list of their

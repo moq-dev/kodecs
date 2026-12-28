@@ -9,7 +9,7 @@ use kodecs_h264_reference::fuzz::{decode, differential};
 
 /// The streams in `tests/data` that kodecs-h264's parser tests take beyond the decoder's scope,
 /// on which the target only runs the candidate. The rest must be in scope, so it compares them.
-const OUT_OF_SCOPE: [&str; 8] = [
+const OUT_OF_SCOPE: [&str; 7] = [
 	"gray_64x64_4f.h264",
 	"high10_64x64_6f.h264",
 	"high422_interlaced_64x64_6f.h264",
@@ -17,7 +17,6 @@ const OUT_OF_SCOPE: [&str; 8] = [
 	"high444_lossless_64x64_2f.h264",
 	"kyrion_1080i_headers.h264",
 	"mbaff_64x64_8f.h264",
-	"overlevel_512x16_4f.h264",
 ];
 
 #[test]
