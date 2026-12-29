@@ -88,9 +88,15 @@ Tests cover the translation, `rustc` output, Rust wrappers, helper parity, and b
 The crates.io archive includes the generated Rust and builds with Cargo alone. A Git checkout
 uses the [workspace Rattle toolchain](https://github.com/moq-dev/kodecs/blob/main/AGENTS.md#rattle).
 
+Codec state is initialized in fallible heap storage. `specs/Allows.antt` keeps allocation
+allowances at those constructors and their drops, while the Rattle encode, decode, concealment,
+reset, and DSP paths are certified `no_more`. The Rust `i16` encode wrapper may grow its reused
+conversion buffer when a larger frame is first supplied.
+
 The pitch correlations, CELT pulse search, tonality network and SILK delayed-decision
-quantizer use explicit SIMD lanes. On x86-64 the generated code selects AVX2 at runtime
-when available. Other CPUs use their target's baseline instruction set. Independent lags
+quantizer use explicit SIMD lanes. The generated code uses each target's baseline
+instruction set. Per-function AVX2 dispatch will be revisited with snek-v0.3.0.
+Independent lags
 and outputs keep each sum in scalar order, and the pulse search resolves ties in bin order
 to preserve bit-exact agreement with scalar libopus.
 

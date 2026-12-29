@@ -15,6 +15,8 @@ pub mod repacketizer;
 pub mod stream;
 pub mod weights;
 
+use std::ops::{Deref, DerefMut};
+
 use crate::celt::tables::WINDOW;
 use crate::config::{Mode, SampleRate};
 use crate::float::Sample;
@@ -59,4 +61,34 @@ pub fn was(previous: Option<Mode>, mode: Mode) -> bool {
 pub fn fade_weight(i: usize, step: usize) -> Sample {
     let window = WINDOW[i.saturating_mul(step).min(119)];
     window * window
+}
+
+/// A single heap-backed codec component. Vec's slice borrows have an explicit
+/// no-effects contract, unlike generic Box dereferences on the pinned Rattle
+/// (tracked by https://github.com/kixel-ai/rattle/issues/144).
+#[derive(Drop)]
+struct State<T> {
+    value: Vec<T>,
+    ghost one: { length value ≡ 1 },
+}
+
+fn state<T: Drop>(value: T) -> Option<State<T>> {
+    let mut storage = Vec::new();
+    storage.try_reserve_exact(1).ok()?;
+    storage.try_push(value).ok()?;
+    Some(State { value: storage })
+}
+
+impl<T> Deref for State<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value[0]
+    }
+}
+
+impl<T> DerefMut for State<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value[0]
+    }
 }

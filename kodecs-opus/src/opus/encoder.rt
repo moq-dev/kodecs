@@ -5,7 +5,7 @@
 //! Only what its settings reach: variable bitrate with optional in-band FEC, without forced modes, bandwidths, or
 //! channels, surround masking, or DRED. Durations are in ticks of 2.5 ms.
 
-use std::alloc::Global;
+use super::{State, state};
 use std::num::Wrapping;
 
 use super::analysis::{Info, NO_INFO, Tonality, is_silence, tonality};
@@ -169,15 +169,15 @@ pub struct OpusEncoder {
     /// The tonality analysis's percent chance of speech, kept over silence.
     voice_ratio: Option<i32>,
     silk_mode: SilkEncoderControl,
-    analysis: Box<Tonality>,
-    silk: Box<SilkEncoder>,
-    celt: Box<CeltEncoder>,
+    analysis: State<Tonality>,
+    silk: State<SilkEncoder>,
+    celt: State<CeltEncoder>,
     /// Whether CELT codes without prediction from earlier frames.
     independent: bool,
     /// The input's last 10 ms, interleaved.
-    delay_buffer: Box<[Sample; MAX_DELAY]>,
+    delay_buffer: State<[Sample; MAX_DELAY]>,
     /// What each frame codes: delayed and filtered input.
-    pcm_buf: Box<[Sample; MAX_FRAME_BUF]>,
+    pcm_buf: State<[Sample; MAX_FRAME_BUF]>,
     state: History,
     ghost percent: { loss ≤ 100 },
 }
@@ -224,12 +224,12 @@ pub fn opus_encoder(rate: SampleRate, stereo: bool, application: OpusApplication
             signal_type: SignalType::Inactive,
             offset: 0,
         },
-        analysis: Box::try_new_in(tonality(rate), Global).ok()?,
-        silk: Box::try_new_in(silk_encoder(), Global).ok()?,
-        celt: Box::try_new_in(celt, Global).ok()?,
+        analysis: state(tonality(rate))?,
+        silk: state(silk_encoder())?,
+        celt: state(celt)?,
         independent: false,
-        delay_buffer: Box::try_new_in([ZERO; MAX_DELAY], Global).ok()?,
-        pcm_buf: Box::try_new_in([ZERO; MAX_FRAME_BUF], Global).ok()?,
+        delay_buffer: state([ZERO; MAX_DELAY])?,
+        pcm_buf: state([ZERO; MAX_FRAME_BUF])?,
         state: no_history(channels),
     })
 }

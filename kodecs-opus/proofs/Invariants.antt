@@ -4,6 +4,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.kodecs_opus.crate.given as given
 from RattleGenerated.Prelude use length, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
 from RattleGenerated.Prelude use ℕ, ℤ, ◌*◌
+from native.List use length-map
 from Rattle.core.crate.declarations use num-wrappers-Wrapping-Value, slice-MutSlice-Value
 from Rattle.kodecs_opus.contracts use celt-bands-Ctx-Value
 from RattleIeee.Float use Float
@@ -167,3 +168,6 @@ abbrev pub celt-bands-impl-Ctx-c-a-e-quant_halves-size :
     MutValue celt-bands-Ctx-Value → slice-MutSlice-Value Float → num-wrappers-Wrapping-Value ℤ → ℕ
     → slice-MutSlice-Value Float → ℕ → Float → ℕ → ℕ
 celt-bands-impl-Ctx-c-a-e-quant_halves-size _ _ _ _ _ depth _ _ = 2 * depth - 1
+
+pub opus-State-is_parametric {𝓁} : given.opus-State-is_parametric-goal {𝓁}
+opus-State-is_parametric = grind length-map

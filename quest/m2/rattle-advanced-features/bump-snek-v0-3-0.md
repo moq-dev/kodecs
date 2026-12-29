@@ -36,7 +36,8 @@ rattle-gate-and-packaging).
      and `rattle/rbsp` SIMD parity tests and binary sizes improve without
      regressions, and re-evaluate per-function AVX2 on `kodecs-opus`'s four
      lane-vectorized kernels (reverted from crate-wide `avx2 = true` by
-     [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md),
+     [#848](https://github.com/moq-dev/kodecs/pull/848), whose
+     `## Validation` records the size and `celt-10ms` baselines,
      isolating any forced-dispatch test in its own test binary rather than
      `--lib`).
    - **Safe-boundary borrowed arrays/`NonZero`/`Range` (`97052c7cf2`) &
@@ -119,7 +120,7 @@ rattle-gate-and-packaging).
      `not(all(target_feature = "avx2", target_feature = "fma"))` to match
      `kixel-ai/snek#675`'s tightened dispatch cfg.
    - Keep in-crate `#[cfg(test)]` `allow_avx2` callers (`kodecs-h264`,
-     `kodecs-aec/src/test.rs:72-77`, `kodecs-opus/src/safe/test/kernels.rs:18-20`,
+     `kodecs-aec/src/test.rs:72-77`,
      `kodecs-rbsp-harness/src/test.rs:7,12`, `rattle/kodecs_yuv/src/test.rs:93-95`)
      functional under `cfg(test)`.
 4. **Verification**:

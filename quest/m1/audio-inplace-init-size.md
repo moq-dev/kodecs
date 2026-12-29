@@ -89,6 +89,5 @@ Decided 2026-12-29 (maintainer, `/quest-plan` audit of `#822`):
 
 ## Related
 
-- [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md) - sibling `#822`/`#823` cleanup for `kodecs-opus`
 - [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md) - preserve `no_more` certification on `kodecs-aac` and `kodecs-aec`
 - [kixel-ai/rattle#94](https://github.com/kixel-ai/rattle/issues/94) - upstream `Slots<T, A>` placement support

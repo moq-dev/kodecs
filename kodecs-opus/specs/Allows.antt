@@ -1,0 +1,21 @@
+-- Only constructing and dropping codec state can touch the allocator.
+-- The interpreter's main and round_trip build and drop both codecs.
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations, no_more
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", no_more),
+  ("main", fallible_allocations),
+  ("round_trip", fallible_allocations),
+  ("opus::state", fallible_allocations),
+  ("opus::State::impl-Drop", fallible_allocations),
+  ("opus::encoder::opus_encoder", fallible_allocations),
+  ("opus::encoder::OpusEncoder::impl-Drop", fallible_allocations),
+  ("opus::stream::opus_stream", fallible_allocations),
+  ("opus::stream::OpusStream::impl-Drop", fallible_allocations),
+  ("opus::player::impl-Streams::new", fallible_allocations),
+  ("opus::player::Streams::impl-Drop", fallible_allocations),
+]

@@ -27,11 +27,11 @@ in `specs/Allows.antt`, staged automatically by `just/rattle.py` and `snek/src/p
      and `rattle/kodecs_yuv`.
    - For `kodecs-opus`, PR `#822` added `Box::try_new_in` to the `.rt`
      constructors (`opus_encoder`, `opus_stream`, `Streams::new`). Scope those
-     constructors as `allocations` or `fallible_allocations` while certifying
-     every steady-state encode/decode/conceal/reset/DSP function as `no_more`
-     (open PR `#821` uses `allocations` on `opus::{encoder,stream,player}` and
-     [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md)
-     tightens them to `fallible_allocations` or all-`no_more`).
+     constructors as `fallible_allocations` while certifying
+     every steady-state encode/decode/conceal/reset/DSP function as `no_more`.
+     `kodecs-opus/specs/Allows.antt` already scopes these as
+     `fallible_allocations`; keep that boundary over PR `#821`'s module-wide
+     `allocations` entries.
    - This turns the sampled `GlobalAlloc` runtime checks in
      `kodecs-opus/tests/alloc.rs` and `kodecs-aac/tests/alloc.rs` into
      universal static MIR proofs for the `.rt` cores (keep the runtime tests to

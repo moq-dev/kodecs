@@ -5,21 +5,21 @@ fn bits(v: &[f32]) -> Vec<u32> {
 	v.iter().map(|v| v.to_bits()).collect()
 }
 
-// This is the only test changing the generated runtime's process-wide dispatch.
 #[test]
-fn lane_kernels_match_scalar_in_both_dispatch_modes() {
-	let check = || {
-		pitch_xcorr_matches_inner_products();
-		place_pulses_matches_scan_in_order();
-		gemm_sums_inputs_in_order();
-		super::silk::every_complexity_is_pinned();
-		celt_packets()
-	};
-	assert!(!crate::simd::allow_avx2(false));
-	let baseline = check();
-	if crate::simd::allow_avx2(true) {
-		assert_eq!(check(), baseline);
+fn lane_kernels_match_scalar() {
+	pitch_xcorr_matches_inner_products();
+	place_pulses_matches_scan_in_order();
+	gemm_sums_inputs_in_order();
+	super::silk::every_complexity_is_pinned();
+	let packets = celt_packets();
+	let mut hash = 0xcbf2_9ce4_8422_2325u64;
+	for (packet, range) in packets {
+		for byte in packet {
+			hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+		}
+		hash = (hash ^ u64::from(range)).wrapping_mul(0x100_0000_01b3);
 	}
+	assert_eq!(hash, 0x4e81708b5e99f311, "CELT packet parity changed");
 }
 
 // Feed several periods through the delay search, including frames with history.

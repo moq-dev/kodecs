@@ -1,7 +1,7 @@
 //! The decoder of a mono or coupled stream, from libopus 1.6.1's src/opus_decoder.c.
 //! Copyright (c) 2010-2011 Xiph.Org Foundation and Skype Limited.
 
-use std::alloc::Global;
+use super::{State, state};
 use super::{decimation, fade_weight, quarter, was};
 use crate::celt::decoder::{CeltDecoder, CeltError, celt_decoder};
 use crate::celt::math::exp2;
@@ -47,8 +47,8 @@ pub struct OpusStream {
     gain: Sample,
     /// Soft clipping follows the coded stream, before channel mapping.
     pub(crate) clip_memory: [Sample; 2],
-    celt: Box<CeltDecoder>,
-    silk: Box<SilkDecoder>,
+    celt: State<CeltDecoder>,
+    silk: State<SilkDecoder>,
     /// The channels and rate that SILK last coded, which a packet without data leaves alone.
     internal_channels: usize,
     internal_rate: i32,
@@ -73,8 +73,8 @@ pub fn opus_stream(rate: SampleRate, stereo: bool) -> Option<OpusStream> {
         rate,
         gain: ONE,
         clip_memory: [ZERO; 2],
-        celt: Box::try_new_in(celt_decoder(channels, decimation(rate)), Global).ok()?,
-        silk: Box::try_new_in(silk_decoder(), Global).ok()?,
+        celt: state(celt_decoder(channels, decimation(rate)))?,
+        silk: state(silk_decoder())?,
         internal_channels: 0,
         internal_rate: 0,
         frame_size: quarter(rate),
