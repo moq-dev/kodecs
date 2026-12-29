@@ -1,0 +1,14 @@
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary32
+from RattleFloats.Value use IsFinite, val
+from reals.Rational.Rat use 𝟘, 𝟙, ◌//◌, ◌≤◌
+
+abbrev pub Coefficients : Float → Float → Type 0
+Coefficients norm pole =
+    IsFinite norm × (𝟘 ≤ val norm) × (val norm ≤ 𝟙)
+      × IsFinite pole × (𝟘 ≤ val pole) × (val pole ≤ 993 // 1000)
+
+-- The two multiplications round independently, before the addition.
+abbrev pub step : Float → Float → Float → Float → Float → Float
+step x last norm pole state =
+    F.add binary32 (F.mul binary32 norm (F.sub binary32 x last)) (F.mul binary32 pole state)

@@ -521,7 +521,7 @@ impl Tonality {
         let (bandwidth, max_pitch_ratio) = self.find_bandwidth(out, hp_ener, lsb_depth);
 
         // C's log10 is a double's.
-        let loudness = f(20.0) * narrow(d(f64::from_bits(wide(frame.loudness).to_bits()).log10()));
+        let loudness = f(20.0) * narrow(d(f64::from_bits(wide(frame.loudness).to_bits()).log10_nearest()));
         let alpha_e = ONE / count((1 + frames).min(25));
         self.e_tracker = max_float(self.e_tracker - f(0.003), loudness);
         self.low_e_count *= ONE - alpha_e;
@@ -895,7 +895,7 @@ pub fn power(bits: u32) -> Sample {
 /// `(float)log(x)`, through double as C computes it.
 #[inline]
 fn ln(x: Sample) -> Sample {
-    narrow(d(f64::from_bits(wide(x).to_bits()).ln()))
+    narrow(d(f64::from_bits(wide(x).to_bits()).ln_nearest()))
 }
 
 /// Half of a band energy's base-2 logarithm.

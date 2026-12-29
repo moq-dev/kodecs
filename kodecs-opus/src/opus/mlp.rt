@@ -4,7 +4,9 @@
 use super::weights::{
     LAYER0_BIAS, LAYER0_WEIGHTS, LAYER1_BIAS, LAYER1_RECUR_WEIGHTS, LAYER1_WEIGHTS, LAYER2_BIAS, LAYER2_WEIGHTS,
 };
-use crate::float::{ONE, Sample, ZERO, f, max_float, min_float, real};
+use crate::float::{ONE, Sample, ZERO, f, lanes, max_float, min_float, plain, real, samples};
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::prelude::*;
 
 /// What the network reads.
 pub const FEATURES: usize = 25;
@@ -44,7 +46,13 @@ pub fn gemm_accum<const N: usize>(out: &mut [Sample; N], weights: &[i8], first: 
         let at = j.saturating_mul(stride).saturating_add(first).min(weights.len() - N);
         let row = weights.split_at(at).1;
         let x = x[j];
-        for i in 0..N {
+        // The hidden and recurrent layers have 32 and 24 outputs. The final two stay scalar.
+        for block in 0..N / 8 {
+            let weights = i8x8::from_array(copy_chunk_at::<i8, 8>(row, 8 * block));
+            let group = chunk_at_mut::<Sample, 8>(&mut sums, 8 * block);
+            *group = samples(lanes(*group) + weights.cast::<f32>() * f32x8::splat(plain(x)));
+        }
+        for i in 8 * (N / 8)..N {
             sums[i] += real(row[i] as i32) * x;
         }
     }

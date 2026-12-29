@@ -275,7 +275,7 @@ pub fn tone_detect(input: &Input, channels: usize, n: usize) -> (Sample, Sample)
     match lpc {
         // A filter with complex roots, whose squared radius is -lpc[1].
         Some((lpc0, lpc1)) if wide(lpc0 * lpc0) + d(3.999999) * wide(lpc1) < d(0.0) => {
-            let angle = d(f64::from_bits(wide(f(0.5) * lpc0).to_bits()).acos());
+            let angle = d(f64::from_bits(wide(f(0.5) * lpc0).to_bits()).acos_nearest());
             (narrow(angle / wide(count(delay))), -lpc1)
         }
         _ => (f(-1.0), ZERO),

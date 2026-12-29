@@ -1,13 +1,47 @@
 use crate::api::{cos_norm, float2int, floor_int_case, gemm, pitch_xcorr, place_pulses};
-use crate::safe::noise;
+use crate::safe::{Application, Channels, Encoder, SampleRate, Signal, noise};
 
 fn bits(v: &[f32]) -> Vec<u32> {
 	v.iter().map(|v| v.to_bits()).collect()
 }
 
+// This is the only test changing the generated runtime's process-wide dispatch.
+#[test]
+fn lane_kernels_match_scalar_in_both_dispatch_modes() {
+	let check = || {
+		pitch_xcorr_matches_inner_products();
+		place_pulses_matches_scan_in_order();
+		gemm_sums_inputs_in_order();
+		super::silk::every_complexity_is_pinned();
+		celt_packets()
+	};
+	assert!(!crate::simd::allow_avx2(false));
+	let baseline = check();
+	if crate::simd::allow_avx2(true) {
+		assert_eq!(check(), baseline);
+	}
+}
+
+// Feed several periods through the delay search, including frames with history.
+fn celt_packets() -> Vec<(Vec<u8>, u32)> {
+	let mut encoder = Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Audio).unwrap();
+	encoder.set_signal(Signal::Music);
+	encoder.set_bitrate(96_000.try_into().unwrap()).unwrap();
+	let period = noise(173, 7);
+	let mut packet = [0; 1276];
+	let mut samples = period.into_iter().cycle();
+	(0..8)
+		.map(|_| {
+			let input: Vec<_> = samples.by_ref().take(480).collect();
+			let len = encoder.encode_float(&input, &mut packet).unwrap();
+			assert_ne!(packet[0] & 0x80, 0, "expected a CELT packet");
+			(packet[..len].to_vec(), encoder.final_range())
+		})
+		.collect()
+}
+
 /// Batched lags correlate bit for bit as one inner product each does, at lag counts that leave
 /// each block size a remainder.
-#[test]
 fn pitch_xcorr_matches_inner_products() {
 	for (len, lags) in [(1, 1), (7, 3), (24, 13), (240, 97), (480, 256)] {
 		let x = noise(len, len as u32);
@@ -23,7 +57,6 @@ fn pitch_xcorr_matches_inner_products() {
 
 /// Testing positions in blocks places pulses bit for bit as libopus's scan in order does, ties
 /// included.
-#[test]
 fn place_pulses_matches_scan_in_order() {
 	for (n, k, seed) in [
 		(2, 1, 1),
@@ -65,7 +98,6 @@ fn place_pulses_matches_scan_in_order() {
 
 /// Looping over inputs sums each output as libopus's loop over outputs does, bit for bit: every
 /// output's sum is linear in one input at a time, in order.
-#[test]
 fn gemm_sums_inputs_in_order() {
 	let x: [f32; 32] = noise(32, 6).try_into().unwrap();
 	// Each input alone reveals its row of weights, which are integers.

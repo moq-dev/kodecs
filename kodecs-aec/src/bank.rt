@@ -19,25 +19,42 @@ pub fn settle(x: F) -> F {
     if size < F::new(1e-15) { F::new(0.0) } else { x }
 }
 
+/// One normalized DC blocker. The equation is shared with the binary32
+/// bounds for each stage of the cascade in proofs/HighPass.antt.
+#[inline(always)]
+fn section(x: F, last: F, norm: F, pole: F, state: F) -> F
+    ensures { result ≡ specs.step x last norm pole state }
+{
+    norm * (x - last) + pole * state
+}
+
+#[inline(always)]
+fn coefficients(n: usize) -> (F, F)
+    ensures { specs.Coefficients result.0 result.1 }
+{
+    let pole = match n {
+        160 => F::new(0.9767135),
+        320 => F::new(0.98828816),
+        _ => F::new(0.9921768),
+    };
+    let norm = (F::new(1.0) + pole) * F::new(0.5);
+    (norm, pole)
+}
+
 /// Two cascaded normalized DC blockers, each with a pole at exp(-2π·60/Fs).
 /// Difference first so a constant input decays all the way to silence.
 fn high_pass(samples: &mut [f32], state: &mut [f32])
     requires { length state.old ≡ 4 }
     ensures { length samples.new ≡ length samples.old }
 {
-    let pole = match samples.len() {
-        160 => F::new(0.9767135),
-        320 => F::new(0.98828816),
-        _ => F::new(0.9921768),
-    };
-    let norm = (F::new(1.0) + pole) * F::new(0.5);
+    let (norm, pole) = coefficients(samples.len());
     let (mut x, mut y) = (F::new(state[0]), F::new(state[1]));
     let (mut u, mut v) = (F::new(state[2]), F::new(state[3]));
     for it in samples.iter_mut() {
         let sample = F::new(*it);
-        y = norm * (sample - x) + pole * y;
+        y = section(sample, x, norm, pole, y);
         x = sample;
-        v = norm * (y - u) + pole * v;
+        v = section(y, u, norm, pole, v);
         u = y;
         *it = f32::from_bits(v.to_bits());
     }

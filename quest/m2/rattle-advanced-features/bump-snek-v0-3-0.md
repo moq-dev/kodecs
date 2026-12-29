@@ -60,5 +60,4 @@ rattle-gate-and-packaging).
 
 ## Related
 
-- [dsp-floats-and-opus-simd](/quest/m2/rattle-advanced-features/dsp-floats-and-opus-simd.md) - benefits from per-function AVX2 dispatch
 - [kixel-ai/snek#629](https://github.com/kixel-ai/snek/issues/629) - borrowed `&T` views for `rattle/kodecs_h265/src/parser.rs` deduplication

@@ -3,6 +3,23 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from Rattle.kodecs_aec.crate.needs use bank-coefficients-returns-goal
+from RattleFloats.Value use val
 from native.List use lengths
+from reals.Rational.Rat use computes
+from std.Logic use inl, inr
+
+pub mod HighPass
 
 pub ruleset default_tactic = (auto, lanes, lengths)
+
+-- Evaluate both rounded coefficients at each supported sample rate.
+pub bank-coefficients-returns {𝓁} : bank-coefficients-returns-goal {𝓁}
+unfolding val computes
+bank-coefficients-returns known =
+    rw (known.norm.is, known.new.ensures.value, known.new-2.ensures.value) (
+      elim known.match-n.branch [
+        | inl way ↦ rw (way.pole-is, way.new-pole.ensures.value) (tt, tt, tt, tt, tt, tt)
+        | inr (inl way) ↦ rw (way.pole-is, way.new-pole-in_320.ensures.value) (tt, tt, tt, tt, tt, tt)
+        | inr (inr way) ↦ rw (way.pole-is, way.new-pole-in_default.ensures.value) (tt, tt, tt, tt, tt, tt)
+      ])

@@ -3,6 +3,7 @@
 //! Copyright (c) 2006-2011 Skype Limited.
 
 use super::dsp::{Sample, f, float2int};
+use std::simd::prelude::*;
 use super::{Analysis, Effort, effort, MAX_DEL_DEC_STATES, MAX_SHAPE_LPC_ORDER};
 use crate::silk::channel::Indices;
 use crate::silk::fixed::{
@@ -547,21 +548,19 @@ const NO_LANES: Lanes = [0; MAX_DEL_DEC_STATES];
 /// `silk_SMLAWB` in each lane, with one coefficient.
 #[inline(always)]
 fn smlawb_lanes(a: Lanes, b: Lanes, c: i32) -> Lanes {
-    let mut out = NO_LANES;
-    for s in 0..MAX_DEL_DEC_STATES {
-        out[s] = smlawb(a[s], b[s], c);
-    }
-    out
+    // Split before multiplying. Even 65535 * -32768 fits in i32, and only the final sum can wrap.
+    let b = i32x4::from_array(b);
+    let coefficient = i32x4::splat(low16(c) as i32);
+    let high = (b >> 16) * coefficient;
+    let low = (b & i32x4::splat(65535)) * coefficient;
+    (i32x4::from_array(a) + high + (low >> 16)).to_array()
 }
 
 /// An allpass section in each lane: `a + (b - c) * warping`.
 #[inline(always)]
 fn allpass_lanes(a: Lanes, b: Lanes, c: Lanes, warping_q16: i32) -> Lanes {
-    let mut out = NO_LANES;
-    for s in 0..MAX_DEL_DEC_STATES {
-        out[s] = smlawb(a[s], b[s].wrapping_sub(c[s]), warping_q16);
-    }
-    out
+    let difference = i32x4::from_array(b) - i32x4::from_array(c);
+    smlawb_lanes(a, difference.to_array(), warping_q16)
 }
 
 /// A place in the paths' delay buffers.

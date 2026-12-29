@@ -88,11 +88,11 @@ Tests cover the translation, `rustc` output, Rust wrappers, helper parity, and b
 The crates.io archive includes the generated Rust and builds with Cargo alone. A Git checkout
 uses the [workspace Rattle toolchain](https://github.com/moq-dev/kodecs/blob/main/AGENTS.md#rattle).
 
-The hottest loops (SILK's delayed-decision quantizer and LPC
-analysis filter, and the pitch correlation and PVQ search) are written so LLVM can vectorize
-them for the target's baseline instruction set. Integer arithmetic and Rust's unfused,
-unreordered floating point give the same result at any width, so every platform matches scalar
-libopus bit for bit.
+The pitch correlations, CELT pulse search, tonality network and SILK delayed-decision
+quantizer use explicit SIMD lanes. On x86-64 the generated code selects AVX2 at runtime
+when available. Other CPUs use their target's baseline instruction set. Independent lags
+and outputs keep each sum in scalar order, and the pulse search resolves ties in bin order
+to preserve bit-exact agreement with scalar libopus.
 
 The port covers libopus's non-ML core: the 1.5 and 1.6 neural features (DRED, Deep PLC,
 OSCE, and bandwidth extension) stay out. The encoder runs at libopus's default complexity

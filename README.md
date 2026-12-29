@@ -123,11 +123,11 @@ nix develop .#demo --command just demo-build
 python3 -m http.server --bind 127.0.0.1 --directory demo/dist
 ```
 
-In the Nix shell, `just clippy` checks the `wasm32-unknown-unknown` target for `kodecs-aac` and
-`kodecs-aec` (both with and without `+simd128`), `kodecs-h264`
+In the Nix shell, `just clippy` checks the `wasm32-unknown-unknown` target for `kodecs-aac`,
+`kodecs-aec`, and `kodecs-opus` (with and without `+simd128`), `kodecs-h264`
 (syntax only with `--no-default-features`, decode only with `--no-default-features --features decode`,
-and the default encode+decode set), `kodecs-h265`, `kodecs-mp4`, `kodecs-opus`, and `kodecs-rtsp`.
-`just test kodecs-aec` also runs `kodecs-aec-harness/parity.sh` on native and WebAssembly builds.
+and the default encode+decode set), `kodecs-h265`, `kodecs-mp4`, and `kodecs-rtsp`.
+`just test kodecs-aac kodecs-aec` also runs both harnesses’ parity scripts on native and WebAssembly builds.
 The lab's [Rust bindings](demo/wasm/src/lib.rs) live in a separate Cargo workspace.
 
 ## Development

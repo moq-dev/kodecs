@@ -7,7 +7,8 @@ use super::math::{atan2p_norm, cos_norm, rsqrt, sqrt};
 use super::pitch::inner_prod;
 use super::{MAX_BAND, SPREAD_NONE};
 use crate::decoder::Decoder;
-use crate::float::{ONE, Sample, ZERO, count, f, floor_int, real};
+use crate::float::{ONE, Sample, ZERO, count, f, floor_int, lanes, plain, real};
+use std::simd::prelude::*;
 use crate::silk::part_mut;
 
 /// Rotates the pair at `i` and `stride` past it by the angle whose cosine and sine are `c` and `s`.
@@ -224,15 +225,13 @@ pub fn pvq_search(x: &mut [Sample], iy: &mut [i32], k: usize) -> Sample
 /// Positions tested at once.
 const LANES: usize = 8;
 
-/// Whether any of eight positions from `start` beats the best score so far.
+/// The first position to beat the current score, before any change to that score.
 #[inline(always)]
-fn beats(x: &[Sample; LANES], y: &[Sample; LANES], xy: Sample, yy: Sample, num: Sample, den: Sample) -> bool {
-    let mut any = false;
-    for lane in 0..LANES {
-        let rxy = xy + x[lane];
-        any |= den * (rxy * rxy) > (yy + y[lane]) * num;
-    }
-    any
+fn first_better(x: &[Sample; LANES], y: &[Sample; LANES], xy: Sample, yy: Sample, num: Sample, den: Sample) -> Option<usize> {
+    let rxy = f32x8::splat(plain(xy)) + lanes(*x);
+    let left = f32x8::splat(plain(den)) * (rxy * rxy);
+    let right = (f32x8::splat(plain(yy)) + lanes(*y)) * f32x8::splat(plain(num));
+    left.simd_gt(right).first_set()
 }
 
 /// Adds `pulses` pulses to the codeword `iy`, one at a time where each most improves its correlation `xy` with `x`
@@ -255,17 +254,19 @@ pub fn place_pulses(x: &[Sample], y: &mut [Sample], iy: &mut [i32], xy: Sample, 
         let mut best_num = rxy * rxy;
         let mut best_den = yy + y[0];
         let mut best_id = 0;
-        for block in 0..(n + 6) / LANES {
-            let start = 1 + block * LANES;
+        for block in 0..(n + 7) / LANES {
+            let start = block * LANES;
+            let mut scan = start;
             if start + LANES <= n {
                 let xs = core::slice::copy_chunk_at::<Sample, LANES>(x, start);
                 let ys = core::slice::copy_chunk_at::<Sample, LANES>(y, start);
-                // A block where no position beats the best so far leaves it as the scan in order does.
-                if !beats(&xs, &ys, xy, yy, best_num, best_den) {
-                    continue;
+                // Only skip the losing prefix. Once the best changes, compare the rest against it in order.
+                match first_better(&xs, &ys, xy, yy, best_num, best_den) {
+                    Some(lane) => scan = start + lane.min(LANES - 1),
+                    None => continue,
                 }
             }
-            for j in start..(start + LANES).min(n) {
+            for j in scan..(start + LANES).min(n) {
                 let rxy = xy + x[j];
                 let num = rxy * rxy;
                 let den = yy + y[j];

@@ -8,7 +8,9 @@
 
 use super::MAX_SHAPE_LPC_ORDER;
 pub use crate::float::{Double, ONE, Sample, ZERO, d, f, float2int, max_float, min_float, narrow, real, truncate, wide};
+use crate::float::{lanes, plain, samples};
 use crate::silk::fixed::sat16;
+use std::simd::{LaneCount, Simd, SupportedLaneCount};
 use crate::silk::layout::Layout;
 use crate::silk::{LTP_ORDER, MAX_FRAME_LENGTH, MAX_LPC_ORDER, MAX_NB_SUBFR, part, part_mut};
 
@@ -24,17 +26,17 @@ pub const MAX_LPC_INPUT: usize = MAX_FRAME_LENGTH + MAX_NB_SUBFR * MAX_LPC_ORDER
 
 /// `silk_log2`: `3.32192809488736 * log10(x)`, in double precision, as a float.
 pub fn log2(x: Double) -> Sample {
-    narrow(d(3.32192809488736) * d(f64::from_bits(x.to_bits()).log10()))
+    narrow(d(3.32192809488736) * d(f64::from_bits(x.to_bits()).log10_nearest()))
 }
 
 /// `silk_sigmoid`.
 pub fn sigmoid(x: Sample) -> Sample {
-    narrow(d(1.0) / (d(1.0) + d(f64::from_bits(wide(-x).to_bits()).exp())))
+    narrow(d(1.0) / (d(1.0) + d(f64::from_bits(wide(-x).to_bits()).exp_nearest())))
 }
 
 /// `2^x`, as C computes it.
 pub fn exp2(x: Sample) -> Double {
-    d(2.0f64.powf(f64::from_bits(wide(x).to_bits())))
+    d(f64::from_bits(wide(x).to_bits()).exp2_nearest())
 }
 
 /// `silk_short2float_array`.
@@ -83,19 +85,19 @@ pub fn energy(x: &[Sample]) -> Double {
     inner_product(x, x)
 }
 
-/// The correlations of `x` with `y` at lags `0..LAGS`, each summed in order from the first.
+/// Adds the correlations at successive lags. Each lane sees the samples in scalar order.
 #[inline(always)]
-fn lags<const LAGS: usize>(x: &[Sample], y: &[Sample]) -> [Sample; LAGS]
-    requires { length x.now + LAGS ≤ length y.now + 1 }
+pub fn lags<const N: usize>(x: &[Sample], y: &[Sample], initial: [Sample; N]) -> [Sample; N]
+where
+    LaneCount<N>: SupportedLaneCount,
+    requires { length x.now + N ≤ length y.now + 1 }
 {
-    let mut sum = [ZERO; LAGS];
+    let mut sum = lanes(initial);
     for j in 0..x.len() {
-        let y: [Sample; LAGS] = core::slice::copy_chunk_at::<Sample, LAGS>(y, j);
-        for lag in 0..LAGS {
-            sum[lag] += x[j] * y[lag];
-        }
+        let row = core::slice::copy_chunk_at::<Sample, N>(y, j);
+        sum = sum + Simd::splat(plain(x[j])) * lanes(row);
     }
-    sum
+    samples(sum)
 }
 
 /// `celt_pitch_xcorr`: correlates `x` with `y` at lags `0..xcorr.len()`, eight at a time, then four, then one. Computing
@@ -106,17 +108,17 @@ pub fn pitch_xcorr(x: &[Sample], y: &[Sample], xcorr: &mut [Sample])
 {
     let eights = xcorr.len() / 8;
     for block in 0..eights {
-        let sums = lags::<8>(x, y.split_at(8 * block).1);
+        let sums = lags(x, y.split_at(8 * block).1, [ZERO; 8]);
         crate::silk::put(xcorr, 8 * block, &sums);
     }
     let mut from = 8 * eights;
     if xcorr.len() - from >= 4 {
-        let sums = lags::<4>(x, y.split_at(from).1);
+        let sums = lags(x, y.split_at(from).1, [ZERO; 4]);
         crate::silk::put(xcorr, from, &sums);
         from += 4;
     }
     for lag in from..xcorr.len() {
-        let [sum] = lags::<1>(x, y.split_at(lag).1);
+        let [sum] = lags(x, y.split_at(lag).1, [ZERO; 1]);
         xcorr[lag] = sum;
     }
 }

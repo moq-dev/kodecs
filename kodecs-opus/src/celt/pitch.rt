@@ -5,8 +5,9 @@
 use super::lpc::{autocorr, lpc};
 use super::math::sqrt;
 use super::{COMBFILTER_MINPERIOD, DECODE_BUFFER_SIZE, MAX_PERIOD};
-use crate::float::{ONE, Sample, ZERO, count, f, max_float};
-use crate::silk::encoder::dsp::pitch_xcorr;
+use crate::float::{ONE, Sample, ZERO, count, f, lanes, max_float, plain, samples};
+use crate::silk::encoder::dsp::{lags, pitch_xcorr};
+use std::simd::prelude::*;
 use crate::silk::{part, part_mut};
 
 /// Adds four correlations of `x` with `y` at lags 0 to 3 to `sum`, each in order from the first sample.
@@ -14,14 +15,7 @@ use crate::silk::{part, part_mut};
 pub fn xcorr_kernel(x: &[Sample], y: &[Sample], sum: [Sample; 4]) -> [Sample; 4]
     requires { length x.now + 3 ≤ length y.now }
 {
-    let mut sum = sum;
-    for j in 0..x.len() {
-        let y: [Sample; 4] = core::slice::copy_chunk_at::<Sample, 4>(y, j);
-        for lag in 0..4 {
-            sum[lag] += x[j] * y[lag];
-        }
-    }
-    sum
+    lags(x, y, sum)
 }
 
 /// The inner product of `x` and the start of `y`, in order from the first sample.
@@ -349,13 +343,12 @@ fn correlate_delays(x: &[Sample], n: usize, delays: &[usize], out: &mut [Sample]
         let g = delayed(x, n, delays, at + 5);
         let h = delayed(x, n, delays, at + 6);
         let i = delayed(x, n, delays, at + 7);
-        let mut sum = [ZERO; 8];
+        let mut sum = f32x8::splat(0.0);
         for j in 0..n {
-            let lanes = [a[j], b[j], c[j], d[j], e[j], g[j], h[j], i[j]];
-            for lane in 0..8 {
-                sum[lane] += frame[j] * lanes[lane];
-            }
+            let delayed = lanes([a[j], b[j], c[j], d[j], e[j], g[j], h[j], i[j]]);
+            sum = sum + f32x8::splat(plain(frame[j])) * delayed;
         }
+        let sum = samples(sum);
         for lane in 0..8 {
             if at + lane < out.len() {
                 out[at + lane] = sum[lane];

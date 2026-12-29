@@ -165,8 +165,7 @@ fn session(seed: u32, complexity: i32, hash: &mut Hash, signal_types: &mut [usiz
 /// The Opus layer always encodes at complexity 10, where the harness compares it with libopus. These hashes pin each
 /// complexity that has its own settings, on every target, to the handwritten port that this encoder replaced: both gave
 /// the same bits in 32,000 sessions like these.
-#[test]
-fn every_complexity_is_pinned() {
+pub(super) fn every_complexity_is_pinned() {
 	let expected = [
 		(0, 0x1de45cfb0c8538fc),
 		(1, 0xbdbdfb3f9f7eaf29),

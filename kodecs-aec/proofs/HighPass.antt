@@ -1,0 +1,76 @@
+from Rattle.kodecs_aec.specs use step
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary32
+from RattleFloats.Proofs.FloatOps use InRange, add_val, mul_val, sub_val
+from RattleFloats.Proofs.Rounding use fl-neg, fl_error, fl_mono
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌, ◌✕◌
+from RattleFloats.Value use HasVal, IsFinite, fl, grid_of, largest, val
+from Prim.Native.Nat use ◌^◌
+from reals.Rational.Rat use abs, computes, nat, neg, ℚ, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌//◌, ◌<◌, ◌≤◌
+from reals.Rational.RatLaws use ℚ_algebra
+from reals.Solver.Order use abs-≤, abs_of_nonneg, neg-≤-abs, ≤-abs
+
+-- On a constant input the difference vanishes. Above settle's 1e-15
+-- cutoff (larger than 2^-50), the rounded pole term still strictly decays.
+pub decay : (pole state : Float) → IsFinite pole → IsFinite state
+    → (𝟘 ≤ val pole) × (val pole ≤ 993 // 1000)
+    → 1 // (2 ^ 50) ≤ abs (val state) → abs (val state) ≤ largest binary32
+    → let y = F.mul binary32 pole state in IsFinite y × (abs (val y) < abs (val state))
+decay pole state finite previous p active fits =
+    let x = val state in
+    let s = ≤-abs ℚ_algebra x & neg-≤-abs ℚ_algebra x in
+    let q = val pole * x in
+    let bound = 993 // 1000 * abs x in
+    let range : (neg bound ≤ q) × (q ≤ bound) =
+      lin (p ✕ s & active) (reify atom) unfold follows in tt in
+    let v = mul_val binary32 pole state finite previous
+      (lin (range & active & fits) (reify atom) unfold follows in tt) in
+    let hi = fl_mono binary32 _ _ range.1 in
+    let lo = fl_mono binary32 _ _ range.0 in
+    let sign = abs_of_nonneg ℚ_algebra bound (lin active (reify atom) unfold follows in tt) in
+    let small : fl binary32 bound < abs x =
+      lin (fl_error binary32 bound & sign & active) (reify atom) unfold follows in tt in
+    let magnitude = abs-≤ ℚ_algebra (val (F.mul binary32 pole state)) (fl binary32 bound)
+      (lin (hi & v.1) (reify atom) unfold follows in tt)
+      (lin (lo & fl-neg binary32 bound & v.1) (reify atom) unfold follows in tt) in
+    (v.0, lin (magnitude & small) (reify atom) unfold follows in tt)
+
+abbrev bounded : ℚ → Float → Type 0
+bounded b x = IsFinite x × ((neg b ≤ val x) × (val x ≤ b))
+
+abbrev safe : ℚ → Type 0
+safe b = (b ≤ largest binary32) × (neg b ≤ fl binary32 (neg b)) × (fl binary32 b ≤ b)
+
+rounded : (b q : ℚ) (x : Float) → safe b → (neg b ≤ q) × (q ≤ b)
+    → (InRange binary32 q → HasVal x (fl binary32 q)) → bounded b x
+rounded b q x ok bounds give =
+    let value = give (lin (ok.0 & bounds) (reify atom) unfold follows in tt) in
+    let lo = fl_mono binary32 _ _ bounds.0 in
+    let hi = fl_mono binary32 _ _ bounds.1 in
+    (value.0, lin (value.1 & lo & hi & ok.1 & ok.2) (reify atom) unfold follows in tt)
+
+-- For an input bounded by b, keep the state inside 512 b. The larger
+-- pole term fits in 509 b since 512 * 0.993 = 508.416. Every intermediate
+-- bound is exactly representable, so neither sign can round past it.
+abbrev room : ℚ → Type 0
+room b = safe (nat 2 * b) × safe (nat 509 * b) × safe (nat 512 * b)
+
+pub section : (b : ℚ) (x last norm pole state : Float) → room b
+    → bounded b x → bounded b last → bounded 𝟙 norm
+    → bounded (993 // 1000) pole → bounded (nat 512 * b) state
+    → bounded (nat 512 * b) (step x last norm pole state)
+section b x last norm pole state ok a c n p s =
+    let delta = rounded _ (val x - val last) _ ok.0
+      (lin (a.1 & c.1) (reify atom) unfold follows in tt) (sub_val binary32 x last a.0 c.0) in
+    let input = rounded _ (val norm * val (F.sub binary32 x last)) _ ok.0
+      (lin (n.1 ✕ delta.1) (reify atom) unfold follows in tt) (mul_val binary32 norm _ n.0 delta.0) in
+    let memory = rounded _ (val pole * val state) _ ok.1
+      (lin (p.1 ✕ s.1 & a.1) (reify atom) unfold follows in tt) (mul_val binary32 pole state p.0 s.0) in
+    rounded _ (val (F.mul binary32 norm (F.sub binary32 x last)) + val (F.mul binary32 pole state)) _ ok.2
+      (lin (input.1 & memory.1 & a.1) (reify atom) unfold follows in tt) (add_val binary32 _ _ input.0 memory.0)
+
+-- process_capture checks POWER_LIMIT. The second section consumes
+-- the first section's output, with the same two coefficient bounds.
+pub cascade : room (nat (2 ^ 16)) × room (nat 512 * nat (2 ^ 16))
+unfolding fl grid_of computes
+cascade = (((tt, tt, tt), (tt, tt, tt), (tt, tt, tt)), ((tt, tt, tt), (tt, tt, tt), (tt, tt, tt)))

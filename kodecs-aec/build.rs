@@ -42,7 +42,7 @@ fn main() {
 			fs::copy(Path::new("src/generated").join(file), out.join(file)).expect("copy generated source");
 		}
 	} else {
-		for path in ["../snek.toml", "../just/rattle.py", "proofs"] {
+		for path in ["../snek.toml", "../just/rattle.py", "proofs", "specs"] {
 			println!("cargo::rerun-if-changed={path}");
 		}
 		watch_rattle_sources("src");

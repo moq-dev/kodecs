@@ -297,7 +297,7 @@ clippy *crates:
 			selected "$crate" || continue
 			wasm+=(--package="$crate")
 			case $crate in
-				kodecs-aac | kodecs-aec) simd+=(--package="$crate") ;;
+				kodecs-aac | kodecs-aec | kodecs-opus) simd+=(--package="$crate") ;;
 			esac
 		done
 		if [ ${#wasm[@]} -gt 0 ]; then
@@ -399,6 +399,9 @@ test-sandboxed *crates:
 			swole test ${QUEST_WORKERS:+--jobs "$QUEST_WORKERS"} -- "${sandboxed[@]}" "${targets[@]}"
 		fi
 		# The scalar translation answers the interpreter's cases too, not just the host's vectors.
+		if [[ " ${crates[*]} " == *" kodecs-aac "* || " ${crates[*]} " == *" kodecs-aac-harness "* ]]; then
+			./kodecs-aac-harness/parity.sh
+		fi
 		if [[ " ${crates[*]} " == *" kodecs-aec "* ]]; then
 			RUSTFLAGS="--cfg mir2rs_scalar -D warnings" swole test ${QUEST_WORKERS:+--jobs "$QUEST_WORKERS"} -- --package=kodecs-aec --lib --locked
 			./kodecs-aec-harness/parity.sh
