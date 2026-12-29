@@ -4,6 +4,10 @@ use bytes::Bytes;
 use proptest::prelude::*;
 use std::time::Duration;
 
+const fn ms(millis: u64) -> Instant {
+	Instant::from_elapsed(Duration::from_millis(millis))
+}
+
 const SDP: &[u8] = b"v=0\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\na=control:trackID=0\r\n";
 
 fn response(cseq: u32, extra: &str, body: &[u8]) -> Vec<u8> {
@@ -18,13 +22,13 @@ fn response(cseq: u32, extra: &str, body: &[u8]) -> Vec<u8> {
 }
 
 /// Feed one whole reply and return what it produced.
-fn feed(s: &mut Session, now: Duration, mut input: &[u8]) -> Result<Option<Event>, Error> {
+fn feed(s: &mut Session, now: Instant, mut input: &[u8]) -> Result<Option<Event>, Error> {
 	let event = s.receive(now, &mut input)?;
 	assert!(input.is_empty());
 	Ok(event)
 }
 
-fn sent(s: &mut Session, now: Duration) -> String {
+fn sent(s: &mut Session, now: Instant) -> String {
 	String::from_utf8(s.transmit(now).unwrap().unwrap().to_vec()).unwrap()
 }
 
@@ -40,16 +44,16 @@ fn streaming(session: &str) -> Session {
 		),
 		response(3, "", &[]),
 	] {
-		sent(&mut s, Duration::ZERO);
-		assert!(feed(&mut s, Duration::ZERO, &reply).unwrap().is_some());
+		sent(&mut s, Instant::ZERO);
+		assert!(feed(&mut s, Instant::ZERO, &reply).unwrap().is_some());
 	}
 	s
 }
 
 fn described(url: &str, headers: &str, sdp: &[u8]) -> (Session, Description) {
 	let mut s = Session::new(url, None).unwrap();
-	sent(&mut s, Duration::ZERO);
-	match feed(&mut s, Duration::ZERO, &response(1, headers, sdp)).unwrap() {
+	sent(&mut s, Instant::ZERO);
+	match feed(&mut s, Instant::ZERO, &response(1, headers, sdp)).unwrap() {
 		Some(Event::Described(description)) => (s, description),
 		event => panic!("{event:?}"),
 	}
@@ -58,7 +62,7 @@ fn described(url: &str, headers: &str, sdp: &[u8]) -> (Session, Description) {
 #[test]
 fn starts_and_parses_split_response() {
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	let request = s.transmit(Duration::ZERO).unwrap().unwrap();
+	let request = s.transmit(Instant::ZERO).unwrap().unwrap();
 	assert!(
 		String::from_utf8(request.to_vec())
 			.unwrap()
@@ -69,10 +73,10 @@ fn starts_and_parses_split_response() {
 	let mut event = None;
 	for chunk in body.chunks(3) {
 		let mut input = chunk;
-		event = s.receive(Duration::from_millis(1), &mut input).unwrap();
+		event = s.receive(ms(1), &mut input).unwrap();
 	}
 	assert!(matches!(event, Some(Event::Described(_))));
-	let setup = s.transmit(Duration::from_millis(1)).unwrap().unwrap();
+	let setup = s.transmit(ms(1)).unwrap().unwrap();
 	assert!(
 		String::from_utf8(setup.to_vec())
 			.unwrap()
@@ -83,14 +87,14 @@ fn starts_and_parses_split_response() {
 #[test]
 fn setup_play_and_interleaved_frame() {
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.transmit(Instant::ZERO);
 	let described = response(1, "Session: sid;timeout=60\r\n", SDP);
 	let mut input = described.as_slice();
 	assert!(matches!(
-		s.receive(Duration::ZERO, &mut input).unwrap(),
+		s.receive(Instant::ZERO, &mut input).unwrap(),
 		Some(Event::Described(_))
 	));
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.transmit(Instant::ZERO);
 	let setup_response = response(
 		2,
 		"Session: sid\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
@@ -98,14 +102,10 @@ fn setup_play_and_interleaved_frame() {
 	);
 	let mut input = setup_response.as_slice();
 	assert!(matches!(
-		s.receive(Duration::ZERO, &mut input).unwrap(),
-		Some(Event::Setup {
-			stream: 0,
-			rtp: 0,
-			rtcp: 1
-		})
+		s.receive(Instant::ZERO, &mut input).unwrap(),
+		Some(Event::Setup { stream: 0, .. })
 	));
-	let play = s.transmit(Duration::ZERO).unwrap().unwrap();
+	let play = s.transmit(Instant::ZERO).unwrap().unwrap();
 	assert!(
 		String::from_utf8(play.to_vec())
 			.unwrap()
@@ -113,14 +113,66 @@ fn setup_play_and_interleaved_frame() {
 	);
 	let play_response = response(3, "Session: sid\r\n", &[]);
 	let mut input = play_response.as_slice();
-	assert!(
-		matches!(s.receive(Duration::from_millis(10), &mut input).unwrap(), Some(Event::Playing(info)) if info.is_empty())
-	);
+	assert!(matches!(s.receive(ms(10), &mut input).unwrap(), Some(Event::Playing(info)) if info.is_empty()));
 
 	let mut frame = b"$\x00\x00\x03abc".as_slice();
 	assert!(
-		matches!(s.receive(Duration::from_millis(10), &mut frame).unwrap(), Some(Event::Frame { stream: 0, channel: 0, payload }) if payload == Bytes::from_static(b"abc"))
+		matches!(s.receive(ms(10), &mut frame).unwrap(), Some(Event::Rtp { stream: 0, payload }) if payload == Bytes::from_static(b"abc"))
 	);
+	let mut rtcp = b"$\x01\x00\x03def".as_slice();
+	assert!(
+		matches!(s.receive(ms(10), &mut rtcp).unwrap(), Some(Event::Rtcp { stream: 0, payload }) if payload == Bytes::from_static(b"def"))
+	);
+}
+
+#[test]
+fn negotiated_channels_preserve_sdp_indices_and_ignore_parity() {
+	let sdp = b"v=0\nm=audio 0 RTP/AVP 0\n\
+		m=video 0 RTP/AVP 96\na=rtpmap:96 H264/90000\na=control:v\n\
+		m=audio 0 RTP/AVP 97\na=rtpmap:97 opus/48000/2\na=control:a\n";
+	let (mut s, description) = described("rtsp://camera/live", "", sdp);
+	assert_eq!(description.streams[0].track(), None);
+	for (stream, pair) in [(1, "7-8"), (2, "1-2")] {
+		assert!(sent(&mut s, Instant::ZERO).starts_with("SETUP "));
+		let headers = format!("Session: sid\r\nTransport: RTP/AVP/TCP;interleaved={pair}\r\n");
+		let reply = response(stream as u32 + 1, &headers, &[]);
+		assert_eq!(
+			feed(&mut s, Instant::ZERO, &reply),
+			Ok(Some(Event::Setup {
+				stream,
+				track: description.streams[stream].track().unwrap()
+			}))
+		);
+	}
+	for (channel, stream, media) in [(8, 1, false), (1, 2, true), (7, 1, true), (2, 2, false)] {
+		let payload = Bytes::from_static(b"x");
+		let expected = if media {
+			Event::Rtp { stream, payload }
+		} else {
+			Event::Rtcp { stream, payload }
+		};
+		assert_eq!(
+			feed(&mut s, Instant::ZERO, &[b'$', channel, 0, 1, b'x']),
+			Ok(Some(expected))
+		);
+	}
+}
+
+#[test]
+fn session_clock_clamps_backward_steps() {
+	let mut s = streaming("sid");
+	let future = ms(100_000);
+	assert!(matches!(feed(&mut s, future, FRAME), Ok(Some(Event::Rtp { .. }))));
+	assert_eq!(s.deadline(), Some(future));
+	// A stale transmit time must still send the overdue keepalive.
+	assert!(sent(&mut s, Instant::ZERO).starts_with("OPTIONS "));
+	// No request is available, but time still advances while awaiting the reply.
+	assert_eq!(s.transmit(ms(150_000)), Ok(None));
+	assert_eq!(feed(&mut s, Instant::ZERO, &response(4, "", &[])), Ok(None));
+	assert_eq!(s.deadline(), Some(ms(150_000)));
+	assert!(sent(&mut s, Instant::ZERO).starts_with("OPTIONS "));
+	assert_eq!(feed(&mut s, Instant::ZERO, &response(5, "", &[])), Ok(None));
+	assert_eq!(s.deadline().unwrap().as_elapsed(), Duration::from_secs(180));
 }
 
 #[test]
@@ -179,20 +231,20 @@ fn errors_do_not_echo_secrets() {
 fn unsupported_media_remains_visible_and_is_not_setup() {
 	let body = b"v=0\r\nm=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.transmit(Instant::ZERO);
 	let response = response(1, "", body);
 	let mut input = response.as_slice();
-	let event = s.receive(Duration::ZERO, &mut input).unwrap();
+	let event = s.receive(Instant::ZERO, &mut input).unwrap();
 	assert!(
-		matches!(event, Some(Event::Described(Description { streams, .. })) if streams.len() == 1 && matches!(streams[0].codec, Codec::Unsupported))
+		matches!(event, Some(Event::Described(Description { streams, .. })) if streams.len() == 1 && matches!(streams[0].codec(), Codec::Unsupported))
 	);
-	assert!(s.transmit(Duration::ZERO).unwrap().is_none());
+	assert!(s.transmit(Instant::ZERO).unwrap().is_none());
 }
 
 #[test]
 fn finish_rejects_unanswered_request() {
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	let _ = s.transmit(Duration::ZERO).unwrap();
+	let _ = s.transmit(Instant::ZERO).unwrap();
 	assert!(matches!(s.finish(), Err(Error::Header)));
 }
 
@@ -200,11 +252,11 @@ fn finish_rejects_unanswered_request() {
 fn basic_and_digest_challenges_retry_with_redacted_auth() {
 	let credentials = Credentials::new("Mufasa", "Circle Of Life", "client-nonce").unwrap();
 	let mut s = Session::new("rtsp://camera/live", Some(credentials)).unwrap();
-	let _ = s.transmit(Duration::ZERO).unwrap();
+	let _ = s.transmit(Instant::ZERO).unwrap();
 	let challenge = b"RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\nWWW-Authenticate: Basic realm=legacy\r\nWWW-Authenticate: Digest realm=modern, nonce=first, qop=auth\r\n\r\n";
 	let mut input = challenge.as_slice();
-	assert!(s.receive(Duration::ZERO, &mut input).unwrap().is_none());
-	let request = s.transmit(Duration::ZERO).unwrap().unwrap();
+	assert!(s.receive(Instant::ZERO, &mut input).unwrap().is_none());
+	let request = s.transmit(Instant::ZERO).unwrap().unwrap();
 	let request = String::from_utf8(request.to_vec()).unwrap();
 	assert!(request.contains("Authorization: Digest"));
 	assert!(request.contains("cnonce=\"client-nonce\""));
@@ -212,45 +264,45 @@ fn basic_and_digest_challenges_retry_with_redacted_auth() {
 
 	let stale = b"RTSP/1.0 401 Unauthorized\r\nCSeq: 2\r\nWWW-Authenticate: Digest realm=modern, nonce=second, qop=auth, stale=true\r\n\r\n";
 	let mut input = stale.as_slice();
-	assert!(s.receive(Duration::ZERO, &mut input).unwrap().is_none());
-	let retry = String::from_utf8(s.transmit(Duration::ZERO).unwrap().unwrap().to_vec()).unwrap();
+	assert!(s.receive(Instant::ZERO, &mut input).unwrap().is_none());
+	let retry = String::from_utf8(s.transmit(Instant::ZERO).unwrap().unwrap().to_vec()).unwrap();
 	assert!(retry.contains("nonce=\"second\""));
-	assert!(s.receive(Duration::ZERO, &mut b"RTSP/1.0 401 Unauthorized\r\nCSeq: 3\r\nWWW-Authenticate: Digest realm=modern, nonce=third, qop=auth, stale=true\r\n\r\n".as_slice()).is_err());
+	assert!(s.receive(Instant::ZERO, &mut b"RTSP/1.0 401 Unauthorized\r\nCSeq: 3\r\nWWW-Authenticate: Digest realm=modern, nonce=third, qop=auth, stale=true\r\n\r\n".as_slice()).is_err());
 }
 
 #[test]
 fn keepalive_and_teardown_follow_the_session_deadline() {
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.transmit(Instant::ZERO);
 	let described = response(1, "Session: sid;timeout=60\r\n", SDP);
 	let mut input = described.as_slice();
-	let _ = s.receive(Duration::ZERO, &mut input).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.receive(Instant::ZERO, &mut input).unwrap();
+	let _ = s.transmit(Instant::ZERO);
 	let setup = response(
 		2,
 		"Session: sid\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
 		&[],
 	);
 	let mut input = setup.as_slice();
-	let _ = s.receive(Duration::ZERO, &mut input).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.receive(Instant::ZERO, &mut input).unwrap();
+	let _ = s.transmit(Instant::ZERO);
 	let playing = response(3, "Session: sid\r\n", &[]);
 	let mut input = playing.as_slice();
-	let _ = s.receive(Duration::from_millis(100), &mut input).unwrap();
-	assert_eq!(s.deadline(), Some(Duration::from_millis(30_000)));
-	assert!(s.transmit(Duration::from_millis(29_999)).unwrap().is_none());
-	let options = String::from_utf8(s.transmit(Duration::from_millis(30_100)).unwrap().unwrap().to_vec()).unwrap();
+	let _ = s.receive(ms(100), &mut input).unwrap();
+	assert_eq!(s.deadline(), Some(ms(30_000)));
+	assert!(s.transmit(ms(29_999)).unwrap().is_none());
+	let options = String::from_utf8(s.transmit(ms(30_100)).unwrap().unwrap().to_vec()).unwrap();
 	assert!(options.starts_with("OPTIONS rtsp://camera/live"));
 	let keepalive = response(4, "Session: sid\r\n", &[]);
 	let mut input = keepalive.as_slice();
-	assert!(s.receive(Duration::from_millis(30_100), &mut input).unwrap().is_none());
+	assert!(s.receive(ms(30_100), &mut input).unwrap().is_none());
 	assert!(s.teardown().is_ok());
-	let teardown = String::from_utf8(s.transmit(Duration::from_millis(30_100)).unwrap().unwrap().to_vec()).unwrap();
+	let teardown = String::from_utf8(s.transmit(ms(30_100)).unwrap().unwrap().to_vec()).unwrap();
 	assert!(teardown.starts_with("TEARDOWN rtsp://camera/live"));
 	let done = response(5, "Session: sid\r\n", &[]);
 	let mut input = done.as_slice();
 	assert!(matches!(
-		s.receive(Duration::from_millis(30_100), &mut input).unwrap(),
+		s.receive(ms(30_100), &mut input).unwrap(),
 		Some(Event::Closed)
 	));
 }
@@ -258,22 +310,22 @@ fn keepalive_and_teardown_follow_the_session_deadline() {
 #[test]
 fn rtp_info_is_resolved_and_exposed() {
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.transmit(Instant::ZERO);
 	let described = response(1, "Session: sid\r\n", SDP);
 	let mut input = described.as_slice();
-	let _ = s.receive(Duration::ZERO, &mut input).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.receive(Instant::ZERO, &mut input).unwrap();
+	let _ = s.transmit(Instant::ZERO);
 	let setup = response(
 		2,
 		"Session: sid\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
 		&[],
 	);
 	let mut input = setup.as_slice();
-	let _ = s.receive(Duration::ZERO, &mut input).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.receive(Instant::ZERO, &mut input).unwrap();
+	let _ = s.transmit(Instant::ZERO);
 	let play = response(3, "Session: sid\r\nRTP-Info: url=trackID=0;seq=7;rtptime=9\r\n", &[]);
 	let mut input = play.as_slice();
-	let event = s.receive(Duration::ZERO, &mut input).unwrap();
+	let event = s.receive(Instant::ZERO, &mut input).unwrap();
 	assert!(
 		matches!(event, Some(Event::Playing(info)) if info == vec![Origin { url: "rtsp://camera/live/trackID=0".into(), sequence: Some(7), timestamp: Some(9) }])
 	);
@@ -283,16 +335,16 @@ fn rtp_info_is_resolved_and_exposed() {
 fn malformed_rtp_info_entries_are_ignored() {
 	let (mut s, _) = described("rtsp://camera/live", "", SDP);
 	let transport = "Session: sid\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n";
-	sent(&mut s, Duration::ZERO);
-	feed(&mut s, Duration::ZERO, &response(2, transport, &[])).unwrap();
-	sent(&mut s, Duration::ZERO);
+	sent(&mut s, Instant::ZERO);
+	feed(&mut s, Instant::ZERO, &response(2, transport, &[])).unwrap();
+	sent(&mut s, Instant::ZERO);
 	let reply = response(
 		3,
 		"RTP-Info: url=rtsp://admin:pw@cam/live/trackID=0;seq=1,\r\nRTP-Info: url=trackID=0;seq=7\r\n",
 		&[],
 	);
 	assert_eq!(
-		feed(&mut s, Duration::ZERO, &reply),
+		feed(&mut s, Instant::ZERO, &reply),
 		Ok(Some(Event::Playing(Vec::new())))
 	);
 }
@@ -311,15 +363,15 @@ proptest::proptest! {
 fn transport_vendor_parameters_and_query_controls_are_preserved() {
 	let body = b"v=0\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n";
 	let mut s = Session::new("rtsp://camera/cam/realmonitor?channel=1&subtype=1", None).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.transmit(Instant::ZERO);
 	let described = response(
 		1,
 		"Content-Base: rtsp://camera/cam/realmonitor?channel=1&subtype=1\r\n",
 		body,
 	);
 	let mut input = described.as_slice();
-	let _ = s.receive(Duration::ZERO, &mut input).unwrap();
-	let setup = String::from_utf8(s.transmit(Duration::ZERO).unwrap().unwrap().to_vec()).unwrap();
+	let _ = s.receive(Instant::ZERO, &mut input).unwrap();
+	let setup = String::from_utf8(s.transmit(Instant::ZERO).unwrap().unwrap().to_vec()).unwrap();
 	assert!(setup.starts_with("SETUP rtsp://camera/cam/realmonitor?channel=1&subtype=1/trackID=0"));
 	let setup_response = response(
 		2,
@@ -328,7 +380,7 @@ fn transport_vendor_parameters_and_query_controls_are_preserved() {
 	);
 	let mut input = setup_response.as_slice();
 	assert!(matches!(
-		s.receive(Duration::ZERO, &mut input).unwrap(),
+		s.receive(Instant::ZERO, &mut input).unwrap(),
 		Some(Event::Setup { .. })
 	));
 }
@@ -337,18 +389,18 @@ fn transport_vendor_parameters_and_query_controls_are_preserved() {
 fn malformed_header_and_sdp_never_echo_body_secrets() {
 	let secret = "header-secret";
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.transmit(Instant::ZERO);
 	let input = format!("RTSP/1.0 200 OK\r\nCSeq: 1\r\nX-Leak: {secret}\r\n\r\n").into_bytes();
-	let error = s.receive(Duration::ZERO, &mut input.as_slice()).unwrap_err();
+	let error = s.receive(Instant::ZERO, &mut input.as_slice()).unwrap_err();
 	assert!(!error.to_string().contains(secret));
 	assert!(!format!("{error:?}").contains(secret));
 	let body_secret = "sdp-secret";
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.transmit(Instant::ZERO);
 	let body = format!("v=0\r\na=bad:{body_secret}\r\n");
 	let response = response(1, "", body.as_bytes());
 	let mut input = response.as_slice();
-	let error = s.receive(Duration::ZERO, &mut input).unwrap_err();
+	let error = s.receive(Instant::ZERO, &mut input).unwrap_err();
 	assert!(!error.to_string().contains(body_secret));
 	assert!(!format!("{error:?}").contains(body_secret));
 }
@@ -358,7 +410,7 @@ fn malformed_vendor_media_does_not_hide_valid_stream() {
 	let body = b"v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:video\r\nm=application/TP-LINK 0 RTP/AVP smart/1/90000\r\na=control:metadata\r\n";
 	let description = Description::parse("rtsp://camera/live", body).unwrap();
 	assert_eq!(description.streams.len(), 2);
-	assert!(matches!(description.streams[1].codec, Codec::Unsupported));
+	assert!(matches!(description.streams[1].codec(), Codec::Unsupported));
 }
 
 #[test]
@@ -366,18 +418,18 @@ fn absolute_controls_pin_to_the_connection_authority() {
 	let body = b"v=0\r\na=control:rtsp://attacker.example/live\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:rtsp://camera:554/live/trackID=0\r\n";
 	let description = Description::parse("rtsp://camera/live", body).unwrap();
 	assert_eq!(description.control, "rtsp://camera/live");
-	assert_eq!(description.streams[0].control, "rtsp://camera:554/live/trackID=0");
+	assert_eq!(description.streams[0].control(), "rtsp://camera:554/live/trackID=0");
 }
 
 #[test]
 fn dollar_in_sdp_body_is_not_an_interleaved_frame() {
 	let body = b"v=0\r\ns=Lobby $1 cam\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n";
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.transmit(Instant::ZERO);
 	let response = response(1, "", body);
 	let mut input = response.as_slice();
 	assert!(matches!(
-		s.receive(Duration::ZERO, &mut input).unwrap(),
+		s.receive(Instant::ZERO, &mut input).unwrap(),
 		Some(Event::Described(_))
 	));
 }
@@ -385,29 +437,29 @@ fn dollar_in_sdp_body_is_not_an_interleaved_frame() {
 #[test]
 fn refused_keepalive_still_sends_requested_teardown() {
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.transmit(Instant::ZERO);
 	let described = response(1, "Session: sid;timeout=60\r\n", SDP);
 	let mut input = described.as_slice();
-	let _ = s.receive(Duration::ZERO, &mut input).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.receive(Instant::ZERO, &mut input).unwrap();
+	let _ = s.transmit(Instant::ZERO);
 	let setup = response(
 		2,
 		"Session: sid\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
 		&[],
 	);
 	let mut input = setup.as_slice();
-	let _ = s.receive(Duration::ZERO, &mut input).unwrap();
-	let _ = s.transmit(Duration::ZERO);
+	let _ = s.receive(Instant::ZERO, &mut input).unwrap();
+	let _ = s.transmit(Instant::ZERO);
 	let playing = response(3, "Session: sid\r\n", &[]);
 	let mut input = playing.as_slice();
-	let _ = s.receive(Duration::ZERO, &mut input).unwrap();
-	let _ = s.transmit(Duration::from_secs(31));
+	let _ = s.receive(Instant::ZERO, &mut input).unwrap();
+	let _ = s.transmit(LATER);
 	s.teardown().unwrap();
 	let mut input = response(4, "", &[]).into_iter().collect::<Vec<_>>();
 	let text = String::from_utf8_lossy(&input).replace("200 OK", "405 Method Not Allowed");
 	input = text.into_bytes();
-	let _ = s.receive(Duration::from_secs(31), &mut input.as_slice()).unwrap();
-	let request = s.transmit(Duration::from_secs(31)).unwrap().unwrap();
+	let _ = s.receive(LATER, &mut input.as_slice()).unwrap();
+	let request = s.transmit(LATER).unwrap().unwrap();
 	assert!(String::from_utf8(request.to_vec()).unwrap().starts_with("TEARDOWN"));
 }
 
@@ -415,7 +467,7 @@ proptest::proptest! {
 	#[test]
 	fn full_session_accepts_arbitrary_response_splits(splits in proptest::collection::vec(1usize..128, 1..64)) {
 		let mut session = Session::new("rtsp://camera/live", None).unwrap();
-		let _ = session.transmit(Duration::ZERO).unwrap();
+		let _ = session.transmit(Instant::ZERO).unwrap();
 		let wire = [
 			response(1, "Session: sid;timeout=60\r\n", SDP),
 			response(2, "Session: sid\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n", &[]),
@@ -428,8 +480,8 @@ proptest::proptest! {
 			let end = (offset + splits[which % splits.len()]).min(wire.len());
 			let mut input = &wire[offset..end];
 			while !input.is_empty() {
-				let event = session.receive(Duration::ZERO, &mut input).unwrap();
-				if event.is_some() { let _ = session.transmit(Duration::ZERO).unwrap(); }
+				let event = session.receive(Instant::ZERO, &mut input).unwrap();
+				if event.is_some() { let _ = session.transmit(Instant::ZERO).unwrap(); }
 			}
 			offset = end;
 			which += 1;
@@ -439,7 +491,7 @@ proptest::proptest! {
 }
 
 const FRAME: &[u8] = b"$\x00\x00\x03abc";
-const LATER: Duration = Duration::from_secs(31);
+const LATER: Instant = ms(31_000);
 
 #[test]
 fn frame_spliced_anywhere_in_a_head_is_split_out() {
@@ -454,11 +506,7 @@ fn frame_spliced_anywhere_in_a_head_is_split_out() {
 			for mut input in wire.chunks(size) {
 				while !input.is_empty() {
 					match s.receive(LATER, &mut input).unwrap() {
-						Some(Event::Frame {
-							stream: 0,
-							channel: 0,
-							payload,
-						}) if payload == b"abc"[..] => frames += 1,
+						Some(Event::Rtp { stream: 0, payload }) if payload == b"abc"[..] => frames += 1,
 						None => {}
 						event => panic!("{event:?} at {at}"),
 					}
@@ -466,7 +514,7 @@ fn frame_spliced_anywhere_in_a_head_is_split_out() {
 			}
 			assert_eq!(frames, 2, "at {at}");
 			// Both `finish` and the next deadline show that the reply was consumed.
-			assert_eq!(s.deadline(), Some(LATER + Duration::from_secs(30)));
+			assert_eq!(s.deadline(), Some(ms(61_000)));
 			s.finish().unwrap();
 		}
 	}
@@ -495,9 +543,8 @@ fn response_body_is_opaque_to_interleaving() {
 			}
 			assert_eq!(
 				events,
-				[Event::Frame {
+				[Event::Rtp {
 					stream: 0,
-					channel: 0,
 					payload: Bytes::from_static(b"abc")
 				}]
 			);
@@ -509,20 +556,20 @@ fn response_body_is_opaque_to_interleaving() {
 #[test]
 fn blank_lines_between_messages_are_skipped() {
 	let mut s = Session::new("rtsp://camera/live", None).unwrap();
-	sent(&mut s, Duration::ZERO);
+	sent(&mut s, Instant::ZERO);
 	let wire = [b"\r\n\r\n".to_vec(), response(1, "", SDP)].concat();
 	assert!(matches!(
-		feed(&mut s, Duration::ZERO, &wire),
+		feed(&mut s, Instant::ZERO, &wire),
 		Ok(Some(Event::Described(_)))
 	));
 
 	let mut s = streaming("sid");
 	let wire = [b"\r\n", FRAME].concat();
 	assert!(matches!(
-		feed(&mut s, Duration::ZERO, &wire),
-		Ok(Some(Event::Frame { .. }))
+		feed(&mut s, Instant::ZERO, &wire),
+		Ok(Some(Event::Rtp { .. }))
 	));
-	assert_eq!(feed(&mut s, Duration::ZERO, b"\r\n"), Ok(None));
+	assert_eq!(feed(&mut s, Instant::ZERO, b"\r\n"), Ok(None));
 	s.finish().unwrap();
 }
 
@@ -540,13 +587,13 @@ fn first_supported_payload_type_wins() {
 	let [audio, video, pcm] = &description.streams[..] else {
 		panic!("{description:?}")
 	};
-	assert_eq!((audio.payload_type, audio.fmtp.as_str()), (97, "useinbandfec=1"));
-	assert!(matches!(audio.codec, Codec::Opus { fec: true, .. }));
-	assert_eq!((video.payload_type, video.fmtp.as_str()), (100, ""));
-	assert!(matches!(video.codec, Codec::H264 { .. }));
-	assert_eq!((pcm.payload_type, pcm.encoding.as_str()), (8, "PCMA"));
-	assert_eq!(pcm.codec, Codec::Unsupported);
-	assert!(sent(&mut s, Duration::ZERO).starts_with("SETUP rtsp://camera/live/a "));
+	assert_eq!((audio.payload_type(), audio.fmtp()), (97, "useinbandfec=1"));
+	assert!(matches!(audio.codec(), Codec::Opus { fec: true, .. }));
+	assert_eq!((video.payload_type(), video.fmtp()), (100, ""));
+	assert!(matches!(video.codec(), Codec::H264 { .. }));
+	assert_eq!((pcm.payload_type(), pcm.encoding()), (8, "PCMA"));
+	assert_eq!(pcm.codec(), &Codec::Unsupported);
+	assert!(sent(&mut s, Instant::ZERO).starts_with("SETUP rtsp://camera/live/a "));
 }
 
 #[test]
@@ -554,8 +601,8 @@ fn asterisk_media_control_inherits_the_base() {
 	let sdp = b"v=0\r\na=control:session\r\nm=video 0 RTP/AVP 96\r\na=control:*\r\na=rtpmap:96 H264/90000\r\n";
 	let (mut s, description) = described("rtsp://camera/live", "Content-Base: rtsp://camera/base/\r\n", sdp);
 	assert_eq!(description.control, "rtsp://camera/base/session");
-	assert_eq!(description.streams[0].control, "rtsp://camera/base/");
-	assert!(sent(&mut s, Duration::ZERO).starts_with("SETUP rtsp://camera/base/ "));
+	assert_eq!(description.streams[0].control(), "rtsp://camera/base/");
+	assert!(sent(&mut s, Instant::ZERO).starts_with("SETUP rtsp://camera/base/ "));
 }
 
 #[test]
@@ -589,7 +636,7 @@ fn base_url_falls_back_to_content_location_then_the_request() {
 		),
 	] {
 		let (_, description) = described("rtsp://camera/live", headers, SDP);
-		assert_eq!(description.streams[0].control, control, "{headers}");
+		assert_eq!(description.streams[0].control(), control, "{headers}");
 	}
 }
 
@@ -608,9 +655,9 @@ fn a_stream_that_cannot_be_set_up_spares_the_others() {
 	] {
 		let sdp = format!("v=0\r\n{bad}m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=control:v\r\n");
 		let (mut s, description) = described("rtsp://camera/live", "", sdp.as_bytes());
-		assert_eq!(description.streams[0].codec, Codec::Unsupported, "{bad}");
-		assert!(matches!(description.streams[1].codec, Codec::H264 { .. }), "{bad}");
-		assert!(sent(&mut s, Duration::ZERO).starts_with("SETUP rtsp://camera/live/v "));
+		assert_eq!(description.streams[0].codec(), &Codec::Unsupported, "{bad}");
+		assert!(matches!(description.streams[1].codec(), Codec::H264 { .. }), "{bad}");
+		assert!(sent(&mut s, Instant::ZERO).starts_with("SETUP rtsp://camera/live/v "));
 	}
 }
 
@@ -651,8 +698,8 @@ fn parameter_set_hints_are_optional() {
 		);
 		let description = Description::parse("rtsp://camera/live", sdp.as_bytes()).unwrap();
 		assert_eq!(
-			description.streams[0].codec,
-			Codec::H264 {
+			description.streams[0].codec(),
+			&Codec::H264 {
 				sps: vec![sps.clone(); want.0],
 				pps: vec![pps.clone(); want.1]
 			},
@@ -665,14 +712,14 @@ fn parameter_set_hints_are_optional() {
 fn answer(challenges: &[&str]) -> Result<String, Error> {
 	let credentials = Credentials::new("user", "password", "cnonce").unwrap();
 	let mut s = Session::new("rtsp://camera/live", Some(credentials)).unwrap();
-	sent(&mut s, Duration::ZERO);
+	sent(&mut s, Instant::ZERO);
 	let mut reply = "RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\n".to_string();
 	for challenge in challenges {
 		reply.push_str(&format!("WWW-Authenticate: {challenge}\r\n"));
 	}
 	reply.push_str("\r\n");
-	feed(&mut s, Duration::ZERO, reply.as_bytes())?;
-	let request = sent(&mut s, Duration::ZERO);
+	feed(&mut s, Instant::ZERO, reply.as_bytes())?;
+	let request = sent(&mut s, Instant::ZERO);
 	Ok(request.split_once("Authorization: ").unwrap().1.to_string())
 }
 
@@ -730,15 +777,30 @@ fn lone_interleaved_channel_implies_the_next() {
 		("interleaved=0-2", Err(Error::Transport)),
 		("interleaved=255", Err(Error::Transport)),
 	] {
-		let (mut s, _) = described("rtsp://camera/live", "", SDP);
-		sent(&mut s, Duration::ZERO);
+		let (mut s, description) = described("rtsp://camera/live", "", SDP);
+		sent(&mut s, Instant::ZERO);
 		let reply = response(
 			2,
 			&format!("Session: sid\r\nTransport: RTP/AVP/TCP;unicast;{transport}\r\n"),
 			&[],
 		);
-		let want = want.map(|(rtp, rtcp)| Some(Event::Setup { stream: 0, rtp, rtcp }));
-		assert_eq!(feed(&mut s, Duration::ZERO, &reply), want, "{transport}");
+		let setup = want.map(|_| {
+			Some(Event::Setup {
+				stream: 0,
+				track: description.streams[0].track().unwrap(),
+			})
+		});
+		assert_eq!(feed(&mut s, Instant::ZERO, &reply), setup, "{transport}");
+		if let Ok((rtp, rtcp)) = want {
+			assert!(matches!(
+				feed(&mut s, Instant::ZERO, &[b'$', rtp, 0, 1, 7]),
+				Ok(Some(Event::Rtp { stream: 0, .. }))
+			));
+			assert!(matches!(
+				feed(&mut s, Instant::ZERO, &[b'$', rtcp, 0, 1, 7]),
+				Ok(Some(Event::Rtcp { stream: 0, .. }))
+			));
+		}
 	}
 }
 
@@ -746,12 +808,12 @@ fn lone_interleaved_channel_implies_the_next() {
 fn rtp_info_allows_a_trailing_comma() {
 	let (mut s, _) = described("rtsp://camera/live", "", SDP);
 	let transport = "Session: sid\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n";
-	sent(&mut s, Duration::ZERO);
-	feed(&mut s, Duration::ZERO, &response(2, transport, &[])).unwrap();
-	sent(&mut s, Duration::ZERO);
+	sent(&mut s, Instant::ZERO);
+	feed(&mut s, Instant::ZERO, &response(2, transport, &[])).unwrap();
+	sent(&mut s, Instant::ZERO);
 	let reply = response(3, "RTP-Info: url=trackID=0;seq=7, \r\n", &[]);
 	assert_eq!(
-		feed(&mut s, Duration::ZERO, &reply),
+		feed(&mut s, Instant::ZERO, &reply),
 		Ok(Some(Event::Playing(vec![Origin {
 			url: "rtsp://camera/live/trackID=0".into(),
 			sequence: Some(7),
@@ -763,9 +825,9 @@ fn rtp_info_allows_a_trailing_comma() {
 #[test]
 fn setup_timeout_sets_the_keepalive_deadline() {
 	let mut s = streaming("sid;timeout=10");
-	let due = Duration::from_secs(5);
+	let due = ms(5_000);
 	assert_eq!(s.deadline(), Some(due));
-	assert_eq!(s.transmit(due - Duration::from_millis(1)), Ok(None));
+	assert_eq!(s.transmit(ms(4_999)), Ok(None));
 	assert!(sent(&mut s, due).starts_with("OPTIONS "));
 }
 
@@ -780,32 +842,32 @@ fn refused_keepalive_leaves_the_session_streaming() {
 		let mut s = streaming("sid");
 		sent(&mut s, LATER);
 		let reply = format!("RTSP/1.0 {status}\r\nCSeq: 4\r\n\r\n");
-		assert_eq!(feed(&mut s, LATER + Duration::from_secs(9), reply.as_bytes()), Ok(None));
+		assert_eq!(feed(&mut s, ms(40_000), reply.as_bytes()), Ok(None));
 		// Timed from the request, so a late refusal cannot outlast the server's timeout.
-		assert_eq!(s.deadline(), Some(LATER + Duration::from_secs(30)));
-		assert!(matches!(feed(&mut s, LATER, FRAME), Ok(Some(Event::Frame { .. }))));
+		assert_eq!(s.deadline(), Some(ms(61_000)));
+		assert!(matches!(feed(&mut s, LATER, FRAME), Ok(Some(Event::Rtp { .. }))));
 	}
 }
 
 #[test]
 fn debug_hides_url_queries() {
 	let (mut s, description) = described("rtsp://camera/live?token=hunter2", "", SDP);
-	assert!(description.streams[0].control.contains("hunter2"));
+	assert!(description.streams[0].control().contains("hunter2"));
 	let text = format!("{:?} {description:?}", description.streams[0]);
 	assert!(
 		!text.contains("hunter2") && text.contains("rtsp://camera/[redacted]"),
 		"{text}"
 	);
-	sent(&mut s, Duration::ZERO);
+	sent(&mut s, Instant::ZERO);
 	let reply = response(
 		2,
 		"Session: sid\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
 		&[],
 	);
-	feed(&mut s, Duration::ZERO, &reply).unwrap();
-	sent(&mut s, Duration::ZERO);
+	feed(&mut s, Instant::ZERO, &reply).unwrap();
+	sent(&mut s, Instant::ZERO);
 	let reply = response(3, "RTP-Info: url=trackID=0;seq=7\r\n", &[]);
-	let playing = feed(&mut s, Duration::ZERO, &reply).unwrap();
+	let playing = feed(&mut s, Instant::ZERO, &reply).unwrap();
 	let text = format!("{playing:?} {:?}", Event::Described(description));
 	assert!(!text.contains("hunter2") && text.contains("[redacted]"), "{text}");
 }
@@ -832,7 +894,7 @@ fn redirected_keepalive_is_an_error() {
 fn nonce_can_rotate_on_every_refused_keepalive_and_teardown() {
 	let credentials = Credentials::new("user", "password", "cnonce").unwrap();
 	let mut s = Session::new("rtsp://camera/live", Some(credentials)).unwrap();
-	let mut now = Duration::ZERO;
+	let mut now = Instant::ZERO;
 	let refuse = |cseq: u32, status: &str, nonce: u32| {
 		format!("RTSP/1.0 {status}\r\nCSeq: {cseq}\r\nWWW-Authenticate: Digest realm=r, nonce=n{nonce}\r\n\r\n")
 	};
@@ -902,8 +964,8 @@ fn frames_that_were_never_set_up_are_dropped() {
 	let mut s = streaming("sid");
 	let wire = [&b"$\x02\x00\x04RTSP$\x00\x00\x00"[..], FRAME].concat();
 	assert!(matches!(
-		feed(&mut s, Duration::ZERO, &wire),
-		Ok(Some(Event::Frame { channel: 0, .. }))
+		feed(&mut s, Instant::ZERO, &wire),
+		Ok(Some(Event::Rtp { .. }))
 	));
 	s.finish().unwrap();
 }
@@ -922,11 +984,11 @@ fn unfinished_head_is_bounded() {
 fn rtp_info_may_repeat() {
 	let (mut s, _) = described("rtsp://camera/live", "", SDP);
 	let transport = "Session: sid\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n";
-	sent(&mut s, Duration::ZERO);
-	feed(&mut s, Duration::ZERO, &response(2, transport, &[])).unwrap();
-	sent(&mut s, Duration::ZERO);
+	sent(&mut s, Instant::ZERO);
+	feed(&mut s, Instant::ZERO, &response(2, transport, &[])).unwrap();
+	sent(&mut s, Instant::ZERO);
 	let reply = response(3, "RTP-Info: url=a;seq=1\r\nRTP-Info: url=b;seq=2\r\n", &[]);
-	let Ok(Some(Event::Playing(info))) = feed(&mut s, Duration::ZERO, &reply) else {
+	let Ok(Some(Event::Playing(info))) = feed(&mut s, Instant::ZERO, &reply) else {
 		panic!()
 	};
 	assert_eq!(
@@ -946,7 +1008,7 @@ fn relative_content_location_replaces_the_last_segment() {
 		("rtsp://camera", "rtsp://camera/tracks/trackID=0"),
 	] {
 		let (_, description) = described(url, "Content-Location: tracks/\r\n", SDP);
-		assert_eq!(description.streams[0].control, control, "{url}");
+		assert_eq!(description.streams[0].control(), control, "{url}");
 	}
 }
 
@@ -971,16 +1033,16 @@ fn h265_and_aac_parameters_are_extracted() {
 		a=fmtp:97 streamtype=5;mode=AAC-hbr;config=1408;sizeLength=13\r\n";
 	let description = Description::parse("rtsp://camera/live", sdp).unwrap();
 	assert_eq!(
-		description.streams[0].codec,
-		Codec::H265 {
+		description.streams[0].codec(),
+		&Codec::H265 {
 			vps: vec![Bytes::from_static(b"\x40\x01\x0c")],
 			sps: vec![Bytes::from_static(b"\x42\x01\x01")],
 			pps: vec![Bytes::from_static(b"\x44\x01\xc0")],
 		}
 	);
 	assert_eq!(
-		description.streams[1].codec,
-		Codec::Aac(Bytes::from_static(b"\x14\x08"))
+		description.streams[1].codec(),
+		&Codec::Aac(Bytes::from_static(b"\x14\x08"))
 	);
 }
 

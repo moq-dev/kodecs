@@ -1,9 +1,9 @@
 //! The stable regression suite and the nightly shims run the same input.
-use kodecs_rtsp::{Credentials, Description, Session};
-use std::time::Duration;
+use kodecs_rtsp::{Codec, Credentials, Description, Instant, Session};
+use std::num::NonZeroUsize;
 
 const URL: &str = "rtsp://camera/live";
-const NOW: Duration = Duration::ZERO;
+const NOW: Instant = Instant::ZERO;
 
 pub fn rtsp_response(mut data: &[u8]) -> bool {
 	let credentials = Credentials::new("user", "password", "test-only").unwrap();
@@ -22,7 +22,19 @@ pub fn rtsp_response(mut data: &[u8]) -> bool {
 }
 
 pub fn sdp(data: &[u8]) -> bool {
-	Description::parse(URL, data).is_ok()
+	let Ok(description) = Description::parse(URL, data) else {
+		return false;
+	};
+	for stream in description.streams {
+		let track = stream.track();
+		assert_eq!(track.is_none(), matches!(stream.codec(), Codec::Unsupported));
+		if let Some(track) = track {
+			assert_ne!(track.stream().clock_rate(), 0);
+			assert!(!track.stream().control().is_empty());
+			assert_eq!(track.stream(), &stream);
+		}
+	}
+	true
 }
 
 pub fn auth_challenge(data: &[u8]) -> bool {
@@ -45,7 +57,11 @@ pub fn auth_challenge(data: &[u8]) -> bool {
 fn receiver<T: Copy>(media: &str) -> kodecs_rtsp::Depacketizer<T> {
 	let text = format!("v=0\nm={media}\n");
 	let description = Description::parse(URL, text.as_bytes()).unwrap();
-	kodecs_rtsp::Depacketizer::new(&description.streams[0], u16::MAX as usize).unwrap()
+	kodecs_rtsp::Depacketizer::new(
+		&description.streams[0].track().unwrap(),
+		NonZeroUsize::new(u16::MAX as usize).unwrap(),
+	)
+	.unwrap()
 }
 
 const OPUS: &str = "audio 0 RTP/AVP 96\na=rtpmap:96 opus/48000/2";

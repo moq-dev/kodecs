@@ -105,4 +105,3 @@ All primitives below are verified available on pinned `snek-v0.2.0` + Rattle
 
 - [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md) - shared `Allows.antt` `no_more` certification
 - [syntax-and-transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - H.264 syntax port can reuse `rbsp`'s streaming EBSP reader
-- [kodecs-rtsp anti-misuse API](/quest/m2/anti-misuse-apis/kodecs-rtsp.md) - coordinate edits to `kodecs-rtsp`

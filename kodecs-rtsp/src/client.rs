@@ -15,6 +15,25 @@ use std::{
 
 pub use crate::api::Error;
 
+/// A point in time measured from the caller's fixed monotonic origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Instant(Duration);
+
+impl Instant {
+	/// The caller's origin.
+	pub const ZERO: Self = Self(Duration::ZERO);
+
+	/// Construct a timestamp from the time elapsed since the origin.
+	pub const fn from_elapsed(elapsed: Duration) -> Self {
+		Self(elapsed)
+	}
+
+	/// Elapsed time to use when scheduling a deadline on the caller's clock.
+	pub const fn as_elapsed(self) -> Duration {
+		self.0
+	}
+}
+
 /// Shows only a URL's scheme and authority, hiding path and query credentials.
 struct Redact<'a>(&'a str);
 
@@ -82,21 +101,86 @@ pub enum Codec {
 /// `Debug` hides the path and query of `control`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Stream {
-	pub media: String,
+	media: String,
+	encoding: String,
+	payload_type: u8,
+	clock_rate: u32,
+	channels: Option<u16>,
+	control: String,
+	fmtp: String,
+	codec: Codec,
+}
+
+impl Stream {
+	/// SDP media type, such as audio or video.
+	pub fn media(&self) -> &str {
+		&self.media
+	}
+
 	/// The encoding name, or `unsupported` when the SDP does not name one.
-	pub encoding: String,
-	/// The first listed payload type with a supported [`Codec`], else the first
-	/// listed. The peer may still send the others on the same channel.
-	pub payload_type: u8,
-	/// Zero when the SDP does not state one.
-	pub clock_rate: u32,
-	pub channels: Option<u16>,
-	/// Resolved SETUP request target. May contain a query. Empty when an
-	/// unsupported stream has none.
-	pub control: String,
-	/// Original format parameters for `payload_type`.
-	pub fmtp: String,
-	pub codec: Codec,
+	pub fn encoding(&self) -> &str {
+		&self.encoding
+	}
+
+	/// The first supported payload type, or the first listed if none are supported.
+	pub fn payload_type(&self) -> u8 {
+		self.payload_type
+	}
+
+	/// RTP ticks per second, or zero when the SDP does not state a rate.
+	pub fn clock_rate(&self) -> u32 {
+		self.clock_rate
+	}
+
+	/// Audio channel count if specified.
+	pub fn channels(&self) -> Option<u16> {
+		self.channels
+	}
+
+	/// Resolved SETUP target. May contain a query. Empty for unsupported streams without one.
+	pub fn control(&self) -> &str {
+		&self.control
+	}
+
+	/// Original format parameters for the selected payload type.
+	pub fn fmtp(&self) -> &str {
+		&self.fmtp
+	}
+
+	/// Negotiated codec and parameter sets.
+	pub fn codec(&self) -> &Codec {
+		&self.codec
+	}
+
+	/// Get a supported track from standalone SDP. For a live session, use
+	/// [`Event::Setup`] to know when the server has accepted the track.
+	pub fn track(&self) -> Option<Track> {
+		let format = match &self.codec {
+			Codec::H264 { .. } => api::Format::Avc,
+			Codec::H265 { .. } => api::Format::Hevc,
+			Codec::Aac(config) => api::aac_format(&self.fmtp, config, self.clock_rate)?,
+			Codec::Opus { .. } => api::Format::Opus,
+			Codec::Unsupported => return None,
+		};
+		Some(Track {
+			stream: Box::new(self.clone()),
+			format,
+		})
+	}
+}
+
+/// A supported SDP stream with its validated depacketization parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Track {
+	stream: Box<Stream>,
+	pub(crate) format: api::Format,
+}
+
+impl Track {
+	/// The negotiated stream, including its codec and clock rate.
+	pub fn stream(&self) -> &Stream {
+		&self.stream
+	}
 }
 
 impl fmt::Debug for Stream {
@@ -230,35 +314,47 @@ impl fmt::Debug for Origin {
 }
 
 /// One event. Stream numbers index the original description, including skipped entries.
+/// Empty frames and frames on channels that were never set up are dropped.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
 	Described(Description),
+	/// The server accepted this track. Create its [`crate::Depacketizer`] here.
 	Setup {
 		stream: usize,
-		rtp: u8,
-		rtcp: u8,
+		track: Track,
 	},
 	/// Empty when PLAY omitted RTP-Info.
 	Playing(Vec<Origin>),
-	/// Frames on channels that were never set up, and empty ones, are dropped.
-	Frame {
+	/// A complete interleaved RTP packet.
+	Rtp {
 		stream: usize,
-		channel: u8,
+		payload: Bytes,
+	},
+	/// A complete interleaved RTCP packet, possibly compound.
+	Rtcp {
+		stream: usize,
 		payload: Bytes,
 	},
 	Closed,
 }
 
+// Indexed by the original SDP stream number, even when SETUP skips entries.
+enum Binding {
+	Skipped,
+	Pending(Track),
+	Active { rtp: u8, rtcp: u8 },
+}
+
 /// One RTSP connection. Drop the session on any protocol error.
+/// Use the same monotonic origin for every call. A clock that steps back
+/// stands still until it catches up.
 pub struct Session {
 	core: Driver,
 	credentials: Option<Credentials>,
 	failed: bool,
-}
-
-fn millis(now: Duration) -> Result<u64, Error> {
-	now.as_millis().try_into().map_err(|_| Error::Limit)
+	last: Instant,
+	bindings: Vec<Binding>,
 }
 
 impl Session {
@@ -268,6 +364,8 @@ impl Session {
 			core: Driver::new(url, credentials.is_some())?,
 			credentials,
 			failed: false,
+			last: Instant::ZERO,
+			bindings: Vec::new(),
 		})
 	}
 
@@ -278,10 +376,11 @@ impl Session {
 	/// is ignored, because cameras refuse the method while still counting it as
 	/// activity. A redirect is still an error. A session the server did drop shows up as frames stopping or EOF,
 	/// so callers need their own media timeout. A 401 is still answered or fatal.
-	pub fn transmit(&mut self, now: Duration) -> Result<Option<Bytes>, Error> {
+	pub fn transmit(&mut self, now: Instant) -> Result<Option<Bytes>, Error> {
 		if self.failed {
 			return Err(Error::State);
 		}
+		let now = self.advance(now)?;
 		let Some(Request {
 			method,
 			url,
@@ -290,7 +389,7 @@ impl Session {
 			channels,
 			challenge,
 			count,
-		}) = self.core.request(millis(now)?)?
+		}) = self.core.request(now)?
 		else {
 			return Ok(None);
 		};
@@ -315,16 +414,31 @@ impl Session {
 
 	/// Consume through one message or the end of this slice. Process any
 	/// remaining bytes even when an authentication or keepalive reply returned None.
-	pub fn receive(&mut self, now: Duration, input: &mut &[u8]) -> Result<Option<Event>, Error> {
+	pub fn receive(&mut self, now: Instant, input: &mut &[u8]) -> Result<Option<Event>, Error> {
 		if self.failed {
 			return Err(Error::State);
 		}
 		self.failed = true;
-		let (used, signal) = self.core.receive(millis(now)?, input)?;
+		let now = self.advance(now)?;
+		let (used, signal) = self.core.receive(now, input)?;
 		let event = match signal {
 			Signal::More => None,
-			Signal::Described(desc) => Some(Event::Described(from_api(desc))),
-			Signal::Setup { stream, rtp, rtcp } => Some(Event::Setup { stream, rtp, rtcp }),
+			Signal::Described(desc) => {
+				let description = from_api(desc);
+				self.bindings = description
+					.streams
+					.iter()
+					.map(|stream| stream.track().map_or(Binding::Skipped, Binding::Pending))
+					.collect();
+				Some(Event::Described(description))
+			}
+			Signal::Setup { stream, rtp, rtcp } => {
+				let binding = self.bindings.get_mut(stream).ok_or(Error::State)?;
+				let Binding::Pending(track) = std::mem::replace(binding, Binding::Active { rtp, rtcp }) else {
+					return Err(Error::State);
+				};
+				Some(Event::Setup { stream, track })
+			}
 			Signal::Playing(info) => Some(Event::Playing(
 				info.into_iter()
 					.map(|o| Origin {
@@ -338,11 +452,14 @@ impl Session {
 				stream,
 				channel,
 				payload,
-			} => Some(Event::Frame {
-				stream,
-				channel,
-				payload: payload.into(),
-			}),
+			} => {
+				let payload = payload.into();
+				Some(match self.bindings.get(stream) {
+					Some(Binding::Active { rtp, .. }) if *rtp == channel => Event::Rtp { stream, payload },
+					Some(Binding::Active { rtcp, .. }) if *rtcp == channel => Event::Rtcp { stream, payload },
+					_ => return Err(Error::State),
+				})
+			}
 			Signal::Closed => Some(Event::Closed),
 		};
 		*input = &input[used..];
@@ -351,11 +468,13 @@ impl Session {
 	}
 
 	/// Wake at this time to call transmit, measured from the caller's monotonic origin.
-	pub fn deadline(&self) -> Option<Duration> {
+	pub fn deadline(&self) -> Option<Instant> {
 		if self.failed {
 			return None;
 		}
-		self.core.deadline().map(Duration::from_millis)
+		self.core
+			.deadline()
+			.map(|millis| self.last.max(Instant(Duration::from_millis(millis))))
 	}
 
 	/// Request TEARDOWN after the current exchange. Requires a negotiated Session ID.
@@ -375,5 +494,12 @@ impl Session {
 			return Err(Error::Header);
 		}
 		Ok(())
+	}
+
+	fn advance(&mut self, now: Instant) -> Result<u64, Error> {
+		let now = self.last.max(now);
+		let millis = now.0.as_millis().try_into().map_err(|_| Error::Limit)?;
+		self.last = now;
+		Ok(millis)
 	}
 }

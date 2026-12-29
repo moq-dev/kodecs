@@ -30,7 +30,7 @@
 - [kodecs-flv](kodecs-flv/README.md) — incremental FLV framing, raw tag bodies, and Enhanced RTMP FourCC classification.
 - [kodecs-srt](kodecs-srt/README.md) — live mode. Use `Instant::from_elapsed` from one monotonic origin and drive the connection through `close(now)` and shutdown.
 - [kodecs-rtmp](kodecs-rtmp/README.md) — server/client, publish/play. Audio and video carry raw FLV tag bodies.
-- [kodecs-rtsp](kodecs-rtsp/README.md) — bounded sans-I/O RTSP 1.0 session, SDP, Basic/Digest authentication, and TCP-interleaved RTP/RTCP with H.264, H.265, AAC and Opus depacketizers.
+- [kodecs-rtsp](kodecs-rtsp/README.md) — bounded sans-I/O RTSP 1.0 session, SDP, Basic/Digest authentication, and TCP-interleaved RTP/RTCP with H.264, H.265, AAC and Opus depacketizers. Drive `Session` with `Instant::from_elapsed`. Create a `Depacketizer` from each `Event::Setup` track and a `NonZeroUsize` frame budget. Route `Event::Rtp` and `Event::Rtcp` by stream index. Packet errors are terminal.
 
 ## Linux devices
 

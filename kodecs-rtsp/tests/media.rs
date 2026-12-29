@@ -2,6 +2,7 @@
 
 use kodecs_rtsp::{Codec, Depacketizer, Description, Error, Frame, ParameterSet, SenderReport, Stream};
 use proptest::prelude::*;
+use std::num::NonZeroUsize;
 
 const AVC: &str = "video H264/90000 packetization-mode=1";
 const HEVC: &str = "video H265/90000";
@@ -19,7 +20,8 @@ fn stream(format: &str) -> Stream {
 }
 
 fn receiver(format: &str) -> Depacketizer<u16> {
-	Depacketizer::new(&stream(format), 65535).unwrap()
+	let stream = stream(format);
+	Depacketizer::new(&stream.track().unwrap(), NonZeroUsize::new(65535).unwrap()).unwrap()
 }
 
 fn packet(seq: u16, ts: u32, marker: bool, body: &[u8]) -> Vec<u8> {
@@ -45,8 +47,23 @@ fn interleaving_is_rejected_before_setup() {
 		"audio mpeg4-generic/48000/2 config=1190;indexLength=0",
 		"audio mpeg4-generic/44100/2 config=1190",
 	] {
-		assert_eq!(stream(fmt).codec, Codec::Unsupported, "{fmt}");
+		let skipped = stream(fmt);
+		assert_eq!(skipped.codec(), &Codec::Unsupported, "{fmt}");
+		assert_eq!(skipped.track(), None, "{fmt}");
 	}
+}
+
+#[test]
+fn depacketizer_is_poisoned_after_rtp_or_rtcp_error() {
+	let mut rtp = receiver(OPUS);
+	assert_eq!(rtp.rtp(0, &packet(0, 0, true, &[3, 0])).unwrap_err(), Error::Payload);
+	assert_eq!(rtp.rtp(0, &packet(1, 0, true, &[0xf8])).unwrap_err(), Error::State);
+	assert_eq!(rtp.rtcp(&sr(0)).unwrap_err(), Error::State);
+
+	let mut rtcp = receiver(OPUS);
+	assert_eq!(rtcp.rtcp(&[]).unwrap_err(), Error::Rtcp);
+	assert_eq!(rtcp.rtcp(&sr(0)).unwrap_err(), Error::State);
+	assert_eq!(rtcp.rtp(0, &packet(1, 0, true, &[0xf8])).unwrap_err(), Error::State);
 }
 
 #[test]
@@ -226,7 +243,8 @@ fn invalid_units_fail_as_a_whole() {
 			"{fmt} {payload:?}"
 		);
 	}
-	let mut d = Depacketizer::new(&stream(AVC), 6).unwrap();
+	let stream = stream(AVC);
+	let mut d = Depacketizer::new(&stream.track().unwrap(), NonZeroUsize::new(6).unwrap()).unwrap();
 	assert!(push(&mut d, 1, 0, false, &[124, 133, 7]).is_empty());
 	assert_eq!(d.rtp(0, &packet(2, 0, true, &[124, 69, 8])).unwrap_err(), Error::Limit);
 }
