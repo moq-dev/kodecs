@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.4](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.3...kodecs-srt-v0.8.4) - 2026-12-29
+
+### Other
+
+- Stop Rattle build scripts from busting caches on PATH and Rust shell edits ([#799](https://github.com/moq-dev/kodecs/pull/799))
+
 ## [0.8.3](https://github.com/moq-dev/kodecs/compare/kodecs-srt-v0.8.2...kodecs-srt-v0.8.3) - 2026-12-28
 
 ### Other

@@ -64,9 +64,9 @@ dependencies = [
 
 [[package]]
 name = "bitflags"
-version = "2.13.2"
+version = "2.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
 
 [[package]]
 name = "block-buffer"
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-aac"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "kodecs-aac-harness"
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-aec"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "kodecs-aec-harness"
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-alsa"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bitflags",
  "libc",
@@ -344,11 +344,11 @@ dependencies = [
 
 [[package]]
 name = "kodecs-flv"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "kodecs-h264"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "klaw",
 ]
@@ -378,18 +378,18 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h265"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "klaw",
 ]
 
 [[package]]
 name = "kodecs-mp4"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "kodecs-mpegts"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "kodecs-h264",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "cudarc",
  "kodecs-h264-harness",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kodecs-opus",
  "swole",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-pipewire"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bitflags",
  "klaw",
@@ -444,7 +444,7 @@ version = "0.0.0"
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "bytes",
  "klaw",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bytes",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-srt"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "aes",
  "aes-kw",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "bitflags",
  "kodecs-h264",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "kodecs-yuv"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "libc"

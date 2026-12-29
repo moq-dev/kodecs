@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.10.1...kodecs-vaapi-v0.11.0) - 2026-12-29
+
+### Added
+
+- *(kodecs-vaapi)* [**breaking**] replace raw libva exports and anyhow with typed APIs ([#830](https://github.com/moq-dev/kodecs/pull/830))
+- *(kodecs-h265)* [**breaking**] make parser API presence-safe and staged ([#790](https://github.com/moq-dev/kodecs/pull/790))
+
+### Other
+
+- Proven Rattle H.265 header writer in kodecs-h265 and VA-API migration ([#796](https://github.com/moq-dev/kodecs/pull/796))
+- Proven Rattle H.265 DPB in kodecs-h265 and VA-API migration ([#795](https://github.com/moq-dev/kodecs/pull/795))
+- audit and refresh workspace documentation ([#793](https://github.com/moq-dev/kodecs/pull/793))
+- Decode H.264 streams whose SPS understates level_idc ([#789](https://github.com/moq-dev/kodecs/pull/789))
+
 ## [0.10.1](https://github.com/moq-dev/kodecs/compare/kodecs-vaapi-v0.10.0...kodecs-vaapi-v0.10.1) - 2026-12-28
 
 ### Other

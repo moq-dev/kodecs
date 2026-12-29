@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-mpegts"
-version = "0.5.1"
+version = "0.6.0"
 description = "Sans-io MPEG transport stream demultiplexing, packetization, T-STD scheduling and clock recovery"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 readme = "README.md"
@@ -33,8 +33,8 @@ fuzz = []
 
 [dependencies]
 bytes = "1"
-kodecs-h264 = { path = "../kodecs-h264", version = "0.8.1", default-features = false }
-kodecs-h265 = { path = "../rattle/kodecs_h265", version = "0.5.0" }
+kodecs-h264 = { path = "../kodecs-h264", version = "0.9.0", default-features = false }
+kodecs-h265 = { path = "../rattle/kodecs_h265", version = "0.6.0" }
 rustc-hash = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 

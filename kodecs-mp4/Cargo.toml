@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-mp4"
-version = "0.1.0"
+version = "0.2.0"
 description = "Sans-I/O MP4 recording, repair, indexing and fragmented MP4 streaming"
 authors = ["Luke Curley <kixelated@gmail.com>"]
 keywords = ["mp4", "isobmff", "cmaf", "fmp4", "mux"]

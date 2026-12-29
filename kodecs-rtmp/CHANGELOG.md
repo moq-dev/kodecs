@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.8.1...kodecs-rtmp-v0.8.2) - 2026-12-29
+
+### Other
+
+- Accelerate verified byte/bit/CRC scanning and make H.265 slice-header parsing zero-alloc ([#827](https://github.com/moq-dev/kodecs/pull/827))
+- Eliminate 42–210 KiB audio stack copies (Slot/in-place init) and harden Opus/protocol rollbacks (do ... finally) ([#822](https://github.com/moq-dev/kodecs/pull/822))
+- Stop Rattle build scripts from busting caches on PATH and Rust shell edits ([#799](https://github.com/moq-dev/kodecs/pull/799))
+- audit and refresh workspace documentation ([#793](https://github.com/moq-dev/kodecs/pull/793))
+- *(kodecs-rtmp)* cover half-cycle and zero-delta chunk headers ([#782](https://github.com/moq-dev/kodecs/pull/782))
+
 ## [0.8.1](https://github.com/moq-dev/kodecs/compare/kodecs-rtmp-v0.8.0...kodecs-rtmp-v0.8.1) - 2026-12-28
 
 ### Other

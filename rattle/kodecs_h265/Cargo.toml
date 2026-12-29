@@ -1,6 +1,6 @@
 [package]
 name = "kodecs-h265"
-version = "0.5.0"
+version = "0.6.0"
 description = "H.265 bitstream parsing: NAL units, VPS, SPS with VUI and HRD, PPS, and slice headers"
 authors = ["The ChromiumOS Authors", "Discord", "Luke Curley <kixelated@gmail.com>"]
 # The parser retains cros-codecs' license and the bundled rbsp code includes MIT portions.

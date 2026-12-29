@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.8.0...kodecs-nvenc-v0.9.0) - 2026-12-29
+
+### Other
+
+- Hide kodecs-nvenc raw sys/cuvid bindings and make config and pinned buffers valid by construction ([#814](https://github.com/moq-dev/kodecs/pull/814))
+
 ## [0.8.0](https://github.com/moq-dev/kodecs/compare/kodecs-nvenc-v0.7.1...kodecs-nvenc-v0.8.0) - 2026-12-28
 
 ### Added

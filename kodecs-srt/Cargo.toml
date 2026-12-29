@@ -7,7 +7,7 @@ license = "Apache-2.0"
 repository.workspace = true
 readme = "README.md"
 
-version = "0.8.3"
+version = "0.8.4"
 edition.workspace = true
 rust-version.workspace = true
 include = [

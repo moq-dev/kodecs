@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.3.0...kodecs-alsa-v0.4.0) - 2026-12-29
+
+### Added
+
+- *(kodecs-alsa)* [**breaking**] make PCM streams direction-, state-, and format-typed ([#805](https://github.com/moq-dev/kodecs/pull/805))
+
 ## [0.3.0](https://github.com/moq-dev/kodecs/compare/kodecs-alsa-v0.2.5...kodecs-alsa-v0.3.0) - 2026-12-27
 
 ### Added

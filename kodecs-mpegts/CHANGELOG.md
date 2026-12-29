@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.5.1...kodecs-mpegts-v0.6.0) - 2026-12-29
+
+### Added
+
+- *(kodecs-h265)* [**breaking**] make parser API presence-safe and staged ([#790](https://github.com/moq-dev/kodecs/pull/790))
+
+### Other
+
+- Accelerate verified byte/bit/CRC scanning and make H.265 slice-header parsing zero-alloc ([#827](https://github.com/moq-dev/kodecs/pull/827))
+- Stop Rattle build scripts from busting caches on PATH and Rust shell edits ([#799](https://github.com/moq-dev/kodecs/pull/799))
+- *(mpegts)* stop warning captures racing other test threads ([#783](https://github.com/moq-dev/kodecs/pull/783))
+
 ## [0.5.1](https://github.com/moq-dev/kodecs/compare/kodecs-mpegts-v0.5.0...kodecs-mpegts-v0.5.1) - 2026-12-28
 
 ### Other

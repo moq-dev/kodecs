@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.8.1...kodecs-h264-v0.9.0) - 2026-12-29
+
+### Added
+
+- *(kodecs-h264)* port the Main encoder CABAC emitter to Rattle ([#809](https://github.com/moq-dev/kodecs/pull/809))
+
+### Other
+
+- Port kodecs-h264 intra prediction and deblocking to native Rattle ([#806](https://github.com/moq-dev/kodecs/pull/806))
+- Stop Rattle build scripts from busting caches on PATH and Rust shell edits ([#799](https://github.com/moq-dev/kodecs/pull/799))
+- audit and refresh workspace documentation ([#793](https://github.com/moq-dev/kodecs/pull/793))
+- Decode H.264 streams whose SPS understates level_idc ([#789](https://github.com/moq-dev/kodecs/pull/789))
+
 ## [0.8.1](https://github.com/moq-dev/kodecs/compare/kodecs-h264-v0.8.0...kodecs-h264-v0.8.1) - 2026-12-28
 
 ### Other
