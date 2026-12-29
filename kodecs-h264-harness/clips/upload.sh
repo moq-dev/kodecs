@@ -6,9 +6,9 @@
 #
 #   upload.sh FILE...
 #
-# Needs bws, jq, curl, sha1sum, and sha256sum. Kixel's Bitwarden Secrets Manager holds a B2 key
-# that can make keys but not write files, so this makes a key that can write only to the
-# bucket, for an hour, and deletes it on exit.
+# Needs Kixel's bws exec wrapper, jq, curl, sha1sum, and sha256sum. The B2 key in Bitwarden
+# can make keys but not write files, so this makes a key that can write only to the bucket
+# for an hour and deletes it on exit.
 set -euo pipefail
 
 bucket=kodecs-moq-dev
@@ -19,17 +19,19 @@ bucket=kodecs-moq-dev
 
 # Credentials and tokens reach curl on stdin, never in its arguments, which other users can list.
 authorize() {
-	curl -fsS -K - https://api.backblazeb2.com/b2api/v3/b2_authorize_account <<< "user = \"$1:$2\""
+	local user
+	export -n B2_KEY_ID B2_KEY
+	user=$(printf '%s:%s' "$B2_KEY_ID" "$B2_KEY" | jq -Rs .)
+	printf 'user = %s\n' "$user" | curl -fsS -K - https://api.backblazeb2.com/b2api/v3/b2_authorize_account
 }
 b2() {
 	local call=$1 token=$2 body=$3
 	curl -fsS -H @- -d "$body" "$api/b2api/v3/$call" <<< "Authorization: $token"
 }
 
-secrets=$(bws secret list)
-secret() { jq -r --arg key "$1" '.[] | select(.key == $key) | .value' <<< "$secrets"; }
-auth=$(authorize "$(secret b2-us-east-key-id)" "$(secret b2-us-east-key)")
-unset secrets
+# Run only authorize with the master key. The upload script receives the response alone.
+auth=$(bws exec -e B2_KEY_ID=b2-us-east-key-id -e B2_KEY=b2-us-east-key -- \
+	bash -euo pipefail -c "$(declare -f authorize); authorize")
 api=$(jq -r .apiInfo.storageApi.apiUrl <<< "$auth")
 download=$(jq -r .apiInfo.storageApi.downloadUrl <<< "$auth")
 account=$(jq -r .accountId <<< "$auth")
@@ -46,8 +48,15 @@ bucket_id=$(b2 b2_list_buckets "$token" "$(jq -nc --arg a "$account" --arg b "$b
 key=$(b2 b2_create_key "$token" "$(jq -nc --arg a "$account" --arg b "$bucket_id" \
 	'{accountId: $a, bucketId: $b, capabilities: ["writeFiles"], keyName: "kodecs-clips-upload", validDurationInSeconds: 3600}')")
 key_id=$(jq -r .applicationKeyId <<< "$key")
-trap 'b2 b2_delete_key "$token" "$(jq -nc --arg k "$key_id" "{applicationKeyId: \$k}")" > /dev/null' EXIT
-upload_token=$(authorize "$key_id" "$(jq -r .applicationKey <<< "$key")" | jq -r .authorizationToken)
+cleanup() {
+	b2 b2_delete_key "$token" "$(jq -nc --arg k "$key_id" '{applicationKeyId: $k}')" > /dev/null
+}
+trap cleanup EXIT
+upload_token=$(
+	B2_KEY_ID=$key_id
+	B2_KEY=$(jq -r .applicationKey <<< "$key")
+	authorize | jq -r .authorizationToken
+)
 unset key
 
 for file in "$@"; do
