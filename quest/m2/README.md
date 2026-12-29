@@ -12,6 +12,7 @@ opt-in Main/CABAC encoding, streaming slice headers, and API spike; H.264/H.265
 POC and AU-boundary unification; RTMP throughput; SRT zero-copy ring; browser
 WASM demo — migrated into Rattle as each port lands), rewriting
 `kodecs-vaapi` into a thin typed FFI shell over proven Rattle H.265 cores
-(`kodecs-vaapi-rewrite/`), developer
+(`kodecs-vaapi-rewrite/`), hardening public crate APIs to make caller misuse
+unrepresentable (`anti-misuse-apis/`), developer
 experience, and recurring upstream syncs,
 which run on their own schedule without waiting for `m1`.
