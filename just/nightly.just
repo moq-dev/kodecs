@@ -251,7 +251,8 @@ mutants *args:
 	just fetch-tests "${crates[@]}"
 	status=0
 	cargo mutants "${select[@]}" "$@" || status=$?
-	# 2 is a missed mutant and 3 a timeout. Any other failure left mutants untested.
+	# 2 is a missed mutant. 3 is one that made the tests hang, so they noticed it; a baseline that
+	# hangs is 4. Any other failure left mutants untested.
 	case $status in
 		0 | 2 | 3) .github/mutants-report.sh mutants.out/outcomes.json ;;
 		*) exit "$status" ;;
