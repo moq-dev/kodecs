@@ -120,3 +120,50 @@ fn slice(header: SliceHeader, independent: &mut Option<SliceHeader>, hash: &mut 
         whole.hash(hash);
     }
 }
+
+/// Drive the buffer on complete pictures with one slice each. Include the
+/// actual output slots and all live marks, including those kept after output.
+pub fn dpb_cases(bytes: &[u8]) -> u64 {
+    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut parser = CaseParser::new();
+    let mut tracker = PocTracker::new();
+    let mut core = crate::dpb::Core::new();
+    let mut units = Units::new(bytes);
+    let mut out = Vec::new();
+    'pictures: loop {
+        let Ok(Some(nalu)) = units.next(MAX_BYTES) else { break };
+        let kind = nalu.kind();
+        if kind == nal::SPS {
+            parser.parse_sps(&nalu).hash(&mut hash);
+        } else if kind == nal::PPS {
+            parser.parse_pps(&nalu).hash(&mut hash);
+        } else if kind == nal::END_OF_SEQUENCE {
+            core.flush(&mut out);
+            tracker.end_of_sequence();
+        } else if nalu.is_slice() {
+            let Ok(header) = parser.parse_slice(&nalu) else { break };
+            let Some(pps) = parser.pps(header.pic_parameter_set_id) else { break };
+            let Some(sps) = parser.sps(pps.seq_parameter_set_id) else { break };
+            if core.should_skip_rasl(kind) {
+                kind.hash(&mut hash);
+                continue;
+            }
+            let Ok((poc, update)) = tracker.derive(&nalu, &header, sps.log2_max_pic_order_cnt_lsb_minus4) else { break };
+            let prepared = core.prepare(kind, poc, &header, sps.clone(), &mut out);
+            prepared.hash(&mut hash);
+            let Ok(rps) = prepared else { break };
+            let lists = core.lists(rps, &header);
+            lists.hash(&mut hash);
+            if lists.is_err() { break; }
+            let Ok(value) = i32::try_from(poc.pic_order_cnt) else { break };
+            let stored = core.store(value, header.pic_output_flag, &mut out);
+            stored.hash(&mut hash);
+            if stored.is_err() { break; }
+            tracker.commit(update);
+            out.hash(&mut hash);
+        }
+    }
+    core.flush(&mut out);
+    out.hash(&mut hash);
+    hash.finish()
+}

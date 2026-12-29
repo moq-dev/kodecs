@@ -173,7 +173,7 @@ fn leaks_ambiguous_rebuild_sync_retains_the_failed_target() {
 	for picture in [p(2).to_vec(), idr()] {
 		let (mut decoder, mock) = decoder();
 		decoder.submit(&idr(), 0).unwrap();
-		let earlier = h265(&decoder).dpb.entries()[0].1.surface.id();
+		let earlier = h265(&decoder).dpb.entries()[0].handle.surface.id();
 		mock.take_calls();
 		{
 			let mut state = mock.state();
@@ -195,7 +195,7 @@ fn leaks_ambiguous_failed_target_keeps_the_context() {
 	for picture in [p(2).to_vec(), idr()] {
 		let (mut decoder, mock) = decoder();
 		decoder.submit(&idr(), 0).unwrap();
-		h265(&decoder).dpb.entries()[0].1.sync().unwrap();
+		h265(&decoder).dpb.entries()[0].handle.sync().unwrap();
 		{
 			let mut state = mock.state();
 			state.busy = true;
@@ -231,7 +231,7 @@ fn leaks_ambiguous_flush_poisons_what_follows() {
 		decoder.submit(&idr(), 0).unwrap();
 		decoder.submit(&pps_with_output_flag(), 0).unwrap();
 		decoder.submit(&p_with_output_flag(2, false), 2).unwrap();
-		let hidden = h265(&decoder).dpb.entries().last().unwrap().1.surface.id();
+		let hidden = h265(&decoder).dpb.entries().last().unwrap().handle.surface.id();
 		mock.state().surface_status.insert(hidden, SurfaceStatus::Busy);
 		mock.take_calls();
 		decoder.flush();

@@ -3,6 +3,13 @@
 H.265 bitstream syntax for Rust: NAL units, video, sequence, and picture
 parameter sets with their VUI and HRD, and slice segment headers, parsed.
 
+The [`dpb`] module adds the generic H.265 decoded picture buffer. Its Rattle
+core proves bounded slot state, reference-picture-set marking, reference-list
+construction, and C.5.2 output bumping. The safe Rust shell owns opaque handles
+such as VA surfaces and maps them to the proven slots. Generated Rattle runtime
+code is the crate's only `unsafe` boundary, and `dpb.rs` itself forbids unsafe
+code while preserving `UnwindSafe` and `RefUnwindSafe` for the handle container.
+
 - `Sps::parse` takes a borrowed `&Nalu` constructed with `Nalu::new(bytes, limit)`.
   `SpsMetadata::parse` reads catalog fields in one pass and keeps them when the VUI
   or trailing syntax is damaged. `Vps::parse` parses a complete VPS.

@@ -1,6 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+use Rattle.kodecs_h265.specs as specs
+from std.List use ◌++◌
+from RattleGenerated.Prelude use None
 use Rattle.kodecs_h265.crate.given as given
 from Rattle.kodecs_h265.specs use Below, HrdsWithin, LayersWithin, SetsWithin, Upto15
 from Rattle.rbsp.specs use Reads, left
@@ -99,3 +102,61 @@ slice-read_entry_points = record { entry_points = λ now. Reads now.r.old × (le
 
 abbrev pub slice-impl-SliceHeader-read {𝓁} : given.slice-impl-SliceHeader-read-given {𝓁, _}
 slice-impl-SliceHeader-read = record { align = λ now. Reads now.r.old; align-measure = λ now. left now.r }
+
+abbrev pub dpb-pruned {𝓁} : given.dpb-pruned-given {𝓁, _}
+dpb-pruned = record {
+  frames = λ now. now.all ++ specs.pruned now.frames-iterator ≡ specs.pruned now.args.frames.now;
+}
+
+abbrev pub dpb-shown {𝓁} : given.dpb-shown-given {𝓁, _}
+dpb-shown = record {
+  frames = λ now. now.all ++ specs.shown now.slot now.frames-iterator ≡ specs.shown now.slot now.args.frames.now;
+}
+
+
+abbrev pub dpb-holds {𝓁} : given.dpb-holds-given {𝓁, _}
+dpb-holds = record {
+  frames = λ now. specs.holds now.slot now.frames-iterator ≡ specs.holds now.slot now.args.frames.now;
+}
+
+abbrev pub dpb-earliest {𝓁} : given.dpb-earliest-given {𝓁, _}
+dpb-earliest = record {
+  frames = λ now. specs.earliest now.best now.frames-iterator ≡ specs.earliest None now.args.frames.now;
+}
+
+
+abbrev pub dpb-vacant {𝓁} : given.dpb-vacant-given {𝓁, _}
+dpb-vacant = record {
+  slot = λ now. (now.slot ≤ specs.below now.slot now.args.frames.now) × (now.slot ≤ 16);
+  slot-measure = λ now. 17 - now.slot;
+}
+
+
+abbrev pub dpb-used {𝓁} : given.dpb-used-given {𝓁, _}
+dpb-used = record {
+  frames = λ now. specs.used now.poc now.frames-iterator ≡ specs.used now.poc now.args.frames.now;
+}
+
+abbrev pub dpb-has_slot {𝓁} : given.dpb-has_slot-given {𝓁, _}
+dpb-has_slot = record {
+  entries = λ now. specs.named now.slot now.entries-iterator ≡ specs.named now.slot now.args.list.now;
+}
+
+abbrev pub dpb-marked {𝓁} : given.dpb-marked-given {𝓁, _}
+dpb-marked = record {
+  frames = λ now. now.all ++ specs.marked now.args.rps.now now.frames-iterator ≡ specs.marked now.args.rps.now now.args.frames.now;
+}
+
+abbrev pub dpb-aged {𝓁} : given.dpb-aged-given {𝓁, _}
+dpb-aged = record {
+  frames = λ now. now.all ++ specs.aged now.poc now.frames-iterator ≡ specs.aged now.poc now.args.frames.now;
+}
+
+abbrev pub dpb-impl-Core-output {𝓁} : given.dpb-impl-Core-output-given {𝓁, _}
+dpb-impl-Core-output = record {
+  waiting = λ now. specs.Sound now.self.old;
+  waiting-measure = λ now. specs.waiting now.self.frames;
+}
+
+abbrev pub cases-dpb_cases {𝓁} : given.cases-dpb_cases-given {𝓁, _}
+cases-dpb_cases = record { pictures = λ now. specs.Sound now.core; pictures-measure = λ now. length now.units.rest.now }

@@ -85,5 +85,4 @@ stateless) share one proven writer, while keeping AV1 OBU writing local in
 
 ## Related
 
-- [H.265 DPB](/quest/m2/kodecs-vaapi-rewrite/h265-dpb.md)
 - [typed API and shell](/quest/m2/kodecs-vaapi-rewrite/typed-api-and-shell.md)

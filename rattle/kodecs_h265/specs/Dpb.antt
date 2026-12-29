@@ -1,0 +1,106 @@
+-- Properties of the H.265 buffer, in decoding order. Slot and C.5.2.4
+-- selection proofs follow the frame-only buffer in kodecs-h264.
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, length, ltb, min, not, true, ℕ, ℤ, ⊤, ◌&&◌, ◌+◌,
+    ◌<◌, ◌≤◌, ◌≤ℤ◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.kodecs_h265.types use dpb-Core as Core, dpb-Frame as Frame, dpb-RefPicSet as Rps,
+    dpb-Reference as Reference, Unused, ShortTerm, LongTerm
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub is_reference : Frame → Bool
+is_reference frame = elim frame.reference [ Unused ↦ false | ShortTerm ↦ true | LongTerm ↦ true ]
+
+abbrev pub named : ℕ → List (Option ℕ) → Bool
+named _ [] = false
+named slot (None ∷ rest) = named slot rest
+named slot (Some it ∷ rest) = eqb it slot || named slot rest
+
+abbrev pub mark : Rps → Frame → Reference
+mark r f = cond (is_reference f)
+    (cond (named f.slot r.lt_curr || named f.slot r.lt_foll) LongTerm
+      (cond (named f.slot r.st_curr_before || named f.slot r.st_curr_after || named f.slot r.st_foll) ShortTerm Unused))
+    Unused
+
+abbrev pub marked : Rps → List Frame → List Frame
+marked _ [] = []
+marked r (f ∷ rest) = record f { reference = mark r f } ∷ marked r rest
+
+abbrev pub aged : ℤ → List Frame → List Frame
+aged _ [] = []
+aged poc (f ∷ rest) =
+    record f { latency = cond (f.waiting && ltb_ℤ poc f.poc) (min (f.latency + 1) 4294967295) f.latency } ∷ aged poc rest
+
+abbrev pub used : ℤ → List Frame → Bool
+used _ [] = false
+used poc (f ∷ rest) = (is_reference f && eqb_ℤ f.poc poc) || used poc rest
+
+-- Output-only frames never become references again.
+abbrev pub Unique : List Frame → Type 0
+Unique [] = ⊤
+Unique (f ∷ rest) = (is_reference f ≡ true → used f.poc rest ≡ false) × Unique rest
+
+abbrev pub is_kept : Frame → Bool
+is_kept frame = frame.waiting || is_reference frame
+
+abbrev pub pruned : List Frame → List Frame
+pruned [] = []
+pruned (frame ∷ rest) = cond (is_kept frame) (frame ∷ pruned rest) (pruned rest)
+
+abbrev pub show : ℕ → Frame → Frame
+show slot frame = record frame { waiting = frame.waiting && not (eqb frame.slot slot) }
+
+abbrev pub shown : ℕ → List Frame → List Frame
+shown _ [] = []
+shown slot (frame ∷ rest) = show slot frame ∷ shown slot rest
+
+abbrev pub waiting : List Frame → ℕ
+waiting [] = 0
+waiting (frame ∷ rest) = cond frame.waiting 1 0 + waiting rest
+
+abbrev pub holds : ℕ → List Frame → Bool
+holds _ [] = false
+holds slot (frame ∷ rest) = eqb frame.slot slot || holds slot rest
+
+-- How many frames have a slot below this one.
+abbrev pub below : ℕ → List Frame → ℕ
+below _ [] = 0
+below slot (frame ∷ rest) = cond (ltb frame.slot slot) 1 0 + below slot rest
+
+-- ---- Picking one, the first of those that are equal
+
+abbrev pub sooner : Frame → Option Frame → Option Frame
+sooner frame None = Some frame
+sooner frame (Some other) = cond (ltb_ℤ frame.poc other.poc) (Some frame) (Some other)
+
+abbrev pub earliest : Option Frame → List Frame → Option Frame
+earliest best [] = best
+earliest best (frame ∷ rest) = earliest (cond frame.waiting (sooner frame best) best) rest
+
+-- No two frames share a slot, and slots are below 17.
+abbrev pub Slots : List Frame → Type 0
+Slots [] = ⊤
+Slots (frame ∷ rest) = (frame.slot < 17) × (holds frame.slot rest ≡ false) × Slots rest
+
+-- What waits doesn't precede what went out.
+abbrev pub Past : ℤ → List Frame → Type 0
+Past _ [] = ⊤
+Past poc (frame ∷ rest) = (frame.waiting ≡ true → poc ≤ℤ frame.poc) × Past poc rest
+
+abbrev pub Has : Frame → List Frame → Type 0
+Has it [] = ⊥
+Has it (frame ∷ rest) = (frame ≡ it) ⊎ Has it rest
+
+
+abbrev pub Sound : Core → Type 0
+Sound it = (length it.frames ≤ 16) × Slots it.frames × Unique it.frames × (it.size ≤ 16)
+
+-- One bump removes exactly one waiting picture. Every picture still
+-- waiting has at least its POC, so repeated bumps are monotone.
+abbrev pub Bumps : Core → List ℕ → Bool → Core → List ℕ → Type 0
+Bumps old was false new out = (new ≡ old) × (out ≡ was) × (waiting old.frames ≡ 0)
+Bumps old was true new out =
+    (it : Frame) × (earliest None old.frames ≡ Some it) × (out ≡ was ++ [ it.slot ])
+      × (new ≡ record old { frames = pruned (shown it.slot old.frames) })
+      × (waiting new.frames + 1 ≡ waiting old.frames)
+      × Past it.poc old.frames × Past it.poc new.frames

@@ -1,0 +1,167 @@
+-- Induction over the frames, following kodecs-h264/proofs/Frames.antt.
+from RattleGenerated.Prelude use
+    None, Option, Some, cond, eqb, false, inl, inr, length, refl, true, ℕ, ℤ, ◌+◌, ◌<◌, ◌≤◌, ◌≤ℤ◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.kodecs_h265.types use dpb-Frame as Frame, dpb-RefPicSet as Rps
+from Rattle.kodecs_h265.specs use
+    Past, Has, Slots, Unique, aged, below, earliest, holds, is_reference, mark, marked, pruned, shown, sooner, used, waiting
+from std.List use List, [], ◌++◌, ◌∷◌
+
+pub shown_absent : (slot : ℕ) (xs : List Frame) → holds slot xs ≡ false → shown slot xs ≡ xs
+shown_absent _ [] _ = refl
+shown_absent slot (x ∷ xs) free = grind (shown_absent slot xs)
+
+pub has_holds : (it : Frame) (xs : List Frame) → Has it xs → holds it.slot xs ≡ true
+has_holds it [] has = absurd has
+has_holds it (x ∷ xs) (inl same) = grind
+has_holds it (x ∷ xs) (inr has) = grind (has_holds it xs has)
+
+pub waiting_shown : (it : Frame) (xs : List Frame) → Slots xs → Has it xs → it.waiting ≡ true
+    → waiting (shown it.slot xs) + 1 ≡ waiting xs
+waiting_shown it [] _ has _ = absurd has
+waiting_shown it (x ∷ xs) slots (inl same) waits = grind (shown_absent it.slot xs)
+waiting_shown it (x ∷ xs) slots (inr has) waits = grind (waiting_shown it xs slots.2 has waits, has_holds it xs has)
+
+pub length_pruned : (xs : List Frame) → length (pruned xs) ≤ length xs
+length_pruned [] = omega
+length_pruned (x ∷ xs) = grind (length_pruned xs)
+
+pub waiting_pruned : (xs : List Frame) → waiting (pruned xs) ≡ waiting xs
+waiting_pruned [] = refl
+waiting_pruned (x ∷ xs) = grind (waiting_pruned xs)
+
+pub holds_pruned : (slot : ℕ) (xs : List Frame) → holds slot xs ≡ false → holds slot (pruned xs) ≡ false
+holds_pruned _ [] _ = refl
+holds_pruned slot (x ∷ xs) free = grind (holds_pruned slot xs)
+
+pub slots_pruned : (xs : List Frame) → Slots xs → Slots (pruned xs)
+slots_pruned [] _ = tt
+slots_pruned (x ∷ xs) known = grind (slots_pruned xs known.2, holds_pruned x.slot xs)
+
+pub after_pruned : (poc : ℤ) (xs : List Frame) → Past poc xs → Past poc (pruned xs)
+after_pruned _ [] _ = tt
+after_pruned poc (x ∷ xs) known = grind (after_pruned poc xs known.1)
+
+pub length_shown : (slot : ℕ) (xs : List Frame) → length (shown slot xs) ≡ length xs
+length_shown _ [] = refl
+length_shown slot (x ∷ xs) = grind (length_shown slot xs)
+
+pub holds_shown : (slot other : ℕ) (xs : List Frame) → holds other (shown slot xs) ≡ holds other xs
+holds_shown _ _ [] = refl
+holds_shown slot other (x ∷ xs) = grind (holds_shown slot other xs)
+
+pub slots_shown : (slot : ℕ) (xs : List Frame) → Slots xs → Slots (shown slot xs)
+slots_shown _ [] _ = tt
+slots_shown slot (x ∷ xs) known = grind (slots_shown slot xs known.2, holds_shown slot x.slot xs)
+
+pub after_shown : (poc : ℤ) (slot : ℕ) (xs : List Frame) → Past poc xs → Past poc (shown slot xs)
+after_shown _ _ [] _ = tt
+after_shown poc slot (x ∷ xs) known = grind (after_shown poc slot xs known.1)
+
+-- ---- Picking a frame
+
+pub earliest_has : (best : Option Frame) (xs : List Frame) (it : Frame) → earliest best xs ≡ Some it
+    → (best ≡ Some it) ⊎ (Has it xs × (it.waiting ≡ true))
+earliest_has best [] it found = inl found
+earliest_has best (x ∷ xs) it found = grind (earliest_has (cond x.waiting (sooner x best) best) xs it found)
+
+pub earliest_least : (best : Option Frame) (xs : List Frame) (it : Frame) → earliest best xs ≡ Some it
+    → Past it.poc xs × ((other : Frame) → best ≡ Some other → it.poc ≤ℤ other.poc)
+earliest_least best [] it found = (tt, λ other is. grind)
+earliest_least best (x ∷ xs) it found = grind (earliest_least (cond x.waiting (sooner x best) best) xs it found)
+
+pub earliest_some : (best : Frame) (xs : List Frame) → earliest (Some best) xs ≢ None
+earliest_some best [] none = grind
+earliest_some best (x ∷ xs) none = grind (earliest_some best xs, earliest_some x xs)
+
+pub earliest_none : (xs : List Frame) → earliest None xs ≡ None → waiting xs ≡ 0
+earliest_none [] _ = refl
+earliest_none (x ∷ xs) none = grind (earliest_none xs, earliest_some x xs)
+
+pub holds_append : (slot : ℕ) (xs : List Frame) (new : Frame) → holds slot (xs ++ [ new ]) ≡ holds slot xs || eqb new.slot slot
+holds_append slot [] new = grind
+holds_append slot (x ∷ xs) new = grind (holds_append slot xs new)
+
+pub slots_append : (xs : List Frame) (new : Frame) → Slots xs → new.slot < 17 → holds new.slot xs ≡ false → Slots (xs ++ [ new ])
+slots_append [] new _ under _ = grind
+slots_append (x ∷ xs) new known under free = grind (slots_append xs new known.2 under, holds_append x.slot xs new)
+
+pub below_length : (slot : ℕ) (xs : List Frame) → below slot xs ≤ length xs
+below_length _ [] = omega
+below_length slot (x ∷ xs) = grind (below_length slot xs)
+
+pub below_same : (slot : ℕ) (xs : List Frame) → below slot xs ≤ below (slot + 1) xs
+below_same _ [] = omega
+below_same slot (x ∷ xs) = grind (below_same slot xs)
+
+pub below_next : (slot : ℕ) (xs : List Frame) → holds slot xs ≡ true → below slot xs < below (slot + 1) xs
+below_next _ [] held = grind
+below_next slot (x ∷ xs) held = grind (below_next slot xs, below_same slot xs)
+
+-- Marking can forget references but cannot make a non-reference a reference.
+pub marked_ref : (r : Rps) (x : Frame) → is_reference (record x { reference = mark r x }) ≡ true → is_reference x ≡ true
+marked_ref r x kept = grind
+
+pub length_marked : (r : Rps) (xs : List Frame) → length (marked r xs) ≡ length xs
+length_marked _ [] = refl
+length_marked r (x ∷ xs) = grind (length_marked r xs)
+
+pub holds_marked : (r : Rps) (slot : ℕ) (xs : List Frame) → holds slot (marked r xs) ≡ holds slot xs
+holds_marked _ _ [] = refl
+holds_marked r slot (x ∷ xs) = grind (holds_marked r slot xs)
+
+pub slots_marked : (r : Rps) (xs : List Frame) → Slots xs → Slots (marked r xs)
+slots_marked _ [] _ = tt
+slots_marked r (x ∷ xs) known = grind (slots_marked r xs known.2, holds_marked r x.slot xs)
+
+pub unused_marked : (r : Rps) (p : ℤ) (xs : List Frame) → used p xs ≡ false → used p (marked r xs) ≡ false
+unused_marked _ _ [] _ = refl
+unused_marked r p (x ∷ xs) none = grind (unused_marked r p xs, marked_ref r x)
+
+pub unique_marked : (r : Rps) (xs : List Frame) → Unique xs → Unique (marked r xs)
+unique_marked _ [] _ = tt
+unique_marked r (x ∷ xs) known = grind (unique_marked r xs known.1, unused_marked r x.poc xs, marked_ref r x)
+
+pub length_aged : (poc : ℤ) (xs : List Frame) → length (aged poc xs) ≡ length xs
+length_aged _ [] = refl
+length_aged poc (x ∷ xs) = grind (length_aged poc xs)
+
+pub holds_aged : (poc : ℤ) (slot : ℕ) (xs : List Frame) → holds slot (aged poc xs) ≡ holds slot xs
+holds_aged _ _ [] = refl
+holds_aged poc slot (x ∷ xs) = grind (holds_aged poc slot xs)
+
+pub slots_aged : (poc : ℤ) (xs : List Frame) → Slots xs → Slots (aged poc xs)
+slots_aged _ [] _ = tt
+slots_aged poc (x ∷ xs) known = grind (slots_aged poc xs known.2, holds_aged poc x.slot xs)
+
+pub unused_aged : (poc : ℤ) (p : ℤ) (xs : List Frame) → used p xs ≡ false → used p (aged poc xs) ≡ false
+unused_aged _ _ [] _ = refl
+unused_aged poc p (x ∷ xs) none = grind (unused_aged poc p xs)
+
+pub unique_aged : (poc : ℤ) (xs : List Frame) → Unique xs → Unique (aged poc xs)
+unique_aged _ [] _ = tt
+unique_aged poc (x ∷ xs) known = grind (unique_aged poc xs known.1, unused_aged poc x.poc xs)
+
+pub unused_shown : (slot : ℕ) (p : ℤ) (xs : List Frame) → used p xs ≡ false → used p (shown slot xs) ≡ false
+unused_shown _ _ [] _ = refl
+unused_shown slot p (x ∷ xs) none = grind (unused_shown slot p xs)
+
+pub unique_shown : (slot : ℕ) (xs : List Frame) → Unique xs → Unique (shown slot xs)
+unique_shown _ [] _ = tt
+unique_shown slot (x ∷ xs) known = grind (unique_shown slot xs known.1, unused_shown slot x.poc xs)
+
+pub unused_pruned :  (p : ℤ) (xs : List Frame) → used p xs ≡ false → used p (pruned xs) ≡ false
+unused_pruned  _ [] _ = refl
+unused_pruned  p (x ∷ xs) none = grind (unused_pruned  p xs)
+
+pub unique_pruned :  (xs : List Frame) → Unique xs → Unique (pruned xs)
+unique_pruned  [] _ = tt
+unique_pruned  (x ∷ xs) known = grind (unique_pruned  xs known.1, unused_pruned  x.poc xs)
+
+pub unused_append : (p : ℤ) (xs : List Frame) (new : Frame) → used p xs ≡ false → new.poc ≢ p
+    → used p (xs ++ [ new ]) ≡ false
+unused_append p [] new _ apart = grind
+unused_append p (x ∷ xs) new none apart = grind (unused_append p xs new)
+
+pub unique_append : (xs : List Frame) (new : Frame) → Unique xs → used new.poc xs ≡ false → Unique (xs ++ [ new ])
+unique_append [] new _ _ = grind
+unique_append (x ∷ xs) new known free = grind (unique_append xs new known.1, unused_append x.poc xs new)

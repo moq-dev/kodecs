@@ -52,7 +52,7 @@ in `specs/Allows.antt`, staged automatically by `just/rattle.py` and `snek/src/p
      emit the current non-reference picture, and `[u8; 32]` + len for reference
      lists) or `Slot`-backed fixed storage, translating to the unchanged public Rust
      `Dpb<H>` API in `kodecs-h264/src/dpb.rs` (and coordinating with
-     [h265-dpb](/quest/m2/kodecs-vaapi-rewrite/h265-dpb.md) so
+     h265-dpb so
      `rattle/kodecs_h265/src/dpb.rt` follows the same zero-alloc pattern if
      already landed).
    - Add `kodecs-h264/specs/Allows.antt` with `("", allocations)` as the crate
@@ -75,5 +75,4 @@ in `specs/Allows.antt`, staged automatically by `just/rattle.py` and `snek/src/p
 
 - [allows-fallible-alloc](/quest/m2/rattle-advanced-features/allows-fallible-alloc.md) - companion OOM-free certification for allocating container/protocol cores
 - [fast-scanning-and-h265-zero-alloc](/quest/m2/rattle-advanced-features/fast-scanning-and-h265-zero-alloc.md) - extends `no_more` to H.265 streaming slice-header parsing
-- [h265-dpb](/quest/m2/kodecs-vaapi-rewrite/h265-dpb.md) - sibling DPB core that can share the fixed-array zero-alloc layout
 - [syntax-and-transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - concurrent `kodecs-h264` port kept unblocked by crate-default `allocations`

@@ -11,16 +11,14 @@
 //! rather than the DPB size, so a stream coded without reordering comes out the
 //! moment each picture decodes.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _};
+use kodecs_h265::dpb::{Dpb, Entry as DpbEntry, Picture as PictureData, RefPicSet, Reference};
 use kodecs_h265::{Nalu, ParseError, Parser, Pps, ScalingLists, SliceHeader, SliceType, Sps, Unit};
 
 use super::{run, Bounds, DecodeErrorKind, Format, Handle, Health, Sequence};
-use crate::codec::h265::dpb::{Dpb, DpbEntry};
-use crate::codec::h265::picture::{PictureData, Reference};
 use crate::codec::Codec;
 use crate::{
 	bindings, Display, Picture, VAProfile, VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_LONG_TERM_REFERENCE,
@@ -68,9 +66,6 @@ pub(super) struct Decoder {
 	dpb: Dpb<Handle>,
 	/// PrevTid0Pic and stream-start state of 8.3.1.
 	pub(crate) poc_tracker: kodecs_h265::PocTracker,
-	/// NoRaslOutputFlag of the last IRAP picture, which decides whether the
-	/// RASL pictures after it can be decoded at all.
-	irap_no_rasl_output_flag: bool,
 	/// VA state for the active sequence, rebuilt when the SPS changes something
 	/// the config, context, or surface pool depends on.
 	pub(super) sequence: Option<Rc<Sequence>>,
@@ -119,83 +114,6 @@ struct CurrentPicture<'a> {
 	last_slice: Option<(bindings::VASliceParameterBufferHEVC, Nalu<'a>)>,
 }
 
-/// The reference picture set of one picture (8.3.2). A missing entry is a
-/// reference the stream names but the DPB does not hold.
-#[derive(Default)]
-struct RefPicSet {
-	st_curr_before: Vec<Option<DpbEntry<Handle>>>,
-	st_curr_after: Vec<Option<DpbEntry<Handle>>>,
-	st_foll: Vec<Option<DpbEntry<Handle>>>,
-	lt_curr: Vec<Option<DpbEntry<Handle>>>,
-	lt_foll: Vec<Option<DpbEntry<Handle>>>,
-}
-
-impl RefPicSet {
-	fn lists(&self) -> [&[Option<DpbEntry<Handle>>]; 5] {
-		[
-			&self.st_curr_before,
-			&self.st_curr_after,
-			&self.st_foll,
-			&self.lt_curr,
-			&self.lt_foll,
-		]
-	}
-
-	/// 8.3.4: the reference picture lists of a slice, each as long as the
-	/// slice's active reference count.
-	fn ref_pic_lists(&self, hdr: &SliceHeader) -> anyhow::Result<[Vec<Option<DpbEntry<Handle>>>; 2]> {
-		if matches!(hdr.type_, SliceType::I) {
-			return Ok(Default::default());
-		}
-
-		// RefPicListTemp0 and RefPicListTemp1 (8-8, 8-10) repeat these until
-		// they are long enough, so an entry is picked modulo their length.
-		let before = || self.st_curr_before.iter();
-		let after = || self.st_curr_after.iter();
-		let long = || self.lt_curr.iter();
-		let temp0: Vec<_> = before().chain(after()).chain(long()).collect();
-		if temp0.is_empty() {
-			return Err(anyhow!(DecodeErrorKind::MissingReference)
-				.context("invalid stream: an inter slice whose reference picture set holds nothing to predict from"));
-		}
-		let temp1: Vec<_> = after().chain(before()).chain(long()).collect();
-
-		let rplm = &hdr.ref_pic_list_modification;
-		let build = |temp: &[&Option<DpbEntry<Handle>>], active_minus1: u8, modified: bool, entries: &[u32]| {
-			(0..=usize::from(active_minus1))
-				.map(|index| {
-					// 8-9 and 8-11.
-					let index = if modified {
-						entries.get(index).map_or(index, |&entry| entry as usize)
-					} else {
-						index
-					};
-					temp[index % temp.len()].clone()
-				})
-				.collect::<Vec<_>>()
-		};
-
-		let list0 = build(
-			&temp0,
-			hdr.num_ref_idx_l0_active_minus1,
-			rplm.ref_pic_list_modification_flag_l0,
-			&rplm.list_entry_l0,
-		);
-		let list1 = if matches!(hdr.type_, SliceType::B) {
-			build(
-				&temp1,
-				hdr.num_ref_idx_l1_active_minus1,
-				rplm.ref_pic_list_modification_flag_l1,
-				&rplm.list_entry_l1,
-			)
-		} else {
-			Vec::new()
-		};
-
-		Ok([list0, list1])
-	}
-}
-
 impl Decoder {
 	pub(super) fn new(display: Display) -> Self {
 		Self {
@@ -203,7 +121,6 @@ impl Decoder {
 			parser: Parser::new(MAX_ACCESS_UNIT_BYTES),
 			dpb: Dpb::default(),
 			poc_tracker: kodecs_h265::PocTracker::default(),
-			irap_no_rasl_output_flag: false,
 			sequence: None,
 			ready: Vec::new(),
 			health: Rc::default(),
@@ -233,7 +150,7 @@ impl Decoder {
 				}
 				Rollback::Drain => {
 					self.reset();
-					self.irap_no_rasl_output_flag = true;
+					let _ = self.dpb.lose_irap();
 				}
 			}
 		}
@@ -341,9 +258,8 @@ impl Decoder {
 
 	/// Moves everything left in the DPB to the ready queue.
 	fn drain(&mut self) {
-		self.ready.extend(self.dpb.drain().into_iter().map(|entry| entry.1));
-		// What is left is reference pictures already output.
-		self.dpb.clear();
+		self.ready
+			.extend(self.dpb.drain().into_iter().map(|entry| entry.handle));
 	}
 
 	/// Applies `sps`, rebuilding the VA config, context, and surface pool if it
@@ -352,7 +268,7 @@ impl Decoder {
 		let format = format(sps)?;
 		self.bounds
 			.check(format.coded, sps.profile_tier_level.general_level_idc)?;
-		self.dpb.set_max_num_pics(format.max_dpb_frames);
+		self.dpb.configure(format.max_dpb_frames, sps)?;
 
 		if self.sequence.as_ref().map(|sequence| &sequence.format) == Some(&format) {
 			return Ok(());
@@ -383,7 +299,7 @@ impl Decoder {
 		rollback: &mut Rollback,
 	) -> anyhow::Result<Option<CurrentPicture<'a>>> {
 		// Before the sequence it names, which nothing else may ever use, can replace the active one.
-		if (8..=9).contains(&slice.nalu.kind()) && self.irap_no_rasl_output_flag {
+		if self.dpb.should_skip_rasl(slice.nalu.kind()) {
 			tracing::debug!("skipping RASL picture with POC LSB {}", slice.header.pic_order_cnt_lsb);
 			return Ok(None);
 		}
@@ -410,17 +326,27 @@ impl Decoder {
 			}
 		}
 
-		let max_pic_order_cnt_lsb = 1 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
 		let (poc, poc_update) = self
 			.poc_tracker
 			.derive(&slice.nalu, &slice.header, sps.log2_max_pic_order_cnt_lsb_minus4)
 			.context("picture order count overflows")?;
-		let pic = PictureData::new_from_poc(&slice.header, slice.nalu.kind(), poc);
+		let poc_value = i32::try_from(poc.pic_order_cnt).context("picture order count overflows i32")?;
+		let pic = PictureData {
+			nalu_type: slice.nalu.kind(),
+			no_rasl_output_flag: poc.no_rasl_output_flag,
+			pic_order_cnt_val: poc_value,
+			no_output_of_prior_pics_flag: poc.no_output_of_prior_pics_flag,
+			pic_output_flag: slice.header.pic_output_flag,
+			short_term_ref_pic_set_size_bits: slice.header.st_rps_bits,
+		};
 
-		let rps = self.derive_rps(slice, &sps, &pic, max_pic_order_cnt_lsb)?;
-		self.update_dpb_before_decoding(&pic, &sps);
+		let (rps, bumped) = self
+			.dpb
+			.prepare_picture(pic, poc, &slice.header, &sps)
+			.map_err(|error| anyhow!(DecodeErrorKind::MissingReference).context(error.to_string()))?;
+		self.ready.extend(bumped.into_iter().map(|entry| entry.handle));
 
-		let references = self.dpb.get_all_references();
+		let references = self.dpb.references();
 		if references.len() > MAX_VA_REFERENCES {
 			bail!(
 				"invalid stream: {} reference pictures, more than the {MAX_VA_REFERENCES} a picture can use",
@@ -441,7 +367,6 @@ impl Decoder {
 		}
 
 		if (16..=23).contains(&pic.nalu_type) {
-			self.irap_no_rasl_output_flag = pic.no_rasl_output_flag;
 			*rollback = Rollback::Drain;
 		}
 		// What the picture or its rollback discarded may have failed to sync.
@@ -457,132 +382,6 @@ impl Decoder {
 			picture,
 			last_slice: None,
 		}))
-	}
-
-	/// 8.3.2: derives the current picture's reference picture set and marks the
-	/// DPB to match it.
-	fn derive_rps(
-		&mut self,
-		slice: &Slice,
-		sps: &Sps,
-		pic: &PictureData,
-		max_pic_order_cnt_lsb: i32,
-	) -> anyhow::Result<RefPicSet> {
-		let hdr = &slice.header;
-
-		if (16..=23).contains(&pic.nalu_type) && pic.no_rasl_output_flag {
-			self.dpb.mark_all_as_unused_for_ref();
-		}
-
-		let mut rps = RefPicSet::default();
-		if !matches!(pic.nalu_type, 19 | 20) {
-			let poc = pic.pic_order_cnt_val;
-
-			// 8-5: the long-term pictures, found by the low bits of their order
-			// count unless the stream sent the high bits too.
-			let mut lt_curr = Vec::new();
-			let mut lt_foll = Vec::new();
-			for i in 0..usize::from(hdr.num_long_term_sps + hdr.num_long_term_pics) {
-				let mut poc_lt = hdr.poc_lsb_lt[i] as i32;
-				let msb = hdr.delta_poc_msb_present_flag[i];
-				// Wraps rather than overflows: a hostile stream's lookup key only
-				// fails to find a picture.
-				if msb {
-					poc_lt = poc_lt.wrapping_add(
-						poc.wrapping_sub((hdr.delta_poc_msb_cycle_lt[i] as i32).wrapping_mul(max_pic_order_cnt_lsb))
-							.wrapping_sub(poc & (max_pic_order_cnt_lsb - 1)),
-					);
-				}
-				if hdr.used_by_curr_pic_lt[i] {
-					lt_curr.push((poc_lt, msb));
-				} else {
-					lt_foll.push((poc_lt, msb));
-				}
-			}
-
-			let find_long_term = |&(poc, msb): &(i32, bool)| {
-				let found = if msb {
-					self.dpb.find_ref_by_poc(poc)
-				} else {
-					self.dpb.find_ref_by_poc_masked(poc, max_pic_order_cnt_lsb - 1)
-				};
-				if found.is_none() {
-					tracing::warn!("no long-term reference picture with POC {poc}");
-				}
-				found
-			};
-			rps.lt_curr = lt_curr.iter().map(find_long_term).collect();
-			rps.lt_foll = lt_foll.iter().map(find_long_term).collect();
-			for entry in rps.lt_curr.iter().chain(&rps.lt_foll).flatten() {
-				entry.0.borrow_mut().set_reference(Reference::LongTerm);
-			}
-
-			// 8-6: the short-term pictures, after the long-term ones are marked
-			// so a picture is never both.
-			let st = if hdr.curr_rps_idx == sps.short_term_ref_pic_set.len() as u8 {
-				&hdr.short_term_ref_pic_set
-			} else {
-				sps.short_term_ref_pic_set
-					.get(usize::from(hdr.curr_rps_idx))
-					.context("unknown short-term reference picture set")?
-			};
-			let find_short_term = |poc: i32| {
-				let found = self.dpb.find_short_term_ref_by_poc(poc);
-				if found.is_none() {
-					tracing::warn!("no short-term reference picture with POC {poc}");
-				}
-				found
-			};
-			for i in 0..usize::from(st.num_negative_pics) {
-				let entry = find_short_term(poc.wrapping_add(st.delta_poc_s0[i]));
-				if st.used_by_curr_pic_s0[i] {
-					rps.st_curr_before.push(entry);
-				} else {
-					rps.st_foll.push(entry);
-				}
-			}
-			for i in 0..usize::from(st.num_positive_pics) {
-				let entry = find_short_term(poc.wrapping_add(st.delta_poc_s1[i]));
-				if st.used_by_curr_pic_s1[i] {
-					rps.st_curr_after.push(entry);
-				} else {
-					rps.st_foll.push(entry);
-				}
-			}
-		}
-
-		// Every reference picture the set leaves out is no longer one.
-		for entry in self.dpb.entries() {
-			let kept = rps
-				.lists()
-				.iter()
-				.any(|list| list.iter().flatten().any(|kept| Rc::ptr_eq(&kept.0, &entry.0)));
-			if !kept {
-				entry.0.borrow_mut().set_reference(Reference::None);
-			}
-		}
-
-		Ok(rps)
-	}
-
-	/// C.5.2.2: empties the DPB at a picture that starts the stream over, and
-	/// otherwise outputs and removes pictures until the current one fits.
-	fn update_dpb_before_decoding(&mut self, pic: &PictureData, sps: &Sps) {
-		if (16..=23).contains(&pic.nalu_type) && pic.no_rasl_output_flag {
-			if pic.no_output_of_prior_pics_flag {
-				self.dpb.clear();
-			} else {
-				self.drain();
-			}
-		} else {
-			self.dpb.remove_unused();
-			while self.dpb.needs_bumping(sps) {
-				let Some(entry) = self.dpb.bump(false) else {
-					break;
-				};
-				self.ready.push(entry.1);
-			}
-		}
 	}
 
 	/// Hands the driver one slice. The slice before it goes now; this one waits
@@ -602,19 +401,18 @@ impl Decoder {
 			bail!("invalid stream: the sequence changed between slices of one picture");
 		}
 
-		let [list0, list1] = current.rps.ref_pic_lists(&slice.header)?;
+		let [list0, list1] = self.dpb.lists(&current.rps, &slice.header).map_err(|error| {
+			anyhow!(DecodeErrorKind::MissingReference)
+				.context(format!("list names a missing H.265 reference picture: {error}"))
+		})?;
 		for (name, list) in [("list0", &list0[..]), ("list1", &list1[..])] {
 			for entry in list {
 				let Some(entry) = entry else {
 					return Err(anyhow!(DecodeErrorKind::MissingReference)
 						.context(format!("{name} names a missing H.265 reference picture")));
 				};
-				entry.1.check_reference()?;
-				if !current
-					.references
-					.iter()
-					.any(|reference| Rc::ptr_eq(&reference.0, &entry.0))
-				{
+				entry.handle.check_reference()?;
+				if !current.references.iter().any(|reference| reference.slot == entry.slot) {
 					return Err(anyhow!(DecodeErrorKind::MissingReference)
 						.context(format!("{name} names a reference outside the active H.265 DPB")));
 				}
@@ -647,7 +445,7 @@ impl Decoder {
 			unsafe { param.LongSliceFlags.fields.set_LastSliceOfPic(1) };
 			add_slice(&mut picture, &param, nalu.data())?;
 		}
-		if let Err(error) = run(picture, current.references.iter().map(|entry| &entry.1)) {
+		if let Err(error) = run(picture, current.references.iter().map(|entry| &entry.handle)) {
 			if error.is_mid() {
 				self.rebuild_context(handle, rollback)?;
 				if let Rollback::Restore { keep_sequence, .. } = rollback {
@@ -657,23 +455,19 @@ impl Decoder {
 			return Err(error.into_anyhow());
 		}
 		tracing::trace!("decoded picture POC {}", pic.pic_order_cnt_val);
-		self.dpb
-			.store_picture(Rc::new(RefCell::new(pic)), handle)
+		let bumped = self
+			.dpb
+			.store_picture(pic, handle)
 			.map_err(|e| anyhow!(DecodeErrorKind::Limit).context(format!("store picture in DPB: {e}")))?;
+		self.ready.extend(bumped.into_iter().map(|entry| entry.handle));
 
 		// Only a stored picture advances the order count (8.3.1) and consumes
 		// the stream start. A skipped RASL after a lost CRA does neither.
 		self.poc_tracker.commit(poc_update);
 
-		while self.dpb.needs_additional_bumping(&current.sps) {
-			let Some(entry) = self.dpb.bump(false) else {
-				break;
-			};
-			self.ready.push(entry.1);
-		}
 		super::retire(
 			&self.ready,
-			self.dpb.entries().iter().map(|entry| &entry.1),
+			self.dpb.entries().iter().map(|entry| &entry.handle),
 			self.bounds.depth,
 		);
 		self.health.check()
@@ -685,14 +479,15 @@ impl Decoder {
 	/// it is submitted, without passing through the ready queue.
 	fn rebuild_context(&mut self, failed: Handle, rollback: &Rollback) -> anyhow::Result<()> {
 		let restored = match rollback {
-			Rollback::Restore { dpb, .. } => dpb.entries().as_slice(),
-			Rollback::None | Rollback::Drain => &[],
+			Rollback::Restore { dpb, .. } => dpb.entries(),
+			Rollback::None | Rollback::Drain => Vec::new(),
 		};
 		let handles: Vec<_> = self
 			.ready
 			.iter()
 			.cloned()
-			.chain(self.dpb.entries().iter().chain(restored).map(|entry| entry.1.clone()))
+			.chain(self.dpb.entries().into_iter().map(|entry| entry.handle))
+			.chain(restored.into_iter().map(|entry| entry.handle))
 			.chain([failed])
 			.collect();
 		for handle in handles {
@@ -846,12 +641,10 @@ fn add_slice(
 /// Describes a DPB picture to the driver, flagged with the part of the current
 /// reference picture set it is in.
 fn va_picture(entry: &DpbEntry<Handle>, rps: &RefPicSet) -> bindings::VAPictureHEVC {
-	let pic = entry.0.borrow();
-	let contains =
-		|list: &[Option<DpbEntry<Handle>>]| list.iter().flatten().any(|other| Rc::ptr_eq(&other.0, &entry.0));
+	let contains = |list: &[Option<u8>]| list.iter().flatten().any(|&slot| slot == entry.slot);
 
 	let mut flags = 0;
-	if matches!(pic.reference(), Reference::LongTerm) {
+	if matches!(entry.reference, Reference::LongTerm) {
 		flags |= VA_PICTURE_HEVC_LONG_TERM_REFERENCE;
 	}
 	if contains(&rps.st_curr_before) {
@@ -863,8 +656,8 @@ fn va_picture(entry: &DpbEntry<Handle>, rps: &RefPicSet) -> bindings::VAPictureH
 	}
 
 	bindings::VAPictureHEVC {
-		picture_id: entry.1.surface.id(),
-		pic_order_cnt: pic.pic_order_cnt_val,
+		picture_id: entry.handle.surface.id(),
+		pic_order_cnt: entry.poc,
 		flags,
 		va_reserved: Default::default(),
 	}
@@ -1090,10 +883,7 @@ fn va_ref_pic_list(list: &[Option<DpbEntry<Handle>>], references: &[DpbEntry<Han
 	let mut indices = [0xff; MAX_VA_REFERENCES];
 	for (index, entry) in indices.iter_mut().zip(list) {
 		if let Some(entry) = entry {
-			if let Some(position) = references
-				.iter()
-				.position(|reference| Rc::ptr_eq(&reference.0, &entry.0))
-			{
+			if let Some(position) = references.iter().position(|reference| reference.slot == entry.slot) {
 				*index = position as u8;
 			}
 		}

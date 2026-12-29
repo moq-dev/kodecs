@@ -34,8 +34,6 @@
 include!(concat!(env!("OUT_DIR"), "/generated_shim.rs"));
 
 // Only tests use the translated hash to check the interpreter's answers.
-#[doc(hidden)]
-pub use api::stream_cases;
 pub use api::{
 	BitstreamRestriction, ConformanceWindow, CpbSpec, DeblockingFilter, DefaultDisplayWindow, Hrd, LongTermRefPics,
 	Nalu, ParseError, PcmInfo, PocOutput, PocTracker, PocUpdate, Point, Pps, PpsRangeExtension, PpsSccExtension,
@@ -46,6 +44,10 @@ pub use api::{
 pub(crate) use api::{
 	CheckedPps, CheckedSps, checked_pps, checked_sps, parse_slice, pps_syntax, reread_pps, slice_pps_id,
 };
+#[doc(hidden)]
+pub use api::{dpb_cases, stream_cases};
+
+pub mod dpb;
 
 #[forbid(unsafe_code)]
 mod parser;

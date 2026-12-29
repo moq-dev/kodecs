@@ -40,9 +40,25 @@ exports = [
   "kodecs_h265::sps::impl-Sps::peek_id",
   "kodecs_h265::sps::visible_rectangle",
   "kodecs_h265::sps::max_dpb_size",
+  "kodecs_h265::dpb::impl-Core::new",
+  "kodecs_h265::dpb::impl-Core::copy",
+  "kodecs_h265::dpb::impl-Core::configure",
+  "kodecs_h265::dpb::impl-Core::clear",
+  "kodecs_h265::dpb::impl-Core::len",
+  "kodecs_h265::dpb::impl-Core::frame",
+  "kodecs_h265::dpb::impl-Core::mark_rps",
+  "kodecs_h265::dpb::impl-Core::should_skip_rasl",
+  "kodecs_h265::dpb::impl-Core::lost_irap",
+  "kodecs_h265::dpb::impl-Core::prepare",
+  "kodecs_h265::dpb::impl-Core::lists",
+  "kodecs_h265::dpb::impl-Core::needs_bumping",
+  "kodecs_h265::dpb::impl-Core::bump",
+  "kodecs_h265::dpb::impl-Core::store",
+  "kodecs_h265::dpb::impl-Core::flush",
   "kodecs_h265::slice::impl-SliceHeader::inherit",
   "kodecs_h265::cases::stream_cases",
+  "kodecs_h265::cases::dpb_cases",
 ]
 
 # What Rattle's interpreter runs, for the tests to compare.
-interpreted = ["kodecs_h265::cases::stream_cases"]
+interpreted = ["kodecs_h265::cases::stream_cases", "kodecs_h265::cases::dpb_cases"]

@@ -12,6 +12,7 @@ fn translation_matches_the_interpreter() {
 		let fields: Vec<_> = line.split(' ').collect();
 		let (hex, expected) = match fields.as_slice() {
 			["stream_cases", hex, expected] | ["stream_cases", hex, expected, "miri"] => (*hex, *expected),
+			["dpb_cases", ..] => continue,
 			_ => panic!("unexpected record on line {}", index + 1),
 		};
 		let input: Vec<_> = (0..hex.len())
@@ -42,6 +43,31 @@ impl Hasher for Fnv {
 			self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x1000_0000_01b3);
 		}
 	}
+}
+
+#[test]
+fn translation_matches_dpb_cases() {
+	let mut compared = 0;
+	for (index, line) in include_str!("../mir/cases.txt").lines().enumerate() {
+		let fields: Vec<_> = line.split(' ').collect();
+		let (hex, expected) = match fields.as_slice() {
+			["dpb_cases", hex, expected] | ["dpb_cases", hex, expected, "miri"] => (*hex, *expected),
+			["stream_cases", ..] => continue,
+			_ => panic!("unexpected record on line {}", index + 1),
+		};
+		let input: Vec<_> = (0..hex.len())
+			.step_by(2)
+			.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+			.collect();
+		assert_eq!(
+			dpb_cases(&input),
+			expected.parse::<u64>().unwrap(),
+			"line {}",
+			index + 1
+		);
+		compared += 1;
+	}
+	assert_eq!(compared, 4);
 }
 
 fn rust_stream_cases(bytes: &[u8]) -> u64 {
@@ -127,6 +153,7 @@ fn rust_parser_replays_all_recorded_streams() {
 		let fields: Vec<_> = line.split(' ').collect();
 		let hex = match fields.as_slice() {
 			["stream_cases", hex, ..] => *hex,
+			["dpb_cases", ..] => continue,
 			_ => panic!("unexpected record on line {}", index + 1),
 		};
 		let input: Vec<_> = (0..hex.len())

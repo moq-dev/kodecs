@@ -112,7 +112,6 @@ Decided 2026-12-28 (maintainer, `/quest-plan`):
 
 ## Required
 
-- [H.265 DPB](/quest/m2/kodecs-vaapi-rewrite/h265-dpb.md)
 - [H.265 header writer](/quest/m2/kodecs-vaapi-rewrite/h265-header-writer.md)
 
 ## Related

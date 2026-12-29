@@ -76,7 +76,7 @@ unnameable_types = "warn"
 # which runs tens of times slower unoptimized. kodecs-srt's and kodecs-rtmp's `klaw` model checks
 # step their state machines through every reachable state and replay their sessions through every
 # bounded history, five to six times faster optimized (which optimizes every dev build of
-# kodecs-rtmp, its unit tests included). kodecs-h264's and kodecs-vaapi's `klaw` history models
+# kodecs-rtmp, its unit tests included). kodecs-h264's and kodecs-h265's `klaw` history models
 # spend their time in unoptimized DPBs, which they replay in about two seconds. kodecs-mpegts's property models lay
 # and read whole programs, over ten times faster optimized.
 [profile.dev.package]
@@ -88,7 +88,7 @@ kodecs-aac-harness.opt-level = 3
 kodecs-h264-harness.opt-level = 3
 kodecs-h264-reference.opt-level = 3
 kodecs-h264.opt-level = 3
-kodecs-vaapi.opt-level = 3
+kodecs-h265.opt-level = 3
 kodecs-mpegts.opt-level = 3
 kodecs-opus.opt-level = 3
 kodecs-opus-harness.opt-level = 3

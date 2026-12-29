@@ -4,8 +4,8 @@ Encode H.264, H.265 and AV1 and decode H.264 and H.265 on Linux with Intel
 or AMD GPUs. The crate loads VA-API at runtime and builds without libva headers.
 
 Offline tests use a mock driver and Miri to check resource lifetimes and error paths.
-kodecs-h264 proves the H.264 decoded picture buffer in Rattle, `klaw` models check
-the H.265 one, and fuzz targets exercise both decoders. `just vaapi` checks conformance and compares decoded pictures
+kodecs-h264 and kodecs-h265 prove their decoded picture buffers in Rattle, and
+fuzz targets exercise both decoders. `just vaapi` checks conformance and compares decoded pictures
 with FFmpeg on Intel and AMD hardware. Results and limitations are below.
 
 Derived from
@@ -147,7 +147,7 @@ advisories checked, not a guarantee that no undisclosed vulnerabilities exist.
 ## Layout
 
 - `src/`: libva bindings (`bindings`, `display`, `surface`, `buffer`, ...), the
-  H.265 DPB (`codec::h265`; kodecs-h265 parses the H.265 syntax), the H.265
+  H.265 DPB from `kodecs_h265::dpb`, the H.265
   header writer (`encode/h265.rs`), the thin encode
   and decode drivers (`encode`, `decode`), DMA-BUF import (`dmabuf`), video
   post-processing (`vpp`), and the color space both share (`color`). kodecs-h264

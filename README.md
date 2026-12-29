@@ -85,7 +85,7 @@ The tables describe the workspace. Releases on crates.io are versioned independe
 | [kodecs-aac](kodecs-aac) [↗](https://crates.io/crates/kodecs-aac "crates.io") | Decode AAC-LC and HE-AAC v1/v2, raw and ADTS; encode raw AAC-LC, mono to 7.1 | Rust, WebAssembly | Rattle MIR proofs, reference and conformance tests | MIT and BSD-3-Clause |
 | [kodecs-aec](kodecs-aec) [↗](https://crates.io/crates/kodecs-aec "crates.io") | Cancel echo, suppress noise, level speech and limit peaks in 10 ms frames, 16 to 48 kHz | Rust, WebAssembly | Rattle MIR proofs, synthetic room tests, fuzz replay | BSD-3-Clause |
 | [kodecs-h264](kodecs-h264) [↗](https://crates.io/crates/kodecs-h264 "crates.io") | Parse and write AVC, decode progressive 8-bit 4:2:0 through High, encode Constrained Baseline and Main | Rust, WebAssembly | Rattle MIR proofs, Verus parser bounds, conformance, SIMD vs scalar tests | MIT or Apache-2.0 |
-| [kodecs-h265](rattle/kodecs_h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers | Rust, WebAssembly | Rattle MIR proofs, differential fuzzing against FFmpeg | BSD-3-Clause and MIT |
+| [kodecs-h265](rattle/kodecs_h265) [↗](https://crates.io/crates/kodecs-h265 "crates.io") | Parse HEVC parameter sets and slice headers, and manage a generic proven DPB | Rust, WebAssembly | Rattle MIR proofs, differential fuzzing against FFmpeg | BSD-3-Clause and MIT |
 | [kodecs-opus](kodecs-opus) [↗](https://crates.io/crates/kodecs-opus "crates.io") | Encode mono/stereo, decode multistream, inspect packets | Rust, WebAssembly | Rattle MIR proofs, bit-exact libopus 1.6.1 comparisons | BSD-3-Clause |
 | [kodecs-yuv](rattle/kodecs_yuv) [↗](https://crates.io/crates/kodecs-yuv "crates.io") | Convert 8-bit I420, NV12 and YUYV to and from RGB, and scale on the CPU | Rust, WebAssembly | Rattle MIR proofs, `f64` reference comparisons | MIT or Apache-2.0 |
 
@@ -109,7 +109,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 | [kodecs-alsa](kodecs-alsa) [↗](https://crates.io/crates/kodecs-alsa "crates.io") | Play and capture typed PCM samples and enumerate devices | Linux | Miri and null PCM tests | MIT or Apache-2.0 |
 | [kodecs-pipewire](kodecs-pipewire) [↗](https://crates.io/crates/kodecs-pipewire "crates.io") | Stream media, inspect the registry and handle SPA types | Linux | Miri, fuzz replay, local daemon tests | MIT |
 | [kodecs-v4l](kodecs-v4l) [↗](https://crates.io/crates/kodecs-v4l "crates.io") | Capture video and drive memory-to-memory codecs | Linux | Safe wrappers, Miri, vivid and vicodec tests | MIT |
-| [kodecs-vaapi](kodecs-vaapi) [↗](https://crates.io/crates/kodecs-vaapi "crates.io") | Encode and decode AVC/HEVC, encode AV1, import DMA-BUF | Linux (Intel/AMD) | Mock driver, Miri, DPB models, fuzz replay, GPU tests | BSD-3-Clause |
+| [kodecs-vaapi](kodecs-vaapi) [↗](https://crates.io/crates/kodecs-vaapi "crates.io") | Encode and decode AVC/HEVC, encode AV1, import DMA-BUF | Linux (Intel/AMD) | Mock driver, Miri, Rattle DPBs, fuzz replay, GPU tests | BSD-3-Clause |
 | [kodecs-nvenc](kodecs-nvenc) [↗](https://crates.io/crates/kodecs-nvenc "crates.io") | Encode and decode AVC/HEVC, decode AV1 into CUDA buffers | Linux (NVIDIA) | Mock driver, Miri, GPU tests | MIT |
 
 ## Browser lab

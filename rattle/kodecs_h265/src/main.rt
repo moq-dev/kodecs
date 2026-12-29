@@ -7,6 +7,7 @@
 #![never_panics]
 
 pub mod cases;
+pub mod dpb;
 pub mod error;
 pub mod hrd;
 pub mod nal;

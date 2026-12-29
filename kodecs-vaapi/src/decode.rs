@@ -10,8 +10,8 @@
 //!
 //! The mirror of [`crate::encode`]. It parses H.264 parameter sets and slices
 //! with kodecs-h264 and H.265 parameter sets and slices with kodecs-h265, and
-//! marks references and orders output with [`kodecs_h264::dpb`] and, for H.265,
-//! `codec::h265` from discord/cros-codecs (BSD-3-Clause), then drives libva directly rather than vendoring cros-codecs's generic
+//! marks references and orders output with [`kodecs_h264::dpb`] and
+//! [`kodecs_h265::dpb`], then drives libva directly rather than vendoring cros-codecs's generic
 //! multi-backend decoder framework. The per-picture and per-slice VA buffer
 //! population is ported from cros-codecs's `decoder/stateless/h264/vaapi.rs`
 //! and, in `h265.rs`, from `decoder/stateless/h265.rs` and

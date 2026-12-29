@@ -1,0 +1,535 @@
+//! The H.265 decoded picture buffer.
+//!
+//! This module keeps picture-management state and never stores a sample or a
+//! backend handle.  The Rust shell owns those values by slot.  The state here
+//! follows 8.3.2, 8.3.4 and C.5.2, and is deliberately bounded to the sixteen
+//! pictures allowed by Annex A.
+
+use crate::poc::PocOutput;
+use crate::slice::SliceHeader;
+use crate::sps::Sps;
+
+const MAX_FRAMES: usize = 16;
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum Reference {
+    Unused,
+    ShortTerm,
+    LongTerm,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct Frame {
+    pub slot: u8,
+    pub poc: i32,
+    pub reference: Reference,
+    pub waiting: bool,
+    pub latency: u32,
+}
+
+/// The five sets in 8.3.2.  A missing picture is retained as `None` so an
+/// intra picture, or a slice that does not activate that entry, can continue
+/// after packet loss.  Reference-list construction reports it when a slice
+/// actually selects it.
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct RefPicSet {
+    pub st_curr_before: Vec<Option<u8>>,
+    pub st_curr_after: Vec<Option<u8>>,
+    pub st_foll: Vec<Option<u8>>,
+    pub lt_curr: Vec<Option<u8>>,
+    pub lt_foll: Vec<Option<u8>>,
+}
+
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub enum Fault {
+    MissingReference,
+    Range,
+    Capacity,
+}
+
+fn empty_rps() -> RefPicSet {
+    RefPicSet {
+        st_curr_before: Vec::new(),
+        st_curr_after: Vec::new(),
+        st_foll: Vec::new(),
+        lt_curr: Vec::new(),
+        lt_foll: Vec::new(),
+    }
+}
+
+fn is_reference(frame: Frame) -> bool
+    ensures { result ≡ specs.is_reference frame }
+{
+    match frame.reference {
+        Reference::Unused => false,
+        _ => true,
+    }
+}
+
+/// Drops what is neither a reference nor waiting for output (C.5.2.2).
+fn pruned(frames: &Vec<Frame>) -> Vec<Frame>
+    ensures { result ≡ specs.pruned frames.now }
+{
+    let mut all = Vec::with_capacity(MAX_FRAMES);
+    'frames: for &frame in frames {
+        if frame.waiting || is_reference(frame) {
+            all.push(frame);
+        }
+    }
+    all
+}
+
+/// The frame in this slot stops waiting for output.
+fn shown(frames: &Vec<Frame>, slot: u8) -> Vec<Frame>
+    ensures { result ≡ specs.shown slot frames.now }
+{
+    let mut all = Vec::with_capacity(MAX_FRAMES);
+    'frames: for &frame in frames {
+        all.push(Frame { waiting: frame.waiting && frame.slot != slot, ..frame });
+    }
+    all
+}
+
+fn holds(frames: &Vec<Frame>, slot: u8) -> bool
+    ensures { result ≡ specs.holds slot frames.now }
+{
+    'frames: for &frame in frames {
+        if frame.slot == slot {
+            return true;
+        }
+    }
+    false
+}
+
+/// The waiting frame that goes out next: the one with the least `PicOrderCnt` (C.5.2.4).
+fn earliest(frames: &Vec<Frame>) -> Option<Frame>
+    ensures { result ≡ specs.earliest None frames.now }
+{
+    let mut best: Option<Frame> = None;
+    'frames: for &frame in frames {
+        if frame.waiting {
+            best = match best {
+                Some(other) => if frame.poc < other.poc { Some(frame) } else { Some(other) },
+                None => Some(frame),
+            };
+        }
+    }
+    best
+}
+
+/// A slot that no frame has. A full buffer has 16 of the 17.
+fn vacant(frames: &Vec<Frame>) -> u8
+    requires { length frames.now ≤ 16 }
+    ensures below { result < 17 }
+    ensures free { specs.holds result frames.now ≡ false }
+{
+    let mut slot = 0u8;
+    'slot: while holds(frames, slot) {
+        slot += 1;
+    }
+    slot
+}
+
+fn used(frames: &Vec<Frame>, poc: i32) -> bool
+    ensures { result ≡ specs.used poc frames.now }
+{
+    'frames: for &frame in frames {
+        if is_reference(frame) && frame.poc == poc {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_slot(list: &Vec<Option<u8>>, slot: u8) -> bool
+    ensures { result ≡ specs.named slot list.now }
+{
+    'entries: for &entry in list {
+        if let Some(it) = entry {
+            if it == slot {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mark(frame: Frame, rps: &RefPicSet) -> Reference
+    ensures { result ≡ specs.mark rps.now frame }
+{
+    if !is_reference(frame) {
+        Reference::Unused
+    } else if has_slot(&rps.lt_curr, frame.slot) || has_slot(&rps.lt_foll, frame.slot) {
+        Reference::LongTerm
+    } else if has_slot(&rps.st_curr_before, frame.slot) || has_slot(&rps.st_curr_after, frame.slot)
+        || has_slot(&rps.st_foll, frame.slot) {
+        Reference::ShortTerm
+    } else {
+        Reference::Unused
+    }
+}
+
+fn marked(frames: &Vec<Frame>, rps: &RefPicSet) -> Vec<Frame>
+    ensures { result ≡ specs.marked rps.now frames.now }
+{
+    let mut all = Vec::with_capacity(MAX_FRAMES);
+    'frames: for &frame in frames {
+        all.push(Frame { reference: mark(frame, rps), ..frame });
+    }
+    all
+}
+
+fn aged(frames: &Vec<Frame>, poc: i32) -> Vec<Frame>
+    ensures { result ≡ specs.aged poc frames.now }
+{
+    let mut all = Vec::with_capacity(MAX_FRAMES);
+    'frames: for &frame in frames {
+        let latency = if frame.waiting && poc < frame.poc {
+            frame.latency.saturating_add(1)
+        } else {
+            frame.latency
+        };
+        all.push(Frame { latency, ..frame });
+    }
+    all
+}
+
+fn short(frames: &Vec<Frame>, poc: i64, rps: &RefPicSet) -> Option<u8> {
+    for &frame in frames {
+        // 8.3.2 marks long-term matches before looking up either short-term set.
+        if frame.reference == Reference::ShortTerm && frame.poc as i64 == poc
+            && !has_slot(&rps.lt_curr, frame.slot) && !has_slot(&rps.lt_foll, frame.slot) {
+            return Some(frame.slot);
+        }
+    }
+    None
+}
+
+fn long(frames: &Vec<Frame>, poc: i64, mask: i32) -> Option<u8> {
+    for &frame in frames {
+        if is_reference(frame) && (frame.poc & mask) as i64 == poc {
+            return Some(frame.slot);
+        }
+    }
+    None
+}
+
+/// The state machine behind [`crate::dpb::Dpb`].
+#[derive(Clone, Drop)]
+pub struct Core {
+    frames: Vec<Frame>,
+    size: usize,
+    storage: usize,
+    buffering: usize,
+    reorder: u8,
+    max_latency_increase_plus1: u32,
+    irap_no_rasl_output_flag: bool,
+    ghost few: { length frames ≤ 16 },
+    ghost slots: { specs.Slots frames },
+    ghost unique: { specs.Unique frames },
+    ghost limit: { size ≤ 16 },
+}
+
+impl Core {
+    pub fn new() -> Core {
+        Core {
+            frames: Vec::new(),
+            size: 1,
+            storage: MAX_FRAMES,
+            buffering: 1,
+            reorder: 0,
+            max_latency_increase_plus1: 0,
+            irap_no_rasl_output_flag: false,
+        }
+    }
+
+    pub fn copy(&self) -> Core
+        ensures { result ≡ self.now }
+    {
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        frames.extend_from_copies(&self.frames);
+        Core {
+            frames,
+            size: self.size,
+            storage: self.storage,
+            buffering: self.buffering,
+            reorder: self.reorder,
+            max_latency_increase_plus1: self.max_latency_increase_plus1,
+            irap_no_rasl_output_flag: self.irap_no_rasl_output_flag,
+        }
+    }
+
+    /// Sets the caller's bounded surface-pool ceiling.
+    pub fn configure(&mut self, storage: usize, sps: Sps) -> Result<(), Fault> {
+        if storage == 0 || storage > MAX_FRAMES {
+            return Err(Fault::Range);
+        }
+        self.storage = storage;
+        self.configure_sps(&sps)
+    }
+
+    fn configure_sps(&mut self, sps: &Sps) -> Result<(), Fault> {
+        let i = sps.max_sub_layers_minus1 as usize;
+        if i >= 7 {
+            return Err(Fault::Range);
+        }
+        let buffering = sps.max_dec_pic_buffering_minus1[i] as usize + 1;
+        let reorder = sps.max_num_reorder_pics[i];
+        if buffering > MAX_FRAMES || reorder as usize >= buffering {
+            return Err(Fault::Range);
+        }
+        // The signal triggers bumping, but a level can allow more storage.
+        self.size = sps.max_dpb_size().max(buffering).min(self.storage.max(buffering)).min(MAX_FRAMES);
+        self.buffering = buffering;
+        self.reorder = reorder;
+        self.max_latency_increase_plus1 = sps.max_latency_increase_plus1[i];
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.frames = Vec::new();
+        self.irap_no_rasl_output_flag = false;
+    }
+
+    pub fn frame(&self, index: usize) -> Option<Frame> {
+        self.frames.get(index).copied()
+    }
+
+    /// Applies the reference picture set's markings and drops frames that are
+    /// neither references nor waiting for output.
+    pub fn mark_rps(&mut self, rps: RefPicSet) {
+        self.frames = pruned(&marked(&self.frames, &rps));
+    }
+
+    pub fn should_skip_rasl(&self, nalu_type: u8) -> bool {
+        (nalu_type == 8 || nalu_type == 9) && self.irap_no_rasl_output_flag
+    }
+
+    /// After losing an IRAP, do not predict across it.
+    pub fn lost_irap(&mut self, out: &mut Vec<u8>) {
+        self.flush(out);
+        self.irap_no_rasl_output_flag = true;
+    }
+
+    /// 8.3.2. Missing entries stay in place until a slice actually selects one.
+    fn derive_rps(&self, poc: i32, header: &SliceHeader, sps: &Sps) -> Result<RefPicSet, Fault> {
+        let mut rps = empty_rps();
+        if sps.log2_max_pic_order_cnt_lsb_minus4 > 12 {
+            return Err(Fault::Range);
+        }
+        let max_lsb = 16i32 << sps.log2_max_pic_order_cnt_lsb_minus4;
+        let total = header.num_long_term_sps as usize + header.num_long_term_pics as usize;
+        if total > 16 {
+            return Err(Fault::Range);
+        }
+        for i in 0..total {
+            let lsb = header.poc_lsb_lt[i] as i64;
+            if lsb >= max_lsb as i64 {
+                return Err(Fault::Range);
+            }
+            let slot = if header.delta_poc_msb_present_flag[i] {
+                // Equation 8-5. Even a legal MSB cycle can take the target
+                // outside i32. Compare in i64 so it simply matches no frame.
+                let cycle = header.delta_poc_msb_cycle_lt[i] as i64;
+                let msb = poc as i64 - (poc & (max_lsb - 1)) as i64;
+                long(&self.frames, msb - cycle * max_lsb as i64 + lsb, -1)
+            } else {
+                long(&self.frames, lsb, max_lsb - 1)
+            };
+            if header.used_by_curr_pic_lt[i] {
+                rps.lt_curr.push(slot);
+            } else {
+                rps.lt_foll.push(slot);
+            }
+        }
+        let index = header.curr_rps_idx as usize;
+        let set = if index == sps.short_term_ref_pic_set.len() {
+            header.short_term_ref_pic_set
+        } else if index < sps.short_term_ref_pic_set.len() {
+            sps.short_term_ref_pic_set[index]
+        } else {
+            return Err(Fault::Range);
+        };
+        if set.num_negative_pics as usize + set.num_positive_pics as usize + total > MAX_FRAMES {
+            return Err(Fault::Range);
+        }
+        for i in 0..set.num_negative_pics as usize {
+            let slot = short(&self.frames, poc as i64 + set.delta_poc_s0[i] as i64, &rps);
+            if set.used_by_curr_pic_s0[i] {
+                rps.st_curr_before.push(slot);
+            } else {
+                rps.st_foll.push(slot);
+            }
+        }
+        for i in 0..set.num_positive_pics as usize {
+            let slot = short(&self.frames, poc as i64 + set.delta_poc_s1[i] as i64, &rps);
+            if set.used_by_curr_pic_s1[i] {
+                rps.st_curr_after.push(slot);
+            } else {
+                rps.st_foll.push(slot);
+            }
+        }
+        Ok(rps)
+    }
+
+    /// 8.3.2 and C.5.2.2, before allocating the current picture.
+    pub fn prepare(&mut self, kind: u8, poc: PocOutput, header: &SliceHeader, sps: Sps, out: &mut Vec<u8>)
+        -> Result<RefPicSet, Fault>
+    {
+        if self.should_skip_rasl(kind) {
+            return Err(Fault::Range);
+        }
+        let Ok(value) = i32::try_from(poc.pic_order_cnt) else { return Err(Fault::Range) };
+        let irap = 16 <= kind && kind <= 23;
+        let restart = irap && poc.no_rasl_output_flag;
+        // A restart marks every previous reference unused before lookup.
+        // Derive against an empty buffer so malformed syntax changes no state.
+        let rps = if kind == 19 || kind == 20 {
+            empty_rps()
+        } else if restart {
+            Core::new().derive_rps(value, header, &sps)?
+        } else {
+            self.derive_rps(value, header, &sps)?
+        };
+        self.configure_sps(&sps)?;
+        if restart {
+            if !poc.no_output_of_prior_pics_flag {
+                self.flush(out);
+            }
+            self.frames = Vec::new();
+        } else {
+            self.frames = pruned(&marked(&self.frames, &rps));
+            self.output(true, false, out);
+        }
+        if irap {
+            self.irap_no_rasl_output_flag = poc.no_rasl_output_flag;
+        }
+        Ok(rps)
+    }
+
+    /// Constructs RefPicList0 and RefPicList1 (8.3.4), including list
+    /// modification. Only a missing active reference fails the slice.
+    pub fn lists(&self, rps: RefPicSet, header: &SliceHeader) -> Result<[Vec<u8>; 2], Fault> {
+        if header.type_ == crate::slice::SliceType::I {
+            return Ok([Vec::new(), Vec::new()]);
+        }
+        let mut temp0 = Vec::new();
+        temp0.extend_from_copies(&rps.st_curr_before);
+        temp0.extend_from_copies(&rps.st_curr_after);
+        temp0.extend_from_copies(&rps.lt_curr);
+        if temp0.is_empty() {
+            return Err(Fault::MissingReference);
+        }
+        let mut temp1 = Vec::new();
+        temp1.extend_from_copies(&rps.st_curr_after);
+        temp1.extend_from_copies(&rps.st_curr_before);
+        temp1.extend_from_copies(&rps.lt_curr);
+        let modification = &header.ref_pic_list_modification;
+        let build = |temp: &Vec<Option<u8>>, active_minus1: u8, modified: bool, entries: &Vec<u32>| -> Result<Vec<u8>, Fault> {
+            let active = active_minus1 as usize + 1;
+            if active > 15 || (modified && entries.len() < active) {
+                return Err(Fault::Range);
+            }
+            let mut list = Vec::new();
+            'entries: for index in 0..active {
+                let source = if modified {
+                    match entries.get(index) {
+                        Some(value) => *value as usize,
+                        None => return Err(Fault::Range),
+                    }
+                } else {
+                    index % temp.len()
+                };
+                if source >= temp.len() {
+                    return Err(Fault::Range);
+                }
+                let Some(slot) = temp[source] else { return Err(Fault::MissingReference) };
+                list.push(slot);
+            }
+            Ok(list)
+        };
+        let list0 = build(
+            &temp0,
+            header.num_ref_idx_l0_active_minus1,
+            modification.ref_pic_list_modification_flag_l0,
+            &modification.list_entry_l0,
+        )?;
+        let list1 = if header.type_ == crate::slice::SliceType::B {
+            build(
+                &temp1,
+                header.num_ref_idx_l1_active_minus1,
+                modification.ref_pic_list_modification_flag_l1,
+                &modification.list_entry_l1,
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok([list0, list1])
+    }
+
+    fn output_overdue(&self) -> bool {
+        let mut waiting = 0usize;
+        let mut latency = false;
+        let limit = self.reorder as u64 + self.max_latency_increase_plus1.saturating_sub(1) as u64;
+        'frames: for &frame in &self.frames {
+            if frame.waiting {
+                waiting = waiting.saturating_add(1);
+                if self.max_latency_increase_plus1 != 0 && frame.latency as u64 >= limit {
+                    latency = true;
+                }
+            }
+        }
+        waiting > self.reorder as usize || latency
+    }
+
+    pub fn needs_bumping(&self) -> bool {
+        self.output_overdue() || self.frames.len() >= self.buffering
+    }
+
+    /// C.5.2.4. Remove the earliest waiting picture, retaining references.
+    pub fn bump(&mut self, out: &mut Vec<u8>) -> bool
+        ensures { specs.Bumps self.old out.old result self.new out.new }
+    {
+        let Some(frame) = earliest(&self.frames) else { return false };
+        out.push(frame.slot);
+        self.frames = pruned(&shown(&self.frames, frame.slot));
+        true
+    }
+
+    /// The signalled buffering threshold prompts bumping before decode.
+    /// With no picture waiting, the (possibly larger) storage ceiling applies.
+    fn output(&mut self, before: bool, flush: bool, out: &mut Vec<u8>) {
+        'waiting: while flush || (before && self.frames.len() >= self.buffering) || self.output_overdue() {
+            if !self.bump(out) {
+                break;
+            }
+        }
+    }
+
+    pub fn flush(&mut self, out: &mut Vec<u8>) {
+        self.output(false, true, out);
+        self.frames = Vec::new();
+    }
+
+    /// C.5.2.3. A hidden picture advances no latency counter.
+    pub fn store(&mut self, poc: i32, output: bool, out: &mut Vec<u8>) -> Result<u8, Fault>
+        ensures below { (slot : ℕ) → result ≡ Ok slot → slot < 17 }
+        ensures fresh { (slot : ℕ) → result ≡ Ok slot → specs.holds slot self.old.frames ≡ false }
+        ensures different { (slot : ℕ) → result ≡ Ok slot → specs.used poc self.old.frames ≡ false }
+    {
+        if self.frames.len() >= self.size || used(&self.frames, poc) {
+            return Err(Fault::Capacity);
+        }
+        let slot = vacant(&self.frames);
+        if output {
+            self.frames = aged(&self.frames, poc);
+        }
+        self.frames.push(Frame { slot, poc, reference: Reference::ShortTerm, waiting: output, latency: 0 });
+        self.output(false, false, out);
+        Ok(slot)
+    }
+}
