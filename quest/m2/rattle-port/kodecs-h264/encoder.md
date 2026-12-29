@@ -113,4 +113,3 @@ Decided 2026-12-26 (maintainer, `/quest-plan`), split 2026-12-28
 
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - parallel Wave 3 sibling
 - [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md) - `no_more` certification for encoder kernels
-- [proof hygiene and table reflection](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md) - `PREFIX-default_tactic` and `eq_of_all_below` conventions

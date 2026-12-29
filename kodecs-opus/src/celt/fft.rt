@@ -5,6 +5,8 @@ use super::tables::{BITREV120, BITREV240, BITREV480, BITREV60, FFT_TWIDDLES};
 use crate::float::{Sample, ZERO, f};
 use crate::silk::part_mut;
 
+ghost { from native.List use get_elem? };
+
 /// A complex sample.
 #[derive(Clone, Copy, Drop)]
 pub struct Cpx {
@@ -43,17 +45,19 @@ fn twiddle(index: usize) -> Cpx
 /// libopus's `opus_fft` at its longest: the forward transform of `input`, scaled by 1/480.
 pub fn fft480(input: &[Cpx; 480], output: &mut [Cpx; 480]) {
     let scale = f(0.0020833334);
+    let order = bitrev(480);
     for i in 0..480 {
         let x = input[i];
-        output[(BITREV480[i] as usize).min(479)] = Cpx { r: x.r * scale, i: x.i * scale };
+        output[order[i] as usize] = Cpx { r: x.r * scale, i: x.i * scale };
     }
     fft_impl(output);
 }
 
 /// Where each point of a transform of 480, 240, 120, or 60 goes before it.
 pub fn bitrev(points: usize) -> &'static [u16]
-    requires { points ≤ 480 }
-    ensures { (points ≡ 480) ⊎ (points ≡ 240) ⊎ (points ≡ 120) ⊎ (points ≡ 60) → length result.now ≡ points }
+    requires { (points ≡ 480) ⊎ (points ≡ 240) ⊎ (points ≡ 120) ⊎ (points ≡ 60) }
+    ensures size { length result.now ≡ points }
+    ensures inside { (i x : _) → get_elem? result.now i ≡ Some x → x < points }
 {
     match points {
         480 => &BITREV480,

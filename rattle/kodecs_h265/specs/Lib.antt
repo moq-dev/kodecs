@@ -6,6 +6,7 @@ pub from Dpb use *
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.kodecs_h265.types use
     hrd-Hrd, hrd-SubLayerHrd, pps-Pps, rps-ShortTermRefPicSet, slice-SliceHeader, sps-Sps, sps-SpsSccExtension, vps-Vps
+from Rattle.core.specs.Sequences.Array use Each
 from Rattle.core.specs.Traits.Cmp use nat_cmp
 from Rattle.std.specs.Collections.BTree use entries, lookup
 from RattleGenerated.Prelude use None, Some, min
@@ -22,12 +23,10 @@ abbrev pub Within : ℕ → ℕ → ℤ → Type 0
 Within low high it = (pos 0 ≤ℤ it +ℤ pos low) × (it ≤ℤ pos high)
 
 abbrev pub Upto15 : List ℕ → Type 0
-Upto15 [] = Unit {0}
-Upto15 (it ∷ rest) = (it ≤ 15) × Upto15 rest
+Upto15 = Each (λ it. it ≤ 15)
 
 abbrev pub Below : ℕ → List ℕ → Type 0
-Below _ [] = Unit {0}
-Below limit (it ∷ rest) = (it < limit) × Below limit rest
+Below limit = Each (λ it. it < limit)
 
 -- ---- Hypothetical reference decoders
 
@@ -42,8 +41,7 @@ SubLayerWithin nal vcl it =
     × (length it.vcl ≡ buffers vcl it.cpb_cnt_minus1)
 
 abbrev pub LayersWithin : (nal vcl : Bool) → List hrd-SubLayerHrd → Type 0
-LayersWithin _ _ [] = Unit {0}
-LayersWithin nal vcl (it ∷ rest) = SubLayerWithin nal vcl it × LayersWithin nal vcl rest
+LayersWithin nal vcl = Each (SubLayerWithin nal vcl)
 
 abbrev pub HrdWithin : hrd-Hrd → Type 0
 HrdWithin it =
@@ -51,8 +49,7 @@ HrdWithin it =
     × LayersWithin it.nal_hrd_parameters_present_flag it.vcl_hrd_parameters_present_flag it.sub_layers
 
 abbrev pub HrdsWithin : List hrd-Hrd → Type 0
-HrdsWithin [] = Unit {0}
-HrdsWithin (it ∷ rest) = HrdWithin it × HrdsWithin rest
+HrdsWithin = Each HrdWithin
 
 -- ---- Parameter sets
 
@@ -68,8 +65,7 @@ SetWithin it =
     (it.num_delta_pocs ≡ it.num_negative_pics + it.num_positive_pics) × (it.num_negative_pics + it.num_positive_pics ≤ 16)
 
 abbrev pub SetsWithin : List rps-ShortTermRefPicSet → Type 0
-SetsWithin [] = Unit {0}
-SetsWithin (it ∷ rest) = SetWithin it × SetsWithin rest
+SetsWithin = Each SetWithin
 
 abbrev pub ScreenWithin : sps-SpsSccExtension → Type 0
 ScreenWithin it =

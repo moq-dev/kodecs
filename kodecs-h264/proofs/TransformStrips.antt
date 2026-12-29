@@ -10,7 +10,8 @@ from Rattle.kodecs_h264.crate.needs use forward16x4-returns-goal, satd16x4-retur
     transform_strips-forward-core_transform-requires-clause-small-goal, transform_strips-forward-invariant_of-result-2-goal, transform_strips-forward-invariant_of-result-3-goal,
     transform_strips-forward-invariant_of-result-4-goal, transform_strips-forward-invariant_of-result-goal, transform_strips-forward-returns-goal,
     transform_strips-hadamard-returns-clause-is-goal, transform_strips-halves-returns-clause-bounds-goal, transform_strips-halves-returns-clause-is-goal,
-    transform_strips-quant-returns-clause-scan-goal, transform_strips-satd-cast-result-2-goal, transform_strips-satd-cast-result-3-goal, transform_strips-satd-cast-result-4-goal,
+    transform_strips-quant-returns-clause-scan-goal, transform_strips-quant_round-returns-clause-scan-goal,
+    transform_strips-satd-cast-result-2-goal, transform_strips-satd-cast-result-3-goal, transform_strips-satd-cast-result-4-goal,
     transform_strips-satd-cast-result-goal, transform_strips-satd-returns-goal, transform_strips-turned-returns-clause-is-goal
 use Rattle.kodecs_h264.crate.proofs.TransformExact as Exact
 from Rattle.kodecs_h264.crate.proofs.TransformMatrices use product-within, rows-are-columns, transposed-within
@@ -376,5 +377,12 @@ pub transform_strips-quant-returns-clause-scan {𝓁} : transform_strips-quant-r
 unfolding map
 transform_strips-quant-returns-clause-scan known =
     (λ i. [ known.quant.ensures.scan i, known.quant-2.ensures.scan i, known.quant-3.ensures.scan i, known.quant-4.ensures.scan i ])
+    ∙ ap (map _) (Exact.elements4 known.args.coefficients known.ranges.coefficients-length known.element-coefficients.is
+      known.element-coefficients-2.is known.element-coefficients-3.is known.element-coefficients-4.is)
+
+pub transform_strips-quant_round-returns-clause-scan {𝓁} : transform_strips-quant_round-returns-clause-scan-goal {𝓁}
+unfolding map
+transform_strips-quant_round-returns-clause-scan known =
+    (λ i. [ known.quant_round.ensures.scan i, known.quant_round-2.ensures.scan i, known.quant_round-3.ensures.scan i, known.quant_round-4.ensures.scan i ])
     ∙ ap (map _) (Exact.elements4 known.args.coefficients known.ranges.coefficients-length known.element-coefficients.is
       known.element-coefficients-2.is known.element-coefficients-3.is known.element-coefficients-4.is)

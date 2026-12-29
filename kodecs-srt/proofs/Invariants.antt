@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.kodecs_srt.crate.given use extension-extensions-given, ring-impl-Ring-copy-given, feedback-impl-Acks-answer-given, feedback-impl-Acks-full-given, lost-take-given, queue-counted-given, queue-earlier-given, queue-last_nak-given,
+from Rattle.kodecs_srt.crate.given use extension-extensions-given, ring-impl-Ring-copy-given, feedback-impl-Acks-answer-given, feedback-impl-Acks-full-given, lost-take-given, queue-counted-given, queue-earlier-given,
     receive-impl-Store-discard-given, receive-impl-Store-expire-given, receive-impl-Store-finish-given, receive-impl-Store-is_whole-given, receive-impl-Store-pop-given, receive-impl-Store-report-given, receive-impl-Store-settle-given,
     ring-impl-Ring-advance-given, ring-impl-Ring-next-given, ring-impl-Ring-pages-given, ring-impl-Ring-put-given,
     send-impl-Window-drop_front-given, send-impl-Window-late-given, send-impl-Window-lose-given, send-impl-Window-report-given,
@@ -27,12 +27,6 @@ queue-earlier = record {
   at = λ now. (now.at ≤ length now.args.entries.now)
     × (2 ≤ tag now.kind → count (tag now.kind) (drop now.at now.args.entries.now) ≡ count (tag now.kind) now.args.entries.now);
   at-measure = λ now. length now.entries - now.at;
-}
-
-abbrev pub queue-last_nak {𝓁} : queue-last_nak-given {𝓁, _}
-queue-last_nak = record {
-  at = λ now. now.at ≤ length now.args.entries.now;
-  at-measure = λ now. now.at;
 }
 
 abbrev pub send-raise {𝓁} : send-raise-given {𝓁, _}

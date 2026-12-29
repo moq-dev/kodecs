@@ -5,7 +5,8 @@ mod EncodeCabac {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use bit_and, ℕ, ◌*◌, ◌%◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.kodecs_h264.crate.contracts {𝓁} use states-STATES-value as STATES
 from Rattle.kodecs_h264.crate.needs {𝓁} use encode_cabac-normalize-returns-goal, encode_cabac-transition-returns-goal
-from Rattle.kodecs_h264.crate.proofs.Decision {𝓁} use byte, fitting, get-is
+from Rattle.kodecs_h264.crate.proofs.Scalar use gets
+from Rattle.kodecs_h264.crate.proofs.Decision {𝓁} use byte, fitting
 from Rattle.kodecs_h264.crate.proofs.States {𝓁} use row
 from Rattle.kodecs_h264.crate.proofs.Registers use few, full
 from native.Bits use bit_and-two-pow-sub-one
@@ -18,7 +19,7 @@ encode_cabac-transition-returns known =
     let below : q < 4 = omega (bit_and-two-pow-sub-one 2 known.args.quarter) in
     let word = known.element-value.value in
     let it = row ctx (omega (bit_and-two-pow-sub-one 7 known.args.state)) in
-    let found = get-is STATES ctx known.element-value.is in
+    let found = gets STATES ctx known.element-value.is in
     let same = known.lps.is ∙ bit_and-two-pow-sub-one 8 (word * 2 ^ (8 * q) % 2 ^ 64 / 2 ^ 55) ∙ byte ctx word it found q below in
     omega (same, fitting ctx word it found q below)
 

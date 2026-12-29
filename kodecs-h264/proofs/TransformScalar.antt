@@ -328,7 +328,7 @@ transform_scalar-forward-invariant_of-result known =
     }
 
 pub transform_scalar-quantize-cast-magnitude-2 {𝓁} : transform_scalar-quantize-cast-magnitude-2-goal {𝓁}
-transform_scalar-quantize-cast-magnitude-2 known = 
+transform_scalar-quantize-cast-magnitude-2 known =
     let shift = known.args.shift in
     let (small, heavy, low, high) = known.requires in
     let big : 2 ^ shift ≤ 2 ^ 23 = two-pow-le-two-pow shift 23 (omega high) in

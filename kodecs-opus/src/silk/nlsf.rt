@@ -15,6 +15,8 @@ pub const VECTORS: usize = 32;
 const MAX_STABILIZE_LOOPS: usize = 20;
 const MAX_LPC_STABILIZE_ITERATIONS: usize = 16;
 
+ghost { from native.List use get_elem?, get_or };
+
 /// A two-stage NLSF codebook.
 #[derive(Clone, Copy, Drop)]
 pub struct Codebook {
@@ -34,6 +36,9 @@ pub struct Codebook {
     pub delta_min_q15: &'static [i16],
     ghost orders: { (order ≡ 10) ⊎ (order ≡ 16) },
     ghost first_stage: { (length cb1_q8.now ≡ 32 * order) × (length cb1_weights_q9.now ≡ 32 * order) },
+    ghost first_icdf: { (i : _) → i < 2 → get_or cb1_icdf.now (32 * i + 31) 255 ≡ 0 },
+    ghost second_icdf: { (i : _) → i < 8 → get_or ec_icdf.now (9 * i + 8) 255 ≡ 0 },
+    ghost positive: { (i x : _) → get_elem? cb1_weights_q9.now i ≡ Some x → pos 1 ≤ℤ x },
     ghost predictors: { length pred_q8.now ≡ 2 * (order - 1) },
     ghost selectors: { length ec_sel.now ≡ 16 * order },
     ghost gaps: { length delta_min_q15.now ≡ order + 1 },
@@ -91,7 +96,7 @@ impl Entropy {
     /// Where its inverse CDF starts.
     #[inline]
     pub fn at(self) -> usize
-        ensures { result + 9 ≤ 72 }
+        ensures { (result + 9 ≤ 72) × (result % 9 ≡ 0) }
     {
         self.table * 9
     }
@@ -138,10 +143,10 @@ impl Codebook {
 
         // Weight the residual by the inverse square root and add the first stage.
         let mut nlsf_q15 = [0i16; MAX_LPC_ORDER];
-        let (base_q8, weights_q9) = self.vector(first);
+        let (base_q8, _) = self.vector(first);
         for i in 0..order {
             // No weight is below 1.
-            let weight = (weights_q9[i] as i32).max(1);
+            let weight = self.cb1_weights_q9[first * order + i] as i32;
             let value = (residual_q10[i] as i32 * 16384) / weight + base_q8[i] as i32 * 128;
             nlsf_q15[i] = value.clamp(0, 32767) as i16;
         }

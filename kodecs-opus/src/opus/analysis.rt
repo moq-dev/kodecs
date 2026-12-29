@@ -258,7 +258,7 @@ fn band(b: usize) -> (usize, usize)
     requires { b < 18 }
     ensures { (0 < result.0) × (result.0 ≤ 240) × (result.1 ≤ 240) }
 {
-    ((TBANDS[b] as usize).max(1).min(240), (TBANDS[b + 1] as usize).min(240))
+    (TBANDS[b] as usize, TBANDS[b + 1] as usize)
 }
 
 /// How many bins a band has.

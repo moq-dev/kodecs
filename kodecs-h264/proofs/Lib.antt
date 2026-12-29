@@ -8,9 +8,9 @@ from Rattle.kodecs_h264.crate.proofs.Frames use
     length_remark, holds_remark, slots_remark, waits_remark, after_remark, follows_remark, none_forgotten, index_forgotten, longs_forgotten, longs_from, longs_all, remark_absent, none_given, longs_given, shown_absent, has_holds, waiting_shown, references_same, references_less, length_pruned, waiting_pruned, holds_pruned, none_pruned, slots_pruned, longs_pruned, waits_pruned, after_pruned, follows_pruned, length_shown, holds_shown, none_shown, slots_shown, longs_shown, waits_shown, after_shown, earliest_has, earliest_least, earliest_some, earliest_none, after_has, after_least, after_idle, oldest_has, holds_append, none_append, slots_append, longs_append, waits_append, after_append, below_length, below_same, below_next
 from Rattle.kodecs_h264.crate.proofs.Orders use
     place_next, length_place, length_same, refer_initial, refer_take, refer_moved, length_moved, found_short, found_long
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, drop_next, take_next
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
 from native.List use get_elem?-eq-none
-from std.List use append-nil, append_assoc
+from Rattle.alloc.specs.Lemmas.Rules use joining
 
 pub mod Bins
 pub mod Blend
@@ -46,8 +46,16 @@ pub mod TransformStrip
 pub mod TransformStrips
 pub mod TransformVectors
 
-pub ruleset default_tactic = (auto, with_powers, lanes, weighted, append-nil, append_assoc, get_elem?-eq-none, drop_next, take_next,
+pub ruleset default_tactic = (auto)
+pub ruleset engine-default_tactic = (with_powers)
+pub ruleset luma-default_tactic = (with_powers, lanes)
+pub ruleset chroma-default_tactic = (with_powers, lanes, weighted)
+pub ruleset blend-default_tactic = (with_powers, lanes)
+pub ruleset rows-default_tactic = (with_powers, lanes)
+pub ruleset scalar-default_tactic = (with_powers, weighted)
+
+pub ruleset dpb-default_tactic = (joining, get_elem?-eq-none, drop_next, take_next,
     place_next, length_place, length_same, refer_initial, refer_take, refer_moved, length_moved, found_short, found_long,
     length_remark, holds_remark, slots_remark, waits_remark, after_remark, follows_remark, none_forgotten, index_forgotten, longs_forgotten, longs_from, longs_all, remark_absent, none_given, longs_given, shown_absent, has_holds, waiting_shown, references_same, references_less, length_pruned, waiting_pruned, holds_pruned, none_pruned, slots_pruned, longs_pruned, waits_pruned, after_pruned, follows_pruned, length_shown, holds_shown, none_shown, slots_shown, longs_shown, waits_shown, after_shown, earliest_has, earliest_least, earliest_some, earliest_none, after_has, after_least, after_idle, oldest_has, holds_append, none_append, slots_append, longs_append, waits_append, after_append, below_length, below_same, below_next)
 
-pub ruleset encode_cabac-default_tactic = (auto, with_powers)
+pub ruleset encode_cabac-default_tactic = (with_powers)

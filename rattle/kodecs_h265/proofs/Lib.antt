@@ -3,10 +3,12 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.kodecs_h265.crate.proofs.Frames use
     shown_absent, has_holds, waiting_shown, length_pruned, waiting_pruned, holds_pruned, slots_pruned, after_pruned, length_shown, holds_shown, slots_shown, after_shown, earliest_has, earliest_least, earliest_some, earliest_none, holds_append, slots_append, below_length, below_same, below_next, length_marked, holds_marked, slots_marked, unused_marked, unique_marked, length_aged, holds_aged, slots_aged, unused_aged, unique_aged, unused_shown, unique_shown, unused_pruned, unique_pruned, unused_append, unique_append
-from std.List use append-nil, append_assoc
-from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌%◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.alloc.specs.Lemmas.Rules use joining, zeroing
+from Rattle.kodecs_h265.crate.needs use slice-impl-Order-read-entries-preserved-goal
+from Rattle.core.specs.Sequences.Array use Each
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌%◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use with_powers
 from Rattle.kodecs_h265.crate.needs use slice-impl-References-none-cast-result-goal, slice-impl-SliceHeader-read-prove-goal, sps-impl-Sps-read-prove-goal,
     write-impl-BitWriter-bit-overflow_sub-current-goal,
     write-impl-BitWriter-bit-overflow_add-filled-goal,
@@ -23,7 +25,6 @@ from Rattle.kodecs_h265.crate.needs use slice-impl-References-none-cast-result-g
 from Rattle.kodecs_h265.specs use Below, HrdWithin, HrdsWithin, LayersWithin, SetWithin, SetsWithin, SubLayerWithin, Upto15
 from Rattle.kodecs_h265.types use hrd-Hrd, hrd-SubLayerHrd, rps-ShortTermRefPicSet
 from RattleGenerated.Prelude use Some, inl, inr
-from native.Bits use two-pow-le-two-pow
 from native.List use get_elem?, replicate, set, take, length-set
 from native.Nat use div-mul-le_self, le-div_iff_mul-le, pow-suc, suc-mul
 from std.Bool use Bool
@@ -33,7 +34,6 @@ from std.Path use subst, sym, ◌∙◌, ◌≡◌
 
 pub mod Frames
 
-from Rattle.kodecs_h265.crate.needs use slice-impl-Order-read-entries-preserved-goal
 
 pub below_take_set : (limit : ℕ) (all : List ℕ) (at value : ℕ)
     → Below limit (take at all) → at < length all → value < limit
@@ -65,20 +65,6 @@ slice-impl-Order-read-entries-preserved known =
         omega only (known.entries-test, known.requires), below_next)
 
 
--- ---- Powers of 2
-
--- A number of `i` bits fits in the 32 bits that we have at most, also with one more.
-pub power_upto : (i : ℕ) → i ≤ 32 → 2 ^ i ≤ 4294967296
-power_upto i few = two-pow-le-two-pow i 32 few
-
-pub power_upto16 : (i : ℕ) → i ≤ 16 → 2 ^ i ≤ 65536
-power_upto16 i few = two-pow-le-two-pow i 16 few
-
-pub power_upto31 : (i : ℕ) → i ≤ 31 → 2 ^ i ≤ 2147483648
-power_upto31 i few = two-pow-le-two-pow i 31 few
-
-pub power_next : (i : ℕ) → 2 ^ (i + 1) ≡ 2 * 2 ^ i
-power_next i = omega (pow-suc 2 i)
 
 -- ---- Tiles
 
@@ -93,36 +79,36 @@ tile_end n count = div-mul-le_self n count
 
 -- ---- Lists whose items are all within their limits
 
+snoc : {A : Type 0} (P : A → Type 0) (xs : List A) (x : A) → Each P xs → P x → Each P (xs ++ [ x ])
+snoc P [] x _ is = (is, tt)
+snoc P (y ∷ ys) x all is = (all.0, snoc P ys x all.1 is)
+
+each_at : {A : Type 0} (P : A → Type 0) (xs : List A) (i : ℕ) (x : A) → Each P xs → get_elem? xs i ≡ Some x → P x
+unfolding get_elem?
+each_at P [] i x _ is = absurd (grind only is)
+each_at P (y ∷ ys) zero x all is = subst P (some-injective _ _ is) all.0
+each_at P (y ∷ ys) (suc i) x all is = each_at P ys i x all.1 is
+
 pub layers_snoc : (nal vcl : Bool) (all : List hrd-SubLayerHrd) (it : hrd-SubLayerHrd)
     → LayersWithin nal vcl all → SubLayerWithin nal vcl it → LayersWithin nal vcl (all ++ (it ∷ []))
-layers_snoc nal vcl [] it _ is = (is, tt)
-layers_snoc nal vcl (first ∷ rest) it all is = (all.0, layers_snoc nal vcl rest it all.1 is)
+layers_snoc nal vcl = snoc (SubLayerWithin nal vcl)
 
 pub hrds_snoc : (all : List hrd-Hrd) (it : hrd-Hrd) → HrdsWithin all → HrdWithin it → HrdsWithin (all ++ (it ∷ []))
-hrds_snoc [] it _ is = (is, tt)
-hrds_snoc (first ∷ rest) it all is = (all.0, hrds_snoc rest it all.1 is)
+hrds_snoc = snoc HrdWithin
 
 pub sets_snoc : (all : List rps-ShortTermRefPicSet) (it : rps-ShortTermRefPicSet)
     → SetsWithin all → SetWithin it → SetsWithin (all ++ (it ∷ []))
-sets_snoc [] it _ is = (is, tt)
-sets_snoc (first ∷ rest) it all is = (all.0, sets_snoc rest it all.1 is)
+sets_snoc = snoc SetWithin
 
 pub sets_at : (all : List rps-ShortTermRefPicSet) (i : ℕ) (it : rps-ShortTermRefPicSet)
     → SetsWithin all → get_elem? all i ≡ Some it → SetWithin it
-unfolding get_elem?
-sets_at [] i it _ is = absurd (grind only is)
-sets_at (first ∷ rest) zero it within is = subst SetWithin (some-injective _ _ is) within.0
-sets_at (first ∷ rest) (suc i) it within is = sets_at rest i it within.1 is
+sets_at = each_at SetWithin
 
 pub below_snoc : (limit : ℕ) (all : List ℕ) (it : ℕ) → Below limit all → it < limit → Below limit (all ++ (it ∷ []))
-below_snoc limit [] it _ is = (is, tt)
-below_snoc limit (first ∷ rest) it all is = (all.0, below_snoc limit rest it all.1 is)
+below_snoc limit = snoc (λ it. it < limit)
 
 pub upto_at : (all : List ℕ) (i it : ℕ) → Upto15 all → get_elem? all i ≡ Some it → it ≤ 15
-unfolding get_elem?
-upto_at [] i it _ is = absurd (grind only is)
-upto_at (first ∷ rest) zero it within is = subst (λ n. n ≤ 15) (some-injective _ _ is) within.0
-upto_at (first ∷ rest) (suc i) it within is = upto_at rest i it within.1 is
+upto_at = each_at (λ it. it ≤ 15)
 
 pub upto_set : (all : List ℕ) (i it : ℕ) → Upto15 all → it ≤ 15 → Upto15 (set all i it)
 unfolding set
@@ -136,8 +122,8 @@ upto_zeros zero = tt
 upto_zeros (suc count) = (omega, upto_zeros count)
 
 pub ruleset default_tactic =
-    (auto, power_upto, power_upto16, power_upto31, power_next, next_tile, tile_end, layers_snoc, hrds_snoc, sets_snoc, sets_at, below_snoc,
-        upto_at, upto_set, upto_zeros, append-nil, append_assoc,
+    (with_powers, next_tile, tile_end, layers_snoc, hrds_snoc, sets_snoc, sets_at, below_snoc,
+        upto_at, upto_set, upto_zeros, joining, zeroing,
         shown_absent, has_holds, waiting_shown, length_pruned, waiting_pruned, holds_pruned, slots_pruned, after_pruned, length_shown, holds_shown, slots_shown, after_shown, earliest_has, earliest_least, earliest_some, earliest_none, holds_append, slots_append, below_length, below_same, below_next, length_marked, holds_marked, slots_marked, unused_marked, unique_marked, length_aged, holds_aged, slots_aged, unused_aged, unique_aged, unused_shown, unique_shown, unused_pruned, unique_pruned, unused_append, unique_append)
 
 -- ---- Whole parameter sets and headers, one limit at a time

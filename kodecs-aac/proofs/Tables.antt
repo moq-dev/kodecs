@@ -1,0 +1,63 @@
+-- Prove the bounds on the codec tables by evaluating them once at proof time.
+from RattleGenerated.Prelude use ThisTarget
+mod Tables {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Some, pos, refl, ℕ, ℤ, ◌<◌, ◌<ℤ◌, ◌+◌, ◌≤◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.kodecs_aac.crate.contracts {𝓁} use
+    he_tables-QMF-value as QMF, he_tables-PARAM-value as PARAM, he_tables-TREE-value as TREE,
+    bands-LEVELS-value as LEVELS, books-LONG-value as LONG, codes-STARTS-value as STARTS
+from Rattle.kodecs_aac.crate.needs use
+    hybrid-qmf-returns-goal, hybrid-parameter-returns-goal, sbr-edge-returns-goal, quantize-start_of-returns-goal,
+    bands-level-returns-goal, huffman-long_entry-returns-goal
+from RattleIntegers.Integer use ltb_ℤ
+from native.Bool use all_below, leb, ltb, of_all_below
+from native.List use get_elem?, get_elem?-eq-get_or, get_or
+from std.List use List, []
+from std.Option use some-injective
+from std.Path use sym, ◌∙◌
+
+read : {A : Type 0} (xs : List A) (i : ℕ) (d : A) {x : A} → get_elem? xs i ≡ Some x → x ≡ get_or xs i d
+read xs i d found = some-injective _ _ (sym found ∙ get_elem?-eq-get_or xs d (at_bound xs i found))
+
+pub hybrid-qmf-returns : hybrid-qmf-returns-goal {𝓁}
+hybrid-qmf-returns known =
+    let i = known.args.i in
+    grind only (read QMF i 0 known.element-value.is, of_all_below 42 (λ j. ltb (get_or QMF j 0) 5) refl i known.requires)
+
+pub hybrid-parameter-returns : hybrid-parameter-returns-goal {𝓁}
+hybrid-parameter-returns known =
+    let i = known.args.i in
+    grind only (read PARAM i 0 known.element-value.is,
+        of_all_below 71 (λ j. ltb (get_or PARAM j 0) 20) refl i,
+        of_all_below 162 (λ j. ltb (get_or PARAM j 0) 34) refl i known.requires)
+
+pub quantize-start_of-returns : quantize-start_of-returns-goal {𝓁}
+quantize-start_of-returns known =
+    let i = known.args.i in
+    grind only (read STARTS i 0 known.element-value.is, of_all_below 11 (λ j. leb (get_or STARTS j 0) 952) refl i known.requires)
+
+pub sbr-edge-returns : sbr-edge-returns-goal {𝓁}
+sbr-edge-returns known =
+    let i = known.args.node in
+    let b = known.args.bit in
+    let fits = λ (i b : ℕ). ltb_ℤ (get_or (get_or TREE i []) b (pos 0)) (pos 826) in
+    let row = of_all_below 826 (λ j. all_below 2 (fits j)) refl i known.requires.0 in
+    grind only (read TREE i [] known.element-value.is, read _ b (pos 0) known.element-value-2.is, of_all_below 2 (fits i) row b known.requires.1)
+
+pub bands-level-returns : bands-level-returns-goal {𝓁}
+bands-level-returns known =
+    let i = known.args.i in
+    let entry = λ (j : ℕ). get_or LEVELS j (0, 0, 0) in
+    grind only (read LEVELS i (0, 0, 0) known.element-value.is,
+        of_all_below 19 (λ j. leb ((entry j).1 + (entry j).2) 121) refl i known.requires)
+
+pub huffman-long_entry-returns : huffman-long_entry-returns-goal {𝓁}
+huffman-long_entry-returns known =
+    let i = known.args.index in
+    let k = known.args.i in
+    let entry = λ (i k : ℕ). get_or (get_or LONG i []) k (0, 0, 0) in
+    let fits = λ (i k : ℕ). leb ((entry i k).1 + (entry i k).2) 1241 in
+    let row = of_all_below 11 (λ j. all_below 7 (fits j)) refl i known.requires.0 in
+    grind only (read LONG i [] known.element-value.is, read _ k (0, 0, 0) known.element-value-2.is,
+        of_all_below 7 (fits i) row k known.requires.1)

@@ -60,7 +60,7 @@ pub fn backward(input: &[Sample], stride: usize, out: &mut [Sample], shift: usiz
         let (c, s) = (f(t0[i]), f(t1[i]));
         let yr = x2 * c + x1 * s;
         let yi = x1 * c - x2 * s;
-        scratch[(order[i] as usize).min(n4 - 1)] = Cpx { r: yi, i: yr };
+        scratch[order[i] as usize] = Cpx { r: yi, i: yr };
     }
     fft_impl(scratch);
 
@@ -132,7 +132,7 @@ pub fn forward(input: &[Sample], out: &mut [Sample], shift: usize, stride: usize
         let (c, s) = (f(t0[i]), f(t1[i]));
         let yr = re * c - im * s;
         let yi = im * c + re * s;
-        scratch[(order[i] as usize).min(n4 - 1)] = Cpx { r: yr * scale, i: yi * scale };
+        scratch[order[i] as usize] = Cpx { r: yr * scale, i: yi * scale };
     }
     fft_impl(scratch);
 

@@ -6,7 +6,7 @@ from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, nat_cmp
 from Rattle.kodecs_srt.specs use Ascend, EndsBy, Fits, Loaded, Small, Within, keys, payloads
 from Rattle.kodecs_srt.types use send-Found, send-Loss, send-Packet
 from Rattle.std.specs.Collections.BTree use Ascends, altered
-from native.List use get_elem?, set
+from native.List use drop-drop, get_elem?, length-drop, set
 from std.List use List, [], map, ◌++◌, ◌∷◌
 
 pub payloads_append : (xs ys : List send-Packet) → payloads (xs ++ ys) ≡ payloads xs + payloads ys
@@ -71,9 +71,7 @@ within_first_at low high front x (y ∷ xs) rises is above known = within_first 
 
 pub drop_head : (count : ℕ) (xs : List send-Packet) (x : send-Packet) (rest : List send-Packet) → drop count xs ≡ x ∷ rest
     → (drop (count + 1) xs ≡ rest) × (count < length xs)
-drop_head _ [] x rest is = grind
-drop_head zero (y ∷ xs) x rest is = grind
-drop_head (suc count) (y ∷ xs) x rest is = grind (drop_head count xs x rest is)
+drop_head count xs x rest is = grind (drop-drop 1 count xs, length-drop count xs)
 
 -- ---- What a NAK found
 

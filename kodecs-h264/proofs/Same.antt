@@ -2,18 +2,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Same ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
 from Rattle.kodecs_h264.crate.needs use dpb-is_same-returns-goal
-from native.List use drop, length
-from std.List use List, [], ◌∷◌
-from std.Path use refl, ◌≡◌
-
-drop_past : (at : ℕ) (xs : List ℕ) → length xs ≤ at → drop at xs ≡ []
-drop_past zero [] _ = refl
-drop_past (suc _) [] _ = refl
-drop_past zero (_ ∷ _) past = absurd (omega past)
-drop_past (suc at) (_ ∷ xs) past = grind (drop_past at xs (omega past))
+from native.List use drop_of_length-le
 
 -- The scan ran off the end of both.
 pub dpb-is_same-returns {𝓁} : dpb-is_same-returns-goal {𝓁}
-dpb-is_same-returns known = grind (known, drop_past known.at.at known.args.one.now, drop_past known.at.at known.args.other.now)
+dpb-is_same-returns known = grind (known, drop_of_length-le known.args.one.now, drop_of_length-le known.args.other.now)

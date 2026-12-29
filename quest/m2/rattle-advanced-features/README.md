@@ -86,7 +86,7 @@ Shared rules for every child quest:
 
 - [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md)
 - [kodecs#835](https://github.com/moq-dev/kodecs/issues/835)
-- [proof-hygiene-and-table-reflection](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
+- [validated AMF0 and FLV cursor replay](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
 - [rbsp-and-mpegts-scanning-followup](/quest/m2/rattle-advanced-features/rbsp-and-mpegts-scanning-followup.md) - fixes `#827` start-code SIMD regression, escaped `finish_extension`, and scanning/CRC benchmarks
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
 - [audio-inplace-init-size](/quest/m1/audio-inplace-init-size.md) - replaces `#822` AAC/AEC static blobs with in-place heap init

@@ -32,7 +32,7 @@ fn call(decoder: &mut Decoder<'_>, kind: u8, number: u32) -> u32
 {
     match kind {
         0 => if decoder.bit_logp(number % 20) { 1 } else { 0 },
-        1 => decoder.icdf(&TABLES[(number % 4) as usize], 8).map_or(99, |it| it as u32),
+        1 => decoder.icdf(&TABLES[(number % 4) as usize], 8) as u32,
         2 => decoder.uint(number + 2).unwrap_or(0),
         3 => decoder.bits(number % 26).unwrap_or(0),
         4 => part(decoder, number % 32768 + 1, number / 256),

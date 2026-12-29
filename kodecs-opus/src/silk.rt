@@ -22,6 +22,8 @@ pub mod tables;
 
 use crate::decoder::Decoder as Range;
 
+ghost { from native.List use get_or };
+
 pub const MAX_NB_SUBFR: usize = 4;
 pub const MAX_LPC_ORDER: usize = 16;
 pub const LTP_ORDER: usize = 5;
@@ -130,20 +132,18 @@ impl Coding {
 /// The next symbol of a table for 8 bits, all of which end in 0.
 #[inline]
 pub fn symbol(range: &mut Range<'_>, table: &[u8]) -> usize
-    requires { 0 < length table.now }
+    requires { (0 < length table.now) × (get_or table.now (length table.now - 1) 255 ≡ 0) }
     ensures { result < length table.now }
 {
-    match range.icdf(table, 8) {
-        Some(symbol) => symbol,
-        None => 0,
-    }
+    range.icdf(table, 8)
 }
 
 /// The table from an entry on, or its last entry if there are fewer.
 #[inline]
 pub fn tail(table: &[u8], at: usize) -> &[u8]
     requires { 0 < length table.now }
-    ensures { (0 < length result.now) × (length result.now ≤ length table.now) }
+    ensures size { (0 < length result.now) × (length result.now ≤ length table.now) }
+    ensures last { get_or result.now (length result.now - 1) 255 ≡ get_or table.now (length table.now - 1) 255 }
 {
     table.split_at(at.min(table.len() - 1)).1
 }

@@ -1,3 +1,6 @@
+# Shared bit-reader proof only.
+deps = ["rbsp"]
+
 [rs]
 targets = ["host", "asan", "wasm32", "armv7", "simd"]
 avx2 = true

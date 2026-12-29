@@ -98,7 +98,9 @@ fn validate(h: MediaHeader) -> Result<(), Error> {
 }
 
 /// Parse a complete bare media tag's shared prefix, returning the first record offset.
-pub fn media_header(video: bool, data: &[u8]) -> Result<(MediaHeader, usize), Error> {
+pub fn media_header(video: bool, data: &[u8]) -> Result<(MediaHeader, usize), Error>
+    ensures { (it : _) → result ≡ Ok it → it.1 ≤ length data.now }
+{
     if data.len() > 0xffffff { return Err(Error::TooLarge); }
     if data.is_empty() { return Err(Error::Short); }
     let first = data[0];
@@ -157,7 +159,9 @@ pub struct Record {
 }
 
 /// Split a record from the remaining bare tag bytes. The length includes any composition time.
-pub fn read_track(h: MediaHeader, data: &[u8]) -> Result<Record, Error> {
+pub fn read_track(h: MediaHeader, data: &[u8]) -> Result<Record, Error>
+    ensures { (it : _) → result ≡ Ok it → (it.start ≤ it.end) × (it.end ≤ length data.now) }
+{
     if data.len() > 0xffffff { return Err(Error::TooLarge); }
     let (codec, at) = if h.layout == Layout::ManyCodecs {
         (word(data)?.to_be_bytes(), 4)

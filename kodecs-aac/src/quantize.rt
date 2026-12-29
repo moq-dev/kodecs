@@ -357,9 +357,17 @@ pub fn gain<S: Sink>(track: &Track, grid: &Grid, to: &mut S) {
     to.put(global(track, grid).clamp(0, 255) as u32, 8);
 }
 
+#[inline]
+fn start_of(i: usize) -> usize
+    requires { i < 11 }
+    ensures { result ≤ 952 }
+{
+    STARTS[i] as usize
+}
+
 fn spectrum<S: Sink>(to: &mut S, book: u8, levels: &[i16]) {
     if book == 0 || book > 11 { return; }
-    let start = STARTS[book as usize - 1] as usize;
+    let start = start_of(book as usize - 1);
     let (count, radix, least) = match book {
         1 | 2 => (4, 3, -1),
         3 | 4 => (4, 3, 0),
@@ -368,22 +376,22 @@ fn spectrum<S: Sink>(to: &mut S, book: u8, levels: &[i16]) {
         9 | 10 => (2, 13, 0),
         _ => (2, 17, 0),
     };
-    for at in 0..levels.len() / count {
+    'groups: for at in 0..levels.len() / count {
         let mut index = 0u32;
         let (mut signs, mut signed) = (0u32, 0u32);
-        for i in 0..count {
+        'digits: for i in 0..count {
             let Some(&it) = levels.get(at * count + i) else { break; };
             let digit = if least < 0 { it as i32 - least } else { (it as i32).abs() };
             index = index.wrapping_mul(radix).wrapping_add(digit.clamp(0, radix as i32 - 1) as u32);
             if least == 0 && it != 0 {
                 signs = signs << 1 | (it < 0) as u32;
-                signed = signed.saturating_add(1);
+                signed += 1;
             }
         }
-        word(to, CODES[(start + index.min(288) as usize).min(1240)]);
-        to.put(signs, signed.min(4));
+        word(to, CODES[start + index as usize]);
+        to.put(signs, signed);
         if book == 11 {
-            for i in 0..count {
+            'escapes: for i in 0..count {
                 let Some(&it) = levels.get(at * count + i) else { break; };
                 let size = (it as i32).abs();
                 if size < 16 { continue; }

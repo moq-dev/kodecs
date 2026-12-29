@@ -113,9 +113,8 @@ fn earlier(entries: &Vec<Entry>, kind: Kind) -> Option<usize>
 fn last_nak(entries: &Vec<Entry>) -> Option<usize>
     ensures { (at : ℕ) → result ≡ Some at → at < length entries.now }
 {
-    let mut at = entries.len();
-    'at: while at > 0 {
-        at -= 1;
+    for i in 0..entries.len() {
+        let at = entries.len() - 1 - i;
         if let Kind::Nak = entries[at].kind {
             return Some(at);
         }

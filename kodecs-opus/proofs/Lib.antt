@@ -1,6 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Tables
+from Rattle.kodecs_opus.crate.proofs.Tables use wide_positive, narrow_positive, first_wide_zero, first_narrow_zero, second_wide_zero, second_narrow_zero
+from native.List use elements
+from Rattle.kodecs_opus.crate.proofs.Tables use read
+from Rattle.kodecs_opus.crate.needs use decoder-impl-Decoder-a-icdf-entries-preserved-goal
+from Rattle.kodecs_opus.crate.needs use
+    silk-channel-impl-Channel-decode_indices-icdf_row-requires-goal, silk-channel-impl-Channel-decode_indices-icdf_row-2-requires-goal
 from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto, with_powers
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
@@ -38,3 +45,23 @@ without_zeros n zeros some is =
     (omega (least, whole), omega (below, most, two-pow-pos zeros))
 
 pub ruleset default_tactic = (auto, with_powers, at_bound, highest_byte, without_zeros)
+
+pub ruleset silk-nlsf-codebook-default_tactic = (auto, wide_positive, narrow_positive, first_wide_zero, first_narrow_zero, second_wide_zero, second_narrow_zero)
+
+pub ruleset silk-tail-default_tactic = (auto, elements)
+
+pub ruleset silk-channel-icdf_row-default_tactic = (auto, elements)
+
+pub decoder-impl-Decoder-a-icdf-entries-preserved {𝓁} : decoder-impl-Decoder-a-icdf-entries-preserved-goal {𝓁}
+decoder-impl-Decoder-a-icdf-entries-preserved known =
+    grind (read known.args.table.now known.entries.i 255 known.element-table.is)
+
+pub silk-channel-impl-Channel-decode_indices-icdf_row-requires {𝓁} : silk-channel-impl-Channel-decode_indices-icdf_row-requires-goal {𝓁}
+silk-channel-impl-Channel-decode_indices-icdf_row-requires known =
+    grind (known.codebook-codebook.range-invariant.first_icdf known.voiced_index.result known.voiced_index.ensures.value)
+
+pub silk-channel-impl-Channel-decode_indices-icdf_row-2-requires {𝓁} : silk-channel-impl-Channel-decode_indices-icdf_row-2-requires-goal {𝓁}
+silk-channel-impl-Channel-decode_indices-icdf_row-2-requires known =
+    let at = known.at-at.result in
+    let row : at + 9 - 1 ≡ 9 * (at / 9) + 8 = omega (known.at-at.ensures.value) in
+    grind (row, known.codebook-codebook.range-invariant.second_icdf (at / 9) (omega (known.at-at.ensures.value)))

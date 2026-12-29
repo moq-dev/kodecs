@@ -83,10 +83,12 @@ fn pulse_count(range: &mut Range<'_>, rate_level: usize) -> (u8, u8)
     (sum.min(SILK_MAX_PULSES) as u8, lshift)
 }
 
+ghost { from native.List use get_or };
+
 /// How many of `total` pulses are in the first half.
 #[inline]
 fn split(range: &mut Range<'_>, total: u8, table: &[u8; 152]) -> [u8; 2]
-    requires { total ≤ 16 }
+    requires { (total ≤ 16) × (get_or table.now 151 255 ≡ 0) }
 {
     if total == 0 {
         return [0, 0];

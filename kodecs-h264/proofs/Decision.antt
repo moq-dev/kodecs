@@ -7,36 +7,14 @@ from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌
 from Rattle.kodecs_h264.crate.contracts {𝓁} use states-STATES-value as STATES
 from Rattle.kodecs_h264.crate.proofs.States {𝓁} use Row, least, on_lps, on_mps, packed, row
 from native.Bits use bit_and-two-pow-sub-one
-from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, get_or
-from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List, [], ◌∷◌
+from native.Bool use eq_of_all_below, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use some
-from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
-pub get-is : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → x ≡ get_or xs i 0
-unfolding get_elem? get_or
-get-is [] i is = absurd (grind only is)
-get-is (x ∷ xs) zero is = grind only is
-get-is (x ∷ xs) (suc i) is = get-is xs i is
-
-abbrev quarters : ℕ → Bool
-quarters zero = true
-quarters (suc n) = eqb (bit_and n 24) (8 * (n / 8 % 4)) && quarters n
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 quarter : (n : ℕ) → n < 64 → bit_and n 24 ≡ 8 * (n / 8 % 4)
-quarter n below = go 64 below refl
-  where
-    go : (k : ℕ) → n < k → quarters k ≡ true → bit_and n 24 ≡ 8 * (n / 8 % 4)
-    go zero less _ = absurd (omega less)
-    go (suc k) less all =
-        let (this, rest) = both (eqb (bit_and k 24) (8 * (k / 8 % 4))) (quarters k) all in
-        let cases : (n ≡ k) ⊎ (n < k) = omega less in
-        elim cases [ inl same ↦ subst (λ n. bit_and n 24 ≡ 8 * (n / 8 % 4)) (sym same) (grind only this) | inr less ↦ go k less rest ]
-      where
-        both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
-        both a b is = grind_qf
+quarter = eq_of_all_below 64 (λ n. bit_and n 24) (λ n. 8 * (n / 8 % 4)) refl
 
 -- The bytes of a packed word.
 mod _ (ctx word : ℕ) (it : Row ctx) (is : word ≡ get_or STATES ctx 0) where

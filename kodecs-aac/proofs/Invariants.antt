@@ -7,9 +7,6 @@ use Rattle.kodecs_aac.crate.given as given
 abbrev pub config-elements {𝓁} : given.config-elements-given {𝓁, _}
 config-elements = record { elements = λ now. (now._i ≤ now.args.count) × (now.channels ≤ 2 * now._i) }
 
-abbrev pub huffman-long_codeword {𝓁} : given.huffman-long_codeword-given {𝓁, _}
-huffman-long_codeword = record { lengths = λ now. (10 ≤ now.length) × (now.length ≤ 16) }
-
 abbrev pub huffman-quads {𝓁} : given.huffman-quads-given {𝓁, _}
 huffman-quads = record {
   groups = λ now. (now.at ≤ length now.lines.old) × (now.args.position ≤ now.position) × (now.position ≤ now.end);
@@ -145,3 +142,18 @@ qmf-join = record {
 
 abbrev pub writer-impl-BitWriter-a-put {𝓁} : given.writer-impl-BitWriter-a-put-given {𝓁, _}
 writer-impl-BitWriter-a-put = record { bytes = λ now. length now.self.old.data.old ≡ length now.args.self.old.data.old }
+
+abbrev pub sbr-delta {𝓁} : given.sbr-delta-given {𝓁, _}
+sbr-delta = record { path = λ now. now.node < 826 }
+
+-- A pair has at most 17 choices per digit. A quad has three.
+abbrev pub quantize-spectrum {𝓁} : (g : _) → given.quantize-spectrum-given {𝓁, _} g
+quantize-spectrum g = record {
+  groups = λ _. ⊤;
+  escapes = λ _. ⊤;
+  digits = λ now. (now.signed ≤ now.i) × (now.index < 289)
+    × (now.i ≡ 0 → now.index ≡ 0)
+    × (now.i ≡ 1 → now.index < 17)
+    × (now.count ≡ 4 → (now.i ≡ 1 → now.index < 3)
+        × (now.i ≡ 2 → now.index < 9) × (now.i ≡ 3 → now.index < 27));
+}

@@ -1,0 +1,57 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Tables ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Some, pos, refl, true, ◌*◌, ◌+◌, ℕ, ℤ, ◌<◌, ◌≤ℤ◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from RattleIntegers.Integer use leb_ℤ
+from native.Bool use all_below, eq_of_all_below, ltb, of_all_below
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from std.List use List
+from std.Option use some-injective
+from std.Path use sym, ◌∙◌
+
+pub read : {A : Type 0} (xs : List A) (i : ℕ) (d : A) {x : A} → get_elem? xs i ≡ Some x → x ≡ get_or xs i d
+read xs i d found = some-injective _ _ (sym found ∙ get_elem?-eq-get_or xs d (at_bound xs i found))
+
+inside : (xs : List ℕ) → all_below (length xs) (λ i. ltb (get_or xs i 0) (length xs)) ≡ true
+    → (i x : ℕ) → get_elem? xs i ≡ Some x → x < length xs
+inside xs all i x found =
+    grind only (read xs i 0 found, of_all_below (length xs) (λ j. ltb (get_or xs j 0) (length xs)) all i (at_bound xs i found))
+
+positive : (xs : List ℤ) → all_below (length xs) (λ i. leb_ℤ (pos 1) (get_or xs i (pos 0))) ≡ true
+    → (i : ℕ) (x : ℤ) → get_elem? xs i ≡ Some x → pos 1 ≤ℤ x
+positive xs all i x found =
+    grind only (read xs i (pos 0) found, of_all_below (length xs) (λ j. leb_ℤ (pos 1) (get_or xs j (pos 0))) all i (at_bound xs i found))
+
+mod _ {𝓁} where
+  from Rattle.kodecs_opus.crate.contracts {𝓁} use
+      celt-tables-BITREV480-value as rev480, celt-tables-BITREV240-value as rev240,
+      celt-tables-BITREV120-value as rev120, celt-tables-BITREV60-value as rev60,
+      silk-tables-NLSF_CB1_WGHT_WB_Q9-value as wide, silk-tables-NLSF_CB1_WGHT_NB_MB_Q9-value as narrow
+  from Rattle.kodecs_opus.crate.contracts {𝓁} use
+      silk-tables-NLSF_CB1_ICDF_WB-value as first_wide, silk-tables-NLSF_CB1_ICDF_NB_MB-value as first_narrow,
+      silk-tables-NLSF_CB2_ICDF_WB-value as second_wide, silk-tables-NLSF_CB2_ICDF_NB_MB-value as second_narrow
+
+  from Rattle.kodecs_opus.crate.needs use celt-fft-bitrev-returns-clause-inside-goal
+
+  pub celt-fft-bitrev-returns-clause-inside : celt-fft-bitrev-returns-clause-inside-goal {𝓁}
+  celt-fft-bitrev-returns-clause-inside known i x found =
+      grind (inside rev480 refl i x, inside rev240 refl i x, inside rev120 refl i x, inside rev60 refl i x)
+
+  pub wide_positive : (i : ℕ) (x : ℤ) → get_elem? wide i ≡ Some x → pos 1 ≤ℤ x
+  wide_positive = positive wide refl
+
+  pub narrow_positive : (i : ℕ) (x : ℤ) → get_elem? narrow i ≡ Some x → pos 1 ≤ℤ x
+  narrow_positive = positive narrow refl
+
+  pub first_wide_zero : (i : ℕ) → i < 2 → get_or first_wide (32 * i + 31) 255 ≡ 0
+  first_wide_zero = eq_of_all_below 2 (λ i. get_or first_wide (32 * i + 31) 255) (λ _. 0) refl
+
+  pub first_narrow_zero : (i : ℕ) → i < 2 → get_or first_narrow (32 * i + 31) 255 ≡ 0
+  first_narrow_zero = eq_of_all_below 2 (λ i. get_or first_narrow (32 * i + 31) 255) (λ _. 0) refl
+
+  pub second_wide_zero : (i : ℕ) → i < 8 → get_or second_wide (9 * i + 8) 255 ≡ 0
+  second_wide_zero = eq_of_all_below 8 (λ i. get_or second_wide (9 * i + 8) 255) (λ _. 0) refl
+
+  pub second_narrow_zero : (i : ℕ) → i < 8 → get_or second_narrow (9 * i + 8) 255 ≡ 0
+  second_narrow_zero = eq_of_all_below 8 (λ i. get_or second_narrow (9 * i + 8) 255) (λ _. 0) refl

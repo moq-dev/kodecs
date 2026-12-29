@@ -3,15 +3,14 @@
 from RattleGenerated.Prelude use ThisTarget
 mod States {𝓁} ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.kodecs_h264.specs use after_lps, after_mps, range_lps
 from Rattle.kodecs_h264.crate.contracts {𝓁} use states-STATES-value as STATES
-from native.Bool use eqb, leb, ltb
+from native.Bool use eqb, leb, ltb, of_all_below
 from native.List use get_or
 from std.Bool use Bool, cond, true, ◌&&◌
 from std.List use []
-from std.Logic use inl, inr, ◌⊎◌
-from std.Path use refl, subst, sym, ◌≡◌
+from std.Path use refl, ◌≡◌
 
 -- The range of an LPS, and the byte of each next context, with the bin above it.
 abbrev pub least : (ctx quarter : ℕ) → ℕ
@@ -35,23 +34,6 @@ checks ctx =
     && (fits (least ctx 0) && (fits (least ctx 1) && (fits (least ctx 2) && (fits (least ctx 3)
       && (ltb (get_or after_mps (ctx / 2) 0) 64 && ltb (get_or after_lps (ctx / 2) 0) 64)))))
 
-abbrev all : ℕ → Bool
-all zero = true
-all (suc n) = checks n && all n
-
-all-check : all 128 ≡ true
-all-check = refl
-
-one : (n ctx : ℕ) → all n ≡ true → ctx < n → checks ctx ≡ true
-one zero ctx _ below = absurd (omega below)
-one (suc n) ctx each below =
-    let (first, rest) = both (checks n) (all n) each in
-    let cases : (ctx ≡ n) ⊎ (ctx < n) = omega below in
-    elim cases [ inl same ↦ subst (λ n. checks n ≡ true) (sym same) first | inr less ↦ one n ctx rest less ]
-  where
-    both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
-    both a b is = grind_qf
-
 abbrev pub Fits : ℕ → Type 0
 Fits range = (2 ≤ range) × (range ≤ 240)
 
@@ -67,7 +49,7 @@ pub record Row (ctx : ℕ) : Type 0 where
 pub row : (ctx : ℕ) → ctx < 128 → Row ctx
 row ctx below =
     let (is, first, second, third, fourth, mps, lps) = sound (get_or STATES ctx 0) (packed ctx) (least ctx 0) (least ctx 1) (least ctx 2) (least ctx 3)
-      (get_or after_mps (ctx / 2) 0) (get_or after_lps (ctx / 2) 0) (one 128 ctx all-check below) in
+      (get_or after_mps (ctx / 2) 0) (get_or after_lps (ctx / 2) 0) (of_all_below 128 checks refl ctx below) in
     record { is = is; first = first; second = second; third = third; fourth = fourth; mps = mps; lps = lps }
   where
     sound : (word it a b c d m l : ℕ)

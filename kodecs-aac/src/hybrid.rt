@@ -63,15 +63,30 @@ pub fn initial_stereos() -> &'static [Stereo] { &INITIAL_STEREO }
 #[inline(always)]
 fn complex(pair: (f32, f32)) -> C { C { re: pair.0, im: pair.1 } }
 
+#[inline]
+fn qmf(i: usize) -> usize
+    requires { i < 42 }
+    ensures { result < 5 }
+{
+    t::QMF[i] as usize
+}
+
+#[inline]
+fn parameter(i: usize) -> usize
+    requires { i < 162 }
+    ensures { (i < 71 → result < 20) × (result < 34) }
+{
+    t::PARAM[i] as usize
+}
+
 /// Fold the two negative-frequency pairs of the 8-way split at table
 /// generation time. Unsplit channels pass through without modulation.
-fn analyze(state: &Stereo, mono: &[C; 64], slot: usize, row: &mut [C; 91]) -> Result<(), Error>
+fn analyze(state: &Stereo, mono: &[C; 64], slot: usize, row: &mut [C; 91])
     requires { slot < 32 }
 {
     let (split, first, offset) = if state.wide { (32usize, 10usize, 27usize) } else { (10, 0, 7) };
     for k in 0..split {
-        let p = t::QMF[first + k] as usize;
-        if p >= 5 { return Err(Error::Invalid); }
+        let p = qmf(first + k);
         let mut sum = ZERO;
         for i in 0..13 {
             let tap = complex(t::HYBRID[13 * (first + k) + i]);
@@ -80,7 +95,6 @@ fn analyze(state: &Stereo, mono: &[C; 64], slot: usize, row: &mut [C; 91]) -> Re
         row[k] = sum;
     }
     for k in split..64 + offset { row[k] = mono[k - offset]; }
-    Ok(())
 }
 
 /// Transient suppression, with a separate peak detector per parameter band.
@@ -215,36 +229,32 @@ fn switch(state: &mut Stereo, wide: bool) {
     }
 }
 
-fn mix_slot(state: &mut Stereo, row: &[C; 91], h: &[[C; 4]; 34], l: &mut [C; 64], r: &mut [C; 64]) -> Result<(), Error> {
+fn mix_slot(state: &mut Stereo, row: &[C; 91], h: &[[C; 4]; 34], l: &mut [C; 64], r: &mut [C; 64]) {
     let (bands, count, split, first, offset, base) = if state.wide {
         (34usize, 91usize, 32usize, 10usize, 27usize, 71usize)
     } else { (20, 71, 10, 0, 7, 0) };
     let mut ratios = [0.0f32; 34];
     for k in 0..count {
-        let b = t::PARAM[base + k] as usize;
-        if b >= bands { return Err(Error::Invalid); }
+        let b = parameter(base + k);
         ratios[b] = sample(real(ratios[b]) + real(row[k].energy()));
     }
     for b in 0..bands { ratios[b] = attenuation(&mut state.power[b], ratios[b]); }
     *l = [ZERO; 64];
     *r = [ZERO; 64];
     for k in 0..count {
-        let b = t::PARAM[base + k] as usize;
-        if b >= bands { return Err(Error::Invalid); }
+        let b = parameter(base + k);
         let s = row[k];
         let d = decorrelate(state, k, s).scale(ratios[b]);
         let mut m = h[b];
         if if state.wide { k >= 9 && k <= 11 } else { k < 2 } {
             for j in 0..4 { m[j] = m[j].conj(); }
         }
-        let p = if k < split { t::QMF[first + k] as usize } else { k - offset };
-        if p >= 64 { return Err(Error::Invalid); }
+        let p = if k < split { qmf(first + k) } else { k - offset };
         l[p] = l[p].plus(s.times(m[0]).plus(d.times(m[2])));
         r[p] = r[p].plus(s.times(m[1]).plus(d.times(m[3])));
     }
     // lcm(2, 3, 4, 5, 14) for the common ring cursor.
     state.cursor = (state.cursor % 420 + 1) % 420;
-    Ok(())
 }
 
 pub fn stereo_bands(frame: &SbrFrame, state: &mut Stereo, left: &mut Matrix, right: &mut Matrix) -> Result<bool, Error> {
@@ -275,7 +285,7 @@ pub fn stereo_bands(frame: &SbrFrame, state: &mut Stereo, left: &mut Matrix, rig
         }
         for i in start..end {
             let mut row = [ZERO; 91];
-            analyze(state, &left.x[i], i, &mut row)?;
+            analyze(state, &left.x[i], i, &mut row);
             let fraction = sample(real((i + 1 - start) as u8 as f32) / real((end - start) as u8 as f32));
             let mut h = [[ZERO; 4]; 34];
             for b in 0..n {
@@ -284,7 +294,7 @@ pub fn stereo_bands(frame: &SbrFrame, state: &mut Stereo, left: &mut Matrix, rig
                     h[b][j] = old.plus(state.mix[b].h[j].minus(old).scale(fraction));
                 }
             }
-            mix_slot(state, &row, &h, &mut left.x[i], &mut right.x[i])?;
+            mix_slot(state, &row, &h, &mut left.x[i], &mut right.x[i]);
         }
         start = end;
     }

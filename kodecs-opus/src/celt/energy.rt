@@ -211,8 +211,8 @@ pub fn unquant_coarse(
                 laplace_decode(dec, fs, decay)
             } else if left >= w(2) {
                 match dec.icdf(&SMALL_ENERGY_ICDF, 2) {
-                    Some(1) => -1,
-                    Some(2) => 1,
+                    1 => -1,
+                    2 => 1,
                     _ => 0,
                 }
             } else if left >= w(1) {

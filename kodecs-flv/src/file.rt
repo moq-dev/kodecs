@@ -15,7 +15,9 @@ pub enum Error {
     UnsupportedCodec,
 }
 
-pub fn word(data: &[u8]) -> Result<u32, Error> {
+pub fn word(data: &[u8]) -> Result<u32, Error>
+    ensures { (it : _) → result ≡ Ok it → 4 ≤ length data.now }
+{
     if data.len() < 4 { return Err(Error::Short); }
     Ok(u32::from_be_bytes([data[0], data[1], data[2], data[3]]))
 }
@@ -25,7 +27,9 @@ pub fn triple(data: &[u8]) -> Result<u32, Error> {
     Ok(u32::from_be_bytes([0, data[0], data[1], data[2]]))
 }
 
-pub fn header(data: &[u8]) -> Result<(bool, bool, usize), Error> {
+pub fn header(data: &[u8]) -> Result<(bool, bool, usize), Error>
+    ensures { (it : _) → result ≡ Ok it → (13 ≤ it.2) × (it.2 ≤ length data.now) }
+{
     if data.len() < 9 { return Err(Error::Short); }
     are_bytes(&data[..3]);
     if &data[..3] != b"FLV" || data[3] != 1 || data[4] & 250 != 0 {
@@ -44,7 +48,9 @@ fn kind(id: u8) -> bool {
     id == 8 || id == 9 || id == 18
 }
 
-pub fn tag(data: &[u8]) -> Result<(u8, u32, usize), Error> {
+pub fn tag(data: &[u8]) -> Result<(u8, u32, usize), Error>
+    ensures { (it : _) → result ≡ Ok it → (15 ≤ it.2) × (it.2 ≤ length data.now) }
+{
     if data.len() < 11 { return Err(Error::Short); }
     if !kind(data[0]) || data[8] != 0 || data[9] != 0 || data[10] != 0 {
         return Err(Error::Tag);

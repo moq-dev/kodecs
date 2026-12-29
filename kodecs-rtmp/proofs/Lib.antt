@@ -3,7 +3,8 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same
+from Rattle.alloc.specs.Lemmas.Rules use growing
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from Rattle.kodecs_rtmp.specs use promise, promised
 from Rattle.kodecs_rtmp.types use chunk-Stream
 from native.List use get_elem?, set
@@ -13,26 +14,23 @@ from std.Path use ap, ◌≡◌
 
 -- ---- The sum of what the chunk streams were promised, as one of them changes
 
-pub promised_set : (streams : List chunk-Stream) (i : ℕ) (old new : chunk-Stream)
-    → get_elem? streams i ≡ some old
-    → promised (set streams i new) + promise old.assembly ≡ promised streams + promise new.assembly
-promised_set [] i _ _ at = absurd (omega (at_bound [] i at))
-promised_set (first ∷ rest) zero old new at =
+-- Prove both the debit and the replacement charge in the same walk.
+pub promised_at : (streams : List chunk-Stream) (i : ℕ) (old : chunk-Stream) → get_elem? streams i ≡ some old
+    → (promise old.assembly ≤ promised streams)
+      × ((new : chunk-Stream) → promised (set streams i new) + promise old.assembly ≡ promised streams + promise new.assembly)
+promised_at [] i _ at = absurd (omega (at_bound [] i at))
+promised_at (first ∷ rest) zero old at =
     let is : first ≡ old = grind in
-    omega (ap (λ it. promise it.assembly) is)
-promised_set (first ∷ rest) (suc i) old new at = omega (promised_set rest i old new (grind))
+    let same = ap (λ it. promise it.assembly) is in
+    (omega same, λ new. omega same)
+promised_at (first ∷ rest) (suc i) old at =
+    let (small, change) = promised_at rest i old (grind) in
+    (omega small, λ new. omega (change new))
 
 pub promised_push : (streams : List chunk-Stream) (new : chunk-Stream)
     → promised (streams ++ [ new ]) ≡ promised streams + promise new.assembly
 promised_push [] new = omega
 promised_push (first ∷ rest) new = omega (promised_push rest new)
 
-pub promised_at : (streams : List chunk-Stream) (i : ℕ) (it : chunk-Stream)
-    → get_elem? streams i ≡ some it → promise it.assembly ≤ promised streams
-promised_at [] i _ at = absurd (omega (at_bound [] i at))
-promised_at (first ∷ rest) zero it at =
-    let is : first ≡ it = grind in
-    omega (ap (λ it. promise it.assembly) is)
-promised_at (first ∷ rest) (suc i) it at = omega (promised_at rest i it (grind))
-
-pub ruleset default_tactic = (auto, promised_set, promised_push, promised_at)
+pub ruleset default_tactic = (auto)
+pub ruleset chunk-default_tactic = (growing, promised_push, promised_at)

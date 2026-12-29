@@ -77,8 +77,7 @@ Decided 2026-12-28 (maintainer, `/quest-plan` Rattle feature audit):
   deferring until after PR #801).
 - ✅ **Scale H.264 proofs with `PREFIX-default_tactic` and
   `native.Bool.eq_of_all_below`** rather than growing one monolithic global
-  `default_tactic` across all H.264 proof modules (see
-  [proof-hygiene-and-table-reflection](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)).
+  `default_tactic` across all H.264 proof modules.
 
 Shared rules for every child:
 

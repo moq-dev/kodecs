@@ -1,6 +1,6 @@
 //! RFC 6716, section 4.1, from libopus's `celt/entdec.c`.
 
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, get_or };
 
 /// The range is above this between two symbols, and at most 256 times this.
 const BOTTOM: u32 = 0x80_0000;
@@ -135,27 +135,26 @@ impl<'a> Decoder<'a> {
     }
 
     /// Which entry of a table the next symbol is. The table has the parts of 2^`bits` that are after each symbol, so it
-    /// falls and ends in 0. `None` only if no entry is 0.
+    /// falls and ends in 0.
     #[inline]
-    pub fn icdf(&mut self, table: &[u8], bits: u32) -> Option<usize>
-        ensures inside { (it : _) → result ≡ Some it → it < length table.now }
-        ensures found { (i : _) → get_elem? table.now i ≡ Some 0 → result ≢ None }
+    pub fn icdf(&mut self, table: &[u8], bits: u32) -> usize
+        requires { (0 < length table.now) × (get_or table.now (length table.now - 1) 255 ≡ 0) }
+        ensures { result < length table.now }
     {
         let unit = if bits > 31 { 0 } else { self.width >> bits };
         let value = self.value;
         let mut upper = self.width;
         let mut i = 0;
-        'entries: while i < table.len() {
+        'entries: loop {
             // For a table as above this can't overflow. For any other it is still a part of all numbers of 32 bits.
             let lower = unit.wrapping_mul(table[i] as u32);
             if value >= lower {
                 self.narrow((upper - lower).min(TOP), value - lower);
-                return Some(i);
+                return i;
             }
             upper = lower;
             i += 1;
         }
-        None
     }
 
     /// A number below `total`, each as likely. One that is too large counts as the largest. `None` if `total` is below 2.

@@ -157,7 +157,7 @@ rounds qp {shift} small is third-is =
     let high : shift < 24 = omega (is, small) in
     let big : 2 ^ shift ≤ 2 ^ 23 = two-pow-le-two-pow shift 23 (omega high) in
     let one-times : 1 * 2 ^ shift ≡ 2 ^ shift = omega in
-    let whole : 1 * 2 ^ shift % 2 ^ 32 ≡ 2 ^ shift = 
+    let whole : 1 * 2 ^ shift % 2 ^ 32 ≡ 2 ^ shift =
       ap (λ n. n % 2 ^ 32) one-times ∙ mod-eq_of_lt {m = 2 ^ 32} (omega big) in
     (low, high, third-is ∙ ap (λ n. n / 3) whole)
 

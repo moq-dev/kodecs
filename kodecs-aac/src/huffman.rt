@@ -41,22 +41,27 @@ fn codeword(index: usize, word: u64) -> (u16, u32)
     if length != 0 { (entry >> 4, length) } else { long_codeword(index, word) }
 }
 
+#[inline]
+fn long_entry(index: usize, i: usize) -> (u16, u16, u16)
+    requires { (index < 11) × (i < 7) }
+    ensures { result.1 + result.2 ≤ 1241 }
+{
+    LONG[index][i]
+}
+
 #[inline(never)]
 fn long_codeword(index: usize, word: u64) -> (u16, u32)
     requires { index < 11 }
     ensures { result.1 ≤ 16 }
 {
-    let mut length: u32 = 10;
-    'lengths: for &(first, count, start) in &LONG[index] {
+    for i in 0..7 {
+        let (first, count, start) = long_entry(index, i);
+        let length = 10 + i as u32;
         let after = ((word >> 48) as u32 >> (16 - length)).wrapping_sub(first as u32);
         if after < count as u32 {
             let at = start as usize + after as usize;
-            return (if at < SYMBOLS.len() { SYMBOLS[at] } else { 0 }, length);
+            return (SYMBOLS[at], length);
         }
-        if length == 16 {
-            break;
-        }
-        length += 1;
     }
     // The codes are complete, so nothing gets here.
     (0, 16)

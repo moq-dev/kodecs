@@ -4,6 +4,7 @@ from RattleGenerated.Prelude use
     Bool, None, Option, Some, cond, drop, eqb, false, length, ltb, max, min, refl, take, true, ℕ, ⊤, ◌%◌, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
 from Rattle.kodecs_srt.specs use flat, held, in_page, in_pages
 from Rattle.kodecs_srt.types use ring-Arrival, ring-Page
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other
 from native.List use get_elem?, replicate, set
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ap, subst, sym, ◌∙◌
@@ -17,24 +18,12 @@ flat_appended (x ∷ xs) (suc at) = grind (flat_appended xs at)
 pub in_pages_appended : (base at : ℕ) (pages : List (Option ring-Page)) → in_pages base (pages ++ [ None ]) at ≡ in_pages base pages at
 in_pages_appended base at pages = grind (flat_appended pages (at / 64 - base))
 
-pub at_other : {A : Type 0} (xs : List A) (i k : ℕ) (x : A) → k ≢ i → get_elem? (set xs i x) k ≡ get_elem? xs k
-at_other [] i k x apart = grind
-at_other (y ∷ xs) zero zero x apart = grind
-at_other (y ∷ xs) zero (suc k) x apart = grind
-at_other (y ∷ xs) (suc i) zero x apart = grind
-at_other (y ∷ xs) (suc i) (suc k) x apart = grind (at_other xs i k x)
-
-pub at_same : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → i < length xs → get_elem? (set xs i x) i ≡ Some x
-at_same [] i x below = grind
-at_same (y ∷ xs) zero x below = grind
-at_same (y ∷ xs) (suc i) x below = grind (at_same xs i x)
-
 by_page : (one : Bool) → (base at other : ℕ) → eqb (other / 64) (at / 64) ≡ one → (old : List (Option ring-Page)) (page : Option ring-Page)
     → other ≢ at → base ≤ at / 64 → at / 64 - base < length old
     → ((j : ℕ) → j ≢ at % 64 → in_page page j ≡ in_page (flat (get_elem? old (at / 64 - base))) j)
     → in_pages base (set old (at / 64 - base) page) other ≡ in_pages base old other
-by_page true base at other one old page apart above inside same = grind (same (other % 64), at_same old (at / 64 - base) page)
-by_page false base at other two old page apart above inside same = grind (at_other old (at / 64 - base) (other / 64 - base) page)
+by_page true base at other one old page apart above inside same = grind (same (other % 64), at_set_same old (at / 64 - base) page)
+by_page false base at other two old page apart above inside same = grind (at_set_other old (at / 64 - base) (other / 64 - base) page)
 
 pub in_pages_set : (base at other : ℕ) (old : List (Option ring-Page)) (page : Option ring-Page)
     → other ≢ at → base ≤ at / 64 → at / 64 - base < length old

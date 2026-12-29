@@ -9,7 +9,7 @@ pub mod Store
 pub mod Window
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, drop_next, take_next
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, drop_next, take_next
 from Rattle.kodecs_srt.crate.proofs.Lost use
     apart_before, apart_inserted, apart_none, apart_split, below_found, below_less, clear_inserted, clear_narrow, clear_removed,
     done_all, done_inserted, done_removed, runs_clear, runs_empty, runs_from, runs_inserted, runs_more, runs_removed, runs_since
@@ -19,14 +19,24 @@ from Rattle.kodecs_srt.crate.proofs.Window use
     ascend_append, ascend_set, drop_head, ends_append, ends_set, nothing_fits, payloads_append, payloads_set, small_append, small_set, small_total, within_altered, within_first,
     within_more, within_removed
 from Rattle.kodecs_srt.crate.proofs.Ring use
-    at_other, at_same, flat_appended, held_none, held_most, held_over, held_set, held_unset, in_pages_appended, in_pages_set, none_held
-from native.List use get_elem?-eq-none, set-set
-from std.List use append-nil, append_assoc
+    flat_appended, held_none, held_most, held_over, held_set, held_unset, in_pages_appended, in_pages_set, none_held
+from native.List use set-set
+from Rattle.alloc.specs.Lemmas.Rules use growing, joining, removing, zeroing
 
-pub ruleset default_tactic = (auto, append-nil, append_assoc, get_elem?-eq-none, at_set_same, drop_next, take_next,
-    all_counted, count_append, count_le, count_removed, count_set,
-    ascend_append, ascend_set, drop_head, ends_append, ends_set, nothing_fits, payloads_append, payloads_set, small_append, small_set, small_total, within_altered, within_first,
-    within_more, within_removed,
-    at_other, at_same, flat_appended, held_none, held_most, held_over, held_set, held_unset, in_pages_appended, in_pages_set, none_held, set-set, checked_more, checked_none, checked_same, whole_same,
+pub ruleset default_tactic = (auto)
+
+pub ruleset queue-default_tactic = (joining, removing, at_set_same, drop_next, take_next,
+    all_counted, count_append, count_le, count_removed, count_set)
+
+pub ruleset send-default_tactic = (growing, removing, at_set_same, drop_next, take_next,
+    ascend_append, ascend_set, drop_head, ends_append, ends_set, nothing_fits, payloads_append, payloads_set,
+    small_append, small_set, small_total, within_altered, within_first, within_more, within_removed)
+
+pub ruleset ring-default_tactic = (growing, removing, zeroing, take_next, at_set_same, at_set_other, set-set,
+    flat_appended, held_none, held_most, held_over, held_set, held_unset, in_pages_appended, in_pages_set, none_held)
+
+pub ruleset lost-default_tactic = (auto,
     apart_before, apart_inserted, apart_none, apart_split, below_found, below_less, clear_inserted, clear_narrow, clear_removed,
     done_all, done_inserted, done_removed, runs_clear, runs_empty, runs_from, runs_inserted, runs_more, runs_removed, runs_since)
+
+pub ruleset receive-default_tactic = (lost-default_tactic, checked_more, checked_none, checked_same, whole_same)

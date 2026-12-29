@@ -1,1 +1,9 @@
 pub mod Allows
+from Rattle.core.specs.Lemmas.Traits.Listing use AtEachIndex
+from Rattle.kodecs_rtsp.types use rtp-Parameter
+from RattleGenerated.Prelude use ℕ, ◌≤◌
+from std.List use List
+
+-- Byte ranges of parameter sets in the assembled Annex B access unit.
+abbrev pub Fits : ℕ → List rtp-Parameter → Type 0
+Fits n = AtEachIndex (λ p. (p.start ≤ p.end) × (p.end ≤ n))

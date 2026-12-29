@@ -109,14 +109,22 @@ const DELTAS: [i8; 121] = [
     -45, -44, -42, -40, -43, -49, -48, -46, -47,
 ];
 
+#[inline]
+fn level(i: usize) -> (u32, u8, u8)
+    requires { i < 19 }
+    ensures { result.1 + result.2 ≤ 121 }
+{
+    LEVELS[i]
+}
+
 pub fn delta(bits: &mut BitReader<'_>) -> Result<i32, Error> {
     let mut code = 0u32;
-    for &(first, count, base) in &LEVELS {
+    for i in 0..LEVELS.len() {
+        let (first, count, base) = level(i);
         code = code << 1 | bits.flag()? as u32;
         let offset = code.wrapping_sub(first);
         if offset < count as u32 {
             let index = base as usize + offset as usize;
-            if index >= DELTAS.len() { return Err(Error::Invalid); }
             return Ok(DELTAS[index] as i32);
         }
     }

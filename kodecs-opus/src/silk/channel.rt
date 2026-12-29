@@ -7,7 +7,7 @@ use super::layout::{Layout, layout};
 use super::resampler::{ApiRate, Resampler};
 use super::tables::*;
 use super::{
-    Coding, LTP_ORDER, MAX_FRAME_LENGTH, MAX_FRAMES_PER_PACKET, MAX_LPC_ORDER, MAX_NB_SUBFR, Rate, SignalType, part, put,
+    Coding, LTP_ORDER, MAX_FRAME_LENGTH, MAX_FRAMES_PER_PACKET, MAX_LPC_ORDER, MAX_NB_SUBFR, Rate, SignalType, put,
     symbol,
 };
 use super::{cng, gain, lpc, nlsf, plc, pulses};
@@ -264,11 +264,11 @@ impl Channel {
 
         // NLSFs.
         let at = 32 * indices.signal_type.voiced_index();
-        let first = symbol(range, part(codebook.cb1_icdf, at, at + nlsf::VECTORS));
+        let first = symbol(range, icdf_row(codebook.cb1_icdf, at, nlsf::VECTORS));
         indices.nlsf[0] = first as i8;
         for i in 0..layout.order.min(codebook.order) {
             let at = codebook.entropy(first, i).at();
-            let mut ix = symbol(range, part(codebook.ec_icdf, at, at + 9)) as i32;
+            let mut ix = symbol(range, icdf_row(codebook.ec_icdf, at, 9)) as i32;
             if ix == 0 {
                 ix -= symbol(range, &NLSF_EXT_ICDF) as i32;
             } else if ix == 2 * nlsf::QUANT_MAX_AMPLITUDE {
@@ -419,4 +419,14 @@ pub fn decode_pitch(rate: Rate, layout: Layout, lag: i16, contour: usize) -> [i3
         lags[k] = limit(2 * khz + lag as i32 + offset as i32, 2 * khz, 18 * khz);
     }
     lags
+}
+
+ghost { from native.List use get_or };
+
+#[inline]
+fn icdf_row(table: &[u8], at: usize, count: usize) -> &[u8]
+    requires { (0 < count) × (at + count ≤ length table.now) × (get_or table.now (at + count - 1) 255 ≡ 0) }
+    ensures { (length result.now ≡ count) × (get_or result.now (count - 1) 255 ≡ 0) }
+{
+    table.split_at(at + count).0.split_at(at).1
 }

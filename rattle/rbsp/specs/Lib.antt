@@ -1,11 +1,13 @@
 pub mod Allows
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.rbsp.types use bits-BitReader
 from native.List use get_elem?, length
 from std.List use List
 from std.Option use Option, none, some
-from std.Path use ◌≡◌
+from native.Bits use two-pow-pos
+from native.Nat use div-lt_iff_lt-mul, pow-add
+from std.Path use ap, ◌∙◌, ◌≡◌
 
 -- The invariants of a `BitReader`, which each loop that reads has to keep.
 abbrev pub Reads : bits-BitReader → Type 0
@@ -25,3 +27,10 @@ NoneBefore bytes end = (i : ℕ) → i < end → IsCode bytes i → ⊥
 abbrev pub IsFirstCode : List ℕ → Option ℕ → Type 0
 IsFirstCode bytes (some at) = IsCode bytes at × NoneBefore bytes at
 IsFirstCode bytes none = (i : ℕ) → IsCode bytes i → ⊥
+
+-- The first `count` bits of a word, which `bits` takes in two steps.
+pub first_bits : (word count : ℕ) → word < 2 ^ 64 → count ≤ 63 → word / 2 / 2 ^ (63 - count) < 2 ^ count
+first_bits word count fits few =
+    let whole : 2 ^ 63 ≡ 2 ^ count * 2 ^ (63 - count) =
+      ap (λ n. 2 ^ n) (let same : 63 ≡ count + (63 - count) = omega in same) ∙ pow-add 2 count (63 - count) in
+    (div-lt_iff_lt-mul (two-pow-pos (63 - count))).1 (omega (whole, fits))

@@ -11,7 +11,8 @@ from Rattle.kodecs_h264.crate.needs {𝓁} use engine-impl-Context-new-returns-g
     engine-impl-Engine-a-decision-returns-clause-range-goal, engine-impl-Engine-a-decision-shifted-self-requires-goal
 use Rattle.kodecs_h264.crate.proofs.Decision {𝓁} as Decision
 use Rattle.kodecs_h264.crate.proofs.States {𝓁} as States
-from Rattle.kodecs_h264.crate.proofs.Decision {𝓁} use fits, get-is, is-least, lps-byte, mps-byte, same-bin
+from Rattle.kodecs_h264.crate.proofs.Scalar use gets
+from Rattle.kodecs_h264.crate.proofs.Decision {𝓁} use fits, is-least, lps-byte, mps-byte, same-bin
 from Rattle.kodecs_h264.crate.proofs.States {𝓁} use least, on_lps, on_mps, row
 from Rattle.kodecs_h264.specs use after_lps, after_mps, consumed, offset, range, steps
 from Rattle.kodecs_h264.crate.proofs.Registers use steps-most
@@ -30,7 +31,7 @@ pub engine-impl-Context-state-returns : engine-impl-Context-state-returns-goal
 engine-impl-Context-state-returns known = bit_and-two-pow-sub-one 7 known.args.self.now.word
 
 read : (ctx word : ℕ) → get_elem? STATES (bit_and ctx 127) ≡ some word → word ≡ get_or STATES (ctx % 128) 0
-read ctx word is = get-is STATES (bit_and ctx 127) is ∙ ap (λ i. get_or STATES i 0) (bit_and-two-pow-sub-one 7 ctx)
+read ctx word is = gets STATES (bit_and ctx 127) is ∙ ap (λ i. get_or STATES i 0) (bit_and-two-pow-sub-one 7 ctx)
 
 -- What `decision` knows once it has its bits, without `refill`: `old` is before it. A context is `ctx` with 7 bits.
 record Chosen (ctx old_range old_value range chosen_value chosen_range : ℕ) (likely : Bool) : Type 0 where

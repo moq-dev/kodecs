@@ -99,19 +99,30 @@ fn inverse(bits: &mut BitReader<'_>, n: usize, side: &mut Side) -> Result<(), Er
     Ok(())
 }
 
-pub fn delta(bits: &mut BitReader<'_>, root: usize) -> Result<i32, Error> {
+#[inline]
+fn edge(node: usize, bit: usize) -> i16
+    requires { (node < 826) × (bit < 2) }
+    ensures { result <ℤ pos 826 }
+{
+    t::TREE[node][bit]
+}
+
+pub fn delta(bits: &mut BitReader<'_>, root: usize) -> Result<i32, Error>
+    requires { root < 826 }
+{
     let mut node = root;
     // Longest code in either annex.
-    for _i in 0..20 {
-        if node >= t::TREE.len() { return Err(Error::Invalid); }
-        let edge = t::TREE[node][bits.flag()? as usize];
+    'path: for _i in 0..20 {
+        let edge = edge(node, bits.flag()? as usize);
         if edge < 0 { return Ok(edge as i32 + 64); }
         node = edge as usize;
     }
     Err(Error::Invalid)
 }
 
-fn book(balance: bool, coarse: bool, time: bool) -> usize {
+fn book(balance: bool, coarse: bool, time: bool) -> usize
+    ensures { result < 826 }
+{
     match (balance, coarse, time) {
         (false, false, false) => t::F_HUFFMAN_ENV_1_5DB,
         (false, false, true) => t::T_HUFFMAN_ENV_1_5DB,

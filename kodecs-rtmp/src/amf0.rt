@@ -75,16 +75,22 @@ pub struct Properties<'a> {
 
 impl<'a> Values<'a> {
     /// Resume an immutable view kept by the Rust iterator between calls.
-    pub fn resume(bytes: &'a [u8], count: usize) -> Values<'a> {
+    pub fn resume(bytes: &'a [u8], count: usize) -> Values<'a>
+        ensures { (result.bytes.now ≡ bytes.now) × (result.count ≡ count) }
+    {
         Values { bytes, count }
     }
 
-    pub fn remaining(&self) -> &'a [u8] {
+    pub fn remaining(&self) -> &'a [u8]
+        ensures { result.now ≡ self.now.bytes.now }
+    {
         self.bytes
     }
 
     /// Checks a whole message, also what nobody will read.
-    pub fn decode(bytes: &'a [u8]) -> Result<Values<'a>, Amf0Error> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Values<'a>, Amf0Error>
+        ensures { (it : _) → result ≡ Ok it → (it.bytes.now ≡ bytes.now) × (it.count ≤ length bytes.now) }
+    {
         let mut reader = Reader { rest: bytes };
         let mut count = 0;
         'values: while !reader.rest.is_empty() {
@@ -95,14 +101,19 @@ impl<'a> Values<'a> {
     }
 
     /// How many are left.
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.count }
+    {
         self.count
     }
 
     /// The next value, or `None` after the last. `decode` has read it before, so it is never an error, which is tested and
     /// not proven.
     pub fn next(&mut self) -> Result<Option<Value<'a>>, Amf0Error>
-        ensures fewer { (value : _) → result ≡ Ok (Some value) → self.new.count < self.old.count }
+        ensures fewer {
+            (value : _) → result ≡ Ok (Some value)
+            → (self.new.count + 1 ≡ self.old.count) × (length self.new.bytes.now < length self.old.bytes.now)
+        }
     {
         if self.count == 0 {
             return Ok(None);
@@ -117,11 +128,15 @@ impl<'a> Values<'a> {
 
 impl<'a> Properties<'a> {
     /// Resume an immutable view kept by the Rust iterator between calls.
-    pub fn resume(bytes: &'a [u8]) -> Properties<'a> {
+    pub fn resume(bytes: &'a [u8]) -> Properties<'a>
+        ensures { result.bytes.now ≡ bytes.now }
+    {
         Properties { bytes }
     }
 
-    pub fn remaining(&self) -> &'a [u8] {
+    pub fn remaining(&self) -> &'a [u8]
+        ensures { result.now ≡ self.now.bytes.now }
+    {
         self.bytes
     }
 

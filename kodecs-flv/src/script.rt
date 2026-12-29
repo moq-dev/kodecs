@@ -2,7 +2,9 @@
 use crate::file::Error;
 
 /// First byte of the encoded argument after the AMF0 String.
-pub fn script_header(data: &[u8]) -> Result<usize, Error> {
+pub fn script_header(data: &[u8]) -> Result<usize, Error>
+    ensures { (it : _) → result ≡ Ok it → (3 ≤ it) × (it < length data.now) }
+{
     if data.len() > 0xffffff { return Err(Error::TooLarge); }
     if data.len() < 3 { return Err(Error::Short); }
     if data[0] != 2 { return Err(Error::Script); }

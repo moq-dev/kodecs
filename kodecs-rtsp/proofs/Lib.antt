@@ -2,14 +2,44 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from native.List use elements
+from native.List use elements, length, length-append
+from Rattle.kodecs_rtsp.specs use Fits
+from Rattle.kodecs_rtsp.types use rtp-Parameter
+from RattleGenerated.Prelude use ℕ, ◌≤◌, ◌<◌, ◌≡◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
 from Rattle.kodecs_rtsp.crate.needs use
+  video-impl-Video-complete_one-invariant_of-self-2-goal,
   video-impl-Video-complete-loop-self-init-goal,
   video-impl-Video-complete-loop-self-preserved-goal,
   video-impl-Video-complete-loop-self-smaller-goal,
   video-start_code-loop-found-init-goal,
   video-start_code-index-requires-goal,
   video-start_code-loop-found-preserved-goal
+
+pub extended : (n m : ℕ) (xs : List rtp-Parameter) → Fits n xs → n ≤ m → Fits m xs
+extended n m xs all more i d below = grind (all i d below)
+
+pub added : (n : ℕ) (xs : List rtp-Parameter) (p : rtp-Parameter)
+    → Fits n xs → p.start ≤ p.end → p.end ≤ n → Fits n (xs ++ [ p ])
+added n xs p all ordered inside i d below =
+    let cases : (i < length xs) ⊎ (i ≡ length xs) = omega (length-append xs [ p ], below) in
+    elim cases [
+      | inl old ↦ grind (elements, all i d old)
+      | inr last ↦ grind (elements)
+    ]
+
+pub ruleset video-impl-Video-append-default_tactic = (auto, extended)
+pub video-impl-Video-complete_one-invariant_of-self-2 {𝓁} : video-impl-Video-complete_one-invariant_of-self-2-goal {𝓁}
+video-impl-Video-complete_one-invariant_of-self-2 known =
+    let old = known.args.self.old in
+    let fits = known.ranges.self-invariant.slices in
+    elim known.after-match-kind.branch [
+      | inl way ↦
+        let p : rtp-Parameter = record { kind = way.in-Some.field-0; start = known.args.start; end = known.args.end } in
+        grind (way, added (length old.data) old.parameters p fits grind grind)
+      | inr way ↦ grind (way, fits)
+    ]
 
 pub ruleset default_tactic = (auto, elements)
 

@@ -44,7 +44,7 @@ fn main() {
 	} else {
 		println!("cargo::rerun-if-changed=../snek.toml");
 		println!("cargo::rerun-if-changed=../just/rattle.py");
-		for path in ["mir", "proofs", "specs"] {
+		for path in ["mir", "proofs", "specs", "../rattle/rbsp"] {
 			println!("cargo::rerun-if-changed={path}");
 		}
 		watch_rattle_sources("src");

@@ -349,12 +349,10 @@ fn follow(input: &[u8], next: Option<u8>, gap: usize, size: usize, left: usize, 
 fn find(streams: &Vec<Stream>, csid: u32) -> Option<usize>
     ensures { (index : _) → result ≡ Some index → index < length streams.now }
 {
-    let mut i = 0;
-    'streams: while i < streams.len() {
+    for i in 0..streams.len() {
         if streams[i].csid == csid {
             return Some(i);
         }
-        i += 1;
     }
     None
 }

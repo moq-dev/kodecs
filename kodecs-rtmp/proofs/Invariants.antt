@@ -12,7 +12,6 @@ from Rattle.kodecs_rtmp.crate.given use
     cases-amf0_encoded-given, cases-decode_chunks-given, cases-handshake-given, cases-put_properties-given,
     cases-put_properties-size-type, cases-put_value-size-type, cases-put_values-given, cases-put_values-size-type,
     cases-serializer-given,
-    chunk-find-given,
     chunk-follow-given, cases-unchunk-given, cases-put_message-given
 from Rattle.kodecs_rtmp.specs use Sound
 from RattleGenerated.Prelude use ⊤, length, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ◌^◌
@@ -73,9 +72,6 @@ abbrev pub amf0-encode_array {𝓁} : amf0-encode_array-given {𝓁, _}
 amf0-encode_array = record { values = λ _. ⊤; values-measure = λ now. now.rest.count }
 
 -- ---- Chunks
-
-abbrev pub chunk-find {𝓁} : chunk-find-given {𝓁, _}
-chunk-find = record { streams = λ _. ⊤; streams-measure = λ now. length now.streams - now.i }
 
 abbrev pub chunk-follow {𝓁} : chunk-follow-given {𝓁, _}
 chunk-follow = record {

@@ -2,10 +2,10 @@
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     None, Option, Some, cond, drop, eqb, false, length, max, refl, take, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
-from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
 from Rattle.kodecs_srt.specs use Bounded, TagAt, count, tag
 from Rattle.kodecs_srt.types use queue-Entry, queue-Kind
-from native.List use get_elem?, set
+from native.List use get_elem?, set, take-append-drop
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -19,9 +19,9 @@ count_le which (x ∷ xs) = grind (count_le which xs)
 
 pub count_removed : (which at : ℕ) (xs : List queue-Entry) (x : queue-Entry) → get_elem? xs at ≡ Some x
     → count which (take at xs ++ drop (at + 1) xs) + cond (eqb (tag x.kind) which) 1 0 ≡ count which xs
-count_removed _ _ [] _ is = grind
-count_removed which zero (y ∷ xs) x is = grind
-count_removed which (suc at) (y ∷ xs) x is = grind (count_removed which at xs x is)
+count_removed which at xs x is =
+    grind (take-append-drop at xs, drop_next xs at is, count_append which (take at xs) (drop at xs),
+        count_append which (take at xs) (drop (at + 1) xs))
 
 pub count_set : (which at : ℕ) (xs : List queue-Entry) (x new : queue-Entry) → get_elem? xs at ≡ Some x → tag new.kind ≡ tag x.kind
     → count which (set xs at new) ≡ count which xs

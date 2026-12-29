@@ -375,7 +375,9 @@ impl Driver {
         Ok(())
     }
 
-    pub fn receive(&mut self, now: u64, data: &[u8]) -> Result<(usize, Signal), Error> {
+    pub fn receive(&mut self, now: u64, data: &[u8]) -> Result<(usize, Signal), Error>
+        ensures { (it : _) → result ≡ Ok it → it.0 ≤ length data.now }
+    {
         if self.phase == Phase::Closed { return Ok((data.len(), Signal::More)); }
         let mut used = 0usize;
         // The next possible interleaved frame, or the end of the searched

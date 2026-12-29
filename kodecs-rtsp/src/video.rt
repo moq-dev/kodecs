@@ -13,6 +13,7 @@ pub struct Video {
     fragment: Option<(u8, u8, usize)>,
     random_access: bool,
     picture: bool,
+    ghost slices: { specs.Fits (length «data») parameters },
 }
 
 fn header(hevc: bool, data: &[u8]) -> Result<(u8, u8, u8, &[u8]), Error> {
@@ -102,7 +103,9 @@ impl Video {
         Ok(start)
     }
 
-    fn complete_one(&mut self, hevc: bool, start: usize, end: usize) -> Result<(), Error> {
+    fn complete_one(&mut self, hevc: bool, start: usize, end: usize) -> Result<(), Error>
+        ensures { (it : _) → result ≡ Ok it → (start ≤ end) × (end ≤ length self.new.data) }
+    {
         let nal = self.data.get(start..end).ok_or(Error::Payload)?;
         let (_, _, ty, body) = header(hevc, nal)?;
         let terminal = if hevc { ty == 36 || ty == 37 } else { ty == 10 || ty == 11 };
@@ -172,7 +175,9 @@ impl Video {
     // A marker or a new timestamp ends a picture. A prefix without a
     // picture (some cameras mark SPS and PPS separately) belongs to the
     // following picture. Never flush through a gap or an unfinished FU.
-    fn finish(&mut self, at: i64) -> Result<Option<Unit>, Error> {
+    fn finish(&mut self, at: i64) -> Result<Option<Unit>, Error>
+        ensures { (unit : _) → result ≡ Ok (Some unit) → specs.Fits (length unit.data) unit.parameters }
+    {
         if self.damaged {
             *self = Video::new();
             return Ok(None);
@@ -185,14 +190,18 @@ impl Video {
             samples: None, parameters: unit.parameters }))
     }
 
-    pub fn boundary(&mut self, at: i64) -> Result<Option<Unit>, Error> {
+    pub fn boundary(&mut self, at: i64) -> Result<Option<Unit>, Error>
+        ensures { (unit : _) → result ≡ Ok (Some unit) → specs.Fits (length unit.data) unit.parameters }
+    {
         if let Some(previous) = self.time {
             if previous != at { return self.finish(previous); }
         }
         Ok(None)
     }
 
-    pub fn push(&mut self, hevc: bool, at: i64, marker: bool, payload: &[u8], limit: usize) -> Result<Option<Unit>, Error> {
+    pub fn push(&mut self, hevc: bool, at: i64, marker: bool, payload: &[u8], limit: usize) -> Result<Option<Unit>, Error>
+        ensures { (unit : _) → result ≡ Ok (Some unit) → specs.Fits (length unit.data) unit.parameters }
+    {
         self.time = Some(at);
         if !self.damaged {
             let (a, b, ty, rest) = header(hevc, payload)?;

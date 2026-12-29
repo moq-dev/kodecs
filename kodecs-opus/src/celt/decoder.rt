@@ -250,8 +250,8 @@ impl CeltDecoder {
         let mut tapset = Tapset::Wide;
         if w(range.tell().cast_signed()) + w(2) <= total_bits {
             tapset = match range.icdf(&TAPSET_ICDF, 2) {
-                Some(2) => Tapset::Narrow,
-                Some(1) => Tapset::Middle,
+                2 => Tapset::Narrow,
+                1 => Tapset::Middle,
                 _ => Tapset::Wide,
             };
         }
@@ -312,7 +312,7 @@ impl CeltDecoder {
 
         let mut spread = SPREAD_NORMAL;
         if w(range.tell().cast_signed()) + w(4) <= frame_bits {
-            spread = range.icdf(&SPREAD_ICDF, 5).unwrap_or(SPREAD_NORMAL);
+            spread = range.icdf(&SPREAD_ICDF, 5);
         }
 
         let cap = init_caps(lm, c);
@@ -349,7 +349,7 @@ impl CeltDecoder {
 
         let mut alloc_trim = 5;
         if tell + w(48) <= total_bits {
-            alloc_trim = (range.icdf(&TRIM_ICDF, 7).unwrap_or(5) & 15) as i32;
+            alloc_trim = range.icdf(&TRIM_ICDF, 7) as i32;
         }
 
         let mut bits = (frame_bits << 3) - w(range.tell_frac().cast_signed()) - w(1);

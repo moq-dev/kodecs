@@ -2,9 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 use Rattle.kodecs_opus.crate.given as given
-from RattleGenerated.Prelude use Some, length, ◌+◌, ◌-◌, ◌≤◌, ◌<◌, ◌≢◌
+from RattleGenerated.Prelude use length, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
 from RattleGenerated.Prelude use ℕ, ℤ, ◌*◌
-from native.List use get_elem?
 from Rattle.core.crate.declarations use num-wrappers-Wrapping-Value, slice-MutSlice-Value
 from Rattle.kodecs_opus.contracts use celt-bands-Ctx-Value
 from RattleIeee.Float use Float
@@ -26,8 +25,7 @@ decoder-impl-Decoder-a-refill = record {
 
 abbrev pub decoder-impl-Decoder-a-icdf {𝓁} : given.decoder-impl-Decoder-a-icdf-given {𝓁, _}
 decoder-impl-Decoder-a-icdf = record {
-  entries = λ now. (now.i ≤ length now.table.now) × (now.value < now.upper)
-      × ((j : _) → j < now.i → get_elem? now.table.now j ≢ Some 0);
+  entries = λ now. (now.i < length now.table.now) × (now.value < now.upper);
   entries-measure = λ now. length now.table - now.i;
 }
 
