@@ -14,5 +14,6 @@ dual Rattle layouts (`unify-rattle-crate-layout.md`), legacy compat crutches
 (`refresh-benchmarks-report.md`), own the remaining platform and cross-vendor
 hardware video backends (`platform-hw-backends/`), build clean-room
 native-Rattle `kodecs-webrtc` (`kodecs-webrtc/`), push the post-Rattle codec
-frontier (`h264-beat-x264-live/`, `h265-software-decoder/`), and run recurring
-upstream syncs on their own schedule without waiting for `m1`.
+frontier (`h264-beat-x264-live/`, `h265-software-decoder/`,
+`opus-perf-parity/`), and run recurring upstream syncs on their own schedule
+without waiting for `m1`.

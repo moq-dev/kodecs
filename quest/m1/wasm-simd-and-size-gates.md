@@ -46,7 +46,10 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
      Node for:
      - `kodecs-h264-harness` (kernel + syntax + short decode/roundtrip parity),
      - `kodecs-opus-harness` (encode/decode/conceal parity against recorded
-       vectors), and
+       vectors; reuse `kodecs-opus-harness/parity.sh` and its `wasm32`
+       `build.rs`/`libloading` gating if
+       [harness-opurs-baseline](/quest/m2/opus-perf-parity/harness-opurs-baseline.md)
+       already added it, wiring it into `just/gate.just` here), and
      - `rattle/kodecs_yuv` (color conversion + scaler accuracy parity).
    - Wire each into `just/gate.just`'s `test-sandboxed` recipe when its crate
      is selected, keeping runtime fast (a few seconds each).
@@ -81,5 +84,6 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 
 ## Related
 
+- [harness-opurs-baseline](/quest/m2/opus-perf-parity/harness-opurs-baseline.md) - may create `kodecs-opus-harness/parity.sh` and `wasm32` harness gating first; reuse and wire into `just/gate.just` here
 - [demo-replace-mp4box-with-kodecs-mp4](/quest/m2/demo-replace-mp4box-with-kodecs-mp4.md) - removes `mp4box` from the browser lab tested here
 - [refresh-benchmarks-report](/quest/m2/refresh-benchmarks-report.md) - refreshes `BENCHMARKS.md` after H.264 Rattle Wave 3

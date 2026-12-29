@@ -46,3 +46,6 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass):
 
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - completes the native-Rattle H.264 decoder before recording timing
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - completes the native-Rattle H.264 encoder before recording speed and BD-rate
+- [decode and i16 fast paths](/quest/m2/opus-perf-parity/decode-and-i16-fast-paths.md) - completes native-Rattle Opus decode and i16 speedups before recording timing
+- [CELT rotation, FFT, and PVQ](/quest/m2/opus-perf-parity/celt-rotation-fft-and-pvq.md) - completes native-Rattle CELT encode/decode speedups before recording timing
+- [SILK encode DSP and NSQ](/quest/m2/opus-perf-parity/silk-encode-dsp-and-nsq.md) - completes native-Rattle SILK/Hybrid encode speedups before recording timing
