@@ -4,12 +4,25 @@
 
 use std::{env, fs, path::Path, process::Command};
 
+fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
+	for entry in fs::read_dir(dir).unwrap() {
+		let entry = entry.unwrap();
+		let path = entry.path();
+		if entry.file_type().unwrap().is_dir() {
+			watch_rattle_sources(path);
+		} else if path.extension().is_some_and(|ext| ext == "rt" || ext == "antt") {
+			println!("cargo::rerun-if-changed={}", path.display());
+		}
+	}
+}
+
 fn main() {
-	for path in ["snek.toml", "mir", "src"] {
+	for path in ["snek.toml", "mir"] {
 		println!("cargo::rerun-if-changed={path}");
 	}
 	let out = Path::new(&env::var_os("OUT_DIR").unwrap()).to_owned();
 	let generated = if Path::new("Cargo.toml.orig").exists() {
+		println!("cargo::rerun-if-changed=src/generated");
 		validate();
 		env::current_dir().unwrap().join("src/generated")
 	} else {
@@ -59,6 +72,7 @@ fn validate() {
 }
 
 fn emit(out: &Path) {
+	watch_rattle_sources("src");
 	for path in ["../snek.toml", "../just/rattle.py", "proofs"] {
 		println!("cargo::rerun-if-changed={path}");
 	}

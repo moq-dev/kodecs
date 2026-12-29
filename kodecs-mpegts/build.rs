@@ -2,6 +2,18 @@
 //! sources in crates.io archives.
 use std::{env, fs, path::Path, process::Command};
 
+fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
+	for entry in fs::read_dir(dir).unwrap() {
+		let entry = entry.unwrap();
+		let path = entry.path();
+		if entry.file_type().unwrap().is_dir() {
+			watch_rattle_sources(path);
+		} else if path.extension().is_some_and(|ext| ext == "rt" || ext == "antt") {
+			println!("cargo::rerun-if-changed={}", path.display());
+		}
+	}
+}
+
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(rattle_packaged)");
 	println!("cargo::rerun-if-changed=snek.toml");
@@ -28,10 +40,10 @@ fn main() {
 		return;
 	}
 
-	for path in ["../snek.toml", "../just/rattle.py", "src", "mir", "proofs"] {
+	for path in ["../snek.toml", "../just/rattle.py", "mir", "proofs"] {
 		println!("cargo::rerun-if-changed={path}");
 	}
-	println!("cargo::rerun-if-env-changed=PATH");
+	watch_rattle_sources("src");
 	let out = Path::new(&env::var_os("OUT_DIR").expect("Cargo did not provide OUT_DIR")).join("generated");
 	let status = Command::new("python")
 		.current_dir("..")

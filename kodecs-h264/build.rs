@@ -2,6 +2,18 @@
 
 use std::{env, fs, path::Path, process::Command};
 
+fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
+	for entry in fs::read_dir(dir).unwrap() {
+		let entry = entry.unwrap();
+		let path = entry.path();
+		if entry.file_type().unwrap().is_dir() {
+			watch_rattle_sources(path);
+		} else if path.extension().is_some_and(|ext| ext == "rt" || ext == "antt") {
+			println!("cargo::rerun-if-changed={}", path.display());
+		}
+	}
+}
+
 fn main() {
 	if env::var_os("CARGO_FEATURE_DPB").is_none() {
 		return;
@@ -42,13 +54,7 @@ fn main() {
 		}
 		// Only Rattle sources enter the translation. Packaging temporarily adds
 		// src/generated, which must not invalidate a concurrent Git build.
-		for file in fs::read_dir("src").unwrap() {
-			let path = file.unwrap().path();
-			if path.extension().is_some_and(|ext| ext == "rt") {
-				println!("cargo::rerun-if-changed={}", path.display());
-			}
-		}
-		println!("cargo::rerun-if-env-changed=PATH");
+		watch_rattle_sources("src");
 		let generated = out.join("generated");
 		let mut emit = Command::new("python");
 		emit.current_dir("..")

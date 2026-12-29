@@ -3,6 +3,18 @@
 
 use std::{env, fs, path::Path, process::Command};
 
+fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
+	for entry in fs::read_dir(dir).unwrap() {
+		let entry = entry.unwrap();
+		let path = entry.path();
+		if entry.file_type().unwrap().is_dir() {
+			watch_rattle_sources(path);
+		} else if path.extension().is_some_and(|ext| ext == "rt" || ext == "antt") {
+			println!("cargo::rerun-if-changed={}", path.display());
+		}
+	}
+}
+
 fn main() {
 	println!("cargo::rustc-check-cfg=cfg(rattle_packaged)");
 	println!("cargo::rerun-if-changed=snek.toml");
@@ -36,19 +48,14 @@ fn main() {
 		"../../snek.toml",
 		"../../just/rattle.py",
 		"../rbsp",
-		"src",
 		"proofs",
 		"specs",
 		"mir",
 	] {
 		println!("cargo::rerun-if-changed={path}");
 	}
-	println!("cargo::rerun-if-env-changed=PATH");
-	let folders = env::var_os("PATH").unwrap_or_default();
-	let mut found = env::split_paths(&folders).map(|it| it.join(format!("snek{}", env::consts::EXE_SUFFIX)));
-	if let Some(snek) = found.find(|it| it.is_file()) {
-		println!("cargo::rerun-if-changed={}", snek.display());
-	}
+	watch_rattle_sources("src");
+
 	// The workspace driver verifies source records and fetches the pinned MIR
 	// even when a Git dependency is built without running the workspace recipes.
 	let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join("generated");

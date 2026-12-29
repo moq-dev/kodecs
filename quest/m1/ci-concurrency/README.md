@@ -16,13 +16,9 @@ applicable).
 
 ## Plan
 
-All four child quests are independent and designed to land in parallel with
+The child quests are independent and designed to land in parallel with
 minimal file overlap:
 
-- [rattle-build-scripts.md](/quest/m1/ci-concurrency/rattle-build-scripts.md)
-  (`kodecs-*/build.rs`, `rattle/*/build.rs`) — stop invalidating Rattle
-  translations on `PATH` changes or `.rs` shell edits, using recursive `.rt`
-  tracking for nested crates like `kodecs-opus`.
 - [rattle-gate-and-packaging.md](/quest/m1/ci-concurrency/rattle-gate-and-packaging.md)
   (`quest.toml`, `just/rattle.py`, `just/rattle.just`) — move `rattle-package`
   out of `phase = "fast"`, make packaging checks optimized and properly keyed,
@@ -44,7 +40,6 @@ minimal file overlap:
 ## Related
 
 - [Stop Cloudflare edge-caching 404s on mir.moq.dev](/quest/m0/mir-404-no-cache.md) - eliminates `Release` workflow retry loops caused by cached 404s
-- [rattle-build-scripts.md](/quest/m1/ci-concurrency/rattle-build-scripts.md)
 - [rattle-gate-and-packaging.md](/quest/m1/ci-concurrency/rattle-gate-and-packaging.md)
 - [gate-build-dedup-and-concurrency.md](/quest/m1/ci-concurrency/gate-build-dedup-and-concurrency.md)
 - [ci-workflows-cache-and-scoping.md](/quest/m1/ci-concurrency/ci-workflows-cache-and-scoping.md)

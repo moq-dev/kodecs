@@ -86,5 +86,4 @@ Audit findings (2026-12-28):
 
 ## Related
 
-- [rattle-build-scripts.md](/quest/m1/ci-concurrency/rattle-build-scripts.md) - stops unnecessary `emit` re-triggers from `build.rs`
 - [ci-workflows-cache-and-scoping.md](/quest/m1/ci-concurrency/ci-workflows-cache-and-scoping.md) - scopes `release.yml`'s `just rattle-package` runs

@@ -2,6 +2,18 @@
 //! source when Cargo is compiling a crates.io archive.
 use std::{env, fs, path::Path, process::Command};
 
+fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
+	for entry in fs::read_dir(dir).unwrap() {
+		let entry = entry.unwrap();
+		let path = entry.path();
+		if entry.file_type().unwrap().is_dir() {
+			watch_rattle_sources(path);
+		} else if path.extension().is_some_and(|ext| ext == "rt" || ext == "antt") {
+			println!("cargo::rerun-if-changed={}", path.display());
+		}
+	}
+}
+
 fn main() {
 	let out = Path::new(&env::var_os("OUT_DIR").unwrap()).to_owned();
 	let generated = if Path::new("Cargo.toml.orig").is_file() {
@@ -59,13 +71,7 @@ fn emit(out: &Path) {
 	}
 	// Watching all of src would translate again after every edit to the Rust shell.
 	// A new Rattle module also changes the file that declares it.
-	for entry in fs::read_dir("src").unwrap() {
-		let path = entry.unwrap().path();
-		if path.extension().is_some_and(|ext| ext == "rt") {
-			println!("cargo::rerun-if-changed={}", path.display());
-		}
-	}
-	println!("cargo::rerun-if-env-changed=PATH");
+	watch_rattle_sources("src");
 	let status = Command::new("python")
 		.args(["just/rattle.py", "emit", "kodecs_srt"])
 		.arg(out)

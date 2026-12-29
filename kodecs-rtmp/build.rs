@@ -3,6 +3,18 @@
 
 use std::{env, fs, path::Path, process::Command};
 
+fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
+	for entry in fs::read_dir(dir).unwrap() {
+		let entry = entry.unwrap();
+		let path = entry.path();
+		if entry.file_type().unwrap().is_dir() {
+			watch_rattle_sources(path);
+		} else if path.extension().is_some_and(|ext| ext == "rt" || ext == "antt") {
+			println!("cargo::rerun-if-changed={}", path.display());
+		}
+	}
+}
+
 fn main() {
 	let out = Path::new(&env::var_os("OUT_DIR").expect("OUT_DIR")).to_owned();
 	let generated = if Path::new("Cargo.toml.orig").is_file() {
@@ -47,10 +59,10 @@ mod {name};
 }
 
 fn emit(out: &Path) {
-	for path in ["../snek.toml", "../just/rattle.py", "src", "proofs", "specs", "mir"] {
+	for path in ["../snek.toml", "../just/rattle.py", "proofs", "specs", "mir"] {
 		println!("cargo::rerun-if-changed={path}");
 	}
-	println!("cargo::rerun-if-env-changed=PATH");
+	watch_rattle_sources("src");
 	let status = Command::new("python")
 		.args(["just/rattle.py", "emit", "kodecs_rtmp"])
 		.arg(out)

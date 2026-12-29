@@ -97,4 +97,3 @@ Audit findings (2026-12-28 on `azure-arm`, 128 cores):
 ## Related
 
 - [rattle-gate-and-packaging.md](/quest/m1/ci-concurrency/rattle-gate-and-packaging.md) - removes `rattle-package` from `phase = "fast"`
-- [rattle-build-scripts.md](/quest/m1/ci-concurrency/rattle-build-scripts.md) - stops Rattle `build.rs` invalidations

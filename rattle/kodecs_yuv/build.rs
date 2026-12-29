@@ -2,15 +2,31 @@
 
 use std::{env, fs, path::PathBuf, process::Command};
 
+fn watch_rattle_sources(dir: impl AsRef<std::path::Path>) {
+	for entry in fs::read_dir(dir).unwrap() {
+		let entry = entry.unwrap();
+		let path = entry.path();
+		if entry.file_type().unwrap().is_dir() {
+			watch_rattle_sources(path);
+		} else if path.extension().is_some_and(|ext| ext == "rt" || ext == "antt") {
+			println!("cargo::rerun-if-changed={}", path.display());
+		}
+	}
+}
+
 fn main() {
 	let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
 	let here = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
 	println!("cargo::rerun-if-changed=mir");
-	println!("cargo::rerun-if-changed=src");
 	println!("cargo::rerun-if-changed=snek.toml");
 	let dir = if here.join("Cargo.toml.orig").is_file() {
+		println!("cargo::rerun-if-changed=src/generated");
 		here.join("src/generated")
 	} else {
+		for path in ["../../snek.toml", "../../just/rattle.py", "proofs", "specs"] {
+			println!("cargo::rerun-if-changed={path}");
+		}
+		watch_rattle_sources("src");
 		let dir = out.join("generated");
 		let status = Command::new("python")
 			.current_dir(here.join("../.."))
