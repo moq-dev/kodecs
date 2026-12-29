@@ -474,7 +474,12 @@ def run(action, args, cleanup):
 
     if action in ("check", "prove", "mir-check"):
         if not can_prove():
-            sys.exit("Prove on x86-64 or ARM64 Linux and copy its snek/mir cache (see AGENTS.md)")
+            sys.exit(
+                "Prove on x86-64 or ARM64 Linux (`just rattle-prove`), then copy the matching "
+                "*.rpkg.zst and *.lines files from the prover's "
+                "${XDG_CACHE_HOME:-$HOME/.cache}/snek/mir/ to the same local cache directory "
+                "(leave seen* behind) and re-run `just rattle-check`."
+            )
         snek("toolchain")
         prove_args = ["--write" if action == "prove" else "--check"]
         for crate in crates:
