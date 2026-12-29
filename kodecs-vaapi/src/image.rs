@@ -24,7 +24,7 @@ pub(crate) fn validate_strided_plane(
 	pitch: usize,
 	width: usize,
 	rows: usize,
-) -> anyhow::Result<()> {
+) -> Result<(), VaError> {
 	if rows == 0 {
 		return Ok(());
 	}
@@ -32,7 +32,29 @@ pub(crate) fn validate_strided_plane(
 		.checked_mul(pitch)
 		.and_then(|start| start.checked_add(offset)?.checked_add(width));
 	if pitch < width || end.is_none_or(|end| end > len) {
-		anyhow::bail!("VA image plane (offset {offset}, pitch {pitch}) does not hold {rows} rows of {width} bytes");
+		return Err(VaError::status(bindings::VA_STATUS_ERROR_INVALID_IMAGE));
+	}
+	Ok(())
+}
+
+/// Copies `rows` rows of `width` bytes from tightly packed `src` into the image
+/// plane at `offset` with `pitch` bytes per row, failing when the plane does
+/// not hold them.
+pub(crate) fn fill_plane(
+	dst: &mut [u8],
+	offset: usize,
+	pitch: usize,
+	src: &[u8],
+	width: usize,
+	rows: usize,
+) -> Result<(), VaError> {
+	if width == 0 {
+		return Ok(());
+	}
+	crate::image::validate_strided_plane(dst.len(), offset, pitch, width, rows)?;
+	for (row, src) in src.chunks_exact(width).take(rows).enumerate() {
+		let start = offset + row * pitch;
+		dst[start..start + width].copy_from_slice(src);
 	}
 	Ok(())
 }
@@ -283,35 +305,8 @@ impl AsRef<[u8]> for Image<'_> {
 ///
 /// Dropped without `put`, the image is discarded and the surface left as it was.
 ///
-/// Nothing else can use the surface while the image lives, a GPU operation through
-/// `&Surface` included:
-///
-/// ```compile_fail,E0502
-/// fn alias(surface: &mut kodecs_vaapi::Surface<()>, format: kodecs_vaapi::VAImageFormat) {
-///     let write = kodecs_vaapi::ImageMut::create_uninitialized(surface, format).unwrap();
-///     let shared: &kodecs_vaapi::Surface<()> = surface;
-///     drop((write, shared));
-/// }
-/// ```
-///
-/// ```compile_fail,E0499
-/// fn alias(surface: &mut kodecs_vaapi::Surface<()>, format: kodecs_vaapi::VAImageFormat) {
-///     let first = kodecs_vaapi::ImageMut::create_uninitialized(surface, format).unwrap();
-///     let second = kodecs_vaapi::ImageMut::create_uninitialized(surface, format).unwrap();
-///     drop((first, second));
-/// }
-/// ```
-///
-/// An image unmaps and destroys itself only before its surface is destroyed:
-///
-/// ```compile_fail,E0505
-/// fn destroy_first(mut surface: kodecs_vaapi::Surface<()>, format: kodecs_vaapi::VAImageFormat) {
-///     let _write = kodecs_vaapi::ImageMut::create_uninitialized(&mut surface, format).unwrap();
-///     drop(surface);
-/// }
-/// ```
 #[must_use = "an image is written into its surface only by `put`"]
-pub struct ImageMut<'a> {
+pub(crate) struct ImageMut<'a> {
 	mapping: Mapping,
 	surface_id: bindings::VASurfaceID,
 	/// The surface's size, which the driver may have enlarged the image past.

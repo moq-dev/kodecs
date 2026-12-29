@@ -2,9 +2,7 @@
 //! The packed OBUs and VA parameters describe the same picture, including the
 //! positions at which the rate controller patches its quantizer and filters.
 
-use anyhow::{anyhow, ensure};
-
-use super::{bits::Rbsp, packed_header, Config, PictureInfo};
+use super::{bits::Rbsp, packed_header, Config, Error, PictureInfo};
 
 use crate::{
 	bindings as va, Display, Picture, VAConfigAttrib, VAConfigAttribType as Attr, VAEncPackedHeaderType, VAEntrypoint,
@@ -26,7 +24,7 @@ pub(super) struct Tools {
 }
 
 impl Tools {
-	pub(super) fn query(display: &Display, entrypoint: VAEntrypoint::Type) -> anyhow::Result<Self> {
+	pub(super) fn query(display: &Display, entrypoint: VAEntrypoint::Type) -> Result<Self, Error> {
 		let mut attrs = [
 			Attr::VAConfigAttribEncAV1,
 			Attr::VAConfigAttribEncAV1Ext1,
@@ -35,23 +33,23 @@ impl Tools {
 			Attr::VAConfigAttribEncMaxRefFrames,
 		]
 		.map(|type_| VAConfigAttrib { type_, value: 0 });
-		display
-			.get_config_attributes(VAProfile::VAProfileAV1Profile0, entrypoint, &mut attrs)
-			.map_err(|e| anyhow!("query AV1 encoder capabilities: {e:?}"))?;
+		display.get_config_attributes(VAProfile::VAProfileAV1Profile0, entrypoint, &mut attrs)?;
 		Self::from_attrs(attrs.map(|attr| attr.value))
 	}
 
-	fn from_attrs(attrs: [u32; 5]) -> anyhow::Result<Self> {
-		ensure!(
-			!attrs.contains(&VA_ATTRIB_NOT_SUPPORTED),
-			"missing AV1 encode capabilities"
-		);
+	fn from_attrs(attrs: [u32; 5]) -> Result<Self, Error> {
+		if attrs.contains(&VA_ATTRIB_NOT_SUPPORTED) {
+			return Err(Error::Unsupported("missing AV1 encode capabilities".into()));
+		}
 		let [features, filters, limits, packed, refs] = attrs;
-		ensure!(
-			packed & PACKED == PACKED,
-			"AV1 needs packed sequence, picture and raw headers"
-		);
-		ensure!(refs & 0xffff != 0, "AV1 needs one forward reference");
+		if packed & PACKED != PACKED {
+			return Err(Error::Unsupported(
+				"AV1 needs packed sequence, picture and raw headers".into(),
+			));
+		}
+		if refs & 0xffff == 0 {
+			return Err(Error::Unsupported("AV1 needs one forward reference".into()));
+		}
 		// SAFETY: each union overlays the VA attribute's u32 with integer bitfields.
 		let (features, filters, limits) = unsafe {
 			(
@@ -60,36 +58,37 @@ impl Tools {
 				va::VAConfigAttribValEncAV1Ext2 { value: limits }.bits,
 			)
 		};
-		ensure!(
-			// VA_FEATURE_REQUIRED on any tool this stream leaves off.
-			![
-				features.support_128x128_superblock(),
-				features.support_filter_intra(),
-				features.support_intra_edge_filter(),
-				features.support_interintra_compound(),
-				features.support_masked_compound(),
-				features.support_warped_motion(),
-				features.support_palette_mode(),
-				features.support_dual_filter(),
-				features.support_jnt_comp(),
-				features.support_ref_frame_mvs(),
-				features.support_superres(),
-				features.support_restoration(),
-				features.support_allow_intrabc()
-			]
-			.contains(&2),
-			"driver requires an AV1 coding tool this encoder leaves off"
-		);
-		ensure!(
-			filters.interpolation_filter() & 1 != 0,
-			"AV1 needs eight-tap interpolation"
-		);
+		// VA_FEATURE_REQUIRED on any tool this stream leaves off.
+		if [
+			features.support_128x128_superblock(),
+			features.support_filter_intra(),
+			features.support_intra_edge_filter(),
+			features.support_interintra_compound(),
+			features.support_masked_compound(),
+			features.support_warped_motion(),
+			features.support_palette_mode(),
+			features.support_dual_filter(),
+			features.support_jnt_comp(),
+			features.support_ref_frame_mvs(),
+			features.support_superres(),
+			features.support_restoration(),
+			features.support_allow_intrabc(),
+		]
+		.contains(&2)
+		{
+			return Err(Error::Unsupported(
+				"driver requires an AV1 coding tool this encoder leaves off".into(),
+			));
+		}
+		if filters.interpolation_filter() & 1 == 0 {
+			return Err(Error::Unsupported("AV1 needs eight-tap interpolation".into()));
+		}
 		// A single tile fits even when max_tile_num_minus1 is zero. There is
 		// no tile_size_bytes_minus1 in a single-tile header.
 		let tx_mode = match limits.tx_mode_support() {
 			mask if mask & 4 != 0 => 2,
 			mask if mask & 2 != 0 => 1,
-			_ => anyhow::bail!("no supported AV1 transform mode"),
+			_ => return Err(Error::Unsupported("no supported AV1 transform mode".into())),
 		};
 		Ok(Self {
 			size_bytes: limits.obu_size_bytes_minus1() + 1,
@@ -174,16 +173,13 @@ impl Stream {
 		entrypoint: VAEntrypoint::Type,
 		attrs: &[va::VASurfaceAttrib],
 		config: &Config,
-	) -> anyhow::Result<Self> {
+	) -> Result<Self, Error> {
 		let tools = Tools::query(display, entrypoint)?;
 		let level = level(config.width, config.height, config.framerate, config.bitrate.get()).ok_or_else(|| {
-			anyhow!(
+			Error::Limit(format!(
 				"{}x{} at {} fps and {} bps exceeds the supported single-tile AV1 levels",
-				config.width,
-				config.height,
-				config.framerate,
-				config.bitrate
-			)
+				config.width, config.height, config.framerate, config.bitrate
+			))
 		})?;
 		let (x, y) = round(super::alignment(attrs));
 		let coded = (config.width.next_multiple_of(x), config.height.next_multiple_of(y));
@@ -201,7 +197,7 @@ impl Stream {
 		config: &Config,
 		info: &PictureInfo<'_>,
 		qp: (u8, u8),
-	) -> anyhow::Result<()> {
+	) -> Result<(), Error> {
 		if info.idr {
 			let mut seq = va::VAEncSequenceParameterBufferAV1 {
 				seq_profile: 0,

@@ -1,9 +1,7 @@
 use super::*;
 use crate::mock::{Call, Mock, State};
-use crate::testing::{blank_surface, inode, surface_with};
-use crate::{
-	VA_FOURCC_BGRX, VA_FOURCC_NV12, VA_FOURCC_P010, VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420, VA_RT_FORMAT_YUV420_10,
-};
+use crate::testing::{blank_surface, inode};
+use crate::{VA_FOURCC_BGRX, VA_FOURCC_NV12, VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420};
 
 #[test]
 fn the_parameters_point_at_nothing() {
@@ -43,20 +41,23 @@ fn explicit_pipeline_describes_rgb_and_420_siting() {
 fn untagged_p010_can_be_retiled_but_not_reduced_to_nv12() {
 	let (display, _mock) = Mock::open(State::default());
 	let processor = Processor::with_display(display).expect("the fake processes video");
-	let p010 = || blank_surface(processor.display(), VA_FOURCC_P010, VA_RT_FORMAT_YUV420_10, (64, 64));
-	let input = p010();
+	let input = processor
+		.allocate(Format::P010, (64, 64), UsageHint::USAGE_HINT_VPP_READ)
+		.unwrap();
 	assert!(matches!(
 		processor.resize(&input, input.size(), None, Some(Color::BT709)),
 		Err(Error::Refused(_))
 	));
-	processor.blit(&input, &p010(), None, None).expect("re-tile P010");
+	processor
+		.blit(&input, Format::P010, input.size(), None, None)
+		.expect("re-tile P010");
 }
 
 #[test]
 fn resize_rejects_empty_or_odd_nv12_sizes_before_allocating() {
 	let (display, mock) = Mock::open(State::default());
 	let processor = Processor::with_display(display).expect("the fake processes video");
-	let input = blank_surface(processor.display(), VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, (64, 64));
+	let input = nv12_surface(&processor, (64, 64));
 	for size in [(0, 2), (2, 0), (1, 2), (2, 1)] {
 		assert!(matches!(
 			processor.resize(&input, size, None, None),
@@ -70,19 +71,11 @@ fn resize_rejects_empty_or_odd_nv12_sizes_before_allocating() {
 #[ignore = "requires a VA-API GPU driver"]
 fn rgb_black_and_white_map_to_limited_luma() {
 	let processor = Processor::with_display(crate::testing::display()).expect("open VPP");
-	let input = surface_with(
-		processor.display(),
-		VA_FOURCC_BGRX,
-		VA_RT_FORMAT_RGB32,
-		(640, 480),
-		|data, image| {
-			for y in 0..480 {
-				let row = image.offsets[0] as usize + y * image.pitches[0] as usize;
-				data[row..row + 320 * 4].fill(0);
-				data[row + 320 * 4..row + 640 * 4].fill(255);
-			}
-		},
-	);
+	let mut pixels = vec![0; 640 * 480 * 4];
+	for row in pixels.as_chunks_mut::<{ 640 * 4 }>().0 {
+		row[320 * 4..].fill(255);
+	}
+	let input = processor.upload(Format::Bgrx, (640, 480), &pixels).expect("upload RGB");
 	let output = processor
 		.resize(&input, input.size(), None, Some(Color::BT709))
 		.expect("convert RGB");
@@ -98,34 +91,28 @@ fn rgb_black_and_white_map_to_limited_luma() {
 fn cropped_prime_excludes_padding_from_luma_and_chroma() {
 	let processor = Processor::with_display(crate::testing::display()).expect("open VPP");
 	let visible = (1920, 1080);
-	for (fourcc, format, bytes, color) in [
-		(VA_FOURCC_NV12, VA_RT_FORMAT_YUV420, 1, None),
-		(VA_FOURCC_P010, VA_RT_FORMAT_YUV420_10, 2, Some(Color::BT709)),
-	] {
+	for (format, bytes, color) in [(Format::Nv12, 1, None), (Format::P010, 2, Some(Color::BT709))] {
 		let source = |height| {
-			surface_with(
-				processor.display(),
-				fourcc,
-				format,
-				(visible.0, height),
-				|data, image| {
-					for (plane, value) in [(0, 40), (1, 128)] {
-						for y in 0..(height as usize >> plane) {
-							let row = image.offsets[plane] as usize + y * image.pitches[plane] as usize;
-							let sample = if y < (visible.1 as usize >> plane) { value } else { 235 };
-							// P010 stores the ten bits at the high end of a little-endian word.
-							for pixel in data[row..row + visible.0 as usize * bytes].chunks_exact_mut(bytes) {
-								pixel.copy_from_slice(&[0, sample][2 - bytes..]);
-							}
-						}
+			let pitch = visible.0 as usize * bytes;
+			let mut pixels = vec![0; pitch * height as usize * 3 / 2];
+			let (luma, chroma) = pixels.split_at_mut(pitch * height as usize);
+			for (plane, value, rows) in [(luma, 40, visible.1), (chroma, 128, visible.1 / 2)] {
+				for (y, row) in plane.chunks_exact_mut(pitch).enumerate() {
+					let sample = if y < rows as usize { value } else { 235 };
+					// P010 stores ten bits in the high end of a little-endian word.
+					for pixel in row.chunks_exact_mut(bytes) {
+						pixel.copy_from_slice(&[0, sample][2 - bytes..]);
 					}
-				},
-			)
+				}
+			}
+			processor
+				.upload(format, (visible.0, height), &pixels)
+				.expect("upload padded planes")
 		};
 		let exact = source(visible.1);
 		let padded = source(1088);
-		let exported = padded.export_prime().expect("export the padded surface");
-		let buffer = DmaBuf::from_prime_cropped(exported, visible.0, visible.1).expect("crop the export");
+		let mut buffer = padded.into_dmabuf().expect("export the padded surface");
+		buffer.height = visible.1;
 		let cropped = processor.import(buffer).expect("import visible rows");
 		let expected = processor
 			.resize(&exact, visible, color, color)
@@ -137,30 +124,21 @@ fn cropped_prime_excludes_padding_from_luma_and_chroma() {
 		let actual = actual.download().expect("read cropped surface").data;
 		assert_eq!(actual.len(), expected.len());
 		let differences = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
-		assert_eq!(differences, 0, "padding leaked for {fourcc:#x}");
+		assert_eq!(differences, 0, "padding leaked for {format:?}");
 	}
 }
 
 /// An NV12 surface whose left half has luma `left` and right half `right`, so a crop and a scale differ.
-fn split_surface(processor: &Processor, (width, height): (u32, u32), [left, right]: [u8; 2]) -> Surface<()> {
+fn split_surface(processor: &Processor, (width, height): (u32, u32), [left, right]: [u8; 2]) -> Frame {
 	let (w, h) = (width as usize, height as usize);
-	surface_with(
-		processor.display(),
-		VA_FOURCC_NV12,
-		VA_RT_FORMAT_YUV420,
-		(width, height),
-		|data, image| {
-			for y in 0..h {
-				let row = image.offsets[0] as usize + y * image.pitches[0] as usize;
-				data[row..row + w / 2].fill(left);
-				data[row + w / 2..row + w].fill(right);
-			}
-			for y in 0..h / 2 {
-				let row = image.offsets[1] as usize + y * image.pitches[1] as usize;
-				data[row..row + w].fill(128);
-			}
-		},
-	)
+	let mut pixels = vec![128; w * h * 3 / 2];
+	for row in pixels[..w * h].chunks_exact_mut(w) {
+		row[..w / 2].fill(left);
+		row[w / 2..].fill(right);
+	}
+	processor
+		.upload(Format::Nv12, (width, height), &pixels)
+		.expect("upload NV12")
 }
 
 /// Reads `frame` back and returns the luma at the middle of its left and right halves.
@@ -307,20 +285,20 @@ fn a_refused_resize_is_told_from_a_failed_one() {
 	mock.state().refuse_pictures.clear();
 
 	mock.state().fail_sync = process;
-	assert!(matches!(resize(), Err(Error::Failed(_))));
+	assert!(matches!(resize(), Err(Error::Driver(_))));
 	mock.state().fail_sync.clear();
 
 	let (other, _mock) = Mock::open(State::default());
 	let other = Processor::with_display(other).expect("the fake processes video");
 	assert!(matches!(
 		other.resize(&source, (32, 32), None, None),
-		Err(Error::Failed(_))
+		Err(Error::DisplayMismatch)
 	));
 	drop(resize().expect("the processor outlives both"));
 	mock.state().surfaces_left = Some(0);
 	assert!(matches!(
 		processor.resize(&source, (48, 48), None, None),
-		Err(Error::Failed(_))
+		Err(Error::Driver(_))
 	));
 }
 
@@ -332,21 +310,63 @@ fn leaks_ambiguous_vpp_sync_poison_keeps_driver_handles() {
 	mock.state().busy = true;
 	assert!(processor.resize(&source, (32, 32), None, None).is_err());
 	assert!(processor.dead.get(), "a busy sync must poison VPP");
-	assert!(processor.resize(&source, (32, 32), None, None).is_err());
+	assert!(matches!(
+		processor.resize(&source, (32, 32), None, None),
+		Err(Error::Poisoned)
+	));
+	assert!(matches!(source.into_dmabuf(), Err(Error::Retired)));
 	mock.state().calls.clear();
 	drop(processor);
 	assert_eq!(mock.state().calls, [], "a poisoned processor destroys nothing");
-	drop(source);
 	assert!(!mock.state().terminated(), "poisoned handles suppress teardown");
 }
 
 /// An NV12 surface on the fake driver, holding a picture.
-fn nv12_surface(processor: &Processor, size: (u32, u32)) -> Surface<()> {
-	surface_with(
-		processor.display(),
-		VA_FOURCC_NV12,
-		VA_RT_FORMAT_YUV420,
-		size,
-		|_, _| {},
-	)
+fn nv12_surface(processor: &Processor, size: (u32, u32)) -> Frame {
+	processor
+		.upload(Format::Nv12, size, &vec![0; (size.0 * size.1 * 3 / 2) as usize])
+		.expect("upload NV12")
+}
+
+#[test]
+fn upload_blit_export_and_import_preserve_the_visible_extent() {
+	let (display, mock) = Mock::open(State::default());
+	let processor = Processor::with_display(display).unwrap();
+	let size = (62, 34);
+	let bytes = 62 * 34 * 3 / 2;
+	for len in [bytes - 1, bytes + 1] {
+		assert!(matches!(
+			processor.upload(Format::Nv12, size, &vec![0; len]),
+			Err(Error::InvalidUpload { .. })
+		));
+	}
+	assert_eq!(mock.state().live_surfaces(), 0);
+	let frame = processor.upload(Format::Nv12, size, &vec![0; bytes]).unwrap();
+	assert_eq!(frame.size(), size);
+	assert_eq!(frame.format(), Format::Nv12);
+	let copy = processor.blit(&frame, Format::Nv12, size, None, None).unwrap();
+	let buffer = copy.into_dmabuf().unwrap();
+	assert_eq!(buffer.format().unwrap(), Format::Nv12);
+	assert_eq!((buffer.width, buffer.height), size);
+	assert_eq!(
+		buffer.planes[1],
+		dmabuf::Plane {
+			offset: 64 * 48,
+			pitch: 64
+		}
+	);
+	let imported = processor.import(buffer).unwrap();
+	let output = processor.resize(&imported, (32, 32), None, None).unwrap();
+	assert_eq!(output.download().unwrap().data.len(), 32 * 32 * 3 / 2);
+	drop((frame, imported, output, processor));
+	assert!(mock.state().terminated());
+}
+
+#[test]
+fn tightly_packed_upload_shapes() {
+	assert_eq!(layout(Format::I420, (6, 4)), Some([(6, 4), (3, 2), (3, 2)]));
+	assert_eq!(layout(Format::Bgrx, (3, 5)), Some([(12, 5), (0, 0), (0, 0)]));
+	assert_eq!(layout(Format::P010, (6, 4)), Some([(12, 4), (12, 2), (0, 0)]));
+	assert!(layout(Format::Yuyv, (3, 4)).is_none());
+	assert!(layout(Format::Nv12, (4, 3)).is_none());
 }

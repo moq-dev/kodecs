@@ -23,7 +23,13 @@ decoded surfaces as DMA-BUFs. Both queues default to depth one. Increase
 covers draining, input ownership, error recovery and upgrading from
 [`moq-vaapi`](https://github.com/moq-dev/vaapi).
 
-Render or end failures discard the failed picture and every picture already
+Use an opaque `Display` with `encode::probe`, `decode::probe` and `vpp::probe`
+to select a device. The [0.11 migration guide](MIGRATE.md#010-to-011)
+covers typed errors and the replacements for the raw libva bindings.
+Only `encode::Error::Refused` indicates an input layout or conversion that
+can be retried through CPU upload.
+
+Encoder render or end failures discard the failed picture and every picture already
 pending, release their input shares, rebuild the context, and make the next
 encoder picture an IDR. A failed surface sync is recovered only when a status
 query reports `Ready` or `Skipped`. An ambiguous status poisons the session and
@@ -62,11 +68,12 @@ requires the caller to recreate it before more submissions.
   (passing on Intel Arrow Lake iHD 26.3.5 and AMD Radeon RX 9070 radeonsi /
   Mesa 26.2.5), H.265 low-QP regressions, and AV1 encode with the default
   `32..=255` qindex range.
-- **DMA-BUF import and video post-processing.** `dmabuf` wraps a DRM PRIME
-  buffer as a surface without copying it; `vpp` blits one surface into another
-  through `VAEntrypointVideoProc`, scaling, converting, and re-tiling on the
-  way. `Processor::resize` scales into NV12 surfaces it recycles for the last 8
-  sizes used, so a stream of resizes costs no allocation per frame.
+- **DMA-BUF import and video post-processing.** `vpp::Processor::import`
+  wraps a DMA-BUF without copying it. `upload` accepts tightly packed pixels
+  in a `dmabuf::Format`. Both return a `vpp::Frame`. Use `blit` to scale,
+  convert or re-tile, then `Frame::into_dmabuf` to export. `resize` scales
+  into NV12 surfaces it recycles for the last eight sizes. Its
+  `decode::ExportedFrame` lends objects and layers and supports CPU download.
 - **H.264 and H.265 decode** over VA-API: one Annex-B access unit in,
   tightly-packed NV12 out, with in-stream parameter sets, a conformant DPB, and
   mid-stream resolution changes. H.264 covers reference marking, reordering,

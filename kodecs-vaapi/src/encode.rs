@@ -49,18 +49,17 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use anyhow::Context as _;
-
 use crate::bindings;
 use crate::codec::Codec;
 use crate::dmabuf::DmaBuf;
+use crate::image::fill_plane;
 use crate::vpp::Processor;
 use crate::{
-	Color, Config as VaConfig, Context, Display, EncCodedBuffer, Error, ImageMut, MappedCodedBuffer, Picture, Surface,
+	Color, Config as VaConfig, Context, Display, EncCodedBuffer, ImageMut, MappedCodedBuffer, Picture, Surface,
 	SurfaceMemoryDescriptor, SyncError, UsageHint, VAConfigAttrib, VAConfigAttribType, VAEncPackedHeaderType,
 	VAEntrypoint, VAGenericValueType, VAImageFormat, VAProfile, VASurfaceAttribType, VA_ATTRIB_NOT_SUPPORTED,
 	VA_ENC_PACKED_HEADER_PICTURE, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE, VA_FOURCC_NV12,
-	VA_FOURCC_P010, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RC_CBR, VA_RC_VBR,
+	VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RC_CBR, VA_RC_VBR,
 	VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420,
 };
 use kodecs_h264::{
@@ -71,6 +70,60 @@ use kodecs_h264::{
 mod av1;
 mod bits;
 mod h265;
+
+/// A failure to configure, submit or receive a picture.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+	/// Drain a slot and retry. Nothing was submitted.
+	#[error("encoder queue full")]
+	QueueFull,
+	/// This input could not be imported or converted. CPU upload can still encode it.
+	#[error("input refused: {0}")]
+	Refused(#[source] crate::vpp::Refusal),
+	/// The requested codec or coding tool is unavailable.
+	#[error("{0}")]
+	Unsupported(String),
+	/// A codec, device or queue limit was exceeded.
+	#[error("{0}")]
+	Limit(String),
+	/// Invalid configuration or input pixels.
+	#[error("{0}")]
+	Invalid(String),
+	/// Opening the selected DRM node failed.
+	#[error("open DRM display {0:?}: {1}")]
+	Open(PathBuf, #[source] crate::OpenDrmDisplayError),
+	/// No available device passed the probe.
+	#[error("{0}")]
+	NoDevice(String),
+	/// A VA operation failed.
+	#[error("VA driver failure: {0}")]
+	Driver(#[from] crate::VaError),
+	/// The video processor failed while converting the input.
+	#[error("video processing: {0}")]
+	Processing(#[source] crate::vpp::Error),
+	/// The encoder must be recreated.
+	#[error("encoder session is poisoned")]
+	Poisoned,
+	/// H.264 header generation failed.
+	#[error("write H.264 header: {0}")]
+	H264(#[from] kodecs_h264::Error),
+	/// H.265 header generation failed.
+	#[error("write H.265 header: {0}")]
+	H265(#[from] kodecs_h265::WriteError),
+	/// Allocating output storage failed.
+	#[error("reserve encoded output: {0}")]
+	Allocation(#[from] std::collections::TryReserveError),
+}
+
+impl From<crate::vpp::Error> for Error {
+	fn from(error: crate::vpp::Error) -> Self {
+		match error {
+			crate::vpp::Error::Refused(reason) => Self::Refused(reason),
+			other => Self::Processing(other),
+		}
+	}
+}
 
 /// The recommended H.264 and H.265 quantizer floor for [`Config::qp`].
 ///
@@ -283,7 +336,7 @@ enum Syntax {
 }
 
 /// The effective quantizer bounds. A ceiling of zero would turn off libva's limit.
-fn quantizers(codec: Codec, requested: Option<&RangeInclusive<u8>>) -> anyhow::Result<(u8, u8)> {
+fn quantizers(codec: Codec, requested: Option<&RangeInclusive<u8>>) -> Result<(u8, u8), Error> {
 	let (floor, max) = match codec {
 		Codec::H264 | Codec::H265 => (DEFAULT_MIN_QP, MAX_QP),
 		Codec::Av1 => (32, u8::MAX),
@@ -291,10 +344,11 @@ fn quantizers(codec: Codec, requested: Option<&RangeInclusive<u8>>) -> anyhow::R
 	let Some(range) = requested else {
 		return Ok((floor, max));
 	};
-	anyhow::ensure!(
-		!range.is_empty() && (1..=max).contains(range.end()),
-		"a QP range of {range:?}, which needs a floor at or below a ceiling of 1 to {max}"
-	);
+	if range.is_empty() || !(1..=max).contains(range.end()) {
+		return Err(Error::Invalid(format!(
+			"a QP range of {range:?}, which needs a floor at or below a ceiling of 1 to {max}"
+		)));
+	}
 	Ok((*range.start(), *range.end()))
 }
 
@@ -321,12 +375,12 @@ struct Job {
 }
 
 enum SubmitPictureError {
-	Before(anyhow::Error),
-	Mid(anyhow::Error),
+	Before(Error),
+	Mid(Error),
 }
 
 impl SubmitPictureError {
-	fn into_error(self) -> anyhow::Error {
+	fn into_error(self) -> Error {
 		match self {
 			Self::Before(error) | Self::Mid(error) => error,
 		}
@@ -422,30 +476,31 @@ impl Encoder {
 	/// headers. The picture size and rate must fit a supported level. For
 	/// AV1 the target bitrate must fit too, and the single tile is limited to
 	/// 588,251,136 luma samples per second (AV1 Annex A.3).
-	pub fn new(mut config: Config) -> anyhow::Result<Self> {
-		crate::check_depth(config.queue_depth)?;
+	pub fn new(mut config: Config) -> Result<Self, Error> {
+		crate::check_depth(config.queue_depth).map_err(Error::Limit)?;
 		let (width, height) = (config.width, config.height);
 		if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-			anyhow::bail!("a {width}x{height} frame, which 4:2:0 chroma needs nonzero and even");
+			return Err(Error::Invalid(format!(
+				"a {width}x{height} frame, which 4:2:0 chroma needs nonzero and even"
+			)));
 		}
 		// The driver's rate control takes 16 bits of it, and the VUI's field rate doubles it.
 		if config.framerate > u32::from(u16::MAX) {
-			anyhow::bail!(
+			return Err(Error::Limit(format!(
 				"a framerate of {}, above the {} VA-API carries",
 				config.framerate,
 				u16::MAX
-			);
+			)));
 		}
 		let qp = quantizers(config.codec, config.qp.as_ref())?;
 		let codec = config.codec;
 		let (device, display) = match config.device.take() {
 			Some(device) => {
-				let display = Display::open_drm_display(&device)
-					.map_err(|e| anyhow::anyhow!("open DRM display {device:?}: {e:?}"))?;
+				let display = Display::open_drm_display(&device).map_err(|e| Error::Open(device.clone(), e))?;
 				(device, display)
 			}
 			None => crate::display::open_first(|display| probe(display, codec)?.check(width, height))
-				.map_err(|e| e.context(format!("find a render node that encodes {codec:?} at {width}x{height}")))?,
+				.map_err(Error::NoDevice)?,
 		};
 
 		config.device = Some(device);
@@ -453,7 +508,7 @@ impl Encoder {
 	}
 
 	/// Sets up a session on `display`, for a `config` that [`new`](Self::new) checked and whose quantizer bounds are `qp`.
-	fn from_display(config: Config, qp: (u8, u8), display: Display) -> anyhow::Result<Self> {
+	fn from_display(config: Config, qp: (u8, u8), display: Display) -> Result<Self, Error> {
 		let codec = config.codec;
 		let entrypoint = encode_entrypoint(&display, codec)?;
 		let rate_control = RateControl::pick(
@@ -497,7 +552,9 @@ impl Encoder {
 		// VA's H.265 sequence parameters have no conformance window and carry no
 		// VUI here, so an SPS the driver writes would lose the crop and the color.
 		if codec == Codec::H265 && packed & VA_ENC_PACKED_HEADER_SEQUENCE == 0 {
-			anyhow::bail!("the driver takes no packed H.265 sequence header, which the crop and color need");
+			return Err(Error::Unsupported(
+				"the driver takes no packed H.265 sequence header, which the crop and color need".into(),
+			));
 		}
 		if packed != 0 {
 			attrs.push(VAConfigAttrib {
@@ -507,12 +564,8 @@ impl Encoder {
 		} else {
 			tracing::warn!("the driver takes no packed {codec:?} headers; the stream carries the driver's own");
 		}
-		let va_config = display
-			.create_config(attrs, profile(codec), entrypoint)
-			.map_err(|e| anyhow::anyhow!("create VA config: {e:?}"))?;
-		let surface_attributes = va_config
-			.query_surface_attributes()
-			.map_err(|e| anyhow::anyhow!("query {codec:?} encode surface attributes: {e:?}"))?;
+		let va_config = display.create_config(attrs, profile(codec), entrypoint)?;
+		let surface_attributes = va_config.query_surface_attributes()?;
 		limits(&display, codec, entrypoint, &surface_attributes)?.check(config.width, config.height)?;
 
 		let syntax = match codec {
@@ -535,14 +588,11 @@ impl Encoder {
 			Syntax::Av1(stream) => stream.coded,
 		};
 
-		let context = display
-			.create_context::<()>(&va_config, size.0, size.1, None, true)
-			.map_err(|e| anyhow::anyhow!("create VA context: {e:?}"))?;
+		let context = display.create_context::<()>(&va_config, size.0, size.1, None, true)?;
 
 		let (slots, recon) = ring(&display, &context, &config, size)?;
 		let nv12 = display
-			.query_image_formats()
-			.map_err(|e| anyhow::anyhow!("query image formats: {e:?}"))?
+			.query_image_formats()?
 			.into_iter()
 			.find(|format| format.fourcc == VA_FOURCC_NV12);
 
@@ -594,10 +644,9 @@ impl Encoder {
 		self.request(keyframe)?;
 		let format = self
 			.nv12
-			.context("driver has no NV12 image format")
-			.map_err(Error::Failed)?;
+			.ok_or_else(|| Error::Unsupported("driver has no NV12 image format".into()))?;
 		let slot = &mut self.slots[self.pending];
-		upload_nv12(format, &mut slot.input, &mut slot.staging, nv12).map_err(Error::Failed)?;
+		upload_nv12(format, &mut slot.input, &mut slot.staging, nv12)?;
 		// The driver orders the encode after the upload. Without an encode to wait on,
 		// finish the upload here before reusing its image.
 		if let Err(error) = self.submit_source(Source::Cpu) {
@@ -609,11 +658,11 @@ impl Encoder {
 						if sync.ambiguous {
 							self.poison();
 						}
-						return Err(Error::Failed(anyhow::anyhow!(sync.error)));
+						return Err(Error::Driver(sync.error));
 					}
-					return Err(Error::Failed(error));
+					return Err(error);
 				}
-				SubmitPictureError::Mid(error) => return Err(Error::Failed(error)),
+				SubmitPictureError::Mid(error) => return Err(error),
 			}
 		}
 		Ok(())
@@ -653,7 +702,7 @@ impl Encoder {
 	/// was coded, so a caller can fall back to
 	/// [`submit_nv12`](Self::submit_nv12) for the same frame.
 	///
-	/// [`Error::Failed`] when the device's video processor does not open, the
+	/// Other failures mean the video processor does not open, the
 	/// conversion does not finish, or the encode itself fails. A render or end
 	/// failure discards this picture and every pending picture, releases their
 	/// input shares, rebuilds the context, and makes the next submission an IDR.
@@ -661,11 +710,11 @@ impl Encoder {
 	pub fn submit_dmabuf(&mut self, buffer: Arc<DmaBuf>, keyframe: bool) -> Result<(), Error> {
 		self.request(keyframe)?;
 		// The import refuses a format with no VA-API name.
-		let fourcc = buffer.fourcc();
-		if fourcc == Some(VA_FOURCC_P010) && buffer.color.is_none() {
-			return Err(Error::Refused(anyhow::anyhow!(
-				"untagged P010 input has no declared SDR color"
-			)));
+		let format = buffer
+			.format()
+			.map_err(|e| Error::Refused(crate::vpp::Refusal::Import(e)))?;
+		if format == crate::dmabuf::Format::P010 && buffer.color.is_none() {
+			return Err(Error::Refused(crate::vpp::Refusal::UntaggedP010));
 		}
 		let color = self.config.color;
 		let size = (self.config.width, self.config.height);
@@ -674,24 +723,24 @@ impl Encoder {
 			Syntax::H265 { stream, .. } => stream.coded() == size,
 			Syntax::Av1(stream) => stream.coded == size,
 		};
-		let in_place = fourcc == Some(VA_FOURCC_NV12)
+		let in_place = format == crate::dmabuf::Format::Nv12
 			&& (buffer.width, buffer.height) == size
 			&& unpadded
 			&& buffer.color.is_none_or(|own| own == color);
 		if in_place {
 			let source = DmaBuf::import_owned(buffer, &self.display, Some(UsageHint::USAGE_HINT_ENCODER))
-				.map_err(Error::Refused)?;
+				.map_err(|e| Error::Refused(crate::vpp::Refusal::Import(e)))?;
 			return self
 				.submit_source(Source::Direct(source))
-				.map_err(|error| Error::Failed(error.into_error()));
+				.map_err(SubmitPictureError::into_error);
 		}
 
-		let input_color = match fourcc.and_then(crate::dmabuf::rt_format) == Some(VA_RT_FORMAT_RGB32) {
+		let input_color = match format.target() == VA_RT_FORMAT_RGB32 {
 			true => None,
 			false => Some(buffer.color.unwrap_or(color)),
 		};
 		let source = DmaBuf::import_owned(Arc::clone(&buffer), &self.display, Some(UsageHint::USAGE_HINT_VPP_READ))
-			.map_err(Error::Refused)?;
+			.map_err(|e| Error::Refused(crate::vpp::Refusal::Import(e)))?;
 		if self.processor.is_none() {
 			self.processor = Some(Processor::with_display(self.display.clone())?);
 		}
@@ -703,12 +752,11 @@ impl Encoder {
 				self.poison();
 				std::mem::forget(source);
 				std::mem::forget(buffer);
-				return Err(error);
 			}
-			return Err(error);
+			return Err(error.into());
 		}
 		self.submit_source(Source::Converted(buffer))
-			.map_err(|error| Error::Failed(error.into_error()))
+			.map_err(SubmitPictureError::into_error)
 	}
 
 	/// Changes [`Config::bitrate`], in bits per second, from the next frame on.
@@ -745,7 +793,7 @@ impl Encoder {
 
 	fn request(&mut self, keyframe: bool) -> Result<(), Error> {
 		if self.dead {
-			return Err(Error::Failed(anyhow::anyhow!("encoder session is poisoned")));
+			return Err(Error::Poisoned);
 		}
 		if self.is_full() {
 			return Err(Error::QueueFull);
@@ -793,9 +841,7 @@ impl Encoder {
 					Err(sync) if sync.ambiguous => {
 						self.poison();
 						Self::retain_source(source);
-						return Err(SubmitPictureError::Mid(
-							anyhow::anyhow!(sync.error).context("sync failed encode picture before context rebuild"),
-						));
+						return Err(SubmitPictureError::Mid(Error::Driver(sync.error)));
 					}
 					Err(sync) => Some(sync.error),
 				};
@@ -806,9 +852,7 @@ impl Encoder {
 				}
 				self.rebuild_context().map_err(SubmitPictureError::Mid)?;
 				if let Some(sync_error) = sync_error {
-					return Err(SubmitPictureError::Mid(
-						anyhow::anyhow!(sync_error).context("sync failed encode picture before context rebuild"),
-					));
+					return Err(SubmitPictureError::Mid(Error::Driver(sync_error)));
 				}
 			}
 			return Err(error);
@@ -836,26 +880,19 @@ impl Encoder {
 		let mut picture = Picture::new(Rc::clone(&self.context), source);
 
 		self.add_buffers(&mut picture, info)
-			.context("prepare VA encode buffers")
 			.map_err(SubmitPictureError::Before)?;
 
 		let picture = picture
 			.begin()
-			.map_err(|e| SubmitPictureError::Before(anyhow::anyhow!(e).context("begin encode")))?;
+			.map_err(|e| SubmitPictureError::Before(Error::Driver(e)))?;
 		let picture = picture
 			.render()
-			.map_err(|e| SubmitPictureError::Mid(anyhow::anyhow!(e).context("render encode")))?;
-		picture
-			.end()
-			.map_err(|e| SubmitPictureError::Mid(anyhow::anyhow!(e).context("end encode")))?;
+			.map_err(|e| SubmitPictureError::Mid(Error::Driver(e)))?;
+		picture.end().map_err(|e| SubmitPictureError::Mid(Error::Driver(e)))?;
 		Ok(())
 	}
 
-	fn add_buffers<T>(
-		&self,
-		picture: &mut Picture<crate::PictureNew, T>,
-		info: &PictureInfo<'_>,
-	) -> anyhow::Result<()> {
+	fn add_buffers<T>(&self, picture: &mut Picture<crate::PictureNew, T>, info: &PictureInfo<'_>) -> Result<(), Error> {
 		// VA-API spec buffer order: sequence, picture, slice, then packed headers,
 		// then rate-control misc params.
 		match &self.syntax {
@@ -921,12 +958,12 @@ impl Encoder {
 	/// Waits for every pending picture and discards it, releasing its input share.
 	///
 	/// An ambiguous sync poisons the session.
-	fn discard_pending(&mut self) -> anyhow::Result<()> {
+	fn discard_pending(&mut self) -> Result<(), Error> {
 		for slot in self.slots.iter_mut().take(self.pending) {
 			if let Err(error) = slot.sync() {
 				if error.ambiguous {
 					self.poison();
-					return Err(anyhow::anyhow!(error.error).context("sync encoder before context rebuild"));
+					return Err(Error::Driver(error.error));
 				}
 			}
 			if let Some(job) = slot.job.take() {
@@ -942,7 +979,7 @@ impl Encoder {
 	/// that picture's input and [discarded](Self::discard_pending) the ones before it.
 	///
 	/// A failure closes the session, but everything is idle by then, so it leaks nothing.
-	fn rebuild_context(&mut self) -> anyhow::Result<()> {
+	fn rebuild_context(&mut self) -> Result<(), Error> {
 		// Dead until the replacements exist, since the ring is empty in between.
 		self.dead = true;
 		// The wedged context goes after its buffers and before the surfaces its discarded
@@ -953,12 +990,10 @@ impl Encoder {
 		self.recon.clear();
 
 		let config = self._va_config.as_ref().expect("the encoder owns its VA config");
-		let context = self
-			.display
-			.create_context::<()>(config, self.context_size.0, self.context_size.1, None, true)
-			.map_err(|e| anyhow::anyhow!("rebuild VA encode context: {e:?}"))?;
-		(self.slots, self.recon) =
-			ring(&self.display, &context, &self.config, self.context_size).context("rebuild VA encode context")?;
+		let context =
+			self.display
+				.create_context::<()>(config, self.context_size.0, self.context_size.1, None, true)?;
+		(self.slots, self.recon) = ring(&self.display, &context, &self.config, self.context_size)?;
 		self.context = context;
 		self.reference = None;
 		self.counter = 0;
@@ -975,8 +1010,10 @@ impl Encoder {
 	/// P picture keeps the previous reference and a failed IDR forces another IDR.
 	/// At higher depths all outstanding pictures are synchronized and discarded,
 	/// dropping their input shares. The next submission starts a new GOP.
-	pub fn receive(&mut self, out: &mut Vec<u8>) -> anyhow::Result<Option<Encoded>> {
-		anyhow::ensure!(!self.dead, "encoder session is poisoned");
+	pub fn receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Encoded>, Error> {
+		if self.dead {
+			return Err(Error::Poisoned);
+		}
 		if self.pending == 0 {
 			return Ok(None);
 		}
@@ -986,11 +1023,11 @@ impl Encoder {
 			} else {
 				self.recover(0);
 			}
-			return Err(anyhow::anyhow!(error.error).context("sync encoder input"));
+			return Err(Error::Driver(error.error));
 		}
 		let slot = &mut self.slots[0];
 		let result = (|| {
-			let mapped = MappedCodedBuffer::new(&mut slot.coded).context("map coded buffer")?;
+			let mapped = MappedCodedBuffer::new(&mut slot.coded)?;
 			concat_coded(mapped.iter().map(|segment| (segment.status, segment.buf)), out)
 		})();
 		if let Err(error) = result {
@@ -1010,8 +1047,10 @@ impl Encoder {
 	}
 
 	/// Like [`Self::receive`], returning `None` also when the oldest surface is still busy.
-	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> anyhow::Result<Option<Encoded>> {
-		anyhow::ensure!(!self.dead, "encoder session is poisoned");
+	pub fn try_receive(&mut self, out: &mut Vec<u8>) -> Result<Option<Encoded>, Error> {
+		if self.dead {
+			return Err(Error::Poisoned);
+		}
 		if self.pending == 0 {
 			return Ok(None);
 		}
@@ -1029,8 +1068,10 @@ impl Encoder {
 	/// Waits for all submitted work. Pictures and inputs remain queued for [`Self::receive`].
 	/// On a sync failure, pictures completed before the failure remain available.
 	/// Recovery discards the failed job and its successors as in [`Self::receive`].
-	pub fn flush(&mut self) -> anyhow::Result<()> {
-		anyhow::ensure!(!self.dead, "encoder session is poisoned");
+	pub fn flush(&mut self) -> Result<(), Error> {
+		if self.dead {
+			return Err(Error::Poisoned);
+		}
 		for (i, slot) in self.slots.iter_mut().take(self.pending).enumerate() {
 			if let Err(error) = slot.sync() {
 				if error.ambiguous {
@@ -1038,7 +1079,7 @@ impl Encoder {
 				} else {
 					self.recover(i);
 				}
-				return Err(anyhow::anyhow!(error.error));
+				return Err(Error::Driver(error.error));
 			}
 		}
 		Ok(())
@@ -1138,13 +1179,15 @@ impl Drop for Encoder {
 fn concat_coded<'a>(
 	segments: impl IntoIterator<Item = (u32, &'a [u8])> + Clone,
 	out: &mut Vec<u8>,
-) -> anyhow::Result<()> {
+) -> Result<(), Error> {
 	let mut total = 0usize;
 	for (status, buf) in segments.clone() {
 		if status & crate::bindings::VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK != 0 {
-			anyhow::bail!("the coded picture overflowed its buffer");
+			return Err(Error::Limit("the coded picture overflowed its buffer".into()));
 		}
-		total = total.checked_add(buf.len()).context("coded size overflow")?;
+		total = total
+			.checked_add(buf.len())
+			.ok_or_else(|| Error::Limit("coded size overflow".into()))?;
 	}
 	out.try_reserve(total)?;
 	for (_, buf) in segments {
@@ -1193,12 +1236,13 @@ impl Limits {
 	/// # Errors
 	///
 	/// Fails naming the bound that the frame, at the size it is coded at, breaks.
-	pub fn check(&self, width: u32, height: u32) -> anyhow::Result<()> {
+	pub fn check(&self, width: u32, height: u32) -> Result<(), Error> {
 		let (x, y) = self.visible_alignment;
-		anyhow::ensure!(
-			width.is_multiple_of(x) && height.is_multiple_of(y),
-			"AV1 needs a visible size aligned to {x}x{y} on this driver, got {width}x{height}"
-		);
+		if !width.is_multiple_of(x) || !height.is_multiple_of(y) {
+			return Err(Error::Limit(format!(
+				"AV1 needs a visible size aligned to {x}x{y} on this driver, got {width}x{height}"
+			)));
+		}
 		let round = |size: u32, to: u32| size.checked_next_multiple_of(to).unwrap_or(u32::MAX);
 		let coded = (round(width, self.round.0), round(height, self.round.1));
 		let at = match coded == (width, height) {
@@ -1210,17 +1254,23 @@ impl Limits {
 			("height", coded.1, self.min_height, self.max_height),
 		] {
 			if let Some(min) = min.filter(|&min| size < min) {
-				anyhow::bail!("a {width}x{height} frame{at} is under the driver's minimum encode {axis} of {min}");
+				return Err(Error::Limit(format!(
+					"a {width}x{height} frame{at} is under the driver's minimum encode {axis} of {min}"
+				)));
 			}
 			if let Some(max) = max.filter(|&max| size > max) {
-				anyhow::bail!("a {width}x{height} frame{at} is over the driver's maximum encode {axis} of {max}");
+				return Err(Error::Limit(format!(
+					"a {width}x{height} frame{at} is over the driver's maximum encode {axis} of {max}"
+				)));
 			}
 		}
 		if let Some(max) = self
 			.max_area
 			.filter(|&max| u64::from(coded.0) * u64::from(coded.1) > max)
 		{
-			anyhow::bail!("a {width}x{height} frame{at} exceeds the AV1 single-tile area of {max} pixels");
+			return Err(Error::Limit(format!(
+				"a {width}x{height} frame{at} exceeds the AV1 single-tile area of {max} pixels"
+			)));
 		}
 		Ok(())
 	}
@@ -1234,7 +1284,7 @@ impl Limits {
 /// profile encode entrypoint for `codec`, refuses an encode config for it, or
 /// cannot be asked, and for H.265 or AV1 when it requires a coding tool this encoder
 /// does not write.
-pub fn probe(display: &Display, codec: Codec) -> anyhow::Result<Limits> {
+pub fn probe(display: &Display, codec: Codec) -> Result<Limits, Error> {
 	let entrypoint = encode_entrypoint(display, codec)?;
 	if codec == Codec::Av1 {
 		av1::Tools::query(display, entrypoint)?;
@@ -1243,12 +1293,8 @@ pub fn probe(display: &Display, codec: Codec) -> anyhow::Result<Limits> {
 		type_: VAConfigAttribType::VAConfigAttribRTFormat,
 		value: VA_RT_FORMAT_YUV420,
 	}];
-	let va_config = display
-		.create_config(attrs, profile(codec), entrypoint)
-		.map_err(|e| anyhow::anyhow!("create {codec:?} encode config: {e:?}"))?;
-	let surface_attributes = va_config
-		.query_surface_attributes()
-		.map_err(|e| anyhow::anyhow!("query {codec:?} encode surface attributes: {e:?}"))?;
+	let va_config = display.create_config(attrs, profile(codec), entrypoint)?;
+	let surface_attributes = va_config.query_surface_attributes()?;
 	limits(display, codec, entrypoint, &surface_attributes)
 }
 
@@ -1258,7 +1304,7 @@ fn limits(
 	codec: Codec,
 	entrypoint: VAEntrypoint::Type,
 	surface_attributes: &[bindings::VASurfaceAttrib],
-) -> anyhow::Result<Limits> {
+) -> Result<Limits, Error> {
 	let bound = |type_: VASurfaceAttribType::Type| {
 		surface_attrib_i32(surface_attributes, type_)
 			.and_then(|value| u32::try_from(value).ok())
@@ -1331,14 +1377,12 @@ fn profile(codec: Codec) -> VAProfile::Type {
 /// Returns the entrypoint to encode `codec` with: the full one, or the low-power one where it is all there is.
 ///
 /// Some Intel parts expose encode only through `VAEntrypointEncSliceLP`.
-fn encode_entrypoint(display: &Display, codec: Codec) -> anyhow::Result<VAEntrypoint::Type> {
-	let entrypoints = display
-		.query_config_entrypoints(profile(codec))
-		.map_err(|e| anyhow::anyhow!("query {codec:?} Main entrypoints: {e:?}"))?;
+fn encode_entrypoint(display: &Display, codec: Codec) -> Result<VAEntrypoint::Type, Error> {
+	let entrypoints = display.query_config_entrypoints(profile(codec))?;
 	[VAEntrypoint::VAEntrypointEncSlice, VAEntrypoint::VAEntrypointEncSliceLP]
 		.into_iter()
 		.find(|entrypoint| entrypoints.contains(entrypoint))
-		.ok_or_else(|| anyhow::anyhow!("the device has no {codec:?} Main encode entrypoint"))
+		.ok_or_else(|| Error::Unsupported(format!("the device has no {codec:?} Main encode entrypoint")))
 }
 
 /// Returns the bits of attribute `type_` the driver offers for encoding `codec`, or none when it does not say.
@@ -1407,12 +1451,12 @@ fn hrd_size(bitrate: u32, framerate: u32) -> u32 {
 /// # Errors
 ///
 /// Fails when the size does not fit a `usize`.
-fn coded_size(size: (u32, u32)) -> anyhow::Result<usize> {
+fn coded_size(size: (u32, u32)) -> Result<usize, Error> {
 	let macroblocks = |n: u32| n.checked_next_multiple_of(16).and_then(|n| usize::try_from(n).ok());
 	macroblocks(size.0)
 		.zip(macroblocks(size.1))
 		.and_then(|(width, height)| width.checked_mul(height)?.checked_mul(3)?.checked_add(1 << 16))
-		.ok_or_else(|| anyhow::anyhow!("no coded buffer holds a {}x{} picture", size.0, size.1))
+		.ok_or_else(|| Error::Limit(format!("no coded buffer holds a {}x{} picture", size.0, size.1)))
 }
 
 /// Allocates the input slots for pictures of `config`'s size, their coded buffers on `context`,
@@ -1422,29 +1466,27 @@ fn ring(
 	context: &Rc<Context>,
 	config: &Config,
 	size: (u32, u32),
-) -> anyhow::Result<(VecDeque<Slot>, Vec<Surface<()>>)> {
+) -> Result<(VecDeque<Slot>, Vec<Surface<()>>), Error> {
 	let depth = config.queue_depth.get();
 	let slots = (0..depth)
 		.map(|_| {
 			Ok(Slot {
 				input: make_surface(display, (config.width, config.height))?,
 				staging: None,
-				coded: context
-					.create_enc_coded(coded_size(size)?)
-					.context("create VA coded buffer")?,
+				coded: context.create_enc_coded(coded_size(size)?)?,
 				job: None,
 			})
 		})
-		.collect::<anyhow::Result<_>>()?;
+		.collect::<Result<_, Error>>()?;
 	// The oldest job may still read the reconstruction immediately before it.
 	let recon = (0..=depth)
 		.map(|_| make_surface(display, size))
-		.collect::<anyhow::Result<_>>()?;
+		.collect::<Result<_, Error>>()?;
 	Ok((slots, recon))
 }
 
 /// Allocate one NV12 encode surface.
-fn make_surface(display: &Display, (width, height): (u32, u32)) -> anyhow::Result<Surface<()>> {
+fn make_surface(display: &Display, (width, height): (u32, u32)) -> Result<Surface<()>, Error> {
 	display
 		.create_surface(
 			VA_RT_FORMAT_YUV420,
@@ -1454,7 +1496,7 @@ fn make_surface(display: &Display, (width, height): (u32, u32)) -> anyhow::Resul
 			Some(UsageHint::USAGE_HINT_ENCODER),
 			(),
 		)
-		.map_err(|e| anyhow::anyhow!("create surface: {e:?}"))
+		.map_err(Error::Driver)
 }
 
 /// Uploads tightly-packed NV12 into `surface` through an image in `format`,
@@ -1465,17 +1507,19 @@ fn upload_nv12(
 	surface: &mut Surface<()>,
 	staging: &mut Option<crate::image::Created>,
 	data: &[u8],
-) -> anyhow::Result<()> {
+) -> Result<(), Error> {
 	let (width, height) = surface.size();
 	let (w, h) = (width as usize, height as usize);
 	let luma = w * h;
 	let expected = luma + w * (h / 2);
 	if data.len() < expected {
-		anyhow::bail!("NV12 frame is {} bytes, {width}x{height} needs {expected}", data.len());
+		return Err(Error::Invalid(format!(
+			"NV12 frame is {} bytes, {width}x{height} needs {expected}",
+			data.len()
+		)));
 	}
 
-	let mut image =
-		ImageMut::staged(surface, format, staging.take()).map_err(|e| anyhow::anyhow!("create image: {e:?}"))?;
+	let mut image = ImageMut::staged(surface, format, staging.take())?;
 	let va_image = *image.image();
 	let dest: &mut [u8] = image.as_mut();
 	let planes = [(&data[..luma], h), (&data[luma..expected], h / 2)];
@@ -1487,33 +1531,11 @@ fn upload_nv12(
 	Ok(())
 }
 
-/// Copies `rows` rows of `width` bytes from tightly packed `src` into the image
-/// plane at `offset` with `pitch` bytes per row, failing when the plane does
-/// not hold them.
-fn fill_plane(
-	dst: &mut [u8],
-	offset: usize,
-	pitch: usize,
-	src: &[u8],
-	width: usize,
-	rows: usize,
-) -> anyhow::Result<()> {
-	if width == 0 {
-		return Ok(());
-	}
-	crate::image::validate_strided_plane(dst.len(), offset, pitch, width, rows)?;
-	for (row, src) in src.chunks_exact(width).take(rows).enumerate() {
-		let start = offset + row * pitch;
-		dst[start..start + width].copy_from_slice(src);
-	}
-	Ok(())
-}
-
 /// Build the SPS/PPS for a low-latency IPPP stream. Ported from
 /// discord/cros-codecs `LowDelayH264Delegate::new_sequence` (BSD-3-Clause).
 ///
 /// Fails when the frame is larger than the highest level allows.
-fn build_sps_pps(config: &Config) -> anyhow::Result<(Sps, Pps)> {
+fn build_sps_pps(config: &Config) -> Result<(Sps, Pps), Error> {
 	let (primaries, transfer, matrix) = config.color.vui();
 	let vui = Vui {
 		aspect_ratio: Some(AspectRatio {
@@ -1555,12 +1577,10 @@ fn build_sps_pps(config: &Config) -> anyhow::Result<(Sps, Pps)> {
 		}),
 	};
 	let level = level(config.width, config.height, config.framerate).ok_or_else(|| {
-		anyhow::anyhow!(
+		Error::Limit(format!(
 			"H.264 {}x{} at {} fps exceeds Level 6.2",
-			config.width,
-			config.height,
-			config.framerate
-		)
+			config.width, config.height, config.framerate
+		))
 	})?;
 	let sps = SpsBuilder::new(Profile::Main, level)
 		.log2_max_frame_num(LIMIT.ilog2() as u8)
@@ -1570,14 +1590,12 @@ fn build_sps_pps(config: &Config) -> anyhow::Result<(Sps, Pps)> {
 		.max_num_ref_frames(1)
 		.resolution(config.width, config.height)
 		.vui(vui)
-		.build()
-		.context("build the SPS")?;
+		.build()?;
 
 	let pps = PpsBuilder::new(&sps)
 		.entropy_coding_mode(true)
 		.deblocking_filter_control_present(true)
-		.build()
-		.context("build the PPS")?;
+		.build()?;
 
 	Ok((sps, pps))
 }
@@ -1589,7 +1607,7 @@ fn h264_buffers<T>(
 	pps: &Pps,
 	picture: &PictureInfo<'_>,
 	packed: u32,
-) -> anyhow::Result<()> {
+) -> Result<(), Error> {
 	let meta = FrameMeta::new(picture.count);
 	// Every picture is a short-term reference, an IDR the strongest.
 	let (slice_type, nal) = match picture.idr {
@@ -1615,7 +1633,7 @@ fn h264_buffers<T>(
 		// Only consecutive IDRs must differ.
 		builder = builder.idr_pic_id(picture.idr_id % 2);
 	}
-	let header = builder.build(nal).context("build the slice header")?;
+	let header = builder.build(nal)?;
 	let macroblocks = sps.width_mbs * sps.height_mbs;
 	let reference = picture
 		.reference
@@ -1632,9 +1650,7 @@ fn h264_buffers<T>(
 	}
 	if packed & VA_ENC_PACKED_HEADER_SLICE != 0 {
 		let mut out = Vec::new();
-		let trailing = header
-			.write(nal, sps, pps, &mut out)
-			.context("write the slice header")?;
+		let trailing = header.write(nal, sps, pps, &mut out)?;
 		// The slice data follows the header's last bit, not its padded last byte.
 		let bits = out.len() * 8 - usize::from(trailing);
 		packed_header(picture_out, VAEncPackedHeaderType::VAEncPackedHeaderSlice, &out, bits)?;
@@ -1643,11 +1659,11 @@ fn h264_buffers<T>(
 }
 
 /// Adds the SPS and PPS as packed headers, which go out with every IDR.
-fn packed_parameter_sets<T>(picture: &mut Picture<crate::PictureNew, T>, sps: &Sps, pps: &Pps) -> anyhow::Result<()> {
+fn packed_parameter_sets<T>(picture: &mut Picture<crate::PictureNew, T>, sps: &Sps, pps: &Pps) -> Result<(), Error> {
 	let mut sps_nal = Vec::new();
-	sps.write(3, &mut sps_nal).context("write the SPS")?;
+	sps.write(3, &mut sps_nal)?;
 	let mut pps_nal = Vec::new();
-	pps.write(3, &mut pps_nal).context("write the PPS")?;
+	pps.write(3, &mut pps_nal)?;
 
 	packed_header(
 		picture,
@@ -1883,10 +1899,10 @@ fn packed_header<T>(
 	kind: VAEncPackedHeaderType::Type,
 	data: &[u8],
 	bits: usize,
-) -> anyhow::Result<()> {
+) -> Result<(), Error> {
 	let param = bindings::VAEncPackedHeaderParameterBuffer {
 		type_: kind,
-		bit_length: u32::try_from(bits)?,
+		bit_length: u32::try_from(bits).map_err(|_| Error::Limit("packed header length exceeds u32".into()))?,
 		has_emulation_bytes: 1,
 		va_reserved: Default::default(),
 	};

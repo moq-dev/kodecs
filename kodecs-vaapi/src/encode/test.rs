@@ -1,9 +1,20 @@
-use super::{coded_size, quantizers, Codec, Encoder};
+use super::{coded_size, quantizers, Codec, Encoder, Error};
 use crate::dmabuf::{DmaBuf, Plane};
 use crate::mock::{Mock, Segment, State, SurfaceStatus};
 use crate::testing::encode_config;
 use crate::testing::Unit as Encoded;
-use crate::{Color, Error, VAEntrypoint, VA_FOURCC_NV12};
+use crate::{Color, VAEntrypoint, VA_FOURCC_NV12};
+
+#[test]
+fn probe_distinguishes_missing_encode_support_from_a_failed_query() {
+	let (display, mock) = Mock::open(State::default());
+	// The mock lacks AV1 entirely and only decodes H.265.
+	for codec in [Codec::Av1, Codec::H265] {
+		assert!(matches!(super::probe(&display, codec), Err(Error::Unsupported(_))));
+	}
+	mock.state().fail_entrypoints = true;
+	assert!(matches!(super::probe(&display, Codec::Av1), Err(Error::Driver(_))));
+}
 
 #[test]
 fn surface_attribute_integer_helper_ignores_other_types() {
@@ -222,7 +233,14 @@ fn a_refused_dmabuf_is_told_from_a_failed_encode() {
 			broken(&mut mock.state(), entrypoint);
 			let result = encoder.encode_dmabuf(dmabuf(width), keyframe);
 			assert_eq!(matches!(result, Err(Error::Refused(_))), refused, "{name}: {result:?}");
-			assert_eq!(matches!(result, Err(Error::Failed(_))), !refused, "{name}: {result:?}");
+			assert_eq!(
+				matches!(
+					result,
+					Err(Error::Driver(_) | Error::Processing(crate::vpp::Error::Driver(_)))
+				),
+				!refused,
+				"{name}: {result:?}"
+			);
 
 			{
 				let mut state = mock.state();

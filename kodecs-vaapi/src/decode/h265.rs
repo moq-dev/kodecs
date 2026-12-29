@@ -14,11 +14,10 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Context as _};
 use kodecs_h265::dpb::{Dpb, Entry as DpbEntry, Picture as PictureData, RefPicSet, Reference};
 use kodecs_h265::{Nalu, ParseError, Parser, Pps, ScalingLists, SliceHeader, SliceType, Sps, Unit};
 
-use super::{run, Bounds, DecodeErrorKind, Format, Handle, Health, Sequence};
+use super::{run, Bounds, Error, Format, Handle, Health, Sequence};
 use crate::codec::Codec;
 use crate::{
 	bindings, Display, Picture, VAProfile, VA_INVALID_ID, VA_PICTURE_HEVC_INVALID, VA_PICTURE_HEVC_LONG_TERM_REFERENCE,
@@ -48,11 +47,13 @@ struct Slice<'a> {
 }
 
 impl Slice<'_> {
-	fn inherit(&mut self, independent: &Slice<'_>) -> anyhow::Result<()> {
+	fn inherit(&mut self, independent: &Slice<'_>) -> Result<(), Error> {
 		// The native PPS only names its SPS. A refreshed PPS can compare equal
 		// even when a replacement SPS changes the syntax of the slice header.
 		if self.pps != independent.pps || self.sps != independent.sps {
-			bail!("dependent slice segment changes parameter sets");
+			return Err(Error::Malformed(
+				"dependent slice segment changes parameter sets".into(),
+			));
 		}
 		self.header.inherit(&independent.header);
 		Ok(())
@@ -129,7 +130,7 @@ impl Decoder {
 	}
 
 	/// Decodes one access unit into the ready queue.
-	pub(super) fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
+	pub(super) fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), Error> {
 		let mut rollback = Rollback::None;
 		let result = self.submit_inner(access_unit, timestamp, &mut rollback);
 		if result.is_err() {
@@ -157,7 +158,7 @@ impl Decoder {
 		result
 	}
 
-	fn submit_inner(&mut self, access_unit: &[u8], timestamp: u64, rollback: &mut Rollback) -> anyhow::Result<()> {
+	fn submit_inner(&mut self, access_unit: &[u8], timestamp: u64, rollback: &mut Rollback) -> Result<(), Error> {
 		// A skipped RASL still owns its dependent segments until the picture ends.
 		let mut independent = None;
 		let mut current = None;
@@ -172,7 +173,7 @@ impl Decoder {
 					if !(kind <= 9 || (16..=21).contains(&kind)) {
 						self.parser = Parser::new(MAX_ACCESS_UNIT_BYTES);
 					}
-					return Err(anyhow!(e).context(format!("parse {kind:?} header")));
+					return Err(e.into());
 				}
 			};
 			// A base-layer decoder discards the NAL units of every other layer
@@ -180,29 +181,23 @@ impl Decoder {
 			if nalu.layer() > 0 {
 				continue;
 			}
-			match self
-				.parser
-				.parse_unit(nalu, nalu.data().len())
-				.context("parse H.265 unit")?
-			{
+			match self.parser.parse_unit(nalu, nalu.data().len())? {
 				Unit::Slice { nalu, header, sps, pps } => {
 					let mut slice = Slice { nalu, header, pps, sps };
 
 					if independent.is_none() || slice.header.first_slice_segment_in_pic_flag {
 						if started {
-							return Err(
-								anyhow!(DecodeErrorKind::Limit).context("access unit starts a second H.265 picture")
-							);
+							return Err(Error::Limit("access unit starts a second H.265 picture".into()));
 						}
 						started = true;
 					}
 					let dependent = slice.header.dependent_slice_segment_flag;
 					if dependent {
-						slice.inherit(
-							independent
-								.as_ref()
-								.context("dependent slice segment without an independent segment in this picture")?,
-						)?;
+						slice.inherit(independent.as_ref().ok_or_else(|| {
+							Error::Malformed(
+								"dependent slice segment without an independent segment in this picture".into(),
+							)
+						})?)?;
 					} else if independent.is_none() {
 						current = self.begin_picture(&slice, timestamp, rollback)?;
 					}
@@ -264,11 +259,13 @@ impl Decoder {
 
 	/// Applies `sps`, rebuilding the VA config, context, and surface pool if it
 	/// changes anything they depend on.
-	fn apply_sps(&mut self, sps: &Sps) -> anyhow::Result<()> {
+	fn apply_sps(&mut self, sps: &Sps) -> Result<(), Error> {
 		let format = format(sps)?;
 		self.bounds
 			.check(format.coded, sps.profile_tier_level.general_level_idc)?;
-		self.dpb.configure(format.max_dpb_frames, sps)?;
+		self.dpb
+			.configure(format.max_dpb_frames, sps)
+			.map_err(|e| Error::Malformed(e.to_string()))?;
 
 		if self.sequence.as_ref().map(|sequence| &sequence.format) == Some(&format) {
 			return Ok(());
@@ -297,7 +294,7 @@ impl Decoder {
 		slice: &Slice<'a>,
 		timestamp: u64,
 		rollback: &mut Rollback,
-	) -> anyhow::Result<Option<CurrentPicture<'a>>> {
+	) -> Result<Option<CurrentPicture<'a>>, Error> {
 		// Before the sequence it names, which nothing else may ever use, can replace the active one.
 		if self.dpb.should_skip_rasl(slice.nalu.kind()) {
 			tracing::debug!("skipping RASL picture with POC LSB {}", slice.header.pic_order_cnt_lsb);
@@ -326,11 +323,11 @@ impl Decoder {
 			}
 		}
 
-		let (poc, poc_update) = self
-			.poc_tracker
-			.derive(&slice.nalu, &slice.header, sps.log2_max_pic_order_cnt_lsb_minus4)
-			.context("picture order count overflows")?;
-		let poc_value = i32::try_from(poc.pic_order_cnt).context("picture order count overflows i32")?;
+		let (poc, poc_update) =
+			self.poc_tracker
+				.derive(&slice.nalu, &slice.header, sps.log2_max_pic_order_cnt_lsb_minus4)?;
+		let poc_value = i32::try_from(poc.pic_order_cnt)
+			.map_err(|_| Error::Malformed("picture order count overflows i32".into()))?;
 		let pic = PictureData {
 			nalu_type: slice.nalu.kind(),
 			no_rasl_output_flag: poc.no_rasl_output_flag,
@@ -343,15 +340,15 @@ impl Decoder {
 		let (rps, bumped) = self
 			.dpb
 			.prepare_picture(pic, poc, &slice.header, &sps)
-			.map_err(|error| anyhow!(DecodeErrorKind::MissingReference).context(error.to_string()))?;
+			.map_err(|error| Error::MissingReference(error.to_string()))?;
 		self.ready.extend(bumped.into_iter().map(|entry| entry.handle));
 
 		let references = self.dpb.references();
 		if references.len() > MAX_VA_REFERENCES {
-			bail!(
+			return Err(Error::Malformed(format!(
 				"invalid stream: {} reference pictures, more than the {MAX_VA_REFERENCES} a picture can use",
 				references.len()
-			);
+			)));
 		}
 
 		// `apply_sps` above either kept the sequence or built a new one.
@@ -386,7 +383,7 @@ impl Decoder {
 
 	/// Hands the driver one slice. The slice before it goes now; this one waits
 	/// for the next, or for [`Decoder::finish_picture`] to mark it as the last.
-	fn decode_slice<'a>(&mut self, current: &mut CurrentPicture<'a>, slice: &Slice<'a>) -> anyhow::Result<()> {
+	fn decode_slice<'a>(&mut self, current: &mut CurrentPicture<'a>, slice: &Slice<'a>) -> Result<(), Error> {
 		// A slice may refer to a different PPS than the one that started the
 		// picture, as long as it names the same sequence.
 		let sps = &slice.sps;
@@ -398,23 +395,26 @@ impl Decoder {
 			sps.profile_tier_level.general_level_idc,
 		)?;
 		if format(sps)? != format(&current.sps)? {
-			bail!("invalid stream: the sequence changed between slices of one picture");
+			return Err(Error::Malformed(
+				"invalid stream: the sequence changed between slices of one picture".into(),
+			));
 		}
 
 		let [list0, list1] = self.dpb.lists(&current.rps, &slice.header).map_err(|error| {
-			anyhow!(DecodeErrorKind::MissingReference)
-				.context(format!("list names a missing H.265 reference picture: {error}"))
+			Error::MissingReference(format!("list names a missing H.265 reference picture: {error}"))
 		})?;
 		for (name, list) in [("list0", &list0[..]), ("list1", &list1[..])] {
 			for entry in list {
 				let Some(entry) = entry else {
-					return Err(anyhow!(DecodeErrorKind::MissingReference)
-						.context(format!("{name} names a missing H.265 reference picture")));
+					return Err(Error::MissingReference(format!(
+						"{name} names a missing H.265 reference picture"
+					)));
 				};
 				entry.handle.check_reference()?;
 				if !current.references.iter().any(|reference| reference.slot == entry.slot) {
-					return Err(anyhow!(DecodeErrorKind::MissingReference)
-						.context(format!("{name} names a reference outside the active H.265 DPB")));
+					return Err(Error::MissingReference(format!(
+						"{name} names a reference outside the active H.265 DPB"
+					)));
 				}
 			}
 		}
@@ -430,7 +430,7 @@ impl Decoder {
 
 	/// Submits the picture to the hardware, stores it in the DPB, and outputs
 	/// what the store leaves over the reorder limit (C.5.2.3).
-	fn finish_picture(&mut self, current: CurrentPicture<'_>, rollback: &mut Rollback) -> anyhow::Result<()> {
+	fn finish_picture(&mut self, current: CurrentPicture<'_>, rollback: &mut Rollback) -> Result<(), Error> {
 		let CurrentPicture {
 			pic,
 			poc_update,
@@ -452,13 +452,13 @@ impl Decoder {
 					*keep_sequence = true;
 				}
 			}
-			return Err(error.into_anyhow());
+			return Err(error.into_error());
 		}
 		tracing::trace!("decoded picture POC {}", pic.pic_order_cnt_val);
 		let bumped = self
 			.dpb
 			.store_picture(pic, handle)
-			.map_err(|e| anyhow!(DecodeErrorKind::Limit).context(format!("store picture in DPB: {e}")))?;
+			.map_err(|e| Error::Limit(format!("store picture in DPB: {e}")))?;
 		self.ready.extend(bumped.into_iter().map(|entry| entry.handle));
 
 		// Only a stored picture advances the order count (8.3.1) and consumes
@@ -477,7 +477,7 @@ impl Decoder {
 	/// picture's target, and every picture the new one may name. That includes those only `rollback`
 	/// still holds: a reference that is never output leaves the DPB, before the picture that drops
 	/// it is submitted, without passing through the ready queue.
-	fn rebuild_context(&mut self, failed: Handle, rollback: &Rollback) -> anyhow::Result<()> {
+	fn rebuild_context(&mut self, failed: Handle, rollback: &Rollback) -> Result<(), Error> {
 		let restored = match rollback {
 			Rollback::Restore { dpb, .. } => dpb.entries(),
 			Rollback::None | Rollback::Drain => Vec::new(),
@@ -499,7 +499,10 @@ impl Decoder {
 				// error. It is failed for references, but its DMA is idle.
 			}
 		}
-		let sequence = self.sequence.as_ref().context("missing decode sequence")?;
+		let sequence = self
+			.sequence
+			.as_ref()
+			.ok_or_else(|| Error::Malformed("missing decode sequence".into()))?;
 		self.sequence = Some(sequence.rebuild(&self.display, self.bounds.depth)?);
 		Ok(())
 	}
@@ -510,9 +513,9 @@ impl Decoder {
 /// leave the decoder on the set it replaced; any other damaged unit (an SEI, an enhancement
 /// layer's, say) is skipped. An access unit larger than any level allows is refused before it is
 /// scanned, which bounds each unit within the parser's budget.
-fn nalus(access_unit: &[u8]) -> anyhow::Result<impl Iterator<Item = Result<Nalu<'_>, (u8, ParseError)>>> {
+fn nalus(access_unit: &[u8]) -> Result<impl Iterator<Item = Result<Nalu<'_>, (u8, ParseError)>>, Error> {
 	if access_unit.len() > MAX_ACCESS_UNIT_BYTES {
-		return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
+		return Err(Error::Limit(format!(
 			"access unit of {} bytes exceeds the {MAX_ACCESS_UNIT_BYTES} any level allows",
 			access_unit.len()
 		)));
@@ -543,36 +546,38 @@ fn nalus(access_unit: &[u8]) -> anyhow::Result<impl Iterator<Item = Result<Nalu<
 
 /// Checks that `sps` describes something this decoder handles, and returns what
 /// its VA state is built for.
-fn format(sps: &Sps) -> anyhow::Result<Format> {
+fn format(sps: &Sps) -> Result<Format, Error> {
 	// A.3: Main, Main 10, and Main Still Picture, either named or claimed
 	// through the compatibility flags, which is how a stream marks itself
 	// decodable by a Main decoder.
 	let ptl = &sps.profile_tier_level;
 	let general = &ptl.general;
 	if ptl.general_level_idc == 255 {
-		return Err(anyhow!(DecodeErrorKind::Limit).context("H.265 Level 8.5 is outside the decoder's bounded scope"));
+		return Err(Error::Limit(
+			"H.265 Level 8.5 is outside the decoder's bounded scope".into(),
+		));
 	}
 	if sps.pic_size_in_samples_y > MAX_LUMA_SAMPLES_LEVEL_6_2 {
-		return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
+		return Err(Error::Limit(format!(
 			"H.265 picture has {} luma samples, past Level 6.2",
 			sps.pic_size_in_samples_y
 		)));
 	}
 	let main = matches!(general.profile_idc, 1..=3) || general.profile_compatibility_flag[1..=3].contains(&true);
 	if !main {
-		return Err(anyhow!(DecodeErrorKind::Unsupported).context(format!(
+		return Err(Error::Unsupported(format!(
 			"only Main profile H.265 is supported, got general_profile_idc {}",
 			general.profile_idc
 		)));
 	}
 	if sps.chroma_format_idc != 1 {
-		return Err(anyhow!(DecodeErrorKind::Unsupported).context(format!(
+		return Err(Error::Unsupported(format!(
 			"only 4:2:0 chroma is supported, got chroma_format_idc {}",
 			sps.chroma_format_idc
 		)));
 	}
 	if sps.bit_depth_luma_minus8 != 0 || sps.bit_depth_chroma_minus8 != 0 {
-		return Err(anyhow!(DecodeErrorKind::Unsupported).context(format!(
+		return Err(Error::Unsupported(format!(
 			"only 8-bit samples are supported, got {}-bit luma and {}-bit chroma",
 			sps.bit_depth_luma_minus8 + 8,
 			sps.bit_depth_chroma_minus8 + 8
@@ -581,14 +586,16 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	// H.265 codes interlaced video as a sequence of field pictures, each of
 	// which would otherwise come out as a frame of half the height.
 	if sps.vui.as_ref().is_some_and(|vui| vui.field_seq_flag) {
-		return Err(anyhow!(DecodeErrorKind::Unsupported).context("interlaced H.265 is not supported"));
+		return Err(Error::Unsupported("interlaced H.265 is not supported".into()));
 	}
 
 	// The conformance window is in chroma samples, two luma samples each way
 	// for 4:2:0.
 	let (crop_right, crop_bottom) = if let Some(window) = sps.conformance_window.as_ref() {
 		if window.left != 0 || window.top != 0 {
-			return Err(anyhow!(DecodeErrorKind::Unsupported).context("left and top H.265 cropping is not supported"));
+			return Err(Error::Unsupported(
+				"left and top H.265 cropping is not supported".into(),
+			));
 		}
 		(window.right, window.bottom)
 	} else {
@@ -601,13 +608,13 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	let width = crop_right
 		.checked_mul(2)
 		.and_then(|crop| coded.0.checked_sub(crop))
-		.context("invalid horizontal H.265 crop")?;
+		.ok_or_else(|| Error::Malformed("invalid horizontal H.265 crop".into()))?;
 	let height = crop_bottom
 		.checked_mul(2)
 		.and_then(|crop| coded.1.checked_sub(crop))
-		.context("invalid vertical H.265 crop")?;
+		.ok_or_else(|| Error::Malformed("invalid vertical H.265 crop".into()))?;
 	if width == 0 || height == 0 {
-		bail!("visible size {width}x{height} is empty");
+		return Err(Error::Malformed(format!("visible size {width}x{height} is empty")));
 	}
 
 	// What the level allows, or what the stream says it needs if that is more,
@@ -632,7 +639,7 @@ fn add_slice(
 	picture: &mut Picture<crate::PictureNew, Handle>,
 	param: &bindings::VASliceParameterBufferHEVC,
 	data: &[u8],
-) -> anyhow::Result<()> {
+) -> Result<(), Error> {
 	picture.add_param(param)?;
 	picture.add_bytes(bindings::VABufferType::VASliceDataBufferType, data)?;
 	Ok(())
@@ -897,7 +904,7 @@ fn build_slice_param(
 	list0: &[Option<DpbEntry<Handle>>],
 	list1: &[Option<DpbEntry<Handle>>],
 	references: &[DpbEntry<Handle>],
-) -> anyhow::Result<bindings::VASliceParameterBufferHEVC> {
+) -> Result<bindings::VASliceParameterBufferHEVC, Error> {
 	let hdr = &slice.header;
 
 	let long_slice_flags = {
@@ -948,10 +955,11 @@ fn build_slice_param(
 		}
 	}
 	// An 8-bit picture's luma offsets lie in -128..=127 (7.4.7.3); VA holds no more.
-	let luma_offset = |offsets: [i16; MAX_VA_REFERENCES]| -> anyhow::Result<[i8; MAX_VA_REFERENCES]> {
+	let luma_offset = |offsets: [i16; MAX_VA_REFERENCES]| -> Result<[i8; MAX_VA_REFERENCES], Error> {
 		let mut out = [0; MAX_VA_REFERENCES];
 		for (out, offset) in out.iter_mut().zip(offsets) {
-			*out = i8::try_from(offset).context("luma offset out of range for a VA slice")?;
+			*out =
+				i8::try_from(offset).map_err(|_| Error::Malformed("luma offset out of range for a VA slice".into()))?;
 		}
 		Ok(out)
 	};
@@ -966,7 +974,8 @@ fn build_slice_param(
 	};
 
 	Ok(bindings::VASliceParameterBufferHEVC {
-		slice_data_size: u32::try_from(slice.nalu.data().len()).context("slice NAL unit too large")?,
+		slice_data_size: u32::try_from(slice.nalu.data().len())
+			.map_err(|_| Error::Malformed("slice NAL unit too large".into()))?,
 		slice_data_offset: 0,
 		slice_data_flag: VA_SLICE_DATA_FLAG_ALL,
 		slice_data_byte_offset: hdr.header_bit_size / 8,
@@ -993,10 +1002,10 @@ fn build_slice_param(
 		ChromaOffsetL1: chroma_offset_l1,
 		five_minus_max_num_merge_cand: hdr.five_minus_max_num_merge_cand,
 		num_entry_point_offsets: u16::try_from(hdr.num_entry_point_offsets)
-			.context("too many entry points for a VA slice")?,
+			.map_err(|_| Error::Malformed("too many entry points for a VA slice".into()))?,
 		entry_offset_to_subset_array: 0,
 		slice_data_num_emu_prevn_bytes: u16::try_from(hdr.n_emulation_prevention_bytes)
-			.context("too many emulation prevention bytes for a VA slice")?,
+			.map_err(|_| Error::Malformed("too many emulation prevention bytes for a VA slice".into()))?,
 		va_reserved: Default::default(),
 	})
 }

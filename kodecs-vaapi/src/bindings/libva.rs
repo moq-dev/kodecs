@@ -202,12 +202,6 @@ pub const VA_ATTRIB_NOT_SUPPORTED: u32 = 2147483648;
 pub const VA_INVALID_ID: u32 = 4294967295;
 #[doc = " \\brief Surface attribute can be set through vaCreateSurfaces()."]
 pub const VA_SURFACE_ATTRIB_SETTABLE: u32 = 2;
-#[doc = " @name VASurfaceAttribMemoryType values in bit fields.\n Bits 0:7 are reserved for generic types. Bits 31:28 are reserved for\n Linux DRM. Bits 23:20 are reserved for Android. Bits 19:16 are reserved for Win32.\n DRM, Android and Win32 specific types are defined in respective va_*.h header files.\n/\n/**@{*/\n/** \\brief VA memory type (default) is supported."]
-pub const VA_SURFACE_ATTRIB_MEM_TYPE_VA: u32 = 1;
-#[doc = " \\brief V4L2 buffer memory type is supported."]
-pub const VA_SURFACE_ATTRIB_MEM_TYPE_V4L2: u32 = 2;
-#[doc = " \\brief User pointer memory type is supported."]
-pub const VA_SURFACE_ATTRIB_MEM_TYPE_USER_PTR: u32 = 4;
 #[doc = " \\brief Surface used by video decoder."]
 pub const VA_SURFACE_ATTRIB_USAGE_HINT_DECODER: u32 = 1;
 #[doc = " \\brief Surface used by video encoder."]
@@ -216,8 +210,6 @@ pub const VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER: u32 = 2;
 pub const VA_SURFACE_ATTRIB_USAGE_HINT_VPP_READ: u32 = 4;
 #[doc = " \\brief Surface written by video post-processing."]
 pub const VA_SURFACE_ATTRIB_USAGE_HINT_VPP_WRITE: u32 = 8;
-#[doc = " \\brief Surface used for display."]
-pub const VA_SURFACE_ATTRIB_USAGE_HINT_DISPLAY: u32 = 16;
 #[doc = " \\brief Surface used for export to third-party APIs, e.g. via\n  vaExportSurfaceHandle()."]
 pub const VA_SURFACE_ATTRIB_USAGE_HINT_EXPORT: u32 = 32;
 pub const VA_PROGRESSIVE: u32 = 1;
@@ -634,44 +626,6 @@ impl Default for _VASurfaceAttrib {
 }
 #[doc = " \\brief Surface attribute."]
 pub type VASurfaceAttrib = _VASurfaceAttrib;
-#[doc = " \\brief VASurfaceAttribExternalBuffers structure for\n the VASurfaceAttribExternalBufferDescriptor attribute."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct _VASurfaceAttribExternalBuffers {
-	#[doc = " \\brief pixel format in fourcc."]
-	pub pixel_format: u32,
-	#[doc = " \\brief width in pixels."]
-	pub width: u32,
-	#[doc = " \\brief height in pixels."]
-	pub height: u32,
-	#[doc = " \\brief total size of the buffer in bytes."]
-	pub data_size: u32,
-	#[doc = " \\brief number of planes for planar layout"]
-	pub num_planes: u32,
-	#[doc = " \\brief pitch for each plane in bytes"]
-	pub pitches: [u32; 4usize],
-	#[doc = " \\brief offset for each plane in bytes"]
-	pub offsets: [u32; 4usize],
-	#[doc = " \\brief buffer handles or user pointers"]
-	pub buffers: *mut usize,
-	#[doc = " \\brief number of elements in the \"buffers\" array"]
-	pub num_buffers: u32,
-	#[doc = " \\brief flags. See \"Surface external buffer descriptor flags\"."]
-	pub flags: u32,
-	#[doc = " \\brief reserved for passing private data"]
-	pub private_data: *mut ::std::os::raw::c_void,
-}
-impl Default for _VASurfaceAttribExternalBuffers {
-	fn default() -> Self {
-		let mut s = ::std::mem::MaybeUninit::<Self>::uninit();
-		unsafe {
-			::std::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
-			s.assume_init()
-		}
-	}
-}
-#[doc = " \\brief VASurfaceAttribExternalBuffers structure for\n the VASurfaceAttribExternalBufferDescriptor attribute."]
-pub type VASurfaceAttribExternalBuffers = _VASurfaceAttribExternalBuffers;
 #[doc = " Buffers\n Buffers are used to pass various types of data from the\n client to the server. The server maintains a data store\n for each buffer created, and the client idenfies a buffer\n through a unique buffer id assigned by the server."]
 pub type VABufferID = VAGenericID;
 pub mod VABufferType {
@@ -15024,34 +14978,6 @@ const _: () = {
 	["Offset of field: _VASurfaceAttrib::type_"][::std::mem::offset_of!(_VASurfaceAttrib, type_) - 0usize];
 	["Offset of field: _VASurfaceAttrib::flags"][::std::mem::offset_of!(_VASurfaceAttrib, flags) - 4usize];
 	["Offset of field: _VASurfaceAttrib::value"][::std::mem::offset_of!(_VASurfaceAttrib, value) - 8usize];
-};
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-const _: () = {
-	["Size of _VASurfaceAttribExternalBuffers"][::std::mem::size_of::<_VASurfaceAttribExternalBuffers>() - 80usize];
-	["Alignment of _VASurfaceAttribExternalBuffers"]
-		[::std::mem::align_of::<_VASurfaceAttribExternalBuffers>() - 8usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::pixel_format"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, pixel_format) - 0usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::width"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, width) - 4usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::height"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, height) - 8usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::data_size"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, data_size) - 12usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::num_planes"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, num_planes) - 16usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::pitches"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, pitches) - 20usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::offsets"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, offsets) - 36usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::buffers"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, buffers) - 56usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::num_buffers"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, num_buffers) - 64usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::flags"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, flags) - 68usize];
-	["Offset of field: _VASurfaceAttribExternalBuffers::private_data"]
-		[::std::mem::offset_of!(_VASurfaceAttribExternalBuffers, private_data) - 72usize];
 };
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 const _: () = {

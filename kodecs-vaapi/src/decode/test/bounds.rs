@@ -68,11 +68,9 @@ fn h264_bounds_reject_promoted_level() {
 fn driver_resolution_rejection_preserves_the_status_as_a_limit() {
 	use crate::decode::{DecodeError, DecodeErrorKind};
 	let status = crate::VaError::status(crate::bindings::VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
-	let error = DecodeError::stream(anyhow::anyhow!(status).context("create VA context"));
+	let error = DecodeError::stream(status.into());
 	assert_eq!(error.kind, DecodeErrorKind::Limit);
-	assert!(anyhow::Error::from(error)
-		.chain()
-		.any(|e| e.downcast_ref::<crate::VaError>() == Some(&status)));
+	assert!(crate::testing::causes(&error).any(|e| e.downcast_ref::<crate::VaError>() == Some(&status)));
 }
 
 #[test]
@@ -115,9 +113,7 @@ fn h265_setup_failure_can_retry_without_stale_state() {
 	let mut decoder = Decoder::from_display(display, Codec::H265).unwrap();
 	let error = decoder.submit(&stream, 0).unwrap_err();
 	assert!(matches!(error.kind, crate::decode::DecodeErrorKind::Driver(_)));
-	assert!(anyhow::Error::from(error)
-		.chain()
-		.any(|cause| cause.is::<crate::VaError>()));
+	assert!(crate::testing::causes(&error).any(|cause| cause.is::<crate::VaError>()));
 	mock.state().fail_buffers = false;
 	decoder
 		.decode(&stream, 1)

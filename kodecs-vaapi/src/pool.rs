@@ -4,8 +4,6 @@
 use std::cell::Cell;
 use std::sync::{Arc, Mutex, Weak};
 
-use anyhow::Context as _;
-
 use crate::{bindings, Display, Surface, UsageHint, VA_FOURCC_NV12, VA_RT_FORMAT_YUV420};
 
 /// A recycling pool of NV12 surfaces.
@@ -54,22 +52,19 @@ impl SurfacePool {
 	}
 
 	/// Returns a free surface, or allocates one when none is.
-	pub(crate) fn alloc(&self) -> anyhow::Result<PooledSurface> {
+	pub(crate) fn alloc(&self) -> Result<PooledSurface, crate::VaError> {
 		let recycled = self.free.surfaces.lock().expect("poisoned").pop();
 		let surface = match recycled {
 			Some(surface) => surface,
 			None => {
-				let surface = self
-					.display
-					.create_surface(
-						VA_RT_FORMAT_YUV420,
-						Some(VA_FOURCC_NV12),
-						self.width,
-						self.height,
-						Some(self.hint),
-						(),
-					)
-					.with_context(|| format!("create a {}x{} surface", self.width, self.height))?;
+				let surface = self.display.create_surface(
+					VA_RT_FORMAT_YUV420,
+					Some(VA_FOURCC_NV12),
+					self.width,
+					self.height,
+					Some(self.hint),
+					(),
+				)?;
 				self.allocated.set(self.allocated.get() + 1);
 				tracing::debug!(
 					"allocated surface {} at {}x{}",
@@ -108,15 +103,6 @@ pub(crate) struct PooledSurface {
 }
 
 impl PooledSurface {
-	/// Wraps a surface that belongs to no pool.
-	pub(crate) fn unpooled(surface: Surface<()>) -> Self {
-		Self {
-			surface: Some(surface),
-			free: Weak::new(),
-			download_lock: Mutex::new(()),
-		}
-	}
-
 	pub(crate) fn get(&self) -> &Surface<()> {
 		self.surface.as_ref().expect("surface is taken only on drop")
 	}

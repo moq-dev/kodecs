@@ -160,7 +160,7 @@ pub(crate) struct Unit {
 }
 
 impl crate::encode::Encoder {
-	pub(crate) fn encode_nv12(&mut self, data: &[u8], keyframe: bool) -> anyhow::Result<Unit> {
+	pub(crate) fn encode_nv12(&mut self, data: &[u8], keyframe: bool) -> Result<Unit, crate::encode::Error> {
 		self.submit_nv12(data, keyframe)?;
 		let mut data = Vec::new();
 		let packet = self.receive(&mut data)?.expect("one picture submitted");
@@ -175,14 +175,11 @@ impl crate::encode::Encoder {
 		&mut self,
 		buffer: crate::dmabuf::DmaBuf,
 		keyframe: bool,
-	) -> Result<Unit, crate::Error> {
+	) -> Result<Unit, crate::encode::Error> {
 		let input = std::sync::Arc::new(buffer);
 		self.submit_dmabuf(input.clone(), keyframe)?;
 		let mut data = Vec::new();
-		let packet = self
-			.receive(&mut data)
-			.map_err(crate::Error::Failed)?
-			.expect("one picture submitted");
+		let packet = self.receive(&mut data)?.expect("one picture submitted");
 		assert!(std::sync::Arc::ptr_eq(&packet.input.unwrap(), &input));
 		Ok(Unit {
 			data,
@@ -229,4 +226,8 @@ impl Decoder {
 		}
 		Ok(frames)
 	}
+}
+
+pub(crate) fn causes(error: &dyn std::error::Error) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
+	std::iter::successors(error.source(), |cause| cause.source())
 }

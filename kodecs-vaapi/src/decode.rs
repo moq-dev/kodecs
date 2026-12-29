@@ -46,15 +46,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{anyhow, bail, Context as _};
-
 use crate::codec::Codec;
 use crate::pool::{PooledSurface, SurfacePool};
 use crate::{
-	bindings, image::Image, Config as VaConfig, Context, Display, DrmPrimeSurfaceDescriptor,
-	DrmPrimeSurfaceDescriptorLayer, Picture, Surface, UsageHint, VAConfigAttrib, VAConfigAttribType, VAEntrypoint,
-	VAProfile, VaError, VA_FOURCC_NV12, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_H264_LONG_TERM_REFERENCE,
-	VA_PICTURE_H264_SHORT_TERM_REFERENCE, VA_RT_FORMAT_YUV420, VA_SLICE_DATA_FLAG_ALL,
+	bindings, image::Image, Config as VaConfig, Context, Display, DrmPrimeSurfaceDescriptor, Picture, Surface,
+	UsageHint, VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile, VaError, VA_FOURCC_NV12, VA_INVALID_ID,
+	VA_PICTURE_H264_INVALID, VA_PICTURE_H264_LONG_TERM_REFERENCE, VA_PICTURE_H264_SHORT_TERM_REFERENCE,
+	VA_RT_FORMAT_YUV420, VA_SLICE_DATA_FLAG_ALL,
 };
 use kodecs_h264::dpb::{self, Dpb, Late, Mark};
 use kodecs_h264::{
@@ -116,32 +114,36 @@ impl Default for Bounds {
 }
 
 impl Bounds {
-	fn check(&self, coded: (u32, u32), level: u8) -> anyhow::Result<()> {
+	fn check(&self, coded: (u32, u32), level: u8) -> Result<(), Error> {
 		if let Some((w, h)) = self.size {
 			if coded.0 > w || coded.1 > h {
-				return Err(anyhow!(DecodeErrorKind::Limit)
-					.context(format!("coded picture {}x{} exceeds {w}x{h}", coded.0, coded.1)));
+				return Err(Error::Limit(format!(
+					"coded picture {}x{} exceeds {w}x{h}",
+					coded.0, coded.1
+				)));
 			}
 		}
 		if let Some(max) = self.level {
 			if level > max {
-				return Err(anyhow!(DecodeErrorKind::Limit).context(format!("level_idc {level} exceeds {max}")));
+				return Err(Error::Limit(format!("level_idc {level} exceeds {max}")));
 			}
 		}
 		Ok(())
 	}
 
-	fn check_h264(&self, coded: (u32, u32), level: Level) -> anyhow::Result<()> {
+	fn check_h264(&self, coded: (u32, u32), level: Level) -> Result<(), Error> {
 		if let Some((w, h)) = self.size {
 			if coded.0 > w || coded.1 > h {
-				return Err(anyhow!(DecodeErrorKind::Limit)
-					.context(format!("coded picture {}x{} exceeds {w}x{h}", coded.0, coded.1)));
+				return Err(Error::Limit(format!(
+					"coded picture {}x{} exceeds {w}x{h}",
+					coded.0, coded.1
+				)));
 			}
 		}
 		if let Some(max) = self.level {
 			let max = Level::new(max);
 			if h264_level_order(level) > h264_level_order(max) {
-				return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
+				return Err(Error::Limit(format!(
 					"level_idc {} exceeds {}",
 					level.value(),
 					max.value()
@@ -278,8 +280,8 @@ pub enum ExportError {
 	#[error("export the surface: {0}")]
 	ExportPrime(#[source] VaError),
 	/// The driver exported a format other than NV12.
-	#[error("exported fourcc {0:#010x}, expected NV12")]
-	UnexpectedFourcc(u32),
+	#[error("expected an NV12 export")]
+	UnexpectedFormat,
 }
 
 /// A failure category callers can act on without parsing a driver or codec message.
@@ -310,60 +312,112 @@ pub enum DecodeErrorKind {
 	Surface,
 }
 
+/// Decoder setup, bitstream or readback failure.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+	/// Opening the selected DRM node failed.
+	#[error("open DRM display {0:?}: {1}")]
+	Open(PathBuf, #[source] crate::OpenDrmDisplayError),
+	/// None of the available render nodes passed the probe.
+	#[error("{0}")]
+	NoDevice(String),
+	/// Unsupported codec or stream feature.
+	#[error("{0}")]
+	Unsupported(String),
+	/// A codec, device or caller limit was exceeded.
+	#[error("{0}")]
+	Limit(String),
+	/// Inconsistent picture or slice data.
+	#[error("{0}")]
+	Malformed(String),
+	/// A required reference picture was unavailable.
+	#[error("{0}")]
+	MissingReference(String),
+	/// A referenced picture failed its sync.
+	#[error("reference at timestamp {0} failed to decode: {1}")]
+	FailedReference(u64, #[source] VaError),
+	/// Receive pending output before submitting again.
+	#[error("decoder output queue full")]
+	QueueFull,
+	/// Error reported by the AVC parser or picture manager.
+	#[error("H.264: {0}")]
+	H264(#[from] kodecs_h264::Error),
+	/// AVC syntax failure with the operation that rejected it.
+	#[error("{0}: {1}")]
+	AvcSyntax(String, #[source] kodecs_h264::Error),
+	/// A picture submission failed.
+	#[error("{0}: {1}")]
+	Picture(&'static str, #[source] VaError),
+	/// A stream value did not fit the driver's representation.
+	#[error("value outside VA parameter range: {0}")]
+	OutOfRange(#[from] std::num::TryFromIntError),
+	/// Error reported by the HEVC parser.
+	#[error("H.265: {0}")]
+	H265(#[from] kodecs_h265::ParseError),
+	/// A VA operation failed.
+	#[error("VA driver failure: {0}")]
+	Driver(#[from] VaError),
+	/// The session cannot safely be reused.
+	#[error("decoder session is poisoned: {0}")]
+	Poisoned(#[source] VaError),
+	/// The decoded image could not be read.
+	#[error("{0}")]
+	Surface(&'static str),
+	/// The destination could not hold the decoded picture.
+	#[error("reserve NV12 image: {0}")]
+	Allocation(#[from] std::collections::TryReserveError),
+	/// The surface could not be exported.
+	#[error("export decoded picture: {0}")]
+	Export(#[from] ExportError),
+}
+
 /// A failed submission or output operation. Other pictures remain queued in display order.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct DecodeError {
 	/// The actionable category.
 	pub kind: DecodeErrorKind,
-	cause: Box<dyn std::error::Error + Send + Sync>,
+	cause: Error,
 }
 
 impl DecodeError {
-	fn new(kind: DecodeErrorKind, cause: anyhow::Error) -> Self {
-		Self {
-			kind,
-			cause: cause.into_boxed_dyn_error(),
-		}
-	}
-
-	fn stream(error: anyhow::Error) -> Self {
+	fn stream(cause: Error) -> Self {
 		use kodecs_h264::Error as Avc;
 		use kodecs_h265::ParseError as Hevc;
 		use DecodeErrorKind::*;
-		let kind = if let Some(kind) = error.downcast_ref::<DecodeErrorKind>() {
-			*kind
-		} else if let Some(status) = error.downcast_ref::<VaError>() {
-			match status.va_status() as u32 {
-				bindings::VA_STATUS_ERROR_UNSUPPORTED_PROFILE => Unsupported,
-				bindings::VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED => Limit,
-				_ => Driver(*status),
-			}
-		} else if let Some(error) = error.downcast_ref::<Avc>() {
-			match error {
+		let kind = match &cause {
+			Error::AvcSyntax(_, source) | Error::H264(source) => match source {
 				Avc::Unsupported => Unsupported,
 				Avc::Missing | Avc::Reference => MissingReference,
 				Avc::Level | Avc::Budget | Avc::MaxLevel => Limit,
 				_ => Malformed,
-			}
-		} else if let Some(error) = error.downcast_ref::<Hevc>() {
-			match error {
-				Hevc::Unsupported(_) => Unsupported,
-				Hevc::MissingPps(_) | Hevc::MissingSps(_) => MissingReference,
-				Hevc::Level | Hevc::Budget => Limit,
-				_ => Malformed,
-			}
-		} else {
-			Malformed
+			},
+			Error::QueueFull => QueueFull,
+			Error::Unsupported(_) | Error::H265(Hevc::Unsupported(_)) => Unsupported,
+			Error::MissingReference(_)
+			| Error::FailedReference(..)
+			| Error::H265(Hevc::MissingPps(_) | Hevc::MissingSps(_)) => MissingReference,
+			Error::Limit(_) | Error::H265(Hevc::Level | Hevc::Budget) => Limit,
+			Error::Picture(_, status) | Error::Driver(status) => match status.va_status() as u32 {
+				bindings::VA_STATUS_ERROR_UNSUPPORTED_PROFILE => Unsupported,
+				bindings::VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED => Limit,
+				_ => Driver(*status),
+			},
+			Error::Poisoned(status) => Driver(*status),
+			Error::Malformed(_) | Error::OutOfRange(_) | Error::H265(_) => Malformed,
+			Error::Surface(_) | Error::Allocation(_) | Error::Export(_) => Surface,
+			Error::Open(..) | Error::NoDevice(_) => Unsupported,
 		};
-		Self::new(kind, error)
+		Self { kind, cause }
 	}
 
-	fn output(error: anyhow::Error) -> Self {
-		let kind = error
-			.downcast_ref::<VaError>()
-			.map_or(DecodeErrorKind::Surface, |status| DecodeErrorKind::Driver(*status));
-		Self::new(kind, error)
+	fn output(cause: Error) -> Self {
+		let kind = match cause {
+			Error::Driver(status) => DecodeErrorKind::Driver(status),
+			_ => DecodeErrorKind::Surface,
+		};
+		Self { kind, cause }
 	}
 }
 
@@ -371,11 +425,7 @@ impl std::fmt::Display for DecodeError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.write_str("decode the stream")?;
 		if f.alternate() {
-			let mut cause: Option<&dyn std::error::Error> = Some(self.cause.as_ref());
-			while let Some(error) = cause {
-				write!(f, ": {error}")?;
-				cause = error.source();
-			}
+			write!(f, ": {}", self.cause)?;
 		}
 		Ok(())
 	}
@@ -383,38 +433,11 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {
 	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-		Some(self.cause.as_ref())
+		Some(&self.cause)
 	}
 }
 
 impl ExportedFrame {
-	/// Exports `surface`, an NV12 picture from somewhere other than the decoder, the way the decoder exports its own.
-	///
-	/// A picture the video processor produced, such as a scaled copy of a
-	/// captured frame, then reaches its consumer with the same descriptor and
-	/// the same [`download`](Self::download) fallback as a decoded one, so one
-	/// consumer handles both. `timestamp` is carried through untouched.
-	///
-	/// # Errors
-	///
-	/// Fails when the surface is not NV12, cannot be synced, or the driver will
-	/// not export it.
-	pub fn from_surface(surface: Surface<()>, timestamp: u64) -> anyhow::Result<Self> {
-		let size = surface.size();
-		if let Err(error) = surface.sync_checked() {
-			if error.ambiguous {
-				surface.retire();
-				std::mem::forget(surface);
-			}
-			return Err(error.error.into());
-		}
-		Ok(Self::export(
-			Arc::new(PooledSurface::unpooled(surface)),
-			timestamp,
-			size,
-		)?)
-	}
-
 	/// Exports `surface`, whose picture is the top-left `width` by `height` of it, copying nothing.
 	///
 	/// The frame holds a reference to the surface, so a pool does not hand it
@@ -436,7 +459,7 @@ impl ExportedFrame {
 	) -> Result<Self, ExportError> {
 		let descriptor = surface.get().export_prime().map_err(ExportError::ExportPrime)?;
 		if descriptor.fourcc != VA_FOURCC_NV12 {
-			return Err(ExportError::UnexpectedFourcc(descriptor.fourcc));
+			return Err(ExportError::UnexpectedFormat);
 		}
 		Ok(Self {
 			timestamp,
@@ -458,7 +481,7 @@ impl ExportedFrame {
 	}
 
 	/// Returns the DRM images the picture is laid out as, with the offset and pitch of each plane.
-	pub fn layers(&self) -> &[DrmPrimeSurfaceDescriptorLayer] {
+	pub fn layers(&self) -> &[crate::dmabuf::Layer] {
 		&self.descriptor.layers
 	}
 
@@ -470,12 +493,12 @@ impl ExportedFrame {
 	/// path draws on the GPU.
 	///
 	/// Same layout as [`Frame::data`], with the driver's row padding dropped.
-	pub fn download(&self) -> anyhow::Result<Frame> {
+	pub fn download(&self) -> Result<Frame, Error> {
 		let _guard = self
 			.surface
 			.download_lock
 			.lock()
-			.map_err(|_| anyhow!("surface download lock poisoned"))?;
+			.map_err(|_| Error::Surface("surface download lock poisoned"))?;
 		let mut data = Vec::new();
 		read_back(self.surface.get(), (self.width, self.height), &self.staging, &mut data)?;
 		Ok(Frame {
@@ -499,7 +522,7 @@ impl std::fmt::Debug for ExportedFrame {
 			.field("timestamp", &self.timestamp)
 			.field("width", &self.width)
 			.field("height", &self.height)
-			.field("fourcc", &self.descriptor.fourcc)
+			.field("format", &crate::dmabuf::Format::Nv12)
 			.finish()
 	}
 }
@@ -522,7 +545,7 @@ impl std::fmt::Debug for Frame {
 /// ```no_run
 /// use kodecs_vaapi::decode::{Config, Decoder};
 ///
-/// # fn main() -> anyhow::Result<()> {
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// # let access_units: Vec<Vec<u8>> = Vec::new();
 /// let mut decoder = Decoder::new(Config::new())?;
 /// let mut pixels = Vec::new();
@@ -586,19 +609,17 @@ impl Decoder {
 	/// early enough for a caller to fall back to another decoder when libva is
 	/// missing, the node cannot be opened, or the driver does not decode the
 	/// codec. A named node is never swapped for another.
-	pub fn new(config: Config) -> anyhow::Result<Self> {
-		crate::check_depth(config.queue_depth)?;
+	pub fn new(config: Config) -> Result<Self, Error> {
+		crate::check_depth(config.queue_depth).map_err(Error::Limit)?;
 		let codec = config.codec;
 		check_codec(codec)?;
 		let (device, display) = match config.device {
 			Some(device) => {
-				let display =
-					Display::open_drm_display(&device).map_err(|e| anyhow!("open DRM display {device:?}: {e:?}"))?;
+				let display = Display::open_drm_display(&device).map_err(|e| Error::Open(device.clone(), e))?;
 				probe(&display, codec, None)?;
 				(device, display)
 			}
-			None => crate::display::open_first(|display| probe(display, codec, None))
-				.map_err(|e| e.context(format!("find a render node that decodes {codec:?}")))?,
+			None => crate::display::open_first(|display| probe(display, codec, None)).map_err(Error::NoDevice)?,
 		};
 
 		tracing::info!("opened VA-API {codec:?} decoder on {device:?}");
@@ -612,11 +633,11 @@ impl Decoder {
 	}
 
 	/// Decodes `codec` on `display`, whose driver [`probe`] has passed.
-	pub(crate) fn from_display(display: Display, codec: Codec) -> anyhow::Result<Self> {
+	pub(crate) fn from_display(display: Display, codec: Codec) -> Result<Self, Error> {
 		let inner = match codec {
 			Codec::H264 => Inner::H264(H264::new(display)),
 			Codec::H265 => Inner::H265(h265::Decoder::new(display)),
-			Codec::Av1 => bail!("AV1 decoding is not supported"),
+			Codec::Av1 => return Err(Error::Unsupported("AV1 decoding is not supported".into())),
 		};
 		Ok(Self { inner })
 	}
@@ -645,13 +666,13 @@ impl Decoder {
 	pub fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), DecodeError> {
 		self.check_health()?;
 		if self.is_full() {
-			return Err(DecodeError::stream(anyhow!(DecodeErrorKind::QueueFull)));
+			return Err(DecodeError::stream(Error::QueueFull));
 		}
 		if !access_unit.is_empty() && !access_unit.windows(3).any(|window| window == [0, 0, 1]) {
-			return Err(DecodeError::stream(anyhow!(
+			return Err(DecodeError::stream(Error::Malformed(format!(
 				"access unit of {} bytes holds no Annex-B start code; length-prefixed input has to be converted first",
 				access_unit.len()
-			)));
+			))));
 		}
 		let submitted = match &mut self.inner {
 			Inner::H264(decoder) => decoder.submit(access_unit, timestamp),
@@ -676,7 +697,6 @@ impl Decoder {
 		handle
 			.sync()
 			.and_then(|()| read_back(handle.surface.get(), visible, &handle.sequence.staging, out))
-			.with_context(|| format!("download the picture at timestamp {}", handle.timestamp))
 			.map_err(DecodeError::output)?;
 		Ok(Some(Decoded {
 			timestamp: handle.timestamp,
@@ -696,7 +716,7 @@ impl Decoder {
 		match handle.surface.get().ready() {
 			Ok(false) => Ok(None),
 			Ok(true) => self.receive(out),
-			Err(error) => Err(DecodeError::output(anyhow!(error).context("query decoded surface"))),
+			Err(error) => Err(DecodeError::output(error.into())),
 		}
 	}
 
@@ -717,12 +737,7 @@ impl Decoder {
 			(handle.width, handle.height),
 			Arc::clone(&handle.sequence.staging),
 		)
-		.map_err(|error| {
-			DecodeError::new(
-				DecodeErrorKind::Surface,
-				anyhow!(error).context("export decoded picture"),
-			)
-		})?;
+		.map_err(|error| DecodeError::output(error.into()))?;
 		self.ready().remove(0);
 		Ok(Some(frame))
 	}
@@ -810,7 +825,7 @@ impl H264 {
 	}
 
 	/// Decodes one access unit into the ready queue.
-	fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> anyhow::Result<()> {
+	fn submit(&mut self, access_unit: &[u8], timestamp: u64) -> Result<(), Error> {
 		let mut stream = access_unit;
 		let Some(first) = self.next_slice(&mut stream)? else {
 			return Ok(());
@@ -819,14 +834,14 @@ impl H264 {
 			if first.nal.type_ == NaluType::SliceIdr {
 				self.abandon_idr(first.header.marking.as_ref());
 			}
-			bail!("H.264 picture is missing its first slice");
+			return Err(Error::Malformed("H.264 picture is missing its first slice".into()));
 		}
 		let sps = &first.sps;
 		let new_sps = self.active.as_ref().is_none_or(|active| !Arc::ptr_eq(active, sps));
 		let admitted = h264_format(sps).and_then(|format| {
 			if new_sps {
 				check_scope(sps)?;
-				let effective = sps.effective_level().map_err(|error| anyhow!(error))?;
+				let effective = sps.effective_level()?;
 				self.bounds.check_h264(format.coded, effective)?;
 			}
 			Ok(format)
@@ -863,7 +878,7 @@ impl H264 {
 				SliceType::B => "B slice has no real reference picture",
 				_ => "inter picture cannot join without a reference",
 			};
-			return Err(anyhow!(DecodeErrorKind::MissingReference).context(reason));
+			return Err(Error::MissingReference(reason.into()));
 		}
 
 		// A completed gap stands on its own, even if it evicted the last real
@@ -906,7 +921,7 @@ impl H264 {
 
 	/// Keep DPB metadata and handles, never a copy of the surfaces. Output only
 	/// appends during submit. Parameter sets received by the parser stay received.
-	fn try_update(&mut self, update: impl FnOnce(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<()> {
+	fn try_update(&mut self, update: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
 		let dpb = self.dpb.clone();
 		let ready = self.ready.len();
 		let sequence = self.sequence.clone();
@@ -938,22 +953,24 @@ impl H264 {
 		Ok(())
 	}
 
-	fn decode_picture(&mut self, first: &Slice, mut stream: &[u8], timestamp: u64) -> anyhow::Result<()> {
+	fn decode_picture(&mut self, first: &Slice, mut stream: &[u8], timestamp: u64) -> Result<(), Error> {
 		let mut picture = self.begin_picture(first, timestamp)?;
 		self.decode_slice(&mut picture, first)?;
 		while let Some(slice) = self.next_slice(&mut stream)? {
 			if slice.header.first_mb_in_slice == 0 {
-				return Err(anyhow!(DecodeErrorKind::Limit).context("access unit starts a second H.264 picture"));
+				return Err(Error::Limit("access unit starts a second H.264 picture".into()));
 			}
 			if !first.same_picture(&slice) {
-				bail!("H.264 continuation slice belongs to a different picture");
+				return Err(Error::Malformed(
+					"H.264 continuation slice belongs to a different picture".into(),
+				));
 			}
 			self.decode_slice(&mut picture, &slice)?;
 		}
 		self.finish_picture(picture)
 	}
 
-	fn next_slice<'a>(&mut self, stream: &mut &'a [u8]) -> anyhow::Result<Option<Slice<'a>>> {
+	fn next_slice<'a>(&mut self, stream: &mut &'a [u8]) -> Result<Option<Slice<'a>>, Error> {
 		loop {
 			let Some((nalu, raw_bytes)) = next_nalu(stream, self.parser.max_nal_bytes())? else {
 				return Ok(None);
@@ -972,7 +989,7 @@ impl H264 {
 					if nal.type_ == NaluType::SliceIdr {
 						self.abandon_idr(None);
 					}
-					return Err(anyhow!(e).context(format!("parse a {:?} NAL unit", nal.type_)));
+					return Err(Error::AvcSyntax(format!("parse a {:?} NAL unit", nal.type_), e));
 				}
 			};
 			let (header, sps, pps, raw) = match unit {
@@ -988,15 +1005,18 @@ impl H264 {
 				}
 			};
 			if nal.type_ == NaluType::SliceDpa {
-				return Err(anyhow!(DecodeErrorKind::Unsupported)
-					.context("H.264 data partitioning is outside what VA-API decodes"));
+				return Err(Error::Unsupported(
+					"H.264 data partitioning is outside what VA-API decodes".into(),
+				));
 			}
 			if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
 				if nal.type_ == NaluType::SliceIdr {
 					self.abandon_idr(header.marking.as_ref());
 				}
-				return Err(anyhow!(DecodeErrorKind::Unsupported)
-					.context(format!("H.264 {:?} slice: {SCOPE}", header.slice_type)));
+				return Err(Error::Unsupported(format!(
+					"H.264 {:?} slice: {SCOPE}",
+					header.slice_type
+				)));
 			}
 			// A decoder may discard redundant pictures when the primary one decodes (7.4.3).
 			if header.redundant_pic_cnt > 0 {
@@ -1058,7 +1078,7 @@ impl H264 {
 
 	/// Applies `sps` to the DPB limits, rebuilding the VA config, context, and
 	/// surface pool if it changes anything they depend on.
-	fn apply_sps(&mut self, sps: &Sps) -> anyhow::Result<()> {
+	fn apply_sps(&mut self, sps: &Sps) -> Result<(), Error> {
 		let format = h264_format(sps)?;
 		let limits = dpb::Limits::new(sps)?;
 		if self.sequence.as_ref().map(|sequence| &sequence.format) != Some(&format) {
@@ -1078,7 +1098,7 @@ impl H264 {
 
 	/// Starts a picture: computes its order count, and hands the driver the
 	/// picture parameters.
-	fn begin_picture(&mut self, slice: &Slice, timestamp: u64) -> anyhow::Result<CurrentPicture> {
+	fn begin_picture(&mut self, slice: &Slice, timestamp: u64) -> Result<CurrentPicture, Error> {
 		let (sps, pps) = (&*slice.sps, &*slice.pps);
 		let (pic, poc_update) = self.init_current_pic(slice, sps)?;
 		// What that or a gap before it discarded may have failed to sync.
@@ -1114,27 +1134,24 @@ impl H264 {
 
 	/// Hands the driver one slice: its parameters, its reference lists, and the
 	/// slice NAL itself.
-	fn decode_slice(&self, current: &mut CurrentPicture, slice: &Slice) -> anyhow::Result<()> {
+	fn decode_slice(&self, current: &mut CurrentPicture, slice: &Slice) -> Result<(), Error> {
 		// A VA slice parameter carries both of these in 16 bits, so refuse what
 		// would otherwise be truncated into a plausible wrong offset. Only a
 		// picture past 65536 macroblocks, which is beyond 8K, gets close.
 		if slice.header.first_mb_in_slice > u32::from(u16::MAX) {
-			return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
+			return Err(Error::Limit(format!(
 				"slice starts at macroblock {}, past what a VA slice parameter addresses",
 				slice.header.first_mb_in_slice
 			)));
 		}
 		if slice.header.header_bit_size > usize::from(u16::MAX) {
-			return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
+			return Err(Error::Limit(format!(
 				"slice header is {} bits long, past what a VA slice parameter addresses",
 				slice.header.header_bit_size
 			)));
 		}
 
-		let lists = self
-			.dpb
-			.lists(&slice.header, current.pic.poc())
-			.context("build the reference picture lists")?;
+		let lists = self.dpb.lists(&slice.header, current.pic.poc())?;
 		for held in lists.iter().flatten().flatten().filter_map(|frame| frame.handle) {
 			held.target.check_reference()?;
 		}
@@ -1142,11 +1159,12 @@ impl H264 {
 		let real = |list: &dpb::List<'_, Held>| list.iter().flatten().any(|frame| frame.handle.is_some());
 		match slice.header.slice_type {
 			SliceType::P if !real(list0) => {
-				return Err(anyhow!(DecodeErrorKind::MissingReference).context("P slice has no real reference picture"))
+				return Err(Error::MissingReference("P slice has no real reference picture".into()))
 			}
 			SliceType::B if !real(list0) || !real(list1) => {
-				return Err(anyhow!(DecodeErrorKind::MissingReference)
-					.context("B slice has no real reference picture in both lists"))
+				return Err(Error::MissingReference(
+					"B slice has no real reference picture in both lists".into(),
+				))
 			}
 			_ => {}
 		}
@@ -1164,7 +1182,7 @@ impl H264 {
 	/// specification calls for once a picture is decoded.
 	///
 	/// Both run on a copy of the DPB first, so the driver never sees a picture they refuse.
-	fn finish_picture(&mut self, current: CurrentPicture) -> anyhow::Result<()> {
+	fn finish_picture(&mut self, current: CurrentPicture) -> Result<(), Error> {
 		let CurrentPicture {
 			mut pic,
 			poc_update,
@@ -1177,7 +1195,7 @@ impl H264 {
 		let mut mark = Mark::Unused;
 		if pic.reference {
 			let marking = pic.marking.take().unwrap_or(Marking::Sliding);
-			mark = dpb.mark(pic.frame_num, &marking).context("mark the references")?;
+			mark = dpb.mark(pic.frame_num, &marking)?;
 			if matches!(marking, Marking::Adaptive(ops) if ops.contains(&Mmco::ForgetAll)) {
 				// C.4.5.3 clause 3: a picture with memory_management_control_operation
 				// equal to 5 empties the DPB.
@@ -1198,8 +1216,7 @@ impl H264 {
 		};
 		// The marking left no room for it among the references.
 		dpb.store(stored, Some(held), &mut output)
-			.context(DecodeErrorKind::Limit)
-			.context("store picture in DPB")?;
+			.map_err(|e| Error::Limit(format!("store picture in DPB: {e}")))?;
 		if dpb.shortfall() > self.dpb.shortfall() {
 			tracing::warn!(
 				poc = pic.poc(),
@@ -1213,7 +1230,7 @@ impl H264 {
 				self.rebuild_context(handle)?;
 				self.rebuilt_context = true;
 			}
-			return Err(error.into_anyhow());
+			return Err(error.into_error());
 		}
 
 		self.dpb = dpb;
@@ -1231,7 +1248,7 @@ impl H264 {
 	///
 	/// The snapshot [`Self::try_update`] restores needs no sync of its own: every picture the
 	/// transaction evicted was due for output, so it is in the ready queue or already received.
-	fn rebuild_context(&mut self, failed: Handle) -> anyhow::Result<()> {
+	fn rebuild_context(&mut self, failed: Handle) -> Result<(), Error> {
 		let handles: Vec<_> = self
 			.ready
 			.iter()
@@ -1248,13 +1265,16 @@ impl H264 {
 				// error. It is failed for references, but no longer owns DMA.
 			}
 		}
-		let sequence = self.sequence.as_ref().context("missing decode sequence")?;
+		let sequence = self
+			.sequence
+			.as_ref()
+			.ok_or_else(|| Error::Malformed("missing decode sequence".into()))?;
 		self.sequence = Some(sequence.rebuild(&self.display, self.bounds.depth)?);
 		Ok(())
 	}
 
 	/// Builds the picture for `slice`, emptying the DPB for an IDR.
-	fn init_current_pic(&mut self, slice: &Slice, sps: &Sps) -> anyhow::Result<(Coded, PocUpdate)> {
+	fn init_current_pic(&mut self, slice: &Slice, sps: &Sps) -> Result<(Coded, PocUpdate), Error> {
 		if slice.nal.type_ == NaluType::SliceIdr {
 			// C.4.5.3 clause 2: an IDR bumps the whole DPB, unless
 			// no_output_of_prior_pics_flag says to discard it instead (C.4.4).
@@ -1266,10 +1286,7 @@ impl H264 {
 			self.poc_tracker.reset();
 			self.prev_ref_frame_num = 0;
 		}
-		let (poc, update) = self
-			.poc_tracker
-			.derive(slice.nal, &slice.header, sps)
-			.context("picture order count overflows")?;
+		let (poc, update) = self.poc_tracker.derive(slice.nal, &slice.header, sps)?;
 		let pic = Coded {
 			frame_num: slice.header.frame_num,
 			reference: slice.nal.ref_idc != 0,
@@ -1284,13 +1301,13 @@ impl H264 {
 
 	/// 8.2.5.2: invents the pictures for the frame numbers a lossy stream skipped,
 	/// so reference marking keeps working.
-	fn handle_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) -> anyhow::Result<()> {
+	fn handle_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) -> Result<(), Error> {
 		if self.dpb.is_empty() {
 			return Ok(());
 		}
 
 		if !sps.gaps_in_frame_num_allowed {
-			return Err(anyhow!(DecodeErrorKind::MissingReference).context(format!(
+			return Err(Error::MissingReference(format!(
 				"invalid frame_num {frame_num}: assuming unintentional loss of pictures"
 			)));
 		}
@@ -1299,9 +1316,7 @@ impl H264 {
 		let (inferred, tracker) = gap_pictures(&self.poc_tracker, self.prev_ref_frame_num, frame_num, sps)?;
 		let mut out = Vec::new();
 		for (frame_num, poc) in inferred {
-			self.dpb
-				.infer(frame_num, poc, &mut out)
-				.context("store non-existing picture in DPB")?;
+			self.dpb.infer(frame_num, poc, &mut out)?;
 		}
 		self.output(out);
 		// The invented pictures are references, the last numbered just below this one (7.4.3). A
@@ -1403,7 +1418,7 @@ struct Target {
 }
 
 impl Target {
-	fn sync(&self) -> anyhow::Result<()> {
+	fn sync(&self) -> Result<(), Error> {
 		if let Some(references) = self.pending.take() {
 			match self.surface.get().sync_checked() {
 				Ok(()) => {}
@@ -1418,7 +1433,7 @@ impl Target {
 			}
 		}
 		if let Some(status) = self.failed.get() {
-			return Err(anyhow!(status).context("sync decoded picture"));
+			return Err(Error::Driver(status));
 		}
 		Ok(())
 	}
@@ -1433,11 +1448,9 @@ impl Target {
 		std::mem::forget(Rc::clone(&self.sequence));
 	}
 
-	fn check_reference(&self) -> anyhow::Result<()> {
+	fn check_reference(&self) -> Result<(), Error> {
 		if let Some(status) = self.failed.get() {
-			return Err(anyhow!(status)
-				.context(format!("reference at timestamp {} failed to decode", self.timestamp))
-				.context(DecodeErrorKind::MissingReference));
+			return Err(Error::FailedReference(self.timestamp, status));
 		}
 		Ok(())
 	}
@@ -1480,12 +1493,10 @@ enum Fault {
 
 impl Health {
 	/// Fails a poisoned session with the driver error behind it.
-	fn check(&self) -> anyhow::Result<()> {
+	fn check(&self) -> Result<(), Error> {
 		match self.0.get() {
 			None => Ok(()),
-			Some(Fault::Closed(status) | Fault::Ambiguous(status)) => {
-				Err(driver_error(anyhow!(status), status).context("decoder session is poisoned"))
-			}
+			Some(Fault::Closed(status) | Fault::Ambiguous(status)) => Err(Error::Poisoned(status)),
 		}
 	}
 
@@ -1494,28 +1505,29 @@ impl Health {
 	}
 }
 
-/// Marks `error` as the driver's fault, whatever a stream error of the same `status` would mean.
-fn driver_error(error: anyhow::Error, status: VaError) -> anyhow::Error {
-	error.context(DecodeErrorKind::Driver(status))
-}
-
 /// What [`check_scope`] admits.
 const SCOPE: &str = "only progressive 8-bit 4:2:0 up to High profile, within its level, decodes";
 
 /// Refuses a sequence outside the decoder's scope, which the parser takes for other uses.
-fn check_scope(sps: &Sps) -> anyhow::Result<()> {
-	sps.check_decoder_scope()
-		.with_context(|| format!("H.264 SPS {}: unsupported or invalid syntax ({SCOPE})", sps.id))
+fn check_scope(sps: &Sps) -> Result<(), Error> {
+	sps.check_decoder_scope().map_err(|e| {
+		Error::AvcSyntax(
+			format!("H.264 SPS {}: unsupported or invalid syntax ({SCOPE})", sps.id),
+			e,
+		)
+	})
 }
 
 /// Returns what an H.264 sequence's VA state is built for.
 ///
 /// The submit path checks the SPS scope before admitting the sequence. This
 /// also rejects a crop that leaves nothing visible.
-fn h264_format(sps: &Sps) -> anyhow::Result<Format> {
+fn h264_format(sps: &Sps) -> Result<Format, Error> {
 	let (right, bottom) = match sps.crop {
 		Some(crop) if crop.left != 0 || crop.top != 0 => {
-			return Err(anyhow!(DecodeErrorKind::Unsupported).context("left and top H.264 cropping is not supported"))
+			return Err(Error::Unsupported(
+				"left and top H.264 cropping is not supported".into(),
+			))
 		}
 		Some(crop) => (crop.right, crop.bottom),
 		None => (0, 0),
@@ -1556,7 +1568,7 @@ struct Sequence {
 
 impl Sequence {
 	#[cfg(test)]
-	fn new(display: &Display, format: Format, depth: NonZeroUsize) -> anyhow::Result<Rc<Self>> {
+	fn new(display: &Display, format: Format, depth: NonZeroUsize) -> Result<Rc<Self>, Error> {
 		Self::new_with_health(display, format, depth, Rc::default())
 	}
 
@@ -1565,14 +1577,12 @@ impl Sequence {
 		format: Format,
 		depth: NonZeroUsize,
 		health: Rc<Health>,
-	) -> anyhow::Result<Rc<Self>> {
+	) -> Result<Rc<Self>, Error> {
 		let attrs = vec![VAConfigAttrib {
 			type_: VAConfigAttribType::VAConfigAttribRTFormat,
 			value: VA_RT_FORMAT_YUV420,
 		}];
-		let config = display
-			.create_config(attrs, format.profile, VAEntrypoint::VAEntrypointVLD)
-			.context("create VA config")?;
+		let config = display.create_config(attrs, format.profile, VAEntrypoint::VAEntrypointVLD)?;
 		let mut limits = [
 			VAConfigAttrib {
 				type_: VAConfigAttribType::VAConfigAttribMaxPictureWidth,
@@ -1598,20 +1608,18 @@ impl Sequence {
 		}
 		let (coded_width, coded_height) = format.coded;
 		if limits[0].value != crate::VA_ATTRIB_NOT_SUPPORTED && coded_width > limits[0].value {
-			return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
+			return Err(Error::Limit(format!(
 				"coded picture width {coded_width} exceeds VA limit {}",
 				limits[0].value
 			)));
 		}
 		if limits[1].value != crate::VA_ATTRIB_NOT_SUPPORTED && coded_height > limits[1].value {
-			return Err(anyhow!(DecodeErrorKind::Limit).context(format!(
+			return Err(Error::Limit(format!(
 				"coded picture height {coded_height} exceeds VA limit {}",
 				limits[1].value
 			)));
 		}
-		let context = display
-			.create_context::<()>(&config, coded_width, coded_height, None, true)
-			.context("create VA context")?;
+		let context = display.create_context::<()>(&config, coded_width, coded_height, None, true)?;
 
 		let (width, height) = format.visible;
 		tracing::info!(
@@ -1646,20 +1654,20 @@ impl Sequence {
 	///
 	/// The caller has synced every picture that can outlive the context, so a failure closes the
 	/// session without leaking anything.
-	fn rebuild(&self, display: &Display, depth: NonZeroUsize) -> anyhow::Result<Rc<Self>> {
+	fn rebuild(&self, display: &Display, depth: NonZeroUsize) -> Result<Rc<Self>, Error> {
 		self.context.destroy();
 		Self::new_with_health(display, self.format.clone(), depth, Rc::clone(&self.health)).map_err(|error| {
-			let status = error
-				.downcast_ref()
-				.copied()
-				.unwrap_or(VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED));
+			let status = match error {
+				Error::Driver(status) => status,
+				_ => VaError::status(bindings::VA_STATUS_ERROR_OPERATION_FAILED),
+			};
 			self.health.0.set(Some(Fault::Closed(status)));
-			driver_error(error, status).context("rebuild VA decode context")
+			Error::Poisoned(status)
 		})
 	}
 
 	/// Returns a surface to decode a picture coded at `timestamp` into.
-	fn handle(self: &Rc<Self>, timestamp: u64) -> anyhow::Result<Handle> {
+	fn handle(self: &Rc<Self>, timestamp: u64) -> Result<Handle, Error> {
 		let (width, height) = self.format.visible;
 		Ok(Rc::new(Target {
 			sequence: Rc::clone(self),
@@ -1677,8 +1685,8 @@ impl Sequence {
 /// reference reads. Pin every named surface until the target itself completes.
 #[derive(Debug)]
 pub(super) enum RunError {
-	Before(anyhow::Error),
-	Mid(anyhow::Error),
+	Before(Error),
+	Mid(Error),
 }
 
 impl RunError {
@@ -1686,7 +1694,7 @@ impl RunError {
 		matches!(self, Self::Mid(_))
 	}
 
-	fn into_anyhow(self) -> anyhow::Error {
+	fn into_error(self) -> Error {
 		match self {
 			Self::Before(error) | Self::Mid(error) => error,
 		}
@@ -1710,14 +1718,14 @@ fn run<'a>(
 	let pinned = references.map(|handle| Arc::clone(&handle.surface)).collect();
 	let picture = picture
 		.begin::<()>()
-		.map_err(|error| RunError::Before(anyhow!(error).context("picture begin")))?;
+		.map_err(|e| RunError::Before(Error::Picture("picture begin", e)))?;
 	// A failure from here on may leave the driver at work on it too.
 	picture.as_ref().pending.set(Some(pinned));
 	picture
 		.render()
-		.map_err(|error| RunError::Mid(anyhow!(error).context("picture render")))?
+		.map_err(|e| RunError::Mid(Error::Picture("picture render", e)))?
 		.end()
-		.map_err(|error| RunError::Mid(anyhow!(error).context("picture end")))?;
+		.map_err(|e| RunError::Mid(Error::Picture("picture end", e)))?;
 	Ok(())
 }
 
@@ -1767,7 +1775,7 @@ fn read_back(
 	visible: (u32, u32),
 	staging: &Mutex<Readback>,
 	out: &mut Vec<u8>,
-) -> anyhow::Result<()> {
+) -> Result<(), Error> {
 	// Safe because only the pool can make this surface writable again.
 	match unsafe { Image::derive_from(surface, visible) } {
 		Ok(image) if image.image().format.fourcc == VA_FOURCC_NV12 => {
@@ -1776,7 +1784,7 @@ fn read_back(
 		Ok(_) => tracing::debug!("derived image is not NV12, copying instead"),
 		Err(e) => tracing::debug!("vaDeriveImage unavailable ({e:?}), copying instead"),
 	}
-	let mut staging = staging.lock().map_err(|_| anyhow!("readback lock poisoned"))?;
+	let mut staging = staging.lock().map_err(|_| Error::Surface("readback lock poisoned"))?;
 	let image = match staging.image.take() {
 		Some(image) => Image::get(surface, image, surface.size(), visible),
 		None => {
@@ -1788,31 +1796,29 @@ fn read_back(
 						.query_image_formats()?
 						.into_iter()
 						.find(|format| format.fourcc == VA_FOURCC_NV12)
-						.context("driver has no NV12 image format")?;
+						.ok_or(Error::Surface("driver has no NV12 image format"))?;
 					staging.format = Some(format);
 					format
 				}
 			};
 			Image::create_from(surface, format, surface.size(), visible)
 		}
-	}
-	.context("vaGetImage into an NV12 image")?;
+	}?;
 	pack_nv12(&image, visible, out)?;
 	staging.image = Some(image.recycle()?);
 	Ok(())
 }
 
-fn pack_nv12(image: &Image<'_>, (width, height): (u32, u32), out: &mut Vec<u8>) -> anyhow::Result<()> {
-	anyhow::ensure!(
-		width != 0 && height != 0 && width.is_multiple_of(2) && height.is_multiple_of(2),
-		"NV12 dimensions need nonzero even 4:2:0 dimensions, got {width}x{height}"
-	);
+fn pack_nv12(image: &Image<'_>, (width, height): (u32, u32), out: &mut Vec<u8>) -> Result<(), Error> {
+	if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+		return Err(Error::Surface("NV12 dimensions must be nonzero and even"));
+	}
 	let va_image = image.image();
 	let (width, height) = (width as usize, height as usize);
 	let total = height
 		.checked_add(height / 2)
 		.and_then(|rows| width.checked_mul(rows))
-		.context("NV12 dimensions overflow")?;
+		.ok_or(Error::Surface("NV12 dimensions overflow"))?;
 	out.clear();
 	out.try_reserve(total)?;
 	for (plane, rows) in [height, height / 2].into_iter().enumerate() {
@@ -1836,13 +1842,14 @@ fn copy_plane(
 	pitch: usize,
 	width: usize,
 	rows: usize,
-) -> anyhow::Result<()> {
-	crate::image::validate_strided_plane(src.len(), offset, pitch, width, rows)?;
+) -> Result<(), Error> {
+	crate::image::validate_strided_plane(src.len(), offset, pitch, width, rows)
+		.map_err(|_| Error::Surface("NV12 plane exceeds the mapped image"))?;
 	if rows
 		.checked_mul(width)
 		.is_none_or(|len| len > dst.capacity() - dst.len())
 	{
-		bail!("VA image plane (offset {offset}, pitch {pitch}) does not hold {rows} rows of {width} bytes");
+		return Err(Error::Surface("NV12 destination is too small"));
 	}
 
 	for row in 0..rows {
@@ -1870,7 +1877,7 @@ fn copy_plane(
 /// one for a Constrained Baseline, Main, or High profile (H.264) or for the Main
 /// profile (H.265). Fails for a profile [`Decoder`] does not decode on any driver, and
 /// when the driver cannot be asked.
-pub fn probe(display: &Display, codec: Codec, profile: Option<u8>) -> anyhow::Result<()> {
+pub fn probe(display: &Display, codec: Codec, profile: Option<u8>) -> Result<(), Error> {
 	check_codec(codec)?;
 	let accepted = match (codec, profile) {
 		(Codec::H264, None) => vec![
@@ -1879,44 +1886,48 @@ pub fn probe(display: &Display, codec: Codec, profile: Option<u8>) -> anyhow::Re
 			VAProfile::VAProfileH264High,
 		],
 		(Codec::H264, Some(idc)) => match Profile::new(idc) {
-			profile @ (Profile::High10 | Profile::High422P) => bail!("{profile:?} allows more than 8-bit 4:2:0"),
+			profile @ (Profile::High10 | Profile::High422P) => {
+				return Err(Error::Unsupported(format!("{profile:?} allows more than 8-bit 4:2:0")))
+			}
 			profile => vec![va_profile(profile)?],
 		},
 		// Main and Main Still Picture, which are 8-bit 4:2:0 alone.
 		(Codec::H265, None | Some(1 | 3)) => vec![VAProfile::VAProfileHEVCMain],
-		(Codec::H265, Some(idc)) => bail!("unsupported H.265 general_profile_idc {idc}"),
+		(Codec::H265, Some(idc)) => {
+			return Err(Error::Unsupported(format!(
+				"unsupported H.265 general_profile_idc {idc}"
+			)))
+		}
 		(Codec::Av1, _) => vec![],
 	};
-	let profiles = display
-		.query_config_profiles()
-		.map_err(|e| anyhow!("query VA profiles: {e:?}"))?;
+	let profiles = display.query_config_profiles()?;
 
-	let supported = profiles
-		.into_iter()
-		.filter(|profile| accepted.contains(profile))
-		.any(|profile| {
-			display
-				.query_config_entrypoints(profile)
-				.is_ok_and(|entrypoints| entrypoints.contains(&VAEntrypoint::VAEntrypointVLD))
-		});
-
-	if !supported {
-		match profile {
-			Some(profile) => bail!("driver exposes no {codec:?} decode entrypoint for profile {profile}"),
-			None => bail!("driver exposes no {codec:?} decode entrypoint"),
+	let mut failure = None;
+	for candidate in profiles.into_iter().filter(|profile| accepted.contains(profile)) {
+		match display.query_config_entrypoints(candidate) {
+			Ok(entries) if entries.contains(&VAEntrypoint::VAEntrypointVLD) => return Ok(()),
+			Ok(_) => {}
+			Err(e) => failure = Some(e),
 		}
 	}
-
-	Ok(())
+	if let Some(error) = failure {
+		return Err(Error::Driver(error));
+	}
+	Err(Error::Unsupported(match profile {
+		Some(profile) => format!("driver exposes no {codec:?} decode entrypoint for profile {profile}"),
+		None => format!("driver exposes no {codec:?} decode entrypoint"),
+	}))
 }
 
-fn check_codec(codec: Codec) -> anyhow::Result<()> {
-	anyhow::ensure!(codec != Codec::Av1, "AV1 decoding is not supported");
+fn check_codec(codec: Codec) -> Result<(), Error> {
+	if codec == Codec::Av1 {
+		return Err(Error::Unsupported("AV1 decoding is not supported".into()));
+	}
 	Ok(())
 }
 
 /// Maps the SPS profile onto the VA profile to open the config with.
-fn va_profile(profile: Profile) -> anyhow::Result<VAProfile::Type> {
+fn va_profile(profile: Profile) -> Result<VAProfile::Type, Error> {
 	Ok(match profile {
 		// VA-API has no plain Baseline profile, and the picture parameter buffer
 		// has no way to describe the FMO and ASO tools that are all that separate
@@ -1928,9 +1939,7 @@ fn va_profile(profile: Profile) -> anyhow::Result<VAProfile::Type> {
 		// `check_scope` refuses other bit depths and chroma formats, so a High10 or
 		// High422 SPS only reaches here when its samples are 8-bit 4:2:0.
 		Profile::High | Profile::High10 | Profile::High422P => VAProfile::VAProfileH264High,
-		other => {
-			return Err(anyhow!(DecodeErrorKind::Unsupported).context(format!("unsupported H.264 profile {other:?}")))
-		}
+		other => return Err(Error::Unsupported(format!("unsupported H.264 profile {other:?}"))),
 	})
 }
 
@@ -1945,14 +1954,14 @@ fn gap_pictures(
 	prev_ref_frame_num: u32,
 	frame_num: u32,
 	sps: &Sps,
-) -> anyhow::Result<(Vec<(u32, i32)>, PocTracker)> {
+) -> Result<(Vec<(u32, i32)>, PocTracker), Error> {
 	let modulus = max_frame_num(sps);
 	let infer = |frame_num| {
 		let offset = previous.frame_num_offset(modulus, frame_num)?;
 		let poc = PocTracker::inferred(&sps.pic_order_cnt, offset, frame_num)?;
 		Ok((frame_num, poc))
 	};
-	let overflow = |error: kodecs_h264::Error| anyhow!(error).context("picture order count overflows");
+	let overflow = |source| Error::AvcSyntax("picture order count overflows".into(), source);
 	let first = (prev_ref_frame_num + 1) % modulus;
 	let missing = (frame_num + modulus - first) % modulus;
 	for step in gap_extremes(&sps.pic_order_cnt, missing) {
@@ -2275,14 +2284,14 @@ fn build_slice_param(
 /// Takes the next non-empty Annex B unit, with what it took in the stream less its start code:
 /// leading zeros, the unit, and padding. Unlike `Nalu::next`, a header that breaks the spec is an
 /// error rather than skipped, since it may have been a replacement parameter set.
-fn next_nalu<'a>(stream: &mut &'a [u8], max_bytes: usize) -> anyhow::Result<Option<(Nalu<'a>, usize)>> {
+fn next_nalu<'a>(stream: &mut &'a [u8], max_bytes: usize) -> Result<Option<(Nalu<'a>, usize)>, Error> {
 	loop {
 		let before = stream.len();
-		let Some(raw) = split_annex_b(stream, max_bytes).context("frame a NAL unit")? else {
+		let Some(raw) = split_annex_b(stream, max_bytes)? else {
 			return Ok(None);
 		};
 		if !raw.is_empty() {
-			let nalu = Nalu::new(raw, max_bytes).context("parse a NAL unit header")?;
+			let nalu = Nalu::new(raw, max_bytes)?;
 			return Ok(Some((nalu, before - stream.len() - 3)));
 		}
 	}

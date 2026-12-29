@@ -1,5 +1,82 @@
 # Migrating kodecs-vaapi
 
+## 0.10 to 0.11
+
+The libva bindings are private. The crate no longer depends on `anyhow`.
+The bitstreams, queue depths and default latency stay the same.
+
+### Devices and errors
+
+Keep `DrmDeviceIterator`, `Display::open_drm_display`, `Display::open`,
+`Display::ptr_eq` and `Display::query_vendor_string`. Replace raw profile,
+entrypoint and image-format queries with `decode::probe(&display, codec, profile)`,
+`encode::probe(&display, codec)?.check(width, height)` and `vpp::probe(&display)`.
+Pass an open handle to `vpp::Processor::with_display` to use the same display.
+Named device failures retain `OpenDrmDisplayError` and its loader, OS or driver
+cause. Automatic selection reports the nodes it tried in `NoDevice`.
+
+Replace the root `Error` and `anyhow::Result` with the operation's error type.
+Use `?` to propagate errors into an application error.
+
+- Match `encode::Error::QueueFull` to receive before resubmitting. Match
+  `encode::Error::Refused(_)` to try `submit_nv12` for the same frame.
+  `vpp::Error::Refused(_)` covers both import and conversion refusals.
+  Other failures, including `Driver(VaError)`, give no reason to blacklist
+  a format or modifier. Recreate a poisoned session.
+- Decoder setup, probing and `ExportedFrame::download` return `decode::Error`.
+  For submission and receipt, keep matching `decode::DecodeError::kind`.
+  Use `DecodeErrorKind::Driver(status) if status.is_decoding_error()` for
+  a failed picture. This replaces comparing a raw VA status. A failed sync
+  loses the picture. `DecodeErrorKind::Surface` from `receive_exported`
+  leaves it queued for `receive(&mut pixels)` without resubmission.
+- `dmabuf::Error` describes an unknown DRM code or an invalid layout, crop,
+  plane count or size. Inspect `std::error::Error::source` for underlying
+  codec or driver failures.
+
+### DMA-BUF and video processing
+
+Use `dmabuf::Format::try_from(drm_code)` and `format.drm_format()` at DRM
+boundaries. `DmaBuf::format()` replaces `fourcc()`. Packed names follow byte
+order, so DRM XRGB8888 is `Format::Bgrx`. DRM YUV420 is `Format::I420`.
+
+Replace `Display::create_surfaces`, `UsageHint` and `ImageMut` with a tightly
+packed upload. Supply NV12 as Y then UV, I420 as Y then U then V, and BGRX
+as four bytes per pixel. The processor handles image offsets, pitches and
+synchronization. The exported descriptor owns its fd.
+
+```rust,no_run
+# fn upload(pixels: &[u8]) -> Result<(), kodecs_vaapi::vpp::Error> {
+use kodecs_vaapi::{dmabuf::Format, vpp::Processor};
+
+let processor = Processor::open()?;
+let frame = processor.upload(Format::Bgrx, (640, 480), pixels)?;
+let buffer = frame.into_dmabuf()?;
+assert_eq!(buffer.drm_format, Format::Bgrx.drm_format());
+# Ok(())
+# }
+```
+
+`Processor::import(buffer)` replaces `DmaBuf::import` and returns an opaque
+`vpp::Frame`. Wait for the producer fence first. Keep the producer lease
+until all reads complete. `processor.blit(&frame, format, size, input_color,
+output_color)` returns a new frame. Use `into_dmabuf()` for a single composed
+layer and set its color if known. For pooled NV12 and CPU download, use
+`processor.resize(&frame, size, input_color, output_color)` directly. It
+returns a `decode::ExportedFrame` with a caller-settable timestamp.
+
+For decoder or resize output, replace the raw PRIME layer arrays with
+`frame.layers()` and `layer.planes()`. Each plane has an `object_index` into
+`frame.objects()`, a byte `offset` and a byte `pitch`. Check the layer's
+`drm_format` and object count before importing a single-object layout.
+Use the visible `frame.width` and `frame.height` with the exported pitches.
+Keep the frame alive even after `object.try_clone_fd()` until the consumer
+finishes reading. A duplicate fd alone cannot prevent pool reuse.
+
+For zero-copy encode, keep passing an `Arc<DmaBuf>` to `submit_dmabuf`.
+Hold the producer lease through receipt of `Encoded::input`. At depth one,
+receive in the same call to preserve latency. `set_bitrate` still applies
+to the next submission.
+
 ## kodecs-vaapi 0.7 -> 0.8
 
 Both codecs now separate submission from output. Start with

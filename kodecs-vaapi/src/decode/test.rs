@@ -71,9 +71,8 @@ fn a_failed_access_unit_returns_the_pictures_due() {
 	assert_eq!(failed.kind, DecodeErrorKind::Malformed);
 	let alternate = format!("{failed:#}");
 	assert!(alternate.starts_with("decode the stream: "), "{alternate}");
-	let error = anyhow::Error::from(failed);
-	assert_eq!(format!("{error:#}"), alternate);
-	assert!(error.chain().any(|cause| cause.is::<kodecs_h265::ParseError>()));
+	assert!(alternate.contains("H.265"));
+	assert!(crate::testing::causes(&failed).any(|cause| cause.is::<kodecs_h265::ParseError>()));
 	assert_eq!(decoder.receive(&mut Vec::new()).unwrap().unwrap().timestamp, 0);
 	decoder.submit(&unit, 1).expect_err("bad SPS");
 	assert_eq!(decoder.receive_exported().unwrap().unwrap().timestamp, 1);
@@ -459,9 +458,7 @@ fn a_failed_download_loses_only_its_picture() {
 		} else {
 			decoder.receive(&mut out).unwrap_err()
 		};
-		assert!(
-			matches!(error.kind, DecodeErrorKind::Driver(status) if status.va_status() as u32 == crate::VA_STATUS_ERROR_DECODING_ERROR)
-		);
+		assert!(matches!(error.kind, DecodeErrorKind::Driver(status) if status.is_decoding_error()));
 		assert_eq!(decoder.receive(&mut out).unwrap().unwrap().timestamp, 2);
 		assert!(decoder.receive_exported().unwrap().is_none());
 	}
@@ -576,7 +573,10 @@ fn an_exported_frame_lends_its_layout() {
 		panic!("one composed layer");
 	};
 	assert_eq!(objects.len(), 1);
-	assert_eq!((layer.num_planes, layer.offset[1]), (2, 64 * 64));
+	assert_eq!(layer.drm_format, crate::dmabuf::Format::Nv12.drm_format());
+	assert_eq!(layer.planes().len(), 2);
+	let chroma = layer.planes().nth(1).unwrap();
+	assert_eq!((chroma.object_index, chroma.offset, chroma.pitch), (0, 64 * 64, 64));
 	objects[0].try_clone_fd().expect("duplicate the descriptor");
 }
 
@@ -771,4 +771,16 @@ fn async_readback_pools_the_copy_and_syncs_once() {
 	assert_eq!(mock.state().created_images, 1);
 	drop(export);
 	assert!(mock.state().terminated());
+}
+
+#[test]
+fn a_failed_entrypoint_query_is_a_driver_error() {
+	let (display, _mock) = crate::mock::Mock::open(crate::mock::State {
+		fail_entrypoints: true,
+		..Default::default()
+	});
+	assert!(matches!(
+		super::probe(&display, crate::Codec::H264, None),
+		Err(super::Error::Driver(_))
+	));
 }

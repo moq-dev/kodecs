@@ -17,9 +17,7 @@
 //! Intel's low-power encoder among them) gets each P picture as a generalized
 //! B picture: a B slice whose list 1 repeats list 0.
 
-use anyhow::{anyhow, bail};
-
-use super::{Config, Reference};
+use super::{Config, Error, Reference};
 use crate::{
 	bindings, Display, EncCodedBuffer, Picture, VAConfigAttrib, VAConfigAttribType, VAEncPackedHeaderType,
 	VAEntrypoint, VAProfile, VA_ATTRIB_NOT_SUPPORTED, VA_ENC_PACKED_HEADER_SEQUENCE, VA_ENC_PACKED_HEADER_SLICE,
@@ -96,7 +94,7 @@ impl Tools {
 	///
 	/// Fails when the driver cannot be asked, when it predicts from no
 	/// previous picture, and when it requires a tool this writer does not emit.
-	fn query(display: &Display, entrypoint: VAEntrypoint::Type) -> anyhow::Result<Self> {
+	fn query(display: &Display, entrypoint: VAEntrypoint::Type) -> Result<Self, Error> {
 		let mut attrs = [
 			VAConfigAttribType::VAConfigAttribEncHEVCFeatures,
 			VAConfigAttribType::VAConfigAttribEncHEVCBlockSizes,
@@ -104,9 +102,7 @@ impl Tools {
 			VAConfigAttribType::VAConfigAttribPredictionDirection,
 		]
 		.map(|type_| VAConfigAttrib { type_, value: 0 });
-		display
-			.get_config_attributes(PROFILE, entrypoint, &mut attrs)
-			.map_err(|e| anyhow!("query H.265 encode attributes: {e:?}"))?;
+		display.get_config_attributes(PROFILE, entrypoint, &mut attrs)?;
 		let reported = |index: usize| Some(attrs[index].value).filter(|&value| value != VA_ATTRIB_NOT_SUPPORTED);
 		let (features, blocks, references, direction) = (reported(0), reported(1), reported(2), reported(3));
 
@@ -144,7 +140,9 @@ impl Tools {
 				("a disabled deblocking filter", features.deblocking_filter_disable()),
 			] {
 				if offered == REQUIRED {
-					bail!("the driver requires {name}, which this encoder does not write");
+					return Err(Error::Unsupported(format!(
+						"the driver requires {name}, which this encoder does not write"
+					)));
 				}
 			}
 		}
@@ -153,7 +151,9 @@ impl Tools {
 			|| tools.log2_max_tb > tools.log2_ctb.min(5)
 			|| tools.log2_min_tb >= tools.log2_min_cb
 		{
-			bail!("the driver reports inconsistent H.265 block sizes: {tools:?}");
+			return Err(Error::Unsupported(format!(
+				"the driver reports inconsistent H.265 block sizes: {tools:?}"
+			)));
 		}
 
 		let (list0, list1) = match references {
@@ -161,7 +161,9 @@ impl Tools {
 			None => (1, 0),
 		};
 		if list0 == 0 {
-			bail!("the driver's H.265 encoder predicts from no reference picture");
+			return Err(Error::Unsupported(
+				"the driver's H.265 encoder predicts from no reference picture".into(),
+			));
 		}
 		tools.gpb =
 			list1 > 0 && direction.is_some_and(|direction| direction & VA_PREDICTION_DIRECTION_BI_NOT_EMPTY != 0);
@@ -190,25 +192,23 @@ impl Stream {
 		entrypoint: VAEntrypoint::Type,
 		attrs: &[bindings::VASurfaceAttrib],
 		config: &Config,
-	) -> anyhow::Result<Self> {
+	) -> Result<Self, Error> {
 		let tools = Tools::query(display, entrypoint)?;
 		Self::with_tools(tools, super::alignment(attrs), config)
 	}
 
 	/// `alignment` is the driver's surface alignment, in samples across and down.
-	fn with_tools(tools: Tools, alignment: (u32, u32), config: &Config) -> anyhow::Result<Self> {
+	fn with_tools(tools: Tools, alignment: (u32, u32), config: &Config) -> Result<Self, Error> {
 		let round = tools.round(alignment);
 		let coded = (
 			config.width.next_multiple_of(round.0),
 			config.height.next_multiple_of(round.1),
 		);
 		let level_idc = level(coded, config.framerate).ok_or_else(|| {
-			anyhow!(
+			Error::Limit(format!(
 				"{}x{} at {} fps exceeds every H.265 level",
-				coded.0,
-				coded.1,
-				config.framerate
-			)
+				coded.0, coded.1, config.framerate
+			))
 		})?;
 		let mut stream = Self {
 			tools,
@@ -251,7 +251,7 @@ impl Stream {
 		config: &Config,
 		picture: &super::PictureInfo<'_>,
 		packed: u32,
-	) -> anyhow::Result<()> {
+	) -> Result<(), Error> {
 		let tools = &self.tools;
 		let poc = picture.count as i32;
 		let current = bindings::VAPictureHEVC {
@@ -510,12 +510,12 @@ impl Stream {
 		}
 	}
 
-	fn slice_header(&self, nal_type: u8, slice_type: u8, count: u32) -> anyhow::Result<kodecs_h265::EncodedHeader> {
+	fn slice_header(&self, nal_type: u8, slice_type: u8, count: u32) -> Result<kodecs_h265::EncodedHeader, Error> {
 		let slice_type = match slice_type {
 			SLICE_B => SliceType::B,
 			SLICE_P => SliceType::P,
 			SLICE_I => SliceType::I,
-			_ => anyhow::bail!("invalid H.265 slice type {slice_type}"),
+			_ => return Err(Error::Invalid(format!("invalid H.265 slice type {slice_type}"))),
 		};
 		Ok(SliceHeaderBuilder::new(nal_type, slice_type, self.header_tools())
 			.count(count)
@@ -542,7 +542,7 @@ pub(super) fn round(
 	display: &Display,
 	entrypoint: VAEntrypoint::Type,
 	attrs: &[bindings::VASurfaceAttrib],
-) -> anyhow::Result<(u32, u32)> {
+) -> Result<(u32, u32), Error> {
 	Ok(Tools::query(display, entrypoint)?.round(super::alignment(attrs)))
 }
 

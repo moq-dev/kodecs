@@ -21,11 +21,7 @@ use crate::VaError;
 ///
 /// 1. Build the descriptor specific to the memory type we want to use,
 /// 2. Mention this descriptor as an attribute to be passed to `vaCreateSurfaces`.
-#[expect(
-	unnameable_types,
-	reason = "reachable via public Surface<D> until the VA-API surface is narrowed"
-)]
-pub trait SurfaceMemoryDescriptor {
+pub(crate) trait SurfaceMemoryDescriptor {
 	/// Calls `create` with `attrs` and the attributes that attach this memory to the surface.
 	///
 	/// Whatever those attributes point at lives, unmoved, until `create` returns.
@@ -49,7 +45,7 @@ impl SurfaceMemoryDescriptor for () {
 }
 
 /// An owned VA surface that is tied to a particular `Display`.
-pub struct Surface<D: SurfaceMemoryDescriptor> {
+pub(crate) struct Surface<D: SurfaceMemoryDescriptor> {
 	display: Display,
 	id: bindings::VASurfaceID,
 	descriptor: Option<D>,
@@ -169,7 +165,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 			id: surface_id,
 			descriptor: Some(descriptor),
 			retired: AtomicBool::new(false),
-			rt_format: va_fourcc.and_then(crate::dmabuf::rt_format).unwrap_or(rt_format),
+			rt_format,
 			width,
 			height,
 		})
@@ -185,6 +181,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 	///
 	/// Upon return it
 	/// is safe to use the render target for a different picture.
+	#[cfg(test)]
 	pub fn sync(&self) -> Result<(), VaError> {
 		// Safe because `self` represents a valid VASurface.
 		va_check(unsafe { self.display.api().vaSyncSurface(self.display.handle(), self.id) })
@@ -232,7 +229,7 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 
 	/// Exports the surface for reading, with its planes composed into layers.
 	///
-	/// Call [`Self::sync`] before reading the exported memory if the GPU may still be writing it.
+	/// Call [`Self::sync_checked`] before reading the exported memory if the GPU may still be writing it.
 	pub fn export_prime(&self) -> Result<DrmPrimeSurfaceDescriptor, VaError> {
 		let mut desc: bindings::VADRMPRIMESurfaceDescriptor = Default::default();
 
@@ -272,7 +269,9 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 		let num_layers = desc.num_layers as usize;
 		let layers_valid = desc.layers.iter().take(num_layers).all(|l| {
 			let planes = l.num_planes as usize;
-			planes <= l.object_index.len() && l.object_index[..planes].iter().all(|&i| (i as usize) < num_objects)
+			planes > 0
+				&& planes <= l.object_index.len()
+				&& l.object_index[..planes].iter().all(|&i| (i as usize) < num_objects)
 		});
 		if num_objects > desc.objects.len()
 			|| objects.len() != num_objects
@@ -284,15 +283,10 @@ impl<D: SurfaceMemoryDescriptor> Surface<D> {
 
 		let layers = (0..num_layers)
 			.map(|i| desc.layers[i])
-			.map(|l| DrmPrimeSurfaceDescriptorLayer {
+			.map(|l| crate::dmabuf::Layer {
 				drm_format: l.drm_format,
-				num_planes: l.num_planes,
-				object_index: [
-					l.object_index[0] as u8,
-					l.object_index[1] as u8,
-					l.object_index[2] as u8,
-					l.object_index[3] as u8,
-				],
+				num_planes: l.num_planes as usize,
+				object_index: l.object_index,
 				offset: l.offset,
 				pitch: l.pitch,
 			})
@@ -373,16 +367,8 @@ pub(crate) struct SyncError {
 	pub(crate) ambiguous: bool,
 }
 
-impl std::fmt::Display for SyncError {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		self.error.fmt(f)
-	}
-}
-
-impl std::error::Error for SyncError {}
-
 /// One DMA-BUF backing an exported surface.
-pub struct DrmPrimeSurfaceDescriptorObject {
+pub(crate) struct DrmPrimeSurfaceDescriptorObject {
 	/// Owned handle to the buffer.
 	pub fd: OwnedFd,
 	/// Buffer size in bytes.
@@ -391,22 +377,8 @@ pub struct DrmPrimeSurfaceDescriptorObject {
 	pub drm_format_modifier: u64,
 }
 
-/// One DRM image and the location of each of its planes.
-pub struct DrmPrimeSurfaceDescriptorLayer {
-	/// DRM fourcc for this layer.
-	pub drm_format: u32,
-	/// Number of valid entries at the start of each plane array.
-	pub num_planes: u32,
-	/// Index of each plane's DMA-BUF in [`DrmPrimeSurfaceDescriptor::objects`].
-	pub object_index: [u8; 4],
-	/// Byte offset of each plane within its DMA-BUF.
-	pub offset: [u32; 4],
-	/// Row stride in bytes for each plane.
-	pub pitch: [u32; 4],
-}
-
 /// A surface exported by [`Surface::export_prime`].
-pub struct DrmPrimeSurfaceDescriptor {
+pub(crate) struct DrmPrimeSurfaceDescriptor {
 	/// VA fourcc for the whole surface.
 	pub fourcc: u32,
 	/// Surface width in pixels.
@@ -416,7 +388,7 @@ pub struct DrmPrimeSurfaceDescriptor {
 	/// DMA-BUFs that own the storage for the planes.
 	pub objects: Vec<DrmPrimeSurfaceDescriptorObject>,
 	/// Images describing how to read the planes from [`Self::objects`].
-	pub layers: Vec<DrmPrimeSurfaceDescriptorLayer>,
+	pub layers: Vec<crate::dmabuf::Layer>,
 }
 
 #[cfg(test)]

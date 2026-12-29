@@ -73,31 +73,37 @@ impl Iterator for DrmDeviceIterator {
 /// # Errors
 ///
 /// Fails when no node passes, naming each node tried and why it was passed over.
-pub(crate) fn open_first(probe: impl Fn(&Display) -> anyhow::Result<()>) -> anyhow::Result<(PathBuf, Display)> {
+pub(crate) fn open_first<E: std::fmt::Display>(
+	probe: impl Fn(&Display) -> Result<(), E>,
+) -> Result<(PathBuf, Display), String> {
 	let mut refused = Vec::new();
 	for node in DrmDeviceIterator::default() {
-		let opened = Display::open_drm_display(&node)
-			.map_err(anyhow::Error::from)
-			.and_then(|display| probe(&display).map(|()| display));
-		match opened {
-			Ok(display) => return Ok((node, display)),
-			Err(err) => refused.push(format!("{}: {err:#}", node.display())),
-		}
+		let reason = match Display::open_drm_display(&node) {
+			Ok(display) => match probe(&display) {
+				Ok(()) => return Ok((node, display)),
+				Err(error) => error.to_string(),
+			},
+			Err(error) => error.to_string(),
+		};
+		refused.push(format!("{}: {reason}", node.display()));
 	}
-	match refused.is_empty() {
-		true => anyhow::bail!("no DRM render node under {DRM_NODE_DEFAULT_PREFIX}*"),
-		false => anyhow::bail!("no DRM render node qualifies ({})", refused.join("; ")),
+	if refused.is_empty() {
+		Err(format!("no DRM render node under {DRM_NODE_DEFAULT_PREFIX}*"))
+	} else {
+		Err(format!("no DRM render node qualifies ({})", refused.join("; ")))
 	}
 }
 
-/// A VADisplay opened over DRM.
+/// An opaque VA display opened over DRM.
 ///
-/// A Display is the starting point to using libva. This struct is essentially a safe wrapper over
-/// `VADisplay`, from which [`Surface`]s can be allocated with [`Display::create_surfaces`].
+/// Use [`crate::decode::probe`], [`crate::encode::probe`] and [`crate::vpp::probe`]
+/// to query codec and processing support.
 ///
-/// Although libva offers several ways to create a display, this struct currently only supports
-/// opening through DRM. It may be extended to support other display types (X11, Wayland) in the
-/// future.
+/// ```compile_fail,E0624
+/// fn profiles(display: &kodecs_vaapi::Display) {
+///     let _ = display.query_config_profiles();
+/// }
+/// ```
 ///
 /// Cloning is cheap and shares the one `VADisplay`, which libva terminates when the last clone
 /// and the last surface, config, or context made from it drop.
@@ -120,16 +126,16 @@ struct Inner {
 pub enum OpenDrmDisplayError {
 	/// The loader could not open libva or resolve a required symbol.
 	#[error("libva could not be loaded: {0}")]
-	LibvaUnavailable(LoadError),
+	LibvaUnavailable(#[source] LoadError),
 	/// Opening the DRM device for reading and writing failed.
 	#[error("cannot open DRM device: {0}")]
-	DeviceOpen(io::Error),
+	DeviceOpen(#[source] io::Error),
 	/// libva returned no display for the open device.
 	#[error("vaGetDisplayDRM returned NULL")]
 	VaGetDisplayDrm,
 	/// The driver failed to initialize the display.
 	#[error("call to vaInitialize failed: {0}")]
-	VaInitialize(VaError),
+	VaInitialize(#[source] VaError),
 }
 
 impl Display {
@@ -210,7 +216,7 @@ impl Display {
 	}
 
 	/// Queries supported profiles by this display by wrapping `vaQueryConfigProfiles`.
-	pub fn query_config_profiles(&self) -> Result<Vec<bindings::VAProfile::Type>, VaError> {
+	pub(crate) fn query_config_profiles(&self) -> Result<Vec<bindings::VAProfile::Type>, VaError> {
 		// Safe because `self` represents a valid VADisplay.
 		let max = unsafe { self.api().vaMaxNumProfiles(self.handle()) };
 		// Safe because `self` represents a valid `VADisplay` and `query` passes a buffer of `max`.
@@ -232,18 +238,23 @@ impl Display {
 		Ok(unsafe { CStr::from_ptr(vendor_string) }.to_string_lossy().to_string())
 	}
 
-	/// Query supported entrypoints for a given profile by wrapping `vaQueryConfigEntrypoints`.
-	pub fn query_config_entrypoints(
+	/// Returns the supported entrypoints, or an empty list for an unsupported profile.
+	pub(crate) fn query_config_entrypoints(
 		&self,
 		profile: bindings::VAProfile::Type,
 	) -> Result<Vec<bindings::VAEntrypoint::Type>, VaError> {
 		// Safe because `self` represents a valid VADisplay.
 		let max = unsafe { self.api().vaMaxNumEntrypoints(self.handle()) };
 		// Safe because `self` represents a valid VADisplay and `query` passes a buffer of `max`.
-		query(max, |entrypoints, num| unsafe {
+		let result = query(max, |entrypoints, num| unsafe {
 			self.api()
 				.vaQueryConfigEntrypoints(self.handle(), profile, entrypoints, num)
-		})
+		});
+		match result {
+			// iHD reports a profile with no entrypoints this way.
+			Err(e) if e.va_status() as u32 == bindings::VA_STATUS_ERROR_UNSUPPORTED_PROFILE => Ok(Vec::new()),
+			other => other,
+		}
 	}
 
 	/// Writes attributes for a given `profile`/`entrypoint` pair into `attributes`. Wrapper over
@@ -290,7 +301,8 @@ impl Display {
 	/// Note that the `descriptors`'s ownership is irrevocably given to the surfaces, and that in
 	/// case of error the `descriptors` will be destroyed. Make sure to duplicate the descriptors
 	/// if you need something outside of libva to access them.
-	pub fn create_surfaces<D: SurfaceMemoryDescriptor>(
+	#[cfg(test)]
+	pub(crate) fn create_surfaces<D: SurfaceMemoryDescriptor>(
 		&self,
 		rt_format: u32,
 		va_fourcc: Option<u32>,
@@ -362,7 +374,7 @@ impl Display {
 	}
 
 	/// Returns available image formats for this display by wrapping around `vaQueryImageFormats`.
-	pub fn query_image_formats(&self) -> Result<Vec<bindings::VAImageFormat>, VaError> {
+	pub(crate) fn query_image_formats(&self) -> Result<Vec<bindings::VAImageFormat>, VaError> {
 		// Safe because `self` represents a valid VADisplay.
 		let max = unsafe { self.api().vaMaxNumImageFormats(self.handle()) };
 		// Safe because `self` represents a valid VADisplay and `query` passes a buffer of `max`.

@@ -1,5 +1,6 @@
 use super::*;
 use crate::decode::test::bounds::poisoned;
+use crate::decode::DecodeErrorKind;
 use crate::decode::{Decoder as VaDecoder, Inner};
 use crate::mock::{Mock, State, SurfaceStatus};
 use crate::VAEntrypoint;

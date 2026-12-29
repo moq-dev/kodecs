@@ -2,13 +2,13 @@
 //!
 //! A [`DmaBuf`] describes an allocation some other API made (a PipeWire
 //! producer, a camera, a V4L2 device, another VA-API context that exported
-//! its surface) well enough for the driver to wrap it as a [`Surface`]. The
+//! its surface) well enough for the driver to wrap it as a surface. The
 //! surface reads the producer's memory directly: an encoder given one encodes
 //! the producer's pixels, and a post-processor given one converts them, without
 //! the frame passing through the CPU.
 //!
 //! The format is named the DRM way, which is what every producer of a DMA-BUF
-//! speaks. [`DmaBuf::fourcc`] maps it to the VA-API name, which differs for packed
+//! speaks. [`Format`] maps it to byte order, which differs for packed
 //! RGB (DRM names the channels in little-endian word order, VA-API in byte
 //! order) and for planar 4:2:0 (`YU12` against `I420`).
 
@@ -24,7 +24,148 @@ use crate::{
 	VA_RT_FORMAT_YUV420, VA_RT_FORMAT_YUV420_10, VA_RT_FORMAT_YUV422,
 };
 
-/// DRM fourcc codes for the formats [`va_fourcc`] maps.
+/// Failure to describe or import a DMA-BUF.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+	/// The format has no known mapping to VA.
+	#[error("unsupported DRM format {0:#010x}")]
+	Unsupported(u32),
+	/// Only a single object with a composed layer can become a [`DmaBuf`].
+	#[error("expected one object and one layer, the export has {objects} and {layers}")]
+	Layout { objects: usize, layers: usize },
+	/// A PRIME layer holds between one and four planes.
+	#[error("expected one to four DMA-BUF planes, got {0}")]
+	Planes(usize),
+	/// The size is empty or incompatible with the format's chroma subsampling.
+	#[error("invalid {width}x{height} dimensions for DRM format {drm_format:#010x}")]
+	Dimensions { drm_format: u32, width: u32, height: u32 },
+	/// The visible picture does not fit the allocation.
+	#[error("visible crop {visible:?} is outside coded surface {coded:?}")]
+	Crop { visible: (u32, u32), coded: (u32, u32) },
+	/// The driver refused the import or export.
+	#[error("DMA-BUF driver failure: {0}")]
+	Driver(#[from] crate::VaError),
+}
+
+/// A pixel layout, named in memory byte order for packed formats.
+/// [`Self::drm_format`] returns the corresponding Linux DRM code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+#[repr(u32)]
+pub enum Format {
+	/// Luma followed by interleaved Cb, Cr (4:2:0).
+	Nv12 = drm::NV12,
+	/// 10-bit 4:2:0 in the high bits of little-endian words.
+	P010 = drm::P010,
+	/// Separate Y, Cb, Cr planes (4:2:0).
+	I420 = drm::YUV420,
+	/// Separate Y, Cr, Cb planes (4:2:0).
+	Yv12 = drm::YVU420,
+	/// Packed Y0, Cb, Y1, Cr (4:2:2).
+	Yuyv = drm::YUYV,
+	/// Blue, green, red, padding.
+	Bgrx = drm::XRGB8888,
+	/// Blue, green, red, alpha.
+	Bgra = drm::ARGB8888,
+	/// Red, green, blue, padding.
+	Rgbx = drm::XBGR8888,
+	/// Red, green, blue, alpha.
+	Rgba = drm::ABGR8888,
+	/// Padding, red, green, blue.
+	Xrgb = drm::BGRX8888,
+	/// Alpha, red, green, blue.
+	Argb = drm::BGRA8888,
+}
+
+impl TryFrom<u32> for Format {
+	type Error = Error;
+
+	fn try_from(code: u32) -> Result<Self, Error> {
+		Ok(match code {
+			drm::NV12 => Self::Nv12,
+			drm::P010 => Self::P010,
+			drm::YUV420 => Self::I420,
+			drm::YVU420 => Self::Yv12,
+			drm::YUYV => Self::Yuyv,
+			drm::XRGB8888 => Self::Bgrx,
+			drm::ARGB8888 => Self::Bgra,
+			drm::XBGR8888 => Self::Rgbx,
+			drm::ABGR8888 => Self::Rgba,
+			drm::BGRX8888 => Self::Xrgb,
+			drm::BGRA8888 => Self::Argb,
+			_ => return Err(Error::Unsupported(code)),
+		})
+	}
+}
+
+impl Format {
+	/// The `DRM_FORMAT_*` code for [`DmaBuf::drm_format`].
+	pub const fn drm_format(self) -> u32 {
+		self as u32
+	}
+
+	pub(crate) fn fourcc(self) -> u32 {
+		match self {
+			Self::Nv12 => VA_FOURCC_NV12,
+			Self::P010 => VA_FOURCC_P010,
+			Self::I420 => VA_FOURCC_I420,
+			Self::Yv12 => VA_FOURCC_YV12,
+			Self::Yuyv => VA_FOURCC_YUY2,
+			Self::Bgrx => VA_FOURCC_BGRX,
+			Self::Bgra => VA_FOURCC_BGRA,
+			Self::Rgbx => VA_FOURCC_RGBX,
+			Self::Rgba => VA_FOURCC_RGBA,
+			Self::Xrgb => VA_FOURCC_XRGB,
+			Self::Argb => VA_FOURCC_ARGB,
+		}
+	}
+
+	pub(crate) fn target(self) -> u32 {
+		match self {
+			Self::Nv12 | Self::I420 | Self::Yv12 => VA_RT_FORMAT_YUV420,
+			Self::P010 => VA_RT_FORMAT_YUV420_10,
+			Self::Yuyv => VA_RT_FORMAT_YUV422,
+			Self::Bgrx | Self::Bgra | Self::Rgbx | Self::Rgba | Self::Xrgb | Self::Argb => VA_RT_FORMAT_RGB32,
+		}
+	}
+}
+
+/// One validated plane of an exported DRM layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExportedPlane {
+	/// Index into [`crate::decode::ExportedFrame::objects`].
+	pub object_index: usize,
+	/// Offset in bytes within that object.
+	pub offset: u32,
+	/// Bytes between adjacent rows.
+	pub pitch: u32,
+}
+
+/// An exported DRM image, possibly one of several making up the picture.
+#[derive(Debug)]
+pub struct Layer {
+	/// DRM code, preserved even for split layers with no whole-picture [`Format`].
+	pub drm_format: u32,
+	pub(crate) num_planes: usize,
+	pub(crate) object_index: [u32; 4],
+	pub(crate) offset: [u32; 4],
+	pub(crate) pitch: [u32; 4],
+}
+
+impl Layer {
+	/// Planes in format order. Every object index was checked at export.
+	pub fn planes(&self) -> impl ExactSizeIterator<Item = ExportedPlane> + '_ {
+		(0..self.num_planes).map(|i| ExportedPlane {
+			object_index: self.object_index[i] as usize,
+			offset: self.offset[i],
+			pitch: self.pitch[i],
+		})
+	}
+}
+
+/// DRM fourcc codes for the supported formats.
 ///
 /// These are the `DRM_FORMAT_*` values from `drm_fourcc.h`, which the VA-API
 /// headers do not carry.
@@ -55,43 +196,6 @@ pub(crate) mod drm {
 	pub const BGRX8888: u32 = fourcc(b"BX24");
 	/// Packed 32-bit, `A R G B` in memory.
 	pub const BGRA8888: u32 = fourcc(b"BA24");
-}
-
-/// Returns the `VA_FOURCC_*` naming the same layout as the DRM format `drm_format`.
-///
-/// Returns `None` for a format this crate has no mapping for.
-pub(crate) fn va_fourcc(drm_format: u32) -> Option<u32> {
-	Some(match drm_format {
-		drm::NV12 => VA_FOURCC_NV12,
-		drm::P010 => VA_FOURCC_P010,
-		drm::YUV420 => VA_FOURCC_I420,
-		drm::YVU420 => VA_FOURCC_YV12,
-		drm::YUYV => VA_FOURCC_YUY2,
-		drm::XRGB8888 => VA_FOURCC_BGRX,
-		drm::ARGB8888 => VA_FOURCC_BGRA,
-		drm::XBGR8888 => VA_FOURCC_RGBX,
-		drm::ABGR8888 => VA_FOURCC_RGBA,
-		drm::BGRX8888 => VA_FOURCC_XRGB,
-		drm::BGRA8888 => VA_FOURCC_ARGB,
-		_ => return None,
-	})
-}
-
-/// Returns the `VA_RT_FORMAT_*` a surface of the VA fourcc `fourcc` is allocated as.
-///
-/// Returns `None` for a format this crate has no mapping for. Guessing the
-/// render-target format wrong makes `vaCreateSurfaces` fail with an error that
-/// names neither, so an unknown format is refused up front instead.
-pub(crate) fn rt_format(fourcc: u32) -> Option<u32> {
-	match fourcc {
-		VA_FOURCC_NV12 | VA_FOURCC_I420 | VA_FOURCC_YV12 => Some(VA_RT_FORMAT_YUV420),
-		VA_FOURCC_P010 => Some(VA_RT_FORMAT_YUV420_10),
-		VA_FOURCC_YUY2 => Some(VA_RT_FORMAT_YUV422),
-		VA_FOURCC_BGRA | VA_FOURCC_BGRX | VA_FOURCC_RGBA | VA_FOURCC_RGBX | VA_FOURCC_ARGB | VA_FOURCC_XRGB => {
-			Some(VA_RT_FORMAT_RGB32)
-		}
-		_ => None,
-	}
 }
 
 /// One plane of a DMA-BUF, within the single object holding them all.
@@ -150,13 +254,12 @@ impl DmaBuf {
 	///
 	/// Fails unless the export is one object holding one composed layer, which
 	/// is what `export_prime` asks the driver for.
-	pub fn from_prime(mut exported: DrmPrimeSurfaceDescriptor) -> anyhow::Result<Self> {
+	pub(crate) fn from_prime(mut exported: DrmPrimeSurfaceDescriptor) -> Result<Self, Error> {
 		if exported.objects.len() != 1 || exported.layers.len() != 1 {
-			anyhow::bail!(
-				"expected one object and one layer, the export has {} and {}",
-				exported.objects.len(),
-				exported.layers.len()
-			);
+			return Err(Error::Layout {
+				objects: exported.objects.len(),
+				layers: exported.layers.len(),
+			});
 		}
 		let object = exported.objects.remove(0);
 		let layer = &exported.layers[0];
@@ -166,10 +269,11 @@ impl DmaBuf {
 			modifier: object.drm_format_modifier,
 			width: exported.width,
 			height: exported.height,
-			planes: (0..(layer.num_planes as usize).min(4))
-				.map(|i| Plane {
-					offset: layer.offset[i],
-					pitch: layer.pitch[i],
+			planes: layer
+				.planes()
+				.map(|plane| Plane {
+					offset: plane.offset,
+					pitch: plane.pitch,
 				})
 				.collect(),
 			fd: object.fd,
@@ -185,13 +289,16 @@ impl DmaBuf {
 	///
 	/// Fails for an empty crop, a crop extending past the export or any error
 	/// from [`Self::from_prime`].
-	pub fn from_prime_cropped(exported: DrmPrimeSurfaceDescriptor, width: u32, height: u32) -> anyhow::Result<Self> {
+	pub(crate) fn from_prime_cropped(
+		exported: DrmPrimeSurfaceDescriptor,
+		width: u32,
+		height: u32,
+	) -> Result<Self, Error> {
 		if width == 0 || height == 0 || width > exported.width || height > exported.height {
-			anyhow::bail!(
-				"visible crop {width}x{height} is outside coded surface {}x{}",
-				exported.width,
-				exported.height
-			);
+			return Err(Error::Crop {
+				visible: (width, height),
+				coded: (exported.width, exported.height),
+			});
 		}
 		let mut buffer = Self::from_prime(exported)?;
 		validate_dimensions(buffer.drm_format, width, height)?;
@@ -200,56 +307,65 @@ impl DmaBuf {
 		Ok(buffer)
 	}
 
-	/// Returns the `VA_FOURCC_*` of this buffer's format, if it has one.
-	pub fn fourcc(&self) -> Option<u32> {
-		va_fourcc(self.drm_format)
+	/// The pixel layout, or an unsupported DRM code.
+	pub fn format(&self) -> Result<Format, Error> {
+		Format::try_from(self.drm_format)
 	}
 
-	/// Imports this buffer as a surface on `display`, without copying it.
-	///
-	/// The returned surface owns the buffer, so the descriptor stays open
-	/// exactly as long as the surface referring to it. `usage_hint` tells the
-	/// driver what the surface is for; some drivers only accept an import as an
-	/// encoder source when it says so.
-	///
-	/// # Errors
-	///
-	/// Fails when the format has no VA-API mapping, when the plane count is not
-	/// one to four, and when the driver refuses the import, which it does for a
-	/// modifier or pitch it cannot address.
-	pub fn import(self, display: &Display, usage_hint: Option<UsageHint>) -> anyhow::Result<Surface<DmaBuf>> {
-		Self::import_owned(self, display, usage_hint)
+	fn validate(&self) -> Result<Format, Error> {
+		let format = self.format()?;
+		if !(1..=4).contains(&self.planes.len()) {
+			return Err(Error::Planes(self.planes.len()));
+		}
+		validate_dimensions(self.drm_format, self.width, self.height)?;
+		Ok(format)
 	}
 
-	pub(crate) fn import_owned<D: SurfaceMemoryDescriptor + std::borrow::Borrow<Self>>(
-		owner: D,
+	pub(crate) fn import(
+		self,
 		display: &Display,
 		usage_hint: Option<UsageHint>,
-	) -> anyhow::Result<Surface<D>> {
-		let buffer = owner.borrow();
-		let fourcc = buffer
-			.fourcc()
-			.ok_or_else(|| anyhow::anyhow!("no VA-API format for DRM format {:#010x}", buffer.drm_format))?;
-		let rt_format =
-			rt_format(fourcc).ok_or_else(|| anyhow::anyhow!("no VA-API render target format for {fourcc:#010x}"))?;
-		if buffer.planes.is_empty() || buffer.planes.len() > 4 {
-			anyhow::bail!("a DMA-BUF import takes one to four planes, got {}", buffer.planes.len());
-		}
-		let (width, height) = (buffer.width, buffer.height);
-		validate_dimensions(buffer.drm_format, width, height)?;
+	) -> Result<Surface<Option<Self>>, Error> {
+		let format = self.validate()?;
+		Ok(display.create_surface(
+			format.target(),
+			Some(format.fourcc()),
+			self.width,
+			self.height,
+			usage_hint,
+			Some(self),
+		)?)
+	}
 
-		display
-			.create_surface(rt_format, Some(fourcc), width, height, usage_hint, owner)
-			.map_err(|e| anyhow::anyhow!("import a {width}x{height} DMA-BUF as a surface: {e:?}"))
+	pub(crate) fn import_owned(
+		owner: Arc<Self>,
+		display: &Display,
+		usage_hint: Option<UsageHint>,
+	) -> Result<Surface<Arc<Self>>, Error> {
+		let format = owner.validate()?;
+		Ok(display.create_surface(
+			format.target(),
+			Some(format.fourcc()),
+			owner.width,
+			owner.height,
+			usage_hint,
+			owner,
+		)?)
 	}
 }
 
 /// Validates dimensions whose chroma is sampled once for every two luma pixels and rows.
-fn validate_dimensions(drm_format: u32, width: u32, height: u32) -> anyhow::Result<()> {
-	if matches!(drm_format, drm::NV12 | drm::P010 | drm::YUV420 | drm::YVU420)
-		&& (width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2))
+pub(crate) fn validate_dimensions(drm_format: u32, width: u32, height: u32) -> Result<(), Error> {
+	if width == 0
+		|| height == 0
+		|| (matches!(drm_format, drm::NV12 | drm::P010 | drm::YUV420 | drm::YVU420)
+			&& (!width.is_multiple_of(2) || !height.is_multiple_of(2)))
 	{
-		anyhow::bail!("a {width}x{height} {drm_format:#010x} DMA-BUF needs nonzero even 4:2:0 dimensions");
+		return Err(Error::Dimensions {
+			drm_format,
+			width,
+			height,
+		});
 	}
 	Ok(())
 }
@@ -260,7 +376,7 @@ impl DmaBuf {
 		// `import` has checked the format and the plane count; an unmapped format
 		// reaching here anyway goes out as zero, which the driver refuses.
 		let mut descriptor = VADRMPRIMESurfaceDescriptor {
-			fourcc: self.fourcc().unwrap_or(0),
+			fourcc: self.format().map_or(0, Format::fourcc),
 			width: self.width,
 			height: self.height,
 			num_objects: 1,
@@ -298,13 +414,16 @@ impl DmaBuf {
 	}
 }
 
-impl SurfaceMemoryDescriptor for DmaBuf {
+impl SurfaceMemoryDescriptor for Option<DmaBuf> {
 	fn create_with<R>(
 		&mut self,
 		attrs: Vec<bindings::VASurfaceAttrib>,
 		create: impl FnOnce(&mut [bindings::VASurfaceAttrib]) -> R,
 	) -> R {
-		self.create_import(attrs, create)
+		match self {
+			Some(buffer) => buffer.create_import(attrs, create),
+			None => ().create_with(attrs, create),
+		}
 	}
 }
 
@@ -359,8 +478,9 @@ mod tests {
 			drm::BGRX8888,
 			drm::BGRA8888,
 		] {
-			let fourcc = va_fourcc(format).expect("mapped");
-			assert!(rt_format(fourcc).is_some(), "{format:#010x} has no render target");
+			let mapped = Format::try_from(format).expect("mapped");
+			assert_eq!(mapped.drm_format(), format);
+			assert_ne!(mapped.target(), 0);
 		}
 	}
 
@@ -368,10 +488,13 @@ mod tests {
 	fn packed_rgb_maps_to_the_byte_order_name() {
 		// DRM XRGB8888 is a little-endian word, so memory holds B G R X, which
 		// VA-API calls BGRX.
-		assert_eq!(va_fourcc(drm::XRGB8888), Some(VA_FOURCC_BGRX));
-		assert_eq!(va_fourcc(drm::ABGR8888), Some(VA_FOURCC_RGBA));
-		assert_eq!(va_fourcc(drm::YUV420), Some(VA_FOURCC_I420));
-		assert_eq!(va_fourcc(u32::from_le_bytes(*b"ZZZZ")), None);
+		assert_eq!(Format::try_from(drm::XRGB8888).unwrap().fourcc(), VA_FOURCC_BGRX);
+		assert_eq!(Format::try_from(drm::ABGR8888).unwrap().fourcc(), VA_FOURCC_RGBA);
+		assert_eq!(Format::try_from(drm::YUV420).unwrap().fourcc(), VA_FOURCC_I420);
+		assert!(matches!(
+			Format::try_from(u32::from_le_bytes(*b"ZZZZ")),
+			Err(Error::Unsupported(_))
+		));
 	}
 
 	#[test]

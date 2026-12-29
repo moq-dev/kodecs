@@ -6,6 +6,17 @@
 //!
 //! [`encode::Encoder`] and [`decode::Decoder`] each open their own [`Display`], and
 //! [`vpp::Processor`] imports, scales, and converts [`dmabuf::DmaBuf`]s on the GPU.
+//!
+//! Use [`dmabuf::Format`] and [`vpp::Frame`] for pixel layouts and GPU pictures.
+//! The low-level bindings are private.
+//!
+//! ```compile_fail,E0603
+//! use kodecs_vaapi::Surface;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use kodecs_vaapi::VA_FOURCC_NV12;
+//! ```
 
 // VA-API and DMA-BUF are Linux-only, so elsewhere the crate is an empty stub and
 // moq-video only depends on it there.
@@ -62,19 +73,12 @@ use context::*;
 use picture::*;
 use surface::*;
 
-pub use bindings::{
-	LoadError, VAEntrypoint, VAImage, VAImageFormat, VAProfile, VA_FOURCC_BGRA, VA_FOURCC_BGRX, VA_FOURCC_I420,
-	VA_FOURCC_NV12, VA_FOURCC_RGBA, VA_FOURCC_RGBX, VA_RT_FORMAT_RGB32, VA_RT_FORMAT_YUV420,
-	VA_STATUS_ERROR_DECODING_ERROR,
-};
+pub use bindings::LoadError;
 pub use codec::Codec;
 pub use color::{Color, Matrix};
 pub use display::{Display, DrmDeviceIterator, OpenDrmDisplayError};
-pub use image::ImageMut;
-pub use surface::{
-	DrmPrimeSurfaceDescriptor, DrmPrimeSurfaceDescriptorLayer, DrmPrimeSurfaceDescriptorObject, Surface,
-};
-pub use usage_hint::UsageHint;
+use image::ImageMut;
+use usage_hint::UsageHint;
 
 use std::num::NonZeroI32;
 
@@ -89,8 +93,12 @@ impl VaError {
 		Self(NonZeroI32::new(status as i32).expect("a failure status"))
 	}
 
-	/// Returns the `VAStatus` of this error.
-	pub fn va_status(&self) -> VAStatus {
+	/// Whether the driver reported a picture decoding error.
+	pub fn is_decoding_error(self) -> bool {
+		self.va_status() as u32 == VA_STATUS_ERROR_DECODING_ERROR
+	}
+
+	fn va_status(self) -> VAStatus {
 		self.0.get() as VAStatus
 	}
 }
@@ -116,30 +124,6 @@ fn describe(status: VAStatus, va: Option<&bindings::Va>) -> std::borrow::Cow<'st
 
 impl std::error::Error for VaError {}
 
-/// Why a picture did not make it through the encoder or the video processor.
-///
-/// The variant says which step failed, not which status the driver gave: Mesa
-/// answers an import it cannot address with the status it uses when it is out
-/// of memory.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum Error {
-	/// The encoder has no free slot. Nothing was submitted; receive a picture, then retry.
-	#[error("encoder queue full")]
-	QueueFull,
-	/// The device does not take the input as it is: the DMA-BUF does not
-	/// import, or it needs a conversion the video processor lacks or refuses.
-	///
-	/// Expect the same of every input with this format, modifier, and layout, and
-	/// pass the pixels another way. Nothing was encoded, so the same frame can go
-	/// through [`Encoder::submit_nv12`](encode::Encoder::submit_nv12) instead.
-	#[error(transparent)]
-	Refused(anyhow::Error),
-	/// The work itself failed, which says nothing about the input's format.
-	#[error(transparent)]
-	Failed(anyhow::Error),
-}
-
 /// Checks a VA return value and returns a `VaError` if it is not `VA_STATUS_SUCCESS`.
 ///
 /// This can be used on the return value of any VA function returning `VAStatus` in order to
@@ -159,7 +143,9 @@ fn ffi_int<T: TryFrom<U>, U>(value: U) -> Result<T, VaError> {
 }
 
 // Limit outstanding slots independently of codec reference and reorder requirements.
-fn check_depth(depth: std::num::NonZeroUsize) -> anyhow::Result<()> {
-	anyhow::ensure!(depth.get() <= 8, "queue depth {depth} exceeds 8");
+fn check_depth(depth: std::num::NonZeroUsize) -> Result<(), String> {
+	if depth.get() > 8 {
+		return Err(format!("queue depth {depth} exceeds 8"));
+	}
 	Ok(())
 }
