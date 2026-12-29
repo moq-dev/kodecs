@@ -3,11 +3,9 @@
 use crate::stream::{MDAT, MOOF, TFHD, TFDT, Values, Limits, resolve};
 use crate::metadata::Defaults;
 use crate::table::{Sample, TRUN};
-use crate::wire::{Fault, encoded_size, write_header};
+use crate::wire::{append, append_header, push, Fault, encoded_size, write_header};
 
-pub fn put(out: &mut Vec<u8>, n: u32) {
-    out.extend_from_slice(&n.to_be_bytes());
-}
+pub fn put(out: &mut Vec<u8>, n: u32) -> Result<(), Fault> { append(out, &n.to_be_bytes()) }
 
 #[derive(Clone, Copy, Drop)]
 pub struct Row {
@@ -34,8 +32,9 @@ fn shape(s: Sample) -> u32 {
     flags
 }
 
-fn optional(out: &mut Vec<u8>, field: Option<u32>) {
-    if let Some(value) = field { put(out, value); }
+fn optional(out: &mut Vec<u8>, field: Option<u32>) -> Result<(), Fault> {
+    if let Some(value) = field { put(out, value)?; }
+    Ok(())
 }
 
 #[derive(Drop)]
@@ -118,45 +117,46 @@ pub fn fragment(info: Run, rows: Vec<Row>, limits: Limits) -> Result<Written, Fa
         .ok_or(Fault::TooLarge(MOOF))?;
     let moof = encoded_size(0x74726166, traf)?.checked_add(16).ok_or(Fault::TooLarge(MOOF))?;
     if moof > limits.metadata { return Err(Fault::TooLarge(MOOF)); }
-    let media = write_header(MDAT, payload)?;
-    let offset = encoded_size(MOOF, moof)?.checked_add(media.len() as u64).ok_or(Fault::TooLarge(MOOF))?;
+    let (_, media_header_len) = write_header(MDAT, payload)?;
+    let offset = encoded_size(MOOF, moof)?.checked_add(media_header_len as u64).ok_or(Fault::TooLarge(MOOF))?;
     let offset = i32::try_from(offset).map_err(|_| Fault::TooLarge(MOOF))?;
-    let mut out = write_header(MOOF, moof)?;
-    put(&mut out, 16);
-    put(&mut out, 0x6d666864);
-    put(&mut out, 0);
-    put(&mut out, info.sequence);
-    out.extend_from_slice(&write_header(0x74726166, traf)?);
-    put(&mut out, u32::try_from(tfhd_body.checked_add(8).ok_or(Fault::TooLarge(TFHD))?).map_err(|_| Fault::TooLarge(TFHD))?);
-    put(&mut out, TFHD);
-    put(&mut out, tfhd_flags);
-    put(&mut out, info.defaults.id);
-    optional(&mut out, info.defaults.description);
-    optional(&mut out, info.defaults.duration);
-    optional(&mut out, info.defaults.size);
-    optional(&mut out, info.defaults.flags);
-    put(&mut out, 20);
-    put(&mut out, TFDT);
-    put(&mut out, 0x01000000);
-    out.extend_from_slice(&info.base.to_be_bytes());
-    out.extend_from_slice(&write_header(TRUN, body)?);
-    put(&mut out, flags);
-    put(&mut out, count);
-    out.extend_from_slice(&offset.to_be_bytes());
-    optional(&mut out, first_flags);
+    let mut out = Vec::new();
+    append_header(&mut out, MOOF, moof)?;
+    put(&mut out, 16)?;
+    put(&mut out, 0x6d666864)?;
+    put(&mut out, 0)?;
+    put(&mut out, info.sequence)?;
+    append_header(&mut out, 0x74726166, traf)?;
+    put(&mut out, u32::try_from(tfhd_body.checked_add(8).ok_or(Fault::TooLarge(TFHD))?).map_err(|_| Fault::TooLarge(TFHD))?)?;
+    put(&mut out, TFHD)?;
+    put(&mut out, tfhd_flags)?;
+    put(&mut out, info.defaults.id)?;
+    optional(&mut out, info.defaults.description)?;
+    optional(&mut out, info.defaults.duration)?;
+    optional(&mut out, info.defaults.size)?;
+    optional(&mut out, info.defaults.flags)?;
+    put(&mut out, 20)?;
+    put(&mut out, TFDT)?;
+    put(&mut out, 0x01000000)?;
+    append(&mut out, &info.base.to_be_bytes())?;
+    append_header(&mut out, TRUN, body)?;
+    put(&mut out, flags)?;
+    put(&mut out, count)?;
+    append(&mut out, &offset.to_be_bytes())?;
+    optional(&mut out, first_flags)?;
     for row in rows.iter() {
         let s = row.fields;
-        if flags & 0x100 != 0 { put(&mut out, s.duration.unwrap_or(0)); }
-        optional(&mut out, s.size);
-        if flags & 0x400 != 0 { optional(&mut out, s.flags); }
+        if flags & 0x100 != 0 { put(&mut out, s.duration.unwrap_or(0))?; }
+        optional(&mut out, s.size)?;
+        if flags & 0x400 != 0 { optional(&mut out, s.flags)?; }
         if let Some(cts) = s.composition {
             if signed {
-                out.extend_from_slice(&i32::try_from(cts).map_err(|_| Fault::Invalid(TRUN))?.to_be_bytes());
+                append(&mut out, &i32::try_from(cts).map_err(|_| Fault::Invalid(TRUN))?.to_be_bytes())?;
             } else {
-                put(&mut out, u32::try_from(cts).map_err(|_| Fault::Invalid(TRUN))?);
+                put(&mut out, u32::try_from(cts).map_err(|_| Fault::Invalid(TRUN))?)?;
             }
         }
     }
-    out.extend_from_slice(&media);
+    append_header(&mut out, MDAT, payload)?;
     Ok(Written { header: out, next_dts })
 }

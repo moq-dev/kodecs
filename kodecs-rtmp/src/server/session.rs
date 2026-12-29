@@ -241,14 +241,18 @@ impl Session {
 	}
 
 	fn connect(&mut self, connect: Command<'_>, timestamp: RtmpTimestamp) -> Result<(), Error> {
+		let transaction_id = connect.transaction_id;
+		let connect = Connect::parse(connect.object)
+			.map_err(|error| match error {
+				crate::api::Amf0Error::OutOfMemory => Error::OutOfMemory,
+				_ => unreachable!("validated AMF0 capability value"),
+			})?
+			.ok_or(Error::NoAppName)?;
 		let mut properties = HashMap::from([
 			("fmsVer".to_owned(), Amf0Value::Utf8String("FMS/3,0,1,1233".to_owned())),
 			("capabilities".to_owned(), Amf0Value::Number(31.0)),
 		]);
 		properties.extend(mem::take(&mut self.config.connect_properties));
-
-		let transaction_id = connect.transaction_id;
-		let connect = Connect::parse(connect.object).ok_or(Error::NoAppName)?;
 		let (code, description) = api::status(api::Status::Connect);
 		let mut status = status_object("status", code, description);
 		status.insert("objectEncoding".to_owned(), Amf0Value::Number(connect.object_encoding));

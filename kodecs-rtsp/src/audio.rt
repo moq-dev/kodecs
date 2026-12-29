@@ -2,6 +2,12 @@
 use crate::rtp::Unit;
 use crate::wire::Error;
 
+fn copy_bytes(data: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    out.try_extend_from_slice(data).map_err(|_| Error::OutOfMemory)?;
+    Ok(out)
+}
+
 fn unit(data: Vec<u8>, timestamp: i64, samples: u32) -> Unit {
     Unit { data, timestamp, loss: 0, random_access: true, samples: Some(samples), parameters: Vec::new() }
 }
@@ -72,16 +78,16 @@ impl Audio {
                     return Ok(out);
                 }
                 if n > size || marker != (n == size) { return Err(Error::Payload); }
-                self.data.extend_from_slice(data);
+                self.data.try_extend_from_slice(data).map_err(|_| Error::OutOfMemory)?;
                 if marker {
                     self.may_be_tail = false;
                     self.partial = None;
-                    out.push(unit(std::mem::take(&mut self.data), time, samples));
+                    out.try_push(unit(std::mem::take(&mut self.data), time, samples)).map_err(|_| Error::OutOfMemory)?;
                 } else { self.partial = Some((time, size)); }
                 return Ok(out);
             }
             let (bytes, more) = data.split_at_checked(size).ok_or(Error::Payload)?;
-            out.push(unit(bytes.to_vec(), time, samples));
+            out.try_push(unit(copy_bytes(bytes)?, time, samples)).map_err(|_| Error::OutOfMemory)?;
             data = more;
             if !headers.is_empty() { time = time.checked_add(samples as i64).ok_or(Error::Limit)?; }
         }
@@ -140,5 +146,5 @@ pub fn opus(payload: &[u8], at: i64, limit: usize) -> Result<Unit, Error> {
     } else if data.len() % (count as usize) != 0 || data.len() / (count as usize) > 1275 {
         return Err(Error::Payload);
     }
-    Ok(unit(payload.to_vec(), at, samples))
+    Ok(unit(copy_bytes(payload)?, at, samples))
 }

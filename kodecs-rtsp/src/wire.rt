@@ -1,5 +1,5 @@
 //! RTSP/1.0 response heads. The caller retains at most one unfinished message.
-#[derive(Clone, Copy, Drop, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Error {
     Header,
     Sequence,
@@ -15,12 +15,19 @@ pub enum Error {
     Rtp,
     Rtcp,
     Payload,
+    OutOfMemory,
 }
 
 // One interleaved payload worth of storage for each half of a control message.
 // A channel pair per stream, with the same limit on fields in each list.
 pub const MAX_BYTES: usize = 65535;
 pub const MAX_STREAMS: usize = 128;
+
+pub fn copy_text(value: &str) -> Result<String, Error> {
+    let mut out = String::new();
+    out.try_push_str(value).map_err(|_| Error::OutOfMemory)?;
+    Ok(out)
+}
 
 pub fn clean(text: &str) -> bool {
     for &b in text.as_bytes() {
@@ -59,7 +66,7 @@ pub struct Header {
 
 fn field(slot: &mut String, value: &str) -> Result<(), Error> {
     if !slot.is_empty() || value.is_empty() { return Err(Error::Header); }
-    slot.push_str(value);
+    slot.try_push_str(value).map_err(|_| Error::OutOfMemory)?;
     Ok(())
 }
 
@@ -103,15 +110,15 @@ pub fn header(text: &str) -> Result<Header, Error> {
             field(&mut h.base, value)?;
         } else if name.eq_ignore_ascii_case("Content-Location") {
             // Advisory behind Content-Base, so an odd one never fails the reply.
-            if h.location.is_empty() { h.location.push_str(value); }
+            if h.location.is_empty() { h.location.try_push_str(value).map_err(|_| Error::OutOfMemory)?; }
         } else if name.eq_ignore_ascii_case("RTP-Info") {
             // A comma-separated list, which may also arrive as one field per stream.
-            if !h.info.is_empty() { h.info.push(','); }
-            h.info.push_str(value);
+            if !h.info.is_empty() { h.info.try_push(',').map_err(|_| Error::OutOfMemory)?; }
+            h.info.try_push_str(value).map_err(|_| Error::OutOfMemory)?;
         } else if name.eq_ignore_ascii_case("Content-Type") {
             field(&mut h.content_type, value)?;
         } else if name.eq_ignore_ascii_case("WWW-Authenticate") {
-            h.challenges.push(value.to_string());
+            h.challenges.try_push(copy_text(value)?).map_err(|_| Error::OutOfMemory)?;
         } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
             return Err(Error::Header);
         }

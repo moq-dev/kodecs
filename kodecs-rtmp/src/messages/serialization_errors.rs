@@ -6,6 +6,10 @@ use thiserror::Error;
 /// serialize a RTMP message into a raw RTMP payload.
 #[derive(Debug, Error)]
 pub(crate) enum MessageSerializationError {
+	/// A bounded message buffer could not grow without aborting.
+	#[error("RTMP message output ran out of memory")]
+	OutOfMemory,
+
 	/// An invalid chunk size value was provided
 	#[error("Cannot serialize a SetChunkSize message with a size outside 1..=2147483647")]
 	InvalidChunkSize,

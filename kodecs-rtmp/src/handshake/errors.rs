@@ -9,4 +9,7 @@ pub(crate) enum HandshakeError {
 	/// 3, so this error is encountered if any other value is in the first byte.
 	#[error("First byte of the handshake did not start with a 3")]
 	BadVersionId,
+	/// A bounded handshake buffer could not grow.
+	#[error("the RTMP handshake ran out of memory")]
+	OutOfMemory,
 }

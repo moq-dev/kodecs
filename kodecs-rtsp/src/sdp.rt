@@ -1,6 +1,12 @@
 //! SDP for RTSP presentations (RFC 2326 appendix C).
 use crate::wire::{Error, MAX_BYTES, MAX_STREAMS, clean, decimal, token};
 
+fn copy_text(value: &str) -> Result<String, Error> {
+    let mut out = String::new();
+    out.try_push_str(value).map_err(|_| Error::OutOfMemory)?;
+    Ok(out)
+}
+
 /// Validate before copying into a request line or a Digest URI.
 fn authority(url: &str) -> Result<&str, Error> {
     if url.len() > MAX_BYTES { return Err(Error::Limit); }
@@ -36,32 +42,32 @@ fn authority(url: &str) -> Result<&str, Error> {
 // children of that presentation. An absolute path starts at the authority.
 pub fn resolve(base: &str, value: &str) -> Result<String, Error> {
     let host = authority(base)?;
-    if value == "*" || value.is_empty() { return Ok(base.to_string()); }
+    if value == "*" || value.is_empty() { return copy_text(base); }
     if value.split_once('?').map_or(value, |pair| pair.0).contains("://") {
         let other = authority(value)?;
         let same = other.strip_suffix(":554").unwrap_or(other).eq_ignore_ascii_case(
             host.strip_suffix(":554").unwrap_or(host));
-        if same { return Ok(value.to_string()); }
+        if same { return copy_text(value); }
         let rest = value.split_once("://").ok_or(Error::Url)?.1;
         let suffix = rest.strip_prefix(other).ok_or(Error::Url)?;
-        let mut pinned = "rtsp://".to_string();
-        pinned.push_str(host);
-        pinned.push_str(suffix);
+        let mut pinned = copy_text("rtsp://")?;
+        pinned.try_push_str(host).map_err(|_| Error::OutOfMemory)?;
+        pinned.try_push_str(suffix).map_err(|_| Error::OutOfMemory)?;
         authority(&pinned)?;
         return Ok(pinned);
     }
     let mut url = String::new();
     if value.starts_with('/') {
         if value.starts_with("//") { return Err(Error::Url); }
-        url.push_str("rtsp://");
-        url.push_str(host);
+        url.try_push_str("rtsp://").map_err(|_| Error::OutOfMemory)?;
+        url.try_push_str(host).map_err(|_| Error::OutOfMemory)?;
     } else {
         let first = value.split_once('?').map_or(value, |pair| pair.0).split('/').next().unwrap_or("");
         if first.contains(':') { return Err(Error::Url); }
-        url.push_str(base);
-        if !base.ends_with('/') && !value.starts_with('?') { url.push('/'); }
+        url.try_push_str(base).map_err(|_| Error::OutOfMemory)?;
+        if !base.ends_with('/') && !value.starts_with('?') { url.try_push('/').map_err(|_| Error::OutOfMemory)?; }
     }
-    url.push_str(value);
+    url.try_push_str(value).map_err(|_| Error::OutOfMemory)?;
     authority(&url)?;
     Ok(url)
 }
@@ -69,8 +75,8 @@ pub fn resolve(base: &str, value: &str) -> Result<String, Error> {
 pub fn content_base(origin: &str, value: &str) -> Result<String, Error> {
     if value.starts_with('/') || value.contains("://") { return resolve(origin, value); }
     // Some cameras leave out the scheme.
-    let mut full = "rtsp://".to_string();
-    full.push_str(value);
+    let mut full = copy_text("rtsp://")?;
+    full.try_push_str(value).map_err(|_| Error::OutOfMemory)?;
     resolve(origin, &full)
 }
 
@@ -82,9 +88,9 @@ pub fn content_location(origin: &str, value: &str) -> Result<String, Error> {
     let path = origin.split_once('?').map_or(origin, |pair| pair.0);
     let dir = path.rsplit_once('/').map_or(path, |pair| pair.0);
     // A request URL without a path has only the slashes of its scheme.
-    let mut url = if dir.ends_with('/') { path.to_string() } else { dir.to_string() };
-    url.push('/');
-    url.push_str(value);
+    let mut url = if dir.ends_with('/') { copy_text(path)? } else { copy_text(dir)? };
+    url.try_push('/').map_err(|_| Error::OutOfMemory)?;
+    url.try_push_str(value).map_err(|_| Error::OutOfMemory)?;
     resolve(origin, &url)
 }
 
@@ -120,10 +126,11 @@ fn pt(text: &str) -> Option<u8> {
     if n > 127 { None } else { Some(n as u8) }
 }
 
-fn unsupported(kind: &str) -> Media {
-    Media { media: kind.to_string(), control: String::new(), payload_type: 0,
-        encoding: "unsupported".to_string(), clock_rate: 0, channels: None,
+fn unsupported(kind: &str) -> Result<Media, Error> {
+    Ok(Media { media: copy_text(kind)?, control: String::new(), payload_type: 0,
+        encoding: copy_text("unsupported")?, clock_rate: 0, channels: None,
         fmtp: String::new(), codec: Codec::Unsupported }
+    )
 }
 
 /// One payload type of an `m=` line, with the attributes that name it.
@@ -141,12 +148,13 @@ struct Section {
     control: Option<String>,
 }
 
-fn list(formats: &mut Vec<Format>, word: &str) {
-    let Some(id) = pt(word) else { return; };
+fn list(formats: &mut Vec<Format>, word: &str) -> Result<(), Error> {
+    let Some(id) = pt(word) else { return Ok(()); };
     for f in formats.iter() {
-        if f.id == id { return; }
+        if f.id == id { return Ok(()); }
     }
-    formats.push(Format { id, map: None, fmtp: None });
+    formats.try_push(Format { id, map: None, fmtp: None }).map_err(|_| Error::OutOfMemory)?;
+    Ok(())
 }
 
 // Vendor sections can name anything here. Without RTP payload types they have no
@@ -161,29 +169,30 @@ fn section(text: &str) -> Result<Section, Error> {
     let rtp = profile.eq_ignore_ascii_case("RTP/AVP") || profile.eq_ignore_ascii_case("RTP/AVP/TCP");
     if rtp && token(kind) && decimal(port).unwrap_or(65536) <= 65535 {
         for (i, word) in text.split_ascii_whitespace().enumerate() {
-            if i > 2 { list(&mut formats, word); }
+            if i > 2 { list(&mut formats, word)?; }
         }
     }
-    Ok(Section { kind: kind.to_string(), formats, control: None })
+    Ok(Section { kind: copy_text(kind)?, formats, control: None })
 }
 
 // The first of any repeated attribute wins. One that does not parse is left out,
 // so it can cost its own format support but never another stream.
-fn attribute(s: &mut Section, attr: &str) {
+fn attribute(s: &mut Section, attr: &str) -> Result<(), Error> {
     if let Some(control) = attr.strip_prefix("control:") {
-        if s.control.is_none() { s.control = Some(control.trim_ascii().to_string()); }
-        return;
+        if s.control.is_none() { s.control = Some(copy_text(control.trim_ascii())?); }
+        return Ok(());
     }
     let map = attr.strip_prefix("rtpmap:");
-    let Some(value) = map.or(attr.strip_prefix("fmtp:")) else { return; };
-    let Some((payload, config)) = value.split_once(' ') else { return; };
-    let Some(id) = pt(payload) else { return; };
+    let Some(value) = map.or(attr.strip_prefix("fmtp:")) else { return Ok(()); };
+    let Some((payload, config)) = value.split_once(' ') else { return Ok(()); };
+    let Some(id) = pt(payload) else { return Ok(()); };
     for f in &mut s.formats {
         if f.id == id {
             let slot = if map.is_some() { &mut f.map } else { &mut f.fmtp };
-            if slot.is_none() { *slot = Some(config.trim_ascii().to_string()); }
+            if slot.is_none() { *slot = Some(copy_text(config.trim_ascii())?); }
         }
     }
+    Ok(())
 }
 
 fn param<'a>(fmtp: &'a str, name: &str) -> Option<&'a str> {
@@ -201,24 +210,24 @@ fn sets(fmtp: &str, name: &str) -> Result<Vec<String>, Error> {
         let set = encoded.trim_ascii();
         if !set.is_empty() {
             if out.len() >= MAX_STREAMS { return Err(Error::Limit); }
-            out.push(set.to_string());
+            out.try_push(copy_text(set)?).map_err(|_| Error::OutOfMemory)?;
         }
     }
     Ok(out)
 }
 
-fn config(text: &str) -> Option<Vec<u8>> {
+fn config(text: &str) -> Result<Option<Vec<u8>>, Error> {
     let mut bytes = Vec::new();
     let mut high = None;
     for ch in text.chars() {
-        let nibble = ch.to_digit(16)? as u8;
+        let Some(nibble) = ch.to_digit(16).map(|n| n as u8) else { return Ok(None) };
         if let Some(first) = high {
-            bytes.push(first | nibble);
+            bytes.try_push(first | nibble).map_err(|_| Error::OutOfMemory)?;
             high = None;
         } else { high = Some(nibble << 4); }
     }
-    if high.is_some() || bytes.len() < 2 { return None; }
-    Some(bytes)
+    if high.is_some() || bytes.len() < 2 { return Ok(None); }
+    Ok(Some(bytes))
 }
 
 // AAC-hbr and AAC-lbr have fixed AU header layouts (RFC 3640 sections
@@ -278,7 +287,7 @@ fn codec(m: &Media) -> Result<Codec, Error> {
         }
     } else if m.media.eq_ignore_ascii_case("audio") {
         if name.eq_ignore_ascii_case("mpeg4-generic") && m.clock_rate != 0 {
-            if let Some(bytes) = config(param(fmtp, "config").unwrap_or("")) {
+            if let Some(bytes) = config(param(fmtp, "config").unwrap_or(""))? {
                 if aac_format(fmtp, &bytes, m.clock_rate).is_some() { return Ok(Codec::Aac(bytes)); }
             }
         }
@@ -315,20 +324,20 @@ fn static_map(pt: u8) -> Option<(&'static str, u32, u16)> {
 }
 
 fn media(kind: &str, f: &Format) -> Result<Media, Error> {
-    let mut m = unsupported(kind);
+    let mut m = unsupported(kind)?;
     m.payload_type = f.id;
-    if let Some(fmtp) = f.fmtp.as_ref() { m.fmtp.push_str(fmtp); }
+    if let Some(fmtp) = f.fmtp.as_ref() { m.fmtp.try_push_str(fmtp).map_err(|_| Error::OutOfMemory)?; }
     if let Some(map) = f.map.as_ref() {
         let mut parts = map.split('/');
         let name = parts.next().unwrap_or("").trim_ascii();
         if !token(name) { return Ok(m); }
-        m.encoding = name.to_string();
+        m.encoding = copy_text(name)?;
         m.clock_rate = decimal(parts.next().unwrap_or("").trim_ascii()).unwrap_or(0);
         if let Some(n) = decimal(parts.next().unwrap_or("").trim_ascii()) {
             if n > 0 && n <= 65535 { m.channels = Some(n as u16); }
         }
     } else if let Some((encoding, rate, channels)) = static_map(f.id) {
-        m.encoding = encoding.to_string();
+        m.encoding = copy_text(encoding)?;
         m.clock_rate = rate;
         if channels > 0 { m.channels = Some(channels); }
     }
@@ -345,7 +354,7 @@ fn pick(s: &Section) -> Result<Media, Error> {
         if !matches!(m.codec, Codec::Unsupported) { return Ok(m); }
         if first.is_none() { first = Some(m); }
     }
-    Ok(first.unwrap_or(unsupported(&s.kind)))
+    Ok(first.unwrap_or(unsupported(&s.kind)?))
 }
 
 /// Fails only on a broken session (the lines, the `m=` fields, or the aggregate
@@ -364,9 +373,9 @@ pub fn describe(base: &str, text: &str) -> Result<Description, Error> {
         if key.len() != 1 || !token(key) || key == "v" { return Err(Error::Sdp); }
         if key == "m" {
             if sections.len() >= MAX_STREAMS { return Err(Error::Limit); }
-            sections.push(section(value)?);
+            sections.try_push(section(value)?).map_err(|_| Error::OutOfMemory)?;
         } else if key == "a" {
-            if let Some(s) = sections.last_mut() { attribute(s, value.trim_ascii()); }
+            if let Some(s) = sections.last_mut() { attribute(s, value.trim_ascii())?; }
             else if let Some(url) = value.strip_prefix("control:") {
                 if control.is_some() { return Err(Error::Sdp); }
                 control = Some(resolve(base, url.trim_ascii())?);
@@ -374,7 +383,7 @@ pub fn describe(base: &str, text: &str) -> Result<Description, Error> {
         }
     }
     if sections.is_empty() { return Err(Error::Sdp); }
-    let aggregate = control.unwrap_or(base.to_string());
+    let aggregate = control.unwrap_or(copy_text(base)?);
     let mut media = Vec::new();
     // Relative controls must not multiply a long Content-Base by the stream count.
     let mut remaining = MAX_BYTES;
@@ -382,13 +391,16 @@ pub fn describe(base: &str, text: &str) -> Result<Description, Error> {
         let mut m = pick(s)?;
         if let Some(value) = s.control.as_ref() {
             // An asterisk or empty value inherits the base (RFC 2326 C.1.1).
-            if let Ok(url) = resolve(base, value) { m.control = url; }
-            else { m.codec = Codec::Unsupported; }
+            match resolve(base, value) {
+                Ok(url) => m.control = url,
+                Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+                Err(_) => m.codec = Codec::Unsupported,
+            }
         } else if sections.len() == 1 || !matches!(m.codec, Codec::Unsupported) {
-            m.control = aggregate.clone();
+            m.control = copy_text(&aggregate)?;
         }
         remaining = remaining.checked_sub(m.control.len()).ok_or(Error::Limit)?;
-        media.push(m);
+        media.try_push(m).map_err(|_| Error::OutOfMemory)?;
     }
     Ok(Description { control: aggregate, media })
 }

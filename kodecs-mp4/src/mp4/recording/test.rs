@@ -211,11 +211,11 @@ fn sparse_media_crosses_the_short_header_boundary_without_allocating_it() {
 		f.truncate(f.len() - 9);
 		let trun = f.windows(4).position(|w| w == b"trun").unwrap();
 		let h = api::write_header(u32::from_be_bytes(*b"mdat"), n.into()).unwrap();
-		assert_eq!(h.len(), if n == u32::MAX - 8 { 8 } else { 16 });
-		let offset = (f.len() + h.len()) as u32;
+		assert_eq!(h.1, if n == u32::MAX - 8 { 8 } else { 16 });
+		let offset = (f.len() + h.1) as u32;
 		f[trun + 12..trun + 16].copy_from_slice(&offset.to_be_bytes());
 		f[trun + 20..trun + 24].copy_from_slice(&n.to_be_bytes());
-		f.extend(h);
+		f.extend_from_slice(&h.0[..h.1]);
 		assert!(writer.fragment(&f, &[]).unwrap().is_empty());
 		head.extend(f);
 		let pos = head.len() as u64 + u64::from(n);

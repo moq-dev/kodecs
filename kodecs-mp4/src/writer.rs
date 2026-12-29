@@ -20,8 +20,8 @@ fn reserve(out: &mut Vec<u8>, len: usize) -> Result<()> {
 /// the announced body directly, without a usize conversion or payload buffer.
 pub(crate) fn write_header(out: &mut Vec<u8>, kind: u32, len: u64) -> Result<()> {
 	let header = api::write_header(kind, len).map_err(Error::fault)?;
-	reserve(out, header.len())?;
-	out.extend_from_slice(&header);
+	reserve(out, header.1)?;
+	out.extend_from_slice(header.0.get(..header.1).ok_or(Error::OutputOverflow)?);
 	Ok(())
 }
 
@@ -49,7 +49,7 @@ pub(crate) fn timing(
 	duration: Option<u64>,
 	language: Option<&str>,
 ) -> Result<()> {
-	let body = api::write_timing(
+	let (body, body_len) = api::write_timing(
 		kind,
 		value.get(),
 		duration,
@@ -63,7 +63,7 @@ pub(crate) fn timing(
 		},
 	)
 	.map_err(Error::fault)?;
-	append(out, kind, &body)
+	append(out, kind, body.get(..body_len).ok_or(Error::OutputOverflow)?)
 }
 
 pub(crate) fn constant_sizes(out: &mut Vec<u8>, size: NonZeroU32, count: u32) -> Result<()> {

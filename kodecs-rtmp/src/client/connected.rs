@@ -19,22 +19,29 @@ pub struct Connected {
 
 impl Connected {
 	/// Reads the command object of `connect`'s result.
-	pub(crate) fn parse(object: Value<'_>) -> Self {
+	pub(crate) fn parse(object: Value<'_>) -> Result<Self, crate::api::Amf0Error> {
 		let Some(properties) = object.get_object_properties() else {
-			return Self::default();
+			return Ok(Self::default());
 		};
 		let advertised = |name| {
 			properties
 				.get(name)
 				.filter(|value| !matches!(value, Value::Null | Value::Undefined))
 		};
-		let accepted =
-			|name| advertised(name).map(|value| parse_fourcc_info_map(value, FOURCC_CAN_DECODE | FOURCC_CAN_FORWARD));
-		Self {
+		let accepted = |name| {
+			advertised(name)
+				.map(|value| parse_fourcc_info_map(value, FOURCC_CAN_DECODE | FOURCC_CAN_FORWARD))
+				.transpose()
+		};
+		let video_fourccs = match accepted("videoFourCcInfoMap")? {
+			Some(value) => Some(value),
+			None => advertised("fourCcList").map(parse_fourcc_list).transpose()?,
+		};
+		Ok(Self {
 			caps_ex: parse_caps_ex(properties),
-			video_fourccs: accepted("videoFourCcInfoMap").or_else(|| advertised("fourCcList").map(parse_fourcc_list)),
-			audio_fourccs: accepted("audioFourCcInfoMap"),
-		}
+			video_fourccs,
+			audio_fourccs: accepted("audioFourCcInfoMap")?,
+		})
 	}
 }
 

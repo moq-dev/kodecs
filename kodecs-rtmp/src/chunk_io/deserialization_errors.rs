@@ -46,4 +46,8 @@ pub(crate) enum ChunkDeserializationError {
 	/// An earlier error ended the connection, so the chunk stream can no longer be decoded.
 	#[error("RTMP chunk stream failed earlier and cannot resume")]
 	Poisoned,
+
+	/// A bounded chunk-stream table could not grow without aborting.
+	#[error("RTMP chunk stream table ran out of memory")]
+	OutOfMemory,
 }

@@ -42,7 +42,7 @@ fn only<'a>(data: &'a [u8], want: u8) -> Result<Option<&'a [u8]>, Fault> {
 }
 
 /// The decoder config descriptor (ISO/IEC 14496-1 §7.2.6.6).
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub struct Esds<'a> {
     pub object_type: u8,
     pub max_bitrate: u32,

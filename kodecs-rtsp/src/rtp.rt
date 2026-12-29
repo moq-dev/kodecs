@@ -141,10 +141,10 @@ impl Receiver {
                 let hevc = matches!(self.format, Format::Hevc);
                 previous = self.video.boundary(at)?;
                 if let Some(unit) = self.video.push(hevc, at, marker, payload, self.limit)? {
-                    out.push(unit);
+                    out.try_push(unit).map_err(|_| Error::OutOfMemory)?;
                 }
             }
-            Format::Opus => out.push(opus(payload, at, self.limit)?),
+            Format::Opus => { out.try_push(opus(payload, at, self.limit)?).map_err(|_| Error::OutOfMemory)?; },
             Format::Aac { samples, lbr } => {
                 out = self.audio.aac(payload, at, marker, samples, lbr, self.limit)?;
             }
@@ -183,7 +183,7 @@ impl Receiver {
             let stamp = u32::from_be_bytes([m,n,o,p]);
             if let Some(clock) = self.clock {
                 if id == clock.source {
-                    reports.push(Report { ntp, timestamp: clock.extend(stamp)? });
+                    reports.try_push(Report { ntp, timestamp: clock.extend(stamp)? }).map_err(|_| Error::OutOfMemory)?;
                 }
             } else {
                 // Bound pre-roll to one mapping until a selected RTP packet

@@ -1,11 +1,11 @@
 //! ISO/IEC 14496-12 §§8.3, 8.6 and 8.7. Convert fragment runs into chunks
 //! and keep the original sample descriptions, language and display transforms.
 use crate::init::{add, put, put_long};
-use crate::metadata::{Layout, MDHD, MVHD, PLAIN, TKHD, track, write_timing};
+use crate::metadata::{Layout, MDHD, MVHD, PLAIN, TKHD, track, timing_vec};
 use crate::record::{Moment, Recorded, Recording, Samples, Window, TRAK, MOOV};
 use crate::stream::MDAT;
 use crate::table::{CO64, CTTS, ELST, STSC, STSS, STSZ, STTS};
-use crate::wire::{Fault, Reader, next_box, required, unique};
+use crate::wire::{append, push, Fault, Reader, next_box, required, unique};
 
 const MDIA: u32 = 0x6d646961;
 const MINF: u32 = 0x6d696e66;
@@ -73,9 +73,9 @@ fn count(n: usize) -> Result<u32, Fault> {
 
 fn rows(out: &mut Vec<u8>, kind: u32, n: u32, data: &[u8]) -> Result<(), Fault> {
     let mut body = Vec::new();
-    put(&mut body, 0);
-    put(&mut body, n);
-    body.extend_from_slice(data);
+    put(&mut body, 0)?;
+    put(&mut body, n)?;
+    append(&mut body, data)?;
     add(out, kind, body.as_slice())
 }
 
@@ -92,15 +92,15 @@ impl Times {
                 return Ok(());
             }
         }
-        self.runs.push((1, value));
+        push(&mut self.runs, (1, value))?;
         Ok(())
     }
 
     fn write(&self, out: &mut Vec<u8>, kind: u32, signed: bool) -> Result<(), Fault> {
         let mut data = Vec::new();
-        put(&mut data, if signed { 0x01000000 } else { 0 });
-        put(&mut data, count(self.runs.len())?);
-        for row in self.runs.iter() { put(&mut data, row.0); put(&mut data, row.1); }
+        put(&mut data, if signed { 0x01000000 } else { 0 })?;
+        put(&mut data, count(self.runs.len())?)?;
+        for row in self.runs.iter() { put(&mut data, row.0)?; put(&mut data, row.1)?; }
         add(out, kind, data.as_slice())
     }
 }
@@ -117,7 +117,7 @@ fn tables(stsd: &[u8], data: &Samples, p: Presentation) -> Result<Vec<u8>, Fault
     let mut number = 0u32;
     for frame in data.frames.iter() {
         number = number.checked_add(1).ok_or(Fault::Overflow)?;
-        if frame.sync { put(&mut sync, number); }
+        if frame.sync { put(&mut sync, number)?; }
         if frame.size != size { size = 0; }
         deltas.push(frame.delta)?;
         let value = (frame.cts as i128) + (p.shift as i128);
@@ -136,18 +136,18 @@ fn tables(stsd: &[u8], data: &Samples, p: Presentation) -> Result<Vec<u8>, Fault
     for block in data.chunks.iter() {
         chunk = chunk.checked_add(1).ok_or(Fault::TooLarge(CO64))?;
         if block.count != previous {
-            put(&mut map, chunk);
-            put(&mut map, block.count);
-            put(&mut map, 1);
+            put(&mut map, chunk)?;
+            put(&mut map, block.count)?;
+            put(&mut map, 1)?;
             previous = block.count;
         }
-        put_long(&mut locations, block.offset);
+        put_long(&mut locations, block.offset)?;
     }
     rows(&mut out, STSC, count(map.len() / 12)?, map.as_slice())?;
     let mut sizes = Vec::new();
-    put(&mut sizes, n);
+    put(&mut sizes, n)?;
     if size == 0 {
-        for frame in data.frames.iter() { put(&mut sizes, frame.size); }
+        for frame in data.frames.iter() { put(&mut sizes, frame.size)?; }
     }
     rows(&mut out, STSZ, size, sizes.as_slice())?;
     if composed { offsets.write(&mut out, CTTS, p.signed)?; }
@@ -162,18 +162,18 @@ fn edits(out: &mut Vec<u8>, p: Presentation) -> Result<(), Fault> {
     if p.media > i64::MAX as u64 { return Err(Fault::Overflow); }
     let mut list = Vec::new();
     let wide = p.start > u32::MAX as u64 || p.length > u32::MAX as u64 || p.media > i32::MAX as u64;
-    put(&mut list, if wide { 0x01000000 } else { 0 });
-    put(&mut list, if p.start == 0 { 1 } else { 2 });
+    put(&mut list, if wide { 0x01000000 } else { 0 })?;
+    put(&mut list, if p.start == 0 { 1 } else { 2 })?;
     for (length, start) in [(p.start, u64::MAX), (p.length, p.media)] {
         if start == u64::MAX && length == 0 { continue; }
         if wide {
-            put_long(&mut list, length);
-            put_long(&mut list, start);
+            put_long(&mut list, length)?;
+            put_long(&mut list, start)?;
         } else {
-            put(&mut list, u32::try_from(length).map_err(|_| Fault::Overflow)?);
-            put(&mut list, if start == u64::MAX { u32::MAX } else { u32::try_from(start).map_err(|_| Fault::Overflow)? });
+            put(&mut list, u32::try_from(length).map_err(|_| Fault::Overflow)?)?;
+            put(&mut list, if start == u64::MAX { u32::MAX } else { u32::try_from(start).map_err(|_| Fault::Overflow)? })?;
         }
-        put(&mut list, 0x10000);
+        put(&mut list, 0x10000)?;
     }
     let mut body = Vec::new();
     add(&mut body, ELST, list.as_slice())?;
@@ -185,7 +185,7 @@ fn retain(out: &mut Vec<u8>, body: &[u8], parent: u32, omit: &[u32]) -> Result<(
     for _ in body {
         let Some(child) = next_box(rest, Some(parent))? else { break };
         rest = child.rest;
-        if !omit.contains(&child.kind) { out.extend_from_slice(child.encoded); }
+        if !omit.contains(&child.kind) { append(out, child.encoded)?; }
     }
     Ok(())
 }
@@ -197,20 +197,20 @@ pub fn regular(source: &[u8], data: &Samples, p: Presentation, chapter: Option<u
     let (version, flags) = old.full(TKHD, 1, 15)?;
     old.take(if version == 1 { 32 } else { 20 })?;
     let duration = p.start.checked_add(p.length).ok_or(Fault::Overflow)?;
-    let mut tkhd = write_timing(TKHD, t.id, Some(duration), b"und", Layout {
+    let mut tkhd = timing_vec(TKHD, t.id, Some(duration), b"und", Layout {
         flags: if text { 6 } else { flags }, ..PLAIN
     })?;
     tkhd.truncate(36);
-    tkhd.extend_from_slice(old.take(12)?);
+    append(&mut tkhd, old.take(12)?)?;
     let volume = old.short()?;
-    tkhd.extend_from_slice(&(if t.handler == SOUN { 0x0100u16 } else { volume }).to_be_bytes());
-    tkhd.extend_from_slice(old.rest);
+    append(&mut tkhd, &(if t.handler == SOUN { 0x0100u16 } else { volume }).to_be_bytes())?;
+    append(&mut tkhd, old.rest)?;
     let mut out = Vec::new();
     add(&mut out, TKHD, tkhd.as_slice())?;
-    let mut mdhd = write_timing(MDHD, t.media.value, Some(p.decoded), b"und", PLAIN)?;
+    let mut mdhd = timing_vec(MDHD, t.media.value, Some(p.decoded), b"und", PLAIN)?;
     mdhd.truncate(32);
-    mdhd.extend_from_slice(&t.media.language.to_be_bytes());
-    mdhd.extend_from_slice(&[0, 0]);
+    append(&mut mdhd, &t.media.language.to_be_bytes())?;
+    append(&mut mdhd, &[0, 0])?;
     let mut media = Vec::new();
     add(&mut media, MDHD, mdhd.as_slice())?;
     retain(&mut media, required(source, Some(TRAK), MDIA)?, MDIA, &[MDHD, MINF])?;
@@ -223,7 +223,7 @@ pub fn regular(source: &[u8], data: &Samples, p: Presentation, chapter: Option<u
     add(&mut media, MINF, minf.as_slice())?;
     add(&mut out, MDIA, media.as_slice())?;
     edits(&mut out, p)?;
-    let mut refs = unique(source, Some(TRAK), TREF)?.unwrap_or(&[]).to_vec();
+    let mut refs = crate::wire::copy(unique(source, Some(TRAK), TREF)?.unwrap_or(&[]))?;
     if let Some(id) = chapter { add(&mut refs, CHAP, &id.to_be_bytes())?; }
     if !refs.is_empty() { add(&mut out, TREF, refs.as_slice())?; }
     retain(&mut out, source, TRAK, &[TKHD, EDTS, TREF, MDIA])?;
@@ -256,9 +256,9 @@ impl Recording {
             if m.first.is_none_or(|old| start.before(old)) { m.first = Some(start); }
             m.origin = m.origin.min(p.start);
             m.next = m.next.max(t.id.checked_add(1).ok_or(Fault::TooLarge(TRAK))?);
-            m.items.push(Item { index, id: t.id, video: t.handler == VIDE, enabled: t.enabled, p });
+            push(&mut m.items, Item { index, id: t.id, video: t.handler == VIDE, enabled: t.enabled, p })?;
         }
-        m.items.sort_by_key(|it| ((!it.video as u64) << 32) | it.id as u64);
+        m.items.sort_unstable_by_key(|it| ((!it.video as u64) << 32) | it.id as u64);
         for item in m.items.iter_mut() {
             item.p.start = item.p.start.checked_sub(m.origin).ok_or(Fault::Overflow)?;
             m.duration = m.duration.max(item.p.start.checked_add(item.p.length).ok_or(Fault::Overflow)?);
@@ -277,7 +277,7 @@ impl Recording {
             }
         }
         let mut movie = Vec::new();
-        add(&mut movie, MVHD, write_timing(MVHD, self.scale, Some(m.duration), b"und", Layout { next, ..PLAIN })?.as_slice())?;
+        add(&mut movie, MVHD, timing_vec(MVHD, self.scale, Some(m.duration), b"und", Layout { next, ..PLAIN })?.as_slice())?;
         let mut tail = Vec::new();
         let mut chapter = Vec::new();
         if !placed.is_empty() {
@@ -289,7 +289,7 @@ impl Recording {
             let id = if carrier == Some(item.id) { Some(m.next) } else { None };
             add(&mut movie, TRAK, regular(t.trak.as_slice(), &t.data, item.p, id, false)?.as_slice())?;
         }
-        movie.extend_from_slice(chapter.as_slice());
+        append(&mut movie, chapter.as_slice())?;
         add(&mut tail, MOOV, movie.as_slice())?;
         self.end.checked_add(tail.len() as u64).ok_or(Fault::Overflow)?;
         Ok(tail)

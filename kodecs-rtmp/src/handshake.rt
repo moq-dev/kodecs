@@ -14,6 +14,8 @@ pub enum HandshakeError {
     BadVersion,
     /// The handshake has already finished or failed.
     Finished,
+    /// The output or input buffer could not grow.
+    OutOfMemory,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -31,8 +33,7 @@ pub struct Handshake {
     stage: Stage,
     /// Bytes of a packet that is not whole. After completion, bytes after packet 2.
     input: Vec<u8>,
-    random: Vec<u8>,
-    ghost enough: { length random ≡ 1528 },
+    random: [u8; RANDOM],
 }
 
 impl Handshake {
@@ -41,19 +42,22 @@ impl Handshake {
         if random.len() != RANDOM {
             return None;
         }
-        let mut own = Vec::with_capacity(RANDOM);
-        own.extend_from_slice(random);
+        let mut own = [0; RANDOM];
+        own.copy_from_slice(random);
         Some(Handshake { stage: Stage::Start, input: Vec::new(), random: own })
     }
 
     /// Appends our version and packet 1 once. A client calls this first.
-    pub fn start(&mut self, out: &mut Vec<u8>) {
+    pub fn start(&mut self, out: &mut Vec<u8>) -> Result<(), HandshakeError> {
         if let Stage::Start = self.stage {
+            // Reserve the complete packet before changing state or writing any bytes.
+            out.try_reserve(PACKET + 1).map_err(|_| HandshakeError::OutOfMemory)?;
             self.stage = Stage::Version;
-            out.push(VERSION);
-            out.extend_from_slice(&[0; 8]);
-            out.extend_from_slice(self.random.as_slice());
+            out.try_push(VERSION).map_err(|_| HandshakeError::OutOfMemory)?;
+            out.try_extend_from_slice(&[0; 8]).map_err(|_| HandshakeError::OutOfMemory)?;
+            out.try_extend_from_slice(&self.random).map_err(|_| HandshakeError::OutOfMemory)?;
         }
+        Ok(())
     }
 
     /// Reads peer bytes, appending the packet 1 echo and reporting completion.
@@ -65,7 +69,7 @@ impl Handshake {
         if let Stage::Start | Stage::Version = self.stage {
             match rest {
                 &[] => {
-                    self.start(out);
+                    self.start(out)?;
                     return Ok(false);
                 }
                 &[version, ref after @ ..] => {
@@ -76,22 +80,26 @@ impl Handshake {
                     rest = after;
                 }
             }
-            self.start(out);
+            self.start(out)?;
             self.stage = Stage::Packet1;
         }
-        self.input.extend_from_slice(rest);
+        self.input.try_extend_from_slice(rest).map_err(|_| HandshakeError::OutOfMemory)?;
         if let Stage::Packet1 = self.stage {
             if self.input.len() < PACKET {
                 return Ok(false);
             }
-            out.extend_from_slice(&self.input[..PACKET]);
-            self.input = self.input.split_off(PACKET);
+            out.try_extend_from_slice(&self.input[..PACKET]).map_err(|_| HandshakeError::OutOfMemory)?;
+            let remaining = self.input.len() - PACKET;
+            self.input.copy_within(PACKET.., 0);
+            self.input.truncate(remaining);
             self.stage = Stage::Packet2;
         }
         if self.input.len() < PACKET {
             return Ok(false);
         }
-        self.input = self.input.split_off(PACKET);
+        let remaining = self.input.len() - PACKET;
+        self.input.copy_within(PACKET.., 0);
+        self.input.truncate(remaining);
         self.stage = Stage::Finished;
         Ok(true)
     }

@@ -75,6 +75,10 @@ pub(crate) enum Media {
 	Video(Bytes),
 }
 
+#[expect(
+	clippy::large_enum_variant,
+	reason = "the I/O state machine keeps one handshake state at a time"
+)]
 enum Handshaking {
 	Initial(Handshake),
 	InProgress(HandshakeInProgress),
@@ -233,7 +237,10 @@ impl Io {
 			Handshaking::Initial(handshake) => handshake.process_bytes(&greeting),
 			Handshaking::InProgress(handshake) => handshake.process_bytes(&greeting),
 		}
-		.map_err(|HandshakeError::BadVersionId| Error::Version)?;
+		.map_err(|error| match error {
+			HandshakeError::BadVersionId => Error::Version,
+			HandshakeError::OutOfMemory => Error::OutOfMemory,
+		})?;
 		match step {
 			HandshakeStep::InProgress {
 				handshake,

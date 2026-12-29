@@ -25,6 +25,8 @@ pub enum Amf0Error {
     UnexpectedEof,
     /// A string or a name isn't UTF-8.
     InvalidString(usize, usize),
+    /// A bounded output list could not grow without aborting.
+    OutOfMemory,
 }
 
 /// A value, whose text and contents are those of the message.
@@ -282,6 +284,8 @@ impl<'a> Reader<'a> {
 pub enum EncodeError {
     /// A string or a name is longer than 65,535 bytes.
     StringTooLong,
+    /// The output buffer could not grow.
+    OutOfMemory,
     /// A container whose contents aren't AMF0, which `decode` never gives.
     Invalid(Amf0Error),
 }
@@ -290,19 +294,19 @@ pub enum EncodeError {
 pub fn encode(value: Value<'_>, depth: usize, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     match value {
         Value::Number(bits) => {
-            out.push(NUMBER);
-            out.extend_from_slice(&bits.to_be_bytes());
+            out.try_push(NUMBER).map_err(|_| EncodeError::OutOfMemory)?;
+            out.try_extend_from_slice(&bits.to_be_bytes()).map_err(|_| EncodeError::OutOfMemory)?;
         }
         Value::Boolean(value) => {
-            out.push(BOOLEAN);
-            out.push(if value { 1 } else { 0 });
+            out.try_push(BOOLEAN).map_err(|_| EncodeError::OutOfMemory)?;
+            out.try_push(if value { 1 } else { 0 }).map_err(|_| EncodeError::OutOfMemory)?;
         }
         Value::Utf8String(text) => {
-            out.push(STRING);
+            out.try_push(STRING).map_err(|_| EncodeError::OutOfMemory)?;
             encode_string(text, out)?;
         }
-        Value::Null => out.push(NULL),
-        Value::Undefined => out.push(UNDEFINED),
+        Value::Null => out.try_push(NULL).map_err(|_| EncodeError::OutOfMemory)?,
+        Value::Undefined => out.try_push(UNDEFINED).map_err(|_| EncodeError::OutOfMemory)?,
         Value::Object(properties) => {
             if depth >= MAX_DEPTH {
                 return Err(EncodeError::Invalid(Amf0Error::MaxDepthExceeded));
@@ -322,7 +326,7 @@ pub fn encode(value: Value<'_>, depth: usize, out: &mut Vec<u8>) -> Result<(), E
 fn encode_object(properties: Properties<'_>, depth: usize, out: &mut Vec<u8>) -> Result<(), EncodeError>
     requires { depth < 64 }
 {
-    begin_object(out);
+    begin_object(out)?;
     let mut rest = properties;
     'properties: loop {
         match rest.next() {
@@ -334,7 +338,7 @@ fn encode_object(properties: Properties<'_>, depth: usize, out: &mut Vec<u8>) ->
             Err(error) => return Err(EncodeError::Invalid(error)),
         }
     }
-    end_object(out);
+    end_object(out)?;
     Ok(())
 }
 
@@ -343,7 +347,7 @@ fn encode_array(values: Values<'_>, depth: usize, out: &mut Vec<u8>) -> Result<(
 {
     // An array that was read has a count of 32 bits.
     let count = u32::try_from(values.count).unwrap_or(u32::MAX);
-    begin_array(count, out);
+    begin_array(count, out)?;
     let mut rest = values;
     'values: loop {
         match rest.next() {
@@ -357,8 +361,8 @@ fn encode_array(values: Values<'_>, depth: usize, out: &mut Vec<u8>) -> Result<(
 pub fn encode_string(text: &str, out: &mut Vec<u8>) -> Result<(), EncodeError> {
     match u16::try_from(text.len()) {
         Ok(count) => {
-            out.extend_from_slice(&count.to_be_bytes());
-            out.extend_from_slice(text.as_bytes());
+            out.try_extend_from_slice(&count.to_be_bytes()).map_err(|_| EncodeError::OutOfMemory)?;
+            out.try_extend_from_slice(text.as_bytes()).map_err(|_| EncodeError::OutOfMemory)?;
             Ok(())
         }
         Err(_) => Err(EncodeError::StringTooLong),
@@ -366,15 +370,15 @@ pub fn encode_string(text: &str, out: &mut Vec<u8>) -> Result<(), EncodeError> {
 }
 
 /// The Rust shell walks owned maps and arrays in the caller's iteration order.
-pub fn begin_object(out: &mut Vec<u8>) {
-    out.push(OBJECT);
+pub fn begin_object(out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    out.try_push(OBJECT).map_err(|_| EncodeError::OutOfMemory)
 }
 
-pub fn end_object(out: &mut Vec<u8>) {
-    out.extend_from_slice(&[0, 0, OBJECT_END]);
+pub fn end_object(out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    out.try_extend_from_slice(&[0, 0, OBJECT_END]).map_err(|_| EncodeError::OutOfMemory)
 }
 
-pub fn begin_array(count: u32, out: &mut Vec<u8>) {
-    out.push(STRICT_ARRAY);
-    out.extend_from_slice(&count.to_be_bytes());
+pub fn begin_array(count: u32, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+    out.try_push(STRICT_ARRAY).map_err(|_| EncodeError::OutOfMemory)?;
+    out.try_extend_from_slice(&count.to_be_bytes()).map_err(|_| EncodeError::OutOfMemory)
 }

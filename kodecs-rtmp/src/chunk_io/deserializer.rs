@@ -275,6 +275,7 @@ impl From<ChunkError> for ChunkDeserializationError {
 			ChunkError::InputLimit => Self::InputLimit,
 			ChunkError::InconsistentMessage(csid) => Self::InconsistentMessage { csid },
 			ChunkError::Poisoned => Self::Poisoned,
+			ChunkError::OutOfMemory => Self::OutOfMemory,
 		}
 	}
 }

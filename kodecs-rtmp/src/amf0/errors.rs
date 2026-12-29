@@ -32,6 +32,10 @@ pub enum Amf0DeserializationError {
 	/// UTF-8 this error will be raised.
 	#[error("Failed to read a utf8 string from the byte buffer: {0}")]
 	StringParseError(#[from] std::str::Utf8Error),
+
+	/// A bounded decode-side helper could not grow without aborting.
+	#[error("AMF0 input metadata ran out of memory")]
+	OutOfMemory,
 }
 
 /// Errors raised during to the serialization process
@@ -41,4 +45,8 @@ pub enum Amf0SerializationError {
 	/// An AMF0 string or object property name is longer than 65,535 bytes.
 	#[error("String length greater than 65,535")]
 	NormalStringTooLong,
+
+	/// The output buffer could not grow without aborting.
+	#[error("AMF0 output ran out of memory")]
+	OutOfMemory,
 }

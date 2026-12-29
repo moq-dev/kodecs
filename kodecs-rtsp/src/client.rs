@@ -67,6 +67,7 @@ impl fmt::Display for Error {
 			Self::Rtp => f.write_str("invalid RTP packet or source"),
 			Self::Rtcp => f.write_str("invalid RTCP packet"),
 			Self::Payload => f.write_str("invalid or unsupported RTP payload"),
+			Self::OutOfMemory => f.write_str("out of memory"),
 		}
 	}
 }

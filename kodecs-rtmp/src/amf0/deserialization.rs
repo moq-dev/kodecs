@@ -61,6 +61,7 @@ impl<'a> Values<'a> {
 				let end = bytes.len() - remaining;
 				Error::StringParseError(std::str::from_utf8(&bytes[end - len..end]).unwrap_err())
 			}
+			api::Amf0Error::OutOfMemory => Error::OutOfMemory,
 		}
 	}
 

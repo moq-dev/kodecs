@@ -9,6 +9,10 @@ use crate::messages::{MessageDeserializationError, MessageSerializationError};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+	/// A bounded protocol buffer could not grow without aborting.
+	#[error("RTMP output ran out of memory")]
+	OutOfMemory,
+
 	/// The peer opened with something other than plaintext RTMP's version 3.
 	#[error("the peer does not speak RTMP version 3")]
 	Version,
@@ -118,13 +122,17 @@ impl From<ChunkDeserializationError> for Error {
 			ChunkDeserializationError::InputLimit => Some(Limit::UndecodedInput),
 			_ => None,
 		};
-		limit.map_or_else(|| Self::Malformed(error.into()), Self::Limit)
+		match error {
+			ChunkDeserializationError::OutOfMemory => Self::OutOfMemory,
+			_ => limit.map_or_else(|| Self::Malformed(error.into()), Self::Limit),
+		}
 	}
 }
 
 impl From<MessageDeserializationError> for Error {
 	fn from(error: MessageDeserializationError) -> Self {
 		match error {
+			MessageDeserializationError::OutOfMemory => Self::OutOfMemory,
 			MessageDeserializationError::Amf0DeserializationError(
 				crate::amf0::Amf0DeserializationError::UnknownMarker {
 					marker: marker @ (0x04 | 0x07 | 0x0b..=0x11),
@@ -133,6 +141,9 @@ impl From<MessageDeserializationError> for Error {
 			MessageDeserializationError::Amf0DeserializationError(
 				crate::amf0::Amf0DeserializationError::MaxDepthExceeded,
 			) => Self::Limit(Limit::Amf0Depth),
+			MessageDeserializationError::Amf0DeserializationError(
+				crate::amf0::Amf0DeserializationError::OutOfMemory,
+			) => Self::OutOfMemory,
 			error => Self::Malformed(error.into()),
 		}
 	}
@@ -150,6 +161,7 @@ impl From<ChunkSerializationError> for Error {
 impl From<MessageSerializationError> for Error {
 	fn from(error: MessageSerializationError) -> Self {
 		match error {
+			MessageSerializationError::OutOfMemory => Self::OutOfMemory,
 			MessageSerializationError::Amf0SerializationError(error) => Self::Amf0(error),
 			MessageSerializationError::InvalidChunkSize => unreachable!("our chunk size is a valid constant"),
 		}

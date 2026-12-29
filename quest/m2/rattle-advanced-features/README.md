@@ -79,7 +79,7 @@ Shared rules for every child quest:
 ## Related
 
 - [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md)
-- [allows-fallible-alloc](/quest/m2/rattle-advanced-features/allows-fallible-alloc.md)
+- [kodecs#835](https://github.com/moq-dev/kodecs/issues/835)
 - [proof-hygiene-and-table-reflection](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
 - [kodecs-h264 encoder port](/quest/m2/rattle-port/kodecs-h264/encoder.md) - updated for untrusted-heuristic + verified-emitter split

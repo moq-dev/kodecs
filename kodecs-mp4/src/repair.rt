@@ -3,7 +3,7 @@
 use crate::chapter::{Finish, Mark, recover};
 use crate::record::{Recording, Moment, Window, bounded, file_type, SLOT, FREE, FTYP, MOOV, WIND};
 use crate::stream::{Limits, MDAT, MOOF};
-use crate::wire::{Fault, Reader, header};
+use crate::wire::{copy, push, Fault, Reader, header};
 
 #[derive(Clone, Copy, Drop)]
 struct Atom {
@@ -128,7 +128,7 @@ impl Recovery {
                 self.request(Step::Slot, self.end, self.end.checked_add(16).ok_or(Fault::Overflow)?)
             }
             Step::Slot => {
-                self.slot = data.to_vec();
+                self.slot = copy(data)?;
                 self.head(Step::Init, self.end, self.eof)
             }
             Step::Init => {
@@ -176,7 +176,7 @@ impl Recovery {
             }
             Step::Description => {
                 Recording::empty(self.file.limits).describe(data, false)?;
-                self.pending.push(data.to_vec());
+                push(&mut self.pending, copy(data)?)?;
                 self.initial = false;
                 self.next(self.end)
             }
@@ -207,7 +207,7 @@ impl Recovery {
                 Ok(())
             }
             Step::Trailer => {
-                self.trailer = data.to_vec();
+                self.trailer = copy(data)?;
                 self.step = Step::Done;
                 Ok(())
             }
@@ -231,12 +231,22 @@ impl Recovery {
             // A pre-shift recording has signed ctts and times its last
             // picture by its own decode delta. Accept only an exact rebuild.
             for legacy in [false, true] {
-                let Ok(m) = self.file.movie(legacy) else { continue };
-                if let Ok(placed) = recover(self.trailer.as_slice(), self.file.scale, m.duration) {
-                    if let Ok(tail) = self.file.trailer(&m, placed.as_slice()) {
-                        if tail == self.trailer { plan.kept = true; plan.tail = tail; break; }
-                    }
-                }
+                let m = match self.file.movie(legacy) {
+                    Ok(m) => m,
+                    Err(Fault::OutOfMemory) => return Err(Fault::OutOfMemory),
+                    Err(_) => continue,
+                };
+                let placed = match recover(self.trailer.as_slice(), self.file.scale, m.duration) {
+                    Ok(placed) => placed,
+                    Err(Fault::OutOfMemory) => return Err(Fault::OutOfMemory),
+                    Err(_) => continue,
+                };
+                let tail = match self.file.trailer(&m, placed.as_slice()) {
+                    Ok(tail) => tail,
+                    Err(Fault::OutOfMemory) => return Err(Fault::OutOfMemory),
+                    Err(_) => continue,
+                };
+                if tail == self.trailer { plan.kept = true; plan.tail = tail; break; }
             }
         }
         if plan.kept && self.slot == plan.mdat { return Ok(None); }

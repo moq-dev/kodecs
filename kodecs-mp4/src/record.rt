@@ -6,7 +6,7 @@ use crate::metadata::{MVHD, TKHD, Defaults, defaults, fragment_track, timing, tr
 use crate::sample::resolve;
 use crate::stream::{Limits, MDAT, MOOF};
 use crate::table::{table, sample, TRUN};
-use crate::wire::{Fault, Reader, find, header, next_box, required, write_header};
+use crate::wire::{append, append_header, copy, push, Fault, Reader, find, header, next_box, required, write_header};
 use std::collections::BTreeMap;
 
 pub const FTYP: u32 = 0x66747970;
@@ -134,7 +134,7 @@ impl Recorded {
         self.clock = time.checked_add(value.duration as u64).ok_or(Fault::Overflow)?;
         let cts = i64::try_from(pts.checked_sub(time as i128).ok_or(Fault::Overflow)?).map_err(|_| Fault::Overflow)?;
         self.shift = self.shift.max(cts.min(0).unsigned_abs());
-        self.data.frames.push(Frame { size: value.size, sync: value.sync, delta: value.duration, cts });
+        push(&mut self.data.frames, Frame { size: value.size, sync: value.sync, delta: value.duration, cts })?;
         Ok(())
     }
 }
@@ -177,13 +177,13 @@ impl Recording {
         recording.describe(moov.body, true)?;
         recording.reserved = ftyp.encoded.len() as u64;
         recording.window = window;
-        let mut out = ftyp.encoded.to_vec();
-        out.extend_from_slice(SLOT);
-        out.extend_from_slice(moov.encoded);
+        let mut out = copy(ftyp.encoded)?;
+        append(&mut out, SLOT)?;
+        append(&mut out, moov.encoded)?;
         if let Some(w) = window {
             w.validate()?;
             let mut times = Vec::new();
-            for t in [w.start, w.end] { put_long(&mut times, t.ticks); put_long(&mut times, t.scale); }
+            for t in [w.start, w.end] { put_long(&mut times, t.ticks)?; put_long(&mut times, t.scale)?; }
             let mut wind = Vec::new();
             add(&mut wind, WIND, times.as_slice())?;
             add(&mut out, FREE, wind.as_slice())?;
@@ -204,7 +204,7 @@ impl Recording {
             let Some(child) = find(rest, Some(MVEX), TREX)? else { break };
             rest = child.rest;
             let d = defaults(TREX, child.body)?;
-            if values.insert(d.id, d).is_some() { return Err(Fault::Invalid(TREX)); }
+            if values.try_put(d.id, d).map_err(|_| Fault::OutOfMemory)?.is_some() { return Err(Fault::Invalid(TREX)); }
         }
         let mut seen = BTreeMap::new();
         rest = movie;
@@ -213,7 +213,7 @@ impl Recording {
             rest = child.rest;
             let t = track(child.body)?;
             if t.chapters.is_some() { return Err(Fault::Unsupported(TRAK)); }
-            if seen.insert(t.id, true).is_some() { return Err(Fault::Invalid(TRAK)); }
+            if seen.try_put(t.id, true).map_err(|_| Fault::OutOfMemory)?.is_some() { return Err(Fault::Invalid(TRAK)); }
             let d = *values.get(&t.id).ok_or(Fault::Invalid(TREX))?;
             let entry = next_box(t.entries, Some(STSD))?.ok_or(Fault::Invalid(STSD))?;
             if !entry.rest.is_empty() || d.description.unwrap_or(1) != 1 { return Err(Fault::Unsupported(STSD)); }
@@ -237,17 +237,17 @@ impl Recording {
             if let Some(i) = self.ids.get(&t.id) {
                 let old = self.tracks.get_mut(*i).ok_or(Fault::Invalid(TRAK))?;
                 if t.media.value != old.scale || t.handler != old.handler { return Err(Fault::Invalid(TRAK)); }
-                old.trak = child.body.to_vec();
+                old.trak = copy(child.body)?;
                 old.defaults = d;
                 old.priming = priming;
                 old.enabled = enabled;
             } else {
-                self.ids.insert(t.id, self.tracks.len());
-                self.tracks.push(Recorded {
+                self.ids.try_put(t.id, self.tracks.len()).map_err(|_| Fault::OutOfMemory)?;
+                push(&mut self.tracks, Recorded {
                     id: t.id, scale: t.media.value, handler: t.handler, enabled, priming,
-                    trak: child.body.to_vec(), data: Samples::new(), first: 0, clock: 0,
+                    trak: copy(child.body)?, data: Samples::new(), first: 0, clock: 0,
                     earliest: 0, latest: 0, legacy_end: 0, shift: 0, initial, defaults: d,
-                });
+                })?;
             }
         }
         Ok(())
@@ -284,7 +284,7 @@ impl Recording {
             let i = *self.ids.get(&d.id).ok_or(Fault::Invalid(TRAK))?;
             if !self.tracks.get(i).ok_or(Fault::Invalid(TRAK))?.initial { late = true; }
         }
-        if late { prefix.extend_from_slice(write_header(FREE, length)?.as_slice()); }
+        if late { append_header(&mut prefix, FREE, length)?; }
         let at = self.end.checked_add(prefix.len() as u64).ok_or(Fault::Overflow)?;
         let body = at.checked_add(start).ok_or(Fault::Overflow)?;
         self.record(moof.body, at, body, payload)?;
@@ -332,7 +332,7 @@ impl Recording {
                     t.push(dts, v)?;
                     dts = dts.checked_add(v.duration as u64).ok_or(Fault::Overflow)?;
                 }
-                t.data.chunks.push(Block { offset, count: view.count });
+                push(&mut t.data.chunks, Block { offset, count: view.count })?;
             }
         }
         if !seen { return Err(Fault::Invalid(MOOF)); }

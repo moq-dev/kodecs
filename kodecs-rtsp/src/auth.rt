@@ -4,7 +4,7 @@ use crate::wire::{Error, MAX_BYTES, clean, token};
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Algorithm { Basic, Md5, Sha256 }
 
-#[derive(Clone, Drop)]
+#[derive(Drop)]
 pub struct Challenge {
     pub algorithm: Algorithm,
     pub realm: String,
@@ -13,6 +13,29 @@ pub struct Challenge {
     pub auth: bool,
     pub stale: bool,
     pub sess: bool,
+}
+
+fn copy_text(value: &str) -> Result<String, Error> {
+    let mut out = String::new();
+    out.try_push_str(value).map_err(|_| Error::OutOfMemory)?;
+    Ok(out)
+}
+
+impl Challenge {
+    pub fn try_clone(&self) -> Result<Challenge, Error> {
+        Ok(Challenge {
+            algorithm: self.algorithm,
+            realm: copy_text(&self.realm)?,
+            nonce: copy_text(&self.nonce)?,
+            opaque: match self.opaque.as_ref() {
+                Some(value) => Some(copy_text(value)?),
+                None => None,
+            },
+            auth: self.auth,
+            stale: self.stale,
+            sess: self.sess,
+        })
+    }
 }
 
 #[derive(Drop)]
@@ -28,11 +51,11 @@ struct Offer {
     malformed: bool,
 }
 
-fn empty(scheme: &str) -> Offer {
-    Offer {
-        scheme: scheme.to_string(), realm: None, nonce: None, algorithm: None,
+fn empty(scheme: &str) -> Result<Offer, Error> {
+    Ok(Offer {
+        scheme: copy_text(scheme)?, realm: None, nonce: None, algorithm: None,
         qop: None, opaque: None, stale: None, userhash: None, malformed: false,
-    }
+    })
 }
 
 /// The strongest usable challenge so far, and whether the peer offered Digest at all.
@@ -43,46 +66,47 @@ struct Choice {
 }
 
 /// Skip a challenge this client cannot answer. A skipped Digest still rules out Basic.
-fn accept(offer: Offer, choice: &mut Choice) {
+fn accept(offer: Offer, choice: &mut Choice) -> Result<(), Error> {
     let basic = offer.scheme.eq_ignore_ascii_case("Basic");
-    if !basic && !offer.scheme.eq_ignore_ascii_case("Digest") { return; }
+    if !basic && !offer.scheme.eq_ignore_ascii_case("Digest") { return Ok(()); }
     if !basic { choice.digest = true; }
-    if offer.malformed { return; }
-    let Some(realm) = offer.realm else { return; };
+    if offer.malformed { return Ok(()); }
+    let Some(realm) = offer.realm else { return Ok(()); };
     let mut algorithm = Algorithm::Basic;
     let mut sess = false;
     let mut nonce = String::new();
     let mut auth = false;
     let mut stale = false;
     if !basic {
-        let Some(value) = offer.nonce else { return; };
-        if value.is_empty() { return; }
+        let Some(value) = offer.nonce else { return Ok(()); };
+        if value.is_empty() { return Ok(()); }
         nonce = value;
-        let name = offer.algorithm.unwrap_or("MD5".to_string());
+        let name = match offer.algorithm { Some(value) => value, None => copy_text("MD5")? };
         sess = name.eq_ignore_ascii_case("MD5-sess") || name.eq_ignore_ascii_case("SHA-256-sess");
         if name.eq_ignore_ascii_case("MD5") || name.eq_ignore_ascii_case("MD5-sess") {
             algorithm = Algorithm::Md5;
         } else if name.eq_ignore_ascii_case("SHA-256") || name.eq_ignore_ascii_case("SHA-256-sess") {
             algorithm = Algorithm::Sha256;
-        } else { return; }
+        } else { return Ok(()); }
         if let Some(qop) = offer.qop {
             for mode in qop.split(',') {
                 if mode.trim_ascii().eq_ignore_ascii_case("auth") { auth = true; }
             }
-            if !auth { return; }
+            if !auth { return Ok(()); }
         }
         if let Some(value) = offer.stale {
             stale = value.eq_ignore_ascii_case("true");
-            if !stale && !value.eq_ignore_ascii_case("false") { return; }
+            if !stale && !value.eq_ignore_ascii_case("false") { return Ok(()); }
         }
         if let Some(hash) = offer.userhash {
-            if !hash.eq_ignore_ascii_case("false") { return; }
+            if !hash.eq_ignore_ascii_case("false") { return Ok(()); }
         }
     }
     if let Some(old) = choice.best.as_ref() {
-        if old.algorithm == Algorithm::Sha256 || basic || old.algorithm == algorithm { return; }
+        if old.algorithm == Algorithm::Sha256 || basic || old.algorithm == algorithm { return Ok(()); }
     }
     choice.best = Some(Challenge { algorithm, realm, nonce, opaque: offer.opaque, auth, stale, sess });
+    Ok(())
 }
 
 fn parameter(offer: &mut Offer, part: &str) -> Result<(), Error> {
@@ -95,15 +119,15 @@ fn parameter(offer: &mut Offer, part: &str) -> Result<(), Error> {
         let middle = rest.strip_suffix('"').ok_or(Error::Challenge)?;
         let mut escape = false;
         for ch in middle.chars() {
-            if escape { value.push(ch); escape = false; }
+            if escape { value.try_push(ch).map_err(|_| Error::OutOfMemory)?; escape = false; }
             else if ch == '\\' { escape = true; }
             else if ch == '"' { return Err(Error::Challenge); }
-            else { value.push(ch); }
+            else { value.try_push(ch).map_err(|_| Error::OutOfMemory)?; }
         }
         if escape { return Err(Error::Challenge); }
     } else {
         if !token(raw) { return Err(Error::Challenge); }
-        value.push_str(raw);
+        value.try_push_str(raw).map_err(|_| Error::OutOfMemory)?;
     }
     let slot = if key.eq_ignore_ascii_case("realm") { &mut offer.realm }
         else if key.eq_ignore_ascii_case("nonce") { &mut offer.nonce }
@@ -119,20 +143,25 @@ fn parameter(offer: &mut Offer, part: &str) -> Result<(), Error> {
 }
 
 // One comma-separated item: a parameter, or a scheme that may carry its first one.
-fn add(offer: &mut Offer, choice: &mut Choice, item: &str) {
+fn add(offer: &mut Offer, choice: &mut Choice, item: &str) -> Result<(), Error> {
     let part = item.trim_ascii();
-    if part.is_empty() { return; }
+    if part.is_empty() { return Ok(()); }
     let (word, rest) = part.split_once(' ').unwrap_or((part, ""));
     let mut param = part;
     if token(word) && !rest.trim_ascii_start().starts_with('=') {
-        let old = std::mem::replace(offer, empty(word));
-        accept(old, choice);
+        let old = std::mem::replace(offer, empty(word)?);
+        accept(old, choice)?;
         param = rest.trim_ascii_start();
     }
-    if param.is_empty() { return; }
+    if param.is_empty() { return Ok(()); }
     if offer.scheme.eq_ignore_ascii_case("Digest") || offer.scheme.eq_ignore_ascii_case("Basic") {
-        if parameter(offer, param).is_err() { offer.malformed = true; }
+        match parameter(offer, param) {
+            Ok(()) => {}
+            Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+            Err(_) => offer.malformed = true,
+        }
     }
+    Ok(())
 }
 
 /// Pick the strongest challenge. Offering any Digest rules out Basic, so an
@@ -141,24 +170,24 @@ pub fn choose(headers: &[String]) -> Result<Challenge, Error> {
     let mut choice = Choice { best: None, digest: false };
     for line in headers {
         if line.len() > MAX_BYTES || !clean(line) { return Err(Error::Challenge); }
-        let mut offer = empty("");
+        let mut offer = empty("")?;
         let mut item = String::new();
         let mut quoted = false;
         let mut escape = false;
         for ch in line.chars() {
             if ch == ',' && !quoted {
-                add(&mut offer, &mut choice, &item);
+                add(&mut offer, &mut choice, &item)?;
                 item.clear();
             } else {
-                item.push(ch);
+                item.try_push(ch).map_err(|_| Error::OutOfMemory)?;
                 if escape { escape = false; }
                 else if ch == '"' { quoted = !quoted; }
                 else if ch == '\\' && quoted { escape = true; }
             }
         }
         if quoted || escape { return Err(Error::Challenge); }
-        add(&mut offer, &mut choice, &item);
-        accept(offer, &mut choice);
+        add(&mut offer, &mut choice, &item)?;
+        accept(offer, &mut choice)?;
     }
     let best = choice.best.ok_or(Error::Challenge)?;
     if choice.digest && best.algorithm == Algorithm::Basic { return Err(Error::Challenge); }
@@ -167,5 +196,5 @@ pub fn choose(headers: &[String]) -> Result<Challenge, Error> {
 
 pub fn challenge(line: &str) -> Result<Challenge, Error> {
     if line.len() > MAX_BYTES { return Err(Error::Limit); }
-    choose(&[line.to_string()])
+    choose(&[copy_text(line)?])
 }

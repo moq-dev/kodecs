@@ -16,6 +16,10 @@ enum Role {
 }
 
 /// A handshake driven read by read, from either its first stage or a later one.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "the fuzz target keeps one handshake state at a time"
+)]
 pub(super) enum Stage {
 	Initial(Handshake),
 	InProgress(HandshakeInProgress),

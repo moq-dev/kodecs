@@ -1,8 +1,8 @@
 //! Minimal CMAF initialization synthesis. Codec records remain opaque sample
 //! entry bytes supplied by the caller.
-use crate::metadata::{write_timing, Layout, PLAIN, MDHD, MVHD, TKHD};
+use crate::metadata::{timing_vec, Layout, PLAIN, MDHD, MVHD, TKHD};
 use crate::stream::Values;
-use crate::wire::{write_header, Fault};
+use crate::wire::{append_header, append, push, copy, Fault};
 use std::collections::BTreeMap;
 
 const FTYP: u32 = 0x66747970;
@@ -44,17 +44,17 @@ pub struct InitTrack<'a> {
     pub media_start: Option<u64>,
 }
 
-pub fn put(out: &mut Vec<u8>, value: u32) { out.extend_from_slice(&value.to_be_bytes()); }
-pub fn put_long(out: &mut Vec<u8>, value: u64) { out.extend_from_slice(&value.to_be_bytes()); }
+pub fn put(out: &mut Vec<u8>, value: u32) -> Result<(), Fault> { append(out, &value.to_be_bytes()) }
+pub fn put_long(out: &mut Vec<u8>, value: u64) -> Result<(), Fault> { append(out, &value.to_be_bytes()) }
 
 pub fn add(out: &mut Vec<u8>, kind: u32, body: &[u8]) -> Result<(), Fault> {
-    out.extend_from_slice(write_header(kind, body.len() as u64)?.as_slice());
-    out.extend_from_slice(body);
+    append_header(out, kind, body.len() as u64)?;
+    append(out, body)?;
     Ok(())
 }
 
 fn track_header(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
-    write_timing(TKHD, track.id, None, b"und", Layout {
+    timing_vec(TKHD, track.id, None, b"und", Layout {
         volume: if track.kind == 1 { 0x0100 } else { 0 },
         width: (track.width as u32) << 16,
         height: (track.height as u32) << 16,
@@ -64,8 +64,8 @@ fn track_header(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
 
 fn sample_tables(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
     let mut stsd = Vec::new();
-    put(&mut stsd, 0);
-    put(&mut stsd, 1);
+    put(&mut stsd, 0)?;
+    put(&mut stsd, 1)?;
     add(&mut stsd, track.entry_kind, track.entry_body)?;
     let mut out = Vec::new();
     add(&mut out, STSD, stsd.as_slice())?;
@@ -78,8 +78,8 @@ fn sample_tables(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
 
 pub fn track_body(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
     let mut refs = Vec::new();
-    put(&mut refs, 0);
-    put(&mut refs, 1);
+    put(&mut refs, 0)?;
+    put(&mut refs, 1)?;
     add(&mut refs, URL, &[0, 0, 0, 1])?;
     let mut dinf = Vec::new();
     add(&mut dinf, DREF, refs.as_slice())?;
@@ -96,18 +96,18 @@ pub fn track_body(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
     let tables = sample_tables(track)?;
     add(&mut minf, STBL, tables.as_slice())?;
     let mut handler = Vec::new();
-    put(&mut handler, 0);
-    put(&mut handler, 0);
+    put(&mut handler, 0)?;
+    put(&mut handler, 0)?;
     put(&mut handler, match track.kind {
         0 => 0x76696465,
         1 => 0x736f756e,
         2 if subtitle => 0x73756274,
         2 => 0x74657874,
         _ => return Err(Fault::Invalid(TRAK)),
-    });
-    handler.extend_from_slice(&[0; 13]);
+    })?;
+    append(&mut handler, &[0; 13])?;
     let mut media = Vec::new();
-    add(&mut media, MDHD, write_timing(MDHD, track.timescale, Some(0), b"und", PLAIN)?.as_slice())?;
+    add(&mut media, MDHD, timing_vec(MDHD, track.timescale, Some(0), b"und", PLAIN)?.as_slice())?;
     add(&mut media, HDLR, handler.as_slice())?;
     add(&mut media, MINF, minf.as_slice())?;
     let mut out = Vec::new();
@@ -115,11 +115,11 @@ pub fn track_body(track: InitTrack<'_>) -> Result<Vec<u8>, Fault> {
     if let Some(start) = track.media_start {
         if start > i64::MAX as u64 { return Err(Fault::TooLarge(ELST)); }
         let mut edit = Vec::new();
-        put(&mut edit, 0x01000000);
-        put(&mut edit, 1);
-        put_long(&mut edit, 0);
-        put_long(&mut edit, start);
-        put(&mut edit, 0x00010000);
+        put(&mut edit, 0x01000000)?;
+        put(&mut edit, 1)?;
+        put_long(&mut edit, 0)?;
+        put_long(&mut edit, start)?;
+        put(&mut edit, 0x00010000)?;
         let mut edits = Vec::new();
         add(&mut edits, ELST, edit.as_slice())?;
         add(&mut out, EDTS, edits.as_slice())?;
@@ -135,21 +135,21 @@ pub fn init(brands: &[u8], tracks: Vec<InitTrack<'_>>) -> Result<Vec<u8>, Fault>
     let mut ids = BTreeMap::new();
     let mut largest = first.id;
     for track in tracks.iter() {
-        if track.id == 0 || track.timescale == 0 || track.kind > 2 || ids.insert(track.id, true).is_some() { return Err(Fault::Invalid(TRAK)); }
+        if track.id == 0 || track.timescale == 0 || track.kind > 2 || ids.try_put(track.id, true).map_err(|_| Fault::OutOfMemory)?.is_some() { return Err(Fault::Invalid(TRAK)); }
         largest = largest.max(track.id);
     }
     let next = largest.checked_add(1).ok_or(Fault::TooLarge(TRAK))?;
     let mut movie = Vec::new();
-    add(&mut movie, MVHD, write_timing(MVHD, first.timescale, None, b"und", Layout { next, ..PLAIN })?.as_slice())?;
+    add(&mut movie, MVHD, timing_vec(MVHD, first.timescale, None, b"und", Layout { next, ..PLAIN })?.as_slice())?;
     let mut mvex = Vec::new();
     for track in tracks.iter() {
         let mut trex = Vec::new();
-        put(&mut trex, 0);
-        put(&mut trex, track.id);
-        put(&mut trex, 1);
-        put(&mut trex, track.defaults.duration);
-        put(&mut trex, track.defaults.size);
-        put(&mut trex, track.defaults.flags);
+        put(&mut trex, 0)?;
+        put(&mut trex, track.id)?;
+        put(&mut trex, 1)?;
+        put(&mut trex, track.defaults.duration)?;
+        put(&mut trex, track.defaults.size)?;
+        put(&mut trex, track.defaults.flags)?;
         add(&mut mvex, TREX, trex.as_slice())?;
     }
     add(&mut movie, MVEX, mvex.as_slice())?;

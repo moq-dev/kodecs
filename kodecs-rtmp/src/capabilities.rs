@@ -28,30 +28,39 @@ pub(crate) fn parse_caps_ex(properties: Properties<'_>) -> u32 {
 	api::mask(properties.get("capsEx").map(Value::wire))
 }
 
-pub(crate) fn parse_fourcc_list(value: Value<'_>) -> FourCcSupport {
+pub(crate) fn parse_fourcc_list(value: Value<'_>) -> Result<FourCcSupport, api::Amf0Error> {
 	support(value, None)
 }
 
-pub(crate) fn parse_fourcc_info_map(value: Value<'_>, accepted: u32) -> FourCcSupport {
+pub(crate) fn parse_fourcc_info_map(value: Value<'_>, accepted: u32) -> Result<FourCcSupport, api::Amf0Error> {
 	support(value, Some(accepted))
 }
 
-fn support(value: Value<'_>, accepted: Option<u32>) -> FourCcSupport {
+fn support(value: Value<'_>, accepted: Option<u32>) -> Result<FourCcSupport, api::Amf0Error> {
 	let mut bytes = Vec::new();
-	let any = api::fourcc(value.wire(), accepted, &mut bytes).expect("validated AMF0 value");
+	let any = api::fourcc(value.wire(), accepted, &mut bytes)?;
 	let (codes, tail) = bytes.as_chunks::<4>();
 	assert!(tail.is_empty(), "native FourCC width");
-	let mut fourccs = codes.to_vec();
+	let mut fourccs = Vec::new();
+	fourccs
+		.try_reserve(codes.len())
+		.map_err(|_| api::Amf0Error::OutOfMemory)?;
+	fourccs.extend_from_slice(codes);
 	fourccs.sort_unstable();
 	fourccs.dedup();
-	FourCcSupport { any, fourccs }
+	Ok(FourCcSupport { any, fourccs })
 }
 
-pub(crate) fn merge_fourcc_support(target: &mut FourCcSupport, source: FourCcSupport) {
+pub(crate) fn merge_fourcc_support(target: &mut FourCcSupport, source: FourCcSupport) -> Result<(), api::Amf0Error> {
+	target
+		.fourccs
+		.try_reserve(source.fourccs.len())
+		.map_err(|_| api::Amf0Error::OutOfMemory)?;
 	target.any |= source.any;
 	target.fourccs.extend(source.fourccs);
 	target.fourccs.sort_unstable();
 	target.fourccs.dedup();
+	Ok(())
 }
 
 #[cfg(test)]

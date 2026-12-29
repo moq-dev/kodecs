@@ -7,7 +7,7 @@ use crate::table::{ELST, Table, edit};
 use crate::wire::Fault;
 
 /// What one shift can't express of an edit list.
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Partial {
     /// No edit shows the media.
     NoMedia,
@@ -20,7 +20,7 @@ pub enum Partial {
 }
 
 /// The shift of a track's samples, in ticks of its media.
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub struct Edit {
     /// The media time that is shown first.
     start: u64,

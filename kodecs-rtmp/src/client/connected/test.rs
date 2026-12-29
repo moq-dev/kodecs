@@ -7,7 +7,7 @@ fn object<const N: usize>(properties: [(&str, Amf0Value); N]) -> Amf0Value {
 
 fn parse(object: Amf0Value) -> Connected {
 	let encoded = amf0::serialize(&vec![object]).unwrap();
-	Connected::parse(Values::decode(&encoded).unwrap().next().unwrap())
+	Connected::parse(Values::decode(&encoded).unwrap().next().unwrap()).unwrap()
 }
 
 fn support(fourccs: &[&[u8; 4]]) -> Option<FourCcSupport> {
@@ -83,7 +83,7 @@ fn the_last_value_of_a_key_counts() {
 			b"\x00\x00\x09\x00\x00\x09",
 		]
 		.concat();
-		let connected = Connected::parse(Values::decode(&encoded).unwrap().next().unwrap());
+		let connected = Connected::parse(Values::decode(&encoded).unwrap().next().unwrap()).unwrap();
 		assert_eq!(connected.caps_ex, 0);
 		assert_eq!(connected.video_fourccs, support(&[b"av01"]));
 	}

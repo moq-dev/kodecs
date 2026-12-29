@@ -8,6 +8,10 @@ use std::io;
 /// deserialize a RTMP message
 #[derive(Debug, Error)]
 pub(crate) enum MessageDeserializationError {
+	/// A bounded message buffer could not grow without aborting.
+	#[error("RTMP message input ran out of memory")]
+	OutOfMemory,
+
 	/// The bytes or amf0 values contained in the message were not what were expected, and thus
 	/// the message could not be parsed.
 	#[error("The message was not encoded in an expected format")]

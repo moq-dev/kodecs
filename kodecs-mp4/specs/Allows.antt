@@ -1,0 +1,18 @@
+-- What this crate may do while reporting allocation failures.
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, fallible_allocations, no_more
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", fallible_allocations),
+  ("edit::rescale", no_more),
+  ("edit::rescale_up", no_more),
+  ("edit::impl-Edit::present", no_more),
+  ("edit::impl-Edit::decode", no_more),
+  ("edit::impl-Edit::delay", no_more),
+  ("edit::impl-Edit::is_past_end", no_more),
+  ("table::signed", no_more),
+  ("table::composition", no_more),
+]

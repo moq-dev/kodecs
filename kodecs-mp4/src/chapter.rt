@@ -4,7 +4,7 @@ use crate::init::{add, put, put_long, track_body, InitTrack};
 use crate::movie::{Movie, Presentation, regular, scale};
 use crate::record::{Block, Frame, Moment, Recording, Samples, MOOV, TRAK};
 use crate::stream::{Values, MDAT};
-use crate::wire::{Fault, Reader, next_box, required};
+use crate::wire::{append, push, Fault, Reader, next_box, required};
 
 const UDTA: u32 = 0x75647461;
 const CHPL: u32 = 0x6368706c;
@@ -20,6 +20,7 @@ pub struct Mark<'a> {
 pub struct Placed<'a> {
     start: u64,
     title: &'a [u8],
+    order: usize,
 }
 
 fn from_nero(units: u64, movie: u32) -> Result<u64, Fault> {
@@ -30,7 +31,7 @@ fn from_nero(units: u64, movie: u32) -> Result<u64, Fault> {
 fn place<'a>(r: &Recording, m: &Movie, marks: &[Mark<'a>]) -> Result<Vec<Placed<'a>>, Fault> {
     let mut all = Vec::new();
     let Some(first) = m.first else { return Ok(all) };
-    for mark in marks {
+    for (order, mark) in marks.iter().enumerate() {
         let time = mark.time;
         if time.scale == 0 { return Err(Fault::Invalid(CHPL)); }
         if let Some(w) = r.window {
@@ -41,15 +42,15 @@ fn place<'a>(r: &Recording, m: &Movie, marks: &[Mark<'a>]) -> Result<Vec<Placed<
         let relative = ticks.saturating_sub(m.origin as u128);
         if relative >= m.duration as u128 { continue; }
         let start = from_nero(scale(relative as u64, r.scale, UNITS)?, r.scale)?;
-        all.push(Placed { start, title: mark.title });
+        push(&mut all, Placed { start, title: mark.title, order })?;
     }
-    all.sort_by_key(|entry| entry.start);
+    all.sort_unstable_by_key(|entry| (entry.start, entry.order));
     let mut kept: Vec<Placed<'a>> = Vec::new();
     for entry in all.iter() {
         if let Some(last) = kept.last_mut() {
             if last.start == entry.start { *last = *entry; continue; }
         }
-        kept.push(*entry);
+        push(&mut kept, *entry)?;
     }
     Ok(kept)
 }
@@ -66,14 +67,14 @@ pub fn recover(data: &[u8], movie: u32, duration: u64) -> Result<Vec<Placed<'_>>
     r.word()?;
     let mut placed = Vec::new();
     let mut floor = 0;
-    for _ in 0..r.byte()? {
+    for order in 0..r.byte()? {
         let start = from_nero(r.long()?, movie)?;
         if start < floor || start >= duration { return Err(Fault::Invalid(CHPL)); }
         floor = start.saturating_add(1);
         let n = r.byte()?;
         let title = r.take(n as usize)?;
         std::str::from_utf8(title).map_err(|_| Fault::Invalid(CHPL))?;
-        placed.push(Placed { start, title });
+        push(&mut placed, Placed { start, title, order: order as usize })?;
     }
     Ok(placed)
 }
@@ -89,7 +90,7 @@ fn deltas(marks: &[Placed<'_>], movie: u32, duration: u64) -> Result<(u32, Vec<u
             if let Some(start) = previous {
                 let d = now.checked_sub(start).ok_or(Fault::Overflow)?;
                 if d > i32::MAX as u64 { break; }
-                values.push(d as u32);
+                push(&mut values, d as u32)?;
                 length = length.checked_add(d).ok_or(Fault::Overflow)?;
             }
             previous = Some(now);
@@ -98,7 +99,7 @@ fn deltas(marks: &[Placed<'_>], movie: u32, duration: u64) -> Result<(u32, Vec<u
             let end = scale(duration, movie, rate)?;
             let d = end.checked_sub(last).ok_or(Fault::Overflow)?;
             if d <= i32::MAX as u64 {
-                values.push(d as u32);
+                push(&mut values, d as u32)?;
                 if values.len() == marks.len() {
                     return Ok((rate, values, length.checked_add(d).ok_or(Fault::Overflow)?));
                 }
@@ -114,21 +115,21 @@ pub fn write(out: &mut Vec<u8>, chapter: &mut Vec<u8>, marks: &[Placed<'_>], m: 
     let (rate, times, length) = deltas(marks, movie, m.duration)?;
     let mut text = Vec::new();
     let mut list = Vec::new();
-    put(&mut list, 0x01000000);
-    put(&mut list, 0);
-    list.push(count);
+    put(&mut list, 0x01000000)?;
+    put(&mut list, 0)?;
+    push(&mut list, count)?;
     let mut data = Samples::new();
-    data.chunks.push(Block { offset: at.checked_add(8).ok_or(Fault::Overflow)?, count: count as u32 });
+    push(&mut data.chunks, Block { offset: at.checked_add(8).ok_or(Fault::Overflow)?, count: count as u32 })?;
     for (i, mark) in marks.iter().enumerate() {
         let n = u8::try_from(mark.title.len()).map_err(|_| Fault::TooLarge(CHPL))?;
-        put_long(&mut list, scale(mark.start, movie, UNITS)?);
-        list.push(n);
-        list.extend_from_slice(mark.title);
-        text.extend_from_slice(&(n as u16).to_be_bytes());
-        text.extend_from_slice(mark.title);
+        put_long(&mut list, scale(mark.start, movie, UNITS)?)?;
+        push(&mut list, n)?;
+        append(&mut list, mark.title)?;
+        append(&mut text, &(n as u16).to_be_bytes())?;
+        append(&mut text, mark.title)?;
         add(&mut text, 0x656e6364, &[0, 0, 1, 0])?; // encd: UTF-8
         let delta = *times.get(i).ok_or(Fault::Invalid(CHPL))?;
-        data.frames.push(Frame { size: n as u32 + 14, sync: true, delta, cts: 0 });
+        push(&mut data.frames, Frame { size: n as u32 + 14, sync: true, delta, cts: 0 })?;
     }
     let init = InitTrack {
         id: m.next, timescale: rate, kind: 2, width: 0, height: 0, entry_kind: 0x74783367,
@@ -164,9 +165,9 @@ impl Recording {
         let placed = place(self, &m, marks.as_slice())?;
         let tail = self.trailer(&m, placed.as_slice())?;
         let mut mdat = Vec::new();
-        put(&mut mdat, 1);
-        put(&mut mdat, MDAT);
-        put_long(&mut mdat, self.end.checked_sub(self.reserved).ok_or(Fault::Overflow)?);
+        put(&mut mdat, 1)?;
+        put(&mut mdat, MDAT)?;
+        put_long(&mut mdat, self.end.checked_sub(self.reserved).ok_or(Fault::Overflow)?)?;
         Ok(Finish { offset: self.end, tail, reserved: self.reserved, mdat, reopen: false, kept: false })
     }
 }

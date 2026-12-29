@@ -1,7 +1,7 @@
 //! Bounded timed-text sample framing. WebVTT cues are nested boxes, while
 //! TTML samples are UTF-8 payloads validated without interpretation.
 use core::slice::words::find_byte;
-use crate::wire::{Fault, write_header};
+use crate::wire::{append_header, append, Fault};
 
 const WVTT: u32 = 0x77767474;
 const VTT_CUE: u32 = 0x76747463;
@@ -14,9 +14,8 @@ const VTTA: u32 = 0x76747461;
 const STPP: u32 = 0x73747070;
 
 fn add(out: &mut Vec<u8>, kind: u32, body: &[u8]) -> Result<(), Fault> {
-    let header = write_header(kind, body.len() as u64)?;
-    out.extend_from_slice(header.as_slice());
-    out.extend_from_slice(body);
+    append_header(out, kind, body.len() as u64)?;
+    append(out, body)?;
     Ok(())
 }
 

@@ -16,7 +16,7 @@ pub enum Control {
 pub enum Body { Audio, Video, Control(Control), Unknown }
 
 #[derive(Clone, Copy, Drop)]
-pub enum MessageError { Truncated, Invalid }
+pub enum MessageError { Truncated, Invalid, OutOfMemory }
 
 fn word(data: &[u8]) -> Result<u32, MessageError> {
     match data {
@@ -69,37 +69,38 @@ pub fn decode_body(kind: u8, data: &[u8]) -> Result<Body, MessageError> {
     }))
 }
 
-fn event(out: &mut Vec<u8>, code: u16, value: u32) {
-    out.extend_from_slice(&code.to_be_bytes());
-    out.extend_from_slice(&value.to_be_bytes());
+fn event(out: &mut Vec<u8>, code: u16, value: u32) -> Result<(), MessageError> {
+    out.try_extend_from_slice(&code.to_be_bytes()).map_err(|_| MessageError::OutOfMemory)?;
+    out.try_extend_from_slice(&value.to_be_bytes()).map_err(|_| MessageError::OutOfMemory)?;
+    Ok(())
 }
 
-pub fn encode_control(control: Control, out: &mut Vec<u8>) -> bool {
+pub fn encode_control(control: Control, out: &mut Vec<u8>) -> Result<(), MessageError> {
     match control {
         Control::Chunk(size) => {
-            if size == 0 || size as usize > MAX_CHUNK { return false; }
-            out.extend_from_slice(&size.to_be_bytes());
+            if size == 0 || size as usize > MAX_CHUNK { return Err(MessageError::Invalid); }
+            out.try_extend_from_slice(&size.to_be_bytes()).map_err(|_| MessageError::OutOfMemory)?;
         }
         Control::Abort(value) | Control::Ack(value) | Control::Window(value) =>
-            out.extend_from_slice(&value.to_be_bytes()),
+            out.try_extend_from_slice(&value.to_be_bytes()).map_err(|_| MessageError::OutOfMemory)?,
         Control::Peer(size, kind) => {
-            out.extend_from_slice(&size.to_be_bytes());
-            out.push(match kind { Bandwidth::Hard => 0, Bandwidth::Soft => 1, Bandwidth::Dynamic => 2 });
+            out.try_extend_from_slice(&size.to_be_bytes()).map_err(|_| MessageError::OutOfMemory)?;
+            out.try_push(match kind { Bandwidth::Hard => 0, Bandwidth::Soft => 1, Bandwidth::Dynamic => 2 }).map_err(|_| MessageError::OutOfMemory)?;
         }
-        Control::Begin(id) => event(out, 0, id),
-        Control::Eof(id) => event(out, 1, id),
-        Control::Dry(id) => event(out, 2, id),
+        Control::Begin(id) => event(out, 0, id)?,
+        Control::Eof(id) => event(out, 1, id)?,
+        Control::Dry(id) => event(out, 2, id)?,
         Control::Buffer(id, length) => {
-            event(out, 3, id);
-            out.extend_from_slice(&length.to_be_bytes());
+            event(out, 3, id)?;
+            out.try_extend_from_slice(&length.to_be_bytes()).map_err(|_| MessageError::OutOfMemory)?;
         }
-        Control::Recorded(id) => event(out, 4, id),
-        Control::Ping(time) => event(out, 6, time),
-        Control::Pong(time) => event(out, 7, time),
-        Control::Empty(id) => event(out, 31, id),
-        Control::Ready(id) => event(out, 32, id),
+        Control::Recorded(id) => event(out, 4, id)?,
+        Control::Ping(time) => event(out, 6, time)?,
+        Control::Pong(time) => event(out, 7, time)?,
+        Control::Empty(id) => event(out, 31, id)?,
+        Control::Ready(id) => event(out, 32, id)?,
     }
-    true
+    Ok(())
 }
 
 pub fn command_body(kind: u8, data: &[u8]) -> Option<&[u8]> {

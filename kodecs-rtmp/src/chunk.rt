@@ -24,6 +24,8 @@ pub enum ChunkError {
     InconsistentMessage(u32),
     /// There was an error before.
     Poisoned,
+    /// A bounded chunk-stream table could not grow.
+    OutOfMemory,
 }
 
 /// Where one message's bytes are in the caller's buffer: a chunk, and the chunks that follow it at once on the same chunk
@@ -248,7 +250,7 @@ impl Decoder {
                 }
                 // Until all of its first chunk is here, the peer can only go on with the same full header.
                 let header = Header { timestamp: 0, field: 0, length: 0, kind: 0, stream: 0 };
-                self.streams.push(Stream { csid, header, assembly: None });
+                self.streams.try_push(Stream { csid, header, assembly: None }).map_err(|_| ChunkError::OutOfMemory)?;
                 self.streams.len() - 1
             }
         };

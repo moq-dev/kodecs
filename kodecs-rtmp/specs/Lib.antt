@@ -1,3 +1,4 @@
+pub mod Allows
 -- What a peer has promised, which is what the decoder charges it for.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.kodecs_rtmp.types use chunk-Assembly, chunk-Decoder, chunk-Stream

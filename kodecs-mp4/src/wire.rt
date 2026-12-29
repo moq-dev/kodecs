@@ -1,6 +1,6 @@
 //! ISO/IEC 14496-12 §4.2. Size excludes the header internally, including for largesize.
 
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Fault {
     Truncated,
     ShortBody(u32),
@@ -30,10 +30,12 @@ pub enum Fault {
     Rewind(u32, i64, i64),
     /// A time that 64 bits don't hold.
     Overflow,
+    /// A bounded output allocation could not be made.
+    OutOfMemory,
 }
 
 /// What a track's sample tables disagree on.
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Mismatch {
     NoChunks,
     ChunkOrder,
@@ -85,7 +87,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub struct BoxHeader {
     pub kind: u32,
     pub size: Option<u64>,
@@ -103,7 +105,7 @@ pub fn header(data: &[u8]) -> Result<BoxHeader, Fault> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub struct BoxRef<'a> {
     pub kind: u32,
     pub encoded: &'a [u8],
@@ -142,18 +144,49 @@ pub fn encoded_size(kind: u32, body: u64) -> Result<u64, Fault> {
     body.checked_add(len).ok_or(Fault::TooLarge(kind))
 }
 
-pub fn write_header(kind: u32, body: u64) -> Result<Vec<u8>, Fault> {
-    let size = encoded_size(kind, body)?;
-    let mut out = Vec::new();
-    if let Ok(small) = u32::try_from(size) {
-        out.extend_from_slice(&small.to_be_bytes());
-        out.extend_from_slice(&kind.to_be_bytes());
+/// Appends bytes without an aborting allocation.
+pub fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Fault> {
+    out.try_extend_from_slice(bytes).map_err(|_| Fault::OutOfMemory)
+}
+
+/// Pushes one value without an aborting allocation.
+pub fn push<T: Drop>(out: &mut Vec<T>, value: T) -> Result<(), Fault> {
+    if let Err(value) = out.try_push(value) {
+        core::mem::drop(value);
+        Err(Fault::OutOfMemory)
     } else {
-        out.extend_from_slice(&1u32.to_be_bytes());
-        out.extend_from_slice(&kind.to_be_bytes());
-        out.extend_from_slice(&size.to_be_bytes());
+        Ok(())
     }
+}
+
+/// Copies a byte slice into a fallible vector.
+pub fn copy(bytes: &[u8]) -> Result<Vec<u8>, Fault> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes.len()).map_err(|_| Fault::OutOfMemory)?;
+    append(&mut out, bytes)?;
     Ok(out)
+}
+
+/// Appends a stack-written box header to an output vector.
+pub fn append_header(out: &mut Vec<u8>, kind: u32, body: u64) -> Result<(), Fault> {
+    let (bytes, len) = write_header(kind, body)?;
+    if len == 8 { append(out, &bytes[..8]) } else { append(out, &bytes[..16]) }
+}
+
+/// Writes a box header into stack storage. The returned length is 8 or 16.
+pub fn write_header(kind: u32, body: u64) -> Result<([u8; 16], usize), Fault> {
+    let size = encoded_size(kind, body)?;
+    let mut out = [0u8; 16];
+    if let Ok(small) = u32::try_from(size) {
+        out[..4].copy_from_slice(&small.to_be_bytes());
+        out[4..8].copy_from_slice(&kind.to_be_bytes());
+        Ok((out, 8))
+    } else {
+        out[..4].copy_from_slice(&1u32.to_be_bytes());
+        out[4..8].copy_from_slice(&kind.to_be_bytes());
+        out[8..16].copy_from_slice(&size.to_be_bytes());
+        Ok((out, 16))
+    }
 }
 
 impl<'a> Reader<'a> {

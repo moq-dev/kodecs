@@ -5,6 +5,12 @@ use crate::sdp::{Codec, Description, content_base, content_location, describe, r
 use crate::wire::{Error, Header, MAX_BYTES, MAX_STREAMS, decimal, header, token};
 use core::slice::{are_bytes, words::find_byte};
 
+fn copy_text(value: &str) -> Result<String, Error> {
+    let mut out = String::new();
+    out.try_push_str(value).map_err(|_| Error::OutOfMemory)?;
+    Ok(out)
+}
+
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 enum Phase { Describe, Setup, Play, Streaming, Keepalive, Teardown, Closed }
 
@@ -157,13 +163,14 @@ fn origins(base: &str, info: &str) -> Result<Vec<Origin>, Error> {
         let parsed = match origin(base, entry) {
             Ok(origin) => origin,
             Err(Error::Limit) => return Err(Error::Limit),
+            Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
             Err(_) => {
                 malformed = true;
                 continue;
             }
         };
         remaining = remaining.checked_sub(parsed.url.len()).ok_or(Error::Limit)?;
-        out.push(parsed);
+        out.try_push(parsed).map_err(|_| Error::OutOfMemory)?;
     }
     if malformed { Ok(Vec::new()) } else { Ok(out) }
 }
@@ -172,7 +179,7 @@ impl Driver {
     pub fn new(url: &str, authenticated: bool) -> Result<Driver, Error> {
         let base = resolve(url, "")?;
         Ok(Driver {
-            url: url.to_string(), base, phase: Phase::Describe, tracks: Vec::new(),
+            url: copy_text(url)?, base, phase: Phase::Describe, tracks: Vec::new(),
             next: 0, id: String::new(), interval: 30000, deadline: None, cseq: 0, sent: None,
             authenticated, challenge: None, count: 0, retried: false, stopping: false,
             message: Vec::new(), head: None, packet: Vec::new(), frame: None,
@@ -222,12 +229,12 @@ impl Driver {
             self.deadline = None;
         }
         let mut channels = None;
-        let mut url = self.url.clone();
+        let mut url = copy_text(&self.url)?;
         let method = match self.phase {
             Phase::Describe => "DESCRIBE",
             Phase::Setup => {
                 let track = self.tracks.get(self.next).ok_or(Error::State)?;
-                url = track.url.clone();
+                url = copy_text(&track.url)?;
                 channels = Some(self.available()?);
                 "SETUP"
             }
@@ -236,13 +243,18 @@ impl Driver {
             Phase::Teardown => "TEARDOWN",
             _ => return Err(Error::State),
         };
-        self.cseq = self.cseq.checked_add(1).ok_or(Error::Limit)?;
-        if self.challenge.is_some() {
-            self.count = self.count.checked_add(1).ok_or(Error::Limit)?;
-        }
+        let cseq = self.cseq.checked_add(1).ok_or(Error::Limit)?;
+        let count = if self.challenge.is_some() { self.count.checked_add(1).ok_or(Error::Limit)? } else { self.count };
+        let challenge = match self.challenge.as_ref() {
+            Some(challenge) => Some(challenge.try_clone()?),
+            None => None,
+        };
+        let request = Request { method: copy_text(method)?, url, cseq,
+            session: copy_text(&self.id)?, channels, challenge, count };
+        self.cseq = cseq;
+        self.count = count;
         self.sent = Some(now);
-        Ok(Some(Request { method: method.to_string(), url, cseq: self.cseq,
-            session: self.id.clone(), channels, challenge: self.challenge.clone(), count: self.count }))
+        Ok(Some(request))
     }
 
     fn retry(&mut self, h: &Header) -> Result<Signal, Error> {
@@ -268,16 +280,29 @@ impl Driver {
         let kind = h.content_type.split(';').next().unwrap_or("").trim_ascii();
         if !h.content_type.is_empty() && !kind.eq_ignore_ascii_case("application/sdp") { return Err(Error::Sdp); }
         // RFC 2326 C.1.1 order, ending at the request URL. Both are pinned to its authority.
-        if let Ok(base) = content_base(&self.url, &h.base) { self.base = base; }
-        else if let Ok(base) = content_location(&self.url, &h.location) { self.base = base; }
+        let base = match content_base(&self.url, &h.base) {
+            Ok(base) => Some(base),
+            Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+            Err(_) => match content_location(&self.url, &h.location) {
+                Ok(base) => Some(base),
+                Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+                Err(_) => None,
+            },
+        };
         let text = std::str::from_utf8(body).map_err(|_| Error::Sdp)?;
-        let desc = describe(&self.base, text)?;
-        self.url = desc.control.clone();
+        let described_base = base.as_deref().unwrap_or(&self.base);
+        let desc = describe(described_base, text)?;
+        let url = copy_text(&desc.control)?;
+        let mut tracks = Vec::new();
+        tracks.try_reserve(desc.media.len()).map_err(|_| Error::OutOfMemory)?;
         for (i, m) in desc.media.iter().enumerate() {
             if !matches!(m.codec, Codec::Unsupported) {
-                self.tracks.push(Track { stream: i, url: m.control.clone(), channels: None });
+                tracks.try_push(Track { stream: i, url: copy_text(&m.control)?, channels: None }).map_err(|_| Error::OutOfMemory)?;
             }
         }
+        if let Some(base) = base { self.base = base; }
+        self.url = url;
+        self.tracks = tracks;
         self.phase = if self.tracks.is_empty() { Phase::Closed } else { Phase::Setup };
         Ok(Signal::Described(desc))
     }
@@ -297,7 +322,7 @@ impl Driver {
         if self.phase == Phase::Describe { return self.described(&h, body); }
         if !refused && !h.session.is_empty() {
             let (id, interval) = session(&h.session)?;
-            if self.id.is_empty() { self.id.push_str(id); }
+            if self.id.is_empty() { self.id.try_push_str(id).map_err(|_| Error::OutOfMemory)?; }
             if self.id.as_str() != id { return Err(Error::Session); }
             if let Some(half) = interval { self.interval = half; }
         } else if self.phase == Phase::Setup { return Err(Error::Session); }
@@ -346,7 +371,7 @@ impl Driver {
 
     fn append_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.len() > MAX_BYTES.saturating_sub(self.message.len()) { return Err(Error::Limit); }
-        self.message.extend_from_slice(bytes);
+        self.message.try_extend_from_slice(bytes).map_err(|_| Error::OutOfMemory)?;
         Ok(())
     }
 
@@ -367,10 +392,10 @@ impl Driver {
                 let tail = data.get(index..).ok_or(Error::Channel)?;
                 if need == 0 || size > MAX_BYTES { return Err(Error::Channel); }
                 if tail.len() < need {
-                    self.packet.extend_from_slice(tail);
+                    self.packet.try_extend_from_slice(tail).map_err(|_| Error::OutOfMemory)?;
                     return Ok((data.len(), Signal::More));
                 }
-                self.packet.extend_from_slice(&tail[..need]);
+                self.packet.try_extend_from_slice(tail.get(..need).ok_or(Error::Channel)?).map_err(|_| Error::OutOfMemory)?;
                 self.frame = None;
                 let end = index.checked_add(need).ok_or(Error::Limit)?;
                 let payload = std::mem::take(&mut self.packet);
@@ -380,7 +405,7 @@ impl Driver {
             }
             if !self.packet.is_empty() {
                 if self.packet.len() > 1 || self.message.is_empty() || self.splices(byte) {
-                    self.packet.push(byte);
+                    self.packet.try_push(byte).map_err(|_| Error::OutOfMemory)?;
                     if self.packet.len() == 4 {
                         let channel = self.packet[1];
                         let n = u16::from_be_bytes([self.packet[2], self.packet[3]]);
@@ -400,7 +425,7 @@ impl Driver {
                 let need = h.length.checked_sub(self.message.len()).ok_or(Error::Header)?;
                 let tail = data.get(index..).ok_or(Error::Header)?;
                 let take = need.min(tail.len());
-                self.message.extend_from_slice(&tail[..take]);
+                self.message.try_extend_from_slice(tail.get(..take).ok_or(Error::Header)?).map_err(|_| Error::OutOfMemory)?;
                 if take < need { return Ok((data.len(), Signal::More)); }
                 let h = self.head.take().ok_or(Error::State)?;
                 let body = std::mem::take(&mut self.message);
@@ -408,7 +433,7 @@ impl Driver {
                 return Ok((end, self.response(now, h, &body)?));
             }
             if byte == b'$' {
-                self.packet.push(byte);
+                self.packet.try_push(byte).map_err(|_| Error::OutOfMemory)?;
                 continue;
             }
             // Blank lines between messages belong to neither.

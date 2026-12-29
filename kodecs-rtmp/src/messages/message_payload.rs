@@ -101,6 +101,7 @@ impl MessagePayload {
 		api::decode_body(self.type_id, &self.data).map_err(|error| match error {
 			api::MessageError::Invalid => MessageDeserializationError::InvalidMessageFormat,
 			api::MessageError::Truncated => std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into(),
+			api::MessageError::OutOfMemory => MessageDeserializationError::OutOfMemory,
 		})
 	}
 
@@ -139,8 +140,11 @@ impl MessagePayload {
 
 			other => {
 				let mut out = Vec::with_capacity(10);
-				if !api::encode_control(other.control().expect("control message"), &mut out) {
-					return Err(MessageSerializationError::InvalidChunkSize);
+				match api::encode_control(other.control().expect("control message"), &mut out) {
+					Ok(()) => {}
+					Err(api::MessageError::Invalid) => return Err(MessageSerializationError::InvalidChunkSize),
+					Err(api::MessageError::OutOfMemory) => return Err(MessageSerializationError::OutOfMemory),
+					Err(api::MessageError::Truncated) => unreachable!("control encoding never truncates"),
 				}
 				out.into()
 			}

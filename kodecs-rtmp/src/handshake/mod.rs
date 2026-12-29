@@ -13,6 +13,10 @@ use std::fmt;
 
 const RTMP_PACKET_SIZE: usize = 1536;
 /// Outcome of advancing an in-progress RTMP [`Handshake`] with incoming bytes.
+#[expect(
+	clippy::large_enum_variant,
+	reason = "the handshake keeps one state transition at a time"
+)]
 #[derive(Debug)]
 pub(crate) enum HandshakeStep {
 	InProgress {
@@ -97,7 +101,7 @@ impl Handshake {
 	pub(crate) fn generate_outbound_p0_and_p1(self) -> (HandshakeInProgress, Vec<u8>) {
 		let mut handshake = self.begin();
 		let mut output = Vec::with_capacity(1 + RTMP_PACKET_SIZE);
-		handshake.0.start(&mut output);
+		let _ = handshake.0.start(&mut output);
 		(handshake, output)
 	}
 
@@ -120,6 +124,7 @@ impl HandshakeInProgress {
 			}),
 			Err(api::HandshakeError::BadVersion) => Err(HandshakeError::BadVersionId),
 			Err(api::HandshakeError::Finished) => unreachable!("completion and errors consume the handshake"),
+			Err(api::HandshakeError::OutOfMemory) => Err(HandshakeError::OutOfMemory),
 		}
 	}
 

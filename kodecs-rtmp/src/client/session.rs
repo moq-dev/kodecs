@@ -243,7 +243,10 @@ fn input(core: &mut ClientSession, io: &mut Io, payload: MessagePayload, now: Rt
 			.expect("validated command arguments");
 		return Ok(match action {
 			ClientAction::Ignore => Input::Ignore,
-			ClientAction::Create => Input::Create(Connected::parse(cmd.object)),
+			ClientAction::Create => Input::Create(Connected::parse(cmd.object).map_err(|error| match error {
+				crate::api::Amf0Error::OutOfMemory => Error::OutOfMemory,
+				_ => unreachable!("validated AMF0 capability value"),
+			})?),
 			ClientAction::NoStreamId => return Err(Error::NoStreamId),
 			ClientAction::NoStatusCode => return Err(Error::NoStatusCode),
 			ClientAction::Request(id, play) => Input::Request(id, play),

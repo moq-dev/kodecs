@@ -26,13 +26,13 @@ pub struct Connect {
 
 impl Connect {
 	/// Reads `connect`'s command object, or `None` when it names no application.
-	pub(crate) fn parse(object: Value<'_>) -> Option<Self> {
+	pub(crate) fn parse(object: Value<'_>) -> Result<Option<Self>, crate::api::Amf0Error> {
 		let Value::Object(properties) = object else {
-			return None;
+			return Ok(None);
 		};
 		let app = match properties.get("app") {
 			Some(Value::Utf8String(app)) if !app.is_empty() => app.to_owned(),
-			_ => return None,
+			_ => return Ok(None),
 		};
 		// The only place plaintext RTMP carries the hostname, for servers that route by it.
 		let tc_url = match properties.get("tcUrl") {
@@ -44,22 +44,26 @@ impl Connect {
 			_ => 0.0,
 		};
 
-		let combined = properties.get("fourCcList").map(parse_fourcc_list).unwrap_or_default();
-		let decodable = |map| {
+		let combined = properties
+			.get("fourCcList")
+			.map(parse_fourcc_list)
+			.transpose()?
+			.unwrap_or_default();
+		let decodable = |map| -> Result<FourCcSupport, crate::api::Amf0Error> {
 			let mut support = combined.clone();
 			if let Some(value) = properties.get(map) {
-				merge_fourcc_support(&mut support, parse_fourcc_info_map(value, FOURCC_CAN_DECODE));
+				merge_fourcc_support(&mut support, parse_fourcc_info_map(value, FOURCC_CAN_DECODE)?)?;
 			}
-			support
+			Ok(support)
 		};
-		Some(Self {
+		Ok(Some(Self {
 			app,
 			tc_url,
 			caps_ex: parse_caps_ex(properties),
-			video_fourccs: decodable("videoFourCcInfoMap"),
-			audio_fourccs: decodable("audioFourCcInfoMap"),
+			video_fourccs: decodable("videoFourCcInfoMap")?,
+			audio_fourccs: decodable("audioFourCcInfoMap")?,
 			object_encoding,
-		})
+		}))
 	}
 }
 

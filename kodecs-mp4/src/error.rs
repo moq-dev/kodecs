@@ -82,6 +82,8 @@ pub enum Error {
 	},
 	/// A sample time does not fit 64 bits.
 	TimeOverflow,
+	/// The bounded MP4 output allocation failed.
+	OutOfMemory,
 }
 
 /// Result of inspecting or encoding MP4 metadata.
@@ -127,6 +129,7 @@ impl Error {
 				previous,
 			},
 			Fault::Overflow => Self::TimeOverflow,
+			Fault::OutOfMemory => Self::OutOfMemory,
 		}
 	}
 }
@@ -172,6 +175,7 @@ impl core::fmt::Display for Error {
 				"track {track}: fragment decode time {decode_time} does not advance past {previous}"
 			),
 			Self::TimeOverflow => f.write_str("MP4 sample time overflow"),
+			Self::OutOfMemory => f.write_str("MP4 output allocation failed"),
 		}
 	}
 }

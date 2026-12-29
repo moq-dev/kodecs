@@ -40,7 +40,7 @@ fn only_exact_u32_numbers_convert() {
 fn non_integer_masks_advertise_nothing() {
 	for mask in [f64::INFINITY, f64::NAN, 1.5, -1.0, 4294967297.0] {
 		let support = with_value(info_map([("hvc1".into(), mask), ("*".into(), mask)]), |value| {
-			parse_fourcc_info_map(value, FOURCC_CAN_DECODE)
+			parse_fourcc_info_map(value, FOURCC_CAN_DECODE).unwrap()
 		});
 		assert_eq!(support, FourCcSupport::default(), "{mask}");
 		let caps = with_value(
@@ -58,7 +58,7 @@ fn object_list_keys_are_not_fourccs() {
 		("hvc1".into(), Amf0Value::Number(1.0)),
 		("av01".into(), Amf0Value::Utf8String("Opus".into())),
 	]));
-	let support = with_value(list, parse_fourcc_list);
+	let support = with_value(list, |value| parse_fourcc_list(value).unwrap());
 	assert_eq!(support.fourccs, vec![*b"Opus"]);
 }
 
@@ -83,11 +83,11 @@ fn advertisements_beyond_the_entry_bound_are_ignored() {
 			Amf0Value::Utf8String(names(count).join(", ")),
 		];
 		for form in forms {
-			let support = with_value(form.clone(), parse_fourcc_list);
+			let support = with_value(form.clone(), |value| parse_fourcc_list(value).unwrap());
 			assert_eq!(support.fourccs.len(), expected, "{count} entries as {form:?}");
 		}
 		let support = with_value(info_map(names(count).into_iter().map(|name| (name, 1.0))), |value| {
-			parse_fourcc_info_map(value, FOURCC_CAN_DECODE)
+			parse_fourcc_info_map(value, FOURCC_CAN_DECODE).unwrap()
 		});
 		assert_eq!(support.fourccs.len(), expected, "{count} map entries");
 	}

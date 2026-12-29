@@ -10,7 +10,7 @@ remaining tiny hot-path `Vec` allocations in `kodecs-flv` and
 
 Non-goals: rewriting container/protocol crates that inherently grow dynamic
 buffers (`kodecs-mp4`, `kodecs-srt`, `kodecs-rtsp`, `kodecs-rtmp`, owned by
-[allows-fallible-alloc](/quest/m2/rattle-advanced-features/allows-fallible-alloc.md));
+[kodecs#835](https://github.com/moq-dev/kodecs/issues/835));
 changing public Rust crate APIs (owned by
 anti-misuse-apis); or refactoring
 `kodecs-h264` syntax/transforms currently in flight in
@@ -73,4 +73,4 @@ in `specs/Allows.antt`, staged automatically by `just/rattle.py` and `snek/src/p
 
 ## Related
 
-- [allows-fallible-alloc](/quest/m2/rattle-advanced-features/allows-fallible-alloc.md) - companion OOM-free certification for allocating container/protocol cores
+- [kodecs#835](https://github.com/moq-dev/kodecs/issues/835) - companion OOM-free certification for allocating container/protocol cores

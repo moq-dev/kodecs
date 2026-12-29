@@ -23,16 +23,16 @@ fn serialize_value(value: &Amf0Value, bytes: &mut Vec<u8>) -> Result<(), Amf0Ser
 		Amf0Value::Number(value) => api::Value::Number(value.to_bits()),
 		Amf0Value::Utf8String(value) => api::Value::Utf8String(value),
 		Amf0Value::Object(properties) => {
-			api::begin_object(bytes);
+			api::begin_object(bytes).map_err(encode_error)?;
 			for (name, value) in properties {
 				api::encode_string(name, bytes).map_err(encode_error)?;
 				serialize_value(value, bytes)?;
 			}
-			api::end_object(bytes);
+			api::end_object(bytes).map_err(encode_error)?;
 			return Ok(());
 		}
 		Amf0Value::StrictArray(values) => {
-			api::begin_array(values.len() as u32, bytes);
+			api::begin_array(values.len() as u32, bytes).map_err(encode_error)?;
 			for value in values {
 				serialize_value(value, bytes)?;
 			}
@@ -45,6 +45,7 @@ fn serialize_value(value: &Amf0Value, bytes: &mut Vec<u8>) -> Result<(), Amf0Ser
 fn encode_error(error: api::EncodeError) -> Amf0SerializationError {
 	match error {
 		api::EncodeError::StringTooLong => Amf0SerializationError::NormalStringTooLong,
+		api::EncodeError::OutOfMemory => Amf0SerializationError::OutOfMemory,
 		api::EncodeError::Invalid(_) => unreachable!("only scalars and names cross the owned encoder boundary"),
 	}
 }

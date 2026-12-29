@@ -133,7 +133,7 @@ impl Budget {
 // ---- Tracks
 
 /// Why a track is left out.
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Skip {
     /// It is neither audio nor video.
     Handler,
@@ -412,7 +412,7 @@ fn tables(stbl: &[u8], left: u64) -> Result<Tables<'_>, Fault> {
 // ---- The presentation
 
 /// One sample, on the timeline that its track's edit list makes.
-#[derive(Debug, Clone, Copy, Drop, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub struct Shown {
     pub offset: u64,
     pub pts: u64,
@@ -490,11 +490,13 @@ impl Timeline {
     }
 
     /// Takes a sample that is shown, or one past the edit's end, which is only if a later one is shown.
-    fn show(&mut self, sample: Shown, is_past_end: bool)
-        ensures { length self.new.samples ≡ length self.old.samples + 1 }
+    fn show(&mut self, sample: Shown, is_past_end: bool) -> Result<(), Fault>
+        ensures { result ≡ Ok tt → length self.new.samples ≡ length self.old.samples + 1 }
+        ensures { (error : _) → result ≡ Err error → self.new.samples ≡ self.old.samples }
     {
-        self.samples.push(sample);
+        self.samples.try_push(sample).map_err(|_| Fault::OutOfMemory)?;
         if !is_past_end { self.sure = self.samples.len(); }
+        Ok(())
     }
 
     /// Takes the next sample in decode order.
@@ -529,9 +531,11 @@ impl Timeline {
             Phase::Waiting(before) if shown.is_none() => {
                 if sync {
                     self.wait(Some(at));
-                    self.samples.push(sample);
+                    self.samples.try_push(sample).map_err(|_| Fault::OutOfMemory)?;
                 } else if before.is_some() {
-                    if self.samples.len() < MAX_LEAD_IN { self.samples.push(sample); } else { self.wait(None); }
+                    if self.samples.len() < MAX_LEAD_IN {
+                        self.samples.try_push(sample).map_err(|_| Fault::OutOfMemory)?;
+                    } else { self.wait(None); }
                 }
             }
             Phase::Waiting(before) => {
@@ -541,7 +545,7 @@ impl Timeline {
                     Some(opening) if !sync || !is_past_end => {
                         // The lead-in is shown with its first picture, even one past the end.
                         self.sure = self.samples.len();
-                        self.show(sample, is_past_end);
+                        self.show(sample, is_past_end)?;
                         self.phase = Phase::Open(opening);
                     }
                     _ => if is_past_end { self.end(); }
@@ -552,7 +556,7 @@ impl Timeline {
                 if is_past_end && self.samples.len() - self.sure >= MAX_REORDERED {
                     self.end();
                 } else {
-                    self.show(sample, is_past_end);
+                    self.show(sample, is_past_end)?;
                 }
             }
             Phase::Ended => {}

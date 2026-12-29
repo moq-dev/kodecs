@@ -37,9 +37,9 @@ pub fn mask(value: Option<Value<'_>>) -> u32 {
     }
 }
 
-fn add(name: &[u8], out: &mut Vec<u8>) -> bool {
-    if name.len() == 4 { out.extend_from_slice(name); }
-    name == "*".as_bytes()
+fn add(name: &[u8], out: &mut Vec<u8>) -> Result<bool, Amf0Error> {
+    if name.len() == 4 { out.try_extend_from_slice(name).map_err(|_| Amf0Error::OutOfMemory)?; }
+    Ok(name == "*".as_bytes())
 }
 
 // Object lists are ECMA arrays keyed by index. Maps are keyed by codec.
@@ -47,9 +47,10 @@ fn add(name: &[u8], out: &mut Vec<u8>) -> bool {
 // possibly very large nested value.
 fn object(mut rest: Properties<'_>, accepted: Option<u32>, out: &mut Vec<u8>) -> Result<bool, Amf0Error> {
     let mut entries = Vec::new();
+    entries.try_reserve(MAX_ENTRIES).map_err(|_| Amf0Error::OutOfMemory)?;
     'properties: while let Some(prop) = rest.next()? {
         if entries.len() >= MAX_ENTRIES { return Ok(false); }
-        entries.push(prop);
+        entries.try_push(prop).map_err(|_| Amf0Error::OutOfMemory)?;
     }
     let mut any = false;
     let mut i = 0;
@@ -64,10 +65,10 @@ fn object(mut rest: Properties<'_>, accepted: Option<u32>, out: &mut Vec<u8>) ->
         if j == entries.len() {
             match accepted {
                 Some(bits) => {
-                    if mask(Some(prop.value())) & bits != 0 { any |= add(prop.name().as_bytes(), out); }
+                    if mask(Some(prop.value())) & bits != 0 { any |= add(prop.name().as_bytes(), out)?; }
                 }
                 None => {
-                    if let Value::Utf8String(name) = prop.value() { any |= add(name.as_bytes(), out); }
+                    if let Value::Utf8String(name) = prop.value() { any |= add(name.as_bytes(), out)?; }
                 }
             }
         }
@@ -88,47 +89,41 @@ fn separator(rest: &[u8]) -> usize
     }
 }
 
-fn text(bytes: &[u8], out: &mut Vec<u8>) -> bool {
+fn text(bytes: &[u8], out: &mut Vec<u8>) -> Result<bool, Amf0Error> {
+    let mut count: usize = 0;
+    let mut any = false;
+    let mut i = 0;
+    let mut start = 0;
     let before = out.len();
-    let mut complete = false;
-    do {
-        let mut count: usize = 0;
-        let mut any = false;
-        let mut i = 0;
-        let mut start = 0;
-        'parts: while i < bytes.len() {
-            let skip = separator(&bytes[i..]);
-            if skip == 0 {
-                i += 1;
-            } else {
-                if start < i {
-                    if count >= MAX_ENTRIES { return false; }
-                    count += 1;
-                    any |= add(&bytes[start..i], out);
-                }
-                i += skip;
-                start = i;
+    'parts: while i < bytes.len() {
+        let skip = separator(&bytes[i..]);
+        if skip == 0 {
+            i += 1;
+        } else {
+            if start < i {
+                if count >= MAX_ENTRIES { out.truncate(before); return Ok(false); }
+                count += 1;
+                any |= add(&bytes[start..i], out)?;
             }
+            i += skip;
+            start = i;
         }
-        if start < bytes.len() {
-            if count >= MAX_ENTRIES { return false; }
-            any |= add(&bytes[start..], out);
-        }
-        complete = true;
-        any
-    } finally {
-        if !complete { out.truncate(before); }
     }
+    if start < bytes.len() {
+        if count >= MAX_ENTRIES { out.truncate(before); return Ok(false); }
+        any |= add(&bytes[start..], out)?;
+    }
+    Ok(any)
 }
 
 pub fn fourcc(value: Value<'_>, accepted: Option<u32>, out: &mut Vec<u8>) -> Result<bool, Amf0Error> {
     match value {
         Value::Object(props) => object(props, accepted, out),
-        Value::Utf8String(name) if accepted.is_none() => Ok(text(name.as_bytes(), out)),
+        Value::Utf8String(name) if accepted.is_none() => text(name.as_bytes(), out),
         Value::StrictArray(mut items) if accepted.is_none() && items.len() <= MAX_ENTRIES => {
             let mut any = false;
             'items: while let Some(item) = items.next()? {
-                if let Value::Utf8String(name) = item { any |= add(name.as_bytes(), out); }
+                if let Value::Utf8String(name) = item { any |= add(name.as_bytes(), out)?; }
             }
             Ok(any)
         }

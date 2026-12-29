@@ -89,44 +89,64 @@ pub struct Layout {
 
 pub const PLAIN: Layout = Layout { volume: 0, width: 0, height: 0, flags: 3, next: u32::MAX };
 
-pub fn write_timing(kind: u32, value: u32, duration: Option<u64>, code: &[u8], layout: Layout) -> Result<Vec<u8>, Fault> {
+fn stack_append(out: &mut [u8; 112], at: &mut usize, bytes: &[u8]) -> Result<(), Fault> {
+    let end = at.checked_add(bytes.len()).ok_or(Fault::OutOfMemory)?;
+    if end > out.len() { return Err(Fault::OutOfMemory); }
+    out[*at..end].copy_from_slice(bytes);
+    *at = end;
+    Ok(())
+}
+
+pub fn write_timing(kind: u32, value: u32, duration: Option<u64>, code: &[u8], layout: Layout) -> Result<([u8; 112], usize), Fault> {
     if value == 0 || duration == Some(0xffffffffffffffff) { return Err(Fault::Invalid(kind)); }
-    let mut out = Vec::new();
+    let mut out = [0u8; 112];
+    let mut at = 0usize;
     let flags = if kind == TKHD { 0x01000000u32 | layout.flags } else { 0x01000000u32 };
-    out.extend_from_slice(&flags.to_be_bytes());
-    out.extend_from_slice(&[0u8; 16]);
-    out.extend_from_slice(&value.to_be_bytes());
-    if kind == TKHD { out.extend_from_slice(&[0u8; 4]); }
-    out.extend_from_slice(&duration.unwrap_or(0xffffffffffffffff).to_be_bytes());
+    stack_append(&mut out, &mut at, &flags.to_be_bytes())?;
+    stack_append(&mut out, &mut at, &[0u8; 16])?;
+    stack_append(&mut out, &mut at, &value.to_be_bytes())?;
+    if kind == TKHD { stack_append(&mut out, &mut at, &[0u8; 4])?; }
+    stack_append(&mut out, &mut at, &duration.unwrap_or(0xffffffffffffffff).to_be_bytes())?;
     match kind {
         MDHD => {
-            out.extend_from_slice(&language(code)?.to_be_bytes());
-            out.extend_from_slice(&[0u8; 2]);
-            return Ok(out);
+            stack_append(&mut out, &mut at, &language(code)?.to_be_bytes())?;
+            stack_append(&mut out, &mut at, &[0u8; 2])?;
+            return Ok((out, at));
         }
         TKHD => {
-            out.extend_from_slice(&[0u8; 12]);
-            out.extend_from_slice(&layout.volume.to_be_bytes());
-            out.extend_from_slice(&[0u8; 2]);
+            stack_append(&mut out, &mut at, &[0u8; 12])?;
+            stack_append(&mut out, &mut at, &layout.volume.to_be_bytes())?;
+            stack_append(&mut out, &mut at, &[0u8; 2])?;
         }
         MVHD => {
-            out.extend_from_slice(&0x00010000u32.to_be_bytes());
-            out.extend_from_slice(&0x0100u16.to_be_bytes());
-            out.extend_from_slice(&[0u8; 10]);
+            stack_append(&mut out, &mut at, &0x00010000u32.to_be_bytes())?;
+            stack_append(&mut out, &mut at, &0x0100u16.to_be_bytes())?;
+            stack_append(&mut out, &mut at, &[0u8; 10])?;
         }
         _ => return Err(Fault::Invalid(kind)),
     }
     for element in [65536u32, 0, 0, 0, 65536, 0, 0, 0, 0x40000000] {
-        out.extend_from_slice(&element.to_be_bytes());
+        stack_append(&mut out, &mut at, &element.to_be_bytes())?;
     }
     if kind == MVHD {
-        out.extend_from_slice(&[0u8; 24]);
-        out.extend_from_slice(&layout.next.to_be_bytes());
+        stack_append(&mut out, &mut at, &[0u8; 24])?;
+        stack_append(&mut out, &mut at, &layout.next.to_be_bytes())?;
     } else {
-        out.extend_from_slice(&layout.width.to_be_bytes());
-        out.extend_from_slice(&layout.height.to_be_bytes());
+        stack_append(&mut out, &mut at, &layout.width.to_be_bytes())?;
+        stack_append(&mut out, &mut at, &layout.height.to_be_bytes())?;
     }
-    Ok(out)
+    Ok((out, at))
+}
+
+pub fn timing_vec(kind: u32, value: u32, duration: Option<u64>, code: &[u8], layout: Layout) -> Result<Vec<u8>, Fault> {
+    let (bytes, _len) = write_timing(kind, value, duration, code, layout)?;
+    if kind == MDHD {
+        crate::wire::copy(&bytes[..36])
+    } else if kind == TKHD {
+        crate::wire::copy(&bytes[..96])
+    } else {
+        crate::wire::copy(&bytes[..112])
+    }
 }
 
 pub fn check_text(data: &[u8]) -> Result<(), Fault> {
