@@ -22,7 +22,6 @@ fn incomplete(tag: u64) -> JsError {
 pub struct Parser {
 	avc: avc::Parser,
 	hevc: hevc::Parser,
-	budget: usize,
 	pub first_mb: u32,
 	pub macroblocks: u32,
 	pub full_range: bool,
@@ -36,7 +35,6 @@ impl Parser {
 		Self {
 			avc: avc::Parser::new(budget),
 			hevc: hevc::Parser::new(budget),
-			budget,
 			first_mb: 0,
 			macroblocks: 0,
 			full_range: false,
@@ -94,20 +92,15 @@ impl Parser {
 	}
 
 	pub fn hevc(&mut self, nal: &[u8]) -> Result<String, JsError> {
-		let n = hevc::Nalu::new(nal, self.budget).map_err(error)?;
-		Ok(match n.kind() {
-			32 => {
-				let id = self.hevc.parse_vps(&n).map_err(error)?;
-				let v = self.hevc.vps(id).ok_or_else(|| error("Missing VPS"))?;
+		Ok(match self.hevc.parse(nal).map_err(error)? {
+			hevc::Unit::Vps { vps: v, .. } => {
 				format!(
 					"VPS · {}\nMax layer ID  {}\nTemporal nesting  {}",
 					v.video_parameter_set_id, v.max_layer_id, v.temporal_id_nesting_flag
 				)
 			}
-			33 => {
-				let id = self.hevc.parse_sps(&n).map_err(error)?;
-				let s = self.hevc.sps(id).ok_or_else(|| error("Missing SPS"))?;
-				let vui = &s.vui_parameters;
+			hevc::Unit::Sps { sps: s, .. } => {
+				let vui = s.vui.as_ref();
 				format!(
 					"SPS · {} × {}\nID  {}\nProfile IDC  {}\nLuma depth  {}\nVUI present  {}\nVUI time scale  {}\nVUI tick  {}",
 					s.pic_width_in_luma_samples,
@@ -115,21 +108,18 @@ impl Parser {
 					s.seq_parameter_set_id,
 					s.profile_tier_level.general.profile_idc,
 					8 + s.bit_depth_luma_minus8,
-					s.vui_parameters_present_flag,
-					vui.time_scale,
-					vui.num_units_in_tick
+					vui.is_some(),
+					vui.and_then(|v| v.timing.as_ref()).map_or(0, |v| v.time_scale),
+					vui.and_then(|v| v.timing.as_ref()).map_or(0, |v| v.num_units_in_tick)
 				)
 			}
-			34 => {
-				let id = self.hevc.parse_pps(&n).map_err(error)?;
-				let p = self.hevc.pps(id).ok_or_else(|| error("Missing PPS"))?;
+			hevc::Unit::Pps { pps: p, .. } => {
 				format!(
 					"PPS · {}\nSPS ID  {}\nTiles  {}",
-					p.pic_parameter_set_id, p.seq_parameter_set_id, p.tiles_enabled_flag
+					p.pic_parameter_set_id, p.seq_parameter_set_id, p.tiles.is_some()
 				)
 			}
-			kind if n.is_slice() => {
-				let h = self.hevc.parse_slice(&n).map_err(error)?;
+			hevc::Unit::Slice { header: h, nalu, .. } => {
 				let name = if h.dependent_slice_segment_flag {
 					"Dependent".to_string()
 				} else {
@@ -137,13 +127,16 @@ impl Parser {
 				};
 				format!(
 					"{name} slice · {}\nPPS ID  {}\nSegment address  {}\nFirst segment  {}",
-					hevc_name(kind),
+					 hevc_name(nalu.kind()),
 					h.pic_parameter_set_id,
 					h.segment_address,
 					h.first_slice_segment_in_pic_flag
 				)
 			}
-			kind => hevc_name(kind).to_owned(),
+			hevc::Unit::EndOfSequence { nalu }
+			| hevc::Unit::EndOfBitstream { nalu }
+			| hevc::Unit::Unsupported { nalu }
+			| hevc::Unit::Other { nalu } => hevc_name(nalu.kind()).to_owned(),
 		})
 	}
 }

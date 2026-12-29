@@ -57,6 +57,48 @@ struct Restriction {
     log2_max_mv_length_vertical: u8,
 }
 
+/// `vui_timing_info` when signalled.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct VuiTiming {
+    pub num_units_in_tick: u32,
+    pub time_scale: u32,
+    pub poc_proportional_to_timing_flag: bool,
+    pub num_ticks_poc_diff_one_minus1: u32,
+}
+
+/// `default_display_window` when signalled.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct DefaultDisplayWindow {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+/// `video_signal_type` when signalled.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct VideoSignal {
+    pub video_format: u8,
+    pub video_full_range_flag: bool,
+    pub colour_description_present_flag: bool,
+    pub colour_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coeffs: u8,
+}
+
+/// `bitstream_restriction` when signalled.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct BitstreamRestriction {
+    pub tiles_fixed_structure_flag: bool,
+    pub motion_vectors_over_pic_boundaries_flag: bool,
+    pub restricted_ref_pic_lists_flag: bool,
+    pub min_spatial_segmentation_idc: u16,
+    pub max_bytes_per_pic_denom: u8,
+    pub max_bits_per_min_cu_denom: u8,
+    pub log2_max_mv_length_horizontal: u8,
+    pub log2_max_mv_length_vertical: u8,
+}
+
 /// `vui_parameters` (E.2.1).
 #[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
 pub struct Vui {
@@ -72,20 +114,6 @@ pub struct Vui {
     pub overscan_info_present_flag: bool,
     /// `overscan_appropriate_flag`.
     pub overscan_appropriate_flag: bool,
-    /// `video_signal_type_present_flag`.
-    pub video_signal_type_present_flag: bool,
-    /// `video_format`, or 5, which is none in particular.
-    pub video_format: u8,
-    /// `video_full_range_flag`.
-    pub video_full_range_flag: bool,
-    /// `colour_description_present_flag`.
-    pub colour_description_present_flag: bool,
-    /// `colour_primaries`, or 2 if unknown.
-    pub colour_primaries: u8,
-    /// `transfer_characteristics`, or 2 if unknown.
-    pub transfer_characteristics: u8,
-    /// `matrix_coeffs`, or 2 if unknown.
-    pub matrix_coeffs: u8,
     /// `chroma_loc_info_present_flag`.
     pub chroma_loc_info_present_flag: bool,
     /// `chroma_sample_loc_type_top_field`, up to 5.
@@ -98,54 +126,24 @@ pub struct Vui {
     pub field_seq_flag: bool,
     /// `frame_field_info_present_flag`.
     pub frame_field_info_present_flag: bool,
-    /// `default_display_window_flag`.
-    pub default_display_window_flag: bool,
-    /// `def_disp_win_left_offset`. No limit is checked.
-    pub def_disp_win_left_offset: u32,
-    /// `def_disp_win_right_offset`.
-    pub def_disp_win_right_offset: u32,
-    /// `def_disp_win_top_offset`.
-    pub def_disp_win_top_offset: u32,
-    /// `def_disp_win_bottom_offset`.
-    pub def_disp_win_bottom_offset: u32,
-    /// `vui_timing_info_present_flag`.
-    pub timing_info_present_flag: bool,
-    /// `vui_num_units_in_tick`, or 0 without timing.
-    pub num_units_in_tick: u32,
-    /// `vui_time_scale`, or 0 without timing.
-    pub time_scale: u32,
-    /// `vui_poc_proportional_to_timing_flag`.
-    pub poc_proportional_to_timing_flag: bool,
-    /// `vui_num_ticks_poc_diff_one_minus1`.
-    pub num_ticks_poc_diff_one_minus1: u32,
-    /// `vui_hrd_parameters_present_flag`.
-    pub hrd_parameters_present_flag: bool,
-    /// `hrd_parameters`, or what is inferred without them.
-    pub hrd: Hrd,
-    /// `bitstream_restriction_flag`.
-    pub bitstream_restriction_flag: bool,
-    /// `tiles_fixed_structure_flag`.
-    pub tiles_fixed_structure_flag: bool,
-    /// `motion_vectors_over_pic_boundaries_flag`, true if absent.
-    pub motion_vectors_over_pic_boundaries_flag: bool,
-    /// `restricted_ref_pic_lists_flag`.
-    pub restricted_ref_pic_lists_flag: bool,
-    /// `min_spatial_segmentation_idc`, up to 4095.
-    pub min_spatial_segmentation_idc: u16,
-    /// `max_bytes_per_pic_denom`, up to 16.
-    pub max_bytes_per_pic_denom: u8,
-    /// `max_bits_per_min_cu_denom`, up to 16.
-    pub max_bits_per_min_cu_denom: u8,
-    /// `log2_max_mv_length_horizontal`, up to 16.
-    pub log2_max_mv_length_horizontal: u8,
-    /// `log2_max_mv_length_vertical`, up to 15.
-    pub log2_max_mv_length_vertical: u8,
+    /// The default display window, when present.
+    pub default_display_window: Option<DefaultDisplayWindow>,
+    /// Timing information, when present.
+    pub timing: Option<VuiTiming>,
+    /// HRD syntax, when present.
+    pub hrd: Option<Hrd>,
+    /// Bitstream restriction values, when present.
+    pub bitstream_restriction: Option<BitstreamRestriction>,
+    /// Video signal values, when `video_signal_type_present_flag` is set.
+    pub video_signal: Option<VideoSignal>,
+    /// Inferred HRD values retained by the proven parser.
+    pub hrd_parameters: Hrd,
 }
 
 impl Vui {
     /// What is inferred without a VUI (E.3.1).
     pub(crate) fn inferred() -> Vui
-        ensures { specs.HrdWithin result.hrd }
+        ensures { specs.HrdWithin result.hrd_parameters }
     {
         let display =
             Display { neutral_chroma: false, field_seq: false, frame_field_info: false, has_window: false, window: [0; 4] };
@@ -154,7 +152,7 @@ impl Vui {
 
     /// `check` is as in [`BitReader::checked`].
     pub(crate) fn read(r: &mut BitReader<'_>, max_sub_layers_minus1: u8, check: bool) -> Result<Vui, ParseError>
-        ensures within { (it : _) → result ≡ Ok it → specs.HrdWithin it.hrd }
+        ensures within { (it : _) → result ≡ Ok it → specs.HrdWithin it.hrd_parameters }
     {
         let signal = Signal::read(r, check)?;
         let display = Display::read(r)?;
@@ -171,7 +169,7 @@ impl Vui {
 
     fn new(signal: Signal, display: Display, timing: Timing, hrd: Option<Hrd>, restriction: Restriction) -> Vui
         requires within { (it : _) → hrd ≡ Some it → specs.HrdWithin it }
-        ensures { specs.HrdWithin result.hrd }
+        ensures { specs.HrdWithin result.hrd_parameters }
     {
         let [left, right, top, bottom] = display.window;
         let hrd_parameters_present_flag = hrd.is_some();
@@ -186,40 +184,55 @@ impl Vui {
             sar_height: signal.sar_height,
             overscan_info_present_flag: signal.overscan_present,
             overscan_appropriate_flag: signal.overscan_appropriate,
-            video_signal_type_present_flag: signal.present,
-            video_format: signal.format,
-            video_full_range_flag: signal.full_range,
-            colour_description_present_flag: signal.colour_present,
-            colour_primaries: signal.colour_primaries,
-            transfer_characteristics: signal.transfer_characteristics,
-            matrix_coeffs: signal.matrix_coeffs,
             chroma_loc_info_present_flag: signal.chroma_loc_present,
             chroma_sample_loc_type_top_field: signal.chroma_loc_top,
             chroma_sample_loc_type_bottom_field: signal.chroma_loc_bottom,
             neutral_chroma_indication_flag: display.neutral_chroma,
             field_seq_flag: display.field_seq,
             frame_field_info_present_flag: display.frame_field_info,
-            default_display_window_flag: display.has_window,
-            def_disp_win_left_offset: left,
-            def_disp_win_right_offset: right,
-            def_disp_win_top_offset: top,
-            def_disp_win_bottom_offset: bottom,
-            timing_info_present_flag: timing.present,
-            num_units_in_tick: timing.units_in_tick,
-            time_scale: timing.scale,
-            poc_proportional_to_timing_flag: timing.poc_proportional,
-            num_ticks_poc_diff_one_minus1: timing.ticks_poc_diff_one_minus1,
-            hrd_parameters_present_flag,
-            hrd,
-            bitstream_restriction_flag: restriction.present,
-            tiles_fixed_structure_flag: restriction.tiles_fixed,
-            motion_vectors_over_pic_boundaries_flag: restriction.motion_vectors_over_boundaries,
-            restricted_ref_pic_lists_flag: restriction.restricted_ref_pic_lists,
-            min_spatial_segmentation_idc: restriction.min_spatial_segmentation_idc,
-            max_bytes_per_pic_denom: restriction.max_bytes_per_pic_denom,
-            max_bits_per_min_cu_denom: restriction.max_bits_per_min_cu_denom,
-            log2_max_mv_length_horizontal: restriction.log2_max_mv_length_horizontal,
-            log2_max_mv_length_vertical: restriction.log2_max_mv_length_vertical,
+            default_display_window: if display.has_window {
+                Some(DefaultDisplayWindow { left, right, top, bottom })
+            } else {
+                None
+            },
+            timing: if timing.present {
+                Some(VuiTiming {
+                    num_units_in_tick: timing.units_in_tick,
+                    time_scale: timing.scale,
+                    poc_proportional_to_timing_flag: timing.poc_proportional,
+                    num_ticks_poc_diff_one_minus1: timing.ticks_poc_diff_one_minus1,
+                })
+            } else {
+                None
+            },
+            hrd: if hrd_parameters_present_flag { Some(hrd.clone()) } else { None },
+            hrd_parameters: hrd,
+            bitstream_restriction: if restriction.present {
+                Some(BitstreamRestriction {
+                    tiles_fixed_structure_flag: restriction.tiles_fixed,
+                    motion_vectors_over_pic_boundaries_flag: restriction.motion_vectors_over_boundaries,
+                    restricted_ref_pic_lists_flag: restriction.restricted_ref_pic_lists,
+                    min_spatial_segmentation_idc: restriction.min_spatial_segmentation_idc,
+                    max_bytes_per_pic_denom: restriction.max_bytes_per_pic_denom,
+                    max_bits_per_min_cu_denom: restriction.max_bits_per_min_cu_denom,
+                    log2_max_mv_length_horizontal: restriction.log2_max_mv_length_horizontal,
+                    log2_max_mv_length_vertical: restriction.log2_max_mv_length_vertical,
+                })
+            } else {
+                None
+            },
+            video_signal: if signal.present {
+                Some(VideoSignal {
+                    video_format: signal.format,
+                    video_full_range_flag: signal.full_range,
+                    colour_description_present_flag: signal.colour_present,
+                    colour_primaries: signal.colour_primaries,
+                    transfer_characteristics: signal.transfer_characteristics,
+                    matrix_coeffs: signal.matrix_coeffs,
+                })
+            } else {
+                None
+            },
         }
     }
 }

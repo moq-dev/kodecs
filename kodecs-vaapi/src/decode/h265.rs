@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context as _};
-use kodecs_h265::{Nalu, ParseError, Parser, Pps, ScalingLists, SliceHeader, SliceType, Sps};
+use kodecs_h265::{Nalu, ParseError, Parser, Pps, ScalingLists, SliceHeader, SliceType, Sps, Unit};
 
 use super::{run, Bounds, DecodeErrorKind, Format, Handle, Health, Sequence};
 use crate::codec::h265::dpb::{Dpb, DpbEntry};
@@ -45,7 +45,7 @@ const MAX_LUMA_SAMPLES_LEVEL_6_2: u32 = 35_651_584;
 struct Slice<'a> {
 	nalu: Nalu<'a>,
 	header: SliceHeader,
-	pps: Pps,
+	pps: Arc<Pps>,
 	sps: Arc<Sps>,
 }
 
@@ -263,32 +263,13 @@ impl Decoder {
 			if nalu.layer() > 0 {
 				continue;
 			}
-			match nalu.kind() {
-				32 => {
-					self.parser.parse_vps(&nalu).context("parse VPS")?;
-				}
-				33 => {
-					self.parser.parse_sps(&nalu).context("parse SPS")?;
-				}
-				34 => {
-					self.parser.parse_pps(&nalu).context("parse PPS")?;
-				}
-				kind if kind <= 9 || (16..=21).contains(&kind) => {
-					let header = self.parser.parse_slice(&nalu).context("parse slice header")?;
-					let pps = self
-						.parser
-						.pps(header.pic_parameter_set_id)
-						.context("slice refers to an unknown PPS")?;
-					let sps = self
-						.parser
-						.sps(pps.seq_parameter_set_id)
-						.context("PPS refers to an unknown SPS")?;
-					let mut slice = Slice {
-						nalu,
-						header,
-						pps,
-						sps: Arc::new(sps),
-					};
+			match self
+				.parser
+				.parse_unit(nalu, nalu.data().len())
+				.context("parse H.265 unit")?
+			{
+				Unit::Slice { nalu, header, sps, pps } => {
+					let mut slice = Slice { nalu, header, pps, sps };
 
 					if independent.is_none() || slice.header.first_slice_segment_in_pic_flag {
 						if started {
@@ -315,7 +296,7 @@ impl Decoder {
 						independent = Some(slice);
 					}
 				}
-				kind @ (36 | 37) => {
+				Unit::EndOfSequence { .. } | Unit::EndOfBitstream { .. } => {
 					independent = None;
 					if let Some(picture) = current.take() {
 						self.finish_picture(picture, rollback)?;
@@ -324,13 +305,21 @@ impl Decoder {
 					// What follows decodes without reference to anything before,
 					// so nothing before has to wait for it.
 					self.drain();
-					if kind == 36 {
-						self.poc_tracker.end_of_sequence();
-					} else {
-						self.poc_tracker.end_of_bitstream();
-					}
+					// Both markers clear the active picture. Their distinct POC resets
+					// are selected by the typed variant below.
 				}
-				_ => {}
+				Unit::Vps { .. }
+				| Unit::Sps { .. }
+				| Unit::Pps { .. }
+				| Unit::Unsupported { .. }
+				| Unit::Other { .. } => {}
+			}
+			// The marker-specific tracker update is kept separate so the unit's
+			// borrowed NAL does not outlive this loop iteration.
+			if nalu.kind() == 36 {
+				self.poc_tracker.end_of_sequence();
+			} else if nalu.kind() == 37 {
+				self.poc_tracker.end_of_bitstream();
 			}
 		}
 
@@ -447,7 +436,7 @@ impl Decoder {
 		let pic_param = build_pic_param(&pic, handle.surface.id(), &references, &rps, &sps, pps);
 		picture.add_param(&pic_param)?;
 		if let Some(lists) = scaling_lists(&sps, pps) {
-			let iq = build_iq_matrix(lists);
+			let iq = build_iq_matrix(&lists);
 			picture.add_param(&iq)?;
 		}
 
@@ -530,7 +519,7 @@ impl Decoder {
 
 			// 8-6: the short-term pictures, after the long-term ones are marked
 			// so a picture is never both.
-			let st = if hdr.curr_rps_idx == sps.num_short_term_ref_pic_sets {
+			let st = if hdr.curr_rps_idx == sps.short_term_ref_pic_set.len() as u8 {
 				&hdr.short_term_ref_pic_set
 			} else {
 				sps.short_term_ref_pic_set
@@ -796,17 +785,17 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	}
 	// H.265 codes interlaced video as a sequence of field pictures, each of
 	// which would otherwise come out as a frame of half the height.
-	if sps.vui_parameters_present_flag && sps.vui_parameters.field_seq_flag {
+	if sps.vui.as_ref().is_some_and(|vui| vui.field_seq_flag) {
 		return Err(anyhow!(DecodeErrorKind::Unsupported).context("interlaced H.265 is not supported"));
 	}
 
 	// The conformance window is in chroma samples, two luma samples each way
 	// for 4:2:0.
-	let (crop_right, crop_bottom) = if sps.conformance_window_flag {
-		if sps.conf_win_left_offset != 0 || sps.conf_win_top_offset != 0 {
+	let (crop_right, crop_bottom) = if let Some(window) = sps.conformance_window.as_ref() {
+		if window.left != 0 || window.top != 0 {
 			return Err(anyhow!(DecodeErrorKind::Unsupported).context("left and top H.265 cropping is not supported"));
 		}
-		(sps.conf_win_right_offset, sps.conf_win_bottom_offset)
+		(window.right, window.bottom)
 	} else {
 		(0, 0)
 	};
@@ -830,7 +819,7 @@ fn format(sps: &Sps) -> anyhow::Result<Format> {
 	// so a stream that understates its level still fits.
 	let highest = usize::from(sps.max_sub_layers_minus1);
 	let buffering = usize::from(sps.max_dec_pic_buffering_minus1[highest]) + 1;
-	let max_dpb_frames = sps.clone().max_dpb_size().max(buffering).min(MAX_DPB_SIZE);
+	let max_dpb_frames = sps.max_dpb_size().max(buffering).min(MAX_DPB_SIZE);
 
 	Ok(Format {
 		codec: Codec::H265,
@@ -903,22 +892,28 @@ fn build_pic_param(
 		let mut bits = bindings::_VAPictureParameterBufferHEVC__bindgen_ty_1__bindgen_ty_1::default();
 		bits.set_chroma_format_idc(u32::from(sps.chroma_format_idc));
 		bits.set_separate_colour_plane_flag(u32::from(sps.separate_colour_plane_flag));
-		bits.set_pcm_enabled_flag(u32::from(sps.pcm_enabled_flag));
-		bits.set_scaling_list_enabled_flag(u32::from(sps.scaling_list_enabled_flag));
+		bits.set_pcm_enabled_flag(u32::from(sps.pcm.is_some()));
+		bits.set_scaling_list_enabled_flag(u32::from(sps.scaling_list_enabled));
 		bits.set_transform_skip_enabled_flag(u32::from(pps.transform_skip_enabled_flag));
 		bits.set_amp_enabled_flag(u32::from(sps.amp_enabled_flag));
 		bits.set_strong_intra_smoothing_enabled_flag(u32::from(sps.strong_intra_smoothing_enabled_flag));
 		bits.set_sign_data_hiding_enabled_flag(u32::from(pps.sign_data_hiding_enabled_flag));
 		bits.set_constrained_intra_pred_flag(u32::from(pps.constrained_intra_pred_flag));
-		bits.set_cu_qp_delta_enabled_flag(u32::from(pps.cu_qp_delta_enabled_flag));
+		bits.set_cu_qp_delta_enabled_flag(u32::from(pps.diff_cu_qp_delta_depth.is_some()));
 		bits.set_weighted_pred_flag(u32::from(pps.weighted_pred_flag));
 		bits.set_weighted_bipred_flag(u32::from(pps.weighted_bipred_flag));
 		bits.set_transquant_bypass_enabled_flag(u32::from(pps.transquant_bypass_enabled_flag));
-		bits.set_tiles_enabled_flag(u32::from(pps.tiles_enabled_flag));
+		bits.set_tiles_enabled_flag(u32::from(pps.tiles.is_some()));
 		bits.set_entropy_coding_sync_enabled_flag(u32::from(pps.entropy_coding_sync_enabled_flag));
 		bits.set_pps_loop_filter_across_slices_enabled_flag(u32::from(pps.loop_filter_across_slices_enabled_flag));
-		bits.set_loop_filter_across_tiles_enabled_flag(u32::from(pps.loop_filter_across_tiles_enabled_flag));
-		bits.set_pcm_loop_filter_disabled_flag(u32::from(sps.pcm_loop_filter_disabled_flag));
+		bits.set_loop_filter_across_tiles_enabled_flag(u32::from(
+			pps.tiles
+				.as_ref()
+				.is_none_or(|it| it.loop_filter_across_tiles_enabled_flag),
+		));
+		bits.set_pcm_loop_filter_disabled_flag(u32::from(
+			sps.pcm.as_ref().is_some_and(|it| it.loop_filter_disabled_flag),
+		));
 		bits.set_NoPicReorderingFlag(0);
 		bits.set_NoBiPredFlag(0);
 		bindings::_VAPictureParameterBufferHEVC__bindgen_ty_1 { bits }
@@ -929,15 +924,21 @@ fn build_pic_param(
 	let slice_parsing_fields = {
 		let mut bits = bindings::_VAPictureParameterBufferHEVC__bindgen_ty_2__bindgen_ty_1::default();
 		bits.set_lists_modification_present_flag(u32::from(pps.lists_modification_present_flag));
-		bits.set_long_term_ref_pics_present_flag(u32::from(sps.long_term_ref_pics_present_flag));
+		bits.set_long_term_ref_pics_present_flag(u32::from(sps.long_term_ref_pics.is_some()));
 		bits.set_sps_temporal_mvp_enabled_flag(u32::from(sps.temporal_mvp_enabled_flag));
 		bits.set_cabac_init_present_flag(u32::from(pps.cabac_init_present_flag));
 		bits.set_output_flag_present_flag(u32::from(pps.output_flag_present_flag));
 		bits.set_dependent_slice_segments_enabled_flag(u32::from(pps.dependent_slice_segments_enabled_flag));
 		bits.set_pps_slice_chroma_qp_offsets_present_flag(u32::from(pps.slice_chroma_qp_offsets_present_flag));
 		bits.set_sample_adaptive_offset_enabled_flag(u32::from(sps.sample_adaptive_offset_enabled_flag));
-		bits.set_deblocking_filter_override_enabled_flag(u32::from(pps.deblocking_filter_override_enabled_flag));
-		bits.set_pps_disable_deblocking_filter_flag(u32::from(pps.deblocking_filter_disabled_flag));
+		bits.set_deblocking_filter_override_enabled_flag(u32::from(
+			pps.deblocking_filter
+				.as_ref()
+				.is_some_and(|it| it.override_enabled_flag),
+		));
+		bits.set_pps_disable_deblocking_filter_flag(u32::from(
+			pps.deblocking_filter.as_ref().is_some_and(|it| it.disabled_flag),
+		));
 		bits.set_slice_segment_header_extension_present_flag(u32::from(
 			pps.slice_segment_header_extension_present_flag,
 		));
@@ -956,33 +957,57 @@ fn build_pic_param(
 		sps_max_dec_pic_buffering_minus1: sps.max_dec_pic_buffering_minus1[usize::from(sps.max_sub_layers_minus1)],
 		bit_depth_luma_minus8: sps.bit_depth_luma_minus8,
 		bit_depth_chroma_minus8: sps.bit_depth_chroma_minus8,
-		pcm_sample_bit_depth_luma_minus1: sps.pcm_sample_bit_depth_luma_minus1,
-		pcm_sample_bit_depth_chroma_minus1: sps.pcm_sample_bit_depth_chroma_minus1,
+		pcm_sample_bit_depth_luma_minus1: sps.pcm.as_ref().map_or(0, |it| it.sample_bit_depth_luma_minus1),
+		pcm_sample_bit_depth_chroma_minus1: sps.pcm.as_ref().map_or(0, |it| it.sample_bit_depth_chroma_minus1),
 		log2_min_luma_coding_block_size_minus3: sps.log2_min_luma_coding_block_size_minus3,
 		log2_diff_max_min_luma_coding_block_size: sps.log2_diff_max_min_luma_coding_block_size,
 		log2_min_transform_block_size_minus2: sps.log2_min_luma_transform_block_size_minus2,
 		log2_diff_max_min_transform_block_size: sps.log2_diff_max_min_luma_transform_block_size,
-		log2_min_pcm_luma_coding_block_size_minus3: sps.log2_min_pcm_luma_coding_block_size_minus3,
-		log2_diff_max_min_pcm_luma_coding_block_size: sps.log2_diff_max_min_pcm_luma_coding_block_size,
+		log2_min_pcm_luma_coding_block_size_minus3: sps
+			.pcm
+			.as_ref()
+			.map_or(0, |it| it.log2_min_luma_coding_block_size_minus3),
+		log2_diff_max_min_pcm_luma_coding_block_size: sps
+			.pcm
+			.as_ref()
+			.map_or(0, |it| it.log2_diff_max_min_luma_coding_block_size),
 		max_transform_hierarchy_depth_intra: sps.max_transform_hierarchy_depth_intra,
 		max_transform_hierarchy_depth_inter: sps.max_transform_hierarchy_depth_inter,
 		init_qp_minus26: pps.init_qp_minus26,
-		diff_cu_qp_delta_depth: pps.diff_cu_qp_delta_depth,
+		diff_cu_qp_delta_depth: pps.diff_cu_qp_delta_depth.unwrap_or(0),
 		pps_cb_qp_offset: pps.cb_qp_offset,
 		pps_cr_qp_offset: pps.cr_qp_offset,
 		log2_parallel_merge_level_minus2: pps.log2_parallel_merge_level_minus2,
-		num_tile_columns_minus1: pps.num_tile_columns_minus1,
-		num_tile_rows_minus1: pps.num_tile_rows_minus1,
-		column_width_minus1: std::array::from_fn(|i| pps.column_width_minus1[i] as u16),
-		row_height_minus1: std::array::from_fn(|i| pps.row_height_minus1[i] as u16),
+		num_tile_columns_minus1: pps.tiles.as_ref().map_or(0, |it| it.columns_minus1),
+		num_tile_rows_minus1: pps.tiles.as_ref().map_or(0, |it| it.rows_minus1),
+		column_width_minus1: std::array::from_fn(|i| {
+			pps.tiles.as_ref().map_or(
+				if i == 0 {
+					sps.pic_width_in_ctbs_y.saturating_sub(1) as u16
+				} else {
+					0
+				},
+				|it| it.column_width_minus1[i] as u16,
+			)
+		}),
+		row_height_minus1: std::array::from_fn(|i| {
+			pps.tiles.as_ref().map_or(
+				if i == 0 {
+					sps.pic_height_in_ctbs_y.saturating_sub(1) as u16
+				} else {
+					0
+				},
+				|it| it.row_height_minus1[i] as u16,
+			)
+		}),
 		slice_parsing_fields,
 		log2_max_pic_order_cnt_lsb_minus4: sps.log2_max_pic_order_cnt_lsb_minus4,
-		num_short_term_ref_pic_sets: sps.num_short_term_ref_pic_sets,
-		num_long_term_ref_pic_sps: sps.num_long_term_ref_pics_sps,
+		num_short_term_ref_pic_sets: sps.short_term_ref_pic_set.len() as u8,
+		num_long_term_ref_pic_sps: sps.long_term_ref_pics.as_ref().map_or(0, |it| it.count),
 		num_ref_idx_l0_default_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
 		num_ref_idx_l1_default_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
-		pps_beta_offset_div2: pps.beta_offset_div2,
-		pps_tc_offset_div2: pps.tc_offset_div2,
+		pps_beta_offset_div2: pps.deblocking_filter.as_ref().map_or(0, |it| it.beta_offset_div2),
+		pps_tc_offset_div2: pps.deblocking_filter.as_ref().map_or(0, |it| it.tc_offset_div2),
 		num_extra_slice_header_bits: pps.num_extra_slice_header_bits,
 		st_rps_bits: pic.short_term_ref_pic_set_size_bits,
 		va_reserved: Default::default(),
@@ -1004,8 +1029,8 @@ fn va_current_picture(pic: &PictureData, surface_id: crate::VASurfaceID) -> bind
 /// default the driver assumes without an IQ matrix (7.3.2.2.1, 7.3.2.3.1).
 /// kodecs-h265 fills a PPS's lists in from its SPS's, and an SPS's from the
 /// defaults, when they send none.
-fn scaling_lists<'a>(sps: &Sps, pps: &'a Pps) -> Option<&'a ScalingLists> {
-	sps.scaling_list_enabled_flag.then_some(&pps.scaling_list)
+fn scaling_lists(sps: &Sps, pps: &Pps) -> Option<ScalingLists> {
+	pps.scaling_lists(sps)
 }
 
 /// 6.5.3: the up-right diagonal scan of a `ROWS` by `ROWS` block, as raster
@@ -1242,8 +1267,9 @@ mod tests {
 		assert!(format(&main_sps()).is_ok());
 
 		let mut sps = main_sps();
-		sps.vui_parameters_present_flag = true;
-		sps.vui_parameters.field_seq_flag = true;
+		let mut vui = sps.vui.clone().expect("fixture carries VUI");
+		vui.field_seq_flag = true;
+		sps.vui = Some(vui);
 		let err = format(&sps).expect_err("a field-coded sequence decoded as frames");
 		assert!(err.to_string().contains("interlaced"), "{err}");
 	}

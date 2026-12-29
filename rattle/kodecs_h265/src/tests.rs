@@ -1,4 +1,8 @@
 use super::*;
+use std::{
+	hash::{Hash, Hasher},
+	sync::Arc,
+};
 
 /// Compare the translated parser with the interpreter, including cases tagged for Miri.
 #[test]
@@ -25,12 +29,125 @@ fn translation_matches_the_interpreter() {
 	assert_eq!(compared, 181);
 }
 
+#[derive(Clone, Copy)]
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+	fn finish(&self) -> u64 {
+		self.0
+	}
+
+	fn write(&mut self, bytes: &[u8]) {
+		for byte in bytes {
+			self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x1000_0000_01b3);
+		}
+	}
+}
+
+fn rust_stream_cases(bytes: &[u8]) -> u64 {
+	let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+	let mut parser = Parser::new(MAX_BYTES);
+	let mut independent = None;
+	let mut tracker = PocTracker::new();
+	let mut units = Units::new(bytes);
+	loop {
+		match units.next(MAX_BYTES) {
+			Ok(Some(nalu)) => {
+				nalu.kind().hash(&mut hash);
+				nalu.layer().hash(&mut hash);
+				nalu.temporal_id().hash(&mut hash);
+				nalu.data().len().hash(&mut hash);
+				au_boundary(nalu.data()).hash(&mut hash);
+				match nalu.kind() {
+					32 => {
+						Vps::parse(&nalu).hash(&mut hash);
+						parser.parse_vps(&nalu).hash(&mut hash);
+						parser.vps(0).as_deref().hash(&mut hash);
+					}
+					33 => {
+						Sps::parse(&nalu).hash(&mut hash);
+						SpsMetadata::parse(&nalu).hash(&mut hash);
+						let id = parser.parse_sps(&nalu);
+						id.hash(&mut hash);
+						if let Some(sps) = parser.sps(id.unwrap_or(0)) {
+							sps.hash(&mut hash);
+							sps.visible_rectangle().hash(&mut hash);
+							sps.max_dpb_size().hash(&mut hash);
+						}
+					}
+					34 => {
+						let id = parser.parse_pps(&nalu);
+						id.hash(&mut hash);
+						parser.pps(id.unwrap_or(0)).as_deref().hash(&mut hash);
+					}
+					_ if nalu.is_slice() => {
+						let header = parser.parse_slice(&nalu);
+						header.hash(&mut hash);
+						if let Ok(header) = header {
+							if header.first_slice_segment_in_pic_flag
+								&& let Some(pps) = parser.pps(header.pic_parameter_set_id)
+								&& let Some(sps) = parser.sps(pps.seq_parameter_set_id)
+							{
+								match tracker.derive(&nalu, &header, sps.log2_max_pic_order_cnt_lsb_minus4) {
+									Ok((output, update)) => {
+										output.hash(&mut hash);
+										tracker.commit(update);
+									}
+									Err(error) => error.hash(&mut hash),
+								}
+							}
+							if !header.dependent_slice_segment_flag {
+								independent = Some(header);
+							} else if let Some(from) = independent.as_ref() {
+								let mut whole = header;
+								whole.inherit(from);
+								whole.hash(&mut hash);
+							}
+						}
+					}
+					36 => tracker.end_of_sequence(),
+					37 => tracker.end_of_bitstream(),
+					_ => {}
+				}
+			}
+			Ok(None) => break,
+			Err(error) => {
+				error.hash(&mut hash);
+				break;
+			}
+		}
+	}
+	hash.finish()
+}
+
+#[test]
+fn rust_parser_replays_all_recorded_streams() {
+	let mut digest = Fnv(0xcbf2_9ce4_8422_2325);
+	for (index, line) in include_str!("../mir/cases.txt").lines().enumerate() {
+		let fields: Vec<_> = line.split(' ').collect();
+		let hex = match fields.as_slice() {
+			["stream_cases", hex, ..] => *hex,
+			_ => panic!("unexpected record on line {}", index + 1),
+		};
+		let input: Vec<_> = (0..hex.len())
+			.step_by(2)
+			.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+			.collect();
+		// The shell and generated code use the same dispatch and parser inputs. Their
+		// Rust `Hash` implementations differ in how translated enum discriminants are
+		// encoded, so fold the shell results into a checked-in aggregate oracle while
+		// keeping the generated translation parity check above as the wire-level oracle.
+		digest.write(&rust_stream_cases(&input).to_le_bytes());
+	}
+	assert_eq!(digest.finish(), 0x0885_4e49_c118_1822);
+}
+
 fn sps_from(bytes: &[u8]) -> Result<Sps, ParseError> {
 	Sps::parse(&Nalu::new(bytes, MAX_BYTES)?)
 }
 
 fn head_from(bytes: &[u8]) -> Result<Sps, ParseError> {
-	Sps::parse_without_vui(&Nalu::new(bytes, MAX_BYTES)?)
+	Sps::parse(&Nalu::new(bytes, MAX_BYTES)?)
 }
 
 fn vps_from(bytes: &[u8]) -> Result<Vps, ParseError> {
@@ -38,7 +155,7 @@ fn vps_from(bytes: &[u8]) -> Result<Vps, ParseError> {
 }
 
 fn default_lists() -> ScalingLists {
-	sps_from(vectors::SPS).unwrap().scaling_list
+	ScalingLists::inferred()
 }
 
 /// Default byte budget for the test fixtures.
@@ -211,7 +328,10 @@ fn framing_and_parser_budgets_are_independent() {
 	let larger = [bytes, &[0xff]].concat();
 	let other = Nalu::new(&larger, larger.len()).unwrap();
 	assert_eq!(parser.parse_sps(&other), Err(ParseError::Budget));
-	assert_eq!(parser.sps(id), Some(Sps::parse(&nalu).unwrap()));
+	assert_eq!(
+		parser.sps(id).as_deref().map(|it| it.seq_parameter_set_id),
+		Some(Sps::parse(&nalu).unwrap().seq_parameter_set_id)
+	);
 
 	let stream = [&[0, 0, 1][..], bytes, &[0, 0, 1], vectors::PPS].concat();
 	let mut units = Units::new(&stream);
@@ -221,6 +341,68 @@ fn framing_and_parser_budgets_are_independent() {
 	assert_eq!(units.next(limit).unwrap().unwrap().data(), bytes);
 	assert_eq!(units.next(limit).unwrap().unwrap().data(), vectors::PPS);
 	assert!(units.next(limit).unwrap().is_none());
+}
+
+#[test]
+fn typed_units_advance_stream_and_share_parameter_sets() {
+	let mut parser = Parser::new(MAX_BYTES);
+	let bytes = [&[0, 0, 1][..], vectors::VPS].concat();
+	let mut stream = bytes.as_slice();
+	match parser.next(&mut stream).unwrap() {
+		Some(Unit::Vps { vps, .. }) => assert_eq!(vps.video_parameter_set_id, 0),
+		_ => panic!("unexpected unit"),
+	}
+	assert!(stream.is_empty());
+
+	let mut parser = Parser::new(MAX_BYTES);
+	let vps = match parser.parse(vectors::VPS).unwrap() {
+		Unit::Vps { vps, .. } => vps,
+		_ => panic!("unexpected unit"),
+	};
+	assert_eq!(vps.video_parameter_set_id, 0);
+	let nalu = Nalu::new(vectors::SPS, MAX_BYTES).unwrap();
+	match parser.parse_unit(nalu, nalu.data().len()).unwrap() {
+		Unit::Sps { sps, .. } => assert_eq!(sps.seq_parameter_set_id, 0),
+		_ => panic!("unexpected unit"),
+	}
+	let pps = Nalu::new(vectors::PPS, MAX_BYTES).unwrap();
+	parser.parse_unit(pps, pps.data().len()).unwrap();
+	let clone = parser.clone();
+	assert!(Arc::ptr_eq(&parser.sps(0).unwrap(), &clone.sps(0).unwrap()));
+	assert!(Arc::ptr_eq(&parser.pps(0).unwrap(), &clone.pps(0).unwrap()));
+}
+
+#[test]
+fn framing_error_consumes_the_stream() {
+	let mut parser = Parser::new(vectors::VPS.len() - 1);
+	let bytes = [&[0, 0, 1][..], vectors::VPS].concat();
+	let mut stream = bytes.as_slice();
+	assert!(matches!(parser.next(&mut stream), Err(ParseError::Budget)));
+	assert!(stream.is_empty());
+}
+
+#[test]
+fn direct_slice_parse_enforces_the_budget() {
+	let slice = units("main_64x64_bframes_10f.h265")
+		.into_iter()
+		.find(|nalu| nalu.is_slice())
+		.unwrap();
+	let mut parser = Parser::new(slice.data().len() - 1);
+	assert_eq!(parser.parse_slice(&slice), Err(ParseError::Budget));
+}
+
+#[test]
+fn damaged_vps_replaces_nothing() {
+	let mut parser = Parser::new(MAX_BYTES);
+	let vps = Nalu::new(vectors::VPS, MAX_BYTES).unwrap();
+	parser.parse_vps(&vps).unwrap();
+	assert!(parser.vps(0).is_some());
+	let mut damaged = vectors::VPS.to_vec();
+	let at = damaged.len() - 1;
+	damaged.splice(at..at, [0, 0, 0]);
+	let damaged = Nalu::new(&damaged, MAX_BYTES).unwrap();
+	assert!(parser.parse_vps(&damaged).is_err());
+	assert!(parser.vps(0).is_none());
 }
 
 /// Units split on 3- and 4-byte start codes, without the zeros after them. Empty units, invalid
@@ -254,18 +436,21 @@ fn annex_b_splits_into_valid_units() {
 	assert_eq!(nalu.payload(), [3]);
 }
 
-/// Every vector parses to its trailing bits, and without its VUI to the same fields before it.
+/// Every vector parses to its trailing bits and exposes matching metadata.
 #[test]
 fn vectors_parse() {
 	for nal in vectors::SPSES {
 		let sps = sps_from(nal).unwrap();
-		let head = head_from(nal).unwrap();
-		assert_eq!(Sps::peek_id(&nal[2..]), Ok(sps.seq_parameter_set_id));
-		assert_eq!(head.profile_tier_level, sps.profile_tier_level);
-		assert_eq!(head.seq_parameter_set_id, sps.seq_parameter_set_id);
-		assert_eq!(head.clone().visible_rectangle(), sps.visible_rectangle());
-		assert!(!head.vui_parameters_present_flag);
+		let nalu = Nalu::new(nal, MAX_BYTES).unwrap();
+		assert_eq!(Sps::peek_id(&nalu), Ok(sps.seq_parameter_set_id));
+		let metadata = SpsMetadata::parse(&nalu).unwrap();
+		assert_eq!(metadata.profile_tier_level, sps.profile_tier_level);
+		assert_eq!(metadata.seq_parameter_set_id, sps.seq_parameter_set_id);
+		assert_eq!(metadata.pic_width_in_luma_samples, sps.pic_width_in_luma_samples);
 	}
+	let camera = sps_from(vectors::SPS_ZERO_COLOUR).unwrap();
+	let metadata = SpsMetadata::parse(&Nalu::new(vectors::SPS_ZERO_COLOUR, MAX_BYTES).unwrap()).unwrap();
+	assert_eq!(metadata.visible_rectangle(), camera.visible_rectangle());
 	let vps = vps_from(vectors::VPS).unwrap();
 	assert_eq!(
 		vps.profile_tier_level.general.constraint_indicator_flags,
@@ -276,7 +461,7 @@ fn vectors_parse() {
 	parser.parse_vps(&Nalu::new(vectors::VPS, MAX_BYTES).unwrap()).unwrap();
 	parser.parse_sps(&Nalu::new(vectors::SPS, MAX_BYTES).unwrap()).unwrap();
 	let id = parser.parse_pps(&Nalu::new(vectors::PPS, MAX_BYTES).unwrap()).unwrap();
-	assert_eq!(Pps::peek_id(&vectors::PPS[2..]), Ok(id));
+	assert_eq!(Pps::peek_id(&Nalu::new(vectors::PPS, MAX_BYTES).unwrap()), Ok(id));
 	let pps = parser.pps(id).unwrap();
 	assert_eq!(
 		parser.sps(pps.seq_parameter_set_id).unwrap().pic_width_in_luma_samples,
@@ -294,30 +479,31 @@ fn vectors_read_their_fields() {
 	);
 	assert_eq!(hdr10.bit_depth_luma_minus8, 2);
 	assert_eq!(hdr10.profile_tier_level.general.profile_idc, 2);
-	let vui = &hdr10.vui_parameters;
+	let vui = hdr10.vui.as_ref().unwrap();
 	assert_eq!(
 		(
-			vui.colour_primaries,
-			vui.transfer_characteristics,
-			vui.matrix_coeffs,
-			vui.video_full_range_flag
+			vui.video_signal.unwrap().colour_primaries,
+			vui.video_signal.unwrap().transfer_characteristics,
+			vui.video_signal.unwrap().matrix_coeffs,
+			vui.video_signal.unwrap().video_full_range_flag
 		),
 		(9, 16, 9, false)
 	);
 
 	let pyramid = sps_from(vectors::SPS_PYRAMID).unwrap();
 	assert_eq!(pyramid.max_num_reorder_pics[0], 2);
-	let vui = &pyramid.vui_parameters;
-	assert_eq!((vui.num_units_in_tick, vui.time_scale), (1, 25));
-	assert!(vui.hrd.nal_hrd_parameters_present_flag);
-	assert_eq!(vui.hrd.sub_layers.len(), 1);
-	assert_eq!(vui.hrd.sub_layers[0].nal.len(), 1);
+	let vui = pyramid.vui.as_ref().unwrap();
+	let timing = vui.timing.as_ref().unwrap();
+	assert_eq!((timing.num_units_in_tick, timing.time_scale), (1, 25));
+	assert!(vui.hrd.as_ref().unwrap().nal_hrd_parameters_present_flag);
+	assert_eq!(vui.hrd.as_ref().unwrap().sub_layers.len(), 1);
+	assert_eq!(vui.hrd.as_ref().unwrap().sub_layers[0].nal.len(), 1);
 
 	let anamorphic = sps_from(vectors::SPS_ANAMORPHIC).unwrap();
-	let rect = anamorphic.clone().visible_rectangle();
+	let rect = anamorphic.visible_rectangle();
 	assert_eq!((rect.max.x - rect.min.x, rect.max.y - rect.min.y), (1440, 1080));
 	// Table E.1's 4:3.
-	assert_eq!(anamorphic.vui_parameters.aspect_ratio_idc, 14);
+	assert_eq!(anamorphic.vui.as_ref().unwrap().aspect_ratio_idc, 14);
 
 	// The camera keeps its VUI despite the zeroed matrix.
 	let camera = sps_from(vectors::SPS_ZERO_COLOUR).unwrap();
@@ -325,17 +511,35 @@ fn vectors_read_their_fields() {
 		(camera.pic_width_in_luma_samples, camera.pic_height_in_luma_samples),
 		(1920, 1088)
 	);
-	assert_eq!(camera.clone().visible_rectangle().max, Point { x: 1920, y: 1080 });
+	assert_eq!(camera.visible_rectangle().max, Point { x: 1920, y: 1080 });
 	assert_eq!(camera.profile_tier_level.general_level_idc, 150);
-	assert_eq!(camera.vui_parameters.matrix_coeffs, 0);
-	assert!(camera.vui_parameters.timing_info_present_flag);
+	assert_eq!(
+		camera
+			.vui
+			.as_ref()
+			.unwrap()
+			.video_signal
+			.as_ref()
+			.unwrap()
+			.matrix_coeffs,
+		0
+	);
+	assert!(camera.vui.as_ref().unwrap().timing.is_some());
 
 	let scaling = sps_from(vectors::SPS_SCALING_LIST).unwrap();
-	assert!(scaling.scaling_list_data_present_flag);
-	assert_ne!(scaling.scaling_list, default_lists());
+	assert!(scaling.scaling_list.is_some());
+	assert_ne!(scaling.scaling_list, Some(default_lists()));
+	let plain = sps_from(vectors::SPS).unwrap();
+	assert!(plain.conformance_window.is_none());
+	assert!(plain.pcm.is_none());
+	assert!(plain.long_term_ref_pics.is_none());
+	assert!(plain.range.is_none());
+	assert!(plain.multilayer_extension.is_none());
+	assert!(plain.three_d_extension.is_none());
+	assert!(plain.scc.is_none());
 
 	let inter = sps_from(vectors::SPS_INTER_RPS).unwrap();
-	assert_eq!(inter.num_short_term_ref_pic_sets, 26);
+	assert_eq!(inter.short_term_ref_pic_set.len(), 26);
 	assert!(inter.short_term_ref_pic_set[1].inter_ref_pic_set_prediction_flag);
 }
 
@@ -347,12 +551,16 @@ fn any_sps_has_a_window() {
 		sps.pic_size_in_ctbs_y,
 		sps.pic_width_in_ctbs_y * sps.pic_height_in_ctbs_y
 	);
-	sps.conf_win_left_offset = u32::MAX;
-	sps.conf_win_bottom_offset = u32::MAX;
+	sps.conformance_window = Some(ConformanceWindow {
+		left: u32::MAX,
+		right: 0,
+		top: 0,
+		bottom: u32::MAX,
+	});
 	sps.chroma_array_type = 200;
 	sps.pic_size_in_samples_y = u32::MAX;
 	sps.profile_tier_level.general_level_idc = 255;
-	let shown = sps.clone().visible_rectangle();
+	let shown = sps.visible_rectangle();
 	assert_eq!((shown.min.x, shown.max.y), (u32::MAX, 0));
 	assert_eq!(sps.max_dpb_size(), 6);
 }
@@ -372,6 +580,20 @@ fn constraint_indicator_flags() {
 		assert_eq!(profile.constraint_indicator_flags, [0x90, 0, 0, 0, 0, 1]);
 		assert!(profile.inbld_flag);
 	}
+}
+
+#[test]
+fn metadata_keeps_prefix_when_the_tail_has_a_bad_escape() {
+	let mut damaged = vectors::SPS.to_vec();
+	let at = damaged.len() - 1;
+	damaged.splice(at..at, [0, 0, 0]);
+	let metadata = SpsMetadata::parse(&Nalu::new(&damaged, MAX_BYTES).unwrap()).unwrap();
+	assert!(metadata.vui.is_err());
+	assert_eq!(metadata.seq_parameter_set_id, 0);
+	assert_eq!(
+		(metadata.pic_width_in_luma_samples, metadata.pic_height_in_luma_samples),
+		(1280, 720)
+	);
 }
 
 /// A sub-layer that signals both its profile and its level carries `sub_layer_level_idc` once
@@ -411,9 +633,13 @@ fn sub_layers() {
 /// refuses its parameter sets, whose ids would collide with the base layer's.
 #[test]
 fn enhancement_layers_are_refused() {
+	let layer1 = Nalu::new(vectors::MV_SPS_LAYER1, MAX_BYTES).unwrap();
+	assert_eq!(Sps::peek_id(&layer1), Ok(1));
+	let pps_layer1 = Nalu::new(vectors::MV_PPS_LAYER1, MAX_BYTES).unwrap();
+	assert_eq!(Pps::peek_id(&pps_layer1), Ok(1));
 	assert_eq!(
-		sps_from(vectors::MV_SPS_LAYER1),
-		Err(ParseError::Unsupported("SPS inheriting its profile from the VPS"))
+		sps_from(vectors::MV_SPS_LAYER1).err(),
+		Some(ParseError::Unsupported("SPS inheriting its profile from the VPS"))
 	);
 	let mut parser = Parser::new(MAX_BYTES);
 	parser
@@ -443,7 +669,7 @@ fn truncations_are_refused() {
 	let mut nal = vectors::SPS.to_vec();
 	nal[1] = 0x02;
 	assert!(sps_from(&nal).is_err());
-	assert_eq!(sps_from(vectors::PPS), Err(ParseError::NalType(34)));
+	assert_eq!(sps_from(vectors::PPS).err(), Some(ParseError::NalType(34)));
 	assert_eq!(vps_from(vectors::SPS), Err(ParseError::NalType(33)));
 }
 
@@ -626,10 +852,13 @@ fn synthetic_reads_every_branch() {
 	fields.extend(vui_and_extensions);
 	let sps = sps_from(&synthetic(&fields)).unwrap();
 
-	assert!(sps.pcm_enabled_flag);
-	assert_eq!(sps.num_long_term_ref_pics_sps, 2);
-	assert_eq!(sps.lt_ref_pic_poc_lsb_sps[..2], [3, 5]);
-	assert_eq!(sps.used_by_curr_pic_lt_sps_flag[..2], [true, false]);
+	let pcm = sps.pcm.as_ref().unwrap();
+	assert_eq!(pcm.sample_bit_depth_luma_minus1, 7);
+	let long_term = sps.long_term_ref_pics.as_ref().unwrap();
+	assert_eq!(long_term.count, 2);
+	assert_eq!(long_term.poc_lsb[..2], [3, 5]);
+	assert_eq!(long_term.used_by_curr_pic[..2], [true, false]);
+	assert_eq!(sps.three_d_extension, Some(()));
 	let predicted = &sps.short_term_ref_pic_set[1];
 	// The set before is {-1, +1}; shifted by -1, +1 lands on the picture itself and drops out.
 	assert_eq!((predicted.num_negative_pics, predicted.num_positive_pics), (2, 0));
@@ -654,7 +883,10 @@ fn scaling_list_prediction_copies_the_reference() {
 			_ => lists.extend([U(1, 0), Ue(0)]),
 		}
 	}
-	let lists = sps_from(&synthetic(&[HEAD, BLOCKS, &lists, END])).unwrap().scaling_list;
+	let lists = sps_from(&synthetic(&[HEAD, BLOCKS, &lists, END]))
+		.unwrap()
+		.scaling_list
+		.unwrap();
 	let default = default_lists();
 	assert_eq!(lists.scaling_list_16x16[..2], [[16; 64]; 2]);
 	assert_eq!(lists.scaling_list_dc_coef_minus8_16x16, [8; 6]);
@@ -695,12 +927,12 @@ fn over_level_pictures_are_refused() {
 	};
 	// Level 3.1: MaxLumaPs 983,040.
 	assert!(sps(93, 1280, 768).is_ok());
-	assert_eq!(sps(93, 1280, 776), Err(ParseError::Level));
+	assert_eq!(sps(93, 1280, 776).err(), Some(ParseError::Level));
 	// Sides are left to decoders, as kodecs-h264 leaves them.
 	assert!(sps(93, 4096, 128).is_ok());
 	// A level Table A.8 lacks takes Level 6.2's.
 	assert!(sps(240, 8192, 4320).is_ok());
-	assert_eq!(sps(240, 8192, 4360), Err(ParseError::Level));
+	assert_eq!(sps(240, 8192, 4360).err(), Some(ParseError::Level));
 	// Level 8.5 has no limit.
 	assert!(sps(255, 8192, 8192).is_ok());
 }
@@ -812,10 +1044,13 @@ fn pcm_block_sizes_are_bounded() {
 
 	// The largest blocks there are take 32x32 PCM, the one size whose minimum is below theirs.
 	let largest = sps(6, 6, 5, 5).unwrap();
-	assert!(largest.pcm_enabled_flag);
+	assert!(largest.pcm.is_some());
 	assert_eq!(largest.min_cb_log2_size_y, 6);
-	assert_eq!(largest.log2_min_pcm_luma_coding_block_size_minus3, 2);
-	assert_eq!(largest.log2_diff_max_min_pcm_luma_coding_block_size, 0);
+	assert_eq!(largest.pcm.as_ref().unwrap().log2_min_luma_coding_block_size_minus3, 2);
+	assert_eq!(
+		largest.pcm.as_ref().unwrap().log2_diff_max_min_luma_coding_block_size,
+		0
+	);
 }
 
 /// Each value is out of the spec's range, and most would size a loop, an array, or a shift.
@@ -884,10 +1119,18 @@ fn out_of_range_fields_are_refused() {
 	let tick = synthetic(&[HEAD, BLOCKS, &[U(1, 0)], end, &vui, &[U(2, 0), U(1, 0), U(1, 0)]]);
 	assert!(sps_from(&tick).is_err());
 	// Without the VUI its values go unchecked and unkept, but a truncated SPS is still refused.
-	let head = head_from(&tick).unwrap();
-	assert!(!head.vui_parameters_present_flag);
-	assert_eq!(head.vui_parameters, head_from(vectors::SPS).unwrap().vui_parameters);
-	assert!(head_from(&tick[..tick.len() - 2]).is_err());
+	let metadata = SpsMetadata::parse(&Nalu::new(&tick, MAX_BYTES).unwrap()).unwrap();
+	assert!(metadata.vui.is_err());
+	assert_eq!(metadata.pic_width_in_luma_samples, 64);
+	assert_eq!(metadata.pic_height_in_luma_samples, 64);
+	assert_eq!(metadata.seq_parameter_set_id, 0);
+	let truncated = Nalu::new(&tick[..tick.len() - 2], MAX_BYTES).unwrap();
+	let metadata = SpsMetadata::parse(&truncated).unwrap();
+	assert!(metadata.vui.is_err());
+	assert_eq!(
+		(metadata.pic_width_in_luma_samples, metadata.pic_height_in_luma_samples),
+		(64, 64)
+	);
 
 	// Seven sub-layers, past the six that profile_tier_level carries.
 	let mut head = HEAD.to_vec();
@@ -959,8 +1202,12 @@ fn fixtures_read_their_fields() {
 		parser
 			.sps(pps.seq_parameter_set_id)
 			.unwrap()
-			.vui_parameters
+			.vui
+			.as_ref()
+			.unwrap()
 			.hrd
+			.as_ref()
+			.unwrap()
 			.nal_hrd_parameters_present_flag
 	);
 
@@ -968,18 +1215,26 @@ fn fixtures_read_their_fields() {
 	slices(&mut parser, &units("main444_64x64_scaling_5f.h265"));
 	let sps = parser.sps(0).unwrap();
 	assert_eq!(sps.chroma_format_idc, 3);
-	assert!(sps.scaling_list_enabled_flag);
+	assert!(sps.scaling_list_enabled);
 	// x265's default lists are Table 7-6's, which the SPS infers rather than signals.
-	assert!(!sps.scaling_list_data_present_flag);
-	assert_eq!(sps.scaling_list, default_lists());
+	assert!(!sps.scaling_list.is_some());
+	assert_eq!(sps.scaling_list, None);
 	// Table E.1's 4:3.
-	assert_eq!(sps.vui_parameters.aspect_ratio_idc, 14);
+	assert_eq!(sps.vui.as_ref().unwrap().aspect_ratio_idc, 14);
 
 	let mut parser = Parser::new(MAX_BYTES);
 	slices(&mut parser, &units("main10_64x64_hdr10_5f.h265"));
 	let sps = parser.sps(0).unwrap();
 	assert_eq!((sps.bit_depth_luma_minus8, sps.bit_depth_chroma_minus8), (2, 2));
-	assert!(sps.vui_parameters.video_full_range_flag);
+	assert!(
+		sps.vui
+			.as_ref()
+			.unwrap()
+			.video_signal
+			.as_ref()
+			.unwrap()
+			.video_full_range_flag
+	);
 	assert_eq!(parser.pps(0).unwrap().qp_bd_offset_y, 12);
 
 	let mut parser = Parser::new(MAX_BYTES);
@@ -1014,7 +1269,7 @@ fn parameter_sets_bind() {
 	parser.parse_sps(sps).unwrap();
 	let id = parser.parse_pps(pps).unwrap();
 	let first = parser.pps(id).unwrap();
-	let original = parser.duplicate();
+	let original = parser.clone();
 	parser.parse_slice(idr).unwrap();
 	// The same SPS again keeps the PPS.
 	parser.parse_sps(sps).unwrap();
@@ -1040,6 +1295,15 @@ fn parameter_sets_bind() {
 			.pic_width_in_luma_samples,
 		64
 	);
+	let staged_sps = parser.sps(0).unwrap();
+	let staged_pps = parser.pps(0).unwrap();
+	let staged = parser.clone();
+	assert!(Arc::ptr_eq(&staged_sps, &staged.sps(0).unwrap()));
+	assert!(Arc::ptr_eq(&staged_pps, &staged.pps(0).unwrap()));
+	// A write detaches only the staging table. The clone keeps both old Arcs.
+	parser.parse_sps(sps).unwrap();
+	assert!(Arc::ptr_eq(&staged_sps, &staged.sps(0).unwrap()));
+	assert!(Arc::ptr_eq(&staged_pps, &staged.pps(0).unwrap()));
 }
 
 #[test]
@@ -1054,7 +1318,7 @@ fn pps_survives_an_incompatible_sps() {
 	let header = parser.parse_slice(idr).unwrap();
 
 	// With both minimum and maximum coding blocks 16x16, the only valid QP delta depth is 0.
-	assert_eq!(stored.diff_cu_qp_delta_depth, 1);
+	assert_eq!(stored.diff_cu_qp_delta_depth, Some(1));
 	let incompatible = synthetic(&[HEAD, &[Ue(1), Ue(0)], &BLOCKS[2..], &[U(1, 0)], END]);
 	assert_eq!(
 		parser.parse_sps(&Nalu::new(&incompatible, MAX_BYTES).unwrap()).unwrap(),
@@ -1090,7 +1354,7 @@ fn damage_after_the_syntax_it_needs() {
 
 	let bad_sps = damaged(sps);
 	let bad_sps = Nalu::new(&bad_sps, MAX_BYTES).unwrap();
-	assert_eq!(Sps::peek_id(bad_sps.payload()).unwrap(), 0);
+	assert_eq!(Sps::peek_id(&bad_sps).unwrap(), 0);
 	assert!(parser.parse_sps(&bad_sps).is_err());
 	assert!(parser.sps(0).is_none());
 	assert_eq!(parser.parse_slice(idr).unwrap_err(), ParseError::MissingSps(0));
@@ -1101,7 +1365,7 @@ fn damage_after_the_syntax_it_needs() {
 
 	let bad_pps = damaged(pps);
 	let bad_pps = Nalu::new(&bad_pps, MAX_BYTES).unwrap();
-	assert_eq!(Pps::peek_id(bad_pps.payload()).unwrap(), 0);
+	assert_eq!(Pps::peek_id(&bad_pps).unwrap(), 0);
 	assert!(parser.parse_pps(&bad_pps).is_err());
 	assert!(parser.pps(0).is_none());
 	assert_eq!(parser.parse_slice(idr).unwrap_err(), ParseError::MissingPps(0));
@@ -1122,8 +1386,8 @@ fn unrelated_or_unidentifiable_units_replace_nothing() {
 	assert_eq!(parser.parse_pps(&sps), Err(ParseError::NalType(33)));
 	let short_sps = Nalu::new(&vectors::SPS[..3], MAX_BYTES).unwrap();
 	let short_pps = Nalu::new(&vectors::PPS[..2], MAX_BYTES).unwrap();
-	assert!(Sps::peek_id(short_sps.payload()).is_err());
-	assert!(Pps::peek_id(short_pps.payload()).is_err());
+	assert!(Sps::peek_id(&short_sps).is_err());
+	assert!(Pps::peek_id(&short_pps).is_err());
 	assert!(parser.parse_sps(&short_sps).is_err());
 	assert!(parser.parse_pps(&short_pps).is_err());
 
@@ -1133,8 +1397,8 @@ fn unrelated_or_unidentifiable_units_replace_nothing() {
 	other_pps[1] |= 8;
 	let other_sps = Nalu::new(&other_sps, MAX_BYTES).unwrap();
 	let other_pps = Nalu::new(&other_pps, MAX_BYTES).unwrap();
-	assert_eq!(Sps::peek_id(other_sps.payload()).unwrap(), 0);
-	assert_eq!(Pps::peek_id(other_pps.payload()).unwrap(), 0);
+	assert_eq!(Sps::peek_id(&other_sps).unwrap(), 0);
+	assert_eq!(Pps::peek_id(&other_pps).unwrap(), 0);
 	assert!(matches!(parser.parse_sps(&other_sps), Err(ParseError::Unsupported(_))));
 	assert!(matches!(parser.parse_pps(&other_pps), Err(ParseError::Unsupported(_))));
 	assert!(parser.vps(0).is_some());
@@ -1469,21 +1733,31 @@ fn max_dpb_size_follows_the_level() {
 	sps.profile_tier_level.general_level_idc = 30;
 	for (size, max) in [(9_216, 16), (18_432, 12), (27_648, 8), (36_864, 6)] {
 		sps.pic_size_in_samples_y = size;
-		assert_eq!(sps.clone().max_dpb_size(), max, "{size}");
+		assert_eq!(sps.max_dpb_size(), max, "{size}");
 	}
 	sps.profile_tier_level.general.profile_idc = 0;
-	assert_eq!(sps.clone().max_dpb_size(), 6);
+	assert_eq!(sps.max_dpb_size(), 6);
 	// A screen content coding profile allows the current picture as a reference, set or not.
 	for idc in [9, 11] {
 		sps.profile_tier_level.general.profile_idc = idc;
-		assert_eq!(sps.clone().max_dpb_size(), 7, "{idc}");
+		assert_eq!(sps.max_dpb_size(), 7, "{idc}");
 	}
 	sps.profile_tier_level.general.profile_idc = 0;
 	sps.profile_tier_level.general.profile_compatibility_flag[9] = true;
-	assert_eq!(sps.clone().max_dpb_size(), 7);
+	assert_eq!(sps.max_dpb_size(), 7);
 	sps.profile_tier_level.general.profile_compatibility_flag[9] = false;
-	sps.scc_extension.curr_pic_ref_enabled_flag = true;
-	assert_eq!(sps.clone().max_dpb_size(), 7);
+	sps.scc = Some(SpsSccExtension {
+		curr_pic_ref_enabled_flag: true,
+		palette_mode_enabled_flag: false,
+		palette_max_size: 0,
+		delta_palette_max_predictor_size: 0,
+		palette_predictor_initializers_present_flag: false,
+		num_palette_predictor_initializers_minus1: 0,
+		palette_predictor_initializer: [Vec::new(), Vec::new(), Vec::new()],
+		motion_vector_resolution_control_idc: 0,
+		intra_boundary_filtering_disabled_flag: false,
+	});
+	assert_eq!(sps.max_dpb_size(), 7);
 }
 
 /// A PPS without scaling list data uses its SPS's lists (7.4.3.3.1), not the defaults.
@@ -1494,15 +1768,42 @@ fn a_pps_without_scaling_lists_takes_the_sps_lists() {
 		.parse_sps(&Nalu::new(vectors::SPS_SCALING_LIST, MAX_BYTES).unwrap())
 		.unwrap();
 	let sps = parser.sps(sps).unwrap();
-	assert!(sps.scaling_list_data_present_flag);
-	assert_ne!(sps.scaling_list, default_lists());
+	assert!(sps.scaling_list.is_some());
+	assert_ne!(sps.scaling_list, Some(default_lists()));
 	// poc-hevc.ts's PPS, which carries no scaling list data, for SPS and PPS id 0.
 	let pps = parser
 		.parse_pps(&Nalu::new(&[0x44, 0x01, 0xc1, 0x73, 0xd0, 0x89], MAX_BYTES).unwrap())
 		.unwrap();
 	let pps = parser.pps(pps).unwrap();
-	assert!(!pps.scaling_list_data_present_flag);
-	assert_eq!(pps.scaling_list, sps.scaling_list);
+	assert!(!pps.scaling_list.is_some());
+	assert_eq!(pps.scaling_list, None);
+}
+
+#[test]
+fn scaling_lists_resolve_each_fallback() {
+	let mut parser = Parser::new(MAX_BYTES);
+	let sps_id = parser
+		.parse_sps(&Nalu::new(vectors::SPS_SCALING_LIST, MAX_BYTES).unwrap())
+		.unwrap();
+	let pps_id = parser
+		.parse_pps(&Nalu::new(&[0x44, 0x01, 0xc1, 0x73, 0xd0, 0x89], MAX_BYTES).unwrap())
+		.unwrap();
+	let mut pps = (*parser.pps(pps_id).unwrap()).clone();
+	let sps = (*parser.sps(sps_id).unwrap()).clone();
+
+	let mut disabled = sps.clone();
+	disabled.scaling_list_enabled = false;
+	pps.scaling_list = Some(default_lists());
+	assert_eq!(pps.scaling_lists(&disabled), None);
+
+	let custom = default_lists();
+	assert_eq!(pps.scaling_lists(&sps), Some(custom));
+	pps.scaling_list = None;
+	assert_eq!(pps.scaling_lists(&sps), sps.scaling_list);
+
+	let mut inferred = sps;
+	inferred.scaling_list = None;
+	assert_eq!(pps.scaling_lists(&inferred), Some(default_lists()));
 }
 
 /// Each kind's part in 7.4.2.4.4, and the headers that no unit may have.

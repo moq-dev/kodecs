@@ -28,13 +28,28 @@
 	reason = "mir2rs emits its own lint attributes in the generated modules"
 )]
 
-#[cfg(rattle_packaged)]
-include!("generated/lib.rs");
-#[cfg(not(rattle_packaged))]
-include!(concat!(env!("OUT_DIR"), "/generated/lib.rs"));
+// Keep the translated modules private and re-export only the supported API
+// below. The build script writes a `#[path]` shim so generated crate-level
+// attributes remain valid while Git and packaged builds choose their own files.
+include!(concat!(env!("OUT_DIR"), "/generated_shim.rs"));
+
 // Only tests use the translated hash to check the interpreter's answers.
 #[doc(hidden)]
 pub use api::stream_cases;
+pub use api::{
+	BitstreamRestriction, ConformanceWindow, CpbSpec, DeblockingFilter, DefaultDisplayWindow, Hrd, LongTermRefPics,
+	Nalu, ParseError, PcmInfo, PocOutput, PocTracker, PocUpdate, Point, Pps, PpsRangeExtension, PpsSccExtension,
+	PredWeightTable, ProfileInfo, ProfileTierLevel, Rect, RefPicListModification, ScalingLists, ShortTermRefPicSet,
+	SliceHeader, SliceType, Sps, SpsMetadata, SpsMultilayerExtension, SpsRangeExtension, SpsSccExtension, SubLayerHrd,
+	TilesInfo, Units, VideoSignal, Vps, VpsTiming, Vui, VuiTiming, au_boundary,
+};
+pub(crate) use api::{
+	CheckedPps, CheckedSps, checked_pps, checked_sps, parse_slice, pps_syntax, reread_pps, slice_pps_id,
+};
+
+#[forbid(unsafe_code)]
+mod parser;
+pub use parser::{Parser, Unit};
 
 // The include above owns the entire unsafe boundary (API conversion, MIR, runtime and SIMD).
 #[forbid(unsafe_code)]

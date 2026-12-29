@@ -3,13 +3,15 @@
 H.265 bitstream syntax for Rust: NAL units, video, sequence, and picture
 parameter sets with their VUI and HRD, and slice segment headers, parsed.
 
-- `Sps::parse` takes a borrowed `&Nalu` constructed with `Nalu::new(bytes, limit)`, and
-  `Sps::parse_without_vui` keeps nothing from the VUI and checks none of its
-  values, for an encoder whose VUI breaks the specification's constraints.
-  `Vps::parse` does the same for a VPS.
-- `Parser` keeps a stream's parameter sets and parses slice segment headers
-  against them, reading a PPS again on demand after every update to its SPS, even an identical one.
-  `SliceHeader::header_bit_size` locates the slice data.
+- `Sps::parse` takes a borrowed `&Nalu` constructed with `Nalu::new(bytes, limit)`.
+  `SpsMetadata::parse` reads catalog fields in one pass and keeps them when the VUI
+  or trailing syntax is damaged. `Vps::parse` parses a complete VPS.
+- `Parser::parse` and `Parser::next` return typed `Unit` values carrying the
+  parameter sets used by each slice. Cloning a parser shares its parameter sets
+  through `Arc`. A PPS is read again on demand after every update to its SPS,
+  even an identical one. `SliceHeader::header_bit_size` locates the slice data.
+- `Sps::three_d_extension` is an `Option<()>` marker for the skipped SPS 3D
+  extension syntax.
 - `PocTracker` derives each picture's order count and output flags, and changes
   only when you `commit` the update of a picture you kept. `au_boundary` says
   whether a NAL unit can open a picture and whether it is a slice. A new access

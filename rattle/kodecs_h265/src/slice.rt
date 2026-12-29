@@ -50,9 +50,12 @@ impl LongTerm {
     fn read(r: &mut BitReader<'_>, sps: &Sps, max_pics: u8, short: u8) -> Result<LongTerm, ParseError>
         requires { (max_pics ≤ 15) × (short ≤ 16) × specs.SpsWithin sps.now }
     {
-        let known = sps.num_long_term_ref_pics_sps;
+        let known_pics = sps.long_term_ref_pics.as_ref();
+        let known = known_pics.map_or(0, |it| it.count);
+        ensure(known <= 32, "num_long_term_ref_pics_sps")?;
         let from_sps = if known > 0 { r.upto8(known)? } else { 0 };
-        let Some(room) = max_pics.checked_sub(short + from_sps) else {
+        let Some(total) = short.checked_add(from_sps) else { return Err(ParseError::Invalid("num_long_term_sps")) };
+        let Some(room) = max_pics.checked_sub(total) else {
             return Err(ParseError::Invalid("num_long_term_sps"));
         };
         let own = r.upto8(room)?;
@@ -67,8 +70,9 @@ impl LongTerm {
                     return Err(ParseError::Invalid("lt_idx_sps"));
                 }
                 it.indices[i] = index as u8;
-                it.lsbs[i] = sps.lt_ref_pic_poc_lsb_sps[index as usize];
-                it.used[i] = sps.used_by_curr_pic_lt_sps_flag[index as usize];
+                let Some(known_pics) = known_pics else { return Err(ParseError::Invalid("lt_idx_sps")) };
+                it.lsbs[i] = known_pics.poc_lsb[index as usize];
+                it.used[i] = known_pics.used_by_curr_pic[index as usize];
             } else {
                 it.lsbs[i] = r.bits(poc_bits)?;
                 it.used[i] = r.flag()?;
@@ -254,7 +258,7 @@ impl Inter {
             collocated_ref_idx: 0,
             weights: WeightTable::none(),
             five_minus_max_num_merge_cand: 0,
-            integer_mv: sps.scc_extension.motion_vector_resolution_control_idc != 0,
+            integer_mv: sps.scc.as_ref().map_or(false, |it| it.motion_vector_resolution_control_idc != 0),
         }
     }
 
@@ -272,7 +276,7 @@ impl Inter {
         let active_override = r.flag()?;
         let l0 = if active_override { r.upto8(14)? } else { pps.num_ref_idx_l0_default_active_minus1 };
         let l1 = if !is_b { 0 } else if active_override { r.upto8(14)? } else { pps.num_ref_idx_l1_default_active_minus1 };
-        let pictures = pictures + if pps.scc_extension.curr_pic_ref_enabled_flag { 1 } else { 0 };
+        let pictures = pictures + if pps.scc.as_ref().map_or(false, |it| it.curr_pic_ref_enabled_flag) { 1 } else { 0 };
         ensure(pictures > 0, "NumPicTotalCurr")?;
         let ordered = pps.lists_modification_present_flag && pictures > 1;
         let l0_order = if ordered { Order::read(r, l0 as u32 + 1, pictures)? } else { Order::none() };
@@ -284,7 +288,7 @@ impl Inter {
         let collocated_ref_idx = if temporal_mvp && active > 0 { r.upto8(active)? } else { 0 };
         let weights = if if is_b { pps.weighted_bipred_flag } else { pps.weighted_pred_flag } {
             // The current picture has no weights, and to know where it is takes the lists.
-            if pps.scc_extension.curr_pic_ref_enabled_flag {
+            if pps.scc.as_ref().map_or(false, |it| it.curr_pic_ref_enabled_flag) {
                 return Err(ParseError::Unsupported("weighted prediction from the current picture"));
             }
             WeightTable::read(r, sps, l0 as usize + 1, if is_b { Some(l1 as usize + 1) } else { None })?
@@ -292,7 +296,7 @@ impl Inter {
             WeightTable::none()
         };
         let five_minus_max_num_merge_cand = r.upto8(4)?;
-        let resolution = sps.scc_extension.motion_vector_resolution_control_idc;
+        let resolution = sps.scc.as_ref().map_or(0, |it| it.motion_vector_resolution_control_idc);
         let integer_mv = if resolution == 2 { r.flag()? } else { resolution != 0 };
         Ok(Inter {
             active_override,
@@ -334,7 +338,7 @@ struct References {
 
 impl References {
     fn none(sps: &Sps) -> References
-        ensures { result.current ≡ sps.now.num_short_term_ref_pic_sets }
+        ensures { result.current ≤ length sps.now.short_term_ref_pic_set }
     {
         References {
             poc_lsb: 0,
@@ -342,7 +346,7 @@ impl References {
             index: 0,
             own: ShortTermRefPicSet::empty(),
             own_bits: 0,
-            current: sps.num_short_term_ref_pic_sets,
+            current: sps.short_term_ref_pic_set.len().min(255) as u8,
             long_term: LongTerm::none(),
             temporal_mvp: false,
             used: 0,
@@ -351,10 +355,10 @@ impl References {
 
     fn read(r: &mut BitReader<'_>, sps: &Sps) -> Result<References, ParseError>
         requires { specs.SpsWithin sps.now }
-        ensures named { (it : _) → result ≡ Ok it → it.current ≤ sps.now.num_short_term_ref_pic_sets }
+        ensures named { (it : _) → result ≡ Ok it → it.current ≤ length sps.now.short_term_ref_pic_set }
     {
         let sets = &sps.short_term_ref_pic_set;
-        let count = sps.num_short_term_ref_pic_sets;
+        let count = sps.short_term_ref_pic_set.len() as u8;
         let max_pics = sps.max_dec_pic_buffering_minus1[sps.max_sub_layers_minus1 as usize];
         let poc_lsb = r.bits16(sps.log2_max_pic_order_cnt_lsb_minus4 as u32 + 4)?;
         let from_sps = r.flag()?;
@@ -375,7 +379,7 @@ impl References {
             own_bits = r.position().saturating_sub(before);
             own
         };
-        let long_term = if sps.long_term_ref_pics_present_flag {
+        let long_term = if sps.long_term_ref_pics.is_some() {
             LongTerm::read(r, sps, max_pics, set.num_delta_pocs as u8)?
         } else {
             LongTerm::none()
@@ -422,10 +426,10 @@ impl Qp {
             let cr = pps.cr_qp_offset as i32;
             it.cr_offset = r.signed(-12 - cr.min(0), 12 - cr.max(0))? as i8;
         }
-        if pps.scc_extension.slice_act_qp_offsets_present_flag {
+        if pps.scc.as_ref().map_or(false, |it| it.slice_act_qp_offsets_present_flag) {
             it.act_offsets = [r.signed8(-12, 12)?, r.signed8(-12, 12)?, r.signed8(-12, 12)?];
         }
-        it.cu_chroma_offsets = pps.range_extension.chroma_qp_offset_list_enabled_flag && r.flag()?;
+        it.cu_chroma_offsets = pps.range.as_ref().map_or(false, |it| it.chroma_qp_offset_list_enabled_flag) && r.flag()?;
         Ok(it)
     }
 }
@@ -449,7 +453,7 @@ struct Independent {
 
 impl Independent {
     fn inferred(sps: &Sps, pps: &Pps) -> Independent
-        ensures { result.references.current ≤ sps.now.num_short_term_ref_pic_sets }
+        ensures { result.references.current ≤ length sps.now.short_term_ref_pic_set }
     {
         Independent {
             kind: SliceType::P,
@@ -474,7 +478,7 @@ impl Independent {
         dependent: bool,
     ) -> Result<Independent, ParseError>
         requires { specs.SpsWithin sps.now × specs.PpsWithin pps.now }
-        ensures named { (it : _) → result ≡ Ok it → it.references.current ≤ sps.now.num_short_term_ref_pic_sets }
+        ensures named { (it : _) → result ≡ Ok it → it.references.current ≤ length sps.now.short_term_ref_pic_set }
     {
         if dependent {
             return Ok(Independent::inferred(sps, pps));
@@ -486,7 +490,7 @@ impl Independent {
             _ => SliceType::I,
         };
         // Such a picture has nothing to predict from, but itself.
-        ensure(!nalu.is_irap() || nalu.layer() > 0 || pps.scc_extension.curr_pic_ref_enabled_flag || kind == SliceType::I, "slice_type")?;
+        ensure(!nalu.is_irap() || nalu.layer() > 0 || pps.scc.as_ref().map_or(false, |it| it.curr_pic_ref_enabled_flag) || kind == SliceType::I, "slice_type")?;
         let pic_output = !pps.output_flag_present_flag || r.flag()?;
         let colour_plane = if sps.separate_colour_plane_flag { r.bits8(2)? } else { 0 };
         ensure(colour_plane <= 2, "colour_plane_id")?;
@@ -499,7 +503,7 @@ impl Independent {
             Inter::read(r, sps, pps, kind == SliceType::B, references.temporal_mvp, references.used)?
         };
         let qp = Qp::read(r, pps)?;
-        let deblocking_override = pps.deblocking_filter_override_enabled_flag && r.flag()?;
+        let deblocking_override = pps.deblocking_filter.as_ref().map_or(false, |it| it.override_enabled_flag) && r.flag()?;
         let deblocking = if deblocking_override { read_deblocking(r, pps)? } else { pps_deblocking(pps) };
         let filtered = sao_luma || sao_chroma || !deblocking.disabled;
         let loop_filter_across_slices =
@@ -521,10 +525,9 @@ impl Independent {
 }
 
 fn pps_deblocking(pps: &Pps) -> Deblocking {
-    Deblocking {
-        disabled: pps.deblocking_filter_disabled_flag,
-        beta_offset_div2: pps.beta_offset_div2,
-        tc_offset_div2: pps.tc_offset_div2,
+    match pps.deblocking_filter.as_ref() {
+        Some(it) => Deblocking { disabled: it.disabled_flag, beta_offset_div2: it.beta_offset_div2, tc_offset_div2: it.tc_offset_div2 },
+        None => Deblocking { disabled: false, beta_offset_div2: 0, tc_offset_div2: 0 },
     }
 }
 
@@ -831,13 +834,14 @@ fn max_entry_points(sps: &Sps, pps: &Pps) -> u32
     requires { specs.SpsWithin sps.now × specs.PpsWithin pps.now }
 {
     let rows = sps.pic_height_in_ctbs_y;
-    let columns = pps.num_tile_columns_minus1 as u32 + 1;
-    if !pps.tiles_enabled_flag {
-        rows - 1
-    } else if pps.entropy_coding_sync_enabled_flag {
+    let Some(tiles) = pps.tiles.as_ref() else {
+        return rows - 1;
+    };
+    let columns = tiles.columns_minus1 as u32 + 1;
+    if pps.entropy_coding_sync_enabled_flag {
         columns * rows - 1
     } else {
-        columns * (pps.num_tile_rows_minus1 as u32 + 1) - 1
+        columns * (tiles.rows_minus1 as u32 + 1) - 1
     }
 }
 
@@ -867,7 +871,7 @@ impl EntryPoints {
     fn read(r: &mut BitReader<'_>, sps: &Sps, pps: &Pps) -> Result<EntryPoints, ParseError>
         requires { specs.SpsWithin sps.now × specs.PpsWithin pps.now }
     {
-        let has_parts = pps.tiles_enabled_flag || pps.entropy_coding_sync_enabled_flag;
+        let has_parts = pps.tiles.is_some() || pps.entropy_coding_sync_enabled_flag;
         let count = if has_parts { r.upto(max_entry_points(sps, pps))? } else { 0 };
         if count == 0 {
             return Ok(EntryPoints { count: 0, len_minus1: 0, offsets_minus1: Vec::new() });

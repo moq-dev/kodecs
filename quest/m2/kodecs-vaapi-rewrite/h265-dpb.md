@@ -90,10 +90,6 @@ one proven core.
 
 - linux - `just rattle-prove`, `just miri kodecs-vaapi`, and `just ci` run on Linux
 
-## Required
-
-- [kodecs-h265 API cleanup](/quest/m2/kodecs-h265-api-cleanup.md)
-
 ## Related
 
 - [H.265 header writer](/quest/m2/kodecs-vaapi-rewrite/h265-header-writer.md)

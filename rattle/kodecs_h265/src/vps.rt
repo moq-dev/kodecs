@@ -60,6 +60,15 @@ struct Timing {
     ticks_poc_diff_one_minus1: u32,
 }
 
+/// VPS timing information, when `vps_timing_info_present_flag` is set.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct VpsTiming {
+    pub num_units_in_tick: u32,
+    pub time_scale: u32,
+    pub poc_proportional_to_timing_flag: bool,
+    pub num_ticks_poc_diff_one_minus1: u32,
+}
+
 /// The HRDs of a VPS, by their place.
 #[derive(Drop)]
 struct Hrds {
@@ -100,16 +109,8 @@ pub struct Vps {
     pub max_layer_id: u8,
     /// `vps_num_layer_sets_minus1`, up to 1023.
     pub num_layer_sets_minus1: u16,
-    /// `vps_timing_info_present_flag`.
-    pub timing_info_present_flag: bool,
-    /// `vps_num_units_in_tick`, or 0 without timing.
-    pub num_units_in_tick: u32,
-    /// `vps_time_scale`, or 0 without timing.
-    pub time_scale: u32,
-    /// `vps_poc_proportional_to_timing_flag`.
-    pub poc_proportional_to_timing_flag: bool,
-    /// `vps_num_ticks_poc_diff_one_minus1`.
-    pub num_ticks_poc_diff_one_minus1: u32,
+    /// Timing information, when present.
+    pub timing: Option<VpsTiming>,
     /// `hrd_layer_set_idx` of each HRD.
     pub hrd_layer_set_idx: Vec<u16>,
     /// `cprms_present_flag`: whether each HRD has its own common part, and not that of the one before it.
@@ -184,11 +185,16 @@ impl Vps {
             max_latency_increase_plus1: ordering.max_latency_increase_plus1,
             max_layer_id,
             num_layer_sets_minus1,
-            timing_info_present_flag: timing_present,
-            num_units_in_tick: timing.units_in_tick,
-            time_scale: timing.scale,
-            poc_proportional_to_timing_flag: timing.poc_proportional,
-            num_ticks_poc_diff_one_minus1: timing.ticks_poc_diff_one_minus1,
+            timing: if timing_present {
+                Some(VpsTiming {
+                    num_units_in_tick: timing.units_in_tick,
+                    time_scale: timing.scale,
+                    poc_proportional_to_timing_flag: timing.poc_proportional,
+                    num_ticks_poc_diff_one_minus1: timing.ticks_poc_diff_one_minus1,
+                })
+            } else {
+                None
+            },
             hrd_layer_set_idx: hrds.layer_sets,
             cprms_present_flag: hrds.common_present,
             hrd_parameters: hrds.parameters,

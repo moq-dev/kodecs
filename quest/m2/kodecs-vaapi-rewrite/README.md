@@ -31,7 +31,7 @@ Decided 2026-12-28 (maintainer, `/quest-plan`):
   speculative Rattle AV1 OBU crate now).
 - ✅ **Plan all children directly as `[M]` implementation quests in `m2`**,
   gating the `kodecs-h265` children on
-  [kodecs-h265-api-cleanup.md](/quest/m2/kodecs-h265-api-cleanup.md) (PR `#790`)
+  kodecs-h265-api-cleanup.md (PR `#790`)
   and shipping one breaking `kodecs-vaapi 0.11.0` release so `moq-dev/moq`
   migrates once alongside its pending `quest/0.24/kodecs-async-ring/vaapi.md`
   work (rejected: running throwaway spikes first; landing non-breaking internals
@@ -45,7 +45,6 @@ Decided 2026-12-28 (maintainer, `/quest-plan`):
 
 ## Related
 
-- [kodecs-h265 API cleanup](/quest/m2/kodecs-h265-api-cleanup.md) - prerequisite `0.6.0` parser layout
 - [H.265 DPB](/quest/m2/kodecs-vaapi-rewrite/h265-dpb.md)
 - [H.265 header writer](/quest/m2/kodecs-vaapi-rewrite/h265-header-writer.md)
 - [typed API and shell](/quest/m2/kodecs-vaapi-rewrite/typed-api-and-shell.md)

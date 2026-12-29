@@ -178,6 +178,39 @@ struct Pcm {
     loop_filter_disabled: bool,
 }
 
+/// The conformance window (7.4.3.2.1), in chroma samples.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct ConformanceWindow {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+/// PCM sample syntax, present when `pcm_enabled_flag` is set.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct PcmInfo {
+    pub sample_bit_depth_luma_minus1: u8,
+    pub sample_bit_depth_chroma_minus1: u8,
+    pub log2_min_luma_coding_block_size_minus3: u8,
+    pub log2_diff_max_min_luma_coding_block_size: u8,
+    pub loop_filter_disabled_flag: bool,
+}
+
+/// The long-term reference pictures signalled by an SPS.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct LongTermRefPics {
+    pub count: u8,
+    pub poc_lsb: [u32; 32],
+    pub used_by_curr_pic: [bool; 32],
+}
+
+/// The SPS multilayer extension (F.7.3.2.2.4).
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct SpsMultilayerExtension {
+    pub inter_view_mv_vert_constraint_flag: bool,
+}
+
 impl Pcm {
     fn read(r: &mut BitReader<'_>, format: &Format, blocks: &Blocks) -> Result<Pcm, ParseError>
         ensures within {
@@ -500,16 +533,8 @@ pub struct Sps {
     pub pic_width_in_luma_samples: u16,
     /// `pic_height_in_luma_samples`.
     pub pic_height_in_luma_samples: u16,
-    /// `conformance_window_flag`.
-    pub conformance_window_flag: bool,
-    /// `conf_win_left_offset`, in chroma samples.
-    pub conf_win_left_offset: u32,
-    /// `conf_win_right_offset`, in chroma samples.
-    pub conf_win_right_offset: u32,
-    /// `conf_win_top_offset`, in chroma samples.
-    pub conf_win_top_offset: u32,
-    /// `conf_win_bottom_offset`, in chroma samples.
-    pub conf_win_bottom_offset: u32,
+    /// The conformance window, when present.
+    pub conformance_window: Option<ConformanceWindow>,
     /// `bit_depth_luma_minus8`.
     pub bit_depth_luma_minus8: u8,
     /// `bit_depth_chroma_minus8`.
@@ -536,64 +561,37 @@ pub struct Sps {
     pub max_transform_hierarchy_depth_inter: u8,
     /// `max_transform_hierarchy_depth_intra`.
     pub max_transform_hierarchy_depth_intra: u8,
-    /// `scaling_list_enabled_flag`.
-    pub scaling_list_enabled_flag: bool,
-    /// `sps_scaling_list_data_present_flag`.
-    pub scaling_list_data_present_flag: bool,
-    /// The scaling lists signalled, or the defaults when enabled but not signalled.
-    pub scaling_list: ScalingLists,
+    /// The scaling lists signalled in this SPS, when present. When scaling is
+    /// enabled without signalled lists, HEVC's non-flat defaults are selected
+    /// by [`Pps::scaling_lists`](crate::pps::Pps::scaling_lists).
+    pub scaling_list_enabled: bool,
+    pub scaling_list: Option<ScalingLists>,
     /// `amp_enabled_flag`.
     pub amp_enabled_flag: bool,
     /// `sample_adaptive_offset_enabled_flag`.
     pub sample_adaptive_offset_enabled_flag: bool,
-    /// `pcm_enabled_flag`.
-    pub pcm_enabled_flag: bool,
-    /// `pcm_sample_bit_depth_luma_minus1`.
-    pub pcm_sample_bit_depth_luma_minus1: u8,
-    /// `pcm_sample_bit_depth_chroma_minus1`.
-    pub pcm_sample_bit_depth_chroma_minus1: u8,
-    /// `log2_min_pcm_luma_coding_block_size_minus3`.
-    pub log2_min_pcm_luma_coding_block_size_minus3: u8,
-    /// `log2_diff_max_min_pcm_luma_coding_block_size`.
-    pub log2_diff_max_min_pcm_luma_coding_block_size: u8,
-    /// `pcm_loop_filter_disabled_flag`.
-    pub pcm_loop_filter_disabled_flag: bool,
-    /// `num_short_term_ref_pic_sets`.
-    pub num_short_term_ref_pic_sets: u8,
+    /// PCM syntax, when present.
+    pub pcm: Option<PcmInfo>,
     /// The `st_ref_pic_set` structures, one per `num_short_term_ref_pic_sets`.
     pub short_term_ref_pic_set: Vec<ShortTermRefPicSet>,
-    /// `long_term_ref_pics_present_flag`.
-    pub long_term_ref_pics_present_flag: bool,
-    /// `num_long_term_ref_pics_sps`.
-    pub num_long_term_ref_pics_sps: u8,
-    /// `lt_ref_pic_poc_lsb_sps[i]`.
-    pub lt_ref_pic_poc_lsb_sps: [u32; 32],
-    /// `used_by_curr_pic_lt_sps_flag[i]`.
-    pub used_by_curr_pic_lt_sps_flag: [bool; 32],
+    /// Long-term reference pictures, when present.
+    pub long_term_ref_pics: Option<LongTermRefPics>,
     /// `sps_temporal_mvp_enabled_flag`.
     pub temporal_mvp_enabled_flag: bool,
     /// `strong_intra_smoothing_enabled_flag`.
     pub strong_intra_smoothing_enabled_flag: bool,
-    /// `vui_parameters_present_flag`.
-    pub vui_parameters_present_flag: bool,
-    /// `vui_parameters`, or the values E.3.1 infers when absent.
-    pub vui_parameters: Vui,
+    /// VUI syntax, when present.
+    pub vui: Option<Vui>,
     /// `sps_extension_present_flag`.
     pub extension_present_flag: bool,
-    /// `sps_range_extension_flag`.
-    pub range_extension_flag: bool,
-    /// `sps_range_extension`.
-    pub range_extension: SpsRangeExtension,
-    /// `sps_multilayer_extension_flag`.
-    pub multilayer_extension_flag: bool,
-    /// `inter_view_mv_vert_constraint_flag`, the whole `sps_multilayer_extension` (F.7.3.2.2.4).
-    pub inter_view_mv_vert_constraint_flag: bool,
-    /// `sps_3d_extension_flag`; the extension (I.7.3.2.2.5) is read but not kept.
-    pub three_d_extension_flag: bool,
-    /// `sps_scc_extension_flag`.
-    pub scc_extension_flag: bool,
-    /// `sps_scc_extension`.
-    pub scc_extension: SpsSccExtension,
+    /// Range extension syntax, when present.
+    pub range: Option<SpsRangeExtension>,
+    /// Multilayer extension syntax, when present.
+    pub multilayer_extension: Option<SpsMultilayerExtension>,
+    /// Presence of the 3D extension syntax, which this crate skips.
+    pub three_d_extension: Option<()>,
+    /// Screen-content extension syntax, when present.
+    pub scc: Option<SpsSccExtension>,
     /// `sps_extension_4bits`: extension data, which is skipped, follows when nonzero.
     pub extension_4bits: u8,
     /// `MinCbLog2SizeY` (7-10).
@@ -625,41 +623,33 @@ impl Sps {
     pub fn parse(nalu: &Nalu<'_>) -> Result<Sps, ParseError>
         ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }
     {
-        Sps::parse_with(nalu, true)
-    }
-
-    /// Reads a whole NAL unit, but checks no value of its VUI, and gives what is inferred without one.
-    pub fn parse_without_vui(nalu: &Nalu<'_>) -> Result<Sps, ParseError>
-        ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }
-    {
-        Sps::parse_with(nalu, false)
-    }
-
-    fn parse_with(nalu: &Nalu<'_>, vui: bool) -> Result<Sps, ParseError>
-        ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }
-    {
         nalu.expect(nal::SPS)?;
         ensure(nalu.temporal_id() == 0, "nuh_temporal_id_plus1")?;
         let payload = nal::unescape_all(nalu.payload())?;
         let mut r = BitReader::new(&payload)?;
-        let sps = Sps::read(&mut r, nalu.layer(), vui)?;
+        let sps = Sps::read(&mut r, nalu.layer())?;
         if sps.extension_4bits != 0 { r.finish_extension()? } else { r.finish()? }
         Ok(sps)
     }
 
     /// Reads the id from the escaped SPS payload without validating the rest of the SPS.
-    pub fn peek_id(payload: &[u8]) -> Result<u8, ParseError> {
-        let (payload, _) = unescape(payload);
+    pub fn peek_id(nalu: &Nalu<'_>) -> Result<u8, ParseError> {
+        nalu.expect(nal::SPS)?;
+        let (payload, _) = unescape(nalu.payload());
         let mut r = BitReader::new(&payload)?;
         r.skip(4)?;
         let max_sub_layers_minus1 = r.bits8(3)?;
-        r.skip(1)?;
-        ProfileTierLevel::read(&mut r, max_sub_layers_minus1)?;
+        // F.7.3.2.2.1 omits both fields when this is an enhancement-layer SPS
+        // inheriting its profile from the VPS.
+        if nalu.layer() == 0 || max_sub_layers_minus1 != 7 {
+            r.skip(1)?;
+            ProfileTierLevel::read(&mut r, max_sub_layers_minus1)?;
+        }
         Ok(r.upto8(15)?)
     }
 
     /// `vui` is whether the caller wants that part and so whether its values are checked.
-    fn read(r: &mut BitReader<'_>, layer: u8, vui: bool) -> Result<Sps, ParseError>
+    fn read(r: &mut BitReader<'_>, layer: u8) -> Result<Sps, ParseError>
         ensures within { (it : _) → result ≡ Ok it → specs.SpsWithin it }
     {
         let video_parameter_set_id = r.bits8(4)?;
@@ -694,7 +684,7 @@ impl Sps {
         let long_term = LongTerm::read(r, poc_bits_minus4 as u32 + 4)?;
         let temporal_mvp_enabled_flag = r.flag()?;
         let strong_intra_smoothing_enabled_flag = r.flag()?;
-        let (vui_parameters_present_flag, vui_parameters) = read_vui(r, max_sub_layers_minus1, vui)?;
+        let (vui_parameters_present_flag, vui_parameters) = read_vui(r, max_sub_layers_minus1)?;
         let extensions = Extensions::read(r, &format)?;
         let [has_range, has_multilayer, has_three_d, has_screen] = extensions.flags;
         let [left, right, top, bottom] = format.window;
@@ -709,11 +699,11 @@ impl Sps {
             separate_colour_plane_flag: format.separate_colour_planes,
             pic_width_in_luma_samples: format.width,
             pic_height_in_luma_samples: format.height,
-            conformance_window_flag: format.has_window,
-            conf_win_left_offset: left,
-            conf_win_right_offset: right,
-            conf_win_top_offset: top,
-            conf_win_bottom_offset: bottom,
+            conformance_window: if format.has_window {
+                Some(ConformanceWindow { left, right, top, bottom })
+            } else {
+                None
+            },
             bit_depth_luma_minus8: format.depth_luma_minus8,
             bit_depth_chroma_minus8: format.depth_chroma_minus8,
             log2_max_pic_order_cnt_lsb_minus4: poc_bits_minus4,
@@ -727,35 +717,39 @@ impl Sps {
             log2_diff_max_min_luma_transform_block_size: blocks.transform_range,
             max_transform_hierarchy_depth_inter: blocks.max_depth_inter,
             max_transform_hierarchy_depth_intra: blocks.max_depth_intra,
-            scaling_list_enabled_flag: scaling_enabled,
-            scaling_list_data_present_flag: scaling_present,
-            scaling_list,
+            scaling_list_enabled: scaling_enabled,
+            scaling_list: if scaling_present { Some(scaling_list) } else { None },
             amp_enabled_flag,
             sample_adaptive_offset_enabled_flag,
-            pcm_enabled_flag: pcm.present,
-            pcm_sample_bit_depth_luma_minus1: pcm.depth_luma_minus1,
-            pcm_sample_bit_depth_chroma_minus1: pcm.depth_chroma_minus1,
-            log2_min_pcm_luma_coding_block_size_minus3: pcm.min_coding_minus3,
-            log2_diff_max_min_pcm_luma_coding_block_size: pcm.coding_range,
-            pcm_loop_filter_disabled_flag: pcm.loop_filter_disabled,
-            num_short_term_ref_pic_sets: sets.len() as u8,
+            pcm: if pcm.present {
+                Some(PcmInfo {
+                    sample_bit_depth_luma_minus1: pcm.depth_luma_minus1,
+                    sample_bit_depth_chroma_minus1: pcm.depth_chroma_minus1,
+                    log2_min_luma_coding_block_size_minus3: pcm.min_coding_minus3,
+                    log2_diff_max_min_luma_coding_block_size: pcm.coding_range,
+                    loop_filter_disabled_flag: pcm.loop_filter_disabled,
+                })
+            } else {
+                None
+            },
             short_term_ref_pic_set: sets,
-            long_term_ref_pics_present_flag: long_term.present,
-            num_long_term_ref_pics_sps: long_term.count,
-            lt_ref_pic_poc_lsb_sps: long_term.lsbs,
-            used_by_curr_pic_lt_sps_flag: long_term.used,
+            long_term_ref_pics: if long_term.present {
+                Some(LongTermRefPics { count: long_term.count, poc_lsb: long_term.lsbs, used_by_curr_pic: long_term.used })
+            } else {
+                None
+            },
             temporal_mvp_enabled_flag,
             strong_intra_smoothing_enabled_flag,
-            vui_parameters_present_flag,
-            vui_parameters,
+            vui: if vui_parameters_present_flag { Some(vui_parameters.clone()) } else { None },
             extension_present_flag: extensions.present,
-            range_extension_flag: has_range,
-            range_extension: extensions.range,
-            multilayer_extension_flag: has_multilayer,
-            inter_view_mv_vert_constraint_flag: extensions.inter_view_mv_vert_constraint,
-            three_d_extension_flag: has_three_d,
-            scc_extension_flag: has_screen,
-            scc_extension: extensions.screen,
+            range: if has_range { Some(extensions.range.clone()) } else { None },
+            multilayer_extension: if has_multilayer {
+                Some(SpsMultilayerExtension { inter_view_mv_vert_constraint_flag: extensions.inter_view_mv_vert_constraint })
+            } else {
+                None
+            },
+            three_d_extension: if has_three_d { Some(()) } else { None },
+            scc: if has_screen { Some(extensions.screen.clone()) } else { None },
             extension_4bits: extensions.more,
             min_cb_log2_size_y: blocks.min_coding_minus3 as u32 + 3,
             ctb_log2_size_y: blocks.tree() as u32,
@@ -774,24 +768,25 @@ impl Sps {
     }
 
     /// The part of the picture that is shown (7.4.3.2.1).
-    pub fn visible_rectangle(self) -> Rect {
+    pub fn visible_rectangle(&self) -> Rect {
         let (x, y) = window_units(self.chroma_array_type);
         let (width, height) = (self.pic_width_in_luma_samples as u32, self.pic_height_in_luma_samples as u32);
+        let window = self.conformance_window.unwrap_or(ConformanceWindow { left: 0, right: 0, top: 0, bottom: 0 });
         Rect {
-            min: Point { x: x.saturating_mul(self.conf_win_left_offset), y: y.saturating_mul(self.conf_win_top_offset) },
+            min: Point { x: x.saturating_mul(window.left), y: y.saturating_mul(window.top) },
             max: Point {
-                x: width.saturating_sub(x.saturating_mul(self.conf_win_right_offset)),
-                y: height.saturating_sub(y.saturating_mul(self.conf_win_bottom_offset)),
+                x: width.saturating_sub(x.saturating_mul(window.right)),
+                y: height.saturating_sub(y.saturating_mul(window.bottom)),
             },
         }
     }
 
     /// `MaxDpbSize` (A-2): how many pictures a decoder keeps at the level that the stream says, up to 16.
-    pub fn max_dpb_size(self) -> usize
+    pub fn max_dpb_size(&self) -> usize
         ensures { (6 ≤ result) × (result ≤ 16) }
     {
         let most = ptl::max_luma_samples(self.profile_tier_level.general_level_idc);
-        let screen = self.profile_tier_level.general.is_for_screens() || self.scc_extension.curr_pic_ref_enabled_flag;
+        let screen = self.profile_tier_level.general.is_for_screens() || self.scc.as_ref().map_or(false, |it| it.curr_pic_ref_enabled_flag);
         let pictures: usize = if screen { 7 } else { 6 };
         let size = self.pic_size_in_samples_y;
         let all = if size <= most / 4 {
@@ -807,15 +802,158 @@ impl Sps {
     }
 }
 
-/// Whether there is a VUI, and what it says. Without `check`, it is as though there were none.
-fn read_vui(r: &mut BitReader<'_>, max_sub_layers_minus1: u8, check: bool) -> Result<(bool, Vui), ParseError>
-    ensures within { (it : _) → result ≡ Ok it → specs.HrdWithin it.1.hrd }
+/// Catalog fields from an SPS, retaining them when its VUI or trailing syntax
+/// is damaged. The decoder-facing [`Sps::parse`] remains strict.
+#[derive(Clone, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct SpsMetadata {
+    pub video_parameter_set_id: u8,
+    pub max_sub_layers_minus1: u8,
+    pub temporal_id_nesting_flag: bool,
+    pub profile_tier_level: ProfileTierLevel,
+    pub seq_parameter_set_id: u8,
+    pub chroma_format_idc: u8,
+    pub separate_colour_plane_flag: bool,
+    pub pic_width_in_luma_samples: u16,
+    pub pic_height_in_luma_samples: u16,
+    pub conformance_window: Option<ConformanceWindow>,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+    pub log2_max_pic_order_cnt_lsb_minus4: u8,
+    pub sub_layer_ordering_info_present_flag: bool,
+    pub max_dec_pic_buffering_minus1: [u8; 7],
+    pub max_num_reorder_pics: [u8; 7],
+    pub max_latency_increase_plus1: [u32; 7],
+    /// The VUI, or the syntax error after the valid SPS prefix.
+    pub vui: Result<Option<Vui>, ParseError>,
+}
+
+impl SpsMetadata {
+    /// Reads catalog fields independently of decoder admission, retaining them
+    /// when the VUI or trailing extension syntax fails.
+    pub fn parse(nalu: &Nalu<'_>) -> Result<SpsMetadata, ParseError> {
+        nalu.expect(nal::SPS)?;
+        ensure(nalu.temporal_id() == 0, "nuh_temporal_id_plus1")?;
+        let (payload, valid) = unescape(nalu.payload());
+        let mut r = BitReader::new(&payload)?;
+
+        let video_parameter_set_id = r.bits8(4)?;
+        let max_sub_layers_minus1 = r.bits8(3)?;
+        if nalu.layer() > 0 && max_sub_layers_minus1 == 7 {
+            return Err(ParseError::Unsupported("SPS inheriting its profile from the VPS"));
+        }
+        ensure((max_sub_layers_minus1 as usize) < MAX_SUB_LAYERS, "sps_max_sub_layers_minus1")?;
+        let temporal_id_nesting_flag = r.flag()?;
+        ensure(max_sub_layers_minus1 > 0 || temporal_id_nesting_flag, "sps_temporal_id_nesting_flag")?;
+        let profile_tier_level = ProfileTierLevel::read(&mut r, max_sub_layers_minus1)?;
+        let seq_parameter_set_id = r.upto8(15)?;
+        let format = Format::read(&mut r)?;
+        let log2_max_pic_order_cnt_lsb_minus4 = r.upto8(12)?;
+        let sub_layer_ordering_info_present_flag = r.flag()?;
+        let ordering = Ordering::read(
+            &mut r,
+            max_sub_layers_minus1 as usize,
+            sub_layer_ordering_info_present_flag,
+            "sps_max_dec_pic_buffering_minus1",
+            "sps_max_num_reorder_pics",
+        )?;
+        let max_pics = ordering.max_dec_pic_buffering_minus1[max_sub_layers_minus1 as usize];
+        let blocks = Blocks::read(&mut r, &format, profile_tier_level.general_level_idc)?;
+        let scaling_enabled = r.flag()?;
+        let scaling_present = scaling_enabled && r.flag()?;
+        if scaling_present {
+            ScalingLists::read(&mut r)?;
+        }
+        let _amp_enabled_flag = r.flag()?;
+        let _sample_adaptive_offset_enabled_flag = r.flag()?;
+        let pcm = Pcm::read(&mut r, &format, &blocks)?;
+        let _sets = read_sets(&mut r, max_pics)?;
+        let _long_term = LongTerm::read(&mut r, log2_max_pic_order_cnt_lsb_minus4 as u32 + 4)?;
+        let _temporal_mvp_enabled_flag = r.flag()?;
+        let _strong_intra_smoothing_enabled_flag = r.flag()?;
+
+        let vui = if r.flag()? {
+            if valid {
+                Vui::read(&mut r, max_sub_layers_minus1, true).map(Some)
+            } else {
+                Err(ParseError::Invalid("emulation_prevention_three_byte"))
+            }
+        } else if valid {
+            Ok(None)
+        } else {
+            Err(ParseError::Invalid("emulation_prevention_three_byte"))
+        };
+
+        // A VUI error leaves the catalog fields usable. If it succeeded, still
+        // consume and validate the extension and RBSP tail so a damaged tail is
+        // reported in the same field.
+        let tail = if vui.is_ok() && valid {
+            match Extensions::read(&mut r, &format) {
+                Ok(extensions) => {
+                    if extensions.more != 0 {
+                        r.finish_extension().map_err(ParseError::from)
+                    } else {
+                        r.finish().map_err(ParseError::from)
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
+        };
+        let vui = match (vui, tail) {
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+            (Ok(vui), Ok(())) => Ok(vui),
+        };
+
+        let _ = pcm;
+        Ok(SpsMetadata {
+            video_parameter_set_id,
+            max_sub_layers_minus1,
+            temporal_id_nesting_flag,
+            profile_tier_level,
+            seq_parameter_set_id,
+            chroma_format_idc: format.chroma_format_idc,
+            separate_colour_plane_flag: format.separate_colour_planes,
+            pic_width_in_luma_samples: format.width,
+            pic_height_in_luma_samples: format.height,
+            conformance_window: if format.has_window {
+                let [left, right, top, bottom] = format.window;
+                Some(ConformanceWindow { left, right, top, bottom })
+            } else {
+                None
+            },
+            bit_depth_luma_minus8: format.depth_luma_minus8,
+            bit_depth_chroma_minus8: format.depth_chroma_minus8,
+            log2_max_pic_order_cnt_lsb_minus4,
+            sub_layer_ordering_info_present_flag,
+            max_dec_pic_buffering_minus1: ordering.max_dec_pic_buffering_minus1,
+            max_num_reorder_pics: ordering.max_num_reorder,
+            max_latency_increase_plus1: ordering.max_latency_increase_plus1,
+            vui,
+        })
+    }
+}
+
+/// Rust shell entry point for the borrowed SPS helpers. The argument is
+/// consumed only at the generated boundary, where mir2rs cannot yet borrow
+/// vectors in a public method.
+pub fn visible_rectangle(sps: Sps) -> Rect {
+    sps.visible_rectangle()
+}
+
+pub fn max_dpb_size(sps: Sps) -> usize {
+    sps.max_dpb_size()
+}
+
+/// Whether there is a VUI, and what it says.
+fn read_vui(r: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> Result<(bool, Vui), ParseError>
+    ensures within { (it : _) → result ≡ Ok it → specs.HrdWithin it.1.hrd_parameters }
 {
     if !r.flag()? {
         return Ok((false, Vui::inferred()));
     }
-    let read = Vui::read(r, max_sub_layers_minus1, check)?;
-    if check { Ok((true, read)) } else { Ok((false, Vui::inferred())) }
+    let read = Vui::read(r, max_sub_layers_minus1, true)?;
+    Ok((true, read))
 }
 
 /// 2^`log2`, for a coding tree block.

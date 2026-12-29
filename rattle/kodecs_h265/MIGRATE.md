@@ -1,5 +1,25 @@
 # Migrating kodecs-h265
 
+## kodecs-h265 0.5 -> 0.6
+
+This release keeps the HEVC wire format unchanged while making the parser API
+typed and presence-safe.
+
+- Replace `Sps::parse_without_vui` and the two-pass SPS pattern with
+  `SpsMetadata::parse(&nalu)`. Its catalog fields remain available when the VUI
+  or trailing syntax returns an error in `metadata.vui`.
+- Use `Parser::parse(bytes)` or `Parser::next(&mut stream)` and match the typed
+  `Unit` enum. `Unit::Slice` carries `Arc<Sps>` and `Arc<Pps>` for the exact
+  parameter sets used by its header. `Parser::clone` shares staged parameter
+  sets, and `Parser::duplicate` is removed.
+- `Sps::peek_id` and `Pps::peek_id` take `&Nalu`. `Sps::visible_rectangle` and
+  `Sps::max_dpb_size` borrow the SPS.
+- Presence-dependent syntax is represented by `Option` substructures on SPS,
+  PPS, VUI, and VPS. Use `Pps::scaling_lists(&sps)` to resolve PPS, SPS, and
+  HEVC default scaling lists. `Pps::diff_cu_qp_delta_depth` is `Option<u8>`.
+  `Sps::three_d_extension` is `Some(())` when the skipped 3D extension syntax
+  is signalled.
+
 ## kodecs-h265 0.4 -> 0.5
 
 The package name stays the same. The parser now uses native Rattle and its own

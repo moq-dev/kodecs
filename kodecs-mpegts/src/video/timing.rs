@@ -176,8 +176,7 @@ impl Clock {
 		// The assembly already bounds an access unit, so the parser needs no budget of its own.
 		let mut ctx = self
 			.hevc_ctx
-			.as_ref()
-			.map(kodecs_h265::Parser::duplicate)
+			.clone()
 			.unwrap_or_else(|| kodecs_h265::Parser::new(usize::MAX));
 		let parsed = (|| {
 			let bootstrap: Vec<_> = if self.hevc_ctx.is_none() {
@@ -192,30 +191,55 @@ impl Clock {
 					TimingNal::Picture => Failure::Picture,
 				};
 				let nal = kodecs_h265::Nalu::new(&bytes, usize::MAX).map_err(|err| failure(err.to_string()))?;
-				match nal.kind() {
-					// Only the base layer's parameter sets time pictures.
-					33 | 34 if nal.layer() > 0 => {}
-					33 => {
-						ctx.parse_sps(&nal).map_err(|err| Failure::Sets(err.to_string()))?;
+				// Parameter sets in an enhancement layer do not affect base-layer timing, and a
+				// slice in one is the explicit unsupported multilayer case. Keep this decision
+				// ahead of the proven parser, whose admission check rejects every non-base layer.
+				if nal.layer() > 0 {
+					if nal.is_slice() {
+						return Err(Failure::UnsupportedMultilayer);
 					}
-					34 => {
-						// A refused PPS with a readable id removes just that set.
-						if let Err(err) = ctx.parse_pps(&nal) {
-							kodecs_h265::Pps::peek_id(nal.payload()).map_err(|_| Failure::Sets(err.to_string()))?;
-						}
+					continue;
+				}
+				let parsed = match ctx.parse_unit(nal, nal.data().len()) {
+					Ok(parsed) => parsed,
+					Err(_err) if nal.kind() == 34 && kodecs_h265::Pps::peek_id(&nal).is_ok() => {
+						// A damaged PPS whose id is still readable is irrelevant when a later
+						// slice names another set. Parser eviction remains in force for that id.
+						continue;
 					}
-					0..=31 => {
-						if nal.layer() > 0 {
+					Err(err) => {
+						return Err(match err {
+							kodecs_h265::ParseError::MissingPps(_) | kodecs_h265::ParseError::MissingSps(_) => {
+								Failure::MissingSets(err.to_string())
+							}
+							_ => failure(err.to_string()),
+						});
+					}
+				};
+				match parsed {
+					kodecs_h265::Unit::Slice {
+						nalu, header: hdr, sps, ..
+					} => {
+						if nalu.layer() > 0 {
 							return Err(Failure::UnsupportedMultilayer);
 						}
-						let (hdr, log2_max_lsb_minus4, rate) = hevc_picture(&mut ctx, &nal)?;
+						if !hdr.first_slice_segment_in_pic_flag {
+							return Err(Failure::Picture("missing first independent HEVC slice".to_owned()));
+						}
+						let rate = hevc_rate(&sps);
 						let tracker = self.hevc.unwrap_or_default();
 						let (output, update) = tracker
-							.derive(&nal, &hdr, log2_max_lsb_minus4)
+							.derive(&nalu, &hdr, sps.log2_max_pic_order_cnt_lsb_minus4)
 							.map_err(|err| Failure::Picture(err.to_string()))?;
 						return Ok((output.pic_order_cnt, rate, output.no_rasl_output_flag, tracker, update));
 					}
-					_ => {}
+					kodecs_h265::Unit::Vps { .. }
+					| kodecs_h265::Unit::Sps { .. }
+					| kodecs_h265::Unit::Pps { .. }
+					| kodecs_h265::Unit::EndOfSequence { .. }
+					| kodecs_h265::Unit::EndOfBitstream { .. }
+					| kodecs_h265::Unit::Unsupported { .. }
+					| kodecs_h265::Unit::Other { .. } => {}
 				}
 			}
 			Err(Failure::MissingPicture)
@@ -274,6 +298,20 @@ impl Failure {
 
 /// The first slice header, the width of its POC LSB less 4, and any proportional clock of the picture whose first slice
 /// segment `nal` is. A slice brings the PPS it names up to date with a changed SPS.
+fn hevc_rate(sps: &kodecs_h265::Sps) -> Option<Rate> {
+	let vui = sps.vui.as_ref()?;
+	let timing = vui.timing.as_ref()?;
+	engine::hevc_rate(
+		true,
+		true,
+		timing.poc_proportional_to_timing_flag,
+		timing.num_units_in_tick,
+		timing.num_ticks_poc_diff_one_minus1,
+		timing.time_scale,
+	)
+}
+
+#[cfg(test)]
 fn hevc_picture(
 	ctx: &mut kodecs_h265::Parser,
 	nal: &kodecs_h265::Nalu<'_>,
@@ -284,8 +322,6 @@ fn hevc_picture(
 		}
 		_ => Failure::Picture(err.to_string()),
 	})?;
-	// Only an access unit's first slice segment times it; a later or dependent one carries
-	// no POC of its own.
 	if !hdr.first_slice_segment_in_pic_flag {
 		return Err(Failure::Picture("missing first independent HEVC slice".to_owned()));
 	}
@@ -295,16 +331,7 @@ fn hevc_picture(
 	let sps = ctx
 		.sps(pps.seq_parameter_set_id)
 		.ok_or_else(|| Failure::MissingSets("missing HEVC SPS".to_owned()))?;
-	let vui = &sps.vui_parameters;
-	let rate = engine::hevc_rate(
-		sps.vui_parameters_present_flag,
-		vui.timing_info_present_flag,
-		vui.poc_proportional_to_timing_flag,
-		vui.num_units_in_tick,
-		vui.num_ticks_poc_diff_one_minus1,
-		vui.time_scale,
-	);
-	Ok((hdr, sps.log2_max_pic_order_cnt_lsb_minus4, rate))
+	Ok((hdr, sps.log2_max_pic_order_cnt_lsb_minus4, hevc_rate(&sps)))
 }
 
 fn nals(mut data: &[u8]) -> Result<Vec<Bytes>, String> {

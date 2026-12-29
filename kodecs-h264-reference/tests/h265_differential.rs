@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use kodecs_h264_reference::h265::differential;
-use kodecs_h265::{Parser, Units};
+use kodecs_h265::{Parser, Unit, Units};
 
 const MAX_BYTES: usize = 1 << 24;
 
@@ -15,21 +15,8 @@ fn independent_segments(stream: &[u8]) -> usize {
 	let mut units = Units::new(stream);
 	let mut segments = 0;
 	while let Some(nalu) = units.next(MAX_BYTES).unwrap() {
-		match nalu.kind() {
-			32 => {
-				parser.parse_vps(&nalu).unwrap();
-			}
-			33 => {
-				parser.parse_sps(&nalu).unwrap();
-			}
-			34 => {
-				parser.parse_pps(&nalu).unwrap();
-			}
-			_ if nalu.is_slice() => {
-				let slice = parser.parse_slice(&nalu).unwrap();
-				segments += usize::from(!slice.dependent_slice_segment_flag);
-			}
-			_ => {}
+		if let Unit::Slice { header: slice, .. } = parser.parse_unit(nalu, nalu.data().len()).unwrap() {
+			segments += usize::from(!slice.dependent_slice_segment_flag);
 		}
 	}
 	segments

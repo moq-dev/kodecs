@@ -36,7 +36,7 @@ pub struct ScalingLists {
 
 impl ScalingLists {
     /// The default lists (tables 7-5 and 7-6).
-    pub(crate) fn inferred() -> ScalingLists {
+    pub fn inferred() -> ScalingLists {
         Lists::inferred().by_size()
     }
 

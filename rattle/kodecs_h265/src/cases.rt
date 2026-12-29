@@ -4,10 +4,10 @@
 use std::hash::{Hash, Hasher};
 
 use crate::nal::{self, Nalu, Units};
-use crate::parser::Parser;
+use crate::parser::CaseParser;
 use crate::poc::{au_boundary, PocTracker};
 use crate::slice::SliceHeader;
-use crate::sps::Sps;
+use crate::sps::{Sps, SpsMetadata};
 use crate::vps::Vps;
 
 /// The most bytes of a unit.
@@ -32,7 +32,7 @@ impl Hasher for Fnv {
 /// A hash of all that an Annex B stream says.
 pub fn stream_cases(bytes: &[u8]) -> u64 {
     let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
-    let mut parser = Parser::new(MAX_BYTES);
+    let mut parser = CaseParser::new();
     let mut independent: Option<SliceHeader> = None;
     let mut tracker = PocTracker::new();
     let mut units = Units::new(bytes);
@@ -51,7 +51,7 @@ pub fn stream_cases(bytes: &[u8]) -> u64 {
 
 fn unit(
     nalu: &Nalu<'_>,
-    parser: &mut Parser,
+    parser: &mut CaseParser,
     independent: &mut Option<SliceHeader>,
     tracker: &mut PocTracker,
     hash: &mut Fnv,
@@ -67,12 +67,13 @@ fn unit(
         parser.parse_vps(nalu).hash(hash);
         parser.vps(0).hash(hash);
     } else if kind == nal::SPS {
-        Sps::parse_without_vui(nalu).hash(hash);
+        Sps::parse(nalu).hash(hash);
+        SpsMetadata::parse(nalu).hash(hash);
         let id = parser.parse_sps(nalu);
         id.hash(hash);
         if let Some(sps) = parser.sps(id.unwrap_or(0)) {
             sps.hash(hash);
-            sps.clone().visible_rectangle().hash(hash);
+            sps.visible_rectangle().hash(hash);
             sps.max_dpb_size().hash(hash);
         }
     } else if kind == nal::PPS {
@@ -93,7 +94,7 @@ fn unit(
     }
 }
 
-fn picture(nalu: &Nalu<'_>, header: &SliceHeader, parser: &Parser, tracker: &mut PocTracker, hash: &mut Fnv) {
+fn picture(nalu: &Nalu<'_>, header: &SliceHeader, parser: &CaseParser, tracker: &mut PocTracker, hash: &mut Fnv) {
     if !header.first_slice_segment_in_pic_flag {
         return;
     }

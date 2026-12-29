@@ -5,13 +5,13 @@ use core::slice::copy_chunk_at;
 use rbsp::bits::BitReader;
 use rbsp::escape::unescape;
 use crate::error::{ensure, ParseError};
-use crate::nal;
+use crate::nal::{self, Nalu};
 use crate::scaling::ScalingLists;
 use crate::sps::{read_palette, Sps};
 
 /// How a picture is split into tiles.
 #[derive(Clone, Copy, Drop)]
-struct Tiles {
+pub struct Tiles {
     enabled: bool,
     columns_minus1: u8,
     rows_minus1: u8,
@@ -22,6 +22,28 @@ struct Tiles {
     loop_filter_across: bool,
     ghost few_columns: { columns_minus1 ≤ 19 },
     ghost few_rows: { rows_minus1 ≤ 21 },
+}
+
+/// The tile syntax, present when `tiles_enabled_flag` is set. Widths and
+/// heights contain the inferred single tile when tiles are disabled so users
+/// can always construct VA-API's tile arrays from this value.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct TilesInfo {
+    pub columns_minus1: u8,
+    pub rows_minus1: u8,
+    pub uniform_spacing_flag: bool,
+    pub column_width_minus1: [u32; 22],
+    pub row_height_minus1: [u32; 22],
+    pub loop_filter_across_tiles_enabled_flag: bool,
+}
+
+/// The PPS deblocking syntax, present when `deblocking_filter_control_present_flag` is set.
+#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq, Hash)]
+pub struct DeblockingFilter {
+    pub override_enabled_flag: bool,
+    pub disabled_flag: bool,
+    pub beta_offset_div2: i8,
+    pub tc_offset_div2: i8,
 }
 
 impl Tiles {
@@ -247,8 +269,17 @@ impl PpsSccExtension {
         it.palette_predictor_initializers_present_flag = r.flag()?;
         let mut count = 0;
         if it.palette_predictor_initializers_present_flag {
-            // `PaletteMaxPredictorSize`.
-            count = r.upto8(sps.scc_extension.palette_max_size + sps.scc_extension.delta_palette_max_predictor_size)?;
+            // `PaletteMaxPredictorSize`. An absent SPS SCC extension has the
+            // inferred zero-sized palette used when the SPS has no SCC extension.
+            let most = match sps.scc.as_ref() {
+                Some(scc) => match scc.palette_max_size.checked_add(scc.delta_palette_max_predictor_size) {
+                    Some(most) => most,
+                    None => return Err(ParseError::Invalid("sps_palette_max_predictor_size")),
+                },
+                None => 0,
+            };
+            ensure(most <= 128, "sps_palette_max_predictor_size")?;
+            count = r.upto8(most)?;
             it.num_palette_predictor_initializers = count;
         }
         if count > 0 {
@@ -366,10 +397,8 @@ pub struct Pps {
     pub constrained_intra_pred_flag: bool,
     /// `transform_skip_enabled_flag`.
     pub transform_skip_enabled_flag: bool,
-    /// `cu_qp_delta_enabled_flag`.
-    pub cu_qp_delta_enabled_flag: bool,
     /// `diff_cu_qp_delta_depth`.
-    pub diff_cu_qp_delta_depth: u8,
+    pub diff_cu_qp_delta_depth: Option<u8>,
     /// `pps_cb_qp_offset`.
     pub cb_qp_offset: i8,
     /// `pps_cr_qp_offset`.
@@ -382,38 +411,17 @@ pub struct Pps {
     pub weighted_bipred_flag: bool,
     /// `transquant_bypass_enabled_flag`.
     pub transquant_bypass_enabled_flag: bool,
-    /// `tiles_enabled_flag`.
-    pub tiles_enabled_flag: bool,
+    /// Tile syntax, when signalled.
+    pub tiles: Option<TilesInfo>,
     /// `entropy_coding_sync_enabled_flag`.
     pub entropy_coding_sync_enabled_flag: bool,
-    /// `num_tile_columns_minus1`.
-    pub num_tile_columns_minus1: u8,
-    /// `num_tile_rows_minus1`.
-    pub num_tile_rows_minus1: u8,
-    /// `uniform_spacing_flag`, inferred set without tiles.
-    pub uniform_spacing_flag: bool,
-    /// `colBd`'s widths (6.5.1): `column_width_minus1[i]`, signalled or derived, for every column.
-    pub column_width_minus1: [u32; 20],
-    /// `rowBd`'s heights (6.5.1): `row_height_minus1[i]`, signalled or derived, for every row.
-    pub row_height_minus1: [u32; 22],
-    /// `loop_filter_across_tiles_enabled_flag`, inferred set without tiles.
-    pub loop_filter_across_tiles_enabled_flag: bool,
     /// `pps_loop_filter_across_slices_enabled_flag`.
     pub loop_filter_across_slices_enabled_flag: bool,
-    /// `deblocking_filter_control_present_flag`.
-    pub deblocking_filter_control_present_flag: bool,
-    /// `deblocking_filter_override_enabled_flag`.
-    pub deblocking_filter_override_enabled_flag: bool,
-    /// `pps_deblocking_filter_disabled_flag`.
-    pub deblocking_filter_disabled_flag: bool,
-    /// `pps_beta_offset_div2`.
-    pub beta_offset_div2: i8,
-    /// `pps_tc_offset_div2`.
-    pub tc_offset_div2: i8,
-    /// `pps_scaling_list_data_present_flag`.
-    pub scaling_list_data_present_flag: bool,
-    /// The scaling lists signalled, or the SPS's when not (7.4.3.3.1).
-    pub scaling_list: ScalingLists,
+    /// Deblocking syntax, when signalled.
+    pub deblocking_filter: Option<DeblockingFilter>,
+    /// The scaling lists signalled in this PPS, when present. Use
+    /// [`Pps::scaling_lists`] to resolve the SPS and default fallbacks.
+    pub scaling_list: Option<ScalingLists>,
     /// `lists_modification_present_flag`.
     pub lists_modification_present_flag: bool,
     /// `log2_parallel_merge_level_minus2`.
@@ -422,14 +430,10 @@ pub struct Pps {
     pub slice_segment_header_extension_present_flag: bool,
     /// `pps_extension_present_flag`.
     pub extension_present_flag: bool,
-    /// `pps_range_extension_flag`.
-    pub range_extension_flag: bool,
-    /// `pps_range_extension`.
-    pub range_extension: PpsRangeExtension,
-    /// `pps_scc_extension_flag`.
-    pub scc_extension_flag: bool,
-    /// `pps_scc_extension`.
-    pub scc_extension: PpsSccExtension,
+    /// Range extension syntax, when signalled.
+    pub range: Option<PpsRangeExtension>,
+    /// Screen-content extension syntax, when signalled.
+    pub scc: Option<PpsSccExtension>,
     /// `pps_extension_4bits`: extension data, which is skipped, follows when nonzero.
     pub extension_4bits: u8,
     /// `QpBdOffsetY` (7-5).
@@ -437,9 +441,24 @@ pub struct Pps {
 }
 
 impl Pps {
+    /// Resolves HEVC's scaling-list fall-back rule (7.4.3.3.1). `None` is
+    /// returned only when scaling lists are disabled in the SPS.
+    pub fn scaling_lists(&self, sps: &Sps) -> Option<ScalingLists>
+    {
+        if !sps.scaling_list_enabled {
+            return None;
+        }
+        match (&self.scaling_list, &sps.scaling_list) {
+            (Some(lists), _) => Some(lists.clone()),
+            (None, Some(lists)) => Some(lists.clone()),
+            (None, None) => Some(ScalingLists::inferred()),
+        }
+    }
+
     /// The id of a set that may be wrong after it.
-    pub fn peek_id(payload: &[u8]) -> Result<u8, ParseError> {
-        let (payload, _) = unescape(payload);
+    pub fn peek_id(nalu: &Nalu<'_>) -> Result<u8, ParseError> {
+        nalu.expect(nal::PPS)?;
+        let (payload, _) = unescape(nalu.payload());
         let mut r = BitReader::new(&payload)?;
         Ok(r.upto8(63)?)
     }
@@ -474,8 +493,8 @@ impl Pps {
             Deblocking { disabled: false, beta_offset_div2: 0, tc_offset_div2: 0 }
         };
         let scaling_present = r.flag()?;
-        ensure(!scaling_present || sps.scaling_list_enabled_flag, "pps_scaling_list_data_present_flag")?;
-        let scaling_list = if scaling_present { ScalingLists::read(r)? } else { sps.scaling_list };
+        ensure(!scaling_present || sps.scaling_list_enabled, "pps_scaling_list_data_present_flag")?;
+        let scaling_list = if scaling_present { Some(ScalingLists::read(r)?) } else { None };
         let lists_modification_present_flag = r.flag()?;
         let log2_parallel_merge_level_minus2 = r.upto8(sps.ctb_log2_size_y as u8 - 2)?;
         let slice_segment_header_extension_present_flag = r.flag()?;
@@ -493,38 +512,44 @@ impl Pps {
             init_qp_minus26: qp.init_minus26,
             constrained_intra_pred_flag: qp.constrained_intra,
             transform_skip_enabled_flag: qp.transform_skip,
-            cu_qp_delta_enabled_flag: qp.has_delta,
-            diff_cu_qp_delta_depth: qp.delta_depth,
+            diff_cu_qp_delta_depth: if qp.has_delta { Some(qp.delta_depth) } else { None },
             cb_qp_offset: qp.cb_offset,
             cr_qp_offset: qp.cr_offset,
             slice_chroma_qp_offsets_present_flag,
             weighted_pred_flag,
             weighted_bipred_flag,
             transquant_bypass_enabled_flag,
-            tiles_enabled_flag: tiles.enabled,
+            tiles: if tiles_enabled {
+                Some(TilesInfo {
+                    columns_minus1: tiles.columns_minus1,
+                    rows_minus1: tiles.rows_minus1,
+                    uniform_spacing_flag: tiles.uniform,
+                    column_width_minus1: tiles.widths,
+                    row_height_minus1: tiles.heights,
+                    loop_filter_across_tiles_enabled_flag: tiles.loop_filter_across,
+                })
+            } else {
+                None
+            },
             entropy_coding_sync_enabled_flag,
-            num_tile_columns_minus1: tiles.columns_minus1,
-            num_tile_rows_minus1: tiles.rows_minus1,
-            uniform_spacing_flag: tiles.uniform,
-            column_width_minus1: copy_chunk_at(&tiles.widths, 0),
-            row_height_minus1: tiles.heights,
-            loop_filter_across_tiles_enabled_flag: tiles.loop_filter_across,
             loop_filter_across_slices_enabled_flag,
-            deblocking_filter_control_present_flag: deblocking_control,
-            deblocking_filter_override_enabled_flag: deblocking_override,
-            deblocking_filter_disabled_flag: deblocking.disabled,
-            beta_offset_div2: deblocking.beta_offset_div2,
-            tc_offset_div2: deblocking.tc_offset_div2,
-            scaling_list_data_present_flag: scaling_present,
+            deblocking_filter: if deblocking_control {
+                Some(DeblockingFilter {
+                    override_enabled_flag: deblocking_override,
+                    disabled_flag: deblocking.disabled,
+                    beta_offset_div2: deblocking.beta_offset_div2,
+                    tc_offset_div2: deblocking.tc_offset_div2,
+                })
+            } else {
+                None
+            },
             scaling_list,
             lists_modification_present_flag,
             log2_parallel_merge_level_minus2,
             slice_segment_header_extension_present_flag,
             extension_present_flag: extensions.present,
-            range_extension_flag: extensions.has_range,
-            range_extension: extensions.range,
-            scc_extension_flag: extensions.has_screen,
-            scc_extension: extensions.screen,
+            range: if extensions.has_range { Some(extensions.range.clone()) } else { None },
+            scc: if extensions.has_screen { Some(extensions.screen.clone()) } else { None },
             extension_4bits: extensions.more,
             qp_bd_offset_y: qp.depth_offset,
         })

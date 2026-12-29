@@ -83,10 +83,6 @@ stateless) share one proven writer, while keeping AV1 OBU writing local in
 
 - linux - `just rattle-prove`, `just miri kodecs-vaapi`, and `just ci` run on Linux
 
-## Required
-
-- [kodecs-h265 API cleanup](/quest/m2/kodecs-h265-api-cleanup.md)
-
 ## Related
 
 - [H.265 DPB](/quest/m2/kodecs-vaapi-rewrite/h265-dpb.md)

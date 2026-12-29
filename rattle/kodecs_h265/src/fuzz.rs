@@ -1,6 +1,6 @@
 //! The fuzz target's body, which the tests also run over the fixtures.
 
-use crate::{Nalu, Parser, Sps, Units, Vps};
+use crate::{Parser, Sps, SpsMetadata, Units, Vps};
 
 /// The byte budget: larger than any NAL unit a fuzz input holds.
 const MAX_BYTES: usize = 1 << 24;
@@ -15,11 +15,6 @@ pub(crate) const SPS: &[u8] = &[
 /// Parses every NAL unit of an Annex B stream, checking what the parses must agree on.
 pub fn stream(data: &[u8]) {
 	let mut parser = Parser::new(MAX_BYTES);
-	// What an SPS parsed without its VUI holds in its place, whatever the stream says.
-	let no_vui = Nalu::new(SPS, MAX_BYTES)
-		.and_then(|sps| Sps::parse_without_vui(&sps))
-		.expect("the SPS above parses")
-		.vui_parameters;
 	let mut units = Units::new(data);
 	// The independent slice segment a dependent one inherits from.
 	let mut independent = None;
@@ -30,16 +25,11 @@ pub fn stream(data: &[u8]) {
 				let _ = parser.parse_vps(&nalu);
 			}
 			33 => {
-				let head = Sps::parse_without_vui(&nalu);
+				let metadata = SpsMetadata::parse(&nalu);
 				if let Ok(sps) = Sps::parse(&nalu) {
-					// Everything outside the VUI reads the same either way.
-					let head = head.expect("an SPS that parses whole parses without its VUI");
-					let without = Sps {
-						vui_parameters_present_flag: false,
-						vui_parameters: no_vui.clone(),
-						..sps
-					};
-					assert_eq!(head, without);
+					let metadata = metadata.expect("a complete SPS has metadata");
+					assert_eq!(metadata.seq_parameter_set_id, sps.seq_parameter_set_id);
+					assert_eq!(metadata.pic_width_in_luma_samples, sps.pic_width_in_luma_samples);
 				}
 				let _ = parser.parse_sps(&nalu);
 			}

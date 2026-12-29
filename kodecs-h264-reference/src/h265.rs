@@ -32,7 +32,7 @@ use std::ptr;
 use std::sync::Once;
 
 use crate::{ffmpeg::Context, sys as ffi};
-use kodecs_h265::{Parser, SliceHeader, SliceType, Sps, Units, Vps};
+use kodecs_h265::{Parser, SliceHeader, SliceType, Sps, Unit, Units, Vps};
 
 /// The byte budget: larger than any NAL unit a fuzz input holds.
 const MAX_BYTES: usize = 1 << 24;
@@ -75,33 +75,30 @@ pub fn differential(data: &[u8]) -> usize {
 	let mut compared = 0;
 	let mut units = Units::new(data);
 	while let Ok(Some(nalu)) = units.next(MAX_BYTES) {
-		match nalu.kind() {
-			32 => {
-				if let Ok(id) = parser.parse_vps(&nalu) {
-					vpses.insert(id, nalu.data());
-				}
+		let Ok(unit) = parser.parse_unit(nalu, nalu.data().len()) else {
+			continue;
+		};
+		match unit {
+			Unit::Vps { vps, nalu } => {
+				vpses.insert(vps.video_parameter_set_id, nalu.data());
 			}
-			33 => {
-				if let Ok(id) = parser.parse_sps(&nalu) {
-					spses.insert(id, nalu.data());
-				}
+			Unit::Sps { sps, nalu } => {
+				spses.insert(sps.seq_parameter_set_id, nalu.data());
 			}
-			34 => {
-				if let Ok(id) = parser.parse_pps(&nalu) {
-					ppses.insert(id, nalu.data());
-				}
+			Unit::Pps { pps, nalu } => {
+				ppses.insert(pps.pic_parameter_set_id, nalu.data());
 			}
-			_ if nalu.is_slice() => {
-				let Ok(slice) = parser.parse_slice(&nalu) else {
-					continue;
-				};
+			Unit::Slice {
+				nalu,
+				header: slice,
+				sps,
+				pps: _,
+			} => {
 				// FFmpeg's parser reads no further into a dependent segment than its address.
 				if slice.dependent_slice_segment_flag {
 					continue;
 				}
 				let pps_id = slice.pic_parameter_set_id;
-				let pps = parser.pps(pps_id).expect("a slice's PPS is active");
-				let sps = parser.sps(pps.seq_parameter_set_id).expect("a slice's SPS is active");
 				// kodecs-h265 reads a slice without its VPS, which FFmpeg requires.
 				let Some(vps) = parser.vps(sps.video_parameter_set_id) else {
 					continue;
@@ -118,7 +115,7 @@ pub fn differential(data: &[u8]) -> usize {
 				let (mut expected, exact_frame_rate) = expected(&vps, &sps, nalu.is_irap(), &slice);
 				let max_poc_lsb = 1 << (u32::from(sps.log2_max_pic_order_cnt_lsb_minus4) + 4);
 				let observed = reference.picture(max_poc_lsb);
-				if sps.vui_parameters.default_display_window_flag {
+				if sps.vui.as_ref().is_some_and(|vui| vui.default_display_window.is_some()) {
 					expected.cropped = observed.cropped;
 				}
 				if !exact_frame_rate {
@@ -130,7 +127,10 @@ pub fn differential(data: &[u8]) -> usize {
 				);
 				compared += 1;
 			}
-			_ => {}
+			Unit::EndOfSequence { .. }
+			| Unit::EndOfBitstream { .. }
+			| Unit::Unsupported { .. }
+			| Unit::Other { .. } => {}
 		}
 	}
 	compared
@@ -139,12 +139,12 @@ pub fn differential(data: &[u8]) -> usize {
 /// What kodecs-h265 derives of the picture an independent slice segment opens, and whether
 /// FFmpeg's frame rate is exact.
 fn expected(vps: &Vps, sps: &Sps, irap: bool, header: &SliceHeader) -> (Picture, bool) {
-	let window = sps.clone().visible_rectangle();
-	let vui = &sps.vui_parameters;
-	let (num_units_in_tick, time_scale) = if vps.timing_info_present_flag {
-		(vps.num_units_in_tick, vps.time_scale)
-	} else if vui.timing_info_present_flag {
-		(vui.num_units_in_tick, vui.time_scale)
+	let window = sps.visible_rectangle();
+	let vui = sps.vui.as_ref();
+	let (num_units_in_tick, time_scale) = if let Some(timing) = vps.timing.as_ref() {
+		(timing.num_units_in_tick, timing.time_scale)
+	} else if let Some(timing) = vui.and_then(|v| v.timing.as_ref()) {
+		(timing.num_units_in_tick, timing.time_scale)
 	} else {
 		(0, 0)
 	};

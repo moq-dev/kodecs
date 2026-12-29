@@ -12,6 +12,7 @@ fn main() {
 	if Path::new("Cargo.toml.orig").is_file() && Path::new("src/generated/lib.rs").is_file() {
 		println!("cargo::rerun-if-changed=src/generated");
 		println!("cargo::rustc-cfg=rattle_packaged");
+		write_generated_shim(Path::new("src/generated"));
 		let root = fs::read_to_string("src/generated/lib.rs").expect("missing materialized Rust");
 		let hashes = fs::read_to_string("mir/rpkg.sha256").unwrap();
 		let mir = hashes
@@ -54,7 +55,7 @@ fn main() {
 	let mut emit = Command::new("python");
 	emit.current_dir("../..")
 		.args(["just/rattle.py", "emit", "kodecs_h265"])
-		.arg(out);
+		.arg(&out);
 	if matches!(env::var("OPT_LEVEL").unwrap().as_str(), "s" | "z") {
 		emit.arg("--size");
 	}
@@ -64,4 +65,22 @@ fn main() {
 			.success(),
 		"Rattle translation failed. After editing Rattle sources run just rattle-prove on x86-64 or ARM64 Linux"
 	);
+	write_generated_shim(&out);
+}
+
+/// Make the translated files real modules at the crate root. `include!` would
+/// put them inside an item, where their crate-level attributes and docs are
+/// rejected by rustc. A generated `#[path]` shim keeps those attributes intact
+/// while still allowing Git builds to use the fresh files in `OUT_DIR`.
+fn write_generated_shim(generated: &Path) {
+	let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join("generated_shim.rs");
+	let path = |name: &str| generated.join(name).canonicalize().unwrap();
+	let source = format!(
+		"#[path = {mir:?}]\nmod mir;\n#[allow(dead_code, improper_ctypes_definitions, unexpected_cfgs, unused_imports, unused_macros, reason = \"no crate needs all of it, and none declares `mir2rs_scalar`\")]\n#[path = {rt:?}]\nmod rt;\n#[allow(dead_code, unexpected_cfgs, unused_unsafe, reason = \"no crate needs all of it, and none declares `mir2rs_scalar`\")]\n#[path = {simd:?}]\nmod simd;\n#[path = {api:?}]\nmod api;\n",
+		mir = path("mir.rs").display().to_string(),
+		rt = path("rt.rs").display().to_string(),
+		simd = path("simd.rs").display().to_string(),
+		api = path("api.rs").display().to_string(),
+	);
+	fs::write(out, source).expect("write generated module shim");
 }

@@ -8,7 +8,7 @@ pub mod picture;
 /// Main, 8-bit 4:2:0, 64x64. Parameter sets and IDR prefix from main_64x64_bframes_10f.h265.
 #[cfg(test)]
 pub(crate) fn test_sets() -> (kodecs_h265::Sps, kodecs_h265::SliceHeader) {
-	use kodecs_h265::{Nalu, Parser};
+	use kodecs_h265::{Nalu, Parser, Unit};
 	let mut parser = Parser::new(usize::MAX);
 	let sps = Nalu::new(
 		&[
@@ -18,9 +18,19 @@ pub(crate) fn test_sets() -> (kodecs_h265::Sps, kodecs_h265::SliceHeader) {
 		usize::MAX,
 	)
 	.unwrap();
-	let id = parser.parse_sps(&sps).unwrap();
+	let sps = match parser.parse_unit(sps, sps.data().len()).unwrap() {
+		Unit::Sps { sps, .. } => sps,
+		_ => unreachable!(),
+	};
 	let pps = Nalu::new(&[0x44, 1, 0xc1, 0x72, 0xb4, 0x22, 0x40], usize::MAX).unwrap();
-	parser.parse_pps(&pps).unwrap();
+	assert!(matches!(
+		parser.parse_unit(pps, pps.data().len()).unwrap(),
+		Unit::Pps { .. }
+	));
 	let idr = Nalu::new(&[0x28, 1, 0xaf, 8, 0x60, 0xbd, 0xb0, 0x3f, 0x23, 0x0c], usize::MAX).unwrap();
-	(parser.sps(id).unwrap(), parser.parse_slice(&idr).unwrap())
+	let header = match parser.parse_unit(idr, idr.data().len()).unwrap() {
+		Unit::Slice { header, .. } => header,
+		_ => unreachable!(),
+	};
+	((*sps).clone(), header)
 }
