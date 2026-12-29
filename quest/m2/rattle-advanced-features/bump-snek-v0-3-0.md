@@ -32,8 +32,12 @@ rattle-gate-and-packaging).
      verify native + `wasm32 +simd128` speed and accuracy tests.
    - **Per-function AVX2 + SSSE3/SSE4.1 lowering (`kixel-ai/snek` `a42d37caae`)**:
      verify `kodecs-h264`, `kodecs-aac`, `kodecs-aec`, `rattle/kodecs_yuv`,
-     `rattle/rbsp`, and (if landed) `kodecs-opus` SIMD parity tests and binary
-     sizes improve without regressions.
+     and `rattle/rbsp` SIMD parity tests and binary sizes improve without
+     regressions, and re-evaluate per-function AVX2 on `kodecs-opus`'s four
+     lane-vectorized kernels (reverted from crate-wide `avx2 = true` by
+     [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md),
+     isolating any forced-dispatch test in its own test binary rather than
+     `--lib`).
    - **Safe-boundary borrowed arrays/`NonZero`/`Range` (`97052c7cf2`) &
      borrowed `Value` structs (`kixel-ai/snek#629` / PR #639 if included in
      `snek-v0.3.0`)**: delete the manually duplicated Rust reimplementations of
@@ -42,6 +46,14 @@ rattle-gate-and-packaging).
      `rattle/kodecs_h265/src/parser.rs:365-466` once `&self` methods on
      `Vec`-containing `Value` structs are accepted across the `mir2rs`
      boundary (otherwise leave a follow-up note pointing to `kixel-ai/snek#629`).
+   - **Automatic `RefUnwindSafe` on opaque `mir2rs` handles
+     ([kixel-ai/snek#699](https://github.com/kixel-ai/snek/issues/699))**:
+     if included in `snek-v0.3.0` (or the subsequent release), remove the
+     manual `impl std::panic::RefUnwindSafe for api::*` workarounds across
+     `kodecs-rtmp/src/lib.rs:49-56`, `kodecs-mpegts/src/lib.rs:60-62`,
+     `kodecs-h264`, `kodecs-opus`, and the other crates touched by
+     [rattle-ref-unwind-safe](/quest/m0/rattle-ref-unwind-safe.md) so generated
+     impls do not collide with `E0119`.
    - Update `AGENTS.md` / `just/rattle.py` proving-host notes if `aarch64-darwin`
      proving ships in `snek-v0.3.0`.
 3. **Verification**:

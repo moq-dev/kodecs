@@ -42,11 +42,17 @@ AnTT features):
   [kodecs-h264/README.md](/quest/m2/rattle-port/kodecs-h264/README.md);
   rejected: porting `f64` rate control and ME search heuristics into `.rt`;
   deferring until PR #801 lands).
-- ✅ **Vectorize `kodecs-opus` with bit-exact lane-parallel `std::simd` +
-  `avx2 = true` and replace its 4 host-libm escapes with `f64::*_nearest`**,
-  keeping 100% bit-exact libopus 1.6.1 parity (`12/12` RFC 8251 and `moq-audio`
-  streams) and skipping `Simd::*_faithful` on Opus (rejected: keeping Opus
-  purely scalar; skipping Opus float/SIMD changes).
+- ✅ **Vectorize `kodecs-opus` with bit-exact lane-parallel `std::simd` and
+  replace its 4 host-libm escapes with `f64::*_nearest`**, keeping 100%
+  bit-exact libopus 1.6.1 parity (`12/12` RFC 8251 and `moq-audio` streams)
+  and skipping `Simd::*_faithful` on Opus.
+  **Amended 2026-12-29 (maintainer, `/quest-plan` audit of `#823`)**: revert
+  crate-wide `avx2 = true` in `kodecs-opus/snek.toml` (+708 KiB / +80% native
+  round-trip bloat for 0% wall-clock gain on `snek-v0.2.0`) and audit the four
+  `std::simd` loops on WASM/native in
+  [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md),
+  re-evaluating per-function AVX2 only once `snek-v0.3.0` ships
+  ([bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)).
 - ✅ **File upstream enablement issues instead of cross-repo quests**:
   [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) (`arena`/
   `bump` in `snek` `LIBRARY`),
@@ -81,7 +87,11 @@ Shared rules for every child quest:
 - [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md)
 - [kodecs#835](https://github.com/moq-dev/kodecs/issues/835)
 - [proof-hygiene-and-table-reflection](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
+- [rbsp-and-mpegts-scanning-followup](/quest/m2/rattle-advanced-features/rbsp-and-mpegts-scanning-followup.md) - fixes `#827` start-code SIMD regression, escaped `finish_extension`, and scanning/CRC benchmarks
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)
+- [audio-inplace-init-size](/quest/m1/audio-inplace-init-size.md) - replaces `#822` AAC/AEC static blobs with in-place heap init
+- [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md) - reverts `#823` crate-wide Opus AVX2 bloat and reconciles `#822` with `Allows.antt`
 - [kodecs-h264 encoder port](/quest/m2/rattle-port/kodecs-h264/encoder.md) - updated for untrusted-heuristic + verified-emitter split
+- [kixel-ai/rattle#121](https://github.com/kixel-ai/rattle/issues/121) - upstream fixed-storage `Model` blocker shared by both `kodecs-h264/src/dpb.rt` and `rattle/kodecs_h265/src/dpb.rt` (`#795`)
 - [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) - upstream `arena`/`bump` stdlib exposure
 - [kixel-ai/snek#662](https://github.com/kixel-ai/snek/issues/662) - upstream `ForTests.antt`, `stack-depth`, and `antt report`

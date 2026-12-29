@@ -21,12 +21,18 @@ syntax-and-transforms.
 All of these already work on pinned `snek-v0.2.0` (`RattleDescriptions.Mode.no_more`
 in `specs/Allows.antt`, staged automatically by `just/rattle.py` and `snek/src/plan.rs`):
 
-1. **Certify already-zero-alloc cores with `[ ("", no_more) ]`**:
-   - Add `specs/Allows.antt` with `("", no_more)` to `kodecs-opus`,
-     `kodecs-aac`, `kodecs-aec`, and `rattle/kodecs_yuv`. This turns the
-     sampled `GlobalAlloc` runtime checks in `kodecs-opus/tests/alloc.rs` and
-     `kodecs-aac/tests/alloc.rs` into universal static MIR proofs for the `.rt`
-     cores (keep the runtime tests to cover the thin Rust shells).
+1. **Certify already-zero-alloc cores with `[ ("", no_more) ]` (and scope allocating Opus constructors)**:
+   - Add `specs/Allows.antt` with `("", no_more)` to `kodecs-aac`, `kodecs-aec`,
+     and `rattle/kodecs_yuv`.
+   - For `kodecs-opus`, PR `#822` added `Box::try_new_in` to the `.rt`
+     constructors (`opus_encoder`, `opus_stream`, `Streams::new`). Scope those
+     constructors as `fallible_allocations` while certifying every steady-state
+     encode/decode/conceal/reset/DSP function as `no_more` (coordinated with
+     [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md)).
+   - This turns the sampled `GlobalAlloc` runtime checks in
+     `kodecs-opus/tests/alloc.rs` and `kodecs-aac/tests/alloc.rs` into
+     universal static MIR proofs for the `.rt` cores (keep the runtime tests to
+     cover the thin Rust shells).
 2. **Make `kodecs-flv` 100% zero-alloc**:
    - Replace the sole heap allocation in `kodecs-flv/src/media.rt:198`
      (`write_track` allocating a `Vec<u8>` for a `<= 13`-byte header prefix)
