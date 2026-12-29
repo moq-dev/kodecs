@@ -115,3 +115,4 @@ Shared rules for every child:
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
+- [retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md)

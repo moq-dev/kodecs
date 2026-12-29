@@ -14,8 +14,9 @@ ITU-T H.264.1 conformance and shared `Picture`/`Mbs`/`Mb` types for both
 
 Non-goals: porting `decode/{slice,slice/cabac,slice/inter}.rs` or `decode/decoder.rs`
 (handled in [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md));
-removing shared repository Verus machinery in `AGENTS.md`, `justfile`, or
-`flake.nix` without maintainer agreement.
+removing shared repository Verus machinery in `AGENTS.md`, `just/gate.just`,
+`quest.toml`, or `flake.nix` (settled and owned by
+[retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md)).
 
 ## Plan
 
@@ -61,10 +62,10 @@ Wave 3.
     `kodecs-h264/src/decode/{cavlc,macroblock,picture,mc}.rs` and remove
     `syntax-and-transforms.md`'s `BitReader::wf()` Verus compatibility shim in
     `syntax/bits.rs` / `verify/`.
-  - Keep any cleanup of shared `AGENTS.md`, `justfile`, or `flake.nix` Verus
-    infrastructure out of scope until maintainer agreement confirms
-    `kodecs-h264` is the last consumer (keep `just verify` passing cleanly or
-    record the follow-up decision).
+  - Leave cleanup of shared `AGENTS.md`, `just/gate.just`, `quest.toml`,
+    `kodecs-h264/verify/`, and `flake.nix` Verus infrastructure to the settled
+    follow-up [retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md)
+    (keep `just verify` passing cleanly here).
 - **Clean-room & verify**:
   - Follow the clean-room rule in `AGENTS.md`.
   - Run `just rattle-prove` on Linux, commit refreshed `kodecs-h264/mir/`

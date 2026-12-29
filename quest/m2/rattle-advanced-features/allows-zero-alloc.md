@@ -3,18 +3,19 @@
 ## Goal
 
 Statically certify via `specs/Allows.antt` (`no_more`) that our zero-alloc
-native-Rattle codec, pixel, bitstream, FLV, and H.264 kernel/DPB cores perform
+native-Rattle codec, pixel, bitstream, FLV, and H.264 kernel cores perform
 zero heap allocations and zero system calls on every input, eliminating the
-remaining tiny hot-path `Vec` allocations in `kodecs-flv` and
-`kodecs-h264/src/dpb.rt`.
+remaining tiny hot-path `Vec` allocation in `kodecs-flv`.
 
 Non-goals: rewriting container/protocol crates that inherently grow dynamic
-buffers (`kodecs-mp4`, `kodecs-srt`, `kodecs-rtsp`, `kodecs-rtmp`, owned by
-[kodecs#835](https://github.com/moq-dev/kodecs/issues/835));
-changing public Rust crate APIs (owned by
-anti-misuse-apis); or refactoring
-`kodecs-h264` syntax/transforms currently in flight in
-syntax-and-transforms.
+buffers (`kodecs-mp4`, `kodecs-srt`, `kodecs-rtsp`, `kodecs-rtmp`, remaining
+`kodecs-srt` tracked in
+[srt-fallible-alloc](/quest/m2/rattle-advanced-features/srt-fallible-alloc.md));
+converting `kodecs-h264/src/dpb.rt` and `rattle/kodecs_h265/src/dpb.rt` to
+fixed storage (split out to
+[dpb-fixed-storage-no-more](/quest/m2/rattle-advanced-features/dpb-fixed-storage-no-more.md)
+waiting on [kixel-ai/rattle#121](https://github.com/kixel-ai/rattle/issues/121));
+changing public Rust crate APIs.
 
 ## Plan
 
@@ -26,9 +27,11 @@ in `specs/Allows.antt`, staged automatically by `just/rattle.py` and `snek/src/p
      and `rattle/kodecs_yuv`.
    - For `kodecs-opus`, PR `#822` added `Box::try_new_in` to the `.rt`
      constructors (`opus_encoder`, `opus_stream`, `Streams::new`). Scope those
-     constructors as `fallible_allocations` while certifying every steady-state
-     encode/decode/conceal/reset/DSP function as `no_more` (coordinated with
-     [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md)).
+     constructors as `allocations` or `fallible_allocations` while certifying
+     every steady-state encode/decode/conceal/reset/DSP function as `no_more`
+     (open PR `#821` uses `allocations` on `opus::{encoder,stream,player}` and
+     [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md)
+     tightens them to `fallible_allocations` or all-`no_more`).
    - This turns the sampled `GlobalAlloc` runtime checks in
      `kodecs-opus/tests/alloc.rs` and `kodecs-aac/tests/alloc.rs` into
      universal static MIR proofs for the `.rt` cores (keep the runtime tests to
@@ -44,31 +47,21 @@ in `specs/Allows.antt`, staged automatically by `just/rattle.py` and `snek/src/p
      `("escape", fallible_allocations)` (or `allocations` until `escape.rt`
      uses `try_reserve_exact`), certifying `start_code`, `bits`, and `annex_b`
      zero-alloc.
-4. **Eliminate hot-path `Vec` churn in `kodecs-h264/src/dpb.rt` and certify H.264 kernels `no_more`**:
-   - `kodecs-h264/src/dpb.rt` currently allocates `Vec::with_capacity(16/34)`
-     and pushes into `Vec<u8>` outputs across internal helpers (`remark` L139,
-     `pruned` L151, `shown` L164, `place` L339, `ranked` L355/L361 — called
-     twice per B-slice, `moved` L389, `initial` L765) and public methods
-     (`Core::frames`, `copy` L475, `clear` L508, `store` L618, `room` L676,
-     `settle` L707, `flush` L720, `list` L730, `show` L789, `bump` L802)
-     despite tiny fixed bounds (`MAX_FRAMES = 16`, `MAX_LIST = 32`). Replace
-     all internal and output `Vec` parameters/returns in `dpb.rt` with
-     fixed-capacity stack arrays (`[Frame; 16]` + len, `[u8; 17]` + len for
-     emitted slot lists because one `store` can bump 16 waiting references plus
-     emit the current non-reference picture, and `[u8; 32]` + len for reference
-     lists) or `Slot`-backed fixed storage, translating to the unchanged public Rust
-     `Dpb<H>` API in `kodecs-h264/src/dpb.rs` (and coordinating with
-     h265-dpb so
-     `rattle/kodecs_h265/src/dpb.rt` follows the same zero-alloc pattern if
-     already landed).
+4. **Certify H.264 proven kernels `no_more`**:
    - Add `kodecs-h264/specs/Allows.antt` with `("", allocations)` as the crate
-     default (so syntax/parser work in PR #766 is not blocked) and explicit
-     `no_more` prefix entries for `"engine"`, `"luma"`, `"chroma"`, `"blend"`,
-     `"scalar"`, `"rows"`, and `"dpb"` (plus `"transform"` once PR #766 lands).
+     default and explicit `no_more` prefix entries for the proven zero-alloc
+     kernels (`"engine"`, `"luma"`, `"chroma"`, `"blend"`, `"scalar"`,
+     `"rows"`, `"block_fits"`, `"weights_fit"`).
+   - Fixed-storage conversion and `"dpb"` `no_more` certification for
+     `kodecs-h264/src/dpb.rt` (and `rattle/kodecs_h265/src/dpb.rt`) are split
+     out to
+     [dpb-fixed-storage-no-more](/quest/m2/rattle-advanced-features/dpb-fixed-storage-no-more.md)
+     (`#836`, waiting on
+     [kixel-ai/rattle#121](https://github.com/kixel-ai/rattle/issues/121)).
 5. **Verification**:
    - Prove all edited crates on Linux (`just rattle-prove`), commit updated
-     `mir/` records, run `nix develop --command just ci`, `just rattle-package`,
-     and `kodecs-h264`'s `dpb` `klaw::history` model tests.
+     `mir/` records, and run `nix develop --command just ci` and
+     `just rattle-package`.
    - Update affected crate `README.md` trust-boundary notes to state that
      Rattle MIR proves zero heap allocation for the `no_more`-certified `.rt`
      modules (while thin Rust shells remain tested only).

@@ -58,12 +58,14 @@ Decided 2026-12-29 (maintainer, `/quest-plan` audit of `#827`):
      or handle escaped stop-bit scanning cleanly if cheap to prove.
    - Evaluate replacing `BitReader::ebsp`'s eager full-slice byte-by-byte
      prescan (`rattle/rbsp/src/bits.rt:49-82`) with lazy on-demand streaming so
-     future callers such as `kodecs-h264` syntax (`syntax-and-transforms.md` /
-     PR `#766`) cannot accidentally trigger an O(NAL_size) scalar scan over a
-     full coded slice. If proving lazy `ebsp` is disproportionate on pinned
-     `snek-v0.2.0`, make the bounded-prefix requirement explicit in
-     `BitReader::ebsp`'s contract/docs (matching `rattle/kodecs_h265/src/parser.rt`'s
-     `PREFIX` doubling) and record the proof tradeoff in PR `## Decisions`.
+     callers (now including both `rattle/kodecs_h265/src/parser.rt` and
+     `kodecs-h264/src/parser.rt:223-234`, which landed in PR `#766` with a
+     4096-byte prefix cap) cannot accidentally trigger an O(NAL_size) scalar
+     scan over a full coded slice. If proving lazy `ebsp` is disproportionate
+     on pinned `snek-v0.2.0`, make the bounded-prefix requirement explicit in
+     `BitReader::ebsp`'s contract/docs (matching `kodecs_h265` and
+     `kodecs_h264`'s prefix caps) and record the proof tradeoff in PR
+     `## Decisions`.
 3. **Run missing before/after microbenchmarks (including `carryless_mul` CRC-32)**:
    - Measure before/after on x86-64 (and ARM64 / `wasm32` where available):
      - `kodecs-mpegts` Annex-B scanning (`find_byte(0)` vs `rbsp::start_code::find`

@@ -46,12 +46,12 @@ AnTT features):
   replace its 4 host-libm escapes with `f64::*_nearest`**, keeping 100%
   bit-exact libopus 1.6.1 parity (`12/12` RFC 8251 and `moq-audio` streams)
   and skipping `Simd::*_faithful` on Opus.
-  **Amended 2026-12-29 (maintainer, `/quest-plan` audit of `#823`)**: revert
-  crate-wide `avx2 = true` in `kodecs-opus/snek.toml` (+708 KiB / +80% native
-  round-trip bloat for 0% wall-clock gain on `snek-v0.2.0`) and audit the four
-  `std::simd` loops on WASM/native in
-  [opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md),
-  re-evaluating per-function AVX2 only once `snek-v0.3.0` ships
+  **Amended 2026-12-29 (`/quest-plan` audit of `#823` and long-term direction
+  pass)**: revert crate-wide `avx2 = true` in `kodecs-opus/snek.toml` (+708 KiB
+  / +80% native round-trip bloat for 0% wall-clock gain on `snek-v0.2.0`) while
+  **keeping** all four proven bit-exact `std::simd` loops unconditionally
+  ([opus-avx2-and-alloc-cleanup](/quest/m1/opus-avx2-and-alloc-cleanup.md)),
+  and re-evaluate per-function AVX2 on those loops once `snek-v0.3.0` ships
   ([bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md)).
 - ✅ **File upstream enablement issues instead of cross-repo quests**:
   [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) (`arena`/

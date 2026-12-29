@@ -34,13 +34,22 @@ semver-compatible patch release across affected crates.
      wrapping `mir2rs`'s `UnsafeCell`) inside `Encoder` (`src/encode/mod.rs:178`),
      stripping `RefUnwindSafe` from `pub struct Encoder` and triggering Nightly
      Semver failure `#831` and an accidental `0.8.1 -> 0.9.0` bump in `#791`.
+   - PR `#766` (`230e74c9`, merged right after `#791`) then wrapped opaque
+     `api::Parser` inside `pub struct Parser` (`kodecs-h264/src/syntax/parser.rs:67-72`,
+     which also sits inside `pub struct Decoder` at `src/decode/decoder.rs:141`)
+     and opaque `api::Reader<'a>` inside `pub struct BitReader<'a>`
+     (`src/syntax/bits.rs:43-45`, re-exported at `src/syntax/mod.rs:21`),
+     stripping `RefUnwindSafe` from `Parser`, `Decoder`, and `BitReader<'_>` on
+     `main` as well.
    - Verify no `&self` method on `api::States`, `api::Neighbour`,
-     `api::RowBins`, or `api::Writer` mutates through `UnsafeCell`, then add
-     `impl std::panic::RefUnwindSafe` for those handles (matching
-     `kodecs-rtmp/src/lib.rs:48-56` and `kodecs-h264/src/dpb.rs:231-232`).
+     `api::RowBins`, `api::Writer`, `api::Parser`, or `api::Reader<'_>` mutates
+     through `UnsafeCell`, then add `impl std::panic::RefUnwindSafe` for those
+     handles (matching `kodecs-rtmp/src/lib.rs:48-56` and
+     `kodecs-h264/src/dpb.rs:231-232`).
    - Add a compile-time `Send + UnwindSafe + RefUnwindSafe` test covering
-     `Encoder`, `Decoder`, `Parser`, and `Dpb` (under both default and
-     `--no-default-features` / `--features decode` sets where each exists).
+     `Encoder`, `Decoder`, `Parser`, `BitReader<'_>`, and `Dpb` (under both
+     default and `--no-default-features` / `--features decode` sets where each
+     exists).
 2. **`kodecs-opus`**:
    - `Encoder` already lacked `RefUnwindSafe` (breaking `moq-audio` in
      [moq-dev/moq#14937](https://github.com/moq-dev/moq/issues/14937)), and PR
