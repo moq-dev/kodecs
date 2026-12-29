@@ -41,9 +41,6 @@ three parallel waves with disjoint Rust module ownership:
     (`syntax/{bits,header,nal,parser,pps,scaling,slice,sps}.rs`,
     `decode/transform*`, and `encode/kernels.rs` SATD, transform, and
     quantization kernels)
-  - [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
-    (`decode/intra.rs`, `decode/deblock{,/strength}.rs` — zero `syntax`/Verus
-    deps; retires handwritten `unsafe` SIMD in `deblock.rs`)
 - **Wave 2 (unblocked once `syntax-and-transforms.md` lands, parallel)**:
   - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
     (`decode/{cavlc,macroblock,cabac,picture,state,sei,unescape}.rs` — retires
@@ -115,7 +112,6 @@ Shared rules for every child:
 ## Related
 
 - [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
-- [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)

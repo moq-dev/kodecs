@@ -1,0 +1,269 @@
+//! Intra prediction for progressive 8-bit 4:2:0 (8.3). Each plane slice starts at the top-left
+//! reference sample. Padding holds the full footprint even when a neighbour is unavailable.
+//! The largest coded dimension is 16,880 with 64 samples of padding, so strides fit u16.
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use std::simd::{LaneCount, SupportedLaneCount, num::*, prelude::*};
+
+#[derive(Clone, Copy)]
+pub struct Edges {
+    pub left: bool,
+    pub top: bool,
+    pub top_left: bool,
+    pub top_right: bool,
+}
+
+/// Availability of the four neighbours at luma4x4BlkIdx `blk`. Swapping bits 1 and 2
+/// converts both ways between scan and raster order.
+#[inline]
+pub fn block_edges(blk: usize, step: usize, neighbours: [bool; 4]) -> Option<Edges> {
+    let [a, b, c, d] = neighbours;
+    if blk >= 16 || !(step == 1 || (step == 2 && blk % 4 == 0)) { return None; }
+    let x = blk % 2 + 2 * (blk / 4 % 2);
+    let y = blk / 2 % 2 + 2 * (blk / 8);
+    let right = x + step;
+    let top_right = if y == 0 {
+        if right == 4 { c } else { b }
+    } else if right >= 4 {
+        false
+    } else {
+        let up = y - 1;
+        8 * (up / 2) + 4 * (right / 2) + 2 * (up % 2) + right % 2 < blk
+    };
+    Some(Edges {
+        left: x > 0 || a,
+        top: y > 0 || b,
+        top_left: if y > 0 { x > 0 || a } else if x > 0 { b } else { d },
+        top_right,
+    })
+}
+
+/// An absent neighbour or one without a directional mode forces DC (8.3.1.1).
+pub fn predicted4x4(a: Option<u8>, b: Option<u8>) -> u8 {
+    match (a, b) {
+        (Some(x), Some(y)) => x.min(y),
+        _ => 2,
+    }
+}
+
+#[inline(always)]
+fn dc<const N: usize>(top: [u8; N], left: [u8; N], t: bool, l: bool) -> u8
+where
+    LaneCount<N>: SupportedLaneCount,
+    requires { (0 < N) × (N ≤ 16) }
+{
+    let a = Simd::from_array(top).cast::<u16>().reduce_sum() as u32;
+    let b = Simd::from_array(left).cast::<u16>().reduce_sum() as u32;
+    let n = N as u32;
+    let mean = if t && l { (a + b + n) / (2 * n) }
+        else if t { (a + n / 2) / n }
+        else if l { (b + n / 2) / n }
+        else { 128 };
+    mean.min(255) as u8
+}
+
+/// Rounded two-tap and [1,2,1] averages of the line from bottom left to top right.
+#[inline(always)]
+fn averages<const L: usize>(line: &[u8; 34]) -> ([u8; L], [u8; L])
+where
+    LaneCount<L>: SupportedLaneCount,
+    requires { L ≤ 32 }
+{
+    let a = Simd::from_array(copy_chunk_at::<u8, L>(line, 0)).cast::<u16>();
+    let b = Simd::from_array(copy_chunk_at::<u8, L>(line, 1)).cast::<u16>();
+    let c = Simd::from_array(copy_chunk_at::<u8, L>(line, 2)).cast::<u16>();
+    let one = Simd::splat(1);
+    let two = Simd::splat(2);
+    (((a + b + one) >> one).cast().to_array(), ((a + b + b + c + two) >> two).cast().to_array())
+}
+
+#[inline(always)]
+fn nxn<const N: usize, const L: usize>(dst: &mut [u8], stride: usize, mode: u8, edges: Edges) -> bool
+where
+    LaneCount<N>: SupportedLaneCount,
+    LaneCount<L>: SupportedLaneCount,
+    requires { ((N ≡ 4) × (L ≡ 16)) ⊎ ((N ≡ 8) × (L ≡ 32)) }
+    ensures { result ≡ false → dst.new ≡ dst.old }
+{
+    let available = match mode {
+        0 | 3 | 7 => edges.top,
+        1 | 8 => edges.left,
+        2 => true,
+        4 | 5 | 6 => edges.top && edges.left && edges.top_left,
+        _ => false,
+    };
+    if !available || stride < 2 * N + 1 || stride > 65535 || dst.len() < N * stride + N + 1 {
+        return false;
+    }
+    let mut line = [0u8; 34];
+    for i in 0..N {
+        line[N - i] = dst[(i + 1) * stride];
+    }
+    line[0] = line[1];
+    line[N + 1] = dst[0];
+    *chunk_at_mut::<u8, N>(&mut line, N + 2) = copy_chunk_at(dst, 1);
+    *chunk_at_mut::<u8, N>(&mut line, 2 * N + 2) = if edges.top_right {
+        copy_chunk_at(dst, N + 1)
+    } else {
+        [dst[N]; N]
+    };
+    line[3 * N + 2] = line[3 * N + 1];
+    if N == 8 {
+        // When the corner is missing each side repeats its own nearest sample (8.3.2.2.1).
+        let (_, filtered) = averages::<32>(&line);
+        if !edges.top_left {
+            let left = (3 * line[8] as u16 + line[7] as u16 + 2) >> 2;
+            let top = (3 * line[10] as u16 + line[11] as u16 + 2) >> 2;
+            *chunk_at_mut::<u8, 32>(&mut line, 1) = filtered;
+            line[8] = left as u8;
+            line[10] = top as u8;
+        } else {
+            *chunk_at_mut::<u8, 32>(&mut line, 1) = filtered;
+        }
+        line[0] = line[1];
+        line[26] = line[25];
+    }
+    if mode <= 2 {
+        let top = copy_chunk_at::<u8, N>(&line, N + 2);
+        let value = if mode == 2 { dc(top, copy_chunk_at(&line, 1), edges.top, edges.left) } else { 0 };
+        for y in 0..N {
+            let row = if mode == 0 { top } else if mode == 1 { [line[N - y]; N] } else { [value; N] };
+            *chunk_at_mut::<u8, N>(dst, (y + 1) * stride + 1) = row;
+        }
+        return true;
+    }
+
+    // For each direction the rows are windows of a fixed line or of alternating lines.
+    // The corner is at N in the three-tap averages.
+    let (two, three) = averages::<L>(&line);
+    let mut row = [0u8; L];
+    let mut odd = [0u8; L];
+    let first = N / 2 - 1;
+    if mode == 5 {
+        for i in 0..first {
+            row[first - 1 - i] = three[N - 1 - 2 * i];
+            odd[first - 1 - i] = three[N - 2 - 2 * i];
+        }
+        *chunk_at_mut::<u8, N>(&mut row, first) = copy_chunk_at(&two, N + 1);
+        *chunk_at_mut::<u8, N>(&mut odd, first) = copy_chunk_at(&three, N);
+    } else if mode == 6 {
+        for i in 0..N {
+            row[2 * i] = two[i + 1];
+            row[2 * i + 1] = three[i + 1];
+        }
+        for i in 0..N - 2 { row[2 * N + i] = three[N + 1 + i]; }
+    } else if mode == 8 {
+        row = [line[1]; L];
+        for i in 0..N - 1 {
+            row[2 * i] = two[N - 1 - i];
+            row[2 * i + 1] = three[N - 2 - i];
+        }
+    }
+    for y in 0..N {
+        let values = match mode {
+            3 => copy_chunk_at::<u8, N>(&three, N + 2 + y),
+            4 => copy_chunk_at::<u8, N>(&three, N - y),
+            5 => copy_chunk_at::<u8, N>(if y % 2 == 0 { &row } else { &odd }, first - y / 2),
+            6 => copy_chunk_at::<u8, N>(&row, 2 * (N - 1 - y)),
+            7 => copy_chunk_at::<u8, N>(if y % 2 == 0 { &two } else { &three }, N + 2 + y / 2),
+            _ => copy_chunk_at::<u8, N>(&row, 2 * y),
+        };
+        *chunk_at_mut::<u8, N>(dst, (y + 1) * stride + 1) = values;
+    }
+    true
+}
+
+/// Plane gradients (8-138 to 8-145). The absolute sums are at most 255 * 36 for luma
+/// and 255 * 10 for chroma, so the signed 16-bit dot product is exact.
+#[inline(always)]
+fn slope<const N: usize>(edge: [u8; N], corner: u8) -> i16
+    requires { (N ≡ 8) ⊎ (N ≡ 16) }
+{
+    let mut diffs = [0i16; 8];
+    for i in 0..N / 2 {
+        let hi = edge[N / 2 + i];
+        let lo = if i + 1 == N / 2 { corner } else { edge[N / 2 - 2 - i] };
+        diffs[i] = hi as i16 - lo as i16;
+    }
+    let sum = (i16x8::from_array(diffs) * i16x8::from_array([1, 2, 3, 4, 5, 6, 7, 8])).reduce_sum();
+    let scale = if N == 16 { 5 } else { 34 };
+    ((scale * sum as i32 + 32) >> 6) as i16
+}
+
+#[inline(always)]
+fn plane<const N: usize>(dst: &mut [u8], stride: usize, top: [u8; N], left: [u8; N])
+where
+    LaneCount<N>: SupportedLaneCount,
+    requires { ((N ≡ 8) ⊎ (N ≡ 16)) × (N * stride + N + 1 ≤ length dst.old) × (stride < 65536) }
+{
+    let b = slope(top, dst[0]);
+    let c = slope(left, dst[0]);
+    let a = 16 * (left[N - 1] as i16 + top[N - 1] as i16) + 16;
+    // |b| and |c| are at most 717 (luma) or 1355 (chroma). Even the furthest
+    // sample fits a signed lane: 8176 + 2 * max(8 * 717, 4 * 1355) < 32768.
+    let centre = N as i16 / 2 - 1;
+    let columns = [0i16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let x = Simd::from_array(copy_chunk_at::<i16, N>(&columns, 0)) - Simd::splat(centre);
+    let first = Simd::splat(a) + x * Simd::splat(b);
+    for y in 0..N {
+        let row = first + Simd::splat(y as i16 - centre) * Simd::splat(c);
+        *chunk_at_mut::<u8, N>(dst, (y + 1) * stride + 1) =
+            crate::rows::clipped(row >> Simd::splat(5)).to_array();
+    }
+}
+
+#[inline(always)]
+fn square<const N: usize>(dst: &mut [u8], stride: usize, mode: u8, edges: Edges) -> bool
+where
+    LaneCount<N>: SupportedLaneCount,
+    requires { (N ≡ 8) ⊎ (N ≡ 16) }
+    ensures { result ≡ false → dst.new ≡ dst.old }
+{
+    let available = match mode {
+        0 => edges.top,
+        1 => edges.left,
+        2 => true,
+        3 => edges.left && edges.top && edges.top_left,
+        _ => false,
+    };
+    if !available || stride <= N || stride > 65535 || dst.len() < N * stride + N + 1 { return false; }
+    let top = copy_chunk_at::<u8, N>(dst, 1);
+    let mut left = [0u8; N];
+    for i in 0..N { left[i] = dst[(i + 1) * stride]; }
+    if mode == 3 {
+        plane(dst, stride, top, left);
+    } else if mode == 2 && N == 8 {
+        // Chroma DC uses one mean per quadrant. The off-diagonal ones prefer their nearer edge.
+        for q in 0..4usize {
+            let x = 4 * (q % 2);
+            let y = 4 * (q / 2);
+            let t = edges.top && (q != 2 || !edges.left);
+            let l = edges.left && (q != 1 || !edges.top);
+            let value = dc::<4>(copy_chunk_at(&top, x), copy_chunk_at(&left, y), t, l);
+            for i in 0..4usize {
+                *chunk_at_mut::<u8, 4>(dst, (y + i + 1) * stride + x + 1) = [value; 4];
+            }
+        }
+    } else {
+        let value = if mode == 2 { dc(top, left, edges.top, edges.left) } else { 0 };
+        for y in 0..N {
+            let row = if mode == 0 { top } else if mode == 1 { [left[y]; N] } else { [value; N] };
+            *chunk_at_mut::<u8, N>(dst, (y + 1) * stride + 1) = row;
+        }
+    }
+    true
+}
+
+/// Luma by size, or chroma (size 0), whose vertical and DC mode numbers are exchanged.
+#[inline]
+pub fn predict(dst: &mut [u8], stride: usize, size: u8, mode: u8, edges: Edges) -> bool
+    ensures { result ≡ false → dst.new ≡ dst.old }
+{
+    match size {
+        4 => nxn::<4, 16>(dst, stride, mode, edges),
+        8 => nxn::<8, 32>(dst, stride, mode, edges),
+        16 => square::<16>(dst, stride, mode, edges),
+        0 => square::<8>(dst, stride, match mode { 0 => 2, 2 => 0, _ => mode }, edges),
+        _ => false,
+    }
+}

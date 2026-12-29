@@ -28,6 +28,10 @@ fn differs((pr, pv): Block, (qr, qv): Block) -> bool {
 /// Every edge of random macroblocks matches the rule applied a block at a time.
 #[test]
 fn matches_blocks() {
+	crate::decode::mc::each_vectors(|_| check_matches_blocks());
+}
+
+fn check_matches_blocks() {
 	let mut rng = Rng::new(3);
 	let mut seen = [0; 5];
 	for _ in 0..50_000 {
@@ -106,6 +110,10 @@ fn matches_blocks() {
 /// The vector compare matches the scalar one, up to vectors a whole range apart.
 #[test]
 fn lanes_match_scalar() {
+	crate::decode::mc::each_vectors(|_| check_lanes_match_scalar());
+}
+
+fn check_lanes_match_scalar() {
 	let mut rng = Rng::new(6);
 	for _ in 0..50_000 {
 		let bits = 13 + rng.below(4) as u32;
@@ -114,9 +122,27 @@ fn lanes_match_scalar() {
 				[0; 2].map(|_| ((rng.next() as i16) >> (bits - 1)).wrapping_add(rng.below(4) as i16))
 			})
 		});
-		assert_eq!(far([&left, &top], &p, &q), scalar::far([&left, &top], &p, &q));
+		assert_eq!(api::vector_masks(left, top, p, q), scalar::far([&left, &top], &p, &q));
 		let wide = |v: Vectors| v.map(|v| v.map(|v| v.wrapping_mul(i16::MAX / 2)));
 		let (left, top, p, q) = (wide(left), wide(top), wide(p), wide(q));
-		assert_eq!(far([&left, &top], &p, &q), scalar::far([&left, &top], &p, &q));
+		assert_eq!(api::vector_masks(left, top, p, q), scalar::far([&left, &top], &p, &q));
+	}
+}
+
+mod scalar {
+	use super::Vectors;
+
+	/// Compare vectors one block at a time.
+	pub fn far([left, top]: [&Vectors; 2], p: &Vectors, q: &Vectors) -> [u16; 2] {
+		let mask = |across: &dyn Fn(usize) -> [i16; 2]| {
+			(0..16).fold(0, |mask, k| {
+				let apart = |i: usize| across(k)[i].abs_diff(q[k][i]) >= 4;
+				mask | u16::from(apart(0) || apart(1)) << k
+			})
+		};
+		[
+			mask(&|k| if k % 4 == 0 { left[k + 3] } else { p[k - 1] }),
+			mask(&|k| if k < 4 { top[k + 12] } else { p[k - 4] }),
+		]
 	}
 }

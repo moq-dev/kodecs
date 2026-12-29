@@ -14,7 +14,7 @@ intact.
 
 Decided 2026-12-26 (maintainer, `/quest-plan`) and further split 2026-12-28
 (`/quest-plan` parallelism audit): intra/deblock moved to
-[intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
+`intra.rt`, `deblock.rt` and `deblock_strength.rt`
 (Wave 1) and CAVLC/MB/CABAC-binarization/picture/state/SEI/unescape + Verus
 retirement moved to
 [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
@@ -62,7 +62,6 @@ focused Wave 3 `[M]` quest that runs in parallel with
 ## Required
 
 - [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
-- [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 
 ## Related

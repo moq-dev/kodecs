@@ -62,6 +62,10 @@ fn filtered(edge: &[i32], prev: i32) -> Vec<i32> {
 /// a neighbour, and leaves the samples around the block alone.
 #[test]
 fn matches_equations() {
+	crate::decode::mc::each_vectors(|_| check_matches_equations());
+}
+
+fn check_matches_equations() {
 	let mut rng = Rng::new(7);
 	for _ in 0..200_000 {
 		let n = [4usize, 8][rng.below(2) as usize];
@@ -115,4 +119,127 @@ fn matches_equations() {
 		assert_eq!(got.is_ok(), needs, "{n}x{n}, mode {mode}, {edges:?}");
 		assert!(plane.data == want, "{n}x{n}, mode {mode}, {edges:?}");
 	}
+}
+
+#[test]
+fn neighbours_in_scan_order() {
+	use crate::decode::{macroblock::raster, slice::blk_index};
+	for flags in 0..16 {
+		let neighbours = [1, 2, 4, 8].map(|bit| flags & bit != 0);
+		let [a, b, c, d] = neighbours;
+		for step in [1, 2] {
+			for blk in (0..16).step_by(step * step) {
+				let (x, y) = (raster(blk) % 4, raster(blk) / 4);
+				let right = x + step;
+				let top_right = match (y, right) {
+					(0, 4) => c,
+					(0, _) => b,
+					(_, 4) => false,
+					_ => blk_index(right, y - 1) < blk,
+				};
+				let top_left = match (x, y) {
+					(0, 0) => d,
+					(0, _) => a,
+					(_, 0) => b,
+					_ => true,
+				};
+				assert_eq!(
+					Edges::block(blk, step, neighbours),
+					Edges {
+						left: x > 0 || a,
+						top: y > 0 || b,
+						top_left,
+						top_right,
+					}
+				);
+			}
+		}
+	}
+	for (blk, step) in [(1, 2), (16, 1), (0, 0), (0, 3), (usize::MAX, 2)] {
+		assert!(api::block_edges(blk, step, [true; 4]).is_none());
+	}
+}
+
+#[test]
+fn rejects_without_writing() {
+	let mut data = [99; 17 * 17];
+	let edges = Edges::block(0, 1, [true; 4]);
+	for (size, n) in [(4, 4), (8, 8), (16, 16), (0, 8)] {
+		assert!(!api::predict(&mut data[..n * 17 + n], 17, size, 1, edges));
+		assert!(!api::predict(&mut data, usize::MAX, size, 0, edges));
+		assert!(!api::predict(&mut data, 17, size, 255, edges));
+	}
+	assert_eq!(data, [99; 17 * 17]);
+}
+
+/// The plane gradient, clipping and each chroma quadrant's DC value, with every
+/// combination of available neighbours, including the top-left sample on its own.
+#[test]
+fn square_predictions() {
+	crate::decode::mc::each_vectors(|_| {
+		let mut rng = Rng::new(11);
+		for n in [8, 16] {
+			for bits in 0..8 {
+				let edges = Edges::block(0, 1, [bits & 1 != 0, bits & 2 != 0, false, bits & 4 != 0]);
+				for mode in 0..4 {
+					for _ in 0..64 {
+						let mut data: [u8; 17 * 17] = core::array::from_fn(|_| rng.next() as u8);
+						let mut want = data;
+						let chroma = n == 8;
+						let size = if chroma { 0 } else { 16 };
+						let vertical = mode == if chroma { 2 } else { 0 };
+						let allowed = match mode {
+							1 => edges.left,
+							3 => edges.top && edges.left && edges.top_left,
+							_ => !vertical || edges.top,
+						};
+						assert_eq!(api::predict(&mut data, 17, size, mode, edges), allowed);
+						if allowed {
+							let slope = |step: usize| {
+								let sample = |i: usize| i32::from(want[i * step]);
+								let gradient: i32 = (1..=n / 2)
+									.map(|k| k as i32 * (sample(n / 2 + k) - sample(n / 2 - k)))
+									.sum();
+								(if chroma { 34 } else { 5 } * gradient + 32) >> 6
+							};
+							let (b, c) = (slope(1), slope(17));
+							let centre = n as i32 / 2 - 1;
+							let a = 16 * (i32::from(want[n]) + i32::from(want[17 * n])) + 16;
+							for y in 0..n {
+								for x in 0..n {
+									let sample = if vertical {
+										want[x + 1]
+									} else if mode == 1 {
+										want[17 * (y + 1)]
+									} else if mode == 3 {
+										let value = a + b * (x as i32 - centre) + c * (y as i32 - centre);
+										(value >> 5).clamp(0, 255) as u8
+									} else {
+										let len = if chroma { 4 } else { 16 };
+										let mut sum = 0u32;
+										let mut count = 0;
+										if edges.top && !(chroma && edges.left && x < 4 && y >= 4) {
+											for i in 1..=len {
+												sum += u32::from(want[x / len * len + i]);
+											}
+											count += len as u32;
+										}
+										if edges.left && !(chroma && edges.top && x >= 4 && y < 4) {
+											for i in 1..=len {
+												sum += u32::from(want[(y / len * len + i) * 17]);
+											}
+											count += len as u32;
+										}
+										(sum + count / 2).checked_div(count).unwrap_or(128) as u8
+									};
+									want[(y + 1) * 17 + x + 1] = sample;
+								}
+							}
+						}
+						assert_eq!(data, want, "{n}, mode {mode}, {edges:?}");
+					}
+				}
+			}
+		}
+	});
 }

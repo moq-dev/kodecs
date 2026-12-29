@@ -1,16 +1,20 @@
-//! The proven parts of kodecs-h264: CABAC arithmetic decoding (9.3.3.2), motion compensation (8.4.2.2) and the decoded
-//! picture buffer. Written from ITU-T H.264.
+//! Proven H.264 kernels for CABAC, prediction, deblocking and the decoded picture buffer.
+//! Written from ITU-T H.264.
 #![total]
 #![never_panics]
 
 mod blend;
 mod chroma;
+pub mod deblock;
+pub mod deblock_strength;
 pub mod dpb;
 pub mod encode_cabac;
 pub mod engine;
 pub mod engine_cases;
+pub mod intra;
 mod luma;
 pub mod motion_cases;
+pub mod pixel_cases;
 mod rows;
 mod scalar;
 mod states;

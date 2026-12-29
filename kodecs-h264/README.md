@@ -155,6 +155,12 @@ chroma. They leave out the `codIOffset` after each CABAC bin, the bin that a
 bypass returns, and Exp-Golomb values, which the `matches_spec` test compares
 with the standard's procedures.
 
+Intra prediction and deblocking share Rattle kernels between the decoder
+and encoder reconstruction. The MIR proofs cover termination, bounds and
+leaving the destination unchanged on rejected predictions and single edges.
+Tests compare the generated vector paths with the scalar equations for
+prediction, boundary strength and filtering.
+
 The Main encoder's CABAC emitter runs in Rattle too. Its MIR proofs cover
 termination and safety from macroblock binarization through byte output,
 the normalized interval and pending-bit bounds, the 3200-bit overflow test

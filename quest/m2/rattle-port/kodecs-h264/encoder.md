@@ -37,7 +37,7 @@ Decided 2026-12-26 (maintainer, `/quest-plan`), split 2026-12-28
   (Wave 1),
   [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
   (Wave 2),
-  [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
+  `intra.rt`, `deblock.rt` and `deblock_strength.rt`
   (Wave 1), and
   [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
   (Wave 2) already provide the proven emitter and decoder-shared cores, this
@@ -107,7 +107,6 @@ Decided 2026-12-26 (maintainer, `/quest-plan`), split 2026-12-28
 ## Required
 
 - [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
-- [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
 

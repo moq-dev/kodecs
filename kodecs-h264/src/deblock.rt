@@ -1,0 +1,287 @@
+//! H.264 8.7.2, filtering one macroblock in place, vertical edges before horizontal.
+//! Each vector holds eight lines. The largest weighted sum, 8 * 255 + 4, and
+//! the signed delta numerator, bounded by 5 * 255 + 4, fit in i16 lanes.
+
+use core::slice::{copy_chunk_at, chunk_at_mut};
+use std::simd::{num::*, prelude::*};
+
+const CHROMA_QP: [u8; 22] = [
+    29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
+];
+
+/// `α'` by `indexA` (Table 8-16).
+const ALPHA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17, 20, 22, 25, 28, 32, 36,
+    40, 45, 50, 56, 63, 71, 80, 90, 101, 113, 127, 144, 162, 182, 203, 226, 255, 255,
+];
+
+/// `β'` by `indexB` (Table 8-16).
+const BETA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11,
+    11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 18, 18,
+];
+
+/// `tC0'` by `indexA` for bS 1 to 3 (Table 8-17).
+const TC0: [[u8; 3]; 52] = [
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 1],
+    [0, 0, 1],
+    [0, 0, 1],
+    [0, 0, 1],
+    [0, 1, 1],
+    [0, 1, 1],
+    [1, 1, 1],
+    [1, 1, 1],
+    [1, 1, 1],
+    [1, 1, 1],
+    [1, 1, 2],
+    [1, 1, 2],
+    [1, 1, 2],
+    [1, 1, 2],
+    [1, 2, 3],
+    [1, 2, 3],
+    [2, 2, 3],
+    [2, 2, 4],
+    [2, 3, 4],
+    [2, 3, 4],
+    [3, 3, 5],
+    [3, 4, 6],
+    [3, 4, 6],
+    [4, 5, 7],
+    [4, 5, 8],
+    [4, 6, 9],
+    [5, 7, 10],
+    [6, 8, 11],
+    [6, 8, 13],
+    [7, 10, 14],
+    [8, 11, 16],
+    [9, 12, 18],
+    [10, 13, 20],
+    [11, 15, 23],
+    [13, 17, 25],
+];
+
+/// Table 8-15 after clipping qPI.
+#[inline(always)]
+pub fn chroma_qp(qp: i32) -> u8 {
+    let index = qp.max(0).min(51) as usize;
+    if index < 30 { index as u8 } else { CHROMA_QP[index - 30] }
+}
+
+#[derive(Clone, Copy)]
+pub struct Edge {
+    pub alpha: u8,
+    pub beta: u8,
+    pub strong: bool,
+    // tC0 + 1, with zero reserved for a disabled quarter.
+    pub limits: [u8; 4],
+}
+
+/// Filter parameters of a complete edge. A bS of 4 applies to the whole edge.
+#[inline]
+pub fn edge(bs: [u8; 4], index_a: usize, index_b: usize) -> Option<Edge> {
+    if index_a > 51 || index_b > 51 { return None; }
+    let strong = bs[0] == 4;
+    let mut limits = [0u8; 4];
+    for i in 0..4usize {
+        let b = bs[i];
+        if b > 4 || (b == 4) != strong { return None; }
+        if b > 0 && b < 4 { limits[i] = TC0[index_a][b as usize - 1].saturating_add(1); }
+    }
+    Some(Edge { alpha: ALPHA[index_a], beta: BETA[index_b], strong, limits })
+}
+
+type Rows = [u8x8; 8];
+
+/// Exchange one bit of the row and column numbers. Three steps transpose the tile.
+#[inline(always)]
+fn weave(s: Rows) -> Rows {
+    let (a, b) = s[0].interleave(s[4]);
+    let (c, d) = s[1].interleave(s[5]);
+    let (e, f) = s[2].interleave(s[6]);
+    let (g, h) = s[3].interleave(s[7]);
+    [a, b, c, d, e, f, g, h]
+}
+
+#[inline(always)]
+fn transpose(s: Rows) -> Rows { weave(weave(weave(s))) }
+
+/// The same transpose exposed for differential tests.
+pub fn transpose8(lines: [[u8; 8]; 8]) -> [[u8; 8]; 8] {
+    let mut rows = [u8x8::splat(0); 8];
+    for i in 0..8usize { rows[i] = u8x8::from_array(lines[i]); }
+    let columns = transpose(rows);
+    let mut output = [[0u8; 8]; 8];
+    for i in 0..8usize { output[i] = columns[i].to_array(); }
+    output
+}
+
+#[inline(always)]
+fn clip_delta(d: i16x8, bound: i16x8) -> i16x8 {
+    d.simd_min(bound).simd_max(i16x8::splat(0) - bound)
+}
+
+/// Eight lines in parallel. Chroma only modifies the samples immediately at the boundary.
+#[inline(always)]
+fn lanes(s: Rows, e: Edge, chroma: bool, bottom: bool) -> Rows {
+    let (p3, p2, p1, p0) = (s[0].cast::<i16>(), s[1].cast::<i16>(), s[2].cast::<i16>(), s[3].cast::<i16>());
+    let (q0, q1, q2, q3) = (s[4].cast::<i16>(), s[5].cast::<i16>(), s[6].cast::<i16>(), s[7].cast::<i16>());
+    let alpha = i16x8::splat(e.alpha as i16);
+    let beta = i16x8::splat(e.beta as i16);
+    let on = (p0 - q0).abs().simd_lt(alpha) & (p1 - p0).abs().simd_lt(beta) & (q1 - q0).abs().simd_lt(beta);
+    let ap = (p2 - p0).abs().simd_lt(beta);
+    let aq = (q2 - q0).abs().simd_lt(beta);
+    let zero = i16x8::splat(0);
+    let one = i16x8::splat(1);
+    let two = i16x8::splat(2);
+    let three = i16x8::splat(3);
+    let four = i16x8::splat(4);
+    let mut out = s;
+    if e.strong {
+        let short_p = (p1 + p1 + p0 + q1 + two) >> two;
+        let short_q = (q1 + q1 + q0 + p1 + two) >> two;
+        if chroma {
+            out[3] = on.select(short_p, p0).cast();
+            out[4] = on.select(short_q, q0).cast();
+        } else {
+            let near = (p0 - q0).abs().simd_lt((alpha >> two) + two);
+            let sp = on & near & ap;
+            let sq = on & near & aq;
+            let middle = p1 + p0 + q0 + q1;
+            let a = p2 + p1 + p0 + q0;
+            let b = p0 + q0 + q1 + q2;
+            out[1] = sp.select(((p3 + p2) * two + a + four) >> three, p2).cast();
+            out[2] = sp.select((a + two) >> two, p1).cast();
+            out[3] = sp.select((a + middle + four) >> three, on.select(short_p, p0)).cast();
+            out[4] = sq.select((b + middle + four) >> three, on.select(short_q, q0)).cast();
+            out[5] = sq.select((b + two) >> two, q1).cast();
+            out[6] = sq.select(((q3 + q2) * two + b + four) >> three, q2).cast();
+        }
+    } else {
+        let [a, b, c, d] = e.limits;
+        let limits = if chroma { [a,a,b,b,c,c,d,d] } else if bottom { [c,c,c,c,d,d,d,d] } else { [a,a,a,a,b,b,b,b] };
+        let limit = u8x8::from_array(limits).cast::<i16>();
+        let active = on & limit.simd_gt(zero);
+        let mut tc = limit;
+        if !chroma {
+            let tc0 = limit - one;
+            let middle = (p0 + q0 + one) >> one;
+            let dp = clip_delta(((p2 + middle) >> one) - p1, tc0);
+            let dq = clip_delta(((q2 + middle) >> one) - q1, tc0);
+            out[2] = (p1 + (active & ap).select(dp, zero)).cast();
+            out[5] = (q1 + (active & aq).select(dq, zero)).cast();
+            tc = tc0 + ap.select(one, zero) + aq.select(one, zero);
+        }
+        let delta = clip_delta(((q0 - p0) * four + p1 - q1 + four) >> three, active.select(tc, zero));
+        out[3] = crate::rows::clipped(p0 + delta);
+        out[4] = crate::rows::clipped(q0 - delta);
+    }
+    out
+}
+
+/// The first byte is the top left of the footprint. Vertical edges transpose
+/// the eight rows before filtering. Only p0 and q0 are stored for chroma.
+#[inline(always)]
+fn tile(data: &mut [u8], stride: usize, horizontal: bool, chroma: bool, bottom: bool, e: Edge)
+    requires { (stride < 65536) × (7 * stride + 8 ≤ length data.old) }
+    ensures { length data.new ≡ length data.old }
+{
+    let mut rows = [u8x8::splat(0); 8];
+    for i in 0..8usize { rows[i] = u8x8::from_array(copy_chunk_at(data, i * stride)); }
+    let out = lanes(if horizontal { rows } else { transpose(rows) }, e, chroma, bottom);
+    if horizontal {
+        let first = if chroma { 3usize } else { 1 };
+        for i in first..8 - first { *chunk_at_mut::<u8, 8>(data, i * stride) = out[i].to_array(); }
+    } else if chroma {
+        let (a, b) = out[3].interleave(out[4]);
+        for i in 0..4usize {
+            *chunk_at_mut::<u8, 2>(data, i * stride + 3) = copy_chunk_at(&a.to_array(), 2 * i);
+            *chunk_at_mut::<u8, 2>(data, (4 + i) * stride + 3) = copy_chunk_at(&b.to_array(), 2 * i);
+        }
+    } else {
+        let lines = transpose(out);
+        for i in 0..8usize { *chunk_at_mut::<u8, 8>(data, i * stride) = lines[i].to_array(); }
+    }
+}
+
+/// The caller passes the first p3 row/column. H.264's largest padded
+/// stride is 16,944. Check the entire edge before updating either half.
+pub fn filter_edge(data: &mut [u8], stride: usize, horizontal: bool, chroma: bool, e: Edge) -> bool
+    ensures { length data.new ≡ length data.old }
+    ensures { result ≡ false → data.new ≡ data.old }
+{
+    if stride < 8 || stride > 65535 || data.len() < 7 * stride + 8 { return false; }
+    if !chroma {
+        if horizontal {
+            if stride < 16 || data.len() < 7 * stride + 16 { return false; }
+        } else if data.len() < 15 * stride + 8 { return false; }
+    }
+    tile(data, stride, horizontal, chroma, false, e);
+    if !chroma {
+        if horizontal { tile(&mut data[8..], stride, true, false, true, e); }
+        else { tile(&mut data[8 * stride..], stride, false, false, true, e); }
+    }
+    true
+}
+
+/// Extract one bS per quarter in filter order. The first three masks mark
+/// weak strengths and the last flags an entire strong edge.
+#[inline(always)]
+pub fn boundary(masks: [u32; 4], index: usize) -> [u8; 4] {
+    let bit = 4 * (index % 8);
+    if (masks[3] >> bit) & 1 != 0 { return [4; 4]; }
+    let mut bs = [0u8; 4];
+    for i in 0..4usize {
+        let flag = 1u32 << (bit + i);
+        bs[i] = if masks[2] & flag != 0 { 3 } else if masks[1] & flag != 0 { 2 }
+            else { (masks[0] & flag != 0) as u8 };
+    }
+    bs
+}
+
+/// One plane, starting four rows above and four columns left of the macroblock.
+/// QPs are left, above and current. Only luma's edges 0 and 2 occur in chroma.
+pub fn deblock(
+    data: &mut [u8], stride: usize, masks: [u32; 4], qps: [i8; 3],
+    alpha: i32, beta: i32, offset: Option<i32>,
+) -> bool {
+    let chroma = offset.is_some();
+    let n = if chroma { 8usize } else { 16 };
+    if stride > 65535 || stride < n + 4 || data.len() < (n + 3) * stride + n + 4 { return false; }
+    let mut qp = [0i32; 3];
+    for i in 0..3usize {
+        let y = qps[i] as i32;
+        qp[i] = if let Some(off) = offset { chroma_qp(y.saturating_add(off)) as i32 } else { y };
+    }
+    for i in 0..8usize {
+        if chroma && i % 2 != 0 { continue; }
+        let bs = boundary(masks, i);
+        if bs == [0; 4] { continue; }
+        let other = if i % 4 == 0 { i / 4 } else { 2 };
+        let mean = (qp[other].saturating_add(qp[2]).saturating_add(1)) >> 1;
+        let a = mean.saturating_add(alpha).max(0).min(51) as usize;
+        let b = mean.saturating_add(beta).max(0).min(51) as usize;
+        let Some(e) = edge(bs, a, b) else { return false };
+        if e.alpha == 0 || e.beta == 0 { continue; }
+        let at = (i % 4) * (n / 4);
+        let start = if i >= 4 { at * stride + 4 } else { 4 * stride + at };
+        if !filter_edge(&mut data[start..], stride, i >= 4, chroma, e) { return false; }
+    }
+    true
+}

@@ -41,6 +41,17 @@ exports = [
   "kodecs_h264::chroma",
   "kodecs_h264::chroma_pair",
   "kodecs_h264::blend",
+  "kodecs_h264::intra::predicted4x4",
+  "kodecs_h264::intra::block_edges",
+  "kodecs_h264::intra::predict",
+  "kodecs_h264::deblock_strength::strengths",
+  "kodecs_h264::deblock_strength::vector_masks",
+  "kodecs_h264::deblock::edge",
+  "kodecs_h264::deblock::filter_edge",
+  "kodecs_h264::deblock::deblock",
+  "kodecs_h264::deblock::chroma_qp",
+  "kodecs_h264::deblock::boundary",
+  "kodecs_h264::deblock::transpose8",
   "kodecs_h264::scalar_luma",
   "kodecs_h264::scalar_chroma",
   "kodecs_h264::dpb::impl-Core::new",
@@ -58,5 +69,6 @@ exports = [
   "kodecs_h264::dpb::impl-Core::list",
   "kodecs_h264::engine_cases::engine_cases",
   "kodecs_h264::motion_cases::motion_cases",
+  "kodecs_h264::pixel_cases::pixel_cases",
 ]
-interpreted = ["kodecs_h264::encode_cabac::encode_cases", "kodecs_h264::engine_cases::engine_cases", "kodecs_h264::motion_cases::motion_cases"]
+interpreted = ["kodecs_h264::encode_cabac::encode_cases", "kodecs_h264::engine_cases::engine_cases", "kodecs_h264::motion_cases::motion_cases", "kodecs_h264::pixel_cases::pixel_cases"]

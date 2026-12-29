@@ -1,0 +1,26 @@
+//! Interpreter checks for intra prediction and deblocking on a padded macroblock.
+
+use crate::{deblock, deblock_strength, intra};
+
+/// Each script selects a size, mode, neighbour mask and motion. Keep the samples
+/// close enough for filtering and hash the whole footprint to catch stray writes.
+pub fn pixel_cases(script: &[u8]) -> u64 {
+    if script.len() < 4 { return 0; }
+    let (size, mode, bits, motion) = (script[0], script[1], script[2], script[3]);
+    let neighbours = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0];
+    let Some(edges) = intra::block_edges(0, 1, neighbours) else { return 0; };
+    let mut data = [0u8; 400];
+    for i in 0..400usize { data[i] = 120 + ((i * 7 + i / 20) % 15) as u8; }
+    let mut hash = intra::predict(&mut data[63..], 20, size, mode, edges) as u64;
+    let mut mv = [[[[0i16; 2]; 16]; 2]; 3];
+    mv[0][0][0][1] = motion as i16;
+    let refs = [[[1u64; 4], [0; 4]]; 3];
+    let Some(masks) = deblock_strength::strengths(
+        false, [true; 2], [bits & 16 != 0, false, false], false, [0x0100, 0, 0],
+        &mv, &refs, [0, 1, 2],
+    ) else { return 0; };
+    let offset = if size == 0 { Some(2) } else { None };
+    if !deblock::deblock(&mut data, 20, masks, [40, 36, 38], 2, 2, offset) { return 0; }
+    for sample in data { hash = (hash ^ sample as u64).wrapping_mul(0x100000001b3); }
+    hash
+}

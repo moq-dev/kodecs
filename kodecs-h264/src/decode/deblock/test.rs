@@ -1,5 +1,56 @@
 use super::*;
+use crate::decode::tables::{ALPHA, BETA, TC0, chroma_qp};
 use crate::rng::Rng;
+
+/// Filters one line of samples across an edge, p3 to p0 then q0 to q3 (8.7.2), with
+/// `index_a` and `index_b` already clipped to 0..=51, or `None` when filterSamplesFlag leaves
+/// it as it is. A chroma line reads only p1 to q1.
+fn filter_line(line: [u8; 8], bs: u8, index_a: usize, index_b: usize, chroma: bool) -> Option<[u8; 8]> {
+	let s = line.map(i32::from);
+	let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
+	let alpha = i32::from(ALPHA[index_a]);
+	let beta = i32::from(BETA[index_b]);
+	if bs == 0 || (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
+		return None;
+	}
+	let ap = (p2 - p0).abs();
+	let aq = (q2 - q0).abs();
+	let mut out = s;
+	if bs < 4 {
+		let tc0 = i32::from(TC0[index_a][bs as usize - 1]);
+		let tc = if chroma {
+			tc0 + 1
+		} else {
+			tc0 + i32::from(ap < beta) + i32::from(aq < beta)
+		};
+		let delta = ((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
+		out[3] = (p0 + delta).clamp(0, 255);
+		out[4] = (q0 - delta).clamp(0, 255);
+		if !chroma && ap < beta {
+			out[2] = p1 + ((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1).clamp(-tc0, tc0);
+		}
+		if !chroma && aq < beta {
+			out[5] = q1 + ((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1).clamp(-tc0, tc0);
+		}
+	} else {
+		let strong = (p0 - q0).abs() < (alpha >> 2) + 2;
+		if !chroma && ap < beta && strong {
+			out[3] = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3;
+			out[2] = (p2 + p1 + p0 + q0 + 2) >> 2;
+			out[1] = (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3;
+		} else {
+			out[3] = (2 * p1 + p0 + q1 + 2) >> 2;
+		}
+		if !chroma && aq < beta && strong {
+			out[4] = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3;
+			out[5] = (p0 + q0 + q1 + q2 + 2) >> 2;
+			out[6] = (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3;
+		} else {
+			out[4] = (2 * q1 + q0 + p1 + 2) >> 2;
+		}
+	}
+	Some(out.map(|v| v as u8))
+}
 
 /// At indexA 16, all weak strengths have tC0 = 0. Only bS 0 leaves the
 /// boundary alone. The other quarters still get a nonzero tC on both planes.
@@ -24,6 +75,10 @@ fn zero_tc0() {
 /// indexA, and indexB, over samples close enough that most lines filter.
 #[test]
 fn edges_match_lines() {
+	crate::decode::mc::each_vectors(|_| check_edges_match_lines());
+}
+
+fn check_edges_match_lines() {
 	let mut rng = Rng::new(1);
 	for _ in 0..20_000 {
 		let chroma = rng.below(2) == 1;
@@ -84,29 +139,31 @@ fn edges_match_lines() {
 	}
 }
 
-/// The SIMD transposes match the plain one.
 #[test]
 fn transposes() {
-	fn check<const N: usize>(rng: &mut Rng) -> ([u64; N], [[u8; N]; 8]) {
-		let lines: [u64; N] = core::array::from_fn(|_| rng.next());
-		let mut next = 0..N;
-		let lanes = transpose::to_lanes(|k| {
-			assert_eq!(next.next(), Some(k), "lines come in order");
-			lines[k]
-		});
-		assert_eq!(next.next(), None);
-		for (i, lane) in lanes.iter().enumerate() {
-			for (k, line) in lines.iter().enumerate() {
-				assert_eq!(lane[k], line.to_le_bytes()[i]);
-			}
-		}
-		(lines, lanes)
-	}
+	crate::decode::mc::each_vectors(|_| check_transposes());
+}
+
+fn check_transposes() {
 	let mut rng = Rng::new(2);
 	for _ in 0..100 {
-		let (lines, lanes) = check::<16>(&mut rng);
-		assert_eq!(transpose::to_lines(&lanes), lines);
-		check::<8>(&mut rng);
+		let lines = core::array::from_fn(|_| rng.next().to_le_bytes());
+		let lanes = api::transpose8(lines);
+		assert_eq!(lanes, core::array::from_fn(|i| core::array::from_fn(|j| lines[j][i])));
+		assert_eq!(api::transpose8(lanes), lines);
+	}
+}
+
+#[test]
+fn tables() {
+	for i in 0..52 {
+		let edge = Edge::new([0, 1, 2, 3], i, i);
+		assert_eq!(edge.alpha, ALPHA[i]);
+		assert_eq!(edge.beta, BETA[i]);
+		assert_eq!(edge.limits[1..], TC0[i].map(|v| v + 1));
+	}
+	for qp in -12..=63 {
+		assert_eq!(i32::from(api::chroma_qp(qp)), chroma_qp(qp.clamp(0, 51)));
 	}
 }
 
@@ -197,6 +254,10 @@ fn sparse_outer_strengths() {
 /// edge in order, where some edges' QPs leave them unfiltered.
 #[test]
 fn edges_take_their_qp() {
+	crate::decode::mc::each_vectors(|_| check_edges_take_their_qp());
+}
+
+fn check_edges_take_their_qp() {
 	let mut rng = Rng::new(9);
 	for _ in 0..5_000 {
 		let mut motion = Motion::new();
@@ -252,4 +313,33 @@ fn edges_take_their_qp() {
 			assert!(got.data == want.data, "plane {p}, {params:?}, QPs {:?}", mbs.qp);
 		}
 	}
+}
+
+#[test]
+fn rejects_without_writing() {
+	let edge = Edge::new([4; 4], 40, 40);
+	let mut samples = [100; 400];
+	samples[4..].fill(104);
+	let before = samples;
+	for (horizontal, chroma, need) in [
+		(false, false, 308),
+		(true, false, 156),
+		(true, true, 148),
+		(false, true, 148),
+	] {
+		assert!(!api::filter_edge(
+			&mut samples[..need - 1],
+			20,
+			horizontal,
+			chroma,
+			edge
+		));
+		assert!(!api::filter_edge(&mut samples, usize::MAX, horizontal, chroma, edge));
+	}
+	assert!(!api::deblock(&mut samples[..399], 20, [1; 4], [40; 3], 0, 0, None));
+	assert_eq!(samples, before);
+	assert!(api::edge([0, 0, 4, 0], 40, 40).is_none());
+	assert!(api::edge([5; 4], 40, 40).is_none());
+	assert!(api::edge([4; 4], 52, 40).is_none());
+	assert!(api::edge([4; 4], 40, 52).is_none());
 }

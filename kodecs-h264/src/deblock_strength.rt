@@ -1,0 +1,144 @@
+//! Boundary strength (8.7.2.1). One raster bit per 4x4 block until the masks are
+//! transposed into edge order, one nibble per edge, vertical edges first.
+
+use std::simd::{num::*, prelude::*};
+
+type Vectors = [[i16; 2]; 16];
+type Pictures = [[u64; 4]; 2];
+
+#[inline(always)]
+fn row(v: &Vectors, i: usize) -> i16x8
+    requires { i ≤ 12 }
+{
+    i16x8::from_array([
+        v[i][0], v[i][1], v[i + 1][0], v[i + 1][1],
+        v[i + 2][0], v[i + 2][1], v[i + 3][0], v[i + 3][1],
+    ])
+}
+
+/// One bit for either component outside -3..=3. Saturate before comparing so that
+/// i16::MIN and i16::MAX still differ, in either order.
+#[inline(always)]
+fn mask(a: i16x8, b: i16x8, c: i16x8, d: i16x8) -> u16 {
+    let (x, y) = a.saturating_sub(b).deinterleave(c.saturating_sub(d));
+    let three = i16x8::splat(3);
+    let low = i16x8::splat(-3);
+    ((x.simd_max(y).simd_gt(three) | x.simd_min(y).simd_lt(low)).to_bitmask() & 255) as u16
+}
+
+#[inline(always)]
+fn shift(left: i16x8, own: i16x8) -> i16x8 {
+    left.shuffle(own, [6, 7, 8, 9, 10, 11, 12, 13])
+}
+
+/// The blocks whose vectors differ by at least four quarter samples across their left or top edge.
+#[inline(always)]
+fn far(left: &Vectors, top: &Vectors, p: &Vectors, q: &Vectors) -> [u16; 2] {
+    let (a, b, c, d) = (row(p, 0), row(p, 4), row(p, 8), row(p, 12));
+    let (x, y, z, w) = (row(q, 0), row(q, 4), row(q, 8), row(q, 12));
+    [
+        mask(shift(row(left, 0), a), x, shift(row(left, 4), b), y)
+            | mask(shift(row(left, 8), c), z, shift(row(left, 12), d), w) << 8,
+        mask(row(top, 12), x, a, y) | mask(b, z, c, w) << 8,
+    ]
+}
+
+#[inline(always)]
+fn differ(a: u64, b: u64, bits: u16) -> u16 {
+    if a != b { bits } else { 0 }
+}
+
+/// Compare list p across the edge with list l here. Each reference covers four
+/// raster positions. Inside an 8x8 block both sides have the same reference per list.
+#[inline(always)]
+fn apart(
+    mv: &[Vectors; 2], left: &[Vectors; 2], above: &[Vectors; 2],
+    refs: &Pictures, a: &Pictures, b: &Pictures, p: usize, l: usize,
+) -> [u16; 2]
+    requires { (p < 2) × (l < 2) }
+{
+    let (own, q) = (&refs[p], &refs[l]);
+    let inside = differ(own[0], q[0], 1) | differ(own[1], q[1], 4)
+        | differ(own[2], q[2], 256) | differ(own[3], q[3], 1024);
+    let v = differ(a[p][1], q[0], 0x0011) | differ(own[0], q[1], 0x0044)
+        | differ(a[p][3], q[2], 0x1100) | differ(own[2], q[3], 0x4400) | inside << 1 | inside << 5;
+    let h = differ(b[p][2], q[0], 0x0003) | differ(b[p][3], q[1], 0x000c)
+        | differ(own[0], q[2], 0x0300) | differ(own[1], q[3], 0x0c00) | inside << 4 | inside << 5;
+    let vectors = far(&left[p], &above[p], &mv[p], &mv[l]);
+    [v | vectors[0], h | vectors[1]]
+}
+
+#[inline(always)]
+fn alike(mv: &[Vectors; 2], other: &[Vectors; 2], refs: &Pictures, pictures: &Pictures) -> bool {
+    for l in 0..2usize {
+        if refs[l][0] != pictures[l][0] || mv[l][0] != other[l][0] { return false; }
+    }
+    true
+}
+
+/// In B slices either pairing of the lists may agree. An unused list has zero
+/// reference and vector, so this also handles single-list predictions.
+fn moved(
+    mv: &[Vectors; 2], left: &[Vectors; 2], above: &[Vectors; 2],
+    refs: &Pictures, a: &Pictures, b: &Pictures,
+) -> [u16; 2] {
+    let first = apart(mv, left, above, refs, a, b, 0, 0);
+    if refs[1] == [0; 4] && a[1] == [0; 4] && b[1] == [0; 4] { return first; }
+    let second = apart(mv, left, above, refs, a, b, 1, 1);
+    let (v, h) = (first[0] | second[0], first[1] | second[1]);
+    if v == 0 && h == 0 { return [0; 2]; }
+    let one = apart(mv, left, above, refs, a, b, 0, 1);
+    let two = apart(mv, left, above, refs, a, b, 1, 0);
+    [v & (one[0] | two[0]), h & (one[1] | two[1])]
+}
+
+#[inline(always)]
+fn edges(v: u16, h: u16) -> u32 {
+    let swap = (v ^ v >> 3) & 0x0a0a;
+    let v = v ^ swap ^ swap << 3;
+    let swap = (v ^ v >> 6) & 0x00cc;
+    (v ^ swap ^ swap << 6) as u32 | (h as u32) << 16
+}
+
+/// The first three words mark bS 1, 2 and 3 respectively. The last marks
+/// whole edges of bS 4 by the low bit of their nibble.
+#[inline]
+fn derive(
+    transform: bool, outer: [bool; 2], intra: [bool; 3], uniform: bool, coded: [u16; 3],
+    mv: &[Vectors; 2], left: &[Vectors; 2], above: &[Vectors; 2],
+    refs: &Pictures, a: &Pictures, b: &Pictures,
+) -> [u32; 4] {
+    let mut v = if transform { 0x4444u16 } else { 0xeeee };
+    let mut h = if transform { 0x0f00u16 } else { 0xfff0 };
+    if intra[0] {
+        return [0, 0, edges(v, h), outer[0] as u32 | (outer[1] as u32) << 16];
+    }
+    let strong = (outer[0] && intra[1]) as u32 | ((outer[1] && intra[2]) as u32) << 16;
+    if outer[0] && !intra[1] { v |= 0x1111; }
+    if outer[1] && !intra[2] { h |= 0x000f; }
+    let high_v = coded[0] | (coded[0] << 1) & 0xeeee | (coded[1] >> 3) & 0x1111;
+    let high_h = coded[0] | coded[0] << 4 | coded[2] >> 12;
+    let high = edges(v & high_v, h & high_h);
+    let settled = v & !high_v == 0 && h & !high_h == 0;
+    if settled || (uniform && alike(mv, left, refs, a) && alike(mv, above, refs, b)) {
+        return [0, high, 0, strong];
+    }
+    let low = moved(mv, left, above, refs, a, b);
+    [edges(low[0] & !high_v & v, low[1] & !high_h & h), high, 0, strong]
+}
+
+/// Accept slices at the generated boundary. The three indices select current, left
+/// and above from the same picture, so no motion arrays need to be copied.
+#[inline]
+pub fn strengths(
+    transform: bool, outer: [bool; 2], intra: [bool; 3], uniform: bool, coded: [u16; 3],
+    mv: &[[Vectors; 2]], refs: &[Pictures], indices: [usize; 3],
+) -> Option<[u32; 4]> {
+    let [q, a, b] = indices;
+    if q.max(a).max(b) >= mv.len().min(refs.len()) { return None; }
+    Some(derive(transform, outer, intra, uniform, coded, &mv[q], &mv[a], &mv[b], &refs[q], &refs[a], &refs[b]))
+}
+
+pub fn vector_masks(left: Vectors, top: Vectors, p: Vectors, q: Vectors) -> [u16; 2] {
+    far(&left, &top, &p, &q)
+}
