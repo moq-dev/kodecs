@@ -32,14 +32,15 @@ jobs:
             accept-flake-config = true
             max-jobs = auto
 
-      # Every crate .cargo/mutants.toml covers, at most 350 mutants a job to fit its timeout.
+      # Every crate .cargo/mutants.toml covers, at most 200 mutants a job: the slowest,
+      # kodecs-h264's, take about half a minute each on four CPUs.
       - name: Split mutants into shards
         id: plan
         run: |
           nix develop .#mutants --command cargo mutants --list --json > "$RUNNER_TEMP/mutants.json"
           matrix=$(jq -ce '
             group_by(.package)
-            | map((length / 350 | ceil) as $shards
+            | map((length / 200 | ceil) as $shards
               | {crate: .[0].package, shard: range($shards), shards: $shards})
             | if length == 0 then error("no mutants found") else {include: .} end
           ' "$RUNNER_TEMP/mutants.json")

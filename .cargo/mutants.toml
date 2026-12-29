@@ -57,3 +57,10 @@ additional_cargo_test_args = ["--tests"]
 
 # The Rattle crates' build scripts list their sources with `git ls-files`.
 copy_vcs = true
+
+# At the dev profile's opt-level 3, kodecs-h264 takes three minutes to rebuild on four CPUs for tests
+# that take seconds. This takes about half a minute, tests included.
+additional_cargo_args = [
+    "--config=profile.dev.package.kodecs-h264.opt-level=1",
+    "--config=profile.dev.package.kodecs-h264.codegen-units=256",
+]
