@@ -171,6 +171,11 @@ and the minimum number of `cabac_zero_word`s. Tests compare the emitted bins
 with a bit-at-a-time decoder and the streams across worker counts. The
 encoder still supplies the macroblock choices and initialization table.
 
+The syntax writer, picture order count and CAVLC emitter are Rattle too, with
+proofs of termination and safety, and of the bit count each write adds. Tests
+compare the translation with Rattle's interpreter, read back what they write, and
+check known vectors, bit-at-a-time writes and worker counts.
+
 The floating-point bit costs in `encode/bits.rs` and frame rate control in
 `encode/rate.rs` are tested Rust heuristics. The A.3.1 `MinCR` access-unit caps
 are a tested level-conformance boundary. `min_cr_caps` checks `au_bits` and

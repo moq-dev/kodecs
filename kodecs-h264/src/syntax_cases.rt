@@ -12,7 +12,11 @@ const MAX_BYTES: usize = 0x100_0000;
 
 /// FNV-1a.
 #[derive(Clone, Copy, Drop)]
-struct Fnv(u64);
+pub(crate) struct Fnv(u64);
+
+impl Fnv {
+    pub(crate) fn new() -> Fnv { Fnv(0xcbf2_9ce4_8422_2325) }
+}
 
 impl Hasher for Fnv {
     fn finish(&self) -> u64 {
@@ -28,7 +32,7 @@ impl Hasher for Fnv {
 
 /// A hash of all that an Annex B stream says.
 pub fn stream_cases(bytes: &[u8]) -> u64 {
-    let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut hash = Fnv::new();
     let mut parser = Parser::new(MAX_BYTES);
     let mut stream = bytes;
     'units: loop {

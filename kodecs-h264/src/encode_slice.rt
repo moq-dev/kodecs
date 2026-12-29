@@ -1,0 +1,69 @@
+//! Joining independently coded CAVLC rows (7.3.4 and 7.3.5).
+use crate::encode_cabac::{CabacKind, CabacMb, MAX_MB_BITS};
+use crate::encode_cavlc::{CavlcContext, CavlcTables, pcm, write};
+use crate::error::Error;
+use crate::write::BitWriter;
+
+#[derive(Drop)]
+pub struct RowBits {
+    lead: Option<u32>,
+    skipped: u32,
+    // A PCM block can only be aligned once all preceding rows have arrived.
+    raw: Vec<(BitWriter, [u8; 384])>,
+    bits: BitWriter,
+    scratch: BitWriter,
+}
+
+impl RowBits {
+    pub fn new() -> RowBits {
+        RowBits { lead: None, skipped: 0, raw: Vec::new(), bits: BitWriter::new(), scratch: BitWriter::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.lead = None;
+        self.skipped = 0;
+        self.raw.clear();
+        self.bits.clear();
+    }
+
+    /// A rejected proposal can only have changed scratch. The worker may now submit I_PCM.
+    pub fn push(&mut self, tables: CavlcTables<'_>, ctx: &CavlcContext, mb: CabacMb<'_>) -> Result<(), Error> {
+        if mb.kind == CabacKind::Skip {
+            self.skipped = self.skipped.checked_add(1).ok_or(Error::Range)?;
+            return Ok(());
+        }
+        if mb.kind != CabacKind::Pcm {
+            self.scratch.clear();
+            write(&mut self.scratch, tables, ctx, mb)?;
+            if self.scratch.len() > MAX_MB_BITS { return Err(Error::Range); }
+        }
+        if self.lead.is_none() { self.lead = Some(self.skipped); }
+        else if ctx.p { self.bits.ue(self.skipped)?; }
+        self.skipped = 0;
+        if mb.kind == CabacKind::Pcm {
+            let before = std::mem::replace(&mut self.bits, BitWriter::new());
+            self.raw.push((before, *mb.pcm));
+        } else {
+            self.bits.append(&self.scratch);
+        }
+        Ok(())
+    }
+
+    pub fn append(&self, p: bool, b: bool, skipped: u32, w: &mut BitWriter) -> Result<u32, Error> {
+        let Some(lead) = self.lead else {
+            return skipped.checked_add(self.skipped).ok_or(Error::Range);
+        };
+        if p { w.ue(skipped.checked_add(lead).ok_or(Error::Range)?)?; }
+        for pair in &self.raw {
+            w.append(&pair.0);
+            pcm(w, p, b, &pair.1)?;
+        }
+        w.append(&self.bits);
+        Ok(self.skipped)
+    }
+}
+
+pub fn finish_cavlc(mut w: BitWriter, skipped: u32) -> Result<Vec<u8>, Error> {
+    if skipped != 0 { w.ue(skipped)?; }
+    Ok(w.trailing())
+}

@@ -33,9 +33,7 @@ focused Wave 3 `[M]` quest that runs in parallel with
   `Arc<Picture>` pool management, `VecDeque` output queues,
   `Dpb<Arc<Picture>>` handle ownership, `Decoding<'_>` borrow-lifetime
   ergonomics, and the thin `check_gap`/`inferred_order` shell calls into
-  `syntax::PocTracker` (which
-  [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
-  backs with `poc.rt` without duplicating type-1/type-2 POC math) in the
+  `syntax::PocTracker` (backed by `poc.rt` without duplicating type-1/type-2 POC math) in the
   `#[forbid(unsafe_code)]` Rust shell. Keep the clean-room rule from
   `AGENTS.md` and fail unsupported streams loudly.
 - Preserve `decode/slice/inter.rs`'s `chroma_padded` helper while
@@ -65,5 +63,4 @@ focused Wave 3 `[M]` quest that runs in parallel with
 
 ## Related
 
-- [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md) - `decode/decoder.rs` calls `PocTracker` via its stable public API
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - parallel Wave 3 sibling

@@ -1,0 +1,229 @@
+//! CAVLC macroblock syntax (7.3.5) and residual blocks (9.2).
+use crate::encode_cabac::{CabacKind, CabacMb};
+use crate::error::Error;
+use crate::write::BitWriter;
+
+/// The decoder's Tables 9-4 to 9-10. Each u16 holds a code above its length.
+#[derive(Clone, Copy, Drop)]
+pub struct CavlcTables<'a> {
+    tokens: &'a [[u16; 68]; 5],
+    zeros: &'a [[u16; 16]; 16],
+    zeros_dc: &'a [[u16; 4]; 4],
+    runs: &'a [[u16; 15]; 8],
+    intra: &'a [u8; 48],
+    inter: &'a [u8; 48],
+}
+
+pub fn cavlc_tables<'a>(
+    tokens: &'a [[u16; 68]], zeros: &'a [[u16; 16]], zeros_dc: &'a [[u16; 4]],
+    runs: &'a [[u16; 15]], intra: &'a [u8], inter: &'a [u8],
+) -> Option<CavlcTables<'a>> {
+    Some(CavlcTables {
+        tokens: tokens.try_into().ok()?,
+        zeros: zeros.try_into().ok()?,
+        zeros_dc: zeros_dc.try_into().ok()?,
+        runs: runs.try_into().ok()?,
+        intra: intra.try_into().ok()?,
+        inter: inter.try_into().ok()?,
+    })
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct CavlcContext {
+    pub p: bool,
+    pub b: bool,
+    pub refs: u8,
+    pub left: [i8; 8],
+    pub top: [i8; 8],
+}
+
+fn vlc(w: &mut BitWriter, entry: u16) -> Result<(), Error> {
+    let len = (entry & 255) as u32;
+    if len == 0 { return Err(Error::Range); }
+    w.bits(len, (entry >> 8) as u32)
+}
+
+/// Write level_prefix and level_suffix (9.2.2.1), returning the next suffixLength.
+fn level(w: &mut BitWriter, value: i32, first: bool, length: u32) -> Result<u32, Error> {
+    let magnitude = value.unsigned_abs();
+    if magnitude == 0 || magnitude > 32768 || length > 6 { return Err(Error::Range); }
+    let mut code = if value > 0 { 2 * magnitude - 2 } else { 2 * magnitude - 1 };
+    if first { code = code.checked_sub(2).ok_or(Error::Range)?; }
+    let (prefix, size, suffix) = if length == 0 {
+        if code < 14 { (code, 0, 0) }
+        else if code < 30 { (14, 4, code - 14) }
+        else { (15, 12, code - 30) }
+    } else {
+        let escape = 15u32 << length;
+        if code < escape { (code >> length, length, code & ((1u32 << length) - 1)) }
+        else { (15, 12, code - escape) }
+    };
+    // Baseline limits the prefix to 15. bits() also checks the 12-bit escape.
+    if prefix > 15 { return Err(Error::Range); }
+    w.bits(prefix + 1, 1)?;
+    w.bits(size, suffix)?;
+    let next = length.max(1);
+    Ok(if magnitude > 3 << (next - 1) && next < 6 { next + 1 } else { next })
+}
+
+/// residual_block_cavlc. The slice holds just the 4, 15 or 16 coefficients in scan order.
+pub fn residual_block(w: &mut BitWriter, tables: CavlcTables<'_>, nc: i32, coeff: &[i32]) -> Result<u8, Error>
+    ensures { (n : _) → result ≡ Ok n → n ≤ 16 }
+{
+    let max = coeff.len();
+    if max != 4 && max != 15 && max != 16 { return Err(Error::Range); }
+    let mut total = 0usize;
+    let mut ones = 0usize;
+    let mut end = 0usize;
+    'scan: for i in 0..max {
+        let value = coeff[i];
+        if value != 0 {
+            end = i + 1;
+            total += 1;
+            ones = if value == 1 || value == -1 { ones.min(2) + 1 } else { 0 };
+        }
+    }
+    let class = match nc {
+        -1 => 4usize,
+        0 | 1 => 0,
+        2 | 3 => 1,
+        4..=7 => 2,
+        _ => 3,
+    };
+    vlc(w, tables.tokens[class][4 * total + ones])?;
+    if total == 0 { return Ok(0); }
+
+    let mut length = if total > 10 && ones < 3 { 1u32 } else { 0 };
+    let mut index = 0usize;
+    'levels: for n in 0..end {
+        let value = coeff[end - 1 - n];
+        if value == 0 { continue; }
+        if index < ones { w.bit(value < 0); }
+        else { length = level(w, value, index == ones && ones < 3, length)?; }
+        index += 1;
+    }
+
+    let mut left = end - total;
+    if total < max {
+        let entry = if max == 4 { tables.zeros_dc[total][left] } else { tables.zeros[total][left] };
+        vlc(w, entry)?;
+    }
+    // run_before follows all levels. The last run is inferred.
+    let mut last = end - 1;
+    'runs: for n in 1..end {
+        if left == 0 { break; }
+        let i = end - 1 - n;
+        if coeff[i] == 0 { continue; }
+        let run = last - i - 1;
+        if run > left { return Err(Error::Range); }
+        vlc(w, tables.runs[left.min(7)][run])?;
+        left -= run;
+        last = i;
+    }
+    Ok(total as u8)
+}
+
+fn nc(a: i8, b: i8) -> i32 {
+    if a >= 0 && b >= 0 { (a as i32 + b as i32 + 1) / 2 }
+    else { a.max(b).max(0) as i32 }
+}
+
+/// Predict nC from the progressively filled raster counts, ignoring proposed counts.
+fn residual(w: &mut BitWriter, tables: CavlcTables<'_>, ctx: &CavlcContext, mb: CabacMb<'_>) -> Result<(), Error> {
+    let intra16 = matches!(mb.kind, CabacKind::Intra16(_));
+    if mb.cbp == 0 && !intra16 { return Ok(()); }
+    w.se(mb.qp_delta)?;
+    let mut total = [0i8; 24];
+    if intra16 {
+        residual_block(w, tables, nc(ctx.left[0], ctx.top[0]), mb.dc)?;
+    }
+    for blk in 0..16usize {
+        if mb.cbp & (1 << (blk / 4)) == 0 { continue; }
+        let x = 2 * (blk / 4 % 2) + blk % 2;
+        let y = 2 * (blk / 8) + blk % 4 / 2;
+        let at = x + 4 * y;
+        let a = if x > 0 { total[at - 1] } else { ctx.left[y] };
+        let b = if y > 0 { total[at - 4] } else { ctx.top[x] };
+        let count = if intra16 { 15 } else { 16 };
+        total[at] = residual_block(w, tables, nc(a, b), &mb.luma[blk][..count])? as i8;
+    }
+    if mb.cbp >> 4 == 0 { return Ok(()); }
+    for c in 0..2 { residual_block(w, tables, -1, &mb.chroma_dc[c])?; }
+    if mb.cbp & 32 == 0 { return Ok(()); }
+    for c in 0..2usize {
+        for blk in 0..4usize {
+            let at = 16 + 4 * c + blk;
+            let a = if blk % 2 > 0 { total[at - 1] } else { ctx.left[4 + 2 * c + blk / 2] };
+            let b = if blk >= 2 { total[at - 2] } else { ctx.top[4 + 2 * c + blk % 2] };
+            total[at] = residual_block(w, tables, nc(a, b), &mb.chroma_ac[c][blk][..15])? as i8;
+        }
+    }
+    Ok(())
+}
+
+fn pattern(w: &mut BitWriter, table: &[u8; 48], cbp: u8) -> Result<(), Error> {
+    for i in 0..48 {
+        if table[i] == cbp { return w.ue(i as u32); }
+    }
+    Err(Error::Range)
+}
+
+fn offset(p: bool, b: bool) -> u32
+    ensures { result ≤ 23 }
+{
+    if b { 23 } else if p { 5 } else { 0 }
+}
+
+pub fn pcm(w: &mut BitWriter, p: bool, b: bool, samples: &[u8; 384]) -> Result<(), Error> {
+    w.ue(offset(p, b) + 25)?;
+    w.pad();
+    for &sample in samples { w.byte(sample); }
+    Ok(())
+}
+
+/// Intra macroblocks in any slice, or P partitions with a single active reference.
+pub fn write(w: &mut BitWriter, tables: CavlcTables<'_>, ctx: &CavlcContext, mb: CabacMb<'_>) -> Result<(), Error> {
+    match mb.kind {
+        CabacKind::NxN => {
+            w.ue(offset(ctx.p, ctx.b))?;
+            for &rem in mb.rem {
+                w.bit(rem < 0);
+                if rem >= 0 { w.bits(3, rem as u32)?; }
+            }
+            w.ue(mb.chroma_mode as u32)?;
+            pattern(w, tables.intra, mb.cbp)?;
+        }
+        CabacKind::Intra16(mode) => {
+            let ac = match mb.cbp & 15 {
+                0 => 0u32,
+                15 => 12,
+                _ => return Err(Error::Range),
+            };
+            if mode > 3 || mb.cbp >> 4 > 2 { return Err(Error::Range); }
+            w.ue(offset(ctx.p, ctx.b) + 1 + mode as u32 + 4 * (mb.cbp >> 4) as u32 + ac)?;
+            w.ue(mb.chroma_mode as u32)?;
+        }
+        CabacKind::Pcm => return pcm(w, ctx.p, ctx.b, mb.pcm),
+        _ => {
+            if !ctx.p || ctx.b || ctx.refs != 1 { return Err(Error::Unsupported); }
+            let (kind, parts) = match mb.kind {
+                CabacKind::Inter16 => (0, 1usize),
+                CabacKind::Wide => (1, 2),
+                CabacKind::Tall => (2, 2),
+                CabacKind::Inter8 => (3, 4),
+                _ => return Err(Error::Unsupported),
+            };
+            w.ue(kind)?;
+            if parts == 4 {
+                if *mb.sub != [0; 4] { return Err(Error::Unsupported); }
+                for _ in 0..4 { w.ue(0)?; }
+            }
+            for i in 0..parts {
+                w.se(mb.mvd[i][0][0])?;
+                w.se(mb.mvd[i][0][1])?;
+            }
+            pattern(w, tables.inter, mb.cbp)?;
+        }
+    }
+    residual(w, tables, ctx, mb)
+}

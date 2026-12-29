@@ -1,3 +1,3 @@
-//! Slice headers and reference-marking syntax backed by native Rattle.
+//! Slice headers backed by native Rattle.
 
-pub use crate::api::{Marking, Mmco, Modification, SliceHeader, SliceType, Weight, WeightTable};
+pub use crate::api::SliceHeader;

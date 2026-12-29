@@ -45,7 +45,7 @@ three parallel waves with disjoint Rust module ownership:
   - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
     (`decode/{cavlc,macroblock,cabac,picture,state,sei,unescape}.rs` — retires
     all remaining Verus proofs inside `kodecs-h264/src/`)
-  - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
+  - syntax writer and CAVLC
     (`syntax/{write,poc}.rs`, `encode/{cavlc,slice}.rs` — completes `syntax/`
     under `--no-default-features`)
 - **Wave 3 (final integration, parallel with each other)**:
@@ -111,7 +111,6 @@ Shared rules for every child:
 ## Related
 
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
-- [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
 - [retire-verus](/quest/m2/rattle-port/kodecs-h264/retire-verus.md)

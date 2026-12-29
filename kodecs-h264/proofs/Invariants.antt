@@ -272,6 +272,9 @@ parser-impl-Parser-next = record {
 abbrev pub syntax_cases-stream_cases {𝓁} : given.syntax_cases-stream_cases-given {𝓁, _}
 syntax_cases-stream_cases = record { units = λ now. ⊤; units-measure = λ now. length now.stream }
 
+abbrev pub write_cases-write_cases {𝓁} : given.write_cases-write_cases-given {𝓁, _}
+write_cases-write_cases = record { units = λ now. ⊤; units-measure = λ now. length now.stream }
+
 -- ---- Parameter sets
 
 abbrev pub vui-impl-Hrd-optional {𝓁} : given.vui-impl-Hrd-optional-given {𝓁, _}
@@ -344,4 +347,12 @@ encode_cabac-impl-Writer-code = record {
 abbrev pub encode_cabac-impl-Writer-append {𝓁} : given.encode_cabac-impl-Writer-append-given {𝓁, _}
 encode_cabac-impl-Writer-append = record {
   loop-start = λ now. (now.self.old.pending < 40) × (256 ≤ now.self.old.states.range) × (now.self.old.states.range < 512);
+}
+
+-- Scan positions bound TotalCoeff, including when the last levels are zero.
+abbrev pub encode_cavlc-residual_block {𝓁} : given.encode_cavlc-residual_block-given {𝓁, _}
+encode_cavlc-residual_block = record {
+  scan = λ now. (now.total ≤ now.end) × (now.end ≤ now.i) × (now.ones ≤ 3);
+  levels = λ now. now.index ≤ now.n;
+  runs = λ now. (now.end - now.n ≤ now.last) × (now.last < now.end);
 }

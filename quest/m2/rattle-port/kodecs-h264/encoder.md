@@ -35,8 +35,8 @@ Decided 2026-12-26 (maintainer, `/quest-plan`), split 2026-12-28
   search heuristics into `.rt`; deferring until after PR #801). Because
   the CABAC emitter in `encode_cabac.rt`
   (Wave 1),
-  [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
-  (Wave 2),
+  the syntax and CAVLC writers in `write.rt`, `encode_cavlc.rt`, and
+  `encode_slice.rt` (Wave 2),
   `intra.rt`, `deblock.rt` and `deblock_strength.rt`
   (Wave 1), and
   [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
@@ -107,7 +107,6 @@ Decided 2026-12-26 (maintainer, `/quest-plan`), split 2026-12-28
 ## Required
 
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
-- [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
 
 ## Related
 

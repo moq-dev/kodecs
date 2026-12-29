@@ -80,6 +80,5 @@ Wave 3.
 
 ## Related
 
-- [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md) - parallel Wave 2 sibling; shares CAVLC tables in `decode/tables.rs`
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - Wave 3 consumer
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - Wave 3 consumer of `Picture`, `Mbs`, `Mb`, and `Context`

@@ -1,0 +1,717 @@
+//! Annex B syntax emission (7.3.2.1.1, 7.3.2.2 and 7.3.3).
+
+use core::slice::copy_chunk_at;
+use crate::error::Error;
+
+use crate::level::{Level, Limits, Profile};
+use crate::nal::{escape, NaluHeader, NaluType};
+use crate::parser::{Parser, Unit};
+use crate::pps::Pps;
+use crate::scaling::Matrix;
+use crate::slice::{Marking, Mmco, Modification, SliceHeader, SliceType, Weight, WeightTable};
+use crate::sps::{Crop, PicOrderCnt, Sps};
+use crate::vui::{Hrd, Vui};
+
+/// The start code every written NAL unit begins with.
+const START_CODE: [u8; 4] = [0, 0, 0, 1];
+
+/// Accumulates an RBSP, most significant bit first.
+#[derive(Debug, Drop, Clone)]
+pub struct BitWriter {
+    /// The bits written, in whole words.
+    bytes: Vec<u8>,
+    /// The bits after them, lowest last, under any older ones.
+    word: u64,
+    /// How many bits that is, under 64.
+    used: u32,
+    ghost pending: { used < 64 },
+}
+
+impl BitWriter {
+    pub fn new() -> BitWriter { BitWriter { bytes: Vec::new(), word: 0, used: 0 } }
+
+    /// Writes the low `n` bits of `value`, under 64, and whose others are zero.
+    #[inline]
+    fn put(&mut self, n: u32, value: u64)
+        requires { n < 64 }
+        ensures { 8 * length self.new.bytes + self.new.used ≡ 8 * length self.old.bytes + self.old.used + n }
+    {
+        let free = 64 - self.used;
+        if n < free {
+            self.word = self.word << n | value;
+            self.used += n;
+        } else {
+            // `n` is under 64, so `free` is too.
+            let left = n - free;
+            self.bytes
+                .extend_from_slice(&(self.word << free | value >> left).to_be_bytes());
+            self.word = value;
+            self.used = left;
+        }
+    }
+
+    pub fn bit(&mut self, bit: bool) {
+        self.put(1, bit as u64);
+    }
+
+    /// Writes `u(n)`, refusing a value that needs more than `n` bits.
+    pub fn bits(&mut self, n: u32, value: u32) -> Result<(), Error> {
+        if n > 32 || (value as u64) >> n != 0 {
+            return Err(Error::Range);
+        }
+        self.put(n, value as u64);
+        Ok(())
+    }
+
+    /// Writes `ue(v)` (9.1), up to the largest value the reader takes.
+    pub fn ue(&mut self, value: u32) -> Result<(), Error> {
+        if value == 0xffff_ffff {
+            return Err(Error::Range);
+        }
+        // As many zeros as bits follow the leading one.
+        let code = value + 1;
+        self.put(63 - 2 * code.leading_zeros(), code as u64);
+        Ok(())
+    }
+
+    /// Writes `ue(v)` of `value - offset`, the `_minus1` and `_minus4` form.
+    fn ue_minus(&mut self, value: u32, offset: u32) -> Result<(), Error> {
+        self.ue(value.checked_sub(offset).ok_or(Error::Range)?)
+    }
+
+    /// Writes `se(v)` (9.1.1).
+    pub fn se(&mut self, value: i32) -> Result<(), Error> {
+        let magnitude = value.unsigned_abs();
+        if magnitude > 0x7fff_ffff { return Err(Error::Range); }
+        self.ue(if value > 0 { 2 * magnitude - 1 } else { 2 * magnitude })
+    }
+
+    /// The bits written.
+    pub fn len(&self) -> usize {
+        self.bytes.len().saturating_mul(8).saturating_add(self.used as usize)
+    }
+
+    /// Whether the next bit starts a byte.
+    pub fn byte_aligned(&self) -> bool {
+        self.used % 8 == 0
+    }
+
+    /// Appends every bit `other` holds.
+    pub fn append(&mut self, other: &BitWriter) {
+        if self.used == 0 {
+            self.bytes.extend_from_slice(&other.bytes);
+        } else {
+            for i in 0..other.bytes.len() / 4 {
+                let half = u32::from_be_bytes(copy_chunk_at(&other.bytes, 4 * i));
+                self.put(32, half as u64);
+            }
+        }
+        self.put(other.used, other.word & ((1u64 << other.used) - 1));
+    }
+
+    /// Writes 8 bits.
+    pub fn byte(&mut self, value: u8) {
+        self.put(8, value as u64);
+    }
+
+    /// Empties the writer.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.used = 0;
+    }
+
+    /// Writes zeros up to a whole byte, returning how many.
+    pub fn pad(&mut self) -> u8
+        ensures { result < 8 }
+    {
+        let zeros = (8 - self.used % 8) % 8;
+        self.put(zeros, 0);
+        zeros as u8
+    }
+
+    /// The whole bytes written, once [`byte_aligned`](Self::byte_aligned).
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        if self.used > 0 {
+            let word = (self.word << (64 - self.used)).to_be_bytes();
+            self.bytes.extend_from_slice(&word[..self.used as usize / 8]);
+        }
+        self.bytes
+    }
+
+    /// Writes `rbsp_trailing_bits()` (7.3.2.11).
+    pub fn trailing(mut self) -> Vec<u8> {
+        self.bit(true);
+        self.pad();
+        self.into_bytes()
+    }
+}
+
+/// Appends a start code, the NAL header byte, and the escaped RBSP.
+pub fn nal(header: NaluHeader, rbsp: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    let unit_type = header.type_.value();
+    if header.ref_idc > 3 || unit_type > 31 {
+        return Err(Error::Range);
+    }
+    out.extend_from_slice(&START_CODE);
+    out.push(header.ref_idc << 5 | unit_type);
+    escape(rbsp, out);
+    Ok(())
+}
+
+/// The header of a parameter set, which must be a reference (7.4.1).
+fn parameter_set(ref_idc: u8, type_: NaluType) -> Result<NaluHeader, Error> {
+    match ref_idc {
+        1..=3 => Ok(NaluHeader { ref_idc, type_ }),
+        _ => Err(Error::Range),
+    }
+}
+
+/// Emit each list explicitly, wrapping delta_scale into -128..=127 (7.3.2.1.1.1).
+fn lists(w: &mut BitWriter, values: &[u8], size: usize) -> Result<(), Error>
+    requires { 0 < size }
+{
+    let mut last = 8u8;
+    for i in 0..values.len() {
+        if i % size == 0 {
+            w.bit(true);
+            last = 8;
+        }
+        let value = values[i];
+        if value == 0 { return Err(Error::Range); }
+        let delta = value.wrapping_sub(last) as i32;
+        w.se(if delta >= 128 { delta - 256 } else { delta })?;
+        last = value;
+    }
+    Ok(())
+}
+
+fn scaling(w: &mut BitWriter, matrix: &Matrix, lists_8x8: bool) -> Result<(), Error> {
+    if matrix.lists_4x4.len() != 96 || (matrix.lists_8x8.len() != 128 && matrix.lists_8x8.len() != 384) {
+        return Err(Error::Range);
+    }
+    lists(w, &matrix.lists_4x4, 16)?;
+    if lists_8x8 { lists(w, &matrix.lists_8x8, 64)?; }
+    Ok(())
+}
+
+fn hrd(w: &mut BitWriter, hrd: &Hrd) -> Result<(), Error> {
+    if hrd.cpbs.len() as u64 > 0xffff_ffff { return Err(Error::Range); }
+    w.ue_minus(hrd.cpbs.len() as u32, 1)?;
+    w.bits(4, hrd.bit_rate_scale as u32)?;
+    w.bits(4, hrd.cpb_size_scale as u32)?;
+    for cpb in &hrd.cpbs {
+        w.ue(cpb.bit_rate_value_minus1)?;
+        w.ue(cpb.cpb_size_value_minus1)?;
+        w.bit(cpb.cbr);
+    }
+    w.bits(5, hrd.initial_cpb_removal_delay_length_minus1 as u32)?;
+    w.bits(5, hrd.cpb_removal_delay_length_minus1 as u32)?;
+    w.bits(5, hrd.dpb_output_delay_length_minus1 as u32)?;
+    w.bits(5, hrd.time_offset_length as u32)
+}
+
+fn vui(w: &mut BitWriter, vui: &Vui) -> Result<(), Error> {
+    w.bit(vui.aspect_ratio.is_some());
+    if let Some(a) = vui.aspect_ratio {
+        w.byte(a.idc);
+        if a.idc == 255 {
+            w.bits(16, a.sar_width as u32)?;
+            w.bits(16, a.sar_height as u32)?;
+        }
+    }
+    w.bit(vui.overscan_appropriate.is_some());
+    if let Some(o) = vui.overscan_appropriate { w.bit(o); }
+    w.bit(vui.video_signal.is_some());
+    if let Some(s) = vui.video_signal {
+        w.bits(3, s.video_format as u32)?;
+        w.bit(s.full_range);
+        w.bit(s.colour.is_some());
+        if let Some(c) = s.colour {
+            w.byte(c.primaries);
+            w.byte(c.transfer);
+            w.byte(c.matrix);
+        }
+    }
+    w.bit(vui.chroma_loc.is_some());
+    if let Some(loc) = vui.chroma_loc {
+        w.ue(loc[0] as u32)?;
+        w.ue(loc[1] as u32)?;
+    }
+    w.bit(vui.timing.is_some());
+    if let Some(t) = vui.timing {
+        w.bits(32, t.num_units_in_tick)?;
+        w.bits(32, t.time_scale)?;
+        w.bit(t.fixed_frame_rate);
+    }
+    w.bit(vui.nal_hrd.is_some());
+    if let Some(h) = &vui.nal_hrd { hrd(w, h)?; }
+    w.bit(vui.vcl_hrd.is_some());
+    if let Some(h) = &vui.vcl_hrd { hrd(w, h)?; }
+    if vui.nal_hrd.is_some() || vui.vcl_hrd.is_some() { w.bit(vui.low_delay_hrd); }
+    w.bit(vui.pic_struct_present);
+    w.bit(vui.restriction.is_some());
+    if let Some(r) = vui.restriction {
+        w.bit(r.motion_vectors_over_pic_boundaries);
+        w.ue(r.max_bytes_per_pic_denom as u32)?;
+        w.ue(r.max_bits_per_mb_denom as u32)?;
+        w.ue(r.log2_max_mv_length_horizontal as u32)?;
+        w.ue(r.log2_max_mv_length_vertical as u32)?;
+        w.ue(r.max_num_reorder_frames as u32)?;
+        w.ue(r.max_dec_frame_buffering as u32)?;
+    }
+    Ok(())
+}
+
+/// One crop offset in crop units of `unit` luma samples (7.4.2.1.1).
+fn crop_units(samples: u32, unit: u32) -> Result<u32, Error>
+    requires { 0 < unit }
+{
+    match samples % unit {
+        0 => Ok(samples / unit),
+        _ => Err(Error::Range),
+    }
+}
+
+fn sps_rbsp(sps: &Sps) -> Result<Vec<u8>, Error> {
+    let mut w = BitWriter::new();
+    w.bits(8, sps.profile.value() as u32)?;
+    w.bits(8, sps.constraint_flags as u32)?;
+    w.bits(8, sps.level.value() as u32)?;
+    w.ue(sps.id as u32)?;
+    // The syntax follows the value written, even from a hand-built `Unknown`.
+    if !matches!(Profile::new(sps.profile.value()), Profile::Baseline | Profile::Main | Profile::Extended | Profile::Unknown(_)) {
+        let chroma_444 = sps.chroma_format_idc == 3;
+        if sps.separate_colour_plane && !chroma_444 {
+            return Err(Error::Range);
+        }
+        w.ue(sps.chroma_format_idc as u32)?;
+        if chroma_444 {
+            w.bit(sps.separate_colour_plane);
+        }
+        w.ue_minus(sps.bit_depth_luma as u32, 8)?;
+        w.ue_minus(sps.bit_depth_chroma as u32, 8)?;
+        w.bit(sps.transform_bypass);
+        w.bit(sps.scaling.is_some());
+        if let Some(m) = &sps.scaling {
+            if m.lists_8x8.len() != (if chroma_444 { 384 } else { 128 }) { return Err(Error::Range); }
+            scaling(&mut w, m, true)?;
+        }
+    } else if sps.scaling.is_some()
+        || sps.chroma_format_idc != 1
+        || sps.separate_colour_plane
+        || sps.bit_depth_luma != 8
+        || sps.bit_depth_chroma != 8
+        || sps.transform_bypass
+    {
+        // The profile implies 8-bit 4:2:0 with flat scaling.
+        return Err(Error::Range);
+    }
+    w.ue_minus(sps.log2_max_frame_num as u32, 4)?;
+    match &sps.pic_order_cnt {
+        PicOrderCnt::Lsb { log2_max_lsb } => {
+            w.ue(0)?;
+            w.ue_minus((*log2_max_lsb) as u32, 4)?;
+        }
+        PicOrderCnt::Cycle {
+            delta_always_zero,
+            offset_for_non_ref_pic,
+            offset_for_top_to_bottom_field,
+            offset_for_ref_frame,
+        } => {
+            w.ue(1)?;
+            w.bit(*delta_always_zero);
+            w.se(*offset_for_non_ref_pic)?;
+            w.se(*offset_for_top_to_bottom_field)?;
+            if offset_for_ref_frame.len() as u64 > 0xffff_ffff { return Err(Error::Range); }
+            w.ue(offset_for_ref_frame.len() as u32)?;
+            for &offset in offset_for_ref_frame {
+                w.se(offset)?;
+            }
+        }
+        PicOrderCnt::Decode => w.ue(2)?,
+    }
+    w.ue(sps.max_num_ref_frames as u32)?;
+    w.bit(sps.gaps_in_frame_num_allowed);
+    w.ue_minus(sps.width_mbs, 1)?;
+    // Field-capable sequences count heights in macroblock pairs.
+    let map_unit_height = if sps.frame_mbs_only { 1 } else { 2 };
+    if sps.height_mbs % map_unit_height != 0 || (sps.frame_mbs_only && sps.mb_adaptive_frame_field) {
+        return Err(Error::Range);
+    }
+    w.ue_minus(sps.height_mbs / map_unit_height, 1)?;
+    w.bit(sps.frame_mbs_only);
+    if !sps.frame_mbs_only {
+        w.bit(sps.mb_adaptive_frame_field);
+    }
+    w.bit(sps.direct_8x8_inference);
+    // Crop units are one chroma sample wide and one map unit high (7.4.2.1.1).
+    let (unit_x, unit_y) = match sps.chroma_array_type() {
+        1 => (2, 2 * map_unit_height),
+        2 => (2, map_unit_height),
+        _ => (1, map_unit_height),
+    };
+    w.bit(sps.crop.is_some());
+    if let Some(c) = sps.crop {
+        w.ue(crop_units(c.left, unit_x)?)?;
+        w.ue(crop_units(c.right, unit_x)?)?;
+        w.ue(crop_units(c.top, unit_y)?)?;
+        w.ue(crop_units(c.bottom, unit_y)?)?;
+    }
+    w.bit(sps.vui.is_some());
+    if let Some(v) = &sps.vui { vui(&mut w, v)?; }
+    Ok(w.trailing())
+}
+
+impl Sps {
+    /// Appends this SPS as an Annex B NAL unit with a nonzero `nal_ref_idc`.
+    pub fn write(&self, ref_idc: u8, out: &mut Vec<u8>) -> Result<(), Error> {
+        nal(parameter_set(ref_idc, NaluType::Sps)?, &sps_rbsp(self)?, out)
+    }
+}
+
+fn pps_rbsp(pps: &Pps) -> Result<Vec<u8>, Error> {
+    let mut w = BitWriter::new();
+    w.ue(pps.id as u32)?;
+    w.ue(pps.sps_id as u32)?;
+    w.bit(pps.entropy_coding_mode);
+    w.bit(pps.bottom_field_pic_order_in_frame_present);
+    // num_slice_groups_minus1: one slice group.
+    w.ue(0)?;
+    w.ue_minus(pps.num_ref_idx_l0_default_active as u32, 1)?;
+    w.ue_minus(pps.num_ref_idx_l1_default_active as u32, 1)?;
+    w.bit(pps.weighted_pred);
+    w.bits(2, pps.weighted_bipred_idc as u32)?;
+    w.se(pps.pic_init_qp.checked_sub(26).ok_or(Error::Range)?)?;
+    w.se(pps.pic_init_qs.checked_sub(26).ok_or(Error::Range)?)?;
+    w.se(pps.chroma_qp_index_offset)?;
+    w.bit(pps.deblocking_filter_control_present);
+    w.bit(pps.constrained_intra_pred);
+    w.bit(pps.redundant_pic_cnt_present);
+    // The High profile tail, written only when it differs from what its absence implies.
+    if pps.transform_8x8_mode
+        || pps.scaling.is_some()
+        || pps.second_chroma_qp_index_offset != pps.chroma_qp_index_offset
+    {
+        w.bit(pps.transform_8x8_mode);
+        w.bit(pps.scaling.is_some());
+        if let Some(m) = &pps.scaling { scaling(&mut w, m, pps.transform_8x8_mode)?; }
+        w.se(pps.second_chroma_qp_index_offset)?;
+    }
+    Ok(w.trailing())
+}
+
+impl Pps {
+    /// Appends this PPS as an Annex B NAL unit with a nonzero `nal_ref_idc`.
+    pub fn write(&self, ref_idc: u8, out: &mut Vec<u8>) -> Result<(), Error> {
+        nal(parameter_set(ref_idc, NaluType::Pps)?, &pps_rbsp(self)?, out)
+    }
+}
+
+/// Writes one list's `ref_pic_list_modification_flag_lX` and its operations (7.3.3.1).
+fn modifications(w: &mut BitWriter, ops: Option<&Vec<Modification>>) -> Result<(), Error> {
+    w.bit(ops.is_some());
+    if let Some(ops) = ops {
+        for op in ops {
+            if op.idc > 2 {
+                return Err(Error::Range);
+            }
+            w.ue(op.idc as u32)?;
+            w.ue(op.value)?;
+        }
+        w.ue(3)?;
+    }
+    Ok(())
+}
+
+/// Writes one reference's weights, flagging each component only when it differs from the
+/// default it would be inferred as (7.4.3.2). Without `chroma`, the chroma weights must be
+/// their defaults, since the syntax has none.
+fn weight(w: &mut BitWriter, weight: &Weight, table: &WeightTable, chroma: bool) -> Result<(), Error>
+    requires { (table.now.luma_log2_denom ≤ 7) × (table.now.chroma_log2_denom ≤ 7) }
+{
+    let luma = weight.luma_weight != 1 << table.luma_log2_denom || weight.luma_offset != 0;
+    w.bit(luma);
+    if luma {
+        w.se(weight.luma_weight)?;
+        w.se(weight.luma_offset)?;
+    }
+    let chroma_default = 1 << table.chroma_log2_denom;
+    let explicit = weight.chroma_weight != [chroma_default; 2] || weight.chroma_offset != [0; 2];
+    match (chroma, explicit) {
+        (true, _) => w.bit(explicit),
+        (false, false) => {}
+        (false, true) => return Err(Error::Range),
+    }
+    if explicit {
+        for c in 0..2 {
+            w.se(weight.chroma_weight[c])?;
+            w.se(weight.chroma_offset[c])?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes `pred_weight_table()` (7.3.3.2): one weight per active reference of each list, with
+/// chroma weights when `chroma`.
+fn weight_table(w: &mut BitWriter, table: &WeightTable, header: &SliceHeader, chroma: bool) -> Result<(), Error> {
+    if table.luma_log2_denom > 7
+        || table.chroma_log2_denom > 7
+        || (!chroma && table.chroma_log2_denom != 0)
+        || table.l0.len() != header.num_ref_idx_l0_active as usize
+        || table.l1.len() != header.num_ref_idx_l1_active as usize
+    {
+        return Err(Error::Range);
+    }
+    w.ue(table.luma_log2_denom as u32)?;
+    if chroma {
+        w.ue(table.chroma_log2_denom as u32)?;
+    }
+    for entry in &table.l0 { weight(w, entry, table, chroma)?; }
+    for entry in &table.l1 {
+        weight(w, entry, table, chroma)?;
+    }
+    Ok(())
+}
+
+/// Writes `dec_ref_pic_marking()` (7.3.3.3).
+fn marking(w: &mut BitWriter, marking: &Marking, idr: bool) -> Result<(), Error> {
+    match (marking, idr) {
+        (Marking::Idr(no_output_of_prior_pics, long_term), true) => {
+            w.bit(*no_output_of_prior_pics);
+            w.bit(*long_term);
+        }
+        (Marking::Sliding, false) => w.bit(false),
+        (Marking::Adaptive(ops), false) => {
+            w.bit(true);
+            for op in ops {
+                match *op {
+                    Mmco::ForgetShort(difference) => {
+                        w.ue(1)?;
+                        w.ue(difference)?;
+                    }
+                    Mmco::ForgetLong(pic_num) => {
+                        w.ue(2)?;
+                        w.ue(pic_num)?;
+                    }
+                    Mmco::ShortToLong(difference, idx) => {
+                        w.ue(3)?;
+                        w.ue(difference)?;
+                        w.ue(idx)?;
+                    }
+                    Mmco::MaxLong(max) => {
+                        w.ue(4)?;
+                        w.ue(max)?;
+                    }
+                    Mmco::ForgetAll => w.ue(5)?,
+                    Mmco::CurrentToLong(idx) => {
+                        w.ue(6)?;
+                        w.ue(idx)?;
+                    }
+                }
+            }
+            w.ue(0)?;
+        }
+        _ => return Err(Error::Range),
+    }
+    Ok(())
+}
+
+fn slice_code(kind: SliceType) -> u8 {
+    match kind {
+        SliceType::P => 0,
+        SliceType::B => 1,
+        SliceType::I => 2,
+        SliceType::Sp => 3,
+        SliceType::Si => 4,
+    }
+}
+
+/// Writes a slice header's syntax, returning it unpadded.
+pub fn slice_bits(header: SliceHeader, nal: NaluHeader, sps: &Sps, pps: &Pps) -> Result<BitWriter, Error> {
+    let idr = match NaluType::new(nal.type_.value()) {
+        NaluType::Slice | NaluType::SliceDpa => false,
+        NaluType::SliceIdr => true,
+        _ => return Err(Error::Unsupported),
+    };
+    if header.pps_id != pps.id || pps.sps_id != sps.id || header.slice_type_raw % 5 != slice_code(header.slice_type) {
+        return Err(Error::Range);
+    }
+    let (p, b) = (header.slice_type.inter(), header.slice_type == SliceType::B);
+    let switching = matches!(header.slice_type, SliceType::Sp | SliceType::Si);
+    let mut w = BitWriter::new();
+    w.ue(header.first_mb_in_slice)?;
+    w.ue(header.slice_type_raw as u32)?;
+    w.ue(header.pps_id as u32)?;
+    match (sps.separate_colour_plane, header.colour_plane_id) {
+        (true, id) => w.bits(2, id as u32)?,
+        (false, 0) => {}
+        _ => return Err(Error::Range),
+    }
+    w.bits(sps.log2_max_frame_num as u32, header.frame_num)?;
+    match (sps.frame_mbs_only, header.field_pic, header.bottom_field) {
+        (true, false, false) => {}
+        (false, field, bottom) if field || !bottom => {
+            w.bit(field);
+            if field {
+                w.bit(bottom);
+            }
+        }
+        _ => return Err(Error::Range),
+    }
+    match (idr, header.idr_pic_id) {
+        (true, Some(id)) => w.ue(id)?,
+        (false, None) => {}
+        _ => return Err(Error::Range),
+    }
+    let bottom_present = pps.bottom_field_pic_order_in_frame_present && !header.field_pic;
+    match &sps.pic_order_cnt {
+        PicOrderCnt::Lsb { log2_max_lsb } => {
+            w.bits((*log2_max_lsb) as u32, header.pic_order_cnt_lsb)?;
+            if bottom_present {
+                w.se(header.delta_pic_order_cnt_bottom)?;
+            }
+        }
+        PicOrderCnt::Cycle {
+            delta_always_zero: false,
+            ..
+        } => {
+            w.se(header.delta_pic_order_cnt[0])?;
+            if bottom_present {
+                w.se(header.delta_pic_order_cnt[1])?;
+            }
+        }
+        PicOrderCnt::Cycle { .. } | PicOrderCnt::Decode => {}
+    }
+    if pps.redundant_pic_cnt_present {
+        w.ue(header.redundant_pic_cnt as u32)?;
+    }
+    if b {
+        w.bit(header.direct_spatial_mv_pred);
+    }
+    if p {
+        let l1_default = if b { pps.num_ref_idx_l1_default_active } else { 0 };
+        let differs = header.num_ref_idx_l0_active != pps.num_ref_idx_l0_default_active
+            || header.num_ref_idx_l1_active != l1_default;
+        w.bit(differs);
+        if differs {
+            w.ue_minus(header.num_ref_idx_l0_active as u32, 1)?;
+            if b {
+                w.ue_minus(header.num_ref_idx_l1_active as u32, 1)?;
+            }
+        }
+        modifications(&mut w, header.modification_l0.as_ref())?;
+    }
+    if b {
+        modifications(&mut w, header.modification_l1.as_ref())?;
+    }
+    let weighted = (pps.weighted_pred && matches!(header.slice_type, SliceType::P | SliceType::Sp))
+        || (pps.weighted_bipred_idc == 1 && header.slice_type == SliceType::B);
+    match (weighted, header.weights.as_ref()) {
+        (true, Some(table)) => weight_table(&mut w, table, &header, sps.chroma_array_type() != 0)?,
+        (false, None) => {}
+        _ => return Err(Error::Range),
+    }
+    match (nal.ref_idc, header.marking.as_ref()) {
+        (0, None) => {}
+        (1..=3, Some(m)) => marking(&mut w, m, idr)?,
+        _ => return Err(Error::Range),
+    }
+    if pps.entropy_coding_mode && p {
+        w.ue(header.cabac_init_idc as u32)?;
+    }
+    w.se(header.slice_qp.checked_sub(pps.pic_init_qp).ok_or(Error::Range)?)?;
+    match (header.slice_type, header.sp_for_switch) {
+        (SliceType::Sp, sp_for_switch) => w.bit(sp_for_switch),
+        (_, false) => {}
+        _ => return Err(Error::Range),
+    }
+    match (switching, header.slice_qs) {
+        (true, qs) => w.se(qs.checked_sub(pps.pic_init_qs).ok_or(Error::Range)?)?,
+        (false, 0) => {}
+        _ => return Err(Error::Range),
+    }
+    if pps.deblocking_filter_control_present {
+        w.ue(header.disable_deblocking_filter_idc as u32)?;
+        if header.disable_deblocking_filter_idc != 1 {
+            w.se(header.slice_alpha_c0_offset_div2)?;
+            w.se(header.slice_beta_offset_div2)?;
+        }
+    }
+    Ok(w)
+}
+
+/// Appends this header as the start of an Annex B NAL unit, zero padded to a whole byte,
+/// and returns the number of padding bits. Slice data starts at the first of those bits, or
+/// at the next byte when there are none. A header ending in zero bytes gets no trailing
+/// emulation prevention byte, since the slice data after it decides whether one is needed.
+/// In data partition A, `slice_id` comes first, at that same point.
+pub fn write_slice(slice: SliceHeader, header: NaluHeader, sps: &Sps, pps: &Pps, out: &mut Vec<u8>) -> Result<u8, Error> {
+    let mut w = slice_bits(slice, header, sps, pps)?;
+    let padding = w.pad();
+    let bytes = w.into_bytes();
+    nal(header, &bytes, out)?;
+    if matches!(bytes.as_slice(), [.., 0, 0]) && matches!(out.as_slice(), [.., 0, 0, 3]) {
+        out.pop();
+    }
+    Ok(padding)
+}
+
+/// Validate the builder's request against what a receiver will parse.
+pub fn build_sps(mut sps: Sps, width: u32, height: u32) -> Result<Sps, Error> {
+    sps.width_mbs = width.div_ceil(16);
+    sps.height_mbs = height.div_ceil(16);
+    let right = (16 - width % 16) % 16;
+    let bottom = (16 - height % 16) % 16;
+    sps.crop = if right != 0 || bottom != 0 { Some(Crop { left: 0, right, top: 0, bottom }) } else { None };
+    let raw = nal_bytes(0x67, &sps_rbsp(&sps)?);
+    let built = Sps::parse(&raw, raw.len())?;
+    let requested = Level::new(sps.level.value());
+    if Limits::new(sps.profile, sps.constraint_flags & 0x10 != 0, requested).is_ok()
+        && built.effective_level()?.order() > requested.order()
+    {
+        return Err(Error::Level);
+    }
+    Ok(built)
+}
+
+fn nal_bytes(header: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.push(header);
+    escape(rbsp, &mut bytes);
+    bytes
+}
+
+fn parameter_sets(parser: &mut Parser, sps: &Sps, pps: &Pps) -> Result<Pps, Error> {
+    let seq = nal_bytes(0x67, &sps_rbsp(sps)?);
+    let pic = nal_bytes(0x68, &pps_rbsp(pps)?);
+    parser.parse(&seq)?;
+    match parser.parse(&pic)? {
+        Unit::Pps { pps, .. } => Ok(pps),
+        _ => Err(Error::Unsupported),
+    }
+}
+
+pub fn build_pps(sps: &Sps, pps: &Pps) -> Result<Pps, Error> {
+    // The syntax parser's budget is deliberately finite and fits every target's
+    // usize. A builder never emits anywhere near four GiB of parameter sets.
+    parameter_sets(&mut Parser::new(4_294_967_295), sps, pps)
+}
+
+pub fn build_slice(mut header: SliceHeader, nal: NaluHeader, sps: &Sps, pps: &Pps) -> Result<SliceHeader, Error> {
+    if header.marking.is_none() && nal.ref_idc != 0 {
+        header.marking = Some(match nal.type_ {
+            NaluType::SliceIdr => Marking::Idr(false, false),
+            _ => Marking::Sliding,
+        });
+    }
+    let mut w = slice_bits(header, nal, sps, pps)?;
+    // One set bit stands in for the slice data the reader requires.
+    w.bit(true);
+    let mut parser = Parser::new(4_294_967_295);
+    parameter_sets(&mut parser, sps, pps)?;
+    let slice = nal_bytes(nal.ref_idc << 5 | nal.type_.value(), &w.trailing());
+    match parser.parse(&slice)? {
+        Unit::Slice { header, .. } => Ok(header),
+        _ => Err(Error::Unsupported),
+    }
+}

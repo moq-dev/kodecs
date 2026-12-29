@@ -18,6 +18,8 @@ fn generated_matches_interpreter() {
 			"motion_cases" => crate::api::motion_cases(&script),
 			"pixel_cases" => crate::api::pixel_cases(&script),
 			"stream_cases" => crate::api::stream_cases(&script),
+			"cavlc_cases" => crate::api::cavlc_cases(&script),
+			"write_cases" => crate::api::write_cases(&script),
 			"transform_cases" => crate::api::transform_cases(&script),
 			_ => panic!("unknown function in {line}"),
 		};

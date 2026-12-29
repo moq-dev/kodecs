@@ -2,9 +2,14 @@
 //! above are written. In CAVLC that is how many macroblocks they left skipped, and where in a byte
 //! it starts, and in CABAC the states of its contexts.
 
+#![forbid(unsafe_code)]
+
 use super::cabac::{Neighbour, Overflow, RowBins, States, Writer, zero_words};
-use super::{MAX_MB_BITS, cavlc};
-use crate::decode::macroblock::{Context, Kind, Mb};
+use super::cavlc;
+use crate::api;
+#[cfg(test)]
+use crate::decode::macroblock::Kind;
+use crate::decode::macroblock::{Context, Mb};
 use crate::syntax::Error;
 use crate::syntax::write::BitWriter;
 
@@ -91,12 +96,7 @@ impl Slice {
 	/// Ends the slice of a picture of `macroblocks`, returning its RBSP.
 	pub fn finish(self, macroblocks: usize) -> Result<Vec<u8>, Error> {
 		match self {
-			Self::Cavlc { mut w, skipped } => {
-				if skipped > 0 {
-					w.ue(skipped)?;
-				}
-				Ok(w.trailing())
-			}
+			Self::Cavlc { w, skipped } => api::finish_cavlc(w, skipped),
 			Self::Cabac(w) => {
 				let (mut rbsp, bins) = w.finish();
 				// Its NAL unit is at least a header byte longer, or more with emulation prevention, so this may
@@ -109,85 +109,35 @@ impl Slice {
 	}
 }
 
-/// A row of macroblocks in CAVLC.
-#[derive(Debug, Default)]
 pub struct RowBits {
-	/// The macroblocks skipped before the first coded one, once there is one.
-	lead: Option<u32>,
-	/// The macroblocks skipped since the last coded one.
-	skipped: u32,
-	/// Each `I_PCM` macroblock, whose samples align to the slice's bytes, after the bits before it.
-	pcm: Vec<(BitWriter, Mb)>,
-	/// The bits after the last of them.
-	bits: BitWriter,
-	/// The macroblock being written, until its bits are known to fit.
-	scratch: BitWriter,
+	inner: api::RowBits,
+}
+
+impl Default for RowBits {
+	fn default() -> Self {
+		Self {
+			inner: api::RowBits::new(),
+		}
+	}
+}
+
+impl std::fmt::Debug for RowBits {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("RowBits").finish_non_exhaustive()
+	}
 }
 
 impl RowBits {
-	/// Empties the row.
 	pub fn clear(&mut self) {
-		self.lead = None;
-		self.skipped = 0;
-		self.pcm.clear();
-		self.bits.clear();
+		self.inner.clear();
 	}
 
-	/// Writes the row's next macroblock, or fails with `Range`, adding nothing, on one that takes more than
-	/// [`MAX_MB_BITS`] or has a level CAVLC can't code.
 	fn write(&mut self, ctx: &Context, mb: &Mb) -> Result<(), Error> {
-		let mut scratch = std::mem::take(&mut self.scratch);
-		scratch.clear();
-		let result = match mb.kind {
-			Kind::Skip | Kind::Pcm => Ok(()),
-			_ => cavlc::write(&mut scratch, ctx, mb),
-		};
-		let result = result.and_then(|()| {
-			if scratch.len() > MAX_MB_BITS {
-				return Err(Error::Range);
-			}
-			self.push(ctx, mb, &scratch)
-		});
-		self.scratch = scratch;
-		result
+		cavlc::push_row(&mut self.inner, ctx, mb)
 	}
 
-	/// Adds the row's next macroblock, whose `macroblock_layer()` is `bits` unless it is skipped or
-	/// `I_PCM`.
-	pub fn push(&mut self, ctx: &Context, mb: &Mb, bits: &BitWriter) -> Result<(), Error> {
-		if mb.kind == Kind::Skip {
-			self.skipped += 1;
-			return Ok(());
-		}
-		let skipped = std::mem::take(&mut self.skipped);
-		if self.lead.is_none() {
-			self.lead = Some(skipped);
-		} else if ctx.p {
-			self.bits.ue(skipped)?;
-		}
-		if mb.kind == Kind::Pcm {
-			self.pcm.push((std::mem::take(&mut self.bits), mb.clone()));
-		} else {
-			self.bits.append(bits);
-		}
-		Ok(())
-	}
-
-	/// Appends the row to the slice in `w`, whose last `skipped` macroblocks are skipped.
 	pub fn append(&self, ctx: &Context, skipped: &mut u32, w: &mut BitWriter) -> Result<(), Error> {
-		let Some(lead) = self.lead else {
-			*skipped += self.skipped;
-			return Ok(());
-		};
-		if ctx.p {
-			w.ue(*skipped + lead)?;
-		}
-		*skipped = self.skipped;
-		for (bits, mb) in &self.pcm {
-			w.append(bits);
-			cavlc::write(w, ctx, mb)?;
-		}
-		w.append(&self.bits);
+		*skipped = self.inner.append(ctx.p, ctx.b, *skipped, w)?;
 		Ok(())
 	}
 }

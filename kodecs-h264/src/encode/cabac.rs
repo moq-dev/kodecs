@@ -42,7 +42,7 @@ impl States {
 	}
 }
 
-fn view(mb: &Mb) -> api::CabacMb<'_> {
+pub(super) fn view(mb: &Mb) -> api::CabacMb<'_> {
 	let kind = match mb.kind {
 		Kind::Skip => CabacKind::Skip,
 		Kind::Pcm => CabacKind::Pcm,

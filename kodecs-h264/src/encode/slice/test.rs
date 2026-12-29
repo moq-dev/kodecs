@@ -29,7 +29,6 @@ fn rows_join_as_one_slice() {
 			let mut row = RowBits::default();
 			for x in 0..width {
 				let mut mb = Mb::new();
-				let mut bits = BitWriter::default();
 				mb.kind = match rng.below(8) {
 					0..=4 if ctx.p => Kind::Skip,
 					5 | 6 if ctx.p => Kind::Inter16x16,
@@ -49,13 +48,14 @@ fn rows_join_as_one_slice() {
 							}
 							cavlc::write(&mut want, &ctx, &mb).unwrap();
 						} else {
+							let mut bits = BitWriter::default();
 							cavlc::write(&mut bits, &ctx, &mb).unwrap();
 							want.append(&bits);
 						}
 						run = 0;
 					}
 				}
-				row.push(&ctx, &mb, &bits).unwrap();
+				row.write(&ctx, &mb).unwrap();
 			}
 			row.append(&ctx, &mut skipped, &mut got).unwrap();
 		}

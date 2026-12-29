@@ -9,6 +9,8 @@ pub mod deblock;
 pub mod deblock_strength;
 pub mod dpb;
 pub mod encode_cabac;
+pub mod encode_cavlc;
+pub mod encode_slice;
 pub mod engine;
 pub mod engine_cases;
 pub mod intra;
@@ -25,12 +27,15 @@ pub mod error;
 pub mod level;
 pub mod nal;
 pub mod parser;
+pub mod poc;
 pub mod pps;
 pub mod scaling;
 pub mod slice;
 pub mod sps;
 pub mod vui;
+pub mod write;
 pub mod syntax_cases;
+pub mod write_cases;
 
 // Transform and quantization kernels, including scalar differential twins.
 mod transform_blocks;
@@ -437,8 +442,12 @@ pub fn scalar_quant4x4(coefficients: &Coefficients, qp: Qp, skip_dc: bool) -> Le
 fn main() -> u8 {
     let input = &[1, 2, 3, 4, 5, 6, 7, 8, 9];
     let syntax = syntax_cases::stream_cases(&[0, 0, 1, 0x67, 66, 0, 10]);
+    let written = write_cases::write_cases(&[0, 0, 1, 0x67, 66, 0, 10]);
+    let cavlc = write_cases::cavlc_cases(&[1, 2, 3, 4, 5, 6, 7, 8]);
     let transform = transform_cases::transform_cases(&[1, 2, 3, 4, 5, 6, 7, 8]);
     (motion_cases::motion_cases(input) == engine_cases::engine_cases(input)
         && syntax != 0
+        && written != 0
+        && cavlc != 0
         && transform != 0) as u8
 }

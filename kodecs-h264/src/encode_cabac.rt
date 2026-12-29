@@ -12,7 +12,7 @@ const BYPASS: u16 = 0x8000;
 // 32 bins cost another three bytes of cabac_zero_word (7.4.2.10).
 const PCM_BITS: usize = 3072 + 24;
 const PCM_BINS: usize = 96 + PCM_BITS * 32 / 24;
-const MAX_MB_BITS: usize = 128 + 3072;
+pub(crate) const MAX_MB_BITS: usize = 128 + 3072;
 
 /// The bytes of Tables 9-44 and 9-45 shared with the decoder.
 #[inline(always)]
@@ -127,19 +127,19 @@ pub enum CabacKind {
 /// Borrow the worker's coefficient and sample arrays in place.
 #[derive(Clone, Copy, Drop)]
 pub struct CabacMb<'a> {
-    kind: CabacKind,
-    sub: &'a [u8; 4],
-    rem: &'a [i8; 16],
-    chroma_mode: u8,
-    mvd: &'a [[[i32; 2]; 4]; 4],
-    cbp: u8,
-    qp_delta: i32,
-    dc: &'a [i32; 16],
-    luma: &'a [[i32; 16]; 16],
-    chroma_dc: &'a [[i32; 4]; 2],
-    chroma_ac: &'a [[[i32; 16]; 4]; 2],
-    total: &'a [u8; 24],
-    pcm: &'a [u8; 384],
+    pub(crate) kind: CabacKind,
+    pub(crate) sub: &'a [u8; 4],
+    pub(crate) rem: &'a [i8; 16],
+    pub(crate) chroma_mode: u8,
+    pub(crate) mvd: &'a [[[i32; 2]; 4]; 4],
+    pub(crate) cbp: u8,
+    pub(crate) qp_delta: i32,
+    pub(crate) dc: &'a [i32; 16],
+    pub(crate) luma: &'a [[i32; 16]; 16],
+    pub(crate) chroma_dc: &'a [[i32; 4]; 2],
+    pub(crate) chroma_ac: &'a [[[i32; 16]; 4]; 2],
+    pub(crate) total: &'a [u8; 24],
+    pub(crate) pcm: &'a [u8; 384],
 }
 
 /// Validate the borrowed shapes once at the generated Rust boundary.

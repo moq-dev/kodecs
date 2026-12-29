@@ -1,6 +1,6 @@
 use super::*;
 use crate::decode::cavlc;
-use crate::decode::macroblock::parse;
+use crate::decode::macroblock::{Kind, parse, raster};
 use crate::rng::Rng;
 use crate::syntax::BitReader;
 
