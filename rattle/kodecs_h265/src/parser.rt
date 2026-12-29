@@ -74,8 +74,7 @@ fn read_pps(r: &mut BitReader<'_>, sps: &CheckedSps) -> Result<CheckedPps, Parse
 /// A damaged slice body need not prevent reading the PPS id.
 pub fn slice_pps_id(nalu: &Nalu<'_>) -> Result<u8, ParseError> {
     let whole = nalu.payload();
-    let (payload, _) = unescape(&whole[..whole.len().min(PREFIX)]);
-    let mut ahead = BitReader::new(&payload)?;
+    let mut ahead = BitReader::ebsp(&whole[..whole.len().min(PREFIX)])?;
     ahead.skip(if nalu.is_irap() { 2 } else { 1 })?;
     Ok(ahead.upto8(63)?)
 }
@@ -87,11 +86,9 @@ pub fn parse_slice(nalu: &Nalu<'_>, sps: &CheckedSps, pps: &CheckedPps) -> Resul
     let whole = nalu.payload();
     let most = whole.len().min(MAX_BYTES);
     let mut limit = most.min(PREFIX);
-    let (mut payload, mut valid) = unescape(&whole[..limit]);
-    // What a prefix unescapes to starts what the whole does, so only the end of a cut one can be wrong.
     'prefix: loop {
-        let mut r = BitReader::new(&payload)?;
-        let cut = valid && limit < whole.len();
+        let mut r = BitReader::ebsp(&whole[..limit])?;
+        let cut = r.valid() && limit < whole.len();
         match SliceHeader::read(&mut r, nalu, id, &sps.sps, &pps.pps) {
             Ok(header) => {
                 if r.has_more() || cut && nal::data_follows(whole, limit, !r.has_bits()) {
@@ -106,7 +103,6 @@ pub fn parse_slice(nalu: &Nalu<'_>, sps: &CheckedSps, pps: &CheckedPps) -> Resul
             return Err(ParseError::Budget);
         }
         limit = (2 * limit).min(most);
-        (payload, valid) = unescape(&whole[..limit]);
     }
 }
 

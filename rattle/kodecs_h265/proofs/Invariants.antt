@@ -7,6 +7,7 @@ use Rattle.kodecs_h265.crate.given as given
 from Rattle.kodecs_h265.specs use Below, HrdsWithin, LayersWithin, SetsWithin, Upto15
 from Rattle.rbsp.specs use Reads, left
 from RattleGenerated.Prelude use ⊤, length, min, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ◌^◌
+from native.List use take
 
 -- ---- NAL units
 
@@ -86,14 +87,14 @@ cases-stream_cases = record { units = λ now. ⊤; units-measure = λ now. lengt
 
 abbrev pub parser-parse_slice {𝓁} : given.parser-parse_slice-given {𝓁, _}
 parser-parse_slice = record {
-  prefix = λ now. (now.limit ≤ now.most) × (min now.most 256 ≤ now.limit) × (length now.payload ≤ now.limit);
+  prefix = λ now. (now.limit ≤ now.most) × (min now.most 256 ≤ now.limit) × (now.most ≤ length now.whole.now);
   prefix-measure = λ now. now.most - now.limit;
 }
 
 
 abbrev pub slice-impl-Order-read {𝓁} : given.slice-impl-Order-read-given {𝓁, _}
 slice-impl-Order-read = record {
-  entries = λ now. Reads now.r.old × (length now.entries ≡ now.i) × Below now.pictures now.entries
+  entries = λ now. Reads now.r.old × (length now.entries ≡ 15) × (now.i ≤ now.active) × Below now.pictures (take now.i now.entries)
 }
 
 abbrev pub slice-read_entry_points {𝓁} : given.slice-read_entry_points-given {𝓁, _}

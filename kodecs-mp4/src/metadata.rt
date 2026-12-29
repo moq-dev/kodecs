@@ -1,6 +1,7 @@
 //! Movie, track and fragment fields. Only fixed paths of the grammar are followed.
 //! In particular neither a track reference nor an unknown box causes descent.
 
+use core::slice::words::find_byte;
 use crate::wire::{Fault, Reader, required, unique};
 use crate::entry::{STSD, descriptions};
 
@@ -129,9 +130,7 @@ pub fn write_timing(kind: u32, value: u32, duration: Option<u64>, code: &[u8], l
 }
 
 pub fn check_text(data: &[u8]) -> Result<(), Fault> {
-    for b in data {
-        if *b == 0 { return Err(Fault::Invalid(HDLR)); }
-    }
+    if find_byte(0, data).is_some() { return Err(Fault::Invalid(HDLR)); }
     Ok(())
 }
 

@@ -15,8 +15,17 @@ pub struct BitReader<'a> {
     position: u32,
     /// Where the bits end that can be read.
     end: u32,
+    /// Whether `data` is an EBSP whose emulation-prevention bytes are skipped.
+    escaped: bool,
+    /// Whether the EBSP ended without a forbidden escape sequence.
+    valid: bool,
+    /// Physical byte containing the current logical byte.
+    physical: u32,
+    /// Number of logical zero bytes immediately before `physical`.
+    zeros: u8,
     ghost short: { length data.now ≤ 0x10000000 },
     ghost inside: { (position ≤ end) × (end ≤ 8 * length data.now) },
+    ghost cursor: { (physical ≤ length data.now) × (zeros ≤ 2) },
 }
 
 impl<'a> BitReader<'a> {
@@ -25,7 +34,54 @@ impl<'a> BitReader<'a> {
         if data.len() > MAX_BYTES {
             return Err(Error::Budget);
         }
-        Ok(BitReader { data, position: 0, end: 8 * data.len() as u32 })
+        Ok(BitReader {
+            data,
+            position: 0,
+            end: 8 * data.len() as u32,
+            escaped: false,
+            valid: true,
+            physical: 0,
+            zeros: 0,
+        })
+    }
+
+    /// The bits of an escaped NAL payload, without materializing its RBSP.
+    pub fn ebsp(data: &'a [u8]) -> Result<BitReader<'a>, Error> {
+        if data.len() > MAX_BYTES { return Err(Error::Budget); }
+        let mut logical: usize = 0;
+        let mut at: usize = 0;
+        let mut zeros: u8 = 0;
+        let mut valid = true;
+        'bytes: while at < data.len() {
+            let byte = data[at];
+            if zeros == 2 {
+                if byte == 3 {
+                    if at + 1 < data.len() && data[at + 1] > 3 {
+                        valid = false;
+                        break;
+                    }
+                    at += 1;
+                    zeros = 0;
+                    continue;
+                }
+                if byte <= 3 {
+                    valid = false;
+                    break;
+                }
+            }
+            logical += 1;
+            zeros = if byte == 0 { if zeros < 2 { zeros + 1 } else { 2 } } else { 0 };
+            at += 1;
+        }
+        Ok(BitReader {
+            data,
+            position: 0,
+            end: 8 * logical as u32,
+            escaped: true,
+            valid,
+            physical: 0,
+            zeros: 0,
+        })
     }
 
     /// The bits before the last one that is set, which ends a unit. Only zeros come after it.
@@ -34,7 +90,7 @@ impl<'a> BitReader<'a> {
             return Err(Error::Budget);
         }
         let Some(end) = stop_bit(data) else { return Err(Error::NoStopBit) };
-        Ok(BitReader { data, position: 0, end })
+        Ok(BitReader { data, position: 0, end, escaped: false, valid: true, physical: 0, zeros: 0 })
     }
 
     /// How many bits were read.
@@ -58,9 +114,16 @@ impl<'a> BitReader<'a> {
         self.position < self.end
     }
 
+    /// Whether an escaped reader reached the end without a forbidden sequence.
+    #[inline]
+    pub fn valid(&self) -> bool {
+        self.valid
+    }
+
     /// The bytes that have a bit which was read.
     pub fn read_bytes(&self) -> &'a [u8] {
-        self.data.split_at((self.position / 8 + if self.position % 8 == 0 { 0 } else { 1 }) as usize).0
+        let bytes = (self.position / 8 + if self.position % 8 == 0 { 0 } else { 1 }) as usize;
+        self.data.split_at(if self.escaped { self.physical_at(bytes) } else { bytes }).0
     }
 
     #[inline]
@@ -73,7 +136,7 @@ impl<'a> BitReader<'a> {
         if count > self.left() {
             return Err(Error::Eof);
         }
-        self.position += count;
+        self.advance(count);
         Ok(())
     }
 
@@ -85,9 +148,9 @@ impl<'a> BitReader<'a> {
         if self.left() == 0 {
             return Err(Error::Eof);
         }
-        let byte = self.data[(self.position / 8) as usize];
+        let byte = self.current_byte();
         let shift = 7 - self.position % 8;
-        self.position += 1;
+        self.advance(1);
         Ok(byte >> shift & 1 == 1)
     }
 
@@ -95,6 +158,28 @@ impl<'a> BitReader<'a> {
     #[inline]
     fn ahead(&self) -> u64 {
         let at = (self.position / 8) as usize;
+        if self.escaped {
+            let mut word = 0u64;
+            let end = (self.end / 8 + if self.end % 8 == 0 { 0 } else { 1 }) as usize;
+            let mut logical = at;
+            let mut physical = self.physical as usize;
+            let mut zeros = self.zeros;
+            let mut i: usize = 0;
+            while i < 8 {
+                let byte = if logical < end && physical < self.data.len() { self.data[physical] } else { 0 };
+                if logical < end && zeros == 2 && byte == 3 {
+                    physical += 1;
+                    zeros = 0;
+                    continue;
+                }
+                word = word << 8 | byte as u64;
+                zeros = if byte == 0 { if zeros < 2 { zeros + 1 } else { 2 } } else { 0 };
+                if physical < self.data.len() { physical += 1; }
+                logical = logical.saturating_add(1);
+                i += 1;
+            }
+            return word << (self.position % 8);
+        }
         let word = if self.data.len() - at >= 8 { u64::from_be_bytes(copy_chunk_at(self.data, at)) } else { last_word(self.data, at) };
         word << (self.position % 8)
     }
@@ -104,6 +189,7 @@ impl<'a> BitReader<'a> {
     pub fn peek16(&self) -> u32
         ensures { result < 0x10000 }
     {
+        if self.escaped { return (self.ahead() >> 48) as u32; }
         if self.left() >= 32 {
             let word = u32::from_be_bytes(copy_chunk_at(self.data, (self.position / 8) as usize));
             return word << (self.position % 8) >> 16;
@@ -131,7 +217,7 @@ impl<'a> BitReader<'a> {
             return Err(Error::Eof);
         }
         let ahead = self.ahead();
-        self.position += count;
+        self.advance(count);
         // In two steps, as `count` may be 0.
         Ok((ahead / 2 >> (63 - count)) as u32)
     }
@@ -160,7 +246,7 @@ impl<'a> BitReader<'a> {
         let ahead = self.ahead();
         let zeros = ahead.leading_zeros();
         if zeros <= 28 && 2 * zeros + 1 <= self.left() {
-            self.position += 2 * zeros + 1;
+            self.advance(2 * zeros + 1);
             return Ok((ahead >> (63 - 2 * zeros)) as u32 - 1);
         }
         self.long_code()
@@ -266,12 +352,100 @@ impl<'a> BitReader<'a> {
                 Err(_) => return false,
             }
         }
-        !is_zero(ahead.unread())
+        if ahead.escaped { !ahead.all_zero_from((ahead.position / 8) as usize) } else { !is_zero(ahead.unread()) }
     }
 
     /// From the next bit's byte on.
     fn unread(&self) -> &'a [u8] {
-        self.data.split_at((self.position / 8) as usize).1
+        self.data.split_at(if self.escaped { self.physical as usize } else { (self.position / 8) as usize }).1
+    }
+
+    /// The current logical byte, or zero in the padded tail.
+    #[inline]
+    fn current_byte(&self) -> u8 {
+        if self.escaped && self.zeros == 2 && self.data.get(self.physical as usize) == Some(&3) {
+            return self.data.get(self.physical as usize + 1).copied().unwrap_or(0);
+        }
+        self.data
+            .get(if self.escaped { self.physical as usize } else { (self.position / 8) as usize })
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Advance the logical position and its physical EBSP cursor.
+    fn advance(&mut self, count: u32)
+        requires { count ≤ self.old.end - self.old.position }
+        ensures same { (self.new.data ≡ self.old.data) × (self.new.end ≡ self.old.end) }
+        ensures { self.new.position ≡ self.old.position + count }
+    {
+        let old = (self.position / 8) as usize;
+        self.position += count;
+        if !self.escaped { return; }
+        let target = (self.position / 8) as usize;
+        let mut logical = old;
+        let mut physical = self.physical as usize;
+        let mut zeros = self.zeros;
+        while logical < target && physical < self.data.len() {
+            let byte = self.data[physical];
+            if zeros == 2 && byte == 3 {
+                physical += 1;
+                zeros = 0;
+                continue;
+            }
+            zeros = if byte == 0 { if zeros < 2 { zeros + 1 } else { 2 } } else { 0 };
+            physical += 1;
+            logical += 1;
+        }
+        self.physical = physical as u32;
+        self.zeros = zeros;
+    }
+
+    /// The physical position after `count` logical bytes.
+    fn physical_at(&self, count: usize) -> usize
+        ensures { result ≤ length self.now.data.now }
+    {
+        if !self.escaped { return count.min(self.data.len()); }
+        let current = (self.position / 8) as usize;
+        // `read_bytes` asks for the current logical prefix or one byte past it.
+        // The cursor already names the physical start of that current byte.
+        if count <= current { return (self.physical as usize).min(self.data.len()); }
+        let mut logical = current;
+        let mut physical = self.physical as usize;
+        let mut zeros = self.zeros;
+        while physical < self.data.len() && logical < count {
+            let byte = self.data[physical];
+            if zeros == 2 && byte == 3 {
+                physical += 1;
+                zeros = 0;
+                continue;
+            }
+            logical += 1;
+            zeros = if byte == 0 { if zeros < 2 { zeros + 1 } else { 2 } } else { 0 };
+            physical += 1;
+        }
+        physical
+    }
+
+    fn all_zero_from(&self, at: usize) -> bool {
+        let mut i = (self.position / 8) as usize;
+        if at > i { return false; }
+        let mut physical = self.physical as usize;
+        let mut zeros = self.zeros;
+        let end = (self.end / 8 + if self.end % 8 == 0 { 0 } else { 1 }) as usize;
+        while i < end {
+            if physical >= self.data.len() { break; }
+            let byte = self.data[physical];
+            if zeros == 2 && byte == 3 {
+                physical += 1;
+                zeros = 0;
+                continue;
+            }
+            if byte != 0 { return false; }
+            zeros = if zeros < 2 { zeros + 1 } else { 2 };
+            physical += 1;
+            i += 1;
+        }
+        true
     }
 
     /// Reads the bits that end a unit: one that is set, and then only zeros.
@@ -286,7 +460,7 @@ impl<'a> BitReader<'a> {
                 zeros = false;
             }
         }
-        if zeros && is_zero(rest.unread()) { Ok(()) } else { Err(Error::Trailing) }
+        if zeros && (if rest.escaped { rest.all_zero_from((rest.position / 8) as usize) } else { is_zero(rest.unread()) }) { Ok(()) } else { Err(Error::Trailing) }
     }
 
     /// As [`BitReader::finish`], after data that nobody can read yet. So the last bit that is set ends the unit.
@@ -328,13 +502,10 @@ fn stop_bit(data: &[u8]) -> Option<u32>
 
 /// Where the last bit is that is set, from the most significant one.
 fn last_bit(byte: u8) -> u32
-    ensures { result ≤ 7 }
+    requires { ¬ (byte ≡ 0) }
+    ensures { (result ≤ 7) × (byte / 2 ^ (7 - result) % 2 ≡ 1) }
 {
-    let mut at = 7;
-    'bits: while at > 0 && byte >> (7 - at) & 1 == 0 {
-        at -= 1;
-    }
-    at
+    7 - byte.trailing_zeros()
 }
 
 fn is_zero(bytes: &[u8]) -> bool {
@@ -350,11 +521,5 @@ fn is_zero(bytes: &[u8]) -> bool {
 pub fn ceil_log2(count: u32) -> u32
     ensures { result ≤ 32 }
 {
-    let mut bits = 0;
-    let mut power: u64 = 1;
-    'bits: while bits < 32 && power < count as u64 {
-        power *= 2;
-        bits += 1;
-    }
-    bits
+    32 - count.saturating_sub(1).leading_zeros()
 }

@@ -142,4 +142,7 @@ abbrev pub server-ascii {𝓁} : server-ascii-given {𝓁, _}
 server-ascii = record { letters = λ _. ⊤; letters-measure = λ now. length now.name - now.i }
 
 abbrev pub client-contains {𝓁} : client-contains-given {𝓁, _}
-client-contains = record { search = λ _. ⊤; search-measure = λ now. length now.code - now.i }
+client-contains = record {
+  loop-first = λ now. now.from ≤ length now.code.now;
+  loop-first-measure = λ now. length now.code - now.from;
+}

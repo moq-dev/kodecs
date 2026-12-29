@@ -1,6 +1,7 @@
 //! The client has one outstanding transaction, then one active stream.
 use crate::amf0::{Amf0Error, Value, Values, Properties};
 use crate::capabilities::exact_u32;
+use core::slice::words::find_byte;
 
 #[derive(Clone, Copy, Drop)]
 enum Phase { Handshake, Connecting, Creating, Requesting, Active, Complete }
@@ -23,11 +24,15 @@ pub enum ClientAction<'a> {
 }
 
 fn contains(code: &[u8], word: &[u8]) -> bool {
-    let mut i = 0;
-    'search: while i < code.len() {
-        if word.len() > code.len() - i { break; }
+    let Some(&first) = word.first() else { return true };
+    let mut from = 0;
+    while let Some(found) = find_byte(first, &code[from..]) {
+        let Some(i) = from.checked_add(found) else { return false };
+        if i > code.len() { return false; }
+        if word.len() > code.len() - i { return false; }
         if &code[i..i + word.len()] == word { return true; }
-        i += 1;
+        let Some(next) = i.checked_add(1) else { return false };
+        from = next;
     }
     false
 }

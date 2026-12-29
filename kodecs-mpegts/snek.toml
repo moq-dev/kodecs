@@ -89,6 +89,7 @@ exports = [
   "kodecs_mpegts::video::impl-Pictures::end",
   "kodecs_mpegts::video::impl-Pictures::consume",
   "kodecs_mpegts::video::impl-Pictures::take",
+  "kodecs_mpegts::video::find_start_code",
   "kodecs_mpegts::demux::impl-Input::new",
   "kodecs_mpegts::demux::impl-Input::end",
   "kodecs_mpegts::demux::impl-Input::cursor",

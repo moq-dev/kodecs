@@ -1,4 +1,5 @@
 //! The bytes that keep start codes out of a unit.
+use core::slice::words::find_byte;
 
 /// The payload without those bytes, up to the first place that is wrong, and whether there is none.
 pub fn unescape(payload: &[u8]) -> (Vec<u8>, bool)
@@ -9,6 +10,9 @@ pub fn unescape(payload: &[u8]) -> (Vec<u8>, bool)
     let mut from = 0;
     let mut at = 0;
     'bytes: while payload.len() - at > 2 {
+        let Some(zero) = find_byte(0, &payload[at..]) else { break };
+        at += zero;
+        if payload.len() - at <= 2 { break; }
         let third = payload[at + 2];
         if third > 3 {
             // Neither this byte nor the two before it start two zeros and a byte of 3 or less.
@@ -31,13 +35,31 @@ pub fn unescape(payload: &[u8]) -> (Vec<u8>, bool)
 /// Appends a payload with those bytes.
 pub fn escape(payload: &[u8], out: &mut Vec<u8>) {
     let mut zeros: u32 = 0;
-    'bytes: for byte in payload {
-        if zeros == 2 && *byte <= 3 {
-            out.push(3);
+    let mut from = 0;
+    'bytes: while from < payload.len() {
+        let Some(relative) = find_byte(0, &payload[from..]) else {
+            let byte = payload[from];
+            if zeros == 2 && byte <= 3 { out.push(3); }
+            out.extend_from_slice(&payload[from..]);
             zeros = 0;
+            break;
+        };
+        let zero = from + relative;
+        if zero > from {
+            let byte = payload[from];
+            if zeros == 2 && byte <= 3 { out.push(3); }
+            out.extend_from_slice(&payload[from..zero]);
+            zeros = 0;
+            from = zero;
+        } else {
+            if zeros == 2 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(0);
+            zeros += 1;
+            from += 1;
         }
-        out.push(*byte);
-        zeros = if *byte != 0 { 0 } else if zeros < 2 { zeros + 1 } else { 2 };
     }
     // Zeros at the end would count as padding.
     if zeros == 2 {

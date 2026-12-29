@@ -1,6 +1,5 @@
+ghost { from native.List use take };
 //! Slice segment headers.
-
-use core::mem::replace;
 
 use rbsp::bits::{ceil_log2, BitReader};
 use crate::error::{ensure, ParseError};
@@ -192,31 +191,36 @@ impl WeightTable {
 #[derive(Clone, Drop)]
 struct Order {
     present: bool,
-    entries: Vec<u32>,
+    entries: [u32; 15],
+    len: u8,
+    ghost few: { len ≤ 15 },
 }
 
 impl Order {
     fn none() -> Order
-        ensures { result.entries ≡ [] }
+        ensures { result.len ≡ 0 }
     {
-        Order { present: false, entries: Vec::new() }
+        Order { present: false, entries: [0; 15], len: 0 }
     }
 
     /// `active` entries, each the number of one of `pictures`.
     fn read(r: &mut BitReader<'_>, active: u32, pictures: u32) -> Result<Order, ParseError>
-        ensures within { (it : _) → result ≡ Ok it → specs.OrderWithin active pictures it.entries }
+        requires { active ≤ 15 }
+        ensures within {
+            (it : _) → result ≡ Ok it → specs.OrderWithin active pictures (take it.len it.entries)
+        }
     {
         if !r.flag()? {
             return Ok(Order::none());
         }
         let bits = ceil_log2(pictures);
-        let mut entries = Vec::new();
+        let mut entries = [0u32; 15];
         'entries: for i in 0..active {
             let entry = r.bits(bits)?;
             ensure(entry < pictures, "list_entry")?;
-            entries.push(entry);
+            entries[i as usize] = entry;
         }
-        Ok(Order { present: true, entries })
+        Ok(Order { present: true, entries, len: active as u8 })
     }
 }
 
@@ -239,8 +243,12 @@ struct Inter {
     integer_mv: bool,
     ghost active: { (l0_active_minus1 ≤ 14) × (l1_active_minus1 ≤ 14) × (collocated_ref_idx ≤ 14) },
     ghost some: { (pictures ≤ 49) × (five_minus_max_num_merge_cand ≤ 4) },
-    ghost first: { specs.OrderWithin (l0_active_minus1 + 1) pictures l0_order.entries },
-    ghost second: { specs.OrderWithin (l1_active_minus1 + 1) pictures l1_order.entries },
+    ghost first: {
+        specs.OrderWithin (l0_active_minus1 + 1) pictures (take l0_order.len l0_order.entries)
+    },
+    ghost second: {
+        specs.OrderWithin (l1_active_minus1 + 1) pictures (take l1_order.len l1_order.entries)
+    },
 }
 
 impl Inter {
@@ -727,17 +735,52 @@ pub struct SliceHeader {
 impl SliceHeader {
     /// Takes what a dependent segment leaves out from the independent one before it.
     pub fn inherit(&mut self, from: &SliceHeader) {
-        let own = replace(self, from.clone());
-        self.first_slice_segment_in_pic_flag = own.first_slice_segment_in_pic_flag;
-        self.no_output_of_prior_pics_flag = own.no_output_of_prior_pics_flag;
-        self.pic_parameter_set_id = own.pic_parameter_set_id;
-        self.dependent_slice_segment_flag = own.dependent_slice_segment_flag;
-        self.segment_address = own.segment_address;
-        self.num_entry_point_offsets = own.num_entry_point_offsets;
-        self.offset_len_minus1 = own.offset_len_minus1;
-        self.entry_point_offset_minus1 = own.entry_point_offset_minus1;
-        self.header_bit_size = own.header_bit_size;
-        self.n_emulation_prevention_bytes = own.n_emulation_prevention_bytes;
+        self.type_ = from.type_;
+        self.pic_output_flag = from.pic_output_flag;
+        self.colour_plane_id = from.colour_plane_id;
+        self.pic_order_cnt_lsb = from.pic_order_cnt_lsb;
+        self.short_term_ref_pic_set_sps_flag = from.short_term_ref_pic_set_sps_flag;
+        self.short_term_ref_pic_set = from.short_term_ref_pic_set;
+        self.short_term_ref_pic_set_idx = from.short_term_ref_pic_set_idx;
+        self.num_long_term_sps = from.num_long_term_sps;
+        self.num_long_term_pics = from.num_long_term_pics;
+        self.lt_idx_sps = from.lt_idx_sps;
+        self.poc_lsb_lt = from.poc_lsb_lt;
+        self.used_by_curr_pic_lt = from.used_by_curr_pic_lt;
+        self.delta_poc_msb_present_flag = from.delta_poc_msb_present_flag;
+        self.delta_poc_msb_cycle_lt = from.delta_poc_msb_cycle_lt;
+        self.temporal_mvp_enabled_flag = from.temporal_mvp_enabled_flag;
+        self.sao_luma_flag = from.sao_luma_flag;
+        self.sao_chroma_flag = from.sao_chroma_flag;
+        self.num_ref_idx_active_override_flag = from.num_ref_idx_active_override_flag;
+        self.num_ref_idx_l0_active_minus1 = from.num_ref_idx_l0_active_minus1;
+        self.num_ref_idx_l1_active_minus1 = from.num_ref_idx_l1_active_minus1;
+        self.num_pic_total_curr = from.num_pic_total_curr;
+        self.ref_pic_list_modification.ref_pic_list_modification_flag_l0 = from.ref_pic_list_modification.ref_pic_list_modification_flag_l0;
+        self.ref_pic_list_modification.list_entry_l0 = from.ref_pic_list_modification.list_entry_l0.clone();
+        self.ref_pic_list_modification.ref_pic_list_modification_flag_l1 = from.ref_pic_list_modification.ref_pic_list_modification_flag_l1;
+        self.ref_pic_list_modification.list_entry_l1 = from.ref_pic_list_modification.list_entry_l1.clone();
+        self.mvd_l1_zero_flag = from.mvd_l1_zero_flag;
+        self.cabac_init_flag = from.cabac_init_flag;
+        self.collocated_from_l0_flag = from.collocated_from_l0_flag;
+        self.collocated_ref_idx = from.collocated_ref_idx;
+        self.pred_weight_table = from.pred_weight_table;
+        self.five_minus_max_num_merge_cand = from.five_minus_max_num_merge_cand;
+        self.use_integer_mv_flag = from.use_integer_mv_flag;
+        self.qp_delta = from.qp_delta;
+        self.cb_qp_offset = from.cb_qp_offset;
+        self.cr_qp_offset = from.cr_qp_offset;
+        self.slice_act_y_qp_offset = from.slice_act_y_qp_offset;
+        self.slice_act_cb_qp_offset = from.slice_act_cb_qp_offset;
+        self.slice_act_cr_qp_offset = from.slice_act_cr_qp_offset;
+        self.cu_chroma_qp_offset_enabled_flag = from.cu_chroma_qp_offset_enabled_flag;
+        self.deblocking_filter_override_flag = from.deblocking_filter_override_flag;
+        self.deblocking_filter_disabled_flag = from.deblocking_filter_disabled_flag;
+        self.beta_offset_div2 = from.beta_offset_div2;
+        self.tc_offset_div2 = from.tc_offset_div2;
+        self.loop_filter_across_slices_enabled_flag = from.loop_filter_across_slices_enabled_flag;
+        self.curr_rps_idx = from.curr_rps_idx;
+        self.st_rps_bits = from.st_rps_bits;
     }
 
     /// The header from its first bit. `pps` is the one that it names, and `sps` the one that this names.
@@ -793,9 +836,13 @@ impl SliceHeader {
             num_ref_idx_l1_active_minus1: inter.l1_active_minus1,
             ref_pic_list_modification: RefPicListModification {
                 ref_pic_list_modification_flag_l0: inter.l0_order.present,
-                list_entry_l0: inter.l0_order.entries,
+                list_entry_l0: if inter.l0_order.present {
+                    inter.l0_order.entries[..(inter.l0_order.len as usize)].to_vec()
+                } else { Vec::new() },
                 ref_pic_list_modification_flag_l1: inter.l1_order.present,
-                list_entry_l1: inter.l1_order.entries,
+                list_entry_l1: if inter.l1_order.present {
+                    inter.l1_order.entries[..(inter.l1_order.len as usize)].to_vec()
+                } else { Vec::new() },
             },
             mvd_l1_zero_flag: inter.mvd_l1_zero,
             cabac_init_flag: inter.cabac_init,

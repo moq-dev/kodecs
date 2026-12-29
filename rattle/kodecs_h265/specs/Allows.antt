@@ -1,0 +1,38 @@
+-- Slice headers and state trackers are safe to call from a bounded media loop.
+mod Allows {𝓁} where
+from Prim.Native.String use String
+from RattleDescriptions.Mode {𝓁} use Allowance, allocations, no_more
+from std.List use List, [], ◌∷◌
+
+abbrev pub allowances : List (String × Allowance)
+allowances = [
+  ("", allocations),
+  ("nal::impl-Nalu-a::kind", no_more),
+  ("nal::impl-Nalu-a::layer", no_more),
+  ("nal::impl-Nalu-a::temporal_id", no_more),
+  ("nal::impl-Nalu-a::data", no_more),
+  ("nal::impl-Nalu-a::payload", no_more),
+  ("nal::impl-Nalu-a::is_irap", no_more),
+  ("nal::impl-Nalu-a::is_idr", no_more),
+  ("nal::impl-Units-a::new", no_more),
+  ("nal::impl-Units-a::left", no_more),
+  ("nal::impl-Units-a::next", no_more),
+  ("nal::impl-Nalu-a::new", no_more),
+  ("nal::read_header", no_more),
+  ("nal::is_slice", no_more),
+  ("error::ensure", no_more),
+  ("poc::impl-PocTracker::new", no_more),
+  ("poc::impl-PocTracker::seeded", no_more),
+  ("poc::impl-PocTracker::commit", no_more),
+  ("poc::impl-PocTracker::reset", no_more),
+  ("poc::impl-PocTracker::end_of_sequence", no_more),
+  ("poc::impl-PocTracker::end_of_bitstream", no_more),
+  ("poc::impl-PocTracker::is_first_picture_in_bitstream", no_more),
+  ("poc::impl-PocTracker::is_first_picture_after_eos", no_more),
+  ("poc::impl-PocTracker::derive", no_more),
+  ("poc::fit", no_more),
+  ("poc::au_boundary", no_more),
+  ("parser::slice_pps_id", no_more),
+  ("error::impl-From-rbsp-Error-for-ParseError", no_more),
+  ("parser::parse_slice", allocations),
+]

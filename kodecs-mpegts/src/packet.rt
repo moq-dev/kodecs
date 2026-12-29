@@ -1,6 +1,6 @@
 //! ISO/IEC 13818-1. Framing grades sync, field readers also work on a
 //! damaged sync byte so callers can diagnose adaptation errors separately.
-
+use core::slice::words::find_byte;
 pub fn indicator(packet: &[u8], flag: u8) -> bool {
     packet.len() == 188 && packet[3] & 32 != 0 && packet[4] != 0 && packet[5] & flag != 0
 }
@@ -58,12 +58,19 @@ pub fn frame(data: &[u8], offset: usize, synced: bool) -> (usize, bool, Option<u
     if offset > data.len() || data.len() - offset < 188 { return (offset, synced, None); }
     let mut i = offset;
     'candidates: while i < data.len() {
-        if data[i] == 0x47 {
-            if synced && i == offset { return (i + 188, true, Some(i)); }
-            if data.len() - i <= 188 { return (i, false, None); }
-            if data[i + 188] == 0x47 { return (i + 188, true, Some(i)); }
+        let Some(found) = find_byte(0x47, &data[i..]) else { break };
+        let Some(next) = i.checked_add(found) else { break };
+        i = next;
+        if i > data.len() { return (data.len(), false, None); }
+        if synced && i == offset {
+            let Some(next) = i.checked_add(188) else { return (i, false, None); };
+            return (next, true, Some(i));
         }
-        i += 1;
+        if data.len() - i <= 188 { return (i, false, None); }
+        let Some(next) = i.checked_add(188) else { return (i, false, None); };
+        if data[next] == 0x47 { return (next, true, Some(i)); }
+        let Some(next) = i.checked_add(1) else { break };
+        i = next;
     }
     (data.len(), false, None)
 }

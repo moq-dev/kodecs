@@ -1,1 +1,98 @@
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.kodecs_mpegts.crate.contracts {𝓁} use psi-CRC32_TABLE-value
+use Rattle.kodecs_mpegts.specs as specs
+from Rattle.kodecs_mpegts.crate.needs use
+    video-find_start_code-loop-found-init-goal,
+    video-find_start_code-index-requires-goal,
+    video-find_start_code-loop-found-preserved-goal,
+    psi-crc32-loop-byte-preserved-goal,
+    psi-crc32-returns-goal
+from Prim.Native.Nat use bit_xor, suc, zero, ◌%◌, ◌*◌, ◌/◌, ◌^◌, ◌<◌
+from RattleGenerated.Prelude use ℕ, ◌≡◌
+from native.Bool use eq_of_all_below
+from native.Bits use bit_xor-lt-two-pow, bit_xor_assoc, bit_xor_comm, bit_xor-mul-two-pow,
+    mul-two-pow-bit_xor, two-pow-pos, eq_of_test_bit-eq, digit_laws, test_bit
+from native.List use get_or, get_elem?-eq-get_or
+from native.Nat use div-add-mod', le-mul_of_pos_right, mul_assoc, pow-succ', mul-one
+from std.Path use refl, sym, ◌∙◌
+from Rattle.kodecs_mpegts.specs use crc_steps, crc_step, crc_byte
+
+crc_entry : ℕ → ℕ
+crc_entry index = crc_steps 8 (index * 2 ^ 24)
+
+crc_table_bit_exact : (index : ℕ) → index < 256 → get_or psi-CRC32_TABLE-value index 0 ≡ crc_entry index
+unfolding crc_entry crc_steps crc_step test_bit
+crc_table_bit_exact = eq_of_all_below 256 _ crc_entry refl
+
+-- Shift and feedback are both linear over XOR.
+crc_step_xor : (a b : ℕ) → crc_step (bit_xor a b) ≡ bit_xor (crc_step a) (crc_step b)
+unfolding crc_step
+crc_step_xor a b = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+crc_steps_xor : (n a b : ℕ) → crc_steps n (bit_xor a b) ≡ bit_xor (crc_steps n a) (crc_steps n b)
+unfolding crc_steps
+crc_steps_xor zero a b = refl
+crc_steps_xor (suc n) a b = rw (crc_step_xor a b) (crc_steps_xor n (crc_step a) (crc_step b))
+
+-- The low 24 bits cannot reach the feedback tap in the first eight shifts.
+shift_low : (a : ℕ) → a * 2 < 2 ^ 32 → crc_step a ≡ a * 2
+unfolding crc_step test_bit
+shift_low a fits = grind_qf
+
+shift_steps : (n a : ℕ) → a * 2 ^ n < 2 ^ 32 → crc_steps n a ≡ a * 2 ^ n
+unfolding crc_steps
+shift_steps zero a fits = sym (mul-one a)
+shift_steps (suc n) a fits =
+    let next : a * 2 * 2 ^ n < 2 ^ 32 = rw (mul_assoc, ← pow-succ') fits in
+    let low : a * 2 < 2 ^ 32 = omega (le-mul_of_pos_right (a * 2) (two-pow-pos n)) in
+    rw (shift_low a low, pow-succ', ← mul_assoc) (shift_steps n (a * 2) next)
+
+-- XOR the incoming byte into the top octet and separate the untouched low bits.
+split_crc : (crc byte : ℕ) → bit_xor crc (byte * 2 ^ 24) ≡
+    bit_xor (crc % 2 ^ 24) (bit_xor (crc / 2 ^ 24) byte * 2 ^ 24)
+split_crc crc byte =
+    let split : bit_xor (crc % 2 ^ 24) (crc / 2 ^ 24 * 2 ^ 24) ≡ crc =
+        bit_xor_comm _ _ ∙ mul-two-pow-bit_xor 24 _ _ omega ∙ div-add-mod' crc (2 ^ 24) in
+    rw (bit_xor-mul-two-pow, ← bit_xor_assoc, split)
+
+crc_byte_exact : (crc byte : ℕ) → crc_byte byte crc ≡
+    bit_xor (crc * 2 ^ 8 % 2 ^ 32) (crc_entry (bit_xor (crc / 2 ^ 24) byte))
+unfolding crc_byte crc_entry
+crc_byte_exact crc byte =
+    let low : crc_steps 8 (crc % 2 ^ 24) ≡ crc * 2 ^ 8 % 2 ^ 32 =
+        shift_steps 8 (crc % 2 ^ 24) omega ∙ (omega) in
+    rw (split_crc, crc_steps_xor, low)
+
+pub ruleset default_tactic = (auto)
+
+pub video-find_start_code-loop-found-init : video-find_start_code-loop-found-init-goal {𝓁}
+video-find_start_code-loop-found-init known = grind_qf
+
+pub video-find_start_code-index-requires : video-find_start_code-index-requires-goal {𝓁}
+video-find_start_code-index-requires known = grind
+
+pub video-find_start_code-loop-found-preserved : video-find_start_code-loop-found-preserved-goal {𝓁}
+video-find_start_code-loop-found-preserved known = grind_qf
+
+pub psi-crc32-loop-byte-preserved : psi-crc32-loop-byte-preserved-goal {𝓁}
+unfolding specs.crc32 specs.crc32_from
+psi-crc32-loop-byte-preserved known =
+    let crc = known.loop-byte.crc in
+    let byte = known.in-Some.field-0.now in
+    let high : crc / 2 ^ 24 < 2 ^ 8 = omega (known.ranges-loop-byte) in
+    let index : known.index.result < 256 = grind only (known.index.is,
+        bit_xor-lt-two-pow 8 (crc / 2 ^ 24) byte high known.ranges-byte.byte) in
+    let entry : known.element-value.value ≡ crc_entry known.index.result =
+        grind only (known.element-value.is,
+            get_elem?-eq-get_or psi-CRC32_TABLE-value 0 {n = known.index.result} (omega only index),
+            crc_table_bit_exact known.index.result index) in
+    let step : known.crc.result ≡ crc_byte byte crc =
+        grind only (known.crc.is, known.index.is, high, entry, crc_byte_exact crc byte) in
+    rw step (grind)
+
+pub psi-crc32-returns : psi-crc32-returns-goal {𝓁}
+unfolding specs.crc32 specs.crc32_from
+psi-crc32-returns known = grind

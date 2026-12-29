@@ -89,6 +89,13 @@ fn every_standard_opener_starts_the_next_au() {
 	}
 }
 
+#[test]
+fn annex_b_scan_keeps_extra_zero_padding() {
+	// Three padding zeros precede the 00 00 01 suffix. The scanner must leave
+	// that suffix as the delimiter instead of claiming an earlier 00 00 00 01.
+	assert_eq!(crate::engine::find_start_code(&[0, 0, 0, 0, 0, 1, 0x65]), Some(3));
+}
+
 /// An enhancement layer's picture and the non-VCL units before it ride in their base
 /// picture's AU, as `h265::Split` frames them, and only the base layer's EOS ends it.
 #[test]

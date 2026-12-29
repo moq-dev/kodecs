@@ -13,13 +13,6 @@ pub use timing::Timestamp;
 
 const START_CODE: Bytes = Bytes::from_static(&[0, 0, 0, 1]);
 
-// Both prefix lengths share this suffix. Keep the SIMD search on borrowed bytes.
-fn find_start_code(data: &[u8]) -> Option<usize> {
-	let found = memchr::memmem::find(data, &[0, 0, 1]);
-	work(found.unwrap_or(data.len()));
-	found
-}
-
 fn assembly_error(error: AssemblyError) -> Error {
 	match error {
 		AssemblyError::MissingCode => malformed!("missing Annex B start code"),
@@ -126,7 +119,9 @@ impl Assembly {
 				return if eof { self.emit(false) } else { Ok(None) };
 			}
 			let found = if self.pictures.acquiring() {
-				find_start_code(&self.tail)
+				let found = engine::find_start_code(&self.tail);
+				work(found.unwrap_or(self.tail.len()));
+				found
 			} else {
 				None
 			};
@@ -152,7 +147,9 @@ impl Assembly {
 			};
 			self.account()?;
 			let rest = &self.tail[from..];
-			let Some(end) = self.pictures.end(from, rest, find_start_code(rest), eof) else {
+			let found = engine::find_start_code(rest);
+			work(found.unwrap_or(rest.len()));
+			let Some(end) = self.pictures.end(from, rest, found, eof) else {
 				self.account()?;
 				return Ok(None);
 			};

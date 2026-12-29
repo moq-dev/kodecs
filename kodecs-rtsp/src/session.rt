@@ -3,6 +3,7 @@
 use crate::auth::{Algorithm, Challenge, choose};
 use crate::sdp::{Codec, Description, content_base, content_location, describe, resolve};
 use crate::wire::{Error, Header, MAX_BYTES, MAX_STREAMS, decimal, header, token};
+use core::slice::{are_bytes, words::find_byte};
 
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 enum Phase { Describe, Setup, Play, Streaming, Keepalive, Teardown, Closed }
@@ -340,17 +341,25 @@ impl Driver {
     }
 
     fn append(&mut self, byte: u8) -> Result<(), Error> {
-        if self.message.len() >= MAX_BYTES { return Err(Error::Limit); }
-        self.message.push(byte);
+        self.append_bytes(&[byte])
+    }
+
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() > MAX_BYTES.saturating_sub(self.message.len()) { return Err(Error::Limit); }
+        self.message.extend_from_slice(bytes);
         Ok(())
     }
 
     pub fn receive(&mut self, now: u64, data: &[u8]) -> Result<(usize, Signal), Error> {
         if self.phase == Phase::Closed { return Ok((data.len(), Signal::More)); }
-        let mut resume = 0usize;
-        for (index, &byte) in data.iter().enumerate() {
-            if index < resume { continue; }
-            let used = index.checked_add(1).ok_or(Error::Limit)?;
+        let mut used = 0usize;
+        // The next possible interleaved frame, or the end of the searched
+        // region. Keep a miss too, so short lines never rescan the suffix.
+        let mut dollar = 0usize;
+        while used < data.len() {
+            let index = used;
+            let byte = data[index];
+            used += 1;
             if let Some((channel, size)) = self.frame {
                 // An interleaved body is opaque. Copy through its declared
                 // boundary at once, leaving a coalesced next message untouched.
@@ -366,7 +375,7 @@ impl Driver {
                 let end = index.checked_add(need).ok_or(Error::Limit)?;
                 let payload = std::mem::take(&mut self.packet);
                 // Some cameras also send streams that were never set up.
-                let Some(stream) = self.stream(channel) else { resume = end; continue; };
+                let Some(stream) = self.stream(channel) else { used = end; continue; };
                 return Ok((end, Signal::Frame { stream, channel, payload }));
             }
             if !self.packet.is_empty() {
@@ -384,29 +393,52 @@ impl Driver {
                 self.packet.clear();
                 self.append(b'$')?;
             }
-            // A body is opaque for its whole Content-Length. RFC 7826 section 14
-            // puts frames between messages, and SDP text may contain `$`.
-            if self.head.is_none() {
-                if byte == b'$' {
-                    self.packet.push(byte);
-                    continue;
+            if let Some(h) = self.head.as_ref() {
+                // Once the response head has been parsed, its body is opaque.
+                // Copy the remaining declared body in one operation and leave
+                // any following interleaved frame for the next call.
+                let need = h.length.checked_sub(self.message.len()).ok_or(Error::Header)?;
+                let tail = data.get(index..).ok_or(Error::Header)?;
+                let take = need.min(tail.len());
+                self.message.extend_from_slice(&tail[..take]);
+                if take < need { return Ok((data.len(), Signal::More)); }
+                let h = self.head.take().ok_or(Error::State)?;
+                let body = std::mem::take(&mut self.message);
+                let end = index.checked_add(take).ok_or(Error::Limit)?;
+                return Ok((end, self.response(now, h, &body)?));
+            }
+            if byte == b'$' {
+                self.packet.push(byte);
+                continue;
+            }
+            // Blank lines between messages belong to neither.
+            if self.message.is_empty() && (byte == b'\r' || byte == b'\n') { continue; }
+            // Only the byte following CR can complete the delimiter. Process
+            // that byte separately even when CR came from the previous call.
+            if byte != b'\r' && self.message.last() != Some(&b'\r') {
+                if dollar <= index {
+                    let end = data.len().min(index.saturating_add(MAX_BYTES));
+                    let window = &data[used..end];
+                    dollar = used + find_byte(b'$', window).unwrap_or(window.len());
                 }
-                // Blank lines between messages belong to neither.
-                if self.message.is_empty() && (byte == b'\r' || byte == b'\n') { continue; }
+                let run = &data[used..dollar.min(data.len())];
+                let n = find_byte(b'\r', run).unwrap_or(run.len());
+                used += n;
+                self.append_bytes(&data[index..used])?;
+                continue;
             }
             self.append(byte)?;
-            if let Some(h) = self.head.as_ref() {
-                if self.message.len() == h.length {
-                    let h = self.head.take().ok_or(Error::State)?;
-                    let body = std::mem::take(&mut self.message);
-                    return Ok((used, self.response(now, h, &body)?));
+            if self.message.len() >= 4 {
+                let end = self.message.len();
+                let delimiter = &self.message[end - 4..];
+                are_bytes(delimiter);
+                if delimiter == b"\r\n\r\n" {
+                    let raw = std::str::from_utf8(&self.message[..end]).map_err(|_| Error::Header)?;
+                    let h = header(raw.strip_suffix("\r\n\r\n").ok_or(Error::Header)?)?;
+                    self.message.clear();
+                    if h.length == 0 { return Ok((used, self.response(now, h, &[])?)); }
+                    self.head = Some(h);
                 }
-            } else if self.message.ends_with(b"\r\n\r\n") {
-                let raw = std::str::from_utf8(&self.message).map_err(|_| Error::Header)?;
-                let h = header(raw.strip_suffix("\r\n\r\n").ok_or(Error::Header)?)?;
-                self.message.clear();
-                if h.length == 0 { return Ok((used, self.response(now, h, &[])?)); }
-                self.head = Some(h);
             }
         }
         Ok((data.len(), Signal::More))

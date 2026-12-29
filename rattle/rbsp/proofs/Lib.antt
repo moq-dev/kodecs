@@ -6,11 +6,12 @@ pub mod Codes
 from Prim.Native.Nat use log2, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
-from Rattle.core.specs.Numbers.Bits use LeadingZeros
+from Rattle.core.specs.Numbers.Bits use LeadingZeros, TrailingZeros
 from Rattle.rbsp.crate.needs use
     bits-impl-BitReader-a-bits-cast-result-goal, bits-impl-BitReader-a-bits-returns-clause-small-goal,
     bits-impl-BitReader-a-code-cast-result-goal, bits-impl-BitReader-a-code-overflow_sub-result-then-zeros-left-goal,
-    bits-impl-BitReader-a-code-returns-then-zeros-left-clause-small-goal
+    bits-impl-BitReader-a-code-returns-then-zeros-left-clause-small-goal,
+    bits-last_bit-returns-goal
 from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
 from native.List use elements
 from native.Nat use div-lt_iff_lt-mul, le-div_iff_mul-le, pow-add, pow-suc
@@ -20,6 +21,43 @@ from std.Path use ap, ◌∙◌, ◌≡◌
 -- ---- Powers of 2
 
 -- A number of `i` bits fits in the 32 bits that we have at most, also with one more.
+from Rattle.rbsp.crate.needs use
+    bits-impl-BitReader-a-ebsp-bytes-init-goal,
+    bits-impl-BitReader-a-ebsp-in_bounds-data-goal,
+    bits-impl-BitReader-a-ebsp-overflow_add-at-goal,
+    bits-impl-BitReader-a-ebsp-overflow_add-at-then-at-len-goal,
+    bits-impl-BitReader-a-ebsp-in_bounds-data-2-goal,
+    bits-impl-BitReader-a-ebsp-overflow_add-at-then-byte-eq3-goal,
+    bits-impl-BitReader-a-ebsp-bytes-preserved-goal,
+    bits-impl-BitReader-a-ebsp-bytes-smaller-goal,
+    bits-impl-BitReader-a-ebsp-overflow_add-logical-goal,
+    bits-impl-BitReader-a-ebsp-overflow_add-zeros-goal,
+    bits-impl-BitReader-a-ebsp-overflow_add-at-2-goal,
+    bits-impl-BitReader-a-ebsp-bytes-preserved-2-goal,
+    bits-impl-BitReader-a-ebsp-bytes-smaller-2-goal,
+    bits-impl-BitReader-a-ebsp-cast-result-goal,
+    bits-impl-BitReader-a-ebsp-overflow_mul-result-goal,
+    bits-impl-BitReader-a-ebsp-invariant_of-result-goal,
+    bits-impl-BitReader-a-ahead-loop-i-preserved-2-goal,
+    bits-impl-BitReader-a-ahead-loop-i-smaller-2-goal,
+    bits-impl-BitReader-a-physical_at-loop-physical-init-goal,
+    bits-impl-BitReader-a-physical_at-in_bounds-self-data-goal,
+    bits-impl-BitReader-a-physical_at-overflow_add-physical-goal,
+    bits-impl-BitReader-a-physical_at-loop-physical-preserved-goal,
+    bits-impl-BitReader-a-physical_at-loop-physical-smaller-goal,
+    bits-impl-BitReader-a-physical_at-overflow_add-logical-goal,
+    bits-impl-BitReader-a-physical_at-overflow_add-zeros-goal,
+    bits-impl-BitReader-a-physical_at-overflow_add-physical-then-logical-count-goal,
+    bits-impl-BitReader-a-physical_at-loop-physical-preserved-2-goal,
+    bits-impl-BitReader-a-physical_at-loop-physical-smaller-2-goal,
+    bits-impl-BitReader-a-all_zero_from-overflow_add-end-goal,
+    bits-impl-BitReader-a-all_zero_from-cast-end-goal,
+    bits-impl-BitReader-a-all_zero_from-loop-i-init-goal,
+    bits-impl-BitReader-a-all_zero_from-overflow_add-i-goal,
+    bits-impl-BitReader-a-all_zero_from-loop-i-preserved-goal,
+    bits-impl-BitReader-a-all_zero_from-loop-i-smaller-goal
+
+
 pub power_upto : (i : ℕ) → i ≤ 32 → 2 ^ i ≤ 4294967296
 power_upto i few = two-pow-le-two-pow i 32 few
 
@@ -61,6 +99,11 @@ first_code word zeros is few =
 
 pub ruleset default_tactic = (auto, lanes, elements, power_upto, power_upto16, power_upto31, power_next)
 
+pub bits-last_bit-returns {𝓁} : bits-last_bit-returns-goal {𝓁}
+bits-last_bit-returns known =
+    let is = known.trailing_zeros.ensures.value.below_one (omega only known.requires) in
+    grind only (is, known.trailing_zeros.ensures.value)
+
 pub bits-impl-BitReader-a-bits-cast-result {𝓁} : bits-impl-BitReader-a-bits-cast-result-goal {𝓁}
 bits-impl-BitReader-a-bits-cast-result known =
     omega (first_bits known.ahead-ahead.result known.args.count omega omega, power_upto known.args.count omega)
@@ -82,3 +125,75 @@ pub bits-impl-BitReader-a-code-returns-then-zeros-left-clause-small {𝓁}
     : bits-impl-BitReader-a-code-returns-then-zeros-left-clause-small-goal {𝓁}
 bits-impl-BitReader-a-code-returns-then-zeros-left-clause-small known value is =
     grind (first_code known.ahead-ahead.result known.leading_zeros-zeros.result known.leading_zeros-zeros.ensures.value omega)
+
+pub bits-impl-BitReader-a-ebsp-bytes-init {𝓁} : bits-impl-BitReader-a-ebsp-bytes-init-goal {𝓁}
+bits-impl-BitReader-a-ebsp-bytes-init known = grind_qf
+pub bits-impl-BitReader-a-ebsp-in_bounds-data {𝓁} : bits-impl-BitReader-a-ebsp-in_bounds-data-goal {𝓁}
+bits-impl-BitReader-a-ebsp-in_bounds-data known = grind_qf
+pub bits-impl-BitReader-a-ebsp-overflow_add-at {𝓁} : bits-impl-BitReader-a-ebsp-overflow_add-at-goal {𝓁}
+bits-impl-BitReader-a-ebsp-overflow_add-at known = grind_qf
+pub bits-impl-BitReader-a-ebsp-overflow_add-at-then-at-len {𝓁} : bits-impl-BitReader-a-ebsp-overflow_add-at-then-at-len-goal {𝓁}
+bits-impl-BitReader-a-ebsp-overflow_add-at-then-at-len known = grind_qf
+pub bits-impl-BitReader-a-ebsp-in_bounds-data-2 {𝓁} : bits-impl-BitReader-a-ebsp-in_bounds-data-2-goal {𝓁}
+bits-impl-BitReader-a-ebsp-in_bounds-data-2 known = grind_qf
+pub bits-impl-BitReader-a-ebsp-overflow_add-at-then-byte-eq3 {𝓁} : bits-impl-BitReader-a-ebsp-overflow_add-at-then-byte-eq3-goal {𝓁}
+bits-impl-BitReader-a-ebsp-overflow_add-at-then-byte-eq3 known = grind_qf
+pub bits-impl-BitReader-a-ebsp-bytes-preserved {𝓁} : bits-impl-BitReader-a-ebsp-bytes-preserved-goal {𝓁}
+bits-impl-BitReader-a-ebsp-bytes-preserved known = grind_qf
+pub bits-impl-BitReader-a-ebsp-bytes-smaller {𝓁} : bits-impl-BitReader-a-ebsp-bytes-smaller-goal {𝓁}
+bits-impl-BitReader-a-ebsp-bytes-smaller known = grind_qf
+pub bits-impl-BitReader-a-ebsp-overflow_add-logical {𝓁} : bits-impl-BitReader-a-ebsp-overflow_add-logical-goal {𝓁}
+bits-impl-BitReader-a-ebsp-overflow_add-logical known = grind_qf
+pub bits-impl-BitReader-a-ebsp-overflow_add-zeros {𝓁} : bits-impl-BitReader-a-ebsp-overflow_add-zeros-goal {𝓁}
+bits-impl-BitReader-a-ebsp-overflow_add-zeros known = grind_qf
+pub bits-impl-BitReader-a-ebsp-overflow_add-at-2 {𝓁} : bits-impl-BitReader-a-ebsp-overflow_add-at-2-goal {𝓁}
+bits-impl-BitReader-a-ebsp-overflow_add-at-2 known = grind_qf
+pub bits-impl-BitReader-a-ebsp-bytes-preserved-2 {𝓁} : bits-impl-BitReader-a-ebsp-bytes-preserved-2-goal {𝓁}
+bits-impl-BitReader-a-ebsp-bytes-preserved-2 known = grind_qf
+pub bits-impl-BitReader-a-ebsp-bytes-smaller-2 {𝓁} : bits-impl-BitReader-a-ebsp-bytes-smaller-2-goal {𝓁}
+bits-impl-BitReader-a-ebsp-bytes-smaller-2 known = grind_qf
+pub bits-impl-BitReader-a-ebsp-cast-result {𝓁} : bits-impl-BitReader-a-ebsp-cast-result-goal {𝓁}
+bits-impl-BitReader-a-ebsp-cast-result known = grind_qf
+pub bits-impl-BitReader-a-ebsp-overflow_mul-result {𝓁} : bits-impl-BitReader-a-ebsp-overflow_mul-result-goal {𝓁}
+bits-impl-BitReader-a-ebsp-overflow_mul-result known = grind_qf
+pub bits-impl-BitReader-a-ebsp-invariant_of-result {𝓁} : bits-impl-BitReader-a-ebsp-invariant_of-result-goal {𝓁}
+bits-impl-BitReader-a-ebsp-invariant_of-result known = grind_qf
+
+pub bits-impl-BitReader-a-ahead-loop-i-preserved-2 {𝓁} : bits-impl-BitReader-a-ahead-loop-i-preserved-2-goal {𝓁}
+bits-impl-BitReader-a-ahead-loop-i-preserved-2 known = grind_qf
+pub bits-impl-BitReader-a-ahead-loop-i-smaller-2 {𝓁} : bits-impl-BitReader-a-ahead-loop-i-smaller-2-goal {𝓁}
+bits-impl-BitReader-a-ahead-loop-i-smaller-2 known = grind_qf
+
+pub bits-impl-BitReader-a-physical_at-loop-physical-init {𝓁} : bits-impl-BitReader-a-physical_at-loop-physical-init-goal {𝓁}
+bits-impl-BitReader-a-physical_at-loop-physical-init known = grind_qf
+pub bits-impl-BitReader-a-physical_at-in_bounds-self-data {𝓁} : bits-impl-BitReader-a-physical_at-in_bounds-self-data-goal {𝓁}
+bits-impl-BitReader-a-physical_at-in_bounds-self-data known = grind_qf
+pub bits-impl-BitReader-a-physical_at-overflow_add-physical {𝓁} : bits-impl-BitReader-a-physical_at-overflow_add-physical-goal {𝓁}
+bits-impl-BitReader-a-physical_at-overflow_add-physical known = grind_qf
+pub bits-impl-BitReader-a-physical_at-loop-physical-preserved {𝓁} : bits-impl-BitReader-a-physical_at-loop-physical-preserved-goal {𝓁}
+bits-impl-BitReader-a-physical_at-loop-physical-preserved known = grind_qf
+pub bits-impl-BitReader-a-physical_at-loop-physical-smaller {𝓁} : bits-impl-BitReader-a-physical_at-loop-physical-smaller-goal {𝓁}
+bits-impl-BitReader-a-physical_at-loop-physical-smaller known = grind_qf
+pub bits-impl-BitReader-a-physical_at-overflow_add-logical {𝓁} : bits-impl-BitReader-a-physical_at-overflow_add-logical-goal {𝓁}
+bits-impl-BitReader-a-physical_at-overflow_add-logical known = grind_qf
+pub bits-impl-BitReader-a-physical_at-overflow_add-zeros {𝓁} : bits-impl-BitReader-a-physical_at-overflow_add-zeros-goal {𝓁}
+bits-impl-BitReader-a-physical_at-overflow_add-zeros known = grind_qf
+pub bits-impl-BitReader-a-physical_at-overflow_add-physical-then-logical-count {𝓁} : bits-impl-BitReader-a-physical_at-overflow_add-physical-then-logical-count-goal {𝓁}
+bits-impl-BitReader-a-physical_at-overflow_add-physical-then-logical-count known = grind_qf
+pub bits-impl-BitReader-a-physical_at-loop-physical-preserved-2 {𝓁} : bits-impl-BitReader-a-physical_at-loop-physical-preserved-2-goal {𝓁}
+bits-impl-BitReader-a-physical_at-loop-physical-preserved-2 known = grind_qf
+pub bits-impl-BitReader-a-physical_at-loop-physical-smaller-2 {𝓁} : bits-impl-BitReader-a-physical_at-loop-physical-smaller-2-goal {𝓁}
+bits-impl-BitReader-a-physical_at-loop-physical-smaller-2 known = grind_qf
+
+pub bits-impl-BitReader-a-all_zero_from-overflow_add-end {𝓁} : bits-impl-BitReader-a-all_zero_from-overflow_add-end-goal {𝓁}
+bits-impl-BitReader-a-all_zero_from-overflow_add-end known = grind_qf
+pub bits-impl-BitReader-a-all_zero_from-cast-end {𝓁} : bits-impl-BitReader-a-all_zero_from-cast-end-goal {𝓁}
+bits-impl-BitReader-a-all_zero_from-cast-end known = grind_qf
+pub bits-impl-BitReader-a-all_zero_from-loop-i-init {𝓁} : bits-impl-BitReader-a-all_zero_from-loop-i-init-goal {𝓁}
+bits-impl-BitReader-a-all_zero_from-loop-i-init known = grind_qf
+pub bits-impl-BitReader-a-all_zero_from-overflow_add-i {𝓁} : bits-impl-BitReader-a-all_zero_from-overflow_add-i-goal {𝓁}
+bits-impl-BitReader-a-all_zero_from-overflow_add-i known = grind_qf
+pub bits-impl-BitReader-a-all_zero_from-loop-i-preserved {𝓁} : bits-impl-BitReader-a-all_zero_from-loop-i-preserved-goal {𝓁}
+bits-impl-BitReader-a-all_zero_from-loop-i-preserved known = grind_qf
+pub bits-impl-BitReader-a-all_zero_from-loop-i-smaller {𝓁} : bits-impl-BitReader-a-all_zero_from-loop-i-smaller-goal {𝓁}
+bits-impl-BitReader-a-all_zero_from-loop-i-smaller known = grind_qf

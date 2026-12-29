@@ -1,5 +1,6 @@
 //! Bounded timed-text sample framing. WebVTT cues are nested boxes, while
 //! TTML samples are UTF-8 payloads validated without interpretation.
+use core::slice::words::find_byte;
 use crate::wire::{Fault, write_header};
 
 const WVTT: u32 = 0x77767474;
@@ -20,17 +21,9 @@ fn add(out: &mut Vec<u8>, kind: u32, body: &[u8]) -> Result<(), Fault> {
 }
 
 pub fn wvtt(out: &mut Vec<u8>, id: &[u8], settings: &[u8], origin: &[u8], text: &[u8]) -> Result<(), Fault> {
-    for byte in id.iter() {
-        if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
-    }
-    for byte in settings.iter() {
-        if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
-    }
-    for byte in origin.iter() {
-        if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
-    }
-    for byte in text.iter() {
-        if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
+    if find_byte(0, id).is_some() || find_byte(0, settings).is_some()
+        || find_byte(0, origin).is_some() || find_byte(0, text).is_some() {
+        return Err(Fault::Invalid(WVTT));
     }
     let mut cue = Vec::new();
     if !id.is_empty() { add(&mut cue, IDEN, id)?; }
@@ -60,9 +53,7 @@ fn check_cue(data: &[u8]) -> Result<(), Fault> {
         if !text_box(child.kind) {
             return Err(Fault::Invalid(VTT_CUE));
         }
-        for byte in child.body.iter() {
-            if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
-        }
+        if find_byte(0, child.body).is_some() { return Err(Fault::Invalid(WVTT)); }
         let seen = match child.kind {
             IDEN => &mut id,
             CTIM => &mut origin,
@@ -97,9 +88,7 @@ pub fn check_wvtt(data: &[u8]) -> Result<(), Fault> {
             }
             VTTA => {
                 comments = true;
-                for byte in boxed.body.iter() {
-                    if *byte == 0 { return Err(Fault::Invalid(WVTT)); }
-                }
+                if find_byte(0, boxed.body).is_some() { return Err(Fault::Invalid(WVTT)); }
             }
             _ => return Err(Fault::Invalid(WVTT)),
         }
@@ -109,8 +98,6 @@ pub fn check_wvtt(data: &[u8]) -> Result<(), Fault> {
 }
 
 pub fn stpp(data: &[u8]) -> Result<(), Fault> {
-    for byte in data.iter() {
-        if *byte == 0 { return Err(Fault::Invalid(STPP)); }
-    }
+    if find_byte(0, data).is_some() { return Err(Fault::Invalid(STPP)); }
     Ok(())
 }

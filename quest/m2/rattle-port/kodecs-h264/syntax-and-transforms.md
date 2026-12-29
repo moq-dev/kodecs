@@ -13,15 +13,8 @@ Decided 2026-12-26 (maintainer, `/quest-plan`): land syntax and transform
 kernels as the first independently usable H.264 port child. It requires the
 graduated `rattle/rbsp` and uses the shared workspace plumbing.
 
-- Graduate `rattle/kodecs_h264` on top of `rbsp` (adding the zero-alloc
-  streaming EBSP reader from
-  [kixel-ai/snek#290](https://github.com/kixel-ai/snek/issues/290) to
-  `rattle/rbsp` is owned solely by
-  [fast-scanning-and-h265-zero-alloc](/quest/m2/rattle-advanced-features/fast-scanning-and-h265-zero-alloc.md)
-  so the two quests do not duplicate `rbsp` work; if this quest lands first,
-  either keep `syntax/header.rs` until `rbsp` has the streaming reader or let
-  `fast-scanning-and-h265-zero-alloc.md` migrate H.264 slice headers onto it
-  when it lands second). Replace
+- Graduate `rattle/kodecs_h264` on top of `rbsp`, reusing its zero-alloc
+  streaming EBSP reader. Replace
   `kodecs-h264/src/syntax/{bits,header,nal,parser,pps,scaling,slice,sps}.rs`
   while preserving `Config::max_level` byte-0 NAL budgeting, and remove the
   `dpb` feature gate around generated Rattle modules in `kodecs-h264/build.rs`
@@ -61,4 +54,3 @@ graduated `rattle/rbsp` and uses the shared workspace plumbing.
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md) - Wave 2 child relying on `--no-default-features` Rattle wiring
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)
-- [fast-scanning-and-h265-zero-alloc](/quest/m2/rattle-advanced-features/fast-scanning-and-h265-zero-alloc.md) - single owner of `rattle/rbsp`'s streaming EBSP reader

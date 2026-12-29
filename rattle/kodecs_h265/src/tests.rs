@@ -1759,6 +1759,7 @@ fn dependent_segments_inherit() {
 	assert_eq!(slice.type_, independent.type_);
 	assert_eq!(slice.segment_address, 3);
 	assert_eq!(slice.pic_order_cnt_lsb, independent.pic_order_cnt_lsb);
+	assert_eq!(slice.num_pic_total_curr, independent.num_pic_total_curr);
 }
 
 /// `MaxDpbSize` (A-2) shrinks as the picture fills the level's `MaxLumaPs`, from one more

@@ -1,5 +1,7 @@
 //! FLV specification, Annex E. Each read consumes its trailing PreviousTagSize.
 
+use core::slice::are_bytes;
+
 #[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
 pub enum Error {
     Short,
@@ -25,7 +27,8 @@ pub fn triple(data: &[u8]) -> Result<u32, Error> {
 
 pub fn header(data: &[u8]) -> Result<(bool, bool, usize), Error> {
     if data.len() < 9 { return Err(Error::Short); }
-    if data[0] != 70 || data[1] != 76 || data[2] != 86 || data[3] != 1 || data[4] & 250 != 0 {
+    are_bytes(&data[..3]);
+    if &data[..3] != b"FLV" || data[3] != 1 || data[4] & 250 != 0 {
         return Err(Error::Header);
     }
     let offset = word(data.split_at(5).1)?;

@@ -1,11 +1,12 @@
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use ThisTarget, length
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.kodecs_h265.crate.proofs.Frames use
     shown_absent, has_holds, waiting_shown, length_pruned, waiting_pruned, holds_pruned, slots_pruned, after_pruned, length_shown, holds_shown, slots_shown, after_shown, earliest_has, earliest_least, earliest_some, earliest_none, holds_append, slots_append, below_length, below_same, below_next, length_marked, holds_marked, slots_marked, unused_marked, unique_marked, length_aged, holds_aged, slots_aged, unused_aged, unique_aged, unused_shown, unique_shown, unused_pruned, unique_pruned, unused_append, unique_append
 from std.List use append-nil, append_assoc
-from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌%◌, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
 from Rattle.kodecs_h265.crate.needs use slice-impl-References-none-cast-result-goal, slice-impl-SliceHeader-read-prove-goal, sps-impl-Sps-read-prove-goal,
     write-impl-BitWriter-bit-overflow_sub-current-goal,
     write-impl-BitWriter-bit-overflow_add-filled-goal,
@@ -21,16 +22,48 @@ from Rattle.kodecs_h265.crate.needs use slice-impl-References-none-cast-result-g
     write-impl-BitWriter-trailing-loop-left-smaller-goal
 from Rattle.kodecs_h265.specs use Below, HrdWithin, HrdsWithin, LayersWithin, SetWithin, SetsWithin, SubLayerWithin, Upto15
 from Rattle.kodecs_h265.types use hrd-Hrd, hrd-SubLayerHrd, rps-ShortTermRefPicSet
-from RattleGenerated.Prelude use Some
+from RattleGenerated.Prelude use Some, inl, inr
 from native.Bits use two-pow-le-two-pow
-from native.List use get_elem?, replicate, set
+from native.List use get_elem?, replicate, set, take, length-set
 from native.Nat use div-mul-le_self, le-div_iff_mul-le, pow-suc, suc-mul
 from std.Bool use Bool
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some-injective
-from std.Path use subst, ◌≡◌
+from std.Path use subst, sym, ◌∙◌, ◌≡◌
 
 pub mod Frames
+
+from Rattle.kodecs_h265.crate.needs use slice-impl-Order-read-entries-preserved-goal
+
+pub below_take_set : (limit : ℕ) (all : List ℕ) (at value : ℕ)
+    → Below limit (take at all) → at < length all → value < limit
+    → Below limit (take (at + 1) (set all at value))
+below_take_set limit [] at value _ enough _ = absurd (omega only enough)
+below_take_set limit (first ∷ rest) zero value _ _ fits = (fits, tt)
+below_take_set limit (first ∷ rest) (suc at) value before enough fits =
+    let same : at + 1 ≡ suc at = omega in
+    let rest_below = subst (λ n. Below limit (take n (set rest at value))) same
+        (below_take_set limit rest at value before.1 (omega only enough) fits) in
+    let result : Below limit (take (suc (suc at)) (set (first ∷ rest) (suc at) value)) =
+        (before.0, rest_below) in
+    let same_outer : suc at + 1 ≡ suc (suc at) = omega in
+    subst (λ n. Below limit (take n (set (first ∷ rest) (suc at) value))) (sym same_outer) result
+
+pub slice-impl-Order-read-entries-preserved {𝓁} : slice-impl-Order-read-entries-preserved-goal {𝓁}
+slice-impl-Order-read-entries-preserved known =
+    let old = known.entries.invariant in
+    let next : known.entries.i + 1 ≡ (known.entries.i + 1) % (2 ^ 32) = omega in
+    let fits : known.entries.i < length known.entries.entries = omega in
+    let valid : known.in_ok-entry.field-0 < known.args.pictures =
+        grind only (known.ensure.ensures.value known.in_ok-ensure.is) in
+    let below = below_take_set known.args.pictures known.entries.entries known.entries.i known.in_ok-entry.field-0
+        old.3 fits valid in
+    let below_next = subst (λ n. Below known.args.pictures (take n (set known.entries.entries known.entries.i known.in_ok-entry.field-0)))
+        next below in
+    ((known.ranges-returned-r-2.r-invariant.short, known.ranges-returned-r-2.r-invariant.inside.0,
+        known.ranges-returned-r-2.r-invariant.inside.1), length-set _ _ _ ∙ old.1,
+        omega only (known.entries-test, known.requires), below_next)
+
 
 -- ---- Powers of 2
 
@@ -149,7 +182,13 @@ slice-impl-References-none-cast-result known = grind
 pub slice-impl-SliceHeader-read-prove {𝓁} : slice-impl-SliceHeader-read-prove-goal {𝓁}
 slice-impl-SliceHeader-read-prove known =
     (known.read_address-address.ensures.inside _ known.in_ok-address.is, grind_qf, grind_qf,
-        known.read-independent.ensures.named _ known.in_ok-independent.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+        known.read-independent.ensures.named _ known.in_ok-independent.is, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf,
+        elim known.if-present.branch [
+            | inl way ↦ grind (equal_clones, way.to_vec.ensures.value)
+            | inr way ↦ grind ],
+        elim known.if-present-2.branch [
+            | inl way ↦ grind (equal_clones, way.to_vec-then-present.ensures.value)
+            | inr way ↦ grind ], grind_qf, grind_qf)
 
 -- ---- Header writer
 

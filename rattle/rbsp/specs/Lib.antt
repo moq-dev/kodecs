@@ -1,3 +1,5 @@
+pub mod Allows
+
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.rbsp.types use bits-BitReader
 from native.List use get_elem?, length

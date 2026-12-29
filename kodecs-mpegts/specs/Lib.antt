@@ -1,0 +1,25 @@
+from Prim.Native.Nat use bit_xor, suc, zero, ◌%◌, ◌*◌, ◌^◌
+from RattleGenerated.Prelude use ℕ, ◌∷◌, cond
+from native.Bits use test_bit
+from std.List use List, []
+
+-- CRC-32/MPEG-2, Annex A. Feed the most significant bit first, without
+-- reflection or a final XOR. The specification has no lookup table.
+unfoldable pub crc_step : ℕ → ℕ
+crc_step crc = cond (test_bit crc 31)
+    (bit_xor (crc * 2 % 2 ^ 32) 0x04c11db7)
+    (crc * 2 % 2 ^ 32)
+
+unfoldable pub crc_steps : ℕ → ℕ → ℕ
+crc_steps zero crc = crc
+crc_steps (suc count) crc = crc_steps count (crc_step crc)
+
+unfoldable pub crc_byte : ℕ → ℕ → ℕ
+crc_byte byte crc = crc_steps 8 (bit_xor crc (byte * 2 ^ 24))
+
+abbrev pub crc32_from : ℕ → List ℕ → ℕ
+crc32_from crc [] = crc
+crc32_from crc (byte ∷ rest) = crc32_from (crc_byte byte crc) rest
+
+abbrev pub crc32 : List ℕ → ℕ
+crc32 bytes = crc32_from 0xffffffff bytes

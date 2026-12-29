@@ -5,6 +5,37 @@ use Rattle.rbsp.crate.given as given
 from Rattle.rbsp.specs use NoneBefore, Reads, left
 from RattleGenerated.Prelude use ⊤, length, ◌-◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌≡◌, ◌^◌
 
+
+abbrev pub bits-impl-BitReader-a-ebsp {𝓁} : given.bits-impl-BitReader-a-ebsp-given {𝓁, _}
+bits-impl-BitReader-a-ebsp = record {
+  bytes = λ now. (now.logical ≤ now.at) × (now.at ≤ length now.data.now) × (now.zeros ≤ 2);
+  bytes-measure = λ now. length now.data - now.at;
+}
+
+abbrev pub bits-impl-BitReader-a-advance {𝓁} : given.bits-impl-BitReader-a-advance-given {𝓁, _}
+bits-impl-BitReader-a-advance = record {
+  loop-logical = λ now. (now.physical ≤ length now.self.old.data.now) × (now.zeros ≤ 2);
+  loop-logical-measure = λ now. length now.self.data.now - now.physical;
+}
+
+abbrev pub bits-impl-BitReader-a-ahead {𝓁} : given.bits-impl-BitReader-a-ahead-given {𝓁, _}
+bits-impl-BitReader-a-ahead = record {
+  loop-i = λ now. (now.physical ≤ length now.self.now.data.now) × (now.zeros ≤ 2);
+  loop-i-measure = λ now. 8 - now.i + length now.self.data.now - now.physical;
+}
+
+abbrev pub bits-impl-BitReader-a-physical_at {𝓁} : given.bits-impl-BitReader-a-physical_at-given {𝓁, _}
+bits-impl-BitReader-a-physical_at = record {
+  loop-physical = λ now. (now.physical ≤ length now.self.now.data.now) × (now.zeros ≤ 2);
+  loop-physical-measure = λ now. length now.self.data.now - now.physical;
+}
+
+abbrev pub bits-impl-BitReader-a-all_zero_from {𝓁} : given.bits-impl-BitReader-a-all_zero_from-given {𝓁, _}
+bits-impl-BitReader-a-all_zero_from = record {
+  loop-i = λ now. (now.physical ≤ length now.self.now.data.now) × (now.zeros ≤ 2);
+  loop-i-measure = λ now. length now.self.data.now - now.physical;
+}
+
 abbrev pub bits-impl-BitReader-a-long_code {𝓁} : given.bits-impl-BitReader-a-long_code-given {𝓁, _}
 bits-impl-BitReader-a-long_code = record {
   zeros = λ now. Reads now.rest × (now.zeros ≤ 31) × (now.base + 1 ≡ 2 ^ now.zeros);
@@ -20,14 +51,11 @@ bits-impl-BitReader-a-finish = record { align = λ now. Reads now.rest; align-me
 abbrev pub bits-stop_bit {𝓁} : given.bits-stop_bit-given {𝓁, _}
 bits-stop_bit = record { zeros = λ now. now.end ≤ length now.data.now; zeros-measure = λ now. now.end }
 
-abbrev pub bits-last_bit {𝓁} : given.bits-last_bit-given {𝓁, _}
-bits-last_bit = record { bits = λ now. now.at ≤ 7; bits-measure = λ now. now.at }
+abbrev pub bits-last_bit {𝓁} : given.bits-last_bit-given {𝓁}
+bits-last_bit = record {}
 
-abbrev pub bits-ceil_log2 {𝓁} : given.bits-ceil_log2-given {𝓁, _}
-bits-ceil_log2 = record {
-  bits = λ now. (now.bits ≤ 32) × (now.power ≡ 2 ^ now.bits);
-  bits-measure = λ now. 32 - now.bits;
-}
+abbrev pub bits-ceil_log2 {𝓁} : given.bits-ceil_log2-given {𝓁}
+bits-ceil_log2 = record {}
 
 abbrev pub escape-unescape {𝓁} : given.escape-unescape-given {𝓁, _}
 escape-unescape = record {
@@ -36,7 +64,10 @@ escape-unescape = record {
 }
 
 abbrev pub escape-escape {𝓁} : given.escape-escape-given {𝓁, _}
-escape-escape = record { bytes = λ now. now.zeros ≤ 2 }
+escape-escape = record {
+  bytes = λ now. now.zeros ≤ 2;
+  bytes-measure = λ now. length now.payload - now.from;
+}
 
 abbrev pub annex_b-trim {𝓁} : given.annex_b-trim-given {𝓁, _}
 annex_b-trim = record { zeros = λ now. now.end ≤ length now.bytes.now; zeros-measure = λ now. now.end }

@@ -35,7 +35,6 @@ fuzz = []
 bytes = "1"
 kodecs-h264 = { path = "../kodecs-h264", version = "0.8.1", default-features = false }
 kodecs-h265 = { path = "../rattle/kodecs_h265", version = "0.5.0" }
-memchr = "2"
 rustc-hash = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 

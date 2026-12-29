@@ -109,9 +109,7 @@ fn load_some(from: &[u8], at: usize, count: usize) -> u8x32
     if count == 32 {
         return load(from, at);
     }
-    let mut lanes = [0u8; 32];
-    lanes[..count].copy_from_slice(&from[at..at + count]);
-    Simd::from_array(lanes)
+    u8x32::load_or(&from[at..at + count], Simd::splat(0))
 }
 
 /// One row of Q6 sums. The first weight is for the row that `src` starts with, and `row` has room for whole vectors.

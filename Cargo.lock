@@ -394,7 +394,6 @@ dependencies = [
  "bytes",
  "kodecs-h264",
  "kodecs-h265",
- "memchr",
  "proptest",
  "rustc-hash",
  "swole",

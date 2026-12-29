@@ -74,5 +74,4 @@ in `specs/Allows.antt`, staged automatically by `just/rattle.py` and `snek/src/p
 ## Related
 
 - [allows-fallible-alloc](/quest/m2/rattle-advanced-features/allows-fallible-alloc.md) - companion OOM-free certification for allocating container/protocol cores
-- [fast-scanning-and-h265-zero-alloc](/quest/m2/rattle-advanced-features/fast-scanning-and-h265-zero-alloc.md) - extends `no_more` to H.265 streaming slice-header parsing
 - [syntax-and-transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - concurrent `kodecs-h264` port kept unblocked by crate-default `allocations`

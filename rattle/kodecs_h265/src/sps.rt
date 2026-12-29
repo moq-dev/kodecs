@@ -740,16 +740,16 @@ impl Sps {
             },
             temporal_mvp_enabled_flag,
             strong_intra_smoothing_enabled_flag,
-            vui: if vui_parameters_present_flag { Some(vui_parameters.clone()) } else { None },
+            vui: if vui_parameters_present_flag { Some(vui_parameters) } else { None },
             extension_present_flag: extensions.present,
-            range: if has_range { Some(extensions.range.clone()) } else { None },
+            range: if has_range { Some(extensions.range) } else { None },
             multilayer_extension: if has_multilayer {
                 Some(SpsMultilayerExtension { inter_view_mv_vert_constraint_flag: extensions.inter_view_mv_vert_constraint })
             } else {
                 None
             },
             three_d_extension: if has_three_d { Some(()) } else { None },
-            scc: if has_screen { Some(extensions.screen.clone()) } else { None },
+            scc: if has_screen { Some(extensions.screen) } else { None },
             extension_4bits: extensions.more,
             min_cb_log2_size_y: blocks.min_coding_minus3 as u32 + 3,
             ctb_log2_size_y: blocks.tree() as u32,
