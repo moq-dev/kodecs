@@ -242,3 +242,5 @@ The spectral, scalefactor, window-band, QMF, SBR and PS tables use
 ISO/IEC 14496-3 values via oxideav-aac 0.2.0 (MIT). LICENSE has both
 copyright notices. The `books.py`, `tables.py` and `he_tables.py` scripts
 reproduce the large lookup tables.
+
+The native-Rattle codec modules are certified with `specs/Allows.antt` as `no_more` paths. Their MIR permits no heap allocation or system call. The thin Rust adapters remain covered by the crate tests.

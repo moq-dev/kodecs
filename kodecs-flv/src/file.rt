@@ -2,7 +2,7 @@
 
 use core::slice::are_bytes;
 
-#[derive(Clone, Copy, Drop, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum Error {
     Short,
     Header,

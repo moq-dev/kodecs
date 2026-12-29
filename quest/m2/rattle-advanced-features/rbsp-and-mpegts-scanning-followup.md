@@ -89,5 +89,5 @@ Decided 2026-12-29 (maintainer, `/quest-plan` audit of `#827`):
 
 ## Related
 
-- [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md) - keep `rbsp::bits` and `rbsp::start_code` certified `no_more`
+- [kodecs#821](https://github.com/moq-dev/kodecs/pull/821) - the completed `rbsp::bits` and `rbsp::start_code` `no_more` certification
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - per-function AVX2 if `kodecs-mpegts` needs 256-bit start-code search

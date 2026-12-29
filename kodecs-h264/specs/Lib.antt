@@ -1,3 +1,4 @@
+pub mod Allows
 -- What motion compensation and the CABAC engine compute, and what the decoded picture buffer promises.
 pub mod Dpb
 pub from Dpb use *

@@ -60,3 +60,5 @@ Run `cargo test -p kodecs-yuv -- --nocapture` for error and PSNR measurements.
 
 Git builds use the pinned snek via the workspace development shell.
 `just rattle-package` materializes Rust in the archive for offline Cargo builds.
+
+The native-Rattle pixel modules are certified with `specs/Allows.antt` as `no_more` paths. Their MIR permits no heap allocation or system call. The thin Rust adapters remain covered by the crate tests.

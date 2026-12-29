@@ -1,3 +1,4 @@
+pub mod Allows
 from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌≤◌
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌

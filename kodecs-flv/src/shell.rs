@@ -533,11 +533,12 @@ fn parse_tracks<'a, D: Payload<'a>>(header: MediaHeader, bytes: &'a [u8]) -> Res
 }
 
 fn append(out: &mut Vec<u8>, header: MediaHeader, id: u8, (cts, payload): (i32, &[u8])) -> Result<(), Error> {
-	let prefix = write_track(header, out.is_empty(), id, header.codec, cts, payload.len()).map_err(Error::from_core)?;
-	if prefix.len() + payload.len() > 0xff_ffff - out.len() {
+	let (prefix, prefix_len) =
+		write_track(header, out.is_empty(), id, header.codec, cts, payload.len()).map_err(Error::from_core)?;
+	if prefix_len + payload.len() > 0xff_ffff - out.len() {
 		return Err(Error::TooLarge);
 	}
-	out.extend_from_slice(&prefix);
+	out.extend_from_slice(&prefix[..prefix_len]);
 	out.extend_from_slice(payload);
 	Ok(())
 }

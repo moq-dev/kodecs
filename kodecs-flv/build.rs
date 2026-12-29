@@ -73,7 +73,7 @@ fn validate() {
 
 fn emit(out: &Path) {
 	watch_rattle_sources("src");
-	for path in ["../snek.toml", "../just/rattle.py", "proofs"] {
+	for path in ["../snek.toml", "../just/rattle.py", "proofs", "specs"] {
 		println!("cargo::rerun-if-changed={path}");
 	}
 	let status = Command::new("python")

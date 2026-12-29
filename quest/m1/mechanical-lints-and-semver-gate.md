@@ -14,8 +14,7 @@ Non-goals: eliminating the last handwritten SIMD `unsafe` in
 `kodecs-h264/src/encode/kernels.rs` (owned by
 [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md)); adding
 `specs/Allows.antt` to the remaining uncertified crates (owned by
-[allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md),
-[srt-fallible-alloc](/quest/m2/rattle-advanced-features/srt-fallible-alloc.md),
+[srt-fallible-alloc](/quest/m2/rattle-advanced-features/srt-fallible-alloc.md)
 and [shrink-rust-shells](/quest/m2/shrink-rust-shells/kodecs-mpegts.md));
 changing `just/nightly.just`'s full-workspace `just semver` semantics on
 breaking-commit detection.
@@ -88,5 +87,5 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 ## Related
 
 - [rattle-ref-unwind-safe](/quest/m0/rattle-ref-unwind-safe.md) - restores `RefUnwindSafe` across Rattle crates after `#831`
-- [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md) - shrinks the `specs/Allows.antt` allowlist
+- [kodecs#821](https://github.com/moq-dev/kodecs/pull/821) - shrinks the `specs/Allows.antt` allowlist
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - retires the last `kodecs-h264/src/encode/kernels.rs` entry from the `unsafe` allowlist

@@ -94,3 +94,5 @@ translation to Rust, generated runtime, safe slice and allocation adapters
 and wire compatibility. Tests and fuzz targets check those separately.
 Git builds emit Rust from the recorded MIR. The packaged crate includes the
 generated source and builds offline with plain Cargo.
+
+The native-Rattle framing and media modules are certified with `specs/Allows.antt` as `no_more` paths. Their MIR permits no heap allocation or system call. The thin Rust adapters remain covered by the crate tests.

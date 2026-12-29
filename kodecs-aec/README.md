@@ -148,3 +148,5 @@ looks for calls that make the output or the telemetry not finite. A test counts
 allocations.
 
 This crate is BSD-3-Clause licensed. See `LICENSE`.
+
+The native-Rattle processing modules are certified with `specs/Allows.antt` as `no_more` paths. Their MIR permits no heap allocation or system call. The thin Rust adapters remain covered by the crate tests.

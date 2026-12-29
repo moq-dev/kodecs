@@ -34,9 +34,7 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass):
      and
    - `rattle/kodecs_h265/src/dpb.rt` (translating cleanly to
      `rattle/kodecs_h265/src/dpb.rs`).
-2. Extend `kodecs-h264/specs/Allows.antt` (added by
-   [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md)
-   in open PR [#821](https://github.com/moq-dev/kodecs/pull/821)) with `"dpb"`
+2. Extend `kodecs-h264/specs/Allows.antt` with `"dpb"`
    as `no_more`, and extend the existing `rattle/kodecs_h265/specs/Allows.antt`
    with `"dpb"` as `no_more` (preserving all of its existing `nal`, `poc`,
    `error`, and `parser` `no_more` entries). Update both crates' `README.md`
@@ -50,17 +48,13 @@ Decided 2026-12-29 (`/quest-plan` long-term direction pass):
 
 - linux - run `just rattle-prove`, `just ci`, and `just rattle-package`.
 
-## Required
-
-- [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md) - creates `kodecs-h264/specs/Allows.antt` (in open PR `#821`) before this quest adds the `"dpb"` `no_more` entry
-
 ## Waiting
 
 - kixel-ai/rattle: [kixel-ai/rattle#121](https://github.com/kixel-ai/rattle/issues/121) (allow fixed-storage Rattle `Model`s to name concrete source types in generic `Core`) merged and shipped in a `snek` release pinned by `kodecs`; verify with `gh issue view 121 -R kixel-ai/rattle` and root `snek.toml`.
 
 ## Related
 
-- [kodecs#821](https://github.com/moq-dev/kodecs/pull/821) - open PR certifying initial `no_more` Rattle cores and splitting out `#836`
+- [kodecs#821](https://github.com/moq-dev/kodecs/pull/821) - certifies initial `no_more` Rattle cores and splits out `#836`
 
 ## Closes
 

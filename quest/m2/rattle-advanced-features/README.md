@@ -84,7 +84,8 @@ Shared rules for every child quest:
 
 ## Related
 
-- [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md)
+- [dpb-fixed-storage-no-more](/quest/m2/rattle-advanced-features/dpb-fixed-storage-no-more.md) - H.264 and H.265 DPB fixed storage, waiting on [rattle#121](https://github.com/kixel-ai/rattle/issues/121)
+- [opus-box-no-more](/quest/m2/rattle-advanced-features/opus-box-no-more.md) - Opus `no_more` proof directly over `Box`, waiting on [rattle#144](https://github.com/kixel-ai/rattle/issues/144)
 - [kodecs#835](https://github.com/moq-dev/kodecs/issues/835)
 - [validated AMF0 and FLV cursor replay](/quest/m2/rattle-advanced-features/proof-hygiene-and-table-reflection.md)
 - [rbsp-and-mpegts-scanning-followup](/quest/m2/rattle-advanced-features/rbsp-and-mpegts-scanning-followup.md) - fixes `#827` start-code SIMD regression, escaped `finish_extension`, and scanning/CRC benchmarks

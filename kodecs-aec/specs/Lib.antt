@@ -1,3 +1,4 @@
+pub mod Allows
 use RattleFloats.Ieee as F
 from RattleFloats.Ieee use Float, binary32
 from RattleFloats.Value use IsFinite, val
