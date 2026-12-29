@@ -148,8 +148,8 @@ opus_packet='0xf8, 0x9f, 0xe1, 0x86, 0x67, 0x49, 0x9d, 0x62, 0xe7, 0xeb, 0xab, 0
 opus_decode=$(cat <<RS
 fn main() {
     let packet = [$opus_packet];
-    let mapping = kodecs_opus::Mapping::family0(1).unwrap();
-    let mut decoder = kodecs_opus::Decoder::new(48_000, &mapping).unwrap();
+    let mapping = kodecs_opus::Mapping::mono();
+    let mut decoder = kodecs_opus::Decoder::new(kodecs_opus::SampleRate::Hz48000, &mapping).unwrap();
     let mut pcm = [0i16; 960];
     let samples = decoder.decode(&packet, &mut pcm).unwrap();
     std::hint::black_box((samples, pcm[0]));
@@ -161,11 +161,11 @@ probe opus-decode kodecs-opus '' "$opus_decode"
 opus_roundtrip=$(cat <<'RS'
 fn main() {
     let pcm: Vec<i16> = (0..960).map(|i| ((i as f32 * 0.1).sin() * 12000.0) as i16).collect();
-    let mut encoder = kodecs_opus::Encoder::new(48_000, 1, kodecs_opus::Application::Audio).unwrap();
+    let mut encoder = kodecs_opus::Encoder::new(kodecs_opus::SampleRate::Hz48000, kodecs_opus::Channels::Mono, kodecs_opus::Application::Audio).unwrap();
     let mut packet = [0u8; 4000];
     let length = encoder.encode(&pcm, &mut packet).unwrap();
-    let mapping = kodecs_opus::Mapping::family0(1).unwrap();
-    let mut decoder = kodecs_opus::Decoder::new(48_000, &mapping).unwrap();
+    let mapping = kodecs_opus::Mapping::mono();
+    let mut decoder = kodecs_opus::Decoder::new(kodecs_opus::SampleRate::Hz48000, &mapping).unwrap();
     let mut decoded = [0i16; 960];
     let samples = decoder.decode(&packet[..length], &mut decoded).unwrap();
     std::hint::black_box((length, samples, decoded[0]));

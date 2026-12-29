@@ -183,7 +183,7 @@ impl Library {
 		let application = match config.application {
 			Application::Voip => OPUS_APPLICATION_VOIP,
 			Application::Audio => OPUS_APPLICATION_AUDIO,
-			_ => return Err(Error::Unimplemented),
+			_ => return Err(Error::BadArg),
 		};
 		let mut err = 0;
 		let (inner, surround) = if config.channels <= 2 {
@@ -248,8 +248,6 @@ fn check(code: c_int) -> Result<c_int, Error> {
 		-1 => Err(Error::BadArg),
 		-2 => Err(Error::BufferTooSmall),
 		-4 => Err(Error::InvalidPacket),
-		-5 => Err(Error::Unimplemented),
-		-6 => Err(Error::InvalidState),
 		-7 => Err(Error::AllocFail),
 		_ => Err(Error::Internal),
 	}
@@ -286,8 +284,7 @@ impl Decoder {
 	fn float(&mut self, packet: &[u8], pcm: &mut [f32], fec: bool) -> Result<usize, Error> {
 		let len = i32::try_from(packet.len()).map_err(|_| Error::BadArg)?;
 		let frame_size = c_int::try_from(pcm.len() / self.channels).map_err(|_| Error::BadArg)?;
-		// A lost packet is a zero length, which libopus conceals without reading `packet`, as
-		// kodecs-opus's wrapper passes it.
+		// A zero length asks libopus to conceal without reading `packet`.
 		// SAFETY: `inner` is live, libopus reads `len` bytes of `packet` and writes at most
 		// `frame_size * channels` samples, within `pcm`.
 		let samples = unsafe {
@@ -311,6 +308,14 @@ impl Decode for Decoder {
 
 	fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
 		self.int(packet, pcm, false)
+	}
+
+	fn conceal(&mut self, pcm: &mut [f32]) -> Result<usize, Error> {
+		self.float(&[], pcm, false)
+	}
+
+	fn conceal_i16(&mut self, pcm: &mut [i16]) -> Result<usize, Error> {
+		self.int(&[], pcm, false)
 	}
 
 	fn decode_fec(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
@@ -438,7 +443,7 @@ impl Encode for Encoder {
 			Signal::Auto => OPUS_AUTO,
 			Signal::Voice => OPUS_SIGNAL_VOICE,
 			Signal::Music => OPUS_SIGNAL_MUSIC,
-			_ => return Err(Error::Unimplemented),
+			_ => return Err(Error::BadArg),
 		};
 		self.ctl(OPUS_SET_SIGNAL_REQUEST, signal)
 	}
@@ -452,7 +457,7 @@ impl Encode for Encoder {
 			InbandFec::Off => 0,
 			InbandFec::On => 1,
 			InbandFec::ExceptMusic => 2,
-			_ => return Err(Error::Unimplemented),
+			_ => return Err(Error::BadArg),
 		};
 		self.ctl(OPUS_SET_INBAND_FEC_REQUEST, value)
 	}

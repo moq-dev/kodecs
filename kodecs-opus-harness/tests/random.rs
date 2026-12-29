@@ -58,13 +58,21 @@ fn random_packets_match_libopus() {
 				if packet.is_empty() && room == 0 {
 					continue;
 				}
-				let expected = reference.decode(&packet, &mut expected_pcm[..room * channels]);
+				let run = |decoder: &mut dyn Decode, pcm: &mut [f32]| {
+					let pcm = &mut pcm[..room * channels];
+					if packet.is_empty() {
+						decoder.conceal(pcm)
+					} else {
+						decoder.decode(&packet, pcm)
+					}
+				};
+				let expected = run(reference.as_mut(), &mut expected_pcm);
 				if let Ok(samples) = expected
 					&& !packet.is_empty()
 				{
 					last = samples;
 				}
-				let actual = ours.decode(&packet, &mut actual_pcm[..room * channels]);
+				let actual = run(ours.as_mut(), &mut actual_pcm);
 				let same = match (expected, actual) {
 					(Ok(e), Ok(a)) => {
 						e == a

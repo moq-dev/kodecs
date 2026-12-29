@@ -15,11 +15,11 @@ mixed content or `Application::Voip` for speech. The encoder takes a channel
 count and the decoder takes a channel mapping.
 
 ```rust
-use kodecs_opus::{Application, Decoder, Encoder, Mapping};
+use kodecs_opus::{Application, Channels, Decoder, Encoder, Mapping, SampleRate};
 
 fn main() -> Result<(), kodecs_opus::Error> {
-    let mut encoder = Encoder::new(48_000, 2, Application::Audio)?;
-    let mut decoder = Decoder::new(48_000, &Mapping::family0(2)?)?;
+    let mut encoder = Encoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)?;
+    let mut decoder = Decoder::new(SampleRate::Hz48000, &Mapping::stereo())?;
     let mut packet = [0; 4000];
     let len = encoder.encode(&[0; 960 * 2], &mut packet)?;
     let mut pcm = [0; 5760 * 2];
@@ -36,15 +36,21 @@ Run `nix develop --command cargo run -p kodecs-opus --example roundtrip` in the 
 
 - Decode counts are samples **per channel**. `decode` soft-clips received
   audio before conversion to `i16`. `decode_float` returns unclipped `f32`.
-  `set_gain` takes Q7.8 dB, so 256 adds 1 dB.
-- Passing `&[]` requests packet loss concealment (PLC) for as much as
-  `pcm.len() / channels` holds, capped at 120 ms. Slice to
-  `&mut pcm[..expected * channels]` for a known loss in multiples of 2.5 ms.
+  Use `decoder.set_gain(Gain::from_db(-3.0)?)` or pass an OpusHead's
+  signed output gain through `Gain::from_q7_8`.
+- Use `SampleRate::try_from(hz)?` for dynamic rates and
+  `Mapping::new(streams, coupled, table)?` for multistream output.
+  `encoder.set_bitrate` takes a `NonZeroU32` in bits per second.
+- Empty packets return `Error::InvalidPacket`. For packet loss concealment
+  (PLC), call `decoder.conceal(&mut pcm[..expected * decoder.channels()])?`
+  or `conceal_float`. All output buffers must hold whole interleaved samples.
+  PLC and FEC require the exact gap, a positive multiple of 2.5 ms up to
+  120 ms per call. Split longer losses across calls.
 - For a valid single-stream packet, multiply `packet::samples_per_frame`'s
   value by `packet::frame_sizes(packet)?.len()` to get samples per channel.
   A 4000-byte packet buffer fits many common rates. Use `1276 * 6` bytes
   for the encoder's full multi-frame budget.
-- To align a recording, pad the input with silence to cover `encoder.lookahead()?`
+- To align a recording, pad the input with silence to cover `encoder.lookahead()`
   samples per channel, encode complete packets and skip that delay once at the
   start of the decoded audio. Trim the result to the original length.
 
@@ -64,7 +70,7 @@ For a missing 20 ms mono packet at 48 kHz, call
 `decode_fec_float` and `decode_float` for floating-point samples.
 
 Use the next packet only if it is already available at the playout deadline.
-Otherwise call `decode(&[], ...)` for concealment. For longer gaps the decoder
+Otherwise call `decoder.conceal(&mut missing[..960])?`. For longer gaps the decoder
 conceals the prefix and tries to recover the final interval. The carrier
 must still be decoded normally. `packet::has_lbrr` reports the first frame's
 redundancy flags for single-stream packets. For multistream, pass the full

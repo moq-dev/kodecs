@@ -1,7 +1,16 @@
 //! The encoder, which is in Rattle, behind its allocation.
 
-use super::{Error, heap_array};
+use std::num::NonZeroU32;
+
+use super::{Error, SampleRate, heap_array};
 use crate::api::{self, OpusApplication, OpusEncodeError, OpusEncoder, OpusFec, OpusSignal};
+
+/// Channel layout of the interleaved encoder input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channels {
+	Mono,
+	Stereo,
+}
 
 /// What an [`Encoder`] tunes for, fixed when it is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,8 +56,8 @@ const MAX_INPUT: usize = 2 * 5760;
 /// A mono or stereo Opus encoder.
 ///
 /// ```
-/// use kodecs_opus::{Application, Encoder};
-/// let mut encoder = Encoder::new(48_000, 2, Application::Audio)?;
+/// use kodecs_opus::{Application, Channels, Encoder, SampleRate};
+/// let mut encoder = Encoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)?;
 /// let pcm = [0i16; 960 * 2];
 /// let mut packet = [0; 1276];
 /// let len = encoder.encode(&pcm, &mut packet)?;
@@ -62,59 +71,49 @@ pub struct Encoder {
 }
 
 impl Encoder {
-	/// Encode `channels` (1 or 2) interleaved at `sample_rate`, which is 8, 12,
-	/// 16, 24, or 48 kHz.
-	pub fn new(sample_rate: u32, channels: u8, application: Application) -> Result<Self, Error> {
-		let rate = api::sample_rate(sample_rate).ok_or(Error::BadArg)?;
-		if !(1..=2).contains(&channels) {
-			return Err(Error::BadArg);
-		}
+	/// Encode interleaved mono or stereo audio at `rate`.
+	pub fn new(rate: SampleRate, channels: Channels, application: Application) -> Result<Self, Error> {
 		let application = match application {
 			Application::Voip => OpusApplication::Voip,
 			Application::Audio => OpusApplication::Audio,
 		};
 		Ok(Self {
-			state: heap_array(|| api::opus_encoder(rate, channels == 2, application))?,
+			state: heap_array(|| api::opus_encoder(rate, channels == Channels::Stereo, application))?,
 			input: Vec::new(),
 		})
 	}
 
 	/// The target bitrate in bits per second.
-	pub fn bitrate(&self) -> Result<u32, Error> {
-		Ok(self.state[0].bitrate() as u32)
+	pub fn bitrate(&self) -> u32 {
+		self.state[0].bitrate() as u32
 	}
 
-	/// Target `bitrate` bits per second, clamped to what the configuration can code,
-	/// 500 to 750,000 per channel. Zero and values past `i32::MAX`, which libopus cannot take,
-	/// are errors.
-	pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
-		let Some(bitrate) = i32::try_from(bitrate).ok().filter(|&bitrate| bitrate > 0) else {
-			return Err(Error::BadArg);
-		};
+	/// Target bits per second, clamped to at least 500 and at most 750,000
+	/// times the channel count. Values above `i32::MAX` return [`Error::BadArg`].
+	pub fn set_bitrate(&mut self, bitrate: NonZeroU32) -> Result<(), Error> {
+		let bitrate = i32::try_from(bitrate.get()).map_err(|_| Error::BadArg)?;
 		self.state[0].set_bitrate(bitrate);
 		Ok(())
 	}
 
 	/// Hint what the input is.
-	pub fn set_signal(&mut self, signal: Signal) -> Result<(), Error> {
+	pub fn set_signal(&mut self, signal: Signal) {
 		self.state[0].set_signal(match signal {
 			Signal::Auto => OpusSignal::Auto,
 			Signal::Voice => OpusSignal::Voice,
 			Signal::Music => OpusSignal::Music,
 		});
-		Ok(())
 	}
 
 	/// Turn discontinuous transmission on or off: when on, silence codes as
 	/// occasional keep-alive packets instead of full frames.
-	pub fn set_dtx(&mut self, dtx: bool) -> Result<(), Error> {
+	pub fn set_dtx(&mut self, dtx: bool) {
 		self.state[0].set_dtx(dtx);
-		Ok(())
 	}
 
 	/// Whether the last packet encoded was discontinuous transmission.
-	pub fn in_dtx(&self) -> Result<bool, Error> {
-		Ok(self.state[0].in_dtx())
+	pub fn in_dtx(&self) -> bool {
+		self.state[0].in_dtx()
 	}
 
 	/// The range coder's state after the last packet, as `OPUS_GET_FINAL_RANGE` reports it: a
@@ -127,8 +126,8 @@ impl Encoder {
 	/// Samples per channel the encoder delays its input by, at its sample rate.
 	/// To align a recording, pad the input with at least this much silence to a packet
 	/// boundary, then skip this many samples per channel once at the start of the output.
-	pub fn lookahead(&self) -> Result<usize, Error> {
-		Ok(self.state[0].lookahead())
+	pub fn lookahead(&self) -> usize {
+		self.state[0].lookahead()
 	}
 
 	/// Request in-band redundancy. Set an expected loss percentage as well.
@@ -151,9 +150,8 @@ impl Encoder {
 	}
 
 	/// Reset codec history, keeping settings and libopus's FEC rate hysteresis.
-	pub fn reset(&mut self) -> Result<(), Error> {
+	pub fn reset(&mut self) {
 		self.state[0].reset();
-		Ok(())
 	}
 
 	/// Encode one frame of interleaved `pcm` into `packet`, returning the packet's length.

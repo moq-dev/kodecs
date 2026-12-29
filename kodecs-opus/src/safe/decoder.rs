@@ -1,44 +1,109 @@
 //! The decoder, whose streams are in Rattle, behind their allocations.
 
-use super::Error;
-use crate::api::{self, DecodeError, OpusStream, SampleRate};
+use super::{Error, SampleRate};
+use crate::api::{self, DecodeError, DecodeMode, OpusStream};
+
+/// Decoder output gain, in the signed Q7.8 dB units used by OpusHead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gain(i16);
+
+impl Gain {
+	/// No change in level.
+	pub const ZERO: Self = Self(0);
+
+	/// Use the OpusHead output gain directly (256 means +1 dB).
+	pub const fn from_q7_8(raw: i16) -> Self {
+		Self(raw)
+	}
+
+	/// Gain in units of 1/256 dB.
+	pub const fn q7_8(self) -> i16 {
+		self.0
+	}
+
+	/// Round to the nearest 1/256 dB, with ties away from zero.
+	/// Reject non-finite values and levels outside -128 to +127.99609375 dB.
+	pub fn from_db(db: f32) -> Result<Self, Error> {
+		let raw = db * 256.0;
+		if !(f32::from(i16::MIN)..=f32::from(i16::MAX)).contains(&raw) {
+			return Err(Error::BadArg);
+		}
+		Ok(Self(raw.round() as i16))
+	}
+}
 
 /// How a multistream packet's Opus streams map to output channels (RFC 7845 §5.1.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mapping {
-	/// Opus streams in each packet.
-	pub streams: u8,
-	/// How many of those streams are stereo; they come first.
-	pub coupled: u8,
-	/// For each output channel, the decoded channel it takes: the left and right
-	/// of each coupled stream, then each mono stream. 255 is silence.
-	pub table: Vec<u8>,
+	streams: u8,
+	coupled: u8,
+	table: Vec<u8>,
 }
 
 impl Mapping {
-	/// A mono or stereo stream (channel mapping family 0): one stream, coupled when stereo.
-	pub fn family0(channels: u8) -> Result<Self, Error> {
-		let Some((streams, coupled, table)) = api::family0(channels) else {
+	/// One mono stream and one output channel.
+	pub fn mono() -> Self {
+		Self {
+			streams: 1,
+			coupled: 0,
+			table: vec![0],
+		}
+	}
+
+	/// One coupled stream, left then right.
+	pub fn stereo() -> Self {
+		Self {
+			streams: 1,
+			coupled: 1,
+			table: vec![0, 1],
+		}
+	}
+
+	/// Map 1 to 255 decoded channels to 1 to 255 output channels.
+	/// The first `coupled` of `streams` are stereo. Each table entry selects
+	/// a zero-based decoded channel (stereo pairs first, then mono), or 255 for silence.
+	pub fn new(streams: u8, coupled: u8, table: Vec<u8>) -> Result<Self, Error> {
+		if !api::valid_mapping(streams, coupled, &table) {
 			return Err(Error::BadArg);
-		};
+		}
 		Ok(Self {
 			streams,
 			coupled,
-			table: table[..usize::from(channels)].to_vec(),
+			table,
 		})
+	}
+
+	/// Opus streams in each packet.
+	pub fn streams(&self) -> u8 {
+		self.streams
+	}
+
+	/// Number of leading stereo streams.
+	pub fn coupled(&self) -> u8 {
+		self.coupled
+	}
+
+	/// Output channels per interleaved sample.
+	pub fn channels(&self) -> usize {
+		self.table.len()
+	}
+
+	/// Source channel for each output channel, or 255 for silence.
+	pub fn table(&self) -> &[u8] {
+		&self.table
 	}
 }
 
 /// An Opus decoder for any channel mapping, mono and stereo included.
 ///
 /// ```
-/// use kodecs_opus::{Decoder, Mapping};
-/// let mapping = Mapping::family0(2)?;
-/// let mut decoder = Decoder::new(48_000, &mapping)?;
-/// decoder.set_gain(-3 * 256)?; // -3 dB in Q7.8.
+/// use kodecs_opus::{Decoder, Gain, Mapping, SampleRate};
+/// let mapping = Mapping::stereo();
+/// let mut decoder = Decoder::new(SampleRate::Hz48000, &mapping)?;
+/// decoder.set_gain(Gain::from_db(-3.0)?);
 /// let mut pcm = [0.0; 5760 * 2];
 /// // Conceal just the missing 20 ms, even though the buffer holds 120 ms.
-/// let samples = decoder.decode_float(&[], &mut pcm[..960 * 2])?;
+/// let samples = decoder.conceal_float(&mut pcm[..960 * 2])?;
 /// assert_eq!(samples, 960);
 /// # Ok::<(), kodecs_opus::Error>(())
 /// ```
@@ -51,16 +116,11 @@ pub struct Decoder {
 }
 
 impl Decoder {
-	/// Decode `mapping` to its channels at `sample_rate`, which is 8, 12, 16, 24, or 48 kHz.
-	/// For mono or stereo, use `Mapping::family0(channels)?`. Returned counts are samples per
-	/// channel, so use `&pcm[..count * channels]` for the interleaved output.
-	pub fn new(sample_rate: u32, mapping: &Mapping) -> Result<Self, Error> {
-		let rate = api::sample_rate(sample_rate).ok_or(Error::BadArg)?;
+	/// Decode to the output channels in `mapping` at `rate`.
+	/// Use [`Mapping::mono`] or [`Mapping::stereo`] for a single stream.
+	pub fn new(rate: SampleRate, mapping: &Mapping) -> Result<Self, Error> {
 		let streams = usize::from(mapping.streams);
 		let coupled = usize::from(mapping.coupled);
-		if !api::valid_mapping(mapping.streams, mapping.coupled, &mapping.table) {
-			return Err(Error::BadArg);
-		}
 		let mut decoders = Vec::new();
 		decoders.try_reserve_exact(streams).map_err(|_| Error::AllocFail)?;
 		for index in 0..streams {
@@ -68,7 +128,7 @@ impl Decoder {
 		}
 		// One stream's samples of the longest packet, 120 ms, so no decode allocates.
 		let mut scratch = Vec::new();
-		let scratch_len = rate.hz() * 3 / 25 * if coupled > 0 { 2 } else { 1 };
+		let scratch_len = rate.hz() as usize * 3 / 25 * if coupled > 0 { 2 } else { 1 };
 		scratch.try_reserve_exact(scratch_len).map_err(|_| Error::AllocFail)?;
 		scratch.resize(scratch_len, 0.0);
 		Ok(Self {
@@ -79,26 +139,29 @@ impl Decoder {
 		})
 	}
 
-	/// Scale the output by `gain` in Q7.8 dB (1/256 dB), as an OpusHead's output gain is.
-	/// Resets keep it.
-	pub fn set_gain(&mut self, gain: i16) -> Result<(), Error> {
-		for stream in &mut self.streams {
-			stream.set_gain(gain);
-		}
-		Ok(())
+	/// Number of interleaved output channels.
+	pub fn channels(&self) -> usize {
+		self.table.len()
 	}
 
-	/// Decode `packet` into interleaved `pcm` without soft clipping, returning samples per channel.
-	///
-	/// An empty `packet` was lost: the decoder conceals as many samples per channel
-	/// as `pcm` holds, a multiple of 2.5 ms, but at most 120 ms per call, so a longer
-	/// gap takes several calls, each advancing by the count returned. Otherwise
-	/// `pcm` must hold the whole packet, up to 120 ms.
-	///
-	/// `pcm` is room, not an exact size: samples past 120 ms, or short of one for every
-	/// channel, stay untouched. [`Self::decode_fec`] instead rejects such a buffer.
+	/// Output sample rate.
+	pub fn sample_rate(&self) -> SampleRate {
+		self.rate
+	}
+
+	/// Scale the output starting with the next call. Resets keep the gain.
+	pub fn set_gain(&mut self, gain: Gain) {
+		for stream in &mut self.streams {
+			stream.set_gain(gain.q7_8());
+		}
+	}
+
+	/// Decode a nonempty packet into unclipped interleaved PCM, returning samples per channel.
+	/// The buffer must hold the whole packet and end on a channel boundary.
+	/// Samples beyond the packet stay untouched. An empty packet returns [`Error::InvalidPacket`].
+	/// For a lost packet, use [`Self::conceal_float`] or [`Self::decode_fec_float`].
 	pub fn decode_float(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
-		self.floats(packet, pcm, false)
+		self.floats(packet, pcm, DecodeMode::Decode)
 	}
 
 	/// Decode to interleaved signed 16-bit PCM, returning samples per channel.
@@ -106,7 +169,19 @@ impl Decoder {
 	/// Packet loss and buffer sizes follow [`Self::decode_float`]. Soft clipping
 	/// carries across received packets until a reset or a received float decode.
 	pub fn decode(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
-		self.integers(packet, pcm, false)
+		self.integers(packet, pcm, DecodeMode::Decode)
+	}
+
+	/// Conceal a lost interval, filling `pcm` and returning samples per channel.
+	/// Supply exactly the missing audio's interleaved length, a positive multiple
+	/// of 2.5 ms up to 120 ms. Split longer gaps across calls.
+	pub fn conceal(&mut self, pcm: &mut [i16]) -> Result<usize, Error> {
+		self.integers(&[], pcm, DecodeMode::Conceal)
+	}
+
+	/// Conceal a lost interval as interleaved floats. See [`Self::conceal`].
+	pub fn conceal_float(&mut self, pcm: &mut [f32]) -> Result<usize, Error> {
+		self.floats(&[], pcm, DecodeMode::Conceal)
 	}
 
 	/// Recover the missing interval immediately before `next_packet` into signed PCM.
@@ -115,17 +190,14 @@ impl Decoder {
 	/// Like libopus, a multistream decoder requires room for the whole carrier.
 	/// Returns the number of samples written per channel.
 	///
-	/// Unlike [`Self::decode`], which takes any larger buffer and returns how much it
-	/// filled, this returns [`Error::BadArg`] when `pcm` is longer than 120 ms or ends
-	/// partway through a sample, even if `next_packet` is empty. Recovered audio goes at
-	/// the end of `pcm`, right before the carrier, so filling only part of a missized
-	/// buffer would put it at the wrong time.
+	/// An empty carrier returns [`Error::InvalidPacket`]. The same exact buffer
+	/// length requirements as [`Self::conceal`] apply.
 	///
 	/// ```
-	/// use kodecs_opus::{Application, Decoder, Encoder, InbandFec, Mapping};
+	/// use kodecs_opus::{Application, Channels, Decoder, Encoder, InbandFec, Mapping, SampleRate};
 	///
-	/// let mut sender = Encoder::new(48_000, 1, Application::Voip)?;
-	/// sender.set_bitrate(32_000)?;
+	/// let mut sender = Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)?;
+	/// sender.set_bitrate(std::num::NonZeroU32::new(32_000).unwrap())?;
 	/// sender.set_inband_fec(InbandFec::On);
 	/// sender.set_packet_loss_perc(10)?;
 	/// let mut packet = [0; 4000];
@@ -133,39 +205,39 @@ impl Decoder {
 	/// sender.encode(&[0; 960], &mut packet)?;
 	/// let len = sender.encode(&[0; 960], &mut packet)?;
 	/// let next = &packet[..len];
-	/// let mut receiver = Decoder::new(48_000, &Mapping::family0(1)?)?;
+	/// let mut receiver = Decoder::new(SampleRate::Hz48000, &Mapping::mono())?;
 	/// let mut audio = [0; 1920];
 	/// receiver.decode_fec(next, &mut audio[..960])?;
 	/// receiver.decode(next, &mut audio[960..])?;
 	/// # Ok::<(), kodecs_opus::Error>(())
 	/// ```
 	pub fn decode_fec(&mut self, next_packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error> {
-		self.integers(next_packet, pcm, true)
+		self.integers(next_packet, pcm, DecodeMode::Fec)
 	}
 
 	/// Recover a missing interval as interleaved floats. See [`Self::decode_fec`].
 	pub fn decode_fec_float(&mut self, next_packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
-		self.floats(next_packet, pcm, true)
+		self.floats(next_packet, pcm, DecodeMode::Fec)
 	}
 
-	fn floats(&mut self, packet: &[u8], pcm: &mut [f32], fec: bool) -> Result<usize, Error> {
+	fn floats(&mut self, packet: &[u8], pcm: &mut [f32], mode: DecodeMode) -> Result<usize, Error> {
 		let Self {
 			rate,
 			streams,
 			table,
 			scratch,
 		} = self;
-		api::decode_floats(streams, *rate, table, scratch, packet, pcm, fec).map_err(error)
+		api::decode_floats(streams, *rate, table, scratch, packet, pcm, mode).map_err(error)
 	}
 
-	fn integers(&mut self, packet: &[u8], pcm: &mut [i16], fec: bool) -> Result<usize, Error> {
+	fn integers(&mut self, packet: &[u8], pcm: &mut [i16], mode: DecodeMode) -> Result<usize, Error> {
 		let Self {
 			rate,
 			streams,
 			table,
 			scratch,
 		} = self;
-		api::decode_integers(streams, *rate, table, scratch, packet, pcm, fec).map_err(error)
+		api::decode_integers(streams, *rate, table, scratch, packet, pcm, mode).map_err(error)
 	}
 
 	/// The XOR of the streams' final ranges. For normal decoding this matches
@@ -179,11 +251,10 @@ impl Decoder {
 	}
 
 	/// Forget all history, as if newly created, keeping the gain.
-	pub fn reset(&mut self) -> Result<(), Error> {
+	pub fn reset(&mut self) {
 		for stream in &mut self.streams {
 			stream.reset();
 		}
-		Ok(())
 	}
 }
 

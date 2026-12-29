@@ -1,27 +1,26 @@
 //! Reading Opus packets (RFC 6716 §3) without decoding them.
 //!
 //! ```
+//! use kodecs_opus::SampleRate;
 //! use kodecs_opus::packet::{frame_sizes, samples_per_frame};
 //!
 //! let packet = [0xf9]; // Two equal-sized 20 ms frames, both empty.
 //! let frames = frame_sizes(&packet)?;
 //! assert_eq!(frames, [0, 0]);
-//! let samples = samples_per_frame(&packet, 48_000).unwrap() * frames.len();
+//! let samples = samples_per_frame(&packet, SampleRate::Hz48000).unwrap() * frames.len();
 //! assert_eq!(samples, 1920);
 //! # Ok::<(), kodecs_opus::Error>(())
 //! ```
 
 // Copyright (c) 2011 Xiph.Org Foundation and Skype Limited, 2024 Arm Limited.
 
-use super::Error;
+use super::{Error, SampleRate};
 use crate::api;
 
 /// Samples per channel in each of `packet`'s frames at `sample_rate`, read from its
-/// TOC byte, or `None` for an empty packet or a rate Opus does not code (8, 12, 16,
-/// 24, or 48 kHz).
-pub fn samples_per_frame(packet: &[u8], sample_rate: u32) -> Option<usize> {
-	let rate = api::sample_rate(sample_rate)?;
-	Some(api::samples_per_frame(*packet.first()?, rate))
+/// TOC byte, or `None` for an empty packet.
+pub fn samples_per_frame(packet: &[u8], sample_rate: SampleRate) -> Option<usize> {
+	Some(api::samples_per_frame(*packet.first()?, sample_rate))
 }
 
 /// Whether the first frame of a single-stream packet advertises redundant SILK

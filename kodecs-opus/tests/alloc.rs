@@ -5,7 +5,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use kodecs_opus::{Application, Decoder, Encoder, Mapping, Signal, packet};
+use std::num::NonZeroU32;
+
+use kodecs_opus::{Application, Channels, Decoder, Encoder, Mapping, SampleRate, Signal, packet};
 
 /// Counts this thread's allocations, so tests on other threads don't disturb the count.
 struct Counting;
@@ -43,15 +45,15 @@ fn allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
 	(result, ALLOCATIONS.with(Cell::get) - before)
 }
 
-const RATE: u32 = 48_000;
+const RATE: SampleRate = SampleRate::Hz48000;
 
 #[test]
 fn integer_input_reuses_its_buffer() {
-	let mut encoder = Encoder::new(RATE, 2, Application::Audio).unwrap();
+	let mut encoder = Encoder::new(RATE, Channels::Stereo, Application::Audio).unwrap();
 	let pcm = vec![1; 5760 * 2];
 	let mut packet = [0; 1275 * 6];
 	encoder.encode(&pcm, &mut packet).unwrap();
-	encoder.reset().unwrap();
+	encoder.reset();
 	for frame in [&pcm[..960 * 2], &pcm[..]] {
 		let (result, count) = allocations(|| encoder.encode(frame, &mut packet));
 		result.unwrap();
@@ -61,10 +63,10 @@ fn integer_input_reuses_its_buffer() {
 
 /// `ms` of a chord in `channels` interleaved channels, starting at sample `offset`.
 fn tone(channels: usize, ms: usize, offset: usize) -> Vec<f32> {
-	let samples = RATE as usize * ms / 1000;
+	let samples = RATE.hz() as usize * ms / 1000;
 	(offset..offset + samples)
 		.flat_map(|i| {
-			let t = i as f32 / RATE as f32;
+			let t = i as f32 / RATE.hz() as f32;
 			let s = 0.3 * (t * 440.0 * std::f32::consts::TAU).sin() + 0.2 * (t * 1250.0 * std::f32::consts::TAU).sin();
 			std::iter::repeat_n(s, channels)
 		})
@@ -72,16 +74,19 @@ fn tone(channels: usize, ms: usize, offset: usize) -> Vec<f32> {
 }
 
 /// `count` consecutive packets of `ms` each, coded as `signal` at `bitrate`.
-fn encode(channels: u8, signal: Signal, bitrate: u32, ms: usize, count: usize) -> Vec<Vec<u8>> {
+fn encode(channels: Channels, signal: Signal, bitrate: u32, ms: usize, count: usize) -> Vec<Vec<u8>> {
 	let mut encoder = Encoder::new(RATE, channels, Application::Audio).unwrap();
-	encoder.set_signal(signal).unwrap();
-	encoder.set_bitrate(bitrate).unwrap();
-	let samples = RATE as usize * ms / 1000;
+	encoder.set_signal(signal);
+	encoder.set_bitrate(NonZeroU32::new(bitrate).unwrap()).unwrap();
+	let samples = RATE.hz() as usize * ms / 1000;
 	(0..count)
 		.map(|i| {
 			let mut packet = vec![0; 1275 * 6];
 			let len = encoder
-				.encode_float(&tone(channels.into(), ms, i * samples), &mut packet)
+				.encode_float(
+					&tone(if channels == Channels::Mono { 1 } else { 2 }, ms, i * samples),
+					&mut packet,
+				)
 				.unwrap();
 			packet.truncate(len);
 			packet
@@ -124,15 +129,11 @@ fn surround(stereo: &[u8], mono: &[u8]) -> Vec<u8> {
 
 #[test]
 fn decoding_allocates_nothing() {
-	let mapping = Mapping {
-		streams: 2,
-		coupled: 1,
-		table: vec![0, 1, 2],
-	};
+	let mapping = Mapping::new(2, 1, vec![0, 1, 2]).unwrap();
 	// CELT, SILK, and hybrid, from a 10 ms packet up to the longest, 120 ms.
 	let short = surround(
-		&encode(2, Signal::Music, 128_000, 10, 1)[0],
-		&encode(1, Signal::Music, 64_000, 10, 1)[0],
+		&encode(Channels::Stereo, Signal::Music, 128_000, 10, 1)[0],
+		&encode(Channels::Mono, Signal::Music, 64_000, 10, 1)[0],
 	);
 	let mut packets = vec![short.clone()];
 	for (signal, bitrate, ms) in [
@@ -141,8 +142,8 @@ fn decoding_allocates_nothing() {
 		(Signal::Voice, 32_000, 20),
 		(Signal::Music, 96_000, 120),
 	] {
-		let stereo = encode(2, signal, bitrate, ms, 3);
-		let mono = encode(1, signal, bitrate / 2, ms, 3);
+		let stereo = encode(Channels::Stereo, signal, bitrate, ms, 3);
+		let mono = encode(Channels::Mono, signal, bitrate / 2, ms, 3);
 		packets.extend(stereo.iter().zip(&mono).map(|(stereo, mono)| surround(stereo, mono)));
 	}
 
@@ -153,7 +154,7 @@ fn decoding_allocates_nothing() {
 		samples.unwrap();
 		assert_eq!(count, 0, "a {}-byte i16 packet allocated", packet.len());
 	}
-	let (samples, count) = allocations(|| decoder.decode(&[], &mut integers));
+	let (samples, count) = allocations(|| decoder.conceal(&mut integers));
 	assert_eq!(samples.unwrap(), 5760);
 	assert_eq!(count, 0, "i16 concealment allocated");
 
@@ -168,23 +169,27 @@ fn decoding_allocates_nothing() {
 		samples.unwrap();
 		assert_eq!(count, 0, "a {}-byte packet allocated", packet.len());
 	}
-	let (samples, count) = allocations(|| decoder.decode_float(&[], &mut pcm));
+	let (samples, count) = allocations(|| decoder.conceal_float(&mut pcm));
 	assert_eq!(samples.unwrap(), 5760);
 	assert_eq!(count, 0, "concealment allocated");
 
 	// A mono or stereo decoder, built with the longest packet still to come.
-	let mut decoder = Decoder::new(RATE, &Mapping::family0(2).unwrap()).unwrap();
-	for packet in encode(2, Signal::Music, 96_000, 120, 2) {
+	let mut decoder = Decoder::new(RATE, &Mapping::stereo()).unwrap();
+	for packet in encode(Channels::Stereo, Signal::Music, 96_000, 120, 2) {
 		let (samples, count) = allocations(|| decoder.decode_float(&packet, &mut pcm));
 		assert_eq!(samples.unwrap(), 5760);
 		assert_eq!(count, 0, "a stereo packet allocated");
 	}
 }
 
-fn round_trip(channels: u8) -> Result<Vec<u8>, kodecs_opus::Error> {
+fn round_trip(channels: Channels) -> Result<Vec<u8>, kodecs_opus::Error> {
 	let mut encoder = Encoder::new(RATE, channels, Application::Audio)?;
-	let mut decoder = Decoder::new(RATE, &Mapping::family0(channels)?)?;
-	let mut pcm = tone(channels.into(), 20, 0);
+	let mapping = match channels {
+		Channels::Mono => Mapping::mono(),
+		Channels::Stereo => Mapping::stereo(),
+	};
+	let mut decoder = Decoder::new(RATE, &mapping)?;
+	let mut pcm = tone(decoder.channels(), 20, 0);
 	let mut packet = vec![0; 1275];
 	let len = encoder.encode_float(&pcm, &mut packet)?;
 	packet.truncate(len);
@@ -197,13 +202,9 @@ fn small_worker_stack() {
 	std::thread::Builder::new()
 		.stack_size(512 * 1024)
 		.spawn(|| {
-			let mono = round_trip(1).unwrap();
-			let stereo = round_trip(2).unwrap();
-			let mapping = Mapping {
-				streams: 2,
-				coupled: 1,
-				table: vec![0, 1, 2],
-			};
+			let mono = round_trip(Channels::Mono).unwrap();
+			let stereo = round_trip(Channels::Stereo).unwrap();
+			let mapping = Mapping::new(2, 1, vec![0, 1, 2]).unwrap();
 			let mut decoder = Decoder::new(RATE, &mapping).unwrap();
 			let mut pcm = vec![0.0; 960 * 3];
 			assert_eq!(decoder.decode_float(&surround(&stereo, &mono), &mut pcm).unwrap(), 960);
@@ -215,18 +216,17 @@ fn small_worker_stack() {
 
 #[test]
 fn encoding_reuses_buffers() {
-	let mut encoder = Encoder::new(RATE, 2, Application::Audio).unwrap();
+	let mut encoder = Encoder::new(RATE, Channels::Stereo, Application::Audio).unwrap();
 	let mut packet = [0; 1275];
 	let pcm = tone(2, 20, 0);
 	for rate in [128_000, 12_000, 64_000] {
-		encoder.set_bitrate(rate).unwrap();
+		encoder.set_bitrate(NonZeroU32::new(rate).unwrap()).unwrap();
 		for _ in 0..3 {
 			let (result, count) = allocations(|| encoder.encode_float(&pcm, &mut packet));
 			result.unwrap();
 			assert_eq!(count, 0);
 		}
 	}
-	let (result, count) = allocations(|| encoder.reset());
-	result.unwrap();
+	let ((), count) = allocations(|| encoder.reset());
 	assert_eq!(count, 0);
 }

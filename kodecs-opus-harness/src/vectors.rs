@@ -112,11 +112,12 @@ pub fn decode_with(decoder: &mut dyn Decode, channels: usize, packets: &[Packet]
 	let mut lost_prev = false;
 	for (index, packet) in packets.iter().enumerate() {
 		let lost = packet.data.is_empty();
-		let room = if lost { last } else { MAX_FRAME };
-		let samples = decoder.decode(&packet.data, &mut pcm[..room * channels])?;
-		if !lost {
-			last = samples;
-		}
+		let samples = if lost {
+			decoder.conceal(&mut pcm[..last * channels])?
+		} else {
+			last = decoder.decode(&packet.data, &mut pcm)?;
+			last
+		};
 		if packet.final_range != 0 && !lost && !lost_prev && decoder.final_range()? != packet.final_range {
 			decoded.range_mismatches.push(index);
 		}

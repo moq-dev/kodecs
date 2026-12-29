@@ -6,7 +6,8 @@ ports. Two targets:
 - `opus_decode`: hostile packets, losses, in-band FEC recovery, resets, and gain changes decode through both
   (interleaving float and signed 16-bit PCM); any difference in a result, a sample's bits,
   or a final range is a finding. Packets come from the network, so the decoder is the side
-  that faces hostile input.
+  that faces hostile input. Oversized losses and empty packets would advance
+  libopus, so the harness checks only the Rust rejection for those requests.
 - `opus_encode`: synthetic or raw PCM (both float and signed 16-bit) at every rate, mono
   and stereo, at every frame duration and invalid ones, into buffers large and tiny, with
   bitrate, signal, DTX, in-band FEC, loss estimates, and resets mid-stream, encodes through both; any difference in

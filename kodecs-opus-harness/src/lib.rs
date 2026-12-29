@@ -15,9 +15,11 @@ pub mod vectors;
 #[cfg(feature = "fuzz")]
 pub mod fuzz;
 
-use std::fmt;
+use std::{fmt, num::NonZeroU32};
 
-pub use kodecs_opus::{Application, Error, InbandFec, Mapping, Signal};
+use kodecs_opus::{Channels, Gain, SampleRate};
+
+pub use kodecs_opus::{Application, Error, InbandFec, Signal};
 
 /// Samples per channel in the longest Opus packet, 120 ms at 48 kHz.
 pub const MAX_FRAME: usize = 5760;
@@ -25,12 +27,16 @@ pub const MAX_FRAME: usize = 5760;
 /// A decoder, as moq-audio drives one.
 pub trait Decode {
 	/// Decode `packet` into interleaved `pcm`, returning the samples per channel written.
-	///
-	/// An empty `packet` was lost, and conceals as many samples as `pcm` holds.
 	fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error>;
 
 	/// Decode like [`Self::decode`], with soft-clipped signed 16-bit output.
 	fn decode_i16(&mut self, packet: &[u8], pcm: &mut [i16]) -> Result<usize, Error>;
+
+	/// Conceal the missing interval with float output.
+	fn conceal(&mut self, pcm: &mut [f32]) -> Result<usize, Error>;
+
+	/// Conceal the missing interval with signed 16-bit output.
+	fn conceal_i16(&mut self, pcm: &mut [i16]) -> Result<usize, Error>;
 
 	/// Decode the preceding gap using in-band FEC, with float output.
 	fn decode_fec(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error>;
@@ -87,6 +93,30 @@ pub trait Encode {
 	/// The range coder's state after the last packet (`OPUS_GET_FINAL_RANGE`), or 0 when it
 	/// carries no coded frame.
 	fn final_range(&self) -> Result<u32, Error>;
+}
+
+/// Raw C arguments, including invalid layouts for differential constructor tests.
+/// Only the Rust adapter converts these into a validated [`kodecs_opus::Mapping`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mapping {
+	pub streams: u8,
+	pub coupled: u8,
+	pub table: Vec<u8>,
+}
+
+impl Mapping {
+	pub fn family0(channels: u8) -> Result<Self, Error> {
+		let mapping = match channels {
+			1 => kodecs_opus::Mapping::mono(),
+			2 => kodecs_opus::Mapping::stereo(),
+			_ => return Err(Error::BadArg),
+		};
+		Ok(Self {
+			streams: mapping.streams(),
+			coupled: mapping.coupled(),
+			table: mapping.table().to_vec(),
+		})
+	}
 }
 
 /// What a decoder outputs.
@@ -172,8 +202,10 @@ impl Implementation {
 		if let Some(library) = self.libopus() {
 			return Ok(Box::new(library.decoder(config)?));
 		}
-		let mut decoder = kodecs_opus::Decoder::new(config.sample_rate, &config.mapping)?;
-		decoder.set_gain(config.gain)?;
+		let raw = &config.mapping;
+		let mapping = kodecs_opus::Mapping::new(raw.streams, raw.coupled, raw.table.clone())?;
+		let mut decoder = kodecs_opus::Decoder::new(config.sample_rate.try_into()?, &mapping)?;
+		decoder.set_gain(Gain::from_q7_8(config.gain));
 		Ok(Box::new(KodecsDecoder(decoder)))
 	}
 
@@ -182,11 +214,20 @@ impl Implementation {
 		if let Some(library) = self.libopus() {
 			return Ok(Box::new(library.encoder(config)?));
 		}
-		let mut encoder = kodecs_opus::Encoder::new(config.sample_rate, config.channels, config.application)?;
+		let channels = match config.channels {
+			1 => Channels::Mono,
+			2 => Channels::Stereo,
+			_ => return Err(Error::BadArg),
+		};
+		let mut encoder = KodecsEncoder(kodecs_opus::Encoder::new(
+			config.sample_rate.try_into()?,
+			channels,
+			config.application,
+		)?);
 		encoder.set_bitrate(config.bitrate)?;
 		encoder.set_signal(config.signal)?;
 		encoder.set_dtx(config.dtx)?;
-		Ok(Box::new(KodecsEncoder(encoder)))
+		Ok(Box::new(encoder))
 	}
 }
 
@@ -212,6 +253,14 @@ impl Decode for KodecsDecoder {
 		self.0.decode(packet, pcm)
 	}
 
+	fn conceal(&mut self, pcm: &mut [f32]) -> Result<usize, Error> {
+		self.0.conceal_float(pcm)
+	}
+
+	fn conceal_i16(&mut self, pcm: &mut [i16]) -> Result<usize, Error> {
+		self.0.conceal(pcm)
+	}
+
 	fn decode_fec(&mut self, packet: &[u8], pcm: &mut [f32]) -> Result<usize, Error> {
 		self.0.decode_fec_float(packet, pcm)
 	}
@@ -221,11 +270,13 @@ impl Decode for KodecsDecoder {
 	}
 
 	fn reset(&mut self) -> Result<(), Error> {
-		self.0.reset()
+		self.0.reset();
+		Ok(())
 	}
 
 	fn set_gain(&mut self, gain: i16) -> Result<(), Error> {
-		self.0.set_gain(gain)
+		self.0.set_gain(Gain::from_q7_8(gain));
+		Ok(())
 	}
 
 	fn final_range(&self) -> Result<u32, Error> {
@@ -245,19 +296,22 @@ impl Encode for KodecsEncoder {
 	}
 
 	fn reset(&mut self) -> Result<(), Error> {
-		self.0.reset()
+		self.0.reset();
+		Ok(())
 	}
 
 	fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
-		self.0.set_bitrate(bitrate)
+		self.0.set_bitrate(NonZeroU32::new(bitrate).ok_or(Error::BadArg)?)
 	}
 
 	fn set_signal(&mut self, signal: Signal) -> Result<(), Error> {
-		self.0.set_signal(signal)
+		self.0.set_signal(signal);
+		Ok(())
 	}
 
 	fn set_dtx(&mut self, dtx: bool) -> Result<(), Error> {
-		self.0.set_dtx(dtx)
+		self.0.set_dtx(dtx);
+		Ok(())
 	}
 
 	fn set_inband_fec(&mut self, mode: InbandFec) -> Result<(), Error> {
@@ -270,15 +324,15 @@ impl Encode for KodecsEncoder {
 	}
 
 	fn bitrate(&self) -> Result<u32, Error> {
-		self.0.bitrate()
+		Ok(self.0.bitrate())
 	}
 
 	fn in_dtx(&self) -> Result<bool, Error> {
-		self.0.in_dtx()
+		Ok(self.0.in_dtx())
 	}
 
 	fn lookahead(&self) -> Result<usize, Error> {
-		self.0.lookahead()
+		Ok(self.0.lookahead())
 	}
 
 	fn final_range(&self) -> Result<u32, Error> {
@@ -364,7 +418,7 @@ pub fn decode(
 				Some(last) => last,
 				None => duration(packet, config.sample_rate).ok_or(Error::InvalidPacket)?,
 			};
-			decoder.decode(&[], &mut pcm[..span * channels])?
+			decoder.conceal(&mut pcm[..span * channels])?
 		} else {
 			let samples = decoder.decode(packet, &mut pcm)?;
 			last = Some(samples);
@@ -383,7 +437,7 @@ fn duration(packet: &[u8], sample_rate: u32) -> Option<usize> {
 		1 | 2 => 2,
 		_ => usize::from(packet.get(1)? & 0x3f),
 	};
-	Some(kodecs_opus::packet::samples_per_frame(packet, sample_rate)? * frames)
+	Some(kodecs_opus::packet::samples_per_frame(packet, SampleRate::try_from(sample_rate).ok()?)? * frames)
 }
 
 /// How two decodes of the same stream differ.

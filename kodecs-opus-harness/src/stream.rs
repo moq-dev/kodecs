@@ -307,7 +307,7 @@ impl Spec {
 	/// The stream `implementation` encodes from [`Self::pcm`].
 	///
 	/// A surround stream only C libopus encodes, since moq-audio has no multistream encoder;
-	/// any other implementation returns [`Error::Unimplemented`] for it.
+	/// any other implementation returns [`Error::BadArg`] for it.
 	pub fn encode(&self, implementation: Implementation) -> Result<Stream, Error> {
 		self.encode_pcm(implementation, &self.pcm())
 	}
@@ -322,7 +322,7 @@ impl Spec {
 				let mapping = encoder.surround().cloned().ok_or(Error::Internal)?;
 				(Box::new(encoder), mapping)
 			}
-			(_, 3..) => return Err(Error::Unimplemented),
+			(_, 3..) => return Err(Error::BadArg),
 			(_, _) => (
 				implementation.encoder(&self.encoder)?,
 				Mapping::family0(self.encoder.channels)?,

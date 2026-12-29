@@ -320,10 +320,10 @@ pub struct Opus {
 impl Opus {
 	#[wasm_bindgen(constructor)]
 	pub fn new() -> Result<Self, JsError> {
-		let mapping = opus::Mapping::family0(1).map_err(error)?;
+		let rate = opus::SampleRate::Hz48000;
 		Ok(Self {
-			encoder: opus::Encoder::new(48000, 1, opus::Application::Audio).map_err(error)?,
-			decoder: opus::Decoder::new(48000, &mapping).map_err(error)?,
+			encoder: opus::Encoder::new(rate, opus::Channels::Mono, opus::Application::Audio).map_err(error)?,
+			decoder: opus::Decoder::new(rate, &opus::Mapping::mono()).map_err(error)?,
 			bytes: 0,
 			toc: 0,
 			in_dtx: false,
@@ -333,17 +333,22 @@ impl Opus {
 	}
 
 	pub fn process(&mut self, pcm: &[f32], bitrate: u32, dtx: bool, lost: bool, loss: u8) -> Result<Vec<f32>, JsError> {
+		let bitrate = std::num::NonZeroU32::new(bitrate).ok_or_else(|| error("Zero Opus bitrate"))?;
 		self.encoder.set_bitrate(bitrate).map_err(error)?;
-		self.encoder.set_dtx(dtx).map_err(error)?;
+		self.encoder.set_dtx(dtx);
 		self.encoder.set_packet_loss_perc(loss).map_err(error)?;
 		let mut packet = [0; 4000];
 		self.bytes = self.encoder.encode_float(pcm, &mut packet).map_err(error)?;
 		self.toc = packet[0];
-		self.in_dtx = self.encoder.in_dtx().map_err(error)?;
+		self.in_dtx = self.encoder.in_dtx();
 		self.sent = self.encoder.final_range();
 		let mut out = vec![0.; pcm.len()];
-		let data = if lost { &[][..] } else { &packet[..self.bytes] };
-		let samples = self.decoder.decode_float(data, &mut out).map_err(error)?;
+		let samples = if lost {
+			self.decoder.conceal_float(&mut out)
+		} else {
+			self.decoder.decode_float(&packet[..self.bytes], &mut out)
+		}
+		.map_err(error)?;
 		if samples != pcm.len() {
 			return Err(error("Wrong Opus duration"));
 		}

@@ -7,10 +7,10 @@
 //! accesses. The handwritten Rust around it forbids `unsafe`, which only that translation uses.
 //!
 //! ```
-//! use kodecs_opus::{Application, Decoder, Encoder, Mapping};
+//! use kodecs_opus::{Application, Channels, Decoder, Encoder, Mapping, SampleRate};
 //!
-//! let mut encoder = Encoder::new(48_000, 1, Application::Voip)?;
-//! let mut decoder = Decoder::new(48_000, &Mapping::family0(1)?)?;
+//! let mut encoder = Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)?;
+//! let mut decoder = Decoder::new(SampleRate::Hz48000, &Mapping::mono())?;
 //! let mut packet = [0; 4000];
 //! let len = encoder.encode_float(&[0.0; 960], &mut packet)?;
 //! let mut pcm = [0.0; 960];
@@ -39,4 +39,4 @@ pub mod internals;
 #[warn(clippy::allow_attributes, clippy::allow_attributes_without_reason)]
 mod safe;
 
-pub use safe::{Application, Decoder, Encoder, Error, InbandFec, Mapping, Signal, packet};
+pub use safe::{Application, Channels, Decoder, Encoder, Error, Gain, InbandFec, Mapping, SampleRate, Signal, packet};

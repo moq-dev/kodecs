@@ -11,8 +11,8 @@ use std::sync::OnceLock;
 
 use crate::stream::{Mode, SPECS, Source, Spec, self_delimited};
 use crate::{
-	Application, DecoderConfig, Diff, Encode, EncoderConfig, Implementation, InbandFec, MAX_FRAME, Mapping, Signal,
-	Version, libopus,
+	Application, Decode, DecoderConfig, Diff, Encode, EncoderConfig, Error, Implementation, InbandFec, MAX_FRAME,
+	Mapping, Signal, Version, libopus,
 };
 
 /// One fuzz target body.
@@ -182,27 +182,29 @@ pub fn decode(data: &[u8]) {
 				} else {
 					room
 				};
-				let (ours_result, theirs_result) = if fec && integer {
-					(
-						ours.decode_fec_i16(packet, &mut ours_i16[..room * channels]),
-						theirs.decode_fec_i16(packet, &mut theirs_i16[..room * channels]),
-					)
-				} else if fec {
-					(
-						ours.decode_fec(packet, &mut ours_pcm[..room * channels]),
-						theirs.decode_fec(packet, &mut theirs_pcm[..room * channels]),
-					)
-				} else if integer {
-					(
-						ours.decode_i16(packet, &mut ours_i16[..room * channels]),
-						theirs.decode_i16(packet, &mut theirs_i16[..room * channels]),
-					)
-				} else {
-					(
-						ours.decode(packet, &mut ours_pcm[..room * channels]),
-						theirs.decode(packet, &mut theirs_pcm[..room * channels]),
-					)
+				let run = |decoder: &mut dyn Decode, float: &mut [f32], int: &mut [i16]| {
+					let pcm = &mut float[..room * channels];
+					let pcm_i16 = &mut int[..room * channels];
+					match (kind == 2, fec, integer) {
+						(true, _, true) => decoder.conceal_i16(pcm_i16),
+						(true, _, false) => decoder.conceal(pcm),
+						(_, true, true) => decoder.decode_fec_i16(packet, pcm_i16),
+						(_, true, false) => decoder.decode_fec(packet, pcm),
+						(_, _, true) => decoder.decode_i16(packet, pcm_i16),
+						(_, _, false) => decoder.decode(packet, pcm),
+					}
 				};
+				let ours_result = run(ours.as_mut(), &mut ours_pcm, &mut ours_i16);
+				// Empty packets and oversized losses advance C but must leave Rust untouched.
+				if kind != 2 && packet.is_empty() {
+					assert_eq!(ours_result, Err(Error::InvalidPacket));
+					continue;
+				}
+				if kind == 2 && room > 48 * (rate as usize / 400) {
+					assert_eq!(ours_result, Err(Error::BadArg));
+					continue;
+				}
+				let theirs_result = run(theirs.as_mut(), &mut theirs_pcm, &mut theirs_i16);
 				assert_eq!(ours_result, theirs_result, "packet {index} decoded differently");
 				if let Ok(samples) = ours_result {
 					assert_eq!(
@@ -728,6 +730,18 @@ pub fn seeds() -> Vec<(&'static str, String, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn empty_packets_and_oversized_losses_keep_decoders_in_sync() {
+		for output in [0, 8] {
+			let mut data = vec![1, 0];
+			for op in [3, 3 | 16] {
+				data.extend([op | output, 8, 0, 0]);
+			}
+			data.extend([2 | output, 49, 3 | output, 0, 3, 0, 0xf8, 0xff, 0xfe]);
+			decode(&data);
+		}
+	}
 
 	/// Every committed regression replays alike.
 	#[test]

@@ -1,13 +1,13 @@
 //! Send 40 ms stereo packets, losing two in a row, then trim the codec delay.
-use kodecs_opus::{Application, Decoder, Encoder, Error, Mapping, packet};
+use kodecs_opus::{Application, Channels, Decoder, Encoder, Error, Mapping, SampleRate, packet};
 
 fn main() -> Result<(), Error> {
-	const RATE: u32 = 48_000;
+	const RATE: SampleRate = SampleRate::Hz48000;
 	const CHANNELS: usize = 2;
-	const SAMPLES: usize = RATE as usize * 40 / 1000;
-	let mut encoder = Encoder::new(RATE, CHANNELS as u8, Application::Audio)?;
-	encoder.set_dtx(true)?;
-	let mut decoder = Decoder::new(RATE, &Mapping::family0(CHANNELS as u8)?)?;
+	const SAMPLES: usize = RATE.hz() as usize * 40 / 1000;
+	let mut encoder = Encoder::new(RATE, Channels::Stereo, Application::Audio)?;
+	encoder.set_dtx(true);
+	let mut decoder = Decoder::new(RATE, &Mapping::stereo())?;
 
 	// A stereo ramp followed by silence long enough for discontinuous transmission.
 	let mut input = vec![0i16; 20 * SAMPLES * CHANNELS];
@@ -21,7 +21,7 @@ fn main() -> Result<(), Error> {
 		pair.copy_from_slice(&[sample, -sample]);
 	}
 	let original_len = input.len();
-	let delay = encoder.lookahead()? * CHANNELS;
+	let delay = encoder.lookahead() * CHANNELS;
 	// Pad to a complete packet so the end survives trimming the initial delay.
 	input.resize((original_len + delay).next_multiple_of(SAMPLES * CHANNELS), 0);
 
@@ -32,10 +32,10 @@ fn main() -> Result<(), Error> {
 	let mut saw_multiple_frames = false;
 	for (index, source) in input.as_chunks::<{ SAMPLES * CHANNELS }>().0.iter().enumerate() {
 		let len = encoder.encode(source, &mut bytes)?;
-		saw_dtx |= encoder.in_dtx()?;
+		saw_dtx |= encoder.in_dtx();
 		let n = if (2..4).contains(&index) {
 			// We know the missing duration from the sender's fixed packet cadence.
-			decoder.decode(&[], &mut pcm[..SAMPLES * CHANNELS])?
+			decoder.conceal(&mut pcm[..SAMPLES * CHANNELS])?
 		} else {
 			let packet = &bytes[..len];
 			let frames = packet::frame_sizes(packet)?.len();

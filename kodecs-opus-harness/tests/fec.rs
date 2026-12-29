@@ -135,6 +135,8 @@ impl Pair {
 			let call = |decoder: &mut dyn Decode, pcm: &mut [i16]| {
 				if fec {
 					decoder.decode_fec_i16(packet, pcm)
+				} else if packet.is_empty() {
+					decoder.conceal_i16(pcm)
 				} else {
 					decoder.decode_i16(packet, pcm)
 				}
@@ -149,6 +151,8 @@ impl Pair {
 			let call = |decoder: &mut dyn Decode, pcm: &mut [f32]| {
 				if fec {
 					decoder.decode_fec(packet, pcm)
+				} else if packet.is_empty() {
+					decoder.conceal(pcm)
 				} else {
 					decoder.decode(packet, pcm)
 				}
@@ -441,7 +445,7 @@ fn gaps_shorter_than_the_carrier_match_libopus() {
 			for packet in &packets {
 				assert_eq!(Mode::of(packet), Some(mode), "{spec:?}");
 				assert_eq!(
-					packet::samples_per_frame(packet, 48_000),
+					packet::samples_per_frame(packet, kodecs_opus::SampleRate::Hz48000),
 					Some(frame_ms * 48),
 					"{spec:?}"
 				);

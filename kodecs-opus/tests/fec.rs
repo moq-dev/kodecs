@@ -1,18 +1,20 @@
 //! In-band loss recovery. Reference values from scalar libopus 1.6.1 with
 //! OPUS_APPLICATION_VOIP, OPUS_SIGNAL_VOICE, default complexity and 10% packet loss.
 #![forbid(unsafe_code)]
-use kodecs_opus::{Application, Decoder, Encoder, Error, InbandFec, Mapping, Signal, packet};
+use std::num::NonZeroU32;
+
+use kodecs_opus::{Application, Channels, Decoder, Encoder, Error, InbandFec, Mapping, SampleRate, Signal, packet};
 
 fn encoder(bitrate: u32) -> Encoder {
-	let mut enc = Encoder::new(48000, 1, Application::Voip).unwrap();
-	enc.set_signal(Signal::Voice).unwrap();
-	enc.set_bitrate(bitrate).unwrap();
+	let mut enc = Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip).unwrap();
+	enc.set_signal(Signal::Voice);
+	enc.set_bitrate(NonZeroU32::new(bitrate).unwrap()).unwrap();
 	enc.set_packet_loss_perc(10).unwrap();
 	enc.set_inband_fec(InbandFec::On);
 	enc
 }
 fn decoder() -> Decoder {
-	Decoder::new(48000, &Mapping::family0(1).unwrap()).unwrap()
+	Decoder::new(SampleRate::Hz48000, &Mapping::mono()).unwrap()
 }
 
 fn packets(enc: &mut Encoder) -> Vec<Vec<u8>> {
@@ -57,7 +59,7 @@ fn lost_fourth_frame_matches_reference_and_carrier_is_still_decodable() {
 		assert_eq!(dec.final_range(), recovered_range);
 		assert_eq!(std::array::from_fn::<_, 8, _>(|i| out[i * 120]), expected);
 		let mut concealed = [0; 960];
-		plc.decode(&[], &mut concealed).unwrap();
+		plc.conceal(&mut concealed).unwrap();
 		assert_ne!(out, concealed);
 		assert_eq!(dec.decode(carrier, &mut out), Ok(960));
 		assert_eq!(dec.final_range(), normal_range);
@@ -70,12 +72,12 @@ fn rejects_invalid_settings_and_preserves_settings_across_reset() {
 	assert_eq!(enc.set_packet_loss_perc(101), Err(Error::BadArg));
 	assert_eq!(enc.set_packet_loss_perc(255), Err(Error::BadArg));
 	let original = packets(&mut enc);
-	enc.reset().unwrap();
+	enc.reset();
 	assert_eq!(packets(&mut enc), original);
 	for (policy, loss) in [(InbandFec::Off, 10), (InbandFec::On, 0)] {
 		enc.set_inband_fec(policy);
 		enc.set_packet_loss_perc(loss).unwrap();
-		enc.reset().unwrap();
+		enc.reset();
 		assert!(packets(&mut enc).iter().all(|p| !packet::has_lbrr(p).unwrap()));
 	}
 }
@@ -91,7 +93,7 @@ fn burst_conceals_prefix_and_recovers_only_last_frame() {
 		b.decode_float(p, &mut split).unwrap();
 	}
 	a.decode_fec_float(&packets[4], &mut joined).unwrap();
-	b.decode_float(&[], &mut split[..960]).unwrap();
+	b.conceal_float(&mut split[..960]).unwrap();
 	b.decode_fec_float(&packets[4], &mut split[960..]).unwrap();
 	assert_eq!(joined, split);
 	assert_eq!(a.final_range(), b.final_range());
@@ -100,15 +102,7 @@ fn burst_conceals_prefix_and_recovers_only_last_frame() {
 #[test]
 fn multistream_recovers_each_elementary_stream() {
 	let packets = packets(&mut encoder(24000));
-	let mut multi = Decoder::new(
-		48000,
-		&Mapping {
-			streams: 2,
-			coupled: 0,
-			table: vec![0, 1],
-		},
-	)
-	.unwrap();
+	let mut multi = Decoder::new(SampleRate::Hz48000, &Mapping::new(2, 0, vec![0, 1]).unwrap()).unwrap();
 	let mut mono = decoder();
 	for (index, p) in packets.iter().enumerate() {
 		if index == 3 {
@@ -169,7 +163,7 @@ fn celt_or_a_short_gap_uses_concealment() {
 		a.decode(celt, &mut out).unwrap();
 		b.decode(celt, &mut out).unwrap();
 		let mut reference = [0; 240];
-		b.decode(&[], &mut reference).unwrap();
+		b.conceal(&mut reference).unwrap();
 		a.decode_fec(next, &mut out).unwrap();
 		assert_eq!(out, reference);
 		assert_eq!(a.final_range(), b.final_range());
@@ -179,12 +173,12 @@ fn celt_or_a_short_gap_uses_concealment() {
 #[test]
 fn signal_policy_respects_music_and_switches_back_to_voice() {
 	let mut enc = encoder(64000);
-	enc.set_signal(Signal::Music).unwrap();
+	enc.set_signal(Signal::Music);
 	enc.set_inband_fec(InbandFec::ExceptMusic);
 	let music = packets(&mut enc);
 	assert!(music.iter().all(|p| p[0] >> 3 >= 16));
-	enc.set_signal(Signal::Voice).unwrap();
-	enc.set_bitrate(32000).unwrap();
+	enc.set_signal(Signal::Voice);
+	enc.set_bitrate(NonZeroU32::new(32000).unwrap()).unwrap();
 	let voice = packets(&mut enc);
 	assert!(voice.iter().any(|p| packet::has_lbrr(p).unwrap()));
 	enc.set_packet_loss_perc(0).unwrap();

@@ -33,7 +33,7 @@ fn samples_per_frame_matches_libopus_for_every_byte_and_rate() {
 			// SAFETY: libopus reads only the TOC byte.
 			let samples = unsafe { (c.samples_per_frame)(&byte, rate as i32) };
 			assert_eq!(
-				packet::samples_per_frame(&[byte], rate),
+				packet::samples_per_frame(&[byte], kodecs_opus::SampleRate::try_from(rate).unwrap()),
 				Some(samples as usize),
 				"TOC {byte:#04x}, {rate} Hz"
 			);

@@ -56,11 +56,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Encode and decode 20 ms of stereo audio with [kodecs-opus](kodecs-opus/README.md#quick-start).
 
 ```rust
-use kodecs_opus::{Application, Decoder, Encoder, Mapping};
+use kodecs_opus::{Application, Channels, Decoder, Encoder, Mapping, SampleRate};
 
 fn main() -> Result<(), kodecs_opus::Error> {
-    let mut encoder = Encoder::new(48_000, 2, Application::Audio)?;
-    let mut decoder = Decoder::new(48_000, &Mapping::family0(2)?)?;
+    let mut encoder = Encoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)?;
+    let mut decoder = Decoder::new(SampleRate::Hz48000, &Mapping::stereo())?;
     let mut packet = [0; 4000];
     let len = encoder.encode(&[0; 960 * 2], &mut packet)?;
     let mut pcm = [0; 5760 * 2];

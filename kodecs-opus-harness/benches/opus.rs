@@ -142,10 +142,7 @@ fn decode(input: &mut Decoding) -> usize {
 	let (mut samples, mut last) = (0, 0);
 	for (index, packet) in input.packets.iter().enumerate() {
 		samples += if input.pattern.lost(index) {
-			input
-				.decoder
-				.decode(&[], &mut input.pcm[..last * input.channels])
-				.unwrap()
+			input.decoder.conceal(&mut input.pcm[..last * input.channels]).unwrap()
 		} else {
 			last = input.decoder.decode(packet, &mut input.pcm).unwrap();
 			last

@@ -99,13 +99,13 @@ fn round_trip() -> bool {
         let mut packet = [0u8; 200];
         let Ok(len) = encoder.encode(&pcm, &mut packet, 16) else { return false };
         let packet = packet.split_at(len.min(200)).0;
-        if opus::player::decode_floats(&mut streams, rate, &[0], &mut scratch, packet, &mut out, false).is_err() {
+        if opus::player::decode_floats(&mut streams, rate, &[0], &mut scratch, packet, &mut out, opus::player::DecodeMode::Decode).is_err() {
             return false;
         }
         if streams[0].final_range() != encoder.final_range() {
             return false;
         }
-        if opus::player::decode_integers(&mut streams, rate, &[0], &mut scratch, &[], &mut integers, false).is_err() {
+        if opus::player::decode_integers(&mut streams, rate, &[0], &mut scratch, &[], &mut integers, opus::player::DecodeMode::Conceal).is_err() {
             return false;
         }
     }
@@ -135,9 +135,8 @@ fn main() -> u8 {
     let _ = config::bandwidth(0);
     let _ = config::samples_per_frame(0, rate);
     let _ = packet::has_lbrr(&[0, 1]);
-    let _ = multistream::family0(1);
     let _ = multistream::valid_mapping(1, 0, &[0]);
-    let _ = multistream::capacity(rate, 1, 960, 2, false);
+    let _ = multistream::capacity(rate, 1, 960, false);
     let _ = multistream::duration(&[0, 1], 1, rate);
     let _ = multistream::output_samples(960, 480, 1, false);
     let mut buf = [0u8; 12];

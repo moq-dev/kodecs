@@ -10,10 +10,6 @@ pub enum Error {
 	Internal,
 	/// The packet is corrupt or uses an unsupported configuration.
 	InvalidPacket,
-	/// The request is not implemented.
-	Unimplemented,
-	/// The encoder or decoder state is invalid.
-	InvalidState,
 	/// An allocation failed.
 	AllocFail,
 }
@@ -25,8 +21,6 @@ impl std::fmt::Display for Error {
 			Self::BufferTooSmall => "buffer too small",
 			Self::Internal => "internal error",
 			Self::InvalidPacket => "corrupted stream",
-			Self::Unimplemented => "request not implemented",
-			Self::InvalidState => "invalid state",
 			Self::AllocFail => "memory allocation failed",
 		};
 		f.write_str(message)

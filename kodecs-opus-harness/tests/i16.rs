@@ -19,6 +19,14 @@ fn encoder(config: &EncoderConfig) -> Box<dyn Encode> {
 	Implementation::KodecsOpus.encoder(config).unwrap()
 }
 
+fn play_i16(decoder: &mut dyn Decode, packet: &[u8], pcm: &mut [i16]) -> Result<usize, kodecs_opus::Error> {
+	if packet.is_empty() {
+		decoder.conceal_i16(pcm)
+	} else {
+		decoder.decode_i16(packet, pcm)
+	}
+}
+
 fn compare<'a>(config: &DecoderConfig, packets: impl Iterator<Item = &'a [u8]>) {
 	let channels = config.mapping.table.len();
 	let mut ours = decoder(config);
@@ -26,9 +34,9 @@ fn compare<'a>(config: &DecoderConfig, packets: impl Iterator<Item = &'a [u8]>) 
 	let mut expected = vec![0; MAX_FRAME * channels];
 	let mut actual = expected.clone();
 	for (i, packet) in packets.enumerate() {
-		let n = c.decode_i16(packet, &mut expected).unwrap();
+		let n = play_i16(&mut c, packet, &mut expected).unwrap();
 		actual.fill(0);
-		assert_eq!(ours.decode_i16(packet, &mut actual).unwrap(), n, "packet {i}");
+		assert_eq!(play_i16(ours.as_mut(), packet, &mut actual).unwrap(), n, "packet {i}");
 		assert_eq!(ours.final_range().unwrap(), c.final_range().unwrap(), "packet {i}");
 		assert_eq!(&actual[..n * channels], &expected[..n * channels], "packet {i}");
 	}
@@ -113,17 +121,24 @@ fn clip_curve_across_packets_loss_dtx_float_and_reset() {
 			ours.reset().unwrap();
 		}
 		let mut oracle = [0.0; 960];
-		let n = raw.decode(frame, &mut oracle).unwrap();
+		let play = |decoder: &mut dyn Decode, pcm: &mut [f32]| {
+			if frame.is_empty() {
+				decoder.conceal(pcm)
+			} else {
+				decoder.decode(frame, pcm)
+			}
+		};
+		let n = play(&mut raw, &mut oracle).unwrap();
 		clipped |= oracle.iter().any(|x| x.abs() > 1.0);
 		if matches!(i % 24, 3 | 10) {
-			assert_eq!(c.decode(frame, &mut oracle).unwrap(), n);
+			assert_eq!(play(&mut c, &mut oracle).unwrap(), n);
 			let mut floats = [0.0; 960];
-			assert_eq!(ours.decode(frame, &mut floats).unwrap(), n, "frame {i}");
+			assert_eq!(play(ours.as_mut(), &mut floats).unwrap(), n, "frame {i}");
 			assert_eq!(floats, oracle, "frame {i}");
 		} else {
-			assert_eq!(c.decode_i16(frame, &mut expected).unwrap(), n);
+			assert_eq!(play_i16(&mut c, frame, &mut expected).unwrap(), n);
 			let mut actual = [0; 960];
-			assert_eq!(ours.decode_i16(frame, &mut actual).unwrap(), n, "frame {i}");
+			assert_eq!(play_i16(ours.as_mut(), frame, &mut actual).unwrap(), n, "frame {i}");
 			assert_eq!(actual, expected, "frame {i}");
 		}
 		assert_eq!(ours.final_range().unwrap(), c.final_range().unwrap(), "frame {i}");
@@ -231,13 +246,13 @@ fn hostile_packets_and_extreme_gains_match_libopus() {
 				_ if packet.is_empty() => last,
 				_ => MAX_FRAME,
 			};
-			let want = c.decode_i16(&packet, &mut expected[..room * 2]);
+			let want = play_i16(&mut c, &packet, &mut expected[..room * 2]);
 			if let Ok(samples) = want
 				&& !packet.is_empty()
 			{
 				last = samples;
 			}
-			let got = ours.decode_i16(&packet, &mut actual[..room * 2]);
+			let got = play_i16(ours.as_mut(), &packet, &mut actual[..room * 2]);
 			assert_eq!(got, want, "gain {gain} packet {index}");
 			if let Ok(samples) = want {
 				assert_eq!(

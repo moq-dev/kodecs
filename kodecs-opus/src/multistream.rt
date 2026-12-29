@@ -4,15 +4,6 @@
 use crate::config::{SampleRate, samples_per_frame};
 use crate::packet::parse;
 
-/// One stream, coupled only for stereo. The caller owns the channel table.
-pub fn family0(channels: u8) -> Option<(u8, u8, [u8; 2])> {
-    match channels {
-        1 => Some((1, 0, [0, 0])),
-        2 => Some((1, 1, [0, 1])),
-        _ => None,
-    }
-}
-
 pub fn valid_mapping(streams: u8, coupled: u8, table: &[u8]) -> bool {
     let decoded = streams as usize + coupled as usize;
     if table.is_empty() || table.len() > 255 || streams == 0 || coupled > streams || decoded > 255 {
@@ -29,15 +20,12 @@ pub fn valid_mapping(streams: u8, coupled: u8, table: &[u8]) -> bool {
 
 /// A received packet can use a prefix of the output. A recovery request
 /// specifies the exact missing interval. Loss and FEC use 2.5 ms units.
-pub fn capacity(rate: SampleRate, channels: usize, pcm: usize, bytes: usize, fec: bool) -> Option<usize> {
-    if channels == 0 || bytes > 0x7fff_ffff { return None; }
+pub fn capacity(rate: SampleRate, channels: usize, pcm: usize, exact: bool) -> Option<usize> {
+    if channels == 0 || pcm == 0 || pcm % channels != 0 { return None; }
     let available = pcm / channels;
     let limit = rate.hz() * 3 / 25;
-    if available == 0 || available > 0x7fff_ffff { return None; }
-    if fec && (pcm % channels != 0 || available > limit) { return None; }
-    let samples = available.min(limit);
-    if (fec || bytes == 0) && samples % (rate.hz() / 400) != 0 { return None; }
-    Some(samples)
+    if exact && (available > limit || available % (rate.hz() / 400) != 0) { return None; }
+    Some(available.min(limit))
 }
 
 /// Check all streams before advancing any codec state. Only the last stream

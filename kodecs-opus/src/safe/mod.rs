@@ -9,9 +9,33 @@ mod test;
 #[cfg(feature = "internals")]
 pub(crate) mod workloads;
 
-pub use decoder::{Decoder, Mapping};
-pub use encoder::{Application, Encoder, InbandFec, Signal};
+pub use decoder::{Decoder, Gain, Mapping};
+pub use encoder::{Application, Channels, Encoder, InbandFec, Signal};
 pub use error::Error;
+
+/// Opus input or output sample rate in samples per second per channel.
+pub use crate::api::SampleRate;
+
+impl SampleRate {
+	/// Samples per second per channel.
+	pub const fn hz(self) -> u32 {
+		match self {
+			Self::Hz8000 => 8000,
+			Self::Hz12000 => 12000,
+			Self::Hz16000 => 16000,
+			Self::Hz24000 => 24000,
+			Self::Hz48000 => 48000,
+		}
+	}
+}
+
+impl TryFrom<u32> for SampleRate {
+	type Error = Error;
+
+	fn try_from(hz: u32) -> Result<Self, Error> {
+		crate::api::sample_rate(hz).ok_or(Error::BadArg)
+	}
+}
 
 /// Build a fixed buffer one element at a time, without a full-size stack temporary.
 fn heap_array<T, const N: usize>(init: impl FnMut() -> T) -> Result<Box<[T; N]>, Error> {

@@ -30,7 +30,11 @@ impl Decoders {
 		let channels = self.channels;
 		let run = |decoder: &mut dyn Decode| {
 			let mut pcm = vec![0.0; room * channels];
-			let samples = decoder.decode(packet, &mut pcm)?;
+			let samples = if packet.is_empty() {
+				decoder.conceal(&mut pcm)?
+			} else {
+				decoder.decode(packet, &mut pcm)?
+			};
 			pcm.truncate(samples * channels);
 			Ok::<_, Error>((pcm, decoder.final_range()?))
 		};
@@ -145,7 +149,13 @@ fn invalid_decoder_arguments_match_libopus() {
 	] {
 		let mut decoders = Decoders::new(&config);
 		decoders.decode(&format!("packet in {room}"), packet, room, &mut failures);
-		decoders.decode(&format!("loss in {room}"), &[], room, &mut failures);
+		if room <= MAX_FRAME {
+			decoders.decode(&format!("loss in {room}"), &[], room, &mut failures);
+		} else {
+			// libopus clamps oversized losses. The typed API rejects them without advancing.
+			let mut pcm = vec![0.0; room * decoders.channels];
+			assert_eq!(decoders.ours.conceal(&mut pcm), Err(Error::BadArg));
+		}
 		for (index, invalid) in invalid.iter().enumerate() {
 			decoders.decode(&format!("invalid {index} in {room}"), invalid, room, &mut failures);
 		}
@@ -153,7 +163,7 @@ fn invalid_decoder_arguments_match_libopus() {
 	assert!(failures.is_empty(), "decoders differ:\n{}", failures.join("\n"));
 }
 
-/// A gap longer than 120 ms conceals 120 ms a call, in every mode at 8, 24, and 48 kHz, and
+/// A gap longer than 120 ms is split into exact intervals, in every mode at 8, 24, and 48 kHz, and
 /// decoding resumes alike after it.
 #[test]
 fn long_concealment_matches_libopus() {
@@ -172,9 +182,9 @@ fn long_concealment_matches_libopus() {
 				if decoders.decode(&label, packet, MAX_FRAME, &mut failures).is_none() {
 					break;
 				}
-				// 300 ms of loss after packet 10, asked for in one call and then as it returns.
+				// 300 ms of loss after packet 10, in two full calls and a final 60 ms.
 				if index == 10 {
-					for room in [300 * ms, 180 * ms, 125 * ms, 2 * MAX_FRAME] {
+					for room in [120 * ms, 120 * ms, 60 * ms] {
 						if decoders
 							.decode(&format!("{label} loss of {room}"), &[], room, &mut failures)
 							.is_none()
