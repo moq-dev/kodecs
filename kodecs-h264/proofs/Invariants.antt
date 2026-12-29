@@ -248,3 +248,36 @@ dpb-impl-Core-list = record {
     × (pos 0 ≤ℤ now.number) × (now.number <ℤ pos 4294967296);
   commands-measure = λ now. length now.modifications - now.index;
 }
+
+abbrev pub encode_cabac-impl-States-count {𝓁} : given.encode_cabac-impl-States-count-given {𝓁, _}
+encode_cabac-impl-States-count = record {
+  loop-op = λ now. (256 ≤ now.self.old.range) × (now.self.old.range < 512);
+}
+
+abbrev pub encode_cabac-impl-RowBins-bypass {𝓁} : given.encode_cabac-impl-RowBins-bypass-given {𝓁, _}
+encode_cabac-impl-RowBins-bypass = record {
+  groups = λ now. now.left ≤ 32;
+  groups-measure = λ now. now.left;
+}
+
+abbrev pub encode_cabac-impl-RowBins-block {𝓁} : given.encode_cabac-impl-RowBins-block-given {𝓁, _}
+encode_cabac-impl-RowBins-block = record {
+  trailing = λ now. (now.count ≤ length now.levels.now) × (now.count ≤ 16);
+  trailing-measure = λ now. now.count;
+  positions = λ _. ⊤;
+  positions-measure = λ now. now.positions-end - now.i;
+  prefix = λ _. ⊤;
+  prefix-measure = λ now. now.prefix-end - now.j;
+  coeff-measure = λ now. now.coeff-end - now.n;
+  coeff = λ now. (now.first ≤ 4) × (now.rest ≤ 9);
+}
+
+abbrev pub encode_cabac-impl-Writer-code {𝓁} : given.encode_cabac-impl-Writer-code-given {𝓁, _}
+encode_cabac-impl-Writer-code = record {
+  loop-op = λ now. (now.self.old.pending < 40) × (256 ≤ now.self.old.states.range) × (now.self.old.states.range < 512);
+}
+
+abbrev pub encode_cabac-impl-Writer-append {𝓁} : given.encode_cabac-impl-Writer-append-given {𝓁, _}
+encode_cabac-impl-Writer-append = record {
+  loop-start = λ now. (now.self.old.pending < 40) × (256 ≤ now.self.old.states.range) × (now.self.old.states.range < 512);
+}

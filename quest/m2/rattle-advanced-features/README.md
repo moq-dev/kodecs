@@ -38,7 +38,6 @@ AnTT features):
   monolith).
 - ✅ **Adopt `examples/zlib`'s untrusted-heuristic + verified-emitter split for
   the `kodecs-h264` encoder port** (updated directly in
-  [encoder-cabac-and-rate.md](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md),
   [encoder.md](/quest/m2/rattle-port/kodecs-h264/encoder.md),
   [syntax-writer-and-cavlc.md](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md),
   and

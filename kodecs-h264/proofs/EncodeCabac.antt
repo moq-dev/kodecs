@@ -1,0 +1,33 @@
+-- The encoder uses the decoder's interval table and register normalization.
+from RattleGenerated.Prelude use ThisTarget
+mod EncodeCabac {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, ℕ, ◌*◌, ◌%◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kodecs_h264.crate.contracts {𝓁} use states-STATES-value as STATES
+from Rattle.kodecs_h264.crate.needs {𝓁} use encode_cabac-normalize-returns-goal, encode_cabac-transition-returns-goal
+from Rattle.kodecs_h264.crate.proofs.Decision {𝓁} use byte, fitting, get-is
+from Rattle.kodecs_h264.crate.proofs.States {𝓁} use row
+from Rattle.kodecs_h264.crate.proofs.Registers use few, full
+from native.Bits use bit_and-two-pow-sub-one
+from std.Path use ◌∙◌, ◌≡◌
+
+pub encode_cabac-transition-returns : encode_cabac-transition-returns-goal
+encode_cabac-transition-returns known =
+    let ctx = bit_and known.args.state 127 in
+    let q = bit_and known.args.quarter 3 in
+    let below : q < 4 = omega (bit_and-two-pow-sub-one 2 known.args.quarter) in
+    let word = known.element-value.value in
+    let it = row ctx (omega (bit_and-two-pow-sub-one 7 known.args.state)) in
+    let found = get-is STATES ctx known.element-value.is in
+    let same = known.lps.is ∙ bit_and-two-pow-sub-one 8 (word * 2 ^ (8 * q) % 2 ^ 64 / 2 ^ 55) ∙ byte ctx word it found q below in
+    omega (same, fitting ctx word it found q below)
+
+pub encode_cabac-normalize-returns : encode_cabac-normalize-returns-goal
+encode_cabac-normalize-returns known =
+    let n = known.aligned.result in
+    let whole : n % 2 ^ 55 ≡ 0 = omega (known.aligned.is) in
+    let large : 2 ^ 56 ≤ n = omega (known.aligned.is, known.requires) in
+    let small = known.aligned.range in
+    let is = known.leading_zeros-shift.ensures.value in
+    let (lower, upper) = full n _ whole large small is in
+    (omega (lower, upper), omega, few n _ whole large small is)

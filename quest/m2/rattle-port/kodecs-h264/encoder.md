@@ -33,7 +33,7 @@ Decided 2026-12-26 (maintainer, `/quest-plan`), split 2026-12-28
 - ✅ **Adopt Rattle's `examples/zlib` untrusted-heuristic + verified-emitter
   split for the H.264 encoder** (rejected: porting `f64` rate control and ME
   search heuristics into `.rt`; deferring until after PR #801). Because
-  [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
+  the CABAC emitter in `encode_cabac.rt`
   (Wave 1),
   [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
   (Wave 2),
@@ -108,7 +108,6 @@ Decided 2026-12-26 (maintainer, `/quest-plan`), split 2026-12-28
 
 - [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
 - [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
-- [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
 

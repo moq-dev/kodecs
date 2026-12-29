@@ -62,7 +62,7 @@ mod _ (ctx word : ℕ) (it : Row ctx) (is : word ≡ get_or STATES ctx 0) where
   pub mps-byte : word / 256 % 256 ≡ on_mps ctx
   mps-byte = omega (parts, low, high)
 
-  fitting : (q : ℕ) → q < 4 → (2 ≤ least ctx q) × (least ctx q ≤ 240)
+  pub fitting : (q : ℕ) → q < 4 → (2 ≤ least ctx q) × (least ctx q ≤ 240)
   fitting zero _ = it.first
   fitting (suc zero) _ = it.second
   fitting (suc (suc zero)) _ = it.third

@@ -1,0 +1,814 @@
+//! Macroblock binarization (7.3.5, 9.3.2) in each worker, then arithmetic coding
+//! (9.3.4) in slice order. Only the latter depends on all earlier rows.
+use crate::states::STATES;
+
+// Each operation holds a context over its bin, a terminating bin (ctxIdx 276),
+// or up to eight bypass bins with their count above the low byte.
+const MORE: u16 = 552;
+const PCM: u16 = 553;
+const BYPASS: u16 = 0x8000;
+
+// Raw samples plus mb_type and alignment. Past 96 bins per macroblock,
+// 32 bins cost another three bytes of cabac_zero_word (7.4.2.10).
+const PCM_BITS: usize = 3072 + 24;
+const PCM_BINS: usize = 96 + PCM_BITS * 32 / 24;
+const MAX_MB_BITS: usize = 128 + 3072;
+
+/// The bytes of Tables 9-44 and 9-45 shared with the decoder.
+#[inline(always)]
+pub fn transition(state: u8, quarter: u32, bin: bool) -> (u32, u8)
+    ensures { (2 ≤ result.0) × (result.0 ≤ 240) }
+{
+    let word = STATES[(state & 127) as usize];
+    let lps = (word << (8 * (quarter & 3)) >> 55) as u32 & 255;
+    let mps = bin == (state & 1 != 0);
+    let next = if mps { word >> 8 } else { word };
+    (lps, (next & 127) as u8)
+}
+
+/// Renormalization puts the leading one back in bit 8.
+#[inline(always)]
+fn normalize(range: u32) -> (u32, u32)
+    requires { (2 ≤ range) × (range < 512) }
+    ensures { (256 ≤ result.0) × (result.0 < 512) × (result.1 ≤ 7) }
+{
+    let aligned = (range as u64) << 55;
+    let shift = aligned.leading_zeros();
+    ((aligned << shift >> 55) as u32, shift)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct States {
+    range: u32,
+    contexts: [u8; 276],
+    ghost normalized: { (256 ≤ range) × (range < 512) },
+}
+
+impl States {
+    /// 9.3.1.1 with (m,n) from the slice's initialization column.
+    pub fn new(init: &[[i8; 2]], qp: i32) -> Option<States> {
+        if init.len() != 276 { return None; }
+        let mut contexts = [0u8; 276];
+        for i in 0..276 {
+            let m = init[i][0] as i32;
+            let n = init[i][1] as i32;
+            let pre = (((m * qp.max(0).min(51)) >> 4) + n).max(1).min(126) as u8;
+            contexts[i] = if pre <= 63 { (63 - pre) << 1 } else { (pre - 64) << 1 | 1 };
+        }
+        Some(States { range: 510, contexts })
+    }
+
+    pub fn contexts(&self) -> &[u8] { &self.contexts }
+    pub fn range(&self) -> u32 { self.range }
+
+    /// Increment of codILow and number of bits to shift out (9.3.4.2).
+    #[inline(always)]
+    fn decision(&mut self, op: u16) -> (u32, u32)
+        requires { op < 552 }
+        ensures { (result.0 < 512) × (result.1 ≤ 7) }
+    {
+        let i = (op >> 1) as usize;
+        let state = self.contexts[i];
+        let bin = op & 1 != 0;
+        let (lps, next) = transition(state, self.range >> 6, bin);
+        self.contexts[i] = next;
+        let mps = self.range - lps;
+        let likely = bin == (state & 1 != 0);
+        let (range, shift) = normalize(if likely { mps } else { lps });
+        self.range = range;
+        (if likely { 0 } else { mps }, shift)
+    }
+
+    #[inline(always)]
+    fn more(&mut self) -> u32
+        ensures { result ≤ 7 }
+    {
+        let (range, shift) = normalize(self.range - 2);
+        self.range = range;
+        shift
+    }
+
+    /// Advance the row's estimate without writing bytes. Saturation is already
+    /// far beyond the I_PCM cutoff.
+    pub fn count(&mut self, ops: &[u16]) -> usize {
+        let mut bits = 0usize;
+        for &op in ops {
+            let n = if op < MORE {
+                self.decision(op).1 as usize
+            } else if op == MORE {
+                self.more() as usize
+            } else if op == PCM {
+                self.range = 510;
+                PCM_BITS
+            } else {
+                (op >> 8 & 15) as usize
+            };
+            bits = bits.saturating_add(n);
+        }
+        bits
+    }
+}
+
+/// Minimum number of three-byte escaped zero words (7.4.2.10, 9.3.4.6).
+/// Each word pays for 32 bins, with an allowance of 96 per macroblock.
+pub fn zero_words(bins: u64, macroblocks: u64, bytes: u64) -> u64
+    ensures enough { 3 * bins ≤ 288 * macroblocks + 32 * bytes + 96 * result }
+    ensures fewest { 0 < result → 288 * macroblocks + 32 * bytes + 96 * (result - 1) < 3 * bins }
+{
+    let excess = (3 * bins as u128).saturating_sub(288 * macroblocks as u128 + 32 * bytes as u128);
+    excess.div_ceil(96) as u64
+}
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum CabacKind {
+    Skip, Pcm, NxN, Intra16(u8), Inter16, Wide, Tall, Inter8, Unsupported,
+}
+
+/// Borrow the worker's coefficient and sample arrays in place.
+#[derive(Clone, Copy, Drop)]
+pub struct CabacMb<'a> {
+    kind: CabacKind,
+    sub: &'a [u8; 4],
+    rem: &'a [i8; 16],
+    chroma_mode: u8,
+    mvd: &'a [[[i32; 2]; 4]; 4],
+    cbp: u8,
+    qp_delta: i32,
+    dc: &'a [i32; 16],
+    luma: &'a [[i32; 16]; 16],
+    chroma_dc: &'a [[i32; 4]; 2],
+    chroma_ac: &'a [[[i32; 16]; 4]; 2],
+    total: &'a [u8; 24],
+    pcm: &'a [u8; 384],
+}
+
+/// Validate the borrowed shapes once at the generated Rust boundary.
+pub fn macroblock<'a>(
+    kind: CabacKind,
+    sub: &'a [u8],
+    rem: &'a [i8],
+    chroma_mode: u8,
+    mvd: &'a [[[i32; 2]; 4]],
+    cbp: u8,
+    qp_delta: i32,
+    dc: &'a [i32],
+    luma: &'a [[i32; 16]],
+    chroma_dc: &'a [[i32; 4]],
+    chroma_ac: &'a [[[i32; 16]; 4]],
+    total: &'a [u8],
+    pcm: &'a [u8],
+) -> Option<CabacMb<'a>> {
+    Some(CabacMb {
+        kind,
+        sub: sub.try_into().ok()?,
+        rem: rem.try_into().ok()?,
+        chroma_mode,
+        mvd: mvd.try_into().ok()?,
+        cbp,
+        qp_delta,
+        dc: dc.try_into().ok()?,
+        luma: luma.try_into().ok()?,
+        chroma_dc: chroma_dc.try_into().ok()?,
+        chroma_ac: chroma_ac.try_into().ok()?,
+        total: total.try_into().ok()?,
+        pcm: pcm.try_into().ok()?,
+    })
+}
+
+fn intra(kind: CabacKind) -> bool {
+    matches!(kind, CabacKind::NxN | CabacKind::Intra16(_) | CabacKind::Pcm)
+}
+
+/// Partition covering quadrant q, in decoding order.
+fn part(kind: CabacKind, q: usize) -> usize
+    requires { q < 4 }
+    ensures { result < 4 }
+{
+    match kind {
+        CabacKind::Wide => q / 2,
+        CabacKind::Tall => q % 2,
+        CabacKind::Inter8 => q,
+        _ => 0,
+    }
+}
+
+fn motion(mb: CabacMb<'_>) -> [[u8; 2]; 4] {
+    let mut out = [[0u8; 2]; 4];
+    for q in 0..4 {
+        let v = mb.mvd[part(mb.kind, q)][0];
+        out[q] = [v[0].unsigned_abs().min(255) as u8, v[1].unsigned_abs().min(255) as u8];
+    }
+    out
+}
+
+fn inc(a: u8, b: u8) -> usize
+    ensures { result ≤ 2 }
+{
+    let sum = a as u32 + b as u32;
+    (sum > 2) as usize + (sum > 32) as usize
+}
+
+/// What context derivation reads to the left and above (9.3.3.1.1).
+#[derive(Clone, Copy, Drop)]
+pub struct Neighbour {
+    present: bool,
+    coded: bool,
+    nxn: bool,
+    chroma_mode: bool,
+    cbp: u8,
+    dc: u8,
+    // Luma in raster order, then the two planes of chroma AC.
+    flags: u32,
+    mvd: [[u8; 2]; 4],
+}
+
+impl Neighbour {
+    pub fn empty(present: bool) -> Neighbour {
+        Neighbour {
+            present, coded: false, nxn: false, chroma_mode: false,
+            cbp: 0, dc: 0, flags: 0, mvd: [[0; 2]; 4],
+        }
+    }
+
+    pub fn skipped(&self) -> bool { !self.coded }
+
+    pub fn first_mvd(a: Neighbour, b: Neighbour) -> [usize; 2] {
+        let left = a.mvd[1];
+        let above = b.mvd[2];
+        [inc(left[0], above[0]), inc(left[1], above[1])]
+    }
+
+    pub fn new(mb: CabacMb<'_>) -> Neighbour {
+        if mb.kind == CabacKind::Skip { return Neighbour::empty(true); }
+        let mut flags = 0u32;
+        for i in 0..24 {
+            flags |= ((mb.total[i] != 0) as u32) << i;
+        }
+        let mut dc = 0u8;
+        if matches!(mb.kind, CabacKind::Intra16(_)) && *mb.dc != [0; 16] { dc = 1; }
+        if mb.cbp >> 4 != 0 {
+            for c in 0..2 {
+                if mb.chroma_dc[c] != [0; 4] { dc |= 2 << c; }
+            }
+        }
+        let pcm = mb.kind == CabacKind::Pcm;
+        Neighbour {
+            present: true, coded: true, nxn: mb.kind == CabacKind::NxN,
+            chroma_mode: !pcm && intra(mb.kind) && mb.chroma_mode != 0,
+            cbp: if pcm { 47 } else { mb.cbp }, dc: if pcm { 7 } else { dc }, flags,
+            mvd: if intra(mb.kind) { [[0; 2]; 4] } else { motion(mb) },
+        }
+    }
+
+    fn flag(&self, i: usize, missing: bool) -> usize
+        requires { i < 24 }
+        ensures { result ≤ 1 }
+    {
+        if self.present { (self.flags >> i & 1) as usize } else { missing as usize }
+    }
+}
+
+fn weight(a: bool, b: bool) -> usize
+    ensures { result ≤ 3 }
+{
+    a as usize + 2 * b as usize
+}
+
+fn dc_context(a: Neighbour, b: Neighbour, bit: usize, missing: bool) -> usize
+    requires { bit < 3 }
+    ensures { result ≤ 3 }
+{
+    let left = if a.present { a.dc >> bit & 1 != 0 } else { missing };
+    let above = if b.present { b.dc >> bit & 1 != 0 } else { missing };
+    weight(left, above)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum CabacError { Range, Unsupported }
+
+#[derive(Drop)]
+pub struct RowBins {
+    ops: Vec<u16>,
+    pcm: Vec<[u8; 384]>,
+    // Only these macroblocks can exceed MAX_MB_BITS in the actual slice.
+    large: Vec<(usize, usize)>,
+    states: States,
+    counted: usize,
+}
+
+// ctxBlockCat and context offsets from Tables 9-30 and 9-32.
+#[derive(Clone, Copy, Drop)]
+enum Cat { LumaDc, LumaAc, Luma, ChromaDc, ChromaAc }
+
+impl RowBins {
+    pub fn new() -> RowBins {
+        RowBins {
+            ops: Vec::new(), pcm: Vec::new(), large: Vec::new(),
+            states: States { range: 510, contexts: [0; 276] }, counted: 0,
+        }
+    }
+
+    pub fn clear(&mut self, states: States) {
+        self.ops.clear();
+        self.pcm.clear();
+        self.large.clear();
+        self.states = states;
+        self.counted = 0;
+    }
+
+    pub fn ops(&self) -> &[u16] { self.ops.as_slice() }
+    /// Direct arithmetic coding tests supply the bins independently of the macroblock layer.
+    pub fn from_bins(ops: Vec<u16>, pcm: Vec<[u8; 384]>) -> RowBins {
+        RowBins { ops, pcm, ..RowBins::new() }
+    }
+
+    #[inline(always)]
+    fn decision(&mut self, context: usize, bin: bool)
+        requires { context < 276 }
+        ensures { length self.new.ops ≡ length self.old.ops + 1 }
+    {
+        self.ops.push((context as u16) << 1 | bin as u16);
+    }
+
+    /// Emit the low count bits in groups of at most eight, MSB first.
+    fn bypass(&mut self, count: u32, value: u32)
+        requires { count ≤ 32 }
+    {
+        let mut left = count;
+        'groups: while left > 0 {
+            let n = left.min(8);
+            left -= n;
+            let bits = (value >> left) & (255 >> (8 - n));
+            self.ops.push(BYPASS | (n as u16) << 8 | bits as u16);
+        }
+    }
+
+    fn sign(&mut self, negative: bool) {
+        self.ops.push(BYPASS | 256 | negative as u16);
+    }
+
+    /// UEGk suffix and sign (9.3.2.3). The leading bit of value + 2^k
+    /// determines both the unary prefix and the number of remaining bits.
+    fn suffix(&mut self, k: u32, value: u32, negative: bool)
+        requires { (k ≤ 3) × (value ≤ 2147483648) }
+    {
+        let word = value + (1 << k);
+        let width = 31 - word.leading_zeros();
+        for _ in k..width { self.sign(true); }
+        self.sign(false);
+        self.bypass(width, word);
+        self.sign(negative);
+    }
+
+    fn mvd(&mut self, base: usize, context: usize, value: i32)
+        requires { (base ≤ 47) × (context ≤ 2) }
+    {
+        let size = value.unsigned_abs();
+        self.decision(base + context, size > 0);
+        if size == 0 { return; }
+        for n in 1..size.min(9) {
+            self.decision(base + (n as usize + 2).min(6), true);
+        }
+        if size < 9 {
+            self.decision(base + (size as usize + 2).min(6), false);
+            self.sign(value < 0);
+        } else {
+            self.suffix(3, size - 9, value < 0);
+        }
+    }
+
+    /// P partitions with one reference, only P_L0_8x8 subpartitions.
+    fn inter(&mut self, a: Neighbour, b: Neighbour, mb: CabacMb<'_>) -> Result<(), CabacError> {
+        let split = matches!(mb.kind, CabacKind::Wide | CabacKind::Tall);
+        self.decision(15, split);
+        if split {
+            self.decision(17, mb.kind == CabacKind::Wide);
+        } else {
+            self.decision(16, mb.kind != CabacKind::Inter16);
+        }
+        if mb.kind == CabacKind::Inter8 {
+            if *mb.sub != [0; 4] { return Err(CabacError::Unsupported); }
+            for _ in 0..4 { self.decision(21, true); }
+        }
+        let own = motion(mb);
+        let parts = if split { 2usize } else if mb.kind == CabacKind::Inter8 { 4 } else { 1 };
+        for i in 0..parts {
+            // Top left quadrant of this partition in raster order.
+            let q = if mb.kind == CabacKind::Wide { i * 2 } else { i };
+            let left = if q % 2 == 1 { own[q - 1] } else { a.mvd[q + 1] };
+            let above = if q >= 2 { own[q - 2] } else { b.mvd[q + 2] };
+            let v = mb.mvd[i][0];
+            if v[0] < -32768 || v[0] > 32767 || v[1] < -32768 || v[1] > 32767 {
+                return Err(CabacError::Range);
+            }
+            self.mvd(40, inc(left[0], above[0]), v[0]);
+            self.mvd(47, inc(left[1], above[1]), v[1]);
+        }
+        Ok(())
+    }
+
+    /// residual_block_cabac (7.3.5.3.3), in scan order.
+    fn block(&mut self, cat: Cat, context: usize, levels: &[i32]) -> Result<(), CabacError>
+        requires { context ≤ 3 }
+    {
+        let (flag, map, base, end) = match cat {
+            Cat::LumaDc => (85usize, 105usize, 227usize, 15usize),
+            Cat::LumaAc => (89, 120, 237, 14),
+            Cat::Luma => (93, 134, 247, 15),
+            Cat::ChromaDc => (97, 149, 257, 3),
+            Cat::ChromaAc => (101, 152, 266, 14),
+        };
+        if levels.len() <= end { return Err(CabacError::Unsupported); }
+        // Find the last nonzero coefficient. Its flag at the final possible
+        // position is inferred, and AC blocks have one fewer position.
+        let mut count = end + 1;
+        'trailing: while count != 0 && levels[count - 1] == 0 {
+            count -= 1;
+        }
+        self.decision(flag + context, count != 0);
+        if count == 0 { return Ok(()); }
+        'positions: for i in 0..count.min(end) {
+            self.decision(map + i, levels[i] != 0);
+            if levels[i] != 0 {
+                self.decision(map + 61 + i, i + 1 == count);
+            }
+        }
+        // After the first magnitude above one, the first bin's increment
+        // stays zero. Chroma DC stops one context before chroma AC.
+        let limit = if matches!(cat, Cat::ChromaDc) { 8usize } else { 9usize };
+        let (mut first, mut rest) = (1usize, 5usize);
+        'coeff: for n in 0..count {
+            let level = levels[count - 1 - n];
+            if level == 0 { continue; }
+            let size = level.unsigned_abs();
+            if level < -32768 || level > 32767 { return Err(CabacError::Range); }
+            self.decision(base + first, size > 1);
+            if size > 1 {
+                'prefix: for j in 2..size.min(15) { self.decision(base + rest, true); }
+                if size < 15 { self.decision(base + rest, false); }
+                first = 0;
+                rest = (rest + 1).min(limit);
+            } else if first != 0 {
+                first = (first + 1).min(4);
+            }
+            if size < 15 { self.sign(level < 0); }
+            else { self.suffix(0, size - 15, level < 0); }
+        }
+        Ok(())
+    }
+
+    fn residual(&mut self, a: Neighbour, b: Neighbour, mb: CabacMb<'_>) -> Result<(), CabacError> {
+        // Missing neighbours are coded for intra and uncoded for inter.
+        let missing = intra(mb.kind);
+        let i16 = matches!(mb.kind, CabacKind::Intra16(_));
+        if i16 {
+            self.block(Cat::LumaDc, dc_context(a, b, 0, missing), mb.dc)?;
+        }
+        let cat = if i16 { Cat::LumaAc } else { Cat::Luma };
+        for blk in 0..16 {
+            if mb.cbp >> (blk / 4) & 1 == 0 { continue; }
+            let q = blk / 4;
+            let at = 8 * (q / 2) + 2 * (q % 2) + 4 * (blk / 2 % 2) + blk % 2;
+            let left = if at % 4 != 0 { (mb.total[at - 1] > 0) as usize }
+                       else { a.flag(at + 3, missing) };
+            let above = if at >= 4 { (mb.total[at - 4] > 0) as usize }
+                        else { b.flag(at + 12, missing) };
+            self.block(cat, left + 2 * above, &mb.luma[blk])?;
+        }
+        if mb.cbp >> 4 == 0 { return Ok(()); }
+        for c in 0..2 {
+            self.block(Cat::ChromaDc, dc_context(a, b, c + 1, missing), &mb.chroma_dc[c])?;
+        }
+        if mb.cbp >> 4 == 2 {
+            for c in 0..2 {
+                for blk in 0..4 {
+                    let at = 16 + 4 * c + blk;
+                    let left = if blk % 2 == 1 { (mb.total[at - 1] > 0) as usize }
+                               else { a.flag(at + 1, missing) };
+                    let above = if blk >= 2 { (mb.total[at - 2] > 0) as usize }
+                                else { b.flag(at + 2, missing) };
+                    self.block(Cat::ChromaAc, left + 2 * above, &mb.chroma_ac[c][blk])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cbp(&mut self, a: Neighbour, b: Neighbour, cbp: u8) {
+        for q in 0usize..4 {
+            let left = if q % 2 == 1 { cbp >> (q - 1) & 1 == 0 }
+                       else { a.present && a.cbp >> (q + 1) & 1 == 0 };
+            let above = if q >= 2 { cbp >> (q - 2) & 1 == 0 }
+                        else { b.present && b.cbp >> (q + 2) & 1 == 0 };
+            self.decision(73 + weight(left, above), cbp >> q & 1 != 0);
+        }
+        let chroma = cbp >> 4;
+        self.decision(77 + weight(a.cbp >> 4 != 0, b.cbp >> 4 != 0), chroma != 0);
+        if chroma != 0 {
+            self.decision(81 + weight(a.cbp >> 4 == 2, b.cbp >> 4 == 2), chroma == 2);
+        }
+    }
+
+    fn prediction(&mut self, p: bool, a: Neighbour, b: Neighbour, mb: CabacMb<'_>) -> Result<(), CabacError> {
+        if p { self.decision(14, intra(mb.kind)); }
+        if !intra(mb.kind) {
+            if !p || !matches!(mb.kind, CabacKind::Inter16 | CabacKind::Wide | CabacKind::Tall | CabacKind::Inter8) {
+                return Err(CabacError::Unsupported);
+            }
+            return self.inter(a, b, mb);
+        }
+
+        // I mb_type or the intra suffix of P mb_type (Table 9-39).
+        let first = if p { 17 } else { 3 + (a.present && !a.nxn) as usize + (b.present && !b.nxn) as usize };
+        self.decision(first, mb.kind != CabacKind::NxN);
+        match mb.kind {
+            CabacKind::Pcm => {
+                self.ops.push(PCM);
+                self.pcm.push(*mb.pcm);
+                return Ok(());
+            }
+            CabacKind::Intra16(mode) => {
+                if mode > 3 || (mb.cbp & 15 != 0 && mb.cbp & 15 != 15) { return Err(CabacError::Unsupported); }
+                self.ops.push(MORE);
+                self.decision(if p { 18 } else { 6 }, mb.cbp & 15 != 0);
+                self.decision(if p { 19 } else { 7 }, mb.cbp >> 4 != 0);
+                if mb.cbp >> 4 != 0 { self.decision(if p { 19 } else { 8 }, mb.cbp >> 4 == 2); }
+                self.decision(if p { 20 } else { 9 }, mode & 2 != 0);
+                self.decision(if p { 20 } else { 10 }, mode & 1 != 0);
+            }
+            _ => {
+                for i in 0..16 {
+                    let rem = mb.rem[i];
+                    if rem < -1 || rem > 7 { return Err(CabacError::Unsupported); }
+                    self.decision(68, rem < 0);
+                    if rem >= 0 {
+                        for bit in 0u32..3 { self.decision(69, rem >> bit & 1 != 0); }
+                    }
+                }
+            }
+        }
+        let mode = mb.chroma_mode;
+        if mode > 3 { return Err(CabacError::Unsupported); }
+        self.decision(64 + a.chroma_mode as usize + b.chroma_mode as usize, mode > 0);
+        if mode > 0 { self.decision(67, mode > 1); }
+        if mode > 1 { self.decision(67, mode > 2); }
+        Ok(())
+    }
+
+    pub fn layer(&mut self, p: bool, a: Neighbour, b: Neighbour, mb: CabacMb<'_>) -> Result<(), CabacError> {
+        self.prediction(p, a, b, mb)?;
+        if mb.kind == CabacKind::Pcm { return Ok(()); }
+        if mb.cbp > 47 || mb.qp_delta != 0 { return Err(CabacError::Unsupported); }
+        if !matches!(mb.kind, CabacKind::Intra16(_)) {
+            self.cbp(a, b, mb.cbp);
+            if mb.cbp == 0 { return Ok(()); }
+        }
+        // One QP per slice. Both this and the previous mb_qp_delta are zero.
+        self.decision(60, false);
+        self.residual(a, b, mb)
+    }
+
+    /// Estimate only large candidates. Before the layer, MORE and mb_skip_flag
+    /// affect the contexts but do not count toward the per-macroblock limit.
+    fn assess(&mut self, start: usize, layer: usize) -> Result<(), CabacError> {
+        let end = self.ops.len();
+        if self.counted > start || start > layer || layer > end { return Err(CabacError::Unsupported); }
+        // A decision needs at most seven shifts and a bypass group eight.
+        if small(end - layer) { return Ok(()); }
+        self.states.count(&self.ops[self.counted..start]);
+        self.counted = start;
+        let mut candidate = self.states;
+        candidate.count(&self.ops[start..layer]);
+        let ops = &self.ops[layer..];
+        let n = bins(ops);
+        let bits = if n > PCM_BINS { 0 } else { candidate.count(ops) };
+        check_cost(n, bits)?;
+        self.states = candidate;
+        self.counted = end;
+        self.large.push((layer, end));
+        Ok(())
+    }
+
+    pub fn push(&mut self, p: bool, a: Neighbour, b: Neighbour, mb: CabacMb<'_>) -> Result<(), CabacError> {
+        let start = self.ops.len();
+        if start != 0 { self.ops.push(MORE); }
+        if p {
+            let skip = mb.kind == CabacKind::Skip;
+            self.decision(11 + a.coded as usize + b.coded as usize, skip);
+            if skip { return Ok(()); }
+        }
+        let layer = self.ops.len();
+        let status = match self.layer(p, a, b, mb) {
+            Err(e) => Err(e),
+            Ok(()) => if mb.kind == CabacKind::Pcm { Ok(()) } else { self.assess(start, layer) },
+        };
+        if status.is_err() { self.ops.truncate(start); }
+        status
+    }
+}
+
+/// A short layer cannot reach either PCM cutoff even at eight bits and bins per operation.
+fn small(operations: usize) -> bool
+    ensures { result ≡ true → (8 * operations ≤ 3096) × (8 * operations ≤ 4224) }
+{
+    operations <= PCM_BITS / 8
+}
+
+/// A worker needs the bit estimate only when the bin budget would allow the layer.
+fn check_cost(n: usize, bits: usize) -> Result<(), CabacError>
+    ensures { result ≡ Ok tt ↔ (n ≤ 4224) × (bits ≤ 3096) }
+{
+    if n > PCM_BINS || bits > PCM_BITS { Err(CabacError::Range) } else { Ok(()) }
+}
+
+fn bins(ops: &[u16]) -> usize {
+    let mut n = 0usize;
+    for &op in ops {
+        n = n.saturating_add(if op >= BYPASS { (op >> 8 & 15) as usize } else { 1 });
+    }
+    n
+}
+
+/// Carry through exactly the trailing run of ff bytes and into its predecessor.
+fn carry(bytes: &mut [u8]) {
+    let n = bytes.len();
+    for i in 0..n {
+        let at = n - 1 - i;
+        let byte = bytes[at].wrapping_add(1);
+        bytes[at] = byte;
+        if byte != 0 { break; }
+    }
+}
+
+/// Move whole bytes out above the low register and the remaining pending bits.
+#[inline]
+fn drain(bytes: &mut Vec<u8>, low: u64, count: u32, pending: u32) -> u64
+    requires { (count ≤ 6) × (pending < 8) }
+    ensures { length bytes.new ≡ length bytes.old + count }
+{
+    let keep = 9 + pending;
+    let out = low >> keep;
+    if out >> (8 * count) != 0 { carry(bytes.as_mut_slice()); }
+    bytes.extend_from_slice(&out.to_be_bytes()[8 - count as usize..]);
+    low & ((1 << keep) - 1)
+}
+
+/// Arithmetic coding (9.3.4). Bits above the nine of codILow are pending,
+/// including at most one carry bit. Drain five bytes at a time.
+#[derive(Drop)]
+pub struct Writer {
+    bytes: Vec<u8>,
+    states: States,
+    low: u64,
+    pending: u32,
+    bins: u64,
+    started: bool,
+    ghost space: { pending < 40 },
+}
+
+impl Writer {
+    pub fn new(bytes: Vec<u8>, states: States) -> Writer {
+        Writer { bytes, states, low: 0, pending: 0, bins: 0, started: false }
+    }
+
+    pub fn states(&self) -> States {
+        let mut states = self.states;
+        if self.started { states.more(); }
+        states
+    }
+
+    pub fn started(&self) -> bool { self.started }
+    pub fn current(&self) -> States { self.states }
+
+    pub fn bits(&self) -> u64 {
+        (self.bytes.len() as u64).saturating_mul(8).saturating_add(self.pending as u64)
+    }
+
+    /// Terminate on a one and pad to a whole byte (9.3.4.5). PCM restarts
+    /// codIRange and codILow without reinitializing any contexts.
+    fn flush(&mut self)
+        ensures { (self.new.pending ≡ 0) × (self.new.low ≡ 0) × (self.new.states.range ≡ 510) }
+    {
+        let low = self.low.wrapping_add((self.states.range - 2) as u64);
+        let pending = self.pending + 9;
+        let pad = (8 - pending % 8) % 8;
+        drain(&mut self.bytes, (low | 1) << (9 + pad), (pending + pad) / 8, 0);
+        self.states.range = 510;
+        self.low = 0;
+        self.pending = 0;
+    }
+
+    #[inline(always)]
+    fn emit(&mut self, low: u64, shift: u32)
+        requires { shift ≤ 8 }
+    {
+        let pending = self.pending + shift;
+        if pending >= 40 {
+            self.low = drain(&mut self.bytes, low, 5, pending - 40);
+            self.pending = pending - 40;
+        } else {
+            self.low = low;
+            self.pending = pending;
+        }
+    }
+
+    #[inline(always)]
+    fn more(&mut self) {
+        let shift = self.states.more();
+        self.emit(self.low << shift, shift);
+    }
+
+    fn code(&mut self, ops: &[u16], pcm: &[[u8; 384]], index: &mut usize) -> bool {
+        for &op in ops {
+            self.bins = self.bins.saturating_add(1);
+            if op < MORE {
+                let (rise, shift) = self.states.decision(op);
+                self.emit(self.low.wrapping_add(rise as u64) << shift, shift);
+            } else if op == MORE {
+                self.more();
+            } else if op == PCM {
+                if *index >= pcm.len() { return false; }
+                self.flush();
+                self.bytes.extend_from_slice(&pcm[*index]);
+                *index += 1;
+            } else {
+                let count = (op >> 8 & 15) as u32;
+                if op < BYPASS || count == 0 || count > 8 { return false; }
+                self.bins = self.bins.saturating_add((count - 1) as u64);
+                // Each bypass bin doubles codILow, adding codIRange for a one.
+                let rise = self.states.range as u64 * (op & 255) as u64;
+                self.emit((self.low << count).wrapping_add(rise), count);
+            }
+        }
+        true
+    }
+
+    /// Catches the rare case where the true contexts cost more than the
+    /// worker's estimate. The encoder discards that attempt and retries.
+    pub fn append(&mut self, row: &RowBins) -> bool {
+        if self.started {
+            self.bins = self.bins.saturating_add(1);
+            self.more();
+        }
+        self.started = true;
+        let mut index = 0;
+        let mut done = 0;
+        for &(start, end) in &row.large {
+            if done > start || start > end || end > row.ops.len() { return false; }
+            if !self.code(&row.ops[done..start], &row.pcm, &mut index) { return false; }
+            let before = self.bits();
+            if !self.code(&row.ops[start..end], &row.pcm, &mut index) { return false; }
+            if over_limit(before, self.bits()) { return false; }
+            done = end;
+        }
+        done <= row.ops.len() && self.code(&row.ops[done..], &row.pcm, &mut index) && index == row.pcm.len()
+    }
+
+    pub fn finish(mut self) -> (Vec<u8>, u64) {
+        self.flush();
+        (self.bytes, self.bins.saturating_add(1))
+    }
+}
+
+fn over_limit(before: u64, after: u64) -> bool
+    ensures { result ≡ true ↔ before + 3200 < after }
+{
+    after.saturating_sub(before) > MAX_MB_BITS as u64
+}
+
+/// Interpreter scripts exercise row estimation, coding, flush and carry. Each
+/// byte selects the next macroblock and supplies its signed level or motion.
+pub fn encode_cases(script: &[u8]) -> u64 {
+    let Some(states) = States::new(&[[12, 40]; 276], 26) else { return 0; };
+    let mut w = Writer::new(Vec::new(), states);
+    let mut row = RowBins::new();
+    let mut a = Neighbour::empty(false);
+    for &step in script {
+        row.clear(w.states());
+        let mut luma = [[0; 16]; 16];
+        let mut total = [0; 24];
+        let mut mvd = [[[0; 2]; 4]; 4];
+        let value = step as i32 - 128;
+        luma[0][0] = value;
+        total[0] = (value != 0) as u8;
+        mvd[0][0] = [value, -value];
+        let kind = match step % 6 {
+            0 => CabacKind::Skip,
+            1 => CabacKind::Intra16(step % 4),
+            2 => CabacKind::NxN,
+            3 => CabacKind::Pcm,
+            4 => CabacKind::Inter8,
+            _ => CabacKind::Inter16,
+        };
+        let mb = CabacMb {
+            kind, sub: &[0; 4], rem: &[-1; 16], chroma_mode: step % 4, mvd: &mvd, cbp: 15, qp_delta: 0,
+            dc: &[0; 16], luma: &luma, chroma_dc: &[[0; 4]; 2], chroma_ac: &[[[0; 16]; 4]; 2],
+            total: &total, pcm: &[step; 384],
+        };
+        if row.push(true, a, Neighbour::empty(false), mb).is_err() || !w.append(&row) { return 0; }
+        a = Neighbour::new(mb);
+    }
+    let (bytes, mut hash) = w.finish();
+    for &byte in &bytes { hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3); }
+    hash
+}

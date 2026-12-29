@@ -44,9 +44,6 @@ three parallel waves with disjoint Rust module ownership:
   - [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
     (`decode/intra.rs`, `decode/deblock{,/strength}.rs` — zero `syntax`/Verus
     deps; retires handwritten `unsafe` SIMD in `deblock.rs`)
-  - [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
-    (`encode/cabac.rs` — zero `syntax`/Verus deps; `encode/{bits,rate}.rs` stay
-    in `#[forbid(unsafe_code)]` Rust as untrusted heuristics)
 - **Wave 2 (unblocked once `syntax-and-transforms.md` lands, parallel)**:
   - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
     (`decode/{cavlc,macroblock,cabac,picture,state,sei,unescape}.rs` — retires
@@ -67,7 +64,7 @@ Decided 2026-12-28 (maintainer, `/quest-plan` Rattle feature audit):
 
 - ✅ **Adopt Rattle's `examples/zlib` untrusted-heuristic + verified-emitter
   split for the encoder port**
-  ([encoder-cabac-and-rate.md](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md),
+  (`encode_cabac.rt`,
   [encoder.md](/quest/m2/rattle-port/kodecs-h264/encoder.md)): keep `f64` rate
   control (`encode/rate.rs`, including its tested-only A.3.1 `MinCR` level-cap
   enforcement), CABAC bit-cost RDO (`encode/bits.rs`), ME/mode search and
@@ -119,7 +116,6 @@ Shared rules for every child:
 
 - [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md)
 - [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md)
-- [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md)
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md)
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md)
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)

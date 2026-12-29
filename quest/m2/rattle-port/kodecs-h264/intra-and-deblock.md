@@ -73,6 +73,5 @@ encoder.
 ## Related
 
 - [syntax and transforms](/quest/m2/rattle-port/kodecs-h264/syntax-and-transforms.md) - parallel Wave 1 sibling
-- [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md) - parallel Wave 1 sibling
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md) - consumes `intra` and `deblock`
 - [encoder](/quest/m2/rattle-port/kodecs-h264/encoder.md) - consumes `intra` and `deblock`

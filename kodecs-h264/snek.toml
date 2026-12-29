@@ -1,6 +1,31 @@
 [rs]
 avx2 = true
 exports = [
+  "kodecs_h264::encode_cabac::macroblock",
+  "kodecs_h264::encode_cabac::transition",
+  "kodecs_h264::encode_cabac::zero_words",
+  "kodecs_h264::encode_cabac::encode_cases",
+  "kodecs_h264::encode_cabac::impl-States::new",
+  "kodecs_h264::encode_cabac::impl-States::contexts",
+  "kodecs_h264::encode_cabac::impl-States::range",
+  "kodecs_h264::encode_cabac::impl-States::count",
+  "kodecs_h264::encode_cabac::impl-Neighbour::new",
+  "kodecs_h264::encode_cabac::impl-Neighbour::empty",
+  "kodecs_h264::encode_cabac::impl-Neighbour::skipped",
+  "kodecs_h264::encode_cabac::impl-Neighbour::first_mvd",
+  "kodecs_h264::encode_cabac::impl-RowBins::new",
+  "kodecs_h264::encode_cabac::impl-RowBins::clear",
+  "kodecs_h264::encode_cabac::impl-RowBins::push",
+  "kodecs_h264::encode_cabac::impl-RowBins::ops",
+  "kodecs_h264::encode_cabac::impl-RowBins::from_bins",
+  "kodecs_h264::encode_cabac::impl-RowBins::layer",
+  "kodecs_h264::encode_cabac::impl-Writer::new",
+  "kodecs_h264::encode_cabac::impl-Writer::append",
+  "kodecs_h264::encode_cabac::impl-Writer::started",
+  "kodecs_h264::encode_cabac::impl-Writer::states",
+  "kodecs_h264::encode_cabac::impl-Writer::current",
+  "kodecs_h264::encode_cabac::impl-Writer::bits",
+  "kodecs_h264::encode_cabac::impl-Writer::finish",
   "kodecs_h264::engine::impl-Context::new",
   "kodecs_h264::engine::impl-Context::state",
   "kodecs_h264::engine::impl-Engine-a::start",
@@ -34,4 +59,4 @@ exports = [
   "kodecs_h264::engine_cases::engine_cases",
   "kodecs_h264::motion_cases::motion_cases",
 ]
-interpreted = ["kodecs_h264::engine_cases::engine_cases", "kodecs_h264::motion_cases::motion_cases"]
+interpreted = ["kodecs_h264::encode_cabac::encode_cases", "kodecs_h264::engine_cases::engine_cases", "kodecs_h264::motion_cases::motion_cases"]

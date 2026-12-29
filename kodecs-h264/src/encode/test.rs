@@ -1041,3 +1041,19 @@ fn still_frames_settle() {
 		}
 	}
 }
+
+/// At Level 3.1 the 108000 MB/s limit and MinCR of 4 allow a 720p IDR
+/// 3600 macroblocks' compressed budget, then 4500 at 24 pictures/s (A.3.1).
+#[test]
+fn min_cr_caps() {
+	let caps = au_bits(Level::L3_1, (24, 1), 3600);
+	for constant in [false, true] {
+		let rate = NonZeroU32::new(14_000_000).unwrap();
+		let control = Control::new(rate, constant, (24, 1), 3600, caps);
+		for (idr, mbs) in [(true, 3600), (false, 4500)] {
+			let cap = 384 * 8 * mbs / 4;
+			assert_eq!(control.room(idr), cap as f64);
+			assert!(control.retry(idr, 26, cap + 1, true) > 26);
+		}
+	}
+}

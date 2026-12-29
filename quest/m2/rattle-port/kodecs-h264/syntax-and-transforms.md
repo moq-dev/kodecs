@@ -58,7 +58,6 @@ graduated `rattle/rbsp` and uses the shared workspace plumbing.
 ## Related
 
 - [intra prediction and deblocking](/quest/m2/rattle-port/kodecs-h264/intra-and-deblock.md) - parallel Wave 1 sibling
-- [encoder CABAC emitter](/quest/m2/rattle-port/kodecs-h264/encoder-cabac-and-rate.md) - parallel Wave 1 sibling
 - [decoder entropy and macroblock](/quest/m2/rattle-port/kodecs-h264/decoder-entropy-and-mb.md) - Wave 2 child retiring `BitReader::wf()` shim
 - [syntax writer and CAVLC](/quest/m2/rattle-port/kodecs-h264/syntax-writer-and-cavlc.md) - Wave 2 child relying on `--no-default-features` Rattle wiring
 - [decoder core](/quest/m2/rattle-port/kodecs-h264/decoder-core.md)

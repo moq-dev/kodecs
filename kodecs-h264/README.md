@@ -147,7 +147,7 @@ that the decoder's CAVLC macroblock parsers and picture sizing do too. It also
 checks reference plane padding.
 
 Rattle proves termination and safety of the 64-bit MIR for the CABAC arithmetic
-engine and the scalar and vector motion compensation kernels. Its contracts
+decoder and the scalar and vector motion compensation kernels. Its contracts
 cover CABAC register bounds and decision transitions, luma quarter samples,
 chroma eighth samples, bi-predictive weighting, rounding, and leaving the
 destination unchanged on rejected blocks, including both planes for paired
@@ -155,13 +155,26 @@ chroma. They leave out the `codIOffset` after each CABAC bin, the bin that a
 bypass returns, and Exp-Golomb values, which the `matches_spec` test compares
 with the standard's procedures.
 
+The Main encoder's CABAC emitter runs in Rattle too. Its MIR proofs cover
+termination and safety from macroblock binarization through byte output,
+the normalized interval and pending-bit bounds, the 3200-bit overflow test
+and the minimum number of `cabac_zero_word`s. Tests compare the emitted bins
+with a bit-at-a-time decoder and the streams across worker counts. The
+encoder still supplies the macroblock choices and initialization table.
+
+The floating-point bit costs in `encode/bits.rs` and frame rate control in
+`encode/rate.rs` are tested Rust heuristics. The A.3.1 `MinCR` access-unit caps
+are a tested level-conformance boundary. `min_cr_caps` checks `au_bits` and
+`Control::room` for IDR and P pictures. The `rate_control_*` tests exercise
+bitrate retries, which stop at QP 51. Fixed QP has no such cap.
+
 The state behind `dpb` is written in Rattle, whose proofs cover the Rattle MIR:
 it never panics or loops, holds at most 16 frames and never grows past its
 limits, names only reference frames it holds in each list, gives each
 `LongTermFrameIdx` to one frame, and outputs the least picture order count first.
 
 These proofs stop at MIR. Tests cover the `mir2rs` translation, its private
-unsafe runtime, and the safe Rust callers, including CABAC binarization,
+unsafe runtime, and the safe Rust callers, including decoder CABAC binarization,
 streaming, picture-edge clamping, single-list weighting, reconstruction, and
 moving the `dpb` handles. Unit tests, `klaw` models, and the conformance streams
 check the `dpb` wrapper. On 64-bit targets the translation leaves out the bounds

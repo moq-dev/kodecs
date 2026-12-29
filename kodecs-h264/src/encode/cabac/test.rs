@@ -2,6 +2,45 @@ use super::*;
 use crate::decode::tables;
 use crate::rng::Rng;
 
+/// One entry of a row's list: a context's index over its bin, or up to 8 bypass bins.
+type Op = u16;
+
+/// The terminating bin's `ctxIdx`, which has no state.
+const TERMINATE: usize = 276;
+/// `end_of_slice_flag` of a macroblock another follows.
+const MORE: Op = (TERMINATE as Op) << 1;
+/// `mb_type`'s terminating bin of 1, then the next `I_PCM` macroblock's samples.
+const PCM: Op = MORE | 1;
+/// Marks bypass bins, whose count is in bits 8 to 11 and which fill the low byte.
+const BYPASS: Op = 0x8000;
+
+/// Independent bin lists for the arithmetic decoder oracle.
+#[derive(Default)]
+struct Bins {
+	ops: Vec<Op>,
+	pcm: Vec<[u8; 384]>,
+}
+
+impl Bins {
+	fn row(&self) -> RowBins {
+		RowBins(api::RowBins::from_bins(self.ops.clone(), self.pcm.clone()))
+	}
+
+	fn decision(&mut self, context: usize, bin: bool) {
+		self.ops.push((context as Op) << 1 | Op::from(bin));
+	}
+
+	/// The low `count` bits of `value` as bypass bins, the highest first.
+	fn bypass(&mut self, mut count: u32, value: u32) {
+		while count > 0 {
+			let n = count.min(8);
+			count -= n;
+			self.ops
+				.push(BYPASS | (n as Op) << 8 | (value >> count & ((1 << n) - 1)) as Op);
+		}
+	}
+}
+
 /// The decoding engine as 9.3.1.2 and 9.3.3.2 write it, a bit at a time, apart from the decoder's own.
 struct Spec<'a> {
 	data: &'a [u8],
@@ -93,13 +132,13 @@ impl<'a> Spec<'a> {
 fn tables_match() {
 	for state in 0..64 {
 		assert_eq!(
-			RANGE_LPS[state].to_be_bytes(),
+			std::array::from_fn(|q| api::transition((state << 1) as u8, q as u32, false).0 as u8),
 			tables::RANGE_LPS[state],
 			"state {state}"
 		);
 		// No context reaches state 63.
 		for mps in 0..if state == 63 { 0 } else { 2 } {
-			let next = NEXT[state << 1 | mps];
+			let next: [u8; 2] = std::array::from_fn(|bin| api::transition((state << 1 | mps) as u8, 0, bin != 0).1);
 			assert_eq!(next[mps], tables::TRANS_MPS[state] << 1 | mps as u8);
 			let flipped = if state == 0 { mps ^ 1 } else { mps };
 			assert_eq!(next[mps ^ 1], tables::TRANS_LPS[state] << 1 | flipped as u8);
@@ -126,7 +165,7 @@ fn bins_round_trip() {
 		let (contexts, bias) = (1 + rng.below(TERMINATE as u64 - 1), 1 + rng.below(200));
 		let mut rows = Vec::new();
 		for _ in 0..1 + rng.below(4) {
-			let mut row = RowBins::default();
+			let mut row = Bins::default();
 			for _ in 0..rng.below(3000) {
 				match rng.below(400) {
 					0 => {
@@ -139,13 +178,13 @@ fn bins_round_trip() {
 				}
 			}
 			let (mut states, before) = (w.states(), w.bits());
-			let more = usize::from(w.started) * 8;
-			w.append(&row).unwrap();
+			let more = usize::from(w.0.started()) * 8;
+			w.append(&row.row()).unwrap();
 			if row.pcm.is_empty() {
-				let bits = states.count(&row.ops);
+				let bits = states.0.count(&row.ops);
 				assert!((bits..=bits + more).contains(&(w.bits() - before)), "seed {seed}");
-				assert_eq!(states.contexts, w.states.contexts);
-				assert_eq!(states.range, w.states.range);
+				assert_eq!(states.0.contexts(), w.0.current().contexts());
+				assert_eq!(states.0.range(), w.0.current().range());
 			}
 			rows.push(row);
 		}
@@ -218,17 +257,18 @@ fn overflow_is_caught() {
 	for (most, seed) in (2..15).flat_map(|most| (0..8).map(move |seed| (most, seed))) {
 		let mb = macroblock(&mut rng, most);
 		let mut row = RowBins::default();
-		row.layer(false, [None; 2], &mb).unwrap();
+		let missing = api::Neighbour::empty(false);
+		row.0.layer(false, missing, missing, view(&mb)).unwrap();
 		let mut states = States::new(false, 26);
 		for _ in 0..20 {
-			states.count(&row.ops);
+			states.0.count(row.0.ops());
 		}
 		// Each context's last bin in the macroblock, and enough of its opposite to reach the last state.
 		let mut last = [None; TERMINATE];
-		for &op in row.ops.iter().filter(|&&op| op < MORE) {
+		for &op in row.0.ops().iter().filter(|&&op| op < MORE) {
 			last[usize::from(op >> 1)] = Some(op & 1 != 0);
 		}
-		let mut before = RowBins::default();
+		let mut before = Bins::default();
 		for (i, bin) in last.into_iter().enumerate() {
 			for _ in 0..if bin.is_some() { 100 } else { 0 } {
 				before.decision(i, bin == Some(false));
@@ -236,7 +276,7 @@ fn overflow_is_caught() {
 		}
 		let slice = || {
 			let mut w = Writer::new(BitWriter::default(), false, 26);
-			w.append(&before).unwrap();
+			w.append(&before.row()).unwrap();
 			w
 		};
 
@@ -252,7 +292,7 @@ fn overflow_is_caught() {
 		if fits {
 			w.append(&row).unwrap();
 		} else {
-			assert!(row.ops.is_empty(), "a refused macroblock adds nothing");
+			assert!(row.0.ops().is_empty(), "a refused macroblock adds nothing");
 		}
 	}
 	assert!(caught > 0, "no macroblock overflowed");
@@ -275,4 +315,36 @@ fn zero_words_hold_the_bound() {
 		}
 	}
 	assert!(added > 1000);
+}
+
+#[test]
+fn every_context_at_every_qp() {
+	for p in [false, true] {
+		for qp in 0..=51 {
+			let states = States::new(p, qp);
+			let spec = Spec::new(&[0, 0], 0, p, qp);
+			for (i, (state, mps)) in spec.contexts.into_iter().enumerate() {
+				assert_eq!(states.0.contexts()[i], (state as u8) << 1 | u8::from(mps));
+			}
+		}
+	}
+}
+
+#[test]
+fn rejected_layer_keeps_previous_macroblock() {
+	let mut row = RowBins::default();
+	row.clear(States::new(true, 26));
+	let mut mb = Mb::new();
+	mb.kind = Kind::Skip;
+	row.push(true, [None; 2], &mb).unwrap();
+	let kept = row.0.ops().to_vec();
+	mb.kind = Kind::Inter8x8 { ref0: false };
+	mb.sub[3] = 1;
+	assert_eq!(row.push(true, [None; 2], &mb), Err(Error::Unsupported));
+	assert_eq!(row.0.ops(), kept);
+	mb.sub[3] = 0;
+	mb.cbp = 1;
+	mb.luma[0][0] = 32768;
+	assert_eq!(row.push(true, [None; 2], &mb), Err(Error::Range));
+	assert_eq!(row.0.ops(), kept);
 }

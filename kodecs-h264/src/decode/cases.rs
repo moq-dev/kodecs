@@ -14,6 +14,7 @@ fn generated_matches_interpreter() {
 			.collect();
 		let got = match name {
 			"engine_cases" => crate::api::engine_cases(&script),
+			"encode_cases" => crate::api::encode_cases(&script),
 			"motion_cases" => crate::api::motion_cases(&script),
 			_ => panic!("unknown function in {line}"),
 		};

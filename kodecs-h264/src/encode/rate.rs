@@ -1,4 +1,5 @@
 //! Frame-level rate control: each frame's QP is the lowest whose predicted bits meet its budget.
+#![forbid(unsafe_code)]
 
 use std::num::NonZeroU32;
 

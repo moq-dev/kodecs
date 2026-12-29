@@ -1,4 +1,5 @@
 //! What a macroblock's prediction syntax takes in the slice's entropy coding, for the analysis to weigh.
+#![forbid(unsafe_code)]
 
 use super::cabac::States;
 
