@@ -8,6 +8,7 @@
 # crates, so `--all` misses on any change.
 
 [repo]
+decisions = "orchestrator"
 # The cache workflow publishes the Linux shells that queue jobs, Nightly, Fuzz, and developers use.
 cache = [
     "devShells.default",
