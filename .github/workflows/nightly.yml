@@ -438,7 +438,7 @@ jobs:
       # Lists this tree's benchmarks, so one added or removed since the baseline is timed or
       # dropped as a whole run would. Every shard holds every bench file's cases in turn, which
       # spreads the slow decodes, and a shard of at most 140 keeps each job inside its budget as
-      # the suite grows. Paired trees reuse unchanged external C references, so omit those cases
+      # the suite grows. Paired trees reuse unchanged external references, so omit those cases
       # from Nightly while retaining the complete list for local `just bench` runs.
       - name: Split benchmarks into shards
         id: list
@@ -456,12 +456,13 @@ jobs:
               flake.nix flake.lock inputs.txt inputs kodecs-opus-harness/build.rs \
               kodecs-h264-reference/build.rs kodecs-h264-reference/src/ffmpeg.rs \
               kodecs-h264-reference/src/openh264* kodecs-h264-reference/benches/decode.rs \
-              kodecs-opus-harness/src/libopus.rs)
+              kodecs-opus-harness/src/libopus.rs kodecs-opus-harness/Cargo.toml \
+              kodecs-opus-harness/benches/support/opurs.rs)
             if [[ -z $changes ]]; then
-              awk '!/::openh264\[|::ffmpeg\[|\[libopus-/' \
+              awk '!/::openh264\[|::ffmpeg\[|\[libopus-|\[opurs-/' \
                 "$RUNNER_TEMP/benchmarks.txt" > "$RUNNER_TEMP/benchmarks.filtered"
               mv "$RUNNER_TEMP/benchmarks.filtered" "$RUNNER_TEMP/benchmarks.txt"
-              echo "Filtered unchanged external C references for paired benchmark trees."
+              echo "Filtered unchanged external references for paired benchmark trees."
             fi
           fi
           matrix=$(jq -Rnc '

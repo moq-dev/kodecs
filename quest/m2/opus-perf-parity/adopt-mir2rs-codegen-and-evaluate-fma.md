@@ -91,7 +91,6 @@ pin itself if an earlier pin-bump quest already updated `snek.toml`.
 ## Required
 
 - [bump-snek-v0-3-0](/quest/m2/rattle-advanced-features/bump-snek-v0-3-0.md) - settles per-function x86-64 AVX2 evaluation on `kodecs-opus` before measuring the x86-64 closing gate
-- [harness-opurs-baseline](/quest/m2/opus-perf-parity/harness-opurs-baseline.md) - provides the `opurs-scalar`, `opurs-simd`, and `i16` benchmark groups and `wasm32` parity/timing scripts this evaluation gate runs
 - [decode-and-i16-fast-paths](/quest/m2/opus-perf-parity/decode-and-i16-fast-paths.md) - establishes the `.rt` decode and `i16` baseline before adopting hardware rounding/narrowing
 - [celt-rotation-fft-and-pvq](/quest/m2/opus-perf-parity/celt-rotation-fft-and-pvq.md) - establishes the `.rt` CELT baseline and temporary `pvq_search` workaround to retire
 - [silk-encode-dsp-and-nsq](/quest/m2/opus-perf-parity/silk-encode-dsp-and-nsq.md) - establishes the `.rt` SILK encode baseline and `smlawb_lanes` hook for `widening_mul`

@@ -43,11 +43,9 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
      both `--cfg mir2rs_scalar` and `-C target-feature=+simd128` builds in
      Node for:
      - `kodecs-h264-harness` (kernel + syntax + short decode/roundtrip parity),
-     - `kodecs-opus-harness` (encode/decode/conceal parity against recorded
-       vectors; reuse `kodecs-opus-harness/parity.sh` and its `wasm32`
-       `build.rs`/`libloading` gating if
-       [harness-opurs-baseline](/quest/m2/opus-perf-parity/harness-opurs-baseline.md)
-       already added it, wiring it into `just/gate.just` here), and
+     - `kodecs-opus-harness` (wire the existing `kodecs-opus-harness/parity.sh`,
+       which codes SILK, hybrid, and CELT to recorded digests, into
+       `just/gate.just`), and
      - `rattle/kodecs_yuv` (color conversion + scaler accuracy parity).
    - Wire each into `just/gate.just`'s `test-sandboxed` recipe when its crate
      is selected, keeping runtime fast (a few seconds each).
@@ -82,5 +80,4 @@ Decided 2026-12-29 (maintainer, `/quest-plan` VISION/AGENTS audit):
 
 ## Related
 
-- [harness-opurs-baseline](/quest/m2/opus-perf-parity/harness-opurs-baseline.md) - may create `kodecs-opus-harness/parity.sh` and `wasm32` harness gating first; reuse and wire into `just/gate.just` here
 - [refresh-benchmarks-report](/quest/m2/refresh-benchmarks-report.md) - refreshes `BENCHMARKS.md` after H.264 Rattle Wave 3

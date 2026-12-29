@@ -7,12 +7,16 @@
 //!
 //! C libopus loads at runtime from the shared libraries the build script compiles (see
 //! [`libopus`]), so several builds of libopus 1.6.1 can share one process.
+//! WebAssembly has neither, so there kodecs-opus runs alone, against what `examples/parity.rs`
+//! recorded.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod libopus;
 pub mod stream;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod vectors;
 
-#[cfg(feature = "fuzz")]
+#[cfg(all(feature = "fuzz", not(target_arch = "wasm32")))]
 pub mod fuzz;
 
 use std::{fmt, num::NonZeroU32};
@@ -168,6 +172,7 @@ pub enum Implementation {
 	/// Safe Rust libopus 1.6.1.
 	KodecsOpus,
 	/// C libopus itself, without SIMD, which kodecs-opus matches bit for bit.
+	#[cfg(not(target_arch = "wasm32"))]
 	Libopus(Version),
 	/// C libopus with SIMD and runtime CPU detection, as it ships. Built only on targets whose
 	/// SIMD defaults the build script knows. This remains available to benchmarks.
@@ -179,6 +184,7 @@ impl Implementation {
 	/// Every implementation, references included.
 	pub const ALL: &[Self] = &[
 		Self::KodecsOpus,
+		#[cfg(not(target_arch = "wasm32"))]
 		Self::Libopus(Version::V1_6_1),
 		#[cfg(libopus_simd)]
 		Self::LibopusSimd(Version::V1_6_1),
@@ -188,6 +194,7 @@ impl Implementation {
 	pub const CHECKED: &[Self] = &[Self::KodecsOpus];
 
 	/// The C library this implementation is, if it is one.
+	#[cfg(not(target_arch = "wasm32"))]
 	pub fn libopus(self) -> Option<&'static libopus::Library> {
 		match self {
 			Self::KodecsOpus => None,
@@ -199,6 +206,7 @@ impl Implementation {
 
 	/// A decoder for `config`.
 	pub fn decoder(self, config: &DecoderConfig) -> Result<Box<dyn Decode>, Error> {
+		#[cfg(not(target_arch = "wasm32"))]
 		if let Some(library) = self.libopus() {
 			return Ok(Box::new(library.decoder(config)?));
 		}
@@ -211,6 +219,7 @@ impl Implementation {
 
 	/// An encoder for `config`.
 	pub fn encoder(self, config: &EncoderConfig) -> Result<Box<dyn Encode>, Error> {
+		#[cfg(not(target_arch = "wasm32"))]
 		if let Some(library) = self.libopus() {
 			return Ok(Box::new(library.encoder(config)?));
 		}
@@ -235,6 +244,7 @@ impl fmt::Display for Implementation {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		match self {
 			Self::KodecsOpus => f.write_str("kodecs-opus"),
+			#[cfg(not(target_arch = "wasm32"))]
 			Self::Libopus(version) => write!(f, "libopus-{version}"),
 			#[cfg(libopus_simd)]
 			Self::LibopusSimd(version) => write!(f, "libopus-{version}-simd"),

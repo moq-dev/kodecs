@@ -6,9 +6,12 @@
 
 use std::f32::consts::TAU;
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
-use crate::{Application, DecoderConfig, EncoderConfig, Error, Implementation, Mapping, Signal, Version};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::Version;
+use crate::{Application, DecoderConfig, EncoderConfig, Error, Implementation, Mapping, Signal};
 
 /// Which Opus mode a packet codes in, by its TOC byte (RFC 6716 §3.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -316,14 +319,9 @@ impl Spec {
 	/// as [`Self::encode`] does.
 	pub fn encode_pcm(&self, implementation: Implementation, pcm: &[f32]) -> Result<Stream, Error> {
 		let channels = usize::from(self.encoder.channels);
-		let (mut encoder, mapping): (Box<dyn crate::Encode>, _) = match (implementation.libopus(), channels) {
-			(Some(library), 3..) => {
-				let encoder = library.encoder(&self.encoder)?;
-				let mapping = encoder.surround().cloned().ok_or(Error::Internal)?;
-				(Box::new(encoder), mapping)
-			}
-			(_, 3..) => return Err(Error::BadArg),
-			(_, _) => (
+		let (mut encoder, mapping): (Box<dyn crate::Encode>, _) = match channels {
+			3.. => self.surround(implementation)?,
+			_ => (
 				implementation.encoder(&self.encoder)?,
 				Mapping::family0(self.encoder.channels)?,
 			),
@@ -343,6 +341,20 @@ impl Spec {
 		})
 	}
 
+	/// A surround encoder for this spec and the mapping its packets decode with.
+	#[cfg(not(target_arch = "wasm32"))]
+	fn surround(&self, implementation: Implementation) -> Result<(Box<dyn crate::Encode>, Mapping), Error> {
+		let encoder = implementation.libopus().ok_or(Error::BadArg)?.encoder(&self.encoder)?;
+		let mapping = encoder.surround().cloned().ok_or(Error::Internal)?;
+		Ok((Box::new(encoder), mapping))
+	}
+
+	/// Only C libopus encodes surround, and WebAssembly has none.
+	#[cfg(target_arch = "wasm32")]
+	fn surround(&self, _: Implementation) -> Result<(Box<dyn crate::Encode>, Mapping), Error> {
+		Err(Error::BadArg)
+	}
+
 	/// The reference stream encoded by scalar C libopus 1.6.1 for decoder comparisons.
 	///
 	/// Each spec is encoded once per process, on its first reference request.
@@ -350,6 +362,7 @@ impl Spec {
 	/// # Panics
 	///
 	/// Panics if this spec's reference fails to encode or it is absent from [`SPECS`].
+	#[cfg(not(target_arch = "wasm32"))]
 	pub fn reference(&self) -> &'static Stream {
 		static STREAMS: [OnceLock<Stream>; SPECS.len()] = [const { OnceLock::new() }; SPECS.len()];
 		let index = SPECS

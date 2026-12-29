@@ -17,10 +17,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+	println!("cargo::rustc-check-cfg=cfg(libopus_simd)");
+	println!("cargo:rerun-if-changed=build.rs");
+	// Bare WebAssembly has no libc to build libopus on and no loader to load it with.
+	if env("CARGO_CFG_TARGET_ARCH") == "wasm32" {
+		return;
+	}
 	let manifest_dir = PathBuf::from(env("CARGO_MANIFEST_DIR"));
 	let inputs_path = manifest_dir.join("../inputs/opus.txt");
 	println!("cargo:rerun-if-changed={}", inputs_path.display());
-	println!("cargo:rerun-if-changed=build.rs");
 	let inputs = Inputs::read(&inputs_path);
 
 	let out = PathBuf::from(env("OUT_DIR"));
@@ -34,7 +39,6 @@ fn main() {
 	];
 	let src = inputs.unpacked("libopus-1.6.1");
 	let mut builds = vec![("opus-1.6.1", Flavor::Scalar)];
-	println!("cargo::rustc-check-cfg=cfg(libopus_simd)");
 	if target.has_simd() {
 		builds.push(("opus-1.6.1-simd", Flavor::Simd));
 		println!("cargo::rustc-cfg=libopus_simd");

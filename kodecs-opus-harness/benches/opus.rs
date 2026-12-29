@@ -5,15 +5,61 @@
 //! stream, so each item is a millisecond of audio. `swole sim` counts instructions, which compare across
 //! implementations on one host. `libopus-1.6.1` is the scalar reference kodecs-opus matches bit
 //! for bit; `libopus-1.6.1-simd` is the same release with SIMD and runtime CPU detection, as it
-//! ships, the bar for kodecs-opus's speed.
+//! ships, the bar for kodecs-opus's speed. `opurs-simd` is another Rust port as it ships, and
+//! `opurs-scalar` the same without its SIMD kernels.
 //!
 //! Run with `cargo bench -p kodecs-opus-harness --bench opus` after `just fetch`.
+
+#[path = "support/opurs.rs"]
+mod opurs;
 
 use std::fmt;
 
 use kodecs_opus_harness::stream::{SPECS, Spec};
-use kodecs_opus_harness::{Decode, DecoderConfig, Encode, Implementation, MAX_FRAME, Pattern};
+use kodecs_opus_harness::{Decode, DecoderConfig, Encode, EncoderConfig, Error, Implementation, MAX_FRAME, Pattern};
+use opurs::Kernels;
 use swole::bench;
+
+/// An implementation to time: the harness's own, and opurs, which nothing checks bit for bit.
+#[derive(Clone, Copy)]
+enum Contender {
+	Harness(Implementation),
+	Opurs(Kernels),
+}
+
+impl Contender {
+	fn all() -> impl Iterator<Item = Self> {
+		Implementation::ALL
+			.iter()
+			.copied()
+			.map(Self::Harness)
+			.chain([Kernels::Simd, Kernels::Scalar].map(Self::Opurs))
+	}
+
+	fn decoder(self, config: &DecoderConfig) -> Result<Box<dyn Decode>, Error> {
+		match self {
+			Self::Harness(implementation) => implementation.decoder(config),
+			Self::Opurs(kernels) => kernels.decoder(config),
+		}
+	}
+
+	fn encoder(self, config: &EncoderConfig) -> Result<Box<dyn Encode>, Error> {
+		match self {
+			Self::Harness(implementation) => implementation.encoder(config),
+			Self::Opurs(kernels) => kernels.encoder(config),
+		}
+	}
+}
+
+impl fmt::Display for Contender {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		match self {
+			Self::Harness(implementation) => implementation.fmt(f),
+			Self::Opurs(Kernels::Simd) => f.write_str("opurs-simd"),
+			Self::Opurs(Kernels::Scalar) => f.write_str("opurs-scalar"),
+		}
+	}
+}
 
 /// How a decode case differs from playing its stream clean at 48 kHz.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,7 +73,7 @@ enum Variant {
 
 #[derive(Clone, Copy)]
 struct Case {
-	implementation: Implementation,
+	implementation: Contender,
 	spec: &'static Spec,
 	variant: Variant,
 }
@@ -52,15 +98,11 @@ impl Case {
 	}
 }
 
-/// Each implementation on each of `streams` as `variant`, skipping what it cannot code.
-fn cases(streams: &[&str], variant: Variant, encode: bool) -> Vec<Case> {
+/// Each implementation on each of `streams` as `variant`.
+fn cases(streams: &[&str], variant: Variant) -> Vec<Case> {
 	let mut cases = Vec::new();
 	for spec in SPECS.iter().filter(|spec| streams.contains(&spec.name)) {
-		for &implementation in Implementation::ALL {
-			// Only C libopus encodes surround.
-			if encode && spec.encoder.channels > 2 && implementation == Implementation::KodecsOpus {
-				continue;
-			}
+		for implementation in Contender::all() {
 			cases.push(Case {
 				implementation,
 				spec,
@@ -89,28 +131,42 @@ const STREAMS: &[&str] = &[
 ];
 
 fn decode_cases() -> Vec<Case> {
-	let mut all = cases(STREAMS, Variant::Clean, false);
-	all.extend(cases(&["surround-5.1"], Variant::Clean, false));
-	all.extend(cases(&["silk-wb", "hybrid-fb", "celt-fb-stereo"], Variant::Loss, false));
+	let mut all = cases(STREAMS, Variant::Clean);
+	all.extend(cases(&["surround-5.1"], Variant::Clean));
+	all.extend(cases(&["silk-wb", "hybrid-fb", "celt-fb-stereo"], Variant::Loss));
 	for rate in [8_000, 12_000, 16_000, 24_000] {
-		all.extend(cases(&["hybrid-fb", "celt-fb-stereo"], Variant::Rate(rate), false));
+		all.extend(cases(&["hybrid-fb", "celt-fb-stereo"], Variant::Rate(rate)));
 	}
 	all
 }
 
 fn encode_cases() -> Vec<Case> {
-	cases(STREAMS, Variant::Clean, true)
+	cases(STREAMS, Variant::Clean)
 }
 
-struct Decoding {
+/// The streams the signed 16-bit entry points run: each mode, and shorter CELT frames.
+const STREAMS_I16: &[&str] = &["silk-wb", "hybrid-fb", "celt-fb-stereo", "celt-10ms"];
+
+fn decode_i16_cases() -> Vec<Case> {
+	let mut all = cases(STREAMS_I16, Variant::Clean);
+	all.extend(cases(&["surround-5.1"], Variant::Clean));
+	all
+}
+
+fn encode_i16_cases() -> Vec<Case> {
+	cases(STREAMS_I16, Variant::Clean)
+}
+
+/// A decoder and its stream, with room for output samples of type `S`.
+struct Decoding<S> {
 	decoder: Box<dyn Decode>,
 	packets: Vec<Vec<u8>>,
 	pattern: Pattern,
 	channels: usize,
-	pcm: Vec<f32>,
+	pcm: Vec<S>,
 }
 
-fn decoding(case: Case) -> Decoding {
+fn decoding<S: Copy + Default>(case: Case) -> Decoding<S> {
 	let stream = case.spec.reference();
 	let config = DecoderConfig {
 		sample_rate: match case.variant {
@@ -127,18 +183,18 @@ fn decoding(case: Case) -> Decoding {
 			Variant::Clean | Variant::Rate(_) => Pattern::Clean,
 		},
 		channels,
-		pcm: vec![0.0; MAX_FRAME * channels],
+		pcm: vec![S::default(); MAX_FRAME * channels],
 		packets: stream.packets.clone(),
 	}
 }
 
-fn reset_decoder(input: &mut Decoding) {
+fn reset_decoder<S>(input: &mut Decoding<S>) {
 	input.decoder.reset().unwrap();
 }
 
 /// A lost packet conceals as many samples as the last one held, as moq-audio does.
 #[bench(args = decode_cases(), setup = decoding, before = reset_decoder, items = Case::millis)]
-fn decode(input: &mut Decoding) -> usize {
+fn decode(input: &mut Decoding<f32>) -> usize {
 	let (mut samples, mut last) = (0, 0);
 	for (index, packet) in input.packets.iter().enumerate() {
 		samples += if input.pattern.lost(index) {
@@ -151,14 +207,24 @@ fn decode(input: &mut Decoding) -> usize {
 	samples
 }
 
-struct Encoding {
+#[bench(args = decode_i16_cases(), setup = decoding, before = reset_decoder, items = Case::millis)]
+fn decode_i16(input: &mut Decoding<i16>) -> usize {
+	let mut samples = 0;
+	for packet in &input.packets {
+		samples += input.decoder.decode_i16(packet, &mut input.pcm).unwrap();
+	}
+	samples
+}
+
+/// An encoder and its input, in samples of type `S`.
+struct Encoding<S> {
 	encoder: Box<dyn Encode>,
-	pcm: Vec<f32>,
+	pcm: Vec<S>,
 	frame: usize,
 	packet: Vec<u8>,
 }
 
-fn encoding(case: Case) -> Encoding {
+fn encoding(case: Case) -> Encoding<f32> {
 	Encoding {
 		encoder: case.implementation.encoder(&case.spec.encoder).unwrap(),
 		pcm: case.spec.pcm(),
@@ -167,15 +233,34 @@ fn encoding(case: Case) -> Encoding {
 	}
 }
 
-fn reset_encoder(input: &mut Encoding) {
+fn encoding_i16(case: Case) -> Encoding<i16> {
+	let float = encoding(case);
+	Encoding {
+		encoder: float.encoder,
+		pcm: float.pcm.iter().map(|&sample| (sample * 32768.0) as i16).collect(),
+		frame: float.frame,
+		packet: float.packet,
+	}
+}
+
+fn reset_encoder<S>(input: &mut Encoding<S>) {
 	input.encoder.reset().unwrap();
 }
 
 #[bench(args = encode_cases(), setup = encoding, before = reset_encoder, items = Case::millis)]
-fn encode(input: &mut Encoding) -> usize {
+fn encode(input: &mut Encoding<f32>) -> usize {
 	let mut bytes = 0;
 	for frame in input.pcm.chunks_exact(input.frame) {
 		bytes += input.encoder.encode(frame, &mut input.packet).unwrap();
+	}
+	bytes
+}
+
+#[bench(args = encode_i16_cases(), setup = encoding_i16, before = reset_encoder, items = Case::millis)]
+fn encode_i16(input: &mut Encoding<i16>) -> usize {
+	let mut bytes = 0;
+	for frame in input.pcm.chunks_exact(input.frame) {
+		bytes += input.encoder.encode_i16(frame, &mut input.packet).unwrap();
 	}
 	bytes
 }

@@ -126,10 +126,6 @@ profiles against `opurs` (`0.1.0`):
 
 - linux - run `just rattle-prove`, `just ci`, `just rattle-package`, WASM parity/bench scripts, and gated A/B benchmarks.
 
-## Required
-
-- [harness-opurs-baseline](/quest/m2/opus-perf-parity/harness-opurs-baseline.md) - provides the `decode_i16` benchmarks, `opurs-scalar`/`opurs-simd` baselines, and `wasm32` parity/timing scripts
-
 ## Related
 
 - [celt-rotation-fft-and-pvq](/quest/m2/opus-perf-parity/celt-rotation-fft-and-pvq.md)

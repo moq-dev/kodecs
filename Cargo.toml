@@ -77,7 +77,8 @@ unnameable_types = "warn"
 # kodecs-h264-harness inflates over a gigabyte of conformance streams in every `just test`, and
 # kodecs-h264-reference checks every picture OpenH264 and FFmpeg decode from them.
 # kodecs-opus-harness decodes minutes of RFC 8251 test vectors through kodecs-opus,
-# which runs tens of times slower unoptimized. kodecs-srt's and kodecs-rtmp's `klaw` model checks
+# which runs tens of times slower unoptimized, as does opurs, which its benchmarks compare.
+# kodecs-srt's and kodecs-rtmp's `klaw` model checks
 # step their state machines through every reachable state and replay their sessions through every
 # bounded history, five to six times faster optimized (which optimizes every dev build of
 # kodecs-rtmp, its unit tests included). kodecs-h264's and kodecs-h265's `klaw` history models
@@ -99,5 +100,6 @@ kodecs-opus-harness.opt-level = 3
 kodecs-rbsp-harness.opt-level = 3
 kodecs-rtmp.opt-level = 3
 kodecs-srt.opt-level = 3
+opurs.opt-level = 3
 rawzip.opt-level = 3
 zlib-rs.opt-level = 3

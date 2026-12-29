@@ -8,7 +8,8 @@ The same `Decode` and `Encode` traits drive the Rust port and both C builds.
 ## What it checks
 
 The differential suites compare samples, packets, and final ranges (`OPUS_GET_FINAL_RANGE`)
-exactly. The benchmarks also run the SIMD build of C libopus.
+exactly. The benchmarks also run the SIMD build of C libopus and
+[opurs](https://crates.io/crates/opurs) 0.1.0, another Rust port.
 
 `just test` runs:
 
@@ -58,6 +59,11 @@ exactly. The benchmarks also run the SIMD build of C libopus.
 - `fuzz::tests`: the committed fuzz regressions and seeds of both fuzz targets, `opus_decode`
   and `opus_encode`, replay alike in both.
 
+- `tests/opurs.rs`: the benchmarks' opurs decodes to within float rounding of kodecs-opus and
+  encodes as many bytes, so its settings are kodecs-opus's.
+- `examples/parity.rs`: SILK, DTX, hybrid, and CELT streams code to the digests recorded here, in
+  float and signed PCM and through isolated losses, from kodecs-opus and C libopus alike.
+
 The streams are generated speech and music (`src/stream.rs`), encoded by C libopus 1.6.1, so
 the tests need no recorded audio.
 
@@ -66,6 +72,8 @@ the tests need no recorded audio.
 ```bash
 cargo run --release -p kodecs-opus-harness --example report  # kodecs-opus against C libopus 1.6.1
 cargo bench -p kodecs-opus-harness --bench opus              # swole benchmarks, decode and encode
+./kodecs-opus-harness/parity.sh                              # the parity digests, native and WebAssembly
+nix develop .#bench --command ./kodecs-opus-harness/wasm-bench.sh  # WebAssembly size and speed
 just fuzz opus_decode                                        # kodecs-opus's decoder against C 1.6.1
 just fuzz opus_encode                                        # kodecs-opus's encoder against C 1.6.1
 ```
@@ -73,10 +81,19 @@ just fuzz opus_encode                                        # kodecs-opus's enc
 The benchmarks are swole `#[bench]` targets, one case per implementation and stream, each a
 whole stream per call: every mode, mono and stereo, DTX, `Signal::Auto`, and 2.5 to 60 ms
 frames, decoded clean, through burst losses, and resampled to 8, 12, 16, and 24 kHz; `swole sim`
-counts their instructions. `libopus-1.6.1` is the scalar reference kodecs-opus matches;
-`libopus-1.6.1-simd` is the same release as it ships, the bar for kodecs-opus's speed. Each of
+counts their instructions. `decode_i16` and `encode_i16` run a few of the streams through the
+signed 16-bit entry points. `libopus-1.6.1` is the scalar reference kodecs-opus matches;
+`libopus-1.6.1-simd` is the same release as it ships, the bar for kodecs-opus's speed.
+`opurs-simd` is opurs as it ships, without its neural features, and `opurs-scalar` the same
+without its SIMD kernels, which its unstable `__internals` feature turns off. Each of
 kodecs-opus's kernels alone is `kodecs-opus`'s own `kernels` bench
 (`just bench -- -p kodecs-opus --bench kernels`).
+
+`parity.sh` runs `examples/parity.rs` in debug and release native builds, then in scalar and
+`+simd128` WebAssembly under Node. `wasm-bench.sh` prints the Brotli size of
+`examples/wasm_bench.rs`, an encoder and a decoder, after `wasm-opt -Oz`, and its median time per
+second of audio under Node, for both builds. On `wasm32-unknown-unknown` the harness leaves out C
+libopus.
 
 ## C libopus
 

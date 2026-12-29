@@ -104,10 +104,6 @@ against `opurs` (`0.1.0`):
 
 - linux - run `just rattle-prove`, `just ci`, `just rattle-package`, WASM parity/bench scripts, and gated A/B benchmarks.
 
-## Required
-
-- [harness-opurs-baseline](/quest/m2/opus-perf-parity/harness-opurs-baseline.md) - provides the `opurs-scalar`/`opurs-simd` benchmarks and `wasm32` parity/timing scripts
-
 ## Related
 
 - [decode-and-i16-fast-paths](/quest/m2/opus-perf-parity/decode-and-i16-fast-paths.md)
