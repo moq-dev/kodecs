@@ -25,7 +25,7 @@
 
 ## Sans-IO
 
-- [kodecs-mp4](kodecs-mp4/README.md) — stream fMP4/CMAF with `fmp4::{Demux, Mux}`. Use `mp4::{Indexer, Writer, Repair}` for files. The caller owns I/O and durability.
+- [kodecs-mp4](kodecs-mp4/README.md) — stream fMP4/CMAF with `fmp4::{Demux, Stream, Mux}`. Reader errors are terminal and `finish()` consumes the reader. Use `Brands` and `InitTrack` for initialization and choose `RunFlags` per fragment. Use `mp4::{Indexer, Writer, Repair}` for files. The caller owns I/O and durability.
 - [kodecs-mpegts](kodecs-mpegts/README.md) — supply a monotonic `std::time::Instant` for arrival, read complete packets after each push, then call `Demux::drain()` to release consumed bytes.
 - [kodecs-flv](kodecs-flv/README.md) — incremental FLV framing, raw tag bodies, and Enhanced RTMP FourCC classification.
 - [kodecs-srt](kodecs-srt/README.md) — live mode. Use `Instant::from_elapsed` from one monotonic origin and drive the connection through `close(now)` and shutdown.

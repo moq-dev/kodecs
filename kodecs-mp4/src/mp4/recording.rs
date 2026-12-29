@@ -42,8 +42,9 @@ fn marks<'a>(chapters: &[Chapter<'a>]) -> Vec<api::Mark<'a>> {
 /// Records fragments as a playable, growing file and finishes it as a regular MP4.
 ///
 /// Only sample metadata and track descriptions are retained. Use one writer per
-/// file and discard it on any error, including an output failure. [Repair] can
-/// recover up to the last complete fragment.
+/// file. Discard the writer after a fragment error or a failed append to the
+/// file. [Repair] can recover up to the last complete fragment. You can
+/// correct a rejected chapter list and retry [Self::finish].
 pub struct Writer(Option<api::Recording>);
 
 impl Writer {
@@ -55,6 +56,7 @@ impl Writer {
 	/// Track edits in the fragmented init are replaced. An optional half-open
 	/// presentation window trims playback at finish and
 	/// survives repair. The growing file still contains all the media.
+	#[must_use = "write the returned header at byte zero"]
 	pub fn new(init: &[u8], limits: Limits, window: Option<Range<Time>>) -> Result<(Self, Vec<u8>)> {
 		let window = window.map(|w| api::Window {
 			start: w.start.into(),
@@ -71,6 +73,7 @@ impl Writer {
 	/// Runs need explicit moof-relative offsets and a base decode time. For late
 	/// or updated tracks, pass their fragmented `moov` boxes in `updates`, otherwise
 	/// pass `&[]`. The latest description applies to the track's entire recording.
+	#[must_use = "append the returned prefix before the original fragment"]
 	pub fn fragment(&mut self, fragment: &[u8], updates: &[u8]) -> Result<Vec<u8>> {
 		let mut recording = self.0.take().ok_or(Error::Eof)?;
 		let prefix = recording.append(fragment, updates).map_err(Error::fault)?;
@@ -92,8 +95,9 @@ impl Writer {
 
 /// Rebuilds a [Writer] finish from a seekable file, skipping media payloads.
 ///
-/// Supply exactly each requested range from one stable snapshot. Discard the
-/// repair on any error. A complete chapter trailer is kept only if the text,
+/// Supply exactly each requested range from one stable snapshot. A failed
+/// push ends recovery. Rejected replacement chapters can be corrected and retried.
+/// A complete chapter trailer is kept only if the text,
 /// references and sample tables match the recovered recording byte for byte.
 pub struct Repair(Option<api::Recovery>);
 
@@ -142,6 +146,7 @@ pub enum Operation<'a> {
 
 /// A complete plan to turn a growing or interrupted recording into a regular MP4.
 #[derive(Clone, Debug)]
+#[must_use = "apply the operations in order to finish the recording"]
 pub struct Finish(api::Finish);
 
 impl Finish {

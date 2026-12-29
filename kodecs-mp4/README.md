@@ -16,13 +16,13 @@ borrow the samples. A run has one field layout. ISO BMFF forbids setting both
 first-sample flags and per-sample flags in a `trun`.
 
 ```rust
-use kodecs_mp4::fmp4::{Demux, Event, Input, Limits, Mux, Run};
+use kodecs_mp4::fmp4::{Demux, Event, Input, Limits, Mux, Run, RunFlags};
 
 let limits = Limits { metadata: 4096, samples: 50, media: 4096 };
 let packet = [0xf8, 0xff, 0xfe];
-let sample = Input::new(&packet, 960, 0, 0)?;
+let sample = Input::new(&packet, 960, 0);
 let mut fragment = Vec::new();
-let end = Mux::new(limits).fragment(Run::new(1, 1, 0), &[sample], |b| {
+let end = Mux::new(limits).fragment(Run::new(1, 1, 0, RunFlags::Inherited), &[sample], |b| {
     fragment.extend_from_slice(b);
 })?;
 assert_eq!(end, 960);
@@ -44,8 +44,16 @@ assert_eq!(payload, packet);
 
 Feed an initialization segment first when samples depend on track defaults
 or edits. Each sample has one `Start`, one or more borrowed `Data` spans, and
-one `End`. A single input chunk can cross several samples. Finish at EOF to
-catch truncation. Discard the reader on error, even if it already sent events.
+one `End`. A single input chunk can cross several samples.
+
+For explicit byte counts, call `Stream::step` on nonempty input and pass
+the unconsumed suffix to the next call. `Signal::Init(body)` and
+`Signal::Fragment(body)` borrow the complete `moov` or `moof` body from
+the stream until you step again.
+
+Call `finish()` at EOF to check for truncation. It consumes either reader.
+If `push`, `step` or `set_defaults` fails, keep the original error. All
+later calls return `Error::Eof`, even if earlier events were delivered.
 
 Use `Demux::standalone(limits)` for fragments received without a file
 origin. Supply cached track defaults with `set_defaults`. This reader
@@ -53,6 +61,15 @@ rejects absolute offsets, empty samples and missing durations before a
 later sample in the same track fragment. The regular reader can resolve
 absolute offsets from the start of the stream and skips empty samples.
 Both report the first out-of-bounds sample relative to its media payload.
+
+`Mux::fragment` derives sample sizes from the byte slices. Set
+`run.explicit_sizes = false` to omit the size column when every sample
+matches `run.defaults.size`. Choose one flag mode when creating the run.
+
+- `RunFlags::Inherited` uses the track defaults.
+- `RunFlags::First(flags)` overrides only the first sample.
+- `RunFlags::PerSample(&flags)` requires one `u32` per sample in decode
+  order. Use this to preserve an explicit flags column, even for zeros.
 
 `Mux::new(limits)` writes CMAF's explicit `default-base-is-moof` flag.
 For byte compatibility with fragments written by mp4-atom 0.18.0, use
@@ -65,6 +82,11 @@ timestamps even when a standalone reader cannot reconstruct decode times.
 ## Record and index
 
 Start with `ftyp` and a fragmented `moov` from `Mux::init` or another packager.
+Pass `Brands { major, minor, compatible }` with a `FourCC` major brand, a
+`u32` minor version and a slice of compatible `FourCC`s. Each `InitTrack`
+has a `NonZeroU32` ID and timescale. Only `TrackKind::Video { width, height }`
+takes pixel dimensions. Audio and text tracks write zero dimensions.
+
 Use clear media only. Recording and repair cannot preserve encryption records
 or sample auxiliary data.
 The header reserves 16 bytes and leaves the fragmented movie playable.
@@ -109,7 +131,10 @@ fn record(file: &mut std::fs::File, init: &[u8], fragment: &[u8])
 }
 ```
 
-Open a new, empty file for reading and writing, without append mode. Complete
+Open a new, empty file for reading and writing, without append mode. If a
+fragment append fails, discard the writer and recover with `Repair`.
+Both `Writer::finish` and `Repair::finish` borrow the index, so you can
+correct rejected chapters and retry. Complete
 the operations in order. The trailer must be durable before switching the
 reserved box to an extended-size `mdat`. A finish writes chapters as both a
 Nero `chpl` list and QuickTime text samples referenced by `tref/chap`.

@@ -12,7 +12,6 @@ Non-goals: introducing `arena::Arena` / `bump` (blocked upstream on
 [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661)); changing
 public Rust error enums or typestate APIs beyond surfacing `OutOfMemory` /
 existing allocation errors cleanly (avoid colliding with
-[kodecs-mp4](/quest/m2/anti-misuse-apis/kodecs-mp4.md) and
 [kodecs-rtsp](/quest/m2/anti-misuse-apis/kodecs-rtsp.md)); or porting the
 remaining unported Rust engines in `kodecs-mpegts`.
 
@@ -86,6 +85,5 @@ All required fallible APIs (`Vec::try_reserve` / `try_push` / `try_zeroed`,
 ## Related
 
 - [allows-zero-alloc](/quest/m2/rattle-advanced-features/allows-zero-alloc.md) - companion `no_more` certification for zero-alloc cores
-- [kodecs-mp4 anti-misuse API](/quest/m2/anti-misuse-apis/kodecs-mp4.md) - coordinate `fmp4` shell error handling
 - [kodecs-rtsp anti-misuse API](/quest/m2/anti-misuse-apis/kodecs-rtsp.md) - coordinate RTSP shell error handling
 - [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) - future `arena`/`bump` page pool for `kodecs-srt/src/ring.rt`

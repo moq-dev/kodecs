@@ -2,6 +2,7 @@
 use crate::{
 	api::{self, Fields},
 	boxes::{id, siblings},
+	fmp4::RunFlags,
 	inspect::entries,
 	tables::*,
 	writer::*,
@@ -550,17 +551,16 @@ fn handler_name_may_be_a_quicktime_counted_string() {
 #[test]
 fn fmp4_demux_streams_borrowed_samples() {
 	use crate::fmp4::{Demux, Event, Input, Limits, Mux, Run};
-	let samples = [
-		Input::new(b"abc", 1, 0, 0).unwrap(),
-		Input::new(b"de", 1, 0, 0).unwrap(),
-	];
+	let samples = [Input::new(b"abc", 1, 0), Input::new(b"de", 1, 0)];
 	let mut encoded = Vec::new();
 	Mux::new(Limits {
 		metadata: 1024,
 		samples: 10,
 		media: 1024,
 	})
-	.fragment(Run::new(1, 1, 0), &samples, |chunk| encoded.extend_from_slice(chunk))
+	.fragment(Run::new(1, 1, 0, RunFlags::Inherited), &samples, |chunk| {
+		encoded.extend_from_slice(chunk)
+	})
 	.unwrap();
 	let mut demux = Demux::new();
 	let mut fragments = 0;
@@ -644,18 +644,19 @@ fn fmp4_timed_text_is_bounded_and_framed() {
 
 #[test]
 fn fmp4_init_synthesis_round_trips_inspection() {
-	use crate::fmp4::{InitTrack, Mux};
+	use crate::fmp4::{Brands, InitTrack, Mux};
 	let mut entry = vec![0; 78];
 	entry[7] = 1;
 	entry.extend_from_slice(&[0, 0, 0, 9]);
 	entry.extend_from_slice(b"avcC");
 	entry.push(1);
 	let track = InitTrack {
-		id: 1,
-		timescale: 90_000,
-		kind: crate::fmp4::TrackKind::Video,
-		width: 320,
-		height: 180,
+		id: NonZeroU32::MIN,
+		timescale: NonZeroU32::new(90_000).unwrap(),
+		kind: crate::fmp4::TrackKind::Video {
+			width: 320,
+			height: 180,
+		},
 		entry_kind: FourCC::new(*b"avc1"),
 		entry_body: &entry,
 		duration: 0,
@@ -664,8 +665,17 @@ fn fmp4_init_synthesis_round_trips_inspection() {
 		media_start: None,
 	};
 	let mut init = Vec::new();
-	Mux::init(b"isom\0\0\0\0", &[track], |chunk| init.extend_from_slice(chunk)).unwrap();
-	assert!(Mux::init(b"isom", &[track], |_| {}).is_err());
+	Mux::init(
+		Brands {
+			major: FourCC::new(*b"isom"),
+			minor: 0x01020304,
+			compatible: &[FourCC::new(*b"iso6"), FourCC::new(*b"cmfc")],
+		},
+		&[track],
+		|chunk| init.extend_from_slice(chunk),
+	)
+	.unwrap();
+	assert_eq!(body(&init), b"isom\x01\x02\x03\x04iso6cmfc");
 	let parsed = Init::parse(&init).unwrap();
 	let parsed_track = parsed.tracks().next().unwrap().unwrap();
 	assert_eq!((parsed_track.id, parsed_track.timescale), (1, 90_000));
@@ -689,6 +699,12 @@ fn tkhd_layout_reads_volume_after_alternate_group() {
 	assert_eq!(crate::inspect::tkhd_layout(&tkhd).unwrap().0, 0x0100);
 }
 
+const ISOM: fmp4::Brands<'static> = fmp4::Brands {
+	major: FourCC::new(*b"isom"),
+	minor: 0,
+	compatible: &[],
+};
+
 fn video_init(media_start: Option<u64>, duration: u32, size: u32, flags: u32) -> Vec<u8> {
 	use crate::fmp4::{InitTrack, Mux, TrackKind};
 	let mut entry = vec![0; 78];
@@ -697,11 +713,12 @@ fn video_init(media_start: Option<u64>, duration: u32, size: u32, flags: u32) ->
 	entry.extend_from_slice(b"avcC");
 	entry.push(1);
 	let track = InitTrack {
-		id: 1,
-		timescale: 90_000,
-		kind: TrackKind::Video,
-		width: 320,
-		height: 180,
+		id: NonZeroU32::MIN,
+		timescale: NonZeroU32::new(90_000).unwrap(),
+		kind: TrackKind::Video {
+			width: 320,
+			height: 180,
+		},
 		entry_kind: FourCC::new(*b"avc1"),
 		entry_body: &entry,
 		duration,
@@ -710,7 +727,7 @@ fn video_init(media_start: Option<u64>, duration: u32, size: u32, flags: u32) ->
 		media_start,
 	};
 	let mut init = Vec::new();
-	Mux::init(b"isom\0\0\0\0", &[track], |chunk| init.extend_from_slice(chunk)).unwrap();
+	Mux::init(ISOM, &[track], |chunk| init.extend_from_slice(chunk)).unwrap();
 	init
 }
 
@@ -722,10 +739,12 @@ fn fmp4_mux_defaults_and_empty_fragment_metadata() {
 		samples: 10,
 		media: 10,
 	});
-	let sample = Input::new(b"abc", 1, 0, 0).unwrap();
+	let sample = Input::new(b"abc", 1, 0);
 	let mut fragment = Vec::new();
-	mux.fragment(Run::new(1, 1, 0), &[sample], |chunk| fragment.extend_from_slice(chunk))
-		.unwrap();
+	mux.fragment(Run::new(1, 1, 0, RunFlags::Inherited), &[sample], |chunk| {
+		fragment.extend_from_slice(chunk)
+	})
+	.unwrap();
 	let track = Fragment::parse(&fragment).unwrap().tracks().next().unwrap().unwrap();
 	assert_eq!(
 		(
@@ -737,19 +756,14 @@ fn fmp4_mux_defaults_and_empty_fragment_metadata() {
 		(None, None, None, None)
 	);
 	assert!(
-		mux.fragment(
-			Run {
-				first_flags: Some(1),
-				..Run::new(1, 1, 0)
-			},
-			&[sample],
-			|_| {},
-		)
-		.is_err()
+		mux.fragment(Run::new(1, 1, 0, RunFlags::First(1)), &[], |_| panic!("partial output"),)
+			.is_err()
 	);
 	let mut empty = Vec::new();
-	mux.fragment(Run::new(1, 2, 1), &[], |chunk| empty.extend_from_slice(chunk))
-		.unwrap();
+	mux.fragment(Run::new(1, 2, 1, RunFlags::Inherited), &[], |chunk| {
+		empty.extend_from_slice(chunk)
+	})
+	.unwrap();
 	let empty_track = Fragment::parse(&empty).unwrap().tracks().next().unwrap().unwrap();
 	assert!(empty_track.duration_is_empty);
 	assert_eq!(empty_track.sample_count, 0);
@@ -761,14 +775,16 @@ fn fmp4_mux_defaults_and_empty_fragment_metadata() {
 fn fmp4_demux_skips_unknown_boxes_and_applies_edit_start() {
 	use crate::fmp4::{Demux, Event, Input, Limits, Mux, Run};
 	let init = video_init(Some(10), 1, 3, 0);
-	let sample = Input::new(b"abc", 1, 0, 0).unwrap();
+	let sample = Input::new(b"abc", 1, 0);
 	let mut fragment = Vec::new();
 	Mux::new(Limits {
 		metadata: 1024,
 		samples: 10,
 		media: 10,
 	})
-	.fragment(Run::new(1, 1, 10), &[sample], |chunk| fragment.extend_from_slice(chunk))
+	.fragment(Run::new(1, 1, 10, RunFlags::Inherited), &[sample], |chunk| {
+		fragment.extend_from_slice(chunk)
+	})
 	.unwrap();
 	let mut bytes = [init, fragment].concat();
 	bytes.extend_from_slice(&boxed(b"free", &vec![0; 2 * 1024 * 1024 + 1]));
@@ -798,11 +814,12 @@ fn fmp4_text_track_streams_with_video() {
 	let mut text_body = [0; 8];
 	text_body[7] = 1;
 	let video = InitTrack {
-		id: 1,
-		timescale: 90_000,
-		kind: TrackKind::Video,
-		width: 320,
-		height: 180,
+		id: NonZeroU32::MIN,
+		timescale: NonZeroU32::new(90_000).unwrap(),
+		kind: TrackKind::Video {
+			width: 320,
+			height: 180,
+		},
 		entry_kind: FourCC::new(*b"avc1"),
 		entry_body: &video_entry,
 		duration: 1,
@@ -811,11 +828,9 @@ fn fmp4_text_track_streams_with_video() {
 		media_start: None,
 	};
 	let text = InitTrack {
-		id: 2,
-		timescale: 1_000,
+		id: NonZeroU32::new(2).unwrap(),
+		timescale: NonZeroU32::new(1_000).unwrap(),
 		kind: TrackKind::Text,
-		width: 0,
-		height: 0,
 		entry_kind: FourCC::new(*b"wvtt"),
 		entry_body: &text_body,
 		duration: 1,
@@ -824,26 +839,28 @@ fn fmp4_text_track_streams_with_video() {
 		media_start: None,
 	};
 	let mut init = Vec::new();
-	Mux::init(b"isom\0\0\0\0", &[video, text], |chunk| init.extend_from_slice(chunk)).unwrap();
+	Mux::init(ISOM, &[video, text], |chunk| init.extend_from_slice(chunk)).unwrap();
 	let nmhd = init.windows(4).position(|window| window == b"nmhd").unwrap();
 	assert_eq!(u32::from_be_bytes(init[nmhd - 4..nmhd].try_into().unwrap()), 12);
 	let stpp = InitTrack {
 		entry_kind: FourCC::new(*b"stpp"),
-		id: 3,
+		id: NonZeroU32::new(3).unwrap(),
 		..text
 	};
 	let mut stpp_init = Vec::new();
-	Mux::init(b"isom\0\0\0\0", &[stpp], |chunk| stpp_init.extend_from_slice(chunk)).unwrap();
+	Mux::init(ISOM, &[stpp], |chunk| stpp_init.extend_from_slice(chunk)).unwrap();
 	let sthd = stpp_init.windows(4).position(|window| window == b"sthd").unwrap();
 	assert_eq!(u32::from_be_bytes(stpp_init[sthd - 4..sthd].try_into().unwrap()), 12);
-	let sample = Input::new(b"abc", 1, 0, 0).unwrap();
+	let sample = Input::new(b"abc", 1, 0);
 	let mut fragment = Vec::new();
 	Mux::new(Limits {
 		metadata: 1024,
 		samples: 10,
 		media: 10,
 	})
-	.fragment(Run::new(1, 1, 0), &[sample], |chunk| fragment.extend_from_slice(chunk))
+	.fragment(Run::new(1, 1, 0, RunFlags::Inherited), &[sample], |chunk| {
+		fragment.extend_from_slice(chunk)
+	})
 	.unwrap();
 	let mut cue = Vec::new();
 	write_wvtt(
@@ -856,14 +873,14 @@ fn fmp4_text_track_streams_with_video() {
 		&mut cue,
 	)
 	.unwrap();
-	let text_sample = Input::new(&cue, 1, 0, 0).unwrap();
+	let text_sample = Input::new(&cue, 1, 0);
 	let mut text_fragment = Vec::new();
 	Mux::new(Limits {
 		metadata: 1024,
 		samples: 10,
 		media: 1024,
 	})
-	.fragment(Run::new(2, 2, 0), &[text_sample], |chunk| {
+	.fragment(Run::new(2, 2, 0, RunFlags::Inherited), &[text_sample], |chunk| {
 		text_fragment.extend_from_slice(chunk)
 	})
 	.unwrap();
@@ -883,14 +900,16 @@ fn fmp4_text_track_streams_with_video() {
 #[test]
 fn fmp4_limits_and_bad_sample_ranges_fail() {
 	use crate::fmp4::{Demux, Input, Limits, Mux, Run};
-	let sample = Input::new(b"abc", 1, 0, 0).unwrap();
+	let sample = Input::new(b"abc", 1, 0);
 	let mut encoded = Vec::new();
 	Mux::new(Limits {
 		metadata: 1024,
 		samples: 10,
 		media: 10,
 	})
-	.fragment(Run::new(1, 1, 0), &[sample], |chunk| encoded.extend_from_slice(chunk))
+	.fragment(Run::new(1, 1, 0, RunFlags::Inherited), &[sample], |chunk| {
+		encoded.extend_from_slice(chunk)
+	})
 	.unwrap();
 	let mut limited = Demux::with_limits(Limits {
 		metadata: 1024,
@@ -914,25 +933,7 @@ fn fmp4_limits_and_bad_sample_ranges_fail() {
 	encoded[trun + 12..trun + 16].copy_from_slice(&i32::MAX.to_be_bytes());
 	let mut bad = Demux::new();
 	assert!(bad.push(&encoded, |_| {}).is_err());
-	let mixed = [
-		Input {
-			data: b"a",
-			size: None,
-			duration: Some(1),
-			flags: Some(0),
-			composition: Some(0),
-		},
-		Input::new(b"b", 1, 0, 0).unwrap(),
-	];
-	assert!(
-		Mux::new(Limits {
-			metadata: 1024,
-			samples: 10,
-			media: 10
-		})
-		.fragment(Run::new(1, 1, 0), &mixed, |_| {})
-		.is_err()
-	);
+	assert_eq!(bad.finish(), Err(Error::Eof));
 }
 
 #[test]
@@ -944,16 +945,22 @@ fn fmp4_skips_text_only_fragments_and_continues_video() {
 		samples: 10,
 		media: 10,
 	});
-	let sample = Input::new(b"abc", 1, 0, 0).unwrap();
+	let sample = Input::new(b"abc", 1, 0);
 	let mut text = Vec::new();
-	mux.fragment(Run::new(2, 1, 0), &[sample], |chunk| text.extend_from_slice(chunk))
-		.unwrap();
+	mux.fragment(Run::new(2, 1, 0, RunFlags::Inherited), &[sample], |chunk| {
+		text.extend_from_slice(chunk)
+	})
+	.unwrap();
 	let mut video_a = Vec::new();
-	mux.fragment(Run::new(1, 2, 0), &[sample], |chunk| video_a.extend_from_slice(chunk))
-		.unwrap();
+	mux.fragment(Run::new(1, 2, 0, RunFlags::Inherited), &[sample], |chunk| {
+		video_a.extend_from_slice(chunk)
+	})
+	.unwrap();
 	let mut video_b = Vec::new();
-	mux.fragment(Run::new(1, 3, 1), &[sample], |chunk| video_b.extend_from_slice(chunk))
-		.unwrap();
+	mux.fragment(Run::new(1, 3, 1, RunFlags::Inherited), &[sample], |chunk| {
+		video_b.extend_from_slice(chunk)
+	})
+	.unwrap();
 	let mut demux = Demux::new();
 	let mut starts = 0;
 	demux
@@ -965,4 +972,108 @@ fn fmp4_skips_text_only_fragments_and_continues_video() {
 		.unwrap();
 	demux.finish().unwrap();
 	assert_eq!(starts, 2);
+}
+
+#[test]
+fn fmp4_reader_errors_are_terminal() {
+	use fmp4::{Demux, Limits, Run, Stream};
+
+	let limits = Limits {
+		metadata: 128,
+		samples: 4,
+		media: 128,
+	};
+	let defaults = Run::new(1, 1, 0, RunFlags::Inherited).defaults;
+	let invalid = Defaults { id: 0, ..defaults };
+	let mdat = boxed(b"mdat", b"");
+	let missing = Error::Missing(FourCC::new(*b"moof"));
+	let bad_id = Error::Invalid(FourCC::new(*b"tfhd"));
+	let valid = boxed(b"free", b"");
+	for from_defaults in [false, true] {
+		let mut stream = Stream::new(limits);
+		if from_defaults {
+			assert_eq!(stream.set_defaults(invalid), Err(bad_id.clone()));
+		} else {
+			assert_eq!(stream.step(&mdat), Err(missing.clone()));
+		}
+		assert_eq!(stream.step(&valid), Err(Error::Eof));
+		assert_eq!(stream.set_defaults(defaults), Err(Error::Eof));
+		assert_eq!(stream.finish(), Err(Error::Eof));
+
+		for mut demux in [Demux::new(), Demux::standalone(limits)] {
+			if from_defaults {
+				assert_eq!(demux.set_defaults(invalid), Err(bad_id.clone()));
+			} else {
+				assert_eq!(demux.push(&mdat, |_| panic!()), Err(missing.clone()));
+			}
+			assert_eq!(demux.push(&[], |_| panic!()), Err(Error::Eof));
+			assert_eq!(demux.push(&valid, |_| panic!()), Err(Error::Eof));
+			assert_eq!(demux.set_defaults(defaults), Err(Error::Eof));
+			assert_eq!(demux.finish(), Err(Error::Eof));
+		}
+	}
+}
+
+#[test]
+fn fmp4_demux_metadata_inspection_errors_are_terminal() {
+	use fmp4::Demux;
+	// The stream engine does not inspect chapter lists. Only the Rust
+	// event adapter checks for duplicates inside udta.
+	let init = video_init(None, 1, 1, 0);
+	let mut moov = boxes::required(&init, None, b"moov").unwrap().to_vec();
+	moov.extend(boxed(b"udta", &boxed(b"chpl", &[]).repeat(2)));
+	let mut reader = Demux::new();
+	assert_eq!(
+		reader.push(&boxed(b"moov", &moov), |_| panic!()),
+		Err(Error::Duplicate(FourCC::new(*b"chpl")))
+	);
+	assert_eq!(reader.push(&init, |_| panic!()), Err(Error::Eof));
+	assert_eq!(reader.finish(), Err(Error::Eof));
+}
+
+#[test]
+fn fmp4_stream_signals_borrow_metadata() {
+	use fmp4::{Input, Limits, Mux, Run, Signal, Stream};
+	let init = video_init(None, 1, 1, 0);
+	let limits = Limits {
+		metadata: init.len(),
+		samples: 1,
+		media: 1,
+	};
+	let mut fragment = Vec::new();
+	Mux::new(limits)
+		.fragment(
+			Run::new(1, 1, 0, RunFlags::Inherited),
+			&[Input::new(b"x", 1, 0)],
+			|part| fragment.extend(part),
+		)
+		.unwrap();
+	let mut stream = Stream::new(limits);
+	let mut seen = Vec::new();
+	for mut input in [init.as_slice(), &fragment].concat().chunks(3) {
+		while !input.is_empty() {
+			let (used, signal) = stream.step(input).unwrap();
+			match signal {
+				Signal::More => {}
+				Signal::Init(bytes) => {
+					assert_eq!(bytes, boxes::required(&init, None, b"moov").unwrap());
+					seen.push("init");
+				}
+				Signal::Fragment(bytes) => {
+					assert_eq!(bytes, body(&fragment));
+					seen.push("fragment");
+				}
+				Signal::Data { sample, bytes, end } => {
+					assert_eq!(sample.unwrap().timescale, Some(90_000));
+					assert!(end);
+					assert_eq!(bytes, used);
+					assert_eq!(&input[..used], b"x");
+					seen.push("data");
+				}
+			}
+			input = &input[used..];
+		}
+	}
+	stream.finish().unwrap();
+	assert_eq!(seen, ["init", "fragment", "data"]);
 }

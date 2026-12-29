@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
 	FourCC, Init,
-	fmp4::{InitTrack, Input, Mux, Run, TrackKind},
+	fmp4::{Brands, InitTrack, Input, Mux, Run, RunFlags, TrackKind},
 	mp4::{Index, Indexer},
 };
+use std::num::NonZeroU32;
 
 const LIMITS: Limits = Limits {
 	metadata: 8192,
@@ -28,11 +29,16 @@ fn init_with_extra(id: u32, audio: bool, extra: &[u8]) -> Vec<u8> {
 	entry.extend_from_slice(extra);
 	let mut init = Vec::new();
 	let track = InitTrack {
-		id,
-		timescale: 1000,
-		kind: if audio { TrackKind::Audio } else { TrackKind::Video },
-		width: if audio { 0 } else { 320 },
-		height: if audio { 0 } else { 240 },
+		id: NonZeroU32::new(id).unwrap(),
+		timescale: NonZeroU32::new(1000).unwrap(),
+		kind: if audio {
+			TrackKind::Audio
+		} else {
+			TrackKind::Video {
+				width: 320,
+				height: 240,
+			}
+		},
 		entry_kind: FourCC::new(if audio { *b"mp4a" } else { *b"avc1" }),
 		entry_body: &entry,
 		duration: 0,
@@ -40,14 +46,23 @@ fn init_with_extra(id: u32, audio: bool, extra: &[u8]) -> Vec<u8> {
 		flags: 0,
 		media_start: None,
 	};
-	Mux::init(b"isom\0\0\0\0", &[track], |b| init.extend(b)).unwrap();
+	Mux::init(
+		Brands {
+			major: FourCC::new(*b"isom"),
+			minor: 0,
+			compatible: &[],
+		},
+		&[track],
+		|b| init.extend(b),
+	)
+	.unwrap();
 	init
 }
 
 fn fragment(id: u32, at: u64, samples: &[Input<'_>]) -> Vec<u8> {
 	let mut data = Vec::new();
 	Mux::new(LIMITS)
-		.fragment(Run::new(id, 1, at), samples, |b| data.extend(b))
+		.fragment(Run::new(id, 1, at, RunFlags::Inherited), samples, |b| data.extend(b))
 		.unwrap();
 	data
 }
@@ -85,14 +100,7 @@ fn chapter_text_and_nero_survive_torn_headers_but_must_agree() {
 	let init = init(2, true);
 	assert_eq!(&field(&init, b"tkhd")[48..50], &[1, 0]);
 	let (mut writer, mut file) = Writer::new(&init, LIMITS, Some(time(100)..time(950))).unwrap();
-	let f = fragment(
-		2,
-		50,
-		&[
-			Input::new(b"intro", 50, 0, 0).unwrap(),
-			Input::new(b"audio", 950, 0, 0).unwrap(),
-		],
-	);
+	let f = fragment(2, 50, &[Input::new(b"intro", 50, 0), Input::new(b"audio", 950, 0)]);
 	assert!(writer.fragment(&f, &[]).unwrap().is_empty());
 	file.extend(f);
 	let chapters = [
@@ -170,9 +178,9 @@ fn chapter_text_and_nero_survive_torn_headers_but_must_agree() {
 #[test]
 fn late_tracks_only_commit_with_a_complete_fragment() {
 	let (mut writer, mut file) = Writer::new(&init(1, false), LIMITS, None).unwrap();
-	let one = [Input::new(b"abc", 100, 0, 0).unwrap()];
+	let one = [Input::new(b"abc", 100, 0)];
 	let video = fragment(1, 200, &one);
-	writer.fragment(&video, &[]).unwrap();
+	assert!(writer.fragment(&video, &[]).unwrap().is_empty());
 	file.extend(video);
 	let initial = repair(&file, &[]).unwrap().unwrap();
 	let audio = fragment(2, 0, &one);
@@ -199,7 +207,7 @@ fn late_tracks_only_commit_with_a_complete_fragment() {
 fn sparse_media_crosses_the_short_header_boundary_without_allocating_it() {
 	for n in [u32::MAX - 8, u32::MAX - 7, u32::MAX] {
 		let (mut writer, mut head) = Writer::new(&init(1, false), LIMITS, None).unwrap();
-		let mut f = fragment(1, 0, &[Input::new(b"z", 10, 0, 0).unwrap()]);
+		let mut f = fragment(1, 0, &[Input::new(b"z", 10, 0)]);
 		f.truncate(f.len() - 9);
 		let trun = f.windows(4).position(|w| w == b"trun").unwrap();
 		let h = api::write_header(u32::from_be_bytes(*b"mdat"), n.into()).unwrap();
@@ -208,11 +216,11 @@ fn sparse_media_crosses_the_short_header_boundary_without_allocating_it() {
 		f[trun + 12..trun + 16].copy_from_slice(&offset.to_be_bytes());
 		f[trun + 20..trun + 24].copy_from_slice(&n.to_be_bytes());
 		f.extend(h);
-		writer.fragment(&f, &[]).unwrap();
+		assert!(writer.fragment(&f, &[]).unwrap().is_empty());
 		head.extend(f);
 		let pos = head.len() as u64 + u64::from(n);
-		let mut after = fragment(1, 10, &[Input::new(b"end", 10, 0, 0).unwrap()]);
-		writer.fragment(&after, &[]).unwrap();
+		let mut after = fragment(1, 10, &[Input::new(b"end", 10, 0)]);
+		assert!(writer.fragment(&after, &[]).unwrap().is_empty());
 		let plan = writer.finish(&[]).unwrap();
 		let sparse = |r: Range<u64>, head: &[u8], after: &[u8]| -> Vec<u8> {
 			assert!(r.end - r.start < 8192);
@@ -259,15 +267,19 @@ fn varied_runs_round_trip_against_a_flat_sample_log() {
 		for _ in 0..1 + draw() % 10 {
 			let start = at;
 			let mut rows = Vec::new();
+			let mut flags = Vec::new();
 			for i in 0..1 + draw() % 10 {
 				let n = 1 + draw() % 7;
 				let delta = 1 + draw() % 100;
-				rows.push(Input::new(&b"payload"[..n as usize], delta, if i == 0 { 0 } else { 1 << 16 }, 0).unwrap());
+				rows.push(Input::new(&b"payload"[..n as usize], delta, 0));
+				flags.push(if i == 0 { 0 } else { 1 << 16 });
 				expected.push((at, delta, n, i == 0));
 				at += u64::from(delta);
 			}
-			let f = fragment(1, start, &rows);
-			writer.fragment(&f, &[]).unwrap();
+			let run = Run::new(1, 1, start, RunFlags::PerSample(&flags));
+			let mut f = Vec::new();
+			Mux::new(LIMITS).fragment(run, &rows, |b| f.extend(b)).unwrap();
+			assert!(writer.fragment(&f, &[]).unwrap().is_empty());
 			file.extend(f);
 		}
 		let plan = writer.finish(&[]).unwrap();
@@ -310,8 +322,8 @@ fn invalid_inputs_are_terminal_and_empty_files_request_no_bytes() {
 	assert!(damaged.finish(&[]).is_err());
 
 	let (mut writer, mut file) = Writer::new(&init(1, true), LIMITS, None).unwrap();
-	let f = fragment(1, 0, &[Input::new(b"x", 300, 0, 0).unwrap()]);
-	writer.fragment(&f, &[]).unwrap();
+	let f = fragment(1, 0, &[Input::new(b"x", 300, 0)]);
+	assert!(writer.fragment(&f, &[]).unwrap().is_empty());
 	file.extend(f.clone());
 	let mut marks = (0..256)
 		.map(|i| Chapter {
@@ -319,13 +331,20 @@ fn invalid_inputs_are_terminal_and_empty_files_request_no_bytes() {
 			title: "x",
 		})
 		.collect::<Vec<_>>();
+	let mut recovery = Repair::new(file.len() as u64, LIMITS);
+	while let Some(range) = recovery.next_range() {
+		recovery.push(&file[range.start as usize..range.end as usize]).unwrap();
+	}
+	assert!(recovery.finish(&marks).is_err());
 	assert!(writer.finish(&marks).is_err());
 	marks.pop();
 	let longest = "x".repeat(255);
 	for mark in &mut marks {
 		mark.title = &longest;
 	}
-	apply(&mut file, &writer.finish(&marks).unwrap());
+	let plan = writer.finish(&marks).unwrap();
+	assert_eq!(recovery.finish(&marks).unwrap().unwrap().0, plan.0);
+	apply(&mut file, &plan);
 	assert!(repair(&file, &[]).unwrap().is_none());
 	let long = "é".repeat(128);
 	marks[0].title = &long;
@@ -357,7 +376,7 @@ fn recording_and_repair_refuse_encryption_and_auxiliary_data() {
 	}
 	for kind in [b"senc", b"saiz", b"saio", b"pssh"] {
 		let (mut writer, mut file) = Writer::new(&init(1, false), LIMITS, None).unwrap();
-		let mut f = fragment(1, 0, &[Input::new(b"frame", 10, 0, 0).unwrap()]);
+		let mut f = fragment(1, 0, &[Input::new(b"frame", 10, 0)]);
 		let at = f.windows(4).position(|b| b == b"mdat").unwrap() - 4;
 		let traf = f.windows(4).position(|b| b == b"traf").unwrap() - 4;
 		let offset = f.windows(4).position(|b| b == b"trun").unwrap() + 12;

@@ -65,8 +65,9 @@ pub enum Event<'a> {
 
 /// Forward-only fMP4 reader. Keeps a bounded metadata box, one cursor per
 /// nonempty run and track defaults. No media survives a call to push.
+/// After any error all calls return [Error::Eof].
 pub struct Demux {
-	inner: api::Stream,
+	stream: super::Stream,
 }
 
 impl Default for Demux {
@@ -88,7 +89,7 @@ impl Demux {
 	/// Read with explicit metadata, sample-count and media limits.
 	pub fn with_limits(limits: super::Limits) -> Self {
 		Self {
-			inner: api::Stream::new(limits.into(), false),
+			stream: super::Stream::new(limits),
 		}
 	}
 
@@ -101,7 +102,9 @@ impl Demux {
 	/// precedes the first sample event for the fragment.
 	pub fn standalone(limits: super::Limits) -> Self {
 		Self {
-			inner: api::Stream::new(limits.into(), true),
+			stream: super::Stream {
+				inner: Some(api::Stream::new(limits.into(), true)),
+			},
 		}
 	}
 
@@ -110,31 +113,21 @@ impl Demux {
 	/// already retain the defaults. Once defaults are supplied, only tracks
 	/// with supplied defaults are emitted.
 	pub fn set_defaults(&mut self, defaults: crate::Defaults) -> Result<()> {
-		self.inner
-			.set_defaults(api::Defaults {
-				id: defaults.id,
-				description: defaults.description,
-				duration: defaults.duration,
-				size: defaults.size,
-				flags: defaults.flags,
-				base: None,
-				moof_relative: false,
-				empty: false,
-			})
-			.map_err(Error::fault)
+		self.stream.set_defaults(defaults)
 	}
 
 	/// Accept any split, including inside headers and samples. Earlier events
-	/// may already have been delivered on error. Discard the reader on error.
+	/// may already have been delivered on error.
 	pub fn push(&mut self, mut input: &[u8], mut emit: impl FnMut(Event<'_>)) -> Result<()> {
+		let mut inner = self.stream.inner.take().ok_or(Error::Eof)?;
 		while !input.is_empty() {
-			let (used, signal) = self.inner.step(input).map_err(Error::fault)?;
+			let (used, signal) = inner.step(input).map_err(Error::fault)?;
 			let (bytes, rest) = input.split_at_checked(used).ok_or(Error::Eof)?;
 			input = rest;
 			match signal {
 				api::Signal::More => {}
-				api::Signal::Init => emit(Event::Init(Init::from_body(self.inner.metadata())?)),
-				api::Signal::Fragment => emit(Event::Fragment(Fragment::from_body(self.inner.metadata())?)),
+				api::Signal::Init => emit(Event::Init(Init::from_body(inner.metadata())?)),
+				api::Signal::Fragment => emit(Event::Fragment(Fragment::from_body(inner.metadata())?)),
 				api::Signal::Data(first, end) => {
 					if let Some(stamp) = first {
 						emit(Event::Start(stamp.into()));
@@ -146,11 +139,19 @@ impl Demux {
 				}
 			}
 		}
+		self.stream.inner = Some(inner);
 		Ok(())
 	}
 
 	/// Signal EOF. Reject a partial header, body, pending fragment or sample.
-	pub fn finish(&self) -> Result<()> {
-		self.inner.finish().map_err(Error::fault)
+	///
+	/// ```compile_fail,E0382
+	/// # use kodecs_mp4::fmp4::Demux;
+	/// let mut reader = Demux::new();
+	/// reader.finish().unwrap();
+	/// reader.push(b"more", |_| {}).unwrap();
+	/// ```
+	pub fn finish(self) -> Result<()> {
+		self.stream.finish()
 	}
 }

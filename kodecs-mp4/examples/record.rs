@@ -1,12 +1,12 @@
 //! Record one second of Opus silence. Optionally save the finished file.
 use kodecs_mp4::{
 	FourCC,
-	fmp4::{Demux, Event, InitTrack, Input, Limits, Mux, Run, TrackKind},
+	fmp4::{Brands, Demux, Event, InitTrack, Input, Limits, Mux, Run, RunFlags, TrackKind},
 	mp4::{Chapter, Index, Operation, Time, Writer},
 };
 use std::{
 	io::{Cursor, Write},
-	num::NonZeroU64,
+	num::{NonZeroU32, NonZeroU64},
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -24,11 +24,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// dOps: version 0, one channel, no pre-skip, 48 kHz, no gain or mapping.
 	entry.extend_from_slice(b"\0\0\0\x13dOps\0\x01\0\0\0\0\xbb\x80\0\0\0");
 	let track = InitTrack {
-		id: 1,
-		timescale: 48_000,
+		id: NonZeroU32::MIN,
+		timescale: NonZeroU32::new(48_000).unwrap(),
 		kind: TrackKind::Audio,
-		width: 0,
-		height: 0,
 		entry_kind: FourCC::new(*b"Opus"),
 		entry_body: &entry,
 		duration: 960,
@@ -37,12 +35,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		media_start: None,
 	};
 	let mut init = Vec::new();
-	Mux::init(b"isom\0\0\0\0iso6", &[track], |bytes| init.extend_from_slice(bytes))?;
+	Mux::init(
+		Brands {
+			major: FourCC::new(*b"isom"),
+			minor: 0,
+			compatible: &[FourCC::new(*b"iso6")],
+		},
+		&[track],
+		|bytes| init.extend_from_slice(bytes),
+	)?;
 
 	let packet = &[0xf8, 0xff, 0xfe];
-	let samples = [Input::new(packet, 960, 0, 0)?; 50];
+	let samples = [Input::new(packet, 960, 0); 50];
 	let mut fragment = Vec::new();
-	Mux::new(limits).fragment(Run::new(1, 1, 0), &samples, |b| fragment.extend_from_slice(b))?;
+	let run = Run::new(track.id.get(), 1, 0, RunFlags::PerSample(&[0; 50]));
+	Mux::new(limits).fragment(run, &samples, |b| fragment.extend_from_slice(b))?;
 	let mut demux = Demux::with_limits(limits);
 	demux.push(&init, |_| {})?;
 	let mut delivered = 0;

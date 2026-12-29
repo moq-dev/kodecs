@@ -6,7 +6,7 @@ mod common;
 use common::{Rng, Track, boxed, moov, words};
 use kodecs_mp4::{
 	Defaults, Error, FourCC, Fragment, Result,
-	fmp4::{Demux, Event, Input, Limits, Mux, Run, Sample},
+	fmp4::{Demux, Event, Input, Limits, Mux, Run, RunFlags, Sample},
 };
 
 fn decode(data: &[u8], width: usize) -> Result<Vec<(Sample, Vec<u8>)>> {
@@ -277,15 +277,16 @@ fn demux_preserves_open_gop_leading_pictures() {
 	let rows: Vec<_> = payloads
 		.iter()
 		.zip(compositions)
-		.zip(flags)
-		.map(|((data, composition), flags)| Input::new(data, 100, flags, composition).unwrap())
+		.map(|(data, composition)| Input::new(data, 100, composition))
 		.collect();
 	Mux::new(Limits {
 		metadata: 4096,
 		samples: 5,
 		media: 50,
 	})
-	.fragment(Run::new(1, 1, 0), &rows, |part| bytes.extend(part))
+	.fragment(Run::new(1, 1, 0, RunFlags::PerSample(&flags)), &rows, |part| {
+		bytes.extend(part)
+	})
 	.unwrap();
 
 	let mut reader = Demux::new();
@@ -435,19 +436,16 @@ fn all_optionals_have_uniform_presence_and_durationless_runs_are_allowed() {
 		samples: 2,
 		media: 2,
 	});
-	let row = Input::new(b"x", 1, 0, 0).unwrap();
-	let mut run = Run::new(1, 2, 3);
+	let row = Input::new(b"x", 1, 0);
+	let mut run = Run::new(1, 2, 3, RunFlags::Inherited);
 	run.defaults.size = Some(1);
 	run.defaults.duration = Some(2);
 	for bad in [
 		Input { duration: None, ..row },
-		Input { size: None, ..row },
-		Input { flags: None, ..row },
 		Input {
 			composition: None,
 			..row
 		},
-		Input { size: Some(2), ..row },
 		Input {
 			composition: Some(-4),
 			..row
@@ -460,7 +458,10 @@ fn all_optionals_have_uniform_presence_and_durationless_runs_are_allowed() {
 		assert!(mux.fragment(run, &[bad, row], |_| panic!("partial output")).is_err());
 	}
 	let unknown = Input { duration: None, ..row };
-	assert!(mux.fragment(Run::new(1, 3, 3), &[unknown, unknown], |_| {}).is_ok());
+	assert!(
+		mux.fragment(Run::new(1, 3, 3, RunFlags::Inherited), &[unknown, unknown], |_| {})
+			.is_ok()
+	);
 	let mut bytes = Vec::new();
 	let next = mux
 		.fragment(
@@ -493,10 +494,9 @@ fn seeded_fragment_roundtrips_match_decode_and_presentation_clocks() {
 		let mut rng = Rng(seed);
 		let count = rng.below(31) + 1;
 		let mut dts = (1u64 << 32) + u64::from(rng.below(1000));
-		let mut run = Run::new(7, seed as u32, dts);
+		let base = dts;
 		let inherited_flags = rng.one_in(2);
-		run.defaults.flags = Some(0x01000000);
-		run.first_flags = inherited_flags.then_some(0x02000000);
+		let mut column = Vec::new();
 		let payloads: Vec<_> = (0..count).map(|i| vec![i as u8; 1 + rng.below(40) as usize]).collect();
 		let mut rows = Vec::new();
 		let mut expected = Vec::new();
@@ -508,14 +508,18 @@ fn seeded_fragment_roundtrips_match_decode_and_presentation_clocks() {
 				rng.below(u32::MAX)
 			};
 			let offset = i64::from(rng.below(90_000)) - 45_000;
-			let mut row = Input::new(payload, duration, flags, offset).unwrap();
-			if inherited_flags {
-				row.flags = None;
-			}
-			rows.push(row);
+			rows.push(Input::new(payload, duration, offset));
+			column.push(flags);
 			expected.push((dts, dts.checked_add_signed(offset).unwrap(), duration, flags, payload));
 			dts += u64::from(duration);
 		}
+		let flags = if inherited_flags {
+			RunFlags::First(0x02000000)
+		} else {
+			RunFlags::PerSample(&column)
+		};
+		let mut run = Run::new(7, seed as u32, base, flags);
+		run.defaults.flags = Some(0x01000000);
 		let mut out = Vec::new();
 		let mux = Mux::new(Limits {
 			metadata: 1024,
@@ -614,9 +618,11 @@ fn cmaf_packager_initializations() {
 				samples: 1,
 				media: 1,
 			})
-			.fragment(Run::new(id, 1, 0), &[Input::new(b"x", 1, 0, 0).unwrap()], |part| {
-				media.extend(part)
-			})
+			.fragment(
+				Run::new(id, 1, 0, RunFlags::Inherited),
+				&[Input::new(b"x", 1, 0)],
+				|part| media.extend(part),
+			)
 			.unwrap();
 			let mut seen = None;
 			reader
@@ -727,10 +733,10 @@ fn mp4_atom_fragment_wire_layout() {
 		samples: 3,
 		media: 8,
 	});
-	let run = Run::new(1, 0x3000, 0x41eb00);
+	let mut run = Run::new(1, 0x3000, 0x41eb00, RunFlags::PerSample(&[0x02000000]));
 	let sync = Input {
 		composition: None,
-		..Input::new(b"sample", 90_000, 0x0200_0000, 0).unwrap()
+		..Input::new(b"sample", 90_000, 0)
 	};
 	let mut bytes = Vec::new();
 	mux.fragment(run, &[sync], |part| bytes.extend(part)).unwrap();
@@ -748,7 +754,8 @@ fn mp4_atom_fragment_wire_layout() {
 	);
 	assert_eq!(bytes, [header, boxed(b"mdat", b"sample")].concat());
 	assert_eq!(standalone(&bytes), Ok(()));
-	let wide = Input::new(b"ab", 1, 0, i64::from(u32::MAX)).unwrap();
+	run.flags = RunFlags::PerSample(&[0]);
+	let wide = Input::new(b"ab", 1, i64::from(u32::MAX));
 	bytes.clear();
 	mux.fragment(run, &[wide], |part| bytes.extend(part)).unwrap();
 	assert_eq!(decode(&bytes, 1).unwrap()[0].0.composition, i64::from(u32::MAX));
@@ -762,20 +769,18 @@ fn mp4_atom_preserves_mixed_open_gop_timing() {
 		media: 8,
 	});
 	let mut bytes = Vec::new();
-	let row = Input::new(b"x", 270, 0x10000, -630).unwrap();
+	let row = Input::new(b"x", 270, -630);
 	let rows = [
 		Input {
 			duration: None,
-			flags: Some(0x02000000),
 			composition: Some(0),
 			..row
 		},
 		row,
 		Input { duration: None, ..row },
 	];
-	let end = mux
-		.fragment(Run::new(1, 1, 9000), &rows, |part| bytes.extend(part))
-		.unwrap();
+	let run = Run::new(1, 1, 9000, RunFlags::PerSample(&[0x02000000, 0x10000, 0x10000]));
+	let end = mux.fragment(run, &rows, |part| bytes.extend(part)).unwrap();
 	assert_eq!(end, 9270);
 	let samples = decode(&bytes, 5).unwrap();
 	assert_eq!(
@@ -786,4 +791,65 @@ fn mp4_atom_preserves_mixed_open_gop_timing() {
 		[(9000, None, true), (8370, Some(270), false), (8640, None, false)]
 	);
 	assert_eq!(standalone(&bytes), Err(Error::MissingSampleDuration));
+}
+
+#[test]
+fn cmaf_run_columns_match_the_wire_and_fail_before_output() {
+	let limits = Limits {
+		metadata: 256,
+		samples: 2,
+		media: 6,
+	};
+	let rows = [Input {
+		data: b"abc",
+		duration: None,
+		composition: None,
+	}; 2];
+	let mut run = Run::new(1, 2, 3, RunFlags::Inherited);
+	run.defaults.duration = Some(4);
+	run.defaults.size = Some(3);
+	run.defaults.flags = Some(0x10000);
+	run.explicit_sizes = false;
+	let mux = Mux::new(limits);
+	for (mode, flags, extra) in [
+		(RunFlags::Inherited, 1, &[][..]),
+		(RunFlags::First(0), 5, &[0][..]),
+		(RunFlags::PerSample(&[0, 0x10000]), 0x401, &[0, 0x10000][..]),
+	] {
+		run.flags = mode;
+		let mut bytes: Vec<u8> = Vec::new();
+		assert_eq!(mux.fragment(run, &rows, |b| bytes.extend(b)), Ok(11));
+		let offset = 108 + 4 * extra.len() as u32;
+		let traf = [
+			boxed(b"tfhd", &words(&[0x020038, 1, 4, 3, 0x10000])),
+			boxed(b"tfdt", &words(&[1 << 24, 0, 3])),
+			boxed(b"trun", &words(&[&[flags, 2, offset][..], extra].concat())),
+		]
+		.concat();
+		let moof = boxed(
+			b"moof",
+			&[boxed(b"mfhd", &words(&[0, 2])), boxed(b"traf", &traf)].concat(),
+		);
+		assert_eq!(bytes, [moof, boxed(b"mdat", b"abcabc")].concat());
+	}
+	for mux in [mux, Mux::mp4_atom(limits)] {
+		for column in [&[0][..], &[0, 1, 2][..]] {
+			run.flags = RunFlags::PerSample(column);
+			assert_eq!(
+				mux.fragment(run, &rows, |_| panic!("partial output")),
+				Err(Error::Invalid(FourCC::new(*b"trun")))
+			);
+		}
+		run.flags = RunFlags::Inherited;
+		run.defaults.size = Some(2);
+		assert_eq!(
+			mux.fragment(run, &rows, |_| panic!("partial output")),
+			Err(Error::Invalid(FourCC::new(*b"mdat")))
+		);
+		run.defaults.size = None;
+		assert_eq!(
+			mux.fragment(run, &rows, |_| panic!("partial output")),
+			Err(Error::Invalid(FourCC::new(*b"trun")))
+		);
+	}
 }

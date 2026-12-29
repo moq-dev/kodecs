@@ -3,8 +3,7 @@
 ## Goal
 
 Harden the missing early-return state restoration in
-`kodecs-opus/src/opus/encoder.rt` (plus rollback paths in `kodecs-rtmp` and
-`kodecs-mp4`) using Rattle's `do { ... } finally { ... }`, and eliminate the
+`kodecs-opus/src/opus/encoder.rt` (plus rollback paths in `kodecs-rtmp`) using Rattle's `do { ... } finally { ... }`, and eliminate the
 42–210 KiB by-value stack copies and resets across `kodecs-aac`, `kodecs-aec`,
 and `kodecs-opus` using in-place `&mut` / `core::slot::{Slot, with_slots}` /
 `slice::get_disjoint_mut` initialization so audio encoders and decoders run
@@ -31,10 +30,8 @@ DSP output bits (Opus must stay 100% bit-exact with libopus 1.6.1).
      `do ... finally` where it removes real duplication/bug risk:
      `kodecs-opus/src/celt/bands.rt:1178-1208` (`stereo_both_ways`
      `theta_round`), `kodecs-rtmp/src/chunk.rt:143-151` (`Decoder::next`
-     poison-on-err), `kodecs-rtmp/src/capabilities.rt:96-114` (`text`
-     `out.truncate(before)` on two early exits), and
-     `kodecs-mp4/src/stream.rt:568-601` (`Stream::step` fail-closed poison if
-     not already handled by `anti-misuse-apis/kodecs-mp4.md`).
+     poison-on-err), and `kodecs-rtmp/src/capabilities.rt:96-114` (`text`
+     `out.truncate(before)` on two early exits).
 2. **Eliminate massive stack copies in `kodecs-aac`, `kodecs-aec`, and `kodecs-opus`**:
    - **`kodecs-aac`**:
      - `src/encode.rt:210-238` (`State::new()` returns **~210 KiB** by value,

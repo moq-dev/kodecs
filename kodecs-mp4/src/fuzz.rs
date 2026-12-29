@@ -107,6 +107,9 @@ pub fn fmp4(data: &[u8]) {
 	for mut demux in [Demux::with_limits(limits), Demux::standalone(limits)] {
 		if data.chunks(97).all(|chunk| demux.push(chunk, |_| {}).is_ok()) {
 			let _ = demux.finish();
+		} else {
+			assert_eq!(demux.push(&[], |_| unreachable!()), Err(crate::Error::Eof));
+			assert_eq!(demux.finish(), Err(crate::Error::Eof));
 		}
 	}
 }
@@ -119,17 +122,17 @@ pub fn fmp4_roundtrip(data: &[u8]) {
 	let data = data.get(..data.len().min(1024 * 1024)).unwrap_or(data);
 	let width = (data.len() / 4).max(1);
 	let mut original = Vec::new();
+	let mut flag_values = Vec::new();
 	for (index, bytes) in data.chunks(width).take(4).enumerate() {
 		let duration = u32::from(data.get(index).copied().unwrap_or(1)).max(1);
 		let flags = u32::from(index.checked_add(4).and_then(|at| data.get(at)).copied().unwrap_or(0));
+		flag_values.push(flags);
 		let composition = i64::from(i8::from_ne_bytes([index
 			.checked_add(8)
 			.and_then(|at| data.get(at))
 			.copied()
 			.unwrap_or(0)]));
-		let Ok(sample) = crate::fmp4::Input::new(bytes, duration, flags, composition) else {
-			return;
-		};
+		let sample = crate::fmp4::Input::new(bytes, duration, composition);
 		original.push(sample);
 	}
 	let mut encoded = Vec::new();
@@ -138,9 +141,11 @@ pub fn fmp4_roundtrip(data: &[u8]) {
 		samples: 4,
 		media: 1024 * 1024,
 	})
-	.fragment(crate::fmp4::Run::new(1, 1, 0), &original, |chunk| {
-		encoded.extend_from_slice(chunk)
-	})
+	.fragment(
+		crate::fmp4::Run::new(1, 1, 0, crate::fmp4::RunFlags::PerSample(&flag_values)),
+		&original,
+		|chunk| encoded.extend_from_slice(chunk),
+	)
 	.is_err()
 	{
 		return;
@@ -149,20 +154,18 @@ pub fn fmp4_roundtrip(data: &[u8]) {
 	assert!(first.is_ok(), "Mux output failed to demux: {first:?}");
 	let Ok(first) = first else { return };
 	assert_eq!(first.len(), original.len());
-	for (sample, input) in first.iter().zip(original.iter()) {
+	for ((sample, input), flags) in first.iter().zip(&original).zip(&flag_values) {
 		assert_eq!(sample.0.size as usize, input.data.len());
 		assert_eq!(sample.0.duration, input.duration);
-		assert_eq!(sample.0.flags, input.flags.unwrap_or(0));
+		assert_eq!(sample.0.flags, *flags);
 		assert_eq!(sample.0.composition, input.composition.unwrap_or(0));
 		assert_eq!(sample.1.as_slice(), input.data);
 	}
 	let inputs = first
 		.iter()
 		.map(|(sample, bytes)| crate::fmp4::Input {
-			data: bytes.as_slice(),
-			size: Some(sample.size),
+			data: bytes,
 			duration: sample.duration,
-			flags: Some(sample.flags),
 			composition: Some(sample.composition),
 		})
 		.collect::<Vec<_>>();
@@ -183,7 +186,8 @@ pub fn fmp4_roundtrip(data: &[u8]) {
 			},
 			sequence: 1,
 			decode_time: first.first().map(|sample| sample.0.dts).unwrap_or(0),
-			first_flags: None,
+			flags: crate::fmp4::RunFlags::PerSample(&flag_values),
+			explicit_sizes: true,
 		},
 		&inputs,
 		|chunk| second.extend_from_slice(chunk),
