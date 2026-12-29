@@ -95,7 +95,7 @@ All container and protocol crates are sans-IO: callers own sockets, files, clock
 
 | Crate | Capability | Platform | Safety and verification | License |
 | --- | --- | --- | --- | --- |
-| [kodecs-flv](kodecs-flv) [↗](https://crates.io/crates/kodecs-flv "crates.io") | Read and write FLV files and bare Enhanced RTMP messages | Rust | Rattle MIR proofs, wire round trips, fuzz targets | MIT or Apache-2.0 |
+| [kodecs-flv](kodecs-flv) [↗](https://crates.io/crates/kodecs-flv "crates.io") | Read and write FLV files and typed audio, video and script bodies for Enhanced RTMP | Rust | Rattle MIR proofs, wire round trips, fuzz targets | MIT or Apache-2.0 |
 | [kodecs-mp4](kodecs-mp4) [↗](https://crates.io/crates/kodecs-mp4 "crates.io") | Mux and read fMP4/CMAF with typed tracks and sample flags. Index, record or repair MP4 files | Rust, WebAssembly | Rattle MIR proofs, wire fixtures, fuzz targets | MIT or Apache-2.0 |
 | [kodecs-mpegts](kodecs-mpegts) [↗](https://crates.io/crates/kodecs-mpegts "crates.io") | Demux, packetize, recover clocks and schedule transport streams | Rust | Rattle MIR proofs, property tests, fuzz replay | MIT or Apache-2.0 |
 | [kodecs-rtmp](kodecs-rtmp) [↗](https://crates.io/crates/kodecs-rtmp "crates.io") | Serve, dial, publish and play RTMP | Rust | Rattle MIR proofs, model tests, fuzz replay, FFmpeg interop | MIT |

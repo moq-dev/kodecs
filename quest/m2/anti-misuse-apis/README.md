@@ -53,6 +53,5 @@ Decided 2026-12-28 (afk, /quest-afk):
 
 ## Related
 
-- [kodecs-flv](/quest/m2/anti-misuse-apis/kodecs-flv.md)
 - [kodecs-nvenc](/quest/m2/anti-misuse-apis/kodecs-nvenc.md)
 - [kodecs-vaapi typed API and shell](/quest/m2/kodecs-vaapi-rewrite/typed-api-and-shell.md) - sibling hardware crate API narrowing

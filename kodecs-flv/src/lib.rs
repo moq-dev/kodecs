@@ -12,7 +12,6 @@ include!(concat!(env!("OUT_DIR"), "/modules.rs"));
 
 #[forbid(unsafe_code)]
 mod shell;
-pub use api::{Layout, Media};
 pub use shell::*;
 
 #[cfg(test)]

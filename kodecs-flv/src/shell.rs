@@ -1,6 +1,6 @@
 use crate::api::{
-	self, Layout, Media, Record, check_argument, header, media_header, read_track, script_header, tag, write_header,
-	write_script_header, write_tag, write_track,
+	self, Layout, Media, MediaHeader, Packet, Record, check_argument, header, media_header, read_track, script_header,
+	tag, write_header, write_script_header, write_tag, write_track,
 };
 
 /// Why FLV bytes or fields were refused.
@@ -93,11 +93,41 @@ impl<'a> Header<'a> {
 	}
 }
 
+/// FLV v1 tag type, independent of codec support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TagKind {
+	Audio = 8,
+	Video = 9,
+	Script = 18,
+}
+
+impl TryFrom<u8> for TagKind {
+	type Error = Error;
+
+	fn try_from(value: u8) -> Result<Self, Error> {
+		match value {
+			8 => Ok(Self::Audio),
+			9 => Ok(Self::Video),
+			18 => Ok(Self::Script),
+			_ => Err(Error::Tag),
+		}
+	}
+}
+
+/// A validated tag body borrowing the original payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagBody<'a> {
+	Audio(AudioMessage<'a>),
+	Video(VideoMessage<'a>),
+	Script(Script<'a>),
+}
+
 /// An FLV tag, borrowing the bare body. Framing is independent of codec support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tag<'a> {
 	/// Audio (8), video (9) or script data (18).
-	pub kind: u8,
+	pub kind: TagKind,
 	/// Milliseconds including the extended timestamp byte.
 	pub timestamp: u32,
 	/// The complete bare audio, video, or script body.
@@ -108,6 +138,7 @@ impl<'a> Tag<'a> {
 	/// Consume one complete tag including its trailer. On any error the cursor is unchanged.
 	pub fn read(input: &mut &'a [u8]) -> Result<Self, Error> {
 		let (kind, timestamp, n) = tag(input).map_err(Error::from_core)?;
+		let kind = TagKind::try_from(kind)?;
 		let (bytes, rest) = input.split_at(n);
 		*input = rest;
 		Ok(Self {
@@ -117,180 +148,23 @@ impl<'a> Tag<'a> {
 		})
 	}
 
+	/// Validate the bare body using the tag's own type.
+	pub fn parse_body(&self) -> Result<TagBody<'a>, Error> {
+		match self.kind {
+			TagKind::Audio => AudioMessage::parse(self.body).map(TagBody::Audio),
+			TagKind::Video => VideoMessage::parse(self.body).map(TagBody::Video),
+			TagKind::Script => Script::parse(self.body).map(TagBody::Script),
+		}
+	}
+
 	/// Append a framed tag. The reserved stream ID is always zero.
 	pub fn write(self, out: &mut Vec<u8>) -> Result<(), Error> {
-		let (prefix, trailer) = write_tag(self.kind, self.timestamp, self.body.len()).map_err(Error::from_core)?;
+		let (prefix, trailer) =
+			write_tag(self.kind as u8, self.timestamp, self.body.len()).map_err(Error::from_core)?;
 		out.extend_from_slice(&prefix);
 		out.extend_from_slice(self.body);
 		out.extend_from_slice(&trailer);
 		Ok(())
-	}
-}
-
-/// What every track of a media message carries.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Packet {
-	/// Codec configuration, such as avcC or av1C.
-	SequenceStart,
-	/// Coded samples, with a composition time for AVC, HEVC and VVC.
-	CodedFrames,
-	/// The end of the sequence.
-	SequenceEnd,
-	/// Coded video samples whose composition time is implicitly zero.
-	CodedFramesX,
-	/// AMF0 metadata about the video track, such as `colorInfo`.
-	Metadata,
-	/// The audio channel layout.
-	MultichannelConfig,
-	/// Video configuration in MPEG-2 TS form.
-	Mpeg2TsSequenceStart,
-}
-
-/// The common part of a tag. Even legacy codecs are named by their FourCC.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MediaHeader {
-	/// Audio, or video with its frame type.
-	pub media: Media,
-	/// How the message lays out its tracks.
-	pub layout: Layout,
-	/// What each track carries.
-	pub packet: Packet,
-	/// The codec of every track, or of the first for [`Layout::ManyCodecs`].
-	pub codec: [u8; 4],
-}
-
-impl MediaHeader {
-	fn from_core(header: api::MediaHeader) -> Self {
-		Self {
-			media: header.media,
-			layout: header.layout,
-			packet: match header.packet {
-				api::Packet::SequenceStart => Packet::SequenceStart,
-				api::Packet::CodedFrames => Packet::CodedFrames,
-				api::Packet::SequenceEnd => Packet::SequenceEnd,
-				api::Packet::CodedFramesX => Packet::CodedFramesX,
-				api::Packet::Metadata => Packet::Metadata,
-				api::Packet::MultichannelConfig => Packet::MultichannelConfig,
-				api::Packet::Mpeg2TsSequenceStart => Packet::Mpeg2TsSequenceStart,
-			},
-			codec: header.codec,
-		}
-	}
-
-	fn into_core(self) -> api::MediaHeader {
-		api::MediaHeader {
-			media: self.media,
-			layout: self.layout,
-			packet: match self.packet {
-				Packet::SequenceStart => api::Packet::SequenceStart,
-				Packet::CodedFrames => api::Packet::CodedFrames,
-				Packet::SequenceEnd => api::Packet::SequenceEnd,
-				Packet::CodedFramesX => api::Packet::CodedFramesX,
-				Packet::Metadata => api::Packet::Metadata,
-				Packet::MultichannelConfig => api::Packet::MultichannelConfig,
-				Packet::Mpeg2TsSequenceStart => api::Packet::Mpeg2TsSequenceStart,
-			},
-			codec: self.codec,
-		}
-	}
-}
-
-/// One decoded track. The shared packet type and frame type are in the media header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Track<'a> {
-	/// Explicit multitrack ID, or zero for a legacy or single-track body.
-	pub id: u8,
-	/// FourCC codec name. Legacy AAC, MP3, and AVC use their enhanced names.
-	pub codec: [u8; 4],
-	/// Signed milliseconds, zero for formats without a composition time.
-	pub composition_time: i32,
-	/// Raw configuration or sample bytes, excluding any composition time.
-	pub payload: &'a [u8],
-}
-
-/// Validated tracks of one bare audio or video message, in wire order.
-#[derive(Clone, Debug)]
-pub struct Tracks<'a> {
-	header: api::MediaHeader,
-	remaining: Option<&'a [u8]>,
-}
-
-fn split(h: api::MediaHeader, bytes: &[u8]) -> Result<(Track<'_>, Option<&[u8]>), Error> {
-	let Record {
-		id,
-		codec,
-		composition_time,
-		start,
-		end,
-	} = read_track(h, bytes).map_err(Error::from_core)?;
-	let (record, tail) = bytes.split_at(end);
-	Ok((
-		Track {
-			id,
-			codec,
-			composition_time,
-			payload: &record[start..],
-		},
-		(!tail.is_empty()).then_some(tail),
-	))
-}
-
-impl<'a> Tracks<'a> {
-	/// Parse a complete tag body without a file header. Check all records
-	/// before exposing the first, without allocating according to a peer count.
-	pub fn parse(video: bool, body: &'a [u8]) -> Result<Self, Error> {
-		let (header, start) = media_header(video, body).map_err(Error::from_core)?;
-		let remaining = Some(&body[start..]);
-		let mut cursor = remaining;
-		while let Some(bytes) = cursor {
-			cursor = split(header, bytes)?.1;
-		}
-		Ok(Self { header, remaining })
-	}
-
-	/// Return the shared media and packet header.
-	pub fn header(&self) -> MediaHeader {
-		MediaHeader::from_core(self.header)
-	}
-}
-
-impl<'a> Iterator for Tracks<'a> {
-	type Item = Track<'a>;
-	fn next(&mut self) -> Option<Self::Item> {
-		let (track, tail) = split(self.header, self.remaining?).expect("validated immutable tag");
-		self.remaining = tail;
-		Some(track)
-	}
-}
-
-impl MediaHeader {
-	/// Encode one bare message. The codec is shared except for ManyCodecs,
-	/// where it names the first track. Only the two many-track layouts accept
-	/// multiple records.
-	pub fn encode<'a>(self, tracks: impl IntoIterator<Item = Track<'a>>) -> Result<Vec<u8>, Error> {
-		let header = self.into_core();
-		let mut out = Vec::new();
-		for track in tracks {
-			let prefix = write_track(
-				header,
-				out.is_empty(),
-				track.id,
-				track.codec,
-				track.composition_time,
-				track.payload.len(),
-			)
-			.map_err(Error::from_core)?;
-			if prefix.len() + track.payload.len() > 0xff_ffff - out.len() {
-				return Err(Error::TooLarge);
-			}
-			out.extend_from_slice(&prefix);
-			out.extend_from_slice(track.payload);
-		}
-		if out.is_empty() {
-			return Err(Error::Packet);
-		}
-		Ok(out)
 	}
 }
 
@@ -332,5 +206,610 @@ impl<'a> Script<'a> {
 		let prefix = write_script_header(self.name.len(), self.argument.len()).map_err(Error::from_core)?;
 		validate_script_argument(self.name, self.argument)?;
 		Ok([prefix.as_slice(), self.name, self.argument].concat())
+	}
+}
+
+/// Enhanced RTMP codec identifier. Unknown four-byte values are preserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FourCC(pub [u8; 4]);
+
+impl FourCC {
+	pub const AVC1: Self = Self(*b"avc1");
+	pub const HVC1: Self = Self(*b"hvc1");
+	pub const VVC1: Self = Self(*b"vvc1");
+	pub const AV01: Self = Self(*b"av01");
+	pub const VP09: Self = Self(*b"vp09");
+	pub const MP4A: Self = Self(*b"mp4a");
+	pub const OPUS: Self = Self(*b"Opus");
+	pub const FLAC: Self = Self(*b"fLaC");
+	pub const MP3: Self = Self(*b".mp3");
+}
+
+/// Video frame type for every packet except metadata.
+///
+/// Raw or reserved frame types cannot be supplied to a coded packet.
+///
+/// ```compile_fail,E0308
+/// use kodecs_flv::{FourCC, Tracks, VideoPacket};
+/// let packet = VideoPacket::CodedFramesX {
+///     frame_type: 5,
+///     tracks: Tracks::Single { codec: FourCC::HVC1, data: b"frame" },
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FrameType {
+	KeyFrame = 1,
+	InterFrame = 2,
+	DisposableInterFrame = 3,
+	GeneratedKeyFrame = 4,
+}
+
+impl TryFrom<u8> for FrameType {
+	type Error = Error;
+
+	fn try_from(value: u8) -> Result<Self, Error> {
+		match value {
+			1 => Ok(Self::KeyFrame),
+			2 => Ok(Self::InterFrame),
+			3 => Ok(Self::DisposableInterFrame),
+			4 => Ok(Self::GeneratedKeyFrame),
+			_ => Err(Error::Packet),
+		}
+	}
+}
+
+/// The three frame-type bits preserved on enhanced video metadata.
+///
+/// The default is FFmpeg's 5 for [`Tracks::Single`]. Senders **must not** use
+/// 5 for [`Tracks::OneTrack`], [`Tracks::ManyTracks`] or [`Tracks::ManyCodecs`].
+/// Use `MetadataFrameType::try_from(1)?` for those layouts. E-RTMP v2 gives
+/// the command frame type (5) precedence over the outer multitrack header.
+/// For lossless round trips, parsing and encoding preserve even that combination.
+///
+/// ```compile_fail,E0423
+/// use kodecs_flv::MetadataFrameType;
+/// let invalid = MetadataFrameType(8);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MetadataFrameType(u8);
+
+impl Default for MetadataFrameType {
+	fn default() -> Self {
+		Self(5)
+	}
+}
+
+impl TryFrom<u8> for MetadataFrameType {
+	type Error = Error;
+
+	fn try_from(value: u8) -> Result<Self, Error> {
+		if value > 7 {
+			return Err(Error::Packet);
+		}
+		Ok(Self(value))
+	}
+}
+
+impl MetadataFrameType {
+	pub fn get(self) -> u8 {
+		self.0
+	}
+}
+
+/// The low four bits of a legacy AudioTagHeader (SoundRate, SoundSize and SoundType).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AudioFlags(u8);
+
+impl TryFrom<u8> for AudioFlags {
+	type Error = Error;
+
+	fn try_from(value: u8) -> Result<Self, Error> {
+		if value > 15 {
+			return Err(Error::Packet);
+		}
+		Ok(Self(value))
+	}
+}
+
+impl AudioFlags {
+	pub fn get(self) -> u8 {
+		self.0
+	}
+}
+
+/// Video coded samples, excluding any signed 24-bit composition offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodedFrame<'a> {
+	/// Milliseconds. Must be zero for codecs other than AVC, HEVC and VVC.
+	pub composition_time: i32,
+	pub payload: &'a [u8],
+}
+
+/// One explicitly identified record in a shared-codec message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Track<D> {
+	pub id: u8,
+	pub data: D,
+}
+
+/// One explicitly identified record with its own codec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodecTrack<D> {
+	pub codec: FourCC,
+	pub id: u8,
+	pub data: D,
+}
+
+/// Enhanced RTMP track layout. Only video CodedFrames use [`CodedFrame`]
+/// in place of a byte slice.
+///
+/// A single-track message has no track ID.
+///
+/// ```compile_fail,E0559
+/// use kodecs_flv::{FourCC, Tracks};
+/// let single: Tracks<'_> = Tracks::Single { codec: FourCC::OPUS, id: 7, data: b"sample" };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tracks<'a, D: Payload<'a> = &'a [u8]> {
+	Single {
+		codec: FourCC,
+		data: D,
+	},
+	OneTrack {
+		codec: FourCC,
+		id: u8,
+		data: D,
+	},
+	ManyTracks {
+		codec: FourCC,
+		tracks: TrackList<'a, Track<D>>,
+	},
+	ManyCodecs {
+		tracks: TrackList<'a, CodecTrack<D>>,
+	},
+}
+
+/// A nonempty list of tracks borrowed from a caller's slice or a validated
+/// message. Iteration starts from the first track each time.
+#[derive(Clone, Copy, Debug)]
+pub struct TrackList<'a, T>(Source<'a, T>);
+
+#[derive(Clone, Copy, Debug)]
+enum Source<'a, T> {
+	Slice(&'a [T]),
+	Wire { header: MediaHeader, bytes: &'a [u8] },
+}
+
+fn split(header: MediaHeader, bytes: &[u8]) -> Result<(Record, &[u8], &[u8]), Error> {
+	let record = read_track(header, bytes).map_err(Error::from_core)?;
+	let (data, tail) = bytes.split_at(record.end);
+	Ok((record, &data[record.start..], tail))
+}
+
+impl<'a, T: DecodeTrack<'a>> TrackList<'a, T> {
+	/// Borrow a nonempty slice for encoding.
+	pub fn new(tracks: &'a [T]) -> Result<Self, Error> {
+		if tracks.is_empty() {
+			return Err(Error::Packet);
+		}
+		Ok(Self(Source::Slice(tracks)))
+	}
+
+	fn parse(header: MediaHeader, bytes: &'a [u8]) -> Result<Self, Error> {
+		// Require a first record and check the entire tail before exposing any
+		// track, without allocating storage proportional to a peer's input.
+		let mut cursor = bytes;
+		loop {
+			cursor = split(header, cursor)?.2;
+			if cursor.is_empty() {
+				break;
+			}
+		}
+		Ok(Self(Source::Wire { header, bytes }))
+	}
+
+	/// Read the records in wire order without copying payload bytes.
+	pub fn iter(&self) -> impl Iterator<Item = T> + use<'a, T> {
+		let mut source = self.0;
+		std::iter::from_fn(move || match &mut source {
+			Source::Slice(tracks) => {
+				let (first, rest) = tracks.split_first()?;
+				*tracks = rest;
+				Some(*first)
+			}
+			Source::Wire { header, bytes } => {
+				if bytes.is_empty() {
+					return None;
+				}
+				let (record, payload, tail) = split(*header, bytes).expect("validated immutable records");
+				*bytes = tail;
+				Some(T::decode_track(
+					record.id,
+					FourCC(record.codec),
+					record.composition_time,
+					payload,
+				))
+			}
+		})
+	}
+}
+
+impl<'a, T: DecodeTrack<'a> + PartialEq> PartialEq for TrackList<'a, T> {
+	fn eq(&self, other: &Self) -> bool {
+		self.iter().eq(other.iter())
+	}
+}
+
+impl<'a, T: DecodeTrack<'a> + Eq> Eq for TrackList<'a, T> {}
+
+// Map the same validated record into just the fields present on the wire.
+#[expect(
+	unnameable_types,
+	reason = "only FLV track and payload types can implement the sealed conversions"
+)]
+mod sealed {
+	use super::*;
+
+	pub trait DecodeTrack<'a>: Copy {
+		fn decode_track(id: u8, codec: FourCC, cts: i32, payload: &'a [u8]) -> Self;
+	}
+
+	impl<'a, D: Payload<'a>> DecodeTrack<'a> for Track<D> {
+		fn decode_track(id: u8, _: FourCC, cts: i32, payload: &'a [u8]) -> Self {
+			Self {
+				id,
+				data: D::decode(cts, payload),
+			}
+		}
+	}
+
+	impl<'a, D: Payload<'a>> DecodeTrack<'a> for CodecTrack<D> {
+		fn decode_track(id: u8, codec: FourCC, cts: i32, payload: &'a [u8]) -> Self {
+			Self {
+				codec,
+				id,
+				data: D::decode(cts, payload),
+			}
+		}
+	}
+
+	pub trait Payload<'a>: Copy {
+		fn decode(composition_time: i32, payload: &'a [u8]) -> Self;
+		fn parts(self) -> (i32, &'a [u8]);
+	}
+
+	impl<'a> Payload<'a> for &'a [u8] {
+		fn decode(_: i32, payload: &'a [u8]) -> Self {
+			payload
+		}
+
+		fn parts(self) -> (i32, &'a [u8]) {
+			(0, self)
+		}
+	}
+
+	impl<'a> Payload<'a> for CodedFrame<'a> {
+		fn decode(composition_time: i32, payload: &'a [u8]) -> Self {
+			Self {
+				composition_time,
+				payload,
+			}
+		}
+
+		fn parts(self) -> (i32, &'a [u8]) {
+			(self.composition_time, self.payload)
+		}
+	}
+}
+
+use sealed::{DecodeTrack, Payload};
+
+fn parse_tracks<'a, D: Payload<'a>>(header: MediaHeader, bytes: &'a [u8]) -> Result<Tracks<'a, D>, Error> {
+	let codec = FourCC(header.codec);
+	Ok(match header.layout {
+		Layout::Legacy(_) => return Err(Error::Packet),
+		Layout::Single | Layout::OneTrack => {
+			let (record, payload, _) = split(header, bytes)?;
+			let data = D::decode(record.composition_time, payload);
+			if header.layout == Layout::Single {
+				Tracks::Single { codec, data }
+			} else {
+				Tracks::OneTrack {
+					codec,
+					id: record.id,
+					data,
+				}
+			}
+		}
+		Layout::ManyTracks => Tracks::ManyTracks {
+			codec,
+			tracks: TrackList::parse(header, bytes)?,
+		},
+		Layout::ManyCodecs => Tracks::ManyCodecs {
+			tracks: TrackList::parse(header, bytes)?,
+		},
+	})
+}
+
+fn append(out: &mut Vec<u8>, header: MediaHeader, id: u8, (cts, payload): (i32, &[u8])) -> Result<(), Error> {
+	let prefix = write_track(header, out.is_empty(), id, header.codec, cts, payload.len()).map_err(Error::from_core)?;
+	if prefix.len() + payload.len() > 0xff_ffff - out.len() {
+		return Err(Error::TooLarge);
+	}
+	out.extend_from_slice(&prefix);
+	out.extend_from_slice(payload);
+	Ok(())
+}
+
+fn encode_tracks<'a, D: Payload<'a>>(media: Media, packet: Packet, tracks: Tracks<'a, D>) -> Result<Vec<u8>, Error> {
+	let mut out = Vec::new();
+	let mut write = |layout, codec: FourCC, id, data: D| {
+		append(
+			&mut out,
+			MediaHeader {
+				media,
+				layout,
+				packet,
+				codec: codec.0,
+			},
+			id,
+			data.parts(),
+		)
+	};
+	match tracks {
+		Tracks::Single { codec, data } => write(Layout::Single, codec, 0, data)?,
+		Tracks::OneTrack { codec, id, data } => write(Layout::OneTrack, codec, id, data)?,
+		Tracks::ManyTracks { codec, tracks } => {
+			for track in tracks.iter() {
+				write(Layout::ManyTracks, codec, track.id, track.data)?;
+			}
+		}
+		Tracks::ManyCodecs { tracks } => {
+			for track in tracks.iter() {
+				write(Layout::ManyCodecs, track.codec, track.id, track.data)?;
+			}
+		}
+	}
+	Ok(out)
+}
+
+/// Bare FLV or RTMP audio message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioMessage<'a> {
+	Legacy { flags: AudioFlags, packet: LegacyAudio<'a> },
+	Enhanced(AudioPacket<'a>),
+}
+
+/// Legacy audio. MP3 has no AAC packet-type byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyAudio<'a> {
+	AacSequenceStart(&'a [u8]),
+	AacCodedFrames(&'a [u8]),
+	Mp3(&'a [u8]),
+}
+
+/// Enhanced audio. All tracks in a message carry the same packet type.
+///
+/// Audio samples cannot carry a video composition time.
+///
+/// ```compile_fail,E0308
+/// use kodecs_flv::{AudioPacket, CodedFrame, FourCC, Tracks};
+/// let data = CodedFrame { composition_time: 1, payload: b"sample" };
+/// let packet = AudioPacket::CodedFrames(Tracks::Single { codec: FourCC::OPUS, data });
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AudioPacket<'a> {
+	SequenceStart(Tracks<'a>),
+	CodedFrames(Tracks<'a>),
+	SequenceEnd(Tracks<'a>),
+	MultichannelConfig(Tracks<'a>),
+}
+
+impl<'a> AudioMessage<'a> {
+	/// Validate a complete bare audio body, borrowing all payloads.
+	pub fn parse(body: &'a [u8]) -> Result<Self, Error> {
+		let (header, start) = media_header(false, body).map_err(Error::from_core)?;
+		let bytes = &body[start..];
+		if let Layout::Legacy(flags) = header.layout {
+			let (_, data, _) = split(header, bytes)?;
+			let packet = match (FourCC(header.codec), header.packet) {
+				(FourCC::MP4A, Packet::SequenceStart) => LegacyAudio::AacSequenceStart(data),
+				(FourCC::MP4A, Packet::CodedFrames) => LegacyAudio::AacCodedFrames(data),
+				(FourCC::MP3, Packet::CodedFrames) => LegacyAudio::Mp3(data),
+				_ => return Err(Error::Packet),
+			};
+			return Ok(Self::Legacy {
+				flags: flags.try_into()?,
+				packet,
+			});
+		}
+
+		let tracks = parse_tracks(header, bytes)?;
+		Ok(Self::Enhanced(match header.packet {
+			Packet::SequenceStart => AudioPacket::SequenceStart(tracks),
+			Packet::CodedFrames => AudioPacket::CodedFrames(tracks),
+			Packet::SequenceEnd => AudioPacket::SequenceEnd(tracks),
+			Packet::MultichannelConfig => AudioPacket::MultichannelConfig(tracks),
+			_ => return Err(Error::Packet),
+		}))
+	}
+
+	/// Encode one bare audio body, including its track headers.
+	pub fn encode(self) -> Result<Vec<u8>, Error> {
+		let (packet, tracks) = match self {
+			Self::Legacy { flags, packet } => {
+				let (codec, packet, data) = match packet {
+					LegacyAudio::AacSequenceStart(data) => (FourCC::MP4A, Packet::SequenceStart, data),
+					LegacyAudio::AacCodedFrames(data) => (FourCC::MP4A, Packet::CodedFrames, data),
+					LegacyAudio::Mp3(data) => (FourCC::MP3, Packet::CodedFrames, data),
+				};
+				let header = MediaHeader {
+					media: Media::Audio,
+					layout: Layout::Legacy(flags.get()),
+					packet,
+					codec: codec.0,
+				};
+				let mut out = Vec::new();
+				append(&mut out, header, 0, data.parts())?;
+				return Ok(out);
+			}
+			Self::Enhanced(packet) => match packet {
+				AudioPacket::SequenceStart(tracks) => (Packet::SequenceStart, tracks),
+				AudioPacket::CodedFrames(tracks) => (Packet::CodedFrames, tracks),
+				AudioPacket::SequenceEnd(tracks) => (Packet::SequenceEnd, tracks),
+				AudioPacket::MultichannelConfig(tracks) => (Packet::MultichannelConfig, tracks),
+			},
+		};
+		encode_tracks(Media::Audio, packet, tracks)
+	}
+}
+
+/// Bare FLV or RTMP video message.
+///
+/// Audio packets cannot be used as video packets.
+///
+/// ```compile_fail,E0308
+/// use kodecs_flv::{AudioPacket, FourCC, Tracks, VideoMessage};
+/// let audio = AudioPacket::MultichannelConfig(Tracks::Single { codec: FourCC::OPUS, data: b"config" });
+/// let video = VideoMessage::Enhanced(audio);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoMessage<'a> {
+	Legacy {
+		frame_type: FrameType,
+		packet: LegacyAvc<'a>,
+	},
+	Enhanced(VideoPacket<'a>),
+}
+
+/// Legacy AVC. The offset field is always zero for sequence start and end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyAvc<'a> {
+	SequenceStart(&'a [u8]),
+	CodedFrames(CodedFrame<'a>),
+	SequenceEnd(&'a [u8]),
+}
+
+/// Enhanced video. Only CodedFrames can carry composition offsets, and
+/// only Metadata can carry the full three-bit frame type.
+///
+/// CodedFramesX has an implicit zero offset.
+///
+/// ```compile_fail,E0308
+/// use kodecs_flv::{CodedFrame, FourCC, FrameType, Tracks, VideoPacket};
+/// let data = CodedFrame { composition_time: 1, payload: b"frame" };
+/// let packet = VideoPacket::CodedFramesX {
+///     frame_type: FrameType::KeyFrame,
+///     tracks: Tracks::Single { codec: FourCC::AVC1, data },
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VideoPacket<'a> {
+	SequenceStart {
+		frame_type: FrameType,
+		tracks: Tracks<'a>,
+	},
+	CodedFrames {
+		frame_type: FrameType,
+		tracks: Tracks<'a, CodedFrame<'a>>,
+	},
+	SequenceEnd {
+		frame_type: FrameType,
+		tracks: Tracks<'a>,
+	},
+	CodedFramesX {
+		frame_type: FrameType,
+		tracks: Tracks<'a>,
+	},
+	Metadata {
+		frame_type: MetadataFrameType,
+		tracks: Tracks<'a>,
+	},
+	Mpeg2TsSequenceStart {
+		frame_type: FrameType,
+		tracks: Tracks<'a>,
+	},
+}
+
+impl<'a> VideoMessage<'a> {
+	/// Validate a complete bare video body, borrowing all payloads.
+	pub fn parse(body: &'a [u8]) -> Result<Self, Error> {
+		let (header, start) = media_header(true, body).map_err(Error::from_core)?;
+		let Media::Video(frame) = header.media else {
+			return Err(Error::Packet);
+		};
+		let bytes = &body[start..];
+		if header.packet == Packet::Metadata {
+			return Ok(Self::Enhanced(VideoPacket::Metadata {
+				frame_type: frame.try_into()?,
+				tracks: parse_tracks(header, bytes)?,
+			}));
+		}
+		let frame_type = frame.try_into()?;
+		if let Layout::Legacy(_) = header.layout {
+			let (record, data, _) = split(header, bytes)?;
+			let packet = match header.packet {
+				Packet::SequenceStart => LegacyAvc::SequenceStart(data),
+				Packet::CodedFrames => LegacyAvc::CodedFrames(CodedFrame::decode(record.composition_time, data)),
+				Packet::SequenceEnd => LegacyAvc::SequenceEnd(data),
+				_ => return Err(Error::Packet),
+			};
+			return Ok(Self::Legacy { frame_type, packet });
+		}
+
+		if header.packet == Packet::CodedFrames {
+			return Ok(Self::Enhanced(VideoPacket::CodedFrames {
+				frame_type,
+				tracks: parse_tracks(header, bytes)?,
+			}));
+		}
+
+		let tracks = parse_tracks(header, bytes)?;
+		Ok(Self::Enhanced(match header.packet {
+			Packet::SequenceStart => VideoPacket::SequenceStart { frame_type, tracks },
+			Packet::SequenceEnd => VideoPacket::SequenceEnd { frame_type, tracks },
+			Packet::CodedFramesX => VideoPacket::CodedFramesX { frame_type, tracks },
+			Packet::Mpeg2TsSequenceStart => VideoPacket::Mpeg2TsSequenceStart { frame_type, tracks },
+			_ => return Err(Error::Packet),
+		}))
+	}
+
+	/// Encode one bare video body. Offsets must fit a signed 24-bit field
+	/// and must be zero for codecs that do not signal a composition time.
+	pub fn encode(self) -> Result<Vec<u8>, Error> {
+		let (frame, packet, tracks) = match self {
+			Self::Legacy { frame_type, packet } => {
+				let (packet, data) = match packet {
+					LegacyAvc::SequenceStart(data) => (Packet::SequenceStart, data.parts()),
+					LegacyAvc::CodedFrames(data) => (Packet::CodedFrames, data.parts()),
+					LegacyAvc::SequenceEnd(data) => (Packet::SequenceEnd, data.parts()),
+				};
+				let header = MediaHeader {
+					media: Media::Video(frame_type as u8),
+					layout: Layout::Legacy(0),
+					packet,
+					codec: FourCC::AVC1.0,
+				};
+				let mut out = Vec::new();
+				append(&mut out, header, 0, data)?;
+				return Ok(out);
+			}
+			Self::Enhanced(packet) => match packet {
+				VideoPacket::SequenceStart { frame_type, tracks } => (frame_type as u8, Packet::SequenceStart, tracks),
+				VideoPacket::CodedFrames { frame_type, tracks } => {
+					return encode_tracks(Media::Video(frame_type as u8), Packet::CodedFrames, tracks);
+				}
+				VideoPacket::SequenceEnd { frame_type, tracks } => (frame_type as u8, Packet::SequenceEnd, tracks),
+				VideoPacket::CodedFramesX { frame_type, tracks } => (frame_type as u8, Packet::CodedFramesX, tracks),
+				VideoPacket::Metadata { frame_type, tracks } => (frame_type.get(), Packet::Metadata, tracks),
+				VideoPacket::Mpeg2TsSequenceStart { frame_type, tracks } => {
+					(frame_type as u8, Packet::Mpeg2TsSequenceStart, tracks)
+				}
+			},
+		};
+		encode_tracks(Media::Video(frame), packet, tracks)
 	}
 }

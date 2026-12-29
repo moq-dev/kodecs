@@ -1,33 +1,6 @@
 use super::*;
 
 #[test]
-fn mixed_codecs() {
-	let bytes = b"\x96\x21avc1\x03\0\0\x05\xff\xff\xffabav01\x07\0\0\x01c";
-	let tracks = Tracks::parse(true, bytes).unwrap();
-	let h = tracks.header();
-	assert_eq!(h.media, Media::Video(1));
-	assert_eq!(h.packet, Packet::CodedFrames);
-	assert_eq!(
-		tracks.clone().collect::<Vec<_>>(),
-		[
-			Track {
-				id: 3,
-				codec: *b"avc1",
-				composition_time: -1,
-				payload: b"ab"
-			},
-			Track {
-				id: 7,
-				codec: *b"av01",
-				composition_time: 0,
-				payload: b"c"
-			},
-		]
-	);
-	assert_eq!(h.encode(tracks).unwrap(), bytes);
-}
-
-#[test]
 fn framing_round_trip_and_incremental_chunks() {
 	let mut bytes = Vec::new();
 	Header {
@@ -38,14 +11,14 @@ fn framing_round_trip_and_incremental_chunks() {
 	.write(&mut bytes)
 	.unwrap();
 	Tag {
-		kind: 9,
+		kind: TagKind::Video,
 		timestamp: u32::MAX,
 		body: b"frame",
 	}
 	.write(&mut bytes)
 	.unwrap();
 	Tag {
-		kind: 8,
+		kind: TagKind::Audio,
 		timestamp: 7,
 		body: b"audio",
 	}
@@ -81,7 +54,13 @@ fn framing_round_trip_and_incremental_chunks() {
 		}
 	}
 	assert!(header_read);
-	assert_eq!(tags, [(9, u32::MAX, b"frame".to_vec()), (8, 7, b"audio".to_vec())]);
+	assert_eq!(
+		tags,
+		[
+			(TagKind::Video, u32::MAX, b"frame".to_vec()),
+			(TagKind::Audio, 7, b"audio".to_vec())
+		]
+	);
 	assert!(pending.is_empty());
 }
 
@@ -104,7 +83,12 @@ fn script_set_data_frame_round_trip() {
 		argument,
 	};
 	let bytes = script.encode().unwrap();
-	assert_eq!(Script::parse(&bytes).unwrap(), script);
+	let tag = Tag {
+		kind: TagKind::Script,
+		timestamp: 0,
+		body: &bytes,
+	};
+	assert_eq!(tag.parse_body(), Ok(TagBody::Script(script)));
 	let malformed = b"\x02\0\x0d@setDataFrame\x02\0\x03bad\0";
 	assert!(Script::parse(malformed).is_err());
 }
@@ -123,7 +107,7 @@ fn wire_vectors_and_bounded_chunk_round_trips() {
 
 	let expected = b"\x09\0\0\x03\x02\x03\x04\x01\0\0\0\x01\x02\x03\0\0\0\x0e";
 	let tag = Tag {
-		kind: 9,
+		kind: TagKind::Video,
 		timestamp: 0x01_02_03_04,
 		body: &[1, 2, 3],
 	};
@@ -138,7 +122,7 @@ fn wire_vectors_and_bounded_chunk_round_trips() {
 		let body = vec![0xa5; size];
 		for timestamp in [0, 1, 0x00ff_ffff, 0x0102_0304, u32::MAX] {
 			let tag = Tag {
-				kind: 8,
+				kind: TagKind::Audio,
 				timestamp,
 				body: &body,
 			};
@@ -173,7 +157,7 @@ fn generated_tags_preserve_bytes_and_cursors() {
 	for _ in 0..256 {
 		let payload = (0..next() % 2048).map(|_| next() as u8).collect::<Vec<_>>();
 		let expected = Tag {
-			kind: [8, 9, 18][next() as usize % 3],
+			kind: [TagKind::Audio, TagKind::Video, TagKind::Script][next() as usize % 3],
 			timestamp: next(),
 			body: &payload,
 		};
@@ -208,7 +192,7 @@ fn complete_files_are_limited_per_tag() {
 	header.write(&mut bytes).unwrap();
 	let chunk = vec![7; 1 << 20];
 	let tag = Tag {
-		kind: 8,
+		kind: TagKind::Audio,
 		timestamp: 9,
 		body: &chunk,
 	};
@@ -244,7 +228,7 @@ fn malformed_framing_keeps_prior_records() {
 		assert_eq!(Header::read(&mut invalid.as_slice()), Err(error));
 	}
 	let tag = Tag {
-		kind: 9,
+		kind: TagKind::Video,
 		timestamp: 0,
 		body: b"x",
 	};
@@ -260,127 +244,7 @@ fn malformed_framing_keeps_prior_records() {
 		assert_eq!(Tag::read(&mut input), Err(error));
 		assert_eq!(input, &bytes[n..]);
 	}
-	let original = bytes.clone();
-	assert_eq!(Tag { kind: 15, ..tag }.write(&mut bytes), Err(Error::Tag));
-	assert_eq!(bytes, original);
-}
-
-type BodyCase<'a> = (Media, Layout, Packet, &'a [u8], &'a [u8]);
-
-#[test]
-fn bare_body_layouts_and_configuration() {
-	let cases: &[BodyCase<'_>] = &[
-		(
-			Media::Audio,
-			Layout::Legacy(15),
-			Packet::SequenceStart,
-			b"\xaf\0\x12\x10",
-			b"\x12\x10",
-		),
-		(
-			Media::Audio,
-			Layout::Legacy(11),
-			Packet::CodedFrames,
-			b"\x2b\xff\xfa",
-			b"\xff\xfa",
-		),
-		(
-			Media::Video(1),
-			Layout::Legacy(0),
-			Packet::SequenceStart,
-			b"\x17\0\0\0\0avcC",
-			b"avcC",
-		),
-		(
-			Media::Video(1),
-			Layout::Single,
-			Packet::SequenceStart,
-			b"\x90av01\x81\0\x0c\0",
-			b"\x81\0\x0c\0",
-		),
-		(
-			Media::Video(2),
-			Layout::Single,
-			Packet::CodedFramesX,
-			b"\xa3hvc1frame",
-			b"frame",
-		),
-		(
-			Media::Audio,
-			Layout::OneTrack,
-			Packet::SequenceStart,
-			b"\x95\0Opus\x07OpusHead",
-			b"OpusHead",
-		),
-		(
-			Media::Audio,
-			Layout::ManyTracks,
-			Packet::CodedFrames,
-			b"\x95\x11Opus\x05\0\0\x01x\x06\0\0\x01y",
-			b"x",
-		),
-	];
-	for &(media, layout, packet, bytes, payload) in cases {
-		let tracks = Tracks::parse(media != Media::Audio, bytes).unwrap();
-		let h = tracks.header();
-		assert_eq!((h.media, h.layout, h.packet), (media, layout, packet));
-		assert_eq!(tracks.clone().next().unwrap().payload, payload);
-		assert_eq!(h.encode(tracks).unwrap(), bytes);
-	}
-}
-
-#[test]
-fn offsets_are_signed_and_per_record() {
-	let wire = b"\xa6\x11hvc1\x08\0\0\x04\x80\0\0a\x09\0\0\x04\x7f\xff\xffb";
-	let mut tracks = Tracks::parse(true, wire).unwrap();
-	let h = tracks.header();
-	assert_eq!(h.media, Media::Video(2));
-	assert_eq!(h.encode(tracks.clone()).unwrap(), wire);
-	let first = tracks.next().unwrap();
-	let last = tracks.next().unwrap();
-	assert_eq!(
-		(first.id, first.composition_time, first.payload),
-		(8, -8388608, b"a".as_slice())
-	);
-	assert_eq!(
-		(last.id, last.composition_time, last.payload),
-		(9, 8388607, b"b".as_slice())
-	);
-	for offset in [-8388609, 8388608] {
-		assert_eq!(
-			h.encode([Track {
-				composition_time: offset,
-				..first
-			}]),
-			Err(Error::CompositionTime)
-		);
-	}
-	let truncated = b"\x96\x11hvc1\x08\0\0\x03\0\0\0\x09\0\0\x02\0\0";
-	assert!(matches!(Tracks::parse(true, truncated), Err(Error::Short)));
-}
-
-#[test]
-fn reject_invalid_media() {
-	for (video, bytes, error) in [
-		(true, b"\x12".as_slice(), Error::UnsupportedCodec),
-		(false, b"\xb0", Error::UnsupportedCodec),
-		(false, b"\xaf\x04x", Error::Packet),
-		(false, b"\x97\x02\x00\x00\x00\x01Opus", Error::Packet),
-		(true, b"\x97\x02\x00\x00\x00\x01hvc1", Error::Packet),
-		(true, b"\x17\0\0\0\x01", Error::CompositionTime),
-		(true, b"\x91hvc1\x00\x00", Error::Short),
-		(true, b"\x96\x30av01x", Error::Packet),
-	] {
-		assert_eq!(Tracks::parse(video, bytes).unwrap_err(), error);
-	}
-	let tracks = Tracks::parse(true, b"\x17\x01\xff\xff\xfeX").unwrap();
-	let h = tracks.header();
-	let t = tracks.clone().next().unwrap();
-	assert_eq!(t.composition_time, -2);
-	assert_eq!(t.payload, b"X");
-	assert_eq!(h.encode(tracks).unwrap(), b"\x17\x01\xff\xff\xfeX");
-	assert_eq!(h.encode([t, t]), Err(Error::Packet));
-	assert_eq!(h.encode([]), Err(Error::Packet));
+	assert_eq!(TagKind::try_from(15), Err(Error::Tag));
 }
 
 #[test]
@@ -429,85 +293,386 @@ fn ffmpeg_metadata_tags_round_trip() {
 	let hevc = b"\x09\0\0\x43\0\0\0\0\0\0\0\xd4hvc1\x02\0\x09colorInfo\x03\0\x0bcolorConfig\x03\0\x12matrixCoefficients\0\x40\x22\0\0\0\0\0\0\0\0\x09\0\0\x09\0\0\0\x4e";
 	let av1 =
 		b"\x09\0\0\x26\0\0\0\0\0\0\0\xd4av01\x02\0\x09colorInfo\x03\0\x0bcolorConfig\x03\0\0\x09\0\0\x09\0\0\0\x31";
-	for (wire, codec) in [(hevc.as_slice(), *b"hvc1"), (av1, *b"av01")] {
+	for (wire, codec) in [(hevc.as_slice(), FourCC::HVC1), (av1, FourCC::AV01)] {
 		let mut input = wire;
 		let tag = Tag::read(&mut input).unwrap();
 		assert!(input.is_empty());
-		let tracks = Tracks::parse(true, tag.body).unwrap();
-		let h = tracks.header();
+		let TagBody::Video(video) = tag.parse_body().unwrap() else {
+			panic!("expected video")
+		};
+		let data = &tag.body[5..];
 		assert_eq!(
-			h,
-			MediaHeader {
-				media: Media::Video(5),
-				layout: Layout::Single,
-				packet: Packet::Metadata,
-				codec
-			}
+			video,
+			VideoMessage::Enhanced(VideoPacket::Metadata {
+				frame_type: MetadataFrameType::default(),
+				tracks: Tracks::Single { codec, data },
+			})
 		);
-		let track = tracks.clone().next().unwrap();
-		assert_eq!((track.composition_time, track.payload), (0, &tag.body[5..]));
-		assert_eq!(Script::parse(track.payload).unwrap().name, b"colorInfo");
-		let body = h.encode(tracks).unwrap();
+		assert_eq!(Script::parse(data).unwrap().name, b"colorInfo");
+		let body = video.encode().unwrap();
 		let mut out = Vec::new();
 		Tag { body: &body, ..tag }.write(&mut out).unwrap();
 		assert_eq!(out, wire);
 	}
 }
 
+fn audio_vector(bytes: &[u8], expected: AudioMessage<'_>) {
+	let tag = Tag {
+		kind: TagKind::Audio,
+		timestamp: 0,
+		body: bytes,
+	};
+	assert_eq!(tag.parse_body(), Ok(TagBody::Audio(expected)));
+	assert_eq!(expected.encode().unwrap(), bytes);
+	assert_eq!(AudioMessage::parse(bytes).unwrap().encode().unwrap(), bytes);
+}
+
+fn video_vector(bytes: &[u8], expected: VideoMessage<'_>) {
+	let tag = Tag {
+		kind: TagKind::Video,
+		timestamp: 0,
+		body: bytes,
+	};
+	assert_eq!(tag.parse_body(), Ok(TagBody::Video(expected)));
+	assert_eq!(expected.encode().unwrap(), bytes);
+	assert_eq!(VideoMessage::parse(bytes).unwrap().encode().unwrap(), bytes);
+}
+
+#[test]
+fn legacy_packets_and_flags() {
+	for flags in 0..=15 {
+		for (wire, packet) in [
+			(
+				[0xa0 | flags, 0, 0x12, 0x10],
+				LegacyAudio::AacSequenceStart(b"\x12\x10"),
+			),
+			([0xa0 | flags, 1, 0x12, 0x10], LegacyAudio::AacCodedFrames(b"\x12\x10")),
+			([0x20 | flags, 0xff, 0xfa, 0], LegacyAudio::Mp3(b"\xff\xfa\0")),
+		] {
+			audio_vector(
+				&wire,
+				AudioMessage::Legacy {
+					flags: flags.try_into().unwrap(),
+					packet,
+				},
+			);
+		}
+	}
+	assert_eq!(AudioFlags::try_from(16), Err(Error::Packet));
+
+	for (wire, packet) in [
+		(b"\x17\0\0\0\0avcC".as_slice(), LegacyAvc::SequenceStart(b"avcC")),
+		(
+			b"\x17\x01\xff\xff\xfeX",
+			LegacyAvc::CodedFrames(CodedFrame {
+				composition_time: -2,
+				payload: b"X",
+			}),
+		),
+		(b"\x17\x02\0\0\0", LegacyAvc::SequenceEnd(b"")),
+	] {
+		video_vector(
+			wire,
+			VideoMessage::Legacy {
+				frame_type: FrameType::KeyFrame,
+				packet,
+			},
+		);
+	}
+}
+
+#[test]
+fn enhanced_audio_layouts() {
+	audio_vector(
+		b"\x95\0Opus\x07OpusHead",
+		AudioMessage::Enhanced(AudioPacket::SequenceStart(Tracks::OneTrack {
+			codec: FourCC::OPUS,
+			id: 7,
+			data: b"OpusHead",
+		})),
+	);
+	audio_vector(
+		b"\x92mp4a",
+		AudioMessage::Enhanced(AudioPacket::SequenceEnd(Tracks::Single {
+			codec: FourCC::MP4A,
+			data: b"",
+		})),
+	);
+	audio_vector(
+		b"\x94fLaCconfig",
+		AudioMessage::Enhanced(AudioPacket::MultichannelConfig(Tracks::Single {
+			codec: FourCC::FLAC,
+			data: b"config",
+		})),
+	);
+
+	let records = [
+		Track {
+			id: 5,
+			data: b"x".as_slice(),
+		},
+		Track { id: 6, data: b"y" },
+	];
+	audio_vector(
+		b"\x95\x11Opus\x05\0\0\x01x\x06\0\0\x01y",
+		AudioMessage::Enhanced(AudioPacket::CodedFrames(Tracks::ManyTracks {
+			codec: FourCC::OPUS,
+			tracks: TrackList::new(&records).unwrap(),
+		})),
+	);
+	let mixed = [
+		CodecTrack {
+			codec: FourCC::MP3,
+			id: 0,
+			data: b"".as_slice(),
+		},
+		CodecTrack {
+			codec: FourCC(*b"????"),
+			id: 255,
+			data: b"x",
+		},
+	];
+	audio_vector(
+		b"\x95\x21.mp3\0\0\0\0????\xff\0\0\x01x",
+		AudioMessage::Enhanced(AudioPacket::CodedFrames(Tracks::ManyCodecs {
+			tracks: TrackList::new(&mixed).unwrap(),
+		})),
+	);
+}
+
+#[test]
+fn enhanced_video_configuration_and_offsets() {
+	video_vector(
+		b"\x90av01\x81\0\x0c\0",
+		VideoMessage::Enhanced(VideoPacket::SequenceStart {
+			frame_type: FrameType::KeyFrame,
+			tracks: Tracks::Single {
+				codec: FourCC::AV01,
+				data: b"\x81\0\x0c\0",
+			},
+		}),
+	);
+	video_vector(
+		b"\x91vvc1\0\x01\x90ab",
+		VideoMessage::Enhanced(VideoPacket::CodedFrames {
+			frame_type: FrameType::KeyFrame,
+			tracks: Tracks::Single {
+				codec: FourCC::VVC1,
+				data: CodedFrame {
+					composition_time: 400,
+					payload: b"ab",
+				},
+			},
+		}),
+	);
+	video_vector(
+		b"\xa6\x01vvc1\x03\xff\xff\xfeab",
+		VideoMessage::Enhanced(VideoPacket::CodedFrames {
+			frame_type: FrameType::InterFrame,
+			tracks: Tracks::OneTrack {
+				codec: FourCC::VVC1,
+				id: 3,
+				data: CodedFrame {
+					composition_time: -2,
+					payload: b"ab",
+				},
+			},
+		}),
+	);
+	video_vector(
+		b"\xa3vvc1ab",
+		VideoMessage::Enhanced(VideoPacket::CodedFramesX {
+			frame_type: FrameType::InterFrame,
+			tracks: Tracks::Single {
+				codec: FourCC::VVC1,
+				data: b"ab",
+			},
+		}),
+	);
+}
+
+#[test]
+fn mixed_codecs_borrow_payloads_and_apply_cts_per_track() {
+	let wire = b"\x96\x21avc1\x03\0\0\x05\xff\xff\xffabav01\x07\0\0\x01c";
+	let records = [
+		CodecTrack {
+			id: 3,
+			codec: FourCC::AVC1,
+			data: CodedFrame {
+				composition_time: -1,
+				payload: b"ab",
+			},
+		},
+		CodecTrack {
+			id: 7,
+			codec: FourCC::AV01,
+			data: CodedFrame {
+				composition_time: 0,
+				payload: b"c",
+			},
+		},
+	];
+	video_vector(
+		wire,
+		VideoMessage::Enhanced(VideoPacket::CodedFrames {
+			frame_type: FrameType::KeyFrame,
+			tracks: Tracks::ManyCodecs {
+				tracks: TrackList::new(&records).unwrap(),
+			},
+		}),
+	);
+	let VideoMessage::Enhanced(VideoPacket::CodedFrames {
+		tracks: Tracks::ManyCodecs { tracks },
+		..
+	}) = VideoMessage::parse(wire).unwrap()
+	else {
+		panic!("expected multiple codecs")
+	};
+	assert!(std::ptr::eq(tracks.iter().next().unwrap().data.payload, &wire[13..15]));
+	assert!(std::ptr::eq(tracks.iter().last().unwrap().data.payload, &wire[23..]));
+}
+
+#[test]
+fn offsets_are_signed_and_per_record() {
+	let wire = b"\xa6\x11hvc1\x08\0\0\x04\x80\0\0a\x09\0\0\x04\x7f\xff\xffb";
+	let records = [
+		Track {
+			id: 8,
+			data: CodedFrame {
+				composition_time: -8388608,
+				payload: b"a",
+			},
+		},
+		Track {
+			id: 9,
+			data: CodedFrame {
+				composition_time: 8388607,
+				payload: b"b",
+			},
+		},
+	];
+	video_vector(
+		wire,
+		VideoMessage::Enhanced(VideoPacket::CodedFrames {
+			frame_type: FrameType::InterFrame,
+			tracks: Tracks::ManyTracks {
+				codec: FourCC::HVC1,
+				tracks: TrackList::new(&records).unwrap(),
+			},
+		}),
+	);
+
+	for (codec, composition_time) in [(FourCC::HVC1, -8388609), (FourCC::AVC1, 8388608), (FourCC::VP09, 1)] {
+		let video = VideoMessage::Enhanced(VideoPacket::CodedFrames {
+			frame_type: FrameType::KeyFrame,
+			tracks: Tracks::Single {
+				codec,
+				data: CodedFrame {
+					composition_time,
+					payload: b"x",
+				},
+			},
+		});
+		assert_eq!(video.encode(), Err(Error::CompositionTime));
+	}
+}
+
+#[test]
+fn enforce_body_limit_across_tracks() {
+	// Each record fits separately, but their payloads already total 2^24.
+	let payload = vec![0; 1 << 23];
+	let records = [0, 1].map(|id| Track {
+		id,
+		data: payload.as_slice(),
+	});
+	let audio = AudioMessage::Enhanced(AudioPacket::CodedFrames(Tracks::ManyTracks {
+		codec: FourCC::OPUS,
+		tracks: TrackList::new(&records).unwrap(),
+	}));
+	assert_eq!(audio.encode(), Err(Error::TooLarge));
+}
+
+#[test]
+fn reject_invalid_media_before_exposing_tracks() {
+	for (bytes, error) in [
+		(b"\xb0".as_slice(), Error::UnsupportedCodec),
+		(b"\xaf\x04x", Error::Packet),
+		(b"\x97\x02\x00\x00\x00\x01Opus", Error::Packet),
+		(b"\x95\x11Opus", Error::Short),
+		(b"\x95\x21Opus\x01\0\0\0mp4a\x02\0\0\x01", Error::Short),
+	] {
+		assert_eq!(AudioMessage::parse(bytes), Err(error));
+	}
+	for (bytes, error) in [
+		(b"\x12".as_slice(), Error::UnsupportedCodec),
+		(b"\x97\x02\x00\x00\x00\x01hvc1", Error::Packet),
+		(b"\x17\0\0\0\x01", Error::CompositionTime),
+		(b"\x91hvc1\x00\x00", Error::Short),
+		(b"\x91vvc1\0\0", Error::Short),
+		(b"\x96\x30av01x", Error::Packet),
+		(b"\x57\x04", Error::Packet),
+		(b"\x96\x11hvc1\x08\0\0\x03\0\0\0\x09\0\0\x02\0\0", Error::Short),
+	] {
+		assert_eq!(VideoMessage::parse(bytes), Err(error));
+	}
+	assert_eq!(TrackList::<Track<&[u8]>>::new(&[]), Err(Error::Packet));
+}
+
 #[test]
 fn frame_type_is_ignored_only_for_metadata() {
-	// Every video FrameType and PacketType, as a single track and as OneTrack.
 	for frame in 0..8 {
+		let coded = (1..=4).contains(&frame);
+		assert_eq!(FrameType::try_from(frame).is_ok(), coded);
 		for packet in 0..6 {
 			let single = [&[0x80 | (frame << 4) | packet], b"hvc1\0\0\0x".as_slice()].concat();
 			let one = [&[0x86 | (frame << 4), packet], b"hvc1\x07\0\0\0x".as_slice()].concat();
 			for wire in [single, one] {
-				let parsed = Tracks::parse(true, &wire);
-				if packet == 4 || (1..5).contains(&frame) {
-					let tracks = parsed.unwrap();
-					let h = tracks.header();
-					assert_eq!(h.media, Media::Video(frame));
-					assert_eq!(h.encode(tracks).unwrap(), wire);
+				let parsed = VideoMessage::parse(&wire);
+				if packet == 4 || coded {
+					let video = parsed.unwrap();
+					if packet == 4 {
+						let VideoMessage::Enhanced(VideoPacket::Metadata { frame_type, .. }) = video else {
+							panic!("expected metadata")
+						};
+						assert_eq!(frame_type.get(), frame);
+					}
+					assert_eq!(video.encode().unwrap(), wire);
 				} else {
-					assert_eq!(parsed.unwrap_err(), Error::Packet);
+					assert_eq!(parsed, Err(Error::Packet));
 				}
 			}
 		}
 	}
-	let many = b"\xd6\x14hvc1\x01\0\0\x01a\x02\0\0\x01b";
-	let tracks = Tracks::parse(true, many).unwrap();
-	let h = tracks.header();
-	assert_eq!((h.media, h.packet), (Media::Video(5), Packet::Metadata));
-	assert_eq!(tracks.clone().map(|t| t.id).collect::<Vec<_>>(), [1, 2]);
-	assert_eq!(h.encode(tracks.clone()).unwrap(), many);
-	let invalid = MediaHeader {
-		media: Media::Video(8),
-		..h
-	};
-	assert_eq!(invalid.encode(tracks), Err(Error::Packet));
-	// A legacy command frame has no FourCC or metadata packet.
-	assert_eq!(Tracks::parse(true, b"\x57\x04").unwrap_err(), Error::Packet);
-}
-
-#[test]
-fn vvc_coded_frames_have_composition_time() {
-	let cases: [(&[u8], u8, i32); 3] = [
-		(b"\x91vvc1\0\x01\x90ab", 0, 400),
-		(b"\xa6\x01vvc1\x03\xff\xff\xfeab", 3, -2),
-		(b"\xa3vvc1ab", 0, 0),
+	assert_eq!(MetadataFrameType::try_from(8), Err(Error::Packet));
+	// New multitrack metadata uses 1. Preserve 5 when relaying existing bytes,
+	// even though a receiver may treat that outer header as a command.
+	let many = b"\x96\x14hvc1\x01\0\0\x01a\x02\0\0\x01b";
+	let records = [
+		Track {
+			id: 1,
+			data: b"a".as_slice(),
+		},
+		Track { id: 2, data: b"b" },
 	];
-	for (wire, id, composition_time) in cases {
-		let tracks = Tracks::parse(true, wire).unwrap();
-		assert_eq!(
-			tracks.clone().collect::<Vec<_>>(),
-			[Track {
-				id,
-				codec: *b"vvc1",
-				composition_time,
-				payload: b"ab"
-			}]
-		);
-		assert_eq!(tracks.header().encode(tracks).unwrap(), wire);
-	}
-	assert_eq!(Tracks::parse(true, b"\x91vvc1\0\0").unwrap_err(), Error::Short);
+	let tracks = Tracks::ManyTracks {
+		codec: FourCC::HVC1,
+		tracks: TrackList::new(&records).unwrap(),
+	};
+	video_vector(
+		many,
+		VideoMessage::Enhanced(VideoPacket::Metadata {
+			frame_type: MetadataFrameType::try_from(1).unwrap(),
+			tracks,
+		}),
+	);
+	let existing = b"\xd6\x14hvc1\x01\0\0\x01a\x02\0\0\x01b";
+	let parsed = VideoMessage::parse(existing).unwrap();
+	assert_eq!(
+		parsed,
+		VideoMessage::Enhanced(VideoPacket::Metadata {
+			frame_type: MetadataFrameType::try_from(5).unwrap(),
+			tracks,
+		})
+	);
+	assert_eq!(parsed.encode().unwrap(), existing);
 }

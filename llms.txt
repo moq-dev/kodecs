@@ -28,7 +28,7 @@
 
 - [kodecs-mp4](kodecs-mp4/README.md) — stream fMP4/CMAF with `fmp4::{Demux, Stream, Mux}`. Reader errors are terminal and `finish()` consumes the reader. Use `Brands` and `InitTrack` for initialization and choose `RunFlags` per fragment. Use `mp4::{Indexer, Writer, Repair}` for files. The caller owns I/O and durability.
 - [kodecs-mpegts](kodecs-mpegts/README.md) — supply a monotonic `std::time::Instant` for arrival, read complete packets after each push, then call `Demux::drain()` to release consumed bytes.
-- [kodecs-flv](kodecs-flv/README.md) — incremental FLV framing, raw tag bodies, and Enhanced RTMP FourCC classification.
+- [kodecs-flv](kodecs-flv/README.md) — incremental FLV framing with `TagKind` and `Tag::parse_body`, borrowed `AudioMessage`, `VideoMessage` and `Script` bodies, and typed Enhanced RTMP tracks.
 - [kodecs-srt](kodecs-srt/README.md) — live mode. Use `Instant::from_elapsed` from one monotonic origin and drive the connection through `close(now)` and shutdown.
 - [kodecs-rtmp](kodecs-rtmp/README.md) — server/client, publish/play. Audio and video carry raw FLV tag bodies.
 - [kodecs-rtsp](kodecs-rtsp/README.md) — bounded sans-I/O RTSP 1.0 session, SDP, Basic/Digest authentication, and TCP-interleaved RTP/RTCP with H.264, H.265, AAC and Opus depacketizers. Drive `Session` with `Instant::from_elapsed`. Create a `Depacketizer` from each `Event::Setup` track and a `NonZeroUsize` frame budget. Route `Event::Rtp` and `Event::Rtcp` by stream index. Packet errors are terminal.

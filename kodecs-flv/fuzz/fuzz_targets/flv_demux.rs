@@ -1,6 +1,6 @@
 #![no_main]
 
-use kodecs_flv::{Error, Header, Tag};
+use kodecs_flv::{Error, Header, Tag, TagBody};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -20,7 +20,17 @@ fuzz_target!(|data: &[u8]| {
 					file_header = false;
 				})
 			} else {
-				Tag::read(&mut cursor).map(|tag| tag.write(&mut encoded).unwrap())
+				Tag::read(&mut cursor).map(|tag| {
+					tag.write(&mut encoded).unwrap();
+					if let Ok(body) = tag.parse_body() {
+						let bytes = match body {
+							TagBody::Audio(audio) => audio.encode(),
+							TagBody::Video(video) => video.encode(),
+							TagBody::Script(script) => script.encode(),
+						};
+						assert_eq!(bytes.unwrap(), tag.body);
+					}
+				})
 			};
 			if let Err(error) = result {
 				assert_eq!(cursor, original);
